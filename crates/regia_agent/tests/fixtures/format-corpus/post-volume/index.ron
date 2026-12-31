@@ -17,7 +17,19 @@
             version: 3,
             file: "v3.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "adds convex-hull shape support; stays readable under v4 migration",
+        ),
+        (
+            version: 4,
+            file: "v4.ron",
+            origin: "format v4 fixture with photographic grade overrides (ADR-15276)",
+            exercises: "the current version: photographic grade overrides (curve_shadows, vibrance, local_tone) must stay readable",
+        ),
+        (
+            version: 4,
+            file: "v4-tonemap-none.ron",
+            origin: "v4.ron with the tone curve override set to `None` (ADR-16927, folded into the unreleased v4 by ADR-7724)",
+            exercises: "the same version 4: the TonemapOperator value `None` (the identity tone curve) is read and written back",
         ),
     ],
 )

@@ -4,32 +4,55 @@
 use crate::GeomSettings;
 use crate::cooked::{GeomLoadError, TriKind};
 use crate::geom::GeomTriangle;
+#[cfg(any(feature = "stage_b", test))]
 use crate::units::mm_to_m;
 use regia_detsim::float::{det_max, det_min};
 use std::collections::BTreeMap;
 
+fn tri_xz_bounds(v: [[f32; 3]; 3]) -> [f32; 4] {
+    let [a, b, c] = v;
+    [
+        det_min(a[0], det_min(b[0], c[0])),
+        det_max(a[0], det_max(b[0], c[0])),
+        det_min(a[2], det_min(b[2], c[2])),
+        det_max(a[2], det_max(b[2], c[2])),
+    ]
+}
+
+#[cfg(any(feature = "stage_b", test))]
 #[derive(Clone, Debug)]
 pub(crate) struct Plane {
+    #[cfg(feature = "stage_b")]
     pub(crate) n: [f32; 3],
     bounds: [f32; 4],
+    #[cfg(feature = "stage_b")]
     valid: bool,
+    #[cfg(feature = "stage_b")]
     edges: [Edge; 3],
+    #[cfg(feature = "stage_b")]
     anchor: [f32; 3],
+    #[cfg(feature = "stage_b")]
     pub(crate) kind: TriKind,
 }
 
-pub(crate) use crate::plane_math::{canonical_mm_key, cross_n, plane_valid, sub, unit_up};
+pub(crate) use crate::plane_math::canonical_mm_key;
+#[cfg(feature = "stage_b")]
+pub(crate) use crate::plane_math::{cross_n, plane_valid, sub, unit_up};
 
 /// The reported unit normal. Same bits as the old in-plane cache (spec 121 § 15.3).
+#[cfg(feature = "stage_b")]
 pub(crate) fn reported_normal(v: [[f32; 3]; 3]) -> [f32; 3] {
     unit_up(cross_n(v))
 }
 
+#[cfg(any(feature = "stage_b", test))]
 impl Plane {
+    #[cfg(feature = "stage_b")]
     fn equation(v: [[f32; 3]; 3]) -> ([f32; 3], [f32; 3], bool) {
         let n = cross_n(v);
         (n, reported_normal(v), plane_valid(n))
     }
+    #[cfg(feature = "stage_b")]
     pub(crate) fn ground_crossing(v: [[f32; 3]; 3], x: f32, z: f32) -> Option<(f32, [f32; 3])> {
         let (n, normal, valid) = Self::equation(v);
         if !valid {
@@ -40,22 +63,23 @@ impl Plane {
     }
     pub(crate) fn new(tri: &GeomTriangle) -> Self {
         let v = tri.v;
-        let [a, b, c] = v;
+        #[cfg(feature = "stage_b")]
         let n = cross_n(v);
         Self {
+            #[cfg(feature = "stage_b")]
             anchor: v[0],
+            #[cfg(feature = "stage_b")]
             kind: tri.kind,
+            #[cfg(feature = "stage_b")]
             edges: std::array::from_fn(|i| Edge::new(v[i], v[(i + 1) % 3], v[(i + 2) % 3])),
+            #[cfg(feature = "stage_b")]
             n,
+            #[cfg(feature = "stage_b")]
             valid: plane_valid(n),
-            bounds: [
-                det_min(a[0], det_min(b[0], c[0])),
-                det_max(a[0], det_max(b[0], c[0])),
-                det_min(a[2], det_min(b[2], c[2])),
-                det_max(a[2], det_max(b[2], c[2])),
-            ],
+            bounds: tri_xz_bounds(v),
         }
     }
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn height(&self, a: [f32; 3], x: f32, z: f32) -> Option<f32> {
         if !self.valid {
@@ -68,6 +92,7 @@ impl Plane {
         x >= self.bounds[0] && x <= self.bounds[1] && z >= self.bounds[2] && z <= self.bounds[3]
     }
     /// Closed triangle, including every boundary, without asking a neighbor.
+    #[cfg(feature = "stage_b")]
     #[inline]
     fn contains_closed(&self, x: f32, z: f32) -> bool {
         self.valid
@@ -77,6 +102,7 @@ impl Plane {
                 .iter()
                 .all(|e| !matches!(e.relation(x, z), EdgeRel::Outside))
     }
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn crossing(
         &self,
@@ -112,6 +138,7 @@ impl Plane {
     }
 }
 /// Where a query point sits relative to one canonical edge.
+#[cfg(feature = "stage_b")]
 #[derive(Clone, Copy)]
 enum EdgeRel {
     /// Strictly on the triangle's side of the line.
@@ -127,12 +154,14 @@ enum EdgeRel {
 /// sign comes from the third vertex, so roof winding and authored floor winding use the same rule.
 /// At zero, the clockwise XZ triangle that walks the edge in its canonical direction owns it.
 /// This matches the lattice's west/south/diagonal decisions exactly.
+#[cfg(feature = "stage_b")]
 #[derive(Clone, Copy, Debug)]
 struct Edge {
     lo: [f32; 2],
     delta: [f32; 2],
     side: f32,
 }
+#[cfg(feature = "stage_b")]
 impl Edge {
     fn new(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Self {
         let (lo, hi) = if a[0] < b[0] || (a[0] == b[0] && a[2] < b[2]) {
@@ -192,6 +221,7 @@ impl Edge {
 ///
 /// The millimetre-to-metre cast is monotone, so this matches the plane's f32 bounds for a finite
 /// point. NaN does not match; callers already reject non-finite queries (ADR-8246 R7).
+#[cfg(any(feature = "stage_b", test))]
 #[inline]
 #[must_use]
 pub(crate) fn xz_outside(origin: [i32; 2], v: [[i32; 3]; 3], x: f32, z: f32) -> bool {
@@ -207,14 +237,6 @@ pub(crate) fn xz_outside(origin: [i32; 2], v: [[i32; 3]; 3], x: f32, z: f32) -> 
         || x > mm_to_m(origin[0], max_x)
         || z < mm_to_m(origin[1], min_z)
         || z > mm_to_m(origin[1], max_z)
-}
-
-pub(crate) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
 }
 
 #[derive(Clone, Debug)]
@@ -239,7 +261,7 @@ impl Grid {
                 continue;
             }
             let pad = if wall { settings.wall_pad_m } else { 0.25 };
-            let b = Plane::new(tri).bounds;
+            let b = tri_xz_bounds(tri.v);
             let lo = [((b[0] - pad) / cell).floor(), ((b[2] - pad) / cell).floor()];
             let hi = [((b[1] + pad) / cell).floor(), ((b[3] + pad) / cell).floor()];
             if lo
@@ -281,7 +303,7 @@ impl Grid {
 
     /// The inclusive cell bounds `[[min x, min z], [max x, max z]]` of the non-empty cells, for the
     /// reference segment walk (`segment_without_pyramid`); `segment` walks the segment grid.
-    #[cfg(any(test, feature = "stats"))]
+    #[cfg(all(feature = "stage_b", any(test, feature = "stats")))]
     pub(crate) fn bounds(&self) -> Option<[[i32; 2]; 2]> {
         let mut bounds: Option<[[i32; 2]; 2]> = None;
         for (key, _) in &self.cells {
@@ -298,6 +320,7 @@ impl Grid {
         bounds
     }
 
+    #[cfg(feature = "stage_b")]
     pub(crate) fn at(&self, x: f32, z: f32) -> &[u32] {
         if !x.is_finite() || !z.is_finite() {
             return &[];
@@ -375,6 +398,7 @@ impl QueryIndex {
         })
     }
     /// The canonical-order rank of triangle `id` (`u32::MAX` for an id the index never saw).
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn rank(&self, id: u32) -> u32 {
         self.rank

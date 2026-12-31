@@ -38,7 +38,8 @@
 //! (`docs/provenance.md`).
 
 use regia_app::prelude::*;
-use regia_core::math::{Affine3A, Vec3};
+use regia_core::blast_front::{ARRIVAL_SLACK_S, BlastFront};
+use regia_core::math::{Affine3A, Vec3, det_cbrt, det_exp};
 
 use crate::transform::{GlobalTransform, Transform};
 use crate::weather::{SceneWind, SceneWindMode};
@@ -61,6 +62,15 @@ pub const WIND_DEFAULT_SEED: u64 = 0x5eed_f0a1_7df1_e1d0;
 pub const WIND_OCTAVE_WAVELENGTH_M: [f32; 3] = [48.0, 12.0, 3.0];
 /// Default blast front speed, m/s (a visual compromise: the true shock is too fast to see).
 pub const WIND_BLAST_FRONT_SPEED_M_PER_S: f32 = 60.0;
+/// The front speed of a blast whose front decays (ADR-17526): with it a [`WindSourceKind::Blast`]
+/// runs on the clock of its charge (`regia_core::blast_front`), fast at first and slowing to
+/// sound, the clock the crash effects and the camera shake read.
+pub const WIND_BLAST_DECAYING_FRONT: f32 = 0.0;
+/// Shortest positive phase of a decaying blast's pulse, seconds: one step at 30 Hz. The real one
+/// lasts a few milliseconds near a small charge and would fall between two steps, so a body there
+/// would be pushed or not by chance; with the floor the step the front arrives on always blows
+/// outward. The arrival is not touched.
+const BLAST_MIN_POSITIVE_PHASE_S: f32 = 1.0 / 30.0;
 /// The speed of sound the blast's real positive phase is measured against, m/s.
 const SOUND_SPEED_M_PER_S: f32 = 343.0;
 /// The noise lattice repeats every this many cells, so advection offsets reduce exactly.
@@ -144,7 +154,10 @@ impl GustFront {
             + (point[1] - self.origin_m[1]) * self.direction[1]
             + self.rise_m;
         let seconds = f64::from(along.max(0.0)) / f64::from(self.speed_m_per_s);
-        Some(self.spawn_tick + (seconds * f64::from(hz)).ceil() as u64)
+        Some(
+            self.spawn_tick
+                .saturating_add((seconds * f64::from(hz)).ceil() as u64),
+        )
     }
 
     /// The tick after which the front is past `point` by `margin_m` behind its peak.
@@ -154,7 +167,8 @@ impl GustFront {
             + (point[1] - self.origin_m[1]) * self.direction[1];
         let run = along.max(0.0) + self.rise_m + margin_m.max(0.0);
         let seconds = f64::from(run) / f64::from(self.speed_m_per_s.max(1.0e-3));
-        self.spawn_tick + (seconds * f64::from(hz.max(1.0e-3))).ceil() as u64
+        self.spawn_tick
+            .saturating_add((seconds * f64::from(hz.max(1.0e-3))).ceil() as u64)
     }
 }
 
@@ -165,11 +179,12 @@ pub enum WindSourceKind {
     /// A radial front from the point at `front_speed_m_per_s`, the wind behind it a Friedlander
     /// pulse whose peak follows the Kinney–Graham overpressure at the scaled distance
     /// `R / W^(1/3)`; the positive phase is stretched by `343 / front_speed` so the pulse keeps
-    /// its length in meters.
+    /// its length in meters. A front speed of 0 ([`WIND_BLAST_DECAYING_FRONT`]) is the real,
+    /// decaying front of the charge with the real positive phase (at least one 30 Hz step).
     Blast {
         /// TNT-equivalent charge, kg (a surface burst's reflection factor included).
         charge_kg: f32,
-        /// Front speed, m/s.
+        /// Front speed, m/s: a positive value is constant, 0 follows the charge's own front.
         front_speed_m_per_s: f32,
         /// The detonation tick.
         start_tick: u64,
@@ -452,6 +467,19 @@ impl WindField {
     pub fn with_mean(mean_m_per_s: [f32; 2]) -> Self {
         Self {
             mean_m_per_s,
+            ..Self::default()
+        }
+    }
+
+    /// A steady trade: 6 m/s along world +X and a low gustiness.
+    ///
+    /// The scene lines +X up with the trade. Gustiness is 0.08, below the default 0.15, so
+    /// fronts arrive more slowly. [`Self::default`] is unchanged.
+    #[must_use]
+    pub fn trade() -> Self {
+        Self {
+            mean_m_per_s: [6.0, 0.0],
+            gustiness: 0.08,
             ..Self::default()
         }
     }
@@ -1220,12 +1248,21 @@ fn blast_duration_ms(z: f32) -> f32 {
 /// The tick a blast's front has passed every point it still moves.
 #[must_use]
 pub fn blast_spent_tick(charge_kg: f32, front_speed_m_per_s: f32, start_tick: u64, hz: f32) -> u64 {
+    if front_speed_m_per_s == WIND_BLAST_DECAYING_FRONT {
+        let charge_kg = charge_kg.max(1.0e-6);
+        let cbrt = det_cbrt(charge_kg);
+        let reach = BLAST_SPENT_SCALED_DISTANCE * cbrt;
+        let phase = blast_duration_ms(BLAST_SPENT_SCALED_DISTANCE) * cbrt * 1.0e-3;
+        let tail = BLAST_TAIL_PHASES * phase.max(BLAST_MIN_POSITIVE_PHASE_S);
+        let seconds = BlastFront::new(charge_kg).arrival_seconds(f64::from(reach)) + f64::from(tail);
+        return start_tick + (seconds * f64::from(hz.max(1.0))).ceil() as u64;
+    }
     let cbrt = charge_kg.max(1.0e-6).cbrt();
     let reach = BLAST_SPENT_SCALED_DISTANCE * cbrt;
     let stretch = SOUND_SPEED_M_PER_S / front_speed_m_per_s.max(1.0);
     let tail = BLAST_TAIL_PHASES * blast_duration_ms(BLAST_SPENT_SCALED_DISTANCE) * cbrt * 1.0e-3 * stretch;
     let seconds = f64::from(reach / front_speed_m_per_s.max(1.0) + tail);
-    start_tick + (seconds * f64::from(hz.max(1.0))).ceil() as u64
+    start_tick.saturating_add((seconds * f64::from(hz.max(1.0))).ceil() as u64)
 }
 
 fn source_tick(s: &WindSourceInstance, tick: u64, hz: f32) -> Option<WindSourceTick> {
@@ -1236,10 +1273,21 @@ fn source_tick(s: &WindSourceInstance, tick: u64, hz: f32) -> Option<WindSourceT
             front_speed_m_per_s,
             start_tick,
         } => {
-            if tick < start_tick || !(charge_kg > 0.0 && front_speed_m_per_s > 0.0) {
+            if tick < start_tick || !(charge_kg > 0.0 && front_speed_m_per_s >= 0.0) {
                 return None;
             }
             let seconds = (tick - start_tick) as f64 / f64::from(hz);
+            if front_speed_m_per_s == WIND_BLAST_DECAYING_FRONT {
+                // The slack keeps a point the front reaches exactly on a tick on that tick, the
+                // rule of `BlastFront::reached`.
+                let front = BlastFront::new(charge_kg);
+                params[0] = front.radius(seconds + ARRIVAL_SLACK_S) as f32;
+                params[1] = SOUND_SPEED_M_PER_S;
+                params[2] = det_cbrt(charge_kg);
+                params[3] = 1.0;
+                params[4] = BLAST_MIN_POSITIVE_PHASE_S;
+                return finish_source_tick(0, s.position, params);
+            }
             params[0] = (seconds * f64::from(front_speed_m_per_s)) as f32;
             params[1] = front_speed_m_per_s;
             params[2] = charge_kg.cbrt();
@@ -1321,12 +1369,29 @@ fn source_tick(s: &WindSourceInstance, tick: u64, hz: f32) -> Option<WindSourceT
             5
         }
     };
-    let ok = s.position.iter().all(|v| v.is_finite()) && params.iter().all(|v| v.is_finite());
+    finish_source_tick(kind, s.position, params)
+}
+
+fn finish_source_tick(kind: u32, position: [f32; 3], params: [f32; 12]) -> Option<WindSourceTick> {
+    let ok = position.iter().all(|v| v.is_finite()) && params.iter().all(|v| v.is_finite());
     ok.then_some(WindSourceTick {
         kind,
-        position: s.position,
+        position,
         params,
     })
+}
+
+/// Seconds a decaying front took from `dist` to `radius` (both meters, `radius ≥ dist`) at the
+/// charge's cube root: `∫ dr / (c₀ M)` by three-point Gauss–Legendre. Within the pulse's tail this
+/// is the shared clock's own difference to 2 % of the positive phase; `wind_field.wgsl` evaluates
+/// the same expression, which is why it does not read the clock's table.
+fn decaying_front_seconds(dist: f32, radius: f32, cbrt: f32) -> f32 {
+    let mid = 0.5 * (dist + radius);
+    let half = 0.5 * (radius - dist);
+    let offset = 0.774_596_7 * half;
+    let slowness = |r: f32| 1.0 / (1.0 + 2.4 * blast_overpressure_ratio(r / cbrt) / 2.8).sqrt();
+    let sum = 5.0 * slowness(mid - offset) + 8.0 * slowness(mid) + 5.0 * slowness(mid + offset);
+    half * sum / 9.0 / SOUND_SPEED_M_PER_S
 }
 
 /// `1` inside `edge − soft`, `0` past `edge`, a smoothstep between.
@@ -1355,12 +1420,24 @@ fn source_velocity(s: &WindSourceTick, p: [f32; 3], ground: f32) -> [f32; 3] {
             }
             let scaled = dist / a[2];
             let peak = blast_peak_wind(scaled);
-            let t_plus = (blast_duration_ms(scaled) * a[2] * 1.0e-3 * a[3]).max(1.0e-4);
-            let x = behind / a[1] / t_plus;
+            // `a[4]` is the shortest positive phase of a decaying front, 0 for a constant speed.
+            let t_plus = (blast_duration_ms(scaled) * a[2] * 1.0e-3 * a[3])
+                .max(1.0e-4)
+                .max(a[4]);
+            // Past 32 phases of sound travel the pulse is spent whatever the front's speed was (it
+            // would need a mean Mach number over 8), so the travel time is not integrated there.
+            let decaying = a[4] > 0.0;
+            let x = if decaying && behind / a[1] <= 32.0 * t_plus {
+                decaying_front_seconds(dist, a[0], a[2]) / t_plus
+            } else {
+                behind / a[1] / t_plus
+            };
             if x > BLAST_TAIL_PHASES {
                 return [0.0; 3];
             }
-            let u = peak * (1.0 - x) * (-x).exp() / dist;
+            // The decaying pulse moves bodies: the same bits on every machine.
+            let decay = if decaying { det_exp(-x) } else { (-x).exp() };
+            let u = peak * (1.0 - x) * decay / dist;
             [r[0] * u, r[1] * u, r[2] * u]
         }
         1 => {
@@ -1591,24 +1668,24 @@ pub type PoseNodeQuery<'w, 's> = Query<
     ),
 >;
 
-/// Current world-space translation of `entity`, composed from local [`Transform`] components up
+/// Current local-to-world transform of `entity`, composed from local [`Transform`] components up
 /// its `ChildOf` chain so `FixedUpdate` systems observe spawn-frame and same-frame moves before
 /// `PostUpdate` propagation runs.
 ///
 /// An intermediate entity without a `Transform` passes its parent's frame through unchanged. If
 /// the root ancestor (or a standalone entity) has no `Transform`, its [`GlobalTransform`] is used
 /// as the base frame. A `ChildOf` cycle stops the walk and falls back to `entity`'s
-/// `GlobalTransform` (or the origin).
+/// `GlobalTransform` (or the identity).
 #[must_use]
-pub fn world_translation(entity: Entity, nodes: &PoseNodeQuery<'_, '_>) -> Vec3 {
+pub fn world_affine(entity: Entity, nodes: &PoseNodeQuery<'_, '_>) -> Affine3A {
     let Ok((entity_local, entity_global, entity_parent)) = nodes.get(entity) else {
-        return Vec3::ZERO;
+        return Affine3A::IDENTITY;
     };
     if entity_parent.is_none() {
         return match (entity_local, entity_global) {
-            (Some(t), _) => t.translation,
-            (None, Some(g)) => g.translation(),
-            (None, None) => Vec3::ZERO,
+            (Some(t), _) => t.compute_affine(),
+            (None, Some(g)) => g.0,
+            (None, None) => Affine3A::IDENTITY,
         };
     }
     let mut visited: smallvec::SmallVec<[Entity; 16]> = smallvec::SmallVec::new();
@@ -1617,7 +1694,7 @@ pub fn world_translation(entity: Entity, nodes: &PoseNodeQuery<'_, '_>) -> Vec3 
     let mut cursor = entity;
     loop {
         if visited.contains(&cursor) {
-            return entity_global.map_or(Vec3::ZERO, GlobalTransform::translation);
+            return entity_global.map_or(Affine3A::IDENTITY, |g| g.0);
         }
         visited.push(cursor);
         let Ok((local, global, child_of)) = nodes.get(cursor) else {
@@ -1641,13 +1718,19 @@ pub fn world_translation(entity: Entity, nodes: &PoseNodeQuery<'_, '_>) -> Vec3 
         }
     }
     if locals.is_empty() && base.is_none() {
-        return entity_global.map_or(Vec3::ZERO, GlobalTransform::translation);
+        return entity_global.map_or(Affine3A::IDENTITY, |g| g.0);
     }
     let mut world = base.unwrap_or(Affine3A::IDENTITY);
     for t in locals.iter().rev() {
         world *= t.compute_affine();
     }
-    Vec3::from(world.translation)
+    world
+}
+
+/// Current world-space translation of `entity`: the translation of [`world_affine`].
+#[must_use]
+pub fn world_translation(entity: Entity, nodes: &PoseNodeQuery<'_, '_>) -> Vec3 {
+    Vec3::from(world_affine(entity, nodes).translation)
 }
 
 /// The sources [`advance_wind_field`] gathers: the entity and its [`WindSource`].

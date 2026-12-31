@@ -17,7 +17,7 @@ use regia_ecs::attrs::EditorAttrs;
 use regia_ecs::ecs::entity::Entity;
 use regia_ecs::prelude::*;
 use regia_ecs::reflect::std_traits::ReflectDefault;
-use regia_ecs::reflect::{AppTypeRegistry, ReflectComponent, TypeInfo, TypeRegistration};
+use regia_ecs::reflect::{AppTypeRegistry, ReflectComponent, TypeInfo, TypeRegistration, TypeRegistry};
 use regia_ui::fuzzy::fuzzy_match;
 use serde_json::{Value, json};
 
@@ -229,13 +229,15 @@ impl AddComponentPicker {
 }
 
 /// Type paths of the components on every one of `entities`.
-fn present_on_all(world: &World, entities: &[Entity]) -> BTreeSet<String> {
+fn present_on_all(world: &World, registry: &TypeRegistry, entities: &[Entity]) -> BTreeSet<String> {
     let mut out: Option<BTreeSet<String>> = None;
     for entity in entities {
         let Ok(infos) = world.inspect_entity(*entity) else {
             continue;
         };
-        let here: BTreeSet<String> = infos.map(|(_, info)| info.name().to_string()).collect();
+        let here: BTreeSet<String> = infos
+            .map(|(_, info)| regia_ecs::describe::component_type_path(registry, info))
+            .collect();
         out = Some(match out {
             Some(acc) => acc.intersection(&here).cloned().collect(),
             None => here,
@@ -254,7 +256,12 @@ pub fn add_component_picker(ui: &mut egui::Ui, world: &mut World, entities: &[En
         .get_resource_or_insert_with(AddComponentPicker::default)
         .clone();
     let before = state.clone();
-    let opened = crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_ADD_COMPONENT);
+    let opened = crate::agent_parity::action_button_styled(
+        ui,
+        &crate::agent_parity::INSPECTOR_ADD_COMPONENT,
+        crate::controls::ButtonKind::Primary,
+        Some(crate::icons::Icon::Plus),
+    );
     if opened.clicked() {
         state.open = !state.open;
         state.focus = state.open;
@@ -266,7 +273,7 @@ pub fn add_component_picker(ui: &mut egui::Ui, world: &mut World, entities: &[En
             let registry = registry.read();
             picker_entries(
                 &registry,
-                &present_on_all(world, entities),
+                &present_on_all(world, &registry, entities),
                 &state.query,
                 &state.recent,
             )
@@ -289,7 +296,7 @@ pub fn add_component_picker(ui: &mut egui::Ui, world: &mut World, entities: &[En
         }
         let typed = state.query.clone();
         let search = ui.add(
-            egui::TextEdit::singleline(&mut state.query)
+            crate::controls::floor_singleline(ui, &mut state.query)
                 .id(search_id)
                 .hint_text(tr!("ed-inspector-search-components", "Search components"))
                 .desired_width(f32::INFINITY),
@@ -436,9 +443,9 @@ fn editor_component_types(world: &mut World, params: &Value) -> Result<Value, Rp
         .get_resource::<AddComponentPicker>()
         .map(|picker| picker.recent.clone())
         .unwrap_or_default();
-    let present = present_on_all(world, &entities);
     let registry = world.resource::<AppTypeRegistry>().clone();
     let registry = registry.read();
+    let present = present_on_all(world, &registry, &entities);
     let entries = picker_entries(&registry, &present, query, &recent);
     let types: Vec<Value> = entries
         .iter()

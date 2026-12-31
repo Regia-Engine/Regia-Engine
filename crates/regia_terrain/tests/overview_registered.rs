@@ -58,6 +58,7 @@ fn masked(counts: Vec<u16>, valid: Vec<u8>) -> TerrainSource {
             rows: ROWS,
             valid,
         }),
+        missing_data: regia_terrain::source::MissingDataPolicy::Refuse,
     };
     TerrainSource::from_raster(counts, [COLS, ROWS], MPC, ZERO, &d, ImportLimits::default()).expect("source")
 }

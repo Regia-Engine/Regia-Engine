@@ -33,6 +33,11 @@
 //! escape hatch for a different operation ordering or a game-specific function. No damage policy
 //! or game tuning is part of this module. Inputs, parameters and candidate results are checked;
 //! an error leaves the original state unchanged.
+//!
+//! [`WalkerParams::options`] switches single steps of this order to other rules: gravity on the floor,
+//! commands along the body axes, separate ground, rising and falling settings, impulse jumps, falling
+//! drag, contact along the floor normal, a full orientation state and unlimited terrain. The order above
+//! holds bit for bit at the default options; [`options`] gives the order with options.
 
 use super::{CharacterPolicy, StepTick};
 use crate::DetMath;
@@ -41,6 +46,13 @@ use crate::hash::{Mix, StateHash};
 use crate::linalg::Vec3;
 use crate::query::floor::{FloorKind, FloorQuery, FloorSample};
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
+
+pub mod options;
+pub use options::{
+    AccelerationRule, CommandFrame, ConditionRule, ContactRule, ControlKick, ControlParams, FallDragRule,
+    GravityRule, JumpRule, NonFiniteVelocityRule, RotationRule, SlopeCommand, TerrainLimits, TiltParams,
+    TurnParams, WalkerAttitude, WalkerOptions,
+};
 
 /// Posture selected for a character's clearance and speed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -270,6 +282,8 @@ pub struct WalkerParams {
     pub boundary: BoundaryRule,
     /// Yaw domain rule.
     pub yaw_rule: YawRule,
+    /// Opt-in rules; the default changes nothing.
+    pub options: WalkerOptions,
 }
 impl Default for WalkerParams {
     /// Neutral unit body: no speed, forces, jump, steps or snap; one-second maximum tick,
@@ -299,15 +313,18 @@ impl Default for WalkerParams {
             postures: Postures::default(),
             boundary: BoundaryRule::None,
             yaw_rule: YawRule::Unbounded,
+            options: WalkerOptions::default(),
         }
     }
 }
 
-/// One tick's command; movement is in world X/Z and yaw does not rotate it.
+/// One tick's command; movement is in world X/Z and yaw does not rotate it, unless
+/// [`CommandFrame::Body`] selects the body axes.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WalkerInput {
     /// Desired horizontal direction; its length preserves analog input up to `input_limit`.
+    /// World `[x, z]`, or `[lateral, forward]` with [`CommandFrame::Body`].
     pub movement: [f32; 2],
     /// Requested posture, subject to clearance.
     pub posture: Posture,
@@ -315,8 +332,15 @@ pub struct WalkerInput {
     pub size: f32,
     /// Jump edge; only a grounded character can jump.
     pub jump: bool,
-    /// Signed yaw velocity in radians per second.
+    /// Signed yaw velocity in radians per second; not read by [`RotationRule::Attitude`].
     pub yaw_rate: f32,
+    /// Condition factor on every speed, acceleration and steering gain, independent of `size`. One is
+    /// full condition and zero stops all control; [`ConditionRule`] sets the accepted range.
+    pub condition: f32,
+    /// Steering command for [`RotationRule::Attitude`]; one asks for the full yaw rate.
+    pub turn: f32,
+    /// Pitch command for [`RotationRule::Attitude`].
+    pub aim: f32,
 }
 impl Default for WalkerInput {
     fn default() -> Self {
@@ -326,6 +350,9 @@ impl Default for WalkerInput {
             size: 1.0,
             jump: false,
             yaw_rate: 0.0,
+            condition: 1.0,
+            turn: 0.0,
+            aim: 0.0,
         }
     }
 }
@@ -345,6 +372,9 @@ pub struct WalkerState {
     pub grounded: bool,
     /// Support sample after the last tick, or none while airborne.
     pub floor: Option<FloorSample>,
+    /// Orientation and angular rates with [`RotationRule::Attitude`], none otherwise. A tick under that
+    /// rule starts from a level body at `yaw` when this is none.
+    pub attitude: Option<WalkerAttitude>,
 }
 impl Default for WalkerState {
     fn default() -> Self {
@@ -355,6 +385,7 @@ impl Default for WalkerState {
             posture: Posture::Standing,
             grounded: false,
             floor: None,
+            attitude: None,
         }
     }
 }
@@ -371,7 +402,8 @@ pub struct LandingImpact {
 /// Observable outcome of a successful character tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WalkerReport {
-    /// First contact after free fall or jumping; not emitted on ordinary floor following.
+    /// First contact after free fall or jumping; not emitted on ordinary floor following. With
+    /// [`ContactRule::Normal`] a contact that does not come to rest reports again on the next one.
     pub landing: Option<LandingImpact>,
     /// A grounded jump was launched.
     pub jumped: bool,
@@ -542,7 +574,7 @@ impl WalkerParams {
                 }
             }
         }
-        Ok(())
+        self.options.validate()
     }
 }
 
@@ -557,10 +589,40 @@ fn length2(math: &dyn DetMath, x: f32, z: f32) -> f32 {
     DetMath::sqrt(math, x * x + z * z)
 }
 
+/// The movement command shortened to `input_limit`, and its original length.
+fn limited_command(p: &WalkerParams, input: &WalkerInput, math: &dyn DetMath) -> ([f32; 2], f32) {
+    let len = length2(math, input.movement[0], input.movement[1]);
+    let k = if len > p.input_limit {
+        p.input_limit / len
+    } else {
+        1.0
+    };
+    ([input.movement[0] * k, input.movement[1] * k], len)
+}
+
+/// The slope speed factor for a unit horizontal direction, or zeros without a command.
+fn slope_scale(rule: SlopeRule, normal: Vec3, direction: [f32; 2]) -> f32 {
+    match rule {
+        SlopeRule::None => 1.0,
+        SlopeRule::NormalY => normal.y,
+        SlopeRule::Directional {
+            offset,
+            factor,
+            min,
+            max,
+        } => det_clamp(
+            offset + factor * (direction[0] * normal.x + direction[1] * normal.z),
+            min,
+            max,
+        ),
+    }
+}
+
 /// Desired velocity before acceleration, using the speed and scaling equations in the module docs.
 ///
 /// `normal` must be an upward unit normal and inputs must already satisfy [`WalkerParams::validate`]
-/// and finite command checks. The returned Y component is zero.
+/// and finite command checks. The returned Y component is zero. This is the world-frame equation at
+/// `max_speed`: it reads neither [`WalkerParams::options`] nor [`WalkerInput::condition`].
 #[must_use]
 pub fn desired_velocity(
     p: &WalkerParams,
@@ -569,42 +631,71 @@ pub fn desired_velocity(
     normal: Vec3,
     math: &dyn DetMath,
 ) -> Vec3 {
-    let len = length2(math, input.movement[0], input.movement[1]);
-    let k = if len > p.input_limit {
-        p.input_limit / len
+    world_velocity(p, input, posture, normal, p.max_speed, math)
+}
+
+fn world_velocity(
+    p: &WalkerParams,
+    input: &WalkerInput,
+    posture: Posture,
+    normal: Vec3,
+    max_speed: f32,
+    math: &dyn DetMath,
+) -> Vec3 {
+    let ([x, z], len) = limited_command(p, input, math);
+    let direction = if len > 0.0 {
+        [input.movement[0] / len, input.movement[1] / len]
     } else {
-        1.0
+        [0.0; 2]
     };
-    let x = input.movement[0] * k;
-    let z = input.movement[1] * k;
-    let slope = match p.slope_rule {
-        SlopeRule::None => 1.0,
-        SlopeRule::NormalY => normal.y,
-        SlopeRule::Directional {
-            offset,
-            factor,
-            min,
-            max,
-        } => {
-            let (dx, dz) = if len > 0.0 {
-                (input.movement[0] / len, input.movement[1] / len)
-            } else {
-                (0.0, 0.0)
-            };
-            det_clamp(offset + factor * (dx * normal.x + dz * normal.z), min, max)
-        }
-    };
-    let speed = ((p.max_speed * p.postures.get(posture).speed_scale)
+    let slope = slope_scale(p.slope_rule, normal, direction);
+    let speed = ((max_speed * p.postures.get(posture).speed_scale)
         * size_scale(math, input.size, p.size_rule))
         * slope;
     Vec3::new(x * speed, 0.0, z * speed)
 }
 
+/// The commanded velocity along the body axes `right` and `front`.
+fn body_velocity(
+    p: &WalkerParams,
+    input: &WalkerInput,
+    posture: Posture,
+    normal: Vec3,
+    set: &ControlParams,
+    axes: (Vec3, Vec3),
+    math: &dyn DetMath,
+) -> Vec3 {
+    let (right, front) = axes;
+    let ([q, t], _) = limited_command(p, input, math);
+    let world = right.scale(q) + front.scale(t);
+    let len = length2(math, world.x, world.z);
+    let direction = if len > 0.0 {
+        [world.x / len, world.z / len]
+    } else {
+        [0.0; 2]
+    };
+    let slope = slope_scale(p.slope_rule, normal, direction);
+    let posture_scale = p.postures.get(posture).speed_scale;
+    let size = size_scale(math, input.size, p.size_rule);
+    let scaled = |speed: f32| ((speed * posture_scale) * size) * slope;
+    let along = if t >= 0.0 {
+        set.forward_speed
+    } else {
+        set.reverse_speed
+    };
+    right.scale(q * scaled(set.lateral_speed)) + front.scale(t * scaled(along))
+}
+
 /// Limit a horizontal velocity's length to `cap`, preserving Y; `cap` must be finite and nonnegative.
-/// The ratio is computed first, then multiplied into X/Z independently.
-/// The horizontal squared length must be finite; the checked step rejects larger values.
+/// The ratio is computed first, then multiplied into X/Z independently. A zero `cap` gives a zero ratio
+/// for every length, including one whose square underflows to zero.
+/// The horizontal squared length must be finite unless `cap` is zero; the checked step rejects larger
+/// values.
 #[must_use]
 pub fn capped_velocity(v: Vec3, cap: f32, math: &dyn DetMath) -> Vec3 {
+    if cap == 0.0 {
+        return Vec3::new(v.x * 0.0, v.y, v.z * 0.0);
+    }
     let len = length2(math, v.x, v.z);
     if len > cap {
         let k = cap / len;
@@ -614,21 +705,50 @@ pub fn capped_velocity(v: Vec3, cap: f32, math: &dyn DetMath) -> Vec3 {
     }
 }
 
-fn approach(v: Vec3, target: Vec3, amount: f32, rule: VelocityRule, math: &dyn DetMath) -> Vec3 {
-    if rule == VelocityRule::Desired {
-        return Vec3::new(target.x, v.y, target.z);
-    }
-    let delta = target - Vec3::new(v.x, 0.0, v.z);
-    let d = if rule == VelocityRule::PerAxis {
-        Vec3::new(
+/// The horizontal velocity change toward `target`, limited to `amount` by `rule`.
+fn limited_change(v: Vec3, target: Vec3, amount: f32, rule: VelocityRule, math: &dyn DetMath) -> Vec3 {
+    let delta = Vec3::new(target.x, 0.0, target.z) - Vec3::new(v.x, 0.0, v.z);
+    match rule {
+        VelocityRule::Desired => delta,
+        VelocityRule::PerAxis => Vec3::new(
             det_clamp(delta.x, -amount, amount),
             0.0,
             det_clamp(delta.z, -amount, amount),
-        )
-    } else {
-        capped_velocity(delta, amount, math)
-    };
-    Vec3::new(v.x + d.x, v.y, v.z + d.z)
+        ),
+        VelocityRule::Radial => capped_velocity(delta, amount, math),
+    }
+}
+
+/// `(target - v)*(1/dt)` limited to `cap` by `rule`; without support its Y component is zero.
+fn inverse_step_acceleration(
+    v: Vec3,
+    target: Vec3,
+    supported: bool,
+    cap: f32,
+    rule: VelocityRule,
+    tick: StepTick<'_>,
+) -> Result<Vec3, WalkerError> {
+    let mut delta = target - v;
+    if !supported {
+        delta.y = 0.0;
+    }
+    let a = delta.scale(1.0 / tick.dt);
+    match rule {
+        VelocityRule::Desired => Ok(a),
+        VelocityRule::PerAxis => Ok(Vec3::new(
+            det_clamp(a.x, -cap, cap),
+            det_clamp(a.y, -cap, cap),
+            det_clamp(a.z, -cap, cap),
+        )),
+        VelocityRule::Radial if cap == 0.0 => Ok(Vec3::ZERO),
+        VelocityRule::Radial => {
+            let len = DetMath::sqrt(tick.math, a.dot(a));
+            if !len.is_finite() {
+                return Err(WalkerError::BadResult);
+            }
+            Ok(if len > cap { a.scale(cap / len) } else { a })
+        }
+    }
 }
 
 fn wrap(x: f32, lo: f32, hi: f32) -> f32 {
@@ -647,7 +767,11 @@ fn checked_floor(
     if !y.is_finite() || !xz.iter().all(|v| v.is_finite()) {
         return Err(WalkerError::BadResult);
     }
-    let floor = q.floor_under(xz, y);
+    checked_sample(q.floor_under(xz, y))
+}
+
+/// Drop body-backed floors and refuse non-finite samples.
+fn checked_sample(floor: Option<FloorSample>) -> Result<Option<FloorSample>, WalkerError> {
     if let Some(f) = floor {
         if !f.y.is_finite() || !f.normal.iter().all(|v| v.is_finite()) {
             return Err(WalkerError::BadResult);
@@ -671,7 +795,8 @@ pub fn step<Q: FloorQuery + ?Sized>(
 }
 
 /// One transactional tick with a host-supplied obstacle sweep and layered floors.
-/// The obstacle hook runs once per tick, after integration and before floor/roof resolution.
+/// The obstacle hook runs once per tick, after integration and before floor/roof resolution. When
+/// [`options`] puts the contact between the two kicks, the hook sees the velocity after the first kick.
 pub fn step_with_motion<Q: FloorQuery + ?Sized, M: WalkerMotion + ?Sized>(
     p: &WalkerParams,
     q: &Q,
@@ -688,17 +813,37 @@ pub fn step_with_motion<Q: FloorQuery + ?Sized, M: WalkerMotion + ?Sized>(
     }
     if !input.movement.iter().all(|v| v.is_finite())
         || !(input.movement[0] * input.movement[0] + input.movement[1] * input.movement[1]).is_finite()
-        || !input.yaw_rate.is_finite()
+        || ![input.yaw_rate, input.turn, input.aim]
+            .into_iter()
+            .all(f32::is_finite)
         || !input.size.is_finite()
         || input.size < p.min_size
         || input.size > p.max_size
     {
         return Err(WalkerError::BadInput);
     }
-    if !finite(state.position) || !finite(state.velocity) || !state.yaw.is_finite() {
+    let o = &p.options;
+    let condition = o.condition_factor(input.condition).ok_or(WalkerError::BadInput)?;
+    let mut s = *state;
+    if !finite(s.velocity) && o.non_finite_velocity == NonFiniteVelocityRule::Zero {
+        s.velocity = Vec3::ZERO;
+    }
+    if !finite(s.position)
+        || !finite(s.velocity)
+        || !s.yaw.is_finite()
+        || s.attitude.is_some_and(|a| !a.is_finite())
+    {
         return Err(WalkerError::BadState);
     }
-    let mut s = *state;
+    let body = match o.rotation {
+        RotationRule::YawAngle => None,
+        RotationRule::Attitude { .. } => Some(
+            s.attitude
+                .unwrap_or_else(|| WalkerAttitude::level(s.yaw, tick.math))
+                .orthonormal(tick.math)
+                .ok_or(WalkerError::BadState)?,
+        ),
+    };
     let mut report = WalkerReport::default();
     let start = s.position;
     let xz = [start.x, start.z];
@@ -719,50 +864,153 @@ pub fn step_with_motion<Q: FloorQuery + ?Sized, M: WalkerMotion + ?Sized>(
         return Err(WalkerError::BadResult);
     }
     let initial = checked_floor(q, xz, start.y + p.floor_tolerance)?;
-    let supported = initial
-        .is_some_and(|f| f.normal[1] >= p.min_floor_normal_y && (start.y - f.y).abs() <= p.floor_tolerance);
+    let walkable = |f: &FloorSample| o.terrain.any_slope || f.normal[1] >= p.min_floor_normal_y;
+    let supported = initial.is_some_and(|f| walkable(&f) && (start.y - f.y).abs() <= p.floor_tolerance);
     s.grounded &= supported;
     let normal = initial.map_or(Vec3::Y, |f| Vec3::new(f.normal[0], f.normal[1], f.normal[2]));
-    let desired = desired_velocity(p, input, s.posture, normal, tick.math);
-    let accel = if input.movement == [0.0; 2] {
-        p.braking
+    let on_ground = s.grounded;
+    let falling = !on_ground && s.velocity.y < 0.0;
+    let own_set = if on_ground {
+        o.ground
+    } else if falling {
+        o.falling
     } else {
-        p.acceleration
+        o.rising
     };
-    let amount =
-        ((accel * posture.acceleration_scale) * if s.grounded { 1.0 } else { p.air_control }) * tick.dt;
-    let dx = desired.x - s.velocity.x;
-    let dz = desired.z - s.velocity.z;
-    if !finite(desired)
-        || !amount.is_finite()
-        || (p.velocity_rule == VelocityRule::Radial && !(dx * dx + dz * dz).is_finite())
-    {
+    let air = if on_ground || own_set.is_some() {
+        1.0
+    } else {
+        p.air_control
+    };
+    let set = own_set
+        .unwrap_or(ControlParams {
+            forward_speed: p.max_speed,
+            reverse_speed: p.max_speed,
+            lateral_speed: p.max_speed,
+            acceleration: p.acceleration,
+            braking: p.braking,
+            ..ControlParams::default()
+        })
+        .scaled(condition);
+    let mut desired = match o.command {
+        CommandFrame::World => world_velocity(p, input, s.posture, normal, set.forward_speed, tick.math),
+        CommandFrame::Body => {
+            let axes = body.unwrap_or_else(|| WalkerAttitude::level(s.yaw, tick.math));
+            let axes = (axes.right, axes.front);
+            body_velocity(p, input, s.posture, normal, &set, axes, tick.math)
+        }
+    };
+    if on_ground && o.slope_command == SlopeCommand::Project {
+        desired = desired - normal.scale(desired.dot(normal));
+    }
+    if !finite(desired) {
         return Err(WalkerError::BadResult);
     }
-    s.velocity = approach(s.velocity, desired, amount, p.velocity_rule, tick.math);
-    if input.jump && s.grounded && p.jump_speed > 0.0 {
-        s.velocity.y = p.jump_speed * size_scale(tick.math, input.size, p.jump_size_rule);
+    let accel = if input.movement == [0.0; 2] {
+        set.braking
+    } else {
+        set.acceleration
+    };
+    let cap = (accel * posture.acceleration_scale) * air;
+    let begin = s.velocity;
+    let mut force = Vec3::ZERO;
+    match o.acceleration {
+        AccelerationRule::VelocityChange => {
+            let amount = cap * tick.dt;
+            let dx = desired.x - begin.x;
+            let dz = desired.z - begin.z;
+            if !amount.is_finite()
+                || (p.velocity_rule == VelocityRule::Radial
+                    && amount != 0.0
+                    && !(dx * dx + dz * dz).is_finite())
+            {
+                return Err(WalkerError::BadResult);
+            }
+            let change = limited_change(begin, desired, amount, p.velocity_rule, tick.math);
+            if o.control_kick == ControlKick::Split {
+                force = change.scale(1.0 / tick.dt);
+            } else if p.velocity_rule == VelocityRule::Desired {
+                s.velocity = Vec3::new(desired.x, begin.y, desired.z);
+            } else {
+                s.velocity = Vec3::new(begin.x + change.x, begin.y, begin.z + change.z);
+            }
+        }
+        AccelerationRule::InverseStep => {
+            let a = inverse_step_acceleration(begin, desired, on_ground, cap, p.velocity_rule, tick)?;
+            if o.control_kick == ControlKick::Split {
+                force = a;
+            } else {
+                s.velocity += a.scale(tick.dt);
+            }
+        }
+    }
+    let jump_speed = p.jump_speed * condition;
+    if input.jump && on_ground && jump_speed > 0.0 {
         s.grounded = false;
         report.jumped = true
     }
     let was_grounded = s.grounded;
-    let a = if s.grounded { 0.0 } else { -p.gravity };
+    let fall = if was_grounded && o.gravity == GravityRule::Unsupported {
+        0.0
+    } else {
+        -p.gravity
+    };
+    force += Vec3::new(0.0, fall, 0.0);
+    if falling {
+        match o.fall_drag {
+            FallDragRule::None => {}
+            FallDragRule::Vertical { coefficient } => {
+                force += Vec3::Y.scale((coefficient * begin.y) * begin.y);
+            }
+            FallDragRule::BodyUp { coefficient } => {
+                let up = body.map_or(Vec3::Y, |b| b.up);
+                let speed = DetMath::sqrt(tick.math, begin.dot(begin));
+                force += up.scale((coefficient * speed) * det_max(-begin.dot(up), 0.0));
+            }
+        }
+    }
+    if report.jumped {
+        let speed = jump_speed * size_scale(tick.math, input.size, p.jump_size_rule);
+        match o.jump {
+            JumpRule::SetVertical => s.velocity.y = speed,
+            JumpRule::Impulse {
+                normal_weight,
+                up_weight,
+            } => {
+                let direction = normal.scale(normal_weight) + Vec3::Y.scale(up_weight);
+                let direction = options::unit(direction, tick.math).ok_or(WalkerError::BadResult)?;
+                force += direction.scale(speed / tick.dt);
+            }
+        }
+    }
+    // Without a horizontal acceleration the kicks touch only Y, which leaves the sign of a zero in X/Z.
+    let vector_kicks = o.vector_kicks();
+    let kick = |v: &mut Vec3, h: f32| {
+        if vector_kicks {
+            *v += force.scale(h);
+        } else {
+            v.y += fall * h;
+        }
+    };
     let first = tick.dt * p.split_fraction;
     let second = tick.dt * (1.0 - p.split_fraction);
+    let late_kick = p.integration == IntegrationRule::KickDriftKick && o.contact_between_kicks();
     let mut pos = s.position;
     match p.integration {
         IntegrationRule::KickDriftKick => {
-            s.velocity.y += a * first;
+            kick(&mut s.velocity, first);
             pos += s.velocity.scale(tick.dt);
-            s.velocity.y += a * second;
+            if !late_kick {
+                kick(&mut s.velocity, second);
+            }
         }
         IntegrationRule::DriftKickDrift => {
             pos += s.velocity.scale(first);
-            s.velocity.y += a * tick.dt;
+            kick(&mut s.velocity, tick.dt);
             pos += s.velocity.scale(second);
         }
         IntegrationRule::SemiImplicit => {
-            s.velocity.y += a * tick.dt;
+            kick(&mut s.velocity, tick.dt);
             pos += s.velocity.scale(tick.dt);
         }
     }
@@ -801,45 +1049,89 @@ pub fn step_with_motion<Q: FloorQuery + ?Sized, M: WalkerMotion + ?Sized>(
             pos.z = wrap(pos.z, min[1], max[1]);
         }
     }
-    let query_y = if was_grounded {
-        start.y + p.step_up * input.size
+    let step_up = p.step_up * input.size;
+    let far = [pos.x, pos.z];
+    // The rise an unsupported character may land on within one tick.
+    let reach = if o.terrain.any_step || o.contact != ContactRule::Level {
+        det_max(p.floor_tolerance, step_up)
     } else {
-        det_max(start.y, pos.y) + p.floor_tolerance
+        p.floor_tolerance
     };
-    let floor = checked_floor(q, [pos.x, pos.z], query_y)?;
+    let floor = if !was_grounded {
+        checked_floor(q, far, det_max(start.y, pos.y) + reach)?
+    } else if o.terrain.any_step {
+        checked_sample(q.nearest_floor(far, pos.y))?
+    } else {
+        checked_floor(q, far, start.y + step_up)?
+    };
     s.floor = None;
     s.grounded = false;
     if let Some(f) = floor {
-        let walkable = f.normal[1] >= p.min_floor_normal_y;
+        let walkable = walkable(&f);
+        let n = Vec3::new(f.normal[0], f.normal[1], f.normal[2]);
         let rise = f.y - start.y;
-        let following =
-            was_grounded && walkable && rise <= p.step_up * input.size && rise >= -(p.snap_down * input.size);
-        let crossed = !was_grounded
-            && s.velocity.y <= 0.0
-            && f.y <= start.y + p.floor_tolerance
-            && pos.y <= f.y + p.floor_tolerance;
-        if walkable && (following || crossed) {
-            if !was_grounded {
-                let n = Vec3::new(f.normal[0], f.normal[1], f.normal[2]);
-                report.landing = Some(LandingImpact {
-                    speed: det_max(-s.velocity.dot(n), 0.0),
-                    normal: n,
-                });
+        let low_enough = o.terrain.any_step
+            || if was_grounded {
+                rise <= step_up
+            } else {
+                f.y <= start.y + reach
+            };
+        let in_snap = o.terrain.any_snap || rise >= -(p.snap_down * input.size);
+        let impact = LandingImpact {
+            speed: det_max(-s.velocity.dot(n), 0.0),
+            normal: n,
+        };
+        let mut blocked = was_grounded && (!low_enough || !walkable);
+        match o.contact {
+            ContactRule::Level => {
+                let following = was_grounded && in_snap;
+                let crossed = !was_grounded && s.velocity.y <= 0.0 && pos.y <= f.y + p.floor_tolerance;
+                if walkable && low_enough && (following || crossed) {
+                    if !was_grounded {
+                        report.landing = Some(impact);
+                    }
+                    pos.y = f.y;
+                    s.velocity.y = 0.0;
+                    s.grounded = true;
+                    s.floor = Some(f);
+                }
             }
-            pos.y = f.y;
-            s.velocity.y = 0.0;
-            s.grounded = true;
-            s.floor = Some(f);
-        } else if was_grounded && (rise > p.step_up * input.size || !walkable) {
-            pos.x = start.x;
-            pos.z = start.z;
-            pos.y = start.y;
+            ContactRule::Normal { rest_speed } => {
+                let touching = low_enough && pos.y <= f.y;
+                let follows = o.terrain.any_snap || p.snap_down > 0.0;
+                let following = was_grounded && follows && in_snap;
+                if !blocked && (touching || following) {
+                    pos.y = f.y;
+                    let inward = s.velocity.dot(n);
+                    if inward < 0.0 || !touching {
+                        s.velocity -= n.scale(inward);
+                    }
+                    if !was_grounded && !report.jumped && walkable && inward < 0.0 {
+                        report.landing = Some(impact);
+                    }
+                    let rests = !touching || s.velocity.dot(n) < rest_speed;
+                    if walkable && !report.jumped && rests {
+                        s.grounded = true;
+                        s.floor = Some(f);
+                    }
+                }
+            }
+        }
+        blocked &= !s.grounded;
+        if blocked {
+            pos = start;
             s.velocity.x = 0.0;
             s.velocity.z = 0.0;
+            if late_kick || vector_kicks || o.contact != ContactRule::Level {
+                s.velocity.y = 0.0;
+            }
             s.floor = initial;
             s.grounded = supported;
             report.blocked = true;
         }
+    }
+    if late_kick && !report.blocked {
+        kick(&mut s.velocity, second);
     }
     let roof = q.ceiling_over([pos.x, pos.z], start.y);
     if let Some(roof) = roof {
@@ -856,7 +1148,39 @@ pub fn step_with_motion<Q: FloorQuery + ?Sized, M: WalkerMotion + ?Sized>(
         }
     }
     s.position = pos;
-    s.yaw += input.yaw_rate * tick.dt;
+    match (o.rotation, body) {
+        (
+            RotationRule::Attitude {
+                max_rate,
+                tilt_up_weight,
+            },
+            Some(body),
+        ) => {
+            let ([lateral, forward], _) = limited_command(p, input, tick.math);
+            let reference = if on_ground {
+                options::unit(normal + Vec3::Y.scale(tilt_up_weight), tick.math)
+                    .ok_or(WalkerError::BadResult)?
+            } else {
+                Vec3::Y
+            };
+            let steering = options::Steering {
+                lateral,
+                forward,
+                turn: input.turn,
+                aim: input.aim,
+                reference,
+                max_rate,
+                dt: tick.dt,
+            };
+            let turned = options::steer(body, &set, steering, tick.math).ok_or(WalkerError::BadResult)?;
+            s.yaw = DetMath::atan2(tick.math, turned.front.x, turned.front.z);
+            s.attitude = Some(turned);
+        }
+        _ => {
+            s.yaw += input.yaw_rate * tick.dt;
+            s.attitude = None;
+        }
+    }
     s.yaw = match p.yaw_rule {
         YawRule::Unbounded => s.yaw,
         YawRule::Clamp { min, max } => det_clamp(s.yaw, min, max),
@@ -865,6 +1189,7 @@ pub fn step_with_motion<Q: FloorQuery + ?Sized, M: WalkerMotion + ?Sized>(
     if !finite(s.position)
         || !finite(s.velocity)
         || !s.yaw.is_finite()
+        || s.attitude.is_some_and(|a| !a.is_finite())
         || report.landing.is_some_and(|impact| !impact.speed.is_finite())
     {
         return Err(WalkerError::BadResult);
@@ -875,7 +1200,7 @@ pub fn step_with_motion<Q: FloorQuery + ?Sized, M: WalkerMotion + ?Sized>(
 
 impl DetState for WalkerState {
     const STATE_TAG: [u8; 8] = *b"charwalk";
-    const STATE_VERSION: u32 = 1;
+    const STATE_VERSION: u32 = 2;
     fn save(&self, w: &mut DetWriter) {
         self.position.save(w);
         self.velocity.save(w);
@@ -885,6 +1210,10 @@ impl DetState for WalkerState {
         w.bool(self.floor.is_some());
         if let Some(f) = self.floor {
             f.save(w)
+        }
+        w.bool(self.attitude.is_some());
+        if let Some(a) = self.attitude {
+            a.save(w)
         }
     }
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
@@ -899,6 +1228,11 @@ impl DetState for WalkerState {
             } else {
                 None
             },
+            attitude: if r.bool()? {
+                Some(WalkerAttitude::load(r)?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -910,11 +1244,15 @@ impl StateHash for WalkerState {
         m.u64(self.posture as u64);
         self.grounded.hash_into(m);
         self.floor.hash_into(m);
+        // An absent orientation adds nothing, so states without one keep their hashes.
+        if let Some(a) = self.attitude {
+            a.hash_into(m);
+        }
     }
 }
 impl DetState for WalkerParams {
     const STATE_TAG: [u8; 8] = *b"charparm";
-    const STATE_VERSION: u32 = 1;
+    const STATE_VERSION: u32 = 2;
     fn save(&self, w: &mut DetWriter) {
         w.put(self)
     }
@@ -926,7 +1264,96 @@ impl DetState for WalkerParams {
 }
 impl StateHash for WalkerParams {
     fn hash_into(&self, m: &mut Mix) {
-        m.fold(self);
+        let Self {
+            max_speed,
+            acceleration,
+            braking,
+            air_control,
+            gravity,
+            jump_speed,
+            step_up,
+            snap_down,
+            min_floor_normal_y,
+            floor_tolerance,
+            input_limit,
+            min_size,
+            max_size,
+            max_dt,
+            split_fraction,
+            integration,
+            velocity_rule,
+            size_rule,
+            jump_size_rule,
+            slope_rule,
+            postures,
+            boundary,
+            yaw_rule,
+            options,
+        } = self;
+        for scalar in [
+            max_speed,
+            acceleration,
+            braking,
+            air_control,
+            gravity,
+            jump_speed,
+            step_up,
+            snap_down,
+            min_floor_normal_y,
+            floor_tolerance,
+            input_limit,
+            min_size,
+            max_size,
+            max_dt,
+            split_fraction,
+        ] {
+            m.fold(scalar);
+        }
+        m.fold(integration);
+        m.fold(velocity_rule);
+        m.fold(size_rule);
+        m.fold(jump_size_rule);
+        m.fold(slope_rule);
+        m.fold(postures);
+        m.fold(boundary);
+        m.fold(yaw_rule);
+        // Default options add nothing, so settings without options keep their hashes.
+        if *options != WalkerOptions::default() {
+            m.fold(options);
+        }
+    }
+}
+impl DetState for WalkerInput {
+    const STATE_TAG: [u8; 8] = *b"charinpt";
+    const STATE_VERSION: u32 = 2;
+    fn save(&self, w: &mut DetWriter) {
+        w.put(self)
+    }
+    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        r.take()
+    }
+}
+impl StateHash for WalkerInput {
+    fn hash_into(&self, m: &mut Mix) {
+        let Self {
+            movement,
+            posture,
+            size,
+            jump,
+            yaw_rate,
+            condition,
+            turn,
+            aim,
+        } = self;
+        m.fold(movement);
+        m.fold(posture);
+        m.fold(size);
+        m.fold(jump);
+        m.fold(yaw_rate);
+        // Neutral values add nothing, so commands without them keep their hashes.
+        if [*condition, *turn, *aim] != [1.0, 0.0, 0.0] {
+            m.fold(&[*condition, *turn, *aim]);
+        }
     }
 }
 
@@ -953,7 +1380,8 @@ saved_settings! {
     VelocityRule => b"charvelr",
     BoundaryRule => b"charbndr",
     YawRule => b"charyawr",
-    WalkerInput => b"charinpt",
+    WalkerOptions => b"charopts",
+    ControlParams => b"charctrl",
 }
 
 impl DetState for LandingImpact {

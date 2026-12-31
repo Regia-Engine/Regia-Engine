@@ -224,3 +224,44 @@ fn import_and_path_globs_do_not_allocate_per_match() {
         "40 matches of 32 rules allocated {allocs} times ({bytes} bytes)"
     );
 }
+
+/// A signature file over its 4 KiB cap in the install directory is refused by its length. It was
+/// read whole first, so its size was the memory the start of a game took.
+#[test]
+fn an_oversized_signature_file_is_not_read_into_memory() {
+    use regia_asset::content::{
+        ContentManifest, ContentTrust, MAX_SIGNATURE_BYTES, SignaturePolicy, format_public_key,
+    };
+    let _alone = regia_test_utils::alloc_counter::exclusive();
+    let dir = regia_test_utils::unique_temp_dir("signature-cap");
+    let trust =
+        ContentTrust::new(SignaturePolicy::Required, vec![format_public_key(&[7; 32])]).expect("trust");
+    for (file, signature) in [
+        ("hats.chunk.ron", "hats.chunk.ron.sig"),
+        ("content-manifest.adopted.ron", "content-manifest.adopted.ron.sig"),
+    ] {
+        std::fs::write(dir.join(file), b"()").expect("signed file");
+        std::fs::File::create(dir.join(signature))
+            .and_then(|file| file.set_len(32 << 20))
+            .expect("sparse signature");
+    }
+    let mut manifest = ContentManifest::new("build", "linux");
+    let mut skipped = Vec::new();
+    let (bytes, _) = measured(|| skipped = manifest.add_signed_chunk_entries(&dir, Some(&trust)));
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(bytes < 1 << 20, "the chunk entry's signature took {bytes} bytes");
+    assert!(
+        skipped[0].contains("signature") && skipped[0].contains(&MAX_SIGNATURE_BYTES.to_string()),
+        "{skipped:?}"
+    );
+    let packaged = manifest.clone();
+    let (bytes, _) = measured(|| {
+        let kept = ContentManifest::prefer_adopted(&dir, packaged, b"packaged", Some(&trust));
+        assert_eq!(kept.build_id, "build");
+    });
+    assert!(
+        bytes < 1 << 20,
+        "the adopted manifest's signature took {bytes} bytes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

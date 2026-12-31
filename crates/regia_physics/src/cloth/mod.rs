@@ -82,16 +82,25 @@
 use std::collections::BTreeMap;
 
 use regia_app::prelude::*;
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Isometry, Vec3, det_atan2};
 use regia_ecs::spawn_order::SpawnKey;
 use thiserror::Error;
 use tracing::{debug_span, warn};
 
 pub mod asset;
+pub mod fabric;
+mod flexure;
+pub mod garment;
+pub mod learned;
 pub mod lod;
 pub mod maps;
+mod membrane;
 pub mod presets;
+pub mod preview;
+pub mod remesh_tear;
 pub mod selfcol;
+pub mod sew;
 pub mod skin;
 pub mod snapshot;
 pub mod soft;
@@ -100,9 +109,16 @@ mod vtcol;
 pub mod wind;
 
 pub use asset::{ClothAsset, ClothParams, ClothSource, SoftAsset, SoftSource};
+pub use fabric::{FABRICS, Fabric, FabricLayer, Interlining, UnknownFabric, fabric_by_name};
+pub use garment::{GarmentError, GarmentSource};
 pub use lod::{ClothState, LOD_OFF, LodLevel};
 pub use maps::{MapEdit, apply_map_edit, transfer_maps};
 pub use presets::{ClothPreset, GridEdge, PresetRow, UnknownPreset};
+pub use preview::{BodyProxy, ClothPreview, PreviewBody};
+pub use remesh_tear::{
+    ClothRemeshTear, DEFAULT_MAX_ADDED_PARTICLES, RemeshTearParams, RemeshTearStats, SplitVertexLineage,
+};
+pub use sew::{SewPhase, SewReport};
 pub use skin::{PoseMaps, PoseTarget};
 pub use snapshot::{SnapshotKind, SnapshotShape, WorldSnapshot};
 pub use soft::{Plasticity, SoftModel, SoftParams, SoftSet, SoftSolver};
@@ -140,6 +156,12 @@ pub const STRAIN_CAP_SWEEPS: u32 = 16;
 /// Input a [`ClothSolver`] rejected. A rejected call changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ClothError {
+    /// The learned solver's device refused or lost the work.
+    #[error("cloth: {reason}")]
+    Backend {
+        /// What went wrong.
+        reason: String,
+    },
     /// A value was NaN or infinite.
     #[error("cloth: {what} is not finite")]
     NonFinite {
@@ -252,6 +274,9 @@ pub enum ClothError {
         /// Newest version this build reads.
         supported: u32,
     },
+    /// A garment without a stitch that can close was to be sewn.
+    #[error("cloth: nothing to sew: the garment has no stitch with an end that can move")]
+    NoSeams,
 }
 
 impl ClothError {
@@ -267,6 +292,7 @@ impl ClothError {
             Self::RepeatedParticle { .. } => "cloth_repeated_particle",
             Self::Degenerate { .. } => "cloth_degenerate",
             Self::InvalidConfig { .. } => "cloth_invalid_config",
+            Self::Backend { .. } => "cloth_solver_fault",
             Self::PoseSizeMismatch { .. } => "cloth_pose_size_mismatch",
             Self::BadBlend => "cloth_bad_blend",
             Self::BadParam { .. } => "cloth_bad_param",
@@ -277,6 +303,7 @@ impl ClothError {
             Self::SnapshotTooLarge { .. } => "cloth_snapshot_too_large",
             Self::AssetInvalid { .. } => "cloth_asset_invalid",
             Self::UnsupportedVersion { .. } => "cloth_unsupported_version",
+            Self::NoSeams => "cloth_sew_no_seams",
         }
     }
 }
@@ -503,7 +530,13 @@ struct DistanceConstraint {
     lambda: f32,
     /// `false` once torn (spec 55 § 2.5).
     active: bool,
+    /// Whether tearing may cut it; a garment's stitches are held apart from the fabric's edges.
+    tears: bool,
 }
+
+/// Compliance of a link that only measures its length for tearing and tethers. Its time-scaled
+/// compliance overflows for every substep under a second, which [`xpbd_alpha`] skips.
+const MEASURED_ONLY: f32 = f32::MAX;
 
 /// Dihedral bending across the shared edge `a`–`b` of triangles `(a, b, c)` and `(a, b, d)`.
 #[derive(Debug, Clone, Copy)]
@@ -963,6 +996,8 @@ pub struct ClothSolver {
     contacts: Vec<Contact>,
     distance: Vec<DistanceConstraint>,
     bends: Vec<BendConstraint>,
+    /// In-plane elasticity per triangle, for garments (`docs/formats/garment.md`).
+    membranes: Vec<membrane::Membrane>,
     colliders: Vec<ClothCollider>,
     /// Previous shapes for this fixed step (`set_collider_previous`), consumed by the step.
     collider_prev: Vec<Option<ClothCollider>>,
@@ -1005,6 +1040,8 @@ pub struct ClothSolver {
     paused_steps: u32,
     torn: usize,
     torn_events: Vec<ClothTorn>,
+    /// Stress-guided re-meshed tearing state (spec 55 § 2.5, ADR-17299).
+    remesh: remesh_tear::RemeshState,
     teleports: u64,
     /// Soft-body model ([`SoftSolver`]); `None` for cloth and ropes.
     soft: Option<Box<soft::SoftState>>,
@@ -1014,6 +1051,11 @@ pub struct ClothSolver {
     last_contacts: usize,
     /// Runaway guard (ADR-3273).
     guard: GuardState,
+    /// Bending in N·m per triangle; layers without a fabric have [`BendConstraint`]s instead.
+    flexures: Vec<flexure::Flexure>,
+    sew: Option<Box<sew::SewState>>,
+    /// Per particle the inverse mass it gets back when it thaws; empty while nothing is frozen.
+    frozen: Vec<Option<f32>>,
 }
 
 impl ClothSolver {
@@ -1031,6 +1073,7 @@ impl ClothSolver {
             contacts: Vec::new(),
             distance: Vec::new(),
             bends: Vec::new(),
+            membranes: Vec::new(),
             colliders: Vec::new(),
             collider_prev: Vec::new(),
             collider_from: Vec::new(),
@@ -1064,6 +1107,7 @@ impl ClothSolver {
             paused_steps: 0,
             torn: 0,
             torn_events: Vec::new(),
+            remesh: remesh_tear::RemeshState::default(),
             teleports: 0,
             soft: None,
             accumulator: 0.0,
@@ -1071,6 +1115,9 @@ impl ClothSolver {
             dropped_steps: 0,
             last_contacts: 0,
             guard: GuardState::default(),
+            flexures: Vec::new(),
+            sew: None,
+            frozen: Vec::new(),
         })
     }
 
@@ -1144,6 +1191,34 @@ impl ClothSolver {
         self.rest.push(position);
         self.contacts.push(Contact::default());
         self.wind_accel.push(Vec3::ZERO);
+        self.remesh.push_particle_uv([position.x, position.y]);
+        // Every filled per-particle array grows with the particles; the values are those of an empty map.
+        if !self.step_start.is_empty() {
+            self.step_start.push(position);
+        }
+        if !self.layers.is_empty() {
+            self.layers.push(0);
+        }
+        if !self.pose.slack.is_empty() {
+            self.pose.slack.push(0.0);
+        }
+        if !self.pose.damping.is_empty() {
+            self.pose.damping.push(0.0);
+            self.pose.damping_lambda.push(Vec3::ZERO);
+        }
+        if let Some(maps) = &mut self.pose.maps {
+            for (map, neutral) in [
+                (&mut maps.reach, f32::INFINITY),
+                (&mut maps.standoff, f32::INFINITY),
+                (&mut maps.pose_pull, 0.0),
+                (&mut maps.sim_mix, 1.0),
+                (&mut maps.mass_scale, 1.0),
+            ] {
+                if !map.is_empty() {
+                    map.push(neutral);
+                }
+            }
+        }
         if self.pose.maps.is_some() {
             self.pose.base_inv_mass.push(inv_mass);
             self.pose.pull_lambda.push(0.0);
@@ -1169,6 +1244,7 @@ impl ClothSolver {
     fn topology_changed(&mut self) {
         self.tethers_valid = false;
         self.selfcol.invalidate();
+        self.remesh.prepared = false;
         // A last-good copy of another topology is no state to go back to (ADR-3273).
         self.guard.good.clear();
     }
@@ -1211,6 +1287,7 @@ impl ClothSolver {
             compliance,
             lambda: 0.0,
             active: true,
+            tears: true,
         });
         self.topology_changed();
         Ok(self.distance.len() - 1)
@@ -1245,6 +1322,83 @@ impl ClothSolver {
         Ok(self.bends.len() - 1)
     }
 
+    /// Adds a distance constraint with its own rest length that tearing never cuts: a stitch.
+    fn add_stitch(&mut self, a: usize, b: usize, rest: f32, compliance: f32) -> Result<usize, ClothError> {
+        let index = self.add_distance(a, b, compliance)?;
+        let link = &mut self.distance[index];
+        link.rest = non_negative(rest, "rest length")?;
+        link.tears = false;
+        Ok(index)
+    }
+
+    /// Adds a fabric edge that is measured (tearing, tethers) and not projected: the membrane
+    /// constraints of its triangles hold it.
+    fn add_measured_edge(&mut self, a: usize, b: usize, rest: f32) -> Result<usize, ClothError> {
+        let rest = non_negative(rest, "rest length")?;
+        let index = self.add_distance(a, b, MEASURED_ONLY)?;
+        self.distance[index].rest = rest;
+        Ok(index)
+    }
+
+    /// Adds a bending constraint like [`Self::add_bend`] with its own rest angle in radians.
+    fn add_bend_at(
+        &mut self,
+        ids: [usize; 4],
+        rest_angle: f32,
+        compliance: f32,
+    ) -> Result<usize, ClothError> {
+        let rest_angle = finite(rest_angle, "rest angle")?;
+        let [a, b, c, d] = ids;
+        let index = self.add_bend(a, b, c, d, compliance)?;
+        self.bends[index].rest_angle = rest_angle;
+        Ok(index)
+    }
+
+    /// Adds the membrane constraint of a triangle already in the solver.
+    fn add_membrane(&mut self, membrane: membrane::Membrane) -> Result<(), ClothError> {
+        self.check_distinct(&membrane.ids)?;
+        self.membranes.push(membrane);
+        Ok(())
+    }
+
+    /// Adds the bending constraint of a triangle already in the solver.
+    fn add_flexure(&mut self, mut flexure: flexure::Flexure) -> Result<(), ClothError> {
+        for &index in flexure.ids() {
+            self.check_particle(index)?;
+        }
+        flexure.rest_friction(&self.particles);
+        self.flexures.push(flexure);
+        Ok(())
+    }
+
+    /// Bending friction starts from the present shape after the cloth was moved.
+    fn rest_friction(&mut self) {
+        for flexure in &mut self.flexures {
+            flexure.rest_friction(&self.particles);
+        }
+    }
+
+    /// Slack in meters and damping in seconds of the soft attachment per particle (both empty, or
+    /// one per particle).
+    fn set_attachment(&mut self, slack: Vec<f32>, damping: Vec<f32>) -> Result<(), ClothError> {
+        for (map, values) in [("attach_slack", &slack), ("attach_damping", &damping)] {
+            if !values.is_empty() && values.len() != self.particles.len() {
+                return Err(ClothError::MapSizeMismatch {
+                    map,
+                    len: values.len(),
+                    expected: self.particles.len(),
+                });
+            }
+            for &value in values {
+                non_negative(value, map)?;
+            }
+        }
+        self.pose.damping_lambda = vec![Vec3::ZERO; damping.len()];
+        self.pose.slack = slack;
+        self.pose.damping = damping;
+        Ok(())
+    }
+
     fn positions_of(&self, ids: [usize; 4]) -> [Vec3; 4] {
         ids.map(|i| self.particles[i].position)
     }
@@ -1269,11 +1423,7 @@ impl ClothSolver {
             *base = inv_mass;
         }
         let effective = self.pose.effective_inv_mass(index, inv_mass);
-        let particle = &mut self.particles[index];
-        particle.inv_mass = effective;
-        if effective == 0.0 {
-            particle.velocity = Vec3::ZERO;
-        }
+        self.put_inv_mass(index, effective);
         self.tethers_valid = false;
         Ok(())
     }
@@ -1375,6 +1525,13 @@ impl ClothSolver {
             }
         }
         let at = |column: usize, row: usize| first + row * columns + column;
+        let max_col = (columns - 1) as f32;
+        let max_row = (rows - 1) as f32;
+        for row in 0..rows {
+            for column in 0..columns {
+                self.remesh.uvs[at(column, row)] = [column as f32 / max_col, row as f32 / max_row];
+            }
+        }
 
         // Triangles (two per quad, split along the (c, r)-(c+1, r+1) diagonal) and the
         // distance links. Indices are valid and distinct by construction.
@@ -1397,6 +1554,12 @@ impl ClothSolver {
                     self.triangles.push([p00, p10, p11]);
                     self.triangles.push([p00, p11, p01]);
                     self.hidden.extend([false, false]);
+                    let pat1 =
+                        remesh_tear::flatten_triangle_3d([self.rest[p00], self.rest[p10], self.rest[p11]]);
+                    let pat2 =
+                        remesh_tear::flatten_triangle_3d([self.rest[p00], self.rest[p11], self.rest[p01]]);
+                    self.remesh.push_triangle_meta(pat1, 0.0, None, 0);
+                    self.remesh.push_triangle_meta(pat2, 0.0, None, 0);
                 }
             }
         }
@@ -1475,6 +1638,7 @@ impl ClothSolver {
             compliance,
             lambda: 0.0,
             active: true,
+            tears: true,
         });
     }
 
@@ -1485,9 +1649,13 @@ impl ClothSolver {
         self.contacts.truncate(len);
         self.wind_accel.truncate(len);
         self.layers.truncate(len);
+        self.remesh.truncate_particles(len);
         if self.pose.maps.is_some() {
             self.pose.base_inv_mass.truncate(len);
             self.pose.pull_lambda.truncate(len);
+            self.pose.slack.truncate(len);
+            self.pose.damping.truncate(len);
+            self.pose.damping_lambda.truncate(len);
         }
     }
 
@@ -1499,8 +1667,21 @@ impl ClothSolver {
     /// # Errors
     /// [`ClothError::NonFinite`] or [`ClothError::Negative`] for `dt`; nothing changes then.
     pub fn step(&mut self, dt: f32) -> Result<u32, ClothError> {
-        let dt = non_negative(dt, "dt")?;
         let _span = debug_span!("cloth_step", particles = self.particles.len()).entered();
+        let mut ran = 0;
+        if self.begin_steps(dt)? {
+            while self.next_step_due(ran) {
+                self.fixed_step(self.config.time_step);
+                self.accumulator -= self.config.time_step;
+                ran += 1;
+            }
+        }
+        Ok(ran)
+    }
+
+    /// Adds `dt` to the time to simulate. `false` while paused, where the time is only counted.
+    fn begin_steps(&mut self, dt: f32) -> Result<bool, ClothError> {
+        let dt = non_negative(dt, "dt")?;
         let fixed = self.config.time_step;
         self.accumulator += dt;
         if self.state == ClothState::Paused {
@@ -1510,25 +1691,29 @@ impl ClothSolver {
             if !(0.0..fixed).contains(&self.accumulator) {
                 self.accumulator = 0.0;
             }
-            return Ok(0);
+            return Ok(false);
         }
-        let mut ran = 0;
-        while self.accumulator >= fixed {
-            if ran == self.config.max_steps_per_call {
-                let whole = (self.accumulator / fixed).floor();
-                // `as` saturates for huge frames, which is what the counter wants.
-                self.dropped_steps = self.dropped_steps.saturating_add(whole as u64);
-                self.accumulator -= whole * fixed;
-                if !(0.0..fixed).contains(&self.accumulator) {
-                    self.accumulator = 0.0;
-                }
-                break;
+        Ok(true)
+    }
+
+    /// Whether another fixed step is due after `ran` of this call. Time past the most steps of one
+    /// call is dropped and counted.
+    fn next_step_due(&mut self, ran: u32) -> bool {
+        let fixed = self.config.time_step;
+        if self.accumulator < fixed {
+            return false;
+        }
+        if ran == self.config.max_steps_per_call {
+            let whole = (self.accumulator / fixed).floor();
+            // `as` saturates for huge frames, which is what the counter wants.
+            self.dropped_steps = self.dropped_steps.saturating_add(whole as u64);
+            self.accumulator -= whole * fixed;
+            if !(0.0..fixed).contains(&self.accumulator) {
+                self.accumulator = 0.0;
             }
-            self.fixed_step(fixed);
-            self.accumulator -= fixed;
-            ran += 1;
+            return false;
         }
-        Ok(ran)
+        true
     }
 
     /// Runs exactly `count` fixed steps now, also while [`ClothState::Paused`] (agent
@@ -1565,6 +1750,9 @@ impl ClothSolver {
             self.step_start.clear();
             self.step_start.extend(self.particles.iter().map(|p| p.position));
         }
+        if let Some(sew) = self.sew.as_deref() {
+            sew.before_step(&mut self.distance, &self.particles, step);
+        }
         let substeps = self.effective_substeps();
         let h = step / substeps as f32;
         for k in 0..substeps {
@@ -1580,10 +1768,16 @@ impl ClothSolver {
         // The guard first: a faulted step is undone wholesale (positions, previous, reaction
         // impulses), and tearing only ever acts on a state that passed — otherwise a blown step
         // would cut links the restore never brings back (ADR-3273, rescue fix).
-        self.guard_check();
-        self.tear();
+        if self.guard_check() {
+            self.tear();
+        }
         if let Some(model) = self.soft.as_deref_mut() {
             model.after_step(&self.particles);
+        }
+        if let Some(sew) = self.sew.as_deref_mut()
+            && sew.after_step(&mut self.distance, &self.particles)
+        {
+            self.tethers_valid = false;
         }
         self.consume_inputs();
         self.advance_state();
@@ -1613,6 +1807,15 @@ impl ClothSolver {
                 }
                 self.selfcol.prepare(self.particles.len(), &edges, rings);
             }
+        }
+        if self.remesh.params.is_some() && !self.remesh.prepared {
+            self.remesh.prepare(
+                &self.particles,
+                &self.rest,
+                &self.triangles,
+                &self.hidden,
+                &self.layers,
+            );
         }
     }
 
@@ -1795,12 +1998,18 @@ impl ClothSolver {
     }
 
     fn substep(&mut self, h: f32, t0: f32, t1: f32) {
-        let gravity = self.tuning.gravity(self.config.gravity);
-        let damping = if self.state == ClothState::Settling {
+        let mut gravity = self.tuning.gravity(self.config.gravity);
+        let mut damping = if self.state == ClothState::Settling {
             2.0 * self.config.damping
         } else {
             self.config.damping
         };
+        if let Some(sew) = self.sew.as_deref() {
+            damping += sew.damping();
+            if !sew.gravity() {
+                gravity = Vec3::ZERO;
+            }
+        }
         let damp = (1.0 - damping * h).max(0.0);
         let bound = self.pose.maps.is_some() && self.pose.has_targets();
 
@@ -1812,12 +2021,12 @@ impl ClothSolver {
             && let (Some(r0), Some(r1)) = (self.pose.root_at(t0), self.pose.root_at(t1))
         {
             let keep = 1.0 - self.tuning.inertia_scale;
-            let rotate = r1.rotation * r0.rotation.inverse();
+            let rotate = quat_mul(r1.rotation, r0.rotation.inverse());
             for p in &mut self.particles {
                 if p.inv_mass > 0.0 {
-                    let moved = rotate * (p.position - r0.translation) + r1.translation;
+                    let moved = quat_rotate(rotate, p.position - r0.translation) + r1.translation;
                     p.position += (moved - p.position) * keep;
-                    p.velocity = p.velocity + (rotate * p.velocity - p.velocity) * keep;
+                    p.velocity = p.velocity + (quat_rotate(rotate, p.velocity) - p.velocity) * keep;
                 }
             }
         }
@@ -1847,6 +2056,7 @@ impl ClothSolver {
         if bound && let Some(maps) = &self.pose.maps {
             for (i, p) in self.particles.iter_mut().enumerate() {
                 if maps.reach_of(i) == 0.0
+                    && !self.frozen.get(i).is_some_and(Option::is_some)
                     && let Some(target) = self.pose.sub.get(i)
                 {
                     p.position = target.position;
@@ -1866,7 +2076,14 @@ impl ClothSolver {
         for c in &mut self.bends {
             c.lambda = 0.0;
         }
+        for m in &mut self.membranes {
+            m.reset();
+        }
+        for f in &mut self.flexures {
+            f.reset();
+        }
         self.pose.pull_lambda.fill(0.0);
+        self.pose.damping_lambda.fill(Vec3::ZERO);
 
         // Self-collision broad phase, collider shapes for this substep.
         let self_mode = self.effective_self_collision();
@@ -1923,11 +2140,16 @@ impl ClothSolver {
         while done < authored || (over && done < most) {
             done += 1;
             over = solve_distances(&mut self.particles, &mut self.distance, inv_h2, stiff_limit);
+            membrane::solve_membranes(&mut self.particles, &mut self.membranes, &self.hidden, inv_h2);
             solve_bends(&mut self.particles, &mut self.bends, inv_h2);
+            flexure::solve_flexures(&mut self.particles, &mut self.flexures, &self.hidden, inv_h2);
             if let Some(model) = self.soft.as_deref_mut() {
                 model.project(&mut self.particles, inv_h2);
             }
             solve_tethers(&mut self.particles, &self.tethers, tether_scale);
+            if let Some(sew) = self.sew.as_deref() {
+                sew.tighten(&mut self.particles, &mut self.distance, inv_h2);
+            }
             if bound {
                 let _span = debug_span!("cloth_pose_constraints").entered();
                 skin::solve_pose(
@@ -1936,6 +2158,11 @@ impl ClothSolver {
                     self.tuning.pull_compliance,
                     self.tuning.pull_scale,
                     inv_h2,
+                    skin::AttachStep {
+                        previous: &self.previous,
+                        t0,
+                        h,
+                    },
                 );
             }
             if let Some(r) = self_radius {
@@ -2029,6 +2256,9 @@ impl ClothSolver {
             self.vtcol.inelastic(&mut self.particles, &self.triangles);
         }
         self.last_contacts = touching;
+        for f in &mut self.flexures {
+            f.slip(&self.particles, &self.hidden);
+        }
     }
 
     /// Pushes free particles out of the colliders and the world snapshot (the last pass of every
@@ -2059,8 +2289,13 @@ impl ClothSolver {
         }
     }
 
-    /// Cuts over-strained links at the end of a fixed step (spec 55 § 2.5).
+    /// Cuts over-strained links or performs stress-guided re-meshed fracture at the end of a fixed
+    /// step (spec 55 § 2.5, ADR-17299).
     fn tear(&mut self) {
+        if self.remesh.params.is_some_and(|p| p.enabled) {
+            remesh_tear::run_remesh_tear(self);
+            return;
+        }
         let Some(tear) = self.tuning.tear else {
             return;
         };
@@ -2069,7 +2304,7 @@ impl ClothSolver {
             if cut >= tear.max_per_step {
                 break;
             }
-            if !c.active || c.rest <= EPSILON {
+            if !c.active || !c.tears || c.rest <= EPSILON {
                 continue;
             }
             let (pa, pb) = (self.particles[c.a], self.particles[c.b]);
@@ -2097,12 +2332,18 @@ impl ClothSolver {
     }
 
     /// Largest `length / rest length` over the active zero-compliance links with a non-zero rest
-    /// length (0 when there are none). NaN lengths are skipped; an overflowing one gives
-    /// infinity. Compliant links are never counted: an elastic cloth may stretch past any
+    /// length (0 when there are none). Ratios that are not finite are skipped. Compliant links are never counted: an elastic cloth may stretch past any
     /// ratio, and the guard must not turn `max_strain` into a stiffness it cannot override
     /// (ADR-3273, rescue fix).
     fn strain_now(&self) -> f32 {
+        self.strain_scan().0
+    }
+
+    /// [`Self::strain_now`], and whether a counted link is so long that its squared ratio leaves
+    /// the `f32` range: it is over every limit, though the readout skips it.
+    fn strain_scan(&self) -> (f32, bool) {
         let mut worst = 0.0f32;
+        let mut overflowed = false;
         for c in &self.distance {
             if !c.active || c.rest <= EPSILON || c.compliance != 0.0 {
                 continue;
@@ -2111,11 +2352,13 @@ impl ClothSolver {
             let ratio2 = d2 / (c.rest * c.rest);
             // A squared length can overflow to +inf on a runaway link; the readout is the
             // largest *finite* ratio (0 when none was finite), per `ClothFault::strain`.
-            if ratio2.is_finite() && ratio2 > worst {
+            if ratio2 == f32::INFINITY {
+                overflowed = true;
+            } else if ratio2.is_finite() && ratio2 > worst {
                 worst = ratio2;
             }
         }
-        worst.sqrt()
+        (worst.sqrt(), overflowed)
     }
 
     /// Whether an active zero-compliance link is longer than `max_strain` times its rest length
@@ -2192,29 +2435,30 @@ impl ClothSolver {
         before.sqrt()
     }
 
-    /// The runaway guard at the end of a fixed step (ADR-3273, see [`ClothGuard`]). A step that
-    /// passes only refreshes the one-deep copy (no allocation once its capacity is reached).
-    fn guard_check(&mut self) {
+    /// The runaway guard at the end of a fixed step (ADR-3273, see [`ClothGuard`]). Returns `true`
+    /// when the step passed the guard and `false` when a fault tripped recovery. A step that passes
+    /// only refreshes the one-deep copy (no allocation once its capacity is reached).
+    fn guard_check(&mut self) -> bool {
         if !self.guard.settings.enabled {
-            return;
+            return true;
         }
         let _span = debug_span!("cloth_guard").entered();
         let bad = self
             .particles
             .iter()
             .position(|p| !(p.position.is_finite() && p.velocity.is_finite()));
-        let strain = self.strain_now();
+        let (strain, overflowed) = self.strain_scan();
         let max_strain = self.guard.settings.max_strain;
         let kind = if bad.is_some() {
             ClothFaultKind::NonFinite
-        } else if strain > max_strain && self.unexcused_stiff_link_over(max_strain) {
+        } else if (overflowed || strain > max_strain) && self.unexcused_stiff_link_over(max_strain) {
             ClothFaultKind::Runaway
         } else {
             self.guard.streak = 0;
             self.guard.max_strain = strain;
             self.guard.peak_strain = self.guard.peak_strain.max(strain);
             self.guard.good.clone_from(&self.particles);
-            return;
+            return true;
         };
         if self.reaction_cap.is_some() && self.guard.reaction.len() == self.reaction.len() {
             self.reaction.clone_from(&self.guard.reaction);
@@ -2249,7 +2493,8 @@ impl ClothSolver {
                     p.velocity = Vec3::ZERO;
                 }
             }
-            if self.strain_now() > max_strain {
+            let (strain, overflowed) = self.strain_scan();
+            if overflowed || strain > max_strain {
                 for (p, rest) in self.particles.iter_mut().zip(&self.rest) {
                     p.position = *rest;
                     p.velocity = Vec3::ZERO;
@@ -2287,6 +2532,7 @@ impl ClothSolver {
             strain,
             "cloth guard fault"
         );
+        false
     }
 
     /// The previous pose and collider shapes were used by this step.
@@ -2363,6 +2609,7 @@ impl ClothSolver {
         for (prev, p) in self.previous.iter_mut().zip(&self.particles) {
             *prev = p.position;
         }
+        self.rest_friction();
         self.selfcol.pairs.clear();
         // The last good copy is from before the reset: a fault now goes to the pose.
         self.guard.good.clear();
@@ -2377,7 +2624,10 @@ impl ClothSolver {
         if !self.pose.has_targets() {
             return;
         }
-        for (p, t) in self.particles.iter_mut().zip(&self.pose.cur) {
+        for (i, (p, t)) in self.particles.iter_mut().zip(&self.pose.cur).enumerate() {
+            if self.frozen.get(i).is_some_and(Option::is_some) {
+                continue;
+            }
             p.position = t.position;
             p.velocity = Vec3::ZERO;
         }
@@ -2402,7 +2652,10 @@ impl ClothSolver {
                 self.pose.prev.clone_from(&self.pose.cur);
             }
             self.pose.root_prev = self.pose.root_cur;
+            // The step loop owns the accumulator; a reset inside a fixed step must not move it.
+            let accumulator = self.accumulator;
             self.reset_to_pose();
+            self.accumulator = accumulator;
         }
     }
 
@@ -2448,15 +2701,13 @@ impl ClothSolver {
     pub fn set_pose_maps(&mut self, maps: PoseMaps) -> Result<(), ClothError> {
         maps.validate(self.particles.len())?;
         if self.pose.maps.is_none() {
-            self.pose.base_inv_mass = self.particles.iter().map(|p| p.inv_mass).collect();
+            self.pose.base_inv_mass = (0..self.particles.len()).map(|i| self.free_inv_mass(i)).collect();
             self.pose.pull_lambda = vec![0.0; self.particles.len()];
         }
         self.pose.maps = Some(maps);
-        for (i, p) in self.particles.iter_mut().enumerate() {
-            p.inv_mass = self.pose.effective_inv_mass(i, self.pose.base_inv_mass[i]);
-            if p.inv_mass == 0.0 {
-                p.velocity = Vec3::ZERO;
-            }
+        for i in 0..self.particles.len() {
+            let effective = self.pose.effective_inv_mass(i, self.pose.base_inv_mass[i]);
+            self.put_inv_mass(i, effective);
         }
         self.tethers_valid = false;
         self.reset_to_pose();
@@ -2467,8 +2718,8 @@ impl ClothSolver {
     /// root motion are dropped, and the solver runs free ([`ClothState::Running`], blend 1).
     pub fn clear_pose(&mut self) {
         if self.pose.maps.is_some() {
-            for (p, &base) in self.particles.iter_mut().zip(&self.pose.base_inv_mass) {
-                p.inv_mass = base;
+            for i in 0..self.particles.len() {
+                self.put_inv_mass(i, self.pose.base_inv_mass[i]);
             }
         }
         self.pose = skin::PoseBinding::default();
@@ -2494,12 +2745,25 @@ impl ClothSolver {
     /// [`ClothError::PoseSizeMismatch`] or [`ClothError::NonFinite`]; nothing changes then.
     pub fn set_pose_targets(&mut self, prev: &[PoseTarget], cur: &[PoseTarget]) -> Result<(), ClothError> {
         let n = self.particles.len();
+        let expand = self.remesh.stats.topology_version > 0
+            && prev.len() == self.remesh.stats.base_particles
+            && cur.len() == self.remesh.stats.base_particles;
+        let expected = if expand {
+            self.remesh.stats.base_particles
+        } else {
+            n
+        };
         // Both lists are checked before either buffer is touched (a later error changes nothing).
-        skin::validate_targets(prev, n)?;
-        skin::validate_targets(cur, n)?;
+        skin::validate_targets(prev, expected)?;
+        skin::validate_targets(cur, expected)?;
         let first = !self.pose.has_targets();
-        skin::write_targets(&mut self.pose.prev, prev);
-        skin::write_targets(&mut self.pose.cur, cur);
+        if expand {
+            self.remesh.expand_targets(prev, &mut self.pose.prev);
+            self.remesh.expand_targets(cur, &mut self.pose.cur);
+        } else {
+            skin::write_targets(&mut self.pose.prev, prev);
+            skin::write_targets(&mut self.pose.cur, cur);
+        }
         if first && self.pose.maps.is_some() {
             self.reset_to_pose();
         }
@@ -2682,6 +2946,9 @@ impl ClothSolver {
         if layers.iter().any(|&l| l != 0) {
             self.layers.extend_from_slice(layers);
         }
+        for (slot, tri) in self.remesh.tri_layer.iter_mut().zip(&self.triangles) {
+            *slot = self.layers.get(tri[0]).copied().unwrap_or(0);
+        }
         Ok(())
     }
 
@@ -2706,6 +2973,9 @@ impl ClothSolver {
         self.layers[first..end].fill(layer);
         if self.layers.iter().all(|&l| l == 0) {
             self.layers.clear();
+        }
+        for (slot, tri) in self.remesh.tri_layer.iter_mut().zip(&self.triangles) {
+            *slot = self.layers.get(tri[0]).copied().unwrap_or(0);
         }
         Ok(())
     }
@@ -2780,6 +3050,7 @@ impl ClothSolver {
         for (prev, p) in self.previous.iter_mut().zip(&self.particles) {
             *prev = p.position;
         }
+        self.rest_friction();
         if old.pose.has_targets() {
             self.pose.cur = map.iter().map(|(from, _)| old.pose.cur[*from as usize]).collect();
             self.pose.prev = map
@@ -2826,10 +3097,132 @@ impl ClothSolver {
     /// [`ClothError::ParticleOutOfRange`], [`ClothError::RepeatedParticle`].
     pub fn add_triangle(&mut self, a: usize, b: usize, c: usize) -> Result<usize, ClothError> {
         self.check_distinct(&[a, b, c])?;
-        self.triangles.push([a, b, c]);
+        let rest_2d = remesh_tear::flatten_triangle_3d([self.rest[a], self.rest[b], self.rest[c]]);
+        let layer = self.layers.get(a).copied().unwrap_or(0);
+        self.add_triangle_with_meta([a, b, c], rest_2d, 0.0, None, layer)
+    }
+
+    /// Adds a triangle with explicit 2D rest pattern, areal density, optional garment membrane
+    /// material, and garment layer index.
+    pub(in crate::cloth) fn add_triangle_with_meta(
+        &mut self,
+        tri: [usize; 3],
+        rest_2d: [[f32; 2]; 3],
+        density: f32,
+        membrane: Option<membrane::MembraneMaterial>,
+        layer: u8,
+    ) -> Result<usize, ClothError> {
+        self.check_distinct(&tri)?;
+        self.triangles.push(tri);
         self.hidden.push(false);
+        self.remesh.push_triangle_meta(rest_2d, density, membrane, layer);
         self.topology_changed();
         Ok(self.triangles.len() - 1)
+    }
+
+    /// Configures stress-guided re-meshed tearing (spec 55 § 2.5, ADR-17299). Pass `None` to
+    /// disable re-meshed tearing and return to per-edge tearing alone (if configured in
+    /// [`ClothTuning::tear`]).
+    ///
+    /// # Errors
+    /// [`RemeshTearParams::validate`]'s error; nothing changes when rejected.
+    pub fn set_remesh_tear(&mut self, params: Option<RemeshTearParams>) -> Result<(), ClothError> {
+        if let Some(p) = params {
+            p.validate()?;
+        }
+        self.remesh.params = params;
+        if params.is_some() {
+            self.remesh.prepared = false;
+        }
+        Ok(())
+    }
+
+    /// Current stress-guided re-meshed tearing parameters, if configured.
+    #[must_use]
+    pub fn remesh_tear(&self) -> Option<RemeshTearParams> {
+        self.remesh.params
+    }
+
+    /// Cumulative counters for re-meshed tearing on this solver.
+    #[must_use]
+    pub fn remesh_tear_stats(&self) -> RemeshTearStats {
+        let mut stats = self.remesh.stats;
+        if stats.topology_version == 0 {
+            stats.base_particles = self.particles.len();
+        }
+        stats
+    }
+
+    /// Moves the remesh fracture events recorded since the last call into `out`.
+    pub fn drain_remesh_tears(&mut self, out: &mut Vec<ClothRemeshTear>) {
+        out.append(&mut self.remesh.events);
+    }
+
+    /// Per-particle UV coordinates (interpolated across remesh splits).
+    #[must_use]
+    pub fn uvs(&self) -> &[[f32; 2]] {
+        &self.remesh.uvs
+    }
+
+    /// Replaces every particle's UV coordinate (one entry per particle).
+    ///
+    /// # Errors
+    /// [`ClothError::MapSizeMismatch`] or [`ClothError::NonFinite`]; nothing changes then.
+    pub fn set_uvs(&mut self, uvs: &[[f32; 2]]) -> Result<(), ClothError> {
+        if uvs.len() != self.particles.len() {
+            return Err(ClothError::MapSizeMismatch {
+                map: "uvs",
+                len: uvs.len(),
+                expected: self.particles.len(),
+            });
+        }
+        for &[u, v] in uvs {
+            if !(u.is_finite() && v.is_finite()) {
+                return Err(ClothError::NonFinite { what: "uv" });
+            }
+        }
+        self.remesh.uvs.clear();
+        self.remesh.uvs.extend_from_slice(uvs);
+        Ok(())
+    }
+
+    /// Parent interpolation lineage of every particle added by re-meshed tearing.
+    #[must_use]
+    pub fn split_lineage(&self) -> &[SplitVertexLineage] {
+        &self.remesh.lineage
+    }
+
+    /// Garment layer of particle `index` (`0` when unlayered).
+    #[must_use]
+    pub fn particle_layer(&self, index: usize) -> u8 {
+        self.layers.get(index).copied().unwrap_or(0)
+    }
+
+    /// All currently visible triangles (excluding triangles retired by remeshing or hidden by
+    /// per-edge tearing).
+    #[must_use]
+    pub fn visible_triangles(&self) -> Vec<[usize; 3]> {
+        self.triangles
+            .iter()
+            .zip(&self.hidden)
+            .filter_map(|(&tri, &hidden)| (!hidden).then_some(tri))
+            .collect()
+    }
+
+    /// Monotonically increasing topology revision (`0` before the first remesh split).
+    #[must_use]
+    pub fn topology_version(&self) -> u64 {
+        self.remesh.stats.topology_version
+    }
+
+    /// Active non-tearing stitch pairs (`[a, b]`) on this solver.
+    #[must_use]
+    pub fn stitched_pairs(&self) -> Vec<[usize; 2]> {
+        self.distance
+            .iter()
+            .filter(|c| c.active && !c.tears)
+            .map(|c| [c.a, c.b])
+            .collect()
     }
 
     /// Every triangle, in insertion order.
@@ -3167,6 +3560,64 @@ impl ClothSolver {
             hash.write(b"layers");
             hash.write(&self.layers);
             hash.write(&self.layer_gap.unwrap_or(-1.0).to_bits().to_le_bytes());
+        }
+        // Garment parts only when present, for the same reason.
+        if self
+            .pose
+            .slack
+            .iter()
+            .chain(&self.pose.damping)
+            .any(|v| *v != 0.0)
+        {
+            hash.write(b"attachment");
+            for value in self.pose.slack.iter().chain(&self.pose.damping) {
+                hash.write(&value.to_bits().to_le_bytes());
+            }
+        }
+        if !self.membranes.is_empty() {
+            hash.write(b"membranes");
+            for m in &self.membranes {
+                m.encode(&mut |b| hash.write(b));
+            }
+        }
+        if !self.flexures.is_empty() {
+            hash.write(b"flexures");
+            for f in &self.flexures {
+                f.encode(&mut |b| hash.write(b));
+            }
+        }
+        if let Some(sew) = self.sew.as_deref() {
+            hash.write(b"sew");
+            sew.encode(&self.distance, &mut |b| hash.write(b));
+        }
+        if !self.frozen.is_empty() {
+            hash.write(b"frozen");
+            for held in &self.frozen {
+                hash.write(&held.unwrap_or(-1.0).to_bits().to_le_bytes());
+            }
+        }
+        // Stress-guided remesh state only when armed or torn, keeping existing digests bit-identical.
+        if self.remesh.params.is_some() || self.remesh.stats.topology_version > 0 {
+            hash.write(b"remesh_tear");
+            if let Some(params) = &self.remesh.params {
+                hash.write(&[1]);
+                params.encode(&mut |b| hash.write(b));
+            } else {
+                hash.write(&[0]);
+            }
+            hash.write(&self.remesh.stats.topology_version.to_le_bytes());
+            hash.write(&(self.remesh.stats.remesh_splits as u64).to_le_bytes());
+            hash.write(&(self.remesh.stats.fallback_cuts as u64).to_le_bytes());
+            for (tri, &hidden) in self.triangles.iter().zip(&self.hidden) {
+                hash.write(&[u8::from(hidden)]);
+                for &idx in tri {
+                    hash.write(&(idx as u32).to_le_bytes());
+                }
+            }
+            for uv in &self.remesh.uvs {
+                hash.write(&uv[0].to_bits().to_le_bytes());
+                hash.write(&uv[1].to_bits().to_le_bytes());
+            }
         }
         hash.0
     }
@@ -3927,9 +4378,11 @@ pub fn gather_cloth_wind(
 /// Sort key of one wind field: guid-bearing entities first, ordered by the full 128-bit guid;
 /// guid-less entities after, ordered by `SpawnOrder` arrival (falling back to the entity id
 /// for entities the hook never saw, as `step::spawn_key` defines).
-type WindSortKey = (u8, u128, regia_ecs::spawn_order::SpawnKey);
+pub type WindSortKey = (u8, u128, regia_ecs::spawn_order::SpawnKey);
 
-fn wind_sort_key(
+/// The [`WindSortKey`] of `entity`, for hosts that sum wind fields for cloth outside a [`ClothSet`].
+#[must_use]
+pub fn wind_sort_key(
     guid: Option<&regia_scene::prelude::EntityGuid>,
     order: Option<&regia_ecs::spawn_order::SpawnOrder<WindField>>,
     entity: Entity,
@@ -3971,6 +4424,62 @@ impl Plugin for ClothPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stiff link stretched so far that its squared length leaves the `f32` range is past any
+    /// strain limit. The readout stays finite, but the guard must still see the runaway.
+    #[test]
+    fn an_overflowing_stretch_is_a_runaway_fault() {
+        let mut solver = ClothSolver::new(ClothConfig {
+            gravity: Vec3::ZERO,
+            ..ClothConfig::default()
+        })
+        .expect("config");
+        let a = solver.add_particle(Vec3::ZERO, 0.0).expect("a");
+        let b = solver.add_particle(Vec3::X, 1.0).expect("b");
+        solver.add_distance(a, b, 0.0).expect("link");
+        solver
+            .set_guard(ClothGuard {
+                enabled: true,
+                ..ClothGuard::default()
+            })
+            .expect("guard");
+        solver.step(1.0 / 60.0).expect("step");
+        assert_eq!(solver.guard.faults, 0);
+        solver.particles[b].position = Vec3::new(3.0e20, 0.0, 0.0);
+        solver.guard_check();
+        assert_eq!(solver.guard.faults, 1, "the stretch is a fault");
+        let x = solver.particles[b].position.x;
+        assert!((x - 1.0).abs() < 0.1, "back at the last good place, not {x}");
+    }
+
+    /// A teleport resets the pose inside a fixed step. The step loop owns the time left over, so
+    /// the number of fixed steps a frame runs does not depend on whether the cloth teleported.
+    #[test]
+    fn a_teleport_keeps_the_time_left_over() {
+        let steps_after = |jump: f32| {
+            let mut solver = ClothSolver::new(ClothConfig::default()).expect("config");
+            for i in 0..3 {
+                solver
+                    .add_particle(Vec3::new(i as f32 * 0.1, 0.0, 0.0), 1.0)
+                    .expect("particle");
+            }
+            let pose = |dx: f32| -> Vec<PoseTarget> {
+                (0..3)
+                    .map(|i| PoseTarget {
+                        position: Vec3::new(i as f32 * 0.1 + dx, 0.0, 0.0),
+                        normal: Vec3::Y,
+                    })
+                    .collect()
+            };
+            let fixed = solver.config().time_step;
+            solver.set_pose_targets(&pose(0.0), &pose(jump)).expect("targets");
+            let first = solver.step(fixed * 1.75).expect("step");
+            let second = solver.step(fixed * 0.5).expect("step");
+            (first, second, solver.teleports)
+        };
+        assert_eq!(steps_after(0.0), (1, 1, 0));
+        assert_eq!(steps_after(1000.0), (1, 1, 1));
+    }
     use regia_ecs::ecs::system::RunSystemOnce;
 
     fn hinge(fold: f32) -> [Vec3; 4] {

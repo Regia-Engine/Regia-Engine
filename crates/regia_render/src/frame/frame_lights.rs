@@ -30,6 +30,28 @@ pub(super) struct FrameLightInputs<'a> {
     pub(super) baked_on: bool,
 }
 
+impl<'a> FrameLightInputs<'a> {
+    /// The inputs of a frame whose modes and clock are in `cx`, drawn at output `aspect`.
+    pub(super) fn new(
+        scene: &'a FrameScene<'a>,
+        cx: &'a steps::recording::FrameRecording,
+        aspect: f32,
+    ) -> Self {
+        Self {
+            scene,
+            view_pass: cx.open.view_pass,
+            now: cx.open.now,
+            fov_y: cx.modes.fov_y,
+            aspect,
+            planet_ibl: cx.modes.planet_ibl,
+            unjittered_vp: cx.modes.unjittered_vp,
+            forced_post: &cx.modes.forced_post,
+            post_exposure: cx.modes.post_exposure,
+            baked_on: cx.modes.baked_on,
+        }
+    }
+}
+
 /// The frame's lights and the CPU shadow plan.
 pub(super) struct FrameLights {
     /// The local lights uploaded this frame.
@@ -49,6 +71,7 @@ pub(super) struct FrameLights {
 impl FrameRenderer {
     /// Selects the frame's visible lights, resolves the sun, plans the shadows and fits the
     /// emissive meshes' lights.
+    #[tracing::instrument(skip_all)]
     pub(super) fn frame_lights(&mut self, inputs: &FrameLightInputs<'_>) -> FrameLights {
         let FrameLightInputs {
             scene,
@@ -69,7 +92,8 @@ impl FrameRenderer {
             aspect,
             scene.near,
             scene.far,
-        );
+        )
+        .with_up(self.view_up);
         let selection = self.light_warnings.select_visible_lights(
             scene.local_lights,
             &light_view,
@@ -88,10 +112,16 @@ impl FrameRenderer {
         let directional = if view_pass {
             self.outdoor.sun_from_tables(planet_ibl, scene.directional)
         } else {
+            // A complete frame shows the tables of its own sun, never a blend on its way there.
+            self.outdoor.set_sky_update(if self.complete_frames() {
+                0
+            } else {
+                scene.quality.sky_update_hz
+            });
             self.outdoor
                 .apply_sun(planet_ibl, scene.directional, scene.eye[1])
         };
-        let fill_light = self.outdoor.fill_light(directional.direction);
+        let fill_light = self.outdoor.fill_light(directional.direction, scene.eye);
         if !view_pass && let Some(exporter) = self.scene_export.as_mut() {
             let light = crate::scene_export::ExportLight {
                 sun: directional,
@@ -146,6 +176,7 @@ impl FrameRenderer {
                 csm_splits: self.csm_splits,
                 precip,
                 extra_suns,
+                extra_anchors: &mut self.extra_anchors,
             },
             &self.light_warnings,
         );

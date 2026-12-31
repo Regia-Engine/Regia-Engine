@@ -341,6 +341,12 @@ pub struct DetGridStats {
     pub work: u64,
 }
 
+/// Ticks an answer of a [`DetGridProvider`] waits for its poll before it may be dropped.
+const UNPOLLED_TICKS: u64 = 600;
+/// Answers a [`DetGridProvider`] keeps however long they wait, so a few parked agents still get
+/// theirs.
+const UNPOLLED_KEPT: usize = 1024;
+
 #[derive(Debug, Clone, Copy)]
 struct QueuedPlan {
     ticket: PathTicket,
@@ -357,6 +363,8 @@ struct QueuedPlan {
 /// [`Self::with_tick_budget`] a request is searched at once only while the tick's work budget is
 /// positive and nothing waits before it; otherwise it queues as a ticket, and
 /// [`PathProvider::begin_tick`] refills the budget and serves the queue in ticket order. Every
+/// An answer waits for its [`PathProvider::poll`]. When more than 1,024 wait, the oldest that nobody
+/// polled for 600 ticks are dropped, and their tickets are unknown from then on. Every
 /// decision is integer or comes from the grid's own deterministic search, so the same requests in
 /// the same order give the same answers on every peer.
 #[derive(Debug)]
@@ -367,7 +375,10 @@ pub struct DetGridProvider {
     budget_left: i64,
     next_ticket: u64,
     queue: VecDeque<QueuedPlan>,
-    done: BTreeMap<PathTicket, PathRequestOutcome>,
+    /// Served answers and the tick each was served in; both ascend together.
+    done: BTreeMap<PathTicket, (u64, PathRequestOutcome)>,
+    /// Ticks begun.
+    tick: u64,
     stats: DetGridStats,
 }
 
@@ -382,6 +393,7 @@ impl DetGridProvider {
             next_ticket: 0,
             queue: VecDeque::new(),
             done: BTreeMap::new(),
+            tick: 0,
             stats: DetGridStats::default(),
         }
     }
@@ -499,7 +511,7 @@ impl PathProvider for DetGridProvider {
     }
 
     fn poll(&mut self, _world: &World, ticket: PathTicket) -> PathRequestOutcome {
-        if let Some(done) = self.done.remove(&ticket) {
+        if let Some((_, done)) = self.done.remove(&ticket) {
             return done;
         }
         if self.queue.iter().any(|q| q.ticket == ticket) {
@@ -529,13 +541,20 @@ impl PathProvider for DetGridProvider {
             return;
         };
         self.budget_left = budget;
+        self.tick += 1;
+        while self.done.len() > UNPOLLED_KEPT
+            && let Some(oldest) = self.done.first_entry()
+            && self.tick - oldest.get().0 > UNPOLLED_TICKS
+        {
+            oldest.remove();
+        }
         while self.budget_left > 0 {
             let Some(next) = self.queue.pop_front() else {
                 break;
             };
             let answer = self.search(next.from, next.to, next.profile);
             self.stats.served_from_queue += 1;
-            self.done.insert(next.ticket, answer);
+            self.done.insert(next.ticket, (self.tick, answer));
         }
     }
 }

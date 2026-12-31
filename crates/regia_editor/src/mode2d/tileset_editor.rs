@@ -776,10 +776,8 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
                         &mut maint_actions,
                     );
                     if let Some(error) = &state.error {
-                        ui.colored_label(
-                            theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color),
-                            error,
-                        );
+                        let kib_status_color_1 = theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color);
+                        ui.colored_label(kib_status_color_1, crate::controls::status_line(crate::theme::Tone::Error, error,));
                     } else if let Some(status) = &state.status {
                         ui.weak(status);
                     }
@@ -1081,7 +1079,11 @@ fn committed_text(
         current.to_string()
     };
     let response = ui
-        .add(egui::TextEdit::singleline(&mut text).id(id).desired_width(width))
+        .add(
+            crate::controls::floor_singleline(ui, &mut text)
+                .id(id)
+                .desired_width(width),
+        )
         .labelled_by(label);
     if response.has_focus() {
         ui.data_mut(|d| d.insert_temp(id.with("buffer"), text.clone()));
@@ -1173,7 +1175,10 @@ fn inspector(
             actions.push(edit(TileOp::Scene(value), false));
         }
         if ui
-            .small_button(tr!("ed-mode2d-tileset-editor-scene-browse", "Browse…"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-mode2d-tileset-editor-scene-browse", "Browse…"),
+            ))
             .on_hover_text(tr!(
                 "ed-mode2d-tileset-editor-scene-browse-hint",
                 "Pick a prefab or scene file placed at each painted cell"
@@ -1257,7 +1262,10 @@ fn scene_tiles_section(
                         scene = scene
                     ));
                     if ui
-                        .small_button(tr!("ed-mode2d-tileset-editor-scene-select", "Select"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-mode2d-tileset-editor-scene-select", "Select"),
+                        ))
                         .on_hover_text(tr!(
                             "ed-mode2d-tileset-editor-scene-select-hint",
                             "Inspect tile { $local } in the tileset editor",
@@ -1268,7 +1276,10 @@ fn scene_tiles_section(
                         actions.push(EditorAction::Select(local));
                     }
                     if ui
-                        .small_button(tr!("ed-mode2d-tileset-editor-scene-paint", "Paint"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-mode2d-tileset-editor-scene-paint", "Paint"),
+                        ))
                         .on_hover_text(tr!(
                             "ed-mode2d-tileset-editor-scene-paint-hint",
                             "Pick tile { $local } (gid { $gid }) as the active brush",
@@ -1280,7 +1291,10 @@ fn scene_tiles_section(
                         actions.push(EditorAction::PaintTile(gid));
                     }
                     if ui
-                        .small_button(tr!("ed-mode2d-tileset-editor-scene-remove", "Remove"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-mode2d-tileset-editor-scene-remove", "Remove"),
+                        ))
                         .on_hover_text(tr!(
                             "ed-mode2d-tileset-editor-scene-remove-hint",
                             "Clear the scene path from tile { $local } (one undo step)",
@@ -1339,9 +1353,10 @@ fn shapes(
     let polygons = match tile_polygons(def, kind) {
         Ok(p) => p,
         Err(e) => {
+            let kib_status_color_2 = theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color);
             ui.colored_label(
-                theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color),
-                e.to_string(),
+                kib_status_color_2,
+                crate::controls::status_line(crate::theme::Tone::Error, e.to_string()),
             );
             return;
         }
@@ -1437,7 +1452,10 @@ fn shapes(
                 actions.push(edit(next, false));
             }
             if ui
-                .small_button(tr!("ed-mode2d-tileset-editor-insert-point", "Insert after"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-mode2d-tileset-editor-insert-point", "Insert after"),
+                ))
                 .clicked()
             {
                 let mut next = polygons.clone();
@@ -1651,7 +1669,10 @@ fn properties(
                 }
             }
             if ui
-                .small_button(tr!("ed-mode2d-tileset-editor-remove-property", "Remove"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-mode2d-tileset-editor-remove-property", "Remove"),
+                ))
                 .on_hover_text(tr!(
                     "ed-mode2d-tileset-editor-remove-property-hint",
                     "Remove this property"
@@ -1670,7 +1691,7 @@ fn properties(
     }
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-mode2d-tileset-editor-new-key", "Key"));
-        ui.add(egui::TextEdit::singleline(&mut state.new_key).desired_width(120.0))
+        ui.add(crate::controls::floor_singleline(ui, &mut state.new_key).desired_width(120.0))
             .labelled_by(label.id);
         let kind_label = ui.label(tr!("ed-mode2d-tileset-editor-new-type", "Type"));
         egui::ComboBox::from_id_salt("mode2d-tileset-new-kind")
@@ -1750,7 +1771,10 @@ fn animation(
                 actions.push(EditorAction::Seal);
             }
             if ui
-                .small_button(tr!("ed-mode2d-tileset-editor-remove-frame", "Remove"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-mode2d-tileset-editor-remove-frame", "Remove"),
+                ))
                 .clicked()
             {
                 let mut next = frames.clone();
@@ -1821,9 +1845,10 @@ fn alternatives(
     let list = match tile_alternatives(def) {
         Ok(list) => list,
         Err(e) => {
+            let kib_status_color_3 = theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color);
             ui.colored_label(
-                theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color),
-                e.to_string(),
+                kib_status_color_3,
+                crate::controls::status_line(crate::theme::Tone::Error, e.to_string()),
             );
             return;
         }
@@ -1864,7 +1889,7 @@ fn cutter(
 ) {
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-mode2d-tileset-editor-image", "Image"));
-        ui.add(egui::TextEdit::singleline(&mut state.cut.image).desired_width(200.0))
+        ui.add(crate::controls::floor_singleline(ui, &mut state.cut.image).desired_width(200.0))
             .labelled_by(label.id);
         if ui
             .button(tr!("ed-mode2d-tileset-editor-browse", "Browse…"))
@@ -1962,7 +1987,7 @@ fn cutter(
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-mode2d-tileset-editor-name", "Name"));
         ui.add(
-            egui::TextEdit::singleline(&mut state.cut.name)
+            crate::controls::floor_singleline(ui, &mut state.cut.name)
                 .hint_text(tr!("ed-mode2d-tileset-editor-name-hint", "image name"))
                 .desired_width(140.0),
         )
@@ -2030,11 +2055,15 @@ fn cutter(
     });
     if let Some(preview) = state.preview.as_mut() {
         if !current {
+            let kib_status_color_4 = theme::tone(ui.ctx(), Tone::Warn, tokens.warn);
             ui.colored_label(
-                theme::tone(ui.ctx(), Tone::Warn, tokens.warn),
-                tr!(
-                    "ed-mode2d-tileset-editor-preview-stale",
-                    "The settings changed since the preview."
+                kib_status_color_4,
+                crate::controls::status_line(
+                    crate::theme::Tone::Warn,
+                    tr!(
+                        "ed-mode2d-tileset-editor-preview-stale",
+                        "The settings changed since the preview."
+                    ),
                 ),
             );
         }

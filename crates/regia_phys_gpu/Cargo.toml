@@ -1,0 +1,81 @@
+[package]
+name = "regia_phys_gpu"
+description = "Non-authoritative tier-1 GPU physics on top of regia_phys_core (spec 146, ADR-15690)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enables wgpu compute pipelines, GPU SoA buffers, and integrate/sleep dispatches.
+# Off by default so the default `regia` binary does not compile the GPU physics module.
+experimental_gpu_physics = [
+    "dep:wgpu",
+    "dep:regia_render",
+    "dep:regia_vfx",
+    "dep:regia_core",
+    "dep:regia_platform",
+]
+
+[dependencies]
+regia_phys_core = { workspace = true }
+bytemuck = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+wgpu = { workspace = true, optional = true }
+regia_render = { workspace = true, optional = true }
+regia_vfx = { workspace = true, optional = true }
+regia_core = { workspace = true, optional = true }
+# The host load `phys_gpu_speed_bench` prints (`regia_platform::procfs`); `regia_render` links it already.
+regia_platform = { workspace = true, optional = true }
+
+[[bin]]
+name = "phys_gpu_core_bench"
+required-features = ["experimental_gpu_physics"]
+
+[[bin]]
+name = "phys_gpu_broadphase_bench"
+required-features = ["experimental_gpu_physics"]
+
+[[bin]]
+name = "phys_gpu_frame_bench"
+required-features = ["experimental_gpu_physics"]
+
+[[bin]]
+name = "phys_gpu_speed_bench"
+required-features = ["experimental_gpu_physics"]
+
+[[bin]]
+name = "phys_gpu_render_fallback_bench"
+required-features = ["experimental_gpu_physics"]
+
+[[bin]]
+name = "phys_gpu_coupling_queries_bench"
+required-features = ["experimental_gpu_physics"]
+
+[[test]]
+name = "core_acceptance"
+required-features = ["experimental_gpu_physics"]
+
+[[test]]
+name = "broadphase_acceptance"
+required-features = ["experimental_gpu_physics"]
+
+[[test]]
+name = "narrow_solve_acceptance"
+required-features = ["experimental_gpu_physics"]
+
+[[test]]
+name = "render_fallback_acceptance"
+required-features = ["experimental_gpu_physics"]
+
+[[test]]
+name = "coupling_queries_acceptance"
+required-features = ["experimental_gpu_physics"]

@@ -66,13 +66,14 @@ impl PanelError {
 
     /// Draws the error line: the sentence, with the stable code in its tooltip (ADR-8586).
     pub fn draw(&self, ui: &mut egui::Ui) {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            self.text(),
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, self.text()),
         )
         .on_hover_text(tr!(
             "ed-data-panels-agent-error-code",
@@ -141,14 +142,15 @@ pub fn write_atomic(path: &Path, text: &str, prefix: &str) -> Result<(), PanelEr
     let io = |e: std::io::Error| {
         PanelError::new(&format!("{prefix}_io_failed"), format!("{}: {e}", path.display()))
     };
+    crate::atomic_write::guard_direct_write_io(path).map_err(io)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    regia_agent::confined_fs::write(&tmp, text).map_err(io)?;
+    regia_agent::confined_fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io(e)
     })

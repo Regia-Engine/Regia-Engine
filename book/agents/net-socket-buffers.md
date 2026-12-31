@@ -20,9 +20,11 @@ socket. It does not read or change the live game socket.
 - `dont_fragment` is true when the socket's packets carry don't-fragment (ADR-8893): the platform option was set and reads back on. Linux and Android use `IP_MTU_DISCOVER` = `IP_PMTUDISC_PROBE` (`IPV6_MTU_DISCOVER` on IPv6), Windows `IP_DONTFRAGMENT` (`IPV6_DONTFRAG`), macOS `IP_DONTFRAG` (`IPV6_DONTFRAG`). Every `UdpTransport` sets it, so a datagram larger than the path is refused (`EMSGSIZE`) or dropped by a router instead of being fragmented, and a path MTU probe that is acknowledged was carried whole. `false` means the platform refused the option: IPv4 datagrams may then be fragmented and the probed path MTU can read high.
 - `local_addr` is the loopback address the OS assigned, for example `127.0.0.1:41234`.
 
-`{}` and JSON `null` use the defaults. `UdpTransport::bind` on a game socket uses the same defaults. Pass `bind_with` or `from_socket_with` from Rust when a game wants other sizes. `from_socket` overwrites options already set on the socket.
+`{}` and JSON `null` use the defaults. `UdpTransport::bind` on a game socket uses the same defaults. Pass `bind_with` or `from_socket_with` from Rust when a game wants other sizes. `from_socket` overwrites options already set on the socket. A `NetServer` then raises its
+own socket's send buffer to 128 KiB per peer it can hold, from 2 MiB to 8 MiB (ADR-16964).
 
-A 2 MiB request is often clamped on Linux, because `rmem_max` is commonly about 208 KiB. The doubled grant can then be below half of 2 MiB. The socket still binds, and the process logs the diagnostic line at warn. Raising `rmem_max` and `wmem_max`, or requesting a smaller size, clears the warning.
+A 2 MiB request is often clamped on Linux, because `rmem_max` is commonly about 208 KiB. The doubled grant can then be below half of 2 MiB. The socket still binds, and the process logs the diagnostic line at warn. Raising `rmem_max` and `wmem_max`, or requesting a smaller size, clears the warning. On a server host set `net.core.wmem_max=8388608` with `sysctl`
+([Hosting large matches](../user-guide/large-matches.md#raise-the-systems-send-buffer)).
 
 ## Errors
 

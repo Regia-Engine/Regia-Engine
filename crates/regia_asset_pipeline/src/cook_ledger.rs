@@ -26,7 +26,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use regia_asset::asset_db_path;
+use regia_asset::{asset_db_path, cook_set};
+use regia_core::atomic_file::{FileOps, HostFileOps, ReadOnlyTarget, rename_replace};
 use serde::{Deserialize, Serialize};
 
 use crate::db::AssetDatabase;
@@ -80,7 +81,7 @@ fn decode_ledger(
 
 /// The shared cook cache summary of the last cook of `cache_dir` that used one (ADR-2612).
 pub(crate) fn last_shared_summary(cache_dir: &Path) -> Option<crate::cook_cache::SharedCacheSummary> {
-    let bytes = std::fs::read(cache_dir.join(LEDGER_FILE)).ok()?;
+    let bytes = cook_set::read(&cache_dir.join(LEDGER_FILE)).ok()?;
     decode_ledger(&bytes).ok()?.1
 }
 
@@ -91,7 +92,7 @@ impl CookLedger {
     pub(crate) fn open(cache_dir: &Path, project_root: Option<&Path>, db: &AssetDatabase) -> Self {
         let path = cache_dir.join(LEDGER_FILE);
         let mut shared = None;
-        let mut keys = match std::fs::read(&path) {
+        let mut keys = match cook_set::read(&path) {
             Ok(bytes) => match decode_ledger(&bytes) {
                 Ok((file, trailer)) if file.version == LEDGER_VERSION => {
                     shared = trailer;
@@ -167,7 +168,7 @@ impl CookLedger {
             };
             bytes.extend(postcard::to_allocvec(&trailer).map_err(std::io::Error::other)?);
         }
-        if std::fs::read(&self.path).is_ok_and(|current| current == bytes) {
+        if cook_set::read(&self.path).is_ok_and(|current| current == bytes) {
             return Ok(());
         }
         write_atomic(&self.path, &bytes)
@@ -184,7 +185,7 @@ fn legacy_rows_describe(cache_dir: &Path, project_root: Option<&Path>) -> bool {
     };
     let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
     match (
-        modified(&cache_dir.join("asset_manifest.bin")),
+        modified(&cook_set::resolve(&cache_dir.join("asset_manifest.bin"))),
         modified(&asset_db_path(root)),
     ) {
         (Some(manifest), Some(db)) => manifest >= db,
@@ -198,7 +199,13 @@ static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 /// running game's dev-assets watcher, a second cook) sees the old file or the new one, never a
 /// torn one, and a cook killed mid-write leaves the previous file in place. The temporary name
 /// carries the process id and a counter, so two cooks of one project do not share it.
+///
+/// While this thread stages a cook (`crate::cook_publish`), a file of the cache goes to the staging
+/// directory instead and readers see it when the cook publishes.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::cook_publish::kill_point();
+    let staged = cook_set::stage(path)?;
+    let path = staged.as_deref().unwrap_or(path);
     let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{n}.tmp", std::process::id()));
@@ -207,61 +214,138 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
     }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    rename_replace(&HostFileOps, &tmp, path, ReadOnlyTarget::Refuse).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// [`write_atomic`] for several files that belong together: all are written or none is. Every
+/// file is staged beside its target before the first target is replaced, so a full disk or a missing
+/// folder replaces nothing; when a later target refuses its rename, the earlier ones get their
+/// previous bytes back (and one that did not exist is removed). A process killed between two renames
+/// can still leave some of the targets replaced. Not for the files of a cook's cache: a cook's staging
+/// directory is not looked at.
+///
+/// # Errors
+/// The index of the file that failed and why.
+pub(crate) fn write_all_atomic(
+    ops: &dyn FileOps,
+    files: &[(&Path, &[u8])],
+) -> Result<(), (usize, std::io::Error)> {
+    struct Temps(Vec<PathBuf>);
+    impl Drop for Temps {
+        fn drop(&mut self) {
+            for tmp in &self.0 {
+                let _ = std::fs::remove_file(tmp);
+            }
+        }
+    }
+    let mut temps = Temps(Vec::with_capacity(files.len()));
+    let mut previous = Vec::with_capacity(files.len());
+    for (index, (path, bytes)) in files.iter().enumerate() {
+        previous.push(match std::fs::read(path) {
+            Ok(old) => Some(old),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err((index, e)),
+        });
+        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}-{n}.tmp", std::process::id()));
+        temps.0.push(path.with_file_name(name));
+        std::fs::write(&temps.0[index], bytes).map_err(|e| (index, e))?;
+    }
+    for (index, (path, _)) in files.iter().enumerate() {
+        let renamed = rename_replace(ops, &temps.0[index], path, ReadOnlyTarget::Refuse);
+        if let Err(error) = renamed {
+            for ((path, _), old) in files.iter().zip(&previous).take(index) {
+                let restored = match old {
+                    Some(old) => write_atomic(path, old),
+                    None => std::fs::remove_file(path),
+                };
+                if let Err(e) = restored {
+                    tracing::warn!(
+                        target: "regia_asset_pipeline",
+                        path = %path.display(),
+                        error = %e,
+                        "a file of a failed write was not put back"
+                    );
+                }
+            }
+            return Err((index, error));
+        }
+    }
+    Ok(())
 }
 
 /// Like [`write_atomic`], but never replaces an existing file: `Ok(false)` when `path` already
 /// exists (another cook created it first), `Ok(true)` when this call published it. The bytes go
 /// to a uniquely named temp file that is then hard-linked into place (on Windows moved into place
-/// with a no-replace rename, ADR-8504), so a reader sees either no file or the whole file. A volume without hard links falls back to `create_new` on the target
-/// (still no-replace; a reader may then see the file before its last byte).
+/// with a no-replace rename, ADR-8504), so a reader sees either no file or the whole file. A volume
+/// without hard links gets a checked rename instead (`publish_without_links`), with the same promise.
 pub(crate) fn write_new_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
+    crate::cook_publish::kill_point();
     if let Err(error) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
     }
+    crate::cook_publish::kill_point();
     // Windows moves the temp into place without replacing: a hard link plus an unlink of the
     // temp leaves the temp name delete-pending while a scanner reads the new file, and every
     // replacing write of `path` (the cook's own `.meta` rewrite, the editor's import settings)
-    // is then refused with access denied for up to ~1.3 s (ADR-8504).
+    // is then refused with access denied for up to ~1.3 s (ADR-8504). It needs no hard links.
     #[cfg(windows)]
-    let linked = regia_platform::rename_no_replace(&tmp, path);
+    let published = regia_platform::rename_no_replace(&tmp, path).map(|()| true);
     #[cfg(not(windows))]
-    let linked = std::fs::hard_link(&tmp, path);
-    if cfg!(not(windows)) || linked.is_err() {
+    let published = match hard_link(&tmp, path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => publish_without_links(&tmp, path),
+    };
+    if cfg!(not(windows)) || published.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    match linked {
-        Ok(()) => Ok(true),
+    match published {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            use std::io::Write;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(mut file) => {
-                    if let Err(e) = file.write_all(bytes) {
-                        // Never leave a partial file standing: every later reader would fail on
-                        // it and `create_new` would never replace it.
-                        drop(file);
-                        let _ = std::fs::remove_file(path);
-                        return Err(e);
-                    }
-                    Ok(true)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
-            }
-        }
+        other => other,
     }
+}
+
+/// Publishes the fully written `tmp` as `path` on a volume without hard links: `Ok(false)` when
+/// `path` exists. The check and the rename run under an exclusive lock on the folder, which every
+/// writer that comes through here takes and the system drops when its process dies, so nothing is
+/// ever left behind that stops a later writer. A volume that has no locks either still never shows
+/// a short file; two processes creating one name at the same moment then keep the later file.
+#[cfg(not(windows))]
+fn publish_without_links(tmp: &Path, path: &Path) -> std::io::Result<bool> {
+    // One lock per process as well, for systems whose file locks belong to the process.
+    static IN_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _in_process = IN_PROCESS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let folder = std::fs::File::open(folder.unwrap_or(Path::new("."))).ok();
+    let _locked = folder.as_ref().map(std::fs::File::lock);
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    crate::cook_publish::kill_point();
+    std::fs::rename(tmp, path).map(|()| true)
+}
+
+/// [`std::fs::hard_link`]; a test can stand for a volume without hard links.
+#[cfg(not(windows))]
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if std::env::var_os(tests::NO_HARD_LINKS).is_some() {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    std::fs::hard_link(from, to)
 }
 
 #[cfg(test)]
@@ -269,6 +353,42 @@ mod tests {
     use super::*;
     use crate::db::DbEntry;
     use regia_asset::AssetId;
+
+    /// Refuses the rename onto one file, as Windows does for a read-only target.
+    struct RefuseRenameTo(PathBuf);
+
+    impl FileOps for RefuseRenameTo {
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            if to == self.0 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::rename(from, to)
+        }
+    }
+
+    /// A target that refuses its rename puts the targets replaced before it back.
+    #[test]
+    fn a_refused_rename_puts_the_earlier_files_back() {
+        let dir = temp_dir("write-all");
+        let paths = ["old", "new", "last"].map(|name| dir.join(name));
+        std::fs::write(&paths[0], b"previous").expect("old file");
+        std::fs::write(&paths[2], b"kept").expect("refusing file");
+        let files: Vec<(&Path, &[u8])> = paths.iter().map(|p| (p.as_path(), b"next".as_slice())).collect();
+        let (index, error) =
+            write_all_atomic(&RefuseRenameTo(paths[2].clone()), &files).expect_err("refused");
+        assert_eq!((index, error.kind()), (2, std::io::ErrorKind::PermissionDenied));
+        assert_eq!(std::fs::read(&paths[0]).expect("old file"), b"previous");
+        assert!(!paths[1].exists());
+        assert_eq!(std::fs::read(&paths[2]).expect("refusing file"), b"kept");
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("folder").count(),
+            2,
+            "no temporary file"
+        );
+        write_all_atomic(&HostFileOps, &files).expect("written");
+        assert!(paths.iter().all(|p| std::fs::read(p).expect("file") == b"next"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -461,5 +581,82 @@ mod tests {
             .collect();
         assert!(temps.is_empty(), "no temporary is left: {temps:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    pub(super) const NO_HARD_LINKS: &str = "REGIA_COOK_TEST_NO_HARD_LINKS";
+    #[cfg(not(windows))]
+    const PUBLISH_DIR: &str = "REGIA_COOK_TEST_PUBLISH_DIR";
+    #[cfg(not(windows))]
+    const WHOLE: &[u8] = b"every byte of the new file";
+
+    /// Runs `a_publish_in_a_child_process` in `dir` with `env`; its exit code.
+    #[cfg(not(windows))]
+    fn publish_in_child(dir: &Path, env: &[(&str, String)]) -> Option<i32> {
+        std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "cook_ledger::tests::a_publish_in_a_child_process",
+                "--ignored",
+            ])
+            .env(PUBLISH_DIR, dir)
+            .env(NO_HARD_LINKS, "1")
+            .envs(env.iter().map(|(key, value)| (*key, value)))
+            .output()
+            .expect("child")
+            .status
+            .code()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore = "the child half of a_volume_without_hard_links_never_shows_a_short_file"]
+    fn a_publish_in_a_child_process() {
+        let Some(dir) = std::env::var_os(PUBLISH_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let path = dir.join("a.png.meta");
+        // Many writers at once: one publishes, the others find the name taken.
+        let published: usize = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| usize::from(write_new_atomic(&path, WHOLE).expect("publish"))))
+                .collect();
+            writers.into_iter().map(|w| w.join().expect("writer")).sum()
+        });
+        assert!(published <= 1, "{published} writers published one name");
+        assert!(
+            !write_new_atomic(&path, b"second").expect("taken"),
+            "replaced a file"
+        );
+    }
+
+    /// On a volume without hard links a new file still appears whole or not at all: a process killed
+    /// at any point leaves no short file under the final name, and nothing that stops the next one.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_volume_without_hard_links_never_shows_a_short_file() {
+        for at in 1.. {
+            let dir = temp_dir("no-hard-links");
+            let killed = publish_in_child(&dir, &[("REGIA_COOK_TEST_KILL_AT", at.to_string())]);
+            let path = dir.join("a.png.meta");
+            match std::fs::read(&path) {
+                Ok(bytes) => assert_eq!(bytes, WHOLE, "killed at point {at}: a short file"),
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            }
+            assert_eq!(
+                publish_in_child(&dir, &[]),
+                Some(0),
+                "the run after a kill at point {at}"
+            );
+            assert_eq!(std::fs::read(&path).expect("published"), WHOLE);
+            let _ = std::fs::remove_dir_all(&dir);
+            match killed {
+                Some(0) => {
+                    assert!(at > 1, "no kill point was reached");
+                    return;
+                }
+                other => assert_eq!(other, Some(86), "child"),
+            }
+        }
     }
 }

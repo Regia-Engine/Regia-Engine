@@ -15,6 +15,7 @@
 <!-- index: Frame generation -->
 <!-- index: DLSS -->
 <!-- index: XeSS -->
+<!-- index: MetalFX -->
 <!-- index: Present mode -->
 <!-- index: Vsync -->
 <!-- index: VsyncRelaxed -->
@@ -153,7 +154,8 @@ the frame already uses.
 
 ## 5. Vendor upscalers (partial)
 
-DLSS and XeSS are optional link crates. The SDK binaries are not in the repository. When a vendor
+DLSS and XeSS are optional link crates. The SDK binaries are not in the repository. MetalFX is part of
+macOS and needs only a cargo feature. When a vendor
 upscaler cannot run, the frame uses the built-in temporal upscaler and
 `vendor_upscaler_report` says why.
 
@@ -169,10 +171,15 @@ and macOS never link, even when `DLSS_SDK` is set. At run time NGX loads
 The binding is Windows Vulkan. Other targets are not linked. Without the SDK every runtime
 operation returns `not_linked`.
 
+**MetalFX** (`VendorUpscaler::MetalFx`). Build on a Mac with the `metalfx` feature. There is no SDK and no
+library to ship. It runs on Metal devices whose GPU supports Apple's temporal scaler; other targets report
+`sdk_not_bundled`. `REGIA_METALFX=0` turns it off. No profile selects it by itself. See
+[MetalFX setup and proof](../../agents/metalfx.md).
+
 A host selects one with `FrameRenderer::set_vendor_upscaler(Some(VendorUpscaler::Dlss))` (or
-`Xess`). `None` turns the vendor slot off. Agents use `render.get_upscalers` and
+`Xess`, `MetalFx`). `None` turns the vendor slot off. Agents use `render.get_upscalers` and
 `render.set_upscaler`. Stable refusal codes include `sdk_not_bundled`, `runtime_not_found`,
-`needs_nvidia_adapter`, `needs_desktop_gpu`, `dlss_needs_vulkan`, and `xess_needs_vulkan`
+`needs_nvidia_adapter`, `needs_desktop_gpu`, `dlss_needs_vulkan`, `xess_needs_vulkan` and `needs_metal`
 (`regia_render::upscaler::reason`).
 
 ## 6. Frame generation
@@ -235,7 +242,7 @@ cooldown) are on [Dynamic resolution](../../user-guide/dynamic-resolution.md).
    menu preset you chose.
 2. `render.get_upscalers` shows `current.backend` as `taau`, `tsr`, or `fsr3`, and `current.quality`
    as the mode you set or `null` when the profile scale is in force.
-3. If you asked for DLSS or XeSS, `vendor_frame.active` is true, or `vendor_frame.fallback` names
+3. If you asked for DLSS, XeSS or MetalFX, `vendor_frame.active` is true, or `vendor_frame.fallback` names
    the refusal and the built-in upscaler is the one drawing.
 4. `render.frame_gen` shows `active: true` when generation is presenting, or a blocker code when
    it is not.

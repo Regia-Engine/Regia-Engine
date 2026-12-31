@@ -579,6 +579,7 @@ fn prediction_golden_hash() {
                 ReconcileReport::Resimulated { .. } => "resim",
                 ReconcileReport::TooOld { .. } => "too_old",
                 ReconcileReport::BudgetExceeded { .. } => "budget",
+                ReconcileReport::Tiered { .. } => "tiered",
             };
             assert_eq!(got, kind, "authority {next}: {report:?}");
             next += 1;

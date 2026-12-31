@@ -455,3 +455,278 @@ fn track_key_and_rebind_with_integer_selectors_use_real_agent_dispatch() {
     );
     let _ = std::fs::remove_dir_all(project);
 }
+
+#[test]
+fn kib_sequence_path_authoring_e2e_through_agent_dispatcher() {
+    use regia_animation::clip::{AnimationClip, JointTrack, TrackCurve};
+    use regia_animation::motion_matching::{
+        ClipAnnotation, ContactSettings, FeatureSchema, LoadedMotionDatabase, MotionClip, MotionDatabase,
+        MotionDatabases, PoseJoint, TagTable,
+    };
+    use regia_animation::pose::translated;
+    use regia_animation::skeleton::Skeleton;
+    use regia_core::math::{Quat, Vec3};
+
+    let project = regia_test_utils::unique_temp_dir("kib-seq-path-e2e");
+    let mut agent = Agent::new(&project);
+    let player = agent
+        .app
+        .world_mut()
+        .spawn(SequencePlayer::new(Sequence {
+            name: "cine".into(),
+            fps: 30.0,
+            ..Sequence::default()
+        }))
+        .id();
+
+    // Register a playable motion database with walk, run, crouch clips and tags.
+    let skeleton = Skeleton::from_local_bind(
+        vec!["root".into(), "foot_l".into(), "foot_r".into(), "head".into()],
+        vec![None, Some(0), Some(0), Some(0)],
+        vec![
+            translated(Vec3::ZERO),
+            translated(Vec3::new(-0.1, 0.0, 0.0)),
+            translated(Vec3::new(0.1, 0.0, 0.0)),
+            translated(Vec3::new(0.0, 1.6, 0.0)),
+        ],
+    )
+    .expect("skeleton");
+    let make_clip = |name: &str, speed: f32, head_y: f32| -> AnimationClip {
+        let duration = 1.0;
+        let times: Vec<f32> = (0..=60).map(|k| k as f32 / 60.0).collect();
+        let mut clip = AnimationClip::empty(name, duration);
+        clip.tracks.push(JointTrack {
+            joint: 0,
+            translations: TrackCurve::Animated {
+                times: times.clone(),
+                values: times.iter().map(|&t| Vec3::new(0.0, 0.0, speed * t)).collect(),
+                exact_rotation: false,
+            },
+            rotations: TrackCurve::Static(Quat::IDENTITY),
+            scales: TrackCurve::Static(Vec3::ONE),
+        });
+        for (joint, x, offset) in [(1u32, -0.1f32, 0.0f32), (2, 0.1, 0.5)] {
+            clip.tracks.push(JointTrack {
+                joint,
+                translations: TrackCurve::Animated {
+                    times: times.clone(),
+                    values: times
+                        .iter()
+                        .map(|&t| {
+                            let phase = (t + offset).rem_euclid(1.0);
+                            let start = t - phase;
+                            let pin = |s: f32| speed * (s + 0.25);
+                            let z = if phase < 0.5 {
+                                pin(start)
+                            } else {
+                                let u = (phase - 0.5) / 0.5;
+                                pin(start) + (pin(start + 1.0) - pin(start)) * u
+                            };
+                            Vec3::new(x, 0.0, z - speed * t)
+                        })
+                        .collect(),
+                    exact_rotation: false,
+                },
+                rotations: TrackCurve::Static(Quat::IDENTITY),
+                scales: TrackCurve::Static(Vec3::ONE),
+            });
+        }
+        clip.tracks.push(JointTrack {
+            joint: 3,
+            translations: TrackCurve::Static(Vec3::new(0.0, head_y, 0.0)),
+            rotations: TrackCurve::Static(Quat::IDENTITY),
+            scales: TrackCurve::Static(Vec3::ONE),
+        });
+        clip
+    };
+    let clips = vec![
+        make_clip("idle", 0.0, 1.6),
+        make_clip("walk", 1.5, 1.6),
+        make_clip("run", 4.0, 1.5),
+        make_clip("crouch_walk", 1.0, 0.9),
+    ];
+    let mut schema = FeatureSchema::new(0, vec![1, 2]);
+    schema.pose_joints = vec![PoseJoint {
+        joint: 3,
+        position: true,
+        velocity: false,
+        weight: 1.0,
+    }];
+    schema.contacts = Some(ContactSettings::default());
+    let sources: Vec<MotionClip<'_>> = clips
+        .iter()
+        .map(|clip| MotionClip { clip, looping: true })
+        .collect();
+    let mut db = MotionDatabase::build(&skeleton, &sources, schema).expect("db");
+    let tags = TagTable::new(vec!["walk".into(), "run".into(), "crouch".into()]).expect("tags");
+    db.annotate(
+        tags,
+        &[
+            ClipAnnotation {
+                tags: 0,
+                spans: Vec::new(),
+            },
+            ClipAnnotation {
+                tags: 1 << 0,
+                spans: Vec::new(),
+            },
+            ClipAnnotation {
+                tags: 1 << 1,
+                spans: Vec::new(),
+            },
+            ClipAnnotation {
+                tags: 1 << 2,
+                spans: Vec::new(),
+            },
+        ],
+    )
+    .expect("annotate");
+    let mut dbs = MotionDatabases::default();
+    dbs.insert(
+        "anim/hero.motiondb.ron",
+        LoadedMotionDatabase::built(db, skeleton, clips),
+    );
+    agent.app.world_mut().insert_resource(dbs);
+
+    // 1. Add path track through the real agent dispatcher.
+    agent.call(
+        "editor.seq_track_edit",
+        json!({
+            "op": "add",
+            "kind": "path",
+            "name": "hero_path",
+            "binding": "hero",
+            "time": 0.5,
+            "end": 4.5,
+            "value": [0.0, 0.0, 6.0],
+        }),
+    );
+    let timeline_state = agent.call("editor.seq_timeline_state", json!({}));
+    assert_eq!(timeline_state["rows"][0]["path_lane"], json!(true));
+    assert_eq!(timeline_state["path_lanes"][0]["track"], json!("hero_path"));
+
+    // 2. Configure database, speed profile, custom verb, and verb cue.
+    agent.call(
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_config",
+            "track": "hero_path",
+            "asset": "anim/hero.motiondb.ron",
+            "name": "hero_e2e",
+            "value": { "seed": 11 },
+        }),
+    );
+    agent.call(
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_speed_profile",
+            "track": "hero_path",
+            "value": [{ "progress": 0.0, "speed": 1.5 }, { "progress": 1.0, "speed": 1.5 }],
+        }),
+    );
+    agent.call(
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_verb",
+            "track": "hero_path",
+            "name": "stealth",
+            "payload": "crouch",
+            "value": 1.0,
+        }),
+    );
+    agent.call(
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "add_verb_cue",
+            "track": "hero_path",
+            "time": 2.0,
+            "name": "stealth",
+        }),
+    );
+
+    // 3. Save constraint asset and verb table, then roundtrip via reload + undo/redo.
+    let saved = agent.call(
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "save_constraint",
+            "track": "hero_path",
+            "asset": "anim/synth/hero_e2e.synth.ron",
+        }),
+    );
+    assert_eq!(saved["path"], json!("anim/synth/hero_e2e.synth.ron"));
+    agent.call(
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "save_verb_table",
+            "track": "hero_path",
+            "asset": "config/synth_verbs.ron",
+        }),
+    );
+    assert!(project.join("config/synth_verbs.ron").is_file());
+
+    // 4. Synthesize clip and place clip section on the sequence as one undo entry.
+    let before_tracks = agent
+        .app
+        .world()
+        .get::<SequencePlayer>(player)
+        .expect("player")
+        .sequence()
+        .tracks
+        .len();
+    let synth = agent.call(
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "synthesize",
+            "track": "hero_path",
+            "payload": "anim/synth/hero_e2e.cooked",
+            "on": true,
+        }),
+    );
+    assert_eq!(synth["written"], json!(true));
+    assert_eq!(synth["path_offset"], json!(0.5));
+    assert_eq!(synth["report"]["key_poses"][0]["reached"], json!(true));
+    assert_eq!(
+        agent
+            .app
+            .world()
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .sequence()
+            .tracks
+            .len(),
+        before_tracks + 1,
+        "clip section track created at path_offset"
+    );
+
+    // Undo reverts the clip section placement cleanly.
+    agent.call("editor.undo", json!({}));
+    assert_eq!(
+        agent
+            .app
+            .world()
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .sequence()
+            .tracks
+            .len(),
+        before_tracks
+    );
+
+    // 5. Agent parity: seq_timeline exposes seq.path_* actions mapped to editor.seq_track_edit.
+    let actions = agent.call("editor.actions", json!({ "panel": "seq_timeline" }));
+    let list = actions["actions"].as_array().expect("actions");
+    assert!(
+        list.iter()
+            .any(|a| a["id"] == json!("seq.path_synthesize") && a["method"] == json!("editor.seq_track_edit")),
+        "expected seq.path_synthesize in editor.actions: {actions}"
+    );
+
+    let _ = std::fs::remove_dir_all(&project);
+}

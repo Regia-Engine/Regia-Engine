@@ -599,7 +599,12 @@ pub fn ui_focus_navigation(
     defaults: Query<Entity, With<DefaultFocus>>,
     nav: crate::focus_graph::NavWorld,
     parents: Query<&ChildOf>,
-    sliders: Query<(&crate::widgets::Slider, &ComputedNode), Without<ManualValueNav>>,
+    // Sliders and split dividers take arrow keys themselves while focused.
+    (sliders, dividers, splits): (
+        Query<(&crate::widgets::Slider, &ComputedNode), Without<ManualValueNav>>,
+        Query<&ChildOf, With<crate::default_widgets::SplitDivider>>,
+        Query<&crate::default_widgets::Split>,
+    ),
     mut mode: ResMut<UiInputMode>,
     mut state: ResMut<FocusState>,
     mut commands: Commands,
@@ -708,6 +713,23 @@ pub fn ui_focus_navigation(
         actions.value_up = false;
         actions.value_down = false;
     }
+    // The arrow keys along a focused divider's split axis move the divider; the other two navigate.
+    if let Some(focused) = state.focused
+        && let Ok(split) = dividers.get(focused).and_then(|parent| splits.get(parent.0))
+    {
+        // Through the plain reference the two fields borrow separately.
+        let actions = &mut *actions;
+        let (back, forward) = match split.axis {
+            crate::default_widgets::SplitAxis::Horizontal => (&mut actions.left, &mut actions.right),
+            crate::default_widgets::SplitAxis::Vertical => (&mut actions.up, &mut actions.down),
+        };
+        let step = (std::mem::take(back), std::mem::take(forward));
+        if step.0 != step.1 {
+            commands.queue(move |world: &mut World| {
+                crate::default_widgets::step_split(world, focused, step.1);
+            });
+        }
+    }
     let dir = if actions.up {
         Some(NavDirection::Up)
     } else if actions.down {
@@ -777,7 +799,7 @@ pub fn ui_focus_navigation(
 }
 
 /// Accepts winit-style names (`ArrowUp`, `Up`).
-fn key_named(key: &str) -> Option<&'static str> {
+pub(crate) fn key_named(key: &str) -> Option<&'static str> {
     let lower = key.to_ascii_lowercase();
     match lower.as_str() {
         "up" | "arrowup" => Some("up"),

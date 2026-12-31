@@ -73,7 +73,8 @@ pub(super) fn fold_joint(model: [[f32; 4]; 4], joint: &JointMatrix) -> [[f32; 4]
 
 /// GPU bytes of a cached mesh's vertex, index and second-UV buffers.
 pub(super) fn mesh_entry_bytes(entry: &MeshEntry) -> u64 {
-    (entry.vertex_bytes + entry.index_bytes) as u64 + entry.uv1.as_ref().map_or(0, wgpu::Buffer::size)
+    (entry.vertex_capacity_bytes + entry.index_capacity_bytes) as u64
+        + entry.uv1.as_ref().map_or(0, wgpu::Buffer::size)
 }
 
 /// The bytes mesh-cache entry `key` adds to the cache's own (`mesh_bytes`). A LOD, shadow-LOD or
@@ -102,7 +103,7 @@ fn cache_entry_bytes(
     if owner.is_some_and(|owner| owner != key) {
         uv1
     } else {
-        entry.index_bytes as u64 + uv1
+        entry.index_capacity_bytes as u64 + uv1
     }
 }
 
@@ -127,6 +128,38 @@ pub(super) fn material_entry_bytes(entry: &MaterialEntry) -> u64 {
         })
         .sum();
     streamed + fixed
+}
+
+fn object_binding(
+    d: &crate::device::TrackedDevice,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    skin: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("object bg"),
+        layout,
+        entries: &[
+            binding(0, uniform.as_entire_binding()),
+            binding(1, skin.as_entire_binding()),
+        ],
+    })
+}
+
+/// Idle uniform/binding pairs shared by successive object generations. A draw window
+/// spans collection to submission, including a texture view or one eye of a stereo frame.
+#[derive(Default)]
+pub(super) struct ObjectPool {
+    pub(super) free: Vec<ObjectEntry>,
+    window: u64,
+    touched: usize,
+}
+
+impl ObjectPool {
+    pub(super) fn begin(&mut self) {
+        self.window += 1;
+        self.touched = 0;
+    }
 }
 
 impl FrameRenderer {
@@ -159,20 +192,22 @@ impl FrameRenderer {
     }
 
     /// Whether `mesh` (under its draw-list key) would be uploaded by [`Self::ensure_mesh`]: no
-    /// entry, or one of another size, and not a dithered draw sharing its resident whole mesh.
+    /// entry, or one whose buffer capacity is too small, and not a dithered draw sharing its
+    /// resident whole mesh.
     pub(super) fn mesh_needs_upload(&self, mesh: &FrameMesh<'_>) -> bool {
         let vertex_bytes = std::mem::size_of_val(mesh.vertices);
         let index_bytes = std::mem::size_of_val(mesh.indices);
-        let sized =
-            |entry: &MeshEntry| entry.vertex_bytes == vertex_bytes && entry.index_bytes == index_bytes;
-        if self.meshes.get(&mesh.mesh_key).is_some_and(sized) {
+        let fits = |entry: &MeshEntry| {
+            vertex_bytes <= entry.vertex_capacity_bytes && index_bytes <= entry.index_capacity_bytes
+        };
+        if self.meshes.get(&mesh.mesh_key).is_some_and(fits) {
             return false;
         }
         let shares = mesh.lod_dither != LOD_DITHER_NONE
             && self
                 .meshes
                 .get(&(mesh.mesh_key ^ LOD_DITHER_MESH_TAG))
-                .is_some_and(sized);
+                .is_some_and(|entry| entry.vertex_bytes == vertex_bytes && entry.index_bytes == index_bytes);
         !shares
     }
 
@@ -296,6 +331,10 @@ impl FrameRenderer {
         self.visbuffer.release_meshes(&variants);
         self.release_skin_twins(&variants);
         self.skin_bounds.forget(&variants);
+        self.caster_list_cache.forget_centroids(&variants);
+        for view in self.texture_views.values_mut() {
+            view.forget_centroids(&variants);
+        }
         self.cache_stats.meshes_released += released;
         if let Some(arenas) = self.mesh_arenas.as_mut() {
             arenas.vertices.reclaim();
@@ -318,6 +357,7 @@ impl FrameRenderer {
             ));
             self.skin_capacity = capacity;
             self.skin_generation += 1;
+            self.object_pool.free.clear();
             self.skin_bytes.clear();
             // Object bind groups hold the old buffer: `ensure_object` rebinds each on its next
             // use (generation check) instead of dropping the whole cache.
@@ -378,10 +418,11 @@ impl FrameRenderer {
         Some(fold_joint(mesh.model, joint))
     }
 
-    /// Copies `mesh`'s vertices and indices into ranges of the mesh arenas (a mesh too large
-    /// for an arena chunk gets its own buffers). With `belt` (inside [`Self::render_into`],
-    /// before the frame encoder's first flush) small meshes go through the staging belt when it
-    /// has room without growing; otherwise each stream is one `queue.write_buffer`. Returns
+    /// Copies `mesh`'s vertices and indices into ranges of the mesh arenas with at least
+    /// `capacity = (vertex_cap_count, index_cap_count)` element capacity (a mesh too large for an
+    /// arena chunk gets its own buffers). With `belt` (inside [`Self::render_into`], before the
+    /// frame encoder's first flush) small meshes go through the staging belt when it has room
+    /// without growing; otherwise each stream is one `queue.write_buffer`. Returns
     /// `(vb, ib, base_vertex, first_index, leases)` for the [`MeshEntry`].
     #[allow(clippy::type_complexity)]
     pub(super) fn upload_mesh_geometry(
@@ -390,6 +431,7 @@ impl FrameRenderer {
         q: &crate::device::TrackedQueue,
         mesh: &FrameMesh<'_>,
         belt: bool,
+        capacity: (usize, usize),
     ) -> (
         wgpu::Buffer,
         wgpu::Buffer,
@@ -397,9 +439,13 @@ impl FrameRenderer {
         u32,
         [Option<std::sync::Arc<crate::mesh_storage::ArenaLease>>; 2],
     ) {
+        let (vertex_cap_count, index_cap_count) = capacity;
+        let mark = super::upload_stats::UploadMark::now();
         let arenas = self.mesh_arenas.get_or_insert_with(|| MeshArenas::new(d));
-        let vertices = arenas.vertices.alloc(d, mesh.vertices.len() as u32);
-        let indices = arenas.indices.alloc(d, mesh.indices.len() as u32);
+        let alloc_vertices = vertex_cap_count.max(mesh.vertices.len()) as u32;
+        let alloc_indices = index_cap_count.max(mesh.indices.len()) as u32;
+        let vertices = arenas.vertices.alloc(d, alloc_vertices);
+        let indices = arenas.indices.alloc(d, alloc_indices);
         let vertex_offset = u64::from(vertices.first) * arenas.vertices.stride();
         let index_offset = u64::from(indices.first) * arenas.indices.stride();
         let vertex_data: &[u8] = bytemuck::cast_slice(mesh.vertices);
@@ -426,6 +472,7 @@ impl FrameRenderer {
             self.mesh_belt_bytes += bytes;
             self.mesh_belt_keys.push(mesh.mesh_key);
         }
+        self.upload_stats.note_mesh(&mark);
         (
             vertices.buffer,
             indices.buffer,
@@ -499,34 +546,67 @@ impl FrameRenderer {
         let visitor_static = mesh.joints.is_empty() || self.rigid_skin_model(mesh).is_some();
         let rev = crate::runtime::mesh_content_revision(mesh.mesh_key);
         let resident = self.meshes.get(&mesh.mesh_key);
-        let size_changed = resident
-            .is_none_or(|entry| entry.vertex_bytes != vertex_bytes || entry.index_bytes != index_bytes);
+        let exceeds_capacity = resident.is_none_or(|entry| {
+            vertex_bytes > entry.vertex_capacity_bytes || index_bytes > entry.index_capacity_bytes
+        });
+        let active_size_changed = resident
+            .is_some_and(|entry| entry.vertex_bytes != vertex_bytes || entry.index_bytes != index_bytes);
         let applied = resident.map(|entry| entry.content_rev).unwrap_or(0);
-        let refresh = crate::runtime::mesh_refresh(size_changed, rev, applied);
+        // Another mesh already drew under this key in this frame. Rewriting its buffers in place
+        // would change the data that draw reads (queue writes land before the submit), so the
+        // second mesh uploads into buffers of its own and counts as a key conflict (ADR-16073).
+        let replaces_this_frame = active_size_changed && resident.is_some_and(|entry| entry.last_used == now);
+        let refresh = if exceeds_capacity || replaces_this_frame {
+            crate::runtime::MeshRefresh::Upload
+        } else if active_size_changed {
+            crate::runtime::MeshRefresh::Rewrite
+        } else {
+            crate::runtime::mesh_refresh(false, rev, applied)
+        };
         if refresh == crate::runtime::MeshRefresh::Rewrite {
             let next_gen = self.mesh_generation + 1;
             let mut wrote = false;
+            let mut noted = None;
             if let Some(entry) = self.meshes.get_mut(&mesh.mesh_key) {
                 let vertex_data: &[u8] = bytemuck::cast_slice(mesh.vertices);
                 let index_data: &[u8] = bytemuck::cast_slice(mesh.indices);
+                // A vertex-only promise whose index list still matches (and whose active sizes did
+                // not change) leaves the index buffer and the second UV set in place. Any other
+                // rewrite writes both and drops the second UV set so the next reader uploads it
+                // (ADR-5594, ADR-16440, ADR-17299).
+                let vertex_only = !active_size_changed
+                    && crate::runtime::vertex_only_promised(mesh.mesh_key)
+                    && crate::runtime::vertex_only_rewrite(entry.index_hash, mesh.indices);
                 let vertex_stride = std::mem::size_of::<crate::lab_frame::LabVertex>() as u64;
                 let vertex_offset = u64::from(entry.base_vertex.max(0) as u32) * vertex_stride;
-                let index_offset = u64::from(entry.first_index) * std::mem::size_of::<u32>() as u64;
+                let started = std::time::Instant::now();
+                let mut bytes = 0u64;
                 if !vertex_data.is_empty() {
                     q.write_buffer(&entry.vb, vertex_offset, vertex_data);
+                    bytes += vertex_data.len() as u64;
                 }
-                if !index_data.is_empty() {
+                if !vertex_only && !index_data.is_empty() {
+                    let index_offset = u64::from(entry.first_index) * std::mem::size_of::<u32>() as u64;
                     q.write_buffer(&entry.ib, index_offset, index_data);
+                    bytes += index_data.len() as u64;
                 }
+                if !vertex_only {
+                    entry.index_hash = crate::asset_upload::index_list_hash(mesh.indices);
+                    entry.uv1 = None;
+                }
+                entry.vertex_bytes = vertex_bytes;
+                entry.index_bytes = index_bytes;
+                entry.index_count = index_count;
                 entry.generation = next_gen;
                 entry.content_rev = rev;
                 // New content, new rest sphere, whoever visits (the readers pick it only for a
                 // static draw); `static_bound` is updated with the visit below.
                 entry.bounds = mesh_bounds(mesh.vertices);
-                // The second UV stream is a copy of the old vertices: the next draw that reads
-                // it uploads it again (ADR-5594).
-                entry.uv1 = None;
                 wrote = true;
+                noted = Some((bytes, started.elapsed()));
+            }
+            if let Some((bytes, elapsed)) = noted {
+                self.persist.note_mesh(bytes, elapsed);
             }
             if wrote {
                 self.mesh_generation = next_gen;
@@ -538,6 +618,19 @@ impl FrameRenderer {
             let _span = tracing::info_span!("mesh_upload", bytes = vertex_bytes + index_bytes).entered();
             let bounds = mesh_bounds(mesh.vertices);
             self.cache_stats.mesh_uploads += 1;
+            // Other data already drew under this key in this frame: the two replace each other
+            // every frame, and each upload stalls the draw list.
+            if self
+                .meshes
+                .get(&mesh.mesh_key)
+                .is_some_and(|entry| entry.last_used == now)
+            {
+                self.mesh_key_conflicts += 1;
+            }
+            let prev_caps = self
+                .meshes
+                .get(&mesh.mesh_key)
+                .map(|entry| (entry.vertex_capacity_bytes, entry.index_capacity_bytes));
             // A dithered draw's entry (LOD cross-fade, its own key) shares the GPU buffers of
             // the whole mesh when that is resident: a fade creates no buffers on the frame path
             // (hitch-hunt: prewarmed scatter variants stay the only uploads).
@@ -552,19 +645,55 @@ impl FrameRenderer {
                         base.base_vertex,
                         base.first_index,
                         base.leases.clone(),
+                        base.vertex_capacity_bytes,
+                        base.index_capacity_bytes,
                     )
                 });
             // The old entry's ranges go back to the arenas before the new ones are taken.
             self.meshes.remove(&mesh.mesh_key);
-            let (vb, ib, base_vertex, first_index, leases) = match shared {
-                Some(shared) => shared,
-                None => {
-                    let started = std::time::Instant::now();
-                    let uploaded = self.upload_mesh_geometry(d, q, mesh, belt);
-                    crate::upload_attribution::note_mesh_uploaded(mesh.vertices, started);
-                    uploaded
-                }
-            };
+            let (vb, ib, base_vertex, first_index, leases, vertex_capacity_bytes, index_capacity_bytes) =
+                match shared {
+                    Some(shared) => shared,
+                    None => {
+                        let vstride = std::mem::size_of::<crate::lab_frame::LabVertex>();
+                        let istride = std::mem::size_of::<u32>();
+                        // Static meshes allocate exact fit on first upload. A resident mesh whose
+                        // active vertex or index count grows (e.g. re-meshed cloth tearing) reserves
+                        // geometric headroom so subsequent topology changes rewrite in place with
+                        // zero GPU buffer allocation (ADR-17299).
+                        let (vcap_count, icap_count) = match prev_caps {
+                            Some((old_vcap, old_icap)) => {
+                                let vcap = if vertex_bytes > old_vcap {
+                                    mesh.vertices.len().max((old_vcap / vstride).saturating_mul(2))
+                                } else {
+                                    (old_vcap / vstride).max(mesh.vertices.len())
+                                };
+                                let icap = if index_bytes > old_icap {
+                                    mesh.indices.len().max((old_icap / istride).saturating_mul(2))
+                                } else {
+                                    (old_icap / istride).max(mesh.indices.len())
+                                };
+                                (vcap, icap)
+                            }
+                            None => (mesh.vertices.len(), mesh.indices.len()),
+                        };
+                        let started = std::time::Instant::now();
+                        let (vb, ib, base_vertex, first_index, leases) =
+                            self.upload_mesh_geometry(d, q, mesh, belt, (vcap_count, icap_count));
+                        crate::upload_attribution::note_mesh_uploaded(mesh.vertices, started);
+                        self.persist
+                            .note_mesh((vertex_bytes + index_bytes) as u64, started.elapsed());
+                        (
+                            vb,
+                            ib,
+                            base_vertex,
+                            first_index,
+                            leases,
+                            vcap_count * vstride,
+                            icap_count * istride,
+                        )
+                    }
+                };
             self.mesh_generation += 1;
             let generation = self.mesh_generation;
             self.meshes.insert(
@@ -579,13 +708,17 @@ impl FrameRenderer {
                     index_count,
                     vertex_bytes,
                     index_bytes,
+                    vertex_capacity_bytes,
+                    index_capacity_bytes,
                     bounds,
                     static_bound: bounds.is_some() && visitor_static,
                     uv_span: crate::texture_stream::uv_span(mesh.vertices, mesh.indices),
                     last_used: now,
+                    settled_at: Default::default(),
                     dithered: mesh.lod_dither != LOD_DITHER_NONE,
                     generation,
                     content_rev: rev,
+                    index_hash: crate::asset_upload::index_list_hash(mesh.indices),
                 },
             );
         } else if let Some(entry) = self.meshes.get_mut(&mesh.mesh_key) {
@@ -635,11 +768,8 @@ impl FrameRenderer {
     /// Uploads the second UV stream of `mesh` (its [`FrameMesh::uv1`], or the first set when it
     /// has none) once, for a graph material that reads it.
     ///
-    /// The stream is its own buffer from vertex 0, and a draw's `base_vertex` offsets every
-    /// vertex buffer slot: a mesh in a vertex-arena range (`base_vertex` > 0) first gets its own
-    /// vertex buffer so both slots start at its first vertex. It keeps its arena range until the
-    /// entry drops (a belt copy into the range may still be pending this frame; freeing it now
-    /// could hand the range to a `queue.write_buffer` the copy would then overwrite).
+    /// The stream is its own buffer from vertex 0, so the mesh's vertices move out of the vertex
+    /// arena first ([`MeshEntry::start_at_vertex_zero`]).
     pub(super) fn ensure_mesh_uv1(
         &mut self,
         d: &wgpu::Device,
@@ -657,21 +787,8 @@ impl FrameRenderer {
         if entry.uv1.is_some() {
             return;
         }
-        if entry.base_vertex != 0 {
-            let vertex_data: &[u8] = bytemuck::cast_slice(mesh.vertices);
-            let vb = make_buffer(
-                d,
-                "mesh vb (uv1)",
-                vertex_data.len().max(4) as u64,
-                wgpu::BufferUsages::VERTEX | crate::mesh_storage::blas_input_usage(d.features()),
-            );
-            crate::frame_stats::note_mesh_upload(vertex_data.len() as u64, 1);
-            if !vertex_data.is_empty() {
-                q.write_buffer(&vb, 0, vertex_data);
-            }
-            entry.vb = vb;
-            entry.base_vertex = 0;
-        }
+        let mark = super::upload_stats::UploadMark::now();
+        entry.start_at_vertex_zero(d, q, mesh.vertices, "mesh vb (uv1)");
         let uvs: Vec<[f32; 2]> = if mesh.uv1.len() == mesh.vertices.len() {
             mesh.uv1.to_vec()
         } else {
@@ -684,64 +801,90 @@ impl FrameRenderer {
             bytes.len().max(8) as u64,
             wgpu::BufferUsages::VERTEX,
         );
+        crate::frame_stats::note_mesh_upload(bytes.len() as u64, 1);
         if !bytes.is_empty() {
             q.write_buffer(&buf, 0, bytes);
         }
         entry.uv1 = Some(buf);
+        self.upload_stats.note_mesh(&mark);
     }
 
     pub(super) fn ensure_object(&mut self, d: &wgpu::Device, key: ObjectUniformKey, now: u64) {
-        let d = &crate::device::TrackedDevice::observe(d);
         let generation = self.skin_generation;
-        if let Some(entry) = self.objects.get_mut(&key) {
-            entry.last_used = now;
-            if entry.skin_generation == generation {
-                return;
+        let pool = &mut self.object_pool;
+        let entry = match self.objects.entry(key) {
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                if let Some(mut entry) = pool.free.pop() {
+                    // Its bytes belonged to another key. Queue order places the first
+                    // write for this key after all submissions that read the old one.
+                    entry.uploaded = None;
+                    slot.insert(entry)
+                } else {
+                    let (Some(pipes), Some(skin)) = (self.pipes.as_ref(), self.skin_buf.as_ref()) else {
+                        return;
+                    };
+                    let _allocation = tracing::trace_span!("allocate_object_binding").entered();
+                    let d = &crate::device::TrackedDevice::observe(d);
+                    let buf = make_buffer(
+                        d,
+                        "object uniform",
+                        size_of::<ObjectData>() as u64,
+                        wgpu::BufferUsages::UNIFORM,
+                    );
+                    let bg = object_binding(d, &pipes.object_bgl, &buf, skin);
+                    slot.insert(ObjectEntry {
+                        buf,
+                        bg,
+                        skin_generation: generation,
+                        last_used: now,
+                        last_window: 0,
+                        uploaded: None,
+                    })
+                }
             }
-            // The palette grew into a new buffer: rebind it, keeping the uniform and its
-            // contents (no new buffer, no re-upload).
-            let (Some(pipes), Some(skin_buf)) = (self.pipes.as_ref(), self.skin_buf.as_ref()) else {
+        };
+        if entry.last_window != pool.window {
+            pool.touched += 1;
+            entry.last_window = pool.window;
+        }
+        entry.last_used = now;
+        if entry.skin_generation != generation {
+            // A larger palette needs a new binding even for a recycled uniform.
+            let (Some(pipes), Some(skin)) = (self.pipes.as_ref(), self.skin_buf.as_ref()) else {
                 return;
             };
-            entry.bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("object bg"),
-                layout: &pipes.object_bgl,
-                entries: &[
-                    binding(0, entry.buf.as_entire_binding()),
-                    binding(1, skin_buf.as_entire_binding()),
-                ],
-            });
+            let d = &crate::device::TrackedDevice::observe(d);
+            entry.bg = object_binding(d, &pipes.object_bgl, &entry.buf, skin);
             entry.skin_generation = generation;
+        }
+    }
+
+    /// Keep the current and preceding frame keyed. A texture-only renderer does
+    /// not advance the main clock, so also age out entries after eight other views.
+    /// Never scan a full steady table or recycle within an open draw window.
+    pub(super) fn recycle_objects(&mut self) {
+        let pool = &mut self.object_pool;
+        if pool.touched == self.objects.len() && pool.free.len() <= pool.touched && !self.cache_trim_pending {
             return;
         }
-        let Some(pipes) = self.pipes.as_ref() else { return };
-        let Some(skin_buf) = self.skin_buf.as_ref() else {
-            return;
-        };
-        let buf = make_buffer(
-            d,
-            "object uniform",
-            size_of::<ObjectData>() as u64,
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("object bg"),
-            layout: &pipes.object_bgl,
-            entries: &[
-                binding(0, buf.as_entire_binding()),
-                binding(1, skin_buf.as_entire_binding()),
-            ],
-        });
-        self.objects.insert(
-            key,
-            ObjectEntry {
-                buf,
-                bg,
-                skin_generation: generation,
-                last_used: now,
-                uploaded: None,
-            },
-        );
+        let _span = tracing::debug_span!("recycle_object_uniforms").entered();
+        let now = self.frame_index;
+        let limit = if self.cache_trim_pending { 0 } else { pool.touched };
+        for (_, entry) in self.objects.extract_if(|_, entry| {
+            now.saturating_sub(entry.last_used) > 1 || pool.window.saturating_sub(entry.last_window) > 8
+        }) {
+            if pool.free.len() < limit && entry.skin_generation == self.skin_generation {
+                pool.free.push(entry);
+            }
+        }
+        pool.free.truncate(limit);
+        if self.objects.capacity() > self.objects.len().saturating_mul(4).max(256) {
+            self.objects.shrink_to(self.objects.len().saturating_mul(2));
+        }
+        if pool.free.capacity() > limit.saturating_mul(4).max(256) {
+            pool.free.shrink_to(limit);
+        }
     }
 
     /// The byte budget of the mesh and material caches ([`CacheResidency::budget_bytes`]): the
@@ -830,18 +973,41 @@ impl FrameRenderer {
         let old = now.saturating_sub(max_idle);
         let (meshes_before, materials_before) = (self.meshes.len(), self.materials.len());
         self.meshes
-            .retain(|key, entry| entry.last_used >= old || mesh_pinned(key));
+            .retain(|key, entry| entry.last_use() >= old || mesh_pinned(key));
         let aged_materials: Vec<u64> = self
             .materials
             .iter()
-            .filter(|(key, entry)| entry.last_used < old && !pinned.contains(*key))
+            .filter(|(key, entry)| {
+                !pinned.contains(*key)
+                    && (entry.last_use() < old
+                        || (entry.last_use() < now
+                            && entry
+                                .owner
+                                .as_ref()
+                                .is_some_and(|owner| owner.strong_count() == 0)))
+            })
             .map(|(key, _)| *key)
             .collect();
         for key in aged_materials {
             self.forget_material(key);
         }
-        let object_cutoff = now.saturating_sub(EVICT_AFTER_FRAMES);
-        self.objects.retain(|_, entry| entry.last_used >= object_cutoff);
+        // Clear the registry's own weak references even when new material IDs
+        // have stopped arriving and its growth-triggered sweep will not run.
+        crate::runtime::release_dead_stage_materials();
+        crate::runtime::trim_identity_table(&mut self.materials);
+        crate::runtime::trim_identity_table(&mut self.meshes);
+        // Hash table clears and iteration can still visit the peak number of
+        // buckets after a scene contracts. Reclaim excess room at sweep cadence.
+        crate::runtime::trim_identity_table(&mut self.render_overrides);
+        crate::runtime::trim_identity_table(&mut self.prev_palettes);
+        if self.unlit_fog.capacity() > self.unlit_fog.len().saturating_mul(4).max(256) {
+            self.unlit_fog.shrink_to(self.unlit_fog.len().saturating_mul(2));
+        }
+        self.prev_models.trim();
+        self.visit_memo.trim();
+        if pressure {
+            self.object_pool.free.clear();
+        }
         let mut adopted_bytes = 0u64;
         let mut mesh_bytes = 0u64;
         for (key, entry) in &self.meshes {
@@ -860,10 +1026,10 @@ impl FrameRenderer {
                 out.extend(
                     this.meshes
                         .iter()
-                        .filter(|(key, entry)| entry.last_used < idle && !mesh_pinned(key))
+                        .filter(|(key, entry)| entry.last_use() < idle && !mesh_pinned(key))
                         .map(|(key, entry)| {
                             let bytes = cache_entry_bytes(&this.meshes, &adopted, *key, entry);
-                            (entry.last_used, false, *key, bytes)
+                            (entry.last_use(), false, *key, bytes)
                         }),
                 );
             }
@@ -871,8 +1037,8 @@ impl FrameRenderer {
                 out.extend(
                     this.materials
                         .iter()
-                        .filter(|(key, entry)| entry.last_used < idle && !pinned.contains(*key))
-                        .map(|(key, entry)| (entry.last_used, true, *key, material_entry_bytes(entry))),
+                        .filter(|(key, entry)| entry.last_use() < idle && !pinned.contains(*key))
+                        .map(|(key, entry)| (entry.last_use(), true, *key, material_entry_bytes(entry))),
                 );
             }
             out.sort_unstable();
@@ -955,7 +1121,12 @@ impl FrameRenderer {
         let meshes = &self.meshes;
         self.rigid_skin
             .retain(|key, _| meshes.contains_key(key) || meshes.contains_key(&(key ^ LOD_DITHER_MESH_TAG)));
+        crate::runtime::trim_identity_table(&mut self.rigid_skin);
         self.skin_bounds.retain_resident(meshes);
+        self.caster_list_cache.retain_centroids(meshes);
+        for view in self.texture_views.values_mut() {
+            view.trim_caches(meshes);
+        }
         self.may_stream = self.materials.values().any(|entry| entry.stream.is_some());
         if pressure {
             tracing::info!(
@@ -975,6 +1146,35 @@ impl FrameRenderer {
         self.cache_budgets.material_bytes = material_bytes;
         self.cache_budgets.adopted_meshes = adopted_meshes;
         self.cache_budgets.adopted_mesh_bytes = adopted_bytes;
+    }
+
+    /// Reaps cached materials whose owning `Arc<CpuMaterial>` was dropped on the CPU, reclaiming
+    /// GPU textures, arena slots, and texture-table indices between full eviction sweeps.
+    pub(super) fn reap_dead_materials(&mut self, now: u64) {
+        let dead: Vec<u64> = self
+            .materials
+            .iter()
+            .filter(|(key, entry)| {
+                !self.pinned.contains(*key)
+                    && entry.last_use() < now
+                    && entry
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.strong_count() == 0)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        let dropped = dead.len() as u64;
+        for key in dead {
+            self.forget_material(key);
+        }
+        crate::runtime::release_dead_stage_materials();
+        crate::runtime::trim_identity_table(&mut self.materials);
+        self.may_stream = self.materials.values().any(|entry| entry.stream.is_some());
+        self.cache_stats.materials_evicted += dropped;
     }
 
     /// Drop a material cache entry and the image-identity textures only it still holds.
@@ -1088,7 +1288,21 @@ fn palette_stack_identity() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PALETTE_ALIASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PALETTE_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1134,6 +1348,31 @@ mod sweep_clock_tests {
             assert_eq!(renderer.sweep_clock_cutoff(k * 256), k * 256);
             assert_eq!(renderer.sweep_clock.len(), 1);
         }
+    }
+
+    #[test]
+    fn evict_compacts_auxiliary_skin_and_centroid_tables() {
+        let mut renderer = FrameRenderer::new();
+        for i in 1..=600u64 {
+            renderer.prev_palettes.insert(i, (0, 1));
+            renderer.rigid_skin.insert(i, (3, true));
+        }
+        renderer.prev_palettes.clear();
+        assert!(renderer.prev_palettes.capacity() >= 600);
+        assert!(renderer.rigid_skin.capacity() >= 600);
+        renderer.evict(1000, false);
+        assert!(
+            renderer.prev_palettes.capacity() <= 256,
+            "prev_palettes retained {}",
+            renderer.prev_palettes.capacity()
+        );
+        assert!(
+            renderer.rigid_skin.capacity() <= 256,
+            "rigid_skin retained {}",
+            renderer.rigid_skin.capacity()
+        );
+        let (mesh_cap, reach_cap) = renderer.skin_bounds.capacities();
+        assert!(mesh_cap <= 256 && reach_cap <= 256);
     }
 }
 
@@ -1278,6 +1517,85 @@ mod rewrite_tests {
         assert!(renderer.meshes.get(&key).is_some_and(|entry| entry.uv1.is_some()));
     }
 
+    /// ADR-16440: a vertex-only promise with the same index list rewrites vertices and keeps
+    /// the index fingerprint and the second UV set. Cluster state still drops, because the
+    /// positions changed.
+    #[test]
+    fn a_vertex_only_rewrite_keeps_the_index_fingerprint_and_the_second_uv_set() {
+        let device = crate::test_device();
+        let d = &device.device;
+        let q = crate::device::TrackedQueue::observe(&device.queue);
+        let material = LabMaterial::default();
+        let mut cpu = Arc::new(CpuMesh {
+            vertices: triangle(0),
+            indices: vec![0, 1, 2],
+        });
+        let key = crate::mesh_key(&cpu);
+        let mut renderer = FrameRenderer::new();
+        renderer
+            .ensure_mesh(d, &q, &frame_mesh(key, &cpu, &material, &[]), 0, false)
+            .expect("first upload");
+        renderer.ensure_mesh_uv1(d, &q, &frame_mesh(key, &cpu, &material, &[]));
+        renderer
+            .visbuffer
+            .insert_cooked(key, Arc::new(crate::MeshletMesh::default()));
+        let (hash, generation) = {
+            let entry = renderer.meshes.get(&key).expect("resident");
+            assert!(entry.uv1.is_some());
+            (entry.index_hash, entry.generation)
+        };
+        crate::with_unique_mesh_mut(&mut cpu, |mesh| {
+            mesh.vertices[0].position = [2.0, 0.0, 0.0];
+        })
+        .expect("unique owner");
+        crate::note_mesh_vertices_changed(&cpu);
+        renderer
+            .ensure_mesh(d, &q, &frame_mesh(key, &cpu, &material, &[]), 1, false)
+            .expect("vertex rewrite");
+        let entry = renderer.meshes.get(&key).expect("still resident");
+        assert_eq!(entry.index_hash, hash);
+        assert!(entry.uv1.is_some());
+        assert_ne!(entry.generation, generation);
+        assert!(!renderer.visbuffer.has_meshlets(key));
+    }
+
+    /// The curvature stream is a buffer from vertex 0 and `base_vertex` offsets every vertex slot:
+    /// a mesh behind another one in the vertex arena has to leave it, also when it comes back to
+    /// the arena while its curvature buffer is still resident.
+    #[test]
+    fn a_curved_mesh_leaves_the_vertex_arena() {
+        let device = crate::test_device();
+        let d = &device.device;
+        let q = crate::device::TrackedQueue::observe(&device.queue);
+        let material = LabMaterial::default();
+        let [first, curved] = [0, 0].map(|joint| {
+            Arc::new(CpuMesh {
+                vertices: triangle(joint),
+                indices: vec![0, 1, 2],
+            })
+        });
+        let key = crate::mesh_key(&curved);
+        let mut renderer = FrameRenderer::new();
+        renderer.set_mesh_curvature(key, Some(Arc::new(vec![[2.0, 2.0]; 3])));
+        let first_draw = frame_mesh(crate::mesh_key(&first), &first, &material, &[]);
+        renderer
+            .ensure_mesh(d, &q, &first_draw, 0, false)
+            .expect("first mesh");
+        for upload in ["first upload", "uploaded again"] {
+            let draw = frame_mesh(key, &curved, &material, &[]);
+            renderer.ensure_mesh(d, &q, &draw, 0, false).expect(upload);
+            let base = renderer.meshes.get(&key).map(|entry| entry.base_vertex);
+            assert!(
+                base.is_some_and(|base| base > 0),
+                "{upload}: behind the first mesh"
+            );
+            assert!(renderer.ensure_curvature_buffer(d, &q, key, &curved.vertices));
+            let base = renderer.meshes.get(&key).map(|entry| entry.base_vertex);
+            assert_eq!(base, Some(0), "{upload}: both vertex slots start at vertex 0");
+            renderer.meshes.remove(&key);
+        }
+    }
+
     /// A key that was never rewritten keeps its derived state across draws (no churn).
     #[test]
     fn a_mesh_drawn_again_unchanged_keeps_its_derived_state() {
@@ -1324,13 +1642,17 @@ mod counted_variant_bytes_tests {
             index_count: (ib.size() / 4) as u32,
             vertex_bytes: vb.size() as usize,
             index_bytes: ib.size() as usize,
+            vertex_capacity_bytes: vb.size() as usize,
+            index_capacity_bytes: ib.size() as usize,
             bounds: None,
             static_bound: true,
             uv_span: 1.0,
             last_used: 1,
+            settled_at: Default::default(),
             dithered: false,
             generation: 0,
             content_rev: 0,
+            index_hash: 0,
         }
     }
 

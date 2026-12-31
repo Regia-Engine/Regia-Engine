@@ -240,7 +240,7 @@ fn p3_2_play_cue_plays_the_named_cue_through_the_cue_path() {
 
 // ---- P3.3 Lua ---------------------------------------------------------------------------------------------------
 
-#[cfg(feature = "lua")]
+#[cfg(any(feature = "lua", feature = "luau"))]
 mod lua {
     use super::*;
     use regia::logic_bridge::{LogicLuaUnrouted, LogicModHost};
@@ -725,7 +725,12 @@ mod net {
 
 // ---- One graph, every integration, through the agent dispatcher ------------------------------------------------
 
-#[cfg(all(feature = "agent", feature = "client", feature = "lua", feature = "net"))]
+#[cfg(all(
+    feature = "agent",
+    feature = "client",
+    any(feature = "lua", feature = "luau"),
+    feature = "net"
+))]
 mod dispatcher {
     use super::*;
     use crossbeam_channel::Sender;
@@ -1432,7 +1437,7 @@ mod agent_checks {
 /// KI-ED-077: every task path `AiPlugin` and the bridge register is one the editor knows without
 /// running them (a built-in, an integration template or `regia_ai::logic::ENGINE_TASKS`), and every
 /// `ENGINE_TASKS` path is registered.
-#[cfg(all(feature = "client", feature = "lua"))]
+#[cfg(all(feature = "client", any(feature = "lua", feature = "luau")))]
 #[test]
 fn ki_ed_077_the_editor_task_list_matches_the_registered_bridge_tasks() {
     use regia::ai::logic::{BUILTIN_TASKS, ENGINE_TASKS, INTEGRATION_ACTIONS};

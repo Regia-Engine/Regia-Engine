@@ -237,3 +237,39 @@ fn android_doctor_warns_about_missing_keystore_lines() {
     assert_eq!(row.0, "ok", "{row:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A platform this host cannot check is `incomplete` through the real binary: exit code 3 with no
+/// failed check, 1 with one, and never 0.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_check_that_cannot_run_has_its_own_exit_code() {
+    let root = regia_test_utils::unique_temp_dir("doctor_incomplete_exit");
+    std::fs::create_dir_all(root.join("cargo-home")).expect("cargo home");
+    let out = regia(&root)
+        .args(["doctor", "--platform", "macos", "--json"])
+        .output()
+        .expect("run regia doctor");
+    let report: Value = serde_json::from_slice(&out.stdout).expect("a JSON report");
+    let row = report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["code"] == "macos_needs_mac")
+        .expect("the macOS row");
+    assert_eq!(row["status"], "incomplete", "{report:#}");
+    assert_eq!(report["ok"], false, "{report:#}");
+    assert!(
+        report["incomplete"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "macos_needs_mac")),
+        "{report:#}"
+    );
+    // The machine running the test may fail a host check (no GPU, little memory).
+    let nothing_failed = report["failed"].as_array().is_some_and(Vec::is_empty);
+    let expected = if nothing_failed { 3 } else { 1 };
+    assert_eq!(out.status.code(), Some(expected), "{report:#}");
+    if nothing_failed {
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("macos_needs_mac"), "{error}");
+    }
+}

@@ -300,17 +300,18 @@ pub fn show(ctx: &egui::Context, world: &mut World) {
         return;
     };
     let mut open = true;
-    egui::Window::new(tr!("ed-about-about-regia-engine", "About Regia Engine"))
+    crate::dialog_chrome::dialog(tr!("ed-about-about-regia-engine", "About Regia Engine"))
         .default_pos(crate::tool_windows::default_pos(ctx, "About Regia Engine"))
         .open(&mut open)
-        .resizable(false)
-        .collapsible(false)
         .show(ctx, |ui| {
-            ui.strong(tr!(
-                "ed-about-regia-engine",
-                "Regia Engine { $version }",
-                version = info.version
-            ));
+            crate::dialog_chrome::title_line(
+                ui,
+                &tr!(
+                    "ed-about-regia-engine",
+                    "Regia Engine { $version }",
+                    version = info.version
+                ),
+            );
             ui.label(tr!(
                 "ed-about-git-revision",
                 "Git revision { $git_revision }",
@@ -335,17 +336,28 @@ pub fn show(ctx: &egui::Context, world: &mut World) {
                     "(LICENSE not found beside this build)"
                 ));
             }
-            ui.horizontal(|ui| {
+            crate::dialog_chrome::footer(ui, |ui| {
+                let secondary = crate::controls::ButtonKind::Secondary;
                 if let Some(path) = &info.license_path
-                    && crate::agent_parity::action_button(ui, &crate::agent_parity::HELP_ABOUT_LICENSE)
-                        .clicked()
+                    && crate::agent_parity::action_button_styled(
+                        ui,
+                        &crate::agent_parity::HELP_ABOUT_LICENSE,
+                        secondary,
+                        None,
+                    )
+                    .clicked()
                     && let Err(error) = crate::package_job::open_path(path)
                 {
                     tracing::warn!(target: "regia_editor", "{error}");
                 }
                 if let Some(path) = &info.notices_path
-                    && crate::agent_parity::action_button(ui, &crate::agent_parity::HELP_ABOUT_NOTICES)
-                        .clicked()
+                    && crate::agent_parity::action_button_styled(
+                        ui,
+                        &crate::agent_parity::HELP_ABOUT_NOTICES,
+                        secondary,
+                        None,
+                    )
+                    .clicked()
                     && let Err(error) = crate::package_job::open_path(path)
                 {
                     tracing::warn!(target: "regia_editor", "{error}");
@@ -482,6 +494,7 @@ pub fn panel_help(panel: crate::shell::Panel) -> Result<PanelHelp, &'static str>
         P::MatchRules => ("user-guide/game-modes.md", "agents/editor-match-rules.md"),
         P::GameView(..) => ("user-guide/editor-guide/play-in-editor.md", "agents/pie-net.md"),
         P::UtilityPanel(..) => ("user-guide/editor.md", "agents/utility-panels.md"),
+        P::ToolView(..) => ("user-guide/editor-guide/tools.md", "agents/editor-tools.md"),
         P::UtilityAi => ("user-guide/navigation-ai.md", "agents/utility-editor.md"),
         P::Goap => ("user-guide/goap.md", "agents/goap-editor.md"),
         P::RigGraph => ("user-guide/animation.md", "agents/rig-graph.md"),
@@ -507,6 +520,8 @@ pub fn panel_help(panel: crate::shell::Panel) -> Result<PanelHelp, &'static str>
             "user-guide/editor-guide/play-in-editor.md",
             "agents/physics-recorder.md",
         ),
+        P::LiveTuning => ("user-guide/editor.md", "agents/live-tuning.md"),
+        P::MeshMaps => ("user-guide/bake-panel.md", "agents/mesh-map-bake.md"),
         P::Agent => ("user-guide/editor.md", "agents/agent-panel.md"),
         P::ExtensionPanel(..) => {
             return Err("an extension's panel is documented by the extension, not the engine book");

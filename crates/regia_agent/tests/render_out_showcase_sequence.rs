@@ -158,7 +158,7 @@ fn scenario(client: &mut Client, project: &Path) -> Outcome {
 }
 
 fn run(tag: &str) -> Outcome {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-showcase-seq-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-showcase-seq-{tag}"));
     for file in FILES {
         let to = project.join(file);
         std::fs::create_dir_all(to.parent().expect("parent")).expect("dir");

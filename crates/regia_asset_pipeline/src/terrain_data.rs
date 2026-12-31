@@ -910,6 +910,16 @@ pub fn write_tiled_heightfield_cooked(
     out_dir: &Path,
 ) -> Result<(AssetId, u64), TerrainDataError> {
     std::fs::create_dir_all(out_dir)?;
+    let (id, file) = encode_tiled_heightfield_cooked(map_id, tiled)?;
+    crate::cook_ledger::write_atomic(&out_dir.join(cooked_file_name(id)), &file)?;
+    Ok((id, file.len() as u64))
+}
+
+/// Encodes the cooked heightfield for writers that commit it together with other project files.
+pub fn encode_tiled_heightfield_cooked(
+    map_id: AssetId,
+    tiled: &TiledHeightfield,
+) -> Result<(AssetId, Vec<u8>), TerrainDataError> {
     let id = heightfield_asset_id(map_id);
     let payload = tiled.to_postcard()?;
     let header = CookedHeader {
@@ -921,8 +931,7 @@ pub fn write_tiled_heightfield_cooked(
         payload_len: payload.len() as u64,
     };
     let file = encode_cooked_file(&header, &payload)?;
-    crate::cook_ledger::write_atomic(&out_dir.join(cooked_file_name(id)), &file)?;
-    Ok((id, file.len() as u64))
+    Ok((id, file))
 }
 
 // ---------------------------------------------------------------------------

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Tool-side `release.*` agent methods: `release.verify` and `release.diff` (ADR-8557,
 //! `book/agents/release-verify-diff.md`), `release.sign_status` (ADR-8687) and
-//! `release.upload_dry_run` (ADR-8846) (`book/agents/release-sign.md`). They are host methods the
-//! editor registers on the world's `AgentExtension` (`crate::agent_ext::install`), like
+//! `release.upload_dry_run` (ADR-8846) (`book/agents/release-sign.md`), `release.evidence`
+//! (ADR-16774, `book/agents/release-evidence.md`), and `release.published_check` (ADR-16852,
+//! `book/agents/engine-update.md`). They are host methods the editor registers on the world's `AgentExtension` (`crate::agent_ext::install`), like
 //! `asset.export_glb`: each reads a release directory through the release-packaging pipeline
 //! crate (`regia_release_chunks`), and a runtime crate must not link the pipeline layer
 //! (`docs/02-architecture.md` § 1, ADR-10356). Their contracts are host-side data in the runtime
@@ -71,6 +72,21 @@ const DIFF_PARAMS: &[ParamSchema] = &[
 
 const SIGN_STATUS_PARAMS: &[ParamSchema] = &[p("dir", "string", true, "Release directory.")];
 
+const PUBLISHED_CHECK_PARAMS: &[ParamSchema] = &[
+    p(
+        "dir",
+        "string",
+        true,
+        "Folder that holds SHA256SUMS, SHA256SUMS.minisig and the published files.",
+    ),
+    p(
+        "trust_keys",
+        "array",
+        true,
+        "One or two minisign public keys (the base64 line of a .pub file) allowed to have signed the list.",
+    ),
+];
+
 const UPLOAD_DRY_RUN_PARAMS: &[ParamSchema] = &[
     p("dir", "string", true, "Release directory."),
     p(
@@ -84,6 +100,16 @@ const UPLOAD_DRY_RUN_PARAMS: &[ParamSchema] = &[
         "object",
         false,
         "Overrides of the config's vars, key to string; each key must be defined in the config.",
+    ),
+];
+
+const EVIDENCE_PARAMS: &[ParamSchema] = &[
+    p("dir", "string", true, "Release directory."),
+    p(
+        "scenarios",
+        "string",
+        true,
+        "Path of the release_scenarios = 1 TOML catalog.",
     ),
 ];
 
@@ -138,6 +164,30 @@ pub fn methods() -> Vec<(MethodSchema, AgentHandler)> {
                 permission: Permission::Read,
             },
             upload_dry_run,
+        ),
+        (
+            MethodSchema {
+                name: "release.evidence",
+                tool: "release_evidence",
+                description: "Check a release directory's scenario evidence against a scenario catalog: every scenario recorded and passed, every digest equal to the release manifests, SHA256SUMS and the files on disk.",
+                params: EVIDENCE_PARAMS,
+                result: "{ ok, release_dir, scenarios, problems, problem_count }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            evidence,
+        ),
+        (
+            MethodSchema {
+                name: "release.published_check",
+                tool: "release_published_check",
+                description: "Check a folder of published release files as the updater does: the signature of SHA256SUMS against the given public keys, then every listed file against its signed SHA-256 and against the digest in its name.",
+                params: PUBLISHED_CHECK_PARAMS,
+                result: "{ ok, dir, signer, trusted_comment, files, checked, missing, problem_count }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            published_check,
         ),
     ]
 }
@@ -264,6 +314,92 @@ fn upload_dry_run_with(params: &Value, lookup: &dyn Fn(&str) -> Option<String>) 
             .iter()
             .map(|(name, set)| json!({ "name": name, "set": set }))
             .collect::<Vec<_>>(),
+    }))
+}
+
+/// `release.evidence { dir, scenarios }`: `regia release evidence check` for an agent. A release that
+/// must not ship answers success with `ok` false and one problem per reason, each with a stable code.
+///
+/// # Errors
+///
+/// `F0002` when `dir` or `scenarios` is absent or not a string. `release_dir` when `dir` is empty or
+/// not a directory. `evidence_no_catalog`, `evidence_catalog_invalid`, `evidence_no_listing`,
+/// `release_manifests_disagree`, `manifest_invalid`, `path_rejected` or `io_error` when the catalog or
+/// the release's own listing cannot be used.
+fn evidence(_world: &mut regia_ecs::prelude::World, params: &Value) -> Result<Value, RpcError> {
+    let dir = required_str(params, "dir")?;
+    let scenarios = required_str(params, "scenarios")?;
+    if dir.is_empty() || !Path::new(dir).is_dir() {
+        return Err(coded(
+            "release_dir",
+            format!("release directory {dir} does not exist"),
+            "pass a directory that holds the release files",
+        ));
+    }
+    regia_release_chunks::check_evidence(Path::new(dir), Path::new(scenarios))
+        .map(|report| report.to_value())
+        .map_err(|err| coded(err.code, err.message, "see book/agents/release-evidence.md"))
+}
+
+/// `release.published_check { dir, trust_keys }`: the updater's checks over a folder of published files
+/// (`regia_update::published`). Each file is `{ name, object, sha256, state }`, where `object` is the name
+/// it is published under and `state` is `ok`, `missing`, `name_not_digest`, `hash_mismatch` or `io`. `ok` is
+/// true when at least one file is present and no present file is refused; an absent file is counted in
+/// `missing`, because one platform's folder holds only its own files.
+///
+/// # Errors
+///
+/// `F0002` when `dir` or `trust_keys` is absent or has the wrong type. `release_dir` when `dir` is empty or
+/// not a directory. `no_pinned_key`, `too_many_keys` or `bad_key` for the keys. `bad_signature_file`,
+/// `wrong_signer`, `bad_signature`, `bad_sums`, `name_not_digest` or `io` when the signed list is refused.
+fn published_check(_world: &mut regia_ecs::prelude::World, params: &Value) -> Result<Value, RpcError> {
+    use regia_update::published::{self, FileState};
+    use regia_update::sums::Signer;
+
+    let dir = required_str(params, "dir")?;
+    if opt_array(params, "trust_keys")?.is_none() {
+        return Err(RpcError::invalid_params("`trust_keys` is required"));
+    }
+    let keys = string_list(params, "trust_keys")?;
+    if dir.is_empty() || !Path::new(dir).is_dir() {
+        return Err(coded(
+            "release_dir",
+            format!("release directory {dir} does not exist"),
+            "pass a directory that holds SHA256SUMS and SHA256SUMS.minisig",
+        ));
+    }
+    let hint = "see book/agents/engine-update.md";
+    let signers = keys
+        .iter()
+        .map(|key| Signer::parse(key))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| coded(err.code(), err.to_string(), hint))?;
+    let refused = |err: regia_update::PublishError| coded(err.code(), err.to_string(), hint);
+    let signed = published::read_list(Path::new(dir), &signers).map_err(refused)?;
+    let files = published::check_folder(Path::new(dir), &signed).map_err(refused)?;
+    let count = |wanted: fn(FileState) -> bool| files.iter().filter(|(_, state)| wanted(*state)).count();
+    let missing = count(|state| state == FileState::Missing);
+    let problems = count(|state| !matches!(state, FileState::Ok | FileState::Missing));
+    let checked = files.len() - missing;
+    Ok(json!({
+        "ok": problems == 0 && checked > 0,
+        "dir": dir,
+        "signer": signed.signer(),
+        "trusted_comment": signed.trusted_comment(),
+        "files": files
+            .iter()
+            .map(|(file, state)| {
+                json!({
+                    "name": file.name,
+                    "object": file.object,
+                    "sha256": regia_update::hex::encode(&file.sha256),
+                    "state": state.code(),
+                })
+            })
+            .collect::<Vec<_>>(),
+        "checked": checked,
+        "missing": missing,
+        "problem_count": problems,
     }))
 }
 
@@ -612,6 +748,136 @@ mod tests {
         assert_eq!(code(&missing.error.expect("missing dir")), "release_dir");
     }
 
+    /// `release.evidence` through the editor host: a release with one scenario unrecorded, then with
+    /// both recorded, then with a file changed after the scenarios ran.
+    #[test]
+    fn release_evidence_through_the_protocol_dispatcher() {
+        use regia_release_chunks::ScenarioResult;
+
+        let mut host = Host::new();
+        let (dir, project) = (scratch("evidence"), scratch("evidence_project"));
+        let catalog = project.join("release-scenarios.toml");
+        std::fs::write(
+            &catalog,
+            "release_scenarios = 1\n[[scenario]]\nname = \"first-start\"\n[[scenario]]\nname = \"save-and-load\"\n",
+        )
+        .expect("catalog");
+        std::fs::write(dir.join("game.bin"), b"game").expect("artifact");
+        let digest = regia_release_chunks::release_checksum(&dir.join("game.bin")).expect("digest");
+        std::fs::write(dir.join("SHA256SUMS"), format!("{digest}  game.bin\n")).expect("sums");
+        let params = json!({ "dir": dir.display().to_string(), "scenarios": catalog.display().to_string() });
+        let record = |name: &str| {
+            regia_release_chunks::record_evidence(&dir, &catalog, name, ScenarioResult::Pass, &[])
+                .expect("record");
+        };
+        let codes = |answer: Response| -> Vec<String> {
+            assert!(answer.error.is_none(), "{:?}", answer.error);
+            let result = answer.result.expect("a report");
+            let problems = result["problems"].as_array().expect("problems");
+            assert_eq!(result["ok"], json!(problems.is_empty()), "{result}");
+            assert_eq!(result["problem_count"], json!(problems.len()), "{result}");
+            problems
+                .iter()
+                .map(|problem| problem["code"].as_str().unwrap_or("").to_string())
+                .collect()
+        };
+
+        assert_eq!(
+            codes(host.call("release.evidence", params.clone())),
+            ["evidence_missing"]
+        );
+        record("first-start");
+        assert_eq!(
+            codes(host.call("release.evidence", params.clone())),
+            ["evidence_scenario_missing"]
+        );
+        record("save-and-load");
+        assert!(codes(host.call("release.evidence", params.clone())).is_empty());
+        std::fs::write(dir.join("game.bin"), b"another build").expect("artifact");
+        let changed = codes(host.call("release.evidence", params));
+        assert!(
+            !changed.is_empty(),
+            "a changed file is not covered by its evidence"
+        );
+
+        let no_catalog = host.call(
+            "release.evidence",
+            json!({ "dir": dir.display().to_string(), "scenarios": "no-such-catalog.toml" }),
+        );
+        assert_eq!(
+            code(&no_catalog.error.expect("no catalog")),
+            "evidence_no_catalog"
+        );
+        let no_dir = host.call("release.evidence", json!({ "dir": "", "scenarios": "x.toml" }));
+        assert_eq!(code(&no_dir.error.expect("no dir")), "release_dir");
+        let no_params = host.call("release.evidence", json!({ "dir": "x" }));
+        assert_eq!(code(&no_params.error.expect("no scenarios")), "F0002");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// `release.published_check` through the editor host: a folder with one file under its digest name and
+    /// one absent file, then with that file changed, then with a key that did not sign the list.
+    #[test]
+    fn release_published_check_through_the_protocol_dispatcher() {
+        use regia_update::published::object_name;
+        use regia_update::sums::test_signer::TestSigner;
+
+        let mut host = Host::new();
+        let dir = scratch("published");
+        let key = TestSigner::new([7; 32], *b"agentKEY");
+        let digest = regia_update::digest::sha256(b"release");
+        let object = object_name("regia.zip", &digest);
+        let hex = regia_update::hex::encode(&digest);
+        let sums = format!("{hex}  regia.zip\n{hex}  other.zip.txt\n");
+        std::fs::write(dir.join("SHA256SUMS"), &sums).expect("sums");
+        std::fs::write(
+            dir.join("SHA256SUMS.minisig"),
+            key.sign(sums.as_bytes(), "test release"),
+        )
+        .expect("signature");
+        std::fs::write(dir.join(&object), b"release").expect("file");
+        let shown = dir.display().to_string();
+        let params = json!({ "dir": shown, "trust_keys": [key.public_key()] });
+
+        let answer = host.call("release.published_check", params.clone());
+        assert!(answer.error.is_none(), "{:?}", answer.error);
+        let result = answer.result.expect("a report");
+        assert_eq!(result["ok"], json!(true), "{result}");
+        assert_eq!(result["checked"], json!(1), "{result}");
+        assert_eq!(result["missing"], json!(1), "{result}");
+        assert_eq!(
+            result["files"][0],
+            json!({ "name": "regia.zip", "object": object, "sha256": hex, "state": "ok" })
+        );
+        assert_eq!(result["files"][1]["state"], json!("missing"), "{result}");
+
+        std::fs::write(dir.join(&object), b"another").expect("file");
+        let result = host
+            .call("release.published_check", params)
+            .result
+            .expect("a report");
+        assert_eq!(result["ok"], json!(false), "{result}");
+        assert_eq!(result["problem_count"], json!(1), "{result}");
+        assert_eq!(result["files"][0]["state"], json!("name_not_digest"), "{result}");
+
+        let stranger = TestSigner::new([8; 32], *b"otherKEY").public_key();
+        for (params, expected) in [
+            (json!({ "dir": shown, "trust_keys": [stranger] }), "wrong_signer"),
+            (json!({ "dir": shown, "trust_keys": ["not a key"] }), "bad_key"),
+            (json!({ "dir": shown, "trust_keys": [] }), "no_pinned_key"),
+            (json!({ "dir": shown }), "F0002"),
+            (
+                json!({ "dir": "", "trust_keys": [key.public_key()] }),
+                "release_dir",
+            ),
+        ] {
+            let answer = host.call("release.published_check", params);
+            assert_eq!(code(&answer.error.expect(expected)), expected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// ADR-10356: the host-side contracts in the runtime crate name exactly the methods this
     /// module registers, their examples fit the schemas, and they list the codes the tests above
     /// see the handlers answer.
@@ -657,6 +923,11 @@ mod tests {
             ("release.diff", "release_input"),
             ("release.sign_status", "release_dir"),
             ("release.upload_dry_run", "release_dir"),
+            ("release.evidence", "release_dir"),
+            ("release.evidence", "evidence_no_catalog"),
+            ("release.published_check", "release_dir"),
+            ("release.published_check", "wrong_signer"),
+            ("release.published_check", "no_pinned_key"),
         ] {
             let contract = regia_agent::contract::contract(method).expect(method);
             assert!(

@@ -9,6 +9,9 @@
 //!    not a runtime schema method (and every alias renamed from such a row with
 //!    `alias.name = "area.name";`) has a row naming its crate, a page that names it as a whole token,
 //!    and a test-code string literal that calls it. A row for a method nothing registers is stale.
+//!    `schema::RELEASE_HOST_METHODS` copies the editor release schemas for the generated reference.
+//!    Those literals in `regia_agent` are not a second registration; the editor crate stays the
+//!    registrar.
 //! 2. **Cargo features** (§ 1, `| Crate | Feature | What it does | Page |`): every `[features]` key of
 //!    every `crates/*/Cargo.toml` is a backticked token of the Feature cell of a row for its crate,
 //!    and that row links a page that exists.
@@ -886,6 +889,10 @@ fn top_level_name(body: &str) -> Option<String> {
 
 /// Every host extension method registered by non-test code under `crates/*/src`, mapped to the
 /// crate directory that holds its schema literal. Runtime schema methods are left out.
+///
+/// `schema::RELEASE_HOST_METHODS` repeats the editor release schemas so the generated reference
+/// can print them. That copy is not a registration, so a literal in `regia_agent` does not
+/// replace the editor crate.
 pub fn extension_methods(root: &Path, schema: &BTreeSet<&str>) -> Result<BTreeMap<String, String>> {
     let crates = root.join("crates");
     let mut out = BTreeMap::new();
@@ -905,9 +912,17 @@ pub fn extension_methods(root: &Path, schema: &BTreeSet<&str>) -> Result<BTreeMa
             .unwrap_or_default();
         for (_, text) in shipped_sources(root, &dir.join("src"))? {
             for name in method_schema_names(&text) {
-                if !schema.contains(name.as_str()) {
-                    out.entry(name).or_insert_with(|| krate.clone());
+                if schema.contains(name.as_str()) {
+                    continue;
                 }
+                let copied_for_the_reference = (krate == "regia_agent" || krate.starts_with("regia_agent_"))
+                    && regia_agent::schema::RELEASE_HOST_METHODS
+                        .iter()
+                        .any(|method| method.name == name);
+                if copied_for_the_reference {
+                    continue;
+                }
+                out.entry(name).or_insert_with(|| krate.clone());
             }
         }
     }
@@ -1947,8 +1962,8 @@ fn panel_findings(
 /// protocol but whose method does not exist is stale, and so is a `regia_x::..` path whose crate
 /// is not in the workspace.
 fn stale_reference_findings(root: &Path, rows: &[Vec<String>], methods: &BTreeSet<String>) -> Vec<Finding> {
-    const FILE_EXTENSIONS: [&str; 12] = [
-        "ron", "toml", "json", "txt", "bin", "md", "rs", "csv", "wgsl", "meta", "key", "pem",
+    const FILE_EXTENSIONS: [&str; 13] = [
+        "ron", "toml", "json", "txt", "bin", "md", "rs", "csv", "wgsl", "meta", "key", "pem", "rvm",
     ];
     let areas: BTreeSet<&str> = methods
         .iter()
@@ -2738,6 +2753,20 @@ mod tests {
             ["samples/lab/tools/paint.tool.toml"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewer_mesh_filename_is_distinct_from_a_mesh_method() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let methods = BTreeSet::from(["mesh.bake_maps".to_string()]);
+        let rows = [row(&[
+            "Viewer",
+            "`mesh.rvm`",
+            "`mesh.bake_maps`, `mesh.bake_map`",
+            "p",
+        ])];
+        let findings = stale_reference_findings(root, &rows, &methods);
+        assert_eq!(codes(&findings), [("stale_row", "mesh.bake_map".to_string())]);
     }
 
     #[test]

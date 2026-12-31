@@ -351,6 +351,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let root = project(None);
+        regia_agent::seat::write(&root, regia_agent::seat::Seat::Drive).expect("Drive fixture");
         std::fs::create_dir_all(root.join("assets/kinds")).expect("mkdir");
         std::fs::write(
             root.join("assets/kinds/turret.kind.ron"),

@@ -8,9 +8,7 @@
 //! control bytes use. Iteration order changes with the hasher; every renderer map that
 //! uses it is either looked up by key or sorted before its order matters.
 
-use std::collections::HashMap;
-#[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Multiplier of the Fx hash (odd, from the golden ratio's bit pattern).
@@ -74,7 +72,6 @@ pub(crate) type KeyBuild = BuildHasherDefault<KeyHasher>;
 /// A `HashMap` with [`KeyHasher`].
 pub(crate) type KeyMap<K, V> = HashMap<K, V, KeyBuild>;
 /// A `HashSet` with [`KeyHasher`].
-#[cfg(test)]
 pub(crate) type KeySet<K> = HashSet<K, KeyBuild>;
 
 /// An empty [`KeyMap`] with room for `capacity` entries. The frame keeps its maps between

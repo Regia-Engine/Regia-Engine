@@ -376,6 +376,7 @@ fn write_slice(queue: &wgpu::Queue, job: &mut Job, budget: u64) -> u64 {
                 offset + start,
                 &job.bytes.as_slice()[start as usize..(start + n) as usize],
             );
+            crate::frame_stats::note_upload(n);
             job.cursor += n;
             n
         }
@@ -417,14 +418,21 @@ fn write_slice(queue: &wgpu::Queue, job: &mut Job, budget: u64) -> u64 {
                     depth_or_array_layers: 1,
                 },
             );
+            let written = end - start;
+            crate::frame_stats::note_upload(written);
+            crate::frame_stats::note_texture_upload(written);
             job.cursor += u64::from(band);
-            end - start
+            written
         }
     }
 }
 
 /// `Render`: pumps the upload queue once per frame (before the windows draw).
-pub(crate) fn pump_uploads(device: Option<Res<crate::RenderDevice>>, queue: Option<ResMut<UploadQueue>>) {
+pub(crate) fn pump_uploads(
+    device: Option<Res<crate::RenderDevice>>,
+    queue: Option<ResMut<UploadQueue>>,
+    runtime: Option<Res<crate::RuntimeRenderer>>,
+) {
     let _span = tracing::debug_span!("pump_uploads").entered();
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::UPLOADS);
     let (Some(device), Some(mut queue)) = (device, queue) else {
@@ -433,6 +441,7 @@ pub(crate) fn pump_uploads(device: Option<Res<crate::RenderDevice>>, queue: Opti
     if queue.is_idle() {
         return;
     }
+    let _scope = runtime.as_ref().map(|r| r.0.worker_upload_scope().enter());
     queue.pump(&device.queue);
 }
 

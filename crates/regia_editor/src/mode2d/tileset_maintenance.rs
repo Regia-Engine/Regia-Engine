@@ -11,14 +11,16 @@
 //!   ones (or erases them) simultaneously across the open map and any selected `.tilemap.ron` files
 //!   in the project, as one [`TileRemapCommand`] on the global undo stack.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::ImageEncoder;
 use regia_2d::atlas::RgbaImage;
 use regia_2d::stamp::Stamp;
-use regia_2d::tilemap::{GID_MASK, MapLayer, ObjectShape, TileDef, TileFrame, TileMapAsset, TilesetDef};
+use regia_2d::tilemap::{
+    GID_MASK, MapLayer, ObjectShape, PropertyValue, TileDef, TileFrame, TileMapAsset, TilesetDef,
+};
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
@@ -178,6 +180,26 @@ fn blit_rect(src: &RgbaImage, src_rect: [u32; 4], dst: &mut RgbaImage, dst_x: u3
         let d_off = ((dst_y + row) as usize * dst.width as usize + dst_x as usize) * 4;
         dst.rgba8[d_off..d_off + row_bytes].copy_from_slice(&src.rgba8[s_off..s_off + row_bytes]);
     }
+}
+
+/// Tileset properties of a merged set: the ones every source holds with the same value, so none is
+/// applied to tiles that did not have it. `regia.normal_image` names an image laid out on its own
+/// source's grid, which the merged atlas repacks, so it is never carried.
+fn merged_properties(map: &TileMapAsset, sources: &[usize]) -> BTreeMap<String, PropertyValue> {
+    let Some((&first, rest)) = sources.split_first() else {
+        return BTreeMap::new();
+    };
+    map.tilesets[first]
+        .properties
+        .iter()
+        .filter(|(key, value)| {
+            key.as_str() != "regia.normal_image"
+                && rest
+                    .iter()
+                    .all(|&idx| map.tilesets[idx].properties.get(*key) == Some(*value))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 fn unique_merged_name(desired: &str, kept_names: &HashSet<String>, fallback_base: &str) -> String {
@@ -413,6 +435,7 @@ pub fn plan_atlas_merge(
         spacing: 0,
         margin: 0,
         tiles: merged_defs,
+        properties: merged_properties(map, &options.tilesets),
     };
 
     // Build the new tileset list and compute exact GID remapping.
@@ -572,6 +595,7 @@ pub fn plan_atlas_merge(
 /// overflows `u64` never does), when the directory cannot be created, or when the PNG cannot be
 /// encoded/renamed.
 pub fn write_png_atomic(path: &Path, image: &RgbaImage) -> Result<(), Mode2dError> {
+    crate::atomic_write::guard_direct_write(path).map_err(Mode2dError::Save)?;
     ensure_parent_dir(path)?;
     // Checked: a malformed image whose pixel count overflows `u64` is a size mismatch, not a panic.
     let expected = u64::from(image.width)
@@ -585,7 +609,7 @@ pub fn write_png_atomic(path: &Path, image: &RgbaImage) -> Result<(), Mode2dErro
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("atlas");
     let tmp = path.with_file_name(format!(".{stem}.tmp-{pid}-{seq}.png"));
     let encode = || {
-        let file = std::fs::File::create(&tmp)?;
+        let file = regia_agent::confined_fs::create(&tmp)?;
         image::codecs::png::PngEncoder::new(file).write_image(
             &image.rgba8,
             image.width,
@@ -597,7 +621,7 @@ pub fn write_png_atomic(path: &Path, image: &RgbaImage) -> Result<(), Mode2dErro
         let _ = std::fs::remove_file(&tmp);
         Mode2dError::Save(format!("{}: {e}", tmp.display()))
     })?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    regia_agent::confined_fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         Mode2dError::Save(format!("{}: {e}", path.display()))
     })?;
@@ -759,7 +783,7 @@ pub fn execute_atlas_merge(
         what: what.clone(),
     };
     let mut boxed: Box<dyn EditorCommand> = Box::new(command);
-    boxed.apply(world);
+    boxed.apply_or_unwind(world);
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.push(boxed);
     stack.seal();
@@ -1110,15 +1134,15 @@ impl DiskOps {
 }
 
 fn fs_read(path: &Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(path)
+    regia_agent::confined_fs::read(path)
 }
 
 fn fs_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
+    regia_agent::confined_fs::write(path, bytes)
 }
 
 fn fs_rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::rename(from, to)
+    regia_agent::confined_fs::rename(from, to)
 }
 
 fn fs_remove(path: &Path) -> std::io::Result<()> {
@@ -1267,8 +1291,8 @@ impl Drop for StagedFiles {
 /// # Errors
 ///
 /// [`Mode2dError::Load`] when a file cannot be read or changed under [`ChangedFile::Refuse`];
-/// [`Mode2dError::Save`] when a temporary file cannot be written or renamed into place, or a
-/// replaced file could not be put back after that.
+/// [`Mode2dError::Save`] when a temporary file cannot be written or renamed into place, a
+/// replaced file could not be put back after that, or someone else holds the lock of a file.
 fn run_disk_transaction(
     deltas: &[DiskMapRemapDelta],
     undo: bool,
@@ -1315,6 +1339,11 @@ fn run_disk_transaction(
                 reason,
             }),
         }
+    }
+
+    // A file locked by someone else refuses the whole transaction before anything is staged.
+    for (index, _) in &read {
+        crate::atomic_write::guard_direct_write(&deltas[*index].path).map_err(Mode2dError::Save)?;
     }
 
     // Stage every replacement and a copy of the bytes it replaces before the first rename. The
@@ -1553,7 +1582,7 @@ impl TileRemapCommand {
             return;
         };
         let mode = &mut *mode;
-        let Some(doc) = mode.doc.as_mut().filter(|d| d.path == open.path) else {
+        let Some(doc) = mode.doc.as_mut().filter(|d| same_path(&d.path, &open.path)) else {
             tracing::warn!(
                 target: "regia_editor::mode2d",
                 "tile remap on {} skipped: another map is loaded",
@@ -1597,9 +1626,12 @@ impl TileRemapCommand {
         let Some(mut mode) = world.get_resource_mut::<Mode2d>() else {
             return;
         };
-        if let Some(doc) = mode.doc.as_mut().filter(|d| d.path == path) {
+        let mode = &mut *mode;
+        if let Some(doc) = mode.doc.as_mut().filter(|d| same_path(&d.path, path)) {
             doc.map = map;
             doc.dirty = false;
+            mode.disk = crate::atomic_write::DiskBase::read(&doc.path).ok();
+            mode.disk_conflict = false;
         }
     }
 }
@@ -2145,13 +2177,19 @@ pub(crate) fn draw_section(
                         }
                         ui.horizontal(|ui| {
                             let label = ui.label(tr!("ed-mode2d-maintenance-merge-name", "Merged name"));
-                            ui.add(egui::TextEdit::singleline(&mut state.merge_name).desired_width(140.0))
-                                .labelled_by(label.id);
+                            ui.add(
+                                crate::controls::floor_singleline(ui, &mut state.merge_name)
+                                    .desired_width(140.0),
+                            )
+                            .labelled_by(label.id);
                         });
                         ui.horizontal(|ui| {
                             let label = ui.label(tr!("ed-mode2d-maintenance-output-png", "Output PNG"));
-                            ui.add(egui::TextEdit::singleline(&mut state.output_image).desired_width(180.0))
-                                .labelled_by(label.id);
+                            ui.add(
+                                crate::controls::floor_singleline(ui, &mut state.output_image)
+                                    .desired_width(180.0),
+                            )
+                            .labelled_by(label.id);
                         });
                         ui.horizontal(|ui| {
                             let label = ui.label(tr!("ed-mode2d-maintenance-columns", "Columns (0 = auto)"));
@@ -2214,21 +2252,30 @@ pub(crate) fn draw_section(
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .small_button(tr!("ed-mode2d-maintenance-add-rule", "Add rule"))
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-mode2d-maintenance-add-rule", "Add rule"),
+                            ))
                             .clicked()
                         {
                             state.remap_rows.push(RemapRowDraft::default());
                         }
                         if !state.last_merge_rules.is_empty()
                             && ui
-                                .small_button(tr!("ed-mode2d-maintenance-from-merge", "Load from last merge"))
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-mode2d-maintenance-from-merge", "Load from last merge"),
+                                ))
                                 .clicked()
                         {
                             actions.push(MaintAction::LoadMergeIntoRemap);
                         }
                         if !state.remap_rows.is_empty()
                             && ui
-                                .small_button(tr!("ed-mode2d-maintenance-clear-rules", "Clear rules"))
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-mode2d-maintenance-clear-rules", "Clear rules"),
+                                ))
                                 .clicked()
                         {
                             state.remap_rows.clear();
@@ -2258,8 +2305,11 @@ pub(crate) fn draw_section(
                                                 let from_lbl =
                                                     ui.label(tr!("ed-mode2d-maintenance-from", "From"));
                                                 ui.add(
-                                                    egui::TextEdit::singleline(&mut row.from_tileset)
-                                                        .desired_width(64.0),
+                                                    crate::controls::floor_singleline(
+                                                        ui,
+                                                        &mut row.from_tileset,
+                                                    )
+                                                    .desired_width(64.0),
                                                 )
                                                 .labelled_by(from_lbl.id);
                                                 ui.add(egui::DragValue::new(&mut row.from_tile).speed(1.0))
@@ -2272,8 +2322,11 @@ pub(crate) fn draw_section(
                                                     let to_lbl =
                                                         ui.label(tr!("ed-mode2d-maintenance-to", "To"));
                                                     ui.add(
-                                                        egui::TextEdit::singleline(&mut row.to_tileset)
-                                                            .desired_width(64.0),
+                                                        crate::controls::floor_singleline(
+                                                            ui,
+                                                            &mut row.to_tileset,
+                                                        )
+                                                        .desired_width(64.0),
                                                     )
                                                     .labelled_by(to_lbl.id);
                                                     ui.add(egui::DragValue::new(&mut row.to_tile).speed(1.0))
@@ -2300,9 +2353,9 @@ pub(crate) fn draw_section(
                                                 .labelled_by(to_lbl.id);
                                             }
                                             if ui
-                                                .small_button(tr!(
-                                                    "ed-mode2d-maintenance-remove-rule",
-                                                    "Remove"
+                                                .add(crate::controls::floor_button(
+                                                    ui,
+                                                    tr!("ed-mode2d-maintenance-remove-rule", "Remove"),
                                                 ))
                                                 .clicked()
                                             {
@@ -2322,7 +2375,10 @@ pub(crate) fn draw_section(
                             tr!("ed-mode2d-maintenance-open-map", "Current open map"),
                         );
                         if ui
-                            .small_button(tr!("ed-mode2d-maintenance-scan-maps", "Scan project maps"))
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-mode2d-maintenance-scan-maps", "Scan project maps"),
+                            ))
                             .clicked()
                         {
                             actions.push(MaintAction::ScanMaps);
@@ -2376,9 +2432,10 @@ pub(crate) fn draw_section(
                 });
 
             if let Some(error) = &state.error {
+                let kib_status_color_1 = theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color);
                 ui.colored_label(
-                    theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color),
-                    error,
+                    kib_status_color_1,
+                    crate::controls::status_line(crate::theme::Tone::Error, error),
                 );
             }
         });

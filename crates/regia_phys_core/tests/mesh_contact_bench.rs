@@ -125,7 +125,7 @@ fn bench_2000_boxes_on_100k_triangles() {
     let frame = GridFrame {
         origin: [-112.0, -112.0],
         spacing: 1.0,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     let grid = HeightGrid::new(

@@ -49,7 +49,7 @@ viewer.setView({ tilt: [10, -5], zoom: 1.5, animate: true });
 
 | Call | What it does | Fails with |
 |---|---|---|
-| `RegiaViewer.create(canvas, opts)` | Picks the API, creates the device, wires input. `opts`: `studio` (folder with `env.renv`; the built-in studio when absent), `backend` (`auto`, `webgpu`, `webgl2`), `maxPixelRatio`, `msaa` (1 or 4). Unknown options are refused | `bad_argument`, `backend_unavailable`, `studio_fetch_failed`, `studio_invalid` |
+| `RegiaViewer.create(canvas, opts)` | Picks the API, creates the device, wires input. `opts`: `studio` (folder with `env.renv`; the built-in studio when absent), `backend` (`auto`, `webgpu`, `webgl2`), `maxPixelRatio`, `msaa` (1 or 4), `webvg` (default false; see [Web virtual geometry](web-virtual-geometry.md)). Unknown options are refused | `bad_argument`, `backend_unavailable`, `studio_fetch_failed`, `studio_invalid` |
 | `open(url)` | Fetches and checks the package folder, opens the configurator, uploads every mesh, draws. Resolves after the first frame. A later `open` replaces the earlier one | `package_fetch_failed`, `package_hash_mismatch`, `package_version_unsupported`, `package_invalid`, `product_not_orderable`, `open_superseded` |
 | `options()` | `[{group, kind, current, visual, required, applies, values: [{value, label, available, reason?, conflicts?, material_id?}]}]`. `available` says whether `setPick` would pass right now | `no_product` |
 | `setPick(group, value, opts?)` | Applies the pick only if the result is sold; a refusal changes nothing. `{adjust: true}` keeps the pick and changes the fewest other groups. Returns `{ok, build, adjusted}` | `pick_not_sold`, `pick_unknown_group`, `pick_unknown_value`, `bad_argument`, `no_product` |
@@ -58,7 +58,7 @@ viewer.setView({ tilt: [10, -5], zoom: 1.5, animate: true });
 | `view()` | `{tilt, spin, pan, zoom}` as shown now | `no_product` |
 | `resetView()` | Animates to the default view (also a double tap) | `no_product` |
 | `on(name, fn)`, `off(name, fn)` | Listeners for `ready`, `changed`, `error` | `bad_argument` |
-| `stats()` | `{backend, requests, frames, draws, skipped, picks, refused, pending, dirty, visible, deterministic, scriptFrame, scriptClockMs, pipelines, looks, lastSwitchMs, drawing, problems}`. `problems` lists look fallbacks and `warm_set_miss: …` when the renderer created a pipeline after the product's first frame (spec 42 § 7) | none |
+| `stats()` | `{backend, requests, frames, draws, skipped, picks, refused, pending, dirty, visible, deterministic, scriptFrame, scriptClockMs, pipelines, looks, lastSwitchMs, drawing, problems, webvg}`. `webvg` is the visibility path's status, with the keys of `render.get_webvg`. `problems` lists look fallbacks and `warm_set_miss: …` when the renderer created a pipeline after the product's first frame (spec 42 § 7) | none |
 | `setDeterministic(on)`, `step(dtMs, force?)`, `frameHash()` | Scripted capture: see below | `bad_argument` |
 | `destroy()` | Stops the loop, removes every listener, drops GPU objects. Later calls fail with `destroyed` | none |
 

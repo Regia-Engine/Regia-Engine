@@ -473,6 +473,8 @@ fn a_headless_frame_keys_a_move_with_auto_key_on() {
         window,
         host: None,
         pie: None,
+        film: None,
+        render: None,
     };
     editor.frame();
     assert_eq!(
@@ -519,4 +521,96 @@ fn open_level_refuses_while_a_prefab_is_being_edited() {
         level,
         "the same level stays open"
     );
+}
+
+/// A headless editor films its own window: the real loop, the real shell on the test adapter,
+/// and the finished file decoded again (ADR-16955).
+#[test]
+fn a_headless_editor_films_its_window_at_the_profile_size() {
+    use regia_media::container::{Demuxer as _, MkvDemuxer};
+    use regia_presenter::{RecordPreset, RecordProfile, RecordRequest, RecordState};
+
+    let scratch = Scratch::new("headless-film");
+    let mut app = headless_app(&scratch.0);
+    prepare(app.world_mut(), true);
+    let film = crate::recording::FilmStage::mount(app.world_mut()).expect("lavapipe");
+    let presenter = app
+        .world()
+        .resource::<crate::ui_routes::ShellPresenter>()
+        .presenter()
+        .clone();
+    let window = app.world_mut().spawn_empty().id();
+    let mut editor = Loop {
+        app,
+        window,
+        host: None,
+        pie: None,
+        film: Some(film),
+        render: None,
+    };
+    editor.frame();
+    assert_eq!(presenter.frame_due(), None, "nothing is filmed unasked");
+
+    presenter.start(None).expect("start");
+    let profile = RecordProfile::named("tutorial", RecordPreset::P1080).expect("known");
+    presenter.set_record_profile(Some(profile)).expect("profile");
+    let file = scratch.0.join("take.webm");
+    presenter
+        .record_start(RecordRequest {
+            file: file.clone(),
+            shown: "take.webm".into(),
+            project: scratch.0.clone(),
+            fps: 10,
+            private: Vec::new(),
+        })
+        .expect("record");
+    presenter.record_hold(0.5).expect("hold");
+    // Frames with nothing to show, or while the encoder is behind, add nothing to the video.
+    for _ in 0..10_000 {
+        editor.frame();
+        if presenter.record_hold(0.0).expect("recording").holding_s == 0.0 {
+            break;
+        }
+    }
+    editor.frame();
+    let done = loop {
+        let status = presenter.record_stop().expect("the encoder works");
+        if status.state == RecordState::Saved {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(done.size, (1920, 1080));
+    assert_eq!(done.frames, 5, "0.5 s at 10 fps: {done:?}");
+    assert_eq!((done.dropped, done.repeated, done.wrong_size), (0, 0, 0));
+
+    let bytes = std::fs::read(&file).expect("the file");
+    let mut video = MkvDemuxer::open(std::io::Cursor::new(bytes)).expect("a WebM file");
+    let track = video
+        .probe()
+        .expect("its tracks")
+        .video_track()
+        .expect("a video track")
+        .clone();
+    let mut decoder = regia_media::codec::video_decoder_for(&track).expect("a decoder");
+    let mut pictures = Vec::new();
+    while let Some(packet) = video.next_packet().expect("a packet") {
+        pictures.extend(decoder.decode(&packet).expect("decodes"));
+    }
+    pictures.extend(decoder.drain().expect("drains"));
+    assert_eq!(pictures.len(), 5);
+    for picture in &pictures {
+        let luma = &picture.planes[0];
+        let darkest = luma.iter().min().copied().unwrap_or(0);
+        let brightest = luma.iter().max().copied().unwrap_or(0);
+        assert!(
+            brightest - darkest > 100,
+            "the interface's text is in the picture: {darkest}..{brightest}"
+        );
+    }
+
+    presenter.stop();
+    editor.frame();
+    let film = editor.film.as_ref().expect("mounted");
+    assert!(!film.wants_frames(), "the loop idles again");
 }

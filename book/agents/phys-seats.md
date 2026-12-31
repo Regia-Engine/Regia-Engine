@@ -217,4 +217,4 @@ The result has this shape:
 - `cargo test -p regia_phys_core --test seats_golden` runs the 600-tick cross-architecture
   determinism golden for both `PinnedLibm` and `PortableTrig`, asserting tick-by-tick `Mode::Strict`
   equals `Mode::Fast`, mid-run snapshot restore parity, and locked cross-architecture hash words.
-- `cargo test -p regia_agent --lib det_seats` runs the agent surface tests.
+- `cargo test -p regia_agent_sim --lib det_seats` runs the agent surface tests.

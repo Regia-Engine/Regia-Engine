@@ -15,13 +15,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::id::AssetId;
 use crate::meta::{MetaSidecar, meta_path_for};
+use crate::new_file::{tmp_beside, write_new_atomic};
 
 #[path = "asset_ids_nfc.rs"]
 mod nfc;
@@ -696,58 +696,6 @@ fn existing_id(meta_file: &Path) -> Existing {
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Existing::None,
         Err(e) => Existing::Unreadable(e.to_string()),
-    }
-}
-
-static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-
-/// A temporary name next to `path`, unique per process and call.
-fn tmp_beside(path: &Path) -> PathBuf {
-    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}-{n}.tmp", std::process::id()));
-    path.with_file_name(name)
-}
-
-/// Creates `path` with `bytes` atomically, never replacing a file that exists: `Ok(false)` when
-/// one does (or appeared meanwhile). Falls back to an exclusive create where hard links are not
-/// supported.
-fn write_new_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
-    let tmp = tmp_beside(path);
-    if let Err(error) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    let linked = std::fs::hard_link(&tmp, path);
-    let _ = std::fs::remove_file(&tmp);
-    match linked {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            use std::io::Write as _;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(file) => {
-                    // The file closes at the end of its block, before the cleanup (a block, not
-                    // `drop`: on wasm32 `File` has no `Drop` impl and clippy's `drop_non_drop`
-                    // rejects the call).
-                    let written = {
-                        let mut file = file;
-                        file.write_all(bytes)
-                    };
-                    if let Err(e) = written {
-                        let _ = std::fs::remove_file(path);
-                        return Err(e);
-                    }
-                    Ok(true)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
-            }
-        }
     }
 }
 

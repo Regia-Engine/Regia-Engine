@@ -282,10 +282,13 @@ impl EventLog {
     }
 }
 
-/// Closes the frame's event count ([`EventLog::events_last_frame`]); runs in `Last`.
+/// Closes the frame's event count ([`EventLog::events_last_frame`]) and its query count
+/// ([`PhysicsWorld::query_stats`](crate::PhysicsWorld::query_stats)); runs in `Last`.
 pub fn close_physics_event_frame(physics: Option<ResMut<crate::world::PhysicsWorld>>) {
     if let Some(mut physics) = physics {
-        physics.bypass_change_detection().event_log.end_frame();
+        let physics = physics.bypass_change_detection();
+        physics.event_log.end_frame();
+        physics.query_log.end_frame();
     }
 }
 

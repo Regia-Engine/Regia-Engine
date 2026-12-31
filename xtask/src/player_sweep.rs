@@ -8,7 +8,7 @@
 //! The roster is this box's RTX 5080, a remote RTX 5090, the GTX 1080 (only when
 //! `REGIA_156_STABLE=1`) and the Arc. A machine that cannot be reached is a
 //! skipped row, not a green run. `REGIA_BUILDHOST` overrides the remote RTX 5090 host.
-//! The table is `maintainer-scripts/reports/sweep-<date>.md`.
+//! The table is `farm-scripts/reports/sweep-<date>.md`.
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -405,11 +405,11 @@ fn cell(text: &str) -> String {
     text.replace('|', "/").replace('\n', " ")
 }
 
-/// `maintainer-scripts/reports/sweep-<date>.md` under the workspace (gitignored).
+/// `farm-scripts/reports/sweep-<date>.md` under the workspace (gitignored).
 #[must_use]
 pub fn report_path(workspace: &Path, date: &str) -> PathBuf {
     workspace
-        .join(".claude/orchestration/reports")
+        .join("farm-scripts/reports")
         .join(format!("sweep-{date}.md"))
 }
 

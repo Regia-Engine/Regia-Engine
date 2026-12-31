@@ -28,8 +28,7 @@
 //! [`ExtractedRenderOverrides::keys`] to [`crate::FrameRenderer::set_render_overrides`] every
 //! frame (an empty list clears them). The packing is Regia Engine-original (`docs/provenance.md`).
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
 
 use regia_app::prelude::*;
 
@@ -48,7 +47,8 @@ pub(crate) const OVERRIDE_EMISSIVE: u32 = 16;
 /// Object `skin.w` bit: shade unlit and fog the result ([`UnlitFog`]). Set with
 /// [`OVERRIDE_UNLIT`] and [`OVERRIDE_ACTIVE`].
 pub(crate) const OVERRIDE_UNLIT_FOG: u32 = 32;
-// The flags share `skin.w` with the emissive color in bits 8–31.
+// The flags share `skin.w` with the emissive color in bits 8–31; bit 64 is
+// `object_wetness::OVERRIDE_WET`.
 const _: () = assert!(OVERRIDE_UNLIT_FOG < 256);
 
 /// Marks a mesh entity to draw unlit but fogged: base color × vertex color × base-color
@@ -220,6 +220,13 @@ pub fn resolve_render_override(world: &World, entity: Entity) -> Option<RenderOv
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RESOLVE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -242,7 +249,7 @@ fn resolve_with(
 }
 
 /// The object key [`crate::ExtractedFrame::frame_scene`] gives an extracted mesh.
-fn object_key(mesh: &ExtractedMesh) -> u64 {
+pub(crate) fn object_key(mesh: &ExtractedMesh) -> u64 {
     mesh.entity.to_bits() ^ mesh.object_key_xor
 }
 
@@ -283,132 +290,97 @@ impl ExtractedRenderOverrides {
         if world.component_id::<RenderOverride>().is_none() {
             return Self::default();
         }
-        let owned = override_map(world);
-        if owned.is_empty() {
-            return Self::default();
-        }
-        let reach = build_reach(&owned, |entity, out| {
-            if let Some(list) = world.get::<Children>(entity) {
-                out.extend_from_slice(list);
-            }
-        });
-        let mut keys = Vec::new();
-        for mesh in meshes {
-            let resolved = if reach.contains(&mesh.entity) {
-                resolve_render_override(world, mesh.entity)
-            } else {
-                let Some(owner) = fallback(mesh.entity) else {
-                    continue;
-                };
-                if owner == mesh.entity || !reach.contains(&owner) {
-                    continue;
+        let _span = tracing::debug_span!("world_render_overrides", meshes = meshes.len()).entered();
+        Self::collect(meshes, |entity| {
+            resolve_render_override(world, entity).or_else(|| {
+                let owner = fallback(entity)?;
+                if owner == entity {
+                    return None;
                 }
                 resolve_render_override(world, owner)
-            };
-            if let Some(over) = resolved {
-                keys.push((object_key(mesh), over));
-            }
-        }
-        Self { keys }
-    }
-}
-
-/// Entities that own a [`RenderOverride`]. `from_world_with` only has a shared world, so this
-/// walks entities once instead of opening a cached query.
-fn override_map(world: &World) -> HashMap<Entity, RenderOverride> {
-    world
-        .iter_entities()
-        .filter_map(|entity| {
-            let over = entity.get::<RenderOverride>().copied()?;
-            Some((entity.id(), over))
+            })
         })
-        .collect()
-}
-
-/// Descendants of every non-identity override, stopping at an entity that has its own
-/// override (including an identity one, which blocks inheritance). Depth is capped at 256
-/// and a repeated entity is not walked again.
-fn build_reach(
-    owned: &HashMap<Entity, RenderOverride>,
-    mut children_of: impl FnMut(Entity, &mut Vec<Entity>),
-) -> HashSet<Entity> {
-    let mut reach = HashSet::new();
-    let mut stack: Vec<(Entity, u16)> = Vec::new();
-    let mut kids = Vec::new();
-    for (&entity, over) in owned {
-        if over.is_identity() {
-            continue;
-        }
-        stack.push((entity, 0));
-        while let Some((current, depth)) = stack.pop() {
-            if depth > 256 {
-                continue;
-            }
-            if current != entity && owned.contains_key(&current) {
-                continue;
-            }
-            if !reach.insert(current) {
-                continue;
-            }
-            children_of(current, &mut kids);
-            for child in kids.drain(..) {
-                stack.push((child, depth + 1));
-            }
-        }
     }
-    reach
 }
 
-/// Sorted `(entity, pack)` of every override. The reach cache rebuilds when this changes.
-fn override_stamp(overrides: &Query<(Entity, &RenderOverride)>) -> u64 {
-    let mut rows: Vec<(u64, u32, u32, i32)> = overrides
-        .iter()
-        .map(|(entity, over)| {
-            let pack = over.pack();
-            (entity.to_bits(), pack[0], pack[1], over.sort_bias)
-        })
-        .collect();
-    rows.sort_unstable();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    rows.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// Child lists of the entities already in `reach`. A spawned descendant changes this.
-fn child_stamp(reach: &HashSet<Entity>, children: &Query<&Children>) -> u64 {
-    let mut entities: Vec<Entity> = reach.iter().copied().collect();
-    entities.sort_unstable();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for entity in entities {
-        entity.hash(&mut hasher);
-        match children.get(entity) {
-            Ok(list) => {
-                list.len().hash(&mut hasher);
-                for child in list.iter() {
-                    child.hash(&mut hasher);
-                }
-            }
-            Err(_) => 0u8.hash(&mut hasher),
-        }
-    }
-    hasher.finish()
-}
-
-/// Reach set kept on the extract system. Rebuilt when the override components or the reached
-/// entities' `Children` lists change.
-///
-/// Public because [`extract_render_overrides`] is public and this type is its `Local` state.
-/// The fields stay private; the system fills them.
+/// Scratch for the sparse override path and keyed draws. No persistent membership:
+/// reparenting, removal and generation reuse take effect on the next extraction.
 #[derive(Default)]
 pub struct OverrideReach {
-    ready: bool,
-    override_stamp: u64,
-    child_stamp: u64,
     reach: HashSet<Entity>,
+    stack: Vec<Entity>,
+    present: HashSet<u64>,
+    runs: u8,
+}
+
+impl OverrideReach {
+    /// Call before resolving this frame. Old membership can be discarded without
+    /// rehashing it. Even an empty scene gets a chance to give burst storage back.
+    fn sweep(&mut self, draws: usize, out: &mut ResMut<ExtractedRenderOverrides>) {
+        self.runs = self.runs.wrapping_add(1);
+        if self.runs != 0 {
+            return;
+        }
+        let _span = tracing::debug_span!("trim_override_scratch").entered();
+        let limit = draws.saturating_mul(4).max(256);
+        if self.reach.capacity() > limit {
+            self.reach = HashSet::new();
+        }
+        if self.stack.capacity() > limit {
+            self.stack = Vec::new();
+        }
+        if self.present.capacity() > limit {
+            self.present = HashSet::new();
+        }
+        let count = out.keys.len();
+        if out.keys.capacity() > count.saturating_mul(4).max(256) {
+            out.keys.shrink_to(count.saturating_mul(2));
+        }
+    }
+
+    /// A few overrides in a large scene can skip almost all the ancestor walks. Bound
+    /// both the seeds and the child edges by the extracted population: one parent
+    /// with many hidden children must not turn this fast path into a world scan.
+    /// On overflow the caller resolves directly from each draw instead.
+    fn sparse(
+        &mut self,
+        draws: usize,
+        overrides: &Query<(Entity, &RenderOverride)>,
+        children: &Query<&Children>,
+    ) -> bool {
+        let mut budget = draws / 4;
+        if overrides.iter().len() > budget {
+            return false;
+        }
+        self.reach.clear();
+        self.stack.clear();
+        for (entity, over) in overrides {
+            if !over.is_identity() {
+                self.stack.push(entity);
+            }
+        }
+        while let Some(entity) = self.stack.pop() {
+            if !self.reach.insert(entity) {
+                continue;
+            }
+            let Ok(list) = children.get(entity) else {
+                continue;
+            };
+            let Some(left) = budget.checked_sub(list.len()) else {
+                return false;
+            };
+            budget = left;
+            // An override, including the identity, blocks inheritance. Non-identity
+            // children already have a seed of their own.
+            self.stack
+                .extend(list.iter().filter(|&child| !overrides.contains(child)));
+        }
+        true
+    }
 }
 
 /// `Render`: fills [`ExtractedRenderOverrides`] for the frame [`crate::extract_frame`] just
-/// extracted. Only meshes under a non-identity override are resolved.
+/// extracted. Keyed draws merge last, and an entity key already in the list wins (ADR-16440).
 pub fn extract_render_overrides(
     extracted: Res<ExtractedFrame>,
     overrides: Query<(Entity, &RenderOverride)>,
@@ -416,44 +388,35 @@ pub fn extract_render_overrides(
     parents: Query<&ChildOf>,
     mut out: ResMut<ExtractedRenderOverrides>,
     mut reach: Local<OverrideReach>,
+    draw_list: Option<Res<crate::draw_list::DrawList>>,
 ) {
-    if overrides.is_empty() {
-        if !out.keys.is_empty() {
-            out.keys.clear();
-        }
-        reach.ready = false;
-        reach.reach.clear();
+    let picture = draw_list.as_deref().filter(|list| list.has_picture_overrides());
+    let have_entities = !extracted.meshes.is_empty() && !overrides.is_empty();
+    reach.sweep(if have_entities { extracted.meshes.len() } else { 0 }, &mut out);
+    if !have_entities && picture.is_none() && out.keys.is_empty() {
         return;
     }
     let _span = tracing::info_span!("extract_render_overrides", meshes = extracted.meshes.len()).entered();
-    let stamp = override_stamp(&overrides);
-    let current = reach.ready
-        && reach.override_stamp == stamp
-        && child_stamp(&reach.reach, &children) == reach.child_stamp;
-    if !current {
-        let owned: HashMap<Entity, RenderOverride> =
-            overrides.iter().map(|(entity, over)| (entity, *over)).collect();
-        reach.reach = build_reach(&owned, |entity, kids| {
-            if let Ok(list) = children.get(entity) {
-                kids.extend_from_slice(list);
-            }
-        });
-        reach.override_stamp = stamp;
-        reach.child_stamp = child_stamp(&reach.reach, &children);
-        reach.ready = true;
-    }
     out.keys.clear();
-    for mesh in &extracted.meshes {
-        if !reach.reach.contains(&mesh.entity) {
-            continue;
+    if have_entities {
+        let sparse = reach.sparse(extracted.meshes.len(), &overrides, &children);
+        for mesh in &extracted.meshes {
+            if sparse && !reach.reach.contains(&mesh.entity) {
+                continue;
+            }
+            if let Some(over) = resolve_with(
+                mesh.entity,
+                |entity| overrides.get(entity).ok().map(|(_, over)| *over),
+                |entity| parents.get(entity).ok().map(ChildOf::parent),
+            ) {
+                out.keys.push((object_key(mesh), over));
+            }
         }
-        if let Some(over) = resolve_with(
-            mesh.entity,
-            |entity| overrides.get(entity).ok().map(|(_, over)| *over),
-            |entity| parents.get(entity).ok().map(ChildOf::parent),
-        ) {
-            out.keys.push((object_key(mesh), over));
-        }
+    }
+    if let Some(list) = picture {
+        reach.present.clear();
+        reach.present.extend(out.keys.iter().map(|(key, _)| *key));
+        list.append_render_overrides(&reach.present, &mut out.keys);
     }
 }
 
@@ -626,6 +589,60 @@ mod tests {
         world.entity_mut(tinted).remove::<RenderOverride>();
         world.entity_mut(parent).remove::<RenderOverride>();
         assert!(run(&mut world).is_empty());
+    }
+
+    #[test]
+    fn crowded_and_sparse_frames_agree_after_reparent_and_override_removal() {
+        use regia_ecs::ecs::system::RunSystemOnce;
+        use std::sync::Arc;
+        let mut world = World::new();
+        world.init_resource::<ExtractedFrame>();
+        world.init_resource::<ExtractedRenderOverrides>();
+        let (vertices, indices) = crate::box_mesh([0.5; 3]);
+        let renderer =
+            crate::MeshRenderer::new(Arc::new(crate::CpuMesh { vertices, indices }), Arc::default());
+        let root = world.spawn(RenderOverride::ghost(0.5)).id();
+        let other = world.spawn(RenderOverride::ghost(0.75)).id();
+        let stopper = world.spawn((ChildOf(root), RenderOverride::default())).id();
+        let child = world
+            .spawn((
+                renderer.clone(),
+                regia_scene::GlobalTransform::IDENTITY,
+                ChildOf(stopper),
+            ))
+            .id();
+        for _ in 0..31 {
+            world.spawn((renderer.clone(), regia_scene::GlobalTransform::IDENTITY));
+        }
+        world.run_system_once(crate::extract_frame).expect("frame");
+        let check = |world: &mut World, expected: Option<f32>| {
+            world
+                .run_system_cached(extract_render_overrides)
+                .expect("overrides");
+            let keys = &world.resource::<ExtractedRenderOverrides>().keys;
+            assert_eq!(keys.len(), usize::from(expected.is_some()));
+            if let Some(alpha) = expected {
+                assert_eq!(keys[0], (child.to_bits(), RenderOverride::ghost(alpha)));
+            }
+            let meshes = &world.resource::<ExtractedFrame>().meshes;
+            assert_eq!(*keys, ExtractedRenderOverrides::from_world(world, meshes).keys);
+        };
+        check(&mut world, None);
+        world.entity_mut(stopper).remove::<RenderOverride>();
+        check(&mut world, Some(0.5));
+        // Too many descendant edges for the sparse path, even with only two owners.
+        for _ in 0..64 {
+            world.spawn(ChildOf(root));
+        }
+        world.entity_mut(stopper).insert(ChildOf(other));
+        check(&mut world, Some(0.75));
+        for _ in 0..64 {
+            world.spawn(RenderOverride::ghost(0.25));
+        }
+        world.entity_mut(child).insert(RenderOverride::default());
+        check(&mut world, None);
+        world.entity_mut(child).remove::<RenderOverride>();
+        check(&mut world, Some(0.75));
     }
 
     #[test]

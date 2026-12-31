@@ -117,9 +117,8 @@ fn commit(
     }
     let mut touched = Vec::new();
     for (bits, before, after) in entities {
-        let mut entry = SetEntityTags::new(bits, before, after);
-        entry.apply(world);
-        group.push(Box::new(entry));
+        let entry = SetEntityTags::new(bits, before, after);
+        crate::command::apply_next(world, &mut group.commands, Box::new(entry));
         touched.push(bits);
     }
     let command: Box<dyn EditorCommand> = match group.commands.len() {

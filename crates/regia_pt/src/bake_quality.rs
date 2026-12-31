@@ -24,17 +24,14 @@
 //! The per-contribution luminance clamps (`clamp_direct`, `clamp_indirect`) run in the shader
 //! (`pt.wgsl`, `add_probe`); [`crate::probe::ProbeTrace::clamp_loss`] reports what they removed.
 
-use regia_asset::baked_gi::LEGACY_GI_COMPONENTS;
+use regia_asset::baked_gi::GI_COMPONENTS;
 use serde::Serialize;
 
 use crate::scene::PtScene;
 
-/// Light components the probe tracer bakes: the first four of `GiComponent` (`pt.wgsl`'s probe
-/// record holds `PROBE_STATS` = 12 SH rows). `GiComponent::ExtraSuns` (`.fgiv` v6, ADR-10494) stays
-/// zero in a bake until the tracer splits the extra suns from the scene's sun: their bounce is in the
-/// sun bounce, as before version 6. Raising this means the shader record, [`SH_ROWS`] and the
-/// incremental bake state's version together.
-pub const TRACED_COMPONENTS: usize = LEGACY_GI_COMPONENTS;
+/// Light components the probe tracer bakes: all five of `GiComponent`, including
+/// `GiComponent::ExtraSuns` (`pt.wgsl`'s probe record holds `PROBE_STATS` = 15 SH rows, ADR-15791).
+pub const TRACED_COMPONENTS: usize = GI_COMPONENTS;
 
 /// SH sum rows per probe: one per traced light component and color channel, component-major.
 pub const SH_ROWS: usize = TRACED_COMPONENTS * 3;

@@ -26,6 +26,7 @@ use regia_asset::pak_seal::SEAL_MAGIC;
 use super::{Location, Plan, Scan, View};
 use crate::package_hygiene::receipt::{ArtifactOptions, ContainerCoverage, UninspectedEntry};
 use crate::package_hygiene::{AuditError, Policy, Report};
+use crate::web_package::split_chunk_name;
 
 /// Bytes sniffed at the start of an entry to recognize a container.
 const HEAD: usize = 512;
@@ -59,6 +60,8 @@ pub(in crate::package_hygiene) struct State {
     /// Directory for transient spool files of nested containers larger than memory.
     spool_dir: PathBuf,
     spools: u64,
+    /// Chunk sets of a page pack already joined: `<file>` to its number of chunk files.
+    joined: HashMap<String, u32>,
 }
 
 impl State {
@@ -71,6 +74,7 @@ impl State {
         Self {
             spool_dir,
             spools: 0,
+            joined: HashMap::new(),
             max_depth: policy.max_container_depth,
             prefixes: options.allow_prefixes.clone(),
             allow_paths: HashMap::new(),
@@ -1059,6 +1063,20 @@ impl Scan<'_> {
     /// A regular file of a directory artifact that is a container (staged `.fpak` files take
     /// [`Self::staged_pak`]). Containers are read from the file, not copied into memory.
     pub(super) fn nested_file(&mut self, path: &Path, rel: &str, size: u64) -> Result<(), AuditError> {
+        if let Some((whole, index)) = split_chunk_name(rel) {
+            if index == 0 {
+                return self.joined_chunks(path, whole);
+            }
+            // The walk is sorted, so chunk 0 joined this one if the set has no gap before it.
+            if self
+                .artifact
+                .as_ref()
+                .and_then(|state| state.joined.get(whole))
+                .is_some_and(|count| index < *count)
+            {
+                return Ok(());
+            }
+        }
         let file = File::open(path).map_err(|_| self.fail("package_hygiene_io", rel, "read_error"))?;
         let mut head = vec![0u8; HEAD];
         let got = read_full(&mut (&file), &mut head)
@@ -1087,6 +1105,40 @@ impl Scan<'_> {
                 self.leave(rel, "tar", entries)
             }
         }
+    }
+
+    /// The chunk files of one cooked file (`<file>.c00000` and on, ADR-17446), joined in a spool file
+    /// and opened as `<file>`. One chunk alone is not a readable container.
+    fn joined_chunks(&mut self, first: &Path, whole: &str) -> Result<(), AuditError> {
+        self.publish(whole)?;
+        let guard = SpoolGuard(self.spool_path());
+        let io = |scan: &mut Self| scan.fail("package_hygiene_io", whole, "read_error");
+        let mut spool = File::create_new(&guard.0)
+            .map_err(|_| self.fail("package_hygiene_limit", whole, "nested_limit"))?;
+        let (mut size, mut count) = (0u64, 0u32);
+        loop {
+            let chunk = first.with_extension(format!("c{count:05}"));
+            let mut file = match File::open(&chunk) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && count > 0 => break,
+                Err(_) => return Err(io(self)),
+            };
+            let len = file.metadata().map_err(|_| io(self))?.len();
+            size = size.saturating_add(len);
+            if size > self.policy.max_file_bytes {
+                return Err(self.fail("package_hygiene_limit", whole, "file_bytes"));
+            }
+            self.charge_work(whole, len)?;
+            if std::io::copy(&mut (&mut file).take(len), &mut spool).map_err(|_| io(self))? != len {
+                return Err(self.fail("package_hygiene_io", whole, "changed_file"));
+            }
+            count += 1;
+        }
+        drop(spool);
+        if let Some(state) = self.artifact.as_mut() {
+            state.joined.insert(whole.to_owned(), count);
+        }
+        self.nested_file(&guard.0, whole, size)
     }
 
     /// A `.fpak` file of a directory artifact, through the existing mapped pak scan (or

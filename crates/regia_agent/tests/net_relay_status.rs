@@ -177,8 +177,12 @@ fn net_relay_status_reports_sixteen_allocations() {
     assert_eq!(r["label"], "server_host");
     assert_eq!(r["allocations"], u64::from(CLIENTS));
     assert_eq!(r["most_clients_of_one_host"], u64::from(CLIENTS));
-    assert_eq!(r["caps"]["max_clients_per_host"], 40);
-    assert_eq!(r["caps"]["max_allocations_per_ip"], 8);
+    assert_eq!(r["caps"]["max_clients_per_host"], 64);
+    assert_eq!(r["caps"]["max_allocations_per_ip"], 64);
+    assert_eq!(r["caps"]["max_lobbies_per_ip"], 32);
+    assert_eq!(r["caps"]["source_requests_per_second"], 128);
+    assert_eq!(r["caps"]["source_request_burst"], 256);
+    assert_eq!(r["caps"]["flow_bytes_per_second"], 16 * 1024 * 1024);
     assert_eq!(r["refusals"]["permission"], 1, "the stranger, by reason");
     assert_eq!(r["refusals"]["full"], 0);
     let rows = r["allocation_list"].as_array().expect("rows");

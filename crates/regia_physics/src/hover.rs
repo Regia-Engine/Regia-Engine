@@ -31,13 +31,14 @@ use rapier3d::dynamics::{MassProperties, RigidBodyBuilder};
 use rapier3d::geometry::{ColliderBuilder, Ray};
 use rapier3d::pipeline::QueryFilter;
 use regia_app::prelude::*;
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3};
 use regia_scene::Transform;
 use regia_scene::layers::LayerParked;
 use thiserror::Error;
 use tracing::debug_span;
 
-use crate::components::{ColliderHandle, RigidBodyHandle};
+use crate::components::{BodyHandle, ColliderHandle};
 use crate::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
 use crate::layers::PhysicsLayers;
 use crate::vehicle::{VehicleInput, checked_pose, ray_groups};
@@ -270,7 +271,7 @@ pub struct HoverState {
 #[derive(Debug, Clone)]
 pub struct HoverCraft {
     config: HoverConfig,
-    chassis: RigidBodyHandle,
+    chassis: BodyHandle,
     chassis_collider: Option<rapier3d::geometry::ColliderHandle>,
     last: Vec<ThrusterState>,
     steps: u64,
@@ -314,7 +315,7 @@ impl HoverCraft {
         Ok(Self {
             last: Vec::new(),
             config,
-            chassis: RigidBodyHandle::from_rapier(chassis),
+            chassis: BodyHandle::from_rapier(chassis),
             chassis_collider: Some(handle),
             steps: 0,
         })
@@ -322,7 +323,7 @@ impl HoverCraft {
 
     /// The chassis body.
     #[must_use]
-    pub fn chassis(&self) -> RigidBodyHandle {
+    pub fn chassis(&self) -> BodyHandle {
         self.chassis
     }
 
@@ -336,6 +337,11 @@ impl HoverCraft {
     #[must_use]
     pub fn config(&self) -> &HoverConfig {
         &self.config
+    }
+
+    /// Copies committed hover dials onto this craft. The next [`Self::update_with_layers`] reads them.
+    pub fn apply_dials(&mut self, set: &regia_tune::TuneSet) {
+        regia_tune::Tunable::apply(&mut self.config, set);
     }
 
     /// Fixed steps applied so far.
@@ -382,10 +388,10 @@ impl HoverCraft {
         };
         let input = input.sanitized();
         let (centre, rotation) = from_rapier_pose(&pose);
-        let up = rotation * UP;
-        let forward = rotation * FORWARD;
-        let right = rotation * RIGHT;
-        let com_world = centre + rotation * self.config.center_of_mass;
+        let up = quat_rotate(rotation, UP);
+        let forward = quat_rotate(rotation, FORWARD);
+        let right = quat_rotate(rotation, RIGHT);
+        let com_world = centre + quat_rotate(rotation, self.config.center_of_mass);
         let reach = self.config.hover_height * 2.0;
         let n = self.config.thrusters.len() as f32;
 
@@ -401,7 +407,7 @@ impl HoverCraft {
         {
             let pipeline = physics.query_pipeline(filter);
             for (index, mount) in self.config.thrusters.iter().enumerate() {
-                let origin = centre + rotation * *mount;
+                let origin = centre + quat_rotate(rotation, *mount);
                 let ray = Ray::new(to_rapier_vec3(origin), to_rapier_vec3(-up));
                 let hit = pipeline.cast_ray_and_get_normal(&ray, reach, true);
                 let Some((_, hit)) = hit else {
@@ -477,7 +483,7 @@ impl HoverCraft {
             return Err(HoverError::ChassisMissing);
         };
         let (translation, rotation) = from_rapier_pose(body.position());
-        let forward = rotation * FORWARD;
+        let forward = quat_rotate(rotation, FORWARD);
         let linear_velocity = from_rapier_vec3(body.linvel());
         let thrusters = if self.last.is_empty() {
             (0..self.config.thrusters.len())
@@ -499,7 +505,7 @@ impl HoverCraft {
             forward,
             linear_velocity,
             forward_speed: linear_velocity.dot(forward),
-            lateral_speed: linear_velocity.dot(rotation * RIGHT),
+            lateral_speed: linear_velocity.dot(quat_rotate(rotation, RIGHT)),
             grounded_thrusters: thrusters.iter().filter(|t| t.grounded).count(),
             thrusters,
         })
@@ -511,7 +517,7 @@ impl HoverCraft {
         if !physics.bodies.contains(handle) {
             return false;
         }
-        physics.remove_body(handle);
+        physics.remove_body_raw(handle);
         true
     }
 }

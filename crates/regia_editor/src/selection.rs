@@ -101,12 +101,9 @@ impl Selection {
     /// Selects exactly `entities` (the filter-aware Select all of the Outliner, ADR-7757: only
     /// the rows its search matches); the primary becomes the first one.
     pub fn select_only(&mut self, entities: &[Entity]) {
-        self.entities.clear();
-        for entity in entities {
-            if !self.entities.contains(entity) {
-                self.entities.push(*entity);
-            }
-        }
+        // A set, not a scan: a grown region can hold thousands of entities.
+        let mut seen = std::collections::HashSet::with_capacity(entities.len());
+        self.entities = entities.iter().copied().filter(|e| seen.insert(*e)).collect();
         self.primary = self.entities.first().copied();
     }
 

@@ -175,3 +175,31 @@ Sample presence follows `live.timing.gpu_fresh`, including a zero-duration publi
 held live and hitch records use the held frame's resolved `timed` signal. Such records have null
 `gpu_timing_reason`. A positive cached duration cannot override explicit stale metadata.
 Legacy producers without timing metadata retain positive-duration presence detection.
+
+### Diagnosing focus-loss stalls
+
+Call `telemetry.live` before switching windows, while the game is in the background, and
+after restoring focus. On desktop, `live.runner.surface_access` changes from `normal` to
+`poll` on a background presentation opportunity or `skip` on a service-only update.
+`live.frame` keeps advancing even if the compositor never releases an image.
+`runner.throttle_ms` sets the minimum interval between background presentation attempts.
+A continuous game can service input, networking and fixed systems several times in that interval.
+If a presentation update exceeds the service period, the runner reports `skip` for the rest
+of this focus loss. The next loss of focus allows a new probe.
+
+`live.last_acquire_ms` is the duration of the latest individual window acquire
+attempt, including timeouts. It is null before the first observation and persists across
+skips. An empty background poll and an OS-occluded swapchain (`CurrentSurfaceTexture::Occluded`)
+leave the surface-error counters alone. While every window is occluded, minimized, or holding an
+occluded acquire, `live.runner.surface_access` stays `skip` with no acquire polls until the window
+is visible or focused again (ADR-16484). `live.wait_acquire_ms` sums acquires across windows in the latest window-frame
+publication. In a hitch event, `interval_acquire_ms` measures the acquires that fell inside
+the reported frame interval. A dominant acquire reports `cause: "surface_acquire"` even
+when the game also allocated a GPU buffer.
+
+Linux Vulkan can refresh an Immediate or Mailbox window on a successful poll. FIFO and
+FIFO-relaxed keep the last image because presenting can block even when an image is ready.
+A `poll` opportunity on FIFO leaves `last_acquire_ms` at its previous value. A backend without
+bounded acquire, a pending reconfiguration, or an active frame-generation session can keep
+its last image until focus returns. A game that has yet to receive a focus-loss event follows
+its startup presentation policy.

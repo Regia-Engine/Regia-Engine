@@ -1,0 +1,1620 @@
+# format: 1
+# Editor UI surface (spec 143 § 5.5), read by `cargo xtask seat-parity`. Tab-separated:
+#   action: <id> <panel> <class> <method or command id> <label>   (agent_parity::ACTIONS)
+#   menu: <Menu ▸ Label> <method>                                   (menus::menu_tree)
+#   command: <id> <default shortcut> <title>                        (command_palette::COMMANDS)
+#   key: <chord> <what>                                             (editor_keymap::FIXED_EDITOR_KEYS)
+#   panel: <id> <title>                                             (editor_layout::BUILT_IN_PANELS)
+# Refresh: REGIA_UPDATE_EDITOR_ACTIONS=1 cargo test -p regia_editor --test editor_actions_snapshot
+action: file.new_level	shell.file	command	file.new_level	New level…
+action: file.open_level	shell.file	os_dialog	editor.open_level	Open level…
+action: file.open_kit	shell.file	os_dialog	editor.open_kit	Open kit…
+action: file.save_level	shell.file	method	editor.save_level	Save level
+action: file.save_level_as	shell.file	os_dialog	editor.save_level	Save level as…
+action: file.export_glb	shell.file	os_dialog	asset.export_glb	Export selection to glTF…
+action: file.create_entity	shell.file	method	editor.spawn	Create entity
+action: create.shape	shell.create	command	create.cuboid	Shape
+action: edit.undo	shell.edit	command	edit.undo	Undo
+action: edit.redo	shell.edit	command	edit.redo	Redo
+action: edit.preferences	shell.edit	command	window.preferences	Preferences…
+action: edit.project_settings	shell.edit	command	window.project_settings	Project settings…
+action: edit.world_settings	shell.edit	command	window.world_settings	World settings…
+action: view.grid	shell.view	command	view.toggle_grid	Grid
+action: view.labels	shell.view	command	view.toggle_labels	Selection labels
+action: view.realtime	shell.view	command	view.toggle_realtime	Realtime viewport
+action: view.profiler	shell.view	command	view.toggle_profiler	Profiler
+action: view.frame_debugger	shell.view	command	view.toggle_frame_debugger	Frame Debugger
+action: frame_debugger.capture	frame_debugger	method	editor.frame_capture	Capture frame
+action: frame_debugger.resume	frame_debugger	method	editor.frame_capture	Resume
+action: view.diagnostics	shell.view	command	view.toggle_diagnostics	Diagnostics
+action: view.frame_selection	shell.view	command	view.frame_selection	Frame selection (F)
+action: view.reset_zoom	shell.view	command	view.reset_zoom	Reset zoom
+action: view.layout_save	shell.view	command	layout.save	Save layout to project
+action: view.layout_save_default	shell.view	command	layout.save_default	Save layout as my default
+action: view.layout_reset	shell.view	command	layout.reset	Reset layout
+action: view.layout_2d	shell.view	method	editor.set_viewport	2D layout
+action: view.layout_3d	shell.view	method	editor.set_viewport	3D layout
+action: play.play	shell.play	method	editor.play_mode	▶ Play
+action: play.pause	shell.play	method	editor.pause	⏸ Pause
+action: play.resume	shell.play	method	editor.resume	▶ Resume
+action: play.stop	shell.play	method	editor.stop	⏹ Stop
+action: play.step	shell.play	method	editor.step	⏭ Step
+action: play.compile	shell.play	method	agent.hot_reload	⚙ Compile
+action: prefab.save	shell.prefab	method	editor.save_prefab	Save
+action: prefab.save_close	shell.prefab	method	editor.close_prefab	Save & Close
+action: prefab.discard_close	shell.prefab	method	editor.close_prefab	Discard & Close
+action: prefab.create_from_model	shell.prefab	method	editor.prefab_from_model	Create prefab from
+action: prefab.close_read_only	shell.prefab	method	editor.close_prefab	Close
+action: recovery.restore	shell.recovery	command	recovery.restore	Restore
+action: recovery.discard	shell.recovery	command	recovery.discard	Discard autosave
+action: viewport.spacemouse_object	viewport.toolbar	command	viewport.toggle_spacemouse_object	SpaceMouse moves selection
+action: material.undo	material_editor	command	material.undo	Undo
+action: material.redo	material_editor	command	material.redo	Redo
+action: material.reload	material_editor	command	material.reload	Reload from disk
+action: terrain.retry_level_terrain	terrain_panel	command	terrain.retry_level_terrain	Retry
+action: shots.open	shot_panel	method	editor.shot_panel_open	Open
+action: shots.save	shot_panel	method	editor.shot_panel_save	Save
+action: shots.adopt	shot_panel	method	editor.shot_panel_adopt	Edit player's shots
+action: close.save_and_exit	shell.close	confirm	agent.shutdown	Save and exit
+action: close.discard_and_exit	shell.close	confirm	agent.shutdown	Discard and exit
+action: close.cancel	shell.close	view_only		Cancel
+action: content.import_settings	content_browser	method	editor.import_settings_open	Import settings…
+action: import_settings.apply	import_settings	method	editor.import_settings_apply	Apply
+action: import_settings.revert	import_settings	method	editor.import_settings_revert	Revert
+action: import_settings.field_reset	import_settings	method	editor.import_settings_edit	Reset
+action: asset_viewer.overlay_uv	asset_viewer	method	editor.view_asset	UV0
+action: asset_viewer.overlay_uv1	asset_viewer	method	editor.view_asset	UV1
+action: asset_viewer.overlay_normals	asset_viewer	method	editor.view_asset	Normals
+action: asset_viewer.overlay_collision	asset_viewer	method	editor.view_asset	Collision
+action: outliner.create_prefab	outliner	method	editor.create_prefab	Create prefab from selection…
+action: outliner.create_prefab_confirm	outliner.create_prefab	method	editor.create_prefab	Create prefab
+action: outliner.create_prefab_cancel	outliner.create_prefab	view_only		Cancel
+action: create.player_start	shell.create	method	editor.create_entity	Player start
+action: create.trigger_volume	shell.create	method	editor.create_entity	Trigger volume
+action: create.point_light	shell.create	method	editor.create_entity	Point light
+action: create.spot_light	shell.create	method	editor.create_entity	Spot light
+action: create.directional_light	shell.create	method	editor.create_entity	Directional light
+action: create.camera	shell.create	method	editor.create_entity	Camera
+action: viewport.show_navigation	viewport.toolbar	method	editor.set_viewport	Navigation
+action: viewport.resolution_preview	viewport.toolbar	method	editor.viewport_resolution_preview	Resolution
+action: file.new_script	shell.file	method	editor.script_wizard	New script…
+action: file.save_all	shell.file	method	editor.save_all	Save all
+action: file.recent	shell.file	method	editor.menu_invoke	Recent
+action: file.package	shell.file	method	editor.package_start	Package for platform…
+action: file.exit	shell.file	method	editor.menu_invoke	Exit
+action: edit.cut	shell.edit	method	editor.menu_invoke	Cut
+action: edit.copy	shell.edit	method	editor.menu_invoke	Copy
+action: edit.paste	shell.edit	method	editor.menu_invoke	Paste
+action: edit.duplicate	shell.edit	method	editor.menu_invoke	Duplicate (Ctrl+D)
+action: edit.delete	shell.edit	method	editor.menu_invoke	Delete
+action: edit.select_all	shell.edit	method	editor.menu_invoke	Select all
+action: edit.paste_as_child	shell.edit	method	editor.menu_invoke	Paste as child
+action: edit.paste_at_original	shell.edit	method	editor.menu_invoke	Paste at original position
+action: edit.paste_as_sibling	shell.edit	method	editor.menu_invoke	Paste as sibling
+action: edit.paste_replacing	shell.edit	method	editor.menu_invoke	Paste replacing selection
+action: edit.copy_attributes	shell.edit	method	editor.menu_invoke	Copy attributes
+action: edit.paste_attributes	shell.edit	method	editor.menu_invoke	Paste attributes…
+action: paste_attributes.apply	paste_attributes	method	editor.paste_attributes	Paste
+action: paste_attributes.cancel	paste_attributes	view_only		Cancel
+action: tools.rebuild_asset_db	shell.tools	method	editor.rebuild_asset_db	Rebuild asset database
+action: tools.open_code_editor	shell.tools	method	editor.open_code_editor	Open code editor
+action: tools.clear_caches	shell.tools	confirm	editor.clear_caches	Clear caches…
+action: tools.clear_caches_confirm	shell.tools	confirm	editor.clear_caches	Clear caches
+action: tools.clear_caches_cancel	shell.tools	view_only		Cancel
+action: play.simulate	shell.play	method	editor.play	▶ Simulate
+action: play.players	shell.play	method	editor.play	Players
+action: help.documentation	shell.help	method	editor.help_open	Documentation
+action: help.agent_guide	shell.help	method	editor.help_open	Agent guide
+action: help.glossary	shell.help	method	editor.help_open	Glossary
+action: help.about	shell.help	method	editor.about	About Regia Engine
+action: help.copy_system_info	shell.help	method	editor.system_info	Copy system information
+action: help.report_bug	shell.help	method	editor.bug_report	Report a bug…
+action: help.about_license	shell.help	view_only		License
+action: help.about_notices	shell.help	view_only		Third-party notices
+action: package.start	package_dialog	method	editor.package_start	Package
+action: package.open_log	package_dialog	view_only		Open log
+action: package.show_output	package_dialog	view_only		Show in folder
+action: project_settings.icon_choose	project_settings	os_dialog	editor.project_icon	Choose icon…
+action: project_settings.icon_replace	project_settings	method	editor.project_icon	Replace icon
+action: project_settings.icon_keep	project_settings	view_only		Keep current
+action: inspector.remove_component	inspector	method	editor.remove_component	Remove component
+action: inspector.open_manual	inspector	method	editor.help_context	Open the manual
+action: prefs.identity_reset_confirm	preferences	confirm	editor.project_settings_set	Reset
+action: prefs.identity_reset_cancel	preferences	view_only		Cancel
+action: abilities.asset_advanced	abilities_panel	view_only		Advanced (raw text)
+action: launch.standalone	launch_bar	method	editor.launch	Launch standalone
+action: launch.android	launch_bar	method	editor.launch	Launch on device
+action: launch.stop	launch_bar	method	editor.launch_stop	Stop launch
+action: launch.reload_code	launch_bar	method	editor.launch_reload_code	Reload code
+action: launch.auto_reload_code	launch_bar	method	editor.launch_code_watch	Auto-reload code
+action: launch.open_reload_error	launch_bar	method	editor.log_open_link	Open reload error
+action: launch.refresh_devices	launch_bar	method	editor.launch_devices	Refresh devices
+action: launch.mirror_start	launch_bar	method	editor.device_mirror	Start mirror
+action: launch.mirror_stop	launch_bar	method	editor.device_mirror	Stop mirror
+action: launch.mirror_tap	launch_bar	method	editor.device_mirror	Send tap
+action: launch.overlay_colliders	launch_bar	method	editor.launch	Colliders
+action: launch.overlay_nav_paths	launch_bar	method	editor.launch	Nav paths
+action: launch.overlay_avoidance	launch_bar	method	editor.launch	Avoidance
+action: launch.overlay_redraw_regions	launch_bar	method	editor.launch	Redraw regions
+action: viewport.show_colliders	viewport.toolbar	method	editor.set_viewport	Colliders
+action: viewport.show_colliders_selected	viewport.toolbar	method	editor.set_viewport	Selected only
+action: viewport.show_light_radii	viewport.toolbar	method	editor.set_viewport	Light radii
+action: viewport.show_post_volumes	viewport.toolbar	method	editor.set_viewport	Post volumes
+action: viewport.nav_preview_build	viewport.toolbar	method	editor.nav_preview	Build navigation preview
+action: viewport.nav_preview_clear	viewport.toolbar	method	editor.nav_preview	Clear navigation preview
+action: layers.create_layer	layers_panel	method	editor.layer_create	Create layer
+action: layers.new_editor_only	layers_panel	method	editor.layer_create	Editor only
+action: layers.bind	layers_panel	method	editor.layer_bind	Bind
+action: layers.unbind	layers_panel	method	editor.layer_bind	Unbind
+action: layers.refresh_defs	layers_panel	view_only		Refresh
+action: layers.initial	layers_panel	method	editor.layer_initial	Initial state
+action: layers.delete_layer	layers_panel	method	editor.layer_delete	Delete layer
+action: layers.edit_placed	layers_panel	method	editor.placed_edit	Edit placed level
+action: layers.break_placed	layers_panel	method	editor.break_placed	Break placed level
+action: outliner.edit_placed	outliner	method	editor.placed_edit	Edit placed level
+action: outliner.break_placed	outliner	method	editor.break_placed	Break placed level
+action: outliner.create_variant	outliner	method	editor.create_prefab_variant	Create variant…
+action: content.create_variant	content_browser	method	editor.create_prefab_variant	Create variant…
+action: content.open_model_prefab	content_browser	method	editor.open_prefab	Open generated prefab
+action: content.prefab_from_model	content_browser	method	editor.prefab_from_model	Create prefab from model
+action: prefab_variant.create_confirm	prefab_variant_dialog	method	editor.create_prefab_variant	Create variant
+action: prefab_variant.create_cancel	prefab_variant_dialog	view_only		Cancel
+action: inspector.override_revert	inspector	method	editor.prefab_override	Revert override
+action: inspector.override_apply	inspector	method	editor.prefab_override	Apply to prefab
+action: inspector.clear_variant_override	inspector	method	editor.set_variant_override	Clear override
+action: create.reflection_capture	shell.create	method	editor.create_entity	Reflection capture
+action: create.audio_emitter	shell.create	method	editor.create_entity	Audio emitter
+action: create.rect_light	shell.create	method	editor.create_entity	Rect light
+action: create.tube_light	shell.create	method	editor.create_entity	Tube light
+action: create.decal	shell.create	method	editor.create_entity	Decal
+action: create.post_process_volume	shell.create	method	editor.create_entity	Post-process volume
+action: create.spline	shell.create	method	editor.create_entity	Spline
+action: create.nav_link	shell.create	method	editor.create_entity	Nav link
+action: create.smart_object	shell.create	method	editor.create_entity	Smart object
+action: create.water_plane	shell.create	method	editor.create_entity	Water plane
+action: create.fog_volume	shell.create	method	editor.create_entity	Fog volume
+action: tools.bake_captures	shell.tools	method	editor.bake_captures	Bake reflection captures
+action: tools.bake_captures_cancel	capture_bake	method	editor.cancel_task	Cancel
+action: import_settings.apply_cancel	import_settings	method	editor.cancel_job	Cancel
+action: viewport.nav_preview_cancel	viewport.toolbar	method	editor.nav_preview	Cancel navigation preview
+action: content.folder_validate	content_browser	method	editor.problems_panel	Validate folder
+action: content.folder_reference_graph	content_browser	method	editor.reference_graph_panel	Reference graph
+action: content.folder_size_map	content_browser	method	editor.size_map_panel	Size map
+action: content.folder_audit	content_browser	method	editor.asset_audit	Audit to CSV
+action: sequence.render_movie	shell.sequence	method	editor.render_movie	Render movie…
+action: render_movie.start	render_movie_dialog	method	editor.render_movie	Render
+action: render_movie.cancel	render_movie_dialog	method	editor.cancel_task	Cancel
+action: sequence.render_queue	shell.sequence	method	editor.render_queue_state	Render Queue
+action: render_queue.load	render_queue	method	editor.render_queue_load	Load
+action: render_queue.save	render_queue	method	editor.render_queue_save	Save
+action: render_queue.start	render_queue	method	editor.render_queue_start	Render all
+action: render_queue.cancel	render_queue	method	editor.render_queue_cancel	Cancel
+action: render_queue.add_sequence	render_queue	method	editor.render_queue_edit	Add sequence
+action: render_queue.add_job	render_queue	method	editor.render_queue_edit	Add job
+action: render_queue.move_up	render_queue	method	editor.render_queue_edit	Up
+action: render_queue.move_down	render_queue	method	editor.render_queue_edit	Down
+action: render_queue.duplicate	render_queue	method	editor.render_queue_edit	Duplicate
+action: render_queue.remove	render_queue	method	editor.render_queue_edit	Remove
+action: seq.restore_on_stop	seq_curve_panel	method	editor.seq_restore_on_stop	Restore on stop
+action: shots.pose_key_add	shot_panel	method	editor.shot_panel_edit	Add key at playhead
+action: shots.pose_key_delete	shot_panel	method	editor.shot_panel_edit	Delete key
+action: abilities.asset_undo	abilities_panel	method	editor.abilities_panel_asset	Undo
+action: abilities.asset_redo	abilities_panel	method	editor.abilities_panel_asset	Redo
+action: viewport.surface_snap	viewport.toolbar	method	editor.placement_options	Surface snap while dragging
+action: viewport.surface_align	viewport.toolbar	method	editor.placement_options	Align to surface while snapping
+action: viewport.surface_rest	viewport.toolbar	method	editor.placement_options	Keep the resting offset while snapping
+action: inspector.lock	inspector	method	editor.inspector_lock	🔒 Lock
+action: inspector.open_pinned	inspector	method	editor.inspector_open_pinned	Open pinned inspector
+action: inspector.pinned_os_window	inspector	method	editor.inspector_open_pinned	Move to own window
+action: inspector.pinned_compare	inspector	method	editor.inspector_compare	Compare
+action: inspector.modified_only	inspector	method	editor.inspect_selection	Modified only
+action: inspector.differs_only	inspector	method	editor.inspect_selection	Differs only
+action: inspector.advanced_fields	inspector	method	editor.inspect_selection	Advanced fields
+action: inspector.pin_field	inspector	method	editor.inspector_pin	Pin to top
+action: inspector.add_component	inspector	method	editor.add_component	Add component…
+action: view.maximize_panel	shell.view	command	view.maximize_panel	Maximize panel (Ctrl+Space)
+action: view.fullscreen_viewport	shell.view	command	view.fullscreen_viewport	Full-screen viewport (F11)
+action: view.workspace	shell.view	method	editor.workspace_set	Workspace
+action: view.named_layouts	shell.view	method	editor.layout_save_named	Layouts
+action: view.layout_export	shell.view	os_dialog	editor.layout_export	Export…
+action: view.layout_import	shell.view	os_dialog	editor.layout_import	Import…
+action: view.panels	shell.view	method	editor.layout_apply	Panels
+action: view.feature_profile	shell.view	method	editor.feature_profile_set	Feature profile
+action: status.content_drawer	status_bar	command	view.content_drawer	Content
+action: status.log_drawer	status_bar	command	view.log_drawer	Log
+action: status.save_all	status_bar	method	editor.menu_invoke	Unsaved
+action: status.job_cancel	status_bar	method	editor.cancel_task	Cancel
+action: status.trace	status_bar	method	editor.trace_record	Trace
+action: status.problems	status_bar	command	window.open_problems	Problems
+action: status.asset_jobs	status_bar	command	window.asset_jobs	Asset jobs
+action: drawer.dock	drawer	method	editor.drawer	Dock
+action: drawer.close	drawer	method	editor.drawer	Close
+action: quick.snap	quick_settings	method	editor.set_snap	Snap
+action: quick.realtime	quick_settings	command	view.toggle_realtime	Realtime viewport
+action: quick.show_grid	quick_settings	method	editor.set_viewport	Grid
+action: quick.show_icons	quick_settings	method	editor.set_viewport	Icons
+action: quick.show_bounds	quick_settings	method	editor.set_viewport	Bounds
+action: quick.show_colliders	quick_settings	method	editor.set_viewport	Colliders
+action: quick.show_stats	quick_settings	method	editor.set_viewport	Stats
+action: quick.preview_sun	quick_settings	method	editor.set_viewport	Preview sun and sky
+action: quick.autosave	quick_settings	method	editor.prefs_set	Autosave
+action: quick.play_default	quick_settings	method	editor.play_mode	Play button default
+action: preview_sun.open	preview_sun	method	editor.preview_sun	Preview sun and sky…
+action: preview_sun.reset	preview_sun	method	editor.preview_sun	Reset
+action: preview_sun.add	preview_sun	method	editor.preview_sun_add	Add to level
+action: console_vars.move_up	console_vars	method	editor.console_var_edit	Move up
+action: console_vars.move_down	console_vars	method	editor.console_var_edit	Move down
+action: console_vars.park	console_vars	method	editor.console_var_edit	Park
+action: content.edit_uv_layout	content.menu	method	editor.uv_open	Edit UV layout
+action: uv.convert_model	uv_editor	method	editor.uv_open	Convert to model document
+action: uv.channel_select	uv_editor	method	editor.uv_view	Select UV channel
+action: uv.channel_add	uv_editor	method	editor.uv_channel	Add channel
+action: uv.channel_copy	uv_editor	method	editor.uv_channel	Copy channel
+action: uv.channel_delete	uv_editor	method	editor.uv_channel	Delete channel
+action: uv.channel_set_render	uv_editor	method	editor.uv_channel	Set render
+action: uv.save	uv_editor	method	editor.uv_save	Save .model.ron
+action: uv.view_toggle	uv_editor	method	editor.uv_view	UV view option
+action: uv.seam_cut	uv_editor	method	editor.uv_edit	Cut seams
+action: uv.seam_sew	uv_editor	method	editor.uv_edit	Sew seams
+action: uv.seam_mark	uv_editor	method	editor.uv_edit	Mark seams
+action: uv.seam_clear	uv_editor	method	editor.uv_edit	Clear seams
+action: uv.seam_from_islands	uv_editor	method	editor.uv_edit	Seams from islands
+action: uv.split_triangles	uv_editor	method	editor.uv_edit	Split triangles
+action: uv.split_bowties	uv_editor	method	editor.uv_edit	Split bowties
+action: uv.auto_unwrap	uv_editor	method	editor.uv_edit	Auto unwrap
+action: uv.unwrap_islands	uv_editor	method	editor.uv_edit	Unwrap islands
+action: uv.project	uv_editor	method	editor.uv_edit	Project UVs
+action: uv.pack	uv_editor	method	editor.uv_edit	Pack islands
+action: uv.align	uv_editor	method	editor.uv_edit	Align UVs
+action: uv.distribute	uv_editor	method	editor.uv_edit	Distribute UVs
+action: uv.transform_apply	uv_editor	method	editor.uv_edit	Apply transform
+action: uv.preview_clear	uv_editor	method	editor.preview_material	Clear previews
+action: viewport.orbit_selection	viewport.toolbar	method	editor.set_viewport	Orbit selection
+action: viewport.follow_selection	viewport.toolbar	method	editor.pane_camera_mode	Follow selection
+action: viewport.rotation_lock	viewport.toolbar	method	editor.pane_camera_mode	Lock view rotation
+action: viewport.zoom_to_cursor	viewport.toolbar	method	editor.set_viewport	Zoom toward cursor
+action: viewport.speed_with_distance	viewport.toolbar	method	editor.set_viewport	Speed scales with distance
+action: viewport.invert_orbit_x	viewport.toolbar	method	editor.set_viewport	Orbit X
+action: viewport.invert_orbit_y	viewport.toolbar	method	editor.set_viewport	Orbit Y
+action: viewport.invert_pan_x	viewport.toolbar	method	editor.set_viewport	Pan X
+action: viewport.invert_pan_y	viewport.toolbar	method	editor.set_viewport	Pan Y
+action: viewport.invert_fly_y	viewport.toolbar	method	editor.set_viewport	Fly look Y
+action: viewport.invert_wheel	viewport.toolbar	method	editor.set_viewport	Wheel
+action: viewport.camera_to_selection	viewport.toolbar	command	view.camera_to_selection	Move camera to selection
+action: viewport.selection_to_camera	viewport.toolbar	command	view.selection_to_camera	Move selection to camera
+action: view.camera_to_selection	shell.view	command	view.camera_to_selection	Move camera to selection
+action: view.selection_to_camera	shell.view	command	view.selection_to_camera	Move selection to camera
+action: viewport.pilot	viewport.toolbar	method	editor.pilot	Pilot selection
+action: viewport.eject	viewport.toolbar	method	editor.pilot	Eject
+action: viewport.look_through	viewport.toolbar	method	editor.look_through	Look through
+action: viewport.pilot_camera	viewport.toolbar	method	editor.pilot	Pilot camera
+action: viewport.editor_camera	viewport.toolbar	method	editor.look_through	Editor camera
+action: viewport.camera_preview	viewport.toolbar	method	editor.camera_preview	Camera preview size
+action: viewport.guide_thirds	viewport.toolbar	method	editor.set_viewport	Rule of thirds
+action: viewport.guide_center	viewport.toolbar	method	editor.set_viewport	Center cross
+action: viewport.guide_safe_areas	viewport.toolbar	method	editor.set_viewport	Safe areas
+action: viewport.guide_letterbox	viewport.toolbar	method	editor.set_viewport	Letterbox
+action: file.screenshot	shell.file	command	file.screenshot	Screenshot…
+action: screenshot.by_multiplier	screenshot_dialog	method	editor.screenshot	Size by multiplier
+action: screenshot.helpers	screenshot_dialog	method	editor.screenshot	Editor helpers
+action: screenshot.take	screenshot_dialog	method	editor.screenshot	Take screenshot
+action: screenshot.cancel	screenshot_dialog	view_only		Cancel
+action: screenshot.open_folder	screenshot_dialog	view_only		Open folder
+action: screenshot.dismiss	screenshot_dialog	method	editor.screenshot	Dismiss
+action: edit.select_similar_kind	shell.edit	command	selection.similar_kind	All of the same kind
+action: edit.select_similar_components	shell.edit	command	selection.similar_components	All with the same components
+action: edit.select_similar_asset	shell.edit	command	selection.similar_asset	All using the same asset
+action: edit.select_similar_layer	shell.edit	command	selection.similar_layer	All in the same layer
+action: outliner.select_similar_kind	outliner	method	editor.select_similar	All of the same kind
+action: outliner.select_similar_components	outliner	method	editor.select_similar	All with the same components
+action: outliner.select_similar_asset	outliner	method	editor.select_similar	All using the same asset
+action: outliner.select_similar_layer	outliner	method	editor.select_similar	All in the same layer
+action: outliner.selection_root	outliner	method	editor.selection_root	Selection root (clicks on children select it)
+action: viewport.pick_stack_row	viewport.pick_stack	method	editor.pick_stack	Pick
+action: view.rendering_debug	shell.view	command	view.toggle_rendering_debug	Rendering Debug
+action: preview_scene.floor	preview_scene	method	editor.preview_scene	Floor
+action: preview_scene.rotate	preview_scene	method	editor.preview_scene	Rotate
+action: asset_viewer.add_collision	asset_viewer	method	editor.mesh_helper	Add simple collision
+action: asset_viewer.lightmap_uv	asset_viewer	method	editor.mesh_helper	Generate lightmap UV
+action: asset_viewer.nav_preview	asset_viewer	method	editor.mesh_helper	Build nav preview here
+action: content.add_collision	content	method	editor.mesh_helper	Add simple collision
+action: content.lightmap_uv	content	method	editor.mesh_helper	Generate lightmap UV
+action: content.nav_preview	content	method	editor.mesh_helper	Build nav preview here
+action: inspector.copy_value	inspector	method	editor.property_copy	Copy value
+action: inspector.paste_value	inspector	method	editor.property_paste	Paste value
+action: inspector.copy_ron	inspector	method	editor.property_copy	Copy as RON
+action: inspector.copy_agent_path	inspector	method	editor.property_copy	Copy agent path
+action: inspector.reset_field	inspector	method	editor.reset_property	Reset to default
+action: inspector.copy_component	inspector	method	editor.component_copy	Copy component
+action: inspector.paste_component	inspector	method	editor.component_paste	Paste component values
+action: inspector.paste_new_component	inspector	method	editor.component_paste	Paste as new component
+action: inspector.reset_component	inspector	method	editor.reset_property	Reset component
+action: inspector.raw_view	inspector	method	editor.inspect_selection	Raw
+action: inspector.rename	inspector	method	editor.inspector_rename	Name
+action: inspector.expand_all	inspector	method	editor.inspector_sections	Expand all
+action: inspector.collapse_all	inspector	method	editor.inspector_sections	Collapse all
+action: inspector.open_modified	inspector	method	editor.inspector_sections	Open modified
+action: asset_panels.show_field	asset_panels	method	editor.inspector_reveal	Show field
+action: inspector.toggle_group	inspector	method	editor.set_property	Enable
+action: inspector.list_duplicate	inspector	method	editor.list_duplicate	Duplicate item
+action: inspector.list_clear	inspector	method	editor.set_property	Clear
+action: inspector.list_move	inspector	method	editor.list_move	Drag to reorder
+action: view.bulk_edit	shell.view	method	editor.bulk_edit_open	Bulk Edit
+action: outliner.edit_in_grid	outliner	method	editor.bulk_edit_open	Edit in grid
+action: outliner.paste_as_sibling	outliner	method	editor.paste	Paste as sibling
+action: outliner.paste_replacing	outliner	method	editor.paste	Paste replacing
+action: outliner.copy_reference_guid	outliner	method	editor.entity_reference_copy	Copy reference (guid)
+action: outliner.copy_reference_path	outliner	method	editor.entity_reference_copy	Copy reference (path)
+action: outliner.copy_link	outliner	method	editor.entity_reference_copy	Copy link
+action: content.edit_in_grid	content_browser	method	editor.bulk_edit_open	Edit in grid
+action: view.asset_jobs	shell.view	command	window.asset_jobs	Asset Jobs
+action: tools.project_health	shell.tools	command	window.open_project_health	Project Health
+action: prefab_overrides.apply	prefab_overrides	method	editor.prefab_overrides_apply	Apply
+action: prefab_overrides.revert	prefab_overrides	method	editor.prefab_overrides_revert	Revert
+action: prefab_overrides.apply_all	prefab_overrides	method	editor.prefab_overrides_apply	Apply all
+action: prefab_overrides.revert_all	prefab_overrides	method	editor.prefab_overrides_revert	Revert all
+action: prefab_overrides.close	prefab_overrides	view_only		Close
+action: prefab_overrides.edit_in_place	prefab_overrides	method	editor.prefab_edit_in_place	Edit in place
+action: inspector.open_overrides	inspector	method	editor.prefab_overrides_open	Overrides…
+action: outliner.open_overrides	outliner	method	editor.prefab_overrides_open	Overrides
+action: edit.prefab_overrides	shell.edit	command	prefab.overrides	Prefab overrides…
+action: edit.prefab_in_place	shell.edit	command	prefab.edit_in_place	Edit prefab in place
+action: layers.lock	layers_panel	method	editor.layer_lock	Lock
+action: layers.own_file	layers_panel	method	editor.layer_file	Store in its own file
+action: layers.merge_file	layers_panel	method	editor.layer_file	Merge back into the level
+action: levels.open	layers_panel	method	editor.levels_open	Open beside
+action: levels.save	layers_panel	method	editor.levels_open	Save
+action: levels.close	layers_panel	method	editor.levels_open	Close
+action: levels.active	layers_panel	method	editor.active_level	Active
+action: content.diff_head	content_browser	method	editor.asset_diff	Diff against HEAD…
+action: content.diff_revision	content_browser	method	editor.asset_revisions	Diff against revision…
+action: graph.diff_head	graph_panels	method	editor.asset_diff	Diff against HEAD…
+action: graph.diff_revision	graph_panels	method	editor.asset_revisions	Diff against revision…
+action: asset_diff.pick_another	asset_diff	method	editor.asset_revisions	Pick another revision…
+action: asset_diff.zoom_in	asset_diff	view_only		Zoom in
+action: asset_diff.zoom_out	asset_diff	view_only		Zoom out
+action: asset_diff.fit	asset_diff	view_only		Fit
+action: asset_diff.show_unchanged	asset_diff	view_only		Show unchanged fields
+action: world_map.open	world_map	method	editor.world_open	Open world
+action: world_map.load_selected	world_map	method	editor.world_load	Load selected
+action: world_map.unload_selected	world_map	method	editor.world_unload	Unload selected
+action: world_map.select_none	world_map	view_only		Clear selection
+action: world_map.load_around_camera	world_map	method	editor.world_load	Load around camera
+action: world_map.load_cancel	world_map	method	editor.cancel_job	Cancel load
+action: world_map.unload_save	world_map	confirm	editor.world_unload	Save and unload
+action: world_map.unload_discard	world_map	confirm	editor.world_unload	Discard and unload
+action: world_map.unload_keep	world_map	view_only		Keep loaded
+action: world_map.check_cells	world_map	method	editor.world_membership	Check cells
+action: world_map.check_cancel	world_map	method	editor.cancel_job	Cancel check
+action: viewport.show_paths	viewport.toolbar	method	editor.set_viewport	Paths
+action: terrain.region_mode	terrain_panel	view_only		Region mode
+action: terrain.region_copy	terrain_panel	method	editor.terrain_region	Copy region
+action: terrain.region_paste	terrain_panel	method	editor.terrain_region	Paste region
+action: terrain.region_export	terrain_panel	method	editor.terrain_region	Export region
+action: terrain.region_import	terrain_panel	method	editor.terrain_region	Import region
+action: terrain.erode	terrain_panel	method	editor.terrain_erode	Erode
+action: terrain.erode_cancel	terrain_panel	method	editor.cancel_job	Cancel erosion
+action: terrain.erosion_save	terrain_panel	method	editor.terrain_erosion_save	Save masks
+action: kit.paint_mode	viewport.toolbar	method	editor.kit_paint	Kit painting
+action: kit.paint_refresh	kit_paint	method	editor.kit_paint	Refresh pieces
+action: kit.paint_piece	kit_paint	method	editor.kit_paint	Choose piece
+action: kit.paint_place	kit_paint	method	editor.kit_paint	Place at cell
+action: kit.paint_erase	kit_paint	method	editor.kit_paint	Erase at cell
+action: terrain.region_endian	terrain_panel	method	editor.terrain_region	Region RAW big-endian
+action: create.blockout	blockout	method	editor.blockout_add	Blockout brush
+action: blockout.bake	blockout	method	editor.blockout_bake	Bake to mesh
+action: object.enable_virtual_geometry	shell.object	method	editor.enable_virtual_geometry	Enable Virtual Geometry
+action: tools.convert_scene_virtual_geometry	shell.tools	method	editor.enable_virtual_geometry	Convert Scene to Virtual Geometry
+action: theme.variation	theme	method	editor.theme_panel_set	New variation
+action: theme.property	theme	method	editor.theme_panel_set	Set property
+action: theme.reset	theme	method	editor.theme_panel_set	Reset override
+action: theme.pin	theme	view_only		Pin style
+action: theme.all_states	theme	method	editor.theme_panel_set	Apply to all states
+action: theme.import	theme	method	editor.theme_panel_import	Import items
+action: theme.undo	theme	method	editor.theme_panel_set	Undo theme edit
+action: theme.redo	theme	method	editor.theme_panel_set	Redo theme edit
+action: theme.preview_document	theme	method	editor.theme_panel_set	Add preview document
+action: theme.type	theme	method	editor.theme_panel_set	Add type
+action: content.bulk_validate	content_browser	method	editor.bulk_asset_action	Validate selection
+action: content.bulk_reimport	content_browser	method	editor.bulk_asset_action	Re-import selection
+action: content.bulk_save	content_browser	method	editor.bulk_asset_action	Save selection
+action: content.bulk_move	content_browser	method	editor.bulk_asset_action	Move to…
+action: content.bulk_delete	content_browser	method	editor.bulk_asset_action	Delete selection…
+action: content.bulk_add_to_collection	content_browser	method	editor.bulk_asset_action	Add to collection
+action: content.bulk_delete_confirm	content_browser	confirm	editor.bulk_asset_action	Delete all
+action: content.bulk_move_confirm	content_browser	method	editor.bulk_asset_action	Move here
+action: content.action_cancel	content_browser	view_only		Cancel
+action: content.delete_replace	content_browser	method	editor.delete_asset	Replace references with…
+action: asset_panels.retarget	asset_panels	method	editor.retarget_references	Retarget…
+action: asset_panels.find_similar	asset_panels	method	editor.retarget_references	Find similar
+action: retarget.apply	retarget_picker	method	editor.retarget_references	Apply
+action: retarget.cancel	retarget_picker	view_only		Cancel
+action: save_all.save_selected	save_all	method	editor.save_all	Save selected
+action: save_all.dont_save	save_all	confirm	editor.save_all	Don't save
+action: save_all.cancel	save_all	method	editor.save_all	Cancel
+action: missing_refs.fix	missing_refs	method	editor.missing_references_fix	Fix
+action: missing_refs.fix_all	missing_refs	method	editor.missing_references_fix	Fix all of this kind
+action: missing_refs.open_anyway	missing_refs	method	editor.missing_references_open_anyway	Open anyway
+action: remote.live_link	remote_world	method	editor.live_link	Live link
+action: remote.more	remote_world	method	editor.remote_select	More
+action: history.jump	undo_history	method	editor.history_jump	Jump to history entry
+action: window.undo_history	shell.window	command	window.open_undo_history	Undo History
+action: safe_mode.restart	safe_mode	method	editor.safe_mode_restart	Restart normally
+action: safe_mode.continue	safe_mode	view_only		Continue in safe mode
+action: view.revision_control	shell.view	command	view.toggle_revision_control	Revision Control
+action: view.color_vision	shell.view	method	editor.color_vision	Color Vision
+action: platforms.open	shell.window	method	editor.platform_check	Platforms
+action: platforms.recheck	platforms	method	editor.platform_check	Re-check
+action: launch_profiles.open	shell.window	method	editor.launch_profiles	Launch Profiles
+action: launch_profiles.save	launch_profiles	method	editor.launch_profiles	Save profile
+action: launch_profiles.delete	launch_profiles	method	editor.launch_profiles	Delete profile
+action: launch_profiles.new	launch_profiles	view_only		New profile
+action: launch_profiles.package	launch_profiles	method	editor.launch_profiles	Package before launch
+action: launch_profiles.add_arg	launch_profiles	method	editor.launch_profiles	Add argument
+action: launch_profiles.remove_arg	launch_profiles	method	editor.launch_profiles	Remove argument
+action: size_report.open	shell.window	method	editor.package_size_report	Size Report
+action: size_report.refresh	size_report	method	editor.package_size_report	Refresh report
+action: window.notes	shell.window	command	window.open_notes	Notes
+action: window.activity	shell.window	command	window.open_activity	Activity
+action: notes.add	notes	method	editor.note_add	Add note
+action: notes.reply	notes	method	editor.note_reply	Reply
+action: notes.resolve	notes	method	editor.note_resolve	Resolve
+action: notes.reopen	notes	method	editor.note_resolve	Reopen
+action: notes.frame	notes	method	editor.focus	Frame note
+action: activity.select	activity	method	editor.select	Select entity
+action: activity.archive_refresh	activity	method	editor.collab_archive	Refresh archives
+action: activity.archive_open	activity	method	editor.collab_archive	Open archive
+action: activity.archive_close	activity	method	editor.collab_archive	Close archive
+action: file.new_level_variant	shell.file	os_dialog	editor.new_level_variant	New level variant…
+action: inspector.revert_level_variant_entity	inspector	method	editor.level_variant_revert	Revert entity to base
+action: inspector.revert_level_variant_field	inspector	method	editor.level_variant_revert	Revert to base
+action: terrain.edit_layer_add	terrain_panel	method	terrain.edit_layer_create	Add layer
+action: terrain.edit_layer_set_height	terrain_panel	method	terrain.edit_layer_create	Set height layer
+action: terrain.edit_layer_base	terrain_panel	method	terrain.edit_layer_set	Base
+action: terrain.edit_layer_select	terrain_panel	method	terrain.edit_layer_set	Select layer
+action: terrain.edit_layer_visible	terrain_panel	method	terrain.edit_layer_set	Hide
+action: terrain.edit_layer_lock	terrain_panel	method	terrain.edit_layer_set	Lock
+action: terrain.edit_layer_up	terrain_panel	method	terrain.edit_layer_reorder	Move up
+action: terrain.edit_layer_down	terrain_panel	method	terrain.edit_layer_reorder	Move down
+action: terrain.edit_layer_delete	terrain_panel	method	terrain.edit_layer_delete	Delete
+action: terrain.edit_layer_rename	terrain_panel	method	terrain.edit_layer_set	Rename
+action: terrain.edit_layer_flatten	terrain_panel	method	terrain.edit_layer_flatten	Flatten into base
+action: terrain.edit_layer_detach	terrain_panel	method	terrain.edit_layer_procgen	Detach procgen
+action: terrain.edit_layer_attach	terrain_panel	method	terrain.edit_layer_procgen	Attach procgen
+action: terrain.edit_layer_paint_weight	terrain_panel	method	terrain.edit_layer_paint_weights	Paint weight
+action: terrain.paint_layer_paint	terrain_panel	method	editor.terrain_paint_layer_select	Paint
+action: terrain.paint_layer_fill	terrain_panel	method	editor.terrain_paint_layer_fill	Fill
+action: play.start_player_start	shell.play	method	editor.play	From player start
+action: play.start_camera	shell.play	method	editor.play	From editor camera
+action: play.start_entity	shell.play	method	editor.play	From player start…
+action: play.mute	shell.play	method	editor.play_controls	Mute
+action: play.view_server	shell.play	method	editor.pie_view	Server
+action: play.view_client	shell.play	method	editor.pie_view	Client
+action: play.device	shell.play	method	editor.play	Device
+action: play.device_rotate	shell.play	method	editor.play	Turn device
+action: play.device_touch	shell.play	method	editor.play	Touch emulation
+action: play.device_gamepad	shell.play	method	editor.play	Virtual gamepad
+action: play.device_safe_area	shell.play	method	editor.play	Safe-area outline
+action: collab.host	collaboration	method	editor.collab_host	Host
+action: collab.join	collaboration	method	editor.collab_join	Join
+action: collab.leave	collaboration	method	editor.collab_leave	Leave
+action: collab.accept	collaboration	method	editor.collab_host	Accept
+action: collab.reject	collaboration	method	editor.collab_host	Reject
+action: collab.jump	collaboration	method	editor.collab_jump	Jump to
+action: collab.export_log	collaboration	method	editor.collab_export_log	Export session log
+action: collab.log_author	collaboration	view_only		Log author
+action: collab.scope	collaboration	method	editor.collab_edit_scope	Scope
+action: agent.start	agent	method	editor.agent_sessions	Start
+action: agent.stop	agent	method	editor.agent_sessions	Stop
+action: agent.send	agent	method	editor.agent_sessions	Send
+action: agent.acknowledge	agent	method	editor.agent_sessions	Acknowledge
+action: agent.mode	agent	method	editor.agent_sessions	Session mode
+action: agent.approve	agent	confirm	editor.agent_sessions	Approve plan
+action: agent.reject	agent	confirm	editor.agent_sessions	Reject plan
+action: agent.plan_check	agent	view_only		Reviewed step
+action: agent.pick	agent	view_only		Choose agent
+action: agent.preferences	agent	command	window.preferences	Open Preferences
+action: window.agent	shell.window	command	window.open_agent	Agent
+action: import_settings.preset_apply	import_settings	method	editor.import_presets	Apply preset
+action: import_settings.preset_delete	import_settings	method	editor.import_presets	Delete preset
+action: import_settings.preset_save	import_settings	method	editor.import_presets	Save as preset
+action: import_dialog.ok	import_dialog	method	editor.import_with	Import
+action: import_dialog.apply_to_all	import_dialog	method	editor.import_with	Apply to all
+action: import_dialog.skip	import_dialog	method	editor.import_with	Skip file
+action: import_dialog.cancel	import_dialog	method	editor.import_dialog_open	Cancel
+action: import_dialog.preset_apply	import_dialog	method	editor.import_with	Apply preset
+action: import_dialog.clip_import	import_dialog	method	editor.import_with	Import clip
+action: import_dialog.clip_add_range	import_dialog	method	editor.import_with	Add range
+action: import_dialog.clip_remove_range	import_dialog	method	editor.import_with	Remove range
+action: content.reimport_with_options	content_browser	method	editor.import_with	Re-import with options…
+action: library.add	shell.content_library	method	editor.asset_library	Add to library
+action: library.list	shell.content_library	method	editor.asset_library	Refresh library
+action: library.use	shell.content_library	method	editor.asset_library	Use in project
+action: content.bulk_edit_in_grid	content_browser	method	editor.bulk_edit	Edit selection in grid
+action: content.bulk_export	content_browser	method	editor.export_package	Export selection with dependencies…
+action: profiler.memory_view	profiler	view_only		Memory view
+action: profiler.memory_take	profiler	method	editor.memory_snapshot	Take snapshot
+action: profiler.memory_set_a	profiler	method	editor.memory_snapshot	Diff from
+action: profiler.memory_set_b	profiler	method	editor.memory_snapshot	Diff to
+action: profiler.memory_export	profiler	method	editor.memory_snapshot	Export JSON
+action: profiler.gpu_mip_down	profiler	method	editor.gpu_resources	Previous mip
+action: profiler.gpu_mip_up	profiler	method	editor.gpu_resources	Next mip
+action: profiler.gpu_channel	profiler	method	editor.gpu_resources	Channel
+action: profiler.gpu_live	profiler	method	editor.gpu_resources	Live preview
+action: profiler.gpu_refresh	profiler	method	editor.gpu_resources	Refresh preview
+action: window.new_outliner	shell.window	method	editor.panel_new_instance	New Outliner
+action: window.new_content	shell.window	method	editor.panel_new_instance	New Content Browser
+action: window.new_inspector	shell.window	method	editor.panel_new_instance	New Inspector
+action: help.samples	shell.help	method	editor.samples	Samples…
+action: help.first_hour	shell.help	method	editor.first_hour	Guided walk-through…
+action: samples.open	samples	method	editor.samples	Open
+action: samples.first_hour	samples	method	editor.first_hour	Start guided walk-through
+action: first_hour.next	first_hour	method	editor.first_hour	Next
+action: first_hour.back	first_hour	method	editor.first_hour	Back
+action: first_hour.skip	first_hour	method	editor.first_hour	Skip
+action: first_hour.close	first_hour	view_only		Close
+action: extensions.sample_open	extensions	method	editor.samples	Open sample
+action: window.utility_panel	shell.window	method	editor.utility_panels	Utility panel
+action: window.tool_view	shell.window	method	editor.tool_view_open	Tool view
+action: workspace.join	shell.workspace	method	editor.layout_join	Join with neighbor
+action: workspace.swap	shell.workspace	method	editor.layout_swap	Swap with
+action: workspace.move	shell.workspace	method	editor.panel_move	Move to
+action: workspace.tool	shell.workspace	method	editor.layout_apply	Open mode tool
+action: agent.staged_approve_all	agent	confirm	editor.agent_sessions	Approve all staged calls
+action: agent.staged_approve	agent	confirm	editor.agent_sessions	Approve checked calls
+action: agent.staged_reject	agent	confirm	editor.agent_sessions	Reject checked calls
+action: agent.staged_reject_all	agent	confirm	editor.agent_sessions	Reject all staged calls
+action: agent.staged_check	agent	view_only		Include staged call
+action: remote.toggle_children	remote_world	method	editor.remote_select	Show or hide children
+action: file.version_history	shell.file	method	editor.versions	Version history…
+action: file.duplicate_project	shell.file	os_dialog	editor.duplicate_project	Duplicate project…
+action: versions.preview	versions	method	editor.version_preview	Preview
+action: versions.restore	versions	method	editor.version_restore	Restore
+action: viewport.show_fog	viewport.toolbar	method	editor.set_viewport	Fog of war
+action: import_dialog.mesh_import	import_dialog	method	editor.import_with	Import mesh
+action: frame_debugger.previous_draw	frame_debugger	method	editor.frame_draw	Previous draw
+action: frame_debugger.next_draw	frame_debugger	method	editor.frame_draw	Next draw
+action: frame_debugger.capture_play_window	frame_debugger	method	editor.frame_capture	Capture play window
+action: viewport.show_lockstep	viewport.toolbar	method	editor.set_viewport	Lockstep
+action: profiler.lockstep_grid	profiler	method	sim.det_debug_draw	Grid
+action: profiler.lockstep_occupancy	profiler	method	sim.det_debug_draw	Occupancy
+action: profiler.lockstep_candidates	profiler	method	sim.det_debug_draw	Candidates
+action: profiler.lockstep_contacts	profiler	method	sim.det_debug_draw	Contacts
+action: profiler.lockstep_queries	profiler	method	sim.det_debug_draw	Queries
+action: profiler.lockstep_flow	profiler	method	sim.det_debug_draw	Flow
+action: prefab.logic_open	shell.prefab	method	editor.prefab_logic	Open graph
+action: prefab.logic_new	shell.prefab	method	editor.prefab_logic	New graph for this prefab
+action: viewport.show_ai_bt	viewport.toolbar	method	editor.set_viewport	Behavior tree
+action: viewport.show_ai_state_tree	viewport.toolbar	method	editor.set_viewport	State tree
+action: viewport.show_ai_goap	viewport.toolbar	method	editor.set_viewport	GOAP
+action: viewport.show_ai_squad	viewport.toolbar	method	editor.set_viewport	Squad
+action: viewport.show_ai_formation	viewport.toolbar	method	editor.set_viewport	Formation
+action: viewport.show_ai_move_to	viewport.toolbar	method	editor.set_viewport	Move target
+action: viewport.show_ai_blackboard	viewport.toolbar	method	editor.set_viewport	Blackboard
+action: viewport.show_mesh_normals	viewport.toolbar	method	editor.set_viewport	Mesh normals
+action: viewport.show_mesh_tangents	viewport.toolbar	method	editor.set_viewport	Mesh tangents
+action: viewport.show_mesh_vertices	viewport.toolbar	method	editor.set_viewport	Mesh vertices
+action: viewport.show_mesh_pivots	viewport.toolbar	method	editor.set_viewport	Pivots
+action: world_settings.match_rules	world_settings	method	editor.rules_open	Edit rules…
+action: window.nav_bake	nav_bake	command	window.nav_bake	Navigation bake
+action: nav_bake.level	nav_bake	method	nav.bake	Bake
+action: nav_bake.tiles	nav_bake	method	nav.bake	Bake dirty tiles
+action: nav_bake.hull	nav_bake	method	nav.bake	Hull
+action: tools.ide_files	shell.tools	method	editor.ide_files	Write IDE debug files
+action: viewport.play_from_here	viewport.context	method	editor.play	Play from here
+action: status.notifications	status_bar	method	editor.notifications_silence	Notifications
+action: notifications.copy	notifications	view_only		Copy
+action: notifications.dismiss	notifications	method	editor.notifications_dismiss	Dismiss
+action: notifications.action	notifications	method	editor.notifications_action	Action
+action: notifications.silence	notifications	method	editor.notifications_silence	Silence
+action: notifications.clear	notifications	method	editor.notifications_dismiss	Clear
+action: outliner.use_selected_asset	outliner	method	editor.outliner_drop_asset	Use selected asset
+action: graph.select_all	graph	method	editor.graph_clipboard	Select all nodes
+action: graph.copy	graph	method	editor.graph_clipboard	Copy nodes
+action: graph.cut	graph	method	editor.graph_clipboard	Cut nodes
+action: graph.paste	graph	method	editor.graph_clipboard	Paste nodes
+action: graph.duplicate	graph	method	editor.graph_clipboard	Duplicate nodes
+action: graph.new_tab	graph	method	editor.graph_clipboard	New graph tab
+action: graph.switch_tab	graph	method	editor.graph_clipboard	Switch graph tab
+action: graph.close_tab	graph	method	editor.graph_clipboard	Close graph tab
+action: graph.auto_arrange	graph	method	editor.graph_clipboard	Auto-arrange nodes
+action: prefab_menu.create	shell.prefab_menu	command	prefab.create	Create prefab from selection…
+action: prefab_menu.open	shell.prefab_menu	command	prefab.open	Open prefab
+action: prefab_menu.apply_all	shell.prefab_menu	command	prefab.apply_all	Apply all overrides
+action: prefab_menu.revert_all	shell.prefab_menu	command	prefab.revert_all	Revert all overrides
+action: prefab_menu.break_link	shell.prefab_menu	command	prefab.break_link	Break prefab link
+action: prefab_menu.create_variant	shell.prefab_menu	command	prefab.create_variant	Create variant…
+action: session.reopen	session_recovery	method	editor.reopen_session	Reopen
+action: session.skip	session_recovery	method	editor.reopen_session	Skip
+action: view2d.zoom_out	mode2d	method	editor.view2d_zoom	Zoom out
+action: view2d.zoom_reset	mode2d	method	editor.view2d_zoom	Reset zoom
+action: view2d.zoom_in	mode2d	method	editor.view2d_zoom	Zoom in
+action: view2d.integer_zoom	mode2d	method	editor.view2d_zoom	Integer
+action: view2d.center_selection	mode2d	method	editor.view2d_frame	Center on selection
+action: view2d.fit_selection	mode2d	method	editor.view2d_frame	Fit selection
+action: go_to_position.go	go_to_position	method	editor.go_to_position	Go
+action: go_to_position.cancel	go_to_position	view_only		Cancel
+action: outliner.mesh_collision	outliner	method	editor.mesh_collision	Collision from mesh…
+action: mesh_collision.fit_box	mesh_collision	method	editor.mesh_collision	Box
+action: mesh_collision.fit_sphere	mesh_collision	method	editor.mesh_collision	Sphere
+action: mesh_collision.fit_capsule	mesh_collision	method	editor.mesh_collision	Capsule
+action: mesh_collision.fit_hull	mesh_collision	method	editor.mesh_collision	Convex hull
+action: mesh_collision.fit_convex_split	mesh_collision	method	editor.mesh_collision	Convex split
+action: mesh_collision.preview	mesh_collision	method	editor.mesh_collision	Preview
+action: mesh_collision.apply	mesh_collision	method	editor.mesh_collision	Apply
+action: mesh_collision.cancel	mesh_collision	method	editor.mesh_collision	Cancel
+action: viewport.nav_auto_rebuild	viewport.toolbar	method	editor.prefs_set	Rebuild navigation while editing
+action: scene_stats.open	shell.window	method	editor.scene_stats	Scene Statistics
+action: play.target_open	shell.play	method	editor.play	Open level
+action: play.target_default	shell.play	method	editor.play	Default level
+action: play.target_picked	shell.play	method	editor.play	Pick a level
+action: play.default_level_pick	shell.play	method	editor.project_settings_set	Level
+action: play.default_level_save	shell.play	method	editor.project_settings_set	Save as default
+action: play.default_level_cancel	shell.play	confirm	editor.play	Cancel
+action: content.duplicate	content_browser	method	editor.duplicate_assets	Duplicate
+action: content.drop_move	content_browser	method	editor.transfer_assets	Move here
+action: content.drop_copy	content_browser	method	editor.transfer_assets	Copy here
+action: content.clash_replace	content_browser	method	editor.transfer_assets	Replace
+action: content.clash_keep_both	content_browser	method	editor.transfer_assets	Keep both
+action: content.clash_skip	content_browser	method	editor.transfer_assets	Skip
+action: outliner.auto_name	outliner	method	editor.outliner_auto_name	Name from content
+action: outliner.rename_many	outliner	method	editor.outliner_rename_many	Rename selected…
+action: outliner.rename_many_apply	outliner.rename_many	method	editor.outliner_rename_many	Rename
+action: outliner.rename_many_cancel	outliner.rename_many	view_only		Cancel
+action: outliner.delete_refs_clear	outliner.delete_refs	method	editor.delete	Delete and clear references
+action: outliner.delete_refs_keep	outliner.delete_refs	method	editor.delete	Delete anyway
+action: outliner.delete_refs_cancel	outliner.delete_refs	view_only		Cancel
+action: remote.save_prefab	remote_world	method	editor.remote_save_prefab	Save branch as prefab
+action: remote.copy_path	remote_world	method	editor.remote_copy_path	Copy path
+action: game.pick	pie_process_view	method	editor.game_pick	Pick
+action: game.pick_choice	pie_process_view	method	editor.game_pick	Pick entity
+action: game.pick_cancel	pie_process_view	confirm	editor.game_pick	Cancel
+action: game.free_camera	pie_process_view	method	editor.game_free_camera	Free camera
+action: help.api_reference	shell.help	method	editor.api_reference	API reference
+action: inspector.api_reference	inspector	method	editor.api_reference	API reference
+action: api_reference.open_entry	api_reference	method	editor.api_reference	Open entry
+action: api_reference.back	api_reference	method	editor.api_reference	Back
+action: api_reference.copy	api_reference	method	editor.api_reference_copy	Copy example
+action: api_reference.find_previous	api_reference	method	editor.api_reference_find	Previous match
+action: api_reference.find_next	api_reference	method	editor.api_reference_find	Next match
+action: outliner.move_up	outliner	method	editor.outliner_move_siblings	Move up
+action: outliner.move_down	outliner	method	editor.outliner_move_siblings	Move down
+action: edit.select_invert	shell.edit	command	selection.invert	Invert selection
+action: edit.select_descendants	shell.edit	command	selection.descendants	Select descendants
+action: edit.select_keyboard_box	shell.edit	command	selection.keyboard_box	Box select with the keyboard
+action: profiler.memory_trace	profiler	method	editor.memory_allocations	Trace allocations
+action: profiler.memory_mark_a	profiler	method	editor.memory_allocations	Mark A
+action: profiler.memory_mark_b	profiler	method	editor.memory_allocations	Mark B
+action: profiler.memory_swap_marks	profiler	method	editor.memory_allocations	Swap marks
+action: profiler.memory_query_kind	profiler	method	editor.memory_allocations	Query mode
+action: profiler.memory_group_by	profiler	method	editor.memory_allocations	Group by
+action: profiler.memory_expand_frames	profiler	method	editor.memory_allocations	Expand frames
+action: profiler.memory_expand_all	profiler	method	editor.memory_allocations	Expand all
+action: profiler.memory_collapse_all	profiler	method	editor.memory_allocations	Collapse all
+action: terrain.spline_attach	terrain_panel	method	editor.terrain_spline	Attach as road
+action: terrain.spline_set	terrain_panel	method	editor.terrain_spline	Apply width
+action: terrain.spline_insert	terrain_panel	method	editor.terrain_spline	Insert point
+action: terrain.spline_remove	terrain_panel	method	editor.terrain_spline	Remove point
+action: terrain.spline_paint	terrain_panel	method	editor.terrain_spline	Apply paint
+action: terrain.spline_mesh	terrain_panel	method	editor.terrain_spline	Apply meshes
+action: terrain.spline_split	terrain_panel	method	editor.terrain_spline	Split at point
+action: terrain.spline_join	terrain_panel	method	editor.terrain_spline	Join selected
+action: terrain.spline_detach	terrain_panel	method	editor.terrain_spline	Detach road
+action: outliner.pin_row	outliner	method	editor.outliner_pin	Pin to top
+action: outliner.unpin_row	outliner	method	editor.outliner_pin	Unpin from top
+action: outliner.unpin_all	outliner	method	editor.outliner_pin	Unpin all rows
+action: terrain.mask_mode	terrain_panel	method	editor.terrain_mask	Paint mask
+action: terrain.mask_visible	terrain_panel	method	editor.terrain_mask	Show mask
+action: terrain.mask_invert	terrain_panel	method	editor.terrain_mask	Invert mask
+action: terrain.mask_clear	terrain_panel	method	editor.terrain_mask	Clear mask
+action: content.sort	content_browser	method	editor.content_columns	Sort
+action: content.sort_direction	content_browser	method	editor.content_columns	Sort direction
+action: content.columns	content_browser	method	editor.content_columns	Columns
+action: content.flat_view	content_browser	method	editor.content_columns	Flat view
+action: content.export_csv	content_browser	os_dialog	editor.content_export_csv	Export CSV…
+action: content.lock_folder	content_browser	method	editor.content_lock	Lock folder
+action: content.new_browser	content_browser	command	window.new_content	New Content Browser
+action: content.place_at_click	viewport.place_menu	method	editor.place_asset	Place here
+action: content.replace_selected	viewport.place_menu	method	editor.replace_with_asset	Replace selected
+action: content.make_material	viewport.texture_offer	method	editor.drop_asset	Make material
+action: content.make_material_cancel	viewport.texture_offer	view_only		Cancel
+action: content.extension_columns	content_browser	method	editor.content_extension_columns	Extension columns
+action: create.river	shell.create	method	editor.create_entity	River
+action: create.lake	shell.create	method	editor.create_entity	Lake
+action: create.ocean_edge	shell.create	method	editor.create_entity	Ocean edge
+action: water.spline_set_point	terrain_panel	method	editor.water_spline	Apply point
+action: water.spline_reverse	terrain_panel	method	editor.water_spline	Reverse flow
+action: water.spline_carve	terrain_panel	method	editor.water_spline	Apply carve
+action: window.generative_assets	generative_asset	command	window.generative_assets	Generative assets…
+action: generative.configure	generative_asset	method	editor.generative_asset	Configure
+action: generative.clear_provider	generative_asset	method	editor.generative_asset	Clear provider
+action: generative.start	generative_asset	method	editor.generative_asset	Generate texture
+action: generative.accept	generative_asset	method	editor.generative_asset	Accept as new asset
+action: generative.discard	generative_asset	method	editor.generative_asset	Discard request/result
+action: generative.open_tools	generative_asset	method	editor.tool_panel	Open Tools panel
+action: generative.copy_digest	generative_asset	method	editor.generative_asset	Copy digest
+action: generative.reveal	generative_asset	method	editor.generative_asset	Reveal in Content Browser
+action: level_storage.save_and_convert	world_settings	confirm	editor.level_storage_set	Save and convert
+action: level_storage.cancel_convert	world_settings	view_only		Cancel
+action: content.convert_level_dir	content_browser	method	editor.level_storage_set	Convert to one file per entity
+action: profiler.range_auto_fit	profiler	method	editor.profiler_select	Auto fit
+action: profiler.range_follow	profiler	method	editor.profiler_select	Follow selection
+action: profiler.range_clear	profiler	method	editor.profiler_select	Clear range
+action: profiler.range_clear_isolation	profiler	method	editor.profiler_select	Clear isolation
+action: profiler.depth_compact	profiler	method	editor.profiler_select	Depth 2
+action: profiler.depth_normal	profiler	method	editor.profiler_select	Depth 8
+action: profiler.depth_full	profiler	method	editor.profiler_select	All depths
+action: profiler.color_name	profiler	method	editor.profiler_select	Color by name
+action: profiler.color_duration	profiler	method	editor.profiler_select	Color by duration
+action: profiler.mode_instance	profiler	method	editor.profiler_range_table	Per instance
+action: profiler.mode_frame	profiler	method	editor.profiler_range_table	Per frame
+action: profiler.include_empty	profiler	method	editor.profiler_range_table	Include empty frames
+action: profiler.clip_range	profiler	method	editor.profiler_range_table	Clip to range
+action: profiler.group_flat	profiler	method	editor.profiler_range_table	Group flat
+action: profiler.group_thread	profiler	method	editor.profiler_range_table	Group by thread
+action: profiler.group_category	profiler	method	editor.profiler_range_table	Group by category
+action: profiler.group_decade	profiler	method	editor.profiler_range_table	Group by count
+action: profiler.copy_tsv	profiler	method	editor.profiler_range_table	Copy table
+action: profiler.copy_row	profiler	method	editor.profiler_range_table	Copy row
+action: profiler.search	profiler	method	editor.profiler_find	Find spans
+action: profiler.search_next	profiler	method	editor.profiler_find	Next match
+action: profiler.search_prev	profiler	method	editor.profiler_find	Previous match
+action: profiler.search_exact	profiler	method	editor.profiler_find	Exact name
+action: profiler.search_case	profiler	method	editor.profiler_find	Match case
+action: profiler.search_in_range	profiler	method	editor.profiler_find	Inside range
+action: profiler.search_wrap	profiler	method	editor.profiler_find	Wrap search
+action: profiler.jump_longest	profiler	method	editor.profiler_select	Jump to longest
+action: profiler.jump_shortest	profiler	method	editor.profiler_select	Jump to shortest
+action: profiler.isolate	profiler	method	editor.profiler_select	Isolate span
+action: profiler.plot_span	profiler	method	editor.profiler_select	Plot on strip
+action: profiler.sort_name	profiler	method	editor.profiler_range_table	Sort by name
+action: profiler.sort_count	profiler	method	editor.profiler_range_table	Sort by count
+action: profiler.sort_inclusive	profiler	method	editor.profiler_range_table	Sort by inclusive
+action: profiler.sort_exclusive	profiler	method	editor.profiler_range_table	Sort by exclusive
+action: profiler.sort_min	profiler	method	editor.profiler_range_table	Sort by minimum
+action: profiler.sort_max	profiler	method	editor.profiler_range_table	Sort by maximum
+action: profiler.sort_mean	profiler	method	editor.profiler_range_table	Sort by mean
+action: profiler.sort_median	profiler	method	editor.profiler_range_table	Sort by median
+action: profiler.callers	profiler	method	editor.profiler_call_trees	Callers
+action: profiler.callees	profiler	method	editor.profiler_call_trees	Callees
+action: profiler.capture_snapshot	profiler	method	editor.profiler_capture_menu	Snapshot
+action: profiler.capture_bookmark	profiler	method	editor.profiler_capture_menu	Bookmark
+action: profiler.capture_screenshot	profiler	method	editor.profiler_capture_menu	Screenshot
+action: profiler.capture_list	profiler	method	editor.profiler_capture_menu	Recent captures
+action: profiler.capture_rename	profiler	method	editor.profiler_capture_menu	Rename capture
+action: profiler.capture_delete	profiler	method	editor.profiler_capture_menu	Delete capture
+action: profiler.capture_open	profiler	method	editor.profiler_capture_menu	Open capture
+action: profiler.capture_reveal	profiler	method	editor.profiler_capture_menu	Reveal capture
+action: profiler.export_csv	profiler	method	editor.profiler_export	Export CSV
+action: profiler.export_spans	profiler	method	editor.profiler_export	Export span CSV
+action: profiler.export_confirm	profiler	method	editor.profiler_export	Export anyway
+action: log.clear	log	method	editor.log_counts	Clear
+action: shared.add_scalar	shared_material_values	method	editor.shared_values_edit	Add scalar
+action: shared.add_vec2	shared_material_values	method	editor.shared_values_edit	Add vec2
+action: shared.add_vec3	shared_material_values	method	editor.shared_values_edit	Add vec3
+action: shared.add_color	shared_material_values	method	editor.shared_values_edit	Add color
+action: shared.add_vec4	shared_material_values	method	editor.shared_values_edit	Add vec4
+action: shared.save	shared_material_values	method	editor.shared_values_save	Save
+action: shared.refresh_refs	shared_material_values	method	editor.shared_value_refs	Refresh uses
+action: shared.delete_entry	shared_material_values	method	editor.shared_values_edit	Delete entry
+action: shared.confirm_delete	shared_material_values	confirm	editor.shared_values_edit	Convert to constants
+action: shared.delete_cancel	shared_material_values	view_only		Cancel
+action: shared.scope_project	shared_material_values	method	editor.shared_values_edit	Project
+action: shared.scope_level	shared_material_values	method	editor.shared_values_edit	Level
+action: shared.move_up	shared_material_values	method	editor.shared_values_edit	Move up
+action: shared.move_down	shared_material_values	method	editor.shared_values_edit	Move down
+action: shared.select_entry	shared_material_values	view_only		Select entry
+action: matgraph.add_shared	material_graph	method	editor.matgraph_edit	Shared value
+action: matgraph.open_shared	material_graph	method	editor.shared_values_open	Open set
+action: blockout.grid_ground	blockout	method	editor.grid_block	Ground plane
+action: blockout.grid_front	blockout	method	editor.grid_block	Front plane
+action: blockout.grid_side	blockout	method	editor.grid_block	Side plane
+action: blockout.grid_plane_back	blockout	method	editor.grid_block	Plane back
+action: blockout.grid_plane_forward	blockout	method	editor.grid_block	Plane forward
+action: blockout.grid_finer	blockout	method	editor.grid_block	Finer cells
+action: blockout.grid_coarser	blockout	method	editor.grid_block	Coarser cells
+action: blockout.grid_cell_left	blockout	method	editor.grid_block	Cell left
+action: blockout.grid_cell_right	blockout	method	editor.grid_block	Cell right
+action: blockout.grid_cell_back	blockout	method	editor.grid_block	Cell back
+action: blockout.grid_cell_forward	blockout	method	editor.grid_block	Cell forward
+action: blockout.grid_cell_down	blockout	method	editor.grid_block	Cell down
+action: blockout.grid_cell_up	blockout	method	editor.grid_block	Cell up
+action: blockout.grid_face_pos_i	blockout	method	editor.grid_block	Face plus I
+action: blockout.grid_face_neg_i	blockout	method	editor.grid_block	Face minus I
+action: blockout.grid_face_pos_j	blockout	method	editor.grid_block	Face plus J
+action: blockout.grid_face_neg_j	blockout	method	editor.grid_block	Face minus J
+action: blockout.grid_face_pos_k	blockout	method	editor.grid_block	Face plus K
+action: blockout.grid_face_neg_k	blockout	method	editor.grid_block	Face minus K
+action: blockout.grid_fewer	blockout	method	editor.grid_block	Fewer blocks
+action: blockout.grid_more	blockout	method	editor.grid_block	More blocks
+action: blockout.grid_push	blockout	method	editor.grid_block	Push blocks
+action: blockout.grid_pull	blockout	method	editor.grid_block	Pull blocks
+action: seq.shot_thumbs_toggle	seq_timeline	method	editor.seq_shot_thumbs	Shot thumbnails
+action: seq.shot_thumbs_size_small	seq_timeline	method	editor.seq_shot_thumbs	Small
+action: seq.shot_thumbs_size_medium	seq_timeline	method	editor.seq_shot_thumbs	Medium
+action: seq.shot_thumbs_size_large	seq_timeline	method	editor.seq_shot_thumbs	Large
+action: seq.shot_thumbs_refresh_all	seq_timeline	method	editor.seq_shot_thumbs	Refresh thumbnails
+action: seq.shot_thumbs_refresh_one	seq_timeline	method	editor.seq_shot_thumbs	Refresh thumbnail
+action: seq.shot_thumbs_refresh_playhead	seq_timeline	method	editor.seq_shot_thumbs	Refresh at playhead
+action: seq.shot_thumbs_pin_frame	seq_timeline	method	editor.seq_shot_thumbs	Pin playhead frame
+action: seq.shot_thumbs_reset_frame	seq_timeline	method	editor.seq_shot_thumbs	Reset thumbnail frame
+action: seq.path_add_track	seq_timeline	method	editor.seq_track_edit	Add path track
+action: seq.path_speed_add	seq_timeline	method	editor.seq_track_edit	Add knot
+action: seq.path_speed_remove	seq_timeline	method	editor.seq_track_edit	Remove knot
+action: seq.path_speed_clear	seq_timeline	method	editor.seq_track_edit	Clear speed
+action: seq.path_verb_set	seq_timeline	method	editor.seq_track_edit	Set verb
+action: seq.path_verb_remove	seq_timeline	method	editor.seq_track_edit	Remove verb
+action: seq.path_verb_reset	seq_timeline	method	editor.seq_track_edit	Reset verbs
+action: seq.path_cue_add	seq_timeline	method	editor.seq_track_edit	Add cue
+action: seq.path_cue_remove	seq_timeline	method	editor.seq_track_edit	Remove cue
+action: seq.path_save_constraint	seq_timeline	method	editor.seq_track_edit	Save constraints
+action: seq.path_load_constraint	seq_timeline	method	editor.seq_track_edit	Load constraints
+action: seq.path_preview	seq_timeline	method	editor.seq_track_edit	Preview synth
+action: seq.path_synthesize	seq_timeline	method	editor.seq_track_edit	Synthesize clip
+action: viewport.axis_widget	viewport.pane	method	editor.pane_view	Axis orientation widget
+action: sessions.discovery	sessions	method	editor.discovery	LAN discovery
+action: sessions.add	sessions	method	editor.session_add	Add
+action: sessions.open_tracy	sessions	method	editor.tracy_open	Open in Tracy
+action: sessions.claim	sessions	method	editor.device_claim	Claim
+action: sessions.release	sessions	method	editor.device_claim	Release
+action: sessions.select	sessions	method	editor.session_select	Select instance
+action: sessions.pin_profiler	sessions	method	editor.session_select	Pin profiler
+action: sessions.pin_log	sessions	method	editor.session_select	Pin log
+action: sessions.pin_console	sessions	method	editor.session_select	Pin console
+action: sessions.pin_tests	sessions	method	editor.session_select	Pin tests
+action: sessions.pick_profiler	sessions	method	editor.session_select	Session source
+action: sessions.profiling_off	launch_profiles	view_only		Off
+action: sessions.profiling_editor	launch_profiles	view_only		Editor profiler
+action: sessions.profiling_tracy	launch_profiles	view_only		Tracy
+action: material.convert_to_graph	material_editor	method	editor.material_convert_to_graph	Convert to graph
+action: material.analyze	material_editor	method	editor.material_analyze	Analyze materials…
+action: material_analyzer.run	material_analyzer	method	editor.material_analyze	Analyze
+action: material_analyzer.open_member	material_analyzer	method	editor.open_asset	Open material
+action: inspector.history_back	inspector	method	editor.selection_history	Back
+action: inspector.history_forward	inspector	method	editor.selection_history	Forward
+action: inspector.history_list	inspector	method	editor.selection_history	History
+action: inspector.history_entry	inspector	method	editor.selection_history	History entry
+action: inspector.asset_open	inspector	method	editor.open_asset	Open
+action: inspector.asset_show	inspector	method	editor.content_select	Show in Content Browser
+action: universal_search.apply	universal_search	method	editor.search_view	Apply while browsing
+action: universal_search.grid	universal_search	method	editor.search_view	Grid
+action: universal_search.recent	universal_search	method	editor.search	Recent pick
+action: universal_search.grid_cell	universal_search	method	editor.search	Asset
+action: frame_debugger.replay_draw	frame_debugger	method	editor.frame_capture	Replay this draw
+action: physics_recorder.record	physics_recorder	method	physics.record_start	Record
+action: physics_recorder.stop	physics_recorder	method	physics.record_stop	Stop
+action: physics_recorder.step_back	physics_recorder	view_only		Step back
+action: physics_recorder.step_forward	physics_recorder	view_only		Step forward
+action: physics_recorder.live	physics_recorder	view_only		Live
+action: physics_recorder.scrub	physics_recorder	view_only		Scrub
+action: physics_recorder.playback	physics_recorder	view_only		Playback
+action: physics_recorder.open	physics_recorder	method	physics.capture_open	Open
+action: physics_recorder.save	physics_recorder	method	physics.capture_save	Save
+action: physics_recorder.select_body	physics_recorder	view_only		Select body
+action: physics_recorder.draw_bodies	physics_recorder	view_only		Bodies
+action: physics_recorder.draw_contacts	physics_recorder	view_only		Contacts
+action: physics_recorder.draw_joints	physics_recorder	view_only		Joints
+action: physics_recorder.draw_queries	physics_recorder	view_only		Queries
+action: physics_recorder.draw_user	physics_recorder	view_only		User draws
+action: physics_recorder.compare	physics_recorder	view_only		Compare
+action: agent.continue_budget	agent	method	editor.agent_sessions	Continue
+action: generative.quote	generative_asset	method	editor.generative_asset	Quote
+action: agent.create_brief	agent	method	review.propose	Create brief
+action: agent.open_brief	agent	method	editor.brief_open	Open brief
+action: agent.task_session	agent	method	editor.agent_sessions	New session for a task…
+action: agent.staged_preview	agent	method	editor.agent_sessions	Preview checked calls
+action: playtest.works	playtest	method	editor.playtest	Works
+action: playtest.broken	playtest	method	editor.playtest	Broken
+action: playtest.attach	playtest	method	editor.playtest	Attach screenshot
+action: playtest.close	playtest	method	editor.playtest	Close
+action: playtest.choice_checklist	playtest	method	editor.playtest	Give me a checklist
+action: playtest.choice_self	playtest	method	editor.playtest	Test it yourself
+action: playtest.choice_skip	playtest	method	editor.playtest	Skip
+action: play.check_play_anyway	shell.play.check_dialog	method	editor.play	Play anyway
+action: play.check_cancel	shell.play.check_dialog	confirm	editor.play	Cancel
+action: agent.undo_turn	agent	confirm	editor.agent_sessions	Undo turn
+action: agent.undo_turn_force	agent	confirm	editor.agent_sessions	Undo them as well
+action: agent.retry_turn	agent	confirm	editor.agent_sessions	Retry turn
+action: history.mark	undo_history	method	editor.history_mark	Create marker
+action: history.marker_rename	undo_history	confirm	editor.history_markers	Rename marker
+action: history.marker_delete	undo_history	confirm	editor.history_markers	Delete marker
+action: history.marker_restore	undo_history	confirm	editor.history_markers	Restore marker
+action: launch.external	launch_bar	method	editor.launch	External program
+action: live_tuning.open	window	method	editor.tune_list	Live Tuning
+action: live_tuning.refresh	live_tuning	method	editor.tune_list	Refresh
+action: live_tuning.diff	live_tuning	method	editor.tune_diff	Diff
+action: live_tuning.save	live_tuning	method	editor.tune_save	Save to data
+action: live_tuning.export	live_tuning	method	editor.tune_export	Export patch
+action: live_tuning.revert	live_tuning	method	editor.tune_reset	Revert to shipped
+action: live_tuning.preset	live_tuning	method	editor.tune_preset_save	Save as preset
+action: live_tuning.journal	live_tuning	method	editor.tune_journal	Journal
+action: live_tuning.attach	live_tuning	method	editor.tune_attach	Attach
+action: live_tuning.keep	live_tuning	method	editor.tune_pin_keep	Keep
+action: live_tuning.discard	live_tuning	method	editor.stop	Discard
+action: live_tuning.pin_field	inspector	method	editor.tune_pin	Pin to Live Tuning
+action: view.show_agent_changes	view.show	method	editor.agent_changes_highlight	Agent changes
+action: view.follow	view.show	method	editor.collab_follow	Follow
+action: view.stop_following	view.show	method	editor.collab_follow	Stop following
+action: asset_viewer.attach_add	asset_viewer	method	editor.mesh_attach_points	Add attach point
+action: asset_viewer.attach_rename	asset_viewer	method	editor.mesh_attach_points	Rename
+action: asset_viewer.attach_remove	asset_viewer	method	editor.mesh_attach_points	Remove
+action: inspector.add_rule	inspector	method	editor.logic_attach	+ Rule
+action: project.seat	project_settings	method	project.seat_set	Agent seat
+action: agent.seat_stop	shell.status	method	project.seat_set	Stop
+action: agent.seat_disconnect	notifications	method	editor.seat_client	Disconnect
+action: agent.seat_allow	notifications	method	editor.seat_client	Allow for this session
+action: agent_changes.session_accept	agent_changes	confirm	editor.agent_sessions	Accept
+action: agent_changes.session_reject	agent_changes	confirm	editor.agent_sessions	Reject
+action: agent_changes.save_level	agent_changes	method	editor.save	Save level
+action: grow.mode	viewport.toolbar	view_only		Grow select
+action: grow.move	grow_select	method	editor.grow_transform	Move group
+action: grow.copy	grow_select	method	editor.grow_transform	Copy group
+action: grow.clear	grow_select	method	editor.select_grow	Clear group
+menu: File ▸ New level…	editor.command
+menu: File ▸ Open level…	editor.open_level
+menu: File ▸ New level variant…	editor.new_level_variant
+menu: File ▸ New script…	editor.script_wizard
+menu: File ▸ Open kit…	editor.open_kit
+menu: File ▸ Save level	editor.save_level
+menu: File ▸ Save level as…	editor.save_level
+menu: File ▸ Save all	editor.save_all
+menu: File ▸ Recent	editor.menu_invoke
+menu: File ▸ Export selection to glTF…	asset.export_glb
+menu: File ▸ Package for platform…	editor.package_start
+menu: File ▸ Screenshot…	editor.command
+menu: File ▸ Create entity	editor.spawn
+menu: File ▸ Version history…	editor.versions
+menu: File ▸ Duplicate project…	editor.duplicate_project
+menu: File ▸ Exit	editor.menu_invoke
+menu: Create ▸ Shape/Cuboid	editor.command
+menu: Create ▸ Shape/Sphere	editor.command
+menu: Create ▸ Shape/Capsule	editor.command
+menu: Create ▸ Shape/Cylinder	editor.command
+menu: Create ▸ Shape/Cone	editor.command
+menu: Create ▸ Shape/Conical frustum	editor.command
+menu: Create ▸ Shape/Plane	editor.command
+menu: Create ▸ Shape/Torus	editor.command
+menu: Create ▸ Shape/Tetrahedron	editor.command
+menu: Create ▸ Shape/Ramp	editor.command
+menu: Create ▸ Shape/Prism	editor.command
+menu: Create ▸ Player start	editor.create_entity
+menu: Create ▸ Trigger volume	editor.create_entity
+menu: Create ▸ Point light	editor.create_entity
+menu: Create ▸ Spot light	editor.create_entity
+menu: Create ▸ Directional light	editor.create_entity
+menu: Create ▸ Camera	editor.create_entity
+menu: Create ▸ Reflection capture	editor.create_entity
+menu: Create ▸ Audio emitter	editor.create_entity
+menu: Create ▸ Rect light	editor.create_entity
+menu: Create ▸ Tube light	editor.create_entity
+menu: Create ▸ Decal	editor.create_entity
+menu: Create ▸ Post-process volume	editor.create_entity
+menu: Create ▸ Spline	editor.create_entity
+menu: Create ▸ Nav link	editor.create_entity
+menu: Create ▸ Smart object	editor.create_entity
+menu: Create ▸ Water plane	editor.create_entity
+menu: Create ▸ Fog volume	editor.create_entity
+menu: Create ▸ River	editor.create_entity
+menu: Create ▸ Lake	editor.create_entity
+menu: Create ▸ Ocean edge	editor.create_entity
+menu: Create ▸ Blockout/Box	editor.blockout_add
+menu: Create ▸ Blockout/Cylinder	editor.blockout_add
+menu: Create ▸ Blockout/Wedge	editor.blockout_add
+menu: Create ▸ Blockout/Stairs	editor.blockout_add
+menu: Create ▸ Blockout/Sphere	editor.blockout_add
+menu: Create ▸ Blockout/Bake to mesh	editor.blockout_bake
+menu: Create ▸ Blockout/Ground plane	editor.grid_block
+menu: Create ▸ Blockout/Front plane	editor.grid_block
+menu: Create ▸ Blockout/Side plane	editor.grid_block
+menu: Create ▸ Blockout/Plane back	editor.grid_block
+menu: Create ▸ Blockout/Plane forward	editor.grid_block
+menu: Create ▸ Blockout/Finer cells	editor.grid_block
+menu: Create ▸ Blockout/Coarser cells	editor.grid_block
+menu: Create ▸ Blockout/Cell left	editor.grid_block
+menu: Create ▸ Blockout/Cell right	editor.grid_block
+menu: Create ▸ Blockout/Cell back	editor.grid_block
+menu: Create ▸ Blockout/Cell forward	editor.grid_block
+menu: Create ▸ Blockout/Cell down	editor.grid_block
+menu: Create ▸ Blockout/Cell up	editor.grid_block
+menu: Create ▸ Blockout/Face plus I	editor.grid_block
+menu: Create ▸ Blockout/Face minus I	editor.grid_block
+menu: Create ▸ Blockout/Face plus J	editor.grid_block
+menu: Create ▸ Blockout/Face minus J	editor.grid_block
+menu: Create ▸ Blockout/Face plus K	editor.grid_block
+menu: Create ▸ Blockout/Face minus K	editor.grid_block
+menu: Create ▸ Blockout/Fewer blocks	editor.grid_block
+menu: Create ▸ Blockout/More blocks	editor.grid_block
+menu: Create ▸ Blockout/Push blocks	editor.grid_block
+menu: Create ▸ Blockout/Pull blocks	editor.grid_block
+menu: Edit ▸ Undo	editor.command
+menu: Edit ▸ Redo	editor.command
+menu: Edit ▸ Cut	editor.menu_invoke
+menu: Edit ▸ Copy	editor.menu_invoke
+menu: Edit ▸ Paste	editor.menu_invoke
+menu: Edit ▸ Paste as child	editor.menu_invoke
+menu: Edit ▸ Paste at original position	editor.menu_invoke
+menu: Edit ▸ Paste as sibling	editor.menu_invoke
+menu: Edit ▸ Paste replacing selection	editor.menu_invoke
+menu: Edit ▸ Copy attributes	editor.menu_invoke
+menu: Edit ▸ Paste attributes…	editor.menu_invoke
+menu: Edit ▸ Duplicate (Ctrl+D)	editor.menu_invoke
+menu: Edit ▸ Delete	editor.menu_invoke
+menu: Edit ▸ Select all	editor.menu_invoke
+menu: Edit ▸ Select/All of the same kind	editor.command
+menu: Edit ▸ Select/All with the same components	editor.command
+menu: Edit ▸ Select/All using the same asset	editor.command
+menu: Edit ▸ Select/All in the same layer	editor.command
+menu: Edit ▸ Select/Invert selection	editor.command
+menu: Edit ▸ Select/Select descendants	editor.command
+menu: Edit ▸ Select/Box select with the keyboard	editor.command
+menu: Edit ▸ Preferences…	editor.command
+menu: Edit ▸ Project settings…	editor.command
+menu: Edit ▸ World settings…	editor.command
+menu: Edit ▸ Prefab overrides…	editor.command
+menu: Edit ▸ Edit prefab in place	editor.command
+menu: Object ▸ Enable Virtual Geometry	editor.enable_virtual_geometry
+menu: View ▸ Grid	editor.command
+menu: View ▸ Selection labels	editor.command
+menu: View ▸ Realtime viewport	editor.command
+menu: View ▸ Frame Debugger	editor.command
+menu: View ▸ Profiler	editor.command
+menu: View ▸ Diagnostics	editor.command
+menu: View ▸ Rendering Debug	editor.command
+menu: View ▸ Asset Jobs	editor.command
+menu: View ▸ Revision Control	editor.command
+menu: View ▸ Frame selection (F)	editor.command
+menu: View ▸ Reset zoom	editor.command
+menu: View ▸ Move camera to selection	editor.command
+menu: View ▸ Move selection to camera	editor.command
+menu: View ▸ Save layout to project	editor.command
+menu: View ▸ Save layout as my default	editor.command
+menu: View ▸ Reset layout	editor.command
+menu: View ▸ 2D layout	editor.set_viewport
+menu: View ▸ 3D layout	editor.set_viewport
+menu: View ▸ Workspace/Level	editor.workspace_set
+menu: View ▸ Workspace/Animation	editor.workspace_set
+menu: View ▸ Workspace/Materials	editor.workspace_set
+menu: View ▸ Workspace/UI	editor.workspace_set
+menu: View ▸ Workspace/World	editor.workspace_set
+menu: View ▸ Workspace/Cinematics	editor.workspace_set
+menu: View ▸ Workspace/Debug	editor.workspace_set
+menu: View ▸ Workspace/Terrain	editor.workspace_set
+menu: View ▸ Workspace/2D tiles	editor.workspace_set
+menu: View ▸ Layouts/Save	editor.layout_save_named
+menu: View ▸ Layouts/Import…	editor.layout_import
+menu: View ▸ Layouts/Export…	editor.layout_export
+menu: View ▸ Maximize panel (Ctrl+Space)	editor.command
+menu: View ▸ Full-screen viewport (F11)	editor.command
+menu: View ▸ Panels/Viewport	editor.layout_apply
+menu: View ▸ Panels/Outliner	editor.layout_apply
+menu: View ▸ Panels/Inspector	editor.layout_apply
+menu: View ▸ Panels/Content	editor.layout_apply
+menu: View ▸ Panels/Output Log	editor.layout_apply
+menu: View ▸ Panels/Material	editor.layout_apply
+menu: View ▸ Panels/Project Settings	editor.layout_apply
+menu: View ▸ Panels/Asset Viewer	editor.layout_apply
+menu: View ▸ Panels/Anim Graph	editor.layout_apply
+menu: View ▸ Panels/Clip	editor.layout_apply
+menu: View ▸ Panels/Skeleton	editor.layout_apply
+menu: View ▸ Panels/Kit	editor.layout_apply
+menu: View ▸ Panels/Bake	editor.layout_apply
+menu: View ▸ Panels/Bake runner	editor.layout_apply
+menu: View ▸ Panels/Lightmaps	editor.layout_apply
+menu: View ▸ Panels/Theme	editor.layout_apply
+menu: View ▸ Panels/Shots	editor.layout_apply
+menu: View ▸ Panels/Net	editor.layout_apply
+menu: View ▸ Panels/Tools	editor.layout_apply
+menu: View ▸ Panels/2D	editor.layout_apply
+menu: View ▸ Panels/DCC Feed	editor.layout_apply
+menu: View ▸ Panels/Procedural Graph	editor.layout_apply
+menu: View ▸ Panels/Content Chunks	editor.layout_apply
+menu: View ▸ Panels/Extensions	editor.layout_apply
+menu: View ▸ Panels/Sequence Curves	editor.layout_apply
+menu: View ▸ Panels/UI Designer	editor.layout_apply
+menu: View ▸ Panels/UI Animation	editor.layout_apply
+menu: View ▸ Panels/Fracture	editor.layout_apply
+menu: View ▸ Panels/Tables	editor.layout_apply
+menu: View ▸ Panels/Abilities	editor.layout_apply
+menu: View ▸ Panels/Montage	editor.layout_apply
+menu: View ▸ Panels/Ragdoll	editor.layout_apply
+menu: View ▸ Panels/Problems	editor.layout_apply
+menu: View ▸ Panels/Reference Graph	editor.layout_apply
+menu: View ▸ Panels/Size Map	editor.layout_apply
+menu: View ▸ Panels/Layers	editor.layout_apply
+menu: View ▸ Panels/Tests	editor.layout_apply
+menu: View ▸ Panels/State Trees	editor.layout_apply
+menu: View ▸ Panels/Smart Objects	editor.layout_apply
+menu: View ▸ Panels/Cameras	editor.layout_apply
+menu: View ▸ Panels/Material Graph	editor.layout_apply
+menu: View ▸ Panels/Audio Mixer	editor.layout_apply
+menu: View ▸ Panels/Cue Editor	editor.layout_apply
+menu: View ▸ Panels/Agent Changes	editor.layout_apply
+menu: View ▸ Panels/Preferences	editor.layout_apply
+menu: View ▸ Panels/Terrain	editor.layout_apply
+menu: View ▸ Panels/Behavior Tree	editor.layout_apply
+menu: View ▸ Panels/Motion Matching	editor.layout_apply
+menu: View ▸ Panels/UI Inspector	editor.layout_apply
+menu: View ▸ Panels/World Settings	editor.layout_apply
+menu: View ▸ Panels/VFX Editor	editor.layout_apply
+menu: View ▸ Panels/State Tree Editor	editor.layout_apply
+menu: View ▸ Panels/Video	editor.layout_apply
+menu: View ▸ Panels/Conversation	editor.layout_apply
+menu: View ▸ Panels/Localization	editor.layout_apply
+menu: View ▸ Panels/Cloth	editor.layout_apply
+menu: View ▸ Panels/Look-dev	editor.layout_apply
+menu: View ▸ Panels/Data Asset	editor.layout_apply
+menu: View ▸ Panels/Vehicle Tuning	editor.layout_apply
+menu: View ▸ Panels/Logic Graph	editor.layout_apply
+menu: View ▸ Panels/Smart Object Definition	editor.layout_apply
+menu: View ▸ Panels/Biome	editor.layout_apply
+menu: View ▸ Panels/Bulk Edit	editor.layout_apply
+menu: View ▸ Panels/Project Health	editor.layout_apply
+menu: View ▸ Panels/Retarget	editor.layout_apply
+menu: View ▸ Panels/World Map	editor.layout_apply
+menu: View ▸ Panels/Undo History	editor.layout_apply
+menu: View ▸ Panels/Selected Object Debug	editor.layout_apply
+menu: View ▸ Panels/Visual Log	editor.layout_apply
+menu: View ▸ Panels/Notes	editor.layout_apply
+menu: View ▸ Panels/Activity	editor.layout_apply
+menu: View ▸ Panels/Agent	editor.layout_apply
+menu: View ▸ Panels/Match Rules	editor.layout_apply
+menu: View ▸ Panels/Utility AI	editor.layout_apply
+menu: View ▸ Panels/GOAP	editor.layout_apply
+menu: View ▸ Panels/Rig Graph	editor.layout_apply
+menu: View ▸ Panels/DSP Graph	editor.layout_apply
+menu: View ▸ Panels/Console Variables	editor.layout_apply
+menu: View ▸ Panels/API Reference	editor.layout_apply
+menu: View ▸ Panels/Sprite Clip	editor.layout_apply
+menu: View ▸ Panels/Shared Material Values	editor.layout_apply
+menu: View ▸ Panels/UV Editor	editor.layout_apply
+menu: View ▸ Panels/Sessions	editor.layout_apply
+menu: View ▸ Panels/Render Queue	editor.layout_apply
+menu: View ▸ Panels/Tag Manager	editor.layout_apply
+menu: View ▸ Panels/Physics Recorder	editor.layout_apply
+menu: View ▸ Panels/Live Tuning	editor.layout_apply
+menu: View ▸ Panels/Mesh maps	editor.layout_apply
+menu: View ▸ Feature profile/Full	editor.feature_profile_set
+menu: View ▸ Feature profile/UI only	editor.feature_profile_set
+menu: View ▸ Bulk Edit	editor.bulk_edit_open
+menu: View ▸ Color Vision/Off	editor.color_vision
+menu: View ▸ Color Vision/Simulate protanopia	editor.color_vision
+menu: View ▸ Color Vision/Simulate deuteranopia	editor.color_vision
+menu: View ▸ Color Vision/Simulate tritanopia	editor.color_vision
+menu: View ▸ Color Vision/Compensate for protanopia	editor.color_vision
+menu: View ▸ Color Vision/Compensate for deuteranopia	editor.color_vision
+menu: View ▸ Color Vision/Compensate for tritanopia	editor.color_vision
+menu: Tools ▸ Rebuild asset database	editor.rebuild_asset_db
+menu: Tools ▸ Clear caches…	editor.clear_caches
+menu: Tools ▸ Open code editor	editor.open_code_editor
+menu: Tools ▸ Write IDE debug files	editor.ide_files
+menu: Tools ▸ Bake reflection captures	editor.bake_captures
+menu: Tools ▸ Project Health	editor.command
+menu: Tools ▸ Navigation bake	editor.command
+menu: Tools ▸ Generative assets…	editor.command
+menu: Tools ▸ Rendering/Convert Scene to Virtual Geometry	editor.enable_virtual_geometry
+menu: Prefab ▸ Create prefab from selection…	editor.command
+menu: Prefab ▸ Open prefab	editor.command
+menu: Prefab ▸ Apply all overrides	editor.command
+menu: Prefab ▸ Revert all overrides	editor.command
+menu: Prefab ▸ Break prefab link	editor.command
+menu: Prefab ▸ Create variant…	editor.command
+menu: Sequence ▸ Render movie…	editor.render_movie
+menu: Sequence ▸ Render Queue	editor.render_queue_state
+menu: Play ▸ ▶ Play	editor.play_mode
+menu: Play ▸ ▶ Simulate	editor.play
+menu: Play ▸ ⏸ Pause	editor.pause
+menu: Play ▸ ▶ Resume	editor.resume
+menu: Play ▸ ⏹ Stop	editor.stop
+menu: Play ▸ ⏭ Step	editor.step
+menu: Play ▸ ⚙ Compile	agent.hot_reload
+menu: Play ▸ Players/1 player	editor.play
+menu: Play ▸ Players/2 players	editor.play
+menu: Play ▸ Players/3 players	editor.play
+menu: Play ▸ Players/4 players	editor.play
+menu: Help ▸ Documentation	editor.help_open
+menu: Help ▸ Agent guide	editor.help_open
+menu: Help ▸ Glossary	editor.help_open
+menu: Help ▸ API reference	editor.api_reference
+menu: Help ▸ Samples…	editor.samples
+menu: Help ▸ Copy system information	editor.system_info
+menu: Help ▸ Report a bug…	editor.bug_report
+menu: Help ▸ Guided walk-through…	editor.first_hour
+menu: Help ▸ About Regia Engine	editor.about
+menu: Window ▸ Undo History	editor.command
+menu: Window ▸ Agent	editor.command
+menu: Window ▸ Notes	editor.command
+menu: Window ▸ Activity	editor.command
+menu: Window ▸ New Outliner	editor.panel_new_instance
+menu: Window ▸ New Content Browser	editor.panel_new_instance
+menu: Window ▸ New Inspector	editor.panel_new_instance
+menu: Window ▸ Size Report	editor.package_size_report
+menu: Window ▸ Scene Statistics	editor.scene_stats
+menu: Window ▸ Platforms	editor.platform_check
+menu: Window ▸ Launch Profiles	editor.launch_profiles
+menu: Window ▸ Live Tuning	editor.tune_list
+menu: Window ▸ Utility Panels/Rename selection with prefix	editor.utility_panels
+command: search.everything	Ctrl+T	Search everything…
+command: edit.undo	Ctrl+Z	Undo
+command: edit.redo	Ctrl+Shift+Z	Redo
+command: view.frame_selection	F	Frame selection
+command: view.toggle_grid		Toggle grid
+command: view.toggle_labels		Toggle selection labels
+command: view.toggle_realtime		Toggle realtime viewport
+command: view.toggle_audio_gizmos		Toggle audio gizmos
+command: gizmo.translate	W	Translate
+command: gizmo.rotate	E	Rotate
+command: gizmo.scale	R	Scale
+command: window.preferences		Preferences
+command: window.project_settings		Project settings
+command: layout.save		Save layout to project
+command: layout.save_default		Save layout as my default
+command: layout.reset		Reset layout
+command: window.world_settings		World settings
+command: window.open_viewport		Open the Viewport tab
+command: window.open_outliner		Open the Outliner tab
+command: window.open_inspector		Open the Inspector tab
+command: window.open_content		Open the Content tab
+command: window.open_output_log		Open the Output Log tab
+command: window.open_material		Open the Material tab
+command: window.open_project_settings		Open the Project Settings tab
+command: window.open_asset_viewer		Open the Asset Viewer tab
+command: window.open_anim_graph		Open the Anim Graph tab
+command: window.open_anim_clip		Open the Clip tab
+command: window.open_anim_skeleton		Open the Skeleton tab
+command: window.open_kit		Open the Kit tab
+command: window.open_bake		Open the Bake tab
+command: window.open_bake_runner		Open the Bake runner tab
+command: window.open_lightmaps		Open the Lightmaps tab
+command: window.open_theme		Open the Theme tab
+command: window.open_shots		Open the Shots tab
+command: window.open_net		Open the Net tab
+command: window.open_tools		Open the Tools tab
+command: window.open_mode2d		Open the 2D tab
+command: window.open_dcc_feed		Open the DCC Feed tab
+command: window.open_proc_graph		Open the Procedural Graph tab
+command: window.open_content_chunks		Open the Content Chunks tab
+command: window.open_extensions		Open the Extensions tab
+command: window.open_seq_curves		Open the Sequence Curves tab
+command: window.open_ui_designer		Open the UI Designer tab
+command: window.open_ui_anim		Open the UI Animation tab
+command: window.open_fracture		Open the Fracture tab
+command: window.open_tables		Open the Tables tab
+command: window.open_abilities		Open the Abilities tab
+command: window.open_montage		Open the Montage tab
+command: window.open_ragdoll		Open the Ragdoll tab
+command: window.open_problems		Open the Problems tab
+command: window.open_reference_graph		Open the Reference Graph tab
+command: window.open_size_map		Open the Size Map tab
+command: window.open_layers		Open the Layers tab
+command: window.open_tests		Open the Tests tab
+command: window.open_state_trees		Open the State Trees tab
+command: window.open_smart_objects		Open the Smart Objects tab
+command: window.open_cameras		Open the Cameras tab
+command: window.open_material_graph		Open the Material Graph tab
+command: window.open_audio_mixer		Open the Audio Mixer tab
+command: window.open_cue_editor		Open the Cue Editor tab
+command: window.open_agent_changes		Open the Agent Changes tab
+command: window.open_preferences		Open the Preferences tab
+command: window.open_terrain		Open the Terrain tab
+command: window.open_behavior_tree		Open the Behavior Tree tab
+command: window.open_motion_matching		Open the Motion Matching tab
+command: window.open_ui_inspector		Open the UI Inspector tab
+command: window.open_world_settings		Open the World Settings tab
+command: window.open_vfx_editor		Open the VFX Editor tab
+command: window.open_state_tree_editor		Open the State Tree Editor tab
+command: window.open_video		Open the Video tab
+command: window.open_conversation		Open the Conversation tab
+command: window.open_localization		Open the Localization tab
+command: window.open_cloth		Open the Cloth tab
+command: window.open_lookdev		Open the Look-dev tab
+command: window.open_data_asset		Open the Data Asset tab
+command: window.open_vehicle_tuning		Open the Vehicle Tuning tab
+command: window.open_logic_graph		Open the Logic Graph tab
+command: window.open_smart_object_def		Open the Smart Object Definition tab
+command: window.open_biome		Open the Biome tab
+command: window.open_bulk_edit		Open the Bulk Edit tab
+command: window.open_project_health		Open the Project Health tab
+command: window.open_retarget		Open the Retarget tab
+command: window.open_world_map		Open the World Map tab
+command: window.open_undo_history		Open the Undo History tab
+command: window.open_selected_debug		Open the Selected Object Debug tab
+command: window.open_visual_log		Open the Visual Log tab
+command: window.open_notes		Open the Notes tab
+command: window.open_activity		Open the Activity tab
+command: window.open_agent		Open the Agent tab
+command: window.open_match_rules		Open the Match Rules tab
+command: window.open_utility_ai		Open the Utility AI tab
+command: window.open_goap		Open the GOAP tab
+command: window.open_rig_graph		Open the Rig Graph tab
+command: window.open_dsp_graph		Open the DSP Graph tab
+command: window.open_console_vars		Open the Console Variables tab
+command: window.open_api_reference		Open the API Reference tab
+command: window.open_sprite_clip		Open the Sprite Clip tab
+command: window.open_shared_material_values		Open the Shared Material Values tab
+command: window.open_uv_editor		Open the UV Editor tab
+command: window.open_sessions		Open the Sessions tab
+command: window.open_render_queue		Open the Render Queue tab
+command: window.open_tag_manager		Open the Tag Manager tab
+command: window.open_physics_recorder		Open the Physics Recorder tab
+command: window.open_live_tuning		Open the Live Tuning tab
+command: window.open_mesh_maps		Open the Mesh maps tab
+command: gizmo.vertex_snap	V	Vertex snap (hold while translating; the palette toggles it)
+command: gizmo.vertex_snap_mode		Cycle vertex snap mode (pivot to vertex, vertex to vertex)
+command: gizmo.toggle_vertex_snap_colliders		Toggle vertex snap on collision-shape vertices
+command: prefab.create_variant		Create variant of the selected prefab instance…
+command: selection.drop_to_floor	End	Drop to floor
+command: selection.slide_to_contact		Slide to contact (along the last move, else the view)
+command: selection.settle		Settle (drop and come to rest)
+command: selection.separate		Separate overlaps
+command: placement.toggle_align_normal		Toggle align to surface normal
+command: collider.toggle_handles	C	Toggle collider handles
+command: mode2d.layer_next	Period	Next tile layer
+command: mode2d.layer_prev	Comma	Previous tile layer
+command: mode2d.toggle_dim_layers		Toggle dimming of the other tile layers
+command: mode2d.toggle_grid		Toggle the tile grid
+command: camera.fly_forward	W	Fly forward (hold with the right mouse button)
+command: camera.fly_back	S	Fly back (hold with the right mouse button)
+command: camera.fly_left	A	Fly left (hold with the right mouse button)
+command: camera.fly_right	D	Fly right (hold with the right mouse button)
+command: camera.fly_up	E	Fly up (hold with the right mouse button)
+command: camera.fly_down	Q	Fly down (hold with the right mouse button)
+command: outliner.delete	Delete	Delete the selection
+command: outliner.rename_many		Rename the selection (search and replace, counter, case)
+command: outliner.auto_name		Name the selection after its mesh, material or component
+command: outliner.duplicate	Ctrl+D	Duplicate the selection
+command: outliner.group	Ctrl+G	Group the selection
+command: file.new_level		New level (refused while the level has unsaved changes or a prefab is open)
+command: file.new_level_discard		New level, discarding unsaved changes
+command: recovery.restore		Restore the autosave the crash-recovery window offers
+command: recovery.discard		Discard the autosave the crash-recovery window offers
+command: viewport.toggle_spacemouse_object		Toggle the SpaceMouse Object tool (the cap moves the selection)
+command: material.undo		Undo in the Material panel
+command: material.redo		Redo in the Material panel
+command: material.reload		Reload the Material panel's material from disk (drops unsaved edits)
+command: terrain.retry_level_terrain		Retry the level terrain load after an error
+command: lightmap.discard_checkpoint		Discard the bake checkpoint (the next bake starts over)
+command: view.toggle_frame_debugger		Toggle the Frame Debugger window
+command: view.toggle_profiler		Toggle the Profiler window
+command: view.toggle_diagnostics		Toggle the Diagnostics window
+command: create.cuboid		Cuboid shape
+command: create.sphere		Sphere shape
+command: create.capsule		Capsule shape
+command: create.cylinder		Cylinder shape
+command: create.cone		Cone shape
+command: create.conical_frustum		Conical frustum shape
+command: create.plane		Plane shape
+command: create.torus		Torus shape
+command: create.tetrahedron		Tetrahedron shape
+command: create.ramp		Ramp shape
+command: create.prism		Prism shape
+command: create.water_plane		Water plane
+command: create.fog_volume		Fog volume
+command: create.river		River
+command: create.lake		Lake
+command: create.ocean_edge		Ocean edge
+command: view.zoom_in	Ctrl+Plus	Zoom in (interface)
+command: view.zoom_out	Ctrl+Minus	Zoom out (interface)
+command: view.reset_zoom	Ctrl+Alt+0	Reset zoom (interface)
+command: gizmo.select	Q	Select tool (no gizmo)
+command: gizmo.combined		Combined move, rotate and scale tool
+command: gizmo.toggle_space	Ctrl+`	Next reference space (world, local, parent, view)
+command: gizmo.cycle_tool	Space	Next transform tool (translate, rotate, scale)
+command: gizmo.modal_translate	Shift+W	Move the selection with the pointer
+command: gizmo.modal_rotate	Shift+E	Rotate the selection with the pointer
+command: gizmo.modal_scale	Shift+R	Scale the selection with the pointer
+command: gizmo.toggle_pane		Show or hide the transform gizmo in the active pane
+command: gizmo.pivot_offset	P	Move the pivot (hold while dragging the rotate or scale gizmo; the palette clears the offset)
+command: gizmo.rotate_step	U	Rotate the selection by the angle step
+command: gizmo.rotate_step_back	Shift+U	Rotate the selection back by the angle step
+command: placement.toggle_surface_snap		Toggle surface snap while dragging
+command: placement.toggle_surface_align		Toggle align to surface while snapping
+command: placement.toggle_surface_rest		Toggle keeping the resting offset while snapping
+command: gizmo.toggle_snap		Toggle snapping to the grid, angle and scale steps
+command: gizmo.toggle_grid_snap		Toggle snapping moves to the grid step
+command: gizmo.toggle_angle_snap		Toggle snapping turns to the angle step
+command: gizmo.toggle_scale_snap		Toggle snapping scaling to the scale step
+command: gizmo.toggle_grid_power_of_two		Toggle power-of-two grid steps
+command: gizmo.grid_step_double	Ctrl+]	Double the grid step
+command: gizmo.grid_step_halve	Ctrl+[	Halve the grid step
+command: view.maximize_panel	Ctrl+Space	Maximize or restore the panel
+command: view.fullscreen_viewport	F11	Full-screen viewport
+command: workspace.level		Level
+command: workspace.animation		Animation
+command: workspace.materials		Materials
+command: workspace.ui		UI
+command: workspace.world		World
+command: workspace.cinematics		Cinematics
+command: workspace.debug		Debug
+command: view.toggle_motion_database		Toggle the Motion database editor window
+command: view.content_drawer	Ctrl+Shift+Space	Toggle the content drawer
+command: view.log_drawer		Toggle the log drawer and console
+command: view.dock_drawer		Dock the open drawer as a tab
+command: view.camera_to_selection		Move camera to selection
+command: view.selection_to_camera		Move selection to camera
+command: view.toggle_orbit_selection		Toggle orbit around selection
+command: view.toggle_zoom_to_cursor		Toggle zoom toward cursor
+command: camera.speed_up		Camera speed: next step
+command: camera.speed_down		Camera speed: previous step
+command: view.cycle_layout		Next viewport layout (1, 2, 3, 4 panes)
+command: view.orbit_left		Orbit camera left 15° (keypad 1)
+command: view.orbit_right		Orbit camera right 15° (keypad 3)
+command: view.orbit_up		Orbit camera up 15° (keypad 7)
+command: view.orbit_down		Orbit camera down 15° (keypad 9)
+command: view.turn_around		Turn camera around 180° (keypad Alt+1)
+command: view.toggle_projection		Toggle perspective / orthographic (keypad Alt+0)
+command: view.toggle_follow_selection		Toggle follow selection in this pane
+command: view.toggle_rotation_lock		Toggle view rotation lock in this pane
+command: view.fov_narrow		Narrow the field of view in this pane
+command: view.fov_widen		Widen the field of view in this pane
+command: view.fov_reset		Reset the field of view in this pane
+command: view.favorites	Ctrl+Shift+F	Favorites…
+command: view.radial_menu	`	Radial menu (hold to pick and release; the palette opens it in keyboard mode)
+command: selection.back	Alt+ArrowLeft	Back to the previous selection
+command: selection.forward	Alt+ArrowRight	Forward to the next selection
+command: selection.history		Inspector history
+command: help.context	F1	Help for the focused panel
+command: view.pilot	Ctrl+Shift+L	Pilot the selection (again to eject)
+command: view.eject		Eject from the piloted entity
+command: view.look_through_next		Look through the next scene camera
+command: view.editor_camera		Back to the editor camera
+command: file.screenshot		Screenshot…
+command: help.samples		Samples…
+command: help.api_reference		API reference
+command: help.first_hour		Guided walk-through…
+command: selection.similar_kind		Select all of the same kind
+command: selection.similar_components		Select all with the same components
+command: selection.similar_asset		Select all using the same asset
+command: selection.similar_layer		Select all in the same layer
+command: selection.lasso	L	Lasso select (hold while dragging; the palette toggles lasso drags)
+command: selection.pick_stack		List the objects under the cursor (also Alt+click)
+command: selection.toggle_root		Toggle selection root (clicks on children select it)
+command: selection.invert		Invert selection
+command: selection.descendants		Select descendants
+command: selection.keyboard_box		Box select with the keyboard (arrows move, Space anchors, Enter selects)
+command: viewport.measure	M	Measure distance and angle
+command: view.mode_1	Alt+1	View mode: Lit
+command: view.mode_2	Alt+2	View mode: Unlit
+command: view.mode_3	Alt+3	View mode: Wireframe
+command: view.mode_4	Alt+4	View mode: Lit + wireframe
+command: view.mode_5	Alt+5	View mode: Lighting only
+command: view.mode_6	Alt+6	View mode: Light complexity
+command: view.mode_7	Alt+7	View mode: Overdraw
+command: view.mode_8	Alt+8	View mode: Base color buffer
+command: view.hide_selection	H	Hide the selection in the editor
+command: view.unhide_all	Alt+H	Show everything hidden in the editor
+command: view.isolate	Shift+H	Isolate the selection (again: show the rest)
+command: view.toggle_rendering_debug		Toggle the Rendering Debug window
+command: window.asset_jobs		Toggle the Asset Jobs window
+command: prefab.overrides		Overrides…
+command: prefab.edit_in_place		Edit in place
+command: prefab.create		Create prefab from selection…
+command: prefab.open		Open the selected instance's prefab
+command: prefab.apply_all		Apply all overrides of the selected instance
+command: prefab.revert_all		Revert all overrides of the selected instance
+command: prefab.break_link		Break the selected instance's prefab link
+command: view.toggle_revision_control		Toggle the Revision Control window
+command: review.add_note	N	Add review note
+command: view.float_panel		Float the focused panel in its own window
+command: view.dock_floated_panels		Dock every floated panel back
+command: view.pinned_inspectors_into_editor		Move every pinned Inspector into the editor window
+command: window.collaboration		Collaboration
+command: view.toggle_file_locks		Toggle the File Locks window
+command: vcs.unlock_all_mine		Unlock all my file locks
+command: window.new_outliner		New Outliner
+command: window.new_content		New Content Browser
+command: window.new_inspector		New Inspector
+command: inspector.rename		Rename the inspected entity (F2 in the Inspector)
+command: inspector.expand_all		Expand all Inspector sections
+command: inspector.collapse_all		Collapse all Inspector sections
+command: inspector.open_modified		Open only the Inspector sections holding changed values
+command: workspace.terrain		Terrain workspace
+command: workspace.tiles2d		2D tiles workspace
+command: launch.fast_iterate_push	Ctrl+Alt+U	Fast iterate: push changed assets to the launched game
+command: launch.reload_code	Ctrl+Alt+R	Reload code into the launched game
+command: launch.toggle_auto_reload_code		Toggle auto-reload code for launched game
+command: logic.toggle_breakpoint	F9	Toggle the breakpoint of the selected node's rule
+command: window.nav_bake		Navigation bake
+command: window.generative_assets		Generative assets
+command: view2d.zoom_in		2D zoom in
+command: view2d.zoom_out		2D zoom out
+command: view2d.zoom_reset		2D zoom to 100 %
+command: view2d.toggle_integer_zoom		Toggle integer-only 2D zoom (pixel art)
+command: view2d.center_selection		2D: center on selection (keep zoom)
+command: view2d.fit_selection		2D: fit selection
+command: view.go_to_position		Go to position…
+command: transform.reset_position		Reset position
+command: transform.reset_rotation		Reset rotation
+command: transform.reset_scale		Reset scale
+command: macro.toggle_record		Record macro (run again to stop and save)
+command: macro.discard_recording		Discard macro recording
+command: macro.toggle_record_deletes		Record Delete commands in macros (on/off)
+key: Ctrl+Y	edit.redo (second key)
+key: Ctrl+Shift+P	the command palette
+panel: viewport	Viewport
+panel: outliner	Outliner
+panel: inspector	Inspector
+panel: content	Content
+panel: output_log	Output Log
+panel: material	Material
+panel: project_settings	Project Settings
+panel: asset_viewer	Asset Viewer
+panel: anim_graph	Anim Graph
+panel: anim_clip	Clip
+panel: anim_skeleton	Skeleton
+panel: kit	Kit
+panel: bake	Bake
+panel: bake_runner	Bake runner
+panel: lightmaps	Lightmaps
+panel: theme	Theme
+panel: shots	Shots
+panel: net	Net
+panel: tools	Tools
+panel: mode2d	2D
+panel: dcc_feed	DCC Feed
+panel: proc_graph	Procedural Graph
+panel: content_chunks	Content Chunks
+panel: extensions	Extensions
+panel: seq_curves	Sequence Curves
+panel: ui_designer	UI Designer
+panel: ui_anim	UI Animation
+panel: fracture	Fracture
+panel: tables	Tables
+panel: abilities	Abilities
+panel: montage	Montage
+panel: ragdoll	Ragdoll
+panel: problems	Problems
+panel: reference_graph	Reference Graph
+panel: size_map	Size Map
+panel: layers	Layers
+panel: tests	Tests
+panel: state_trees	State Trees
+panel: smart_objects	Smart Objects
+panel: cameras	Cameras
+panel: material_graph	Material Graph
+panel: audio_mixer	Audio Mixer
+panel: cue_editor	Cue Editor
+panel: agent_changes	Agent Changes
+panel: preferences	Preferences
+panel: terrain	Terrain
+panel: behavior_tree	Behavior Tree
+panel: motion_matching	Motion Matching
+panel: ui_inspector	UI Inspector
+panel: world_settings	World Settings
+panel: vfx_editor	VFX Editor
+panel: state_tree_editor	State Tree Editor
+panel: video	Video
+panel: conversation	Conversation
+panel: localization	Localization
+panel: cloth	Cloth
+panel: lookdev	Look-dev
+panel: data_asset	Data Asset
+panel: vehicle_tuning	Vehicle Tuning
+panel: logic_graph	Logic Graph
+panel: smart_object_def	Smart Object Definition
+panel: biome	Biome
+panel: bulk_edit	Bulk Edit
+panel: project_health	Project Health
+panel: retarget	Retarget
+panel: world_map	World Map
+panel: undo_history	Undo History
+panel: selected_debug	Selected Object Debug
+panel: visual_log	Visual Log
+panel: notes	Notes
+panel: activity	Activity
+panel: agent	Agent
+panel: match_rules	Match Rules
+panel: utility_ai	Utility AI
+panel: goap	GOAP
+panel: rig_graph	Rig Graph
+panel: dsp_graph	DSP Graph
+panel: console_vars	Console Variables
+panel: api_reference	API Reference
+panel: sprite_clip	Sprite Clip
+panel: shared_material_values	Shared Material Values
+panel: uv_editor	UV Editor
+panel: sessions	Sessions
+panel: render_queue	Render Queue
+panel: tag_manager	Tag Manager
+panel: physics_recorder	Physics Recorder
+panel: live_tuning	Live Tuning
+panel: mesh_maps	Mesh maps

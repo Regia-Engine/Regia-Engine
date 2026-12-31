@@ -1,12 +1,12 @@
 # AI: perception, attitudes and planning state
 
 What an agent perceives, why it picked an action and which plan it follows. Three opt-in plugins in `regia_ai` keep this
-state, and seven methods read it (ADR-2565, ADR-8357, `docs/specs/22-tier2.md` § T2.2). Add the plugins you need; a method whose plugin
+state, and eight methods read it (ADR-2565, ADR-8357, `docs/specs/22-tier2.md` § T2.2). Add the plugins you need; a method whose plugin
 is missing answers `ai_perception_unavailable`, `ai_utility_unavailable` or `ai_goap_unavailable`.
 
 | Plugin | Components | Methods |
 |---|---|---|
-| `PerceptionPlugin` | `Perception`, `Perceived`, `Perceivable`, `Visibility`, `SightSamples` | `ai.perception_get`, `ai.team_knowledge`, `ai.senses`, `ai.attitude_set` |
+| `PerceptionPlugin` | `Perception`, `Perceived`, `Perceivable`, `Visibility`, `SightSamples` | `ai.perception_get`, `ai.team_knowledge`, `ai.senses`, `ai.grass_sight`, `ai.attitude_set` |
 | `UtilityPlugin` | `UtilityReasoner` plus a `Blackboard` | `ai.utility_list`, `ai.utility_explain` |
 | `GoapPlugin` | `GoapAgent`, `GoapStatus` plus a `Blackboard` | `ai.goap_plan` |
 
@@ -90,6 +90,29 @@ rays in a step stay inside `sight_checks_per_tick`.
 With `debug_draw`, `AiPerceptionGizmos` draws a memory point sized by confidence, a team-knowledge marker, and a
 detection-meter bar.
 
+## Grass as cover
+
+Tall grass can hide a target (ADR-16717). It is off by default and needs two things: a `GrassCoverMap` resource
+([terrain grass](terrain-grass.md#the-grass-at-a-point)) and a `GrassSight.hide_distance_m` above 0:
+
+```json
+ai.grass_sight { "hide_distance_m": 4.0 }
+→ { "hide_distance_m": 4.0, "has_map": true, "active": true }
+```
+
+`hide_distance_m` is how many meters of full-density grass hide a target. Each clear sight ray adds up the grass
+between the eye and the point it aims at: the meters it runs through grass, times the density there, times the share of
+blades that reach the ray. Half the density takes twice the distance. The ray then counts for
+`1 - grass / hide_distance_m` instead of 1, down to 0. That is the visible fraction of
+[the detection meter](#visibility-and-the-detection-meter), so thin grass delays acquisition. At 0 the look fails, and a
+target the agent already knew ages out after `max_age_ticks`. With a `detection_threshold` of 0, any fraction above 0
+still acquires at once: only full cover hides.
+
+Height counts. A ray runs from `Perceived.eye_height` to the target's `Perceivable.aim_height`, so grass shorter than
+both hides nothing. To let a crouching character hide, lower its `aim_height` while it crouches. An observer
+standing in the grass looks through the same grass. Trampled grass still counts at full height. Leave the parameter out to
+read the setting.
+
 ## Attitudes
 
 `Attitudes` maps team x team to `hostile`, `neutral` or `friendly`. It is directional. A pair with no entry reads `same_team`
@@ -163,6 +186,7 @@ ai.goap_plan { "entity": 4294967296 }
 | Code | When |
 |---|---|
 | `ai_perception_unavailable` | `PerceptionPlugin` is not installed |
+| `F0002` (`ai.grass_sight`) | `hide_distance_m` is not a number in 0..=1000 |
 | `unknown_team` | `ai.team_knowledge`: `team` is missing, not an integer, or outside 0..=255 |
 | `unknown_sense` | `ai.senses`: `name` is not a registered custom sense |
 | `ai_utility_unavailable` | `UtilityPlugin` is not installed |
@@ -176,7 +200,8 @@ Everything advances by fixed steps. Agents are visited in spawn (arrival) order 
 perceived lists, decisions and plans. A GOAP search runs on the task pool, and its result lands exactly
 `GoapSettings.plan_latency_ticks` steps after it started, however fast the machine is: a search the pool has not finished by
 then runs on the fixed step's thread instead, with the same result. `GoapStats.searches_run_inline` counts those, and it is the
-one number here that depends on the machine. A hot reload lands on the next frame: it is a dev-time event. The tracing spans are
+one number here that depends on the machine. A hot reload lands on the next frame: it is a dev-time event. Grass cover reads only the
+CPU map, with operations every platform rounds the same way. The tracing spans are
 `perception_tick`, `utility_tick`, `utility_sync` and `goap_tick`.
 
 <!-- example-calls (ADR-12468) -->
@@ -186,4 +211,5 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 ai.senses {"name": "scent"}
+ai.grass_sight {"hide_distance_m": 4.0}
 ```

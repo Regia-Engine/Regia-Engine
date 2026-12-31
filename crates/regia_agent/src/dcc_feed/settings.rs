@@ -291,12 +291,16 @@ struct Remembered {
     auto_accept: Vec<String>,
 }
 
-/// Client names remembered by `dcc_feed.accept { remember: true }` (empty when the file is absent
-/// or unreadable: remembering is a convenience, never a reason to refuse to start).
+/// Most bytes of `.regia/dcc_feed.toml` that are read (a list of client names).
+const MAX_REMEMBERED_BYTES: u64 = 1 << 20;
+
+/// Client names remembered by `dcc_feed.accept { remember: true }` (empty when the file is absent,
+/// unreadable, a link or over 1 MiB: remembering is a convenience, never a reason to refuse to start).
 #[must_use]
 pub fn remembered_clients(project_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(remembered_path(project_dir))
+    regia_core::project_path::read_regular_capped(&remembered_path(project_dir), MAX_REMEMBERED_BYTES)
         .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| toml::from_str::<Remembered>(&text).ok())
         .map(|r| r.auto_accept)
         .unwrap_or_default()

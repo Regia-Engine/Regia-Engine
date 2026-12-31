@@ -75,18 +75,22 @@ LiveFrame.gpu_ms	pub gpu_ms: f32
 LiveFrame.gpu_sample_ms	pub gpu_sample_ms: Option<f32>
 LiveFrame.gpu_timing_reason	pub gpu_timing_reason: Option<&'static str>
 LiveFrame.held	pub held: bool
+LiveFrame.internal_height	pub internal_height: Option<u32>
+LiveFrame.internal_width	pub internal_width: Option<u32>
+LiveFrame.last_acquire_ms	pub last_acquire_ms: Option<f32>
 LiveFrame.phases_frame	pub phases_frame: Option<u64>
 LiveFrame.render_scale_permille	pub render_scale_permille: Option<u32>
+LiveFrame.resolution_reason	pub resolution_reason: Option<&'static str>
 LiveFrame.runner	pub runner: Option<LiveRunnerState>
 LiveFrame.timing	pub timing: Option<regia_framework::feedback::RenderTimingSample>
 LiveFrame.wait_acquire_ms	pub wait_acquire_ms: f32
 LiveFrame.wait_present_ms	pub wait_present_ms: f32
 LiveFrame.wait_readback_ms	pub wait_readback_ms: f32
-LiveRunnerState	pub struct LiveRunnerState { pub focused: bool, pub occluded: bool, pub stalled: bool, pub surface_refused: bool, pub throttle_ms: f32 }
+LiveRunnerState	pub struct LiveRunnerState { pub focused: bool, pub surface_access: &'static str, pub occluded: bool, pub stalled: bool, pub surface_refused: bool, pub throttle_ms: f32 }
 LiveRunnerState impl Clone	derive(Clone)
 LiveRunnerState impl Copy	derive(Copy)
 LiveRunnerState impl Debug	derive(Debug)
-LiveRunnerState impl Default	derive(Default)
+LiveRunnerState impl Default	impl Default for LiveRunnerState
 LiveRunnerState impl From	impl From<regia_app::RunnerState> for LiveRunnerState
 LiveRunnerState impl PartialEq	derive(PartialEq)
 LiveRunnerState impl Serialize	derive(Serialize)

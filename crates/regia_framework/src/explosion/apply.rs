@@ -7,17 +7,17 @@ use std::collections::BTreeMap;
 use regia_app::prelude::*;
 use regia_core::math::{Affine3A, Vec3};
 use regia_physics::cloth::{ClothSet, MAX_WIND_SPEED, WindField, WindFieldKind};
-use regia_physics::convert::{from_rapier_vec3, to_rapier_vec3};
 use regia_physics::destruction::{
     Authority, ChunkState, Damage, DamageKind, DestructibleId, DestructibleRoot, Destruction,
     DestructionChunk, follow_root_transforms, step_destruction,
 };
 use regia_physics::{
-    BodyKind, ColliderHandle, ExternalImpulse, JointBroken, PhysicsQuery, PhysicsStep, PhysicsWorld,
-    QueryFilter, RigidBody, RigidBodyHandle,
+    BodyHandle, BodyKind, ColliderHandle, ExternalImpulse, JointBroken, PhysicsQuery, PhysicsStep,
+    PhysicsWorld, QueryFilter, RigidBody,
 };
 use regia_scene::{GlobalTransform, Transform};
 
+use super::boulders::ThrownBoulder;
 use super::{Explosion, ExplosionError, ExplosionEvent, OCCLUSION_MARGIN, Occlusion};
 
 /// Fixed steps after an explosion in which joint break reports are credited to it in
@@ -111,22 +111,27 @@ impl Plugin for ExplosionPlugin {
     }
 }
 
-/// Query of the bodies an explosion pushes.
+/// Query of the bodies an explosion pushes at once. Thrown rocks wait for its front
+/// ([`super::boulders`]).
 type BodyQuery<'w, 's> = Query<
     'w,
     's,
     (
         Entity,
-        &'static RigidBodyHandle,
+        &'static BodyHandle,
         &'static RigidBody,
         Option<&'static ExternalImpulse>,
     ),
-    (Without<DestructionChunk>, Without<DestructibleRoot>),
+    (
+        Without<DestructionChunk>,
+        Without<DestructibleRoot>,
+        Without<ThrownBoulder>,
+    ),
 >;
 
 /// The place, mass and bounds of one rapier body.
-struct BodyFacts {
-    com: Vec3,
+pub(super) struct BodyFacts {
+    pub(super) com: Vec3,
     mass: f32,
     lo: Vec3,
     hi: Vec3,
@@ -142,18 +147,15 @@ pub struct BodyFactsCalls {
 }
 
 /// Reads a body; `None` when it is gone.
-fn body_facts(world: &PhysicsWorld, handle: RigidBodyHandle) -> Option<BodyFacts> {
-    let rb = world.bodies.get(handle.to_handle())?;
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for collider in rb.colliders().iter().filter_map(|h| world.colliders.get(*h)) {
-        let aabb = collider.compute_aabb();
-        lo = lo.min(from_rapier_vec3(aabb.mins));
-        hi = hi.max(from_rapier_vec3(aabb.maxs));
-    }
+pub(super) fn body_facts(world: &PhysicsWorld, handle: BodyHandle) -> Option<BodyFacts> {
+    let rb = world.body_snapshot(handle)?;
+    let (lo, hi) = world.body_aabb(handle).map_or(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |b| (b.min, b.max),
+    );
     Some(BodyFacts {
-        com: from_rapier_vec3(rb.center_of_mass()),
-        mass: rb.mass(),
+        com: rb.center_of_mass,
+        mass: rb.mass,
         lo,
         hi,
     })
@@ -161,7 +163,7 @@ fn body_facts(world: &PhysicsWorld, handle: RigidBodyHandle) -> Option<BodyFacts
 
 /// What the blast gives a body with those facts at falloff `gain`: linear and torque impulses.
 /// `None` for a body without a usable mass.
-fn push_of(explosion: &Explosion, body: &BodyFacts, gain: f32) -> Option<(Vec3, Vec3)> {
+pub(super) fn push_of(explosion: &Explosion, body: &BodyFacts, gain: f32) -> Option<(Vec3, Vec3)> {
     if !(body.mass.is_finite() && body.mass > 0.0) {
         return None;
     }
@@ -190,8 +192,8 @@ fn attached_in_reach(destruction: &Destruction, explosion: &Explosion) -> u64 {
         .sum()
 }
 
-/// The flying chunks a blast reaches: their impulses add up here and go to rapier together (ADR-2573).
-type FlyingPushes = BTreeMap<(DestructibleId, u32), (RigidBodyHandle, Vec3, Vec3)>;
+/// The flying chunks a blast reaches: their impulses add up here and go to physics together (ADR-2573).
+type FlyingPushes = BTreeMap<(DestructibleId, u32), (BodyHandle, Vec3, Vec3)>;
 
 /// Applies every [`ExplosionEvent`] of the step, in order: flying debris in (instance, chunk) order
 /// (any process), then damage and the bodies in ascending entity order (an authoritative one only)
@@ -227,7 +229,7 @@ pub fn apply_explosions(
         .map_or(settings.authority, |d| d.world.authority());
     let mut destruction = destruction;
     // Entity bits order: the same set of bodies gives the same sequence on every run.
-    let mut order: Vec<(u64, Entity, RigidBodyHandle)> = bodies
+    let mut order: Vec<(u64, Entity, BodyHandle)> = bodies
         .iter()
         .filter(|(_, _, body, _)| body.kind == BodyKind::Dynamic)
         .map(|(entity, handle, _, _)| (entity.to_bits(), entity, *handle))
@@ -259,17 +261,14 @@ pub fn apply_explosions(
         // Debris is cosmetic and each process simulates its own, so a replica pushes it too.
         if let Some(d) = destruction.as_deref() {
             for chunk in d.physics.active() {
-                let meets = world.colliders.get(chunk.collider).is_some_and(|collider| {
-                    let aabb = collider.compute_aabb();
-                    let mins = from_rapier_vec3(aabb.mins);
-                    let maxs = from_rapier_vec3(aabb.maxs);
-                    let closest = explosion.center.clamp(mins, maxs);
+                let meets = world.collider_aabb(chunk.collider).is_some_and(|aabb| {
+                    let closest = explosion.center.clamp(aabb.min, aabb.max);
                     closest.distance_squared(explosion.center) <= explosion.radius * explosion.radius
                 });
                 if !meets {
                     continue;
                 }
-                let handle = RigidBodyHandle::from_rapier(chunk.body);
+                let handle = chunk.body;
                 #[cfg(test)]
                 if let Some(counter) = facts_calls.as_mut() {
                     counter.calls += 1;
@@ -336,11 +335,7 @@ pub fn apply_explosions(
             // mass, so read only that before the full facts (the colliders' bounds). It decides by
             // the body, whatever its colliders are: on child entities, sensors, filtered layers or
             // none at all.
-            let Some(com) = world
-                .bodies
-                .get(handle.to_handle())
-                .map(|rb| from_rapier_vec3(rb.center_of_mass()))
-            else {
+            let Some(com) = world.body_snapshot(*handle).map(|rb| rb.center_of_mass) else {
                 continue;
             };
             if explosion
@@ -395,10 +390,8 @@ pub fn apply_explosions(
         commands.queue(move |world: &mut World| {
             let mut physics = world.resource_mut::<PhysicsWorld>();
             for (handle, linear, torque) in flying.into_values() {
-                if let Some(rb) = physics.bodies.get_mut(handle.to_handle()) {
-                    rb.apply_impulse(to_rapier_vec3(linear), true);
-                    rb.apply_torque_impulse(to_rapier_vec3(torque), true);
-                }
+                physics.apply_linear_impulse(handle, linear, true);
+                physics.apply_torque_impulse(handle, torque, true);
             }
         });
     }
@@ -407,7 +400,7 @@ pub fn apply_explosions(
 /// Whether static or kinematic geometry lies between the center and `com`. Flying debris shields
 /// nothing: it is dynamic, though its entity has no [`RigidBody`]. Colliders owned by `skip` (the
 /// body itself with its child colliders, and the ignored source with its own) shield nothing.
-fn occluded(
+pub(super) fn occluded(
     query: &PhysicsQuery,
     world: &PhysicsWorld,
     kinds: &KindQuery,
@@ -424,11 +417,8 @@ fn occluded(
             && match kinds.get(e) {
                 Ok((Some(body), _)) => body.kind != BodyKind::Dynamic,
                 Ok((None, Some(collider))) => !world
-                    .colliders
-                    .get(collider.to_handle())
-                    .and_then(|c| c.parent())
-                    .and_then(|parent| world.bodies.get(parent))
-                    .is_some_and(|rb| rb.is_dynamic()),
+                    .collider_parent(*collider)
+                    .is_some_and(|parent| world.body_is_dynamic(parent)),
                 _ => true,
             }
     };
@@ -448,24 +438,28 @@ fn occluded(
 
 /// `entity` and the entities of `handle`'s colliders into `skip` (cleared first, then `extra`): a
 /// compound body's child colliders register under the child entities, not the body's.
-fn own_entities(
+pub(super) fn own_entities(
     world: &PhysicsWorld,
     entity: Entity,
-    handle: RigidBodyHandle,
+    handle: BodyHandle,
     extra: &[Entity],
     skip: &mut Vec<Entity>,
 ) {
     skip.clear();
     skip.extend_from_slice(extra);
     skip.push(entity);
-    if let Some(rb) = world.bodies.get(handle.to_handle()) {
-        skip.extend(rb.colliders().iter().filter_map(|h| world.entity_of_collider(*h)));
-    }
+    skip.extend(
+        world
+            .body_colliders(handle)
+            .into_iter()
+            .filter_map(|h| world.entity_of_collider(h)),
+    );
 }
 
 /// Every entity's body kind, or the collider handle of a collider on a child entity: what decides
 /// whether it shields.
-type KindQuery<'w, 's> = Query<'w, 's, (Option<&'static RigidBody>, Option<&'static ColliderHandle>)>;
+pub(super) type KindQuery<'w, 's> =
+    Query<'w, 's, (Option<&'static RigidBody>, Option<&'static ColliderHandle>)>;
 
 /// Where the blast reaches a body with bounds `lo..hi`: the point of the box on the line from
 /// the center of mass toward the center of the explosion.

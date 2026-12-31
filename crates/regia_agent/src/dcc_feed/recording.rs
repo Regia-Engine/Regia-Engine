@@ -79,6 +79,11 @@ pub struct Recording {
     pub records: Vec<Record>,
 }
 
+/// Largest recording file [`Recording::read_file`] reads: every frame byte and record the feed writes
+/// into one recording, 12 bytes of tick and length per record, and the header.
+const MAX_FILE_BYTES: u64 =
+    super::core::MAX_RECORDING_BYTES + 12 * super::core::MAX_RECORDING_RECORDS as u64 + (1 << 18);
+
 impl Recording {
     /// An empty recording for `client_name` / `dcc`.
     #[must_use]
@@ -216,7 +221,7 @@ impl Recording {
         };
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         // Not the agent-folder writer: a recording goes where the user says, links included.
-        crate::endpoint::write_replacing(dir, name, &bytes).map_err(|e| RecordingError::Io(e.to_string()))
+        crate::owner_only::write_replacing(dir, name, &bytes).map_err(|e| RecordingError::Io(e.to_string()))
     }
 
     /// Reads a recording from `path`.
@@ -225,7 +230,8 @@ impl Recording {
     ///
     /// `Io` when the file cannot be read, otherwise as [`Recording::from_bytes`].
     pub fn read_file(path: &Path) -> Result<Self, RecordingError> {
-        let bytes = std::fs::read(path).map_err(|e| RecordingError::Io(e.to_string()))?;
+        let bytes = crate::req_path::read_file_capped(path, MAX_FILE_BYTES)
+            .map_err(|e| RecordingError::Io(e.to_string()))?;
         Self::from_bytes(&bytes)
     }
 
@@ -351,6 +357,25 @@ mod tests {
         } else {
             recording.write_file(&path).expect("write");
             assert_eq!(Recording::read_file(&path).expect("read back"), recording);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `dcc_feed.replay` reads on the world thread: a pipe or an oversized file is refused, not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_or_an_oversized_file_is_not_read() {
+        let dir = regia_test_utils::unique_temp_dir("dcc_feed_recording_pipe");
+        let pipe = dir.join("pipe.rfdrec");
+        crate::req_path::plant_fifo(&pipe, b"x");
+        assert!(matches!(Recording::read_file(&pipe), Err(RecordingError::Io(_))));
+        let large = dir.join("large.rfdrec");
+        std::fs::File::create(&large)
+            .and_then(|file| file.set_len(1 << 40))
+            .expect("sparse file");
+        match Recording::read_file(&large) {
+            Err(RecordingError::Io(why)) => assert!(why.contains("limit"), "{why}"),
+            other => panic!("{other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

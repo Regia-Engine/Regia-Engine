@@ -1599,6 +1599,29 @@ mod wss {
         assert!(client.is_some());
     }
 
+    /// A browser that stops reading fills a bounded buffer, not the gateway's memory: the send is
+    /// refused as `web_outbound_full` once the socket and 1 MiB behind it are full.
+    #[test]
+    fn a_stalled_browser_is_outbound_full_not_unbounded_memory() {
+        let (server, client) = upgrade("/regia/arena", ORIGIN);
+        let (mut peer, _) = server.expect("accepted");
+        let client = client.expect("upgraded");
+        peer.stream_mut().set_nonblocking(true).expect("nonblocking");
+        let record = [0u8; 1024];
+        let mut taken = 0usize;
+        // 32 MiB is far past what loopback socket buffers and the write buffer hold together.
+        let refused = (0..32 * 1024).find_map(|_| match peer.send_record(&record) {
+            Ok(()) => {
+                taken += 1;
+                None
+            }
+            Err(e) => Some(e),
+        });
+        assert_eq!(refused, Some(WebNetError::OutboundFull), "{taken} KiB taken");
+        assert!(taken >= 1024, "a healthy backlog is not refused: {taken} KiB");
+        drop(client);
+    }
+
     /// Runs one sealed session through an accepted WebSocket: hello admission, gateway, native
     /// server, a ping and a pong. `nonblocking` switches both streams after the (blocking) hello.
     fn drive<S: Read + Write, C: Read + Write>(
@@ -2389,6 +2412,52 @@ mod wt {
             gw.try_accept().is_none(),
             "no refused session reaches the gateway"
         );
+    }
+
+    /// One address holds a bounded number of sessions that never send their hello; the ones past
+    /// it are refused at once, and a place is free again when its connection goes.
+    #[test]
+    fn sessions_with_no_hello_are_bounded_per_address() {
+        const SHARE: usize = 256;
+        let cert = certificate();
+        let gw = WtEndpoint::start(WtEndpointConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            allowed_origins: vec![ORIGIN.into()],
+            certificate_chain_der: vec![cert.0.clone()],
+            private_key_pkcs8_der: cert.1.clone(),
+            queue_records: 4,
+            pending_sessions: 4,
+            hello_timeout_s: 120,
+        })
+        .expect("endpoint starts");
+        let port = gw.local_addr().port();
+        runtime().block_on(async {
+            let mut held = Vec::new();
+            for _ in 0..SHARE {
+                held.push(
+                    connect(&cert.0, port, "/regia/arena", ORIGIN)
+                        .await
+                        .expect("inside the share"),
+                );
+            }
+            assert!(
+                connect(&cert.0, port, "/regia/arena", ORIGIN).await.is_err(),
+                "a connection past the share is refused"
+            );
+            let (endpoint, connection) = held.pop().expect("one");
+            connection.close(0u32.into(), b"gone");
+            endpoint.wait_idle().await;
+            // The gateway frees the place when it handles the close, on its own thread.
+            let mut back = None;
+            for _ in 0..200 {
+                if let Ok(c) = connect(&cert.0, port, "/regia/arena", ORIGIN).await {
+                    back = Some(c);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(back.is_some(), "the freed place is taken again");
+        });
     }
 
     #[test]

@@ -26,7 +26,7 @@ fn read_token(agent_dir: &std::path::Path) -> String {
 
 #[test]
 fn the_physics_lab_over_the_agent_protocol() {
-    let project = regia_test_utils::unique_temp_dir("physics_lab_agent");
+    let project = regia_test_utils::unique_drive_project("physics_lab_agent");
     let (mut app, _ids) = build_app_with(&LabConfig::default(), |app| {
         app.add_plugins(MinimalPlugins);
     });
@@ -139,7 +139,7 @@ fn the_physics_lab_over_the_agent_protocol() {
 fn the_traversal_course_over_the_agent_protocol() {
     use physics_lab::course::{LADDER_ID, build_course_with};
 
-    let project = regia_test_utils::unique_temp_dir("physics_lab_traversal_agent");
+    let project = regia_test_utils::unique_drive_project("physics_lab_traversal_agent");
     let (mut app, character) = build_course_with(|app| {
         app.add_plugins(MinimalPlugins);
     });

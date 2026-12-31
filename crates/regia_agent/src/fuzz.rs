@@ -60,7 +60,7 @@ fn read_fixture(world: &World, path: &str) -> Result<Vec<u8>, RpcError> {
             "{path} is {len} bytes; a fuzz fixture may be at most {MAX_FIXTURE_BYTES}"
         )));
     }
-    std::fs::read(&resolved).map_err(|_| not_found())
+    crate::confined_fs::read(&resolved).map_err(|_| not_found())
 }
 
 /// `fuzz.run`: mutate one target's fixture and report what loaded, what was rejected and what broke.

@@ -561,6 +561,16 @@ impl<I: Clone> InputHistory<I> {
         self.delivered = self.delivered.split_off(&oldest);
     }
 
+    /// Forgets the inputs of `tick` and later and that any of them arrived, so those ticks take
+    /// a fresh input each (the client's tick estimate stepped back past them, ADR-16146). The
+    /// acknowledged tick stays: the server has every input up to it.
+    pub(crate) fn forget_from(&mut self, tick: u64) {
+        while self.recent.back().is_some_and(|r| r.tick >= tick) {
+            self.recent.pop_back();
+        }
+        let _ = self.delivered.split_off(&tick);
+    }
+
     /// The newest tick the server acknowledged, if any.
     pub fn acked_through(&self) -> Option<u64> {
         self.acked_through
@@ -983,6 +993,16 @@ pub fn uplink_share_per_send(tick_rate_hz: u32, trim_bytes_per_second: f64) -> u
     (trim_bytes_per_second.max(0.0) * INPUT_UPLINK_SHARE / f64::from(tick_rate_hz.max(1))) as usize
 }
 
+/// Whether an uplink capacity reading under the send rate trims input redundancy (ADR-11160
+/// (4), ADR-16164). A packet train's narrow-path rate (`narrow_path`) measures the bottleneck
+/// and trims at once. A passive packet-pair reading trims only behind a standing queue of
+/// [`crate::cc::QUEUE_DELAY_THRESHOLD_MS`] (`queue_ms`, `None` with the rate controller off):
+/// per-packet jitter spreads a pair that met no bottleneck, so on a random-loss link the
+/// reading runs under what the path carries.
+pub(crate) fn capacity_reading_trims(narrow_path: bool, queue_ms: Option<f64>) -> bool {
+    narrow_path || queue_ms.is_some_and(|q| q >= crate::cc::QUEUE_DELAY_THRESHOLD_MS)
+}
+
 /// The bundle budget and bundle count of one input send (ADR-11022): `datagram_bytes` and
 /// [`MAX_INPUT_BUNDLES_PER_SEND`] without an uplink trim ([`UplinkTrim::update`]); with one, a
 /// single bundle of [`INPUT_UPLINK_SHARE`] of one tick of the trim's rate, never under the inputs
@@ -1050,6 +1070,16 @@ impl<I: Clone + NetCodec> InputHistory<I> {
         for (tick, _) in bundle.iter() {
             if let Ok(index) = self.recent.binary_search_by_key(&tick, |r| r.tick) {
                 self.recent[index].copies = self.recent[index].copies.saturating_add(1);
+            }
+        }
+    }
+
+    /// Undoes [`Self::note_queued`] for an unsent bundle that catch-up coalescing cancelled before
+    /// transmission so cancelled bundles never spend redundancy copies.
+    pub(crate) fn cancel_queued_copy(&mut self, first_tick: u64, last_tick: u64) {
+        for entry in &mut self.recent {
+            if entry.tick >= first_tick && entry.tick <= last_tick {
+                entry.copies = entry.copies.saturating_sub(1);
             }
         }
     }
@@ -1276,6 +1306,31 @@ mod tests {
         assert_eq!(cadence.last_sent_tick, Some(u64::MAX));
     }
 
+    /// ADR-16146: forgetting from a tick drops the inputs of that tick and later and the record
+    /// that they arrived, so those ticks take a fresh input; older inputs and the acknowledged
+    /// tick stay.
+    #[test]
+    fn forgetting_from_a_tick_lets_it_take_a_fresh_input() {
+        let mut h = InputHistory::<u32>::new(MAX_BUNDLE_INPUTS);
+        for tick in 10..20 {
+            h.push(tick, tick as u32);
+        }
+        h.ack_through(11);
+        h.delivered(16, 17);
+        h.push(17, 0);
+        assert_eq!(h.get(17), None, "an arrived tick is not remembered again");
+        h.forget_from(15);
+        assert_eq!(h.newest_tick(), Some(14));
+        assert_eq!(h.acked_through(), Some(11));
+        h.push(15, 150);
+        h.push(17, 170);
+        assert_eq!(h.get(15), Some(&150));
+        assert_eq!(h.get(17), Some(&170), "the arrived record went with the tick");
+        assert_eq!(h.get(12), Some(&12), "older inputs stay");
+        h.push(11, 110);
+        assert_eq!(h.get(11), None, "the acknowledged tick stays acknowledged");
+    }
+
     /// ADR-11160 (1): a 64 kbit/s uplink sends inputs every second tick, a 256 kbit/s one and
     /// a fast one every tick; the interval lengthens at once and shortens only after the rate
     /// carried the shorter one with margin for the hold.
@@ -1361,6 +1416,20 @@ mod tests {
         assert_eq!(uplink_input_budget(1_100, 700, 30, Some(8_000.0)), (709, 1));
         // Never over the datagram.
         assert_eq!(uplink_input_budget(1_100, 20, 30, Some(1_000_000.0)), (1_100, 1));
+    }
+
+    /// ADR-16164: a packet train's narrow-path rate trims at once, before any queue stands; a
+    /// passive packet-pair reading trims only behind a standing queue, and never with the rate
+    /// controller off.
+    #[test]
+    fn a_passive_capacity_reading_trims_only_behind_a_standing_queue() {
+        let threshold = crate::cc::QUEUE_DELAY_THRESHOLD_MS;
+        assert!(capacity_reading_trims(true, Some(0.0)));
+        assert!(capacity_reading_trims(true, None));
+        assert!(!capacity_reading_trims(false, Some(0.0)));
+        assert!(!capacity_reading_trims(false, Some(threshold - 1.0)));
+        assert!(capacity_reading_trims(false, Some(threshold)));
+        assert!(!capacity_reading_trims(false, None));
     }
 
     /// ADR-11022: a trim is set by a standing queue together with loss random loss does not

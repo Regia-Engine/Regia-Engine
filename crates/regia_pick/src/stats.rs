@@ -5,17 +5,101 @@
 //! the accessors; they exist to pin the complexity regressions the perf audit found.
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SKIN_EVALUATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TRIANGLE_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MATRIX_INVERSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CACHE_SWEEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TERRAIN_SAMPLES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TERRAIN_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ENTITY_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BVH_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SKIN_BUFFER_GROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SCOPE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SWEPT_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SWEPT_BVH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

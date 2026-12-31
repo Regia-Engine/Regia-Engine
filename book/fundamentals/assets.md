@@ -175,8 +175,11 @@ fn spawn_helmet(mut server: ResMut<AssetServer>, mut commands: Commands, mut don
 
 Loads complete synchronously today. Turning a cooked mesh into a `MeshRenderer` is the explicit
 conversion above (the cooked mesh is a structure-of-arrays, the renderer's an interleaved vertex
-buffer). `regia_render::cooked_model::load_cooked_model` loads the LOD 0 parts of one cooked
-glTF by asset id (meshes and materials). Spawning those parts as entities is still your system.
+buffer). `commands.spawn_model("models/tank.glb", transform)` loads a cooked glTF off the main thread
+and spawns all of it as entities
+([Spawn a model in the game](../user-guide/gltf-hierarchy.md#spawn-a-model-in-the-game)).
+`regia_render::cooked_model::load_cooked_model` is the lower-level call: it returns the LOD 0 meshes and
+materials of one cooked glTF by asset id and spawns nothing.
 The samples show complete versions: `regia preview` (`crates/regia_cli/src/commands/preview.rs`)
 for a static mesh, `samples/third_person/src/assets.rs` for a skinned, animated character.
 

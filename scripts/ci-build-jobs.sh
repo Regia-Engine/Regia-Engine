@@ -1,6 +1,6 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Prints `CARGO_BUILD_JOBS=<n>` sized to the memory this runner can really use (ADR-11215), for a workflow step to
-# append to "$GITHUB_ENV" before its first cargo command: `bash scripts/ci-build-jobs.sh >> "$GITHUB_ENV"`.
+# append to "$GITHUB_ENV" before its first cargo command: `sh scripts/ci-build-jobs.sh >> "$GITHUB_ENV"`.
 #
 # Why: from 2026-11-21 every nightly fuzz job on the dev repository's runners died with rustc killed by SIGKILL
 # (the kernel's out-of-memory kill) while cargo built `regia_render` and `regia_asset` with one job per core; no
@@ -22,7 +22,7 @@ fi
 
 MEMINFO=${REGIA_MEMINFO:-/proc/meminfo}
 CGROUP=${REGIA_CGROUP_DIR:-/sys/fs/cgroup}
-CORES=${REGIA_NPROC:-$(nproc 2>/dev/null || echo 1)}
+CORES=${REGIA_NPROC:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}
 PER_JOB_GB=${REGIA_GB_PER_JOB:-3}
 GIB=$((1024 * 1024 * 1024))
 
@@ -32,7 +32,6 @@ avail=$(( ${avail_kb:-0} * 1024 ))
 source="MemAvailable"
 
 read_number() {
-    local value
     [ -r "$1" ] || return 1
     value=$(tr -d '[:space:]' <"$1") || return 1
     case "$value" in

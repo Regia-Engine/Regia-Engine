@@ -710,6 +710,13 @@ fn sample_root_motion(world: &mut World, entity: Entity, tick: NetTick, step: f3
     }
 }
 
+/// System set in [`regia_net::predict::PredictedUpdate`] containing [`net_character_step`].
+///
+/// Systems that consume a character's post-step contacts (such as pushed-prop prediction) order
+/// `.after(NetCharacterPredictSet)`.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NetCharacterPredictSet;
+
 /// One character's step in the predicted schedule.
 fn step_one(
     world: &mut World,
@@ -749,6 +756,11 @@ fn step_one(
     };
     sample_root_motion(world, entity, tick, dt);
     let result = step_character(world, collision, entity, &input, dt);
+    if world.get_resource::<PredictionState>().is_some_and(|s| !s.server) {
+        crate::net_body::record_character_contacts(world, entity, &input, &result, dt);
+    } else {
+        crate::net_body::predict::push_opt_in_props(world, entity, &input, &result, dt);
+    }
     record_base(world, entity, &result);
     remember_mode(world, entity);
 }
@@ -794,6 +806,7 @@ pub fn net_character_step<I: CharacterCommand>(world: &mut World) {
     };
     characters.sort_unstable_by_key(|(id, entity, _)| (*id, *entity));
     let dt = tick_step_seconds_of(world);
+    crate::net_body::predict::begin_server_pushes(world);
     for (_, entity, player) in characters {
         let command = player.map(|player| {
             commands
@@ -802,6 +815,7 @@ pub fn net_character_step<I: CharacterCommand>(world: &mut World) {
         });
         step_one(world, collision.query.as_ref(), entity, command, state.tick, dt);
     }
+    crate::net_body::predict::end_server_pushes(world);
     world.insert_resource(collision);
 }
 
@@ -864,7 +878,7 @@ fn play_montage_visuals(world: &mut World) {
     }
 }
 
-/// `RapierCharacterQuery`'s settings for a step in the predicted schedule (§ 9).
+/// `PhysicsCharacterQuery`'s settings for a step in the predicted schedule (§ 9).
 ///
 /// A re-run tick pushes nothing: the first run already did and the server applies pushes for real
 /// (`move_character` applies no impulse without mass). A networked character treats dynamic bodies
@@ -933,7 +947,7 @@ pub fn install_net_character<I: CharacterCommand>(world: &mut World) -> Result<(
     predict_local_writes::<NetCharacterMemo>(world);
     predict_local_writes::<NetMontageCache>(world);
     predict_local_writes::<regia_physics::CharacterBody>(world);
-    add_predicted_systems(world, net_character_step::<I>);
+    add_predicted_systems(world, net_character_step::<I>.in_set(NetCharacterPredictSet));
     Ok(())
 }
 
@@ -1133,6 +1147,13 @@ pub struct NetAnimShown {
 thread_local! {
     /// Parameter layouts the net animation systems looked up on this thread (tests call the
     /// systems directly, so the count is race-free under parallel tests).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static LAYOUT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

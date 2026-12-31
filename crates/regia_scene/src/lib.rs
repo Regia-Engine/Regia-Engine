@@ -49,6 +49,8 @@
 //! synchronously on the world.
 
 pub mod bake_query;
+// Clamped B-spline curves (degree 1 to 5) by de Boor, exact at both ends (spec 64 § 2.5).
+pub mod bspline;
 pub mod components;
 pub mod cooked;
 pub mod floating_origin;
@@ -91,6 +93,8 @@ pub mod entity_data;
 pub mod level_folders;
 // Placed effect-input overrides saved with a level (scene format v16, ADR-15125).
 pub mod effect_inputs;
+// The grass as gameplay reads it: density and height at a point and along a sight line (ADR-16717).
+pub mod grass_cover;
 
 // Root paths for the transform types: several crates (framework, samples, editor) use
 // `regia_scene::Transform` directly and predate the module split.
@@ -196,6 +200,7 @@ impl Plugin for ScenePlugin {
             .register_type::<weather::SurfaceWeather>()
             .register_type::<weather::SurfaceWeatherMode>()
             .register_type::<weather::WeatherAir>()
+            .register_type::<weather::SkyFlash>()
             .register_type::<effect_inputs::EffectInputOverrides>()
             .register_type::<effect_inputs::SavedEffectInput>()
             .register_type::<effect_inputs::SavedEffectInputKind>()
@@ -229,9 +234,9 @@ impl Plugin for ScenePlugin {
         app.add_systems(
             PreUpdate,
             (
-                level::level_lifecycle,
-                placed::spawn_placed_levels,
-                prefab::resolve_pending_prefabs,
+                level::level_lifecycle.in_set(regia_app::PreAnchor::Levels),
+                placed::spawn_placed_levels.in_set(regia_app::PreAnchor::Levels),
+                prefab::resolve_pending_prefabs.in_set(regia_app::PreAnchor::Levels),
             )
                 .chain(),
         );
@@ -246,12 +251,33 @@ impl Plugin for ScenePlugin {
         );
         app.add_systems(
             PostUpdate,
-            (
-                layers::apply_layer_switches,
-                layers::follow_parked_parents.run_if(layers::any_parked),
-            )
+            (layers::apply_layer_switches, layers::follow_parked_parents)
                 .chain()
                 .in_set(layers::LayerSwitch),
         );
+    }
+}
+
+#[cfg(test)]
+mod parked_condition_tests {
+    use super::*;
+    use regia_ecs::ecs::schedule::Schedules;
+
+    /// `follow_parked_parents` returns when nothing is parked. A run condition would force every
+    /// `PostUpdate` system onto one thread.
+    #[test]
+    fn follow_parked_parents_has_no_run_condition() {
+        let mut app = App::new();
+        app.add_plugins(ScenePlugin);
+        let schedules = app.world().resource::<Schedules>();
+        let schedule = schedules.get(PostUpdate).expect("PostUpdate");
+        let mut found = false;
+        for (_, system, conditions) in schedule.graph().systems.iter() {
+            if system.name().shortname().to_string() == "follow_parked_parents" {
+                assert!(conditions.is_empty());
+                found = true;
+            }
+        }
+        assert!(found, "follow_parked_parents is not on PostUpdate");
     }
 }

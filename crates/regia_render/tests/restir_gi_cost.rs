@@ -29,9 +29,7 @@ const MEASURED_FRAMES: u32 = 48;
 
 fn ray_queries(device: &RenderDevice) -> bool {
     let features = device.device.features();
-    features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
-        && features.contains(wgpu::Features::SHADER_F16)
+    features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && features.contains(wgpu::Features::SHADER_F16)
 }
 
 fn software(device: &RenderDevice) -> bool {
@@ -119,38 +117,45 @@ fn sizes() -> Vec<(u32, u32)> {
 
 /// Bytes of one reservoir buffer at `size`: the largest single buffer the feature binds.
 fn reservoir_bytes(size: (u32, u32)) -> u64 {
-    80 * u64::from(size.0) * u64::from(size.1)
+    60 * u64::from(size.0) * u64::from(size.1)
 }
 
-/// Acceptance (bounded cost, ADR-10164): the reservoir packs from six `vec4` (96 bytes) to five
-/// (80 bytes) by storing the two octahedral normals and the HDR radiance as f16. This test pins the
-/// bytes-per-pixel at the three cost-table resolutions, so a later widening of the packed struct
-/// fails here before it ships.
+/// Acceptance (bounded cost, ADR-10164): reservoirs pack to 60 bytes (omitting fields dead across
+/// pass boundaries), denoiser history packs to 24 bytes, `frame_input` is eliminated, and Phase-2
+/// denoiser scratch aliases onto the dead temporal reservoir buffer (204 B/px in `RestirGiGpu`,
+/// 232 B/px including `DepthGBuffer`, down from 480 B/px). This test pins the bytes-per-pixel at
+/// the three cost-table resolutions so a later widening fails here before it ships.
 #[test]
 fn restir_gi_reservoir_packing_reduces_bytes_per_pixel() {
-    const OLD_RESERVOIR_BYTES: u64 = 96;
-    const PACKED_RESERVOIR_BYTES: u64 = 80;
+    const OLD_SAMPLER_BYTES_PER_PX: u64 = 3 * 96 + 160;
+    const PACKED_RESERVOIR_BYTES: u64 = 60;
+    const DENOISE_HISTORY_BYTES: u64 = 24;
     const RESERVOIR_BUFFERS: u64 = 3;
-    const DENOISE_PIXEL_BYTES: u64 = 160;
-    const _: () = assert!(PACKED_RESERVOIR_BYTES < OLD_RESERVOIR_BYTES);
+    const GBUFFER_BYTES_PER_PX: u64 = 28;
+    const SAMPLER_BYTES_PER_PX: u64 = RESERVOIR_BUFFERS * PACKED_RESERVOIR_BYTES + DENOISE_HISTORY_BYTES;
+    const _: () = assert!(SAMPLER_BYTES_PER_PX + GBUFFER_BYTES_PER_PX <= 240);
     for (width, height) in [(1920u32, 1080u32), (2560u32, 1440u32), (3840u32, 2160u32)] {
         let pixels = u64::from(width) * u64::from(height);
-        let block = u64::from(width.div_ceil(2)) * u64::from(height.div_ceil(2)) * 16;
+        let old_block = u64::from(width.div_ceil(2)) * u64::from(height.div_ceil(2)) * 16;
         let packed = RestirGiGpu::bytes_at(width, height);
-        let expected = pixels * (RESERVOIR_BUFFERS * PACKED_RESERVOIR_BYTES + DENOISE_PIXEL_BYTES) + block;
-        let unpacked = pixels * (RESERVOIR_BUFFERS * OLD_RESERVOIR_BYTES + DENOISE_PIXEL_BYTES) + block;
+        let expected = pixels * SAMPLER_BYTES_PER_PX;
+        let unpacked = pixels * OLD_SAMPLER_BYTES_PER_PX + old_block;
         assert_eq!(
             packed, expected,
-            "{width}x{height}: held bytes must use the packed reservoir"
+            "{width}x{height}: held bytes must use the 204 B/px compact layout"
         );
         assert!(
             packed < unpacked,
             "{width}x{height}: packing must reduce the held bytes"
         );
+        assert!(
+            packed + pixels * GBUFFER_BYTES_PER_PX <= pixels * 240,
+            "{width}x{height}: total per-pixel bytes must stay within ADR-10164's 240 B/px target"
+        );
         let saved = unpacked - packed;
         eprintln!(
-            "{width}x{height}: reservoir {PACKED_RESERVOIR_BYTES} B/px (was {OLD_RESERVOIR_BYTES}), \
-             held {packed} B total ({saved} B saved)"
+            "{width}x{height}: reservoir {PACKED_RESERVOIR_BYTES} B/px, history {DENOISE_HISTORY_BYTES} B/px, \
+             sampler {packed} B total ({saved} B saved vs 480 B/px baseline)"
         );
     }
 }
@@ -278,7 +283,7 @@ fn restir_gi_cost_table() {
                         report.total_work.rays > 0,
                         "no ray counters completed: {report:?}"
                     );
-                    assert_eq!(memory.buffers(), 17, "{memory:#?}");
+                    assert_eq!(memory.buffers(), 10, "{memory:#?}");
                     assert_eq!(memory.textures(), 4, "{memory:#?}");
                 } else {
                     assert!(!report.active);
@@ -524,13 +529,23 @@ fn restir_gi_memory_matches_a_live_frame() {
     let Some(device) = ray_device_or_skip("restir_gi_memory_matches_a_live_frame") else {
         return;
     };
+    check_live_memory(&device, false);
+    check_live_memory(&device, true);
+}
+
+fn check_live_memory(device: &RenderDevice, confidence: bool) {
     let scene = small(color_room());
     let mut renderer = renderer(&scene);
+    let mut settings = RestirGiSettings::default();
+    settings.denoise.confidence = confidence;
+    renderer
+        .set_restir_gi_settings(settings)
+        .expect("memory settings");
     assert_eq!(renderer.restir_gi_memory().total_bytes(), 0);
     trace_frame_path(true);
     let on = scene.lab.as_frame_scene_with_quality(base_quality(true));
     for _ in 0..3 {
-        renderer.render_offscreen(&device, &on).expect("frame");
+        renderer.render_offscreen(device, &on).expect("frame");
     }
     let events = take_frame_path_events();
     trace_frame_path(false);
@@ -556,7 +571,9 @@ fn restir_gi_memory_matches_a_live_frame() {
         created(FramePathKind::Texture),
         "{memory:#?}"
     );
-    assert_eq!((memory.buffers(), memory.textures()), (17, 4));
+    // History confidence adds its cells and their parameter block.
+    let buffers = if confidence { 12 } else { 10 };
+    assert_eq!((memory.buffers(), memory.textures()), (buffers, 4));
     // Each row is one created object of that label and size.
     for row in &memory.allocations {
         assert!(
@@ -568,9 +585,59 @@ fn restir_gi_memory_matches_a_live_frame() {
     }
     // Switching the feature off keeps the objects, and the report keeps saying so.
     let off = scene.lab.as_frame_scene_with_quality(base_quality(false));
-    renderer.render_offscreen(&device, &off).expect("fallback frame");
+    renderer.render_offscreen(device, &off).expect("fallback frame");
     assert!(!renderer.restir_gi_report().active);
     assert_eq!(renderer.restir_gi_memory(), memory);
+}
+
+/// The denoiser's change detector (`denoise.fast_frames`, ADR-16292) reaches the ReSTIR GI denoiser:
+/// after the sun dims to a tenth, the frame with it on drops the bright history, and the frame with
+/// it off still shows it. It holds one float per pixel, and only while it is on.
+#[test]
+fn restir_gi_change_detector_drops_history_when_the_light_changes() {
+    let Some(device) = ray_device_or_skip("restir_gi_change_detector_drops_history_when_the_light_changes")
+    else {
+        return;
+    };
+    let bright = small(color_room());
+    let mut dim = small(color_room());
+    dim.lab.directional.illuminance *= 0.1;
+    let run = |fast_frames: f32| {
+        let mut renderer = renderer(&bright);
+        let mut settings = RestirGiSettings::default();
+        // The per-square anti-lag pass answers a whole-frame change too: only the detector is under test.
+        settings.denoise.antilag_sigma = 0.0;
+        // Reservoirs that carry last frame's light would hide the denoiser's own history.
+        settings.temporal = false;
+        settings.spatial_taps = 0;
+        // A long history, and a band below the noise of one sample per pixel.
+        settings.denoise.alpha_color = 0.02;
+        settings.denoise.alpha_moments = 0.02;
+        settings.denoise.fast_band = 0.1;
+        settings.denoise.fast_frames = fast_frames;
+        renderer.set_restir_gi_settings(settings).expect("valid settings");
+        let quality = base_quality(true);
+        let before = mean_luminance(&device, &mut renderer, &bright.lab, quality, 16, 1);
+        let after = mean_luminance(&device, &mut renderer, &dim.lab, quality, 4, 1);
+        assert!(renderer.restir_gi_report().active);
+        let short: Vec<u64> = renderer
+            .restir_gi_memory()
+            .allocations
+            .iter()
+            .filter(|row| row.label == "restir gi short history")
+            .map(|row| row.bytes)
+            .collect();
+        (before, after, short)
+    };
+    let (off_before, off_after, off_short) = run(0.0);
+    let (on_before, on_after, on_short) = run(3.0);
+    eprintln!("off {off_before:.1} -> {off_after:.1}, on {on_before:.1} -> {on_after:.1}");
+    assert!(off_short.is_empty(), "{off_short:?}");
+    assert_eq!(on_short, [80 * 48 * 4]);
+    assert!(
+        on_after < 0.95 * off_after,
+        "four frames after the sun dimmed: detector on {on_after}, off {off_after}"
+    );
 }
 
 /// Acceptance (bounded cost): a device without ray queries stays on the probe (SDF) path and

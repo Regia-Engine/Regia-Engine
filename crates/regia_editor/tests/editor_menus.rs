@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use regia_agent::extension::AgentExtension;
 use regia_agent::protocol::RpcError;
 use regia_app::prelude::*;
+use regia_editor::editor_layout::{LayoutRequest, LayoutRequests};
+use regia_editor::shell::Panel;
 use serde_json::{Value, json};
 
 fn edit_world(root: Option<&Path>) -> World {
@@ -181,6 +183,7 @@ fn menu_list_lists_every_item_with_a_registered_agent_path() {
             "editor.scene_stats",
             "editor.platform_check",
             "editor.launch_profiles",
+            "editor.tune_list",
             "editor.utility_panels",
         ]
     );
@@ -229,6 +232,12 @@ fn menu_list_lists_every_item_with_a_registered_agent_path() {
     assert_eq!(find("Help/About Regia Engine")["method"], "editor.about");
     assert_eq!(find("Window/Notes")["method"], "editor.command");
     assert_eq!(find("Window/Notes")["params"], json!({"run":"window.open_notes"}));
+    let tuning = find("Window/Live Tuning");
+    assert_eq!(tuning["method"], "editor.tune_list");
+    assert_eq!(tuning["params"], json!({"open": true}));
+    call(&mut world, "editor.tune_list", tuning["params"].clone()).expect("open Live Tuning");
+    let pending = &world.resource::<LayoutRequests>().pending;
+    assert!(pending.contains(&LayoutRequest::Open(Panel::LiveTuning)));
     assert_eq!(
         find("Window/Activity")["params"],
         json!({"run":"window.open_activity"})

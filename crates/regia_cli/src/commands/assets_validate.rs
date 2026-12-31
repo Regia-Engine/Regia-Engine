@@ -604,7 +604,7 @@ pub fn cook_validation_for(project: &Path, platform: &str, package: bool) -> Res
     if package && !config_sets_cook(project) {
         file.cook = CookGate::Fail;
     }
-    let cache = regia_asset::cooked_cache_dir(project, platform);
+    let cache = super::settled_cache_dir(project, platform);
     // Registry integrity is mandatory even when advisory cook validation is Off or Warn. With no
     // registry file this is the legacy `asset_manifest.bin` fallback (empty when there is none).
     let fallback = super::content::project_registry(&cache)?;

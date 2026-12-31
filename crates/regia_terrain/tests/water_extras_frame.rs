@@ -368,6 +368,7 @@ fn timed_draw_reports_or_declines() {
     let camera = LayerCamera {
         eye: ABOVE.eye,
         target: ABOVE.target,
+        up: [0.0, 1.0, 0.0],
         fov_y: ABOVE.fov_y,
         near: 0.1,
         far: 2000.0,

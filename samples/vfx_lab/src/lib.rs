@@ -499,6 +499,7 @@ mod tests {
                     ShapeDef::Sphere { .. } => "Sphere",
                     ShapeDef::Box { .. } => "Box",
                     ShapeDef::Cone { .. } => "Cone",
+                    ShapeDef::Ring { .. } => "Ring",
                     ShapeDef::MeshSurface { .. } => "MeshSurface",
                     ShapeDef::SkinnedMesh { .. } => "SkinnedMesh",
                 });
@@ -626,7 +627,7 @@ mod tests {
     #[test]
     fn debris_demo() {
         use regia::core::math::{Quat, Vec3};
-        use regia_physics::{ChunkDesc, ColliderShape, SpawnConfig, step::shape_to_shared_shape};
+        use regia_physics::{ChunkDesc, ColliderShape, SpawnConfig, validate_shape};
 
         // 1. Build a pre-fractured mesh: 8 box chunks around an origin.
         let chunks: Vec<ChunkDesc> = (0..8)
@@ -678,7 +679,7 @@ mod tests {
             scale: Vec3::new(8.0, 1.0, 8.0),
         };
         assert!(
-            shape_to_shared_shape(&hf_shape).is_some(),
+            validate_shape(&hf_shape),
             "heightfield shape converts for debris ground"
         );
 
@@ -686,7 +687,7 @@ mod tests {
         let box_shape = ColliderShape::Box {
             half_extents: Vec3::new(0.5, 0.5, 0.5),
         };
-        assert!(shape_to_shared_shape(&box_shape).is_some(), "box shape converts");
+        assert!(validate_shape(&box_shape), "box shape converts");
 
         let hull_shape = ColliderShape::ConvexHull {
             points: vec![
@@ -696,9 +697,6 @@ mod tests {
                 Vec3::new(0.0, -1.0, 0.5),
             ],
         };
-        assert!(
-            shape_to_shared_shape(&hull_shape).is_some(),
-            "convex hull shape converts"
-        );
+        assert!(validate_shape(&hull_shape), "convex hull shape converts");
     }
 }

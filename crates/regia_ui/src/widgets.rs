@@ -68,7 +68,9 @@ impl Default for Slider {
 impl Slider {
     /// Clamped, stepped value from a `0..1` fraction.
     ///
-    /// Reversed ends are sorted; non-finite ends yield 0 (authored data may hold either).
+    /// Steps are multiples of `step`; when the lower end is not one, they count from the lower end,
+    /// so that end stays reachable. Reversed ends are sorted; non-finite ends yield 0 (authored data
+    /// may hold either).
     pub fn value_at_fraction(&self, fraction: f32) -> f32 {
         // Check the ends before sorting: `f32::min` drops a single NaN end silently.
         if !self.min.is_finite() || !self.max.is_finite() {
@@ -82,7 +84,13 @@ impl Slider {
         };
         let mut v = lo + (hi - lo) * fraction;
         if self.step > 0.0 && self.step.is_finite() {
-            v = (v / self.step).round() * self.step;
+            let on_step = (lo / self.step).round() * self.step;
+            let base = if (on_step - lo).abs() <= self.step * 1.0e-4 {
+                0.0
+            } else {
+                lo
+            };
+            v = base + ((v - base) / self.step).round() * self.step;
         }
         // A range wider than `f32::MAX` overflows to infinity: fall back to the low end.
         if v.is_finite() { v.clamp(lo, hi) } else { lo }
@@ -98,12 +106,19 @@ impl Slider {
         self.value_at_fraction((value - self.min.min(self.max)) / span)
     }
 
-    /// The `0..1` fraction of the current value.
+    /// The `0..1` fraction of the current value, from the lower end as in
+    /// [`Slider::value_at_fraction`]; `0` when a field is not finite.
     pub fn fraction(&self) -> f32 {
-        if (self.max - self.min).abs() < 1e-6 {
+        let (lo, hi) = (self.min.min(self.max), self.min.max(self.max));
+        if hi - lo < 1e-6 {
             return 0.0;
         }
-        ((self.value - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+        let fraction = (self.value - lo) / (hi - lo);
+        if fraction.is_finite() && self.min.is_finite() && self.max.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -326,9 +341,18 @@ fn sync_tab_bar_children(world: &mut World) {
                     let mut classes = world.get::<Classes>(child).cloned().unwrap_or_default();
                     classes.0.retain(|class| class != "primary");
                     if want_primary {
-                        classes.0.push("primary".into());
+                        // Before `tab`: the theme's `Tabs` type wins over the button looks.
+                        let at = classes.0.iter().position(|class| class == "tab");
+                        let at = at.unwrap_or(classes.0.len());
+                        classes.0.insert(at, "primary".into());
                     }
-                    world.entity_mut(child).insert(classes);
+                    let mut tab = world.entity_mut(child);
+                    tab.insert(classes);
+                    if want_primary {
+                        tab.insert(Selected);
+                    } else {
+                        tab.remove::<Selected>();
+                    }
                     world.resource_mut::<LayoutDirty>().mark();
                 }
             }
@@ -343,7 +367,7 @@ fn sync_tab_bar_children(world: &mut World) {
             };
             let mut classes = vec!["button".to_owned(), "tab".to_owned()];
             if i == active {
-                classes.push("primary".into());
+                classes.insert(1, "primary".into());
             }
             let child = world
                 .spawn((
@@ -373,6 +397,9 @@ fn sync_tab_bar_children(world: &mut World) {
                     ));
                 })
                 .id();
+            if i == active {
+                world.entity_mut(child).insert(Selected);
+            }
             world.entity_mut(entity).add_child(child);
         }
         world.resource_mut::<LayoutDirty>().mark();
@@ -520,15 +547,22 @@ fn widget_sliders(world: &mut World) {
             UiEventKind::Drag(delta) => {
                 let mut next = slider.value;
                 let span = (slider.max - slider.min).abs();
-                if span > 1e-6 {
+                if span > 1e-6 && computed.rect[2] > 0.0 {
                     next += delta[0] / computed.rect[2] * span;
                 }
                 changed.push((target, slider.value_near(next)));
             }
             UiEventKind::Click => {
-                // Jump to the click position.
-                if let Some(p) = world.resource::<UiPointer>().position() {
-                    let fraction = ((p[0] - computed.rect[0]) / computed.rect[2].max(1.0)).clamp(0.0, 1.0);
+                // Jump to the click position. A click on a world panel or a camera texture has no
+                // position here, and the window pointer is somewhere else: the value stays.
+                let tag = world.get::<crate::world_target::UiTargetNode>(target);
+                // A slider without width has no position to jump to either.
+                if computed.rect[2] > 0.0
+                    && tag.is_none_or(|t| t.window_origin.is_some())
+                    && let Some(p) = world.resource::<UiPointer>().position()
+                {
+                    let p = crate::interaction::node_space(p, tag);
+                    let fraction = ((p[0] - computed.rect[0]) / computed.rect[2]).clamp(0.0, 1.0);
                     changed.push((target, slider.value_at_fraction(fraction)));
                 }
             }
@@ -1013,15 +1047,19 @@ fn widget_virtual_controls(world: &mut World) {
         return;
     }
     let pointer = world.get_resource::<UiPointer>().cloned().unwrap_or_default();
-    let mut axes = world
-        .get_resource::<VirtualAxes>()
-        .map(|a| a.0.clone())
-        .unwrap_or_default();
+    // Built fresh: the entry of a stick that is gone goes with it.
+    let mut axes = std::collections::HashMap::new();
     // Query order follows archetypes; walk in entity order so duplicates and touch claims are
     // resolved the same way on every run.
     let mut sticks = sticks;
     sticks.sort_by_key(|e| e.to_bits());
-    let mut claimed_touches = Vec::new();
+    // Fingers that drive a stick already, then the free ones: the first finger down, then by id.
+    let mut claimed_touches: Vec<u64> = sticks
+        .iter()
+        .filter_map(|e| world.get::<VirtualStick>(*e).and_then(|s| s.touch))
+        .collect();
+    let mut touches: Vec<(u64, [f32; 2])> = pointer.touches.iter().map(|(id, p)| (*id, *p)).collect();
+    touches.sort_by_key(|(id, _)| (pointer.active_touch != Some(*id), *id));
     let mut axes_written: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Sticks under a finger, by action (the more deflected one when two share an action).
     let mut touched: std::collections::BTreeMap<String, [f32; 2]> = std::collections::BTreeMap::new();
@@ -1029,6 +1067,9 @@ fn widget_virtual_controls(world: &mut World) {
         let Some(computed) = world.get::<ComputedNode>(entity).copied() else {
             continue;
         };
+        let tag = world.get::<crate::world_target::UiTargetNode>(entity).copied();
+        // A window finger is nowhere on a world panel or a camera texture.
+        let on_window = tag.is_none_or(|t| t.window_origin.is_some());
         let Some(mut stick) = world.get_mut::<VirtualStick>(entity) else {
             continue;
         };
@@ -1040,6 +1081,7 @@ fn widget_virtual_controls(world: &mut World) {
         if let Some(touch_id) = stick.touch {
             match pointer.touches.get(&touch_id) {
                 Some(p) => {
+                    let p = crate::interaction::node_space(*p, tag.as_ref());
                     let dx = (p[0] - center[0]) / radius.max(1.0);
                     let dy = -(p[1] - center[1]) / radius.max(1.0);
                     let len = (dx * dx + dy * dy).sqrt();
@@ -1051,19 +1093,18 @@ fn widget_virtual_controls(world: &mut World) {
                     stick.value = [0.0; 2];
                 }
             }
-        } else if let Some(p) = pointer.position()
-            && pointer.active_touch.is_some()
-            && p[0] >= computed.rect[0]
-            && p[0] <= computed.rect[0] + computed.rect[2]
-            && p[1] >= computed.rect[1]
-            && p[1] <= computed.rect[1] + computed.rect[3]
-            && let Some(id) = pointer.active_touch
-            && !claimed_touches.contains(&id)
+        } else if on_window
+            && let Some((id, _)) = touches.iter().find(|(id, p)| {
+                let p = crate::interaction::node_space(*p, tag.as_ref());
+                !claimed_touches.contains(id)
+                    && p[0] >= computed.rect[0]
+                    && p[0] <= computed.rect[0] + computed.rect[2]
+                    && p[1] >= computed.rect[1]
+                    && p[1] <= computed.rect[1] + computed.rect[3]
+            })
         {
-            stick.touch = Some(id);
-        }
-        if let Some(id) = stick.touch {
-            claimed_touches.push(id);
+            stick.touch = Some(*id);
+            claimed_touches.push(*id);
         }
         let mag = |v: [f32; 2]| v[0] * v[0] + v[1] * v[1];
         if stick.touch.is_some() && !stick.action.is_empty() {
@@ -1537,5 +1578,171 @@ mod tests {
         };
         assert!(mid.replace_selection("a", crate::text_edit::EditKind::Typing));
         assert_eq!(mid.text, "a日");
+    }
+
+    /// The value of a 200 px wide slider at x 100 after one event, with the pointer at `at`.
+    fn slider_after(origin: Option<Option<[f32; 2]>>, width: f32, at: [f32; 2], kind: UiEventKind) -> f32 {
+        let mut world = World::new();
+        world.init_resource::<Messages<UiEvent>>();
+        world.insert_resource(UiPointer {
+            cursor: Some(at),
+            ..Default::default()
+        });
+        let entity = world
+            .spawn((
+                Slider {
+                    value: 0.25,
+                    min: 0.0,
+                    max: 1.0,
+                    step: 0.0,
+                },
+                ComputedNode {
+                    rect: [100.0, 0.0, width, 20.0],
+                    ..Default::default()
+                },
+            ))
+            .id();
+        if let Some(window_origin) = origin {
+            world
+                .entity_mut(entity)
+                .insert(crate::world_target::UiTargetNode {
+                    root: entity,
+                    window_origin,
+                });
+        }
+        world.write_message(UiEvent::new(entity, kind));
+        widget_sliders(&mut world);
+        world.get::<Slider>(entity).unwrap().value
+    }
+
+    #[test]
+    fn a_slider_click_reads_the_pointer_in_its_own_space() {
+        let click = |origin, at| slider_after(origin, 200.0, at, UiEventKind::Click);
+        assert_eq!(click(None, [200.0, 10.0]), 0.5);
+        // In a camera viewport that starts at x 960.
+        assert_eq!(click(Some(Some([960.0, 0.0])), [1160.0, 10.0]), 0.5);
+        // On a world panel or a camera texture the window pointer points at nothing of the slider.
+        assert_eq!(click(Some(None), [1160.0, 10.0]), 0.25);
+    }
+
+    #[test]
+    fn a_drag_on_a_slider_without_width_keeps_the_value() {
+        let after = slider_after(None, 0.0, [100.0, 10.0], UiEventKind::Drag([0.0, 1.0]));
+        assert_eq!(after, 0.25);
+    }
+
+    #[test]
+    fn a_click_on_a_slider_without_width_keeps_the_value() {
+        let after = slider_after(None, 0.0, [100.0, 10.0], UiEventKind::Click);
+        assert_eq!(after, 0.25);
+        // Half a pixel wide: its right edge is the end of the range.
+        assert_eq!(slider_after(None, 0.5, [100.5, 10.0], UiEventKind::Click), 1.0);
+    }
+
+    fn spawn_stick(world: &mut World, action: &str, x: f32) -> Entity {
+        world
+            .spawn((
+                VirtualStick {
+                    action: action.into(),
+                    radius: 50.0,
+                    ..Default::default()
+                },
+                ComputedNode {
+                    rect: [x, 0.0, 100.0, 100.0],
+                    scale: 1.0,
+                    ..Default::default()
+                },
+            ))
+            .id()
+    }
+
+    /// One finger per stick, whichever landed first anywhere on the screen.
+    #[test]
+    fn two_fingers_drive_two_sticks() {
+        let mut world = virtual_world();
+        let aim = spawn_stick(&mut world, "Aim", 800.0);
+        spawn_stick(&mut world, "Move", 0.0);
+        let mut pointer = world.resource_mut::<UiPointer>();
+        pointer.active_touch = Some(1);
+        pointer.touches.insert(1, [75.0, 50.0]);
+        widget_virtual_controls(&mut world);
+        world.resource_mut::<UiPointer>().touches.insert(2, [825.0, 50.0]);
+        for _ in 0..2 {
+            widget_virtual_controls(&mut world);
+        }
+        let axes = world.resource::<VirtualAxes>().0.clone();
+        assert_eq!((axes["Move"], axes["Aim"]), ([0.5, 0.0], [-0.5, 0.0]));
+        // A stick that is gone no longer reads as held.
+        world.despawn(aim);
+        widget_virtual_controls(&mut world);
+        let axes = &world.resource::<VirtualAxes>().0;
+        assert_eq!(axes["Move"], [0.5, 0.0]);
+        assert!(!axes.contains_key("Aim"), "{axes:?}");
+    }
+
+    /// Where two sticks overlap, a finger that drives one is not taken by the other.
+    #[test]
+    fn a_stick_leaves_another_sticks_finger_alone() {
+        let mut world = virtual_world();
+        let mut sticks = ["A", "B"].map(|action| spawn_stick(&mut world, action, 0.0));
+        // The order the sticks are walked in.
+        sticks.sort_by_key(|e| e.to_bits());
+        let [first, second] = sticks;
+        let mut pointer = world.resource_mut::<UiPointer>();
+        pointer.active_touch = Some(1);
+        pointer.touches.insert(1, [75.0, 50.0]);
+        world.get_mut::<VirtualStick>(second).unwrap().touch = Some(1);
+        widget_virtual_controls(&mut world);
+        assert_eq!(world.get::<VirtualStick>(first).unwrap().touch, None);
+        assert_eq!(world.get::<VirtualStick>(second).unwrap().value, [0.5, 0.0]);
+    }
+
+    /// The stick's rect starts at its camera's viewport; on a world panel a window finger is nowhere.
+    #[test]
+    fn a_stick_reads_touches_in_its_own_space() {
+        for (origin, value) in [(Some([960.0, 0.0]), [0.5, 0.0]), (None, [0.0, 0.0])] {
+            let mut world = virtual_world();
+            let stick = spawn_stick(&mut world, "Move", 0.0);
+            world.entity_mut(stick).insert(crate::world_target::UiTargetNode {
+                root: stick,
+                window_origin: origin,
+            });
+            let at = [origin.map_or(0.0, |o| o[0]) + 75.0, 50.0];
+            let mut pointer = world.resource_mut::<UiPointer>();
+            pointer.active_touch = Some(1);
+            pointer.touches.insert(1, at);
+            for _ in 0..2 {
+                widget_virtual_controls(&mut world);
+            }
+            assert_eq!(
+                world.get::<VirtualStick>(stick).unwrap().value,
+                value,
+                "{origin:?}"
+            );
+        }
+    }
+
+    /// The drawn fraction is the one a click there gives, on a reversed slider too.
+    #[test]
+    fn the_fraction_of_a_value_is_where_a_click_sets_it() {
+        for (min, max) in [(0.0, 10.0), (10.0, 0.0)] {
+            let mut slider = Slider {
+                value: 0.0,
+                min,
+                max,
+                step: 0.0,
+            };
+            slider.value = slider.value_at_fraction(0.25);
+            assert!((slider.fraction() - 0.25).abs() < 1e-5, "{slider:?}");
+        }
+        for (value, max) in [(f32::NAN, 1.0), (f32::INFINITY, f32::INFINITY), (0.5, f32::NAN)] {
+            let slider = Slider {
+                value,
+                min: 0.0,
+                max,
+                step: 0.0,
+            };
+            assert_eq!(slider.fraction(), 0.0, "{slider:?}");
+        }
     }
 }

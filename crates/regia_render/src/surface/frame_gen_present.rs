@@ -44,6 +44,7 @@ pub(super) struct FrameGenWindow<'a> {
     pub(super) screenshots: &'a mut crate::ScreenshotRequests,
     pub(super) handles: &'a WindowHandles,
     pub(super) focused: bool,
+    pub(super) acquire_ms: &'a mut f32,
 }
 
 /// How a window's frame went.
@@ -317,10 +318,11 @@ fn leave(window: &mut FrameGenWindow<'_>, presenter: &mut FrameGenPresenter) {
 }
 
 /// A swap-chain image, or the reason there is none (`Err(true)` = the surface is lost).
-fn acquire(surface: &mut WindowSurface) -> Result<wgpu::SurfaceTexture, bool> {
+fn acquire(surface: &mut WindowSurface, acquire_ms: &mut f32) -> Result<wgpu::SurfaceTexture, bool> {
     use regia_core::telemetry::{self, Counter};
-    let _acquire = tracing::info_span!("acquire").entered();
-    match surface.surface.get_current_texture() {
+    let (image, ms) = super::timed_acquire(&surface.surface);
+    *acquire_ms += ms;
+    match image {
         wgpu::CurrentSurfaceTexture::Success(frame) => Ok(frame),
         wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
             surface.needs_configure = true;
@@ -339,7 +341,8 @@ fn acquire(surface: &mut WindowSurface) -> Result<wgpu::SurfaceTexture, bool> {
             telemetry::add(Counter::SurfaceTimeout, 1);
             Err(false)
         }
-        wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => {
+        wgpu::CurrentSurfaceTexture::Occluded => Err(false),
+        wgpu::CurrentSurfaceTexture::Validation => {
             telemetry::add(Counter::SurfaceOther, 1);
             Err(false)
         }
@@ -628,6 +631,7 @@ fn render_tick(
     }
     window.runtime.0.retain_occlusion_views(frame.views.len());
     window.runtime.0.set_occlusion_view(*view_index);
+    window.runtime.0.set_next_view_up(frame.view_up(*view_index));
     window
         .runtime
         .0
@@ -756,7 +760,7 @@ fn render_tick(
     let output_view = presenter.passes.output_view().cloned();
     let debug = settings.debug_view && generated_at.is_some();
     if let (Some(at), Some(generated), false) = (generated_at, output_view.as_ref(), debug) {
-        let image = match acquire(window.surface) {
+        let image = match acquire(window.surface, window.acquire_ms) {
             Ok(image) => image,
             Err(lost) => {
                 outcome.lost = lost;
@@ -809,7 +813,7 @@ fn render_tick(
     }
 
     // ---- The rendered frame, or under the debug view the generated one again ----
-    let image = match acquire(window.surface) {
+    let image = match acquire(window.surface, window.acquire_ms) {
         Ok(image) => image,
         Err(lost) => {
             outcome.lost = lost;

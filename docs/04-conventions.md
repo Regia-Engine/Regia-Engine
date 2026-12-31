@@ -70,13 +70,13 @@ allocator (ADR-3291). `clippy::undocumented_unsafe_blocks` enforces the comment 
 | Crate | Reason |
 |---|---|
 | regia_platform | Raw window handles, Android JNI, `AChoreographer` and `AAssetManager`, the native crash handler and its signal-safe syscalls (on macOS also the Mach calls of the crash record, ADR-10151), Windows HID, registry and file-identity calls, `SetConsoleCtrlHandler` (`console_ctrl`, ADR-1886), thread priority and clock syscalls |
-| regia_render | `libc` thread priority, process age and `atexit` (`platform/`), the experimental-features token (`hwrt`), the VRAM query through wgpu-hal (`quality`), the driver pipeline-cache blob (`pipeline_cache`), the Metal device's allocated size through wgpu-hal (`platform/macos.rs`, ADR-5860; `platform/ios.rs`, ADR-10913); wrapping an OpenXR swapchain VkImage and opening the shared Vulkan instance and device (`xr_vulkan`, ADR-10502); borrowing native display/window handles for a one-shot X11, Wayland or GDI boot present (ADR-13209) |
-| regia_editor | `libloading` for game and extension libraries, in `hot_reload/load.rs` and `extension/load.rs` only; the hot-reload dynamic-std probe FFI (Windows `K32` module enumeration, macOS dyld image list) in `hot_reload/load.rs` (ADR-5413); the cancelled-build tree kill on Windows (a `KILL_ON_JOB_CLOSE` job object around cargo) in `hot_reload/build_game.rs`, and its test-only process-exit-code read (ADR-7340); the native macOS menu bar's Objective-C action/validation class, AppKit menu calls, and `applicationShouldTerminate:` delegate method registration (`os_input_macos.rs`, compiled on macOS only, ADR-10152, ADR-13682) |
+| regia_render | `libc` thread priority, process age and `atexit` (`platform/`), the experimental-features token (`hwrt`), the VRAM query through wgpu-hal (`quality`), the driver pipeline-cache blob (`pipeline_cache`), the Metal device's allocated size through wgpu-hal (`platform/macos.rs`, ADR-5860; `platform/ios.rs`, ADR-10913); wrapping an OpenXR swapchain VkImage and opening the shared Vulkan instance and device (`xr_vulkan`, ADR-10502); borrowing native display/window handles for a one-shot X11, Wayland or GDI boot present (ADR-13209); the MetalFX scalers on wgpu-hal's raw Metal device, textures and command buffer (`upscaler/vendor/metalfx/native.rs`, ADR-16909) |
+| regia_editor | `libloading` for game and extension libraries, in `hot_reload/load.rs` and `extension/load.rs` only; the hot-reload dynamic-std probe FFI (Windows `K32` module enumeration, macOS dyld image list) in `hot_reload/load.rs` (ADR-5413); the cancelled-build tree kill on Windows (a `KILL_ON_JOB_CLOSE` job object around cargo) in `hot_reload/build_game.rs`, and its test-only process-exit-code read (ADR-7340); the native macOS menu bar's Objective-C action/validation class, AppKit menu calls, and `applicationShouldTerminate:` delegate method registration (`os_input_macos.rs`, compiled on macOS only, ADR-10152, ADR-13682); process-start times (`GetProcessTimes`, `proc_pidinfo`) and Linux `posix_fadvise` / `mincore` page eviction in `launch_timing.rs` (ADR-16417) |
 | regia_asset | `memmap2` mapping (`pak`) |
-| regia_core | Counting `GlobalAlloc` wrapper for memory diagnostics (dev-only feature, `specs/10` § 3.3); code residency `libc` calls (ADR-125); the thread CPU clock, `profiling::thread_cpu_time` (ADR-214) |
+| regia_core | Counting `GlobalAlloc` wrapper for memory diagnostics (dev-only feature, `specs/10` § 3.3); code residency `libc` calls (ADR-125); the thread CPU clock, `profiling::thread_cpu_time` (ADR-214); `GetFileType` on an open file, Windows only (`platform/windows.rs`, ADR-16830) |
 | regia_media | FFI to media decoders and encoders (ADR-1593). The crate exists since ADR-1670 (spec 50 milestone 1: demuxer, isolation seam, player, reference raw codecs) and module-level opt-outs for codec FFI only: `opus` and `voice_opus` (`unsafe-libopus`; `voice_opus` behind feature `voice-opus`, ADR-1911); `av1` uses `rav1d`'s safe API, ADR-1869; `encode::opus` (the Opus encoder of `media-encode`, `unsafe-libopus`; `encode::av1` uses `rav1e`'s safe API), ADR-3369 |
 | regia_dlss | FFI to NVIDIA's NGX (DLSS Super Resolution) and wgpu-hal raw Vulkan handles; only the module compiled when the SDK is linked (`ngx.rs`) uses `unsafe` (ADR-2002) |
-| regia | `regia::android_main!`: `#[unsafe(no_mangle)]` on the generated `android_main`, under a local `#[allow(unsafe_code)]` (ADR-012) |
+| regia_internal | `regia::android_main!`: `#[unsafe(no_mangle)]` on the generated `android_main`, under a local `#[allow(unsafe_code)]` (ADR-012; moved from `regia` with the facade split, ADR-15801) |
 | regia_framework | `export_game!` and `regia::extension!`: `#[unsafe(no_mangle)]` on the generated library entry points, under a local `#[allow(unsafe_code)]` (`specs/20` § 2, `specs/57` § 2.8) |
 | lookdev | `chase::page_out_self`, one `madvise(MADV_PAGEOUT)` per mapping in the overlay chase bench (ADR-2086) |
 | regia_net | Windows DACL calls for private files (`private_file`: identity keys and known hosts, ADR-4828; `windows_acl`: admin tokens), and the native-crash exit code 70 (`server_host::crash`, spec 76 § 5). UDP socket buffers and the DSCP EF mark (`socket_opts`: `SO_RCVBUF`, `SO_SNDBUF`, `IP_TOS` / `IPV6_TCLASS`, ADR-7998); the scheduler-sockets work item's `SocketReport::configure` (buffer sizes, read-back, DSCP) through `setsockopt`/`getsockopt` in `socket/platform/{unix,windows}.rs` (ADR-8407) |
@@ -86,12 +86,15 @@ allocator (ADR-3291). `clippy::undocumented_unsafe_blocks` enforces the comment 
 | regia_test_utils | Test-only: one `#[cfg(test)]` module of `hwrt.rs` replaces `REGIA_REQUIRE_RAY_QUERIES` with `std::env::set_var` under its own lock (ADR-4926); nothing ships from this crate (ADR-5667) |
 | regia_world | Test-only: the `#[cfg(test)]` counting `GlobalAlloc` in `lib.rs` (`alloc_count`) that the unit tests' steady-state allocation checks run under; it forwards to `System` and is not in any shipped build (ADR-5667) |
 | regia_agent | The local transport's Win32 named pipe FFI (`CreateNamedPipeW`, `ConnectNamedPipe`, `ReadFile`, `WriteFile`, overlapped I/O), confined to `platform/windows.rs` under a module-level `#[allow(unsafe_code)]` (ADR-5878, ADR-7386) |
+| regia_agent_content | On Unix, `kill` with signal 0, the liveness probe of another endpoint's process (`endpoint_conflict.rs`, ADR-16730; moved out of `regia_agent` with its module, ADR-17672) |
 | regia_asset_pipeline | Test-only: the `#[cfg(test)]` `reference` module of `gltf_meshopt.rs` calls the meshopt codec's C functions as the reference for the two ported decoders (ADR-3016, ADR-7386); nothing ships from it |
 | regia_phys_core | The FTZ/DAZ guard (`fpu`): `stmxcsr`/`ldmxcsr` on x86-64 and `mrs`/`msr fpcr` on aarch64, the only way to read and reset a sim thread's floating-point environment, under a module-level `#[allow(unsafe_code)]` (ADR-8013; moved from `regia_detsim` by ADR-14144) |
 | regia_detsim | The profiling thread CPU clock in `platform/<os>.rs`: `clock_gettime`/`clock_getres(CLOCK_THREAD_CPUTIME_ID)` on Linux, Android and macOS, `GetThreadTimes`/`GetSystemTimeAdjustment` on Windows, each under a function-level `#[allow(unsafe_code)]` with its reason; the value is never hashed (ADR-8498, ADR-10139) |
 | regia_xr | Dynamic load of the OpenXR loader (`Entry::load`) in `openxr_backend.rs` only, behind feature `openxr-loader` and not on Android (ADR-10428) |
 | regia_input | iOS only: the GameController framework through `objc2-game-controller` (property reads on `GCController` / `GCExtendedGamepad`, which the bindings mark `unsafe`), confined to the `backend` module of `gamepad_ios.rs` under a module-level `#[allow(unsafe_code)]` (ADR-10925) |
 | regia_audio | iOS only: `AVAudioSession` through `objc2-avf-audio` (category, activation, route, the interruption observer), confined to the `apple` module of `platform/ios_session.rs` under a module-level `#[allow(unsafe_code)]` (ADR-10925). Windows only: one `SetThreadPriority(GetCurrentThread(), …)` call, the MMCSS fallback in `platform/windows_mmcss.rs` (ADR-12393) |
+| regia_app | The deterministic parallel schedule executor (`det_parallel.rs` only, module-level `#[allow(unsafe_code)]`): `System::run_unsafe` to run access-disjoint systems of one wave on pool threads, and `SystemSchedule::systems_mut` to reach the executable systems; both are `unsafe` in bevy_ecs with no safe form for a custom `SystemExecutor` (ADR-16078) |
+| regia_handoff | iOS only: Objective-C calls into Foundation, UIKit, AVFoundation and QuartzCore through `objc2` (`NSURLIsExcludedFromBackupKey`, `AVCaptureSession` QR scanner, `UIApplication` background task, `openURL` / `openURLContexts` delegate hooks) and `libSystem` DNS-SD Bonjour browsing, confined to `platform/ios.rs` under a module-level `#[allow(unsafe_code)]` (ADR-16560) |
 
 Adding a crate to this list requires an ADR. Everything else in the workspace has no `unsafe` in `src`, and there is no
 `transmute` of GPU data, no raw-pointer arena and no hand-written `Pod` impl anywhere in it (GPU data goes through
@@ -183,8 +186,122 @@ Each one follows these rules on top of the policy above:
 
 - Platform-specific code lives in `platform/<os>.rs` modules selected with `#[cfg(target_os = ...)]`
   behind a common trait or function signature. No scattered `cfg`s in gameplay-facing code.
-- "Desktop" = `not(target_os = "android")` until iOS exists; use the alias `cfg(desktop)` defined via
-  a build script / `cfg_aliases` if it reduces noise (ADR required for new build deps).
+- A crate that needs the same platform split in more than a handful of places moves that job behind the
+  `regia_platform` seam (one function signature, one arm per platform) instead of repeating the `cfg` at every
+  site. The seam is also where every procfs and sysfs read lives: a `"/proc/..."` or `"/sys/..."` path above
+  `regia_platform` is a lint failure (§ 8.3).
+
+### 8.1 One spelling per platform set (ADR-15360)
+
+The supported targets are Linux, FreeBSD, Android, macOS, iOS, Windows and the web (`wasm32-unknown-unknown`). A
+platform predicate is written from seven atoms, always in this order: `target_os = "linux"`,
+`target_os = "freebsd"`, `target_os = "android"`, `target_os = "macos"`, `target_os = "ios"`, `windows`,
+`target_arch = "wasm32"`. One more atom, `unix`, names the first five together.
+
+- **Windows is `windows`.** Never `target_os = "windows"` or `target_family = "windows"`.
+- **`unix` means "any Unix, POSIX calls only".** Use it for code that needs nothing beyond calls all five Unix
+  targets have (`statvfs`, `kill`, file modes, Unix sockets). Code that needs a Linux kernel interface, an ELF
+  desktop or an Apple framework names its targets. Never `target_family = "unix"`.
+- **Apple is the two OS names**, `any(target_os = "macos", target_os = "ios")`. Never `target_vendor = "apple"`.
+- **A set of several targets is `any(..)` of its atoms in the order above**, written exactly as its row in the table
+  below. `not(..)` of a row is the sanctioned spelling of the complement. Platform atoms are not combined with
+  `all(..)`: `all(unix, not(target_os = "macos"))` is written as the `any(..)` list of the targets it selects.
+- **Other atoms combine freely.** `feature`, `test`, `target_env`, `target_pointer_width`, `debug_assertions`, another
+  `target_arch` and the build-script names (`has_window`, `sanitizer_compat`) are not platform atoms:
+  `all(test, target_os = "linux")` and `all(has_window, any(target_os = "linux", target_os = "freebsd"))` are fine.
+  When a test-only predicate is long enough that rustfmt breaks it after `all(`, give `test` its own `#[cfg(test)]`
+  attribute above the platform attribute: the unsafe inventory test (`xtask/tests/unsafe_policy.rs`) tells test items
+  by an attribute that opens with `#[cfg(test)]` or `#[cfg(all(test`, and counts the item as shipped code otherwise.
+- **A fallback arm is `not(any(unix, windows))`**, never a list of what is left over, so it stays the catch-all
+  for a target outside the seven.
+- **No `cfg_aliases`, no build-script names for platform sets.** A spelled-out predicate can be found with `grep`, is
+  checked by the compiler's `check-cfg`, and costs no build script. An alias needs a build script in every crate that
+  uses it: of the 62 crates under `crates/`, 44 carry platform `cfg`s and 37 of those have no build script today,
+  so aliases would add up to 37 build scripts, each compiled and run before its crate.
+- **The table is the registry.** A change that needs a set not listed here adds the row to this table and to
+  `SANCTIONED` in `xtask/src/platform_cfg.rs` in the same change, with what the set is for. `vendor/` keeps its
+  upstream spelling and is not linted.
+
+| set | spelling | targets it selects |
+|---|---|---|
+| Linux only | `target_os = "linux"` | linux |
+| FreeBSD only | `target_os = "freebsd"` | freebsd |
+| Android only | `target_os = "android"` | android |
+| macOS only | `target_os = "macos"` | macos |
+| iOS only | `target_os = "ios"` | ios |
+| Windows | `windows` | windows |
+| the web | `target_arch = "wasm32"` | web |
+| any Unix (POSIX calls) | `unix` | linux, freebsd, android, macos, ios |
+| Linux or FreeBSD desktop (X11 and Wayland, ELF shared objects, evdev) | `any(target_os = "linux", target_os = "freebsd")` | linux, freebsd |
+| Linux kernel (Linux or Android) | `any(target_os = "linux", target_os = "android")` | linux, android |
+| Apple | `any(target_os = "macos", target_os = "ios")` | macos, ios |
+| the BSD kernels (socket options, routing sysctl) | `any(target_os = "freebsd", target_os = "macos", target_os = "ios")` | freebsd, macos, ios |
+| phones and tablets | `any(target_os = "android", target_os = "ios")` | android, ios |
+| FreeBSD or Android (its `not(..)` is the gilrs gamepad targets) | `any(target_os = "freebsd", target_os = "android")` | freebsd, android |
+| Android or macOS (in-process crash handler) | `any(target_os = "android", target_os = "macos")` | android, macos |
+| Unix except Apple | `any(target_os = "linux", target_os = "freebsd", target_os = "android")` | linux, freebsd, android |
+| Linux, Android or macOS | `any(target_os = "linux", target_os = "android", target_os = "macos")` | linux, android, macos |
+| Unix except iOS (processes and signals) | `any(target_os = "linux", target_os = "freebsd", target_os = "android", target_os = "macos")` | linux, freebsd, android, macos |
+| Unix except Android | `any(target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "ios")` | linux, freebsd, macos, ios |
+| the desktops (the agent's local transport) | `any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows)` | linux, freebsd, macos, windows |
+| Linux, FreeBSD or macOS (the Unix desktops) | `any(target_os = "linux", target_os = "freebsd", target_os = "macos")` | linux, freebsd, macos |
+| Linux or Windows | `any(target_os = "linux", windows)` | linux, windows |
+| Linux, FreeBSD or Windows (the PC desktops) | `any(target_os = "linux", target_os = "freebsd", windows)` | linux, freebsd, windows |
+| Linux, Android or Windows | `any(target_os = "linux", target_os = "android", windows)` | linux, android, windows |
+| Linux, macOS or Windows (raw HID) | `any(target_os = "linux", target_os = "macos", windows)` | linux, macos, windows |
+| the Vulkan backend's targets | `any(target_os = "linux", target_os = "freebsd", target_os = "android", windows)` | linux, freebsd, android, windows |
+| Linux, Android, macOS or Windows (OS keymap, crash handler, accessibility adapter) | `any(target_os = "linux", target_os = "android", target_os = "macos", windows)` | linux, android, macos, windows |
+| Unix or Windows (its `not(..)` is the fallback arm) | `any(unix, windows)` | linux, freebsd, android, macos, ios, windows |
+| Android or the web (its `not(..)` is the shared desktop module: the desktops and iOS) | `any(target_os = "android", target_arch = "wasm32")` | android, web |
+| iOS or the web | `any(target_os = "ios", target_arch = "wasm32")` | ios, web |
+| Android, iOS or the web (its `not(..)` is the desktops) | `any(target_os = "android", target_os = "ios", target_arch = "wasm32")` | android, ios, web |
+| Android, macOS or the web | `any(target_os = "android", target_os = "macos", target_arch = "wasm32")` | android, macos, web |
+
+`cargo xtask platform-cfg --print-policy` prints these rows from the lint's own table.
+
+### 8.2 An arm that cannot do the work says so (ADR-15360)
+
+A platform arm that cannot do the job returns the same typed "unavailable" value the other platforms use for that
+job (`None`, `ServiceError::Unsupported`, `io::ErrorKind::Unsupported`, an empty list): never a made-up success, a
+zero that reads as a measurement, or a default that reads as an answer. Each such arm is a row of the port
+inventory (`docs/freebsd-port-inventory.md` for FreeBSD), so what a platform cannot do is listed in one place and
+callers can be checked against it. Examples in `regia_platform`: `process_memory_limit_bytes` is `None` on FreeBSD
+(no cgroups), `shutdown_listener` is `ErrorKind::Unsupported` on FreeBSD (`shutdown(2)` refuses a listening socket
+there), `EvdevGamepads::open` is `ServiceError::Unsupported` on every platform but FreeBSD.
+
+### 8.3 Child processes need no bash and no GNU tools (ADR-15360)
+
+A stock FreeBSD install has no bash, and its `sed`, `grep`, `find`, `tar`, `stat` and `date` are the BSD ones; macOS
+has the same tool family. So what the engine, the CLI, `xtask` and the shipped scripts run is either the program
+itself (`Command::new` with arguments, the first choice) or POSIX `sh`:
+
+- **`sh`, never `bash`.** No `[[ ]]`, arrays, `<( )`, `&>`, `source` or `local`; `set -o pipefail` only behind a
+  probe (`if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi`).
+- **Flags both tool families have.** Not `sed -i` without a suffix, `grep -P`, `readlink -f`, `stat -c`, `date -d`,
+  `cp --reflink`, `find -printf`, `xargs -r`, `base64 -w` or GNU `tar`'s long options; do that work in Rust.
+- **Tests ask for the process, not for `/proc`.** `regia_test_utils::process::process_running(pid)` answers on every
+  Unix. A test of an operator's bash script returns early with a message when
+  `regia_test_utils::process::installed("bash")` is false.
+
+`xtask/tests/shell_portability.rs` scans the Rust sources and the shipped `.sh` files for these; the justified uses
+are the rows of `docs/ci/shell-portability.toml`, each with its reason. The merge gate's and the build machines' own
+scripts under `tools/` may be bash: only the Linux farm runs them.
+
+### 8.3 The lint and the inventory (`cargo xtask platform-cfg`, ADR-15360)
+
+- `cargo xtask platform-cfg` fails on a platform spelling outside the table and on a procfs or sysfs path literal
+  outside `crates/regia_platform`. It is a one-sided ratchet per crate against the `BASELINE` table in
+  `xtask/src/platform_cfg.rs`: a crate above its row fails, a crate below it passes and is told the lower number to
+  write down, a crate without a row is at zero. `regia_platform` and `regia_core` are at zero spellings.
+  `-p <crate>` limits the run, `--list` prints every hit, `--census` every distinct predicate with its count,
+  `--fix -p <crate>` rewrites the hits that have a sanctioned spelling selecting the same targets.
+- `cargo xtask platform-cfg --write` regenerates `docs/freebsd-port-inventory.md`: every line that names Linux in a
+  `cfg`, every predicate that mixes `unix` with an OS name, every procfs or sysfs literal and every `Cargo.toml`
+  target table that names Linux or `unix`, each in exactly one class with the recipe for that class. A site no rule
+  classifies fails the command. `--check-inventory` fails when the checked-in file differs from a fresh run; run
+  `--write` after a change that adds, removes or moves such a site.
+- A change that touches `cfg(target_os = "freebsd")` code, or widens a predicate to include FreeBSD, runs the FreeBSD
+  cross-check of `docs/06-testing-and-ci.md` § 8 on its Linux build host.
 
 ## 9. Documentation
 
@@ -194,8 +311,10 @@ Each one follows these rules on top of the policy above:
 - User guide: `book/` (mdBook) started in M18 (engine-stable), completed in M20; each editor workflow gets a page with screenshots.
 - Agent guide: `book/agents/` grows from M2 — one page per feature as it lands (`AGENTS.md` § 1.8, `specs/23` § 4).
 - Release fragments (ADR-2312): each change writes `docs/releases/unreleased/<lane>.md` with New / Changed / Fixed /
-  Upgrade / Known issues, every host-visible API change under Upgrade, and no version in the file name. At a tag
-  the fragments become `docs/releases/v<tag>.md`; `docs/releases/README.md` has the steps.
+  Upgrade / Known issues, every host-visible API change under Upgrade, and no version in the file name. A change to a
+  theme type, a file format, or the agent protocol or tool wire may explain itself under an optional `## Theme types`,
+  `## Formats` or `## Agent protocol and tool wire`, the fixed sections of a weekly note (ADR-16634). At a tag
+  the fragments become `docs/releases/<tag>.md`; `docs/releases/README.md` has the steps.
 
 ## 10. Commits
 
@@ -204,8 +323,13 @@ messages for golden-image re-blesses state what visibly changed and why.
 
 ## 11. Preflight: the gate's cheap checks before you submit
 
-`cargo xtask preflight` runs the merge gate's cheap checks in the gate's order and stops at the first failure with
-a short summary (the failing step, its last 40 lines, the command, and the fix when there is one):
+`cargo xtask preflight` runs the merge gate's cheap checks and stops at the first failure with
+a short summary of the failing step, its last 40 lines, the command and the fix when there is one.
+
+When `--changed` selects one or more packages, `spdx --check`, `check-formats` and `adr-index --check`
+run once, immediately after the book fence check. A stale input then fails before Clippy, rustdoc
+or the book examples compile. Workspace runs and changes that select no packages keep the order
+below. Use `--list` to see the actual order and `--keep-going` to see all failures (ADR-17339).
 
 1. Conflict markers: no `.rs`, `.toml`, `.md` or `.wgsl` file (tracked, or untracked and not ignored) has a line
    that starts with a merge-conflict marker. The build machines gate refuses such a commit before it builds.
@@ -225,7 +349,10 @@ a short summary (the failing step, its last 40 lines, the command, and the fix w
    public item of a stable crate; `docs/api-snapshots/README.md`). A public item leaves the API only after a
    `#[deprecated(since, note)]` window (one minor release before 1.0, two after) listed in the release fragment's
    Upgrade section; a deliberate break is recorded with `--update --breaking` and `docs/api-review.md` "API policy"
-   says what counts as public (ADR-2527), `comment-lint --check` (§ 16), `check-partner-names` (§ 17)
+   says what counts as public (ADR-2527), `comment-lint --check` (§ 16), `check-partner-names` (§ 17),
+   `check-process-starts` and `check-supply` (how shipped code starts programs; CI downloads and installer scripts;
+   `docs/specs/21-tooling-and-packaging.md` § 10, ADR-16852), `check-mpl` (no copied or vendored third-party MPL
+   source; `docs/03-workspace-and-dependencies.md` § 4f, ADR-16920)
 7. `check-features`: the feature matrix (below; skip it with `--no-features`)
 8. `cargo test --workspace --no-run` (skip it with `--no-build`)
 
@@ -274,9 +401,10 @@ limits rustc jobs per row, `--set NAME` runs one row, `--packages a,b` the rows 
 | | `regia_dlss` | `sdk` over the NGX check stub (`REGIA_DLSS_CHECK_STUB=1`, cfg `regia_dlss_linked`), `sdk` without an SDK; both with tests |
 | | `regia_steam` | `steamworks` with tests |
 | | `regia_media` | `video,voice-opus`, `av1`, `opus`, `vorbis` (each with tests), `av1-nasm` (only with `nasm` on PATH) |
-| | `regia_agent` | defaults off (no XR), `dcc-feed`, `dcc-feed-assets`, `reference-trace,test-hooks`, `denoise` |
-| | others | `regia_pt` `denoise` / `lightmap-gpu`, `regia_cli` `lightmap-gpu`, `regia_editor` `hot-dylib`, `regia_core` `tracy`, `regia_physics` `physics2d,physics-cross-platform-determinism`, `regia_platform` bare / `accesskit`, `regia_ui` `accesskit`, `regia_crash` `tls`, `regia_asset` bare / `content-http,dev-assets`, `regia_net` bare / `voice`, `regia_ai` bare / `spatial-query-probe`, `regia_procgen` `pipeline`, `regia_framework` bare / `net,functional-tests`, `regia_input`, `regia_ecs`, `regia_app` bare |
-| umbrella | `regia` | `--no-default-features --features client` (a shipping game), then one feature at a time over the defaults: `lua`, `xr`, `media`, `media-codecs,voice-opus`, `steam`, `crash`, `net`, `voice-net`, `physics2d`, `frame-gen`, `dlss`, `content-http`, `accesskit`, `dev-assets`, `dcc-feed`; `media-codecs-asm` (with `nasm`), `static-dxc` (Windows) |
+| | `regia_audio` | `voice-denoise-rnn` with tests |
+| | `regia_agent` | defaults off (no XR), `dcc-feed`, `dcc-feed-assets`, `compact-surface`, `reference-trace,test-hooks`, `denoise` |
+| | others | `regia_pt` `denoise` / `lightmap-gpu`, `regia_cli` `lightmap-gpu`, `regia_editor` `hot-dylib` / `mocap_detector`, `regia_asset_pipeline` `mocap_detector`, `regia_core` `tracy`, `regia_physics` `physics2d,physics-cross-platform-determinism`, `regia_platform` bare / `accesskit`, `regia_ui` `accesskit`, `regia_crash` `tls`, `regia_asset` bare / `content-http,dev-assets`, `regia_net` bare / `voice`, `regia_ai` bare / `spatial-query-probe`, `regia_procgen` `pipeline`, `regia_framework` bare / `net,functional-tests`, `regia_input`, `regia_ecs`, `regia_app` bare |
+| umbrella | `regia` | `--no-default-features --features client` (a shipping game), then one feature at a time over the defaults: `lua`, `xr`, `media`, `media-codecs,voice-opus`, `voice-denoise-rnn`, `steam`, `crash`, `net`, `voice-net`, `physics2d`, `frame-gen`, `dlss`, `content-http`, `accesskit`, `dev-assets`, `dcc-feed`; `media-codecs-asm` (with `nasm`), `static-dxc` (Windows) |
 | all at once | `regia` | every compatible feature together, `server` included (`REGIA_ALL`); not `static-dxc` or `media-codecs-asm` |
 
 A row whose host need is unmet (a tool not on `PATH`, another OS) is reported as skipped with the reason, not failed.

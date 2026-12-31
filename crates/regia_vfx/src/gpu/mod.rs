@@ -20,9 +20,13 @@
 //! this through [`regia_render::TranslucentLayer`] (see [`crate::runtime`]); the offscreen
 //! reference consumer is [`crate::offscreen::VfxHarness`].
 
+pub(crate) mod art;
 pub mod bounds;
 pub mod events;
+pub mod graph_draw;
 pub mod layout;
+#[cfg(test)]
+mod mesh_depth;
 pub mod mesh_draw;
 pub mod radix_sort;
 pub mod shaders;
@@ -38,7 +42,7 @@ use regia_render::{RenderDevice, TrackedDevice};
 
 use shaders::{
     BILLBOARD, COMMON, CUBE_VERT, DECAL, LUT_FNS, MESH_PARTICLE, PARTICLE_RENDER_BINDINGS, SIM_BINDINGS,
-    SIM_ENTRY, TRAIL,
+    SIM_ENTRY, TRAIL, WATER_SURFACE_BINDINGS,
 };
 
 pub use warm::{VfxWarmReport, vfx_warm_job, warm_shared};
@@ -46,14 +50,15 @@ pub use warm::{VfxWarmReport, vfx_warm_job, warm_shared};
 pub use layout::{
     COUNTER_ADDITIVE, COUNTER_ALIVE, COUNTER_ALPHA, COUNTER_COUNT, COUNTER_MESH, DecalGpu, DecalTileGpu,
     EmitterGpu, FrameGpu, MAX_DECALS, MAX_EMITTERS, MAX_SPAWN_JOBS, SpawnJobGpu, TrailVertex,
+    WaterSurfaceGpu,
 };
 
-use crate::curves::CurveLut;
+use crate::curves::{CURVE_SAMPLES, CurveLut, MAX_CURVES};
 
 /// Size in bytes of the GPU scalar-curve buffer.
-const CURVE_SCALAR_BYTES: u64 = 64 * 1024;
+const CURVE_SCALAR_BYTES: u64 = (MAX_CURVES * CURVE_SAMPLES) as u64 * 4;
 /// Size in bytes of the GPU color-curve buffer.
-const CURVE_COLOR_BYTES: u64 = 16 * 1024 * 16;
+const CURVE_COLOR_BYTES: u64 = (MAX_CURVES * CURVE_SAMPLES) as u64 * 16;
 
 /// Whether a curve LUT of these byte sizes fits the GPU curve buffers (`write_buffer` panics
 /// on an oversized slice, which aborts a shipping build).
@@ -101,15 +106,20 @@ pub fn shader_sources() -> Vec<(String, String)> {
         events::emit_source(),
         (
             "vfx particle render".to_string(),
-            format!("{COMMON}{PARTICLE_RENDER_BINDINGS}{LUT_FNS}{BILLBOARD}"),
+            format!("{COMMON}{PARTICLE_RENDER_BINDINGS}{WATER_SURFACE_BINDINGS}{LUT_FNS}{BILLBOARD}"),
         ),
         (
             "vfx mesh particle render".to_string(),
-            format!("{COMMON}{PARTICLE_RENDER_BINDINGS}{LUT_FNS}{CUBE_VERT}{MESH_PARTICLE}"),
+            format!(
+                "{COMMON}{PARTICLE_RENDER_BINDINGS}{WATER_SURFACE_BINDINGS}{LUT_FNS}{CUBE_VERT}{MESH_PARTICLE}"
+            ),
         ),
         ("vfx mesh bucket".to_string(), mesh_draw::MESH_BUCKET.to_string()),
         ("vfx decal".to_string(), format!("{COMMON}{CUBE_VERT}{DECAL}")),
-        ("vfx trail".to_string(), format!("{COMMON}{TRAIL}")),
+        (
+            "vfx trail".to_string(),
+            format!("{COMMON}{WATER_SURFACE_BINDINGS}{TRAIL}"),
+        ),
         (
             "vfx harness".to_string(),
             include_str!("harness.wgsl").to_string(),
@@ -124,6 +134,11 @@ pub fn shader_sources() -> Vec<(String, String)> {
         ),
         // The opt-in particle bounds reduction (P-225, ADR-8355).
         bounds::bounds_source(),
+        // The particle material graph billboards (ADR-16099), with a small reference graph.
+        (
+            "vfx particle graph".to_string(),
+            graph_draw::reference_graph_source(),
+        ),
     ]
 }
 
@@ -144,16 +159,153 @@ struct ListGather {
 /// The per-target render pipelines of one color format.
 struct RenderPipes {
     billboard_haze: wgpu::RenderPipeline,
-    billboard_add: wgpu::RenderPipeline,
-    billboard_alpha: wgpu::RenderPipeline,
+    /// The additive and alpha billboards of the built-in mask (`billboard_features`).
+    billboard_builtin: BillboardPair,
+    /// Every path: draws any mix of emitters, and stands in for a mask still being built.
+    billboard_all: BillboardPair,
+    /// Masks with host art, built off the frame path the first time a frame draws one
+    /// ([`regia_render::pipeline_warm::DeferredPipeline::on_demand`]; `None` = it failed).
+    billboard_art: std::collections::HashMap<u32, ArtBillboards>,
     mesh: wgpu::RenderPipeline,
-    /// Registered mesh assets (`.vfx.ron` v8 `render.mesh`) and the bucketed cube, built with
-    /// the rest so the warm covers it (ADR-7261).
+    /// Bucketed cube (`.vfx.ron` v8), built with the rest so the warm covers it (ADR-7261).
     mesh_asset: wgpu::RenderPipeline,
-    /// Lit mesh assets' back faces, drawn before [`Self::mesh_asset`] per mesh (ADR-7285).
-    mesh_asset_back: wgpu::RenderPipeline,
+    /// Registered meshes: back face then front face of each instance, back-to-front (ADR-7285).
+    mesh_asset_faces: wgpu::RenderPipeline,
     decal: wgpu::RenderPipeline,
     trail: wgpu::RenderPipeline,
+}
+
+/// `billboard_features` bit: the built-in atlas, fireball sheet and lit-puff paths.
+const FEAT_BUILTIN: u32 = 1;
+/// `billboard_features` bit: host art (textures, flipbooks, frame blend).
+const FEAT_ART: u32 = 1 << 1;
+/// `billboard_features` bit: the lit host-art material (normal maps, particle light).
+const FEAT_ART_LIT: u32 = 1 << 2;
+/// `billboard_features` bit: premultiplied host art.
+const FEAT_ART_PREMULTIPLIED: u32 = 1 << 3;
+/// `billboard_features` bit: a cross-faded host-art flipbook (the second frame's sample).
+const FEAT_ART_BLEND: u32 = 1 << 4;
+/// `billboard_features` bit: a cross-faded flipbook sampled along its motion vectors.
+const FEAT_ART_MOTION: u32 = 1 << 5;
+
+/// The `billboard_features` bits one emitter record needs (`art[0]` holds its [`crate::art::flags`]).
+fn emitter_features(record: &EmitterGpu) -> u32 {
+    let art = record.art[0];
+    if art & crate::art::flags::TEXTURED == 0 {
+        return FEAT_BUILTIN;
+    }
+    let mut features = FEAT_ART;
+    if art & crate::art::flags::LIT != 0 {
+        features |= FEAT_ART_LIT;
+    }
+    if art & crate::art::flags::PREMULTIPLIED != 0 {
+        features |= FEAT_ART_PREMULTIPLIED;
+    }
+    // `stretch.w` is the frame-blend switch; the shader also needs two or more frames, so this
+    // keeps the sample for every emitter that can cross-fade.
+    if record.stretch[3] > 0.5 {
+        features |= FEAT_ART_BLEND;
+        if art & crate::art::flags::MOTION != 0 {
+            features |= FEAT_ART_MOTION;
+        }
+    }
+    features
+}
+
+/// The `billboard_features` mask of the allocated slots in `records`: the union of what each
+/// live emitter needs, so the specialized shader draws every one of them as the full shader
+/// would. No live emitter gives the built-in mask (nothing is drawn).
+fn billboard_features(records: &[EmitterGpu], free: &[u32]) -> u32 {
+    let mut live = [true; MAX_EMITTERS as usize];
+    for &slot in free {
+        if let Some(l) = live.get_mut(slot as usize) {
+            *l = false;
+        }
+    }
+    let mask = records
+        .iter()
+        .zip(live)
+        .filter(|(_, live)| *live)
+        .fold(0, |mask, (record, _)| mask | emitter_features(record));
+    if mask == 0 { FEAT_BUILTIN } else { mask }
+}
+
+/// The particle graph slots (`events[3]`, ADR-16099) the allocated slots in `records` draw,
+/// ascending and without repeats.
+fn graph_slots(records: &[EmitterGpu], free: &[u32]) -> Vec<u32> {
+    let mut live = [true; MAX_EMITTERS as usize];
+    for &slot in free {
+        if let Some(l) = live.get_mut(slot as usize) {
+            *l = false;
+        }
+    }
+    let mut slots: Vec<u32> = records
+        .iter()
+        .zip(live)
+        .filter(|(record, live)| *live && (1..=graph_draw::MAX_PARTICLE_GRAPHS).contains(&record.events[3]))
+        .map(|(record, _)| record.events[3])
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+/// A host-art billboard pair built on demand (`None` when the device rejected it).
+type ArtBillboards = regia_render::pipeline_warm::DeferredPipeline<Option<BillboardPair>>;
+
+/// Every `billboard_features` bit (the shader's default).
+const FEAT_ALL: u32 =
+    FEAT_BUILTIN | FEAT_ART | FEAT_ART_LIT | FEAT_ART_PREMULTIPLIED | FEAT_ART_BLEND | FEAT_ART_MOTION;
+
+/// The additive and sorted-alpha billboard pipelines of one `billboard_features` mask.
+#[derive(Clone)]
+struct BillboardPair {
+    add: wgpu::RenderPipeline,
+    alpha: wgpu::RenderPipeline,
+}
+
+/// Additive blending (`One`, `One`).
+fn additive_blend() -> wgpu::BlendState {
+    let add = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::BlendState {
+        color: add,
+        alpha: add,
+    }
+}
+
+/// Premultiplied-alpha "over" blending (`One`, `OneMinusSrcAlpha`).
+fn premult_alpha_blend() -> wgpu::BlendState {
+    let over = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::BlendState {
+        color: over,
+        alpha: over,
+    }
+}
+
+/// Depth state of every particle pipeline: tested against the scene, not written.
+fn particle_depth() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    }
+}
+
+/// The module, fragment entry and graph slot of a billboard pipeline.
+struct BillboardStage<'a> {
+    module: &'a wgpu::ShaderModule,
+    fragment: &'static str,
+    graph_id: u32,
 }
 
 /// The format-independent inputs of [`RenderPipes`] (shared handles): what compiling one
@@ -165,17 +317,207 @@ struct PipeSource {
     sort_n: u32,
     pl_particles: wgpu::PipelineLayout,
     pl_mesh: wgpu::PipelineLayout,
+    pl_mesh_faces: wgpu::PipelineLayout,
     pl_decal: wgpu::PipelineLayout,
     pl_trail: wgpu::PipelineLayout,
     particle_module: wgpu::ShaderModule,
     mesh_module: wgpu::ShaderModule,
     decal_module: wgpu::ShaderModule,
     trail_module: wgpu::ShaderModule,
+    /// Second-frame sample of a cross-faded flipbook (`art_blend_mode`). `0` is the two-sample
+    /// cross-fade. Passed to a pipeline only when it is not `0` and the mask includes frame blend.
+    art_blend_mode: u32,
 }
 
 impl PipeSource {
-    /// Number of pipelines in one [`RenderPipes`].
-    const PIPELINES: u32 = 8;
+    /// Number of pipelines in one [`RenderPipes`] (the host-art masks are built on demand).
+    const PIPELINES: u32 = 10;
+
+    /// One billboard pipeline: `list_base` and `haze_pass` pick the list, `features` the
+    /// fragment paths kept (`billboard_features`). An additive `blend` sets `additive_pass`
+    /// (no underwater in-scatter added, ADR-15783).
+    fn billboard(
+        &self,
+        format: wgpu::TextureFormat,
+        label: &str,
+        list_base: u32,
+        haze: u32,
+        features: u32,
+        blend: wgpu::BlendState,
+    ) -> wgpu::RenderPipeline {
+        let stage = BillboardStage {
+            module: &self.particle_module,
+            fragment: "fs_billboard",
+            graph_id: 0,
+        };
+        self.billboard_in(&stage, format, label, list_base, haze, features, blend)
+    }
+
+    /// [`Self::billboard`] from `stage`'s module and fragment entry, drawing the emitters of
+    /// graph slot `stage.graph_id` (0: the emitters without a graph).
+    #[allow(clippy::too_many_arguments)]
+    fn billboard_in(
+        &self,
+        stage: &BillboardStage<'_>,
+        format: wgpu::TextureFormat,
+        label: &str,
+        list_base: u32,
+        haze: u32,
+        features: u32,
+        blend: wgpu::BlendState,
+    ) -> wgpu::RenderPipeline {
+        let d = &self.device;
+        let additive_flag = u32::from(blend == additive_blend());
+        let mode = self.art_blend_mode;
+        // Omitted at 0 so the default pipelines stay the two-sample cross-fade.
+        let fragment_constants = [
+            ("haze_pass", f64::from(haze)),
+            ("additive_pass", f64::from(additive_flag)),
+            ("billboard_features", f64::from(features)),
+            ("art_blend_mode", f64::from(mode)),
+        ];
+        let fragment_constants = if mode != 0 && features & FEAT_ART_BLEND != 0 {
+            &fragment_constants[..]
+        } else {
+            &fragment_constants[..3]
+        };
+        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&self.pl_particles),
+            vertex: wgpu::VertexState {
+                module: stage.module,
+                entry_point: Some("vs_billboard"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[
+                        ("list_base", list_base as f64),
+                        ("haze_pass", haze as f64),
+                        ("graph_id", f64::from(stage.graph_id)),
+                    ],
+                    ..Default::default()
+                },
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: stage.module,
+                entry_point: Some(stage.fragment),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                // Overrides are per stage: the fragment needs `haze_pass` and `additive_pass` too.
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: fragment_constants,
+                    ..Default::default()
+                },
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(particle_depth()),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: regia_render::pipeline_cache::cache_for(d).as_deref(),
+        })
+    }
+
+    /// The additive and alpha billboards of `features` (`billboard_features`), built the first
+    /// time a frame asks for them, off the frame path.
+    fn art_billboards(&self, format: wgpu::TextureFormat, features: u32) -> ArtBillboards {
+        let source = self.clone();
+        regia_render::pipeline_warm::DeferredPipeline::on_demand("vfx billboard art", move || {
+            source
+                .billboard_pair(format, features)
+                .map_err(|err| tracing::error!(target: "regia_vfx", "billboard mask {features}: {err}"))
+                .ok()
+        })
+    }
+
+    /// The additive and alpha billboard pipelines of `features` (`billboard_features`).
+    ///
+    /// # Errors
+    ///
+    /// [`VfxError::Shader`] when the device rejects them.
+    fn billboard_pair(&self, format: wgpu::TextureFormat, features: u32) -> Result<BillboardPair, VfxError> {
+        let error_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let add = self.billboard(format, "vfx billboard additive", 0, 0, features, additive_blend());
+        let alpha = self.billboard(
+            format,
+            "vfx billboard alpha",
+            self.sort_n,
+            0,
+            features,
+            premult_alpha_blend(),
+        );
+        if let Some(err) = block_on(error_scope.pop()) {
+            return Err(VfxError::Shader(err.to_string()));
+        }
+        Ok(BillboardPair { add, alpha })
+    }
+
+    /// The additive and alpha billboards of graph slot `id` (`graph`), built the first time a
+    /// frame draws an emitter of that graph, off the frame path. Until they are ready the
+    /// graph's emitters draw nothing: no other pipeline runs the graph.
+    fn graph_billboards(
+        &self,
+        format: wgpu::TextureFormat,
+        id: u32,
+        graph: std::sync::Arc<regia_matgraph::CookedParticleGraph>,
+    ) -> ArtBillboards {
+        let source = self.clone();
+        regia_render::pipeline_warm::DeferredPipeline::on_demand("vfx billboard graph", move || {
+            source
+                .graph_pair(format, id, &graph)
+                .map_err(|err| {
+                    tracing::error!(target: "regia_vfx", "particle graph '{}': {err}", graph.name);
+                })
+                .ok()
+        })
+    }
+
+    /// The additive and alpha billboard pipelines of graph slot `id`.
+    ///
+    /// # Errors
+    ///
+    /// [`VfxError::Shader`] when the device rejects the module or the pipelines.
+    fn graph_pair(
+        &self,
+        format: wgpu::TextureFormat,
+        id: u32,
+        graph: &regia_matgraph::CookedParticleGraph,
+    ) -> Result<BillboardPair, VfxError> {
+        let _span = tracing::info_span!("vfx_graph_pipelines").entered();
+        let error_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vfx particle graph"),
+            source: wgpu::ShaderSource::Wgsl(graph_draw::graph_billboard_source(graph).into()),
+        });
+        let stage = BillboardStage {
+            module: &module,
+            fragment: "fs_billboard_graph",
+            graph_id: id,
+        };
+        let add = self.billboard_in(
+            &stage,
+            format,
+            "vfx billboard graph additive",
+            0,
+            0,
+            FEAT_ALL,
+            additive_blend(),
+        );
+        let alpha = self.billboard_in(
+            &stage,
+            format,
+            "vfx billboard graph alpha",
+            self.sort_n,
+            0,
+            FEAT_ALL,
+            premult_alpha_blend(),
+        );
+        if let Some(err) = block_on(error_scope.pop()) {
+            return Err(VfxError::Shader(err.to_string()));
+        }
+        Ok(BillboardPair { add, alpha })
+    }
 
     /// Builds the render pipelines of `format`. With `cancellable` (a warm), returns `Ok(None)`
     /// between two compiles once the warm queue running it shuts down
@@ -184,83 +526,36 @@ impl PipeSource {
         let stop = || cancellable && regia_render::warm_cancelled();
         let d = &self.device;
         let error_scope = d.push_error_scope(wgpu::ErrorFilter::Validation);
-        let additive = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let premult_alpha = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let depth = || wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        };
-        let mk_billboard = |label: &str, list_base: u32, haze: u32, blend: wgpu::BlendState| {
-            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&self.pl_particles),
-                vertex: wgpu::VertexState {
-                    module: &self.particle_module,
-                    entry_point: Some("vs_billboard"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("list_base", list_base as f64), ("haze_pass", haze as f64)],
-                        ..Default::default()
-                    },
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.particle_module,
-                    entry_point: Some("fs_billboard"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    // Overrides are per stage: the fragment needs `haze_pass` too.
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("haze_pass", haze as f64)],
-                        ..Default::default()
-                    },
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(depth()),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: regia_render::pipeline_cache::cache_for(&d).as_deref(),
-            })
-        };
-        let billboard_haze = mk_billboard("vfx billboard haze", 0, 1, premult_alpha);
+        let additive = additive_blend();
+        let premult_alpha = premult_alpha_blend();
+        let depth = particle_depth;
+        // The haze pass keeps every path (the default mask).
+        let billboard_haze = self.billboard(format, "vfx billboard haze", 0, 1, FEAT_ALL, premult_alpha);
         if stop() {
             return Ok(None);
         }
-        let billboard_add = mk_billboard("vfx billboard additive", 0, 0, additive);
-        if stop() {
-            return Ok(None);
+        let mut pairs = Vec::with_capacity(2);
+        for features in [FEAT_BUILTIN, FEAT_ALL] {
+            let add = self.billboard(format, "vfx billboard additive", 0, 0, features, additive);
+            if stop() {
+                return Ok(None);
+            }
+            let alpha = self.billboard(
+                format,
+                "vfx billboard alpha",
+                self.sort_n,
+                0,
+                features,
+                premult_alpha,
+            );
+            if stop() {
+                return Ok(None);
+            }
+            pairs.push(BillboardPair { add, alpha });
         }
-        let billboard_alpha = mk_billboard("vfx billboard alpha", self.sort_n, 0, premult_alpha);
-        if stop() {
+        let (Some(billboard_all), Some(billboard_builtin)) = (pairs.pop(), pairs.pop()) else {
             return Ok(None);
-        }
+        };
         let mesh = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("vfx mesh particles"),
             layout: Some(&self.pl_mesh),
@@ -289,11 +584,23 @@ impl PipeSource {
         if stop() {
             return Ok(None);
         }
-        let mesh_asset = mesh_draw::build_pipeline(d, &self.pl_mesh, &self.mesh_module, format, false);
+        let mesh_asset = mesh_draw::build_pipeline(
+            d,
+            &self.pl_mesh,
+            &self.mesh_module,
+            format,
+            mesh_draw::MeshAssetPipe::Front,
+        );
         if stop() {
             return Ok(None);
         }
-        let mesh_asset_back = mesh_draw::build_pipeline(d, &self.pl_mesh, &self.mesh_module, format, true);
+        let mesh_asset_faces = mesh_draw::build_pipeline(
+            d,
+            &self.pl_mesh_faces,
+            &self.mesh_module,
+            format,
+            mesh_draw::MeshAssetPipe::Faces,
+        );
         if stop() {
             return Ok(None);
         }
@@ -356,14 +663,34 @@ impl PipeSource {
         }
         Ok(Some(RenderPipes {
             billboard_haze,
-            billboard_add,
-            billboard_alpha,
+            billboard_builtin,
+            billboard_all,
+            billboard_art: std::collections::HashMap::new(),
             mesh,
             mesh_asset,
-            mesh_asset_back,
+            mesh_asset_faces,
             decal,
             trail,
         }))
+    }
+}
+
+/// Draws one particle list (`offset` 0: additive, 16: sorted alpha) once per graph pair. Each
+/// pair's vertex stage keeps only its own graph's emitters (`graph_id`), so the sorted alpha
+/// list keeps its order within a graph but draws after the emitters without a graph.
+fn draw_graph_lists(
+    pass: &mut wgpu::RenderPass<'_>,
+    graphs: &[BillboardPair],
+    indirect: &wgpu::Buffer,
+    offset: u64,
+) {
+    if graphs.is_empty() {
+        return;
+    }
+    let _span = tracing::trace_span!("vfx_graph_draw", graphs = graphs.len()).entered();
+    for pair in graphs {
+        pass.set_pipeline(if offset == 0 { &pair.add } else { &pair.alpha });
+        pass.draw_indirect(indirect, offset);
     }
 }
 
@@ -414,9 +741,47 @@ pub fn check_texture_extent(width: u32, height: u32, max: u32) -> Result<(), Vfx
     Ok(())
 }
 
-/// Key bits of the mobile emitter-order pass: an emitter rank below [`MAX_EMITTERS`].
+/// Key bits of the mobile emitter-order pass: two 4-bit radix passes.
 const EMITTER_RANK_BITS: u32 = 8;
-const _: () = assert!(MAX_EMITTERS <= 1 << EMITTER_RANK_BITS);
+/// Distinct ranks those bits hold. With more allocated emitters than this, neighbors in depth
+/// share a rank ([`VfxGpu::rank_emitters`]) and draw in pool order among themselves; the pass
+/// keeps its two-pass cost.
+const EMITTER_RANKS: usize = 1 << EMITTER_RANK_BITS;
+
+/// A half-open range covering every slot marked since it was last taken, so the per-frame flush
+/// scans the slots in use instead of the whole table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DirtySpan {
+    start: usize,
+    end: usize,
+}
+
+impl DirtySpan {
+    /// Grows the span over `slot`.
+    fn mark(&mut self, slot: usize) {
+        if self.start == self.end {
+            *self = Self {
+                start: slot,
+                end: slot + 1,
+            };
+        } else {
+            self.start = self.start.min(slot);
+            self.end = self.end.max(slot + 1);
+        }
+    }
+
+    /// The span so far; it starts over empty.
+    fn take(&mut self) -> std::ops::Range<usize> {
+        let span = std::mem::take(self);
+        span.start..span.end
+    }
+}
+
+/// A number no other record table or reset has used (see [`VfxGpu::records_epoch`]).
+fn next_records_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Quality profile: pool sizes, the alpha sort, and the smoke / screen-size budgets.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -583,6 +948,8 @@ pub struct VfxCamera {
     pub eye: Vec3,
     /// Looked-at point.
     pub target: Vec3,
+    /// Up direction of the picture: +Y without roll (`regia_render::ExtractedCamera::up`).
+    pub up: Vec3,
     /// Vertical field of view (radians).
     pub fov_y: f32,
     /// Near plane.
@@ -597,6 +964,7 @@ impl VfxCamera {
         Self {
             eye,
             target,
+            up: Vec3::Y,
             fov_y: 60.0f32.to_radians(),
             near: 0.1,
             far: 250.0,
@@ -605,7 +973,7 @@ impl VfxCamera {
 
     /// View, projection and view-projection for a viewport (`wgpu`-style RH 0..1 depth).
     pub fn matrices(&self, aspect: f32) -> (Mat4, Mat4, Mat4) {
-        let view = regia_render::view_math::look_at_view(self.eye, self.target, Vec3::Y);
+        let view = regia_render::view_math::look_at_view(self.eye, self.target, self.up);
         // The renderer's clip planes (ADR-869): `far = ∞` or a zero near plane would be NaN here.
         let (fov_y, near, far) = regia_render::view_math::usable_projection(self.fov_y, self.near, self.far);
         let proj = regia_core::glam::camera::rh::proj::directx::perspective(fov_y, aspect, near, far);
@@ -643,8 +1011,10 @@ fn record_spawn(history: &mut std::collections::VecDeque<(f32, u32)>, time: f32,
 pub(crate) struct SpawnClock {
     /// The ring counter after this frame's spawns.
     pub(crate) cursor: u32,
-    /// The pool's clock, seconds.
+    /// The pool's clock after this frame's step, seconds.
     pub(crate) time: f32,
+    /// This frame's step, seconds, when an emitter fires events on death; else 0.
+    pub(crate) death_step: f32,
     /// The longest particle lifetime (`None`: no window).
     pub(crate) max_lifetime: Option<f32>,
     /// Main-ring slots.
@@ -652,8 +1022,9 @@ pub(crate) struct SpawnClock {
 }
 
 /// A frame's update window `(first slot, slots)` after `spawned` jobs (`VfxGpu`'s ring and the CPU
-/// probe share it, ADR-7431): the slots spawned within the longest lifetime plus a quarter second,
-/// or the whole pool `(0, capacity)` without a lifetime, when the window fills the pool, or when
+/// probe share it, ADR-7431): the slots spawned within the longest lifetime plus a quarter second
+/// (plus [`SpawnClock::death_step`], when that is longer: a particle that lived before the step has
+/// yet to fire its death events in it), or the whole pool `(0, capacity)` without a lifetime, when the window fills the pool, or when
 /// the 32-bit ring counter wrapped inside it (its slot sequence then jumps). `history` keeps the
 /// spawn counts by time between frames.
 pub(crate) fn spawn_window(
@@ -668,7 +1039,8 @@ pub(crate) fn spawn_window(
         return full;
     };
     record_spawn(history, clock.time, spawned);
-    let horizon = clock.time - (life + 0.25);
+    // The step's margin covers the rounding of the clock.
+    let horizon = clock.time - (life + (clock.death_step + 0.02).max(0.25));
     while history.front().is_some_and(|(t, _)| *t < horizon) {
         history.pop_front();
     }
@@ -693,7 +1065,7 @@ const MIN_SORT_N: u32 = 64;
 
 /// Sort list size for a pool of `capacity` particles: the next power of two, at least
 /// `MIN_SORT_N`.
-fn sort_list_size(capacity: u32) -> u32 {
+pub(crate) fn sort_list_size(capacity: u32) -> u32 {
     next_pow2(capacity).max(MIN_SORT_N)
 }
 
@@ -781,10 +1153,23 @@ pub struct VfxGpuSizes {
     pub free_emitter_slots: usize,
 }
 
+/// The words of the stats buffer the event kernels carry from one frame to the next.
+const EVENT_STATE_WORDS: [u32; 4] = [
+    layout::STATS_EVENT_APPEND,
+    layout::STATS_EVENT_CONSUME,
+    layout::STATS_CHILD_CURSOR,
+    layout::STATS_CHILD_FRAME,
+];
+
 /// The particle pool of a [`VfxGpu`] at one moment ([`VfxGpu::capture_pool`], ADR-2633): copies of
-/// the four pool buffers and the CPU state that says where the simulation stands.
+/// the four pool buffers (the main and the child ring), the event queue and the CPU state that says
+/// where the simulation stands.
 pub struct VfxPoolCapture {
     pools: [wgpu::Buffer; 4],
+    event_tables: events::EventTables,
+    /// The staged events, their epochs, the fired-slot mask and the [`EVENT_STATE_WORDS`]; `None`
+    /// when no emitter had events.
+    event_queue: Option<[wgpu::Buffer; 4]>,
     time: f32,
     spawn_cursor: u32,
     spawn_history: std::collections::VecDeque<(f32, u32)>,
@@ -800,6 +1185,15 @@ pub struct VfxPoolCapture {
     spawn_cpu: Vec<SpawnJobGpu>,
     uploads_since_frame: u32,
     pending_shift: Vec3,
+}
+
+/// Private depth of opaque mesh-particle faces for one viewport.
+struct MeshOccTarget {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bg: wgpu::BindGroup,
 }
 
 /// Everything GPU-side for one VFX context. Created once per device + surface format.
@@ -881,6 +1275,8 @@ pub struct VfxGpu {
     held_warm_frames: Option<u32>,
     /// The CPU scene has a live instance ([`VfxGpu::set_scene_live`]).
     scene_live: bool,
+    /// Second-frame sample of a cross-faded flipbook. See [`VfxGpu::set_art_blend_mode`].
+    art_blend_mode: u32,
     /// `(first slot, count)` the update kernel covers this frame.
     update_window: (u32, u32),
     stats_read: wgpu::Buffer,
@@ -892,6 +1288,13 @@ pub struct VfxGpu {
     depth_sampler: wgpu::Sampler,
     dummy_depth: wgpu::TextureView,
     bound_depth: Option<wgpu::TextureView>,
+    /// Group-2 water-surface depth and column optics resources (ADR-15783).
+    bgl_water: wgpu::BindGroupLayout,
+    water_ub: wgpu::Buffer,
+    water_params_cpu: WaterSurfaceGpu,
+    dummy_water_optics: wgpu::TextureView,
+    bound_water_views: (wgpu::TextureView, wgpu::TextureView),
+    bg_water: wgpu::BindGroup,
 
     // layouts kept for per-frame rebinds (depth view changes rebuild these bind groups)
     bgl_sim: wgpu::BindGroupLayout,
@@ -909,11 +1312,22 @@ pub struct VfxGpu {
     /// [`Self::bg_particles`] with the bucketed mesh-asset list bound as `lists` (ADR-7261);
     /// built once a render mesh is registered.
     bg_mesh_assets: Option<wgpu::BindGroup>,
+    /// Layout of the private opaque-mesh depth (group 3 of the face colour pipeline).
+    bgl_mesh_occ: wgpu::BindGroupLayout,
+    /// 1×1 far-plane depth, bound when the prepass did not run this frame.
+    mesh_occ_dummy_bg: wgpu::BindGroup,
+    /// Private depth of opaque mesh faces for the current viewport.
+    mesh_occ: Option<MeshOccTarget>,
+    /// The prepass wrote [`Self::mesh_occ`] this frame.
+    mesh_occ_live: bool,
+    /// Depth-only face pipeline. It does not depend on the colour format.
+    pipe_mesh_occ: wgpu::RenderPipeline,
     bg_decal: Option<wgpu::BindGroup>,
 
     // render pipeline layouts (format-independent) + pipelines per colour format (lazily built)
     pl_particles: wgpu::PipelineLayout,
     pl_mesh: wgpu::PipelineLayout,
+    pl_mesh_faces: wgpu::PipelineLayout,
     pl_decal: wgpu::PipelineLayout,
     pl_trail: wgpu::PipelineLayout,
     particle_module: wgpu::ShaderModule,
@@ -921,6 +1335,8 @@ pub struct VfxGpu {
     decal_module: wgpu::ShaderModule,
     trail_module: wgpu::ShaderModule,
     render_pipes: std::collections::HashMap<wgpu::TextureFormat, RenderPipes>,
+    /// Particle material graphs (`render.graph`) and their billboard pairs per format.
+    particle_graphs: graph_draw::ParticleGraphs<ArtBillboards>,
 
     // pipelines
     pipe_emit: wgpu::ComputePipeline,
@@ -949,7 +1365,17 @@ pub struct VfxGpu {
 
     // CPU staging
     emitter_records: Vec<EmitterGpu>,
+    /// Records to upload, by slot.
     emitter_dirty: Vec<bool>,
+    /// Covers every set flag of `emitter_dirty`.
+    dirty_span: DirtySpan,
+    /// Records with a heat-haze strength above 0 ([`VfxGpu::wants_haze`]).
+    haze_records: u32,
+    /// [`VfxGpu::records_epoch`].
+    records_epoch: u64,
+    /// CPU milliseconds of `set_frame` and the simulation's recording since the last
+    /// [`VfxGpu::take_record_ms`].
+    record_ms: f32,
     emitter_slots: EmitterAllocator,
     spawn_cpu: Vec<SpawnJobGpu>,
     /// [`CurveLut::upload_key`] of the LUT on the GPU (`None` before the first upload).
@@ -986,6 +1412,8 @@ pub struct VfxGpu {
     /// Mesh-asset particles (`.vfx.ron` v8 `render.mesh`): uploaded meshes, their indirect
     /// arguments and pipelines.
     render_meshes: mesh_draw::RenderMeshes,
+    /// Host particle art (`.vfx.ron` v10): the shared texture array, samplers and UV rects.
+    art: art::ArtPool,
     /// The particle bounds reduction, built by the first [`VfxGpu::read_particle_bounds`].
     bounds_reduce: Option<bounds::BoundsReduce>,
 }
@@ -1140,9 +1568,10 @@ impl VfxGpu {
             }
         }
         let uniform_stride = 256u64;
-        // The mesh list sorts back to front too (no depth writes: overlapping mesh particles
-        // would draw in gather order). It reuses the same blocks with its own region base and
-        // counter: a second copy, `mesh_sort_offset` bytes after the first.
+        // The mesh list sorts back to front. The scene depth stays read-only, so overlapping
+        // translucent mesh particles would otherwise draw in gather order. Opaque faces also
+        // resolve through a private depth target (`mesh_draw`). It reuses the same blocks with
+        // its own region base and counter: a second copy, `mesh_sort_offset` bytes after the first.
         let alpha_blocks = steps.len();
         if profile.sort {
             let base = sort_n * 2;
@@ -1291,6 +1720,68 @@ impl VfxGpu {
             ..Default::default()
         });
         let dummy_depth = Self::dummy_depth_texture(d, q);
+        let dummy_water_optics = Self::dummy_water_optics_texture(d, q);
+        let water_ub = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx water surface params"),
+            size: size_of::<WaterSurfaceGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        q.write_buffer(&water_ub, 0, bytemuck::bytes_of(&WaterSurfaceGpu::default()));
+        let bgl_water = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vfx water surface bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let bg_water = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vfx water surface bg"),
+            layout: &bgl_water,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: water_ub.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dummy_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&dummy_water_optics),
+                },
+            ],
+        });
+        let bound_water_views = (dummy_depth.clone(), dummy_water_optics.clone());
         let (decal_atlas, decal_atlas_sampler) = Self::decal_atlas_resources(d, q);
         let dummy_receiver = Self::dummy_color_texture(
             d,
@@ -1460,6 +1951,40 @@ impl VfxGpu {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            // Host particle art (v10): the shared texture array, its linear and nearest
+            // samplers, and the UV rect table.
+            wgpu::BindGroupLayoutEntry {
+                binding: 15,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 16,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 17,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 18,
+                visibility: vf,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ];
         let bgl_particles = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vfx particle bgl"),
@@ -1592,14 +2117,16 @@ impl VfxGpu {
         let prepare_module = module("vfx prepare", shaders::PREPARE.to_string());
         let particle_module = module(
             "vfx particle render",
-            format!("{COMMON}{PARTICLE_RENDER_BINDINGS}{LUT_FNS}{BILLBOARD}"),
+            format!("{COMMON}{PARTICLE_RENDER_BINDINGS}{WATER_SURFACE_BINDINGS}{LUT_FNS}{BILLBOARD}"),
         );
         let mesh_module = module(
             "vfx mesh particle render",
-            format!("{COMMON}{PARTICLE_RENDER_BINDINGS}{LUT_FNS}{CUBE_VERT}{MESH_PARTICLE}"),
+            format!(
+                "{COMMON}{PARTICLE_RENDER_BINDINGS}{WATER_SURFACE_BINDINGS}{LUT_FNS}{CUBE_VERT}{MESH_PARTICLE}"
+            ),
         );
         let decal_module = module("vfx decal", format!("{COMMON}{CUBE_VERT}{DECAL}"));
-        let trail_module = module("vfx trail", format!("{COMMON}{TRAIL}"));
+        let trail_module = module("vfx trail", format!("{COMMON}{WATER_SURFACE_BINDINGS}{TRAIL}"));
 
         let compute_layout = |label: &str, bgl: &[&wgpu::BindGroupLayout]| -> wgpu::PipelineLayout {
             let refs: Vec<Option<&wgpu::BindGroupLayout>> = bgl.iter().map(|b| Some(*b)).collect();
@@ -1655,7 +2182,7 @@ impl VfxGpu {
         // The alpha list is `lists[sort_n..2 · sort_n]`, its count `counters[COUNTER_ALPHA]`.
         // Equal keys order by the slot bits the key does not hold (above its 12 index bits),
         // the same `(key, slot)` order as the bitonic sort. Mobile: the alpha keys are the
-        // emitters' CPU back-to-front ranks (`events.z`, below `MAX_EMITTERS` = 256): two 4-bit
+        // emitters' CPU back-to-front ranks (`events.z`, below `EMITTER_RANKS` = 256): two 4-bit
         // passes, stable, costing what is alive.
         let alpha_target = |key_bits: u32| radix_sort::RadixSortTarget {
             pairs: &sim.lists,
@@ -1771,13 +2298,47 @@ impl VfxGpu {
         // Render pipeline layouts and modules (pipelines are per colour format, built lazily).
         let pl_particles = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vfx particle render layout"),
-            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_particles)],
+            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_particles), Some(&bgl_water)],
             immediate_size: 0,
         });
         let pl_mesh = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vfx mesh render layout"),
-            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_particles)],
+            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_particles), Some(&bgl_water)],
             immediate_size: 0,
+        });
+        let bgl_mesh_occ = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vfx mesh occlusion bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pl_mesh_faces = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vfx mesh face render layout"),
+            bind_group_layouts: &[
+                Some(&bgl_frame),
+                Some(&bgl_particles),
+                Some(&bgl_water),
+                Some(&bgl_mesh_occ),
+            ],
+            immediate_size: 0,
+        });
+        let pipe_mesh_occ =
+            mesh_draw::build_occlusion_pipeline(&TrackedDevice::new(d.clone()), &pl_mesh, &mesh_module);
+        let mesh_occ_dummy = Self::dummy_depth_texture(d, q);
+        let mesh_occ_dummy_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vfx mesh occlusion dummy"),
+            layout: &bgl_mesh_occ,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&mesh_occ_dummy),
+            }],
         });
         let pl_decal = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vfx decal render layout"),
@@ -1822,7 +2383,7 @@ impl VfxGpu {
         });
         let pl_trail = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vfx trail render layout"),
-            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_trail)],
+            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_trail), Some(&bgl_water)],
             immediate_size: 0,
         });
 
@@ -1913,6 +2474,7 @@ impl VfxGpu {
             layer_warm_frames: LAYER_WARM_FRAMES,
             held_warm_frames: None,
             scene_live: false,
+            art_blend_mode: 0,
             update_window: (0, capacity),
             stats_read,
             atlas,
@@ -1922,6 +2484,12 @@ impl VfxGpu {
             depth_sampler,
             dummy_depth,
             bound_depth: None,
+            bgl_water,
+            water_ub,
+            water_params_cpu: WaterSurfaceGpu::default(),
+            dummy_water_optics,
+            bound_water_views,
+            bg_water,
             bgl_sim,
             bgl_particles,
             bgl_decal,
@@ -1934,9 +2502,15 @@ impl VfxGpu {
             bg_prepare,
             bg_particles: None,
             bg_mesh_assets: None,
+            bgl_mesh_occ,
+            mesh_occ_dummy_bg,
+            mesh_occ: None,
+            mesh_occ_live: false,
+            pipe_mesh_occ,
             bg_decal: None,
             pl_particles,
             pl_mesh,
+            pl_mesh_faces,
             pl_decal,
             pl_trail,
             particle_module,
@@ -1944,6 +2518,7 @@ impl VfxGpu {
             decal_module,
             trail_module,
             render_pipes: std::collections::HashMap::new(),
+            particle_graphs: graph_draw::ParticleGraphs::default(),
             event_gpu,
             pipe_emit,
             pipe_shift,
@@ -1959,6 +2534,10 @@ impl VfxGpu {
             gather,
             emitter_records: vec![EmitterGpu::default_emitter(); MAX_EMITTERS as usize],
             emitter_dirty: vec![false; MAX_EMITTERS as usize],
+            dirty_span: DirtySpan::default(),
+            haze_records: 0,
+            records_epoch: next_records_epoch(),
+            record_ms: 0.0,
             emitter_slots: EmitterAllocator::new(MAX_EMITTERS),
             spawn_cpu: Vec::new(),
             curves_key: None,
@@ -1976,6 +2555,7 @@ impl VfxGpu {
             fire_scale: 1.0,
             sky_rows: [[0.0; 4]; 2],
             render_meshes: mesh_draw::RenderMeshes::new(&TrackedDevice::new(d.clone()), sort_n),
+            art: art::ArtPool::new(d, q),
             bounds_reduce: None,
         };
         gpu.set_depth_view(None);
@@ -2238,6 +2818,99 @@ impl VfxGpu {
         view
     }
 
+    fn dummy_water_optics_texture(d: &wgpu::Device, q: &wgpu::Queue) -> wgpu::TextureView {
+        let tex = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vfx dummy water optics"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let row = [0u8; 256];
+        q.write_texture(
+            tex.as_image_copy(),
+            &row,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        tex.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    /// Binds or clears the published water surface depth and column optics for submerged particle
+    /// and trail rendering (ADR-15783).
+    ///
+    /// Rebuilds the group-2 bind group only when either texture view changes, and skips uniform
+    /// writes when the parameters are unchanged, so steady frames create no GPU objects.
+    pub fn set_water_surface(
+        &mut self,
+        surface: Option<&regia_render::LayerWaterSurface>,
+        hdr: bool,
+        display_exposure: f32,
+        exposure: f32,
+    ) {
+        let next_views = match surface {
+            Some(s) => (s.depth.clone(), s.optics.clone()),
+            None => (self.dummy_depth.clone(), self.dummy_water_optics.clone()),
+        };
+        if self.bound_water_views != next_views {
+            self.bound_water_views = next_views;
+            self.bg_water = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vfx water surface bg"),
+                layout: &self.bgl_water,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.water_ub.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.bound_water_views.0),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.bound_water_views.1),
+                    },
+                ],
+            });
+        }
+        let params = match surface {
+            Some(s) => {
+                let vol = water_volume_for_target(s.underwater_volume, hdr, display_exposure, exposure);
+                WaterSurfaceGpu {
+                    flags: [1.0, if s.eye_underwater { 1.0 } else { 0.0 }, s.surface_y, 0.0],
+                    sigma_t: [
+                        s.underwater_sigma_t[0].max(0.0),
+                        s.underwater_sigma_t[1].max(0.0),
+                        s.underwater_sigma_t[2].max(0.0),
+                        0.0,
+                    ],
+                    volume: [vol[0], vol[1], vol[2], 0.0],
+                }
+            }
+            None => WaterSurfaceGpu::default(),
+        };
+        if bytemuck::bytes_of(&self.water_params_cpu) != bytemuck::bytes_of(&params) {
+            self.water_params_cpu = params;
+            self.queue
+                .write_buffer(&self.water_ub, 0, bytemuck::bytes_of(&params));
+        }
+    }
+
     /// Pool capacity.
     pub fn capacity(&self) -> u32 {
         self.capacity
@@ -2344,16 +3017,27 @@ impl VfxGpu {
     }
 
     /// Advances the ring-counter mirror by this frame's `spawned` jobs and returns the update
-    /// window: the slots spawned within the longest lifetime plus a quarter second, or the
-    /// whole pool without a lifetime, when the window fills the pool, or when the 32-bit ring
-    /// counter wrapped inside it (its slot sequence then jumps).
-    fn advance_spawn_window(&mut self, spawned: u32) -> (u32, u32) {
+    /// window of its step `dt` ([`spawn_window`]).
+    fn advance_spawn_window(&mut self, spawned: u32, dt: f32) -> (u32, u32) {
+        // A step within the window's fixed margin needs no look at the records.
+        let death_step = if dt.is_finite()
+            && dt > 0.2
+            && self
+                .emitter_records
+                .iter()
+                .any(|e| e.events[0] & crate::events::TRIGGER_DEATH != 0)
+        {
+            dt
+        } else {
+            0.0
+        };
         self.spawn_cursor = self.spawn_cursor.wrapping_add(spawned);
         spawn_window(
             &mut self.spawn_history,
             SpawnClock {
                 cursor: self.spawn_cursor,
                 time: self.time,
+                death_step,
                 max_lifetime: self.max_lifetime,
                 capacity: self.capacity,
             },
@@ -2397,11 +3081,7 @@ impl VfxGpu {
         }
         for i in 0..n {
             let index = (start + i) as usize;
-            let cleared = EmitterGpu::default_emitter();
-            if bytemuck::bytes_of(&self.emitter_records[index]) != bytemuck::bytes_of(&cleared) {
-                self.emitter_records[index] = cleared;
-                self.emitter_dirty[index] = true;
-            }
+            self.set_record(index, EmitterGpu::default_emitter());
         }
         self.event_gpu.free(start, n);
     }
@@ -2409,7 +3089,46 @@ impl VfxGpu {
     /// `true` when a live emitter is a heat-haze card: the host then needs a scene copy
     /// taken after the decals. Without one the copy is skipped (a full-screen copy a frame).
     pub fn wants_haze(&self) -> bool {
-        self.emitter_records.iter().any(|record| record.origin[3] > 0.0)
+        self.haze_records > 0
+    }
+
+    /// Names the record table's contents lineage: it changes when the table is emptied or
+    /// replaced ([`Self::reset_pool`], [`Self::restore_pool`]) and differs between contexts. A
+    /// caller that remembers which record it wrote where compares it before trusting that memory.
+    pub fn records_epoch(&self) -> u64 {
+        self.records_epoch
+    }
+
+    /// Stores `record` in slot `index` and marks it for upload, unless the slot already holds the
+    /// same bytes.
+    fn set_record(&mut self, index: usize, record: EmitterGpu) {
+        let old = &mut self.emitter_records[index];
+        if bytemuck::bytes_of(old) == bytemuck::bytes_of(&record) {
+            return;
+        }
+        let haze = |r: &EmitterGpu| u32::from(r.origin[3] > 0.0);
+        self.haze_records = (self.haze_records + haze(&record)).saturating_sub(haze(old));
+        *old = record;
+        self.mark_record(index);
+    }
+
+    /// Marks slot `index` for the next flush.
+    fn mark_record(&mut self, index: usize) {
+        self.emitter_dirty[index] = true;
+        self.dirty_span.mark(index);
+    }
+
+    /// After the whole table was replaced: uploads all of it again, recounts and starts a new
+    /// [`Self::records_epoch`].
+    fn records_replaced(&mut self) {
+        self.emitter_dirty.fill(true);
+        self.dirty_span = DirtySpan {
+            start: 0,
+            end: self.emitter_dirty.len(),
+        };
+        let haze = self.emitter_records.iter().filter(|r| r.origin[3] > 0.0).count();
+        self.haze_records = u32::try_from(haze).unwrap_or(u32::MAX);
+        self.records_epoch = next_records_epoch();
     }
 
     /// `true` when decals are uploaded for this frame (the host's scene-colour copy and
@@ -2480,6 +3199,21 @@ impl VfxGpu {
         self.scene_live = live;
     }
 
+    /// How a cross-faded flipbook fetches its second frame (`art_blend_mode`, ADR-16460).
+    ///
+    /// `0` (the default) fetches it at the same level as the first frame. `1` and `2` add that
+    /// many to its isotropic level. `3`, `4` and `5` skip the fetch when the sprite is under 16,
+    /// 32 or 48 pixels. `6` reads it no finer than level 4. A change drops the render pipelines
+    /// so the next frame builds them with the new constant. The constant is applied only when
+    /// it is not `0` and the mask includes frame blend.
+    pub fn set_art_blend_mode(&mut self, mode: u32) {
+        if self.art_blend_mode == mode {
+            return;
+        }
+        self.art_blend_mode = mode;
+        self.render_pipes.clear();
+    }
+
     /// Queues an emitter record write (uploaded in [`VfxGpu::set_frame`]).
     ///
     /// A record whose bytes match what the slot already holds is left clean, so a stationary
@@ -2492,49 +3226,53 @@ impl VfxGpu {
         // `events[2]` is the per-view emitter rank this context owns (mobile ordering).
         let mut record = record;
         record.events[2] = self.emitter_records[index].events[2];
-        if bytemuck::bytes_of(&self.emitter_records[index]) == bytemuck::bytes_of(&record) {
-            return;
-        }
-        self.emitter_records[index] = record;
-        self.emitter_dirty[index] = true;
+        self.set_record(index, record);
     }
 
     /// Ranks the allocated emitter slots back to front along the view (`events[2]`: 0 = farthest) for
     /// a profile without the alpha sort, marking the records whose rank changed. The alpha list
     /// then draws emitter by emitter in this order (`specs/26` § 3: CPU-ordered emitters on
     /// mobile). Ties (the emitters of one instance share an origin) keep slot order, so an
-    /// effect's emitters draw in authored order.
+    /// effect's emitters draw in authored order. Above [`EMITTER_RANKS`] allocated emitters the
+    /// ranks are scaled down to that range, so neighbors in depth share one.
     fn rank_emitters(&mut self, eye: Vec3, forward: Vec3) {
         let _span = tracing::trace_span!("vfx_emitter_rank").entered();
         let depth = |r: &EmitterGpu| (Vec3::new(r.origin[0], r.origin[1], r.origin[2]) - eye).dot(forward);
         // Only allocated slots (`allocate_emitters`) take part: a free slot keeps its record
-        // (and its upload) untouched. A reused scratch list, a stack mask and an in-place sort:
-        // no allocation per frame.
-        let mut live = [true; MAX_EMITTERS as usize];
-        for &slot in &self.emitter_slots.free {
-            if let Some(flag) = live.get_mut(slot as usize) {
-                *flag = false;
-            }
-        }
+        // (and its upload) untouched. The free list is sorted, so the slots between its entries
+        // are the allocated ones. A reused scratch list and an in-place sort: no allocation per
+        // frame.
         let mut order = std::mem::take(&mut self.rank_scratch);
         order.clear();
-        order.extend(
-            self.emitter_records
-                .iter()
-                .enumerate()
-                .filter(|(slot, _)| live.get(*slot).copied().unwrap_or(false))
-                .map(|(slot, r)| (depth(r), slot)),
-        );
+        let mut next = 0usize;
+        let ends = self.emitter_slots.free.iter().map(|&slot| slot as usize);
+        for free in ends.chain([self.emitter_records.len()]) {
+            for slot in next..free {
+                order.push((depth(&self.emitter_records[slot]), slot));
+            }
+            next = free + 1;
+        }
         // Far first; equal depths by slot (a total order, so the unstable sort is deterministic).
         order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (rank, &(_, slot)) in order.iter().enumerate() {
-            let rank = rank as u32;
+        let count = order.len();
+        for (place, &(_, slot)) in order.iter().enumerate() {
+            let rank = if count <= EMITTER_RANKS {
+                place
+            } else {
+                place * EMITTER_RANKS / count
+            } as u32;
             if self.emitter_records[slot].events[2] != rank {
                 self.emitter_records[slot].events[2] = rank;
-                self.emitter_dirty[slot] = true;
+                self.mark_record(slot);
             }
         }
         self.rank_scratch = order;
+    }
+
+    /// The record of emitter slot `slot` as the next frame uploads it.
+    #[cfg(test)]
+    pub(crate) fn emitter_record(&self, slot: u32) -> EmitterGpu {
+        self.emitter_records[slot as usize]
     }
 
     /// The per-view back-to-front rank of emitter slot `slot` (0 = farthest) on a profile
@@ -2573,6 +3311,7 @@ impl VfxGpu {
                 vel_size: [j.velocity[0], j.velocity[1], j.velocity[2], j.size],
                 rot_spin: [j.rotation, j.spin, emitter_slot as f32, j.phase.clamp(0.0, 0.999)],
                 color: j.color,
+                age_pad: [j.initial_age.max(0.0), 0.0, 0.0, 0.0],
             });
         }
     }
@@ -2819,6 +3558,19 @@ impl VfxGpu {
                         binding: 14,
                         resource: wgpu::BindingResource::Sampler(&self.fireball_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: wgpu::BindingResource::TextureView(self.art.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: wgpu::BindingResource::Sampler(self.art.linear()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: wgpu::BindingResource::Sampler(self.art.nearest()),
+                    },
+                    entry(18, self.art.rects()),
                 ],
             })
         };
@@ -3068,6 +3820,21 @@ impl VfxGpu {
         self.lighting.exposure = exposure.max(EXPOSURE_FLOOR);
     }
 
+    /// The staged events, their epochs and the fired-slot mask.
+    fn event_buffers(&self) -> [&wgpu::Buffer; 3] {
+        [&self.sim.events, &self.sim.event_epoch, &self.sim.event_mask]
+    }
+
+    /// Records the removal of every staged event: no slot is marked as having fired, and epoch 0
+    /// is never a real step.
+    fn clear_event_queue(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.clear_buffer(&self.sim.event_epoch, 0, None);
+        encoder.clear_buffer(&self.sim.event_mask, 0, None);
+        for word in EVENT_STATE_WORDS {
+            encoder.clear_buffer(&self.sim.stats, u64::from(word) * 4, Some(4));
+        }
+    }
+
     /// The pools the simulation writes, in one fixed order.
     fn pool_buffers(&self) -> [&wgpu::Buffer; 4] {
         [
@@ -3083,8 +3850,8 @@ impl VfxGpu {
     #[must_use]
     pub fn capture_pool(&self) -> VfxPoolCapture {
         let _span = tracing::info_span!("vfx_capture_pool").entered();
-        let size = u64::from(self.capacity) * 16;
-        let copy = |label: &str| {
+        let size = self.sim.pos_age.size();
+        let sized = |label: &str, size: u64| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
@@ -3092,6 +3859,7 @@ impl VfxGpu {
                 mapped_at_creation: false,
             })
         };
+        let copy = |label: &str| sized(label, size);
         let pools = [
             copy("vfx held pos_age"),
             copy("vfx held vel_life"),
@@ -3106,9 +3874,23 @@ impl VfxGpu {
         for (from, to) in self.pool_buffers().into_iter().zip(&pools) {
             encoder.copy_buffer_to_buffer(from, 0, to, 0, size);
         }
+        let event_queue = self.event_gpu.in_use().then(|| {
+            let words = sized("vfx held event words", EVENT_STATE_WORDS.len() as u64 * 4);
+            for (at, word) in (0u64..).zip(EVENT_STATE_WORDS) {
+                encoder.copy_buffer_to_buffer(&self.sim.stats, u64::from(word) * 4, &words, at * 4, 4);
+            }
+            let [events, epoch, mask] = self.event_buffers().map(|from| {
+                let to = sized("vfx held events", from.size());
+                encoder.copy_buffer_to_buffer(from, 0, &to, 0, from.size());
+                to
+            });
+            [events, epoch, mask, words]
+        });
         self.queue.submit([encoder.finish()]);
         VfxPoolCapture {
             pools,
+            event_tables: self.event_gpu.tables(),
+            event_queue,
             time: self.time,
             spawn_cursor: self.spawn_cursor,
             spawn_history: self.spawn_history.clone(),
@@ -3128,7 +3910,7 @@ impl VfxGpu {
     /// frame.
     pub fn restore_pool(&mut self, capture: VfxPoolCapture) {
         let _span = tracing::info_span!("vfx_restore_pool").entered();
-        let size = u64::from(self.capacity) * 16;
+        let size = self.sim.pos_age.size();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3137,6 +3919,17 @@ impl VfxGpu {
         for (from, to) in capture.pools.iter().zip(self.pool_buffers()) {
             encoder.copy_buffer_to_buffer(from, 0, to, 0, size);
         }
+        if let Some([events, epoch, mask, words]) = &capture.event_queue {
+            for (from, to) in [events, epoch, mask].into_iter().zip(self.event_buffers()) {
+                encoder.copy_buffer_to_buffer(from, 0, to, 0, from.size());
+            }
+            for (at, word) in (0u64..).zip(EVENT_STATE_WORDS) {
+                encoder.copy_buffer_to_buffer(words, at * 4, &self.sim.stats, u64::from(word) * 4, 4);
+            }
+        } else {
+            self.clear_event_queue(&mut encoder);
+        }
+        self.event_gpu.set_tables(capture.event_tables);
         self.queue.submit([encoder.finish()]);
         self.time = capture.time;
         self.spawn_cursor = capture.spawn_cursor;
@@ -3145,7 +3938,7 @@ impl VfxGpu {
         self.spawned_life_end = capture.spawned_life_end;
         self.update_window = capture.update_window;
         self.emitter_records = capture.emitter_records;
-        self.emitter_dirty.fill(true);
+        self.records_replaced();
         self.emitter_slots = capture.emitter_slots;
         self.spawn_cpu = capture.spawn_cpu;
         self.uploads_since_frame = capture.uploads_since_frame;
@@ -3236,6 +4029,8 @@ impl VfxGpu {
         for buffer in self.pool_buffers() {
             encoder.clear_buffer(buffer, 0, None);
         }
+        self.clear_event_queue(&mut encoder);
+        self.event_gpu.reset();
         self.queue.submit([encoder.finish()]);
         self.time = 0.0;
         self.spawn_cursor = 0;
@@ -3246,7 +4041,7 @@ impl VfxGpu {
         self.spawned_life_end = None;
         self.update_window = (0, self.capacity);
         self.emitter_records.fill(EmitterGpu::default_emitter());
-        self.emitter_dirty.fill(true);
+        self.records_replaced();
         self.emitter_slots = EmitterAllocator::new(MAX_EMITTERS);
         self.spawn_cpu.clear();
         self.uploads_since_frame = 0;
@@ -3255,6 +4050,17 @@ impl VfxGpu {
 
     /// Fills the frame uniform for `camera` and `dt`; flushes CPU staging to the GPU.
     pub fn set_frame(&mut self, camera: &VfxCamera, dt: f32, width: u32, height: u32) {
+        let started = std::time::Instant::now();
+        self.write_frame(camera, dt, width, height);
+        self.record_ms += crate::scene::millis_since(started);
+    }
+
+    /// The CPU milliseconds [`Self::set_frame`] and [`Self::simulate`] took since the last call.
+    pub(crate) fn take_record_ms(&mut self) -> f32 {
+        std::mem::take(&mut self.record_ms)
+    }
+
+    fn write_frame(&mut self, camera: &VfxCamera, dt: f32, width: u32, height: u32) {
         self.time = advance_clock(self.time, dt);
         self.uploads_since_frame = 0;
         self.flush_trails();
@@ -3262,7 +4068,7 @@ impl VfxGpu {
         let (view, _proj, view_proj) = camera.matrices(aspect);
         let inv_view_proj = view_proj.inverse();
         let forward = (camera.target - camera.eye).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let right = forward.cross(camera.up).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
         let spawn_count = self.spawn_cpu.len() as u32;
         if spawn_count > 0 {
@@ -3274,7 +4080,7 @@ impl VfxGpu {
         // `(spawn_base + j) % capacity`, the same slots on every run (exact in an f32: the
         // capacity is at most 1 000 000).
         let spawn_base = self.spawn_cursor % self.capacity;
-        self.update_window = self.advance_spawn_window(spawn_count);
+        self.update_window = self.advance_spawn_window(spawn_count, dt);
         let tan_half = (camera.fov_y * 0.5).tan().max(1e-6);
         let px_per_m = (height.max(1) as f32 * 0.5) / tan_half;
         let light = self.lighting;
@@ -3368,19 +4174,19 @@ impl VfxGpu {
         if !self.sort_enabled {
             self.rank_emitters(camera.eye, forward);
         }
-        // Dirty emitter records. One `write_buffer` per contiguous run.
-        if self.emitter_dirty.iter().any(|dirty| *dirty) {
+        // Dirty emitter records: one `write_buffer` per contiguous run.
+        let dirty = self.dirty_span.take();
+        if !dirty.is_empty() {
             let _span = tracing::trace_span!("vfx_emitter_flush").entered();
-            let mut slot = 0;
-            let slots = self.emitter_dirty.len();
-            while slot < slots {
-                if !self.emitter_dirty[slot] {
+            let mut slot = dirty.start;
+            while slot < dirty.end {
+                if !std::mem::take(&mut self.emitter_dirty[slot]) {
                     slot += 1;
                     continue;
                 }
                 let start = slot;
-                while slot < slots && self.emitter_dirty[slot] {
-                    self.emitter_dirty[slot] = false;
+                slot += 1;
+                while slot < dirty.end && std::mem::take(&mut self.emitter_dirty[slot]) {
                     slot += 1;
                 }
                 self.queue.write_buffer(
@@ -3421,6 +4227,16 @@ impl VfxGpu {
 
     /// [`VfxGpu::simulate`] with optional GPU pass timestamps (`specs/26` § 6 perf budget).
     pub fn simulate_timed(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        let started = std::time::Instant::now();
+        self.record_simulation(encoder, timestamps);
+        self.record_ms += crate::scene::millis_since(started);
+    }
+
+    fn record_simulation(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
@@ -3496,6 +4312,9 @@ impl VfxGpu {
                     .record_buckets(&self.queue, &mut pass, self.mesh_sort_n);
             }
         }
+        // Opaque mesh faces, after the buckets exist and before the host colour pass. The
+        // scene depth attachment stays read-only; this target is private.
+        self.record_mesh_occlusion(encoder);
     }
 
     /// The render-mesh slot of the registered mesh `name` (`.vfx.ron` v8 `render.mesh`), for
@@ -3521,6 +4340,35 @@ impl VfxGpu {
             self.rebuild_particle_bind_group();
         }
         Ok(slot)
+    }
+
+    /// The art-array layers of the particle texture `name` (`.vfx.ron` v10 `render.texture`),
+    /// uploading it on first use or when the library replaced it. The first upload creates the
+    /// shared array and rebinds the particle bind groups.
+    pub fn art_texture_slot(
+        &mut self,
+        name: &str,
+        texture: &std::sync::Arc<crate::art::VfxTexture>,
+    ) -> Result<crate::art::ArtSlot, crate::art::VfxArtError> {
+        let (slot, created) = self.art.slot(&self.device, &self.queue, name, texture)?;
+        if created {
+            self.rebuild_particle_bind_group();
+        }
+        Ok(slot)
+    }
+
+    /// The run of explicit UV rects `rects` (`.vfx.ron` v10 `render.uv_rects`) in the shared rect
+    /// table, written on first use; identical lists share one run.
+    pub fn art_rect_run(
+        &mut self,
+        rects: &[crate::format::UvRectDef],
+    ) -> Result<crate::art::RectRun, crate::art::VfxArtError> {
+        self.art.rect_run(&self.queue, rects)
+    }
+
+    /// Art-array layers in use (of [`crate::art::ART_MAX_LAYERS`]).
+    pub fn art_layers_used(&self) -> u32 {
+        self.art.layers_used()
     }
 
     /// Every registered render mesh's draw on the last simulated frame: its indices and the
@@ -3558,17 +4406,107 @@ impl VfxGpu {
         self.render_meshes.index_count(slot)
     }
 
+    /// Records the opaque mesh-face depth after bucketing. Skipped when no mesh is registered
+    /// or the viewport is empty. The colour pass then samples this target, or a far-plane dummy
+    /// when this did not run.
+    fn record_mesh_occlusion(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.mesh_occ_live = false;
+        if !self.render_meshes.bucketed() || self.bg_mesh_assets.is_none() {
+            return;
+        }
+        let width = self.frame_cpu.viewport[0] as u32;
+        let height = self.frame_cpu.viewport[1] as u32;
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.ensure_mesh_occ(width, height);
+        let Some(occ) = self.mesh_occ.take() else {
+            return;
+        };
+        let pipe = self.pipe_mesh_occ.clone();
+        let frame = self.bg_frame.clone();
+        let water = self.bg_water.clone();
+        let Some(assets) = self.bg_mesh_assets.clone() else {
+            self.mesh_occ = Some(occ);
+            return;
+        };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vfx mesh occlusion"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &occ.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, Some(&frame), &[]);
+            pass.set_bind_group(1, Some(&assets), &[]);
+            pass.set_bind_group(2, Some(&water), &[]);
+            self.render_meshes.draw_occlusion(&mut pass, &pipe);
+        }
+        self.mesh_occ = Some(occ);
+        self.mesh_occ_live = true;
+    }
+
+    /// Recreates the private mesh depth when the viewport size changes.
+    fn ensure_mesh_occ(&mut self, width: u32, height: u32) {
+        if self
+            .mesh_occ
+            .as_ref()
+            .is_some_and(|target| target.width == width && target.height == height)
+        {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vfx mesh occlusion"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vfx mesh occlusion bg"),
+            layout: &self.bgl_mesh_occ,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        self.mesh_occ = Some(MeshOccTarget {
+            width,
+            height,
+            _texture: texture,
+            view,
+            bg,
+        });
+    }
+
     /// Draws the mesh particles: with a registered mesh, from the bucketed mesh list (the cube
-    /// from slot 0, then per mesh its lit back faces and its front pass, each over only that
-    /// slot's instances, ADR-7285); otherwise the cube pass over the whole mesh list (`cube`
-    /// pipeline, the indirect block at byte 32). `front` / `back` are the format's mesh-asset
-    /// pipelines; group 1 is set back to `particles` after.
+    /// from slot 0, then each mesh's back face and front face per instance, ADR-7285); otherwise
+    /// the cube pass over the whole mesh list (`cube` pipeline, the indirect block at byte 32).
+    /// `front` / `faces` are the format's mesh-asset pipelines; group 1 is set back to
+    /// `particles` after.
     fn draw_meshes(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         cube: &wgpu::RenderPipeline,
         front: &wgpu::RenderPipeline,
-        back: &wgpu::RenderPipeline,
+        faces: &wgpu::RenderPipeline,
         particles: &wgpu::BindGroup,
     ) {
         let bucketed = self
@@ -3580,8 +4518,16 @@ impl VfxGpu {
             pass.draw_indirect(&self.indirect, 32);
             return;
         };
+        let occ = if self.mesh_occ_live {
+            self.mesh_occ
+                .as_ref()
+                .map(|target| target.bg.clone())
+                .unwrap_or_else(|| self.mesh_occ_dummy_bg.clone())
+        } else {
+            self.mesh_occ_dummy_bg.clone()
+        };
         pass.set_bind_group(1, Some(bg), &[]);
-        self.render_meshes.draw(pass, front, back);
+        self.render_meshes.draw(pass, front, faces, &occ);
         pass.set_bind_group(1, Some(particles), &[]);
     }
 
@@ -3657,12 +4603,14 @@ impl VfxGpu {
             sort_n: self.sort_n,
             pl_particles: self.pl_particles.clone(),
             pl_mesh: self.pl_mesh.clone(),
+            pl_mesh_faces: self.pl_mesh_faces.clone(),
             pl_decal: self.pl_decal.clone(),
             pl_trail: self.pl_trail.clone(),
             particle_module: self.particle_module.clone(),
             mesh_module: self.mesh_module.clone(),
             decal_module: self.decal_module.clone(),
             trail_module: self.trail_module.clone(),
+            art_blend_mode: self.art_blend_mode,
         }
     }
 
@@ -3678,6 +4626,76 @@ impl VfxGpu {
             .ok_or_else(|| VfxError::Shader(format!("vfx render pipelines for {format:?} missing")))
     }
 
+    /// The additive and alpha billboard pipelines of `format` specialized to the live emitters
+    /// (`billboard_features`). A host-art mask is built off the frame path the first time it is
+    /// asked for; until it is ready the every-path pair draws (the same output).
+    fn billboards_for(&mut self, format: wgpu::TextureFormat) -> Result<BillboardPair, VfxError> {
+        let features = billboard_features(&self.emitter_records, &self.emitter_slots.free);
+        let built = self.pipes_for(format)?.billboard_art.contains_key(&features);
+        let pending = !built && !matches!(features, FEAT_BUILTIN | FEAT_ALL);
+        let source = pending.then(|| self.pipe_source());
+        let pipes = self
+            .render_pipes
+            .get_mut(&format)
+            .ok_or_else(|| VfxError::Shader(format!("vfx render pipelines for {format:?} missing")))?;
+        if let Some(source) = source {
+            pipes
+                .billboard_art
+                .insert(features, source.art_billboards(format, features));
+        }
+        let art = || {
+            pipes
+                .billboard_art
+                .get(&features)
+                .and_then(|deferred| deferred.try_get())
+                .and_then(Clone::clone)
+        };
+        Ok(match features {
+            FEAT_BUILTIN => pipes.billboard_builtin.clone(),
+            FEAT_ALL => pipes.billboard_all.clone(),
+            _ => art().unwrap_or_else(|| pipes.billboard_all.clone()),
+        })
+    }
+
+    /// The slot a particle material graph registered as `name` draws under: the value of an
+    /// emitter record's `events[3]` (ADR-16099). Names that cook to the same shader share a
+    /// slot; a name that now cooks to another graph frees its old slot.
+    ///
+    /// # Errors
+    ///
+    /// [`graph_draw::GraphRefusal::Full`] when every slot holds another graph.
+    pub fn particle_graph_slot(
+        &mut self,
+        name: &str,
+        graph: &std::sync::Arc<regia_matgraph::CookedParticleGraph>,
+    ) -> Result<u32, graph_draw::GraphRefusal> {
+        self.particle_graphs.slot(name, graph)
+    }
+
+    /// Particle material graphs holding a slot.
+    #[must_use]
+    pub fn particle_graph_count(&self) -> usize {
+        self.particle_graphs.len()
+    }
+
+    /// The ready billboard pairs of the graphs live emitters draw with, in slot order. A pair
+    /// is built off the frame path the first time it is asked for; a graph whose pair is not
+    /// ready (or failed) is left out, so its emitters draw nothing.
+    fn graph_pairs_for(&mut self, format: wgpu::TextureFormat) -> Vec<BillboardPair> {
+        let wanted = graph_slots(&self.emitter_records, &self.emitter_slots.free);
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let source = self.pipe_source();
+        self.particle_graphs
+            .pipes_for(format, &wanted, |id, graph| {
+                source.graph_billboards(format, id, std::sync::Arc::clone(graph))
+            })
+            .iter()
+            .filter_map(|deferred| deferred.try_get().and_then(Clone::clone))
+            .collect()
+    }
+
     /// Draws particles (additive billboards, sorted alpha billboards, mesh particles) into the
     /// host's transparent pass. The depth view must have been set via [`VfxGpu::set_depth_view`];
     /// the pass's colour attachment must be `format`.
@@ -3691,28 +4709,31 @@ impl VfxGpu {
             .as_ref()
             .ok_or_else(|| VfxError::Shader("draw_particles before set_depth_view".into()))?
             .clone();
-        let (haze, add, alpha, mesh, mesh_asset, mesh_back, indirect) = {
+        let BillboardPair { add, alpha } = self.billboards_for(format)?;
+        let graphs = self.graph_pairs_for(format);
+        let (haze, mesh, mesh_asset, mesh_faces, indirect) = {
             let pipes = self.pipes_for(format)?;
             (
                 pipes.billboard_haze.clone(),
-                pipes.billboard_add.clone(),
-                pipes.billboard_alpha.clone(),
                 pipes.mesh.clone(),
                 pipes.mesh_asset.clone(),
-                pipes.mesh_asset_back.clone(),
+                pipes.mesh_asset_faces.clone(),
                 self.indirect.clone(),
             )
         };
         pass.set_bind_group(0, Some(&self.bg_frame), &[]);
         pass.set_bind_group(1, Some(&bg), &[]);
+        pass.set_bind_group(2, Some(&self.bg_water), &[]);
         // Heat haze first (it bends the scene behind the effect), from the additive list.
         pass.set_pipeline(&haze);
         pass.draw_indirect(&indirect, 0);
         pass.set_pipeline(&add);
         pass.draw_indirect(&indirect, 0);
+        draw_graph_lists(pass, &graphs, &indirect, 0);
         pass.set_pipeline(&alpha);
         pass.draw_indirect(&indirect, 16);
-        self.draw_meshes(pass, &mesh, &mesh_asset, &mesh_back, &bg);
+        draw_graph_lists(pass, &graphs, &indirect, 16);
+        self.draw_meshes(pass, &mesh, &mesh_asset, &mesh_faces, &bg);
         Ok(())
     }
 
@@ -3731,24 +4752,27 @@ impl VfxGpu {
             .as_ref()
             .ok_or_else(|| VfxError::Shader("draw_particles before set_depth_view".into()))?
             .clone();
-        let (haze, add, mesh, mesh_asset, mesh_back, indirect) = {
+        let add = self.billboards_for(format)?.add;
+        let graphs = self.graph_pairs_for(format);
+        let (haze, mesh, mesh_asset, mesh_faces, indirect) = {
             let pipes = self.pipes_for(format)?;
             (
                 pipes.billboard_haze.clone(),
-                pipes.billboard_add.clone(),
                 pipes.mesh.clone(),
                 pipes.mesh_asset.clone(),
-                pipes.mesh_asset_back.clone(),
+                pipes.mesh_asset_faces.clone(),
                 self.indirect.clone(),
             )
         };
         pass.set_bind_group(0, Some(&self.bg_frame), &[]);
         pass.set_bind_group(1, Some(&bg), &[]);
+        pass.set_bind_group(2, Some(&self.bg_water), &[]);
         pass.set_pipeline(&haze);
         pass.draw_indirect(&indirect, 0);
         pass.set_pipeline(&add);
         pass.draw_indirect(&indirect, 0);
-        self.draw_meshes(pass, &mesh, &mesh_asset, &mesh_back, &bg);
+        draw_graph_lists(pass, &graphs, &indirect, 0);
+        self.draw_meshes(pass, &mesh, &mesh_asset, &mesh_faces, &bg);
         Ok(())
     }
 
@@ -3766,12 +4790,15 @@ impl VfxGpu {
             .as_ref()
             .ok_or_else(|| VfxError::Shader("draw_particles before set_depth_view".into()))?
             .clone();
-        let alpha = self.pipes_for(format)?.billboard_alpha.clone();
+        let alpha = self.billboards_for(format)?.alpha;
+        let graphs = self.graph_pairs_for(format);
         let indirect = self.indirect.clone();
         pass.set_bind_group(0, Some(&self.bg_frame_half), &[]);
         pass.set_bind_group(1, Some(&bg), &[]);
+        pass.set_bind_group(2, Some(&self.bg_water), &[]);
         pass.set_pipeline(&alpha);
         pass.draw_indirect(&indirect, 16);
+        draw_graph_lists(pass, &graphs, &indirect, 16);
         Ok(())
     }
 
@@ -3810,6 +4837,7 @@ impl VfxGpu {
         };
         pass.set_bind_group(0, Some(&self.bg_frame), &[]);
         pass.set_bind_group(1, Some(&self.bg_trail), &[]);
+        pass.set_bind_group(2, Some(&self.bg_water), &[]);
         pass.set_pipeline(&trail);
         pass.set_vertex_buffer(0, verts.slice(..));
         pass.draw(0..self.trail_count, 0..1);
@@ -3883,6 +4911,25 @@ impl VfxGpu {
     }
 }
 
+fn water_volume_for_target(volume: [f32; 3], hdr: bool, display_exposure: f32, exposure: f32) -> [f32; 3] {
+    let display = if display_exposure.is_finite() && display_exposure > 0.0 {
+        display_exposure
+    } else {
+        1.0
+    };
+    if hdr {
+        let pre = if exposure.is_finite() && exposure > 0.0 {
+            let p = display / exposure;
+            if p.is_finite() && p > 0.0 { p } else { 1.0 }
+        } else {
+            1.0
+        };
+        volume.map(|c| (c.max(0.0) * pre).min(6.0e4))
+    } else {
+        volume.map(|c| 1.0 - (-c.max(0.0) * display).exp())
+    }
+}
+
 fn pack_decal(decal: &Decal, surface: &DecalSurface) -> DecalGpu {
     let right = decal.rotation * Vec3::X;
     let up = decal.rotation * Vec3::Y;
@@ -3949,6 +4996,7 @@ impl EmitterGpu {
             events: [0; 4],
             kill_volume: [0.0; 4],
             kill_axes: [[0.0; 4]; 3],
+            art: [0; 4],
         }
     }
 }
@@ -3956,8 +5004,9 @@ impl EmitterGpu {
 /// Free-list of GPU emitter-record slots. Allocations must yield a **contiguous** run
 /// `start..start+n` because the GPU record table is indexed `base + emitter_index`.
 ///
-/// Frees push runs back in arbitrary interleaving, so [`allocate`](Self::allocate) sorts the
-/// list and scans for a contiguous run. (The previous "pop n, report `free[len-n]`" claimed
+/// Frees arrive in arbitrary order, so [`free`](Self::free) keeps the list sorted and
+/// [`allocate`](Self::allocate) scans it for a contiguous run; neither allocates memory, since
+/// the list never outgrows the table. (The previous "pop n, report `free[len-n]`" claimed
 /// `start..start+n` while popping a *different* set — off by one for `n > 1` — leaking one
 /// slot and double-allocating another. Two instances then shared one record slot and one
 /// system's particles rendered with the other's blend mode and sprite: the window-lab
@@ -3965,6 +5014,7 @@ impl EmitterGpu {
 /// smoke's record.)
 #[derive(Clone, Debug)]
 struct EmitterAllocator {
+    /// Free slots, ascending.
     free: Vec<u32>,
     /// Table size; slots `0..max` exist.
     max: u32,
@@ -3985,7 +5035,6 @@ impl EmitterAllocator {
         if n == 0 || self.free.len() < n as usize {
             return None;
         }
-        self.free.sort_unstable();
         let len = self.free.len();
         let n = n as usize;
         // Scan from the top so re-freed runs are reused before virgin slots.
@@ -4005,10 +5054,13 @@ impl EmitterAllocator {
         let Some(end) = start.checked_add(n) else {
             return false;
         };
-        if end > self.max || (start..end).any(|slot| self.free.contains(&slot)) {
+        // The list is ascending: the first free slot at or above `start` tells whether the run
+        // holds one, and is where the run goes.
+        let at = self.free.partition_point(|&slot| slot < start);
+        if end > self.max || self.free.get(at).is_some_and(|&slot| slot < end) {
             return false;
         }
-        self.free.extend(start..end);
+        self.free.splice(at..at, start..end);
         true
     }
 }
@@ -4294,11 +5346,97 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
+    /// The mask is the union over the allocated slots only: a freed art emitter stops pulling
+    /// its paths in, and no live emitter falls back to the built-in pipelines.
+    #[test]
+    fn billboard_features_unions_live_emitters() {
+        use super::{
+            FEAT_ART, FEAT_ART_BLEND, FEAT_ART_LIT, FEAT_ART_MOTION, FEAT_ART_PREMULTIPLIED, FEAT_BUILTIN,
+            billboard_features,
+        };
+        use crate::art::flags;
+        let mut records = vec![super::layout::EmitterGpu::default_emitter(); super::MAX_EMITTERS as usize];
+        let all_free: Vec<u32> = (0..super::MAX_EMITTERS).collect();
+        assert_eq!(billboard_features(&records, &all_free), FEAT_BUILTIN);
+        records[3].art[0] = flags::TEXTURED | flags::LIT;
+        records[4].art[0] = flags::TEXTURED | flags::PREMULTIPLIED;
+        let free_but =
+            |live: &[u32]| -> Vec<u32> { all_free.iter().copied().filter(|s| !live.contains(s)).collect() };
+        assert_eq!(
+            billboard_features(&records, &free_but(&[3])),
+            FEAT_ART | FEAT_ART_LIT
+        );
+        assert_eq!(
+            billboard_features(&records, &free_but(&[3, 4])),
+            FEAT_ART | FEAT_ART_LIT | FEAT_ART_PREMULTIPLIED
+        );
+        assert_eq!(
+            billboard_features(&records, &free_but(&[0, 4])),
+            FEAT_BUILTIN | FEAT_ART | FEAT_ART_PREMULTIPLIED
+        );
+        // A freed slot's record does not count even if it still holds art.
+        assert_eq!(billboard_features(&records, &free_but(&[0])), FEAT_BUILTIN);
+        // Frame blend pulls in the second-frame sample for host art only.
+        records[5].art[0] = flags::TEXTURED;
+        records[5].stretch[3] = 1.0;
+        records[6].stretch[3] = 1.0;
+        assert_eq!(
+            billboard_features(&records, &free_but(&[5])),
+            FEAT_ART | FEAT_ART_BLEND
+        );
+        assert_eq!(billboard_features(&records, &free_but(&[6])), FEAT_BUILTIN);
+        // Motion vectors add their samples to a cross-faded emitter.
+        records[7].art[0] = flags::TEXTURED | flags::MOTION;
+        records[7].stretch[3] = 1.0;
+        assert_eq!(
+            billboard_features(&records, &free_but(&[7])),
+            FEAT_ART | FEAT_ART_BLEND | FEAT_ART_MOTION
+        );
+    }
+
+    /// The host's feature bits and the shader's constants agree.
+    #[test]
+    fn billboard_feature_bits_match_the_shader() {
+        let src = super::shaders::BILLBOARD;
+        for (name, value) in [
+            ("FEAT_BUILTIN", super::FEAT_BUILTIN),
+            ("FEAT_ART", super::FEAT_ART),
+            ("FEAT_ART_LIT", super::FEAT_ART_LIT),
+            ("FEAT_ART_PREMULTIPLIED", super::FEAT_ART_PREMULTIPLIED),
+            ("FEAT_ART_BLEND", super::FEAT_ART_BLEND),
+            ("FEAT_ART_MOTION", super::FEAT_ART_MOTION),
+        ] {
+            assert!(src.contains(&format!("const {name}: u32 = {value}u;")), "{name}");
+        }
+        let all = super::FEAT_ALL;
+        assert!(src.contains(&format!("override billboard_features: u32 = {all}u;")));
+        assert!(
+            src.contains("override art_blend_mode: u32 = 0u;"),
+            "the default second-frame sample stays the two-sample cross-fade"
+        );
+    }
+
     #[test]
     fn advance_clock_ignores_non_finite_dt() {
         assert_eq!(super::advance_clock(1.0, 0.5), 1.5);
         assert_eq!(super::advance_clock(1.0, f32::NAN), 1.0);
         assert_eq!(super::advance_clock(1.0, f32::INFINITY), 1.0);
+    }
+
+    /// The span covers every marked slot, empties when taken, and starts over.
+    #[test]
+    fn a_dirty_span_covers_the_marked_slots_once() {
+        let mut span = super::DirtySpan::default();
+        assert!(span.take().is_empty());
+        span.mark(0);
+        assert_eq!(span.take(), 0..1);
+        for slot in [40, 12, 90] {
+            span.mark(slot);
+        }
+        assert_eq!(span.take(), 12..91);
+        assert!(span.take().is_empty());
+        span.mark(5);
+        assert_eq!(span.take(), 5..6);
     }
 
     use super::{
@@ -4340,6 +5478,24 @@ mod tests {
             .map(|(name, source)| (name.as_str(), source.as_str()))
             .collect();
         assert_eq!(picked.len(), 2, "vfx gather and vfx sim are listed");
+        let problems = regia_render::shader_msl_check::wgsl_msl_problems(&picked);
+        assert!(problems.is_empty(), "{problems:?}");
+        let problems = regia_render::shader_hlsl::wgsl_dx12_problems(&picked);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// The billboard module, with the motion-vector blend, validates and translates to MSL and to
+    /// DX12 HLSL (naga front end, validator and back ends; no device).
+    #[test]
+    fn billboard_modules_validate_for_metal_and_dx12() {
+        let sources = super::shader_sources();
+        let picked: Vec<(&str, &str)> = sources
+            .iter()
+            .filter(|(_, source)| source.contains("fn fs_billboard("))
+            .map(|(name, source)| (name.as_str(), source.as_str()))
+            .collect();
+        assert!(!picked.is_empty(), "the billboard module is listed");
+        assert!(picked.iter().all(|(_, source)| source.contains("fn art_motion(")));
         let problems = regia_render::shader_msl_check::wgsl_msl_problems(&picked);
         assert!(problems.is_empty(), "{problems:?}");
         let problems = regia_render::shader_hlsl::wgsl_dx12_problems(&picked);

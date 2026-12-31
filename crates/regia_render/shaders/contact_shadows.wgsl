@@ -81,13 +81,25 @@ fn size_of_axis(axis: i32) -> i32 {
     return select(i32(params.screen.x), i32(params.screen.y), axis == 1);
 }
 
+// Depth buffer load for target texel `p`: 1:1 at full resolution, proportional tap when the
+// contact-shadow pass runs at half resolution over the full-resolution depth buffer.
+fn sample_depth(p: vec2<i32>) -> f32 {
+    let dsize = vec2<i32>(textureDimensions(depth_tex));
+    let tsize = max(vec2<i32>(params.screen.xy), vec2<i32>(1));
+    if (dsize.x == tsize.x && dsize.y == tsize.y) {
+        return textureLoad(depth_tex, p, 0);
+    }
+    let dc = clamp((p * dsize) / tsize, vec2<i32>(0), dsize - vec2<i32>(1));
+    return textureLoad(depth_tex, dc, 0);
+}
+
 // Linear depth at (major, minor) along the sector's axes; NONE off screen or for sky.
 fn texel_depth(axis: i32, major: i32, minor: i32) -> f32 {
     if (minor < 0 || minor >= size_of_axis(1 - axis)) {
         return NONE;
     }
     let p = select(vec2<i32>(major, minor), vec2<i32>(minor, major), axis == 1);
-    let d = textureLoad(depth_tex, p, 0);
+    let d = sample_depth(p);
     if (d >= 1.0) {
         return NONE;
     }
@@ -220,7 +232,7 @@ fn cs_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     // whose ray would pass behind this pixel's own nearer surface and dot silhouette rims
     // with false shadow. How far the line's sample is from the pixel's depth joins the
     // receiver's uncertainty (on a plane that is the sub-pixel offset's share of the slope).
-    let own = textureLoad(depth_tex, p, 0);
+    let own = sample_depth(p);
     let z_line = strip[s0];
     var z0 = NONE;
     if (own < 1.0) {

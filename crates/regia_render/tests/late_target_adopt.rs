@@ -202,3 +202,42 @@ fn adopting_a_sample_count_preserves_the_rendered_pixels() {
     let actual = runtime.render_offscreen(&device, &scene).expect("adopted frame");
     assert_eq!(actual.pixels, expected.pixels, "keyed adoption preserves pixels");
 }
+
+/// The Low preset's frame runs ambient occlusion, contact shadows and the temporal upscale. Their
+/// pipelines move with their parameter buffers, which hold the warm frame's values (another size),
+/// so an adopter that skipped its first upload would draw with those.
+#[test]
+fn adopting_the_low_tier_boot_warm_preserves_the_rendered_pixels() {
+    let _gpu = serial();
+    let device = RenderDevice::headless().expect("headless adapter");
+    let mut settings = regia_render::RenderSettings::default();
+    regia_render::QualityTier::Low.apply(&mut settings);
+    let frame = regia_render::pipeline_warm::boot_warm_frame(&settings, None);
+    let (view_index, _) = frame.window_views()[0];
+    let scene = frame.frame_scene(view_index, W, H);
+
+    let mut warmed = FrameRenderer::new();
+    warmed
+        .warm_extracted(&device, &frame, wgpu::TextureFormat::Rgba8Unorm, false)
+        .expect("boot warm");
+    let mut adopted = FrameRenderer::new();
+    assert!(adopted.adopt_warm_pipelines(&mut warmed));
+    let mut cold = FrameRenderer::new();
+    // The later frames read the temporal history, which adoption must leave empty.
+    for n in 0..3 {
+        let expected = cold.render_offscreen(&device, &scene).expect("cold frame").pixels;
+        let actual = adopted
+            .render_offscreen(&device, &scene)
+            .expect("adopted frame")
+            .pixels;
+        assert!(
+            expected
+                .as_chunks::<4>()
+                .0
+                .windows(2)
+                .any(|pair| pair[0] != pair[1]),
+            "frame {n} contains geometry, not only a uniform clear"
+        );
+        assert!(actual == expected, "frame {n}: adoption changed the image");
+    }
+}

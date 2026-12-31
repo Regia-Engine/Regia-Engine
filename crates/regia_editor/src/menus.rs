@@ -260,6 +260,18 @@ pub fn menu_tree() -> Vec<MenuItem> {
         ),
         item_with(
             "Edit",
+            &EDIT_COPY_ATTRIBUTES,
+            EDIT_COPY_ATTRIBUTES.label,
+            invoke("Edit/Copy attributes"),
+        ),
+        item_with(
+            "Edit",
+            &EDIT_PASTE_ATTRIBUTES,
+            EDIT_PASTE_ATTRIBUTES.label,
+            invoke("Edit/Paste attributes"),
+        ),
+        item_with(
+            "Edit",
             &EDIT_DUPLICATE,
             EDIT_DUPLICATE.label,
             invoke("Edit/Duplicate"),
@@ -339,6 +351,8 @@ pub fn menu_tree() -> Vec<MenuItem> {
         item("View", &VIEW_LAYOUT_SAVE),
         item("View", &VIEW_LAYOUT_SAVE_DEFAULT),
         item("View", &VIEW_LAYOUT_RESET),
+        item("View", &VIEW_LAYOUT_2D),
+        item("View", &VIEW_LAYOUT_3D),
     ]);
     // View ▸ Workspace, Layouts, Maximize, Full screen, Panels and Feature profile, in the order the
     // View menu draws them (ADR-7753).
@@ -405,6 +419,7 @@ pub fn menu_tree() -> Vec<MenuItem> {
         item("Tools", &TOOLS_REBUILD_ASSET_DB),
         item("Tools", &TOOLS_CLEAR_CACHES),
         item("Tools", &TOOLS_OPEN_CODE_EDITOR),
+        item("Tools", &TOOLS_IDE_FILES),
         item("Tools", &TOOLS_BAKE_CAPTURES),
         item("Tools", &TOOLS_PROJECT_HEALTH),
         item("Tools", &TOOLS_NAV_BAKE),
@@ -557,6 +572,12 @@ pub fn menu_tree() -> Vec<MenuItem> {
             LAUNCH_PROFILES_OPEN.label,
             json!({"open":true}),
         ),
+        item_with(
+            "Window",
+            &LIVE_TUNING_OPEN,
+            LIVE_TUNING_OPEN.label,
+            json!({"open":true}),
+        ),
     ]);
     // Window ▸ Utility Panels (ADR-8189). The shell draws one row per scanned sidecar.
     // The static tree lists the starter, which every project shows. A project's extra
@@ -593,7 +614,11 @@ pub(crate) fn action_enabled(world: &World, action: &EditorAction) -> bool {
     let selection = world
         .get_resource::<crate::selection::Selection>()
         .is_some_and(|s| !s.is_empty());
-    let project = crate::mesh_source::project_root(world).is_some();
+    // Presence only: the native menu bar asks this for every item each frame, so the root path
+    // is not cloned just to test it.
+    let project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .is_some_and(|project| project.root.is_some());
     let busy = crate::package_job::busy_reason(world).is_some();
     let undo = world.get_resource::<crate::command::UndoStack>();
     let prefab_mode = world
@@ -606,7 +631,8 @@ pub(crate) fn action_enabled(world: &World, action: &EditorAction) -> bool {
             .is_some_and(|e| world.get::<crate::blockout::BlockoutBrush>(e).is_some()),
         "edit.undo" => undo.is_some_and(|u| u.undo_depth() > 0),
         "edit.redo" => undo.is_some_and(|u| u.redo_depth() > 0),
-        "edit.cut" | "edit.copy" | "edit.duplicate" | "edit.delete" => selection,
+        "edit.cut" | "edit.copy" | "edit.duplicate" | "edit.delete" | "edit.copy_attributes" => selection,
+        "edit.paste_attributes" => selection && crate::inspector::paste_attributes::can_paste(world),
         "edit.paste" => world
             .get_resource::<crate::viewport_ops::EditorClipboard>()
             .is_some_and(|c| c.file.is_some()),
@@ -630,8 +656,14 @@ pub(crate) fn action_enabled(world: &World, action: &EditorAction) -> bool {
             .is_some_and(|r| !r.paths.is_empty()),
         "file.package" | "tools.clear_caches" | "tools.rebuild_asset_db" => project && !busy,
         "file.version_history" | "file.duplicate_project" => project,
-        "tools.open_code_editor" => project,
+        "tools.open_code_editor" | "tools.ide_files" => project,
         "view.layout_save" => project,
+        "view.layout_2d" | "view.layout_3d" => {
+            let two_d = world
+                .get_resource::<crate::mode2d::scene_view::SceneView2d>()
+                .is_some_and(|view| view.active);
+            two_d == (action.id == "view.layout_3d")
+        }
         "play.compile" => compile_enabled(world),
         "play.play" | "play.simulate" | "play.players" => mode.is_none(),
         "play.pause" => mode == Some(crate::pie::PlayMode::Playing),
@@ -867,6 +899,28 @@ pub struct ClearCachesConfirm {
     pub open: bool,
 }
 
+/// The toast of Tools ▸ Write IDE debug files: how many files were written and skipped.
+fn ide_files_toast(world: &World) -> String {
+    let options = crate::ide_files::Options {
+        overwrite: false,
+        windows: cfg!(windows),
+    };
+    match crate::ide_files::run(world, crate::ide_files::IDES, options, false) {
+        Ok(out) => {
+            let files = out["files"].as_array().cloned().unwrap_or_default();
+            let count = |action: &str| files.iter().filter(|f| f["action"] == action).count();
+            let written = count("created") + count("merged") + count("replaced");
+            format!(
+                "IDE debug files for {}: {written} written, {} unchanged, {} skipped (see editor.ide_files)",
+                out["binary"].as_str().unwrap_or_default(),
+                count("unchanged"),
+                count("skipped"),
+            )
+        }
+        Err(error) => error.message,
+    }
+}
+
 /// The Tools menu. Answers a toast line when an item ran.
 pub fn tools_menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
     let mut toast = None;
@@ -926,6 +980,21 @@ pub fn tools_menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
             ),
             Err(error) => error.message,
         });
+        ui.close();
+    }
+    // Write IDE debug files (ADR-13414): every IDE family, merged into what the project holds.
+    if parity::action_enabled(ui, project, &parity::TOOLS_IDE_FILES, None)
+        .on_hover_ui(|ui| {
+            rich_tip(
+                &parity::TOOLS_IDE_FILES,
+                "Write workspace and debug-launch files for VS Code, Zed and JetBrains IDEs, so the IDE \
+                 builds the game and starts it under its debugger",
+            )
+            .show(ui);
+        })
+        .clicked()
+    {
+        toast = Some(ide_files_toast(world));
         ui.close();
     }
     // Tools ▸ Bake reflection captures (a cancellable job, ADR-7592).
@@ -1171,32 +1240,36 @@ pub fn windows(ctx: &egui::Context, world: &mut World) -> Option<String> {
     crate::render_out_job::window(ctx, world);
     // The Create prefab dialog (Outliner row menu and Prefab ▸ Create prefab from selection…).
     crate::outliner::create_prefab_dialog(ctx, world);
+    // Edit ▸ Paste attributes…
+    let pasted = crate::inspector::paste_attributes::window(ctx, world);
     let confirm = world
         .get_resource::<ClearCachesConfirm>()
         .copied()
         .unwrap_or_default();
     if !confirm.open {
-        return None;
+        return pasted;
     }
-    let mut toast = None;
+    let mut toast = pasted;
     let mut close = false;
-    egui::Window::new(tr!("ed-menus-clear-caches", "Clear caches?"))
-        .collapsible(false)
-        .resizable(false)
+    crate::dialog_chrome::dialog(tr!("ed-menus-clear-caches", "Clear caches?"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(
                 tr!("ed-menus-delete-the-cook-cache-the", "Delete the cook cache, the asset database and the shader and pipeline caches of this project? Sources and assets/ are kept; the next cook and launch rebuild the caches."),
             );
-            ui.horizontal(|ui| {
+            crate::dialog_chrome::footer(ui, |ui| {
                 let actions = if crate::window_session::accept_first(world) {
                     [true, false]
                 } else {
                     [false, true]
                 };
                 for accept in actions {
-                    let action = if accept { &parity::TOOLS_CLEAR_CACHES_CONFIRM } else { &parity::TOOLS_CLEAR_CACHES_CANCEL };
-                    if parity::action_button(ui, action).clicked() {
+                    let (action, kind) = if accept {
+                        (&parity::TOOLS_CLEAR_CACHES_CONFIRM, crate::controls::ButtonKind::Danger)
+                    } else {
+                        (&parity::TOOLS_CLEAR_CACHES_CANCEL, crate::controls::ButtonKind::Secondary)
+                    };
+                    if parity::action_button_styled(ui, action, kind, None).clicked() {
                         if accept {
                             toast = Some(match crate::package_job::start_clear_caches(world) {
                                 Ok(job) => format!("Clearing caches ({})", job.id),
@@ -1217,9 +1290,34 @@ pub fn windows(ctx: &egui::Context, world: &mut World) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 // Agent methods
 
+/// [`menu_tree`] plus the Window ▸ Tools items of the session's discovered tools.
+fn world_menu_items(world: &World) -> Vec<MenuItem> {
+    let mut items = menu_tree();
+    // Window ▸ Tools (ADR-15350): include discovered out-of-process tools for the open session.
+    if let Some(host) = world.get_resource::<crate::tools::ToolHost>() {
+        for tool in host.discovered() {
+            let id = tool.id();
+            let title = match &tool.manifest {
+                Ok(manifest) => manifest.title().to_owned(),
+                Err(_) => format!("{id} (invalid)"),
+            };
+            items.push(item_with(
+                "Window",
+                &parity::WINDOW_TOOL_VIEW,
+                &format!("Tools/{title}"),
+                json!({"tool": id}),
+            ));
+        }
+    }
+    items
+}
+
 /// `editor.menu_list`.
 fn menu_list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
-    let items = menu_tree();
+    let mut items = world_menu_items(world);
+    if regia_agent::seat::current(world) == regia_agent::seat::Seat::Off {
+        items.retain(|item| item.action.id != "window.agent");
+    }
     let menus: Vec<Value> = MENUS
         .iter()
         .map(|menu| {
@@ -1411,8 +1509,27 @@ mod tests {
             "play.default_level_pick",
             "play.default_level_save",
             "play.default_level_cancel",
+            // The buttons of the play-check hold dialog (ADR-16449), which opens when findings block Play.
+            "play.check_play_anyway",
+            "play.check_cancel",
         ];
-        let items = menu_tree();
+        // Window ▸ Tools has one item per discovered tool, so the session has one.
+        let dir = regia_test_utils::unique_temp_dir("menus_every_shell_action");
+        std::fs::write(
+            dir.join("sample-tool.tool.toml"),
+            "format = 1\nid = \"sample-tool\"\nname = \"Sample\"\nversion = \"1.0.0\"\n\
+             description = \"External helper\"\n[launch]\nprogram = \"true\"\n",
+        )
+        .expect("manifest");
+        let mut host = crate::tools::ToolHost::default();
+        host.refresh_for_project_from(
+            None,
+            &[(dir.clone(), crate::tools::manifest::ManifestSource::User)],
+        );
+        let mut world = World::new();
+        world.insert_resource(host);
+        let items = world_menu_items(&world);
+        let _ = std::fs::remove_dir_all(&dir);
         for action in parity::ACTIONS.iter().filter(|a| {
             matches!(
                 a.panel,

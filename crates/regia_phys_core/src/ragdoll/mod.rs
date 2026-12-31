@@ -1922,6 +1922,32 @@ impl DetState for Ragdoll {
             2 => Ok(BodyType::Kinematic),
             tag => Err(DetStateError::bad_value(format_args!("ragdoll body type {tag}"))),
         })?;
+        let n = body_ids.len();
+        let lengths = [
+            parents.len(),
+            joint_ids.len(),
+            joint_depths.len(),
+            constraint_priorities.len(),
+            local_frame_a.len(),
+            local_frame_b.len(),
+            base_swing_motors.len(),
+            base_twist_motors.len(),
+            drive_targets.len(),
+            strengths.len(),
+        ];
+        if lengths.iter().any(|&len| len != n)
+            || !(kinematic_body_types.is_empty() || kinematic_body_types.len() == n)
+        {
+            return Err(DetStateError::bad_value(
+                "ragdoll arrays differ in length from its parts",
+            ));
+        }
+        for (&parent, joint) in parents.iter().zip(&joint_ids) {
+            let has_parent = usize::try_from(parent).is_ok_and(|p| p < n);
+            if !has_parent && (parent != -1 || joint.is_some()) {
+                return Err(DetStateError::bad_value(format_args!("ragdoll parent {parent}")));
+            }
+        }
         Ok(Self {
             body_ids,
             parents,
@@ -2104,5 +2130,67 @@ fn shape_to_points(shape: &Shape, out_pts: &mut Vec<Vec3>) -> Option<f32> {
             Some(0.0)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod load_shape_tests {
+    use super::*;
+
+    fn pair() -> Ragdoll {
+        let motors = vec![MotorSettings::default(); 2];
+        Ragdoll {
+            body_ids: vec![BodyId::from_index(0), BodyId::from_index(1)],
+            parents: vec![-1, 0],
+            joint_ids: vec![None, Some(JointId(0))],
+            additional_joint_ids: Vec::new(),
+            joint_depths: vec![0, 1],
+            constraint_priorities: vec![1, 0],
+            local_frame_a: vec![Transform::IDENTITY; 2],
+            local_frame_b: vec![Transform::IDENTITY; 2],
+            base_swing_motors: motors.clone(),
+            base_twist_motors: motors,
+            collision_group: -1,
+            drive_mode: RagdollDriveMode::FullRagdoll,
+            drive_targets: vec![CoreJointPose::default(); 2],
+            drive_root_offset: Vec3::ZERO,
+            strengths: vec![1.0; 2],
+            kinematic_body_types: Vec::new(),
+        }
+    }
+
+    fn reload(edit: impl Fn(&mut Ragdoll)) -> Result<Ragdoll, DetStateError> {
+        let mut ragdoll = pair();
+        edit(&mut ragdoll);
+        let bytes = crate::state::snapshot(&ragdoll, 0)?;
+        crate::state::restore(&bytes).map(|(_, r)| r)
+    }
+
+    #[test]
+    fn a_ragdoll_whose_part_arrays_disagree_does_not_load() {
+        reload(|_| {}).expect("a well formed pair loads");
+        reload(|r| r.kinematic_body_types = vec![BodyType::Dynamic; 2]).expect("saved motion types load");
+        type Edit = (&'static str, fn(&mut Ragdoll));
+        let edits: [Edit; 14] = [
+            ("parents", |r| r.parents.clear()),
+            ("joints", |r| r.joint_ids.clear()),
+            ("depths", |r| r.joint_depths.clear()),
+            ("priorities", |r| r.constraint_priorities.clear()),
+            ("frame a", |r| r.local_frame_a.clear()),
+            ("frame b", |r| r.local_frame_b.clear()),
+            ("swing", |r| r.base_swing_motors.clear()),
+            ("twist", |r| r.base_twist_motors.clear()),
+            ("targets", |r| r.drive_targets.clear()),
+            ("strengths", |r| r.strengths.clear()),
+            ("motion types", |r| {
+                r.kinematic_body_types = vec![BodyType::Dynamic]
+            }),
+            ("parent past the end", |r| r.parents[1] = 2),
+            ("jointed part without a parent", |r| r.parents[1] = -1),
+            ("negative parent", |r| r.parents[0] = -2),
+        ];
+        for (what, edit) in edits {
+            assert!(reload(edit).is_err(), "{what}");
+        }
     }
 }

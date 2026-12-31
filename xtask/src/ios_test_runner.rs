@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The core CPU packages in spec 140 § 9 rung 2. No GPU-dependent test is silently filtered.
-pub const PACKAGES: [&str; 11] = [
+pub const PACKAGES: [&str; 17] = [
     "regia_core",
     "regia_ecs",
     "regia_app",
@@ -22,6 +22,12 @@ pub const PACKAGES: [&str; 11] = [
     "regia_platform",
     "regia_audio",
     "regia_agent",
+    "regia_agent_content",
+    "regia_agent_core",
+    "regia_agent_play",
+    "regia_agent_render",
+    "regia_agent_sim",
+    "regia_agent_world",
 ];
 
 /// Options shared by the Simulator sweep entry point.

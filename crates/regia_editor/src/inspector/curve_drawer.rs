@@ -470,6 +470,32 @@ fn paint_mini(ui: &egui::Ui, rect: egui::Rect, keys: &Keys, focused: bool) {
     painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
 }
 
+/// Draws a [`Curve`]: its key list, then the Before and After extrapolation pickers.
+///
+/// `None` when `value` is not a [`Curve`] (the caller draws it). Returning `Some` keeps the raw
+/// `pre` and `post` enums from also being drawn.
+pub fn animation_curve_ui(
+    value: &mut dyn PartialReflect,
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    registry: &TypeRegistry,
+    context: &mut InspectorContext,
+) -> Option<bool> {
+    let curve = value.try_as_reflect_mut()?.downcast_mut::<Curve>()?;
+    let mut changed = curve_field_ui(&mut curve.keys, ui, id, registry, context).unwrap_or(false);
+    ui.horizontal(|ui| {
+        if let Some(mode) = curve_widget::extrapolation_picker(ui, id.with("pre"), true, curve.pre) {
+            curve.pre = mode;
+            changed = true;
+        }
+        if let Some(mode) = curve_widget::extrapolation_picker(ui, id.with("post"), false, curve.post) {
+            curve.post = mode;
+            changed = true;
+        }
+    });
+    Some(changed)
+}
+
 /// Draws a curve or gradient field; `None` when `value` is neither (the caller draws it).
 pub fn curve_field_ui(
     value: &mut dyn PartialReflect,
@@ -629,9 +655,11 @@ fn editor_body(
                 }
             }
             if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
+                let kib_status_color_1 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ui.visuals().error_fg_color);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ui.visuals().error_fg_color),
-                    error,
+                    kib_status_color_1,
+                    crate::controls::status_line(crate::theme::Tone::Error, error),
                 );
             }
             ui.data_mut(|d| d.insert_temp(state_id, state));
@@ -645,7 +673,10 @@ fn editor_body(
                     changed |= number(ui, &mut stop.time, "t", &row);
                     let picker_id = id.with(("stop", index));
                     super::color::picker_toggle(ui, picker_id, stop.color, &row);
-                    let button = ui.small_button(tr!("ed-inspector-remove", "Remove"));
+                    let button = ui.add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-inspector-remove", "Remove"),
+                    ));
                     if crate::a11y_audit::name(
                         button,
                         egui::WidgetType::Button,
@@ -689,7 +720,7 @@ fn editor_body(
             ui.weak(tr!("ed-inspector-presets", "Presets:"));
             for preset_name in preset_names(shape) {
                 let label = preset_label(preset_name);
-                let button = ui.small_button(&label);
+                let button = ui.add(crate::controls::floor_button(ui, &label));
                 if crate::a11y_audit::name(
                     button,
                     egui::WidgetType::Button,

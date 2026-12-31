@@ -35,6 +35,7 @@ use regia_asset::lightmap::{
     DEFAULT_HARD_EDGE_DEG, Lightmap, LightmapContents, LightmapEntry, LightmapEntryKey, LightmapLayout,
     MAX_LIGHTMAP_SIZE, MeshUnwrap, SeamGeometry, lightmap_version, seam_report,
 };
+use regia_asset_pipeline::atlas::AtlasBackend;
 use regia_asset_pipeline::lightmap_uv::{
     LightmapUvReport, LightmapUvSettings, UnwrapInput, build_atlas_layout, build_lightmap_layout,
 };
@@ -167,6 +168,9 @@ pub struct BakeLightmapsArgs {
     /// The second-UV generator.
     #[arg(long, value_enum, default_value_t = UnwrapMode::Atlas)]
     pub unwrap: UnwrapMode,
+    /// The code that makes the charts of `--unwrap atlas`: `xatlas` (the default) or `foil`.
+    #[arg(long, value_name = "NAME", value_parser = super::atlas::parse_backend, default_value_t = AtlasBackend::default())]
+    pub backend: AtlasBackend,
     /// Fixed square atlas side in texels (gutters included) for a single-receiver `--unwrap uv2`
     /// bake, matching `regia_pt::lightmap::bake_mesh_lightmap` (SP-50). Default: derived from
     /// `--density` and the receiver's surface area.
@@ -438,6 +442,7 @@ pub fn uv_settings(args: &BakeLightmapsArgs) -> LightmapUvSettings {
         max_atlas: args.max_atlas,
         max_chart_angle_deg: args.chart_angle,
         max_pages: args.max_pages,
+        backend: args.backend,
         ..LightmapUvSettings::default()
     }
 }
@@ -745,9 +750,12 @@ fn entry_density(
 pub struct InstancePart {
     /// The instance in the flattened scene.
     pub instance: usize,
-    /// The entity and part it is.
-    pub key: LightmapEntryKey,
-    /// `name (guid)` of the entity.
+    /// The entity and part it is (`None` for a terrain mesh-layer chunk).
+    pub key: Option<LightmapEntryKey>,
+    /// Stable terrain mesh-layer chunk key (`meshlayer:<layer>/<x>_<z>`, spec 26 § 2a.13,
+    /// ADR-16579), `None` for entity placements.
+    pub layer_chunk: Option<regia_asset::lightmap::LightmapLayerChunkKey>,
+    /// `name (guid)` of the entity, or the stable `meshlayer:<layer>/<x>_<z>` key.
     pub label: String,
     /// The entity's `LightmapSurface::density_scale`.
     pub density_scale: f32,
@@ -786,7 +794,13 @@ pub fn surface_area(positions: &[[f32; 3]], indices: &[u32]) -> f64 {
 /// The entry name of `part`: stable across re-bakes and the level's order, so the bake's noise is
 /// too (the random streams are keyed by the name).
 fn entity_entry_name(part: &InstancePart) -> String {
-    format!("entity_{}_{}", part.key.entity, part.key.part)
+    if let Some(lc) = &part.layer_chunk {
+        lc.entry_name()
+    } else if let Some(key) = part.key {
+        format!("entity_{}_{}", key.entity, key.part)
+    } else {
+        format!("instance_{}", part.instance)
+    }
 }
 
 /// Deterministic 16-hex-character BLAKE3 digest of an entry's UV2 coordinates (little-endian
@@ -831,9 +845,8 @@ fn build_authored_uv2_layout(
     for (&k, name) in receivers.iter().zip(names) {
         let inst = &flat.instances()[k];
         if inst.uv2.is_empty() || inst.uv2.len() != inst.positions.len() {
-            // A level bakes from cooked meshes, which carry no UV2: authoring a glTF cannot help.
             let remedy = if level {
-                "a level bakes from cooked meshes, which carry no TEXCOORD_1; use --unwrap atlas or charts"
+                "this cooked mesh has no authored TEXCOORD_1; recook from a glTF with TEXCOORD_1 or use --unwrap atlas or charts"
             } else {
                 "use --unwrap atlas or charts, or author TEXCOORD_1 in the source glTF"
             };
@@ -843,18 +856,8 @@ fn build_authored_uv2_layout(
                 format!("entry `{name}` has no authored TEXCOORD_1 second UV set ({remedy})"),
             ));
         }
-        if inst
-            .uv2
-            .iter()
-            .flatten()
-            .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
-        {
-            return Err(LightmapCommandError::new(
-                "lightmap_uv_invalid_mesh",
-                Some(name.clone()),
-                format!("entry `{name}` has a TEXCOORD_1 coordinate outside 0..=1"),
-            ));
-        }
+        regia_asset_pipeline::lightmap_uv::validate_authored_uv2(name, &inst.uv2, &inst.indices)
+            .map_err(|e| LightmapCommandError::new(e.code, Some(name.clone()), e.message))?;
     }
     let padding = args.padding;
     let min_side = padding.saturating_mul(2).saturating_add(1);
@@ -1212,7 +1215,7 @@ pub fn lay_out(
         }
     };
     for (entry, &k) in layout.entries.iter_mut().zip(&receivers) {
-        entry.key = part_of(k).map(|part| part.key);
+        entry.key = part_of(k).and_then(|part| part.key);
     }
     Ok(LaidOut {
         scene: flat,
@@ -1481,6 +1484,7 @@ fn entries_json(layout: &LightmapLayout, receivers: &[usize], parts: Option<&[In
                 "instance": r,
                 "entity": e.key.map(|k| k.entity.to_string()),
                 "part": e.key.map(|k| k.part),
+                "layer_chunk": e.layer_chunk_key().map(|lc| json!({"layer": lc.layer, "x": lc.x, "z": lc.z})),
                 "label": part.map(|p| p.label.clone()),
                 "page": e.page,
                 "rect": e.rect,
@@ -1518,6 +1522,7 @@ pub fn inspect(path: &Path) -> Result<Value, LightmapCommandError> {
                 "name": e.name,
                 "entity": e.key.map(|k| k.entity.to_string()),
                 "part": e.key.map(|k| k.part),
+                "layer_chunk": e.layer_chunk_key().map(|lc| json!({"layer": lc.layer, "x": lc.x, "z": lc.z})),
                 "seams": e.seams,
                 "page": e.page,
                 "rect": e.rect,
@@ -1659,6 +1664,7 @@ pub fn execute(args: &BakeLightmapsArgs) -> Result<Value, LightmapCommandError> 
     let entries = entries_json(&laid.layout, &laid.receivers, parts);
     let mut settings = json!({
         "unwrap": args.unwrap.name(),
+        "atlas_backend": args.backend.name(),
         "atlas_size": args.atlas_size,
         "backend": if args.gpu { "gpu" } else { "cpu" },
         "seam_budget": args.seam_budget,
@@ -1974,6 +1980,7 @@ mod tests {
             project: None,
             sun: None,
             unwrap: UnwrapMode::Atlas,
+            backend: AtlasBackend::default(),
             atlas_size: None,
             seam_budget: None,
             out: None,
@@ -3180,10 +3187,11 @@ mod tests {
         // An explicit level scale wins, and is warned about when it predicts seams over the budget.
         let part = |instance: usize, density_scale: f32| InstancePart {
             instance,
-            key: LightmapEntryKey {
+            key: Some(LightmapEntryKey {
                 entity: regia_core::id::Guid::from_u128(instance as u128 + 1),
                 part: 0,
-            },
+            }),
+            layer_chunk: None,
             label: format!("e{instance}"),
             density_scale,
             receive: true,
@@ -3698,9 +3706,9 @@ mod tests {
         assert_eq!(layout.entries[0].scale_offset, direct.entries[0].scale_offset);
     }
 
-    /// A level (`--scene`) bakes from cooked meshes, which carry no `TEXCOORD_1`: there
-    /// `--unwrap uv2` answers `lightmap_uv_missing` naming the entry, with the remedy that applies
-    /// to a level (the unwrap generators), not the glTF authoring hint a scene gets.
+    /// A level (`--scene`) mesh without authored `TEXCOORD_1` answers `lightmap_uv_missing` naming
+    /// the entry and pointing at recooking or the unwrap generators; a cooked mesh carrying
+    /// authored `TEXCOORD_1` lays out cleanly with `--unwrap uv2` (ADR-16579).
     #[test]
     fn uv2_on_a_level_points_at_the_cooked_meshes() {
         use regia_core::glam::Mat4;
@@ -3722,10 +3730,11 @@ mod tests {
         s.sky = PtSky::Uniform([1.0; 3]);
         let parts = [InstancePart {
             instance: 0,
-            key: LightmapEntryKey {
+            key: Some(LightmapEntryKey {
                 entity: regia_core::id::Guid::from_u128(1),
                 part: 0,
-            },
+            }),
+            layer_chunk: None,
             label: "wall (guid)".into(),
             density_scale: 1.0,
             receive: true,
@@ -3734,11 +3743,11 @@ mod tests {
         a.unwrap = UnwrapMode::Uv2;
         let e = match lay_out(&s, &a, Some(&parts)) {
             Err(e) => e,
-            Ok(_) => panic!("a level's cooked mesh has no TEXCOORD_1: --unwrap uv2 must not lay out"),
+            Ok(_) => panic!("a level's cooked mesh without TEXCOORD_1 must not lay out"),
         };
         assert_eq!(e.code, "lightmap_uv_missing");
         assert_eq!(e.path.as_deref(), Some(entity_entry_name(&parts[0]).as_str()));
-        assert!(e.message.contains("cooked meshes"), "{}", e.message);
+        assert!(e.message.contains("cooked mesh"), "{}", e.message);
         assert!(!e.message.contains("author TEXCOORD_1"), "{}", e.message);
         // The same mesh as a scene (no level parts) gets the glTF authoring hint.
         let e = match lay_out(&s, &a, None) {
@@ -3750,5 +3759,198 @@ mod tests {
             ("lightmap_uv_missing", Some("instance_0"))
         );
         assert!(e.message.contains("author TEXCOORD_1"), "{}", e.message);
+    }
+
+    #[test]
+    fn kib_asset_cooked_lightmap_uv2_rejects_overlapping_triangles() {
+        use regia_core::glam::Mat4;
+        use regia_pt::{PtCamera, PtMaterial, PtMesh, PtScene, PtSky};
+        let mut s = PtScene::new(PtCamera::pinhole([0.0, 2.0, 3.0], [0.0; 3], 1.0, 4, 4));
+        // Two non-coincident quads in 3D whose authored TEXCOORD_1 both map to the same [0, 1]^2 square.
+        let mesh = s.add_mesh(PtMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [3.0, 0.0, 1.0],
+                [2.0, 0.0, 1.0],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 8],
+            uv2: vec![
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+            ],
+            indices: vec![0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6],
+            ..PtMesh::default()
+        });
+        let grey = s.add_material(PtMaterial::lambert([0.5; 3]));
+        s.add_instance(mesh, grey, Mat4::IDENTITY);
+        s.sky = PtSky::Uniform([1.0; 3]);
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        let err = match lay_out(&s, &a, None) {
+            Err(e) => e,
+            Ok(_) => panic!("overlapping triangles in TEXCOORD_1 must be rejected"),
+        };
+        assert_eq!(err.code, "lightmap_uv_overlap", "{}", err.message);
+    }
+
+    /// End-to-end cooked level `--unwrap uv2` (ADR-16579): a cooked mesh carrying authored
+    /// `TEXCOORD_1` (`stream_uv1` in `CookedMesh` v4) flows through `pt_mesh_from_cpu` and
+    /// lays out cleanly under `--unwrap uv2`, while a cooked mesh with overlapping authored
+    /// `TEXCOORD_1` triangles is refused with `lightmap_uv_overlap`.
+    #[test]
+    fn kib_asset_cooked_lightmap_cooked_level_bakes_authored_uv2() {
+        use regia_asset::{
+            AssetId, AssetTypeTag, COOKED_FORMAT_VERSION, COOKED_MESH_FORMAT_VERSION, CookedHeader,
+            CookedIndexWidth, CookedMesh, DEFAULT_SKIN_INFLUENCES, LOD_METRIC_ERROR, encode_cooked_file,
+            encode_octahedral_normal, load_mesh_bytes, pack_importer_version, pack_uv1_f32,
+        };
+        use regia_core::glam::Mat4;
+        use regia_pt::bake_meshes::pt_mesh_from_cpu;
+        use regia_pt::{PtCamera, PtMaterial, PtScene, PtSky};
+
+        let make_cooked_pt = |uv1: Vec<[f32; 2]>| {
+            let positions: [[f32; 3]; 8] = [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [3.0, 0.0, 1.0],
+                [2.0, 0.0, 1.0],
+            ];
+            let uvs: [[f32; 2]; 8] = [
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+            ];
+            let uv0_halves: [[u16; 2]; 8] = [
+                [0, 0],
+                [0x3C00, 0],
+                [0x3C00, 0x3C00],
+                [0, 0x3C00],
+                [0, 0],
+                [0x3C00, 0],
+                [0x3C00, 0x3C00],
+                [0, 0x3C00],
+            ];
+            let (nx, ny) = encode_octahedral_normal([0.0, 1.0, 0.0]);
+            let cooked = CookedMesh {
+                aabb_min: [0.0, 0.0, 0.0],
+                aabb_max: [3.0, 0.0, 1.0],
+                bounding_sphere: [1.5, 0.0, 0.5, 2.0],
+                stream_positions: positions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(),
+                stream_normals_tangents: (0..8)
+                    .flat_map(|_| [nx, ny, 0i16, 1])
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect(),
+                stream_uv0: uv0_halves
+                    .iter()
+                    .flatten()
+                    .flat_map(|h| h.to_le_bytes())
+                    .collect(),
+                indices: [0u16, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6]
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect(),
+                index_width: CookedIndexWidth::U16,
+                vertex_count: 8,
+                lods: Vec::new(),
+                submeshes: Vec::new(),
+                lod_metric: LOD_METRIC_ERROR,
+                format_version: COOKED_MESH_FORMAT_VERSION,
+                skin: None,
+                stream_color0: Vec::new(),
+                morph_targets: Vec::new(),
+                skin_influences: DEFAULT_SKIN_INFLUENCES,
+                stream_uv1: pack_uv1_f32(&uv1),
+                deform_weights: Vec::new(),
+                stream_curvature: Vec::new(),
+            };
+            let payload = cooked.to_postcard().expect("postcard");
+            let header = CookedHeader {
+                format_version: COOKED_FORMAT_VERSION,
+                type_tag: AssetTypeTag::mesh().0,
+                asset_id: AssetId::new_random(),
+                importer_version: pack_importer_version(1, 9, 0),
+                dependencies: Vec::new(),
+                payload_len: payload.len() as u64,
+            };
+            let file = encode_cooked_file(&header, &payload).expect("encode");
+            let loaded = load_mesh_bytes(&file).expect("load cooked v4").mesh;
+            assert_eq!(loaded.uvs, uvs, "UV0 must remain intact");
+            assert_eq!(loaded.uv1, uv1, "UV1 must survive cooked round-trip");
+            pt_mesh_from_cpu(&loaded)
+        };
+
+        let non_overlapping = make_cooked_pt(vec![
+            [0.05, 0.05],
+            [0.45, 0.05],
+            [0.45, 0.45],
+            [0.05, 0.45],
+            [0.55, 0.05],
+            [0.95, 0.05],
+            [0.95, 0.45],
+            [0.55, 0.45],
+        ]);
+        let mut s = PtScene::new(PtCamera::pinhole([0.0, 2.0, 3.0], [0.0; 3], 1.0, 4, 4));
+        let m = s.add_mesh(non_overlapping);
+        let grey = s.add_material(PtMaterial::lambert([0.5; 3]));
+        s.add_instance(m, grey, Mat4::IDENTITY);
+        s.sky = PtSky::Uniform([1.0; 3]);
+        let parts = [InstancePart {
+            instance: 0,
+            key: Some(LightmapEntryKey {
+                entity: regia_core::id::Guid::from_u128(42),
+                part: 0,
+            }),
+            layer_chunk: None,
+            label: "cooked_floor".into(),
+            density_scale: 1.0,
+            receive: true,
+        }];
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        let laid = lay_out(&s, &a, Some(&parts)).expect("cooked mesh with non-overlapping UV2 lays out");
+        assert_eq!(laid.layout.entries.len(), 1);
+        assert_eq!(laid.layout.entries[0].charts, 1);
+
+        let overlapping = make_cooked_pt(vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ]);
+        let mut s_bad = PtScene::new(PtCamera::pinhole([0.0, 2.0, 3.0], [0.0; 3], 1.0, 4, 4));
+        let m_bad = s_bad.add_mesh(overlapping);
+        let grey_bad = s_bad.add_material(PtMaterial::lambert([0.5; 3]));
+        s_bad.add_instance(m_bad, grey_bad, Mat4::IDENTITY);
+        s_bad.sky = PtSky::Uniform([1.0; 3]);
+        let err = match lay_out(&s_bad, &a, Some(&parts)) {
+            Err(e) => e,
+            Ok(_) => panic!("cooked mesh with overlapping authored UV2 must be rejected"),
+        };
+        assert_eq!(err.code, "lightmap_uv_overlap", "{}", err.message);
+        assert_eq!(err.path.as_deref(), Some(entity_entry_name(&parts[0]).as_str()));
     }
 }

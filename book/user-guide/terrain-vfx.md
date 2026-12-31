@@ -142,7 +142,8 @@ The terrain `WaterPlane` becomes one of those plane bodies in the runtime frame
 that conversion on or off. The plane itself stays in the terrain format.
 
 `docs/specs/87-water-finish.md` adds the shore-distance field, shoaling and shore foam, a
-surface query over the bodies, and floating bodies (`water.floaters`).
+surface query over the bodies, and floating bodies (`water.floaters`). A `Floater` holds a body up with
+spheres; a `HullFloater` uses the exact submerged volume of a convex hull instead.
 `docs/specs/water-ocean.md` adds an FFT ocean band a plane can ride.
 `docs/specs/100-water-extras.md` adds the underwater view, ring culling, a sea-state table
 driven by the scene wind, and a water GPU-time reading. Each of those extras is off until the

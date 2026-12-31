@@ -13,15 +13,18 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_asset::AssetId;
-use regia_asset::content::{ChunkWhy, WhyAnswer};
+use regia_asset::content::{CONTENT_MANIFEST_FILE, ChunkWhy, WhyAnswer};
 use regia_asset::registry::{AssetRegistry, cache_registry_path};
 use regia_asset_pipeline::chunk_budgets::{
-    BudgetEvaluation, BudgetInputs, BudgetOverrides, BudgetPolicy, Evidence, check_budget,
+    BudgetCheckOutcome, BudgetEvaluation, BudgetInputs, BudgetMeasure, BudgetOverrides, BudgetPolicy,
+    Evidence, check_budget_validated, cook_hash, measure_disk_validated, trust_from_manifest_toml,
 };
 use regia_asset_pipeline::chunks::{
     Assignment, ChunkRules, ChunkSummary, ContentMode, Severity, assign_with_roots, check_references_with,
@@ -59,12 +62,16 @@ pub struct ChunksView {
     /// Why each root of the cook exists and how its raw files were scanned (the resolver named
     /// build profiles share, CT-25, ADR-8477).
     pub roots: RootReport,
-    /// The project's `[content.budgets]` checked for this platform (`None` without a policy):
-    /// the same [`check_budget`] as `regia assets chunks --budget`, without its BLAKE3 pass
-    /// (lengths, target and cook still bind the paks), CT-27, ADR-8699.
+    /// The project's `[content.budgets]` checked for this platform (`None` without a policy).
+    /// Disk rows use the same BLAKE3 pak binding as `regia assets chunks --budget` and packaging.
+    /// When `[content] trusted_keys` is configured, this refresh also verifies the detached
+    /// Ed25519 manifest signature. Those CLI checks do not. Tampered or unverified paks never
+    /// publish disk sizes.
     pub budget: Option<BudgetEvaluation>,
-    /// Why `[content.budgets]` did not parse (`content_budget_policy: ...`).
+    /// Why `[content.budgets]` or `[content]` trust policy did not parse (`content_budget_policy: ...`).
     pub budget_error: Option<String>,
+    /// Whether cryptographic pak-hash or manifest-signature validation failed during this refresh.
+    pub crypto_failed: bool,
 }
 
 /// One row of a chunk's size map.
@@ -141,6 +148,67 @@ impl ChunksView {
     }
 }
 
+/// Outcome of the most recent Content Chunks panel refresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshStatus {
+    /// No refresh has run yet.
+    #[default]
+    Idle,
+    /// A background refresh is cryptographically validating paks.
+    Running,
+    /// The last refresh completed with valid cryptographic pak/manifest validation.
+    Valid,
+    /// The last refresh was canceled or superseded before completion; no partial sizes were published.
+    Canceled,
+    /// The last refresh failed (load error, pak tamper, or manifest signature failure).
+    Failed,
+}
+
+impl RefreshStatus {
+    /// Stable lowercase agent label (`idle`, `running`, `valid`, `canceled`, `failed`).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Valid => "valid",
+            Self::Canceled => "canceled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Deterministic counters of chunk-panel refresh attempts and outcomes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RefreshCounters {
+    /// Total refreshes started (synchronous or background).
+    pub started: u64,
+    /// Refreshes that completed validly.
+    pub valid: u64,
+    /// Refreshes that ended in failure (load error, pak tamper, or signature failure).
+    pub failed: u64,
+    /// Refreshes canceled or superseded before completion.
+    pub canceled: u64,
+}
+
+/// Result of a cancelable [`load_view_cancelable`] pass.
+#[derive(Clone, Debug)]
+pub enum LoadOutcome {
+    /// Validation and view computation finished.
+    Completed(Box<Result<ChunksView, ChunksPanelError>>),
+    /// Computation stopped early because its cancellation flag was raised.
+    Canceled,
+}
+
+#[derive(Debug)]
+struct InFlightRefresh {
+    generation: u64,
+    /// The manifest revision the worker started from.
+    manifest_revision: u64,
+    cancel: Arc<AtomicBool>,
+    answer: Receiver<(u64, LoadOutcome)>,
+}
+
 /// Panel state (a resource; the shell and the agent methods share it).
 #[derive(Resource, Clone, Debug, Default)]
 pub struct ContentChunksPanel {
@@ -174,6 +242,14 @@ pub struct ContentChunksPanel {
     /// The last refresh found no cooked assets: a normal state before the first cook, drawn as a
     /// plain sentence rather than an error (ADR-8586).
     pub not_cooked: bool,
+    /// Status of the most recent refresh (`idle`, `running`, `valid`, `canceled`, `failed`).
+    pub refresh_status: RefreshStatus,
+    /// Deterministic counts of refresh attempts and outcomes.
+    pub refresh_counters: RefreshCounters,
+    refresh_generation: u64,
+    /// The manifest revision of a canceled refresh: the panel does not start that one again by itself.
+    canceled_revision: Option<u64>,
+    in_flight: Option<Arc<Mutex<Option<InFlightRefresh>>>>,
 }
 
 /// A panel failure with its agent error code.
@@ -271,8 +347,27 @@ pub(crate) fn read_registry(
     Ok((platform, cache_dir, registry))
 }
 
+fn is_canceled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn apply_verified_disk_bytes(
+    chunks: &mut [ChunkSummary],
+    measurements: &[regia_asset_pipeline::chunk_budgets::Measurement],
+) {
+    let by_name: BTreeMap<&str, &regia_asset_pipeline::chunk_budgets::Measurement> =
+        measurements.iter().map(|m| (m.chunk.as_str(), m)).collect();
+    for chunk in chunks {
+        chunk.disk_bytes = match by_name.get(chunk.name.as_str()) {
+            Some(m) if m.evidence == Evidence::Fresh => m.bytes.unwrap_or(0),
+            _ => 0,
+        };
+    }
+}
+
 /// Computes the chunk view of `project` for `platform` (empty = host) from `Regia.toml` and the
-/// cooked registry.
+/// cooked registry, with full package cryptographic validation (BLAKE3 pak hashes and Ed25519
+/// manifest signatures when `[content] trusted_keys` is configured).
 ///
 /// # Errors
 /// `content_chunks_no_cook` without cooked assets, `content_registry_invalid` for an unreadable
@@ -280,20 +375,47 @@ pub(crate) fn read_registry(
 /// `content_chunks_bad_platform` for a tag that is not a plain platform name (it is joined into
 /// the cache and pak paths, so `../x` must never get there).
 pub fn load_view(project: &Path, platform: &str) -> Result<ChunksView, ChunksPanelError> {
-    let (platform, cache_dir, registry) = read_registry(project, platform)?;
+    match load_view_cancelable(project, platform, None) {
+        LoadOutcome::Completed(result) => *result,
+        LoadOutcome::Canceled => refuse("content_chunks_canceled", "chunk refresh was canceled"),
+    }
+}
+
+/// Like [`load_view`], stopping early and returning [`LoadOutcome::Canceled`] when `cancel` is
+/// raised so callers never publish partial or unvalidated sizes.
+#[must_use]
+pub fn load_view_cancelable(project: &Path, platform: &str, cancel: Option<&AtomicBool>) -> LoadOutcome {
+    let completed = |result: Result<ChunksView, ChunksPanelError>| LoadOutcome::Completed(Box::new(result));
+    if is_canceled(cancel) {
+        return LoadOutcome::Canceled;
+    }
+    let (platform, cache_dir, registry) = match read_registry(project, platform) {
+        Ok(loaded) => loaded,
+        Err(err) => return completed(Err(err)),
+    };
     let text = match std::fs::read_to_string(project.join("Regia.toml")) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return refuse("content_chunks_rules", format!("reading Regia.toml: {e}")),
+        Err(e) => {
+            return completed(refuse("content_chunks_rules", format!("reading Regia.toml: {e}")));
+        }
     };
-    let rules =
-        ChunkRules::from_manifest_toml(&text).or_else(|e| refuse("content_chunks_rules", e.to_string()))?;
+    let rules = match ChunkRules::from_manifest_toml(&text) {
+        Ok(rules) => rules,
+        Err(e) => return completed(refuse("content_chunks_rules", e.to_string())),
+    };
     let policy = BudgetPolicy::from_manifest_toml(&text);
+    let trust = trust_from_manifest_toml(&text);
     // The startup level's boot closure is pinned in base and, with `content = "closure"`, every
     // root is an entry point: the same evidence the cook uses (ADR-8092, ADR-8477).
-    let roots = startup_roots(project, &registry, &rules).or_else(|e| refuse(e.code(), e.to_string()))?;
-    let assignment = assign_with_roots(&registry, &rules, &roots)
-        .or_else(|e| refuse("content_chunks_rules", e.to_string()))?;
+    let roots = match startup_roots(project, &registry, &rules) {
+        Ok(roots) => roots,
+        Err(e) => return completed(refuse(e.code(), e.to_string())),
+    };
+    let assignment = match assign_with_roots(&registry, &rules, &roots) {
+        Ok(assignment) => assignment,
+        Err(e) => return completed(refuse("content_chunks_rules", e.to_string())),
+    };
     let path_of = |id: AssetId| {
         registry
             .by_id(id)
@@ -301,8 +423,13 @@ pub fn load_view(project: &Path, platform: &str) -> Result<ChunksView, ChunksPan
     };
     let roots = roots.report(&path_of);
     let pak_dir = project.join("build").join("paks").join(&platform);
-    let chunks = summarize_chunks(&registry, &assignment, &rules, &cache_dir, &pak_dir)
-        .or_else(|e| refuse("content_chunks_rules", e.to_string()))?;
+    let mut chunks = match summarize_chunks(&registry, &assignment, &rules, &cache_dir, &pak_dir) {
+        Ok(chunks) => chunks,
+        Err(e) => return completed(refuse("content_chunks_rules", e.to_string())),
+    };
+    if is_canceled(cancel) {
+        return LoadOutcome::Canceled;
+    }
     let problems = check_references_with(&registry, &assignment, &rules, &optional_references(&registry))
         .into_iter()
         .map(|p| {
@@ -325,9 +452,44 @@ pub fn load_view(project: &Path, platform: &str) -> Result<ChunksView, ChunksPan
         .filter_map(|id| registry.by_id(*id).map(|e| e.path.clone()))
         .collect();
     unshipped.sort();
-    let (budget, budget_error) = match policy {
-        Ok(policy) if policy.is_empty() => (None, None),
-        Ok(policy) => {
+
+    let has_disk_artifacts =
+        chunks.iter().any(|c| c.disk_bytes > 0) || pak_dir.join(CONTENT_MANIFEST_FILE).exists();
+    let mut crypto_failed = false;
+    let (budget, budget_error) = match (policy, trust) {
+        (_, Err(trust_err)) => {
+            for chunk in &mut chunks {
+                chunk.disk_bytes = 0;
+            }
+            crypto_failed = true;
+            (None, Some(trust_err.to_string()))
+        }
+        (Err(e), Ok(_)) => {
+            for chunk in &mut chunks {
+                chunk.disk_bytes = 0;
+            }
+            (None, Some(e.to_string()))
+        }
+        (Ok(policy), Ok(trust)) if policy.is_empty() => {
+            if has_disk_artifacts {
+                let cook = cook_hash(&cache_dir);
+                let Some((measurements, _)) = measure_disk_validated(
+                    &pak_dir,
+                    &platform,
+                    cook.as_deref(),
+                    &chunks,
+                    true,
+                    trust.as_ref(),
+                    cancel,
+                ) else {
+                    return LoadOutcome::Canceled;
+                };
+                crypto_failed = measurements.iter().any(|m| m.evidence.is_crypto_failure());
+                apply_verified_disk_bytes(&mut chunks, &measurements);
+            }
+            (None, None)
+        }
+        (Ok(policy), Ok(trust)) => {
             let inputs = BudgetInputs {
                 summaries: &chunks,
                 rules: &rules,
@@ -335,17 +497,48 @@ pub fn load_view(project: &Path, platform: &str) -> Result<ChunksView, ChunksPan
                 pak_dir: &pak_dir,
                 cache_dir: &cache_dir,
             };
-            (
-                Some(check_budget(&policy, &inputs, &BudgetOverrides::default(), false)),
-                None,
-            )
+            let eval = match check_budget_validated(
+                &policy,
+                &inputs,
+                &BudgetOverrides::default(),
+                true,
+                trust.as_ref(),
+                cancel,
+            ) {
+                BudgetCheckOutcome::Completed(eval) => *eval,
+                BudgetCheckOutcome::Canceled => return LoadOutcome::Canceled,
+            };
+            if eval.budget.measure == BudgetMeasure::Disk {
+                crypto_failed = eval.has_crypto_failure();
+                let measurements: Vec<_> = eval.rows.iter().map(|r| r.measurement.clone()).collect();
+                apply_verified_disk_bytes(&mut chunks, &measurements);
+            } else if has_disk_artifacts {
+                let cook = cook_hash(&cache_dir);
+                let Some((measurements, _)) = measure_disk_validated(
+                    &pak_dir,
+                    &platform,
+                    cook.as_deref(),
+                    &chunks,
+                    true,
+                    trust.as_ref(),
+                    cancel,
+                ) else {
+                    return LoadOutcome::Canceled;
+                };
+                crypto_failed = measurements.iter().any(|m| m.evidence.is_crypto_failure());
+                apply_verified_disk_bytes(&mut chunks, &measurements);
+            }
+            (Some(eval), None)
         }
-        Err(e) => (None, Some(e.to_string())),
     };
-    Ok(ChunksView {
+    if is_canceled(cancel) {
+        return LoadOutcome::Canceled;
+    }
+    completed(Ok(ChunksView {
         size_maps: size_maps(&registry, &assignment, &cache_dir),
         budget,
         budget_error,
+        crypto_failed,
         content: rules.content,
         unshipped,
         roots,
@@ -354,39 +547,290 @@ pub fn load_view(project: &Path, platform: &str) -> Result<ChunksView, ChunksPan
         chunks,
         problems,
         registry,
-    })
+    }))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The manifest revision the panel of this thread sees; the real one also counts the writes of the
+    /// tests that run beside it.
+    static TEST_REVISION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The manifest revision the panel compares its view with.
+fn project_revision() -> u64 {
+    #[cfg(test)]
+    if let Some(revision) = TEST_REVISION.get() {
+        return revision;
+    }
+    crate::closure_settings::manifest_revision()
 }
 
 impl ContentChunksPanel {
-    /// Recomputes the view for `project`.
-    pub fn refresh(&mut self, project: Option<&Path>) {
-        let result = match project {
-            Some(root) => load_view(root, &self.platform),
-            None => refuse("content_chunks_no_project", "no project is open"),
+    fn abort_in_flight(&mut self, count_canceled: bool) -> bool {
+        let Some(slot) = self.in_flight.take() else {
+            return false;
         };
-        match result {
-            Ok(view) => {
-                self.manifest_revision = crate::closure_settings::manifest_revision();
-                self.unshipped_cursors.clear();
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|s| !view.chunks.iter().any(|c| &c.name == s))
-                {
-                    self.selected = None;
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(flight) = guard.take() else {
+            return false;
+        };
+        flight.cancel.store(true, Ordering::Release);
+        if count_canceled {
+            self.refresh_counters.canceled += 1;
+        }
+        true
+    }
+
+    /// Publishes a refresh of the project as it was at `manifest_revision`.
+    fn apply_outcome(&mut self, outcome: LoadOutcome, manifest_revision: u64) -> RefreshStatus {
+        match outcome {
+            LoadOutcome::Canceled => {
+                // Keep any previously valid view untouched; never publish partial sizes.
+                self.refresh_status = RefreshStatus::Canceled;
+                self.canceled_revision = Some(manifest_revision);
+                self.refresh_counters.canceled += 1;
+            }
+            LoadOutcome::Completed(result) => match *result {
+                Ok(view) => {
+                    self.manifest_revision = manifest_revision;
+                    self.unshipped_cursors.clear();
+                    if self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|s| !view.chunks.iter().any(|c| &c.name == s))
+                    {
+                        self.selected = None;
+                    }
+                    let failed = view.crypto_failed;
+                    self.view = Some(Arc::new(view));
+                    self.error = None;
+                    self.error_code = None;
+                    self.not_cooked = false;
+                    if failed {
+                        self.refresh_status = RefreshStatus::Failed;
+                        self.refresh_counters.failed += 1;
+                    } else {
+                        self.refresh_status = RefreshStatus::Valid;
+                        self.refresh_counters.valid += 1;
+                    }
                 }
-                self.view = Some(Arc::new(view));
-                self.error = None;
-                self.error_code = None;
-                self.not_cooked = false;
+                Err(e) => {
+                    self.view = None;
+                    self.not_cooked = e.code == "content_chunks_no_cook";
+                    self.error = Some(e.message);
+                    self.error_code = Some(e.code);
+                    self.refresh_status = RefreshStatus::Failed;
+                    self.refresh_counters.failed += 1;
+                }
+            },
+        }
+        self.refresh_status
+    }
+
+    /// Recomputes the view for `project` synchronously with full cryptographic pak validation: for
+    /// agent methods, which answer in one call. The interface uses [`Self::start_refresh`].
+    pub fn refresh(&mut self, project: Option<&Path>) {
+        self.abort_in_flight(true);
+        self.refresh_counters.started += 1;
+        let revision = project_revision();
+        let outcome = match project {
+            Some(root) => load_view_cancelable(root, &self.platform, None),
+            None => LoadOutcome::Completed(Box::new(refuse(
+                "content_chunks_no_project",
+                "no project is open",
+            ))),
+        };
+        let _ = self.apply_outcome(outcome, revision);
+    }
+
+    /// [`Self::refresh`] when there is no view yet, or an undo or a rule edit changed the project
+    /// manifest since the view was computed.
+    fn refresh_if_stale(&mut self, project: Option<&Path>) {
+        if self.view.is_none() || self.manifest_revision != crate::closure_settings::manifest_revision() {
+            self.refresh(project);
+        }
+    }
+
+    /// Recomputes the view for `project` with cooperative cancellation (`cancel`).
+    ///
+    /// If `cancel` is raised before validation finishes, the previous view and error state stay
+    /// untouched, no partial sizes are published, and [`RefreshStatus::Canceled`] is returned.
+    pub fn refresh_with_cancel(&mut self, project: Option<&Path>, cancel: &AtomicBool) -> RefreshStatus {
+        self.abort_in_flight(true);
+        self.refresh_counters.started += 1;
+        let revision = project_revision();
+        let outcome = match project {
+            Some(root) => load_view_cancelable(root, &self.platform, Some(cancel)),
+            None => {
+                if cancel.load(Ordering::Acquire) {
+                    LoadOutcome::Canceled
+                } else {
+                    LoadOutcome::Completed(Box::new(refuse(
+                        "content_chunks_no_project",
+                        "no project is open",
+                    )))
+                }
+            }
+        };
+        self.apply_outcome(outcome, revision)
+    }
+
+    /// Starts an asynchronous refresh on a worker thread, canceling any older in-flight refresh.
+    pub fn start_refresh(&mut self, project: Option<&Path>) {
+        self.abort_in_flight(true);
+        self.canceled_revision = None;
+        self.refresh_counters.started += 1;
+        let revision = project_revision();
+        let Some(root) = project.map(Path::to_path_buf) else {
+            let _ = self.apply_outcome(
+                LoadOutcome::Completed(Box::new(refuse(
+                    "content_chunks_no_project",
+                    "no project is open",
+                ))),
+                revision,
+            );
+            return;
+        };
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let generation = self.refresh_generation;
+        let platform = self.platform.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("regia-chunks-refresh".into())
+            .spawn(move || {
+                let outcome = load_view_cancelable(&root, &platform, Some(&worker_cancel));
+                let _ = tx.send((generation, outcome));
+            });
+        match spawned {
+            Ok(_) => {
+                self.refresh_status = RefreshStatus::Running;
+                self.in_flight = Some(Arc::new(Mutex::new(Some(InFlightRefresh {
+                    generation,
+                    manifest_revision: revision,
+                    cancel,
+                    answer: rx,
+                }))));
             }
             Err(e) => {
-                self.view = None;
-                self.not_cooked = e.code == "content_chunks_no_cook";
-                self.error = Some(e.message);
-                self.error_code = Some(e.code);
+                let _ = self.apply_outcome(
+                    LoadOutcome::Completed(Box::new(refuse(
+                        "content_chunks_refresh_failed",
+                        format!("cannot start the chunk refresh thread: {e}"),
+                    ))),
+                    revision,
+                );
             }
         }
+    }
+
+    /// Cancels an in-flight background refresh without overwriting the published view.
+    /// Returns `true` when an active refresh was canceled.
+    pub fn cancel_refresh(&mut self) -> bool {
+        let revision = self.running_revision();
+        if self.abort_in_flight(true) {
+            self.refresh_status = RefreshStatus::Canceled;
+            self.canceled_revision = revision;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Polls an in-flight background refresh without blocking.
+    pub fn poll_refresh(&mut self) -> RefreshStatus {
+        let Some(slot) = self.in_flight.clone() else {
+            return self.refresh_status;
+        };
+        let done = {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(flight) = guard.as_ref() else {
+                return self.refresh_status;
+            };
+            let revision = flight.manifest_revision;
+            match flight.answer.try_recv() {
+                Ok((generation, outcome)) => Some((generation, outcome, revision)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some((
+                    flight.generation,
+                    LoadOutcome::Completed(Box::new(refuse(
+                        "content_chunks_refresh_failed",
+                        "the chunk refresh thread stopped without an answer",
+                    ))),
+                    revision,
+                )),
+            }
+        };
+        if let Some((generation, outcome, revision)) = done {
+            self.in_flight = None;
+            if generation == self.refresh_generation {
+                return self.apply_outcome(outcome, revision);
+            }
+        }
+        self.refresh_status
+    }
+
+    /// Blocks until an in-flight background refresh completes or is canceled.
+    pub fn wait_refresh(&mut self) -> RefreshStatus {
+        let Some(slot) = self.in_flight.take() else {
+            return self.refresh_status;
+        };
+        let flight = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        let Some(flight) = flight else {
+            return self.refresh_status;
+        };
+        let (generation, outcome) = flight.answer.recv().unwrap_or_else(|_| {
+            (
+                flight.generation,
+                LoadOutcome::Completed(Box::new(refuse(
+                    "content_chunks_refresh_failed",
+                    "the chunk refresh thread stopped without an answer",
+                ))),
+            )
+        });
+        if generation == self.refresh_generation {
+            self.apply_outcome(outcome, flight.manifest_revision)
+        } else {
+            self.refresh_status
+        }
+    }
+
+    /// The manifest revision the running background refresh started from, if one runs.
+    fn running_revision(&self) -> Option<u64> {
+        let slot = self.in_flight.as_ref()?;
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|flight| flight.manifest_revision)
+    }
+
+    /// Takes a finished background refresh, and starts one when the panel has neither a view nor
+    /// an error, or its view is older than the project's manifest. One that already runs for this
+    /// manifest goes on, and one the user canceled waits for the Refresh button.
+    fn keep_current(&mut self, project: Option<&Path>) {
+        self.poll_refresh();
+        let revision = project_revision();
+        let stale = match &self.view {
+            Some(_) => self.manifest_revision != revision,
+            None => self.error.is_none(),
+        };
+        if stale && self.running_revision() != Some(revision) && self.canceled_revision != Some(revision) {
+            self.start_refresh(project);
+        }
+    }
+
+    /// Whether [`Self::ask_why`] can answer now, for a caller on the frame thread: `false` while
+    /// the first view is still read on a worker, which this starts.
+    pub(crate) fn ready_to_answer(&mut self, project: Option<&Path>) -> bool {
+        let was_running = self.running_revision().is_some();
+        self.poll_refresh();
+        if self.view.is_none() && !was_running {
+            self.start_refresh(project);
+        }
+        self.view.is_some() || self.running_revision().is_none()
     }
 
     /// Explains `asset` (a path, with or without `assets/`, or an id) and keeps the answer.
@@ -462,12 +906,13 @@ pub(crate) fn project_root(world: &World) -> Option<PathBuf> {
 pub fn content_chunks_panel(ui: &mut egui::Ui, world: &mut World) {
     let root = project_root(world);
     let mut panel = world.remove_resource::<ContentChunksPanel>().unwrap_or_default();
-    if (panel.view.is_none() && panel.error.is_none())
-        || (panel.view.is_some() && panel.manifest_revision != crate::closure_settings::manifest_revision())
-    {
-        panel.refresh(root.as_deref());
-    }
+    // The paks are hashed on a worker: they can be gigabytes, and this is the frame thread.
+    panel.keep_current(root.as_deref());
     draw(ui, &mut panel, root.as_deref());
+    if panel.refresh_status == RefreshStatus::Running {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
     world.insert_resource(panel);
 }
 
@@ -478,12 +923,21 @@ fn draw(ui: &mut egui::Ui, panel: &mut ContentChunksPanel, root: Option<&Path>) 
     ui.horizontal(|ui| {
         ui.label(tr!("ed-chunks-panel-platform", "Platform"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.platform)
+            crate::controls::floor_singleline(ui, &mut panel.platform)
                 .hint_text(regia_asset_pipeline::host_platform().to_string())
                 .desired_width(80.0),
         );
         if ui.button(tr!("ed-chunks-panel-refresh", "Refresh")).clicked() {
-            panel.refresh(root);
+            panel.start_refresh(root);
+        }
+        match panel.refresh_status {
+            RefreshStatus::Running => {
+                ui.weak(tr!("ed-chunks-panel-validating-paks", "Validating paks..."));
+            }
+            RefreshStatus::Canceled => {
+                ui.weak(tr!("ed-chunks-panel-refresh-canceled", "Refresh canceled."));
+            }
+            _ => {}
         }
         ui.separator();
         ui.selectable_value(&mut panel.show_memory, false, tr!("ed-chunks-panel-disk", "Disk"));
@@ -606,7 +1060,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut ContentChunksPanel, root: Option<&Path>) 
             "Why is this asset here?"
         ));
         let edit = ui.add(
-            egui::TextEdit::singleline(&mut panel.why_query)
+            crate::controls::floor_singleline(ui, &mut panel.why_query)
                 .hint_text(tr!("ed-chunks-panel-assets-or-an-id", "assets/... or an id")),
         );
         let go = ui.button(tr!("ed-chunks-panel-explain", "Explain")).clicked()
@@ -700,7 +1154,7 @@ fn unshipped_section(ui: &mut egui::Ui, panel: &mut ContentChunksPanel, view: &C
             ui.label(tr!("ed-chunks-panel-filter", "Filter"));
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut panel.unshipped_filter)
+                    crate::controls::floor_singleline(ui, &mut panel.unshipped_filter)
                         .hint_text(tr!(
                             "ed-chunks-panel-substring-or-glob-e-g",
                             "substring or glob, e.g. dlc/**"
@@ -942,6 +1396,7 @@ fn state_json(panel: &ContentChunksPanel) -> Value {
         "budget_error": panel.view.as_ref().and_then(|v| v.budget_error.clone()),
         "root_coverage": panel.view.as_ref().map(|v| v.roots.coverage.clone()),
         "why": panel.why_answer.as_ref().map(why_json),
+        "refresh_status": panel.refresh_status.label(),
         "error": panel.error,
         "error_code": panel.error_code,
     })
@@ -997,8 +1452,7 @@ pub(crate) fn drive_state(
     }
     let refresh = params.get("refresh").and_then(Value::as_bool).unwrap_or(false);
     // A settings save or an undo that rewrote Regia.toml since the view was computed recomputes it.
-    let rewritten =
-        panel.view.is_some() && panel.manifest_revision != crate::closure_settings::manifest_revision();
+    let rewritten = panel.view.is_some() && panel.manifest_revision != project_revision();
     if refresh || rewritten || panel.view.is_none() {
         panel.refresh(root);
     }
@@ -1040,9 +1494,7 @@ fn content_chunks_why(world: &mut World, params: &Value) -> Result<Value, RpcErr
     };
     let root = project_root(world);
     let mut panel = world.remove_resource::<ContentChunksPanel>().unwrap_or_default();
-    if panel.view.is_none() {
-        panel.refresh(root.as_deref());
-    }
+    panel.refresh_if_stale(root.as_deref());
     let result = panel.ask_why(asset).map(why_json).map_err(rpc);
     world.insert_resource(panel);
     result
@@ -1070,9 +1522,7 @@ fn with_view<T>(
 ) -> Result<T, RpcError> {
     let root = project_root(world);
     let mut panel = world.remove_resource::<ContentChunksPanel>().unwrap_or_default();
-    if panel.view.is_none() {
-        panel.refresh(root.as_deref());
-    }
+    panel.refresh_if_stale(root.as_deref());
     let result = if panel.view.is_some() {
         body(&mut panel)
     } else {
@@ -1316,7 +1766,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Recompute from Regia.toml and the cooked registry.",
                     },
                 ],
-                result: "{ loaded, platform, show, chunks: [{ name, delivery, assets, disk_bytes, memory_bytes, bar_bytes, requires, mount_order, by_type }], selected, direct_assets: [{ path, selector }], direct_assets_total, problems, content, unshipped, unshipped_total, unshipped_next_cursor, roots, roots_total, root_coverage, why, error, error_code, show_measure, budget?: { target, measure, chunks: [{ name, bytes, evidence, limit?, over, code }], total, problems, ok, ... }, budget_error }",
+                result: "{ loaded, platform, show, chunks: [{ name, delivery, assets, disk_bytes, memory_bytes, bar_bytes, requires, mount_order, by_type }], selected, direct_assets: [{ path, selector }], direct_assets_total, problems, content, unshipped, unshipped_total, unshipped_next_cursor, roots, roots_total, root_coverage, why, refresh_status, error, error_code, show_measure, budget?: { target, measure, chunks: [{ name, bytes, evidence, limit?, over, code }], total, problems, ok, ... }, budget_error }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2029,6 +2479,386 @@ mod tests {
             memory("town"),
             "editor.content_chunks_size_map must list the same bytes the budget counts: {town}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Verifies that editor chunk-budget refresh cryptographically validates paks (BLAKE3),
+    /// refuses tampered paks even when length/target/cook match, and never publishes tampered
+    /// sizes.
+    #[test]
+    fn kib_editor_asset_budget_kif0165_editor_refresh_validates_pak_blake3_and_withholds_tampered_sizes() {
+        let root = project("kib-editor-chunks-tamper");
+        let host = regia_asset_pipeline::host_platform().to_string();
+        let cache = regia_asset::cooked_cache_dir(&root, &host);
+        let pak_dir = root.join("build").join("paks").join(&host);
+        std::fs::create_dir_all(&pak_dir).expect("mkdir paks");
+        // Write asset_manifest.bin so cook_hash(&cache) binds the paks to this cook.
+        std::fs::write(cache.join("asset_manifest.bin"), b"cooked-manifest-v1").expect("manifest bin");
+        let cook = regia_asset_pipeline::chunk_budgets::cook_hash(&cache).expect("cook hash");
+        std::fs::write(
+            root.join("Regia.toml"),
+            "[project]\nname = \"t\"\nid = \"com.example.t\"\nversion = \"1.0.0\"\n\n\
+             [cook.chunks.arena]\ninclude = [\"levels/arena/**\"]\ndelivery = \"on_demand\"\n\n\
+             [content.budgets]\nmeasure = \"disk\"\nmax_size = \"1GiB\"\n",
+        )
+        .expect("toml");
+
+        let base_bytes = b"valid-base-pak-bytes-0123456789";
+        let arena_bytes = b"valid-arena-pak-bytes-9876543210";
+        let base_pak = pak_dir.join("base.fpak");
+        let arena_pak = pak_dir.join("arena.fpak");
+        std::fs::write(&base_pak, base_bytes).expect("base pak");
+        std::fs::write(&arena_pak, arena_bytes).expect("arena pak");
+
+        let mut manifest = regia_asset::content::ContentManifest::new(format!("1.0.0-1-{cook}"), &host);
+        for (name, file, path, delivery) in [
+            (
+                "base",
+                "base.fpak",
+                &base_pak,
+                regia_asset::content::Delivery::Install,
+            ),
+            (
+                "arena",
+                "arena.fpak",
+                &arena_pak,
+                regia_asset::content::Delivery::OnDemand,
+            ),
+        ] {
+            manifest.chunks.push(regia_asset::content::ChunkEntry {
+                name: name.into(),
+                file: file.into(),
+                size: std::fs::metadata(path).expect("meta").len(),
+                hash: regia_asset::content::hash_file(path).expect("hash"),
+                delivery,
+                requires: Vec::new(),
+                overrides: false,
+                mount_order: 0,
+                assets: 1,
+                blocks: Vec::new(),
+            });
+        }
+        manifest.write_to_dir(&pak_dir).expect("content manifest");
+
+        let mut world = world_with(Some(root.clone()));
+        let valid = content_chunks_state(&mut world, &json!({ "refresh": true })).expect("valid state");
+        assert_eq!(valid["budget"]["ok"], true, "valid paks pass: {valid}");
+
+        // Tamper one byte of arena.fpak while keeping the exact length, target, and build_id.
+        let mut tampered = arena_bytes.to_vec();
+        tampered[0] ^= 0xff;
+        std::fs::write(&arena_pak, &tampered).expect("tamper arena");
+
+        let after = content_chunks_state(&mut world, &json!({ "refresh": true })).expect("state");
+        assert_eq!(
+            after["budget"]["ok"], false,
+            "editor refresh must reject a BLAKE3-tampered pak: {after}"
+        );
+        let arena_budget = after["budget"]["chunks"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["name"] == "arena"))
+            .expect("arena budget row");
+        assert_eq!(arena_budget["evidence"], "stale");
+        assert_eq!(arena_budget["evidence_detail"], "hash");
+        assert_eq!(arena_budget["code"], "content_size_stale");
+        assert!(
+            arena_budget["bytes"].is_null(),
+            "tampered pak must never publish budget bytes: {arena_budget}"
+        );
+        let arena_chunk = after["chunks"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|c| c["name"] == "arena"))
+            .expect("arena chunk row");
+        assert_eq!(
+            arena_chunk["disk_bytes"], 0,
+            "tampered pak must never publish disk_bytes: {arena_chunk}"
+        );
+        assert_eq!(after["budget"]["total"]["complete"], false);
+        assert_eq!(after["budget"]["total"]["bytes"], base_bytes.len() as u64);
+        assert_eq!(after["refresh_status"], "failed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// KIF-0165 acceptance test: Ed25519 manifest signature validation, refusal/rollback of sizes
+    /// on signature failure, recovery after fix, and accurate reporting of valid vs canceled
+    /// refreshes (both cooperative and background).
+    #[test]
+    fn kib_editor_asset_budget_kif0165_signature_failure_rollback_and_canceled_refresh() {
+        let root = project("kib-editor-chunks-sig-cancel");
+        let host = regia_asset_pipeline::host_platform().to_string();
+        let cache = regia_asset::cooked_cache_dir(&root, &host);
+        let pak_dir = root.join("build").join("paks").join(&host);
+        std::fs::create_dir_all(&pak_dir).expect("mkdir paks");
+        std::fs::write(cache.join("asset_manifest.bin"), b"cooked-manifest-v2").expect("manifest bin");
+        let cook = cook_hash(&cache).expect("cook hash");
+
+        let (signing_key, _) = regia_asset::content::SigningKey::generate().expect("key");
+        let pub_key = signing_key.public_key();
+        std::fs::write(
+            root.join("Regia.toml"),
+            format!(
+                "[project]\nname = \"t\"\nid = \"com.example.t\"\nversion = \"1.0.0\"\n\n\
+                 [content]\ntrusted_keys = [\"{pub_key}\"]\nsignature_policy = \"required\"\n\n\
+                 [cook.chunks.arena]\ninclude = [\"levels/arena/**\"]\ndelivery = \"on_demand\"\n\n\
+                 [content.budgets]\nmeasure = \"disk\"\nmax_size = \"1GiB\"\n"
+            ),
+        )
+        .expect("toml");
+
+        let base_bytes = b"signed-base-pak-bytes-0123456789";
+        let arena_bytes = b"signed-arena-pak-bytes-9876543210";
+        let base_pak = pak_dir.join("base.fpak");
+        let arena_pak = pak_dir.join("arena.fpak");
+        std::fs::write(&base_pak, base_bytes).expect("base pak");
+        std::fs::write(&arena_pak, arena_bytes).expect("arena pak");
+
+        let mut manifest = regia_asset::content::ContentManifest::new(format!("1.0.0-1-{cook}"), &host);
+        for (name, file, path, delivery) in [
+            (
+                "base",
+                "base.fpak",
+                &base_pak,
+                regia_asset::content::Delivery::Install,
+            ),
+            (
+                "arena",
+                "arena.fpak",
+                &arena_pak,
+                regia_asset::content::Delivery::OnDemand,
+            ),
+        ] {
+            manifest.chunks.push(regia_asset::content::ChunkEntry {
+                name: name.into(),
+                file: file.into(),
+                size: std::fs::metadata(path).expect("meta").len(),
+                hash: regia_asset::content::hash_file(path).expect("hash"),
+                delivery,
+                requires: Vec::new(),
+                overrides: false,
+                mount_order: 0,
+                assets: 1,
+                blocks: Vec::new(),
+            });
+        }
+        manifest.write_to_dir(&pak_dir).expect("content manifest");
+        let manifest_bytes = std::fs::read(pak_dir.join(CONTENT_MANIFEST_FILE)).expect("read manifest bytes");
+        let valid_sig = signing_key
+            .sign_manifest(&manifest_bytes)
+            .to_ron_string()
+            .expect("sig ron");
+        let sig_path = pak_dir.join(regia_asset::content::CONTENT_SIGNATURE_FILE);
+        std::fs::write(&sig_path, &valid_sig).expect("write sig");
+
+        // 1. Valid signed refresh publishes exact verified sizes and reports `valid`.
+        let mut world = world_with(Some(root.clone()));
+        let valid = content_chunks_state(&mut world, &json!({ "refresh": true })).expect("valid");
+        assert_eq!(valid["refresh_status"], "valid");
+        assert_eq!(valid["budget"]["ok"], true);
+        assert_eq!(
+            valid["budget"]["total"]["bytes"],
+            (base_bytes.len() + arena_bytes.len()) as u64
+        );
+        assert_eq!(valid["chunks"][0]["disk_bytes"], base_bytes.len() as u64);
+        assert_eq!(valid["chunks"][1]["disk_bytes"], arena_bytes.len() as u64);
+
+        // 2. Canceled refresh reports `canceled` accurately and never publishes partial sizes.
+        let cancel_flag = AtomicBool::new(true);
+        let mut fresh_panel = ContentChunksPanel::default();
+        assert_eq!(
+            fresh_panel.refresh_with_cancel(Some(&root), &cancel_flag),
+            RefreshStatus::Canceled
+        );
+        assert!(
+            fresh_panel.view.is_none(),
+            "canceled first refresh publishes nothing"
+        );
+        assert_eq!(fresh_panel.refresh_status, RefreshStatus::Canceled);
+        assert_eq!(fresh_panel.refresh_counters.canceled, 1);
+
+        // Background valid refresh completes as Valid; canceling a second refresh preserves prior view.
+        fresh_panel.start_refresh(Some(&root));
+        assert_eq!(fresh_panel.wait_refresh(), RefreshStatus::Valid);
+        assert_eq!(fresh_panel.refresh_counters.valid, 1);
+        let prev_view = fresh_panel.view.clone().expect("valid view");
+        assert_eq!(
+            fresh_panel.refresh_with_cancel(Some(&root), &cancel_flag),
+            RefreshStatus::Canceled
+        );
+        assert!(
+            Arc::ptr_eq(fresh_panel.view.as_ref().expect("kept"), &prev_view),
+            "canceled refresh preserves prior valid view"
+        );
+
+        // 3. Corrupt signature: refused, rolls back published sizes (all budget bytes null, all disk_bytes 0).
+        std::fs::write(&sig_path, b"tampered-signature").expect("tamper sig");
+        let bad_sig = content_chunks_state(&mut world, &json!({ "refresh": true })).expect("bad sig");
+        assert_eq!(bad_sig["refresh_status"], "failed");
+        assert_eq!(bad_sig["budget"]["ok"], false);
+        assert_eq!(bad_sig["budget"]["total"]["bytes"], 0);
+        assert_eq!(bad_sig["budget"]["total"]["complete"], false);
+        for row in bad_sig["budget"]["chunks"].as_array().expect("budget chunks") {
+            assert_eq!(row["code"], "content_signature_invalid");
+            assert!(
+                row["bytes"].is_null(),
+                "signature failure must not publish bytes: {row}"
+            );
+        }
+        for chunk in bad_sig["chunks"].as_array().expect("chunks") {
+            assert_eq!(
+                chunk["disk_bytes"], 0,
+                "signature failure must not publish disk_bytes: {chunk}"
+            );
+        }
+
+        // 4. Missing signature under required policy: refused with content_signature_missing, zero sizes.
+        std::fs::remove_file(&sig_path).expect("remove sig");
+        let missing_sig = content_chunks_state(&mut world, &json!({ "refresh": true })).expect("missing sig");
+        assert_eq!(missing_sig["refresh_status"], "failed");
+        assert_eq!(missing_sig["budget"]["ok"], false);
+        assert_eq!(missing_sig["budget"]["total"]["bytes"], 0);
+        for row in missing_sig["budget"]["chunks"].as_array().expect("budget chunks") {
+            assert_eq!(row["code"], "content_signature_missing");
+            assert!(row["bytes"].is_null());
+        }
+
+        // 5. Restoring the valid signature recovers cleanly to `valid` with exact verified sizes.
+        std::fs::write(&sig_path, &valid_sig).expect("restore sig");
+        let recovered = content_chunks_state(&mut world, &json!({ "refresh": true })).expect("recovered");
+        assert_eq!(recovered["refresh_status"], "valid");
+        assert_eq!(recovered["budget"]["ok"], true);
+        assert_eq!(
+            recovered["budget"]["total"]["bytes"],
+            (base_bytes.len() + arena_bytes.len()) as u64
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The read calls answer from the current Regia.toml, also right after an undo rewrote it.
+    #[test]
+    fn why_size_map_and_references_follow_an_undone_rule() {
+        let root = project("editor-chunks-undone-rule");
+        let mut world = world_with(Some(root.clone()));
+        world.insert_resource(crate::command::UndoStack::new());
+        let asset = json!({ "asset": "assets/ui/hud.png" });
+        type Read = fn(&mut World, &Value) -> Result<Value, RpcError>;
+        for read in [content_chunks_why as Read, content_chunks_references as Read] {
+            content_chunks_set_rule(&mut world, &json!({ "chunk": "hud", "include": ["ui/**"] }))
+                .expect("add");
+            assert_eq!(read(&mut world, &asset).expect("read")["chunk"], "hud");
+            assert!(crate::command::undo_world(&mut world));
+            assert_eq!(read(&mut world, &asset).expect("read")["chunk"], "base");
+        }
+        content_chunks_set_rule(&mut world, &json!({ "chunk": "hud", "include": ["ui/**"] })).expect("add");
+        assert!(crate::command::undo_world(&mut world));
+        let err = content_chunks_size_map(&mut world, &json!({ "chunk": "hud" })).expect_err("undone");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("content_chunks_bad_chunk")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One egui frame of the panel; what it painted as text, with where.
+    fn panel_frame(
+        ctx: &egui::Context,
+        world: &mut World,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| content_chunks_panel(ui, world));
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Opening the panel, its Refresh button and a rewritten manifest hash the paks on a worker: the
+    /// frame that asks returns with the refresh still running, and later frames show its result
+    /// without asking again. A canceled refresh waits for the button.
+    #[test]
+    fn the_panel_validates_paks_off_the_frame_thread() {
+        let root = project("editor-chunks-background");
+        TEST_REVISION.set(Some(7));
+        let mut world = world_with(Some(root.clone()));
+        let ctx = egui::Context::default();
+        let status = |world: &World| {
+            let panel = world.resource::<ContentChunksPanel>();
+            (panel.refresh_status, panel.refresh_counters.started)
+        };
+        let wait = |world: &mut World| world.resource_mut::<ContentChunksPanel>().wait_refresh();
+
+        let texts = panel_frame(&ctx, &mut world, Vec::new());
+        assert_eq!(status(&world), (RefreshStatus::Running, 1), "opening the panel");
+        assert!(
+            texts.iter().any(|(text, _)| text == "Validating paks..."),
+            "{texts:?}"
+        );
+        assert!(world.resource_mut::<ContentChunksPanel>().cancel_refresh());
+        panel_frame(&ctx, &mut world, Vec::new());
+        let texts = panel_frame(&ctx, &mut world, Vec::new());
+        assert_eq!(status(&world), (RefreshStatus::Canceled, 1), "no restart");
+
+        let (_, at) = texts
+            .iter()
+            .find(|(text, _)| text == "Refresh")
+            .expect("the Refresh button");
+        let press = |pressed| egui::Event::PointerButton {
+            pos: *at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        panel_frame(
+            &ctx,
+            &mut world,
+            vec![egui::Event::PointerMoved(*at), press(true)],
+        );
+        panel_frame(&ctx, &mut world, vec![press(false)]);
+        assert_eq!(status(&world), (RefreshStatus::Running, 2), "the button");
+        assert_eq!(wait(&mut world), RefreshStatus::Valid);
+        panel_frame(&ctx, &mut world, Vec::new());
+        panel_frame(&ctx, &mut world, Vec::new());
+        assert_eq!(status(&world), (RefreshStatus::Valid, 2), "one refresh is enough");
+
+        TEST_REVISION.set(Some(8));
+        let view = world.resource::<ContentChunksPanel>().view.clone().expect("view");
+        panel_frame(&ctx, &mut world, Vec::new());
+        assert_eq!(
+            status(&world),
+            (RefreshStatus::Running, 3),
+            "a rewritten manifest"
+        );
+        assert!(
+            Arc::ptr_eq(
+                world
+                    .resource::<ContentChunksPanel>()
+                    .view
+                    .as_ref()
+                    .expect("kept"),
+                &view
+            ),
+            "the old view stays while the new one is read"
+        );
+        assert_eq!(wait(&mut world), RefreshStatus::Valid);
+        panel_frame(&ctx, &mut world, Vec::new());
+        assert_eq!(status(&world), (RefreshStatus::Valid, 3));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

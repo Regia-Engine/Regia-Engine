@@ -299,6 +299,7 @@ pub fn procedural_locomotion() -> ProceduralLocomotion {
                 trim: (0.0, 0.0),
                 spans: Vec::new(),
                 distance_matched: spec.stop_over.is_some(),
+                custom_features: Vec::new(),
             })
             .collect(),
     };

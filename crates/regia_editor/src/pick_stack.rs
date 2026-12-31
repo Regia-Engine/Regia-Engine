@@ -530,7 +530,7 @@ pub fn set_selection_root(world: &mut World, entity: Entity, on: bool) -> bool {
                 .map(|c| Box::new(c) as Box<dyn EditorCommand>)
         };
         if let Some(mut command) = command {
-            command.apply(world);
+            command.apply_or_unwind(world);
             world
                 .get_resource_or_insert_with(crate::command::UndoStack::new)
                 .push(command);

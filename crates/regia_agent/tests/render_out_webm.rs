@@ -102,7 +102,7 @@ fn run_with(
     host: impl FnOnce(&mut App),
     script: impl FnOnce(&mut Client, &Path) + Send + 'static,
 ) -> PathBuf {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-webm-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-webm-{tag}"));
     let out = project.join("out");
 
     let mut app = App::new();

@@ -81,11 +81,15 @@ pub fn read_locale_files(project: &Path, config: &LocalizationConfig) -> Vec<Loc
         .collect()
 }
 
-/// The message keys a locale's files define (a later definition wins; a placeholder removes the key).
+/// The message keys a locale's files define (a later definition wins; a placeholder removes the key, a
+/// draft translation is skipped).
 fn defined_keys(files: &[(String, String)]) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for (_, text) in files {
         for block in regia_ui::loc_po::ftl_blocks(text) {
+            if block.draft.is_some() {
+                continue;
+            }
             if block.placeholder {
                 keys.remove(&block.key);
             } else {

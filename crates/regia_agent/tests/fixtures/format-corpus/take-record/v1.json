@@ -1,0 +1,76 @@
+{
+  "record_version": 1,
+  "engine_version": "0.9.3",
+  "project_id": "harbor",
+  "scene": "docks",
+  "started_utc": "2026-12-31T18:04:05Z",
+  "duration_ms": 2000.0,
+  "path": "flight.mkv",
+  "bytes": 4096,
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "status": "failed",
+  "error_code": "capture_frames_dropped",
+  "container": "matroska",
+  "codec": "ffv1",
+  "backend": "ffmpeg_pipe_ffv1",
+  "width": 1920,
+  "height": 1080,
+  "fps_num": 60,
+  "fps_den": 1,
+  "pacing": "realtime",
+  "color": {
+    "primaries": "bt709",
+    "transfer": "srgb",
+    "matrix": "bt709",
+    "range": "limited"
+  },
+  "hud": false,
+  "frames_captured": 119,
+  "frames_encoded": 119,
+  "dropped_frames": 1,
+  "drops": {
+    "readback_ring": 1,
+    "encoder_queue": 0,
+    "readback_error": 0,
+    "pacing": 0,
+    "audio_samples": 0
+  },
+  "failure_report": {
+    "code": "capture_frames_dropped",
+    "summary": "1 video frame dropped",
+    "dropped_frames": 1,
+    "dropped_audio_samples": 0,
+    "drops": {
+      "readback_ring": 1,
+      "encoder_queue": 0,
+      "readback_error": 0,
+      "pacing": 0,
+      "audio_samples": 0
+    },
+    "events": [
+      {
+        "frame_index": 5,
+        "pts_ms": 83.5,
+        "cause": "readback_ring",
+        "detail": "all readback slots were in flight"
+      }
+    ],
+    "events_truncated": false,
+    "hint": "raise ring_depth"
+  },
+  "audio": true,
+  "audio_codec": "pcm_s16le",
+  "audio_mode": "live_tap",
+  "audio_sample_rate": 48000,
+  "audio_channels": 2,
+  "av_sync_offset_ms": 1.5,
+  "max_av_sync_offset_ms": 4.25,
+  "input_recording": {
+    "path": "flight.frec",
+    "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "steps": 120,
+    "tick_rate_hz": 60,
+    "seed": 42,
+    "has_world_snapshots": true
+  }
+}

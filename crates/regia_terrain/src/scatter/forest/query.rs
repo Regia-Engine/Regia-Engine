@@ -91,6 +91,12 @@ pub struct ScatterQuery {
     origin: PlacementOrigin,
 }
 
+/// Whether the XZ rectangle `min..max` grown by `pad` metres lies wholly off the map.
+fn misses_map(map: &crate::sampler::TerrainMap, min: [f32; 2], max: [f32; 2], pad: f32) -> bool {
+    let (lo, hi) = (map.world_min(), map.world_max());
+    (0..2).any(|axis| max[axis] + pad < lo[axis] || min[axis] - pad > hi[axis])
+}
+
 /// One class's placement cells over the map under a [`PlacementOrigin`] ([`PlacementGrid`]),
 /// with the inclusive last index per axis.
 struct CellSpan {
@@ -307,7 +313,6 @@ impl ScatterQuery {
         mut visit: impl FnMut(&ScatterHit),
     ) {
         let map = &*self.source.map;
-        let half = map.world_width() * 0.5;
         let inputs = self.source_inputs();
         let mut placed: Vec<PlacedInstance> = Vec::new();
         for (ci, class) in self.set.classes.iter().enumerate() {
@@ -315,7 +320,7 @@ impl ScatterQuery {
                 continue;
             }
             let pad = margin.max(0.0) + self.reach[ci].horizontal;
-            if max[0] + pad < -half || max[1] + pad < -half || min[0] - pad > half || min[1] - pad > half {
+            if misses_map(map, min, max, pad) {
                 continue;
             }
             let Some(cells) = CellSpan::of(map, class.cell_size, &self.origin) else {
@@ -359,9 +364,8 @@ impl ScatterQuery {
     ) -> Option<([i32; 2], [i32; 2])> {
         let ci = usize::from(class);
         let c = self.set.classes.get(ci)?;
-        let half = self.source.map.world_width() * 0.5;
         let pad = margin.max(0.0) + self.reach[ci].horizontal;
-        if max[0] + pad < -half || max[1] + pad < -half || min[0] - pad > half || min[1] - pad > half {
+        if misses_map(&self.source.map, min, max, pad) {
             return None;
         }
         let cells = CellSpan::of(&self.source.map, c.cell_size, &self.origin)?;
@@ -780,5 +784,54 @@ mod tests {
         // Well above: the crown top is 3 m below.
         let (d, part, _) = segment_clearance(&o, [-10.0, 15.0, 0.0], [10.0, 15.0, 0.0]);
         assert!((d - 3.0).abs() < 1e-4 && part == ObstaclePart::Crown);
+    }
+
+    /// A query near any edge of a rectangular map off the world origin finds what the whole-map
+    /// query finds there.
+    #[test]
+    fn queries_reach_every_edge_of_a_rectangular_off_origin_map() {
+        use crate::sampler::TerrainMap;
+        use crate::scatter::rock::{RockStyle, procedural_rock};
+        use crate::scatter::set::ScatterMeshRef;
+        let set = ScatterSet {
+            classes: vec![ScatterClass {
+                name: "boulders".into(),
+                meshes: vec![ScatterMeshRef {
+                    mesh: "rock_a".into(),
+                    weight: 1.0,
+                    min_scale: 0.5,
+                    max_scale: 1.5,
+                    scale_bias: 1.0,
+                }],
+                cell_size: 4.0,
+                density: 1.0,
+                ..ScatterClass::default()
+            }],
+            ..ScatterSet::default()
+        };
+        let mut library = ScatterLibrary::new();
+        library.insert(
+            "rock_a".into(),
+            procedural_rock(3, RockStyle::angular([0.5, 0.4, 0.35])),
+        );
+        let map = TerrainMap::from_heights(33, 65, vec![5.0; 33 * 65], 64.0, 1.0, 0.0)
+            .expect("map")
+            .with_grid_origin([200.0, -90.0])
+            .expect("origin")
+            .with_world_depth(256.0)
+            .expect("depth");
+        let (min, max) = (map.world_min(), map.world_max());
+        let query =
+            ScatterQuery::new(&set, ScatterSource::new(std::sync::Arc::new(map)), &library).expect("query");
+        for [x, z] in [min, max, [min[0], max[1]], [max[0], min[1]]] {
+            let (lo, hi) = ([x - 20.0, z - 20.0], [x + 20.0, z + 20.0]);
+            let mut found = 0;
+            query.visit_rect(lo, hi, 0.0, None, |_| found += 1);
+            assert!(found > 10, "corner ({x}, {z}): {found} instances");
+            assert!(query.cell_range(0, lo, hi, 0.0).is_some(), "corner ({x}, {z})");
+        }
+        let far = ([max[0] + 50.0, max[1] + 50.0], [max[0] + 60.0, max[1] + 60.0]);
+        assert_eq!(query.cell_range(0, far.0, far.1, 0.0), None);
+        query.visit_rect(far.0, far.1, 0.0, None, |_| panic!("nothing is out there"));
     }
 }

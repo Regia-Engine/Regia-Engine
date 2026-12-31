@@ -217,6 +217,7 @@ pub fn resolve_source(map_path: &Path, source: &TilesetSource) -> Result<Tileset
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             })
         }
         TilesetSource::Map { map, tileset } => {
@@ -677,7 +678,7 @@ pub fn edit_binding(world: &mut World, op: &BindingOp) -> Result<String, Mode2dE
         what: what.clone(),
     };
     let mut boxed: Box<dyn EditorCommand> = Box::new(command);
-    boxed.apply(world);
+    boxed.apply_or_unwind(world);
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.push(boxed);
     stack.seal();
@@ -702,6 +703,7 @@ pub fn write_new_tilemap(path: &Path, map: &TileMapAsset) -> Result<usize, Mode2
             path.display()
         )));
     }
+    crate::atomic_write::guard_direct_write(path).map_err(Mode2dError::Save)?;
     let text = map.to_ron().map_err(|e| Mode2dError::Save(e.to_string()))?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -712,9 +714,9 @@ pub fn write_new_tilemap(path: &Path, map: &TileMapAsset) -> Result<usize, Mode2
         .and_then(|n| n.to_str())
         .ok_or_else(|| Mode2dError::Save("the path has no file name".into()))?;
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text.as_bytes())
+    regia_agent::confined_fs::write(&tmp, text.as_bytes())
         .map_err(|e| Mode2dError::Save(format!("{}: {e}", tmp.display())))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = regia_agent::confined_fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(Mode2dError::Save(format!("{}: {e}", path.display())));
     }
@@ -1168,7 +1170,7 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
             }
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-mode2d-file", "File"));
-                ui.text_edit_singleline(&mut panel.form.path);
+                ui.add(crate::controls::floor_text_line(ui, &mut panel.form.path));
             });
             size_row(ui, "Grid (cells)", &mut panel.form.size, MAX_NEW_MAP_SIDE);
             size_row(ui, "Cell (px)", &mut panel.form.tile_size, MAX_NEW_TILE_SIDE);
@@ -1233,10 +1235,22 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
                         {
                             actions.push(BindAction::Op(BindingOp::MoveTileset { from: i, to: i + 1 }));
                         }
-                        if ui.small_button(tr!("ed-mode2d-replace", "Replace")).clicked() {
+                        if ui
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-mode2d-replace", "Replace"),
+                            ))
+                            .clicked()
+                        {
                             actions.push(BindAction::ReplacePicked(i));
                         }
-                        if ui.small_button(tr!("ed-mode2d-remove", "Remove")).clicked() {
+                        if ui
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-mode2d-remove", "Remove"),
+                            ))
+                            .clicked()
+                        {
                             actions.push(BindAction::Op(BindingOp::RemoveTileset(i)));
                         }
                     });
@@ -1408,6 +1422,7 @@ mod tests {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1434,6 +1449,7 @@ mod tests {
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             }],
             layers: vec![MapLayer::Tiles(TileLayer {
                 name: "ground".into(),

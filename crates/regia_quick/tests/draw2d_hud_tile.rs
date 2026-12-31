@@ -681,3 +681,56 @@ fn per_window_overlay_paints_each_window_and_unscoped_on_primary_only() {
         }
     }
 }
+
+/// A round segment whose ends meet is a disc as wide as the line; a butt one has no area. The GPU
+/// and the reference agree, and a segment shorter than a pixel keeps its width.
+#[test]
+fn segments_with_no_length_are_a_disc_or_nothing() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let mut list = Draw2dList::new();
+    list.begin_frame();
+    let at = Vec2::new(40.5, 40.5);
+    list.push_round_segment(at, at, 20.0, Color::WHITE);
+    list.push_segment(Vec2::new(120.5, 40.5), Vec2::new(120.5, 40.5), 20.0, Color::WHITE);
+    let near = Vec2::new(200.5, 40.5);
+    list.push_round_segment(near, near + Vec2::new(0.0, 2.0e-5), 20.0, Color::WHITE);
+    list.end_frame();
+    let mut expected = vec![0u8; (W * H * 4) as usize];
+    reference::rasterize(&list, &[], &mut expected, W, H, true);
+    let mut layer = Draw2dLayer::default();
+    let drawn = render(&device, &mut layer, &mut list, FORMAT, [0; 4]);
+    for (name, pixels) in [("reference", &expected), ("gpu", &drawn)] {
+        let alpha = |x: u32, y: u32| pixels[((y * W + x) * 4 + 3) as usize];
+        for centre in [40, 200] {
+            assert_eq!(alpha(centre, 40), 255, "{name}: the disc at {centre}");
+            for (dx, dy) in [(8, 0), (0, 8), (5, 5)] {
+                assert_eq!(
+                    alpha(centre + dx, 40 + dy),
+                    255,
+                    "{name}: inside {centre}+{dx},{dy}"
+                );
+            }
+            for (dx, dy) in [(12, 0), (0, 12), (9, 9)] {
+                assert_eq!(
+                    alpha(centre + dx, 40 + dy),
+                    0,
+                    "{name}: outside {centre}+{dx},{dy}"
+                );
+            }
+        }
+        let butt = (100..141).flat_map(|x| (20..61).map(move |y| (x, y)));
+        assert!(
+            butt.into_iter().all(|(x, y)| alpha(x, y) == 0),
+            "{name}: a butt dot"
+        );
+    }
+    let off = expected
+        .iter()
+        .zip(&drawn)
+        .filter(|(a, b)| a.abs_diff(**b) > 3)
+        .count();
+    assert_eq!(off, 0, "channels where the GPU and the reference differ");
+}

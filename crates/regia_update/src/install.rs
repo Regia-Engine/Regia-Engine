@@ -12,6 +12,7 @@
 //! | `failed/`, `trash-*` | what a rollback moved out; removed on a later start |
 //! | `journal.json` | `swapping` while entries move, `probation` until the new version reports it started |
 //! | `ready` | written once the new version is up ([`Install::report_started`]) |
+//! | `journal.json.bad`, `previous.bad/` | a journal that did not read, and the old files of its update; removed once a later version is confirmed |
 //! | `bad-version` | a version that was rolled back; it is not installed again |
 //! | `lock` | held while one process runs its update step ([`Install::lock`]) |
 //!
@@ -40,6 +41,9 @@ const MAX_VERSION_FILE: u64 = 64;
 const MAX_JOURNAL: u64 = 64 * 1024;
 /// The journal format this crate writes; a journal from a newer format is treated as unreadable.
 pub const JOURNAL_FORMAT: u64 = 1;
+/// How long [`crate::server::confirm_later`] waits for the update lock before it gives up. A process that holds the
+/// lock for longer is downloading or hangs; the update then stays on probation.
+pub(crate) const CONFIRM_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// How many times a rename is tried before the swap gives up. Antivirus and indexers on Windows hold a just-written
 /// file open for a moment, which fails a rename that succeeds a little later.
 pub const RENAME_TRIES: u32 = 5;
@@ -71,7 +75,7 @@ pub struct InstallLayout {
     /// The folder the game executable sits in, when it is not at the top of the install.
     pub bin_dir: Option<String>,
     /// Top-level names the game writes at run time (saves, logs, settings). The swap never moves them, even when
-    /// the new version does not ship them.
+    /// the new version does not ship them; an entry of that name in a release is not installed.
     pub keep: Vec<String>,
 }
 
@@ -352,6 +356,8 @@ struct Hooks {
     fail_renames: std::sync::atomic::AtomicU32,
     /// The swap stops dead after this many successful renames, as a power cut does: no undo, the journal stays.
     cut_after_renames: std::sync::atomic::AtomicU32,
+    /// The journal can be read but not removed.
+    fail_journal_removal: std::sync::atomic::AtomicBool,
     /// Successful renames so far, for `cut_after_renames`.
     renames: std::sync::atomic::AtomicU32,
     /// `previous/` and `failed/` can be neither removed nor moved to the trash, as when Windows holds a running
@@ -378,17 +384,21 @@ enum Step {
 
 impl Install {
     /// The install whose top folder is `root` (the folder of the launcher), named by `layout`.
+    ///
+    /// On Windows every path is derived from the verbatim spelling of `root`
+    /// ([`regia_core::project_path::verbatim`]), so a download is checked, unpacked and swapped in under one name
+    /// however long it is.
     #[must_use]
     pub fn new(root: &Path, layout: &InstallLayout) -> Self {
         Self {
-            root: root.to_path_buf(),
+            root: regia_core::project_path::verbatim(root),
             layout: layout.clone(),
             #[cfg(any(test, feature = "test-support"))]
             hooks: std::sync::Arc::default(),
         }
     }
 
-    /// The top folder.
+    /// The top folder, in its verbatim spelling on Windows.
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
@@ -405,6 +415,14 @@ impl Install {
     pub fn fail_probation_write(&self, fail: bool) {
         self.hooks
             .fail_probation_write
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test hook (feature `test-support`): the journal can be read but not removed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_journal_removal(&self, fail: bool) {
+        self.hooks
+            .fail_journal_removal
             .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -466,6 +484,46 @@ impl Install {
         }
     }
 
+    /// [`Install::lock`] that gives up: `Err` when another process still holds the lock after `wait`. `Ok(None)` when
+    /// no lock can be held here.
+    fn lock_within(&self, wait: Duration) -> Result<Option<fs::File>, ()> {
+        if fs::create_dir_all(self.work()).is_err() {
+            return Ok(None);
+        }
+        let Ok(file) = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.work().join("lock"))
+        else {
+            return Ok(None);
+        };
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Err(()),
+                Err(fs::TryLockError::Error(_)) => return Ok(None),
+            }
+        }
+    }
+
+    /// Confirms the update `expected` describes, under the update lock. Another start may have rolled it back or
+    /// begun the next one meanwhile, so a journal that is no longer `expected` is left alone. `false` when another
+    /// process holds the lock for longer than `wait`; nothing changed then.
+    pub(crate) fn confirm_expected(&self, expected: &Journal, wait: Duration) -> bool {
+        let Ok(_lock) = self.lock_within(wait) else {
+            return false;
+        };
+        if self.journal().as_ref() == Some(expected) {
+            self.confirm();
+        }
+        true
+    }
+
     /// Download folder.
     #[must_use]
     pub fn downloads(&self) -> PathBuf {
@@ -503,6 +561,16 @@ impl Install {
 
     fn previous(&self) -> PathBuf {
         self.work().join("previous")
+    }
+
+    /// A journal that did not read, set aside by [`Install::recover`].
+    fn bad_journal(&self) -> PathBuf {
+        self.work().join("journal.json.bad")
+    }
+
+    /// The `previous/` folder that belongs to [`Install::bad_journal`], moved here by the next swap.
+    fn bad_previous(&self) -> PathBuf {
+        self.work().join("previous.bad")
     }
 
     fn staging(&self) -> PathBuf {
@@ -615,8 +683,8 @@ impl Install {
     /// Puts the staged version in place. On error the old version is put back.
     ///
     /// # Errors
-    /// An entry could not be moved, or the finished journal could not be written; the message says whether the
-    /// old version is back.
+    /// An earlier swap is unfinished ([`Install::recover`] comes first), an entry could not be moved, or the
+    /// finished journal could not be written; the message says whether the old version is back.
     pub fn swap(&self, from: &Version, to: &Version) -> Result<(), InstallError> {
         self.swap_observed(from, to, &mut |_| {})
     }
@@ -632,6 +700,12 @@ impl Install {
         to: &Version,
         moved_one: &mut dyn FnMut(&str),
     ) -> Result<(), InstallError> {
+        // `previous/` still holds the only copy of the old version's files after a rollback that failed.
+        if self.journal().is_some_and(|open| open.phase == Phase::Swapping) {
+            return Err(self.disk_error(&io::Error::other(
+                "an earlier update is half in place and is put back first",
+            )));
+        }
         let staging = self.staging();
         let unreadable = |detail: String| {
             InstallError::new(
@@ -642,6 +716,21 @@ impl Install {
                 detail,
             )
         };
+        // The journal and `previous/` of an unfinished swap are the only way back to the old version, and this swap
+        // would replace both.
+        if fs::symlink_metadata(self.journal_path()).is_ok()
+            && self
+                .journal()
+                .is_none_or(|journal| journal.phase == Phase::Swapping)
+        {
+            return Err(InstallError::new(
+                format!(
+                    "{} still has to undo an interrupted update, so close it and start it again.",
+                    self.product()
+                ),
+                "journal.json belongs to an unfinished swap",
+            ));
+        }
         let mut new_names = Vec::new();
         for entry in fs::read_dir(&staging).map_err(|err| unreadable(err.to_string()))? {
             let entry = entry.map_err(|err| unreadable(err.to_string()))?;
@@ -651,6 +740,10 @@ impl Install {
                 .map_err(|_| unreadable("an entry name is not UTF-8".to_owned()))?;
             if name == self.layout.work_dir {
                 return Err(unreadable("the update holds the work folder".to_owned()));
+            }
+            if self.layout.keep.contains(&name) {
+                // Dropped with `staging/`: the live entry holds the player's data.
+                continue;
             }
             new_names.push(name);
         }
@@ -668,6 +761,14 @@ impl Install {
         }
         stale.sort();
         let previous = self.previous();
+        // Nobody knows which files an unreadable journal had moved, so the old ones it left are kept until a version
+        // is confirmed.
+        if fs::symlink_metadata(self.bad_journal()).is_ok()
+            && fs::symlink_metadata(&previous).is_ok()
+            && fs::symlink_metadata(self.bad_previous()).is_err()
+        {
+            fs::rename(&previous, self.bad_previous()).map_err(|err| self.disk_error(&err))?;
+        }
         // A rollback treats every entry in `previous/` as moved there by this swap, so an earlier update's entry
         // left behind would be put in place over the old version: refuse to start until both folders are gone.
         for leftover in [&previous, &self.failed()] {
@@ -718,8 +819,7 @@ impl Install {
                 #[cfg(any(test, feature = "test-support"))]
                 Err(Step::Cut) => return Err(InstallError::new(String::new(), "cut by the test hook")),
                 Err(Step::Failed(err)) => {
-                    let undo = self.rollback_entries(&journal);
-                    let _ = fs::remove_file(self.journal_path());
+                    let undo = self.undo_swap(&journal);
                     return Err(self.swap_failed(&format!("{}: {err}", moved.name), undo));
                 }
             }
@@ -738,8 +838,7 @@ impl Install {
         if let Err(err) = finished {
             // The journal still says `swapping` over a complete new version: put the old one back now, so the
             // version that starts is the one the caller reports.
-            let undo = self.rollback_entries(&journal);
-            let _ = fs::remove_file(self.journal_path());
+            let undo = self.undo_swap(&journal);
             return Err(self.swap_failed(&format!("probation journal: {err}"), undo));
         }
         remove_or_trash(&self.work(), &staging);
@@ -758,8 +857,8 @@ impl Install {
             ),
             Err(undo) => InstallError::new(
                 format!(
-                    "{product} could not finish updating or go back to the version it had, so install a fresh \
-                     release in a new folder."
+                    "{product} could not finish updating or go back to the version it had, so start it again to go \
+                     back, or install a fresh release in a new folder."
                 ),
                 format!("{detail}; {}", undo.detail()),
             ),
@@ -843,7 +942,8 @@ impl Install {
         fs::rename(from, to)
     }
 
-    /// A cut-off swap found at start: puts the old version back. Returns the journal it undid.
+    /// A cut-off swap found at start: puts the old version back. Returns the journal it undid. After an error the
+    /// journal and `previous/` are still there, and nothing may be installed until a later call finishes.
     ///
     /// A journal that exists but does not read (a power cut, a full disk, garbage) is kept as `journal.json.bad`
     /// and reported: what it said cannot be known, so the files in place start as they are and `previous/` keeps
@@ -855,17 +955,53 @@ impl Install {
         if journal.phase != Phase::Swapping {
             return None;
         }
-        let undone = self.rollback_entries(&journal).map(|()| journal);
-        if undone.is_ok() {
-            let _ = fs::remove_file(self.journal_path());
+        Some(self.undo_swap(&journal).map(|()| journal))
+    }
+
+    /// Puts every entry back, then ends the journal. After an error the journal stays: the entries it names are
+    /// still in `previous/`, and the next [`Install::recover`] moves back the ones that are left.
+    fn undo_swap(&self, journal: &Journal) -> Result<(), InstallError> {
+        self.rollback_entries(journal)?;
+        self.end_journal()
+    }
+
+    /// Removes the journal of an update that was undone. A journal that stays is an error: the next start undoes
+    /// the update again, so a caller that starts over after a finished recovery would never stop doing it.
+    fn end_journal(&self) -> Result<(), InstallError> {
+        match self.remove_journal() {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(InstallError::new(
+                format!(
+                    "{} is back on the version it had but could not finish cleaning up, so check folder permissions \
+                     and start it again.",
+                    self.product()
+                ),
+                format!("remove journal.json: {err}"),
+            )),
+            _ => Ok(()),
         }
-        Some(undone)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn remove_journal(&self) -> io::Result<()> {
+        if self
+            .hooks
+            .fail_journal_removal
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        fs::remove_file(self.journal_path())
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn remove_journal(&self) -> io::Result<()> {
+        fs::remove_file(self.journal_path())
     }
 
     fn set_aside_damaged_journal(&self) -> Option<Result<Journal, InstallError>> {
         let path = self.journal_path();
         fs::symlink_metadata(&path).ok()?;
-        let bad = self.work().join("journal.json.bad");
+        let bad = self.bad_journal();
         let kept = match fs::rename(&path, &bad) {
             Ok(()) => "kept as journal.json.bad".to_owned(),
             Err(err) => format!("could not keep a copy: {err}"),
@@ -880,17 +1016,32 @@ impl Install {
         )))
     }
 
-    /// The new version started: keeps it. `previous/` stays until the next update.
+    /// The new version started: keeps it. `previous/` stays until the next update; what an unreadable journal left
+    /// is removed. Does nothing unless an update is on probation: any other journal is the way back from an
+    /// unfinished swap, and with none there is no new version to keep.
+    ///
+    /// This does not take the update lock, because the caller may hold it already; a caller that does not should
+    /// take [`Install::lock`] first.
     pub fn confirm(&self) {
+        if self
+            .journal()
+            .is_none_or(|journal| journal.phase != Phase::Probation)
+        {
+            return;
+        }
         let _ = fs::remove_file(self.journal_path());
         let _ = fs::remove_file(self.ready_file());
         let _ = fs::remove_file(self.work().join("bad-version"));
+        if fs::symlink_metadata(self.bad_previous()).is_ok() {
+            remove_or_trash(&self.work(), &self.bad_previous());
+            let _ = fs::remove_file(self.bad_journal());
+        }
     }
 
     /// The new version did not start: puts the old one back and remembers the bad version.
     ///
     /// # Errors
-    /// No journal, or an entry could not be restored.
+    /// No journal, an entry could not be restored, or the journal could not be removed.
     pub fn roll_back(&self) -> Result<Journal, InstallError> {
         let journal = self.journal().ok_or_else(|| {
             InstallError::new(
@@ -906,7 +1057,7 @@ impl Install {
             &self.work().join("bad-version"),
             format!("{}\n", journal.to).as_bytes(),
         );
-        let _ = fs::remove_file(self.journal_path());
+        self.end_journal()?;
         let _ = fs::remove_file(self.ready_file());
         Ok(journal)
     }

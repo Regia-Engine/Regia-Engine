@@ -18,6 +18,10 @@
 //! `--exit-on-stdin-eof` when stdin reaches its end, which is how `regia mcp --headless` leaves no
 //! editor behind however it ends (ADR-2821). It prints `{"event":"exit",...}` before it returns.
 //!
+//! A lost GPU device ends it too ([`crate::gpu_recovery`], ADR-16809): it prints
+//! `{"event":"device_lost","action":...,"folder":...}` and either starts again in the same process,
+//! which prints another `ready` line, or prints the `exit` line.
+//!
 //! [`install`] adds the methods this module answers to the edit world in both modes:
 //! `editor.headless_status`, `editor.open_level`, `agent.shutdown`, `gen.list`, `gen.run` and
 //! `gen.verify` (the generators of `regia_asset_pipeline::generators`). A generator runs on a
@@ -35,12 +39,14 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use regia_agent::protocol::{self, RpcError};
+use regia_agent::render_out_host;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_app::prelude::*;
 
 use crate::HotReloadHost;
 use crate::command::UndoStack;
 use crate::level_io::{self, OpenLevel};
+use crate::path_shot::{self, RenderJobRequest, RenderOutcome};
 use crate::pie::{PieRequests, PieSession, PlayMode};
 
 /// The error code of a view method on a headless editor without an adapter.
@@ -68,6 +74,8 @@ pub struct HeadlessOptions {
     /// End, saving like a SIGTERM, when stdin reaches its end (`--exit-on-stdin-eof`): whoever
     /// started the editor holds the pipe, and the kernel closes it however that process ends.
     pub exit_on_stdin_eof: bool,
+    /// Render this job and exit (`--render-job`, [`crate::path_shot`]). No document is saved.
+    pub render_job: Option<RenderJobRequest>,
 }
 
 impl Default for HeadlessOptions {
@@ -77,6 +85,7 @@ impl Default for HeadlessOptions {
             exit_after: None,
             frame_interval: Duration::from_millis(10),
             exit_on_stdin_eof: false,
+            render_job: None,
         }
     }
 }
@@ -164,6 +173,7 @@ pub fn prepare(world: &mut World, gpu: bool) {
         match crate::render::headless_device() {
             Ok(device) => {
                 state.adapter = Some(adapter_of(&device));
+                crate::gpu_recovery::adopt_device(world, &device);
                 world.insert_resource(device);
             }
             Err(err) => {
@@ -215,6 +225,10 @@ fn shown(root: Option<&Path>, path: &Path) -> String {
 /// Settings) are never dirty headless: no panel draws.
 pub fn save_dirty_state(world: &mut World) -> SaveSummary {
     let mut summary = SaveSummary::default();
+    if let Err(err) = crate::guarded_save::precheck(world) {
+        summary.failed.push(err.to_string());
+        return summary;
+    }
     let root = world
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|p| p.root.clone());
@@ -233,28 +247,19 @@ pub fn save_dirty_state(world: &mut World) -> SaveSummary {
             None => summary
                 .failed
                 .push("the level: untitled and no project is open".to_string()),
-            Some(path) => match level_io::save_level_and_terrain(world, &open, &path) {
-                Ok(_) => {
+            Some(path) => match level_io::save_level_documents(world, &open, &path) {
+                Ok(saved) => {
                     if let Some(root) = &root {
                         crate::autosave::clear_autosave_after_save(root, &before, &path);
                     }
                     open.path = Some(path.clone());
                     world.insert_resource(open);
                     summary.saved.push(shown(root.as_deref(), &path));
-                    // The tile strokes are on the same undo stack: it is clean only once the
-                    // tile map is written too, so a failed write keeps the session dirty.
-                    match crate::mode2d::save_dirty_tilemap(world) {
-                        Ok(map) => {
-                            if let Some((map, _)) = map {
-                                summary.saved.push(shown(root.as_deref(), &map));
-                            }
-                            crate::terrain_tool::commit_terrain_save(world);
-                            world
-                                .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
-                                .mark_saved();
-                        }
-                        Err(err) => summary.failed.push(format!("the tile map: {err}")),
+                    if let Some(map) = &saved.tilemap {
+                        summary.saved.push(shown(root.as_deref(), map));
                     }
+                    crate::terrain_tool::commit_terrain_save(world);
+                    let _ = saved.mark_saved(world);
                 }
                 Err(err) => summary
                     .failed
@@ -313,6 +318,24 @@ enum ExitCause {
     Frames,
     /// `--exit-on-stdin-eof`: whoever started the editor is gone. Save, then exit.
     ParentExit,
+    /// `--play-on-start` presented its frames. The level and the view state are left unsaved.
+    Launch,
+    /// `--render-job`: the job ended or was refused. Nothing is saved.
+    RenderJob,
+    /// The GPU device was lost: the unsaved documents are in a recovery folder already
+    /// ([`crate::gpu_recovery`]).
+    DeviceLost,
+}
+
+/// How a headless run ended.
+#[derive(Debug, Clone, Default)]
+pub struct HeadlessEnd {
+    /// The process exit status: 0 clean, 1 when a dirty document could not be saved.
+    pub status: i32,
+    /// Whether a lost GPU device ended it. That is no failed start, whatever `status` says.
+    pub device_lost: bool,
+    /// The session to start next, after a loss that restarts.
+    pub relaunch: Option<crate::gpu_recovery::Relaunch>,
 }
 
 impl ExitCause {
@@ -323,6 +346,9 @@ impl ExitCause {
             Self::Signal => "signal",
             Self::Frames => "exit_after_frames",
             Self::ParentExit => "parent_exit",
+            Self::Launch => "launch_timing",
+            Self::RenderJob => "render_job",
+            Self::DeviceLost => "device_lost",
         }
     }
 }
@@ -359,6 +385,17 @@ struct Loop {
     window: Entity,
     host: Option<HotReloadHost>,
     pie: Option<PieSession>,
+    /// The offscreen editor window the presenter draws in; `None` without a render device.
+    film: Option<crate::recording::FilmStage>,
+    render: Option<RenderRun>,
+}
+
+/// The one job of a `--render-job` run.
+struct RenderRun {
+    request: RenderJobRequest,
+    /// The id `render.out_job` gave the running job.
+    job: Option<u64>,
+    outcome: Option<RenderOutcome>,
 }
 
 impl Loop {
@@ -383,9 +420,107 @@ impl Loop {
         }
     }
 
+    /// Opens the level of a `--render-job` run and starts its job; a refusal becomes the outcome.
+    fn start_render(&mut self) {
+        let Some(request) = self.render.as_ref().map(|run| run.request.clone()) else {
+            return;
+        };
+        let started = self.open_and_start(&request);
+        if let Some(run) = self.render.as_mut() {
+            match started {
+                Ok(job) => run.job = Some(job),
+                Err(err) => run.outcome = Some(RenderOutcome::refused(&request, &err)),
+            }
+        }
+    }
+
+    fn open_and_start(&mut self, request: &RenderJobRequest) -> Result<u64, RpcError> {
+        if let Some(err) = no_adapter_error(self.app.world()) {
+            return Err(err);
+        }
+        let root = project_root(self.app.world())?;
+        if let Some(level) = &request.level {
+            open_level(self.app.world_mut(), &json!({ "path": level }))?;
+        }
+        // The level's terrain loads in the frame's effects, after the world's update.
+        self.frame();
+        path_shot::start(self.app.world_mut(), &root, request)
+    }
+
+    /// Whether the `--render-job` run is over, taking the outcome of a job that just ended.
+    fn render_ended(&mut self) -> bool {
+        let Some(run) = self.render.as_mut() else {
+            return false;
+        };
+        let world = self.app.world_mut();
+        if run.outcome.is_none()
+            && let Some(job) = run.job
+            && !render_out_host::job_running(world)
+        {
+            run.outcome = Some(match render_out_host::progress(world, &json!({ "job": job })) {
+                Ok(progress) => RenderOutcome::finished(&run.request, &progress),
+                Err(err) => RenderOutcome::refused(&run.request, &err),
+            });
+        }
+        run.outcome.is_some()
+    }
+
+    /// Ends a `--render-job` run whose GPU device is gone. Returns whether this is such a run.
+    fn fail_render(&mut self, loss: &crate::gpu_recovery::Loss) -> bool {
+        let Some(run) = self.render.as_mut() else {
+            return false;
+        };
+        if run.outcome.is_none() {
+            let world = self.app.world_mut();
+            // A panic inside a render step takes the running job with it: no progress is left then.
+            let progress = run
+                .job
+                .and_then(|job| render_out_host::progress(world, &json!({ "job": job })).ok());
+            run.outcome = Some(match progress {
+                Some(progress) if !render_out_host::job_running(world) => {
+                    RenderOutcome::finished(&run.request, &progress)
+                }
+                progress => RenderOutcome::device_lost(&run.request, progress.as_ref(), &loss.message),
+            });
+        }
+        true
+    }
+
+    /// Stops a job still running when the loop ends for another reason, and steps frames until its
+    /// output is closed, so the manifest lists the frames that were written.
+    fn stop_render(&mut self) {
+        if self.render_ended() {
+            return;
+        }
+        let Some(job) = self.render.as_ref().and_then(|run| run.job) else {
+            return;
+        };
+        if let Err(err) = render_out_host::cancel(self.app.world_mut(), &json!({ "job": job })) {
+            tracing::warn!(target: "regia_editor", "the render job was not cancelled: {}", err.message);
+        }
+        while !self.render_ended() {
+            self.frame();
+        }
+    }
+
     /// One edit-world frame, in the windowed editor's redraw order.
     fn frame(&mut self) {
         let _span = tracing::info_span!(target: "regia_editor", "headless_frame").entered();
+        let _agent_frame = crate::agent_sessions::mark_editor_frame(self.app.world());
+        if crate::guarded_save::is_read_only(self.app.world()) {
+            self.app.update();
+            self.serve_window_screenshots();
+            if let Some(mut state) = self.app.world_mut().get_resource_mut::<HeadlessEditor>() {
+                state.frames += 1;
+            }
+            return;
+        }
+        if let Some(film) = self.film.as_mut() {
+            film.begin_frame(
+                self.app.world_mut(),
+                self.pie.as_mut().map(|session| session.app.world_mut()),
+            );
+        }
         if let Some(host) = self.host.as_mut() {
             host.frame();
         }
@@ -471,12 +606,35 @@ impl Loop {
         // The Match strip's queued controls and the live match view (ADR-8738).
         crate::match_rules_play::pump(self.app.world_mut(), self.pie.as_mut());
         crate::vehicle_tuning::pump(self.app.world_mut(), self.pie.as_mut());
+        // Judge open auto checklist items against the play world once.
+        crate::playtest_checklist::pump(self.app.world_mut(), self.pie.as_mut());
         // A finished DCC bake becomes ordinary content on the frame, not inside the read-only
         // `dcc_feed.bake_status` poll.
         crate::dcc_feed::pump_bakes(self.app.world_mut());
         // The edit world advances (agent requests, level lifecycle, propagation).
         self.app.update();
+        let drawn = self.film.as_mut().is_some_and(|film| {
+            film.draw(
+                self.app.world_mut(),
+                self.pie.as_mut().map(|session| session.app.world_mut()),
+            )
+        });
+        // The editor window runs these effects itself when it is drawn.
+        if !drawn {
+            self.undrawn_effects();
+        }
+        self.serve_window_screenshots();
+        if let Some(mut state) = self.app.world_mut().get_resource_mut::<HeadlessEditor>() {
+            state.frames += 1;
+        }
+        // A completed play frame is the present: there is no swapchain in this loop.
+        let _ = crate::launch_timing::observe(self.app.world_mut(), true);
+    }
+
+    /// What the editor window does after drawing, for a frame without one.
+    fn undrawn_effects(&mut self) {
         crate::collab::tick(self.app.world_mut());
+        crate::agent_presence::tick(self.app.world_mut());
         crate::extension_http::tick(self.app.world_mut());
         crate::generative_asset::tick(self.app.world_mut());
         // These CPU effects also run after Update in the windowed editor. They load the
@@ -491,10 +649,6 @@ impl Loop {
         crate::seq_tracks::auto_key_frame(self.app.world_mut());
         // Tools ▸ Bake reflection captures advances here too, one capture per frame (ADR-7592).
         crate::capture_bake::tick(self.app.world_mut());
-        self.serve_window_screenshots();
-        if let Some(mut state) = self.app.world_mut().get_resource_mut::<HeadlessEditor>() {
-            state.frames += 1;
-        }
     }
 
     /// Answers `seeing.screenshot` requests for the editor window with the perspective viewport
@@ -553,10 +707,17 @@ impl Loop {
     }
 
     /// Ends the session: saves (or autosaves, for `quit.request`) and returns the exit status.
-    fn finish(mut self, cause: ExitCause) -> i32 {
-        if cause == ExitCause::Shutdown {
+    fn finish(mut self, cause: ExitCause, lost: Option<crate::gpu_recovery::LossEvent>) -> HeadlessEnd {
+        if matches!(cause, ExitCause::Shutdown | ExitCause::DeviceLost) {
             std::thread::sleep(SHUTDOWN_REPLY_GRACE);
         }
+        if cause == ExitCause::DeviceLost {
+            // The play world's own stop reads its device; dropping it ends the session.
+            self.pie = None;
+        }
+        let relaunch = lost
+            .as_ref()
+            .and_then(|event| crate::gpu_recovery::relaunch(self.app.world(), event));
         if let Some(mut session) = self.pie.take() {
             crate::physics_recorder_panel::harvest_play_recorder(
                 self.app.world_mut(),
@@ -564,15 +725,32 @@ impl Loop {
             );
             crate::pie::stop_play(session);
         }
+        self.stop_render();
+        let render = self.render.take();
         let world = self.app.world_mut();
-        // The view state's last changes (ADR-7275).
-        crate::view_state::flush(world);
+        // The view state's last changes (ADR-7275). A finished play-on-start run and a render run
+        // leave the project as it was.
+        let keep_files = crate::launch_timing::suppresses_saves(world) || render.is_some();
+        if !keep_files {
+            crate::view_state::flush(world);
+        }
         let root = world
             .get_resource::<crate::agent_ext::EditorProject>()
-            .and_then(|p| p.root.clone());
+            .and_then(|p| p.root.clone())
+            .filter(|_| !crate::guarded_save::is_read_only(world));
         let mut summary = SaveSummary::default();
         let mut autosaved = None;
         match cause {
+            // `agent.shutdown` already saved (or was told not to).
+            ExitCause::Shutdown => {
+                summary.saved = world
+                    .get_resource::<HeadlessEditor>()
+                    .map(|h| h.shutdown_saved.clone())
+                    .unwrap_or_default();
+            }
+            // A render run changes no document.
+            _ if render.is_some() => {}
+            ExitCause::RenderJob => {}
             ExitCause::Quit => {
                 if let Some(root) = &root {
                     match crate::autosave::autosave_unsaved_level(world, root) {
@@ -582,16 +760,18 @@ impl Loop {
                     }
                 }
             }
-            // `agent.shutdown` already saved (or was told not to).
-            ExitCause::Shutdown => {
-                summary.saved = world
-                    .get_resource::<HeadlessEditor>()
-                    .map(|h| h.shutdown_saved.clone())
-                    .unwrap_or_default();
-            }
             ExitCause::Signal | ExitCause::Frames | ExitCause::ParentExit => {
-                summary = save_dirty_state(world);
+                if !crate::guarded_save::is_read_only(world) {
+                    summary = save_dirty_state(world);
+                }
             }
+            ExitCause::DeviceLost => {
+                if let Some(event) = &lost {
+                    summary.saved.clone_from(&event.saved);
+                    summary.failed.clone_from(&event.failed);
+                }
+            }
+            ExitCause::Launch => {}
         }
         // A generator or test run still going is stopped with its process tree, never left behind.
         // After the save: documents with edits come first whatever a job does.
@@ -605,7 +785,10 @@ impl Loop {
             }
         }
         // The autosaves of this session go with a clean end; a crashed session's stay on offer.
-        if let Some(root) = &root
+        // After a device loss they hold the edits the next session offers to restore.
+        if !keep_files
+            && cause != ExitCause::DeviceLost
+            && let Some(root) = &root
             && autosaved.is_none()
             && summary.failed.is_empty()
         {
@@ -618,44 +801,102 @@ impl Loop {
         }
         let frames = world.get_resource::<HeadlessEditor>().map_or(0, |h| h.frames);
         if let Some(endpoint) = world.get_resource::<regia_agent::AgentEndpoint>() {
-            regia_agent::endpoint::remove(&endpoint.dir);
+            // Another app of the project may have advertised itself since: its endpoint stays.
+            regia_agent::endpoint::remove_if_advertising(&endpoint.dir, &endpoint.url);
+            regia_agent::endpoint::remove_socket_if_ours(&endpoint.dir);
         }
-        let status = i32::from(!summary.failed.is_empty());
-        print_line(&json!({
-            "event": "exit",
-            "cause": cause.name(),
-            "frames": frames,
-            "saved": summary.saved,
-            "failed": summary.failed,
-            "autosaved": autosaved,
-            "status": status,
-        }));
-        status
+        let outcome = render.and_then(|run| run.outcome);
+        let status = outcome
+            .as_ref()
+            .map_or_else(|| i32::from(!summary.failed.is_empty()), |outcome| outcome.status);
+        // A restart keeps the process's output open: its next line is another `ready`.
+        if relaunch.is_none() {
+            let mut line = json!({
+                "event": "exit",
+                "cause": cause.name(),
+                "frames": frames,
+                "saved": summary.saved,
+                "failed": summary.failed,
+                "autosaved": autosaved,
+                "status": status,
+            });
+            if let Some(outcome) = outcome {
+                line["render"] = outcome.report;
+            }
+            print_line(&line);
+        }
+        HeadlessEnd {
+            status,
+            device_lost: cause == ExitCause::DeviceLost,
+            relaunch,
+        }
     }
 }
 
-/// Runs the headless editor until a shutdown, returning the process exit status (0 clean, 1
-/// when a dirty document could not be saved). `app` is the edit world (agent server started,
-/// see `main.rs`), `window` the entity screenshots of the editor window address, `host` the
-/// hot-reload host of `--game`.
-pub fn run(mut app: App, window: Entity, host: Option<HotReloadHost>, options: &HeadlessOptions) -> i32 {
+/// Runs the headless editor until a shutdown, a lost GPU device, or the end of its render job
+/// ([`HeadlessOptions::render_job`], whose exit statuses are in [`crate::path_shot`]). `app` is the
+/// edit world (agent server started, see `main.rs`), `window` the entity screenshots of the editor
+/// window address, `host` the hot-reload host of `--game`.
+pub fn run(
+    mut app: App,
+    window: Entity,
+    host: Option<HotReloadHost>,
+    options: &HeadlessOptions,
+) -> HeadlessEnd {
     if !app.world().contains_resource::<HeadlessEditor>() {
         prepare(app.world_mut(), options.gpu);
     }
     let signals = install_signals();
+    let film = crate::recording::FilmStage::mount(app.world_mut());
     let mut state = Loop {
         app,
         window,
         host,
         pie: None,
+        film,
+        render: options.render_job.clone().map(|request| RenderRun {
+            request,
+            job: None,
+            outcome: None,
+        }),
     };
     state.refresh_current_game();
     let stdin_closed = options.exit_on_stdin_eof.then(watch_stdin);
     print_line(&ready_line(state.app.world()));
+    crate::launch_timing::note_ready(state.app.world_mut());
+    state.start_render();
     let mut frames = 0u64;
+    let mut lost = None;
     let cause = loop {
-        state.frame();
+        if state.render_ended() {
+            break ExitCause::RenderJob;
+        }
+        let loss = crate::gpu_recovery::guard(|| {
+            let world = state.app.world_mut();
+            let device = world.get_resource::<regia_render::RenderDevice>().cloned();
+            crate::gpu_recovery::run_rehearsal(world, device.as_ref());
+            state.frame();
+        });
+        if let Some(loss) = loss {
+            // A one-shot render has no document to keep and its caller waits for the exit status.
+            if state.fail_render(&loss) {
+                break ExitCause::RenderJob;
+            }
+            let event = crate::gpu_recovery::handle_loss(state.app.world_mut(), &loss, Vec::new());
+            let mut line = json!({ "event": "device_lost" });
+            if let (Value::Object(line), Ok(Value::Object(fields))) =
+                (&mut line, serde_json::to_value(&event))
+            {
+                line.extend(fields);
+            }
+            print_line(&line);
+            lost = Some(event);
+            break ExitCause::DeviceLost;
+        }
         frames += 1;
+        if crate::launch_timing::finished(state.app.world()) {
+            break ExitCause::Launch;
+        }
         if state
             .app
             .world()
@@ -684,11 +925,19 @@ pub fn run(mut app: App, window: Entity, host: Option<HotReloadHost>, options: &
         if options.exit_after.is_some_and(|limit| frames >= limit) {
             break ExitCause::Frames;
         }
-        std::thread::sleep(options.frame_interval);
+        // The idle gap keeps an agent server from spinning. A play-on-start measurement would
+        // count that gap as launch time, and each frame a render job or a recording draws is work, so none sleeps.
+        let filming = state
+            .film
+            .as_ref()
+            .is_some_and(crate::recording::FilmStage::wants_frames);
+        if state.render.is_none() && !filming && !crate::launch_timing::wants_frames(state.app.world()) {
+            std::thread::sleep(options.frame_interval);
+        }
     };
-    let status = state.finish(cause);
+    let end = state.finish(cause, lost);
     signals.mark_stopped();
-    status
+    end
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -956,7 +1205,10 @@ fn open_level(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 }
 
 fn shutdown(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let save = params.get("save").and_then(Value::as_bool).unwrap_or(true);
+    let save = params
+        .get("save")
+        .and_then(Value::as_bool)
+        .unwrap_or(!crate::guarded_save::is_read_only(world));
     let summary = if save {
         save_dirty_state(world)
     } else {

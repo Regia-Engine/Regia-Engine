@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `.aircraft.ron` v1 (ADR-3374): a named [`AircraftConfig`]. See `docs/formats/aircraft-ron.md`.
+//! `.aircraft.ron` v2 (ADR-3374, ADR-16843, ADR-16987): a named [`AircraftConfig`]. See
+//! `docs/formats/aircraft-ron.md`.
 //!
 //! ```ron
 //! (
-//!     format_version: 1,
+//!     format_version: 2,
 //!     name: "trainer",
 //!     config: (
 //!         mass: 1000.0,
@@ -15,13 +16,19 @@
 //! Every field of the config and its parts has a default, so a file lists only what differs; the
 //! defaults are the sample trainer's ([`crate::aero::trainer`]) for the top level and
 //! [`AeroSurface::default`], [`EngineConfig::default`] and [`GearConfig::default`] for list items.
+//!
+//! v2 added the optional effects (`effects` and an engine's `propeller`), all off by default, and the load
+//! source with the outer shape (`shell`), which defaults to loads from the surfaces alone, so a v1 file
+//! means the same aircraft. [`migrate_aircraft`] moves the text of a v1 file to v2.
 
 use serde::{Deserialize, Serialize};
 
+use super::effects::{AeroEffects, Compressibility, Downwash, PropellerEffects, StallHysteresis};
+use super::shell_body::{LoadSource, ShellBox, ShellConfig, ShellHinge};
 use super::{AeroError, AeroSurface, AircraftConfig, ControlLink, EngineConfig, GearConfig};
 
 /// Current `.aircraft.ron` format version.
-pub const AIRCRAFT_FORMAT_VERSION: u32 = 1;
+pub const AIRCRAFT_FORMAT_VERSION: u32 = 2;
 
 /// A `.aircraft.ron`: a named aircraft configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,20 +54,28 @@ impl Default for AircraftAsset {
 }
 
 impl AircraftAsset {
-    /// Parses and validates a `.aircraft.ron` text.
+    /// Parses and validates a `.aircraft.ron` text at the current version or one of
+    /// [`aircraft_migration_sources`]; the result is at the current version.
     ///
     /// # Errors
-    /// [`AeroError::Parse`], [`AeroError::Version`] for another version, or the configuration's own
-    /// validation error.
+    /// [`AeroError::Parse`] (also for a file with fields newer than its version), [`AeroError::Version`]
+    /// for another version, or the configuration's own validation error.
     pub fn from_ron(text: &str) -> Result<Self, AeroError> {
         let found = regia_core::version::peek_ron_version(text).map_err(AeroError::Parse)?;
-        if found != AIRCRAFT_FORMAT_VERSION {
+        if found != AIRCRAFT_FORMAT_VERSION && !aircraft_migration_sources().contains(&found) {
             return Err(AeroError::Version {
                 found,
                 expected: AIRCRAFT_FORMAT_VERSION,
             });
         }
-        let asset: Self = ron::from_str(text).map_err(|e| AeroError::Parse(e.to_string()))?;
+        let mut asset: Self = ron::from_str(text).map_err(|e| AeroError::Parse(e.to_string()))?;
+        if found == 1 && (asset.config.has_effects() || asset.config.shell != ShellConfig::default()) {
+            // A v1 reader would drop these fields without a word, so the version has to say they exist.
+            return Err(AeroError::Parse(
+                "a v1 file cannot hold the v2 fields effects, propeller and shell".into(),
+            ));
+        }
+        asset.format_version = AIRCRAFT_FORMAT_VERSION;
         asset.validate()?;
         Ok(asset)
     }
@@ -92,10 +107,29 @@ impl AircraftAsset {
     }
 }
 
-/// Versions a migrator accepts below the current one (none at v1).
+/// `.aircraft.ron` text at any readable version to text at the current version. A current file comes
+/// back unchanged; an older file keeps its text, comments included, and gets the new version number (every
+/// newer field defaults to the older behavior).
+///
+/// # Errors
+/// What [`AircraftAsset::from_ron`] refuses.
+pub fn migrate_aircraft(text: &str) -> Result<String, AeroError> {
+    let found = regia_core::version::peek_ron_version(text).map_err(AeroError::Parse)?;
+    let asset = AircraftAsset::from_ron(text)?;
+    if found == AIRCRAFT_FORMAT_VERSION {
+        return Ok(text.to_string());
+    }
+    match regia_core::version::rewrite_ron_version(text, "format_version", AIRCRAFT_FORMAT_VERSION) {
+        Some(rewritten) => Ok(rewritten),
+        None => asset.to_ron(),
+    }
+}
+
+/// Versions [`migrate_aircraft`] accepts below the current one: v1, from before the optional effects, the
+/// load source and the outer shape.
 #[must_use]
 pub fn aircraft_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
 }
 
 /// Serde field-list fingerprint of `.aircraft.ron` (for `cargo xtask check-formats`).
@@ -112,6 +146,15 @@ pub fn aircraft_schema_fingerprint() -> String {
         serde_variant_names::<super::SurfaceKind>(),
         serde_variant_names::<super::ControlChannel>(),
         serde_variant_names::<super::ThrustModel>(),
+        serde_field_names::<AeroEffects>(),
+        serde_field_names::<Downwash>(),
+        serde_field_names::<Compressibility>(),
+        serde_field_names::<StallHysteresis>(),
+        serde_field_names::<PropellerEffects>(),
+        serde_field_names::<ShellConfig>(),
+        serde_variant_names::<LoadSource>(),
+        serde_field_names::<ShellBox>(),
+        serde_field_names::<ShellHinge>(),
     ])
 }
 
@@ -139,7 +182,7 @@ mod tests {
     fn errors_have_codes() {
         let code = |t: &str| AircraftAsset::from_ron(t).map_err(|e| e.code());
         assert_eq!(code("(("), Err("aircraft_parse"));
-        assert_eq!(code(r#"(format_version: 2, name: "x")"#), Err("aircraft_version"));
+        assert_eq!(code(r#"(format_version: 3, name: "x")"#), Err("aircraft_version"));
         assert_eq!(
             code(r#"(format_version: 1, name: " ")"#),
             Err("aircraft_invalid_config")
@@ -164,6 +207,8 @@ mod tests {
             "lateral_friction",
             "Propeller",
             "Fin",
+            "half_extents",
+            "Both",
         ] {
             assert!(f.contains(name), "{name} missing from {f}");
         }

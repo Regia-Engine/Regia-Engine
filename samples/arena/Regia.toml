@@ -3,7 +3,7 @@ name = "Arena"
 id = "com.regiaengine.samples.arena"
 version = "0.1.0"
 build_number = 1
-engine = "0.1"
+engine = "0.9"
 
 [platforms.android]
 min_sdk = 29

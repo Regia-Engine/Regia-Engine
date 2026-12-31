@@ -1,0 +1,11 @@
+(
+    format: "crowd-bake",
+    entries: [
+        (
+            version: 1,
+            file: "v1.crowdbake.bin",
+            origin: "the crowd-bake fuzz fixture, written by the engine (format batch 4, ADR-16641)",
+            exercises: "a clip texture and an impostor atlas with a tint mask: three clips, two joints, two mip levels",
+        ),
+    ],
+)

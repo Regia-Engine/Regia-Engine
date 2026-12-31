@@ -6,9 +6,11 @@ A utility panel is an editor panel built without code: a UI-designer document (`
 `editor.utility_panels`.
 
 Open one from **Window → Utility Panels**, or with `editor.utility_panels { "op": "open", "id": ... }`. The
-starter sample **Rename selection with prefix** (`starter/rename_with_prefix`) is always listed; its files are
-in `crates/regia_editor/starter/utility_panels/` and the starter content installs them as
-`assets/starter/utility_panels/`, where they become an ordinary project panel you can copy and change.
+starter sample **Rename selection with prefix** (`starter/rename_with_prefix`) is always listed. Its files
+are compiled into the editor. A new project, and `editor.utility_panels { "op": "install_starter" }`,
+install them as `assets/starter/utility_panels/`. A file that is already there is left unchanged, so a
+second install or a restart does not replace an edit. The installed sidecar is an ordinary project panel
+you can copy and change.
 
 ## How a panel runs
 
@@ -122,6 +124,7 @@ Permission `edit_scene` (a command can edit the level), mutating.
 | `open` | `id` | `{ id, title, runs, values, status }`; the tab is opened (Window → Utility Panels) |
 | `input` | `id`, `input`: `{ action: click \| focus \| type \| set_value \| list \| scroll_to, node: "#name" or a node path, text?, value?, index? }` | the `state` result plus `ran: [{ command, calls, ok, code, message }]` |
 | `state` | `id` | `{ id, title, runs, values, status }`; `status` is the last command's `{ command, calls, ok, code, message }` |
+| `install_starter` | — (needs an open project) | `{ written, skipped_same, skipped_modified, failed }`. Missing files are written. An existing file is `skipped_same` or `skipped_modified` and is not overwritten. `failed` entries are `name: reason` and were not overwritten. |
 
 A project panel's id is its sidecar path without `.editorpanel.ron` (`assets/tools/rename`). A sidecar that
 does not load is listed with its `error` and cannot open.
@@ -144,7 +147,7 @@ Codes are lowercase and listed by `errors.explain`.
 |---|---|
 | `utility_panel_not_found` | no panel has the id |
 | `utility_panel_not_open` | `input` or `state` before `open` |
-| `utility_panel_bad_params` | an unknown `op`, a missing `id` or `input`, or an input the document refused |
+| `utility_panel_bad_params` | an unknown `op`, a missing `id` or `input`, an input the document refused, or `install_starter` with no project |
 | `utility_panel_parse` | the sidecar is not the v1 shape (unknown or missing field, version 0) |
 | `utility_panel_newer` | the sidecar was written by a newer editor |
 | `utility_panel_invalid` | a sidecar field is out of range (title, paths, size) |
@@ -176,5 +179,5 @@ other panel id.
 - A panel's document is laid out at the sidecar's authored `size` and is not reflowed to the tab size; making `size`
   a minimum and filling the tab is a layout behavior change left for the owner (ADR-10216).
 - A panel draws with the editor's active theme; the project's own theme files are not loaded into it.
-- The starter sample is compiled into the editor; the starter content that installs it under
-  `assets/starter/utility_panels/` is not built (spec 61 § 4).
+- `regia new` does not install the utility-panel starter. The editor's new-project path and
+  `editor.utility_panels { "op": "install_starter" }` do. The rest of spec 61 § 4 is still not built.

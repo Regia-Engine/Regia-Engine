@@ -100,7 +100,7 @@ fn record(time: Res<Time>, player: Res<Player>, mut states: Query<&mut VideoPlay
 /// dropped), and once the job is over the player is back on `Game`.
 #[test]
 fn a_render_out_job_runs_a_game_clock_player_in_lockstep_and_gives_the_clock_back() {
-    let project = regia_test_utils::unique_temp_dir("render-out-video-player");
+    let project = regia_test_utils::unique_drive_project("render-out-video-player");
     let mut files = MediaFiles::default();
     files.insert(
         "movies/a.webm",

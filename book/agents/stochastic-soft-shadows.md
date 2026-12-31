@@ -177,7 +177,7 @@ existing cache behavior.
 a 0.1 m spot source 4 m from a wall and a post 2 m from it. Mode 5's 10-90 % width across the
 post's edge is within 25 % of the path tracer's traced sphere spot; mode 3 is printed beside it.
 
-The agent methods' unit tests are in `crates/regia_agent/src/shadow_filter.rs`. They cover
+The agent methods' unit tests are in `crates/regia_agent_render/src/shadow_filter.rs`. They cover
 preset preservation, the hybrid blend-band sun tap counter (desktop default 44 and 0.67 budget
 30), resolved forward-lite tier reporting (desktop preview of Mobile presets vs tile-GPU adapter,
 `REGIA_FORWARD_LITE`, `render.set_forward_lite`, and a studio feature forcing the full shader:
@@ -190,5 +190,5 @@ state intact.
 ```sh
 cargo test -p regia_render --test stochastic_soft_shadows -- --nocapture --test-threads=1
 cargo test -p regia_pt --test stochastic_pcss_spot -- --nocapture
-cargo test -p regia_agent --lib shadow_filter
+cargo test -p regia_agent_render --lib shadow_filter
 ```

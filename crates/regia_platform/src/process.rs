@@ -71,7 +71,7 @@ pub const fn supported() -> bool {
 /// retries (ADR-11760).
 ///
 /// # Errors
-/// When the descriptor list cannot be read (`/proc/self/fd` or `/dev/fd`).
+/// When the descriptor list cannot be read (`/proc/self/fd`, `/dev/fd`, or the count FreeBSD keeps).
 pub fn record_startup_handles() -> io::Result<BTreeSet<i32>> {
     Ok(startup()?.keys().copied().collect())
 }
@@ -119,10 +119,26 @@ pub fn sealed_total() -> u64 {
     SEALED_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many descriptors this process has open. The count includes the one the listing itself holds
+/// while it reads.
+///
+/// # Errors
+/// When the descriptor list cannot be read (`/proc/self/fd` or `/dev/fd`), or `Unsupported` on a
+/// system without descriptors.
+pub fn open_descriptor_count() -> io::Result<usize> {
+    if !supported() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this system has no descriptor list",
+        ));
+    }
+    Ok(imp::open_fds()?.len())
+}
+
 /// Every open descriptor above 2 without close-on-exec, lowest first.
 ///
 /// # Errors
-/// When the descriptor list cannot be read (`/proc/self/fd` or `/dev/fd`).
+/// When the descriptor list cannot be read (`/proc/self/fd`, `/dev/fd`, or the count FreeBSD keeps).
 pub fn inheritable_handles() -> io::Result<Vec<InheritableHandle>> {
     let startup = startup()?;
     let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -208,32 +224,45 @@ mod imp {
     use std::io;
     use std::process::Command;
 
-    /// The descriptor-list directory: Linux and Android have `/proc/self/fd` (with link targets),
-    /// macOS and iOS `/dev/fd`.
-    fn fd_dir() -> &'static str {
-        if std::path::Path::new("/proc/self/fd").is_dir() {
-            "/proc/self/fd"
+    #[cfg(target_os = "freebsd")]
+    use crate::platform::freebsd::open_descriptors;
+
+    /// The open descriptors of this process, in directory order: Linux and Android list them in
+    /// `/proc/self/fd` (with link targets), macOS and iOS in `/dev/fd`.
+    #[cfg(not(target_os = "freebsd"))]
+    fn open_descriptors() -> io::Result<Vec<i32>> {
+        let proc_list = std::path::Path::new("/proc/self/fd");
+        let dir = if proc_list.is_dir() {
+            proc_list
         } else {
-            "/dev/fd"
-        }
+            std::path::Path::new("/dev/fd")
+        };
+        Ok(std::fs::read_dir(dir)?
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().and_then(|name| name.parse().ok()))
+            .collect())
     }
 
+    /// Every open descriptor, lowest first.
     pub(super) fn open_fds() -> io::Result<Vec<i32>> {
-        let mut fds: Vec<i32> = std::fs::read_dir(fd_dir())?
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok()))
-            .collect();
+        let mut fds = open_descriptors()?;
         fds.sort_unstable();
-        // The listing's own directory descriptor is closed by now; `close_on_exec` drops it.
+        // A directory listing's own descriptor is closed by now; `close_on_exec` drops it.
         Ok(fds)
     }
 
-    /// Device and inode of the open file behind `fd` (`stat` through the descriptor directory).
+    /// Device and inode of the open file behind `fd`; `None` when `fd` is not open.
     pub(super) fn identity(fd: i32) -> Option<(u64, u64)> {
+        use std::os::fd::FromRawFd;
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(format!("{}/{fd}", fd_dir()))
-            .ok()
-            .map(|m| (m.dev(), m.ino()))
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: the `File` only lends the number to one `fstat`, which fails with EBADF on a
+        // closed descriptor; `ManuallyDrop` keeps it from closing a descriptor this code does not
+        // own.
+        let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
     }
 
     pub(super) fn target(fd: i32) -> String {

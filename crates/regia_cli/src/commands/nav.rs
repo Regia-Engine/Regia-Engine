@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use clap::{Args, Subcommand};
-use regia_asset::cooked_cache_dir;
 use regia_asset_pipeline::host_platform;
 use regia_asset_pipeline::stream_cook::{self, StreamCookOutput};
 
@@ -191,7 +190,7 @@ pub fn run(command: &NavCommand) -> Result<()> {
     }
     let levels = sources(&args.project, args.level.as_deref())?;
     let named = args.level.is_some();
-    let cache = cooked_cache_dir(&args.project, host_platform());
+    let cache = super::settled_cache_dir(&args.project, host_platform());
     if args.check {
         let scratch = scratch_dir(&args.project)?;
         let mut wrote = false;

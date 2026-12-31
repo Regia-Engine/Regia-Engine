@@ -41,7 +41,7 @@ not force a decode interleaving. The existing `regia_agent` tests exercise their
 error paths:
 
 ```sh
-cargo test -p regia_agent --lib media::tests:: -- --test-threads=1
+cargo test -p regia_agent_play --lib media::tests:: -- --test-threads=1
 ```
 
 `controls_round_trip_through_the_source` verifies a seek to 0.4 seconds and its published

@@ -1074,3 +1074,225 @@ fn consistent_ray_ignores_a_sphere_stand_in_for_a_hulled_id() {
             .is_none()
     );
 }
+
+/// Each target posed at its own time: a long box that turns a quarter about Y between ticks 1 and
+/// 2 is hit at tick 0 and missed at tick 3 by the same ray, whatever time the other target has.
+#[test]
+fn raycast_targets_poses_each_target_at_its_own_time() {
+    const LONG: HitPart = HitPart::new(
+        HitVolume::Box {
+            half_extents: Vec3 {
+                x: 3.0,
+                y: 0.5,
+                z: 0.5,
+            },
+        },
+        7,
+    );
+    let mut h = history(8);
+    for tick in 0..4 {
+        let q = if tick < 2 {
+            Quaternion::IDENTITY
+        } else {
+            quarter_turn_y()
+        };
+        h.record(
+            tick,
+            &[
+                HitSample {
+                    id: 1,
+                    pose: Transform::new(Vec3::ZERO, q),
+                    parts: &[LONG],
+                },
+                HitSample {
+                    id: 2,
+                    pose: at(10.0, 0.0, -5.0),
+                    parts: &[SPHERE],
+                },
+            ],
+        )
+        .unwrap();
+    }
+    // Along +Z at x = 2.5: inside the unturned box's length, outside the turned box's width.
+    let ray = HitRay::new(Vec3::new(2.5, 0.0, -10.0), Vec3::Z, 100.0).unwrap();
+    let seen = h.raycast_targets(ray, &[(1, HitTime::at(0))]).unwrap().unwrap();
+    assert_eq!((seen.id, seen.tag), (1, 7));
+    assert!((seen.distance - 9.5).abs() < 1e-4, "{seen:?}");
+    assert_eq!(h.raycast_targets(ray, &[(1, HitTime::at(3))]).unwrap(), None);
+    // One target at one time is the filtered whole-window query.
+    for t in [HitTime::at(0), HitTime::new(1, 0.5).unwrap(), HitTime::at(3)] {
+        assert_eq!(
+            h.raycast_targets(ray, &[(1, t)]).unwrap(),
+            h.raycast(t, ray, |id| id == 1).unwrap()
+        );
+    }
+    // Two targets at different times: the nearest of the two posed hits.
+    let across = HitRay::new(Vec3::new(20.0, 0.0, -5.0), Vec3::new(-1.0, 0.0, 0.0), 100.0).unwrap();
+    let hit = h
+        .raycast_targets(across, &[(1, HitTime::at(0)), (2, HitTime::at(3))])
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.id, 2);
+    assert!((hit.distance - 9.5).abs() < 1e-4, "{hit:?}");
+    // Unknown ids miss; a time the ring cannot answer is an error only when nothing was posed.
+    assert_eq!(h.raycast_targets(ray, &[(9, HitTime::at(0))]).unwrap(), None);
+    assert_eq!(h.raycast_targets(ray, &[]).unwrap(), None);
+    assert_eq!(
+        h.raycast_targets(ray, &[(1, HitTime::at(40))]).unwrap_err(),
+        HitHistoryError::InFuture { newest: 3 }
+    );
+    assert_eq!(
+        h.raycast_targets(ray, &[(1, HitTime::at(40)), (1, HitTime::at(0))])
+            .unwrap()
+            .map(|r| r.id),
+        Some(1)
+    );
+    // A non-unit direction through the public fields is not a ray.
+    let bad = HitRay {
+        dir: Vec3::new(0.0, 0.0, 2.0),
+        ..ray
+    };
+    assert_eq!(h.raycast_targets(bad, &[(1, HitTime::at(0))]).unwrap(), None);
+}
+
+const SHIELD: u32 = 0x1;
+static PARTS: [HitPart; 1] = [SPHERE];
+
+fn sample(id: u64, z: f32) -> HitSample<'static> {
+    HitSample {
+        id,
+        pose: at(0.0, 0.0, z),
+        parts: &PARTS,
+    }
+}
+
+fn record_pair(h: &mut HitHistory, tick: u64, front_bits: u32) {
+    h.record(tick, &[sample(1, 5.0), sample(2, 10.0)]).unwrap();
+    h.set_hit_bits(tick, &[(1, front_bits), (2, 0)]).unwrap();
+}
+
+fn along_z() -> HitRay {
+    HitRay::new(Vec3::ZERO, Vec3::Z, 100.0).unwrap()
+}
+
+#[test]
+fn raycast_bits_hits_the_target_behind_a_shield() {
+    let mut h = history(32);
+    for tick in 10..=15 {
+        let word = if (10..14).contains(&tick) { SHIELD } else { 0 };
+        record_pair(&mut h, tick, word);
+    }
+    let open = |_: u64, bits: u32| bits & SHIELD == 0;
+    let early = h.raycast_bits(HitTime::at(12), along_z(), open).unwrap().unwrap();
+    assert_eq!(early.id, 2);
+    assert_eq!(early.distance.to_bits(), 9.5f32.to_bits());
+    assert_eq!(early.bits, 0);
+    let late = h.raycast_bits(HitTime::at(15), along_z(), open).unwrap().unwrap();
+    assert_eq!(late.id, 1);
+    assert_eq!(late.distance.to_bits(), 4.5f32.to_bits());
+    assert_eq!(late.bits, 0);
+    // The id-only ray still hits the front target while its shield word is set.
+    let present = h.raycast(HitTime::at(12), along_z(), |_| true).unwrap().unwrap();
+    assert_eq!(present.id, 1);
+    assert_eq!(present.bits, SHIELD);
+}
+
+#[test]
+fn the_nearer_word_wins_and_a_missing_later_entry_keeps_the_earlier_one() {
+    let mut h = history(8);
+    record_pair(&mut h, 12, 0);
+    record_pair(&mut h, 13, SHIELD);
+    let word = |history: &HitHistory, frac: f32| {
+        history
+            .window_for(HitTime::new(12, frac).unwrap())
+            .unwrap()
+            .hit_bits(1)
+            .unwrap()
+    };
+    assert_eq!(word(&h, 0.4), 0);
+    assert_eq!(word(&h, 0.5), 0);
+    assert_eq!(word(&h, 0.6), SHIELD);
+    let hit = h
+        .raycast_bits(HitTime::new(12, 0.6).unwrap(), along_z(), |_, bits| {
+            bits & SHIELD == 0
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.id, 2);
+
+    // Entity 1 is absent from tick 13, so 12.6 still reads tick 12's word.
+    h.record(13, &[sample(2, 10.0)]).unwrap();
+    h.set_hit_bits(13, &[(2, 0)]).unwrap();
+    assert_eq!(word(&h, 0.6), 0);
+    let held = h
+        .raycast_bits(HitTime::new(12, 0.6).unwrap(), along_z(), |_, _| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.id, 1);
+    assert_eq!(held.bits, 0);
+}
+
+#[test]
+fn two_histories_cast_the_same_hit() {
+    fn once() -> (u64, u32, u32, [u32; 3]) {
+        let mut h = history(32);
+        for tick in 10..=15 {
+            let word = if (10..14).contains(&tick) { SHIELD } else { 0 };
+            record_pair(&mut h, tick, word);
+        }
+        let hit = h
+            .raycast_bits(HitTime::at(15), along_z(), |_, bits| bits & SHIELD == 0)
+            .unwrap()
+            .unwrap();
+        (
+            hit.id,
+            hit.distance.to_bits(),
+            hit.bits,
+            hit.point.to_array().map(f32::to_bits),
+        )
+    }
+    assert_eq!(once(), once());
+    let (id, distance, bits, _) = once();
+    assert_eq!(id, 1);
+    assert_eq!(distance, 4.5f32.to_bits());
+    assert_eq!(bits, 0);
+}
+
+#[test]
+fn hit_bits_are_four_bytes_and_stay_out_of_the_saved_body() {
+    assert_eq!(2_000 * 64 * 4, 512_000);
+    assert_eq!(512_000, 500 * 1024);
+    let mut h = HitHistory::new(HitHistorySettings {
+        capacity_ticks: 64,
+        max_entities: 2_000,
+        ..HitHistorySettings::default()
+    })
+    .unwrap();
+    let samples: Vec<HitSample<'_>> = (0..2_000).map(|id| sample(id, 0.0)).collect();
+    for tick in 0..64 {
+        h.record(tick, &samples).unwrap();
+    }
+    assert_eq!(h.hit_bits_bytes(), 512_000);
+
+    let mut small = history(4);
+    small.record(1, &[sample(1, 0.0)]).unwrap();
+    let saved = small.clone();
+    let bytes = state::to_bytes(&small).unwrap();
+    let hash = small.state_hash();
+    small.set_hit_bits(1, &[(1, SHIELD)]).unwrap();
+    assert_eq!(state::to_bytes(&small).unwrap(), bytes);
+    assert_eq!(small.state_hash(), hash);
+    assert_ne!(small, saved);
+    assert_eq!(
+        small.set_hit_bits(9, &[(1, 1)]).unwrap_err().code(),
+        "missing_tick"
+    );
+    small.set_hit_bits(1, &[(99, 5)]).unwrap();
+    assert_eq!(
+        small.window_for(HitTime::at(1)).unwrap().hit_bits(1),
+        Some(SHIELD)
+    );
+    let loaded: HitHistory = state::from_bytes(&bytes, DetReadLimits::DEFAULT).unwrap();
+    assert_eq!(loaded, saved);
+    assert_eq!(loaded.window_for(HitTime::at(1)).unwrap().hit_bits(1), Some(0));
+}

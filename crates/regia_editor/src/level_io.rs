@@ -81,6 +81,8 @@ pub(crate) fn new_level_keeping_documents(world: &mut World) -> OpenLevel {
 /// # Errors
 /// When the level cannot be read, parsed or spawned.
 pub fn open_level_file(world: &mut World, path: &Path) -> Result<OpenLevel, String> {
+    // A file can be opened before the editor extensions prepare the world.
+    world.insert_resource(regia_scene::spawn::UnknownTypePolicyOption::Preserve);
     // Startup opens levels before agent extensions register editor authoring components.
     crate::blockout::register(world);
     let report = regia_framework::level_assets::load_level_source(world, path)
@@ -166,6 +168,28 @@ pub fn free_untitled_level_path(dir: &Path) -> PathBuf {
 /// # Errors
 /// When the snapshot or the write fails.
 pub fn save_level_file(world: &mut World, open: &OpenLevel, path: &Path) -> Result<(), String> {
+    if crate::guarded_save::is_read_only(world) {
+        crate::guarded_save::precheck(world).map_err(|e| e.to_string())?;
+    }
+    let session = world
+        .get_resource::<crate::guarded_save::ProjectSession>()
+        .filter(|s| s.authored_target(path))
+        .cloned();
+    crate::guarded_save::capture(session.as_ref(), || write_level_files(world, open, path))?;
+    restart_tracking_after_save(world, open, path);
+    Ok(())
+}
+
+/// Prepare a world for level editing before opening any project. The policy stays with
+/// the world across replace, additive, recovery and co-editing loads.
+pub fn prepare_level_world(world: &mut World) {
+    world.insert_resource(regia_scene::spawn::UnknownTypePolicyOption::Preserve);
+    crate::mesh_source::register_level_types(world);
+    crate::blockout::register(world);
+    crate::l10n::runtime::register(world);
+}
+
+fn write_level_files(world: &mut World, open: &OpenLevel, path: &Path) -> Result<(), String> {
     crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_preview(world);
     // Runtime spawns (`scene.spawn`) join the open level before it is written (ADR-7382).
     adopt_runtime_spawns(world, open.id);
@@ -220,12 +244,19 @@ pub fn save_level_file(world: &mut World, open: &OpenLevel, path: &Path) -> Resu
                 {
                     dirty.header = true;
                 }
-                regia_scene::level_dir::write_level_dir_dirty_with_naming(path, &level.scene, &dirty, naming)
+                regia_scene::level_dir::write_level_dir_using(
+                    path,
+                    &level.scene,
+                    Some(&dirty),
+                    naming,
+                    change_file,
+                )
             }
-            None => regia_scene::level_dir::write_level_dir_with_naming(path, &level.scene, naming),
+            None => {
+                regia_scene::level_dir::write_level_dir_using(path, &level.scene, None, naming, change_file)
+            }
         }
         .map_err(|e| format!("{e}"))?;
-        restart_tracking_after_save(world, open, path);
         return Ok(());
     }
     let text = level.to_ron_string().map_err(|e| format!("{}", e))?;
@@ -236,16 +267,16 @@ pub fn save_level_file(world: &mut World, open: &OpenLevel, path: &Path) -> Resu
     if separated.is_empty() {
         write_atomic(path, text.as_bytes())?;
     } else {
-        regia_scene::layer_file::write_split_level(
+        regia_scene::layer_file::write_split_level_using(
             path,
             &text,
             &separated,
             &regia_scene::layer_file::SplitTarget::All,
             false,
+            change_file,
         )
         .map_err(|e| format!("{e}"))?;
     }
-    restart_tracking_after_save(world, open, path);
     Ok(())
 }
 
@@ -258,7 +289,7 @@ fn header_folders_changed(path: &Path, scene: &regia_scene::prelude::SceneFile) 
         Some(Err(_)) => return true,
     };
     let header_path = path.join(regia_scene::level_dir::HEADER_FILE);
-    let Ok(text) = std::fs::read_to_string(&header_path) else {
+    let Ok(text) = regia_agent::confined_fs::read_to_string(&header_path) else {
         return true;
     };
     let Ok(header) = regia_scene::level_dir::parse_header(&header_path, &text) else {
@@ -291,7 +322,7 @@ fn header_effect_inputs_changed(path: &Path, scene: &regia_scene::prelude::Scene
         Some(Err(_)) => return true,
     };
     let header_path = path.join(regia_scene::level_dir::HEADER_FILE);
-    let Ok(text) = std::fs::read_to_string(&header_path) else {
+    let Ok(text) = regia_agent::confined_fs::read_to_string(&header_path) else {
         return true;
     };
     let Ok(header) = regia_scene::level_dir::parse_header(&header_path, &text) else {
@@ -429,6 +460,41 @@ pub fn save_level_and_terrain(
     open: &OpenLevel,
     path: &Path,
 ) -> Result<crate::terrain_tool::TerrainFilesSaved, String> {
+    save_level_parts(world, open, path, false).map(|parts| parts.terrain)
+}
+
+/// Results of publishing the level and all its edited sidecars.
+pub struct LevelSave {
+    /// Terrain files and tiles committed alongside the level.
+    pub terrain: crate::terrain_tool::TerrainFilesSaved,
+    /// Path of the dirty tile map included in this save.
+    pub tilemap: Option<PathBuf>,
+}
+
+impl LevelSave {
+    /// Marks the level undo stack saved and describes the saved tile map for the status bar.
+    pub fn mark_saved(&self, world: &mut World) -> String {
+        world
+            .get_resource_or_insert_with::<crate::command::UndoStack>(crate::command::UndoStack::new)
+            .mark_saved();
+        self.tilemap
+            .as_ref()
+            .map_or_else(String::new, |path| format!(" and {}", path.display()))
+    }
+}
+
+/// Saves the level, terrain and dirty tile map in the same guarded revision.
+pub fn save_level_documents(world: &mut World, open: &OpenLevel, path: &Path) -> Result<LevelSave, String> {
+    save_level_parts(world, open, path, true)
+}
+
+fn save_level_parts(
+    world: &mut World,
+    open: &OpenLevel,
+    path: &Path,
+    include_tilemap: bool,
+) -> Result<LevelSave, String> {
+    crate::guarded_save::precheck(world).map_err(|e| e.to_string())?;
     // A prefab open in place: the level in the world carries the session's state (ADR-7835).
     if let Some(refusal) = crate::prefab_edit::level_save_refusal(world) {
         return Err(refusal.to_string());
@@ -438,15 +504,69 @@ pub fn save_level_and_terrain(
     // Extensions write the edits they hold outside the world first, so the file holds them
     // (ADR-14939); a failing flush is logged and does not stop the save.
     let _ = crate::extension::document_hooks::flush_all(world);
-    save_level_file(world, open, path)?;
+    let session = world
+        .get_resource::<crate::guarded_save::ProjectSession>()
+        .cloned();
+    let guarded = session.as_ref().filter(|session| session.authored_target(path));
+    let mut saved = crate::guarded_save::capture(guarded, || {
+        write_level_files(world, open, path)?;
+        let terrain = crate::terrain_tool::save_terrain_files(world, path)?;
+        let tilemap = if include_tilemap && guarded.is_some() {
+            crate::mode2d::stage_dirty_tilemap(world)
+                .map_err(|e| format!("tile map save failed: {e}"))?
+                .map(|(path, _)| path)
+        } else {
+            None
+        };
+        Ok::<_, String>(LevelSave { terrain, tilemap })
+    })?;
+    if saved.tilemap.is_some() {
+        crate::mode2d::mark_tilemap_saved(world);
+    } else if include_tilemap && guarded.is_none() {
+        saved.tilemap = crate::mode2d::save_dirty_tilemap(world)
+            .map_err(|e| format!("tile map save failed: {e}"))?
+            .map(|(path, _)| path);
+    }
+    restart_tracking_after_save(world, open, path);
     crate::extension::document_hooks::save_states(world, path);
     // The save keeps a version in the project's history (ADR-7928).
     crate::version_history::note_level_saved(world, open, path);
-    let saved = crate::terrain_tool::save_terrain_files(world, path)?;
     // The save trigger of the asset validators: a queue insert; the run happens on a later tick.
     crate::save_validation::note_saved(world, path);
     crate::extension::events::level_saved(world, path);
     Ok(saved)
+}
+
+/// Saves the edited level and its sidecars into a new project after a revision conflict.
+pub(crate) fn save_level_copy(world: &mut World, dest: &Path) -> Result<u64, String> {
+    let session = world
+        .get_resource::<crate::guarded_save::ProjectSession>()
+        .cloned()
+        .ok_or("no open project")?;
+    let changes = level_changes(world, &session)?;
+    session.save_as(dest, &changes).map_err(String::from)
+}
+
+/// The project files a save of the open level and its sidecars would write, by project path. Writes nothing.
+pub(crate) fn level_changes(
+    world: &mut World,
+    session: &crate::guarded_save::ProjectSession,
+) -> Result<std::collections::BTreeMap<String, Option<Vec<u8>>>, String> {
+    let open = world
+        .get_resource::<OpenLevel>()
+        .cloned()
+        .ok_or("no open level")?;
+    let path = open
+        .path
+        .clone()
+        .unwrap_or_else(|| session.root().join("assets/levels/untitled.level.ron"));
+    let (_, changes) = crate::guarded_save::collect(session, || {
+        write_level_files(world, &open, &path)?;
+        crate::terrain_tool::save_terrain_files(world, &path)?;
+        crate::mode2d::stage_tilemap_copy(world).map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    })?;
+    Ok(changes)
 }
 
 /// Makes the user entities that belong to no level members of the open level `level` before it
@@ -475,6 +595,14 @@ pub fn adopt_runtime_spawns(world: &mut World, level: LevelId) -> usize {
 pub fn is_level_dir(path: &Path) -> bool {
     path.to_string_lossy()
         .ends_with(regia_scene::level_dir::LEVEL_DIR_SUFFIX)
+}
+
+fn change_file(path: &Path, bytes: Option<&[u8]>) -> std::io::Result<()> {
+    match bytes {
+        Some(bytes) => write_atomic(path, bytes),
+        None => crate::guarded_save::remove_file(path),
+    }
+    .map_err(std::io::Error::other)
 }
 
 /// Writes bytes atomically: temp file in the same directory, then rename. This is the
@@ -552,6 +680,12 @@ pub struct LevelsError {
     pub code: &'static str,
     /// What happened.
     pub message: String,
+}
+
+impl From<crate::guarded_save::SaveError> for LevelsError {
+    fn from(err: crate::guarded_save::SaveError) -> Self {
+        Self::new(err.code(), err.to_string())
+    }
 }
 
 impl LevelsError {
@@ -1481,6 +1615,7 @@ fn level_text_for_save(world: &mut World, level: LevelId, host: bool) -> Result<
 /// `prefab_in_place` / `prefab_open` while a prefab is open, `document_unknown`,
 /// `level_untitled`, or a write error (`level_io_error`).
 pub fn save_level_document(world: &mut World, document: u128) -> Result<Vec<PathBuf>, LevelsError> {
+    crate::guarded_save::precheck(world)?;
     crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_preview(world);
     // A prefab open (in place or on its own): the world holds the session, not the level.
     if let Some((reason, refusal)) = crate::prefab_edit::level_save_refusal_reason(world) {
@@ -1506,24 +1641,36 @@ pub fn save_level_document(world: &mut World, document: u128) -> Result<Vec<Path
         .unwrap_or_default();
     let host = doc.kind == DocumentKind::Host;
     let text = level_text_for_save(world, doc.level, host)?;
-    let written = if is_level_dir(&path) {
-        let scene = regia_scene::prelude::SceneFile::from_ron_str(&text)
-            .map_err(|e| LevelsError::new("level_invalid", e.to_string()))?;
-        let (rest, _) = regia_scene::layer_file::split_layers(&scene, &separated);
-        let naming = crate::level_storage::naming_for_level_dir_save(world, &path)
-            .map_err(|e| LevelsError::new(e.code, e.message))?;
-        regia_scene::level_dir::write_level_dir_with_naming(&path, &rest, naming)
+    let session = world
+        .get_resource::<crate::guarded_save::ProjectSession>()
+        .cloned();
+    let written = crate::guarded_save::capture(session.as_ref(), || {
+        Ok::<_, LevelsError>(if is_level_dir(&path) {
+            let scene = regia_scene::prelude::SceneFile::from_ron_str(&text)
+                .map_err(|e| LevelsError::new("level_invalid", e.to_string()))?;
+            let (rest, _) = regia_scene::layer_file::split_layers(&scene, &separated);
+            let naming = crate::level_storage::naming_for_level_dir_save(world, &path)
+                .map_err(|e| LevelsError::new(e.code, e.message))?;
+            regia_scene::level_dir::write_level_dir_using(&path, &rest, None, naming, change_file)
+                .map_err(|e| LevelsError::new(e.reason(), e.to_string()))?
+                .written
+        } else {
+            let target = match &doc.kind {
+                DocumentKind::Layer(layer) => regia_scene::layer_file::SplitTarget::Layer(layer.clone()),
+                _ => regia_scene::layer_file::SplitTarget::Level,
+            };
+            regia_scene::layer_file::write_split_level_using(
+                &path,
+                &text,
+                &separated,
+                &target,
+                false,
+                change_file,
+            )
             .map_err(|e| LevelsError::new(e.reason(), e.to_string()))?
             .written
-    } else {
-        let target = match &doc.kind {
-            DocumentKind::Layer(layer) => regia_scene::layer_file::SplitTarget::Layer(layer.clone()),
-            _ => regia_scene::layer_file::SplitTarget::Level,
-        };
-        regia_scene::layer_file::write_split_level(&path, &text, &separated, &target, false)
-            .map_err(|e| LevelsError::new(e.reason(), e.to_string()))?
-            .written
-    };
+        })
+    })?;
     let mut stack = world
         .remove_resource::<crate::command::UndoStack>()
         .unwrap_or_default();
@@ -1598,14 +1745,20 @@ pub fn set_layer_file(
     let text = whole
         .to_ron_string()
         .map_err(|e| LevelsError::new("level_invalid", e.to_string()))?;
-    let written = regia_scene::layer_file::write_split_level(
-        &path,
-        &text,
-        &separated,
-        &regia_scene::layer_file::SplitTarget::All,
-        !separate,
-    )
-    .map_err(|e| LevelsError::new(e.reason(), e.to_string()))?;
+    let session = world
+        .get_resource::<crate::guarded_save::ProjectSession>()
+        .cloned();
+    let written = crate::guarded_save::capture(session.as_ref(), || {
+        regia_scene::layer_file::write_split_level_using(
+            &path,
+            &text,
+            &separated,
+            &regia_scene::layer_file::SplitTarget::All,
+            !separate,
+            change_file,
+        )
+        .map_err(|e| LevelsError::new(e.reason(), e.to_string()))
+    })?;
     world
         .get_resource_or_insert_with(OpenLevels::default)
         .separated
@@ -2674,6 +2827,121 @@ mod tests {
                 && (saved - file_offset).length() < 1e-3,
             "a shape created at {point:?} while the beside level is active must draw there and store the offset from the placement ({file_offset:?}); drawn={drawn:?}, stored={stored:?}, saved={saved:?}. The create stores the world point and the session frame parents it, so the draw is the placement applied twice and the save writes the world point as the file coordinate",
         );
+    }
+
+    /// KIB-020: a Content Browser drop joins the active beside-open level in file meters.
+    /// Switching the viewport pane, then the active level, leaves that membership. Undo removes
+    /// the drop and does not change the other level's members.
+    #[test]
+    fn kib_editor_layout_state_content_drop_targets_the_active_beside_level() {
+        use crate::command::UndoStack;
+        use crate::content::{ViewportDropAim, apply_content_drop};
+        use crate::dnd::ContentKind;
+        use crate::views::{ViewKind, ViewportLayout};
+        use regia_scene::prelude::{LevelMember, Name, Transform};
+
+        let host = placement_record(PLACEMENT, (100.0, 0.0, 40.0));
+        let beside = level_record(MARKER, "marker", None, (0.0, 0.0, 0.0), "");
+        let (mut app, _root, _beside_path) = open_host_and_beside("beside-content-drop", &host, &beside);
+        let world = app.world_mut();
+        crate::mesh_source::register_level_types(world);
+        set_active_level(world, Some(LevelId(Guid::from_u128(BESIDE_ID)))).expect("active beside");
+        let host_before = level_guids(world, HOST_ID);
+        let beside_before = level_guids(world, BESIDE_ID);
+        world.insert_resource(ViewportDropAim {
+            origin: Vec3::new(101.0, -5.0, 40.0),
+            direction: Vec3::Y,
+            target_depth: 5.0,
+        });
+        let point = crate::content::drop_position(world).0;
+        let file = file_meters_of_viewport_point(world, point);
+        assert!(
+            (file - point).length() > 0.1,
+            "setup: the beside frame must change file meters (point={point:?}, file={file:?})"
+        );
+        let mut open = world.get_resource::<OpenLevel>().cloned().expect("host document");
+        let toast = apply_content_drop(
+            world,
+            &mut open,
+            std::path::Path::new("/unused"),
+            "assets/tone.wav",
+            ContentKind::Other,
+        );
+        assert!(toast.starts_with("Spawned"), "{toast}");
+        let mut dropped_query = world.query::<(Entity, &Name, &Transform, &LevelMember)>();
+        let dropped = dropped_query
+            .iter(world)
+            .find(|(_, name, _, _)| name.as_str() == "tone")
+            .map(|(entity, _, transform, member)| (entity, transform.translation, member.level()));
+        let Some((entity, stored, level)) = dropped else {
+            panic!("the drop did not spawn a named root");
+        };
+        assert_eq!(
+            level,
+            LevelId(Guid::from_u128(BESIDE_ID)),
+            "the drop must join the active beside level, not the host"
+        );
+        assert!(
+            (stored - file).length() < 1e-3,
+            "the drop stores host meters {stored:?}, not the active level's file meters {file:?}"
+        );
+        let parent = world.get::<ChildOf>(entity).map(ChildOf::parent);
+        assert!(
+            parent.is_some_and(|parent| is_beside_level_frame(world, parent)),
+            "the session frame parents the dropped root"
+        );
+        assert_eq!(
+            level_guids(world, HOST_ID),
+            host_before,
+            "the host gains no member"
+        );
+        {
+            let mut layout = world.get_resource_or_insert_with(ViewportLayout::default);
+            layout.quad = true;
+            layout.active = 2;
+            layout.panes[0].kind = ViewKind::Top;
+        }
+        set_active_level(world, None).expect("host active again");
+        assert_eq!(
+            world.get::<LevelMember>(entity).map(LevelMember::level),
+            Some(LevelId(Guid::from_u128(BESIDE_ID))),
+            "a pane switch and a change of active level must leave the drop in the beside level"
+        );
+        assert_eq!(level_guids(world, HOST_ID), host_before);
+        let mut stack = world
+            .remove_resource::<UndoStack>()
+            .expect("the drop is undoable");
+        assert!(stack.undo(world), "undo the drop");
+        world.insert_resource(stack);
+        assert!(
+            world.get_entity(entity).is_err(),
+            "undo removes the dropped entity"
+        );
+        assert_eq!(
+            level_guids(world, HOST_ID),
+            host_before,
+            "undo must not change the inactive host level"
+        );
+        assert_eq!(
+            level_guids(world, BESIDE_ID),
+            beside_before,
+            "undo removes only the drop from the beside level"
+        );
+    }
+
+    fn level_guids(world: &mut World, id: u128) -> std::collections::BTreeSet<u128> {
+        let level = LevelId(Guid::from_u128(id));
+        let mut found = std::collections::BTreeSet::new();
+        let mut members = world.query::<(
+            &regia_scene::prelude::EntityGuid,
+            &regia_scene::prelude::LevelMember,
+        )>();
+        for (guid, member) in members.iter(world) {
+            if member.level() == level {
+                found.insert(guid.0.as_u128());
+            }
+        }
+        found
     }
 
     /// Breaking a filled copy restores the hide, then undo puts the instance back and fills it

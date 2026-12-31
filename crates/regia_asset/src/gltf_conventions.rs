@@ -30,6 +30,82 @@ pub fn is_collision_node_name(name: &str) -> bool {
     name.starts_with(COLLISION_NODE_PREFIX)
 }
 
+/// Name prefixes of glTF nodes that carry guide curves for hair grooms or feather cards
+/// (`guides_<group>`, `guide_<name>`, `groom_<group>`, or bare `guides` / `groom`, ADR-15803).
+/// The standard mesh cook skips these nodes; the shared guide-curve reader imports them.
+pub const GUIDE_NODE_PREFIXES: &[&str] = &["guides_", "guide_", "groom_"];
+
+/// Extracts the logical guide group name from a glTF guide node name, or `None` if `name` does not
+/// match the reserved guide-curve node naming convention (case-sensitive).
+///
+/// ```
+/// use regia_asset::parse_guide_node_group;
+///
+/// assert_eq!(parse_guide_node_group("guides_hair"), Some("hair"));
+/// assert_eq!(parse_guide_node_group("guides_down"), Some("down"));
+/// assert_eq!(parse_guide_node_group("guide_bangs_01"), Some("bangs_01"));
+/// assert_eq!(parse_guide_node_group("groom_brow"), Some("brow"));
+/// assert_eq!(parse_guide_node_group("guides"), Some("default"));
+/// assert_eq!(parse_guide_node_group("groom"), Some("default"));
+/// assert_eq!(parse_guide_node_group("Guides_hair"), None);
+/// assert_eq!(parse_guide_node_group("ScalpMesh"), None);
+/// ```
+#[must_use]
+pub fn parse_guide_node_group(name: &str) -> Option<&str> {
+    if name == "guides" || name == "groom" {
+        return Some("default");
+    }
+    for prefix in GUIDE_NODE_PREFIXES {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+/// Whether a glTF node named `name` carries guide-curve geometry (ADR-15803).
+#[must_use]
+pub fn is_guide_node_name(name: &str) -> bool {
+    parse_guide_node_group(name).is_some()
+}
+
+/// Parse the authored-LOD suffix of a glTF node name (case-sensitive): `Name_LOD2` →
+/// `Some(("Name", 2))`. The cook and every runtime binder of node names read the suffix here.
+///
+/// ```
+/// use regia_asset::parse_lod_name;
+///
+/// assert_eq!(parse_lod_name("Hull_LOD2"), Some(("Hull", 2)));
+/// assert_eq!(parse_lod_name("Hull"), None);
+/// ```
+#[must_use]
+pub fn parse_lod_name(name: &str) -> Option<(&str, u32)> {
+    let lod_idx = name.rfind("_LOD")?;
+    let stem = &name[..lod_idx];
+    let suffix = &name[lod_idx + 4..];
+    if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let level: u32 = suffix.parse().ok()?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some((stem, level))
+}
+
+/// Default screen-size threshold for authored LOD `level`: `2^-level` (ADR-7869).
+/// Every supported chain level has a strictly smaller threshold than its predecessor.
+/// Powers of two are exact through level 149, including subnormals; higher levels return zero.
+#[must_use]
+pub fn default_lod_screen_size(level: u32) -> f32 {
+    match level {
+        0..=126 => f32::from_bits((127 - level) << 23),
+        127..=149 => f32::from_bits(1 << (149 - level)),
+        _ => 0.0,
+    }
+}
 /// One LOD level in an authored `_LOD0`…`_LODN` chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LodLevel {

@@ -66,15 +66,25 @@ fn record(kind: FramePathKind, label: Option<&str>, bytes: u64) {
     record_detailed(kind, label, bytes, CreateDetail::default());
 }
 
+/// The label a create ring and a trace store. `None` and `""` are both `<unlabeled>`: an empty
+/// `Some` used to stay blank, so a late create could not be named (ADR-16432).
+fn display_label(label: Option<&str>) -> &str {
+    match label {
+        Some(text) if !text.is_empty() => text,
+        _ => "<unlabeled>",
+    }
+}
+
 fn record_detailed(kind: FramePathKind, label: Option<&str>, bytes: u64, detail: CreateDetail) {
+    let shown = display_label(label);
     if kind != FramePathKind::BlockingPoll {
-        remember_create(kind, label, bytes, detail);
+        remember_create(kind, Some(shown), bytes, detail);
     }
     TRACE.with(|trace| {
         if let Some(events) = trace.borrow_mut().as_mut() {
             events.push(FramePathEvent {
                 kind,
-                label: label.unwrap_or("<unlabeled>").to_owned(),
+                label: shown.to_owned(),
                 bytes,
                 detail,
             });
@@ -274,7 +284,7 @@ pub fn take_pipeline_creates() -> Vec<(String, CreateDetail)> {
 }
 
 fn remember_create(kind: FramePathKind, label: Option<&str>, bytes: u64, detail: CreateDetail) {
-    let label = label.unwrap_or("<unlabeled>");
+    let label = display_label(label);
     if kind == FramePathKind::Pipeline
         && let Some(log) = PIPELINE_LOG
             .lock()
@@ -547,11 +557,7 @@ pub(crate) fn note_bind_group(label: Option<&str>) {
     bump(&BIND_GROUP_CREATES, 1, 1);
     record(FramePathKind::BindGroup, label, 0);
     #[cfg(test)]
-    BIND_GROUP_LABELS.with(|labels| {
-        labels
-            .borrow_mut()
-            .push(label.unwrap_or("<unlabeled>").to_owned())
-    });
+    BIND_GROUP_LABELS.with(|labels| labels.borrow_mut().push(display_label(label).to_owned()));
 }
 
 /// One GPU buffer of `bytes` allocated on the frame path of this thread.
@@ -574,9 +580,146 @@ pub(crate) fn note_inline_bake() {
     bump(&INLINE_BAKES, 10, 1);
 }
 
-/// `bytes` handed to `Queue::write_buffer` / `write_texture` on this thread.
+/// Waits of one thread on compile work running on other threads. `count`/`nanos`: a shared GPU
+/// object another thread was building at that moment, a
+/// [`crate::device_pipelines::DevicePipelines`] entry or a
+/// [`crate::pipeline_warm::DeferredPipeline`] that a warm worker had started. `slot_count`/
+/// `slot_nanos`: a process compile slot ([`crate::compile_budget::with_compile_slot`]) that every
+/// holder kept. A waiting thread creates nothing while it waits, so [`FramePathCounters`] does not
+/// see these; on the frame thread they are frame time spent on compiles running elsewhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedBuildWaits {
+    /// Waits for a shared object another thread was building.
+    pub count: u64,
+    /// Time spent in those waits, ns.
+    pub nanos: u64,
+    /// Waits for a free compile slot.
+    pub slot_count: u64,
+    /// Time spent waiting for compile slots, ns.
+    pub slot_nanos: u64,
+}
+
+impl SharedBuildWaits {
+    /// `self − earlier`, per field.
+    #[must_use]
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            count: self.count.saturating_sub(earlier.count),
+            nanos: self.nanos.saturating_sub(earlier.nanos),
+            slot_count: self.slot_count.saturating_sub(earlier.slot_count),
+            slot_nanos: self.slot_nanos.saturating_sub(earlier.slot_nanos),
+        }
+    }
+
+    /// [`Self::nanos`] in milliseconds.
+    #[must_use]
+    pub fn ms(&self) -> f64 {
+        self.nanos as f64 / 1.0e6
+    }
+
+    /// [`Self::slot_nanos`] in milliseconds.
+    #[must_use]
+    pub fn slot_ms(&self) -> f64 {
+        self.slot_nanos as f64 / 1.0e6
+    }
+}
+
+thread_local! {
+    static SHARED_WAITS: Cell<SharedBuildWaits> = const { Cell::new(SharedBuildWaits {
+        count: 0,
+        nanos: 0,
+        slot_count: 0,
+        slot_nanos: 0,
+    }) };
+}
+
+/// Shared-object waits of this thread since it started ([`SharedBuildWaits`]).
+#[must_use]
+pub fn shared_build_waits() -> SharedBuildWaits {
+    SHARED_WAITS.with(Cell::get)
+}
+
+/// This thread waited `waited` for `label`, which another thread was building.
+pub(crate) fn note_shared_wait(label: &str, waited: std::time::Duration) {
+    let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    SHARED_WAITS.with(|w| {
+        let now = w.get();
+        w.set(SharedBuildWaits {
+            count: now.count.saturating_add(1),
+            nanos: now.nanos.saturating_add(nanos),
+            ..now
+        });
+    });
+    tracing::debug!(target: "regia_render", "waited {:.2} ms for {label}, built on another thread", waited.as_secs_f64() * 1000.0);
+}
+
+/// This thread waited `waited` for a compile slot that other threads held.
+pub(crate) fn note_slot_wait(waited: std::time::Duration) {
+    let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    SHARED_WAITS.with(|w| {
+        let now = w.get();
+        w.set(SharedBuildWaits {
+            slot_count: now.slot_count.saturating_add(1),
+            slot_nanos: now.slot_nanos.saturating_add(nanos),
+            ..now
+        });
+    });
+    tracing::debug!(target: "regia_render", "waited {:.2} ms for a compile slot", waited.as_secs_f64() * 1000.0);
+}
+
+/// `cell`'s value, built by `build` on this thread if nothing built it yet. When another thread
+/// is building it, this waits for that build (never repeating it) and counts the wait
+/// ([`shared_build_waits`]).
+pub(crate) fn init_or_wait<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    label: &str,
+    build: impl FnOnce() -> T,
+) -> &'a T {
+    if let Some(value) = cell.get() {
+        return value;
+    }
+    let started = std::time::Instant::now();
+    let mut built_here = false;
+    let value = cell.get_or_init(|| {
+        built_here = true;
+        build()
+    });
+    if !built_here {
+        note_shared_wait(label, started.elapsed());
+    }
+    value
+}
+
+/// `bytes` handed to `Queue::write_buffer` / `write_texture` on this thread (or an entered
+/// [`crate::WorkerUploadScope`]).
 pub(crate) fn note_upload(bytes: u64) {
-    bump(&UPLOAD_BYTES, 9, bytes);
+    if bytes == 0 {
+        return;
+    }
+    GLOBAL[9].fetch_add(bytes, Ordering::Relaxed);
+    if !crate::encode_counters::try_note_worker_upload(bytes) {
+        UPLOAD_BYTES.with(|count| count.set(count.get().saturating_add(bytes)));
+    }
+}
+
+/// Charges `bytes` a scoped helper thread uploaded to this thread (or its entered
+/// [`crate::WorkerUploadScope`]) without re-incrementing the process-wide mirror.
+pub(crate) fn adopt_upload_bytes(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    if !crate::encode_counters::try_note_worker_upload(bytes) {
+        UPLOAD_BYTES.with(|count| count.set(count.get().saturating_add(bytes)));
+    }
+}
+
+/// Charges `bytes` drained from a renderer's [`crate::WorkerUploadScope`] to this thread's
+/// local counter only (the process-wide mirror already counted them on the worker thread).
+pub(crate) fn adopt_thread_local_upload_bytes(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    UPLOAD_BYTES.with(|count| count.set(count.get().saturating_add(bytes)));
 }
 
 /// Bytes a texture of `desc` occupies (all mips and layers; block formats by block size).
@@ -758,6 +901,9 @@ pub struct WindowPhases {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct FrameWaits {
+    /// Last completed window acquire attempt, ms, including timeouts. Retained across skipped
+    /// updates and absent before the first acquire.
+    pub last_acquire_ms: Option<f32>,
     /// `Surface::get_current_texture`, ms (the same number as [`WindowPhases::acquire_ms`]).
     pub acquire_ms: f32,
     /// `Queue::present`, ms (the same number as [`WindowPhases::present_ms`]).
@@ -775,6 +921,13 @@ impl FrameWaits {
     pub fn total_ms(&self) -> f32 {
         self.acquire_ms + self.present_ms + self.readback_ms
     }
+}
+
+/// Independent of frame publication because a lifecycle splash can acquire outside an update.
+static LAST_ACQUIRE_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+
+pub(crate) fn note_acquire(ms: f32) {
+    LAST_ACQUIRE_MS.store(ms.to_bits(), Ordering::Relaxed);
 }
 
 /// The newest [`WindowPhases`] and its frame's screenshot readback wait, ms.
@@ -815,7 +968,9 @@ pub fn frame_waits() -> FrameWaits {
     let (phases, readback_ms) = *WINDOW_PHASES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = f32::from_bits(LAST_ACQUIRE_MS.load(Ordering::Relaxed));
     FrameWaits {
+        last_acquire_ms: last.is_finite().then_some(last),
         acquire_ms: phases.acquire_ms,
         present_ms: phases.present_ms,
         readback_ms,
@@ -837,6 +992,9 @@ pub struct TextureViewStats {
     pub gpu_ms: f32,
     /// Per rendered view: `(asset id, CPU ms, GPU ms)`.
     pub per_view: Vec<(u64, f32, f32)>,
+    /// Meshes the rendered views drew with their own material level
+    /// ([`crate::TextureViewSettings::material_level`]) instead of the window's, summed.
+    pub material_swaps: u32,
     /// Publication count (1-based); unchanged when no texture-view pass ran since the last read.
     pub seq: u64,
 }
@@ -847,6 +1005,7 @@ static TEXTURE_VIEWS: std::sync::Mutex<TextureViewStats> = std::sync::Mutex::new
     cpu_ms: 0.0,
     gpu_ms: 0.0,
     per_view: Vec::new(),
+    material_swaps: 0,
     seq: 0,
 });
 
@@ -884,9 +1043,24 @@ pub(crate) fn note_belt_upload(bytes: u64) {
     crate::encode_counters::note_belt(bytes);
 }
 
+// This thread's share of the split (texture bytes, mesh bytes): a renderer's scoped upload
+// counters take deltas of these, so uploads on other threads never land in its totals.
+thread_local! {
+    static LOCAL_SPLIT: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+}
+
+fn bump_local_split(slot: usize, by: u64) {
+    LOCAL_SPLIT.with(|split| {
+        let mut now = split.get();
+        now[slot] = now[slot].saturating_add(by);
+        split.set(now);
+    });
+}
+
 /// Bytes written to textures (streaming levels, bakes).
 pub(crate) fn note_texture_upload(bytes: u64) {
     UPLOAD_SPLIT[1].fetch_add(bytes, Ordering::Relaxed);
+    bump_local_split(0, bytes);
     crate::encode_counters::note_texture(bytes);
 }
 
@@ -894,7 +1068,15 @@ pub(crate) fn note_texture_upload(bytes: u64) {
 pub(crate) fn note_mesh_upload(bytes: u64, buffers: u64) {
     UPLOAD_SPLIT[2].fetch_add(bytes, Ordering::Relaxed);
     UPLOAD_SPLIT[3].fetch_add(buffers, Ordering::Relaxed);
+    bump_local_split(1, bytes);
     crate::encode_counters::note_mesh(bytes);
+}
+
+/// This thread's counted upload bytes so far: `[all, texture, mesh]` (every
+/// [`note_upload`], and of those [`note_texture_upload`] and [`note_mesh_upload`]).
+pub(crate) fn local_upload_bytes() -> [u64; 3] {
+    let [texture, mesh] = LOCAL_SPLIT.with(Cell::get);
+    [UPLOAD_BYTES.with(Cell::get), texture, mesh]
 }
 
 /// Uploads by source since start (process-wide; telemetry reports per-window deltas).
@@ -1021,7 +1203,7 @@ impl FrameDrawCounts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrawTargetSlot {
     /// The public extension slot immediately before this draw's pass (`None` before
-    /// `after_opaque`).
+    /// `before_blended`).
     pub after_slot: Option<&'static str>,
     /// The public extension slot immediately after this draw's pass (`None` after `overlay`).
     pub before_slot: Option<&'static str>,
@@ -1312,6 +1494,12 @@ pub(crate) fn open_draw_log(on: bool) {
             log.clear();
         }
     });
+}
+
+/// Whether this thread's draw log records the frame (a capture armed it): its draws must then
+/// record on this thread, as the log is per thread.
+pub(crate) fn draw_log_open() -> bool {
+    DRAW_LOG_ON.with(Cell::get)
 }
 
 /// Closes this thread's draw log and returns what it recorded (with stable identities assigned,
@@ -2367,8 +2555,13 @@ mod draw_record_tests {
                 ..Default::default()
             };
             let slot = rec.target_slot();
-            assert_eq!(slot.after_slot, None, "{pass}");
-            assert_eq!(slot.before_slot, Some("after_opaque"), "{pass}");
+            // `before_blended` splits the opaque draws from the transparency accumulation.
+            let span = if pass == "oit_accum" {
+                (Some("before_blended"), Some("after_opaque"))
+            } else {
+                (None, Some("before_blended"))
+            };
+            assert_eq!((slot.after_slot, slot.before_slot), span, "{pass}");
             assert_eq!(slot.intermediate, intermediate, "{pass} {target}");
         }
     }
@@ -2420,7 +2613,7 @@ mod draw_record_tests {
                 "{d:?}"
             );
             assert!(d.target_slot().intermediate, "{d:?}");
-            assert_eq!(d.target_slot().before_slot, Some("after_opaque"), "{d:?}");
+            assert_eq!(d.target_slot().before_slot, Some("before_blended"), "{d:?}");
             assert!(!d.targets.is_empty(), "{d:?}");
         }
         let forward: Vec<_> = c1.draws.iter().filter(|d| d.pass == "forward").collect();

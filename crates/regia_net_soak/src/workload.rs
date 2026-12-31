@@ -1859,6 +1859,13 @@ impl Client {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CLIENT_GAPS: std::cell::RefCell<Vec<Wedge>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2235,7 +2242,8 @@ impl Server {
                 | ServerEvent::PeerRestored { .. }
                 | ServerEvent::Rejected { .. }
                 | ServerEvent::QualityChanged { .. }
-                | ServerEvent::PasswordRefused { .. } => {}
+                | ServerEvent::PasswordRefused { .. }
+                | ServerEvent::AbuseBanned { .. } => {}
             }
         }
         phases[1] = us(mark);
@@ -2856,14 +2864,7 @@ fn count_in_second(per_s: &mut BTreeMap<usize, Vec<u32>>, client: usize, now_ms:
 
 /// `VmRSS` and `VmHWM` of this process, KiB (Linux only).
 fn process_rss_kib() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/self/status").ok()?;
-    let field = |name: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(name))
-            .and_then(|v| v.split_whitespace().next())
-            .and_then(|v| v.parse::<u64>().ok())
-    };
-    Some((field("VmRSS:")?, field("VmHWM:")?))
+    crate::load::read_rss().map(|rss| (rss.rss_kib, rss.peak_kib))
 }
 
 /// What replaying one client's capture gave ([`replay_client`]).

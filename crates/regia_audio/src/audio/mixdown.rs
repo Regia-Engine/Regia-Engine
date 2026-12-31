@@ -32,7 +32,8 @@
 //! level would depend on how long the game ran before the job, so the take would not repeat.
 
 use std::ops::RangeInclusive;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use kira::{
     Frame,
@@ -41,8 +42,8 @@ use kira::{
 };
 
 use super::Audio;
-use crate::backend::lock;
 use crate::error::AudioError;
+use crate::rt_handoff::{self, fade_frames};
 
 /// Sample rates a mixdown may run at, Hz.
 pub const MIXDOWN_SAMPLE_RATES: RangeInclusive<u32> = 8_000..=192_000;
@@ -78,17 +79,147 @@ pub struct MixdownBlock {
     pub stems: Vec<Vec<f32>>,
 }
 
+/// Samples a stem tap shares with its effect.
+struct StemShared {
+    /// Frames copied from the mix. The callback only `try_lock`s this.
+    samples: Mutex<Vec<Frame>>,
+    /// A fade written when `samples` is busy, so the take is not a hard cut.
+    fade: Mutex<Vec<Frame>>,
+    last_left: AtomicU32,
+    last_right: AtomicU32,
+}
+
 /// A stem tap: an effect that copies every block it sees into a shared buffer.
-#[derive(Clone, Default)]
-pub(crate) struct StemTap(Arc<Mutex<Vec<Frame>>>);
+///
+/// The copy try-locks. A busy buffer leaves the mix untouched and records a fade from the last
+/// good frame instead of waiting.
+#[derive(Clone)]
+pub(crate) struct StemTap(Arc<StemShared>);
+
+impl Default for StemTap {
+    fn default() -> Self {
+        Self(Arc::new(StemShared::new()))
+    }
+}
+
+impl StemShared {
+    fn new() -> Self {
+        let samples = Mutex::new(Vec::new());
+        let fade = Mutex::new(Vec::new());
+        drop(lock_mutex(&samples));
+        drop(lock_mutex(&fade));
+        Self {
+            samples,
+            fade,
+            last_left: AtomicU32::new(0),
+            last_right: AtomicU32::new(0),
+        }
+    }
+
+    fn last(&self) -> Frame {
+        Frame {
+            left: f32::from_bits(self.last_left.load(Ordering::Relaxed)),
+            right: f32::from_bits(self.last_right.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn store_last(&self, frame: Frame) {
+        self.last_left.store(frame.left.to_bits(), Ordering::Relaxed);
+        self.last_right.store(frame.right.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Clears both buffers and reserves `frames` on the caller, then drops the guards.
+    fn prepare(&self, frames: usize) {
+        {
+            let mut samples = lock_mutex(&self.samples);
+            samples.clear();
+            samples.reserve(frames);
+        }
+        {
+            let mut fade = lock_mutex(&self.fade);
+            fade.clear();
+            fade.reserve(frames);
+        }
+    }
+
+    fn store_input(&self, buf: &mut Vec<Frame>, input: &[Frame]) {
+        let room = buf.capacity().saturating_sub(buf.len());
+        let n = input.len().min(room);
+        if n > 0 {
+            buf.extend_from_slice(&input[..n]);
+            self.store_last(input[n - 1]);
+        }
+        if n < input.len() {
+            rt_handoff::note_miss();
+            rt_handoff::note_fade();
+            self.write_fade(input.len() - n);
+        }
+    }
+
+    fn write_fade(&self, frames: usize) {
+        let from = self.last();
+        let end = match self.fade.try_lock() {
+            Ok(mut buf) => paint_fade(&mut buf, from, frames),
+            Err(TryLockError::Poisoned(poisoned)) => paint_fade(&mut poisoned.into_inner(), from, frames),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(end) = end {
+            self.store_last(end);
+        }
+    }
+
+    fn on_block(&self, input: &[Frame]) {
+        match self.samples.try_lock() {
+            Ok(mut buf) => self.store_input(&mut buf, input),
+            Err(TryLockError::Poisoned(poisoned)) => self.store_input(&mut poisoned.into_inner(), input),
+            Err(TryLockError::WouldBlock) => {
+                rt_handoff::note_miss();
+                rt_handoff::note_fade();
+                self.write_fade(input.len());
+            }
+        }
+    }
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn take_vec(mutex: &Mutex<Vec<Frame>>) -> Vec<Frame> {
+    let mut guard = lock_mutex(mutex);
+    let mut empty = Vec::with_capacity(guard.capacity());
+    std::mem::swap(&mut *guard, &mut empty);
+    empty
+}
+
+/// Appends a fade of `frames` when the buffer has room. Does not allocate.
+fn paint_fade(buf: &mut Vec<Frame>, from: Frame, frames: usize) -> Option<Frame> {
+    if frames == 0 {
+        return Some(from);
+    }
+    let start = buf.len();
+    let end = start.saturating_add(frames);
+    if end > buf.capacity() {
+        return None;
+    }
+    buf.resize(end, Frame::ZERO);
+    Some(fade_frames(from, &mut buf[start..end]))
+}
 
 impl StemTap {
+    /// Reserves the tap for the next `frames` and drops the locks before the mixer runs.
+    fn prepare(&self, frames: usize) {
+        self.0.prepare(frames);
+    }
+
     /// Takes what the tap heard since the last take, as exactly `frames` interleaved stereo
-    /// frames (silence pads a short take; a long one is cut).
+    /// frames (silence pads a short take; a long one is cut). A fade recorded on a miss follows
+    /// the copied frames.
     fn take_interleaved(&self, frames: usize) -> Vec<f32> {
-        let heard = std::mem::take(&mut *lock(&self.0));
+        let heard = take_vec(&self.0.samples);
+        let faded = take_vec(&self.0.fade);
         let mut out = Vec::with_capacity(frames * 2);
-        for frame in heard.iter().take(frames) {
+        for frame in heard.iter().chain(faded.iter()).take(frames) {
             out.push(frame.left);
             out.push(frame.right);
         }
@@ -96,8 +227,16 @@ impl StemTap {
         out
     }
 
-    fn clear(&self) {
-        lock(&self.0).clear();
+    /// Holds the sample buffer. The effect's callback returns while this guard lives.
+    #[cfg(test)]
+    fn lock_samples(&self) -> std::sync::MutexGuard<'_, Vec<Frame>> {
+        lock_mutex(&self.0.samples)
+    }
+
+    /// A copy of the fade recorded for a missed block.
+    #[cfg(test)]
+    fn copy_fade(&self) -> Vec<Frame> {
+        lock_mutex(&self.0.fade).clone()
     }
 }
 
@@ -109,13 +248,13 @@ impl EffectBuilder for StemTap {
     }
 }
 
-/// The kira side of a [`StemTap`]. It only ever runs on a mixdown's offline mixer, which renders
-/// on the caller's thread, so the lock is never contended.
-struct StemTapEffect(Arc<Mutex<Vec<Frame>>>);
+/// The kira side of a [`StemTap`]. The callback try-locks the shared buffer. A miss records a
+/// fade and does not change the mix.
+struct StemTapEffect(Arc<StemShared>);
 
 impl Effect for StemTapEffect {
     fn process(&mut self, input: &mut [Frame], _dt: f64, _info: &Info) {
-        lock(&self.0).extend_from_slice(input);
+        self.0.on_block(input);
     }
 }
 
@@ -221,9 +360,10 @@ impl Audio {
             return Err(AudioError::Invalid("no mixdown is running".into()));
         };
         let taps = state.taps.clone();
-        // Anything a stray `render_offline` rendered since the last block is not this block.
+        // Reserve on this thread and drop the guards before the mixer runs, so the tap's
+        // try-lock can take the buffer. Anything rendered since the last block is cleared here.
         for tap in &taps {
-            tap.clear();
+            tap.prepare(frames);
         }
         let mix = self.render_offline(frames)?;
         let stems = taps.iter().map(|tap| tap.take_interleaved(frames)).collect();
@@ -659,5 +799,102 @@ mod tests {
             .expect("play after the mixdown");
         audio.drain();
         assert!(peak(&audio.render_offline(2_400).expect("render")) > 0.1);
+    }
+
+    fn assert_fade(from_left: f32, from_right: f32, frames: &[Frame]) {
+        assert!(frames.len() >= 2);
+        let mut prev_left = from_left;
+        let mut prev_right = from_right;
+        let limit = from_left.abs().max(from_right.abs()) / frames.len() as f32 + 1.0e-4;
+        for (i, frame) in frames.iter().enumerate() {
+            let step = (frame.left - prev_left)
+                .abs()
+                .max((frame.right - prev_right).abs());
+            assert!(step <= limit, "step {step} at {i} exceeds {limit}");
+            prev_left = frame.left;
+            prev_right = frame.right;
+        }
+        assert!(frames[0].left.abs() > from_left.abs() * 0.5);
+        let end = frames[frames.len() - 1];
+        assert!(end.left.abs() < 0.05 && end.right.abs() < 0.05);
+    }
+
+    /// The tap returns while its buffer is held, leaves the mix unchanged, and records a fade.
+    #[test]
+    fn stem_tap_fades_when_the_buffer_is_held() {
+        let tap = StemTap::default();
+        tap.prepare(32);
+        let (mut effect, _) = <StemTap as EffectBuilder>::build(tap.clone());
+        let info = kira::info::MockInfoBuilder::new().build();
+        let mut loud = vec![
+            Frame {
+                left: 0.8,
+                right: -0.4
+            };
+            32
+        ];
+        effect.process(&mut loud, 1.0 / 48_000.0, &info);
+        assert_eq!(loud[0].left, 0.8, "the mix is not rewritten");
+        let guard = tap.lock_samples();
+        let before = rt_handoff::rt_stats();
+        let mut next = vec![
+            Frame {
+                left: 0.8,
+                right: -0.4
+            };
+            32
+        ];
+        let mix = next.clone();
+        effect.process(&mut next, 1.0 / 48_000.0, &info);
+        assert_eq!(next, mix, "a miss does not change the mix");
+        let fade = tap.copy_fade();
+        assert_fade(0.8, -0.4, &fade);
+        let after = rt_handoff::rt_stats();
+        assert!(after.misses > before.misses);
+        assert!(after.fades > before.fades);
+        drop(guard);
+    }
+
+    #[test]
+    fn stem_tap_fades_when_another_thread_holds_the_buffer() {
+        let tap = StemTap::default();
+        tap.prepare(32);
+        let (mut effect, _) = <StemTap as EffectBuilder>::build(tap.clone());
+        let info = kira::info::MockInfoBuilder::new().build();
+        let mut loud = vec![
+            Frame {
+                left: 0.8,
+                right: -0.4
+            };
+            32
+        ];
+        effect.process(&mut loud, 1.0 / 48_000.0, &info);
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tap_holder = tap.clone();
+        let entered_holder = std::sync::Arc::clone(&entered);
+        let release_holder = std::sync::Arc::clone(&release);
+        let holder = std::thread::spawn(move || {
+            let guard = tap_holder.lock_samples();
+            entered_holder.store(true, std::sync::atomic::Ordering::Release);
+            while !release_holder.load(std::sync::atomic::Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            drop(guard);
+        });
+        while !entered.load(std::sync::atomic::Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        let mut next = vec![
+            Frame {
+                left: 0.8,
+                right: -0.4
+            };
+            32
+        ];
+        effect.process(&mut next, 1.0 / 48_000.0, &info);
+        assert_fade(0.8, -0.4, &tap.copy_fade());
+        release.store(true, std::sync::atomic::Ordering::Release);
+        holder.join().expect("holder thread");
     }
 }

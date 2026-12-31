@@ -21,6 +21,44 @@ use crate::id::AssetId;
 use crate::load_set::{LoadKind, LoadSets};
 use crate::pak::{PakPayload, PakReader};
 
+/// Cooperative cancellation token for a queued or in-flight [`PakStreamer`] request (ADR-16585).
+///
+/// Clones share one flag: calling [`Self::cancel`] causes the streamer to skip the request before
+/// reading or drop the read before publishing it on the output channel.
+#[derive(Clone, Debug, Default)]
+pub struct StreamCancel(Arc<AtomicBool>);
+
+impl StreamCancel {
+    /// A token that has not been cancelled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks the request cancelled.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Self::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// One queued item on the worker channel.
+struct QueuedRequest {
+    request: StreamRequest,
+    cancel: Option<StreamCancel>,
+}
+
+impl QueuedRequest {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(StreamCancel::is_cancelled)
+    }
+}
+
 /// One asset to stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamRequest {
@@ -74,6 +112,7 @@ struct Counters {
     requested: AtomicU64,
     delivered: AtomicU64,
     failed: AtomicU64,
+    cancelled: AtomicU64,
     bytes: AtomicU64,
     stored_bytes: AtomicU64,
     busy_us: AtomicU64,
@@ -81,7 +120,7 @@ struct Counters {
 
 /// Streams assets out of mapped paks on a worker thread.
 pub struct PakStreamer {
-    requests: Sender<StreamRequest>,
+    requests: Sender<QueuedRequest>,
     out: Mutex<Receiver<StreamedAsset>>,
     counters: Arc<Counters>,
     stop: Arc<AtomicBool>,
@@ -137,11 +176,40 @@ impl PakStreamer {
     pub fn request(&self, requests: impl IntoIterator<Item = StreamRequest>) {
         for request in requests {
             self.counters.requested.fetch_add(1, Ordering::Relaxed);
-            if self.requests.send(request).is_err() {
+            let queued = QueuedRequest {
+                request,
+                cancel: None,
+            };
+            if self.requests.send(queued).is_err() {
                 // The worker is gone (stopped); count the request as failed so progress ends.
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Queues one request with a cooperative [`StreamCancel`] handle (ADR-16585).
+    ///
+    /// A request cancelled before it is read or before delivery is never published on the output
+    /// channel, does not mark the item failed in [`LoadSets`], and increments [`Self::cancelled`].
+    pub fn request_cancellable(&self, request: StreamRequest, cancel: StreamCancel) {
+        if cancel.is_cancelled() {
+            self.counters.cancelled.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.counters.requested.fetch_add(1, Ordering::Relaxed);
+        let queued = QueuedRequest {
+            request,
+            cancel: Some(cancel),
+        };
+        if self.requests.send(queued).is_err() {
+            self.counters.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Requests dropped because their [`StreamCancel`] token fired before delivery (ADR-16585).
+    #[must_use]
+    pub fn cancelled(&self) -> u64 {
+        self.counters.cancelled.load(Ordering::Relaxed)
     }
 
     /// A finished asset, if one is ready (never blocks: call from the frame).
@@ -240,12 +308,12 @@ fn fault_in(payload: &PakPayload) -> u8 {
 fn run(
     paks: &[Arc<PakReader>],
     sets: Option<&LoadSets>,
-    requests: &Receiver<StreamRequest>,
+    requests: &Receiver<QueuedRequest>,
     out: &SyncSender<StreamedAsset>,
     counters: &Counters,
     stop: &AtomicBool,
 ) {
-    let mut queue: VecDeque<StreamRequest> = VecDeque::new();
+    let mut queue: VecDeque<QueuedRequest> = VecDeque::new();
     let mut hinted = 0usize;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -261,17 +329,26 @@ fn run(
         while let Ok(r) = requests.try_recv() {
             queue.push_back(r);
         }
-        let Some(request) = queue.pop_front() else {
+        let Some(item) = queue.pop_front() else {
             continue;
         };
-        // Read-ahead: hint the next requests' pages while this one decompresses.
+        // Read-ahead: hint the next non-cancelled requests' pages while this one decompresses.
         hinted = hinted.saturating_sub(1);
         while hinted < PakStreamer::READAHEAD.min(queue.len()) {
-            if let Some(pak) = find(paks, queue[hinted].id) {
-                let _ = pak.prefetch(queue[hinted].id);
+            if !queue[hinted].is_cancelled()
+                && let Some(pak) = find(paks, queue[hinted].request.id)
+            {
+                let _ = pak.prefetch(queue[hinted].request.id);
             }
             hinted += 1;
         }
+        if item.is_cancelled() {
+            counters.cancelled.fetch_add(1, Ordering::Relaxed);
+            counters.requested.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+        let request = item.request;
+        let cancel = item.cancel;
         let _span = tracing::info_span!("pak_stream_read").entered();
         let start = Instant::now();
         let result = match find(paks, request.id) {
@@ -284,6 +361,11 @@ fn run(
         };
         let read_us = start.elapsed().as_micros() as u64;
         counters.busy_us.fetch_add(read_us, Ordering::Relaxed);
+        if cancel.as_ref().is_some_and(StreamCancel::is_cancelled) {
+            counters.cancelled.fetch_add(1, Ordering::Relaxed);
+            counters.requested.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
         match result {
             Ok((bytes, stored)) => {
                 counters.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -587,5 +669,205 @@ mod tests {
             waiter.join().expect("waiter").is_some(),
             "the waiter got the asset"
         );
+    }
+
+    fn hashed_v2_pak(entries: &[(AssetId, Vec<u8>)]) -> Vec<u8> {
+        let mut data = vec![0u8; 60];
+        let mut toc_entries = Vec::new();
+        for (id, payload) in entries {
+            let rem = data.len() % crate::pak::FPAK_BLOB_ALIGNMENT as usize;
+            if rem != 0 {
+                data.resize(data.len() + crate::pak::FPAK_BLOB_ALIGNMENT as usize - rem, 0);
+            }
+            toc_entries.push(crate::pak::PakEntry {
+                id: *id,
+                type_tag: regia_core::id::TypePathHash(0),
+                offset: data.len() as u64,
+                size: payload.len() as u64,
+                compressed_size: payload.len() as u64,
+                block_table_offset: 0,
+                hash: crate::pak::pak_entry_hash(payload),
+            });
+            data.extend_from_slice(payload);
+        }
+        let toc_offset = data.len() as u64;
+        let toc = crate::pak::PakToc {
+            entries: toc_entries,
+            manifest: Vec::new(),
+            dependencies: Vec::new(),
+        };
+        let toc_bytes = postcard::to_allocvec(&toc).expect("toc");
+        data.extend_from_slice(&toc_bytes);
+        let header = crate::pak::encode_pak_header(
+            crate::pak::FPAK_VERSION,
+            0,
+            toc_offset,
+            toc_bytes.len() as u64,
+            &[0; 32],
+        );
+        data[..60].copy_from_slice(&header);
+        data
+    }
+
+    /// ADR-16585 (KI-WD-049): cancelled `PakStreamer` requests never deliver stale or corrupt
+    /// bytes, leave `outstanding()` at 0, and two concurrent streamers over one shared FPAK2
+    /// reader both preserve first-read integrity (rejecting same-length corruption and verifying
+    /// intact payloads).
+    #[test]
+    fn kib_stream_upgrade_concurrency_cancel_and_two_loads_retain_first_read_integrity() {
+        let ok_id = AssetId::new_random();
+        let bad_id = AssetId::new_random();
+        let cancel_id = AssetId::new_random();
+        let ok_payload = vec![0x5au8; 8192];
+        let bad_payload = vec![0x3cu8; 8192];
+        let cancel_payload = vec![0x7eu8; 8192];
+
+        let mut bytes = hashed_v2_pak(&[
+            (ok_id, ok_payload.clone()),
+            (bad_id, bad_payload.clone()),
+            (cancel_id, cancel_payload.clone()),
+        ]);
+        // Flip one byte inside `bad_id` at the same length.
+        let bad_off = PakReader::from_bytes(bytes.clone(), "clean.fpak", bytes.len() as u64)
+            .expect("clean")
+            .entry(bad_id)
+            .expect("bad entry")
+            .offset as usize;
+        bytes[bad_off + 19] ^= 0x01;
+
+        let len = bytes.len() as u64;
+        let reader = Arc::new(PakReader::from_bytes(bytes, "v2.fpak", len).expect("v2 pak"));
+
+        // 1) Pre-cancelled and queued-cancelled requests do not deliver and leave entry integrity
+        //    intact for subsequent live loads.
+        let sets = LoadSets::default();
+        sets.define(
+            LoadSet::new("cancel-set")
+                .with(LoadKind::Texture, "cancel_me", 0, 1)
+                .with(LoadKind::Texture, "ok_tex", 0, 1)
+                .with(LoadKind::Mesh, "bad_mesh", 0, 1),
+        );
+        let streamer =
+            PakStreamer::with_buffer(vec![Arc::clone(&reader)], Some(sets.clone()), 1).expect("streamer");
+        let pre_cancel = StreamCancel::new();
+        pre_cancel.cancel();
+        streamer.request_cancellable(
+            StreamRequest {
+                id: cancel_id,
+                kind: LoadKind::Texture,
+                key: "cancel_me".into(),
+            },
+            pre_cancel,
+        );
+        assert_eq!(streamer.cancelled(), 1);
+        assert_eq!(streamer.progress().outstanding(), 0);
+        assert!(
+            !reader.entry_verified(cancel_id),
+            "pre-cancelled entry was never hashed or marked verified"
+        );
+
+        // Queue a live request to saturate the 1-slot output buffer and back-pressure the worker,
+        // then queue a live cancellable request behind it and cancel it while queued so the worker
+        // exercises the in-loop cancellation branch.
+        streamer.request([
+            StreamRequest {
+                id: ok_id,
+                kind: LoadKind::Texture,
+                key: "fill_slot".into(),
+            },
+            StreamRequest {
+                id: ok_id,
+                kind: LoadKind::Texture,
+                key: "backpressure".into(),
+            },
+        ]);
+        let queued_cancel = StreamCancel::new();
+        streamer.request_cancellable(
+            StreamRequest {
+                id: bad_id,
+                kind: LoadKind::Mesh,
+                key: "bad_mesh".into(),
+            },
+            queued_cancel.clone(),
+        );
+        queued_cancel.cancel();
+        streamer.request([StreamRequest {
+            id: ok_id,
+            kind: LoadKind::Texture,
+            key: "ok_tex".into(),
+        }]);
+        let mut keys = Vec::new();
+        for _ in 0..3 {
+            let delivered = streamer
+                .next_timeout(Duration::from_secs(10))
+                .expect("intact asset delivered");
+            assert_eq!(&*delivered.bytes, ok_payload.as_slice());
+            keys.push(delivered.request.key);
+        }
+        assert_eq!(keys, ["fill_slot", "backpressure", "ok_tex"]);
+        assert_eq!(streamer.cancelled(), 2);
+        assert!(
+            !reader.entry_verified(bad_id),
+            "cancelled corrupt entry must never become verified"
+        );
+        drop(streamer);
+
+        // 2) Two concurrent streamers reading the shared reader both fail `bad_id` with
+        //    `pak_entry_corrupt` and deliver exact intact bytes for `cancel_id` and `ok_id`.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for worker in 0..2 {
+            let reader = Arc::clone(&reader);
+            let gate = Arc::clone(&barrier);
+            let expected_cancel = cancel_payload.clone();
+            let expected_ok = ok_payload.clone();
+            handles.push(std::thread::spawn(move || {
+                let sets = LoadSets::default();
+                sets.define(
+                    LoadSet::new("s")
+                        .with(LoadKind::Mesh, "bad", 0, 1)
+                        .with(LoadKind::Texture, "cancel_reloaded", 0, 1)
+                        .with(LoadKind::Texture, "ok", 0, 1),
+                );
+                let s = PakStreamer::new(vec![reader], Some(sets.clone())).expect("streamer");
+                gate.wait();
+                s.request([
+                    StreamRequest {
+                        id: bad_id,
+                        kind: LoadKind::Mesh,
+                        key: "bad".into(),
+                    },
+                    StreamRequest {
+                        id: cancel_id,
+                        kind: LoadKind::Texture,
+                        key: "cancel_reloaded".into(),
+                    },
+                    StreamRequest {
+                        id: ok_id,
+                        kind: LoadKind::Texture,
+                        key: "ok".into(),
+                    },
+                ]);
+                let first = s.next_timeout(Duration::from_secs(10)).expect("reloaded asset");
+                assert_eq!(first.request.key, "cancel_reloaded", "worker {worker}");
+                assert_eq!(&*first.bytes, expected_cancel.as_slice());
+                let second = s.next_timeout(Duration::from_secs(10)).expect("ok asset");
+                assert_eq!(second.request.key, "ok", "worker {worker}");
+                assert_eq!(&*second.bytes, expected_ok.as_slice());
+                let lp = sets.load_progress("s").expect("progress");
+                assert_eq!(lp.failed.len(), 1, "worker {worker} must record corrupt failure");
+                assert!(
+                    lp.failed[0].contains(crate::pak::PAK_ENTRY_CORRUPT),
+                    "worker {worker}: {:?}",
+                    lp.failed[0]
+                );
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("streamer worker");
+        }
+        assert!(reader.entry_verified(ok_id));
+        assert!(reader.entry_verified(cancel_id));
+        assert!(!reader.entry_verified(bad_id));
     }
 }

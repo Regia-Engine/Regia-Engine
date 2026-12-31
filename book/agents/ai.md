@@ -153,9 +153,9 @@ tree's recursion frames, so the heights of every behavior tree in a BT â†’ ST â†
 A `state_tree` node runs a `.statetree.ron` until that tree succeeds or fails, and returns success or
 failure for those two results. A state-tree task whose path is `bt:<file>.bt.ron` runs that behavior tree
 the same way. Nesting stops at four bridges, and a path may not appear twice (`bridge_cycle`,
-`bridge_depth`). A missing asset is a compile error. The path shape is checked by `ai.bt_validate`
-(`empty_state_tree`, `bad_state_tree`, `state_tree_has_children`). On a state tree the same failure is
-`bad_behavior_tree`. See the [state tree](state-tree.md) page.
+`bridge_depth`), nor may one tree open more than 1,024 bridges in all (`bridge_limit`). A missing asset
+is a compile error. The path shape is checked by `ai.bt_validate` (`empty_state_tree`, `bad_state_tree`,
+`state_tree_has_children`). On a state tree the same failure is `bad_behavior_tree`. See the [state tree](state-tree.md) page.
 
 ## Seeing AI in play
 

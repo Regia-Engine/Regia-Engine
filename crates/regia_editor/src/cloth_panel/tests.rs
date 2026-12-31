@@ -1181,3 +1181,34 @@ fn a_blend_slider_drag_is_one_undo_entry() {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[test]
+fn a_save_never_overwrites_a_locked_or_externally_changed_file() {
+    let (mut world, file, original, _) = fixture(None);
+    let root = crate::mesh_source::project_root(&world).expect("root");
+    open_file(&mut world, REL).expect("open");
+    let edit = |world: &mut World, damping: f32| {
+        assert!(edit_file(world, &ClothChange::Param("damping".into(), damping)).expect("edit"));
+    };
+    edit(&mut world, 1.25);
+    let locks = [(REL.to_string(), "someone".to_string())];
+    crate::atomic_write::set_locked_by_others(&root, locks.into());
+    let result = save_file(&mut world);
+    crate::atomic_write::set_locked_by_others(&root, Default::default());
+    let e = result.expect_err("locked");
+    assert_eq!(e.code, "cloth_panel_io_failed");
+    assert!(e.message.contains("locked_by_other"), "{}", e.message);
+    assert_eq!(std::fs::read_to_string(&file).expect("disk"), original);
+
+    save_file(&mut world).expect("unlocked");
+    edit(&mut world, 1.5);
+    save_file(&mut world).expect("over the panel's own file");
+    edit(&mut world, 1.75);
+    std::fs::write(&file, "external").expect("external edit");
+    let e = save_file(&mut world).expect_err("changed on disk");
+    assert_eq!(e.code, "cloth_panel_io_failed");
+    assert!(e.message.contains("changed on disk"), "{}", e.message);
+    assert_eq!(std::fs::read_to_string(&file).expect("disk"), "external");
+    assert!(doc(&world).dirty(), "the edit is still unsaved");
+    let _ = std::fs::remove_dir_all(&root);
+}

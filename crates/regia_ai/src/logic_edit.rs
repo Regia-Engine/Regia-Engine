@@ -390,50 +390,11 @@ impl LogicGraphDoc {
     /// validator reports them as `dangling_wire`).
     #[must_use]
     pub fn to_def(&self) -> LogicGraphDef {
-        let mut rules = Vec::with_capacity(self.rules.len());
-        for chain in self.chains() {
-            let Some(LogicNodeKind::Event {
-                rule,
-                event,
-                priority,
-                cooldown_ticks,
-            }) = self.nodes.get(&chain.event).map(|n| &n.kind)
-            else {
-                continue;
-            };
-            let mut terms: Vec<Condition> = chain
-                .conditions
-                .iter()
-                .filter_map(|id| match &self.nodes.get(id)?.kind {
-                    LogicNodeKind::Condition { condition } => Some(condition.clone()),
-                    _ => None,
-                })
-                .collect();
-            let condition = match terms.len() {
-                0 => Condition::Always,
-                1 => terms.pop().unwrap_or_default(),
-                _ => Condition::All(terms),
-            };
-            let actions = chain
-                .actions
-                .iter()
-                .filter_map(|id| match &self.nodes.get(id)?.kind {
-                    LogicNodeKind::Action { task, set } => Some(ActionDef {
-                        task: task.clone(),
-                        set: set.clone(),
-                    }),
-                    _ => None,
-                })
-                .collect();
-            rules.push(RuleDef {
-                name: rule.clone(),
-                event: event.clone(),
-                priority: *priority,
-                cooldown_ticks: *cooldown_ticks,
-                condition,
-                actions,
-            });
-        }
+        let rules = self
+            .chains()
+            .iter()
+            .filter_map(|chain| self.chain_def(chain))
+            .collect();
         LogicGraphDef {
             format_version: LOGIC_FORMAT_VERSION,
             description: self.description.clone(),
@@ -446,6 +407,56 @@ impl LogicGraphDoc {
             comment_frames: self.comment_frames.clone(),
             reroutes: self.reroutes.clone(),
         }
+    }
+
+    /// The rule an event node heads, lowered as [`LogicGraphDoc::to_def`] lowers it.
+    #[must_use]
+    pub fn rule_def(&self, event: NodeId) -> Option<RuleDef> {
+        self.chain_def(&self.chain(event))
+    }
+
+    fn chain_def(&self, chain: &RuleChain) -> Option<RuleDef> {
+        let LogicNodeKind::Event {
+            rule,
+            event,
+            priority,
+            cooldown_ticks,
+        } = &self.nodes.get(&chain.event)?.kind
+        else {
+            return None;
+        };
+        let mut terms: Vec<Condition> = chain
+            .conditions
+            .iter()
+            .filter_map(|id| match &self.nodes.get(id)?.kind {
+                LogicNodeKind::Condition { condition } => Some(condition.clone()),
+                _ => None,
+            })
+            .collect();
+        let condition = match terms.len() {
+            0 => Condition::Always,
+            1 => terms.pop().unwrap_or_default(),
+            _ => Condition::All(terms),
+        };
+        let actions = chain
+            .actions
+            .iter()
+            .filter_map(|id| match &self.nodes.get(id)?.kind {
+                LogicNodeKind::Action { task, set } => Some(ActionDef {
+                    task: task.clone(),
+                    set: set.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        Some(RuleDef {
+            name: rule.clone(),
+            event: event.clone(),
+            priority: *priority,
+            cooldown_ticks: *cooldown_ticks,
+            condition,
+            actions,
+        })
     }
 
     /// The canonical `.logic.ron` text of the document (the definition's pretty RON).
@@ -722,13 +733,27 @@ pub enum LogicOp {
         /// The new position.
         index: usize,
     },
+    /// Sets one literal parameter of the `action`-th action of the rule named `rule`. For a task
+    /// with a [`TaskDoc`](crate::TaskDoc) the key must be documented and the value must fit its
+    /// [`ParamKind`](crate::ParamKind) (`unknown_param`, `param_type`); entity parameters take a
+    /// [`Binding::BbRef`] through [`LogicOp::SetBinding`] instead.
+    SetActionParam {
+        /// The rule's name.
+        rule: String,
+        /// The action's position in the rule's chain, from 0.
+        action: usize,
+        /// The parameter name.
+        key: String,
+        /// The literal value.
+        value: Literal,
+    },
 }
 
 /// An operation that does not fit the document: a stable code and a sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicOpError {
-    /// `unknown_node`, `duplicate_id`, `wrong_kind`, `pin_type`, `pin_busy`, `cycle`, `no_wire` or
-    /// `bad_value`.
+    /// `unknown_node`, `duplicate_id`, `wrong_kind`, `pin_type`, `pin_busy`, `cycle`, `no_wire`,
+    /// `bad_value`, `unknown_rule`, `unknown_action`, `unknown_param` or `param_type`.
     pub code: &'static str,
     /// A sentence for people.
     pub message: String,
@@ -1032,6 +1057,70 @@ pub fn apply_op(doc: &mut LogicGraphDoc, op: &LogicOp) -> Result<Option<NodeId>,
             doc.rules.insert(index, id);
             Ok(None)
         }
+        LogicOp::SetActionParam {
+            rule,
+            action,
+            key,
+            value,
+        } => {
+            let node = action_node(doc, rule, *action)?;
+            let n = node_mut(doc, node)?;
+            let LogicNodeKind::Action { task, set } = &mut n.kind else {
+                return Err(wrong_kind(node, "action", &n.kind));
+            };
+            check_action_param(task, None, key, value)?;
+            set.insert(key.clone(), Binding::Literal(value.clone()));
+            Ok(None)
+        }
+    }
+}
+
+/// The `action`-th action node of the rule named `rule`.
+///
+/// # Errors
+///
+/// `unknown_rule` or `unknown_action`.
+pub fn action_node(doc: &LogicGraphDoc, rule: &str, action: usize) -> Result<NodeId, LogicOpError> {
+    let Some(event) = doc.find_rule(rule) else {
+        return Err(LogicOpError::new(
+            "unknown_rule",
+            format!("no rule named {rule:?}"),
+        ));
+    };
+    let chain = doc.chain(event);
+    chain.actions.get(action).copied().ok_or_else(|| {
+        LogicOpError::new(
+            "unknown_action",
+            format!(
+                "rule {rule:?} has {} action(s); there is no action {action}",
+                chain.actions.len()
+            ),
+        )
+    })
+}
+
+/// Checks a literal parameter against the task's doc: `doc`, else the engine's own doc for
+/// `task`. A task without a doc takes any key and value.
+///
+/// # Errors
+///
+/// `bad_value` (empty key), `unknown_param` or `param_type`.
+pub fn check_action_param(
+    task: &str,
+    doc: Option<&crate::TaskDoc>,
+    key: &str,
+    value: &Literal,
+) -> Result<(), LogicOpError> {
+    if key.is_empty() {
+        return Err(LogicOpError::new(
+            "bad_value",
+            "a parameter name must not be empty",
+        ));
+    }
+    match doc.or_else(|| crate::logic::engine_task_doc(task)) {
+        Some(doc) => crate::logic::check_param(task, doc, key, value)
+            .map_err(|(code, message)| LogicOpError::new(code, message)),
+        None => Ok(()),
     }
 }
 

@@ -61,6 +61,71 @@ fn the_fixture_pair_auto_maps_every_chain_by_chain_and_the_tail_by_name() {
 }
 
 #[test]
+fn auto_map_uses_the_bone_naming_of_each_rig() {
+    let mut world = World::new();
+    world.insert_resource(fixture_panel());
+    let state = call(&mut world, "editor.retarget_auto_map", json!({})).expect("auto");
+    let source = &state["source"]["naming"];
+    assert_eq!(source["setting"], "auto");
+    assert_eq!(source["convention"], "namespaced_camel");
+    assert_eq!(source["score"], json!(1.0));
+    assert_eq!(source["unmapped"], json!([]));
+    let target = &state["target"]["naming"];
+    assert_eq!(target["convention"], "snake_side_suffix");
+    assert!(
+        target["twist"].as_array().is_some_and(|t| !t.is_empty()),
+        "{target}"
+    );
+    let named = call(
+        &mut world,
+        "editor.retarget_auto_map",
+        json!({ "source_naming": "namespaced_camel", "target_naming": "snake_side_suffix" }),
+    )
+    .expect("named");
+    assert_eq!(named["target"]["naming"]["setting"], "snake_side_suffix");
+    assert_eq!(
+        named["chains"], state["chains"],
+        "the same map as detection finds"
+    );
+    // A refused id changes neither side.
+    let error = call(
+        &mut world,
+        "editor.retarget_auto_map",
+        json!({ "source_naming": "auto", "target_naming": "nope" }),
+    )
+    .expect_err("unknown id");
+    assert_eq!(reason(&error).as_deref(), Some("bone_naming_unknown"));
+    let panel = world.resource::<RetargetPanel>();
+    let source = panel.source.as_ref().expect("source");
+    assert_eq!(source.naming().id(), "namespaced_camel");
+}
+
+#[test]
+fn a_rig_takes_the_bone_naming_of_its_meta() {
+    let dir = regia_test_utils::unique_temp_dir("retarget-naming-meta");
+    let path = dir.join("rig.glb");
+    let choice = |settings: Option<&str>| {
+        let mut meta = regia_asset::MetaSidecar::new("gltf", regia_asset::AssetId::new_random());
+        meta.settings = settings.map(str::to_owned);
+        std::fs::write(
+            regia_asset::meta_path_for(&path),
+            meta.to_ron_string().expect("meta text"),
+        )
+        .expect("write meta");
+        meta_naming(&path)
+    };
+    assert_eq!(meta_naming(&path), Ok(NamingChoice::Auto), "no sidecar");
+    assert_eq!(choice(None), Ok(NamingChoice::Auto));
+    assert_eq!(
+        choice(Some("(bone_naming: \"spaced_side_letter\")")).map(|c| c.id()),
+        Ok("spaced_side_letter")
+    );
+    let error = choice(Some("(bone_naming: \"nope\")")).expect_err("unknown id");
+    assert!(error.contains("bone_naming_unknown"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rows_group_by_chain_and_edits_are_checked() {
     let mut panel = fixture_panel();
     assert!(panel.rows().is_empty(), "open starts with an empty map");
@@ -99,7 +164,7 @@ fn the_saved_map_is_a_current_setup_that_builds_the_panels_retargeter() {
     panel.save(&path).expect("save");
     let text = std::fs::read_to_string(&path).expect("read back");
     assert!(
-        text.contains("format_version: 2") && text.contains("Explicit"),
+        text.contains("format_version: 3") && text.contains("Explicit"),
         "{text}"
     );
     let setup = RetargetSetup::from_ron_str(&text).expect("the existing loader reads it");
@@ -549,6 +614,9 @@ fn the_panel_is_operable_from_the_keyboard() {
         "{labels:?}"
     );
     assert!(labels.iter().any(|l| l == "Source joint for hips"), "{labels:?}");
+    for spoken in ["Source bone naming", "Target bone naming"] {
+        assert!(labels.iter().any(|l| l == spoken), "{spoken}: {labels:?}");
+    }
 }
 
 #[test]
@@ -662,4 +730,152 @@ fn retarget_goal_set_edits_goals_through_the_agent() {
     )
     .expect_err("not open");
     assert_eq!(reason(&err).as_deref(), Some("retarget_not_open"));
+}
+
+#[test]
+fn the_solver_settings_are_saved_previewed_and_compared_through_the_agent() {
+    let mut world = World::new();
+    call(
+        &mut world,
+        "editor.retarget_open",
+        json!({ "source": "fixture:source", "target": "fixture:target" }),
+    )
+    .expect("open");
+    let mapped = call(&mut world, "editor.retarget_auto_map", json!({})).expect("auto");
+    assert_eq!(
+        (&mapped["solver"], &mapped["foot_plant"]),
+        (&json!("Transfer"), &json!(false))
+    );
+    for (params, code) in [
+        (
+            json!({ "solver": "Magic", "foot_plant": true }),
+            "retarget_bad_solver",
+        ),
+        (
+            json!({ "solver": "WholeBody", "foot_plant": 1 }),
+            "retarget_bad_foot_plant",
+        ),
+    ] {
+        let err = call(&mut world, "editor.retarget_map_set", params).expect_err(code);
+        assert_eq!(reason(&err).as_deref(), Some(code));
+        let setup = &world.resource::<RetargetPanel>().setup;
+        assert_eq!(
+            (setup.solver, setup.foot_plant),
+            (regia_animation::RetargetSolver::Transfer, false),
+            "a refused edit changes nothing"
+        );
+    }
+    let set = call(
+        &mut world,
+        "editor.retarget_map_set",
+        json!({ "solver": "WholeBody", "foot_plant": true }),
+    )
+    .expect("set");
+    assert_eq!(set["changed"], json!(["solver", "foot_plant"]));
+    let preview = call(
+        &mut world,
+        "editor.retarget_preview",
+        json!({ "clip": "Stride", "time": 0.3, "compare": true }),
+    )
+    .expect("preview");
+    for solver in ["transfer", "whole_body"] {
+        let quality = &preview["comparison"][solver];
+        assert!(quality["foot_slide"].is_number(), "{preview}");
+        assert!(quality["joint_limit_hits"].is_u64(), "{preview}");
+        assert!(quality["hand_reach_error_max"].is_number(), "{preview}");
+    }
+    let mut panel = world.resource_mut::<RetargetPanel>();
+    assert!(
+        panel.comparison().is_some(),
+        "the comparison is kept for the panel"
+    );
+    assert!(panel.set_foot_plant(false));
+    assert!(panel.comparison().is_none(), "an edit retires it");
+}
+
+#[test]
+fn the_solver_settings_are_operable_from_the_keyboard() {
+    use crate::canvas_keys::test_input::{frame, key, tab_to};
+    let mut world = World::new();
+    let mut panel = fixture_panel();
+    panel.auto_map().expect("auto-map");
+    panel.clip = Some("Stride".into());
+    world.insert_resource(panel);
+    let ctx = egui::Context::default();
+    let size = [1200.0, 900.0];
+    let mut draw = |ui: &mut egui::Ui| {
+        egui::CentralPanel::default().show(ui, |ui| retarget_panel(ui, &mut world));
+    };
+    frame(&ctx, size, vec![], &mut draw);
+    for control in ["Hold planted feet", "Compare solvers"] {
+        tab_to(&ctx, size, control, false, 200, &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        frame(&ctx, size, vec![], &mut draw);
+    }
+    drop(draw);
+    let panel = world.resource::<RetargetPanel>();
+    assert!(panel.setup.foot_plant, "Space on the checkbox turns planting on");
+    assert!(panel.comparison().is_some(), "Space on the button compares");
+}
+
+#[test]
+fn a_refused_open_keeps_the_session_that_was_open() {
+    let dir = regia_test_utils::unique_temp_dir("retarget-refused-open");
+    let mut world = World::new();
+    world.insert_resource(regia_agent::AgentSettings {
+        project_dir: Some(dir.clone()),
+    });
+    let mut panel = fixture_panel();
+    panel.auto_map().expect("auto-map");
+    let rows = panel.rows().len();
+    world.insert_resource(panel);
+    std::fs::write(dir.join("broken.retarget.ron"), "(not a setup").expect("setup file");
+    let open = json!({
+        "source": "demo", "target": "demo", "setup": "broken.retarget.ron",
+    });
+    call(&mut world, "editor.retarget_open", open).expect_err("the setup does not parse");
+    let panel = world.resource::<RetargetPanel>();
+    assert_eq!(panel.rows().len(), rows);
+    assert!(panel.dirty);
+    assert_eq!(
+        panel.source.as_ref().map(|r| r.name.clone()),
+        fixture_panel().source.map(|r| r.name)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refused_map_set_changes_nothing() {
+    for params in [
+        json!({ "solver": "WholeBody", "role": "hips", "source": "mixamorig:Hips", "target": "no_such_joint" }),
+        json!({ "role": "hips", "source": "mixamorig:Hips", "target": "no_such_joint" }),
+        json!({ "solver": "WholeBody", "chain": "tail", "align": "t_pose" }),
+    ] {
+        let mut world = World::new();
+        world.insert_resource(fixture_panel());
+        let before = world.resource::<RetargetPanel>().setup.clone();
+        call(&mut world, "editor.retarget_map_set", params.clone()).expect_err("refused");
+        let panel = world.resource::<RetargetPanel>();
+        assert_eq!(format!("{:?}", panel.setup), format!("{before:?}"), "{params}");
+        assert!(!panel.dirty, "{params}");
+    }
+}
+
+#[test]
+fn retarget_goal_set_answers_before_any_bone_is_mapped() {
+    let mut world = World::new();
+    world.insert_resource(fixture_panel());
+    let out = call(
+        &mut world,
+        "editor.retarget_goal_set",
+        json!({ "preset": "feet" }),
+    )
+    .expect("the goals are set");
+    assert_eq!(out["ik_goals"].as_array().map(Vec::len), Some(2), "{out}");
+    assert_eq!(out["checks"], json!([]), "{out}");
 }

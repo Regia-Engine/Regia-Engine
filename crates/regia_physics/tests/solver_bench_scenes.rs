@@ -6,6 +6,8 @@
 
 #[path = "../benches/solver_baseline/metrics.rs"]
 mod metrics;
+#[path = "../benches/solver_baseline/rapier_column.rs"]
+mod rapier_column;
 #[path = "../benches/solver_baseline/scenes.rs"]
 mod scenes;
 
@@ -331,16 +333,24 @@ fn host_load_always_has_a_cpu_count() {
         "{json}"
     );
     // Every host the bench runs on names its CPU and how busy it was: /proc on Linux, sysctl
-    // on macOS, PowerShell on Windows.
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+    // on FreeBSD and macOS, PowerShell on Windows.
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos"
+    )) {
         assert!(host.load1.is_some(), "{host:?}");
     }
     // Arm Linux `/proc/cpuinfo` has no `model name` line, so only x86 Linux is checked.
-    if cfg!(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        target_os = "macos",
-        target_os = "windows"
-    )) {
+    let names_its_cpu = cfg!(target_arch = "x86_64") || !cfg!(target_os = "linux");
+    if names_its_cpu
+        && cfg!(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "macos",
+            windows
+        ))
+    {
         assert_ne!(host.cpu, "unknown", "{host:?}");
     }
 }
@@ -429,7 +439,7 @@ fn command_output_reads_a_full_pipe_and_is_not_held_by_an_open_stream() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 #[ignore = "subprocess fixture for the host-probe cleanup test"]
 fn host_probe_descendant_fixture() {
@@ -444,7 +454,7 @@ fn host_probe_descendant_fixture() {
         .expect("publish natural completion");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn command_output_stops_descendants_on_timeout_and_failed_exit() {
     use regia_test_utils::TempDir;
@@ -487,23 +497,17 @@ fn command_output_stops_descendants_on_timeout_and_failed_exit() {
         );
         let pid = std::fs::read_to_string(&pid_file).expect("the child published its descendant pid");
         let pid: u32 = pid.parse().expect("a process id");
-        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => Some(stat),
-            // Linux procfs returns ENOENT on open or ESRCH (3) if the task exits during read.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) => {
-                None
-            }
-            Err(error) => {
-                let _cleanup = Descendant(pid);
-                panic!("cannot inspect descendant {pid}: {error}");
-            }
-        };
+        // Held while the process is inspected, so a failed inspection still ends it. A process
+        // that is gone must not be signalled: its id may belong to another one by now.
+        let cleanup = Descendant(pid);
         // A zombie has exited and no longer holds stdout; init owns its final reap.
-        let live = stat.is_some_and(|s| {
-            !s.rsplit_once(") ")
-                .is_some_and(|(_, tail)| matches!(tail.as_bytes().first().copied(), Some(b'Z' | b'X')))
-        });
-        let _cleanup = live.then(|| Descendant(pid));
+        let live = regia_test_utils::process::process_running(pid);
+        let _cleanup = if live {
+            Some(cleanup)
+        } else {
+            std::mem::forget(cleanup);
+            None
+        };
         assert!(directory.join("ready").is_file(), "the descendant actually ran");
         assert!(result.is_none(), "{ending}: {result:?}");
         assert!(
@@ -782,4 +786,51 @@ fn projectiles_fly_and_ccd_lets_no_more_through() {
         metric(&on, "tunneled") <= metric(&off, "tunneled"),
         "{on:?} {off:?}"
     );
+}
+
+#[test]
+fn rapier_column_maps_box_scenes_and_keeps_a_tiny_grid_finite() {
+    assert_eq!(
+        rapier_column::Engine::from_name("phys_v2"),
+        Some(rapier_column::Engine::PhysV2)
+    );
+    assert_eq!(
+        rapier_column::Engine::from_name("rapier"),
+        Some(rapier_column::Engine::Rapier)
+    );
+    assert_eq!(rapier_column::Engine::from_name("other"), None);
+    assert_eq!(rapier_column::Engine::PhysV2.label(), "phys_v2 (Regia solver)");
+    assert_eq!(
+        rapier_column::Engine::Rapier.label(),
+        "rapier3d pipeline (bench column)"
+    );
+    assert_eq!(rapier_column::grid_for("boxes_2k"), Some(("boxes_1k", 1_000)));
+    assert_eq!(rapier_column::grid_for("boxes_20k"), Some(("boxes_10k", 10_000)));
+    assert_eq!(rapier_column::grid_for("pyramid_20"), None);
+    assert!(rapier_column::skip_reason("boxes_2k").is_none());
+    assert_eq!(
+        rapier_column::skip_reason("vehicle_lot_40"),
+        Some("the rapier column times box grids (1k, 10k) only (facade-only scene)")
+    );
+    assert_eq!(
+        rapier_column::skip_reason("pyramid_20"),
+        Some("the rapier column times box grids (1k, 10k) only")
+    );
+    let one = rapier_column::percentile(&[3.0, 1.0, 2.0], 0.5);
+    assert!((one - 2.0).abs() < 1e-9, "{one}");
+    // Four dynamic cubes plus the ground plate, three pipeline steps. No elapsed bound.
+    let report = rapier_column::step_box_grid(4, 3);
+    assert_eq!(report.bodies, 5);
+    assert_eq!(report.steps, 3);
+    assert_eq!(report.step_ms.len(), 3);
+    assert!(report.finite, "{report:?}");
+    assert!(report.step_ms.iter().all(|ms| ms.is_finite()));
+    let json = rapier_column::grid_json("boxes_1k", &report, 1.5, 2.5);
+    assert!(json.contains("\"scene\": \"boxes_1k\""), "{json}");
+    assert!(json.contains("\"bodies\": 5"), "{json}");
+    assert!(json.contains("\"finite\": true"), "{json}");
+    assert!(json.contains("\"p50\": 1.500000"), "{json}");
+    let missing = rapier_column::grid_json("boxes_1k", &report, f64::NAN, f64::NAN);
+    assert!(missing.contains("\"p50\": null"), "{missing}");
+    assert!(missing.contains("\"p99\": null"), "{missing}");
 }

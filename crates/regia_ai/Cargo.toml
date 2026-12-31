@@ -20,6 +20,9 @@ spatial-query-probe = []
 # Connectionless server bots: the behaviour-tree adapter for `regia_framework::net_bots`.
 net = ["regia_framework/net", "dep:regia_net"]
 
+# Compiled metadata for Pipeline tooling; generated runtime modules do not need this.
+logic-eject = []
+
 [dependencies]
 regia_core = { workspace = true }
 regia_ecs = { workspace = true }
@@ -40,6 +43,9 @@ serde = { workspace = true }
 ron = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+# Live dials for perception and its budget (ADR-16506). `ecs` copies `Perception` and
+# `PerceptionSettings`. The cadence pack stays in `regia_detsim` and has no ECS plugin.
+regia_tune = { workspace = true, features = ["ecs"] }
 
 [dev-dependencies]
 regia_test_utils = { workspace = true }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The console line (ADR-7754): one input line under the Output Log (its drawer and its tab) that
 //! runs an editor command by id (`edit.undo`), an agent method with JSON parameters
-//! (`editor.focus {"entity": 12}`) or a project console variable (`name` reads it, `name value`
+//! (`editor.focus {"entities": [12]}`) or a project console variable (`name` reads it, `name value`
 //! sets it), with history (Up/Down, kept per project in [`HISTORY_FILE`]) and Tab completion over
 //! command ids, method names and variable names, with each method's parameters from the schema.
 //!
@@ -894,7 +894,7 @@ pub fn console_line(ui: &mut egui::Ui, world: &mut World, salt: &str) {
     let mut response = None;
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-console-console", "Console"));
-        let edit = egui::TextEdit::singleline(&mut state.input)
+        let edit = crate::controls::floor_singleline(ui, &mut state.input)
             .id(id)
             .lock_focus(true)
             .hint_text(tr!(
@@ -1007,7 +1007,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.console_run",
                 tool: "editor_console_run",
-                description: "Runs one console line as typed under the Output Log: an editor command id (edit.undo), an agent method with JSON params (editor.focus {\"entity\": 12}) or a project console variable (name, or name value). Commands and methods go through the same dispatcher as an agent call (permissions apply); the line joins the project's console history and its result is printed to the log.",
+                description: "Runs one console line as typed under the Output Log: an editor command id (edit.undo), an agent method with JSON params (editor.focus {\"entities\": [12]}) or a project console variable (name, or name value). Commands and methods go through the same dispatcher as an agent call (permissions apply); the line joins the project's console history and its result is printed to the log.",
                 params: &[ParamSchema {
                     name: "line",
                     kind: "string",

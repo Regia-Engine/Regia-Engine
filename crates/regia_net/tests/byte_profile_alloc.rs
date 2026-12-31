@@ -24,8 +24,22 @@ struct Counting;
 
 thread_local! {
     /// Count this thread's allocations.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     /// This thread's allocations while counting.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
 }
 

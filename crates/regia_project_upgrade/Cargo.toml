@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+regia_gen = { workspace = true }
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
@@ -46,6 +47,7 @@ regia_ui = { workspace = true }
 regia_vfx = { workspace = true }
 regia_viewer = { workspace = true }
 regia_viewer_pack = { workspace = true, features = ["cook"] }
+regia_voxel_core = { workspace = true }
 regia_world = { workspace = true }
 regia_world_geom = { workspace = true, features = ["stage_b"] }
 regia_xr = { workspace = true }
@@ -56,6 +58,8 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 walkdir = { workspace = true }
+# `.tune.ron` v1 has no older version (ADR-16389).
+regia_tune = { workspace = true }
 
 [dev-dependencies]
 regia_test_utils = { workspace = true }

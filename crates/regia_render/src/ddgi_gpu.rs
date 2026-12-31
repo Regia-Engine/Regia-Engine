@@ -223,6 +223,9 @@ pub(crate) struct DdgiGpu {
     young_quiet: u32,
     /// `DdgiRuntime::young_passes_off` (tests).
     young_passes_off: bool,
+    /// Young probes traced this frame when the authored budget is off (ADR-16455). 0 uses
+    /// [`DdgiSettings::young_budget`].
+    young_budget_override: u32,
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -274,7 +277,7 @@ fn debug_read_usage() -> wgpu::BufferUsages {
     }
 }
 
-fn buffer(d: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+fn buffer(d: &crate::TrackedDevice, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     d.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(16),
@@ -556,7 +559,7 @@ fn shared_pipelines(d: &wgpu::Device, shared: &DevicePipelines) -> Arc<Pipelines
 /// `DdgiSettings::queue_words` words). Both are zero-filled, and neither holds anything a later frame reads
 /// except the queue's last two words with the ray scratch, which `DdgiGpu::record` copies in and zeroes before
 /// `classify`.
-fn ray_buffers(d: &wgpu::Device, settings: &DdgiSettings) -> (wgpu::Buffer, wgpu::Buffer) {
+fn ray_buffers(d: &crate::TrackedDevice, settings: &DdgiSettings) -> (wgpu::Buffer, wgpu::Buffer) {
     let rays = buffer(
         d,
         "ddgi rays",
@@ -574,7 +577,7 @@ fn ray_buffers(d: &wgpu::Device, settings: &DdgiSettings) -> (wgpu::Buffer, wgpu
 
 /// The probe update's core bind group over `[uniform, data, rays, queue, emitters]`.
 fn core_bind_group(
-    d: &wgpu::Device,
+    d: &crate::TrackedDevice,
     layout: &wgpu::BindGroupLayout,
     buffers: [&wgpu::Buffer; 5],
 ) -> wgpu::BindGroup {
@@ -593,10 +596,11 @@ impl DdgiGpu {
     /// Makes the ray and queue buffers fit `settings` when its [`DdgiSettings::ray_rows`] changed (a new
     /// young-probe budget or update divisor, a tier with another of either; ADR-10133). The probe data is kept:
     /// the rays are a frame's scratch, so the field goes on where it was. The queue's size follows the rows with
-    /// the scratch and the probes without it (ADR-10745), so it is compared as well.
-    pub(crate) fn fit_rays(&mut self, d: &wgpu::Device, settings: &DdgiSettings) {
+    /// the scratch and the probes without it (ADR-10745), so it is compared as well. Returns `true` when the
+    /// scratch buffers were reallocated and `false` when the resident buffers were reused.
+    pub(crate) fn fit_rays(&mut self, d: &crate::TrackedDevice, settings: &DdgiSettings) -> bool {
         if settings.ray_rows() == self.ray_rows && (settings.queue_words() * 4).max(16) == self.queue.size() {
-            return;
+            return false;
         }
         let (rays, queue) = ray_buffers(d, settings);
         self.core_bg = core_bind_group(
@@ -607,10 +611,22 @@ impl DdgiGpu {
         self.rays = rays;
         self.queue = queue;
         self.ray_rows = settings.ray_rows();
+        true
+    }
+
+    /// Resident GPU bytes of the ray and update-queue scratch buffers.
+    pub(crate) fn ray_scratch_bytes(&self) -> u64 {
+        self.rays.size() + self.queue.size()
+    }
+
+    /// Resident GPU bytes of all probe buffers (records, tiles, crease gradients, rays and queue,
+    /// excluding the screen lookup region); matches [`crate::DynamicGiBudget::probe_bytes`].
+    pub(crate) fn resident_probe_bytes(&self) -> u64 {
+        self.data.size().saturating_sub(self.settings.screen_bytes()) + self.ray_scratch_bytes()
     }
 
     /// The probe volume of `settings` on `d`; its pipelines come from the device's cache `shared`.
-    pub(crate) fn new(d: &wgpu::Device, shared: &DevicePipelines, settings: &DdgiSettings) -> Self {
+    pub(crate) fn new(d: &crate::TrackedDevice, shared: &DevicePipelines, settings: &DdgiSettings) -> Self {
         let (_, _, _, _, _, words) = DdgiState::data_words(settings);
         let su = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let uniform_buf = buffer(
@@ -632,8 +648,10 @@ impl DdgiGpu {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         );
-        // Zero-filled at creation: the budget is off until `upload_young` writes one.
-        let young = buffer(d, "ddgi young budget", crate::ddgi::YOUNG_WORDS * 4, su);
+        // Zero-filled at creation: the budget is off until `upload_young` writes one, and every probe's
+        // persistent `since` word starts at 0 (ADR-15791).
+        let young_words = crate::ddgi::YOUNG_WORDS + settings.probe_count();
+        let young = buffer(d, "ddgi young budget", young_words * 4, su);
         let sdf_values = buffer(d, "ddgi sdf values", settings.sdf_pool_values() * 4, su);
         let instances = buffer(
             d,
@@ -790,6 +808,7 @@ impl DdgiGpu {
             clear_data: false,
             young_quiet: 0,
             young_passes_off: false,
+            young_budget_override: 0,
         }
     }
 
@@ -800,6 +819,9 @@ impl DdgiGpu {
             && self.settings.max_instances_per_cascade == settings.max_instances_per_cascade
             && self.settings.sdf_pool_values() == settings.sdf_pool_values()
             && self.settings.screen_region() == settings.screen_region()
+            // The moving-caster stamps (ADR-16364) are a region of the data buffer only while on.
+            && self.settings.moving_caster_words() == settings.moving_caster_words()
+            && self.settings.gradient_words() == settings.gradient_words()
     }
 
     /// Queues this frame's uniform, instances, lists and new bricks, and the max pyramid's
@@ -1156,6 +1178,7 @@ impl DdgiGpu {
         if self.clear_data {
             self.clear_data = false;
             encoder.clear_buffer(&self.data, 0, None);
+            encoder.clear_buffer(&self.young, crate::ddgi::YOUNG_PARAM_WORDS * 4, None);
         }
         if let Some((view, info, key)) = heights {
             self.record_pyramid(d, encoder, view, info, key);
@@ -1238,7 +1261,7 @@ impl DdgiGpu {
         // The young-probe budget's passes start from a zero state and histogram each frame.
         // Its passes run only while a probe may still be young (ADR-7994); with the state zeroed and the passes
         // skipped, `classify` queues as it does without a budget, the same probes once none is young.
-        let young_budget = self.settings.young_budget > 0;
+        let young_budget = self.young_budget_override > 0 || self.settings.young_budget > 0;
         if young_budget {
             // First frame with a budget: build its passes now (ADR-10204).
             self.pipes.young.get_or_init(|| {
@@ -1249,9 +1272,18 @@ impl DdgiGpu {
                     &self.pipes.args_bgl,
                 )
             });
-            encoder.clear_buffer(&self.young, crate::ddgi::YOUNG_PARAM_WORDS * 4, None);
+            encoder.clear_buffer(
+                &self.young,
+                crate::ddgi::YOUNG_PARAM_WORDS * 4,
+                Some(crate::ddgi::YOUNG_CLEAR_WORDS * 4),
+            );
         }
-        let young_passes = !self.young_passes_off && self.settings.young_passes_due(self.young_quiet);
+        let young_passes = !self.young_passes_off
+            && if self.young_budget_override > 0 && self.settings.young_budget == 0 {
+                true
+            } else {
+                self.settings.young_passes_due(self.young_quiet)
+            };
         self.young_quiet = self.young_quiet.saturating_add(1);
         // One compute pass per stage when stage timestamps are requested (`timestamps`:
         // 8 queries from `base`: trace, relocate, irradiance blend, visibility blend) or on
@@ -1261,9 +1293,18 @@ impl DdgiGpu {
         let split_stages = split_ddgi_stage_passes(timestamps.is_some(), apple_metal);
         {
             let mut pass = if apple_metal {
-                stage_pass(encoder, None, 0)
+                stage_pass(
+                    encoder,
+                    None,
+                    0,
+                    if young_passes && self.pipes.young.get().is_some() {
+                        "ddgi update: young hist"
+                    } else {
+                        "ddgi update: classify"
+                    },
+                )
             } else {
-                stage_pass(encoder, timestamps, 0)
+                stage_pass(encoder, timestamps, 0, "ddgi update")
             };
             pass.counted_set_bind_group(0, &self.core_bg, &[]);
             pass.counted_set_bind_group(1, &self.args_bg, &[]);
@@ -1274,7 +1315,7 @@ impl DdgiGpu {
                 for digit in 0..4 {
                     if apple_metal && digit > 0 {
                         drop(pass);
-                        pass = stage_pass(encoder, None, 0);
+                        pass = stage_pass(encoder, None, 0, "ddgi update: young hist");
                         pass.counted_set_bind_group(0, &self.core_bg, &[]);
                         pass.counted_set_bind_group(1, &self.args_bg, &[]);
                     }
@@ -1282,7 +1323,7 @@ impl DdgiGpu {
                     pass.counted_dispatch(probes.div_ceil(64), 1, 1);
                     if apple_metal {
                         drop(pass);
-                        pass = stage_pass(encoder, None, 0);
+                        pass = stage_pass(encoder, None, 0, "ddgi update: young select");
                         pass.counted_set_bind_group(0, &self.core_bg, &[]);
                         pass.counted_set_bind_group(1, &self.args_bg, &[]);
                     }
@@ -1291,7 +1332,7 @@ impl DdgiGpu {
                 }
                 if apple_metal {
                     drop(pass);
-                    pass = stage_pass(encoder, None, 0);
+                    pass = stage_pass(encoder, None, 0, "ddgi update: classify");
                     pass.counted_set_bind_group(0, &self.core_bg, &[]);
                     pass.counted_set_bind_group(1, &self.args_bg, &[]);
                 }
@@ -1300,7 +1341,7 @@ impl DdgiGpu {
             pass.counted_dispatch(probes.div_ceil(64), 1, 1);
             if apple_metal {
                 drop(pass);
-                pass = stage_pass(encoder, timestamps, 0);
+                pass = stage_pass(encoder, timestamps, 0, "ddgi update: trace");
                 pass.counted_set_bind_group(0, &self.core_bg, &[]);
             }
             pass.counted_set_pipeline(&self.pipes.trace);
@@ -1310,7 +1351,7 @@ impl DdgiGpu {
             pass.counted_dispatch_indirect(&self.args, 0);
             if split_stages {
                 drop(pass);
-                pass = stage_pass(encoder, timestamps, 1);
+                pass = stage_pass(encoder, timestamps, 1, "ddgi update: relocate");
             }
             pass.counted_set_pipeline(&self.pipes.relocate);
             pass.counted_set_bind_group(0, &self.core_bg, &[]);
@@ -1321,14 +1362,14 @@ impl DdgiGpu {
             pass.counted_dispatch(relocate_threads.div_ceil(64), 1, 1);
             if split_stages {
                 drop(pass);
-                pass = stage_pass(encoder, timestamps, 2);
+                pass = stage_pass(encoder, timestamps, 2, "ddgi update: blend irr");
             }
             pass.counted_set_pipeline(&self.pipes.blend_irr);
             pass.counted_set_bind_group(0, &self.core_bg, &[]);
             pass.counted_dispatch_indirect(&self.args, 0);
             if split_stages {
                 drop(pass);
-                pass = stage_pass(encoder, timestamps, 3);
+                pass = stage_pass(encoder, timestamps, 3, "ddgi update: blend vis");
                 pass.counted_set_bind_group(0, &self.core_bg, &[]);
             }
             pass.counted_set_pipeline(&self.pipes.blend_vis);
@@ -1352,9 +1393,10 @@ fn stage_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     timestamps: Option<(&wgpu::QuerySet, u32)>,
     k: u32,
+    label: &'static str,
 ) -> wgpu::ComputePass<'e> {
     encoder.counted_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("ddgi update"),
+        label: Some(label),
         timestamp_writes: timestamps.map(|(set, base)| wgpu::ComputePassTimestampWrites {
             query_set: set,
             beginning_of_pass_write_index: Some(base + 2 * k),
@@ -1404,6 +1446,11 @@ pub(crate) struct DdgiRuntime {
     /// Where counted meshes' bricks read their geometry (ADR-7721; `None`: no uploader, counted
     /// meshes are not traced).
     counted: Option<crate::asset_upload::CountedGiSource>,
+    /// Settled probes per frame (ADR-16455). `None` is the Apple-GPU hint.
+    pub(crate) probe_updates_per_frame: Option<u32>,
+    /// Resident memory, high-watermark, reuse and drop counters for the ray scratch (ADR-7870,
+    /// ADR-10133, ADR-10745).
+    scratch_stats: crate::DdgiRayScratchStats,
 }
 
 impl Default for DdgiRuntime {
@@ -1429,6 +1476,8 @@ impl Default for DdgiRuntime {
             sky_identity: None,
             heights_generation: None,
             counted: None,
+            probe_updates_per_frame: None,
+            scratch_stats: crate::DdgiRayScratchStats::default(),
         }
     }
 }
@@ -1478,7 +1527,27 @@ fn read_buffer_range(
     Ok(bytes)
 }
 
+/// Maximum young probes traced per frame on integrated / unified-memory GPUs when the active
+/// settings leave [`DdgiSettings::young_budget`] uncapped (`0`) on a full-size probe grid
+/// (ADR-16465). The radix young-probe pass keeps nearest in-view probes updating every frame
+/// while bounding scrolling-camera trace work and enabling the compact ray scratch buffer.
+pub(crate) const INTEGRATED_HIGH_YOUNG_BUDGET: u32 = 1536;
+
 impl DdgiRuntime {
+    /// Effective probe settings for this adapter: on an integrated GPU, caps an uncapped
+    /// (`young_budget == 0`) full-size grid to [`INTEGRATED_HIGH_YOUNG_BUDGET`] without
+    /// altering the caller-visible [`Self::settings`] or small custom test grids.
+    pub(crate) fn effective_settings(&self, integrated_gpu: bool) -> DdgiSettings {
+        let mut effective = self.settings.clone();
+        if integrated_gpu
+            && effective.young_budget == 0
+            && effective.probe_count() > u64::from(INTEGRATED_HIGH_YOUNG_BUDGET)
+        {
+            effective.young_budget = INTEGRATED_HIGH_YOUNG_BUDGET;
+        }
+        effective
+    }
+
     /// Gives the probes the counted meshes' geometry source (ADR-7721): a counted mesh's brick is
     /// baked from a GPU readback of its upload. `None` leaves counted meshes untraced.
     pub(crate) fn set_counted(&mut self, source: Option<crate::asset_upload::CountedGiSource>) {
@@ -1490,9 +1559,10 @@ impl DdgiRuntime {
 
     /// CPU work and uploads for one frame. Returns whether the probes run.
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
     pub(crate) fn begin(
         &mut self,
-        d: &wgpu::Device,
+        d: &crate::TrackedDevice,
         shared: &DevicePipelines,
         belt: &mut crate::staging::StagingBelt,
         profile_wants: bool,
@@ -1503,31 +1573,76 @@ impl DdgiRuntime {
         hf: Option<&HeightfieldInfo>,
         screen: Option<ScreenParamsGpu>,
         lookup: crate::ddgi::GiLookupResolution,
+        integrated_gpu: bool,
     ) -> bool {
         // No probes on Android (`GiLook::depth_available`), whatever the override says.
         self.active = self.enabled.unwrap_or(profile_wants) && linear_hdr && crate::GiLook::depth_available();
         if !self.active {
+            self.clear_probe_budget();
             return false;
         }
-        // `matches` includes the brick-pool value count, so a new `sdf_pool_bytes`
-        // drops the CPU state with the GPU buffer. The "does not fit" memo dies there.
-        if self.gpu.as_ref().is_none_or(|g| !g.matches(&self.settings)) {
-            self.gpu = Some(DdgiGpu::new(d, shared, &self.settings));
-            let mut state = DdgiState::new(self.settings.clone());
+        let effective = self.effective_settings(integrated_gpu);
+        // `matches` includes the brick-pool value count and crease-gradient words, so a layout
+        // change drops the old GPU buffers before allocating the new set while keeping the shared
+        // `Arc<Pipelines>` alive for `shared_pipelines` to reuse.
+        let rebuilt = if self.gpu.as_ref().is_none_or(|g| !g.matches(&effective)) {
+            let _keep_pipes = self.gpu.take().map(|old| {
+                self.scratch_stats.drops += 1;
+                old.pipes
+            });
+            let gpu = DdgiGpu::new(d, shared, &effective);
+            let scratch_bytes = gpu.ray_scratch_bytes();
+            self.scratch_stats.allocations += 1;
+            self.scratch_stats.resident_bytes = scratch_bytes;
+            self.scratch_stats.resident_probe_bytes = gpu.resident_probe_bytes();
+            self.scratch_stats.high_watermark_bytes =
+                self.scratch_stats.high_watermark_bytes.max(scratch_bytes);
+            self.scratch_stats.ray_rows = gpu.ray_rows;
+            self.gpu = Some(gpu);
+            let mut state = DdgiState::new(effective.clone());
             state.counted = self.counted.clone();
             self.state = Some(state);
-        }
+            true
+        } else {
+            false
+        };
         let epoch = self.hf_epoch;
         self.set_heights_generation(hf.map(|h| h.generation));
+        let info = d.adapter_info();
+        let apple =
+            crate::dynamic_gi::apple_low_bandwidth_gpu(info.backend == wgpu::Backend::Metal, info.vendor);
+        let (settled, young) = crate::dynamic_gi::effective_probe_budgets(
+            self.probe_updates_per_frame,
+            apple,
+            self.settings.young_budget,
+        );
+        let settled_divisor = settled
+            .map(|budget| crate::dynamic_gi::settled_divisor_for_budget(&self.settings, budget))
+            .unwrap_or(0);
         let (Some(state), Some(gpu)) = (self.state.as_mut(), self.gpu.as_mut()) else {
             return false;
         };
-        state.settings = self.settings.clone();
+        state.settings = effective.clone();
         state.set_gi_proxy_off(self.gi_proxy_off.iter().copied());
         // Trace tunables (cone, coarse surface) change without a rebuild.
-        gpu.settings = self.settings.clone();
-        gpu.fit_rays(d, &self.settings);
+        gpu.settings = effective.clone();
+        if !rebuilt {
+            if gpu.fit_rays(d, &effective) {
+                self.scratch_stats.drops += 1;
+                self.scratch_stats.allocations += 1;
+            } else {
+                self.scratch_stats.reuses += 1;
+            }
+            let scratch_bytes = gpu.ray_scratch_bytes();
+            self.scratch_stats.resident_bytes = scratch_bytes;
+            self.scratch_stats.resident_probe_bytes = gpu.resident_probe_bytes();
+            self.scratch_stats.high_watermark_bytes =
+                self.scratch_stats.high_watermark_bytes.max(scratch_bytes);
+            self.scratch_stats.ray_rows = gpu.ray_rows;
+        }
         gpu.young_passes_off = self.young_passes_off;
+        state.settled_divisor = settled_divisor;
+        gpu.young_budget_override = young;
         state.prepare_with_sets(
             eye,
             light,
@@ -1550,12 +1665,23 @@ impl DdgiRuntime {
         // The frame's view for the young-probe budget's order (ADR-7870): the inverse of the screen lookup's.
         let view_proj =
             screen.map(|s| regia_core::glam::Mat4::from_cols_array_2d(&s.inv_view_proj).inverse());
-        gpu.upload_young(
-            belt,
-            d,
-            &crate::ddgi::YoungParamsGpu::of(&self.settings, eye, view_proj),
-        );
+        let young_override = gpu.young_budget_override;
+        let young_params = if young_override > 0 {
+            crate::ddgi::YoungParamsGpu::with_budget(&effective, young_override, eye, view_proj)
+        } else {
+            crate::ddgi::YoungParamsGpu::of(&effective, eye, view_proj)
+        };
+        gpu.upload_young(belt, d, &young_params);
         true
+    }
+
+    fn clear_probe_budget(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            state.settled_divisor = 0;
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.young_budget_override = 0;
+        }
     }
 
     /// Records the screen lookup (after the depth prepass, when [`Self::begin`] enabled it).
@@ -1664,22 +1790,48 @@ impl DdgiRuntime {
         }
         let (u, data) = self.dummy.get_or_insert_with(|| {
             (
-                buffer(
-                    d,
-                    "ddgi uniform (off)",
-                    size_of::<crate::ddgi::DdgiUniformGpu>() as u64,
-                    wgpu::BufferUsages::UNIFORM,
-                ),
-                buffer(d, "ddgi data (off)", 64, wgpu::BufferUsages::STORAGE),
+                d.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ddgi uniform (off)"),
+                    size: (size_of::<crate::ddgi::DdgiUniformGpu>() as u64).max(16),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                    mapped_at_creation: false,
+                }),
+                d.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ddgi data (off)"),
+                    size: 64,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
             )
         });
         (u.clone(), data.clone(), false)
     }
 
+    /// Resident memory, high-watermark, reuse and drop counters for the ray scratch.
+    pub(crate) fn ray_scratch_stats(&self) -> crate::DdgiRayScratchStats {
+        self.scratch_stats
+    }
+
+    /// Drops the live GPU probe buffers (including the ray scratch) and resets resident bytes
+    /// to zero while retaining cumulative allocation, reuse, drop and high-watermark counters.
+    pub(crate) fn release_gpu(&mut self) {
+        self.state = None;
+        if self.gpu.take().is_some() {
+            self.scratch_stats.drops += 1;
+        }
+        self.scratch_stats.resident_bytes = 0;
+        self.scratch_stats.resident_probe_bytes = 0;
+        self.scratch_stats.ray_rows = 0;
+        self.active = false;
+        self.screen_on = false;
+    }
+
     /// Frames of an unchanged traced scene after which the probe update stops
     /// (`DdgiSettings::freeze_frames`, ADR-5001).
     pub(crate) fn freeze_frames(&self) -> u32 {
-        self.settings.freeze_frames()
+        self.gpu
+            .as_ref()
+            .map_or_else(|| self.settings.freeze_frames(), |g| g.settings.freeze_frames())
     }
 
     /// The heightfield max pyramid's rebuild counters (ADR-7659).
@@ -2018,7 +2170,7 @@ mod tests {
                 return;
             }
         };
-        let d = &device.device;
+        let d = device.tracked();
         let warmed = DdgiSettings {
             sdf_pool_bytes: 1 << 20,
             ..DdgiSettings::default()
@@ -2030,8 +2182,8 @@ mod tests {
             ..DdgiSettings::default()
         };
         assert!(later != warmed, "the later volume has other settings");
-        let first = DdgiGpu::new(d, device.shared_pipelines(), &warmed);
-        let second = DdgiGpu::new(d, device.shared_pipelines(), &later);
+        let first = DdgiGpu::new(&d, device.shared_pipelines(), &warmed);
+        let second = DdgiGpu::new(&d, device.shared_pipelines(), &later);
         for (name, a, b) in [
             ("trace", &first.pipes.trace, &second.pipes.trace),
             ("relocate", &first.pipes.relocate, &second.pipes.relocate),
@@ -2055,7 +2207,7 @@ mod tests {
         // The young-probe passes are built on first use (ADR-10204) and shared the same way.
         let young = first.pipes.young.get_or_init(|| {
             young_pipelines(
-                d,
+                &d,
                 &first.pipes.trace_mod,
                 &first.pipes.core_bgl,
                 &first.pipes.args_bgl,
@@ -2072,7 +2224,7 @@ mod tests {
         );
         // Another device never shares them.
         if let Ok(other) = crate::RenderDevice::headless() {
-            let third = DdgiGpu::new(&other.device, other.shared_pipelines(), &warmed);
+            let third = DdgiGpu::new(&other.tracked(), other.shared_pipelines(), &warmed);
             assert!(
                 third.pipes.trace != first.pipes.trace,
                 "pipelines crossed devices"
@@ -2104,8 +2256,16 @@ mod tests {
             sdf_pool_bytes: 1 << 20,
             ..DdgiSettings::default()
         };
-        let first = DdgiGpu::new(&first_device.device, first_device.shared_pipelines(), &settings);
-        let second = DdgiGpu::new(&second_device.device, second_device.shared_pipelines(), &settings);
+        let first = DdgiGpu::new(
+            &first_device.tracked(),
+            first_device.shared_pipelines(),
+            &settings,
+        );
+        let second = DdgiGpu::new(
+            &second_device.tracked(),
+            second_device.shared_pipelines(),
+            &settings,
+        );
         assert!(
             !Arc::ptr_eq(&first.pipes, &second.pipes),
             "the second instance's device took the first device's probe pipelines"
@@ -2448,14 +2608,14 @@ mod tests {
     #[test]
     fn regional_max_pyramid_is_bit_identical_to_a_full_rebuild_on_the_gpu() {
         let device = crate::test_device();
-        let d = &device.device;
+        let d = device.tracked();
         let settings = DdgiSettings {
             sdf_pool_bytes: 1 << 20,
             ..DdgiSettings::default()
         };
         let queue = crate::device::TrackedQueue::observe(&device.queue);
         for samples in [37u32, 33] {
-            let mut gpu = DdgiGpu::new(d, device.shared_pipelines(), &settings);
+            let mut gpu = DdgiGpu::new(&d, device.shared_pipelines(), &settings);
             let mut state = crate::ddgi::DdgiState::new(settings.clone());
             let mut belt = crate::staging::StagingBelt::default();
             let texture = d.create_texture(&wgpu::TextureDescriptor {
@@ -2504,10 +2664,10 @@ mod tests {
                     },
                 );
                 belt.begin_frame();
-                gpu.upload(&mut belt, d, &mut state, Some(info), key);
+                gpu.upload(&mut belt, &d, &mut state, Some(info), key);
                 let mut encoder = d.create_command_encoder(&Default::default());
                 belt.flush(&mut encoder);
-                gpu.record_pyramid(d, &mut encoder, &view, info, key);
+                gpu.record_pyramid(&d, &mut encoder, &view, info, key);
                 belt.upload(&queue);
                 device.queue.submit([encoder.finish()]);
                 belt.after_submit();
@@ -2578,7 +2738,7 @@ mod tests {
                 return;
             }
         };
-        let d = &device.device;
+        let d = device.tracked();
         let small = |young_budget: u32| DdgiSettings {
             sdf_pool_bytes: 1 << 20,
             young_budget,
@@ -2601,12 +2761,12 @@ mod tests {
         let sky = sky_texture.create_view(&Default::default());
         let record = |gpu: &mut DdgiGpu| {
             let mut encoder = d.create_command_encoder(&Default::default());
-            gpu.record(d, &mut encoder, None, None, None, (&sky, 1), None);
+            gpu.record(&d, &mut encoder, None, None, None, (&sky, 1), None);
             device.queue.submit([encoder.finish()]);
             gpu.pipes.young.get().is_some()
         };
 
-        let mut gpu = DdgiGpu::new(d, device.shared_pipelines(), &small(0));
+        let mut gpu = DdgiGpu::new(&d, device.shared_pipelines(), &small(0));
         assert!(
             gpu.pipes.young.get().is_none(),
             "made without a budget: no young passes"
@@ -2623,7 +2783,7 @@ mod tests {
             "turned off again: the built passes are kept, not rebuilt"
         );
         assert!(
-            DdgiGpu::new(d, device.shared_pipelines(), &small(64))
+            DdgiGpu::new(&d, device.shared_pipelines(), &small(64))
                 .pipes
                 .young
                 .get()
@@ -2644,7 +2804,7 @@ mod tests {
             let with_budget = settings.young_budget > 0;
             budgeted += usize::from(with_budget);
             assert_eq!(
-                DdgiGpu::new(d, device.shared_pipelines(), &settings)
+                DdgiGpu::new(&d, device.shared_pipelines(), &settings)
                     .pipes
                     .young
                     .get()
@@ -2670,5 +2830,332 @@ mod tests {
         assert!(split_ddgi_stage_passes(true, true));
         assert!(!split_pyramid_level_passes(false));
         assert!(split_pyramid_level_passes(true));
+    }
+
+    #[test]
+    fn integrated_gpu_caps_uncapped_high_young_budget() {
+        let mut rt = DdgiRuntime::default();
+        assert_eq!(rt.settings.young_budget, 0);
+        // Discrete / CPU adapters keep uncapped High settings untouched.
+        assert_eq!(rt.effective_settings(false).young_budget, 0);
+        // Integrated GPUs cap uncapped full-size grids without mutating `rt.settings`.
+        let eff = rt.effective_settings(true);
+        assert_eq!(eff.young_budget, INTEGRATED_HIGH_YOUNG_BUDGET);
+        assert!(eff.ray_rows() < eff.probe_count());
+        assert_eq!(rt.settings.young_budget, 0);
+
+        // Explicit non-zero budgets (such as Low/Medium) are preserved as-is.
+        rt.settings = crate::DynamicGiTier::Low.settings();
+        assert_eq!(
+            rt.effective_settings(true).young_budget,
+            crate::dynamic_gi::LOW_YOUNG_BUDGET
+        );
+
+        // Small custom test grids stay uncapped even on integrated GPUs.
+        rt.settings = DdgiSettings {
+            cascades: 2,
+            dims: [6, 4, 6],
+            young_budget: 0,
+            ..DdgiSettings::default()
+        };
+        assert_eq!(rt.effective_settings(true).young_budget, 0);
+    }
+
+    /// ADR-7870 decision 8 / ADR-10133 / ADR-10745: DDGI's bounded ray scratch must be tracked
+    /// by `TrackedDevice` (agreeing with `DynamicGiBudget::probe_bytes`), reuse its buffers across
+    /// repeated updates with zero allocations, resize cleanly on budget changes, update
+    /// high-watermark/allocation/reuse/drop counters accurately, and rebuild `DdgiGpu` whenever
+    /// `gradient_words` changes so resident probe bytes never diverge from
+    /// `DynamicGiBudget::probe_bytes`.
+    #[test]
+    fn kib_render_gi_memory_ddgi_ray_scratch_budget_and_matches() {
+        let device = crate::test_device();
+        let tracked = device.tracked();
+
+        // Low tier (Deck): bounded ray scratch of 3 214 rows and 3 216 queue words.
+        let mut low = crate::DynamicGiTier::Low.settings();
+        low.sdf_pool_bytes = 1 << 20;
+        let low_budget = crate::dynamic_gi::budget_of(&low);
+
+        // Toggle crease gradients on an otherwise identical layout: `DdgiGpu::matches` must
+        // refuse to reuse the old `data` buffer when `gradient_words` changes, or resident
+        // bytes diverge from `DynamicGiBudget::probe_bytes` by 5.53 MB.
+        let no_grad = DdgiSettings {
+            irradiance_gradients: 0.0,
+            ..low.clone()
+        };
+        let gpu_no_grad = DdgiGpu::new(&tracked, device.shared_pipelines(), &no_grad);
+        assert!(
+            !gpu_no_grad.matches(&low),
+            "toggling irradiance_gradients changes ddgi data size by {} bytes and must not match",
+            low.gradient_words() * 4
+        );
+        drop(gpu_no_grad);
+
+        // Creating DDGI buffers through `DdgiRuntime::begin` must be observed by `TrackedDevice`
+        // and agree with `DdgiRayScratchStats` and `DynamicGiBudget::probe_bytes`.
+        let mut rt = DdgiRuntime::default();
+        assert_eq!(rt.ray_scratch_stats(), crate::DdgiRayScratchStats::default());
+        rt.enabled = Some(true);
+        rt.settings = low.clone();
+        let mut belt = crate::staging::StagingBelt::default();
+        let light = crate::ddgi::DdgiLight {
+            to_sun: Some([0.0, 1.0, 0.0]),
+            sun: [1.0; 3],
+            sky_scale: 0.0,
+            sky_lod: 0.0,
+            flat_sky: [0.1; 3],
+            fill: None,
+            ground: None,
+            extra: [None; crate::MAX_EXTRA_DIRECTIONAL],
+        };
+        let geometry = crate::ddgi::ProbeGeometry {
+            meshes: &[],
+            sets: &[],
+        };
+        let mut step = |rt: &mut DdgiRuntime| {
+            assert!(rt.begin(
+                &tracked,
+                device.shared_pipelines(),
+                &mut belt,
+                true,
+                true,
+                [0.0, 1.7, 0.0],
+                &light,
+                &geometry,
+                None,
+                None,
+                crate::ddgi::GiLookupResolution::Half,
+                false,
+            ));
+        };
+
+        let before = crate::frame_stats::counters();
+        step(&mut rt);
+        let created = crate::frame_stats::counters().since(before);
+        let expected_scratch = low.ray_rows() * u64::from(RAYS_PER_PROBE) * 16 + low.queue_words() * 4;
+        assert!(
+            created.buffers >= 3 && created.buffer_bytes >= low_budget.probe_bytes + low_budget.screen_bytes,
+            "TrackedDevice must account for DDGI probe + bounded ray scratch buffers (got {created:?}, expected >= {})",
+            low_budget.probe_bytes + low_budget.screen_bytes
+        );
+        let stats = rt.ray_scratch_stats();
+        assert_eq!(stats.resident_bytes, expected_scratch);
+        assert_eq!(stats.high_watermark_bytes, expected_scratch);
+        assert_eq!(stats.resident_probe_bytes, low_budget.probe_bytes);
+        assert_eq!(stats.ray_rows, low.ray_rows());
+        assert_eq!((stats.allocations, stats.reuses, stats.drops), (1, 0, 0));
+
+        // Repeated updates with unchanged settings reuse the exact same bounded ray scratch.
+        let gpu = rt.gpu.as_ref().expect("gpu initialized");
+        let data_before = gpu.data.clone();
+        let rays_before = gpu.rays.clone();
+        let queue_before = gpu.queue.clone();
+        let pipes_before = Arc::clone(&gpu.pipes);
+        let steady_before = crate::frame_stats::counters();
+        for _ in 0..8 {
+            step(&mut rt);
+        }
+        let steady = crate::frame_stats::counters().since(steady_before);
+        assert_eq!(
+            (steady.buffers, steady.bind_groups),
+            (0, 0),
+            "repeated updates must reuse bounded ray scratch without allocations: {steady:?}"
+        );
+        let stats = rt.ray_scratch_stats();
+        assert_eq!((stats.allocations, stats.reuses, stats.drops), (1, 8, 0));
+        assert_eq!(stats.resident_bytes, expected_scratch);
+        assert_eq!(stats.high_watermark_bytes, expected_scratch);
+        let gpu = rt.gpu.as_ref().expect("gpu resident");
+        assert_eq!(gpu.rays, rays_before);
+        assert_eq!(gpu.queue, queue_before);
+
+        // Shrink `young_budget` (3 072 -> 1 024): `fit_rays` reallocates only the ray scratch,
+        // keeps `data`, increments allocations + drops, and preserves the higher high-watermark.
+        let mut shrunk = low.clone();
+        shrunk.young_budget = 1024;
+        let shrunk_budget = crate::dynamic_gi::budget_of(&shrunk);
+        let shrunk_scratch = shrunk.ray_rows() * u64::from(RAYS_PER_PROBE) * 16 + shrunk.queue_words() * 4;
+        assert!(shrunk_scratch < expected_scratch);
+        rt.settings = shrunk.clone();
+        let resize_before = crate::frame_stats::counters();
+        step(&mut rt);
+        let resize_created = crate::frame_stats::counters().since(resize_before);
+        assert_eq!(resize_created.buffers, 2, "fit_rays allocates only rays + queue");
+        assert_eq!(resize_created.buffer_bytes, shrunk_scratch);
+        assert_eq!(resize_created.bind_groups, 1, "fit_rays rebuilds only core_bg");
+        assert_eq!(
+            rt.gpu.as_ref().expect("gpu resident").data,
+            data_before,
+            "shrinking ray scratch must preserve probe data"
+        );
+        let stats = rt.ray_scratch_stats();
+        assert_eq!(stats.resident_bytes, shrunk_scratch);
+        assert_eq!(stats.high_watermark_bytes, expected_scratch);
+        assert_eq!(stats.resident_probe_bytes, shrunk_budget.probe_bytes);
+        assert_eq!(stats.ray_rows, shrunk.ray_rows());
+        assert_eq!((stats.allocations, stats.reuses, stats.drops), (2, 8, 1));
+
+        // Disable `ray_scratch`: expands to one row per probe (19 200 rows) and raises high-watermark.
+        let mut full_rows = low.clone();
+        full_rows.ray_scratch = false;
+        let full_budget = crate::dynamic_gi::budget_of(&full_rows);
+        let full_scratch =
+            full_rows.ray_rows() * u64::from(RAYS_PER_PROBE) * 16 + full_rows.queue_words() * 4;
+        assert!(full_scratch > expected_scratch);
+        rt.settings = full_rows.clone();
+        step(&mut rt);
+        let stats = rt.ray_scratch_stats();
+        assert_eq!(stats.resident_bytes, full_scratch);
+        assert_eq!(stats.high_watermark_bytes, full_scratch);
+        assert_eq!(stats.resident_probe_bytes, full_budget.probe_bytes);
+        assert_eq!((stats.allocations, stats.reuses, stats.drops), (3, 8, 2));
+
+        // Re-enable bounded `ray_scratch` and toggle crease gradients off: layout rebuild drops old
+        // buffers, updates resident_probe_bytes to agree with `budget_of`, and keeps shared pipelines.
+        let no_grad_budget = crate::dynamic_gi::budget_of(&no_grad);
+        rt.settings = no_grad.clone();
+        step(&mut rt);
+        let stats = rt.ray_scratch_stats();
+        assert_eq!(stats.resident_bytes, expected_scratch);
+        assert_eq!(stats.high_watermark_bytes, full_scratch);
+        assert_eq!(stats.resident_probe_bytes, no_grad_budget.probe_bytes);
+        assert_eq!((stats.allocations, stats.reuses, stats.drops), (4, 8, 3));
+        assert!(
+            Arc::ptr_eq(&rt.gpu.as_ref().expect("rebuilt").pipes, &pipes_before),
+            "layout rebuild must keep shared DDGI pipelines alive"
+        );
+
+        // Explicit release drops the live scratch once (idempotent on a second call) while
+        // preserving cumulative counters and high-watermark.
+        rt.release_gpu();
+        rt.release_gpu();
+        let stats = rt.ray_scratch_stats();
+        assert_eq!(stats.resident_bytes, 0);
+        assert_eq!(stats.resident_probe_bytes, 0);
+        assert_eq!(stats.ray_rows, 0);
+        assert_eq!(stats.high_watermark_bytes, full_scratch);
+        assert_eq!((stats.allocations, stats.reuses, stats.drops), (4, 8, 4));
+    }
+
+    /// Producer-to-consumer DDGI ray scratch check through `FrameRenderer`: invalid/oversized
+    /// settings are clamped before allocation, Deck/Low tier resident bytes agree with
+    /// `DynamicGiStatus::budget`, steady frames reuse scratch, and `release_ddgi_resources` drops it.
+    #[test]
+    fn kib_render_gi_memory_ddgi_frame_renderer_scratch_lifecycle() {
+        let device = crate::test_device();
+        let mut renderer = crate::FrameRenderer::new();
+
+        // Refusal/clamping of invalid & oversized DDGI settings before any GPU allocation.
+        renderer.set_ddgi_settings(DdgiSettings {
+            dims: [1024, 1024, 1024],
+            cascades: 32,
+            sdf_pool_bytes: u64::MAX,
+            irradiance_gradients: f32::NAN,
+            young_budget: u32::MAX,
+            ..DdgiSettings::default()
+        });
+        let clamped = renderer.ddgi_settings().clone();
+        assert!(clamped.probe_count() <= DdgiSettings::MAX_PROBES);
+        assert!(clamped.cascades <= crate::ddgi::MAX_CASCADES as u32);
+        assert!(clamped.sdf_pool_bytes <= u64::from(DdgiSettings::MAX_BINDING_BYTES));
+        assert!(clamped.irradiance_gradients.is_finite());
+        assert_eq!(clamped.ray_rows(), clamped.probe_count());
+        assert_eq!(
+            renderer.ddgi_ray_scratch_stats(),
+            crate::DdgiRayScratchStats::default()
+        );
+
+        // Switch to Deck/Low tier with a compact brick pool for fast software execution.
+        renderer.set_dynamic_gi_tier(crate::DynamicGiTier::Low);
+        let mut low = renderer.ddgi_settings().clone();
+        low.sdf_pool_bytes = 1 << 20;
+        renderer.set_ddgi_settings(low.clone());
+        renderer.set_ddgi_enabled(Some(true));
+
+        let mut quality = crate::FrameQuality::from_profile(&crate::RenderProfile::from_preset(
+            crate::RenderProfilePreset::DesktopHigh,
+        ));
+        quality.taau = false;
+        quality.render_scale_permille = 1000;
+        let mut post = crate::PostSettings::golden_deterministic();
+        post.exposure_ev = 14.5;
+        let scene = crate::FrameScene {
+            width: 96,
+            height: 64,
+            eye: [0.0, 1.7, 0.0],
+            target: [0.0, 1.0, -6.0],
+            fov_y: 1.0,
+            near: 0.05,
+            far: 400.0,
+            depth_prepass: true,
+            directional_shadows: false,
+            ibl: false,
+            exposure_ev: 14.5,
+            ambient_lux: 12_000.0,
+            double_sided: false,
+            post: Some(&post),
+            fog: crate::FogSettings::default(),
+            directional: crate::DirectionalLightUniform::new([0.0, -1.0, 0.0], [1.0; 3], 100_000.0),
+            local_lights: &[],
+            quality,
+            meshes: Vec::new(),
+        };
+
+        renderer
+            .render_offscreen(&device, &scene)
+            .expect("first DDGI frame renders");
+        let status = renderer.dynamic_gi_status();
+        let stats1 = renderer.ddgi_ray_scratch_stats();
+        assert!(status.active, "DDGI must be active on the first linear-HDR frame");
+        assert_eq!(stats1.resident_probe_bytes, status.budget.probe_bytes);
+        assert_eq!(stats1.ray_rows, low.ray_rows());
+        assert_eq!((stats1.allocations, stats1.reuses, stats1.drops), (1, 0, 0));
+
+        for _ in 0..3 {
+            renderer
+                .render_offscreen(&device, &scene)
+                .expect("steady DDGI frame renders");
+        }
+        let stats4 = renderer.ddgi_ray_scratch_stats();
+        assert_eq!((stats4.allocations, stats4.reuses, stats4.drops), (1, 3, 0));
+        assert_eq!(stats4.resident_bytes, stats1.resident_bytes);
+        assert_eq!(stats4.high_watermark_bytes, stats1.resident_bytes);
+
+        // Shrink young_budget through the public API: FrameRenderer resizes only the ray scratch,
+        // updates resident_probe_bytes to agree with DynamicGiStatus::budget, and keeps peak.
+        let mut shrunk = low.clone();
+        shrunk.young_budget = 1024;
+        renderer.set_ddgi_settings(shrunk.clone());
+        renderer
+            .render_offscreen(&device, &scene)
+            .expect("resized DDGI frame renders");
+        let status_shrunk = renderer.dynamic_gi_status();
+        let stats_shrunk = renderer.ddgi_ray_scratch_stats();
+        assert_eq!(
+            stats_shrunk.resident_probe_bytes,
+            status_shrunk.budget.probe_bytes
+        );
+        assert_eq!(stats_shrunk.ray_rows, shrunk.ray_rows());
+        assert!(stats_shrunk.resident_bytes < stats1.resident_bytes);
+        assert_eq!(stats_shrunk.high_watermark_bytes, stats1.resident_bytes);
+        assert_eq!(
+            (stats_shrunk.allocations, stats_shrunk.reuses, stats_shrunk.drops),
+            (2, 3, 1)
+        );
+
+        renderer.release_ddgi_resources();
+        let after_release = renderer.ddgi_ray_scratch_stats();
+        assert_eq!(after_release.resident_bytes, 0);
+        assert_eq!(after_release.resident_probe_bytes, 0);
+        assert_eq!(after_release.high_watermark_bytes, stats1.resident_bytes);
+        assert_eq!(
+            (
+                after_release.allocations,
+                after_release.reuses,
+                after_release.drops
+            ),
+            (2, 3, 2)
+        );
     }
 }

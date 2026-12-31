@@ -147,7 +147,7 @@ per-change outcomes of `review.accept` and `review.reject` carry `reason` in the
 
 | Reason | When |
 |---|---|
-| `review_not_text` | The current file is not UTF-8 text. |
+| `review_not_text` | The current file is not UTF-8 text, or not a regular file. |
 | `review_path_denied` | The path is agent state (`.regia/`), version control (`.git/`), leaves the project, or, in a queue file written by hand, names a golden. |
 | `review_queue_full` | 256 changes already wait for review. |
 | `review_too_large` | A proposed text, or the file it replaces, is over 1 MiB. |

@@ -1075,6 +1075,7 @@ impl UiDesign {
 
 pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), DesignerError> {
     let io = |e: std::io::Error| DesignerError::new("io", format!("{}: {e}", path.display()));
+    crate::atomic_write::guard_direct_write_io(path).map_err(io)?;
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
@@ -1082,8 +1083,8 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), DesignerError>
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ui.ron");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    regia_agent::confined_fs::write(&tmp, text).map_err(io)?;
+    regia_agent::confined_fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io(e)
     })
@@ -1337,7 +1338,7 @@ impl UiDesigner {
 
     /// Opens a `.ui.ron` file.
     pub fn open(&mut self, path: &Path) -> Result<(), DesignerError> {
-        let text = std::fs::read_to_string(path)
+        let text = regia_agent::confined_fs::read_to_string(path)
             .map_err(|e| DesignerError::new("io", format!("{}: {e}", path.display())))?;
         self.open_text(&text, Some(path.to_path_buf()))
     }

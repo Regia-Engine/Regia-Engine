@@ -73,8 +73,8 @@ impl GlassSet {
 pub(super) struct GlassPipes {
     bgl: Option<wgpu::BindGroupLayout>,
     layout: Option<wgpu::PipelineLayout>,
-    /// `(encode, per-frame blocks)` → compiled `GLASS` module.
-    modules: HashMap<(bool, crate::ForwardExtras), wgpu::ShaderModule>,
+    /// `(encode, per-frame blocks, BRDF model tag)` → compiled `GLASS` module.
+    modules: HashMap<(bool, crate::ForwardExtras, u8), wgpu::ShaderModule>,
     sets: HashMap<PipelineKey, GlassSet>,
 }
 
@@ -174,7 +174,7 @@ impl GlassPipes {
                 })
             })
             .clone();
-        let module = self.module(d, key.encode, key.extras)?;
+        let module = self.module(d, key.encode, key.extras, key.brdf)?;
         let multisample = wgpu::MultisampleState {
             count: key.samples,
             mask: u64::MAX,
@@ -234,32 +234,37 @@ impl GlassPipes {
         Ok((set, bgl))
     }
 
-    /// The `GLASS` module for `encode` and the per-frame blocks `extras` (ADR-10861), compiled
-    /// once and shared by both cull modes.
+    /// The `GLASS` module for `encode`, the per-frame blocks `extras` (ADR-10861) and `brdf`,
+    /// compiled once and shared by both cull modes. The front-layer energy terms stay on the
+    /// legacy form; the module itself is not shared across BRDF models.
     fn module(
         &mut self,
         d: &wgpu::Device,
         encode: bool,
         extras: crate::ForwardExtras,
+        brdf: crate::BrdfEnergy,
     ) -> Result<wgpu::ShaderModule, RenderError> {
-        if let Some(module) = self.modules.get(&(encode, extras)) {
+        let tag = crate::brdf_energy::module_cache_tag(brdf);
+        if let Some(module) = self.modules.get(&(encode, extras, tag)) {
             return Ok(module.clone());
         }
-        let mut defs = HashMap::new();
-        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-        defs.insert("GLASS".to_string(), ShaderDefValue::Bool(true));
-        if !encode {
-            defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-        }
-        crate::forward_variants::add_extras_defs(&mut defs, extras);
-        let module = shader_module(
-            d,
-            "lab_forward_glass",
-            include_str!("../../shaders/lab_forward.wgsl"),
-            "lab_forward.wgsl",
-            defs,
-        )?;
-        self.modules.insert((encode, extras), module.clone());
+        let module = crate::brdf_energy::compose_with_model(brdf, || {
+            let mut defs = HashMap::new();
+            defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+            defs.insert("GLASS".to_string(), ShaderDefValue::Bool(true));
+            if !encode {
+                defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+            }
+            crate::forward_variants::add_extras_defs(&mut defs, extras);
+            shader_module(
+                d,
+                "lab_forward_glass",
+                include_str!("../../shaders/lab_forward.wgsl"),
+                "lab_forward.wgsl",
+                defs,
+            )
+        })?;
+        self.modules.insert((encode, extras, tag), module.clone());
         Ok(module)
     }
 }
@@ -284,11 +289,23 @@ struct Dummies {
     sampler: wgpu::Sampler,
 }
 
+type GlassDrawBgKey = (
+    wgpu::Buffer,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+);
+
 /// Per-renderer glass GPU caches.
 #[derive(Default)]
 pub(super) struct GlassGpu {
     instances: HashMap<u64, InstanceGpu>,
     dummies: Option<Dummies>,
+    draw_groups: crate::bind_cache::BindCache<GlassDrawBgKey>,
+    shadow_groups: crate::bind_cache::BindCache<(wgpu::Buffer, wgpu::TextureView)>,
     frame: u64,
 }
 
@@ -333,48 +350,60 @@ impl GlassGpu {
                 .page
                 .as_ref()
                 .map_or((&dummies.mask, &dummies.normal), |(m, n, _, _)| (m, n));
-            out.push(d.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("lab glass bg"),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(scene),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&dummies.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: entry.uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(mask),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(normal),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::Sampler(&dummies.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(front_depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(front_t),
-                    },
-                ],
-            }));
+            let key = (
+                entry.uniform.clone(),
+                scene.clone(),
+                depth.clone(),
+                mask.clone(),
+                normal.clone(),
+                front_depth.clone(),
+                front_t.clone(),
+            );
+            let group = self.draw_groups.get_or_insert_with(key, || {
+                d.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("lab glass bg"),
+                    layout: bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(scene),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(depth),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&dummies.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: entry.uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(mask),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(normal),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(&dummies.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(front_depth),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(front_t),
+                        },
+                    ],
+                })
+            });
+            out.push(group);
         }
         let now = self.frame;
         self.instances.retain(|_, e| now - e.last_frame < 120);
@@ -405,24 +434,28 @@ impl GlassGpu {
                 entry.uploaded = Some(uniform);
             }
             let mask = entry.page.as_ref().map_or(&dummies.mask, |(m, _, _, _)| m);
-            out.push(d.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("translucent shadow glass bg"),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: entry.uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(mask),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&dummies.sampler),
-                    },
-                ],
-            }));
+            let key = (entry.uniform.clone(), mask.clone());
+            let group = self.shadow_groups.get_or_insert_with(key, || {
+                d.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("translucent shadow glass bg"),
+                    layout: bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: entry.uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(mask),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&dummies.sampler),
+                        },
+                    ],
+                })
+            });
+            out.push(group);
         }
         out
     }

@@ -392,7 +392,7 @@ pub fn preset_row(ui: &mut egui::Ui, world: &mut World, scope: SettingScope, ext
         }
         let name_label = ui.label(tr!("ed-extension-presets-name", "Name"));
         ui.add(
-            egui::TextEdit::singleline(&mut typed)
+            crate::controls::floor_singleline(ui, &mut typed)
                 .hint_text(tr!("ed-extension-presets-name-hint", "preset name"))
                 .desired_width(ui.spacing().text_edit_width * 0.6),
         )

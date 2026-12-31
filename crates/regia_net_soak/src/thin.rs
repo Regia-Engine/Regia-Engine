@@ -88,7 +88,7 @@ impl ClientPlay {
         if self.stall_seconds > 0 {
             out.push("stall");
         }
-        if self.orders_lost > 0 || self.order_ack_p95_ms > ORDER_ACK_P95_MS {
+        if self.orders == 0 || self.orders_lost > 0 || self.order_ack_p95_ms > ORDER_ACK_P95_MS {
             out.push("order_ack_p95");
         }
         if self.input_ticks == 0 || self.input_arrived < INPUT_ARRIVED_MIN {

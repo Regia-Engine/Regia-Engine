@@ -38,9 +38,10 @@ impl std::error::Error for ObserveError {}
 ///
 /// The file cannot be read or is not a glTF document the importer accepts.
 pub fn observe_gltf(path: &Path) -> Result<DeliveryObservation, ObserveError> {
-    let (document, buffers, images) = gltf::import(path).map_err(|err| ObserveError {
-        message: format!("{}: {err}", path.display()),
-    })?;
+    let (document, buffers, images) =
+        crate::gltf_import::import_gltf_checked(path).map_err(|err| ObserveError {
+            message: format!("{}: {err}", path.display()),
+        })?;
     let worlds = world_matrices(&document);
     let joint_counts = skin_joint_counts(&document);
     let mut observation = DeliveryObservation {
@@ -727,5 +728,42 @@ mod tests {
             lod: (required: ["lod0"], budget_lod: "lod0", lod0_min_triangles: 1, lod0_max_triangles: 100000, chain: ["lod0"], require_decreasing: true),
         )"#;
         DeliveryContract::from_ron_str(text).expect("contract")
+    }
+
+    /// A delivery is a file from outside: what the importer refuses is an error here too.
+    #[test]
+    fn a_buffer_outside_the_project_is_an_error() {
+        let dir = regia_test_utils::unique_temp_dir("contract-observe-outside");
+        let assets = dir.join("project/assets");
+        std::fs::create_dir_all(&assets).expect("dir");
+        std::fs::write(dir.join("project").join(regia_core::brand::MANIFEST_FILE), "").expect("manifest");
+        for bin in [dir.join("outside.bin"), dir.join("project/shared.bin")] {
+            std::fs::write(bin, [0u8; 36]).expect("bin");
+        }
+        let (json, _) = mesh_json("hull", &[[0.0; 3], [1.0; 3], [2.0; 3]], "[1, 1, 1]", "");
+        let path = assets.join("a.gltf");
+        let observe = |uri: &str| {
+            std::fs::write(&path, json.replace("mesh.bin", uri)).expect("gltf");
+            observe_gltf(&path)
+        };
+        observe("../shared.bin").expect("a sibling folder of the project");
+        observe("../../outside.bin").expect_err("above the project");
+        let absolute = dir.join("outside.bin").to_string_lossy().replace('\\', "/");
+        observe(&absolute).expect_err("an absolute path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_node_cycle_is_an_error() {
+        let dir = regia_test_utils::unique_temp_dir("contract-observe-cycle");
+        let path = dir.join("cycle.gltf");
+        std::fs::write(
+            &path,
+            r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+                "nodes":[{"name":"socket_hand","children":[0]}]}"#,
+        )
+        .expect("gltf");
+        observe_gltf(&path).expect_err("a node cycle");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

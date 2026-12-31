@@ -141,7 +141,7 @@ fn list_field(
     current: String,
 ) -> Option<String> {
     let text = state.lists.entry(key).or_insert_with(|| current.clone());
-    let response = ui.text_edit_singleline(text);
+    let response = ui.add(crate::controls::floor_text_line(ui, text));
     if response.lost_focus() {
         let value = std::mem::take(text);
         state.lists.remove(key);
@@ -165,12 +165,44 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
     }
     super::live::live_tick(world, std::time::Instant::now());
     let mut still_open = true;
-    egui::Window::new(tr!("ed-mm-db-editor-motion-database", "Motion database"))
+    let saved = world
+        .get_resource::<MmDbEditor>()
+        .and_then(|editor| editor.placed_rect);
+    let screen = ctx.content_rect();
+    let screen_size = [screen.width().max(1.0), screen.height().max(1.0)];
+    let mut window = egui::Window::new(tr!("ed-mm-db-editor-motion-database", "Motion database"))
         .id(egui::Id::new("mm_db_editor_window"))
         .open(&mut still_open)
         .default_width(520.0)
-        .vscroll(true)
-        .show(ctx, |ui| contents(ui, world));
+        .vscroll(true);
+    if let Some([x, y, w, h]) = saved {
+        let (pos, size) = crate::editor_layout::clamp_window([x, y], [w, h], screen_size);
+        let off = (pos[0] - x).abs() > 0.5
+            || (pos[1] - y).abs() > 0.5
+            || (size[0] - w).abs() > 0.5
+            || (size[1] - h).abs() > 0.5;
+        window = if off {
+            window
+                .current_pos(egui::pos2(pos[0], pos[1]))
+                .default_size(egui::vec2(size[0], size[1]))
+        } else {
+            window
+                .default_pos(egui::pos2(x, y))
+                .default_size(egui::vec2(w, h))
+        };
+    }
+    let shown = window.show(ctx, |ui| contents(ui, world));
+    if let Some(inner) = &shown {
+        let rect = inner.response.rect;
+        if rect.width().is_finite()
+            && rect.height().is_finite()
+            && rect.width() > 0.0
+            && rect.height() > 0.0
+            && let Some(mut editor) = world.get_resource_mut::<MmDbEditor>()
+        {
+            editor.placed_rect = Some([rect.min.x, rect.min.y, rect.width(), rect.height()]);
+        }
+    }
     if !still_open && let Some(mut editor) = world.get_resource_mut::<MmDbEditor>() {
         editor.ui.window_open = false;
     }
@@ -185,6 +217,13 @@ pub fn contents(ui: &mut egui::Ui, world: &mut World) {
     };
     if editor.comments_moved() > 0 {
         ui.colored_label(tokens.accents.alert, super::COMMENTS_WARNING);
+    }
+    if editor.disk_conflict && crate::file_swap::keep_mine_prompt(ui) {
+        if let Err(e) = super::save_with(world, None, true) {
+            world.get_resource_or_insert_with(MmDbEditor::default).toast =
+                format!("{} ({})", e.message, e.code);
+        }
+        return;
     }
     let Some(doc) = editor.doc.clone() else {
         ui.weak(tr!(
@@ -265,7 +304,7 @@ fn file_row(ui: &mut egui::Ui, world: &mut World) {
             .map(|e| e.ui.path_field.clone())
             .unwrap_or_default();
         ui.add(
-            egui::TextEdit::singleline(&mut path)
+            crate::controls::floor_singleline(ui, &mut path)
                 .hint_text(tr!(
                     "ed-mm-db-editor-assets-anim-hero-motiondb-ron",
                     "assets/anim/hero.motiondb.ron"
@@ -300,13 +339,13 @@ fn file_row(ui: &mut egui::Ui, world: &mut World) {
             .add_enabled(can_undo, egui::Button::new(tr!("ed-mm-db-editor-undo", "Undo")))
             .clicked()
         {
-            let _ = crate::command::undo_world(world);
+            let _ = crate::command::undo_world_feedback(world);
         }
         if ui
             .add_enabled(can_redo, egui::Button::new(tr!("ed-mm-db-editor-redo", "Redo")))
             .clicked()
         {
-            let _ = crate::command::redo_world(world);
+            let _ = crate::command::redo_world_feedback(world);
         }
         if ui
             .add_enabled(
@@ -588,7 +627,13 @@ fn schema_form(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource)
             if response.drag_stopped() {
                 seal(world);
             }
-            if ui.small_button(tr!("ed-mm-db-editor-remove", "Remove")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-mm-db-editor-remove", "Remove"),
+                ))
+                .clicked()
+            {
                 apply(
                     world,
                     "remove pose joint",
@@ -600,7 +645,7 @@ fn schema_form(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource)
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.new_joint)
+            crate::controls::floor_singleline(ui, &mut state.new_joint)
                 .hint_text(tr!("ed-mm-db-editor-joint-name", "joint name"))
                 .desired_width(140.0),
         );
@@ -657,7 +702,13 @@ fn schema_form(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource)
     for (index, (left, right)) in doc.mirror_pairs.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.label(format!("{left} ↔ {right}"));
-            if ui.small_button(tr!("ed-mm-db-editor-remove", "Remove")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-mm-db-editor-remove", "Remove"),
+                ))
+                .clicked()
+            {
                 apply(
                     world,
                     "remove mirror pair",
@@ -669,12 +720,12 @@ fn schema_form(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource)
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.new_pair.0)
+            crate::controls::floor_singleline(ui, &mut state.new_pair.0)
                 .hint_text(tr!("ed-mm-db-editor-left", "left"))
                 .desired_width(100.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut state.new_pair.1)
+            crate::controls::floor_singleline(ui, &mut state.new_pair.1)
                 .hint_text(tr!("ed-mm-db-editor-right", "right"))
                 .desired_width(100.0),
         );
@@ -697,8 +748,15 @@ fn tag_table(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource) {
         ui.horizontal(|ui| {
             ui.label(name);
             let field = state.rename.entry(name.clone()).or_insert_with(|| name.clone());
-            ui.add(egui::TextEdit::singleline(field).desired_width(120.0));
-            if ui.small_button(tr!("ed-mm-db-editor-rename", "Rename")).clicked() && field != name {
+            ui.add(crate::controls::floor_singleline(ui, field).desired_width(120.0));
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-mm-db-editor-rename", "Rename"),
+                ))
+                .clicked()
+                && field != name
+            {
                 let to = field.clone();
                 apply(
                     world,
@@ -711,7 +769,13 @@ fn tag_table(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource) {
                 );
                 state.rename.clear();
             }
-            if ui.small_button(tr!("ed-mm-db-editor-remove", "Remove")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-mm-db-editor-remove", "Remove"),
+                ))
+                .clicked()
+            {
                 apply(
                     world,
                     "remove tag",
@@ -724,7 +788,7 @@ fn tag_table(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource) {
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.new_tag)
+            crate::controls::floor_singleline(ui, &mut state.new_tag)
                 .hint_text(tr!("ed-mm-db-editor-new-tag", "new tag"))
                 .desired_width(120.0),
         );
@@ -779,7 +843,13 @@ fn clip_list(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource) {
                         },
                     );
                 }
-                if ui.small_button(tr!("ed-mm-db-editor-remove", "Remove")).clicked() {
+                if ui
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-mm-db-editor-remove", "Remove"),
+                    ))
+                    .clicked()
+                {
                     apply(world, "remove clip", None, MmDbOp::RemoveClip { index });
                 }
             });
@@ -851,7 +921,7 @@ fn clip_list(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource) {
             ui.horizontal_wrapped(|ui| {
                 for tag in &entry.tags {
                     if ui
-                        .small_button(format!("{tag} ×"))
+                        .add(crate::controls::floor_button(ui, format!("{tag} ×")))
                         .on_hover_text(tr!(
                             "ed-mm-db-editor-remove-this-tag-from-the",
                             "remove this tag from the clip"
@@ -871,7 +941,7 @@ fn clip_list(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource) {
                 }
                 let field = state.chip.entry(index).or_default();
                 let response = ui.add(
-                    egui::TextEdit::singleline(field)
+                    crate::controls::floor_singleline(ui, field)
                         .hint_text(tr!("ed-mm-db-editor-tag", "+ tag"))
                         .desired_width(80.0),
                 );
@@ -888,7 +958,7 @@ fn clip_list(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource) {
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.new_clip)
+            crate::controls::floor_singleline(ui, &mut state.new_clip)
                 .hint_text(tr!("ed-mm-db-editor-file-glb-clip-name", "file.glb#clip/name"))
                 .desired_width(200.0),
         );
@@ -912,7 +982,10 @@ fn clip_list(ui: &mut egui::Ui, world: &mut World, doc: &MotionDatabaseSource) {
                 }
             });
         if ui
-            .small_button(tr!("ed-mm-db-editor-refresh", "Refresh"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-mm-db-editor-refresh", "Refresh"),
+            ))
             .clicked()
             || state.clip_choices.is_none()
         {
@@ -975,7 +1048,7 @@ fn span_controls(ui: &mut egui::Ui, world: &mut World, t: &mut super::timeline::
             }
             NewKind::Tag => {
                 ui.add(
-                    egui::TextEdit::singleline(&mut t.new_tag)
+                    crate::controls::floor_singleline(ui, &mut t.new_tag)
                         .hint_text(tr!("ed-mm-db-editor-tag-2", "tag"))
                         .desired_width(80.0),
                 );

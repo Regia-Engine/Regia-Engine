@@ -47,7 +47,8 @@ fn a_v1_meshlayers_document_reads_as_v2_without_shells() {
     assert_ne!(v1, v2);
 }
 
-/// The writer of a document with one canonical layer and one render-only shell round-trips.
+/// A v2 document reads at the current version, and the writer of a document with one canonical layer and
+/// one render-only shell round-trips.
 #[test]
 fn a_v2_meshlayers_document_with_a_shell_round_trips() {
     let text = r#"(
@@ -69,7 +70,7 @@ fn a_v2_meshlayers_document_with_a_shell_round_trips() {
         ],
     )"#;
     let doc = MeshLayersDocument::from_ron(text).unwrap();
-    assert_eq!(doc.version, 2);
+    assert_eq!(doc.version, MESH_LAYERS_FORMAT_VERSION);
     assert!(!doc.layers[0].render_only);
     assert!(doc.layers[0].cover.is_none());
     assert!(doc.layers[1].render_only);

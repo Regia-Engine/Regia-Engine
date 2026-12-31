@@ -153,6 +153,7 @@ impl FrameRenderer {
                 depth: depth_view,
                 projection: (fov_y, scene.near, scene.far),
                 frame: self.frame_index.wrapping_sub(self.cut.origin),
+                object_blur: (&self.object_blur_head, self.object_blur.rows()),
             };
             self.lens.record(d, &mut self.belt, encoder, settings, &inputs)?
         } else {
@@ -173,6 +174,7 @@ impl FrameRenderer {
             self.post = Some(Default::default());
         }
         let post = self.post.as_mut().expect("post chain");
+        post.seed_from(d, &self.post_shared);
         post.set_pre_exposure(pre_exposure);
         post.set_output_dither(self.output_dither);
         let belt = &mut self.belt;
@@ -193,6 +195,8 @@ impl FrameRenderer {
                 sgsr_output: (upscaled.is_none() && sgsr_on).then_some((width, height)),
             },
         )?;
+        // What this view's chain built is every other view's from now on.
+        post.publish_to(&mut self.post_shared);
         // The held-view reuse path hands post an HDR view the moving frames did not (the
         // converged TAAU history, the cached composite, a scratch copy): build those
         // bind groups now so the first parked frame creates none (ADR-1361).

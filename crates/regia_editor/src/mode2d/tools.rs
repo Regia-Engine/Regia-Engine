@@ -184,7 +184,7 @@ pub fn rect_cells(a: (u32, u32), b: (u32, u32), filled: bool) -> Option<Vec<(u32
     let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
     let (w, h) = (u64::from(x1 - x0) + 1, u64::from(y1 - y0) + 1);
     let count = if filled || w <= 2 || h <= 2 {
-        w * h
+        w.saturating_mul(h)
     } else {
         2 * (w + h) - 4
     };
@@ -366,6 +366,16 @@ mod tests {
         );
         assert_eq!(rect_cells((0, 0), (255, 256), true), None, "one row past the cap");
         assert_eq!(rect_cells((299, 299), (0, 0), false).map(|c| c.len()), Some(1196));
+    }
+
+    /// The cell count of the largest rectangles does not fit 64 bits: they are refused, not
+    /// counted wrong.
+    #[test]
+    fn a_rectangle_over_the_whole_coordinate_range_is_refused() {
+        let far = (u32::MAX, u32::MAX);
+        assert_eq!(rect_cells((0, 0), far, true), None);
+        assert_eq!(rect_cells((0, 0), far, false), None);
+        assert_eq!(rect_cells((0, 0), (1, u32::MAX), false), None);
     }
 
     #[test]

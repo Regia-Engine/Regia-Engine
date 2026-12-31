@@ -30,7 +30,8 @@
 //! - **Agent methods**: the built-in protocol methods ([`regia_agent::schema::METHODS`]) and the
 //!   editor's extension methods, with their parameters, result, permission and (for built-in
 //!   methods) the errors, cost and example from [`regia_agent::contract`]. A method without a
-//!   contract example gets one built from its required parameters.
+//!   contract example gets one built from its required parameters. A method's lifecycle flag
+//!   (`deprecated` or `experimental`) is that entry's badge, the same two words reflected items use.
 //! - **Reflected types** from the editor's [`AppTypeRegistry`]: components, resources and other
 //!   named types, their fields and enum variants, their doc comments, and the
 //!   [`EditorStatus`] attribute as a badge.
@@ -400,6 +401,10 @@ pub fn agent_method_entries<'a>(methods: impl IntoIterator<Item = &'a MethodSche
                 entry.details.push(format!("cost: {}", contract.cost.name()));
             }
             entry.keywords = vec![method.tool.to_owned()];
+            entry.badge = regia_agent::schema::method_lifecycle(method.name).map(|life| match life {
+                regia_agent::schema::MethodLifecycle::Deprecated => Badge::Deprecated,
+                regia_agent::schema::MethodLifecycle::Experimental => Badge::Experimental,
+            });
             let example = contract.map_or_else(|| placeholder_params(method.params), |c| c.example_json());
             entry.example = Some(call_example(method.name, example));
             entry
@@ -605,6 +610,13 @@ pub const LUA_API: &[LuaApiItem] = &[
         example: "regia.emit(\"lamp_toggled\", { on = true })",
     },
     LuaApiItem {
+        name: "regia.emit_vec3",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.emit_vec3(name, x, y, z, target?)",
+        summary: "Sends the same event as regia.emit(name, regia.vec3(x, y, z), target) without making the vector value, so a call every tick leaves no garbage.",
+        example: "regia.emit_vec3(\"wind\", 1.0, 0.0, 0.5)",
+    },
+    LuaApiItem {
         name: "regia.log",
         kind: EntryKind::LuaFunction,
         signature: "regia.log(...)",
@@ -689,6 +701,13 @@ pub const LUA_API: &[LuaApiItem] = &[
         example: "local s = regia.snapshot()\nif s then regia.log(s.leader) end",
     },
     LuaApiItem {
+        name: "regia.rules",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.rules() -> table | nil",
+        summary: "The active gameplay rules the host sends to every client, or nil before rules are set.",
+        example: "local r = regia.rules()\nif r then regia.log(r.speed) end",
+    },
+    LuaApiItem {
         name: "regia.api_version",
         kind: EntryKind::LuaField,
         signature: "regia.api_version: number",
@@ -715,6 +734,62 @@ pub const LUA_API: &[LuaApiItem] = &[
         signature: "regia.authority: \"host\" | \"presentation\"",
         summary: "The side the mod runs on.",
         example: "if regia.authority == \"host\" then regia.log(\"host\") end",
+    },
+    LuaApiItem {
+        name: "regia.positions",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.positions(entities, out?) -> out, found",
+        summary: "Reads the positions of a list of entities in one call: out[3i-2], out[3i-1], out[3i] are x, y, z of entities[i], nil for an entity that is gone.",
+        example: "local xyz, found = regia.positions(units)\nregia.log(\"found\", found)",
+    },
+    LuaApiItem {
+        name: "regia.set_positions",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.set_positions(entities, xyz) -> number",
+        summary: "Moves entities[i] to the three numbers at 3i-2 of xyz; returns how many moved. An entity whose x is nil stays.",
+        example: "regia.positions(units, xyz)\nregia.set_positions(units, xyz)",
+    },
+    LuaApiItem {
+        name: "regia.get_props",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.get_props(entities, component, key, out?) -> out, found",
+        summary: "Reads property key of a script component on a list of entities in one call: out[i] belongs to entities[i], nil when it has no such component.",
+        example: "local hp, found = regia.get_props(units, \"health\", \"hp\")",
+    },
+    LuaApiItem {
+        name: "regia.set_props",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.set_props(entities, component, key, values) -> number",
+        summary: "Sets property key of a script component to values[i] on each entities[i]; returns how many were set. A nil value leaves the property.",
+        example: "local set = regia.set_props(units, \"health\", \"hp\", hp)",
+    },
+    LuaApiItem {
+        name: "regia.spatial_index",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.spatial_index(options?) -> index",
+        summary: "Makes a grid index for regia.query_batch; options.cell is the grid edge in metres (default 16). Fill it with index:build(count, xyz, masks?, radius?).",
+        example: "local index = regia.spatial_index({ cell = 32 })\nindex:build(#units, xyz)",
+    },
+    LuaApiItem {
+        name: "regia.shared_index",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.shared_index() -> index",
+        summary: "Returns a handle to the grid index the host publishes each tick; pass it to regia.query_batch, or read a row with index:position(row).",
+        example: "local index = regia.shared_index()\nlocal out, total = regia.query_batch(index, { kind = \"nearest\", from = { 1, 2 }, radius = 50 })",
+    },
+    LuaApiItem {
+        name: "regia.query_batch",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.query_batch(index, spec, out?) -> out, total",
+        summary: "Answers many nearest, within, sector or line queries against a spatial index in one call, in query order.",
+        example: "local out, total = regia.query_batch(index, { kind = \"nearest\", from = { 1, 2 }, radius = 50 })",
+    },
+    LuaApiItem {
+        name: "regia.tune",
+        kind: EntryKind::LuaField,
+        signature: "regia.tune: { dial(options), get(id) }",
+        summary: "Live tuning dials: regia.tune.dial{ id, group, kind, value, min, max } registers one, regia.tune.get(id) reads its committed value.",
+        example: "regia.tune.dial({ id = \"car.grip\", group = \"car\", kind = \"f32\", value = 1.0, min = 0.5, max = 2.0 })\nlocal grip = regia.tune.get(\"car.grip\")",
     },
     LuaApiItem {
         name: "e:alive",
@@ -2104,6 +2179,39 @@ mod tests {
         assert_eq!(hit_json(gizmo)["badges"], json!(["experimental"]));
     }
 
+    /// Agent methods take the same deprecated and experimental badges as reflected items, from
+    /// the method lifecycle flag. A stable method has no badge.
+    #[test]
+    fn kib_agent_discovery_contracts_method_badges() {
+        let probe = MethodSchema {
+            name: "agent.lifecycle_probe",
+            tool: "",
+            description: "lifecycle fixture",
+            params: &[],
+            result: "{}",
+            mutating: false,
+            permission: Permission::Read,
+        };
+        let entries = agent_method_entries([&probe]);
+        assert_eq!(entries[0].badge, Some(Badge::Experimental));
+        assert_eq!(hit_json(&entries[0])["badges"], json!(["experimental"]));
+        let retired = MethodSchema {
+            name: "agent.lifecycle_retired",
+            tool: "",
+            description: "lifecycle fixture",
+            params: &[],
+            result: "{}",
+            mutating: false,
+            permission: Permission::Read,
+        };
+        let entries = agent_method_entries([&retired]);
+        assert_eq!(entries[0].badge, Some(Badge::Deprecated));
+        assert_eq!(hit_json(&entries[0])["badges"], json!(["deprecated"]));
+        let hello = regia_agent::schema::method("agent.hello").expect("hello");
+        let entries = agent_method_entries([hello]);
+        assert_eq!(entries[0].badge, None);
+    }
+
     #[test]
     fn hlp05_copy_example_queues_the_call_text() {
         let mut state = ApiReference::default();
@@ -2185,6 +2293,29 @@ mod tests {
         let lua = lua_entries();
         assert_eq!(lua.len(), LUA_API.len());
         assert!(lua.iter().all(|e| e.example.is_some() && !e.summary.is_empty()));
+    }
+
+    #[test]
+    fn copied_event_index_tuning_and_rules_examples_run_in_the_lua_host() {
+        let mut world = World::new();
+        world.init_resource::<AppTypeRegistry>();
+        let mut mods = regia_script_lua::LuaMods::new(1, regia_script_lua::LuaLimits::default());
+        // The shared index answers queries only after the host published rows and a tick built them;
+        // its example asks from rows 1 and 2.
+        mods.set_shared_rows(Some(regia_script_lua::SharedRows::new(vec![1, 2])))
+            .expect("the rows are valid");
+        mods.call_tick(&mut regia_script_lua::NoWorld, 1.0 / 60.0);
+        for name in ["emit_vec3", "shared_index", "tune", "rules"] {
+            let id = format!("lua:regia.{name}");
+            let copied = copy_method(&mut world, &json!({ "id": id })).expect("copy example");
+            assert_eq!(copied["id"], id);
+            let example = copied["text"].as_str().expect("Lua source");
+            assert!(example.contains(&format!("regia.{name}")), "{example}");
+            let result = mods
+                .run_chunk(&mut regia_script_lua::NoWorld, None, example)
+                .expect("scratch state");
+            assert!(result.ok, "{id}: {:?}", result.error);
+        }
     }
 
     #[test]

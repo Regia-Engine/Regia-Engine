@@ -124,18 +124,28 @@ impl std::fmt::Debug for NetProcess {
 #[cfg(feature = "ecs")]
 impl NetProcess {
     /// Runs one fixed tick: receive, apply, gameplay, send. With a [`crate::pause::NetPause`] the
-    /// pause steps first; a frozen world runs the paused pump instead (spec 124 § 7.3).
+    /// pause steps first; a frozen world runs the paused pump instead (spec 124 § 7.3). The tick
+    /// ends like `App::update`, with `World::clear_trackers`.
     pub fn tick(&mut self) {
-        net_receive(&mut self.world);
+        use regia_core::memory::{CallFrame, scoped_frame};
+        static RECEIVE: CallFrame = CallFrame::new("net_receive");
+        static APPLY: CallFrame = CallFrame::new("net_apply");
+        static GAMEPLAY: CallFrame = CallFrame::new("gameplay");
+        static PREDICT: CallFrame = CallFrame::new("net_predict");
+        static SEND: CallFrame = CallFrame::new("net_send");
+        scoped_frame(&RECEIVE, || net_receive(&mut self.world));
         if crate::pause::net_pause_before_tick(&mut self.world) {
             crate::pause::net_pause_paused_pump(&mut self.world);
-            return;
+        } else {
+            scoped_frame(&APPLY, || net_apply(&mut self.world));
+            scoped_frame(&GAMEPLAY, || self.gameplay.run(&mut self.world));
+            scoped_frame(&PREDICT, || crate::predict::net_predict(&mut self.world));
+            scoped_frame(&SEND, || net_send(&mut self.world));
+            crate::pause::net_pause_after_tick(&mut self.world);
         }
-        net_apply(&mut self.world);
-        self.gameplay.run(&mut self.world);
-        crate::predict::net_predict(&mut self.world);
-        net_send(&mut self.world);
-        crate::pause::net_pause_after_tick(&mut self.world);
+        // The end of an `App::update`: removed-component buffers keep two ticks of removals.
+        // Without it every despawn's entries stay in the world for the life of the process.
+        self.world.clear_trackers();
     }
 }
 
@@ -197,6 +207,41 @@ pub struct LoopbackHub {
 /// spec 72 § 13). Off by default; the bytes are the same either way, which is what that test shows.
 pub fn set_serial_gather(on: bool) {
     crate::dense::set_serial(on);
+}
+
+#[cfg(feature = "ecs")]
+/// Splits the gather's per-connection stages as if the compute pool had `workers` threads
+/// (counts above [`crate::relevance::MAX_RELEVANCE_THREADS`] plan as that many). `0`, the
+/// default, plans for the pool's own count with the relevance pipeline and runs the stages in one
+/// chunk on the calling thread without it. Only how the work is split into tasks changes; the
+/// bytes are the same for every count.
+pub fn set_gather_workers(workers: usize) {
+    crate::dense::set_workers(workers);
+}
+
+#[cfg(feature = "ecs")]
+/// Without the relevance pipeline, lets the calling thread and compute-pool helpers claim the
+/// gather's connections one at a time while on (the default); off assembles them in one chunk on
+/// the calling thread. A worker count from [`set_gather_workers`] or [`set_serial_gather`] takes
+/// precedence. The bytes are the same either way.
+pub fn set_claim_gather(on: bool) {
+    crate::dense::set_claim(on);
+}
+
+#[cfg(feature = "ecs")]
+/// Shares an encoded update record between connections that hold the same copy of an entity
+/// while on (the default; without the relevance pipeline). Off encodes every record for its own
+/// connection; the bytes are the same either way.
+pub fn set_record_cache(on: bool) {
+    crate::replication::set_record_cache(on);
+}
+
+#[cfg(feature = "ecs")]
+/// Each connection's commit reads a shared update or spawn record ([`set_record_cache`]) in place
+/// while on (the default). Off copies the record once per connection that places it; the bytes are the
+/// same either way.
+pub fn set_commit_share(on: bool) {
+    crate::replication::set_commit_share(on);
 }
 
 #[cfg(feature = "ecs")]
@@ -724,6 +769,94 @@ pub mod state_frame_fuzz {
         FRAMES.get_or_init(record)
     }
 
+    /// Records the `STATE` frames of a spawn burst that goes as template references (ADR-16196):
+    /// the server offers them and spawns one entity first, so the client's acknowledgment
+    /// negotiates protocol 5, then three
+    /// entities in one tick (a full spawn record and two references, one with the template's
+    /// component entries and one with its own), then deltas. Four ids, within
+    /// [`scratch_world`]'s cap. Deterministic: no wall clock, a fixed seed.
+    pub fn record_templates() -> Vec<Vec<u8>> {
+        let mut hub = LoopbackHub::new(NetMode::DedicatedServer, 0x7e3b1a7e, setup);
+        let client = hub.add_client();
+        let mut rep = hub
+            .server
+            .world
+            .resource_mut::<crate::replication::ServerReplication>();
+        rep.set_wire(PeerId(1), crate::replication::ConnWire::Acked);
+        rep.set_offer_spawn_templates(true);
+        hub.server
+            .world
+            .spawn((Replicated::default(), FuzzHp { hp: 3, armor: 0 }));
+        hub.run(6);
+        let w = &mut hub.server.world;
+        let burst: Vec<Entity> = [(1.0, 5u32), (2.5, 5), (-3.0, 11)]
+            .into_iter()
+            .map(|(x, hp)| {
+                w.spawn((
+                    Replicated::default(),
+                    Transform::from_translation(Vec3::new(x, 0.0, 4.0)),
+                    FuzzHp { hp, armor: 1 },
+                    FuzzHeat { temp: 20.0 },
+                ))
+                .id()
+            })
+            .collect();
+        hub.run(2);
+        for step in 0..8u32 {
+            let w = &mut hub.server.world;
+            if let Some(mut t) = burst
+                .get(step as usize % 3)
+                .and_then(|e| w.get_mut::<Transform>(*e))
+            {
+                t.translation.y += 0.5;
+            }
+            hub.run(1);
+        }
+        hub.client_logs[client]
+            .iter()
+            .filter(|(_, d)| d.bytes.first() == Some(&TAG_STATE))
+            .map(|(_, d)| d.bytes.clone())
+            .collect()
+    }
+
+    /// The template recording, recorded once per process.
+    pub fn recorded_templates() -> &'static [Vec<u8>] {
+        static FRAMES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+        FRAMES.get_or_init(record_templates)
+    }
+
+    /// The index of the template recording's largest frame: the burst with its references.
+    fn template_burst() -> usize {
+        recorded_templates()
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, f)| f.len())
+            .map_or(0, |(i, _)| i)
+    }
+
+    /// The `regia_agent` registry's fixture for the template references (ADR-16196): the template
+    /// recording's burst frame.
+    pub fn fixture_templates() -> Vec<u8> {
+        recorded_templates()
+            .get(template_burst())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The `regia_agent` registry's loader for [`fixture_templates`]: applies `bytes` after the
+    /// template recording's frames before the burst, in a fresh scratch world.
+    ///
+    /// # Errors
+    /// The client refused the frame, or a bound broke.
+    pub fn load_templates(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let frames = recorded_templates();
+        let at = template_burst().min(frames.len());
+        match apply_after(&frames[..at], bytes, &[])? {
+            true => Ok(Vec::new()),
+            false => Err("the client refused the frame".into()),
+        }
+    }
+
     /// A fresh client world with [`setup`]'s registry. Its cap is the smallest the recording
     /// fits — four ids get spawn records (three live ones plus the copy whose despawn notice
     /// travels on the reliable tick frame, never in a `STATE` frame, so its ring stays) — so
@@ -980,7 +1113,18 @@ pub mod state_frame_fuzz {
     /// # Errors
     /// The first failure.
     pub fn run(seed: u64, iterations: usize) -> Result<Report, Box<Failure>> {
-        let frames = recorded();
+        run_on(recorded(), seed, iterations)
+    }
+
+    /// [`run`] over the template recording ([`recorded_templates`]).
+    ///
+    /// # Errors
+    /// The first failure.
+    pub fn run_templates(seed: u64, iterations: usize) -> Result<Report, Box<Failure>> {
+        run_on(recorded_templates(), seed, iterations)
+    }
+
+    fn run_on(frames: &[Vec<u8>], seed: u64, iterations: usize) -> Result<Report, Box<Failure>> {
         let mut report = Report::default();
         if frames.is_empty() {
             return Ok(report);

@@ -288,6 +288,8 @@ impl FrameRenderer {
         if self.cache_trim_pending || self.frame_index.is_multiple_of(super::EVICT_SWEEP_EVERY) {
             let pressure = std::mem::take(&mut self.cache_trim_pending);
             self.evict(self.frame_index, pressure);
+        } else if self.frame_index.is_multiple_of(super::DEAD_MATERIAL_REAP_EVERY) {
+            self.reap_dead_materials(self.frame_index);
         }
     }
 

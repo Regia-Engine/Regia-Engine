@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
@@ -514,7 +514,7 @@ impl BakeJob {
         args: &[OsString],
         cwd: Option<&Path>,
     ) -> Result<Self, BakeFailure> {
-        let mut command = Command::new(program);
+        let mut command = regia_core::program::command_at(program);
         command
             .args(args)
             .stdin(Stdio::null())
@@ -980,7 +980,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut BakePanel, project: Option<&Path>) {
             "probe volume · regia bake-gi"
         ));
         if ui
-            .small_button(tr!("ed-bake-runner-refresh", "Refresh"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-bake-runner-refresh", "Refresh"),
+            ))
             .clicked()
         {
             panel.descriptions = None;
@@ -1014,7 +1017,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut BakePanel, project: Option<&Path>) {
             let hint = default_out(&resolve_scene(&panel.scene, project), project)
                 .map_or_else(|| "<scene>.fgiv".to_string(), |out| out.display().to_string());
             ui.add(
-                egui::TextEdit::singleline(&mut panel.out)
+                crate::controls::floor_singleline(ui, &mut panel.out)
                     .hint_text(hint)
                     .desired_width(260.0),
             );
@@ -1095,13 +1098,17 @@ fn draw_state(ui: &mut egui::Ui, panel: &BakePanel) {
             }
         },
         BakeState::Succeeded(summary) => {
+            let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Ok, GOOD);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Ok, GOOD),
-                if summary.dry_run {
-                    "Description is valid"
-                } else {
-                    "Bake finished"
-                },
+                kib_status_color_1,
+                crate::controls::status_line(
+                    crate::theme::Tone::Ok,
+                    if summary.dry_run {
+                        "Description is valid"
+                    } else {
+                        "Bake finished"
+                    },
+                ),
             );
             egui::Grid::new("bake-summary")
                 .num_columns(2)

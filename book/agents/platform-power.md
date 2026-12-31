@@ -16,6 +16,8 @@ Linux, with `dir` omitted, reads `/sys/class/power_supply` (`LINUX_POWER_SUPPLY_
 
 Android reads the sticky `ACTION_BATTERY_CHANGED` intent (`BatteryManager` extras `EXTRA_PRESENT`, `EXTRA_PLUGGED`, `EXTRA_LEVEL`, `EXTRA_SCALE`, `EXTRA_STATUS`). A present battery stays `battery` while the device is plugged in. Percent is `level * 100 / scale` when that integer is 0 through 100. Absent and plugged is `ac` with a null percent. A JNI failure answers `unknown` and is not `power_unavailable`.
 
+FreeBSD reads the `hw.acpi.battery.units`, `hw.acpi.battery.life` and `hw.acpi.acline` sysctls. A machine with a battery is `battery` while it charges too, and `percent` is null when the battery does not report its charge. Without a battery, a connected AC adapter is `ac`. A machine without these sysctls is `unknown`.
+
 Windows, macOS, and other hosts answer `source` `unknown`, `percent` null, and `low_power` false. They do not open a device.
 
 Passing `dir` reads that directory on every host and does not open the host class path. Tests use a temporary directory. `dir` must lie under the allowed roots of [Safety](safety.md) (the project, the temp directory or an `output_roots` entry; no `..` or symlink leading out, no `\\host\share` form), and only regular files in it are read, so a FIFO cannot block the call (ADR-5869). An empty `dir` or one holding NUL still answers `power_unavailable`.

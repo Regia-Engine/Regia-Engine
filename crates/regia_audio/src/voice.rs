@@ -19,7 +19,7 @@ use regia_core::clock::Instant;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -163,10 +163,13 @@ const MIN_SLOT_FILL: usize = SLOT_CAP / 2;
 /// Most slots in one ring (slot indices are `u16`): 32 MiB of samples. A buffer longer than
 /// `MAX_SLOTS × MIN_SLOT_FILL` frames (about 21 s at 192 kHz) keeps that much.
 const MAX_SLOTS: usize = 1 << 16;
-/// Mono scratch reserved for the device callback. A larger callback grows it once.
+/// Mono scratch reserved for the device callback. A larger callback is converted in parts.
 const SCRATCH_CAP: usize = 8192;
 
 /// Preallocated single-producer ring of mono blocks. Publishing a block sends one slot index.
+///
+/// The device callback only `try_lock`s. A busy scratch buffer or slot records a fade from the
+/// last published sample and returns; it does not wait, and it does not grow a buffer.
 struct CaptureRing {
     slots: Vec<Mutex<Vec<f32>>>,
     free_tx: Sender<u16>,
@@ -174,6 +177,10 @@ struct CaptureRing {
     ready_tx: Sender<u16>,
     ready_rx: Receiver<u16>,
     scratch: Mutex<Vec<f32>>,
+    /// Last sample stored in a slot, so a miss can fade from it.
+    last_sample: AtomicU32,
+    /// Fade written when a callback lock misses. Reserved to [`SCRATCH_CAP`].
+    miss_fade: Mutex<Vec<f32>>,
 }
 
 impl CaptureRing {
@@ -191,10 +198,13 @@ impl CaptureRing {
         let mut scratch = Vec::new();
         scratch.reserve_exact(SCRATCH_CAP);
         let scratch = Mutex::new(scratch);
+        let mut fade = Vec::new();
+        fade.reserve_exact(SCRATCH_CAP);
+        let miss_fade = Mutex::new(fade);
         // Lock every mutex once here, off the device thread: where std's `Mutex` is a pthread mutex
         // (macOS and the other non-futex Unix targets) its OS lock is boxed on the first lock, which
         // would otherwise allocate inside the device callback (ADR-5550).
-        for mutex in slots.iter().chain(std::iter::once(&scratch)) {
+        for mutex in slots.iter().chain([&scratch, &miss_fade]) {
             drop(mutex.lock());
         }
         Self {
@@ -204,6 +214,21 @@ impl CaptureRing {
             ready_tx,
             ready_rx,
             scratch,
+            last_sample: AtomicU32::new(0),
+            miss_fade,
+        }
+    }
+
+    fn write_miss_fade(&self, frames: usize, from: f32) {
+        let n = frames.min(SCRATCH_CAP);
+        match self.miss_fade.try_lock() {
+            Ok(mut buf) => {
+                crate::rt_handoff::paint_mono_fade(&mut buf, from, n);
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                crate::rt_handoff::paint_mono_fade(&mut poisoned.into_inner(), from, n);
+            }
+            Err(TryLockError::WouldBlock) => {}
         }
     }
 
@@ -215,23 +240,38 @@ impl CaptureRing {
         convert: fn(T) -> f32,
         shared: &CaptureShared,
     ) {
-        let mut scratch = {
-            let mut guard = self.scratch.lock().unwrap_or_else(|poison| poison.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        scratch.clear();
         let channels = channels.max(1);
-        for group in data.chunks(channels) {
-            let mono = group.iter().copied().map(convert).sum::<f32>() / group.len() as f32;
-            scratch.push(if mono.is_finite() { mono } else { 0.0 });
+        let frames = data.len() / channels;
+        let mut scratch = match self.scratch.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                crate::rt_handoff::note_miss();
+                crate::rt_handoff::note_fade();
+                let from = load_f32(&self.last_sample);
+                self.write_miss_fade(frames, from);
+                store_f32(&self.last_sample, 0.0);
+                return;
+            }
+        };
+        shared.publishes.fetch_add(1, Ordering::Relaxed);
+        for part in data.chunks(channels.saturating_mul(SCRATCH_CAP)) {
+            scratch.clear();
+            for group in part.chunks(channels) {
+                let mono = group.iter().copied().map(convert).sum::<f32>() / group.len() as f32;
+                scratch.push(if mono.is_finite() { mono } else { 0.0 });
+            }
+            self.publish_slots(shared, &scratch);
         }
-        self.publish_block(shared, &scratch);
-        *self.scratch.lock().unwrap_or_else(|poison| poison.into_inner()) = scratch;
     }
 
     /// One callback: one publish, split across slots only when it is longer than [`SLOT_CAP`].
     fn publish_block(&self, shared: &CaptureShared, mono: &[f32]) {
         shared.publishes.fetch_add(1, Ordering::Relaxed);
+        self.publish_slots(shared, mono);
+    }
+
+    fn publish_slots(&self, shared: &CaptureShared, mono: &[f32]) {
         for chunk in mono.chunks(SLOT_CAP) {
             self.publish_slot(shared, chunk);
         }
@@ -249,12 +289,31 @@ impl CaptureRing {
             shared.dropped.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             return;
         };
-        let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = match slot.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                crate::rt_handoff::note_miss();
+                crate::rt_handoff::note_fade();
+                let from = load_f32(&self.last_sample);
+                self.write_miss_fade(chunk.len(), from);
+                store_f32(&self.last_sample, 0.0);
+                let _ = self.free_tx.try_send(index);
+                return;
+            }
+        };
         guard.clear();
         for &sample in chunk {
             let sample = if sample.is_finite() { sample } else { 0.0 };
             note_level(shared, sample);
-            guard.push(sample);
+            if guard.len() < guard.capacity() {
+                guard.push(sample);
+            } else {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if let Some(&last) = guard.last() {
+            store_f32(&self.last_sample, last);
         }
         drop(guard);
         if self.ready_tx.try_send(index).is_err() {
@@ -271,11 +330,16 @@ impl CaptureRing {
         let Ok(index) = self.ready_rx.try_recv() else {
             return None;
         };
-        let len = self
-            .slots
-            .get(index as usize)
-            .map(|slot| slot.lock().unwrap_or_else(|poison| poison.into_inner()).len())
-            .unwrap_or(0);
+        let len = match self.slots.get(index as usize).map(|slot| slot.try_lock()) {
+            Some(Ok(guard)) => guard.len(),
+            Some(Err(TryLockError::Poisoned(poisoned))) => poisoned.into_inner().len(),
+            Some(Err(TryLockError::WouldBlock)) => {
+                crate::rt_handoff::note_miss();
+                crate::rt_handoff::note_fade();
+                0
+            }
+            None => 0,
+        };
         shared.dropped.fetch_add(len as u64, Ordering::Relaxed);
         Some(index)
     }
@@ -351,13 +415,23 @@ fn open_stream(settings: &VoiceCaptureSettings) -> Result<OpenStream, AudioError
         sample_rate,
         buffer_size: cpal::BufferSize::Default,
     };
-    open_stream_on(
-        &device,
-        device_name,
-        config,
-        default_config.sample_format(),
-        settings.buffer_secs,
-    )
+    let format = default_config.sample_format();
+    let own: cpal::StreamConfig = default_config.into();
+    let stream = open_stream_on(&device, device_name.clone(), config, format, settings.buffer_secs);
+    match stream {
+        // The rate may be supported in another format only, and a device of many channels may refuse
+        // two: its own configuration is the one it must open with.
+        Err(error) if (config.channels, config.sample_rate) != (own.channels, own.sample_rate) => {
+            tracing::warn!(
+                target: "regia_audio",
+                "the input stream did not open at {} Hz with {} channels ({error}); using the device's own configuration",
+                config.sample_rate,
+                config.channels
+            );
+            open_stream_on(&device, device_name, own, format, settings.buffer_secs)
+        }
+        stream => stream,
+    }
 }
 
 /// Builds and starts the capture stream on `device`: the callback runs the stream-thread hook
@@ -999,9 +1073,21 @@ impl SharedPlacement {
         self.seq.fetch_add(1, Ordering::Release);
     }
 
-    /// The placement published most recently: re-reads while a store is in flight.
+    /// The placement published most recently: re-reads while a store is in flight. For the game
+    /// thread, whose own stores are never in flight here.
     fn load(&self) -> VoicePlacement {
         loop {
+            if let Some(placement) = self.try_load() {
+                return placement;
+            }
+        }
+    }
+
+    /// [`Self::load`] in a few tries. `None` when a store stayed in flight: its thread may have
+    /// lost its time slice, and the audio thread must not wait for that.
+    fn try_load(&self) -> Option<VoicePlacement> {
+        const TRIES: u32 = 8;
+        for _ in 0..TRIES {
             let seen = self.seq.load(Ordering::Acquire);
             let tag = self.tag.load(Ordering::Relaxed);
             let gain = self.gain.load(Ordering::Relaxed);
@@ -1012,7 +1098,7 @@ impl SharedPlacement {
             // placement on a weakly ordered CPU (Android aarch64).
             fence(Ordering::Acquire);
             if seen.is_multiple_of(2) && seen == self.seq.load(Ordering::Acquire) {
-                return match tag {
+                return Some(match tag {
                     TAG_CENTER => VoicePlacement::Center,
                     TAG_UNRESOLVED => VoicePlacement::Unresolved,
                     _ => VoicePlacement::Spatial {
@@ -1020,10 +1106,11 @@ impl SharedPlacement {
                         pan: f32::from_bits(pan),
                         cutoff_hz: (cutoff != NO_CUTOFF).then(|| f64::from_bits(cutoff)),
                     },
-                };
+                });
             }
             std::hint::spin_loop();
         }
+        None
     }
 }
 
@@ -1078,10 +1165,41 @@ pub struct VoiceStreamSnapshot {
     pub running: bool,
 }
 
+/// Chunks waiting between the pushing and the audio thread, and chunks the sound queues itself.
+const STREAM_CHUNKS: usize = 128;
+
+/// The way back for the samples of a consumed chunk: the audio thread hands them over, and the
+/// next push frees them. The sound keeps a receiver, so handing over never meets a closed channel.
+#[derive(Clone)]
+struct ChunkReturn {
+    sender: Sender<Arc<[f32]>>,
+    receiver: Receiver<Arc<[f32]>>,
+}
+
+impl ChunkReturn {
+    fn new() -> Self {
+        // Every chunk that can be consumed between two pushes: a full channel, a full queue and
+        // the one playing.
+        let (sender, receiver) = bounded(2 * STREAM_CHUNKS + 1);
+        Self { sender, receiver }
+    }
+
+    /// Hands consumed samples over (audio thread).
+    fn hand_over(&self, samples: Arc<[f32]>) {
+        let _ = self.sender.try_send(samples);
+    }
+
+    /// Frees what was handed over (pushing thread).
+    fn free(&self) {
+        while self.receiver.try_recv().is_ok() {}
+    }
+}
+
 /// A kira sound data that plays [`VoiceChunk`]s with jitter buffering and linear resampling.
 pub struct VoiceStreamData {
     sender: Sender<VoiceChunk>,
     receiver: Receiver<VoiceChunk>,
+    returned: ChunkReturn,
     stats: Arc<VoiceStreamStats>,
     placement: Arc<SharedPlacement>,
     prebuffer_frames: usize,
@@ -1091,6 +1209,7 @@ pub struct VoiceStreamData {
 /// The game-side control of a playing voice stream: push chunks, read stats, stop.
 pub struct VoiceStreamHandle {
     sender: Sender<VoiceChunk>,
+    returned: ChunkReturn,
     stats: Arc<VoiceStreamStats>,
     placement: Arc<SharedPlacement>,
 }
@@ -1102,10 +1221,11 @@ impl VoiceStreamData {
     /// starts unplaced ([`VoicePlacement::Center`]: flat, centred); see
     /// [`VoiceStreamHandle::set_placement`] and [`VoiceStreamAnchor`].
     pub fn new(prebuffer_ms: u32, capture_rate: u32) -> Self {
-        let (sender, receiver) = bounded(128);
+        let (sender, receiver) = bounded(STREAM_CHUNKS);
         Self {
             sender,
             receiver,
+            returned: ChunkReturn::new(),
             stats: Arc::new(VoiceStreamStats {
                 running: AtomicBool::new(true),
                 ..VoiceStreamStats::default()
@@ -1122,6 +1242,7 @@ impl VoiceStreamData {
     pub fn early_handle(&self) -> VoiceStreamHandle {
         VoiceStreamHandle {
             sender: self.sender.clone(),
+            returned: self.returned.clone(),
             stats: Arc::clone(&self.stats),
             placement: Arc::clone(&self.placement),
         }
@@ -1135,20 +1256,23 @@ impl SoundData for VoiceStreamData {
     fn into_sound(mut self) -> Result<(Box<dyn Sound>, Self::Handle), Self::Error> {
         let handle = VoiceStreamHandle {
             sender: std::mem::replace(&mut self.sender, bounded(1).0),
+            returned: self.returned.clone(),
             stats: Arc::clone(&self.stats),
             placement: Arc::clone(&self.placement),
         };
         Ok((
             Box::new(VoiceStreamSound {
                 receiver: self.receiver,
+                returned: self.returned,
                 stats: self.stats,
                 placement: self.placement,
                 prebuffer_frames: self.prebuffer_frames,
                 capture_rate: self.capture_rate,
-                queue: VecDeque::with_capacity(128),
+                queue: VecDeque::with_capacity(STREAM_CHUNKS),
                 current: None,
                 carry: 0.0,
                 primed: false,
+                placed: VoicePlacement::Center,
                 gains: [1.0, 1.0],
                 low_pass: 0.0,
             }),
@@ -1161,6 +1285,7 @@ impl VoiceStreamHandle {
     /// Pushes decoded frames. `captured_at` timestamps the chunk for latency measurement
     /// (pass the capture time; `None` skips the measurement for that chunk).
     pub fn push(&self, samples: Arc<[f32]>, captured_at: Option<Instant>) {
+        self.returned.free();
         let _ = self.stats.chunks_pushed.fetch_add(1, Ordering::Relaxed);
         if self.sender.try_send(VoiceChunk { samples, captured_at }).is_err() {
             let _ = self.stats.chunks_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1204,6 +1329,7 @@ impl VoiceStreamHandle {
 /// and pans/attenuates per the shared placement.
 struct VoiceStreamSound {
     receiver: Receiver<VoiceChunk>,
+    returned: ChunkReturn,
     stats: Arc<VoiceStreamStats>,
     placement: Arc<SharedPlacement>,
     prebuffer_frames: usize,
@@ -1212,6 +1338,8 @@ struct VoiceStreamSound {
     current: Option<(Arc<[f32]>, f64)>,
     carry: f64,
     primed: bool,
+    /// The placement last read, kept while a store is in flight.
+    placed: VoicePlacement,
     /// The `(left, right)` gains of the last rendered sample (start flat).
     gains: [f32; 2],
     /// The one-pole low-pass state for an air-absorption cutoff.
@@ -1256,7 +1384,9 @@ impl VoiceStreamSound {
             let len = samples.len() as f64;
             if *pos >= len {
                 self.carry = *pos - len;
-                self.current = None;
+                if let Some((played, _)) = self.current.take() {
+                    self.returned.hand_over(played);
+                }
                 continue;
             }
             let index = *pos as usize;
@@ -1292,7 +1422,9 @@ impl VoiceStreamSound {
         while let Ok(chunk) = self.receiver.try_recv() {
             if self.queue.len() >= self.queue.capacity() {
                 // Full: drop the oldest queued chunk (keeps latency bounded) and count it.
-                self.queue.pop_front();
+                if let Some(oldest) = self.queue.pop_front() {
+                    self.returned.hand_over(oldest.samples);
+                }
                 let _ = self.stats.chunks_dropped.fetch_add(1, Ordering::Relaxed);
             }
             self.queue.push_back(chunk);
@@ -1313,7 +1445,10 @@ impl VoiceStreamSound {
         // 3D positioning (spec 16 § 3b): read the placement once per batch and ramp the gains
         // linearly to its target, so the batch's last sample sits on the target and the next
         // batch holds it exactly.
-        let (target, cutoff_hz) = placement_target(self.placement.load());
+        if let Some(placement) = self.placement.try_load() {
+            self.placed = placement;
+        }
+        let (target, cutoff_hz) = placement_target(self.placed);
         let n = out.len().max(1) as f32;
         let gstep = [(target[0] - self.gains[0]) / n, (target[1] - self.gains[1]) / n];
         // One-pole low-pass: a = 1 - e^(-2πfc/rate), the same coefficient the voice-chat speaker
@@ -1609,6 +1744,7 @@ mod tests {
         assert_eq!(data.capture_rate, 1.0);
         let mut sound = VoiceStreamSound {
             receiver: data.receiver.clone(),
+            returned: ChunkReturn::new(),
             stats: Arc::clone(&data.stats),
             placement: Arc::clone(&data.placement),
             prebuffer_frames: 0,
@@ -1617,6 +1753,7 @@ mod tests {
             current: Some((Arc::from(vec![0.5_f32]), 0.0)),
             carry: 0.0,
             primed: true,
+            placed: VoicePlacement::Center,
             gains: [1.0, 1.0],
             low_pass: 0.0,
         };
@@ -1629,6 +1766,7 @@ mod tests {
         let data = VoiceStreamData::new(0, 48_000);
         VoiceStreamSound {
             receiver: data.receiver.clone(),
+            returned: ChunkReturn::new(),
             stats: Arc::clone(&data.stats),
             placement: Arc::clone(&data.placement),
             prebuffer_frames: 0,
@@ -1643,6 +1781,7 @@ mod tests {
             current: None,
             carry: 0.0,
             primed: true,
+            placed: VoicePlacement::Center,
             gains: [1.0, 1.0],
             low_pass: 0.0,
         }
@@ -1676,6 +1815,7 @@ mod tests {
         let data = VoiceStreamData::new(0, 48_000);
         let handle = VoiceStreamHandle {
             sender: data.sender.clone(),
+            returned: data.returned.clone(),
             stats: Arc::clone(&data.stats),
             placement: Arc::clone(&data.placement),
         };
@@ -1913,6 +2053,80 @@ mod tests {
         assert_eq!(vad.window_frames(), 882);
     }
 
+    fn assert_mono_fade(from: f32, samples: &[f32]) {
+        assert!(samples.len() >= 2, "fade has more than one sample");
+        let mut prev = from;
+        let limit = from.abs() / samples.len() as f32 + 1.0e-4;
+        for (i, sample) in samples.iter().enumerate() {
+            let step = (sample - prev).abs();
+            assert!(step <= limit, "step {step} at {i} exceeds {limit}");
+            prev = *sample;
+        }
+        assert!(samples[0].abs() > from.abs() * 0.5);
+        assert!(samples[samples.len() - 1].abs() < 0.05);
+    }
+
+    #[test]
+    fn capture_fades_when_scratch_is_held() {
+        let ring = CaptureRing::new(4_800);
+        let shared = CaptureShared::default();
+        ring.push_converted(&[0.8f32; 32], 1, |sample| sample, &shared);
+        let guard = ring.scratch.lock().expect("scratch");
+        let before = crate::rt_handoff::rt_stats();
+        ring.push_converted(&[0.8f32; 32], 1, |sample| sample, &shared);
+        let fade = ring.miss_fade.lock().expect("fade").clone();
+        assert_mono_fade(0.8, &fade);
+        let after = crate::rt_handoff::rt_stats();
+        assert!(after.misses > before.misses);
+        assert!(after.fades > before.fades);
+        drop(guard);
+    }
+
+    #[test]
+    fn capture_fades_when_another_thread_holds_scratch() {
+        let ring = Arc::new(CaptureRing::new(4_800));
+        let shared = CaptureShared::default();
+        ring.push_converted(&[0.8f32; 16], 1, |sample| sample, &shared);
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let ring_holder = Arc::clone(&ring);
+        let entered_holder = Arc::clone(&entered);
+        let release_holder = Arc::clone(&release);
+        let holder = std::thread::spawn(move || {
+            let guard = ring_holder.scratch.lock().expect("scratch");
+            entered_holder.store(true, Ordering::Release);
+            while !release_holder.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            drop(guard);
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        ring.push_converted(&[0.8f32; 32], 1, |sample| sample, &shared);
+        let fade = ring.miss_fade.lock().expect("fade").clone();
+        assert_mono_fade(0.8, &fade);
+        release.store(true, Ordering::Release);
+        holder.join().expect("holder thread");
+    }
+
+    #[test]
+    fn capture_fades_when_a_slot_is_held() {
+        let ring = CaptureRing::new(128);
+        let shared = CaptureShared::default();
+        ring.push_converted(&[0.8f32; 8], 1, |sample| sample, &shared);
+        let mut held = Vec::new();
+        for slot in &ring.slots {
+            held.push(slot.lock().expect("slot"));
+        }
+        let before = crate::rt_handoff::rt_stats();
+        ring.push_converted(&[0.8f32; 32], 1, |sample| sample, &shared);
+        let fade = ring.miss_fade.lock().expect("fade").clone();
+        assert_mono_fade(0.8, &fade);
+        assert!(crate::rt_handoff::rt_stats().misses > before.misses);
+        drop(held);
+    }
+
     #[test]
     fn vad_survives_non_finite_frames() {
         let mut vad = VoiceActivity::new(VadSettings::default());
@@ -2070,5 +2284,95 @@ mod tests {
         // First frames interpolate near zero, later frames rise.
         assert!(out[0].left < out[23].left, "ramp rises across the render");
         assert!(out[23].left > 0.0);
+    }
+
+    /// The writer can lose its time slice with a store half done: the audio thread renders on with
+    /// the placement it had.
+    #[test]
+    fn a_render_does_not_wait_for_a_half_written_placement() {
+        let placement = Arc::new(SharedPlacement::new());
+        placement.store(VoicePlacement::Spatial {
+            gain: 1.0,
+            pan: -1.0,
+            cutoff_hz: None,
+        });
+        let packet = vec![0.5_f32; 480];
+        let mut sound = stream(&[&packet, &packet]);
+        sound.placement = Arc::clone(&placement);
+        let mut out = vec![Frame::ZERO; 64];
+        sound.render(&mut out, 1.0 / 48_000.0);
+        placement.seq.fetch_add(1, Ordering::Release);
+        let (done, rendered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            sound.render(&mut out, 1.0 / 48_000.0);
+            let _ = done.send(out);
+        });
+        let out = rendered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the render returns while a store is in flight");
+        assert!(out[63].left > 0.4 && out[63].right < 1e-3, "{:?}", out[63]);
+    }
+
+    /// The audio thread frees no chunk: a played or an evicted one goes back to the pushing thread.
+    #[test]
+    fn played_chunks_are_freed_by_the_pushing_thread() {
+        let data = VoiceStreamData::new(0, 48_000);
+        let handle = data.early_handle();
+        let mut chunks = Vec::new();
+        let push = |handle: &VoiceStreamHandle, chunks: &mut Vec<std::sync::Weak<[f32]>>| {
+            let samples: Arc<[f32]> = Arc::from(vec![0.25_f32; 48]);
+            chunks.push(Arc::downgrade(&samples));
+            handle.push(samples, None);
+        };
+        let (mut sound, played) = match data.into_sound() {
+            Ok(sound) => sound,
+            Err(never) => match never {},
+        };
+        let info = kira::info::MockInfoBuilder::new().build();
+        // Two full channels with no output frame between them: the second evicts the first.
+        for _ in 0..2 {
+            for _ in 0..128 {
+                push(&handle, &mut chunks);
+            }
+            sound.process(&mut [], 1.0 / 48_000.0, &info);
+        }
+        let mut out = vec![Frame::ZERO; 48 * 200];
+        sound.process(&mut out, 1.0 / 48_000.0, &info);
+        assert_eq!(handle.stats().buffered_frames, 0, "every chunk was consumed");
+        let alive =
+            |chunks: &[std::sync::Weak<[f32]>]| chunks.iter().filter(|c| c.strong_count() > 0).count();
+        assert_eq!(
+            alive(&chunks),
+            256,
+            "the callback freed a chunk it played or evicted"
+        );
+        push(&played, &mut chunks);
+        assert_eq!(alive(&chunks), 1, "the next push frees the played ones");
+    }
+
+    /// A callback longer than the scratch buffer is one publish, whole and in order, and does not
+    /// grow the buffer on the device's thread.
+    #[test]
+    fn a_very_long_callback_keeps_the_scratch_buffer() {
+        let ring = CaptureRing::new(48_000);
+        let shared = CaptureShared::default();
+        let capacity = lock_scratch(&ring);
+        let stereo: Vec<f32> = (0..40_000).map(|i| (i / 2) as f32 / 20_000.0).collect();
+        ring.push_converted(&stereo, 2, |s| s, &shared);
+        assert_eq!(lock_scratch(&ring), capacity);
+        assert_eq!(shared.publishes.load(Ordering::Relaxed), 1);
+        let mut out = Vec::new();
+        ring.drain_into(&mut out);
+        assert_eq!(out.len(), 20_000);
+        assert!(out.iter().enumerate().all(|(i, s)| *s == i as f32 / 20_000.0));
+        // A partial last frame is averaged over the samples it has.
+        ring.push_converted(&[0.5, 0.5, 0.25], 2, |s| s, &shared);
+        out.clear();
+        ring.drain_into(&mut out);
+        assert_eq!(out, [0.5, 0.25]);
+    }
+
+    fn lock_scratch(ring: &CaptureRing) -> usize {
+        ring.scratch.lock().expect("scratch").capacity()
     }
 }

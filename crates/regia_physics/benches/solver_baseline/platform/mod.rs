@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use super::HostLoad;
 
 mod linux;
-mod macos;
+mod sysctl;
 
 #[cfg(unix)]
 mod unix;
@@ -58,10 +58,13 @@ struct HostFacts {
 pub(super) fn host_load() -> HostLoad {
     let logical_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut facts = linux::probe();
-    if cfg!(target_os = "macos") {
-        macos::probe(&mut facts);
+    if cfg!(target_os = "freebsd") {
+        sysctl::probe(&mut facts, sysctl::FREEBSD_CPU);
     }
-    if cfg!(target_os = "windows") {
+    if cfg!(target_os = "macos") {
+        sysctl::probe(&mut facts, sysctl::MACOS_CPU);
+    }
+    if cfg!(windows) {
         windows::probe(&mut facts);
     }
     HostLoad {

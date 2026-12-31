@@ -45,6 +45,8 @@ pub struct LightView {
     pub eye: [f32; 3],
     /// Look-at point, world metres.
     pub target: [f32; 3],
+    /// Up direction of the picture (+Y without roll).
+    pub up: [f32; 3],
     /// Vertical field of view, radians.
     pub fov_y: f32,
     /// Width / height.
@@ -73,6 +75,7 @@ impl LightView {
         Self {
             eye,
             target,
+            up: [0.0, 1.0, 0.0],
             fov_y: if fov_y.is_finite() && fov_y > 0.05 {
                 fov_y
             } else {
@@ -86,6 +89,17 @@ impl LightView {
             near,
             far,
         }
+    }
+
+    /// This view with the picture's up along `up` (a rolled camera). A zero or non-finite vector
+    /// keeps +Y.
+    #[must_use]
+    pub fn with_up(mut self, up: [f32; 3]) -> Self {
+        let v = Vec3::from_array(up);
+        if v.is_finite() && v.length_squared() > 1.0e-8 {
+            self.up = up;
+        }
+        self
     }
 
     fn forward(self) -> Vec3 {
@@ -163,9 +177,9 @@ pub fn screen_importance(light: &LabLocalLight, view: &LightView) -> f32 {
     // View-space lateral offset, axis by axis: the frustum cross-section is a
     // rectangle (half-height × half-width at the light's depth), not the
     // circle of the longer axis, so a corner of the frame is tested against
-    // the true edges. The view frame is the same +Y-up frame `assign` uses.
+    // the true edges. The view frame is the one `assign` uses.
     let lateral = to - forward * depth;
-    let right = forward.cross(Vec3::Y);
+    let right = forward.cross(Vec3::from_array(view.up));
     let (right, up) = if right.length_squared() > 1.0e-8 {
         let right = right.normalize();
         (right, right.cross(forward))
@@ -307,7 +321,11 @@ fn assign_into(
     scratch: &mut ScanScratch<'_>,
 ) -> u32 {
     let max_per = max_per.max(1);
-    let view_mat = look_at_view(Vec3::from_array(view.eye), Vec3::from_array(view.target), Vec3::Y);
+    let view_mat = look_at_view(
+        Vec3::from_array(view.eye),
+        Vec3::from_array(view.target),
+        Vec3::from_array(view.up),
+    );
     let placed = &mut *scratch.placed;
     placed.clear();
     placed.extend(lights.iter().map(|light| {
@@ -445,6 +463,7 @@ struct ClusterCache {
     bounds: Vec<(Vec3, Vec3)>,
     eye: [u32; 3],
     target: [u32; 3],
+    up: [u32; 3],
     max_per: u32,
     lights: Vec<LightScanKey>,
     stored: Vec<bool>,
@@ -469,6 +488,7 @@ impl ClusterCache {
         bounds: Vec::new(),
         eye: [0; 3],
         target: [0; 3],
+        up: [0; 3],
         max_per: 0,
         lights: Vec::new(),
         stored: Vec::new(),
@@ -513,6 +533,7 @@ fn scan_matches(cache: &ClusterCache, view: &LightView, max_per: u32, lights: &[
         && cache.max_per == max_per
         && cache.eye == view.eye.map(f32::to_bits)
         && cache.target == view.target.map(f32::to_bits)
+        && cache.up == view.up.map(f32::to_bits)
         && cache.lights.len() == lights.len()
         && cache
             .lights
@@ -546,7 +567,7 @@ pub struct LightDropWarnings {
     #[cfg(test)]
     panic_mid_scan: std::sync::atomic::AtomicBool,
     /// Last froxel grid and last scan. The grid is reused when the projection matches; the scan
-    /// is reused when the eye, the target, the cap and the lights that affect it match.
+    /// is reused when the eye, the target, the up, the cap and the lights that affect it match.
     cache: Mutex<ClusterCache>,
 }
 
@@ -685,6 +706,7 @@ impl LightDropWarnings {
             self.froxel_visits.fetch_add(walked as u64, Ordering::Relaxed);
             cache.eye = view.eye.map(f32::to_bits);
             cache.target = view.target.map(f32::to_bits);
+            cache.up = view.up.map(f32::to_bits);
             cache.max_per = max_per;
             cache.lights.clear();
             cache.lights.extend(lights.iter().map(light_scan_key));
@@ -836,10 +858,12 @@ fn shadow_casters_fit(
 static PROCESS_WARNINGS: LightDropWarnings = LightDropWarnings::new();
 
 fn warn_drop(kind: &str, authored: u32, kept: u32, cap: u32, slot: &AtomicU64) {
-    if authored <= kept {
+    if cap == 0 || authored <= kept {
         return;
     }
-    let key = (u64::from(authored) << 32) | u64::from(kept);
+    // Deduplicate by active cap so fluctuating dynamic light counts warn once per view/profile
+    // cap instead of spamming every frame, while a real cap change still logs again.
+    let key = u64::from(cap) | (1u64 << 63);
     if slot.swap(key, Ordering::Relaxed) == key {
         return;
     }
@@ -1349,6 +1373,68 @@ mod tests {
         assert_eq!(again.dropped, 12);
         let after = events.lock().map(|events| events.len()).unwrap_or(before);
         assert_eq!(after, before, "the same drop must not warn twice");
+    }
+
+    #[test]
+    fn profile_cap_warning_skips_disabled_cap_and_dedups_fluctuating_counts() {
+        use std::sync::Arc;
+        let warnings = LightDropWarnings::new();
+        let log = WarnLog::default();
+        let events = Arc::clone(&log.events);
+
+        // Disabled feature (cap == 0, such as texture views or VeryLow local shadows) must not warn.
+        capture(
+            WarnLog {
+                events: Arc::clone(&events),
+            },
+            || {
+                warnings.warn_shadow_cap(8, 0, 0);
+                warnings.warn_shadow_cap(12, 0, 0);
+            },
+        );
+        assert!(
+            events.lock().map(|e| e.is_empty()).unwrap_or(false),
+            "cap == 0 must not log profile cap warnings: {:?}",
+            events.lock()
+        );
+
+        // Fluctuating dynamic light counts under the same positive cap warn once, not every frame.
+        capture(
+            WarnLog {
+                events: Arc::clone(&events),
+            },
+            || {
+                warnings.warn_shadow_cap(9, 8, 8);
+                warnings.warn_shadow_cap(10, 8, 8);
+                warnings.warn_shadow_cap(9, 8, 8);
+                warnings.warn_shadow_cap(11, 8, 8);
+            },
+        );
+        let after_fluctuate = events.lock().map(|e| e.len()).unwrap_or(0);
+        assert_eq!(
+            after_fluctuate,
+            1,
+            "oscillating counts under cap=8 must warn once, got {:?}",
+            events.lock()
+        );
+
+        // Changing the active cap to a different positive cap still logs once for the new cap.
+        capture(
+            WarnLog {
+                events: Arc::clone(&events),
+            },
+            || {
+                warnings.warn_shadow_cap(11, 4, 4);
+                warnings.warn_shadow_cap(12, 4, 4);
+            },
+        );
+        let after_new_cap = events.lock().map(|e| e.len()).unwrap_or(0);
+        assert_eq!(
+            after_new_cap,
+            2,
+            "a new positive cap must warn once, got {:?}",
+            events.lock()
+        );
     }
 
     #[test]

@@ -1,0 +1,9 @@
+(
+    format: "handoff-route",
+    entries: [
+        (version: 1, file: "v1.bin", origin: "handwritten from cd7a6a4773:crates/regia_net/src/handoff.rs (synthetic key and ticket)", exercises: "legacy direct migration and relay route round trip"),
+        (version: 1, file: "v1-roster.bin", origin: "handwritten from cd7a6a4773:crates/regia_net/src/handoff.rs (synthetic key and ticket)", exercises: "legacy direct migration and relay route round trip"),
+        (version: 2, file: "v2.bin", origin: "independent handoff route fixture (ADR-16153)", exercises: "legacy direct migration and relay route round trip"),
+        (version: 2, file: "v2-roster.bin", origin: "independent handoff route fixture (ADR-16153)", exercises: "legacy direct migration and relay route round trip"),
+    ],
+)

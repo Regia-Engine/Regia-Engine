@@ -68,8 +68,12 @@ physics.capture_open { "path": "capture.physrec" }
 magic `RGPR`). A capture with no frames is `capture_empty`. An empty `path` is `capture_bad_path`.
 A write that fails is `capture_save_io`.
 
+Both paths are relative to the project, or absolute under the project, the temp directory or an
+`output_roots` entry; any other place is `path_outside_project` ([Request paths](safety.md#request-paths)).
+
 `physics.capture_open { path }` replaces the capture with that file and leaves the recorder stopped.
-The file needs no project: another machine opens it the same way. A missing file is `capture_open_io`.
+The file needs no project: another machine opens it the same way. A missing file, or one that is not a
+regular file, is `capture_open_io`.
 A file that ends early is `physrec_truncated`, a wrong header is `physrec_bad_magic`, another version is
 `physrec_bad_version`, and a file whose records do not fit or exceeds the 256 MiB file limit is `physrec_corrupt`.
 

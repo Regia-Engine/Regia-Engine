@@ -34,9 +34,9 @@ shared build host, run it at low priority (`nice -n 15 ionice -c3`).
 | `--plan gate\|nightly\|scale\|scale-gate` | `gate` | a named set; ignored when any custom flag is given |
 | `--wire virtual\|udp` | `virtual` | the datagram path of every run: in-process queues, or the same network over real UDP sockets (see [Scale](#scale)) |
 | `--profiles a,b` | all | a custom set's profiles |
-| `--clients 8,32` | 8 | a custom set's client counts |
+| `--clients 8,32` | 8, or what the profile needs (10 for `cgnat`) | a custom set's client counts |
 | `--modes dedicated,listen` | dedicated | a custom set's server modes |
-| `--seconds N` | 60 | virtual seconds per run of a custom set |
+| `--seconds N` | 60, or what the profile's schedule needs (120 for `long-outage`) | virtual seconds per run of a custom set |
 | `--seed S` | `0x5EED0001` | the seed of every random stream |
 | `--jobs N` | 8 | worker threads, at most 16 |
 | `--out DIR` | `target/net-soak/<UTC time>` | where `result.json` and `summary.md` go |
@@ -372,6 +372,10 @@ beyond the path as ADR-10914 reads it (below); the other eleven do not gate yet.
 | `lockstep_upload` | the host's upload with IP and UDP headers, over the whole seconds after the match starts: the 95th-percentile second is at most 4.0 Mbit/s and the busiest second at most 4.4 Mbit/s. Stated over a 5-minute run, at up to 40 seats on the orders mix and the bots mix and 24 on the action mix; a run with more seats reports its numbers and skips the bar | lockstep-mix, lockstep-mix+action, lockstep-mix+bots | N224 net-lockstep-core |
 | `tick_p99` | the server tick's wall-time p99 is within its tier's budget: a quarter of the 30 Hz tick (8,333 µs) up to 40 clients, a third (11,111 µs) up to 64, half (16,666 µs) above (`docs/perf/budgets.ron` `net_scale_tick_p99_40`/`_64`/`_128`, ADR-8454); a wall-clock bar, judged on a quiet host one run at a time (`--plan scale --jobs 1`) | mixed | N215 net-scale-soak |
 | `join_under_flood` | at least 99 % of join attempts connected within 5 s | forged-handshake | N218 net-handshake-availability |
+
+A bar that measured nothing fails and says what was missing: `--profiles long-outage --seconds 60` ends before its
+outage, so `interrupted_once` and `resume_same_peer` are red, and so is `never_kicked_for_ping` with too few clients
+for an `rtt-extreme` one.
 
 The engine raises `Interrupted` and `Restored` (ADR-7950) and the workload records them. An outage beyond the removal
 timeout (`flappy`'s 22 s, `long-outage`'s 25 s and 45 s) ends the connection at 20 s of silence on both sides; the

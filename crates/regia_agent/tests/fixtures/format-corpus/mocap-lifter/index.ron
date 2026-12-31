@@ -1,0 +1,11 @@
+(
+    format: "mocap-lifter",
+    entries: [
+        (
+            version: 1,
+            file: "v1.mocaplift",
+            origin: "written by a script after docs/formats/mocap-lifter.md: width 2, one residual block, values k/64",
+            exercises: "the header, the layer order and exact little-endian values",
+        ),
+    ],
+)

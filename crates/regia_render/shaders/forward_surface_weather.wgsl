@@ -45,6 +45,8 @@ const WEATHER_RIPPLE_CELL_M: f32 = 0.4;
 const WEATHER_RIPPLE_WAVELENGTH_M: f32 = 0.06;
 const WEATHER_RIPPLE_HEIGHT_M: f32 = 0.0012;
 const WEATHER_RIPPLE_TAU: f32 = 6.2831853;
+// How far (in the normal's Y) a bump may lift the snow cover above the shape's own.
+const WEATHER_BUMP_REST: f32 = 0.5;
 
 fn weather_ripple_gradient(xz: vec2<f32>, clock_s: f32, rate: f32) -> vec2<f32> {
     var gradient = vec2<f32>(0.0);
@@ -89,10 +91,13 @@ fn weather_porosity(roughness: f32, metallic: f32) -> f32 {
 
 // `weather` = (wetness, puddles, snow cover, ripple). `response` = (porosity, wet, snow, puddles 0/1).
 // `exposure` = 1 under open sky, 0 under cover. `extra_key` raises the puddle key where the ground
-// is concave (terrain); 0 elsewhere.
+// is concave (terrain); 0 elsewhere. `n_geo` is the smooth shape under the normal map (the vertex
+// normal, or the terrain's height normal). `rest_y` is the upward part of the normal that decides
+// how much snow rests: the shading normal's where the map stands for real relief.
 fn weather_apply(
     surface: WeatherSurface,
     n_geo: vec3<f32>,
+    rest_y: f32,
     world: vec3<f32>,
     weather: vec4<f32>,
     clock_s: f32,
@@ -115,7 +120,8 @@ fn weather_apply(
     var normal = normalize(mix(surface.normal, n_geo, 0.5 * film));
     let cover = clamp(weather.z * x * response.z, 0.0, 1.0);
     let lumps = weather_value_noise(world.xz / 0.7) - 0.5;
-    let snow = cover * smoothstep(0.5, 0.85, n_geo.y + 0.15 * lumps);
+    // The shape bounds what a bump may hold: a bump on a vertical wall is not a ledge.
+    let snow = cover * smoothstep(0.5, 0.85, min(rest_y, n_geo.y + WEATHER_BUMP_REST) + 0.15 * lumps);
     if (response.w > 0.5 && n_geo.y > 0.97) {
         let threshold = 1.0 - 0.6 * clamp(weather.y * x, 0.0, 1.0);
         let key = clamp(weather_puddle_key(world.xz) + extra_key, 0.0, 1.0);

@@ -161,3 +161,14 @@ renderer.set_forward_variant_mode(Some(ForwardVariantMode::PerFrame));
 let report = renderer.forward_variants_report();
 assert!(report.composed.contains(ForwardExtras::EXTRA_LIGHTS) || report.used == ForwardExtras::NONE);
 ```
+
+
+## Baked card-map block
+
+`card_maps` (ADR-15545) is the eighth forward block: baked strand/flow inputs and hair's
+stochastic alpha on TAA. Per-frame mode selects it when a frame has mapped hair cards or
+hair under temporal AA. Unmapped, non-temporal frames keep the original small base shader.
+The block stays enabled while the existing size fitter trims optional lighting features.
+A graph that still exceeds the proven Adreno ceiling after the historic trim can also lose
+mesh occluders; if that is insufficient, compilation returns an error instead of submitting
+a shader past the proven ceiling. Full-mode adapters keep all blocks.

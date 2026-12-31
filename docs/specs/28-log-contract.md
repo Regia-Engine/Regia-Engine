@@ -50,7 +50,7 @@ One object; every section optional when unknown. Engine fills all but `host`.
 - **Hard locks never reach clean exit** (and those sessions matter most). The engine writes `summary.partial.json`
   every 60 s (the first one 5 s after the header; write to a temp file, then atomic rename) and the final `summary.json` at clean exit. On start, if the
   previous session's folder has a partial and no final, or a partial newer than the final, or a final whose `exit.clean` is false, the new session's summary gets
-  `"previous_exit": {"clean": false, "last_partial": <that partial's contents>}` and the engine emits a WARN
+  `"previous_exit": {"clean": false, "last_partial": <that partial's contents without its own `previous_exit`>}` and the engine emits a WARN
   `regia::phase` event `previous_session_unclean`.
 - `display.monitors[]` lists every monitor (native mode, refresh, scale, HDR) and marks the one in use.
 - `frames_by_map`: the same percentiles per map (map names from the host's `scene_load_*` / `match_*` markers).
@@ -150,9 +150,11 @@ developer's consent, never a game's players.
   turn it on, and asks nothing.
 - **Where the answer lives:** the user's Regia config, never the project: `<user config>/regia/log-sharing.txt`
   (`<user config>` is the editor's: `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere;
-  `REGIA_CONFIG_DIR` overrides it). It is a small `key = value` text file (`version`, `send_logs = yes|no`,
-  `install`, `tester`, `answered_unix`) read fail-closed: only an exact `send_logs = yes` turns sharing on. It is
-  user settings bookkeeping, like the editor's startup markers, not a project content format.
+  `REGIA_CONFIG_DIR` overrides it). The first variable that is set decides. When it holds a network, device or
+  verbatim path, or none is set, there is no folder: sharing stays off and nothing is written (ADR-16830). It is a
+  small `key = value` text file (`version`, `send_logs = yes|no`, `install`, `tester`, `answered_unix`) read
+  fail-closed: only an exact `send_logs = yes` turns sharing on. It is user settings bookkeeping, like the editor's
+  startup markers, not a project content format.
 - **Install id:** `regia logs on` makes a random UUID (v4 layout) and stores it in that file; `regia logs off`
   deletes it. Its first 8 characters are what the relay shows. It identifies an install, not a person or a machine.
 - **Android and iOS:** not offered. `regia logs on` refuses (`logs_unsupported_platform`) and nothing is sent.
@@ -183,7 +185,7 @@ line break:
 | Found | Becomes |
 |---|---|
 | this user's home folder in any spelling `regia_core::privacy` knows (either separator, JSON-escaped, `file://`, percent-encoded) | `~` |
-| another account's home: `/home/<name>/`, `/Users/<name>/`, `C:\Users\<name>\` (a name with spaces too) | `<home>/<user>` |
+| another account's home: `/home/<name>/`, `/Users/<name>/`, `C:\Users\<name>\` (a name with spaces too), also percent-encoded (`%2Fhome%2F<name>%2F`) | `<home>/<user>` |
 | the login name as a word | `<user>` |
 | the machine's host name (`HOSTNAME`, `COMPUTERNAME`, `/etc/hostname`) as a word | `<host>` |
 | IPv4 and IPv6 addresses | `<ip>` |

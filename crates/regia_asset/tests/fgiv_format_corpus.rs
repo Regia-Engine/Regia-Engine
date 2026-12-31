@@ -157,8 +157,8 @@ fn the_tag_v5_fixture_reads_with_zero_extra_suns_and_the_v5_writer_reproduces_it
     }
     assert_eq!(read, corpus_volume(false));
     assert_eq!(corpus_volume(false).to_bytes_v5().expect("v5 writer"), v5);
-    // The renderer's buffer of the old file is the old file's SH section unchanged.
-    assert_eq!(read.runtime_sh_bytes().len(), read.probe_count() * 64);
+    // The renderer's buffer holds all five SH records per probe (with a zero extra-sun record for v5).
+    assert_eq!(read.runtime_sh_bytes().len(), read.probe_count() * 80);
 }
 
 /// The frozen version 6 file holds its extra sun in the lights and in every probe.

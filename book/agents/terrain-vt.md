@@ -12,6 +12,8 @@ shading the surface. It is opt-in: it trades a little texture sharpness for terr
   - `stats.missing` and `stats.oldest_miss_frames` (how far behind the bakes are).
   - `stats.hit_rate`.
   - `stats.bake_ms` and `stats.reduce_ms` (GPU).
+  - `stats.encode_ms` (GPU time of the BC encode compute, 0 when compression is off) and
+    `stats.block_compress` (pages A–D are BC3 this frame).
   - `depth_test`: `early`, `late` (DX12, Metal: needs `late_depth_fallback`) or `unsupported`
     ([terrain virtual texture tiers](terrain-vt-tiers.md)). `supported` is `true` on `early`,
     and on `late` only while the settings carry `late_depth_fallback`.
@@ -25,6 +27,9 @@ shading the surface. It is opt-in: it trades a little texture sharpness for terr
     passes `min_normal_y`.
   - `bakes_per_frame`, `rebakes_per_frame`, `stale_threshold`, `stochastic_lod`.
   - `late_depth_fallback`: also run on devices without forced early depth tests.
+  - `block_compress`: store whole-surface pages A–D as BC3 after the bake (map E stays
+    RGBA16F). Off by default. A device without BC, or a lighting or relief cache, keeps
+    RGBA16F. See [block compression](terrain-vt-bcn.md).
 
   Wait until `terrain.vt` shows `pending: false`. A refused request shows in `error`.
 

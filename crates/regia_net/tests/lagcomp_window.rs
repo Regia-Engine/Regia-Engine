@@ -367,3 +367,101 @@ fn clients_and_non_players_keep_the_carried_tick() {
     set_view_tick(&mut s.world, other, Some(ViewTickWire::new(1.0, 70.0)));
     assert!((s.world.get::<NetViewTick>(other).expect("view").tick - 1.0).abs() < 1e-9);
 }
+
+/// A command without a view tick (and a tick without any command) keeps the previous view, but not
+/// past the shooter's window: the view that was honest once must not turn into a longer rewind by
+/// leaving the next ones out. Queries and hit claims both stop at the measured window's edge.
+#[test]
+fn leaving_the_view_tick_out_does_not_stretch_the_rewind_window() {
+    for silent in [false, true] {
+        let mut s = Server::new(Some((RTT_MS, JITTER_MS)));
+        s.play(20);
+        let frozen = s.honest();
+        s.end_tick();
+        for _ in 0..40 {
+            s.world.resource_mut::<NetNode>().tick = NetTick(s.tick);
+            if !silent {
+                set_view_tick(&mut s.world, s.player, None);
+            }
+            s.end_tick();
+        }
+        s.world.resource_mut::<NetNode>().tick = NetTick(s.tick);
+        if !silent {
+            set_view_tick(&mut s.world, s.player, None);
+        }
+        let w = s.window();
+        assert_eq!(
+            w.accepted,
+            20 * 60 + 1,
+            "a missing view tick is not counted: {w:?}"
+        );
+        assert_eq!(w.clamped(), 0, "{w:?}");
+        let lc = LagCompensation::new(&s.world).expect("server");
+        let rewound = lc.rewind_tick(shooter()).expect("shooter").0;
+        let edge = s.now() - w.window_ms / MSPT;
+        assert!(
+            (rewound - edge).abs() < 1e-6,
+            "silent {silent}: the frozen view {frozen} is held at the window's edge {edge}, got {rewound}"
+        );
+        let claim = |view_tick: f64| HitClaim {
+            target: s.target,
+            tag: "body".into(),
+            origin: glam::Vec3::new(0.0, 0.0, -5.0),
+            direction: glam::Vec3::Z,
+            view_tick,
+            weapon_seq: 1,
+        };
+        let muzzle = glam::Vec3::new(0.0, 0.0, -5.0);
+        assert_eq!(
+            lc.validate_claim(shooter(), &claim(frozen), muzzle)
+                .expect("shooter"),
+            ClaimVerdict::Invalid(ClaimInvalid::ViewTickOutOfRange),
+            "silent {silent}: a claim at the frozen view is refused"
+        );
+        assert!(
+            matches!(
+                lc.validate_claim(shooter(), &claim(edge + 0.5), muzzle)
+                    .expect("shooter"),
+                ClaimVerdict::Valid(_)
+            ),
+            "silent {silent}: a claim inside the window still counts"
+        );
+    }
+}
+
+/// The window of a kept view follows the measurements: a view that came before the first round
+/// trip was measured does not keep the project maximum once it is.
+#[test]
+fn a_view_kept_from_before_the_measurement_gets_the_measured_window() {
+    let mut s = Server::new(None);
+    let _ = s.command(s.now() - 4.0, DELAY_MS);
+    s.end_tick();
+    set_shooter_rtt(&mut s.world, PEER, RTT_MS, JITTER_MS);
+    for _ in 0..50 {
+        s.end_tick();
+    }
+    s.world.resource_mut::<NetNode>().tick = NetTick(s.tick);
+    let lc = LagCompensation::new(&s.world).expect("server");
+    let rewound = lc.rewind_tick(shooter()).expect("shooter").0;
+    assert!(
+        (s.now() - rewound) * MSPT < 200.0,
+        "a 5 ms client rewinds {} ms",
+        (s.now() - rewound) * MSPT
+    );
+}
+
+/// A command or two lost on the way changes nothing: the kept view is still inside the window.
+#[test]
+fn a_short_gap_keeps_the_previous_view_exactly() {
+    let mut s = Server::new(Some((RTT_MS, JITTER_MS)));
+    s.play(2);
+    let kept = s.honest();
+    s.end_tick();
+    for _ in 0..2 {
+        s.world.resource_mut::<NetNode>().tick = NetTick(s.tick);
+        set_view_tick(&mut s.world, s.player, None);
+        let lc = LagCompensation::new(&s.world).expect("server");
+        assert_eq!(lc.rewind_tick(shooter()).expect("shooter").0, kept);
+        s.end_tick();
+    }
+}

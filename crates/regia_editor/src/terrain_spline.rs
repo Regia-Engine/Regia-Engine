@@ -2198,7 +2198,7 @@ fn split(world: &mut World, entity: Entity, params: &Value) -> Result<Value, Str
         entities: vec![new.to_bits()],
         snapshot: None,
     };
-    spawned.apply(world);
+    spawned.apply_or_unwind(world);
     let (second, changed_b, painted_b) = edit_command(
         world,
         new,
@@ -2335,6 +2335,8 @@ fn join(world: &mut World, entity: Entity, params: &Value) -> Result<Value, Stri
     let mut joined = a.clone();
     joined.points = points;
     check_redeform(world, terrain, &joined, &ta)?;
+    let mut despawn =
+        crate::command::DespawnEntities::prepared(world, vec![other.to_bits()]).map_err(|err| err.reason)?;
     // The other spline gives its ground back, then its entity goes.
     let restored = redeform(world, terrain, Some(other.to_bits()), Some(&old_b), None)?;
     set_applied(world, other.to_bits(), None);
@@ -2351,11 +2353,7 @@ fn join(world: &mut World, entity: Entity, params: &Value) -> Result<Value, Stri
         label: "Join terrain splines",
         coalesce_point: None,
     };
-    let mut despawn = crate::command::DespawnEntities {
-        entities: vec![other.to_bits()],
-        snapshot: None,
-    };
-    despawn.apply(world);
+    despawn.apply_or_unwind(world);
     // Re-read the survivor's attached state after removing `other`, since overlapping samples were
     // updated when `other` gave its ground back.
     let old_a = world
@@ -2718,7 +2716,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         );
     });
     let prefab_label = ui.label(tr!("ed-terrain-spline-mesh-prefab", "Mesh prefab id"));
-    ui.text_edit_singleline(&mut state.prefab)
+    ui.add(crate::controls::floor_text_line(ui, &mut state.prefab))
         .labelled_by(prefab_label.id);
     ui.horizontal_wrapped(|ui| {
         number_field(

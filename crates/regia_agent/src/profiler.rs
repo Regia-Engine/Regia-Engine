@@ -627,8 +627,8 @@ fn read_capture(world: &World, params: &Value, key: &str) -> Result<ProfileCaptu
             )
         })?;
     let file = crate::req_path::project_file_in(&root, key, rel)?;
-    let text =
-        std::fs::read_to_string(&file).map_err(|e| missing("bad_capture", format!("`{key}` {rel}: {e}")))?;
+    let text = crate::confined_fs::read_to_string(&file)
+        .map_err(|e| missing("bad_capture", format!("`{key}` {rel}: {e}")))?;
     ProfileCapture::from_json(&text).map_err(|e| invalid("bad_capture", format!("`{key}` {rel}: {e}")))
 }
 
@@ -739,6 +739,16 @@ pub mod modules {
             "active_bodies",
             "Awake bodies",
             "regia_physics::PhysicsWorld::islands.num_active_bodies()",
+        ),
+        metric(
+            "queries",
+            "Scene queries",
+            "regia_physics::PhysicsWorld::query_stats().queries",
+        ),
+        metric(
+            "query_ms",
+            "Scene query time (ms)",
+            "regia_physics::PhysicsWorld::query_stats().ms",
         ),
     ];
 
@@ -873,20 +883,15 @@ pub mod modules {
             Module::Physics => match world.get_resource::<regia_physics::PhysicsWorld>() {
                 Some(physics) => {
                     let stats = physics.stats();
-                    let islands: std::collections::HashSet<u32> = physics
-                        .bodies
-                        .iter()
-                        .filter(|(_, body)| body.is_dynamic())
-                        .filter_map(|(handle, _)| {
-                            physics.islands.persistent_island_of(&physics.bodies, handle)
-                        })
-                        .collect();
+                    let queries = physics.query_stats();
                     vec![
                         Some(stats.last_step_ms),
                         n(stats.bodies),
                         n(stats.contact_pairs),
-                        n(islands.len()),
-                        n(physics.islands.num_active_bodies()),
+                        n(physics.dynamic_island_count()),
+                        n(physics.active_body_count()),
+                        Some(queries.queries as f64),
+                        Some(queries.ms),
                     ]
                 }
                 None => vec![None; PHYSICS.len()],
@@ -1623,6 +1628,11 @@ fn finish_export(table: &str, full: Value) -> Value {
         }
     }
     answer
+}
+
+/// Ranked causes from the frame profiler. The rule table is [`crate::profiler_advise`].
+pub fn advise(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    crate::profiler_advise::advise(world, params)
 }
 
 #[cfg(test)]

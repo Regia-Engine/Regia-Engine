@@ -64,6 +64,15 @@ pub enum AssetsCommand {
     /// Rewrite the project's own references to a redirected old path so they name the moved
     /// asset's current path; the redirect table is kept (dry run with `--dry-run`).
     FixRedirects(super::assets_redirects::AssetsFixRedirectsArgs),
+    /// Pack a `.texpack.ron` recipe (an ORM map, for example) into a PNG on the GPU or the CPU; the
+    /// file is the same on both (ADR-16020).
+    TexturePack(super::assets_textures::TexturePackArgs),
+    /// Run chains of texture effects (invert, levels, channels, box blur) on one source image and
+    /// write each result as a PNG; the source is uploaded to the GPU once (ADR-16020).
+    TextureEffects(super::assets_textures::TextureEffectsArgs),
+    /// Import a drop folder in a scratch project and report each file's result, cooked size and
+    /// broken budgets; the project is only read (exit 1 on an error, 2 on a bad folder or config).
+    KitCheck(super::assets_kit_check::AssetsKitCheckArgs),
 }
 
 /// Where the registry is read from.
@@ -173,6 +182,9 @@ pub fn run(command: &AssetsCommand) -> Result<()> {
         AssetsCommand::LintGeometry(args) => return super::assets_lint_geometry::run(args),
         AssetsCommand::ProvenanceImport(args) => super::assets_provenance_import::run(args)?,
         AssetsCommand::FixRedirects(args) => super::assets_redirects::run(args)?,
+        AssetsCommand::TexturePack(args) => return super::assets_textures::run_pack(args),
+        AssetsCommand::TextureEffects(args) => return super::assets_textures::run_effects(args),
+        AssetsCommand::KitCheck(args) => return super::assets_kit_check::run(args),
     };
     println!("{out}");
     Ok(())
@@ -191,7 +203,7 @@ pub fn load(source: &RegistrySource) -> Result<AssetRegistry> {
                 .platform
                 .clone()
                 .unwrap_or_else(|| regia_asset_pipeline::host_platform().to_string());
-            cache_registry_path(&regia_asset::cooked_cache_dir(&source.project, &platform))
+            cache_registry_path(&super::settled_cache_dir(&source.project, &platform))
         }
     };
     read(&path)

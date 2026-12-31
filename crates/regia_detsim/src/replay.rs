@@ -24,6 +24,9 @@
 //!   count, so the result is deterministic; the host decides how many calls a frame makes.
 //! - [`DesyncReplay`]: the object-safe hook a desync tool registers per sim ([`ReplayHook`] wraps any
 //!   [`DetInputSim`]), and [`DesyncReplayRegistry`] to find it by the sim's tag.
+//! - [`Resim::run`] drives a game callback from a checkpoint anywhere in the log. It requires
+//!   per-tick system words from a [`crate::hash::SystemRing`] or the log, so it can identify
+//!   the earliest disagreement even when the first differing step lies between sampled checksums.
 //!
 //! Seats are walked in sorted order everywhere (a sorted `Vec`, never a hash map: spec 120 § 7.6
 //! records an offline replay that walked a hash map and disagreed with the match it replayed).
@@ -476,8 +479,9 @@ impl<I> InputLog<I> {
         self.entries.get_mut(i)
     }
 
-    /// Append the next tick. Its tick must be [`InputLog::end_tick`] (`tick_gap`), and recorded
-    /// system words must number the log's system count (`system_count`).
+    /// Append the next tick. Its tick must be [`InputLog::end_tick`] (`tick_gap`) and below
+    /// `u64::MAX`, which has no boundary after it (`bad_value`), and recorded system words must
+    /// number the log's system count (`system_count`).
     pub fn push(&mut self, entry: LogEntry<I>) -> Result<(), ReplayError> {
         let expected = self.end_tick();
         if entry.inputs.tick() != expected {
@@ -486,6 +490,7 @@ impl<I> InputLog<I> {
                 found: entry.inputs.tick(),
             });
         }
+        check_tick_has_boundary(expected)?;
         if let Some(words) = &entry.hash.systems
             && words.len() != self.system_count as usize
         {
@@ -533,6 +538,14 @@ impl<I> InputLog<I> {
         let keep = tick.saturating_sub(self.start_tick);
         self.entries.truncate(usize::try_from(keep).unwrap_or(usize::MAX));
     }
+}
+
+/// `bad_value` for the tick `u64::MAX`: the boundary after it does not fit a `u64`.
+fn check_tick_has_boundary(tick: u64) -> Result<(), ReplayError> {
+    if tick == u64::MAX {
+        return Err(DetStateError::bad_value("log ticks overflow u64").into());
+    }
+    Ok(())
 }
 
 impl<I: Serialize> InputLog<I> {
@@ -692,6 +705,10 @@ impl<I: DeserializeOwned> InputLog<I> {
         }
         let system_count = id.system_count as usize;
         let count = r.length()?;
+        // The boundary after the last entry is a tick too (`end_tick`).
+        if start_tick.checked_add(count as u64).is_none() {
+            return Err(DetStateError::bad_value("log ticks overflow u64").into());
+        }
         // An entry is at least 5 bytes (seat count and flags): a forged count cannot size the vector.
         let mut entries = Vec::with_capacity(
             count
@@ -1204,7 +1221,8 @@ impl<I> CatchUp<I> {
     }
 
     /// Queue the next frame. Its tick must follow the last queued one (or the sim's boundary when
-    /// none is queued): `tick_gap` otherwise, and nothing is queued.
+    /// none is queued), `tick_gap` otherwise, and be below `u64::MAX`, which has no boundary after it
+    /// (`bad_value`). Nothing is queued on an error.
     pub fn push(&mut self, frame: TickInputs<I>) -> Result<(), ReplayError> {
         let expected = self.next_tick + self.frames.len() as u64;
         if frame.tick() != expected {
@@ -1213,6 +1231,7 @@ impl<I> CatchUp<I> {
                 found: frame.tick(),
             });
         }
+        check_tick_has_boundary(expected)?;
         self.frames.push_back(frame);
         Ok(())
     }
@@ -1297,6 +1316,20 @@ pub trait DesyncReplay: Send + Sync {
         until: Option<u64>,
         limits: DetReadLimits,
     ) -> Result<ReplayReport, ReplayError>;
+
+    /// Compare a bounded window from a checkpoint inside the log. A supplied ring is the
+    /// complete reference, encoded with [`state::to_bytes`]. Hooks implementing only
+    /// [`Self::replay`] return [`ResimError::Unsupported`].
+    fn resim(
+        &self,
+        _window: Resim,
+        _snapshot: Option<&[u8]>,
+        _log: &[u8],
+        _ring: Option<&[u8]>,
+        _limits: DetReadLimits,
+    ) -> Result<ResimReport, ResimError> {
+        Err(ResimError::Unsupported)
+    }
 }
 
 /// [`DesyncReplay`] for a [`DetInputSim`] type `S` with `N` systems.
@@ -1341,6 +1374,27 @@ impl<S: DetInputSim<N>, const N: usize> DesyncReplay for ReplayHook<S, N> {
         limits: DetReadLimits,
     ) -> Result<ReplayReport, ReplayError> {
         replay_bytes::<S, N>(log, snapshot, until, limits)
+    }
+
+    fn resim(
+        &self,
+        window: Resim,
+        snapshot: Option<&[u8]>,
+        log: &[u8],
+        ring: Option<&[u8]>,
+        limits: DetReadLimits,
+    ) -> Result<ResimReport, ResimError> {
+        let header = read_input_log_header(log, limits).map_err(ReplayError::from)?;
+        check_log_identity::<S, N>(header.sim_tag, header.sim_version, header.system_count)?;
+        let log = InputLog::<S::Input>::decode_with(log, limits)?;
+        let snapshot = snapshot.or(log.start_snapshot()).ok_or(ReplayError::NoSnapshot)?;
+        let ring = ring
+            .map(|bytes| state::from_bytes::<hash::SystemRing<N>>(bytes, limits))
+            .transpose()
+            .map_err(ReplayError::from)?;
+        window.run_with(snapshot, &log, ring.as_ref(), limits, |sim: &mut S, inputs| {
+            sim.step(inputs.tick(), inputs);
+        })
     }
 }
 
@@ -1403,3 +1457,6 @@ impl DesyncReplayRegistry {
         hook.replay(snapshot, log, until, limits)
     }
 }
+
+mod resim;
+pub use resim::{Resim, ResimError, ResimReport};

@@ -59,6 +59,58 @@ fn undo_depth(world: &World) -> usize {
     world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth)
 }
 
+#[test]
+fn kib_camera_runtime_preview_sprite_clip_stores_fps() {
+    let planned = plan(
+        &sheet_4x4(),
+        "assets/hero.png",
+        &CutRequest {
+            mode: CutMode::Grid {
+                cell: [16, 16],
+                padding: [0, 0],
+                offset: [0, 0],
+            },
+            keep_empty: true,
+            frames: Some(vec![0, 1, 2]),
+            animation: Some("walk".into()),
+            fps: 12.0,
+        },
+    )
+    .expect("plan");
+    let clip_file = planned
+        .files
+        .iter()
+        .find(|(path, _)| path.ends_with(".spriteclip.data.ron"))
+        .expect("the cut writes a sprite clip");
+    let text = std::str::from_utf8(&clip_file.1).expect("clip text");
+    assert!(
+        text.contains("fps"),
+        "the cut writes the animation frame rate into a sprite clip; files: {:?}",
+        planned
+            .files
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>()
+    );
+    let loaded = crate::sprite_clip_editor::clip_from_ron(text).expect("clip parses");
+    assert_eq!(
+        loaded.fps, 12.0,
+        "the requested rate is stored, not only the rounded duration"
+    );
+    assert_eq!(loaded.frames.len(), 3);
+    let stripped = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("fps:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let old =
+        crate::sprite_clip_editor::clip_from_ron(&stripped).expect("a clip that omits fps still parses");
+    assert_eq!(
+        old.fps, 0.0,
+        "an omitted rate means playback uses the frame durations"
+    );
+}
+
 fn reason(e: &RpcError) -> String {
     e.data
         .as_ref()
@@ -92,8 +144,8 @@ fn cutting_a_4x4_sheet_makes_16_sprites_and_a_16_frame_animation_as_one_undo_ste
     assert_eq!(out["atlas"], "assets/hero.sprites.atlas.ron");
     assert_eq!(
         out["written"].as_array().map(Vec::len),
-        Some(18),
-        "16 sprites, the strip, the atlas"
+        Some(19),
+        "16 sprites, the strip, the atlas, the sprite clip"
     );
     assert_eq!(undo_depth(&world), 1, "the whole cut is one undo entry");
 
@@ -137,6 +189,10 @@ fn cutting_a_4x4_sheet_makes_16_sprites_and_a_16_frame_animation_as_one_undo_ste
     assert!(
         !root.join("assets/hero.sprites.atlas.ron").exists(),
         "the atlas is gone"
+    );
+    assert!(
+        !root.join("assets/hero.spriteclip.data.ron").exists(),
+        "the sprite clip is gone"
     );
     assert!(root.join("assets/hero.png").exists(), "the sheet stays");
     // Redo writes them back.

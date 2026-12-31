@@ -46,7 +46,7 @@ pub struct HullCollider {
     /// Half the hull's height, meters: its box spans `pos[1] ± half_height_m`. Valid: above 0, at
     /// most 100.
     pub half_height_m: f32,
-    /// Mass, kg (only the ratio between two hulls matters). Valid: above 0, at most 1e7.
+    /// Mass, kg (only the ratio between two hulls matters). Valid: 1e-6 to 1e7.
     pub mass_kg: f32,
 }
 
@@ -58,11 +58,12 @@ impl HullCollider {
     };
 
     fn validate(&self, hull_type: u32) -> Result<(), HullContactError> {
-        for (field, value, max) in [
-            ("half_height_m", self.half_height_m, 100.0),
-            ("mass_kg", self.mass_kg, 1.0e7),
+        // The contacts divide by the mass: far enough below 1e-6 kg its inverse is infinite.
+        for (field, value, min, max) in [
+            ("half_height_m", self.half_height_m, f32::from_bits(1), 100.0),
+            ("mass_kg", self.mass_kg, 1.0e-6, 1.0e7),
         ] {
-            if !(value.is_finite() && value > 0.0 && value <= max) {
+            if !(min..=max).contains(&value) {
                 return Err(HullContactError::BadCollider {
                     hull_type,
                     field,

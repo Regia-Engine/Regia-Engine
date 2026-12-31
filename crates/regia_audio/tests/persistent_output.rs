@@ -262,3 +262,31 @@ fn invalid_controls_cannot_poison_a_recovered_loop() {
     let samples = audio.render_offline(800).expect("offline");
     assert!(samples.iter().all(|sample| sample.is_finite()));
 }
+
+/// A stage change forgets the old world, whose entity ids the next one reuses, and leaves the mixer usable: there
+/// is always a listener, and no emitter plays at an old extended source's place.
+#[test]
+fn an_emitter_plays_right_after_a_stage_change() {
+    use regia_audio::acoustics::ExtendedOverride;
+    use regia_core::math::Vec3;
+    let entity = regia_ecs::prelude::Entity::from_bits(7);
+    let mut audio = audio();
+    audio.set_extended_overrides(&[(
+        entity,
+        ExtendedOverride {
+            position: Vec3::splat(500.0),
+            spread: 1.0,
+            gain_db: 0.0,
+            pitch: 1.0,
+        },
+    )]);
+    audio.end_stage(Duration::ZERO);
+    assert_eq!(audio.listeners().len(), 1);
+    assert!(audio.extended_override(entity).is_none());
+    let emitter = regia_audio::AudioEmitter::default();
+    audio
+        .start_emitter(entity, tone(), &emitter, 0.0)
+        .expect("the emitter starts");
+    audio.sync_emitters(&[(entity, emitter, Vec3::X)]);
+    assert!(render(&mut audio) > 0.0);
+}

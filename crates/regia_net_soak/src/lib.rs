@@ -18,7 +18,7 @@
 //!   deterministic sample simulation, and the `lockstep_bot` processes for a real-socket match.
 //!   A plan runs the `lockstep-mix` profiles through it ([`lockstep_scenario`], ADR-8209).
 //! - [`report`]: measurements, bars, `result.json` and `summary.md`.
-//! - [`timed`]: the time harness (ADR-8185): ECS worlds with client prediction over the real
+//! - `timed` (feature `ecs`): the time harness (ADR-8185): ECS worlds with client prediction over the real
 //!   transport in virtual microseconds, with per-client clock rates, sub-tick delivery and RTT
 //!   steps and ramps; reports corrections, resyncs, input lead error and missing inputs.
 //! - [`vectors`]: per-system state vectors (one word per system and tick) stepped through the lockstep
@@ -29,6 +29,9 @@
 //!   `lockstep_bot` host and its seat processes on two operating systems, and the judge.
 //! - [`lockstep_resume`]: a scripted virtual-time lockstep seat rejoin that proves what the
 //!   seat's return showed, beside the `+rejoin` row of [`lockstep`].
+//! - [`load`]: the load bot and headless load server (ADR-16178) for rehearsing a public stress test:
+//!   up to a few hundred real-socket clients from one machine, direct or through a relay, joining and
+//!   leaving on a schedule, with a JSON + text summary of tick cost, bandwidth, joins and refusals.
 //!
 //! `cargo xtask net-soak` runs a plan through the `net_soak` test of `regia_test_utils`
 //! (`crates/regia_test_utils/tests/net_soak.rs`), which calls [`run_plan`] with that crate's counting
@@ -38,6 +41,7 @@
 
 pub mod game;
 pub mod impair;
+pub mod load;
 pub mod lockstep;
 pub mod lockstep_resume;
 pub mod lockstep_save;
@@ -464,19 +468,26 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-fn env_list(name: &str) -> Option<Vec<String>> {
-    env(name).map(|v| {
-        v.split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    })
+fn split_list(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// The plan `cargo xtask net-soak` asked for through `REGIA_NET_SOAK_*` (`PLAN` = `gate`,
 /// `nightly`, `scale`, `scale-gate` or `custom`; `PROFILES`, `CLIENTS`, `MODES`, `SECONDS`,
 /// `SEED`; `WIRE` = `virtual` or `udp` for every run): its name and runs.
+///
+/// A custom plan without `SECONDS` or `CLIENTS` raises its defaults to the length or the client
+/// count a profile's schedule needs (`long-outage` runs 120 s); a value that was asked for is kept.
 pub fn plan_from_env() -> Result<(String, Vec<Scenario>), String> {
+    plan_from(env)
+}
+
+/// [`plan_from_env`] over the variables `env` returns.
+fn plan_from(env: impl Fn(&str) -> Option<String>) -> Result<(String, Vec<Scenario>), String> {
+    let env_list = |name: &str| env(name).map(|v| split_list(&v));
     let seed = match env("REGIA_NET_SOAK_SEED") {
         Some(s) => s
             .parse()
@@ -511,7 +522,17 @@ pub fn plan_from_env() -> Result<(String, Vec<Scenario>), String> {
                     .map_err(|_| format!("REGIA_NET_SOAK_SECONDS: {s:?} is not a number"))?,
                 None => GATE_SECONDS,
             };
-            custom_plan(&profiles, &clients, &modes, seed, seconds * 1000)?
+            let mut plan = custom_plan(&profiles, &clients, &modes, seed, seconds * 1000)?;
+            for s in &mut plan {
+                if env("REGIA_NET_SOAK_SECONDS").is_none() {
+                    s.duration_ms = s.duration_ms.max(s.profile.min_duration_ms);
+                }
+                if env("REGIA_NET_SOAK_CLIENTS").is_none() {
+                    s.clients = s.clients.max(s.profile.min_clients);
+                }
+                s.profile.fit_to(s.duration_ms);
+            }
+            plan
         }
     };
     if let Some(w) = env("REGIA_NET_SOAK_WIRE") {
@@ -607,11 +628,19 @@ fn label_dir(s: &Scenario) -> String {
 ///
 /// # Errors
 ///
-/// A message when a ring cannot be made, the run cannot start or a file cannot be written.
+/// A message when `s` is a lockstep match (its clients are seats, not replication clients), a
+/// ring cannot be made, the run cannot start or a file cannot be written.
 pub fn write_failure_captures(
     s: &Scenario,
     dir: &std::path::Path,
 ) -> Result<(Vec<std::path::PathBuf>, workload::RunRecord), String> {
+    if s.profile.is_lockstep() {
+        return Err(format!(
+            "{}: a lockstep run has no client captures; rerun it with {}",
+            s.label(),
+            report::reproduce_command(s)
+        ));
+    }
     let taps = (0..s.clients)
         .map(|_| regia_net::capture::CaptureTap::new(capture_ring_bytes(s)))
         .collect::<Result<Vec<_>, _>>()
@@ -662,6 +691,27 @@ fn capture_failed_run(s: &Scenario) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without `--seconds` or `--clients` a custom run is as long and as full as its profile's
+    /// schedule needs, so its bars have something to judge; what was asked for is kept.
+    #[test]
+    fn a_custom_plan_defaults_to_what_its_profiles_need() {
+        let plan = |vars: &[(&str, &str)]| -> Vec<(u64, usize)> {
+            plan_from(|name| match name {
+                "REGIA_NET_SOAK_PLAN" => Some("custom".into()),
+                "REGIA_NET_SOAK_PROFILES" => Some("long-outage,cgnat,clean".into()),
+                _ => vars.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).into()),
+            })
+            .expect("plan")
+            .1
+            .iter()
+            .map(|s| (s.duration_ms, s.clients))
+            .collect()
+        };
+        assert_eq!(plan(&[]), [(120_000, 8), (60_000, 10), (60_000, 8)]);
+        let asked = [("REGIA_NET_SOAK_SECONDS", "10"), ("REGIA_NET_SOAK_CLIENTS", "2")];
+        assert_eq!(plan(&asked), [(10_000, 2); 3]);
+    }
 
     #[test]
     fn plans_have_the_documented_shape() {

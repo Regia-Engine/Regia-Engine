@@ -29,15 +29,13 @@ use regia_app::prelude::*;
 use regia_render::CapturedImage;
 use serde_json::{Value, json};
 
+pub use crate::golden_paths::{GOLDENS_DIR, golden_path_denied, names_golden, under_goldens};
 use crate::jobs::{JobHandle, JobRegistry, JobState, reason_error};
 use crate::protocol::{INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, RpcError};
 use crate::review::{ChangeStatus, GoldenProposal, ReviewQueue, StagedChange};
 use crate::run_tests::Run;
 use crate::safety::AgentPermissions;
 use crate::schema::Permission;
-
-/// The directory name that holds golden images.
-pub const GOLDENS_DIR: &str = "goldens";
 
 /// The longest accepted golden name.
 pub const MAX_NAME_BYTES: usize = 128;
@@ -66,7 +64,6 @@ const FREE_TEXT_KEYS: &[&str] = &[
     "description",
     "message",
     "ron",
-    "source",
     "script",
     "content",
     "summary",
@@ -101,17 +98,6 @@ const SCRUBBED_ENV: [&str; 2] = ["REGIA_BLESS", "REGIA_SKIP_GOLDENS"];
 // ---------------------------------------------------------------------------------------------
 // The guards.
 
-/// Whether a path, by its spelling, has a `goldens` component. Both separators count, case folds
-/// (Windows and macOS file systems), and the trailing dots and spaces Windows strips do not hide it.
-#[must_use]
-pub fn names_golden(path: &str) -> bool {
-    path.split(['/', '\\']).any(|part| {
-        part.trim_end_matches(['.', ' '])
-            .trim_start()
-            .eq_ignore_ascii_case(GOLDENS_DIR)
-    })
-}
-
 /// Whether a string names a golden anywhere in it: a parameter can be a path, or text holding paths
 /// (a `.render_job.ron` passed inline), so it is split on what no path token contains.
 fn mentions_golden(text: &str) -> bool {
@@ -140,14 +126,6 @@ fn mentions_golden(text: &str) -> bool {
     .any(names_golden)
 }
 
-/// Whether `path`, resolved against `root` when it lies under it, is under a goldens directory: the
-/// check for a path a handler built itself, or read from a file.
-#[must_use]
-pub fn under_goldens(root: &Path, path: &Path) -> bool {
-    let shown = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
-    names_golden(&shown)
-}
-
 /// The first string under `value` that names a golden, skipping [`FREE_TEXT_KEYS`].
 fn find_golden_path<'a>(key: Option<&str>, value: &'a Value) -> Option<&'a str> {
     match value {
@@ -171,24 +149,6 @@ pub(crate) fn guard_params(method: &str, params: &Value) -> Result<(), RpcError>
         Some(path) => Err(golden_path_denied(path)),
         None => Ok(()),
     }
-}
-
-/// The `golden_path_denied` error for `path`.
-#[must_use]
-pub fn golden_path_denied(path: &str) -> RpcError {
-    let mut error = reason_error(
-        INVALID_PARAMS,
-        "F0002",
-        "golden_path_denied",
-        format!("{path} is under a goldens directory; only the owner changes goldens"),
-    );
-    if let Some(data) = error.data.as_mut().and_then(Value::as_object_mut) {
-        data.insert(
-            "hint".into(),
-            json!("agent.golden_test reads a golden and agent.bless_golden proposes one: see book/agents/goldens.md"),
-        );
-    }
-    error
 }
 
 /// The golden bless and skip variables, in both spellings.
@@ -528,7 +488,7 @@ fn package_of(root: &Path, dir: &Path) -> Option<(String, PathBuf)> {
         if !folder.starts_with(root) {
             return None;
         }
-        if let Ok(text) = std::fs::read_to_string(folder.join("Cargo.toml"))
+        if let Ok(text) = crate::confined_fs::read_to_string(folder.join("Cargo.toml"))
             && let Ok(manifest) = text.parse::<toml::Table>()
             && let Some(name) = manifest
                 .get("package")
@@ -596,7 +556,7 @@ pub fn find_test(root: &Path, entry: &GoldenEntry) -> Result<GoldenTest, (&'stat
     let mut sources = test_sources(root);
     sources.sort_by_key(|(path, target)| (!in_owner(path), !target.contains("golden"), path.clone()));
     for (path, target) in sources {
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Ok(source) = crate::confined_fs::read_to_string(&path) else {
             continue;
         };
         if let Some(offset) = literal_offset(&source, &entry.stem) {
@@ -618,7 +578,7 @@ pub fn find_test(root: &Path, entry: &GoldenEntry) -> Result<GoldenTest, (&'stat
                 if path.extension().is_none_or(|ext| ext != "rs") {
                     continue;
                 }
-                if let Ok(source) = std::fs::read_to_string(&path)
+                if let Ok(source) = crate::confined_fs::read_to_string(&path)
                     && let Some(offset) = literal_offset(&source, &entry.stem)
                 {
                     return Ok(GoldenTest {
@@ -717,7 +677,7 @@ struct JobContext {
 fn golden_report(context: &JobContext) -> Value {
     let root = &context.root;
     let plates = context.job_dir.join("plates");
-    let expected_bytes = std::fs::read(&context.entry.path).ok();
+    let expected_bytes = crate::confined_fs::read(&context.entry.path).ok();
     let mut report = json!({
         "name": context.entry.qualified(),
         "path": context.entry.rel,
@@ -745,7 +705,7 @@ fn golden_report(context: &JobContext) -> Value {
             json!("the test recorded no frame: it failed before its compare, or compares without one");
         return report;
     };
-    let Ok(actual_bytes) = std::fs::read(&actual_path) else {
+    let Ok(actual_bytes) = crate::confined_fs::read(&actual_path) else {
         report["note"] = json!("the recorded frame cannot be read");
         return report;
     };
@@ -1035,7 +995,7 @@ fn finished_job(world: &mut World, job: &str, entry: &GoldenEntry) -> Result<Val
 
 /// Reads a file the job recorded and checks it still hashes as recorded.
 fn read_recorded(root: &Path, rel: &str, hash: &str, what: &str) -> Result<Vec<u8>, RpcError> {
-    let bytes = std::fs::read(root.join(rel))
+    let bytes = crate::confined_fs::read(root.join(rel))
         .map_err(|e| bless_refused("golden_stale", format!("the {what} {rel} cannot be read: {e}")))?;
     if hash_of(&bytes) != hash {
         return Err(bless_refused(
@@ -1083,7 +1043,7 @@ pub(crate) fn bless_golden(world: &mut World, params: &Value) -> Result<Value, R
     }
     let diff = golden["diff"]
         .as_str()
-        .and_then(|rel| std::fs::read(root.join(rel)).ok())
+        .and_then(|rel| crate::confined_fs::read(root.join(rel)).ok())
         .ok_or_else(|| bless_refused("golden_stale", format!("the diff image of {job} is gone")))?;
     let session = world
         .get_resource::<crate::safety::AgentSession>()
@@ -1333,7 +1293,7 @@ pub fn owner_accept(
     }
     let target = regia_core::project_path::resolve_write(root, &change.path)
         .map_err(|e| owner_error("review_path_denied", format!("{}: {e}", change.path)))?;
-    let current = std::fs::read(&target)
+    let current = crate::confined_fs::read(&target)
         .map_err(|e| owner_error("review_conflict", format!("{}: {e}", change.path)))?;
     if hash_of(&current) != golden.before_hash {
         return Err(owner_error(
@@ -1346,7 +1306,7 @@ pub fn owner_accept(
     }
     let after_path = regia_core::project_path::resolve_read(root, &format!("{}/after.png", golden.dir))
         .map_err(|e| owner_error("review_path_denied", format!("{}: {e}", golden.dir)))?;
-    let after = std::fs::read(&after_path)
+    let after = crate::confined_fs::read(&after_path)
         .map_err(|e| owner_error("golden_staged_changed", format!("{}: {e}", after_path.display())))?;
     if hash_of(&after) != golden.after_hash {
         return Err(owner_error(
@@ -1362,7 +1322,7 @@ pub fn owner_accept(
     // The golden is in. The reason is recorded and the queue saved whatever happens to the other.
     let commit_message = commit_message_block(&change, &golden);
     let message_file = commit_message_path(root);
-    let existing = std::fs::read_to_string(&message_file).unwrap_or_default();
+    let existing = crate::confined_fs::read_to_string(&message_file).unwrap_or_default();
     let message_written =
         crate::review::write_atomic(&message_file, format!("{existing}{commit_message}\n").as_bytes());
     if let Some(row) = queue.file.changes.iter_mut().find(|c| c.id == id) {

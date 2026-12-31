@@ -9,6 +9,8 @@
 //! searches (with embedded low-mantissa vertex indices), frame transforms and the Gauss-map edge
 //! pair crossing loop across 4 or 8 lanes.
 
+use std::cell::RefCell;
+
 use super::convex::{collide_hulls_with_sat, filter_edge_candidates, test_edge_candidate_sorted};
 use super::hull::{Hull, MAX_HULL_FACES, MAX_HULL_HALF_EDGES, MAX_HULL_VERTICES};
 use super::manifold::{AxisQuery, LocalManifold, SatCache, SeparatingAxis, SeparatingFeature};
@@ -39,6 +41,96 @@ const MAX_HULL_FULL_EDGES: usize = MAX_HULL_HALF_EDGES / 2 + 1;
 const NV: usize = MAX_HULL_VERTICES + MAX_SIMD_WIDTH;
 const NF: usize = MAX_HULL_FACES + MAX_SIMD_WIDTH;
 const NE: usize = MAX_HULL_FULL_EDGES + MAX_SIMD_WIDTH;
+
+/// Reusable SoA buffers for [`compute_separating_axis_wide`], kept per thread so hull-hull SAT
+/// does not zero ~28 KiB of stack arrays on every call.
+struct WideSatScratch {
+    vx_b: [f32; NV],
+    vy_b: [f32; NV],
+    vz_b: [f32; NV],
+    nx_a: [f32; NF],
+    ny_a: [f32; NF],
+    nz_a: [f32; NF],
+    dot_a: [f32; NF],
+    vx_a: [f32; NV],
+    vy_a: [f32; NV],
+    vz_a: [f32; NV],
+    nx_b: [f32; NF],
+    ny_b: [f32; NF],
+    nz_b: [f32; NF],
+    dot_b: [f32; NF],
+    edge_indices_a: [usize; NE],
+    edge_indices_b: [usize; MAX_HULL_FULL_EDGES],
+    plane_dot_a: [f32; NF],
+    plane_dot_b: [f32; NF],
+    b_fn_x: [f32; NF],
+    b_fn_y: [f32; NF],
+    b_fn_z: [f32; NF],
+    b_w_x: [f32; NV],
+    b_w_y: [f32; NV],
+    b_w_z: [f32; NV],
+    a_n0_x: [f32; NE],
+    a_n0_y: [f32; NE],
+    a_n0_z: [f32; NE],
+    a_n1_x: [f32; NE],
+    a_n1_y: [f32; NE],
+    a_n1_z: [f32; NE],
+    a_dx: [f32; NE],
+    a_dy: [f32; NE],
+    a_dz: [f32; NE],
+    a_v0_x: [f32; NE],
+    a_v0_y: [f32; NE],
+    a_v0_z: [f32; NE],
+    a_tol: [f32; NE],
+}
+
+impl Default for WideSatScratch {
+    fn default() -> Self {
+        Self {
+            vx_b: [0.0; NV],
+            vy_b: [0.0; NV],
+            vz_b: [0.0; NV],
+            nx_a: [0.0; NF],
+            ny_a: [0.0; NF],
+            nz_a: [0.0; NF],
+            dot_a: [0.0; NF],
+            vx_a: [0.0; NV],
+            vy_a: [0.0; NV],
+            vz_a: [0.0; NV],
+            nx_b: [0.0; NF],
+            ny_b: [0.0; NF],
+            nz_b: [0.0; NF],
+            dot_b: [0.0; NF],
+            edge_indices_a: [0; NE],
+            edge_indices_b: [0; MAX_HULL_FULL_EDGES],
+            plane_dot_a: [0.0; NF],
+            plane_dot_b: [0.0; NF],
+            b_fn_x: [0.0; NF],
+            b_fn_y: [0.0; NF],
+            b_fn_z: [0.0; NF],
+            b_w_x: [0.0; NV],
+            b_w_y: [0.0; NV],
+            b_w_z: [0.0; NV],
+            a_n0_x: [0.0; NE],
+            a_n0_y: [0.0; NE],
+            a_n0_z: [0.0; NE],
+            a_n1_x: [0.0; NE],
+            a_n1_y: [0.0; NE],
+            a_n1_z: [0.0; NE],
+            a_dx: [0.0; NE],
+            a_dy: [0.0; NE],
+            a_dz: [0.0; NE],
+            a_v0_x: [0.0; NE],
+            a_v0_y: [0.0; NE],
+            a_v0_z: [0.0; NE],
+            a_tol: [0.0; NE],
+        }
+    }
+}
+
+thread_local! {
+    static WIDE_SAT_SCRATCH: RefCell<WideSatScratch> = RefCell::default();
+}
 
 #[inline(always)]
 fn round_up_wide(count: usize, lanes: usize) -> usize {
@@ -165,6 +257,30 @@ fn negative_transform_from_soa<W: SimdWide>(
     }
 }
 
+/// [`get_support_wide`] over the `n` real points only, one at a time and with the same tie rule.
+#[cold]
+fn get_support_unpadded(
+    normal: Vec3,
+    vx: &[f32],
+    vy: &[f32],
+    vz: &[f32],
+    n: usize,
+    bias: f32,
+) -> (f32, usize) {
+    let mask = (1u32 << HULL_BIT_COUNT) - 1;
+    let dot_at = |i: usize| normal.x * vx[i] + normal.y * vy[i] + normal.z * vz[i];
+    let mut min_value = f32::INFINITY;
+    for i in 0..n {
+        let value = bias - dot_at(i);
+        let augmented = f32::from_bits((value.to_bits() & !mask) | (i as u32 & mask));
+        if augmented < min_value {
+            min_value = augmented;
+        }
+    }
+    let vi = (min_value.to_bits() & mask) as usize;
+    (dot_at(vi), vi)
+}
+
 #[inline(always)]
 fn get_support_wide<W: SimdWide>(
     normal: Vec3,
@@ -172,6 +288,7 @@ fn get_support_wide<W: SimdWide>(
     vy: &[f32],
     vz: &[f32],
     wide_n: usize,
+    n: usize,
     bias: f32,
 ) -> (f32, usize) {
     let normal_w = splat_v3::<W>(normal);
@@ -190,6 +307,11 @@ fn get_support_wide<W: SimdWide>(
 
     let vi = W::min_index(min_value, HULL_BIT_COUNT);
     let support = normal.x * vx[vi] + normal.y * vy[vi] + normal.z * vz[vi];
+    if vi >= n {
+        // Far from the origin the bias can round below a dot product, and among negative values the
+        // embedded index prefers the highest lane: a copy of the first point in the padding.
+        return get_support_unpadded(normal, vx, vy, vz, n, bias);
+    }
     (support, vi)
 }
 
@@ -202,11 +324,12 @@ fn get_face_separation_wide<W: SimdWide>(
     vy: &[f32],
     vz: &[f32],
     wide_n: usize,
+    n: usize,
     center: Vec3,
     extents: Vec3,
 ) -> (f32, usize) {
     let bias = dot(direction, center) + 1.0625 * dot(abs_v(direction), extents);
-    let (support, vertex_index) = get_support_wide::<W>(direction, vx, vy, vz, wide_n, bias);
+    let (support, vertex_index) = get_support_wide::<W>(direction, vx, vy, vz, wide_n, n, bias);
     (plane_separation - support, vertex_index)
 }
 
@@ -245,13 +368,28 @@ fn get_face_plane_separations_wide<W: SimdWide>(
 }
 
 /// Wide SIMD separating-axis query (Box3D's `b3ComputeSeparatingAxis` from
-/// `convex_manifold_wide.inl`), generic over `W: SimdWide`.
+/// `convex_manifold_wide.inl`), generic over `W: SimdWide`, using thread-local scratch.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
     hull_a: &Hull,
     hull_b: &Hull,
     xf_b: Transform,
     early_return: bool,
+) -> AxisQuery {
+    WIDE_SAT_SCRATCH.with_borrow_mut(|scratch| {
+        compute_separating_axis_wide_with::<W>(hull_a, hull_b, xf_b, early_return, scratch)
+    })
+}
+
+/// Wide SIMD separating-axis query using caller-supplied reusable scratch storage.
+#[inline(always)]
+fn compute_separating_axis_wide_with<W: SimdWide>(
+    hull_a: &Hull,
+    hull_b: &Hull,
+    xf_b: Transform,
+    early_return: bool,
+    scratch: &mut WideSatScratch,
 ) -> AxisQuery {
     let r = make_matrix_from_quat(xf_b.q);
 
@@ -300,15 +438,48 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
     let wide_verts_a = round_up_wide(hull_a.points.len(), lanes);
     let wide_verts_b = round_up_wide(hull_b.points.len(), lanes);
 
-    let mut vx_b = [0.0f32; NV];
-    let mut vy_b = [0.0f32; NV];
-    let mut vz_b = [0.0f32; NV];
-    pack_points_soa(&hull_b.points, &mut vx_b, &mut vy_b, &mut vz_b, wide_verts_b);
+    let WideSatScratch {
+        vx_b,
+        vy_b,
+        vz_b,
+        nx_a,
+        ny_a,
+        nz_a,
+        dot_a,
+        vx_a,
+        vy_a,
+        vz_a,
+        nx_b,
+        ny_b,
+        nz_b,
+        dot_b,
+        edge_indices_a,
+        edge_indices_b,
+        plane_dot_a,
+        plane_dot_b,
+        b_fn_x,
+        b_fn_y,
+        b_fn_z,
+        b_w_x,
+        b_w_y,
+        b_w_z,
+        a_n0_x,
+        a_n0_y,
+        a_n0_z,
+        a_n1_x,
+        a_n1_y,
+        a_n1_z,
+        a_dx,
+        a_dy,
+        a_dz,
+        a_v0_x,
+        a_v0_y,
+        a_v0_z,
+        a_tol,
+    } = scratch;
 
-    let mut nx_a = [0.0f32; NF];
-    let mut ny_a = [0.0f32; NF];
-    let mut nz_a = [0.0f32; NF];
-    pack_normals_soa(hull_a, &mut nx_a, &mut ny_a, &mut nz_a, wide_faces_a);
+    pack_points_soa(&hull_b.points, vx_b, vy_b, vz_b, wide_verts_b);
+    pack_normals_soa(hull_a, nx_a, ny_a, nz_a, wide_faces_a);
 
     let c_b = 0.5 * (hull_b.aabb.upper + hull_b.aabb.lower);
     let h_b = 0.5 * (hull_b.aabb.upper - hull_b.aabb.lower);
@@ -318,8 +489,7 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
     let radius = hull_a.inner_radius + hull_b.inner_radius;
     let radius_bound = radius - (LINEAR_SLOP + 0.001 * (center_distance + radius));
 
-    let mut dot_a = [0.0f32; NF];
-    get_face_dots_wide::<W>(&nx_a, &ny_a, &nz_a, wide_faces_a, delta_center, &mut dot_a);
+    get_face_dots_wide::<W>(nx_a, ny_a, nz_a, wide_faces_a, delta_center, dot_a);
 
     let mut seed_index_a = 0;
     let mut max_dot_a = dot_a[0];
@@ -337,8 +507,17 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
         let plane = hull_a.planes[seed_index_a];
         let direction = -inv_mul_mv(r, plane.normal);
         let plane_sep = dot(plane.normal, xf_b.p) - plane.offset;
-        (seed_separation_a, seed_vertex_b) =
-            get_face_separation_wide::<W>(direction, plane_sep, &vx_b, &vy_b, &vz_b, wide_verts_b, c_b, h_b);
+        (seed_separation_a, seed_vertex_b) = get_face_separation_wide::<W>(
+            direction,
+            plane_sep,
+            vx_b,
+            vy_b,
+            vz_b,
+            wide_verts_b,
+            hull_b.points.len(),
+            c_b,
+            h_b,
+        );
         floor_a = min_f(seed_separation_a, SPECULATIVE_DISTANCE);
     }
 
@@ -354,10 +533,11 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
             (separation, vertex_index) = get_face_separation_wide::<W>(
                 direction,
                 plane_sep,
-                &vx_b,
-                &vy_b,
-                &vz_b,
+                vx_b,
+                vy_b,
+                vz_b,
                 wide_verts_b,
+                hull_b.points.len(),
                 c_b,
                 h_b,
             );
@@ -374,22 +554,14 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
         }
     }
 
-    let mut vx_a = [0.0f32; NV];
-    let mut vy_a = [0.0f32; NV];
-    let mut vz_a = [0.0f32; NV];
-    pack_points_soa(&hull_a.points, &mut vx_a, &mut vy_a, &mut vz_a, wide_verts_a);
-
-    let mut nx_b = [0.0f32; NF];
-    let mut ny_b = [0.0f32; NF];
-    let mut nz_b = [0.0f32; NF];
-    pack_normals_soa(hull_b, &mut nx_b, &mut ny_b, &mut nz_b, wide_faces_b);
+    pack_points_soa(&hull_a.points, vx_a, vy_a, vz_a, wide_verts_a);
+    pack_normals_soa(hull_b, nx_b, ny_b, nz_b, wide_faces_b);
 
     let c_a = 0.5 * (hull_a.aabb.upper + hull_a.aabb.lower);
     let h_a = 0.5 * (hull_a.aabb.upper - hull_a.aabb.lower);
 
     let delta_in_b = -inv_mul_mv(r, delta_center);
-    let mut dot_b = [0.0f32; NF];
-    get_face_dots_wide::<W>(&nx_b, &ny_b, &nz_b, wide_faces_b, delta_in_b, &mut dot_b);
+    get_face_dots_wide::<W>(nx_b, ny_b, nz_b, wide_faces_b, delta_in_b, dot_b);
 
     let mut seed_index_b = 0;
     let mut max_dot_b = dot_b[0];
@@ -407,8 +579,17 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
         let plane = hull_b.planes[seed_index_b];
         let direction = -mul_mv(r, plane.normal);
         let plane_sep = dot(direction, xf_b.p) - plane.offset;
-        (seed_separation_b, seed_vertex_a) =
-            get_face_separation_wide::<W>(direction, plane_sep, &vx_a, &vy_a, &vz_a, wide_verts_a, c_a, h_a);
+        (seed_separation_b, seed_vertex_a) = get_face_separation_wide::<W>(
+            direction,
+            plane_sep,
+            vx_a,
+            vy_a,
+            vz_a,
+            wide_verts_a,
+            hull_a.points.len(),
+            c_a,
+            h_a,
+        );
         floor_b = max_f(seed_separation_b, res.face_a.separation);
         floor_b = min_f(floor_b, SPECULATIVE_DISTANCE);
     }
@@ -425,10 +606,11 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
             (separation, vertex_index) = get_face_separation_wide::<W>(
                 direction,
                 plane_sep,
-                &vx_a,
-                &vy_a,
-                &vz_a,
+                vx_a,
+                vy_a,
+                vz_a,
                 wide_verts_a,
+                hull_a.points.len(),
                 c_a,
                 h_a,
             );
@@ -445,9 +627,7 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
         }
     }
 
-    let mut edge_indices_a = [0usize; NE];
     let mut na = 0;
-    let mut edge_indices_b = [0usize; MAX_HULL_FULL_EDGES];
     let mut nb = 0;
 
     let max_face_separation = max_f(res.face_a.separation, res.face_b.separation);
@@ -466,26 +646,8 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
     let center_b_in_a = mul_mv(r, hull_b.center) + xf_b.p;
     let center_a_in_b = inv_mul_mv(r, hull_a.center - xf_b.p);
 
-    let mut plane_dot_a = [0.0f32; NF];
-    let mut plane_dot_b = [0.0f32; NF];
-    get_face_plane_separations_wide::<W>(
-        hull_a,
-        &nx_a,
-        &ny_a,
-        &nz_a,
-        wide_faces_a,
-        center_b_in_a,
-        &mut plane_dot_a,
-    );
-    get_face_plane_separations_wide::<W>(
-        hull_b,
-        &nx_b,
-        &ny_b,
-        &nz_b,
-        wide_faces_b,
-        center_a_in_b,
-        &mut plane_dot_b,
-    );
+    get_face_plane_separations_wide::<W>(hull_a, nx_a, ny_a, nz_a, wide_faces_a, center_b_in_a, plane_dot_a);
+    get_face_plane_separations_wide::<W>(hull_b, nx_b, ny_b, nz_b, wide_faces_b, center_a_in_b, plane_dot_b);
 
     for i in (0..hull_a.edges.len()).step_by(2) {
         let i1 = hull_a.edges[i].face as usize;
@@ -508,80 +670,43 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
 
         let vertex_b = checked_index(res.face_a.index_b, hull_b.points.len()).unwrap_or(seed_vertex_b);
         let probe_b = mul_mv(r, hull_b.points[vertex_b]) + xf_b.p;
-        get_face_plane_separations_wide::<W>(
-            hull_a,
-            &nx_a,
-            &ny_a,
-            &nz_a,
-            wide_faces_a,
-            probe_b,
-            &mut plane_dot_a,
-        );
-        na = filter_edge_candidates(hull_a, &plane_dot_a, probe_bound, &mut edge_indices_a[..na]);
+        get_face_plane_separations_wide::<W>(hull_a, nx_a, ny_a, nz_a, wide_faces_a, probe_b, plane_dot_a);
+        na = filter_edge_candidates(hull_a, plane_dot_a, probe_bound, &mut edge_indices_a[..na]);
 
         let vertex_a = checked_index(res.face_b.index_a, hull_a.points.len()).unwrap_or(seed_vertex_a);
         let probe_a = inv_mul_mv(r, hull_a.points[vertex_a] - xf_b.p);
-        get_face_plane_separations_wide::<W>(
-            hull_b,
-            &nx_b,
-            &ny_b,
-            &nz_b,
-            wide_faces_b,
-            probe_a,
-            &mut plane_dot_b,
-        );
-        nb = filter_edge_candidates(hull_b, &plane_dot_b, probe_bound, &mut edge_indices_b[..nb]);
+        get_face_plane_separations_wide::<W>(hull_b, nx_b, ny_b, nz_b, wide_faces_b, probe_a, plane_dot_b);
+        nb = filter_edge_candidates(hull_b, plane_dot_b, probe_bound, &mut edge_indices_b[..nb]);
     }
 
     if na == 0 || nb == 0 {
         return res;
     }
 
-    let mut b_fn_x = [0.0f32; NF];
-    let mut b_fn_y = [0.0f32; NF];
-    let mut b_fn_z = [0.0f32; NF];
-    let mut b_w_x = [0.0f32; NV];
-    let mut b_w_y = [0.0f32; NV];
-    let mut b_w_z = [0.0f32; NV];
-
     negative_transform_from_soa::<W>(
         r,
         xf_b.p,
-        &nx_b,
-        &ny_b,
-        &nz_b,
+        nx_b,
+        ny_b,
+        nz_b,
         wide_faces_b,
-        &mut b_fn_x,
-        &mut b_fn_y,
-        &mut b_fn_z,
+        b_fn_x,
+        b_fn_y,
+        b_fn_z,
         false,
     );
     negative_transform_from_soa::<W>(
         r,
         xf_b.p,
-        &vx_b,
-        &vy_b,
-        &vz_b,
+        vx_b,
+        vy_b,
+        vz_b,
         wide_verts_b,
-        &mut b_w_x,
-        &mut b_w_y,
-        &mut b_w_z,
+        b_w_x,
+        b_w_y,
+        b_w_z,
         true,
     );
-
-    let mut a_n0_x = [0.0f32; NE];
-    let mut a_n0_y = [0.0f32; NE];
-    let mut a_n0_z = [0.0f32; NE];
-    let mut a_n1_x = [0.0f32; NE];
-    let mut a_n1_y = [0.0f32; NE];
-    let mut a_n1_z = [0.0f32; NE];
-    let mut a_dx = [0.0f32; NE];
-    let mut a_dy = [0.0f32; NE];
-    let mut a_dz = [0.0f32; NE];
-    let mut a_v0_x = [0.0f32; NE];
-    let mut a_v0_y = [0.0f32; NE];
-    let mut a_v0_z = [0.0f32; NE];
-    let mut a_tol = [0.0f32; NE];
 
     let squared_tol = PARALLEL_EDGE_TOL * PARALLEL_EDGE_TOL;
     for (k, &edge_index) in edge_indices_a[..na].iter().enumerate() {
@@ -609,6 +734,22 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
         a_v0_z[k] = vz_a[v0];
         a_tol[k] = squared_tol * (dx * dx + dy * dy + dz * dz);
     }
+    let wide_na = round_up_wide(na, lanes);
+    for k in na..wide_na {
+        a_n0_x[k] = 0.0;
+        a_n0_y[k] = 0.0;
+        a_n0_z[k] = 0.0;
+        a_n1_x[k] = 0.0;
+        a_n1_y[k] = 0.0;
+        a_n1_z[k] = 0.0;
+        a_dx[k] = 0.0;
+        a_dy[k] = 0.0;
+        a_dz[k] = 0.0;
+        a_v0_x[k] = 0.0;
+        a_v0_y[k] = 0.0;
+        a_v0_z[k] = 0.0;
+        a_tol[k] = 1.0;
+    }
 
     let eps = W::splat(-LINEAR_SLOP * LINEAR_SLOP);
     let inf = W::splat(f32::INFINITY);
@@ -634,10 +775,10 @@ pub(crate) fn compute_separating_axis_wide<W: SimdWide>(
 
         let mut i = 0;
         while i < na {
-            let n0 = load_v3::<W>(&a_n0_x, &a_n0_y, &a_n0_z, i);
-            let n1 = load_v3::<W>(&a_n1_x, &a_n1_y, &a_n1_z, i);
-            let d = load_v3::<W>(&a_dx, &a_dy, &a_dz, i);
-            let av0 = load_v3::<W>(&a_v0_x, &a_v0_y, &a_v0_z, i);
+            let n0 = load_v3::<W>(a_n0_x, a_n0_y, a_n0_z, i);
+            let n1 = load_v3::<W>(a_n1_x, a_n1_y, a_n1_z, i);
+            let d = load_v3::<W>(a_dx, a_dy, a_dz, i);
+            let av0 = load_v3::<W>(a_v0_x, a_v0_y, a_v0_z, i);
             let tol = W::load(&a_tol[i..]);
 
             let cba = c_w.dot(d);
@@ -715,9 +856,10 @@ unsafe fn compute_separating_axis_avx2(
     hull_b: &Hull,
     xf_b: Transform,
     early_return: bool,
+    scratch: &mut WideSatScratch,
 ) -> AxisQuery {
     use crate::solver::wide::lanes::avx2::Avx2W8;
-    compute_separating_axis_wide::<Avx2W8>(hull_a, hull_b, xf_b, early_return)
+    compute_separating_axis_wide_with::<Avx2W8>(hull_a, hull_b, xf_b, early_return, scratch)
 }
 
 /// Runtime-dispatched wide SIMD separating-axis query (AVX2 W8 / SSE2 W4 / NEON W4 / ScalarW4).
@@ -727,26 +869,28 @@ pub(crate) fn compute_separating_axis_fast(
     xf_b: Transform,
     early_return: bool,
 ) -> AxisQuery {
-    // det-scan: allow(arch_cfg): platform seam selects AVX2 or SSE2 on x86_64
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_avx2_available() {
-            // SAFETY: guarded by `is_avx2_available()`.
-            #[allow(unsafe_code)]
-            return unsafe { compute_separating_axis_avx2(hull_a, hull_b, xf_b, early_return) };
+    WIDE_SAT_SCRATCH.with_borrow_mut(|scratch| {
+        // det-scan: allow(arch_cfg): platform seam selects AVX2 or SSE2 on x86_64
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_avx2_available() {
+                // SAFETY: guarded by `is_avx2_available()`.
+                #[allow(unsafe_code)]
+                return unsafe { compute_separating_axis_avx2(hull_a, hull_b, xf_b, early_return, scratch) };
+            }
+            compute_separating_axis_wide_with::<Sse2W4>(hull_a, hull_b, xf_b, early_return, scratch)
         }
-        compute_separating_axis_wide::<Sse2W4>(hull_a, hull_b, xf_b, early_return)
-    }
-    // det-scan: allow(arch_cfg): platform seam selects NEON on aarch64
-    #[cfg(target_arch = "aarch64")]
-    {
-        compute_separating_axis_wide::<NeonW4>(hull_a, hull_b, xf_b, early_return)
-    }
-    // det-scan: allow(arch_cfg): platform seam scalar fallback on other targets
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        compute_separating_axis_wide::<ScalarW4>(hull_a, hull_b, xf_b, early_return)
-    }
+        // det-scan: allow(arch_cfg): platform seam selects NEON on aarch64
+        #[cfg(target_arch = "aarch64")]
+        {
+            compute_separating_axis_wide_with::<NeonW4>(hull_a, hull_b, xf_b, early_return, scratch)
+        }
+        // det-scan: allow(arch_cfg): platform seam scalar fallback on other targets
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            compute_separating_axis_wide_with::<ScalarW4>(hull_a, hull_b, xf_b, early_return, scratch)
+        }
+    })
 }
 
 /// Wide SIMD hull-vs-hull manifold generator, bit-identical to [`super::convex::collide_hulls`].
@@ -930,5 +1074,59 @@ mod tests {
             touching_count > 200,
             "expected plenty of touching hull pairs, got {touching_count}"
         );
+    }
+}
+
+#[cfg(test)]
+mod far_hull_tests {
+    use super::*;
+    use crate::det_math::DetMath;
+    use crate::linalg::Quaternion;
+    use crate::narrow::convex::compute_separating_axis;
+    use crate::solver::wide::lanes::{ScalarW4, ScalarW8};
+
+    /// A small tetrahedron far from its own origin: the support bias rounds below the dot products.
+    #[test]
+    fn support_of_a_hull_far_from_its_origin_is_a_real_point_on_every_lane_width() {
+        let c = Vec3::new(100_000.0, 100_000.0, 100_000.0);
+        let e = 0.015_625;
+        let far = [
+            c,
+            c + Vec3::new(e, 0.0, 0.0),
+            c + Vec3::new(0.0, e, 0.0),
+            c + Vec3::new(0.0, 0.0, e),
+        ];
+        let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let far = Hull::from_triangles(&far, &faces).expect("far tetrahedron");
+        let near = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let near = Hull::from_triangles(&near, &faces).expect("near tetrahedron");
+        let math = crate::PinnedLibm;
+        let mut directions = 0;
+        for i in 0..64 {
+            let t = i as f32 * 0.37;
+            let axis = Vec3::new(math.sin(t), math.cos(1.7 * t), math.sin(0.6 * t) + 0.2).normalize();
+            let q = Quaternion::from_axis_angle(axis, t, &math);
+            let xf = Transform::new(-q.rotate(c), q);
+            let scalar = compute_separating_axis(&near, &far, xf, false);
+            let w4 = compute_separating_axis_wide::<ScalarW4>(&near, &far, xf, false);
+            let w8 = compute_separating_axis_wide::<ScalarW8>(&near, &far, xf, false);
+            for (label, wide) in [("W4", &w4), ("W8", &w8)] {
+                for (a, b) in [(scalar.face_a, wide.face_a), (scalar.face_b, wide.face_b)] {
+                    assert!(
+                        (0..4).contains(&b.index_a) && (0..4).contains(&b.index_b),
+                        "{label} {i}: {b:?}"
+                    );
+                    assert_eq!((a.index_a, a.index_b), (b.index_a, b.index_b), "{label} {i}");
+                    assert_eq!(a.separation.to_bits(), b.separation.to_bits(), "{label} {i}");
+                }
+            }
+            directions += 1;
+        }
+        assert_eq!(directions, 64);
     }
 }

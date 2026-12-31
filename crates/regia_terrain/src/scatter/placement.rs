@@ -114,6 +114,18 @@ impl DensityMap {
 /// Density maps by the asset path the `.scatter.ron` names.
 pub type DensityMaps = std::collections::HashMap<String, DensityMap>;
 
+/// Which side of the terrain heightfield a scatter class places instances onto (ADR-16567).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScatterSurface {
+    /// Top side of the heightfield (+Y normal, the default).
+    #[default]
+    Top,
+    /// Cave-roof underside (`TerrainSharedDraw::set_underside`): instances place only inside the
+    /// underside mask (and outside holes when `avoid_holes` is set) with inverted normal and
+    /// downward-pointing up axis so props hang below the roof.
+    Underside,
+}
+
 /// One placed instance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacedInstance {
@@ -570,6 +582,118 @@ impl PlacementHeights for HeightWindow {
     }
 }
 
+/// [`place_set`] on the terrain underside (`underside` mask): places instances only inside
+/// `underside` (and outside `inputs.holes` when `avoid_holes` is set) with inverted surface normal
+/// and downward up axis so props hang below the cave roof (ADR-16567).
+///
+/// # Errors
+///
+/// As [`place_set`].
+pub fn place_underside_set(
+    set: &ScatterSet,
+    inputs: PlacementInputs<'_>,
+    underside: &HolesMask,
+) -> Result<Vec<PlacedInstance>, ScatterError> {
+    place_underside_set_with_origin(set, inputs, &PlacementOrigin::MapEdge, underside)
+}
+
+/// [`place_underside_set`] on a grid anchored at `origin` ([`PlacementOrigin`]).
+///
+/// # Errors
+///
+/// As [`place_set`].
+pub fn place_underside_set_with_origin(
+    set: &ScatterSet,
+    inputs: PlacementInputs<'_>,
+    origin: &PlacementOrigin,
+    underside: &HolesMask,
+) -> Result<Vec<PlacedInstance>, ScatterError> {
+    if underside.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (index, class) in set.classes.iter().enumerate() {
+        let density = resolve_density_map(class, inputs.density_maps)?;
+        let grid = PlacementGrid::new(inputs.map, class.cell_size, origin);
+        for cz in grid.first[1]..grid.end[1] {
+            for cx in grid.first[0]..grid.end[0] {
+                place_class_cell_surface_on(
+                    inputs.map,
+                    set.seed,
+                    index,
+                    class,
+                    density,
+                    inputs,
+                    origin,
+                    cx,
+                    cz,
+                    ScatterSurface::Underside,
+                    Some(underside),
+                    &mut out,
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Places one cell of one class on the terrain underside (`underside` mask), appending to `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_underside_class_cell(
+    seed: u64,
+    class_index: usize,
+    class: &ScatterClass,
+    density_map: Option<&DensityMap>,
+    inputs: PlacementInputs<'_>,
+    underside: &HolesMask,
+    cx: i32,
+    cz: i32,
+    out: &mut Vec<PlacedInstance>,
+) {
+    place_underside_class_cell_with_origin(
+        seed,
+        class_index,
+        class,
+        density_map,
+        inputs,
+        &PlacementOrigin::MapEdge,
+        underside,
+        cx,
+        cz,
+        out,
+    );
+}
+
+/// [`place_underside_class_cell`] on a grid anchored at `origin`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_underside_class_cell_with_origin(
+    seed: u64,
+    class_index: usize,
+    class: &ScatterClass,
+    density_map: Option<&DensityMap>,
+    inputs: PlacementInputs<'_>,
+    origin: &PlacementOrigin,
+    underside: &HolesMask,
+    cx: i32,
+    cz: i32,
+    out: &mut Vec<PlacedInstance>,
+) {
+    place_class_cell_surface_on(
+        inputs.map,
+        seed,
+        class_index,
+        class,
+        density_map,
+        inputs,
+        origin,
+        cx,
+        cz,
+        ScatterSurface::Underside,
+        Some(underside),
+        out,
+    );
+}
+
 /// [`place_class_cell_with_origin`] reading the heights from `map` (`inputs.map` is not read).
 #[allow(clippy::too_many_arguments)] // each argument is an independent placement input
 pub(crate) fn place_class_cell_on<H: PlacementHeights + ?Sized>(
@@ -584,9 +708,45 @@ pub(crate) fn place_class_cell_on<H: PlacementHeights + ?Sized>(
     cz: i32,
     out: &mut Vec<PlacedInstance>,
 ) {
+    place_class_cell_surface_on(
+        map,
+        seed,
+        class_index,
+        class,
+        density_map,
+        inputs,
+        origin,
+        cx,
+        cz,
+        ScatterSurface::Top,
+        None,
+        out,
+    );
+}
+
+/// Places one cell on `surface` (`Top` or `Underside`, ADR-16567). Top-side placement is bit-for-bit
+/// identical to [`place_class_cell_on`]; underside placement restricts to `underside`, uses an
+/// independent RNG stream, and inverts `up` and `normal` so instances hang below the cave roof.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place_class_cell_surface_on<H: PlacementHeights + ?Sized>(
+    map: &H,
+    seed: u64,
+    class_index: usize,
+    class: &ScatterClass,
+    density_map: Option<&DensityMap>,
+    inputs: PlacementInputs<'_>,
+    origin: &PlacementOrigin,
+    cx: i32,
+    cz: i32,
+    surface: ScatterSurface,
+    underside: Option<&HolesMask>,
+    out: &mut Vec<PlacedInstance>,
+) {
+    if surface == ScatterSurface::Underside && underside.is_none_or(HolesMask::is_empty) {
+        return;
+    }
     // The map's true rectangle (KI-WD-039): a square map at the origin is `±half`, bit for bit.
     let (min, max) = (map.world_min(), map.world_max());
-    let extent = [map.world_width(), map.world_depth()];
     let cell = class.cell_size;
     let (corner, world) = match origin {
         PlacementOrigin::MapEdge => (min, false),
@@ -601,21 +761,17 @@ pub(crate) fn place_class_cell_on<H: PlacementHeights + ?Sized>(
     if world && (base_x + cell <= min[0] || base_z + cell <= min[1]) {
         return;
     }
-    let ground = Ground::new(map, origin);
-    let altitude_range = || match origin {
-        PlacementOrigin::World(WorldAnchor {
-            altitude_range: Some(range),
-            ..
-        }) => *range,
-        _ => {
-            let (lo, hi) = map.min_max_height();
-            [lo, hi]
-        }
+    if surface == ScatterSurface::Underside
+        && let Some(roof) = underside
+        && !roof.intersects_rect(base_x, base_z, cell)
+    {
+        return;
+    }
+    let stream = match surface {
+        ScatterSurface::Top => 0x5ca7_7e52_0002_0001,
+        ScatterSurface::Underside => 0x5ca7_7e52_0002_0002,
     };
-    let mut rng = Rng::with_stream(
-        cell_seed(seed ^ name_hash(&class.name), cx, cz),
-        0x5ca7_7e52_0002_0001,
-    );
+    let mut rng = Rng::with_stream(cell_seed(seed ^ name_hash(&class.name), cx, cz), stream);
     let full = class.density.floor();
     let count = full as u32 + u32::from(rng.chance(class.density - full));
     let total_weight: f32 = class.meshes.iter().map(|m| m.weight).sum();
@@ -629,87 +785,153 @@ pub(crate) fn place_class_cell_on<H: PlacementHeights + ?Sized>(
         if x >= max[0] || z >= max[1] || (world && (x < min[0] || z < min[1])) {
             continue;
         }
-        // Thinning first: density map × procedural noise is the keep probability.
-        let mut keep = 1.0;
-        if let Some(density) = density_map {
-            keep *= density.sample_over(x, z, min, extent);
-        }
-        if class.noise_amount > 0.0 && class.noise_scale > 0.0 {
-            let n = crate::noise::fbm2(
-                x / class.noise_scale,
-                z / class.noise_scale,
-                (name_hash(&class.name) ^ seed) as u32,
-            );
-            // fbm2 is ~0..1; stretch the contrast so patches are bare or dense, not uniform.
-            let patch = ((n - 0.5) * 2.5 + 0.5).clamp(0.0, 1.0);
-            keep *= 1.0 - class.noise_amount + class.noise_amount * patch;
-        }
-        if u[8] >= keep {
+        if surface == ScatterSurface::Underside && !underside.is_some_and(|roof| roof.contains(x, z)) {
             continue;
         }
-        if class.avoid_holes
-            && let Some(holes) = inputs.holes
-            && holes.contains(x, z)
-        {
-            continue;
-        }
-        if class.exclusions.iter().any(|zone| zone.contains(x, z)) {
-            continue;
-        }
-        let y = ground.height(map, x, z);
-        if y < class.height_min || y > class.height_max {
-            continue;
-        }
-        let normal = ground.normal(map, x, z);
-        // slope ∈ [min, max] ⇔ cos(max) ≤ n.y ≤ cos(min); the cosines come from a fixed series.
-        if normal[1] > cos_approx(class.slope_min) || normal[1] < cos_approx(class.slope_max) {
-            continue;
-        }
-        if class.layer_mask != 0
-            && let Some(layers) = inputs.layers
-        {
-            let weights = layers.weights_in(
-                // det_acos: the platform `acos` may differ in the last bit between targets, and
-                // the layer weight decides whether the instance exists (spec 26 § 1, ADR-5629).
-                det_acos(normal[1].clamp(-1.0, 1.0)),
-                y,
-                Some(altitude_range()),
-            );
-            let sum: f32 = weights
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i < 8 && class.layer_mask & (1u8 << i) != 0)
-                .map(|(_, w)| *w)
-                .sum();
-            if sum < class.layer_min_weight {
-                continue;
+        if let Some(mut instance) = place_candidate(
+            &CandidateContext {
+                seed,
+                class_index,
+                class,
+                density_map,
+                inputs,
+                origin,
+                total_weight,
+            },
+            map,
+            [x, z],
+            u,
+        ) {
+            if surface == ScatterSurface::Underside {
+                instance.up = instance.up.map(|v| -v);
+                instance.normal = instance.normal.map(|v| -v);
             }
+            out.push(instance);
         }
-        // Weighted mesh pick.
-        let mut pick = u[2] * total_weight;
-        let mut mesh = class.meshes.len() - 1;
-        for (i, m) in class.meshes.iter().enumerate() {
-            if pick < m.weight {
-                mesh = i;
-                break;
-            }
-            pick -= m.weight;
-        }
-        let m = &class.meshes[mesh];
-        // det_powf, not `powf`: the platform `powf` gave different scale bits on x86_64 Linux and
-        // aarch64 macOS (`placement_bits_are_pinned_for_every_platform`, ADR-5629).
-        let scale = m.min_scale + (m.max_scale - m.min_scale) * det_powf(u[3], m.scale_bias);
-        out.push(PlacedInstance {
-            class: class_index as u16,
-            mesh: mesh as u16,
-            position: [x, y, z],
-            up: tilted_up(normal, class, [u[5], u[6]]),
-            yaw: u[4] * class.yaw_jitter,
-            scale,
-            shade: 1.0 + (u[7] * 2.0 - 1.0) * class.tint_jitter,
-            normal,
-        });
     }
+}
+
+/// Shared class filters and transform inputs for one explicit candidate position.
+pub(super) struct CandidateContext<'a> {
+    pub(super) seed: u64,
+    pub(super) class_index: usize,
+    pub(super) class: &'a ScatterClass,
+    pub(super) density_map: Option<&'a DensityMap>,
+    pub(super) inputs: PlacementInputs<'a>,
+    pub(super) origin: &'a PlacementOrigin,
+    pub(super) total_weight: f32,
+}
+
+/// Applies the ordinary class filters, mesh pick and transforms to an explicit XZ point.
+pub(super) fn place_candidate<H: PlacementHeights + ?Sized>(
+    context: &CandidateContext<'_>,
+    map: &H,
+    position: [f32; 2],
+    u: [f32; 10],
+) -> Option<PlacedInstance> {
+    let CandidateContext {
+        seed,
+        class,
+        density_map,
+        inputs,
+        origin,
+        total_weight,
+        ..
+    } = *context;
+    let [x, z] = position;
+    let min = map.world_min();
+    let extent = [map.world_width(), map.world_depth()];
+    let ground = Ground::new(map, origin);
+    let altitude_range = || match origin {
+        PlacementOrigin::World(WorldAnchor {
+            altitude_range: Some(range),
+            ..
+        }) => *range,
+        _ => {
+            let (lo, hi) = map.min_max_height();
+            [lo, hi]
+        }
+    };
+    // Thinning first: density map × procedural noise is the keep probability.
+    let mut keep = 1.0;
+    if let Some(density) = density_map {
+        keep *= density.sample_over(x, z, min, extent);
+    }
+    if class.noise_amount > 0.0 && class.noise_scale > 0.0 {
+        let n = crate::noise::fbm2(
+            x / class.noise_scale,
+            z / class.noise_scale,
+            (name_hash(&class.name) ^ seed) as u32,
+        );
+        // fbm2 is ~0..1; stretch the contrast so patches are bare or dense, not uniform.
+        let patch = ((n - 0.5) * 2.5 + 0.5).clamp(0.0, 1.0);
+        keep *= 1.0 - class.noise_amount + class.noise_amount * patch;
+    }
+    if u[8] >= keep {
+        return None;
+    }
+    if class.avoid_holes
+        && let Some(holes) = inputs.holes
+        && holes.contains(x, z)
+    {
+        return None;
+    }
+    if class.exclusions.iter().any(|zone| zone.contains(x, z)) {
+        return None;
+    }
+    let y = ground.height(map, x, z);
+    if y < class.height_min || y > class.height_max {
+        return None;
+    }
+    let normal = ground.normal(map, x, z);
+    // slope ∈ [min, max] ⇔ cos(max) ≤ n.y ≤ cos(min); the cosines come from a fixed series.
+    if normal[1] > cos_approx(class.slope_min) || normal[1] < cos_approx(class.slope_max) {
+        return None;
+    }
+    if class.layer_mask != 0
+        && let Some(layers) = inputs.layers
+    {
+        let weights = layers.weights_in(
+            // det_acos: the platform `acos` may differ in the last bit between targets, and
+            // the layer weight decides whether the instance exists (spec 26 § 1, ADR-5629).
+            det_acos(normal[1].clamp(-1.0, 1.0)),
+            y,
+            Some(altitude_range()),
+        );
+        let sum: f32 = weights
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i < 8 && class.layer_mask & (1u8 << i) != 0)
+            .map(|(_, w)| *w)
+            .sum();
+        if sum < class.layer_min_weight {
+            return None;
+        }
+    }
+    // Weighted mesh pick.
+    let mut pick = u[2] * total_weight;
+    let mut mesh = class.meshes.len() - 1;
+    for (i, m) in class.meshes.iter().enumerate() {
+        if pick < m.weight {
+            mesh = i;
+            break;
+        }
+        pick -= m.weight;
+    }
+    let m = &class.meshes[mesh];
+    // det_powf, not `powf`: the platform `powf` gave different scale bits on x86_64 Linux and
+    // aarch64 macOS (`placement_bits_are_pinned_for_every_platform`, ADR-5629).
+    let scale = m.min_scale + (m.max_scale - m.min_scale) * det_powf(u[3], m.scale_bias);
+    Some(PlacedInstance {
+        class: context.class_index as u16,
+        mesh: mesh as u16,
+        position: [x, y, z],
+        up: tilted_up(normal, class, [u[5], u[6]]),
+        yaw: u[4] * class.yaw_jitter,
+        scale,
+        shade: 1.0 + (u[7] * 2.0 - 1.0) * class.tint_jitter,
+        normal,
+    })
 }
 
 /// Up axis: blend +Y toward the ground normal, cap the tilt, then add the random jitter. Square
@@ -1432,4 +1654,47 @@ mod tests {
     const PINNED_DIGEST: u64 = 0x789c_29de_d512_1bb6;
     /// The digest with `scale_bias` 2.5 (through `det_powf`), pinned on x86_64 Linux.
     const PINNED_BIASED_DIGEST: u64 = 0xadc7_d950_977f_031e;
+
+    #[test]
+    fn kib_render_shadow_casters_underside_placement_determinism_and_top_invariance() {
+        let map = hills();
+        let scatter = set();
+        let roof = crate::HolesMask::from_shapes(vec![crate::HoleShape::Rect {
+            center: [0.0, 0.0],
+            half_extents: [24.0, 24.0],
+            rotation_radians: 0.0,
+        }])
+        .expect("roof");
+        let hole = crate::HolesMask::from_shapes(vec![crate::HoleShape::Rect {
+            center: [0.0, 0.0],
+            half_extents: [4.0, 4.0],
+            rotation_radians: 0.0,
+        }])
+        .expect("hole");
+        let inp = PlacementInputs {
+            map: &map,
+            holes: Some(&hole),
+            layers: None,
+            density_maps: None,
+        };
+        let top_a = place_set(&scatter, inp).expect("top");
+        let under_a = place_underside_set(&scatter, inp, &roof).expect("under a");
+        let under_b = place_underside_set(&scatter, inp, &roof).expect("under b");
+        let top_b = place_set(&scatter, inp).expect("top b");
+        assert_eq!(top_a, top_b);
+        assert_eq!(under_a, under_b);
+        assert!(!under_a.is_empty());
+        for inst in &under_a {
+            assert!(roof.contains(inst.position[0], inst.position[2]));
+            assert!(!hole.contains(inst.position[0], inst.position[2]));
+            assert!(inst.normal[1] < 0.0, "underside normal must point downward");
+            assert!(inst.up[1] < 0.0, "underside up must point downward");
+        }
+        // Empty mask produces zero underside instances.
+        assert!(
+            place_underside_set(&scatter, inp, &crate::HolesMask::default())
+                .expect("empty")
+                .is_empty()
+        );
+    }
 }

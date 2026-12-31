@@ -219,6 +219,18 @@ pub fn raycast(
     dir: [f32; 3],
     max_distance: f32,
 ) -> Option<(f32, bool)> {
+    raycast_wet(vertices, indices, origin, dir, max_distance, |_| true)
+}
+
+/// Reject dry intersections before taking the nearest, so a ray can reach a second wet sheet.
+pub(super) fn raycast_wet(
+    vertices: &[WaterMeshVertex],
+    indices: &[u32],
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_distance: f32,
+    wet: impl Fn(Vec3) -> bool,
+) -> Option<(f32, bool)> {
     if !(origin.iter().chain(&dir).all(|c| c.is_finite()) && max_distance >= 0.0) {
         return None;
     }
@@ -260,7 +272,7 @@ pub fn raycast(
         let wb = plan_cross(a, q, c) / area;
         let wc = 1.0 - wa - wb;
         let eps = -1.0e-6;
-        if wa < eps || wb < eps || wc < eps {
+        if wa < eps || wb < eps || wc < eps || !wet(p) {
             continue;
         }
         // Only the top sheet: a triangle higher over this point hides the crossing. The
@@ -302,6 +314,72 @@ pub fn mesh_plan_area(vertices: &[WaterMeshVertex], indices: &[u32]) -> f32 {
             Some(plan_cross(a, b, c).abs() * 0.5)
         })
         .sum()
+}
+
+/// Longest 3D boundary of a mesh, with a flag for a closed loop. Coincident seams
+/// cancel even with split vertices or inconsistent winding. Index order breaks ties.
+#[must_use]
+pub fn primary_boundary(vertices: &[WaterMeshVertex], indices: &[u32]) -> Option<(Vec<[f32; 3]>, bool)> {
+    use std::collections::HashMap;
+
+    let _span = tracing::debug_span!("water_mesh_boundary").entered();
+    let mut ids = HashMap::new();
+    let mut positions = Vec::new();
+    let mut intern = |p: [f32; 3]| {
+        let key = p.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+        *ids.entry(key).or_insert_with(|| {
+            positions.push(p);
+            positions.len() - 1
+        })
+    };
+    let mut edges = HashMap::new();
+    for &[a, b, c] in indices.as_chunks::<3>().0 {
+        let [Some(a), Some(b), Some(c)] = [a, b, c].map(|i| vertices.get(i as usize).map(|v| v.position))
+        else {
+            continue;
+        };
+        let area = plan_cross(a, b, c);
+        if !area.is_finite() || area.abs() * 0.5 <= MIN_PLAN_AREA {
+            continue;
+        }
+        let [a, b, c] = if area > 0.0 { [a, b, c] } else { [a, c, b] }.map(&mut intern);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            edges
+                .entry((u.min(v), u.max(v)))
+                .and_modify(|edge| *edge = None)
+                .or_insert(Some((u, v)));
+        }
+    }
+    // Sort the remaining outgoing edges so the hash table seed cannot change the walk.
+    let mut next = vec![Vec::new(); positions.len()];
+    for (u, v) in edges.into_values().flatten() {
+        next[u].push(v);
+    }
+    for out in &mut next {
+        out.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    let mut longest = 0.0;
+    let mut primary = None;
+    for start in 0..next.len() {
+        while !next[start].is_empty() {
+            let mut at = start;
+            let mut line = vec![positions[start]];
+            let mut length = 0.0;
+            while let Some(to) = next[at].pop() {
+                length += Vec3::from_array(positions[at]).distance(Vec3::from_array(positions[to]));
+                at = to;
+                if at == start {
+                    break;
+                }
+                line.push(positions[at]);
+            }
+            if length > longest {
+                longest = length;
+                primary = Some((line, at == start));
+            }
+        }
+    }
+    primary
 }
 
 #[cfg(test)]

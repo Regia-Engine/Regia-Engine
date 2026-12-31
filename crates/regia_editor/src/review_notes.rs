@@ -95,7 +95,7 @@ pub fn author(world: &mut World) -> String {
         .is_none_or(|cached| cached.root != root)
     {
         let git_name = root.as_ref().and_then(|root| {
-            std::process::Command::new("git")
+            regia_core::program::command("git")
                 .current_dir(root)
                 .args(["config", "--get", "user.name"])
                 .output()
@@ -137,7 +137,7 @@ fn note_entity(world: &World, params: &Value) -> Result<Entity, RpcError> {
 }
 
 fn apply(world: &mut World, mut command: impl EditorCommand + 'static) {
-    command.apply(world);
+    command.apply_or_unwind(world);
     let mut stack = world.get_resource_or_insert_with(UndoStack::new);
     stack.seal();
     stack.push(Box::new(command));
@@ -216,7 +216,7 @@ fn note_add(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut spawn = SpawnEntities::new_entity(world, guid, "Review note", transform)
         .and_then(|command| command.with_component(world, &note))
         .map_err(|err| error("note_edit", err.to_string()))?;
-    spawn.apply(world);
+    spawn.apply_or_unwind(world);
     let entity = world
         .query::<(Entity, &EntityGuid)>()
         .iter(world)
@@ -225,9 +225,8 @@ fn note_add(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut group = crate::command::CommandGroup::new("Add review note");
     group.push(Box::new(spawn));
     if let Some(parent) = parent {
-        let mut reparent = crate::command::Reparent::capture(world, entity, Some(parent));
-        reparent.apply(world);
-        group.push(Box::new(reparent));
+        let reparent = crate::command::Reparent::capture(world, entity, Some(parent));
+        crate::command::apply_next(world, &mut group.commands, Box::new(reparent));
     }
     let mut stack = world.get_resource_or_insert_with(UndoStack::new);
     stack.seal();
@@ -559,6 +558,8 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                 panel.error.clear();
                 if kind == "add" {
                     panel.draft.clear();
+                    // The surface point was for this note.
+                    panel.placement = None;
                 }
                 if kind == "reply" {
                     panel.reply.clear();
@@ -813,6 +814,43 @@ mod keyboard_tests {
         let notes = note_list(agent.app.world_mut(), &json!({})).expect("notes");
         assert_eq!(notes["notes"].as_array().expect("rows").len(), 1);
         assert_eq!(notes["notes"][0]["note"]["text"], "Keyboard review");
+    }
+
+    /// The surface point of a note belongs to that note only: the next one goes to the selection.
+    #[test]
+    fn a_surface_point_is_used_for_one_note() {
+        let mut agent = super::acceptance::Agent::new();
+        let parent = agent.call("editor.spawn", json!({"name":"Target","translation":[10,0,0]}))["entity"]
+            .as_u64()
+            .expect("parent");
+        agent.app.world_mut().insert_resource(NotesPanel {
+            draft: "First".into(),
+            placement: Some([1.0, 2.0, 3.0]),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        tab_to(&ctx, agent.app.world_mut(), "Add note");
+        draw(&ctx, agent.app.world_mut(), vec![key(egui::Key::Space)], false);
+        let world = agent.app.world_mut();
+        let entity = crate::command::resolve_entity(world, parent).expect("entity");
+        world
+            .resource_mut::<Selection>()
+            .select(entity, SelectMode::Replace);
+        world.resource_mut::<NotesPanel>().draft = "Second".into();
+        draw(&ctx, agent.app.world_mut(), vec![], false);
+        tab_to(&ctx, agent.app.world_mut(), "Add note");
+        draw(&ctx, agent.app.world_mut(), vec![key(egui::Key::Space)], false);
+        let world = agent.app.world_mut();
+        let mut notes: Vec<(String, Vec3, Option<Entity>)> = world
+            .query::<(&Transform, &ReviewNote, Option<&ChildOf>)>()
+            .iter(world)
+            .map(|(at, note, child)| (note.text.clone(), at.translation, child.map(ChildOf::parent)))
+            .collect();
+        notes.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!((notes[0].1, notes[0].2), (Vec3::new(1.0, 2.0, 3.0), None));
+        assert_eq!(notes[1].2, Some(entity), "{notes:?}");
     }
 
     #[test]

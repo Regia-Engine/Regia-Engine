@@ -128,7 +128,7 @@ one authored mesh, or the author welds them.
   `FrameExport` (`crates/regia_render/src/scene_export.rs:68`, `regia_pt::extract::from_export_with` `extract.rs:853`).
   Terrain goes in as a `ReferenceHeightfield` whose hole samples are NaN (`gpu/shared.rs:2102-2125`), which removes
   whole cells. The GI bake gathers `GiMobility::Static` entities with a `MeshSource`
-  (`crates/regia_agent/src/bake_export.rs:165`) and builds terrain from a heightfield or a tagged mesh
+  (`crates/regia_agent_world/src/bake_export.rs:165`) and builds terrain from a heightfield or a tagged mesh
   (`crates/regia_pt/src/bake_desc.rs:1121-1190`). There is no separate baked AO.
 - **Queries.** `terrain.raycast` (`crates/regia_agent/src/dispatch.rs:981`) and `terrain.get` (`:987`,
   `terrain_runtime.rs:407`) answer one heightfield height. The water query `surface_at`
@@ -342,7 +342,9 @@ a ring at fixed world XZ that samples the height; skirts alone; an exact-polygon
 - **Baked GI (probe volumes, lightmap scene, AO).** `collect_statics` (`bake_export.rs:165`) adds every layer chunk
   at LOD 0, each open mouth's band and its collar as static meshes in the existing mesh list. The bake description
   does not change shape. The GI the tunnel interior receives is the probe volume of the partner-tunnel-interior-gi lane.
-  Lightmaps on layer chunks need stable entry keys (`meshlayer:<layer>/<x>_<z>`); they are a follow-up (§ 2a.13).
+  Lightmaps on layer chunks use stable entry keys (`meshlayer:<layer>/<x>_<z>`) through bake, load and runtime
+  attachment (ADR-16579): LOD 0 chunks spawn `LayerChunkLightmapKey` and bind by key without aliasing reordered or
+  renamed layers; coarser LODs (`lod > 0`) stay on probes.
   DDGI voxelizes the chunk entities as meshes.
 - **Pick.** Chunk entities are `MeshRenderer`s with the layer's `MapLayer`, so `world_pick_layers` filters them with
   no change. The terrain branch of `regia_pick` (`world.rs:718-747`) uses the lattice test for filled holes. It also
@@ -430,20 +432,19 @@ Every source cooks to canonical triangles first; render, cut, sections, zones, p
 - **Volume** (`Volume { sdf, iso, cell_m }`): `mesh_chunk` meshes each chunk at cook. Triangles above the LOD-0 ground
   outside filled holes are clipped away, and the clip loop at each filled hole is zippered like an authored loop.
   Built last (optional lane), and the source the D2 voxel core will feed through the same contract.
-  *As built (ADR-10071):* there is no volume file yet (`<map>.voxfield` is proposed, spec 122), so the host passes
-  the field: `cook_mesh_layers_with_volumes` takes a `VolumeSource` (an `SdfField`, its box, a fingerprint) per `sdf`
-  name; without one the layer is still `cook_not_built`. The clip runs everywhere (a cave's dome over its mouth goes
+  *As built (ADR-10071):* the host passes the field, or `sdf` names a `.voxfield` file (below):
+  `cook_mesh_layers_with_volumes` takes a `VolumeSource` (an `SdfField`, its box, a fingerprint) per `sdf`
+  name; without one, a name that is not a `.voxfield` path is `cook_not_built`. The clip runs everywhere (a cave's dome over its mouth goes
   too), a crossing edge is split linearly in the height over the lattice ground with the new vertex on the ground,
   and a filled hole's footprint is its clip loop's XZ polygon (`fills` take the loops in `(z, x)` order;
   `meshlayers_volume_mouths` when they do not match or a loop is not star-shaped). `cook_with_layers` makes the
   clipped LOD-0 mesh the canonical triangles (kinds by normal, 45 degrees); chunks and LODs are § 2a.5's.
 
-  *Parked (ADR-13978):* a `.voxfield` file named by `sdf` is not read for a canonical Volume layer. The string stays a
-  host key, and a canonical layer with no `VolumeSource` stays `cook_not_built`. A render-only Volume layer already
-  passes `sdf` to `read_file`; a missing path is `input_missing`. The file format remains the proposed `voxel-field`
-  row (spec 122 § 13). The reader contract, which starts only after spec 122 § 18 is signed and that family is
-  registered, is `docs/design/voxfield-volume-source.md`. This park is the reader only. It is not the O-VOXEL park.
-  V-01 through V-08 still wait on § 18. It does not change this document's version or the cooked file.
+  *As built (ADR-13978):* a canonical Volume layer whose `sdf` ends in `.voxfield` and has no `VolumeSource` reads that
+  file (`voxel-field` v1, spec 122 § 13) through the cook's `read_file`. The file holds one volume, `iso` is 0 and
+  `cell_m` is the file's voxel edge, else `meshlayers_volume_grid`; a missing file is `input_missing`, and a damaged
+  one keeps the decoder's `voxfield_*` code. The field's hash is the layer's part of the input hash. The document's
+  version and the cooked file do not change. Contract: `docs/design/voxfield-volume-source.md`.
 
 *As built (ADR-10738), `Gltf` and `Collision`:* `cook_mesh_layers` reads the binary glTF in the map frame (no axis
 conversion, node transforms in `f64`, a mirror keeps the winding) and hands its triangles to `cook_with_layers` (kinds
@@ -512,9 +513,9 @@ per passage) and the mouth cut quads. Still v1 while unshipped; the fingerprint 
 
 ### 2a.13 Not in this design
 
-Layer-to-layer seams; lightmaps on layer chunks (stable entry keys `meshlayer:<layer>/<x>_<z>`, a follow-up once a
-map needs them); the dithered LOD cross-fade; deformable layers (the D2 voxel core, behind spec 121's blocker and edit
+Layer-to-layer seams; the dithered LOD cross-fade; deformable layers (the D2 voxel core, behind spec 121's blocker and edit
 calls); exact curved cuts (the cut is on the seam lattice, within one lattice diagonal of the named hole's shape).
+Lightmaps on layer chunks are built with stable entry keys `meshlayer:<layer>/<x>_<z>` (ADR-16579).
 
 ### 2a.14 Cliff shells as layers (ADR-8597, plan W-32)
 
@@ -568,6 +569,11 @@ cover still follows `enabled && hide_ground`. A toggle issues no load. On v0.7.x
   no feed and the runtime publishes an empty one, so a frame that gets the binding back never shades a stale copy; the
   ambient-life fallback tier follows `RenderProfilePreset::platform_default`; the CPU probe can model the main ring
   (`ProbeSettings::particle_capacity`) and keeps the GPU's event set on a whole-pool update window.
+- **Devices without the GPU path (ADR-16019):** before building its GPU context the runtime compares the device's limits,
+  downlevel flags and target format with what the context needs (`regia_vfx::coverage`). On any shortfall it builds none
+  of it, logs one line naming every missing item and steps the effects on the CPU (`regia_vfx::cpu_fallback`): at most 4096
+  particles, drawn as soft round sprites, without atlas sprites, meshes, ribbons, decals, depth collision, precipitation or
+  ambient life. `vfx.systems` reports it as `cpu_fallback`.
 
 ## 4. Desktop high-end renderer track
 Target: a partner game's floor tier (1080p60 on RTX 3060 Ti) and mid tier (1440p90 on RTX 4070) with a look that
@@ -719,3 +725,135 @@ Bindable float fields are `spawn.rate`, `spawn.count_scale`, `spawn.burst`, `ini
 A sequence channel named `vfx.param.<name>` or `param.<name>` writes the runtime layer. `logic::SetEffectInput` and `logic::ClearEffectInput` push an order that the client drain applies to the same layer. The editor lists the layers with `editor.vfx_inputs` and writes them with `editor.vfx_input_set` and `editor.vfx_input_clear`. Promoting, renaming, deleting or changing a default is one undo step on the shared stack. A placed write that changes the saved map is one undo step and marks the level dirty. A write that changes nothing is not a step. A runtime write is not an undo step and is not saved. One save of the level is the undo-clean point.
 
 The effect editor shows each input's resolved value, a placed override, and a preview strip that writes the runtime layer for the open preview. The placed number is locked while a runtime value is present. Placed edits share the editor undo stack and are written into the level. The preview strip is not saved. The preview keeps its GPU pipelines when only a driven number, color or curve changes.
+
+## 9. Offline terrain cover maps (R6, ADR-16080)
+
+`regia_terrain::cover` generates sample-aligned snow/sand depth in meters and coverage in
+0..1 without changing terrain heights. Existing PNG mask rasters store coverage directly;
+depth exports use an explicit meters-at-white scale (16-bit grayscale). No content format changes.
+The CPU raster values remain f32 meters/coverage for rule-driven layers. Reuse the existing
+finite-difference heightfield, deterministic math, PNG codec, layer weights and stroke undo;
+no additional library is needed for this small composition of existing facilities.
+
+The solver uses fixed-order f64 arithmetic and deterministic trigonometry for slope limits.
+Per-axis one-sided boundary and centered interior differences give gradient and a four-neighbor
+Laplacian gives curvature. Snow supply follows an altitude ramp, normal/sun exposure, hollow
+curvature and signed normal/wind exposure (wind points toward where air travels). Sand uses
+hollows and lee exposure; windward faces lose cover. A hard slope limit removes all cover
+above the slide/repose angle (snow 45 degrees, dry sand 33 degrees by default). Unstable supply
+follows strictly downhill neighbors in descending height order, settling on the first stable
+sample at the foot; closed boundary sinks discard escaping supply. This is an edit-time visual
+cover model inspired by Fearing (2000), Onoue/Nishita (2005) and Bagnold (1941), not a dynamic
+avalanche or dune simulator. Optional aligned flow, deposition and loose-material masks add
+supply or scour without requiring R1; absent inputs contribute zero.
+
+Wet bands use spec 87 shore fields and map heights relative to the field's water level. They
+saturate at/below water, fall smoothly to zero over a capillary rise (default 1 m), optionally
+extend by recent swash, and are bounded horizontally by signed shore distance (positive water).
+No field sample means zero wetness. The horizontal gate also bounds below-level ground outside
+the baked water footprint. Fine sand can use a wider configurable rise.
+The packed ground-look image has snow coverage in R, sand coverage in G and wetness in B.
+The shader samples aligned texel centers, blends sand then snow, and combines local wetness
+with TerrainFrame wetness by max for the existing darkening and gloss. All additional shader
+logic lives in `@ground-look` markers and is stripped from an unconfigured terrain.
+
+Terrain tools expose generation settings, individual grayscale map preview, PNG export and
+coverage baking to an existing paint channel with one stroke undo entry. Edit-layer stacks
+use the existing layer-weight stroke path. Agent `editor.terrain_cover` drives the same functions;
+its guide documents units, limits, errors and persistence. Cover previews are session state;
+exported masks and baked layer weights persist through existing asset paths.
+
+Acceptance: fixed raster hashes, hard slope exclusions, foot accumulation, sun/wind/curvature
+response, optional-map validation, wet-band monotonicity and locality; editor/agent generation,
+preview/export/bake/undo; lavapipe paired frames prove local darkening while a dry region is
+unchanged. The GPU test fails with the unchanged base shader and uses no golden image.
+
+Generation and packing accept at most 4,194,304 samples per terrain to bound offline memory
+and work. Hosts needing larger terrains can supply a cropped or downsampled `TerrainMap`
+through the Rust API; the editor refuses an oversized map. Paint baking also respects the
+existing undo sample budget. Refusals leave prior maps intact.
+
+At a flat toe, a terminal unstable sample may transfer to a stable equal-height neighbor;
+that destination never transports again, retaining the acyclic solve while avoiding loss at a
+sample exactly on a ramp's flat foot. Other equal-height moves are forbidden.
+
+## 10. Rule-driven layer and scatter baking (R2, ADR-16093)
+
+An offline recipe evaluates a list of ranges over height (meters), slope (radians from up),
+aspect (radians clockwise from -Z toward +X; flat = 0), curvature (the R6 signed Laplacian,
+1/meters), R1 flow/deposition/loose material (the source map's units), R6 snow/sand coverage
+and wetness (0..1), seeded per-sample noise (0..1), and, for scatter, baked layer weights.
+Ranges have a closed support [min,max]; a positive falloff ramps inside each edge by
+smoothstep(t) = t*t*(3-2*t). Their product is the rule mask. Zero falloff is a hard range.
+Missing optional inputs skip the whole rule and report its index, name and all missing
+input names; absent data is never substituted with a zero raster. Supplied malformed or
+misaligned rasters are errors. Layer-weight inputs in layer rules are refused to avoid cycles.
+
+Layer rules are summed in stable (order, list index) order, each contributing mask*weight
+to its target layer. Normalize their sum, or select the explicit fallback layer if it is zero.
+Bake to the existing LayerWeightMap: floor each normalized weight*255, then give the
+remaining units to the greatest fractional remainders (ties: lower layer index). Thus each
+texel sums to exactly 255 integer units, representing a unit material mixture.
+
+Scatter uses the same masks, bilinearly sampled over the terrain, and optional baked weights.
+Extend the existing scatter placement with Bridson's active-list Poisson-disk algorithm
+(SIGGRAPH 2007): a background grid, uniformly sampled annulus candidates and 30 attempts
+before retiring an active point. A complete geometric point set is thinned by the density
+mask; density holes therefore do not prevent sampling disconnected suitable areas. Seeds
+and candidate streams derive from the recipe seed, rule index and spatial cell. Rules resolve
+in stable order. Existing scatter class mesh picks, slope alignment, scale/yaw/tilt jitter,
+holes, density assets and capsule exclusions remain shared with ordinary placement. Existing
+scatter/foliage instance data receives the result. Previously accepted rules and supplied
+external scatter sets impose disk exclusions; supplied roads/corridors use capsule chains.
+All spacings are horizontal meters. Exclusion disks use the sum of the two clearance radii.
+
+Use fixed-order f64/IEEE arithmetic, regia_core::math::Rng, deterministic transcendental
+functions, integer byte apportionment and ordered containers. Never depend on hash iteration
+or parallel reduction order. Refuse oversized work rather than truncate a successful result.
+
+Persistence is additive `.layerrules.ron` v1: existing frozen terrain-layer/scatter formats
+cannot express these input constraints. No raster, scatter, scene or frozen format changes.
+The editor's terrain tools provide add/remove/reorder, input ranges, rule-mask and baked-result
+previews, bake/apply, load/save and one undo entry. Agent operations share the same functions;
+missing-input reports and bounded previews are available without applying. Integration tests
+pin weights and instance hashes, hard slope limits, R6 snow response, spacing/exclusions,
+undo and paired software-Vulkan images without golden files.
+
+Reuse assessment: terrain weight maps, cover finite differences, scatter transforms, capsule
+exclusions, painted storage, editor workers and undo already exist in this workspace. Compose
+these facilities; no additional package or foreign implementation is needed for the mask and
+active-list orchestration. Sources: Smelik et al., “A Survey on Procedural Modelling for
+Virtual Worlds,” Computer Graphics Forum 33(6), 2014, https://doi.org/10.1111/cgf.12276;
+Bridson, “Fast Poisson Disk Sampling in Arbitrary Dimensions,” SIGGRAPH 2007,
+https://www.cs.ubc.ca/~rbridson/docs/bridson-siggraph07-poissondisk.pdf.
+
+R2 range-end refinement: coverage, wetness, seeded noise and baked weights have natural
+support 0..1. A requested range reaching a natural endpoint leaves that endpoint open
+(no inside fade there); full snow therefore does not disappear at coverage 1. Slope uses
+0..pi/2 similarly; aspect uses 0..tau so split ranges meet at north. Interior support edges keep the inside smoothstep; height/curvature
+are not given artificial domain endpoints. The missing-input rule is unchanged.
+
+## 11. Display displacement (ADR-16086)
+
+The drawn terrain may carry up to four directional sine waves that move only the display
+(`regia_terrain::DisplayDisplacement`, `TerrainDisplayDisplacement` resource). They add a
+height-only offset `Σ a·sin(2π(d·(x, z)/λ + p − v·t/λ))`. The shading normal comes from the
+analytic gradient. The wave rows and this frame's and the previous frame's phases are in the
+terrain `FrameUniform`. The host owns the display clock.
+
+- **Every pass.** The color, depth prepass, shadow cascade and velocity passes displace through
+  the same `displaced()`. Velocity reprojects with the previous phases. Shadow cache keys
+  include the rows.
+- **LOD.** A wave's weight is 1 at four or more vertices per wavelength and 0 at two or fewer,
+  set by the vertex's pyramid level, so shared vertices move the same way and bands do not crack.
+- **Bounds.** Amplitudes sum ≤ 8 m, slopes sum ≤ 1.5, wavelength 0.25 m to 100 km, speed
+  ≤ 1000 m/s.
+- **CPU mirror.** An `f64` evaluation with `regia_core::math::det` sines, the same on every
+  target. `displayed_height` (exact + offset) and `raycast_displayed` are the displayed queries;
+  `pick_terrain` uses them while the resource is active. Physics, AI, navigation and
+  `TerrainMap` queries stay exact.
+- **Acceptance.** The shader's own wave function, run on lavapipe, agrees with the mirror within
+  `DisplayDisplacement::gpu_tolerance_m`. The exact queries are unchanged with waves on. The LOD
+  seam tests stay green.
+- **Agent surface.** `terrain.display_displacement`, `terrain.set_display_displacement` and
+  `terrain.displayed_height` (`book/agents/terrain-display-displacement.md`).

@@ -16,6 +16,7 @@
 
 pub mod answers;
 pub mod archive;
+pub mod client_config;
 pub mod connect;
 pub mod download;
 pub mod host;
@@ -23,8 +24,8 @@ pub mod state;
 pub mod steps;
 #[cfg(test)]
 mod tests;
+pub mod uninstall;
 
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -87,6 +88,16 @@ pub const ERROR_CODES: &[&str] = &[
     "verify_sample_failed",
     "verify_screenshot_uniform",
     "setup_interrupted",
+    "connect_home_unset",
+    "connect_scope_invalid",
+    "connect_flag_mismatch",
+    "seat_off",
+    "seat_invalid",
+    "seat_io",
+    "uninstall_item_unknown",
+    "uninstall_item_protected",
+    "config_dir_unresolved",
+    "config_dir_remote",
 ];
 
 /// The `pkg-config` arguments of the `system_packages` check (the fake host's tests answer it).
@@ -129,6 +140,19 @@ impl std::fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
+impl From<regia_core::user_config::UserConfigError> for SetupError {
+    fn from(error: regia_core::user_config::UserConfigError) -> Self {
+        Self::new(
+            error.code(),
+            error.to_string(),
+            format!(
+                "set {} to a folder on a drive of this computer and run the command again",
+                regia_core::user_config::CONFIG_DIR_ENV
+            ),
+        )
+    }
+}
+
 /// Arguments of `regia setup`.
 #[derive(Debug, Clone, Args)]
 pub struct SetupArgs {
@@ -159,6 +183,8 @@ pub enum SetupCommand {
     Answers(AnswersCommand),
     /// Connect or disconnect a game project's MCP client entry and agent permissions profile.
     Connect(connect::ConnectArgs),
+    /// Plan or remove only the items that `regia setup` itself installed or wrote (spec 125 § 10).
+    Uninstall(uninstall::UninstallArgs),
 }
 
 /// Arguments of `regia setup run`.
@@ -226,9 +252,13 @@ pub fn running_engine(exe: &Path) -> Option<PathBuf> {
 pub fn run(args: &SetupArgs) -> ExitCode {
     let host = host::System::with_interrupt_handlers();
     let engine = running_engine(&host.regia_exe());
-    let mut out = std::io::stdout();
-    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    ExitCode::from(run_with(args, &host, engine, &mut out, terminal))
+    ExitCode::from(run_with(
+        args,
+        &host,
+        engine,
+        &mut regia_cli::console::stdout(),
+        regia_cli::console::interactive(),
+    ))
 }
 
 /// One plan row.
@@ -523,6 +553,7 @@ pub fn run_with(
             Some(SetupCommand::Status(s)) => s.json,
             Some(SetupCommand::Answers(AnswersCommand::Get { json, .. })) => *json,
             Some(SetupCommand::Connect(c)) => c.json,
+            Some(SetupCommand::Uninstall(u)) => u.json,
             _ => false,
         };
     if args.plan && args.command.is_some() {
@@ -534,9 +565,11 @@ pub fn run_with(
         report_error(out, json_out, &err);
         return EXIT_USAGE;
     }
-    let config = host.config_dir();
-    let mut state = match SetupState::load(&config) {
-        Ok(s) => s,
+    let loaded = host
+        .config_dir()
+        .and_then(|config| SetupState::load(&config).map(|state| (config, state)));
+    let (config, mut state) = match loaded {
+        Ok(loaded) => loaded,
         Err(err) => {
             report_error(out, json_out, &err);
             return EXIT_FAILED;
@@ -699,6 +732,16 @@ pub fn run_with(
                 }
             };
             connect::run_command(c, host, &answers, &mut state, &config, out, terminal)
+        }
+        Some(SetupCommand::Uninstall(u)) => {
+            let answers = match answers::resolve(host, &state.answers, &args.answers, engine) {
+                Ok(a) => a,
+                Err(err) => {
+                    report_error(out, u.json, &err);
+                    return EXIT_USAGE;
+                }
+            };
+            uninstall::run_command(u, host, &answers, &mut state, &config, out, terminal)
         }
     }
 }

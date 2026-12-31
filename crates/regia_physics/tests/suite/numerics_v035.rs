@@ -17,8 +17,9 @@ use regia_physics::cloth::{
     ClothConfig, ClothGrid, ClothSolver, ClothTuning, PoseMaps, PoseTarget, SoftModel, SoftParams, SoftSolver,
 };
 use regia_physics::{
-    CharacterBody, Collider, ColliderHandle, ColliderShape, Joint, JointKind, JointMotorConfig, Mass,
-    PhysicsPlugin, PhysicsSettings, PhysicsWorld, RigidBody, RigidBodyHandle, Teleport, Velocity,
+    BodyHandle, BodySnapshot, CharacterBody, Collider, ColliderHandle, ColliderShape, ColliderSnapshot,
+    Joint, JointKind, JointMotorConfig, Mass, PhysicsPlugin, PhysicsSettings, PhysicsWorld, RigidBody,
+    Teleport, Velocity,
 };
 use regia_scene::Transform;
 
@@ -79,61 +80,41 @@ fn unit_box(app: &mut App, translation: Vec3) -> Entity {
     dynamic_with(app, translation, Collider::default())
 }
 
-fn rapier_body(app: &App, entity: Entity) -> &rapier3d::dynamics::RigidBody {
-    let handle = app
-        .world()
-        .get::<RigidBodyHandle>(entity)
-        .expect("body handle")
-        .to_handle();
+fn body_snapshot(app: &App, entity: Entity) -> BodySnapshot {
+    let handle = *app.world().get::<BodyHandle>(entity).expect("body handle");
     app.world()
         .resource::<PhysicsWorld>()
-        .bodies
-        .get(handle)
-        .expect("rapier body")
+        .body_snapshot(handle)
+        .expect("body snapshot")
 }
 
-fn rapier_collider(app: &App, entity: Entity) -> &rapier3d::geometry::Collider {
-    let handle = app
+fn collider_snapshot(app: &App, entity: Entity) -> ColliderSnapshot {
+    let handle = *app
         .world()
         .get::<ColliderHandle>(entity)
-        .expect("collider handle")
-        .to_handle();
+        .expect("collider handle");
     app.world()
         .resource::<PhysicsWorld>()
-        .colliders
-        .get(handle)
-        .expect("rapier collider")
+        .collider_snapshot(handle)
+        .expect("collider snapshot")
 }
 
 /// The solver-side state of a body: pose, velocities and mass all finite.
 fn solver_state_finite(app: &App, entity: Entity) -> bool {
-    let rb = rapier_body(app, entity);
-    let t = rb.translation();
-    let r = rb.rotation();
-    let v = rb.linvel();
-    let w = rb.angvel();
+    let rb = body_snapshot(app, entity);
+    let t = rb.translation;
+    let r = rb.rotation;
+    let v = rb.linear_velocity;
+    let w = rb.angular_velocity;
     [
-        t.x,
-        t.y,
-        t.z,
-        r.x,
-        r.y,
-        r.z,
-        r.w,
-        v.x,
-        v.y,
-        v.z,
-        w.x,
-        w.y,
-        w.z,
-        rb.mass(),
+        t.x, t.y, t.z, r.x, r.y, r.z, r.w, v.x, v.y, v.z, w.x, w.y, w.z, rb.mass,
     ]
     .iter()
     .all(|c| c.is_finite())
 }
 
 fn rotation_length(app: &App, entity: Entity) -> f32 {
-    let r = rapier_body(app, entity).rotation();
+    let r = body_snapshot(app, entity).rotation;
     (r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w).sqrt()
 }
 
@@ -158,22 +139,22 @@ fn a_nan_gravity_keeps_the_last_finite_gravity() {
     assert!(
         solver_state_finite(&app, body),
         "{:?}",
-        rapier_body(&app, body).linvel()
+        body_snapshot(&app, body).linear_velocity
     );
     assert!(
-        rapier_body(&app, body).linvel().y < 0.0,
+        body_snapshot(&app, body).linear_velocity.y < 0.0,
         "the body keeps falling under the last finite gravity: {:?}",
-        rapier_body(&app, body).linvel()
+        body_snapshot(&app, body).linear_velocity
     );
     assert!(non_finite_inputs(&app) > 0);
     set_gravity(&mut app, Vec3::new(f32::INFINITY, -9.81, 0.0));
     steps(&mut app, 5);
     assert!(solver_state_finite(&app, body));
     set_gravity(&mut app, Vec3::new(0.0, -9.81, 0.0));
-    let y = rapier_body(&app, body).translation().y;
+    let y = body_snapshot(&app, body).translation.y;
     steps(&mut app, 5);
     assert!(solver_state_finite(&app, body));
-    assert!(rapier_body(&app, body).translation().y < y);
+    assert!(body_snapshot(&app, body).translation.y < y);
 }
 
 // ---------------------------------------------------------------------------
@@ -217,20 +198,20 @@ fn collider_material_out_of_domain_is_substituted() {
     ] {
         assert!(solver_state_finite(&app, body), "{body:?}");
         assert!(
-            rapier_body(&app, body).mass() > 0.0,
+            body_snapshot(&app, body).mass > 0.0,
             "{body:?}: {}",
-            rapier_body(&app, body).mass()
+            body_snapshot(&app, body).mass
         );
-        let collider = rapier_collider(&app, body);
+        let collider = collider_snapshot(&app, body);
         assert!(
-            collider.friction().is_finite() && collider.friction() >= 0.0,
+            collider.friction.is_finite() && collider.friction >= 0.0,
             "{body:?}: friction {}",
-            collider.friction()
+            collider.friction
         );
         assert!(
-            collider.restitution().is_finite() && collider.restitution() >= 0.0,
+            collider.restitution.is_finite() && collider.restitution >= 0.0,
             "{body:?}: restitution {}",
-            collider.restitution()
+            collider.restitution
         );
     }
     assert!(non_finite_inputs(&app) >= 5);
@@ -241,7 +222,7 @@ fn collider_material_out_of_domain_is_substituted() {
         .density = f32::NAN;
     steps(&mut app, 5);
     assert!(solver_state_finite(&app, nan_friction));
-    assert!(rapier_body(&app, nan_friction).mass() > 0.0);
+    assert!(body_snapshot(&app, nan_friction).mass > 0.0);
 }
 
 /// A negative explicit mass, or a principal moment that is not positive, used to be added on
@@ -275,14 +256,14 @@ fn explicit_mass_below_zero_or_with_a_non_positive_moment_is_not_pushed() {
     let valid = spawn(&mut app, 9.0, 10.0, Vec3::ONE);
     steps(&mut app, 2);
     for body in [negative, zero_mass, zero_moment, negative_moment] {
-        let mass = rapier_body(&app, body).mass();
+        let mass = body_snapshot(&app, body).mass;
         assert!(
             (mass - 1.0).abs() < 1e-3,
             "{body:?} should keep the 1 kg collider mass, got {mass}"
         );
         assert!(solver_state_finite(&app, body));
     }
-    let valid_mass = rapier_body(&app, valid).mass();
+    let valid_mass = body_snapshot(&app, valid).mass;
     assert!(
         (valid_mass - 11.0).abs() < 1e-2,
         "a positive explicit mass is still added to the collider: {valid_mass}"
@@ -298,7 +279,7 @@ fn explicit_mass_below_zero_or_with_a_non_positive_moment_is_not_pushed() {
         principal_inertia: Vec3::ONE,
     });
     steps(&mut app, 2);
-    let after = rapier_body(&app, valid).mass();
+    let after = body_snapshot(&app, valid).mass;
     assert!(
         (after - valid_mass).abs() < 1e-2,
         "a negative edit is not pushed: {after} (was {valid_mass})"
@@ -323,11 +304,11 @@ fn valid_collider_material_is_unchanged() {
         },
     );
     steps(&mut app, 1);
-    let collider = rapier_collider(&app, body);
-    assert_eq!(collider.density(), 2.5);
-    assert_eq!(collider.friction(), 1.25);
-    assert_eq!(collider.restitution(), 0.75);
-    assert_eq!(collider.contact_force_event_threshold(), 3.0);
+    let collider = collider_snapshot(&app, body);
+    assert_eq!(collider.density, 2.5);
+    assert_eq!(collider.friction, 1.25);
+    assert_eq!(collider.restitution, 0.75);
+    assert_eq!(collider.contact_force_threshold, 3.0);
     assert_eq!(non_finite_inputs(&app), 0);
 }
 
@@ -442,12 +423,12 @@ fn joints_with_non_finite_numbers_keep_the_solver_finite() {
         assert!(
             solver_state_finite(&app, a),
             "{name}: {:?}",
-            rapier_body(&app, a).translation()
+            body_snapshot(&app, a).translation
         );
         assert!(
             solver_state_finite(&app, b),
             "{name}: {:?}",
-            rapier_body(&app, b).translation()
+            body_snapshot(&app, b).translation
         );
     }
 }
@@ -479,7 +460,7 @@ fn a_finite_hinge_motor_still_drives() {
         break_force: 0.0,
     });
     steps(&mut app, 30);
-    let spin = rapier_body(&app, arm).angvel().z.abs();
+    let spin = body_snapshot(&app, arm).angular_velocity.z.abs();
     assert!(spin > 0.5, "the motor turns the arm: {spin} rad/s");
     assert_eq!(non_finite_inputs(&app), 0);
 }
@@ -607,7 +588,7 @@ fn an_infinite_character_mass_pushes_nothing() {
     assert!(
         solver_state_finite(&app, crate_box),
         "{:?}",
-        rapier_body(&app, crate_box).linvel()
+        body_snapshot(&app, crate_box).linear_velocity
     );
     assert!(total.is_finite());
 }
@@ -619,7 +600,7 @@ fn a_nan_character_dt_moves_and_pushes_nothing() {
     assert!(
         solver_state_finite(&app, crate_box),
         "{:?}",
-        rapier_body(&app, crate_box).linvel()
+        body_snapshot(&app, crate_box).linear_velocity
     );
     assert!(total.is_finite(), "{total:?}");
 }

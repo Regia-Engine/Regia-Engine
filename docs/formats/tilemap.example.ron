@@ -2,8 +2,9 @@
 // a mirrored tile, a scene tile turned a quarter clockwise and a spawn point. Row 0 of `data` is
 // the TOP row; GIDs start at `first_gid`; 0x80000000 = horizontal flip (2147483650 = GID 2
 // mirrored); diagonal + horizontal = a quarter turn clockwise (2684354565 = GID 5 turned, v3).
+// The tileset's `properties` pick its filter and its normal image (v4).
 (
-    version: 3,
+    version: 4,
     orientation: Orthogonal,
     width: 6,
     height: 4,
@@ -30,6 +31,10 @@
                 (id: 3, animation: [(tile: 3, duration_ms: 200), (tile: 7, duration_ms: 200)]),
                 (id: 4, class: "torch", scene: Some("props/torch.prefab.ron")),
             ],
+            properties: {
+                "regia.filter": String("linear"),
+                "regia.normal_image": String("tiles/terrain_n.png"),
+            },
         ),
     ],
     layers: [

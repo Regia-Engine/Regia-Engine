@@ -185,7 +185,7 @@ pub(crate) fn line_of_sight_clear(
     dir: Vec3,
     max_distance: f32,
     exclude: Entity,
-) -> Option<regia_physics::queries::RaycastHit> {
+) -> Option<regia_physics::queries::RayHit> {
     let physics = world.get_resource::<regia_physics::PhysicsWorld>()?;
     let has_layers = world.get_resource::<regia_physics::PhysicsLayers>().is_some();
     WorldQueries {

@@ -148,6 +148,26 @@ default. An explicit `quality.detect` overrides the package for this launch; a s
 uses the package again unless the player saved a preset. `quality.get_detected.configuration`
 returns the same provenance. See [Packaging](../user-guide/packaging.md).
 
+## Internal resolution and the probe budget (ADR-16436, ADR-16455)
+
+`render.get_profile` adds `resolution` and `probe_updates_per_frame`. `resolution` is null until a frame has decided a size. When present it is `output_width`, `output_height`, `internal_width`, `internal_height`, `scale`, `permille`, `backing_scale`, `reason` (`native`, `profile`, `user`, `agent`, `backing_scale`) and `reconstruct_taau`. `probe_updates_per_frame` is null when unset (the Apple-GPU hint), `0` for the authored cadence, or a positive settled-probe cap.
+
+`render.set_profile` takes `render_scale` (a number from 0.05 to 1, or null) and `probe_updates_per_frame` (an integer >= 0, or null) without a `preset`. Either one is enough. A bad value is `invalid_params`. Neither field edits the profile's authored `render_scale`. The full order is [Resolution policy](resolution-policy.md).
+
+## The Apple GPU class of a Mac (ADR-16858)
+
+`render.get_profile` adds `apple_gpu`. It is null on any GPU that is not an M-series chip in a Mac.
+
+| Field | Meaning |
+|---|---|
+| `class` | the row that stands for the chip, such as `apple_m4_pro`; also the `rule` of `quality.get_detected` |
+| `generation`, `variant` | read from the adapter name; `variant` is `base`, `pro`, `max` or `ultra` |
+| `known` | false when the chip is newer than the list and `class` is the nearest known one |
+| `min_cores`, `max_cores` | the GPU core counts this chip ships with; the adapter does not report its own |
+| `default_tier` | the tier a first launch starts on, unless the game's own table row says otherwise |
+| `measured` | true when the tier comes from frames measured on this class, false for an estimate |
+| `retina_upscaler` | what rebuilds a Retina image under the current profile: `taau`, or null when the profile has no temporal anti-aliasing |
+
 <!-- example-calls (ADR-12468) -->
 ## More example calls
 
@@ -156,3 +176,15 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 render.get_sssr_cutoff
 ```
+
+## Detection on a phone with little RAM
+
+The first-launch pick ([Auto quality](auto-quality.md)) reads the GPU table, then on Android and
+iOS caps the tier at Mobile Low when total RAM is 4096 MiB or less. iOS also applies its class
+table: the Simulator is Mobile Low, A14–A15 under 6 GiB are Mobile Low, A19 under 8 GiB is Mobile
+Low, and a GPU below A14 is Mobile Low with rule `ios_gpu_unsupported`. Those rules only lower a
+tier. `quality.get_detected` reports the RAM and which ceiling applied (`ram_mib`, `ceiling`).
+
+With `[render] low_memory_step_down = true`, three `LowMemory` events inside 60 seconds lower the
+live profile one tier for the rest of the run. The setting is off unless the project turns it on.
+The stepped tier is not written back to the saved preset.

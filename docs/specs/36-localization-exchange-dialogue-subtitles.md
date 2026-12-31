@@ -654,3 +654,17 @@ item ships with an agent method, a `book/agents` page and a `book/COVERAGE.md` r
   `editor.tables_panel_export`, `editor.tables_panel_import` (planned).
 - The editor's own UI language stays English in v0.6.0: translating editor chrome is deferred and needs its own spec
   (ADR-7752).
+
+## 20. Draft translations and variation sequences as built (ADR-16755)
+
+- **Draft tier.** Unreviewed translations live in `localization-drafts/<locale>/*.ftl` at the project root: plain Fluent,
+  one `# regia-draft: machine` or `# regia-draft: human` comment above each message. Nothing outside the Localization
+  panel reads the folder. `editor.loc_draft_set`, `editor.loc_draft_promote` and `editor.loc_draft_discard` write it, one
+  undo step each; `editor.loc_table` cells carry `draft`. A draft is shown with its own state and is never counted as
+  translated.
+- **In-catalog marker.** A message with the marker inside a catalog is left out of bundles (§ 4), of the coverage counts
+  and of PO, XLIFF and sheet exports (§ 3). `regia loc validate` treats it as present, and a development run, which
+  reads the loose files, shows it.
+- **Fonts.** A cluster with a variation selector is drawn by one face: U+FE0E by a face without color, U+FE0F by the
+  color emoji face, an ideographic variation sequence by the first face that maps it (`book/agents/ui-text.md`).
+- No format is added: § 13 stands.

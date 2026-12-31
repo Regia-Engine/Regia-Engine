@@ -190,6 +190,9 @@ fn game_reloads_pushed_asset() {
     };
     let root = regia_test_utils::unique_temp_dir("fast-iterate-reload");
     let game_root = root.join("game");
+    // The editor starts a real game with a run grant. This one runs in the test process without a
+    // grant, so the project's drive seat lets the push through.
+    regia_test_utils::drive_seat(&game_root);
     let editor_root = root.join("editor");
     let platform = regia_asset::current_platform();
     let texture = AssetId::new_random();

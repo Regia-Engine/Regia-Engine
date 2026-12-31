@@ -16,9 +16,13 @@
 //!   routes exist only for addresses that completed a handshake;
 //! - a handshake reply (`KeyInit`, `ChallengeResponse`) to the half that sent the address its last
 //!   `Challenge`, also past an older route, so a client can rejoin from the same address on the
-//!   other layer. That table is bounded, and forged requests can push a real client's row out, so
-//!   a reply with no row goes to **both** halves: each checks the cookie it minted and drops the
-//!   other's without an answer;
+//!   other layer. The row stays until that half's first record or accept, so a resent `KeyInit`
+//!   (its `KeyReply` was lost) goes the same way. A reply from an address with no row (the
+//!   client's NAT moved it) goes to the half that challenged its request nonce. Both tables are
+//!   bounded, and forged requests can push a real client's rows out, so a reply neither table
+//!   knows goes to **both** halves: the one that minted the cookie answers, and a fresh
+//!   `Challenge` either half gives it is not sent, because the wrong half's would take the
+//!   client's handshake over;
 //! - a `Sealed` record by its session token, when a half has sent records under that token: this
 //!   is what lets a peer whose NAT moved it reach the layer that can authenticate it, also from
 //!   an address with an older route. The token only picks the half. The record must still open
@@ -49,7 +53,7 @@ use crate::socket::{DatagramSocket, MAX_DATAGRAM_BYTES};
 pub const MAX_QUEUED_DATAGRAMS: usize = 4096;
 /// Most claimed routes (addresses that completed a handshake on either layer).
 pub const MAX_ROUTES: usize = 8192;
-/// Most addresses remembered between a challenge and its reply.
+/// Most addresses, and most request nonces, remembered between a challenge and its reply.
 pub const MAX_PENDING_CHALLENGES: usize = 4096;
 /// Most session tokens remembered, each with the layer that sends under it.
 pub const MAX_TOKENS: usize = 8192;
@@ -108,15 +112,26 @@ pub struct SharedPortStats {
     pub routes: usize,
 }
 
+/// One datagram waiting in a half's queue.
+struct Queued {
+    bytes: Vec<u8>,
+    from: SocketAddr,
+    /// It went to both halves ([`Route::Both`]).
+    both: bool,
+}
+
 struct Inner {
     socket: Box<dyn DatagramSocket + Send>,
     link_protocol: u64,
-    queues: [VecDeque<(Vec<u8>, SocketAddr)>; 2],
+    queues: [VecDeque<Queued>; 2],
     routes: HashMap<SocketAddr, PortLayer>,
     /// Insertion order of `routes`, oldest first (for the bound).
     route_order: VecDeque<SocketAddr>,
     pending: HashMap<SocketAddr, PortLayer>,
     pending_order: VecDeque<SocketAddr>,
+    /// The layer that sent a `Challenge` for each request nonce; `None` when both did.
+    challenged: HashMap<u64, Option<PortLayer>>,
+    challenged_order: VecDeque<u64>,
     /// The layer sending `Sealed` records under each session token.
     tokens: HashMap<u32, PortLayer>,
     token_order: VecDeque<u32>,
@@ -134,6 +149,14 @@ fn kind_of(bytes: &[u8]) -> Option<PacketKind> {
         return None;
     }
     PacketKind::from_u8(bytes[4])
+}
+
+/// The request nonce that opens the body of a `Challenge`, a `KeyInit` and a `ChallengeResponse`.
+fn nonce_of(bytes: &[u8]) -> Option<u64> {
+    bytes
+        .get(5..13)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_le_bytes)
 }
 
 fn remember<K: Copy + Eq + Hash, V: Copy>(
@@ -198,11 +221,16 @@ impl Inner {
         }
         // A handshake reply follows its challenge, even past an older route: the client may be
         // rejoining from the same address on the other layer. Connected traffic never reads
-        // `pending`, so a spoofed request cannot move a live peer. With no row (never one, or
-        // pushed out by forged requests) both halves check the cookie; a cookie the half did not
-        // mint is dropped there without an answer.
+        // `pending`, so a spoofed request cannot move a live peer. With no row for the address the
+        // nonce says which half sent the challenge. With neither (both pushed out by forged
+        // requests) both halves check the cookie.
         if matches!(kind, PacketKind::KeyInit | PacketKind::ChallengeResponse) {
-            return Some(self.pending.get(&from).map_or(Route::Both, |l| Route::One(*l)));
+            let layer = self
+                .pending
+                .get(&from)
+                .copied()
+                .or_else(|| nonce_of(bytes).and_then(|nonce| *self.challenged.get(&nonce)?));
+            return Some(layer.map_or(Route::Both, Route::One));
         }
         if kind == PacketKind::Sealed
             && let Some(layer) = SealedHeader::parse(&bytes[5..]).and_then(|h| self.tokens.get(&h.token))
@@ -217,7 +245,7 @@ impl Inner {
         ))
     }
 
-    fn enqueue(&mut self, layer: PortLayer, bytes: &[u8], from: SocketAddr) {
+    fn enqueue(&mut self, layer: PortLayer, bytes: &[u8], from: SocketAddr, both: bool) {
         let i = layer.index();
         if self.queues[i].len() >= MAX_QUEUED_DATAGRAMS
             || self.stats.queued_bytes[i] + bytes.len() > MAX_QUEUED_BYTES
@@ -226,7 +254,11 @@ impl Inner {
             self.note_drop(from);
             return;
         }
-        self.queues[i].push_back((bytes.to_vec(), from));
+        self.queues[i].push_back(Queued {
+            bytes: bytes.to_vec(),
+            from,
+            both,
+        });
         self.stats.queued_bytes[i] += bytes.len();
         self.stats.routed[i] += 1;
     }
@@ -258,10 +290,10 @@ impl Inner {
                 Ok(Some((n, from))) => {
                     let bytes = &buf[..n];
                     match self.route(bytes, from) {
-                        Some(Route::One(layer)) => self.enqueue(layer, bytes, from),
+                        Some(Route::One(layer)) => self.enqueue(layer, bytes, from, false),
                         Some(Route::Both) => {
-                            self.enqueue(PortLayer::Session, bytes, from);
-                            self.enqueue(PortLayer::Link, bytes, from);
+                            self.enqueue(PortLayer::Session, bytes, from, true);
+                            self.enqueue(PortLayer::Link, bytes, from, true);
                         }
                         None => {}
                     }
@@ -280,13 +312,25 @@ impl Inner {
     /// follows a checked cookie claims the address.
     fn note_send(&mut self, layer: PortLayer, bytes: &[u8], dest: SocketAddr) {
         match kind_of(bytes) {
-            Some(PacketKind::Challenge) => remember(
-                &mut self.pending,
-                &mut self.pending_order,
-                MAX_PENDING_CHALLENGES,
-                dest,
-                layer,
-            ),
+            Some(PacketKind::Challenge) => {
+                remember(
+                    &mut self.pending,
+                    &mut self.pending_order,
+                    MAX_PENDING_CHALLENGES,
+                    dest,
+                    layer,
+                );
+                if let Some(nonce) = nonce_of(bytes) {
+                    let only = self.challenged.get(&nonce).is_none_or(|l| *l == Some(layer));
+                    remember(
+                        &mut self.challenged,
+                        &mut self.challenged_order,
+                        MAX_PENDING_CHALLENGES,
+                        nonce,
+                        only.then_some(layer),
+                    );
+                }
+            }
             Some(
                 kind @ (PacketKind::Accept
                 | PacketKind::KeyReply
@@ -294,7 +338,11 @@ impl Inner {
                 | PacketKind::Sealed
                 | PacketKind::ResumeReply),
             ) => {
-                if self.pending.remove(&dest).is_some() {
+                // A `KeyReply` can be lost, and the client's resent `KeyInit` must still find this
+                // half: its row stays until the handshake is over. The other half's row is a
+                // handshake of its own.
+                if kind != PacketKind::KeyReply && self.pending.get(&dest) == Some(&layer) {
+                    self.pending.remove(&dest);
                     // Rare (one per handshake), and bounded by the table's size.
                     self.pending_order.retain(|a| *a != dest);
                 }
@@ -345,6 +393,8 @@ impl std::fmt::Debug for SharedPort {
 pub struct PortHalf {
     port: SharedPort,
     layer: PortLayer,
+    /// The source of the datagram read last, when it went to both halves.
+    both_from: Option<SocketAddr>,
 }
 
 impl SharedPort {
@@ -360,6 +410,8 @@ impl SharedPort {
                 route_order: VecDeque::new(),
                 pending: HashMap::new(),
                 pending_order: VecDeque::new(),
+                challenged: HashMap::new(),
+                challenged_order: VecDeque::new(),
                 tokens: HashMap::new(),
                 token_order: VecDeque::new(),
                 reads_left: [MAX_READS_PER_ROUND; 2],
@@ -372,10 +424,12 @@ impl SharedPort {
         let session = PortHalf {
             port: port.clone(),
             layer: PortLayer::Session,
+            both_from: None,
         };
         let link = PortHalf {
             port: port.clone(),
             layer: PortLayer::Link,
+            both_from: None,
         };
         (port, session, link)
     }
@@ -412,23 +466,30 @@ impl PortHalf {
 
 impl DatagramSocket for PortHalf {
     fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> io::Result<()> {
+        // The answer to a reply both halves got: this half does not know that the client is its
+        // own, and a challenge of the wrong layer would replace the client's own.
+        if self.both_from == Some(dest) && kind_of(bytes) == Some(PacketKind::Challenge) {
+            return Ok(());
+        }
         let mut inner = self.port.lock();
         inner.note_send(self.layer, bytes, dest);
         inner.socket.send_to(bytes, dest)
     }
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
+        self.both_from = None;
         let mut inner = self.port.lock();
         if inner.queues[self.layer.index()].is_empty() {
             inner.pump(self.layer)?;
         }
-        let Some((bytes, from)) = inner.queues[self.layer.index()].pop_front() else {
+        let Some(Queued { bytes, from, both }) = inner.queues[self.layer.index()].pop_front() else {
             // The endpoint's receive ends here: the next one starts a new round of reads.
             inner.reads_left[self.layer.index()] = MAX_READS_PER_ROUND;
             return Ok(None);
         };
         let queued = &mut inner.stats.queued_bytes[self.layer.index()];
         *queued = queued.saturating_sub(bytes.len());
+        self.both_from = both.then_some(from);
         // A datagram longer than the caller's buffer is cut, as a UDP socket would.
         let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
@@ -437,6 +498,10 @@ impl DatagramSocket for PortHalf {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.port.lock().socket.local_addr()
+    }
+
+    fn raise_send_buffer(&mut self, bytes: usize) -> Option<crate::socket::SocketReport> {
+        self.port.lock().socket.raise_send_buffer(bytes)
     }
 
     fn socket_report(&self) -> Option<crate::socket::SocketReport> {
@@ -695,6 +760,17 @@ mod tests {
         assert_eq!(recv(&mut link), Some(joiner));
         assert_eq!(recv(&mut session), Some(joiner));
         assert_eq!(port.stats().routed, [1, 1]);
+
+        // Neither half can tell a stale cookie from the other's, so no fresh challenge goes out:
+        // the wrong half's would take the joiner's handshake over. The real answer does.
+        let mut buf = [0u8; 64];
+        while j.recv_from(&mut buf).expect("recv").is_some() {}
+        session
+            .send_to(&header(PacketKind::Challenge), joiner)
+            .expect("send");
+        link.send_to(&header(PacketKind::KeyReply), joiner).expect("send");
+        let (_, from) = j.recv_from(&mut buf).expect("recv").expect("the key reply");
+        assert_eq!((from, buf[4]), (server, PacketKind::KeyReply as u8));
     }
 
     #[test]

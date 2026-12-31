@@ -210,6 +210,39 @@ impl VoiceCodec for PcmCodec {
     }
 }
 
+/// Computes the RMS level in dBFS of a single PCM packet frame after applying `gain` (clamped to
+/// `-1.0..=1.0`), without allocating or modifying any decoder state. Returns `None` for malformed
+/// payloads and `Some(-120.0)` for a valid comfort (silence) frame.
+pub(crate) fn pcm_payload_rms_db(payload: &[u8], quality: VoiceQuality, gain: f32) -> Option<f32> {
+    let frame_samples = quality.frame_samples();
+    let gain = if gain.is_finite() { gain } else { 0.0 };
+    match payload.split_first() {
+        Some((&MODE_COMFORT, [])) => Some(-120.0),
+        Some((&MODE_FRAME, body)) if body.len() == 2 * frame_samples => {
+            if frame_samples == 0 {
+                return Some(-120.0);
+            }
+            let sum_sq: f64 = body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| {
+                    let s = f32::from(i16::from_le_bytes(*c)) / 32768.0;
+                    let v = (s * gain).clamp(-1.0, 1.0);
+                    f64::from(v) * f64::from(v)
+                })
+                .sum();
+            let mean = sum_sq / frame_samples as f64;
+            if mean <= 1e-12 {
+                Some(-120.0)
+            } else {
+                Some((10.0 * mean.log10()) as f32)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Builds an always-built codec for a stream. `complexity` (0..=10) only matters to other
 /// providers.
 ///

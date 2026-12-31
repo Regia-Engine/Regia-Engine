@@ -132,27 +132,42 @@ impl BlueNoiseGpu {
     }
 }
 
-/// The frame renderer's blue-noise state: the table, once a frame asked for it, and whether this
-/// frame uses it.
+/// The frame renderer's blue-noise state: the table, once a frame asked for it, whether this frame
+/// uses it, and whether the host's last frame did.
 #[derive(Default)]
 pub(crate) struct BlueNoiseState {
     gpu: Option<Arc<BlueNoiseGpu>>,
     on: bool,
+    asked: bool,
 }
 
 impl BlueNoiseState {
-    /// Called once per frame with the profile's knob.
+    /// Called once per frame with the frame's knob. `main_view`: the host's own frame, not a probe
+    /// face or a texture view, whose quality turns the knob off whatever the profile.
     pub(crate) fn begin_frame(
         &mut self,
         device: &crate::device::TrackedDevice,
         queue: &wgpu::Queue,
         on: bool,
+        main_view: bool,
     ) {
-        self.on = on;
+        self.note(on, main_view);
         if on && self.gpu.is_none() {
             let _mem = regia_core::memory::enter_owner(&crate::heap_owners::BLUE_NOISE);
             self.gpu = Some(Arc::new(BlueNoiseGpu::new(device, queue)));
         }
+    }
+
+    fn note(&mut self, on: bool, main_view: bool) {
+        self.on = on;
+        if main_view {
+            self.asked = on;
+        }
+    }
+
+    /// The table when the host's last frame asked for it, for the warm of its pipelines.
+    pub(crate) fn asked(&self) -> Option<&Arc<BlueNoiseGpu>> {
+        self.gpu.as_ref().filter(|_| self.asked)
     }
 
     /// This frame's table: `None` with the knob off.
@@ -247,6 +262,18 @@ mod tests {
 
     fn low_share_2d(slice: &[u8], cut: f32) -> f32 {
         low_frequency_share(slice, SIZE, cut)
+    }
+
+    /// A probe face or a texture view renders without the table and does not say the host stopped
+    /// asking for it.
+    #[test]
+    fn a_capture_frame_keeps_what_the_host_asked() {
+        let mut state = BlueNoiseState::default();
+        state.note(true, true);
+        state.note(false, false);
+        assert!(!state.on && state.asked);
+        state.note(false, true);
+        assert!(!state.on && !state.asked);
     }
 
     #[test]

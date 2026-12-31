@@ -204,6 +204,7 @@ fn a_scatter_only_leaf_draws_its_voxels_far_and_nothing_near() {
         voxels: 400,
         voxel_size_m: 3.0,
         bytes: 5000,
+        shape: regia_world::hlod_voxels::HLOD_SCATTER_SHAPE_BOXES,
     };
     let mut table = HlodVoxels {
         format_version: HLOD_VOXELS_FORMAT_VERSION,
@@ -281,4 +282,154 @@ fn a_scatter_only_leaf_draws_its_voxels_far_and_nothing_near() {
     steps(&mut app, 2);
     let cut = app.world().resource::<HlodCut>().clone();
     assert!(cut.entries.iter().all(|e| e.node != root), "{cut:?}");
+}
+
+fn is_hidden(app: &regia_app::App, entity: regia_ecs::prelude::Entity) -> bool {
+    app.world().get::<CellRenderHidden>(entity).is_some()
+}
+
+/// Two cells and the viewer in the first: the second is spawned and hidden behind its proxy. A
+/// member that walks from one to the other takes the look of the cell it is in, with its children.
+#[test]
+fn a_member_that_changes_cells_takes_the_new_cell_s_mark() {
+    use regia_scene::streaming::StreamAutoMember;
+    let mut app = app();
+    // Cells load far past the distance where they read as proxies.
+    let mut world = build(&app, 6, 1, 1, 1, settings(1000.0, 1100.0));
+    let cells: Vec<CellCoord> = (0..6).map(|x| c(x, 0)).collect();
+    let (index, tree) = hlod_over(&world, &cells, 150.0, &[]);
+    world.index.hlod = Some(index);
+    open(&mut app, &world, 1);
+    mark_all_resident(&mut app, tree.nodes().len());
+    spawn_source(&mut app, 50.0, 50.0);
+    steps(&mut app, 12);
+    let (near, far) = (c(0, 0), c(5, 0));
+    assert_eq!(hidden_members(&mut app, near), 0);
+    assert_eq!(hidden_members(&mut app, far), 1, "spawned behind its proxy");
+
+    let at = |x: f32| regia_scene::Transform::from_translation(regia_core::math::Vec3::new(x, 0.0, 50.0));
+    let walker = app.world_mut().spawn((at(50.0), StreamAutoMember)).id();
+    let child = app
+        .world_mut()
+        .spawn((
+            regia_scene::Transform::default(),
+            regia_ecs::prelude::ChildOf(walker),
+        ))
+        .id();
+    // Swaps places with the walker, so no cell's member count changes while its members do.
+    let back = app.world_mut().spawn((at(550.0), StreamAutoMember)).id();
+    let back_child = app
+        .world_mut()
+        .spawn((
+            regia_scene::Transform::default(),
+            regia_ecs::prelude::ChildOf(back),
+        ))
+        .id();
+    steps(&mut app, 3);
+    assert_eq!(app.world().get::<CellMember>(walker).map(|m| m.0), Some(near));
+    assert_eq!(app.world().get::<CellMember>(back).map(|m| m.0), Some(far));
+    assert!(!is_hidden(&app, walker) && !is_hidden(&app, child));
+    assert!(is_hidden(&app, back) && is_hidden(&app, back_child));
+
+    move_to(&mut app, walker, 550.0, 50.0);
+    move_to(&mut app, back, 50.0, 50.0);
+    steps(&mut app, 3);
+    assert_eq!(app.world().get::<CellMember>(walker).map(|m| m.0), Some(far));
+    assert_eq!(app.world().get::<CellMember>(back).map(|m| m.0), Some(near));
+    assert!(
+        is_hidden(&app, walker) && is_hidden(&app, child),
+        "behind the far cell's proxy"
+    );
+    assert!(
+        !is_hidden(&app, back) && !is_hidden(&app, back_child),
+        "in the cell that draws in full"
+    );
+}
+
+/// The cut of a closed level names cells and nodes that are gone: the renderer must not see it.
+#[test]
+fn closing_the_hlod_level_clears_the_cut() {
+    for direct in [false, true] {
+        let mut app = app();
+        let mut world = build(&app, 4, 1, 1, 1, settings(150.0, 200.0));
+        let cells: Vec<CellCoord> = (0..4).map(|x| c(x, 0)).collect();
+        world.index.hlod = Some(hlod_over(&world, &cells, 150.0, &[]).0);
+        open(&mut app, &world, 1);
+        spawn_source(&mut app, 50.0, 50.0);
+        steps(&mut app, 6);
+        assert!(!app.world().resource::<HlodCut>().entries.is_empty());
+        if direct {
+            assert!(
+                app.world_mut()
+                    .resource_mut::<WorldStreaming>()
+                    .close_level(level())
+            );
+        } else {
+            regia_scene::level::unload_level(app.world_mut(), level()).expect("unload");
+        }
+        steps(&mut app, 2);
+        assert_eq!(
+            *app.world().resource::<HlodCut>(),
+            HlodCut::default(),
+            "direct {direct}"
+        );
+    }
+}
+
+/// A voxel table handed over after the first frames changes what is ready to draw: the cut is
+/// repaired on the next frame, not served from the cache.
+#[test]
+fn a_late_voxel_table_repairs_the_cached_cut() {
+    let mut app = app();
+    // Every cell is loaded; the far ones read as proxies.
+    let mut world = build(&app, 6, 1, 1, 1, settings(1000.0, 1100.0));
+    let cells: Vec<CellCoord> = (0..6).map(|x| c(x, 0)).collect();
+    let (index, tree) = hlod_over(&world, &cells, 150.0, &[]);
+    let nodes = tree.nodes().len();
+    world.index.hlod = Some(index);
+    open(&mut app, &world, 1);
+    mark_all_resident(&mut app, nodes);
+    app.world_mut()
+        .resource_mut::<HlodVoxelResidency>()
+        .resident
+        .clear();
+    spawn_source(&mut app, 50.0, 50.0);
+    steps(&mut app, 12);
+    let proxies = |app: &regia_app::App| -> Vec<u32> {
+        let cut = app.world().resource::<HlodCut>();
+        cut.entries.iter().filter(|e| e.proxy).map(|e| e.node).collect()
+    };
+    let drawn = proxies(&app);
+    assert!(drawn.len() >= 2, "{drawn:?}");
+    let (missing, late) = (drawn[0], drawn[1]);
+    // One proxy of the selection is not resident, before and after the table, and no parent can
+    // stand in: its cell draws in full.
+    app.world_mut().resource_mut::<HlodProxyResidency>().resident = drawn[1..].iter().copied().collect();
+    steps(&mut app, 2);
+    assert!(!proxies(&app).contains(&missing));
+    assert!(proxies(&app).contains(&late));
+    let mut table = HlodVoxels {
+        format_version: HLOD_VOXELS_FORMAT_VERSION,
+        level: level().0,
+        resolution: 32,
+        nodes: vec![None; nodes],
+    };
+    table.nodes[late as usize] = Some(HlodVoxelNode {
+        proxy: hlod_voxel_proxy_id(level(), late),
+        anchor: [0; 3],
+        instances: 50,
+        voxels: 400,
+        voxel_size_m: 3.0,
+        bytes: 5000,
+        shape: regia_world::hlod_voxels::HLOD_SCATTER_SHAPE_BOXES,
+    });
+    app.world_mut()
+        .resource_mut::<WorldStreaming>()
+        .set_hlod_voxels(level(), table)
+        .expect("table");
+    app.update();
+    assert!(
+        !proxies(&app).contains(&late),
+        "its voxels are not resident: the cell draws in full"
+    );
 }

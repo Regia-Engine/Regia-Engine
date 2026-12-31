@@ -2,8 +2,8 @@
 
 `regia_phys_core` is the base of Regia physics v2 (spec 142, ADR-14144): the deterministic math, the
 floating-point guard, the state codec and the state hash that every physics layer builds on. It
-depends on no ECS, GPU or engine crate (`libm`, `serde` and `tracing` only; the optional `parallel`
-feature adds `bevy_tasks`), so a headless server or a
+depends on no ECS, GPU or engine crate (`libm`, `serde` and `tracing` only, with or without the
+optional `parallel` feature, which adds no dependency), so a headless server or a
 game's own sim links it alone. `regia_detsim` re-exports its `math`, `float`, `fpu` and `state`
 modules under the old paths, so code written against `regia_detsim::math` keeps compiling and keeps its
 bits.
@@ -160,14 +160,25 @@ Four surfaces implement the trait:
 - **`geom::height::HeightGrid`**, a lattice of square cells with `cols x rows` f32 samples, row-major
   (`samples[iz * cols + ix]`). `HeightGrid::new(frame, interp, cols, rows, samples)` refuses a grid
   under 2 x 2, a wrong sample count and a spacing that is not a finite number above 0
-  (`HeightGridError`). A `GridFrame` places it: `origin` (the low corner), `spacing`, `mirror_x`
-  (column 0 at the `+x` edge), `height_scale` (meters per sample unit) and the `GridConvention`
-  (`SpanNMinus1`: `n` samples span `extent`, both edges sampled; `SpanN`: they span `n` cells and the
-  far edge is unsampled).
-  - Heights come from `HeightInterp`: `Bilinear`; `TwoTriangle { diagonal, tie, form }`, which says
-    which diagonal splits each cell, which triangle owns the diagonal's points and whether the plane
-    is evaluated with barycentric weights or from a corner (the rustdoc gives each form's exact
+  (`HeightGridError`). A `GridFrame` places it: `origin` (the low corner directly — pass `[0.0, 0.0]`
+  or `[corner_x, corner_z]` for a corner-origin grid, or `[-extent_x / 2, -extent_z / 2]` for a
+  centred grid), `spacing`, `mirror_x` (column 0 at the `+x` edge), `height_scale: Scale`
+  (`Scale::Mul(f)` for `sample * f`, default `Scale::IDENTITY = Scale::Mul(1.0)`, or `Scale::Div(d)`
+  for exact IEEE `f32` `sample / d`, which is not bit-identical to `sample * (1.0 / d)`), and the
+  `GridConvention` (`SpanNMinus1`: `n` samples span `extent`, both edges sampled; `SpanN`: they span
+  `n` cells and the far edge is unsampled).
+  - Heights come from `HeightInterp`: `Bilinear`, `BilinearDiff`; `TwoTriangle { diagonal, tie, form }`,
+    which says which diagonal splits each cell (`Diagonal::Rising`, `Falling`, `CheckerRising`,
+    `CheckerFalling`), which triangle owns the diagonal's points, and how the plane is evaluated
+    (`TriangleForm::Barycentric`, `TriangleForm::Corner`, or `TriangleForm::Origin`, which evaluates
+    `(h00 + u * du) + v * dv` from the cell's `(0, 0)` sample; the rustdoc gives each form's exact
     operation order); or `Custom(CustomInterp)`, your own height and slope functions.
+  - Boundary and cell-index rules: `with_edge_rule(EdgeRule)` supports `Clamp` (default, flat past
+    the border), `NoneOutside`, `Wrap`, `Extrapolate` (extends the nearest edge cell's triangle plane
+    linearly past the border; out-of-range sample reads clamp to the edge sample), and
+    `Custom(EdgeRuleFn)`. `with_cell_rule(CellRule)` picks `Floor` (default, floors
+    `(coord - origin) / spacing`) or `TruncateWorld` (truncates `coord / spacing` toward zero
+    relative to `trunc(origin / spacing)` with signed local offset `k - index`).
   - `gradient` uses the owning triangle's slope for two-triangle grids and the supplied slope
     function for custom grids; bilinear grids use central differences at `x ± spacing` and
     `z ± spacing`. `footprint_gradient` is the slope of the uniform cubic
@@ -175,9 +186,19 @@ Four surfaces implement the trait:
     `normal(gradient)` is the unit up-facing normal.
   - `peaks()` keeps the highest sample of each tile. `peak_between(a, b)` is a height at or above the
     undisplaced surface under a level segment, and `above_run` uses it to let a ray march skip. A
-    custom interpolation is bounded only while its `within_cell` is `true`. `with_peak_bound(PeakBound
-    { tile_cells, pad_cells, relative, absolute })` sets the tile size, the padding and the rounding
-    margin. The bound assumes a finite frame and decoded samples. Margins are unchecked caller
+    custom interpolation is bounded only while its `within_cell` is `true`; under
+    `EdgeRule::Extrapolate` a segment must stay inside the grid to skip, and under
+    `CellRule::TruncateWorld` the origin must be cell-aligned (negative world coordinates use the
+    derived conservative `[-1, 1] x [-1, 1]` tile upper bound and multiply the margin by
+    `PeakBound::negative_side_scale`, default `1.0`).
+    `with_peak_bound(PeakBound { tile_cells, pad_cells, relative, absolute, margin,
+    negative_side_scale })` sets the tile split size (`tile_cells`), padding, margin coefficients,
+    `PeakMargin` (`TopAndLowest`, the default `(top + (|top| + |lowest|) * relative) + absolute`, or
+    `TopOnly`, `(top + |top| * relative) + absolute`; see `PeakBound::top_margin`), and
+    `negative_side_scale`. `HeightGrid` and `HeightField` snapshots are version 3; a grid that
+    uses one of these options adds an extension block, and version 2 frames go through
+    `upgrade_height_grid_snapshot` / `upgrade_height_field_snapshot` (ADR-15911, ADR-16752).
+    The bound assumes a finite frame and decoded samples. Margins are unchecked caller
     parameters: use finite, nonnegative values large enough to cover rounding. `within_cell` is the
     promise that a custom callback never exceeds its cell's highest decoded sample.
 - **`field::DisplacementField`**, traveling fronts and expanding rings (`DisplacementWave`) summed in
@@ -490,13 +511,24 @@ read with `World::exec_config`, and are never saved in a snapshot or folded into
 `ExecConfig::worker_count` (default `1`) sets how many workers a Fast step asks for, and
 `ExecConfig::simd_width` (default `SimdWidth::Auto`) picks the contact solver's lane backend: `Auto`
 takes AVX2 8-wide or SSE2 4-wide on x86-64 and NEON 4-wide on aarch64; `W4`, `W8`, `Scalar4` and
-`Scalar8` force one. With multiple workers, `World::step` uses
-`bevy_tasks::ComputeTaskPool` when the first stage has enough contacts for parallel work.
-`World::step_with` accepts a host executor such as `BevyTaskExecutor::new(&pool)`.
-Collision detection counts its candidates, and the solver counts its colored contacts. Each
-stage runs on the calling thread below 4,096. Overflow contacts and collision detection with a
+`Scalar8` force one. The crate creates no threads: the host owns the pool. A host registers its
+pool-backed `TaskExecutor` once with `set_default_executor` (the first registration stays for the
+process; the call returns `false` after that), and with multiple workers `World::step` uses it when a
+stage has enough contacts for parallel work. `regia_physics` registers the engine's compute pool
+(`ComputeExecutor`). With no executor registered, `World::step` runs on the calling thread.
+`World::step_with` takes an executor per call instead.
+Collision detection counts its awake contacts against `ExecConfig::min_parallel_collisions`, and the
+solver counts its colored contacts against `ExecConfig::min_parallel_contacts` (defaults
+`MIN_PARALLEL_COLLISIONS` and `MIN_PARALLEL_CONTACTS`). Each stage runs on the calling thread below its
+threshold. Overflow contacts and collision detection with a
 host pre-solve callback also run on the calling thread. Without the `parallel` feature,
 `World::step` uses the serial executor. A host can supply its own executor through `World::step_with`.
+
+`World::set_stage_clock` gives the world a clock to read between the stages of a step;
+`World::stage_times` then returns the last step's split (`StageTimes`: broad phase, narrow phase,
+solver, finalize, events) in the clock's unit. The core reads no clock of its own, and the times never
+reach the state hash or a snapshot. `regia_physics` installs a clock and reports the split in
+[`physics.stats`](physics.md#world-stats-and-determinism).
 
 `Mode::Strict` runs scalar lane groups on the calling thread and never invokes the task executor.
 Fast defaults to wide groups (`ExecConfig::wide_solver = true`); setting it to `false` uses individual
@@ -622,3 +654,111 @@ fails coverage. The pinned wagon run has suspension constraints but no contact r
 parity without requiring a positive wide-row count. Strict retains its cross-target contract; Fast is
 claimed only on platforms where these lines pass. Device verification follows the combined solver
 and rest-contact changes; build-host results do not substitute for those device legs.
+
+## Articulation links in the world
+
+An articulation is a tree of links held together by joint coordinates, so its joints cannot stretch
+(`regia_phys_core::articulation`, ADR-16971). `World::create_articulation` puts one in a world:
+every link gets an ordinary dynamic body, so links collide, stack, sleep, raise events, answer
+queries and are saved like any other body (ADR-16988). This is a host-owned core API below the
+agent dispatcher. The one protocol surface is [`physics.stats`](physics.md#world-stats-and-determinism),
+which reports `articulations`, `articulation_links` and `articulation_rows` (the generalized
+degrees of freedom, summed).
+
+<!-- ignore-reason: regia_phys_core is not a dependency of the book snippet crate; crates/regia_phys_core/tests/articulation_contacts.rs makes the same calls -->
+```rust,ignore
+use regia_phys_core::articulation::{ArticulationLinkDef, JointKind, LinkJoint, WorldArticulationDef};
+use regia_phys_core::linalg::Transform;
+use regia_phys_core::{BodyDef, BodyType, Quaternion, Shape, ShapeDef, Vec3, World, WorldDef};
+
+let mut world = World::new(WorldDef::default());
+world
+    .create_body(&BodyDef::new(BodyType::Static, Vec3::ZERO, ShapeDef::new(Shape::half_space(Vec3::Y, 0.0))))
+    .expect("floor");
+
+let at = |p: Vec3| Transform::new(p, Quaternion::IDENTITY);
+let board = || BodyDef::new(BodyType::Dynamic, Vec3::ZERO, ShapeDef::new(Shape::cuboid(0.3, 0.1, 0.2)));
+// Two boards joined by a hinge about z, lying on the floor. The root is free; the second board's
+// joint frames put the hinge on the shared edge.
+let def = WorldArticulationDef {
+    links: vec![
+        ArticulationLinkDef {
+            key: 0,
+            parent: None,
+            joint: LinkJoint::new(JointKind::Free, at(Vec3::new(0.0, 0.11, 0.0)), Transform::IDENTITY),
+            body: board(),
+            collide_with_parent: false,
+        },
+        ArticulationLinkDef {
+            key: 1,
+            parent: Some(0),
+            joint: LinkJoint::new(JointKind::Revolute, at(Vec3::new(0.3, 0.0, 0.0)), at(Vec3::new(-0.3, 0.0, 0.0))),
+            body: board(),
+            collide_with_parent: false,
+        },
+    ],
+    positions: Vec::new(),
+};
+let id = world.create_articulation(&def).expect("two boards");
+let far_board = world.articulation_link_body(id, 1).expect("link 1");
+for _ in 0..120 {
+    world.step(1.0 / 60.0);
+}
+assert!(world.position(far_board).y < 0.2);
+assert_eq!(world.articulation_link_count(), 2);
+```
+
+What a host needs to know:
+
+- **Link bodies.** A link's mass, center of mass and inertia are those of its body; the body must be
+  dynamic, and the position, rotation and velocities in its definition are ignored (the joints place
+  the link, at rest). `World::articulation_link_body(id, key)` gives the body of a link and
+  `World::body_articulation(body)` the articulation a body belongs to. Read poses and velocities
+  from the bodies as usual. Set the state of a tree with `World::set_articulation_positions` and
+  `set_articulation_velocities`, and its motors, limits, friction and joint forces through
+  `World::articulation_mut(id)` (`axis_mut`, `joint_forces_mut`). A force, impulse or velocity
+  given to a link body acts on the tree; a transform given to a link body is overwritten by the
+  joints at the next step.
+- **Neighbors.** A link does not collide with its parent link unless
+  `ArticulationLinkDef::collide_with_parent` is set. Links that are not parent and child collide by
+  the ordinary filter rules.
+- **Graph joints.** Each link other than the root also owns one core joint with every axis free to
+  its parent's body. It applies no force; it ties the tree together for islands, sleeping and the
+  neighbor filter. These joints count in `World::joint_count`. Do not destroy them.
+- **Ordinary joints and loops.** Any core joint may attach to a link body. A joint between two links,
+  or between a link and another body, closes a loop. Gear, rack, pulley and path joints on links are
+  not supported yet.
+- **Sleep.** An articulation is one node of its island: all its links sleep and wake together, by
+  the ordinary rules. `World::wake_articulation(id)` wakes it.
+- **Mass ratios.** Contact and joint rows on a link are sized with the link body's own mass. A link
+  much lighter than what rests on it or hangs from it converges slowly; keep ratios moderate, as for
+  ordinary bodies.
+- **Fast links.** Link bodies use the world's continuous collision like any body. When a link is
+  stopped at a time of impact, the whole tree is put back to that point of its step.
+- **Scheduling.** A world that holds an articulation solves every island at the base substep rate
+  ([solver scheduling](physics-solver-scheduling.md)).
+- **Removal has one result.** `World::remove_articulation_link(id, key)`, or `World::destroy_body`
+  on a link's body, dissolves the articulation whichever link is named: the other links stay as free
+  dynamic bodies with the pose and velocity they have, the graph joints are destroyed and the handle
+  goes stale. `World::dissolve_articulation(id)` does the same and keeps every body;
+  `World::destroy_articulation(id)` removes the bodies too. To keep part of a tree articulated, build
+  a new articulation from the remaining links.
+- **Errors.** Calls return `WorldArticulationError`: `Tree` (the links do not form one tree, or a
+  value is bad), `Body` and `Joint` (a link's body or graph joint was refused), `LinkNotDynamic`,
+  `StaleId` and `UnknownLink`. A refused call changes nothing.
+
+Articulations are saved and hashed in the optional `ARTC` section of world snapshot version 5,
+written last and only when the world has ever held an articulation. A world that never held one
+keeps its snapshot bytes, its version and its state hash. A world that created and destroyed one
+keeps the section, so a stale handle stays refused after a restore. A damaged section is refused
+with the `truncated` error, or with `bad_value` and a detail that starts with
+`articulation section:`; loading never panics. The fuzz target
+[`phys_world_snapshot_articulation`](fuzzing.md#solver-world-rollback-codecs-adr-14405) covers it.
+
+Results do not depend on the worker count: trees are brought up to date on the calling thread in a
+fixed order between the solver's stages.
+
+Check it with `cargo test -p regia_phys_core --test articulation_contacts`. The ignored
+`bench_ragdoll_trees_against_ordinary_joints` test in that file prints the step time of 100
+sixteen-link figures as trees and as bodies on ordinary joints:
+`cargo test --release -p regia_phys_core --test articulation_contacts -- --ignored --nocapture --test-threads 1`.

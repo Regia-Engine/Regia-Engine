@@ -9,7 +9,7 @@
 //! the caller to handlers as the [`AgentCaller`] resource for the length of the call.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -145,9 +145,35 @@ type TokenEntry = (String, Arc<ToolScope>);
 pub struct ToolTokens {
     inner: Arc<RwLock<Vec<TokenEntry>>>,
     next_id: Arc<AtomicU64>,
+    frames: crate::frame_watch::FrameClock,
+    /// The project's profile granted `play` when the host last drained the scoped inbox.
+    project_play: Arc<AtomicBool>,
 }
 
 impl ToolTokens {
+    /// Records whether the project's profile grants `play`, for the connection threads, which
+    /// cannot read the world.
+    pub(crate) fn set_project_play(&self, allowed: bool) {
+        self.project_play.store(allowed, Ordering::Relaxed);
+    }
+
+    /// Whether a connection of `scope` may end a blocked app with an unanswered fast quit now: the
+    /// token is live, its scope has `quit.request` and `play`, and so has the project's profile
+    /// (`false` until the host drained the inbox once).
+    pub(crate) fn may_fast_quit(&self, scope: &ToolScope) -> bool {
+        self.project_play.load(Ordering::Relaxed)
+            && scope.allows_method("quit.request")
+            && scope.allows_permission(Permission::Play)
+            && self.is_live(scope.id)
+    }
+
+    /// The app's frame progress as the scoped listener's connections see it (ADR-16903). A host that
+    /// drains the listener itself marks each drain here.
+    #[must_use]
+    pub fn frames(&self) -> &crate::frame_watch::FrameClock {
+        &self.frames
+    }
+
     /// An empty table.
     #[must_use]
     pub fn new() -> Self {
@@ -155,10 +181,13 @@ impl ToolTokens {
     }
 
     /// Mints a fresh token for `scope` (its `id` is assigned here) and returns `(token, scope)`.
-    pub fn issue(&self, mut scope: ToolScope) -> (String, Arc<ToolScope>) {
+    pub fn issue(&self, scope: ToolScope) -> (String, Arc<ToolScope>) {
+        self.issue_named(crate::endpoint::new_token(), scope)
+    }
+
+    pub(crate) fn issue_named(&self, token: String, mut scope: ToolScope) -> (String, Arc<ToolScope>) {
         scope.id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let scope = Arc::new(scope);
-        let token = crate::endpoint::new_token();
         match self.inner.write() {
             Ok(mut table) => table.push((token.clone(), Arc::clone(&scope))),
             Err(poisoned) => poisoned.into_inner().push((token.clone(), Arc::clone(&scope))),
@@ -259,6 +288,36 @@ pub fn current_caller(world: &World) -> Option<Arc<ToolScope>> {
     world
         .get_resource::<AgentCaller>()
         .map(|caller| Arc::clone(&caller.0))
+}
+
+/// Checks a second permission a handler needs beyond its method's own, against everything that can
+/// hold the running call below the project's profile: the tool's scope, the maker's run grant and
+/// the assistant seat. Dispatch checks these for the method's permission only. The profile
+/// ([`crate::AgentPermissions`]) stays the handler's to check.
+///
+/// # Errors
+///
+/// The refusal dispatch gives for a method of that permission.
+pub(crate) fn check_caller_permission(
+    world: &mut World,
+    method: &str,
+    permission: Permission,
+) -> Result<(), RpcError> {
+    if let Some(scope) = current_caller(world)
+        && !scope.allows_permission(permission)
+    {
+        return Err(scope.denied_error(method, permission));
+    }
+    if world
+        .get_resource::<crate::automation::AutomationContext>()
+        .is_some_and(|grant| !grant.allows_permission(permission))
+    {
+        return Err(crate::seat::error(
+            "seat_grant_scope",
+            "The maker's run grant does not include this operation",
+        ));
+    }
+    crate::seat::check_permission(world, permission)
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use crate::asset_panels::AssetAction;
 use crate::command::{EditorCommand, SpawnEntities, SpawnedRoots, UndoStack};
 use crate::dnd::{ChildAsset, ContentDrag, ContentKind, kind_of_path};
 use crate::level_io::{self, OpenLevel};
+use crate::view_scroll::{self, ScrollView};
 
 /// A project-relative path as the editor lists, stores and reports it: `/`-separated on every OS
 /// (`assets/props/rock.glb`). Windows separators become `/`; elsewhere the text is unchanged.
@@ -228,13 +229,14 @@ fn is_scene_source(path: &str) -> bool {
 /// BMP textures, `.material.ron`; FBX, OBJ, PLY, STL and USD meshes through the converted-glTF path,
 /// ADR-1602, ADR-3244 and ADR-3235; PSD images, ADR-3244; WAV, Ogg, FLAC and MP3 sounds, measured at
 /// import, ADR-1855; Aseprite sprites and LDtk worlds into the 2D assets, ADR-3358; MaterialX `.mtlx`
-/// materials, ADR-3341: the images a document names are not copied with it). Anything else fails here
-/// with a clear message instead of a cook crash.
+/// materials, ADR-3341: the images a document names are not copied with it; SPZ splat captures,
+/// ADR-16762). Anything else fails here with a clear message instead of a cook crash.
 #[must_use]
 pub fn importable_extensions() -> &'static [&'static str] {
     &[
         "glb", "gltf", "png", "ron", "fbx", "obj", "ply", "stl", "psd", "bvh", "dds", "tga", "bmp", "exr",
         "hdr", "wav", "ogg", "flac", "mp3", "aseprite", "ase", "ldtk", "mtlx", "usd", "usda", "usdc", "usdz",
+        "spz",
     ]
 }
 
@@ -345,7 +347,7 @@ pub fn import_files_cancellable(
         if ext == "ron" {
             let lower = name.to_ascii_lowercase();
             let parsed = if lower.ends_with(".level.ron") || lower.ends_with(".prefab.ron") {
-                std::fs::read_to_string(source)
+                regia_agent::confined_fs::read_to_string(source)
                     .map_err(|e| format!("cannot read: {e}"))
                     .and_then(|text| {
                         regia_scene::prelude::SceneFile::from_ron_str(&text)
@@ -353,7 +355,7 @@ pub fn import_files_cancellable(
                             .map_err(|e| format!("does not parse: {e}"))
                     })
             } else if lower.ends_with(regia_scene::prefab_variant::PREFAB_VARIANT_SUFFIX) {
-                std::fs::read_to_string(source)
+                regia_agent::confined_fs::read_to_string(source)
                     .map_err(|e| format!("cannot read: {e}"))
                     .and_then(|text| {
                         regia_scene::prefab_variant::PrefabVariantFile::from_ron_str(&text)
@@ -376,7 +378,7 @@ pub fn import_files_cancellable(
             ));
             continue;
         }
-        match std::fs::copy(source, &dest) {
+        match regia_agent::confined_fs::copy(source, &dest) {
             Ok(_) => {
                 let rel = slash_path(dest.strip_prefix(project_root).unwrap_or(&dest));
                 report.imported.push(rel);
@@ -455,15 +457,18 @@ pub fn import_files_cancellable(
 
 /// Reads the `.meta` of `source`, sets `provenance` and writes it back (created by the cook).
 pub(crate) fn stamp_provenance(source: &Path, provenance: &regia_asset::Provenance) -> Result<(), String> {
+    crate::atomic_write::guard_direct_write(&regia_asset::meta_path_for(source))?;
     let meta_path = regia_asset::meta_path_for(source);
-    let bytes = std::fs::read(&meta_path).map_err(|e| format!("cannot read {}: {e}", meta_path.display()))?;
+    let bytes = regia_agent::confined_fs::read(&meta_path)
+        .map_err(|e| format!("cannot read {}: {e}", meta_path.display()))?;
     let mut meta = regia_asset::MetaSidecar::from_ron(&bytes)
         .map_err(|e| format!("cannot parse {}: {e}", meta_path.display()))?;
     meta.provenance = Some(provenance.clone());
     let text = meta
         .to_ron_string()
         .map_err(|e| format!("cannot serialize {}: {e}", meta_path.display()))?;
-    std::fs::write(&meta_path, text).map_err(|e| format!("cannot write {}: {e}", meta_path.display()))
+    regia_agent::confined_fs::write(&meta_path, text)
+        .map_err(|e| format!("cannot write {}: {e}", meta_path.display()))
 }
 
 /// The current time as RFC 3339 UTC (`2026-10-04T12:34:56Z`).
@@ -1325,9 +1330,12 @@ fn new_ui_layout_text() -> Result<String, String> {
 
 /// Writes `text` to `path` atomically (temp file + rename, like the level writer).
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    crate::atomic_write::guard_direct_write(path)?;
     let tmp = path.with_extension("new.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    regia_agent::confined_fs::write(&tmp, text)
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    regia_agent::confined_fs::rename(&tmp, path)
+        .map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
 /// The undo entry of a content-browser move/rename (spec 12 § 9, M11): moves the source and its
@@ -1493,7 +1501,7 @@ pub fn entities_using_asset(world: &World, path: &str) -> Vec<Entity> {
     let inside = regia_core::project_path::check_relative(&needle).is_ok();
     let prefab_id = root.as_deref().filter(|_| inside).and_then(|root| {
         let meta = root.join("assets").join(&needle);
-        std::fs::read(regia_asset::meta_path_for(&meta))
+        regia_agent::confined_fs::read(regia_asset::meta_path_for(&meta))
             .ok()
             .and_then(|bytes| regia_asset::MetaSidecar::from_ron(&bytes).ok())
             .map(|meta| meta.id.0.as_u128())
@@ -1567,14 +1575,15 @@ pub fn select_by_asset(world: &mut World, path: &str) -> Vec<Entity> {
 /// # Errors
 ///
 /// `Err` with the referencers when other assets mention the file. A path that is not on disk
-/// is `Err` with an empty list: nothing is deleted and there is no message. An IO failure is
-/// `Err` with one entry, the message.
+/// is `Err` with an empty list: nothing is deleted and there is no message. An IO failure, or a
+/// file someone else locks (`locked_by_other`), is `Err` with one entry, the message.
 pub fn delete_asset(project_root: &Path, rel: &str) -> Result<(), Vec<String>> {
     let rel = rel.strip_prefix("assets/").unwrap_or(rel);
     let full = project_root.join("assets").join(rel);
     if !full.exists() {
         return Err(Vec::new());
     }
+    crate::atomic_write::guard_remove(&full).map_err(|message| vec![message])?;
     let referencers = find_referencers(project_root, &format!("assets/{rel}"));
     let referencers: Vec<String> = referencers
         .into_iter()
@@ -1597,11 +1606,12 @@ pub fn delete_asset(project_root: &Path, rel: &str) -> Result<(), Vec<String>> {
 ///
 /// # Errors
 ///
-/// IO failure.
+/// A file someone else locks (`locked_by_other`), or an IO failure.
 pub fn delete_asset_force(project_root: &Path, rel: &str) -> Result<(), String> {
     let full = project_root
         .join("assets")
         .join(rel.strip_prefix("assets/").unwrap_or(rel));
+    crate::atomic_write::guard_remove(&full)?;
     let _ = std::fs::remove_file(regia_asset::meta_path_for(&full));
     if full.is_dir() {
         std::fs::remove_dir_all(&full).map_err(|e| format!("cannot delete {}: {e}", full.display()))
@@ -1626,9 +1636,9 @@ fn report_summary(report: &regia_asset_pipeline::CookReport) -> String {
 fn open_in_file_manager(path: &Path) {
     let shown = path.display().to_string();
     #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("explorer").arg(path).spawn();
+    let result = regia_core::program::command("explorer").arg(path).spawn();
     #[cfg(not(target_os = "windows"))]
-    let result = std::process::Command::new("xdg-open").arg(path).spawn();
+    let result = regia_core::program::command("xdg-open").arg(path).spawn();
     if result.is_err() {
         tracing::warn!(target: "regia_editor", "cannot open a file manager at {shown}");
     }
@@ -1718,7 +1728,9 @@ fn browser_search_box(ui: &mut egui::Ui, text: &mut String, label: egui::Id) -> 
     // The vocabulary is fixed (filter keys and asset types), so the per-frame draw shares one copy.
     static VOCAB: std::sync::LazyLock<crate::asset_search::CompletionVocab> =
         std::sync::LazyLock::new(crate::asset_search::CompletionVocab::content_browser);
-    let response = ui.text_edit_singleline(text).labelled_by(label);
+    let response = ui
+        .add(crate::controls::floor_text_line(ui, text))
+        .labelled_by(label);
     let vocab = &*VOCAB;
     crate::asset_search::tab_complete(ui.ctx(), &response, text, vocab);
     let candidates = crate::asset_search::active_completions(ui.ctx(), response.id, text);
@@ -1765,7 +1777,11 @@ pub fn content_browser_panel(
             .set([picked]);
     }
     ui.horizontal(|ui| {
-        ui.strong(tr!("ed-content-content", "Content"));
+        crate::toolbar_chrome::panel_title(
+            ui,
+            crate::icons::Icon::Folder,
+            &tr!("ed-content-content", "Content"),
+        );
         match &state.project_root {
             // The root without the Windows verbatim prefix, cut in the middle to fit, full on
             // hover (bugs 19 and 27, ADR-8586).
@@ -1909,15 +1925,33 @@ pub fn content_browser_panel(
             // Import and New wrote files: the next frame rescans the index.
             crate::content_index::invalidate(world);
         }
-        if crate::a11y_audit::glyph_button(ui, "\u{21bb}", &tr!("ed-content-rescan-the-assets-folder", "Rescan the assets folder")).clicked() {
+        let rescan = tr!("ed-content-rescan-the-assets-folder", "Rescan the assets folder");
+        if crate::toolbar_chrome::tool_button(ui, true, crate::icons::Icon::Refresh, &rescan, crate::toolbar_chrome::Show::IconOnly, None, &rescan)
+            .on_hover_text(&rescan)
+            .clicked()
+        {
             // A full rescan reads every `.meta` again too (ADR-7759).
             crate::content_index::invalidate_all(world);
         }
         ui.separator();
-        ui.selectable_value(&mut view.grid, false, tr!("ed-content-list", "List"))
-            .on_hover_text(tr!("ed-content-one-row-per-asset", "One row per asset"));
-        ui.selectable_value(&mut view.grid, true, tr!("ed-content-grid", "Grid"))
-            .on_hover_text(tr!("ed-content-thumbnail-tiles-cached-in-regia", "Thumbnail tiles (cached in .regia/thumbs)"));
+        // The List and Grid views as one outlined pair of icon toggles (ADR-16180).
+        crate::toolbar_chrome::cluster(ui, |ui| {
+            use crate::toolbar_chrome::{Show, tool_button};
+            let list = tr!("ed-content-list", "List");
+            if tool_button(ui, true, crate::icons::Icon::List, &list, Show::IconAndLabel, Some(!view.grid), &list)
+                .on_hover_text(tr!("ed-content-one-row-per-asset", "One row per asset"))
+                .clicked()
+            {
+                view.grid = false;
+            }
+            let grid = tr!("ed-content-grid", "Grid");
+            if tool_button(ui, true, crate::icons::Icon::Grid, &grid, Show::IconAndLabel, Some(view.grid), &grid)
+                .on_hover_text(tr!("ed-content-thumbnail-tiles-cached-in-regia", "Thumbnail tiles (cached in .regia/thumbs)"))
+                .clicked()
+            {
+                view.grid = true;
+            }
+        });
         if view.grid {
             ui.add(
                 egui::Slider::new(&mut view.tile, crate::thumb_cache::TILE_RANGE)
@@ -2015,7 +2049,7 @@ pub fn content_browser_panel(
             .remove_resource::<crate::thumb_cache::ThumbCache>()
             .unwrap_or_default();
         thumbs.set_root(state.project_root.as_deref());
-        thumbs.begin_frame();
+        thumbs.begin_ui_frame(ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT));
         thumbs.pump();
         thumbs
     } else {
@@ -2145,7 +2179,7 @@ pub fn content_browser_panel(
                     "ed-content-new-path-under-assets",
                     "New path (under assets/):"
                 ));
-                ui.add(egui::TextEdit::singleline(&mut state.rename_target).desired_width(320.0));
+                ui.add(crate::controls::floor_singleline(ui, &mut state.rename_target).desired_width(320.0));
                 ui.horizontal(|ui| {
                     for accepting in if crate::window_session::accept_first(world) {
                         [true, false]
@@ -2222,7 +2256,10 @@ pub fn content_browser_panel(
         );
         let header_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
         let hscroll_id = ui.id().with("content-list-hscroll");
-        let h_off = ui.ctx().data(|d| d.get_temp::<f32>(hscroll_id)).unwrap_or(0.0);
+        let asked = view_scroll::take_request(world, ScrollView::Content);
+        let h_off = asked
+            .x
+            .unwrap_or_else(|| ui.ctx().data(|d| d.get_temp::<f32>(hscroll_id)).unwrap_or(0.0));
         let header_out = egui::ScrollArea::horizontal()
             .id_salt("content-list-header-h")
             .max_width(header_w)
@@ -2247,6 +2284,10 @@ pub fn content_browser_panel(
             .auto_shrink([false, false])
             .hscroll(true)
             .horizontal_scroll_offset(header_out.state.offset.x);
+        let scroll = match asked.y {
+            Some(y) => scroll.vertical_scroll_offset(y),
+            None => scroll,
+        };
         // A floating horizontal scroll bar senses clicks and drags over a strip at the bottom of
         // the area, drawn on top of the rows. When the columns overflow, a blank bottom margin as
         // tall as that strip keeps the last row clear of it, so a click anywhere on the last row
@@ -2403,6 +2444,7 @@ pub fn content_browser_panel(
             d.insert_temp(offset_id, output.state.offset.y);
             d.insert_temp(hscroll_id, output.state.offset.x);
         });
+        view_scroll::record_area(world, ScrollView::Content, &output);
     });
     badges.dispatch();
     if badges.pending() {
@@ -2644,7 +2686,7 @@ fn filter_chips(ui: &mut egui::Ui, world: &mut World) {
 
 /// One chip: its text and a remove mark, named for screen readers.
 fn chip(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let response = ui.small_button(format!("{text} \u{1f5d9}"));
+    let response = ui.add(crate::controls::floor_button(ui, format!("{text} \u{1f5d9}")));
     crate::a11y_audit::name(
         response,
         egui::WidgetType::Button,
@@ -2718,6 +2760,9 @@ fn asset_grid(
     let mut area = keep_in_view(ui, keyed.map(|i| i / columns), cell.y + spacing.y, offset_id);
     if let Some(offset) = grid_keys::scroll_for(want, columns, shown, cell.y + spacing.y) {
         area = area.vertical_scroll_offset(offset);
+    }
+    if let Some(y) = view_scroll::take_request(world, ScrollView::Content).y {
+        area = area.vertical_scroll_offset(y);
     }
     let mut moved_to = None;
     let panel = crate::theme::tokens(world).panel;
@@ -2878,6 +2923,7 @@ fn asset_grid(
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(offset_id, output.state.offset.y));
+    view_scroll::record_area(world, ScrollView::Content, &output);
     grid_keys::store_want(ui, moved_to);
     if let Some(rel) = moved_to.and_then(|i| visible.get(i)).map(|(rel, _)| rel.clone()) {
         state.selected = Some(rel);
@@ -3361,7 +3407,7 @@ fn bulk_confirmations(ui: &mut egui::Ui, world: &mut World, state: &mut ContentB
                 "ed-content-into-folder-under-assets",
                 "Into folder (under assets/):"
             ));
-            ui.add(egui::TextEdit::singleline(&mut folder).desired_width(320.0))
+            ui.add(crate::controls::floor_singleline(ui, &mut folder).desired_width(320.0))
                 .labelled_by(label.id);
             ui.horizontal(|ui| {
                 for accepting in if crate::window_session::accept_first(world) {
@@ -3482,15 +3528,16 @@ fn asset_item(
             let mut chunks = world
                 .remove_resource::<crate::chunks_panel::ContentChunksPanel>()
                 .unwrap_or_default();
-            if chunks.view.is_none() {
-                chunks.refresh(state.project_root.as_deref());
-            }
-            state.toast = Some(match chunks.ask_why(rel) {
-                Ok(answer) => format!(
-                    "{rel} is in chunk {} ({}); details in the Content Chunks tab",
-                    answer.chunk, answer.reason
-                ),
-                Err(e) => e.message,
+            state.toast = Some(if chunks.ready_to_answer(state.project_root.as_deref()) {
+                match chunks.ask_why(rel) {
+                    Ok(answer) => format!(
+                        "{rel} is in chunk {} ({}); details in the Content Chunks tab",
+                        answer.chunk, answer.reason
+                    ),
+                    Err(e) => e.message,
+                }
+            } else {
+                "reading the cooked chunks; ask again in a moment".to_owned()
             });
             world.insert_resource(chunks);
             ui.close();
@@ -3744,11 +3791,17 @@ fn asset_item(
         }
         if ui.button(tr!("ed-content-delete-2", "Delete…")).clicked() {
             if let Some(root) = state.project_root.clone() {
+                let full = root
+                    .join("assets")
+                    .join(rel.strip_prefix("assets/").unwrap_or(rel));
+                let locked = crate::atomic_write::guard_remove(&full).err();
                 match delete_asset(&root, rel) {
                     Ok(()) => {
                         crate::extension::events::asset_deleted(world, rel);
                         state.toast = Some(format!("Deleted {rel}"));
                     }
+                    // A lock is no referencer: "Delete anyway" would be refused too.
+                    Err(_) if locked.is_some() => state.toast = locked,
                     Err(referencers) if !referencers.is_empty() => {
                         state.pending_delete = Some((rel.to_string(), referencers));
                     }
@@ -4048,6 +4101,14 @@ pub(crate) fn drop_position(world: &World) -> (Vec3, Option<Entity>) {
     (Vec3::ZERO, None)
 }
 
+/// The file-space translation a dropped root stores for the current aim.
+///
+/// The ghost ([`drop_placement`]) stays in viewport space. The spawned root stores the same
+/// point in the active level's file meters, matching Create ▸ Shape.
+fn dropped_file_translation(world: &World) -> Vec3 {
+    crate::level_io::file_meters_of_viewport_point(world, drop_position(world).0)
+}
+
 /// The ghost of an asset being dragged from the Content Browser over a viewport pane (P-067,
 /// ADR-7769): where a release would place it, updated every frame from the same
 /// [`ViewportDropAim`] math the drop uses ([`drop_placement`]). Nothing is spawned until the
@@ -4168,7 +4229,7 @@ fn push_command(world: &mut World, command: impl EditorCommand) {
 
 fn place_mesh(world: &mut World, path: &str, full: &Path) -> String {
     let name = file_stem_name(path, "Mesh");
-    let (position, _) = drop_position(world);
+    let position = dropped_file_translation(world);
     let guid = Guid::new_random();
     match mesh_spawn_command(
         world,
@@ -4179,7 +4240,7 @@ fn place_mesh(world: &mut World, path: &str, full: &Path) -> String {
         full,
     ) {
         Ok(mut command) => {
-            command.apply(world);
+            command.apply_or_unwind(world);
             push_command(world, command);
             crate::mesh_source::resolve_mesh_sources(world);
             crate::create_picks::record_placed(world, crate::create_picks::Placed::Asset(path.to_string()));
@@ -4225,7 +4286,7 @@ fn world_has_collider(world: &World, guid: Guid) -> bool {
 
 fn collider_for_import(full: &Path) -> Option<regia::physics::Collider> {
     let meta_path = regia_asset::meta_path_for(full);
-    let bytes = std::fs::read(&meta_path).ok()?;
+    let bytes = regia_agent::confined_fs::read(&meta_path).ok()?;
     let meta = regia_asset::MetaSidecar::from_ron(&bytes).ok()?;
     let settings = regia_asset_pipeline::GltfImporterSettings::from_meta_string(meta.settings.as_deref());
     if settings.collision == regia_asset_pipeline::CollisionImport::None {
@@ -4278,7 +4339,7 @@ fn assign_dropped_material(world: &mut World, path: &str) -> String {
     let new: Box<dyn PartialReflect> = Box::new(path.to_string());
     match crate::command::SetProperty::capture(world, owner, "MeshSource", "material", new) {
         Ok(mut command) => {
-            command.apply(world);
+            command.apply_or_unwind(world);
             push_command(world, command);
             crate::mesh_source::resolve_mesh_sources(world);
             format!("Assigned {path}")
@@ -4292,7 +4353,7 @@ fn assign_dropped_material(world: &mut World, path: &str) -> String {
 
 fn place_sound(world: &mut World, path: &str) -> String {
     let name = file_stem_name(path, "Sound");
-    let (position, _) = drop_position(world);
+    let position = dropped_file_translation(world);
     match sound_spawn_command(
         world,
         Guid::new_random(),
@@ -4301,7 +4362,7 @@ fn place_sound(world: &mut World, path: &str) -> String {
         path,
     ) {
         Ok(mut command) => {
-            command.apply(world);
+            command.apply_or_unwind(world);
             push_command(world, command);
             crate::create_picks::record_placed(world, crate::create_picks::Placed::Asset(path.to_string()));
             format!("Spawned {name}")
@@ -4384,17 +4445,19 @@ pub(crate) fn spawn_child_asset(
 pub fn prefab_asset_id(path: &Path) -> Result<regia_asset::AssetId, String> {
     let meta_path = regia_asset::meta_path_for(path);
     if meta_path.is_file() {
-        let bytes =
-            std::fs::read(&meta_path).map_err(|e| format!("cannot read {}: {e}", meta_path.display()))?;
+        let bytes = regia_agent::confined_fs::read(&meta_path)
+            .map_err(|e| format!("cannot read {}: {e}", meta_path.display()))?;
         let meta = regia_asset::MetaSidecar::from_ron(&bytes)
             .map_err(|e| format!("cannot parse {}: {e}", meta_path.display()))?;
         return Ok(meta.id);
     }
+    crate::atomic_write::guard_direct_write(&meta_path)?;
     let meta = regia_asset::MetaSidecar::new("prefab_ron", regia_asset::AssetId::new_random());
     let text = meta
         .to_ron_string()
         .map_err(|e| format!("cannot serialize {}: {e}", meta_path.display()))?;
-    std::fs::write(&meta_path, text).map_err(|e| format!("cannot write {}: {e}", meta_path.display()))?;
+    regia_agent::confined_fs::write(&meta_path, text)
+        .map_err(|e| format!("cannot write {}: {e}", meta_path.display()))?;
     Ok(meta.id)
 }
 
@@ -4426,6 +4489,10 @@ fn spawn_prefab_at(
             .map(|member| member.level()),
         None => crate::level_io::spawn_target_level(world),
     };
+    let translation = match parent {
+        Some(_) => translation,
+        None => crate::level_io::file_meters_of_viewport_point(world, translation),
+    };
     // The editor is not lockstep: it draws the root guid from OS entropy (a lockstep game
     // passes a guid from its sim RNG instead, so both peers derive the same member guids).
     let root = spawn_prefab_instance(
@@ -4442,7 +4509,7 @@ fn spawn_prefab_at(
         entities: vec![root.to_bits()],
         snapshot: None,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -4468,8 +4535,8 @@ pub(crate) fn spawn_prefab_instance(
     let asset = if crate::prefab_variant_edit::is_variant_path(path) {
         crate::prefab_variant_edit::register_prefab_file(world, path).map_err(|e| e.to_string())?
     } else {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let file = regia_scene::prelude::SceneFile::from_ron_str(&text).map_err(|e| format!("{e}"))?;
         let registry = world.resource::<regia_ecs::reflect::AppTypeRegistry>().clone();
         // The template is registered under the file's stable asset id (its `.meta`), so the

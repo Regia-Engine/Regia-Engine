@@ -1,4 +1,4 @@
-# .vfx.ron — Frozen VFX system v9
+# .vfx.ron — Frozen VFX system v10
 
 Spec: `docs/specs/26-terrain-vfx-highend.md` § 3.
 
@@ -10,7 +10,7 @@ optional per-system timing, and each emitter has a four-stage module stack: **Sp
 **Update**, **Render**.
 
 The format is RON (Rusty Object Notation) with `#[serde(deny_unknown_fields)]`. The current version
-is **9**. A v1 through v8 file still loads: the loader migrates it. v2 fields take their defaults on a
+is **10**. A v1 through v9 file still loads: the loader migrates it. v2 fields take their defaults on a
 v1 file (emissive 1, unlit, self-shadow 0.65, no screen floor, flipbook `random_start` /
 `blend_frames` off). v3 adds the `FireAnim` sprite; older files keep the sprites they named. v4 adds
 the `FireballAnim` sprite and `RenderModule::heat_haze` (default 0, off). v5 adds the `Planar`
@@ -22,7 +22,12 @@ skinned-mesh shapes, the `Normal` velocity, `kill_volume` and the `Ribbon` rende
 bit-identically. v8 adds `RenderModule::mesh`, the mesh asset a `Mesh` particle draws (ADR-7210);
 a v7 file loads with no mesh and keeps the built-in cube. v9 adds named effect inputs and
 emitter bindings on `SystemModule` (ADR-14432); older files load with empty input and binding
-lists. Saving any migrated file writes the current version. A
+lists. v10 adds host art on `RenderModule` (ADR-16083): `texture`, `uv_rects`, `material` and
+the `Premultiplied` blend, and `graph`, a particle material graph that draws the billboards
+(ADR-16099), and `motion_vectors`, which blends flipbook frames along their motion
+(ADR-17557); it also adds the `Ring` spawn shape and `UpdateModule::ground_follow` (ADR-16077). A v9
+file loads with none of them and draws and simulates bit-identically, and a v9 file that names one is
+refused, as the v9 reader refused it. Saving any migrated file writes the current version. A
 newer version is rejected before the body is parsed (`specs/12` § 4a). `regia
 upgrade-project` registers `.vfx.ron` at `VFX_FORMAT_VERSION` and upgrades an older file by loading
 it (the migrator chain) and re-saving it at the current version. The in-memory loader migrates old
@@ -32,7 +37,7 @@ ranges are inclusive. A range is always the explicit struct; a bare float is a p
 since v0.5.1 (ADR-7560), extending ADR-2077: RON spells `NaN` and `inf`, and a file using one
 anywhere (a rate, `every`, any range including speeds, sphere radius and cone length, a curve key
 time or value, `gravity`, `drag`, `curl`, `vortex`, `attractor`, `kill_below`,
-`depth_collision.offset`, `count_scale`, `inherit`, `emissive`, `alpha_scale`, `softness`,
+`depth_collision.offset`, `ground_follow`, `count_scale`, `inherit`, `emissive`, `alpha_scale`, `softness`,
 `stretch`, `heat_haze`, a flipbook `Fps`, a particle light, a ribbon width key or a LOD distance or
 rate scale) is refused. `delay`, `duration`, `drag`, `count_scale`, LOD rate scales, `alpha_scale`,
 `softness`, `stretch.velocity_scale`, `heat_haze`, flipbook `Fps` and particle-light
@@ -44,7 +49,7 @@ the 24-bit packed count field (16 777 215) is refused (ADR-7560).
 
 ```
 VfxSystemDef {
-    version: u32,                          // Must be 9 (v1 to v8 migrate)
+    version: u32,                          // Must be 10 (v1 to v9 migrate)
     name: String,                          // Stable identifier (event router key)
     system: SystemModule,                  // Global budget + LOD
     emitters: [EmitterDef],                // ≥ 1; played together on trigger
@@ -102,8 +107,12 @@ ShapeDef = Point
          | Sphere { radius: RangeDef, surface: bool = false }
          | Box { half_extents: (f32, f32, f32), surface: bool = false }
          | Cone { angle: f32, length: RangeDef }
+         | Ring { radius: RangeDef }                                        // v10 (ADR-16077)
          | MeshSurface { mesh: String }                                   // v7
          | SkinnedMesh { mesh: String, max_per_frame: u32 = 256 }         // v7, 1..=4096
+// Ring = a flat ring around local +Z, uniform over the area between radius.min and radius.max
+// (min >= 0; equal values give a thin circle). The spawn normal points outward. With +Z on the
+// ground normal and Planar velocity it is an expanding ground ring.
 // angle = half-angle in degrees, 0..89 (0 = beam along +Z); validate rejects anything else
 // Mesh shapes sample the surface of a mesh the host registered under `mesh`
 // (`VfxLibrary::add_mesh` / `add_cpu_mesh`): a triangle with probability proportional to its
@@ -150,6 +159,12 @@ UpdateModule {
     wind_drag: f32 = 1.0,                   // v6: linear drag toward the wind per second at response 1
     events: [EventSpawnDef] = [],           // v6: at most 4 child spawns
     kill_volume: Option<KillVolumeDef>,     // v7
+    ground_follow: Option<GroundFollowDef> = None, // v10 (ADR-16077); not with depth_collision
+}
+
+GroundFollowDef {                           // v10 (ADR-16077)
+    reach: f32 = 1.0,                       // Metres up or down the ground may be in one step, > 0
+    height: f32 = 0.0,                      // Metres the particle keeps above the ground
 }
 
 KillVolumeDef {                             // v7
@@ -208,6 +223,11 @@ RenderModule {
                                            // copy is bound (Desktop High HDR frames)
     ribbon: RibbonDef = default,           // v7, Ribbon only (see Ribbons below)
     mesh: Option<String> = None,           // v8, Mesh only: a registered mesh name; None = cube
+    texture: Option<ParticleTextureDef> = None, // v10: host texture instead of the sprite
+    uv_rects: [UvRectDef] = [],            // v10: explicit frames on `texture`
+    material: Option<ParticleMaterialDef> = None, // v10: particle material (see Art inputs)
+    graph: Option<String> = None,          // v10: particle material graph (see Material graphs)
+    motion_vectors: Option<MotionVectorsDef> = None, // v10: flipbook motion vectors (see Art inputs)
 }
 
 RenderMode = Billboard | Stretched | Mesh | Ribbon
@@ -229,7 +249,7 @@ FlipbookDef {
 
 FlipbookMode = Fps(f32) | OverLife
 
-BlendMode = Additive | Alpha
+BlendMode = Additive | Alpha | Premultiplied   // Premultiplied: v10, draws in the alpha list
 
 StretchDef { velocity_scale: f32 = 0.05, min_length: f32 = 0.02 }   // min_length < 0: × the particle's current size
 
@@ -345,16 +365,22 @@ A host that builds the structs in code adds `kill_volume: None` to an `UpdateMod
 ## Mesh particles (v8)
 
 `mode: Mesh` draws each particle as an oriented mesh scaled by its size, rotated by its rotation
-about a per-particle random axis, unlit, premultiplied over, depth-tested without depth writes and
-sorted back to front with the other mesh particles. Without `mesh` it is the built-in unit cube
+about a per-particle random axis, unlit, premultiplied over, depth-tested against the scene
+without writing it, and sorted back to front with the other mesh particles. Opaque mesh fragments
+also hide each other through a private depth target (see below); that write is not the scene depth.
+Without `mesh` it is the built-in unit cube
 (edge = size), as in v7. With `mesh: Some("name")` it draws the mesh the host registered under
 that name with `VfxLibrary::add_mesh` / `add_cpu_mesh` (the registration path of the
 `MeshSurface` and `SkinnedMesh` shapes), in its own units times the particle size, through that
 mesh's own vertex and index buffers (uploaded once, on first use). With `lit: true` a mesh asset is
 shaded by the scene sun and ambient on both faces (ADR-7261, ADR-7285): the front faces
 (counter-clockwise, as glTF winds them) with the mesh's normals, the back faces with the flipped
-normals, drawn before the front faces so a closed mesh shows its sunlit front and an open mesh
-(a leaf, a shell) seen from behind is lit too. The normals come from the registration, not from
+normals. Instances stay in back-to-front order, and each instance draws its back face before its
+front face, so a nearer instance covers a farther one, a closed mesh shows its sunlit front, and
+an open mesh (a leaf, a shell) seen from behind is lit. Opaque fragments (alpha at least 0.999)
+also resolve against each other through a private depth target, so where two opaque meshes cross
+the nearer fragment wins. That target is not the scene depth: the scene depth stays read-only,
+and a lower alpha stays in painter's order. The normals come from the registration, not from
 this file: a mesh asset with normals (`add_cpu_mesh`) uses its own, a positions-only mesh gets
 computed area-weighted vertex normals that stay apart across creases sharper than 60° (smooth
 spheres, hard cube edges), and a mesh registered with `VfxMesh::faceted` keeps flat face normals.
@@ -385,6 +411,41 @@ it (an unknown field). A host that builds `SystemModule` in code adds `bounds: N
 ```ron
 system: (budget: 512, bounds: Some((min: (-2.5, -0.5, -2.5), max: (2.5, 6.0, 2.5)))),
 ```
+
+## Ground rings (v10, ADR-16077)
+
+`update.ground_follow` keeps a particle on the visible ground while it moves sideways: a shockwave
+ring, a dust sheet, a wash under a hull. After each step the GPU update kernel looks for the visible
+surface above or below the particle in the scene depth, and when that surface is within `reach`
+meters it sets the particle's height to the surface plus `height` and clears its vertical speed. No
+ray is cast on the CPU and the height data of the terrain is not needed, so it follows terrain,
+meshes and structures alike. The CPU cost is that of any other particle.
+
+- A particle the camera cannot see the ground under (off screen, behind a hill, behind a building)
+  keeps its own motion for that step. Give a ring a short life and a low start so this is not visible.
+- A surface farther than `reach` is not followed: the ring passes below a vehicle or over a cliff
+  edge rather than jump. Keep `reach` below the height of what the ring must pass under.
+- `reach` and `height` are multiplied by the effect's spawn scale, as the particle sizes are, so a
+  ring spawned at scale 2 does not sink into the ground.
+- It is refused together with `depth_collision` (both move the particle to the surface) and on a
+  `Ribbon` emitter (simulated on the CPU, without scene depth).
+- `kill_below` and `kill_volume` still apply, tested after the follow step.
+
+```ron
+init: (
+    shape: Ring(radius: (min: 0.8, max: 1.2)),
+    velocity: (mode: Planar(speed: (min: 16.0, max: 20.0))),
+    size: (min: 0.8, max: 1.4),
+),
+update: (drag: 1.6, ground_follow: Some((reach: 0.75, height: 0.35))),
+```
+
+### Code that builds the structs (ADR-16077)
+
+Files need nothing: the ring shape and ground follow are optional v10 additions; a v9 file that
+uses either is refused, as the v9 reader refused it. A host that builds the structs in code adds `ground_follow: None` to an
+`UpdateModule` literal (or uses `..Default::default()`), and a `match` on `ShapeDef` needs a `Ring`
+arm.
 
 ### Migrating to v8
 
@@ -945,3 +1006,113 @@ VfxParamBinding {
 
 The supported binding paths and runtime override rules are specified in
 [`26-terrain-vfx-highend.md` §8](../specs/26-terrain-vfx-highend.md#8-named-effect-inputs).
+
+## Art inputs (v10)
+
+An emitter may draw a host texture instead of the built-in procedural sprite, animate it as a
+flipbook, and shade it (or a mesh particle) with a particle material (ADR-16083). With none of
+these fields an emitter draws exactly as in v9.
+
+```
+ParticleTextureDef {
+    name: String,                         // A texture registered with the effect library
+    filter: TextureFilter = Linear,       // Linear | Nearest
+    address: TextureAddress = Clamp,      // Clamp | Repeat | Mirror (outside a frame's rect)
+    mipmaps: bool = true,                 // false samples the top mip only
+}
+
+MotionVectorsDef {
+    texture: String,                      // Registered like `texture`; same layout as the flipbook
+    strength: f32,                        // Motion of a full-scale texel, in frame widths/heights
+}                                         // per frame step; above 0, at most 1
+
+UvRectDef { u: f32, v: f32, w: f32, h: f32 }   // In 0..=1 texture space, v down from the top
+
+ParticleMaterialDef {
+    shading: ParticleShading = Unlit,     // Unlit | Lit (sun + ambient, one normal per texel)
+    normal_map: Option<String> = None,    // Lit only: tangent-space normal map (glTF convention)
+}
+```
+
+- **Texture.** `name` is resolved against the textures registered with the effect library
+  (`VfxLibrary::add_texture` with an RGBA8 image or an array of images, `add_cooked_image` with a
+  cooked texture asset). A texture is resampled into a 256 × 256 layer of a shared particle art
+  array with a full mip chain (an array texture takes one layer per image, at most 64 layers in all).
+  A name that is not registered, an image the array refuses, or a full array draws the procedural
+  sprite instead and is reported once under the texture name (`missing_texture`, `bad_texture`,
+  `art_full`; `VfxScene::art_issues`, the agent's `vfx.describe` `render.art.texture_status`).
+  Not allowed on `Ribbon` emitters or with `heat_haze`.
+- **Flipbook.** `flipbook` on a textured emitter cuts each layer into `cols × rows` cells (at most
+  64 each), row major from the top left; `frames` past one layer's cells continue on the next layer.
+  `Fps`, `OverLife`, `random_start` and `blend_frames` mean what they mean on the procedural atlas.
+  `uv_rects` (at most 64, `w` and `h` > 0) replace the grid: frame `i` is rect `i`, frames past the
+  list continue on the next layer.
+- **Motion vectors.** `motion_vectors` moves the image between two flipbook frames instead of only
+  fading one into the other, so slow playback does not ghost. The texture has the flipbook's layout
+  (the same grid or `uv_rects`, the same layers; with fewer layers the last one serves the rest) and
+  holds linear data: red is the motion to the right, green the motion down the image, 128 is no
+  motion, 255 and 1 are full scale, blue and alpha are not read. Each texel is how far the image
+  there moves in one frame step. With `f` the share of the step already played, the current frame
+  is sampled `f` of its motion back, the next frame `1 - f` of its own motion ahead, and the two are
+  mixed by `f`. Samples stay inside their frame. Needs a `texture` and a flipbook of at least two
+  frames with `blend_frames: true`, on a `Billboard` or `Stretched` emitter. The motion of the last
+  frame leads into frame 0. A motion texture that does not resolve is reported like `texture` and
+  the flipbook cross-fades. A lit material bends its normal map with the current frame. Name the
+  source `<sheet>_mv.png`: the cook then treats it as linear data (`_motionvector` and
+  `_motionvectors` too). Like other particle art it needs `compress: Some(false)` in its `.meta`
+  to load through `add_cooked_image`.
+- **Blend.** `Premultiplied` reads the texture's color as already multiplied by its alpha: a
+  texel with color and zero alpha adds light, one with alpha 1 covers. It draws in the alpha list.
+  Soft particles (`softness`) fade textured sprites like procedural ones.
+- **Material.** `Unlit` draws texture × color × `emissive`. `Lit` shades the texture by the
+  frame's sun and ambient with the sprite's facing normal, bent by `normal_map` when given (a
+  textured `lit: true` emitter without a material is shaded the same way). On a `Mesh` particle the
+  material shades the mesh with its own normals and tangents; the mesh's UVs map the texture and its
+  vertex colors multiply in. A material needs a texture unless the emitter is a `Mesh`.
+
+```ron
+render: (
+    mode: Billboard,
+    blend: Premultiplied,
+    texture: Some((name: "fx/smoke_sheet", filter: Linear)),
+    flipbook: Some((cols: 4, rows: 4, frames: 16, mode: OverLife, blend_frames: true)),
+    material: Some((shading: Lit, normal_map: Some("fx/smoke_sheet_n"))),
+    motion_vectors: Some((texture: "fx/smoke_sheet_mv", strength: 0.08)),
+),
+```
+
+### Material graphs (v10)
+
+`graph` names a cooked particle material graph (a `.matgraph.ron` with `domain: Particle`,
+ADR-16099) that draws the emitter's billboards in place of the procedural sprite or a texture. The
+graph reads the particle's `uv` (0..1, v down from the top), `color` (the color-over-life tint with
+alpha), `age` (normalized 0..1), `frame` and `frame_blend` (the flipbook frame index and the
+cross-fade to the next, from `flipbook`; 0 without one) and the frame `Time`, and writes `base_color`,
+`alpha` and optionally its own `emissive` output. An unwired `base_color` or `alpha` takes the
+particle color's; the drawn color is the graph's `base_color + emissive` times the emitter's
+`emissive`, with soft particles applied as on a sprite. Graph parameters are baked into the cooked graph; lit-only nodes (normals, lighting,
+other surface outputs), texture samples and shared parameters are refused when the graph is cooked.
+
+- `name` is resolved against the graphs registered with the effect library
+  (`VfxLibrary::add_material_graph` cooks a `MaterialGraph`, `add_particle_graph` takes a cooked
+  one). A name that is not registered, or a sixteenth distinct graph when sixteen are already drawn,
+  draws nothing for that emitter and is reported once under the graph name (`missing_graph`,
+  `graph_full`; `VfxScene::graph_issues`, the agent's `vfx.describe` `render.graph_status`).
+- A graph's pipelines are built the first time an emitter draws with it, off the frame path; until
+  they are ready the emitter draws nothing (no other pipeline can stand in for a graph).
+- Only on `Billboard` and `Stretched` emitters, and not with `texture`, `material`, `heat_haze` or the
+  `Premultiplied` blend. Graph emitters in the alpha list draw after the alpha emitters without a
+  graph, back to front among themselves.
+
+```ron
+render: (mode: Billboard, blend: Additive, graph: Some("fx/spark_age_ramp")),
+```
+
+### Migrating to v10
+
+A v9 file needs no change: it loads with no texture, no UV rects, no material, no graph, no `Ring`
+shape and no ground follow, and keeps its blend. `regia upgrade-project` re-saves it at version 10. Rust code that builds a
+`RenderModule` literal gains four fields and an `UpdateModule` literal gains `ground_follow` (or uses
+`..Default::default()`); an exhaustive `match` on `BlendMode` needs the `Premultiplied` arm and one
+on `ShapeDef` the `Ring` arm. Not yet: textures named by a material graph, and GPU texture handles passed in
+directly (ADR-16083).

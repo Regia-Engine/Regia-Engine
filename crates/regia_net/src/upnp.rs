@@ -103,22 +103,128 @@ fn service_is_on(service: &UpnpService, responder: IpAddr) -> bool {
             .all(|b| b.is_ascii_graphic() && b != b'"')
 }
 
-/// The text between `<tag>` and `</tag>` (first occurrence, namespace prefixes allowed).
-pub fn xml_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let mut search = 0;
-    while let Some(rel) = xml[search..].find('<') {
-        let start = search + rel + 1;
-        let end = start + xml[start..].find('>')?;
-        let name = &xml[start..end];
-        let local = name.rsplit(':').next().unwrap_or(name);
-        if local == tag {
-            let body_start = end + 1;
-            let close = xml[body_start..].find("</")? + body_start;
-            return Some(xml[body_start..close].trim());
+/// Finds the byte index of the closing `>` for an XML tag whose body begins at `start`, ignoring
+/// `>` inside single- or double-quoted attribute values.
+fn find_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
         }
-        search = end;
+        i += 1;
     }
     None
+}
+
+/// Extracts the element local name from the raw contents of an opening or closing XML tag (between
+/// `<` or `</` and `>`), ignoring attributes and any colons inside attribute values.
+fn xml_local_name(raw_tag: &str) -> &str {
+    let trimmed = raw_tag.trim_start();
+    let qname_end = trimmed
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(trimmed.len());
+    let qname = &trimmed[..qname_end];
+    qname.rsplit_once(':').map_or(qname, |(_, local)| local)
+}
+
+/// Advances past an XML comment, CDATA section, processing instruction, or declaration starting at
+/// `<` (byte index `lt`). Returns the next search offset when `lt` begins a special construct, or
+/// `None` for an ordinary start or end tag.
+fn skip_special_markup(xml: &str, lt: usize) -> Option<usize> {
+    let rest = &xml[lt..];
+    if rest.starts_with("<!--") {
+        Some(rest.find("-->").map_or(xml.len(), |i| lt + i + 3))
+    } else if rest.starts_with("<![CDATA[") {
+        Some(rest.find("]]>").map_or(xml.len(), |i| lt + i + 3))
+    } else if rest.starts_with("<?") {
+        Some(rest.find("?>").map_or(xml.len(), |i| lt + i + 2))
+    } else if rest.starts_with("<!") {
+        Some(find_tag_end(xml, lt + 2).map_or(xml.len(), |end| end + 1))
+    } else {
+        None
+    }
+}
+
+/// Returns the inner slice of each element whose local name matches `tag` (ignoring namespace
+/// prefixes and attribute values).
+fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    let mut search = 0;
+    while let Some(rel) = xml[search..].find('<') {
+        let lt = search + rel;
+        if let Some(next) = skip_special_markup(xml, lt) {
+            search = next;
+            continue;
+        }
+        let start = lt + 1;
+        let Some(end) = find_tag_end(xml, start) else {
+            break;
+        };
+        let raw = &xml[start..end];
+        if raw.trim_start().starts_with('/') {
+            search = end + 1;
+            continue;
+        }
+        let local = xml_local_name(raw);
+        let self_closing = raw.trim_end().ends_with('/');
+        if local != tag {
+            search = end + 1;
+            continue;
+        }
+        if self_closing {
+            blocks.push("");
+            search = end + 1;
+            continue;
+        }
+        let body_start = end + 1;
+        let mut cursor = body_start;
+        let mut depth = 1usize;
+        let mut found_close = None;
+        while let Some(inner_rel) = xml[cursor..].find('<') {
+            let inner_lt = cursor + inner_rel;
+            if let Some(next) = skip_special_markup(xml, inner_lt) {
+                cursor = next;
+                continue;
+            }
+            let inner_start = inner_lt + 1;
+            let Some(inner_end) = find_tag_end(xml, inner_start) else {
+                break;
+            };
+            let inner_raw = &xml[inner_start..inner_end];
+            if let Some(close_raw) = inner_raw.trim_start().strip_prefix('/') {
+                if xml_local_name(close_raw) == tag {
+                    depth -= 1;
+                    if depth == 0 {
+                        found_close = Some((inner_lt, inner_end + 1));
+                        break;
+                    }
+                }
+            } else if !inner_raw.trim_end().ends_with('/') && xml_local_name(inner_raw) == tag {
+                depth += 1;
+            }
+            cursor = inner_end + 1;
+        }
+        if let Some((close_lt, next_pos)) = found_close {
+            blocks.push(&xml[body_start..close_lt]);
+            search = next_pos;
+        } else {
+            break;
+        }
+    }
+    blocks
+}
+
+/// The text between `<tag>` and `</tag>` (first occurrence, namespace prefixes and attributes
+/// allowed).
+pub fn xml_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    xml_blocks(xml, tag).into_iter().next().map(str::trim)
 }
 
 /// A mapping-capable service found in a device description.
@@ -132,11 +238,9 @@ pub struct UpnpService {
 
 /// Finds the best WAN service in a device description fetched from `location`.
 pub fn find_wan_service(description: &str, location: &str) -> Option<UpnpService> {
-    let found: Vec<UpnpService> = description
-        .split("<service>")
-        .skip(1)
+    let found: Vec<UpnpService> = xml_blocks(description, "service")
+        .into_iter()
         .filter_map(|block| {
-            let block = block.split("</service>").next().unwrap_or(block);
             let kind = xml_text(block, "serviceType")?;
             let control = xml_text(block, "controlURL")?;
             WAN_SERVICE_TYPES.contains(&kind).then(|| UpnpService {
@@ -781,5 +885,59 @@ mod tests {
             requests[3].contains("<NewLeaseDuration>0</NewLeaseDuration>"),
             "{requests:?}"
         );
+    }
+
+    #[test]
+    fn kib_net_nat_config_upnp_colon_valued_attributes_match_tags() {
+        let soap = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><u:NewExternalIPAddress xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1">203.0.113.42</u:NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"#;
+        assert_eq!(xml_text(soap, "NewExternalIPAddress"), Some("203.0.113.42"));
+
+        let desc = r#"<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device><serviceList><service xmlns="urn:schemas-upnp-org:device-1-0"><serviceType xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1">urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL attr="urn:example:ctl">/ctl/IPConn</controlURL></service></serviceList></device></root>"#;
+        let svc = find_wan_service(desc, "http://192.168.1.1:5000/desc.xml")
+            .expect("WAN service with colon-valued attributes");
+        assert_eq!(svc.service_type, WAN_SERVICE_TYPES[1]);
+        assert_eq!(svc.control_url, "http://192.168.1.1:5000/ctl/IPConn");
+    }
+
+    #[test]
+    fn kib_net_nat_config_upnp_fake_router_colon_attributes_maps_port() {
+        let (Ok(ssdp), Ok(http_listener)) = (
+            UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))),
+            TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))),
+        ) else {
+            return;
+        };
+        let ssdp_addr = ssdp.local_addr().expect("addr");
+        let http_port = http_listener.local_addr().expect("addr").port();
+        let desc_with_attrs = r#"<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device><serviceList><d:service xmlns:d="urn:schemas-upnp-org:device-1-0"><d:serviceType xmlns:x="urn:x:1">urn:schemas-upnp-org:service:WANIPConnection:2</d:serviceType><d:controlURL xmlns:x="urn:y:2">/ctl/WANIP2</d:controlURL></d:service></serviceList></device></root>"#;
+        let ip_resp = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:2"><NewExternalIPAddress xmlns="urn:schemas-upnp-org:service:WANIPConnection:2">203.0.113.77</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"#;
+        let gateway = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let _ = ssdp.set_read_timeout(Some(Duration::from_secs(10)));
+            let Ok((_, from)) = ssdp.recv_from(&mut buf) else {
+                return Vec::new();
+            };
+            let _ = ssdp.send_to(
+                ssdp_200(&format!("http://127.0.0.1:{http_port}/desc.xml")).as_bytes(),
+                from,
+            );
+            vec![
+                respond(&http_listener, desc_with_attrs),
+                respond(&http_listener, ip_resp),
+                respond(
+                    &http_listener,
+                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:AddPortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:2"/></s:Body></s:Envelope>"#,
+                ),
+            ]
+        });
+        let mut client =
+            UpnpClient::with_ssdp(ssdp_addr, Ipv4Addr::new(192, 168, 1, 20), Duration::from_secs(10));
+        let mapping = client
+            .map(7777, 3600)
+            .expect("maps through fake router with colon-valued XML attributes");
+        assert_eq!(mapping.external, SocketAddr::from(([203, 0, 113, 77], 7777)));
+        assert_eq!(mapping.protocol, MapProtocol::Upnp);
+        let requests = gateway.join().expect("gateway thread");
+        assert_eq!(requests.len(), 3);
     }
 }

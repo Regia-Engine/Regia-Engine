@@ -10,8 +10,9 @@
 //!   thin-skin transmission (Jimenez et al. 2010) with the thickness estimated from the same
 //!   curvature.
 //! - [`ShadingModel::Eye`]: the iris seen through the cornea (Snell refraction onto a recessed
-//!   iris plane), the limbal ring, a wet-film specular lobe on the cornea and a socket
-//!   occlusion term toward the eyeball's edge.
+//!   iris plane), the limbal ring, the cornea's clearcoat, a sharper water-film specular lobe
+//!   on the cornea and the sclera, an optional lower-lid tear line, and a socket occlusion
+//!   term toward the eyeball's edge.
 //! - [`FabricSheen`]: a sheen lobe with the Charlie distribution (Estevez & Kulla 2017) and the
 //!   `KHR_materials_sheen` albedo scaling of the layer under it. It combines with the standard
 //!   or the skin model.
@@ -58,6 +59,21 @@ pub(crate) const MODEL_EMISSIVE: f32 = 3.0;
 
 /// Index of refraction of the human cornea (Gullstrand's schematic eye).
 pub const CORNEA_IOR: f32 = 1.376;
+
+/// Index of refraction of the tear film (water), `TEAR_IOR` in the shader. The film is a smooth
+/// dielectric layer on the cornea and the sclera (Jensen, Legakis and Dorsey, "Rendering of Wet
+/// Materials", EGWR 1999).
+pub const TEAR_IOR: f32 = 1.333;
+
+/// Schlick F0 of [`TEAR_IOR`]: `((n − 1) / (n + 1))²`.
+pub const TEAR_F0: f32 = {
+    let r = (TEAR_IOR - 1.0) / (TEAR_IOR + 1.0);
+    r * r
+};
+
+/// How much the tear-line band darkens the base colour at full strength (`MENISCUS_DARKEN` in the
+/// shader).
+pub const MENISCUS_DARKEN: f32 = 0.35;
 
 /// The sheen roughness floor (`SHEEN_MIN_ROUGHNESS` in the shader).
 pub const SHEEN_MIN_ROUGHNESS: f32 = 0.07;
@@ -116,7 +132,9 @@ impl Default for SkinShading {
 }
 
 /// Eye parameters ([`ShadingModel::Eye`]). Distances are in UV units of the eyeball's base
-/// colour map, measured from [`Self::iris_center`].
+/// colour map, measured from [`Self::iris_center`]. The tear film and the tear line are compiled
+/// out of the Adreno forward trim (`FORWARD_TRIM`, ADR-15773): an eye there draws the cornea
+/// clearcoat alone, whatever [`Self::tear_weight`] and [`Self::meniscus_strength`] say.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EyeShading {
     /// UV of the pupil centre.
@@ -131,7 +149,7 @@ pub struct EyeShading {
     pub iris_depth: f32,
     /// Index of refraction of the cornea ([`CORNEA_IOR`]).
     pub cornea_ior: f32,
-    /// Perceptual roughness of the wet cornea's specular lobe.
+    /// Perceptual roughness of the wet cornea's clearcoat lobe.
     pub cornea_roughness: f32,
     /// Darkening toward the eyeball's edge, under the lids (0..1).
     pub socket_occlusion: f32,
@@ -139,6 +157,17 @@ pub struct EyeShading {
     pub occlusion_start: f32,
     /// UV radius where the socket occlusion is full.
     pub occlusion_end: f32,
+    /// Perceptual roughness of the tear-film lobe (sharper than [`Self::cornea_roughness`]).
+    pub tear_roughness: f32,
+    /// Weight of the tear-film lobe on the cornea and the sclera (0 = the clearcoat only).
+    pub tear_weight: f32,
+    /// Weight of the lower-lid tear line (0 = no meniscus). Adds a band of the tear lobe and
+    /// darkens the base by [`MENISCUS_DARKEN`] at the band's peak.
+    pub meniscus_strength: f32,
+    /// UV v of the tear line. On the lab sphere map v grows downward (`0.5 − 0.5 n.y`).
+    pub meniscus_v: f32,
+    /// Half-width of the tear line in UV.
+    pub meniscus_width: f32,
 }
 
 impl Default for EyeShading {
@@ -154,6 +183,11 @@ impl Default for EyeShading {
             socket_occlusion: 0.35,
             occlusion_start: 0.3,
             occlusion_end: 0.5,
+            tear_roughness: 0.02,
+            tear_weight: 1.0,
+            meniscus_strength: 0.0,
+            meniscus_v: 0.68,
+            meniscus_width: 0.04,
         }
     }
 }
@@ -307,11 +341,19 @@ impl MaterialShading {
                     finite_or(e.cornea_ior, CORNEA_IOR).max(1.0),
                     finite_or(e.cornea_roughness, 0.05).clamp(0.0, 1.0),
                 ];
+                // `shading_c.w` is the tear line's v; `sheen` holds the tear film (the eye
+                // ignores a fabric sheen, so that vec4 is free).
                 out[3] = [
                     finite_or(e.socket_occlusion, 0.0).clamp(0.0, 1.0),
                     finite_or(e.occlusion_start, 0.3),
                     finite_or(e.occlusion_end, 0.5),
-                    0.0,
+                    finite_or(e.meniscus_v, 0.68),
+                ];
+                out[4] = [
+                    finite_or(e.tear_roughness, 0.02).clamp(0.0, 1.0),
+                    finite_or(e.tear_weight, 1.0).clamp(0.0, 1.0),
+                    finite_or(e.meniscus_strength, 0.0).clamp(0.0, 1.0),
+                    finite_or(e.meniscus_width, 0.04).max(0.0),
                 ];
             }
             ShadingModel::Emissive => out[0][0] = MODEL_EMISSIVE,
@@ -336,6 +378,35 @@ impl MaterialShading {
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
+}
+
+/// Smallest GGX α the forward shader uses (`MIN_ALPHA` in `pbr_lighting.wgsl`).
+const GGX_MIN_ALPHA: f32 = 0.002025;
+
+/// Tear-film specular, the mirror of `shading_models.wgsl::eye_tear_specular`: a GGX lobe at
+/// [`TEAR_F0`] (the cosine factor is not included). `roughness` is perceptual.
+#[must_use]
+pub fn eye_tear_specular(no_v: f32, no_l: f32, no_h: f32, lo_h: f32, roughness: f32, weight: f32) -> f32 {
+    let a = (roughness * roughness).max(GGX_MIN_ALPHA);
+    let a2 = a * a;
+    let denom = (no_h * a2 - no_h) * no_h + 1.0;
+    let d = a2 / (std::f32::consts::PI * denom * denom);
+    let ggx_v = no_l * (no_v * no_v * (1.0 - a2) + a2).sqrt();
+    let ggx_l = no_v * (no_l * no_l * (1.0 - a2) + a2).sqrt();
+    let vis = 0.5 / (ggx_v + ggx_l);
+    let base = (1.0 - lo_h).clamp(0.0, 1.0);
+    let f5 = base * base * base * base * base;
+    let fresnel = TEAR_F0 + (1.0 - TEAR_F0) * f5;
+    weight * d * vis * fresnel
+}
+
+/// Tear-line weight, the mirror of `shading_models.wgsl::eye_meniscus`: a Gaussian band of
+/// half-width `width` centred at `center`, scaled by `strength`.
+#[must_use]
+pub fn eye_meniscus(v: f32, center: f32, width: f32, strength: f32) -> f32 {
+    let w = width.max(1e-4);
+    let x = (v - center) / w;
+    strength * (-x * x * 2.0).exp()
 }
 
 // ---------------------------------------------------------------------------
@@ -631,6 +702,112 @@ mod tests {
         .pack();
         assert_eq!(eye[0], [MODEL_EYE, 0.0, 0.0, 0.0], "the eye ignores sheen");
         assert!((eye[2][2] - CORNEA_IOR).abs() < 1e-6);
+        // The fabric sheen colour is not copied. The free vec4 holds the tear film.
+        assert!(
+            (eye[4][0] - EyeShading::default().tear_roughness).abs() < 1e-6
+                && (eye[4][1] - 1.0).abs() < 1e-6
+                && eye[4][2] == 0.0,
+            "tear pack, not the fabric sheen: {:?}",
+            eye[4]
+        );
+        assert!((eye[3][3] - EyeShading::default().meniscus_v).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_tear_film_is_a_sharp_water_lobe_and_the_meniscus_is_a_band() {
+        let f0 = {
+            let r = (TEAR_IOR - 1.0) / (TEAR_IOR + 1.0);
+            r * r
+        };
+        assert!((TEAR_F0 - f0).abs() < 1e-6, "{TEAR_F0} vs {f0}");
+        // Head-on mirror: a sharper lobe returns more than a broad one.
+        let sharp = eye_tear_specular(1.0, 1.0, 1.0, 1.0, 0.02, 1.0);
+        let broad = eye_tear_specular(1.0, 1.0, 1.0, 1.0, 0.5, 1.0);
+        assert!(sharp > broad && sharp.is_finite(), "{sharp} vs {broad}");
+        // Head-on the lobe is F0 / (4 π a²): D = 1 / (π a²), V = 1 / 4 and F = F0. D's f32
+        // denominator, `(n·h a² − n·h) n·h + 1`, cancels to a² there and keeps a few percent of
+        // it, so the bound is five. The default roughness is under the alpha floor, so every
+        // roughness up to its square root (0.045) draws this one lobe.
+        let floor = TEAR_F0 / (4.0 * std::f32::consts::PI * GGX_MIN_ALPHA * GGX_MIN_ALPHA);
+        assert!((sharp - floor).abs() < 5e-2 * floor, "{sharp} vs {floor}");
+        assert_eq!(eye_tear_specular(1.0, 1.0, 1.0, 1.0, 0.0, 1.0), sharp);
+        assert_eq!(eye_tear_specular(1.0, 1.0, 1.0, 1.0, 0.04, 1.0), sharp);
+        let above = eye_tear_specular(1.0, 1.0, 1.0, 1.0, 0.05, 1.0);
+        assert!(above < sharp && above.is_finite(), "{above}");
+        // A surface and a light seen edge-on: wide, and finite.
+        assert!(eye_tear_specular(1e-5, 1e-5, 1.0, 1.0, 0.02, 1.0).is_finite());
+        assert_eq!(eye_tear_specular(1.0, 1.0, 1.0, 1.0, 0.02, 0.0), 0.0);
+        assert_eq!(eye_meniscus(0.68, 0.68, 0.04, 0.0), 0.0);
+        let peak = eye_meniscus(0.68, 0.68, 0.04, 1.0);
+        let side = eye_meniscus(0.68 + 0.08, 0.68, 0.04, 1.0);
+        assert!((peak - 1.0).abs() < 1e-5 && side < 0.05, "{peak} {side}");
+        let dry = EyeShading {
+            tear_weight: 0.0,
+            meniscus_strength: 0.0,
+            ..EyeShading::default()
+        };
+        let packed = MaterialShading::eye(dry).pack();
+        assert_eq!(packed[4][1], 0.0);
+        assert_eq!(packed[4][2], 0.0);
+    }
+
+    /// The shader reads the tear constants this module publishes, and the forward shader's tear
+    /// line uses the named darkening rather than a second copy of the number.
+    #[test]
+    fn the_shader_reads_the_tear_constants() {
+        let models = include_str!("../shaders/shading_models.wgsl");
+        let forward = include_str!("../shaders/lab_forward.wgsl");
+        assert!(
+            models.contains(&format!("const MENISCUS_DARKEN: f32 = {MENISCUS_DARKEN};")),
+            "MENISCUS_DARKEN"
+        );
+        assert!(
+            models.contains(&format!("const TEAR_IOR: f32 = {TEAR_IOR};")),
+            "TEAR_IOR"
+        );
+        assert!(models.contains("(TEAR_IOR - 1.0) / (TEAR_IOR + 1.0)"));
+        assert!(forward.contains("shading_models::MENISCUS_DARKEN * meniscus"));
+        assert!(!forward.contains("0.35 * meniscus"));
+    }
+
+    /// Every tear term of the forward shader sits inside a `#ifndef FORWARD_TRIM` block. The
+    /// Adreno forward links only under a fixed size (ADR-10754), so it compiles the tear film
+    /// and the tear line out and draws the eye's cornea clearcoat alone (ADR-15773).
+    #[test]
+    fn the_forward_shader_compiles_every_tear_term_out_of_the_adreno_trim() {
+        // `Some(in_then_branch)` for a `#ifndef FORWARD_TRIM` block, `None` for any other.
+        let mut conditionals: Vec<Option<bool>> = Vec::new();
+        let mut terms = 0usize;
+        for (n, line) in include_str!("../shaders/lab_forward.wgsl").lines().enumerate() {
+            let text = line.trim_start();
+            if text.starts_with("#ifndef FORWARD_TRIM") {
+                conditionals.push(Some(true));
+            } else if text.starts_with("#if") {
+                conditionals.push(None);
+            } else if text.starts_with("#else") {
+                if let Some(outer) = conditionals.last_mut() {
+                    *outer = outer.map(|in_then| !in_then);
+                }
+            } else if text.starts_with("#endif") {
+                conditionals.pop();
+            }
+            let is_term = line.contains("shading_models::eye_tear_specular(")
+                || line.contains("shading_models::eye_tear_f0(")
+                || line.contains("shading_models::eye_meniscus(")
+                || line.contains("var tear_");
+            if is_term {
+                assert!(
+                    conditionals.iter().flatten().any(|in_then| *in_then),
+                    "line {}: a tear term the Adreno forward would still compile",
+                    n + 1
+                );
+                terms += 1;
+            }
+        }
+        assert_eq!(
+            terms, 8,
+            "three light lobes, the image-lighting lobe, two tear lines, two tear variables"
+        );
     }
 
     #[test]

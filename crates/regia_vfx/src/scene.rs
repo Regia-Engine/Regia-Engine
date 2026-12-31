@@ -14,12 +14,12 @@ use std::sync::Arc;
 use regia_core::math::Vec3;
 use regia_ecs::prelude::*;
 
-use crate::curves::{CurveId, CurveLut};
+use crate::curves::{CurveId, CurveLut, ParsedGradient};
 use crate::format::{BlendMode, RenderMode, VfxFormatError, VfxSystemDef};
 use crate::gpu::{EmitterGpu, TrailVertex, VfxGpu};
 use crate::mesh_shape::{VfxMesh, VfxMeshError};
 use crate::ribbon::{RibbonStats, RibbonWorld};
-use crate::sim::{LodInput, SpawnJob, VfxInstance};
+use crate::sim::{DrawClass, InstanceBuffers, LodInput, SpawnJob, VfxInstance};
 
 /// Static, pre-baked per-emitter data (curve ids and render descriptors).
 #[derive(Debug, Clone, Copy)]
@@ -56,15 +56,147 @@ struct EmitterBake {
     wind_coupling: f32,
 }
 
+/// What the scene needs to know about a whole definition every frame, worked out when it loads.
+#[derive(Debug, Clone, Default)]
+struct DefBake {
+    /// The emitters' draw classes, parallel to the definition's emitters.
+    classes: Vec<DrawClass>,
+    /// The emitters with a `light` module.
+    lights: Vec<LightBake>,
+    /// Has ribbon emitters.
+    ribbons: bool,
+    /// Has emitters with event links.
+    event_parents: bool,
+    /// Has event links or event children: its records follow more than the transform.
+    events: bool,
+    /// Has emitters that name a render mesh, a particle texture or a particle graph: their GPU
+    /// slots are looked up every upload.
+    named_slots: bool,
+    /// An emitter drifts in the scene wind.
+    windy: bool,
+}
+
+/// A light module with its color parsed and its brightness envelope prepared.
+#[derive(Debug, Clone)]
+struct LightBake {
+    delay: f32,
+    duration: Option<f32>,
+    color: [f32; 4],
+    intensity: f32,
+    radius: f32,
+    envelope: FireEnvelope,
+}
+
+/// [`fire_envelope`] with the emitter's color keys parsed.
+#[derive(Debug, Clone)]
+struct FireEnvelope {
+    /// A burst emitter; every other mode stays at 1.
+    burst: bool,
+    life_max: f32,
+    life_mean: f32,
+    alpha: Vec<crate::format::FloatKey>,
+    color: ParsedGradient,
+    /// Luma at birth.
+    birth: f32,
+}
+
+impl FireEnvelope {
+    fn new(emitter: &crate::format::EmitterDef) -> Self {
+        let lifetime = &emitter.spawn.lifetime;
+        let color = ParsedGradient::new(&emitter.update.color_over_life);
+        Self {
+            burst: matches!(emitter.spawn.mode, crate::format::SpawnMode::Burst(_)),
+            life_max: lifetime.max.max(lifetime.min).max(1e-3),
+            life_mean: 0.5 * (lifetime.min + lifetime.max).max(1e-3),
+            alpha: emitter.update.alpha_over_life.clone(),
+            birth: luma(color.sample(0.0)).max(1e-4),
+            color,
+        }
+    }
+
+    fn at(&self, age: f32) -> f32 {
+        if !self.burst {
+            return 1.0;
+        }
+        if age >= self.life_max {
+            return 0.0;
+        }
+        let t = (age / self.life_mean).clamp(0.0, 1.0);
+        let alpha = crate::curves::sample_scalar(&self.alpha, t, 1.0).max(0.0);
+        (alpha * luma(self.color.sample(t)) / self.birth).clamp(0.0, 1.0)
+    }
+}
+
+/// Rec. 709 luma of a linear color.
+fn luma(c: [f32; 4]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+impl DefBake {
+    fn new(def: &VfxSystemDef, emitters: &[EmitterBake]) -> Self {
+        Self {
+            classes: def
+                .emitters
+                .iter()
+                .zip(emitters)
+                .map(|(e, b)| DrawClass {
+                    alpha: e.render.blend.is_alpha_list(),
+                    mesh: b.mode == 2,
+                    soft: b.soft,
+                })
+                .collect(),
+            lights: def
+                .emitters
+                .iter()
+                .filter_map(|e| {
+                    let light = e.render.light.as_ref()?;
+                    Some(LightBake {
+                        delay: e.delay,
+                        duration: e.duration,
+                        color: crate::format::parse_color(&light.color).unwrap_or([1.0; 4]),
+                        intensity: light.intensity,
+                        radius: light.radius,
+                        envelope: FireEnvelope::new(e),
+                    })
+                })
+                .collect(),
+            ribbons: emitters.iter().any(|b| b.mode == 3),
+            event_parents: emitters.iter().any(|b| b.event_triggers != 0),
+            events: emitters.iter().any(|b| b.event_triggers != 0 || b.event_child),
+            named_slots: def.emitters.iter().any(|e| {
+                (e.render.mode == RenderMode::Mesh && e.render.mesh.is_some())
+                    || e.render.texture.is_some()
+                    || e.render.graph.is_some()
+            }),
+            windy: emitters.iter().any(|b| b.wind_coupling > 0.0),
+        }
+    }
+}
+
+/// Source of [`VfxLibrary::generation`]: unique in the process, so a library swapped in whole
+/// never repeats the generation of the one it replaced.
+static NEXT_LIBRARY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Parsed `.vfx.ron` assets with baked curve LUTs, addressed by name or index.
 #[derive(Debug, Default)]
 pub struct VfxLibrary {
     defs: Vec<VfxSystemDef>,
     by_name: HashMap<String, u32>,
     bakes: Vec<Vec<EmitterBake>>,
+    /// Per-definition summaries, parallel to `defs`.
+    def_bakes: Vec<DefBake>,
+    /// Longest lifetime of the loaded definitions ([`Self::max_lifetime`]).
+    max_lifetime: f32,
+    /// Names the current definitions: changes whenever an emitter record built from them could.
+    generation: u64,
     lut: CurveLut,
     /// Spawn meshes of the mesh shapes, by asset name (v7).
     meshes: HashMap<String, Arc<VfxMesh>>,
+    /// Particle textures, by asset name (v10 `render.texture`, `render.material.normal_map`,
+    /// `render.motion_vectors.texture`).
+    textures: HashMap<String, Arc<crate::art::VfxTexture>>,
+    /// Cooked particle material graphs, by asset name (v10 `render.graph`, ADR-16099).
+    particle_graphs: HashMap<String, Arc<regia_matgraph::CookedParticleGraph>>,
 }
 
 /// `true` for a `*.vfx.ron` file name.
@@ -135,6 +267,60 @@ impl VfxLibrary {
         self.meshes.get(name)
     }
 
+    /// Registers `texture` as the particle texture named `name` (an emitter's
+    /// `render.texture.name`, `render.material.normal_map` or `render.motion_vectors.texture`). Replaces a texture of the same
+    /// name; emitters pick the new one up on their next upload.
+    pub fn add_texture(&mut self, name: &str, texture: crate::art::VfxTexture) {
+        self.textures.insert(name.to_string(), Arc::new(texture));
+    }
+
+    /// Registers a loaded image asset ([`regia_asset::CookedImage`]) as a one-layer particle
+    /// texture. A malformed image is refused and leaves nothing registered.
+    pub fn add_cooked_image(
+        &mut self,
+        name: &str,
+        image: &regia_asset::CookedImage,
+    ) -> Result<(), crate::art::VfxArtError> {
+        let art = crate::art::ArtImage::from_rgba8(image.width, image.height, image.rgba8.clone())?;
+        self.add_texture(name, crate::art::VfxTexture::single(art));
+        Ok(())
+    }
+
+    /// The particle texture registered as `name`.
+    #[must_use]
+    pub fn texture(&self, name: &str) -> Option<&Arc<crate::art::VfxTexture>> {
+        self.textures.get(name)
+    }
+
+    /// Registers `graph` as the particle material graph named `name` (an emitter's
+    /// `render.graph`). Replaces a graph of the same name; emitters pick the new one up on their
+    /// next upload and draw nothing until its pipelines are built.
+    pub fn add_particle_graph(&mut self, name: &str, graph: regia_matgraph::CookedParticleGraph) {
+        self.particle_graphs.insert(name.to_string(), Arc::new(graph));
+    }
+
+    /// Cooks a particle-domain material graph and registers it as `name`. A surface graph or one
+    /// that does not compile is refused and leaves nothing registered.
+    ///
+    /// # Errors
+    ///
+    /// [`regia_matgraph::CookedParticleError`] when the graph does not cook.
+    pub fn add_material_graph(
+        &mut self,
+        name: &str,
+        graph: &regia_matgraph::MaterialGraph,
+    ) -> Result<(), regia_matgraph::CookedParticleError> {
+        let cooked = regia_matgraph::CookedParticleGraph::cook(graph)?;
+        self.add_particle_graph(name, cooked);
+        Ok(())
+    }
+
+    /// The particle material graph registered as `name`.
+    #[must_use]
+    pub fn particle_graph(&self, name: &str) -> Option<&Arc<regia_matgraph::CookedParticleGraph>> {
+        self.particle_graphs.get(name)
+    }
+
     /// The mesh a mesh-shape emitter samples, or why it has none: `Missing` when nothing is
     /// registered under the name, `NoSkin` for a skinned shape over a rigid mesh. `Ok(None)` for
     /// an analytic shape.
@@ -174,8 +360,10 @@ impl VfxLibrary {
         let index = self.defs.len() as u32;
         let bakes = self.bake_emitters(&def);
         self.by_name.insert(def.name.clone(), index);
+        self.def_bakes.push(DefBake::new(&def, &bakes));
         self.defs.push(def);
         self.bakes.push(bakes);
+        self.definitions_changed();
         Ok(index)
     }
 
@@ -197,7 +385,23 @@ impl VfxLibrary {
         self.lut = CurveLut::default();
         let defs = std::mem::take(&mut self.defs);
         self.bakes = defs.iter().map(|d| self.bake_emitters(d)).collect();
+        self.def_bakes = defs
+            .iter()
+            .zip(&self.bakes)
+            .map(|(d, b)| DefBake::new(d, b))
+            .collect();
         self.defs = defs;
+        self.definitions_changed();
+    }
+
+    fn definitions_changed(&mut self) {
+        self.max_lifetime = self
+            .defs
+            .iter()
+            .flat_map(|d| d.emitters.iter())
+            .map(|e| e.spawn.lifetime.max.max(e.spawn.lifetime.min))
+            .fold(0.0, f32::max);
+        self.generation = NEXT_LIBRARY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn bake_emitters(&mut self, def: &VfxSystemDef) -> Vec<EmitterBake> {
@@ -223,7 +427,7 @@ impl VfxLibrary {
                     blend: match e.render.blend {
                         _ if e.render.heat_haze > 0.0 => 0,
                         BlendMode::Additive => 0,
-                        BlendMode::Alpha => 1,
+                        BlendMode::Alpha | BlendMode::Premultiplied => 1,
                     },
                     alpha_scale: e.render.alpha_scale,
                     flip_cols: flip.map(|f| f.cols as f32).unwrap_or(4.0),
@@ -256,16 +460,17 @@ impl VfxLibrary {
 
     /// The longest particle lifetime any loaded definition can spawn, seconds.
     pub fn max_lifetime(&self) -> f32 {
-        self.defs
-            .iter()
-            .flat_map(|d| d.emitters.iter())
-            .map(|e| e.spawn.lifetime.max.max(e.spawn.lifetime.min))
-            .fold(0.0, f32::max)
+        self.max_lifetime
     }
 
     /// The baked emitter records of definition `index`.
     fn bakes_of(&self, index: u32) -> &[EmitterBake] {
         self.bakes.get(index as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// The baked summary of definition `index`.
+    fn def_bake(&self, index: u32) -> &DefBake {
+        &self.def_bakes[index as usize]
     }
 
     /// Index of `name`, if loaded.
@@ -315,11 +520,11 @@ impl VfxLibrary {
             (right, up, forward),
             instance.scale(),
         );
-        let (depth_mode, depth_offset) = u
-            .depth_collision
-            .as_ref()
-            .map(|d| (if d.kill { 2.0 } else { 1.0 }, d.offset))
-            .unwrap_or((0.0, 0.05));
+        let (depth_mode, depth_offset) = match (&u.ground_follow, &u.depth_collision) {
+            (Some(follow), _) => (3.0, follow.height * instance.scale()),
+            (None, Some(d)) => (if d.kill { 2.0 } else { 1.0 }, d.offset),
+            (None, None) => (0.0, 0.05),
+        };
         EmitterGpu {
             gravity_drag: [u.gravity.0, u.gravity.1, u.gravity.2, u.drag],
             // `curl.w`: the emitter draws in the low-resolution soft layer.
@@ -362,7 +567,9 @@ impl VfxLibrary {
                 instance.origin().x,
                 instance.origin().y,
                 instance.origin().z,
-                bake.heat_haze,
+                instance
+                    .emitter_heat_haze(emitter_index)
+                    .unwrap_or(bake.heat_haze),
             ],
             quality: [bake.emissive, bake.lit, bake.self_shadow, bake.screen_floor_px],
             wind: if bake.wind_coupling > 0.0 {
@@ -371,20 +578,37 @@ impl VfxLibrary {
             } else {
                 [0.0; 4]
             },
-            // `events.y`: the vortex's extra radial acceleration as f32 bits (non-finite is 0).
-            events: [
-                bake.event_triggers,
+            // `events.y` (the render-mesh slot) and `events.w` (the particle graph slot) are
+            // resolved at upload.
+            events: [bake.event_triggers, 0, 0, 0],
+            kill_volume: kill.volume,
+            kill_axes: kill_axes_with_spares(
+                kill.axes,
+                u.ground_follow
+                    .map_or(0.0, |follow| follow.reach * instance.scale()),
                 u.vortex
                     .as_ref()
-                    .map_or(0.0, |v| if v.radial.is_finite() { v.radial } else { 0.0 })
-                    .to_bits(),
-                0,
-                0,
-            ],
-            kill_volume: kill.volume,
-            kill_axes: kill.axes,
+                    .map_or(0.0, |v| if v.radial.is_finite() { v.radial } else { 0.0 }),
+                instance.camera_fade(),
+            ),
+            art: [0; 4],
         }
     }
+}
+
+/// The kill-volume axes with their spare `w` lanes filled: the ground-follow reach in the first
+/// row, the vortex's radial acceleration in the second, the camera fade in the third. The
+/// kill-volume test reads only `xyz` of each row (and `x` of the first for a sphere).
+fn kill_axes_with_spares(
+    mut axes: [[f32; 4]; 3],
+    reach: f32,
+    vortex_radial: f32,
+    camera_fade: f32,
+) -> [[f32; 4]; 3] {
+    axes[0][3] = reach;
+    axes[1][3] = vortex_radial;
+    axes[2][3] = camera_fade;
+    axes
 }
 
 /// The render-mesh slot of a `Mesh` emitter's `render.mesh` (`.vfx.ron` v8): the GPU slot of the
@@ -410,6 +634,92 @@ fn resolve_render_mesh(
     }
 }
 
+/// The host-art record ([`crate::gpu::layout::EmitterGpu::art`]) of an emitter's
+/// `render.texture`, `uv_rects` and `material` (`.vfx.ron` v10): all zero (the procedural sprite)
+/// without a texture, or when the texture is missing or the GPU art array or rect table is full,
+/// with the reason recorded in `issues`. A missing normal map or motion-vector texture drops only
+/// itself.
+fn resolve_art(
+    library: &VfxLibrary,
+    gpu: &mut VfxGpu,
+    render: &crate::format::RenderModule,
+    issues: &mut std::collections::BTreeMap<String, (&'static str, String)>,
+) -> [u32; 4] {
+    let Some(texture) = render.texture.as_ref() else {
+        return [0; 4];
+    };
+    let mut slot = |name: &str, issues: &mut std::collections::BTreeMap<String, (&'static str, String)>| {
+        let result = match library.texture(name) {
+            Some(source) => gpu.art_texture_slot(name, source),
+            None => Err(crate::art::VfxArtError::Missing(name.to_string())),
+        };
+        result
+            .map_err(|err| issues.insert(name.to_string(), (err.code(), err.to_string())))
+            .ok()
+    };
+    let Some(color) = slot(&texture.name, issues) else {
+        return [0; 4];
+    };
+    let normal = render
+        .material
+        .as_ref()
+        .and_then(|m| m.normal_map.as_deref())
+        .and_then(|name| slot(name, issues));
+    // A missing motion texture only drops the motion: the flipbook cross-fades.
+    let motion = render
+        .motion_vectors
+        .as_ref()
+        .and_then(|m| slot(&m.texture, issues));
+    let rects = if render.uv_rects.is_empty() {
+        None
+    } else {
+        match gpu.art_rect_run(&render.uv_rects) {
+            Ok(run) => Some(run),
+            Err(err) => {
+                issues.insert(texture.name.clone(), (err.code(), err.to_string()));
+                return [0; 4];
+            }
+        }
+    };
+    let record = crate::art::art_record(render, Some(color), normal, rects);
+    match motion {
+        Some(motion) => crate::art::with_motion_vectors(record, render, motion),
+        None => record,
+    }
+}
+
+/// The graph slot ([`crate::gpu::layout::EmitterGpu::events`] `[3]`) of an emitter's
+/// `render.graph` (`.vfx.ron` v10, ADR-16099): 0 without a graph, and
+/// [`crate::gpu::graph_draw::GRAPH_NONE`] (the emitter draws nothing) when the graph is missing
+/// or every slot holds another graph, with the reason recorded in `issues`.
+fn resolve_graph(
+    library: &VfxLibrary,
+    gpu: &mut VfxGpu,
+    render: &crate::format::RenderModule,
+    issues: &mut std::collections::BTreeMap<String, (&'static str, String)>,
+) -> u32 {
+    let Some(name) = render.graph.as_deref() else {
+        return 0;
+    };
+    let Some(graph) = library.particle_graph(name) else {
+        issues.insert(
+            name.to_string(),
+            (
+                "missing_graph",
+                format!("no particle graph is registered as '{name}'"),
+            ),
+        );
+        return crate::gpu::graph_draw::GRAPH_NONE;
+    };
+    match gpu.particle_graph_slot(name, graph) {
+        Ok(slot) => slot,
+        Err(err) => {
+            issues.insert(name.to_string(), (err.code(), err.to_string()));
+            crate::gpu::graph_draw::GRAPH_NONE
+        }
+    }
+}
+
 /// Moves `instance`'s new ribbon spawns into its tracks, steps them by `dt` (0: no step) and
 /// appends their strips to `out` facing `camera`, up to the trail-vertex cap.
 fn ribbons(
@@ -423,7 +733,7 @@ fn ribbons(
     let def = library.def(instance.def_index());
     let bakes = library.bakes_of(instance.def_index());
     let mut stats = RibbonStats::default();
-    if !bakes.iter().any(|b| b.mode == 3) {
+    if !library.def_bake(instance.def_index()).ribbons {
         return stats;
     }
     let _span = tracing::info_span!("vfx_ribbon_build").entered();
@@ -472,26 +782,7 @@ fn ribbons(
 /// sampled at the mean lifetime. `0` once the longest-lived particle is dead. Rate and
 /// per-distance emitters keep emitting, so their light stays at 1.
 pub fn fire_envelope(emitter: &crate::format::EmitterDef, age: f32) -> f32 {
-    if !matches!(emitter.spawn.mode, crate::format::SpawnMode::Burst(_)) {
-        return 1.0;
-    }
-    let life_max = emitter
-        .spawn
-        .lifetime
-        .max
-        .max(emitter.spawn.lifetime.min)
-        .max(1e-3);
-    if age >= life_max {
-        return 0.0;
-    }
-    let life_mean = 0.5 * (emitter.spawn.lifetime.min + emitter.spawn.lifetime.max).max(1e-3);
-    let t = (age / life_mean).clamp(0.0, 1.0);
-    let u = &emitter.update;
-    let alpha = crate::curves::sample_scalar(&u.alpha_over_life, t, 1.0).max(0.0);
-    let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let birth = luma(crate::curves::sample_color(&u.color_over_life, 0.0)).max(1e-4);
-    let now = luma(crate::curves::sample_color(&u.color_over_life, t));
-    (alpha * now / birth).clamp(0.0, 1.0)
+    FireEnvelope::new(emitter).at(age)
 }
 
 /// Whether `emitter` is a soft, low-frequency particle (dust, smoke, billows) that may draw in
@@ -525,6 +816,8 @@ pub struct VfxSceneSizes {
     pub death_records: usize,
     /// Most death records on one emitter.
     pub max_death_records: usize,
+    /// Total treap node capacity across every emitter's death schedule.
+    pub death_nodes_capacity: usize,
     /// Spawn jobs scheduled and not yet uploaded.
     pub pending_jobs: usize,
 }
@@ -563,11 +856,132 @@ pub struct VfxBudgetStats {
     pub instances: Vec<VfxInstanceStats>,
 }
 
-/// Whether a live instance still has event spawns for the GPU to run ([`VfxScene::upload`]).
-#[derive(Debug, Clone, Copy, Default)]
-struct LiveEventChildren {
-    /// A live instance has event spawns.
-    events: bool,
+/// What the effects of a [`VfxScene`] cost the CPU in one frame, milliseconds
+/// ([`VfxScene::cpu_times`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VfxCpuTimes {
+    /// Spawning instances since the previous update.
+    pub spawn_ms: f32,
+    /// The schedule: ages, ranking, spawn jobs, ribbons.
+    pub update_ms: f32,
+    /// Collecting the particle lights.
+    pub lights_ms: f32,
+    /// Writing emitter records and spawn jobs for the GPU.
+    pub upload_ms: f32,
+    /// Filling the frame uniforms and recording the simulation commands (of the last simulated
+    /// frame, one frame behind the rest).
+    pub record_ms: f32,
+    /// The sum of the parts above.
+    pub total_ms: f32,
+    /// A running average of `total_ms` over about [`CPU_AVERAGE_FRAMES`] frames.
+    pub average_ms: f32,
+    /// Instances spawned since the previous update.
+    pub spawned: u32,
+}
+
+/// Weight of the running average [`VfxCpuTimes::average_ms`], in frames.
+pub const CPU_AVERAGE_FRAMES: f32 = 32.0;
+
+/// Collects [`VfxCpuTimes`] over a frame: spawns, the update, lights, then the upload closes it.
+#[derive(Debug, Default)]
+struct CpuClock {
+    /// Spawn time since the last update.
+    spawn_ms: f32,
+    /// Spawns since the last update.
+    spawned: u32,
+    /// The frame being measured.
+    frame: VfxCpuTimes,
+    /// The last closed frame.
+    last: VfxCpuTimes,
+    /// At least one frame was closed.
+    warm: bool,
+}
+
+impl CpuClock {
+    fn begin_frame(&mut self, update_ms: f32) {
+        self.frame = VfxCpuTimes {
+            spawn_ms: std::mem::take(&mut self.spawn_ms),
+            spawned: std::mem::take(&mut self.spawned),
+            update_ms,
+            ..VfxCpuTimes::default()
+        };
+    }
+
+    fn end_frame(&mut self, upload_ms: f32) {
+        let mut frame = self.frame;
+        frame.upload_ms = upload_ms;
+        frame.total_ms =
+            frame.spawn_ms + frame.update_ms + frame.lights_ms + frame.upload_ms + frame.record_ms;
+        frame.average_ms = if self.warm {
+            self.last.average_ms + (frame.total_ms - self.last.average_ms) / CPU_AVERAGE_FRAMES
+        } else {
+            frame.total_ms
+        };
+        self.warm = true;
+        self.last = frame;
+    }
+}
+
+/// Milliseconds since `started`.
+pub(crate) fn millis_since(started: std::time::Instant) -> f32 {
+    started.elapsed().as_secs_f32() * 1e3
+}
+
+/// What the emitter records of an instance slot were last written from ([`VfxScene::upload`]).
+/// While it is unchanged the records on the GPU are current, so the upload skips building them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UploadKey {
+    /// The instance ([`VfxInstance::id`]); ids are never reused.
+    id: u64,
+    /// The [`VfxLibrary::generation`] the records were built from.
+    library: u64,
+    /// The [`VfxGpu::records_epoch`] they were written in.
+    records: u64,
+    origin: Vec3,
+    axes: (Vec3, Vec3, Vec3),
+    scale: f32,
+    /// [`VfxInstance::camera_fade`].
+    camera_fade: f32,
+    /// The scene wind; zero for an effect that ignores it.
+    wind: Vec3,
+    /// What the event links and child records follow besides: the velocity, LOD scale and
+    /// intensity. Zero for an effect without event spawns.
+    events: (Vec3, f32, f32),
+    /// The per-instance overrides ([`VfxInstance::override_epoch`]).
+    overrides: u32,
+}
+
+/// The last upload of one instance slot.
+#[derive(Debug, Clone, Copy)]
+struct SlotUpload {
+    /// First emitter record of the instance.
+    base: u32,
+    key: UploadKey,
+}
+
+/// Retired instance buffers kept per definition ([`VfxScene::spawn`] hands them out again).
+const MAX_SPARE_INSTANCES: usize = 64;
+
+/// Buffers of retired instances by definition index, so a steady stream of effects spawns without
+/// allocating. Sorted by definition because the buffers of one effect fit the next of its kind.
+#[derive(Default)]
+struct SpareInstances(Vec<Vec<InstanceBuffers>>);
+
+impl SpareInstances {
+    fn take(&mut self, def_index: u32) -> Option<InstanceBuffers> {
+        self.0.get_mut(def_index as usize)?.pop()
+    }
+
+    fn put(&mut self, instance: VfxInstance) {
+        let index = instance.def_index() as usize;
+        if self.0.len() <= index {
+            self.0.resize_with(index + 1, Vec::new);
+        }
+        let spares = &mut self.0[index];
+        if spares.len() < MAX_SPARE_INSTANCES {
+            spares.push(instance.into_buffers());
+        }
+    }
 }
 
 /// The live instances of a [`VfxScene`] at one moment ([`VfxScene::capture_instances`], ADR-2633).
@@ -579,6 +993,10 @@ pub struct VfxSceneCapture {
     gpu_slots: HashMap<u64, (u32, u32)>,
     last_scheduled: u32,
     library_len: usize,
+    /// The crowd caps were ranking; their release point differs from the engage point.
+    crowd_engaged: bool,
+    /// The priority overrides of the instances.
+    priorities: Vec<(u64, f32)>,
 }
 
 /// Rolling frame-age budget for starts of authored single-flash systems (ADR-11146).
@@ -653,7 +1071,24 @@ pub struct VfxScene {
     /// Render meshes (`.vfx.ron` v8 `render.mesh`) that drew nothing at the last upload, by
     /// name: the agent code (`missing_mesh` / `bad_mesh`) and the reason.
     render_mesh_issues: std::collections::BTreeMap<String, (&'static str, String)>,
+    /// Particle textures that fell back to the procedural sprite at the last upload, by name.
+    art_issues: std::collections::BTreeMap<String, (&'static str, String)>,
+    /// Particle material graphs whose emitters drew nothing at the last upload, by name.
+    graph_issues: std::collections::BTreeMap<String, (&'static str, String)>,
     flash_starts: FlashStartLimiter,
+    /// Per instance slot: what its emitter records were last written from. `None` writes them
+    /// again at the next upload.
+    uploads: Vec<Option<SlotUpload>>,
+    /// Buffers of retired instances.
+    spares: SpareInstances,
+    /// Scratch of the schedules: slots to retire at the end of the update.
+    retiring: Vec<usize>,
+    /// Scratch of [`Self::spawn`]: the medium variant's name.
+    variant_name: String,
+    /// Scratch of [`Self::upload`]: live ids, sorted.
+    live_ids: Vec<u64>,
+    /// What the effects cost the CPU ([`Self::cpu_times`]).
+    cpu: CpuClock,
 }
 
 impl VfxScene {
@@ -684,6 +1119,8 @@ impl VfxScene {
             gpu_slots: self.gpu_slots.clone(),
             last_scheduled: self.last_scheduled,
             library_len: self.library.defs.len(),
+            crowd_engaged: self.significance.crowd_engaged(),
+            priorities: self.significance.instance_priorities().to_vec(),
         }
     }
 
@@ -699,7 +1136,12 @@ impl VfxScene {
         // its instance then), and it must find that instance gone, not meet a new one (ADR-2728).
         self.next_id = self.next_id.max(capture.next_id);
         self.gpu_slots = capture.gpu_slots;
+        self.uploads.clear();
         self.last_scheduled = capture.last_scheduled;
+        self.significance.restore_crowd(capture.crowd_engaged);
+        for (id, priority) in capture.priorities {
+            self.significance.set_instance_priority(id, Some(priority));
+        }
         true
     }
 
@@ -756,7 +1198,15 @@ impl VfxScene {
             ribbon_stats: RibbonStats::default(),
             significance: crate::significance::VfxSignificance::default(),
             render_mesh_issues: std::collections::BTreeMap::new(),
+            art_issues: std::collections::BTreeMap::new(),
+            graph_issues: std::collections::BTreeMap::new(),
             flash_starts: FlashStartLimiter::default(),
+            uploads: Vec::new(),
+            spares: SpareInstances::default(),
+            retiring: Vec::new(),
+            variant_name: String::new(),
+            live_ids: Vec::new(),
+            cpu: CpuClock::default(),
         }
     }
 
@@ -776,6 +1226,24 @@ impl VfxScene {
     /// the name; `bad_mesh`: the GPU refused it) and the reason. Empty when every mesh drew.
     pub fn render_mesh_issues(&self) -> &std::collections::BTreeMap<String, (&'static str, String)> {
         &self.render_mesh_issues
+    }
+
+    /// Particle textures (`.vfx.ron` v10 `render.texture`, a material's `normal_map`, the
+    /// `motion_vectors` texture) whose
+    /// emitters drew the procedural sprite at the last [`Self::upload`], by name: the agent error
+    /// code (`missing_texture`: nothing registered under the name; `art_full`: the GPU art array
+    /// or rect table is full) and the reason. Empty when every texture resolved.
+    pub fn art_issues(&self) -> &std::collections::BTreeMap<String, (&'static str, String)> {
+        &self.art_issues
+    }
+
+    /// Particle material graphs (`.vfx.ron` v10 `render.graph`) whose emitters drew nothing at
+    /// the last [`Self::upload`], by name: the agent error code (`missing_graph`: nothing
+    /// registered under the name; `graph_full`: every GPU graph slot holds another graph) and
+    /// the reason. Empty when every graph resolved. A resolved graph also draws nothing until
+    /// its pipelines are built.
+    pub fn graph_issues(&self) -> &std::collections::BTreeMap<String, (&'static str, String)> {
+        &self.graph_issues
     }
 
     /// The medium effects spawn in (Earth until the host or the plugin sets the level's).
@@ -834,12 +1302,23 @@ impl VfxScene {
     /// per-system cap ([`crate::significance::SignificanceCaps::per_system`]) or the
     /// scene-wide frame gate ([`Self::set_flash_window_frames`]) refuses it.
     pub fn spawn(&mut self, name: &str, origin: Vec3, forward: Vec3, seed: u64) -> Option<u64> {
+        let started = std::time::Instant::now();
+        let id = self.spawn_instance(name, origin, forward, seed);
+        self.cpu.spawn_ms += millis_since(started);
+        self.cpu.spawned += u32::from(id.is_some());
+        id
+    }
+
+    fn spawn_instance(&mut self, name: &str, origin: Vec3, forward: Vec3, seed: u64) -> Option<u64> {
         let _span = tracing::info_span!("vfx_spawn", effect = name).entered();
-        let def_index = match self.medium.variant_name(name) {
-            Some(variant) => self
-                .library
-                .index(&variant)
-                .or_else(|| self.library.index(name))?,
+        let variant = self.medium.variant_suffix().and_then(|suffix| {
+            self.variant_name.clear();
+            self.variant_name.push_str(name);
+            self.variant_name.push_str(suffix);
+            self.library.index(&self.variant_name)
+        });
+        let def_index = match variant {
+            Some(index) => index,
             None => self.library.index(name)?,
         };
         if !self.flash_starts.can_start() {
@@ -855,6 +1334,9 @@ impl VfxScene {
         let id = self.next_id;
         self.next_id += 1;
         let mut instance = VfxInstance::with_id(id, def_index, seed, origin, forward);
+        if let Some(buffers) = self.spares.take(def_index) {
+            instance.adopt_buffers(buffers);
+        }
         self.library.bind_meshes(&mut instance);
         if let Some(slot) = self.free.pop() {
             self.instances[slot] = Some(instance);
@@ -964,7 +1446,8 @@ impl VfxScene {
     }
 
     /// Immediately removes instance `id` from the scene (dropping pending jobs and freeing its
-    /// slot). Returns `false` when not live.
+    /// slot). Particles already on the GPU play out with its emitter records, which are freed after
+    /// them. Returns `false` when not live.
     pub fn remove(&mut self, id: u64) -> bool {
         let Some(slot) = self
             .instances
@@ -973,14 +1456,44 @@ impl VfxScene {
         else {
             return false;
         };
-        if let Some(mut instance) = self.instances[slot].take() {
-            instance.stop();
-        }
-        self.free.push(slot);
+        let hold = self.instances[slot].as_ref().map_or(0.0, |instance| {
+            if releasable(instance, self.library.def(instance.def_index())) {
+                0.0
+            } else {
+                (self.library.max_lifetime() + 0.25).max(instance.records_hold())
+            }
+        });
+        self.retire_slot(slot);
         if let Some((base, count)) = self.gpu_slots.remove(&id) {
-            self.retired_runs.push((base, count, 0.0));
+            self.retired_runs.push((base, count, hold));
         }
         true
+    }
+
+    /// Empties instance slot `slot` for reuse and keeps the instance's buffers.
+    fn retire_slot(&mut self, slot: usize) {
+        if let Some(instance) = self.instances[slot].take() {
+            self.significance.set_instance_priority(instance.id(), None);
+            self.spares.put(instance);
+        }
+        self.free.push(slot);
+    }
+
+    /// Enqueues externally computed spawn jobs onto `emitter_index` of live instance `id`,
+    /// bounded by the instance's system budget. Returns the number of accepted jobs.
+    pub fn push_direct_jobs(&mut self, id: u64, emitter_index: usize, jobs: &[SpawnJob]) -> u32 {
+        let Some(slot) = self
+            .instances
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|i| i.id() == id))
+        else {
+            return 0;
+        };
+        let Some(instance) = self.instances[slot].as_mut() else {
+            return 0;
+        };
+        let def = self.library.def(instance.def_index());
+        instance.push_direct_jobs(emitter_index, def, jobs)
     }
 
     /// Advances a single externally driven instance `id` by fixed step `dt`. Returns `None` when
@@ -1014,12 +1527,19 @@ impl VfxScene {
             .flatten()
             .map(VfxInstance::death_records)
             .fold((0, 0), |(total, most), (t, m)| (total + t, most.max(m)));
+        let death_nodes_capacity = self
+            .instances
+            .iter()
+            .flatten()
+            .map(VfxInstance::death_nodes_capacity)
+            .sum();
         VfxSceneSizes {
             instance_slots: self.instances.len(),
             free_slots: self.free.len(),
             gpu_slots: self.gpu_slots.len(),
             death_records,
             max_death_records,
+            death_nodes_capacity,
             pending_jobs: self
                 .instances
                 .iter()
@@ -1027,6 +1547,24 @@ impl VfxScene {
                 .map(|i| i.pending_jobs() as usize)
                 .sum(),
         }
+    }
+
+    /// What the scene's effects cost the CPU in the last frame, and on average
+    /// ([`VfxCpuTimes`]). Wall-clock readings for tools; nothing in the scene depends on them.
+    #[must_use]
+    pub fn cpu_times(&self) -> VfxCpuTimes {
+        self.cpu.last
+    }
+
+    /// Adds `ms` of light gathering to the current frame ([`VfxCpuTimes::lights_ms`]).
+    pub fn note_lights_ms(&mut self, ms: f32) {
+        self.cpu.frame.lights_ms += ms;
+    }
+
+    /// Live effect instances, with those whose particles are still finishing.
+    #[must_use]
+    pub fn live_effects(&self) -> usize {
+        self.instances.len().saturating_sub(self.free.len())
     }
 
     /// The CPU budget counts this frame: live, alpha and mesh particles, the last update's
@@ -1078,38 +1616,44 @@ impl VfxScene {
     /// With significance caps set ([`Self::significance_mut`]) the instances are ranked first and
     /// spawn in rank order under the caps (ADR-3275); without, the schedule is the one below.
     pub fn update_budgets(&mut self, dt: f32, lod: &LodInput, capacity: u32, smoke_budget: u32) {
+        let started = std::time::Instant::now();
         self.flash_starts.advance_frame();
-        if self.significance.caps().is_active() {
+        let instances = &self.instances;
+        self.significance
+            .settle_crowd(instances.len().saturating_sub(self.free.len()), || {
+                instances.iter().flatten().filter(|i| i.is_active()).count()
+            });
+        if self.significance.active_caps().is_active() {
             self.update_ranked(dt, lod, capacity, smoke_budget);
-            return;
+        } else {
+            self.update_unranked(dt, lod, capacity, smoke_budget);
         }
+        self.cpu.begin_frame(millis_since(started));
+    }
+
+    /// [`Self::update_budgets`] without caps: every instance spawns in slot order.
+    fn update_unranked(&mut self, dt: f32, lod: &LodInput, capacity: u32, smoke_budget: u32) {
         let _span = tracing::info_span!("vfx_schedule").entered();
         let mut scheduled = 0u32;
         // Age every instance and retire this frame's deaths first, so the budgets below count
         // what is alive now (measured before the deaths, they lagged a frame of deaths).
         let mut advanced = false;
         self.age_retired_runs(dt);
+        let (mut live, mut smoke_live) = (0u32, 0u32);
         for instance in self.instances.iter_mut().flatten() {
-            if instance.is_externally_driven() {
-                continue;
+            let index = instance.def_index();
+            if !instance.is_externally_driven() {
+                advanced |= instance.advance(self.library.def(index), dt);
             }
-            let def = self.library.def(instance.def_index());
-            advanced |= instance.advance(def, dt);
+            let (all, smoke) = instance.live_and_alpha(&self.library.def_bake(index).classes);
+            live += all;
+            smoke_live += smoke;
         }
-        let live = self.estimated_live();
         regia_core::telemetry::set_gauge(regia_core::telemetry::Gauge::ParticlesLive, u64::from(live));
         let mut headroom = capacity.saturating_sub(live);
-        let smoke_live: u32 = self
-            .instances
-            .iter()
-            .flatten()
-            .map(|instance| {
-                let def = self.library.def(instance.def_index());
-                instance.live_alpha(def)
-            })
-            .sum();
         let mut smoke_headroom = smoke_budget.saturating_sub(smoke_live);
-        let mut retired: Vec<usize> = Vec::new();
+        let mut retired = std::mem::take(&mut self.retiring);
+        let wind = self.wind();
         for (slot, instance) in self.instances.iter_mut().enumerate() {
             let Some(instance) = instance.as_mut() else {
                 continue;
@@ -1117,6 +1661,7 @@ impl VfxScene {
             if instance.is_externally_driven() {
                 continue;
             }
+            instance.set_step_wind(wind);
             let def = self.library.def(instance.def_index());
             let (spawned, smoke) = if advanced {
                 instance.spawn_counted(def, dt, lod, headroom, smoke_headroom)
@@ -1132,10 +1677,10 @@ impl VfxScene {
             }
         }
         self.build_ribbons(advanced, dt, lod);
-        for slot in retired {
-            self.instances[slot] = None;
-            self.free.push(slot);
+        for slot in retired.drain(..) {
+            self.retire_slot(slot);
         }
+        self.retiring = retired;
         self.last_scheduled = scheduled;
     }
 
@@ -1179,36 +1724,33 @@ impl VfxScene {
     fn update_ranked(&mut self, dt: f32, lod: &LodInput, capacity: u32, smoke_budget: u32) {
         use crate::significance::SpawnPlan;
         let _span = tracing::info_span!("vfx_schedule", ranked = true).entered();
-        let caps = self.significance.caps();
+        let caps = self.significance.active_caps();
         let capacity = capacity.min(caps.max_live.unwrap_or(u32::MAX));
         let mut frame_left = caps.max_spawns_per_frame.unwrap_or(u32::MAX);
         let warmup_max = caps.warmup_max_particles;
         let mut advanced = false;
         self.age_retired_runs(dt);
+        let (mut live, mut smoke_live) = (0u32, 0u32);
         for instance in self.instances.iter_mut().flatten() {
-            if instance.is_externally_driven() {
-                continue;
+            let index = instance.def_index();
+            if !instance.is_externally_driven() {
+                advanced |= instance.advance(self.library.def(index), dt);
             }
-            let def = self.library.def(instance.def_index());
-            advanced |= instance.advance(def, dt);
+            let (all, smoke) = instance.live_and_alpha(&self.library.def_bake(index).classes);
+            live += all;
+            smoke_live += smoke;
         }
-        let live = self.estimated_live();
         regia_core::telemetry::set_gauge(regia_core::telemetry::Gauge::ParticlesLive, u64::from(live));
         let mut headroom = capacity.saturating_sub(live);
-        let smoke_live: u32 = self
-            .instances
-            .iter()
-            .flatten()
-            .map(|instance| instance.live_alpha(self.library.def(instance.def_index())))
-            .sum();
         let mut smoke_headroom = smoke_budget.saturating_sub(smoke_live);
         if advanced {
             self.significance
                 .rank(&self.instances, &self.library, lod.camera_pos, dt);
         }
         let mut scheduled = 0u32;
-        let mut retired: Vec<usize> = Vec::new();
+        let mut retired = std::mem::take(&mut self.retiring);
         let ranked = self.significance.order().len();
+        let wind = self.wind();
         for k in 0..ranked + self.instances.len() {
             let slot = match k.checked_sub(ranked) {
                 None => self.significance.order()[k] as usize,
@@ -1221,6 +1763,7 @@ impl VfxScene {
             if instance.is_externally_driven() {
                 continue;
             }
+            instance.set_step_wind(wind);
             let def = self.library.def(instance.def_index());
             let (spawned, smoke) = if advanced {
                 let allowed = headroom.min(frame_left);
@@ -1262,11 +1805,18 @@ impl VfxScene {
             }
         }
         self.build_ribbons(advanced, dt, lod);
-        for slot in retired {
-            self.instances[slot] = None;
-            self.free.push(slot);
+        for slot in retired.drain(..) {
+            self.retire_slot(slot);
         }
+        self.retiring = retired;
         self.last_scheduled = scheduled;
+    }
+
+    /// Calls `f` with every instance and its system, for the CPU path to take the pending jobs.
+    pub(crate) fn for_each_with_def(&mut self, mut f: impl FnMut(&VfxSystemDef, &mut VfxInstance)) {
+        for instance in self.instances.iter_mut().flatten() {
+            f(self.library.def(instance.def_index()), instance);
+        }
     }
 
     /// Writes per-frame emitter records and routes pending spawn jobs into the GPU context.
@@ -1274,55 +1824,56 @@ impl VfxScene {
     /// One call per frame after [`VfxScene::update`] and before [`VfxGpu::simulate`].
     pub fn upload(&mut self, gpu: &mut VfxGpu) {
         let _span = tracing::info_span!("vfx_upload").entered();
+        let started = std::time::Instant::now();
+        // The record time is the last simulated frame's: its encoder ran after that upload.
+        self.cpu.frame.record_ms = gpu.take_record_ms();
+        self.upload_records(gpu);
+        self.cpu.end_frame(millis_since(started));
+    }
+
+    fn upload_records(&mut self, gpu: &mut VfxGpu) {
         gpu.note_upload();
         gpu.write_curves(self.library.lut());
         // Live alpha and mesh particles bound the GPU sorts; live soft particles gate the soft
-        // layer.
-        let (alpha, mesh, soft) =
-            self.instances
-                .iter()
-                .flatten()
-                .fold((0u32, 0u32, 0u32), |(a, m, s), instance| {
-                    let def = self.library.def(instance.def_index());
-                    let bakes = self.library.bakes_of(instance.def_index());
-                    let live_where = |pick: fn(&EmitterBake) -> bool| -> u32 {
-                        (0..def.emitters.len())
-                            .filter(|&i| bakes.get(i).is_some_and(pick))
-                            .map(|i| instance.emitter_live(i))
-                            .sum()
-                    };
-                    (
-                        a.saturating_add(instance.live_alpha(def)),
-                        m.saturating_add(live_where(|b| b.mode == 2)),
-                        s.saturating_add(live_where(|b| b.soft)),
-                    )
-                });
-        // Event children live on the GPU. The draw bound is the CPU reservation (one firing
+        // layer. Event children live on the GPU. The draw bound is the CPU reservation (one firing
         // per scheduled parent, held until the child tail), capped at the ring. An instance
         // whose only emitter is an idle event child reserves nothing, so the sort stays on
         // the CPU alpha count and the soft layer stays off.
-        let (est_alpha, est_mesh, est_soft) =
-            self.instances
-                .iter()
-                .flatten()
-                .fold((0u32, 0u32, 0u32), |(a, m, s), instance| {
-                    let (ea, em, es) = instance.event_child_estimate();
-                    (a.saturating_add(ea), m.saturating_add(em), s.saturating_add(es))
-                });
-        let children = self.live_event_children();
+        let mut own = (0u32, 0u32, 0u32);
+        let mut children = (0u32, 0u32, 0u32);
+        let mut live_instances = 0usize;
+        // Whether a live instance has event spawns the GPU must keep running this frame.
+        let mut event_parents = false;
+        let add = |sum: &mut (u32, u32, u32), (a, m, s): (u32, u32, u32)| {
+            *sum = (
+                sum.0.saturating_add(a),
+                sum.1.saturating_add(m),
+                sum.2.saturating_add(s),
+            );
+        };
+        for instance in self.instances.iter().flatten() {
+            let bake = self.library.def_bake(instance.def_index());
+            let tally = instance.tally(&bake.classes);
+            add(&mut own, (tally.alpha, tally.mesh, tally.soft));
+            add(&mut children, tally.children);
+            event_parents |= bake.event_parents;
+            live_instances += 1;
+        }
         let ring = gpu.child_capacity();
-        gpu.set_events_active(children.events);
-        gpu.set_alpha_bound(alpha.saturating_add(est_alpha.min(ring)));
-        gpu.set_mesh_bound(mesh.saturating_add(est_mesh.min(ring)));
-        gpu.set_soft_live(soft > 0 || est_soft > 0);
+        gpu.set_events_active(event_parents);
+        gpu.set_alpha_bound(own.0.saturating_add(children.0.min(ring)));
+        gpu.set_mesh_bound(own.1.saturating_add(children.1.min(ring)));
+        gpu.set_soft_live(own.2 > 0 || children.2 > 0);
         gpu.set_max_lifetime(self.library.max_lifetime());
-        gpu.set_scene_live(self.live_instances() > 0);
+        gpu.set_scene_live(live_instances > 0);
         let wind = self.wind();
         let mut instances = std::mem::take(&mut self.instances);
-        let mut jobs: Vec<SpawnJob> = Vec::new();
-        let mut issues = std::mem::take(&mut self.render_mesh_issues);
-        let reported: std::collections::BTreeSet<String> = issues.keys().cloned().collect();
-        issues.clear();
+        let mut uploads = std::mem::take(&mut self.uploads);
+        uploads.resize(instances.len(), None);
+        let reported = std::mem::take(&mut self.render_mesh_issues);
+        let art_reported = std::mem::take(&mut self.art_issues);
+        let graph_reported = std::mem::take(&mut self.graph_issues);
+        let mut issues = RecordIssues::default();
         self.retired_runs.retain(|&(base, count, left)| {
             if left <= 0.0 {
                 gpu.free_emitters(base, count);
@@ -1332,8 +1883,11 @@ impl VfxScene {
             }
         });
         let ttl = self.library.max_lifetime() + 0.25;
-        for (slot, instance) in instances.iter_mut().enumerate() {
+        // Live instances that hold an emitter run after this upload.
+        let mut held = 0usize;
+        for (slot, (instance, upload)) in instances.iter_mut().zip(&mut uploads).enumerate() {
             let Some(instance) = instance.as_mut() else {
+                *upload = None;
                 continue;
             };
             let def_index = instance.def_index();
@@ -1341,6 +1895,7 @@ impl VfxScene {
             // A paused or culled instance with nothing left on the GPU gives its emitter run back,
             // so a crowd of culled effects cannot exhaust the records the kept ones need.
             if self.significance.idle(slot, instance.id()) && releasable(instance, def) {
+                *upload = None;
                 release_run(
                     &mut self.gpu_slots,
                     instance.id(),
@@ -1349,79 +1904,93 @@ impl VfxScene {
                 );
                 continue;
             }
-            let n = def.emitters.len() as u32;
-            // A reload changed the emitter count: the live particles still read the old run, so
-            // keep it allocated until they are gone instead of freeing it for reuse now.
-            retire_resized_run(&mut self.gpu_slots, &mut self.retired_runs, instance.id(), n, ttl);
-            let Some(base) = slot_run(
-                &mut self.gpu_slots,
-                instance.id(),
-                n,
-                &mut *gpu,
-                VfxGpu::allocate_emitters,
-                VfxGpu::free_emitters,
-            ) else {
-                // Emitter records exhausted: this instance cannot render. Drop its jobs with their
-                // live count and death records so they stop counting against the particle budget.
-                instance.discard_pending_jobs();
-                continue;
+            let bake = self.library.def_bake(def_index);
+            let key = UploadKey {
+                id: instance.id(),
+                library: self.library.generation,
+                records: gpu.records_epoch(),
+                origin: instance.origin(),
+                axes: instance.axes(),
+                scale: instance.scale(),
+                camera_fade: instance.camera_fade(),
+                wind: if bake.windy { wind } else { Vec3::ZERO },
+                events: if bake.events {
+                    (instance.velocity(), instance.lod_scale(), instance.intensity())
+                } else {
+                    (Vec3::ZERO, 0.0, 0.0)
+                },
+                overrides: instance.override_epoch(),
             };
-            for emitter_index in 0..def.emitters.len() {
-                let mut record = self
-                    .library
-                    .emitter_record(def_index, emitter_index, instance, wind);
-                if let Some(name) = def.emitters[emitter_index].render.mesh.as_deref()
-                    && def.emitters[emitter_index].render.mode == RenderMode::Mesh
-                {
-                    record.events[1] = resolve_render_mesh(&self.library, gpu, name, &mut issues);
+            let base = match *upload {
+                Some(last) if last.key == key => last.base,
+                _ => {
+                    *upload = None;
+                    let n = def.emitters.len() as u32;
+                    // A reload changed the emitter count: the live particles still read the old
+                    // run, so keep it allocated until they are gone instead of freeing it for
+                    // reuse now.
+                    retire_resized_run(&mut self.gpu_slots, &mut self.retired_runs, instance.id(), n, ttl);
+                    let Some(base) = slot_run(
+                        &mut self.gpu_slots,
+                        instance.id(),
+                        n,
+                        &mut *gpu,
+                        VfxGpu::allocate_emitters,
+                        VfxGpu::free_emitters,
+                    ) else {
+                        // Emitter records exhausted: this instance cannot render. Drop its jobs
+                        // with their live count and death records so they stop counting against
+                        // the particle budget.
+                        instance.discard_pending_jobs();
+                        continue;
+                    };
+                    write_records(&self.library, &mut *gpu, instance, base, wind, &mut issues);
+                    // A render mesh, particle texture or particle graph can be registered,
+                    // replaced or refused on any frame, so its users are written every upload.
+                    if !bake.named_slots {
+                        *upload = Some(SlotUpload { base, key });
+                    }
+                    base
                 }
-                gpu.write_emitter(base + emitter_index as u32, record);
-                let bake = &self.library.bakes_of(def_index)[emitter_index];
-                if bake.event_triggers != 0 || bake.event_child {
-                    let emitter = &def.emitters[emitter_index];
-                    let lod = instance.lod_scale();
-                    gpu.write_emitter_events(
-                        base + emitter_index as u32,
-                        crate::events::links_for(def, emitter, base, lod, instance.intensity()),
-                        crate::events::child_init_for(emitter, instance, lod),
-                    );
-                }
-                jobs.clear();
-                instance.drain_emitter_jobs(emitter_index, &mut jobs);
-                gpu.push_spawn_jobs(base + emitter_index as u32, &jobs);
-            }
+            };
+            held += 1;
+            instance.hand_over_jobs(|index, jobs| gpu.push_spawn_jobs(base + index as u32, jobs));
         }
-        // Free GPU emitter records of retired instances.
-        let live: std::collections::HashSet<u64> = instances.iter().flatten().map(|i| i.id()).collect();
-        let stale: Vec<u64> = self
-            .gpu_slots
-            .keys()
-            .copied()
-            .filter(|id| !live.contains(id))
-            .collect();
-        for id in stale {
-            if let Some((base, count)) = self.gpu_slots.remove(&id) {
-                gpu.free_emitters(base, count);
-            }
+        // Free the emitter records of retired instances: the only runs no live instance holds.
+        if self.gpu_slots.len() != held {
+            let mut live = std::mem::take(&mut self.live_ids);
+            live.clear();
+            live.extend(instances.iter().flatten().map(VfxInstance::id));
+            live.sort_unstable();
+            self.gpu_slots.retain(|id, &mut (base, count)| {
+                let keep = live.binary_search(id).is_ok();
+                if !keep {
+                    gpu.free_emitters(base, count);
+                }
+                keep
+            });
+            self.live_ids = live;
         }
         self.instances = instances;
-        for (name, (code, reason)) in &issues {
-            if !reported.contains(name) {
+        self.uploads = uploads;
+        for (name, (code, reason)) in &issues.meshes {
+            if !reported.contains_key(name) {
                 tracing::warn!(target: "regia_vfx", "render mesh '{name}' draws nothing ({code}): {reason}");
             }
         }
-        self.render_mesh_issues = issues;
-    }
-
-    /// Whether a live instance has event spawns the GPU must keep running this frame.
-    fn live_event_children(&self) -> LiveEventChildren {
-        let mut out = LiveEventChildren::default();
-        for instance in self.instances.iter().flatten() {
-            for bake in self.library.bakes_of(instance.def_index()) {
-                out.events |= bake.event_triggers != 0;
+        self.render_mesh_issues = issues.meshes;
+        for (name, (code, reason)) in &issues.art {
+            if !art_reported.contains_key(name) {
+                tracing::warn!(target: "regia_vfx", "particle texture '{name}' falls back to the procedural sprite ({code}): {reason}");
             }
         }
-        out
+        self.art_issues = issues.art;
+        for (name, (code, reason)) in &issues.graphs {
+            if !graph_reported.contains_key(name) {
+                tracing::warn!(target: "regia_vfx", "particle graph '{name}' draws nothing ({code}): {reason}");
+            }
+        }
+        self.graph_issues = issues.graphs;
     }
 
     /// Collects this frame's particle lights (emitters with a light module, positioned at the
@@ -1432,40 +2001,86 @@ impl VfxScene {
     /// its particles: the intensity is scaled by [`fire_envelope`] at the burst's age, so a
     /// fireball's ground light dims as the body cools and fades, and goes out when it dies.
     pub fn gather_lights(&self, frame: &mut crate::lights::VfxFrameLights, budget: u32) {
-        let mut candidates = Vec::new();
+        frame.lights.clear();
         for instance in self.instances.iter().flatten() {
-            let def = self.library.def(instance.def_index());
             let age = instance.age();
-            for emitter in &def.emitters {
-                let Some(light) = &emitter.render.light else {
-                    continue;
-                };
-                if age < emitter.delay {
+            for light in &self.library.def_bake(instance.def_index()).lights {
+                if age < light.delay {
                     continue;
                 }
-                if let Some(duration) = emitter.duration
-                    && age > emitter.delay + duration
+                if let Some(duration) = light.duration
+                    && age > light.delay + duration
                 {
                     continue;
                 }
-                let envelope = fire_envelope(emitter, age - emitter.delay);
+                let envelope = light.envelope.at(age - light.delay);
                 if envelope <= 0.0 {
                     continue;
                 }
-                let color = crate::format::parse_color(&light.color).unwrap_or([1.0, 1.0, 1.0, 1.0]);
                 // A throttled instance (`set_intensity`, e.g. a plume) dims its light with it.
                 let k = light.intensity * envelope * instance.intensity().min(1.0);
                 if k <= 0.0 {
                     continue;
                 }
-                candidates.push(crate::lights::ParticleLight {
-                    position: instance.origin(),
-                    color: [color[0] * k, color[1] * k, color[2] * k],
-                    radius: light.radius,
-                });
+                frame.offer(
+                    crate::lights::ParticleLight {
+                        position: instance.origin(),
+                        color: [light.color[0] * k, light.color[1] * k, light.color[2] * k],
+                        radius: light.radius,
+                    },
+                    budget,
+                );
             }
         }
-        frame.gather(candidates, budget);
+    }
+}
+
+/// What the emitter records written at one upload could not resolve, by name: the agent code
+/// and the reason.
+#[derive(Default)]
+struct RecordIssues {
+    /// Render meshes that draw nothing.
+    meshes: std::collections::BTreeMap<String, (&'static str, String)>,
+    /// Particle textures that fall back to the procedural sprite.
+    art: std::collections::BTreeMap<String, (&'static str, String)>,
+    /// Particle graphs whose emitters draw nothing.
+    graphs: std::collections::BTreeMap<String, (&'static str, String)>,
+}
+
+/// Writes every emitter record of `instance` into the run at `base`, with its event links and
+/// child records. A render mesh, texture or graph that does not resolve is recorded in `issues`.
+fn write_records(
+    library: &VfxLibrary,
+    gpu: &mut VfxGpu,
+    instance: &VfxInstance,
+    base: u32,
+    wind: Vec3,
+    issues: &mut RecordIssues,
+) {
+    let def_index = instance.def_index();
+    let def = library.def(def_index);
+    for (index, (emitter, bake)) in def.emitters.iter().zip(library.bakes_of(def_index)).enumerate() {
+        let slot = base + index as u32;
+        let mut record = library.emitter_record(def_index, index, instance, wind);
+        if let Some(name) = emitter.render.mesh.as_deref()
+            && emitter.render.mode == RenderMode::Mesh
+        {
+            record.events[1] = resolve_render_mesh(library, gpu, name, &mut issues.meshes);
+        }
+        record.art = resolve_art(library, gpu, &emitter.render, &mut issues.art);
+        if instance.distortion_mode(index) == crate::sim::DistortionMode::ShockRing {
+            record.art[0] |= crate::art::flags::SHOCK_FRONT;
+        }
+        record.events[3] = resolve_graph(library, gpu, &emitter.render, &mut issues.graphs);
+        gpu.write_emitter(slot, record);
+        if bake.event_triggers != 0 || bake.event_child {
+            let lod = instance.lod_scale();
+            gpu.write_emitter_events(
+                slot,
+                crate::events::links_for(def, emitter, base, lod, instance.intensity()),
+                crate::events::child_init_for(emitter, instance, lod),
+            );
+        }
     }
 }
 
@@ -1807,6 +2422,11 @@ mod tests {
                     heat_haze: 0.0,
                     ribbon: Default::default(),
                     mesh: None,
+                    texture: None,
+                    uv_rects: Vec::new(),
+                    material: None,
+                    graph: None,
+                    motion_vectors: None,
                 },
             }],
         }
@@ -2353,11 +2973,117 @@ mod tests {
         assert_eq!(scene.last_scheduled(), 4, "smoke budget is scene-wide");
     }
 
+    /// The upload writes an instance's records only when something they were built from changed,
+    /// and then they equal freshly built ones.
+    #[test]
+    fn records_are_rewritten_exactly_when_their_inputs_change() {
+        let device = regia_render::RenderDevice::shared_headless().expect("headless device (lavapipe?)");
+        let mut gpu = VfxGpu::new(&device, crate::gpu::VfxProfile::desktop_high()).expect("vfx gpu");
+        let mut lib = VfxLibrary::new();
+        let mut def = rate_def("puff", 120.0, 1000);
+        // The record holds the attractor's world position and the wind's pull.
+        def.emitters[0].update.attractor = Some(crate::format::AttractorDef {
+            position: (1.0, 0.0, 2.0),
+            strength: 3.0,
+        });
+        def.emitters[0].update.wind_response = 1.0;
+        lib.add(def.clone()).expect("valid fixture");
+        let mut scene = VfxScene::new(lib);
+        let id = scene.spawn("puff", Vec3::ZERO, Vec3::Z, 1).expect("spawned");
+        let lod = LodInput {
+            camera_pos: Vec3::ZERO,
+        };
+        let mut marked = crate::gpu::layout::EmitterGpu::default_emitter();
+        marked.quality[0] = 123.0;
+        // One frame over a marked record: what the slot holds after it, and what it should hold.
+        let frame = |scene: &mut VfxScene, gpu: &mut VfxGpu| {
+            if let Some((base, _)) = scene.gpu_emitter_run(id) {
+                gpu.write_emitter(base, marked);
+            }
+            scene.update(1.0 / 60.0, &lod, 100_000);
+            scene.upload(gpu);
+            let (base, _) = scene.gpu_emitter_run(id).expect("records");
+            let instance = scene.instance(id).expect("live");
+            let mut fresh = scene.library.emitter_record(0, 0, instance, scene.wind());
+            let held = gpu.emitter_record(base);
+            fresh.events[2] = held.events[2];
+            (held, fresh)
+        };
+        let rewritten = |scene: &mut VfxScene, gpu: &mut VfxGpu, what: &str| {
+            let (held, fresh) = frame(scene, gpu);
+            assert_eq!(bytemuck::bytes_of(&held), bytemuck::bytes_of(&fresh), "{what}");
+            let (held, _) = frame(scene, gpu);
+            assert_eq!(
+                held.quality[0], 123.0,
+                "written again with nothing changed after {what}"
+            );
+        };
+        rewritten(&mut scene, &mut gpu, "spawn");
+        let instance = scene.instance_mut(id).expect("live");
+        instance.set_transform(Vec3::new(4.0, 0.0, 1.0), Vec3::Z, 0.0);
+        rewritten(&mut scene, &mut gpu, "a move");
+        let instance = scene.instance_mut(id).expect("live");
+        instance.set_transform(Vec3::new(4.0, 0.0, 1.0), Vec3::X, 0.0);
+        rewritten(&mut scene, &mut gpu, "a turn");
+        scene.instance_mut(id).expect("live").set_scale(2.0);
+        rewritten(&mut scene, &mut gpu, "a new scale");
+        scene.set_wind(Vec3::new(5.0, 0.0, 0.0));
+        rewritten(&mut scene, &mut gpu, "a new wind");
+        def.emitters[0].update.drag = 0.7;
+        scene.library_mut().upsert(def).expect("valid reload");
+        rewritten(&mut scene, &mut gpu, "a reload");
+        let capture = scene.capture_instances();
+        assert!(scene.restore_instances(capture));
+        rewritten(&mut scene, &mut gpu, "a restored scene");
+        let pool = gpu.capture_pool();
+        gpu.restore_pool(pool);
+        rewritten(&mut scene, &mut gpu, "a restored pool");
+    }
+
+    /// A capture taken while the crowd caps rank restores them as ranking: between the release and
+    /// the engage point the next update depends on it.
+    #[test]
+    fn a_capture_keeps_the_crowd_state() {
+        let mut lib = VfxLibrary::new();
+        lib.add(rate_def("puff", 120.0, 1000)).expect("valid fixture");
+        let mut scene = VfxScene::new(lib);
+        scene
+            .significance_mut()
+            .set_crowd_caps(Some(crate::significance::SignificanceCaps {
+                full_instances: Some(4),
+                ..Default::default()
+            }));
+        let lod = LodInput {
+            camera_pos: Vec3::ZERO,
+        };
+        let ids: Vec<u64> = (0..5)
+            .map(|seed| scene.spawn("puff", Vec3::ZERO, Vec3::Z, seed).expect("spawned"))
+            .collect();
+        scene.update(1.0 / 60.0, &lod, 100_000);
+        scene.remove(ids[4]);
+        scene.update(1.0 / 60.0, &lod, 100_000);
+        assert!(scene.significance().crowd_engaged(), "4 of 4 is inside the band");
+        let capture = scene.capture_instances();
+        for &id in &ids[..4] {
+            scene.remove(id);
+        }
+        scene.update(1.0 / 60.0, &lod, 100_000);
+        assert!(!scene.significance().crowd_engaged());
+        assert!(scene.restore_instances(capture));
+        scene.update(1.0 / 60.0, &lod, 100_000);
+        assert!(
+            scene.significance().crowd_engaged(),
+            "the replayed update ranks too"
+        );
+    }
+
     /// Emitter records of existing content are byte-identical across ADR-7285 (smooth and
     /// two-sided mesh shading added no field and no packing): the FNV-1a hash of every record of
     /// the built-in cube, glass, combat and sample effects is pinned, moved once on purpose when
     /// `ember_drift` gained a point attractor, which its record packs. With that one `attractor:`
     /// line removed the records still hash to the earlier 0x4500_bc72_2cbb_37a1 (ADR-11460).
+    /// The host-art row (`.vfx.ron` v10, ADR-16083) is zero for all of them and is left out of
+    /// the hash, so the pin covers the same 272 bytes it always did.
     #[test]
     fn emitter_records_of_existing_content_are_unchanged() {
         let earth = crate::medium::VfxMedium::earth();
@@ -2390,7 +3116,10 @@ mod tests {
             for emitter_index in 0..library.def(def_index).emitters.len() {
                 let record =
                     library.emitter_record(def_index, emitter_index, &instance, Vec3::new(0.5, 0.0, 0.25));
-                for byte in bytemuck::bytes_of(&record) {
+                assert_eq!(record.art, [0; 4], "untextured content packs no art");
+                let bytes = bytemuck::bytes_of(&record);
+                let before_art = std::mem::offset_of!(crate::gpu::layout::EmitterGpu, art);
+                for byte in &bytes[..before_art] {
                     hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
                 }
                 records += 1;
@@ -2402,5 +3131,160 @@ mod tests {
             (31, 0xde25_9262_c957_3691),
             "emitter records moved"
         );
+    }
+
+    /// A burst whose LOD scale is 0 when it is due is over: it retires like any other one-shot, and a viewer who walks
+    /// up later does not set it off.
+    #[test]
+    fn a_burst_beyond_its_lod_range_is_spent() {
+        let mut def = rate_def("hit", 0.0, 64);
+        def.emitters[0].spawn.mode = SpawnMode::Burst(8);
+        def.system.lod = Some(crate::format::LodDef {
+            distances: vec![50.0, 100.0],
+            rate_scale: vec![1.0, 0.5, 0.0],
+        });
+        let mut library = VfxLibrary::new();
+        library.add(def).expect("burst");
+        let mut scene = VfxScene::new(library);
+        let place = Vec3::new(300.0, 0.0, 0.0);
+        let far = LodInput {
+            camera_pos: Vec3::ZERO,
+        };
+        let near = LodInput { camera_pos: place };
+        let id = scene.spawn("hit", place, Vec3::Z, 1).expect("spawned");
+        for _ in 0..3 {
+            scene.update(1.0 / 60.0, &far, 1024);
+        }
+        assert!(scene.instance(id).is_none(), "nothing is left to play");
+        scene.update(1.0 / 60.0, &near, 1024);
+        assert_eq!(scene.estimated_live(), 0);
+        // In range the same burst plays.
+        scene.spawn("hit", place, Vec3::Z, 2).expect("spawned");
+        scene.update(1.0 / 60.0, &near, 1024);
+        assert_eq!(scene.estimated_live(), 8);
+    }
+
+    /// The vortex's radial pull and the render-mesh slot are two values of one emitter record: a mesh emitter with a
+    /// vortex keeps both.
+    #[test]
+    fn a_mesh_emitter_with_a_vortex_keeps_its_mesh_slot_and_its_pull() {
+        let mut def = rate_def("cubes", 60.0, 100);
+        def.emitters[0].render.mode = RenderMode::Mesh;
+        def.emitters[0].update.vortex = Some(crate::format::VortexDef {
+            axis: (0.0, 1.0, 0.0),
+            strength: 1.0,
+            radial: 2.0,
+        });
+        let mut library = VfxLibrary::new();
+        let index = library.add(def).expect("cubes");
+        let mut instance = VfxInstance::new(index, 1, Vec3::ZERO, Vec3::Z);
+        instance.set_camera_fade(1.5);
+        let record = library.emitter_record(index, 0, &instance, Vec3::ZERO);
+        assert_eq!(record.events[1], 0, "the built-in cube");
+        assert_eq!(record.kill_axes[1][3], 2.0, "the radial pull");
+        assert_eq!(record.kill_axes[2][3], 1.5, "the camera fade has its own lane");
+        assert!(
+            crate::gpu::shaders::SIM_ENTRY.contains("let vortex_radial = e.kill_axis_y.w;"),
+            "the update kernel reads it there"
+        );
+    }
+
+    /// A per-instance haze override changed while the instance stands still reaches its GPU record.
+    #[test]
+    fn a_changed_haze_override_is_uploaded_for_a_still_instance() {
+        let device = regia_render::RenderDevice::shared_headless().expect("headless device (lavapipe?)");
+        let mut gpu = VfxGpu::new(&device, crate::gpu::VfxProfile::desktop_high()).expect("vfx gpu");
+        let mut library = VfxLibrary::new();
+        library.add(rate_def("haze", 60.0, 100)).expect("haze");
+        let mut scene = VfxScene::new(library);
+        let id = scene.spawn("haze", Vec3::ZERO, Vec3::Z, 1).expect("spawned");
+        for (pixels, wanted) in [(8.0, true), (0.0, false), (3.0, true)] {
+            let instance = scene.instance_mut(id).expect("live");
+            instance.set_emitter_heat_haze(0, Some(pixels));
+            scene.upload(&mut gpu);
+            assert_eq!(gpu.wants_haze(), wanted, "{pixels} px");
+        }
+    }
+
+    /// The draw classes the upload counts for the sort bound follow the list the emitter draws in: premultiplied
+    /// particles are sorted with the alpha ones.
+    #[test]
+    fn premultiplied_emitters_count_toward_the_sort_bound() {
+        for (blend, sorted) in [
+            (BlendMode::Alpha, true),
+            (BlendMode::Premultiplied, true),
+            (BlendMode::Additive, false),
+        ] {
+            let mut def = rate_def("puff", 60.0, 100);
+            def.emitters[0].render.blend = blend;
+            let mut library = VfxLibrary::new();
+            let index = library.add(def).expect("puff");
+            assert_eq!(library.def_bake(index).classes[0].alpha, sorted, "{blend:?}");
+        }
+    }
+
+    /// The particles of a removed instance play out on the GPU with its records: a new instance does not take those
+    /// over while they live.
+    #[test]
+    fn a_removed_instance_keeps_its_records_while_its_particles_live() {
+        let device = regia_render::RenderDevice::shared_headless().expect("headless device (lavapipe?)");
+        let mut gpu = VfxGpu::new(&device, crate::gpu::VfxProfile::desktop_high()).expect("vfx gpu");
+        let mut library = VfxLibrary::new();
+        library.add(rate_def("puff", 240.0, 1000)).expect("puff");
+        library.add(rate_def("silent", 0.0, 1000)).expect("silent");
+        let mut scene = VfxScene::new(library);
+        let lod = LodInput {
+            camera_pos: Vec3::ZERO,
+        };
+        let play = |scene: &mut VfxScene, gpu: &mut VfxGpu, name: &str| {
+            let id = scene.spawn(name, Vec3::ZERO, Vec3::Z, 1).expect("spawned");
+            scene.update(1.0 / 60.0, &lod, 1024);
+            scene.upload(gpu);
+            (id, scene.gpu_slots[&id].0)
+        };
+        let (old, old_run) = play(&mut scene, &mut gpu, "puff");
+        assert!(scene.remove(old));
+        let (_, run) = play(&mut scene, &mut gpu, "puff");
+        assert_ne!(run, old_run);
+        for _ in 0..600 {
+            scene.update(1.0 / 60.0, &lod, 1024);
+        }
+        scene.upload(&mut gpu);
+        assert!(
+            scene.retired_runs.is_empty(),
+            "the run is free once they are gone"
+        );
+        // An instance that never spawned holds nothing on the GPU.
+        let (idle, _) = play(&mut scene, &mut gpu, "silent");
+        assert!(scene.remove(idle));
+        scene.upload(&mut gpu);
+        assert!(scene.retired_runs.is_empty());
+    }
+
+    /// An instance's priority goes with the instance, and comes back with it.
+    #[test]
+    fn a_retired_instance_takes_its_priority_along() {
+        let mut library = VfxLibrary::new();
+        let mut def = rate_def("hit", 0.0, 64);
+        def.emitters[0].spawn.mode = SpawnMode::Burst(8);
+        library.add(def).expect("burst");
+        let mut scene = VfxScene::new(library);
+        let lod = LodInput {
+            camera_pos: Vec3::ZERO,
+        };
+        let id = scene.spawn("hit", Vec3::ZERO, Vec3::Z, 1).expect("spawned");
+        let removed = scene.spawn("hit", Vec3::ZERO, Vec3::Z, 2).expect("spawned");
+        assert!(scene.significance_mut().set_instance_priority(id, Some(5.0)));
+        assert!(scene.significance_mut().set_instance_priority(removed, Some(2.0)));
+        assert!(scene.remove(removed));
+        assert_eq!(scene.significance().instance_priorities(), [(id, 5.0)]);
+        let held = scene.capture_instances();
+        for _ in 0..600 {
+            scene.update(1.0 / 60.0, &lod, 1024);
+        }
+        assert!(scene.instance(id).is_none(), "the burst is over");
+        assert!(scene.significance().instance_priorities().is_empty());
+        assert!(scene.restore_instances(held));
+        assert_eq!(scene.significance().instance_priority(id), Some(5.0));
     }
 }

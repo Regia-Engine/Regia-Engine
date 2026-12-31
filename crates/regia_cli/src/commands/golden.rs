@@ -8,7 +8,7 @@
 //! skips the question, and `REGIA_BLESS` plays no part. Accepting installs the proposal's exact bytes
 //! and adds the reason to `.regia/agent/review/golden_commit_message.txt` for `git commit -F`.
 
-use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::io::{BufRead as _, Write as _};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -16,6 +16,8 @@ use clap::{Args, Subcommand};
 use regia_agent::golden_tools::{self, OwnerConfirmation, plain_text};
 use regia_agent::review::StagedChange;
 use serde_json::{Value, json};
+
+use regia_cli::console;
 
 /// `regia golden` subcommands.
 #[derive(Debug, Clone, Subcommand)]
@@ -125,7 +127,7 @@ fn list(args: &GoldenListArgs) -> Result<()> {
 
 fn accept(args: &GoldenDecideArgs) -> Result<()> {
     // Checked first, so a process without a terminal learns nothing and changes nothing.
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    if !console::interactive() {
         bail!(
             "golden_needs_terminal: only a person at a terminal accepts a golden; run `regia golden accept {}` there (ADR-2821)",
             args.id
@@ -137,11 +139,10 @@ fn accept(args: &GoldenDecideArgs) -> Result<()> {
         .as_ref()
         .map_or("", |g| g.name.rsplit(':').next().unwrap_or(&g.name))
         .to_string();
-    let mut err = std::io::stderr().lock();
+    let mut err = console::stderr();
     writeln!(err, "{}", described(&change))?;
     write!(err, "Look at the images, then type {stem} to bless it: ")?;
     err.flush()?;
-    drop(err);
     let mut typed = String::new();
     std::io::stdin().lock().read_line(&mut typed)?;
     let accepted = golden_tools::owner_accept(&args.project, args.id, &OwnerConfirmation::typed(&typed))?;

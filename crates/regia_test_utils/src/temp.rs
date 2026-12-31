@@ -23,6 +23,29 @@ pub fn unique_temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Writes a project manifest into `project` whose agent seat is `drive`, creating the folder. A test
+/// client connects with the ordinary project token, so in a project without the key its edits are
+/// held back as proposals or refused.
+///
+/// # Panics
+/// Panics when the folder already has a manifest, or when it cannot be written.
+pub fn drive_seat(project: &Path) {
+    std::fs::create_dir_all(project).expect("create the project folder");
+    let manifest = project.join("Regia.toml");
+    assert!(!manifest.exists(), "{} already exists", manifest.display());
+    std::fs::write(manifest, "[agent]\nseat = \"drive\"\n").expect("write the project manifest");
+}
+
+/// A [`unique_temp_dir`] set up as a project whose agent seat is `drive` (see [`drive_seat`]).
+///
+/// # Panics
+/// Panics like [`unique_temp_dir`] and [`drive_seat`].
+pub fn unique_drive_project(tag: &str) -> PathBuf {
+    let dir = unique_temp_dir(tag);
+    drive_seat(&dir);
+    dir
+}
+
 /// A [`unique_temp_dir`] that removes itself on drop, so a failing assertion cannot leave the
 /// folder behind on the shared merge-gate hosts. Dereferences to the directory's [`Path`].
 ///

@@ -22,9 +22,13 @@
 //! column with more box hits or floors than the fast path's fixed buffers hold, and the tests
 //! compare the two bit for bit.
 
-use crate::cooked::{CookedTriangle, TriKind};
+#[cfg(feature = "stage_b")]
+use crate::cooked::CookedTriangle;
+use crate::cooked::TriKind;
 use crate::geom::GeomTriangle;
+#[cfg(feature = "stage_b")]
 use crate::query_index::{cross_n, plane_valid};
+#[cfg(any(feature = "stage_b", test))]
 use crate::units::mm_to_m;
 use regia_detsim::float::{det_max, det_min};
 
@@ -51,9 +55,17 @@ pub(crate) struct ColumnBox {
     min_z: f32,
     max_z: f32,
     /// The triangle's packed id (`tile << 16 | local`).
+    #[cfg_attr(
+        not(any(feature = "stage_b", test)),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     pub(crate) id: u32,
 }
 
+#[cfg(any(feature = "stage_b", test))]
 impl ColumnBox {
     /// `Plane::bounds_contain`: the closed box holds the point.
     #[inline]
@@ -63,6 +75,7 @@ impl ColumnBox {
 }
 
 /// The boxes filed in one directory cell, as positions in [`ColumnIndex::boxes`].
+#[cfg(any(feature = "stage_b", test))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CellList<'a> {
     /// At most 65 536 floors and roofs on the map.
@@ -75,10 +88,31 @@ pub(crate) enum CellList<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnIndex {
     /// `1 / side`, exact (the side is a power of two). Zero when the directory is disabled.
+    #[cfg_attr(
+        not(any(feature = "stage_b", test)),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     inv_side: f32,
     /// The cell coordinates of the directory's first cell.
+    #[cfg_attr(
+        not(any(feature = "stage_b", test)),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     origin: [i32; 2],
     /// Blocks along x and z.
+    #[cfg_attr(
+        not(any(feature = "stage_b", test)),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     blocks: [u32; 2],
     /// Per block (`b_z * blocks[0] + bx`): the occupied cells, bit `cz * 8 + cx`.
     masks: Vec<u64>,
@@ -113,6 +147,7 @@ impl ColumnIndex {
     /// Whether the directory was built. A map with no floor or roof, whose floors and roofs do
     /// not fit the block bound even at the widest cell, or whose boxes file more than `MAX_FILED`
     /// times, has none.
+    #[cfg(any(feature = "stage_b", test))]
     #[inline]
     pub(crate) fn enabled(&self) -> bool {
         self.inv_side > 0.0
@@ -274,6 +309,7 @@ impl ColumnIndex {
     /// The boxes filed in the cell holding `(x, z)`, ascending (`TriRef` order): every floor and
     /// roof whose XZ box holds the point, and some whose box does not. `x` and `z` must be finite
     /// and the directory enabled.
+    #[cfg(any(feature = "stage_b", test))]
     #[inline]
     pub(crate) fn at(&self, x: f32, z: f32) -> CellList<'_> {
         const EMPTY: CellList<'static> = CellList::Narrow(&[]);
@@ -302,6 +338,7 @@ impl ColumnIndex {
     }
 
     /// The box at a position a [`CellList`] names.
+    #[cfg(any(feature = "stage_b", test))]
     #[inline]
     pub(crate) fn boxed(&self, position: u32) -> &ColumnBox {
         &self.boxes[position as usize]
@@ -325,6 +362,7 @@ impl ColumnIndex {
 /// next `f32` above `len2` is more than `len2 * (1 + 2^-24)`, so its quotient rounds above 1).
 /// Outside those ranges the division runs, as in `Edge::on_segment`. A point on an edge's line is
 /// the common case for a body standing on a mesh vertex or seam (ADR-8817).
+#[cfg(any(feature = "stage_b", test))]
 #[inline]
 pub(crate) fn on_segment(len2: f32, num: f32) -> bool {
     if (1.0e-30..=1.0e12).contains(&len2) && !(num < 0.0 && num > -1.0e-30) {
@@ -335,6 +373,7 @@ pub(crate) fn on_segment(len2: f32, num: f32) -> bool {
 }
 
 /// `if first { a } else { b }` on the bits, in registers: no branch on the triangle's shape.
+#[cfg(feature = "stage_b")]
 #[inline(always)]
 fn pick(first: bool, a: f32, b: f32) -> f32 {
     let mask = u32::from(first).wrapping_neg();
@@ -342,7 +381,9 @@ fn pick(first: bool, a: f32, b: f32) -> f32 {
 }
 
 /// The edge after edge `i` and the vertex opposite edge `i`, as `Plane::new` pairs them.
+#[cfg(feature = "stage_b")]
 const NEXT: [usize; 3] = [1, 2, 0];
+#[cfg(feature = "stage_b")]
 const THIRD: [usize; 3] = [2, 0, 1];
 
 /// One box hit of a column query, evaluated at the query point: what `Plane::new` and
@@ -355,6 +396,7 @@ const THIRD: [usize; 3] = [2, 0, 1];
 /// comparisons (ADR-8817). The arithmetic is `Edge::new`, `Edge::relation`, `cross_n` and
 /// `Plane::height`, expression for expression; only the control flow differs (selects for the
 /// canonical end and the half-plane, bit masks for the three relations).
+#[cfg(feature = "stage_b")]
 #[derive(Clone, Copy)]
 pub(crate) struct NearTri {
     /// Per edge: the canonical lower end `[x, z]` and the vector to the other end.
@@ -375,6 +417,7 @@ pub(crate) struct NearTri {
     pub(crate) flags: u8,
 }
 
+#[cfg(feature = "stage_b")]
 impl NearTri {
     /// A slot no query reads.
     pub(crate) const EMPTY: NearTri = NearTri {

@@ -122,6 +122,13 @@ pub enum FieldKind {
     OptChoice(&'static [&'static str]),
     /// An enum (or a fixed set of number tokens): `<choice>`.
     Choice(&'static [&'static str]),
+    /// A quoted string out of a fixed list: `"<choice>"`.
+    StrChoice {
+        /// The accepted strings.
+        choices: &'static [&'static str],
+        /// The code that starts the refusal message of any other string.
+        code: &'static str,
+    },
     /// `Option<u32>` inside `min..=max`.
     OptU32 {
         /// Smallest accepted value.
@@ -150,8 +157,8 @@ pub enum FieldKind {
 }
 
 impl FieldKind {
-    /// Stable name for the agent state (`opt_bool`, `bool`, `opt_choice`, `choice`, `opt_u32`,
-    /// `f32`, `opt_f32`, `opt_string`, `raw`).
+    /// Stable name for the agent state (`opt_bool`, `bool`, `opt_choice`, `choice`, `str_choice`,
+    /// `opt_u32`, `f32`, `opt_f32`, `opt_string`, `raw`).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -159,6 +166,7 @@ impl FieldKind {
             Self::Bool => "bool",
             Self::OptChoice(_) => "opt_choice",
             Self::Choice(_) => "choice",
+            Self::StrChoice { .. } => "str_choice",
             Self::OptU32 { .. } => "opt_u32",
             Self::F32 { .. } => "f32",
             Self::OptF32 { .. } => "opt_f32",
@@ -249,6 +257,23 @@ const TEXTURE_FIELDS: &[FieldSpec] = &[
     ),
 ];
 
+/// The bone naming convention of a skinned source.
+const BONE_NAMING: FieldSpec = field(
+    "bone_naming",
+    "Bone naming",
+    FieldKind::StrChoice {
+        choices: &[
+            "auto",
+            "namespaced_camel",
+            "snake_side_suffix",
+            "spaced_side_letter",
+            "side_prefix_snake",
+        ],
+        code: "bone_naming_unknown",
+    },
+    "auto",
+);
+
 /// The glTF mesh keys OBJ and FBX share (their scenes are converted and cooked as glTF).
 const GLTF_MESH_FIELDS: &[FieldSpec] = &[
     field("generate_lods", "Generate LODs", FieldKind::Raw, "None"),
@@ -285,6 +310,13 @@ const GLTF_MESH_FIELDS: &[FieldSpec] = &[
         "decomposition defaults",
     ),
     field("voxel_far", "Voxel far proxy", FieldKind::Raw, "None"),
+    field(
+        "compute_curvature",
+        "Compute mesh curvature",
+        FieldKind::Bool,
+        "false",
+    ),
+    BONE_NAMING,
 ];
 
 const GLTF_FIELDS: &[FieldSpec] = &[
@@ -323,6 +355,12 @@ const GLTF_FIELDS: &[FieldSpec] = &[
     ),
     field("voxel_far", "Voxel far proxy", FieldKind::Raw, "None"),
     field(
+        "compute_curvature",
+        "Compute mesh curvature",
+        FieldKind::Bool,
+        "false",
+    ),
+    field(
         "forward",
         "Axis",
         FieldKind::Choice(&["Convert", "Keep"]),
@@ -337,6 +375,7 @@ const GLTF_FIELDS: &[FieldSpec] = &[
         },
         "1.0",
     ),
+    BONE_NAMING,
 ];
 
 const OBJ_FIELDS: &[FieldSpec] = &[
@@ -463,6 +502,9 @@ pub fn ron_to_json(spec: &FieldSpec, text: &str) -> Result<Value, String> {
         },
         FieldKind::OptChoice(_) => strip_some(text).map(|inner| json!(inner)).ok_or_else(wrong),
         FieldKind::Choice(_) | FieldKind::Raw => Ok(json!(text)),
+        FieldKind::StrChoice { .. } => ron::from_str::<String>(text)
+            .map(|v| json!(v))
+            .map_err(|_| wrong()),
         FieldKind::OptU32 { .. } => strip_some(text)
             .and_then(|inner| inner.parse::<u64>().ok())
             .map(|n| json!(n))
@@ -513,6 +555,12 @@ pub fn json_to_ron(spec: &FieldSpec, value: &Value) -> Result<Option<String>, St
                 _ => token,
             }))
         }
+        FieldKind::StrChoice { choices, code } => match value.as_str() {
+            Some(s) if choices.contains(&s) => ron::ser::to_string(&s)
+                .map(Some)
+                .map_err(|e| format!("`{key}`: {e}")),
+            _ => Err(format!("{code}: `{key}` must be one of {}", choices.join(", "))),
+        },
         FieldKind::OptU32 { min, max } => {
             let n = value
                 .as_u64()
@@ -581,7 +629,10 @@ pub fn validate_settings(rel: &str, text: &str) -> Result<(), String> {
         let settings = ron::from_str::<regia_asset_pipeline::GltfImporterSettings>(text).map_err(typed)?;
         regia_asset_pipeline::collision_cook::params_of(&settings.collision_hulls)
             .validate()
-            .map_err(|e| format!("`collision_hulls`: {e}"))
+            .map_err(|e| format!("`collision_hulls`: {e}"))?;
+        settings
+            .validate_attach_points()
+            .map_err(|e| format!("`attach_points`: {e}"))
     };
     match kind {
         ImporterKind::Texture => {
@@ -749,7 +800,7 @@ fn read_source(
         )
     })?;
     let meta_path = regia_asset::meta_path_for(&full);
-    let bytes = std::fs::read(&meta_path).map_err(|_| {
+    let bytes = regia_agent::confined_fs::read(&meta_path).map_err(|_| {
         reasoned(
             "asset_not_imported",
             format!("{rel} has no .meta: cook it once first (import it, or Reimport)"),
@@ -1089,8 +1140,12 @@ impl ImportSettingsPanel {
                             "mixed": mixed,
                             "default": spec.default,
                         });
-                        if let (FieldKind::OptChoice(choices) | FieldKind::Choice(choices), Some(object)) =
-                            (spec.kind, row.as_object_mut())
+                        if let (
+                            FieldKind::OptChoice(choices)
+                            | FieldKind::Choice(choices)
+                            | FieldKind::StrChoice { choices, .. },
+                            Some(object),
+                        ) = (spec.kind, row.as_object_mut())
                         {
                             object.insert("choices".into(), json!(choices));
                         }
@@ -2005,7 +2060,7 @@ fn field_widget(ui: &mut egui::Ui, panel: &mut ImportSettingsPanel, spec: &Field
             options.extend(choices.iter().map(|c| ((*c).to_string(), json!(c))));
             choice(ui, options);
         }
-        FieldKind::Choice(choices) => {
+        FieldKind::Choice(choices) | FieldKind::StrChoice { choices, .. } => {
             choice(ui, choices.iter().map(|c| ((*c).to_string(), json!(c))).collect())
         }
         FieldKind::OptU32 { .. }
@@ -2020,7 +2075,7 @@ fn field_widget(ui: &mut egui::Ui, panel: &mut ImportSettingsPanel, spec: &Field
             };
             let buffer = panel.buffers.entry(spec.key.to_string()).or_insert(shown);
             let response = ui
-                .add(egui::TextEdit::singleline(buffer).hint_text(if mixed {
+                .add(crate::controls::floor_singleline(ui, buffer).hint_text(if mixed {
                     "mixed".to_owned()
                 } else {
                     format!("default: {}", spec.default)
@@ -2489,6 +2544,30 @@ mod tests {
     }
 
     #[test]
+    fn the_bone_naming_choice_is_a_quoted_id_of_the_table() {
+        let FieldKind::StrChoice { choices, code } = BONE_NAMING.kind else {
+            panic!("bone_naming is a string choice");
+        };
+        let mut ids = vec![regia_animation::bone_naming::BONE_NAMING_AUTO];
+        ids.extend(regia_animation::bone_naming::BONE_NAMINGS.iter().map(|n| n.id));
+        assert_eq!(choices, ids.as_slice());
+        for path in ["assets/a.glb", "assets/a.fbx", "assets/a.obj"] {
+            let kind = ImporterKind::of_path(path).expect("importer");
+            assert!(kind.field("bone_naming").is_some(), "{path}");
+        }
+        let text = json_to_ron(&BONE_NAMING, &json!("snake_side_suffix")).expect("a known id");
+        assert_eq!(text.as_deref(), Some("\"snake_side_suffix\""));
+        assert_eq!(
+            ron_to_json(&BONE_NAMING, "\"snake_side_suffix\""),
+            Ok(json!("snake_side_suffix"))
+        );
+        validate_settings("assets/a.glb", "(bone_naming: \"snake_side_suffix\")").expect("accepted");
+        let error = validate_settings("assets/a.glb", "(bone_naming: \"nope\")").expect_err("refused");
+        assert!(error.starts_with(code), "{error}");
+        assert_eq!(code, "bone_naming_unknown");
+    }
+
+    #[test]
     fn panel_apply_writes_the_method_bytes_and_recooks_once() {
         // ADR-7469 acceptance: Apply from the panel writes the same `.meta` bytes as
         // `editor.set_import_settings` with the same values, and triggers one recook.
@@ -2572,6 +2651,69 @@ mod tests {
         let state = call(&mut world, "editor.import_settings_state", json!({})).expect("state");
         assert_eq!(field(&state, "max_size")["value"], 64);
         assert_eq!(state["recooks"], 1);
+    }
+
+    #[test]
+    fn an_apply_without_edits_keeps_the_meta_exactly_as_read() {
+        // A `.meta` edited by hand (a comment, the settings spelled without the canonical
+        // spacing) imports, and an Apply or a `set_import_settings` with the same values saves
+        // it byte for byte as read; the canonical form the writer produces is a fixed point.
+        let (mut world, root) = project("import-settings-unedited");
+        let meta_path = root.join("assets/incoming.png.meta");
+        let mut meta = regia_asset::MetaSidecar::from_ron(&std::fs::read(&meta_path).expect("meta"))
+            .expect("parse meta");
+        meta.settings = Some("(max_size:Some(64),compress:  Some(false))".into());
+        let hand = format!(
+            "// settings edited by hand\n{}",
+            meta.to_ron_string().expect("serialize meta")
+        );
+        std::fs::write(&meta_path, &hand).expect("write hand meta");
+
+        let state = call(
+            &mut world,
+            "editor.import_settings_open",
+            json!({ "path": "assets/incoming.png" }),
+        )
+        .expect("open");
+        assert_eq!(state["dirty"], false);
+        assert_eq!(field_row(&state, "max_size")["value"], 64);
+        call(&mut world, "editor.import_settings_apply", json!({})).expect("apply");
+        assert_eq!(
+            std::fs::read_to_string(&meta_path).expect("meta after apply"),
+            hand,
+            "an Apply without edits rewrote the .meta"
+        );
+        // The method with the same settings, canonically spelled: still the same values.
+        call(
+            &mut world,
+            "editor.set_import_settings",
+            json!({ "path": "assets/incoming.png", "settings": "(max_size: Some(64), compress: Some(false))" }),
+        )
+        .expect("set_import_settings");
+        assert_eq!(
+            std::fs::read_to_string(&meta_path).expect("meta after method"),
+            hand,
+            "set_import_settings with the saved values rewrote the .meta"
+        );
+
+        // A real edit writes the canonical form, and that form reads back and saves unchanged.
+        call(
+            &mut world,
+            "editor.set_import_settings",
+            json!({ "path": "assets/incoming.png", "settings": "(max_size: Some(32))" }),
+        )
+        .expect("edit");
+        let canonical = std::fs::read_to_string(&meta_path).expect("canonical meta");
+        assert_ne!(canonical, hand);
+        let reread = regia_asset::MetaSidecar::from_ron(canonical.as_bytes()).expect("reread");
+        assert_eq!(reread.to_ron_string().expect("serialize"), canonical);
+        call(
+            &mut world,
+            "editor.set_import_settings",
+            json!({ "path": "assets/incoming.png", "settings": "(max_size: Some(32))" }),
+        )
+        .expect("same again");
+        assert_eq!(std::fs::read_to_string(&meta_path).expect("meta"), canonical);
     }
 
     /// Imports a second PNG into a `project()` (as `assets/second.png`).

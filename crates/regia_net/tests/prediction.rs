@@ -1028,6 +1028,72 @@ fn a_rollback_over_the_depth_resets_once_and_keeps_predicting() {
     );
 }
 
+/// `ClientPrediction::max_resim_per_frame` bounds one frame's re-run work: a rollback deeper than
+/// the cap moves to the server's state without re-running, counts in `resim_capped`, and the
+/// measured `resim_ticks_max` never passes the cap. The default cap (the input history) re-runs
+/// the same rollback in full.
+#[test]
+fn the_per_frame_resim_cap_bounds_a_deep_rollback() {
+    let run = |cap: Option<u32>| {
+        let mut r = rig(24, 3, walk, |s| {
+            s.dilation_window_ticks = 100;
+            s.max_dilation = 0.0;
+        });
+        r.hub.clients[0]
+            .world
+            .resource_mut::<ClientPrediction>()
+            .start_offset_ticks = 40;
+        r.hub.run(150);
+        let before = stats(&r.hub);
+        assert_eq!(before.resim_ticks_max, 0, "no rollback yet: {before:?}");
+        if let Some(cap) = cap {
+            r.hub.clients[0]
+                .world
+                .resource_mut::<ClientPrediction>()
+                .max_resim_per_frame = cap;
+        }
+        force_correction(&mut r.hub.server.world, r.hero, Vec3::Z).expect("server");
+        r.hub.run(20);
+        r
+    };
+
+    let full = run(None);
+    let full_stats = stats(&full.hub);
+    assert!(
+        full_stats.resim_ticks_max > 8,
+        "the lead is deeper than 8: {full_stats:?}"
+    );
+    assert_eq!(
+        full_stats.resim_ticks_max, full_stats.resim_ticks_last,
+        "{full_stats:?}"
+    );
+    assert_eq!(full_stats.resim_capped, 0, "{full_stats:?}");
+
+    let mut capped = run(Some(8));
+    let capped_stats = stats(&capped.hub);
+    assert!(
+        capped_stats.resim_capped >= 1,
+        "the deep rollback hit the cap: {capped_stats:?}"
+    );
+    assert!(
+        capped_stats.resim_ticks_max <= 8,
+        "never re-ran past the cap: {capped_stats:?}"
+    );
+    assert!(
+        capped_stats.resets >= 1,
+        "a capped rollback is a reset: {capped_stats:?}"
+    );
+
+    // A capped rollback still converges: it snaps to the server's state, so the client's hero
+    // tracks the server (the forced +Z error is gone) instead of diverging.
+    let ch = client_hero(&mut capped.hub).expect("copy");
+    assert_eq!(
+        pos(&capped.hub.clients[0].world, ch).z,
+        pos(&capped.hub.server.world, capped.hero).z,
+        "the client converges to the server after a capped rollback"
+    );
+}
+
 /// Spec 120 § 9.4: a lead past the whole history (16 ticks here) cannot be compared, but the
 /// client still moves to each server state and re-runs to the client tick from its input history:
 /// every such state counts as a reset, the predicted hero stays at the client tick (no snap back to

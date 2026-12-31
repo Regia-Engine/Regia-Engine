@@ -606,6 +606,37 @@ fn content_key_mismatch_is_named() {
     assert!(joined(&report).contains("linux-core.tar.zst"));
 }
 
+/// Two manifests that share a chunk are each held to the archive: the second one's hashes are not dropped because
+/// the first one's were right.
+#[test]
+fn a_second_manifest_with_wrong_hashes_for_a_shared_chunk_is_named() {
+    let scratch = Scratch::new("verify-shared-deep");
+    let good = build(&scratch, true);
+    let wrong = "0".repeat(64);
+    for (check, edit) in [
+        (
+            "content_key_mismatch",
+            &(|chunk: &mut FixChunk| chunk.content_key = "0".repeat(64)) as &dyn Fn(&mut FixChunk),
+        ),
+        ("member_sha256", &|chunk: &mut FixChunk| {
+            chunk.files[0].sha256 = Some("0".repeat(64));
+        }),
+    ] {
+        for which in 0..good.len() {
+            let mut manifests = good.clone();
+            edit(&mut manifests[which].chunks[0]);
+            write_manifests(&scratch, &manifests, &BTreeMap::new());
+            let report = verify_release(&scratch, &deep());
+            let named = report
+                .problems
+                .iter()
+                .filter(|problem| problem.check == check && problem.message.contains(&wrong))
+                .count();
+            assert_eq!(named, 1, "{check} manifest {which}: {}", joined(&report));
+        }
+    }
+}
+
 #[test]
 fn duplicate_path_detected() {
     let scratch = Scratch::new("verify-dup");
@@ -656,6 +687,28 @@ fn unsafe_path_detected() {
         assert!(
             check_set(&report).contains("unsafe_path"),
             "{bad_path}: {}",
+            joined(&report)
+        );
+    }
+}
+
+/// The asset rule is the one `verify_tree` and the uploader use: a name that is another file on Windows is refused
+/// on every host.
+#[test]
+fn an_asset_name_windows_reads_differently_is_unsafe() {
+    for bad in ["NUL.tar.zst", "C:x.tar.zst", "sub\\x.tar.zst", "a?.tar.zst"] {
+        let scratch = Scratch::new("verify-asset-name");
+        let mut manifests = build(&scratch, false);
+        manifests[0].chunks[0].asset = bad.to_string();
+        // Windows cannot create these names inside the folder; there the refusal needs no file.
+        if cfg!(not(windows)) {
+            write_dummy(&scratch, bad, &[("bin/app", b"app-binary")]);
+        }
+        write_manifests(&scratch, &manifests, &BTreeMap::new());
+        let report = verify_release(&scratch, &shallow());
+        assert!(
+            check_set(&report).contains("unsafe_path"),
+            "{bad:?}: {}",
             joined(&report)
         );
     }
@@ -737,6 +790,31 @@ fn archive_too_large_detected() {
         joined(&report)
     );
     assert!(joined(&report).contains("linux-big.tar.zst"));
+}
+
+/// The size limit holds for every listed file, whatever its suffix: a larger one is not hashed, so it must not pass.
+#[test]
+fn a_listed_file_over_the_limit_is_reported_whatever_its_suffix() {
+    let scratch = Scratch::new("verify-big-other");
+    let mut manifests = build(&scratch, false);
+    let big = fs::File::create(scratch.join("linux-big.bin")).expect("big");
+    big.set_len(DEFAULT_MAX_CHUNK_BYTES + 1).expect("sparse length");
+    drop(big);
+    manifests[0]
+        .chunks
+        .push(fix_chunk("big", "big", "linux-big.bin", &[]));
+    write_manifests(&scratch, &manifests, &BTreeMap::new());
+    for opts in [shallow(), deep()] {
+        let report = verify_release(&scratch, &opts);
+        let named = report
+            .problems
+            .iter()
+            .filter(|problem| {
+                problem.check == "archive_too_large" && problem.message.contains("linux-big.bin")
+            })
+            .count();
+        assert_eq!(named, 1, "{}", joined(&report));
+    }
 }
 
 #[test]
@@ -1320,6 +1398,7 @@ fn upload_plan_puts_manifests_last() {
         "manifest-linux.json",
         "manifest-linux.tsv",
         "manifest-linux.json.sha256",
+        "manifest-linux.json.sig",
         "release-chunks.json",
         "release-chunks.tsv",
         "release-chunks.json.sha256",
@@ -1340,6 +1419,9 @@ fn upload_plan_puts_manifests_last() {
             .iter()
             .any(|name| name == "manifest-linux.json")
     );
+    // A signature published before its manifest does not match the one players still read.
+    let at = |wanted: &str| plan.groups[2].files.iter().position(|name| name == wanted);
+    assert!(at("manifest-linux.json.sig") > at("manifest-linux.json"));
     assert!(
         plan.groups[2]
             .files
@@ -1514,4 +1596,64 @@ fn bad_plan_toml_and_unmatched_pattern() {
     assert_eq!(missed.code, "pattern_unmatched");
     let question = expand_patterns(&scratch, "g", &["?.zip".to_string()]).expect("question");
     assert_eq!(question.len(), 2);
+}
+
+/// `**/` stands for whole folders.
+#[test]
+fn double_star_matches_whole_folders() {
+    let scratch = Scratch::new("upload-globs");
+    for name in [
+        "barfoo.txt",
+        "sub/foo.txt",
+        "sub/deep/foo.txt",
+        "sub/deep/xfoo.txt",
+    ] {
+        let path = scratch.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        fs::write(path, b"x").expect("file");
+    }
+    let found = |pattern: &str| -> Result<Vec<String>, ChunkError> {
+        let files = expand_patterns(&scratch, "g", &[pattern.to_string()])?;
+        Ok(files
+            .iter()
+            .map(|path| {
+                let rel = path.strip_prefix(&*scratch).expect("inside");
+                rel.to_string_lossy().replace('\\', "/")
+            })
+            .collect())
+    };
+    assert_eq!(
+        found("**/foo.txt").expect("folders"),
+        ["sub/deep/foo.txt", "sub/foo.txt"]
+    );
+    assert_eq!(found("**/barfoo.txt").expect("no folder"), ["barfoo.txt"]);
+    assert_eq!(found("sub/**/foo.txt").expect("middle").len(), 2);
+    assert_eq!(found("sub/**").expect("all below").len(), 3);
+    assert_eq!(found("**").expect("everything").len(), 4);
+    assert_eq!(found("**foo.txt").expect("anywhere").len(), 4);
+}
+
+/// A pattern that does not match says so at once however long the path is.
+#[test]
+fn a_pattern_with_stars_that_does_not_match_does_not_hang() {
+    let scratch = Scratch::new("upload-glob-time");
+    let long = format!("{}.txt", "a".repeat(200));
+    fs::write(scratch.join(&long), b"x").expect("long name");
+    let (done, finished) = std::sync::mpsc::channel();
+    let base = scratch.to_path_buf();
+    // A matcher that hangs must fail the test, not stop it: the thread is left behind.
+    std::thread::spawn(move || {
+        for pattern in ["**/*.tar.zst", "**a**a**a**a**a**b", "*a*a*a*a*a*a*b"] {
+            let missed = expand_patterns(&base, "g", &[pattern.to_string()]).expect_err(pattern);
+            if done.send(missed.code).is_err() {
+                return;
+            }
+        }
+    });
+    for _ in 0..3 {
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok("pattern_unmatched")
+        );
+    }
 }

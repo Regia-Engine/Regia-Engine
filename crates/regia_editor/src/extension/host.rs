@@ -98,7 +98,7 @@ fn load_one(
     hot: &Path,
     generation: u64,
 ) -> Result<LoadedExtension, ExtensionLoadError> {
-    let manifest = std::fs::read(dir.join(MANIFEST_FILE))
+    let manifest = regia_agent::confined_fs::read(dir.join(MANIFEST_FILE))
         .map_err(|error| ExtensionLoadError::LoadFailed(format!("{MANIFEST_FILE}: {error}")))?;
     let expected: ExtensionStamp = expected_stamp_for(&manifest, fingerprint);
     load_extension(source, &expected, hot, id, generation)
@@ -302,8 +302,8 @@ pub fn run_importers(
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
                     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-                    std::fs::write(&tmp, bytes)
-                        .and_then(|()| std::fs::rename(&tmp, &path))
+                    regia_agent::confined_fs::write(&tmp, bytes)
+                        .and_then(|()| regia_agent::confined_fs::rename(&tmp, &path))
                         .map_err(|e| e.to_string())
                 });
             match written {
@@ -410,7 +410,9 @@ pub fn reload(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let Some((dir, started_hash)) = found else {
         return regia_agent::plugins::reload(world, params);
     };
-    if std::fs::read(dir.join(MANIFEST_FILE)).is_ok_and(|bytes| hash_hex(&bytes) != started_hash) {
+    if regia_agent::confined_fs::read(dir.join(MANIFEST_FILE))
+        .is_ok_and(|bytes| hash_hex(&bytes) != started_hash)
+    {
         return Err(refuse(
             protocol::UNSUPPORTED,
             "restart_required",

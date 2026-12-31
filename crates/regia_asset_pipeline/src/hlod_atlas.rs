@@ -522,10 +522,31 @@ pub fn bake_proxy_atlas(
 #[cfg(test)]
 thread_local! {
     /// Tests: bake through the search before the index (ADR-2713), to compare.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static TEST_LINEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: the counts of every bake on this thread, summed.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static TEST_COUNTS: std::cell::Cell<Option<BakeCounts>> = const { std::cell::Cell::new(None) };
     /// Tests: wall time spent in bakes on this thread (the cook-time probe prints it; no test asserts it).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static TEST_BAKE_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

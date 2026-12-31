@@ -253,3 +253,18 @@ fn cooked_walk_has_contact_curves_matching_its_labels() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn unknown_bone_naming_refuses_the_cook() {
+    let (root, assets) = project("bone-naming-unknown");
+    let source = assets.join("walker.glb");
+    std::fs::write(&source, walker_glb()).expect("glb");
+    write_meta(&source, Some("(bone_naming: \"no_such_naming\")"));
+    let report = cook_project(CookOptions::for_host(root.clone())).expect("cook runs");
+    let text = format!("{:?}", report.errors);
+    assert!(text.contains("bone_naming_unknown"), "{text}");
+    // A known id cooks.
+    write_meta(&source, Some("(bone_naming: \"namespaced_camel\")"));
+    cook_walk(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -20,28 +20,31 @@ a signed-distance field. The cook meshes it and clips it to the ground. That is 
 `docs/specs/122-voxel-core.md` is a different feature: an integer voxel core,
 `regia_voxel_core`, with a fixed-point field, an operation log that replays bit for bit,
 integer queries, a `.voxfield` file, and a plug-in on `regia_world_geom`. The crate is in this
-tree with its first part: the field, the fixed-point carve, fill and paint ops, the operation
-log and its replay, and the field hashes. The rest of spec 122 is not in this tree: there are
-no integer queries, no `.voxfield` load, no world-geometry plug-in, and no runtime voxel edit
-on a map. The catalog status for voxel terrain stays partial until those exist and this page
-describes them. Do not treat the sections below as that core.
+tree with its first parts: the field, the fixed-point carve, fill and paint ops, the
+operation log and its replay, the field hashes, the integer queries, and the `.voxfield` file with
+its command ([`regia voxel`](../reference/cli.md#regia-voxel)). A map can author volumes, and the
+world geometry library loads, queries and digs them
+([Voxel volumes](../agents/terrain-mesh-layers.md#voxel-volumes-adr-16872)). The rest of spec 122 is not in this
+tree: a level does not load a volume by itself, and nothing draws one. The catalog status for
+voxel terrain stays partial until those exist and this page describes them. Do not treat the
+sections below as that core.
 
 What you can do today:
 
 - Mesh a field you implement as `SdfField` (a cave, a carve, a heightfield adapted by
   `TerrainMapField`).
 - Weld chunks and step LOD by 2× without skirts.
-- Cook a volume as one terrain mesh layer. The layer names an `sdf` string. The host passes
-  the field to `cook_mesh_layers_with_volumes`. There is no volume file format.
+- Cook a volume as one terrain mesh layer. The layer's `sdf` is the path of a `.voxfield` file, or a
+  name for which the host passes the field to `cook_mesh_layers_with_volumes`.
 
 What you cannot do in this version:
 
-- Dig or fill a stored voxel field at run time, on the simulation, with a replayable log.
-- Read a voxel volume from the world-geometry queries (`support`, `segment`, `push_disc`). Those
-  calls exist for the heightfield and for mesh layers. They do not read a voxel core, because
-  that core is not in the tree.
-- Load a `.voxfield`. The name `.fvox` is the cooked far proxy (`docs/formats/voxel-far.md`). It is not the voxel-core file. The Volume-layer reader for `.voxfield` is parked (ADR-13978) until that format is registered.
-- Author a volume by dropping a file in the project. A canonical `Volume` layer with no host-supplied field is refused with `cook_not_built`. A render-only Volume layer already passes `sdf` to `read_file`; a missing path is `input_missing`.
+- Play a level with a voxel volume. The world-geometry queries (`support`, `segment`, `push_disc`) and
+  the voxel edit work for a host that loads the `.voxfield` file itself with
+  `WorldGeom::from_cooked_with_voxels`. The level loader does not do that yet, and the volume is not drawn.
+- Sculpt a `.voxfield` in the editor. The file comes from code that uses `regia_voxel_core`. The name
+  `.fvox` is something else: the cooked far proxy (`docs/formats/voxel-far.md`).
+- Use a volume as a render-only layer. That layer is refused with `cook_not_built`.
 
 A crater or a berm on the heightfield is a terrain edit, not a voxel volume. An overhang that
 stands above the ground is not a volume layer either: the cook clips the mesh to the ground.
@@ -180,11 +183,12 @@ volume:
 (id: "cave", source: Volume(sdf: "cave", iso: 0.0, cell_m: 0.5), fills: ["cave_mouth"])
 ```
 
-There is no volume file format yet, so the host passes the field to the cook:
+For a field that is not a file, the host passes it to the cook:
 `regia_asset_pipeline::terrain_mesh_layers::cook_mesh_layers_with_volumes(&request, &volumes)`,
 where each `VolumeSource { sdf, field, bounds, fingerprint }` gives the `SdfField` for one `sdf`
 name, the world box to mesh, and bytes that identify the field for the cook's input hash. A
-canonical `Volume` layer without a source is refused with `cook_not_built`.
+canonical `Volume` layer without a source is refused with `cook_not_built`, unless its `sdf` is a
+`.voxfield` path.
 
 The cook meshes the field (minus `iso`) with `mesh_chunk` on one grid of `cell_m` cells, then
 keeps only what lies under the LOD-0 ground: a triangle that crosses the ground is split where
@@ -203,6 +207,21 @@ source. Errors: `meshlayers_volume_mesh` (the mesher refused the field),
 loops do not match `fills`, do not close inside the box, or a loop is not star-shaped from its
 mean point).
 
-A `.voxfield` path in `sdf` is not a file the cook opens for a canonical Volume layer (ADR-13978). The string is the host key above. A render-only Volume layer already passes `sdf` to `read_file`; a missing path is `input_missing`. The reader
-that would decode a registered `voxel-field` file into a `VolumeSource` is specified and parked in
-`docs/design/voxfield-volume-source.md`. That park is the reader only. It is not the O-VOXEL park. The voxel-core sign-off is recorded and V-01 is built; V-02 (the `.voxfield` format) and the later parts are not. Until they are, pass the field yourself.
+### A `.voxfield` file as the volume (ADR-13978)
+
+Name the file in `sdf`, and the cook reads it with no host code:
+
+```text
+(id: "cave", source: Volume(sdf: "maps/cave.voxfield", iso: 0.0, cell_m: 0.5), fills: ["cave_mouth"])
+```
+
+The file must hold exactly one volume, `iso` must be 0, and `cell_m` must be the file's voxel edge in
+meters (a 500 mm field takes 0.5). Anything else is `meshlayers_volume_grid`, with the value to use in
+the message. The box to mesh and the identity for the input hash come from the file, so a change of
+the field cooks the layer again. If the host also passes a field for the same `sdf`, the host's is
+used and the file is not read.
+
+A path that does not exist is `input_missing`. A damaged file keeps the code of its reader:
+`voxfield_bad_magic`, `voxfield_newer_version`, `voxfield_corrupt` or `voxfield_hash_mismatch`.
+[`regia voxel hash`](../reference/cli.md#regia-voxel) checks a file without a cook. An `sdf` that does
+not end in `.voxfield` (lower case) is always a host name.

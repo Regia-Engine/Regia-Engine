@@ -89,7 +89,8 @@ Scene motion and the extra buses (ADR-3464) use the same methods. Further paths:
 `accessibility.camera_shake_scale` (`0` to `1`), `accessibility.motion_blur` (a bool, or null to leave the
 profile's bit), `accessibility.fov_override_deg` (degrees, or null for the camera's own value),
 `accessibility.vibration_scale` (`0` to `1`), `accessibility.reduced_motion` (also zeros shake and head bob and
-forces motion blur off), `audio.voice`, `audio.ambience`, `audio.mute_master`, `audio.mute_music`,
+forces motion blur off), `accessibility.follow_os` (on by default: the OS contrast, text size and motion settings add to
+the player's, [OS accessibility settings](ui-os-accessibility.md)), `audio.voice`, `audio.ambience`, `audio.mute_master`, `audio.mute_music`,
 `audio.mute_sfx`, `audio.mute_voice`, `audio.mute_ambience`. `input.sensitivity` and `input.invert_y` apply only
 when `config/input.ron` names the action in `look_actions`; otherwise the game reads them. The assist maps
 (`accessibility.input_assists`, `input_assists_by_player`, `input_assists_by_gamepad`) are not reflected: set
@@ -309,3 +310,10 @@ sim.host_hold {"held": true}
 sim.host_restore
 sim.host_step {"ticks": 60}
 ```
+
+## Settings panel paths
+
+`settings.get` and `settings.set` also read and write the in-game settings panel when `path` is
+`panel` or `panel.<field>` (ADR-16502). An extension whose id is `panel` still wins. Tabs, moods
+and presets are `settings.list_tabs` and `settings.apply_preset`. See
+[Settings panel](settings-panel.md).

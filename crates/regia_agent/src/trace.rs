@@ -209,9 +209,10 @@ fn screenshot_mark(world: &mut World, params: &Value, reply: DeferredReply) -> R
             "this app has no renderer to capture (add regia_render::RenderPlugin)",
         ));
     };
-    requests.request_with(
+    requests.request_within(
         window,
         regia_render::ScreenshotOptions { neutral: false },
+        crate::frame_watch::NO_FRAME_AFTER,
         Box::new(move |result| {
             let _ = reply.send(write_screenshot_mark(result, name.as_deref(), size));
         }),
@@ -253,12 +254,13 @@ pub(crate) fn write_screenshot_mark(
     size: Option<(u32, u32)>,
 ) -> Result<Value, RpcError> {
     let image = result.map_err(|e| {
-        error(
+        let other = error(
             protocol::INTERNAL_ERROR,
             "F0001",
             "screenshot_failed",
             format!("the screenshot failed: {e}"),
-        )
+        );
+        crate::seeing::capture_error(&e, other)
     })?;
     let image = match size {
         Some((w, h)) => scaled(&image, w, h),
@@ -293,7 +295,7 @@ pub(crate) fn write_screenshot_mark(
     let tmp = dir.join(format!(".{n}.png.tmp"));
     // ADR-10066: a symlink planted at the temp name is unlinked, never written through.
     crate::req_path::write_new_temp(&tmp, &png).map_err(io)?;
-    std::fs::rename(&tmp, &path).map_err(io)?;
+    crate::confined_fs::rename(&tmp, &path).map_err(io)?;
     let frame = recorder.frame();
     let m = recorder.screenshot_mark(name, frame, (image.width, image.height), &path);
     let file = dir

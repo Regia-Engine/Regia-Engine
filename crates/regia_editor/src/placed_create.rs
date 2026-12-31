@@ -24,9 +24,7 @@ use regia_scene::placed::{self, PlacedError, PlacedLevel, PlacedMember};
 use regia_scene::prelude::EntityGuid;
 use serde_json::{Value, json};
 
-use crate::command::{
-    CommandGroup, DespawnEntities, EditorCommand, SpawnEntities, UndoStack, subtree_snapshot,
-};
+use crate::command::{CommandGroup, DespawnEntities, SpawnEntities, UndoStack};
 use crate::hierarchy_ops::{top_level, world_affine};
 use crate::level_io::{self, OpenLevel};
 use crate::selection::{SelectMode, Selection};
@@ -149,9 +147,12 @@ fn store_transform(world: &World, record: &mut SceneEntity, transform: Transform
 }
 
 /// The selection as a level: the roots, re-rooted, relative to `pivot`.
-fn level_scene(world: &mut World, roots: &[Entity], pivot: Vec3) -> Result<SceneFile, RpcError> {
-    let bits: Vec<u64> = roots.iter().map(|entity| entity.to_bits()).collect();
-    let mut scene = subtree_snapshot(world, &bits);
+fn level_scene(
+    world: &World,
+    roots: &[Entity],
+    pivot: Vec3,
+    mut scene: SceneFile,
+) -> Result<SceneFile, RpcError> {
     for root in roots {
         let Some(guid) = world.get::<EntityGuid>(*root).map(|g| g.0) else {
             continue;
@@ -218,7 +219,10 @@ pub fn create_placed_level(
     }
     let full = new_level_path(world, path)?;
     let position = pivot_position(world, &roots, pivot)?;
-    let scene = level_scene(world, &roots, position)?;
+    let despawn = DespawnEntities::prepared(world, roots.iter().map(|e| e.to_bits()).collect())
+        .map_err(|err| RpcError::internal(err.reason))?;
+    let records = despawn.snapshot.clone().unwrap_or_default();
+    let scene = level_scene(world, &roots, position, records)?;
     let moved = scene.entities.len();
 
     // The selection may hold an instance whose level places this host.
@@ -245,19 +249,13 @@ pub fn create_placed_level(
         .unwrap_or("Placed level")
         .to_string();
     let guid = Guid::new_random();
-    let mut spawn = SpawnEntities::new_entity(world, guid, &name, Transform::from_translation(position))
+    let spawn = SpawnEntities::new_entity(world, guid, &name, Transform::from_translation(position))
         .and_then(|command| command.with_component(world, PlacedLevel::inline(level).as_partial_reflect()))
         .map_err(|e| RpcError::internal(e.to_string()))?;
-    let mut despawn = DespawnEntities {
-        entities: roots.iter().map(|entity| entity.to_bits()).collect(),
-        snapshot: None,
-    };
-    despawn.apply(world);
-    spawn.apply(world);
-    placed::spawn_placed_levels(world);
     let mut group = CommandGroup::new("Create placed level");
-    group.push(Box::new(despawn));
-    group.push(Box::new(spawn));
+    crate::command::apply_next(world, &mut group.commands, Box::new(despawn));
+    crate::command::apply_next(world, &mut group.commands, Box::new(spawn));
+    placed::spawn_placed_levels(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(group));
@@ -523,6 +521,25 @@ mod tests {
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
+    /// A member that cannot be written must not leave an empty level in place of the selection.
+    #[test]
+    fn a_selection_that_cannot_be_recorded_stays_where_it_is() {
+        let root = unique_temp_dir("placed_create_unrecorded");
+        let mut app = app(&root);
+        select(&mut app, &[LEFT]);
+        let child = entity(&mut app, CHILD).expect("child");
+        app.world_mut()
+            .entity_mut(child)
+            .insert(regia_scene::spawn::UnregisteredComponents(
+                [("example::Tide".into(), "(".into())].into(),
+            ));
+        call(&mut app, &json!({ "path": "a.level.ron" })).expect_err("no undo record");
+        assert!(entity(&mut app, LEFT).is_some());
+        assert!(!root.join("assets/a.level.ron").exists());
+        assert_eq!(app.world().resource::<UndoStack>().undo_depth(), 0);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
     /// KI-ED-040: the count `editor.placed_create` checks is the one the fill checks, prefab
     /// instances' template entities included. A selected instance of a prefab that nests 101
     /// copies of a 1000-entity prefab is one record but over 100 000 spawned entities: the fill
@@ -591,7 +608,7 @@ mod tests {
                 },
             ))
             .id();
-        let records = subtree_snapshot(app.world_mut(), &[instance.to_bits()]);
+        let records = crate::command::subtree_snapshot(app.world_mut(), &[instance.to_bits()]);
         assert!(
             records
                 .entities

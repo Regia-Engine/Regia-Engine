@@ -145,6 +145,8 @@ pub(crate) enum PlayData {
     /// Streaming sound.
     #[cfg(not(target_arch = "wasm32"))]
     Streaming(StreamingSoundData<FromFileError>),
+    /// Procedural multirotor synthesizer sound.
+    RotorSynth(crate::rotor_audio::RotorSynthData),
 }
 
 /// Power of the easings that make a crossfade equal-power. Kira fades a sound's volume linearly
@@ -179,6 +181,7 @@ impl PlayData {
             Self::Static(data) => Self::Static(data.fade_in_tween(tween)),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streaming(data) => Self::Streaming(data.fade_in_tween(tween)),
+            Self::RotorSynth(data) => Self::RotorSynth(data),
         }
     }
 }
@@ -274,19 +277,23 @@ impl SoundAsset {
         }
     }
 
-    /// Opens a file for streaming (music, ambience, long VO). Each play re-opens the file.
+    /// Opens a file for streaming (music, ambience, long VO). Each play re-opens the file. A file
+    /// whose header states no usable rate is refused, as by [`crate::probe_sound_header`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_file_streaming(path: impl Into<String>) -> Result<Self, AudioError> {
         let path = path.into();
-        let probe = StreamingSoundData::from_file(&path).map_err(|e| AudioError::load(&path, e))?;
+        // The decoder takes a header rate of 0, whose duration is not a number.
+        let open = |path: &str| {
+            crate::decode::probe_sound_file(path)?;
+            StreamingSoundData::from_file(path).map_err(|e| AudioError::load(path, e))
+        };
+        let probe = open(&path)?;
         let duration = probe.duration().as_secs_f64();
         let label: Arc<str> = path.clone().into();
         let factory_path = path.clone();
         let decode_path = path.clone();
         Ok(Self {
-            source: SoundSource::Streaming(Arc::new(move || {
-                StreamingSoundData::from_file(&factory_path).map_err(|e| AudioError::load(&factory_path, e))
-            })),
+            source: SoundSource::Streaming(Arc::new(move || open(&factory_path))),
             duration_secs: duration,
             sample_rate: 48_000,
             label,
@@ -302,9 +309,10 @@ impl SoundAsset {
     }
 
     /// A streaming sound over in-memory bytes (tests and procedurally-generated music: the
-    /// decoder walks a clone of the cursor each play).
+    /// decoder walks a clone of the cursor each play). Checked as [`Self::from_file_streaming`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn streaming_from_bytes(bytes: Arc<Vec<u8>>, label: &str) -> Result<Self, AudioError> {
+        crate::decode::probe_sound_header(&bytes, label)?;
         let probe = StreamingSoundData::from_cursor(std::io::Cursor::new((*bytes).clone()))
             .map_err(|e| AudioError::load(label, e))?;
         let duration = probe.duration().as_secs_f64();
@@ -555,6 +563,23 @@ impl SoundAsset {
             SoundSource::Static(data) => Some((&data.frames, data.sample_rate)),
             SoundSource::Streaming(_) => None,
         }
+    }
+
+    /// Cloned `Arc` slice of decoded frames and sample rate, for zero-copy custom DSP sources.
+    pub(crate) fn static_frames_arc(&self) -> Option<(Arc<[kira::Frame]>, u32)> {
+        match &self.source {
+            SoundSource::Static(data) => Some((Arc::clone(&data.frames), data.sample_rate)),
+            SoundSource::Streaming(_) => None,
+        }
+    }
+
+    /// Decoded stereo PCM frames as `[left, right]` pairs and their native sample rate in Hz, for
+    /// an in-memory static sound (`None` for a streaming sound not yet decoded). Preserves float32
+    /// headroom above 0 dBFS unchanged.
+    #[must_use]
+    pub fn decoded_stereo_frames(&self) -> Option<(Vec<[f32; 2]>, u32)> {
+        let (frames, rate) = self.static_frames()?;
+        Some((frames.iter().map(|f| [f.left, f.right]).collect(), rate))
     }
 
     /// Applies spatial gain to the initial data without changing authored retained parameters.

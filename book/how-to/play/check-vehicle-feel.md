@@ -66,3 +66,6 @@ ones first. An agent calls `feel.compare` with `before`, `after` and `tolerance`
 Commit the before recording and the tolerance next to a test that compares a fresh run against them, as the engine
 does for its own vehicles in `crates/regia_physics/tests/feel_parity.rs`. When a feel change is intended, write down
 why (an ADR or a changelog entry), then re-record the baseline. Never widen a limit to make a failing run pass.
+
+See also: [Live tuning](../../user-guide/editor-guide/live-tuning.md) (change the feel while the game runs),
+[Vehicle tuning](../../user-guide/editor-guide/vehicle-tuning.md).

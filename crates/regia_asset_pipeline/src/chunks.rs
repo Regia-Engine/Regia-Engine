@@ -510,7 +510,10 @@ pub struct DependencyIntegrity {
 
 /// Checks the required edges of `shipped`, starting at `roots`, then covering any remaining
 /// shipped components. Optional edges may leave `shipped` only when the existing registry tag
-/// contract identifies the target. Unknown IDs cannot match a path-based optional declaration.
+/// contract identifies the target. A path glob, including `*`, does not hide an id that is absent
+/// from the registry. A `field:` token does: when [`optional_references`] recorded the edge
+/// because `reference_fields` names that id under a matching field, a missing id is not
+/// `unknown_registry_id`. An unknown root is still `unknown_registry_id`.
 /// `available`, when supplied, contains IDs with a cooked file that the package can write.
 ///
 /// This does not change assignment or the permissive graph walk. The queue and predecessor map
@@ -586,9 +589,10 @@ pub fn check_dependency_integrity(
             report.visited_assets += 1;
             for dep in &entry.dependencies {
                 report.examined_edges += 1;
-                if !index.contains_key(dep) {
+                if !index.contains_key(dep) && !optional.contains(&(id, *dep)) {
                     problem(*dep, "unknown_registry_id");
-                } else if !shipped.contains(dep) && !optional.contains(&(id, *dep)) {
+                } else if index.contains_key(dep) && !shipped.contains(dep) && !optional.contains(&(id, *dep))
+                {
                     problem(
                         *dep,
                         if available.is_some_and(|set| !set.contains(dep)) {
@@ -1288,11 +1292,9 @@ pub fn startup_roots(
         cooked: &cooked,
         exclude: &|_| false,
     };
-    resolve_roots(
-        &inputs,
-        &chunk_root_decls(startup_level(project).as_deref(), rules),
-        true,
-    )
+    let mut decls = chunk_root_decls(startup_level(project).as_deref(), rules);
+    decls.extend(crate::closure_roots::project_loading_screen_decl(project));
+    resolve_roots(&inputs, &decls, true)
 }
 
 /// The cooked assets the project boots with (spec 40 § 2.2 step 4): the startup ids [`assign`]
@@ -1997,6 +1999,19 @@ fn input_hash(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// The rows of `cooked` whose cooked file is in `cache`. A pak's table of contents names only what
+/// the pak can hold: a row without its file would resolve by path and then fail to load.
+pub(crate) fn held_rows(cache: &Path, cooked: &AssetManifest) -> AssetManifest {
+    AssetManifest {
+        entries: cooked
+            .entries
+            .iter()
+            .filter(|e| cache.join(regia_asset::cooked_file_name(e.id)).is_file())
+            .cloned()
+            .collect(),
+    }
+}
+
 /// Select precisely the members and TOC shared by size preflight and publication.
 fn chunk_payload_inputs(
     cache: &Path,
@@ -2012,7 +2027,7 @@ fn chunk_payload_inputs(
         .filter(|id| available.contains_key(id) && cache.join(regia_asset::cooked_file_name(*id)).is_file())
         .collect();
     let toc = if only_base {
-        cooked.clone()
+        held_rows(cache, cooked)
     } else {
         AssetManifest {
             entries: cooked
@@ -2213,6 +2228,9 @@ fn write_chunks_inner(
                 .write(true)
                 .open(&pak)
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()))?;
+            // The registry beside the pak also holds tags and row metadata, which are no part of the
+            // pak's inputs.
+            write_pak_registry_sibling(cache, &pak, &toc);
             report.kept.push(name.clone());
         } else {
             write_pak_with(
@@ -2556,6 +2574,71 @@ fn store_cap_weight(delivery: Delivery) -> u8 {
     }
 }
 
+/// Removes a temporary staging or rollback directory on drop so error paths never leak it.
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Publishes staged files from `staging` into `out` transactionally, rolling back any moved
+/// targets if a later step fails. `previous` is cleaned up by the caller's [`StagingDirGuard`].
+fn publish_staged_dlc_files(out: &Path, previous: &Path, plan: &[(PathBuf, String)]) -> std::io::Result<()> {
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(plan.len());
+    let mut publish_err: Option<std::io::Error> = None;
+
+    for (src, live_name) in plan {
+        let dst = out.join(live_name);
+        let backed_up = match std::fs::symlink_metadata(&dst) {
+            Ok(meta) if meta.is_dir() => {
+                publish_err = Some(std::io::Error::other(format!(
+                    "{}: target path is a directory",
+                    dst.display()
+                )));
+                break;
+            }
+            Ok(_) => {
+                if let Err(err) = std::fs::create_dir_all(previous) {
+                    publish_err = Some(err);
+                    break;
+                }
+                let bak = previous.join(live_name);
+                if let Err(err) = std::fs::rename(&dst, &bak) {
+                    publish_err = Some(err);
+                    break;
+                }
+                Some(bak)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                publish_err = Some(err);
+                break;
+            }
+        };
+        if let Err(err) = std::fs::rename(src, &dst) {
+            if let Some(bak) = backed_up {
+                let _ = std::fs::rename(&bak, &dst);
+            }
+            publish_err = Some(err);
+            break;
+        }
+        committed.push((dst, backed_up));
+    }
+
+    if let Some(err) = publish_err {
+        for (dst, backed_up) in committed.into_iter().rev() {
+            let _ = std::fs::remove_file(&dst);
+            if let Some(bak) = backed_up {
+                let _ = std::fs::rename(&bak, &dst);
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Cooks chunk `dlc` against a frozen base (spec 40 § 2.4): its members are the assets the rules
 /// put in `dlc`, minus dependencies the base already has. A direct asset whose id is in the base
 /// is [`ChunkError::DlcIdCollision`] unless the rule sets `overrides`. Writes `<dlc>.fpak`,
@@ -2634,10 +2717,15 @@ pub fn write_dlc(
     dlc_rule.requires.clear();
     dlc_rules.rules.insert(dlc.to_owned(), dlc_rule);
     // A per-call staging directory (pid + counter): two packaging jobs for one DLC must not delete
-    // each other's staged files.
+    // each other's staged files. Both staging and rollback directories are removed on drop.
     static NEXT_STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let staging = out.join(format!(".{dlc}.{}-{n}.staging", std::process::id()));
+    let pid = std::process::id();
+    let staging = out.join(format!(".{dlc}.{pid}-{n}.staging"));
+    let _staging_guard = StagingDirGuard(staging.clone());
+    let previous = out.join(format!(".{dlc}.{pid}-{n}.previous"));
+    let _previous_guard = StagingDirGuard(previous.clone());
+
     let (manifest, _) = write_chunks_inner(
         cache,
         &staging,
@@ -2650,22 +2738,6 @@ pub fn write_dlc(
         .chunk(dlc)
         .cloned()
         .ok_or_else(|| ChunkError::Content(format!("chunk {dlc} was not written")))?;
-    std::fs::create_dir_all(out)?;
-    std::fs::rename(staging.join(&entry.file), out.join(&entry.file))?;
-    let registry_name = format!("{dlc}{}", regia_asset::registry::PAK_REGISTRY_SUFFIX);
-    if staging.join(&registry_name).is_file() {
-        std::fs::rename(staging.join(&registry_name), out.join(&registry_name))?;
-    }
-    // The staged map lists only this chunk's members (without it a DLC id has no chunk at
-    // runtime).
-    let staged_map = staging.join(regia_asset::content::CHUNK_MAP_FILE);
-    if staged_map.is_file() {
-        std::fs::rename(
-            &staged_map,
-            out.join(format!("{dlc}{}", regia_asset::content::DLC_CHUNK_MAP_SUFFIX)),
-        )?;
-    }
-    let _ = std::fs::remove_dir_all(&staging);
     entry.requires = std::iter::once(format!("{BASE_CHUNK}@{}", base_manifest.build_id))
         .chain(rule.requires.iter().filter(|r| r.as_str() != BASE_CHUNK).cloned())
         .collect();
@@ -2681,8 +2753,29 @@ pub fn write_dlc(
         + 1;
     let text = ron::ser::to_string_pretty(&entry, regia_core::ron_pretty())
         .map_err(|e| ChunkError::Content(e.to_string()))?;
-    // The entry file is the publish step: temp + rename, so a scanner never reads it torn.
-    crate::cook_ledger::write_atomic(&out.join(format!("{dlc}{CHUNK_ENTRY_SUFFIX}")), text.as_bytes())?;
+    let entry_name = format!("{dlc}{CHUNK_ENTRY_SUFFIX}");
+    // Stage the entry file before publishing so every rename is rolled back together on failure.
+    crate::cook_ledger::write_atomic(&staging.join(&entry_name), text.as_bytes())?;
+
+    std::fs::create_dir_all(out)?;
+    let mut plan: Vec<(PathBuf, String)> = Vec::with_capacity(4);
+    plan.push((staging.join(&entry.file), entry.file.clone()));
+    let registry_name = format!("{dlc}{}", regia_asset::registry::PAK_REGISTRY_SUFFIX);
+    if staging.join(&registry_name).is_file() {
+        plan.push((staging.join(&registry_name), registry_name));
+    }
+    // The staged map lists only this chunk's members (without it a DLC id has no chunk at
+    // runtime).
+    let staged_map = staging.join(regia_asset::content::CHUNK_MAP_FILE);
+    if staged_map.is_file() {
+        plan.push((
+            staged_map,
+            format!("{dlc}{}", regia_asset::content::DLC_CHUNK_MAP_SUFFIX),
+        ));
+    }
+    // The entry file is published last so a scanner never sees it before its pak and chunk map.
+    plan.push((staging.join(&entry_name), entry_name));
+    publish_staged_dlc_files(out, &previous, &plan)?;
     Ok(entry)
 }
 
@@ -2739,5 +2832,89 @@ mod startup_level_tests {
             startup_level_in("[project]\nstartup_level = \"levels/a.level.ron\"\n").as_deref(),
             Some("levels/a.level.ron")
         );
+    }
+}
+
+#[cfg(test)]
+mod kib_asset_typed_integrity_tests {
+    use super::{
+        OPTIONAL_REFERENCE_TAG, REFERENCE_FIELDS_TAG, check_dependency_integrity, optional_references,
+    };
+    use regia_asset::AssetId;
+    use regia_asset::registry::{AssetRegistry, RegistryEntry};
+    use regia_core::id::Guid;
+    use std::collections::BTreeSet;
+
+    fn id(n: u128) -> AssetId {
+        AssetId(Guid::from_u128(n))
+    }
+
+    /// KIF-1646: a `field:` token plus a matching `reference_fields` entry makes a missing
+    /// registry id optional. A path glob, including `*`, does not. An unmarked missing id and an
+    /// unknown root stay `unknown_registry_id`.
+    #[test]
+    fn kib_asset_typed_integrity_optional_field_hides_only_a_matched_missing_id() {
+        let albedo = id(7);
+        let unmarked = id(8);
+        let materials = id(9);
+        let wildcard_dep = id(11);
+        let fields = format!("material.albedo={albedo}, mesh={unmarked}, materials.0={materials}");
+        let reg = AssetRegistry::from_entries([
+            RegistryEntry {
+                id: id(1),
+                path: "assets/levels/room.level.ron".into(),
+                type_path: "regia_asset::CpuMesh".into(),
+                dependencies: vec![albedo, unmarked, materials],
+                tags: [
+                    (OPTIONAL_REFERENCE_TAG.to_owned(), "field:material".into()),
+                    (REFERENCE_FIELDS_TAG.to_owned(), fields),
+                ]
+                .into(),
+                size: 0,
+            },
+            RegistryEntry {
+                id: id(2),
+                path: "assets/levels/wild.level.ron".into(),
+                type_path: "regia_asset::CpuMesh".into(),
+                dependencies: vec![wildcard_dep],
+                tags: [(OPTIONAL_REFERENCE_TAG.to_owned(), "*".into())].into(),
+                size: 0,
+            },
+        ]);
+        let optional = optional_references(&reg);
+        assert!(optional.contains(&(id(1), albedo)), "{optional:?}");
+        assert!(!optional.contains(&(id(1), unmarked)), "{optional:?}");
+        assert!(!optional.contains(&(id(1), materials)), "{optional:?}");
+        assert!(!optional.contains(&(id(2), wildcard_dep)), "{optional:?}");
+
+        let shipped = BTreeSet::from([id(1), id(2)]);
+        let report = check_dependency_integrity(&reg, &[id(1), id(2), id(99)], &shipped, &optional, None);
+        let unknown: BTreeSet<AssetId> = report
+            .problems
+            .iter()
+            .filter(|problem| problem.detail == Some("unknown_registry_id"))
+            .map(|problem| problem.target)
+            .collect();
+        assert!(
+            !unknown.contains(&albedo),
+            "a field-matched missing id is not unknown_registry_id: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&unmarked),
+            "no reference_fields match stays unknown: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&materials),
+            "materials.0 does not match field:material: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&wildcard_dep),
+            "a path glob cannot hide an unknown id: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&id(99)),
+            "an unknown root stays unknown: {unknown:?}"
+        );
+        assert_eq!(report.examined_edges, 4, "optional edges are still examined");
     }
 }

@@ -4,8 +4,9 @@
 //! A [`crate::DefKind::StateTree`] node runs a `.statetree.ron` until it succeeds or fails.
 //! A state-tree task whose path starts with `bt:` runs a `.bt.ron` the same way.
 //! Bridges nest at most four deep (`BRIDGE_DEPTH`), and a path may not appear twice on that stack.
+//! One tree opens at most 1,024 bridges in all (`MAX_BRIDGES`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::state_tree::{StateTreeError, StateTreeRunStatus};
 use crate::task::{BtContext, BtStatus, BtTask};
@@ -14,11 +15,52 @@ use crate::tree::{BehaviorTree, BtTaskRegistry};
 /// How many bridges may be open while one tree compiles.
 pub(crate) const BRIDGE_DEPTH: usize = 4;
 
-const BT_PREFIX: &str = "bt:";
-const BT_SUFFIX: &str = ".bt.ron";
+/// How many bridges the compile of one top-level tree opens in all. An asset is compiled once per
+/// use, so the depth alone would let a few files expand to millions of trees.
+const MAX_BRIDGES: usize = 1024;
+
+pub(crate) const BT_PREFIX: &str = "bt:";
+pub(crate) const BT_SUFFIX: &str = ".bt.ron";
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BRIDGE_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The compiles open on this thread, and the bridges opened since the outermost one began.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    static COMPILES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// A tree's compile, from [`enter_compile`] to its end on every exit path.
+pub(crate) struct CompileGuard;
+
+/// Marks a behavior tree's or a state tree's compile as open. The outermost one starts the count of
+/// [`MAX_BRIDGES`] again.
+pub(crate) fn enter_compile() -> CompileGuard {
+    let (open, bridges) = COMPILES.get();
+    COMPILES.set((open + 1, if open == 0 { 0 } else { bridges }));
+    CompileGuard
+}
+
+impl Drop for CompileGuard {
+    fn drop(&mut self) {
+        let (open, bridges) = COMPILES.get();
+        COMPILES.set((open.saturating_sub(1), bridges));
+    }
 }
 
 pub(crate) struct BridgeGuard;
@@ -35,7 +77,8 @@ impl Drop for BridgeGuard {
 ///
 /// # Errors
 ///
-/// `bridge_cycle` when `path` is already on the stack, `bridge_depth` past four open bridges.
+/// `bridge_cycle` when `path` is already on the stack, `bridge_depth` past four open bridges,
+/// `bridge_limit` past [`MAX_BRIDGES`] in one tree.
 pub(crate) fn enter_bridge(path: &str) -> Result<BridgeGuard, &'static str> {
     BRIDGE_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
@@ -45,6 +88,11 @@ pub(crate) fn enter_bridge(path: &str) -> Result<BridgeGuard, &'static str> {
         if stack.len() >= BRIDGE_DEPTH {
             return Err("bridge_depth");
         }
+        let (open, bridges) = COMPILES.get();
+        if bridges >= MAX_BRIDGES {
+            return Err("bridge_limit");
+        }
+        COMPILES.set((open, bridges + 1));
         stack.push(path.to_string());
         Ok(BridgeGuard)
     })

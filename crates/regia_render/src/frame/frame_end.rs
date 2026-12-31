@@ -76,6 +76,7 @@ impl FrameRenderer {
     /// Publishes the frame's timings and counters, keeps its history for the next frame, runs
     /// the eviction sweep and returns the frame's lists to the scratch.
     pub(super) fn finish_frame(&mut self, end: FrameEnd) {
+        let _span = tracing::info_span!("frame_end").entered();
         let FrameEnd {
             frame_started,
             submit_ms,
@@ -122,7 +123,8 @@ impl FrameRenderer {
             submit_stats.index_binds = binds.index;
             submit_stats.index_binds_skipped = binds.index_skipped;
             self.submission.publish(submit_stats);
-            self.encode_counters = self.encode_probe.finish(
+            self.encode_counters = self.encode_probe.finish_with_scope(
+                Some(&self.worker_uploads),
                 &self.draw_counts,
                 draws
                     .iter()
@@ -150,10 +152,10 @@ impl FrameRenderer {
 
         self.prev_view_proj = unjittered_vp.to_cols_array_2d();
         self.have_prev_vp = true;
-        self.prev_models.clear();
+        self.prev_models
+            .set(draws.iter().map(|draw| (draw.object, draw.model)));
         self.prev_palettes.clear();
         for draw in &draws {
-            self.prev_models.insert(draw.object, draw.model);
             if draw.joint_count > 0 {
                 self.prev_palettes
                     .insert(draw.object, (draw.joint_base, draw.joint_count));
@@ -178,6 +180,8 @@ impl FrameRenderer {
         if !view_pass && (self.cache_trim_pending || self.frame_index.is_multiple_of(EVICT_SWEEP_EVERY)) {
             let pressure = std::mem::take(&mut self.cache_trim_pending);
             self.evict(now, pressure);
+        } else if !view_pass && self.frame_index.is_multiple_of(DEAD_MATERIAL_REAP_EVERY) {
+            self.reap_dead_materials(now);
         }
         if commit_csm {
             self.csm_valid = true;
@@ -203,6 +207,7 @@ impl FrameRenderer {
         self.scratch.caster_slot.give(caster_slot);
         self.scratch.shadow_jobs.give(shadow_jobs);
         self.scratch.draws.give(draws);
+        self.persist.mark_frame_completed(view_pass);
         self.scratch.end_frame(self.culler.scratch_growths());
     }
 }

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/audio/pickup.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 1101,
+        params_hash: "b3:0a81ae40fa8dd6be51b558b04db7668dc8ded27318ff447ab47b58bb487ea0ac",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:fc5dacca62217b16c1115ff247c8f2ccb6b925ea3fc0bed12059fd77a915519c",
+)

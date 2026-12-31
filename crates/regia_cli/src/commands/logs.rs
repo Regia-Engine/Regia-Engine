@@ -284,7 +284,7 @@ fn execute_perf(args: &PerfGateArgs) -> CommandOutput {
 
 /// Runs the command.
 ///
-/// Triage exit 0 means analysis completed, even when it found an unhealthy session.
+/// Triage exit 0 means analysis completed, even when it found an unhealthy session, and 2 is bad input.
 /// Perf-gate exit 0 is a pass, 1 is a failed gate, and 2 is bad input.
 /// Merge exits 0 with a timeline and 2 on bad input; rss-trend exits 0, 1 on a leak, 2 on bad input.
 pub fn run(command: &LogsCommand) -> ExitCode {
@@ -314,7 +314,7 @@ pub fn run(command: &LogsCommand) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("{}: {}", error.code, error.message);
+                report_error(args.json, &error.code, &error.message);
                 ExitCode::from(2)
             }
         },
@@ -333,6 +333,16 @@ pub fn run(command: &LogsCommand) -> ExitCode {
             };
             ExitCode::from(code)
         }
+    }
+}
+
+/// Reports a failed triage: one JSON object on stdout with `--json`, else a line on stderr.
+fn report_error(json: bool, code: &str, message: &str) {
+    let message = regia_core::privacy::scrub_report(message);
+    if json {
+        outln!("{}", json!({"ok":false,"error":{"code":code,"message":message}}));
+    } else {
+        eprintln!("{code}: {message}");
     }
 }
 
@@ -358,16 +368,8 @@ fn run_triage(args: &TriageArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            let message = regia_core::privacy::scrub_report(&error.message);
-            if args.json {
-                outln!(
-                    "{}",
-                    json!({"ok":false,"error":{"code":error.code,"message":message}})
-                );
-            } else {
-                eprintln!("{}: {message}", error.code);
-            }
-            ExitCode::FAILURE
+            report_error(args.json, &error.code, &error.message);
+            ExitCode::from(2)
         }
     }
 }

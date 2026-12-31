@@ -33,6 +33,69 @@ pub fn speech_like(n: usize, rate: u32, seed: u64, level_db: f32) -> Vec<f32> {
     out
 }
 
+/// Voiced syllables: a glottal pulse train with vibrato (90 to 150 Hz) through three formant
+/// resonators whose centers move between vowels, 180 ms on and 70 ms off, normalized to RMS
+/// `level_db` dBFS over the whole signal. Harmonic, unlike [`speech_like`], so a network trained on
+/// voices recognizes it.
+#[cfg(feature = "voice-denoise-rnn")]
+pub fn voiced_speech(n: usize, rate: u32, seed: u64, level_db: f32) -> Vec<f32> {
+    use std::f64::consts::{PI, TAU};
+    /// First three formants of five vowels, Hz (rounded averages of an adult voice).
+    const VOWELS: [[f64; 3]; 5] = [
+        [730.0, 1090.0, 2440.0],
+        [270.0, 2290.0, 3010.0],
+        [300.0, 870.0, 2240.0],
+        [530.0, 1840.0, 2480.0],
+        [570.0, 840.0, 2410.0],
+    ];
+    const BANDWIDTHS: [f64; 3] = [80.0, 100.0, 140.0];
+    let fs = f64::from(rate);
+    let mut rng = Pcg32::new(seed);
+    let mut state = [[0.0f64; 2]; 3];
+    let mut phase = 0.0f64;
+    let syllable = 0.25 * fs;
+    let mut vowel = 0usize;
+    let mut pitch = 120.0f64;
+    let mut current = usize::MAX;
+    let mut out: Vec<f32> = (0..n)
+        .map(|i| {
+            let index = (i as f64 / syllable) as usize;
+            if index != current {
+                current = index;
+                vowel = ((rng.next_f32() * 5.0) as usize).min(4);
+                pitch = 90.0 + 60.0 * f64::from(rng.next_f32());
+            }
+            let t = i as f64 / fs;
+            let within = i as f64 / syllable - index as f64;
+            let envelope = if within < 0.72 {
+                (PI * within / 0.72).sin().sqrt()
+            } else {
+                0.0
+            };
+            phase += pitch * (1.0 + 0.02 * (TAU * 5.0 * t).sin()) / fs;
+            phase -= phase.floor();
+            // A raised-cosine glottal opening over 40 % of the period.
+            let pulse = if phase < 0.4 {
+                0.5 - 0.5 * (TAU * phase / 0.4).cos()
+            } else {
+                0.0
+            };
+            let source = (pulse - 0.2) * envelope;
+            let mut sum = 0.0f64;
+            for ((st, center), width) in state.iter_mut().zip(VOWELS[vowel]).zip(BANDWIDTHS) {
+                let r = (-PI * width / fs).exp();
+                let y = (1.0 - r) * source + 2.0 * r * (TAU * center / fs).cos() * st[0] - r * r * st[1];
+                st[1] = st[0];
+                st[0] = y;
+                sum += y;
+            }
+            sum as f32
+        })
+        .collect();
+    normalize(&mut out, level_db);
+    out
+}
+
 /// Scales `samples` to RMS `level_db` dBFS (no-op on silence).
 pub fn normalize(samples: &mut [f32], level_db: f32) {
     let rms = (energy(samples) / samples.len().max(1) as f64).sqrt();

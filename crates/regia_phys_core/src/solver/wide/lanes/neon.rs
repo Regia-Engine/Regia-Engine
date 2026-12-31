@@ -10,12 +10,18 @@
 use core::arch::aarch64::{
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     float32x4_t,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    float64x2_t,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vabsq_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vaddq_f32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vaddq_f64,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vaddq_s32,
+    // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+    vaddvq_u32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vandq_u32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
@@ -24,14 +30,24 @@ use core::arch::aarch64::{
     vceqq_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vcgtq_f32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vcgtq_f64,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vcltq_f32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vcltq_f64,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vcvt_f64_f32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vcvt_high_f64_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vcvtq_f32_s32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vdivq_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vdupq_n_f32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vdupq_n_f64,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vdupq_n_s32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
@@ -41,27 +57,41 @@ use core::arch::aarch64::{
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vget_high_u32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+    vget_lane_f32,
+    // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vget_lane_u32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vget_low_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vget_low_u32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vgetq_lane_u64,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vld1q_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vld1q_s32,
+    // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+    vld1q_u32,
+    // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+    vmax_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vmin_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vminvq_u32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vmulq_f32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vmulq_f64,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vnegq_f32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vnegq_f64,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vorr_u32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vorrq_u32,
+    // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+    vpmax_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vpmin_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
@@ -78,6 +108,8 @@ use core::arch::aarch64::{
     vst1q_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vsubq_f32,
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    vsubq_f64,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vzip1q_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
@@ -308,6 +340,13 @@ impl SimdWide for NeonW4 {
     }
 
     #[inline(always)]
+    fn eq(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: NEON is guaranteed on aarch64.
+        // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+        NeonFloat(unsafe { vreinterpretq_f32_u32(vceqq_f32(a.0, b.0)) })
+    }
+
+    #[inline(always)]
     fn gt(a: Self::Float, b: Self::Float) -> Self::Float {
         // SAFETY: NEON is guaranteed on aarch64.
         // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
@@ -338,6 +377,33 @@ impl SimdWide for NeonW4 {
             let p = vorr_u32(vget_low_u32(m), vget_high_u32(m));
             // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
             (vget_lane_u32::<0>(p) | vget_lane_u32::<1>(p)) != 0
+        }
+    }
+
+    #[inline(always)]
+    fn mask_bits(mask: Self::Float) -> u32 {
+        const BITS: [u32; 4] = [1, 2, 4, 8];
+        // SAFETY: NEON is guaranteed on aarch64 and `BITS` has 4 u32 elements.
+        unsafe {
+            // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+            let m = vreinterpretq_u32_f32(mask.0);
+            // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+            let w = vandq_u32(m, vld1q_u32(BITS.as_ptr()));
+            // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+            vaddvq_u32(w)
+        }
+    }
+
+    #[inline(always)]
+    fn hmax(a: Self::Float) -> f32 {
+        // SAFETY: NEON is guaranteed on aarch64.
+        unsafe {
+            // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+            let m = vmax_f32(vget_low_f32(a.0), vget_high_f32(a.0));
+            // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+            let m = vpmax_f32(m, m);
+            // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
+            vget_lane_f32::<0>(m)
         }
     }
 
@@ -518,5 +584,152 @@ impl SimdWide for NeonW4 {
                 vst1q_f32(dst.add(4), ws[lane].0);
             }
         }
+    }
+}
+
+/// Widens four `f32` to two `f64` pairs, low half first.
+///
+/// # Safety
+/// The CPU must support NEON, which every aarch64 target of the engine does.
+#[inline(always)]
+// det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+unsafe fn widen_pair(src: &[f32; 4]) -> (float64x2_t, float64x2_t) {
+    // SAFETY: NEON is baseline on aarch64 and `src` holds 4 `f32` elements.
+    // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+    unsafe {
+        // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+        let v = vld1q_f32(src.as_ptr());
+        // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+        let lo = vcvt_f64_f32(vget_low_f32(v));
+        // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+        let hi = vcvt_high_f64_f32(v);
+        // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+        (lo, hi)
+    }
+}
+
+/// Four-wide `f64` residual check across all blocks of a held island using two NEON `f64x2` halves.
+/// Uses separate `vmulq_f64` and `vaddq_f64` (no FMA) to match scalar `dot3` bit for bit.
+#[inline(always)]
+pub(crate) fn hold_blocks_fail_w4(blocks: &[super::HoldBlockW4], vels: &[super::HoldVel], tol: f64) -> bool {
+    // SAFETY: NEON is baseline on aarch64 and every array pointer references 4 `f32` elements.
+    unsafe {
+        // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+        let tol_v = vdupq_n_f64(tol);
+        // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+        let neg_tol_v = vdupq_n_f64(-tol);
+
+        for block in blocks {
+            let a = &vels[block.idx_a as usize];
+            let b = &vels[block.idx_b as usize];
+            let n = block.normal;
+            let vn_lin = n[0] * (b.linear[0] - a.linear[0])
+                + n[1] * (b.linear[1] - a.linear[1])
+                + n[2] * (b.linear[2] - a.linear[2]);
+            let n_wa = [
+                n[1] * a.angular[2] - n[2] * a.angular[1],
+                n[2] * a.angular[0] - n[0] * a.angular[2],
+                n[0] * a.angular[1] - n[1] * a.angular[0],
+            ];
+            let n_wb = [
+                n[1] * b.angular[2] - n[2] * b.angular[1],
+                n[2] * b.angular[0] - n[0] * b.angular[2],
+                n[0] * b.angular[1] - n[1] * b.angular[0],
+            ];
+            let pts = &block.points;
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let (rbx_lo, rbx_hi) = widen_pair(&pts.rb_x);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let (rby_lo, rby_hi) = widen_pair(&pts.rb_y);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let (rbz_lo, rbz_hi) = widen_pair(&pts.rb_z);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let (rax_lo, rax_hi) = widen_pair(&pts.ra_x);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let (ray_lo, ray_hi) = widen_pair(&pts.ra_y);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let (raz_lo, raz_hi) = widen_pair(&pts.ra_z);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let (lv_lo, lv_hi) = widen_pair(&pts.leaving);
+
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let vn = vdupq_n_f64(vn_lin);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let nwb0 = vdupq_n_f64(n_wb[0]);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let nwb1 = vdupq_n_f64(n_wb[1]);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let nwb2 = vdupq_n_f64(n_wb[2]);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let nwa0 = vdupq_n_f64(n_wa[0]);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let nwa1 = vdupq_n_f64(n_wa[1]);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let nwa2 = vdupq_n_f64(n_wa[2]);
+
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let db_lo = vaddq_f64(
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                vaddq_f64(vmulq_f64(rbx_lo, nwb0), vmulq_f64(rby_lo, nwb1)),
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                vmulq_f64(rbz_lo, nwb2),
+            );
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let da_lo = vaddq_f64(
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                vaddq_f64(vmulq_f64(rax_lo, nwa0), vmulq_f64(ray_lo, nwa1)),
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                vmulq_f64(raz_lo, nwa2),
+            );
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let r_lo = vsubq_f64(vnegq_f64(vsubq_f64(vaddq_f64(vn, db_lo), da_lo)), lv_lo);
+
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let db_hi = vaddq_f64(
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                vaddq_f64(vmulq_f64(rbx_hi, nwb0), vmulq_f64(rby_hi, nwb1)),
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                vmulq_f64(rbz_hi, nwb2),
+            );
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let da_hi = vaddq_f64(
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                vaddq_f64(vmulq_f64(rax_hi, nwa0), vmulq_f64(ray_hi, nwa1)),
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                vmulq_f64(raz_hi, nwa2),
+            );
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let r_hi = vsubq_f64(vnegq_f64(vsubq_f64(vaddq_f64(vn, db_hi), da_hi)), lv_hi);
+
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let gt_lo = vcgtq_f64(r_lo, tol_v);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let gt_hi = vcgtq_f64(r_hi, tol_v);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let lt_lo = vcltq_f64(r_lo, neg_tol_v);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let lt_hi = vcltq_f64(r_hi, neg_tol_v);
+
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let gt_mask = ((vgetq_lane_u64::<0>(gt_lo) & 1) as u8)
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                | (((vgetq_lane_u64::<1>(gt_lo) & 1) as u8) << 1)
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                | (((vgetq_lane_u64::<0>(gt_hi) & 1) as u8) << 2)
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                | (((vgetq_lane_u64::<1>(gt_hi) & 1) as u8) << 3);
+            // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+            let lt_mask = ((vgetq_lane_u64::<0>(lt_lo) & 1) as u8)
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                | (((vgetq_lane_u64::<1>(lt_lo) & 1) as u8) << 1)
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                | (((vgetq_lane_u64::<0>(lt_hi) & 1) as u8) << 2)
+                // det-scan: allow(simd_type): bit-exact NEON f64x2 hold residual check
+                | (((vgetq_lane_u64::<1>(lt_hi) & 1) as u8) << 3);
+            if ((gt_mask | (lt_mask & pts.loaded_mask)) & pts.active_mask) != 0 {
+                return true;
+            }
+        }
+        false
     }
 }

@@ -138,3 +138,29 @@ fn without_overlay_roots_only_assets_is_searched() {
     assert_eq!(damage(&app), None);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// An overlay root whose own folder is named `assets` (another project's) is no different: a
+/// change of a copy the project shadows is not this table's.
+#[test]
+fn a_shadowed_overlay_folder_named_assets_does_not_replace_the_rows() {
+    let root = regia_test_utils::unique_temp_dir("overlay_runtime_assets_name");
+    put(
+        &root.join("Regia.toml"),
+        "[project]\nname = \"overlay\"\n\n[cook.overlay_roots]\npaths = [\"shared/assets\"]\n",
+    );
+    let own = root.join("assets").join(TABLE);
+    let shared = root.join("shared/assets").join(TABLE);
+    put(&own, &table(10));
+    put(&shared, &table(99));
+    let mut app = app_with_table(&root);
+    assert_eq!(damage(&app), Some(10));
+    app.world_mut()
+        .write_message(SourceAssetChanged::new(shared.clone()));
+    app.update();
+    assert_eq!(damage(&app), Some(10), "the project's rows stay");
+    put(&own, &table(11));
+    app.world_mut().write_message(SourceAssetChanged::new(own));
+    app.update();
+    assert_eq!(damage(&app), Some(11), "the project's own file reloads");
+    let _ = std::fs::remove_dir_all(&root);
+}

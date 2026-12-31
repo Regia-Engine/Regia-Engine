@@ -275,6 +275,12 @@ pub struct FogOverlayPass {
     handle: FogOverlayHandle,
     gpu: Option<Gpu>,
     image: Option<FogImage>,
+    /// Reusable grow-only staging buffer (`(buffer, capacity_bytes)`) for dirty-row uploads.
+    staging: Option<(wgpu::Buffer, u64)>,
+    /// Scratch CPU staging bytes reused across row uploads.
+    padded: Vec<u8>,
+    /// Cached bind groups keyed by `(fog_view, depth_view, multisampled)`.
+    bind_groups: crate::bind_cache::BindCache<(wgpu::TextureView, wgpu::TextureView, bool)>,
 }
 
 impl std::fmt::Debug for FogOverlayPass {
@@ -320,6 +326,9 @@ impl FogOverlayPass {
             handle,
             gpu: None,
             image: None,
+            staging: None,
+            padded: Vec::new(),
+            bind_groups: crate::bind_cache::BindCache::default(),
         }
     }
 
@@ -526,27 +535,40 @@ impl FogOverlayPass {
         };
         let pitch = cols.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let total: u32 = runs.iter().map(|r| r.1).sum();
-        let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fog of war staging"),
-            size: u64::from(pitch) * u64::from(total),
-            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut padded = vec![0u8; pitch as usize * total as usize];
+        let needed = u64::from(pitch) * u64::from(total);
+        // Reuse a grow-only staging buffer sized to the full grid or current upload so
+        // steady-play row updates create zero GPU buffers per frame.
+        let full_grid = u64::from(pitch) * u64::from(rows);
+        if self.staging.as_ref().is_none_or(|(_, cap)| *cap < needed) {
+            let cap = needed.max(full_grid);
+            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fog of war staging"),
+                size: cap,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.staging = Some((buffer, cap));
+        }
+        let Some((staging, _)) = self.staging.as_ref() else {
+            return 0;
+        };
+        let byte_len = pitch as usize * total as usize;
+        self.padded.resize(byte_len, 0);
+        self.padded[..byte_len].fill(0);
         let mut at = 0usize;
         for &(first, count) in &runs {
             for row in first..first + count {
                 let src = &s.texels[row as usize * cols as usize..(row as usize + 1) * cols as usize];
-                padded[at * pitch as usize..at * pitch as usize + cols as usize].copy_from_slice(src);
+                self.padded[at * pitch as usize..at * pitch as usize + cols as usize].copy_from_slice(src);
                 at += 1;
             }
         }
-        ctx.write_buffer(&staging, 0, &padded);
+        ctx.write_buffer(staging, 0, &self.padded[..byte_len]);
         let mut offset = 0u64;
         for &(first, count) in &runs {
             ctx.encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
-                    buffer: &staging,
+                    buffer: staging,
                     layout: wgpu::TexelCopyBufferLayout {
                         offset,
                         bytes_per_row: Some(pitch),
@@ -585,11 +607,8 @@ impl FogOverlayPass {
         let device = ctx.device;
         self.upload(ctx, &mut s);
         let look = s.look;
-        let world_from_clip = ctx.clip_from_world.inverse();
+        let world_from_clip = ctx.clip_from_world.inverse().to_cols_array();
         let view = ctx.viewport;
-        let mut floats: Vec<f32> = world_from_clip.to_cols_array().to_vec();
-        floats.extend_from_slice(&view);
-        floats.extend_from_slice(&[s.origin[0], s.origin[1], s.size[0], s.size[1]]);
         let softness = if look.softness.is_finite() {
             look.softness.clamp(0.0, 2.0)
         } else {
@@ -600,43 +619,49 @@ impl FogOverlayPass {
         } else {
             0.0
         };
-        floats.extend_from_slice(&[s.cols as f32, s.rows as f32, softness, strength]);
         let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-        let t = look.explored_tint.map(unit);
-        floats.extend_from_slice(&[t[0], t[1], t[2], unit(look.explored_darkness)]);
-        let t = look.unexplored_tint.map(unit);
-        floats.extend_from_slice(&[t[0], t[1], t[2], unit(look.unexplored_darkness)]);
-        let bytes: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let exp = look.explored_tint.map(unit);
+        let unexp = look.unexplored_tint.map(unit);
+        let mut floats = [0.0f32; 36];
+        floats[..16].copy_from_slice(&world_from_clip);
+        floats[16..20].copy_from_slice(&view);
+        floats[20..24].copy_from_slice(&[s.origin[0], s.origin[1], s.size[0], s.size[1]]);
+        floats[24..28].copy_from_slice(&[s.cols as f32, s.rows as f32, softness, strength]);
+        floats[28..32].copy_from_slice(&[exp[0], exp[1], exp[2], unit(look.explored_darkness)]);
+        floats[32..36].copy_from_slice(&[unexp[0], unexp[1], unexp[2], unit(look.unexplored_darkness)]);
         let multisampled = ctx.depth_multisampled;
         let format = ctx.color_format;
         let pipeline = {
             let gpu = self.gpu(device);
-            ctx.write_buffer(&gpu.uniforms, 0, &bytes);
+            ctx.write_buffer(&gpu.uniforms, 0, bytemuck::cast_slice(&floats));
             Self::pipeline(gpu, device, format, multisampled)
         };
         let gpu = self.gpu.as_ref().ok_or("fog overlay pipeline missing")?;
         let image = self.image.as_ref().ok_or("fog overlay texture missing")?;
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("fog overlay bg"),
-            layout: if multisampled { &gpu.layout_ms } else { &gpu.layout },
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: gpu.uniforms.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&image.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&gpu.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(ctx.depth),
-                },
-            ],
+        let key = (image.view.clone(), ctx.depth.clone(), multisampled);
+        let group = self.bind_groups.get_or_insert_with(key, || {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fog overlay bg"),
+                layout: if multisampled { &gpu.layout_ms } else { &gpu.layout },
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gpu.uniforms.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&image.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(ctx.depth),
+                    },
+                ],
+            })
         });
         {
             let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -701,9 +726,22 @@ impl FramePass for FogOverlayPass {
     }
 
     fn prewarm(&mut self, device: &TrackedDevice) -> Result<usize, String> {
-        let fresh = self.gpu.is_none();
-        let _ = self.gpu(device);
-        Ok(usize::from(fresh))
+        let mut built = 0;
+        let formats = [
+            Some(wgpu::TextureFormat::Rgba16Float),
+            device
+                .features()
+                .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+                .then_some(wgpu::TextureFormat::Rg11b10Ufloat),
+        ];
+        let gpu = self.gpu(device);
+        for format in formats.into_iter().flatten() {
+            if !gpu.pipelines.iter().any(|(f, ms, _)| *f == format && !*ms) {
+                let _ = Self::pipeline(gpu, device, format, false);
+                built += 1;
+            }
+        }
+        Ok(built)
     }
 }
 

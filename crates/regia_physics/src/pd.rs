@@ -12,12 +12,12 @@
 //! - [`on_fixed_ground`]: whether everything a body touches is fixed.
 //! - [`rotation_error`]: the angle-axis rotation between two rotations.
 
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Mat3, Quat, Vec3};
 use regia_ecs::prelude::Entity;
 
 use crate::convert::{from_rapier_pose, from_rapier_vec3};
 use crate::world::PhysicsWorld;
-
 /// Mass properties and velocities of one rapier body, in world space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyDynamics {
@@ -34,7 +34,6 @@ pub struct BodyDynamics {
     /// Whether rapier simulates the body (dynamic). Kinematic and fixed bodies ignore forces.
     pub dynamic: bool,
 }
-
 /// The [`BodyDynamics`] of the rapier body that `entity` owns, or `None` when it has none yet (it is
 /// created on the next step after the `RigidBody` component is added).
 pub fn body_dynamics(world: &PhysicsWorld, entity: Entity) -> Option<BodyDynamics> {
@@ -43,7 +42,10 @@ pub fn body_dynamics(world: &PhysicsWorld, entity: Entity) -> Option<BodyDynamic
     let props = &body.mass_properties().local_mprops;
     let (position, rotation) = from_rapier_pose(body.position());
     let local_com = from_rapier_vec3(props.local_com);
-    let frame = rotation * crate::convert::from_rapier_rotation(props.principal_inertia_local_frame);
+    let frame = quat_mul(
+        rotation,
+        crate::convert::from_rapier_rotation(props.principal_inertia_local_frame),
+    );
     let axes = Mat3::from_quat(frame);
     let inverse_principal = from_rapier_vec3(props.inv_principal_inertia);
     let inverse_inertia = axes * Mat3::from_diagonal(inverse_principal) * axes.transpose();
@@ -54,18 +56,16 @@ pub fn body_dynamics(world: &PhysicsWorld, entity: Entity) -> Option<BodyDynamic
     };
     Some(BodyDynamics {
         mass,
-        center_of_mass: position + rotation * local_com,
+        center_of_mass: position + quat_rotate(rotation, local_com),
         inverse_inertia,
         linear: from_rapier_vec3(body.linvel()),
         angular: from_rapier_vec3(body.angvel()),
         dynamic: body.is_dynamic(),
     })
 }
-
 /// Contact points at most this far apart (m) count as touching in [`touching_contact_points`]: a body resting on
 /// the ground can sit a hair above it, inside rapier's prediction distance.
 pub const TOUCH_TOLERANCE: f32 = 0.005;
-
 /// Appends to `out` the world-space points where the colliders of `entity`'s body touch (separation at most
 /// [`TOUCH_TOLERANCE`]) a collider whose owner is not in `exclude`. The points come from the narrow phase of the
 /// last step, in its pair and manifold order; the result is empty when the body has no rapier body yet.
@@ -93,7 +93,7 @@ pub fn touching_contact_points(
                 pair.collider1
             };
             if world
-                .entity_of_collider(other)
+                .entity_of_collider_raw(other)
                 .is_some_and(|e| exclude.contains(&e))
             {
                 continue;
@@ -116,13 +116,11 @@ pub fn touching_contact_points(
         }
     }
 }
-
 /// The torque (N·m) of the drive on `entity`'s joint in the last step: the length of the three axes' torques, zero
 /// with no drive. On the rapier backend `substep_dt` is the step divided by the solver iterations, because rapier
 /// writes back the last substep's impulses. On the phys_v2 backend the core already reports N·m for the step, and
 /// `substep_dt` is unused; a joint with no angular motor reports zero.
 pub fn joint_drive_torque(world: &PhysicsWorld, entity: Entity, substep_dt: f32) -> f32 {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     {
         let _ = substep_dt;
         let Some(&handle) = world.joint_handles.get(&entity) else {
@@ -142,28 +140,7 @@ pub fn joint_drive_torque(world: &PhysicsWorld, entity: Entity, substep_dt: f32)
             .v2
             .drive_torque(crate::backend::phys_v2::joint_key(handle))
     }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let Some(joint) = world
-            .joint_handles
-            .get(&entity)
-            .and_then(|handle| world.impulse_joints.get(*handle))
-        else {
-            return 0.0;
-        };
-        if substep_dt <= 0.0 {
-            return 0.0;
-        }
-        let squared: f32 = ANGULAR_AXES
-            .into_iter()
-            .filter_map(|axis| joint.data.motor(axis))
-            .map(|motor| motor.impulse * motor.impulse)
-            .sum();
-        let torque = squared.sqrt() / substep_dt;
-        if torque.is_finite() { torque } else { 0.0 }
-    }
 }
-
 /// Locks (or frees) every axis of `entity`'s body: the solver treats a locked body as infinitely heavy and it does not
 /// move, but it still has contacts. Locking stops it, also when the body was already locked and moving (after
 /// [`set_body_locked_moving`]).
@@ -199,7 +176,6 @@ pub fn set_body_locked(world: &mut PhysicsWorld, entity: Entity, locked: bool) {
         }
     }
 }
-
 /// The rotation (axis times angle, rad) that takes `current` to `target`, the short way round: zero for
 /// equal rotations and for non-finite input.
 pub fn rotation_error(current: Quat, target: Quat) -> Vec3 {
@@ -211,7 +187,6 @@ pub fn rotation_error(current: Quat, target: Quat) -> Vec3 {
     let error = axis * angle;
     if error.is_finite() { error } else { Vec3::ZERO }
 }
-
 /// Whether every collider `entity`'s body touches (see [`touching_contact_points`]) that is not in `exclude` belongs to a
 /// fixed body. `false` when it touches nothing.
 pub fn on_fixed_ground(world: &PhysicsWorld, entity: Entity, exclude: &[Entity]) -> bool {
@@ -230,7 +205,7 @@ pub fn on_fixed_ground(world: &PhysicsWorld, entity: Entity, exclude: &[Entity])
                 pair.collider1
             };
             if world
-                .entity_of_collider(other)
+                .entity_of_collider_raw(other)
                 .is_some_and(|e| exclude.contains(&e))
             {
                 continue;
@@ -249,7 +224,6 @@ pub fn on_fixed_ground(world: &PhysicsWorld, entity: Entity, exclude: &[Entity])
     }
     touches
 }
-
 /// One joint's implicit drive for [`set_joint_drive`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JointDrive {
@@ -270,7 +244,6 @@ const ANGULAR_AXES: [rapier3d::dynamics::JointAxis; 3] = [
     rapier3d::dynamics::JointAxis::AngY,
     rapier3d::dynamics::JointAxis::AngZ,
 ];
-
 /// Sets (or, with `None`, clears) the implicit drive of the joint whose `Joint` component is on `entity`: rapier's own
 /// angular motors, force based, one per axis, solved with the joint's other constraint rows. A no-op when the joint
 /// does not exist yet. Clearing a joint that has no drive leaves it untouched. Setting a drive wakes the two bodies.
@@ -309,18 +282,18 @@ pub fn set_joint_drive(world: &mut PhysicsWorld, entity: Entity, drive: Option<J
     // imaginary part (twice its arcsine).
     let frame1 = crate::convert::from_rapier_rotation(joint.data.local_frame1.rotation);
     let frame2 = crate::convert::from_rapier_rotation(joint.data.local_frame2.rotation);
-    let mut measured = (frame1.inverse() * drive.target.inverse() * frame2).normalize();
+    let mut measured = crate::ccd::unit_rotation(quat_mul(
+        quat_mul(frame1.inverse(), drive.target.inverse()),
+        frame2,
+    ));
     if measured.w < 0.0 {
         measured = -measured;
     }
     let imaginary = [measured.x, measured.y, measured.z];
-    let axes = Mat3::from_quat(rotation * frame1);
+    let axes = Mat3::from_quat(quat_mul(rotation, frame1));
     for (index, (axis, part)) in ANGULAR_AXES.into_iter().zip(imaginary).enumerate() {
         let component = part.clamp(-1.0, 1.0);
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         let angle = 2.0 * regia_phys_core::math::asin(component);
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        let angle = 2.0 * component.asin();
         let limit = axes.col(index).abs().dot(drive.max_torque.abs());
         joint.data.set_motor(
             axis,
@@ -333,7 +306,6 @@ pub fn set_joint_drive(world: &mut PhysicsWorld, entity: Entity, drive: Option<J
         joint.data.set_motor_max_force(axis, limit);
     }
 }
-
 /// What a body stands on, from [`foot_support`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FootSupport {
@@ -348,7 +320,6 @@ pub struct FootSupport {
     /// That single body is dynamic (it takes forces); `false` for fixed and kinematic bodies.
     pub dynamic: bool,
 }
-
 /// What `entity`'s body touches (see [`touching_contact_points`]) among colliders whose owner is not in `exclude`:
 /// whether all of it is fixed, whether it is all one body, and that body's entity. `None` when it touches nothing.
 pub fn foot_support(world: &PhysicsWorld, entity: Entity, exclude: &[Entity]) -> Option<FootSupport> {
@@ -366,7 +337,7 @@ pub fn foot_support(world: &PhysicsWorld, entity: Entity, exclude: &[Entity]) ->
             } else {
                 pair.collider1
             };
-            let owner = world.entity_of_collider(other);
+            let owner = world.entity_of_collider_raw(other);
             if owner.is_some_and(|e| exclude.contains(&e)) {
                 continue;
             }
@@ -406,13 +377,11 @@ pub fn foot_support(world: &PhysicsWorld, entity: Entity, exclude: &[Entity]) ->
     }
     found
 }
-
 /// World pose (position, rotation) of `entity`'s rapier body, `None` without one.
 pub fn body_pose(world: &PhysicsWorld, entity: Entity) -> Option<(Vec3, Quat)> {
     let body = world.body_handle_of(entity).and_then(|h| world.bodies.get(h))?;
     Some(from_rapier_pose(body.position()))
 }
-
 /// Velocity (m/s) of the material point of `entity`'s body that is at `point` now: the linear velocity plus the
 /// angular velocity crossed with the lever from the center of mass. `None` without a body.
 pub fn point_velocity(world: &PhysicsWorld, entity: Entity, point: Vec3) -> Option<Vec3> {
@@ -420,7 +389,6 @@ pub fn point_velocity(world: &PhysicsWorld, entity: Entity, point: Vec3) -> Opti
     let v = d.linear + d.angular.cross(point - d.center_of_mass);
     Some(if v.is_finite() { v } else { Vec3::ZERO })
 }
-
 /// Locks every axis of `entity`'s body, as [`set_body_locked`] does, and sets its velocity: a locked body keeps the
 /// velocity it has (forces, gravity and contacts do not change it), so it moves along exactly that. Non-finite input
 /// sets zero velocity.
@@ -440,7 +408,6 @@ pub fn set_body_locked_moving(world: &mut PhysicsWorld, entity: Entity, linear: 
     body.set_linvel(crate::convert::to_rapier_vec3(linear), true);
     body.set_angvel(crate::convert::to_rapier_vec3(angular), true);
 }
-
 /// Applies `impulse` (N·s) at the world `point` of `entity`'s body when it is dynamic (wakes it). Non-finite input and
 /// bodies that are not dynamic are ignored.
 pub fn apply_impulse_at_point(world: &mut PhysicsWorld, entity: Entity, impulse: Vec3, point: Vec3) {
@@ -458,11 +425,9 @@ pub fn apply_impulse_at_point(world: &mut PhysicsWorld, entity: Entity, impulse:
         );
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn rotation_error_is_the_short_way_round() {
         let a = Quat::from_rotation_y(0.2);
@@ -474,7 +439,6 @@ mod tests {
         assert!((e2 - e).length() < 1e-5);
         assert_eq!(rotation_error(a, a), Vec3::ZERO);
     }
-
     /// Regression: the support body was the first touched collider in
     /// narrow-phase order, which follows the order the pairs were found. It is the lowest collider
     /// handle now: a foot on two platforms names the same one whichever came under it first.

@@ -1,6 +1,6 @@
 [package]
 name = "regia_gen"
-description = "Procedural mesh helpers (extrude with bevel, lathe, boolean-lite plane clipping, planar and box UV projection over regia_asset::CpuMesh), texture synthesis (seeded tileable noise, masks, mesh edge/cavity and wear masks) and heightfield tools (terrace, pad, thermal erosion, terrain export); deterministic bits on every platform."
+description = "Procedural mesh helpers (extrude with bevel, lathe, closed-solid booleans and plane clipping, planar and box UV projection over regia_asset::CpuMesh), texture synthesis (seeded tileable noise, masks, mesh edge/cavity and wear masks) and heightfield tools (terrace, pad, thermal erosion, terrain export); fixed-order procedural generation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,13 +10,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+rayon = ["regia_mesh_bool/rayon"]
+
 [dependencies]
+regia_mesh_bool.workspace = true
 regia_core = { workspace = true }
 regia_asset = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 blake3 = { workspace = true }
 tracing = { workspace = true }
-
-[dev-dependencies]
 serde_json = { workspace = true }

@@ -176,7 +176,7 @@ fn the_committed_replay_is_the_documented_two_second_scene() {
 
 #[test]
 fn the_sample_project_plays_a_replay_into_a_render_out() {
-    let project = regia_test_utils::unique_temp_dir("render-out-replay-scene");
+    let project = regia_test_utils::unique_drive_project("render-out-replay-scene");
     let replays = project.join("replays");
     std::fs::create_dir_all(&replays).expect("project dir");
     let replay_path = replays.join("tiny.\u{64}o27replay");
@@ -306,7 +306,7 @@ fn pose_from_replay(
 #[test]
 fn two_jobs_armed_at_one_tick_render_the_same_frames_in_one_app() {
     // A replay-driven render runs one job per shot in one host, putting the replay at the shot's start first.
-    let project = regia_test_utils::unique_temp_dir("render-out-replay-repeat");
+    let project = regia_test_utils::unique_drive_project("render-out-replay-repeat");
     let replays = project.join("replays");
     std::fs::create_dir_all(&replays).expect("project dir");
     let replay_path = replays.join("tiny.\u{64}o27replay");

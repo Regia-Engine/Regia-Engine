@@ -18,6 +18,9 @@ pub const MISSING_PATCH_CODE: &str = "engine_patch_table_missing";
 /// The `regia_render` feature that turns the failure into a build on the upstream crates.
 pub const OPT_OUT_FEATURE: &str = "upstream-wgpu-hal";
 
+/// The engine's public repository: the git source of the fix in the failure message.
+pub const ENGINE_REPOSITORY: &str = "https://github.com/Regia-Engine/Regia-Engine";
+
 /// Which vendored crate carries a loss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Crate {
@@ -111,11 +114,11 @@ pub fn failure_message(version: &str, upstream_wgpu_hal: bool, upstream_naga: bo
          [patch.crates-io]\n\
          naga = {{ path = \"../regia-engine-{version}/vendor/naga\" }}\n\
          wgpu-hal = {{ path = \"../regia-engine-{version}/vendor/wgpu-hal\" }}\n\n\
-         With the engine as a git dependency (the git form uses the same tag or rev as the game's regia \
-         dependency):\n\n\
+         With the engine as a git dependency (the git form uses the same URL and the same tag or rev as the \
+         game's regia dependency):\n\n\
          [patch.crates-io]\n\
-         naga = {{ git = \"<engine repository URL>\", tag = \"v{version}\" }}\n\
-         wgpu-hal = {{ git = \"<engine repository URL>\", tag = \"v{version}\" }}\n\n\
+         naga = {{ git = \"{ENGINE_REPOSITORY}\", tag = \"v{version}\" }}\n\
+         wgpu-hal = {{ git = \"{ENGINE_REPOSITORY}\", tag = \"v{version}\" }}\n\n\
          To build on the crates.io copies anyway (every loss above stays, and the renderer logs a warning at \
          device creation), turn on the opt-out feature:\n\n\
          regia = {{ version = \"{version}\", features = [\"{OPT_OUT_FEATURE}\"] }}\n\n\
@@ -176,18 +179,38 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("naga = { git = \"<engine repository URL>\", tag = \"v0.8.3\" }"),
+            text.contains(&format!(
+                "naga = {{ git = \"{ENGINE_REPOSITORY}\", tag = \"v0.8.3\" }}"
+            )),
             "{text}"
         );
         assert!(
-            text.contains("wgpu-hal = { git = \"<engine repository URL>\", tag = \"v0.8.3\" }"),
+            text.contains(&format!(
+                "wgpu-hal = {{ git = \"{ENGINE_REPOSITORY}\", tag = \"v0.8.3\" }}"
+            )),
             "{text}"
         );
         assert!(
-            text.contains("same tag or rev as the game's regia dependency"),
+            text.contains("the same URL and the same tag or rev as the game's regia dependency"),
             "{text}"
         );
         assert!(text.contains("features = [\"upstream-wgpu-hal\"]"), "{text}");
+    }
+
+    /// KIF-0147: both git lines name a URL and a tag a game can paste as they are.
+    #[test]
+    fn kib_project_generated_build_the_git_fix_names_a_real_source() {
+        let text = failure_message("0.8.3", true, true);
+        assert!(
+            !text.contains('<') && !text.contains('>'),
+            "a placeholder: {text}"
+        );
+        for krate in ["naga", "wgpu-hal"] {
+            let line = format!(
+                "{krate} = {{ git = \"https://github.com/Regia-Engine/Regia-Engine\", tag = \"v0.8.3\" }}"
+            );
+            assert!(text.contains(&line), "{line}:\n{text}");
+        }
     }
 
     #[test]

@@ -268,6 +268,8 @@ editor metadata, and never insert event bindings into an old graph. Canonical se
 Lane 6 updates the loader, migration-source list, corpus, format guide, fingerprint and `upgrade-project`
 dry-run/write paths together. A v3 reader rejects v4 as `unsupported_version`. The batch-3 deadline and the
 one-step rule of spec 12 § 4a apply (§ 8); batch 4 cannot authorize this existing-family change.
+The runtime currently reads the `event/` scope from v3 files with an unchanged file shape (ADR-15292); the
+v4 step above is a separate, still open format-window decision.
 
 1. **Node docs.** `BtTaskRegistry::register_doc(path, TaskDoc { category, label, summary, params: [ParamDoc { key,
    kind, default, help, asset_kind? }], presentation })`. The canvas palette groups by `category` and shows `label`;
@@ -476,8 +478,8 @@ A new classified list `crates/regia_editor/agent-ui-paths.ron`, one row per agen
 ```
 
 Classes: `panel` (read data a named panel shows), `menu`, `shortcut`, `gesture`, `cli` (a `regia` command does the
-same), `protocol_only` (session plumbing that reads or changes no project state; needs a `note`), `gap` (needs a
-follow-up). `cargo xtask seat-parity [--json]`, also run by `book-check`:
+same), `protocol_only` (session plumbing that reads or changes no project state, or a method an ADR keeps agent-only
+with that ADR named in its note, ADR-15328; needs a `note`), `gap` (needs a follow-up). `cargo xtask seat-parity [--json]`, also run by `book-check`:
 
 The rule in § 5.3 includes an explicitly documented CLI path; a `cli` row must name a real command invoking
 the same operation, not a generic "use Rust" escape. `protocol_only` cannot classify a project mutation.
@@ -603,6 +605,40 @@ six pages' steps, ticked by the same predicates the checks use. `learn.list`, `l
 [`specs/61`] are added. Seat `off` hides only the agent items of the checklist.
 Keep the existing `editor.first_hour` level-building walk-through and `book/agents/first-hour-guide.md`
 working; the new six-page project flow is a distinct checklist, not a replacement for its step ids or protocol.
+
+### 6.5 Tutorials against a release (ADR-16894)
+
+A tutorial is a book page whose shell fences are tagged
+`sh,tutorial=<step-id>[,optional][,screenshot][,limit=<n>s][,corner=<place>]`. The heading
+and the paragraph above a fence are the step's title and text; the agent calls and the `# expect` and `# until`
+comments in it are what the step does and what must be true afterwards. `cargo xtask walkthrough --release DIR` runs
+the tutorials with the editor and the `regia` of an unpacked release, each in new project, home and settings folders,
+and writes a schema 2 report that names the release's version and commit and gives every step pass, fail or skipped.
+`book/agents/walkthrough.md` documents the fences, the report and the exit codes.
+
+`tutorials/editor-first-scene.md` (the first hour) and `tutorials/editor-first-material.md` (materials) use the format.
+`editor.first_hour`'s own steps differ from the first-scene page, so the two keep separate step lists.
+
+`--record` films the same run (ADR-16955): the editor draws its window into a picture, in a recording profile, at film
+time; the step's heading and paragraph are its caption, and a step lasts at least as long as they take to read. The
+output is a WebM video, a side file with each step's frames and seconds, and a WebVTT file. A `recording` block
+(§ 6.2) stays the plan of a person's own recording and is not read by the runner. `--no-overlay` gives a frame-aligned
+picture without captions and keys, and `--retake STEP` films one step from the project a full run kept.
+
+**Published tutorials (ADR-16989).** `regia walkthrough <name>.published.json` runs tutorials again as they were
+published, against an installed release and without the repository. The manifest (`<name>.published.json`, format
+`published-tutorials`) names each page's published copy, the release it was made with, its recording and its side file. A
+failed step has a cause (`control_gone`, `text_changed`, `value_differs`, `timeout`, `crashed`, `command_failed`,
+`other`). A step whose checks pass is `changed` when the picture under the control it highlights differs from the recorded
+frame by more than the manifest's limit; both frames lie beside the report. The exit code is 1 for a broken tutorial, 3 when
+pictures changed and nothing is broken, 2 for a wrong call. A release is not blocked by it.
+
+**Corner region.** `corner=bottom-right:25` in a step's tag keeps an empty 16:9 region of the picture free from that step
+on, 25 percent of the width, for something laid over the video when it is cut; `corner=off` ends it. The side file has its
+corner, percent and place in pixels for each step. The engine draws nothing in it and uses no camera.
+
+This does not replace § 6.3: a check there is a script beside a page, run against the workspace build, while a
+tutorial has no text but the page and tests what was shipped.
 
 ## 7. Starter content
 
@@ -776,3 +812,26 @@ logic graph (`specs/102`), the action registry and parity scan (ADR-7307, ADR-74
 and staged review (`specs/23` § 5), and assistant onboarding (`specs/125`). No outside engine's source or design
 documents were used. Logic-to-code generation is ordinary compiler practice (each rule lowered to a function, each
 multi-tick chain to an explicit state machine); `docs/provenance.md` gets one row when the generator lands.
+
+### 5.1 implementation clarification: connection class and cooperative control (ADR-15390)
+
+The seat is cooperative control, not a sandbox or a security feature. An assistant with shell access
+can invoke `regia project seat drive` or edit `Regia.toml`. Setup connect mints an assistant credential
+separate from the project automation token. The authenticated token determines the client class;
+request names and role labels never raise it. Each outside assistant connection has an implicit
+session in the existing Propose queue, so hosted and outside clients share approval behavior.
+
+Assist applies Read and Play directly and stages editor EditScene/Assets calls. History and disk
+operations (`editor.undo`, `editor.redo`, `editor.save`/`editor.save_level`) and world replacement
+cannot join a proposal transaction and return `session_propose_live_unsupported`. Mutations outside
+`editor.*` return the same code, except proposal creation/rejection, notification posting and seat
+lowering. Build/Tools are above the assist ceiling. Review approval and session controls belong to
+the maker in every seat. Drive/Act otherwise uses the profile. Allow-for-this-session grants assist
+behavior to that connection without modifying the manifest. The table and examples are in
+`book/agents/agent-seat.md`.
+
+Implementation correction (ADR-15390, following ADR-15391): the ordinary project token is an assistant
+credential, not an automation exemption. Maker-launched runs use separate in-memory grants scoped to
+methods, permissions and project lifetime. Lowering cancels proposals and session allowances and revokes
+run grants. Unsupported Assist transactions return `seat_staging_unsupported`; the earlier clarification's
+`session_propose_live_unsupported` spelling and project-token exemption are superseded.

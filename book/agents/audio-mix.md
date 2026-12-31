@@ -18,7 +18,7 @@ meter.
         "current_db": -6.0, "applied_db": -6.0, "muted": false, "bypass_medium": false,
         "sends": [{ "bus": "Reverb", "volume_db": -60.0 }] }, … ],
     "snapshot": null,
-    "limiter": { "enabled": true, "ceiling_db": 0.0, "release_ms": 80.0 },
+    "limiter": { "enabled": true, "ceiling_db": 0.0, "release_ms": 80.0, "linked": true },
     "meter": { "frames": 96000, "peak_in_db": 3.1, "peak_out_db": 0.0, "would_clip": true,
                "max_reduction_db": 3.1, "limited_frames": 2210, "nonfinite_samples": 0 },
     "headless": true, "real_voices": 12, "virtual_voices": 0,
@@ -84,12 +84,17 @@ hard-clipped. It also replaces NaN or infinite samples with silence.
 
 ```json
 { "method": "audio.set_limiter", "params": { "ceiling_db": -1.0, "release_ms": 120 } }
-→ { "before": { "enabled": true, "ceiling_db": 0.0, "release_ms": 80.0 },
-    "after":  { "enabled": true, "ceiling_db": -1.0, "release_ms": 120.0 } }
+→ { "before": { "enabled": true, "ceiling_db": 0.0, "release_ms": 80.0, "linked": true },
+    "after":  { "enabled": true, "ceiling_db": -1.0, "release_ms": 120.0, "linked": true } }
 ```
 
 `ceiling_db` is -24..=0, `release_ms` 1..=2000. `enabled: false` bypasses it (kira's own hard
 clip at full scale then limits the output).
+
+`linked: false` gives each channel its own gain, so a peak on one side leaves the other alone;
+`true` (the default) turns both down together, which holds the stereo image. The gain moves to the
+new mode over 5 ms, so a switch while the limiter works does not click. `linked` alone does not turn
+a bypassed limiter on.
 
 ## Listen offline
 

@@ -44,6 +44,27 @@ impl CountedAssetUploads {
         server.register_prepare(self.textures.cooked_textures());
         server.register_prepare(self.textures.images());
     }
+
+    /// Drops every GPU buffer and texture held for the lost device and returns the previously
+    /// resident `(mesh_ids, texture_ids)` so device recovery can restore them onto the new device.
+    pub(crate) fn drop_gpu_for_recovery(&self) -> (Vec<regia_asset::AssetId>, Vec<regia_asset::AssetId>) {
+        (
+            self.meshes.drop_gpu_for_recovery(),
+            self.textures.drop_gpu_for_recovery(),
+        )
+    }
+
+    /// Rebinds both uploaders in place to the recreated `device`.
+    pub(crate) fn rebind_device(&self, device: &crate::RenderDevice) {
+        self.meshes.rebind_device(device);
+        self.textures.rebind_device(device);
+    }
+
+    /// Routes worker-thread counted uploads into `scope`.
+    pub(crate) fn set_worker_upload_scope(&self, scope: Option<crate::encode_counters::WorkerUploadScope>) {
+        self.meshes.set_worker_upload_scope(scope.clone());
+        self.textures.set_worker_upload_scope(scope);
+    }
 }
 
 /// Registers [`CountedAssetUploads`] with the App's asset server and the runtime renderer
@@ -77,6 +98,7 @@ pub fn wire_counted_uploads(
         if let Some(mut runtime) = runtime
             && runtime.0.asset_meshes().is_none()
         {
+            uploads.set_worker_upload_scope(Some(runtime.0.worker_upload_scope()));
             runtime.0.set_asset_meshes(Some(uploads.meshes.clone()));
         }
         return;
@@ -87,6 +109,7 @@ pub fn wire_counted_uploads(
     let uploads = CountedAssetUploads::new(&device);
     uploads.register(&mut server);
     if let Some(mut runtime) = runtime {
+        uploads.set_worker_upload_scope(Some(runtime.0.worker_upload_scope()));
         runtime.0.set_asset_meshes(Some(uploads.meshes.clone()));
     }
     commands.insert_resource(uploads);

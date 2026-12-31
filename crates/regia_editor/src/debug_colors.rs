@@ -126,7 +126,7 @@ fn colors_of(table: &toml::Value) -> Result<DebugColors, PanelError> {
 }
 
 fn read(root: &std::path::Path) -> Result<(String, toml::Value), PanelError> {
-    let text = std::fs::read_to_string(root.join("Regia.toml"))
+    let text = regia_agent::confined_fs::read_to_string(root.join("Regia.toml"))
         .map_err(|e| err("debug_colors_read", e.to_string()))?;
     let table = toml::from_str(&text).map_err(|e| err("debug_colors_read", e.to_string()))?;
     Ok((text, table))
@@ -533,13 +533,9 @@ mod tests {
             regia_physics::Collider::default(),
         ));
         app.run_schedule(regia_app::prelude::FixedUpdate);
-        for (_, body) in app
-            .world_mut()
-            .resource_mut::<regia_physics::PhysicsWorld>()
-            .bodies
-            .iter_mut()
-        {
-            body.sleep();
+        let mut physics = app.world_mut().resource_mut::<regia_physics::PhysicsWorld>();
+        for body in physics.body_handles() {
+            assert!(physics.sleep_body(body));
         }
         let view = crate::views::ViewCamera::of(
             crate::views::ViewKind::Perspective,

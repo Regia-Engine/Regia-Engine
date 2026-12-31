@@ -193,7 +193,7 @@ fn windows_forward_table_finds_the_lowest_metric_default() {
 }
 
 /// The host's own default route, read without this crate: `/proc/net/route` on Linux, `route -n
-/// get default` on macOS, `route print` on Windows. `Some(None)`: the host has none. `None`: this
+/// get default` on macOS and FreeBSD, `route print` on Windows. `Some(None)`: the host has none. `None`: this
 /// host has no independent reading (Android, where `/proc/net/route` is denied or main-table only).
 fn host_default_gateway() -> Option<Option<Ipv4Addr>> {
     #[cfg(target_os = "linux")]
@@ -201,7 +201,7 @@ fn host_default_gateway() -> Option<Option<Ipv4Addr>> {
         let table = std::fs::read_to_string("/proc/net/route").ok()?;
         Some(regia_net::port_map::parse_proc_route(&table))
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_os = "freebsd", target_os = "macos", target_os = "ios"))]
     {
         let out = std::process::Command::new("/sbin/route")
             .args(["-n", "get", "default"])
@@ -231,7 +231,7 @@ fn host_default_gateway() -> Option<Option<Ipv4Addr>> {
             }
         }))
     }
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
     {
         None
     }

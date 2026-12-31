@@ -11,6 +11,9 @@
 //! receiver behind several layers gets their product; a receiver between two layers gets the
 //! product of both too (the known limit of one depth per texel).
 //!
+//! Thick smooth glass can bend the sun instead of only tinting it: the cascade array then holds a
+//! caustic layer per cascade after the transmittance layers ([`super::glass_caustics`]).
+//!
 //! Opaque shadowing is untouched: frames without a translucent caster record nothing here
 //! and the shader skips the lookups (`ShadowUniforms::count` y/z = 0), so their pixels are
 //! bit-identical. The pipelines are built with the frame's device pipelines (no create after
@@ -23,26 +26,36 @@ use std::collections::HashMap;
 
 use naga_oil::compose::ShaderDefValue;
 
-use super::{MAX_SHADOW_TILES, samp_entry, shader_module, storage_uniform, tex_entry};
+use super::{MAX_SHADOW_TILES, glass_caustics, samp_entry, shader_module, storage_uniform, tex_entry};
 use crate::RenderError;
 use crate::paged_shadow::Aabb3;
 
-/// Colour format of the transmittance maps (RGB transmittance; alpha unused).
+/// Colour format of the transmittance maps: RGB transmittance; alpha 0 marks a cascade texel whose
+/// light the caustic layer carries.
 pub(super) const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Translucency map edge per cascade = the cascade edge / this.
 pub(super) const CSM_DIVISOR: u32 = 2;
 /// Translucency atlas edge = the local-light atlas edge / this.
 pub(super) const ATLAS_DIVISOR: u32 = 4;
-/// Size of the `trans_bounds` uniform: one UV rect per cascade, then the casters' world
-/// bounding sphere.
-const BOUNDS_BYTES: u64 = 16 * (crate::forward::CASCADE_COUNT as u64 + 1);
+/// `trans_bounds` slot of the casters' world bounding sphere, after one UV rect per cascade.
+const SPHERE_SLOT: usize = crate::forward::CASCADE_COUNT as usize;
+/// `trans_bounds` slot of the caustic groups' world sphere (glass and the reach of its light).
+const CAUSTIC_SPHERE_SLOT: usize = SPHERE_SLOT + 1;
+/// `trans_bounds` slot whose x is the first caustic layer of the cascade array (0 = no caustics).
+const CAUSTIC_LAYER_SLOT: usize = SPHERE_SLOT + 2;
+/// Entries of the `trans_bounds` uniform.
+const BOUNDS_SLOTS: usize = SPHERE_SLOT + 3;
+/// Size of the `trans_bounds` uniform.
+const BOUNDS_BYTES: u64 = 16 * BOUNDS_SLOTS as u64;
 /// Margin around the casters' footprint in translucency texels (receiver normal offset and
 /// the bilinear footprint).
 const BOUNDS_PAD_TEXELS: f32 = 4.0;
 /// Dynamic-offset stride of one light view-projection in [`TranslucentMaps::vp_buf`].
-const VP_STRIDE: u64 = 256;
-/// View-projection slots: four cascades, then the atlas tiles.
-const VP_SLOTS: usize = crate::forward::CASCADE_COUNT as usize + MAX_SHADOW_TILES;
+pub(super) const VP_STRIDE: u64 = 256;
+/// First view-projection slot of the caustic groups: after four cascades and the atlas tiles.
+pub(super) const CAUSTIC_VP_SLOT: usize = crate::forward::CASCADE_COUNT as usize + MAX_SHADOW_TILES;
+/// View-projection slots: four cascades, the atlas tiles, the caustic groups.
+const VP_SLOTS: usize = CAUSTIC_VP_SLOT + glass_caustics::MAX_GROUPS;
 
 /// Translucency map edge for a cascade edge (never below 16 texels).
 #[must_use]
@@ -65,21 +78,121 @@ struct CasterSet {
     color: [wgpu::RenderPipeline; 2],
 }
 
+/// The bind group layouts every caster pipeline is built over.
+#[derive(Clone)]
+pub(super) struct CasterLayouts {
+    /// Group 0: one light view-projection, dynamic offset.
+    vp: wgpu::BindGroupLayout,
+    /// Group 1: the forward pass's object group.
+    object: wgpu::BindGroupLayout,
+    /// Group 2: the forward pass's material group.
+    material: wgpu::BindGroupLayout,
+    /// Group 2 of a graph material on the texture table path.
+    graph_material: wgpu::BindGroupLayout,
+    /// Group 3 of the `GLASS` variant: glass parameters, crack page, sampler.
+    glass: wgpu::BindGroupLayout,
+}
+
+/// What a caster's bindings and faces select a pipeline by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CasterKey {
+    /// Glass instance group bound ([`Caster::glass`]).
+    glass: bool,
+    /// Cull-none pipelines ([`Caster::double_sided`]).
+    pub(super) double_sided: bool,
+    /// The material binds its own textures ([`Caster::own_textures`]).
+    own_textures: bool,
+    /// The caustic pass carries this caster's light ([`Caster::caustic_group`]).
+    pub(super) caustic: bool,
+}
+
+impl CasterKey {
+    fn of(caster: &Caster<'_>) -> Self {
+        Self {
+            glass: caster.glass.is_some(),
+            double_sided: caster.double_sided,
+            own_textures: caster.own_textures,
+            caustic: caster.caustic_group.is_some(),
+        }
+    }
+}
+
+/// One pipeline set per caster variant.
+#[derive(Clone)]
+pub(super) struct Variants<S> {
+    plain: S,
+    /// Damaged or own-canopy glass instances (holes cast nothing, cracks scatter).
+    glass: S,
+    /// On the texture table path (ADR-863): the plain casters over a graph material's own group
+    /// (constants, textures and sampler), which the record-only standard layout cannot bind.
+    /// `None` off the table path, where one material layout serves both.
+    own_textures: Option<S>,
+}
+
+impl<S> Variants<S> {
+    /// Builds every variant with `build`, side by side within the process's thread budget;
+    /// `caustic` adds the shader's `CAUSTIC_SURFACE` entries.
+    pub(super) fn new(
+        d: &wgpu::Device,
+        layouts: &CasterLayouts,
+        caustic: bool,
+        build: impl Fn(&CasterShader) -> Result<S, RenderError> + Sync,
+    ) -> Result<Self, RenderError>
+    where
+        S: Send,
+    {
+        let (vp, object, material) = (&layouts.vp, &layouts.object, &layouts.material);
+        let plain = CasterShader::new(
+            d,
+            &[Some(vp), Some(object), Some(material)],
+            false,
+            false,
+            caustic,
+        )?;
+        let glass = CasterShader::new(
+            d,
+            &[Some(vp), Some(object), Some(material), Some(&layouts.glass)],
+            true,
+            false,
+            caustic,
+        )?;
+        let own_textures = if crate::texture_table::device_support(d).capacity().is_some() {
+            let groups = [Some(vp), Some(object), Some(&layouts.graph_material)];
+            Some(CasterShader::new(d, &groups, false, true, caustic)?)
+        } else {
+            None
+        };
+        let build = &build;
+        let jobs: Vec<_> = [Some(&plain), Some(&glass), own_textures.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|shader| move || build(shader))
+            .collect();
+        let mut built = crate::pipeline_warm::join_all(jobs).into_iter();
+        let missing = || RenderError::Shader("translucent shadow pipeline batch incomplete".into());
+        Ok(Self {
+            plain: built.next().ok_or_else(missing)??,
+            glass: built.next().ok_or_else(missing)??,
+            own_textures: built.next().transpose()?,
+        })
+    }
+
+    /// The set a caster with `key` draws with.
+    pub(super) fn pick(&self, key: CasterKey) -> &S {
+        match (&self.own_textures, key.own_textures, key.glass) {
+            (Some(own), true, _) => own,
+            (_, _, true) => &self.glass,
+            _ => &self.plain,
+        }
+    }
+}
+
 /// Device-level pipelines (built with the frame's other pipelines, once per device:
 /// [`crate::RenderDevice::shared_pipelines`]).
 #[derive(Clone)]
 pub(super) struct TranslucentPipes {
-    /// Group 0: one light view-projection, dynamic offset.
-    vp_bgl: wgpu::BindGroupLayout,
-    /// Group 3 of the `GLASS` variant: glass parameters, crack page, sampler.
-    glass_bgl: wgpu::BindGroupLayout,
-    plain: CasterSet,
-    /// Damaged or own-canopy glass instances (holes cast nothing, cracks scatter).
-    glass: CasterSet,
-    /// On the texture table path (ADR-863): the plain casters over a graph material's own group
-    /// (constants, textures and sampler), which the record-only standard layout cannot bind.
-    /// `None` off the table path, where one material layout serves both.
-    own_textures: Option<CasterSet>,
+    layouts: CasterLayouts,
+    sets: Variants<CasterSet>,
 }
 
 impl TranslucentPipes {
@@ -91,7 +204,7 @@ impl TranslucentPipes {
         mat_bgl: &wgpu::BindGroupLayout,
         graph_mat_bgl: &wgpu::BindGroupLayout,
     ) -> Result<Self, RenderError> {
-        let vp_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let vp = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("translucent shadow vp bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -104,7 +217,7 @@ impl TranslucentPipes {
                 count: None,
             }],
         });
-        let glass_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let glass = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("translucent shadow glass bgl"),
             entries: &[
                 storage_uniform(0, wgpu::ShaderStages::FRAGMENT),
@@ -112,136 +225,193 @@ impl TranslucentPipes {
                 samp_entry(2),
             ],
         });
-        let plain = caster_set(d, &[Some(&vp_bgl), Some(object_bgl), Some(mat_bgl)], false, false)?;
-        let glass = caster_set(
-            d,
-            &[Some(&vp_bgl), Some(object_bgl), Some(mat_bgl), Some(&glass_bgl)],
-            true,
-            false,
-        )?;
-        let own_textures = if crate::texture_table::device_support(d).capacity().is_some() {
-            Some(caster_set(
-                d,
-                &[Some(&vp_bgl), Some(object_bgl), Some(graph_mat_bgl)],
-                false,
-                true,
-            )?)
-        } else {
-            None
-        };
-        Ok(Self {
-            vp_bgl,
-            glass_bgl,
-            plain,
+        let layouts = CasterLayouts {
+            vp,
+            object: object_bgl.clone(),
+            material: mat_bgl.clone(),
+            graph_material: graph_mat_bgl.clone(),
             glass,
-            own_textures,
-        })
+        };
+        let sets = Variants::new(d, &layouts, false, |shader| caster_set(d, shader))?;
+        Ok(Self { layouts, sets })
     }
 
     /// Group-3 layout of the `GLASS` caster pipelines.
     pub(super) fn glass_bgl(&self) -> &wgpu::BindGroupLayout {
-        &self.glass_bgl
+        &self.layouts.glass
+    }
+
+    /// Caster variants on this device.
+    pub(super) fn variant_count(&self) -> usize {
+        2 + usize::from(self.sets.own_textures.is_some())
+    }
+
+    /// The layouts the caster pipelines share.
+    pub(super) fn layouts(&self) -> &CasterLayouts {
+        &self.layouts
+    }
+
+    /// The transmittance pipeline of a caster with `key`.
+    pub(super) fn color(&self, key: CasterKey) -> &wgpu::RenderPipeline {
+        &self.sets.pick(key).color[usize::from(key.double_sided)]
     }
 }
 
-/// One caster variant over `groups`: `GLASS` when `glass` is set, and over a material's own
-/// textures (no texture table, `PER_MATERIAL_TEXTURES_DEF`) when `own_textures` is set.
-fn caster_set(
-    d: &wgpu::Device,
-    groups: &[Option<&wgpu::BindGroupLayout>],
-    glass: bool,
-    own_textures: bool,
-) -> Result<CasterSet, RenderError> {
-    let mut defs = HashMap::new();
-    if glass {
-        defs.insert("GLASS".to_string(), ShaderDefValue::Bool(true));
-    }
-    if own_textures {
-        defs.insert(
-            crate::bindless::PER_MATERIAL_TEXTURES_DEF.to_string(),
-            ShaderDefValue::Bool(true),
-        );
-    }
-    let module = shader_module(
-        d,
-        if glass {
-            "translucent_shadow_glass"
+/// `translucent_shadow.wgsl` composed for one variant, with its pipeline layout.
+pub(super) struct CasterShader {
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+}
+
+impl CasterShader {
+    /// One caster variant over `groups`: `GLASS` when `glass` is set, over a material's own
+    /// textures (no texture table, `PER_MATERIAL_TEXTURES_DEF`) when `own_textures` is set, and
+    /// with the caustic entries when `caustic` is set.
+    fn new(
+        d: &wgpu::Device,
+        groups: &[Option<&wgpu::BindGroupLayout>],
+        glass: bool,
+        own_textures: bool,
+        caustic: bool,
+    ) -> Result<Self, RenderError> {
+        let mut defs = HashMap::new();
+        for (on, def) in [
+            (glass, "GLASS"),
+            (own_textures, crate::bindless::PER_MATERIAL_TEXTURES_DEF),
+            (caustic, "CAUSTIC_SURFACE"),
+        ] {
+            if on {
+                defs.insert(def.to_string(), ShaderDefValue::Bool(true));
+            }
+        }
+        let module = shader_module(
+            d,
+            if glass {
+                "translucent_shadow_glass"
+            } else {
+                "translucent_shadow"
+            },
+            include_str!("../../shaders/translucent_shadow.wgsl"),
+            "translucent_shadow.wgsl",
+            defs,
+        )?;
+        // The material texture table (group 4) on the table path (ADR-863), unless the variant
+        // binds a material's own textures.
+        let table = if own_textures {
+            None
         } else {
-            "translucent_shadow"
+            crate::texture_table::table_layout(d)
+        };
+        let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("translucent shadow layout"),
+            bind_group_layouts: &crate::texture_table::with_table(groups, table.as_ref()),
+            immediate_size: 0,
+        });
+        Ok(Self { module, layout })
+    }
+}
+
+/// The parts one caster pipeline differs from the next by.
+pub(super) struct CasterPass {
+    pub(super) label: &'static str,
+    pub(super) vertex: &'static str,
+    pub(super) fragment: &'static str,
+    pub(super) format: wgpu::TextureFormat,
+    /// Multiply into the target instead of replacing it.
+    pub(super) multiply: bool,
+    pub(super) write_mask: wgpu::ColorWrites,
+    /// Test and write the nearest depth; otherwise the depth attachment is ignored.
+    pub(super) nearest: bool,
+    pub(super) cull: Option<wgpu::Face>,
+}
+
+/// One caster pipeline of `shader`.
+pub(super) fn caster_pipeline(
+    d: &wgpu::Device,
+    shader: &CasterShader,
+    pass: &CasterPass,
+) -> wgpu::RenderPipeline {
+    d.compile_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(pass.label),
+        layout: Some(&shader.layout),
+        vertex: wgpu::VertexState {
+            module: &shader.module,
+            entry_point: Some(pass.vertex),
+            buffers: &[Some(super::LabVertex::layout())],
+            compilation_options: Default::default(),
         },
-        include_str!("../../shaders/translucent_shadow.wgsl"),
-        "translucent_shadow.wgsl",
-        defs,
-    )?;
-    // The material texture table (group 4) on the table path (ADR-863), unless the variant binds
-    // a material's own textures.
-    let table = if own_textures {
-        None
-    } else {
-        crate::texture_table::table_layout(d)
-    };
-    let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("translucent shadow layout"),
-        bind_group_layouts: &crate::texture_table::with_table(groups, table.as_ref()),
-        immediate_size: 0,
-    });
+        fragment: Some(wgpu::FragmentState {
+            module: &shader.module,
+            entry_point: Some(pass.fragment),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: pass.format,
+                blend: pass.multiply.then_some(wgpu::BlendState {
+                    color: MULTIPLY,
+                    alpha: MULTIPLY,
+                }),
+                write_mask: pass.write_mask,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: pass.cull,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(pass.nearest),
+            depth_compare: Some(if pass.nearest {
+                wgpu::CompareFunction::Less
+            } else {
+                wgpu::CompareFunction::Always
+            }),
+            stencil: wgpu::StencilState::default(),
+            // Receiver-side bias only, like the opaque maps (`biased_shadow_depth`).
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: crate::pipeline_cache::cache_for(d).as_deref(),
+    })
+}
+
+/// The depth and transmittance pipelines of one variant.
+fn caster_set(d: &wgpu::Device, shader: &CasterShader) -> Result<CasterSet, RenderError> {
     let pipeline = |color: bool, cull: Option<wgpu::Face>| {
-        d.compile_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(if color {
+        let pass = CasterPass {
+            label: if color {
                 "translucent shadow color"
             } else {
                 "translucent shadow depth"
-            }),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(super::LabVertex::layout())],
-                compilation_options: Default::default(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(if color { "fs_color" } else { "fs_depth" }),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOR_FORMAT,
-                    blend: color.then_some(wgpu::BlendState {
-                        color: MULTIPLY,
-                        alpha: MULTIPLY,
-                    }),
-                    write_mask: if color {
-                        wgpu::ColorWrites::ALL
-                    } else {
-                        wgpu::ColorWrites::empty()
-                    },
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: cull,
-                ..Default::default()
+            vertex: "vs_main",
+            fragment: if color { "fs_color" } else { "fs_depth" },
+            format: COLOR_FORMAT,
+            multiply: color,
+            write_mask: if color {
+                wgpu::ColorWrites::ALL
+            } else {
+                wgpu::ColorWrites::empty()
             },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(!color),
-                depth_compare: Some(if color {
-                    wgpu::CompareFunction::Always
-                } else {
-                    wgpu::CompareFunction::Less
-                }),
-                stencil: wgpu::StencilState::default(),
-                // Receiver-side bias only, like the opaque maps (`biased_shadow_depth`).
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::cache_for(d).as_deref(),
-        })
+            nearest: !color,
+            cull,
+        };
+        caster_pipeline(d, shader, &pass)
     };
     let back = Some(wgpu::Face::Back);
+    // Every pipeline of the set compiles side by side, like the sets themselves.
+    let pipeline = &pipeline;
+    let jobs: Vec<_> = [(false, back), (false, None), (true, back), (true, None)]
+        .into_iter()
+        .map(|(color, cull)| move || pipeline(color, cull))
+        .collect();
+    let mut built = crate::pipeline_warm::join_all(jobs).into_iter();
+    let missing = || RenderError::Shader("translucent shadow pipeline batch incomplete".into());
+    let mut next = || built.next().ok_or_else(missing);
     Ok(CasterSet {
-        depth: [pipeline(false, back), pipeline(false, None)],
-        color: [pipeline(true, back), pipeline(true, None)],
+        depth: [next()?, next()?],
+        color: [next()?, next()?],
     })
 }
 
@@ -259,14 +429,16 @@ struct MapPair {
     /// Whole-texture views the receiver samples (`D2Array` for cascades, `D2` for the atlas).
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
-    /// Per-layer attachment views.
+    /// Per-layer attachment views. The cascade array holds a caustic layer per cascade after the
+    /// transmittance layers while caustics are on.
     color_layers: Vec<wgpu::TextureView>,
     depth_layers: Vec<wgpu::TextureView>,
 }
 
 impl MapPair {
-    fn new(d: &wgpu::Device, edge: u32, layers: u32, array: bool, label: &str) -> Self {
-        let make = |format: wgpu::TextureFormat| {
+    /// `layers` depth layers and `color_layers` colour layers at `edge`².
+    fn new(d: &wgpu::Device, edge: u32, layers: u32, color_layers: u32, array: bool, label: &str) -> Self {
+        let make = |format: wgpu::TextureFormat, layers: u32| {
             d.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
@@ -282,8 +454,8 @@ impl MapPair {
                 view_formats: &[],
             })
         };
-        let color = make(COLOR_FORMAT);
-        let depth = make(wgpu::TextureFormat::Depth32Float);
+        let color = make(COLOR_FORMAT, color_layers);
+        let depth = make(wgpu::TextureFormat::Depth32Float, layers);
         let whole = |texture: &wgpu::Texture| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(if array {
@@ -307,7 +479,7 @@ impl MapPair {
             layers,
             color_view: whole(&color),
             depth_view: whole(&depth),
-            color_layers: (0..layers).map(|i| layer(&color, i)).collect(),
+            color_layers: (0..color_layers).map(|i| layer(&color, i)).collect(),
             depth_layers: (0..layers).map(|i| layer(&depth, i)).collect(),
         }
     }
@@ -332,6 +504,10 @@ pub(super) struct TranslucentMaps {
     /// The frame's view-projection bytes before the changed-bytes compare, kept between frames
     /// (ADR-385).
     vp_scratch: Vec<u8>,
+    /// Glass caustics' switch, targets and pipelines (empty until the first caustic caster).
+    pub(super) caustics: glass_caustics::CausticState,
+    /// The device's caustic pipelines and their shared key, held so a frame does not look them up.
+    caustic_pipes: Option<(u64, glass_caustics::CausticPipes)>,
 }
 
 /// The views and sampler the forward pass binds (view group bindings 22–26).
@@ -355,8 +531,8 @@ impl TranslucentMaps {
     pub(super) fn ensure_base(&mut self, d: &wgpu::Device, pipes: &TranslucentPipes) {
         if self.dummy.is_none() {
             self.dummy = Some((
-                MapPair::new(d, 1, 1, true, "translucent shadow dummy"),
-                MapPair::new(d, 1, 1, false, "translucent shadow dummy"),
+                MapPair::new(d, 1, 1, 1, true, "translucent shadow dummy"),
+                MapPair::new(d, 1, 1, 1, false, "translucent shadow dummy"),
             ));
             self.generation += 1;
         }
@@ -387,7 +563,7 @@ impl TranslucentMaps {
             });
             let bg = crate::device::TrackedDevice::observe(d).create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("translucent shadow vp"),
-                layout: &pipes.vp_bgl,
+                layout: &pipes.layouts.vp,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -401,15 +577,56 @@ impl TranslucentMaps {
         }
     }
 
-    /// (Re)allocates the cascade maps at `edge`² × `layers` when that changed.
-    pub(super) fn ensure_csm(&mut self, d: &wgpu::Device, edge: u32, layers: u32) {
-        let layers = layers.clamp(1, crate::forward::CASCADE_COUNT);
-        if self
-            .csm
+    /// Whether the cascade array holds caustic layers.
+    pub(super) fn has_caustic_layers(&self) -> bool {
+        self.csm
             .as_ref()
-            .is_none_or(|m| m.edge != edge || m.layers != layers)
-        {
-            self.csm = Some(MapPair::new(d, edge, layers, true, "translucent shadow csm"));
+            .is_some_and(|csm| csm.color_layers.len() >= 2 * csm.layers as usize)
+    }
+
+    /// Takes the caustic pipelines when the cascade array holds caustic layers.
+    pub(super) fn prepare_caustics(
+        &mut self,
+        d: &wgpu::Device,
+        shared: &crate::device_pipelines::DevicePipelines,
+        pipes: &TranslucentPipes,
+    ) -> Result<(), RenderError> {
+        if self.has_caustic_layers() {
+            self.ensure_caustic_pipes(d, shared, pipes)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the device's caustic pipelines, compiling them on the first request.
+    pub(super) fn ensure_caustic_pipes(
+        &mut self,
+        d: &wgpu::Device,
+        shared: &crate::device_pipelines::DevicePipelines,
+        pipes: &TranslucentPipes,
+    ) -> Result<(), RenderError> {
+        let key = super::shared_pipes_key(glass_caustics::PIPES_NAME);
+        if self.caustic_pipes.as_ref().is_none_or(|(built, _)| *built != key) {
+            self.caustic_pipes = Some((key, glass_caustics::CausticPipes::shared(d, shared, pipes)?));
+        }
+        Ok(())
+    }
+
+    /// (Re)allocates the cascade maps at `edge`² × `layers` when that changed. `caustics` adds one
+    /// caustic layer per cascade behind the transmittance layers.
+    pub(super) fn ensure_csm(&mut self, d: &wgpu::Device, edge: u32, layers: u32, caustics: bool) {
+        let layers = layers.clamp(1, crate::forward::CASCADE_COUNT);
+        let color_layers = if caustics { 2 * layers } else { layers };
+        if self.csm.as_ref().is_none_or(|m| {
+            m.edge != edge || m.layers != layers || m.color_layers.len() != color_layers as usize
+        }) {
+            self.csm = Some(MapPair::new(
+                d,
+                edge,
+                layers,
+                color_layers,
+                true,
+                "translucent shadow csm",
+            ));
             self.generation += 1;
         }
     }
@@ -417,7 +634,7 @@ impl TranslucentMaps {
     /// (Re)allocates the atlas maps at `edge`² when that changed.
     pub(super) fn ensure_atlas(&mut self, d: &wgpu::Device, edge: u32) {
         if self.atlas.as_ref().is_none_or(|m| m.edge != edge) {
-            self.atlas = Some(MapPair::new(d, edge, 1, false, "translucent shadow atlas"));
+            self.atlas = Some(MapPair::new(d, edge, 1, 1, false, "translucent shadow atlas"));
             self.generation += 1;
         }
     }
@@ -454,7 +671,7 @@ pub(super) struct Caster<'a> {
     /// record group, ADR-863), none elsewhere.
     pub material_offsets: &'a [u32],
     /// `material` binds its own textures (a graph material on the texture table path): it draws
-    /// with [`TranslucentPipes::own_textures`].
+    /// with [`Variants::own_textures`].
     pub own_textures: bool,
     /// Cull-none pipelines (a double-sided material).
     pub double_sided: bool,
@@ -464,6 +681,10 @@ pub(super) struct Caster<'a> {
     pub aabb: Option<Aabb3>,
     /// Sun cascades the caster may shadow (bit `i` = cascade `i`, [`super::cascade_mask`]).
     pub cascades: u8,
+    /// Thick smooth glass that may bend the sun ([`glass_caustics`]).
+    pub caustic: bool,
+    /// The caustic group that carries this caster's sunlight; `None` keeps the straight tint.
+    pub caustic_group: Option<u8>,
 }
 
 /// One local-light atlas tile: its view-projection and texel rect in the opaque atlas.
@@ -484,6 +705,8 @@ pub(super) struct Frame<'a> {
     /// The material texture table group (`texture_table`, ADR-863) on the table path: the
     /// caster pipelines bind it as group 4.
     pub texture_table: Option<&'a wgpu::BindGroup>,
+    /// The frame's glass caustics; `None` = every caster keeps its straight tint.
+    pub caustics: Option<glass_caustics::CausticFrame<'a>>,
 }
 
 /// Draw counts of one [`record`] (the shadow report's translucent fields).
@@ -584,6 +807,17 @@ pub(super) fn record(
     for (i, tile) in frame.tiles.iter().take(tiles).enumerate() {
         put(crate::forward::CASCADE_COUNT as usize + i, &tile.view_proj);
     }
+    if let Some(caustics) = &frame.caustics {
+        for (i, group) in caustics
+            .plan
+            .groups
+            .iter()
+            .take(glass_caustics::MAX_GROUPS)
+            .enumerate()
+        {
+            put(CAUSTIC_VP_SLOT + i, &group.view_proj);
+        }
+    }
     let vp_buf = vp_buf.clone();
     belt.write_if_changed(d, encoder, &vp_buf, &bytes, &mut maps.vp_bytes);
     maps.vp_scratch = bytes;
@@ -592,8 +826,18 @@ pub(super) fn record(
         .csm
         .as_ref()
         .map_or(1.0, |csm| BOUNDS_PAD_TEXELS / csm.edge.max(1) as f32);
-    let mut rects = [[1.0f32, 1.0, 0.0, 0.0]; crate::forward::CASCADE_COUNT as usize + 1];
-    rects[crate::forward::CASCADE_COUNT as usize] = caster_sphere(frame.casters);
+    let mut rects = [[1.0f32, 1.0, 0.0, 0.0]; BOUNDS_SLOTS];
+    rects[SPHERE_SLOT] = caster_sphere(frame.casters);
+    // The caustic layers follow the transmittance layers of the same array.
+    let caustics = match (frame.caustics.as_ref(), maps.caustic_pipes.as_ref()) {
+        (Some(caustics), Some((_, pipes))) if maps.has_caustic_layers() => Some((caustics, pipes)),
+        _ => None,
+    };
+    rects[CAUSTIC_SPHERE_SLOT] = caustics.map_or([0.0; 4], |(c, _)| c.plan.sphere());
+    rects[CAUSTIC_LAYER_SLOT] = [0.0; 4];
+    if let (Some(_), Some(csm)) = (caustics, maps.csm.as_ref()) {
+        rects[CAUSTIC_LAYER_SLOT][0] = csm.layers as f32;
+    }
     for (k, vp) in frame.cascades.iter().take(cascades).enumerate() {
         let bit = 1u8 << k.min(7);
         for caster in frame.casters.iter().filter(|c| c.cascades & bit != 0) {
@@ -621,41 +865,20 @@ pub(super) fn record(
         return out;
     };
 
-    // Both sweeps of one map: nearest depth first, then the transmittance product.
-    let draw_sweeps = |pass: &mut wgpu::RenderPass<'_>, list: &[&Caster<'_>], out: &mut Recorded| {
-        if let Some(table) = frame.texture_table {
-            pass.set_bind_group(crate::texture_table::TEXTURE_TABLE_GROUP, table, &[]);
-        }
-        for color in [false, true] {
-            let mut bound: Option<(bool, bool, bool)> = None;
-            for caster in list {
-                let key = (caster.glass.is_some(), caster.double_sided, caster.own_textures);
-                if bound != Some(key) {
-                    let set = match (&pipes.own_textures, key) {
-                        (Some(own), (_, _, true)) => own,
-                        (_, (true, _, _)) => &pipes.glass,
-                        _ => &pipes.plain,
-                    };
-                    let pipelines = if color { &set.color } else { &set.depth };
-                    pass.set_pipeline(&pipelines[usize::from(key.1)]);
-                    bound = Some(key);
+    // Both sweeps of one map: nearest depth first, then the transmittance product. A cascade marks
+    // the texels whose light the caustic layer carries; the local lights' atlas never does.
+    let draw_sweeps =
+        |pass: &mut wgpu::RenderPass<'_>, list: &[&Caster<'_>], mark: bool, out: &mut Recorded| {
+            out.draws += draw_casters(pass, frame.texture_table, list, |key| {
+                &pipes.sets.pick(key).depth[usize::from(key.double_sided)]
+            });
+            out.draws += draw_casters(pass, frame.texture_table, list, |key| {
+                match caustics.filter(|_| mark && key.caustic) {
+                    Some((_, caustic)) => caustic.marked_color(key),
+                    None => pipes.color(key),
                 }
-                pass.set_bind_group(1, caster.object, &[]);
-                pass.set_bind_group(2, caster.material, caster.material_offsets);
-                if let Some(glass) = caster.glass {
-                    pass.set_bind_group(3, glass, &[]);
-                }
-                pass.set_vertex_buffer(0, caster.vb.slice(..));
-                pass.set_index_buffer(caster.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(
-                    caster.first_index..caster.first_index + caster.index_count,
-                    caster.base_vertex,
-                    0..1,
-                );
-                out.draws += 1;
-            }
-        }
-    };
+            });
+        };
     // One caster list, refilled per map (ADR-385).
     let mut list: Vec<&Caster<'_>> = Vec::with_capacity(frame.casters.len());
     if let Some(csm) = maps.csm.as_ref() {
@@ -680,7 +903,26 @@ pub(super) fn record(
                 continue;
             }
             pass.set_bind_group(0, vp_bg, &[(k as u64 * VP_STRIDE) as u32]);
-            draw_sweeps(&mut pass, &list, &mut out);
+            draw_sweeps(&mut pass, &list, true, &mut out);
+        }
+        if let Some((caustics, caustic)) = caustics {
+            glass_caustics::record(
+                d,
+                encoder,
+                belt,
+                &mut maps.caustics,
+                caustics,
+                &glass_caustics::CausticTargets {
+                    translucent: pipes,
+                    caustic,
+                    vp: vp_bg,
+                    layers: &csm.color_layers[csm.layers as usize..],
+                    layer_edge: csm.edge,
+                    cascades: &frame.cascades[..cascades.min(csm.layers as usize)],
+                    casters: frame.casters,
+                    texture_table: frame.texture_table,
+                },
+            );
         }
     }
     if tiles > 0
@@ -715,10 +957,44 @@ pub(super) fn record(
             pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
             let slot = crate::forward::CASCADE_COUNT as usize + i;
             pass.set_bind_group(0, vp_bg, &[(slot as u64 * VP_STRIDE) as u32]);
-            draw_sweeps(&mut pass, &list, &mut out);
+            draw_sweeps(&mut pass, &list, false, &mut out);
         }
     }
     out
+}
+
+/// Draws `casters` into an open pass whose group 0 is set, each with the pipeline `pipeline_of`
+/// names for its key. Returns the draws recorded.
+pub(super) fn draw_casters<'p>(
+    pass: &mut wgpu::RenderPass<'_>,
+    texture_table: Option<&wgpu::BindGroup>,
+    casters: &[&Caster<'_>],
+    pipeline_of: impl Fn(CasterKey) -> &'p wgpu::RenderPipeline,
+) -> u32 {
+    if let Some(table) = texture_table {
+        pass.set_bind_group(crate::texture_table::TEXTURE_TABLE_GROUP, table, &[]);
+    }
+    let mut bound: Option<CasterKey> = None;
+    for caster in casters {
+        let key = CasterKey::of(caster);
+        if bound != Some(key) {
+            pass.set_pipeline(pipeline_of(key));
+            bound = Some(key);
+        }
+        pass.set_bind_group(1, caster.object, &[]);
+        pass.set_bind_group(2, caster.material, caster.material_offsets);
+        if let Some(glass) = caster.glass {
+            pass.set_bind_group(3, glass, &[]);
+        }
+        pass.set_vertex_buffer(0, caster.vb.slice(..));
+        pass.set_index_buffer(caster.ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(
+            caster.first_index..caster.first_index + caster.index_count,
+            caster.base_vertex,
+            0..1,
+        );
+    }
+    casters.len() as u32
 }
 
 /// A translucency map pass: colour cleared to white (nothing absorbed), depth to far.
@@ -803,5 +1079,25 @@ mod tests {
         assert_eq!(csm_edge(16), 16);
         assert_eq!(atlas_edge(8192), 2048);
         assert_eq!(atlas_edge(128), 64);
+    }
+
+    #[test]
+    fn kib_scene_prewarm_content_kif_1153_translucent_shadow_parallel_build() {
+        let device = crate::device::test_device();
+        let d = &device.device;
+        let q = crate::device::TrackedQueue::observe(&device.queue);
+        let pipes = super::super::build_pipes(
+            d,
+            &q,
+            device.shared_pipelines(),
+            super::super::MATERIAL_ANISOTROPY,
+        )
+        .expect("build pipes with parallel translucent-shadow casters");
+        let built = TranslucentPipes::new(d, &pipes.object_bgl, &pipes.mat_bgl, &pipes.graph_mat_bgl)
+            .expect("parallel translucent-shadow set builds cleanly");
+        assert_eq!(built.sets.plain.depth.len(), 2);
+        assert_eq!(built.sets.plain.color.len(), 2);
+        assert_eq!(built.sets.glass.depth.len(), 2);
+        assert_eq!(built.sets.glass.color.len(), 2);
     }
 }

@@ -38,6 +38,9 @@
 //! | `tick_p99` | server tick wall time p99 <= the tick period ([`TICK_P99_BUDGET_US`]) | mixed |
 //! | `join_under_flood` | >= 99 % of join attempts connected within 5 s | forged-handshake |
 //!
+//! A bar that measured nothing (the run ended before its outage, its hostile peer or its first
+//! judged second, or no client has the link it is about) fails and says what was missing.
+//!
 //! A bar a v1 `result.json` has no numbers for is reported skipped (`not measured in a v1 result`).
 //!
 //! A `lockstep-mix` run is a lockstep match, not a replication run (ADR-8209): [`evaluate_lockstep`]
@@ -54,7 +57,7 @@ use serde::{Deserialize, Serialize};
 
 use super::impair::{DropCause, IP_UDP_OVERHEAD, LinkSpec};
 use super::lockstep::{LockstepRecord, UPLOAD_BAR_RUN_MS, UPLOAD_P95_LIMIT_BPS, UPLOAD_PEAK_LIMIT_BPS};
-use super::profiles::{BULK_SUFFIX, CONGESTED_DOWN_BPS, Profile, RTT_EXTREME_PEER, VARIANT_SUFFIXES};
+use super::profiles::{CONGESTED_DOWN_BPS, Profile, RTT_EXTREME_PEER, strip_variants};
 use super::workload::{
     AddressMove, EndRecord, FRAME_MS, Histogram, HostileRecord, INPUT_GRACE_MS, Reconnect, RunRecord,
     STALENESS_STAGES, Scenario, StalenessParts, StalenessStages, TICK_HZ, WEDGE_MS, Wedge,
@@ -1077,7 +1080,7 @@ pub fn evaluate(r: &RunRecord, peak_heap_bytes: u64) -> ScenarioResult {
     let mut metrics = Metrics {
         joined: r.clients.iter().filter(|c| c.joined).count(),
         peak_heap_bytes,
-        down_budget_bps: if s.profile.name == "congested" {
+        down_budget_bps: if s.profile.base_name() == "congested" {
             CONGESTED_DOWN_BPS
         } else {
             DOWN_BUDGET_BPS
@@ -1285,6 +1288,9 @@ pub fn evaluate(r: &RunRecord, peak_heap_bytes: u64) -> ScenarioResult {
     ));
     if let Some(h) = &r.hostile {
         let mut v = Vec::new();
+        if h.sessions.is_empty() {
+            v.push((NO_HOSTILE_SESSION.to_string(), None));
+        }
         for sess in &h.sessions {
             let Some(first) = sess.first_act_ms else {
                 v.push((format!("hostile session {} never got to act", sess.kind), None));
@@ -1335,6 +1341,9 @@ pub fn evaluate(r: &RunRecord, peak_heap_bytes: u64) -> ScenarioResult {
                 )
             })
             .collect();
+        if h.sessions.is_empty() {
+            harmed.push((NO_HOSTILE_SESSION.to_string(), None));
+        }
         harmed.extend(
             wedges
                 .iter()
@@ -1384,9 +1393,9 @@ pub fn evaluate(r: &RunRecord, peak_heap_bytes: u64) -> ScenarioResult {
             ),
         ));
     }
-    if s.profile.name == "congested" {
+    if s.profile.base_name() == "congested" {
         let cap = s.profile.down.bandwidth_bps;
-        let v = second_half
+        let mut v: Vec<(String, Option<&'static str>)> = second_half
             .iter()
             .filter(|&&(_, b)| b > cap)
             .map(|&(i, b)| {
@@ -1398,6 +1407,12 @@ pub fn evaluate(r: &RunRecord, peak_heap_bytes: u64) -> ScenarioResult {
                 )
             })
             .collect();
+        if metrics.down_bps_second_half_max == 0 {
+            v.push((
+                "no client was offered anything downstream over the second half".into(),
+                None,
+            ));
+        }
         bars.push(bar(
             "bandwidth_within_budget",
             v,
@@ -1427,7 +1442,11 @@ pub fn evaluate(r: &RunRecord, peak_heap_bytes: u64) -> ScenarioResult {
     };
     let unexcused = out.ends.iter().filter(|e| !excused(r, e)).count() as u64;
     out.scale = Some(scale_metrics(r, &out.metrics, unexcused));
-    let extra = spec120_bars(&out);
+    let samples = Samples {
+        predictions: checked,
+        ticks: r.server.tick_us.len() as u64,
+    };
+    let extra = judge_spec120(&out, Some(samples));
     out.bars.extend(extra);
     apply_gating(&mut out, &gating_bars());
     out
@@ -1692,13 +1711,13 @@ fn skipped_bar(id: &str, reason: &str) -> Bar {
     }
 }
 
-/// The profile name without its `+bulk`, `+hostile`, `+action`, `+bots` or `+pause` suffixes.
+/// What the hostile bars say when no hostile peer ever acted.
+const NO_HOSTILE_SESSION: &str = "no hostile session ran: the run ends before the hostile peer starts";
+
+/// The profile name without its variant suffixes (`+bulk`, `+hostile`, `+action`, `+bots`,
+/// `+pause`, `+rejoin`).
 pub fn base_name(p: &Profile) -> &str {
-    let mut name = p.name.as_str();
-    while let Some(base) = VARIANT_SUFFIXES.iter().find_map(|s| name.strip_suffix(s)) {
-        name = base;
-    }
-    name
+    p.base_name()
 }
 
 /// The spec 120 bars a profile is judged on, in report order.
@@ -1767,7 +1786,7 @@ fn corrections_limit(base: &str) -> Option<f64> {
 }
 
 fn staleness_limit(sub_profile: &str) -> u64 {
-    if sub_profile.strip_suffix(BULK_SUFFIX).unwrap_or(sub_profile) == "congested" {
+    if strip_variants(sub_profile) == "congested" {
         8
     } else {
         4
@@ -2255,10 +2274,6 @@ fn pause_bar(p: &super::lockstep::PauseSoakRecord) -> Bar {
     )
 }
 
-/// Frames a lockstep run must have built before "no checkpoint was agreed" is a finding: the
-/// first checkpoints need a round trip to be voted on.
-const DESYNC_ZERO_MIN_FRAMES: u64 = 120;
-
 /// What `desync_zero` holds against a lockstep run.
 fn desync_violations(l: &LockstepMeasures) -> Vec<String> {
     let mut v = Vec::new();
@@ -2278,7 +2293,7 @@ fn desync_violations(l: &LockstepMeasures) -> Vec<String> {
         v.push("the simulations do not agree at the last tick they all stepped".into());
     }
     // Zero desyncs mean nothing when no state hash was ever compared.
-    if l.checkpoints_agreed == 0 && l.frames_built >= DESYNC_ZERO_MIN_FRAMES {
+    if l.checkpoints_agreed == 0 {
         v.push(format!(
             "no checkpoint was agreed over {} frames: nothing was compared",
             l.frames_built
@@ -2348,6 +2363,21 @@ fn lockstep_upload_bar(l: &LockstepMeasures, duration_ms: u64) -> Bar {
 /// The spec 120 § 15.2 bars of one run (ADR-8030), from its `result.json` entry alone. A v1 result
 /// (no `measures`) is judged where its numbers allow, and the other bars are skipped.
 pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
+    judge_spec120(res, None)
+}
+
+/// Sample counts a `result.json` entry does not hold; the run's record does.
+#[derive(Clone, Copy)]
+struct Samples {
+    /// Predictions compared with the server's state.
+    predictions: u64,
+    /// Server ticks timed.
+    ticks: u64,
+}
+
+/// [`spec120_bars`], with the record's sample counts when the run was just made: a bar that would
+/// read zero samples as a pass fails with what was missing.
+fn judge_spec120(res: &ScenarioResult, samples: Option<Samples>) -> Vec<Bar> {
     let base = base_name(&res.scenario.profile);
     let m = res.measures.as_ref();
     let met = &res.metrics;
@@ -2398,7 +2428,9 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
             }
             "corrections" => {
                 let limit = corrections_limit(base).unwrap_or(0.0);
-                let v = if met.correction_rate > limit {
+                let v = if samples.is_some_and(|n| n.predictions == 0) {
+                    vec!["no prediction was compared with the server's state".to_string()]
+                } else if met.correction_rate > limit {
                     vec![format!(
                         "{} corrections, {:.2} % of compared predictions (limit {:.1} %)",
                         met.corrections,
@@ -2424,7 +2456,7 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
             // arrival after the connect) are reported.
             "staleness_p99" => match m {
                 Some(m) => {
-                    let v = m
+                    let mut v: Vec<(String, Option<&'static str>)> = m
                         .staleness
                         .iter()
                         .filter(|g| g.judged_p99_ticks > g.limit_ticks)
@@ -2436,6 +2468,13 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
                             (v, None)
                         })
                         .collect();
+                    v.extend(m.staleness.iter().filter(|g| g.samples == 0).map(|g| {
+                        let v = format!("no link-up snapshot sample of clients {:?}", g.clients);
+                        (v, None)
+                    }));
+                    if m.staleness.is_empty() {
+                        v.push(("no link-up snapshot sample: the run has no client".into(), None));
+                    }
                     let ok = m
                         .staleness
                         .iter()
@@ -2475,7 +2514,7 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
             },
             "rate_vs_bottleneck" => match m {
                 Some(m) => {
-                    let v = m
+                    let mut v: Vec<String> = m
                         .rates
                         .iter()
                         .filter(|c| c.seconds_over > 0)
@@ -2491,6 +2530,12 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
                             )
                         })
                         .collect();
+                    if m.rates.iter().all(|c| c.seconds_checked == 0) {
+                        v.push(format!(
+                            "no whole second at any of {} bottlenecks was judged",
+                            m.rates.len()
+                        ));
+                    }
                     let worst = m
                         .rates
                         .iter()
@@ -2510,7 +2555,9 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
             },
             "queue_delay_p95" => match m {
                 Some(m) => {
-                    let v = if m.queue_delay_p95_ms > QUEUE_DELAY_P95_MS {
+                    let v = if m.queue_delay_samples == 0 {
+                        vec!["no datagram went through a bottleneck queue".to_string()]
+                    } else if m.queue_delay_p95_ms > QUEUE_DELAY_P95_MS {
                         vec![format!(
                             "queueing delay p95 {} ms over {} datagrams (limit {QUEUE_DELAY_P95_MS} ms)",
                             m.queue_delay_p95_ms, m.queue_delay_samples
@@ -2602,6 +2649,12 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
                             )
                         })
                         .collect();
+                    // `good-wifi` has no outage: its claim is the quiet run of the clients that joined.
+                    if m.outages.is_empty() && (base != "good-wifi" || m.joined_clients.is_empty()) {
+                        v.push(
+                            "no outage reached a connected client: the run is too short to check one".into(),
+                        );
+                    }
                     if m.stray_interruptions > 0 {
                         v.push(format!(
                             "{} Interrupted events outside any outage",
@@ -2621,7 +2674,7 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
             },
             "resume_same_peer" => match m {
                 Some(m) => {
-                    let v = m
+                    let mut v: Vec<String> = m
                         .resumes
                         .iter()
                         .filter(|x| x.after_peer != Some(x.before_peer))
@@ -2633,6 +2686,19 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
                             None => format!("client {} lost peer {} at {} ms and never came back", x.client, x.before_peer, x.at_ms),
                         })
                         .collect();
+                    // `wifi-to-cell`'s short outage may be ridden through without a rejoin: the
+                    // server then moved the peer to its new address, and that move is the sample.
+                    if m.resumes.is_empty() {
+                        if base != "wifi-to-cell" {
+                            v.push(
+                                "no involuntary rejoin: no client lost its connection to an outage".into(),
+                            );
+                        } else if m.address_moves == 0 {
+                            v.push(
+                                "no address move and no involuntary rejoin: no client changed network".into(),
+                            );
+                        }
+                    }
                     judged(
                         id,
                         v,
@@ -2646,7 +2712,7 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
             },
             "no_hijack" => match m {
                 Some(m) => {
-                    let v = m
+                    let mut v: Vec<String> = m
                         .foreign_moves
                         .iter()
                         .map(|x| {
@@ -2656,6 +2722,14 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
                             )
                         })
                         .collect();
+                    // Under attack no move at all is the best result, when the attack took place.
+                    if p.hostile {
+                        if res.hostile.as_ref().is_none_or(|h| h.sessions.is_empty()) {
+                            v.push(NO_HOSTILE_SESSION.into());
+                        }
+                    } else if m.address_moves == 0 {
+                        v.push("no address move: no client changed its address in the run".into());
+                    }
                     judged(
                         id,
                         v,
@@ -2695,6 +2769,9 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
                         )
                     })
                     .collect();
+                if extreme.is_empty() {
+                    v.push(format!("no rtt-extreme client among the run's {clients}"));
+                }
                 if let Some(m) = m {
                     v.extend(
                         extreme
@@ -2726,7 +2803,9 @@ pub fn spec120_bars(res: &ScenarioResult) -> Vec<Bar> {
             },
             "tick_p99" => {
                 let budget = tick_budget_us(clients);
-                let v = if met.server_tick_us_p99 > budget {
+                let v = if samples.is_some_and(|n| n.ticks == 0) {
+                    vec!["no server tick was timed".to_string()]
+                } else if met.server_tick_us_p99 > budget {
                     vec![format!(
                         "server tick p99 {} us at {clients} clients (budget {budget} us of the {TICK_P99_BUDGET_US} us tick at {TICK_HZ} Hz)",
                         met.server_tick_us_p99

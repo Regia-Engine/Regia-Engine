@@ -1,5 +1,5 @@
 (
-    format_version: 1,
+    format_version: 2,
     step_hz: 60.0,                       // fixed internal step
     lod: (reduced_distance: 12.0, reduced_step_hz: 30.0, freeze_distance: 40.0),
     chains: [(
@@ -12,6 +12,16 @@
         hit_radius: 0.02,
         colliders: ["head", "neck"],
         enabled: true,
+        joint_limits: [
+            (joint: "tail_0", cone_half_angle: Some(0.6), twist_min: Some(-0.25), twist_max: Some(0.25)),
+            (joint: "tail_1", cone_half_angle: Some(0.9)),
+        ],
+    ), (
+        name: "antenna",
+        joints: ["antenna_0", "antenna_1"],
+        tuning: Some((frequency_hz: 4.0, damping_ratio: 0.2)),   // replaces stiffness and damping
+        stretch: 0.1,                    // 0..0.9 of its length a bone may lengthen or shorten by
+        root_travel: 0.02,               // metres the first joint may leave its animated position
     )],
     colliders: [
         (name: "head", joint: "head", offset: (0.0, 0.08, 0.0), shape: Sphere(radius: 0.11)),

@@ -1,0 +1,61 @@
+// A sailplane from plain boxes (`.aircraft.ron` v2, docs/formats/aircraft-ron.md): no panels, no engine and
+// no gear. Its loads come from the boxes alone (`shell.source: Shell`). Axes: forward -Z, right +X, up +Y.
+(
+    format_version: 2,
+    name: "box glider",
+    config: (
+        mass: 300.0,
+        // Ahead of the wing's quarter chord, so the tail holds the nose up and the glide settles.
+        center_of_mass: (0.0, 0.0, -0.5),
+        inertia: (500.0, 1300.0, 900.0),
+        fuselage_half_extents: (0.2, 0.25, 2.675),
+        parasite_drag_area: 0.0,
+        surfaces: [],
+        engines: [],
+        gear: [],
+        shell: (
+            source: Shell,
+            boxes: [
+                (
+                    name: "fuselage",
+                    center: (0.0, 0.0, 0.475),
+                    half_extents: (0.2, 0.25, 2.675),
+                ),
+                // Two wing halves: 6 degrees nose up, tips raised by 7 degrees. Thin, because a square edge drags
+                // by its height.
+                (
+                    name: "left wing",
+                    center: (-2.7, 0.35, -0.2),
+                    half_extents: (2.7, 0.01, 0.5),
+                    rotation: (0.052238339, -0.003195034, -0.060964875, 0.996766889),
+                ),
+                (
+                    name: "right wing",
+                    center: (2.7, 0.35, -0.2),
+                    half_extents: (2.7, 0.01, 0.5),
+                    rotation: (0.052238339, 0.003195034, 0.060964875, 0.996766889),
+                ),
+                (
+                    name: "tailplane",
+                    center: (0.0, 0.2, 2.9),
+                    half_extents: (1.5, 0.01, 0.25),
+                ),
+                (
+                    name: "elevator",
+                    center: (0.0, 0.2, 3.3),
+                    half_extents: (1.5, 0.01, 0.15),
+                    hinge: Some((
+                        origin: (0.0, 0.2, 3.15),
+                        axis: (1.0, 0.0, 0.0),
+                        controls: [(channel: Pitch, max_deflection_deg: -20.0)],
+                    )),
+                ),
+                (
+                    name: "fin",
+                    center: (0.0, 0.8, 2.9),
+                    half_extents: (0.01, 0.55, 0.4),
+                ),
+            ],
+        ),
+    ),
+)

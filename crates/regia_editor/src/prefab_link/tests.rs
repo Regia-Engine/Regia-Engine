@@ -141,6 +141,91 @@ fn break_link_keeps_the_entities_and_values_in_one_undo_step() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[derive(Component, Reflect, Clone, Default)]
+#[reflect(Component, Default)]
+struct Glow {
+    intensity: u32,
+}
+
+#[test]
+fn breaking_links_keeps_unregistered_component_removals_and_replacements() {
+    use regia_ecs::reflect::AppTypeRegistry;
+    use regia_scene::prefab::{PrefabLibrary, PrefabTemplate};
+    use regia_scene::prelude::{EntityGuid, SpawnOptions, snapshot_scene, spawn_scene};
+    use regia_scene::spawn::{SnapshotFilter, UnknownTypePolicyOption};
+
+    let mut app = App::new();
+    app.add_plugins(regia_scene::ScenePlugin);
+    app.insert_resource(UndoStack::new());
+    let world = app.world_mut();
+    let path = std::any::type_name::<Glow>();
+    let local = Guid::new_random();
+    let asset = Guid::new_random();
+    let file = SceneFile::from_ron_str(&format!(
+        r#"(format_version: 1, entities: [(guid: "{local}", components: {{ "{path}": (intensity: 1) }})])"#
+    ))
+    .expect("template");
+    let registry = world.resource::<AppTypeRegistry>().clone();
+    let template = PrefabTemplate::from_scene_file(asset, &file, &registry.read()).expect("bake");
+    world.resource_mut::<PrefabLibrary>().insert(template);
+    let removed = Guid::new_random();
+    let replaced = Guid::new_random();
+    let added = Guid::new_random();
+    let scene = SceneFile::from_ron_str(&format!(
+        r#"(format_version: 1, entities: [
+            (guid: "{removed}", prefab_instance: (prefab: "asset:{asset}",
+                removed_components: [(target: "{local}", component: "{path}")])),
+            (guid: "{replaced}", prefab_instance: (prefab: "asset:{asset}",
+                overrides: [(target: "{local}", component: "{path}", path: ".", value: (intensity: 7))])),
+            (guid: "{added}", prefab_instance: (prefab: "asset:{asset}",
+                added_components: [(target: "{local}", component: "{path}", value: (intensity: 9))])),
+        ])"#
+    ))
+    .expect("instances");
+    let opts = SpawnOptions {
+        unknown_types: UnknownTypePolicyOption::Preserve,
+        ..Default::default()
+    };
+    let spawned = spawn_scene(world, &scene, &opts).expect("open");
+    assert_eq!(spawned.roots.len(), 3);
+    for root in spawned.roots {
+        assert_eq!(super::break_prefab_link(world, root).expect("break").unlinked, 1);
+    }
+    let saved = snapshot_scene(world, &SnapshotFilter::default()).expect("save");
+    assert_eq!(saved.entities.len(), 6);
+    let saved = SceneFile::from_ron_str(&saved.to_ron_string().expect("write")).expect("read");
+    // A lone field cannot replace the entire raw value. Keep the link until it can be applied.
+    let patch = SceneFile::from_ron_str(&format!(
+        r#"(format_version: 1, entities: [(guid: "{}", prefab_instance: (prefab: "asset:{asset}",
+            overrides: [(target: "{local}", component: "{path}", path: ".intensity", value: 7)]))])"#,
+        Guid::new_random()
+    ))
+    .expect("field patch");
+    let root = spawn_scene(world, &patch, &opts).expect("open").roots[0];
+    let err = super::break_prefab_link(world, root).expect_err("unresolved patch");
+    assert!(err.message.contains("intensity"));
+    assert!(world.get::<PrefabInstance>(root).is_some());
+
+    let mut reopened = App::new();
+    reopened.add_plugins(regia_scene::ScenePlugin);
+    reopened.register_type::<Glow>();
+    let world = reopened.world_mut();
+    let loaded = spawn_scene(world, &saved, &SpawnOptions::default()).expect("reload");
+    assert_eq!(loaded.roots.len(), 3);
+    for root in loaded.roots {
+        let id = world.get::<EntityGuid>(root).expect("id").0;
+        let child = world.get::<Children>(root).expect("member")[0];
+        let expected = if id == removed {
+            None
+        } else if id == replaced {
+            Some(7)
+        } else {
+            Some(9)
+        };
+        assert_eq!(world.get::<Glow>(child).map(|glow| glow.intensity), expected);
+    }
+}
+
 #[test]
 fn break_link_through_the_agent_method() {
     let (mut app, dir) = app_with_project("prefab-break-link-agent");

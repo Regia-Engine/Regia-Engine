@@ -20,6 +20,7 @@ mod radial_wheel;
 mod rebind_panel_options;
 mod scroll_containers;
 mod spec18_conformance;
+mod springs;
 mod theme_switch;
 mod theme_transition;
 mod tq_color_ops;

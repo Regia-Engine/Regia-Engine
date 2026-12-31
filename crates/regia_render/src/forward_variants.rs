@@ -61,8 +61,10 @@ impl ForwardExtras {
     /// The transmit-add entry's pane reflection trace and test (ADR-165, ADR-10861): reflection
     /// occlusion is on (`interior_half.w` bit 3).
     pub const PANE_TRACE: Self = Self(1 << 6);
+    /// Baked alpha-card maps and temporal hair alpha (ADR-15545).
+    pub const CARD_MAPS: Self = Self(1 << 7);
     /// Every block: the full forward module.
-    pub const ALL: Self = Self(0b111_1111);
+    pub const ALL: Self = Self(0b1111_1111);
 
     /// Whether every block of `other` is in `self`.
     #[must_use]
@@ -76,16 +78,16 @@ impl ForwardExtras {
         Self(self.0 | other.0)
     }
 
-    /// The raw bits (`DEBUG_VIEWS` = 1 ... `PANE_TRACE` = 64).
+    /// The raw bits (`DEBUG_VIEWS` = 1 ... `CARD_MAPS` = 128).
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
-    /// The set of `bits` (bits above [`Self::ALL`] are dropped).
+    /// The set of `bits`; all eight bits have named blocks.
     #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
-        Self(bits & Self::ALL.0)
+        Self(bits)
     }
 
     /// `self` without the blocks of `other`.
@@ -128,7 +130,7 @@ pub struct ForwardExtraBlock {
 }
 
 /// The per-frame blocks, in bit order.
-pub const FORWARD_EXTRA_BLOCKS: [ForwardExtraBlock; 7] = [
+pub const FORWARD_EXTRA_BLOCKS: [ForwardExtraBlock; 8] = [
     ForwardExtraBlock {
         flag: ForwardExtras::DEBUG_VIEWS,
         name: "debug_views",
@@ -163,6 +165,11 @@ pub const FORWARD_EXTRA_BLOCKS: [ForwardExtraBlock; 7] = [
         flag: ForwardExtras::PANE_TRACE,
         name: "pane_trace",
         off_def: "FORWARD_NO_PANE_TRACE",
+    },
+    ForwardExtraBlock {
+        flag: ForwardExtras::CARD_MAPS,
+        name: "card_maps",
+        off_def: "FORWARD_NO_CARD_MAPS",
     },
 ];
 
@@ -274,11 +281,20 @@ pub(crate) fn add_off_defs(defs: &mut HashMap<String, ShaderDefValue>, extras: F
             defs.insert(block.off_def.to_string(), ShaderDefValue::Bool(true));
         }
     }
+    exclude_card_maps(defs);
+}
+
+fn exclude_card_maps(defs: &mut HashMap<String, ShaderDefValue>) {
+    // Hair is excluded from both the visibility-buffer and order-independent draw lists.
+    if defs.contains_key("VISBUFFER") || defs.contains_key("OIT") {
+        defs.insert("FORWARD_NO_CARD_MAPS".into(), ShaderDefValue::Bool(true));
+    }
 }
 
 /// Called for every forward module (`bindless::add_material_defs`): a keyed module keeps what
 /// [`add_extras_defs`] chose; an unkeyed one composes without [`unkeyed_off`]'s blocks.
 pub(crate) fn settle_defs(defs: &mut HashMap<String, ShaderDefValue>) {
+    exclude_card_maps(defs);
     if defs.remove(KEYED_MARK).is_none() {
         let off = unkeyed_off(per_frame(), crate::shader_workarounds::sun_shadow_pcf_only());
         add_off_defs(defs, ForwardExtras::ALL.without(off));
@@ -549,6 +565,8 @@ pub enum ForwardFamily {
     MaskDecals,
     /// Thin film over the base specular (`THIN_FILM`).
     ThinFilm,
+    /// Runtime weathering layers and the material bent normal (`WEATHERING`).
+    Weathering,
     /// Subsurface scattering's draws (`SUBSURFACE`).
     Subsurface,
     /// Order-independent transparency's accumulation (`OIT`).
@@ -565,14 +583,17 @@ pub enum ForwardFamily {
     Visbuffer,
     /// The visibility resolve's lightmap shade (`VISBUFFER`, `LIGHTMAP`).
     VisbufferLightmap,
+    /// Detail maps on the mesh's second UV set (`DETAIL_UV1`, ADR-16444).
+    DetailUv1,
 }
 
 impl ForwardFamily {
     /// Every family.
-    pub const EVERY: [Self; 10] = [
+    pub const EVERY: [Self; 12] = [
         Self::Glass,
         Self::MaskDecals,
         Self::ThinFilm,
+        Self::Weathering,
         Self::Subsurface,
         Self::Oit,
         Self::Lightmap,
@@ -580,6 +601,7 @@ impl ForwardFamily {
         Self::Graph,
         Self::Visbuffer,
         Self::VisbufferLightmap,
+        Self::DetailUv1,
     ];
 
     /// The protocol name (`render.forward_variants` `families`).
@@ -589,6 +611,7 @@ impl ForwardFamily {
             Self::Glass => "glass",
             Self::MaskDecals => "mask_decals",
             Self::ThinFilm => "thin_film",
+            Self::Weathering => "weathering",
             Self::Subsurface => "subsurface",
             Self::Oit => "oit",
             Self::Lightmap => "lightmap",
@@ -596,6 +619,7 @@ impl ForwardFamily {
             Self::Graph => "material_graph",
             Self::Visbuffer => "visbuffer",
             Self::VisbufferLightmap => "visbuffer_lightmap",
+            Self::DetailUv1 => "detail_uv1",
         }
     }
 
@@ -610,7 +634,12 @@ impl ForwardFamily {
                 "fs_canopy_add",
                 "fs_canopy_add_front",
             ],
-            Self::MaskDecals | Self::ThinFilm | Self::Lightmap | Self::LightmapInstanced => &["fs_main"],
+            Self::MaskDecals
+            | Self::ThinFilm
+            | Self::Weathering
+            | Self::Lightmap
+            | Self::LightmapInstanced
+            | Self::DetailUv1 => &["fs_main"],
             Self::Subsurface => &["fs_subsurface"],
             Self::Oit => &["fs_main", "fs_oit"],
             Self::Graph => &["fs_depth", "fs_main", "fs_oit", "fs_transmit"],
@@ -640,6 +669,7 @@ impl ForwardFamily {
             Self::Glass => (forward, "lab_forward.wgsl", defs(&["GLASS", "ALPHA_TEST"])),
             Self::MaskDecals => (forward, "lab_forward.wgsl", defs(&["MASK_DECALS", "ALPHA_TEST"])),
             Self::ThinFilm => (forward, "lab_forward.wgsl", defs(&["THIN_FILM", "ALPHA_TEST"])),
+            Self::Weathering => (forward, "lab_forward.wgsl", defs(&["WEATHERING", "ALPHA_TEST"])),
             Self::Subsurface => (
                 forward,
                 "lab_forward.wgsl",
@@ -676,6 +706,7 @@ impl ForwardFamily {
                 "vis_resolve.wgsl",
                 defs(&["VISBUFFER", "LIGHTMAP"]),
             ),
+            Self::DetailUv1 => (forward, "lab_forward.wgsl", defs(&["DETAIL_UV1", "ALPHA_TEST"])),
         }
     }
 }
@@ -791,7 +822,21 @@ pub(crate) fn compose_full_if_it_fits(
              render.forward_variants trimmed_modules)"
         );
     }
-    crate::shader_lib::compose_source(source, file, defs(false))
+    let trimmed_defs = defs(false);
+    let trimmed = crate::shader_lib::compose_source(source, file, trimmed_defs.clone())?;
+    if largest_fragment(&trimmed) <= ADRENO_FAMILY_LINKED {
+        return Ok(trimmed);
+    }
+    let mut card_defs = trimmed_defs;
+    card_defs.insert("FORWARD_NO_MESH_OCCLUDERS".into(), ShaderDefValue::Bool(true));
+    card_defs.insert("FORWARD_NO_FAR_BAND".into(), ShaderDefValue::Bool(true));
+    let fitted = crate::shader_lib::compose_source(source, file, card_defs)?;
+    if largest_fragment(&fitted) > ADRENO_FAMILY_LINKED {
+        return Err(crate::RenderError::Shader(format!(
+            "forward graph exceeds the proven {ADRENO_FAMILY_LINKED} expression ceiling"
+        )));
+    }
+    Ok(fitted)
 }
 
 /// Modules [`compose_full_if_it_fits`] trimmed so far in this process.

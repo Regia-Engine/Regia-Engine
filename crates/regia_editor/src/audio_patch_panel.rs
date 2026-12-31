@@ -182,6 +182,8 @@ pub struct AudioPatchPanel {
     reload: crate::dsp::reload::ReloadPrompt,
     /// Disk bytes captured when a conflict was raised.
     last_disk: Vec<u8>,
+    /// Disk bytes the user chose to keep the editor copy over: the next edit may replace them.
+    kept_disk: Option<Vec<u8>>,
 }
 
 impl AudioPatchPanel {
@@ -516,6 +518,7 @@ fn install_loaded(world: &mut World, view: AudioPatchView, def: Option<AudioPatc
         dirty: false,
         reload: crate::dsp::reload::ReloadPrompt::default(),
         last_disk: Vec::new(),
+        kept_disk: None,
     });
     json
 }
@@ -595,7 +598,7 @@ fn read_patch(full: &Path) -> Result<String, InspectError> {
         ));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(full)
+    regia_agent::confined_fs::open(full)
         .and_then(|file| file.take(AUDIO_PATCH_READ_LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|err| {
             InspectError::new(
@@ -834,11 +837,49 @@ fn coalesce_key(upgrade: bool, ops: &[PatchEdit]) -> Option<String> {
     }
 }
 
-fn write_patch_bytes(world: &World, rel: &str, bytes: &[u8]) -> Result<(), String> {
+fn patch_file(world: &World, rel: &str) -> Result<std::path::PathBuf, String> {
     let root = crate::agent_ext::project_root(world).map_err(|err| err.message.clone())?;
-    let full =
-        regia_agent::req_path::project_path_in(&root, "path", rel).map_err(|err| err.message.clone())?;
-    crate::atomic_write::write_atomic(&full, bytes)
+    regia_agent::req_path::project_path_in(&root, "path", rel).map_err(|err| err.message.clone())
+}
+
+/// Writes the patch at `rel` when its file still holds one of `expected` (or is gone, so there is
+/// nothing to lose) and returns the bytes it replaced. A file that holds anything else changed on
+/// disk since the editor read or wrote it: nothing is written, and when that patch is open the
+/// conflict prompt is raised with the disk copy.
+fn write_patch_over(
+    world: &mut World,
+    rel: &str,
+    expected: &[&[u8]],
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let full = patch_file(world, rel)?;
+    let disk = match std::fs::read(&full) {
+        Ok(disk) => Some(disk),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("cannot read {}: {err}", full.display())),
+    };
+    if let Some(disk) = &disk
+        && !expected.contains(&disk.as_slice())
+    {
+        raise_patch_conflict(world, rel, disk);
+        return Err(format!(
+            "{rel} changed on disk since it was opened or saved; nothing was written (open it again for the \
+             disk copy, or choose Keep mine in the DSP Graph panel, then try again)"
+        ));
+    }
+    crate::atomic_write::write_atomic(&full, bytes)?;
+    Ok(disk.unwrap_or_else(|| expected.first().map(|b| b.to_vec()).unwrap_or_default()))
+}
+
+/// Asks the user to choose between the editor copy and `disk` when the patch at `rel` is open.
+fn raise_patch_conflict(world: &mut World, rel: &str, disk: &[u8]) {
+    if let Some(mut panel) = world.get_resource_mut::<AudioPatchPanel>()
+        && panel.view.as_ref().is_some_and(|view| view.path == rel)
+    {
+        panel.reload.observe(crate::dsp::reload::ReloadClass::Conflict);
+        panel.last_disk = disk.to_vec();
+        panel.kept_disk = None;
+    }
 }
 
 fn reload_saved(world: &mut World, path: &str, text: &str) {
@@ -858,8 +899,9 @@ struct AudioPatchFileEdit {
 }
 
 impl AudioPatchFileEdit {
-    fn write_reload(&self, world: &mut World, bytes: &[u8]) {
-        if let Err(message) = write_patch_bytes(world, &self.path, bytes) {
+    /// Replaces `expected`, the bytes this step left on disk, with `bytes`.
+    fn write_reload(&self, world: &mut World, expected: &[u8], bytes: &[u8]) {
+        if let Err(message) = write_patch_over(world, &self.path, &[expected, bytes], bytes) {
             tracing::warn!("audio patch undo write failed: {message}");
             return;
         }
@@ -873,13 +915,11 @@ impl AudioPatchFileEdit {
 
 impl EditorCommand for AudioPatchFileEdit {
     fn apply(&mut self, world: &mut World) {
-        let after = self.after.clone();
-        self.write_reload(world, &after);
+        self.write_reload(world, &self.before, &self.after);
     }
 
     fn revert(&mut self, world: &mut World) {
-        let before = self.before.clone();
-        self.write_reload(world, &before);
+        self.write_reload(world, &self.after, &self.before);
     }
 
     fn merge(&mut self, next: &dyn EditorCommand) -> bool {
@@ -927,6 +967,7 @@ pub(crate) fn edit_open_patch(world: &mut World, params: &Value) -> Result<Value
         .map(|view| view.path.clone())
         .unwrap_or_default();
     let saved = panel.saved.clone();
+    let kept = panel.kept_disk.clone();
     if source.version < PATCH_VERSION && !upgrade {
         return Err(edit_code(
             "audio_patch_needs_upgrade",
@@ -946,12 +987,13 @@ pub(crate) fn edit_open_patch(world: &mut World, params: &Value) -> Result<Value
     let text = next
         .to_ron()
         .map_err(|err| edit_code("audio_patch_io_failed", err.to_string()).rpc())?;
-    write_patch_bytes(world, &path, text.as_bytes())
+    let expected: Vec<&[u8]> = std::iter::once(saved.as_slice()).chain(kept.as_deref()).collect();
+    let replaced = write_patch_over(world, &path, &expected, text.as_bytes())
         .map_err(|message| edit_code("audio_patch_io_failed", message).rpc())?;
     reload_saved(world, &path, &text);
     let command = AudioPatchFileEdit {
         path,
-        before: saved,
+        before: replaced,
         after: text.into_bytes(),
         key: coalesce_key(upgrade, &ops),
     };
@@ -974,10 +1016,14 @@ pub(crate) fn patch_conflict(world: &World) -> bool {
         .is_some_and(|panel| panel.reload.conflict())
 }
 
-/// Clears a patch conflict and keeps the editor copy. Does not write.
+/// Clears a patch conflict and keeps the editor copy. Does not write: the next edit may replace
+/// the disk copy the prompt was about, and no other.
 pub(crate) fn keep_patch_mine(world: &mut World) {
-    if let Some(mut panel) = world.get_resource_mut::<AudioPatchPanel>() {
+    if let Some(mut panel) = world.get_resource_mut::<AudioPatchPanel>()
+        && panel.reload.conflict()
+    {
         panel.reload.keep_mine();
+        panel.kept_disk = Some(panel.last_disk.clone());
     }
 }
 
@@ -1026,6 +1072,7 @@ pub(crate) fn take_patch_theirs(world: &mut World) {
         return;
     }
     let disk = panel.last_disk.clone();
+    let saved = panel.saved.clone();
     let path = panel
         .view
         .as_ref()
@@ -1046,7 +1093,8 @@ pub(crate) fn take_patch_theirs(world: &mut World) {
     let Ok(before) = source.to_ron() else {
         return;
     };
-    if let Err(message) = write_patch_bytes(world, &path, &disk) {
+    // The prompt was about `disk`; a file that changed again raises it for the newer copy.
+    if let Err(message) = write_patch_over(world, &path, &[&disk, &saved], &disk) {
         tracing::warn!("audio patch take-theirs write failed: {message}");
         return;
     }
@@ -1179,7 +1227,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
 fn test_root(tag: &str) -> std::path::PathBuf {
     let root = regia_test_utils::unique_temp_dir(tag);
     std::fs::create_dir_all(root.join("assets")).expect("assets");
-    std::fs::write(root.join("Regia.toml"), "[project]\nname = \"g\"\n").expect("manifest");
+    regia_agent::confined_fs::write(root.join("Regia.toml"), "[project]\nname = \"g\"\n").expect("manifest");
     root
 }
 
@@ -1229,7 +1277,7 @@ fn regia_code(err: &RpcError) -> String {
 fn write_patch(root: &Path, rel: &str, body: &str) -> std::path::PathBuf {
     let full = root.join(rel);
     std::fs::create_dir_all(full.parent().expect("parent")).expect("dir");
-    std::fs::write(&full, body).expect("write");
+    regia_agent::confined_fs::write(&full, body).expect("write");
     full
 }
 
@@ -1641,6 +1689,84 @@ mod tests {
                 .iter()
                 .any(|group| group == "audio")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An edit is refused while the file differs from the copy that was opened, and the prompt
+    /// decides: Keep mine lets the next edit write.
+    #[test]
+    fn audio_patch_edit_never_overwrites_an_external_change() {
+        let root = test_root("audio-patch-external");
+        let rel = "assets/audio/rover.audiopatch.ron";
+        let current = AudioPatchDef::from_ron(V2)
+            .expect("migrate")
+            .to_ron()
+            .expect("serialize");
+        let full = write_patch(&root, rel, &current);
+        let external = current.replacen("motor", "external", 1);
+        let max = |world: &mut World, max: f64| {
+            call(
+                world,
+                "editor.audio_patch_edit",
+                json!({ "ops": [{ "op": "set_parameter", "index": 0, "max": max }] }),
+            )
+        };
+        let mut world = test_world(&root);
+        call(&mut world, "editor.audio_patch_open", json!({ "path": rel })).expect("open");
+        std::fs::write(&full, &external).expect("external edit");
+        let refused = max(&mut world, 2.0).expect_err("the file changed on disk");
+        assert_eq!(reason(&refused), "audio_patch_io_failed");
+        assert!(refused.message.contains("changed on disk"), "{}", refused.message);
+        assert!(patch_conflict(&world));
+        assert_eq!(std::fs::read_to_string(&full).expect("disk"), external);
+        assert!(world.get_resource::<UndoStack>().is_none());
+
+        keep_patch_mine(&mut world);
+        max(&mut world, 2.0).expect("keep mine writes over the seen disk copy");
+        let mine = std::fs::read_to_string(&full).expect("disk");
+        assert!(!mine.contains("external"), "{mine}");
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(
+            std::fs::read_to_string(&full).expect("disk"),
+            external,
+            "undo restores the bytes the edit replaced"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Undo, redo and Take theirs also leave a file alone that changed since they were recorded.
+    #[test]
+    fn audio_patch_undo_and_take_theirs_never_overwrite_an_external_change() {
+        let root = test_root("audio-patch-undo-external");
+        let rel = "assets/audio/rover.audiopatch.ron";
+        let current = AudioPatchDef::from_ron(V2)
+            .expect("migrate")
+            .to_ron()
+            .expect("serialize");
+        let full = write_patch(&root, rel, &current);
+        let external = current.replacen("motor", "external", 1);
+        let mut world = test_world(&root);
+        call(&mut world, "editor.audio_patch_open", json!({ "path": rel })).expect("open");
+        call(
+            &mut world,
+            "editor.audio_patch_edit",
+            json!({ "ops": [{ "op": "set_parameter", "index": 0, "max": 2.0 }] }),
+        )
+        .expect("edit");
+        std::fs::write(&full, &external).expect("external edit");
+        crate::command::undo_world(&mut world);
+        assert_eq!(std::fs::read_to_string(&full).expect("disk"), external);
+        assert!(patch_conflict(&world));
+
+        let newer = current.replacen("motor", "newer", 1);
+        std::fs::write(&full, &newer).expect("second external edit");
+        take_patch_theirs(&mut world);
+        assert_eq!(std::fs::read_to_string(&full).expect("disk"), newer);
+        assert!(patch_conflict(&world), "the newer copy raises the prompt again");
+        take_patch_theirs(&mut world);
+        assert!(!patch_conflict(&world));
+        let state = call(&mut world, "editor.audio_patch_state", json!({})).expect("state");
+        assert_eq!(state["layers"][0]["name"], json!("newer"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

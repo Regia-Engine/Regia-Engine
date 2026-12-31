@@ -20,9 +20,24 @@ use regia_ecs::serialize::ReflectCodec;
 use regia_scene::level::{LevelMember, Persistent};
 use regia_scene::prefab::OverrideEntry;
 use regia_scene::prelude::{
-    EntityGuid, PrefabInstance, SceneEntity, SceneFile, SpawnOptions, Transform, snapshot_scene, spawn_scene,
+    EntityGuid, PrefabInstance, SceneEntity, SceneFile, SpawnOptions, Transform, spawn_scene,
 };
-use regia_scene::spawn::{SceneSpawnError, SnapshotFilter};
+use regia_scene::spawn::SceneSpawnError;
+
+pub(crate) mod changes;
+mod guard;
+pub(crate) mod pending_text;
+#[cfg(test)]
+mod safety_tests;
+pub(crate) mod scope;
+
+use guard::Fold;
+pub use guard::{
+    CommandRefused, guarded, guarded_write, panicked_rpc, revert_read_only_edits, run_command, write_check,
+    write_check_with_notice,
+};
+pub(crate) use guard::{run_group, with_stack};
+pub use scope::{FocusedHistory, HistoryScope, ScopeDoc, focused_history};
 
 /// Resolves entity bits to an entity (`None` when the bits are not a valid id in this
 /// bevy_ecs version's generation scheme).
@@ -377,6 +392,28 @@ pub trait EditorCommand: Any + Send + Sync {
     fn prepare_revert(&mut self, _world: &mut World) -> Result<(), StepFailure> {
         Ok(())
     }
+    /// [`apply`](Self::apply), all or nothing: when it panics, what it had already changed is
+    /// put back and the panic is returned as the failure (ADR-16776). A command made of other
+    /// commands overrides it so that only the parts already applied are put back.
+    fn try_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        guard::run_step(self, world, HistoryDirection::Redo)
+    }
+    /// [`revert`](Self::revert), all or nothing: see [`try_apply`](Self::try_apply).
+    fn try_revert(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        guard::run_step(self, world, HistoryDirection::Undo)
+    }
+    /// [`apply`](Self::apply) for a command that is not in the history yet: a panic puts back what
+    /// the command had already changed and then goes on, so the caller does not push it. The
+    /// request that ran it reports the error ([`guarded`]).
+    fn apply_or_unwind(&mut self, world: &mut World) {
+        raise(self.try_apply(world).err());
+    }
+    /// The histories this edit belongs to. An edit of one document of a document editor names that
+    /// document, so Ctrl+Z in that editor steps it even when a later scene edit is on top
+    /// (ADR-16776); every other edit is stepped in chronological order.
+    fn scopes(&self) -> Vec<HistoryScope> {
+        vec![HistoryScope::Project]
+    }
     /// Cancels a preparation whose step does not run (another command of the step failed to
     /// prepare): what [`prepare_apply`](Self::prepare_apply) or
     /// [`prepare_revert`](Self::prepare_revert) changed is put back.
@@ -391,6 +428,13 @@ pub trait EditorCommand: Any + Send + Sync {
     fn changes_level_state(&self) -> bool {
         true
     }
+    /// Whether this command leaves everything as it was: its state before and its state after are
+    /// equal. [`UndoStack::push`] records no entry for such a command, so a step of the history
+    /// always changes something (ADR-16828). A command that cannot tell answers `false`, the
+    /// default.
+    fn changes_nothing(&self) -> bool {
+        false
+    }
     /// Optional change details for the history panel and agent. Empty means the command has
     /// not supplied details; it does not mean the command changed nothing.
     fn touched(&self) -> Vec<CommandTouch> {
@@ -403,10 +447,152 @@ pub trait EditorCommand: Any + Send + Sync {
     fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
         (Vec::new(), Vec::new())
     }
+    /// File text or byte lengths this command rewrote, for `editor.activity_diff`.
+    /// `None` when the command did not rewrite a file.
+    fn asset_rewrite(&self) -> Option<AssetRewrite> {
+        None
+    }
+    /// Optional explicit author for this command (for example a remote co-editing commit).
+    /// When `None`, the [`UndoStack`] uses its active request author or defaults to the local user.
+    fn history_author(&self) -> Option<crate::history_author::HistoryAuthor> {
+        None
+    }
+    /// Co-editing authorship metadata when this entry came from a live co-editing session; `None`
+    /// for ordinary local edits.
+    fn collab_origin(&self) -> Option<CollabOrigin> {
+        None
+    }
+    /// Marks a co-editing entry no longer undoable after an intervening commit changed its
+    /// entities (spec 127 § 7.5).
+    fn mark_non_undoable(&mut self) {}
 }
 
-/// One document, entity or asset property affected by an undo command.
+/// A file rewrite captured with an undo command, for the activity diff.
+///
+/// Text sides are `Some` when the command stored the file text. Both `None` means a binary
+/// rewrite: only the byte lengths are reported.
+pub struct AssetRewrite {
+    /// Project-relative path.
+    pub path: String,
+    /// Text before the edit, when the command stored it.
+    pub before_text: Option<String>,
+    /// Text after the edit, when the command stored it.
+    pub after_text: Option<String>,
+    /// Byte length before the edit.
+    pub bytes_before: u64,
+    /// Byte length after the edit.
+    pub bytes_after: u64,
+}
+
+/// Co-editing authorship attached to an undo entry applied during a live session (spec 127 §§ 6.5, 7.5, 10).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CollabOrigin {
+    /// Author participant id.
+    pub author: u64,
+    /// Display name of the author when the commit applied.
+    pub author_name: String,
+    /// Participant color slot (`0..8`, matching collaboration presence indicators).
+    pub color_slot: u8,
+    /// `true` when another participant (not this editor) authored the commit.
+    pub remote: bool,
+    /// Commit sequence in the session epoch, when committed on the edit channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// Request id of the commit, used to mark it non-undoable on `collab_undo_conflict`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Entity revisions protected by this entry.
+    pub affected: Vec<Guid>,
+    /// `false` once an intervening commit made this entry no longer undoable.
+    pub undoable: bool,
+}
+
+/// Wraps an [`EditorCommand`] with [`CollabOrigin`] metadata so co-editing commits live on the
+/// single global [`UndoStack`] (cap [`UNDO_CAP`]) without coalescing across commits or authors.
+pub struct CollabCommand {
+    inner: Box<dyn EditorCommand>,
+    origin: CollabOrigin,
+}
+
+impl CollabCommand {
+    /// Wraps `inner` with co-editing authorship metadata.
+    #[must_use]
+    pub fn new(inner: Box<dyn EditorCommand>, origin: CollabOrigin) -> Self {
+        Self { inner, origin }
+    }
+}
+
+impl EditorCommand for CollabCommand {
+    fn apply(&mut self, world: &mut World) {
+        self.inner.apply(world);
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        self.inner.revert(world);
+    }
+
+    fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+        false
+    }
+
+    fn try_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        self.inner.try_apply(world)
+    }
+
+    fn try_revert(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        self.inner.try_revert(world)
+    }
+
+    fn scopes(&self) -> Vec<HistoryScope> {
+        self.inner.scopes()
+    }
+
+    fn changes_level_state(&self) -> bool {
+        self.inner.changes_level_state()
+    }
+
+    fn touched(&self) -> Vec<CommandTouch> {
+        self.inner.touched()
+    }
+
+    fn description(&self) -> String {
+        self.inner.description()
+    }
+
+    fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
+        self.inner.activity_targets()
+    }
+
+    fn asset_rewrite(&self) -> Option<AssetRewrite> {
+        self.inner.asset_rewrite()
+    }
+
+    fn history_author(&self) -> Option<crate::history_author::HistoryAuthor> {
+        if self.origin.remote {
+            Some(crate::history_author::HistoryAuthor::collaborator(
+                self.origin.author_name.clone(),
+            ))
+        } else {
+            self.inner.history_author()
+        }
+    }
+
+    fn collab_origin(&self) -> Option<CollabOrigin> {
+        Some(self.origin.clone())
+    }
+
+    fn mark_non_undoable(&mut self) {
+        self.origin.undoable = false;
+    }
+}
+
+/// Status hint recorded when a local undo is refused because the top undo entry belongs to
+/// another co-editing participant or can no longer be undone (spec 127 § 7.5).
+#[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
+pub struct UndoNotice(pub Option<String>);
+
+/// One document, entity or asset property affected by an undo command.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct CommandTouch {
     /// Document path, or `level` for the edit world's current level.
     pub document: String,
@@ -462,6 +648,13 @@ pub struct HistoryEntry {
     pub documents: Vec<String>,
     /// Optional entity, asset and property details.
     pub touched: Vec<CommandTouch>,
+    /// Who created this entry (local user, hosted/external agent, collaborator, or tool).
+    pub author: crate::history_author::HistoryAuthor,
+    /// When the entry was recorded, UTC Unix milliseconds.
+    pub utc_unix_ms: u64,
+    /// Co-editing authorship metadata when the entry came from a live session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collab: Option<CollabOrigin>,
 }
 
 /// A refused history or transaction operation.
@@ -512,6 +705,8 @@ struct Transaction {
     /// runs ([`UndoStack::set_agent_request`]) join it; any other push (a gizmo drag, a panel
     /// edit) is its own entry.
     agent: bool,
+    author: crate::history_author::HistoryAuthor,
+    utc_unix_ms: u64,
 }
 
 /// Errors from building or applying editor commands.
@@ -710,10 +905,35 @@ fn prune_to(target: &mut dyn PartialReflect, value: &dyn PartialReflect) {
 
 /// Applies a validated document command and records it in the editor's global history.
 pub(crate) fn apply_and_push(world: &mut World, mut command: impl EditorCommand + 'static) {
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
+}
+
+/// Applies `command` as the next part of an edit whose earlier parts are `done`, and adds it to
+/// them. When it panics the earlier parts, which no history entry holds yet, are reverted too
+/// before the panic goes on (see [`EditorCommand::apply_or_unwind`]).
+pub(crate) fn apply_next(
+    world: &mut World,
+    done: &mut Vec<Box<dyn EditorCommand>>,
+    mut command: Box<dyn EditorCommand>,
+) {
+    if let Err(mut failure) = command.try_apply(world) {
+        while let Some(mut earlier) = done.pop() {
+            failure = guard::with_rollback(failure, earlier.try_revert(world));
+        }
+        raise(Some(failure));
+    }
+    done.push(command);
+}
+
+/// Lets a caught panic go on after the caller put its state in order. The payload is the failure's
+/// text; the panic itself was logged when it was caught.
+fn raise(failure: Option<StepFailure>) {
+    if let Some(failure) = failure {
+        std::panic::resume_unwind(Box::new(failure.reason));
+    }
 }
 
 /// The concrete type of `other` when it is `T` (for [`EditorCommand::merge`] downcasts).
@@ -775,6 +995,10 @@ impl SetProperty {
 }
 
 impl EditorCommand for SetProperty {
+    fn changes_nothing(&self) -> bool {
+        self.old.reflect_partial_eq(self.new.as_ref()) == Some(true)
+    }
+
     fn touched(&self) -> Vec<CommandTouch> {
         let property = if self.path.is_empty() {
             self.component.clone()
@@ -855,6 +1079,10 @@ impl SetTransform {
 }
 
 impl EditorCommand for SetTransform {
+    fn changes_nothing(&self) -> bool {
+        self.old == self.new
+    }
+
     fn touched(&self) -> Vec<CommandTouch> {
         vec![CommandTouch::entity(self.entity, Some("Transform".into()))]
     }
@@ -890,6 +1118,10 @@ impl EditorCommand for SetTransform {
 pub struct TransformGesture(pub SetTransform);
 
 impl EditorCommand for TransformGesture {
+    fn changes_nothing(&self) -> bool {
+        self.0.changes_nothing()
+    }
+
     fn touched(&self) -> Vec<CommandTouch> {
         self.0.touched()
     }
@@ -1062,7 +1294,15 @@ impl EditorCommand for SpawnEntities {
 
 /// Snapshots the subtrees of `entities` (descendants included) before they change, using the
 /// scene crate's canonical snapshotter so undo data is format-identical to level saves.
+/// Empty when one of them cannot be written; other entities of the world do not matter.
 pub(crate) fn subtree_snapshot(world: &mut World, entities: &[u64]) -> SceneFile {
+    try_subtree_snapshot(world, entities).unwrap_or_else(|err| {
+        tracing::warn!(target: "regia_editor", "subtree snapshot: {err}");
+        SceneFile::new()
+    })
+}
+
+fn try_subtree_snapshot(world: &mut World, entities: &[u64]) -> Result<SceneFile, SceneSpawnError> {
     // Collect the subtree of each target (descendants through `Children`).
     // A set, not a `Vec::contains` scan: a live reload snapshots every prefab instance at once.
     let mut keep: HashSet<Entity> = HashSet::new();
@@ -1081,28 +1321,9 @@ pub(crate) fn subtree_snapshot(world: &mut World, entities: &[u64]) -> SceneFile
             }
         }
     }
-    let filter = SnapshotFilter {
-        level: None,
-        resources: Vec::new(),
-    };
-    let Ok(file) = snapshot_scene(world, &filter) else {
-        return SceneFile::new();
-    };
-    let guids_of = |entity: Entity| world.get::<EntityGuid>(entity).map(|g| g.0);
-    let kept: HashSet<Guid> = keep.iter().filter_map(|e| guids_of(*e)).collect();
-    let mut out = SceneFile::new();
-    out.entities = kept_records(file.entities, &kept);
-    // Parents outside the kept set would fail `spawn_scene`'s validation; those entities
-    // re-root instead (the same policy `snapshot_scene` applies for out-of-filter parents).
-    // An added child of a prefab instance whose instance stays names its parent by the
-    // internal entity's local id, which is never in `kept`: it re-roots too, and the undo
-    // (`exhume`) puts it back under that live internal entity at its old sibling place.
-    for record in &mut out.entities {
-        if record.parent.is_some_and(|parent| !kept.contains(&parent)) {
-            record.parent = None;
-        }
-    }
-    out
+    // An entity whose parent is not kept becomes a root, an added child of a prefab instance that
+    // stays included: the undo (`exhume`) puts it back under its live parent at its old place.
+    regia_scene::spawn::snapshot_selection(world, &keep)
 }
 
 /// The records of `records` whose guid is in `kept`, as top-level records. `snapshot_scene`
@@ -1200,14 +1421,38 @@ pub struct DespawnEntities {
 }
 
 impl DespawnEntities {
-    /// Snapshots the subtrees of `entities` now, before anything is removed — see
-    /// [`subtree_snapshot`].
-    fn take_snapshot(world: &mut World, entities: &[u64]) -> SceneFile {
-        subtree_snapshot(world, entities)
+    /// The deletion of `entities` with its undo snapshot taken, before the caller changes anything.
+    /// `Err` when one of them cannot be written: undo could not bring it back.
+    pub(crate) fn prepared(world: &mut World, entities: Vec<u64>) -> Result<Self, StepFailure> {
+        let mut command = Self {
+            entities,
+            snapshot: None,
+        };
+        command.prepare_apply(world)?;
+        Ok(command)
     }
 }
 
 impl EditorCommand for DespawnEntities {
+    fn changes_nothing(&self) -> bool {
+        // An apply that was refused leaves no snapshot.
+        !self.entities.is_empty() && self.snapshot.is_none()
+    }
+
+    fn prepare_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        if self.snapshot.is_none() {
+            let file = try_subtree_snapshot(world, &self.entities)
+                .map_err(|err| StepFailure::new(format!("the delete could not be undone: {err}")))?;
+            self.snapshot = Some(file);
+        }
+        Ok(())
+    }
+
+    fn try_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        self.prepare_apply(world)?;
+        guard::run_step(self, world, HistoryDirection::Redo)
+    }
+
     fn touched(&self) -> Vec<CommandTouch> {
         self.entities
             .iter()
@@ -1216,14 +1461,9 @@ impl EditorCommand for DespawnEntities {
     }
 
     fn apply(&mut self, world: &mut World) {
-        if self.snapshot.is_none() {
-            let alive: Vec<u64> = self
-                .entities
-                .iter()
-                .copied()
-                .filter(|bits| resolve_entity(world, *bits).is_some())
-                .collect();
-            self.snapshot = Some(Self::take_snapshot(world, &alive));
+        if let Err(err) = self.prepare_apply(world) {
+            tracing::warn!(target: "regia_editor", "{}", err.reason);
+            return;
         }
         // A redo after an undo finds the restored entities under their new ids.
         let roots: Vec<Entity> = self
@@ -1298,6 +1538,10 @@ impl Reparent {
 }
 
 impl EditorCommand for Reparent {
+    fn changes_nothing(&self) -> bool {
+        self.old_parent == self.new_parent && self.cleared_folder.is_none()
+    }
+
     fn touched(&self) -> Vec<CommandTouch> {
         vec![CommandTouch::entity(self.entity, Some("ChildOf".into()))]
     }
@@ -1329,6 +1573,16 @@ impl EditorCommand for Reparent {
     }
 }
 
+/// An add can displace opaque values as well as a live component. Keep both in the
+/// command's previous value so they survive a despawn and undo of the target entity.
+#[derive(Reflect)]
+#[reflect(from_reflect = false)]
+struct DisplacedComponents {
+    #[reflect(ignore)]
+    live: Option<Box<dyn PartialReflect>>,
+    raw: BTreeMap<String, String>,
+}
+
 /// Adds a reflected component to an entity; reverts by removing it (or restoring the previous
 /// value when the component already existed).
 pub struct AddComponent {
@@ -1338,7 +1592,7 @@ pub struct AddComponent {
     pub component: String,
     /// The value to insert.
     pub value: Box<dyn PartialReflect>,
-    /// The previous value when the component already existed (then revert restores, not removes).
+    /// Previous state, including any raw component entries displaced by this add.
     pub previous: Option<Box<dyn PartialReflect>>,
 }
 
@@ -1361,9 +1615,61 @@ impl AddComponent {
             previous,
         })
     }
+
+    fn displaced(&self) -> Option<&DisplacedComponents> {
+        self.previous.as_deref()?.try_downcast_ref()
+    }
+
+    pub(crate) fn previous_live(&self) -> Option<&dyn PartialReflect> {
+        match self.displaced() {
+            Some(previous) => previous.live.as_deref(),
+            None => self.previous.as_deref(),
+        }
+    }
+
+    /// Also used after a native add, where the live insertion precedes the undo entry.
+    pub(crate) fn take_preserved(&mut self, world: &mut World, entity: Entity) {
+        use regia_scene::spawn::UnregisteredComponents;
+
+        let registry = world.resource::<AppTypeRegistry>().clone();
+        let Some(mut kept) = world.get_mut::<UnregisteredComponents>(entity) else {
+            return;
+        };
+        let registry = registry.read();
+        let lookup =
+            |path: &str| regia_core::brand::lookup_type_path(path, |p| registry.get_with_type_path(p));
+        let Some(added) = registry
+            .get_with_short_type_path(&self.component)
+            .or_else(|| lookup(&self.component))
+        else {
+            return;
+        };
+        let mut raw = BTreeMap::new();
+        kept.0.retain(|key, text| {
+            if lookup(key).is_some_and(|ty| ty.type_info().type_path() == added.type_info().type_path()) {
+                raw.insert(key.clone(), text.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !raw.is_empty() && self.displaced().is_none() {
+            self.previous = Some(Box::new(DisplacedComponents {
+                live: self.previous.take(),
+                raw,
+            }));
+        }
+    }
 }
 
 impl EditorCommand for AddComponent {
+    fn changes_nothing(&self) -> bool {
+        self.displaced().is_none()
+            && self
+                .previous_live()
+                .is_some_and(|old| old.reflect_partial_eq(self.value.as_ref()) == Some(true))
+    }
+
     fn touched(&self) -> Vec<CommandTouch> {
         vec![CommandTouch::entity(self.entity, Some(self.component.clone()))]
     }
@@ -1378,9 +1684,14 @@ impl EditorCommand for AddComponent {
             tracing::warn!(target: "regia_editor", "add: no component {}", self.component);
             return;
         };
-        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+        {
+            let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
+                return;
+            };
             data.insert(&mut entity_mut, self.value.as_ref(), &registry);
         }
+        drop(registry);
+        self.take_preserved(world, entity);
     }
 
     fn revert(&mut self, world: &mut World) {
@@ -1395,9 +1706,17 @@ impl EditorCommand for AddComponent {
         let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
             return;
         };
-        match &self.previous {
-            Some(old) => data.insert(&mut entity_mut, old.as_ref(), &registry),
+        match self.previous_live() {
+            Some(old) => data.insert(&mut entity_mut, old, &registry),
             None => data.remove(&mut entity_mut),
+        }
+        if let Some(previous) = self.displaced() {
+            use regia_scene::spawn::UnregisteredComponents;
+            if let Some(mut kept) = entity_mut.get_mut::<UnregisteredComponents>() {
+                kept.0.extend(previous.raw.clone());
+            } else {
+                entity_mut.insert(UnregisteredComponents(previous.raw.clone()));
+            }
         }
     }
 
@@ -1508,18 +1827,35 @@ impl CommandGroup {
 }
 
 impl EditorCommand for CommandGroup {
+    fn changes_nothing(&self) -> bool {
+        self.commands.iter().all(|command| command.changes_nothing())
+    }
+
     fn changes_level_state(&self) -> bool {
         self.commands.iter().any(|command| command.changes_level_state())
     }
 
     fn touched(&self) -> Vec<CommandTouch> {
+        let mut seen = HashSet::new();
         let mut touched = Vec::new();
         for detail in self.commands.iter().flat_map(|command| command.touched()) {
-            if !touched.contains(&detail) {
+            if seen.insert(detail.clone()) {
                 touched.push(detail);
             }
         }
         touched
+    }
+
+    fn try_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        guard::run_group(&mut self.commands, world, HistoryDirection::Redo)
+    }
+
+    fn try_revert(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        guard::run_group(&mut self.commands, world, HistoryDirection::Undo)
+    }
+
+    fn scopes(&self) -> Vec<HistoryScope> {
+        scope::of_all(&self.commands)
     }
 
     fn prepare_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
@@ -1604,6 +1940,10 @@ impl SetPrefabOverrides {
 }
 
 impl EditorCommand for SetPrefabOverrides {
+    fn changes_nothing(&self) -> bool {
+        self.old == self.new
+    }
+
     fn touched(&self) -> Vec<CommandTouch> {
         vec![CommandTouch::entity(
             self.entity,
@@ -1641,6 +1981,12 @@ struct Entry {
     /// The open documents (levels and layer files, ADR-7792) this entry changed; empty when no
     /// document feed tagged it ([`UndoStack::tag_top`]).
     documents: Vec<u128>,
+    /// Who created this entry.
+    author: crate::history_author::HistoryAuthor,
+    /// When this entry was recorded, UTC Unix milliseconds.
+    utc_unix_ms: u64,
+    /// What to do with it when the guarded request that pushed it ends well.
+    fold: Fold,
 }
 
 /// The editor's undo/redo history (`specs/19` § 1): capped, coalescing, dirty-tracking.
@@ -1678,14 +2024,32 @@ pub struct UndoStack {
     /// An agent request is running (set by the editor's request hook, cleared at each dispatcher
     /// drain boundary): its pushes join an agent transaction.
     agent_request: bool,
+    /// Author applied to new entries while an agent, tool, or host-driven operation is running.
+    /// `None` attributes entries to the local user unless the command overrides `history_author`.
+    active_author: Option<crate::history_author::HistoryAuthor>,
     /// Changes whenever the retained history can read differently (ADR-10865): see
     /// [`revision`](Self::revision).
     revision: u64,
+    /// The guarded requests running now, outermost first ([`guarded`]).
+    guards: Vec<guard::Guard>,
+    /// See [`renumbered_state`](Self::renumbered_state).
+    renumbered_state: u64,
+    /// What the edits touched since the event bus last read it.
+    changes: changes::ChangeJournal,
+    /// The extension whose code runs now ([`crate::extension::origin::with_extension`]).
+    active_extension: Option<std::sync::Arc<str>>,
 }
 
 /// Hands out [`UndoStack::revision`] values, unique across every stack in the process, so a new
 /// stack never repeats an old stack's revision.
 static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Audit mark and coalescing seal saved around a preview that opens a transaction and aborts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UndoScratch {
+    audit_entry: Option<u64>,
+    sealed: bool,
+}
 
 impl Default for UndoStack {
     fn default() -> Self {
@@ -1703,7 +2067,12 @@ impl Default for UndoStack {
             fed_state: 0,
             transaction: None,
             agent_request: false,
+            active_author: None,
             revision: 0,
+            guards: Vec::new(),
+            renumbered_state: 0,
+            changes: Default::default(),
+            active_extension: None,
         }
     }
 }
@@ -1731,6 +2100,31 @@ impl UndoStack {
         self.revision
     }
 
+    /// Sets the extension whose edits follow (`None`: not an extension's) and returns the one set
+    /// before.
+    pub(crate) fn swap_active_extension(
+        &mut self,
+        extension: Option<std::sync::Arc<str>>,
+    ) -> Option<std::sync::Arc<str>> {
+        std::mem::replace(&mut self.active_extension, extension)
+    }
+
+    /// The extension whose code runs now.
+    pub(crate) fn active_extension(&self) -> Option<&std::sync::Arc<str>> {
+        self.active_extension.as_ref()
+    }
+
+    /// Whether edits were made since [`take_changes`](Self::take_changes). An open transaction's
+    /// edits count when it commits.
+    pub(crate) fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
+    /// Takes what the edits touched since the last call, one note per origin.
+    pub(crate) fn take_changes(&mut self) -> Vec<changes::ChangeNote> {
+        self.changes.take()
+    }
+
     fn fresh_state(&mut self) -> u64 {
         self.last_state += 1;
         self.last_state
@@ -1739,6 +2133,21 @@ impl UndoStack {
     /// Clear the per-request audit mark after pending panel edits have been flushed.
     pub(crate) fn clear_audit_entry(&mut self) {
         self.audit_entry = None;
+    }
+
+    /// Copies the audit mark and coalescing seal. Aborting a transaction clears the mark
+    /// and seals even when the transaction committed nothing.
+    pub(crate) fn preview_scratch(&self) -> UndoScratch {
+        UndoScratch {
+            audit_entry: self.audit_entry,
+            sealed: self.sealed,
+        }
+    }
+
+    /// Puts back a mark and seal saved by `preview_scratch`.
+    pub(crate) fn restore_preview_scratch(&mut self, scratch: UndoScratch) {
+        self.audit_entry = scratch.audit_entry;
+        self.sealed = scratch.sealed;
     }
 
     /// Entry touched by this request, including a pending transaction's reserved entry.
@@ -1752,6 +2161,24 @@ impl UndoStack {
         self.undo.last().map(|entry| entry.id)
     }
 
+    /// The command of undo entry `id`, on the undo side or the redo side.
+    pub(crate) fn command(&self, id: u64) -> Option<&dyn EditorCommand> {
+        self.undo
+            .iter()
+            .chain(self.redo.iter())
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.command.as_ref())
+    }
+
+    /// How many applied entries sit after `id`.
+    ///
+    /// `None` when `id` is not on the undo side (it was undone, or it is unknown).
+    /// Zero means `editor.undo_to` of this id undoes this entry only.
+    pub(crate) fn later_applied(&self, id: u64) -> Option<u64> {
+        let pos = self.undo.iter().position(|entry| entry.id == id)?;
+        u64::try_from(self.undo.len() - pos - 1).ok()
+    }
+
     /// The id of the current world state.
     fn current_state(&self) -> u64 {
         self.transaction.as_ref().map_or_else(
@@ -1761,7 +2188,8 @@ impl UndoStack {
     }
 
     /// Pushes an applied command; coalesces with the top entry when it merges, unless the stack
-    /// is sealed. Pushing after an undo drops the redo branch (standard semantics).
+    /// is sealed. Pushing after an undo drops the redo branch (standard semantics). A command that
+    /// [changes nothing](EditorCommand::changes_nothing) and does not merge is not recorded.
     ///
     /// While a transaction is open the command joins it, except in an agent transaction
     /// ([`transaction_begin_agent`](Self::transaction_begin_agent)) when no agent request runs:
@@ -1770,7 +2198,18 @@ impl UndoStack {
     pub fn push(&mut self, command: Box<dyn EditorCommand>) {
         if let Some(transaction) = &self.transaction {
             if !transaction.agent || self.agent_request {
-                let state = if command.changes_level_state() {
+                // A command that changes nothing joins the group (a caller may take it back with
+                // `take_top`) but leaves the state, the notes and the audit mark as they are.
+                let read = guard::bookkeeping(|| {
+                    let changes = !command.changes_nothing();
+                    if changes {
+                        self.changes
+                            .note(command.as_ref(), self.active_extension.as_ref(), true);
+                    }
+                    (changes, command.changes_level_state())
+                });
+                let (changes, level) = *read.as_ref().unwrap_or(&(true, true));
+                let state = if changes && level {
                     self.fresh_state()
                 } else {
                     self.current_state()
@@ -1778,12 +2217,16 @@ impl UndoStack {
                 if let Some(transaction) = &mut self.transaction {
                     transaction.state = state;
                     transaction.group.push(command);
-                    self.audit_entry = Some(transaction.id);
+                    if changes {
+                        self.audit_entry = Some(transaction.id);
+                    }
                 }
+                raise(read.err());
                 return;
             }
-            let level = command.changes_level_state();
+            let before = self.undo.last().map_or(self.base_state, |entry| entry.state);
             self.push_entry(command);
+            let level = self.undo.last().map_or(self.base_state, |entry| entry.state) != before;
             // The transaction's pending state stays the newest: it holds this edit and the
             // agent's commands.
             if level {
@@ -1809,38 +2252,100 @@ impl UndoStack {
         self.agent_request
     }
 
-    /// Pushes `command` as an entry of the undo list (no transaction involved).
+    /// Sets the author stamped on subsequent entries pushed onto this stack. Pass `None` to
+    /// attribute entries to the local editor user.
+    pub fn set_active_author(&mut self, author: Option<crate::history_author::HistoryAuthor>) {
+        self.active_author = author;
+    }
+
+    /// The currently active author override, if any.
+    #[must_use]
+    pub fn active_author(&self) -> Option<&crate::history_author::HistoryAuthor> {
+        self.active_author.as_ref()
+    }
+
+    /// Author recorded on a retained undo or redo entry, if still present.
+    #[must_use]
+    pub fn entry_author(&self, entry_id: u64) -> Option<&crate::history_author::HistoryAuthor> {
+        self.undo
+            .iter()
+            .chain(self.redo.iter())
+            .find(|entry| entry.id == entry_id)
+            .map(|entry| &entry.author)
+    }
+
+    /// Pushes `command` as an entry of the undo list (no transaction involved). A command that
+    /// merges with the top entry changes that entry, even back to what it started from; any other
+    /// command that changes nothing leaves the stack as it is, its redo branch and seal included.
+    ///
+    /// The command is already applied, so a panic while the history reads it must not lose it: the
+    /// entry is pushed first and the panic goes on after that, for a [`guarded`] request to revert.
     fn push_entry(&mut self, command: Box<dyn EditorCommand>) {
-        self.activity.record(command.as_ref(), "edit");
-        self.redo.clear();
-        self.touch_history();
-        let sealed = std::mem::take(&mut self.sealed);
-        if !sealed
-            && let Some(top) = self.undo.last_mut()
-            && top.command.merge(command.as_ref())
+        let mut failure = None;
+        let (author, level, nothing) = guard::bookkeeping(|| {
+            (
+                command.history_author(),
+                command.changes_level_state(),
+                command.changes_nothing(),
+            )
+        })
+        .unwrap_or_else(|panic| {
+            failure.get_or_insert(panic);
+            (None, true, false)
+        });
+        let author = author
+            .or_else(|| self.active_author.clone())
+            .unwrap_or_else(crate::history_author::HistoryAuthor::user);
+        let now = crate::history_author::now_unix_ms();
+        let mut fold = Fold::None;
+        let mut merged = None;
+        if !self.sealed
+            && let Some(id) = self.top_entry_id()
         {
-            self.audit_entry = Some(top.id);
-            // A file-only command (a material-graph drag, an input-map rewrite) reuses the
-            // current state id, the same way a non-merging push does, so coalescing it never
-            // marks a saved level dirty.
-            if command.changes_level_state() {
+            let held = self.before_guard(id);
+            if let Some(top) = self.undo.last_mut().filter(|top| top.author == author) {
+                if held {
+                    // Whether it merges is known when the request ends ([`Self::keep`]).
+                    fold = Fold::Merge;
+                } else if guard::bookkeeping(|| top.command.merge(command.as_ref())).unwrap_or_else(|panic| {
+                    failure.get_or_insert(panic);
+                    false
+                }) {
+                    top.utc_unix_ms = now;
+                    merged = Some(id);
+                }
+            }
+        }
+        if merged.is_none() && fold == Fold::None && nothing {
+            raise(failure);
+            return;
+        }
+        self.sealed = false;
+        let noted = guard::bookkeeping(|| {
+            self.activity.record(command.as_ref(), "edit");
+            self.changes
+                .note(command.as_ref(), self.active_extension.as_ref(), false);
+        });
+        if let Err(panic) = noted {
+            failure.get_or_insert(panic);
+        }
+        self.drop_redo();
+        self.touch_history();
+        // A command that leaves the level state untouched (a file-only undo entry) reuses the
+        // current state id, so pushing, merging, undoing or redoing it never changes `is_dirty`.
+        if let Some(id) = merged {
+            if level {
                 let state = self.fresh_state();
                 if let Some(top) = self.undo.last_mut() {
                     top.state = state;
                 }
             }
+            self.audit_entry = Some(id);
+            self.activity.stamp_undo(id);
+            raise(failure);
             return;
         }
-        if self.undo.len() >= UNDO_CAP {
-            let dropped = self.undo.remove(0);
-            self.base_state = dropped.state;
-            for document in dropped.documents {
-                self.document_base.insert(document, dropped.state);
-            }
-        }
-        // A command that leaves the level state untouched (a file-only undo entry) reuses the
-        // current state id, so pushing, undoing or redoing it never changes `is_dirty`.
-        let state = if command.changes_level_state() {
+        let state = if level {
             self.fresh_state()
         } else {
             self.current_state()
@@ -1851,8 +2356,29 @@ impl UndoStack {
             command,
             state,
             documents: Vec::new(),
+            author,
+            utc_unix_ms: now,
+            fold,
         });
         self.audit_entry = Some(id);
+        self.activity.stamp_undo(id);
+        self.trim();
+        raise(failure);
+    }
+
+    /// Drops the oldest entries past [`UNDO_CAP`]. A guarded request trims when it ends, so its
+    /// rollback never misses an entry it would have pushed out.
+    fn trim(&mut self) {
+        if !self.guards.is_empty() {
+            return;
+        }
+        let excess = self.undo.len().saturating_sub(UNDO_CAP);
+        for dropped in self.undo.drain(..excess) {
+            self.base_state = dropped.state;
+            for document in dropped.documents {
+                self.document_base.insert(document, dropped.state);
+            }
+        }
     }
 
     /// Ends coalescing: the next [`push`](Self::push) becomes its own entry even when it would
@@ -1877,11 +2403,17 @@ impl UndoStack {
             return Err(HistoryError::Nested);
         }
         self.seal();
+        let author = self
+            .active_author
+            .clone()
+            .unwrap_or_else(crate::history_author::HistoryAuthor::user);
         self.transaction = Some(Transaction {
             id: NEXT_UNDO_ENTRY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             group: CommandGroup::new(label),
             state: self.current_state(),
             agent: false,
+            author,
+            utc_unix_ms: crate::history_author::now_unix_ms(),
         });
         Ok(())
     }
@@ -1900,33 +2432,34 @@ impl UndoStack {
         Ok(())
     }
 
-    /// Commits the collected commands as one entry; returns whether it contained any edits.
+    /// Commits the collected commands as one entry; returns whether it contained any edits. A
+    /// group of commands that all change nothing is dropped like an empty one.
     ///
     /// # Errors
     /// [`HistoryError::Missing`] without a transaction.
     pub fn transaction_commit(&mut self) -> Result<bool, HistoryError> {
         let transaction = self.transaction.take().ok_or(HistoryError::Missing)?;
-        if transaction.group.commands.is_empty() {
+        let nothing = guard::bookkeeping(|| transaction.group.changes_nothing()).unwrap_or(false);
+        if nothing {
+            self.changes.discard_open();
             return Ok(false);
         }
+        self.changes.commit_open();
         // Keep the pending state id: a save during the transaction must remain the baseline.
-        self.redo.clear();
+        self.drop_redo();
         self.touch_history();
-        if self.undo.len() >= UNDO_CAP {
-            let dropped = self.undo.remove(0);
-            self.base_state = dropped.state;
-            for document in dropped.documents {
-                self.document_base.insert(document, dropped.state);
-            }
-        }
         let id = transaction.id;
         self.undo.push(Entry {
             id,
             command: Box::new(transaction.group),
             state: transaction.state,
             documents: Vec::new(),
+            author: transaction.author,
+            utc_unix_ms: transaction.utc_unix_ms,
+            fold: Fold::None,
         });
         self.audit_entry = Some(id);
+        self.trim();
         self.seal();
         Ok(true)
     }
@@ -1937,6 +2470,7 @@ impl UndoStack {
     /// [`HistoryError::Missing`] without a transaction.
     pub fn transaction_abort(&mut self, world: &mut World) -> Result<(), HistoryError> {
         let mut transaction = self.transaction.take().ok_or(HistoryError::Missing)?;
+        self.changes.discard_open();
         transaction.group.revert(world);
         self.audit_entry = None;
         self.seal();
@@ -1992,6 +2526,9 @@ impl UndoStack {
                     applied: index < self.undo.len(),
                     documents,
                     touched,
+                    author: entry.author.clone(),
+                    utc_unix_ms: entry.utc_unix_ms,
+                    collab: entry.command.collab_origin(),
                 }
             })
             .collect()
@@ -2065,13 +2602,25 @@ impl UndoStack {
             self.push(command);
             return;
         }
+        if self.top_entry_id().is_some_and(|id| self.before_guard(id)) {
+            // The entry below is from before the running request: joined when that ends well.
+            self.sealed = true;
+            self.push_entry(command);
+            if let Some(top) = self.undo.last_mut() {
+                top.fold = Fold::Join;
+            }
+            self.sealed = true;
+            return;
+        }
         let Some(top) = self.undo.pop() else {
             self.push(command);
             self.sealed = true;
             return;
         };
         self.activity.record(command.as_ref(), "edit");
-        self.redo.clear();
+        self.changes
+            .note(command.as_ref(), self.active_extension.as_ref(), false);
+        self.drop_redo();
         self.touch_history();
         let changes_level = command.changes_level_state();
         let mut group = CommandGroup::new(top.command.description());
@@ -2082,13 +2631,18 @@ impl UndoStack {
         } else {
             top.state
         };
-        self.audit_entry = Some(top.id);
+        let id = top.id;
+        self.audit_entry = Some(id);
         self.undo.push(Entry {
-            id: top.id,
+            id,
             command: Box::new(group),
             state,
             documents: top.documents,
+            author: top.author,
+            utc_unix_ms: top.utc_unix_ms,
+            fold: top.fold,
         });
+        self.activity.stamp_undo(id);
         self.sealed = true;
     }
 
@@ -2106,28 +2660,20 @@ impl UndoStack {
 
     /// Undoes the top entry in two phases: every command of the entry runs its preparation
     /// ([`EditorCommand::prepare_revert`]) before the first one is reverted. `Ok(false)` when
-    /// there is nothing to undo or a transaction is open. `Err` when the step could not run:
-    /// nothing changed and the entry stays on the undo side.
+    /// there is nothing to undo or a transaction is open. `Err` when the step could not run or
+    /// panicked: nothing changed and the entry stays on the undo side.
     ///
     /// # Errors
     ///
-    /// [`StepFailure`] from the entry's preparation.
+    /// [`StepFailure`] from the entry's preparation, or its caught panic.
     pub fn try_undo(&mut self, world: &mut World) -> Result<bool, StepFailure> {
         if self.transaction.is_some() {
             return Ok(false);
         }
-        let Some(mut entry) = self.undo.pop() else {
+        let Some(at) = self.undo.len().checked_sub(1) else {
             return Ok(false);
         };
-        if let Err(failure) = entry.command.prepare_revert(world) {
-            self.undo.push(entry);
-            return Err(failure);
-        }
-        self.activity.record(entry.command.as_ref(), "undo");
-        self.touch_history();
-        entry.command.revert(world);
-        self.redo.push(entry);
-        self.sealed = true;
+        self.step_entry(world, HistoryDirection::Undo, at)?;
         Ok(true)
     }
 
@@ -2135,23 +2681,15 @@ impl UndoStack {
     ///
     /// # Errors
     ///
-    /// [`StepFailure`] from the entry's preparation.
+    /// [`StepFailure`] from the entry's preparation, or its caught panic.
     pub fn try_redo(&mut self, world: &mut World) -> Result<bool, StepFailure> {
         if self.transaction.is_some() {
             return Ok(false);
         }
-        let Some(mut entry) = self.redo.pop() else {
+        let Some(at) = self.redo.len().checked_sub(1) else {
             return Ok(false);
         };
-        if let Err(failure) = entry.command.prepare_apply(world) {
-            self.redo.push(entry);
-            return Err(failure);
-        }
-        self.activity.record(entry.command.as_ref(), "redo");
-        self.touch_history();
-        entry.command.apply(world);
-        self.undo.push(entry);
-        self.sealed = true;
+        self.step_entry(world, HistoryDirection::Redo, at)?;
         Ok(true)
     }
 
@@ -2351,6 +2889,73 @@ impl UndoStack {
     pub fn mark_dirty(&mut self) {
         self.saved_state = None;
     }
+
+    /// Co-editing authorship of the top undo entry, if it came from a co-editing session.
+    #[must_use]
+    pub fn top_collab_origin(&self) -> Option<CollabOrigin> {
+        self.undo.last().and_then(|e| e.command.collab_origin())
+    }
+
+    /// Co-editing authorship of the top redo entry, if it came from a co-editing session.
+    #[must_use]
+    pub fn top_redo_collab_origin(&self) -> Option<CollabOrigin> {
+        self.redo.last().and_then(|e| e.command.collab_origin())
+    }
+
+    pub(crate) fn supersede_collab(&mut self, author: u64, affected: &[Guid]) {
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            if entry.command.collab_origin().is_some_and(|origin| {
+                origin.author != author
+                    && origin.undoable
+                    && origin.affected.iter().any(|g| affected.contains(g))
+            }) {
+                entry.command.mark_non_undoable();
+            }
+        }
+    }
+
+    /// Marks any retained undo or redo entry matching `request_id` as no longer undoable
+    /// (spec 127 § 7.5). Returns `true` if an entry was updated.
+    pub fn mark_collab_non_undoable(&mut self, request_id: &str) -> bool {
+        self.mark_collab_matching(request_id, None)
+    }
+
+    /// Marks the retained entry authored by `author` under `request_id`.
+    ///
+    /// Request ids are unique per author. A later commit that reuses the id does not clear the
+    /// other author's entry. Returns `true` if an entry was updated.
+    pub fn mark_collab_non_undoable_of(&mut self, author: u64, request_id: &str) -> bool {
+        self.mark_collab_matching(request_id, Some(author))
+    }
+
+    fn mark_collab_matching(&mut self, request_id: &str, author: Option<u64>) -> bool {
+        let mut changed = false;
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            let Some(origin) = entry.command.collab_origin() else {
+                continue;
+            };
+            if origin.request_id.as_deref() != Some(request_id) || !origin.undoable {
+                continue;
+            }
+            if author.is_some_and(|author| origin.author != author) {
+                continue;
+            }
+            entry.command.mark_non_undoable();
+            changed = true;
+        }
+        if changed {
+            self.touch_history();
+        }
+        changed
+    }
+
+    /// Clears retained undo and redo entries after a co-editing snapshot resync (spec 127 § 6.6).
+    pub fn clear_for_resync(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.sealed = true;
+        self.touch_history();
+    }
 }
 
 /// Undoes through the world's [`UndoStack`]. The stack is removed from the world for the call
@@ -2365,9 +2970,30 @@ pub fn undo_world(world: &mut World) -> bool {
 }
 
 /// Redoes through the world's [`UndoStack`]; see [`undo_world`].
+///
+/// A shared edit's redo is a new request (spec 127 § 7.5). While an edit session is open, a
+/// co-editing entry on the redo stack is not applied locally: that would diverge from replicas.
+/// Undoing the compensating commit publishes that request.
 pub fn redo_world(world: &mut World) -> bool {
     matches!(
         step_world(world, HistoryDirection::Redo),
+        HistoryOutcome::Stepped(_)
+    )
+}
+
+/// [`undo_world`] for a panel shortcut: a step that ran also posts the success toast from
+/// [`step_world_with_feedback`]. [`undo_world`] stays quiet.
+pub fn undo_world_feedback(world: &mut World) -> bool {
+    matches!(
+        step_world_with_feedback(world, HistoryDirection::Undo),
+        HistoryOutcome::Stepped(_)
+    )
+}
+
+/// [`redo_world`] for a panel shortcut; see [`undo_world_feedback`].
+pub fn redo_world_feedback(world: &mut World) -> bool {
+    matches!(
+        step_world_with_feedback(world, HistoryDirection::Redo),
         HistoryOutcome::Stepped(_)
     )
 }
@@ -2428,6 +3054,23 @@ impl HistoryDirection {
             Self::Redo => "Redo",
         }
     }
+
+    /// The step that takes this one back.
+    #[must_use]
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Undo => Self::Redo,
+            Self::Redo => Self::Undo,
+        }
+    }
+
+    /// What a command was doing when it failed, for the failure's reason.
+    fn doing(self) -> &'static str {
+        match self {
+            Self::Undo => "undoing the command",
+            Self::Redo => "applying the command",
+        }
+    }
 }
 
 /// What one [`step_world`] did.
@@ -2477,6 +3120,24 @@ pub const HISTORY_NOTICE_SOURCE: &str = "history";
 /// description; the caller decides whether a person also sees a toast
 /// ([`step_world_with_feedback`]).
 pub fn step_world(world: &mut World, direction: HistoryDirection) -> HistoryOutcome {
+    step_in(world, direction, None)
+}
+
+/// [`step_world`] in the history of the focused document editor ([`focused_history`]): what
+/// Ctrl+Z, the Edit menu and the `edit.undo` command do. With nothing to step in that document
+/// the scene is left alone.
+pub fn step_focused(world: &mut World, direction: HistoryDirection) -> HistoryOutcome {
+    let focus = focused_history(world);
+    step_in(world, direction, focus.as_ref())
+}
+
+/// [`step_world`] within the history of one document: its newest entry steps, wherever it is in
+/// the shared history.
+pub(crate) fn step_in(
+    world: &mut World,
+    direction: HistoryDirection,
+    focus: Option<&FocusedHistory>,
+) -> HistoryOutcome {
     if pointer_held(world) {
         tracing::info!(
             target: "regia_editor",
@@ -2501,26 +3162,72 @@ pub fn step_world(world: &mut World, direction: HistoryDirection) -> HistoryOutc
         );
         return HistoryOutcome::PointerHeld;
     }
+    if let Err(refused) = write_check(world) {
+        tracing::info!(target: "regia_editor", "{} refused: {refused}", direction.name());
+        return HistoryOutcome::Failed(refused.to_string());
+    }
     crate::procgen::undo::drain(world);
-    let Some(mut stack) = world.remove_resource::<UndoStack>() else {
-        return HistoryOutcome::Nothing;
-    };
-    let description = match direction {
-        HistoryDirection::Undo => stack.next_undo(),
-        HistoryDirection::Redo => stack.next_redo(),
-    };
-    let step = match direction {
-        HistoryDirection::Undo => stack.try_undo(world),
-        HistoryDirection::Redo => stack.try_redo(world),
-    };
-    world.insert_resource(stack);
+    // A shared edit steps through its co-editing session, not on this replica alone.
+    let origin = world.get_resource::<UndoStack>().and_then(|stack| {
+        let at = stack.next_step(world, direction, focus).ok().flatten()?;
+        let entry = match direction {
+            HistoryDirection::Undo => &stack.undo[at],
+            HistoryDirection::Redo => &stack.redo[at],
+        };
+        entry.command.collab_origin()
+    });
+    let live = world
+        .get_resource::<crate::collab::coedit::CoeditSession>()
+        .is_some_and(|session| session.live());
+    if let Some(origin) = origin {
+        let reason = if origin.remote {
+            Some(format!(
+                "This edit belongs to {} ({}).",
+                origin.author_name, origin.author
+            ))
+        } else if !origin.undoable {
+            Some("Another commit changed these entities.".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            world.insert_resource(UndoNotice(Some(reason.clone())));
+            return HistoryOutcome::Failed(reason);
+        }
+        if origin.request_id.is_some() && live {
+            return crate::collab::coedit::compensate(world, direction == HistoryDirection::Redo);
+        }
+    } else if direction == HistoryDirection::Redo
+        && focus.is_none()
+        && live
+        && world
+            .get_resource::<UndoStack>()
+            .is_some_and(|s| s.redo_depth() == 0 && s.top_collab_origin().is_some())
+    {
+        return crate::collab::coedit::compensate(world, true);
+    }
+    let step = guard::with_stack(world, |world, stack| -> Result<Option<String>, StepFailure> {
+        if stack.transaction.is_some() {
+            return Ok(None);
+        }
+        let Some(at) = stack.next_step(world, direction, focus)? else {
+            return Ok(None);
+        };
+        let entry = match direction {
+            HistoryDirection::Undo => &stack.undo[at],
+            HistoryDirection::Redo => &stack.redo[at],
+        };
+        let description = guard::bookkeeping(|| entry.command.description())?;
+        stack.step_entry(world, direction, at)?;
+        Ok(Some(description))
+    });
     retain_selection(world);
-    match (step, description) {
-        (Ok(true), Some(description)) => {
+    match step.unwrap_or(Ok(None)) {
+        Ok(Some(description)) => {
             tracing::info!(target: "regia_editor", "{}: {description}", direction.name());
             HistoryOutcome::Stepped(description)
         }
-        (Err(failure), _) => {
+        Err(failure) => {
             tracing::warn!(
                 target: "regia_editor",
                 "{} refused: {}",
@@ -2529,7 +3236,7 @@ pub fn step_world(world: &mut World, direction: HistoryDirection) -> HistoryOutc
             );
             HistoryOutcome::Failed(failure.reason)
         }
-        (Ok(_), _) => HistoryOutcome::Nothing,
+        Ok(None) => HistoryOutcome::Nothing,
     }
 }
 
@@ -2602,9 +3309,56 @@ fn history_text(
 /// run shows why. An empty stack stays quiet; a refused step already posted its notice.
 pub fn step_world_with_feedback(world: &mut World, direction: HistoryDirection) -> HistoryOutcome {
     let outcome = step_world(world, direction);
-    match &outcome {
+    post_outcome(world, direction, &outcome, false);
+    outcome
+}
+
+/// [`step_focused`] with the feedback of [`step_world_with_feedback`]. A document with nothing to
+/// step says so, since the scene may still have edits.
+pub fn step_focused_with_feedback(world: &mut World, direction: HistoryDirection) -> HistoryOutcome {
+    let focus = focused_history(world);
+    step_in_with_feedback(world, direction, focus.as_ref())
+}
+
+/// The undo and redo buttons of a document editor's own toolbar: step the document `panel` shows,
+/// whether or not the panel has the focus.
+pub(crate) fn step_panel(
+    world: &mut World,
+    panel: crate::shell::Panel,
+    direction: HistoryDirection,
+) -> HistoryOutcome {
+    let focus = scope::panel_history(world, panel);
+    step_in_with_feedback(world, direction, focus.as_ref())
+}
+
+/// What the undo and the redo button of `panel`'s toolbar would step ([`step_panel`]).
+pub(crate) fn next_in_panel(
+    world: &mut World,
+    panel: crate::shell::Panel,
+) -> (Option<String>, Option<String>) {
+    let focus = scope::panel_history(world, panel);
+    let Some(stack) = world.get_resource::<UndoStack>() else {
+        return (None, None);
+    };
+    let next = |direction| stack.next_in(world, direction, focus.as_ref());
+    (next(HistoryDirection::Undo), next(HistoryDirection::Redo))
+}
+
+/// A step in `focus` (`None`: the whole history) with its notice.
+pub(crate) fn step_in_with_feedback(
+    world: &mut World,
+    direction: HistoryDirection,
+    focus: Option<&FocusedHistory>,
+) -> HistoryOutcome {
+    let outcome = step_in(world, direction, focus);
+    post_outcome(world, direction, &outcome, focus.is_some());
+    outcome
+}
+
+fn post_outcome(world: &mut World, direction: HistoryDirection, outcome: &HistoryOutcome, in_document: bool) {
+    match outcome {
         HistoryOutcome::Stepped(_) => {
-            let text = history_status(direction, &outcome, true);
+            let text = history_status(direction, outcome, true);
             crate::notifications::post(
                 world,
                 crate::notifications::NotificationLevel::Info,
@@ -2613,7 +3367,7 @@ pub fn step_world_with_feedback(world: &mut World, direction: HistoryDirection) 
             );
         }
         HistoryOutcome::Failed(_) => {
-            let text = history_status(direction, &outcome, true);
+            let text = history_status(direction, outcome, true);
             crate::notifications::post(
                 world,
                 crate::notifications::NotificationLevel::Error,
@@ -2621,9 +3375,33 @@ pub fn step_world_with_feedback(world: &mut World, direction: HistoryDirection) 
                 &text,
             );
         }
+        HistoryOutcome::Nothing if in_document => {
+            let text = nothing_in_document(direction, true);
+            crate::notifications::post(
+                world,
+                crate::notifications::NotificationLevel::Info,
+                HISTORY_NOTICE_SOURCE,
+                &text,
+            );
+        }
         HistoryOutcome::Nothing | HistoryOutcome::PointerHeld => {}
     }
-    outcome
+}
+
+/// The status line when the focused document has nothing to step.
+#[must_use]
+pub fn nothing_in_document(direction: HistoryDirection, localized: bool) -> String {
+    let text = match direction {
+        HistoryDirection::Undo => ed_str!(
+            "ed-command-nothing-to-undo-here",
+            "Nothing to undo in this document"
+        ),
+        HistoryDirection::Redo => ed_str!(
+            "ed-command-nothing-to-redo-here",
+            "Nothing to redo in this document"
+        ),
+    };
+    history_text(text, &[], localized)
 }
 
 /// Jumps through the world's shared history and drops dead entities from the selection.
@@ -2632,11 +3410,10 @@ pub fn step_world_with_feedback(world: &mut World, direction: HistoryDirection) 
 /// A transaction is active or `index` is outside the retained history.
 pub fn jump_world(world: &mut World, index: usize) -> Result<(), HistoryError> {
     crate::procgen::undo::drain(world);
-    let mut stack = world.remove_resource::<UndoStack>().unwrap_or_default();
-    let result = stack.jump(world, index);
-    world.insert_resource(stack);
+    world.init_resource::<UndoStack>();
+    let result = guard::with_stack(world, |world, stack| stack.jump(world, index));
     retain_selection(world);
-    result
+    result.unwrap_or(Ok(()))
 }
 
 /// Drops despawned entities from the selection (an undone create, a redone delete).
@@ -2663,7 +3440,7 @@ pub(crate) fn navigate_world_once(world: &mut World, frame: u64, redo: bool) -> 
         HistoryDirection::Undo
     };
     matches!(
-        step_world_with_feedback(world, direction),
+        step_focused_with_feedback(world, direction),
         HistoryOutcome::Stepped(_)
     )
 }
@@ -2672,6 +3449,7 @@ pub(crate) fn navigate_world_once(world: &mut World, frame: u64, redo: bool) -> 
 mod tests {
     use super::*;
     use regia_app::App;
+    use regia_scene::spawn::{SnapshotFilter, snapshot_scene};
 
     /// The old `EntityRemap::record`: scan every entry. The reverse-indexed one must give the
     /// same map for any sequence of records.
@@ -2789,6 +3567,92 @@ mod tests {
         assert_eq!(app.world().get::<Marker>(entity).expect("marker").value, 5.0);
     }
 
+    /// Sets `Marker::value` the way an editor control does: capture, apply, push.
+    fn set_marker(app: &mut App, undo: &mut UndoStack, entity: Entity, value: f32) {
+        let mut command =
+            SetProperty::capture(app.world(), entity, "Marker", "value", Box::new(value)).expect("capture");
+        command.apply(app.world_mut());
+        undo.push(Box::new(command));
+    }
+
+    #[test]
+    fn a_command_that_changes_nothing_records_no_step() {
+        let mut app = app();
+        let entity = spawn_named(app.world_mut(), "Still");
+        app.world_mut().entity_mut(entity).insert(Marker { value: 1.0 });
+        let mut undo = UndoStack::new();
+
+        set_marker(&mut app, &mut undo, entity, 1.0);
+        assert_eq!(undo.undo_depth(), 0, "the value was 1.0 already");
+        assert!(!undo.is_dirty());
+
+        set_marker(&mut app, &mut undo, entity, 2.0);
+        undo.seal();
+        set_marker(&mut app, &mut undo, entity, 2.0);
+        assert_eq!(undo.undo_depth(), 1);
+        assert!(undo.is_sealed(), "the seal stays");
+
+        undo.mark_saved();
+        set_marker(&mut app, &mut undo, entity, 2.0);
+        assert!(!undo.is_dirty(), "the saved document stays saved");
+
+        assert!(undo.undo(app.world_mut()));
+        set_marker(&mut app, &mut undo, entity, 1.0);
+        assert_eq!(
+            (undo.undo_depth(), undo.redo_depth()),
+            (0, 1),
+            "the redo branch stays"
+        );
+        assert!(undo.redo(app.world_mut()));
+        assert_eq!(app.world().get::<Marker>(entity).expect("marker").value, 2.0);
+
+        let same = *app.world().get::<Transform>(entity).expect("transform");
+        undo.push(Box::new(SetTransform::capture(app.world(), entity, same)));
+        undo.push(Box::new(Reparent::capture(app.world(), entity, None)));
+        assert_eq!(undo.undo_depth(), 1, "the same transform and parent");
+    }
+
+    #[test]
+    fn a_drag_back_to_its_start_still_merges_into_its_step() {
+        let mut app = app();
+        let entity = spawn_named(app.world_mut(), "Dragged");
+        app.world_mut().entity_mut(entity).insert(Marker { value: 1.0 });
+        let mut undo = UndoStack::new();
+        for value in [2.0, 3.0, 3.0, 1.0] {
+            set_marker(&mut app, &mut undo, entity, value);
+        }
+        assert_eq!(undo.undo_depth(), 1);
+        assert!(undo.undo(app.world_mut()));
+        assert!(undo.redo(app.world_mut()));
+        assert_eq!(
+            app.world().get::<Marker>(entity).expect("marker").value,
+            1.0,
+            "the step holds the last value of the drag"
+        );
+    }
+
+    #[test]
+    fn a_transaction_records_a_step_only_when_a_command_changes_something() {
+        let mut app = app();
+        let entity = spawn_named(app.world_mut(), "Grouped");
+        app.world_mut().entity_mut(entity).insert(Marker { value: 1.0 });
+        let mut undo = UndoStack::new();
+
+        undo.transaction_begin("Nothing").expect("begin");
+        set_marker(&mut app, &mut undo, entity, 1.0);
+        assert!(!undo.is_dirty());
+        assert_eq!(undo.transaction_commit(), Ok(false));
+        assert_eq!(undo.undo_depth(), 0);
+
+        undo.transaction_begin("Something").expect("begin");
+        set_marker(&mut app, &mut undo, entity, 1.0);
+        set_marker(&mut app, &mut undo, entity, 4.0);
+        assert_eq!(undo.transaction_commit(), Ok(true));
+        assert_eq!(undo.undo_depth(), 1);
+        assert!(undo.undo(app.world_mut()));
+        assert_eq!(app.world().get::<Marker>(entity).expect("marker").value, 1.0);
+    }
+
     #[test]
     fn capture_reports_missing_targets() {
         let mut app = app();
@@ -2801,6 +3665,49 @@ mod tests {
             SetProperty::capture(app.world(), entity, "Nope", "", Box::new(0.0f32)).is_err(),
             "unregistered component"
         );
+    }
+
+    #[test]
+    fn delete_history_is_independent_of_another_components_save_conflict() {
+        let mut app = app();
+        let world = app.world_mut();
+        let path = std::any::type_name::<Marker>();
+        let guid = Guid::new_random();
+        let file = SceneFile::from_ron_str(&format!(
+            r#"(format_version: 1, entities: [(guid: "{guid}", components: {{
+                "{path}": (value: 3.0, extra: true),
+            }})])"#
+        ))
+        .expect("parse");
+        let opts = SpawnOptions {
+            unknown_types: regia_scene::spawn::UnknownTypePolicyOption::Preserve,
+            ..Default::default()
+        };
+        let edited = spawn_scene(world, &file, &opts).expect("open").roots[0];
+        world.get_mut::<Marker>(edited).expect("marker").value = 4.0;
+        let parent = spawn_named(world, "Parent");
+        let child = spawn_named(world, "Child");
+        world.entity_mut(child).insert(ChildOf(parent));
+        let ids = (guid_of(world, parent), guid_of(world, child));
+        assert!(snapshot_scene(world, &SnapshotFilter::default()).is_err());
+        let mut delete = DespawnEntities {
+            entities: vec![parent.to_bits()],
+            snapshot: None,
+        };
+        delete.apply(world);
+        assert!(world.get_entity(parent).is_err());
+        delete.revert(world);
+        let parent = by_guid(world, ids.0).expect("restored parent");
+        let child = by_guid(world, ids.1).expect("restored child");
+        assert_eq!(world.get::<ChildOf>(child).map(ChildOf::parent), Some(parent));
+
+        let mut unsafe_delete = DespawnEntities {
+            entities: vec![edited.to_bits()],
+            snapshot: None,
+        };
+        unsafe_delete.apply(world);
+        assert!(world.get::<Marker>(edited).is_some());
+        assert!(unsafe_delete.changes_nothing());
     }
 
     #[test]
@@ -2877,6 +3784,63 @@ mod tests {
             app.world().get_entity(parent).is_ok(),
             "parent predates the stack"
         );
+    }
+
+    #[test]
+    fn removing_a_late_registered_replacement_does_not_revive_its_raw_aliases() {
+        use regia_scene::spawn::UnknownTypePolicyOption;
+
+        let mut app = App::new();
+        app.add_plugins(regia_scene::ScenePlugin);
+        let path = std::any::type_name::<Marker>();
+        let alias = regia_core::brand::fingerprint_type_path(path);
+        assert_ne!(alias, path);
+        let guid = Guid::new_random();
+        let file = SceneFile::from_ron_str(&format!(
+            r#"(format_version: 1, entities: [(guid: "{guid}", components: {{
+                "{path}": (value: 3.0), "{alias}": (value: 5.0), "custom::Other": (id: 4),
+            }})])"#
+        ))
+        .expect("parse");
+        let opts = SpawnOptions {
+            unknown_types: UnknownTypePolicyOption::Preserve,
+            ..Default::default()
+        };
+        let entity = spawn_scene(app.world_mut(), &file, &opts).expect("open").roots[0];
+        app.register_type::<Marker>();
+        let world = app.world_mut();
+        let save = |world: &mut World| {
+            let file = snapshot_scene(world, &SnapshotFilter::default()).expect("snapshot");
+            let mut saved = SceneFile::from_ron_str(&file.to_ron_string().expect("save")).expect("read back");
+            let mut components = saved.entities.remove(0).components;
+            assert_eq!(
+                components.remove("custom::Other").expect("unrelated").get_ron(),
+                "(id: 4)"
+            );
+            components
+        };
+        let original = save(world);
+        assert_eq!(original.len(), 2);
+        let mut undo = UndoStack::new();
+        let mut add =
+            AddComponent::capture(world, entity, "Marker", Box::new(Marker { value: 7.0 })).expect("add");
+        add.apply(world);
+        undo.push(Box::new(add));
+        let edited = save(world);
+        assert_eq!(edited.len(), 1);
+        assert!(edited[path].get_ron().contains("7.0"));
+        let mut remove = RemoveComponent::capture(world, entity, path).expect("remove");
+        remove.apply(world);
+        undo.push(Box::new(remove));
+        assert!(save(world).is_empty());
+        assert!(undo.undo(world));
+        assert_eq!(save(world), edited);
+        assert!(undo.undo(world));
+        assert_eq!(save(world), original);
+        assert!(undo.redo(world));
+        assert_eq!(save(world), edited);
+        assert!(undo.redo(world));
+        assert!(save(world).is_empty());
     }
 
     #[test]

@@ -12,19 +12,23 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 
-use rapier3d::dynamics::RigidBodyBuilder;
-use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::Vec3;
-use regia_physics::PhysicsWorld;
-use regia_physics::convert::to_rapier_vec3;
 use regia_physics::destruction::{
     Authority, BoxGrid, DestructibleAsset, DestructiblePose, DestructionImpact, DestructionMaterial,
     DestructionPhysics, DestructionWorld, GridSupport, add_fixed_box, step_standalone,
 };
+use regia_physics::{BodyDescriptor, ColliderDescriptor, PhysicsWorld};
 
 struct Counting;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -76,18 +80,10 @@ fn converting_a_resting_contact_allocates_nothing_after_warm_up() {
         .define(Arc::new(asset), DestructiblePose::default(), 1)
         .expect("define");
     bridge.attach(&mut physics, &world, id).expect("attach");
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::dynamic()
-            .translation(to_rapier_vec3(Vec3::new(-0.5, 4.2, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    colliders.insert_with_parent(
-        ColliderBuilder::cuboid(0.2, 0.2, 0.2).mass(50.0).build(),
-        body,
-        bodies,
+    let body = physics.spawn_body(&BodyDescriptor::dynamic().with_translation(Vec3::new(-0.5, 4.2, 0.0)));
+    physics.spawn_collider(
+        &ColliderDescriptor::cuboid(0.2, 0.2, 0.2).with_mass(50.0),
+        Some(body),
     );
     let mut impact = DestructionImpact::default();
     impact.enable(&world, id).expect("enable");

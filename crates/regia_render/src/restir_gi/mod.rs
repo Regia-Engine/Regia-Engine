@@ -8,7 +8,8 @@
 //! path vertex. An opaque hit is also dropped when the surface at that world point has moved
 //! farther than [`HIT_MOTION_METRES`] (ADR-4001); a still surface keeps today's camera test.
 //! Spatial reservoirs apply the solid-angle Jacobian and a visibility ray before
-//! the existing `gi_denoise.wgsl` passes reconstruct the indirect diffuse screen lookup.
+//! compact SVGF and à-trous denoiser passes (aliasing Phase-2 scratch onto the dead temporal
+//! reservoir buffer) reconstruct the indirect diffuse screen lookup.
 //!
 //! The module is opt-in. [`crate::RenderProfile::restir_gi`] is false in every preset. A device
 //! without ray queries, or without hit-vertex return, keeps the probe (DDGI / Depth) path and
@@ -29,10 +30,23 @@ mod cpu;
 mod gpu;
 
 pub use cpu::{HIT_MOTION_METRES, RestirGiWork};
-/// The composed ReSTIR GI module, for the DX12 shader checks (`shader_hlsl`).
-#[cfg(test)]
-pub(crate) use gpu::SOURCE;
+/// The composed ReSTIR GI module (global-buffer hit attributes, no `vertex_return`).
+pub use gpu::SOURCE as RESTIR_GI_WGSL;
 pub use gpu::{RestirGiGpu, RestirGiInputs};
+/// Internal alias for DX12 shader checks (`shader_hlsl`).
+pub(crate) use gpu::{SOURCE, contract_rows};
+
+/// Offsets of the timestamps [`RestirGiGpu::encode_stamped`] asks for. Adjacent filter passes
+/// share a boundary.
+pub(crate) mod stamps {
+    use crate::gi_denoise::confidence::MAX_CONFIDENCE_PASSES;
+
+    pub(crate) const RETRACE: u32 = 0;
+    pub(crate) const INIT: u32 = RETRACE + 2;
+    pub(crate) const FILTER: u32 = INIT + 1;
+    pub(crate) const TEMPORAL: u32 = FILTER + MAX_CONFIDENCE_PASSES + 1;
+    pub(crate) const COUNT: u32 = TEMPORAL + 2;
+}
 
 #[cfg(test)]
 use regia_core::glam::Vec3;
@@ -62,7 +76,7 @@ pub struct RestirGiSettings {
     pub validation_interval: u32,
     /// Reject a periodic revalidation when its luminance changed by more than this fraction.
     pub validation_luminance_tolerance: f32,
-    /// Denoiser settings; the same `gi_denoise.wgsl` passes consume them.
+    /// Denoiser settings; consumed by the compact SVGF and à-trous passes in `restir_gi.wgsl`.
     pub denoise: crate::gi_denoise::GiDenoiseSettings,
 }
 
@@ -144,7 +158,8 @@ pub enum RestirGiFallback {
     Off,
     /// `EXPERIMENTAL_RAY_QUERY` is absent.
     NoRayQuery,
-    /// `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` is absent.
+    /// Retained for protocol compatibility; no longer returned since global-buffer hit-attribute
+    /// fetch removed the `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` requirement (ADR-16043, ADR-16679).
     NoVertexReturn,
     /// `restir_gi_fallback` returns this when `main_view` is false. The frame recorder does not
     /// ask: a texture view returns before the support record is built, and the published report
@@ -211,7 +226,8 @@ pub struct RestirGiSupport {
     pub requested: bool,
     /// The device has `EXPERIMENTAL_RAY_QUERY`.
     pub ray_query: bool,
-    /// The device has `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN`.
+    /// Whether the device has `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN`. Ignored by
+    /// [`restir_gi_fallback`] since global-buffer hit-attribute fetch (ADR-16043, ADR-16679).
     pub vertex_return: bool,
     /// This is the main view.
     pub main_view: bool,
@@ -227,6 +243,9 @@ pub struct RestirGiSupport {
 }
 
 /// The first fallback of a frame, or `None` when ReSTIR GI can run.
+///
+/// Global-buffer hit-attribute fetch (ADR-16043, ADR-16679) removes the
+/// `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` requirement, so `s.vertex_return` does not gate this path.
 #[must_use]
 pub const fn restir_gi_fallback(s: RestirGiSupport) -> Option<RestirGiFallback> {
     if !s.requested {
@@ -234,9 +253,6 @@ pub const fn restir_gi_fallback(s: RestirGiSupport) -> Option<RestirGiFallback> 
     }
     if !s.ray_query {
         return Some(RestirGiFallback::NoRayQuery);
-    }
-    if !s.vertex_return {
-        return Some(RestirGiFallback::NoVertexReturn);
     }
     if !s.main_view {
         return Some(RestirGiFallback::SecondaryView);
@@ -517,10 +533,17 @@ mod tests {
     #[test]
     fn selection_runs_only_with_every_requirement_and_names_each_fallback() {
         assert_eq!(restir_gi_fallback(support()), None);
+        // An adapter/device without vertex_return enables ReSTIR GI via global buffers.
+        assert_eq!(
+            restir_gi_fallback(RestirGiSupport {
+                vertex_return: false,
+                ..support()
+            }),
+            None
+        );
         let cases = [
             ("requested", RestirGiFallback::Off),
             ("ray_query", RestirGiFallback::NoRayQuery),
-            ("vertex_return", RestirGiFallback::NoVertexReturn),
             ("main_view", RestirGiFallback::SecondaryView),
             ("single_sample", RestirGiFallback::Multisampled),
             ("linear_hdr", RestirGiFallback::NotLinearHdr),
@@ -532,7 +555,6 @@ mod tests {
             match field {
                 "requested" => s.requested = false,
                 "ray_query" => s.ray_query = false,
-                "vertex_return" => s.vertex_return = false,
                 "main_view" => s.main_view = false,
                 "single_sample" => s.single_sample = false,
                 "linear_hdr" => s.linear_hdr = false,

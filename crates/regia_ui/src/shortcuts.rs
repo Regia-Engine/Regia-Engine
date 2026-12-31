@@ -330,9 +330,9 @@ pub struct ShortcutConflict {
 pub enum Resolution<'a> {
     /// No live shortcut has this chord.
     None,
-    /// Exactly one live shortcut.
+    /// One live shortcut, or several of one action (the first registered).
     One(&'a UiShortcut),
-    /// Several shortcuts in the winning tier: nothing triggers.
+    /// Shortcuts of several actions in the winning tier: nothing triggers.
     Conflict(Vec<&'a UiShortcut>),
 }
 
@@ -418,8 +418,8 @@ impl UiShortcuts {
             .collect()
     }
 
-    /// What `chord` triggers now: active context shortcuts win over global ones, and several
-    /// shortcuts in the winning tier are a [`Resolution::Conflict`].
+    /// What `chord` triggers now: active context shortcuts win over global ones, and shortcuts of
+    /// different actions in the winning tier are a [`Resolution::Conflict`].
     pub fn resolve(&self, chord: &Chord) -> Resolution<'_> {
         let mut hits = self.matching(chord, true);
         if hits.is_empty() {
@@ -428,6 +428,8 @@ impl UiShortcuts {
         match hits.len() {
             0 => Resolution::None,
             1 => Resolution::One(hits[0]),
+            // One action live in two contexts does not collide with itself, as in `conflicts`.
+            _ if hits.iter().all(|h| h.action == hits[0].action) => Resolution::One(hits[0]),
             _ => Resolution::Conflict(hits),
         }
     }
@@ -746,5 +748,20 @@ mod tests {
             ShortcutScope::Context("editor".to_owned())
         );
         assert_eq!(ShortcutScope::Global.name(), "global");
+    }
+
+    #[test]
+    fn one_action_bound_in_two_live_contexts_still_triggers() {
+        let mut map = UiShortcuts::default();
+        map.set_contexts(["inventory", "dialog"]);
+        map.register(in_context("Escape", "close", "inventory"))
+            .expect("registered");
+        map.register(in_context("Escape", "close", "dialog"))
+            .expect("registered");
+        assert!(map.conflicts().is_empty());
+        assert!(matches!(map.resolve(&chord("Escape")), Resolution::One(hit) if hit.action == "close"));
+        map.register(in_context("Escape", "cancel", "dialog"))
+            .expect("registered");
+        assert!(matches!(map.resolve(&chord("Escape")), Resolution::Conflict(hits) if hits.len() == 3));
     }
 }

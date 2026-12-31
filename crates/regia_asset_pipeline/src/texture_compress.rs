@@ -14,6 +14,7 @@ use crate::etc2_compress::{
 };
 use crate::ktx2_write::{
     AstcBlock, BcnFormat, Ktx2WriteError, write_ktx2_astc, write_ktx2_bcn, write_ktx2_etc2,
+    write_ktx2_r16_unorm,
 };
 
 /// Desktop texture compression quality.
@@ -101,6 +102,67 @@ impl AndroidTextureFormat {
             _ => None,
         }
     }
+}
+
+/// Generate a full 16-bit single-channel mip chain (mip 0 is an exact copy of `samples`, each
+/// coarser level box-filtered in 64-bit integer arithmetic with round-to-nearest down to 1×1;
+/// ADR-15974).
+#[must_use]
+pub fn generate_mips_r16(width: u32, height: u32, samples: &[u16]) -> Vec<(u32, u32, Vec<u16>)> {
+    let mut chain = vec![(width, height, samples.to_vec())];
+    while let Some(&(w, h, _)) = chain.last()
+        && (w > 1 || h > 1)
+    {
+        let prev = &chain.last().expect("non-empty chain").2;
+        let next = crate::texture_settings::halve_r16(w, h, prev);
+        chain.push(next);
+    }
+    chain
+}
+
+/// Cook a 16-bit single-channel height map into a lossless `VK_FORMAT_R16_UNORM` KTX2
+/// [`CookedTexture`] with a full 16-bit mip chain (ADR-15974).
+///
+/// Level 0 stores every `u16` sample bit-for-bit in little-endian order (`0` = deepest, `65535` =
+/// geometric surface), with zero quantization error.
+///
+/// # Errors
+///
+/// Returns [`TextureCookError::Ktx2`] on zero dimensions or KTX2 encoding failure, or
+/// [`TextureCookError::BadBuffer`] if `samples.len() != width * height`.
+#[instrument(skip_all, fields(w = width, h = height))]
+pub fn cook_texture_height16(
+    width: u32,
+    height: u32,
+    samples: &[u16],
+) -> Result<CookedTexture, TextureCookError> {
+    if width == 0 || height == 0 {
+        return Err(TextureCookError::Ktx2(Ktx2WriteError::InvalidDimensions {
+            width,
+            height,
+        }));
+    }
+    let expected = u64::from(width) * u64::from(height);
+    if samples.len() as u64 != expected {
+        return Err(TextureCookError::BadBuffer {
+            width,
+            height,
+            expected: expected * 2,
+            actual: samples.len() * 2,
+        });
+    }
+    let mips = generate_mips_r16(width, height, samples);
+    let level_bytes: Vec<Vec<u8>> = mips
+        .iter()
+        .map(|(_, _, data)| data.iter().flat_map(|v| v.to_le_bytes()).collect())
+        .collect();
+    let ktx2 = write_ktx2_r16_unorm(width, height, &level_bytes)?;
+    Ok(CookedTexture {
+        width,
+        height,
+        usage: TextureCookUsage::Mask,
+        ktx2: ktx2.into(),
+    })
 }
 
 /// [`cook_texture_rgba8`] for Android in the given block format family: `Astc` is exactly the
@@ -666,6 +728,13 @@ pub fn transcode_bcn_ktx2_to_astc(
         f => return Err(bad(format!("no decoder for {f:?}"))),
     };
     let (width, height) = (header.pixel_width.max(1), header.pixel_height.max(1));
+    let most = 32 - width.max(height).leading_zeros();
+    if header.level_count > most {
+        return Err(bad(format!(
+            "{} mip levels, but {width}x{height} has at most {most}",
+            header.level_count
+        )));
+    }
     let mut mips = Vec::new();
     for (i, level) in reader.levels().enumerate() {
         let (w, h) = ((width >> i).max(1), (height >> i).max(1));
@@ -774,6 +843,13 @@ std::thread_local! {
     /// Most band threads one level encode may use on this thread (`usize::MAX`: no cap). An
     /// outer encoder that already runs one job per thread sets it to 1 on its workers, so the
     /// inner block encoders do not spawn their own bands on top (the terrain tile cook).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BAND_THREAD_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
@@ -853,12 +929,28 @@ fn compress_bc7_chain(mips: &[(u32, u32, Vec<u8>)], with_alpha: bool) -> Vec<Vec
     } else {
         bc7::opaque_fast_settings()
     };
+    // The BC7 rate-distortion post-pass, enabled by the cook's opt-in setting (ADR-16305); the
+    // default leaves every level byte-for-byte unchanged.
+    let rdo_lambda = crate::bc7_rdo::active_bc7_rdo_lambda();
     mips.iter()
         .map(|(w, h, rgba)| {
             let (pw, ph, data) = pad_to_blocks(*w, *h, rgba, 4);
-            encode_banded(pw, ph, &data, 4, band_threads(pw, ph), |w, h, texels| {
+            let mut level = encode_banded(pw, ph, &data, 4, band_threads(pw, ph), |w, h, texels| {
                 bc7::compress_blocks(&settings, &rgba_surface(w, h, texels))
-            })
+            });
+            if rdo_lambda > 0.0 {
+                crate::bc7_rdo::rdo_bc7_level(
+                    &mut level,
+                    rgba,
+                    *w,
+                    *h,
+                    &crate::bc7_rdo::Bc7RdoOptions {
+                        lambda: rdo_lambda,
+                        window_bytes: 32,
+                    },
+                );
+            }
+            level
         })
         .collect()
 }
@@ -1304,5 +1396,36 @@ mod tests {
             table.contains("ETC2_R8G8B8_SRGB") && table.contains("(2 textures)"),
             "{table}"
         );
+    }
+
+    /// A header that declares more levels than the size has mips is refused before any decode.
+    #[test]
+    fn a_transcode_refuses_more_levels_than_the_size_has() {
+        let one = write_ktx2_bcn(4, 4, BcnFormat::Bc7Srgb, &[vec![0; 16]]).expect("ktx2");
+        let index_at = ktx2::Header::LENGTH;
+        let rest_at = index_at + ktx2::LevelIndex::LENGTH;
+        for levels in [4_u32, 33] {
+            let grown = (levels as usize - 1) * ktx2::LevelIndex::LENGTH;
+            let mut header = ktx2::Reader::new(&one[..]).expect("reader").header();
+            header.level_count = levels;
+            header.index.dfd_byte_offset += grown as u32;
+            if header.index.kvd_byte_length > 0 {
+                header.index.kvd_byte_offset += grown as u32;
+            }
+            let mut entry = one[index_at..rest_at].to_vec();
+            let offset = u64::from_le_bytes(entry[..8].try_into().expect("8 bytes")) + grown as u64;
+            entry[..8].copy_from_slice(&offset.to_le_bytes());
+            let mut many = header.as_bytes().to_vec();
+            for _ in 0..levels {
+                many.extend_from_slice(&entry);
+            }
+            many.extend_from_slice(&one[rest_at..]);
+            let err = transcode_bcn_ktx2_to_astc(&many, TextureCookQuality::High, AstcContent::Rgb)
+                .expect_err("too many levels");
+            assert!(
+                matches!(&err, TextureCookError::Transcode(m) if m.contains("mip levels")),
+                "{err}"
+            );
+        }
     }
 }

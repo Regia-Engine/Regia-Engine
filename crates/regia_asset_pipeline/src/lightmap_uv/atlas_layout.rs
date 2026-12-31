@@ -269,6 +269,7 @@ pub fn build_atlas_layout(
         resolution: settings.max_atlas.clamp(16, MAX_LIGHTMAP_SIZE),
         padding: settings.padding,
         min_chart_texels: settings.min_chart_texels,
+        backend: settings.backend,
         ..AtlasOptions::default()
     };
     let meshes = atlas::parallel_map(inputs.len(), outer, |k| {

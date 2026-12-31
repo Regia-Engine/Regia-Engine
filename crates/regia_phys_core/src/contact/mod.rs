@@ -79,6 +79,14 @@ impl Contact {
         Self::with_children(body_a, NULL, body_b, NULL)
     }
 
+    /// The value every free contact slot holds. Free slots are hashed and saved like live ones.
+    pub(crate) fn dead() -> Self {
+        Self {
+            alive: false,
+            ..Self::new(NULL, NULL)
+        }
+    }
+
     /// A new contact with explicit compound child indices (`NULL` for non-compound shapes).
     pub fn with_children(body_a: i32, child_a: i32, body_b: i32, child_b: i32) -> Self {
         Self {

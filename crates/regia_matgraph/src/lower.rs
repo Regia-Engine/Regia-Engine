@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::compile::{CompileError, MAX_LOWERED_NODES, MAX_STATIC_SWITCHES};
-use crate::format::{FunctionSource, MaterialFunction, MaterialGraph, Node, ValueType};
+use crate::format::{FunctionSource, GraphDomain, MaterialFunction, MaterialGraph, Node, ValueType};
 
 /// Deepest function nesting.
 const MAX_DEPTH: usize = 8;
@@ -44,7 +44,8 @@ pub(crate) struct ArgCheck {
 /// A graph with switches and calls resolved.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Lowered {
-    /// Plain nodes only (no `Switch`, `Call` or `Input`).
+    /// Plain nodes only (no `Switch` or `Call`; `Input` only for a particle input of a particle
+    /// graph).
     pub nodes: BTreeMap<String, Node>,
     /// Call argument type checks.
     pub arg_checks: Vec<ArgCheck>,
@@ -172,7 +173,16 @@ impl Lowering<'_> {
                         }
                         None => self.err(flat, format!("the function has no input `{input}`")),
                     },
-                    None => self.err(flat, "Input is only valid inside a material function"),
+                    // A particle graph reads the particle through top-level `Input` nodes
+                    // (ADR-16099); they stay plain nodes for the type and emit passes.
+                    None if self.graph.domain == GraphDomain::Particle
+                        && crate::particle::particle_input(input).is_some() =>
+                    {
+                        self.out.nodes.insert(flat, node.clone());
+                    }
+                    None => self
+                        .errors
+                        .push(crate::particle::surface_input_error(&flat, input)),
                 },
                 Node::Call {
                     function,

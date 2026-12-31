@@ -442,7 +442,8 @@ impl ClothParams {
         Ok(())
     }
 
-    fn apply(&self, overrides: &ClothParamOverrides) -> Self {
+    /// These parameters with a LOD's overrides applied.
+    pub(super) fn apply(&self, overrides: &ClothParamOverrides) -> Self {
         let mut out = *self;
         if let Some(v) = overrides.damping {
             out.damping = v;
@@ -1142,7 +1143,7 @@ pub struct ClothAsset {
 // Cooking
 // ---------------------------------------------------------------------------
 
-fn check_mesh(mesh: &SimMeshInput, what: &str) -> Result<(), ClothError> {
+pub(super) fn check_mesh(mesh: &SimMeshInput, what: &str) -> Result<(), ClothError> {
     let n = mesh.positions.len();
     if n == 0 {
         return Err(invalid(format!("{what}: no vertices")));
@@ -1175,7 +1176,7 @@ fn check_mesh(mesh: &SimMeshInput, what: &str) -> Result<(), ClothError> {
 }
 
 /// Edge `(min, max)` → the vertices opposite it, in triangle order.
-fn edge_wings(triangles: &[[u32; 3]]) -> BTreeMap<(u32, u32), Vec<u32>> {
+pub(super) fn edge_wings(triangles: &[[u32; 3]]) -> BTreeMap<(u32, u32), Vec<u32>> {
     let mut edges: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
     for t in triangles {
         for k in 0..3 {
@@ -1270,7 +1271,7 @@ fn build_constraints(
     Ok((out, tethers))
 }
 
-fn rest_dihedral(p: [Vec3; 4]) -> f32 {
+pub(super) fn rest_dihedral(p: [Vec3; 4]) -> f32 {
     let e = p[1] - p[0];
     let n1 = e.cross(p[2] - p[0]);
     let n2 = (p[3] - p[0]).cross(e);
@@ -1411,7 +1412,10 @@ pub fn bind_point(
     (p + n * binding.d, n)
 }
 
-fn bind_render(sim: &SimMeshInput, render: Option<&RenderMeshInput>) -> Result<RenderSection, ClothError> {
+pub(in crate::cloth) fn bind_render(
+    sim: &SimMeshInput,
+    render: Option<&RenderMeshInput>,
+) -> Result<RenderSection, ClothError> {
     let Some(render) = render else {
         // The sim mesh is drawn: each vertex binds to a corner of the first triangle using it.
         let mut first: Vec<Option<(u32, usize)>> = vec![None; sim.positions.len()];
@@ -1599,10 +1603,16 @@ impl ClothAsset {
                         tethers,
                     }
                 }
-                None => ClothLod {
-                    params,
-                    ..out_lods[0].clone()
-                },
+                None => {
+                    let mut lod = out_lods[0].clone();
+                    if source.constraint_sets.is_empty() {
+                        // The default sets take their compliance from this LOD's parameters.
+                        (lod.constraints, lod.tethers) =
+                            build_constraints(&lod0.positions, &lod0.triangles, &default_sets(&params))?;
+                    }
+                    lod.params = params;
+                    lod
+                }
             };
             out_lods.push(lod);
         }
@@ -1729,6 +1739,28 @@ impl ClothAsset {
         for t in &lod.triangles {
             solver.add_triangle(t[0] as usize, t[1] as usize, t[2] as usize)?;
         }
+        let mut sim_uvs: Vec<[f32; 2]> = lod.rest_positions.iter().map(|p| [p.x, p.y]).collect();
+        for b in &lod.render.vertices {
+            if let Some(&tri) = lod.triangles.get(b.triangle as usize) {
+                let corner = if b.u == 0.0 && b.v == 0.0 {
+                    Some(tri[0] as usize)
+                } else if (b.u - 1.0).abs() <= 1e-6 && b.v == 0.0 {
+                    Some(tri[1] as usize)
+                } else if b.u == 0.0 && (b.v - 1.0).abs() <= 1e-6 {
+                    Some(tri[2] as usize)
+                } else {
+                    None
+                };
+                if let Some(ci) = corner
+                    && ci < sim_uvs.len()
+                    && b.uv[0].is_finite()
+                    && b.uv[1].is_finite()
+                {
+                    sim_uvs[ci] = b.uv;
+                }
+            }
+        }
+        solver.set_uvs(&sim_uvs)?;
         if lod.maps.has_pose_maps() {
             solver.set_pose_maps(lod.maps.pose_maps())?;
         }
@@ -1953,6 +1985,9 @@ fn read_lod(r: &mut Reader<'_>) -> Result<ClothLod, ClothError> {
         return Err(invalid("cooked particle count out of range"));
     }
     let rest_positions = r.vec3s(particles)?;
+    if !rest_positions.iter().all(|p| p.is_finite()) {
+        return Err(invalid("cooked rest position is not finite"));
+    }
     if triangles.saturating_mul(12) > r.bytes.len() - r.at {
         return Err(truncated());
     }
@@ -1973,11 +2008,15 @@ fn read_lod(r: &mut Reader<'_>) -> Result<ClothLod, ClothError> {
             r.index(particles)?,
             r.index(particles)?,
         ];
+        let (rest, compliance) = (r.f32()?, r.f32()?);
+        if !rest.is_finite() || !compliance.is_finite() || compliance < 0.0 {
+            return Err(invalid("cooked constraint rest or compliance out of range"));
+        }
         cooked.push(CookedConstraint {
             kind,
             ids,
-            rest: r.f32()?,
-            compliance: r.f32()?,
+            rest,
+            compliance,
         });
     }
     let mut maps = ClothMaps::default();
@@ -1993,13 +2032,20 @@ fn read_lod(r: &mut Reader<'_>) -> Result<ClothLod, ClothError> {
         if triangle as usize >= triangles.max(1) {
             return Err(invalid("cooked binding names a missing triangle"));
         }
-        vertices.push(RenderBinding {
+        let binding = RenderBinding {
             triangle,
             u: r.f32()?,
             v: r.f32()?,
             d: r.f32()?,
             uv: [r.f32()?, r.f32()?],
-        });
+        };
+        if ![binding.u, binding.v, binding.d, binding.uv[0], binding.uv[1]]
+            .iter()
+            .all(|x| x.is_finite())
+        {
+            return Err(invalid("cooked render binding is not finite"));
+        }
+        vertices.push(binding);
     }
     let render_tris = r.count(12)?;
     let mut indices = Vec::with_capacity(render_tris);
@@ -2049,8 +2095,8 @@ impl ClothAsset {
     ///
     /// # Errors
     /// [`ClothError::UnsupportedVersion`] for a newer payload; [`ClothError::AssetInvalid`] for
-    /// a bad magic, truncation, an index out of range or trailing bytes; the map and parameter
-    /// range errors.
+    /// a bad magic, truncation, an index out of range, a rest position, constraint or render
+    /// binding that is not finite, or trailing bytes; the map and parameter range errors.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ClothError> {
         let mut r = Reader { bytes, at: 0 };
         r.magic(CLOTH_PAYLOAD_MAGIC, COOKED_CLOTH_FORMAT_VERSION)?;
@@ -2589,6 +2635,50 @@ impl SoftAsset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A LOD without its own mesh reuses LOD 0's geometry with its own parameters. Default
+    /// constraint sets are made from the parameters, so the LOD's overrides must reach them, as
+    /// they do for a LOD with a mesh.
+    #[test]
+    fn a_meshless_lod_builds_its_default_constraints_from_its_own_params() {
+        let s = ClothSource::from_ron_str(
+            r#"(format_version: 1, name: "flag", sim_mesh: (source: "a", node: "b"),
+                params: (stretch_compliance: 0.0),
+                lods: [(overrides: (stretch_compliance: Some(0.5)))])"#,
+        )
+        .expect("parses");
+        let mesh = grid(4, 0.1);
+        let shared = ClothAsset::cook(&s, &mesh, None, &[None]).expect("cooks");
+        let own = ClothAsset::cook(&s, &mesh, None, &[Some(mesh.clone())]).expect("cooks");
+        assert_eq!(shared.lods[1].params, own.lods[1].params);
+        assert_eq!(shared.lods[1].constraints, own.lods[1].constraints);
+    }
+
+    /// A cooked payload is checked before a solver is built from it, so a rest position,
+    /// constraint number or render binding that is not finite is refused, never simulated.
+    #[test]
+    fn a_cooked_payload_with_non_finite_numbers_is_refused() {
+        let mesh = grid(4, 0.1);
+        let good = ClothAsset::cook(&source(), &mesh, None, &[None]).expect("cooks");
+        assert!(ClothAsset::from_bytes(&good.to_bytes().expect("bytes")).is_ok());
+        let refused = |name: &str, edit: &dyn Fn(&mut ClothLod)| {
+            let mut bad = good.clone();
+            edit(&mut bad.lods[0]);
+            let read = ClothAsset::from_bytes(&bad.to_bytes().expect("bytes"));
+            assert!(
+                matches!(read, Err(ClothError::AssetInvalid { .. })),
+                "{name}: {:?}",
+                read.map(|_| ())
+            );
+        };
+        refused("rest position", &|l| l.rest_positions[1].y = f32::NAN);
+        refused("constraint rest", &|l| l.constraints[0].rest = f32::INFINITY);
+        refused("constraint compliance", &|l| {
+            l.constraints[0].compliance = f32::NAN
+        });
+        refused("negative compliance", &|l| l.constraints[0].compliance = -1.0);
+        refused("render binding", &|l| l.render.vertices[0].d = f32::NAN);
+    }
 
     /// The same hinge geometry as `crate::cloth::tests::hinge(0.3)`; the cooked rest and the
     /// solver's rest must be the same bits (ADR-4773). Keep in sync with

@@ -68,8 +68,7 @@ impl HeightPyramid {
         }
         Self { levels }
     }
-    /// Heap bytes of the level ranges. Counted only when the native query is built.
-    #[cfg(feature = "stage_b")]
+    /// Heap bytes of the level ranges.
     pub(crate) fn resident_bytes(&self) -> usize {
         self.levels
             .iter()

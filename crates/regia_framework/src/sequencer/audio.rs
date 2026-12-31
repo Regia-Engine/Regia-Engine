@@ -175,6 +175,8 @@ struct PlayerVoices {
     voices: BTreeMap<Vec<usize>, RunningVoice>,
     /// Occlusion keys of the fixed-position sections in effect, by section path.
     proxies: BTreeMap<Vec<usize>, Entity>,
+    /// Occlusion keys of the bound sections in effect, by section path: the bound entities.
+    bound_keys: BTreeMap<Vec<usize>, Entity>,
 }
 
 /// The voices sequence players run, per player entity and section path
@@ -223,11 +225,17 @@ impl SequenceVoices {
     /// the section is not in effect or does not occlude.
     #[must_use]
     pub fn occlusion_key(&self, player: Entity, path: &[usize]) -> Option<Entity> {
-        self.players.get(&player)?.proxies.get(path).copied()
+        let entry = self.players.get(&player)?;
+        entry
+            .proxies
+            .get(path)
+            .or_else(|| entry.bound_keys.get(path))
+            .copied()
     }
 
     fn stop_all(&mut self, audio: &mut Audio, player: Entity) {
         if let Some(entry) = self.players.get_mut(&player) {
+            entry.bound_keys.clear();
             for voice in std::mem::take(&mut entry.voices).into_values() {
                 audio.stop_voice(voice.voice.id, DECLICK_FADE);
                 self.stopped += 1;
@@ -861,6 +869,18 @@ fn sync_audio(
                     },
                 );
             }
+            let bound_key = |path: &[usize]| {
+                let (key, ..) = placed.get(path)?.occlusion?;
+                (!occluding_fixed.contains(path)).then_some(key)
+            };
+            entry.bound_keys.retain(|path, key| bound_key(path) == Some(*key));
+            for path in placed.keys() {
+                if let Some(key) = bound_key(path)
+                    && !entry.bound_keys.contains_key(*path)
+                {
+                    entry.bound_keys.insert(path.to_vec(), key);
+                }
+            }
             // What each wanted section plays: its key, and the stretch for a pitch-preserving one.
             let key_of = |sound: &super::SoundSample<'_>| -> (VoiceKey, bool) {
                 let (lo, hi) = PRESERVE_PITCH_RANGE;
@@ -1100,9 +1120,10 @@ fn sync_audio(
     }
 }
 
-/// Runs the audio sync while a player exists or a voice still runs.
+/// Runs the audio sync while a player exists or a gone one is still tracked: a stopped player runs no
+/// voice but keeps its occlusion proxies, which the sync despawns.
 fn audio_wanted(players: Query<(), With<SequencePlayer>>, voices: Res<SequenceVoices>) -> bool {
-    !players.is_empty() || !voices.is_empty()
+    !players.is_empty() || !voices.players.is_empty() || !voices.retired.is_empty()
 }
 
 /// Adds [`SequenceVoices`], [`SequenceStretches`] and the audio sync (`PostUpdate`, after

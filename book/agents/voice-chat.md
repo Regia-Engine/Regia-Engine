@@ -24,7 +24,7 @@ device, so they work without consent. A microphone `loopback` or `mic` without c
 
 | Method | Class | Params | Result |
 |---|---|---|---|
-| `voice_chat.status` | read | none | `{ state, error, consent, can_prompt, microphone, mode, quality, codec, bitrate_bps, device, rate, channels: [{ id, name, kind, joined, active }], speakers: [{ sender, state, entity, muted, blocked, level }], effective_processing, loopback, test_mode, errors: [{ code, count, last_frame }] }` |
+| `voice_chat.status` | read | none | `{ state, error, consent, can_prompt, microphone, mode, quality, codec, bitrate_bps, device, rate, channels: [{ id, name, kind, joined, active }], speakers: [{ sender, state, entity, muted, blocked, level, hrtf }], hrtf, effective_processing, noise_suppression: { requested, active, latency_ms }, loopback, test_mode, errors: [{ code, count, last_frame }] }` |
 | `voice_chat.set_channel` | play | `{ channel, join?, active?, radius? }` | `{ id, name, kind, radius, spatial, joined, active }` |
 | `voice_chat.mute` | play | `{ target: "self" \| "deafen" \| { sender } \| { account }, muted, block?, persist?, volume_pct?, note? }` | `{ applied, persisted }` |
 | `voice_chat.loopback` | play | `{ enabled, source?: "mic" \| "sine" \| "noise" }` | `{ enabled, source }` |
@@ -39,6 +39,10 @@ device, so they work without consent. A microphone `loopback` or `mic` without c
 
 - `state` is `off`, `idle`, `transmitting`, `hangover`, `muted` or `error` (then `error` holds the
   code). A speaker's `state` is `silent`, `buffering`, `speaking` or `draining`.
+- `noise_suppression.active` is the suppressor that runs (`off`, `light` or `strong`), which differs
+  from `requested` when the build has no `strong`; `latency_ms` is the delay it adds to the
+  microphone. `hrtf` is true when a listener has HRTF on, and a speaker's `hrtf` is true while that
+  speaker is placed through it.
 - `active: true` in `set_channel` makes the channel the transmit channel; it must be joined.
 - `mute` with `{ account }` always writes the persisted user settings (capped at 512 entries,
   oldest evicted), so `persist: false` answers `unsupported`. `{ sender }` is session-scoped;
@@ -77,7 +81,8 @@ device, so they work without consent. A microphone `loopback` or `mic` without c
 
 `voice_chat.processing` turns the optional stages on and off and reads what they did. The chain runs
 on every captured 20 ms frame in this order: `high_pass` (90 Hz, always on outside the deterministic
-test mode), `echo_cancel`, `noise_suppression_light`, `agc`, then voice activity and the encoder.
+test mode), `echo_cancel`, `noise_suppression_light` or
+`noise_suppression_strong`, `agc`, then voice activity and the encoder.
 Every optional stage is off by default; `effective` (and `status.effective_processing`) lists what
 really runs.
 
@@ -97,8 +102,11 @@ really runs.
   `aec.transfers` / `aec.resets` count the two-filter guard's copies.
 - **Noise suppression** `light` is a spectral gain with minimum-statistics noise tracking: steady
   noise drops by up to 12 dB, speech keeps its level within about 1 dB, and the stage adds 10 ms of
-  delay. `strong` needs a trained network that is not built (`strong_available: false`); it runs as
-  `light` and is reported as `noise_suppression_light`.
+  delay. `strong` is a small recurrent network that also handles noise that changes. It needs the
+  feature `voice-denoise-rnn` (`strong_available: true`), adds 10 ms of delay at 48 kHz and 13 ms at
+  16 and 24 kHz, and is reported as `noise_suppression_strong`. Without the feature `strong` runs as
+  `light` and is reported as `noise_suppression_light`. For `strong`, `noise_floor_db` stays at the
+  silence floor: the network does not estimate one.
 - **Automatic gain** levels speech toward -20 dBFS (at most +18 dB of boost, -18 dB of cut; down 2 dB
   per frame, up 0.15 dB per frame), with a noise gate that follows the noise floor so silence and
   steady room noise are not boosted, and a limiter at -1 dBFS. A room that suddenly gets much louder
@@ -124,11 +132,15 @@ most 256 remote speakers (`MAX_REMOTE_SPEAKERS`); a packet from a new sender pas
 `voice_chat.stats` `totals.overflow_drops`. At most 1,024 sender slots are bound to an account (`MAX_BOUND_SENDERS`);
 a new binding past that is ignored. On the server, a mute hint names a connected slot or is ignored (ADR-5870).
 
-While the audible set is full (`max_mixed_speakers` heard), a speaker outside it is neither buffered nor decoded: its
-packets only keep it `buffering` for the next ranking (every 10 frames) and count in `totals.overflow_drops`, and its
-per-speaker `received`, `played` and `concealed` stay flat. A speaker let back in starts from an empty buffer and a
-fresh decoder, so nothing of an old talk spurt is concealed. Without decoding, its energy is unknown: it is let in when
-a heard speaker falls silent or when its channel has a higher priority (ADR-7279).
+While the audible set is full (`max_mixed_speakers` heard), a speaker outside it is neither buffered into a jitter
+buffer nor decoded into a stream decoder: its packets keep it `buffering` for the next ranking (every 10 frames) and
+count in `totals.overflow_drops`, and its per-speaker `received`, `played` and `concealed` stay flat. A speaker let
+back in starts from an empty buffer and a fresh decoder, so nothing of an old talk spurt is concealed. Parked speakers
+sample their frame energy on a bounded cadence (`PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES`, at least 5 frames between
+attempts for each speaker). Each voice frame allows up to 16 sample attempts, including up to 8 Opus probes. Crowded
+sessions extend the interval so earlier speakers leave capacity for later ones. Probes reuse a decoder per quality
+profile. A louder parked speaker can displace a quieter heard speaker of
+equal channel priority once it exceeds the `RANK_STAY_IN_MARGIN_DB` hysteresis margin (ADR-7279, ADR-16590).
 
 ## Events a game does not drain
 
@@ -197,7 +209,8 @@ app.add_plugins((VoiceChatPlugin::default(), regia::media::voice_opus::VoiceOpus
 app.add_plugins((NetPlugin { mode }, regia::net::voice::NetVoicePlugin::default()));
 ```
 
-Features: `voice-opus` for the codec and `voice-net` for the transport. Opus packets from a peer must be
+Features: `voice-opus` for the codec, `voice-net` for the transport and `voice-denoise-rnn` for `strong`
+noise suppression. Opus packets from a peer must be
 one mono 20 ms SILK or hybrid frame, as this encoder makes them; anything else counts as a decode error
 and is concealed. Without `voice-opus` a session
 speaks PCM, which is for tests: a `high` frame is too big for one datagram. On the server, call
@@ -219,7 +232,9 @@ and touch buttons work like any action. To place a speaker, put `VoiceChatEmitte
 their character: on a spatial channel the voice comes from there (2 m minimum distance, the channel's
 radius as the maximum, 6 dB per doubling, occlusion on). A speaker with no such entity plays flat at
 -6 dB until one appears, then crossfades over 100 ms. `VoiceChatSpeaking` sits on the entity while they
-talk.
+talk. When the listener has HRTF on, a placed speaker goes through the engine's HRTF instead of the
+stereo pan (`speakers[].hrtf` in `voice_chat.status`) and arrives 128 samples later (8 ms at 16 kHz,
+2.7 ms at 48 kHz). Party, team and radio voices are never placed, so they stay flat.
 
 `VoiceChatEvent::SpeakerActivity` (from `VoiceChatSession::take_events`) is debounced to 10 Hz: one
 sender's events are at least five voice frames (100 ms) apart, a stop and restart inside that window
@@ -247,11 +262,32 @@ residual echo suppression, and the lock-free main-track final-mix `bus_tap` refe
 noise suppression and automatic gain, and the unknown-key round trip of the `voice_chat` user
 settings (keys a newer build wrote are kept on save).
 
-Not built yet: `strong` noise suppression (runs as `light`), HRTF for chat voices (spec 59 § 11
-leaves it out; chat emitters use the stereo spatial path), and the editor panel (built on the
-`v08-voice-chat-optin` line). `status.effective_processing` lists what is really in effect.
+Also built (ADR-16837): `strong` noise suppression (feature `voice-denoise-rnn`), HRTF for placed
+speakers, and the editor's Voice chat section below. `status.effective_processing` lists what is
+really in effect.
+
 Hardware checks (a real microphone on each platform, the Android prompt on a device) are listed in
 the report of ADR-1911.
+
+## Editor panel
+
+The mixer dock has a **Voice chat** section: the transmit state, the talk gate and its thresholds, the
+noise suppressor that runs, and one row per remote speaker with level, jitter, loss, placement (HRTF or
+stereo) and a mute switch. Mute is the only control. It shows the play world's session during play,
+otherwise the edit world's; a project without voice chat shows a hint and no rows.
+
+| Method | Class | Params | Result |
+|---|---|---|---|
+| `editor.voice_panel_get` | read | none | `{ source, session: { state, mode, microphone, gate: { open, on_db, off_db }, noise_suppression: { requested, active, latency_ms }, hrtf, speakers: [{ sender, state, muted, blocked, level_db, hrtf, jitter_ms, loss_pct, received, late, underruns }] } \| null, pending_mutes: [{ sender, muted }] }` |
+| `editor.voice_panel_mute` | play | `{ sender, muted }` | the same |
+
+- `source` is `none`, `edit` or `play`. `session` is null in a world without voice chat.
+- `level_db` is null while a speaker has no level. `loss_pct` counts every played frame that had no
+  packet of its own, whether a spare copy or concealment filled it.
+- During play the mute applies on the next editor frame and is listed in `pending_mutes` until then.
+  It lasts for the session, is not saved and is not an undo step.
+- Error codes: `voice_panel_bad_value` (`sender` is not a slot, or `muted` is missing),
+  `voice_panel_no_session`, `voice_panel_speaker_not_found`.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls
@@ -259,6 +295,8 @@ the report of ADR-1911.
 One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
 
 ```json
+editor.voice_panel_get
+editor.voice_panel_mute {"muted": true, "sender": 7}
 voice_chat.loopback {"enabled": false}
 voice_chat.mic {"enabled": false}
 voice_chat.mute {"muted": true, "target": "self"}

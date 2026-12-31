@@ -91,7 +91,8 @@ readers):
 | `sphere_cast(shooter, ray, radius, max_dist, &filter)` | nearest hit of a swept sphere (occlusion tests the center line) |
 | `overlap_sphere(shooter, center, radius, &filter)` | every entity touching the sphere, in `NetId` order |
 | `at_tick(tick)` → `RewoundView` | the same three at an explicit tick, no shooter (projectiles, replays) |
-| `validate_claim(shooter, &claim, muzzle)` | `Valid(hit)` or `Invalid(reason)` |
+| `validate_claim(shooter, &claim, muzzle)` | `Valid(hit)` or `Invalid(reason)`, with `HitFilter::default` (no bit test) |
+| `validate_claim_filtered(shooter, &claim, muzzle, &filter)` | the same check with the filter a rewound shot uses |
 | `rewind_tick(shooter)`, `projectile_view_lag(shooter)`, `projectile_tick(&projectile)` | the ticks used |
 
 Each query runs these steps:
@@ -102,8 +103,10 @@ Each query runs these steps:
 2. **Broad phase.** Entities whose recorded boxes on the two ticks around the rewind tick touch the query.
    `filter.exclude`, the shooter's `Player` entity, every entity owned by the shooter's peer (resolved `NetOwner`),
    and entities failing `filter.groups` (at least one shared `NetGroups` name, as recorded at that tick, so a target
-   that has since died still passes) or `filter.predicate` are removed. The predicate is not called for an entity
-   that no longer exists.
+   that has since died still passes), `filter.bits` or `filter.predicate` are removed. `filter.bits` reads the
+   recorded word at the rewound tick; a failure is skipped before the narrow phase, so the ray can hit what is
+   behind. The present-world predicate is not called for an entity that no longer exists. `filter.rewound_predicate`
+   is, and it receives that word.
 3. **Narrow phase.** Shapes are posed at the fractional tick: position `lerp`, rotation `nlerp` on the short arc.
    Across a **teleport cut** (`net_teleport` on that tick), or when the shape list changed, the nearest recorded tick
    is used, never a point between. An entity present on only one of the two ticks is used only when that tick is
@@ -145,6 +148,31 @@ fn occlusion(world: &World, ray: &Ray, max_dist: f32, ignore: &[Entity]) -> Opti
 world.resource_mut::<LagCompOcclusion>().0 = Some(occlusion);
 ```
 
+## State at the view tick
+
+`LagCompBits(u32)` on a server entity is recorded with each history entry: 4 bytes, or 0 when the component is
+absent. A rewound query reads that word from the tick it poses, not the component's value now. At a fractional
+tick the word is the nearer recorded tick, and a tie keeps the earlier tick. Across a teleport cut the word is
+the entry on the view tick's side.
+
+`HitFilter::predicate` still sees the present world. Two fields read the recorded word:
+
+- `bits: Option<BitTest { mask, equals }>` passes a candidate when `bits & mask == equals`.
+- `rewound_predicate: Option<RewoundPredicate>` (`fn(&World, Entity, NetTickFrac, u32) -> bool`) is called with
+  the rewound tick and that word.
+
+`LagHit.bits` is that word. `lagcomp.history` rows include `bits`. `lagcomp.raycast` takes optional `bits_mask`
+and `bits_equals` together (one without the other is `invalid_params`, and that error has no `data.reason`) and
+returns `hit.bits`. `lagcomp.last_queries` rows include `bits_mask`, `bits_equals` and `bits_filtered` (how many
+candidates the bit test skipped). `validate_claim` applies `HitFilter::default`. A game that filters a claim calls
+`validate_claim_filtered`; a target that fails at the claim's tick is `missed_shape`.
+
+On the ECS-free path the saved `HitHistory` body is unchanged. After `record`, call
+`set_hit_bits(tick, &[(id, word)])`. `raycast_bits` and `HitWindow::hit_bits` read the nearer word (an entity
+missing from the later frame keeps the earlier word). Those words are not in `DetState` or `StateHash`.
+`LagCompHistory::hit_bits_bytes` and `HitHistory::hit_bits_bytes` count 4 bytes per recorded entry. Two thousand
+entities for 64 ticks is 512000 bytes, 500 KiB, and that memory stays on the server.
+
 ## The rewind limit
 
 Each shooter has its own window, worked out by the server from what it measured for that shooter (spec 120 § 9.6,
@@ -171,7 +199,9 @@ allowance    = 50 ms + 2 × RTT variation
 The carried view tick must lie in `[now − window, now]` and may not run backward by more than the allowance from the
 shooter's previous view. A tick outside is clamped to the nearest allowed tick and counted for the shooter
 (`lagcomp.stats` `windows`: `clamped_old`, `clamped_future`, `clamped_backward`); every rewound query and hit claim
-then uses the clamped tick, so a claim at the unclamped tick is refused (`view_tick_out_of_range`). A shooter the
+then uses the clamped tick, so a claim at the unclamped tick is refused (`view_tick_out_of_range`). A command without
+a view tick, or a tick without a command, keeps the previous view, but queries and claims hold it at the edge of the
+window as measured at their own tick, so leaving view ticks out never makes a longer rewind (not counted). A shooter the
 server has not measured gets `max_rewind_ms` as its window (`measured: false`); the future and backward checks still
 apply. The listen host's own players and offline worlds are judged at the present as before.
 
@@ -205,7 +235,8 @@ direction, view_tick, weapon_seq }` per hit (a to-server, unreliable net message
 every process with `app.add_net_message::<HitClaim>()`; send it with `NetSender::send_to_server` targeted at the
 shooter's own pawn, since to-server messages must target an entity the sender owns, and name the hit entity in
 `target`). The server checks it with `validate_claim(shooter, &claim,
-muzzle)`, where `muzzle` is the server's own muzzle point.
+muzzle)`, where `muzzle` is the server's own muzzle point. That call uses `HitFilter::default`.
+`validate_claim_filtered` takes the same filter as a rewound shot, including a bit test.
 
 Claims are rejected until the server world holds a `HitClaimPolicy`, so a game that registers the type and nothing else
 trusts no client. `HitClaimPolicy::Validate(muzzle_fn)` has the engine judge every claim before delivery: handlers of
@@ -217,7 +248,7 @@ handler must call `validate_claim` itself. Refused claims count as `rejected` in
 | `view_tick_out_of_range` | the claim's view tick is outside the rewind window, newer than the server tick, or more than `claim_view_tick_slack` (2) ticks from the shooter's `NetViewTick` |
 | `origin_too_far` | the ray starts more than `claim_origin_tolerance_m` (0.5 m) from `muzzle` |
 | `target_unknown` | the target has no history at the claimed tick (or is the shooter's own) |
-| `missed_shape` | the ray misses every shape with the claimed tag, grown by `claim_tolerance_m` (0.1 m), at the claimed tick |
+| `missed_shape` | the ray misses every shape with the claimed tag, grown by `claim_tolerance_m` (0.1 m), at the claimed tick, or the target fails the claim's bit test or predicate at that tick |
 | `occluded` | the occlusion hook finds static geometry before the shape |
 
 Apply damage for `Valid` only. Verdicts are counted per shooter (`LagCompHistory::shooter_counters`, `lagcomp.stats`
@@ -249,9 +280,9 @@ step rate is the app's `FixedTime::hz` (60 when absent).
 | Method | Mode | Params | Returns |
 |---|---|---|---|
 | `lagcomp.stats` | read (server) | — | `{ entities, ticks_kept, range, max_rewind_ticks, queries_per_s, mean_rewind_ms, clamped_per_s, claims_valid, claims_invalid_by_reason, enabled, occlusion, joint_source, windows, shooters }` |
-| `lagcomp.history` | read (server) | `{ entity }` | `{ entity, ticks: [{ tick, cut, shapes: [{ tag, kind, position, rotation, size }] }] }` |
-| `lagcomp.raycast` | read (server, dev builds) | `{ peer, local?, origin, direction, max_dist?, tick? }` | `{ hit: LagHit \| null, rewound_tick }` |
-| `lagcomp.last_queries` | read (server) | `{ limit? }` | `{ queries: [{ kind, shooter, server_tick, rewound_tick, clamped, origin, direction, radius, hit, shapes, verdict }] }` |
+| `lagcomp.history` | read (server) | `{ entity }` | `{ entity, ticks: [{ tick, cut, bits, shapes: [{ tag, kind, position, rotation, size }] }] }` |
+| `lagcomp.raycast` | read (server, dev builds) | `{ peer, local?, origin, direction, max_dist?, tick?, bits_mask?, bits_equals? }` | `{ hit: LagHit \| null, rewound_tick }` (`hit.bits` is the recorded word) |
+| `lagcomp.last_queries` | read (server) | `{ limit? }` | `{ queries: [{ kind, shooter, server_tick, rewound_tick, clamped, origin, direction, radius, hit, shapes, verdict, bits_mask, bits_equals, bits_filtered }] }` |
 | `lagcomp.echoes` | read (client) | `{ limit? }` | `{ echoes: [{ server_tick, rewound_tick, origin, direction, shapes: [{ tag, kind, position, rotation, size }] }] }` |
 | `lagcomp.rewound_shapes` | read (server, dev builds) | `{ entity, tick }` | `{ entity, net_id, tick, source, alive, shapes: [{ tag, kind, position, rotation, size }], anim: { entities, poses, failed, reach_exceeded, fallbacks, history_bytes } }` |
 

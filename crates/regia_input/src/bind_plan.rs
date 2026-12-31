@@ -150,7 +150,10 @@ pub fn plan_bind(
             && config.kind(action) == config.kind(other)
             && matches!(
                 previous.input,
-                InputSource::Key(_) | InputSource::MouseButton(_) | InputSource::GamepadButton(_)
+                InputSource::Key(_)
+                    | InputSource::MouseButton(_)
+                    | InputSource::MouseWheel { .. }
+                    | InputSource::GamepadButton(_)
             )
             && peer.input == main.input
             && crate::rebind::chord_modifier(&ctx.bindings, previous).is_none()

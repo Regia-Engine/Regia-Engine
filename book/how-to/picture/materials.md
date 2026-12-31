@@ -61,6 +61,8 @@ Later format versions add blocks. A file at an older version loads with the newe
 | 5 | `weather` | Porosity, wetness, snow, and puddles. Absent means the default response: porosity from roughness and metallic, full wetness and snow, no puddles. |
 | 6 | `subsurface` | Screen-space scatter for wax, marble, or a material skin profile. Every preset leaves `RenderProfile::subsurface_scattering` off, so the material draws without the blur until a game turns that flag on. The skin shading model is a different path and runs on every tier. |
 | 7 | `transmission_roughness` | Frosted transmission. `base.roughness` still shapes the reflection. A glTF roughness does not set this field. |
+| 8 | `specular`, `sheen` | Strength and tint of the dielectric reflection, and a cloth sheen lobe. |
+| 9 | `real_size_mm`, `card_maps`, `mesh_blend_px`, `weathering`, `bent_normal_map` | Physical UV tile size in millimeters `[width_mm, height_mm]` and optional baked card-map slots (`strand_map` T2, `flow_map` T3; T0 reuses `base.base_color_map`, T1 reuses `base.normal_map`). `mesh_blend_px` is the width in pixels, 0 to 16, of the screen-space mesh blend. `weathering` is edge wear, grime and dust that a mask places and a game can change per entity; `bent_normal_map` is specular occlusion shaped by a bent normal. |
 
 Frozen samples live in `docs/formats/` (`material.example.ron`, `material-v2.example.ron`, and the
 later version files). Copy the shape from there. Do not invent a field the schema does not list.

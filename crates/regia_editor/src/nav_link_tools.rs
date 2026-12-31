@@ -28,7 +28,8 @@ use regia_nav::{NavLinkAnchor, NavLinkError, NavLinkKind, NavLinkSet, OffMeshLin
 use regia_scene::prelude::{EntityGuid, Transform};
 use serde_json::{Value, json};
 
-use crate::command::{AddComponent, EditorCommand, SpawnEntities};
+use crate::command::{AddComponent, EditorCommand, SpawnEntities, StepFailure};
+use crate::file_swap::FileSwap;
 use crate::selection::{SelectMode, Selection};
 use crate::viewport_agent::Handler;
 
@@ -116,7 +117,7 @@ impl NavToolError {
 /// # Errors
 /// The file does not read or parse ([`NavToolError::Io`], [`NavToolError::Link`]).
 pub fn read_links(path: &Path) -> Result<Vec<OffMeshLink>, NavToolError> {
-    match std::fs::read_to_string(path) {
+    match regia_agent::confined_fs::read_to_string(path) {
         Ok(text) => NavLinkSet::from_ron_str(&text).map_err(NavToolError::Link),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(NavToolError::Io(format!("cannot read {}: {e}", path.display()))),
@@ -125,40 +126,44 @@ pub fn read_links(path: &Path) -> Result<Vec<OffMeshLink>, NavToolError> {
 
 /// The text a file held before an edit (`None` = there was no file).
 fn read_text(path: &Path) -> Result<Option<String>, NavToolError> {
-    match std::fs::read_to_string(path) {
+    match regia_agent::confined_fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(NavToolError::Io(format!("cannot read {}: {e}", path.display()))),
     }
 }
 
-/// One `.navlinks.ron` rewrite: apply writes `after`, revert restores `before` (or removes a file
-/// the edit created).
-struct NavLinksFileEdit {
-    path: PathBuf,
-    before: Option<String>,
-    after: String,
-}
+/// One `.navlinks.ron` rewrite: a redo writes the new text, an undo restores the earlier one (or
+/// removes a file the edit created); both refuse a file that changed on disk since.
+struct NavLinksFileEdit(FileSwap);
 
 impl NavLinksFileEdit {
-    fn write(&self, text: Option<&str>) {
-        let result = match text {
-            Some(text) => crate::atomic_write::write_atomic(&self.path, text.as_bytes()),
-            None => std::fs::remove_file(&self.path).map_err(|e| e.to_string()),
-        };
-        if let Err(e) = result {
-            tracing::warn!(target: "regia_editor", "nav links file {}: {e}", self.path.display());
+    fn step(&mut self, undo: bool) {
+        if let Err(e) = self.0.step(undo) {
+            tracing::warn!(target: "regia_editor", "nav links file: {e}");
         }
     }
 }
 
 impl EditorCommand for NavLinksFileEdit {
+    fn prepare_apply(&mut self, _world: &mut World) -> Result<(), StepFailure> {
+        self.0.prepare(false)
+    }
+
+    fn prepare_revert(&mut self, _world: &mut World) -> Result<(), StepFailure> {
+        self.0.prepare(true)
+    }
+
+    fn unprepare(&mut self) {
+        self.0.cancel();
+    }
+
     fn apply(&mut self, _world: &mut World) {
-        self.write(Some(&self.after));
+        self.step(false);
     }
 
     fn revert(&mut self, _world: &mut World) {
-        self.write(self.before.as_deref());
+        self.step(true);
     }
 
     fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
@@ -198,11 +203,11 @@ pub fn place_link(world: &mut World, path: &Path, link: OffMeshLink) -> Result<u
     crate::atomic_write::write_atomic(path, after.as_bytes()).map_err(NavToolError::Io)?;
     crate::undo_agent::push_discrete(
         world,
-        Box::new(NavLinksFileEdit {
-            path: path.to_path_buf(),
-            before,
-            after,
-        }),
+        Box::new(NavLinksFileEdit(FileSwap::new(
+            path,
+            before.map(String::into_bytes),
+            Some(after.into_bytes()),
+        ))),
     );
     Ok(links.len() - 1)
 }
@@ -246,7 +251,7 @@ pub fn place_anchor(
     )
     .and_then(|command| command.with_component(world, &anchor))
     .map_err(|e| NavToolError::Io(e.to_string()))?;
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
     let entity = world
         .query::<(Entity, &EntityGuid)>()
@@ -336,12 +341,14 @@ pub fn paint_triangle(
     paint.paint(triangle, area);
     let mut command = AddComponent::capture(world, entity, NavTrianglePaint::type_path(), Box::new(paint))
         .map_err(|e| NavToolError::Io(e.to_string()))?;
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
     Ok(())
 }
 
-/// Resolves a links path: absolute as given, relative under the open project (no `..`).
+/// Resolves a links path by the rule of every document an editor tool opens or saves
+/// ([`crate::agent_ext::document_request_path`]): relative under the open project (no `..`), absolute
+/// only under it or the temp directory, never through a symlink that leads out.
 fn links_path(world: &World, params: &Value) -> Result<PathBuf, RpcError> {
     let raw = params
         .get("path")
@@ -349,7 +356,7 @@ fn links_path(world: &World, params: &Value) -> Result<PathBuf, RpcError> {
         .ok_or_else(|| RpcError::invalid_params("`path` (a .navlinks.ron path) is required"))?;
     let path = Path::new(raw);
     if path.is_absolute() {
-        return Ok(path.to_path_buf());
+        return crate::agent_ext::document_request_path(world, "path", raw);
     }
     if path
         .components()
@@ -359,11 +366,13 @@ fn links_path(world: &World, params: &Value) -> Result<PathBuf, RpcError> {
             NavToolError::Path(format!("`{raw}` must be relative to the project without `..`")).rpc(),
         );
     }
-    let root = world
+    if world
         .get_resource::<crate::agent_ext::EditorProject>()
-        .and_then(|p| p.root.clone())
-        .ok_or_else(|| NavToolError::Path(format!("`{raw}` is relative and no project is open")).rpc())?;
-    Ok(root.join(path))
+        .is_none_or(|p| p.root.is_none())
+    {
+        return Err(NavToolError::Path(format!("`{raw}` is relative and no project is open")).rpc());
+    }
+    crate::agent_ext::document_request_path(world, "path", raw)
 }
 
 fn vec3(params: &Value, key: &str) -> Result<Vec3, RpcError> {
@@ -740,4 +749,95 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             nav_links_method as Handler,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{redo_world, undo_world};
+
+    fn project(label: &str) -> (PathBuf, World) {
+        let root = regia_test_utils::unique_temp_dir(label);
+        let mut world = World::new();
+        world.insert_resource(crate::command::UndoStack::new());
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        (root, world)
+    }
+
+    fn place(world: &mut World, path: &str) -> Result<Value, RpcError> {
+        nav_place_link_method(
+            world,
+            &json!({ "path": path, "from": [0.0, 0.0, 0.0], "to": [1.0, 0.0, 0.0] }),
+        )
+    }
+
+    /// A links path outside the project (and the temp directory) is neither read nor written:
+    /// absolute, through `..` or through a symlink.
+    #[test]
+    fn a_links_path_outside_the_project_is_refused() {
+        let (root, mut world) = project("nav-links-outside");
+        let outside = std::env::current_exe()
+            .expect("test binary")
+            .with_file_name(format!("nav-links-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).expect("dir");
+        let file = outside.join("level.navlinks.ron");
+        let absolute = file.display().to_string();
+        let mut paths = vec![absolute, "../level.navlinks.ron".to_owned()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("out")).expect("link");
+            paths.push("out/level.navlinks.ron".to_owned());
+        }
+        for path in &paths {
+            let written = place(&mut world, path);
+            let made = file.exists();
+            let _ = std::fs::remove_file(&file);
+            assert!(written.is_err() && !made, "{path} was written");
+            nav_links_method(&mut world, &json!({ "path": path })).expect_err("nor read");
+        }
+        let _ = std::fs::remove_dir_all(&outside);
+
+        for path in [
+            "level.navlinks.ron".to_owned(),
+            root.join("level.navlinks.ron").display().to_string(),
+        ] {
+            place(&mut world, &path).expect("a path in the project");
+        }
+        assert_eq!(
+            read_links(&root.join("level.navlinks.ron")).expect("reads").len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Undo and redo of a placed link refuse when the links file changed on disk since the step.
+    #[test]
+    fn undo_and_redo_never_overwrite_links_changed_on_disk() {
+        let (root, mut world) = project("nav-links-undo-changed");
+        let file = root.join("level.navlinks.ron");
+        let read = || std::fs::read(&file).expect("file");
+        place(&mut world, "level.navlinks.ron").expect("first");
+        let one = read();
+        place(&mut world, "level.navlinks.ron").expect("second");
+        let two = read();
+
+        std::fs::write(&file, "// from elsewhere").expect("outside change");
+        assert!(!undo_world(&mut world), "the file changed on disk");
+        assert_eq!(read(), b"// from elsewhere");
+        std::fs::write(&file, &two).expect("back as it was");
+        assert!(undo_world(&mut world));
+        assert_eq!(read(), one);
+        std::fs::write(&file, "// from elsewhere").expect("outside change");
+        assert!(!redo_world(&mut world), "the file changed on disk");
+        assert!(!undo_world(&mut world), "its undo would delete the file");
+        assert_eq!(read(), b"// from elsewhere");
+        std::fs::write(&file, &one).expect("back as it was");
+        assert!(redo_world(&mut world));
+        assert_eq!(read(), two);
+        assert!(undo_world(&mut world) && undo_world(&mut world));
+        assert!(!file.exists(), "the first link created the file");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -223,6 +223,9 @@ pub struct LayerStats {
     pub freed_total: u64,
     /// Backdrop-blur quads inside layers (drawn without the blur).
     pub backdrops_in_layers: u32,
+    /// Layers drawn at a reduced scale because they exceed the largest texture side
+    /// ([`crate::UiRenderer::set_max_effect_side`], ADR-16019).
+    pub reduced: u32,
 }
 
 /// The mask a layer applies, in screen px.
@@ -839,9 +842,11 @@ pub(crate) struct LayerSlot {
     pub(crate) sample_bg: wgpu::BindGroup,
     /// Kept alive for the bind group.
     _screen_buf: wgpu::Buffer,
-    /// Group 0 binding for drawing into this layer (viewport = the texture size).
+    /// Group 0 binding for drawing into this layer (viewport = the texture size times `scale`).
     pub(crate) screen_bg: wgpu::BindGroup,
     size: [u32; 2],
+    /// Layer px per texel ([`layer_scale`]).
+    scale: f32,
     busy: bool,
     last_used: u64,
 }
@@ -874,28 +879,52 @@ pub fn pooled_size(need: [u32; 2], max: u32) -> [u32; 2] {
     })
 }
 
+/// Layer px per texel for a layer of `size` px whose texture may be at most `max` texels a side: 1
+/// when it fits, else the smallest eighth that makes it fit. Everything drawn into the layer keeps
+/// its size on screen; a soft shadow's radius shrinks in texels with the rest (ADR-16019).
+#[must_use]
+pub fn layer_scale(size: [f32; 2], max: u32) -> f32 {
+    let side = size[0].max(size[1]).max(1.0).ceil();
+    ((side / max.max(1) as f32) * 8.0).ceil().max(8.0) / 8.0
+}
+
+/// Writes each composite's layer scale into its instance (`kind_layer[1]`, which the composite
+/// divides its texture coordinates by).
+pub(crate) fn write_layer_scales(instances: &mut [crate::draw::QuadInstance], max: u32) {
+    let mut open = Vec::new();
+    for inst in instances {
+        if inst.kind_layer[0] == 11.0 {
+            open.push(layer_scale(inst.size, max));
+        } else if inst.kind_layer[0] == 12.0 {
+            inst.kind_layer[1] = open.pop().unwrap_or(1.0);
+        }
+    }
+}
+
 impl LayerPool {
-    /// Takes a free slot at least `need` px (smallest first), creating one when none fits.
+    /// Takes a free slot that covers `need` px at `scale` px per texel (smallest first), creating
+    /// one when none fits. `max` is the largest texture side.
     pub(crate) fn acquire(
         &mut self,
         device: &regia_render::RenderDevice,
         need: [u32; 2],
+        scale: f32,
+        max: u32,
         inputs: &SlotInputs,
     ) -> usize {
-        let max = device.device.limits().max_texture_dimension_2d;
-        let need = need.map(|n| n.clamp(1, max.max(1)));
+        let need = need.map(|n| ((n as f32 / scale).ceil() as u32).clamp(1, max.max(1)));
         let best = self
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.busy && s.size[0] >= need[0] && s.size[1] >= need[1])
+            .filter(|(_, s)| !s.busy && s.scale == scale && s.size[0] >= need[0] && s.size[1] >= need[1])
             .min_by_key(|(_, s)| u64::from(s.size[0]) * u64::from(s.size[1]))
             .map(|(i, _)| i);
         let index = match best {
             Some(i) => i,
             None => {
                 self.slots
-                    .push(Self::create(device, pooled_size(need, max), inputs));
+                    .push(Self::create(device, pooled_size(need, max), scale, inputs));
                 self.created += 1;
                 self.slots.len() - 1
             }
@@ -947,7 +976,12 @@ impl LayerPool {
         stats.freed_total = self.freed;
     }
 
-    fn create(device: &regia_render::RenderDevice, size: [u32; 2], inputs: &SlotInputs) -> LayerSlot {
+    fn create(
+        device: &regia_render::RenderDevice,
+        size: [u32; 2],
+        scale: f32,
+        inputs: &SlotInputs,
+    ) -> LayerSlot {
         let _span = tracing::debug_span!("ui_layer_create", w = size[0], h = size[1]).entered();
         // Counted: the hitch accounting sees UI creates too.
         let dev = &regia_render::TrackedDevice::observe(&device.device);
@@ -984,7 +1018,13 @@ impl LayerPool {
         // plain linear light (blend gamma 1): the window's blend remap applies once, at the
         // composite.
         let mut uniforms = [0.0f32; 12];
-        uniforms[..5].copy_from_slice(&[size[0] as f32, size[1] as f32, 0.0, inputs.paper_white, 1.0]);
+        uniforms[..5].copy_from_slice(&[
+            size[0] as f32 * scale,
+            size[1] as f32 * scale,
+            0.0,
+            inputs.paper_white,
+            1.0,
+        ]);
         let screen_buf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ui group layer screen uniforms"),
             size: 48,
@@ -1009,6 +1049,7 @@ impl LayerPool {
             _screen_buf: screen_buf,
             screen_bg,
             size,
+            scale,
             busy: false,
             last_used: 0,
         }
@@ -1550,5 +1591,16 @@ mod tests {
             "no CPU copy counts as opaque"
         );
         assert_eq!(pooled_size([1, 65], 100), [64, 100]);
+    }
+
+    #[test]
+    fn a_layer_shrinks_by_eighths_until_it_fits() {
+        assert_eq!(layer_scale([100.0, 64.0], 100), 1.0);
+        assert_eq!(layer_scale([101.0, 64.0], 100), 1.125);
+        assert_eq!(layer_scale([64.0, 800.0], 100), 8.0);
+        for side in [1.0, 99.5, 100.5, 333.0, 70_000.0] {
+            let scale = layer_scale([side, 1.0], 100);
+            assert!(scale >= 1.0 && side / scale <= 100.0, "{side} at {scale}");
+        }
     }
 }

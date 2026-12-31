@@ -2,13 +2,13 @@
 //! Running external tools (cargo, gradle, adb) with readable errors.
 
 use std::io::ErrorKind;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use anyhow::{Result, anyhow, bail};
 
 /// Renders a command line for logs and error messages.
 pub fn command_line(cmd: &Command) -> String {
-    let mut line = cmd.get_program().to_string_lossy().into_owned();
+    let mut line = regia_core::program::shown(cmd.get_program());
     for arg in cmd.get_args() {
         let arg = arg.to_string_lossy();
         line.push(' ');
@@ -26,7 +26,7 @@ pub fn command_line(cmd: &Command) -> String {
 /// Like [`command_line`], with every argument equal to one of `secrets` shown as `[redacted]`
 /// (empty secrets are ignored).
 pub fn command_line_redacted(cmd: &Command, secrets: &[&str]) -> String {
-    let mut line = cmd.get_program().to_string_lossy().into_owned();
+    let mut line = regia_core::program::shown(cmd.get_program());
     for arg in cmd.get_args() {
         let arg = arg.to_string_lossy();
         line.push(' ');
@@ -46,10 +46,30 @@ pub fn command_line_redacted(cmd: &Command, secrets: &[&str]) -> String {
 /// `line` is the command line to show (already redacted where needed).
 fn spawn_error(cmd: &Command, line: &str, err: std::io::Error, fix: &str) -> anyhow::Error {
     if err.kind() == ErrorKind::NotFound {
-        anyhow!("`{}` was not found. {fix}", cmd.get_program().to_string_lossy())
+        anyhow!(
+            "`{}` was not found. {fix}",
+            regia_core::program::shown(cmd.get_program())
+        )
     } else {
         anyhow!(err).context(format!("cannot start `{line}`"))
     }
+}
+
+/// `cmd.status()`. The child prints to this process's streams, except under a captured console
+/// ([`regia_cli::console`]): what it printed is copied there after it ended, its stdout to stderr in the
+/// one-object `--json` mode.
+///
+/// # Errors
+///
+/// The program could not start.
+pub fn status(cmd: &mut Command) -> std::io::Result<ExitStatus> {
+    if !regia_cli::console::captured() {
+        return cmd.status();
+    }
+    let output = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
+    crate::json_out::text(String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    Ok(output.status)
 }
 
 /// Runs `cmd` with inherited stdio and fails unless it exits successfully.
@@ -67,7 +87,7 @@ pub fn run_redacted(cmd: &mut Command, fix: &str, secrets: &[&str]) -> Result<()
     if crate::json_out::on() {
         cmd.stdout(crate::json_out::child_stdout());
     }
-    let status = cmd.status().map_err(|e| spawn_error(cmd, &line, e, fix))?;
+    let status = status(cmd).map_err(|e| spawn_error(cmd, &line, e, fix))?;
     if !status.success() {
         bail!("`{line}` failed ({status})");
     }

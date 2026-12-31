@@ -16,6 +16,7 @@
 //! A **Bike** and a **Hover hull** section open a `.bike.ron` and a `.hoverhull.ron` the same way
 //! (ADR-8630); the bike section has **Apply**, and **Ride** steps the open one on the proving ground
 //! for a second of fixed steps, so an edit reaches the riding bike or hover craft at its next step.
+//! The hover ride picks a proving track (flat, ramp, slope or bump strip). A bike stays on the plane.
 //! The hover section (ADR-8685,
 //! `vehicle_tuning_hover_panel.rs`) has its own forms over the hull's params, limits and flight
 //! mode with units and ranges, the A/B run table against the target bands, the run plots and
@@ -103,6 +104,8 @@ pub struct VehicleTuningUi {
     pub bike_ride: [f32; 2],
     /// The hover ride's held throttle, strafe and steer axes.
     pub hover_ride: [f32; 3],
+    /// Proving-ground feature the next hover Ride or Respawn passes. A bike has no floor.
+    pub hover_track: ProvingTrack,
 }
 
 impl Default for VehicleTuningUi {
@@ -118,6 +121,7 @@ impl Default for VehicleTuningUi {
             hover_path: "assets/scout.hoverhull.ron".to_string(),
             bike_ride: [0.1, 8.0],
             hover_ride: [1.0, 0.0, 0.0],
+            hover_track: ProvingTrack::Flat,
         }
     }
 }
@@ -159,7 +163,7 @@ fn draw(
     });
     // editor.vehicle_tuning_open / _save / _undo / _redo.
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(&mut local.path);
+        ui.add(crate::controls::floor_text_line(ui, &mut local.path));
         if ui.button(tr!("ed-vehicle-tuning-panel-open", "Open")).clicked() {
             let result = panel.open(project, &local.path, false);
             record(panel, result);
@@ -203,13 +207,17 @@ fn draw(
     });
     if let Some(e) = &panel.error {
         let field = e.field.as_deref().map(|f| format!(" `{f}`")).unwrap_or_default();
+        let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED),
-            tr!(
-                "ed-vehicle-tuning-panel-refused",
-                "Refused{ $field }: { $message }",
-                field = field,
-                message = e.message
+            kib_status_color_1,
+            crate::controls::status_line(
+                crate::theme::Tone::Error,
+                tr!(
+                    "ed-vehicle-tuning-panel-refused",
+                    "Refused{ $field }: { $message }",
+                    field = field,
+                    message = e.message
+                ),
             ),
         )
         .on_hover_text(tr!(
@@ -236,9 +244,13 @@ fn draw(
             ui.weak(tr!("ed-vehicle-tuning-panel-valid", "valid"));
         }
         Err(e) => {
+            let kib_status_color_2 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED),
-                crate::data_panels::sentence(&e.to_string()),
+                kib_status_color_2,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    crate::data_panels::sentence(&e.to_string()),
+                ),
             )
             .on_hover_text(tr!(
                 "ed-vehicle-tuning-panel-agent-error-code",
@@ -248,13 +260,17 @@ fn draw(
         }
     }
     for warning in regia::physics::vehicle_tire::tire_warnings(&asset.config) {
+        let kib_status_color_3 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            Color32::from_rgb(230, 190, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_3,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                Color32::from_rgb(230, 190, 80),
+                crate::data_panels::sentence(&warning.message),
             ),
-            crate::data_panels::sentence(&warning.message),
         )
         .on_hover_text(tr!(
             "ed-vehicle-tuning-panel-agent-error-code",
@@ -361,9 +377,13 @@ fn number(ui: &mut Ui, ctx: &mut FieldCtx<'_>, path: &str, label: &str, value: f
             ui.label(label);
             let r = ui.add(egui::DragValue::new(&mut v).speed(speed));
             if ctx.refused == Some(path) {
+                let kib_status_color_4 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED),
-                    tr!("ed-vehicle-tuning-panel-refused-2", "refused"),
+                    kib_status_color_4,
+                    crate::controls::status_line(
+                        crate::theme::Tone::Error,
+                        tr!("ed-vehicle-tuning-panel-refused-2", "refused"),
+                    ),
                 );
             }
             r
@@ -492,7 +512,11 @@ fn sections(
             let mut text = name.to_string();
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-vehicle-tuning-panel-name", "name"));
-                if ui.text_edit_singleline(&mut text).lost_focus() && text != name {
+                if ui
+                    .add(crate::controls::floor_text_line(ui, &mut text))
+                    .lost_focus()
+                    && text != name
+                {
                     ctx.edits.push(("name".to_string(), json!(text), false));
                 }
             });
@@ -893,9 +917,14 @@ fn play_section(ui: &mut Ui, panel: &mut VehicleTuning, playing: bool) {
                         ));
                     }
                     Some(Err(e)) => {
+                        let kib_status_color_5 =
+                            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED);
                         ui.colored_label(
-                            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED),
-                            crate::data_panels::sentence(&e.message),
+                            kib_status_color_5,
+                            crate::controls::status_line(
+                                crate::theme::Tone::Error,
+                                crate::data_panels::sentence(&e.message),
+                            ),
                         )
                         .on_hover_text(tr!(
                             "ed-vehicle-tuning-panel-agent-error-code",
@@ -1160,9 +1189,13 @@ fn live_apply_row(
             ));
         }
         if let Some(Err(e)) = &apply.last {
+            let kib_status_color_6 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, REFUSED),
-                crate::data_panels::sentence(&e.message),
+                kib_status_color_6,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    crate::data_panels::sentence(&e.message),
+                ),
             )
             .on_hover_text(tr!(
                 "ed-vehicle-tuning-panel-agent-error-code",
@@ -1174,7 +1207,8 @@ fn live_apply_row(
 }
 
 /// The proving-ground ride row of the bike or hover-hull section (`editor.vehicle_tuning_ride`): the
-/// held input, **Ride 1 s** (60 fixed steps), **Respawn**, and the ride's state.
+/// held input, **Ride 1 s** (60 fixed steps), **Respawn**, and the ride's state. The hover row also
+/// picks the proving track the next ride passes. A bike stays on the plane.
 fn ride_section(ui: &mut Ui, panel: &mut VehicleTuning, local: &mut VehicleTuningUi, kind: AssetKind) {
     use crate::vehicle_tuning::assets::RideInput;
     let bike = kind == AssetKind::Bike;
@@ -1234,6 +1268,23 @@ fn ride_section(ui: &mut Ui, panel: &mut VehicleTuning, local: &mut VehicleTunin
             request = Some(true);
         }
     });
+    if !bike {
+        ui.horizontal(|ui| {
+            ui.label(tr!("ed-vehicle-tuning-panel-track", "track"));
+            egui::ComboBox::from_id_salt("vt-hover-track")
+                .selected_text(local.hover_track.name())
+                .show_ui(ui, |ui| {
+                    for track in ProvingTrack::ALL {
+                        if ui
+                            .selectable_label(local.hover_track == track, track.name())
+                            .clicked()
+                        {
+                            local.hover_track = track;
+                        }
+                    }
+                });
+        });
+    }
     if let Some(respawn) = request {
         let input = if bike {
             let [steer, speed] = local.bike_ride;
@@ -1253,7 +1304,8 @@ fn ride_section(ui: &mut Ui, panel: &mut VehicleTuning, local: &mut VehicleTunin
             }
         };
         let steps = if respawn { 1 } else { 60 };
-        if let Err(e) = panel.ride(kind, steps, input, respawn) {
+        let track = if bike { None } else { Some(local.hover_track) };
+        if let Err(e) = panel.ride(kind, steps, input, respawn, track) {
             panel.refuse_in(kind, e);
         }
     }
@@ -1295,7 +1347,7 @@ fn ride_section(ui: &mut Ui, panel: &mut VehicleTuning, local: &mut VehicleTunin
             None => {
                 ui.weak(tr!(
                     "ed-vehicle-tuning-panel-not-riding-ride-spawns-the-2",
-                    "not riding: Ride spawns the hull at its ride height over the flat proving ground"
+                    "not riding: Ride spawns the hull at its ride height on the selected proving track"
                 ));
             }
         }
@@ -1327,7 +1379,11 @@ fn doc_section<A: TunedAsset>(
         let mut name = asset.name().to_string();
         ui.horizontal(|ui| {
             ui.label(tr!("ed-vehicle-tuning-panel-name", "name"));
-            if ui.text_edit_singleline(&mut name).lost_focus() && name != asset.name() {
+            if ui
+                .add(crate::controls::floor_text_line(ui, &mut name))
+                .lost_focus()
+                && name != asset.name()
+            {
                 ctx.edits.push(("name".to_string(), json!(name), false));
             }
         });
@@ -1361,7 +1417,7 @@ fn doc_bar<A: TunedAsset>(
     refused_color: Color32,
 ) -> Option<A> {
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(path);
+        ui.add(crate::controls::floor_text_line(ui, path));
         if ui.button(tr!("ed-vehicle-tuning-panel-open", "Open")).clicked()
             && let Err(e) = doc.open(project, path, false)
         {
@@ -1407,13 +1463,17 @@ fn doc_bar<A: TunedAsset>(
     });
     if let Some(e) = &doc.error {
         let field = e.field.as_deref().map(|f| format!(" `{f}`")).unwrap_or_default();
+        let kib_status_color_7 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, refused_color);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, refused_color),
-            tr!(
-                "ed-vehicle-tuning-panel-refused",
-                "Refused{ $field }: { $message }",
-                field = field,
-                message = e.message
+            kib_status_color_7,
+            crate::controls::status_line(
+                crate::theme::Tone::Error,
+                tr!(
+                    "ed-vehicle-tuning-panel-refused",
+                    "Refused{ $field }: { $message }",
+                    field = field,
+                    message = e.message
+                ),
             ),
         )
         .on_hover_text(tr!(
@@ -1438,9 +1498,13 @@ fn doc_bar<A: TunedAsset>(
             ui.weak(tr!("ed-vehicle-tuning-panel-valid", "valid"));
         }
         Err(e) => {
+            let kib_status_color_8 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, refused_color);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, refused_color),
-                crate::data_panels::sentence(&e.message),
+                kib_status_color_8,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    crate::data_panels::sentence(&e.message),
+                ),
             )
             .on_hover_text(tr!(
                 "ed-vehicle-tuning-panel-agent-error-code",

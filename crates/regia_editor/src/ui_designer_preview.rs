@@ -338,7 +338,7 @@ pub fn project_localization(project_root: &Path) -> Option<Localization> {
         files.sort();
         let text: String = files
             .iter()
-            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .filter_map(|p| regia_core::regular_file::read_to_string(p).ok())
             .collect::<Vec<_>>()
             .join("\n");
         sources.push((entry.file_name().to_string_lossy().into_owned(), text));
@@ -391,7 +391,9 @@ pub(crate) fn expand_instance(
     let root = assets_root.map(std::path::Path::to_path_buf);
     let mut load = regia_ui::ui_component::text_loader(
         move |p: &str| match &root {
-            Some(root) => std::fs::read_to_string(root.join(p)).map_err(|e| format!("{p}: {e}")),
+            Some(root) => {
+                regia_core::regular_file::read_to_string(root.join(p)).map_err(|e| format!("{p}: {e}"))
+            }
             None => Err(format!(
                 "{p}: the document is not under a project's assets/ directory"
             )),
@@ -410,6 +412,9 @@ struct ExpandedList {
     first_key: Option<String>,
     /// Per sample item: its range of `origins`.
     items: Vec<std::ops::Range<usize>>,
+    /// Origin index of each direct template root in the item. Measured-row stacking moves
+    /// every root; descendants stay in the layout of their parent.
+    item_roots: Vec<Vec<usize>>,
     /// Sample row indices marked selected (`<source>[]#selected`).
     selected: Vec<usize>,
     /// Whether this list's rows were laid out with `height: Auto` for measurement.
@@ -585,6 +590,7 @@ fn expand_node(
                 row_height: h,
                 first_key,
                 items: Vec::new(),
+                item_roots: Vec::new(),
                 selected,
                 measure_rows,
             });
@@ -601,10 +607,13 @@ fn expand_node(
                 index,
             };
             let first = out.origins.len();
+            let mut roots = Vec::new();
             for (i, child) in def.children.iter().enumerate() {
+                let root_at = out.origins.len();
                 path.push(i);
                 let mut copy = expand_node(child, path, Some(&item), samples, default_count, budget, out);
                 path.pop();
+                roots.push(root_at);
                 if measure_rows {
                     place_as_measured_row(&mut copy);
                 } else if let Some(h) = row_height {
@@ -614,6 +623,7 @@ fn expand_node(
             }
             if let Some(list) = list_index.and_then(|i| out.lists.get_mut(i)) {
                 list.items.push(first..out.origins.len());
+                list.item_roots.push(roots);
             }
         }
     } else {
@@ -816,7 +826,7 @@ pub(crate) fn expanded_document(file: &UiFile, settings: &PreviewSettings) -> Ui
 
 /// Read the existing frozen UI settings shape; a missing file is the engine default.
 pub(crate) fn read_scale_settings(path: &Path) -> Result<regia_ui::scale::UiSettingsFile, DesignerError> {
-    match std::fs::read_to_string(path) {
+    match regia_core::regular_file::read_to_string(path) {
         Ok(text) => regia_ui::scale::parse_ui_settings_ron(&text, &path.display().to_string())
             .map_err(|e| DesignerError::new("parse", e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(regia_ui::scale::UiSettingsFile {
@@ -988,18 +998,36 @@ pub fn preview(
             .map_or(1.0, |c| c.scale.max(0.001));
         let mut heights = Vec::with_capacity(list.items.len());
         let mut top = 0.0_f32;
-        for range in &list.items {
-            let row_h = tagged
-                .get(&range.start)
-                .and_then(|&e| app.world().get::<ComputedNode>(e))
-                .map(|c| c.rect[3] / list_scale)
-                .filter(|h| h.is_finite() && *h > 0.0)
-                .unwrap_or(list.row_height)
-                .max(1.0);
-            if let Some(&e) = tagged.get(&range.start)
-                && let Some(mut style) = app.world_mut().get_mut::<NodeStyle>(e)
-            {
-                style.0.inset.top = regia_ui::Dimension::Points(top);
+        let fallback_h = list.row_height;
+        let starts: Vec<usize> = list.items.iter().map(|range| range.start).collect();
+        let stored_roots = list.item_roots.clone();
+        let roots_per_item: Vec<Vec<usize>> = starts
+            .into_iter()
+            .zip(stored_roots.into_iter().chain(std::iter::repeat(Vec::new())))
+            .map(|(start, roots)| if roots.is_empty() { vec![start] } else { roots })
+            .collect();
+        for roots in roots_per_item {
+            let mut row_h = 0.0_f32;
+            for &id in &roots {
+                let h = tagged
+                    .get(&id)
+                    .and_then(|&e| app.world().get::<ComputedNode>(e))
+                    .map(|c| c.rect[3] / list_scale)
+                    .filter(|h| h.is_finite() && *h > 0.0);
+                if let Some(h) = h {
+                    row_h = row_h.max(h);
+                }
+            }
+            if row_h <= 0.0 {
+                row_h = fallback_h;
+            }
+            row_h = row_h.max(1.0);
+            for &id in &roots {
+                if let Some(&e) = tagged.get(&id)
+                    && let Some(mut style) = app.world_mut().get_mut::<NodeStyle>(e)
+                {
+                    style.0.inset.top = regia_ui::Dimension::Points(top);
+                }
             }
             heights.push(row_h);
             top += row_h;
@@ -2105,5 +2133,83 @@ mod tests {
             "1280×720 at a saved 320×180 integer rule is scale 4"
         );
         std::fs::remove_dir_all(root).expect("valid test fixture");
+    }
+
+    /// KIF-0432: measured-row preview stacks every root of an item. A template with two
+    /// roots used to leave the later roots at the top of the list.
+    #[test]
+    fn kib_rtl_preview_layout_moves_every_measured_root() {
+        let src = r#"(version: 13, root: (
+            style: (direction: column, size: (Percent(100), Percent(100))),
+            children: [
+                (name: "feed", widget: list(0, 32.0), style: (size: (200, 400)), clip: true,
+                    repeat: (source: "Vm.items", key: "id"),
+                    children: [
+                        (name: "title", style: (size: (Percent(100), Auto)),
+                            text: (spans: ["-"]), bindings: [(source: ".title")]),
+                        (name: "body", style: (size: (Percent(100), Auto)),
+                            text: (spans: ["-"], wrap: word), bindings: [(source: ".body")]),
+                    ]),
+            ],
+        ))"#;
+        let file = parse_ui_ron(src, "t.ui.ron", &UiMigrators::default()).expect("parse");
+        let mut settings = PreviewSettings {
+            size: [400.0, 500.0],
+            scale: Some(1.0),
+            repeat_count: 2,
+            measure_repeat_rows: true,
+            ..PreviewSettings::default()
+        };
+        settings.samples.insert("Vm.items[0].title".into(), "One".into());
+        settings.samples.insert("Vm.items[0].body".into(), "Short".into());
+        settings.samples.insert("Vm.items[1].title".into(), "Two".into());
+        settings.samples.insert(
+            "Vm.items[1].body".into(),
+            "A much longer paragraph of sample text that wraps across several lines inside a two hundred pixel column so this root is taller than the title.".into(),
+        );
+        let frame = preview(&file, &settings, None).expect("preview");
+        let rects = |name: &str| -> Vec<[f32; 4]> {
+            frame
+                .nodes
+                .iter()
+                .filter(|n| n.name.as_deref() == Some(name))
+                .map(|n| n.rect)
+                .collect()
+        };
+        let titles = rects("title");
+        let bodies = rects("body");
+        assert_eq!(titles.len(), 2, "{titles:?}");
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        for (i, (title, body)) in titles.iter().zip(&bodies).enumerate() {
+            assert!(
+                (title[1] - body[1]).abs() <= 1.0,
+                "item {i} roots share a row top: title {title:?} body {body:?}"
+            );
+        }
+        let row0 = titles[0][3].max(bodies[0][3]);
+        assert!(
+            titles[1][1] + 1.0 >= titles[0][1] + row0,
+            "item 1 starts at or below item 0's measured extent: {:?} {:?}",
+            titles,
+            bodies
+        );
+        assert!(
+            bodies[1][1] > bodies[0][1] + 8.0,
+            "the second item's later root leaves the top of the list: {bodies:?}"
+        );
+        let heights = frame.lists[0].row_heights.as_ref().expect("measured row heights");
+        assert_eq!(heights.len(), 2, "{heights:?}");
+        assert!(
+            heights[0] + 1.0 >= titles[0][3].max(bodies[0][3]),
+            "row 0 height covers every root: {heights:?} title {:?} body {:?}",
+            titles[0],
+            bodies[0]
+        );
+        assert!(
+            heights[1] + 1.0 >= titles[1][3].max(bodies[1][3]),
+            "row 1 height covers every root: {heights:?} title {:?} body {:?}",
+            titles[1],
+            bodies[1]
+        );
     }
 }

@@ -145,6 +145,7 @@ fn quad_scene() -> ExtractedFrame {
         camera: ExtractedCamera {
             eye: [0.0, 3.0, 4.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 30.0,

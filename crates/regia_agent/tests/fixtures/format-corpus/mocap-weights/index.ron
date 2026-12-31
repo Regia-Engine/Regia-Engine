@@ -1,0 +1,11 @@
+(
+    format: "mocap-weights",
+    entries: [
+        (
+            version: 1,
+            file: "v1.mocapweights.ron",
+            origin: "written by hand after docs/formats/mocap-weights.md",
+            exercises: "a pinned detector with its training data, and a lifter with every optional field left out",
+        ),
+    ],
+)

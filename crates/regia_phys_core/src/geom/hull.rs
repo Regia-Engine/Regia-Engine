@@ -108,7 +108,8 @@ impl Face {
 /// how far the farthest remaining input point lies outside the hull's faces (`0` when none does).
 ///
 /// The internal thresholds scale with the largest axis extent `s` of the points: a point counts as
-/// outside a face beyond `s * 1e-9`, and the set is degenerate or flat below `s * 1e-6`.
+/// outside a face beyond `s * 1e-9`, and the set is degenerate or flat below `s * 1e-6`. Every
+/// finite positive `s` is accepted.
 ///
 /// # Errors
 ///
@@ -136,6 +137,18 @@ pub fn greedy_hull(points: &[P3], max_vertices: usize, tolerance: f64) -> Result
     let scale = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f64, det_max_f64);
     if !(scale > 0.0 && scale.is_finite()) {
         return Err(HullError::Degenerate);
+    }
+    // Products of three lengths must stay inside `f64`: outside this range the hull is built from
+    // points scaled by a power of two, which is exact both ways.
+    if !(1e-60..=1e60).contains(&scale) {
+        let unit = f64::from_bits(det_max_f64(scale, f64::MIN_POSITIVE).to_bits() & 0x7ff0_0000_0000_0000);
+        let inv = 1.0 / unit;
+        let scaled: Vec<P3> = points.iter().map(|p| p.map(|x| x * inv)).collect();
+        let (mut hull, error) = greedy_hull(&scaled, max_vertices, tolerance * inv)?;
+        for vertex in &mut hull.vertices {
+            *vertex = vertex.map(|x| x * unit);
+        }
+        return Ok((hull, error * unit));
     }
     let eps = scale * 1e-9;
     let thin = scale * 1e-6;
@@ -467,5 +480,29 @@ mod tests {
         let (full, e0) = greedy_hull(&pts, 1000, 0.0).expect("hull");
         assert_eq!(e0, 0.0);
         assert_eq!(full.vertices.len(), 200);
+    }
+}
+
+#[cfg(test)]
+mod hull_scale_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn greedy_hull_succeeds_at_huge_and_tiny_f64_scales() {
+        for s in [1.0e80_f64, 1.0e-82_f64] {
+            let mut pts = Vec::new();
+            for x in [-s, s] {
+                for y in [-s, s] {
+                    for z in [-s, s] {
+                        pts.push([x, y, z]);
+                    }
+                }
+            }
+            let (h, err) = greedy_hull(&pts, 64, 0.0).expect("non-degenerate cube must build");
+            assert_eq!(h.vertices.len(), 8);
+            assert_eq!(h.faces.len(), 12);
+            assert_eq!(err, 0.0);
+        }
     }
 }

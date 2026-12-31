@@ -12,12 +12,12 @@ mod windows;
 #[cfg(windows)]
 pub(super) use windows::default_gateway_v4;
 
-#[cfg(target_vendor = "apple")]
-mod apple;
-#[cfg(target_vendor = "apple")]
-pub(super) use apple::default_gateway_v4;
+#[cfg(any(target_os = "freebsd", target_os = "macos", target_os = "ios"))]
+mod bsd;
+#[cfg(any(target_os = "freebsd", target_os = "macos", target_os = "ios"))]
+pub(super) use bsd::default_gateway_v4;
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+#[cfg(not(any(unix, windows)))]
 mod other;
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+#[cfg(not(any(unix, windows)))]
 pub(super) use other::default_gateway_v4;

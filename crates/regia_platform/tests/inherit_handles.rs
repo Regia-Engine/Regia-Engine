@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 
@@ -26,17 +27,27 @@ fn own_handles() -> Vec<(i32, String)> {
     } else {
         "/dev/fd"
     };
+    let is_dir = |fd: i32| std::fs::metadata(Path::new(dir).join(fd.to_string())).is_ok_and(|m| m.is_dir());
+    // The listing's own directory descriptor is left out here, while it is still open: once closed, its
+    // number goes to the next file opened.
+    let mut fds: Vec<i32> = std::fs::read_dir(dir)
+        .expect("the descriptor list")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().and_then(|n| n.parse().ok()))
+        .filter(|&fd| !is_dir(fd))
+        .collect();
+    // FreeBSD's `/dev/fd` holds 0, 1 and 2 whatever is open (no `fdescfs` mounted): ask for each low
+    // number instead.
+    let probe = std::fs::File::open("/dev/null").expect("/dev/null opens");
+    if !Path::new(dir).join(probe.as_raw_fd().to_string()).exists() {
+        // SAFETY: F_GETFD reads the flags of an integer descriptor; a closed one fails with EBADF.
+        fds = (0..1024)
+            .filter(|&fd| fd != probe.as_raw_fd() && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0)
+            .collect();
+    }
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("the descriptor list").flatten() {
-        let Some(fd) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-            continue;
-        };
-        let path = Path::new(dir).join(fd.to_string());
-        // The listing's own directory descriptor.
-        if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
-            continue;
-        }
-        let target = std::fs::read_link(&path)
+    for fd in fds {
+        let target = std::fs::read_link(Path::new(dir).join(fd.to_string()))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         out.push((fd, target));

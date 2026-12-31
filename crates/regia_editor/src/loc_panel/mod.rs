@@ -26,6 +26,8 @@
 //!   the grid and editable; it is written back as `# note:` lines (one undo step) and exports carry it (PO `#.`,
 //!   XLIFF note).
 //! - **Preview language** ([`preview`], ADR-7855): the toolbar's locale picker for the viewport and play.
+//! - **Drafts** ([`drafts`], ADR-16755): machine or unreviewed translations, stored under `localization-drafts/`
+//!   and shown with their own state until a reviewer promotes them into the catalog or discards them.
 //! - **Localized asset variants** ([`variants`], ADR-13389): the assets with per-locale replacements under
 //!   `assets/localized/<L>/`, the locales each one lacks, per-locale coverage, and Make variant (one undo step).
 //! - **Keys in text fields** ([`keys`], ADR-13389): Inspector text fields holding `"loc:<key>"` show the key's
@@ -35,7 +37,8 @@
 //! Agent surface: `editor.loc_table`, `editor.loc_set`, `editor.loc_gather`, `editor.loc_usages`,
 //! `editor.loc_pseudo`, `editor.loc_export`, `editor.loc_import`, `editor.loc_compile`,
 //! `editor.loc_set_comment`, `editor.preview_locale`, `editor.loc_variants`, `editor.loc_variant_create`,
-//! `editor.loc_keys`, `editor.loc_key_new`, `editor.loc_key_pick` ([`agent`]).
+//! `editor.loc_keys`, `editor.loc_key_new`, `editor.loc_key_pick`, `editor.loc_draft_set`,
+//! `editor.loc_draft_promote`, `editor.loc_draft_discard` ([`agent`]), and `editor.font_subset` ([`font_subset`]).
 
 use std::path::{Path, PathBuf};
 
@@ -46,11 +49,14 @@ use crate::data_panels::PanelError;
 
 pub mod agent;
 pub mod compile;
+pub mod drafts;
 pub mod exchange;
+pub mod font_subset;
 pub mod keys;
 pub mod model;
 pub mod ops;
 pub mod preview;
+pub mod script_fonts;
 pub mod text_pick;
 pub mod variants;
 
@@ -67,6 +73,8 @@ pub const TRANSLATED_FILL: egui::Color32 = egui::Color32::from_rgb(34, 70, 44);
 pub const STALE_FILL: egui::Color32 = egui::Color32::from_rgb(110, 90, 30);
 /// Fill of a placeholder cell.
 pub const PLACEHOLDER_FILL: egui::Color32 = egui::Color32::from_rgb(70, 60, 100);
+/// Fill of a cell with only a draft translation.
+pub const DRAFT_FILL: egui::Color32 = egui::Color32::from_rgb(30, 78, 96);
 /// Fill of a missing cell.
 pub const MISSING_FILL: egui::Color32 = egui::Color32::from_rgb(110, 40, 40);
 /// Fill of the selected cell.
@@ -262,7 +270,8 @@ fn push_undo(world: &mut World, step: LocFilesEdit) {
     stack.seal();
 }
 
-/// Sets the text of `key` in `locale` (see [`model::plan_set`]): written atomically, one undo step.
+/// Sets the reviewed text of `key` in `locale` (see [`model::plan_set`]) and removes the key's draft, which it
+/// replaces: written atomically, one undo step.
 ///
 /// # Errors
 ///
@@ -275,39 +284,18 @@ pub fn set_translation(
 ) -> Result<SetOutcome, PanelError> {
     let _span = tracing::info_span!(target: "regia_editor", "loc_panel_set").entered();
     // Plan from the bytes on disk now, not from the cache.
-    world.get_resource_or_insert_with(LocPanel::default).reload = true;
-    let planned = with_panel(world, |panel, _| {
-        let project = panel
-            .project
-            .as_ref()
-            .ok_or_else(|| err("io_failed", "the localization files were not read"))?;
-        model::plan_set(project, key, locale, text)
-    })?;
-    let change = planned.change;
-    let created = change.before.is_none();
-    let file = change.path.clone();
-    if change.before.as_deref() == Some(change.after.as_str()) {
-        return Ok(SetOutcome {
-            file,
-            created,
-            changed: false,
-            warnings: planned.warnings,
-        });
-    }
-    let root =
-        crate::mesh_source::project_root(world).ok_or_else(|| err("no_project", "no project is open"))?;
-    let step = LocFilesEdit::write(&root, vec![change], format!("{key} ({locale})"));
-    let mut panel = world.remove_resource::<LocPanel>().unwrap_or_default();
-    panel.reload = true;
-    panel.warnings.clone_from(&planned.warnings);
-    panel.error = step.as_ref().err().cloned();
-    world.insert_resource(panel);
-    push_undo(world, step?);
+    let (changes, warnings) =
+        drafts::plan_with(world, |project| drafts::plan_reviewed(project, key, locale, text))?;
+    let (file, created) = changes
+        .first()
+        .map(|c| (c.path.clone(), c.before.is_none()))
+        .unwrap_or_default();
+    let changed = drafts::write_changes(world, changes, format!("{key} ({locale})"), &warnings)?;
     Ok(SetOutcome {
         file,
         created,
-        changed: true,
-        warnings: planned.warnings,
+        changed,
+        warnings,
     })
 }
 
@@ -482,6 +470,17 @@ enum Action {
         path: String,
         locale: String,
     },
+    PromoteDraft {
+        key: String,
+        locale: String,
+        allow_stale: bool,
+    },
+    DiscardDraft {
+        key: String,
+        locale: String,
+    },
+    InstallScriptFontPack,
+    UninstallScriptFontPack,
 }
 
 fn state_fill(state: CellState) -> egui::Color32 {
@@ -490,6 +489,7 @@ fn state_fill(state: CellState) -> egui::Color32 {
         CellState::Translated => TRANSLATED_FILL,
         CellState::Stale => STALE_FILL,
         CellState::Placeholder => PLACEHOLDER_FILL,
+        CellState::Draft => DRAFT_FILL,
         CellState::Missing => MISSING_FILL,
     }
 }
@@ -559,6 +559,18 @@ pub fn loc_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mut World>)
         Some(Action::ScanVariants) => variants::scan_variants(world).map(|_| ()),
         Some(Action::CreateVariant { path, locale }) => {
             variants::create_variant(world, &path, &locale).map(|_| ())
+        }
+        Some(Action::PromoteDraft {
+            key,
+            locale,
+            allow_stale,
+        }) => drafts::promote(world, &locale, &[key], allow_stale).map(|_| ()),
+        Some(Action::DiscardDraft { key, locale }) => drafts::discard(world, &locale, &[key]).map(|_| ()),
+        Some(Action::InstallScriptFontPack) => {
+            script_fonts::install_into_editor(world, Some(ui.ctx()), None, None).map(|_| ())
+        }
+        Some(Action::UninstallScriptFontPack) => {
+            script_fonts::uninstall_from_editor(world, Some(ui.ctx()), None).map(|_| ())
         }
     };
     if let Err(e) = result
@@ -656,13 +668,14 @@ fn draw(ui: &mut egui::Ui, panel: &mut LocPanel) -> Option<Action> {
             );
         }
         ui.label(tr!("ed-loc-panel-search", "Search"));
-        if ui.text_edit_singleline(&mut panel.query.search).changed() {
+        if ui.add(crate::controls::floor_text_line(ui, &mut panel.query.search)).changed() {
             panel.page = 0;
         }
     });
     exchange_row(ui, panel, &mut action);
     compile_report(ui, panel, &mut action);
     variants_section(ui, panel, &mut action);
+    script_fonts::section(ui, panel, &mut action);
     if let Some(e) = &panel.error {
         e.draw(ui);
     }
@@ -682,6 +695,7 @@ fn filter_text(filter: Filter) -> String {
         Filter::Untranslated => tr!("ed-loc-panel-filter-untranslated", "untranslated"),
         Filter::Stale => tr!("ed-loc-panel-filter-stale", "stale"),
         Filter::Long => tr!("ed-loc-panel-filter-long", "long"),
+        Filter::Draft => tr!("ed-loc-panel-filter-draft", "draft"),
     }
 }
 
@@ -707,18 +721,22 @@ fn draw_table(ui: &mut egui::Ui, panel: &mut LocPanel, table: &LocTable, action:
         });
     }
     for issue in table.issues.iter().take(5) {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 150, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 150, 90),
-            ),
-            format!(
-                "{} {}:{} {}",
-                issue.code,
-                issue.file.as_deref().unwrap_or("?"),
-                issue.line.unwrap_or(0),
-                issue.message
+                format!(
+                    "{} {}:{} {}",
+                    issue.code,
+                    issue.file.as_deref().unwrap_or("?"),
+                    issue.line.unwrap_or(0),
+                    issue.message
+                ),
             ),
         );
     }
@@ -806,28 +824,38 @@ fn draw_table(ui: &mut egui::Ui, panel: &mut LocPanel, table: &LocTable, action:
                             } else {
                                 state_fill(cell.state)
                             };
-                            let text = cell
-                                .text
-                                .as_deref()
-                                .map_or_else(|| "—".to_owned(), |t| preview(t, 40));
+                            let draft = cell.draft.as_ref();
+                            let own_text = cell.text.as_ref().or_else(|| {
+                                draft.map(|d| &d.text).filter(|_| cell.state == CellState::Draft)
+                            });
+                            let text = own_text.map_or_else(|| "—".to_owned(), |t| preview(t, 40));
                             let mut button = egui::Button::new(text).fill(fill);
                             if cell.long {
                                 button = button
                                     .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(230, 120, 60)));
                             }
                             let hover = format!(
-                                "{} · {}{}",
+                                "{} · {}{}{}",
                                 cell.state.as_str(),
                                 cell.file.as_deref().unwrap_or("not defined"),
+                                draft.map_or_else(String::new, |d| format!(
+                                    " · {}{} draft in {}",
+                                    if d.stale { "stale " } else { "" },
+                                    d.origin.as_str(),
+                                    d.file
+                                )),
                                 if cell.long {
                                     " · longer than the source"
                                 } else {
                                     ""
                                 }
                             );
-                            if ui.add(button).on_hover_text(hover).clicked() {
+                            let r = ui.add(button).on_hover_text(hover);
+                            #[cfg(test)]
+                            tests::record(ui, &format!("cell:{}:{l}", row.key), r.rect);
+                            if r.clicked() {
                                 panel.selected = Some((row.key.clone(), l.clone()));
-                                panel.edit_text = cell.text.clone().unwrap_or_else(|| {
+                                panel.edit_text = own_text.cloned().unwrap_or_else(|| {
                                     row.cells
                                         .get(&table.source)
                                         .and_then(|c| c.text.clone())
@@ -860,7 +888,71 @@ fn draw_table(ui: &mut egui::Ui, panel: &mut LocPanel, table: &LocTable, action:
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
-        ui.horizontal(|ui| {
+        let draft = table
+            .rows
+            .iter()
+            .find(|r| r.key == key)
+            .and_then(|r| r.cells.get(&locale))
+            .and_then(|c| c.draft.as_ref());
+        if let Some(d) = draft {
+            let origin = match d.origin {
+                regia_ui::loc_po::DraftOrigin::Machine => {
+                    tr!("ed-loc-panel-draft-origin-machine", "machine translation")
+                }
+                regia_ui::loc_po::DraftOrigin::Human => {
+                    tr!("ed-loc-panel-draft-origin-human", "written by a person")
+                }
+            };
+            ui.weak(tr!(
+                "ed-loc-panel-draft-not-shipped",
+                "Draft, not shipped until promoted ({ $origin }): { $text }",
+                origin = origin,
+                text = preview(&d.text, 80)
+            ));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(d) = draft {
+                let (label, hover) = if d.stale {
+                    (
+                        tr!("ed-loc-panel-promote-stale-draft", "Promote stale draft"),
+                        tr!(
+                            "ed-loc-panel-promote-stale-draft-hint",
+                            "The source text changed after this draft was made. Check the draft, then promote it as the reviewed translation."
+                        ),
+                    )
+                } else {
+                    (
+                        tr!("ed-loc-panel-promote-draft", "Promote draft"),
+                        tr!(
+                            "ed-loc-panel-promote-draft-hint",
+                            "Make the draft as stored the reviewed translation. To ship a corrected text, edit it above and choose Apply."
+                        ),
+                    )
+                };
+                let r = ui.button(label).on_hover_text(hover);
+                #[cfg(test)]
+                tests::record(ui, "draft-promote", r.rect);
+                if r.clicked() {
+                    *action = Some(Action::PromoteDraft {
+                        key: key.clone(),
+                        locale: locale.clone(),
+                        allow_stale: d.stale,
+                    });
+                }
+                if ui
+                    .button(tr!("ed-loc-panel-discard-draft", "Discard draft"))
+                    .on_hover_text(tr!(
+                        "ed-loc-panel-discard-draft-hint",
+                        "Remove the draft; the reviewed translation, if any, stays"
+                    ))
+                    .clicked()
+                {
+                    *action = Some(Action::DiscardDraft {
+                        key: key.clone(),
+                        locale: locale.clone(),
+                    });
+                }
+            }
             if ui.button(tr!("ed-loc-panel-apply", "Apply")).clicked() {
                 *action = Some(Action::Set {
                     key: key.clone(),
@@ -876,17 +968,21 @@ fn draw_table(ui: &mut egui::Ui, panel: &mut LocPanel, table: &LocTable, action:
             }
         });
         for (code, message) in &panel.warnings {
+            let kib_status_color_2 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Warn,
+                egui::Color32::from_rgb(230, 190, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_2,
+                crate::controls::status_line(
                     crate::theme::Tone::Warn,
-                    egui::Color32::from_rgb(230, 190, 90),
+                    if code.ends_with("no_project") {
+                        tr!("ed-loc-panel-no-project", "No project is open; open one first.")
+                    } else {
+                        crate::data_panels::sentence(message)
+                    },
                 ),
-                if code.ends_with("no_project") {
-                    tr!("ed-loc-panel-no-project", "No project is open; open one first.")
-                } else {
-                    crate::data_panels::sentence(message)
-                },
             )
             .on_hover_text(tr!(
                 "ed-loc-panel-agent-error-code",
@@ -1089,7 +1185,7 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
                 }
             });
         let r = ui.add(
-            egui::TextEdit::singleline(&mut panel.export_path)
+            crate::controls::floor_singleline(ui, &mut panel.export_path)
                 // A short hint that fits the field; the default path on hover (ADR-8586).
                 .hint_text(tr!("ed-loc-panel-export-file", "Export file"))
                 .desired_width(200.0),
@@ -1126,7 +1222,7 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
             });
         }
         let r = ui.add(
-            egui::TextEdit::singleline(&mut panel.import_path)
+            crate::controls::floor_singleline(ui, &mut panel.import_path)
                 .hint_text(tr!("ed-loc-panel-returned-file-to-import", "returned file to import"))
                 .desired_width(200.0),
         );
@@ -1179,13 +1275,17 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
                 locale = p.locale
             ));
             if let Some((code, message)) = &p.refused {
+                let kib_status_color_3 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 110, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
+                    kib_status_color_3,
+                    crate::controls::status_line(
                         crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 110, 90),
+                        tr!("ed-loc-panel-refused", "Refused: { $message }", message = message),
                     ),
-                    tr!("ed-loc-panel-refused", "Refused: { $message }", message = message),
                 )
                 .on_hover_text(tr!(
                     "ed-loc-panel-agent-error-code",
@@ -1219,13 +1319,14 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
                 n = list(&p.missing)
             ));
             for (code, key, message) in p.skipped.iter().chain(&p.warnings) {
+                let kib_status_color_4 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Warn,
+                    egui::Color32::from_rgb(230, 190, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Warn,
-                        egui::Color32::from_rgb(230, 190, 90),
-                    ),
-                    format!("{key}: {message}"),
+                    kib_status_color_4,
+                    crate::controls::status_line(crate::theme::Tone::Warn, format!("{key}: {message}")),
                 )
                 .on_hover_text(tr!(
                     "ed-loc-panel-agent-error-code",
@@ -1286,7 +1387,7 @@ fn variants_section(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option
                     *action = Some(Action::ScanVariants);
                 }
                 let label = ui.label(tr!("ed-loc-panel-filter", "Filter"));
-                ui.text_edit_singleline(&mut panel.variants_search).labelled_by(label.id);
+                ui.add(crate::controls::floor_text_line(ui, &mut panel.variants_search)).labelled_by(label.id);
             });
             let Some(report) = &panel.variants else {
                 ui.weak(tr!("ed-loc-panel-variants-not-scanned", "Not scanned yet."));
@@ -1350,11 +1451,11 @@ fn variants_section(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option
                             if row.base_exists {
                                 for locale in &row.missing {
                                     let make = ui
-                                        .small_button(tr!(
+                                        .add(crate::controls::floor_button(ui, tr!(
                                             "ed-loc-panel-make-variant-for",
                                             "Make { $locale }",
                                             locale = locale.as_str()
-                                        ))
+                                        )))
                                         .on_hover_text(tr!(
                                             "ed-loc-panel-make-variant-hint",
                                             "Copy the asset to assets/localized/{ $locale }/ as its { $locale } variant",

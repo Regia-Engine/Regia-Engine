@@ -5,7 +5,7 @@
 use super::*;
 
 /// Object-space bounding sphere of a mesh (bind pose), computed at upload.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshBounds {
     pub(super) center: [f32; 3],
     pub(super) radius: f32,

@@ -87,6 +87,7 @@ pub mod popup;
 pub mod radial;
 pub mod rebind_panel;
 pub mod render;
+mod route_trace;
 pub mod scale;
 pub mod screens;
 pub mod scroll;
@@ -99,6 +100,8 @@ pub mod text;
 pub mod text_edit;
 pub mod text_input;
 pub mod theme;
+#[path = "theme/accent.rs"]
+pub mod theme_accent;
 #[path = "theme/agent.rs"]
 pub mod theme_agent;
 #[path = "theme/color_ops.rs"]
@@ -152,6 +155,8 @@ pub mod a11y_platform;
 pub mod accesskit_bridge;
 // Text outline/shadow/decorations/spacing and procedural UI materials (ADR-273 T07/T09, ADR-2045).
 pub mod text_effects;
+// The face of a grapheme cluster that holds a variation selector (ADR-16755).
+mod text_variants;
 pub mod ui_material;
 // Drawn tree view, data grid, color picker and separator over the ADR-1842 models (ADR-2045).
 pub mod parity_widgets;
@@ -187,6 +192,18 @@ pub mod redraw_regions;
 // Structural key check for `.theme.ron` (ADR-14073). The loader stays permissive.
 #[path = "theme/schema.rs"]
 pub mod theme_schema;
+// Shared three-tier design tokens (primitives, semantic aliases, modes) and WCAG 2.x contrast gate (ADR-15346).
+#[path = "theme/design_tokens.rs"]
+pub mod design_tokens;
+// In-game live dials panel (ADR-16413). Draws on `regia_tune` and does not commit the queue.
+pub mod tune_panel;
+// In-game settings panel: quality, graphics, light, water, sound, controls, moods (ADR-16502).
+pub mod settings_panel;
+// Optional CJK and Indic script font pack loader, coverage, and selective export staging (ADR-15348).
+pub mod script_pack;
+// Damped springs for tweens that keep their velocity when they get a new target (ADR-16721).
+pub mod spring;
+pub mod spring_tween;
 
 use regia_app::prelude::*;
 
@@ -201,9 +218,9 @@ pub use clipboard::{ClipboardProvider, MemoryClipboard, SystemClipboard, UiClipb
 pub use color::UiColor;
 pub use converter::BindConverter;
 pub use default_widgets::{
-    Breadcrumbs, CrumbIndex, FoldBody, FoldHeader, Foldable, RadioButton, SpinBox, Split, SplitAxis,
-    SplitDivider, TabPage, TabPages, Toast, ToastHost, ToastQueue, spawn_breadcrumbs, spawn_foldable,
-    spawn_radio_button, spawn_split,
+    Breadcrumbs, CrumbIndex, FoldBody, FoldHeader, Foldable, RadioButton, SPLIT_KEY_STEP, SpinBox, Split,
+    SplitAxis, SplitDivider, TabPage, TabPages, Toast, ToastHost, ToastQueue, ToastRole, spawn_breadcrumbs,
+    spawn_foldable, spawn_radio_button, spawn_split,
 };
 pub use dragdrop::{
     DragActive, DragCancelReason, DragDrop, DragDropEvent, DragOperation, DragPayload, DragSource, DropHover,
@@ -213,7 +230,9 @@ pub use draw::{TextureRef, UiQuad};
 pub use extract::{UiDamage, UiDamageSet};
 pub use focus::{DefaultFocus, FocusMode, FocusScope, FocusState, Focusable, NavDirection, NavLinks};
 pub use focus::{FocusRingGeometry, FocusRingPolicy, focus_ring_geometry};
-pub use focus_graph::{EdgeRule, FocusGroup, FocusMemory, NavGraph, NavReason, TabIndex, TabRule};
+pub use focus_graph::{
+    EdgeRule, FocusGroup, FocusMemory, GroupSource, NavGraph, NavReason, TabIndex, TabRule, container_rules,
+};
 pub use hints::{
     HintAction, HintBar, HintDevice, HintEntry, TooltipDismiss, TooltipNavText, TooltipPolicy, TooltipState,
     TooltipTrigger, expand_hints,
@@ -267,11 +286,14 @@ pub use render::{
 };
 pub use repeat::{MeasuredRowHeights, RepeatBound, RepeatHost, RepeatStats};
 pub use scale::{
-    HANDHELD_MIN_TEXT_PX, ScaleMode, UiAccessibility, UiDevicePolicy, UiScales, resolve_window_size,
+    EffectiveAccessibility, FollowOsAccessibility, HANDHELD_MIN_TEXT_PX, ScaleMode, UiAccessibility,
+    UiDevicePolicy, UiScales, resolve_window_size,
 };
 pub use screens::{ScreenChanged, ScreenError, ScreenInfo, ScreenStack, ScreenTransition, UiScreen};
 pub use scroll::{ItemCount, ListItem, ListItems, ListView, ScrollOffset, ScrollView};
 pub use scrollbar::{ScrollAxis, ScrollbarNodes, ScrollbarPart, Scrollbars};
+pub use spring::{Spring, SpringSample};
+pub use spring_tween::{SpringTween, spring_hide, spring_show, spring_to};
 pub use style::{Dimension, Display, Edges, JustifyContent, PositionType, Style, TrackSizing};
 pub use subtitles::{SubtitleLine, SubtitleQueue, tick_subtitles};
 pub use text::{CaretCluster, CaretLine, CaretMap};
@@ -286,7 +308,7 @@ pub use theme_file::{
     THEME_FORMAT_VERSION, ThemeError, ThemeFile, ThemeSet, parse_theme_ron, theme_migration_sources,
     theme_schema_fingerprint,
 };
-pub use theme_resolve::{ActiveTheme, ThemeOverride, ThemeResolver, ThemeScope, ThemeStats};
+pub use theme_resolve::{ActiveTheme, StylePart, ThemeOverride, ThemeResolver, ThemeScope, ThemeStats};
 pub use theme_schema::check_theme_schema;
 pub use tween::{
     Ease, HitTestSpace, Reveal, Tween, TweenEvent, TweenPlan, TweenProperty, TweenValue, UiAnimEventFired,
@@ -322,9 +344,21 @@ pub use ui_image_assets::{
     UiImageSource, UiImageStatus, UiMaskHandle, UiMaskIcon, ui_asset_dependencies, ui_image_references,
 };
 
+pub use settings_panel::{
+    BUILTIN_TABS, ControlFields, ExtraControl, ExtraControlKind, ExtraTab, ExtraValue, FrameCap,
+    GraphicsFields, InputDevice, LABEL_FAMILY, LightFields, MoodPreset, NUMBER_FAMILY, NavEffect, PanelFrame,
+    SettingsDocument, SettingsHostBridge, SettingsNavEvent, SettingsNavInput, SettingsPanel,
+    SettingsPanelDir, SettingsPanelError, SettingsPanelPlugin, SettingsPanelRequest, SettingsViewport,
+    SoundFields, WaterFields, apply_document, builtin_moods, frame_cap_value, frame_for, point,
+    publish_settings, pull_unset,
+};
 pub use shortcuts::{
     Chord, ConflictKind, ShortcutConflict, ShortcutError, ShortcutScope, ShortcutTriggered, UiShortcut,
     UiShortcuts,
+};
+pub use tune_panel::{
+    DEFAULT_TAB_ORDER, LiveDials, TuneAction, TuneActionFired, TunePanel, TunePanelConfig,
+    TunePanelGamepadHold,
 };
 
 /// Common imports for code that builds UIs.
@@ -415,9 +449,10 @@ impl UiPlugin {
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
         // Device recovery (ADR-11031, ADR-11054): the overlay drops its GPU objects and uploads
-        // its kept images and glyph pages again on the new device. It keeps image copies while
-        // the app opts in (`DeviceRecovery`); an image uploaded without a copy blocks recovery
-        // (the exit with a crash report stays then).
+        // its retained images and glyph pages again on the new device. Upload sources stay
+        // retained even before `DeviceRecovery` is enabled so late opt-in succeeds; an image
+        // uploaded after explicitly opting out (`set_keep_images_for_recovery(false)`) blocks
+        // recovery until re-queued.
         regia_render::add_device_recovery_hook(
             app,
             "regia_ui.overlay",
@@ -439,6 +474,7 @@ impl Plugin for UiPlugin {
             .init_resource::<UiScales>()
             .init_resource::<scale::UiDevicePolicy>()
             .init_resource::<scale::UiAccessibility>()
+            .init_resource::<scale::FollowOsAccessibility>()
             .init_resource::<UiThemes>()
             .init_resource::<theme_resolve::ActiveTheme>()
             .init_resource::<theme_resolve::ThemeResolver>()
@@ -463,6 +499,9 @@ impl Plugin for UiPlugin {
             .init_resource::<hints::TooltipPolicy>()
             .init_resource::<hints::TooltipState>()
             .init_resource::<hints::HintDevice>()
+            .init_resource::<tune_panel::TunePanel>()
+            .init_resource::<tune_panel::TunePanelConfig>()
+            .add_message::<tune_panel::TuneActionFired>()
             .init_resource::<hints::HintBar>()
             .init_resource::<focus::GamepadNavConfig>()
             .init_resource::<focus::GamepadNavState>()
@@ -520,6 +559,17 @@ impl Plugin for UiPlugin {
                         .before(regia_input::InputSet::Devices),
                 ),
             )
+            // The panel writes PanelInputGate after devices update and before actions are evaluated.
+            .add_systems(
+                PreUpdate,
+                tune_panel::drive_tune_panel
+                    .after(regia_input::InputSet::Devices)
+                    .before(regia_input::InputSet::Evaluation),
+            )
+            .add_systems(
+                Update,
+                tune_panel::sync_tune_panel.before(interaction::ui_interaction),
+            )
             .add_systems(
                 Update,
                 (
@@ -536,6 +586,12 @@ impl Plugin for UiPlugin {
                     scroll::ui_scroll,
                 )
                     .chain(),
+            )
+            // After focus navigation: the route trace's UI hops read devices, not the flags
+            // that pass clears (ADR-16405).
+            .add_systems(
+                Update,
+                route_trace::annotate_route_trace.after(focus::ui_focus_navigation),
             )
             // `specs/18` § 4 (ADR-7070): the gameplay pointer gate follows the interaction pass, the
             // `Menu` input context fills the navigation actions before the raw paths, and every
@@ -607,6 +663,7 @@ impl Plugin for UiPlugin {
                     localization::load_localization,
                     authoring::load_ui_assets,
                     input_glyphs::load_input_glyphs,
+                    script_pack::load_startup_script_pack,
                 ),
             );
         }

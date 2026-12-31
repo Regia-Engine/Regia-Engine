@@ -293,14 +293,22 @@ impl StatsReporter {
     }
 }
 
-/// This process's resident memory, bytes (Linux and Android: `VmRSS` of `/proc/self/status`).
+/// This process's resident memory, bytes: `VmRSS` of `/proc/self/status` on Linux and Android, the
+/// kernel's process record on FreeBSD (in builds with the `ecs` feature, which links the platform crate).
 pub fn resident_bytes() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         parse_vm_rss(&status)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(target_os = "freebsd", feature = "ecs"))]
+    {
+        regia_platform::process_memory().map(|memory| memory.resident_bytes)
+    }
+    #[cfg(any(
+        not(any(target_os = "linux", target_os = "freebsd", target_os = "android")),
+        all(target_os = "freebsd", not(feature = "ecs"))
+    ))]
     {
         None
     }
@@ -400,7 +408,7 @@ mod tests {
             Some(2048 * 1024)
         );
         assert_eq!(parse_vm_rss("Name:\tx\n"), None);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "freebsd", feature = "ecs")))]
         assert!(resident_bytes().is_some_and(|b| b > 0));
     }
 }

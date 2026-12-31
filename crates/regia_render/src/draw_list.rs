@@ -25,7 +25,8 @@
 //!   key not submitted this frame is dropped ([`DrawList::sync`] does all three).
 //!
 //! Draws from the list are not entities, so entity-keyed features (`Visibility`, layer parking,
-//! render overrides, glass, morph targets, `ViewVisibility`) do not apply to them;
+//! glass, morph targets, `ViewVisibility`) do not apply to them. A per-instance tint and an
+//! emissive scale do: [`KeyedDraw::with_override`] keeps the shared material (ADR-16440).
 //! [`KeyedDraw::visible`] and [`KeyedDraw::layer`] are the list's own visibility. Frustum and
 //! occlusion culling, shadows, skinning from a palette and decals work as for any extracted mesh.
 //!
@@ -48,8 +49,91 @@ use std::sync::{Mutex, PoisonError};
 use regia_app::prelude::*;
 use regia_core::math::Mat4;
 
+use crate::render_override::RenderOverride;
 use crate::runtime::{CpuMaterial, CpuMesh, ExtractedMesh, counted_mesh_id};
 use crate::{JointMatrix, ShadowCast};
+
+/// A per-instance shade on a [`KeyedDraw`] that stays in the shared material's batch (ADR-16440).
+///
+/// The tint and the emissive scale ride the object block's override lanes, the same lanes a
+/// [`RenderOverride`] uses. The material `Arc` is not cloned, so every draw of that material
+/// still binds one group. Roughness and metallic are stored for the host and do not change
+/// the batch, and they are not shaded: the object block has no spare lane for them, and a
+/// different shaded roughness is a different material.
+///
+/// # Emissive scale
+///
+/// The forward shader adds the override's emissive color on top of the material's own
+/// emissive. A scale above 1 adds `(scale - 1) * material.emissive * material.emissive_intensity`,
+/// clamped to 0–1 per channel, in that change. A scale of 1 adds nothing. A scale below 1 cannot
+/// dim the shared material's emissive without a material clone, so it is stored and the added
+/// lane stays empty.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DrawInstanceOverride {
+    /// Linear RGBA multiplier. `None` leaves the material's color.
+    pub tint: Option<[f32; 4]>,
+    /// Scale on the material's emissive color. 1 leaves it unchanged. See the struct docs.
+    pub emissive_scale: f32,
+    /// Stored roughness. Not shaded and not packed into the object block.
+    pub roughness: Option<f32>,
+    /// Stored metallic. Not shaded and not packed into the object block.
+    pub metallic: Option<f32>,
+}
+
+impl Default for DrawInstanceOverride {
+    fn default() -> Self {
+        Self {
+            tint: None,
+            emissive_scale: 1.0,
+            roughness: None,
+            metallic: None,
+        }
+    }
+}
+
+impl DrawInstanceOverride {
+    /// No tint, no stored scalars, and an emissive scale of 1 (a non-finite scale counts as 1).
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        self.tint.is_none()
+            && self.roughness.is_none()
+            && self.metallic.is_none()
+            && (!self.emissive_scale.is_finite() || (self.emissive_scale - 1.0).abs() <= f32::EPSILON)
+    }
+
+    /// Tint or an emissive scale above 1: the override can change the picture.
+    #[must_use]
+    pub fn changes_picture(&self) -> bool {
+        self.tint.is_some() || (self.emissive_scale.is_finite() && self.emissive_scale > 1.0)
+    }
+
+    /// The [`RenderOverride`] this instance draws with on `material`.
+    ///
+    /// Roughness and metallic are not copied onto it. The emissive color is the additive
+    /// extra described on [`DrawInstanceOverride`], or `None` when the scale does not add light.
+    #[must_use]
+    pub fn to_render_override(&self, material: &CpuMaterial) -> RenderOverride {
+        let mut emissive = None;
+        if self.emissive_scale.is_finite() && self.emissive_scale > 1.0 {
+            let gain = self.emissive_scale - 1.0;
+            let intensity = material.emissive_intensity;
+            let extra = [
+                (gain * material.emissive[0] * intensity).clamp(0.0, 1.0),
+                (gain * material.emissive[1] * intensity).clamp(0.0, 1.0),
+                (gain * material.emissive[2] * intensity).clamp(0.0, 1.0),
+            ];
+            if extra.iter().any(|channel| *channel > 0.0) {
+                emissive = Some(extra);
+            }
+        }
+        RenderOverride {
+            tint: self.tint,
+            emissive,
+            ..RenderOverride::default()
+        }
+    }
+}
 
 /// Salt of [`DrawKey::object_key`], so a draw-list key and the same number used as an object key
 /// elsewhere (an entity's bits, a scatter instance) do not land on one cache slot.
@@ -159,6 +243,9 @@ pub struct KeyedDraw {
     /// Bounds on the shadow draw's LOD (as a [`crate::ShadowLodHint`] on an entity); `None`
     /// keeps the selected shadow LOD.
     pub shadow_lod_hint: Option<crate::ShadowLodHint>,
+    /// Per-instance tint and emissive scale. The default leaves the shared material as it is
+    /// (ADR-16440).
+    pub override_draw: DrawInstanceOverride,
 }
 
 impl KeyedDraw {
@@ -181,6 +268,7 @@ impl KeyedDraw {
             lod_chain: None,
             lod_bias: 1.0,
             shadow_lod_hint: None,
+            override_draw: DrawInstanceOverride::default(),
         }
     }
 
@@ -261,6 +349,15 @@ impl KeyedDraw {
         self
     }
 
+    /// With per-instance `override_draw` (tint, emissive scale, stored roughness and metallic).
+    ///
+    /// The mesh stays on `self.material`. See [`DrawInstanceOverride`].
+    #[must_use]
+    pub fn with_override(mut self, override_draw: DrawInstanceOverride) -> Self {
+        self.override_draw = override_draw;
+        self
+    }
+
     /// Whether extraction draws it: visible, and a mesh with triangles (or a counted asset
     /// stand-in, which draws its upload).
     fn drawable(&self) -> bool {
@@ -307,6 +404,8 @@ pub struct DrawListStats {
     pub extracted: usize,
     /// Extractions that read the list since it was created.
     pub extractions: u64,
+    /// Items whose [`KeyedDraw::override_draw`] is set (tint, emissive scale, roughness or metallic).
+    pub overrides: usize,
 }
 
 /// What the last [`crate::select_mesh_lods`] run did with the list's chained draws (ADR-8457,
@@ -547,8 +646,44 @@ impl DrawList {
             stats.chained += usize::from(item.lod_chain.as_ref().is_some_and(|c| c.levels.len() >= 2));
             stats.local_casters += usize::from(matches!(item.shadow, ShadowCast::Local { .. }));
             stats.shadow_off += usize::from(item.shadow == ShadowCast::Off);
+            stats.overrides += usize::from(!item.override_draw.is_unset());
         }
         stats
+    }
+
+    /// Whether any drawable item has a tint or an emissive scale above 1.
+    #[must_use]
+    pub fn has_picture_overrides(&self) -> bool {
+        self.items
+            .values()
+            .any(|slot| slot.item.drawable() && slot.item.override_draw.changes_picture())
+    }
+
+    /// Object keys of drawable items whose override changes the picture, in key order.
+    ///
+    /// An item whose packed override is the identity (a scale that adds no light, or only
+    /// stored roughness and metallic) is left out. `present` keys are left out too, so an
+    /// entity override at the same object key wins.
+    pub fn append_render_overrides(
+        &self,
+        present: &std::collections::HashSet<u64>,
+        out: &mut Vec<(u64, RenderOverride)>,
+    ) {
+        for (key, slot) in &self.items {
+            let item = &slot.item;
+            if !item.drawable() || !item.override_draw.changes_picture() {
+                continue;
+            }
+            let over = item.override_draw.to_render_override(&item.material);
+            if over.is_identity() {
+                continue;
+            }
+            let object = key.object_key();
+            if present.contains(&object) {
+                continue;
+            }
+            out.push((object, over));
+        }
     }
 
     /// What the last [`crate::select_mesh_lods`] run did with the chained items (all zero before
@@ -655,6 +790,74 @@ mod tests {
         assert_eq!(backward.extend_extracted(&mut b), 50);
         let keys = |v: &[ExtractedMesh]| v.iter().map(|m| m.object_key_xor).collect::<Vec<_>>();
         assert_eq!(keys(&a), keys(&b));
+    }
+
+    #[test]
+    fn an_override_keeps_the_shared_material_and_packs_the_added_emissive() {
+        let mesh = triangle();
+        let factors = CpuMaterial {
+            emissive: [0.2, 0.0, 0.0],
+            emissive_intensity: 2.0,
+            ..CpuMaterial::default()
+        };
+        let material = Arc::new(factors);
+        let tinted = DrawInstanceOverride {
+            tint: Some([0.25, 0.5, 1.0, 1.0]),
+            ..DrawInstanceOverride::default()
+        };
+        let item = item(&mesh, &material).with_override(tinted);
+        assert!(Arc::ptr_eq(&item.material, &material));
+        let packed = item.override_draw.to_render_override(&item.material);
+        assert_ne!(packed.pack(), [0, 0]);
+        assert!(packed.emissive.is_none(), "a tint does not invent emissive");
+
+        let scaled = DrawInstanceOverride {
+            emissive_scale: 3.0,
+            roughness: Some(0.1),
+            metallic: Some(1.0),
+            ..DrawInstanceOverride::default()
+        };
+        let glow = item.clone().with_override(scaled);
+        assert!(Arc::ptr_eq(&glow.material, &material));
+        let over = glow.override_draw.to_render_override(&glow.material);
+        assert_eq!(over.emissive, Some([0.8, 0.0, 0.0]));
+        assert_eq!(
+            over.pack()[0],
+            RenderOverride {
+                emissive: Some([0.8, 0.0, 0.0]),
+                ..RenderOverride::default()
+            }
+            .pack()[0]
+        );
+        let dimmed = DrawInstanceOverride {
+            emissive_scale: 0.25,
+            ..DrawInstanceOverride::default()
+        };
+        assert!(dimmed.to_render_override(&material).emissive.is_none());
+        assert!(!dimmed.is_unset());
+        let stored = DrawInstanceOverride {
+            roughness: Some(0.2),
+            metallic: Some(0.0),
+            ..DrawInstanceOverride::default()
+        };
+        assert_eq!(stored.to_render_override(&material).pack(), [0, 0]);
+        assert!(!stored.is_unset());
+
+        let mut list = DrawList::new();
+        list.insert(DrawKey(4), glow);
+        list.insert(DrawKey(9), item);
+        let mut keys = Vec::new();
+        list.append_render_overrides(&std::collections::HashSet::new(), &mut keys);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].0, DrawKey(4).object_key());
+        assert_eq!(keys[1].0, DrawKey(9).object_key());
+        let mut present = std::collections::HashSet::new();
+        present.insert(DrawKey(4).object_key());
+        let mut kept = Vec::new();
+        list.append_render_overrides(&present, &mut kept);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, DrawKey(9).object_key());
+        assert_eq!(list.stats().overrides, 2);
     }
 
     #[test]

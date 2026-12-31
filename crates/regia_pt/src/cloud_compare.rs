@@ -256,6 +256,7 @@ fn trace_settings(size: &CloudTraceSize, max_bounces: u32) -> PtSettings {
         rr_start: max_bounces,
         jitter: true,
         samples_per_submit: 8,
+        pick_light: Default::default(),
     }
 }
 
@@ -586,18 +587,18 @@ pub fn light_terms(
     })
 }
 
-/// The field of `case` traced with the raster march's own parameters: its albedo and first-octave
-/// phase, so the only differences left are the march's approximations.
+/// The field of `case` traced with the raster march's own parameters: its albedo and the Mie
+/// droplet phase, so the only differences left are the march's approximations.
 #[must_use]
 pub fn raster_parameters_field(case: &CloudCase, light: &CompareLight) -> PtCloudField {
     PtCloudField {
         albedo: regia_render::CLOUD_MARCH_ALBEDO,
-        phase: PtCloudPhase::RASTER_DUAL_LOBE,
+        phase: PtCloudPhase::mie(case.settings.droplet_diameter_um),
         ..PtCloudField::from_settings(case.settings, light.planet_radius_m)
     }
 }
 
-/// The field of `case` traced as water droplets are: albedo 1, one lobe of asymmetry 0.85.
+/// The field of `case` traced as water droplets are: albedo 1, the Mie droplet phase.
 #[must_use]
 pub fn physical_field(case: &CloudCase, light: &CompareLight) -> PtCloudField {
     PtCloudField::from_settings(case.settings, light.planet_radius_m)
@@ -1249,6 +1250,7 @@ pub fn deck_bounce(
         rr_start: max_bounces,
         jitter: true,
         samples_per_submit: 16,
+        pick_light: Default::default(),
     };
     let deck = uniform_deck(tau);
     let e = |albedo: f32, sun: Option<PtSun>, sky: Option<f32>| {
@@ -1374,6 +1376,7 @@ pub fn fog_under_clouds(
             rr_start: bounces,
             jitter: true,
             samples_per_submit: 16,
+            pick_light: Default::default(),
         };
         let image = tracer.render(&scene, &settings)?;
         Ok(mean(&image.beauty.iter().map(|c| lum(*c)).collect::<Vec<_>>()))

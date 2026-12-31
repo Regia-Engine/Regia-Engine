@@ -16,9 +16,9 @@
 //!    [`poll_fast_exit`]: each flush job ([`ExitHooks::add_flush`]: the pipeline cache, a save, a
 //!    network leave) runs on its own thread, all in parallel, inside
 //!    [`FastExitSettings::flush_budget`]; the files registered with [`keep_file_on_fast_exit`] are
-//!    synced to disk. A job still running at the budget is left; it ends with the process, and a
-//!    quit that asked for code 0 ends with [`FastExitSettings::deadline_exit_code`] instead: what
-//!    had to persist may not have (ADR-11044).
+//!    synced to disk. A job still running at the budget is left; it ends with the process. When one
+//!    was left, or a kept file could not be synced, a quit that asked for code 0 ends with
+//!    [`FastExitSettings::deadline_exit_code`] instead: what had to persist may not have (ADR-11044).
 //! 3. Logs and stdio are flushed (bounded) and the process ends with `_exit` (Linux, macOS,
 //!    Android) or `TerminateProcess` (Windows): no world, renderer or device is dropped. The
 //!    kernel frees the memory (swapped pages without reading them back) and the GPU driver frees
@@ -29,8 +29,8 @@
 
 use regia_core::clock::Instant;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use regia_app::prelude::*;
@@ -80,7 +80,8 @@ pub struct FastExitSettings {
     /// (exit code [`FastExitSettings::deadline_exit_code`]). Default 3 s; `None` arms no deadline
     /// (in-process tests).
     pub hard_deadline: Option<Duration>,
-    /// The hard deadline's exit code, distinct from a crash and from the device-lost code (3).
+    /// The hard deadline's exit code, distinct from a crash and from the device-lost code (3). `0` is
+    /// replaced by [`FAST_EXIT_DEADLINE_CODE`]: an exit cut short is not a success (ADR-11044).
     /// Default [`FAST_EXIT_DEADLINE_CODE`].
     pub deadline_exit_code: i32,
 }
@@ -159,7 +160,9 @@ impl ExitHooks {
 static KEPT_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// A file the player's actions wrote (settings, key map, a save): the fast exit syncs it to disk
-/// during its flush, so a hard reset right after quitting cannot lose it. Listed once per path.
+/// during its flush, so a hard reset right after quitting cannot lose it. A file that is there and
+/// cannot be synced turns a quit's code 0 into [`FastExitSettings::deadline_exit_code`]; one removed
+/// since is skipped. Listed once per path.
 pub fn keep_file_on_fast_exit(path: &Path) {
     let mut kept = KEPT_FILES
         .lock()
@@ -204,7 +207,10 @@ pub fn request_fast_exit(world: &mut World, code: i32, reason: &str, delay_frame
     crate::lifeline::begin_exit(world, settings.hard_deadline, settings.deadline_exit_code);
     if let Some(deadline) = settings.hard_deadline {
         // Never disarmed: it also covers a flush job or an exit that blocks.
-        let _ = crate::exit::arm_exit_watchdog(deadline, settings.deadline_exit_code);
+        let _ = crate::exit::arm_exit_watchdog(
+            deadline,
+            crate::exit::interrupted_exit_code(settings.deadline_exit_code),
+        );
     }
     let hidden = match world.get_resource::<WindowHandles>() {
         Some(handles) => hide_windows(handles.iter().map(|(_, w)| &**w as &dyn HideableWindow)),
@@ -363,6 +369,18 @@ pub fn run_bounded(jobs: Vec<(&'static str, FlushJob)>, budget: Duration) -> Vec
     outcomes
 }
 
+/// Syncs a kept file to disk. A file removed since it was registered has nothing to sync.
+fn sync_kept_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    // `FlushFileBuffers` needs a handle opened for writing; `fsync` takes a read-only one.
+    options.read(true).write(cfg!(windows));
+    match options.open(path) {
+        Ok(file) => file.sync_all(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// The flush of a requested fast exit: builds every flush job on this thread
 /// ([`ExitHooks::add_flush`]), adds the sync of the kept files, and runs them in parallel inside
 /// the budget. Does not end the process ([`finish_fast_exit`] does); a custom host or a test calls
@@ -387,14 +405,15 @@ pub fn run_fast_exit_flush(world: &mut World) -> Option<FastExitReport> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let unsynced = Arc::new(AtomicBool::new(false));
     if !kept.is_empty() {
+        let unsynced = Arc::clone(&unsynced);
         jobs.push((
             "fsync",
             Box::new(move || {
                 for path in kept {
-                    if let Ok(file) = std::fs::File::open(&path)
-                        && let Err(err) = file.sync_all()
-                    {
+                    if let Err(err) = sync_kept_file(&path) {
+                        unsynced.store(true, Ordering::Release);
                         tracing::warn!(target: "regia_platform", "regia fast exit: sync {}: {err}", path.display());
                     }
                 }
@@ -403,19 +422,24 @@ pub fn run_fast_exit_flush(world: &mut World) -> Option<FastExitReport> {
     }
     let flush = run_bounded(jobs, settings.flush_budget);
     let mut request = request;
-    // A save left unfinished is not a successful quit (ADR-11044).
-    if request.code == 0 && flush.iter().any(|o| !o.done) {
-        request.code = if settings.deadline_exit_code == 0 {
-            FAST_EXIT_DEADLINE_CODE
+    // A save left unfinished or not on disk is not a successful quit (ADR-11044).
+    let unfinished = flush.iter().any(|o| !o.done);
+    if request.code == 0 && (unfinished || unsynced.load(Ordering::Acquire)) {
+        request.code = crate::exit::interrupted_exit_code(settings.deadline_exit_code);
+        if unfinished {
+            tracing::warn!(
+                target: "regia_platform",
+                "regia fast exit: a flush job did not finish inside its {} ms budget; exiting with failure code {}",
+                settings.flush_budget.as_millis(),
+                request.code
+            );
         } else {
-            settings.deadline_exit_code
-        };
-        tracing::warn!(
-            target: "regia_platform",
-            "regia fast exit: a flush job did not finish inside its {} ms budget; exiting with failure code {}",
-            settings.flush_budget.as_millis(),
-            request.code
-        );
+            tracing::warn!(
+                target: "regia_platform",
+                "regia fast exit: a kept file is not on disk; exiting with failure code {}",
+                request.code
+            );
+        }
     }
     let report = FastExitReport {
         request,
@@ -512,8 +536,7 @@ pub fn fast_exit_due(app: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 

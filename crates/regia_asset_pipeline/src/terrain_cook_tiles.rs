@@ -135,33 +135,55 @@ pub(super) fn tile_set_files(path: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// BLAKE3 of a file, streamed (a tile's bytes are never held whole for hashing).
-pub(super) fn file_blake3(path: &Path) -> std::io::Result<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(std::fs::File::open(path)?)?;
-    Ok(*hasher.finalize().as_bytes())
-}
-
-fn read_tile_file(dir: &Path, tile: &SourceTileRef, limits: ImportLimits) -> Result<Vec<u8>, SourceError> {
-    let path = dir.join(&tile.path);
-    let io =
-        |e: std::io::Error| SourceError(format!("height_io_read: tile {} ({}): {e}", tile.id(), tile.path));
-    // A symlink must not pull a file from outside the descriptor's folder.
+/// Opens the tile file at `path` of the descriptor in `dir`; `shown` names it in errors. Only a
+/// regular file inside `dir` is opened: a symlink must not pull in a file from elsewhere.
+fn open_tile_file(dir: &Path, path: &Path, shown: &str) -> Result<std::fs::File, SourceError> {
+    let io = |e: std::io::Error| SourceError(format!("height_io_read: tile {shown}: {e}"));
     let root = dir.canonicalize().map_err(io)?;
     let real = path.canonicalize().map_err(io)?;
     if !real.starts_with(&root) {
         return Err(SourceError(format!(
-            "terrain_tiles_path: tile {} ({}) resolves outside the descriptor's folder",
-            tile.id(),
-            tile.path
+            "terrain_tiles_path: tile {shown} resolves outside the descriptor's folder"
         )));
     }
+    if !real.is_file() {
+        return Err(io(std::io::Error::other("not a regular file")));
+    }
+    std::fs::File::open(&real).map_err(io)
+}
+
+fn tile_label(tile: &SourceTileRef) -> String {
+    format!("{} ({})", tile.id(), tile.path)
+}
+
+/// BLAKE3 of a tile file, streamed (a tile's bytes are never held whole for hashing). The file is
+/// held to the rules the cook reads it by: inside `dir` and at most [`ImportLimits::max_bytes`].
+///
+/// # Errors
+///
+/// [`TerrainCookError::SourceTiles`] when the file is refused or cannot be read.
+pub(super) fn file_blake3(dir: &Path, path: &Path, shown: &str) -> Result<[u8; 32], TerrainCookError> {
+    let max = ImportLimits::default().max_bytes as u64;
+    let file = open_tile_file(dir, path, shown).map_err(source_err)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_reader(file.take(max + 1))
+        .map_err(|e| TerrainCookError::SourceTiles(format!("height_io_read: tile {shown}: {e}")))?;
+    if hasher.count() > max {
+        return Err(TerrainCookError::SourceTiles(format!(
+            "height_source_limit_bytes: tile {shown} is larger than {max} bytes"
+        )));
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn read_tile_file(dir: &Path, tile: &SourceTileRef, limits: ImportLimits) -> Result<Vec<u8>, SourceError> {
+    let shown = tile_label(tile);
     let mut bytes = Vec::new();
-    std::fs::File::open(&real)
-        .map_err(io)?
+    open_tile_file(dir, &dir.join(&tile.path), &shown)?
         .take(limits.max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(io)?;
+        .map_err(|e| SourceError(format!("height_io_read: tile {shown}: {e}")))?;
     Ok(bytes)
 }
 
@@ -194,7 +216,8 @@ fn previous_cook(
     if !same_shape {
         return None;
     }
-    let file = std::fs::read(cache_dir.join(cooked_file_name(heightfield_asset_id(map_id)))).ok()?;
+    let file =
+        regia_asset::cook_set::read(&cache_dir.join(cooked_file_name(heightfield_asset_id(map_id)))).ok()?;
     if hex(blake3::hash(&file).as_bytes()) != old.cooked_blake3 {
         return None;
     }
@@ -236,9 +259,7 @@ pub fn cook_tile_set_heightfield(
 
     let mut tiles = Vec::with_capacity(descriptor.tiles().len());
     for tile in descriptor.tiles() {
-        let digest = file_blake3(&dir.join(&tile.path)).map_err(|e| {
-            TerrainCookError::SourceTiles(format!("height_io_read: tile {} ({}): {e}", tile.id(), tile.path))
-        })?;
+        let digest = file_blake3(dir, &dir.join(&tile.path), &tile_label(tile))?;
         tiles.push(EvidenceTile {
             path: tile.path.clone(),
             origin: tile.origin,
@@ -323,7 +344,8 @@ pub fn cook_tile_set_heightfield(
     // Publish: the `.fckd` first, then the evidence naming its hash (a crash between the two
     // leaves evidence that no longer matches, so the next cook rebuilds everything).
     let (_, bytes) = write_tiled_heightfield_cooked(map_id, &tiled, cache_dir)?;
-    let written = std::fs::read(cache_dir.join(cooked_file_name(heightfield_asset_id(map_id))))?;
+    let written =
+        regia_asset::cook_set::read(&cache_dir.join(cooked_file_name(heightfield_asset_id(map_id))))?;
     evidence.cooked_blake3 = hex(blake3::hash(&written).as_bytes());
     let evidence_file = evidence_path(cache_dir, map_id);
     if let Some(parent) = evidence_file.parent() {

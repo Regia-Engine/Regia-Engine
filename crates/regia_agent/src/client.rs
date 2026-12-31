@@ -13,6 +13,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::platform::LocalStream;
 use crate::protocol::{Request, Response, RpcError};
+use crate::server::DeadlineStream;
 
 /// Client errors.
 #[derive(Debug, thiserror::Error)]
@@ -49,22 +50,39 @@ fn upgrade_within(
     request: tungstenite::handshake::client::Request,
     stream: TcpStream,
     deadline: std::time::Duration,
-) -> Result<WebSocket<TcpStream>, ClientError> {
+) -> Result<WebSocket<DeadlineStream>, ClientError> {
     let connection = |e: std::io::Error| ClientError::Connection(e.to_string());
-    stream.set_read_timeout(Some(deadline)).map_err(connection)?;
     stream.set_write_timeout(Some(deadline)).map_err(connection)?;
-    let (socket, _) =
-        tungstenite::client(request, stream).map_err(|e| ClientError::Connection(e.to_string()))?;
-    socket.get_ref().set_read_timeout(None).map_err(connection)?;
-    socket.get_ref().set_write_timeout(None).map_err(connection)?;
+    let stream = DeadlineStream::new(stream, deadline);
+    let (mut socket, _) = tungstenite::client(request, stream).map_err(|e| refused_upgrade(&e))?;
+    socket.get_mut().end_handshake().map_err(connection)?;
+    socket
+        .get_ref()
+        .socket()
+        .set_write_timeout(None)
+        .map_err(connection)?;
     Ok(socket)
+}
+
+/// A failed upgrade, with the reason the server put in the answer's body (over the connection cap:
+/// `too_many_connections: …`).
+fn refused_upgrade(
+    err: &tungstenite::HandshakeError<tungstenite::ClientHandshake<DeadlineStream>>,
+) -> ClientError {
+    if let tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) = err
+        && let Some(body) = response.body()
+        && !body.is_empty()
+    {
+        return ClientError::Connection(format!("{err}: {}", String::from_utf8_lossy(body)));
+    }
+    ClientError::Connection(err.to_string())
 }
 
 /// The wire the connection rides on. Both transports carry the same JSON-RPC text messages.
 enum Transport {
     // The socket is by far the larger variant; box it so `Client` stays small in the local
     // case.
-    WebSocket(Box<WebSocket<TcpStream>>),
+    WebSocket(Box<WebSocket<DeadlineStream>>),
     Local(LocalStream),
 }
 
@@ -73,6 +91,10 @@ pub struct Client {
     transport: Transport,
     next_id: u64,
 }
+
+/// How long a TCP connect to a device on the local network may take: a sleeping radio answers late,
+/// so this is longer than [`crate::server::HANDSHAKE_TIMEOUT`].
+const REMOTE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Client {
     /// Connects to `url` (e.g. `ws://127.0.0.1:41234`) with a bearer token.
@@ -97,8 +119,7 @@ impl Client {
         let stream = TcpStream::connect((connection_host(&host), port))
             .map_err(|e| ClientError::Connection(e.to_string()))?;
         let _ = stream.set_nodelay(true);
-        let (socket, _) =
-            tungstenite::client(request, stream).map_err(|e| ClientError::Connection(e.to_string()))?;
+        let socket = upgrade_within(request, stream, crate::server::HANDSHAKE_TIMEOUT)?;
         Ok(Self {
             transport: Transport::WebSocket(Box::new(socket)),
             next_id: 1,
@@ -114,8 +135,8 @@ impl Client {
     /// # Errors
     ///
     /// [`ClientError::Connection`] for a non-private address, a TCP connect or WebSocket upgrade
-    /// that does not finish within [`crate::server::HANDSHAKE_TIMEOUT`] each, or a refused
-    /// handshake (wrong token, or this host is not the launch's dev host).
+    /// that does not finish in time (10 s for the connect, [`crate::server::HANDSHAKE_TIMEOUT`]
+    /// for the upgrade), or a refused handshake (wrong token, or this host is not the launch's dev host).
     pub fn connect_remote(addr: std::net::SocketAddr, token: &str) -> Result<Self, ClientError> {
         if !regia_framework::dev_launch::is_private_lan_address(addr.ip()) {
             return Err(ClientError::Connection(format!(
@@ -129,7 +150,7 @@ impl Client {
             .parse()
             .map_err(|_| ClientError::Connection("bad token".into()))?;
         request.headers_mut().insert("authorization", auth);
-        let stream = TcpStream::connect_timeout(&addr, crate::server::HANDSHAKE_TIMEOUT)
+        let stream = TcpStream::connect_timeout(&addr, REMOTE_CONNECT_TIMEOUT)
             .map_err(|e| ClientError::Connection(e.to_string()))?;
         let _ = stream.set_nodelay(true);
         let socket = upgrade_within(request, stream, crate::server::HANDSHAKE_TIMEOUT)?;
@@ -169,8 +190,9 @@ impl Client {
                 .map_err(connection)?;
         stream.set_read_timeout(None).map_err(connection)?;
         if !handshake_accepted(answer.as_deref()) {
+            let why = refusal_reason(answer.as_deref()).unwrap_or_else(|| "refused the bearer token".into());
             return Err(ClientError::Connection(format!(
-                "the local transport at `{address}` refused the bearer token"
+                "the local transport at `{address}` {why}"
             )));
         }
         Ok(Self {
@@ -193,6 +215,7 @@ impl Client {
         match &mut self.transport {
             Transport::WebSocket(socket) => socket
                 .get_ref()
+                .socket()
                 .set_read_timeout(timeout)
                 .map_err(|e| ClientError::Connection(e.to_string())),
             Transport::Local(stream) => stream
@@ -229,6 +252,19 @@ impl Client {
             }
         }
         Self::connect(&endpoint.url, &token)
+    }
+
+    /// Connects using the assistant credential minted by setup connect.
+    /// This path never falls back to the ordinary project token.
+    pub fn connect_assistant(project_dir: &Path) -> Result<Self, ClientError> {
+        let dir = crate::endpoint::agent_dir(project_dir);
+        let (endpoint, _) = crate::endpoint::read(&dir).map_err(|source| ClientError::NoEndpoint {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        let token = crate::endpoint::read_assistant_token(&dir)
+            .map_err(|e| ClientError::Connection(e.to_string()))?;
+        Self::connect(&endpoint.url, token.trim())
     }
 
     /// Connects a launched editor tool (ADR-1523, `book/agents/editor-tools.md`) to the scoped
@@ -280,8 +316,12 @@ impl Client {
                         return Err(ClientError::TimedOut);
                     }
                     Ok(Message::Text(text)) => Some(text.as_str().to_string()),
-                    Ok(Message::Close(_)) => {
-                        return Err(ClientError::Connection("server closed the connection".into()));
+                    Ok(Message::Close(frame)) => {
+                        let mut why = String::from("server closed the connection");
+                        if let Some(frame) = frame.filter(|frame| !frame.reason.is_empty()) {
+                            why.push_str(&format!(" ({})", frame.reason.as_str()));
+                        }
+                        return Err(ClientError::Connection(why));
                     }
                     Err(e) => return Err(ClientError::Connection(e.to_string())),
                     _ => None, // ping/pong handled by tungstenite
@@ -319,6 +359,21 @@ impl Client {
             return Ok(response.result.unwrap_or(Value::Null));
         }
     }
+}
+
+/// Why the server refused the connection, when its answer names a reason other than the token
+/// (over the connection cap: `too_many_connections`).
+fn refusal_reason(answer: Option<&str>) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        code: String,
+        message: String,
+    }
+    let refusal: Refusal = serde_json::from_str(answer?).ok()?;
+    Some(format!(
+        "refused the connection: {}: {}",
+        refusal.code, refusal.message
+    ))
 }
 
 /// Whether the server's handshake answer accepts the token: exactly one JSON object with

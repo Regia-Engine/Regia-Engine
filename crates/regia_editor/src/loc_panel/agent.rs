@@ -3,8 +3,9 @@
 //! `editor.loc_table`, `editor.loc_set`, `editor.loc_gather`, `editor.loc_usages`, `editor.loc_pseudo`,
 //! `editor.loc_export` and `editor.loc_import` (ADR-7677), `editor.loc_compile`, `editor.loc_set_comment` and
 //! `editor.preview_locale` (ADR-7855), `editor.loc_variants`, `editor.loc_variant_create`, `editor.loc_keys`,
-//! `editor.loc_key_new` and `editor.loc_key_pick` (ADR-13389), and `editor.loc_text_pick` (ADR-13377). Each calls
-//! the function the panel's buttons or the Inspector's key tools call.
+//! `editor.loc_key_new` and `editor.loc_key_pick` (ADR-13389), and `editor.loc_text_pick` (ADR-13377), and
+//! `editor.loc_draft_set`, `editor.loc_draft_promote` and `editor.loc_draft_discard` (ADR-16755). Each calls the
+//! function the panel's buttons or the Inspector's key tools call.
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -41,7 +42,33 @@ fn cell_json(cell: &Cell) -> Value {
         "file": cell.file,
         "line": cell.line,
         "long": cell.long,
+        "draft": cell.draft.as_ref().map(|d| json!({
+            "text": d.text,
+            "origin": d.origin.as_str(),
+            "stale": d.stale,
+            "file": d.file,
+            "line": d.line,
+        })),
     })
+}
+
+/// The required array of strings `name`.
+fn string_list(params: &Value, name: &str) -> Result<Vec<String>, RpcError> {
+    let bad = || RpcError::invalid_params(format!("`{name}` must be an array of strings"));
+    params
+        .get(name)
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned).ok_or_else(bad))
+        .collect()
+}
+
+fn warnings_json(warnings: &[(String, String)]) -> Vec<Value> {
+    warnings
+        .iter()
+        .map(|(code, message)| json!({ "code": code, "message": message }))
+        .collect()
 }
 
 /// `editor.loc_table`.
@@ -176,7 +203,61 @@ fn loc_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "file": out.file,
         "created": out.created,
         "changed": out.changed,
-        "warnings": out.warnings.iter().map(|(c, m)| json!({ "code": c, "message": m })).collect::<Vec<_>>(),
+        "warnings": warnings_json(&out.warnings),
+        "undo_depth": undo_depth,
+    }))
+}
+
+/// `editor.loc_draft_set`.
+fn loc_draft_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let key = str_param(params, "key")?.to_owned();
+    let locale = str_param(params, "locale")?.to_owned();
+    let text = str_param(params, "text")?.to_owned();
+    let origin = match params.get("origin") {
+        None | Some(Value::Null) => regia_ui::loc_po::DraftOrigin::Machine,
+        Some(Value::String(name)) => super::drafts::parse_origin(name).map_err(|e| rpc(&e))?,
+        Some(_) => return Err(RpcError::invalid_params("`origin` must be a string")),
+    };
+    let out = super::drafts::set_draft(world, &key, &locale, &text, origin).map_err(|e| rpc(&e))?;
+    let undo_depth = world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth);
+    Ok(json!({
+        "key": key,
+        "locale": locale,
+        "file": out.file,
+        "created": out.created,
+        "changed": out.changed,
+        "origin": origin.as_str(),
+        "warnings": warnings_json(&out.warnings),
+        "undo_depth": undo_depth,
+    }))
+}
+
+/// `editor.loc_draft_promote`.
+fn loc_draft_promote(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let locale = str_param(params, "locale")?.to_owned();
+    let keys = string_list(params, "keys")?;
+    let allow_stale = opt_bool(params, "allow_stale")?.unwrap_or(false);
+    let out = super::drafts::promote(world, &locale, &keys, allow_stale).map_err(|e| rpc(&e))?;
+    let undo_depth = world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth);
+    Ok(json!({
+        "locale": locale,
+        "promoted": out.keys,
+        "files": out.files,
+        "warnings": warnings_json(&out.warnings),
+        "undo_depth": undo_depth,
+    }))
+}
+
+/// `editor.loc_draft_discard`.
+fn loc_draft_discard(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let locale = str_param(params, "locale")?.to_owned();
+    let keys = string_list(params, "keys")?;
+    let out = super::drafts::discard(world, &locale, &keys).map_err(|e| rpc(&e))?;
+    let undo_depth = world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth);
+    Ok(json!({
+        "locale": locale,
+        "discarded": out.keys,
+        "files": out.files,
         "undo_depth": undo_depth,
     }))
 }
@@ -428,13 +509,14 @@ const TABLE_PARAMS: &[ParamSchema] = &[
         "filter",
         "string",
         false,
-        "all (default) | missing | untranslated | stale | long: rows where a shown target locale matches.",
+        "all (default) | missing | untranslated (drafts included) | draft | stale | long: rows where a shown \
+         target locale matches.",
     ),
     param(
         "search",
         "string",
         false,
-        "Case-insensitive text in the key, the source text or a shown translation.",
+        "Case-insensitive text in the key, the source text, a shown translation or its draft.",
     ),
     param(
         "long_ratio",
@@ -766,7 +848,7 @@ fn loc_key_pick(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             .map_err(|e| RpcError::invalid_params(e.to_string()))?;
     // Agent edits are discrete steps: never merged into a neighboring edit.
     command.coalesce = false;
-    crate::command::EditorCommand::apply(&mut command, world);
+    crate::command::EditorCommand::apply_or_unwind(&mut command, world);
     let undo_depth = crate::undo_agent::push_discrete(world, Box::new(command));
     let viewport_text = world
         .get_resource::<regia_ui::localization::Localization>()
@@ -875,6 +957,49 @@ const TEXT_PICK_PARAMS: &[ParamSchema] = &[
     ),
 ];
 
+const DRAFT_SET_PARAMS: &[ParamSchema] = &[
+    param(
+        "key",
+        "string",
+        true,
+        "The message key; the source locale must define it.",
+    ),
+    param("locale", "string", true, "The target locale."),
+    param(
+        "text",
+        "string",
+        true,
+        "The draft translation (a Fluent value; may be multi-line).",
+    ),
+    param(
+        "origin",
+        "string",
+        false,
+        "Who wrote it: `machine` (default) or `human`.",
+    ),
+];
+
+const DRAFT_PROMOTE_PARAMS: &[ParamSchema] = &[
+    param("locale", "string", true, "The target locale."),
+    param(
+        "keys",
+        "array",
+        true,
+        "The message keys whose drafts a reviewer accepts.",
+    ),
+    param(
+        "allow_stale",
+        "boolean",
+        false,
+        "Also promote drafts made against another source text (default false: they are refused).",
+    ),
+];
+
+const DRAFT_DISCARD_PARAMS: &[ParamSchema] = &[
+    param("locale", "string", true, "The target locale."),
+    param("keys", "array", true, "The message keys whose drafts to remove."),
+];
+
 /// The Localization panel's agent surface.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
@@ -884,10 +1009,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.loc_table",
                 tool: "loc_table",
                 description: "The Localization panel's key-by-locale table: each cell's state (source, translated, stale, \
-                    placeholder, missing), text, file and line; per-locale coverage; filters, search and paging.",
+                    placeholder, draft, missing), text, file and line, and its unreviewed draft; per-locale coverage; \
+                    filters, search and paging.",
                 params: TABLE_PARAMS,
                 result: "{ source, locales, filter, locale, search, long_ratio, total, page, pages, page_size, rows: [{ key, \
-                    in_source, context: [line], cells: { <locale>: { state, text, file, line, long } } }], coverage: [{ locale, messages, \
+                    in_source, context: [line], cells: { <locale>: { state, text, file, line, long, \
+                    draft: { text, origin, stale, file, line } | null } } }], coverage: [{ locale, messages, \
                     translated, untranslated, placeholders, stale, percent }], issues: [{ code, locale, file, line, message }] }",
                 mutating: false,
                 permission: Permission::Read,
@@ -907,6 +1034,46 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::Assets,
             },
             loc_set as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_draft_set",
+                tool: "loc_draft_set",
+                description: "Write an unreviewed (machine or human) translation as a draft under \
+                    localization-drafts/<locale>/, outside the catalogs: the panel flags it and no build ships it \
+                    until editor.loc_draft_promote; one editor undo step.",
+                params: DRAFT_SET_PARAMS,
+                result: "{ key, locale, file, created, changed, origin, warnings: [{ code, message }], undo_depth }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            loc_draft_set as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_draft_promote",
+                tool: "loc_draft_promote",
+                description: "Accept drafts as reviewed translations: each text is written into the locale's catalog \
+                    as editor.loc_set writes it and its draft is removed, all keys or none, one editor undo step. A \
+                    draft made against another source text is refused without `allow_stale`.",
+                params: DRAFT_PROMOTE_PARAMS,
+                result: "{ locale, promoted: [key], files, warnings: [{ code, message }], undo_depth }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            loc_draft_promote as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_draft_discard",
+                tool: "loc_draft_discard",
+                description: "Remove drafts without using them; reviewed translations stay; one editor undo step.",
+                params: DRAFT_DISCARD_PARAMS,
+                result: "{ locale, discarded: [key], files, undo_depth }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            loc_draft_discard as Handler,
         ),
         (
             MethodSchema {
@@ -1103,6 +1270,34 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::EditScene,
             },
             super::text_pick::loc_text_pick as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.script_fonts",
+                tool: "script_fonts",
+                description: "Inspect, install, or uninstall the optional CJK and Indic OFL script font pack \
+                    (ADR-15348). Installed fonts load into the editor's egui fallback chain and the viewport's \
+                    TextSystem; missing-pack checks report a clear install message.",
+                params: super::script_fonts::SCRIPT_FONTS_PARAMS,
+                result: "{ action, pack_id, installed, install_dir, version, installed_fonts, missing_files?, message?, locale_check?, installed_files?, total_bytes?, removed? }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            super::script_fonts::script_fonts_method as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.font_subset",
+                tool: "font_subset",
+                description: "Subset a project font to a list of code points (ADR-16755): reports the glyphs kept, the \
+                    bytes before and after and the listed characters the font lacks, and writes the subset to `out` \
+                    when given. The source font is never written, and an existing `out` only with `overwrite`.",
+                params: super::font_subset::FONT_SUBSET_PARAMS,
+                result: "{ font: { path, mode, subset, code, glyphs_total, glyphs_kept, bytes_before, bytes_after, locales, missing }, written, warnings }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            super::font_subset::font_subset_method as Handler,
         ),
     ]
 }

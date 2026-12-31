@@ -225,7 +225,7 @@ pub fn save_form(ui: &mut egui::Ui, world: &mut World, typed: &str) {
             query = query.as_str()
         ));
         let name = ui.add(
-            egui::TextEdit::singleline(&mut form.name)
+            crate::controls::floor_singleline(ui, &mut form.name)
                 .hint_text(tr!("ed-content-chips-name-hint", "Chip name"))
                 .char_limit(MAX_NAME_CHARS),
         );
@@ -288,7 +288,10 @@ pub fn menu_items(ui: &mut egui::Ui, world: &mut World) {
             {
                 toggle_chip(world, &chip.name);
             }
-            let only = ui.small_button(tr!("ed-content-chips-only", "Only"));
+            let only = ui.add(crate::controls::floor_button(
+                ui,
+                tr!("ed-content-chips-only", "Only"),
+            ));
             let only = crate::a11y_audit::name(
                 only,
                 egui::WidgetType::Button,
@@ -301,7 +304,7 @@ pub fn menu_items(ui: &mut egui::Ui, world: &mut World) {
             if only.clicked() {
                 solo_chip(world, &chip.name);
             }
-            let delete = ui.small_button("\u{1f5d1}");
+            let delete = ui.add(crate::controls::floor_button(ui, "\u{1f5d1}"));
             let delete = crate::a11y_audit::name(
                 delete,
                 egui::WidgetType::Button,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A playing patch with constant parameters ticks without allocating, and still changes pitch
-//! when a parameter moves.
+//! when a parameter moves. A world with no patch source runs the binding sync without allocating.
 
 #![allow(unsafe_code)]
 
@@ -9,9 +9,11 @@ include!("support/alloc_count.rs");
 use std::collections::HashMap;
 
 use regia_audio::{
-    Audio, AudioPatch, AudioPatchDef, AudioSettings, PatchCurveDef, PatchKeyDef, PatchLayerDef,
-    PatchParamDef, SoundAsset, SoundClip,
+    Audio, AudioPatch, AudioPatchDef, AudioPatchSource, AudioSettings, PatchCurveDef, PatchKeyDef,
+    PatchLayerDef, PatchParamDef, SoundAsset, SoundClip, patch_binding_sync,
 };
+use regia_ecs::prelude::*;
+use regia_ecs::reflect::AppTypeRegistry;
 
 fn headless() -> Audio {
     Audio::new(&AudioSettings {
@@ -43,6 +45,7 @@ fn engine_patch() -> AudioPatch {
             max: 100.0,
             smoothing_secs: 0.08,
             binding: None,
+            derivative: None,
         }],
         layers: vec![PatchLayerDef {
             name: "engine_set".into(),
@@ -132,5 +135,58 @@ fn a_settled_patch_ticks_without_allocating_and_still_changes_pitch() {
     assert!(
         early > 0 && late > early * 3 / 2,
         "the mix still moves when speed changes (zero crossings {early} idle, {late} fast)"
+    );
+}
+
+#[test]
+fn signed_rate_on_a_changing_input_allocates_nothing_per_control_tick() {
+    let mut patch = engine_patch();
+    patch.def.version = regia_audio::PATCH_VERSION;
+    patch.def.parameters.push(PatchParamDef {
+        name: "acceleration".into(),
+        min: -1000.0,
+        max: 1000.0,
+        smoothing_secs: 0.05,
+        derivative: Some("speed".into()),
+        binding: None,
+    });
+    let mut audio = headless();
+    let id = audio.spawn_patch(patch).expect("resolved");
+    audio.tick(0.01);
+    let before = allocations();
+    for i in 0..200 {
+        audio
+            .patch_set_param(id, "speed", (i % 60) as f32)
+            .expect("speed");
+        audio.tick(0.01);
+    }
+    assert_eq!(allocations() - before, 0);
+    assert!(audio.patch_state()[0].parameters[1].value.abs() > 0.0);
+}
+
+/// With no `AudioPatchSource` in the world the binding system has nothing to do and must not build a
+/// query, whether the component was never used or its last holder was despawned.
+#[test]
+fn a_world_without_a_patch_source_syncs_bindings_without_allocating() {
+    let mut world = World::new();
+    world.insert_resource(AppTypeRegistry::default());
+    world.insert_resource(headless());
+    let syncs = |world: &mut World| {
+        patch_binding_sync(world);
+        let before = allocations();
+        for _ in 0..60 {
+            patch_binding_sync(world);
+        }
+        allocations() - before
+    };
+    let unused = syncs(&mut world);
+    assert_eq!(unused, 0, "60 syncs before any source allocated {unused} times");
+
+    let entity = world.spawn(AudioPatchSource { patch: 1 }).id();
+    assert!(world.despawn(entity));
+    let despawned = syncs(&mut world);
+    assert_eq!(
+        despawned, 0,
+        "60 syncs after the last source despawned allocated {despawned} times"
     );
 }

@@ -303,6 +303,42 @@ Params: `path` (save as; default where the document was opened). Writes the cano
 the format's writer, atomically; an unchanged document re-saves byte for byte. Returns `{ path, bytes,
 dirty }`.
 
+### `riggraph.panel`
+
+Presses one Rig Graph panel control and reads the panel's view state. The call builds the request the
+panel's button, toggle or field makes and applies it through the panel's own request runner, so a
+press from an agent and a click in the panel run the same code and leave the same document, pose,
+view state and undo history. Without `action` it only reads.
+
+| `action` | Panel control | Params |
+|---|---|---|
+| `open`, `new`, `save` | File row: **Open**, **New**, **Save** | `path` fills the File field first (`open` needs one) |
+| `select` | a control row | `control` |
+| `show` | the row's **Show <name>** box | `control`, `on` |
+| `mode` | inspector **FK** / **IK** | `control`, `mode` (`fk`, `ik`) |
+| `nudge` | inspector nudge buttons | `control`, `direction` (`-x` … `+z`): 0.05 m for an effector or pole, 10° for an FK control |
+| `reset`, `mirror` | **Reset pose**, **Mirror pose** | |
+| `mirror_follow` | **Mirror follow** | `on` |
+| `axis`, `view` | the view's axis and mode buttons | `axis` (`front`, `side`), `view` (`controls`, `bind`, `both`) |
+| `time` | **Time -** / **Time +** (0.1 s, never below 0) | `step` (`-`, `+`) |
+| `seed` | **Seed <clip>** | `clip` |
+| `preset_save`, `preset_apply`, `preset_delete` | presets row | `name` (for `preset_save` it fills the name field) |
+
+Returns `{ open, path, dirty, axis, view, selected, mirror_follow, clip_time, preset_name, hidden,
+clips, presets, pose_hash }`. Refusals use the codes in [Agent error codes](#agent-error-codes):
+`rig_not_open` (anything but `open` and `new` with no document), `bad_setting` (an unknown action or
+value), `unknown_control`, `unknown_clip`, `unknown_preset`, `duplicate_pose`, `bad_mirror`
+(`mirror_follow` with no mirror setup) and the file codes. A refused press changes nothing.
+
+```
+riggraph.panel { "action": "new", "path": "rigs/arm.riggraph.ron" }
+riggraph.panel { "action": "nudge", "control": "hand_l_ik", "direction": "+y" }   -> pose_hash changes, one undo entry
+riggraph.panel { "action": "time", "step": "+" }                                    -> clip_time 0.1
+riggraph.panel { "action": "seed", "clip": "Walk" }
+riggraph.panel { "action": "preset_save", "name": "stride" }                        -> presets ["stride"]
+riggraph.panel { "action": "save" }                                                 -> dirty false
+```
+
 ### Posing in the level viewport (ANI-05)
 
 Spec 104 § 7, ADR-13254. The Rig Graph's controls are pickable gizmos in the level viewport, the
@@ -508,6 +544,11 @@ rig_graph_panel::gesture_tests` (`riggraph_gesture_press_move_release_is_one_und
 `riggraph_gesture_center_press_on_turn_control_recovers_on_move`) and
 `riggraph_gesture_through_the_dispatcher`; the key writer's is `regia_animation --lib
 key_joint_keys_changed_channels_and_keeps_the_rest_of_the_clip`.
+The panel method's are `riggraph_panel_presses_each_control` (every action and its result),
+`riggraph_panel_refusals` (each refusal code, with nothing changed) and
+`riggraph_panel_and_the_panel_controls_leave_identical_state` (two worlds, one driven through the
+panel's request runner and one through `riggraph.panel`, compared after every step: view state,
+document, undo depth, the saved file's bytes, and an `editor.undo` on both).
 Review regressions pin refused-solve state preservation, clearing an unsaved document's Save path,
 and unchanged-write revision/undo behavior. Additional checks cover repeated values across document
 edits, the panel New helper, and an active drag plus the next solve after a refusal (ADR-10858).

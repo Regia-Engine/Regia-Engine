@@ -282,6 +282,11 @@ pub struct SpriteClipEditor {
 }
 
 impl SpriteClipEditor {
+    /// The path of the clip file the panel shows.
+    pub(crate) fn active_path(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
     /// The active clip.
     #[must_use]
     pub fn doc(&self) -> Option<&ClipDoc> {
@@ -355,6 +360,16 @@ impl SpriteClipEdit {
 }
 
 impl EditorCommand for SpriteClipEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::path(
+            crate::command::scope::SPRITE_CLIP,
+            &self.path,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         self.set(world, &self.after);
     }
@@ -505,7 +520,7 @@ pub fn edit_clip(world: &mut World, changes: &[ClipChange]) -> Result<bool, Pane
         key,
         label,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -683,7 +698,7 @@ pub fn assign_clip(world: &mut World, entity: Entity) -> Result<(), PanelError> 
     let mut group = CommandGroup::new("Assign sprite clip");
     group.push(Box::new(add_player));
     group.push(Box::new(set_sprite));
-    group.apply(world);
+    group.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(group));
@@ -721,6 +736,7 @@ fn doc_json(world: &World) -> Value {
         "offset": clip.sheet_offset,
         "spacing": clip.spacing,
         "looping": clip.looping,
+        "fps": clip.fps,
         "frame_count": clip.frames.len(),
         "cycle_ms": clip.cycle_ms(),
         "frames": clip.frames.iter().enumerate().map(|(i, f)| frame_json(clip, i, f)).collect::<Vec<_>>(),
@@ -1167,7 +1183,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 or put it on a sprite entity (one undo step).",
             params: EDIT_PARAMS,
             result: "{ open, path, dirty, saved, sheet, cell_size: [w, h], offset: [x, y], spacing: [x, y], \
-                looping, frame_count, cycle_ms, frames: [{ column, row, duration_ms, rect: [x, y, w, h], \
+                looping, fps, frame_count, cycle_ms, frames: [{ column, row, duration_ms, rect: [x, y, w, h], \
                 start_ms }], preview: { time_ms, playing, frame, rect, finished }, open_clips, undo_depth, \
                 changed?, written?, entity? }",
             mutating: true,

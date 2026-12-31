@@ -972,6 +972,7 @@ pub fn fog_for(climate: &Climate, scale: f32) -> FogSettings {
         base_height: climate.base_height,
         color: climate.fog_color,
         sky_inscatter: false,
+        ..FogSettings::default()
     }
 }
 

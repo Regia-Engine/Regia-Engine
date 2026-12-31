@@ -285,3 +285,220 @@ fn inspect_tier_through_agent(game: &Path, content: &Path, texture_id: regia_ass
     }
     client.join().expect("agent assertions");
 }
+
+fn write_profile_tier_fixture(root: &Path, extra_profiles: &str) {
+    std::fs::create_dir_all(root.join("assets/textures")).expect("textures dir");
+    std::fs::create_dir_all(root.join("assets/materials")).expect("materials dir");
+    std::fs::create_dir_all(root.join("assets/levels")).expect("levels dir");
+    std::fs::write(
+        root.join("Regia.toml"),
+        format!(
+            "[project]\nname = \"Tiers\"\nid = \"com.example.tiers\"\n\n\
+             [cook]\ntexture_quality = \"draft\"\n\n\
+             [profiles.low]\nentry_levels = [\"levels/main.level.ron\"]\n\
+             include = [\"textures/*.png\"]\ntexture_tier = \"LOW=1024\"\n\n\
+             [profiles.plain]\nentry_levels = [\"levels/main.level.ron\"]\n\
+             include = [\"textures/*.png\"]\n\n\
+             [profiles.srv]\nentry_levels = [\"levels/main.level.ron\"]\n\
+             target = \"server\"\ntexture_tier = \"LOW=1024\"\n\
+             {extra_profiles}"
+        ),
+    )
+    .expect("Regia.toml");
+    for (name, edge) in [("large.png", 2048_u32), ("small.png", 64)] {
+        let rgba = [75_u8, 130, 190, 255].repeat((edge * edge) as usize);
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba, edge, edge, image::ExtendedColorType::Rgba8)
+            .expect("png");
+        std::fs::write(root.join("assets/textures").join(name), png).expect("source");
+    }
+    let mut material = regia_asset::MaterialAssetRon::default_standard();
+    material.base.base_color_map = Some(regia_asset::TextureSlot::Path("assets/textures/large.png".into()));
+    material.base.emissive_map = Some(regia_asset::TextureSlot::Path("assets/textures/small.png".into()));
+    std::fs::write(
+        root.join("assets/materials/tiled.material.ron"),
+        material.to_ron_string().expect("material ron"),
+    )
+    .expect("material");
+    std::fs::write(
+        root.join("assets/levels/main.level.ron"),
+        r#"(entities: [(name: "a", material: "materials/tiled.material.ron")])"#,
+    )
+    .expect("level");
+}
+
+fn package_dry_run(root: &Path, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_regia"))
+        .args(["package", "--platform", "linux", "--dry-run", "--project"])
+        .arg(root)
+        .args(extra)
+        .output()
+        .expect("run package")
+}
+
+#[test]
+fn kib_build_profile_tier_cook_profile_defaults_and_cli_override_precedence() {
+    let scratch = regia_test_utils::TempDir::new("kib-profile-tier-cook");
+    let root = scratch.path().to_path_buf();
+    write_profile_tier_fixture(&root, "");
+    let pak_dir = root.join("build/paks/linux");
+
+    // Nondefault profile tier reaches the cooker without passing --texture-tier on the CLI.
+    let low_out = cook(&root, &["--profile", "low", "--json"]);
+    success(&low_out);
+    let low_json: serde_json::Value = serde_json::from_slice(&low_out.stdout).expect("cook --json stdout");
+    let low_paks: Vec<&str> = low_json["paks"]
+        .as_array()
+        .expect("paks")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        low_paks
+            .iter()
+            .any(|p| p.ends_with("texture_tiers/LOW/base.fpak")),
+        "expected LOW tier pak in {low_paks:?}"
+    );
+    let full = PakReader::open(&pak_dir.join("base.fpak")).expect("ordinary pak");
+    let low = PakReader::open(&pak_dir.join("texture_tiers/LOW/base.fpak")).expect("low pak");
+    let (_, full_large) = texture(&full, "large.png");
+    let (_, low_large) = texture(&low, "large.png");
+    assert_eq!((full_large.width, full_large.height), (2048, 2048));
+    assert_eq!((low_large.width, low_large.height), (1024, 1024));
+    assert_eq!(texture(&low, "small.png").0, texture(&full, "small.png").0);
+    drop(low);
+    drop(full);
+
+    // CLI --texture-tier overrides the profile's serialized texture_tier.
+    let cli_out = cook(
+        &root,
+        &["--profile", "low", "--texture-tier", "HIGH=512", "--json"],
+    );
+    success(&cli_out);
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_out.stdout).expect("cook --json stdout");
+    let cli_paks: Vec<&str> = cli_json["paks"]
+        .as_array()
+        .expect("paks")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        cli_paks
+            .iter()
+            .any(|p| p.ends_with("texture_tiers/HIGH/base.fpak")),
+        "expected CLI override HIGH pak in {cli_paks:?}"
+    );
+    assert!(
+        !cli_paks.iter().any(|p| p.contains("texture_tiers/LOW/")),
+        "CLI override must replace profile tier LOW: {cli_paks:?}"
+    );
+    let high = PakReader::open(&pak_dir.join("texture_tiers/HIGH/base.fpak")).expect("high pak");
+    let (_, high_large) = texture(&high, "large.png");
+    assert_eq!((high_large.width, high_large.height), (512, 512));
+    drop(high);
+
+    // Old default profile (absent texture_tier) and server profile emit no tier paks.
+    for profile in ["plain", "srv"] {
+        let out = cook(&root, &["--profile", profile, "--json"]);
+        success(&out);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("cook --json stdout");
+        let paks: Vec<&str> = json["paks"]
+            .as_array()
+            .expect("paks")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(
+            !paks.iter().any(|p| p.contains("texture_tiers/")),
+            "{profile} must not cook tier paks: {paks:?}"
+        );
+    }
+
+    // Refusal preserves ordinary paks untouched.
+    let ordinary_before = std::fs::read(pak_dir.join("base.fpak")).expect("ordinary pak");
+    let srv_cli = cook(&root, &["--profile", "srv", "--texture-tier", "LOW=1024"]);
+    assert!(
+        !srv_cli.status.success(),
+        "server profile refuses CLI --texture-tier"
+    );
+    assert!(
+        String::from_utf8_lossy(&srv_cli.stderr).contains("texture_tier_invalid"),
+        "{}",
+        String::from_utf8_lossy(&srv_cli.stderr)
+    );
+    let missing = cook(&root, &["--profile", "does_not_exist"]);
+    assert!(!missing.status.success(), "unknown profile must fail");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("unknown build profile"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert_eq!(
+        std::fs::read(pak_dir.join("base.fpak")).expect("ordinary pak after refusal"),
+        ordinary_before
+    );
+
+    // Malformed profile texture_tier fails before cooking.
+    let bad_scratch = regia_test_utils::TempDir::new("kib-profile-tier-cook-bad");
+    let bad_root = bad_scratch.path().to_path_buf();
+    write_profile_tier_fixture(
+        &bad_root,
+        "\n[profiles.bad]\nentry_levels = [\"levels/main.level.ron\"]\ntexture_tier = \"LOW\"\n",
+    );
+    let bad_out = cook(&bad_root, &["--profile", "bad"]);
+    assert!(!bad_out.status.success());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(stderr.contains("texture_tier_invalid"), "{stderr}");
+    assert!(!bad_root.join("build/paks/linux/base.fpak").exists());
+}
+
+#[test]
+fn kib_build_profile_tier_package_dry_run_reports_profile_and_cli_override() {
+    let scratch = regia_test_utils::TempDir::new("kib-profile-tier-package-dry-run");
+    let root = scratch.path().to_path_buf();
+    write_profile_tier_fixture(&root, "");
+    success(&cook(&root, &[]));
+
+    let low = package_dry_run(&root, &["--profile", "low"]);
+    success(&low);
+    let low_stdout = String::from_utf8_lossy(&low.stdout);
+    assert!(
+        low_stdout.contains("texture tier: LOW=1024 (profile)"),
+        "{low_stdout}"
+    );
+
+    let overridden = package_dry_run(&root, &["--profile", "low", "--texture-tier", "HIGH=512"]);
+    success(&overridden);
+    let overridden_stdout = String::from_utf8_lossy(&overridden.stdout);
+    assert!(
+        overridden_stdout.contains("texture tier: HIGH=512 (cli override)"),
+        "{overridden_stdout}"
+    );
+
+    let plain_override = package_dry_run(&root, &["--profile", "plain", "--texture-tier", "LOW=1024"]);
+    success(&plain_override);
+    let plain_stdout = String::from_utf8_lossy(&plain_override.stdout);
+    assert!(
+        plain_stdout.contains("texture tier: LOW=1024 (cli override)"),
+        "{plain_stdout}"
+    );
+
+    let dev_override = package_dry_run(&root, &["--profile", "dev", "--texture-tier", "LOW=1024"]);
+    success(&dev_override);
+    let dev_stdout = String::from_utf8_lossy(&dev_override.stdout);
+    assert!(
+        dev_stdout.contains("texture tier: LOW=1024 (cli override)"),
+        "{dev_stdout}"
+    );
+
+    let srv_refused = package_dry_run(&root, &["--profile", "srv", "--texture-tier", "LOW=1024"]);
+    assert!(!srv_refused.status.success());
+    let srv_stderr = String::from_utf8_lossy(&srv_refused.stderr);
+    assert!(srv_stderr.contains("texture_tier_invalid"), "{srv_stderr}");
+
+    let bad_cli = package_dry_run(&root, &["--profile", "low", "--texture-tier", "BADTIER"]);
+    assert!(!bad_cli.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_cli.stderr);
+    assert!(bad_stderr.contains("texture_tier_invalid"), "{bad_stderr}");
+}

@@ -384,7 +384,8 @@ pub struct DeleteOutcome {
 /// entity reference fields that point into them in that same entry. Prunes the selection.
 ///
 /// # Errors
-/// When an entity is missing or internal, none is given, or one sits on a `ChildOf` cycle.
+/// When an entity is missing or internal, none is given, one sits on a `ChildOf` cycle, or one
+/// cannot be written for the undo.
 pub fn delete_with_referrers(
     world: &mut World,
     entities: &[Entity],
@@ -394,30 +395,23 @@ pub fn delete_with_referrers(
     crate::hierarchy_ops::refuse_parent_cycles(world, entities)?;
     let top = crate::hierarchy_ops::top_level(world, entities);
     let referrers = entity_referrers(world, &top);
-    let mut despawn = DespawnEntities {
-        entities: top.iter().map(|e| e.to_bits()).collect(),
-        snapshot: None,
-    };
+    let mut despawn = DespawnEntities::prepared(world, top.iter().map(|e| e.to_bits()).collect())
+        .map_err(|err| HierarchyError::Scene(err.reason))?;
     let cleared = if clear && !referrers.is_empty() {
-        let mut clear_refs = ClearEntityRefs::new(&referrers);
-        clear_refs.apply(world);
-        despawn.apply(world);
+        let clear_refs = ClearEntityRefs::new(&referrers);
         let label = format!(
             "Delete {} entities and clear {} references",
             top.len(),
             clear_refs.len()
         );
         let cleared = clear_refs.len();
-        push(
-            world,
-            Box::new(CommandBatch {
-                label,
-                commands: vec![Box::new(clear_refs), Box::new(despawn)],
-            }),
-        );
+        let mut commands: Vec<Box<dyn EditorCommand>> = Vec::with_capacity(2);
+        crate::command::apply_next(world, &mut commands, Box::new(clear_refs));
+        crate::command::apply_next(world, &mut commands, Box::new(despawn));
+        push(world, Box::new(CommandBatch { label, commands }));
         cleared
     } else {
-        despawn.apply(world);
+        despawn.apply_or_unwind(world);
         push(world, Box::new(despawn));
         0
     };
@@ -549,8 +543,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
         })
         .collect();
     let mut answer = None;
-    egui::Window::new(tr!("ed-delete-refs-title", "Delete referenced entities"))
-        .collapsible(false)
+    crate::dialog_chrome::dialog(tr!("ed-delete-refs-title", "Delete referenced entities"))
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
@@ -576,15 +569,36 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                         crate::a11y_audit::name(response, egui::WidgetType::Label, &text);
                     }
                 });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::DELETE_REFS_CLEAR).clicked() {
+            crate::dialog_chrome::footer(ui, |ui| {
+                use crate::controls::ButtonKind;
+                let styled = crate::agent_parity::action_button_styled;
+                if styled(
+                    ui,
+                    &crate::agent_parity::DELETE_REFS_CLEAR,
+                    ButtonKind::Danger,
+                    None,
+                )
+                .clicked()
+                {
                     answer = Some(WarningAnswer::DeleteAndClear);
                 }
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::DELETE_REFS_KEEP).clicked() {
+                if styled(
+                    ui,
+                    &crate::agent_parity::DELETE_REFS_KEEP,
+                    ButtonKind::Secondary,
+                    None,
+                )
+                .clicked()
+                {
                     answer = Some(WarningAnswer::Delete);
                 }
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::DELETE_REFS_CANCEL).clicked()
+                if styled(
+                    ui,
+                    &crate::agent_parity::DELETE_REFS_CANCEL,
+                    ButtonKind::Secondary,
+                    None,
+                )
+                .clicked()
                     || ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {
                     answer = Some(WarningAnswer::Cancel);

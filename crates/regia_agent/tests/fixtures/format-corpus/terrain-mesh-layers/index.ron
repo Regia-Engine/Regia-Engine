@@ -19,5 +19,11 @@
             origin: "ADR-10408: identity step of the passages suffix; TunnelLayout.version stays 2",
             exercises: "a passages file at family version 2 loads through the passages reader",
         ),
+        (
+            version: 3,
+            file: "v3.ron",
+            origin: "ADR-16872: the v2 document with one voxel volume",
+            exercises: "v3 round trip: voxel_volumes and voxel_seam_mm survive a load and a write",
+        ),
     ],
 )

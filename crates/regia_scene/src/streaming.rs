@@ -1294,6 +1294,13 @@ pub struct StreamLevelLayout {
 #[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct StreamLevelLayouts(pub BTreeMap<crate::level::LevelId, StreamLevelLayout>);
 
+/// Marks the scatter entity of an HLOD node whose proxy is a cooked canopy skin (ADR-16415).
+///
+/// The entity also has [`HlodProxyMesh`]. The mesh loader marks [`HlodVoxelResidency`] for it, not
+/// [`HlodProxyResidency`], so a node that also has a geometry mesh still waits for both.
+#[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HlodCanopySkin;
+
 /// An HLOD node's voxel proxy of the terrain scatter under it (ADR-3253, spec 78 § 11.6), on its own
 /// entity beside the node's [`HlodProxyMesh`] entity (a node may have either or both). The renderer's
 /// side loads the cooked voxel proxy and draws its finest level as voxel boxes; it has no collision

@@ -563,3 +563,209 @@ fn removing_classes_during_a_cross_fade_leaves_no_hidden_background() {
     assert_eq!(themed(&app, e).background, None);
     assert_eq!(stats(&app).animating, 0);
 }
+
+// --- § 3 widget types: a theme that overrides a type restyles the widget it belongs to ----------
+
+/// The first entity whose [`Classes`] name `class`. A tab names its type `Tabs` as `tab`.
+fn classed(app: &mut App, class: &str) -> Entity {
+    let class = if class == "Tabs" { "tab" } else { class };
+    let world = app.world_mut();
+    let mut q = world.query::<(Entity, &Classes)>();
+    q.iter(world)
+        .find(|(_, classes)| classes.0.iter().any(|c| c == class))
+        .map(|(e, _)| e)
+        .unwrap_or_else(|| panic!("no node draws with the `{class}` type"))
+}
+
+/// A full-window column drawn at one physical pixel per UI pixel.
+fn root(app: &mut App) -> Entity {
+    app.world_mut()
+        .spawn((
+            UiRoot {
+                scale_mode: ScaleMode::ConstantPixelSize,
+                ..Default::default()
+            },
+            NodeStyle::new(Style {
+                size: [Dimension::Percent(100.0), Dimension::Percent(100.0)],
+                direction: regia_ui::style::FlexDirection::Column,
+                ..Default::default()
+            }),
+        ))
+        .id()
+}
+
+/// One of each of the eight widgets under `root`: radio, spin box, foldable, split, tabs, toast,
+/// progress and a scroll view with overlay bars.
+fn spawn_the_eight(app: &mut App, root: Entity) {
+    let world = app.world_mut();
+    let mut commands = world.commands();
+    regia_ui::default_widgets::spawn_radio_button(&mut commands, root, "One", "group", true);
+    regia_ui::default_widgets::spawn_foldable(&mut commands, root, "Fold", None, true);
+    regia_ui::default_widgets::spawn_split(
+        &mut commands,
+        root,
+        regia_ui::default_widgets::SplitAxis::Horizontal,
+        0.5,
+    );
+    world.flush();
+    let sized = |w: f32, h: f32| {
+        NodeStyle::new(Style {
+            size: [Dimension::Points(w), Dimension::Points(h)],
+            flex_shrink: 0.0,
+            ..Default::default()
+        })
+    };
+    let spin = world
+        .spawn((UiNode, regia_ui::default_widgets::SpinBox::default()))
+        .id();
+    let tabs = world
+        .spawn((
+            UiNode,
+            regia_ui::widgets::TabBar {
+                tabs: vec!["A".to_owned(), "B".to_owned()],
+                active: 0,
+            },
+        ))
+        .id();
+    let host = world
+        .spawn((UiNode, regia_ui::default_widgets::ToastHost::default()))
+        .id();
+    let progress = world
+        .spawn((
+            UiNode,
+            sized(100.0, 12.0),
+            regia_ui::widgets::ProgressBar { value: 0.5 },
+        ))
+        .id();
+    let content = world.spawn((UiNode, sized(80.0, 900.0))).id();
+    let view = world
+        .spawn((
+            UiNode,
+            NodeStyle::new(Style {
+                size: [Dimension::Points(100.0), Dimension::Points(100.0)],
+                flex_shrink: 0.0,
+                overflow: [regia_ui::style::Overflow::Clip; 2],
+                ..Default::default()
+            }),
+            regia_ui::scroll::ScrollView::default(),
+            regia_ui::scrollbar::Scrollbars::overlay(),
+        ))
+        .id();
+    world.entity_mut(view).add_child(content);
+    world
+        .entity_mut(root)
+        .add_children(&[spin, tabs, host, progress, view]);
+    world
+        .resource_mut::<regia_ui::default_widgets::ToastQueue>()
+        .push("Saved", 60.0);
+}
+
+/// Where the eight widgets show a type's fill: the type name and the color the theme gives it.
+const EIGHT: [(&str, &str); 9] = [
+    ("Radio.mark", "#110011"),
+    ("SpinBox", "#220022"),
+    ("Foldable", "#330033"),
+    ("Split.line", "#440044"),
+    ("Tabs", "#550055"),
+    ("Toast", "#660066"),
+    ("Toast.bar", "#660077"),
+    ("Progress", "#770077"),
+    ("Scroll.thumb", "#880088"),
+];
+
+#[test]
+fn theme_override_changes_each_of_the_eight_widgets() {
+    let mut app = ui_app();
+    let types: String = EIGHT
+        .iter()
+        .map(|(key, color)| {
+            format!("\"{key}\": (props: {{\"background\": \"{color}\"}}, selected: {{\"background\": \"{color}\"}}),")
+        })
+        .collect();
+    let src = format!(
+        r##"(format_version: 1, name: "game", extends: "regia-dark", types: {{
+            "Progress.fill": (props: {{"background": "#010203"}}), {types} }})"##
+    );
+    app.world_mut()
+        .resource_mut::<UiThemes>()
+        .set
+        .load_ron(&src, "game.theme.ron")
+        .expect("game theme loads");
+    let root = root(&mut app);
+    spawn_the_eight(&mut app, root);
+    settle(&mut app);
+    let before: Vec<Themed> = EIGHT[..8]
+        .iter()
+        .map(|(key, _)| {
+            let e = classed(&mut app, key);
+            themed(&app, e)
+        })
+        .collect();
+    select(&mut app, ActiveTheme::named("game"));
+    settle(&mut app);
+    for ((key, color), before) in EIGHT[..8].iter().zip(before) {
+        let e = classed(&mut app, key);
+        let now = themed(&app, e);
+        assert_eq!(now.background, UiColor::from_hex(color), "{key}");
+        assert_ne!(now.background, before.background, "{key}");
+    }
+    let bar = classed(&mut app, "Progress");
+    assert_eq!(
+        themed(&app, bar).accent,
+        UiColor::from_hex("#010203"),
+        "the progress fill"
+    );
+    let thumb = classed(&mut app, "scrollbar-thumb");
+    assert_eq!(
+        app.world().get::<Background>(thumb).map(|b| &b.kind),
+        UiColor::from_hex("#880088").map(BackgroundKind::Color).as_ref(),
+        "the scrollbar thumb"
+    );
+}
+
+/// A theme with none of the widget types (every theme written before they existed and not built
+/// on a built-in) still draws the widgets with its own `Button` and `Panel` looks.
+#[test]
+fn a_theme_without_the_widget_types_draws_as_before() {
+    let mut app = ui_app();
+    let src = r##"(format_version: 1, name: "old",
+        tokens: {"color.text": "#ffffff", "color.accent": "#00ff00", "color.border": "#0000ff"},
+        types: {
+            "Button": (props: {"background": "#101010", "radius": 2}),
+            "Panel": (props: {"background": "#202020"}),
+        },
+        variations: {"Panel.surface": (extends: "Panel", props: {"background": "#303030"})})"##;
+    app.world_mut()
+        .resource_mut::<UiThemes>()
+        .set
+        .load_ron(src, "old.theme.ron")
+        .expect("old theme loads");
+    select(&mut app, ActiveTheme::named("old"));
+    let root = root(&mut app);
+    spawn_the_eight(&mut app, root);
+    settle(&mut app);
+    for (class, fill) in [
+        ("radio", "#101010"),
+        ("fold-header", "#101010"),
+        ("toast", "#303030"),
+    ] {
+        let e = classed(&mut app, class);
+        let look = themed(&app, e);
+        assert_eq!(look.min_width, None, "{class}");
+        if class != "radio" && class != "fold-header" {
+            assert_eq!(look.background, UiColor::from_hex(fill), "{class}");
+        } else {
+            assert_eq!(look.radius, Some(2.0), "{class}");
+        }
+    }
+    let radio = classed(&mut app, "radio");
+    let children = app.world().get::<Children>(radio).unwrap().len();
+    let rect = app.world().get::<ComputedNode>(radio).unwrap().rect;
+    let label = app.world().get::<Children>(radio).unwrap()[children - 1];
+    let label = app.world().get::<ComputedNode>(label).unwrap().rect;
+    assert_eq!(
+        label[0] - rect[0],
+        8.0,
+        "the 8 px padding, and no space for a mark"
+    );
+}

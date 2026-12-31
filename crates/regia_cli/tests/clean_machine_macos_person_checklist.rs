@@ -8,9 +8,11 @@
 //! the plan's commands.
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 
 /// The checklist's marker for a row with no agent step.
+#[cfg(unix)]
 const PERSON_ONLY: &str = "person only";
 
 fn repo() -> PathBuf {
@@ -27,7 +29,8 @@ fn page() -> String {
 }
 
 /// The agent script's dry-run plan, reading the repository's book. The dry run prints the plan on any
-/// host and creates nothing, so the home folder it names need not exist.
+/// Unix host and creates nothing, so the home folder it names need not exist.
+#[cfg(unix)]
 fn plan() -> String {
     let out = Command::new("sh")
         .arg(repo().join("scripts/clean-machine-macos-agent.sh"))
@@ -50,6 +53,7 @@ fn plan() -> String {
 }
 
 /// One step of the agent plan: the key the checklist uses, and the plan line it came from.
+#[cfg(unix)]
 struct PlanStep {
     key: String,
     line: String,
@@ -57,6 +61,7 @@ struct PlanStep {
 
 /// The plan's steps in order. `== step N: …` becomes `step N`, `== step: NAME (…)` becomes `NAME`, and
 /// `== harness: WHAT (…)` becomes `harness: WHAT`. The `== plan` and `== report` lines are not steps.
+#[cfg(unix)]
 fn plan_steps(plan: &str) -> Vec<PlanStep> {
     let cut = |s: &str| s.split(" (").next().unwrap_or(s).trim().to_string();
     plan.lines()
@@ -118,10 +123,13 @@ fn table_rows(page: &str, heading: &str) -> Vec<(String, String)> {
     rows
 }
 
+#[cfg(unix)]
 fn checklist_rows() -> Vec<(String, String)> {
     table_rows(&page(), "## The checklist")
 }
 
+/// Requires a POSIX `sh` to run `scripts/clean-machine-macos-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn the_checklist_has_one_row_per_agent_step_in_the_plans_order() {
     let plan = plan();
@@ -141,6 +149,8 @@ fn the_checklist_has_one_row_per_agent_step_in_the_plans_order() {
     );
 }
 
+/// Requires a POSIX `sh` to run `scripts/clean-machine-macos-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn every_book_row_names_the_page_and_section_the_script_reads() {
     let plan = plan();
@@ -195,6 +205,8 @@ fn the_record_form_lists_the_checklist_rows() {
     );
 }
 
+/// Requires a POSIX `sh` to run `scripts/clean-machine-macos-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn the_page_copies_none_of_the_plans_commands() {
     let plan = plan();

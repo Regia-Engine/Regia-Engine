@@ -33,9 +33,12 @@
 //   of asserting; query indices out of range build no contact.
 // - Clipping truncates the polygon to MAX_CLIP_POINTS after every side plane (the source asserts
 //   that bound), so the double-length clip buffers cannot overflow.
-// None of these moves a bit of a contact the source would produce.
+// - If the four-point footprint misses the supporting corner by more than linear slop, retain
+//   that corner as a solver point (ADR-15939).
 
 //! Convex pair manifolds: spheres, capsules and half-edge hulls, in frame A.
+
+use core::cell::RefCell;
 
 use super::distance::{DistanceInput, ShapeProxy, SimplexCache, shape_distance};
 use super::hull::{Capsule, Hull, MAX_HULL_FACES, MAX_HULL_HALF_EDGES, MAX_HULL_VERTICES, Sphere};
@@ -58,6 +61,25 @@ const NULL_INDEX: i32 = -1;
 
 /// Clip buffers hold one clip's output: at most twice its input of `MAX_CLIP_POINTS`.
 const CLIP_BUFFER_LEN: usize = 2 * MAX_CLIP_POINTS;
+
+/// Working space of one face clip. Every read stays inside the prefix the same clip wrote, so the
+/// buffers are never cleared.
+struct FaceScratch {
+    front: [ClipVertex; CLIP_BUFFER_LEN],
+    back: [ClipVertex; CLIP_BUFFER_LEN],
+    points: [LocalManifoldPoint; MAX_CLIP_POINTS],
+}
+
+thread_local! {
+    /// Clearing several kilobytes costs more than a typical four-sided clip, so each thread keeps one
+    /// set for all of its face contacts. It lives in thread-local storage, not on the heap, so a step
+    /// allocates nothing for it.
+    static FACE_SCRATCH: RefCell<FaceScratch> = RefCell::new(FaceScratch {
+        front: [ClipVertex::default(); CLIP_BUFFER_LEN],
+        back: [ClipVertex::default(); CLIP_BUFFER_LEN],
+        points: [LocalManifoldPoint::default(); MAX_CLIP_POINTS],
+    });
+}
 
 /// Mantissa bits that carry the vertex index in the support search (128 vertices).
 const HULL_BIT_COUNT: u32 = 7;
@@ -817,13 +839,63 @@ pub(crate) fn reduce_manifold_points(
     points: &mut [LocalManifoldPoint],
     count: usize,
 ) {
-    let mut count = count;
     if count <= 4 {
         manifold.points[..count].copy_from_slice(&points[..count]);
         manifold.point_count = count;
         return;
     }
 
+    // An intact incident polygon is made entirely of material corners. On a clipped
+    // edge/edge patch the overlap footprint can migrate, so preserve its area-based selection.
+    if !points[..count]
+        .iter()
+        .all(|p| p.pair.owner1 == FeatureOwner::ShapeB as u8 && p.pair.owner2 == FeatureOwner::ShapeB as u8)
+    {
+        reduce_contact_footprint(manifold, points, count);
+        return;
+    }
+    let mut deepest = points[0];
+    for point in &points[1..count] {
+        if point.separation < deepest.separation {
+            deepest = *point;
+        }
+    }
+    reduce_contact_footprint(manifold, points, count);
+    if manifold.point_count == 0
+        || manifold
+            .points()
+            .iter()
+            .any(|p| p.separation <= deepest.separation + LINEAR_SLOP)
+    {
+        return;
+    }
+
+    // Keep an existing footprint when it represents the support within slop. Otherwise replace
+    // its nearest sample in the contact plane, preserving its more distant moment arms.
+    if manifold.point_count < 4 {
+        manifold.points[manifold.point_count] = deepest;
+        manifold.point_count += 1;
+    } else {
+        let normal = manifold.normal;
+        let mut closest = 0;
+        let mut min_dist = FLT_MAX;
+        for (i, point) in manifold.points().iter().enumerate() {
+            let d = point.point - deepest.point;
+            let dist = length_squared(mul_sub(d, dot(d, normal), normal));
+            if dist < min_dist {
+                closest = i;
+                min_dist = dist;
+            }
+        }
+        manifold.points[closest] = deepest;
+    }
+}
+
+fn reduce_contact_footprint(
+    manifold: &mut LocalManifold,
+    points: &mut [LocalManifoldPoint],
+    mut count: usize,
+) {
     let normal = manifold.normal;
     let tol_sqr = SPECULATIVE_DISTANCE * SPECULATIVE_DISTANCE;
 
@@ -989,6 +1061,21 @@ fn build_face_a_contact(
     query: SeparatingAxis,
     cache: &mut SatCache,
 ) -> bool {
+    FACE_SCRATCH.with_borrow_mut(|scratch| {
+        clip_face_a_contact(manifold, hull_a, hull_b, transform_b_to_a, query, cache, scratch)
+    })
+}
+
+/// [`build_face_a_contact`] with its working space.
+fn clip_face_a_contact(
+    manifold: &mut LocalManifold,
+    hull_a: &Hull,
+    hull_b: &Hull,
+    transform_b_to_a: Transform,
+    query: SeparatingAxis,
+    cache: &mut SatCache,
+    scratch: &mut FaceScratch,
+) -> bool {
     let (Some(ref_face), Some(vertex_b)) = (
         checked_index(query.index_a, hull_a.planes.len()),
         checked_index(query.index_b, hull_b.points.len()),
@@ -1001,10 +1088,9 @@ fn build_face_a_contact(
     let ref_normal_in_b = inv_rotate_vector(transform_b_to_a.q, ref_plane.normal);
     let inc_face = find_incident_face(hull_b, ref_normal_in_b, vertex_b);
 
-    let mut buffer1 = [ClipVertex::default(); CLIP_BUFFER_LEN];
-    let mut buffer2 = [ClipVertex::default(); CLIP_BUFFER_LEN];
-    let mut input = &mut buffer1;
-    let mut output = &mut buffer2;
+    let FaceScratch { front, back, points } = scratch;
+    let mut input = front;
+    let mut output = back;
     let mut point_count = build_polygon(&mut input[..], transform_b_to_a, hull_b, inc_face, ref_plane);
 
     let first = hull_a.faces[ref_face].edge as usize;
@@ -1045,7 +1131,6 @@ fn build_face_a_contact(
         }
     }
 
-    let mut points = [LocalManifoldPoint::default(); MAX_CLIP_POINTS];
     let mut min_separation = FLT_MAX;
 
     manifold.normal = ref_plane.normal;
@@ -1062,7 +1147,7 @@ fn build_face_a_contact(
         return false;
     }
 
-    reduce_manifold_points(manifold, &mut points, point_count);
+    reduce_manifold_points(manifold, &mut points[..], point_count);
 
     cache.separation = min_separation;
     cache.kind = SeparatingFeature::FaceAxisA as u8;
@@ -1940,6 +2025,30 @@ mod tests {
         let mut ids: Vec<u32> = m.points().iter().map(|p| make_feature_id(p.pair)).collect();
         ids.sort_unstable();
         ids
+    }
+
+    #[test]
+    fn a_tilted_clipped_face_keeps_its_lowest_corner() {
+        let polygon = [(-1.0, -1.0), (0.0, -1.1), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut candidates = polygon.map(|(x, z)| {
+            let separation = 0.2 * (z + 1.0);
+            manifold_point(
+                Vec3::new(x, 0.5 * separation, z),
+                separation,
+                make_feature_pair(FeatureOwner::ShapeB, 0, FeatureOwner::ShapeB, 1),
+            )
+        });
+        let mut m = LocalManifold {
+            normal: Vec3::Y,
+            ..LocalManifold::default()
+        };
+        let lowest = candidates[1].separation;
+        reduce_manifold_points(&mut m, &mut candidates, polygon.len());
+        assert!(
+            m.points().iter().any(|p| p.separation == lowest),
+            "{:?}",
+            m.points()
+        );
     }
 
     // Sphere-sphere

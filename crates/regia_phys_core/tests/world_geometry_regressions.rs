@@ -754,7 +754,7 @@ fn grid_hash_orders_patches_before_rule_and_bound() {
     f.origin.hash_into(&mut m);
     m.f32(f.spacing);
     m.u64(u64::from(f.mirror_x));
-    m.f32(f.height_scale);
+    m.f32(f.height_scale.value());
     m.u64(0);
     m.u64(0);
     m.u64(0);

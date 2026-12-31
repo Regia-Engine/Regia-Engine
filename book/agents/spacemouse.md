@@ -1,7 +1,8 @@
 # SpaceMouse (agents)
 
 Desktop apps read 3Dconnexion SpaceMouse devices (any number, merged into one state): on Linux
-through the `spacenavd` socket when the daemon runs, otherwise (and on Windows) through raw HID. Every Regia Engine UI app (the editor, Tincal, Red-Rouge) moves its viewport camera with the same
+through the `spacenavd` socket when the daemon runs, otherwise (and on Windows and macOS)
+through raw HID. Every Regia Engine UI app (the editor, Tincal, Red-Rouge) moves its viewport camera with the same
 shared function, `regia_input::spacemouse::nav::step`, so the device behaves the same in all of
 them. See the [user guide](../user-guide/spacemouse.md) for the defaults table and the Linux udev
 rule. Guide topic: `agent.guide {"topic": "spacemouse"}`. Specification: `docs/specs/29-spacemouse.md`.
@@ -18,7 +19,8 @@ backend is desktop-only. Invalid injection parameters use `F0002`.
 
 - `input.spacemouse_status` returns `{ backend, connected, devices, state, injected_frames_left,
   config, toggles, linux_udev_rule }`. `devices` lists each device with `status` `connected`, or
-  `unavailable` with a `reason` (no permission, in use by another driver), and its `source`
+  `unavailable` with a `reason` (no permission, in use by another driver) and its
+  [`code`](#codes-of-an-unavailable-device), and its `source`
   (`spacenavd`, `hid` or `fake`). `state` is the merged
   sample `{ translation, rotation, buttons }`, normalised to -1..1 and before the dead zone.
   `config` is the user's `{ enabled, sensitivity, invert }`; `toggles` is `{ horizon_lock,
@@ -34,6 +36,18 @@ backend is desktop-only. Invalid injection parameters use `F0002`.
   off, the 2D modes (View2D pan 1 extent per second, Timeline scrub 1 span per second on `ry`,
   Step threshold 0.5 on the shaped `rz` with a 0.35 s repeat), the object tool (off, toggle
   action, 0.3 s gesture rest), the button table and the override ranges. Read-only.
+
+### Codes of an unavailable device
+
+| `code` | Meaning | What to do |
+|---|---|---|
+| `hid_permission_denied` | The OS refused to open the device. | Linux: install the rule in `linux_udev_rule`. macOS: allow the app (or the terminal that started it) in System Settings > Privacy & Security > Input Monitoring, then restart it. |
+| `hid_device_busy` | Another driver or process holds the device exclusively. | Quit that driver; Regia Engine never takes the device from it. |
+| `hid_disconnected` | The device went away while it was being opened. | Replug it. |
+| `hid_unsupported` | This platform has no raw HID backend. | Use `input.spacemouse_inject`. |
+| `hid_io_error` | Any other OS error; the `reason` has the OS code. | Replug the device and read `reason`. |
+
+`code` is `null` when the source gives none. These are values in the status, not errors of the call.
 
 Modes (`NavMode`): Orbit (default), Fly, Turntable (the Orbit delta applied to the object), View2D,
 Timeline and Step. A golden table of `nav::step` inputs and outputs is checked in at

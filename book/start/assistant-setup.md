@@ -15,7 +15,9 @@ assistant works, including one that runs a local model; Claude Code also picks u
    it, and says it will ask about six questions.
 2. **Two questions before anything is downloaded**: whether to set Regia up on this machine (it names the OS, CPU,
    memory, GPU and free disk it sees), and whether to get the engine as a git clone or a release archive, and into
-   which folder. Either way Regia is built from source on your machine.
+   which folder. Either way Regia is built from source on your machine. To skip building the
+   editor and the `regia` tool, use the
+   [ready-made programs](install.md#download-the-ready-made-programs).
 3. **Prerequisites.** A C/C++ compiler and some system libraries with a Vulkan driver (Linux), the Visual Studio
    Build Tools (Windows) or the Xcode command-line tools (macOS). These need administrator rights, so the assistant
    shows you the exact command and why, and you run it.
@@ -56,8 +58,13 @@ agent changes. Runtime actions such as advancing frames or quitting are not reve
 Golden images stay yours: only you accept one, with `regia golden accept` at a
 terminal. Switch modes at any time by saying so ("connect to my editor", "take over", "stop touching my project").
 
-Connecting (modes 2 and 3) writes one entry into your project's MCP file (for Claude Code, `<project>/.mcp.json`)
-and nothing into your assistant's own settings. Your assistant then asks you to start a new session in the project
+Connecting (modes 2 and 3) writes the `regia` server into the project file your client documents. Claude Code uses
+`<project>/.mcp.json` (absolute path of `regia`, args `mcp --project`). Codex CLI, Gemini CLI and VS Code / Copilot
+use the shapes from each client's public docs as of 2026-12-19: command `regia`, args `agent` and `--stdio`. Codex
+reads `<project>/.codex/config.toml` for a trusted project. Gemini CLI uses `<project>/.gemini/settings.json` and
+warns against underscores in server names (this server is `regia`). VS Code reads the workspace `.mcp.json` only
+when `chat.mcp.workspaceRootConfig.enabled` is on. A user-wide file is written only when you ask for it. Cursor is
+configured by hand per that client's docs. Your assistant then asks you to start a new session in the project
 folder and to approve the `regia` server there.
 
 ## What the assistant will and will not do
@@ -103,3 +110,6 @@ uninstall`) and system packages are yours to keep or remove.
 Everything the assistant does is in [Installing Regia Engine](install.md), then
 [Your first project](../getting-started.md). For assistants and the curious, the full flow, the consents and the
 fixes for common failures are in [Onboarding: setting Regia up (agents)](../agents/onboarding.md).
+
+See [Agent seat](../agents/agent-seat.md) to choose drive, assist or off, review proposals, and
+control a connecting assistant. Setup connect respects the project seat and refuses to connect while off.

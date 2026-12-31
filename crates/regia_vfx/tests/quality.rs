@@ -126,6 +126,7 @@ fn camera(eye: Vec3, target: Vec3) -> VfxCamera {
     VfxCamera {
         eye,
         target,
+        up: Vec3::Y,
         fov_y: 60.0_f32.to_radians(),
         near: 0.05,
         far: 250.0,
@@ -1384,6 +1385,7 @@ fn smoke_coverage_at(distance: f32, label: &str) -> (f32, f32) {
     let cam = VfxCamera {
         eye: Vec3::new(0.0, 2.0, distance),
         target: Vec3::new(0.0, 4.0, 0.0),
+        up: Vec3::Y,
         fov_y: 50.0_f32.to_radians(),
         near: 0.1,
         far: 400.0,

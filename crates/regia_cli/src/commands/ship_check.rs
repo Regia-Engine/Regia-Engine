@@ -52,7 +52,7 @@ pub fn check_permutation_budget(
     enforce: bool,
 ) -> Result<regia_render::PermutationManifest> {
     use regia_asset_pipeline::permutation_cook;
-    let cache_dir = regia_asset::cooked_cache_dir(project_dir, platform);
+    let cache_dir = super::settled_cache_dir(project_dir, platform);
     let manifest = match permutation_cook::read_manifest(&cache_dir).map_err(anyhow::Error::msg)? {
         Some(manifest) => manifest,
         None => {
@@ -274,7 +274,7 @@ pub fn check_permutation_platforms(project_dir: &Path, packaging: &str, enforce:
     let db = regia_asset_pipeline::AssetDatabase::open(project_dir)
         .with_context(|| format!("reading the asset database of {}", project_dir.display()))?;
     // Graph codes do not depend on the platform: the packaged platform's cooked cache serves all.
-    let cache_dir = regia_asset::cooked_cache_dir(project_dir, packaging);
+    let cache_dir = super::settled_cache_dir(project_dir, packaging);
     let mut warnings = Vec::new();
     let mut manifests = Vec::new();
     for platform in regia_render::permutation_policy::SHIPPED_PLATFORMS {

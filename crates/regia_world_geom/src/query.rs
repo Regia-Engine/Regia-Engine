@@ -26,6 +26,8 @@ pub enum SurfaceKind {
     Wall,
     /// A blocker plug.
     Blocker,
+    /// The surface of a voxel volume.
+    Voxel,
 }
 impl From<TriKind> for SurfaceKind {
     fn from(kind: TriKind) -> Self {
@@ -49,11 +51,11 @@ pub struct SurfaceHit {
     pub normal: [f32; 3],
     /// Surface class.
     pub kind: SurfaceKind,
-    /// Canonical reference; absent for ground.
+    /// Canonical reference; absent for ground and voxels.
     pub tri: Option<TriRef>,
     /// Owning section; absent outdoors.
     pub section: Option<SectionId>,
-    /// Footstep material slot.
+    /// Footstep material slot; for a voxel surface, the voxel's material.
     pub material: u16,
 }
 const EMPTY_HIT: SurfaceHit = SurfaceHit {
@@ -322,9 +324,9 @@ pub struct Band {
 pub struct Push {
     /// Final horizontal center.
     pub xz: [f32; 2],
-    /// Number of wall contacts that moved the center.
+    /// Number of wall and voxel contacts that moved the center.
     pub contacts: u16,
-    /// Last wall that moved the center.
+    /// Last wall that moved the center; voxels have no reference.
     pub last: Option<TriRef>,
 }
 /// Ceiling confinement without any host velocity or contact-state policy.
@@ -370,6 +372,9 @@ impl WorldGeom {
     /// `reported_normal` is `unit_up` of the same `cross_n`.
     #[inline]
     fn hit_of(&self, c: Crossing) -> SurfaceHit {
+        if let Some(material) = c.voxel_material() {
+            return voxel_hit(c.y, c.n, material);
+        }
         if c.n[1] == 0.0 {
             return self.hit(c.id, c.y);
         }
@@ -400,6 +405,10 @@ impl WorldGeom {
     }
     #[inline]
     fn ground_hit(&self, state: &GeomState, x: f32, z: f32, ignore_cut: bool) -> Option<SurfaceHit> {
+        // Inside a voxel domain the field is the ground (spec 122 § 11.3).
+        if !ignore_cut && self.domains.holds(x, z) {
+            return None;
+        }
         // The same lattice the ground module answers with. `GroundCoordinates` is not kept
         // (ADR-10448): this lookup allocates nothing.
         let lattice = GroundLattice::new(self.cooked()).with_edits(&state.ground);
@@ -597,6 +606,7 @@ impl WorldGeom {
         match fast {
             Some(tested) => {
                 *tests += tested;
+                self.add_voxels(state, x, z, &mut out);
                 out
             }
             None => self.crossings_reference(state, x, z, tests),
@@ -861,8 +871,37 @@ impl WorldGeom {
                 n: [0.0; 3],
             });
         }
+        self.add_voxels(state, x, z, &mut out);
         out
     }
+    /// The voxel crossings of the column, after every static candidate: at an equal height the static one stands
+    /// (spec 122 § 11.3).
+    #[cfg(feature = "d2_voxels")]
+    #[inline]
+    fn add_voxels(&self, state: &GeomState, x: f32, z: f32, out: &mut Column) {
+        if !self.domains.holds(x, z) {
+            return;
+        }
+        let more = self.voxel_crossings(state, x, z, |c| {
+            let crossing = Crossing {
+                y: c.y,
+                id: VOXEL_ID | u32::from(c.material),
+                n: c.n,
+            };
+            if c.floor {
+                out.insert(crossing);
+            } else if out.lid_len == out.lids.len() {
+                out.overflowed = true;
+            } else {
+                out.lids[out.lid_len] = crossing;
+                out.lid_len += 1;
+            }
+        });
+        out.overflowed |= more;
+    }
+    #[cfg(not(feature = "d2_voxels"))]
+    #[inline]
+    fn add_voxels(&self, _state: &GeomState, _x: f32, _z: f32, _out: &mut Column) {}
     /// T3 support selection. The caller supplies its own waist/reach height.
     #[must_use]
     pub fn support(&self, state: &GeomState, x: f32, z: f32, y: f32) -> Support {
@@ -937,7 +976,34 @@ impl WorldGeom {
                 }
             });
         }
-        best.map(|(y, id)| self.hit(id, y))
+        self.lower_voxel_roof(state, [x, z], threshold, best.map(|(y, id)| self.hit(id, y)))
+    }
+    /// `best`, or the lowest voxel roof above `threshold` when it is strictly lower.
+    #[cfg(feature = "d2_voxels")]
+    fn lower_voxel_roof(
+        &self,
+        state: &GeomState,
+        [x, z]: [f32; 2],
+        threshold: f32,
+        mut best: Option<SurfaceHit>,
+    ) -> Option<SurfaceHit> {
+        self.voxel_crossings(state, x, z, |c| {
+            if !c.floor && c.y > threshold && best.is_none_or(|b| c.y < b.y) {
+                best = Some(voxel_hit(c.y, c.n, c.material));
+            }
+        });
+        best
+    }
+    #[cfg(not(feature = "d2_voxels"))]
+    #[inline]
+    fn lower_voxel_roof(
+        &self,
+        _state: &GeomState,
+        _xz: [f32; 2],
+        _threshold: f32,
+        best: Option<SurfaceHit>,
+    ) -> Option<SurfaceHit> {
+        best
     }
     /// Every active plug triangle crossing the vertical line at `(x, z)`, with whether it faces up
     /// (spec 121 § 5.3 rule 6). Plug triangles are filed in the wall grid (padded `wall_pad_m`,
@@ -1023,7 +1089,7 @@ impl WorldGeom {
             && !self.clear_of_lids(state, x, z, y, f32::MAX)
             && self.support(state, x, z, y).ceiling.is_some_and(|lid| lid.y > y)
     }
-    /// Highest layer floor with enough clearance or open sky; otherwise the ground.
+    /// Highest layer or voxel floor with enough clearance or open sky; otherwise the ground.
     #[must_use]
     pub fn support_for_placement(&self, state: &GeomState, x: f32, z: f32) -> SurfaceHit {
         let mut spans = SpanBuf::default();
@@ -1033,7 +1099,7 @@ impl WorldGeom {
             .iter()
             .rev()
             .find(|s| {
-                s.floor.kind == SurfaceKind::Floor
+                matches!(s.floor.kind, SurfaceKind::Floor | SurfaceKind::Voxel)
                     && s.ceiling
                         .is_none_or(|c| c.y - s.floor.y >= self.settings().hull_fit_m)
             })
@@ -1092,7 +1158,11 @@ impl WorldGeomFloor<'_> {
     fn surface_to_phys(hit: SurfaceHit, layer: u32, rule_override: Option<FloorRule>) -> PhysFloorSample {
         let (kind, hit_id, default_rule) = match hit.kind {
             SurfaceKind::Ground => (FloorKind::Terrain, FloorHitId::Terrain, FloorRule::TerrainInReach),
-            SurfaceKind::Floor | SurfaceKind::Roof | SurfaceKind::Wall | SurfaceKind::Blocker => {
+            SurfaceKind::Floor
+            | SurfaceKind::Roof
+            | SurfaceKind::Wall
+            | SurfaceKind::Blocker
+            | SurfaceKind::Voxel => {
                 let tri_id = hit.tri.map_or(0, |t| t.triangle);
                 (
                     FloorKind::Surface,
@@ -1177,7 +1247,8 @@ impl FloorQuery for WorldGeomFloor<'_> {
         let mut spans = SpanBuf::default();
         self.geom.floors_at(self.state, xz[0], xz[1], &mut spans);
         let found = spans.spans().iter().rev().find(|s| {
-            s.floor.kind == SurfaceKind::Floor && s.ceiling.is_none_or(|c| c.y - s.floor.y >= clearance)
+            matches!(s.floor.kind, SurfaceKind::Floor | SurfaceKind::Voxel)
+                && s.ceiling.is_none_or(|c| c.y - s.floor.y >= clearance)
         });
         match found {
             Some(span) => {
@@ -1257,6 +1328,28 @@ struct Crossing {
     /// when unknown (a crossing plane's `n[1]` is never zero), and the hit then rebuilds it.
     n: [f32; 3],
 }
+/// The ids of voxel crossings: this value with the material in the low byte. A packed triangle id never reaches it
+/// (a map with a voxel field has fewer than `0xffff` tiles), and `u32::MAX`, the ground, is above it.
+const VOXEL_ID: u32 = 0xffff_fe00;
+impl Crossing {
+    /// The material of a voxel crossing; `None` for a triangle or the ground.
+    #[inline]
+    fn voxel_material(&self) -> Option<u8> {
+        (cfg!(feature = "d2_voxels") && self.id & 0xffff_ff00 == VOXEL_ID).then_some((self.id & 0xff) as u8)
+    }
+}
+/// The hit on a voxel surface. `n` is not normalized.
+#[inline]
+fn voxel_hit(y: f32, n: [f32; 3], material: u8) -> SurfaceHit {
+    SurfaceHit {
+        y,
+        normal: unit_up(n),
+        kind: SurfaceKind::Voxel,
+        tri: None,
+        section: None,
+        material: u16::from(material),
+    }
+}
 struct Column {
     floors: [Crossing; 16],
     lids: [Crossing; 16],
@@ -1300,7 +1393,12 @@ impl Column {
             let replace = match best {
                 None => true,
                 Some(b) if lid.y < b.y => true,
-                Some(b) if lid.y == b.y => geom.mm_key(lid.id) < geom.mm_key(b.id),
+                // Voxel lids come last and do not replace a static lid at the same height.
+                Some(b) if lid.y == b.y => {
+                    lid.voxel_material().is_none()
+                        && b.voxel_material().is_none()
+                        && geom.mm_key(lid.id) < geom.mm_key(b.id)
+                }
                 Some(_) => false,
             };
             if replace {

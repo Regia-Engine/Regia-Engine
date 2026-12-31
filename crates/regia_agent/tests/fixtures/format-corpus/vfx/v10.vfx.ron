@@ -1,0 +1,30 @@
+// A `.vfx.ron` v10 effect (ADR-16083): host art on GPU particles. A premultiplied smoke sheet
+// with nearest, mirrored, unmipmapped sampling, a 4 x 4 flipbook over life with a random start,
+// two explicit UV rects and a lit material with a normal map; and a mesh particle shaded by an
+// unlit material without a texture.
+(
+    version: 10,
+    name: "art_inputs_min",
+    system: (budget: 256),
+    emitters: [
+        (
+            name: "smoke",
+            spawn: (mode: Burst(64), lifetime: (min: 1.0, max: 2.0)),
+            init: (size: (min: 0.5, max: 0.9)),
+            render: (
+                mode: Billboard,
+                blend: Premultiplied,
+                texture: Some((name: "fx/smoke_sheet", filter: Nearest, address: Mirror, mipmaps: false)),
+                flipbook: Some((cols: 4, rows: 4, frames: 16, mode: OverLife, random_start: true, blend_frames: true)),
+                uv_rects: [(u: 0.0, v: 0.0, w: 0.5, h: 0.5), (u: 0.5, v: 0.5, w: 0.5, h: 0.5)],
+                material: Some((shading: Lit, normal_map: Some("fx/smoke_sheet_n"))),
+            ),
+        ),
+        (
+            name: "chips",
+            spawn: (mode: Burst(16), lifetime: (min: 0.5, max: 1.0)),
+            init: (size: (min: 0.1, max: 0.2)),
+            render: (mode: Mesh, blend: Alpha, material: Some((shading: Unlit))),
+        ),
+    ],
+)

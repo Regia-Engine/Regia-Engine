@@ -38,9 +38,10 @@ pub fn render_ui_offscreen(
     );
     let mut output = ctx.run_ui(input(), &mut run);
     for _ in 1..passes.max(1) {
-        // A capture waits for the previews earlier passes queued on the preview thread
-        // (ADR-8584), so the picture holds them.
+        // A capture waits for the previews and main-viewport warm queued by earlier passes so
+        // the picture holds the rendered frame.
         crate::preview_worker::wait_idle();
+        crate::play_warm::wait_idle();
         // Earlier passes' textures (the font atlas) must still be uploaded.
         for (id, deltas) in &output.textures_delta.set {
             for delta in deltas {
@@ -76,6 +77,28 @@ pub fn render_ui_offscreen(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
+    let rgba = paint_and_read(device, &mut renderer, &texture, &paint_jobs, &screen);
+    for id in &output.textures_delta.free {
+        renderer.free_texture(id);
+    }
+    output.textures_delta.clear();
+    let rgba = rgba?;
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        &rgba,
+    ))
+}
+
+/// Paints `jobs` over the editor's clear color into `texture` (its size is the screen's) and
+/// returns its pixels: 8-bit RGBA, rows top to bottom without padding.
+pub(crate) fn paint_and_read(
+    device: &RenderDevice,
+    renderer: &mut egui_wgpu::Renderer,
+    texture: &wgpu::Texture,
+    paint_jobs: &[egui::ClippedPrimitive],
+    screen: &egui_wgpu::ScreenDescriptor,
+) -> Result<Vec<u8>, String> {
+    let [width, height] = screen.size_in_pixels;
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let padded_row =
         (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -90,7 +113,7 @@ pub fn render_ui_offscreen(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ui capture"),
         });
-    renderer.update_buffers(&device.device, &device.queue, &mut encoder, &paint_jobs, &screen);
+    renderer.update_buffers(&device.device, &device.queue, &mut encoder, paint_jobs, screen);
     {
         let mut pass = encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -115,11 +138,11 @@ pub fn render_ui_offscreen(
                 multiview_mask: None,
             })
             .forget_lifetime();
-        renderer.render(&mut pass, &paint_jobs, &screen);
+        renderer.render(&mut pass, paint_jobs, screen);
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
-            texture: &texture,
+            texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -139,10 +162,6 @@ pub fn render_ui_offscreen(
         },
     );
     device.queue.submit([encoder.finish()]);
-    for id in &output.textures_delta.free {
-        renderer.free_texture(id);
-    }
-    output.textures_delta.clear();
 
     let (tx, rx) = std::sync::mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
@@ -165,10 +184,7 @@ pub fn render_ui_offscreen(
         let start = y * padded_row as usize;
         rgba.extend_from_slice(&mapped[start..start + row]);
     }
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        &rgba,
-    ))
+    Ok(rgba)
 }
 
 /// Encodes an image as PNG bytes.

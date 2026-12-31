@@ -19,8 +19,9 @@ mod tiles;
 pub use mapping::{COUNT_MAPPING_CANONICAL_LEN, CountMapping};
 pub use raster::{
     ColOrder, MissingDataPolicy, RASTER_DESCRIPTOR_VERSION, RasterDescriptor, RasterGeometry, RasterLayout,
-    RasterMaskSpec, RasterRegistration, RowOrder, ValidMask, raster_descriptor_file_version,
-    raster_descriptor_migration_sources, raster_descriptor_schema_fingerprint, stored_index,
+    RasterMaskSpec, RasterRegistration, RowOrder, ValidMask, migrate_raster_descriptor_json,
+    raster_descriptor_file_version, raster_descriptor_migration_sources,
+    raster_descriptor_schema_fingerprint, stored_index,
 };
 pub use tiles::{
     SourceTileRef, TILE_REGISTRATION_TOLERANCE_M, TILE_SET_MAX_DESCRIPTOR_BYTES, TILE_SET_MAX_TILES,
@@ -207,6 +208,8 @@ pub struct TerrainSource {
     spacing_z: f32,
     /// Canonical valid-data mask; `None` when every sample holds data.
     valid: Option<ValidMask>,
+    /// Cook/runtime missing-data policy declared by the descriptor (default `Refuse`).
+    missing_data: MissingDataPolicy,
     layout: RasterLayout,
 }
 
@@ -412,6 +415,7 @@ impl TerrainSource {
             sample0,
             spacing_z: spacing[1],
             valid: None,
+            missing_data: MissingDataPolicy::Refuse,
             layout: RasterLayout::LEGACY,
         })
     }
@@ -467,6 +471,7 @@ impl TerrainSource {
             limits,
         )?;
         source.valid = valid;
+        source.missing_data = descriptor.missing_data;
         source.layout = RasterLayout {
             version: Some(descriptor.version),
             row0,
@@ -531,6 +536,45 @@ impl TerrainSource {
     pub fn layout(&self) -> RasterLayout {
         self.layout
     }
+    /// Cook and runtime missing-data policy declared by this source's raster descriptor
+    /// ([`MissingDataPolicy::Refuse`] for schema-2, PNG and v1 descriptors; ADR-16594).
+    #[must_use]
+    pub fn missing_data_policy(&self) -> MissingDataPolicy {
+        self.missing_data
+    }
+    /// Validates that this source can be cooked into terrain index v3 (ADR-16594): unequal X/Z
+    /// spacing is accepted; missing samples require [`MissingDataPolicy::Holes`], otherwise
+    /// `terrain_raster_missing_data` is returned.
+    ///
+    /// # Errors
+    /// `terrain_raster_missing_data` when samples are missing under [`MissingDataPolicy::Refuse`].
+    pub fn validate_for_cook(&self) -> Result<(), SourceError> {
+        if self.missing_samples() > 0 && self.missing_data == MissingDataPolicy::Refuse {
+            return Err(self.missing_error());
+        }
+        Ok(())
+    }
+    /// Canonical v2 [`RasterDescriptor`] describing this source's canonical counts, spacing,
+    /// first-sample origin, missing-data policy and valid mask (when samples are missing).
+    #[must_use]
+    pub fn canonical_raster_descriptor(&self) -> RasterDescriptor {
+        RasterDescriptor {
+            version: RASTER_DESCRIPTOR_VERSION,
+            spacing_m: self.spacing_m(),
+            skew_m: [0.0, 0.0],
+            row0: RowOrder::South,
+            col0: ColOrder::West,
+            registration: RasterRegistration::Center,
+            origin_m: Some(self.sample0),
+            nodata_counts: None,
+            valid_mask: self.valid.as_ref().map(|mask| RasterMaskSpec {
+                cols: self.width,
+                rows: self.height,
+                valid: mask.to_flags().into_iter().map(u8::from).collect(),
+            }),
+            missing_data: self.missing_data,
+        }
+    }
     /// The canonical valid-data mask, or `None` when every sample holds data.
     #[must_use]
     pub fn valid_mask(&self) -> Option<&ValidMask> {
@@ -581,15 +625,16 @@ impl TerrainSource {
             self.counts.len()
         ))
     }
-    /// The runtime [`crate::sampler::TerrainMap`] of this source ([`CountMapping::terrain_map`])
-    /// with missing samples handled by `policy`: refused (the default) or cut as a terrain hole
-    /// over each missing sample, returned beside the map. Nothing is resampled and no height is
-    /// invented where a query can read it.
+    /// The runtime [`crate::sampler::TerrainMap`] of this source
+    /// ([`CountMapping::terrain_map_with_source_grid`]) with missing samples handled by `policy`:
+    /// refused (the default) or cut as a terrain hole over each missing sample, returned beside
+    /// the map. Rectangular grids, unequal X/Z spacing and arbitrary 2D centers are supported
+    /// without resampling (ADR-16594); no height is invented where a query can read it.
     ///
     /// # Errors
     /// `terrain_raster_missing_data` under [`MissingDataPolicy::Refuse`],
-    /// `terrain_mapping_unrepresentable` for unequal spacing or a grid the runtime map cannot
-    /// hold exactly.
+    /// `terrain_mapping_unrepresentable` for a grid whose positions or valid counts the runtime
+    /// map cannot hold bit-for-bit.
     pub fn terrain_map(
         &self,
         policy: MissingDataPolicy,
@@ -598,38 +643,11 @@ impl TerrainSource {
         if self.missing_samples() > 0 && policy == MissingDataPolicy::Refuse {
             return Err(self.missing_error());
         }
-        if self.cell_m.to_bits() != self.spacing_z.to_bits() {
-            return Err(self.unequal_spacing_error());
-        }
-        let mut heightfield = self.heightfield();
-        let mut hole = None;
-        if let Some(mask) = &self.valid {
-            let mut coverage = Vec::with_capacity(heightfield.samples.len());
-            for (i, sample) in heightfield.samples.iter_mut().enumerate() {
-                let valid = mask.is_valid((i % self.width as usize) as u32, (i / self.width as usize) as u32);
-                if !valid {
-                    *sample = self.zero_counts;
-                }
-                coverage.push(if valid { 0 } else { 255 });
-            }
-            let center = |axis: usize, n: u32| {
-                (f64::from(self.sample0[axis]) + 0.5 * f64::from(n - 1) * f64::from(self.spacing_m()[axis]))
-                    as f32
-            };
-            hole = Some(crate::holes::HoleShape::Raster(crate::holes::HoleRaster {
-                center: [center(0, self.width), center(1, self.height)],
-                half_extents: [
-                    (0.5 * f64::from(self.width) * f64::from(self.cell_m)) as f32,
-                    (0.5 * f64::from(self.height) * f64::from(self.spacing_z)) as f32,
-                ],
-                rotation_radians: 0.0,
-                width: self.width,
-                height: self.height,
-                coverage,
-            }));
-        }
-        let map = self.mapping().terrain_map(&heightfield)?;
-        Ok((map, hole))
+        let mask = (policy == MissingDataPolicy::Holes)
+            .then_some(self.valid.as_ref())
+            .flatten();
+        self.mapping()
+            .terrain_map_with_source_grid(&self.heightfield(), self.spacing_z, mask)
     }
     /// World X/Z position of the first sample.
     pub fn sample0(&self) -> [f32; 2] {
@@ -737,4 +755,46 @@ fn check_dimensions([width, height]: [u32; 2], limits: ImportLimits) -> Result<u
         .filter(|&count| count <= limits.max_samples && count <= usize::MAX / 2)
         .ok_or_else(|| invalid("height_source_limit_samples: cols * rows must fit max_samples"))?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kib_terrain_import_spacing_anisotropic_masked_source_builds_runtime_map_and_holes() {
+        let (cols, rows) = (5u32, 3u32);
+        let mut counts: Vec<u16> = (0..(cols * rows)).map(|i| 1000 + i as u16 * 8).collect();
+        counts[7] = 65_535;
+        let desc = RasterDescriptor::from_json(
+            br#"{"raster_descriptor": 1, "spacing_m": [2.0, 0.5], "registration": "edge",
+                "origin_m": [10.0, -4.0], "nodata_counts": 65535}"#,
+            ImportLimits::default(),
+        )
+        .expect("descriptor");
+        let source =
+            TerrainSource::from_raster(counts, [cols, rows], 0.125, 1000, &desc, ImportLimits::default())
+                .expect("source");
+        let err = source
+            .terrain_map(MissingDataPolicy::Refuse)
+            .expect_err("refuse policy rejects missing samples");
+        assert_eq!(err.code(), "terrain_raster_missing_data");
+
+        let (map, hole) = source
+            .terrain_map(MissingDataPolicy::Holes)
+            .expect("holes policy builds anisotropic rectangular map");
+        assert_eq!((map.width(), map.height()), (cols, rows));
+        assert_eq!(map.sample_spacing().to_bits(), 2.0f32.to_bits());
+        assert_eq!(map.sample_spacing_z().to_bits(), 0.5f32.to_bits());
+        let hole = hole.expect("hole raster");
+        let missing_xz = source.sample_world(2, 1);
+        let valid_xz = source.sample_world(0, 0);
+        assert!(hole.contains(missing_xz[0], missing_xz[1]), "missing sample cut");
+        assert!(!hole.contains(valid_xz[0], valid_xz[1]), "valid sample ground");
+        for r in 0..rows {
+            for c in 0..cols {
+                assert_eq!(map.sample_to_world(c, r), source.sample_world(c, r));
+            }
+        }
+    }
 }

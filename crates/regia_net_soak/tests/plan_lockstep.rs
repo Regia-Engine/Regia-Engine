@@ -640,3 +640,17 @@ fn the_lockstep_block_carries_the_delay_over_the_run_and_the_late_stamp_flags() 
     assert!(md.contains("Seats flagged for late stamping"), "{md}");
     assert!(md.contains(&format!("| [{seat}] |")), "{md}");
 }
+
+/// Client captures are of the replication workload: a failed lockstep match is not rerun as one.
+#[test]
+fn a_lockstep_run_writes_no_replication_captures() {
+    let dir = std::env::temp_dir().join(format!("regia-lockstep-captures-{}", std::process::id()));
+    let out = regia_net_soak::write_failure_captures(&scenario("lockstep-mix", 2, 2), &dir);
+    let wrote = dir.exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    let error = out
+        .map(|(paths, _)| paths)
+        .expect_err("a lockstep run has no client captures");
+    assert!(error.contains("lockstep"), "{error}");
+    assert!(!wrote, "nothing was written");
+}

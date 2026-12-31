@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use regia_asset::gaussian_splats::{GaussianSplat, SplatAsset, SplatAssetLoader};
 use regia_asset::{
     AssetId, AssetLoadError, AssetLoader, AssetServer, AssetServerSettings, AssetTypeTag,
     COOKED_FORMAT_VERSION, CookedHeader, CookedImage, CookedTexture, CpuMesh, LoadContext, LoadSettings,
@@ -388,6 +389,30 @@ fn the_handle_report_lists_built_in_kinds_that_hold_assets() {
     assert_eq!(image_row.cpu_bytes, 16);
     assert!(server.handle_report(Some("texture")).kinds.is_empty());
     assert!(server.handle_report(Some("material")).kinds.is_empty());
+}
+
+/// A loaded splat capture is listed under its own kind with its CPU bytes, beside no idle kind.
+#[test]
+fn the_handle_report_lists_a_loaded_splat() {
+    let p = Project::new("builtin-splat-report");
+    let id = AssetId::new_random();
+    let capture = SplatAsset::new(0, vec![GaussianSplat::default()]).expect("capture");
+    let payload = capture.encode().expect("encode");
+    p.write(id, SplatAssetLoader.type_tag(), &payload, &[]);
+    let mut server = p.server();
+    let splat = server.load::<SplatAsset>(id).expect("splat");
+    server.wait_for_loads();
+    server.update();
+
+    let report = server.handle_report(None);
+    let names: Vec<&str> = report.kinds.iter().map(|k| k.kind.as_str()).collect();
+    assert_eq!(names, vec!["splat"]);
+    assert_eq!((report.kinds[0].loaded, report.kinds[0].strong_handles), (1, 1));
+    assert_eq!(
+        report.assets[0].cpu_bytes,
+        std::mem::size_of::<GaussianSplat>() as u64
+    );
+    drop(splat);
 }
 
 const LINK_TYPE: &str = "asset_builtin_handles_test::Link";

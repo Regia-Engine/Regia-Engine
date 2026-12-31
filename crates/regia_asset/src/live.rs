@@ -78,7 +78,7 @@ impl SourceKind {
         if in_level_dir {
             return Self::Level;
         }
-        let suffixes: [(&str, Self); 29] = [
+        let suffixes: [(&str, Self); 30] = [
             (".material.ron", Self::Material),
             (".matgraph.ron", Self::MaterialGraph),
             (".matinst.ron", Self::MaterialInstance),
@@ -111,6 +111,8 @@ impl SourceKind {
             // Logic graphs: a `LogicGraphRef`'s file hot-reloads into the running graph (KI-GP-029).
             (".logic.ron", Self::GameplayData),
             (".goap.ron", Self::GameplayData),
+            // Hair groom assets (`.groom.ron` v1, ADR-15803).
+            (".groom.ron", Self::GameplayData),
             // Opaque blob descriptors (ADR-13213): the cook carries the named file into a pak as it is;
             // no runtime system re-reads the descriptor.
             (".blob.ron", Self::Other),

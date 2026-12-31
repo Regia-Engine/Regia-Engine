@@ -51,6 +51,7 @@ fn shot4() -> VfxCamera {
     VfxCamera {
         eye: SHOT4,
         target: Vec3::new(0.0, 450.0, 0.0),
+        up: Vec3::Y,
         fov_y: 26.0f32.to_radians(),
         near: 1.0,
         far: 20_000.0,
@@ -62,6 +63,7 @@ fn near() -> VfxCamera {
     VfxCamera {
         eye: Vec3::new(0.0, 100.0, 1_200.0),
         target: Vec3::new(0.0, 100.0, 0.0),
+        up: Vec3::Y,
         fov_y: 30.0f32.to_radians(),
         near: 1.0,
         far: 20_000.0,

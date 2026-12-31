@@ -6,15 +6,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Value, VmState};
+#[cfg(not(feature = "luau"))]
+use mlua::HookTriggers;
+use mlua::{Lua, LuaOptions, StdLib, Value, VmState};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{LuaErrorCode, ModError};
+use crate::error::{LuaErrorCode, ModError, is_allocator_text};
 
 /// Host budgets. A mod's manifest may ask for less, never more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LuaLimits {
-    /// VM instructions one call may run (counted every `hook_interval` instructions).
+    /// VM work one call may run. Lua 5.1 counts instructions, every `hook_interval` instructions.
+    /// Luau has no instruction counter: each interrupt (a call or a loop back-edge) charges 1
+    /// of this same budget (ADR-15578). `hook_interval` stays the Lua 5.1 hook spacing.
     pub instruction_budget: u64,
     /// Bytes one state may allocate.
     pub memory_limit_bytes: u64,
@@ -195,6 +199,16 @@ impl Budget {
     pub(crate) fn memory_tripped(&self) -> bool {
         self.memory_tripped.load(Ordering::Relaxed)
     }
+    /// Counts `units` of VM work and raises the budget error when the call is past its limit,
+    /// already tripped, or past the watchdog.
+    fn charge_interval(&self, units: u64) -> mlua::Result<VmState> {
+        let used = self.used.fetch_add(units, Ordering::Relaxed) + units;
+        if used > self.limit.load(Ordering::Relaxed) || self.tripped() || self.past_watchdog() {
+            return Err(self.exhausted());
+        }
+        Ok(VmState::Continue)
+    }
+
     /// Counts host work done for the script as `instructions`, and raises the budget error past
     /// the limit (the count hook never runs while a host function does).
     pub(crate) fn charge(&self, instructions: u64) -> mlua::Result<()> {
@@ -217,7 +231,11 @@ const PRELUDE: &str = r#"
 local tripped, log_line, mem_kib = ...
 local raw_pcall, raw_xpcall, raw_resume, raw_tostring = pcall, xpcall, coroutine.resume, tostring
 local raw_rep, raw_sort = string.rep, table.sort
-local select, error, concat, unpack, tonumber, type = select, error, table.concat, unpack, tonumber, type
+local unpack = unpack or table.unpack
+local select, error, concat, tonumber, type = select, error, table.concat, tonumber, type
+-- Lua 5.1 has a global `unpack`. Luau has `table.unpack` only; publish that under the same name
+-- so a chunk written for either dialect can unpack a list.
+if rawget(_G, "unpack") == nil then rawset(_G, "unpack", unpack) end
 -- Lua 5.1's pcall and xpcall push their status without checking the stack, so a protected
 -- function returning many values overruns the C frame. They run a closure that packs the
 -- results into one table instead; `unpack` checks the stack.
@@ -241,7 +259,12 @@ local function guard(h)
     return h(e)
   end
 end
-xpcall = function(f, h) return pass_packed(raw_xpcall(function() return pack(f()) end, guard(h))) end
+-- Lua 5.1 accepts a handler that is not a function and ignores it. Luau's xpcall rejects
+-- that before the call. A non-function handler takes the pcall path so both dialects agree.
+xpcall = function(f, h)
+  if type(h) ~= "function" then return pass_packed(raw_pcall(call_packed, f)) end
+  return pass_packed(raw_xpcall(function() return pack(f()) end, guard(h)))
+end
 coroutine.resume = function(co, ...) return pass(raw_resume(co, ...)) end
 print = function(...)
   local parts = {}
@@ -292,12 +315,13 @@ pub(crate) struct Sandbox {
 pub(crate) fn new_state(limits: &LuaLimits) -> Result<Sandbox, ModError> {
     let internal =
         |e: mlua::Error| ModError::new(LuaErrorCode::Runtime, format!("creating the Lua state: {e}"));
-    let lua = Lua::new_with(
-        // Lua 5.1 opens `coroutine` with the base library.
-        StdLib::STRING | StdLib::TABLE | StdLib::MATH,
-        LuaOptions::default(),
-    )
-    .map_err(internal)?;
+    // Lua 5.1 opens `coroutine` with the base library. Luau does not, so the coroutine library
+    // is requested on that dialect only. `buffer`, `bit32`, `utf8` and `vector` stay closed.
+    #[cfg(not(feature = "luau"))]
+    let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH;
+    #[cfg(feature = "luau")]
+    let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::COROUTINE;
+    let lua = Lua::new_with(libs, LuaOptions::default()).map_err(internal)?;
     let budget = Arc::new(Budget::default());
     budget
         .max_call_millis
@@ -310,18 +334,26 @@ pub(crate) fn new_state(limits: &LuaLimits) -> Result<Sandbox, ModError> {
     for lib in ["io", "os", "debug"] {
         globals.raw_set(lib, Value::Nil).map_err(internal)?;
     }
+    #[cfg(feature = "luau")]
+    for lib in ["buffer", "bit32", "utf8", "vector"] {
+        globals.raw_set(lib, Value::Nil).map_err(internal)?;
+    }
     let string: mlua::Table = globals.raw_get("string").map_err(internal)?;
     string.raw_set("dump", Value::Nil).map_err(internal)?;
     crate::pattern::install(&lua, &string, &budget, limits.memory_limit_bytes).map_err(internal)?;
+    let math_table: mlua::Table = globals.raw_get("math").map_err(internal)?;
+    crate::math::install(&lua, &math_table).map_err(internal)?;
 
     let trip_budget = Arc::clone(&budget);
     let tripped = lua
         .create_function(move |_lua, err: Value| {
-            // The allocator's message is exactly this; a script's own text that only begins with
-            // it is an ordinary error. `error(OOM_MESSAGE, 0)` still reads as a trip, and only
-            // ends the call of the mod that raised it.
+            // The allocator's message is exactly this, or this after the `file:line` position
+            // `coroutine.wrap` adds when it raises the error again. A script's own text that only
+            // holds the words is an ordinary error. `error(OOM_MESSAGE)` still reads as a trip,
+            // and only ends the call of the mod that raised it.
             if let Value::String(s) = &err
-                && s.as_bytes() == OOM_MESSAGE.as_bytes()
+                && s.as_bytes().ends_with(OOM_MESSAGE.as_bytes())
+                && std::str::from_utf8(&s.as_bytes()).is_ok_and(is_allocator_text)
             {
                 trip_budget.memory_tripped.store(true, Ordering::Relaxed);
             }
@@ -351,25 +383,74 @@ pub(crate) fn new_state(limits: &LuaLimits) -> Result<Sandbox, ModError> {
         .set_mode(mlua::chunk::ChunkMode::Text)
         .call::<()>((tripped, log_line, mem_kib))
         .map_err(internal)?;
+    crate::host::install_stubs(&lua).map_err(internal)?;
 
     let hook_budget = Arc::clone(&budget);
     let interval = limits.hook_interval.max(1);
+    install_budget_check(&lua, hook_budget, interval).map_err(internal)?;
+    Ok(Sandbox { lua, budget })
+}
+
+/// Lua 5.1 counts every `interval` instructions and charges that many.
+#[cfg(not(feature = "luau"))]
+fn install_budget_check(lua: &Lua, budget: Arc<Budget>, interval: u32) -> mlua::Result<()> {
     lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(interval),
-        move |_lua, _debug| {
-            let used =
-                hook_budget.used.fetch_add(u64::from(interval), Ordering::Relaxed) + u64::from(interval);
-            if used > hook_budget.limit.load(Ordering::Relaxed)
-                || hook_budget.tripped()
-                || hook_budget.past_watchdog()
-            {
-                return Err(hook_budget.exhausted());
-            }
-            Ok(VmState::Continue)
-        },
+        move |_lua, _debug| budget.charge_interval(u64::from(interval)),
     )
-    .map_err(internal)?;
-    Ok(Sandbox { lua, budget })
+}
+
+/// Luau has no instruction counter. Each interrupt (a call or a loop back-edge) charges 1.
+/// `interval` is the Lua 5.1 hook spacing and is not a multiplier here: a loop that fits an
+/// instruction budget on Lua 5.1 must still fit this budget.
+#[cfg(feature = "luau")]
+fn install_budget_check(lua: &Lua, budget: Arc<Budget>, _interval: u32) -> mlua::Result<()> {
+    lua.set_interrupt(move |_lua| budget.charge_interval(1));
+    Ok(())
+}
+
+/// Freezes Luau library tables and gives the thread a proxy environment whose raw keys are the
+/// frozen libraries, so `globals().raw_get` still finds `regia`, `math` and `require`.
+///
+/// No-op on Lua 5.1. Called after the host API is installed: `math.random` is already the
+/// engine generator. `luaL_sandbox` marks every table that sits directly in the globals
+/// read-only, which includes `regia`, and `luaL_sandboxthread` turns on safeenv. Scripts assign
+/// `regia`'s fields and a required module must see the globals the entry chunk wrote, so `regia`
+/// is writable again and safeenv is off. `math`, `string` and `table` stay read-only.
+/// `regia.state` is nested, so the shallow freeze never marked it. `_G` is the proxy.
+pub(crate) fn engage_luau_sandbox(lua: &Lua) -> Result<(), ModError> {
+    #[cfg(not(feature = "luau"))]
+    {
+        let _ = lua;
+        Ok(())
+    }
+    #[cfg(feature = "luau")]
+    {
+        let failed =
+            |error: mlua::Error| ModError::new(LuaErrorCode::Runtime, format!("Luau sandbox: {error}"));
+        let base = lua.globals();
+        let mut entries = Vec::new();
+        for pair in base.pairs::<Value, Value>() {
+            entries.push(pair.map_err(failed)?);
+        }
+        lua.sandbox(true).map_err(failed)?;
+        let proxy = lua.globals();
+        for (key, value) in entries {
+            if matches!(&key, Value::String(name) if name.as_bytes() == b"_G") {
+                continue;
+            }
+            let existing: Value = proxy.raw_get(key.clone()).map_err(failed)?;
+            if matches!(existing, Value::Nil) {
+                proxy.raw_set(key, value).map_err(failed)?;
+            }
+        }
+        proxy.raw_set("_G", proxy.clone()).map_err(failed)?;
+        if let Value::Table(regia) = proxy.raw_get::<Value>("regia").map_err(failed)? {
+            regia.set_readonly(false);
+        }
+        proxy.set_safeenv(false);
+        Ok(())
+    }
 }
 
 /// Applies the memory cap (after the host API is installed, so setup never fails on a small
@@ -399,10 +480,15 @@ fn is_memory_error(error: &mlua::Error) -> bool {
 
 /// Compiles and runs a text chunk named `name`.
 pub(crate) fn load_text(lua: &Lua, source: &str, name: &str) -> mlua::Result<mlua::Function> {
-    lua.load(source)
+    let chunk = lua
+        .load(source)
         .set_name(format!("={name}"))
-        .set_mode(mlua::chunk::ChunkMode::Text)
-        .into_function()
+        .set_mode(mlua::chunk::ChunkMode::Text);
+    // Luau binds a chunk to the environment that exists when it is loaded. Name that table so a
+    // module shares the caller's globals instead of a table captured before the sandbox proxy.
+    #[cfg(feature = "luau")]
+    let chunk = chunk.set_environment(lua.globals());
+    chunk.into_function()
 }
 
 #[cfg(test)]

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ECS components for physics bodies, colliders, joints and characters (specs/15 § 2).
 //!
-//! Rapier handles ([`RigidBodyHandle`], [`ColliderHandle`], [`JointHandle`]) are internal,
-//! never saved, and inserted only by this crate's sync systems. [`BodyMarker`] is the M14
-//! name of [`RigidBodyHandle`] and still works.
+//! Generational handles ([`BodyHandle`], [`ColliderHandle`], [`JointHandle`]) are internal
+//! runtime tokens inserted by this crate's sync systems. They derive `Reflect` and `serde`
+//! with a stable `(raw, generation)` layout without registering `ReflectComponent`, so scene
+//! serializers skip ephemeral handles. Deprecated aliases `RigidBodyHandle` and
+//! `BodyMarker` remain as type aliases to [`BodyHandle`] (ADR-16908).
 //!
 //! The user-facing set: [`RigidBody`] (with [`BodyKind::Kinematic`]), [`Mass`], [`Collider`]
-//! with every [`ColliderShape`], [`Velocity`], [`ExternalForce`]/[`ExternalImpulse`], [`Joint`]
-//! with `break_force`, and [`CharacterBody`] for the character controller (§ 4).
+//! with every [`ColliderShape`] ([`Shape`]), [`Velocity`], [`ExternalForce`]/[`ExternalImpulse`],
+//! [`Joint`] with `break_force`, and [`CharacterBody`] for the character controller (§ 4).
 
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::attrs::Range;
@@ -15,94 +17,227 @@ use regia_ecs::prelude::*;
 use regia_scene::Transform;
 
 // ---------------------------------------------------------------------------
-// Rapier handle wrappers (internal, not saved; spec 15 § 1)
+// Generational handles (runtime tokens, not saved in scene files; spec 15 § 1, ADR-16908)
 // ---------------------------------------------------------------------------
 
-/// Wraps a rapier `RigidBodyHandle` as a component. Internal-only; never saved.
+/// Generational handle identifying a rigid body in [`PhysicsWorld`](crate::PhysicsWorld).
 ///
-/// Rapier handles are (index, generation): a freed index is recycled with a new
-/// generation, so both parts are stored (the M14 `from_raw` constructor keeps
-/// generation 0).
-#[derive(Component, Debug, Clone, Copy)]
-pub struct RigidBodyHandle {
-    /// Index of the rapier handle (valid only within one `PhysicsWorld` session).
+/// Handles carry `(raw, generation)`: a freed slot index is recycled with a new generation so
+/// stale handles never alias a newly created body. Valid only within the world session that
+/// issued it.
+#[derive(
+    Component,
+    Reflect,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[reflect(Default)]
+pub struct BodyHandle {
+    /// Slot index of the body within its `PhysicsWorld`.
     pub raw: u32,
-    /// Generation of the rapier handle (invalidated when the index is recycled).
+    /// Generation counter for the slot (invalidated when the slot is recycled).
     pub generation: u32,
 }
 
-/// The M14 name of [`RigidBodyHandle`]; kept so cosmetic-debris code keeps compiling.
-pub type BodyMarker = RigidBodyHandle;
+/// Deprecated alias for [`BodyHandle`] (ADR-16908).
+#[deprecated(since = "0.9.6", note = "use `BodyHandle` (ADR-16908)")]
+pub type RigidBodyHandle = BodyHandle;
 
-/// Wraps a rapier `ColliderHandle` as a component. Internal-only; never saved.
-#[derive(Component, Debug, Clone, Copy)]
+/// Deprecated M14 alias for [`BodyHandle`] (ADR-16908).
+#[deprecated(since = "0.9.6", note = "use `BodyHandle` (ADR-16908)")]
+pub type BodyMarker = BodyHandle;
+
+/// Generational handle identifying a collider in [`PhysicsWorld`](crate::PhysicsWorld).
+#[derive(
+    Component,
+    Reflect,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[reflect(Default)]
 pub struct ColliderHandle {
-    /// Index of the rapier handle.
+    /// Slot index of the collider within its `PhysicsWorld`.
     pub raw: u32,
-    /// Generation of the rapier handle (invalidated when the index is recycled).
+    /// Generation counter for the slot (invalidated when the slot is recycled).
     pub generation: u32,
 }
 
-/// Wraps a rapier `ImpulseJointHandle` as a component. Internal-only; never saved.
-#[derive(Component, Debug, Clone, Copy)]
+/// Generational handle identifying a joint in [`PhysicsWorld`](crate::PhysicsWorld).
+#[derive(
+    Component,
+    Reflect,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[reflect(Default)]
 pub struct JointHandle {
-    /// Index of the rapier handle.
+    /// Slot index of the joint within its `PhysicsWorld`.
     pub raw: u32,
-    /// Generation of the rapier handle (invalidated when the index is recycled).
+    /// Generation counter for the slot (invalidated when the slot is recycled).
     pub generation: u32,
 }
 
-impl RigidBodyHandle {
-    /// Creates a [`RigidBodyHandle`] from a rapier handle's index (generation 0 —
-    /// the M14 debris API).
-    pub fn from_raw(raw: u32) -> Self {
+impl BodyHandle {
+    /// Creates a [`BodyHandle`] from a raw slot index with generation 0.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
         Self { raw, generation: 0 }
     }
 
-    /// Wraps a full rapier handle (index + generation).
-    pub fn from_rapier(handle: rapier3d::dynamics::RigidBodyHandle) -> Self {
+    /// Creates a [`BodyHandle`] from explicit `(index, generation)` parts.
+    #[must_use]
+    pub const fn from_raw_parts(index: u32, generation: u32) -> Self {
+        Self {
+            raw: index,
+            generation,
+        }
+    }
+
+    /// Splits this handle into `(index, generation)`.
+    #[must_use]
+    pub const fn into_raw_parts(self) -> (u32, u32) {
+        (self.raw, self.generation)
+    }
+
+    /// Slot index of the handle.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.raw
+    }
+
+    /// Generation of the handle.
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Wraps a backend body handle (crate-private conversion).
+    pub(crate) fn from_rapier(handle: rapier3d::dynamics::RigidBodyHandle) -> Self {
         let (raw, generation) = handle.into_raw_parts();
         Self { raw, generation }
     }
 
-    /// Converts back to a rapier handle. Only valid within the same `PhysicsWorld` session.
-    pub fn to_handle(&self) -> rapier3d::dynamics::RigidBodyHandle {
+    /// Converts to a backend body handle (crate-private conversion).
+    pub(crate) fn to_handle(self) -> rapier3d::dynamics::RigidBodyHandle {
         rapier3d::dynamics::RigidBodyHandle::from_raw_parts(self.raw, self.generation)
     }
 }
 
 impl ColliderHandle {
-    /// Creates a [`ColliderHandle`] from a rapier handle's index (generation 0).
-    pub fn from_raw(raw: u32) -> Self {
+    /// Creates a [`ColliderHandle`] from a raw slot index with generation 0.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
         Self { raw, generation: 0 }
     }
 
-    /// Wraps a full rapier handle (index + generation).
-    pub fn from_rapier(handle: rapier3d::geometry::ColliderHandle) -> Self {
+    /// Creates a [`ColliderHandle`] from explicit `(index, generation)` parts.
+    #[must_use]
+    pub const fn from_raw_parts(index: u32, generation: u32) -> Self {
+        Self {
+            raw: index,
+            generation,
+        }
+    }
+
+    /// Splits this handle into `(index, generation)`.
+    #[must_use]
+    pub const fn into_raw_parts(self) -> (u32, u32) {
+        (self.raw, self.generation)
+    }
+
+    /// Slot index of the handle.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.raw
+    }
+
+    /// Generation of the handle.
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Wraps a backend collider handle (crate-private conversion).
+    pub(crate) fn from_rapier(handle: rapier3d::geometry::ColliderHandle) -> Self {
         let (raw, generation) = handle.into_raw_parts();
         Self { raw, generation }
     }
 
-    /// Converts back to a rapier handle.
-    pub fn to_handle(&self) -> rapier3d::geometry::ColliderHandle {
+    /// Converts to a backend collider handle (crate-private conversion).
+    pub(crate) fn to_handle(self) -> rapier3d::geometry::ColliderHandle {
         rapier3d::geometry::ColliderHandle::from_raw_parts(self.raw, self.generation)
     }
 }
 
 impl JointHandle {
-    /// Creates a [`JointHandle`] from a rapier handle's index (generation 0).
-    pub fn from_raw(raw: u32) -> Self {
+    /// Creates a [`JointHandle`] from a raw slot index with generation 0.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
         Self { raw, generation: 0 }
     }
 
-    /// Wraps a full rapier handle (index + generation).
-    pub fn from_rapier(handle: rapier3d::dynamics::ImpulseJointHandle) -> Self {
+    /// Creates a [`JointHandle`] from explicit `(index, generation)` parts.
+    #[must_use]
+    pub const fn from_raw_parts(index: u32, generation: u32) -> Self {
+        Self {
+            raw: index,
+            generation,
+        }
+    }
+
+    /// Splits this handle into `(index, generation)`.
+    #[must_use]
+    pub const fn into_raw_parts(self) -> (u32, u32) {
+        (self.raw, self.generation)
+    }
+
+    /// Slot index of the handle.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.raw
+    }
+
+    /// Generation of the handle.
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Wraps a backend joint handle (crate-private conversion).
+    pub(crate) fn from_rapier(handle: rapier3d::dynamics::ImpulseJointHandle) -> Self {
         let (raw, generation) = handle.into_raw_parts();
         Self { raw, generation }
     }
 
-    /// Converts back to a rapier handle.
-    pub fn to_handle(&self) -> rapier3d::dynamics::ImpulseJointHandle {
+    /// Converts to a backend joint handle (crate-private conversion).
+    pub(crate) fn to_handle(self) -> rapier3d::dynamics::ImpulseJointHandle {
         rapier3d::dynamics::ImpulseJointHandle::from_raw_parts(self.raw, self.generation)
     }
 }
@@ -112,7 +247,9 @@ impl JointHandle {
 // ---------------------------------------------------------------------------
 
 /// Whether a body is dynamic, kinematic or static.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Reflect, Default, Component)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Reflect, Default, Component, serde::Serialize, serde::Deserialize,
+)]
 #[reflect(Component, Default)]
 pub enum BodyKind {
     /// Moves under forces and collisions.
@@ -128,7 +265,9 @@ pub enum BodyKind {
 ///
 /// Stored as plain bools so it reflects and serializes; converted to rapier's bitflags
 /// by the sync.
-#[derive(Reflect, Debug, Clone, Copy, Default, PartialEq, Eq, Component)]
+#[derive(
+    Reflect, Debug, Clone, Copy, Default, PartialEq, Eq, Component, serde::Serialize, serde::Deserialize,
+)]
 #[reflect(Component, Default)]
 pub struct LockedAxes {
     /// Lock translation along local X.
@@ -156,8 +295,8 @@ impl LockedAxes {
         rotation_z: false,
     };
 
-    /// Converts to rapier's bitflags.
-    pub fn to_rapier(self) -> rapier3d::dynamics::LockedAxes {
+    /// Converts to the internal backend lock bitflags (crate-private).
+    pub(crate) fn to_rapier(self) -> rapier3d::dynamics::LockedAxes {
         use rapier3d::dynamics::LockedAxes as RapierLocked;
         let mut axes = RapierLocked::empty();
         axes.set(RapierLocked::TRANSLATION_LOCKED_X, self.translation_x);
@@ -167,6 +306,19 @@ impl LockedAxes {
         axes.set(RapierLocked::ROTATION_LOCKED_Y, self.rotation_y);
         axes.set(RapierLocked::ROTATION_LOCKED_Z, self.rotation_z);
         axes
+    }
+
+    /// Converts from internal backend lock bitflags (crate-private).
+    pub(crate) fn from_rapier(axes: rapier3d::dynamics::LockedAxes) -> Self {
+        use rapier3d::dynamics::LockedAxes as RapierLocked;
+        Self {
+            translation_x: axes.contains(RapierLocked::TRANSLATION_LOCKED_X),
+            translation_y: axes.contains(RapierLocked::TRANSLATION_LOCKED_Y),
+            translation_z: axes.contains(RapierLocked::TRANSLATION_LOCKED_Z),
+            rotation_x: axes.contains(RapierLocked::ROTATION_LOCKED_X),
+            rotation_y: axes.contains(RapierLocked::ROTATION_LOCKED_Y),
+            rotation_z: axes.contains(RapierLocked::ROTATION_LOCKED_Z),
+        }
     }
 }
 
@@ -428,7 +580,21 @@ pub enum ColliderShape {
     },
 }
 
+/// Short canonical alias for [`ColliderShape`] (ADR-16908).
+///
+/// Both names refer to the exact same reflected enum so existing scene files keep their
+/// `ColliderShape` type path unchanged.
+pub type Shape = ColliderShape;
+
 impl ColliderShape {
+    /// Returns `true` when this shape's parameters are valid and buildable by the physics
+    /// backend (finite non-negative extents, valid hull/trimesh/heightfield data, non-nested
+    /// compounds).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        crate::step::validate_shape(self)
+    }
+
     /// Builds a static/kinematic trimesh from raw triangle data (tunnel collision meshes).
     ///
     /// `indices` must be a non-empty multiple of three vertex indexes into `vertices`.
@@ -500,8 +666,8 @@ pub enum CombineRule {
 }
 
 impl CombineRule {
-    /// Converts to rapier's enum.
-    pub fn to_rapier(self) -> rapier3d::dynamics::CoefficientCombineRule {
+    /// Converts to the internal backend combine-rule enum (crate-private).
+    pub(crate) fn to_rapier(self) -> rapier3d::dynamics::CoefficientCombineRule {
         match self {
             Self::Average => rapier3d::dynamics::CoefficientCombineRule::Average,
             Self::Min => rapier3d::dynamics::CoefficientCombineRule::Min,
@@ -705,6 +871,93 @@ pub struct JointMotorConfig {
     pub max_force: f32,
 }
 
+/// One control point on a cubic Hermite spline path joint (`JointKind::Path`).
+#[derive(Reflect, Debug, Clone, Copy, PartialEq)]
+pub struct PathControlPoint {
+    /// Control-point position in the path owner's local joint frame (meters).
+    pub position: Vec3,
+    /// Tangent vector at this control point.
+    pub tangent: Vec3,
+    /// Up/normal vector at this control point.
+    pub normal: Vec3,
+}
+
+impl Default for PathControlPoint {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            tangent: Vec3::X,
+            normal: Vec3::Y,
+        }
+    }
+}
+
+impl PathControlPoint {
+    /// Builds smooth Catmull-Rom control points passing through `positions` with shared `normal`.
+    #[must_use]
+    pub fn catmull_rom(positions: &[Vec3], normal: Vec3, looped: bool) -> Vec<Self> {
+        let n = positions.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let norm = normal.try_normalize().unwrap_or(Vec3::Y);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let prev = if i == 0 {
+                if looped { positions[n - 1] } else { positions[0] }
+            } else {
+                positions[i - 1]
+            };
+            let next = if i + 1 == n {
+                if looped { positions[0] } else { positions[n - 1] }
+            } else {
+                positions[i + 1]
+            };
+            let tangent = if !looped && (i == 0 || i + 1 == n) {
+                next - prev
+            } else {
+                (next - prev) * 0.5
+            };
+            out.push(Self {
+                position: positions[i],
+                tangent,
+                normal: norm,
+            });
+        }
+        out
+    }
+}
+
+/// How the connected body's orientation is constrained along a [`JointKind::Path`].
+#[derive(Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PathRotationMode {
+    /// Free to rotate about all axes.
+    #[default]
+    Free,
+    /// May only rotate around the path tangent.
+    AroundTangent,
+    /// May only rotate around the path normal.
+    AroundNormal,
+    /// May only rotate around the path binormal.
+    AroundBinormal,
+    /// Orientation locked to the path's `(tangent, normal, binormal)` frame.
+    ToPath,
+    /// Orientation locked to the path owner's frame (ignoring path curvature).
+    FullyConstrained,
+}
+
+/// Motor operating mode along a [`JointKind::Path`].
+#[derive(Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PathMotorMode {
+    /// Motor disabled (passive friction `max_friction` still applies when positive).
+    #[default]
+    Off,
+    /// Drive speed along the path tangent toward `motor_target` (m/s).
+    Velocity,
+    /// Drive path fraction toward `motor_target`.
+    Position,
+}
+
 /// The kind of joint connecting two bodies (spec 15 § 2 `Joint`).
 #[derive(Reflect, Debug, Clone, Default, PartialEq)]
 pub enum JointKind {
@@ -766,6 +1019,65 @@ pub enum JointKind {
         /// at which every angle is zero; `None` takes the relative rotation the bodies have
         /// when the joint is created.
         rest: Option<Quat>,
+    },
+    /// Couples rotation of this entity's body about `axis_a` with rotation of `connected`
+    /// about `axis_b`: `w_a · axis_a + ratio * (w_b · axis_b) = 0`.
+    Gear {
+        /// Hinge axis in this body's local space.
+        axis_a: Vec3,
+        /// Hinge axis in the connected body's local space.
+        axis_b: Vec3,
+        /// Gear ratio `w_a = -ratio * w_b` (for meshing external gears: `teeth_b / teeth_a`).
+        ratio: f32,
+    },
+    /// Couples rotation of this entity's body (pinion) about `hinge_axis` with linear
+    /// translation of `connected` (rack) along `slider_axis`:
+    /// `w_a · hinge_axis - ratio * (v_b · slider_axis) = 0`.
+    RackAndPinion {
+        /// Pinion rotation axis in this body's local space.
+        hinge_axis: Vec3,
+        /// Rack translation axis in the connected body's local space.
+        slider_axis: Vec3,
+        /// Ratio `theta_pinion / x_rack` in radians per meter.
+        ratio: f32,
+    },
+    /// Links this body's `anchor` and `connected`'s `connected_anchor` by a rope running over
+    /// two fixed world-space pulley points (`fixed_point_a` and `fixed_point_b`).
+    /// Effective rope length `len_a + ratio * len_b` stays within `[min_length, max_length]`.
+    /// Negative `min_length` or `max_length` auto-measures from the initial poses.
+    Pulley {
+        /// Fixed world-space pulley sheave on this body's side.
+        fixed_point_a: Vec3,
+        /// Fixed world-space pulley sheave on the connected body's side.
+        fixed_point_b: Vec3,
+        /// Mechanical advantage ratio `> 0.0` (`len_a + ratio * len_b`).
+        ratio: f32,
+        /// Minimum effective rope length (m; `< 0` auto-measures from initial pose).
+        min_length: f32,
+        /// Maximum effective rope length (m; `< 0` auto-measures from initial pose).
+        max_length: f32,
+    },
+    /// Constrains `connected` to follow a piecewise cubic Hermite spline path in this body's
+    /// local space (anchored at `anchor`).
+    Path {
+        /// Spline control points (at least 2).
+        points: Vec<PathControlPoint>,
+        /// Whether the last control point connects back to the first.
+        looped: bool,
+        /// Orientation constraint mode along the path.
+        rotation_mode: PathRotationMode,
+        /// Motor operating mode along the path tangent.
+        motor_mode: PathMotorMode,
+        /// Target speed (m/s, `Velocity`) or target path fraction (`Position`).
+        motor_target: f32,
+        /// Position motor spring frequency (Hz).
+        motor_stiffness: f32,
+        /// Position motor damping ratio.
+        motor_damping: f32,
+        /// Maximum motor force along the path tangent (N; `0` = unlimited).
+        max_force: f32,
+        /// Passive friction force along the path tangent when motor is `Off` (N).
+        max_friction: f32,
     },
 }
 
@@ -969,16 +1281,37 @@ mod tests {
     #[test]
     fn handle_round_trip() {
         let h = rapier3d::dynamics::RigidBodyHandle::from_raw_parts(42, 7);
-        let marker = BodyMarker::from_rapier(h);
-        let back = marker.to_handle();
+        let handle = BodyHandle::from_rapier(h);
+        let back = handle.to_handle();
         assert_eq!(back, h, "index and generation survive the round trip");
+        assert_eq!(handle.into_raw_parts(), (42, 7));
+        assert_eq!(BodyHandle::from_raw_parts(42, 7), handle);
+    }
+
+    #[test]
+    fn handles_round_trip_through_serde() {
+        let b = BodyHandle::from_raw_parts(11, 3);
+        let c = ColliderHandle::from_raw_parts(22, 5);
+        let j = JointHandle::from_raw_parts(33, 9);
+        assert_eq!(
+            ron::from_str::<BodyHandle>(&ron::to_string(&b).expect("ser body")).expect("de body"),
+            b
+        );
+        assert_eq!(
+            ron::from_str::<ColliderHandle>(&ron::to_string(&c).expect("ser col")).expect("de col"),
+            c
+        );
+        assert_eq!(
+            ron::from_str::<JointHandle>(&ron::to_string(&j).expect("ser joint")).expect("de joint"),
+            j
+        );
     }
 
     #[test]
     fn from_raw_keeps_the_m14_generation_zero_shape() {
-        let marker = BodyMarker::from_raw(42);
-        assert_eq!(marker.generation, 0);
-        assert_eq!(marker.to_handle().into_raw_parts().0, 42);
+        let handle = BodyHandle::from_raw(42);
+        assert_eq!(handle.generation, 0);
+        assert_eq!(handle.to_handle().into_raw_parts().0, 42);
     }
 
     #[test]
@@ -1071,10 +1404,13 @@ mod tests {
     }
 
     #[test]
-    fn body_marker_alias_matches_new_handle() {
-        // M14 code stores BodyMarker; it must be the same type as RigidBodyHandle.
+    // ADR-16908: unit test explicitly exercises deprecated handle aliases.
+    #[allow(deprecated)]
+    fn deprecated_body_aliases_match_body_handle() {
         let marker: BodyMarker = BodyMarker::from_raw(7);
-        let handle: RigidBodyHandle = marker;
+        let rigid: RigidBodyHandle = marker;
+        let handle: BodyHandle = rigid;
         assert_eq!(handle.raw, 7);
+        assert_eq!(handle.generation, 0);
     }
 }

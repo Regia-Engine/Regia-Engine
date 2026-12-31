@@ -10,6 +10,7 @@
 //! `crate::runtime` (protocol 1), where a delta is taken against the last value sent.
 
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -36,7 +37,12 @@ use crate::runtime::{NetEntities, NetNode};
 use crate::send::{Packer, priority_gain, rank_key, tick_budget};
 
 pub mod byte_profile;
+#[cfg(test)]
+mod despawn_batch_tests;
 pub mod relevance_view;
+mod removal_runs;
+#[cfg(test)]
+mod spawn_batch_tests;
 mod state_channel;
 mod transform_record;
 
@@ -45,10 +51,12 @@ pub use state_channel::MAX_CLIENT_ENTITIES;
 pub use state_channel::STATE_BASE_REORDER_TICKS;
 pub use state_channel::{
     ClientStateChannel, ClientStateCounters, ConnWire, IN_FLIGHT_TIMEOUT_TICKS, MIN_STATE_MTU_BYTES,
-    STATE_PACKET_LOG, STATE_PACKET_RESERVE, STATE_VERSION_RING, StateAck, StateAcks, StateCounters,
-    StateLink, StatePacket, TOMBSTONE_TICKS,
+    REMOVAL_RUNS_PROTOCOL, SPAWN_TEMPLATE_PROTOCOL, STATE_PACKET_LOG, STATE_PACKET_RESERVE,
+    STATE_VERSION_RING, StateAck, StateAcks, StateCounters, StateLink, StatePacket, TOMBSTONE_TICKS,
 };
-use state_channel::{KIND_FAR, KIND_REPEAT, KIND_SPAWN, KIND_UPDATE, OutRecord, SentRecord};
+use state_channel::{
+    KIND_FAR, KIND_REPEAT, KIND_SPAWN, KIND_UPDATE, OutRecord, RecordFields, SentRecord, SpawnShape,
+};
 pub use state_channel::{MAX_IN_FLIGHT_TIMEOUT_TICKS, MAX_STATE_PACKET_LOG, OVERSIZE_TIMEOUT_FACTOR};
 pub(crate) use state_channel::{client_apply_state_frame, read_state_header};
 use transform_record::QTransform;
@@ -431,6 +439,13 @@ struct ApplyOutcome {
 type ApplyFn =
     fn(&mut World, Entity, &mut BitReader, &CodecContext, bool, bool) -> Result<ApplyOutcome, DecodeError>;
 
+/// Client: spawns a new copy with its core components and this type's first value in one archetype
+/// placement, and emits the value's spawn notice (`false`: the entity could not be spawned).
+type SpawnCopyFn = fn(&mut World, Entity, CopyCore, &ErasedComp, NotifyWhen) -> bool;
+
+/// Places one run of fresh bare copies of this component in one archetype batch.
+type PlaceFreshFn = fn(&mut World, &mut Vec<state_channel::QueuedFresh>);
+
 /// One registered component type, type-erased.
 #[derive(Clone)]
 pub struct RepComponent {
@@ -449,9 +464,12 @@ pub struct RepComponent {
     encode: fn(&ErasedComp, &mut BitWriter, &CodecContext),
     encode_delta: fn(&ErasedComp, &ErasedComp, &mut BitWriter, &CodecContext),
     apply: ApplyFn,
-    decode_full: fn(&mut BitReader, &CodecContext) -> Result<ErasedComp, DecodeError>,
-    decode_delta: fn(&ErasedComp, &mut BitReader, &CodecContext) -> Result<ErasedComp, DecodeError>,
+    decode_full: fn(&mut BitReader, &CodecContext, Option<ErasedComp>) -> Result<ErasedComp, DecodeError>,
+    decode_delta:
+        fn(&ErasedComp, &mut BitReader, &CodecContext, Option<ErasedComp>) -> Result<ErasedComp, DecodeError>,
     install: fn(&mut World, Entity, &ErasedComp, &CodecContext, bool),
+    spawn_copy: SpawnCopyFn,
+    place_fresh: PlaceFreshFn,
     install_authority: fn(&mut World, Entity, &ErasedComp),
     remove: fn(&mut World, Entity),
     has: fn(&World, Entity) -> bool,
@@ -652,19 +670,33 @@ fn apply_of<C: Component + ReplicateCodec + std::fmt::Debug>(
 fn decode_full_of<C: Component + ReplicateCodec>(
     r: &mut BitReader,
     cx: &CodecContext,
+    spare: Option<ErasedComp>,
 ) -> Result<ErasedComp, DecodeError> {
-    Ok(Arc::new(C::decode(r, cx)?))
+    Ok(refill(spare, C::decode(r, cx)?))
 }
 
 fn decode_delta_of<C: Component + ReplicateCodec>(
     base: &ErasedComp,
     r: &mut BitReader,
     cx: &CodecContext,
+    spare: Option<ErasedComp>,
 ) -> Result<ErasedComp, DecodeError> {
     let base = base
         .downcast_ref::<C>()
         .ok_or(DecodeError::Invalid("baseline of another component"))?;
-    Ok(Arc::new(C::decode_delta(base, r, cx)?))
+    Ok(refill(spare, C::decode_delta(base, r, cx)?))
+}
+
+/// `value` as an erased value: in `spare` when nothing else holds it and it is a `C` (a value of
+/// a version the client let go), so a steady stream of decoded values allocates nothing.
+fn refill<C: Send + Sync + 'static>(spare: Option<ErasedComp>, value: C) -> ErasedComp {
+    if let Some(mut a) = spare
+        && let Some(slot) = Arc::get_mut(&mut a).and_then(|v| v.downcast_mut::<C>())
+    {
+        *slot = value;
+        return a;
+    }
+    Arc::new(value)
 }
 
 /// Client: a decoded value of a state version reaches the copy (protocol 2).
@@ -706,16 +738,7 @@ fn arrive<C: Component + ReplicateCodec + std::fmt::Debug>(
             install_value::<C>(world, e, new, spawn, cx);
         } else if !blended {
             // A step component: shown when the interpolation tick reaches its tick.
-            crate::interp::queue_step(
-                world,
-                e,
-                tick,
-                Box::new(move |w: &mut World, e: Entity| {
-                    if w.get::<crate::interp::NetReceived<C>>(e).is_some() {
-                        install_value::<C>(w, e, new, false, &CodecContext::detached());
-                    }
-                }),
-            );
+            crate::interp::queue_step(world, e, tick, new, apply_step_of::<C>);
         }
         return;
     }
@@ -727,6 +750,17 @@ fn arrive<C: Component + ReplicateCodec + std::fmt::Debug>(
         ent.remove::<crate::interp::NetReceived<C>>();
     }
     install_value::<C>(world, e, new, spawn, cx);
+}
+
+/// A queued step value of `C` reaches the copy once the interpolation tick shows `tick` (a copy
+/// whose `NetReceived` went, because the component was removed, shows nothing).
+fn apply_step_of<C: Component + ReplicateCodec + std::fmt::Debug>(world: &mut World, e: Entity, tick: u64) {
+    let Some(new) = crate::interp::take_step::<C>(world, e, tick) else {
+        return;
+    };
+    if world.get::<crate::interp::NetReceived<C>>(e).is_some() {
+        install_value::<C>(world, e, new, false, &CodecContext::detached());
+    }
 }
 
 /// Inserts a received value on a client copy and emits its `NetChanged` notice.
@@ -774,11 +808,39 @@ fn install_value<C: Component + ReplicateCodec + std::fmt::Debug>(
     }
 }
 
+/// Client: a new copy's first value lands with its core components (ADR-16247). What
+/// [`install_value`] does for a first spawn: the value as decoded (a new copy keeps no local
+/// fields) and a spawn notice unless the type never notifies.
+fn spawn_copy_of<C: Component + ReplicateCodec + std::fmt::Debug>(
+    world: &mut World,
+    e: Entity,
+    core: CopyCore,
+    value: &ErasedComp,
+    notify: NotifyWhen,
+) -> bool {
+    let Some(v) = value.downcast_ref::<C>() else {
+        return spawn_core(world, e, core, ());
+    };
+    if !spawn_core(world, e, core, v.clone()) {
+        return false;
+    }
+    if notify != NotifyWhen::Never {
+        world
+            .get_resource_or_insert_with(NetChangedEvents::<C>::default)
+            .items
+            .push(NetChanged {
+                entity: e,
+                previous: None,
+            });
+    }
+    true
+}
+
 fn has_of<C: Component>(world: &World, e: Entity) -> bool {
     world.get::<C>(e).is_some()
 }
 
-fn remove_of<C: Component>(world: &mut World, e: Entity) {
+pub(crate) fn remove_of<C: Component>(world: &mut World, e: Entity) {
     if let Ok(mut ent) = world.get_entity_mut(e) {
         // Also the interpolation copies (spec 74), so queued step values of it are dropped.
         ent.remove::<(
@@ -786,6 +848,7 @@ fn remove_of<C: Component>(world: &mut World, e: Entity) {
             crate::interp::NetReceived<C>,
             crate::interp::NetInterpValues<C>,
         )>();
+        crate::interp::drop_steps_of::<C>(&mut ent);
     }
 }
 
@@ -812,8 +875,10 @@ fn clear_events_of<C: Component>(world: &mut World) {
 /// The registered component types, in registration order.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ReplicationRegistry {
-    comps: Vec<RepComponent>,
-    by_type: HashMap<TypeId, u16>,
+    // Shared so the per-frame `clone()` the apply paths take (to release the world borrow) is a
+    // reference-count bump, not a copy of every table.
+    comps: Arc<Vec<RepComponent>>,
+    by_type: Arc<HashMap<TypeId, u16>>,
 }
 
 impl ReplicationRegistry {
@@ -828,7 +893,7 @@ impl ReplicationRegistry {
         let mut h = LayoutHasher::new();
         C::layout(&mut h);
         let index = self.comps.len() as u16;
-        self.comps.push(RepComponent {
+        Arc::make_mut(&mut self.comps).push(RepComponent {
             name: std::any::type_name::<C>(),
             options,
             has_refs: h.saw_entity(),
@@ -843,6 +908,8 @@ impl ReplicationRegistry {
             decode_full: decode_full_of::<C>,
             decode_delta: decode_delta_of::<C>,
             install: install_of::<C>,
+            spawn_copy: spawn_copy_of::<C>,
+            place_fresh: state_channel::place_fresh::<C>,
             install_authority: |world, entity, value| {
                 if let Some(value) = value.downcast_ref::<C>() {
                     world.entity_mut(entity).remove::<crate::interp::NetReceived<C>>();
@@ -856,7 +923,7 @@ impl ReplicationRegistry {
             to_debug: debug_of::<C>,
             received_debug: received_debug_of::<C>,
         });
-        self.by_type.insert(TypeId::of::<C>(), index);
+        Arc::make_mut(&mut self.by_type).insert(TypeId::of::<C>(), index);
         index
     }
 
@@ -886,7 +953,7 @@ impl ReplicationRegistry {
     pub fn hash_into(&self, h: &mut LayoutHasher) {
         h.write_str("components");
         h.write_u64(self.comps.len() as u64);
-        for c in &self.comps {
+        for c in self.comps.iter() {
             h.write_str(c.name);
             h.write_str(c.options.audience.as_str());
             h.write_u64(c.layout);
@@ -952,7 +1019,7 @@ pub fn register_replicated<C: Component + ReplicateCodec + std::fmt::Debug>(
     let id = world.register_component::<C>();
     let mut registry = world.get_resource_or_insert_with(ReplicationRegistry::default);
     let index = registry.register::<C>(opts);
-    if let Some(c) = registry.comps.get_mut(usize::from(index)) {
+    if let Some(c) = Arc::make_mut(&mut registry.comps).get_mut(usize::from(index)) {
         c.id = Some(id);
     }
 }
@@ -975,6 +1042,34 @@ pub struct NetTransform {
 /// Reads the absolute transform record of `mode` (spec 120 § 8.2, ADR-8467).
 fn decode_transform(mode: TransformReplication, r: &mut BitReader) -> Result<NetTransform, DecodeError> {
     QTransform::read_abs(mode, r).map(|q| q.to_net())
+}
+
+/// Bits the quantized transform record (spec 120 § 8.2) of `t` under `mode` occupies, on the
+/// position grid of `position_step_m` (`None`, or a step the grid refuses: raw `f32` position).
+///
+/// With `base` `None` this is the absolute form (a spawn, or an update without a usable
+/// baseline). With `base = Some((b, ticks))` it is the delta form against `b` written `ticks`
+/// server ticks after it, as the state channel sends an update against an acknowledged baseline.
+/// Only the transform is counted: the record's kind, id and version framing are not. The bits are
+/// the ones the encoder writes, so a game can size its state before it replicates it (the
+/// `encode_trace` example).
+pub fn transform_record_bits(
+    mode: TransformReplication,
+    t: &NetTransform,
+    base: Option<(&NetTransform, u32)>,
+    position_step_m: Option<f32>,
+) -> usize {
+    let quant = position_step_m.and_then(crate::profile::PositionQuantizer::new);
+    let now = QTransform::from_net(mode, t, quant);
+    let mut w = BitWriter::new();
+    match base {
+        Some((b, ticks)) => {
+            let was = QTransform::from_net(mode, b, quant);
+            now.write_delta(&was, ticks, &mut w);
+        }
+        None => now.write_abs(&mut w),
+    }
+    w.bit_len()
 }
 
 fn transform_mode_bits(mode: TransformReplication) -> u64 {
@@ -1415,6 +1510,88 @@ impl StateVersion {
     }
 }
 
+/// Compact per-entity bitset over registered component indices: zero heap allocations for worlds
+/// with up to 64 replicated component types, spilling into `extra` only beyond 64 components.
+#[derive(Debug, Default, Clone)]
+struct CompBits {
+    words: u16,
+    inline: u64,
+    extra: Vec<u64>,
+}
+
+impl CompBits {
+    #[inline]
+    fn clear_bits(&mut self) {
+        self.inline = 0;
+        if !self.extra.is_empty() {
+            self.extra.fill(0);
+        }
+    }
+
+    #[inline]
+    fn ensure_words(&mut self, words: usize) -> bool {
+        let changed = usize::from(self.words) != words;
+        if changed {
+            self.words = words as u16;
+            if words == 0 {
+                self.inline = 0;
+                self.extra.clear();
+            } else {
+                self.extra.resize(words - 1, 0);
+            }
+        }
+        changed
+    }
+
+    #[inline]
+    fn set(&mut self, ci: usize) {
+        let word = ci / 64;
+        let bit = 1u64 << (ci % 64);
+        if word == 0 {
+            self.inline |= bit;
+        } else if let Some(w) = self.extra.get_mut(word - 1) {
+            *w |= bit;
+        }
+    }
+
+    #[inline]
+    fn get(&self, ci: usize) -> bool {
+        let word = ci / 64;
+        if word >= usize::from(self.words) {
+            return false;
+        }
+        let bits = if word == 0 {
+            self.inline
+        } else {
+            self.extra.get(word - 1).copied().unwrap_or(0)
+        };
+        bits & (1u64 << (ci % 64)) != 0
+    }
+
+    #[inline]
+    fn replace_word(&mut self, word: usize, value: u64) -> bool {
+        if word == 0 {
+            let diff = self.inline != value;
+            self.inline = value;
+            diff
+        } else if let Some(w) = self.extra.get_mut(word - 1) {
+            let diff = *w != value;
+            *w = value;
+            diff
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn fill_true(&mut self) {
+        if self.words > 0 {
+            self.inline = u64::MAX;
+            self.extra.fill(u64::MAX);
+        }
+    }
+}
+
 /// The identity of a version (its address; 0 = none).
 #[derive(Debug)]
 struct ServerEntity {
@@ -1434,7 +1611,7 @@ struct ServerEntity {
     last_change: NetTick,
     server_values: Vec<Option<ErasedComp>>,
     /// Per registered component: changed since the last gather (refreshed every gather).
-    changed: Vec<bool>,
+    changed: CompBits,
     /// Any replicated component, the transform or the parent changed since the last gather.
     dirty: bool,
     /// Its `Replicated` component or parent changed at this gather.
@@ -1449,7 +1626,7 @@ struct ServerEntity {
     /// `current` was made at this gather.
     fresh_version: bool,
     /// Which registered components the entity had at the last gather (a bitset).
-    present: Vec<u64>,
+    present: CompBits,
     /// The resolved owner (recomputed when any entity's ownership inputs change).
     owner: PeerId,
     /// The ownership inputs of this entity: its `NetOwner`, `NetOwnerLink` target and parent.
@@ -1519,7 +1696,7 @@ impl ServerEntity {
 }
 
 /// One copy a connection holds.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ConnEntity {
     id: NetId,
     slot: u32,
@@ -1636,8 +1813,12 @@ pub(crate) struct ConnReplication {
     /// The relevant slots still without a copy after the last tick's pack (the pipeline's spawn
     /// candidates besides this tick's gained slots).
     owed_slots: Vec<u32>,
-    /// The per-tick lists of `gather_conn`, kept between gathers for their buffers.
+    /// The per-tick lists of the gather (`walk_conn`, `commit_conn`), kept between gathers for
+    /// their buffers.
     scratch: ConnScratch,
+    /// What the shared stage of the gather left for this connection's commit; empty between
+    /// gathers (kept for its buffers).
+    handles: ConnHandles,
     /// The state channel of the connection.
     link: StateLink,
     /// Empty writers for the next records.
@@ -1655,6 +1836,33 @@ pub(crate) struct ConnReplication {
     /// with the id and the state version measured (ADR-8419): until the entity changes it is
     /// refused without being encoded again.
     refused: HashMap<u32, (NetId, u32)>,
+    /// Host-side per-seat slow-client health and graceful degradation state (ADR-17190).
+    slow_seat: crate::slow_seat::SlowSeatState,
+}
+
+/// One connection's share of the gather's shared stage ([`build_shared_records`]), one entry per
+/// update candidate of its walk, in the walk's order.
+#[derive(Debug, Default)]
+struct ConnHandles {
+    /// The index of the candidate's record in [`SharedRecords::records`] ([`NO_SHARED`] = the
+    /// connection encodes its own).
+    records: Vec<u32>,
+    /// A handle on the entity's current version (`None` without one), cloned on one thread before
+    /// the connections commit in parallel.
+    versions: Vec<Option<Arc<StateVersion>>>,
+    /// Handles the parallel commit let go of (replaced baselines, handles no record took). They
+    /// are dropped on one thread by the next shared stage: a drop on a worker writes the
+    /// reference count every connection's commit reads beside (the version's tick and number).
+    retired: Vec<Arc<StateVersion>>,
+}
+
+impl ConnHandles {
+    /// Drops every handle, keeping the buffers.
+    fn clear(&mut self) {
+        self.records.clear();
+        self.versions.clear();
+        self.retired.clear();
+    }
 }
 
 /// What makes a connection a recorder's (spec 103 § 3): its view, and what it heals next.
@@ -1732,6 +1940,179 @@ impl ConnReplication {
         }
         self.watch.unset(slot);
         Some(ce)
+    }
+
+    /// Removes every slot in `despawned` that this connection holds, compacting `self.held` in one
+    /// pass (or truncating directly when the removed copies form a contiguous tail).
+    ///
+    /// When `shared` carries a contiguous slot range and a prebuilt slot bitset, the index slots
+    /// are cleared with one slice fill and `self.watch` is cleared with one word-wise `and_not`.
+    /// Returns `true` when every entry in `despawned` was held by this connection (leaving
+    /// `partial_gone` untouched so the caller can emit the shared despawn record with zero
+    /// per-connection allocation); otherwise appends the held entries to `partial_gone` in
+    /// `despawned` order.
+    fn remove_despawned_batch(
+        &mut self,
+        despawned: &[(NetId, u32)],
+        shared: Option<&SharedDespawns>,
+        mut pint: Option<&mut PeerInterest>,
+        retired: Option<&mut Vec<Arc<StateVersion>>>,
+        partial_gone: &mut Vec<(NetId, bool)>,
+    ) -> bool {
+        let any_refused = !self.refused.is_empty();
+        let mut all_held = true;
+        let mut removed_count = 0usize;
+        let mut min_at = usize::MAX;
+        if let Some(sd) = shared
+            && let Some(ref range) = sd.slot_range
+            && !any_refused
+            && self.index.len() >= range.end
+        {
+            let slice = &mut self.index[range.clone()];
+            let mut contiguous_all = true;
+            for &at in slice.iter() {
+                if at == NO_SLOT {
+                    contiguous_all = false;
+                    break;
+                }
+                min_at = min_at.min(at as usize);
+            }
+            if contiguous_all {
+                slice.fill(NO_SLOT);
+                self.watch.and_not(&sd.despawned_bits);
+                if let Some(pi) = pint.as_deref_mut()
+                    && !pi.send.bandwidth.by_entity.is_empty()
+                {
+                    if let Some(ref id_range) = sd.id_range
+                        && pi.send.bandwidth.by_entity.len() <= despawned.len().saturating_mul(2)
+                    {
+                        pi.send
+                            .bandwidth
+                            .by_entity
+                            .retain(|id, _| !id_range.contains(&id.0));
+                    } else {
+                        for &(id, _) in despawned {
+                            pi.send.bandwidth.by_entity.remove(&id);
+                        }
+                    }
+                }
+                removed_count = range.len();
+            } else {
+                min_at = usize::MAX;
+                let has_bw = pint
+                    .as_deref()
+                    .is_some_and(|pi| !pi.send.bandwidth.by_entity.is_empty());
+                for (idx, &(id, slot)) in despawned.iter().enumerate() {
+                    let at = self.index.get(slot as usize).copied().unwrap_or(NO_SLOT);
+                    if at == NO_SLOT {
+                        if all_held {
+                            all_held = false;
+                            partial_gone.reserve(despawned.len());
+                            partial_gone
+                                .extend(despawned[..idx].iter().map(|&(prev_id, _)| (prev_id, false)));
+                        }
+                        continue;
+                    }
+                    if !all_held {
+                        partial_gone.push((id, false));
+                    }
+                    if let Some(entry) = self.index.get_mut(slot as usize) {
+                        *entry = NO_SLOT;
+                    }
+                    if has_bw && let Some(pi) = pint.as_deref_mut() {
+                        pi.send.bandwidth.by_entity.remove(&id);
+                    }
+                    min_at = min_at.min(at as usize);
+                    removed_count += 1;
+                }
+                if removed_count > 0 {
+                    self.watch.and_not(&sd.despawned_bits);
+                }
+            }
+        } else {
+            let has_bw = pint
+                .as_deref()
+                .is_some_and(|pi| !pi.send.bandwidth.by_entity.is_empty());
+            for (idx, &(id, slot)) in despawned.iter().enumerate() {
+                if any_refused {
+                    self.refused.remove(&slot);
+                }
+                let at = self.index.get(slot as usize).copied().unwrap_or(NO_SLOT);
+                if at == NO_SLOT {
+                    if all_held {
+                        all_held = false;
+                        partial_gone.reserve(despawned.len());
+                        partial_gone.extend(despawned[..idx].iter().map(|&(prev_id, _)| (prev_id, false)));
+                    }
+                    continue;
+                }
+                if !all_held {
+                    partial_gone.push((id, false));
+                }
+                if let Some(entry) = self.index.get_mut(slot as usize) {
+                    *entry = NO_SLOT;
+                }
+                if shared.is_none() {
+                    self.watch.unset(slot);
+                }
+                if has_bw && let Some(pi) = pint.as_deref_mut() {
+                    pi.send.bandwidth.by_entity.remove(&id);
+                }
+                min_at = min_at.min(at as usize);
+                removed_count += 1;
+            }
+            if removed_count > 0
+                && let Some(sd) = shared
+            {
+                self.watch.and_not(&sd.despawned_bits);
+            }
+        }
+        if removed_count == 0 {
+            return all_held;
+        }
+        let len = self.held.len();
+        if min_at + removed_count == len {
+            if let Some(retired) = retired {
+                retired.reserve(removed_count);
+                for ce in &mut self.held[min_at..] {
+                    if let Some(base) = ce.base.take() {
+                        retired.push(base);
+                    }
+                    if !ce.flight.is_empty() {
+                        retired.extend(ce.flight.drain(..).map(|(_, v)| v));
+                    }
+                }
+            }
+            self.held.truncate(min_at);
+            return all_held;
+        }
+        let mut write = min_at;
+        for read in min_at..len {
+            let slot = self.held[read].slot;
+            let live = self.index.get(slot as usize).copied().unwrap_or(NO_SLOT) != NO_SLOT;
+            if live {
+                if write != read {
+                    self.held.swap(write, read);
+                }
+                if let Some(entry) = self.index.get_mut(slot as usize) {
+                    *entry = write as u32;
+                }
+                write += 1;
+            }
+        }
+        if let Some(retired) = retired {
+            retired.reserve(len - write);
+            for ce in &mut self.held[write..] {
+                if let Some(base) = ce.base.take() {
+                    retired.push(base);
+                }
+                if !ce.flight.is_empty() {
+                    retired.extend(ce.flight.drain(..).map(|(_, v)| v));
+                }
+            }
+        }
+        self.held.truncate(write);
+        all_held
     }
 }
 
@@ -1822,6 +2203,8 @@ pub struct ServerReplication {
     last_gather: Option<Tick>,
     /// The tick of the last gather (a send tick).
     last_send: Option<NetTick>,
+    /// A degraded seat skipped the last gather, so a pause cannot freeze on that tick.
+    last_send_coalesced: bool,
     level_removed: Vec<(u128, u128)>,
     /// A travel despawned the old level (spec 77 § 6.2): the next despawn pass forgets the removed
     /// level entities instead of keeping them for joins into the new level — but only the ones
@@ -1843,6 +2226,9 @@ pub struct ServerReplication {
     warned_large: HashSet<NetId>,
     /// Far-tier updates keep the exact record (`set_far_records(false)`).
     exact_far_records: bool,
+    /// Clients that speak protocol 5 get spawn template references (`set_offer_spawn_templates`);
+    /// on from construction (ADR-16214).
+    offer_spawn_templates: OnByDefault,
     /// Counters.
     pub counters: ReplicationCounters,
     /// Wall time of the last gather.
@@ -1868,6 +2254,24 @@ pub struct ServerReplication {
     /// Dormant peers (spec 120 § 10.3): the copies each one's client held when its connection
     /// state was dropped.
     dormant_held: BTreeMap<PeerId, Vec<NetId>>,
+    /// Workers of the per-connection encode. `0` keeps today's chunking (ADR-16441).
+    encode_workers: usize,
+    /// Wait budget of the encode batch, nanoseconds. `0` is unlimited.
+    encode_budget_ns: u64,
+    /// Per-connection encode jobs of the last gather.
+    encode_report: crate::encode_jobs::EncodeJobReport,
+    /// Host-side policy for detecting and gracefully degrading slow or thin seats (ADR-17190).
+    slow_seat_policy: crate::slow_seat::SlowSeatPolicy,
+}
+
+/// A flag that starts on, for a field of a struct whose `Default` is derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OnByDefault(bool);
+
+impl Default for OnByDefault {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 /// The connection-relevance filter of spec 72 (relevance, interest grid). Until spec 72 lands,
@@ -1888,6 +2292,44 @@ impl ServerReplication {
     /// Starts tracking a connection on a state wire.
     pub fn add_conn_on(&mut self, peer: PeerId, wire: ConnWire) {
         self.conns.entry(peer).or_default().link.wire = wire;
+    }
+
+    /// How many workers encode the connections of one gather (ADR-16441).
+    ///
+    /// `0` (the default) keeps today's scheduling: one chunk on the calling thread when no
+    /// [`NetInterest`] is installed, and `dense::worker_chunk` when it is. `1` runs one job per
+    /// connection on the calling thread. Any larger count spreads the connections over that many
+    /// chunks on the compute pool, one job invocation per connection. The bytes do not depend
+    /// on it.
+    pub fn set_encode_workers(&mut self, workers: usize) {
+        self.encode_workers = workers;
+    }
+
+    /// The worker count [`Self::set_encode_workers`] stored (`0` is the default scheduling).
+    #[must_use]
+    pub fn encode_workers(&self) -> usize {
+        self.encode_workers
+    }
+
+    /// Wait budget of the per-connection encode, in nanoseconds.
+    ///
+    /// `0` (the default) is unlimited. A positive budget still encodes every connection: a job
+    /// whose wait from the start of the encode batch has already met the budget is counted in
+    /// [`crate::encode_jobs::EncodeJobReport::over_budget`] and is not skipped.
+    pub fn set_encode_budget_ns(&mut self, budget_ns: u64) {
+        self.encode_budget_ns = budget_ns;
+    }
+
+    /// The budget [`Self::set_encode_budget_ns`] stored.
+    #[must_use]
+    pub fn encode_budget_ns(&self) -> u64 {
+        self.encode_budget_ns
+    }
+
+    /// Per-connection encode jobs of the last gather (empty before the first).
+    #[must_use]
+    pub fn encode_jobs(&self) -> &crate::encode_jobs::EncodeJobReport {
+        &self.encode_report
     }
 
     /// Update candidates the last gather queued, summed over connections.
@@ -1913,6 +2355,48 @@ impl ServerReplication {
         if let Some(c) = self.conns.get_mut(&peer) {
             c.link.send_allowance = bytes_per_second;
         }
+    }
+
+    /// Replaces the host-side slow-seat graceful degradation policy (ADR-17190).
+    pub fn set_slow_seat_policy(&mut self, policy: crate::slow_seat::SlowSeatPolicy) {
+        self.slow_seat_policy = policy;
+    }
+
+    /// The active host-side slow-seat degradation policy (ADR-17190).
+    #[must_use]
+    pub fn slow_seat_policy(&self) -> crate::slow_seat::SlowSeatPolicy {
+        self.slow_seat_policy
+    }
+
+    /// Whether the latest gather was for `tick` and skipped any seat (ADR-17466).
+    pub(crate) fn coalesced_tick(&self, tick: NetTick) -> bool {
+        self.last_send == Some(tick) && self.last_send_coalesced
+    }
+
+    /// Feeds transport-layer health signals for `peer` into its slow-seat tracker (ADR-17190).
+    /// Peers not yet tracked by replication are ignored.
+    pub fn update_seat_transport(&mut self, peer: PeerId, sample: crate::slow_seat::SeatTransportSample) {
+        if let Some(c) = self.conns.get_mut(&peer) {
+            c.slow_seat.update_transport(sample);
+        }
+    }
+
+    /// Current per-seat health and degradation snapshot for `peer` (ADR-17190).
+    #[must_use]
+    pub fn seat_health(&self, peer: PeerId) -> Option<crate::slow_seat::SeatHealth> {
+        self.conns
+            .get(&peer)
+            .map(|c| c.slow_seat.health(&self.slow_seat_policy))
+    }
+
+    /// Current per-seat health snapshots for every real peer, in peer-id order (ADR-17190).
+    #[must_use]
+    pub fn all_seat_health(&self) -> Vec<(PeerId, crate::slow_seat::SeatHealth)> {
+        self.conns
+            .iter()
+            .filter(|(p, _)| !crate::recorder::is_virtual_peer(**p))
+            .map(|(p, c)| (*p, c.slow_seat.health(&self.slow_seat_policy)))
+            .collect()
     }
 
     /// The state channel of a connection.
@@ -1986,10 +2470,46 @@ impl ServerReplication {
         }
     }
 
+    /// Fixes whether a connection's removals go as runs (ADR-16163) in place of the negotiation:
+    /// `true` for servers without clients (benches and tools), `false` to keep the per-id list
+    /// for a client whatever protocol its acknowledgments name. Only turn it on for a client that
+    /// reads protocol [`REMOVAL_RUNS_PROTOCOL`] frames.
+    pub fn set_removal_runs(&mut self, peer: PeerId, on: bool) {
+        if let Some(c) = self.conns.get_mut(&peer) {
+            c.link.removal_runs = on;
+            c.link.removal_runs_fixed = true;
+        }
+    }
+
+    /// Offers spawn template references (ADR-16196) to every connection: a connection whose
+    /// client's acknowledgment names protocol [`SPAWN_TEMPLATE_PROTOCOL`] or newer then sends a
+    /// frame's spawn records after the first as references to its template. On by default: a
+    /// reference saves 13-15 % of a burst's bytes for a measured encode cost under the 0.5 ms bar
+    /// at 400 units (ADR-16214). `false` turns references off for every connection that has not
+    /// switched yet; a connection already switched keeps references when the offer is withdrawn,
+    /// so withdraw it before the first acknowledgment (before clients join) to keep every spawn
+    /// record in full. [`Self::set_spawn_templates`] fixes one connection either way.
+    pub fn set_offer_spawn_templates(&mut self, on: bool) {
+        self.offer_spawn_templates = OnByDefault(on);
+    }
+
+    /// Fixes whether spawn records to a connection may go as references to their frame's spawn
+    /// template (ADR-16196) in place of the negotiation: `false` keeps every spawn record in full
+    /// whatever protocol the client's acknowledgments name. Only turn it on for a client that reads
+    /// protocol [`SPAWN_TEMPLATE_PROTOCOL`] frames.
+    pub fn set_spawn_templates(&mut self, peer: PeerId, on: bool) {
+        if let Some(c) = self.conns.get_mut(&peer) {
+            c.link.spawn_templates = on;
+            c.link.spawn_templates_fixed = true;
+        }
+    }
+
     /// Acknowledges every state frame sent to a connection so far, as a client with a perfect link
     /// would (benches).
     pub fn ack_all_state(&mut self, peer: PeerId) {
+        let offer = self.offer_spawn_templates.0;
         if let Some(c) = self.conns.get_mut(&peer) {
+            c.link.spawn_templates_offered = offer;
             c.ack_everything();
         }
     }
@@ -2162,9 +2682,11 @@ impl ServerReplication {
         project: crate::entropy::EntropyMode,
         now: Option<NetTick>,
     ) {
+        let offer = self.offer_spawn_templates.0;
         let Some(c) = self.conns.get_mut(&peer) else {
             return;
         };
+        c.link.spawn_templates_offered = offer;
         c.acked = Some(c.acked.map_or(tick, |a| a.max(tick)));
         if c.link.wire == ConnWire::Undecided {
             let speaks = state
@@ -2466,10 +2988,15 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
     assign_new(world, &mut rep, tick);
     // Entities assigned on an off tick (`server_assign`) are this send tick's spawns too.
     let spawned_now = std::mem::take(&mut rep.spawned_pending) || rep.entities.len() != entities_before;
-    let despawned = collect_despawns(world, &mut rep);
+    let despawned = {
+        let _span = tracing::trace_span!("net_despawns").entered();
+        collect_despawns(world, &mut rep)
+    };
 
-    // Change detection, sleep and state versions.
+    // Change detection, sleep and state versions. The state versions are the baselines a delta is
+    // taken against, so this phase is the baseline rebuild.
     let phase = std::time::Instant::now();
+    let baselines_span = tracing::trace_span!("net_baselines").entered();
     let entities_now = world.resource::<NetEntities>().clone();
     // New entities and despawns change chains too, and so does any owner or link anywhere in the
     // world (a replicated pawn may link to a non-replicated controller).
@@ -2603,7 +3130,7 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
             let Some(s) = rep.entities.at_mut(slot) else {
                 continue;
             };
-            if s.changed.get(ci) != Some(&true) {
+            if !s.changed.get(ci) {
                 continue;
             }
             let now = (c.snapshot)(world, s.entity);
@@ -2628,6 +3155,7 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
         }
     }
 
+    drop(baselines_span);
     rep.timing.changes_ms = phase.elapsed().as_secs_f64() * 1000.0;
     let phase = std::time::Instant::now();
     let relevance = world.get_resource::<NetRelevance>().and_then(|r| r.filter);
@@ -2738,6 +3266,19 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
         })
         .map(|(_, s)| s.slot)
         .collect();
+    // One-shot control flags (`teleport`, `resend`) and transition bits (`predicted_flipped`,
+    // `owner_flipped`) are cleared at the end of this gather (`enter_sleep` / next
+    // `detect_changes`), so degraded seats must not coalesce away a send tick carrying any of
+    // them (ADR-17220).
+    let control_events_now = attention.iter().any(|&slot| {
+        rep.entities
+            .at(slot)
+            .is_some_and(|s| s.teleport || s.resend || s.predicted_flipped || s.owner_flipped)
+    });
+    // A pending pause needs a common send tick even when seats skip different ticks.
+    let pause_pending = world
+        .get_resource::<crate::pause::NetPause>()
+        .is_some_and(crate::pause::NetPause::has_pending_control);
     let mut hot = std::mem::take(&mut rep.hot_scratch);
     tick_hot(rep.entities.slots(), interest.as_ref(), &mut hot);
 
@@ -2770,10 +3311,15 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
             conn,
             pint,
             prof,
+            walk: None,
             done: None,
+            encode_work_ns: 0,
+            encode_wait_ns: 0,
         });
     }
     {
+        let encode_workers = rep.encode_workers;
+        let encode_budget_ns = rep.encode_budget_ns;
         let wr: &World = world;
         let sh = GatherShared {
             mtu: settings.mtu_bytes,
@@ -2795,20 +3341,120 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
             owners_dirty,
             attention: &attention,
             spawned_now,
+            control_events_now,
+            pause_pending,
         };
+        let _encode_span =
+            tracing::trace_span!("net_gather_encode", workers = encode_workers, conns = work.len()).entered();
+        let encode_start = std::time::Instant::now();
+        // Three stages: the walks, the shared stage at one fixed point (without the pipeline every
+        // connection walks and encodes the same entities: each distinct update record is encoded
+        // once there and the version handles are cloned on one thread), then the encodes and
+        // commits. With the pipeline the walks and commits split over the workers in chunks.
+        // Without it the calling thread and pool helpers claim one connection at a time
+        // (`dense::par_claim_mut`): the caller never waits for a helper to wake, which is what lost
+        // the chunked split on a loaded host (ADR-16155). A test that sets a worker count gets the
+        // chunked split (`dense::unpiped_chunk`). Results come back in peer order either way.
         let chunk = if interest.is_none() {
-            work.len().max(1)
+            crate::dense::unpiped_chunk(work.len())
         } else {
             crate::dense::worker_chunk(work.len())
         };
-        let notes = crate::dense::par_mut(&mut work, chunk, |part| {
-            let mut caches = TickCaches::default();
-            let mut notes: Vec<(u16, u32, u32)> = Vec::new();
-            for item in part.iter_mut() {
-                gather_conn(&sh, item, &mut caches, &mut notes);
+        let helpers = if interest.is_none() {
+            crate::dense::claim_helpers(work.len())
+        } else {
+            0
+        };
+        let _conns_span = tracing::trace_span!("net_conns").entered();
+        {
+            let _span = tracing::trace_span!("net_conns_walk").entered();
+            if helpers > 0 {
+                crate::dense::par_claim_mut(
+                    &mut work,
+                    helpers,
+                    || (),
+                    |_, item| {
+                        item.walk = walk_conn(&sh, item);
+                    },
+                );
+            } else {
+                crate::dense::par_mut(&mut work, chunk, |part| {
+                    for item in part.iter_mut() {
+                        item.walk = walk_conn(&sh, item);
+                    }
+                });
             }
-            notes
-        });
+        }
+        let shared = if interest.is_none() {
+            let _span = tracing::trace_span!("net_shared").entered();
+            build_shared_records(&sh, &mut work)
+        } else {
+            SharedRecords::default()
+        };
+        let commit_span = tracing::trace_span!("net_conns_commit").entered();
+        let (notes, encode_report) = if encode_workers == 0 {
+            let notes: Vec<Vec<(u16, u32, u32)>> = if helpers > 0 {
+                crate::dense::par_claim_mut(&mut work, helpers, TickCaches::default, |caches, item| {
+                    let wait_ns = u64::try_from(encode_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let work_at = std::time::Instant::now();
+                    let mut notes = Vec::new();
+                    if let Some(walk) = item.walk.take() {
+                        commit_conn(&sh, item, walk, &shared, caches, &mut notes);
+                    }
+                    item.encode_work_ns = u64::try_from(work_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    item.encode_wait_ns = wait_ns;
+                    notes
+                })
+            } else {
+                crate::dense::par_mut(&mut work, chunk, |part| {
+                    let mut caches = TickCaches::default();
+                    let mut notes: Vec<(u16, u32, u32)> = Vec::new();
+                    for item in part.iter_mut() {
+                        let wait_ns = u64::try_from(encode_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        let work_at = std::time::Instant::now();
+                        if let Some(walk) = item.walk.take() {
+                            commit_conn(&sh, item, walk, &shared, &mut caches, &mut notes);
+                        }
+                        item.encode_work_ns = u64::try_from(work_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        item.encode_wait_ns = wait_ns;
+                    }
+                    notes
+                })
+            };
+            let samples: Vec<_> = work
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    crate::encode_jobs::EncodeJobSample::measured(
+                        index,
+                        item.encode_work_ns,
+                        item.encode_wait_ns,
+                        encode_budget_ns,
+                    )
+                })
+                .collect();
+            let wall_ns = u64::try_from(encode_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let used = if work.len() <= 1 || (helpers == 0 && chunk >= work.len()) {
+                1
+            } else {
+                regia_core::tasks::ComputePool::get().thread_num().max(1)
+            };
+            (
+                notes,
+                crate::encode_jobs::EncodeJobReport::from_samples(used, encode_budget_ns, wall_ns, samples),
+            )
+        } else {
+            crate::encode_jobs::run_ordered(&mut work, encode_workers, encode_budget_ns, |_index, item| {
+                let mut caches = TickCaches::default();
+                let mut notes: Vec<(u16, u32, u32)> = Vec::new();
+                if let Some(walk) = item.walk.take() {
+                    commit_conn(&sh, item, walk, &shared, &mut caches, &mut notes);
+                }
+                notes
+            })
+        };
+        drop(commit_span);
+        rep.encode_report = encode_report;
         let mut too_large: Vec<(NetId, usize)> = Vec::new();
         let mut fit_again: Vec<NetId> = Vec::new();
         let mut loops: Vec<(PeerId, NetId, Vec<&'static str>)> = Vec::new();
@@ -2839,10 +3485,14 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
             rep.timing.commit_cpu_ms,
         ] = cpu;
         rep.last_update_candidates = update_candidates;
-        for (ci, clamped, refs) in notes.into_iter().flatten() {
-            rep.counters.quantize_clamped += u64::from(clamped);
+        let own = notes
+            .into_iter()
+            .flatten()
+            .map(|(ci, clamped, refs)| (ci, u64::from(clamped), u64::from(refs)));
+        for (ci, clamped, refs) in own.chain(shared.use_notes()) {
+            rep.counters.quantize_clamped += clamped;
             if refs > 0 {
-                rep.counters.refs_not_replicated += u64::from(refs);
+                rep.counters.refs_not_replicated += refs;
                 if rep.warned_refs.insert(ci) {
                     let name = registry.get(ci).map_or("?", |c| c.name);
                     tracing::warn!(target: "net", component = name, "net.ref_not_replicated");
@@ -2875,6 +3525,7 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
     }
     rep.peer_group_sets = audience.peer_groups;
     let mut out = BTreeMap::new();
+    rep.last_send_coalesced = false;
     for item in work {
         let ConnWork {
             peer,
@@ -2882,6 +3533,7 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
             pint,
             prof,
             done,
+            ..
         } = item;
         let held = conn.held.len();
         rep.conns.insert(peer, conn);
@@ -2895,6 +3547,7 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
             i.peers.insert(peer, pi);
         }
         if let Some(done) = done {
+            rep.last_send_coalesced |= done.coalesced;
             out.insert(
                 peer,
                 GatheredConn {
@@ -2902,6 +3555,7 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
                     section_empty: done.section_empty,
                     wire: done.wire,
                     packets: done.packets,
+                    removal_runs: done.removal_runs,
                 },
             );
         }
@@ -2912,6 +3566,7 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
     rep.timing.send_ms = phase.elapsed().as_secs_f64() * 1000.0;
 
     // Teleport and resend flags are one-shot; sleep entry once every connection acknowledged.
+    let _sleep_span = tracing::trace_span!("net_sleep").entered();
     let ServerReplication { entities, conns, .. } = &mut rep;
     let conns: &BTreeMap<PeerId, ConnReplication> = conns;
     let slots = entities.slots_mut();
@@ -2954,10 +3609,32 @@ pub struct GatheredConn {
     pub wire: ConnWire,
     /// Its state frames.
     pub packets: Vec<StatePacket>,
+    /// The section's removals are runs of consecutive ids: its tick frame takes the `TICK_RUNS`
+    /// tag (ADR-16163). Only set when the section names two or more removals and the runs take
+    /// fewer bits than the per-id list.
+    pub removal_runs: bool,
 }
 
 /// Entities below this many are scanned on the calling thread.
 const PARALLEL_ENTITIES: usize = 512;
+
+/// Off: every update record outside the relevance pipeline is encoded for its own connection
+/// (`crate::testing::set_record_cache`).
+static RECORD_CACHE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `crate::testing::set_record_cache`.
+pub(crate) fn set_record_cache(on: bool) {
+    RECORD_CACHE_OFF.store(!on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Off: a commit copies each shared update or spawn record it places instead of reading it in
+/// place (`crate::testing::set_commit_share`). The bytes are the same either way.
+static COMMIT_SHARE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `crate::testing::set_commit_share`.
+pub(crate) fn set_commit_share(on: bool) {
+    COMMIT_SHARE_OFF.store(!on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// What change detection reads.
 struct ChangeInput<'a> {
@@ -2987,16 +3664,13 @@ fn detect_changes(cx: &ChangeInput<'_>, s: &mut ServerEntity, unforce: &mut Vec<
     let (last_run, this_run) = (cx.last_run, cx.this_run);
     let st = |id: Option<ComponentId>| ticks_state(&er, id, last_run, this_run);
     let comps = cx.registry.components();
-    s.changed.clear();
+    let words = comps.len().div_ceil(64);
+    s.changed.ensure_words(words);
+    s.changed.clear_bits();
     let mut any = false;
     let mut comp_any = false;
     // The presence bitset is rebuilt in place (no allocation per entity per tick).
-    let words = comps.len().div_ceil(64);
-    let mut removed = false;
-    if s.present.len() != words {
-        s.present.resize(words, 0);
-        removed = true;
-    }
+    let mut removed = s.present.ensure_words(words);
     let mut word_now = 0u64;
     for (ci, c) in comps.iter().enumerate() {
         let state = match cx.comp_ids.get(ci).copied().flatten() {
@@ -3006,16 +3680,15 @@ fn detect_changes(cx: &ChangeInput<'_>, s: &mut ServerEntity, unforce: &mut Vec<
         let ch = state == CompState::Changed;
         any |= ch;
         comp_any |= ch;
-        s.changed.push(ch);
+        if ch {
+            s.changed.set(ci);
+        }
         if state != CompState::Absent {
             word_now |= 1 << (ci % 64);
         }
         if ci % 64 == 63 || ci + 1 == comps.len() {
             // A removed component shows only as a missing bit (removal has no change tick).
-            if let Some(word) = s.present.get_mut(ci / 64) {
-                removed |= *word != word_now;
-                *word = word_now;
-            }
+            removed |= s.present.replace_word(ci / 64, word_now);
             word_now = 0;
         }
     }
@@ -3025,7 +3698,7 @@ fn detect_changes(cx: &ChangeInput<'_>, s: &mut ServerEntity, unforce: &mut Vec<
     // needs a new version for that, but it is not a change: the entity stays asleep.
     if s.resend {
         comp_any = true;
-        s.changed.fill(true);
+        s.changed.fill_true();
     }
     // Re-parenting or a new `Replicated` setting refreshes depth and modes.
     let structure = st(ids_of.child_of) == CompState::Changed || st(ids_of.replicated) == CompState::Changed;
@@ -3172,7 +3845,8 @@ fn read_transform(world: &World, s: &ServerEntity) -> Option<TransformBits> {
 
 /// A new version with everything read from the world again.
 fn refresh_version(world: &World, registry: &ReplicationRegistry, s: &mut ServerEntity, tick: NetTick) {
-    s.changed.fill(true);
+    s.changed.ensure_words(registry.components().len().div_ceil(64));
+    s.changed.fill_true();
     if s.transform_mode != TransformReplication::None {
         s.tcache = read_transform(world, s);
     }
@@ -3199,12 +3873,12 @@ fn snapshot_comps(
 ) -> Vec<(u16, ErasedComp)> {
     let mut out = Vec::new();
     for (ci, c) in registry.components().iter().enumerate() {
-        if !s.present.get(ci / 64).is_some_and(|w| w & (1 << (ci % 64)) != 0) {
+        if !s.present.get(ci) {
             continue;
         }
         let ci = ci as u16;
         let kept = previous
-            .filter(|_| !s.changed.get(usize::from(ci)).copied().unwrap_or(true))
+            .filter(|_| !s.changed.get(usize::from(ci)))
             .and_then(|p| p.comp(ci));
         let value = match kept {
             Some(v) => Some(v.clone()),
@@ -3363,6 +4037,11 @@ struct GatherShared<'a> {
     attention: &'a [u32],
     /// `assign_new` gave an entity an id during this gather.
     spawned_now: bool,
+    /// Any entity carries a one-shot teleport, full resend, or ownership/prediction transition
+    /// this gather that must not be dropped by slow-seat coalescing (ADR-17220).
+    control_events_now: bool,
+    /// Bypass per-seat slowdown for the gather before a potential freeze (spec 124 § 7.2).
+    pause_pending: bool,
 }
 
 impl GatherShared<'_> {
@@ -3387,13 +4066,21 @@ struct ConnWork {
     pint: Option<PeerInterest>,
     /// The connection's byte profile while the profiler is on (ADR-3258).
     prof: Option<ConnByteProfile>,
+    /// Between the walk and the commit: what the walk found.
+    walk: Option<ConnWalk>,
     done: Option<ConnDone>,
+    /// Nanoseconds inside this connection's encode, when the default scheduler ran it.
+    encode_work_ns: u64,
+    /// Nanoseconds from the encode batch start until this connection's encode started.
+    encode_wait_ns: u64,
 }
 
 /// What one connection's gather produced.
 struct ConnDone {
     bits: BitWriter,
     section_empty: bool,
+    /// The section's removals are runs (`GatheredConn::removal_runs`).
+    removal_runs: bool,
     wire: ConnWire,
     packets: Vec<StatePacket>,
     too_large: Vec<(NetId, usize)>,
@@ -3413,6 +4100,8 @@ struct ConnDone {
     updates: usize,
     /// Join-critical spawns sent outside the spawn budget (spec 77 § 6.1).
     critical_sent: u32,
+    /// True when slow-seat coalescing skipped emitting state for this connection on this tick.
+    coalesced: bool,
 }
 
 /// One candidate of a connection's priority ranking.
@@ -3477,6 +4166,9 @@ struct CopyAsk<'a> {
     acked: bool,
     /// The interest bit (everything, when the pipeline is off).
     wanted: bool,
+    /// Stream updated `KIND_REPEAT` state for moving entities whose first spawn is still
+    /// unacknowledged once initial join spawns have caught up (ADR-17195).
+    stream_unacked_spawns: bool,
 }
 
 /// One held copy: scope, a repeated spawn, or an update.
@@ -3500,7 +4192,15 @@ fn step_copy(
     if ask.acked && relevant && !ce.out_of_scope && !ce.full_again {
         return CopyStep {
             irregular: false,
-            expired: visit_acked(hot, ce, ask.peer, ask.link, sh.tick, lists),
+            expired: visit_acked(
+                hot,
+                ce,
+                ask.peer,
+                ask.link,
+                sh.tick,
+                ask.stream_unacked_spawns,
+                lists,
+            ),
         };
     }
     CopyStep {
@@ -3572,14 +4272,32 @@ fn owes_spawn(conn: &ConnReplication, rep: &ServerReplication) -> bool {
         .any(|(_, slot)| conn.copy(*slot).is_none())
 }
 
-/// One connection's tick: resyncs, the walk over its copies, ownership bits, priority ranking,
-/// encoding, packing and commit.
-fn gather_conn(
-    sh: &GatherShared<'_>,
-    item: &mut ConnWork,
-    caches: &mut TickCaches,
-    notes: &mut Vec<(u16, u32, u32)>,
-) {
+/// What one connection's walk leaves for its encode and commit ([`commit_conn`]).
+struct ConnWalk {
+    /// The tick section so far (the ownership bits).
+    w: BitWriter,
+    acked: bool,
+    join: bool,
+    loops: Vec<(NetId, Vec<&'static str>)>,
+    scratch: ConnScratch,
+    spawns: Vec<(u32, NetId, u32)>,
+    scope_out: Vec<(NetId, u32)>,
+    own_changes: Vec<(NetId, bool, bool)>,
+    updates: Vec<(NetId, u32)>,
+    visit_slots: Vec<u32>,
+    refresh_owed: bool,
+    section_empty: bool,
+    visited: u64,
+    walk_s: f64,
+    /// Per entry of `spawns`, its record's index in [`SharedRecords::spawns`] ([`NO_SHARED`]:
+    /// the connection encodes its own). Filled by the shared stage; empty with the pipeline.
+    spawn_records: Vec<u32>,
+}
+
+/// One connection's tick, first half: resyncs, the walk over its copies and the ownership bits.
+/// `None` when the connection's wire is undecided (its gather is then done).
+fn walk_conn(sh: &GatherShared<'_>, item: &mut ConnWork) -> Option<ConnWalk> {
+    let _span = tracing::trace_span!("net_conn").entered();
     let peer = item.peer;
     let conn = &mut item.conn;
     let tick = sh.tick;
@@ -3598,6 +4316,7 @@ fn gather_conn(
         item.done = Some(ConnDone {
             bits: w,
             section_empty: true,
+            removal_runs: false,
             wire,
             packets: Vec::new(),
             too_large: Vec::new(),
@@ -3609,13 +4328,68 @@ fn gather_conn(
             priority_slots: 0,
             updates: 0,
             critical_sent: 0,
+            coalesced: false,
         });
-        return;
+        return None;
     }
     let acked = wire == ConnWire::Acked;
+    if conn.recorder.is_none() {
+        let _ = conn.slow_seat.observe_send_tick(
+            &rep.slow_seat_policy,
+            tick.0,
+            conn.acked.map(|t| t.0),
+            sh.send.tick_hz,
+            sh.send.send_every_ticks,
+        );
+        // When a seat is degraded on the unreliable state channel and no join, despawn, ownership
+        // flip, relevance transition, resync, resume, or pending pause is active, coalesce
+        // intermediate sends into the seat's wider send interval before touching entity records
+        // (ADR-17190).
+        let relevance_quiet = item
+            .pint
+            .as_ref()
+            .is_none_or(|pi| pi.gained_slots.is_empty() && pi.lost_slots.is_empty());
+        if acked
+            && conn.joined
+            && conn.join_spawns_done
+            && sh.despawned.is_empty()
+            && conn.resync.is_empty()
+            && conn.resume_owed.is_empty()
+            && !sh.owners_dirty
+            && !sh.spawned_now
+            && !sh.control_events_now
+            && !sh.pause_pending
+            && relevance_quiet
+            && conn.slow_seat.should_coalesce_this_send(&rep.slow_seat_policy)
+        {
+            for _ in 0..5 {
+                w.write_varint(0);
+            }
+            if let Some(prof) = item.prof.as_mut() {
+                prof.begin_tick(tick);
+                prof.end_tick(w.bit_len(), true, 0);
+            }
+            item.done = Some(ConnDone {
+                bits: w,
+                section_empty: true,
+                removal_runs: false,
+                wire,
+                packets: Vec::new(),
+                too_large: Vec::new(),
+                fit_again: Vec::new(),
+                loops: Vec::new(),
+                cpu: [0.0; 4],
+                ordered: 0,
+                visited: 0,
+                priority_slots: 0,
+                updates: 0,
+                critical_sent: 0,
+                coalesced: true,
+            });
+            return None;
+        }
+    }
     let walk_start = std::time::Instant::now();
-    // The connection's spare writers serve this turn of the worker's scratch.
-    std::mem::swap(&mut caches.writers, &mut conn.writers);
     let mut loops: Vec<(NetId, Vec<&'static str>)> = Vec::new();
     let join = !conn.joined;
     conn.joined = true;
@@ -3633,7 +4407,7 @@ fn gather_conn(
                         .components()
                         .iter()
                         .enumerate()
-                        .filter(|(ci, _)| s.present.get(ci / 64).is_some_and(|w| w & (1 << (ci % 64)) != 0))
+                        .filter(|(ci, _)| s.present.get(*ci))
                         .map(|(_, c)| c.name)
                         .collect()
                 });
@@ -3681,6 +4455,14 @@ fn gather_conn(
     // connection holds (a budget-starved connection keeps most copies behind), the in-order walk
     // of every copy is cheaper and gives the same result.
     let partial = acked && !force_full && conn.watch.count() * 2 < conn.held.len();
+    // The walk over every copy is the full snapshot (a join, a rebuild of the watch set, a
+    // structural change); the walk over this tick's candidates or watched copies is the delta.
+    let walk_span = if partial || steady {
+        tracing::trace_span!("net_snapshot_delta")
+    } else {
+        tracing::trace_span!("net_snapshot_full")
+    }
+    .entered();
     let mut visit_slots = std::mem::take(&mut scratch.visit);
     visit_slots.clear();
     if partial {
@@ -3743,9 +4525,11 @@ fn gather_conn(
             watch_built,
             spawn_owed,
             owed_slots,
+            join_spawns_done,
             recorder,
             ..
         } = &mut *conn;
+        let stream_unacked_spawns = *join_spawns_done && !*spawn_owed && owed_slots.is_empty();
         let mut expired = 0u64;
         let view_bits = recorder.as_ref().and_then(|r| r.bits.as_ref());
         let in_set =
@@ -3784,6 +4568,7 @@ fn gather_conn(
                         link,
                         acked: true,
                         wanted: in_set(*slot),
+                        stream_unacked_spawns,
                     },
                     &mut lists,
                 );
@@ -3846,6 +4631,7 @@ fn gather_conn(
                         link,
                         acked,
                         wanted,
+                        stream_unacked_spawns,
                     },
                     &mut lists,
                 );
@@ -3932,28 +4718,159 @@ fn gather_conn(
             );
         }
     }
-    let mut section_empty = own_changes.is_empty();
+    let section_empty = own_changes.is_empty();
+    drop(walk_span);
+    let walk_s = walk_start.elapsed().as_secs_f64();
+    Some(ConnWalk {
+        w,
+        acked,
+        join,
+        loops,
+        scratch,
+        spawns,
+        scope_out,
+        own_changes,
+        updates,
+        visit_slots,
+        refresh_owed,
+        section_empty,
+        visited,
+        walk_s,
+        spawn_records: Vec::new(),
+    })
+}
 
+/// The charge for a state-channel spawn, including its record framing. The packer replaces
+/// the full cost when it writes a template reference.
+struct SpawnCharge<'s> {
+    id: NetId,
+    kind: ByteKind,
+    cost: RecordCost,
+    entries: Cow<'s, [CompCost]>,
+}
+
+impl SpawnCharge<'_> {
+    /// Inherited entries cost no bits. The presence flag of an absent transform belongs to
+    /// the header, just as in the full record.
+    fn use_reference(&mut self, bits: usize, transform_bits: usize, same_entries: bool) {
+        if same_entries {
+            self.entries = Cow::Borrowed(&[]);
+        }
+        self.cost = RecordCost::split(bits, transform_bits, self.cost.transform != 0, &self.entries);
+    }
+}
+
+/// One connection's tick, second half: priority ranking, encoding, packing and commit. Outside
+/// the pipeline, update records come from `shared` where the connection's handles name one, and
+/// the commit moves the version handles taken there ([`build_shared_records`]).
+fn commit_conn(
+    sh: &GatherShared<'_>,
+    item: &mut ConnWork,
+    walk: ConnWalk,
+    shared: &SharedRecords,
+    caches: &mut TickCaches,
+    notes: &mut Vec<(u16, u32, u32)>,
+) {
+    let _span = tracing::trace_span!("net_conn").entered();
+    let ConnWalk {
+        mut w,
+        acked,
+        join,
+        loops,
+        scratch,
+        spawns,
+        mut scope_out,
+        own_changes,
+        updates,
+        visit_slots,
+        mut refresh_owed,
+        mut section_empty,
+        visited,
+        walk_s,
+        spawn_records,
+    } = walk;
+    let peer = item.peer;
+    let tick = sh.tick;
+    let rep = sh.rep;
+    let wire = item.conn.link.wire;
+    let mut handles = std::mem::take(&mut item.conn.handles);
+    // With the shared stage the handles this commit lets go of wait for its next run.
+    let defer = sh.interest.is_none();
+    if !defer {
+        handles.clear();
+    }
+    let conn = &mut item.conn;
+    // The connection's spare writers serve this turn of the worker's scratch.
+    std::mem::swap(&mut caches.writers, &mut conn.writers);
     let mut prepared_spawns: Vec<PreparedSpawn> = Vec::new();
-    let mut prepared: Vec<PreparedUpdate> = Vec::new();
+    let mut prepared: Vec<ConnUpdate<'_>> = Vec::new();
+    // The version handle of each prepared update, when the shared stage took them.
+    let mut prepared_versions: Vec<Option<Arc<StateVersion>>> = Vec::new();
     let mut too_large: Vec<(NetId, usize)> = Vec::new();
     let mut fit_again: Vec<NetId> = Vec::new();
-    let walk_s = walk_start.elapsed().as_secs_f64();
     let (mut priority_s, mut pack_s, mut ordered) = (0.0, 0.0, 0);
     let mut priority_slots = 0u64;
     let mut critical_sent = 0u32;
     match item.pint.as_mut() {
         None => {
+            let _span = tracing::trace_span!("net_encode").entered();
             // No pipeline: everything goes (no spawn budget, so no join window either).
             conn.join_spawns_done = true;
-            for (depth, id, slot) in &spawns {
-                if let Some(sp) = enc_spawn(sh, peer, acked, caches, notes, *depth, *id, *slot) {
-                    prepared_spawns.push(sp);
+            prepared_spawns.reserve(spawns.len());
+            for (k, (depth, id, slot)) in spawns.iter().enumerate() {
+                let at = spawn_records.get(k).copied().unwrap_or(NO_SHARED);
+                match shared.spawns.get(at as usize) {
+                    // A shared record: the connection takes its own copy of the entry and reads
+                    // the bits from the shared stage when it writes them.
+                    Some(Some((cached, cached_notes))) => {
+                        notes.extend_from_slice(cached_notes);
+                        prepared_spawns.push(PreparedSpawn {
+                            depth: *depth,
+                            id: *id,
+                            bits: BitWriter::new(),
+                            ce: cached.ce.clone(),
+                            comp_bytes: Vec::new(),
+                            cost: cached.cost,
+                            shared: at,
+                            shape: cached.shape,
+                        });
+                    }
+                    _ => {
+                        if let Some(sp) = enc_spawn(sh, peer, acked, caches, notes, *depth, *id, *slot) {
+                            prepared_spawns.push(sp);
+                        }
+                    }
                 }
             }
-            for (id, slot) in &updates {
-                if let Some(p) = enc_update(sh, peer, conn, caches, notes, *id, *slot, false) {
+            let took = handles.records.len() == updates.len();
+            let in_place = !COMMIT_SHARE_OFF.load(std::sync::atomic::Ordering::Relaxed);
+            prepared.reserve(updates.len());
+            prepared_versions.reserve(if took { updates.len() } else { 0 });
+            for (k, (id, slot)) in updates.iter().enumerate() {
+                let at = if took {
+                    handles.records.get(k).copied().unwrap_or(NO_SHARED)
+                } else {
+                    NO_SHARED
+                };
+                // A shared record's codec notes are folded once per use after the commits
+                // (`SharedRecords::uses`).
+                let p = match shared.records.get(at as usize) {
+                    Some(Some((cached, _))) => news_past_base(sh, conn, *slot).map(|news| {
+                        if in_place {
+                            ConnUpdate::Shared(cached, cached.any || news)
+                        } else {
+                            let mut p = cached.clone();
+                            p.any |= news;
+                            ConnUpdate::Own(p)
+                        }
+                    }),
+                    _ => enc_update(sh, peer, conn, caches, notes, *id, *slot, false).map(ConnUpdate::Own),
+                };
+                if let Some(p) = p {
                     prepared.push(p);
+                    if took {
+                        prepared_versions.push(handles.versions.get_mut(k).and_then(Option::take));
+                    }
                 }
             }
         }
@@ -3972,7 +4889,7 @@ fn gather_conn(
                 notes,
             );
             prepared_spawns = std::mem::take(&mut packed.spawns);
-            prepared = std::mem::take(&mut packed.updates);
+            prepared.extend(packed.updates.drain(..).map(ConnUpdate::Own));
             too_large = std::mem::take(&mut packed.too_large);
             fit_again = std::mem::take(&mut packed.fit_again);
             for (slot, id, number) in packed.refused.drain(..) {
@@ -3995,27 +4912,40 @@ fn gather_conn(
         }
     }
     let commit_start = std::time::Instant::now();
+    let _commit_span = tracing::trace_span!("net_commit").entered();
     let second = (f64::from(tick.0) / sh.send.tick_hz) as u64;
 
     // Spawns.
     prepared_spawns.sort_by_key(|s| (s.depth, s.id));
     let mut gained_copies: Vec<NetId> = Vec::new();
-    let mut records: Vec<OutRecord> = Vec::with_capacity(prepared_spawns.len() + prepared.len());
+    let mut records: Vec<OutRecord<'_>> = Vec::with_capacity(prepared_spawns.len() + prepared.len());
     if acked {
         w.write_varint(0);
     } else {
         w.write_varint(prepared_spawns.len() as u64);
     }
-    for mut sp in prepared_spawns {
+    let commit_spawn = |mut sp: PreparedSpawn| {
         conn.refused.remove(&sp.ce.slot);
+        let own_bits = std::mem::take(&mut sp.bits);
+        let own_comps = std::mem::take(&mut sp.comp_bytes);
+        // A shared record's bits and entry costs stay in the shared stage.
+        let cached = shared
+            .spawns
+            .get(sp.shared as usize)
+            .and_then(Option::as_ref)
+            .map(|(cached, _)| cached);
+        let (bits, comp_bytes) = match cached {
+            Some(c) => (&c.bits, c.comp_bytes.as_slice()),
+            None => (&own_bits, own_comps.as_slice()),
+        };
         if let Some(pi) = item.pint.as_mut() {
             charge_bandwidth(
                 pi,
                 sh.registry,
                 second,
                 sp.id,
-                sp.bits.bit_len().div_ceil(8),
-                &sp.comp_bytes,
+                bits.bit_len().div_ceil(8),
+                comp_bytes,
             );
         }
         if !acked {
@@ -4025,14 +4955,14 @@ fn gather_conn(
                 } else {
                     ByteKind::Spawn
                 };
-                prof.charge_record(sp.id, kind, sp.cost, &sp.comp_bytes, spawn_entry_kind, true);
+                prof.charge_record(sp.id, kind, sp.cost, comp_bytes, spawn_entry_kind, true);
             }
-            w.append(&sp.bits);
+            w.append(bits);
             if conn.recorder.is_some() && conn.copy(sp.ce.slot).is_none() {
                 gained_copies.push(sp.id);
             }
             conn.insert(sp.ce);
-            continue;
+            return None;
         }
         // The copy's baseline stays empty until the spawn is acknowledged (spec 72 § 4.2).
         let repeat = conn.copy(sp.ce.slot);
@@ -4041,15 +4971,21 @@ fn gather_conn(
             sp.ce.born = old.born;
             sp.ce.spawn_acked = old.spawn_acked;
         }
-        let Some(version) = sp.ce.base.take() else {
-            continue;
-        };
+        let version = sp.ce.base.take()?;
         sp.ce.sent_version = version.number;
         let record = OutRecord {
             kind,
             version_ago: u64::from(tick.0.saturating_sub(version.tick.0)),
             base_ago: None,
-            fields: sp.bits,
+            // A shared record's bits are read in place until the record is placed in a frame.
+            fields: match cached {
+                Some(c) if !COMMIT_SHARE_OFF.load(std::sync::atomic::Ordering::Relaxed) => {
+                    RecordFields::Shared(&c.bits)
+                }
+                Some(c) => RecordFields::Owned(c.bits.clone()),
+                None => RecordFields::Owned(own_bits),
+            },
+            shape: sp.shape,
             sent: SentRecord {
                 slot: sp.ce.slot,
                 id: sp.id,
@@ -4060,25 +4996,41 @@ fn gather_conn(
                 far: false,
             },
         };
-        if let Some(prof) = item.prof.as_mut() {
-            let kind = if kind == KIND_REPEAT {
-                ByteKind::Full
-            } else {
-                ByteKind::Spawn
-            };
-            prof.charge_record(sp.id, kind, sp.cost, &sp.comp_bytes, spawn_entry_kind, false);
-            let framing = record.bits() - record.fields.bit_len();
-            prof.charge(sp.id, byte_profile::COMPONENT_HEADER, kind, framing, false);
-        }
+        let charge = item.prof.as_ref().map(|_| {
+            sp.cost.header += (record.bits() - record.fields.bit_len()) as u32;
+            SpawnCharge {
+                id: sp.id,
+                kind: if kind == KIND_REPEAT {
+                    ByteKind::Full
+                } else {
+                    ByteKind::Spawn
+                },
+                cost: sp.cost,
+                entries: match cached {
+                    Some(c) => Cow::Borrowed(&c.comp_bytes),
+                    None => Cow::Owned(own_comps),
+                },
+            }
+        });
         records.push(record);
         conn.insert(sp.ce);
-    }
+        charge
+    };
+    // The spawns form the prefix of records. Keep their costs in the same order until packing,
+    // reusing the prepared vector's storage and borrowing shared entries across connections.
+    let mut spawn_charges: Vec<_> = prepared_spawns.into_iter().filter_map(commit_spawn).collect();
 
     // Updates.
-    let mut update_bits: Vec<(NetId, BitWriter)> = Vec::new();
+    let mut update_bits: Vec<(NetId, RecordFields<'_>)> = Vec::new();
     let mut far_sent = 0u64;
-    for p in prepared {
+    let mut no_handle = None;
+    for (k, p) in prepared.into_iter().enumerate() {
+        let p = p.parts();
         let current = rep.entities.at(p.slot).and_then(|s| s.current.as_ref());
+        // The handle taken for this record is a clone of `current`: moving it in costs no
+        // reference-count write on the version the other connections share. One left untaken
+        // stays in `prepared_versions` and is retired below.
+        let handle = prepared_versions.get_mut(k).unwrap_or(&mut no_handle);
         let Some(ce) = conn.copy_mut(p.slot) else {
             continue;
         };
@@ -4110,10 +5062,11 @@ fn gather_conn(
                 version_ago: u64::from(tick.0.saturating_sub(version.tick.0)),
                 base_ago: Some(u64::from(version.tick.0.saturating_sub(base_tick.0))),
                 fields: p.bits,
+                shape: None,
                 sent: SentRecord {
                     slot: p.slot,
                     id: p.id,
-                    version: Arc::clone(version),
+                    version: handle.take().unwrap_or_else(|| Arc::clone(version)),
                     unmatched: p.unmatched,
                     teleport: ce.teleport_due,
                     resend: ce.resend_due,
@@ -4145,7 +5098,10 @@ fn gather_conn(
             ce.sent_version = current.map_or(NO_VERSION, |v| v.number);
         }
         ce.base_number = current.map_or(0, |v| v.number);
-        ce.base = current.cloned();
+        let old = std::mem::replace(&mut ce.base, handle.take().or_else(|| current.cloned()));
+        if let (true, Some(old)) = (defer, old) {
+            handles.retired.push(old);
+        }
         ce.unmatched = p.unmatched;
         ce.teleport_due = false;
         ce.resend_due = false;
@@ -4183,15 +5139,39 @@ fn gather_conn(
             update_bits.push((p.id, p.bits));
         }
     }
+    if defer {
+        handles.retired.extend(prepared_versions.into_iter().flatten());
+    }
     w.write_varint(update_bits.len() as u64);
     for (id, u) in &update_bits {
         w.write_varint(u64::from(id.0));
-        w.append(u);
+        w.append(u.bits());
     }
     let mut packets = Vec::new();
     conn.link.counters.far_records += far_sent;
     if acked {
-        let (frames, placed) = conn.link.assemble(tick, records, sh.mtu, &mut caches.writers);
+        let (frames, placed) = if let Some(prof) = item.prof.as_mut() {
+            let packed = conn.link.assemble_with_charges(
+                tick,
+                records,
+                sh.mtu,
+                &mut caches.writers,
+                &mut spawn_charges,
+            );
+            for charge in spawn_charges {
+                prof.charge_record(
+                    charge.id,
+                    charge.kind,
+                    charge.cost,
+                    &charge.entries,
+                    spawn_entry_kind,
+                    false,
+                );
+            }
+            packed
+        } else {
+            conn.link.assemble(tick, records, sh.mtu, &mut caches.writers)
+        };
         packets = frames;
         for (slot, seq) in placed {
             if let Some(ce) = conn.copy_mut(slot) {
@@ -4206,81 +5186,174 @@ fn gather_conn(
     }
 
     // Despawns, out-of-scope and (join) level_removed.
+    let removals_span = tracing::trace_span!("net_conn_removals").entered();
     let mut gone: Vec<(NetId, bool)> = Vec::new();
-    for (id, slot) in sh.despawned {
-        conn.refused.remove(slot);
-        if conn.remove(*slot).is_some() {
-            gone.push((*id, false));
-            if let Some(pi) = item.pint.as_mut() {
-                pi.send.bandwidth.by_entity.remove(id);
-            }
-        }
-    }
-    // A resumed connection: copies its client kept through the dormancy whose entity is gone, or
-    // that left the connection's relevance meanwhile (KI-NT-013, ADR-10068): the join gather holds
-    // no copy of them and did not take them as a spawn candidate (a budget-deferred spawn still
-    // is one), so they leave the client as an out-of-scope copy would.
+    let all_held = conn.remove_despawned_batch(
+        sh.despawned,
+        shared.despawns.as_ref(),
+        item.pint.as_mut(),
+        defer.then_some(&mut handles.retired),
+        &mut gone,
+    );
     let owed = std::mem::take(&mut conn.resume_owed);
-    let mut candidates: Vec<u32> = Vec::new();
-    if !owed.is_empty() {
-        candidates.extend(spawns.iter().map(|(_, _, slot)| *slot));
-        candidates.sort_unstable();
-    }
-    for id in owed {
-        if gone.iter().any(|(g, _)| *g == id) {
-            continue;
-        }
-        match rep.entities.slot_of(id) {
-            None => gone.push((id, false)),
-            Some(slot) => {
-                if conn.copy(slot).is_none() && candidates.binary_search(&slot).is_err() {
-                    let level = rep
-                        .entities
-                        .at(slot)
-                        .is_some_and(|s| matches!(s.kind, SpawnKind::Level { .. }));
-                    gone.push((id, level));
+    let mut used_shared_despawns = false;
+    let removal_runs;
+    let gone_empty;
+    if all_held
+        && owed.is_empty()
+        && scope_out.is_empty()
+        && !sh.despawned.is_empty()
+        && let Some(sd) = shared.despawns.as_ref()
+        && ((conn.link.removal_runs && sd.use_runs) || sd.list_bits.is_some())
+    {
+        used_shared_despawns = true;
+        gone_empty = false;
+        if conn.link.removal_runs && sd.use_runs {
+            removal_runs = true;
+            let before = w.bit_len();
+            w.append(&sd.runs_bits);
+            conn.link.counters.removal_frames += 1;
+            conn.link.counters.removal_runs += sd.runs_count as u64;
+            conn.link.counters.removal_ids += sh.despawned.len() as u64;
+            if let Some(prof) = item.prof.as_mut() {
+                let share = (w.bit_len() - before).div_ceil(sh.despawned.len());
+                for (id, _) in sh.despawned {
+                    prof.charge(
+                        *id,
+                        byte_profile::COMPONENT_HEADER,
+                        ByteKind::Despawn,
+                        share,
+                        true,
+                    );
+                }
+            }
+        } else {
+            removal_runs = false;
+            if let Some(list_bits) = sd.list_bits.as_ref() {
+                w.append(list_bits);
+            }
+            if let Some(prof) = item.prof.as_mut() {
+                for (id, _) in sh.despawned {
+                    let bits = varint_bits(u64::from(id.0)) + 1;
+                    prof.charge(*id, byte_profile::COMPONENT_HEADER, ByteKind::Despawn, bits, true);
                 }
             }
         }
-    }
-    for (id, slot) in &scope_out {
-        let Some(s) = rep.entities.at(*slot) else {
-            continue;
+    } else {
+        if all_held && !sh.despawned.is_empty() {
+            gone.reserve(sh.despawned.len());
+            gone.extend(sh.despawned.iter().map(|&(id, _)| (id, false)));
+        }
+        // A resumed connection: copies its client kept through the dormancy whose entity is gone, or
+        // that left the connection's relevance meanwhile (KI-NT-013, ADR-10068): the join gather holds
+        // no copy of them and did not take them as a spawn candidate (a budget-deferred spawn still
+        // is one), so they leave the client as an out-of-scope copy would.
+        let owed_was_empty = owed.is_empty();
+        let mut candidates: Vec<u32> = Vec::new();
+        if !owed_was_empty {
+            candidates.extend(spawns.iter().map(|(_, _, slot)| *slot));
+            candidates.sort_unstable();
+        }
+        for id in owed {
+            if gone.iter().any(|(g, _)| *g == id) {
+                continue;
+            }
+            match rep.entities.slot_of(id) {
+                None => gone.push((id, false)),
+                Some(slot) => {
+                    if conn.copy(slot).is_none() && candidates.binary_search(&slot).is_err() {
+                        let level = rep
+                            .entities
+                            .at(slot)
+                            .is_some_and(|s| matches!(s.kind, SpawnKind::Level { .. }));
+                        gone.push((id, level));
+                    }
+                }
+            }
+        }
+        for (id, slot) in &scope_out {
+            let Some(s) = rep.entities.at(*slot) else {
+                continue;
+            };
+            let level = matches!(s.kind, SpawnKind::Level { .. });
+            if level {
+                if let Some(ce) = conn.copy_mut(*slot) {
+                    ce.out_of_scope = true;
+                }
+                conn.irregular = true;
+            } else {
+                conn.remove(*slot);
+                if let Some(pi) = item.pint.as_mut() {
+                    pi.send.bandwidth.by_entity.remove(id);
+                }
+            }
+            gone.push((*id, level));
+        }
+        let already_sorted = owed_was_empty && scope_out.is_empty();
+        // A connection that speaks the removal runs gets them when they take fewer bits than the
+        // per-id list. A lone id is always shorter as the list, and an empty list is one zero varint
+        // either way, so ticks without a removal burst keep the `TICK` frame byte for byte (ADR-16163).
+        removal_runs = conn.link.removal_runs && gone.len() > 1 && {
+            if already_sorted {
+                removal_runs::runs_bits(&gone) < removal_runs::list_bits(&gone)
+            } else {
+                let mut sorted = gone.clone();
+                removal_runs::sort_ids(&mut sorted);
+                let shorter = removal_runs::runs_bits(&sorted) < removal_runs::list_bits(&gone);
+                if shorter {
+                    gone = sorted;
+                }
+                shorter
+            }
         };
-        let level = matches!(s.kind, SpawnKind::Level { .. });
-        if level {
-            if let Some(ce) = conn.copy_mut(*slot) {
-                ce.out_of_scope = true;
+        if removal_runs {
+            let before = w.bit_len();
+            let runs = removal_runs::write_runs_sorted(&mut w, &gone);
+            conn.link.counters.removal_frames += 1;
+            conn.link.counters.removal_runs += runs as u64;
+            conn.link.counters.removal_ids += gone.len() as u64;
+            if let Some(prof) = item.prof.as_mut() {
+                // The record is shared by its ids: each is charged an even share of its bits.
+                let share = (w.bit_len() - before).div_ceil(gone.len());
+                for (id, _) in &gone {
+                    prof.charge(
+                        *id,
+                        byte_profile::COMPONENT_HEADER,
+                        ByteKind::Despawn,
+                        share,
+                        true,
+                    );
+                }
             }
-            conn.irregular = true;
         } else {
-            conn.remove(*slot);
-            if let Some(pi) = item.pint.as_mut() {
-                pi.send.bandwidth.by_entity.remove(id);
+            w.write_varint(gone.len() as u64);
+            for (id, scope) in &gone {
+                w.write_varint(u64::from(id.0));
+                w.write_bool(*scope);
+                if let Some(prof) = item.prof.as_mut() {
+                    let bits = varint_bits(u64::from(id.0)) + 1;
+                    prof.charge(*id, byte_profile::COMPONENT_HEADER, ByteKind::Despawn, bits, true);
+                }
             }
         }
-        gone.push((*id, level));
+        gone_empty = gone.is_empty();
     }
-    w.write_varint(gone.len() as u64);
-    for (id, scope) in &gone {
-        w.write_varint(u64::from(id.0));
-        w.write_bool(*scope);
-        if let Some(prof) = item.prof.as_mut() {
-            let bits = varint_bits(u64::from(id.0)) + 1;
-            prof.charge(*id, byte_profile::COMPONENT_HEADER, ByteKind::Despawn, bits, true);
-        }
-    }
+    drop(removals_span);
     let removed: &[(u128, u128)] = if join { &rep.level_removed } else { &[] };
     w.write_varint(removed.len() as u64);
     for (level, guid) in removed {
         write_u128(&mut w, *level);
         write_u128(&mut w, *guid);
     }
-    section_empty &= gone.is_empty() && removed.is_empty();
+    section_empty &= gone_empty && removed.is_empty();
     if let Some(role) = conn.recorder.as_mut() {
-        role.heal = !gained_copies.is_empty() || !gone.is_empty();
+        role.heal = !gained_copies.is_empty() || !gone_empty;
         // What left this view still maps on the server, so a referrer to it must be named here to be sent again.
-        gained_copies.extend(gone.iter().map(|(id, _)| *id));
+        if used_shared_despawns {
+            gained_copies.extend(sh.despawned.iter().map(|(id, _)| *id));
+        } else {
+            gained_copies.extend(gone.iter().map(|(id, _)| *id));
+        }
         role.spawned = gained_copies;
     }
     if let Some(prof) = item.prof.as_mut() {
@@ -4317,6 +5390,14 @@ fn gather_conn(
         }
     }
     std::mem::swap(&mut caches.writers, &mut conn.writers);
+    // Kept for their buffers. Untaken handles join the retired ones for the next shared stage.
+    handles.records.clear();
+    if defer {
+        handles.retired.extend(handles.versions.drain(..).flatten());
+    } else {
+        handles.clear();
+    }
+    conn.handles = handles;
     let update_count = updates.len();
     conn.scratch = ConnScratch {
         visit: visit_slots,
@@ -4330,6 +5411,7 @@ fn gather_conn(
     item.done = Some(ConnDone {
         bits: w,
         section_empty,
+        removal_runs,
         wire,
         packets,
         too_large,
@@ -4341,6 +5423,7 @@ fn gather_conn(
         priority_slots,
         updates: update_count,
         critical_sent,
+        coalesced: false,
     });
 }
 
@@ -4512,6 +5595,11 @@ fn pack_conn(
         StarveReason::ClientRate
     };
     let rep = sh.rep;
+    let slow = if sh.pause_pending {
+        crate::slow_seat::SlowSeatDecision::normal()
+    } else {
+        conn.slow_seat.decision(&rep.slow_seat_policy)
+    };
     let priority_start = std::time::Instant::now();
     let acked = conn.link.wire == ConnWire::Acked;
     let mut oversize_free = conn.link.oversize_free(tick);
@@ -4533,7 +5621,9 @@ fn pack_conn(
             .unwrap_or(&default_profile)
     };
     let gain_of = |st: &crate::relevance::PeerSlot, profile: &NetProfile, owned: bool, hot: TickHot| -> f32 {
-        hot.priority_scale
+        let seat_scale = if owned { 1.0 } else { slow.detail_scale };
+        seat_scale
+            * hot.priority_scale
             * NetCombatHeat::factor(hot.heat.0, hot.heat.1, st.distance())
             * priority_gain(
                 profile.priority,
@@ -4620,7 +5710,10 @@ fn pack_conn(
                     && !owned
                     && let (Some(tiers), Some(d), Some(since)) =
                         (profile.rate_tiers.as_ref(), st.distance(), since)
-                    && since < tiers.interval_ticks(tiers.tier(d), sh.send.send_every_ticks, sh.send.tick_hz)
+                    && since
+                        < tiers
+                            .interval_ticks(tiers.tier(d), sh.send.send_every_ticks, sh.send.tick_hz)
+                            .saturating_mul(slow.send_interval_scale)
                 {
                     out.tier_held += 1;
                     return;
@@ -4660,17 +5753,23 @@ fn pack_conn(
     }
     let _span = tracing::trace_span!("net_pack").entered();
     // The project rate, never above what the transport's rate controller allows (spec 120 § 4.2
-    // item 9, ADR-8301).
-    let rate = pi
+    // item 9, ADR-8301), scaled by the seat's active slow-client degradation tier (ADR-17190).
+    let base_rate = pi
         .send
         .rate(sh.send.client_rate)
         .min(conn.link.send_allowance.unwrap_or(u32::MAX));
+    let rate = slow.effective_rate(base_rate, rep.slow_seat_policy.min_rate_bytes);
+    let spawns_per_send = if slow.tier == 0 || sh.send.spawns_per_send == 0 {
+        sh.send.spawns_per_send
+    } else {
+        ((sh.send.spawns_per_send as f64 * f64::from(slow.detail_scale)).round() as usize).max(4)
+    };
     let budget = tick_budget(
         rate,
         sh.send.send_hz(),
         sh.send.scale,
         pi.send.carry,
-        sh.send.spawns_per_send,
+        spawns_per_send,
     );
     let debt = f64::from(std::mem::take(&mut pi.send.message_debt));
     let mut packer = Packer::new(budget, debt);
@@ -4997,6 +6096,19 @@ fn enc_spawn(
         }
     }
     let transform_bits = sw.bit_len() - transform_at;
+    // A state-frame spawn record may go as a reference to its frame's template (ADR-16196): the
+    // packer compares the parts around the transform fields.
+    let q = version.transform.as_ref().map(|t| t.q);
+    let shape = acked.then(|| SpawnShape {
+        head_end: (transform_at + 2) as u32,
+        flag_bits: match (s.transform_mode, q) {
+            (TransformReplication::None, _) => 0,
+            (_, None) => 1,
+            (_, Some(_)) => 3,
+        },
+        entries_at: (transform_at + transform_bits) as u32,
+        q: q.filter(|_| s.transform_mode != TransformReplication::None),
+    });
     // Components that pass their audience in a spawn record.
     let mut entries: Vec<(u16, u64, BitWriter)> = Vec::new();
     for (ci, value) in version.comps.iter() {
@@ -5029,6 +6141,8 @@ fn enc_spawn(
         ce,
         comp_bytes,
         cost,
+        shared: NO_SHARED,
+        shape,
     })
 }
 
@@ -5048,6 +6162,319 @@ fn enc_update(
     slot: u32,
     far_tier: bool,
 ) -> Option<PreparedUpdate> {
+    let (mut p, _) = enc_record(sh, peer, conn, caches, notes, id, slot, far_tier)?;
+    p.any |= news_past_base(sh, conn, slot)?;
+    Some(p)
+}
+
+/// No shared record: the connection encodes its own ([`ConnHandles::records`]).
+const NO_SHARED: u32 = u32::MAX;
+
+/// Pre-encoded removal record for the tick's server despawns, shared by every connection that
+/// held all of them and has no extra resumed or out-of-scope removals.
+struct SharedDespawns {
+    /// Whether the compact run encoding is shorter than the per-id list.
+    use_runs: bool,
+    /// Pre-encoded compact runs (`removal_runs::write_runs_despawns`), populated when `use_runs`.
+    runs_bits: BitWriter,
+    /// Number of runs encoded in `runs_bits`.
+    runs_count: usize,
+    /// Pre-encoded per-id list, populated when `!use_runs` or when any connection does not speak
+    /// compact removal runs.
+    list_bits: Option<BitWriter>,
+    /// Bitset of all despawned slots so connections clear `watch` in word-sized ops.
+    despawned_bits: SlotBits,
+    /// Contiguous slot range when every despawned slot forms one ascending span (`slot..slot+n`).
+    slot_range: Option<std::ops::Range<usize>>,
+    /// Contiguous raw `NetId` range when every despawned id forms one ascending span (`id..id+n`).
+    id_range: Option<std::ops::Range<u32>>,
+}
+
+/// The update records of one gather outside the relevance pipeline that connections share:
+/// connections whose copy has the same baseline, flags and ownership get the same record
+/// ([`record_key`]), so it is encoded once, then only read while the connections commit.
+#[derive(Default)]
+struct SharedRecords {
+    /// In order of first use (connections in peer order, each in its walk's order). `None`: the
+    /// record depends on its peer (or did not encode), so each connection encodes its own.
+    records: Vec<Option<CachedRecord>>,
+    /// The spawn records connections share, the same way: a spawn record depends on the entity's
+    /// tick state, the connection's wire and whether the connection owns the entity
+    /// ([`spawn_key`]), so a mass spawn encodes each entity's record once instead of once per
+    /// connection.
+    spawns: Vec<Option<CachedSpawn>>,
+    /// Pre-encoded despawn record for `sh.despawned`, shared across connections that held every
+    /// despawned entity.
+    despawns: Option<SharedDespawns>,
+    /// Per record, the update candidates that name it: each folds the record's codec notes once,
+    /// as if it had encoded the record itself.
+    uses: Vec<u32>,
+}
+
+/// A shared spawn record and the codec notes of its encode.
+type CachedSpawn = (PreparedSpawn, Vec<(u16, u32, u32)>);
+
+/// A spawn record's cache key: slot, and the wire and ownership flags ([`spawn_key`]).
+type SpawnKey = (u32, u8);
+
+/// What a spawn record depends on besides the entity's tick state: the slot, whether the
+/// connection speaks the acknowledged state channel (the record's header differs), and whether
+/// it owns (and predicts) the entity. `None` when a component's audience asks which peer this is
+/// (a shared group), so each connection encodes its own.
+fn spawn_key(sh: &GatherShared<'_>, peer: PeerId, acked: bool, slot: u32) -> Option<SpawnKey> {
+    let s = sh.rep.entities.at(slot)?;
+    let version = s.current.as_ref()?;
+    let peer_free = version.comps.iter().all(|(ci, _)| {
+        sh.registry
+            .get(*ci)
+            .is_some_and(|c| !matches!(c.options.audience, Audience::SharedGroup))
+    });
+    if !peer_free {
+        return None;
+    }
+    let owned = s.owner == peer;
+    let predicted = owned && s.predicted;
+    let flags = u8::from(acked) | (u8::from(owned) << 1) | (u8::from(predicted) << 2);
+    Some((slot, flags))
+}
+
+impl SharedRecords {
+    /// The codec notes of every use of a shared record, folded: `(component, clamped, refs)`.
+    fn use_notes(&self) -> impl Iterator<Item = (u16, u64, u64)> + '_ {
+        self.records.iter().zip(&self.uses).flat_map(|(record, uses)| {
+            let notes: &[(u16, u32, u32)] = record.as_ref().map_or(&[], |(_, n)| n.as_slice());
+            let uses = u64::from(*uses);
+            notes
+                .iter()
+                .map(move |(ci, clamped, refs)| (*ci, u64::from(*clamped) * uses, u64::from(*refs) * uses))
+        })
+    }
+}
+
+/// The shared stage between the walks and the commits, outside the relevance pipeline: names
+/// each connection's update candidates' and spawn candidates' shared records (encoding each
+/// distinct one once, in the gather's chunks, `dense::unpiped_chunk`) and clones the update
+/// candidates' version handles. The handles are cloned here on one thread, so commits split over
+/// the workers move them instead of each writing the reference counts of the versions every
+/// connection holds. Deterministic: indices follow peer order and walk order, and a record's bits
+/// and codec notes do not depend on which worker encoded it.
+fn build_shared_records(sh: &GatherShared<'_>, work: &mut [ConnWork]) -> SharedRecords {
+    let share = !RECORD_CACHE_OFF.load(std::sync::atomic::Ordering::Relaxed);
+    let mut index: FastMap<RecordKey, u32> = FastMap::default();
+    // The first use of each distinct record: (connection, id, slot).
+    let mut first: Vec<(usize, NetId, u32)> = Vec::new();
+    let mut uses: Vec<u32> = Vec::new();
+    {
+        let _span = tracing::trace_span!("net_shared_keys").entered();
+        for (at, item) in work.iter_mut().enumerate() {
+            let Some(walk) = item.walk.as_ref() else {
+                continue;
+            };
+            let mut handles = std::mem::take(&mut item.conn.handles);
+            handles.clear();
+            handles.records.reserve(walk.updates.len());
+            handles.versions.reserve(walk.updates.len());
+            for (id, slot) in &walk.updates {
+                let shared = match record_key(&item.conn, *slot).filter(|_| share) {
+                    Some(key) => {
+                        let i = *index.entry(key).or_insert_with(|| {
+                            first.push((at, *id, *slot));
+                            uses.push(0);
+                            (first.len() - 1) as u32
+                        });
+                        if let Some(n) = uses.get_mut(i as usize) {
+                            *n += 1;
+                        }
+                        i
+                    }
+                    None => NO_SHARED,
+                };
+                handles.records.push(shared);
+                handles
+                    .versions
+                    .push(sh.rep.entities.at(*slot).and_then(|s| s.current.clone()));
+            }
+            item.conn.handles = handles;
+        }
+    }
+    // The spawn candidates' records, keyed the same way.
+    let mut spawn_index: FastMap<SpawnKey, u32> = FastMap::default();
+    // The first use of each distinct spawn record: (connection, id, slot).
+    let mut first_spawns: Vec<(usize, NetId, u32)> = Vec::new();
+    {
+        let _span = tracing::trace_span!("net_shared_spawn_keys").entered();
+        for (at, item) in work.iter_mut().enumerate() {
+            let peer = item.peer;
+            let Some(walk) = item.walk.as_mut() else {
+                continue;
+            };
+            let mut indices = std::mem::take(&mut walk.spawn_records);
+            indices.clear();
+            indices.reserve(walk.spawns.len());
+            for (_, id, slot) in &walk.spawns {
+                let shared = match spawn_key(sh, peer, walk.acked, *slot).filter(|_| share) {
+                    Some(key) => *spawn_index.entry(key).or_insert_with(|| {
+                        first_spawns.push((at, *id, *slot));
+                        (first_spawns.len() - 1) as u32
+                    }),
+                    None => NO_SHARED,
+                };
+                indices.push(shared);
+            }
+            walk.spawn_records = indices;
+        }
+    }
+    let _span = tracing::trace_span!("net_shared_encode").entered();
+    let work: &[ConnWork] = work;
+    let spawn_chunk = crate::dense::unpiped_chunk(first_spawns.len());
+    let spawns = crate::dense::par_ref(&first_spawns, spawn_chunk, |part| {
+        let mut caches = TickCaches::default();
+        part.iter()
+            .map(|(at, id, slot)| {
+                let item = work.get(*at)?;
+                let acked = item.walk.as_ref()?.acked;
+                let mut notes: Vec<(u16, u32, u32)> = Vec::new();
+                // The depth is the connection's (it orders the connection's spawns) and is set
+                // per use.
+                let sp = enc_spawn(sh, item.peer, acked, &mut caches, &mut notes, 0, *id, *slot)?;
+                Some((sp, notes))
+            })
+            .collect::<Vec<_>>()
+    });
+    let chunk = crate::dense::unpiped_chunk(first.len());
+    let records = crate::dense::par_ref(&first, chunk, |part| {
+        let mut caches = TickCaches::default();
+        part.iter()
+            .map(|(at, id, slot)| {
+                let item = work.get(*at)?;
+                let mut notes: Vec<(u16, u32, u32)> = Vec::new();
+                let (p, peer_free) = enc_record(
+                    sh,
+                    item.peer,
+                    &item.conn,
+                    &mut caches,
+                    &mut notes,
+                    *id,
+                    *slot,
+                    false,
+                )?;
+                peer_free.then_some((p, notes))
+            })
+            .collect::<Vec<_>>()
+    });
+    let despawns = if share && !sh.despawned.is_empty() {
+        let (runs_bit_len, runs_count) = if sh.despawned.len() > 1 {
+            removal_runs::runs_bits_despawns(sh.despawned)
+        } else {
+            (usize::MAX, 0)
+        };
+        let list_bit_len = if sh.despawned.len() > 1 {
+            removal_runs::list_bits_despawns(sh.despawned)
+        } else {
+            0
+        };
+        let use_runs = sh.despawned.len() > 1 && runs_bit_len < list_bit_len;
+        let mut runs_bits = BitWriter::new();
+        if use_runs {
+            removal_runs::write_runs_despawns(&mut runs_bits, sh.despawned, runs_count);
+        }
+        let need_list = !use_runs || work.iter().any(|item| !item.conn.link.removal_runs);
+        let list_bits = if need_list {
+            let mut w = BitWriter::new();
+            w.write_varint(sh.despawned.len() as u64);
+            for (id, _) in sh.despawned {
+                w.write_varint(u64::from(id.0));
+                w.write_bool(false);
+            }
+            Some(w)
+        } else {
+            None
+        };
+        let mut despawned_bits = SlotBits::default();
+        let first_slot = sh.despawned[0].1 as usize;
+        let first_id = sh.despawned[0].0.0;
+        let mut contiguous_slots = true;
+        let mut contiguous_ids = true;
+        for (offset, &(id, slot)) in sh.despawned.iter().enumerate() {
+            despawned_bits.set(slot);
+            if slot as usize != first_slot + offset {
+                contiguous_slots = false;
+            }
+            if id.0 != first_id.wrapping_add(offset as u32) {
+                contiguous_ids = false;
+            }
+        }
+        let slot_range = contiguous_slots.then_some(first_slot..first_slot + sh.despawned.len());
+        let id_range = contiguous_ids
+            .then(|| {
+                first_id
+                    .checked_add(sh.despawned.len() as u32)
+                    .map(|end| first_id..end)
+            })
+            .flatten();
+        Some(SharedDespawns {
+            use_runs,
+            runs_bits,
+            runs_count,
+            list_bits,
+            despawned_bits,
+            slot_range,
+            id_range,
+        })
+    } else {
+        None
+    };
+    SharedRecords {
+        records: records.into_iter().flatten().collect(),
+        spawns: spawns.into_iter().flatten().collect(),
+        despawns,
+        uses,
+    }
+}
+
+/// What an update record depends on besides the entity's tick state: the copy's baseline (its
+/// slot, number and address), the baseline's tick, and the copy's flags. `None` for a copy with
+/// unmatched components (their list is the connection's own).
+fn record_key(conn: &ConnReplication, slot: u32) -> Option<RecordKey> {
+    let ce = conn.copy(slot)?;
+    if !ce.unmatched.is_empty() {
+        return None;
+    }
+    let base = ce.base.as_ref().map_or(0, |b| Arc::as_ptr(b) as usize);
+    let flags = u8::from(ce.base_far)
+        | (u8::from(ce.teleport_due) << 1)
+        | (u8::from(ce.resend_due) << 2)
+        | (u8::from(ce.owned) << 3)
+        | (u8::from(ce.predicted) << 4)
+        | (u8::from(conn.link.wire == ConnWire::Acked) << 5)
+        | (u8::from(ce.base.is_some()) << 6);
+    Some((slot, ce.base_number, base, ce.base_tick.0, flags))
+}
+
+/// Whether a record equal to the baseline is still news: the client may have applied a newer
+/// version that was sent after the baseline, and an empty delta is what brings it back.
+fn news_past_base(sh: &GatherShared<'_>, conn: &ConnReplication, slot: u32) -> Option<bool> {
+    let ce = conn.copy(slot)?;
+    let now = sh.rep.entities.at(slot)?.current.as_ref()?;
+    let sent_past_base = ce.sent_version != ce.base_version();
+    let on_its_way = ce.sent_version == now.number && conn.link.unresolved(ce.sent_seq, sh.tick);
+    Some(conn.link.wire == ConnWire::Acked && sent_past_base && !on_its_way)
+}
+
+/// The record of [`enc_update`] before [`news_past_base`], and whether every component's audience
+/// was decided without the peer (so another connection with the same copy gets the same record).
+#[allow(clippy::too_many_arguments)] // ADR-1950: the shared state, the record and the two worker scratch maps.
+fn enc_record(
+    sh: &GatherShared<'_>,
+    peer: PeerId,
+    conn: &ConnReplication,
+    caches: &mut TickCaches,
+    notes: &mut Vec<(u16, u32, u32)>,
+    id: NetId,
+    slot: u32,
+    far_tier: bool,
+) -> Option<(PreparedUpdate, bool)> {
+    let mut peer_free = true;
     let s = sh.rep.entities.at(slot)?;
     let ce = conn.copy(slot)?;
     let now = s.current.as_ref()?;
@@ -5199,6 +6626,9 @@ fn enc_update(
             }
         };
         let c = sh.registry.get(ci)?;
+        // Only a group audience asks which peer this is; every other audience is decided by the
+        // copy's flags and the tick's predicate results.
+        peer_free &= !matches!(c.options.audience, Audience::SharedGroup);
         let matched = sh.audience(peer).matches(
             c.options.audience,
             false,
@@ -5245,11 +6675,6 @@ fn enc_update(
         }
     }
     p.any |= !entries.is_empty();
-    // A version equal to the baseline can still be news: the client may have applied a newer one
-    // that was sent after the baseline, and an empty delta is what brings it back.
-    let sent_past_base = ce.sent_version != ce.base_version();
-    let on_its_way = ce.sent_version == now.number && conn.link.unresolved(ce.sent_seq, sh.tick);
-    p.any |= conn.link.wire == ConnWire::Acked && sent_past_base && !on_its_way;
     p.comp_bytes = entries
         .iter()
         .map(|(ci, kind, b)| {
@@ -5258,7 +6683,7 @@ fn enc_update(
         .collect();
     write_entries(&mut p.bits, &entries);
     p.cost = RecordCost::split(p.bits.bit_len(), transform_bits, send_t, &p.comp_bytes);
-    Some(p)
+    Some((p, peer_free))
 }
 
 /// The per-connection lists the walk fills.
@@ -5306,9 +6731,15 @@ struct PreparedSpawn {
     comp_bytes: Vec<CompCost>,
     /// The record's bits outside its entries (the byte profiler, ADR-3258).
     cost: RecordCost,
+    /// The record's index in [`SharedRecords::spawns`]: its bits and entry costs are read there
+    /// and `bits` and `comp_bytes` stay empty. [`NO_SHARED`] for a record of the connection's own.
+    shared: u32,
+    /// Where the fields split around the transform (state-frame records only, ADR-16196).
+    shape: Option<SpawnShape>,
 }
 
 /// An encoded update waiting for the budget, with what it changes in the connection's view.
+#[derive(Clone)]
 struct PreparedUpdate {
     id: NetId,
     slot: u32,
@@ -5322,6 +6753,55 @@ struct PreparedUpdate {
     any: bool,
     /// The fields are a far update's (kind 3, ADR-10124): the far record and the entries.
     far: bool,
+}
+
+/// An update record a commit places: encoded for its connection, or a shared one
+/// ([`SharedRecords`]) read in place, with whether it is news to this connection
+/// ([`news_past_base`] folded into its own `any`).
+enum ConnUpdate<'s> {
+    Own(PreparedUpdate),
+    Shared(&'s PreparedUpdate, bool),
+}
+
+/// What the commit reads of a [`ConnUpdate`]: a shared record lends its bits and costs instead
+/// of copying them per connection.
+struct UpdateParts<'s> {
+    id: NetId,
+    slot: u32,
+    bits: RecordFields<'s>,
+    unmatched: Vec<u16>,
+    comp_bytes: std::borrow::Cow<'s, [CompCost]>,
+    cost: RecordCost,
+    any: bool,
+    far: bool,
+}
+
+impl<'s> ConnUpdate<'s> {
+    fn parts(self) -> UpdateParts<'s> {
+        match self {
+            Self::Own(p) => UpdateParts {
+                id: p.id,
+                slot: p.slot,
+                bits: RecordFields::Owned(p.bits),
+                unmatched: p.unmatched,
+                comp_bytes: std::borrow::Cow::Owned(p.comp_bytes),
+                cost: p.cost,
+                any: p.any,
+                far: p.far,
+            },
+            Self::Shared(p, any) => UpdateParts {
+                id: p.id,
+                slot: p.slot,
+                bits: RecordFields::Shared(&p.bits),
+                // Usually empty: a copy with unmatched components has no shared record.
+                unmatched: p.unmatched.clone(),
+                comp_bytes: std::borrow::Cow::Borrowed(&p.comp_bytes),
+                cost: p.cost,
+                any,
+                far: p.far,
+            },
+        }
+    }
 }
 
 /// The send settings of one gather (spec 72 § 7).
@@ -5345,16 +6825,19 @@ impl SendConfig {
         if let Some(i) = interest
             && r.server_rate_bytes > 0
         {
+            // Each connection counts at the rate it can actually take: a link whose rate controller
+            // allows less than the project rate does not shrink every other connection's share of
+            // the server's cap for bytes it would never be sent.
             let total: f64 = rep
                 .conns
-                .keys()
-                .filter(|p| !crate::recorder::is_virtual_peer(**p))
-                .map(|p| {
-                    f64::from(
-                        i.peers
-                            .get(p)
-                            .map_or(r.client_rate_bytes, |pi| pi.send.rate(r.client_rate_bytes)),
-                    )
+                .iter()
+                .filter(|(p, _)| !crate::recorder::is_virtual_peer(**p))
+                .map(|(p, c)| {
+                    let rate = i
+                        .peers
+                        .get(p)
+                        .map_or(r.client_rate_bytes, |pi| pi.send.rate(r.client_rate_bytes));
+                    f64::from(rate.min(c.link.send_allowance.unwrap_or(u32::MAX)))
                 })
                 .sum();
             if total > f64::from(r.server_rate_bytes) {
@@ -5417,8 +6900,10 @@ fn visit_acked(
     peer: PeerId,
     link: &StateLink,
     tick: NetTick,
+    stream_unacked_spawns: bool,
     lists: &mut WalkLists<'_>,
 ) -> bool {
+    let was_predicted = ce.predicted;
     let owned = hot.owner == peer;
     let predicted = owned && hot.has(HOT_PREDICTED);
     let own_changed = owned != ce.owned || predicted != ce.predicted;
@@ -5426,6 +6911,13 @@ fn visit_acked(
         ce.owned = owned;
         ce.predicted = predicted;
         lists.own_changes.push((ce.id, owned, predicted));
+        // Promoting a proxy to predicted guarantees an authoritative state record at or after the
+        // promotion tick so client prediction never adopts a stale pre-promotion proxy pose
+        // (ADR-17195).
+        if predicted && !was_predicted {
+            ce.resend_due = true;
+            ce.resend_tick = tick;
+        }
     }
     if hot.has(HOT_TELEPORT) {
         ce.teleport_due = true;
@@ -5454,11 +6946,12 @@ fn visit_acked(
     };
     let in_flight = on_way(true);
     if ce.base.is_none() {
-        // Unacknowledged spawn (or expired baseline): a full spawn record again, unless one is on
-        // its way. For a first spawn any version does the job: an entity that changes every tick
-        // is not offered every tick until the acknowledgment arrives. A copy the client has is
-        // behind, so only the same version waits.
-        let spawn_on_way = !ce.spawn_acked && on_way(false);
+        // Unacknowledged spawn (or expired baseline): a full spawn record again, unless the same
+        // version is already on its way. During a join backlog any version on its way holds off
+        // repeats so initial spawns are never starved; once caught up, moving entities keep
+        // streaming updated `KIND_REPEAT` state until their first acknowledgment so interpolated
+        // proxies never underrun for an entire RTT after spawn (ADR-17195).
+        let spawn_on_way = !ce.spawn_acked && !stream_unacked_spawns && on_way(false);
         if !spawn_on_way && !in_flight {
             lists.spawns.push((0, ce.id, ce.slot));
         }
@@ -5494,6 +6987,13 @@ struct TickCaches {
     /// The bits of the update candidates of the connection in turn.
     wanted: SlotBits,
 }
+
+/// A shared update record and the codec notes of its encode.
+type CachedRecord = (PreparedUpdate, Vec<(u16, u32, u32)>);
+
+/// An update record's cache key: slot, baseline number, baseline address (0 without one),
+/// baseline tick and the copy's flags.
+type RecordKey = (u32, u32, usize, u32, u8);
 
 impl TickCaches {
     fn full(
@@ -5592,11 +7092,6 @@ fn write_entries(w: &mut BitWriter, entries: &[(u16, u64, BitWriter)]) {
 }
 
 /// Whether the presence bitset recorded at change detection includes component `ci`.
-fn present_has(bits: &[u64], ci: usize) -> bool {
-    bits.get(ci / 64)
-        .is_some_and(|word| word & (1u64 << (ci % 64)) != 0)
-}
-
 /// Predicate answers and peer group sets from one gather.
 struct AudienceTrack {
     predicates: HashMap<(NetId, u16), bool>,
@@ -5618,7 +7113,7 @@ fn track_audience(
         };
         let ci16 = ci as u16;
         for (id, s) in rep.entities.iter() {
-            if !present_has(&s.present, ci) {
+            if !s.present.get(ci) {
                 continue;
             }
             let now = f(world, s.entity);
@@ -5641,7 +7136,7 @@ fn track_audience(
     let mut next_groups: HashMap<NetId, Vec<String>> = HashMap::new();
     if !shared.is_empty() {
         for (id, s) in rep.entities.iter() {
-            if !shared.iter().any(|ci| present_has(&s.present, *ci)) {
+            if !shared.iter().any(|ci| s.present.get(*ci)) {
                 continue;
             }
             if peers_changed {
@@ -5732,9 +7227,17 @@ impl AudienceInput<'_> {
 fn assign_new(world: &mut World, rep: &mut ServerReplication, tick: NetTick) {
     let _span = tracing::trace_span!("net_assign").entered();
     let mut q = world.query_filtered::<(Entity, &Replicated), Without<NetId>>();
-    let mut new: Vec<(Entity, Replicated)> = q.iter(world).map(|(e, r)| (e, r.clone())).collect();
-    new.sort_by_key(|(e, _)| e.to_bits());
-    for (e, r) in new {
+    let mut new: Vec<(Entity, TransformReplication, NetSleep)> =
+        q.iter(world).map(|(e, r)| (e, r.transform, r.sleep)).collect();
+    if new.is_empty() {
+        return;
+    }
+    new.sort_by_key(|(e, _, _)| e.to_bits());
+    // The ids go on in one batch after the loop: a burst of new entities moves archetype once
+    // per entity through one cached inserter instead of one lookup each. Nothing in the loop
+    // reads another new entity's `NetId`, so the ids and their order are the same.
+    let mut tagged: Vec<(Entity, (NetId, NetRole))> = Vec::with_capacity(new.len());
+    for (e, transform, sleep) in new {
         if rep.next_net_id == u32::MAX {
             if !rep.exhausted_logged {
                 rep.exhausted_logged = true;
@@ -5754,10 +7257,7 @@ fn assign_new(world: &mut World, rep: &mut ServerReplication, tick: NetTick) {
             rep.counters.parent_not_replicated += 1;
             tracing::warn!(target: "net", entity = ?e, "net.parent_not_replicated");
         }
-        if let Ok(mut ent) = world.get_entity_mut(e) {
-            ent.insert((id, NetRole::Authority));
-        }
-        world.resource_mut::<NetEntities>().insert(id, e);
+        tagged.push((e, (id, NetRole::Authority)));
         // A new entity resolves its own owner (`owner_known`); no other entity's chain moved.
         rep.membership_stale = true;
         rep.spawned_pending = true;
@@ -5769,8 +7269,8 @@ fn assign_new(world: &mut World, rep: &mut ServerReplication, tick: NetTick) {
                 slot: 0,
                 kind,
                 depth,
-                transform_mode: r.transform,
-                sleep: r.sleep,
+                transform_mode: transform,
+                sleep,
                 asleep: false,
                 by_marker: false,
                 started: false,
@@ -5779,14 +7279,14 @@ fn assign_new(world: &mut World, rep: &mut ServerReplication, tick: NetTick) {
                 resend: false,
                 last_change: tick,
                 server_values: Vec::new(),
-                changed: Vec::new(),
+                changed: CompBits::default(),
                 dirty: true,
                 structure: true,
                 volatile: false,
                 tcache: None,
                 current: None,
                 fresh_version: false,
-                present: Vec::new(),
+                present: CompBits::default(),
                 owner: PeerId::SERVER,
                 owner_inputs: (None, None, None),
                 predicted: false,
@@ -5811,6 +7311,17 @@ fn assign_new(world: &mut World, rep: &mut ServerReplication, tick: NetTick) {
             s.slot = slot;
         }
         rep.entity_gen = rep.entity_gen.wrapping_add(1);
+    }
+    {
+        let mut entities = world.resource_mut::<NetEntities>();
+        for (e, (id, _)) in &tagged {
+            entities.insert(*id, *e);
+        }
+    }
+    // Every entity came from the query above, so none is missing; a failed batch still tags
+    // the rest.
+    if let Err(err) = world.try_insert_batch(tagged) {
+        tracing::warn!(target: "net", ?err, "net.assign_missing_entities");
     }
 }
 
@@ -5843,10 +7354,17 @@ fn replicated_removed(mut world: DeferredWorld<'_>, context: HookContext) {
 fn collect_despawns(world: &mut World, rep: &mut ServerReplication) -> Vec<(NetId, u32)> {
     let mut gone = Vec::new();
     let replicated = world.component_id::<Replicated>();
-    let lost = |world: &World, e: Entity| {
-        !world
-            .get_entity(e)
-            .is_ok_and(|e| replicated.is_some_and(|c| e.contains_id(c)))
+    let check_lost = |world: &World, e: Entity| -> Option<bool> {
+        match world.get_entity(e) {
+            Ok(ent) => {
+                if replicated.is_some_and(|c| ent.contains_id(c)) {
+                    None
+                } else {
+                    Some(true)
+                }
+            }
+            Err(_) => Some(false),
+        }
     };
     // The hook's queue names what may have gone; the first gather (no queue yet) and an
     // overflowed queue check every tracked entity.
@@ -5862,7 +7380,8 @@ fn collect_despawns(world: &mut World, rep: &mut ServerReplication) -> Vec<(NetI
             None
         }
     };
-    let mut missing: Vec<(NetId, Entity, SpawnKind)> = match queued {
+    // `(id, entity, kind, still_alive_in_world)` in strictly increasing `NetId` order.
+    let missing: Vec<(NetId, Entity, SpawnKind, bool)> = match queued {
         Some(queued) => {
             let entities = world.resource::<NetEntities>();
             let mut ids: Vec<NetId> = queued.iter().filter_map(|e| entities.net_id(*e)).collect();
@@ -5871,51 +7390,76 @@ fn collect_despawns(world: &mut World, rep: &mut ServerReplication) -> Vec<(NetI
             // Counted after the dedup: a remove → re-add → remove in one tick queues the entity
             // twice, but the gather checks it once.
             rep.despawn_checks = ids.len() as u64;
-            ids.into_iter()
-                .filter_map(|id| rep.entities.get(id).map(|s| (id, s.entity, s.kind)))
-                .filter(|(_, e, _)| lost(world, *e))
-                .collect()
+            let mut found = Vec::with_capacity(ids.len());
+            rep.entities.lookup_sorted_slots(&ids, |id, _, s| {
+                if let Some(alive) = check_lost(world, s.entity) {
+                    found.push((id, s.entity, s.kind, alive));
+                }
+            });
+            found
         }
         None => {
             rep.despawn_checks = rep.entities.len() as u64;
-            rep.entities
+            let mut found: Vec<(NetId, Entity, SpawnKind, bool)> = rep
+                .entities
                 .iter()
-                .filter(|(_, s)| lost(world, s.entity))
-                .map(|(id, s)| (id, s.entity, s.kind))
-                .collect()
+                .filter_map(|(id, s)| check_lost(world, s.entity).map(|alive| (id, s.entity, s.kind, alive)))
+                .collect();
+            found.sort_unstable_by_key(|(id, _, _, _)| *id);
+            found
         }
     };
-    missing.sort_unstable_by_key(|(id, _, _)| *id);
     if missing.is_empty() {
         // A travel that despawned nothing replicated leaves nothing to forget.
         rep.level_reset_pending = false;
         rep.travel_removed.clear();
         return gone;
     }
+    let track_dead_links = world
+        .component_id::<crate::model::NetOwnerLink>()
+        .is_some_and(|cid| {
+            world
+                .archetypes()
+                .iter()
+                .any(|arch| !arch.is_empty() && arch.contains(cid))
+        });
     let mut ids = Vec::with_capacity(missing.len());
+    let mut pairs: Vec<(NetId, Entity)> = Vec::with_capacity(missing.len());
     let mut dead: Vec<Entity> = Vec::new();
-    for (id, e, kind) in missing {
-        if world.get_entity(e).is_err() {
-            dead.push(e);
-        }
-        if world.get_entity(e).is_ok() {
-            // `Replicated` removed: client copies go, the server entity stays local.
+    let has_warned_parent = !rep.warned_parent.is_empty();
+    let has_warned_large = !rep.warned_large.is_empty();
+    for (id, e, kind, alive) in missing {
+        if alive {
             if let Ok(mut ent) = world.get_entity_mut(e) {
+                // `Replicated` removed: client copies go, the server entity stays local.
                 ent.remove::<(NetId, NetRole)>();
             }
-        } else if let SpawnKind::Level { level, guid } = kind {
-            rep.level_removed.push((level, guid));
+        } else {
+            if track_dead_links {
+                dead.push(e);
+            }
+            if let SpawnKind::Level { level, guid } = kind {
+                rep.level_removed.push((level, guid));
+            }
         }
-        world.resource_mut::<NetEntities>().remove(id);
-        world.resource_mut::<OwnerCache>().forget(e);
         // The warn-once sets keep live entities only: a long session that churns warned entities
         // would otherwise grow them by every entity it ever warned about. A `NetId` is never handed
         // out again, and an entity that comes back as a replicated one is a new replicated life,
         // warned about again.
-        rep.warned_parent.remove(&e);
-        rep.warned_large.remove(&id);
+        if has_warned_parent {
+            rep.warned_parent.remove(&e);
+        }
+        if has_warned_large {
+            rep.warned_large.remove(&id);
+        }
         ids.push(id);
+        pairs.push((id, e));
     }
+    // The id map and the owner cache are fetched once for the whole batch: neither `NetId` nor
+    // `NetRole` has a hook that reads them, so forgetting after the component removals above
+    // leaves the same maps as forgetting entity by entity.
+    world.resource_mut::<NetEntities>().remove_many_pairs(&pairs);
+    world.resource_mut::<OwnerCache>().forget_pairs(&pairs);
     if std::mem::take(&mut rep.level_reset_pending) {
         // The travel's own despawns took their levels with them; a removal pushed in the same
         // pass for anything the travel did NOT despawn (a persistent level entity the game
@@ -5935,10 +7479,9 @@ fn collect_despawns(world: &mut World, rep: &mut ServerReplication) -> Vec<(NetI
             rep.owners_stale = true;
         }
     }
-    for (id, slot, _) in rep.entities.remove_many(ids) {
-        gone.push((id, slot));
-        rep.entity_gen = rep.entity_gen.wrapping_add(1);
-    }
+    gone.reserve(ids.len());
+    rep.entities.remove_sorted_slots(&ids, &mut gone);
+    rep.entity_gen = rep.entity_gen.wrapping_add(gone.len() as u64);
     gone
 }
 
@@ -5988,6 +7531,30 @@ pub struct PendingRef {
     pub since: NetTick,
 }
 
+/// Records a [`NetId`] added while a fresh-spawn batch is being placed.
+///
+/// The batch allocates every id before the first hook and runs each copy's hooks before the
+/// caller sees the entity. `NetId` is the first component in the bundle, so this hook stores the
+/// mapping before the copy's other hooks. The flag stays clear for every other insert, and that
+/// insert stores the mapping after its own hooks.
+pub(crate) fn net_id_on_add(mut world: DeferredWorld, context: HookContext) {
+    let batching = world
+        .get_resource_mut::<ClientReplication>()
+        .is_some_and(|client| client.fresh_batch);
+    if !batching {
+        return;
+    }
+    let Some(id) = world.get_mut::<NetId>(context.entity).map(|id| *id) else {
+        return;
+    };
+    let Some(mut maps) = world.get_resource_mut::<NetEntities>() else {
+        return;
+    };
+    if maps.entity(id) != Some(context.entity) {
+        maps.insert(id, context.entity);
+    }
+}
+
 /// Client replication state.
 #[derive(Resource, Debug, Default)]
 pub struct ClientReplication {
@@ -6009,6 +7576,20 @@ pub struct ClientReplication {
     pub applied: Option<NetTick>,
     /// The interpolated proxy whose entries are being applied: `(copy, tick, spawn record)`.
     step_capture: Option<(Entity, u64, bool)>,
+    /// Tests: every new copy takes the component-by-component spawn, the reference the one-placement
+    /// spawn of ADR-16247 is checked against.
+    #[cfg(test)]
+    slow_spawns: bool,
+    /// Tests: how many copies took the one-placement spawn.
+    #[cfg(test)]
+    one_placement_spawns: usize,
+    /// Tests: every spawn record decodes its own entries, the reference the frame's shared spawn
+    /// lists of ADR-16267 are checked against.
+    #[cfg(test)]
+    no_spawn_lists: bool,
+    /// Tests: how many spawn records took a list another spawn record of the frame decoded.
+    #[cfg(test)]
+    shared_spawn_lists: usize,
     /// The newest tick frame applied (on the state channel `applied` also follows state frames).
     pub applied_stream: Option<NetTick>,
     /// The state channel (spec 72 § 4).
@@ -6027,6 +7608,16 @@ pub struct ClientReplication {
     warned_bind_cap: bool,
     /// The most level binds kept at once (spec 71 § 4.5); `None` is [`MAX_BUFFERED_LEVEL_BINDS`].
     pub level_bind_cap: Option<usize>,
+    /// Fresh bare copies held so one archetype can place a whole run of them.
+    fresh: state_channel::FreshQueue,
+    /// Set only while that run is being placed, so `net_id_on_add` records the mapping then
+    /// and only then.
+    fresh_batch: bool,
+    /// Ids the open run placed which the frame has not yet handed to its spawn list.
+    fresh_ids: Vec<NetId>,
+    /// Tests: copies placed by a run of at least two, not one at a time.
+    #[cfg(test)]
+    fresh_batched: usize,
 }
 
 /// The default bound on level binds a client keeps for entities whose streamed cell has not spawned
@@ -6233,10 +7824,43 @@ pub fn client_session_started(world: &mut World) {
     }
 }
 
+/// How a tick frame's replication section writes its removals (ADR-16163): the frame's tag says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalForm {
+    /// One id and flag per removal (`TICK`).
+    List,
+    /// Runs of consecutive ids (`TICK_RUNS`).
+    Runs,
+}
+
+/// Reads a section's removals in `form`.
+fn read_removals(
+    r: &mut BitReader,
+    form: RemovalForm,
+    mut each: impl FnMut(NetId, bool),
+) -> Result<(), DecodeError> {
+    match form {
+        RemovalForm::List => {
+            for _ in 0..read_count(r, MIN_DESPAWN_BITS)? {
+                let id = read_net_id(r)?;
+                let scope = r.read_bool()?;
+                each(id, scope);
+            }
+            Ok(())
+        }
+        RemovalForm::Runs => removal_runs::read_runs(r, MAX_RECORDS_PER_FRAME, each),
+    }
+}
+
 /// Walks one tick's replication section without touching any world, so a frame that is corrupt
 /// anywhere is refused before its first spawn. Mirrors [`client_apply_state`]; component payloads
 /// are skipped by their lengths (their decode depends on the local registry).
 pub fn validate_state_section(r: &mut BitReader) -> Result<(), DecodeError> {
+    validate_state_section_as(r, RemovalForm::List)
+}
+
+/// [`validate_state_section`] with removals in `form`.
+pub(crate) fn validate_state_section_as(r: &mut BitReader, form: RemovalForm) -> Result<(), DecodeError> {
     let _span = tracing::trace_span!("net_validate").entered();
     for _ in 0..read_count(r, MIN_OWNERSHIP_BITS)? {
         read_net_id(r)?;
@@ -6278,10 +7902,7 @@ pub fn validate_state_section(r: &mut BitReader) -> Result<(), DecodeError> {
         }
         skip_entries(r)?;
     }
-    for _ in 0..read_count(r, MIN_DESPAWN_BITS)? {
-        read_net_id(r)?;
-        r.read_bool()?;
-    }
+    read_removals(r, form, |_, _| {})?;
     for _ in 0..read_count(r, MIN_LEVEL_BITS)? {
         read_u128(r)?;
         read_u128(r)?;
@@ -6300,6 +7921,16 @@ pub fn client_apply_state(
     world: &mut World,
     r: &mut BitReader,
     tick: NetTick,
+) -> Result<Vec<(NetId, bool)>, DecodeError> {
+    client_apply_state_as(world, r, tick, RemovalForm::List)
+}
+
+/// [`client_apply_state`] with removals in `form`.
+pub(crate) fn client_apply_state_as(
+    world: &mut World,
+    r: &mut BitReader,
+    tick: NetTick,
+    form: RemovalForm,
 ) -> Result<Vec<(NetId, bool)>, DecodeError> {
     let _span = tracing::trace_span!("net_apply").entered();
     world.init_resource::<ClientReplication>();
@@ -6321,11 +7952,19 @@ pub fn client_apply_state(
         let owned = r.read_bool()?;
         let predicted = r.read_bool()?;
         if let Some(e) = world.resource::<NetEntities>().entity(id) {
+            let was_predicted = world.get::<NetRole>(e).is_some_and(|r| *r == NetRole::Predicted);
             set_owned(world, e, owned, predicted);
             if owned || predicted {
-                // An owned or predicted copy is not interpolated: queued step values apply now,
-                // before newer state or local prediction (ADR-1662 (9d)).
+                // An owned or predicted copy is not interpolated: queued step values and buffered
+                // proxy transforms apply now, before newer state or local prediction (ADR-1662 (9d)).
                 crate::interp::flush_steps(world, e);
+            }
+            if owned && predicted {
+                if !was_predicted {
+                    crate::predict::note_promoted_predicted(world, e, tick);
+                }
+            } else if was_predicted {
+                crate::predict::clear_promoted_predicted(world, e);
             }
         } else {
             // Its spawn record may still be on the unreliable channel.
@@ -6515,13 +8154,8 @@ pub fn client_apply_state(
     }
 
     // Despawns (returned; applied after messages).
-    let n = read_count(r, MIN_DESPAWN_BITS)?;
-    let mut gone = Vec::with_capacity(n.min(4096));
-    for _ in 0..n {
-        let id = read_net_id(r)?;
-        let scope = r.read_bool()?;
-        gone.push((id, scope));
-    }
+    let mut gone = Vec::new();
+    read_removals(r, form, |id, scope| gone.push((id, scope)))?;
     // Level entities removed before this client joined.
     let n = read_count(r, MIN_LEVEL_BITS)?;
     for _ in 0..n {
@@ -6567,7 +8201,9 @@ fn attach_waiting_children(world: &mut World, id: NetId, e: Entity) {
 /// Pending references whose target just spawned ask for the referrer's full state again; patched
 /// references become events.
 fn after_spawns(world: &mut World, spawned_now: &[NetId]) {
-    if !spawned_now.is_empty() {
+    // Only a reference waiting for a target can be resolved by a spawn: a burst of spawns with
+    // none waiting builds no set.
+    if !spawned_now.is_empty() && !world.resource::<ClientReplication>().pending_refs.is_empty() {
         let spawned: HashSet<NetId> = spawned_now.iter().copied().collect();
         let resolved_referrers: Vec<Entity> = world
             .resource::<ClientReplication>()
@@ -6603,10 +8239,19 @@ pub(crate) fn client_settle_entity_cap(world: &mut World) -> bool {
     let Some(client) = world.get_resource::<ClientReplication>() else {
         return true;
     };
+    let ids = world.get_resource::<NetEntities>();
+    let mapped = ids.map_or(0, NetEntities::len);
     let held = if client.state.active() {
-        client.state.map_lens().0
+        let stored = client.state.map_lens().0;
+        // Copies without stored state are normally ones the client keeps outside its scope, and do
+        // not count. Ones the tick stream made past the cap do, or it would go around the cap.
+        let from_ticks = client
+            .state
+            .over_cap_without_state()
+            .any(|id| ids.is_some_and(|ids| ids.entity(id).is_some()));
+        if from_ticks { stored.max(mapped) } else { stored }
     } else {
-        world.get_resource::<NetEntities>().map_or(0, NetEntities::len)
+        mapped
     };
     let dropped = world.resource_mut::<ClientReplication>().state.settle_cap(held);
     if dropped.is_empty() && held <= world.resource::<ClientReplication>().state.cap() {
@@ -6659,101 +8304,209 @@ pub fn client_drop_for_travel(world: &mut World, gone: &[NetId]) -> u32 {
 }
 
 /// The despawn of copies: `travel` skips the interpolation wait (a travel's drop, ADR-7259).
+///
+/// One frame's notices go through in phases, each over the whole list in notice order: the state
+/// channel and level binds under one borrow, the entity map under one borrow, the copies' links
+/// (children, references, the interpolation wait), the waiting lists in one retain each, then the
+/// ECS despawns. No phase iterates a hash map, so the outcome is that of handling the notices one
+/// by one (spec 70 § 6.5 item 3): a copy despawned at an earlier notice is already gone for a later
+/// notice's child and referrer checks. An entity named by two ids in one frame goes once.
 fn despawn_copies(world: &mut World, gone: &[(NetId, bool)], tick: NetTick, travel: bool) {
+    let _span = tracing::trace_span!("net_client_despawns", count = gone.len()).entered();
+    if gone.is_empty() {
+        return;
+    }
+    // The state channel and the level binds. Over the state channel the notice can arrive after a
+    // newer spawn of the same id, and older state frames can arrive after it. On the reliable tick
+    // stream a travel overtakes the stream, and the notice clears the travel's tombstone for the
+    // id (ADR-7295).
+    let mut kept_binds: Vec<(u128, u128)> = Vec::new();
+    let mut reached: Vec<(NetId, bool)> = Vec::with_capacity(gone.len());
+    let has_refs = {
+        let _s = tracing::trace_span!("net_client_despawn_state").entered();
+        let mut client = world.resource_mut::<ClientReplication>();
+        let active = client.state.active();
+        for &(id, scope) in gone {
+            if active {
+                if !client.state.forget(id, tick) {
+                    continue;
+                }
+            } else if !travel && !scope {
+                client.state.clear_travel_tombstone(id);
+            }
+            if !scope {
+                client.streamed_copies.remove(&id);
+            }
+            if let Some(bind) = client.take_level_bind(id) {
+                client.counters.level_entity_buffer_cleared += 1;
+                if !scope {
+                    kept_binds.push(bind);
+                }
+                continue;
+            }
+            reached.push((id, scope));
+        }
+        !client.referrers.is_empty() || !client.refs_of.is_empty()
+    };
+    for (level, guid) in kept_binds {
+        // Despawned on the server before its cell spawned here: it goes when it does.
+        remember_removed_streamed(world, level, guid);
+    }
+    // The entity map: a despawned id leaves it, an out-of-scope one stays.
+    let mut out_of_scope: Vec<Entity> = Vec::new();
+    let mut dead: Vec<(NetId, Entity)> = Vec::with_capacity(reached.len());
+    {
+        let _s = tracing::trace_span!("net_client_despawn_map").entered();
+        let mut ids = world.resource_mut::<NetEntities>();
+        for (id, scope) in reached {
+            let Some(e) = ids.entity(id) else {
+                continue;
+            };
+            if scope {
+                out_of_scope.push(e);
+            } else {
+                ids.remove(id);
+                dead.push((id, e));
+            }
+        }
+    }
+    for e in out_of_scope {
+        // Level-bound copy left relevance: keep it with its last state.
+        if let Ok(mut ent) = world.get_entity_mut(e) {
+            ent.insert(NetOutOfScope);
+        }
+    }
+    if dead.is_empty() {
+        return;
+    }
+    let links = despawn_links(world, &dead, tick, travel, has_refs);
+    {
+        let _s = tracing::trace_span!("net_client_despawn_lists").entered();
+        let mut client = world.resource_mut::<ClientReplication>();
+        let client = &mut *client;
+        client.resync.extend(links.resync);
+        if !client.pending_refs.is_empty() {
+            client
+                .pending_refs
+                .retain(|p| !links.handled.contains_key(&p.entity));
+            client
+                .pending_keys
+                .retain(|(k, _), _| !links.handled.contains_key(k));
+        }
+        if !client.pending_parents.is_empty() {
+            client
+                .pending_parents
+                .retain(|(child, _)| !links.handled.contains_key(child));
+        }
+        // A child detached at one notice keeps waiting unless its own notice came later in the
+        // frame (a notice drops every wait recorded for its copy up to then).
+        let handled = &links.handled;
+        client.pending_parents.extend(
+            links
+                .detached
+                .into_iter()
+                .filter(|(k, _, at)| handled.get(k).is_none_or(|i| i < at))
+                .map(|(k, parent, _)| (k, parent)),
+        );
+    }
+    world
+        .resource_mut::<NetEvents>()
+        .despawning
+        .extend(links.events.iter().map(|e| NetDespawning { entity: *e }));
+    let _s = tracing::trace_span!("net_client_despawn_world", count = links.despawn.len()).entered();
+    for e in links.despawn {
+        if world.get_entity(e).is_ok() {
+            let _ = world.despawn(e);
+        }
+    }
+}
+
+/// What the link phase of [`despawn_copies`] hands to the list and despawn phases.
+struct DespawnLinks {
+    /// Each copy whose notice was handled, with its position in the frame's notices.
+    handled: FastMap<Entity, usize>,
+    /// Copies to despawn now, in notice order.
+    despawn: Vec<Entity>,
+    /// Copies announced as despawning, in notice order.
+    events: Vec<Entity>,
+    /// Replicated children detached from a despawned copy: `(child, parent id, notice position)`.
+    detached: Vec<(Entity, NetId, usize)>,
+    /// Referrers whose full state is asked for again.
+    resync: Vec<NetId>,
+}
+
+/// The link phase of [`despawn_copies`]: per copy in notice order, its replicated children are
+/// detached, the references to it and from it are dropped, and an interpolated proxy is marked to
+/// wait for its despawn tick. No copy is despawned here; the ones the despawn phase removes count
+/// as gone for every later notice.
+fn despawn_links(
+    world: &mut World,
+    dead: &[(NetId, Entity)],
+    tick: NetTick,
+    travel: bool,
+    has_refs: bool,
+) -> DespawnLinks {
+    let _s = tracing::trace_span!("net_client_despawn_links").entered();
     let comp_count = world
         .get_resource::<ReplicationRegistry>()
         .map_or(0, |r| r.components().len() as u16);
-    for (id, scope) in gone {
-        // Over the state channel the notice can arrive after a newer spawn of the same id, and
-        // older state frames can arrive after it. On the reliable tick stream a travel overtakes
-        // the stream, and the notice clears the travel's tombstone for the id (ADR-7295).
-        let kept_bind = {
-            let mut client = world.resource_mut::<ClientReplication>();
-            if client.state.active() {
-                if !client.state.forget(*id, tick) {
-                    continue;
-                }
-            } else if !travel && !*scope {
-                client.state.clear_travel_tombstone(*id);
-            }
-            if !*scope {
-                client.streamed_copies.remove(id);
-            }
-            let kept = client.take_level_bind(*id);
-            if kept.is_some() {
-                client.counters.level_entity_buffer_cleared += 1;
-            }
-            kept
-        };
-        if let Some((level, guid)) = kept_bind {
-            if !*scope {
-                // Despawned on the server before its cell spawned here: it goes when it does.
-                remember_removed_streamed(world, level, guid);
-            }
+    let mut out = DespawnLinks {
+        handled: FastMap::default(),
+        despawn: Vec::with_capacity(dead.len()),
+        events: Vec::with_capacity(dead.len()),
+        detached: Vec::new(),
+        resync: Vec::new(),
+    };
+    out.handled.reserve(dead.len());
+    // Copies the despawn phase removes: already gone for a later notice.
+    let mut queued: FastMap<Entity, ()> = FastMap::default();
+    queued.reserve(dead.len());
+    let replicated = |world: &World, queued: &FastMap<Entity, ()>, x: Entity| {
+        !queued.contains_key(&x) && world.get::<NetId>(x).is_some()
+    };
+    for (at, &(id, e)) in dead.iter().enumerate() {
+        if queued.contains_key(&e) || world.get_entity(e).is_err() {
             continue;
         }
-        let Some(e) = world.resource::<NetEntities>().entity(*id) else {
-            continue;
-        };
-        if *scope {
-            // Level-bound copy left relevance: keep it with its last state.
-            if let Ok(mut ent) = world.get_entity_mut(e) {
-                ent.insert(NetOutOfScope);
-            }
-            continue;
-        }
-        if world.get_entity(e).is_err() {
-            world.resource_mut::<NetEntities>().remove(*id);
-            continue;
-        }
-        world
-            .resource_mut::<NetEvents>()
-            .despawning
-            .push(NetDespawning { entity: e });
-        world.resource_mut::<NetEntities>().remove(*id);
+        out.events.push(e);
+        // An interpolated proxy stays until its despawn tick is shown (spec 74 § 6).
+        let defer = !travel && crate::interp::would_defer_despawn(world, e, tick);
         // Replicated children are not despawned with their parent's copy (they have their own
         // records): detach them and let them wait for the parent to come back. A copy whose
         // despawn waits for the interpolation tick keeps them until then (`net_interpolate`).
-        let kids: Vec<Entity> = if !travel && crate::interp::would_defer_despawn(world, e, tick) {
-            Vec::new()
-        } else {
-            world
-                .get::<Children>(e)
-                .map(|c| c.iter().filter(|k| world.get::<NetId>(*k).is_some()).collect())
-                .unwrap_or_default()
-        };
-        for k in kids {
-            if let Ok(mut ent) = world.get_entity_mut(k) {
-                ent.remove::<ChildOf>();
+        if !defer && let Some(children) = world.get::<Children>(e) {
+            let kids: Vec<Entity> = children
+                .iter()
+                .filter(|k| replicated(world, &queued, *k))
+                .collect();
+            for k in kids {
+                if let Ok(mut ent) = world.get_entity_mut(k) {
+                    ent.remove::<ChildOf>();
+                }
+                out.detached.push((k, id, at));
             }
-            world
-                .resource_mut::<ClientReplication>()
-                .pending_parents
-                .push((k, *id));
         }
-        // References to it become pending again: the referrers' full state is asked for, and
-        // decodes with the target unknown (spec 71 § 5).
-        let referrers = world
-            .resource_mut::<ClientReplication>()
-            .referrers
-            .remove(id)
-            .unwrap_or_default();
-        let ids: Vec<NetId> = referrers
-            .iter()
-            .filter(|(r, _)| *r != e)
-            .filter_map(|(r, _)| world.get::<NetId>(*r).copied())
-            .collect();
-        {
+        if has_refs {
+            // References to it become pending again: the referrers' full state is asked for, and
+            // decodes with the target unknown (spec 71 § 5).
+            let referrers = world
+                .resource_mut::<ClientReplication>()
+                .referrers
+                .remove(&id)
+                .unwrap_or_default();
+            out.resync.extend(
+                referrers
+                    .iter()
+                    .filter(|(r, _)| *r != e && !queued.contains_key(r))
+                    .filter_map(|(r, _)| world.get::<NetId>(*r).copied()),
+            );
+            // The despawned copy's own references, through the reverse index. With no reference
+            // recorded anywhere the per-component probes are skipped: a mass removal of items
+            // without entity references would otherwise pay one map probe per component per id.
             let mut client = world.resource_mut::<ClientReplication>();
             let client = &mut *client;
-            client.resync.extend(ids);
-            if !client.pending_refs.is_empty() {
-                client.pending_refs.retain(|p| p.entity != e);
-                client.pending_keys.retain(|(k, _), _| *k != e);
-            }
-            client.pending_parents.retain(|(child, _)| *child != e);
-            // The despawned copy's own references, through the reverse index.
-            for ci in 0..comp_count {
+            let probes = if client.refs_of.is_empty() { 0 } else { comp_count };
+            for ci in 0..probes {
                 let key = (e, ci);
                 for target in client.refs_of.remove(&key).unwrap_or_default() {
                     if let Some(list) = client.referrers.get_mut(&target) {
@@ -6765,11 +8518,14 @@ fn despawn_copies(world: &mut World, gone: &[(NetId, bool)], tick: NetTick, trav
                 }
             }
         }
-        // An interpolated proxy stays until its despawn tick is shown (spec 74 § 6).
-        if world.get_entity(e).is_ok() && (travel || !crate::interp::defer_despawn(world, e, tick)) {
-            let _ = world.despawn(e);
+        out.handled.insert(e, at);
+        if defer && crate::interp::defer_despawn(world, e, tick) {
+            continue;
         }
+        queued.insert(e, ());
+        out.despawn.push(e);
     }
+    out
 }
 
 /// Applies a copy's component entries; for an interpolated proxy the values go through the
@@ -6831,15 +8587,9 @@ pub(super) fn set_steady(world: &mut World, e: Entity, tick: NetTick, t: &NetTra
     let Ok(mut ent) = world.get_entity_mut(e) else {
         return;
     };
-    let moving = t.velocity.filter(|v| v.is_finite() && v.length_squared() > 0.0);
-    match moving.filter(|_| steady) {
-        Some(velocity) => {
-            ent.insert(NetSteady {
-                tick: tick.0,
-                translation: t.translation,
-                velocity,
-                shown_tick: f64::from(tick.0),
-            });
+    match steady_of(tick, t, steady) {
+        Some(s) => {
+            ent.insert(s);
         }
         None => {
             if ent.contains::<NetSteady>() {
@@ -6847,6 +8597,18 @@ pub(super) fn set_steady(world: &mut World, e: Entity, tick: NetTick, t: &NetTra
             }
         }
     }
+}
+
+/// The [`NetSteady`] a record gives a copy shown without interpolation: the record carried the
+/// steady bit and a finite, nonzero velocity.
+fn steady_of(tick: NetTick, t: &NetTransform, steady: bool) -> Option<NetSteady> {
+    let moving = t.velocity.filter(|v| v.is_finite() && v.length_squared() > 0.0);
+    moving.filter(|_| steady).map(|velocity| NetSteady {
+        tick: tick.0,
+        translation: t.translation,
+        velocity,
+        shown_tick: f64::from(tick.0),
+    })
 }
 
 /// Client, every tick: moves each [`NetSteady`] copy along its record's velocity to the
@@ -6864,18 +8626,23 @@ pub(crate) fn advance_steady_copies(world: &mut World) {
     };
     let hz = crate::runtime::tick_hz(world).max(1e-6);
     // As `net_interpolate`: a copy out of scope or of an interrupted peer holds where it is.
-    let mut q = world.query_filtered::<(&mut NetSteady, &mut Transform), (
-        Without<NetOwnedLocally>,
-        Without<NetPredicted>,
-        Without<NetOutOfScope>,
-        Without<crate::model::NetInterrupted>,
-    )>();
-    for (mut s, mut t) in q.iter_mut(world) {
-        let shown = shown.max(f64::from(s.tick));
-        let dt = ((shown - f64::from(s.tick)) / hz) as f32;
-        t.translation = s.translation + s.velocity * dt;
-        s.shown_tick = shown;
-    }
+    regia_ecs::query_cache::with_query::<
+        (&mut NetSteady, &mut Transform),
+        (
+            Without<NetOwnedLocally>,
+            Without<NetPredicted>,
+            Without<NetOutOfScope>,
+            Without<crate::model::NetInterrupted>,
+        ),
+        _,
+    >(world, |world, q| {
+        for (mut s, mut t) in q.iter_mut(world) {
+            let shown = shown.max(f64::from(s.tick));
+            let dt = ((shown - f64::from(s.tick)) / hz) as f32;
+            t.translation = s.translation + s.velocity * dt;
+            s.shown_tick = shown;
+        }
+    });
 }
 
 /// Whether the extrapolation gate holds back this tick's update of a copy (spec 120 § 8.2,
@@ -6981,21 +8748,22 @@ fn write_transform(
     let Ok(mut ent) = world.get_entity_mut(e) else {
         return;
     };
-    let mut tr = ent.get::<Transform>().copied().unwrap_or_default();
-    tr.translation = t.translation;
-    if matches!(mode, TransformReplication::Movement | TransformReplication::Full) {
-        tr.rotation = t.rotation;
-    }
-    if mode == TransformReplication::Full {
-        tr.scale = t.scale;
-    }
-    ent.insert((tr, NetTransformMode(mode)));
-    if let Some(v) = t.velocity {
-        ent.insert(NetVelocity(v));
-    } else if is_replication_owned_velocity(&ent) {
-        // A record without a velocity (a far record, a `PositionOnly` record, a server entity that
-        // dropped its `NetVelocity`): the old replicated velocity no longer holds (ADR-10215).
-        ent.remove::<NetVelocity>();
+    let tr = pose_of(mode, t, ent.get::<Transform>().copied().unwrap_or_default());
+    // One insert with the velocity: each separate insert of a component the copy lacks moves it
+    // to another archetype.
+    match t.velocity {
+        Some(v) => {
+            ent.insert((tr, NetTransformMode(mode), NetVelocity(v)));
+        }
+        None => {
+            ent.insert((tr, NetTransformMode(mode)));
+            if is_replication_owned_velocity(&ent) {
+                // A record without a velocity (a far record, a `PositionOnly` record, a server
+                // entity that dropped its `NetVelocity`): the old replicated velocity no longer
+                // holds (ADR-10215).
+                ent.remove::<NetVelocity>();
+            }
+        }
     }
     if teleport {
         ent.insert(NetTeleported);
@@ -7003,11 +8771,132 @@ fn write_transform(
     }
 }
 
+/// `base` with the fields a record of transform mode `mode` carries set from `t`.
+fn pose_of(mode: TransformReplication, t: &NetTransform, mut base: Transform) -> Transform {
+    base.translation = t.translation;
+    if matches!(mode, TransformReplication::Movement | TransformReplication::Full) {
+        base.rotation = t.rotation;
+    }
+    if mode == TransformReplication::Full {
+        base.scale = t.scale;
+    }
+    base
+}
+
+/// The core components of a new bare proxy copy that is no one's child and not interpolated:
+/// what `spawn_bare_copy`, `write_transform` and `set_steady` would give it one by one
+/// (ADR-16247).
+pub(crate) struct CopyCore {
+    id: NetId,
+    mode: TransformReplication,
+    pose: Option<CopyPose>,
+}
+
+/// A [`CopyCore`]'s transform: the record's transform in this client's local frame, with the
+/// velocity and steady state it brings.
+struct CopyPose {
+    transform: Transform,
+    velocity: Option<NetVelocity>,
+    steady: Option<NetSteady>,
+    teleport: bool,
+}
+
+impl CopyCore {
+    /// The core of a copy of `id` from a record of transform mode `mode` with transform `t`
+    /// (already in the local frame) at version tick `tick`.
+    fn new(
+        id: NetId,
+        mode: TransformReplication,
+        tick: NetTick,
+        t: Option<(NetTransform, bool)>,
+        steady: bool,
+    ) -> Self {
+        let pose = t.map(|(t, teleport)| CopyPose {
+            transform: pose_of(mode, &t, Transform::default()),
+            velocity: t.velocity.map(NetVelocity),
+            steady: steady_of(tick, &t, steady),
+            teleport,
+        });
+        Self { id, mode, pose }
+    }
+}
+
+/// Spawns `core` and `extra` on the allocated entity `e` in one placement; a teleport is noted as
+/// `write_transform` notes it.
+fn spawn_core<B: Bundle>(world: &mut World, e: Entity, core: CopyCore, extra: B) -> bool {
+    let teleport = core.pose.as_ref().is_some_and(|p| p.teleport);
+    let spawned = if teleport {
+        spawn_posed(world, e, core, (NetTeleported, extra))
+    } else {
+        spawn_posed(world, e, core, extra)
+    };
+    if spawned && teleport {
+        world.resource_mut::<NetEvents>().teleported.push(e);
+    }
+    spawned
+}
+
+fn spawn_posed<B: Bundle>(world: &mut World, e: Entity, core: CopyCore, extra: B) -> bool {
+    let head = (core.id, NetRole::Proxy, NetTransformMode(core.mode));
+    let spawned = match core.pose {
+        None => world.spawn_at(e, (head, extra)),
+        Some(CopyPose {
+            transform,
+            velocity: None,
+            steady: None,
+            ..
+        }) => world.spawn_at(e, (head, transform, extra)),
+        Some(CopyPose {
+            transform,
+            velocity: Some(v),
+            steady: None,
+            ..
+        }) => world.spawn_at(e, (head, transform, v, extra)),
+        Some(CopyPose {
+            transform,
+            velocity: Some(v),
+            steady: Some(s),
+            ..
+        }) => world.spawn_at(e, (head, transform, v, s, extra)),
+        Some(CopyPose {
+            transform,
+            velocity: None,
+            steady: Some(s),
+            ..
+        }) => world.spawn_at(e, (head, transform, s, extra)),
+    };
+    spawned.is_ok()
+}
+
 /// Whether a copy's `NetVelocity` is replication's to clear: a proxy's is (only received records
 /// write it); a copy this client owns or predicts keeps whatever the local game or prediction
 /// wrote when a record arrives without a velocity (ADR-10215).
 pub(crate) fn is_replication_owned_velocity(ent: &EntityWorldMut<'_>) -> bool {
     ent.contains::<NetVelocity>() && !ent.contains::<NetOwnedLocally>() && !ent.contains::<NetPredicted>()
+}
+
+/// A new bare copy with the components `create_copy`, `set_owned` and the transform mode would give
+/// it one by one, placed in one spawn: a burst of item spawns pays one archetype placement for
+/// them instead of one move per component (ADR-16196).
+fn spawn_bare_copy(
+    world: &mut World,
+    id: NetId,
+    owned: bool,
+    predicted: bool,
+    mode: TransformReplication,
+) -> Entity {
+    let role = if owned && predicted {
+        NetRole::Predicted
+    } else {
+        NetRole::Proxy
+    };
+    if owned {
+        world
+            .spawn((id, role, NetTransformMode(mode), NetOwnedLocally))
+            .id()
+    } else {
+        world.spawn((id, role, NetTransformMode(mode))).id()
+    }
 }
 
 fn set_owned(world: &mut World, e: Entity, owned: bool, predicted: bool) {
@@ -7257,85 +9146,98 @@ fn apply_entries(
 }
 
 /// Client: handle fields that decoded unset are listed in `NetAssets` and logged once per key
-/// (`net.asset_missing`, spec 71 § 3).
-fn record_asset_misses(world: &mut World, cx: &CodecContext, component: &str, tick: NetTick) {
+/// (`net.asset_missing`, spec 71 § 3). Returns whether any were.
+fn record_asset_misses(world: &mut World, cx: &CodecContext, component: &str, tick: NetTick) -> bool {
     let misses = cx.take_asset_misses();
     if misses.is_empty() {
-        return;
+        return false;
     }
     world
         .get_resource_or_insert_with(crate::assets::NetAssets::default)
         .record(misses, component, tick);
+    true
 }
 
 fn record_refs(world: &mut World, e: Entity, ci: u16, outcome: ApplyOutcome, tick: NetTick, max_refs: usize) {
-    let mut client = world.resource_mut::<ClientReplication>();
-    let client = &mut *client;
-    if let Some(old) = client.refs_of.remove(&(e, ci)) {
-        for id in old {
-            if let Some(list) = client.referrers.get_mut(&id) {
-                list.retain(|r| *r != (e, ci));
-            }
-        }
-    }
-    if outcome.unresolved.is_empty() && outcome.referenced.is_empty() && client.pending_refs.is_empty() {
-        return;
-    }
-    for id in &outcome.referenced {
-        let list = client.referrers.entry(*id).or_default();
-        if !list.contains(&(e, ci)) {
-            list.push((e, ci));
-        }
-    }
-    if !outcome.referenced.is_empty() {
-        client.refs_of.insert((e, ci), outcome.referenced.clone());
-    }
-    // The field changed again: its old pending references end. A field that was waiting and now
-    // decodes with every target known was patched.
-    let had_pending = client.pending_keys.remove(&(e, ci)).is_some();
-    if had_pending {
-        client
-            .pending_refs
-            .retain(|p| !(p.entity == e && p.component == ci));
-    }
-    if had_pending && outcome.unresolved.is_empty() {
-        client.resolved_now.push((e, ci));
-    }
-    for id in outcome.unresolved {
-        *client.pending_keys.entry((e, ci)).or_insert(0) += 1;
-        client.pending_refs.push_back(PendingRef {
-            entity: e,
-            component: ci,
-            waiting_for: id,
-            since: tick,
-        });
-    }
-    while client.pending_refs.len() > max_refs {
-        if let Some(old) = client.pending_refs.pop_front() {
-            let key = (old.entity, old.component);
-            if let Some(n) = client.pending_keys.get_mut(&key) {
-                *n -= 1;
-                if *n == 0 {
-                    client.pending_keys.remove(&key);
+    world
+        .resource_mut::<ClientReplication>()
+        .note_refs(e, ci, &outcome, tick, max_refs);
+}
+
+impl ClientReplication {
+    /// What one decoded value of component `ci` on copy `e` referenced: its referrer lists and
+    /// pending references (`record_refs` without the world).
+    fn note_refs(&mut self, e: Entity, ci: u16, outcome: &ApplyOutcome, tick: NetTick, max_refs: usize) {
+        let client = self;
+        if let Some(old) = client.refs_of.remove(&(e, ci)) {
+            for id in old {
+                if let Some(list) = client.referrers.get_mut(&id) {
+                    list.retain(|r| *r != (e, ci));
                 }
             }
         }
-        client.counters.pending_refs_dropped += 1;
+        if outcome.unresolved.is_empty() && outcome.referenced.is_empty() && client.pending_refs.is_empty() {
+            return;
+        }
+        for id in &outcome.referenced {
+            let list = client.referrers.entry(*id).or_default();
+            if !list.contains(&(e, ci)) {
+                list.push((e, ci));
+            }
+        }
+        if !outcome.referenced.is_empty() {
+            client.refs_of.insert((e, ci), outcome.referenced.clone());
+        }
+        // The field changed again: its old pending references end. A field that was waiting and now
+        // decodes with every target known was patched.
+        let had_pending = client.pending_keys.remove(&(e, ci)).is_some();
+        if had_pending {
+            client
+                .pending_refs
+                .retain(|p| !(p.entity == e && p.component == ci));
+        }
+        if had_pending && outcome.unresolved.is_empty() {
+            client.resolved_now.push((e, ci));
+        }
+        for &id in &outcome.unresolved {
+            *client.pending_keys.entry((e, ci)).or_insert(0) += 1;
+            client.pending_refs.push_back(PendingRef {
+                entity: e,
+                component: ci,
+                waiting_for: id,
+                since: tick,
+            });
+        }
+        while client.pending_refs.len() > max_refs {
+            if let Some(old) = client.pending_refs.pop_front() {
+                let key = (old.entity, old.component);
+                if let Some(n) = client.pending_keys.get_mut(&key) {
+                    *n -= 1;
+                    if *n == 0 {
+                        client.pending_keys.remove(&key);
+                    }
+                }
+            }
+            client.counters.pending_refs_dropped += 1;
+        }
     }
 }
 
 /// The client-side detection of copies its own gameplay despawned (spec 71 § 4.2): warns once per
 /// copy and asks the server for full state.
 pub(crate) fn client_check_lost_copies(world: &mut World) {
-    let lost: Vec<NetId> = world
+    // Runs every tick and almost never finds one: an empty collect does not allocate.
+    let mut lost: Vec<NetId> = world
         .resource::<NetEntities>()
-        .iter()
+        .iter_unordered()
         .filter(|(_, e)| world.get_entity(*e).is_err())
         .map(|(id, _)| id)
         .collect();
     if lost.is_empty() {
         return;
     }
+    // Id order, so the resync request and the warnings do not depend on the map.
+    lost.sort_unstable();
     let mut despawned = Vec::with_capacity(lost.len());
     for id in lost {
         world.resource_mut::<NetEntities>().remove(id);
@@ -7400,13 +9302,17 @@ fn prune_level_binds(world: &mut World) {
 /// Client: inserts `NetUnbound` and `NetRole::Proxy` on level-placed replicated entities that are
 /// not bound yet.
 pub(crate) fn client_mark_unbound(world: &mut World) {
-    let mut q = world.query_filtered::<Entity, (
-        With<Replicated>,
-        With<LevelMember>,
-        Without<NetId>,
-        Without<NetUnbound>,
-    )>();
-    let es: Vec<Entity> = q.iter(world).collect();
+    // An empty collect does not allocate.
+    let es: Vec<Entity> = regia_ecs::query_cache::with_query::<
+        Entity,
+        (
+            With<Replicated>,
+            With<LevelMember>,
+            Without<NetId>,
+            Without<NetUnbound>,
+        ),
+        _,
+    >(world, |world, q| q.iter(world).collect());
     prune_level_binds(world);
     let waiting = {
         let client = world.resource::<ClientReplication>();
@@ -7530,6 +9436,13 @@ mod tests {
     use crate::codec::{CodecContext, ReplicateCodec};
 
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static TRACK_CLONES: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -7558,6 +9471,47 @@ mod tests {
         world.init_resource::<ClientReplication>();
         client_session_started(&mut world);
         assert_eq!(world.resource::<ClientReplication>().state.entity_cap, None);
+    }
+
+    /// A client on the state channel with an entity cap of 4 and copies with ids `1..=copies`.
+    fn capped_client(copies: u32) -> World {
+        let mut world = World::new();
+        world.init_resource::<NetEntities>();
+        world.init_resource::<ClientReplication>();
+        for id in 1..=copies {
+            let e = world.spawn(NetId(id)).id();
+            world.resource_mut::<NetEntities>().insert(NetId(id), e);
+        }
+        let mut client = world.resource_mut::<ClientReplication>();
+        client.state.entity_cap = Some(4);
+        client.state.newest_tick = Some(NetTick(9));
+        world
+    }
+
+    /// The tick stream can create copies past the cap while the state channel is active. They hold
+    /// no stored state, and the cap counts them all the same.
+    #[test]
+    fn copies_from_the_tick_stream_count_against_the_cap_on_the_state_channel() {
+        let mut world = capped_client(7);
+        for id in 5..=7 {
+            world
+                .resource_mut::<ClientReplication>()
+                .state
+                .note_fresh_over_cap(NetId(id));
+        }
+        assert!(!client_settle_entity_cap(&mut world), "the session is refused");
+        let map = world.resource::<NetEntities>();
+        assert_eq!(map.len(), 4);
+        assert!((1..=4).all(|id| map.entity(NetId(id)).is_some()));
+    }
+
+    /// Copies the client keeps without stored state (a level's own entities outside the client's
+    /// scope) are not a server going over the cap.
+    #[test]
+    fn kept_copies_without_state_do_not_trip_the_cap() {
+        let mut world = capped_client(7);
+        assert!(client_settle_entity_cap(&mut world));
+        assert_eq!(world.resource::<NetEntities>().len(), 7);
     }
 
     #[derive(Debug, PartialEq)]
@@ -7773,8 +9727,49 @@ mod tests {
                 priority_scale: 1.0,
                 heat: (0.0, 0.0),
             };
-            visit_acked(hot, &mut ce, peer, &link, NetTick(11), &mut lists);
+            visit_acked(hot, &mut ce, peer, &link, NetTick(11), false, &mut lists);
             assert_eq!(updates.len(), offered, "predicted {predicted}");
+        }
+    }
+
+    /// ADR-17195: once join spawns are caught up (`stream_unacked_spawns = true`), a newly
+    /// spawned moving entity (`hot.number != ce.sent_version`) keeps sending `KIND_REPEAT` state
+    /// while waiting for its first spawn ACK, whereas a static entity (`hot.number == sent_version`)
+    /// does not repeat until loss or timeout.
+    #[test]
+    fn moving_unacked_spawn_streams_updates_while_static_waits() {
+        let peer = PeerId(7);
+        let mut link = StateLink::default();
+        for (hot_version, stream, expected) in [(4, true, 0), (5, true, 1), (5, false, 0)] {
+            let mut ce = copy_in_flight(false, &mut link);
+            ce.base = None;
+            ce.spawn_acked = false;
+            ce.sent_version = 4;
+            let mut spawns = Vec::new();
+            let mut scope_out = Vec::new();
+            let mut updates = Vec::new();
+            let mut own_changes = Vec::new();
+            let mut lists = WalkLists {
+                spawns: &mut spawns,
+                scope_out: &mut scope_out,
+                updates: &mut updates,
+                own_changes: &mut own_changes,
+            };
+            let hot = TickHot {
+                id: NetId(1),
+                owner: PeerId::SERVER,
+                number: hot_version,
+                profile: 0,
+                flags: HOT_LIVE,
+                priority_scale: 1.0,
+                heat: (0.0, 0.0),
+            };
+            visit_acked(hot, &mut ce, peer, &link, NetTick(11), stream, &mut lists);
+            assert_eq!(
+                spawns.len(),
+                expected,
+                "hot_version={hot_version} stream={stream}"
+            );
         }
     }
 
@@ -8191,6 +10186,89 @@ mod tests {
             false,
         );
         assert_eq!(world.get::<NetVelocity>(proxy), None);
+    }
+
+    /// ADR-16441: the host encode's bytes do not depend on the worker count. Each count is a
+    /// fresh world, so baselines do not leak from one run into the next.
+    #[test]
+    fn host_encode_bytes_match_across_worker_counts() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct HostWire {
+            peer: u32,
+            section: Vec<u8>,
+            packets: Vec<Vec<u8>>,
+        }
+
+        fn keep_all(_world: &World, _entity: Entity, _peer: PeerId) -> bool {
+            true
+        }
+
+        fn wire(workers: usize, interest: bool) -> (Vec<HostWire>, u32) {
+            let mut world = World::new();
+            if interest {
+                crate::relevance::install_net_interest(&mut world);
+                world.insert_resource(NetRelevance {
+                    filter: Some(keep_all),
+                });
+            }
+            for i in 0..12u32 {
+                world.spawn((
+                    Replicated {
+                        transform: TransformReplication::PositionOnly,
+                        // World relevance, so the interest pipeline still encodes every entity.
+                        profile: interest.then(|| "game_state".to_owned()),
+                        ..Replicated::default()
+                    },
+                    Transform::from_translation(Vec3::new(i as f32 * 3.25, 1.5, (i % 5) as f32)),
+                ));
+            }
+            world.init_resource::<ServerReplication>();
+            {
+                let mut rep = world.resource_mut::<ServerReplication>();
+                for peer in 1..=8u32 {
+                    rep.add_conn(PeerId(peer));
+                }
+                rep.set_encode_workers(workers);
+                rep.set_encode_budget_ns(0);
+            }
+            let gathered = server_gather(&mut world, NetTick(1));
+            let report = world.resource::<ServerReplication>().encode_jobs().clone();
+            assert_eq!(report.jobs, 8, "workers {workers}");
+            assert_eq!(report.over_budget, 0);
+            assert!(
+                report
+                    .samples
+                    .iter()
+                    .enumerate()
+                    .all(|(i, s)| s.index == i as u32)
+            );
+            let bytes = gathered
+                .into_iter()
+                .map(|(peer, conn)| HostWire {
+                    peer: peer.0,
+                    section: conn.section.as_bytes().to_vec(),
+                    packets: conn.packets.into_iter().map(|packet| packet.bytes).collect(),
+                })
+                .collect();
+            (bytes, report.jobs)
+        }
+
+        for interest in [false, true] {
+            let (serial, jobs) = wire(1, interest);
+            assert_eq!(jobs, 8);
+            let serial_bytes: usize = serial
+                .iter()
+                .map(|row| row.section.len() + row.packets.iter().map(Vec::len).sum::<usize>())
+                .sum();
+            assert!(
+                serial_bytes > 0,
+                "interest {interest}: the serial gather wrote no bytes"
+            );
+            for workers in [0usize, 2, 4, 8] {
+                let (parallel, _) = wire(workers, interest);
+                assert_eq!(parallel, serial, "interest {interest}, {workers} workers");
+            }
+        }
     }
 }
 

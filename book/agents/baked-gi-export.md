@@ -182,7 +182,8 @@ regia bake-gi --from-scene maps/bore_twelve.level.ron \
 - `level.export_bake` exports the running game's open level (its live entities) to `path`, default
   `bake/<volume stem>.bake.ron` under the project root. It needs the `assets` permission. The options of an
   existing stamp at that path (terrain spacing, bounds, a bundle the CLI named) are kept, so the agent and the
-  CLI agree on the hash. The agent does not load regular static mesh geometry, so its triangle total is
+  CLI agree on the hash. A stamp over 1 MiB is ignored, and one that leads out of the project or names its
+  bundle by a network path (`\\server\share`) is refused; export such a bundle with the CLI. The agent does not load regular static mesh geometry, so its triangle total is
   `null` when those meshes have no metadata, and they contribute no bounds. Mesh layers carry cooked
   chunk bounds/counts and live mouth triangles: a layers-only level has known bounds and a volume
   brick. Use the CLI to derive bounds for regular static meshes.
@@ -196,11 +197,11 @@ Errors carry `data.reason`:
 | `data.reason` | When |
 |---|---|
 | `export_no_level` | No level is open (no `LevelSettings`). |
-| `export_path_invalid` | `path` is absolute, has `..` or `:`, names a Windows reserved device (`NUL`, `CON`, …), does not end in `.bake.ron` or leads out of the project (including a generated piece destination), or the level names no volume and no `path` was given. Also a mesh, material, holes or glTF buffer path the level names outside the project, or a bundle file name that leaves the bundle (`data.entity` names it). |
+| `export_path_invalid` | `path` is absolute, has `..` or `:`, names a Windows reserved device (`NUL`, `CON`, …), does not end in `.bake.ron` or leads out of the project (including a generated piece destination), or the level names no volume and no `path` was given. Also a mesh, material, holes or glTF buffer path the level names outside the project, or a bundle file name that leaves the bundle (`data.entity` names it). For the agent methods also a stamp that leads out of the project or whose bundle is on a network path. |
 | `export_mesh_missing` | A static entity's mesh file cannot be read. `data.entity` is `name (guid)`. |
 | `export_terrain_ambiguous` | Two static meshes are tagged `terrain`, two `Terrain` components exist, the level has both a terrain heightfield and a `terrain`-tagged static mesh, or the level has a terrain and the bundle names a terrain. |
 | `export_no_input` | No static mesh, no mesh layers, no terrain and no bundle. |
-| `export_read_failed` | A bundle file or the level file cannot be read. |
+| `export_read_failed` | A bundle file or the level file cannot be read, or an input is a pipe or a device. |
 | `export_write_failed` | The description, the stamp or the level cannot be written. |
 | `export_mesh_layer_missing` | A mesh-layer chunk's cooked LOD 0 file cannot be read, or the CLI finds authored layers without a decodable cooked `<map>.meshlayers` (cook the level again). `data.entity` names the cooked file for a CLI preload failure, otherwise `<terrain> meshlayers/<layer>/<x>_<z>/lod0`. |
 | `export_mesh_layer_unresolved` | A terrain has layer chunks but no cooked directory is known (no asset server, and the layers name none). |

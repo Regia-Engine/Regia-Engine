@@ -4,11 +4,18 @@
 <script type="module">
 // Test fixture (spec 141 § 4 acceptance). Fixture-only injections: block_sab, fail_worker. Review regression
 // modes: early_shutdown=1 (shut down while workers still bootstrap), fault=N (a job that traps on its worker,
-// then N plain jobs, instead of the game).
+// then N plain jobs, instead of the game), respawn=N (terminate the pool with every job cell full, then run N
+// plain jobs on a second pool), worker_error=N (N plain jobs after a ready worker got two `error` events; with running=1
+// it gets them after the jobs were posted).
 const q = new URLSearchParams(location.search);
 if (q.has("block_sab")) {
   const M = WebAssembly.Memory;
   WebAssembly.Memory = function (d) { if (d && d.shared) throw new TypeError("shared memory blocked by fixture"); return new M(d); };
+}
+const spawned = [];
+if (q.has("worker_error")) {
+  const N = self.Worker;
+  self.Worker = function (...a) { const w = new N(...a); spawned.push(w); return w; };
 }
 let mainWaits = 0;
 const W = Atomics.wait;
@@ -37,6 +44,20 @@ async function run(dir, reason) {
     out.fault_started = m.fixture_fault_start(Number(q.get("fault")));
     for (let i = 0; !m.fixture_fault_frame() && i < 3000; i++) await frame();
     for (let i = 0; !m.fixture_shutdown() && i < 5000; i++) await frame();
+    return m.fixture_report();
+  }
+  if (q.has("respawn") || q.has("worker_error")) {
+    const fail = () => { for (let i = 0; i < 2 && spawned.length > 0; i++) spawned[0].dispatchEvent(new ErrorEvent("error")); };
+    if (q.has("respawn")) {
+      for (let i = 0; !(out.cells_full = m.fixture_fill_cells()) && i < 2000; i++) await frame();
+      out.respawned = m.fixture_respawn(worker, 2);
+    }
+    if (!q.has("running")) fail();
+    out.echo_started = m.fixture_echo_start(Number(q.get("respawn") || q.get("worker_error")));
+    if (q.has("running")) fail();
+    const end = performance.now() + 10000;
+    while (!m.fixture_fault_frame() && performance.now() < end) await frame();
+    while (!m.fixture_shutdown() && performance.now() < end + 5000) await frame();
     return m.fixture_report();
   }
   out.first_init = m.fixture_init_game(Number(q.get("seed") || "7"));

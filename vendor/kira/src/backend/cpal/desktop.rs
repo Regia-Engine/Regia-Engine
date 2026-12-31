@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use renderer_with_cpu_usage::RendererWithCpuUsage;
 use rtrb::Consumer;
 use stream_manager::{StreamManager, StreamManagerController};
+pub use stream_manager::live_stream_threads;
 
 use crate::backend::{Backend, Renderer};
 use cpal::{

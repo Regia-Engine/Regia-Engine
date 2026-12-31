@@ -12,14 +12,16 @@
 //! read or parse is logged and the current level stays.
 //!
 //! Without the variable the project's `Regia.toml` `[project] startup_level` is the start level
-//! (ADR-7203), opened the same way unless the game's own `Startup` already opened a level.
-//! Without either the plugin adds nothing. The world needs `regia_scene`'s
-//! `ScenePlugin` (games add it, usually through their gameplay plugins).
+//! (ADR-7203), opened the same way unless the game's own `Startup` already opened a level. A
+//! packaged game has no `Regia.toml`: `regia package` writes the key into `build_info.json`, and
+//! the level is read from the package's `assets/`, or from the `assets://` mount where it is no
+//! host file (the APK, a mounted pak). Without any of them the plugin adds nothing. A game that
+//! adds no `regia_scene` `ScenePlugin` of its own gets it with its start level.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use regia_app::prelude::*;
-use regia_scene::level::{LevelId, LoadMode, open_level};
+use regia_scene::level::{LevelId, LevelManager, LoadMode, open_level};
 use regia_scene::level_dir::containing_level_dir;
 use regia_scene::streaming::{StreamedLevelOpener, StreamedOpen};
 
@@ -65,6 +67,14 @@ impl Plugin for StartLevelPlugin {
         let dev = crate::dev_launch::from_launch_intent();
         install_dev_launch(app, dev, flag, &root);
     }
+
+    fn finish(&self, app: &mut App) {
+        // Every plugin of the game is built: a game that added no scene plugin has nothing to open
+        // its start level with.
+        if app.world().contains_resource::<StartLevel>() && !app.world().contains_resource::<LevelManager>() {
+            app.add_plugins(regia_scene::ScenePlugin);
+        }
+    }
 }
 
 /// [`StartLevelPlugin`] with the dev launch options read: inserts `dev` as a resource (its
@@ -91,18 +101,24 @@ pub fn install_dev_launch(
 ///
 /// A non-empty `flag` (`regia run --level`) wins. Otherwise the project's `Regia.toml`
 /// `[project] startup_level` (a path under `assets/`) is the start level, opened only when the
-/// game's own `Startup` opened no level ([`StartLevel::if_no_level`], ADR-7203). Without either,
-/// nothing is installed.
+/// game's own `Startup` opened no level ([`StartLevel::if_no_level`], ADR-7203). Without a manifest
+/// at `project_root` the same key of the package's `build_info.json` is used, under the same rules.
+/// Without any of them, nothing is installed.
 pub fn install_start_level(app: &mut App, flag: Option<std::ffi::OsString>, project_root: &Path) {
     if let Some(path) = flag.filter(|p| !p.is_empty()) {
         tracing::info!(target: "regia_framework", path = %Path::new(&path).display(), "start level requested");
         add_start_level(app, StartLevel::new(PathBuf::from(path)));
         return;
     }
-    let Some(path) = manifest_startup_level(project_root) else {
+    let (path, source) = if regia_core::brand::project_manifest(project_root).is_some() {
+        (manifest_startup_level(project_root), "Regia.toml")
+    } else {
+        (packaged_startup_level(app), "build_info.json")
+    };
+    let Some(path) = path else {
         return;
     };
-    tracing::info!(target: "regia_framework", path = %path.display(), "start level from Regia.toml");
+    tracing::info!(target: "regia_framework", path = %path.display(), "start level from {source}");
     let mut start = StartLevel::new(path);
     start.if_no_level = true;
     add_start_level(app, start);
@@ -122,21 +138,68 @@ pub fn manifest_startup_level(project_root: &Path) -> Option<PathBuf> {
         }
     };
     let rel = value.get("project")?.get("startup_level")?.as_str()?;
-    if rel.is_empty() {
+    Some(
+        project_root
+            .join("assets")
+            .join(path_under_assets("startup_level", rel)?),
+    )
+}
+
+/// The start level of the package's `build_info.json`.
+#[cfg(any(feature = "client", feature = "media"))]
+fn packaged_startup_level(app: &mut App) -> Option<PathBuf> {
+    crate::packaged_config::ensure_loaded(app.world_mut());
+    let package = app.world().resource::<crate::packaged_config::PackagedConfig>();
+    // An unreadable report was logged when it was loaded.
+    let rel = path_under_assets("startup_level", package.startup_level().ok()??)?;
+    Some(package.asset_path(&rel))
+}
+
+/// A build without the packaged configuration (a dedicated server) has no start level of its own.
+#[cfg(not(any(feature = "client", feature = "media")))]
+fn packaged_startup_level(_app: &mut App) -> Option<PathBuf> {
+    None
+}
+
+/// The value of the project key `key` as a path under `assets/`: `None` for an empty value, and
+/// (with a warning) for one that leaves `assets/` (an absolute path or a `..`).
+pub(crate) fn path_under_assets(key: &str, value: &str) -> Option<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() {
         return None;
     }
-    let rel_path = Path::new(rel);
-    let escapes = rel_path.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)
-        )
-    });
-    if escapes {
-        tracing::warn!(target: "regia_framework", "ignoring startup_level `{rel}`: it leaves assets/");
-        return None;
+    let mut rel = PathBuf::new();
+    for component in Path::new(value).components() {
+        match component {
+            Component::Normal(part) => rel.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                tracing::warn!(target: "regia_framework", "ignoring {key} `{value}`: it leaves assets/");
+                return None;
+            }
+        }
     }
-    Some(project_root.join("assets").join(rel_path))
+    Some(rel)
+}
+
+/// The name of `path` in the `assets://` mount. The package root is stripped once, because both
+/// the installation path and the key can contain `assets`; a path outside the package counts from
+/// its last `assets` folder. `None` when nothing follows the folder.
+pub(crate) fn below_assets<'a>(_world: &World, path: &'a Path) -> Option<&'a Path> {
+    #[cfg(any(feature = "client", feature = "media"))]
+    if let Some(package) = _world.get_resource::<crate::packaged_config::PackagedConfig>()
+        && let Ok(rel) = path.strip_prefix(package.asset_path(Path::new("")))
+    {
+        return (!rel.as_os_str().is_empty()).then_some(rel);
+    }
+    let mut parts = path.components();
+    let mut below = None;
+    while let Some(part) = parts.next() {
+        if part.as_os_str() == "assets" {
+            below = Some(parts.as_path());
+        }
+    }
+    below.filter(|rel| !rel.as_os_str().is_empty())
 }
 
 /// Installs `start` and the systems that open and live-reload it (what [`StartLevelPlugin`]
@@ -186,10 +249,23 @@ pub fn open_start_level(world: &mut World) {
     if let Some(mut res) = world.get_resource_mut::<StartLevel>() {
         res.dirty = false;
     }
+    // The manifest's level yields to a level the game opened itself; once it is open, its own
+    // live reloads go through.
+    if start.if_no_level
+        && start.opened.is_none()
+        && world
+            .get_resource::<LevelManager>()
+            .is_some_and(|manager| manager.levels().next().is_some())
+    {
+        tracing::info!(target: "regia_framework", path = %start.path.display(), "the game opened its own level; startup_level not opened");
+        return;
+    }
     // A dev launch's level is named under `assets/` (ADR-8472): on a device it is in the APK, so
-    // it is copied out of the VFS once and opened (and watched) from there.
+    // it is copied out of the VFS once and opened (and watched) from there. A mounted
+    // package instead reads the start level and its dependencies from the same mount.
     let mut start = start;
-    if start.path.is_relative()
+    if !start.if_no_level
+        && start.path.is_relative()
         && !start.path.exists()
         && let Some(host) = crate::dev_launch::materialize_level(world, &start.path)
     {
@@ -198,22 +274,34 @@ pub fn open_start_level(world: &mut World) {
             res.path = host;
         }
     }
-    // The manifest's level yields to a level the game opened itself; once it is open, its own
-    // live reloads go through.
-    if start.if_no_level
-        && start.opened.is_none()
-        && world
-            .get_resource::<regia_scene::level::LevelManager>()
-            .is_some_and(|manager| manager.levels().next().is_some())
+    let mounted = if start.if_no_level
+        && !start.path.exists()
+        && let Some(vfs) = world.get_resource::<regia_platform::Vfs>()
+        && vfs.is_mounted(regia_platform::MountPoint::Assets)
+        && let Some(rel) = below_assets(world, &start.path)
     {
-        tracing::info!(target: "regia_framework", path = %start.path.display(), "the game opened its own level; startup_level not opened");
-        return;
-    }
+        let (file, dir) = regia_scene::level_dir::level_paths(&start.path);
+        if file.exists() || dir.exists() {
+            None
+        } else {
+            match crate::level_assets::MountedLevel::new(vfs, rel) {
+                Ok(level) => Some(level),
+                Err(err) => {
+                    tracing::error!(target: "regia_framework", path = %start.path.display(), "start level not opened: {err}");
+                    return;
+                }
+            }
+        }
+    } else {
+        None
+    };
     let _span = tracing::info_span!("start_level_open").entered();
     let started = std::time::Instant::now();
     // A level cooked for streaming opens through the runtime, never as one whole file (spec 78 § 6.5).
     if let Some(opener) = world.get_resource::<StreamedLevelOpener>().copied() {
-        let id = crate::level_assets::level_id_of(&start.path);
+        let id = mounted
+            .as_ref()
+            .map_or_else(|| crate::level_assets::level_id_of(&start.path), |mount| mount.id);
         match (opener.0)(world, id, LoadMode::Replace) {
             StreamedOpen::NotCooked => {}
             opened @ (StreamedOpen::Opened | StreamedOpen::AlwaysLoaded) => {
@@ -236,7 +324,8 @@ pub fn open_start_level(world: &mut World) {
             }
         }
     }
-    let id: LevelId = match crate::level_assets::load_level_source(world, &start.path) {
+    let loaded = crate::level_assets::load_start_source(world, &start.path, mounted.as_ref());
+    let id: LevelId = match loaded {
         Ok(report) => report
             .level
             .unwrap_or_else(|| crate::level_assets::level_id_of(&start.path)),
@@ -265,7 +354,6 @@ mod tests {
     use super::*;
     use regia_scene::ScenePlugin;
     use regia_scene::components::Name;
-    use regia_scene::level::LevelManager;
 
     const LEVEL_A: &str = r#"(
     format_version: 1,
@@ -504,6 +592,315 @@ mod tests {
             crate::dev_launch::launch_arguments(app.world()),
             vec!["--seed".to_string(), "7".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A staged package without a `Regia.toml`: `build_info.json` holding `info` beside `assets/`.
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn staged(tag: &str, info: &str) -> PathBuf {
+        let root = regia_test_utils::unique_temp_dir(tag);
+        std::fs::create_dir_all(root.join("assets/levels")).expect("dir");
+        std::fs::write(root.join("build_info.json"), info).expect("build info");
+        std::fs::write(root.join("assets/levels/a.level.ron"), LEVEL_A).expect("level");
+        root
+    }
+
+    /// An app whose package metadata is the staged package at `root`.
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn packaged_app(root: &Path) -> App {
+        let mut app = App::new();
+        app.add_plugins(ScenePlugin);
+        app.insert_resource(crate::packaged_config::PackagedConfig::read_directory(root));
+        app
+    }
+
+    /// A packaged game has no `Regia.toml`: the start level comes from `build_info.json`, under
+    /// the manifest's rules.
+    #[test]
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn a_packaged_game_opens_the_startup_level_of_its_build_info() {
+        let root = staged(
+            "start_level_packaged",
+            r#"{"startup_level":"levels/a.level.ron"}"#,
+        );
+        let mut app = packaged_app(&root);
+        install_start_level(&mut app, None, &root);
+        app.update();
+        assert_eq!(names(&mut app), vec!["from_a".to_string()]);
+        let opened = app.world().resource::<StartLevel>().opened;
+        assert!(opened.is_some());
+        assert_eq!(app.world().resource::<LevelManager>().current(), opened);
+
+        // A level the game's own Startup opened wins.
+        let mut app = packaged_app(&root);
+        app.add_systems(Startup, |world: &mut World| {
+            let id = regia_scene::level::LevelId(regia_core::id::Guid::from_u128(0x6a3f));
+            let mut level = regia_scene::level::Level::from_scene_file(id, Default::default());
+            level.scene =
+                regia_scene::format::SceneFile::from_ron_str(&LEVEL_A.replace("from_a", "game_own"))
+                    .expect("scene");
+            world
+                .resource_mut::<regia_scene::level::LevelLibrary>()
+                .insert(level);
+            open_level(world, id, LoadMode::Replace).expect("open");
+        });
+        install_start_level(&mut app, None, &root);
+        app.update();
+        assert_eq!(names(&mut app), vec!["game_own".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A package without the key, an empty value, a path that leaves assets/ and a value that
+        // is no text name no start level.
+        for info in [
+            "{}",
+            r#"{"startup_level":""}"#,
+            r#"{"startup_level":"  "}"#,
+            r#"{"startup_level":"../a.level.ron"}"#,
+            r#"{"startup_level":"/levels/a.level.ron"}"#,
+            r#"{"startup_level":3}"#,
+        ] {
+            let root = staged("start_level_packaged_none", info);
+            let mut app = packaged_app(&root);
+            install_start_level(&mut app, None, &root);
+            assert!(app.world().get_resource::<StartLevel>().is_none(), "{info}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The plugin gives a game that adds no scene plugin of its own (the blank template) the level
+    /// manager its start level needs, and leaves an app without a start level alone.
+    #[test]
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn a_game_without_a_scene_plugin_still_opens_its_start_level() {
+        let root = staged(
+            "start_level_no_scene_plugin",
+            r#"{"startup_level":"levels/a.level.ron"}"#,
+        );
+        let mut app = App::new();
+        app.insert_resource(crate::packaged_config::PackagedConfig::read_directory(&root));
+        app.add_plugins(StartLevelPlugin);
+        app.finish_plugins();
+        app.update();
+        assert_eq!(names(&mut app), vec!["from_a".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut app = App::new();
+        app.insert_resource(crate::packaged_config::PackagedConfig::default());
+        app.add_plugins(StartLevelPlugin);
+        app.finish_plugins();
+        assert!(app.world().get_resource::<LevelManager>().is_none());
+    }
+
+    #[test]
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn mounted_start_and_screen_keep_nested_assets_directories() {
+        use crate::packaged_config::PackagedConfig;
+        use regia_platform::{DirMount, MountPoint, Vfs};
+        use regia_scene::prefab::PrefabLibrary;
+
+        let root = regia_test_utils::unique_temp_dir("nested_assets");
+        let package = root.join("assets/package");
+        let mount = root.join("mounted");
+        std::fs::create_dir_all(&package).expect("package");
+        std::fs::create_dir_all(mount.join("maps/assets")).expect("maps");
+        std::fs::create_dir_all(root.join("cache")).expect("cache");
+        std::fs::write(
+            package.join("build_info.json"),
+            r#"{"startup_level":"maps/assets/hub.level.ron","loading_screen":"maps/assets/wait.prefab.ron"}"#,
+        )
+        .expect("settings");
+        for (file, name) in [("hub.level.ron", "hub"), ("wait.prefab.ron", "wait")] {
+            std::fs::write(mount.join(file), LEVEL_A).expect("root namesake");
+            std::fs::write(
+                mount.join("maps/assets").join(file),
+                LEVEL_A.replace("from_a", name),
+            )
+            .expect("nested asset");
+        }
+        for config in [
+            PackagedConfig::read_mount(&DirMount::read_only(&package)),
+            PackagedConfig::read_directory(&package),
+        ] {
+            let mut vfs = Vfs::new();
+            vfs.mount(MountPoint::Assets, DirMount::read_only(&mount));
+            vfs.mount(MountPoint::Cache, DirMount::writable(root.join("cache")));
+            let mut app = App::new();
+            app.add_plugins(ScenePlugin)
+                .insert_resource(config)
+                .insert_resource(vfs);
+            crate::loading_screen::install_loading_screen(&mut app, &package);
+            install_start_level(&mut app, None, &package);
+            app.update();
+            assert_eq!(names(&mut app), ["hub"]);
+            let id = app
+                .world()
+                .resource::<LevelManager>()
+                .loading_screen
+                .expect("screen");
+            let screen = app.world().resource::<PrefabLibrary>().get(id).expect("template");
+            assert_eq!(screen.entities[0].name.as_deref(), Some("wait"));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A project below a folder named `assets`, its files only in the mount: the last `assets`
+    /// counts. A path that ends there names no asset.
+    #[test]
+    fn a_project_below_an_assets_folder_opens_its_start_level_and_screen_from_the_mount() {
+        use regia_platform::{DirMount, MountPoint, Vfs};
+        use regia_scene::prefab::PrefabLibrary;
+
+        let root = regia_test_utils::unique_temp_dir("project_below_assets");
+        let project = root.join("assets/game");
+        let mount = root.join("mounted");
+        for dir in [&project, &mount.join("maps"), &mount.join("ui")] {
+            std::fs::create_dir_all(dir).expect("folder");
+        }
+        std::fs::write(
+            project.join("Regia.toml"),
+            "[project]\nstartup_level = \"maps/hub.level.ron\"\nloading_screen = \"ui/wait.prefab.ron\"\n",
+        )
+        .expect("manifest");
+        std::fs::write(mount.join("maps/hub.level.ron"), LEVEL_A).expect("level");
+        std::fs::write(
+            mount.join("ui/wait.prefab.ron"),
+            LEVEL_A.replace("from_a", "wait"),
+        )
+        .expect("screen");
+        let mut vfs = Vfs::new();
+        vfs.mount(MountPoint::Assets, DirMount::read_only(&mount));
+        let mut app = App::new();
+        app.add_plugins(ScenePlugin).insert_resource(vfs);
+        crate::loading_screen::install_loading_screen(&mut app, &project);
+        install_start_level(&mut app, None, &project);
+        app.update();
+        assert_eq!(names(&mut app), ["from_a"]);
+        let screen = app.world().resource::<LevelManager>().loading_screen;
+        let library = app.world().resource::<PrefabLibrary>();
+        assert!(library.get(screen.expect("screen")).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_path_that_ends_at_assets_names_nothing_in_the_mount() {
+        let world = World::new();
+        for path in ["assets", "/pkg/assets", "/assets/pkg/assets"] {
+            assert_eq!(below_assets(&world, Path::new(path)), None, "{path}");
+        }
+        let key = below_assets(&world, Path::new("/assets/pkg/assets/a.level.ron"));
+        assert_eq!(key, Some(Path::new("a.level.ron")));
+        #[cfg(any(feature = "client", feature = "media"))]
+        {
+            let mut world = World::new();
+            world.insert_resource(crate::packaged_config::PackagedConfig::default());
+            assert_eq!(below_assets(&world, Path::new("assets")), None);
+        }
+    }
+
+    /// Android (a package with no host directory) and a pak mounted at `assets://`: the level and
+    /// its sidecar come out of the VFS, and the level keeps the id it has on the desktop.
+    #[test]
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn a_packaged_start_level_opens_from_the_assets_mount() {
+        use regia_platform::{DirMount, MountPoint, Vfs};
+        let root = staged(
+            "start_level_packaged_mount",
+            r#"{"startup_level":"levels/a.level.ron"}"#,
+        );
+        let id = regia_core::id::Guid::from_u128(0x8b6f_2a11_0000_4000_8000_0000_0000_5a5a);
+        for sidecar in [false, true] {
+            let level = root.join("assets/levels/a.level.ron");
+            if sidecar {
+                let meta = regia_asset::MetaSidecar::new("level_ron", regia_asset::AssetId(id));
+                std::fs::write(
+                    regia_asset::meta_path_for(&level),
+                    meta.to_ron_string().expect("meta"),
+                )
+                .expect("sidecar");
+            }
+            let expected = crate::level_assets::level_id_of(&level);
+            assert_eq!(expected.0 == id, sidecar);
+            let cache = root.join(format!("cache_{sidecar}"));
+            std::fs::create_dir_all(&cache).expect("cache");
+            let mut vfs = Vfs::new();
+            vfs.mount(MountPoint::Assets, DirMount::read_only(root.join("assets")));
+            vfs.mount(MountPoint::Cache, DirMount::writable(cache));
+            let mut app = App::new();
+            app.add_plugins(ScenePlugin);
+            app.insert_resource(vfs);
+            app.insert_resource(crate::packaged_config::PackagedConfig::read_mount(
+                &DirMount::read_only(&root),
+            ));
+            install_start_level(&mut app, None, &root);
+            app.update();
+            assert_eq!(names(&mut app), vec!["from_a".to_string()]);
+            assert_eq!(
+                app.world().resource::<LevelManager>().current(),
+                Some(expected),
+                "sidecar: {sidecar}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An uncompressed pak at `path` holding `bytes` under the manifest path `rel`.
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn write_raw_pak(path: &Path, rel: &str, bytes: &[u8]) {
+        use regia_asset::{AssetId, FPAK_BLOB_ALIGNMENT, FPAK_VERSION, ManifestEntry, PakEntry, PakToc};
+        let id = AssetId(regia_core::id::Guid::from_u128(1));
+        let mut data = vec![0u8; FPAK_BLOB_ALIGNMENT as usize];
+        let offset = data.len() as u64;
+        data.extend_from_slice(bytes);
+        let toc = PakToc {
+            entries: vec![PakEntry {
+                id,
+                type_tag: regia_core::id::TypePathHash::of("regia_asset::Blob"),
+                offset,
+                size: bytes.len() as u64,
+                compressed_size: bytes.len() as u64,
+                block_table_offset: 0,
+                hash: 0,
+            }],
+            manifest: vec![ManifestEntry {
+                path: rel.to_owned(),
+                id,
+                type_path: "regia_asset::Blob".into(),
+            }],
+            dependencies: Vec::new(),
+        };
+        let toc_offset = data.len() as u64;
+        let toc_bytes = postcard::to_allocvec(&toc).expect("toc");
+        data.extend_from_slice(&toc_bytes);
+        let hash = *blake3::hash(&data[..toc_offset as usize]).as_bytes();
+        let header =
+            regia_asset::encode_pak_header(FPAK_VERSION, 0, toc_offset, toc_bytes.len() as u64, &hash);
+        data[..header.len()].copy_from_slice(&header);
+        std::fs::write(path, data).expect("pak");
+    }
+
+    /// A desktop package whose level is only in a pak mounted at `assets://`.
+    #[test]
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn a_packaged_start_level_opens_from_a_pak() {
+        use regia_platform::{DirMount, MountPoint, Vfs};
+        let root = staged(
+            "start_level_packaged_pak",
+            r#"{"startup_level":"levels/a.level.ron"}"#,
+        );
+        std::fs::remove_dir_all(root.join("assets")).expect("nothing loose");
+        let pak = root.join("raw.fpak");
+        write_raw_pak(&pak, "levels/a.level.ron", LEVEL_A.as_bytes());
+        regia_asset::install_vfs_pak_mounts();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let mut vfs = Vfs::new();
+        vfs.mount_pak(MountPoint::Assets, &pak).expect("pak");
+        vfs.mount(MountPoint::Cache, DirMount::writable(cache));
+        let mut app = packaged_app(&root);
+        app.insert_resource(vfs);
+        install_start_level(&mut app, None, &root);
+        app.update();
+        assert_eq!(names(&mut app), vec!["from_a".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

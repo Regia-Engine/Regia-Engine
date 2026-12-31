@@ -363,6 +363,12 @@ pub struct PlantMeshSlot {
     pub wind_pivot: Vec<[f32; 3]>,
     /// Triangle-list indices (counter-clockwise front faces).
     pub indices: Vec<u32>,
+    /// Linear vertex colors. Empty until crown light writes them: sky visibility in alpha,
+    /// green-biased occlusion in rgb for leaves and a scalar occlusion for bark.
+    pub colors: Vec<[f32; 4]>,
+    /// Index counts of whole leaf cards. Empty means every six indices are one card, which is
+    /// how a quad-only slot is thinned.
+    pub leaf_groups: Vec<u32>,
 }
 
 impl PlantMeshSlot {
@@ -377,6 +383,8 @@ impl PlantMeshSlot {
             wind: Vec::new(),
             wind_pivot: Vec::new(),
             indices: Vec::new(),
+            colors: Vec::new(),
+            leaf_groups: Vec::new(),
         }
     }
 
@@ -456,6 +464,18 @@ impl PlantMesh {
             for i in &s.indices {
                 h.update(&i.to_le_bytes());
             }
+            // Empty color and group lists add no bytes, so a mesh that never asked for crown
+            // light or a shaped card keeps the hash it had before those fields existed.
+            if !s.colors.is_empty() {
+                h.update(b"colors");
+                f(h, s.colors.as_flattened());
+            }
+            if !s.leaf_groups.is_empty() {
+                h.update(b"leaf_groups");
+                for g in &s.leaf_groups {
+                    h.update(&g.to_le_bytes());
+                }
+            }
         }
         for p in &self.leaf_sites {
             for x in p {
@@ -498,6 +518,9 @@ pub struct ExportSettings {
     pub collision: ExportCollision,
     /// The asset stem (`<name>_LOD<n>` nodes).
     pub name: String,
+    /// Bake per-vertex sky visibility and crown normals before the host writes the glTF.
+    /// Off by default, so an export that does not set it writes the mesh it was given.
+    pub crown_light: bool,
 }
 
 impl Default for ExportSettings {
@@ -509,6 +532,7 @@ impl Default for ExportSettings {
             shadow_lod: 1,
             collision: ExportCollision::None,
             name: "plant".to_string(),
+            crown_light: false,
         }
     }
 }
@@ -534,6 +558,25 @@ pub struct WrittenPlant {
     pub triangles_per_lod: Vec<usize>,
     /// Object-space bounds of LOD 0.
     pub bounds: ([f32; 3], [f32; 3]),
+    /// The impostor atlas in the file (`None` without a billboard).
+    pub impostor: Option<WrittenImpostor>,
+}
+
+/// The impostor atlas a writer embedded in a plant file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WrittenImpostor {
+    /// Captures per side.
+    pub grid: u32,
+    /// Texels per capture side.
+    pub cell: u32,
+    /// Texels per side of each of the two images.
+    pub atlas_side: u32,
+    /// Distance at which the plant should be all impostor, metres.
+    pub switch_distance_m: f32,
+    /// Slots whose material file the project has.
+    pub textured_slots: u32,
+    /// Slots baked with a plain tint, because the project has no material file for them.
+    pub tinted_slots: u32,
 }
 
 /// A failed plant build: a stable code and a message.
@@ -790,11 +833,16 @@ impl PlantsIndex {
         out
     }
 
-    /// Parses [`PlantsIndex::to_ron`] text.
+    /// Parses [`PlantsIndex::to_ron`] text. Both bounds corners are required. Every
+    /// `triangles_per_lod` entry must be a non-negative integer; a bad entry is refused at its
+    /// own index, so later counts do not shift into its place.
     ///
     /// # Errors
     ///
-    /// A message for text that is not a version-1 index.
+    /// The format version is not 1, a required field is missing (`graph`, `graph_hash`, `file`,
+    /// `seed`, `bounds`, or `triangles_per_lod`), a bounds corner is missing or not a vec3, or a
+    /// `triangles_per_lod` entry is not a non-negative integer. The bounds and LOD messages name
+    /// the corner or the entry index.
     pub fn from_ron(text: &str) -> Result<Self, String> {
         use crate::value::SettingValue as V;
         let v = V::parse(text).map_err(|e| e.to_string())?;
@@ -814,12 +862,29 @@ impl PlantsIndex {
             variants: Vec::new(),
         };
         for e in v.field("variants").and_then(V::as_items).unwrap_or(&[]) {
-            let b = e.field("bounds").and_then(V::as_items).unwrap_or(&[]);
-            let corner = |k: usize| -> [f32; 3] {
-                b.get(k)
+            let bounds_items = e
+                .field("bounds")
+                .and_then(V::as_items)
+                .filter(|items| items.len() == 2)
+                .ok_or_else(|| "missing `bounds`".to_string())?;
+            let corner = |k: usize| -> Result<[f32; 3], String> {
+                bounds_items
+                    .get(k)
                     .and_then(V::as_vec3)
-                    .map_or([0.0; 3], |c| c.map(|x| x as f32))
+                    .map(|c| c.map(|x| x as f32))
+                    .ok_or_else(|| format!("missing `bounds` corner {k}"))
             };
+            let lods = e
+                .field("triangles_per_lod")
+                .and_then(V::as_items)
+                .ok_or_else(|| "missing `triangles_per_lod`".to_string())?;
+            let mut triangles_per_lod = Vec::with_capacity(lods.len());
+            for (i, item) in lods.iter().enumerate() {
+                let Some(count) = item.as_i64().and_then(|count| u64::try_from(count).ok()) else {
+                    return Err(format!("triangles_per_lod[{i}] is not a non-negative integer"));
+                };
+                triangles_per_lod.push(count);
+            }
             out.variants.push(PlantsIndexEntry {
                 file: text_of(e, "file")?,
                 seed: e
@@ -827,14 +892,8 @@ impl PlantsIndex {
                     .and_then(V::as_i64)
                     .and_then(|s| u32::try_from(s).ok())
                     .ok_or("missing `seed`")?,
-                triangles_per_lod: e
-                    .field("triangles_per_lod")
-                    .and_then(V::as_items)
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter_map(|t| t.as_i64().and_then(|t| u64::try_from(t).ok()))
-                    .collect(),
-                bounds: (corner(0), corner(1)),
+                triangles_per_lod,
+                bounds: (corner(0)?, corner(1)?),
             });
         }
         Ok(out)
@@ -977,6 +1036,57 @@ mod tests {
         assert!(PlantsIndex::from_ron(&text.replace("format_version: 1", "format_version: 2")).is_err());
     }
 
+    /// KIM-032: both bounds corners are required, and a LOD count that is not a non-negative
+    /// integer is refused at its own index. A missing corner is not the origin, and a bad middle
+    /// count does not shift the counts after it.
+    #[test]
+    fn kib_asset_typed_integrity_plants_index_requires_bounds_and_lod_counts() {
+        let idx = PlantsIndex {
+            graph: "g.pgraph.ron".into(),
+            graph_hash: "ab".into(),
+            variants: vec![PlantsIndexEntry {
+                file: "v.glb".into(),
+                seed: 4,
+                triangles_per_lod: vec![900, 450, 50],
+                bounds: ([-1.5, 0.0, -1.25], [1.5, 6.5, 1.0]),
+            }],
+        };
+        let text = idx.to_ron();
+        let refuse = |body: &str, expect: &str| {
+            let got = PlantsIndex::from_ron(body);
+            match &got {
+                Err(message) if message == expect => {}
+                _ => panic!("expected {expect:?}, got {got:?}"),
+            }
+        };
+        refuse(&text.replace("bounds:", "old_bounds:"), "missing `bounds`");
+        refuse(
+            &text.replace("bounds: ((-1.5, 0.0, -1.25), (1.5, 6.5, 1.0))", "bounds: ()"),
+            "missing `bounds`",
+        );
+        refuse(
+            &text.replace("(1.5, 6.5, 1.0)", "\"no\""),
+            "missing `bounds` corner 1",
+        );
+        refuse(
+            &text.replace("triangles_per_lod: [900, 450, 50], ", ""),
+            "missing `triangles_per_lod`",
+        );
+        refuse(
+            &text.replace("[900, 450, 50]", "[900, \"bad\", 50]"),
+            "triangles_per_lod[1] is not a non-negative integer",
+        );
+        refuse(
+            &text.replace("[900, 450, 50]", "[900, -1, 50]"),
+            "triangles_per_lod[1] is not a non-negative integer",
+        );
+        let empty = PlantsIndex::from_ron(&text.replace("[900, 450, 50]", "[]")).expect("empty lod list");
+        assert!(empty.variants[0].triangles_per_lod.is_empty());
+        let broadcast =
+            PlantsIndex::from_ron(&text.replace("(-1.5, 0.0, -1.25)", "2")).expect("scalar corner");
+        assert_eq!(broadcast.variants[0].bounds.0, [2.0, 2.0, 2.0]);
+    }
+
     #[test]
     fn stats_measure_height_and_width() {
         let mut p = Plant {
@@ -1086,6 +1196,25 @@ mod tests {
             .hash(),
             "attribute column length"
         );
+    }
+
+    #[test]
+    fn empty_crown_fields_do_not_change_the_mesh_hash() {
+        let mut mesh = PlantMesh::default();
+        let mut slot = PlantMeshSlot::new("leaf", SlotKind::Leaf);
+        slot.positions.push([0.0, 1.0, 0.0]);
+        slot.indices.push(0);
+        mesh.slots.push(slot);
+        let bare = mesh.hash();
+        mesh.slots[0].colors.clear();
+        mesh.slots[0].leaf_groups.clear();
+        assert_eq!(mesh.hash(), bare);
+        mesh.slots[0].colors.push([1.0, 1.0, 1.0, 1.0]);
+        assert_ne!(mesh.hash(), bare, "a vertex color must move the hash");
+        mesh.slots[0].colors.clear();
+        assert_eq!(mesh.hash(), bare);
+        mesh.slots[0].leaf_groups.push(6);
+        assert_ne!(mesh.hash(), bare, "a leaf group must move the hash");
     }
 }
 

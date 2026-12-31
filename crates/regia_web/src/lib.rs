@@ -13,6 +13,9 @@
 //! `regia_configurator` and `regia_viewer_pack`, [`view`] over `regia_viewer_view`, and [`scene`] over
 //! `regia_viewer`.
 //!
+//! [`webvg`] is the switch of the opt-in WebGPU visibility path (`book/agents/web-virtual-geometry.md`); off, the
+//! default, leaves the device request and the renderer as they are.
+//!
 //! Page: `book/agents/web-player.md`. Scripted capture ([`capture`], the player's deterministic mode, and a
 //! headless rig the render-out drives): `book/agents/capture-hooks.md`.
 
@@ -29,6 +32,7 @@ pub mod scene;
 pub mod seams;
 pub mod urls;
 pub mod view;
+pub mod webvg;
 
 pub use error::{ERROR_CODES, WebError};
 pub use lazy::{LazyLoop, Schedule};

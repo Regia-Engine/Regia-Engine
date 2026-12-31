@@ -14,8 +14,17 @@
 //! - [`install`]: the install folder under an [`InstallLayout`]: staging, the journaled swap of top-level entries,
 //!   probation, rollback with a remembered bad version, and [`mode`], which refuses self-update where a store, a
 //!   package manager or a signed bundle owns the files.
+//! - [`content_replace`]: transactional replacement of `Delivery::Install` chunks inside a package's `content/`
+//!   folder with signature/rollback verification, active-reader locking, journaled swap rollback and crash recovery.
 //! - [`server`]: the dedicated server's opt-in install at start ([`server::at_start`]).
 //! - [`plugin`]: [`UpdatePlugin`] and the [`Updates`] resource, the non-blocking check inside a running game.
+//! - [`sums`]: the signed `SHA256SUMS` of an engine or editor release (ADR-15344): the minisign signature is checked
+//!   against pinned signers before any hash is trusted, then each file against its signed hash.
+//! - [`replace`]: the atomic swap of named files (the `regia` and `regia-editor` executables) with the previous
+//!   version kept for rollback, under each host's rule for running executables (Windows schedules a file in use).
+//! - [`published`]: release files named after their own SHA-256 (ADR-16852): the signed list from a folder or a web
+//!   address, and the refusal of any file or list entry whose name is another digest.
+//! - [`generations`]: whole releases installed side by side, switched and rolled back with one atomic pointer file.
 //!
 //! Trusted keys, the signing context, the manifest location and every product string are parameters the game
 //! sets; nothing here names a game.
@@ -43,9 +52,26 @@ pub use manifest::{
     verify,
 };
 
+pub mod content_replace;
 pub mod install;
 pub mod plugin;
 pub mod server;
 
+pub use content_replace::{
+    CONTENT_READER_LOCK_FILE, CONTENT_SWAP_JOURNAL_FILE, CONTENT_SWAP_JOURNAL_FORMAT, ContentReaderGuard,
+    ContentReplaceError, InstallChunkReplaceOptions, InstallChunkReplaceReport, PublishedContent,
+    SwapRecoveryReport, recover_install_chunk_swap, replace_install_chunks,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use content_replace::{InstallChunkSwapHooks, replace_install_chunks_with_hooks};
 pub use install::{Install, InstallError, InstallLayout, Journal, Mode, Phase, mode};
 pub use plugin::{UpdatePlugin, UpdateSettings, Updates};
+pub mod generations;
+pub mod published;
+pub mod replace;
+pub mod sums;
+
+pub use generations::{Generation, GenerationError, Generations, Installed};
+pub use published::{PublishError, PublishedFile};
+pub use replace::{Host, Outcome, ReplaceError, ReplaceFile, Replacer};
+pub use sums::{SignedSums, Signer, SumsError};

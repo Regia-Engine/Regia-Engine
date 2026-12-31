@@ -58,7 +58,8 @@ const CG_MAX_ITERATIONS: usize = 20_000;
 /// Normal-cone cosines of the piecewise fallback, loosest first.
 const PIECE_CONES: [f64; 3] = [0.5, 0.866, 0.966];
 
-/// A flattened chart: local vertices are the chart's welded vertices.
+/// A flattened chart. A welded vertex is one local vertex, or several where the chart is slit open
+/// along inner edges.
 pub(super) struct FlatChart {
     /// Working faces.
     pub faces: Vec<u32>,
@@ -587,6 +588,11 @@ fn split(m: &Prepared, faces: &[u32], level: usize, out: &mut Vec<FlatChart>) {
             split(m, &piece, level + 1, out);
         }
     }
+}
+
+/// Flattens a connected set of working faces as one chart, or as several if it would fold.
+pub(super) fn flatten_faces(m: &Prepared, faces: Vec<u32>) -> Vec<FlatChart> {
+    parameterize_chart(m, &SegChart { faces, planar: false })
 }
 
 /// Flattens every chart, in chart order, on up to `threads` workers.

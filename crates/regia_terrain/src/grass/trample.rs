@@ -623,6 +623,23 @@ struct PusherTrack {
     segments: Vec<([f32; 2], [f32; 2])>,
 }
 
+/// Maximum persistent radial blowdown zones retained for aftermath grass flattening (ADR-15928).
+const MAX_BLOWDOWN_ZONES: usize = 64;
+
+/// A radial blowdown flattening zone recorded by a shock front so scrolled-in grass remains
+/// flattened radially away from the blast origin in the aftermath (ADR-15928).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct RadialBlowdownZone {
+    /// Horizontal shock origin `[x, z]`, metres.
+    pub origin_xz: [f32; 2],
+    /// Outer radius reached by the flattening front, metres.
+    pub radius_m: f32,
+    /// Encoded strength byte (with crushed bit when flattened).
+    pub strength: u8,
+    /// Stamp tick of the latest expansion.
+    pub tick: u64,
+}
+
 /// The CPU trample field (see the module docs).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrampleField {
@@ -637,6 +654,7 @@ pub struct TrampleField {
     counts: TrampleCounts,
     max_age_ticks: u64,
     frame: TrampleFrame,
+    blowdown_zones: Vec<RadialBlowdownZone>,
 }
 
 impl TrampleField {
@@ -669,7 +687,14 @@ impl TrampleField {
             counts: TrampleCounts::default(),
             max_age_ticks,
             frame: TrampleFrame::default(),
+            blowdown_zones: Vec::new(),
         }
+    }
+
+    /// Persistent radial blowdown zones currently flattening grass across the field.
+    #[must_use]
+    pub fn blowdown_zones(&self) -> &[RadialBlowdownZone] {
+        &self.blowdown_zones
     }
 
     /// Texel size, metres.
@@ -783,6 +808,7 @@ impl TrampleField {
         self.trails.clear();
         self.tracks.clear();
         self.coarse = CoarseTrample::default();
+        self.blowdown_zones.clear();
         self.frame.cleared = true;
         self.frame.restamps.clear();
         self.frame.stamps.clear();
@@ -805,6 +831,22 @@ impl TrampleField {
         }
         for s in &restamps {
             self.apply(s, None);
+        }
+        let zones = self.blowdown_zones.clone();
+        for z in &zones {
+            let stamp = TrampleStamp {
+                prev_a: z.origin_xz,
+                prev_b: z.origin_xz,
+                motion: [0.0; 2],
+                radius: z.radius_m,
+                velocity: [0.0; 2],
+                tick: z.tick.max(self.epoch),
+                strength: z.strength,
+            };
+            if self.ring_overlaps_window(z.origin_xz, 0.0, z.radius_m) {
+                self.apply(&stamp, None);
+                restamps.push(stamp);
+            }
         }
         self.counts.restamps += restamps.len() as u64;
         self.frame.cleared = true;
@@ -852,6 +894,23 @@ impl TrampleField {
         }
         for s in &restamps {
             self.apply(s, old);
+        }
+        let zones = self.blowdown_zones.clone();
+        for z in &zones {
+            let stamp = TrampleStamp {
+                prev_a: z.origin_xz,
+                prev_b: z.origin_xz,
+                motion: [0.0; 2],
+                radius: z.radius_m,
+                velocity: [0.0; 2],
+                tick: z.tick.max(self.epoch),
+                strength: z.strength,
+            };
+            let (lo, hi) = stamp.bounds();
+            if self.overlaps_entering(lo, hi, old) {
+                self.apply(&stamp, old);
+                restamps.push(stamp);
+            }
         }
         self.counts.restamps += restamps.len() as u64;
         if old.is_none() {
@@ -1017,6 +1076,140 @@ impl TrampleField {
             self.coarse.prune(tick, max_age);
         }
         self.frame.stamps.extend(stamps.into_iter().map(|(_, _, s)| s));
+    }
+
+    /// Stamps an external radial force footprint (a downwash ground footprint or an expanding
+    /// shock front ring with inner/outer radii `radii_m = [r_inner_m, r_outer_m]`) pushing grass
+    /// radially away from `origin_xz` (ADR-15928).
+    ///
+    /// When `permanent` is true (a shock front exceeding grass yield), the flattened zone is
+    /// recorded in [`Self::blowdown_zones`] so entering texels stay flattened radially when the
+    /// camera scrolls through the aftermath.
+    pub fn stamp_radial_blowdown(
+        &mut self,
+        origin_xz: [f32; 2],
+        radii_m: [f32; 2],
+        strength: f32,
+        crushed: bool,
+        permanent: bool,
+        tick: u64,
+    ) {
+        let [r_inner_m, r_outer_m] = radii_m;
+        if !origin_xz[0].is_finite()
+            || !origin_xz[1].is_finite()
+            || !r_inner_m.is_finite()
+            || !r_outer_m.is_finite()
+            || r_outer_m <= 0.0
+            || r_outer_m <= r_inner_m
+        {
+            return;
+        }
+        let sb = strength_byte(strength, crushed);
+        if sb == 0 {
+            return;
+        }
+        self.rebase_for(tick);
+        let r_inner = r_inner_m.max(0.0);
+        if permanent {
+            if let Some(existing) = self.blowdown_zones.iter_mut().find(|z| {
+                (z.origin_xz[0] - origin_xz[0]).abs() < 1.0e-3
+                    && (z.origin_xz[1] - origin_xz[1]).abs() < 1.0e-3
+            }) {
+                existing.radius_m = existing.radius_m.max(r_outer_m);
+                existing.strength = existing.strength.max(sb);
+                existing.tick = existing.tick.max(tick);
+            } else {
+                if self.blowdown_zones.len() >= MAX_BLOWDOWN_ZONES {
+                    self.blowdown_zones.remove(0);
+                }
+                self.blowdown_zones.push(RadialBlowdownZone {
+                    origin_xz,
+                    radius_m: r_outer_m,
+                    strength: sb,
+                    tick,
+                });
+            }
+        }
+        if !self.ring_overlaps_window(origin_xz, r_inner, r_outer_m) {
+            return;
+        }
+        let stamp = TrampleStamp {
+            prev_a: origin_xz,
+            prev_b: origin_xz,
+            motion: [0.0; 2],
+            radius: r_outer_m,
+            velocity: [0.0; 2],
+            tick,
+            strength: sb,
+        };
+        if r_inner <= 0.0 {
+            self.apply(&stamp, None);
+        } else {
+            self.apply_ring(origin_xz, r_inner, r_outer_m, sb, tick);
+        }
+        self.counts.stamps += 1;
+        self.frame.stamps.push(stamp);
+    }
+
+    fn ring_overlaps_window(&self, origin_xz: [f32; 2], r_inner: f32, r_outer: f32) -> bool {
+        let w = self.window;
+        let min_x = w.origin[0] as f32 * self.texel_m;
+        let min_z = w.origin[1] as f32 * self.texel_m;
+        let max_x = (w.origin[0] + w.side as i32) as f32 * self.texel_m;
+        let max_z = (w.origin[1] + w.side as i32) as f32 * self.texel_m;
+        let cx = origin_xz[0].clamp(min_x, max_x);
+        let cz = origin_xz[1].clamp(min_z, max_z);
+        let dx_min = origin_xz[0] - cx;
+        let dz_min = origin_xz[1] - cz;
+        if dx_min * dx_min + dz_min * dz_min > r_outer * r_outer {
+            return false;
+        }
+        if r_inner > 0.0 {
+            let fx = (origin_xz[0] - min_x).abs().max((origin_xz[0] - max_x).abs());
+            let fz = (origin_xz[1] - min_z).abs().max((origin_xz[1] - max_z).abs());
+            if fx * fx + fz * fz < r_inner * r_inner {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn apply_ring(&mut self, origin_xz: [f32; 2], r_inner: f32, r_outer: f32, sb: u8, tick: u64) {
+        if tick < self.epoch {
+            return;
+        }
+        let rel = tick - self.epoch;
+        if rel > u64::from(u16::MAX) {
+            return;
+        }
+        let (x0, z0) = self.texel_of(origin_xz[0] - r_outer, origin_xz[1] - r_outer);
+        let (x1, z1) = self.texel_of(origin_xz[0] + r_outer, origin_xz[1] + r_outer);
+        let w = self.window;
+        let n = w.side as i32;
+        let r_in2 = r_inner * r_inner;
+        let r_out2 = r_outer * r_outer;
+        let prefix = ((rel as u32) << 16) | (u32::from(sb) << 8);
+        for iz in z0.max(w.origin[1])..=z1.min(w.origin[1] + n - 1) {
+            let pz = (iz as f32 + 0.5) * self.texel_m;
+            let dz = pz - origin_xz[1];
+            for ix in x0.max(w.origin[0])..=x1.min(w.origin[0] + n - 1) {
+                let px = (ix as f32 + 0.5) * self.texel_m;
+                let dx = px - origin_xz[0];
+                let d2 = dx * dx + dz * dz;
+                if d2 > r_out2 || d2 < r_in2 {
+                    continue;
+                }
+                let dir = if d2 > 1.0e-8 {
+                    let inv = 1.0 / d2.sqrt();
+                    [dx * inv, dz * inv]
+                } else {
+                    [1.0, 0.0]
+                };
+                let v = prefix | u32::from(direction_byte(dir));
+                let slot = &mut self.texels[w.index(ix, iz)];
+                *slot = (*slot).max(v);
+            }
+        }
     }
 
     fn record_trail(&mut self, pusher: u64, capsule: u16, s: &TrampleStamp) {
@@ -1265,6 +1458,36 @@ mod tests {
         assert_eq!(
             trample_class_name("crushed_fake", 1.2, &classes),
             Some("tall_grass")
+        );
+    }
+
+    #[test]
+    fn radial_blowdown_flattens_outward_and_persists_across_recenter() {
+        let mut f = TrampleField::new(64, 0.5, 400.0, 60.0);
+        // Camera starts near +X 400 m; shock front expands past 1.5 km from origin.
+        f.recenter([400.0, 0.0]);
+        f.stamp_radial_blowdown([0.0, 0.0], [350.0, 450.0], 1.0, true, true, 100);
+        let t = f.texel_at(400.0, 0.0).expect("grass stamped at 400 m");
+        assert!(t.crushed, "shock front crushes/flattens grass");
+        assert!(t.strength > 0.9);
+        assert!(
+            t.direction[0] > 0.98 && t.direction[1].abs() < 0.1,
+            "grass points radially outward along +X: {:?}",
+            t.direction
+        );
+
+        // Expand shock front out to 1.5 km, then jump camera to -Z 1200 m in the aftermath.
+        f.stamp_radial_blowdown([0.0, 0.0], [1100.0, 1500.0], 0.95, true, true, 260);
+        assert_eq!(f.blowdown_zones().len(), 1);
+        f.recenter([0.0, -1200.0]);
+        let south = f
+            .texel_at(0.0, -1200.0)
+            .expect("aftermath grass at -Z 1200 m restored on recenter");
+        assert!(south.crushed);
+        assert!(
+            south.direction[1] < -0.98 && south.direction[0].abs() < 0.1,
+            "aftermath grass points radially outward along -Z: {:?}",
+            south.direction
         );
     }
 }

@@ -2,12 +2,13 @@
 //! The Bake panel: the baked-GI volume the editor bakes (`book/agents/baked-gi-editor.md`,
 //! `book/user-guide/bake-panel.md`, ADR-1098).
 //!
-//! The panel holds one [`BakeVolume`] (a world-space box that becomes a detail brick of probes),
-//! the bake settings and the state of the running bake. **Bake** writes a `.bake.ron` v1
-//! description ([`desc_ron`]: the volume as a brick, the level's sun and its `GiMobility::Static`
-//! meshes as occluders), runs `regia bake-gi` on it as a child process and reads the progress
-//! lines the command prints on stderr ([`parse_progress_line`]). The editor never traces in its own
-//! process, so a bake cannot stall a frame and **Cancel** is a process kill.
+//! The panel holds the level's list of [`BakeVolume`]s (world-space boxes, each a detail brick of
+//! probes; [`boxes`] keeps the list in the level's description), the bake settings and the state of
+//! the running bake. **Bake** writes the `.bake.ron` description ([`desc_ron`]: one brick for each
+//! box, the level's sun and its `GiMobility::Static` meshes as occluders), runs `regia bake-gi` on it
+//! as a child process and reads the progress lines the command prints on stderr
+//! ([`parse_progress_line`]). The editor never traces in its own process, so a bake cannot stall a
+//! frame and **Cancel** is a process kill.
 //!
 //! The same state serves the agent protocol (`editor.bake_get`, `editor.bake_set`,
 //! `editor.bake_start`, `editor.bake_cancel`) and the viewport gizmo ([`bake_gizmo_segments`]), so
@@ -15,7 +16,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -33,6 +34,8 @@ use serde_json::{Value, json};
 
 use crate::audio_gizmo::Segment;
 
+pub mod boxes;
+
 /// Colour of the volume box in the viewport.
 pub const BAKE_VOLUME: egui::Color32 = egui::Color32::from_rgb(120, 230, 120);
 /// Colour of the probe lattice on the volume's floor.
@@ -44,6 +47,8 @@ pub const MAX_BAKE_PROBES: u64 = 1 << 22;
 pub const MIN_SPACING: f32 = 0.05;
 /// Largest probe spacing, metres.
 pub const MAX_SPACING: f32 = 64.0;
+/// Metres a fitted box reaches past what it is fitted to, unless the caller asks for another margin.
+const FIT_MARGIN: f32 = 2.0;
 /// Largest extent of the volume on one axis, metres.
 pub const MAX_EXTENT: f32 = 100_000.0;
 /// The lattice is drawn only when it has at most this many probes per floor edge.
@@ -111,6 +116,10 @@ pub struct BakeVolume {
     pub size: [f32; 3],
     /// Probe spacing, metres (the brick places probes at most this far apart).
     pub spacing: f32,
+    /// The exact corners `(min, max)` of a box given by its corners (a saved description): `center`
+    /// and `size` cannot name every pair of corners. An axis whose `center` or `size` was changed
+    /// since no longer uses them.
+    pub bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 impl Default for BakeVolume {
@@ -119,29 +128,57 @@ impl Default for BakeVolume {
             center: [0.0, 4.0, 0.0],
             size: [32.0, 8.0, 32.0],
             spacing: 2.0,
+            bounds: None,
         }
     }
 }
 
 impl BakeVolume {
+    /// The box with exactly these corners.
+    #[must_use]
+    pub fn from_bounds(min: [f32; 3], max: [f32; 3], spacing: f32) -> Self {
+        Self {
+            center: std::array::from_fn(|a| min[a] * 0.5 + max[a] * 0.5),
+            size: std::array::from_fn(|a| max[a] - min[a]),
+            spacing,
+            bounds: Some((min, max)),
+        }
+    }
+
+    /// The corners along one axis.
+    fn axis(&self, a: usize) -> (f32, f32) {
+        if let Some((min, max)) = self.bounds
+            && min[a] * 0.5 + max[a] * 0.5 == self.center[a]
+            && max[a] - min[a] == self.size[a]
+        {
+            return (min[a], max[a]);
+        }
+        (
+            self.center[a] - self.size[a] * 0.5,
+            self.center[a] + self.size[a] * 0.5,
+        )
+    }
+
     /// Minimum corner.
     #[must_use]
     pub fn min(&self) -> [f32; 3] {
-        std::array::from_fn(|a| self.center[a] - self.size[a] * 0.5)
+        std::array::from_fn(|a| self.axis(a).0)
     }
 
     /// Maximum corner.
     #[must_use]
     pub fn max(&self) -> [f32; 3] {
-        std::array::from_fn(|a| self.center[a] + self.size[a] * 0.5)
+        std::array::from_fn(|a| self.axis(a).1)
     }
 
     /// Probes per axis, as the baker lays a detail brick out: one more than the number of
-    /// `spacing` steps that cover the extent, and at least two.
+    /// `spacing` steps that cover the extent, and at least two. The extent is the one the
+    /// description states, corner to corner.
     #[must_use]
     pub fn counts(&self) -> [u32; 3] {
         std::array::from_fn(|a| {
-            let len = self.size[a].max(0.0);
+            let (lo, hi) = self.axis(a);
+            let len = (hi - lo).max(0.0);
             ((len / self.spacing.max(1e-3)).ceil() as u32)
                 .saturating_add(1)
                 .max(2)
@@ -487,7 +524,7 @@ impl BakeJob {
     ///
     /// `bake_spawn_failed` when the program cannot be started.
     pub fn spawn(command: &BakeCommand, out: PathBuf, dry_run: bool) -> Result<Self, BakeError> {
-        let mut child = Command::new(&command.program)
+        let mut child = regia_core::program::command_at(&command.program)
             .args(&command.prefix_args)
             .args(&command.args)
             .stdin(Stdio::null())
@@ -699,11 +736,30 @@ pub struct BakeOutcome {
     pub assigned: bool,
 }
 
+impl BakeOutcome {
+    /// A request that was refused before anything ran.
+    fn refused(err: BakeError, dry_run: bool) -> Self {
+        Self {
+            phase: JobPhase::Failed,
+            dry_run,
+            volume: None,
+            code: Some(err.code),
+            message: Some(err.message),
+            summary: None,
+            assigned: false,
+        }
+    }
+}
+
 /// The Bake panel's state (a world resource; the panel, the gizmo and the agent share it).
 #[derive(Resource, Debug)]
 pub struct BakePanelState {
-    /// The volume to bake.
-    pub volume: BakeVolume,
+    /// The boxes to bake, one detail brick each; never empty.
+    pub volumes: Vec<BakeVolume>,
+    /// The box the fields edit, an index in `volumes`.
+    pub selected: usize,
+    /// The description that keeps the boxes.
+    pub file: boxes::BoxFile,
     /// The trace settings.
     pub settings: BakeSettings,
     /// The sun to bake under when the level has no directional light.
@@ -729,7 +785,9 @@ pub struct BakePanelState {
 impl Default for BakePanelState {
     fn default() -> Self {
         Self {
-            volume: BakeVolume::default(),
+            volumes: vec![BakeVolume::default()],
+            selected: 0,
+            file: boxes::BoxFile::default(),
             settings: BakeSettings::from_quality(BakeQuality::Normal),
             sun: BakeSun::default(),
             out: None,
@@ -793,8 +851,8 @@ impl BakePanelState {
     ///
     /// # Errors
     ///
-    /// A bake already running, no open project, an invalid volume or settings, an unwritable
-    /// description or a program that cannot start.
+    /// A bake already running, no open project, an invalid volume or settings, a saved description
+    /// the panel cannot read, an unwritable description or a program that cannot start.
     pub fn start(&mut self, world: &mut World, dry_run: bool) -> Result<(), BakeError> {
         self.poll(world);
         if self.running() {
@@ -803,23 +861,15 @@ impl BakePanelState {
                 "a bake is already running; cancel it first",
             ));
         }
-        self.volume.validate()?;
+        self.follow_level(world);
+        boxes::validate_boxes(&self.volumes)?;
         self.settings.validate()?;
         // A bake whose estimate is above `bake.gi_budget_mb` is refused with advice (ADR-13247);
         // a dry run writes nothing, so it is not.
-        if !dry_run && let Some(advice) = crate::bake_estimate::gi_estimate(world, &self.volume).advice() {
+        if !dry_run && let Some(advice) = crate::bake_estimate::gi_estimate(world, &self.volumes).advice() {
             return Err(BakeError::new("bake_over_budget", advice));
         }
-        let paths = bake_paths(world, self.out.as_deref())?;
-        let (meshes, sun) = level_inputs(world, self.sun);
-        let extra = level_extra_suns(world);
-        let text = desc_ron_with_suns(&self.volume, &self.settings, &sun, &extra, &meshes);
-        write_atomically(&paths.desc, text.as_bytes()).map_err(|e| {
-            BakeError::new(
-                "bake_write_failed",
-                format!("cannot write {}: {e}", paths.desc.display()),
-            )
-        })?;
+        let paths = self.write_description(world)?;
         if !dry_run && let Some(dir) = paths.out.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
                 BakeError::new(
@@ -833,6 +883,23 @@ impl BakePanelState {
         self.job = Some(BakeJob::spawn(&command, paths.out, dry_run)?);
         self.last = None;
         Ok(())
+    }
+
+    /// Writes the level's description with the boxes, the settings and the level's sun and meshes.
+    fn write_description(&mut self, world: &World) -> Result<BakePaths, BakeError> {
+        let paths = bake_paths(world, self.out.as_deref())?;
+        self.file.check_replaceable()?;
+        let (meshes, sun) = level_inputs(world, self.sun);
+        let extra = level_extra_suns(world);
+        let text = desc_ron_with_suns(&self.volumes, &self.settings, &sun, &extra, &meshes);
+        write_atomically(&paths.desc, text.as_bytes()).map_err(|e| {
+            BakeError::new(
+                "bake_write_failed",
+                format!("cannot write {}: {e}", paths.desc.display()),
+            )
+        })?;
+        self.file.read();
+        Ok(paths)
     }
 
     /// Cancels the running job, if any.
@@ -982,9 +1049,6 @@ pub fn level_extra_suns(world: &World) -> Vec<BakeExtraSun> {
 /// directional lights are [`level_extra_suns`].
 #[must_use]
 pub fn level_inputs(world: &World, fallback: BakeSun) -> (Vec<BakeMesh>, BakeSun) {
-    let root = world
-        .get_resource::<crate::agent_ext::EditorProject>()
-        .and_then(|p| p.root.clone());
     let sun = regia_render::lights_views::frame_directional_lights(world)
         .into_iter()
         .next()
@@ -993,7 +1057,16 @@ pub fn level_inputs(world: &World, fallback: BakeSun) -> (Vec<BakeMesh>, BakeSun
             illuminance: light.illuminance,
             color: light.color,
         });
-    let mut found: Vec<(Entity, String, [f32; 16])> = Vec::new();
+    let meshes = baked_meshes(world).into_iter().map(|(_, mesh)| mesh).collect();
+    (meshes, sun)
+}
+
+/// The static meshes the description names, by entity: `GiMobility::Static` with a mesh file.
+fn baked_meshes(world: &World) -> Vec<(Entity, BakeMesh)> {
+    let root = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone());
+    let mut found: Vec<(Entity, BakeMesh)> = Vec::new();
     if let Some(mut query) = world.try_query::<(Entity, &MeshSource, &GiMobility, &GlobalTransform)>() {
         for (entity, source, mobility, global) in query.iter(world) {
             if *mobility != GiMobility::Static
@@ -1003,24 +1076,19 @@ pub fn level_inputs(world: &World, fallback: BakeSun) -> (Vec<BakeMesh>, BakeSun
                 continue;
             }
             let path = crate::mesh_source::resolve_asset_path(root.as_deref(), &source.mesh);
-            let matrix = regia_core::math::Mat4::from(global.0).to_cols_array();
-            found.push((entity, path.to_string_lossy().replace('\\', "/"), matrix));
+            let name = crate::outliner::display_name(world, entity);
+            found.push((
+                entity,
+                BakeMesh {
+                    id: format!("{name}#{}", entity.to_bits()),
+                    source: path.to_string_lossy().replace('\\', "/"),
+                    transform: regia_core::math::Mat4::from(global.0).to_cols_array(),
+                },
+            ));
         }
     }
-    found.sort_by_key(|(entity, _, _)| entity.to_bits());
-    let meshes = found
-        .into_iter()
-        .map(|(entity, source, transform)| BakeMesh {
-            id: format!(
-                "{}#{}",
-                crate::outliner::display_name(world, entity),
-                entity.to_bits()
-            ),
-            source,
-            transform,
-        })
-        .collect();
-    (meshes, sun)
+    found.sort_by_key(|(entity, _)| entity.to_bits());
+    found
 }
 
 fn ron_string(s: &str) -> String {
@@ -1058,13 +1126,13 @@ fn ron_array(values: &[f32]) -> String {
 /// their colors, and nothing else changes. Deterministic.
 #[must_use]
 pub fn desc_ron_with_suns(
-    volume: &BakeVolume,
+    volumes: &[BakeVolume],
     settings: &BakeSettings,
     sun: &BakeSun,
     extra: &[BakeExtraSun],
     meshes: &[BakeMesh],
 ) -> String {
-    let v1 = desc_ron(volume, settings, sun, meshes);
+    let v1 = desc_ron(volumes, settings, sun, meshes);
     if extra.is_empty() {
         return v1;
     }
@@ -1100,11 +1168,16 @@ pub fn desc_ron_with_suns(
         .replacen(&one, &suns, 1)
 }
 
-/// The `.bake.ron` v1 text for a volume: the sun, the static meshes (as occluders and bounce
-/// surfaces, layer `setpiece`) and one detail brick over the volume. Deterministic: the same
-/// inputs give the same text.
+/// The `.bake.ron` v1 text for a list of boxes: the sun, the static meshes (as occluders and bounce
+/// surfaces, layer `setpiece`) and one detail brick over each box, in list order. Deterministic: the
+/// same inputs give the same text.
 #[must_use]
-pub fn desc_ron(volume: &BakeVolume, settings: &BakeSettings, sun: &BakeSun, meshes: &[BakeMesh]) -> String {
+pub fn desc_ron(
+    volumes: &[BakeVolume],
+    settings: &BakeSettings,
+    sun: &BakeSun,
+    meshes: &[BakeMesh],
+) -> String {
     let mut out = String::new();
     out.push_str(
         "// Written by the Regia Engine editor's Bake panel. Edits are overwritten on the next bake.\n(\n",
@@ -1130,12 +1203,16 @@ pub fn desc_ron(volume: &BakeVolume, settings: &BakeSettings, sun: &BakeSun, mes
         out.push_str("    ],\n");
     }
     out.push_str("    layout: (\n");
-    out.push_str(&format!(
-        "        bricks: [(min: {}, max: {}, spacing: {})],\n",
-        ron_array(&volume.min()),
-        ron_array(&volume.max()),
-        ron_f32(volume.spacing)
-    ));
+    out.push_str("        bricks: [\n");
+    for volume in volumes {
+        out.push_str(&format!(
+            "            (min: {}, max: {}, spacing: {}),\n",
+            ron_array(&volume.min()),
+            ron_array(&volume.max()),
+            ron_f32(volume.spacing)
+        ));
+    }
+    out.push_str("        ],\n");
     out.push_str("    ),\n");
     out.push_str(&format!(
         "    bake: (rays_per_probe: {}, samples: {}, max_bounces: {}, seed: {}, filter: {}),\n",
@@ -1145,22 +1222,33 @@ pub fn desc_ron(volume: &BakeVolume, settings: &BakeSettings, sun: &BakeSun, mes
     out
 }
 
-/// The 12 edges of the volume box plus, when it is small enough, the probe lattice on its floor,
-/// as world-space segments (the live viewport and the captures draw the same lines).
+/// The 12 edges of every box plus, for the selected box when it is small enough, the probe lattice
+/// on its floor, as world-space segments (the live viewport and the captures draw the same lines).
+/// An invalid box draws nothing.
 #[must_use]
 pub fn bake_gizmo_segments(world: &World) -> Vec<Segment> {
     let Some(state) = world.get_resource::<BakePanelState>() else {
         return Vec::new();
     };
-    if !state.show_gizmo || state.volume.validate().is_err() {
+    if !state.show_gizmo {
         return Vec::new();
     }
-    volume_segments(&state.volume)
+    let mut out = Vec::new();
+    for (index, volume) in state.volumes.iter().enumerate() {
+        if volume.validate().is_err() {
+            continue;
+        }
+        if index == state.selected {
+            out.extend(volume_segments(volume));
+        } else {
+            out.extend(box_edges(volume));
+        }
+    }
+    out
 }
 
-/// The segments of `volume` (see [`bake_gizmo_segments`]).
-#[must_use]
-pub fn volume_segments(volume: &BakeVolume) -> Vec<Segment> {
+/// The 12 edges of `volume`.
+fn box_edges(volume: &BakeVolume) -> Vec<Segment> {
     let (lo, hi) = (volume.min(), volume.max());
     let corner = |i: usize| {
         Vec3::new(
@@ -1177,6 +1265,14 @@ pub fn volume_segments(volume: &BakeVolume) -> Vec<Segment> {
             }
         }
     }
+    out
+}
+
+/// The edges of `volume` and its probe lattice (see [`bake_gizmo_segments`]).
+#[must_use]
+pub fn volume_segments(volume: &BakeVolume) -> Vec<Segment> {
+    let (lo, hi) = (volume.min(), volume.max());
+    let mut out = box_edges(volume);
     let counts = volume.counts();
     if counts[0] <= LATTICE_MAX && counts[2] <= LATTICE_MAX {
         let at = |n: u32, count: u32, a: usize| lo[a] + (hi[a] - lo[a]) * n as f32 / (count - 1) as f32;
@@ -1214,6 +1310,7 @@ pub fn fit_to_points(points: &[Vec3], margin: f32, spacing: f32) -> Option<BakeV
         center: center.to_array(),
         size: size.max(Vec3::splat(spacing.max(MIN_SPACING))).to_array(),
         spacing,
+        bounds: None,
     })
 }
 
@@ -1237,18 +1334,11 @@ fn selection_points(world: &World) -> Vec<Vec3> {
 pub fn bake_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut state = world.remove_resource::<BakePanelState>().unwrap_or_default();
     state.poll(world);
+    state.follow_level(world);
     if let Some(dry_run) = state.request.take()
         && let Err(err) = state.start(world, dry_run)
     {
-        state.last = Some(BakeOutcome {
-            phase: JobPhase::Failed,
-            dry_run,
-            volume: None,
-            code: Some(err.code),
-            message: Some(err.message),
-            summary: None,
-            assigned: false,
-        });
+        state.last = Some(BakeOutcome::refused(err, dry_run));
     }
     draw(ui, &mut state, world);
     if state.running() {
@@ -1273,6 +1363,149 @@ fn drag3(ui: &mut egui::Ui, label: &str, values: &mut [f32; 3], speed: f32, enab
     });
 }
 
+/// The list of boxes, the selected box's fields, the totals and the save row.
+fn draw_boxes(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World, editable: bool) {
+    let error_tone = crate::theme::tone(
+        ui.ctx(),
+        crate::theme::Tone::Error,
+        egui::Color32::from_rgb(230, 110, 90),
+    );
+    ui.label(tr!("ed-bake-panel-boxes", "Boxes"));
+    egui::ScrollArea::vertical()
+        .id_salt("bake-boxes")
+        .max_height(160.0)
+        .show(ui, |ui| {
+            for index in 0..state.volumes.len() {
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut state.selected,
+                        index,
+                        tr!("ed-bake-panel-box", "Box { $n }", n = index + 1),
+                    );
+                    let volume = state.volumes[index];
+                    if let Err(err) = volume.validate() {
+                        ui.colored_label(
+                            error_tone,
+                            crate::controls::status_line(crate::theme::Tone::Error, err.message),
+                        );
+                    } else {
+                        ui.weak(tr!(
+                            "ed-bake-panel-box-probes",
+                            "{ $probes } probes",
+                            probes = volume.probe_count()
+                        ));
+                    }
+                });
+            }
+        });
+    ui.add_enabled_ui(editable, |ui| {
+        ui.horizontal(|ui| {
+            if ui.button(tr!("ed-bake-panel-add-box", "Add box")).clicked() {
+                state.add_box();
+            }
+            let remove = egui::Button::new(tr!("ed-bake-panel-remove-box", "Remove box"));
+            if ui.add_enabled(state.volumes.len() > 1, remove).clicked() {
+                state.remove_box();
+            }
+            if ui
+                .button(tr!("ed-bake-panel-boxes-from-level", "Boxes from level"))
+                .on_hover_text(tr!(
+                    "ed-bake-panel-boxes-from-level-tip",
+                    "Replaces the list with a box around each group of static meshes, at the selected box's probe spacing"
+                ))
+                .clicked()
+                && let Err(err) = state.fit_level(world)
+            {
+                state.last = Some(BakeOutcome::refused(err, true));
+            }
+        });
+    });
+    let volume = state.volume_mut();
+    drag3(
+        ui,
+        &tr!("ed-bake-panel-volume-center", "Center"),
+        &mut volume.center,
+        0.25,
+        editable,
+    );
+    drag3(
+        ui,
+        &tr!("ed-bake-panel-volume-size", "Size"),
+        &mut volume.size,
+        0.25,
+        editable,
+    );
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(editable, |ui| {
+            let label = tr!("ed-bake-panel-probe-spacing", "Probe spacing");
+            ui.label(label.as_str());
+            let drag = ui.add(
+                egui::DragValue::new(&mut volume.spacing)
+                    .speed(0.05)
+                    .range(MIN_SPACING..=MAX_SPACING)
+                    .suffix(" m"),
+            );
+            crate::a11y_audit::named_drag_value(drag, &label, f64::from(volume.spacing));
+            if ui
+                .button(tr!("ed-bake-panel-fit-to-selection", "Fit to selection"))
+                .clicked()
+                && let Some(fit) = fit_to_points(&selection_points(world), FIT_MARGIN, volume.spacing)
+            {
+                *volume = fit;
+            }
+        });
+    });
+    let counts = volume.counts();
+    let probes = volume.probe_count();
+    let valid = boxes::validate_boxes(&state.volumes);
+    match &valid {
+        Ok(()) => {
+            ui.weak(tr!(
+                "ed-bake-panel-x-x-probes",
+                "{ $n } x { $n2 } x { $n3 } = { $probes } probes",
+                n = counts[0],
+                n2 = counts[1],
+                n3 = counts[2],
+                probes = probes
+            ));
+            let estimate = crate::bake_estimate::cached_gi_estimate(world, &state.volumes);
+            crate::bake_estimate::draw_estimate(ui, &estimate);
+        }
+        Err(err) => {
+            ui.colored_label(
+                error_tone,
+                crate::controls::status_line(crate::theme::Tone::Error, err.message.as_str()),
+            );
+        }
+    }
+    if let Err(err) = state.file.check_replaceable() {
+        ui.colored_label(
+            error_tone,
+            crate::controls::status_line(crate::theme::Tone::Error, err.message),
+        );
+    }
+    ui.horizontal(|ui| {
+        let project = world
+            .get_resource::<crate::agent_ext::EditorProject>()
+            .is_some_and(|p| p.root.is_some());
+        let can_save = editable
+            && project
+            && valid.is_ok()
+            && state.settings.validate().is_ok()
+            && state.file.error().is_none()
+            && !state.boxes_saved();
+        let save = egui::Button::new(tr!("ed-bake-panel-save-boxes", "Save boxes"));
+        if ui.add_enabled(can_save, save).clicked()
+            && let Err(err) = state.save_boxes(world)
+        {
+            state.last = Some(BakeOutcome::refused(err, true));
+        }
+        if state.boxes_edited() {
+            ui.weak(tr!("ed-bake-panel-boxes-not-saved", "Not saved"));
+        }
+    });
+}
+
 fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
     let editable = !state.running();
     ui.heading(tr!("ed-bake-panel-baked-light", "Baked light"));
@@ -1284,65 +1517,7 @@ fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
         ),
     );
     ui.separator();
-    ui.label(tr!("ed-bake-panel-volume", "Volume"));
-    drag3(
-        ui,
-        &tr!("ed-bake-panel-volume-center", "Center"),
-        &mut state.volume.center,
-        0.25,
-        editable,
-    );
-    drag3(
-        ui,
-        &tr!("ed-bake-panel-volume-size", "Size"),
-        &mut state.volume.size,
-        0.25,
-        editable,
-    );
-    ui.horizontal(|ui| {
-        ui.add_enabled_ui(editable, |ui| {
-            ui.label(tr!("ed-bake-panel-probe-spacing", "Probe spacing"));
-            ui.add(
-                egui::DragValue::new(&mut state.volume.spacing)
-                    .speed(0.05)
-                    .range(MIN_SPACING..=MAX_SPACING)
-                    .suffix(" m"),
-            );
-            if ui
-                .button(tr!("ed-bake-panel-fit-to-selection", "Fit to selection"))
-                .clicked()
-                && let Some(fit) = fit_to_points(&selection_points(world), 2.0, state.volume.spacing)
-            {
-                state.volume = fit;
-            }
-        });
-    });
-    let probes = state.volume.probe_count();
-    let counts = state.volume.counts();
-    match state.volume.validate() {
-        Ok(()) => {
-            ui.weak(tr!(
-                "ed-bake-panel-x-x-probes",
-                "{ $n } x { $n2 } x { $n3 } = { $probes } probes",
-                n = counts[0],
-                n2 = counts[1],
-                n3 = counts[2],
-                probes = probes
-            ));
-            let estimate = crate::bake_estimate::cached_gi_estimate(world, &state.volume);
-            crate::bake_estimate::draw_estimate(ui, &estimate);
-        }
-        Err(err) => {
-            ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 110, 90),
-                ),
-                err.message,
-            );
-        }
-    }
+    draw_boxes(ui, state, world, editable);
     ui.separator();
     ui.label(tr!("ed-bake-panel-quality", "Quality"));
     ui.add_enabled_ui(editable, |ui| {
@@ -1389,7 +1564,9 @@ fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
                 let _ = state.cancel(world);
             }
         } else {
-            let ready = state.volume.validate().is_ok() && state.settings.validate().is_ok();
+            let ready = boxes::validate_boxes(&state.volumes).is_ok()
+                && state.settings.validate().is_ok()
+                && state.file.error().is_none();
             if ui
                 .add_enabled(ready, egui::Button::new(tr!("ed-bake-panel-bake", "Bake")))
                 .clicked()
@@ -1447,13 +1624,14 @@ fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
             _ => {
                 let code = last.code.as_deref().unwrap_or("bake_failed");
                 let message = last.message.as_deref().unwrap_or("");
+                let kib_status_color_2 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 110, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 110, 90),
-                    ),
-                    format!("{code}: {message}"),
+                    kib_status_color_2,
+                    crate::controls::status_line(crate::theme::Tone::Error, format!("{code}: {message}")),
                 );
             }
         }
@@ -1504,10 +1682,49 @@ fn count1(params: &Value, name: &str) -> Result<Option<u32>, RpcError> {
     }
 }
 
+/// A list of `{ center, size, spacing? }` or `{ min, max, spacing? }` boxes.
+fn boxes_param(value: &Value) -> Result<Vec<BakeVolume>, RpcError> {
+    let list = value
+        .as_array()
+        .ok_or_else(|| RpcError::invalid_params("`volumes` is an array of boxes"))?;
+    list.iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let spacing = num1(item, "spacing")?.unwrap_or(BakeVolume::default().spacing);
+            let corners = (num3(item, "min")?, num3(item, "max")?);
+            let extent = (num3(item, "center")?, num3(item, "size")?);
+            match (corners, extent) {
+                ((Some(min), Some(max)), (None, None)) => Ok(BakeVolume::from_bounds(min, max, spacing)),
+                ((None, None), (Some(center), Some(size))) => Ok(BakeVolume {
+                    center,
+                    size,
+                    spacing,
+                    bounds: None,
+                }),
+                _ => Err(RpcError::invalid_params(format!(
+                    "`volumes[{index}]` has either `center` and `size` or `min` and `max`"
+                ))),
+            }
+        })
+        .collect()
+}
+
+fn volume_json(v: &BakeVolume) -> Value {
+    json!({
+        "center": v.center,
+        "size": v.size,
+        "spacing": v.spacing,
+        "min": v.min(),
+        "max": v.max(),
+        "counts": v.counts(),
+        "probes": v.probe_count(),
+        "valid": v.validate().is_ok(),
+        "error": v.validate().err().map(|e| e.code),
+    })
+}
+
 fn state_json(world: &World, state: &BakePanelState) -> Value {
-    let v = &state.volume;
     let s = &state.settings;
-    let counts = v.counts();
     let job = state.job.as_ref().map(|j| {
         let (stage, done, total) = j.progress();
         json!({ "phase": j.phase().name(), "dry_run": j.dry_run, "stage": stage, "done": done, "total": total })
@@ -1525,17 +1742,12 @@ fn state_json(world: &World, state: &BakePanelState) -> Value {
     });
     let paths = bake_paths(world, state.out.as_deref()).ok();
     json!({
-        "volume": {
-            "center": v.center,
-            "size": v.size,
-            "spacing": v.spacing,
-            "min": v.min(),
-            "max": v.max(),
-            "counts": counts,
-            "probes": v.probe_count(),
-            "valid": v.validate().is_ok(),
-            "error": v.validate().err().map(|e| e.code),
-        },
+        "volume": volume_json(&state.volume()),
+        "volumes": state.volumes.iter().map(volume_json).collect::<Vec<_>>(),
+        "selected": state.selected,
+        "probes": boxes::total_probes(&state.volumes),
+        "saved": state.boxes_saved(),
+        "volumes_error": state.file.error(),
         "quality": s.quality().map(BakeQuality::name),
         "settings": {
             "rays_per_probe": s.rays_per_probe,
@@ -1568,6 +1780,7 @@ fn with_state<T>(
 fn bake_get(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     with_state(world, |world, state| {
         state.poll(world);
+        state.follow_level(world);
         Ok(state_json(world, state))
     })
 }
@@ -1582,7 +1795,43 @@ fn bake_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             )
             .rpc());
         }
-        let mut volume = state.volume;
+        state.follow_level(world);
+        let (mut volumes, mut selected) = match params.get("volumes") {
+            None | Some(Value::Null) => (state.volumes.clone(), state.selected),
+            Some(list) => (boxes_param(list)?, 0),
+        };
+        if let Some(index) = count1(params, "select")? {
+            selected = index as usize;
+        }
+        // A list with no box is refused as such, not as a bad `select`.
+        if volumes.is_empty() {
+            boxes::validate_boxes(&volumes).map_err(|e| e.rpc())?;
+        }
+        if params.get("fit_level").and_then(Value::as_bool) == Some(true) {
+            for key in ["volumes", "select", "fit_selection", "center", "size"] {
+                if params
+                    .get(key)
+                    .is_some_and(|v| !v.is_null() && *v != json!(false))
+                {
+                    return Err(RpcError::invalid_params(format!(
+                        "`fit_level` places every box itself; leave out `{key}`"
+                    )));
+                }
+            }
+            let margin = num1(params, "margin")?.unwrap_or(FIT_MARGIN);
+            let spacing = num1(params, "spacing")?.unwrap_or(state.volume().spacing);
+            volumes = boxes::boxes_over_level(world, spacing, margin).map_err(|e| e.rpc())?;
+            selected = 0;
+        }
+        let count = volumes.len();
+        let Some(slot) = volumes.get_mut(selected) else {
+            return Err(BakeError::new(
+                "bake_volume_invalid",
+                format!("`select` is an index in the {count} volumes, from 0"),
+            )
+            .rpc());
+        };
+        let mut volume = *slot;
         let mut settings = state.settings;
         if let Some(name) = params.get("quality") {
             let quality = name
@@ -1596,7 +1845,7 @@ fn bake_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             };
         }
         if params.get("fit_selection").and_then(Value::as_bool) == Some(true) {
-            let margin = num1(params, "margin")?.unwrap_or(2.0);
+            let margin = num1(params, "margin")?.unwrap_or(FIT_MARGIN);
             let spacing = num1(params, "spacing")?.unwrap_or(volume.spacing);
             volume = fit_to_points(&selection_points(world), margin, spacing).ok_or_else(|| {
                 BakeError::new(
@@ -1612,7 +1861,10 @@ fn bake_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         if let Some(s) = num3(params, "size")? {
             volume.size = s;
         }
-        if let Some(s) = num1(params, "spacing")? {
+        // Over a whole level the spacing was a request: the probe budget may have coarsened it.
+        if params.get("fit_level").and_then(Value::as_bool) != Some(true)
+            && let Some(s) = num1(params, "spacing")?
+        {
             volume.spacing = s;
         }
         if let Some(n) = count1(params, "rays_per_probe")? {
@@ -1638,7 +1890,8 @@ fn bake_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         if let Some(lux) = num1(params, "sun_illuminance")? {
             sun_illuminance = lux;
         }
-        volume.validate().map_err(|e| e.rpc())?;
+        *slot = volume;
+        boxes::validate_boxes(&volumes).map_err(|e| e.rpc())?;
         settings.validate().map_err(|e| e.rpc())?;
         // Parsed before any write: a later refusal (a bad `out`) keeps the earlier fields.
         let show_gizmo = params
@@ -1661,13 +1914,29 @@ fn bake_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         } else {
             state.out.clone()
         };
-        state.volume = volume;
-        state.settings = settings;
-        state.sun.toward = sun_toward;
-        state.sun.illuminance = sun_illuminance;
+        let sun = BakeSun {
+            toward: sun_toward,
+            illuminance: sun_illuminance,
+            ..state.sun
+        };
+        // Swapped in whole and swapped back when the save is refused.
+        let mut edit = (volumes, selected, settings, sun, out);
+        let swap = |state: &mut BakePanelState, edit: &mut (_, _, _, _, _)| {
+            std::mem::swap(&mut state.volumes, &mut edit.0);
+            std::mem::swap(&mut state.selected, &mut edit.1);
+            std::mem::swap(&mut state.settings, &mut edit.2);
+            std::mem::swap(&mut state.sun, &mut edit.3);
+            std::mem::swap(&mut state.out, &mut edit.4);
+        };
+        swap(state, &mut edit);
+        if params.get("save").and_then(Value::as_bool) == Some(true)
+            && let Err(err) = state.save_boxes(world)
+        {
+            swap(state, &mut edit);
+            return Err(err.rpc());
+        }
         state.show_gizmo = show_gizmo;
         state.assign = assign;
-        state.out = out;
         Ok(state_json(world, state))
     })
 }
@@ -1703,34 +1972,58 @@ fn bake_cancel(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
     const SET_PARAMS: &[ParamSchema] = &[
         ParamSchema {
+            name: "volumes",
+            kind: "array",
+            required: false,
+            description: "Replaces the level's boxes, one detail brick each and at least one: [{ center, size, spacing? }] or [{ min, max, spacing? }], world metres; the spacing defaults to 2.",
+        },
+        ParamSchema {
+            name: "select",
+            kind: "number",
+            required: false,
+            description: "Index of the box that center, size, spacing and fit_selection change and `volume` shows, from 0 (default: the selected box; box 0 of a new `volumes` list).",
+        },
+        ParamSchema {
+            name: "save",
+            kind: "boolean",
+            required: false,
+            description: "Also write the boxes to the level's description (`desc`), without baking.",
+        },
+        ParamSchema {
             name: "center",
             kind: "array",
             required: false,
-            description: "Volume centre [x, y, z], world metres.",
+            description: "Centre of the selected box [x, y, z], world metres.",
         },
         ParamSchema {
             name: "size",
             kind: "array",
             required: false,
-            description: "Volume extent [x, y, z], metres.",
+            description: "Extent of the selected box [x, y, z], metres.",
         },
         ParamSchema {
             name: "spacing",
             kind: "number",
             required: false,
-            description: "Probe spacing, metres (0.05 to 64).",
+            description: "Probe spacing of the selected box, or of every box with `fit_level`, metres (0.05 to 64).",
         },
         ParamSchema {
             name: "fit_selection",
             kind: "boolean",
             required: false,
-            description: "Fit the volume around the selected entities' positions first; explicit center/size then override it.",
+            description: "Fit the selected box around the selected entities' positions first; explicit center/size then override it.",
+        },
+        ParamSchema {
+            name: "fit_level",
+            kind: "boolean",
+            required: false,
+            description: "Replaces the boxes with one around each group of the level's static meshes, placed as `layout.auto_bricks` of `regia bake-gi` does; `spacing` (default: the selected box's) coarsens until the boxes hold at most 262144 probes. Not with volumes, select, fit_selection, center or size.",
         },
         ParamSchema {
             name: "margin",
             kind: "number",
             required: false,
-            description: "Margin of `fit_selection`, metres (default 2).",
+            description: "Margin of `fit_selection` and `fit_level`, metres (default 2).",
         },
         ParamSchema {
             name: "quality",
@@ -1784,7 +2077,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             name: "show_gizmo",
             kind: "boolean",
             required: false,
-            description: "Draw the volume in the viewport.",
+            description: "Draw the boxes in the viewport.",
         },
         ParamSchema {
             name: "assign",
@@ -1804,9 +2097,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.bake_get",
                 tool: "bake_get",
-                description: "The Bake panel's state: volume, settings, probe count, the running or last bake.",
+                description: "The Bake panel's state: the open level's boxes (`volumes`; `volume` is the selected one), settings, probe counts, whether the level's description holds these boxes (`saved`), the running or last bake.",
                 params: &[],
-                result: "{ volume: {center, size, spacing, min, max, counts, probes, valid, error}, quality, settings, sun, running, job, last, desc, out }",
+                result: "{ volume: {center, size, spacing, min, max, counts, probes, valid, error}, volumes: [as volume], selected, probes, saved, volumes_error, quality, settings, sun, running, job, last, desc, out }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1816,8 +2109,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.bake_set",
                 tool: "bake_set",
-                description: "Change the Bake panel's volume, quality and options. Refused while a bake runs; \
-                    an invalid volume or setting is refused whole with `data.bake_error`.",
+                description: "Change the Bake panel's boxes, quality and options. Refused while a bake runs; \
+                    an invalid box or setting is refused whole with `data.bake_error`.",
                 params: SET_PARAMS,
                 result: "the state of editor.bake_get",
                 mutating: true,
@@ -1829,7 +2122,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.bake_start",
                 tool: "bake_start",
-                description: "Write the bake description and run `regia bake-gi` on it. Returns at once \
+                description: "Write the bake description (one detail brick for each box) and run `regia bake-gi` on it. Returns at once \
                     (poll editor.bake_get) unless `wait`. `dry_run` validates without tracing.",
                 params: &[
                     ParamSchema {

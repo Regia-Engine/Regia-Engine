@@ -125,6 +125,10 @@ linux = 480001
 
     #[test]
     fn store_proofs_upload_send_keeps_username_out_of_session_files() {
+        if !regia_test_utils::process::installed("bash") {
+            eprintln!("skipped: store-proofs.sh is a bash script and bash is not installed");
+            return;
+        }
         let dir = TempDir::new("store-proofs-upload-send");
         let project = create_staged_project(dir.path());
         let bin_dir = dir.join("bin");

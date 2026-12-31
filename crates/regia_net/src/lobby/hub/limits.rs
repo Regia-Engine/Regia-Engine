@@ -28,6 +28,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 
+use crate::addr_block::AddrBlock;
 use crate::crypto::PlayerKey;
 
 use super::HubError;
@@ -63,7 +64,7 @@ struct AddressBucket {
 #[derive(Debug, Clone)]
 pub struct AdmitGate {
     limits: HubLimits,
-    addresses: BTreeMap<IpAddr, AddressBucket>,
+    addresses: BTreeMap<AddrBlock, AddressBucket>,
     identities: BTreeMap<PlayerKey, VecDeque<u64>>,
     /// `(address, key)` entries across every address bucket.
     tracked_keys: usize,
@@ -127,7 +128,9 @@ impl AdmitGate {
     /// the last two seconds of the gate's clock, as of its last call).
     #[must_use]
     pub fn keys_behind(&self, addr: IpAddr) -> usize {
-        self.addresses.get(&addr).map_or(0, |b| b.keys.len())
+        self.addresses
+            .get(&AddrBlock::of(addr))
+            .map_or(0, |b| b.keys.len())
     }
 
     /// The requests per second `addr` may make now: the base, plus the per-identity share for
@@ -162,6 +165,8 @@ impl AdmitGate {
         }
         self.reclaim_key_capacity(now_ms);
         let limits = self.limits;
+        // One IPv6 subscriber has a whole /64 of addresses: the block is what spends the budget.
+        let addr = addr.map(AddrBlock::of);
         if let Some(addr) = addr {
             // Preserve live address and anonymous counters at capacity, just as identity
             // counters are preserved below. Refusal spends neither budget (ADR-10944). A full table
@@ -372,7 +377,7 @@ mod tests {
                 .map(|n| (key((usize::from(address) * MAX_KEYS_PER_ADDRESS + n) as u16), 100))
                 .collect();
             gate.addresses.insert(
-                addr,
+                AddrBlock::of(addr),
                 AddressBucket {
                     stamps: VecDeque::from([1_500]),
                     keys,
@@ -519,7 +524,11 @@ mod tests {
             Err(HubError::IdentityRateLimited)
         );
         assert_eq!(gate.tracked_addresses(), 2);
-        assert!(gate.addresses.get(&other).is_some_and(|b| b.stamps.is_empty()));
+        assert!(
+            gate.addresses
+                .get(&AddrBlock::of(other))
+                .is_some_and(|b| b.stamps.is_empty())
+        );
     }
 
     fn addr(n: u32) -> IpAddr {
@@ -620,7 +629,7 @@ const ASK_TRACK_CAP: usize = 4_096;
 /// window only when the ask is admitted.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AskWindows {
-    addresses: BTreeMap<IpAddr, VecDeque<u64>>,
+    addresses: BTreeMap<AddrBlock, VecDeque<u64>>,
     keys: BTreeMap<PlayerKey, VecDeque<u64>>,
 }
 
@@ -629,7 +638,9 @@ impl AskWindows {
     ///
     /// # Errors
     ///
-    /// [`HubError::AskRateLimited`] when the address window or the key window is full.
+    /// [`HubError::AskRateLimited`] when the address window or the key window is full, or when a
+    /// new address or key finds [`ASK_TRACK_CAP`] windows that all hold a live stamp: forgetting
+    /// one would give its spent budget back.
     pub(crate) fn admit(
         &mut self,
         addr: Option<IpAddr>,
@@ -638,14 +649,17 @@ impl AskWindows {
         per_address: u32,
         per_key: u32,
     ) -> Result<(), HubError> {
-        self.evict(now_ms);
+        let addr = addr.map(AddrBlock::of);
+        evict_idle(&mut self.addresses, now_ms, ASK_IDLE_MS);
+        evict_idle(&mut self.keys, now_ms, ASK_IDLE_MS);
         if let Some(addr) = addr
-            && !ask_fits(self.addresses.get(&addr), now_ms, per_address)
+            && !(ask_fits(self.addresses.get(&addr), now_ms, per_address)
+                && has_window(&mut self.addresses, &addr, now_ms))
         {
             return Err(HubError::AskRateLimited);
         }
         if let Some(key) = key
-            && !ask_fits(self.keys.get(&key), now_ms, per_key)
+            && !(ask_fits(self.keys.get(&key), now_ms, per_key) && has_window(&mut self.keys, &key, now_ms))
         {
             return Err(HubError::AskRateLimited);
         }
@@ -655,7 +669,6 @@ impl AskWindows {
         if let Some(key) = key {
             stamp(self.keys.entry(key).or_default(), now_ms);
         }
-        self.evict(now_ms);
         Ok(())
     }
 
@@ -663,26 +676,20 @@ impl AskWindows {
     pub(crate) fn bytes_estimate(&self) -> usize {
         (self.addresses.len() + self.keys.len()) * 48
     }
+}
 
-    fn evict(&mut self, now_ms: u64) {
-        let keep = now_ms.saturating_sub(ASK_IDLE_MS);
-        self.addresses
-            .retain(|_, window| window.back().is_some_and(|t| *t >= keep));
-        self.keys
-            .retain(|_, window| window.back().is_some_and(|t| *t >= keep));
-        while self.addresses.len() > ASK_TRACK_CAP {
-            let Some(key) = self.addresses.keys().next().copied() else {
-                break;
-            };
-            self.addresses.remove(&key);
-        }
-        while self.keys.len() > ASK_TRACK_CAP {
-            let Some(key) = self.keys.keys().next().copied() else {
-                break;
-            };
-            self.keys.remove(&key);
-        }
+/// Forgets the windows whose last stamp is `idle_ms` old or older.
+fn evict_idle<K: Ord>(windows: &mut BTreeMap<K, VecDeque<u64>>, now_ms: u64, idle_ms: u64) {
+    windows.retain(|_, window| window.back().is_some_and(|t| now_ms.saturating_sub(*t) < idle_ms));
+}
+
+/// Whether `key` has a window or may get one: at [`ASK_TRACK_CAP`] the windows with no live stamp
+/// are forgotten first.
+fn has_window<K: Ord>(windows: &mut BTreeMap<K, VecDeque<u64>>, key: &K, now_ms: u64) -> bool {
+    if windows.len() >= ASK_TRACK_CAP && !windows.contains_key(key) {
+        evict_idle(windows, now_ms, ASK_WINDOW_MS);
     }
+    windows.len() < ASK_TRACK_CAP || windows.contains_key(key)
 }
 
 /// True when `window` holds fewer than `limit` stamps inside the AskReach window. (Named apart from
@@ -706,4 +713,68 @@ fn stamp(window: &mut VecDeque<u64>, now_ms: u64) {
         window.pop_front();
     }
     window.push_back(now_ms);
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    fn v6(host: u16) -> IpAddr {
+        IpAddr::from([0x2001, 0xdb8, 1, 2, 0, 0, 0, host])
+    }
+
+    /// Every address of one IPv6 /64 spends one budget, and so do the two spellings of an IPv4
+    /// address.
+    #[test]
+    fn an_address_block_spends_one_request_budget() {
+        let mut gate = AdmitGate::default();
+        let base = gate.limits().per_address_per_sec;
+        for i in 0..base {
+            gate.admit(Some(v6(i as u16)), None, 0)
+                .expect("inside the budget");
+        }
+        assert_eq!(
+            gate.admit(Some(v6(0xffff)), None, 0),
+            Err(HubError::AddressRateLimited)
+        );
+        let v4 = std::net::Ipv4Addr::new(198, 51, 100, 1);
+        for _ in 0..base {
+            gate.admit(Some(IpAddr::V4(v4)), None, 0).expect("another block");
+        }
+        assert_eq!(
+            gate.admit(Some(IpAddr::V6(v4.to_ipv6_mapped())), None, 0),
+            Err(HubError::AddressRateLimited)
+        );
+        let mut asks = AskWindows::default();
+        for host in 0..3 {
+            asks.admit(Some(v6(host)), None, 0, 3, 4)
+                .expect("inside the window");
+        }
+        assert_eq!(
+            asks.admit(Some(v6(9)), None, 0, 3, 4),
+            Err(HubError::AskRateLimited)
+        );
+    }
+
+    /// A full table of live ask windows refuses a new source instead of forgetting a spent one.
+    /// Windows with no live stamp make room.
+    #[test]
+    fn a_full_ask_table_keeps_the_spent_windows() {
+        let mut asks = AskWindows::default();
+        let spent = IpAddr::from([1, 0, 0, 1]);
+        asks.admit(Some(spent), None, 0, 1, 4).expect("the only ask");
+        for n in 0..ASK_TRACK_CAP as u32 {
+            let addr = IpAddr::from((0x0A00_0000 + n).to_be_bytes());
+            let _ = asks.admit(Some(addr), None, 1, 1, 4);
+        }
+        assert_eq!(
+            asks.admit(Some(spent), None, 2, 1, 4),
+            Err(HubError::AskRateLimited),
+            "its budget is still spent"
+        );
+        assert_eq!(asks.addresses.len(), ASK_TRACK_CAP);
+        let newcomer = IpAddr::from([192, 0, 2, 1]);
+        asks.admit(Some(newcomer), None, 1 + ASK_WINDOW_MS, 1, 4)
+            .expect("spent windows ran out");
+    }
 }

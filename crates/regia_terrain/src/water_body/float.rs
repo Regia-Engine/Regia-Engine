@@ -2,8 +2,8 @@
 //! Floating bodies (spec 87 § 5, ADR-1828): buoyancy and drag from the water surface.
 //!
 //! A [`Floater`] is a set of spheres fixed in a body's frame. Each sphere's submerged part is the
-//! spherical cap under the water surface over its center; Archimedes' principle gives the buoyant
-//! force `ρ g V` straight up at the sphere, and the offset from the center of mass turns it into a
+//! average spherical cap at five points across its footprint. Archimedes' principle gives the buoyant
+//! force `ρ g V` straight up. The moment of the displaced water about the center of mass gives a
 //! righting torque. Drag is linear in the velocity relative to the water (orbital motion plus drift
 //! or flow), in proportion to the submerged share. [`float_forces`] is pure; the physics bridge
 //! (`regia_framework::buoyancy`) applies its result as the body's external force each fixed step.
@@ -143,7 +143,7 @@ impl Floater {
     }
 }
 
-fn check(name: &'static str, value: f32, min: f32, max: f32) -> Result<(), WaterBodyError> {
+pub(super) fn check(name: &'static str, value: f32, min: f32, max: f32) -> Result<(), WaterBodyError> {
     if !value.is_finite() {
         return Err(WaterBodyError::NotFinite(name));
     }
@@ -198,20 +198,19 @@ pub struct FloatForces {
     pub submerged_volume: f32,
     /// Submerged share of the spheres this step queries (at most [`MAX_FLOAT_POINTS`]), 0..=1.
     pub submerged_fraction: f32,
-    /// Spheres touching the water.
+    /// Spheres touching the water; for a [`HullFloater`](super::hull_float::HullFloater), its
+    /// vertices under water.
     pub wet_points: u32,
 }
 
 /// The buoyant and drag force and torque on `floater` at `pose`, with `water(x, z)` the surface
 /// over a point (`None`: no water there) and `gravity` the downward acceleration (m/s²).
 ///
-/// Each sphere is judged by the surface over its center: the cap under that height is
-/// submerged. The buoyancy of a sphere acts at its center (small spheres keep the error of not
-/// using the cap's centroid small). A sample whose choppy-wave inverse missed the sphere's center
-/// by more than half its radius ([`WaterSurface::miss`], a folded crest) gives the height of a
-/// distant rest point, so that sphere gets no force this step instead of a wrong one (audit
-/// wave 5, render M3). At most the first [`MAX_FLOAT_POINTS`] spheres are queried; a longer
-/// list fails [`Floater::validate`] and the extras add no force.
+/// Average five cap volumes at the center and the four axial points at `r / sqrt(2)`.
+/// The footprint follows the body's local x and z axes on a compound hull. A lone
+/// sphere samples horizontally regardless of spin. Equal immersion preserves the
+/// original cap exactly. Dry points and failed inverses (miss over half a radius)
+/// contribute zero. Only the first [`MAX_FLOAT_POINTS`] spheres contribute.
 #[must_use]
 pub fn float_forces(
     floater: &Floater,
@@ -219,48 +218,109 @@ pub fn float_forces(
     water: impl Fn(f32, f32) -> Option<WaterSurface>,
     gravity: f32,
 ) -> FloatForces {
+    float_forces_with_contacts(floater, pose, water, gravity, |_| {})
+}
+
+/// One wet sphere's share of a floating body's displacement and motion.
+#[derive(Debug, Clone, Copy)]
+pub struct FloatContact {
+    /// Index into [`Floater::points`].
+    pub index: usize,
+    /// Sphere center in the horizontal coordinates of the supplied pose.
+    pub position: [f32; 2],
+    /// Point velocity including spin, relative to the sampled surface (m/s).
+    pub relative: [f32; 2],
+    /// This sphere's wet volume divided by the total volume of all valid spheres.
+    pub share: f32,
+}
+
+/// [`float_forces`] with one callback per wet sphere in point order. The callback can
+/// collect wake input without querying the surface again or changing it during sampling.
+#[must_use]
+pub fn float_forces_with_contacts(
+    floater: &Floater,
+    pose: &FloatPose,
+    water: impl Fn(f32, f32) -> Option<WaterSurface>,
+    gravity: f32,
+    mut contact: impl FnMut(FloatContact),
+) -> FloatForces {
     // Drag and the submerged share use the spheres this step queries: points past the cap add
     // no force and do not dilute the share. `volume()` sums every radius, and a NaN or a negative
     // cube next to a real sphere collapses that sum (the drag scale `volume / total` then blows
     // up); the loop below skips those radii, so the divisor skips them too.
-    let total = floater
+    let radii = floater
         .points
         .iter()
         .take(MAX_FLOAT_POINTS)
         .filter(|p| p.radius.is_finite() && p.radius > 0.0)
-        .map(|p| sphere_volume(p.radius))
-        .sum::<f32>()
-        .max(1.0e-12);
+        .map(|p| p.radius);
+    // A hull's low flank displaces more water as it rolls. A single ball has
+    // no preferred axis, even when invalid points were supplied alongside it.
+    let frame = if radii.clone().nth(1).is_some() {
+        pose.rotation
+    } else {
+        Quat::IDENTITY
+    };
+    let x_axis = frame * Vec3::X;
+    let z_axis = frame * Vec3::Z;
+    let total = radii.map(sphere_volume).sum::<f32>().max(1.0e-12);
     let mut force = Vec3::ZERO;
     let mut torque = Vec3::ZERO;
     let mut submerged = 0.0f32;
     let mut wet = 0u32;
-    for point in floater.points.iter().take(MAX_FLOAT_POINTS) {
-        let p = pose.position + pose.rotation * Vec3::from_array(point.offset);
-        let Some(surface) = water(p.x, p.z) else {
-            continue;
-        };
+    for (index, point) in floater.points.iter().take(MAX_FLOAT_POINTS).enumerate() {
         let r = point.radius;
-        // `validate` rejects these, but this runs on hand-built and deserialized floaters too.
         if !(r.is_finite() && r > 0.0) {
             continue;
         }
-        if surface.miss.is_nan() || surface.miss > 0.5 * r {
-            continue;
-        }
-        let volume = submerged_cap(r, surface.height - (p.y - r));
-        if volume.is_nan() || volume <= 0.0 {
-            continue;
-        }
+        let p = pose.position + pose.rotation * Vec3::from_array(point.offset);
+        let d = r * std::f32::consts::FRAC_1_SQRT_2;
+        let dx = x_axis * d;
+        let dz = z_axis * d;
+        let mut velocity = None;
+        let caps = [Vec3::ZERO, dx, -dx, dz, -dz].map(|offset| {
+            let q = p + offset;
+            let Some(s) = water(q.x, q.z) else {
+                return 0.0;
+            };
+            if !s.miss.is_finite() || s.miss > 0.5 * r || !s.height.is_finite() {
+                return 0.0;
+            }
+            let volume = submerged_cap(r, s.height - (q.y - r));
+            if volume > 0.0 && volume.is_finite() {
+                // Drag uses the center velocity, or a wet flank if the center is on sand.
+                velocity.get_or_insert(s.velocity);
+                volume
+            } else {
+                0.0
+            }
+        });
+        let Some(velocity) = velocity else { continue };
+        let [center, xp, xm, zp, zm] = caps;
+        // Preserve the uniform cap exactly, including its last bit.
+        let volume = if caps.iter().all(|&cap| cap == center) {
+            center
+        } else {
+            (center + (xp + xm) + (zp + zm)) * 0.2
+        };
         wet += 1;
         submerged += volume;
         let arm = p - pose.center_of_mass;
         let point_velocity = pose.linear_velocity + pose.angular_velocity.cross(arm);
-        let relative = point_velocity - Vec3::from_array(surface.velocity);
-        let f = Vec3::new(0.0, floater.fluid_density * gravity * volume, 0.0)
-            - floater.linear_drag * (volume / total) * relative;
+        let relative = point_velocity - Vec3::from_array(velocity);
+        let share = volume / total;
+        let pressure = floater.fluid_density * gravity;
+        let f = Vec3::new(0.0, pressure * volume, 0.0) - floater.linear_drag * share * relative;
         force += f;
-        torque += arm.cross(f);
+        // Pair opposite caps before summing to cancel equal immersions exactly.
+        let moment = dx * (xp - xm) + dz * (zp - zm);
+        torque += arm.cross(f) + moment.cross(Vec3::Y) * (pressure * 0.2);
+        contact(FloatContact {
+            index,
+            position: [p.x, p.z],
+            relative: [relative.x, relative.z],
+            share,
+        });
     }
     torque -= floater.angular_drag * (submerged / total) * pose.angular_velocity;
     FloatForces {
@@ -282,10 +342,160 @@ pub struct FloaterState {
     pub tick: u64,
 }
 
+/// `water` raised by the shared world displacement `field` (ADR-16462): the surface the drawn water
+/// shows while a wave runs, for [`float_forces`] when floaters ride it. Each sample's height rises
+/// by the field's height over the point, its normal tilts by the field's gradient and a known depth
+/// deepens by the same lift; the body's rest level is unchanged and an empty field passes `water`
+/// through bit for bit. The field moves the surface only vertically, so its rate of rise
+/// ([`crate::WorldField::vertical_velocity`]) is added to the surface velocity's `y`: drag then
+/// pulls a floater along with a rising or falling crest instead of against it.
+pub fn with_world_displacement<'a>(
+    water: impl Fn(f32, f32) -> Option<WaterSurface> + 'a,
+    field: &'a crate::WorldField,
+) -> impl Fn(f32, f32) -> Option<WaterSurface> + 'a {
+    let running = !field.waves.is_empty();
+    move |x, z| {
+        let surface = water(x, z)?;
+        if !running {
+            return Some(surface);
+        }
+        let [h, gx, gz] = field.sample(x, z);
+        let rise = field.vertical_velocity(x, z);
+        if h == 0.0 && gx == 0.0 && gz == 0.0 && rise == 0.0 {
+            return Some(surface);
+        }
+        let [nx, ny, nz] = surface.normal;
+        let normal = Vec3::new(nx - gx * ny, ny, nz - gz * ny).normalize_or(Vec3::Y);
+        let [vx, vy, vz] = surface.velocity;
+        Some(WaterSurface {
+            height: surface.height + h,
+            normal: normal.to_array(),
+            depth: surface.depth.map(|d| d + h),
+            velocity: [vx, vy + rise, vz],
+            ..surface
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::water_body::{RibbonPoint, WaterBody, WaterClock, WaterLook};
+
+    /// A floater under a running wave's crest is judged against the raised surface; an empty
+    /// field changes nothing.
+    #[test]
+    fn floaters_ride_the_world_displacement() {
+        let wave = crate::DisplacementWave {
+            center: [1.0, -2.0],
+            start_tick: 0,
+            tick_hz: 60.0,
+            speed: 0.0,
+            front_start: 0.0,
+            profile: crate::RadialProfile::Bell { half_width: 8.0 },
+            max_height: 2.0,
+            ramp_up: 0.0,
+            ramp_down: 100.0,
+        };
+        let field = crate::WorldField {
+            waves: vec![wave],
+            tick: 1,
+            fraction: 0.0,
+            prev: (1, 0.0),
+        };
+        let calm = level(0.0);
+        let raised = with_world_displacement(level(0.0), &field);
+        let a = calm(1.0, -2.0).expect("calm water");
+        let b = raised(1.0, -2.0).expect("raised water");
+        assert!((b.height - a.height - field.sample(1.0, -2.0)[0]).abs() < 1.0e-6);
+        assert!(b.height > a.height + 1.9, "{b:?}");
+        let f = Floater::sphere(0.5);
+        let calm_force = float_forces(&f, &at(0.6), level(0.0), G);
+        let ridden = float_forces(&f, &at(0.6), with_world_displacement(level(0.0), &field), G);
+        assert!(
+            ridden.force[1] > calm_force.force[1],
+            "{ridden:?} vs {calm_force:?}"
+        );
+        let empty = crate::WorldField::default();
+        let passed = with_world_displacement(level(0.0), &empty);
+        assert_eq!(passed(1.0, -2.0), calm(1.0, -2.0));
+    }
+
+    /// The surface under a moving ring carries the field's rate of rise: it matches a central
+    /// difference of the field's height, rises ahead of the crest and falls behind it, and a
+    /// floater riding up with the water feels no drag from it while a still one is pulled up.
+    #[test]
+    fn floaters_take_the_world_displacement_vertical_velocity() {
+        let wave = crate::DisplacementWave {
+            center: [1.0, -2.0],
+            start_tick: 0,
+            tick_hz: 60.0,
+            speed: 12.0,
+            front_start: 0.0,
+            profile: crate::RadialProfile::Bell { half_width: 5.0 },
+            max_height: 1.5,
+            ramp_up: 0.25,
+            ramp_down: 4.0,
+        };
+        let field = crate::WorldField {
+            waves: vec![wave],
+            tick: 60,
+            fraction: 0.5,
+            prev: (59, 0.5),
+        };
+        let radius = wave.state_at(60, 0.5).0;
+        let dt = 0.5 / 60.0;
+        for (u, rising) in [(0.4_f32, true), (-0.4, false)] {
+            let x = 1.0 + radius + 5.0 * u;
+            let rise = field.vertical_velocity(x, -2.0);
+            let ahead = field.sample_at(x, -2.0, 60, 0.75)[0];
+            let behind = field.sample_at(x, -2.0, 60, 0.25)[0];
+            let difference = (ahead - behind) / dt;
+            assert!(
+                (rise - difference).abs() < 0.02 * difference.abs() + 1.0e-3,
+                "u {u}: analytic {rise} m/s, central difference {difference} m/s"
+            );
+            assert_eq!(rise > 0.0, rising, "u {u}: {rise} m/s");
+            let surface = with_world_displacement(level(0.0), &field)(x, -2.0).expect("water");
+            let calm = level(0.0)(x, -2.0).expect("calm water");
+            assert_eq!(surface.velocity[0], calm.velocity[0]);
+            assert_eq!(surface.velocity[2], calm.velocity[2]);
+            assert!((surface.velocity[1] - calm.velocity[1] - rise).abs() < 1.0e-6);
+        }
+
+        // A floater at the raised surface ahead of the crest: still, drag pulls it up with the
+        // water; moving up at the water's own vertical rate, drag adds nothing vertically.
+        let x = 1.0 + radius + 2.0;
+        assert!(field.vertical_velocity(x, -2.0) > 1.0);
+        let raised = with_world_displacement(level(0.0), &field);
+        let rise = raised(x, -2.0).expect("raised water").velocity[1];
+        let lift = field.sample(x, -2.0)[0];
+        let mut f = Floater::sphere(0.5);
+        let pose = |vy: f32| FloatPose {
+            position: Vec3::new(x, lift, -2.0),
+            rotation: Quat::IDENTITY,
+            center_of_mass: Vec3::new(x, lift, -2.0),
+            linear_velocity: Vec3::new(0.0, vy, 0.0),
+            angular_velocity: Vec3::ZERO,
+        };
+        let buoyancy = float_forces(&f, &pose(0.0), &raised, G);
+        f.linear_drag = 500.0;
+        let still = float_forces(&f, &pose(0.0), &raised, G);
+        let riding = float_forces(&f, &pose(rise), &raised, G);
+        let expected = 500.0 * still.submerged_fraction * rise;
+        assert!(
+            (still.force[1] - buoyancy.force[1] - expected).abs() < 1.0e-3 * expected,
+            "still {still:?}, buoyancy {buoyancy:?}, expected drag {expected} N"
+        );
+        assert!(
+            (riding.force[1] - buoyancy.force[1]).abs() < 1.0e-3 * expected,
+            "riding {riding:?}, buoyancy {buoyancy:?}"
+        );
+
+        // Outside every bell and with no wave the rate is 0.
+        assert_eq!(field.vertical_velocity(1.0 + radius + 6.0, -2.0), 0.0);
+        assert_eq!(crate::WorldField::default().vertical_velocity(x, -2.0), 0.0);
+    }
 
     const G: f32 = 9.81;
 
@@ -395,6 +605,55 @@ mod tests {
             let t = float_forces(&f, &pose, level(0.0), G).torque;
             assert!(t[2] * angle < 0.0, "angle {angle}: torque {t:?}");
         }
+    }
+
+    /// Both centers lie on the roll axis. The lower flank of a tilted hull must
+    /// displace more water even though neither center has moved vertically.
+    #[test]
+    fn shore_swell_hull_footprints_roll_but_a_free_ball_has_no_preferred_axis() {
+        let pose = FloatPose {
+            rotation: Quat::from_rotation_z(0.2),
+            ..at(0.0)
+        };
+        let hull = Floater::box_points([0.3, 0.3, 1.0], [1, 1, 2]);
+        let out = float_forces(&hull, &pose, level(0.0), G);
+        assert_eq!(out.wet_points, 2);
+        assert!(out.torque[2] < -1.0, "{out:?}");
+        let ball = Floater::sphere(0.3);
+        let free = float_forces(&ball, &pose, level(0.0), G);
+        assert_eq!(free.torque, [0.0; 3]);
+        assert_eq!(free, float_forces(&ball, &at(0.0), level(0.0), G));
+    }
+
+    /// A 1 m cube of spheres at half the water density has a capsizing moment at the face-up
+    /// draft: the torque about a horizontal axis has the same sign as a small roll. A flat hull
+    /// of the same density, wider than it is tall, gets the opposite sign and rights itself.
+    #[test]
+    fn half_density_cube_capsizes_and_a_flat_hull_rights() {
+        let angle = 2.0_f32.to_radians();
+        let cube = Floater::box_points([0.5; 3], [4, 4, 4]);
+        let cube_y = equilibrium(&cube, 500.0 * cube.volume(), Quat::IDENTITY);
+        let cube_pose = FloatPose {
+            rotation: Quat::from_rotation_x(angle),
+            ..at(cube_y)
+        };
+        let cube_torque = float_forces(&cube, &cube_pose, level(0.0), G).torque;
+        assert!(
+            cube_torque[0] * angle > 0.0,
+            "cube torque {cube_torque:?} at y {cube_y}"
+        );
+
+        let hull = Floater::box_points([1.0, 0.25, 1.0], [4, 2, 4]);
+        let hull_y = equilibrium(&hull, 500.0 * hull.volume(), Quat::IDENTITY);
+        let hull_pose = FloatPose {
+            rotation: Quat::from_rotation_z(angle),
+            ..at(hull_y)
+        };
+        let hull_torque = float_forces(&hull, &hull_pose, level(0.0), G).torque;
+        assert!(
+            hull_torque[2] * angle < 0.0,
+            "hull torque {hull_torque:?} at y {hull_y}"
+        );
     }
 
     /// In a stream a resting floater is dragged downstream; spinning floaters are slowed.

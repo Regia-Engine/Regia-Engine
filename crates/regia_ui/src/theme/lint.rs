@@ -18,8 +18,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::color::UiColor;
-use crate::theme_color_ops::contrast_ratio;
+pub use regia_style::color_ops::pair_ratio;
+
 use crate::theme_file::{Density, PropValue, Scheme, ThemeFile, ThemeSet, TypeDef, looks_like_expression};
 use crate::theme_tokens::{Expr, ResolveError, TokenTable, Value};
 
@@ -345,6 +345,10 @@ pub fn lint_file(file: &ThemeFile, set: &ThemeSet) -> ThemeLint {
         }
     }
 
+    // A seed that is not a color is a load error the loader reports; the accent roles then keep the
+    // file's own values here.
+    let _ = crate::theme_accent::apply_seeds(&mut table);
+
     // References in tokens.
     for key in table.keys() {
         let Some(expr) = table.get(key) else { continue };
@@ -518,25 +522,6 @@ fn texts(value: &PropValue) -> Vec<&str> {
     }
 }
 
-/// Composites `fg` over `bg` (linear light, straight alpha).
-fn over(fg: UiColor, bg: UiColor) -> UiColor {
-    let a = fg.0[3].clamp(0.0, 1.0);
-    UiColor([
-        fg.0[0] * a + bg.0[0] * (1.0 - a),
-        fg.0[1] * a + bg.0[1] * (1.0 - a),
-        fg.0[2] * a + bg.0[2] * (1.0 - a),
-        1.0,
-    ])
-}
-
-/// The contrast ratio of `fg` drawn on `bg`: translucent colours are composited first (the
-/// background over `color.bg`, then over black).
-pub fn pair_ratio(fg: UiColor, bg: UiColor, backdrop: Option<UiColor>) -> f32 {
-    let base = backdrop.map_or(UiColor::BLACK, |b| over(b, UiColor::BLACK));
-    let bg = over(bg, base);
-    contrast_ratio(over(fg, bg), bg)
-}
-
 /// Contrast and touch checks over resolved token values.
 fn check_values(
     values: &BTreeMap<String, Value>,
@@ -642,6 +627,7 @@ fn check_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::UiColor;
     use crate::theme_file::parse_theme_ron;
 
     fn builtins() -> ThemeSet {

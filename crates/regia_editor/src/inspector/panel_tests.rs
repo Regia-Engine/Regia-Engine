@@ -550,6 +550,44 @@ fn the_add_component_picker_searches_and_enter_adds() {
     );
 }
 
+/// The per-object motion blur limit is a level component: the picker adds it and the panel
+/// shows its fields.
+#[test]
+fn the_picker_adds_an_object_motion_blur_and_the_panel_shows_its_fields() {
+    let mut app = app();
+    crate::mesh_source::register_level_types(app.world_mut());
+    let entity = app.world_mut().spawn(Transform::default()).id();
+    select(app.world_mut(), entity);
+    let ctx = egui::Context::default();
+    let world = app.world_mut();
+    let tree = frame(&ctx, world, Vec::new());
+    let add = find(&tree, "Add component…").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, add, egui::PointerButton::Primary);
+    frame(&ctx, world, vec![egui::Event::Text("ObjectMotionBlur".into())]);
+    frame(&ctx, world, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+    frame(&ctx, world, Vec::new());
+    assert_eq!(
+        world.get::<regia_render::ObjectMotionBlur>(entity),
+        Some(&regia_render::ObjectMotionBlur::default())
+    );
+    let tree = frame(&ctx, world, Vec::new());
+    assert!(!has(&tree, "scope"), "the new section starts closed");
+    let header = find(&tree, "ObjectMotionBlur").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, header, egui::PointerButton::Primary);
+    let tree = frame(&ctx, world, Vec::new());
+    // `Transform` above it has a `scale` too, so that field is looked for below the header.
+    for field in ["scale", "scope", "keep_spin"] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label().or(node.value()) == Some(field)
+                    && node.bounds().is_some_and(|b| b.y0 as f32 > header.y)),
+            "{field}: {:?}",
+            texts(&tree)
+        );
+    }
+}
+
 /// Down in the picker's search box highlights
 /// the next row that can be added and Enter adds that row (not the first match).
 #[test]
@@ -564,11 +602,7 @@ fn down_then_enter_adds_the_highlighted_component() {
     click(&ctx, world, add, egui::PointerButton::Primary);
     frame(&ctx, world, Vec::new());
     // The rows the picker lists for this entity with no query.
-    let present: std::collections::BTreeSet<String> = world
-        .inspect_entity(entity)
-        .expect("entity")
-        .map(|(_, info)| info.name().to_string())
-        .collect();
+    let present: std::collections::BTreeSet<String> = component_paths(world, entity).into_iter().collect();
     let entries = {
         let registry = world.resource::<regia_ecs::reflect::AppTypeRegistry>().clone();
         let registry = registry.read();
@@ -595,11 +629,7 @@ fn down_then_enter_adds_the_highlighted_component() {
     );
     frame(&ctx, world, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
     frame(&ctx, world, Vec::new());
-    let now: Vec<String> = world
-        .inspect_entity(entity)
-        .expect("entity")
-        .map(|(_, info)| info.name().to_string())
-        .collect();
+    let now = component_paths(world, entity);
     assert!(
         now.iter().any(|name| name == second),
         "Enter added the highlighted {second} (the first match is {first}): {now:?}"
@@ -726,4 +756,158 @@ fn ins09_component_header_opens_manual_and_status_banner_draws() {
         .get_resource::<crate::about::PendingHelp>()
         .map(|pending| pending.0.clone());
     assert_eq!(queued, Some(expected));
+}
+
+#[derive(Component, Reflect, Clone, Debug, Default, PartialEq)]
+#[reflect(Component, Default, @regia_ecs::attrs::EditorStatus::Deprecated)]
+struct LegacyAnchor {
+    #[reflect(@regia_ecs::attrs::VectorHandle)]
+    target: regia_core::math::Vec3,
+    #[reflect(@regia_ecs::attrs::EditorStatus::Experimental)]
+    bias: f32,
+}
+
+#[test]
+fn kib_editor_notification_services_lifecycle_badges_draw_in_multi_selection() {
+    let mut app = app();
+    app.register_type::<Trial>();
+    app.register_type::<LegacyAnchor>();
+    let a = app
+        .world_mut()
+        .spawn((
+            Name::new("RigA"),
+            Transform::default(),
+            Trial::default(),
+            LegacyAnchor {
+                target: regia_core::math::Vec3::new(1.0, 2.0, 0.0),
+                bias: 0.5,
+            },
+        ))
+        .id();
+    let b = app
+        .world_mut()
+        .spawn((
+            Name::new("RigB"),
+            Transform::default(),
+            Trial::default(),
+            LegacyAnchor::default(),
+        ))
+        .id();
+    let mut selection = Selection::default();
+    selection.select(a, crate::selection::SelectMode::Replace);
+    selection.select(b, crate::selection::SelectMode::Add);
+    app.world_mut().insert_resource(selection);
+
+    let ctx = egui::Context::default();
+    let world = app.world_mut();
+    let tree = frame(&ctx, world, Vec::new());
+    let header = find(&tree, "Trial").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, header, egui::PointerButton::Primary);
+    let tree = frame(&ctx, world, Vec::new());
+    assert!(
+        has(
+            &tree,
+            "Trial is experimental: its fields and behavior may change."
+        ),
+        "multi-selection inspector must draw @EditorStatus component banner: {:?}",
+        texts(&tree)
+    );
+    let legacy = find(&tree, "LegacyAnchor").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, legacy, egui::PointerButton::Primary);
+    let tree = frame(&ctx, world, Vec::new());
+    assert!(
+        has(
+            &tree,
+            "LegacyAnchor is deprecated: it will be removed; see its manual page for the replacement."
+        ),
+        "multi-selection inspector must draw deprecated banner: {:?}",
+        texts(&tree)
+    );
+
+    // Verify @VectorHandle consumer end to end (discovery, drag, single undo, feed-owned refusal).
+    let fields = crate::handles::vector_field::vector_handle_fields(world, a);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].field, "target");
+    assert_eq!(fields[0].value, regia_core::math::Vec3::new(1.0, 2.0, 0.0));
+    assert!(crate::handles::vector_field::handles_show(world, a));
+
+    let depth_before = world.resource::<UndoStack>().undo_depth();
+    assert!(crate::handles::vector_field::begin_drag(
+        world,
+        a,
+        "LegacyAnchor",
+        "target"
+    ));
+    assert!(crate::handles::vector_field::update_drag(
+        world,
+        regia_core::math::Vec3::new(4.0, 5.0, 6.0)
+    ));
+    assert!(crate::handles::vector_field::end_drag(world));
+    assert_eq!(
+        world.get::<LegacyAnchor>(a).map(|c| c.target),
+        Some(regia_core::math::Vec3::new(4.0, 5.0, 6.0))
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth_before + 1);
+    assert!(crate::command::undo_world(world));
+    assert_eq!(
+        world.get::<LegacyAnchor>(a).map(|c| c.target),
+        Some(regia_core::math::Vec3::new(1.0, 2.0, 0.0))
+    );
+
+    world.entity_mut(a).insert(regia_scene::prelude::FeedOwned {
+        key: "dcc-item".to_string(),
+    });
+    assert!(
+        !crate::handles::vector_field::handles_show(world, a),
+        "FeedOwned entities must not show editable vector handles"
+    );
+}
+
+/// A component whose type path differs from its Rust path (its module is private, or it moved to
+/// another crate) lists its fields like any other.
+#[test]
+fn components_with_a_pinned_type_path_list_their_fields() {
+    fn labels(component: impl Component) -> Vec<String> {
+        let mut app = app();
+        app.register_type::<regia_render::primitives::Primitive>();
+        app.register_type::<regia_scene::shape::Shape>();
+        app.register_type::<regia_scene::spline::Spline>();
+        app.register_type::<regia_framework::functional::FunctionalTest>();
+        let world = app.world_mut();
+        let entity = world.spawn((Name::new("Item"), component)).id();
+        select(world, entity);
+        sections::set_all(world, entity, sections::SectionsMode::Expand);
+        let ctx = egui::Context::default();
+        frame(&ctx, world, Vec::new());
+        texts(&frame(&ctx, world, Vec::new()))
+    }
+    fn lists(labels: &[String], field: &str) -> bool {
+        labels
+            .iter()
+            .any(|text| text.to_lowercase().replace(' ', "_").starts_with(field))
+    }
+    let missing: Vec<&str> = [
+        ("shape", labels(regia_render::primitives::Primitive::default())),
+        ("edge", labels(regia_scene::shape::Shape::default())),
+        ("points", labels(regia_scene::spline::Spline::default())),
+        (
+            "enabled",
+            labels(regia_framework::functional::FunctionalTest::default()),
+        ),
+    ]
+    .iter()
+    .filter(|(field, labels)| !lists(labels, field))
+    .map(|(field, _)| *field)
+    .collect();
+    assert!(missing.is_empty(), "no row for the fields {missing:?}");
+}
+
+/// The type paths of the components on `entity`.
+fn component_paths(world: &World, entity: Entity) -> Vec<String> {
+    let registry = world.resource::<regia_ecs::reflect::AppTypeRegistry>().read();
+    world
+        .inspect_entity(entity)
+        .expect("entity")
+        .map(|(_, info)| regia_ecs::describe::component_type_path(&registry, info))
+        .collect()
 }

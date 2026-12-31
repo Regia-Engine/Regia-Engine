@@ -14,8 +14,7 @@ use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_asset::registry::LoadedAssetRegistry;
 use regia_asset_pipeline::asset_audit::{
-    AuditError, Combine, GraphQuery, GroupBy, Side, SizeMapQuery, audit_csv, graph_query, reference_tree,
-    size_map,
+    AuditError, AuditIndex, Combine, GraphQuery, GroupBy, Side, SizeMapQuery, audit_csv,
 };
 use regia_asset_pipeline::asset_graph::{AssetKind, AssetSet, AssetSetError, DependencyGraph};
 use regia_asset_pipeline::validation_rules::ValidationFile;
@@ -191,7 +190,7 @@ fn config_param(params: &Value) -> Result<ValidationConfig, RpcError> {
                 INVALID_PARAMS,
                 "invalid_config",
                 format!("`config` is not a validation config: {e}"),
-                "keys: max_texture_dimension, texture_power_of_two, mesh_triangle_budget, max_path_len",
+                "keys: max_texture_dimension, texture_power_of_two, mesh_triangle_budget, max_path_len, mesh_bone_budget",
             )
         }),
     }
@@ -303,10 +302,11 @@ fn asset_validate(world: &mut World, params: &Value) -> Result<Value, RpcError> 
 /// `editor.asset_graph { set, asset? }`.
 fn asset_graph(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let set = request_set(world, params)?;
-    let graph = DependencyGraph::build(&set);
     if params.get("assets").is_some_and(|v| !v.is_null()) {
-        return graph_columns(&set, &graph, params);
+        let index = crate::asset_panels::cached_audit_index(world, &set);
+        return graph_columns(&index, params);
     }
+    let graph = DependencyGraph::build(&set);
     match params.get("asset").and_then(Value::as_str) {
         Some(asset) => {
             // One asset: its own rollup only, not the whole set's (audit-ext-b High).
@@ -348,7 +348,7 @@ fn asset_graph(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }
 }
 
-fn graph_columns(set: &AssetSet, graph: &DependencyGraph, params: &Value) -> Result<Value, RpcError> {
+fn graph_columns(index: &AuditIndex, params: &Value) -> Result<Value, RpcError> {
     let mut query = GraphQuery {
         roots: string_list(params, "assets")?,
         referrer_depth: u32_param(params, "referrer_depth", 1)?,
@@ -399,14 +399,14 @@ fn graph_columns(set: &AssetSet, graph: &DependencyGraph, params: &Value) -> Res
             query.pages.push((side, num("hop")?, num("page")?));
         }
     }
-    let result = graph_query(set, graph, &query).map_err(|e| audit_error(&e))?;
+    let result = index.graph_query(&query).map_err(|e| audit_error(&e))?;
     serde_json::to_value(&result).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 /// `editor.asset_tree { set?, source?, asset, side, max_depth?, max_nodes?, include_sub_assets? }`.
 fn asset_tree(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let set = request_set(world, params)?;
-    let graph = DependencyGraph::build(&set);
+    let index = crate::asset_panels::cached_audit_index(world, &set);
     let asset = params
         .get("asset")
         .and_then(Value::as_str)
@@ -424,23 +424,22 @@ fn asset_tree(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .get("include_sub_assets")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let tree = reference_tree(
-        &set,
-        &graph,
-        asset,
-        side,
-        u32_param(params, "max_depth", 8)?,
-        u32_param(params, "max_nodes", 2_000)? as usize,
-        include,
-    )
-    .map_err(|e| audit_error(&e))?;
+    let tree = index
+        .reference_tree(
+            asset,
+            side,
+            u32_param(params, "max_depth", 8)?,
+            u32_param(params, "max_nodes", 2_000)? as usize,
+            include,
+        )
+        .map_err(|e| audit_error(&e))?;
     serde_json::to_value(&tree).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 /// `editor.asset_size_map { set?, source?, assets, group_by?, levels?, tag?, top? }`.
 fn asset_size_map(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let set = request_set(world, params)?;
-    let graph = DependencyGraph::build(&set);
+    let index = crate::asset_panels::cached_audit_index(world, &set);
     let group_by = match params.get("group_by").and_then(Value::as_str) {
         None | Some("asset") => GroupBy::Asset,
         Some("kind") => GroupBy::Kind,
@@ -460,14 +459,13 @@ fn asset_size_map(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         group_by,
         top: u32_param(params, "top", 200)?,
     };
-    let map = size_map(&set, &graph, &query).map_err(|e| audit_error(&e))?;
+    let map = index.size_map(&query).map_err(|e| audit_error(&e))?;
     serde_json::to_value(&map).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 /// `editor.asset_audit { set?, source?, assets?, folder? }`.
 fn asset_audit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let set = request_set(world, params)?;
-    let graph = DependencyGraph::build(&set);
     let mut selection = string_list(params, "assets")?;
     if let Some(folder) = params.get("folder").and_then(Value::as_str) {
         let prefix = format!("{}/", folder.trim_end_matches('/'));
@@ -478,15 +476,19 @@ fn asset_audit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 .map(|a| a.path.clone()),
         );
         if selection.is_empty() {
-            return Ok(json!({ "csv": audit_csv(&AssetSet::new(), &graph, &[]), "rows": 0 }));
+            return Ok(json!({
+                "csv": audit_csv(&AssetSet::new(), &DependencyGraph::default(), &[]),
+                "rows": 0
+            }));
         }
     }
+    let index = crate::asset_panels::cached_audit_index(world, &set);
     for s in &selection {
-        if set.get(s).is_none() && !set.assets.iter().any(|a| a.id.as_deref() == Some(s.as_str())) {
+        if index.resolve(s).is_none() {
             return Err(audit_error(&AuditError::UnknownAsset(s.clone())));
         }
     }
-    let csv = audit_csv(&set, &graph, &selection);
+    let csv = index.audit_csv(&selection);
     let rows = csv.lines().count().saturating_sub(1);
     Ok(json!({ "csv": csv, "rows": rows }))
 }
@@ -603,7 +605,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "config",
                         kind: "object",
                         required: false,
-                        description: "Limits: max_texture_dimension (4096), texture_power_of_two (false), mesh_triangle_budget (200000), max_path_len (200).",
+                        description: "Limits: max_texture_dimension (4096), texture_power_of_two (false), mesh_triangle_budget (200000), max_path_len (200), mesh_bone_budget (256, read by kit.check).",
                     },
                     ParamSchema {
                         name: "list",

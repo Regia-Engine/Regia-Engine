@@ -234,7 +234,7 @@ impl WebContentPlan {
     }
 }
 
-/// Bytes of an asset whose every chunk passed its size and BLAKE3 check. There is no public
+/// Bytes of an asset, or of a whole cooked file, whose every chunk passed its size and BLAKE3 check. There is no public
 /// constructor: a decoder or uploader that takes a `VerifiedAsset` cannot be handed unverified
 /// network or cache bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,7 +244,7 @@ pub struct VerifiedAsset {
 }
 
 impl VerifiedAsset {
-    /// Asset id.
+    /// Asset id, or the file name of a whole cooked file.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
@@ -561,6 +561,20 @@ impl WebAssetLoader {
         Ok(WebRequestHandle(handle))
     }
 
+    /// Requests every chunk of the shipped cooked file `file` at `priority`, for
+    /// [`Self::take_verified_pack`].
+    ///
+    /// # Errors
+    ///
+    /// [`WebAssetError::UnknownAsset`] for a file not in the plan.
+    pub fn request_pack(&mut self, file: &str, priority: u8) -> Result<WebRequestHandle, WebAssetError> {
+        let chunks = self.pack_chunks(file)?;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.add_interest(handle, chunks, priority.min(WEB_STARTUP_PRIORITY - 1));
+        Ok(WebRequestHandle(handle))
+    }
+
     /// Releases a request: chunks no other request wants are dropped from the queue, aborted in
     /// flight, or (verified) released from memory. Unknown handles are ignored.
     pub fn cancel(&mut self, handle: WebRequestHandle, io: &mut dyn WebIo) {
@@ -610,12 +624,23 @@ impl WebAssetLoader {
     /// Load state of one asset.
     #[must_use]
     pub fn asset_state(&self, id: &str) -> WebAssetState {
-        let Some(&i) = self.asset_index.get(id) else {
-            return WebAssetState::Unknown;
-        };
+        match self.asset_index.get(id) {
+            Some(&i) => self.chunks_state(self.asset_chunks(i)),
+            None => WebAssetState::Unknown,
+        }
+    }
+
+    /// Load state of a whole cooked file.
+    #[must_use]
+    pub fn pack_state(&self, file: &str) -> WebAssetState {
+        self.pack_chunks(file)
+            .map_or(WebAssetState::Unknown, |chunks| self.chunks_state(chunks))
+    }
+
+    fn chunks_state(&self, chunks: Vec<ChunkKey>) -> WebAssetState {
         let mut pending = 0u32;
         let mut requested = false;
-        for key in self.asset_chunks(i) {
+        for key in chunks {
             match self.slots.get(&key).map(|s| &s.stage) {
                 Some(Stage::Failed(e)) => return WebAssetState::Failed(e.clone()),
                 Some(Stage::Verified) => requested = true,
@@ -665,6 +690,32 @@ impl WebAssetLoader {
         }
         Ok(VerifiedAsset {
             id: id.to_owned(),
+            bytes,
+        })
+    }
+
+    /// The cooked file `file`, joined from its verified chunks and checked against its whole-file
+    /// hash. A `.fpak` opens with [`crate::pak::PakReader::from_bytes`], as a native one does. Cancel
+    /// the request afterwards to release the chunks.
+    ///
+    /// # Errors
+    ///
+    /// [`WebAssetError::UnknownAsset`], the chunk failure of a failed file, or
+    /// [`WebAssetError::PlanInvalid`] when the file is not ready yet.
+    pub fn take_verified_pack(&self, file: &str) -> Result<VerifiedAsset, WebAssetError> {
+        let chunks = self.pack_chunks(file)?;
+        match self.chunks_state(chunks.clone()) {
+            WebAssetState::Ready => {}
+            WebAssetState::Failed(e) => return Err(e),
+            _ => return Err(WebAssetError::PlanInvalid(format!("{file} is not verified yet"))),
+        }
+        let held: Vec<&[u8]> = chunks
+            .iter()
+            .filter_map(|key| self.slots.get(key)?.bytes.as_deref())
+            .collect();
+        let bytes = self.plan.packs[self.pack_index(file) as usize].join_chunks(held)?;
+        Ok(VerifiedAsset {
+            id: file.to_owned(),
             bytes,
         })
     }
@@ -815,6 +866,14 @@ impl WebAssetLoader {
             .chunks_covering(&range)
             .map(|r| r.map(|c| (p, c)).collect())
             .unwrap_or_default()
+    }
+
+    fn pack_chunks(&self, file: &str) -> Result<Vec<ChunkKey>, WebAssetError> {
+        let Some(pack) = self.plan.packs.iter().find(|p| p.file == file) else {
+            return Err(WebAssetError::UnknownAsset(file.to_owned()));
+        };
+        let p = self.pack_index(file);
+        Ok((0..pack.chunk_count()).map(|c| (p, c)).collect())
     }
 
     fn closure_chunks(&self, roots: &[String]) -> Result<Vec<ChunkKey>, WebAssetError> {
@@ -1014,9 +1073,23 @@ impl WebAssetLoader {
                 self.phase = WebLoaderPhase::Playable;
             }
             (Control::Swap, WebIoEvent::Conflict(cur)) => {
+                // Another tab moved the pointer since it was read. Its move decides what this one does.
+                let moved = cur != self.previous;
+                let plan = (self.plan.generation, self.plan.build.as_str());
+                let installed = cur
+                    .as_ref()
+                    .is_some_and(|c| (c.generation, c.build.as_str()) == plan);
+                let newer_plan = cur.as_ref().is_none_or(|c| c.generation < plan.0);
                 self.previous = cur;
-                let err = self.stale();
-                self.fail_phase(io, err);
+                if installed {
+                    self.already_installed = true;
+                    self.phase = WebLoaderPhase::Playable;
+                } else if newer_plan && moved {
+                    self.start_swap(io);
+                } else {
+                    let err = self.stale();
+                    self.fail_phase(io, err);
+                }
             }
             (_, WebIoEvent::Failed { reason, .. }) => {
                 self.fail_phase(
@@ -1114,6 +1187,11 @@ impl WebAssetLoader {
             self.phase = WebLoaderPhase::Playable;
             return;
         }
+        self.start_swap(io);
+    }
+
+    /// Asks for the pointer to move from the generation last seen to the planned one.
+    fn start_swap(&mut self, io: &mut dyn WebIo) {
         let id = io.start(WebIoOp::SwapPointer {
             game_id: self.plan.game_id.clone(),
             origin: self.plan.origin.clone(),

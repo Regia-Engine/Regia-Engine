@@ -534,10 +534,9 @@ mod tests {
     fn det_cbrt_tracks_libm() {
         for i in 1..=2000 {
             let x = i as f32 * 0.173;
-            assert!(
-                (det_cbrt(x) - x.cbrt()).abs() <= 1.0e-7 * x.cbrt().max(1.0),
-                "{x}"
-            );
+            // The rounded `f64` root is the correctly rounded answer; a platform `cbrtf` may be
+            // one ulp off (Windows is, at 1.211).
+            assert_eq!(det_cbrt(x), f64::from(x).cbrt() as f32, "{x}");
             assert_eq!(det_cbrt(-x), -det_cbrt(x));
         }
         assert_eq!(det_cbrt(0.0), 0.0);

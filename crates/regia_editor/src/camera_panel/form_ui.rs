@@ -116,13 +116,14 @@ fn form_widget(
         Value::Object(_) if tree::non_finite(value).is_some() => {
             let spelling = value[tree::NON_FINITE].as_str().unwrap_or("NaN");
             ui.horizontal(|ui| {
+                let kib_status_color_1 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Warn,
+                    egui::Color32::from_rgb(235, 170, 80),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Warn,
-                        egui::Color32::from_rgb(235, 170, 80),
-                    ),
-                    spelling,
+                    kib_status_color_1,
+                    crate::controls::status_line(crate::theme::Tone::Warn, spelling),
                 )
                 .on_hover_text(tr!(
                     "ed-camera-panel-not-a-finite-number-in",
@@ -133,7 +134,7 @@ fn form_widget(
         }
         Value::String(text) => {
             let mut text = text.clone();
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(160.0));
+            let response = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(160.0));
             if crate::a11y_audit::name(response, egui::WidgetType::TextEdit, path).changed() {
                 edit = Some(FormEdit::Set(path.to_owned(), Value::String(text)));
             }
@@ -151,7 +152,10 @@ fn form_widget(
                             edit = Some(e);
                         }
                         if ui
-                            .small_button(tr!("ed-camera-panel-remove-entry", "Remove entry"))
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-camera-panel-remove-entry", "Remove entry"),
+                            ))
                             .on_hover_text(tr!(
                                 "ed-camera-panel-remove-2",
                                 "Remove { $child }",
@@ -166,7 +170,10 @@ fn form_widget(
                     });
                 }
                 if ui
-                    .small_button(tr!("ed-camera-panel-add-entry", "Add entry"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-camera-panel-add-entry", "Add entry"),
+                    ))
                     .on_hover_text(tr!(
                         "ed-camera-panel-append-a-default-filled-entry",
                         "Append a default-filled entry to { $path }",

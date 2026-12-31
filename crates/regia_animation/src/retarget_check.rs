@@ -21,7 +21,8 @@ use serde::Serialize;
 use crate::clip::AnimationClip;
 use crate::pose::Pose;
 use crate::retarget::{HumanoidBone, IkGoalMode, Retargeter, is_ancestor, position_of};
-use crate::retarget_goals::{GoalScratch, runs};
+use crate::retarget_goals::runs;
+use crate::retarget_passes::ClipPasses;
 
 /// The most frames [`Retargeter::check`] samples from one clip.
 pub const CHECK_MAX_FRAMES: usize = 600;
@@ -363,14 +364,7 @@ impl Retargeter {
         let times: Vec<f32> = (0..frames)
             .map(|k| (k as f32 / (frames - 1).max(1) as f32) * duration)
             .collect();
-        let root_motion_target = clip
-            .root_motion
-            .as_ref()
-            .and_then(|rm| self.source_of.iter().position(|s| *s == Some(rm.joint)));
-        let joint_scale = match (root_motion_target, self.root_motion_scale()) {
-            (Some(t), Some(k)) if (k - self.scale()).abs() > f32::EPSILON => Some((t, k)),
-            _ => None,
-        };
+        let joint_scale = self.clip_joint_scale(clip);
         let pairs = bone_pairs(self);
         let feet = [HumanoidBone::LeftFoot, HumanoidBone::RightFoot].map(|role| {
             let t = (0..self.target.len()).find(|&t| self.role_of(t as u32) == Some(role.name()))?;
@@ -385,26 +379,19 @@ impl Retargeter {
         // Per frame: foot positions [left, right] on both rigs.
         let mut source_feet: Vec<[Vec3; 2]> = Vec::with_capacity(frames);
         let mut target_feet: Vec<[Vec3; 2]> = Vec::with_capacity(frames);
-        // IK goals, solved as the bake solves them; per goal: residuals and end positions.
-        let goal_frames = self
-            .has_active_goals()
-            .then(|| self.goal_frames(clip, &times, joint_scale));
-        let mut goal_scratch = GoalScratch::default();
-        let mut residuals = Vec::new();
+        // The bake's own passes; per IK goal: residuals and end positions.
+        let mut passes = ClipPasses::new(self, clip, &times, joint_scale);
         let mut goal_residuals: Vec<Vec<f32>> = vec![Vec::new(); self.goals.len()];
         let mut goal_ends: Vec<Vec<Vec3>> = vec![Vec::new(); self.goals.len()];
         for (frame, &time) in times.iter().enumerate() {
             source_pose.copy_from(&source_bind_pose);
             clip.sample_pose(time, &mut source_pose);
-            self.retarget_pose_scaled(&source_pose, &mut target_pose, joint_scale);
-            if let Some(goals) = &goal_frames {
-                self.apply_goals(goals, frame, &mut target_pose, &mut goal_scratch, &mut residuals);
-            }
+            passes.frame(self, frame, &source_pose, &mut target_pose);
             let sg: Vec<Mat4> = self.source.globals(&source_pose, None);
             let tg: Vec<Mat4> = self.target.globals(&target_pose, None);
             for (k, goal) in self.goals.iter().enumerate() {
                 if let Some(chain) = goal.active() {
-                    goal_residuals[k].push(residuals.get(k).copied().unwrap_or(0.0));
+                    goal_residuals[k].push(passes.residuals.get(k).copied().unwrap_or(0.0));
                     goal_ends[k].push(
                         tg.get(chain.target.tip as usize)
                             .map_or(Vec3::ZERO, |m| position_of(*m)),
@@ -529,7 +516,13 @@ impl Retargeter {
                 });
             }
         }
-        let goals = self.goal_checks(clip, goal_frames.as_ref(), &goal_residuals, &goal_ends, issues);
+        let goals = self.goal_checks(
+            clip,
+            passes.goal_frames.as_ref(),
+            &goal_residuals,
+            &goal_ends,
+            issues,
+        );
         ClipCheck {
             name: clip.name.clone(),
             frames,

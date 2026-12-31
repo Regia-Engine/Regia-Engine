@@ -161,17 +161,25 @@ pub struct LoadedMesh {
     pub header: CookedHeader,
     /// Decoded mesh.
     pub mesh: CpuMesh,
+    /// Per-vertex deform weights (0 = rigid, 255 = free), one per vertex of `mesh`, or empty when
+    /// the file stores no deform channel (every vertex then reads as free). See
+    /// [`CookedMesh::deform_weights`] for the per-LOD view.
+    pub deform_weights: Vec<u8>,
 }
 
 /// Load a mesh cooked file from bytes.
 pub fn load_mesh_bytes(bytes: &[u8]) -> Result<LoadedMesh, AssetLoadError> {
     let (header, payload) = decode_cooked_file(bytes)?;
-    let mesh = if header.type_tag == AssetTypeTag::mesh_legacy_cpu().0 {
-        CpuMesh::from_postcard(payload)?
+    let (mesh, deform_weights) = if header.type_tag == AssetTypeTag::mesh_legacy_cpu().0 {
+        (CpuMesh::from_postcard(payload)?, Vec::new())
     } else if header.type_tag == AssetTypeTag::mesh().0 {
-        CookedMesh::from_postcard(payload)?.to_cpu_mesh()?
+        let cooked = CookedMesh::from_postcard(payload)?;
+        let mesh = cooked.to_cpu_mesh()?;
+        (mesh, cooked.deform_weights)
     } else if header.type_tag == AssetTypeTag::gpu_mesh().0 {
-        crate::gpu_mesh::GpuMeshView::parse(payload)?.to_cpu_mesh()?
+        let view = crate::gpu_mesh::GpuMeshView::parse(payload)?;
+        let weights = view.deform_weights().map(<[u8]>::to_vec).unwrap_or_default();
+        (view.to_cpu_mesh()?, weights)
     } else {
         return Err(AssetLoadError::TypeMismatch {
             id: header.asset_id,
@@ -179,7 +187,11 @@ pub fn load_mesh_bytes(bytes: &[u8]) -> Result<LoadedMesh, AssetLoadError> {
             expected: AssetTypeTag::mesh().0.get(),
         });
     };
-    Ok(LoadedMesh { header, mesh })
+    Ok(LoadedMesh {
+        header,
+        mesh,
+        deform_weights,
+    })
 }
 
 /// Load a texture cooked file from bytes.

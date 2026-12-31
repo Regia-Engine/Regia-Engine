@@ -62,9 +62,10 @@ pub fn plain_sun(clock: &LevelTimeOfDay, coverage: f32, color: [f32; 3], lux: f3
     }
 }
 
-/// The lowest sun the panel's hour slider reaches, radians above the horizon (ADR-5419). The forest has no night
-/// lighting: about half an hour after sunset its ground renders black on every tier, so the player's clock runs from
-/// sunrise to sunset. Agent calls (filming, tests) keep the whole day.
+/// The lowest sun the panel's hour slider reaches, radians above the horizon (ADR-5419). The scene's moon lights the
+/// dusk and night ground on the physical-atmosphere tiers (ADR-14787), but the fixed-sky tiers keep their daylight sky
+/// light at every hour, so the player's clock runs from sunrise to sunset. Agent calls (filming, tests) keep the
+/// whole day.
 pub const PLAYER_MIN_SUN_ELEVATION: f32 = 0.0;
 
 /// The densest cloud cover the panel offers: a fully obscuring deck (ADR-14420).

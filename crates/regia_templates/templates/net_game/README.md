@@ -32,6 +32,9 @@ cargo run -p {{crate_name}}_client -- --join ABC123 --bot
 cargo run -p {{crate_name}}_client -- --connect 127.0.0.1:7777 --key <server key>
 ```
 
+`regia run` cooks the assets and starts the client; arguments after `--` go to it
+(`regia run -- --join ABC123`). Without any it connects to `127.0.0.1:7777`.
+
 The server's settings live in `server.toml` in its directory (`REGIA_SERVER_DIR`, else the
 executable's directory; `regia server` uses `build/server-dev/`). Type `help` at its console
 (`--console`) for `status`, `players`, `kick`, `joincode`, `quit`. `--relay local` runs a relay

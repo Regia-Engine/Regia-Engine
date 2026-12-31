@@ -535,6 +535,7 @@ mod tests {
             url: format!("https://example.test/{project}"),
             licence: "MIT".into(),
             copyright: format!("Copyright (c) {project} contributors"),
+            licence_text: None,
             commit: commit.into(),
             files_from: vec![format!("src/{project}.rs")],
             files_to: files_to.iter().map(|s| (*s).to_string()).collect(),

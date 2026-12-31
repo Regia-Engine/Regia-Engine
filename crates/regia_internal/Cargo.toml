@@ -1,0 +1,195 @@
+[package]
+name = "regia_internal"
+description = "Engine umbrella: re-exports, prelude, DefaultPlugins and run(). The public regia crate re-exports this crate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+regia_core = { workspace = true }
+regia_ecs = { workspace = true }
+regia_app = { workspace = true }
+# `window`, `devices` and the framework's `client` come with the feature `client` below: a server build
+# links none of them (spec 76 § 2.1, ADR-1886).
+regia_platform = { path = "../regia_platform", default-features = false }
+regia_input = { path = "../regia_input", default-features = false }
+regia_asset = { workspace = true }
+regia_scene = { workspace = true }
+regia_world = { workspace = true }
+regia_render = { workspace = true, optional = true }
+regia_physics = { workspace = true }
+# Non-authoritative tier-1 GPU physics (spec 146, ADR-15690); off by default.
+regia_phys_gpu = { workspace = true, optional = true }
+regia_2d = { workspace = true, optional = true }
+regia_audio = { workspace = true, optional = true }
+regia_animation = { workspace = true }
+regia_ui = { workspace = true, optional = true }
+# The quick layer: `regia::quick::{sketch, app}`, `Quick`, immediate `Draw` (survey catalogue #1-#6).
+regia_quick = { workspace = true, optional = true }
+regia_framework = { path = "../regia_framework", default-features = false }
+# The packaged-media index (`media_index.ron`, ADR-5441): serde/ron are workspace-core already.
+serde = { workspace = true }
+ron = { workspace = true }
+regia_telemetry = { workspace = true, optional = true }
+tracing = { workspace = true }
+regia_agent = { workspace = true, optional = true }
+# Steamworks integration (specs/24); desktop-only, off by default.
+regia_steam = { workspace = true, optional = true }
+# Opt-in crash + match-log upload (specs/21 § 5); off by default, the `crash` feature turns it on with https.
+regia_crash = { workspace = true, optional = true }
+# Signed update manifests and safe archive unpacking for a game's own self-update (ADR-14442); off by default.
+regia_update = { workspace = true, optional = true }
+regia_net = { workspace = true, optional = true }
+# Procedural content graphs and generators (specs/62, 63); `procgen` feature, default on.
+regia_procgen = { workspace = true, optional = true }
+# OpenXR head-mounted displays (specs/58); off by default.
+regia_xr = { workspace = true, optional = true }
+# Particle liquid (PIC/FLIP, whitewater, `.fluidcache`, ADR-2441); off by default.
+regia_fluid = { workspace = true, optional = true }
+# Video playback (specs/50, ADR-1670); off by default.
+regia_media = { workspace = true, optional = true }
+# Embedded Lua 5.1 or Luau for mods (specs/84, ADR-1751, ADR-15578); off by default. The only crate
+# with the script VM. `default-features = false` so `luau` does not also turn on `lua51`.
+# A path dependency so `default-features = false` holds (a workspace dependency keeps its defaults).
+regia_script_lua = { path = "../regia_script_lua", optional = true, default-features = false, features = ["ecs"] }
+# Simulation plugins of the `server` build (spec 76 § 2).
+regia_ai = { path = "../regia_ai", default-features = false, optional = true }
+regia_kit = { workspace = true, optional = true }
+regia_nav = { workspace = true, optional = true }
+
+[features]
+# Live asset reload in dev runs (`regia run --dev`, specs/12 § 8): the asset plugin watches the
+# cooked cache and the sources the runtime reads. Never in shipping builds (`regia package`).
+dev-assets = ["regia_asset/dev-assets", "regia_render?/dev-assets"]
+# Windows DX12 fallback backend: shaders compile with the statically linked DXC (Shader Model 6).
+static-dxc = ["client", "regia_render/static-dxc"]
+# The agent protocol server (specs/23 § 2). On for dev builds; shipping builds turn default features off
+# (packaging, M16) unless the game opts in. `regia_agent` needs the client crates, so a server built
+# with it (`regia server --agent`, a playtest profile) links them too (ADR-1886).
+# `ui` installs `regia_ui::UiPlugin` into [`DefaultPlugins`] (runtime game UI, specs/18).
+default = ["client", "agent", "functional-tests", "ui", "quick", "procgen"]
+# Everything a player's machine needs: the window, rendering, audio, 2D, telemetry, input devices and the
+# framework's client modules. Off only in a dedicated-server build (`server`, spec 76 § 2).
+client = [
+    "dep:regia_render",
+    "dep:regia_2d",
+    "dep:regia_audio",
+    "dep:regia_telemetry",
+    "regia_platform/window",
+    "regia_input/devices",
+    "regia_framework/client",
+    "regia_ai?/debug_draw",
+]
+# The dedicated-server build (spec 76 § 2): `regia::run` hosts the game headless under
+# `regia_net::server_host`. Build it with `--no-default-features --features server`.
+server = ["net", "dep:regia_ai", "regia_ai/net", "dep:regia_nav"]
+agent = ["client", "dep:regia_agent", "functional-tests"]
+# In-level functional tests (`regia::framework::functional`, specs/41 § 9); dev and test only. The agent
+# protocol's `functest.*` needs it, so a shipping profile turns both off.
+functional-tests = ["regia_framework/functional-tests"]
+# The DCC scene feed (specs/60 § 3): dev builds only, never default and never in a shipping profile.
+dcc-feed = ["agent", "regia_agent/dcc-feed"]
+ui = ["client", "dep:regia_ui"]
+# `quick` re-exports `regia_quick` as `regia::quick` with a `run()` for quick apps (needs `ui` for text).
+quick = ["ui", "dep:regia_quick"]
+# `steam` re-exports `regia_steam` as `regia::steam` (specs/24, docs/03 § 5) without the Steamworks
+# SDK: every Steam call reports Steam unavailable. A shipping Steam game turns on `steamworks` instead.
+steam = ["client", "dep:regia_steam"]
+# `steamworks` is `steam` plus the real Steamworks client (`regia_steam/steamworks`, ADR-14452). The
+# build needs `STEAM_SDK_LOCATION`; Android builds it as a no-op (`steamworks` is target-gated there).
+steamworks = ["steam", "regia_steam/steamworks"]
+# `lua` re-exports `regia_script_lua` as `regia::lua`: sandboxed Lua 5.1 mods (specs/84, ADR-1751).
+lua = ["dep:regia_script_lua", "regia_script_lua/lua51"]
+# `luau` re-exports the same crate built on Luau (ADR-15578). Not combined with `lua`: mlua builds
+# one VM, and `regia_script_lua`'s build script rejects both dialects.
+luau = ["dep:regia_script_lua", "regia_script_lua/luau"]
+# `logic` re-exports `regia_ai` as `regia::ai` and adds `regia::logic_bridge` (spec 102 § 13 P3, ADR-7268): the
+# logic-graph tasks and routes for the sequencer and cues (`client`), Lua mods (`lua`) and the net layer (`net`).
+logic = ["dep:regia_ai"]
+# `kit` re-exports `regia_kit` as `regia::kit` (spec 143 § 4.2): the gameplay kit's components, `kit::` actions
+# and `regia_kit::api`, on top of `logic`.
+kit = ["logic", "dep:regia_kit"]
+# `crash` re-exports `regia_crash` as `regia::crash` (specs/21 § 5) with its `tls` transport (ureq,
+# rustls with the `ring` provider, webpki-roots), so a game's own https:// endpoint works (ADR-14452).
+crash = ["dep:regia_crash", "regia_crash/tls"]
+# `update` re-exports `regia_update` as `regia::update` (ADR-14442, ADR-14791, ADR-14850): manifest verification,
+# the release decision, the update check, staging and the journaled install, and `UpdatePlugin`. Off by default
+# and not part of `client`.
+update = ["dep:regia_update"]
+# `procgen` re-exports `regia_procgen` as `regia::procgen` and adds `ProcGenPlugin` to
+# [`DefaultPlugins`] (specs/62 § 13). Its `pipeline` feature (file writing) stays off in games.
+procgen = ["dep:regia_procgen"]
+# `physics2d` enables rapier2d bodies in `regia::physics::physics2d` (specs/22 § T2.10); off by default.
+physics2d = ["regia_physics/physics2d"]
+# `frame-gen`: FSR 3 frame generation in the renderer (ADR-514, ADR-2067); off by default.
+frame-gen = ["client", "regia_render/frame-gen"]
+# `dlss`: DLSS Super Resolution through NGX (ADR-2002); links the NGX SDK when DLSS_SDK is set at
+# build time, otherwise a stub that reports `not_bundled`. Off by default.
+dlss = ["client", "regia_render/dlss"]
+xess = ["client", "regia_render/xess"]
+# `metalfx`: Apple MetalFX upscaling (ADR-16909); macOS only, `not_bundled` elsewhere. Off by default.
+metalfx = ["client", "regia_render/metalfx"]
+# `upstream-wgpu-hal`: build on the crates.io wgpu-hal and naga when the game's root Cargo.toml lacks the
+# engine's `[patch.crates-io]` table (regia_render's feature, ADR-14772). Without the table and without this
+# feature a native build stops with `engine_patch_table_missing`; `regia upgrade-project --write` adds the
+# table. With it the vendored fixes (DX12 shader disk cache, backend fixes) are absent. Off by default.
+upstream-wgpu-hal = ["regia_render?/upstream-wgpu-hal"]
+# `net` re-exports `regia_net` as `regia::net` (specs 70-71, ADR-1643): client-server replication.
+net = ["dep:regia_net", "regia_framework/net"]
+# `voice-net` carries voice chat over the net runtime (`regia::net::voice`, specs/59, ADR-1911); off by default.
+voice-net = ["net", "regia_net/voice"]
+# `xr` re-exports `regia_xr` as `regia::xr` (OpenXR, specs/58, ADR-1676); off by default. Add
+# `regia::xr::XrPlugin` to the app yourself; nothing installs it.
+xr = ["dep:regia_xr"]
+# `fluid` re-exports `regia_fluid` as `regia::fluid` with its `draw` feature (the surface and whitewater as
+# `MeshRenderer`s, ADR-2441) and its `physics` feature (rigid-body coupling, ADR-2577); off by default. Add
+# `regia::fluid::FluidPlugin` (and `regia::fluid::coupling::FluidPhysicsPlugin`) to the app yourself.
+fluid = ["client", "dep:regia_fluid", "regia_fluid/draw", "regia_fluid/physics"]
+# `media` re-exports `regia_media` as `regia::media` (video playback, specs/50, ADR-1670); off by default.
+media = ["dep:regia_media", "regia_framework/media"]
+# `media-codecs` adds the AV1, Opus and Vorbis decoders to `regia::media` (regia_media `video`, ADR-1593,
+# ADR-1869); off by default (compile time, and the AV1 patent-grant counsel question of ADR-1593 § 3).
+media-codecs = ["media", "regia_media/video"]
+# `media-codecs-asm` adds the x86 AV1 assembly (3.7 to 5.3 times faster, ADR-1869 § 2). Needs `nasm` on PATH, so
+# plain builds stay without it; release builds of a game that plays AV1 turn it on.
+media-codecs-asm = ["media-codecs", "regia_media/av1-nasm"]
+# `media-encode` adds the offline AV1/Opus WebM encoder (`regia::media::encode`, render-out format `webm`,
+# `regia media encode`; ADR-3369). For render-out and tools only, never a shipped game's runtime path; off by default.
+media-encode = ["media", "regia_media/media-encode", "regia_agent?/media-encode"]
+# `content-http`: `https://` content-chunk sources (ureq + rustls, specs/40 § 2.6, ADR-1876); off by
+# default. `http://` sources need no feature.
+content-http = ["regia_asset/content-http"]
+# `content-signing`: Ed25519 checks of fetched content manifests (ring, ADR-2710); `content-http`
+# turns it on. Without it a game that trusts signing keys refuses every fetched manifest.
+content-signing = ["regia_asset/content-signing"]
+# `voice-opus` makes voice chat speak Opus (`regia::media::voice_opus`, specs/59, ADR-1593, ADR-1911); off by default.
+voice-opus = ["media", "regia_media/voice-opus"]
+# `voice-denoise-rnn` makes voice chat's `strong` noise suppression run its recurrent network (specs/59, ADR-16837); off by default.
+voice-denoise-rnn = ["client", "regia_audio/voice-denoise-rnn"]
+# `explosion-fx`: the crash effect layers and the ground-shock camera shake of `regia::framework::explosion` (ADR-2430); off by default.
+explosion-fx = ["client", "regia_framework/explosion-fx"]
+# `destruction-fx`: sound cues, VFX systems and decals of `regia::framework::destruction_fx` tables (ADR-2734); off by default.
+destruction-fx = ["client", "regia_framework/destruction-fx"]
+# `accesskit`: the screen-reader OS bridge (AccessKit adapters for AT-SPI, UI Automation and
+# NSAccessibility, ADR-1998); off by default. Needs `ui`.
+accesskit = ["ui", "regia_ui/accesskit"]
+# `net-quic`: QUIC datagrams (RFC 9221) as a regia_net socket (ADR-3970). Off by default.
+net-quic = ["net", "regia_net/net-quic"]
+# `tracy`: streams engine `tracing` spans to the external Tracy Profiler GUI (v0.14.1, ADR-14637, ADR-14889). Off by default.
+tracy = ["regia_core/tracy"]
+# `experimental_gpu_physics`: non-authoritative tier-1 GPU physics (spec 146, ADR-15690). Off by default.
+experimental_gpu_physics = [
+    "client",
+    "dep:regia_phys_gpu",
+    "regia_phys_gpu/experimental_gpu_physics",
+    "regia_agent?/experimental_gpu_physics",
+]
+
+[dev-dependencies]
+# Unit tests in src/ (startup marks, server temp dirs). Integration tests stay on the facade.
+regia_test_utils = { workspace = true }

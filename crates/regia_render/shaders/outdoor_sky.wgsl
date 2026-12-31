@@ -57,7 +57,9 @@ struct SkyGpu {
     // every entry as before.
     cloud: vec4<f32>,
     // x = the overcast factor the sky's share of the ground light takes under the layer
-    // (ADR-321's rule; 0 leaves it). yzw unused. Read only under `cloud.w`.
+    // (ADR-321's rule; 0 leaves it), read only under `cloud.w`. y = the moonlit air's horizon
+    // luminance (cd/m², `night_air`; 0 = no night light), z = 1 when that light is the sky
+    // body (`body_dir`). w unused.
     cloud_air: vec4<f32>,
     // The light on flat ground under a clear sky, the sun's share and the sky's (rgb, irradiance
     // / π; `ground_light`, atmosphere.rs): the air's multiple scattering follows it under the
@@ -69,6 +71,10 @@ struct SkyGpu {
     // toward the sun (xyz) and the scene's exposure multiplier (w); the sun's colour × illuminance
     // (rgb) and the sky scale for the sky in-scatter colour (w, 0 = the flat colour).
     linear_fog: array<vec4<f32>, 3>,
+    // A lightning flash over the sky background (`sky_flash_rows`): radiance (rgb, cd/m²) and
+    // the weight of its lobe toward the source (w), then toward the source (xyz) and the lobe's
+    // power (w). All zero adds nothing.
+    flash: array<vec4<f32>, 2>,
 }
 
 @group(0) @binding(0) var<uniform> u: SkyGpu;
@@ -97,6 +103,16 @@ fn vs_fullscreen(@builtin(vertex_index) id: u32) -> VsOut {
     let x = select(-1.0, 3.0, id == 1u);
     let y = select(-1.0, 3.0, id == 2u);
     return VsOut(vec4<f32>(x, y, 0.0, 1.0));
+}
+
+// Full-screen triangle at the far plane (z = 1.0) for inline depth-tested sky inside the
+// forward pass: hardware depth compare Equal against cleared 1.0 depth avoids a separate
+// HDR pass and early-Z rejects every opaque pixel.
+@vertex
+fn vs_fullscreen_far(@builtin(vertex_index) id: u32) -> VsOut {
+    let x = select(-1.0, 3.0, id == 1u);
+    let y = select(-1.0, 3.0, id == 2u);
+    return VsOut(vec4<f32>(x, y, 1.0, 1.0));
 }
 
 fn view_from_uv(uv: vec2<f32>) -> vec3<f32> {
@@ -232,21 +248,28 @@ fn star_field(view: vec3<f32>, peak: f32) -> vec3<f32> {
     return tint * (bright * shape);
 }
 
-// Moonlit air only. Hillaire's tables have no moon. Drawn while the sun is below
-// the horizon and the view is above the star cutoff, including on a ray that
-// meets the ground: this glow is the air between the camera and the surface.
+// Moonlit air only. Hillaire's tables have no moon. Drawn while the view is above the
+// star cutoff, including on a ray that meets the ground: this glow is the air between
+// the camera and the surface. Its horizon luminance (`cloud_air.y`, cd/m²) is the
+// sky body's light scaled like the daylit air (`night_air_luminance`, outdoor.rs), so
+// a sky without a light-giving body adds nothing. It fades in over the sun's descent
+// from the horizon to the end of civil twilight, so the crossing does not step; the
+// lobe sits around the body (`cloud_air.z` = 1) or opposite the sun.
 fn night_air(view: vec3<f32>, radiance: vec3<f32>) -> vec3<f32> {
-    if (u.stars.w > 0.5 || u.sun.y >= -0.02 || view.y <= -0.02) {
+    let level = u.cloud_air.y * (1.0 - smoothstep(-0.12, -0.02, u.sun.y));
+    if (u.stars.w > 0.5 || level <= 0.0 || view.y <= -0.02) {
         return radiance;
     }
     let elev = max(view.y, 0.0);
     let horizon = exp(-elev * 7.0);
-    var out = radiance + vec3<f32>(0.45, 0.62, 1.15) * (600.0 * horizon);
+    // Unit-luminance tints: the horizon glow and the brighter lobe around the light.
+    var out = radiance + vec3<f32>(0.726, 1.0, 1.855) * (level * horizon);
     let flat = vec3<f32>(-u.sun.x, 0.0, -u.sun.z);
     let az = select(vec3<f32>(0.0, 0.0, 1.0), normalize(flat), length(flat) > 1e-3);
-    let moon = normalize(az * 0.98 + vec3<f32>(0.0, 0.22, 0.0));
+    let opposite = normalize(az * 0.98 + vec3<f32>(0.0, 0.22, 0.0));
+    let moon = select(opposite, normalize(u.body_dir.xyz), u.cloud_air.z > 0.5);
     let lobe = pow(max(dot(view, moon), 0.0), 12.0);
-    out += vec3<f32>(0.55, 0.70, 1.15) * (900.0 * lobe * max(horizon, 0.35));
+    out += vec3<f32>(0.786, 1.0, 1.643) * (1.5 * level * lobe * max(horizon, 0.35));
     return out;
 }
 
@@ -263,7 +286,9 @@ fn add_night(view: vec3<f32>, radiance: vec3<f32>) -> vec3<f32> {
     if (u.sun.y >= -0.02 || view.y <= -0.02) {
         return air;
     }
-    return air + star_field(view, 60000.0);
+    // The same twilight ramp as `night_air`: the stars come in as the sun sinks instead of
+    // stepping on at the cutoff.
+    return air + star_field(view, 60000.0) * (1.0 - smoothstep(-0.12, -0.02, u.sun.y));
 }
 
 // A lit sphere of angular radius `dir_radius.w` toward `dir_radius.xyz`: Lambert from
@@ -800,17 +825,40 @@ fn fs_sky_hdr(in: VsOut) -> @location(0) vec4<f32> {
     }
     let uv = in.pos.xy / max(vec2<f32>(u.camera.w, u.misc.w), vec2<f32>(1.0));
     let view = view_from_uv(uv);
+    let sky = physical_sky(view) + sky_flash(view);
+    return vec4<f32>(linear_fog_over_sky(view, sky) * hdr_scale(), 1.0);
+}
+
+// A lightning flash's radiance toward `view`: the even glow of the lit cloud and air, plus a
+// lobe toward the bolt (`u.flash`; zero rows add nothing).
+fn sky_flash(view: vec3<f32>) -> vec3<f32> {
+    let lobe = pow(max(dot(view, u.flash[1].xyz), 0.0), max(u.flash[1].w, 1.0));
+    return u.flash[0].rgb * (1.0 + u.flash[0].w * lobe);
+}
+
+// Inline variant of `fs_sky_hdr` drawn inside the forward render pass with hardware
+// `depth_compare = Equal` at `z = 1.0` (`vs_fullscreen_far`), so `scene_depth` stays
+// attached as the depth buffer and is not sampled here.
+@fragment
+fn fs_sky_hdr_inline(in: VsOut) -> @location(0) vec4<f32> {
+    let uv = in.pos.xy / max(vec2<f32>(u.camera.w, u.misc.w), vec2<f32>(1.0));
+    let view = view_from_uv(uv);
     return vec4<f32>(linear_fog_over_sky(view, physical_sky(view)) * hdr_scale(), 1.0);
 }
 
-// The forward pass fogs every surface by a linear band under this sky, and its `fs_sky` (not
-// drawn here) fogs the analytic sky at the far plane: the same amount toward the same colour as
-// its `weather_inscatter` (the flat fog colour over the exposure, or the horizon haze tinted by
-// the fog's hue), so past the band's end surfaces and sky meet.
+// Applies either the underwater water column (`linear_fog[0].w < 0.0`, per-channel Beer-Lambert
+// transmittance in `linear_fog[1].xyz`, ADR-14253) or the linear distance fog band (`w > 0.0`,
+// ADR-11442) over the sky background. When `w == 0.0` (including airless mode, ADR-14253) the sky
+// radiance returns unchanged.
 fn linear_fog_over_sky(view: vec3<f32>, radiance: vec3<f32>) -> vec3<f32> {
     let amount = u.linear_fog[0].w;
-    if (amount <= 0.0) {
+    if (amount == 0.0) {
         return radiance;
+    }
+    if (amount < 0.0) {
+        let uw_color = u.linear_fog[0].rgb / max(u.linear_fog[1].w, 1e-8);
+        let transmittance = clamp(u.linear_fog[1].xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+        return mix(uw_color, radiance, transmittance);
     }
     let color = u.linear_fog[0].rgb;
     var fog = color / max(u.linear_fog[1].w, 1e-8);

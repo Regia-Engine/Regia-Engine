@@ -88,8 +88,8 @@ impl VisBufferPass {
                 stats.bands_total[band] += 1;
                 stats.bands_resident[band] += u32::from(band >= m.step);
             }
-            for band in 0..m.plan.band_count() {
-                match &m.band_ram[band] {
+            for ram in m.band_ram.iter().take(m.plan.band_count()) {
+                match ram {
                     BandRam::Disk => stats.bands_on_disk += 1,
                     BandRam::Reading => {
                         stats.bands_loading += 1;
@@ -1177,7 +1177,7 @@ fn plan_ram_bytes(plan: &MeshPlan, mesh: &MeshletMesh) -> u64 {
 mod tests {
     use super::*;
     use crate::ShadowCast;
-    use crate::visbuffer::residency::{ABSENT_ERROR, ResidencyView};
+    use crate::visbuffer::residency::{ABSENT_ERROR, ResidencyView, u32_index_range};
 
     /// A dense rock (a UV sphere) and its cooked cluster DAG.
     fn rock() -> (Vec<LabVertex>, Vec<u32>, Arc<MeshletMesh>) {
@@ -1337,12 +1337,10 @@ mod tests {
                 for &c in clusters {
                     let m = &self.meshlets[c as usize];
                     lists.extend_from_slice(
-                        &self.sections.vertices
-                            [m.vertex_offset as usize..(m.vertex_offset + m.vertex_count) as usize],
+                        &self.sections.vertices[u32_index_range(m.vertex_offset, m.vertex_count)],
                     );
                     tris.extend_from_slice(
-                        &self.sections.triangles
-                            [m.triangle_offset as usize..(m.triangle_offset + m.triangle_count) as usize],
+                        &self.sections.triangles[u32_index_range(m.triangle_offset, m.triangle_count)],
                     );
                 }
                 crate::visbuffer::BandDelivery {

@@ -12,8 +12,7 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -21,6 +20,9 @@ use ndk::looper::{ForeignLooper, ThreadLooper};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::frame_pacing::VsyncTicks;
+use crate::platform::vsync_worker::{
+    LooperStep, PreparedWorker, VsyncFlags, VsyncWorker, VsyncWorkerBackend, WakeHandle, start_worker,
+};
 
 /// `AChoreographer_frameCallback64`. On the 64-bit ABIs this crate targets, `long` is 64 bits, so
 /// the older `AChoreographer_frameCallback` has the same signature.
@@ -83,10 +85,10 @@ unsafe fn choreographer_from(get_instance: *mut c_void, post: *mut c_void) -> Ch
     }
 }
 
-#[derive(Default)]
-struct Flags {
-    active: AtomicBool,
-    stop: AtomicBool,
+impl WakeHandle for ForeignLooper {
+    fn wake(&self) {
+        ForeignLooper::wake(self);
+    }
 }
 
 /// What the frame callback reads. Lives on the thread's stack for as long as its looper runs, and
@@ -95,19 +97,22 @@ struct Poster {
     api: Choreographer,
     instance: *mut c_void,
     ticks: Arc<VsyncTicks>,
-    flags: Arc<Flags>,
+    flags: Arc<VsyncFlags>,
     posted: Cell<bool>,
 }
 
 impl Poster {
     /// Asks for the next vsync, once, while the app is in the foreground.
     fn post(&self) {
-        if self.posted.get() || !self.flags.active.load(Ordering::Acquire) {
+        if self.posted.get()
+            || self.flags.stop.load(Ordering::Acquire)
+            || !self.flags.active.load(Ordering::Acquire)
+        {
             return;
         }
         self.posted.set(true);
         // SAFETY: `instance` came from this thread's `AChoreographer_getInstance`, and `self` stays
-        // alive and in place until the looper stops running callbacks (see `vsync_loop`).
+        // alive and in place until the looper stops running callbacks (see `AndroidPrepared`).
         unsafe {
             (self.api.post)(
                 self.instance,
@@ -128,6 +133,9 @@ unsafe extern "C" fn on_frame(frame_time_nanos: i64, data: *mut c_void) {
     // SAFETY: the function's contract. A shared reference is enough: `posted` is a `Cell`, and this
     // thread is the only one that reaches the `Poster`.
     let poster = unsafe { &*data.cast::<Poster>() };
+    if poster.flags.stop.load(Ordering::Acquire) {
+        return;
+    }
     // The delivery time goes with the tick, so the trace shows how late the compositor's
     // callback came (ADR-5461).
     poster
@@ -137,68 +145,81 @@ unsafe extern "C" fn on_frame(frame_time_nanos: i64, data: *mut c_void) {
     poster.post();
 }
 
-fn vsync_loop(
+struct AndroidLooperStep<'a> {
+    looper: ThreadLooper,
+    poster: &'a Poster,
+}
+
+impl LooperStep for AndroidLooperStep<'_> {
+    fn post_if_active(&mut self) {
+        self.poster.post();
+    }
+
+    fn poll_once(&mut self) -> Result<(), String> {
+        self.looper
+            .poll_once()
+            .map(|_| ())
+            .map_err(|err| format!("{err:?}"))
+    }
+}
+
+struct AndroidPrepared {
+    api: Choreographer,
+    instance: *mut c_void,
+    ticks: Arc<VsyncTicks>,
+    looper: ThreadLooper,
+}
+
+impl PreparedWorker for AndroidPrepared {
+    fn run_with<R>(self, flags: &Arc<VsyncFlags>, drive: impl FnOnce(&mut dyn LooperStep) -> R) -> R {
+        let poster = Poster {
+            api: self.api,
+            instance: self.instance,
+            ticks: self.ticks,
+            flags: Arc::clone(flags),
+            posted: Cell::new(false),
+        };
+        let mut step = AndroidLooperStep {
+            looper: self.looper,
+            poster: &poster,
+        };
+        drive(&mut step)
+    }
+}
+
+struct AndroidBackend {
     api: Choreographer,
     ticks: Arc<VsyncTicks>,
-    flags: Arc<Flags>,
-    ready: mpsc::Sender<Option<(ForeignLooper, i32)>>,
-) {
-    let looper = ThreadLooper::prepare();
-    // SAFETY: called on a thread with a prepared looper, as the NDK asks.
-    let instance = unsafe { (api.get_instance)() };
-    if instance.is_null() {
-        let _ = ready.send(None);
-        return;
-    }
-    let thread_id = super::perf_hint::current_thread_id();
-    if ready
-        .send(Some((looper.as_foreign().clone(), thread_id)))
-        .is_err()
-    {
-        return;
-    }
-    let poster = Poster {
-        api,
-        instance,
-        ticks,
-        flags,
-        posted: Cell::new(false),
-    };
-    while !poster.flags.stop.load(Ordering::Acquire) {
-        poster.post();
-        if let Err(err) = looper.poll_once() {
-            tracing::warn!(target: "regia_platform", "vsync thread: looper error ({err:?})");
-            return;
+}
+
+impl VsyncWorkerBackend for AndroidBackend {
+    type Wake = ForeignLooper;
+    type Prepared = AndroidPrepared;
+
+    fn prepare(self) -> Option<(Self::Wake, i32, Self::Prepared)> {
+        let looper = ThreadLooper::prepare();
+        // SAFETY: called on a thread with a prepared looper, as the NDK asks.
+        let instance = unsafe { (self.api.get_instance)() };
+        if instance.is_null() {
+            return None;
         }
+        let thread_id = super::perf_hint::current_thread_id();
+        let wake = looper.as_foreign().clone();
+        Some((
+            wake,
+            thread_id,
+            AndroidPrepared {
+                api: self.api,
+                instance,
+                ticks: self.ticks,
+                looper,
+            },
+        ))
     }
 }
 
 /// The running vsync thread (`platform/mod.rs` seam).
-pub(crate) struct VsyncThread {
-    looper: ForeignLooper,
-    flags: Arc<Flags>,
-    thread_id: i32,
-}
-
-impl VsyncThread {
-    /// The kernel id of the vsync thread, for the frame loop's performance hint session.
-    pub(crate) fn thread_id(&self) -> Option<i32> {
-        Some(self.thread_id)
-    }
-
-    /// Starts or stops the ticks. A stopped thread sleeps in its looper.
-    pub(crate) fn set_active(&self, active: bool) {
-        self.flags.active.store(active, Ordering::Release);
-        self.looper.wake();
-    }
-}
-
-impl Drop for VsyncThread {
-    fn drop(&mut self) {
-        self.flags.stop.store(true, Ordering::Release);
-        self.looper.wake();
-    }
-}
+pub(crate) type VsyncThread = VsyncWorker<ForeignLooper>;
 
 /// Starts the `regia-vsync` thread feeding `ticks`, or `None` when the NDK has no choreographer
 /// or the thread cannot start; frames then fall back to the software cap.
@@ -207,31 +228,7 @@ pub(crate) fn start_vsync_thread(ticks: Arc<VsyncTicks>) -> Option<VsyncThread> 
         tracing::info!(target: "regia_platform", "frame pacing: no AChoreographer; software pacing");
         return None;
     };
-    let flags = Arc::new(Flags::default());
-    let thread_flags = flags.clone();
-    let (ready, started) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("regia-vsync".to_owned())
-        .spawn(move || vsync_loop(api, ticks, thread_flags, ready));
-    if let Err(err) = spawned {
-        tracing::warn!(target: "regia_platform", "frame pacing: cannot start the vsync thread: {err}");
-        return None;
-    }
-    match started.recv_timeout(START_TIMEOUT) {
-        Ok(Some((looper, thread_id))) => Some(VsyncThread {
-            looper,
-            flags,
-            thread_id,
-        }),
-        Ok(None) => {
-            tracing::warn!(target: "regia_platform", "frame pacing: no choreographer on the vsync thread");
-            None
-        }
-        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-            tracing::warn!(target: "regia_platform", "frame pacing: the vsync thread did not start");
-            None
-        }
-    }
+    start_worker("regia-vsync", AndroidBackend { api, ticks }, START_TIMEOUT)
 }
 
 /// `CLOCK_MONOTONIC`, the clock of Choreographer's `frameTimeNanos`.
@@ -320,7 +317,7 @@ mod tests {
     /// asks for the next one while the app is in the foreground, and stops asking in the background.
     #[test]
     fn a_frame_callback_ticks_and_posts_the_next_one_only_in_the_foreground() {
-        let flags = Arc::new(Flags::default());
+        let flags = Arc::new(VsyncFlags::default());
         flags.active.store(true, Ordering::Release);
         let ticks = VsyncTicks::new();
         let poster = Poster {

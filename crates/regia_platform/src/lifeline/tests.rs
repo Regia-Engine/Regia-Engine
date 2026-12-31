@@ -169,7 +169,12 @@ fn exit_entry_points_preserve_the_selected_modes_budget() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
 #[test]
 fn quit_signals_set_the_same_flag_and_refuse_another_owner() {
     const CHILD: &str = "REGIA_LIFELINE_SIGNAL_CHILD";

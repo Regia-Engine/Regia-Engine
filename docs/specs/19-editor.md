@@ -23,7 +23,7 @@ compiler and engine build with the game dylib (`specs/20`).
 ## 2. Layout and panels
 Dockable with `egui_dock`; default layout saved in `.regia/editor_layout.ron` per project; "Reset layout".
 The user's default layout, the editor preferences and the keymap live in the user config directory
-(`editor_layout.ron` at `format_version` 2 since ADR-2771, `editor_prefs.ron` and `editor_keymap.ron` at 1); a project opens with its own
+(`editor_layout.ron` at `format_version` 4, saving utility panels as `utility:<id>`, per-tool views as `tool:<id>` and extension panels as `ext:<id>` since ADR-15350; `editor_prefs.ron` at 1, `editor_keymap.ron` at 2 since ADR-16754); a project opens with its own
 layout, else the user's default, else the built-in one (ADR-2321, `book/agents/editor-preferences.md`).
 World Settings (Edit ▸ World settings…) edits the current level's `LevelSettings`, undoable and saved with the level, and
 the Output Log's `file:line` and asset paths are links; the code editor command is a preference only the owner sets
@@ -126,6 +126,11 @@ every menu open and compares), and the Play menu draws Compile.
   ones (the Outliner eye, a parked layer, the editor-only hide), locked ones, editor-internal ones and part
   entities. Select descendants (`selection.descendants`, `editor.select_descendants`) adds every such
   descendant of the selection and keeps the primary. All three are selection changes, not undo steps.
+- Grow region select (ADR-16820): the viewport toolbar's Grow select tool grows a group from one seed (a terrain
+  cell, a scatter instance, a grid block or a splat) over connected neighbors. A label change, a height step, a
+  normal angle or a distance from the seed stops it; each rule can be off, and equal input gives equal members.
+  A drag moves, rotates or scales the group, or a copy of it, with a live preview and one undo step per gesture.
+  Escape cancels the gesture. Agent surface: `editor.select_grow`, `editor.grow_transform`.
 
 ## 4. Play in editor
 - **Play** (Alt+P / toolbar): serialize edit world (in-memory postcard via reflection) → build play world
@@ -168,6 +173,9 @@ Calls the same code as `regia new`.
 
 ## 7. Robustness
 - Autosave (every 5 min default) to `.regia/autosave/`; crash recovery prompt on next launch.
+- A lost GPU device, or a renderer panic over one, saves every unsaved document into
+  `recovery/<project>-<n>` in the editor's settings folder and starts the editor again on the same
+  backend. A second loss within 120 s of that start saves and ends it (ADR-16809).
 - Panics inside game code during PIE: caught at the script/system boundary with `catch_unwind` where
   possible (scripts, game systems run in `catch_unwind` wrappers in editor builds only), stop PIE, log the
   panic with backtrace; editor stays alive. Panics that cannot be caught (abort, segfault in unsafe
@@ -184,22 +192,93 @@ Calls the same code as `regia new`.
   (incremental build) with state preserved; import → place → play loop works without restarting.
 
 ## 9. Editor tools (ADR-1523)
-- An **editor tool** is an out-of-process program described by `<id>.tool.toml` (format 1): how to
-  launch it, the scope of its token (permission names and method patterns), the methods it provides
-  and its panel title and link. Manifests are read from `<project>/.regia/tools/`, `<user dir>/tools/`
-  and `REGIA_TOOL_PATH`, first id wins; invalid ones are listed with their error. `autostart` is
-  honored only outside the project.
+- An **editor tool** is an out-of-process program described by `<id>.tool.toml` (format 1, and format 2
+  for the optional `[requires]` table and the `[launch]` keys `restart`, `heartbeat_secs` and `limits`): how to launch it, the scope of its token (permission names and
+  method patterns), the methods it provides and its panel title and link. Manifests are read from
+  `<project>/.regia/tools/`, `<user dir>/tools/`, then `[[editor_tool]]` files of enabled out-of-process
+  add-ons, then `REGIA_TOOL_PATH`. The first id wins, so a project or user file overrides a packaged
+  copy. Invalid ones are listed with their error. `autostart` is honored only outside the project.
+  Format 2 `[requires] regia` is a semver range. A packaged add-on uses its `[engine]` window instead.
+  Outside that range or window the tool stays listed and is not launchable, with one plain reason
+  (`tool_version_range`). The child environment includes `REGIA_EDITOR_VERSION`. A format-1 file that
+  sets a format-2 key is refused; format 1 without one is unchanged (ADR-15361, ADR-15345,
+  `docs/formats/editor-tool-manifest.md`).
 - **Launch** mints a scoped token per launch on a second loopback listener (the master token is never
   given out) and passes it in the child's environment only; exit, stop and editor close revoke it.
 - **`Panel::Tool`** (the Tools tab) lists the tools with launch/stop, and for the selected tool its
   tasks (progress events), its declarative view (heading, label, value, progress, button, link,
-  separator), its log and its provided methods.
+  separator), its log and its provided methods, plus **Open in tab** to dock the tool on its own.
+- **`Panel::ToolView(id)`** (ADR-15350) draws one out-of-process tool's view in its own dock tab,
+  opened from the Tools tab, **Window ▸ Tools**, or `editor.tool_view_open`, and saved in
+  `editor_layout.ron` as `tool:<id>`. When a restored layout references a missing tool, the tab
+  remains in place and draws a "not installed" stub with Refresh and Open Extensions controls.
+- **Start on project open** (ADR-15350): `Regia.toml [extensions] start_on_open` lists add-on or
+  tool ids to launch when the project opens (`editor.addon_start_on_open_get`,
+  `editor.addon_start_on_open_set`). Only installed (user-level or packaged) add-ons start;
+  manifests stored in `<project>/.regia/tools/` are always refused, and safe mode skips every entry.
 - **Proxy:** agents call provided methods with `editor.tool_call`; the tool takes work with
   `editor.tool_poll` and answers with `editor.tool_reply`. Progress is `editor.tool_progress`, also an
   `events.read` record. The full surface is `book/agents/editor-tools.md`.
 - Acceptance: a real child launched from a manifest connects with its token, is refused outside its
   scope, sets its view, reports progress, answers a proxied call and an error, takes a click, and exits
   on stop with its token revoked (`crates/regia_editor/tests/tools_e2e.rs`).
+- **Grant (ADR-15362):** the first launch, in a project, of a tool whose manifest asks for a
+  permission other than `read` shows those permissions and method patterns in plain words. The yes
+  or no is stored in `<project>/.regia/tool-grants.toml` (the project state directory), not in the
+  tool manifest. A later manifest that asks for more asks again. A read-only tool never asks and
+  does not read the file. A headless or agent launch does not open a dialog: `editor.tool_grant`
+  records the answer (`edit_scene`; a launched tool cannot call it) and a missing grant refuses
+  the launch with a plain reason.
+- **Wake (ADR-15362):** queueing an in-process `editor.tool_call` wakes the editor the same way a
+  master-listener request already does, so delivery does not wait for the idle keep-alive.
+- **Pending provider (ADR-15362):** `editor.generative_asset` accepts a reply that is exactly
+  `{"pending": "<job>"}` and then polls that job (or takes a later `editor.tool_reply`) instead of
+  stopping at a fixed 120 second timeout. Any other field on that object is refused and not staged.
+
+### Rich tool views (ADR-15397)
+
+`editor.tool_set_view {items}` also accepts `image {path,width?}`,
+`text_input {id,label,value}`, `number_input {id,label,value,min,max,step}`,
+`toggle {id,label,value}`, `choice {id,label,options,value}` and `row {cells,buttons}`.
+Cells are strings and row buttons have `id`, optional `label` and optional `confirm`,
+like standalone buttons. All ids are unique within one view. The 256-item budget includes
+rows, cells and row buttons; each text is at most 4096 UTF-8 bytes. Unknown kinds are skipped
+with one log line per distinct kind in a replacement; malformed known items still refuse it.
+
+Each editable control queues `{"kind":"change","item":id,"value":...}` only when its value
+changes. `editor.tool_change {tool,item,value}` shares validation, state and events with the
+panel, under the `tools` permission; `editor.tool_status` reads current values. Number values
+are finite and within `min..=max`, with positive drag `step`; choices use one of their distinct
+string options. Repeated egui passes are guarded by control/frame identity.
+
+A button with `confirm:true` opens the existing editor confirmation before any click is sent.
+This also applies to `editor.tool_click`; agents read `editor.dialogs` and answer
+`editor.tool_confirm {tool,item,accept}` with the `tools` permission. The generic
+`editor.dialog_answer` also checks `tools` for a tool confirmation, in addition to its
+existing `edit_scene` requirement. A scoped tool cannot approve another tool's action
+through the generic dialog method. No is the default. Headless tool confirmations wait for an explicit answer. Confirmations are bound
+to the current tool launch and installed view. The image path guard permits only the project
+and the launched tool's manifest folder, refuses traversal and symlink escapes, and is checked
+again by the decode worker. Relative paths use the project, or the tool folder without a
+project. The bounded image cache keys canonical path, mtime and size. Decoding is off the UI
+thread, with file/dimension/allocation limits; see `book/agents/tool-view-items.md`.
+No sections, tabs or paging are added. This is an additive, transient protocol change; it
+changes neither the tool manifest nor a frozen content format. Wire notes:
+`docs/formats/editor-tool-view.md`.
+- **Crash containment (ADR-15345):** every tool runs in its own process group (Unix: it leads a new
+  group; Windows: a job object that kills its processes when closed), and stop, the kill after the
+  grace and a missed heartbeat end the whole group. A tool that ends by itself with a non-zero code
+  or a signal is `crashed` (`ToolStatus::Crashed`) with the reason and its last 20 log lines; an exit
+  the editor asked for stays `exited`. Manifest format 2 adds three optional `[launch]` keys:
+  `heartbeat_secs` (5-3600; no tool-side request and no open poll for that long is a hang: killed,
+  crashed), `restart` (`never` default, `on-crash`: relaunch after 1 s, 5 s, 30 s, then stay crashed;
+  60 s of running starts a new series) and `limits` (`memory_mb`, `cpu_secs`: rlimits on Linux and
+  macOS, job limits on Windows; macOS does not enforce the memory limit). Format 1 reads unchanged and
+  refuses the new keys. Log lines are bounded (at most 4096 waiting and 4096 taken per frame); a
+  flood drops and counts the rest without blocking the tool. The panel shows the crash, the relaunch
+  countdown and a cancel; `editor.tool_health` reports it to agents. Acceptance: test children that
+  exit 1, abort, flood stderr, leave a grandchild and hang are each reported while the host stays
+  responsive (`crates/regia_editor/src/tools/host.rs` tests).
 
 ### Status (ADR-2771, editor diagnostics and settings)
 
@@ -492,7 +571,12 @@ agent page. Rules for all of it:
   window whose monitor is gone re-docks. Outliner, Content Browser and Inspector can have several instances, each with
   its own filter, folder and lock state (`editor-layout` v3, ADR-8105 (a), ADR-8145: tab ids `<panel>#<n>`, n 1 to 7,
   and an `instances` map of each instance's state). `editor.layout_get` reports windows and instances;
-  `editor.panel_new_instance { panel }` opens one (Window ▸ New Outliner / Content Browser / Inspector).
+  `editor.panel_new_instance { panel }` opens one (Window ▸ New Outliner / Content Browser / Inspector). On X11 a
+  floated window is off the taskbar and transient for the main window (ADR-16811).
+- **Hidden windows** (ADR-16811). A minimized or fully covered window is not painted, and a hidden main window's event
+  loop sleeps between the frames something needs: 1 Hz with nothing wanted, one frame at once for an agent request,
+  play steps without drawing, full rate for a floated panel that is still visible. A screenshot is drawn off screen. The
+  window repaints and takes input on the first event after it comes back. `editor.window_visibility` reports the state.
 - **Status bar** (3204). Clickable indicators: unsaved documents (opens Save all), background jobs (a list with
   progress and Cancel), trace recording, problems count, revision-control state (filled by 3257). `editor.status_get`
   (planned).
@@ -518,6 +602,14 @@ agent page. Rules for all of it:
 - **Keymap** (3206). Search by pressing a chord; a keyboard map view; named presets (Default, Laptop) and user presets;
   import and export are kept. `editor.keymap_get`, `editor.keymap_bind`, `editor.keymap_import`,
   `editor.keymap_export` take a `preset`.
+- **Letter keys on other layouts** (ADR-16754). A letter shortcut without Ctrl or Cmd fires at the position the letter
+  has on a US keyboard, so W/A/S/D and Q/W/E/R stay under the same fingers on AZERTY, QWERTZ and Dvorak. Menus,
+  tooltips and the palette show the letter the user's layout prints there. Ctrl and Cmd chords follow the printed
+  letter. `keymap.letter_positions` turns this off; `editor.keyboard_labels` reports the layout.
+- **Mouse shortcuts** (ADR-16754). A command can have a middle, back or forward button shortcut beside its key. A saved
+  binding, key or mouse, wins over every built-in shortcut, also after a built-in shortcut changes.
+- **Object jump** (ADR-16754). An object's guid, link, Outliner path or id pasted into the palette adds a row that
+  selects the object and frames it. `editor.goto_object`.
 - **Scoped shortcuts** (3206). A binding has a scope (global, viewport, outliner, content, graph canvas, timeline,
   text); the focused panel's scope wins over global; the safety keys (stop play, save, undo, redo) are global and
   cannot be shadowed. `editor.keymap_bind` takes `scope`.
@@ -623,8 +715,9 @@ pane flag. See book/agents/gizmo-drag-session.md.
 ### 10.5 Viewport display and debug
 
 - A per-pane **view-mode menu** (lit, unlit, wireframe, lit plus wireframe, lighting only, light complexity, overdraw,
-  buffer views) using the renderer's existing debug views (3211). `editor.set_viewport` `view_mode`,
-  `editor.capture_viewport` `debug_view`.
+  matcap, buffer views) using the renderer's existing debug views (3211, ADR-15975). `editor.set_viewport` `view_mode`,
+  `editor.capture_viewport` `debug_view`, `editor.set_matcap` / `editor.get_matcap` (built-in procedural matcap
+  presets stored in `editor_prefs.ron` `viewport.matcap`, plus a user-chosen session-only custom image).
 - Per-kind **icon filters** with size and opacity; a realtime-off badge; warning badges on non-default pane settings
   with reset; fixed exposure; screen percentage (3211). `editor.set_viewport`.
 - A **Rendering Debug** panel (view modes, per-entity render overrides, pass timings); **hide-in-editor** (H), unhide
@@ -732,6 +825,9 @@ off the undo stack).
   eyedropper, swatches, recent, HDR intensity) (3218).
 - **Bulk Edit**: a grid of selected entities or assets by component fields with sort, filter, pinned columns, TSV copy
   and paste, fill down, one undo step per commit (3219). `editor.bulk_edit_get`, `editor.bulk_edit_apply` (planned).
+  As built (ADR-16856): **Export…** and **Import…** (`editor.bulk_edit_export`, `editor.bulk_edit_import`)
+  take the grid through a spreadsheet as TSV with a key per row. An import writes the cells that fit as one
+  undo step and reports every cell as applied, unchanged, skipped or failed.
 
 ### 10.8 Content browser, import, problems
 
@@ -876,6 +972,8 @@ the editor session. Asset layouts and runtime formats keep their existing shapes
 - Multi-curve views; clip search and sort (3232).
 - A **retargeting panel**: auto chain mapping, an editable map, rest-pose alignment, a side-by-side preview and batch
   retarget (3233). `editor.retarget_edit`, `editor.retarget_batch` (planned).
+- A **video capture import** window: the video, the detected points and the result side by side; built (ADR-17670,
+  spec 85 § 2.7): `assets.video_mocap_import`.
 - **Event tracks** that fire named events with payloads (a `.seq.ron` row in the format-bump plan); track lock, mute and
   solo; track context menus (3234). `editor.seq_track_edit`.
 - A **dope sheet** for UI animations (3234).
@@ -920,14 +1018,26 @@ pose to the global undo stack. A cloth drag prepares the complete map edit on a 
 it after release as one undo command. The worker discards a result if its source document or map
 changed before publication. A stroke with no document change pushes no command.
 
+Physics placement (`editor.placement_settle`, `editor.placement_separate`) uses collision shapes. Settle copies the
+edit world's solid colliders, the terrain near the props and the props themselves into a temporary single-threaded
+physics world, steps it at 60 Hz until every prop has been at rest for 15 steps, and writes the final poses back as one
+undo step. The edit world never steps physics. At the step cap it changes nothing and returns the poses reached with the
+error. Separate moves the overlapping named props apart by the minimum translation of each contact, without rotation,
+in repeated passes up to a cap. Surface snap can keep the height and turn a prop had against the surface below it when
+the drag started, in place of aligning its up axis.
+
 #### Mesh painting (WLD-05)
 
-Vertex painting writes per-vertex colors or blend weights onto a placed mesh. The paint is a reflected
-`MeshPaint` component on the placed entity (one packed RGBA8 layer per drawn part, in part order), saved with
-the level; the shared mesh asset is never changed, so every placement has its own paint. At the end of each mesh
-resolve, the editor swaps each painted part's drawn mesh for a per-instance copy with the layer's colors and
-restores the shared mesh when the paint is removed. A layer whose vertex count no longer matches its mesh is
-stale and is not applied.
+Vertex painting writes per-vertex colors or blend weights onto a placed mesh. The paint is a reflected, versioned
+`MeshPaint` component on the placed entity (one layer per drawn part: a packed RGBA8 color, a position and a normal
+per vertex), saved with the level. A stroke never changes the shared mesh asset, so every placement has its own
+paint. Each painted part draws a per-instance copy of its mesh with the layer's colors, and the shared mesh again
+when the paint is removed. The editor and the games run the same code for this (`sync_mesh_paint_with`): the editor
+at the end of each mesh resolve, a game in the `Render` schedule before the frame is extracted (`RenderPlugin`).
+
+A layer belongs to the mesh it was painted on. On any other mesh (cooked, which reorders and splits vertices, or
+replaced by a new import) each vertex takes the color painted at its position, or a blend of the nearest painted
+vertices. A layer whose shape matches no drawn part is stale: it is kept, reported and not drawn.
 
 A stroke takes brush dabs from the mesh-brush path above (pane pixels picked onto the target, or world points).
 Each dab adds coverage `c += (1 - c) * w` to the vertices in reach, where `w` is falloff times flow times pressure.
@@ -936,9 +1046,15 @@ color toward the target by `c * strength`, in floating point, and is quantized o
 channels, erase toward the mesh's own colors (or an erase color), swap of the two colors, and weight painting that
 keeps 2-4 channels summing to one. A stroke that changes the paint is one command on the global undo stack. The
 extra memory (saved bytes plus painted copies) is reported by every method. Agent methods:
-`editor.mesh_paint_stroke`, `editor.mesh_paint_state`, `editor.mesh_paint_clear`
-([book](../../book/agents/mesh-paint.md)). Texture color painting and writing the paint back into the mesh asset
-are planned.
+`editor.mesh_paint_stroke`, `editor.mesh_paint_state`, `editor.mesh_paint_clear`,
+`editor.mesh_paint_bake_source`, `editor.mesh_paint_texture` ([book](../../book/agents/mesh-paint.md)).
+
+**Writing into the source** (ADR-16676). `editor.mesh_paint_bake_source` moves a placement's paint into its glTF
+file as `COLOR_0` and removes the component; every placement of the model then shows it. `editor.mesh_paint_texture`
+runs the same brush over the texels of the part's base color image: a texel is painted at the world position its
+UVs give it, and the paint continues a few texels past UV borders so filtering shows no seams. Both write files in
+the project, replace all of them or none, and are one undo step that restores the exact previous bytes. An undo or
+redo is refused when the file was changed by something else in between.
 
 ### 10.13 Play, devices, live editing
 
@@ -1009,6 +1125,23 @@ are planned.
   scale; diagnostic color preferences; color-vision simulation for the editor chrome and the viewport; an authoring
   guide for accessible editor panels (3264). `editor.theme_edit`, `editor.prefs_set` (planned names). The OS
   screen-reader bridge for the editor is w11 job 3120.
+- Three-tier design tokens (ADR-15346): primitive tokens -> semantic aliases -> per-mode overrides (`dark`, `amoled`,
+  `light`, `high-contrast`), one hot-reloaded `.tokens.ron` file per theme (`regia-brand.tokens.ron` for the editor,
+  `regia-ui.tokens.ron` and `.tokens.ron` materialization for the UI designer's game-UI themes), WCAG 2.x contrast
+  gate (`cargo xtask contrast-gate`: 4.5:1 normal text, 3:1 large text and icons), and agent methods `editor.theme_tokens`
+  and `editor.theme_contrast_report` (`book/agents/design-tokens.md`).
+- Secondary text (`text.muted`, `color.text-muted`) reads at 4.5:1 on every opaque surface token of every built-in
+  theme and mode, and on every surface of every built-in editor look. The token files declare each of those pairs, so
+  the contrast gate holds them, and `editor.a11y_contrast` lists them (86 rows).
+- Accent seed (ADR-16753): a theme may name one color (`accent.seed`, or `color.accent-seed` in game-UI themes). The
+  accent, hover, pressed, selection and focus-ring roles are derived from it in OKLab and the ink on each fill is
+  picked by contrast. The seed is an ordinary token: no format change, and a theme without one resolves as written.
+  `editor.theme_set_accent` sets or clears it for the session.
+- OS accessibility settings (ADR-16831): `appearance.theme`, `appearance.text_scale` and `appearance.reduced_motion`
+  follow the OS high contrast, text size and reduced motion live while they are unset. A set value wins, also when it
+  equals the default, and is stored; a reset returns to the OS value. The chrome's copy (`EditorOsAccessibility`) is
+  separate from the edited world's. `editor.os_accessibility` reads and simulates
+  (`book/agents/ui-os-accessibility.md`).
 
 ### 10.19 Project browser, samples, agents
 
@@ -1264,8 +1397,13 @@ stays set until orderly process teardown, including during an accepted reopen.
 Preferences `window.start_monitor` (`last_used`, `primary`, `fixed`) and
 `window.fixed_monitor` (the exact OS display name) apply at the next start. A
 missing fixed display falls back to the primary display, then an available display.
-Moving to another display centers and clamps the saved window; without saved
-placement the host uses its default size. `ui.dialog_button_order` is `platform`,
+Moving to another display centers and clamps the saved window. With no saved
+placement the host sizes the window to about 80% of the monitor's logical size,
+at least 1280×800 and at most the monitor, and centers it (ADR-16562). No known
+monitor uses 1440×900 logical points until the first configure. The resize floor
+comes from the default dock and the overlay headers. Saved size and position stay
+physical pixels in `editor_window_state.ron` and are converted with the current
+monitor's scale. `ui.dialog_button_order` is `platform`,
 `accept_first` or `accept_last`; platform defaults put acceptance last on Linux
 and macOS and first on Windows. The setting applies to the next editor-owned
 confirmation button row, including session recovery and Save all. Native file
@@ -1422,3 +1560,197 @@ color from these tokens; the captured gizmo scales with the size. Preferences �
 user overrides (`appearance.color_selection*`, `appearance.color_gizmo_hover`, `appearance.gizmo_size`,
 `appearance.gizmo_opacity`) over the theme. No content format changes: theme files store tokens as the
 `editor.get_theme` JSON (unknown keys ignored, absent keys default) and preferences are a key map.
+
+### Activity entry diff (ADR-16385)
+
+Status: proposed, not built. Lane ACTIVITYDIFF.
+
+Staged changes have a diff (`review.diff`), but a write an agent applied directly shows in Activity only as a method
+name and its targets. The user and the agent cannot see what the call changed without reading the scene. This
+subsection adds a per-entry diff for Activity rows that have an edit behind them. Agent-turn undo and named history
+markers belong to the self-playtest and plan work (IDEASSPARK, spec 23); this subsection only shows what one row
+changed.
+
+- **Entry flag.** `editor.activity` entries gain `has_diff: bool`: true when the row's edit is still in the undo stack or
+  the retained edit journal and recorded its before and after state.
+- **Method.** `editor.activity_diff { seq, max_values?: 200 }` (read permission) returns:
+
+```json
+{"seq": 812, "method": "scene.apply_edits", "who": "claude-code",
+ "entities": [{"id": 4211, "name": "Door", "change": "modified",
+   "fields": [{"component": "Door", "path": "key_item", "before": {"entity": 4199}, "after": null}]},
+  {"id": 4199, "name": "Key", "change": "despawned"}],
+ "assets": [{"path": "assets/ui/hud.ui.ron", "diff": "--- a/assets/ui/hud.ui.ron\n+++ b/assets/ui/hud.ui.ron\n@@ ..."}],
+ "truncated": false}
+```
+
+  Entity changes are `spawned`, `despawned`, `modified` or `reparented` (with `parent_before` / `parent_after`); field
+  values are the reflected values the undo entry holds, in the same JSON form `scene.get_entity` uses. Asset text changes
+  use the unified diff of `review.diff` (same line alignment and size cap). Binary assets report
+  `{"path", "bytes_before", "bytes_after"}` only. Past `max_values` field rows the answer sets `truncated: true`.
+- **Panel.** Each Activity row with `has_diff` gets a Diff button that opens the same view in the Activity panel's
+  detail pane, with the entity buttons that already select live targets. The view reads the data on demand; nothing is
+  computed while the panel is closed.
+- **Revert.** The diff view links to `editor.undo_to` for that row, which stays linear (it also undoes later entries,
+  and the view says how many). Reverting one row while keeping later ones is not offered: a later edit can depend on
+  it, and undoing a whole agent turn covers the common case.
+- **Errors.** `activity_not_found` (unknown or folded-out `seq`), `activity_no_diff` (the row has no edit behind it:
+  a read call, a refused call, or a row from an earlier process). Rows read back from an older audit file never have
+  a diff.
+- **Formats.** None changed. The diff lives in process memory with the undo stack; `.regia/agent/audit.jsonl` keeps its
+  fields. Sequence cursors stay process-local.
+- **Guide page.** `book/agents/review-notes.md` "Activity contract" gains the flag, the method and the errors; COVERAGE
+  rows for `editor.activity_diff` and `has_diff`.
+- **Tests and acceptance.** (1) Unit: an entry for `scene.set_property` diffs one field before and after; spawn,
+  despawn and reparent rows report their change kind. (2) Agent protocol: apply three edits through
+  `scene.apply_edits`, list `editor.activity`, and `editor.activity_diff` for that row returns all three; `undo_to`
+  that row and the diff of a later row reports `activity_not_found` or the redo state as the undo stack defines it.
+  (3) An asset text edit returns a unified diff equal to `review.diff` of the same change made as a proposal. (4) A
+  read call's row has `has_diff: false` and returns `activity_no_diff`. (5) Panel: the editor UI test opens the Diff
+  view for a row and selects an entity from it.
+- **Effort.** One lane, 3–5 h calendar on one work sessions with mini-pc builds: entry flag and method 2 h, panel view 1 h,
+  tests and guide 1 h, build waits. Coordinate the Activity panel layout with the IDEASSPARK undo-marker lane if both
+  run in the same week.
+
+### Floating windows and responsive viewport controls (ADR-13202)
+
+Viewport control areas belong to their pane's paint layer. A floating editor window
+covers the underlying pane's control areas for both paint and pointer input. Controls
+inside a floated viewport remain above that viewport's picture and below other windows.
+Popup menus keep their normal popup layer.
+
+When an expanded control group cannot fit the pane width, its inline controls fold
+into its named, keyboard-focusable overflow button. The button opens the same controls
+in a vertical, scrollable menu. This is a transient presentation choice: resizing back
+restores the expanded group without changing saved overlay preferences. A quarter-width
+pane retains all six control groups and every applicable control through their menus.
+
+Replacing a layout invalidates the old OS-window surface identities and rectangles.
+Restored desktop positions may be negative relative to the main window; monitor checks
+use desktop coordinates and the current UI scale. Save the outer window origin with
+its inner size, so restoring does not accumulate a title-bar offset. A disappeared monitor docks the affected panels back. A drag
+released after the pointer leaves its source window carries only the primary-button
+payload, delivers it in the destination viewport's pass, and expires or cancels before
+an unrelated new drag. Tab docking and the keyboard Dock back command preserve panel
+instances and remain layout changes outside document undo.
+
+For monitors with different pixel scales, desktop origins are converted into main
+window points before subtracting the main origin. The child retains its own logical
+inner size. The native runner places the outer origin in physical pixels using the
+main window's pixels per point; it does not reinterpret that origin at the child's
+monitor scale. The same conversion applies to a pointer that detaches a child tab.
+
+If the compositor does not report a desktop origin, retain the previous origin and
+record the explicit viewport's inner size. A minimized window does not replace its
+saved usable size with the minimized surface size.
+
+Folding a group does not defer the project's snap-step initialization. Saved grid,
+angle and scale steps apply before any overflow menu is opened.
+
+### Project save revisions and writer ownership (ADR-15973)
+
+Opening a project loads its current guarded-save revision. The first writer holds a
+project-wide lease. A competing editor opens read-only and reports the user, host and PID
+holding it. A confirmed dead process on this host can be reclaimed with a notice. An editor
+agent that finds its project from the environment or working directory checks the same lease
+before publishing its endpoint. A reader advertises in its own per-user directory.
+The editor checks ownership before accepting write commands. A writable session compares
+its loaded revision to the head before publishing authored changes. A revision mismatch
+preserves the live edits for Save As and leaves the original files untouched.
+
+The committed manifest maps saved project-relative paths to exact content digests.
+Checkpoints and objects are immutable. Writable open reconciles interrupted transactions
+before reading the level. Project Settings and level saves use the shared atomic writer.
+The folder and record layout are specified in [Guarded project save](../formats/guarded-project-save.md).
+
+### Saves on network volumes (ADR-16777)
+
+An atomic save writes a temporary file, flushes it and renames it over the target. `regia_core::atomic_file` holds the
+three steps that shares answer differently, and every atomic writer of the engine uses it:
+
+- a flush the volume does not support is tolerated. A flush that fails for another reason (no space, quota, I/O)
+  fails the save and the old file stays;
+- the old file's permission bits are copied only where the volume keeps such bits;
+- a rename refused because another program holds the target open is tried six times over about 0.3 s.
+
+Each kind is logged once as a warning, then at debug level. `editor.write_health` reports the counts, the last case
+of each, and the platforms whose cooked cache holds a published set not yet moved into place.
+
+### Command safety (ADR-16776)
+
+A command is applied completely or not at all. A panic in a command, in its checks, in an undo step
+or in the history's bookkeeping is caught, the edits made since the request began are reverted, and
+the caller gets an error (`command_panicked` for agents). The same rollback runs when a request
+answers an error after it pushed edits. Edits that bypass the undo stack are outside it. The editor
+ships with an unwinding profile; under an aborting one the checks before the first change remain.
+
+In a read-only project (ADR-15973) write commands are refused before any change, and an edit that a
+panel still makes is reverted in the same frame with a notice.
+
+The undo stack is one list. Each entry names the documents it belongs to, and undo in a document
+editor steps the newest entry of the open document. In other panels it steps the newest entry. A
+text field undoes its own typing. Text that is still being typed is stored as its own step before
+another command runs. A command of a document editor overrides `EditorCommand::scopes`.
+
+Edit ▸ Copy attributes and Paste attributes copy chosen categories of components between entities as
+one step. The agent surface is `book/agents/command-safety.md`.
+
+### Thumbnails and names from content (ADR-16857)
+
+The thread that draws the editor decodes no picture, model or material file. The thumbnail cache
+reads them on its worker thread and renders loaded models and materials on the GPU, one per frame.
+Only tiles in view make requests. A request whose tile left the view is cancelled within three frames
+unless its work has started. The samples window and the project browser load their pictures on a
+background thread too. The counters `requests`, `dropped`, `cancelled` and `ui_decodes` of
+`editor.asset_thumbnails` show it.
+
+Outliner ▸ Name from content names the selected entities after their mesh, else their material file,
+else their main component, as one undo step. Names are distinct in the level; an entity with nothing
+to be named after keeps its name. The agent surface is `editor.outliner_auto_name`
+(`book/agents/outliner-batch-edits.md`).
+
+### Dialog stack, narrow dock and find in sections (ADR-16010, proposed)
+
+**Dialog stack.** Open dialogs form a stack in opening order; the newest is the top. Enter and
+Escape go to the top dialog only, and the top draws over a translucent veil that covers the rest
+of the editor: clicks under the veil do nothing. Toasts draw under dialogs, never over them. With
+the top dialog's text field focused (or one in a popup it opened), the first Escape releases the
+field and the second answers the dialog. `editor.dialogs` returns `{ dialogs, open: [{ key, title, top }], top, veil }`
+(`dialogs` is the extension UI kit's list, unchanged). The extension
+UI kit's confirm and form dialogs and Save all are on the stack.
+
+**Narrow dock.** A main dock narrower than 560 points shows its columns as one tab strip (every
+main tab, in layout order); at 600 points or wider the columns return. The saved layout keeps the
+columns throughout. A panel opened or brought forward while narrow shows in the strip. The tab the
+strip shows is the focused panel (its shortcuts apply) and stays shown in its column afterwards.
+Tabs closed or opened in the strip carry over to the columns; splitting is off while narrow. `editor.dock_narrow` returns `{ narrow, width, collapse_below, restore_at, groups,
+tabs, active }`.
+
+**Find in sections.** While the Outliner search is set, closed category sections and level groups
+open, and a new search scrolls the first match into view. Clearing the search restores the closed
+sections. `editor.outliner_find { query }` sets the search and returns `{ query, matches, first,
+first_index, listed, filter_error }`.
+
+**Preview Retry.** A preview whose render failed shows Retry beside the error; Retry renders it
+again. The Material Graph preview uses it.
+
+## Show your work: editor routes (ADR-16767)
+
+While the presenter (`regia_presenter`, ADR-15799) is on, each agent call is shown on the control a person would use
+before it runs.
+
+- **Table.** `regia_editor::ui_routes::table` has one row per editor agent method, sorted by name: `menu(title,
+  controls)`, `panel(id, controls)`, `window(opener action, controls)`, `shell(controls)` or `background(caption)`. A
+  control is a registered action id (`agent_parity::ACTIONS`) or the English label of another control.
+- **Ids.** `menu:<title>`, `row:<panel>` (View, Panels), `tab:<panel>`, `panel:<panel>`, `window:<opener>`, the action
+  id, `<action id>/<text>` for an action drawn once per choice, and `<panel>/<label>`, `window:<opener>/<label>` or
+  `window/<label>` for controls found by accessible name.
+- **Walk.** The presenter starts at the deepest id that is drawn, presses openers with an accessibility click and rests
+  on the control. The control is not pressed; the call's handler runs next.
+- **Captions** are `<place>: <control>` in the editor's language, and never contain a parameter's value.
+- **New methods** add a row. A read, or a call no control performs, is `background` with one plain line of at most 80
+  characters.
+- **Acceptance** (`crates/regia_editor/tests/presenter_routes.rs`): every editor method has a row; every place exists;
+  a routed action runs the method it stands for; each menu, panel and window opens from its closed state; one edit script
+  gives the same scene and undo history with the presenter on and off; the demo script runs with every edit on a
+  control.

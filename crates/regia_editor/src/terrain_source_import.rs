@@ -249,6 +249,7 @@ struct Destination {
     cols: u32,
     rows: u32,
     cell_m: f32,
+    cell_z_m: f32,
     world_min: [f32; 2],
     world_max: [f32; 2],
     scale: f32,
@@ -261,6 +262,7 @@ impl Destination {
         json!({
             "entity": self.entity.to_bits(),
             "cols": self.cols, "rows": self.rows, "cell_m": self.cell_m,
+            "spacing_m": [self.cell_m, self.cell_z_m],
             "sample0_m": self.world_min, "world_min": self.world_min, "world_max": self.world_max,
             "height_range_m": [self.offset, self.offset + self.scale],
             "generation": format!("{:016x}", self.generation),
@@ -287,7 +289,7 @@ impl SourceImportRequest {
     /// `terrain_source_bad_params` for a malformed field.
     pub fn from_params(params: &Value) -> Result<Self, SourceImportError> {
         let mut source = serde_json::Map::new();
-        for key in ["path", "png", "mapping", "limits"] {
+        for key in ["path", "png", "mapping", "raster", "limits"] {
             if let Some(v) = params.get(key).filter(|v| !v.is_null()) {
                 source.insert(key.to_owned(), v.clone());
             }
@@ -318,6 +320,7 @@ struct Staged {
     summary: Value,
     digest: String,
     heightfield: Heightfield,
+    hole: Option<regia_terrain::holes::HoleShape>,
     changes: Changes,
     mapping: MappingCheck,
 }
@@ -502,6 +505,7 @@ pub fn start(world: &mut World, request: SourceImportRequest) -> Result<String, 
         cols: map.width(),
         rows: map.height(),
         cell_m: map.sample_spacing(),
+        cell_z_m: map.sample_spacing_z(),
         world_min: map.world_min(),
         world_max: map.world_max(),
         scale: map.height_scale(),
@@ -601,9 +605,10 @@ fn run_stage(
         return WorkerEnd::Cancelled;
     }
     let src = &read.source;
-    // A raster source with unequal spacing or missing samples (ADR-8542) cannot land on a regular
-    // terrain grid without resampling or inventing heights: refuse it like the cook does.
-    if let Err(e) = src.count_mapping() {
+    // Validate cook/import missing-data policy (ADR-16594): unequal X/Z spacing is supported;
+    // missing samples require `missing_data: "holes"` and an exact grid match (resampling across
+    // holes would invent heights).
+    if let Err(e) = src.validate_for_cook() {
         return WorkerEnd::Failed(SourceImportError::new(e.code(), e.to_string()));
     }
     let source_grid = src.dimensions();
@@ -622,12 +627,34 @@ fn run_stage(
             .with(json!({ "source": source_grid, "destination": [cols, rows] })),
         );
     }
-    let heights = match resampled_from {
-        None => src.heights_m(),
+    if resampled_from.is_some() && src.missing_samples() > 0 {
+        return WorkerEnd::Failed(SourceImportError::new(
+            "terrain_raster_missing_data",
+            "cannot resample a masked source onto another grid size without inventing heights across missing samples",
+        ));
+    }
+    let (heights, hole) = match resampled_from {
+        None => {
+            if src.missing_samples() > 0 {
+                let mut h = src.heights_m();
+                for v in &mut h {
+                    if v.is_nan() {
+                        *v = 0.0;
+                    }
+                }
+                let hole = src
+                    .terrain_map(regia_terrain::source::MissingDataPolicy::Holes)
+                    .ok()
+                    .and_then(|(_, hole)| hole);
+                (h, hole)
+            } else {
+                (src.heights_m(), None)
+            }
+        }
         Some(grid) => {
             cx.progress(Some(0.35), "resampling");
             match fit_heights(&src.heights_m(), grid, [cols, rows], &|| cx.cancelled()) {
-                Some(h) => h,
+                Some(h) => (h, None),
                 None => return WorkerEnd::Cancelled,
             }
         }
@@ -675,17 +702,20 @@ fn run_stage(
     ];
     // A resampled source spans its own extent with the destination's sample count: its effective
     // cell per axis is its extent over the destination's cells.
-    let fitted = |src_n: u32, dst_n: u32| {
+    let [src_sx, src_sz] = src.spacing_m();
+    let fitted = |spacing: f32, src_n: u32, dst_n: u32| {
         if dst_n > 1 && src_n != dst_n {
-            (f64::from(src.cell_m()) * f64::from(src_n.saturating_sub(1)) / f64::from(dst_n - 1)) as f32
+            (f64::from(spacing) * f64::from(src_n.saturating_sub(1)) / f64::from(dst_n - 1)) as f32
         } else {
-            src.cell_m()
+            spacing
         }
     };
-    let effective_cell = [fitted(source_grid[0], cols), fitted(source_grid[1], rows)];
-    let registration_match = effective_cell
-        .iter()
-        .all(|c| (c - destination.cell_m).abs() <= REGISTRATION_TOLERANCE_M)
+    let effective_cell = [
+        fitted(src_sx, source_grid[0], cols),
+        fitted(src_sz, source_grid[1], rows),
+    ];
+    let registration_match = (effective_cell[0] - destination.cell_m).abs() <= REGISTRATION_TOLERANCE_M
+        && (effective_cell[1] - destination.cell_z_m).abs() <= REGISTRATION_TOLERANCE_M
         && shift_m.iter().all(|d| d.abs() <= REGISTRATION_TOLERANCE_M);
     let mpc = src.meters_per_count();
     let requantized = (mpc * 65535.0).to_bits() != scale.to_bits()
@@ -710,6 +740,7 @@ fn run_stage(
             height: rows,
             samples,
         },
+        hole,
         changes,
         mapping,
     }))
@@ -1188,6 +1219,17 @@ fn apply_staged(
         import.undo_limit,
     )
     .map_err(|e| SourceImportError::new("terrain_source_grid_mismatch", e.to_string()))?;
+    if let Some(shape) = &staged.hole {
+        let mask = terrain
+            .holes
+            .get_or_insert_with(regia_terrain::holes::HolesMask::default);
+        mask.set_named(regia_terrain::holes::NamedHole {
+            id: regia_terrain::SOURCE_VALID_MASK_HOLE_ID.to_owned(),
+            open: true,
+            shape: shape.clone(),
+        })
+        .map_err(|e| SourceImportError::new("terrain_source_mapping_mismatch", e.to_string()))?;
+    }
     let undoable = applied.undo.is_some() || applied.changed == 0;
     if let Some(undo) = applied.undo
         && applied.changed > 0
@@ -1252,7 +1294,7 @@ fn record_key(world: &World, entity: Entity) -> String {
 }
 
 fn read_records_at(path: &Path) -> serde_json::Map<String, Value> {
-    std::fs::read(path)
+    regia_core::regular_file::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.get("terrains").and_then(Value::as_object).cloned())
@@ -1512,15 +1554,15 @@ pub fn panel_ui(ui: &mut egui::Ui, world: &mut World) {
     ));
     ui.horizontal(|ui| {
         ui.label(tr!("ed-terrain-source-import-source", "Source"));
-        ui.text_edit_singleline(&mut panel.path);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.path));
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-terrain-source-import-mapping", "Mapping"));
-        ui.text_edit_singleline(&mut panel.mapping);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.mapping));
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-terrain-source-import-png-settings", "PNG settings"));
-        ui.text_edit_singleline(&mut panel.png);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.png));
     });
     let current = world
         .get_resource::<TerrainSourceImport>()
@@ -1912,6 +1954,24 @@ mod tests {
         assert_ne!(
             a,
             heights_generation(&[1.0, f32::from_bits(2.0f32.to_bits() + 1)])
+        );
+    }
+
+    #[test]
+    fn kib_terrain_import_spacing_request_forwards_raster_descriptor() {
+        let req = SourceImportRequest::from_params(&json!({
+            "path": "src.json",
+            "raster": {
+                "raster_descriptor": 2,
+                "spacing_m": [2.0, 0.5],
+                "registration": "center",
+                "missing_data": "holes"
+            }
+        }))
+        .expect("request parses");
+        assert!(
+            req.source.get("raster").is_some(),
+            "raster descriptor must be forwarded to the source reader"
         );
     }
 }

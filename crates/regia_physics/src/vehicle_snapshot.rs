@@ -25,8 +25,6 @@
 //! [`VehicleSimWorld::checkpoint`] covers that case, because the whole world is private to the car.
 
 use rapier3d::control::Wheel;
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
 use rapier3d::dynamics::IslandManager;
 use rapier3d::geometry::{BroadPhaseBvh, NarrowPhase};
 use regia_core::math::{Quat, Vec3};
@@ -39,13 +37,10 @@ use crate::vehicle::{Vehicle, VehicleConfig, VehicleError, VehicleInput};
 use crate::vehicle_drivetrain::{DrivetrainCore, DrivetrainState, ShiftRequest};
 use crate::vehicle_tire::{TireForces, TireState};
 use crate::world::{MAX_CCD_SUBSTEPS, MAX_SOLVER_ITERATIONS, PhysicsSettings, PhysicsWorld};
-
 /// Current version of the [`VehicleSnapshot`] text form (`docs/formats/vehicle-snapshot.md`).
 pub const VEHICLE_SNAPSHOT_FORMAT_VERSION: u32 = 2;
-
 /// Largest [`VehicleSnapshot`] text the reader accepts, in bytes.
 pub const VEHICLE_SNAPSHOT_MAX_BYTES: usize = 1 << 20;
-
 /// Why a snapshot could not be read or restored.
 ///
 /// [`VehicleSnapshotError::code`] gives a stable lowercase identifier for logs and the agent protocol.
@@ -111,7 +106,6 @@ impl VehicleSnapshotError {
 // ---------------------------------------------------------------------------
 // The snapshot
 // ---------------------------------------------------------------------------
-
 /// One slip tire in a [`VehicleSnapshot`]: its stick anchor, which the next step reads, and what it
 /// did on the last step.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -214,7 +208,117 @@ impl TireSnapshot {
             .all(|value| value.is_finite())
     }
 }
+/// Snapshot of one wheel's solver state inside a [`VehicleSnapshot`] (ADR-16908).
+///
+/// Serializes transparently as the underlying wheel record so `.vehicle-snapshot.ron` v1/v2
+/// files stay byte-compatible while keeping backend types out of the public API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WheelSnapshot(pub(crate) Wheel);
 
+impl WheelSnapshot {
+    /// Accumulated rolling angle, radians.
+    #[must_use]
+    pub fn rotation(&self) -> f32 {
+        self.0.rotation
+    }
+
+    /// Current steering angle, radians.
+    #[must_use]
+    pub fn steering(&self) -> f32 {
+        self.0.steering
+    }
+
+    /// Engine force applied on the last step, newtons.
+    #[must_use]
+    pub fn engine_force(&self) -> f32 {
+        self.0.engine_force
+    }
+
+    /// Brake force applied on the last step, newtons.
+    #[must_use]
+    pub fn brake(&self) -> f32 {
+        self.0.brake
+    }
+
+    /// Suspension force computed on the last step, newtons.
+    #[must_use]
+    pub fn suspension_force(&self) -> f32 {
+        self.0.wheel_suspension_force
+    }
+
+    /// Current suspension length, meters.
+    #[must_use]
+    pub fn suspension_length(&self) -> f32 {
+        self.0.raycast_info().suspension_length
+    }
+
+    /// Whether the wheel's suspension ray hit ground on the last step.
+    #[must_use]
+    pub fn is_in_contact(&self) -> bool {
+        self.0.raycast_info().is_in_contact
+    }
+
+    /// World-space contact point on the last step.
+    #[must_use]
+    pub fn contact_point(&self) -> Vec3 {
+        from_rapier_vec3(self.0.raycast_info().contact_point_ws)
+    }
+
+    /// World-space contact normal on the last step.
+    #[must_use]
+    pub fn contact_normal(&self) -> Vec3 {
+        from_rapier_vec3(self.0.raycast_info().contact_normal_ws)
+    }
+
+    /// Ground collider hit on the last step, if any.
+    #[must_use]
+    pub fn ground_collider(&self) -> Option<crate::components::ColliderHandle> {
+        self.0
+            .raycast_info()
+            .ground_object
+            .map(crate::components::ColliderHandle::from_rapier)
+    }
+
+    /// Wheel radius, meters.
+    #[must_use]
+    pub fn radius(&self) -> f32 {
+        self.0.radius
+    }
+
+    /// Suspension rest length, meters.
+    #[must_use]
+    pub fn suspension_rest_length(&self) -> f32 {
+        self.0.suspension_rest_length
+    }
+
+    /// Chassis connection point in chassis space.
+    #[must_use]
+    pub fn hard_point(&self) -> Vec3 {
+        from_rapier_vec3(self.0.chassis_connection_point_cs)
+    }
+
+    /// Tire friction slip coefficient.
+    #[must_use]
+    pub fn friction_slip(&self) -> f32 {
+        self.0.friction_slip
+    }
+
+    /// Sets the stored rolling angle (radians).
+    pub fn set_rotation(&mut self, rotation: f32) {
+        self.0.rotation = rotation;
+    }
+
+    /// Sets the stored wheel radius (meters).
+    pub fn set_radius(&mut self, radius: f32) {
+        self.0.radius = radius;
+    }
+
+    /// Sets the stored tire friction slip coefficient.
+    pub fn set_friction_slip(&mut self, friction_slip: f32) {
+        self.0.friction_slip = friction_slip;
+    }
+}
 /// Everything a vehicle's next step reads, at full precision. See the module docs for what is exact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VehicleSnapshot {
@@ -228,9 +332,8 @@ pub struct VehicleSnapshot {
     pub linear_velocity: Vec3,
     /// Chassis angular velocity, rad/s.
     pub angular_velocity: Vec3,
-    /// rapier's whole record of each wheel: spin, suspension, contact and the private rotation
-    /// delta a wheel in the air coasts on.
-    pub wheels: Vec<Wheel>,
+    /// Per-wheel solver state: spin, suspension, contact and coasting deltas.
+    pub wheels: Vec<WheelSnapshot>,
     /// rapier's own speed record.
     pub vehicle_speed: f32,
     /// The geared drivetrain's state, `None` with the `Simple` drivetrain. Boxed: most of a
@@ -247,7 +350,6 @@ pub struct VehicleSnapshot {
     /// The chassis body touched something when this was saved: see the module docs.
     pub chassis_in_contact: bool,
 }
-
 /// `value`'s bits: positive and negative zero differ, and so do two NaNs.
 fn hash_bits(hash: &mut u64, value: u32) {
     for byte in value.to_le_bytes() {
@@ -283,6 +385,7 @@ impl VehicleSnapshot {
         hash_bits(&mut hash, self.steps as u32);
         hash_bits(&mut hash, (self.steps >> 32) as u32);
         for wheel in &self.wheels {
+            let wheel = &wheel.0;
             let info = wheel.raycast_info();
             let contact = from_rapier_vec3(info.contact_point_ws);
             for value in [
@@ -316,36 +419,29 @@ impl VehicleSnapshot {
         }
         hash
     }
-
     /// Wheel `index`'s rolling angle, radians: the drivetrain's with a geared car, rapier's otherwise.
     #[must_use]
     pub fn spin_angle(&self, index: usize) -> Option<f32> {
         if let Some(drivetrain) = &self.drivetrain {
             return drivetrain.wheels().get(index).map(|wheel| wheel.spin_angle);
         }
-        self.wheels.get(index).map(|wheel| wheel.rotation)
+        self.wheels.get(index).map(WheelSnapshot::rotation)
     }
-
     /// Wheel `index`'s suspension length, meters.
     #[must_use]
     pub fn suspension_length(&self, index: usize) -> Option<f32> {
-        self.wheels
-            .get(index)
-            .map(|wheel| wheel.raycast_info().suspension_length)
+        self.wheels.get(index).map(WheelSnapshot::suspension_length)
     }
-
     /// Engine speed, rpm; 0 with the `Simple` drivetrain.
     #[must_use]
     pub fn rpm(&self) -> f32 {
         self.drivetrain.as_deref().map_or(0.0, DrivetrainState::rpm)
     }
-
     /// The engaged gear; 0 with the `Simple` drivetrain.
     #[must_use]
     pub fn gear(&self) -> i32 {
         self.drivetrain.as_deref().map_or(0, DrivetrainState::gear)
     }
-
     /// The torque through the clutch on the last substep, newton-meters; 0 with the `Simple`
     /// drivetrain.
     #[must_use]
@@ -354,7 +450,6 @@ impl VehicleSnapshot {
             .as_deref()
             .map_or(0.0, DrivetrainState::clutch_torque)
     }
-
     /// Checks everything a reader can check on its own: version, finiteness.
     ///
     /// # Errors
@@ -391,8 +486,22 @@ impl VehicleSnapshot {
             return not_finite("input");
         }
         for wheel in &self.wheels {
+            let wheel = &wheel.0;
             if !wheel.rotation.is_finite() {
                 return not_finite("wheels.rotation");
+            }
+            let info = wheel.raycast_info();
+            let numbers = [
+                wheel.steering,
+                wheel.engine_force,
+                wheel.brake,
+                wheel.wheel_suspension_force,
+                wheel.friction_slip,
+                info.suspension_length,
+            ];
+            let vectors = [info.contact_normal_ws, info.contact_point_ws, info.hard_point_ws];
+            if !numbers.iter().all(|value| value.is_finite()) || !vectors.iter().all(|v| v.is_finite()) {
+                return not_finite("wheels");
             }
         }
         if self
@@ -407,7 +516,6 @@ impl VehicleSnapshot {
         }
         Ok(())
     }
-
     /// Whether `self` fits `config`: wheel count, fixed wheel data and drive model.
     fn check_fits(
         &self,
@@ -422,6 +530,7 @@ impl VehicleSnapshot {
         }
         let same = |a: f32, b: f32| a.to_bits() == b.to_bits();
         for (saved, own) in self.wheels.iter().zip(physics_wheels) {
+            let saved = &saved.0;
             let fixed = same(saved.radius, own.radius)
                 && same(saved.suspension_rest_length, own.suspension_rest_length)
                 && same(saved.max_suspension_travel, own.max_suspension_travel)
@@ -459,7 +568,6 @@ impl VehicleSnapshot {
         }
         Ok(())
     }
-
     /// The text form (`docs/formats/vehicle-snapshot.md`).
     ///
     /// # Errors
@@ -467,7 +575,6 @@ impl VehicleSnapshot {
     pub fn to_ron(&self) -> Result<String, VehicleSnapshotError> {
         ron::to_string(self).map_err(|error| VehicleSnapshotError::Parse(error.to_string()))
     }
-
     /// Reads the text form: upgrades v1 tire history to zero, refuses an unsupported version,
     /// an oversized file and any value that is not
     /// finite, including ones in rapier's private wheel fields. The result still has to fit the
@@ -498,16 +605,17 @@ impl VehicleSnapshot {
         Ok(snapshot)
     }
 }
-
-/// Whether a written RON value holds a NaN or an infinity.
+/// Whether a written RON value holds a NaN or an infinity: `NaN` or `inf` as a whole word, after
+/// any delimiter, and not as part of a field name.
 fn has_non_finite_token(written: &str) -> bool {
-    written.contains("NaN") || written.contains(":inf") || written.contains("-inf")
+    written
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| word == "NaN" || word == "inf")
 }
 
 // ---------------------------------------------------------------------------
 // The core
 // ---------------------------------------------------------------------------
-
 /// One wheel of a [`VehicleCore`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WheelCoreState {
@@ -516,7 +624,6 @@ pub struct WheelCoreState {
     /// Suspension length, meters.
     pub suspension_length: f32,
 }
-
 /// What a correction travels with: the chassis, the wheels' looks and the drivetrain's next-step
 /// state. Leaves out the last step's readouts, which the next step recomputes.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -558,7 +665,7 @@ impl Vehicle {
             rotation,
             linear_velocity: from_rapier_vec3(body.linvel()),
             angular_velocity: from_rapier_vec3(body.angvel()),
-            wheels: wheels.to_vec(),
+            wheels: wheels.iter().copied().map(WheelSnapshot).collect(),
             vehicle_speed,
             drivetrain: self.drivetrain().cloned().map(Box::new),
             tires: self.tires().iter().map(TireSnapshot::of).collect(),
@@ -568,7 +675,6 @@ impl Vehicle {
             chassis_in_contact,
         })
     }
-
     /// Goes back to a saved state. The next step gives the bits it gave after the save (the module
     /// docs name the one exception). Nothing changes on error.
     ///
@@ -586,8 +692,9 @@ impl Vehicle {
             (snapshot.translation, snapshot.rotation),
             (snapshot.linear_velocity, snapshot.angular_velocity),
         )?;
+        let raw_wheels: Vec<Wheel> = snapshot.wheels.iter().map(|w| w.0).collect();
         self.restore_fields(
-            (&snapshot.wheels, snapshot.vehicle_speed),
+            (&raw_wheels, snapshot.vehicle_speed),
             (snapshot.input, snapshot.steps, snapshot.contact_shift),
         );
         *self.drivetrain_slot() = snapshot.drivetrain.clone();
@@ -596,7 +703,6 @@ impl Vehicle {
         }
         Ok(())
     }
-
     /// The vehicle's state without the last step's readouts.
     ///
     /// # Errors
@@ -627,7 +733,6 @@ impl Vehicle {
             drivetrain: drivetrain.map(DrivetrainState::core),
         })
     }
-
     /// Goes on from a corrected state. The chassis and the drivetrain take the values as they are;
     /// the wheels take their spin, and the next step casts their rays afresh. The slip tires let go
     /// of their stick anchors: an anchor measures from the old pose, so keeping it would pull the
@@ -685,7 +790,6 @@ impl Vehicle {
         }
         Ok(())
     }
-
     /// Puts the chassis at a pose and velocities, with no forces pending.
     fn write_chassis(
         &self,
@@ -734,7 +838,6 @@ fn drivetrain_core_is_finite(core: &DrivetrainCore) -> bool {
 // ---------------------------------------------------------------------------
 // The isolated world
 // ---------------------------------------------------------------------------
-
 /// What [`VehicleSimWorld::checkpoint`] keeps: the snapshot and the world's contact caches.
 #[derive(Clone)]
 pub struct VehicleCheckpoint {
@@ -742,7 +845,7 @@ pub struct VehicleCheckpoint {
     islands: IslandManager,
     broad_phase: BroadPhaseBvh,
     narrow_phase: NarrowPhase,
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
     backend: crate::backend::BackendSnapshot,
 }
 
@@ -761,7 +864,6 @@ impl VehicleCheckpoint {
         &self.snapshot
     }
 }
-
 /// How a [`VehicleSimWorld`] steps: the shared world's settings, so the same input gives the same bits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleSimSettings {
@@ -790,7 +892,6 @@ impl VehicleSimSettings {
         }
     }
 }
-
 /// One chassis in a physics world of its own, with a copy of the shared world's static colliders
 /// (rapier shapes are shared, so a copy costs its bounding volume, not its geometry).
 ///
@@ -813,7 +914,6 @@ impl std::fmt::Debug for VehicleSimWorld {
             .finish_non_exhaustive()
     }
 }
-
 /// Adds a fixed box to a world with no entity behind it: a test track, a bench's level.
 pub fn add_static_box(physics: &mut PhysicsWorld, center: Vec3, half_extents: Vec3) {
     physics.colliders.insert(
@@ -821,7 +921,6 @@ pub fn add_static_box(physics: &mut PhysicsWorld, center: Vec3, half_extents: Ve
             .translation(to_rapier_vec3(center)),
     );
 }
-
 /// Whether a collider of the shared world belongs in a car's private world.
 fn is_static(physics: &PhysicsWorld, collider: &rapier3d::geometry::Collider) -> bool {
     !collider.is_sensor()
@@ -830,7 +929,6 @@ fn is_static(physics: &PhysicsWorld, collider: &rapier3d::geometry::Collider) ->
             .and_then(|parent| physics.bodies.get(parent))
             .is_none_or(rapier3d::dynamics::RigidBody::is_fixed)
 }
-
 /// An order-sensitive signature of the shared world's static colliders: their handles, poses and
 /// shapes. A shape counts by its type, its local bounding box (ADR-7431) and its identity, the
 /// address of the shared shape it holds (ADR-10237): a collider resized, replaced in place
@@ -875,7 +973,7 @@ fn step_world(physics: &mut PhysicsWorld, settings: &VehicleSimSettings, dt: f32
     // The live step clamps these to MAX_SOLVER_ITERATIONS / MAX_CCD_SUBSTEPS (world.rs); the
     // private world must clamp the same way or settings past the clamp step a car differently
     // from the shared world it exists to reproduce.
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
     {
         use crate::backend::{StepParams, WorldBackend};
         let params = StepParams {
@@ -885,45 +983,7 @@ fn step_world(physics: &mut PhysicsWorld, settings: &VehicleSimSettings, dt: f32
         };
         let _outcome = WorldBackend::step_world(physics, settings.gravity, params);
     }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt,
-            num_solver_iterations: settings.solver_iterations.clamp(1, MAX_SOLVER_ITERATIONS),
-            max_ccd_substeps: settings.ccd_substeps.clamp(1, MAX_CCD_SUBSTEPS),
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(settings.gravity),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
 }
-
 /// Copies the static colliders and builds their bounding volume, so the first wheel ray finds them.
 fn copy_statics(into: &mut PhysicsWorld, shared: &PhysicsWorld, settings: &VehicleSimSettings, dt: f32) {
     for (_, collider) in shared.colliders.iter() {
@@ -960,25 +1020,21 @@ impl VehicleSimWorld {
             statics_signature: statics_signature(shared),
         })
     }
-
     /// The vehicle.
     #[must_use]
     pub fn vehicle(&self) -> &Vehicle {
         &self.vehicle
     }
-
     /// The private world.
     #[must_use]
     pub fn physics(&self) -> &PhysicsWorld {
         &self.physics
     }
-
     /// Colliders in the private world (the chassis' included).
     #[must_use]
     pub fn collider_count(&self) -> usize {
         self.physics.colliders.len()
     }
-
     /// Brings the static colliders up to date when the shared world's changed (a streamed tile, a
     /// removed wall), keeping the vehicle where it is. Returns whether anything changed. Cost: one
     /// walk over the shared world's colliders; a rebuild when the set changed.
@@ -1016,7 +1072,6 @@ impl VehicleSimWorld {
             })?;
         Ok(true)
     }
-
     /// One fixed step: applies the input, then steps the private world.
     ///
     /// # Errors
@@ -1032,7 +1087,6 @@ impl VehicleSimWorld {
         step_world(&mut self.physics, &self.settings, dt);
         Ok(())
     }
-
     /// A driver's gear change: see [`Vehicle::request_shift`].
     ///
     /// # Errors
@@ -1040,7 +1094,6 @@ impl VehicleSimWorld {
     pub fn request_shift(&mut self, request: ShiftRequest) -> Result<i32, VehicleError> {
         self.vehicle.request_shift(request)
     }
-
     /// Saves the vehicle.
     ///
     /// # Errors
@@ -1048,7 +1101,6 @@ impl VehicleSimWorld {
     pub fn snapshot(&self) -> Result<VehicleSnapshot, VehicleError> {
         self.vehicle.snapshot(&self.physics)
     }
-
     /// Restores a [`VehicleSnapshot`] (the module docs say when that is exact; a checkpoint always is).
     ///
     /// # Errors
@@ -1056,7 +1108,6 @@ impl VehicleSimWorld {
     pub fn restore(&mut self, snapshot: &VehicleSnapshot) -> Result<(), VehicleSnapshotError> {
         self.vehicle.restore(&mut self.physics, snapshot)
     }
-
     /// Goes on from a corrected state: see [`Vehicle::apply_core`].
     ///
     /// # Errors
@@ -1064,7 +1115,6 @@ impl VehicleSimWorld {
     pub fn apply_core(&mut self, core: &VehicleCore) -> Result<(), VehicleSnapshotError> {
         self.vehicle.apply_core(&mut self.physics, core)
     }
-
     /// Saves the vehicle and this world's contact caches, so [`Self::rewind`] is exact even with the
     /// chassis body in contact. Costs a copy of the world's bounding volume.
     ///
@@ -1072,7 +1122,7 @@ impl VehicleSimWorld {
     /// [`VehicleError::ChassisMissing`] when the chassis is gone.
     pub fn checkpoint(&self) -> Result<VehicleCheckpoint, VehicleError> {
         let snapshot = self.snapshot()?;
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
         let backend = self
             .physics
             .save_backend_state()
@@ -1082,11 +1132,10 @@ impl VehicleSimWorld {
             islands: (*self.physics.islands).clone(),
             broad_phase: (*self.physics.broad_phase).clone(),
             narrow_phase: self.physics.narrow_phase.clone(),
-            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
             backend,
         })
     }
-
     /// Goes back to a checkpoint of this world: the next step gives the bits it gave after the save.
     ///
     /// # Errors
@@ -1097,14 +1146,13 @@ impl VehicleSimWorld {
         *self.physics.islands = checkpoint.islands.clone();
         *self.physics.broad_phase = checkpoint.broad_phase.clone();
         self.physics.narrow_phase = checkpoint.narrow_phase.clone();
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
         self.physics
             .restore_backend_state(&checkpoint.backend)
             .map_err(|_| VehicleSnapshotError::Vehicle(VehicleError::StateNotFinite))?;
         Ok(())
     }
 }
-
 /// `.vehicle-snapshot.ron`'s schema fingerprint for `cargo xtask check-formats`: the snapshot's own
 /// fields and nested tire state. Its rapier wheel record can change with rapier, requiring a
 /// separate version and migration decision when that happens.
@@ -1115,7 +1163,6 @@ pub fn vehicle_snapshot_schema_fingerprint() -> String {
         regia_core::schema::serde_field_names::<TireSnapshot>(),
     ])
 }
-
 /// Rewrites a v1 saved vehicle as v2, defaulting its tire transient state to zero.
 /// Valid current files are returned unchanged, including comments.
 ///
@@ -1130,17 +1177,33 @@ pub fn migrate_vehicle_snapshot(text: &str) -> Result<String, VehicleSnapshotErr
         snapshot.to_ron()
     }
 }
-
 /// Older versions the reader migrates from: v1, before tire transient state.
 #[must_use]
 pub fn vehicle_snapshot_migration_sources() -> Vec<u32> {
     vec![1]
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A wheel's numbers are written as fields, tuples and lists, so a non-finite one can follow
+    /// any delimiter.
+    #[test]
+    fn the_token_scan_finds_values_after_any_delimiter() {
+        for text in [
+            "(inf,0.0)",
+            "[0.0,inf]",
+            "(a: inf)",
+            "Some(inf)",
+            "(0.0,-inf)",
+            "[NaN]",
+        ] {
+            assert!(has_non_finite_token(text), "{text}");
+        }
+        for text in ["(raycast_info:1.0)", "(inf_a:1.0,info:2.0)", "(a:1.0)"] {
+            assert!(!has_non_finite_token(text), "{text}");
+        }
+    }
     /// A snapshot's error codes are the protocol's shape: lowercase ascii, digits and `_`.
     #[test]
     fn error_codes_are_protocol_shaped() {
@@ -1166,7 +1229,6 @@ mod tests {
             );
         }
     }
-
     /// The tire-transient state (ADR-3276) survives a snapshot: the lag the next step starts from
     /// and the readouts. A snapshot written before tire transients reads them as 0.
     #[test]
@@ -1203,7 +1265,6 @@ mod tests {
         assert_eq!(old.state().lag, 0.0);
         assert_eq!(old.state().forces.aligning_torque, 0.0);
     }
-
     /// Regression: `step_physics` clamps the solver iterations to 64 and the CCD substeps to 16,
     /// but the private world handed rapier the raw counts, so settings past the clamp stepped a
     /// car differently from the shared world it is meant to match. Both clamp now: a private
@@ -1259,7 +1320,6 @@ mod tests {
         }
         assert!(after_contact.is_some(), "the car reached the wall");
     }
-
     /// Only the two non-finite spellings count; a field name with `inf` in it does not.
     #[test]
     fn the_token_scan_finds_only_values() {
@@ -1268,7 +1328,6 @@ mod tests {
         assert!(has_non_finite_token("(a:-inf)"));
         assert!(!has_non_finite_token("(raycast_info:(x:1.0))"));
     }
-
     /// Regression: `sync_statics` replaced the private world with a fresh
     /// car at the saved pose, then ignored every restore error but `Vehicle(..)`, so a car whose
     /// velocity had gone non-finite came back standing still while the call reported success.
@@ -1329,7 +1388,6 @@ mod tests {
         assert_eq!(private.sync_statics(&shared, dt), Ok(true));
         assert_eq!(private.collider_count(), colliders + 1);
     }
-
     /// ADR-7431 (5): a static collider whose shape changes in place (same handle, same pose) is
     /// a change of the statics: the private world rebuilds once and carries the new shape. Before
     /// ADR-7431 the signature hashed handles and poses only, so the car kept driving against the
@@ -1379,7 +1437,6 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert_eq!(tallest, 6.0, "the private world carries the new shape");
     }
-
     /// KI-GP-021 (ADR-10237): a static collider replaced by a new shape of the same type with the
     /// same local bounding box (a block edited into a ramp inside its box) rebuilds the private
     /// world once. Before ADR-10237 the signature hashed the shape type and bounds only, so this
@@ -1450,7 +1507,6 @@ mod tests {
             .collect();
         assert_eq!(hull_points, vec![6], "the private world carries the ramp");
     }
-
     /// KI-GP-021 (ADR-10237): editing a static collider's shape in place (`Collider::shape_mut`)
     /// is a change too. The private world shares the shape, so the edit copies it on write and
     /// the shared world's collider holds a new shape, which the signature sees, even when the
@@ -1518,5 +1574,38 @@ mod tests {
             vec![Vec3::new(4.0, 3.0, 0.0)],
             "the private world carries the edited triangle"
         );
+    }
+
+    /// Restoring copies every wheel number into the live car, so `validate` checks each of them, not
+    /// only the rolling angle.
+    #[test]
+    fn a_non_finite_wheel_number_is_refused() {
+        type Edit = fn(&mut Wheel);
+        let mut physics = PhysicsWorld::default();
+        let car = Vehicle::spawn(
+            &mut physics,
+            VehicleConfig::default(),
+            Vec3::new(0.0, 2.0, 0.0),
+            Quat::IDENTITY,
+        )
+        .expect("car");
+        let good = car.snapshot(&physics).expect("snapshot");
+        assert_eq!(good.validate(), Ok(()));
+        let edits: [(&str, Edit); 6] = [
+            ("rotation", |w| w.rotation = f32::NAN),
+            ("steering", |w| w.steering = f32::INFINITY),
+            ("engine_force", |w| w.engine_force = f32::NAN),
+            ("brake", |w| w.brake = f32::NEG_INFINITY),
+            ("suspension force", |w| w.wheel_suspension_force = f32::NAN),
+            ("friction_slip", |w| w.friction_slip = f32::NAN),
+        ];
+        for (name, edit) in edits {
+            let mut bad = good.clone();
+            edit(&mut bad.wheels[1].0);
+            assert!(
+                matches!(bad.validate(), Err(VehicleSnapshotError::NotFinite { .. })),
+                "{name}"
+            );
+        }
     }
 }

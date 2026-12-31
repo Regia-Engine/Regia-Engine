@@ -195,10 +195,12 @@ pub fn paint(ui: &mut egui::Ui, world: &World, pane_rect: egui::Rect, index: usi
     child.add(
         egui::Label::new(egui::RichText::new(text.clone()).font(font).color(text_color)).selectable(true),
     );
-    let copy = child.small_button(copy_label).on_hover_text(tr!(
-        "ed-pane-info-copy-hint",
-        "Copy the pane information to the clipboard"
-    ));
+    let copy = child
+        .add(crate::controls::floor_button(&child, copy_label))
+        .on_hover_text(tr!(
+            "ed-pane-info-copy-hint",
+            "Copy the pane information to the clipboard"
+        ));
     if copy.clicked() {
         child.ctx().copy_text(text);
     }

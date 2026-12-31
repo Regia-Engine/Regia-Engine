@@ -132,6 +132,8 @@ fn parameter_set(material: &MaterialAssetRon) -> Vec<String> {
     for (name, present) in [
         ("transmission", material.transmission.is_some()),
         ("thin_film", material.thin_film.is_some()),
+        ("weathering", material.weathering.is_some()),
+        ("bent_normal_map", material.bent_normal_map.is_some()),
         ("weather", material.weather.is_some()),
         ("subsurface", material.subsurface.is_some()),
         (
@@ -180,7 +182,7 @@ fn slot_text(slot: Option<&TextureSlot>) -> String {
 }
 
 /// The values an instance could override, by field (every member of a group has the same list).
-fn values(material: &MaterialAssetRon) -> [(&'static str, String); 19] {
+fn values(material: &MaterialAssetRon) -> [(&'static str, String); 21] {
     let base = &material.base;
     let state = &material.render_state;
     [
@@ -201,6 +203,8 @@ fn values(material: &MaterialAssetRon) -> [(&'static str, String); 19] {
         ("hard_surface", format!("{:?}", material.hard_surface)),
         ("transmission", format!("{:?}", material.transmission)),
         ("thin_film", format!("{:?}", material.thin_film)),
+        ("weathering", format!("{:?}", material.weathering)),
+        ("bent_normal_map", slot_text(material.bent_normal_map.as_ref())),
         ("layers", format!("{:?}", material.layers)),
         (
             "weather_subsurface",

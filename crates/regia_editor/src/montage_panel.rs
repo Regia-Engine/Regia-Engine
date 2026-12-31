@@ -13,6 +13,8 @@
 //! that plays to the end of a clip nobody has loaded has no known length; the timeline draws it one second
 //! long, hatched, and the describe answer carries `montage_clip_length_unknown`.
 
+use std::path::Path;
+
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_animation::montage_edit::{FollowEdit, FollowModeEdit};
@@ -20,6 +22,7 @@ use regia_animation::{RotationKind, WarpAnchor, WarpMode};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
+use crate::atomic_write::DiskBase;
 use crate::data_panels::{PanelError, from_rpc, opt_bool, opt_f32, str_param};
 use crate::viewport_agent::Handler;
 
@@ -174,14 +177,45 @@ pub struct MontagePanel {
 /// Most steps the panel's undo journal keeps.
 pub const JOURNAL_DEPTH: usize = 64;
 
+/// What each notice's edit left in the files it lists, in their order (`None`: no file): what the next
+/// notice of the same file replaced, else what the file holds now.
+fn written_bytes(root: &Path, notices: &[regia_agent::SlotEditNotice]) -> Vec<Vec<Option<Vec<u8>>>> {
+    notices
+        .iter()
+        .enumerate()
+        .map(|(index, notice)| {
+            let left = |path: &String| {
+                notices[index + 1..]
+                    .iter()
+                    .flat_map(|later| &later.replaced)
+                    .find(|file| file.path == *path)
+                    .map_or_else(
+                        || DiskBase::read(&root.join(path)).ok().and_then(|now| now.bytes),
+                        |file| file.text.clone().map(String::into_bytes),
+                    )
+            };
+            notice.replaced.iter().map(|file| left(&file.path)).collect()
+        })
+        .collect()
+}
+
+/// The ruler's ticks, one per half second of `[0, length]`, that lie in the seconds `from..=to` in
+/// view. They are counted, not added up: a tick far along may be below the float spacing.
+fn ruler_ticks(length: f32, from: f32, to: f32) -> impl Iterator<Item = f32> {
+    let last = (f64::from((length + 1e-3).min(to)) * 2.0).floor() as u64;
+    let first = (f64::from(from) * 2.0).floor() as u64;
+    (first..=last).map(|tick| (tick as f64 * 0.5) as f32)
+}
+
 /// One step of the panel's undo journal.
 #[derive(Clone, Debug, PartialEq)]
 enum UndoStep {
     /// An `anim.montage_edit` of the open asset: the agent's undo stack holds its text.
     Montage(String),
     /// An `anim.montage_slot_edit`: every file it wrote (project-relative) with its text before
-    /// (`None`: the file did not exist, as a slot table that was the engine default).
-    Slots(Vec<(String, Option<String>)>),
+    /// (`None`: the file did not exist, as a slot table that was the engine default), and the
+    /// bytes it wrote.
+    Slots(Vec<(String, Option<String>)>, Vec<Option<Vec<u8>>>),
 }
 
 /// The warp-window form below the lanes (`add_warp`).
@@ -702,7 +736,7 @@ impl MontagePanel {
             .map_err(|e| from_rpc(&e, "montage_panel_open_failed"))?;
         if self.asset.as_deref() != Some(asset) {
             // The agent's undo stack is per asset: another montage's steps are not this one's.
-            self.journal.retain(|step| matches!(step, UndoStep::Slots(_)));
+            self.journal.retain(|step| matches!(step, UndoStep::Slots(..)));
         }
         self.asset = Some(asset.to_owned());
         self.described = Some(described);
@@ -778,7 +812,7 @@ impl MontagePanel {
             self.absorb_direct_slot_edits(world);
         }
         let undo = edit.get("op").and_then(Value::as_str) == Some("undo");
-        if undo && !dry_run && matches!(self.journal.last(), Some(UndoStep::Slots(_))) {
+        if undo && !dry_run && matches!(self.journal.last(), Some(UndoStep::Slots(..))) {
             return self.undo_slots(world);
         }
         let asset = self
@@ -935,7 +969,8 @@ impl MontagePanel {
         let loaded = self.slots.path.clone();
         let mut rewrote_open = false;
         let mut rewrote_table = false;
-        for notice in notices {
+        let written = written_bytes(&project_root(world), &notices);
+        for (notice, written) in notices.into_iter().zip(written) {
             if loaded.as_ref() == Some(&notice.table) {
                 rewrote_table = true;
             }
@@ -951,7 +986,7 @@ impl MontagePanel {
                 .into_iter()
                 .map(|file| (file.path, file.text))
                 .collect();
-            self.push_step(UndoStep::Slots(files));
+            self.push_step(UndoStep::Slots(files, written));
         }
         if rewrote_open && let Some(asset) = &open {
             self.journal
@@ -997,18 +1032,36 @@ impl MontagePanel {
     }
 
     /// Undoes the newest journal step, a slot-table edit: puts back every file it wrote (removes one
-    /// it created), then reads the table and the open montage again.
+    /// it created), then reads the table and the open montage again. When one of them changed on disk
+    /// since the step wrote it, nothing is written and the step stays (`montage_panel_disk_changed`).
     fn undo_slots(&mut self, world: &mut World) -> Result<Value, PanelError> {
-        let Some(UndoStep::Slots(files)) = self.journal.pop() else {
+        let Some(UndoStep::Slots(files, written)) = self.journal.pop() else {
             return Err(err("nothing_to_undo", "the newest step is not a slot-table edit"));
         };
         let root = project_root(world);
+        for ((rel, text), wrote) in files.iter().zip(&written) {
+            let refused = match DiskBase::read(&root.join(rel)) {
+                // A file an interrupted undo already put back is not a change from elsewhere.
+                Ok(now)
+                    if now.bytes == *wrote || now.bytes.as_deref() == text.as_ref().map(String::as_bytes) =>
+                {
+                    continue;
+                }
+                Ok(_) => err(
+                    "disk_changed",
+                    format!("{rel} changed on disk since the slot edit; nothing was undone"),
+                ),
+                Err(e) => err("io_failed", e),
+            };
+            self.journal.push(UndoStep::Slots(files, written));
+            return Err(refused);
+        }
         let mut restored = Vec::new();
         for (rel, text) in &files {
             let full = root.join(rel);
             let result = match text {
                 Some(text) => crate::data_panels::write_atomic(&full, text, "montage_panel"),
-                None => match std::fs::remove_file(&full) {
+                None => match crate::atomic_write::remove_file(&full) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(e) => Err(err("io_failed", format!("{rel}: {e}"))),
@@ -1016,7 +1069,7 @@ impl MontagePanel {
             };
             if let Err(e) = result {
                 // Keep the step so a second Undo can try again.
-                self.journal.push(UndoStep::Slots(files.clone()));
+                self.journal.push(UndoStep::Slots(files, written));
                 return Err(e);
             }
             restored.push(rel.clone());
@@ -1577,10 +1630,12 @@ fn draw(
         ),
     );
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
-            "ed-montage-panel-assets-anim-combo-montage-ron",
-            "assets/anim/combo.montage.ron"
-        )));
+        ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_input).hint_text(tr!(
+                "ed-montage-panel-assets-anim-combo-montage-ron",
+                "assets/anim/combo.montage.ron"
+            )),
+        );
         if ui.button(tr!("ed-montage-panel-open", "Open")).clicked() {
             panel.open_requested = true;
         }
@@ -1707,8 +1762,7 @@ fn draw(
             let font = egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS);
             let text = egui::Color32::from_gray(200);
             // Ruler.
-            let mut t = 0.0;
-            while t <= length + 1e-3 {
+            for t in ruler_ticks(length, t_of(painter.clip_rect().left()), t_of(painter.clip_rect().right())) {
                 painter.line_segment(
                     [
                         egui::pos2(x_of(t), rect.top()),
@@ -1723,7 +1777,6 @@ fn draw(
                     font.clone(),
                     text,
                 );
-                t += 0.5;
             }
             // The previewed chain, under everything.
             for step in &chain {
@@ -2014,13 +2067,13 @@ fn draw(
                     if changed {
                         edits.push(json!({ "op": "move_segment", "track": track, "segment": segment, "start": s.start, "rate": s.rate, "loops": s.loops }));
                     }
-                    if ui.small_button("◀").clicked() && segment > 0 {
+                    if ui.add(crate::controls::floor_button(ui, "◀")).clicked() && segment > 0 {
                         edits.push(json!({ "op": "move_segment", "track": track, "segment": segment, "to": segment - 1 }));
                     }
-                    if ui.small_button("▶").clicked() {
+                    if ui.add(crate::controls::floor_button(ui, "▶")).clicked() {
                         edits.push(json!({ "op": "move_segment", "track": track, "segment": segment, "to": segment + 1 }));
                     }
-                    if ui.small_button(tr!("ed-montage-panel-remove", "Remove")).clicked() {
+                    if ui.add(crate::controls::floor_button(ui, tr!("ed-montage-panel-remove", "Remove"))).clicked() {
                         edits.push(json!({ "op": "remove_segment", "track": track, "segment": segment }));
                     }
                 });
@@ -2070,12 +2123,12 @@ fn draw(
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.add_clip)
+            crate::controls::floor_singleline(ui, &mut panel.add_clip)
                 .hint_text(tr!("ed-montage-panel-clip", "clip"))
                 .desired_width(90.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut panel.add_slot)
+            crate::controls::floor_singleline(ui, &mut panel.add_slot)
                 .hint_text(tr!(
                     "ed-montage-panel-slot-a-new-one-adds",
                     "slot (a new one adds a track)"
@@ -2097,7 +2150,7 @@ fn draw(
             edits.push(add_segment_edit(&slot, panel.add_clip.trim()));
         }
         ui.add(
-            egui::TextEdit::singleline(&mut panel.add_notify)
+            crate::controls::floor_singleline(ui, &mut panel.add_notify)
                 .hint_text(tr!("ed-montage-panel-notify-2", "notify"))
                 .desired_width(90.0),
         );
@@ -2134,16 +2187,20 @@ fn draw(
         ));
     }
     for issue in described["issues"].as_array().into_iter().flatten() {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 170, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 170, 80),
-            ),
-            format!(
-                "{}: {}",
-                issue["code"].as_str().unwrap_or("?"),
-                issue["detail"].as_str().unwrap_or("")
+                format!(
+                    "{}: {}",
+                    issue["code"].as_str().unwrap_or("?"),
+                    issue["detail"].as_str().unwrap_or("")
+                ),
             ),
         );
     }
@@ -2254,7 +2311,7 @@ fn warp_row(ui: &mut egui::Ui, panel: &mut MontagePanel, edits: &mut Vec<Value>)
     ui.horizontal(|ui| {
         ui.label(tr!("ed-montage-panel-warp-2", "Warp"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.warp.target)
+            crate::controls::floor_singleline(ui, &mut panel.warp.target)
                 .hint_text(tr!("ed-montage-panel-target", "target"))
                 .desired_width(90.0),
         );
@@ -2358,7 +2415,7 @@ fn warp_m2_row(ui: &mut egui::Ui, warp: &mut WarpForm) {
             WarpAnchor::Root => {}
             WarpAnchor::Bone(bone) => {
                 ui.add(
-                    egui::TextEdit::singleline(bone)
+                    crate::controls::floor_singleline(ui, bone)
                         .hint_text(tr!("ed-montage-panel-anchor-bone", "anchor bone"))
                         .desired_width(90.0),
                 );
@@ -2442,7 +2499,7 @@ fn slot_table(ui: &mut egui::Ui, panel: &mut MontagePanel) {
             let table = &mut panel.slots;
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut table.path_input)
+                    crate::controls::floor_singleline(ui, &mut table.path_input)
                         .hint_text(tr!(
                             "ed-montage-panel-assets-anim-hero-slots-ron",
                             "assets/anim/hero.slots.ron"
@@ -2488,7 +2545,7 @@ fn slot_table(ui: &mut egui::Ui, panel: &mut MontagePanel) {
                         users = users
                     ));
                     let to = table.rename.entry(name.clone()).or_insert_with(|| name.clone());
-                    ui.add(egui::TextEdit::singleline(to).desired_width(90.0));
+                    ui.add(crate::controls::floor_singleline(ui, to).desired_width(90.0));
                     let to = to.trim().to_owned();
                     if ui
                         .button(tr!("ed-montage-panel-rename-slot", "Rename slot"))
@@ -2519,12 +2576,12 @@ fn slot_table(ui: &mut egui::Ui, panel: &mut MontagePanel) {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.add(
-                        egui::TextEdit::singleline(&mut form.group)
+                        crate::controls::floor_singleline(ui, &mut form.group)
                             .hint_text(tr!("ed-montage-panel-group", "group"))
                             .desired_width(70.0),
                     );
                     ui.add(
-                        egui::TextEdit::singleline(&mut form.joints)
+                        crate::controls::floor_singleline(ui, &mut form.joints)
                             .hint_text(tr!(
                                 "ed-montage-panel-joints-none-full-body",
                                 "joints (none = full body)"
@@ -2545,12 +2602,12 @@ fn slot_table(ui: &mut egui::Ui, panel: &mut MontagePanel) {
             }
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut table.new_name)
+                    crate::controls::floor_singleline(ui, &mut table.new_name)
                         .hint_text(tr!("ed-montage-panel-new-slot", "new slot"))
                         .desired_width(90.0),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut table.new_group)
+                    crate::controls::floor_singleline(ui, &mut table.new_group)
                         .hint_text(tr!("ed-montage-panel-group", "group"))
                         .desired_width(70.0),
                 );

@@ -6,83 +6,28 @@
 //! balance, drag, rolling resistance) and Milliken and Milliken (roll stiffness). Every test runs a
 //! fixed number of steps; no GPU, window or wall clock.
 
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
-use rapier3d::dynamics::RigidBodyBuilder;
-use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
-use regia_physics::PhysicsWorld;
-use regia_physics::convert::to_rapier_vec3;
 use regia_physics::vehicle::{Vehicle, VehicleConfig, VehicleError, VehicleInput, WheelConfig};
 use regia_physics::vehicle_drivetrain::{
     AbsConfig, AeroConfig, AidsConfig, AntiRollBar, ClutchConfig, Differential, DriveLayout, Drivetrain,
     DrivetrainConfig, DrivetrainInput, DrivetrainState, EngineConfig, GearboxConfig, ShiftRequest,
     TireConfig, TractionControlConfig, WheelContact,
 };
+use regia_physics::{BodyDescriptor, ColliderDescriptor, PhysicsWorld};
 
 const DT: f32 = 1.0 / 60.0;
 const G: f32 = 9.81;
 const RPM_PER_RAD_S: f32 = 60.0 / std::f32::consts::TAU;
 
-/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
+/// Steps the selected backend once.
 fn step(physics: &mut PhysicsWorld) {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-    {
-        physics.step_simulation(Vec3::new(0.0, -G, 0.0), DT);
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt: DT,
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(Vec3::new(0.0, -G, 0.0)),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
+    physics.step_simulation(Vec3::new(0.0, -G, 0.0), DT);
 }
-
 /// A world with a 30 km flat plane at y = 0, long enough for a top-speed run.
 fn flat_world() -> PhysicsWorld {
     let mut physics = PhysicsWorld::default();
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -0.5, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    colliders.insert_with_parent(
-        ColliderBuilder::cuboid(15_000.0, 0.5, 15_000.0).build(),
-        body,
-        bodies,
-    );
+    let body = physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -0.5, 0.0)));
+    physics.spawn_collider(&ColliderDescriptor::cuboid(15_000.0, 0.5, 15_000.0), Some(body));
     physics
 }
 
@@ -92,7 +37,6 @@ fn geared(drivetrain: DrivetrainConfig) -> VehicleConfig {
         ..VehicleConfig::default()
     }
 }
-
 /// A car settled on its springs for one second at the origin, facing −Z.
 fn settled(config: VehicleConfig) -> (PhysicsWorld, Vehicle) {
     let mut physics = flat_world();
@@ -119,7 +63,6 @@ fn throttle(amount: f32) -> VehicleInput {
 fn speed(physics: &PhysicsWorld, vehicle: &Vehicle) -> f32 {
     vehicle.state(physics).expect("state").forward_speed
 }
-
 /// Drives forward at full throttle until `target` m/s (at most `limit` steps).
 fn drive_to_speed(physics: &mut PhysicsWorld, vehicle: &mut Vehicle, target: f32, limit: usize) {
     for _ in 0..limit {
@@ -130,7 +73,6 @@ fn drive_to_speed(physics: &mut PhysicsWorld, vehicle: &mut Vehicle, target: f32
     }
     panic!("never reached {target} m/s: {}", speed(physics, vehicle));
 }
-
 /// An engine with one flat torque.
 fn flat_engine(torque: f32) -> EngineConfig {
     EngineConfig {
@@ -140,7 +82,6 @@ fn flat_engine(torque: f32) -> EngineConfig {
         ..EngineConfig::default()
     }
 }
-
 /// A gearbox with one forward gear.
 fn one_gear(ratio: f32) -> GearboxConfig {
     GearboxConfig {
@@ -156,7 +97,6 @@ fn one_gear(ratio: f32) -> GearboxConfig {
 // ---------------------------------------------------------------------------
 // Acceptance: top speed
 // ---------------------------------------------------------------------------
-
 #[test]
 fn top_speed_settles_where_the_wheel_force_equals_drag_plus_rolling_resistance() {
     // One gear and a flat torque, so the balance has a closed form:
@@ -206,7 +146,6 @@ fn top_speed_settles_where_the_wheel_force_equals_drag_plus_rolling_resistance()
         error * 100.0
     );
 }
-
 #[test]
 fn a_geared_car_tops_out_on_its_own_curve_and_ratio() {
     let aero = AeroConfig {
@@ -258,7 +197,6 @@ fn a_geared_car_tops_out_on_its_own_curve_and_ratio() {
 // ---------------------------------------------------------------------------
 // Acceptance: the gearbox
 // ---------------------------------------------------------------------------
-
 #[test]
 fn the_automatic_shifts_up_at_the_threshold_rpm_and_engages_after_the_shift_time() {
     // An engine the tires can take, so the rpm climbs with the ground speed: a spinning wheel holds
@@ -311,7 +249,6 @@ fn the_automatic_shifts_up_at_the_threshold_rpm_and_engages_after_the_shift_time
     }
     assert_eq!(shifts, 3, "peak rpm since the last shift: {peak_rpm_before}");
 }
-
 #[test]
 fn a_spinning_wheel_does_not_run_the_automatic_up_through_the_box() {
     // Far more engine than grip: the rpm reaches the threshold within a second, at walking pace.
@@ -330,7 +267,6 @@ fn a_spinning_wheel_does_not_run_the_automatic_up_through_the_box() {
     assert_eq!(state.gear(), 1, "it holds first gear");
     assert_eq!(state.upshifts(), 0);
 }
-
 #[test]
 fn rpm_follows_the_driven_wheels_through_the_ratios() {
     let drivetrain = DrivetrainConfig::default();
@@ -365,7 +301,6 @@ fn rpm_follows_the_driven_wheels_through_the_ratios() {
         readout.speed
     );
 }
-
 #[test]
 fn braking_steps_the_automatic_back_down() {
     let drivetrain = DrivetrainConfig::default();
@@ -397,7 +332,6 @@ fn braking_steps_the_automatic_back_down() {
     assert_eq!(vehicle.drivetrain().expect("geared").gear(), 1, "back in first");
     assert!(speed(&physics, &vehicle).abs() < 0.2);
 }
-
 #[test]
 fn a_manual_shift_holds_its_gear_and_refuses_gears_that_do_not_exist() {
     let drivetrain = DrivetrainConfig::default();
@@ -455,7 +389,6 @@ fn a_manual_shift_holds_its_gear_and_refuses_gears_that_do_not_exist() {
         "vehicle_invalid_gear"
     );
 }
-
 #[test]
 fn a_negative_throttle_brakes_first_then_reverses() {
     let (mut physics, mut vehicle) = settled(geared(DrivetrainConfig::default()));
@@ -492,7 +425,6 @@ fn a_negative_throttle_brakes_first_then_reverses() {
     drive(&mut physics, &mut vehicle, throttle(1.0), 3 * 60);
     assert!(speed(&physics, &vehicle) > 2.0);
 }
-
 #[test]
 fn the_clutch_slips_on_a_launch_and_the_idle_car_stays_put() {
     let (mut physics, mut vehicle) = settled(geared(DrivetrainConfig::default()));
@@ -530,7 +462,6 @@ fn the_clutch_slips_on_a_launch_and_the_idle_car_stays_put() {
     }
     assert!(locked, "the clutch never locked");
 }
-
 #[test]
 fn engine_braking_slows_a_coasting_car_more_than_neutral() {
     let coast = |neutral: bool| {
@@ -555,7 +486,6 @@ fn engine_braking_slows_a_coasting_car_more_than_neutral() {
 // ---------------------------------------------------------------------------
 // Acceptance: differentials (pure)
 // ---------------------------------------------------------------------------
-
 /// A rear-wheel state on split grip: the left rear has full load, the right rear almost none, both
 /// rolling over the ground at `ground` m/s. Returns the state after `steps` full-throttle steps.
 fn split_grip(drivetrain: &DrivetrainConfig, ground: f32, steps: usize) -> DrivetrainState {
@@ -585,7 +515,6 @@ fn split_grip(drivetrain: &DrivetrainConfig, ground: f32, steps: usize) -> Drive
     }
     state
 }
-
 /// The default car held in one gear, so a shift does not interrupt the torque being measured.
 fn rear_drive(rear: Differential) -> DrivetrainConfig {
     DrivetrainConfig {
@@ -598,7 +527,6 @@ fn rear_drive(rear: Differential) -> DrivetrainConfig {
         ..DrivetrainConfig::default()
     }
 }
-
 #[test]
 fn an_open_differential_splits_torque_equally() {
     let state = split_grip(&rear_drive(Differential::Open), 8.0, 60);
@@ -622,7 +550,6 @@ fn an_open_differential_splits_torque_equally() {
     assert_eq!(wheels[0].drive_torque, 0.0);
     assert_eq!(wheels[1].drive_torque, 0.0);
 }
-
 #[test]
 fn a_locked_differential_gives_equal_wheel_speeds() {
     let state = split_grip(&rear_drive(Differential::Locked), 8.0, 60);
@@ -641,7 +568,6 @@ fn a_locked_differential_gives_equal_wheel_speeds() {
         wheels[3].drive_torque
     );
 }
-
 #[test]
 fn a_limited_slip_differential_holds_its_torque_bias_ratio() {
     let bias = 2.5;
@@ -700,7 +626,6 @@ fn a_limited_slip_differential_holds_its_torque_bias_ratio() {
     let ratio = wheels[2].drive_torque / wheels[3].drive_torque;
     assert!(ratio > 1.2 && ratio < bias, "{ratio}");
 }
-
 #[test]
 fn awd_splits_torque_by_the_centre_share_and_a_locked_centre_ties_the_axles() {
     let vehicle = VehicleConfig::default();
@@ -759,7 +684,6 @@ fn awd_splits_torque_by_the_centre_share_and_a_locked_centre_ties_the_axles() {
         "the torque goes to the axle with the grip: {front} vs {rear}"
     );
 }
-
 #[test]
 fn fwd_drives_the_front_wheels() {
     let (mut physics, mut vehicle) = settled(geared(DrivetrainConfig {
@@ -776,7 +700,6 @@ fn fwd_drives_the_front_wheels() {
 // ---------------------------------------------------------------------------
 // Anti-roll, aero, rolling resistance
 // ---------------------------------------------------------------------------
-
 /// The chassis' roll in a steady right turn, radians, averaged over a second.
 fn steady_turn_roll(anti_roll: Vec<AntiRollBar>, drivetrain: Drivetrain) -> f32 {
     let config = VehicleConfig {
@@ -805,7 +728,6 @@ fn steady_turn_roll(anti_roll: Vec<AntiRollBar>, drivetrain: Drivetrain) -> f32 
     }
     sum / 60.0
 }
-
 #[test]
 fn an_anti_roll_bar_reduces_the_steady_turn_roll_angle() {
     // Roll stiffness of the springs, per unit of track²: k_s (per wheel, the rate per kg × mass).
@@ -841,7 +763,6 @@ fn an_anti_roll_bar_reduces_the_steady_turn_roll_angle() {
         );
     }
 }
-
 #[test]
 fn a_bar_does_nothing_with_a_level_chassis_and_validates_its_wheels() {
     let bar = AntiRollBar {
@@ -887,22 +808,14 @@ fn a_bar_does_nothing_with_a_level_chassis_and_validates_its_wheels() {
 // ---------------------------------------------------------------------------
 // Edges a driver or a config can reach
 // ---------------------------------------------------------------------------
-
 /// How fast a car with a held brake creeps down a slope of `theta` radians, m/s.
 fn creep_speed(theta: f32) -> f32 {
     let tilt = Quat::from_rotation_x(theta);
     let mut physics = PhysicsWorld::default();
-    let body = physics.bodies.insert(RigidBodyBuilder::fixed().build());
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    colliders.insert_with_parent(
-        ColliderBuilder::cuboid(500.0, 0.5, 500.0)
-            .translation(to_rapier_vec3(tilt * Vec3::new(0.0, -0.5, 0.0)))
-            .rotation(to_rapier_vec3(Vec3::X * theta))
-            .build(),
-        body,
-        bodies,
+    let body = physics.spawn_body(&BodyDescriptor::static_body());
+    physics.spawn_collider(
+        &ColliderDescriptor::cuboid(500.0, 0.5, 500.0).with_pose(tilt * Vec3::new(0.0, -0.5, 0.0), tilt),
+        Some(body),
     );
     let config = geared(DrivetrainConfig::default());
     let mut vehicle =
@@ -917,7 +830,6 @@ fn creep_speed(theta: f32) -> f32 {
     let after = vehicle.state(&physics).expect("state").translation;
     (after - before).length() / 5.0
 }
-
 #[test]
 fn a_held_brake_creeps_down_a_slope_at_the_slip_the_tire_needs() {
     // Below the 1 m/s slip floor a locked tire's force is viscous: µ·N·v/s, with s the peak slip. It
@@ -947,7 +859,6 @@ fn a_held_brake_creeps_down_a_slope_at_the_slip_the_tire_needs() {
         "book/user-guide/vehicles.md says about 3.4 cm/s: {gentle_speed}"
     );
 }
-
 #[test]
 fn a_throttle_against_the_travel_in_neutral_brakes_instead_of_taking_reverse() {
     let config = rear_drive(Differential::Open);
@@ -1002,7 +913,6 @@ fn a_throttle_against_the_travel_in_neutral_brakes_instead_of_taking_reverse() {
     assert_eq!(manual.target_gear(), 0);
     assert!(manual.rpm() > 2000.0, "{}", manual.rpm());
 }
-
 #[test]
 fn a_config_the_automatic_cannot_drive_is_refused() {
     let field = |change: fn(&mut DrivetrainConfig)| {
@@ -1065,7 +975,6 @@ fn a_config_the_automatic_cannot_drive_is_refused() {
     };
     assert_eq!(simple.validate(), Ok(()));
 }
-
 #[test]
 fn drag_follows_the_square_of_the_speed_in_a_coast_down() {
     // With no rolling resistance and the clutch out, m_eff dv/dt = −k v², so 1/v grows linearly:
@@ -1112,7 +1021,6 @@ fn drag_follows_the_square_of_the_speed_in_a_coast_down() {
         "{v} vs {analytic} from {v0}"
     );
 }
-
 #[test]
 fn rolling_resistance_decelerates_by_its_coefficient() {
     // No air, clutch out: m_eff dv/dt = −Crr m g.
@@ -1137,7 +1045,6 @@ fn rolling_resistance_decelerates_by_its_coefficient() {
     let analytic = crr * mass * G / m_eff * 5.0;
     assert!((lost - analytic).abs() / analytic < 0.03, "{lost} vs {analytic}");
 }
-
 #[test]
 fn downforce_loads_the_axle_it_is_set_on() {
     let aero = AeroConfig {
@@ -1182,7 +1089,6 @@ fn downforce_loads_the_axle_it_is_set_on() {
 // ---------------------------------------------------------------------------
 // Acceptance: driver aids
 // ---------------------------------------------------------------------------
-
 /// The distance a car takes to stop from 25 m/s under a full brake that can lock every wheel.
 fn stopping_distance(abs: Option<AbsConfig>) -> f32 {
     let mut config = geared(DrivetrainConfig::default());
@@ -1218,7 +1124,6 @@ fn stopping_distance(abs: Option<AbsConfig>) -> f32 {
     }
     panic!("the car never stopped");
 }
-
 #[test]
 fn with_abs_a_car_stops_shorter_than_with_locked_wheels_on_the_same_grip() {
     let tire = TireConfig::default();
@@ -1241,7 +1146,6 @@ fn with_abs_a_car_stops_shorter_than_with_locked_wheels_on_the_same_grip() {
         "ABS {with_abs} vs the peak's {on_peak}"
     );
 }
-
 #[test]
 fn traction_control_cuts_the_throttle_on_wheelspin_and_launches_harder() {
     let launch = |tc: Option<TractionControlConfig>| {
@@ -1272,7 +1176,6 @@ fn traction_control_cuts_the_throttle_on_wheelspin_and_launches_harder() {
     assert!(free_slip > 2.0 * tc_slip, "slip {free_slip} vs {tc_slip}");
     assert!(tc_speed > free_speed, "{tc_speed} vs {free_speed}");
 }
-
 #[test]
 fn the_aids_need_the_geared_drivetrain() {
     let config = VehicleConfig {
@@ -1291,7 +1194,6 @@ fn the_aids_need_the_geared_drivetrain() {
 // ---------------------------------------------------------------------------
 // Readout, reset, determinism
 // ---------------------------------------------------------------------------
-
 #[test]
 fn slip_ratio_and_slip_angle_read_true() {
     let (mut physics, mut vehicle) = settled(geared(DrivetrainConfig::default()));
@@ -1344,7 +1246,6 @@ fn slip_ratio_and_slip_angle_read_true() {
         braking.wheels[0].slip_ratio
     );
 }
-
 #[test]
 fn the_simple_drivetrain_reads_no_engine_and_no_slip_ratio() {
     let (mut physics, mut vehicle) = settled(VehicleConfig::default());
@@ -1362,7 +1263,6 @@ fn the_simple_drivetrain_reads_no_engine_and_no_slip_ratio() {
     // Slip angle is measured for either model: dead straight here.
     assert!(state.wheels.iter().all(|wheel| wheel.slip_angle.abs() < 0.01));
 }
-
 #[test]
 fn reset_puts_the_drivetrain_back_at_idle_in_first() {
     let (mut physics, mut vehicle) = settled(geared(DrivetrainConfig::default()));
@@ -1384,7 +1284,6 @@ fn reset_puts_the_drivetrain_back_at_idle_in_first() {
     assert_eq!(wheels[2].spin_angle, spin);
     assert!(spin > 1.0);
 }
-
 /// Launch, weave, brake and a manual shift: the whole system at once.
 fn scripted_run(config: VehicleConfig) -> (Vec<u64>, Vec<u64>) {
     let mut physics = flat_world();
@@ -1421,7 +1320,6 @@ fn scripted_run(config: VehicleConfig) -> (Vec<u64>, Vec<u64>) {
     }
     (worlds, cars)
 }
-
 #[test]
 fn two_runs_give_the_same_digest() {
     let config = VehicleConfig {
@@ -1466,7 +1364,6 @@ fn two_runs_give_the_same_digest() {
     assert!(cars_a.windows(2).filter(|w| w[0] != w[1]).count() > 1100);
     assert!(worlds_a.windows(2).filter(|w| w[0] != w[1]).count() > 1000);
 }
-
 #[test]
 fn a_geared_car_steers_the_right_way_and_stays_finite_through_a_rough_script() {
     let (mut physics, mut vehicle) = settled(geared(DrivetrainConfig::default()));

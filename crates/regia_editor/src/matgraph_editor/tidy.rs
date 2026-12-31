@@ -2,8 +2,8 @@
 //! Graph cleanup, ignored surface outputs and texture-slot defaults
 //! (`docs/specs/80-matgraph-remainder.md` § 13, ADR-13418).
 //!
-//! - `unreachable_nodes` and `cleanup`: the nodes no sink slot reads, directly or through
-//!   other nodes, removed as one undo step.
+//! - `unreachable_nodes` and `cleanup`: the nodes no sink slot or layer mask reads, directly or
+//!   through other nodes and named reroutes, removed as one undo step.
 //! - `ignored_outputs`: the surface outputs the shading leaves unused (an unlit graph ignores
 //!   the lighting inputs, an opaque one ignores alpha), so the sink can dim them.
 //! - `texture_defaults` and `apply_texture_defaults`: a texture sample wired into a data
@@ -19,14 +19,23 @@ use regia_matgraph::{ColorSpace, GraphAlphaMode, Node, Shading};
 
 use super::model::{DocMode, MatGraphDoc, READ_ONLY};
 
-/// Every node some sink slot reads, directly or through the inputs of other nodes.
+/// Every node some sink slot or layer mask reads, directly or through the inputs of other nodes
+/// and named reroutes.
 #[must_use]
 pub fn reachable_nodes(doc: &MatGraphDoc) -> BTreeSet<String> {
     let slots = doc.sink_slots();
-    reachable_from(doc, slots.iter().filter_map(|s| doc.sink_get(s)))
+    let sinks = slots.iter().filter_map(|s| doc.sink_get(s));
+    reachable_from(doc, sinks.chain(layer_masks(doc)))
 }
 
-/// Every node reachable from `roots` through node inputs (missing names are skipped).
+/// The nodes the entries of the layer stack read as their masks.
+fn layer_masks(doc: &MatGraphDoc) -> impl Iterator<Item = &str> {
+    let masks = doc.graph.layers.iter().filter_map(|l| l.mask_node.as_deref());
+    masks.filter(|m| !m.is_empty())
+}
+
+/// Every node reachable from `roots` through node inputs and from a named reroute's usage to its
+/// declaration (missing names are skipped).
 fn reachable_from<'a>(doc: &MatGraphDoc, roots: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
     let mut stack: Vec<String> = roots.map(str::to_string).collect();
@@ -43,11 +52,14 @@ fn reachable_from<'a>(doc: &MatGraphDoc, roots: impl Iterator<Item = &'a str>) -
                 .filter(|i| !i.is_empty() && !seen.contains(*i))
                 .map(str::to_string),
         );
+        if let Node::NamedRerouteUse(reroute) = node {
+            stack.extend(super::named_reroutes::declaration_node(doc, reroute));
+        }
     }
     seen
 }
 
-/// The nodes no sink slot reads, in name order. A function's `Input` nodes are kept: they show
+/// The nodes no sink slot or layer mask reads, in name order. A function's `Input` nodes are kept: they show
 /// the signature's inputs on the canvas even while nothing reads them.
 #[must_use]
 pub fn unreachable_nodes(doc: &MatGraphDoc) -> Vec<String> {
@@ -66,7 +78,8 @@ pub fn unreachable_nodes(doc: &MatGraphDoc) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// An instance (read-only), or a document whose sink reads nothing (cleanup would empty it).
+/// An instance (read-only), or a document whose sink and layer masks read nothing (cleanup would
+/// empty it).
 pub fn cleanup_doc(doc: &mut MatGraphDoc) -> Result<Vec<String>, String> {
     if matches!(doc.mode, DocMode::Instance(_)) {
         return Err(format!(
@@ -74,7 +87,8 @@ pub fn cleanup_doc(doc: &mut MatGraphDoc) -> Result<Vec<String>, String> {
         ));
     }
     let slots = doc.sink_slots();
-    if !slots.iter().any(|s| doc.sink_get(s).is_some()) && !doc.graph.nodes.is_empty() {
+    let read = slots.iter().any(|s| doc.sink_get(s).is_some()) || layer_masks(doc).next().is_some();
+    if !read && !doc.graph.nodes.is_empty() {
         return Err("nothing drives an output, so every node would go: wire an output first".into());
     }
     let gone = unreachable_nodes(doc);

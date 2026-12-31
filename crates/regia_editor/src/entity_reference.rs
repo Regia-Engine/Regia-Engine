@@ -3,7 +3,7 @@
 //! copied from the Outliner row menu for scripts and agents and pasted into an entity reference
 //! field.
 //!
-//! Two forms:
+//! Three forms:
 //!
 //! - **guid**: the entity's `EntityGuid` in its usual text form
 //!   (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Survives renames and moves.
@@ -12,8 +12,10 @@
 //!   by label, then id) share the name, the segment ends in `[n]`, the zero-based index among the
 //!   same-named siblings; `[0]` is never written. Readable, but changes when a level is renamed
 //!   or moved.
+//! - **link**: [`LINK_PREFIX`] and the guid (`regia://entity/<guid>`): the guid in a form that
+//!   stays recognizable inside a chat message or a bug report.
 //!
-//! [`resolve_reference`] reads either form back (a leading `/` means a path). The last copied
+//! [`resolve_reference`] reads every form back (a leading `/` means a path). The last copied
 //! reference is kept in [`CopiedReference`], which the Inspector's **Paste reference** button and
 //! `editor.entity_reference_paste` read. Building or resolving a path walks the Outliner tree:
 //! it runs on a click or an agent call, never per frame.
@@ -33,6 +35,9 @@ use crate::viewport_agent::Handler;
 
 const HINT: &str = "see book/agents/outliner.md";
 
+/// What an entity link starts with; the entity's scene guid follows.
+pub const LINK_PREFIX: &str = "regia://entity/";
+
 /// Which text form a reference takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReferenceForm {
@@ -40,15 +45,18 @@ pub enum ReferenceForm {
     Guid,
     /// The entity's hierarchy path.
     Path,
+    /// A link holding the entity's scene guid.
+    Link,
 }
 
 impl ReferenceForm {
-    /// The protocol name: `guid` or `path`.
+    /// The protocol name: `guid`, `path` or `link`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Guid => "guid",
             Self::Path => "path",
+            Self::Link => "link",
         }
     }
 
@@ -58,6 +66,7 @@ impl ReferenceForm {
         match name {
             "guid" => Some(Self::Guid),
             "path" => Some(Self::Path),
+            "link" => Some(Self::Link),
             _ => None,
         }
     }
@@ -69,13 +78,13 @@ pub enum ReferenceError {
     /// The entity does not exist.
     #[error("entity {0:#x} does not exist")]
     EntityMissing(u64),
-    /// A guid reference was asked for an entity without a scene guid.
+    /// A guid or a link was asked for an entity without a scene guid.
     #[error("entity {0:#x} has no scene guid; copy its path instead")]
     NoGuid(u64),
     /// A path was asked for an entity the Outliner does not list.
     #[error("entity {0:#x} is not listed in the Outliner, so it has no path")]
     NoPath(u64),
-    /// The text is neither a guid nor a well-formed path.
+    /// The text is no guid, no link and no well-formed path.
     #[error("not an entity reference: {0}")]
     Malformed(String),
     /// The reference is well formed but names no live entity.
@@ -157,6 +166,10 @@ pub fn entity_reference(
             .get::<EntityGuid>(entity)
             .map(|guid| guid.0.to_string())
             .ok_or(ReferenceError::NoGuid(entity.to_bits())),
+        ReferenceForm::Link => {
+            let guid = entity_reference(world, entity, ReferenceForm::Guid)?;
+            Ok(format!("{LINK_PREFIX}{guid}"))
+        }
         ReferenceForm::Path => {
             let tree = hierarchy_order(world);
             let mut chain = Vec::new();
@@ -246,21 +259,25 @@ pub fn resolve_reference(world: &World, text: &str) -> Result<(Entity, Reference
             .map(|entity| (entity, ReferenceForm::Path))
             .ok_or_else(|| ReferenceError::Malformed(text.to_owned()))
     } else {
-        let guid: Guid = text
+        let (id, form) = match text.strip_prefix(LINK_PREFIX) {
+            Some(id) => (id, ReferenceForm::Link),
+            None => (text, ReferenceForm::Guid),
+        };
+        let guid: Guid = id
             .parse()
             .map_err(|_| ReferenceError::Malformed(text.to_owned()))?;
         crate::hierarchy_ops::guid_entity(world, guid)
-            .map(|entity| (entity, ReferenceForm::Guid))
+            .map(|entity| (entity, form))
             .ok_or_else(|| ReferenceError::NotFound(text.to_owned()))
     }
 }
 
-/// Whether `entity` can be referenced in `form` (a cheap check for menu enablement: a guid needs
-/// `EntityGuid`; every listed row has a path).
+/// Whether `entity` can be referenced in `form` (a cheap check for menu enablement: a guid and
+/// a link need `EntityGuid`; every listed row has a path).
 #[must_use]
 pub fn reference_available(world: &World, entity: Entity, form: ReferenceForm) -> bool {
     match form {
-        ReferenceForm::Guid => world.get::<EntityGuid>(entity).is_some(),
+        ReferenceForm::Guid | ReferenceForm::Link => world.get::<EntityGuid>(entity).is_some(),
         ReferenceForm::Path => world.get_entity(entity).is_ok(),
     }
 }
@@ -319,10 +336,10 @@ fn form_param(params: &Value) -> Result<ReferenceForm, RpcError> {
         Some(Value::String(name)) => ReferenceForm::from_name(name).ok_or_else(|| {
             err(
                 "reference_bad_form",
-                format!("form must be \"guid\" or \"path\", not {name:?}"),
+                format!("form must be \"guid\", \"path\" or \"link\", not {name:?}"),
             )
         }),
-        Some(_) => Err(RpcError::wrong_type("form", "\"guid\" or \"path\"")),
+        Some(_) => Err(RpcError::wrong_type("form", "\"guid\", \"path\" or \"link\"")),
     }
 }
 
@@ -400,9 +417,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.entity_reference_copy",
                 tool: "entity_reference_copy",
-                description: "Copy an entity's reference, as the Outliner row menu's Copy reference (guid) and Copy \
-                    reference (path) do: its stable scene guid, or its hierarchy path (`/Parent/Child`, `[n]` after a \
-                    name that earlier siblings share). It becomes the copied reference that Paste reference and \
+                description: "Copy an entity's reference, as the Outliner row menu's Copy reference (guid), Copy \
+                    reference (path) and Copy link do: its stable scene guid, its hierarchy path (`/Parent/Child`, \
+                    `[n]` after a name that earlier siblings share), or a link (`regia://entity/<guid>`). It becomes the copied reference that Paste reference and \
                     editor.entity_reference_paste use. Edits nothing in the level.",
                 params: &[
                     ParamSchema {
@@ -415,7 +432,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "form",
                         kind: "string",
                         required: false,
-                        description: "\"guid\" (default) or \"path\".",
+                        description: "\"guid\" (default), \"path\" or \"link\".",
                     },
                 ],
                 result: "{ reference, form, entity }",
@@ -428,12 +445,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.entity_reference_resolve",
                 tool: "entity_reference_resolve",
-                description: "The live entity a reference names: a scene guid, or a hierarchy path starting with `/`.",
+                description: "The live entity a reference names: a scene guid, a link (`regia://entity/<guid>`), or a hierarchy path starting with `/`.",
                 params: &[ParamSchema {
                     name: "reference",
                     kind: "string",
                     required: true,
-                    description: "A guid or a hierarchy path.",
+                    description: "A guid, a link or a hierarchy path.",
                 }],
                 result: "{ entity, form }",
                 mutating: false,
@@ -509,7 +526,7 @@ mod tests {
 
     #[test]
     fn forms_round_trip_their_names() {
-        for form in [ReferenceForm::Guid, ReferenceForm::Path] {
+        for form in [ReferenceForm::Guid, ReferenceForm::Path, ReferenceForm::Link] {
             assert_eq!(ReferenceForm::from_name(form.name()), Some(form));
         }
         assert_eq!(ReferenceForm::from_name("id"), None);

@@ -33,6 +33,20 @@ Each paste, fill or cell edit is one step in **Edit ▸ Undo**, however many cel
 pasted value does not fit its field (text in a number column), nothing is pasted and the panel says
 which cell. Data assets are written to disk with **Save**. **Close** keeps a grid with unsaved asset edits open and says which asset; **Discard and close** drops the edits and closes it.
 
+## Editing in a spreadsheet
+
+**Export…** writes the shown rows and columns to a tab-separated file. Open it in a spreadsheet, edit
+the values and save it as tab-separated text. Then open the same grid and choose **Import…**.
+
+- Keep the first line and the `row:` column: they say which component, column and row a cell belongs
+  to. You may sort, move or delete lines and columns.
+- The whole import is one step in **Edit ▸ Undo**. Importing an unchanged file changes nothing.
+- The panel says how many cells were applied, unchanged, skipped and failed, and lists each cell it did
+  not import with its line number and the reason. Cells that fit are applied even when others fail.
+- A blank cell keeps the value; in a text column it means empty text.
+- An entity without a GUID is matched by an id that is valid only until the editor closes: import such
+  a file in the same session.
+
 ## Keys
 
 | Key | Does |
@@ -49,5 +63,6 @@ which cell. Data assets are written to disk with **Save**. **Close** keeps a gri
 Large selections stay fast: only the rows on screen are drawn.
 
 Agents use the same grid through `editor.bulk_edit_open`, `editor.bulk_edit_set`,
-`editor.bulk_edit_state`, `editor.bulk_edit_view` and `editor.bulk_edit_save`
+`editor.bulk_edit_state`, `editor.bulk_edit_view`, `editor.bulk_edit_save`,
+`editor.bulk_edit_export` and `editor.bulk_edit_import`
 ([Bulk Edit grid](../../agents/bulk-edit.md)).

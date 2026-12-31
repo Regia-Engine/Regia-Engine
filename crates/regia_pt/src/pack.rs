@@ -33,6 +33,9 @@ pub(crate) const FLAG_PROBE: u32 = 8;
 /// Probe mode, geometry only (`FLAG_PROBE_GEOMETRY` in the shader): rays record their first
 /// hit and end, no shading (relocation rounds, ADR-862).
 pub(crate) const FLAG_PROBE_GEOMETRY: u32 = 16;
+/// Light-tree NEE (ADR-16315): `pick_light` walks the light tree with the power-table mixture
+/// instead of the plain power table.
+pub(crate) const FLAG_LIGHT_TREE: u32 = 32;
 /// Instance flag (`Instance::info2.y`): alpha-tested.
 const INST_ALPHA: u32 = 1;
 /// Instance flag: thin transmissive (shadow rays pass through it).
@@ -104,6 +107,9 @@ pub(crate) struct Globals {
     /// Probe mode: moment distance clamp (metres), moment lobe exponent, luminance caps of the
     /// unscattered and the scattered contributions (cd/m², 0 = off).
     pub probe_f: [f32; 4],
+    /// Light-tree NEE (ADR-16315): `env` word offset of the tree nodes, leaf count, `env` word
+    /// offset of the leaf→light map, item count (0 = an empty tree).
+    pub light_tree: [u32; 4],
     /// The frame's extra directional lights ([`crate::PtScene::extra_suns`], ADR-7254), traced
     /// as delta directions: per slot xyz toward the light (w = 1 when on), then rgb irradiance
     /// at normal incidence (w = 0).
@@ -171,6 +177,240 @@ const LIGHT_POINT: u32 = 0;
 const LIGHT_SPOT: u32 = 1;
 const LIGHT_SPHERE: u32 = 2;
 const LIGHT_TRIANGLE: u32 = 3;
+
+/// f32 words per light-tree node in the flat `env` layout: box min (xyz), box max (xyz), power.
+const LIGHT_TREE_NODE_WORDS: usize = 7;
+
+/// A light tree over the analytic lights (point, spot, sphere, sized spot), laid out as a heap
+/// (node 1 the root, children `2n` and `2n + 1`), leaves the next power of two ordered along a
+/// Morton curve. The same algorithm as `regia_render::restir_di::light_tree` (ADR-16277),
+/// rebuilt here over the tracer's own light records so the WGSL walk can pick a light by where it
+/// is as well as how bright (ADR-16315). Emissive triangles are left out: they carry no position
+/// in the light record, so they stay on the plain power table.
+#[derive(Debug)]
+struct LightTreePack {
+    /// Nodes as [`LIGHT_TREE_NODE_WORDS`] f32 words each, `2 * leaf_count` of them (node 0 unused).
+    nodes: Vec<f32>,
+    /// Leaf slot → light index ([`NONE`] for an empty slot beyond the last light).
+    slot_light: Vec<u32>,
+    /// Light index → leaf slot + 1 (0 = not in the tree).
+    light_slot: Vec<u32>,
+    /// Leaf count (the next power of two at or above the item count).
+    leaf_count: u32,
+    /// Lights in the tree.
+    item_count: u32,
+}
+
+/// Builds the light tree over `lights` (`(record, power)` pairs, power from [`PtLight::power`]).
+fn build_light_tree(lights: &[(GpuLight, f32)]) -> LightTreePack {
+    let n = lights.len();
+    let mut light_slot = vec![0u32; n];
+    let items: Vec<u32> = lights
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (g, p))| {
+            let sampled = g.refs[2] < LIGHT_TRIANGLE;
+            (sampled && p.is_finite() && *p > 0.0).then_some(i as u32)
+        })
+        .collect();
+    let item_count = items.len() as u32;
+    let leaf_count = leaf_count(item_count);
+    let mut nodes = vec![0.0f32; leaf_count as usize * 2 * LIGHT_TREE_NODE_WORDS];
+    let mut slot_light = vec![NONE; leaf_count as usize];
+    if item_count > 0 {
+        // The lights' own box, so the Morton curve uses one scale for all three axes.
+        let mut low = Vec3::splat(f32::INFINITY);
+        let mut high = Vec3::splat(f32::NEG_INFINITY);
+        for &i in &items {
+            let g = &lights[i as usize].0;
+            let p = Vec3::new(g.pos[0], g.pos[1], g.pos[2]);
+            low = low.min(p);
+            high = high.max(p);
+        }
+        let size = (high.x - low.x).max(high.y - low.y).max(high.z - low.z).max(1e-6);
+        let mut order = items.clone();
+        order.sort_by_key(|&item| {
+            let g = &lights[item as usize].0;
+            let p = Vec3::new(g.pos[0], g.pos[1], g.pos[2]);
+            morton(((p - low) / size).clamp(Vec3::ZERO, Vec3::ONE))
+        });
+        for (slot, &item) in order.iter().enumerate() {
+            let (g, power) = &lights[item as usize];
+            let p = Vec3::new(g.pos[0], g.pos[1], g.pos[2]);
+            slot_light[slot] = item;
+            light_slot[item as usize] = slot as u32 + 1;
+            write_light_tree_leaf(&mut nodes, leaf_count, slot as u32, p, g.dir[3].max(0.0), *power);
+        }
+        for node in (1..leaf_count).rev() {
+            merge_light_tree_node(&mut nodes, node);
+        }
+    }
+    LightTreePack {
+        nodes,
+        slot_light,
+        light_slot,
+        leaf_count,
+        item_count,
+    }
+}
+
+/// The next power of two at or above `count` (at least one).
+fn leaf_count(count: u32) -> u32 {
+    let mut leaves = 1u32;
+    while leaves < count {
+        leaves *= 2;
+    }
+    leaves
+}
+
+/// Writes a leaf (a light's box and power) at leaf slot `slot`.
+fn write_light_tree_leaf(nodes: &mut [f32], leaf_count: u32, slot: u32, p: Vec3, r: f32, power: f32) {
+    let base = (leaf_count as usize + slot as usize) * LIGHT_TREE_NODE_WORDS;
+    nodes[base..base + LIGHT_TREE_NODE_WORDS].copy_from_slice(&[
+        p.x - r,
+        p.y - r,
+        p.z - r,
+        p.x + r,
+        p.y + r,
+        p.z + r,
+        power,
+    ]);
+}
+
+/// Merges node `node` from its two children (union box, summed power; an empty child adds nothing).
+fn merge_light_tree_node(nodes: &mut [f32], node: u32) {
+    let lb = node as usize * 2 * LIGHT_TREE_NODE_WORDS;
+    let rb = (node as usize * 2 + 1) * LIGHT_TREE_NODE_WORDS;
+    let lp = nodes[lb + 6];
+    let rp = nodes[rb + 6];
+    let ob = node as usize * LIGHT_TREE_NODE_WORDS;
+    match (lp > 0.0, rp > 0.0) {
+        (false, false) => {}
+        (true, false) => copy_light_tree_node(nodes, lb, ob),
+        (false, true) => copy_light_tree_node(nodes, rb, ob),
+        (true, true) => {
+            for k in 0..3 {
+                nodes[ob + k] = nodes[lb + k].min(nodes[rb + k]);
+                nodes[ob + 3 + k] = nodes[lb + 3 + k].max(nodes[rb + 3 + k]);
+            }
+            nodes[ob + 6] = (lp + rp).min(1e30);
+        }
+    }
+}
+
+/// Copies the node at word offset `from` to word offset `to` (a child moved into its parent).
+fn copy_light_tree_node(nodes: &mut [f32], from: usize, to: usize) {
+    let child: [f32; LIGHT_TREE_NODE_WORDS] = std::array::from_fn(|k| nodes[from + k]);
+    nodes[to..to + LIGHT_TREE_NODE_WORDS].copy_from_slice(&child);
+}
+
+/// A 30-bit Morton code of a point of the unit cube, x/y/z bits interleaved (Morton 1966).
+fn morton(unit: Vec3) -> u32 {
+    let cell = |v: f32| (v.clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+    spread_bits(cell(unit.x)) | (spread_bits(cell(unit.y)) << 1) | (spread_bits(cell(unit.z)) << 2)
+}
+
+/// The low 10 bits of `v` with two zero bits put between each.
+fn spread_bits(mut v: u32) -> u32 {
+    v &= 0x3FF;
+    v = (v | (v << 16)) & 0x0300_00FF;
+    v = (v | (v << 8)) & 0x0300_F00F;
+    v = (v | (v << 4)) & 0x030C_30C3;
+    v = (v | (v << 2)) & 0x0924_9249;
+    v
+}
+
+/// Share of the selection mixture taken from the power table (`LIGHT_TREE_POWER_SHARE`).
+#[cfg(test)]
+const LIGHT_TREE_POWER_SHARE: f32 = 0.125;
+
+/// What packed node `node` is worth at `position` with `normal`. The same arithmetic as
+/// `light_tree_importance` in `pt.wgsl` (power, nearest-point distance, cosine floor 0.2).
+#[cfg(test)]
+fn packed_tree_importance(env: &[f32], node_base: u32, node: u32, position: Vec3, normal: Vec3) -> f32 {
+    let base = (node_base + node * 7) as usize;
+    let Some(words) = env.get(base..base + LIGHT_TREE_NODE_WORDS) else {
+        return 0.0;
+    };
+    let bmin = Vec3::new(words[0], words[1], words[2]);
+    let bmax = Vec3::new(words[3], words[4], words[5]);
+    let power = words[6];
+    // NaN power is not a light, same as the shader's `!(power > 0.0)`.
+    if power.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return 0.0;
+    }
+    let center = (bmin + bmax) * 0.5 - position;
+    let half = (bmax - bmin) * 0.5;
+    let nearest = (center.abs() - half).max(Vec3::ZERO);
+    let nearest2 = nearest.dot(nearest);
+    let above =
+        center.dot(normal) + half.x * normal.x.abs() + half.y * normal.y.abs() + half.z * normal.z.abs();
+    let lo = 0.04;
+    let cosine2 = if above > 0.0 {
+        (above * above / nearest2.max(1e-6)).clamp(lo, 1.0)
+    } else {
+        lo
+    };
+    let size2 = half.dot(half) * (1.0 / 3.0);
+    let d2 = nearest2.max(size2).max(1e-6);
+    (power * 1e-6 / d2 * cosine2.sqrt()).min(1e30)
+}
+
+/// The chance a walk of the packed tree ends at `light`. 0 when the light is not a leaf.
+#[cfg(test)]
+fn packed_tree_probability(packed: &Packed, position: Vec3, normal: Vec3, light: u32) -> f32 {
+    let Some(record) = packed.lights.get(light as usize) else {
+        return 0.0;
+    };
+    let slot = record.refs[0];
+    if slot == 0 {
+        return 0.0;
+    }
+    let s = slot - 1;
+    let leaf_count = packed.globals.light_tree[1];
+    if s >= leaf_count {
+        return 0.0;
+    }
+    let node_base = packed.globals.light_tree[0];
+    let mut node = leaf_count + s;
+    let power_at = (node_base + node * 7 + 6) as usize;
+    if packed.env.get(power_at).copied().unwrap_or(0.0) <= 0.0 {
+        return 0.0;
+    }
+    let mut probability = 1.0f32;
+    while node > 1 {
+        let parent = node / 2;
+        let left = packed_tree_importance(&packed.env, node_base, parent * 2, position, normal);
+        let right = packed_tree_importance(&packed.env, node_base, parent * 2 + 1, position, normal);
+        let total = left + right;
+        if total.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return 0.0;
+        }
+        let chance_left = left / total;
+        probability *= if node.is_multiple_of(2) {
+            chance_left
+        } else {
+            1.0 - chance_left
+        };
+        node = parent;
+    }
+    probability
+}
+
+/// `light_selection_pdf` for one packed light: the power-table share mixed with the tree walk.
+/// An empty tree is the plain power table (`color.w`).
+#[cfg(test)]
+pub(crate) fn packed_light_selection_pdf(packed: &Packed, position: Vec3, normal: Vec3, light: u32) -> f32 {
+    let Some(record) = packed.lights.get(light as usize) else {
+        return 0.0;
+    };
+    let power_pdf = record.color[3];
+    if packed.globals.light_tree[3] == 0 {
+        return power_pdf;
+    }
+    LIGHT_TREE_POWER_SHARE * power_pdf
+        + (1.0 - LIGHT_TREE_POWER_SHARE) * packed_tree_probability(packed, position, normal, light)
+}
 
 /// The packed scene (everything except the per-render settings in [`Globals`]).
 #[derive(Clone, Debug)]
@@ -1140,6 +1380,7 @@ pub(crate) fn pack_with(scene: &PtScene, mut cache: Option<&mut PtCache>) -> Res
         }
     }
     let total: f64 = lights.iter().map(|(_, p)| f64::from(*p)).sum();
+    let tree = build_light_tree(&lights);
     let mut acc = 0.0f64;
     let mut gpu_lights = Vec::with_capacity(lights.len());
     for (mut g, p) in lights {
@@ -1152,6 +1393,13 @@ pub(crate) fn pack_with(scene: &PtScene, mut cache: Option<&mut PtCache>) -> Res
     if let Some(last) = gpu_lights.last_mut() {
         last.extra[2] = 2.0;
     }
+    // Each analytic light's leaf slot (0 = not in the tree) goes in `refs.x`, which the analytic
+    // records leave free; the WGSL backward walk reads it to find the light's leaf.
+    for (i, g) in gpu_lights.iter_mut().enumerate() {
+        if g.refs[2] < LIGHT_TRIANGLE {
+            g.refs[0] = tree.light_slot[i];
+        }
+    }
 
     // ---- Environment: DFG table, sky table, sky CDF ----
     let mut env: Vec<f32> = Vec::new();
@@ -1159,8 +1407,8 @@ pub(crate) fn pack_with(scene: &PtScene, mut cache: Option<&mut PtCache>) -> Res
     let dfg_offset = env.len() as u32;
     // Four floats per texel: scale, bias, the single-scatter albedo and its hemispherical
     // average (`pt.wgsl::dfg`).
-    for px in lut.rgba.as_chunks::<4>().0.iter() {
-        env.extend(px.iter().map(|&c| f32::from(c) / 255.0));
+    for px in &lut.texels {
+        env.extend_from_slice(px);
     }
     let mut sky = [0.0f32; 4];
     let mut sky_dims = [0u32; 4];
@@ -1275,6 +1523,21 @@ pub(crate) fn pack_with(scene: &PtScene, mut cache: Option<&mut PtCache>) -> Res
     // ---- Media and sky bodies ----
     let (media_count, media_offset) = pack_media(&scene.media, &mut env)?;
     let (body_count, body_offset) = pack_bodies(&scene.sky_bodies, &mut env)?;
+
+    // Light tree (ADR-16315): nodes, then the leaf→light map, before the cloud field.
+    // Offsets live in `Globals.light_tree`. An empty tree (no analytic light with power)
+    // writes nothing: its leaf map would be the `NONE` bit pattern, which is a NaN f32,
+    // and the field must stay the last `env` append so adding one does not move the prefix.
+    let (tree_node_offset, tree_slot_offset, tree_leaves, tree_items) = if tree.item_count == 0 {
+        (0, 0, 0, 0)
+    } else {
+        let node_offset = env.len() as u32;
+        env.extend_from_slice(&tree.nodes);
+        let slot_offset = env.len() as u32;
+        env.extend(tree.slot_light.iter().map(|&l| f32::from_bits(l)));
+        (node_offset, slot_offset, tree.leaf_count, tree.item_count)
+    };
+
     let (cloud_on, cloud_offset) = pack_clouds(scene.clouds.as_ref(), &mut env, &mut textures)?;
 
     // ---- Globals (camera, sun, sky, terrain) ----
@@ -1348,7 +1611,7 @@ pub(crate) fn pack_with(scene: &PtScene, mut cache: Option<&mut PtCache>) -> Res
         sky_dims,
         sky_offs,
         sky_sun,
-        dfg: [dfg_offset, lut.width, scene.brdf_energy.shader_code(), 0],
+        dfg: [dfg_offset, lut.size, scene.brdf_energy.shader_code(), 0],
         terrain0,
         terrain1,
         terrain_lv,
@@ -1373,6 +1636,7 @@ pub(crate) fn pack_with(scene: &PtScene, mut cache: Option<&mut PtCache>) -> Res
         view_albedo_eye: view_albedo.map_or([0.0; 4], |v| [v.eye[0], v.eye[1], v.eye[2], 0.0]),
         probe: [0; 4],
         probe_f: [0.0; 4],
+        light_tree: [tree_node_offset, tree_leaves, tree_slot_offset, tree_items],
         extra_sun: extra_sun_rows(&scene.extra_suns),
     };
     // ---- Decals (ADR-2951): their words, then the trailer at the very end (`decal::push_trailer`) ----
@@ -1384,6 +1648,11 @@ pub(crate) fn pack_with(scene: &PtScene, mut cache: Option<&mut PtCache>) -> Res
         // a non-finite field) is not in `packed`, so the count is the packed length.
         let count = (packed.len() / crate::decal::DECAL_WORDS) as u32;
         textures.extend(packed);
+        // The world-space grid (ADR-16295) sits right after the records, before the trailer; the
+        // shader reads its header at `first + count * DECAL_WORDS`.
+        let grid_base = textures.len() as u32;
+        let grid = crate::decal::pack_decal_grid(&scene.decals, grid_base);
+        textures.extend(grid);
         crate::decal::push_trailer(&mut textures, first, count);
     }
     Ok(Packed {
@@ -1473,7 +1742,7 @@ fn pack_media(media: &crate::scene::PtMedia, env: &mut Vec<f32>) -> Result<(u32,
 }
 
 /// `env` words of the cloud field (`CLOUD_*` word indices in the shader).
-const CLOUD_WORDS: usize = 29;
+const CLOUD_WORDS: usize = 30;
 
 /// The cloud field into `env` and its texels into `textures` (appended after the scene's own, so
 /// no texture moves). Returns (1 when present, `env` offset).
@@ -1506,6 +1775,7 @@ fn pack_clouds(
         field.phase.forward_g,
         field.phase.back_g,
         field.phase.forward_weight,
+        field.phase.draine_alpha,
     ];
     if finite.iter().any(|v| !v.is_finite()) {
         return Err(PtError::Scene("cloud field values must be finite".into()));
@@ -1597,6 +1867,7 @@ fn pack_clouds(
         regia_render::SHAPE_NOISE_SIZE as f32,
         regia_render::CURL_SIZE as f32,
         wave_period,
+        field.phase.draine_alpha.max(0.0),
     ];
     let offset = env.len() as u32;
     env.extend_from_slice(&words);
@@ -1754,6 +2025,7 @@ pub(crate) fn contract_rows() -> Vec<regia_render::ContractRow> {
                 view_albedo_eye,
                 probe,
                 probe_f,
+                light_tree,
                 extra_sun
             }
         ),
@@ -1881,6 +2153,51 @@ mod tests {
     }
 
     #[test]
+    fn the_light_tree_is_packed_over_the_analytic_lights() {
+        let mut scene = PtScene::new(camera());
+        scene.lights.push(PtLight::Point {
+            position: [0.0, 1.0, 0.0],
+            intensity: [1.0, 1.0, 1.0],
+        });
+        scene.lights.push(PtLight::Point {
+            position: [2.0, 1.0, 0.0],
+            intensity: [1.0, 1.0, 1.0],
+        });
+        scene.lights.push(PtLight::Point {
+            position: [0.0, 1.0, 2.0],
+            intensity: [1.0, 1.0, 1.0],
+        });
+        let p = pack(&scene).expect("pack");
+        let lt = p.globals.light_tree;
+        assert_eq!(lt[1], 4, "the leaf count is the next power of two of 3 items");
+        assert_eq!(lt[3], 3, "three analytic lights are in the tree");
+        // Each analytic light's leaf slot (1..=leaf_count) is in `refs.x`.
+        for (i, g) in p.lights.iter().enumerate() {
+            assert!(
+                (1..=lt[1]).contains(&g.refs[0]),
+                "light {i} has slot {}",
+                g.refs[0]
+            );
+        }
+        // The leaf→light map holds each light once; empty slots are NONE.
+        let slot_offset = lt[2] as usize;
+        let mut seen = vec![false; p.lights.len()];
+        for s in 0..lt[1] as usize {
+            let light = p.env[slot_offset + s].to_bits();
+            if light != NONE {
+                assert!((light as usize) < p.lights.len());
+                assert!(!seen[light as usize], "light {light} is a leaf twice");
+                seen[light as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&b| b), "every light must be a leaf");
+        // The root node (node 1) holds the merged box and the summed power.
+        let node_offset = lt[0] as usize;
+        let root = &p.env[node_offset + LIGHT_TREE_NODE_WORDS..node_offset + 2 * LIGHT_TREE_NODE_WORDS];
+        assert!(root[6] > 0.0, "the root carries the lights' power");
+    }
+
+    #[test]
     fn heightfield_sample_count_check_does_not_wrap() {
         // 65536 x 65536 wraps a u32 product to 0, which an empty buffer used to satisfy.
         let t = crate::scene::PtHeightfield {
@@ -1989,8 +2306,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuInstance>(), 128);
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 272);
         assert_eq!(std::mem::size_of::<GpuLight>(), 80);
-        // + `probe`, `probe_f` (probe mode), + the six `extra_sun` rows (ADR-7254).
-        assert_eq!(std::mem::size_of::<Globals>(), 38 * 16);
+        // + `probe`, `probe_f` (probe mode), + `light_tree` (ADR-16315), + the six `extra_sun`
+        // rows (ADR-7254).
+        assert_eq!(std::mem::size_of::<Globals>(), 39 * 16);
     }
 
     #[test]

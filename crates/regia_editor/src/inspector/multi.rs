@@ -63,7 +63,7 @@ impl std::fmt::Display for EditError {
 impl std::error::Error for EditError {}
 
 impl EditError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -626,7 +626,7 @@ fn holders_of(world: &World, entities: &[Entity], component: &str) -> Vec<Entity
 
 /// Reverts `applied` (last first) after a later capture failed, so a refused structural edit
 /// leaves the world as it was instead of half-applied with no undo entry.
-fn roll_back(world: &mut World, applied: Vec<Box<dyn EditorCommand>>) {
+pub(super) fn roll_back(world: &mut World, applied: Vec<Box<dyn EditorCommand>>) {
     for mut command in applied.into_iter().rev() {
         command.revert(world);
     }
@@ -659,7 +659,7 @@ fn paths_match(stored: &str, wanted: &str) -> bool {
     strip_dot(stored) == strip_dot(wanted)
 }
 
-fn map_command(err: CommandError) -> EditError {
+pub(super) fn map_command(err: CommandError) -> EditError {
     match err {
         CommandError::NoSuchEntity(bits) => {
             EditError::new("not_found", format!("entity {bits} does not exist"))
@@ -678,7 +678,7 @@ fn map_command(err: CommandError) -> EditError {
     }
 }
 
-fn must_clone(value: &dyn PartialReflect) -> Result<Box<dyn PartialReflect>, EditError> {
+pub(super) fn must_clone(value: &dyn PartialReflect) -> Result<Box<dyn PartialReflect>, EditError> {
     reflect_ui::clone_value(value)
         .ok_or_else(|| EditError::new("value_mismatch", "the value could not be cloned"))
 }
@@ -801,7 +801,7 @@ fn color_array_len(value: &dyn PartialReflect) -> Option<usize> {
     }
 }
 
-fn refuse_feed_owned(world: &World, entities: &[Entity]) -> Result<(), EditError> {
+pub(super) fn refuse_feed_owned(world: &World, entities: &[Entity]) -> Result<(), EditError> {
     for entity in entities {
         if let Err(err) = regia_agent::require_not_feed_owned(world, *entity) {
             return Err(EditError::new("feed_owned", err.message));
@@ -810,7 +810,7 @@ fn refuse_feed_owned(world: &World, entities: &[Entity]) -> Result<(), EditError
     Ok(())
 }
 
-fn require_alive(world: &World, entities: &[Entity]) -> Result<(), EditError> {
+pub(super) fn require_alive(world: &World, entities: &[Entity]) -> Result<(), EditError> {
     for entity in entities {
         if world.get_entity(*entity).is_err() {
             return Err(EditError::new(
@@ -1118,6 +1118,10 @@ enum MergedValue {
 }
 
 impl EditorCommand for MultiFieldEdit {
+    fn changes_nothing(&self) -> bool {
+        self.commands.iter().all(|command| command.changes_nothing())
+    }
+
     fn apply(&mut self, world: &mut World) {
         for command in &mut self.commands {
             command.apply(world);
@@ -1282,9 +1286,8 @@ fn commit_writes(
         );
     }
     let mut commands: Vec<Box<dyn EditorCommand>> = Vec::new();
-    for (_, mut command) in prepared {
-        command.apply(world);
-        commands.push(Box::new(command));
+    for (_, command) in prepared {
+        crate::command::apply_next(world, &mut commands, Box::new(command));
     }
     for (bits, old) in before {
         let Some(entity) = crate::command::resolve_entity(world, bits) else {
@@ -1704,7 +1707,7 @@ pub fn inspect_entities(world: &World, entities: &[Entity], primary: Option<Enti
             continue;
         };
         for (_, info) in infos {
-            let full = info.name().to_string();
+            let full = regia_ecs::describe::component_type_path(&registry, info);
             let entry = present.entry(full.clone()).or_insert_with(|| {
                 let short = registry
                     .get_with_type_path(&full)
@@ -1991,6 +1994,7 @@ pub fn component_ui_multi_filtered(
             }
             let row_edits = !context.take_changes().is_empty();
             let pin_requests = context.take_pin_requests();
+            let live_tune = context.take_live_tune_requests();
             drop(context);
             drop(registry);
             // A pin pick is one input event and setting a pin is idempotent, including on the
@@ -2006,6 +2010,7 @@ pub fn component_ui_multi_filtered(
             if ui.ctx().will_discard() {
                 return changes;
             }
+            crate::tune_pins::pin_inspector_fields(world, sample, component, &live_tune);
             if !changes.is_empty()
                 && let Err(err) = commit_widget_changes(world, &holders, component, edited.as_ref(), &changes)
             {
@@ -2077,10 +2082,12 @@ pub fn component_ui_multi_filtered(
         component,
         context.take_field_requests(),
     );
+    let live_tune = context.take_live_tune_requests();
     // See the extension path above: a discarded layout pass must not touch the world.
     if ui.ctx().will_discard() {
         return changes;
     }
+    crate::tune_pins::pin_inspector_fields(world, sample, component, &live_tune);
     for path in context.take_api_reference_requests() {
         if crate::api_reference_panel::open_field(world, component, &path).is_none() {
             tracing::debug!(target: "regia_editor", "api reference: no page for {component}");
@@ -2199,15 +2206,14 @@ pub fn add_component_to(
     for entity in &targets {
         let captured = must_clone(prototype.as_ref())
             .and_then(|value| AddComponent::capture(world, *entity, &full, value).map_err(map_command));
-        let mut command = match captured {
+        let command = match captured {
             Ok(command) => command,
             Err(err) => {
                 roll_back(world, commands);
                 return Err(err);
             }
         };
-        command.apply(world);
-        commands.push(Box::new(command) as Box<dyn EditorCommand>);
+        crate::command::apply_next(world, &mut commands, Box::new(command));
     }
     let undo_depth = structural_commands(world, commands, format!("Add {full}"));
     Ok(EditReport {
@@ -2241,15 +2247,14 @@ pub fn remove_component_from(
     let name = full_type_path(world, component).unwrap_or_else(|| component.to_string());
     let mut commands = Vec::new();
     for entity in &holders {
-        let mut command = match RemoveComponent::capture(world, *entity, &name) {
+        let command = match RemoveComponent::capture(world, *entity, &name) {
             Ok(command) => command,
             Err(err) => {
                 roll_back(world, commands);
                 return Err(map_command(err));
             }
         };
-        command.apply(world);
-        commands.push(Box::new(command) as Box<dyn EditorCommand>);
+        crate::command::apply_next(world, &mut commands, Box::new(command));
     }
     let skipped = entities
         .iter()
@@ -2306,18 +2311,39 @@ pub fn set_transforms(
             rotation: rotation.unwrap_or(current.rotation),
             scale: scale.unwrap_or(current.scale),
         };
-        let mut command = SetTransform::capture(world, *entity, new);
-        command.apply(world);
-        if let Some(value) = translation {
-            note_override(world, *entity, &full, "translation", &value)?;
+        crate::command::apply_next(
+            world,
+            &mut commands,
+            Box::new(SetTransform::capture(world, *entity, new)),
+        );
+        let noted = [
+            (
+                "translation",
+                translation.map(|value| Box::new(value) as Box<dyn PartialReflect>),
+            ),
+            (
+                "rotation",
+                rotation.map(|value| Box::new(value) as Box<dyn PartialReflect>),
+            ),
+            (
+                "scale",
+                scale.map(|value| Box::new(value) as Box<dyn PartialReflect>),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(path, value)| Some((path, value?)))
+        .try_for_each(|(path, value)| note_override(world, *entity, &full, path, value.as_ref()));
+        if let Err(err) = noted {
+            roll_back(world, commands);
+            for (bits, old) in before {
+                if let Some(mut instance) = crate::command::resolve_entity(world, bits)
+                    .and_then(|entity| world.get_mut::<PrefabInstance>(entity))
+                {
+                    instance.overrides = old;
+                }
+            }
+            return Err(err);
         }
-        if let Some(value) = rotation {
-            note_override(world, *entity, &full, "rotation", &value)?;
-        }
-        if let Some(value) = scale {
-            note_override(world, *entity, &full, "scale", &value)?;
-        }
-        commands.push(Box::new(command));
     }
     for (bits, old) in before {
         let Some(entity) = crate::command::resolve_entity(world, bits) else {
@@ -2690,16 +2716,17 @@ pub fn revert_prefab_override(
     let reflect_path = strip_dot(&entry.path).to_string();
     let full = full_type_path(world, component).unwrap_or_else(|| entry.component.clone());
     let name = if full.is_empty() { component } else { full.as_str() };
-    let mut commands: Vec<Box<dyn EditorCommand>> = Vec::with_capacity(targets.len() + 1);
+    let mut properties = Vec::with_capacity(targets.len());
     for &target in &targets {
         let value = value_after_drop(world, target, holder, component, &entry.path, dropped)?;
         let mut property =
             SetProperty::capture(world, target, name, &reflect_path, value).map_err(map_command)?;
         property.coalesce = false;
-        commands.push(Box::new(property));
+        properties.push(property);
     }
-    for command in &mut commands {
-        command.apply(world);
+    let mut commands: Vec<Box<dyn EditorCommand>> = Vec::with_capacity(targets.len() + 1);
+    for property in properties {
+        crate::command::apply_next(world, &mut commands, Box::new(property));
     }
     let old = world
         .get::<PrefabInstance>(holder)
@@ -3370,7 +3397,7 @@ fn apply_override_to_variant(
         ..
     } = apply;
     let failed = |message: String| EditError::new("prefab_apply_failed", message);
-    let old_text = std::fs::read_to_string(file_path)
+    let old_text = regia_agent::confined_fs::read_to_string(file_path)
         .map_err(|err| failed(format!("cannot read {}: {err}", file_path.display())))?;
     let mut file = regia_scene::prefab_variant::PrefabVariantFile::from_ron_str(&old_text)
         .map_err(|err| failed(format!("cannot parse {}: {err}", file_path.display())))?;
@@ -3401,18 +3428,28 @@ fn apply_override_to_variant(
     let full = full_type_path(world, component).unwrap_or(entry.component.clone());
     let live_field = read_property(world, entity, &full, &reflect_path).map_err(map_command)?;
     let mut write = WriteVariantFile {
-        path: file_path.to_path_buf(),
+        file: crate::file_swap::FileSwap::new(
+            file_path,
+            Some(old_text.into_bytes()),
+            Some(new_text.into_bytes()),
+        ),
         asset: variant,
-        old: old_text,
-        new: new_text,
     };
+    // Every member below takes a clone of this value: a value that cannot be cloned fails here,
+    // before the file is written.
+    must_clone(live_field.as_ref())?;
     write.try_apply(world).map_err(failed)?;
 
-    let instance = world
+    let Some(old) = world
         .get::<PrefabInstance>(override_holder)
-        .cloned()
-        .ok_or_else(|| EditError::new("not_prefab_instance", "the instance root lost PrefabInstance"))?;
-    let old = instance.overrides.clone();
+        .map(|instance| instance.overrides.clone())
+    else {
+        write.revert(world);
+        return Err(EditError::new(
+            "not_prefab_instance",
+            "the instance root lost PrefabInstance",
+        ));
+    };
     let mut new = old.clone();
     new.retain(|candidate| {
         !(candidate.target == local_id
@@ -3475,8 +3512,7 @@ fn apply_override_to_variant(
         match SetProperty::capture(world, member, &full, &reflect_path, value) {
             Ok(mut property) => {
                 property.coalesce = false;
-                property.apply(world);
-                commands.push(Box::new(property));
+                crate::command::apply_next(world, &mut commands, Box::new(property));
             }
             Err(err) => {
                 tracing::warn!(target: "regia_editor", "apply override: variant instance {member:?} not updated: {err}");
@@ -3496,51 +3532,67 @@ fn apply_override_to_variant(
     })
 }
 
-/// Writes a variant file and registers the variant again; undo writes the old bytes back. The
-/// instances are not rebuilt (the Apply updates them in place, with their own undo steps).
+/// Writes a variant file and registers the variant again; undo writes the old bytes back. A step
+/// refuses when the file changed on disk since. The instances are not rebuilt (the Apply updates them in place, with their
+/// own undo steps).
 struct WriteVariantFile {
-    path: std::path::PathBuf,
+    file: crate::file_swap::FileSwap,
     asset: regia_core::id::Guid,
-    old: String,
-    new: String,
 }
 
 impl WriteVariantFile {
-    fn write(
-        world: &mut World,
-        path: &std::path::Path,
-        asset: regia_core::id::Guid,
-        text: &str,
-    ) -> Result<(), String> {
-        let file = regia_scene::prefab_variant::PrefabVariantFile::from_ron_str(text)
+    /// What one side of the edit loads as.
+    fn bake(&self, _world: &World, undo: bool) -> Result<regia_scene::prefab_variant::PrefabVariant, String> {
+        let file = regia_scene::prefab_variant::PrefabVariantFile::from_ron_str(self.file.text(undo))
             .map_err(|err| err.to_string())?;
-        let variant = regia_scene::prefab_variant::PrefabVariant::from_file(asset, &file)
-            .map_err(|err| err.to_string())?;
-        crate::atomic_write::write_atomic(path, text.as_bytes())?;
+        regia_scene::prefab_variant::PrefabVariant::from_file(self.asset, &file)
+            .map_err(|err| err.to_string())
+    }
+
+    fn write(&mut self, world: &mut World, undo: bool) -> Result<(), String> {
+        let baked = self.bake(world, undo)?;
+        self.file.step(undo)?;
         world
             .get_resource_or_insert_with(crate::prefab_link::PrefabWriteEcho::default)
-            .note(path, text);
+            .note(self.file.path(), self.file.text(undo));
         world
             .get_resource_or_insert_with::<PrefabLibrary>(PrefabLibrary::default)
-            .insert_variant(variant);
+            .insert_variant(baked);
         Ok(())
     }
 
+    fn prepare(&mut self, world: &World, undo: bool) -> Result<(), crate::command::StepFailure> {
+        self.bake(world, undo).map_err(crate::command::StepFailure::new)?;
+        self.file.prepare(undo)
+    }
+
     fn try_apply(&mut self, world: &mut World) -> Result<(), String> {
-        Self::write(world, &self.path, self.asset, &self.new)
+        self.write(world, false)
     }
 }
 
 impl EditorCommand for WriteVariantFile {
+    fn prepare_apply(&mut self, world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.prepare(world, false)
+    }
+
+    fn prepare_revert(&mut self, world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.prepare(world, true)
+    }
+
+    fn unprepare(&mut self) {
+        self.file.cancel();
+    }
+
     fn apply(&mut self, world: &mut World) {
-        if let Err(err) = Self::write(world, &self.path, self.asset, &self.new) {
-            tracing::error!(target: "regia_editor", "redo apply to {}: {err}", self.path.display());
+        if let Err(err) = self.write(world, false) {
+            tracing::error!(target: "regia_editor", "redo apply to {}: {err}", self.file.path().display());
         }
     }
 
     fn revert(&mut self, world: &mut World) {
-        if let Err(err) = Self::write(world, &self.path, self.asset, &self.old) {
-            tracing::error!(target: "regia_editor", "undo apply to {}: {err}", self.path.display());
+        if let Err(err) = self.write(world, true) {
+            tracing::error!(target: "regia_editor", "undo apply to {}: {err}", self.file.path().display());
         }
     }
 
@@ -3553,7 +3605,7 @@ impl EditorCommand for WriteVariantFile {
     }
 
     fn description(&self) -> String {
-        format!("Write {}", self.path.display())
+        format!("Write {}", self.file.path().display())
     }
 }
 
@@ -3662,7 +3714,7 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
         asset: file_asset,
     } = apply;
     let failed = |message: String| EditError::new("prefab_apply_failed", message);
-    let old_text = std::fs::read_to_string(file_path)
+    let old_text = regia_agent::confined_fs::read_to_string(file_path)
         .map_err(|err| failed(format!("cannot read {}: {err}", file_path.display())))?;
     let mut file = SceneFile::from_ron_str(&old_text)
         .map_err(|err| failed(format!("cannot parse {}: {err}", file_path.display())))?;
@@ -3783,11 +3835,16 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
         PrefabTemplate::from_scene_file(asset, &file, &registry).map_err(|err| failed(err.to_string()))?;
     }
     let mut write = WritePrefabFile {
-        path: file_path.to_path_buf(),
+        file: crate::file_swap::FileSwap::new(
+            file_path,
+            Some(old_text.into_bytes()),
+            Some(new_text.into_bytes()),
+        ),
         asset,
-        old: old_text,
-        new: new_text,
     };
+    // Every member below takes a clone of this value: a value that cannot be cloned fails here,
+    // before the file is written.
+    must_clone(live_field.as_ref())?;
     write.try_apply(world).map_err(failed)?;
 
     let old = instance.overrides.clone();
@@ -3831,8 +3888,7 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
         match SetProperty::capture(world, member, &full, &reflect_path, value) {
             Ok(mut property) => {
                 property.coalesce = false;
-                property.apply(world);
-                commands.push(Box::new(property));
+                crate::command::apply_next(world, &mut commands, Box::new(property));
             }
             Err(err) => {
                 tracing::warn!(target: "regia_editor", "apply override: instance {member:?} not updated: {err}");
@@ -3852,50 +3908,65 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
     })
 }
 
-/// Writes a prefab file and bakes it again; undo writes the old bytes back.
+/// Writes a prefab file and bakes it again; undo writes the old bytes back. A step refuses when the
+/// file changed on disk since.
 struct WritePrefabFile {
-    path: std::path::PathBuf,
+    file: crate::file_swap::FileSwap,
     asset: regia_core::id::Guid,
-    old: String,
-    new: String,
 }
 
 impl WritePrefabFile {
-    fn write(
-        world: &mut World,
-        path: &std::path::Path,
-        asset: regia_core::id::Guid,
-        text: &str,
-    ) -> Result<(), String> {
-        let file = SceneFile::from_ron_str(text).map_err(|err| err.to_string())?;
+    /// What one side of the edit loads as.
+    fn bake(&self, world: &World, undo: bool) -> Result<PrefabTemplate, String> {
+        let file = SceneFile::from_ron_str(self.file.text(undo)).map_err(|err| err.to_string())?;
         let registry = world.resource::<AppTypeRegistry>().clone();
-        let template =
-            PrefabTemplate::from_scene_file(asset, &file, &registry.read()).map_err(|err| err.to_string())?;
-        crate::atomic_write::write_atomic(path, text.as_bytes())?;
+        PrefabTemplate::from_scene_file(self.asset, &file, &registry.read()).map_err(|err| err.to_string())
+    }
+
+    fn write(&mut self, world: &mut World, undo: bool) -> Result<(), String> {
+        let baked = self.bake(world, undo)?;
+        self.file.step(undo)?;
         world
             .get_resource_or_insert_with(crate::prefab_link::PrefabWriteEcho::default)
-            .note(path, text);
+            .note(self.file.path(), self.file.text(undo));
         world
             .get_resource_or_insert_with::<PrefabLibrary>(PrefabLibrary::default)
-            .insert(template);
+            .insert(baked);
         Ok(())
     }
 
+    fn prepare(&mut self, world: &World, undo: bool) -> Result<(), crate::command::StepFailure> {
+        self.bake(world, undo).map_err(crate::command::StepFailure::new)?;
+        self.file.prepare(undo)
+    }
+
     fn try_apply(&mut self, world: &mut World) -> Result<(), String> {
-        Self::write(world, &self.path, self.asset, &self.new)
+        self.write(world, false)
     }
 }
 
 impl EditorCommand for WritePrefabFile {
+    fn prepare_apply(&mut self, world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.prepare(world, false)
+    }
+
+    fn prepare_revert(&mut self, world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.prepare(world, true)
+    }
+
+    fn unprepare(&mut self) {
+        self.file.cancel();
+    }
+
     fn apply(&mut self, world: &mut World) {
-        if let Err(err) = Self::write(world, &self.path, self.asset, &self.new) {
-            tracing::error!(target: "regia_editor", "redo apply to {}: {err}", self.path.display());
+        if let Err(err) = self.write(world, false) {
+            tracing::error!(target: "regia_editor", "redo apply to {}: {err}", self.file.path().display());
         }
     }
 
     fn revert(&mut self, world: &mut World) {
-        if let Err(err) = Self::write(world, &self.path, self.asset, &self.old) {
-            tracing::error!(target: "regia_editor", "undo apply to {}: {err}", self.path.display());
+        if let Err(err) = self.write(world, true) {
+            tracing::error!(target: "regia_editor", "undo apply to {}: {err}", self.file.path().display());
         }
     }
 
@@ -3908,7 +3979,7 @@ impl EditorCommand for WritePrefabFile {
     }
 
     fn description(&self) -> String {
-        format!("Write {}", self.path.display())
+        format!("Write {}", self.file.path().display())
     }
 }
 
@@ -4103,14 +4174,14 @@ pub(super) fn prefab_override_controls(
         ui.push_id((entity.to_bits(), &path), |ui| {
             ui.horizontal(|ui| {
                 ui.strong(tr!("ed-inspector-override", "Override { $to_bits } · { $path }", to_bits = entity.to_bits(), path = path));
-                if ui.small_button(tr!("ed-inspector-revert", "Revert")).clicked()
+                if ui.add(crate::controls::floor_button(ui, tr!("ed-inspector-revert", "Revert"))).clicked()
                     && !ui.ctx().will_discard()
                     && let Err(err) = revert_prefab_override(world, entity, component, &path)
                 {
                     tracing::warn!(target: "regia_editor", "revert override: {err}");
                 }
                 if ui
-                    .small_button(tr!("ed-inspector-apply", "Apply"))
+                    .add(crate::controls::floor_button(ui, tr!("ed-inspector-apply", "Apply")))
                     .on_hover_text(
                         tr!("ed-inspector-apply-to-the-prefab-writes", "Apply to the prefab: writes its .prefab.ron when the project has it, and other instances without an override follow (one undo)"),
                     )

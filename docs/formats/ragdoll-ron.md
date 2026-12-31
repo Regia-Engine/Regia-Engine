@@ -18,7 +18,8 @@ migrator only writes the new version, and a profile with recovery off writes no 
 sole with a non-positive width or height is `ragdoll_bad_bone`.
 A newer `format_version` is refused before the body is read
 (`ragdoll_format_version`); unknown fields are load errors with line and column (`ragdoll_parse`); an empty joint name or
-a non-positive radius or mass, or a box with a non-positive width or depth, is `ragdoll_bad_bone`.
+a non-positive radius or mass, a length that is not finite, or a box with a non-positive width or depth, is
+`ragdoll_bad_bone`.
 
 ## Schema
 

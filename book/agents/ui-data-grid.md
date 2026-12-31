@@ -4,7 +4,8 @@ ADR-273 W10/W11, ADR-2045. Code: `regia_ui::parity_widgets` over the models of `
 `regia_ui::color_picker` (ADR-1842).
 
 - **Tree view** (`spawn_tree_view(commands, parent, roots, height)`): a virtualised list whose rows draw a chevron
-  (U+25B6 closed, U+25BC open) at `depth × indent` and the label after it. A click on the chevron expands or
+  (U+25B6 closed, U+25BC open) at `depth × indent` and the label after it. The indent is `TreeView::indent`, or the
+  theme's `size.tree-indent` (16, compact 12) when that is negative, which is the default. A click on the chevron expands or
   collapses, a double click anywhere on the row does too, and every click selects (the row takes the theme's
   `Selected` look). Only visible rows exist, so 10 000 nodes cost one entity per visible row. Drive and read it with
   `ui.tree` on the tree entity ([UI tree view and data grid](ui-tree.md)). With `TreeView::reorder` on, rows are

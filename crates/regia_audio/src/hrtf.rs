@@ -331,9 +331,6 @@ impl HrirSphere {
         let length = u32_at(8) as usize;
         let vertex_count = u32_at(12) as usize;
         let index_count = u32_at(16) as usize;
-        if rate == 0 {
-            return Err("HRIR sphere with a zero sample rate".into());
-        }
         let faces = (0..index_count / 3)
             .map(|f| {
                 let at = 20 + f * 12;
@@ -622,6 +619,31 @@ impl SphereSpectra {
         ))
     }
 
+    /// Spectra of the same sphere holding only the table at `rate` (shared when it is already
+    /// built, else built now, about a millisecond). For a renderer that runs at one rate of its
+    /// own, away from the mixer: it takes no slot of [`HRTF_MAX_RATE_TABLES`].
+    pub(crate) fn single_rate(&self, rate: u32) -> Arc<Self> {
+        let rate = rate.max(1);
+        let table = match self.tables.iter().find(|t| t.rate == rate) {
+            Some(table) => Arc::clone(table),
+            None => {
+                let _span = tracing::info_span!("hrtf_rate_table", rate).entered();
+                Arc::new(RateTable::build(&self.sphere, rate, &mut FftPlanner::new()))
+            }
+        };
+        Arc::new(Self::from_tables(
+            Arc::clone(&self.sphere),
+            self.points.clone(),
+            self.faces.clone(),
+            vec![table],
+        ))
+    }
+
+    /// True when both spectra were made from the same loaded sphere.
+    pub(crate) fn same_sphere(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sphere, &other.sphere)
+    }
+
     /// True when a table at exactly `rate` exists.
     #[must_use]
     pub fn has_rate(&self, rate: u32) -> bool {
@@ -711,6 +733,7 @@ impl SphereSpectra {
 /// One emitter's convolution state over a shared [`SphereSpectra`]. Its buffers are sized for
 /// the largest table of its spectra when it is built (on the game thread), so switching to
 /// another table on the audio thread allocates nothing.
+#[derive(Clone)]
 struct Convolver {
     sphere: Arc<SphereSpectra>,
     /// FFT work buffer (input history + one sub-block); the table's `pad_len` is used.
@@ -816,6 +839,87 @@ impl Convolver {
                         o.1 = y.re * norm;
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Binaural rendering of mono blocks of any length outside kira's effect chain, over the same
+/// [`Convolver`] the emitter effect runs. Delays by one chunk ([`Self::LATENCY_SAMPLES`]) and
+/// allocates nothing after construction.
+#[derive(Clone)]
+pub(crate) struct BinauralBlocks {
+    convolver: Convolver,
+    /// Mono input of the chunk being filled.
+    input: Vec<f32>,
+    /// The previous chunk's output, being drained.
+    pending: Vec<(f32, f32)>,
+    /// The direction the last chunk ended on.
+    direction: Vec3,
+}
+
+impl std::fmt::Debug for BinauralBlocks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinauralBlocks")
+            .field("direction", &self.direction)
+            .field("filled", &self.input.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BinauralBlocks {
+    /// Samples the output lags the input.
+    pub(crate) const LATENCY_SAMPLES: usize = CHUNK;
+
+    /// A renderer over the first table of `spectra` ([`SphereSpectra::single_rate`]), facing
+    /// `direction`.
+    pub(crate) fn new(spectra: Arc<SphereSpectra>, direction: Vec3) -> Self {
+        Self {
+            convolver: Convolver::new(spectra),
+            input: Vec::with_capacity(CHUNK),
+            pending: vec![(0.0, 0.0); Self::LATENCY_SAMPLES],
+            direction,
+        }
+    }
+
+    /// The spectra it convolves with.
+    pub(crate) fn spectra(&self) -> &Arc<SphereSpectra> {
+        &self.convolver.sphere
+    }
+
+    /// The direction it faces.
+    pub(crate) fn direction(&self) -> Vec3 {
+        self.direction
+    }
+
+    /// Forgets the signal so far and faces `direction`.
+    pub(crate) fn reset(&mut self, direction: Vec3) {
+        self.convolver.history.fill(0.0);
+        self.input.clear();
+        self.pending.fill((0.0, 0.0));
+        self.direction = direction;
+    }
+
+    /// Renders `len` samples of `source` into `sink`, one `(left, right)` pair per input sample,
+    /// while the direction moves to `to` (unit, head frame) across the block.
+    pub(crate) fn render(
+        &mut self,
+        source: impl Iterator<Item = f32>,
+        len: usize,
+        to: Vec3,
+        mut sink: impl FnMut((f32, f32)),
+    ) {
+        let start = self.direction;
+        for (i, sample) in source.take(len).enumerate() {
+            sink(self.pending[self.input.len()]);
+            self.input.push(sample);
+            if self.input.len() == CHUNK {
+                let along = start.lerp(to, (i + 1) as f32 / len as f32).normalize_or_zero();
+                let next = if along == Vec3::ZERO { to } else { along };
+                self.convolver
+                    .process(&self.input, &mut self.pending, self.direction, next);
+                self.direction = next;
+                self.input.clear();
             }
         }
     }
@@ -1092,7 +1196,15 @@ pub fn structural_hrir(dir: Vec3, ear_axis: Vec3, sample_rate: u32) -> Vec<f32> 
     ir
 }
 
-/// Structural checks on a `.hrir` file: header, face indices in range, vertex positions finite
+/// Lowest sample rate of a `.hrir` file, Hz: a lower one would be resampled to a table many times
+/// the size of the file.
+const MIN_HRIR_RATE: u32 = 8_000;
+
+/// Most taps per HRIR in a `.hrir` file (85 ms at 48 kHz; measured sets hold 128 to 512).
+const MAX_HRIR_TAPS: usize = 4_096;
+
+/// Structural checks on a `.hrir` file: header (8 kHz to [`crate::MAX_SOUND_SAMPLE_RATE`], at most
+/// 4096 taps per HRIR), face indices in range, vertex positions finite
 /// and away from the centre, and a closed surface (every edge shared by
 /// exactly two faces) so every direction lands on a face.
 pub fn validate_sphere_bytes(bytes: &[u8]) -> Result<(), String> {
@@ -1109,16 +1221,33 @@ pub fn validate_sphere_bytes(bytes: &[u8]) -> Result<(), String> {
     let length = u32_at(8)? as usize;
     let vertex_count = u32_at(12)? as usize;
     let index_count = u32_at(16)? as usize;
+    let rate = u32_at(4)?;
+    if !(MIN_HRIR_RATE..=crate::MAX_SOUND_SAMPLE_RATE).contains(&rate) {
+        return Err(format!(
+            "HRIR sphere at {rate} Hz ({MIN_HRIR_RATE} to {} Hz are supported)",
+            crate::MAX_SOUND_SAMPLE_RATE
+        ));
+    }
+    if length > MAX_HRIR_TAPS {
+        return Err(format!(
+            "HRIR sphere with {length} taps per ear (at most {MAX_HRIR_TAPS})"
+        ));
+    }
     if length == 0 || vertex_count < 4 || index_count < 12 || !index_count.is_multiple_of(3) {
         return Err(format!(
             "degenerate HRIR sphere: {vertex_count} points, {index_count} indices, {length} taps"
         ));
     }
-    let faces_end = 20 + index_count * 4;
     let point_size = 12 + length * 8;
-    if bytes.len() < faces_end + vertex_count * point_size {
-        return Err("truncated HRIR sphere".into());
-    }
+    // The counts are the file's word: a sum past the address space is past the file too.
+    let faces_end = index_count.checked_mul(4).and_then(|n| n.checked_add(20));
+    let faces_end = vertex_count
+        .checked_mul(point_size)
+        .zip(faces_end)
+        .and_then(|(points, faces)| points.checked_add(faces).map(|end| (faces, end)))
+        .filter(|&(_, end)| end <= bytes.len())
+        .map(|(faces, _)| faces)
+        .ok_or("truncated HRIR sphere")?;
     let mut edges = std::collections::HashMap::<(u32, u32), u32>::new();
     for face in 0..index_count / 3 {
         let mut idx = [0u32; 3];
@@ -1740,5 +1869,71 @@ mod tests {
         assert_eq!(control.get(), (Vec3::NEG_Z, 1.0));
         control.set(Vec3::new(3.0, 0.0, 0.0), 0.25);
         assert_eq!(control.get(), (Vec3::X, 0.25));
+    }
+
+    /// The block renderer gives the same samples however the signal is cut into blocks, delayed by
+    /// its reported latency.
+    #[test]
+    fn binaural_blocks_do_not_depend_on_the_block_length() {
+        let spectra = HrirSphere::synthesized().spectra().single_rate(16_000);
+        let signal: Vec<f32> = (0..1920).map(|i| (i as f32 * 0.37).sin() * 0.3).collect();
+        let render = |block: usize| -> Vec<(f32, f32)> {
+            let mut blocks = BinauralBlocks::new(Arc::clone(&spectra), Vec3::X);
+            let mut out = Vec::new();
+            for part in signal.chunks(block) {
+                blocks.render(part.iter().copied(), part.len(), Vec3::X, |pair| out.push(pair));
+            }
+            out
+        };
+        let whole = render(signal.len());
+        assert_eq!(whole.len(), signal.len());
+        assert_eq!(whole, render(320));
+        assert_eq!(whole, render(7));
+        assert!(
+            whole[..BinauralBlocks::LATENCY_SAMPLES]
+                .iter()
+                .all(|p| *p == (0.0, 0.0))
+        );
+        assert!(
+            whole[BinauralBlocks::LATENCY_SAMPLES..]
+                .iter()
+                .any(|p| p.1.abs() > 0.01)
+        );
+    }
+
+    /// Sizes and rates come from the file: they may neither overflow the bounds check nor ask for
+    /// a resampled table far larger than the file.
+    #[test]
+    fn absurd_sphere_headers_are_errors() {
+        let header = |length: u32, points: u32, indices: u32| {
+            let mut bytes = b"HRIR".to_vec();
+            for v in [HRIR_SAMPLE_RATE, length, points, indices] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            bytes
+        };
+        for bytes in [
+            header(u32::MAX, u32::MAX, 12),
+            header(u32::MAX, u32::MAX, u32::MAX),
+            header(64, 4, u32::MAX),
+        ] {
+            assert!(validate_sphere_bytes(&bytes).is_err());
+            assert!(HrirSphere::from_bytes(&bytes).is_err());
+        }
+        let ir = [1.0, 0.5];
+        for rate in [
+            0,
+            100,
+            MIN_HRIR_RATE - 1,
+            crate::MAX_SOUND_SAMPLE_RATE + 1,
+            u32::MAX,
+        ] {
+            let bytes = tetrahedron_bytes(rate, 4, &ir);
+            assert!(HrirSphere::from_bytes(&bytes).is_err(), "{rate} Hz");
+        }
+        assert!(HrirSphere::from_bytes(&tetrahedron_bytes(MIN_HRIR_RATE, 4, &ir)).is_ok());
+        let taps = MAX_HRIR_TAPS as u32;
+        assert!(validate_sphere_bytes(&tetrahedron_bytes(48_000, taps, &ir)).is_ok());
+        assert!(validate_sphere_bytes(&tetrahedron_bytes(48_000, taps + 1, &ir)).is_err());
     }
 }

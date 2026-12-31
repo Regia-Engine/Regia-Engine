@@ -13,6 +13,9 @@ use super::model::{CellState, Filter, Query};
 use super::*;
 use crate::viewport_agent::Handler;
 
+mod drafts;
+mod font_subset;
+
 const CONFIG: &str = "(format_version: 1, source: \"en\", locales: [\"en\", \"fr\", \"de\"])\n";
 
 const EN: &str = "# Main menu\nmenu-start = Start game\nmenu-quit = Quit\ngreet = Hello, { $name }!\nlong-one = OK\nchanged = New source text\n";

@@ -205,6 +205,14 @@ pub struct VolumetricFogSettings {
     /// [`FogSunShadowRule::Calibrated`](crate::fog::FogSunShadowRule::Calibrated) keeps the
     /// sun out of the air under a roof (spec 27 § 2.2 fog rows) and moves fogged frames.
     pub sun_shadow: crate::fog::FogSunShadowRule,
+    /// How far the froxel slices extend, metres (ADR-16522).
+    ///
+    /// `0` (the default) spans them from the camera near plane to the camera far plane, which
+    /// is what every existing frame does. A positive value caps that span at
+    /// `min(camera far, max_distance_m)`. A pixel farther than the cap keeps the last slice's
+    /// integrated fog; it does not go clear. The cap does not move the geometric hit, only
+    /// which slice a distance reads.
+    pub max_distance_m: f32,
 }
 
 impl Default for VolumetricFogSettings {
@@ -218,8 +226,75 @@ impl Default for VolumetricFogSettings {
             history_weight: 0.85,
             planet_medium: true,
             sun_shadow: crate::fog::FogSunShadowRule::Legacy,
+            max_distance_m: 0.0,
         }
     }
+}
+
+/// Depth slices of the froxel grid. The integrate loop in `volumetric_fog.wgsl` walks this many.
+pub const FROXEL_SLICE_COUNT: u32 = 16;
+
+/// Near-plane floor of the froxel shader (`max(camera near, 0.05)` in `volumetric_fog.wgsl`).
+///
+/// [`froxel_depth`] floors the near plane at 0.01. The slice helpers below use this floor so a
+/// probe reports the slice the shader samples.
+pub const FROXEL_SHADER_NEAR_M: f32 = 0.05;
+
+/// Far distance the exponential slices span, metres.
+///
+/// `max_distance_m <= 0` (or non-finite) returns the camera far plane, floored at
+/// `near + 0.05`, which is `distribution_far` in `volumetric_fog.wgsl` when `range.x` is 0.
+/// A positive finite value returns `min(camera far, max_distance_m)`, still floored at
+/// `near + 0.05`.
+#[must_use]
+pub fn froxel_distribution_far(camera_near: f32, camera_far: f32, max_distance_m: f32) -> f32 {
+    let near = camera_near.max(FROXEL_SHADER_NEAR_M);
+    let camera_far = camera_far.max(near + 0.05);
+    if max_distance_m.is_finite() && max_distance_m > 0.0 {
+        camera_far.min(max_distance_m).max(near + 0.05)
+    } else {
+        camera_far
+    }
+}
+
+/// Near edge of froxel slice `slice`, metres. `slice == slice_count` is the far edge of the
+/// last slice. `near` and `far` are the camera planes; the shader floors are applied here.
+/// Pass [`froxel_distribution_far`] as `far` when a fog-range cap is in use.
+#[must_use]
+pub fn froxel_slice_edge(slice: u32, slice_count: u32, near: f32, far: f32) -> f32 {
+    let count = slice_count.max(1) as f32;
+    let near = near.max(FROXEL_SHADER_NEAR_M);
+    let far = far.max(near + 0.05);
+    let t = slice as f32 / count;
+    near * (far / near).powf(t)
+}
+
+/// Thickness of froxel slice `slice`, metres: the gap between its edges, at least 0.01.
+/// Same floors as [`froxel_slice_edge`].
+#[must_use]
+pub fn froxel_slice_thickness(slice: u32, slice_count: u32, near: f32, far: f32) -> f32 {
+    let a = froxel_slice_edge(slice, slice_count, near, far);
+    let b = froxel_slice_edge(slice.saturating_add(1), slice_count, near, far);
+    (b - a).max(0.01)
+}
+
+/// Index of the froxel slice that contains `distance_m`, in `0..slice_count`.
+///
+/// `floor(ln(d / near) / ln(far / near) * count)`, clamped. A distance on the far plane
+/// lands in the last slice. Same floors as [`froxel_slice_edge`].
+#[must_use]
+pub fn froxel_slice_index(distance_m: f32, slice_count: u32, near: f32, far: f32) -> u32 {
+    let count = slice_count.max(1);
+    let near = near.max(FROXEL_SHADER_NEAR_M);
+    let far = far.max(near + 0.05);
+    let d = if distance_m.is_finite() {
+        distance_m.clamp(near, far)
+    } else {
+        near
+    };
+    let t = (d / near).ln() / (far / near).ln();
+    let s = (t * count as f32).floor();
+    (s as u32).min(count - 1)
 }
 
 /// List of fog volumes. Empty means height fog only (or nothing, if that density is zero).
@@ -536,6 +611,222 @@ pub fn blend_history(
     ]
 }
 
+/// History this many standard deviations from the current frame is suspect: the fog history
+/// filter starts to follow the current frame faster (the three-sigma outlier rule).
+pub const FOG_HISTORY_REJECT_START_SIGMA: f32 = 3.0;
+/// History this many standard deviations away is stale light: the filter takes
+/// [`FOG_HISTORY_REJECT_RATE`] of the current frame.
+pub const FOG_HISTORY_REJECT_FULL_SIGMA: f32 = 8.0;
+/// The current frame's share the filter rises to for stale history: half, so a stale froxel
+/// halves its error every frame while one noisy frame still cannot replace the history.
+pub const FOG_HISTORY_REJECT_RATE: f32 = 0.5;
+/// The smallest standard deviation the z-score divides by, as a fraction of the mean
+/// luminance: about four half-float steps, so storage rounding in a flat fog never reads as a
+/// moving light.
+pub const FOG_HISTORY_NOISE_FLOOR: f32 = 2.0e-3;
+
+/// Rec. 709 luminance of a fog in-scatter color, used by the history z-score.
+#[must_use]
+pub fn fog_luminance(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// One axis of the 3×3 tent pre-blur: 1/2 at offset 0, 1/4 at ±1.
+#[must_use]
+pub fn fog_tent_weight(offset: i32) -> f32 {
+    if offset == 0 { 0.5 } else { 0.25 }
+}
+
+/// The current frame's share of the fog blend for history `z_score` standard deviations away:
+/// `rate` (the setting's share) up to [`FOG_HISTORY_REJECT_START_SIGMA`], then a linear rise to
+/// [`FOG_HISTORY_REJECT_RATE`] at [`FOG_HISTORY_REJECT_FULL_SIGMA`]. A setting that already
+/// takes more of the current frame is kept.
+#[must_use]
+pub fn fog_history_rate(rate: f32, z_score: f32) -> f32 {
+    let ramp = (z_score - FOG_HISTORY_REJECT_START_SIGMA)
+        / (FOG_HISTORY_REJECT_FULL_SIGMA - FOG_HISTORY_REJECT_START_SIGMA);
+    let stale = rate.max(FOG_HISTORY_REJECT_RATE);
+    rate + (stale - rate) * ramp.clamp(0.0, 1.0)
+}
+
+/// The Catmull-Rom spline as a reconstruction kernel: Keys' cubic convolution kernel with
+/// a = −1/2, the weight of a texel `d` texels from the sample point. 1 at 0, 0 at the other
+/// integers, negative lobes between 1 and 2, 0 from 2 on.
+#[must_use]
+pub fn catmull_rom_kernel(d: f32) -> f32 {
+    let d = d.abs();
+    if d < 1.0 {
+        (1.5 * d - 2.5) * d * d + 1.0
+    } else if d < 2.0 {
+        ((-0.5 * d + 2.5) * d - 4.0) * d + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// A froxel grid on the CPU: `size` = (x, y, slices), cells indexed `x + y·gx + s·gx·gy`, each
+/// holding integrated in-scatter (rgb) and transmittance (a), as the GPU's integrated atlas does.
+#[derive(Clone, Copy, Debug)]
+pub struct FroxelGrid<'a> {
+    /// Cells across, down and in depth.
+    pub size: [u32; 3],
+    /// The cells, `size[0] * size[1] * size[2]` of them.
+    pub cells: &'a [[f32; 4]],
+}
+
+impl FroxelGrid<'_> {
+    /// The cell at (x, y, s), each index clamped to its own axis (clamp-to-edge); clear air
+    /// (in-scatter 0, transmittance 1) when the grid has fewer cells than `size` says.
+    #[must_use]
+    pub fn cell_clamped(&self, x: i32, y: i32, s: i32) -> [f32; 4] {
+        let [gx, gy, gz] = self.size.map(|n| n.max(1) as i32);
+        let x = x.clamp(0, gx - 1);
+        let y = y.clamp(0, gy - 1);
+        let s = s.clamp(0, gz - 1);
+        let index = (x + y * gx + s * gx * gy) as usize;
+        self.cells.get(index).copied().unwrap_or([0.0, 0.0, 0.0, 1.0])
+    }
+}
+
+/// This frame's froxel softened with its neighbors in the same slice by the 3×3 tent, and how far the softened
+/// luminance can be expected to wander from frame to frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoftenedFroxel {
+    /// The tent-weighted mean (in-scatter rgb, transmittance a).
+    pub value: [f32; 4],
+    /// The tent-weighted mean luminance of the cells.
+    pub luminance: f32,
+    /// Standard deviation of the softened luminance: the cells' weighted luminance deviation
+    /// times `sqrt(Σw²) / Σw`, the deviation of a weighted mean of independent cells.
+    pub spread: f32,
+}
+
+/// Tent pre-blur of the integrated grid around (x, y) in slice `s`, as `fs_integrate` computes
+/// it. The tent stays inside one slice: integrated fog grows with depth, so a depth tap would
+/// pull the mean toward the nearer slice's smaller values. Cells past the grid's lateral edges
+/// are left out (the spread accounts for the fewer cells); a non-finite component reads as
+/// clear air's.
+#[must_use]
+pub fn soften_froxel(grid: &FroxelGrid<'_>, x: i32, y: i32, s: i32) -> SoftenedFroxel {
+    let [gx, gy, gz] = grid.size.map(|n| n as i32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut sum = [0.0f32; 4];
+    // Σw, Σw², Σw·L and Σw·L².
+    let mut moments = [0.0f32; 4];
+    if s < 0 || s >= gz {
+        return SoftenedFroxel {
+            value: clear,
+            luminance: 0.0,
+            spread: 0.0,
+        };
+    }
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (cx, cy) = (x + dx, y + dy);
+            if cx < 0 || cy < 0 || cx >= gx || cy >= gy {
+                continue;
+            }
+            let raw = grid.cell_clamped(cx, cy, s);
+            let v: [f32; 4] = std::array::from_fn(|i| if raw[i].is_finite() { raw[i] } else { clear[i] });
+            let w = fog_tent_weight(dx) * fog_tent_weight(dy);
+            for (acc, c) in sum.iter_mut().zip(v) {
+                *acc += c * w;
+            }
+            let l = fog_luminance([v[0], v[1], v[2]]);
+            moments[0] += w;
+            moments[1] += w * w;
+            moments[2] += w * l;
+            moments[3] += w * l * l;
+        }
+    }
+    if moments[0] <= 0.0 {
+        return SoftenedFroxel {
+            value: clear,
+            luminance: 0.0,
+            spread: 0.0,
+        };
+    }
+    let total = moments[0];
+    let luminance = moments[2] / total;
+    let deviation = (moments[3] / total - luminance * luminance).max(0.0).sqrt();
+    SoftenedFroxel {
+        value: sum.map(|c| c / total),
+        luminance,
+        spread: deviation * moments[1].sqrt() / total,
+    }
+}
+
+/// Last frame's integrated fog at grid coordinate `uvw` (0..1 per axis): a Catmull-Rom read
+/// over the 4×4×4 cells around it, clamped to the range of the 8 nearest cells so its negative
+/// lobes add no ring.
+#[must_use]
+pub fn sample_froxel_history(grid: &FroxelGrid<'_>, uvw: [f32; 3]) -> [f32; 4] {
+    // Continuous cell coordinate (cell centers at integers) and the cell just below it.
+    let p: [f32; 3] = std::array::from_fn(|a| uvw[a] * grid.size[a].max(1) as f32 - 0.5);
+    let lo_cell = p.map(|v| v.floor() as i32);
+    let mut sum = [0.0f32; 4];
+    let mut lo = [f32::MAX; 4];
+    let mut hi = [f32::MIN; 4];
+    for dz in -1..=2 {
+        for dy in -1..=2 {
+            for dx in -1..=2 {
+                let cell = [lo_cell[0] + dx, lo_cell[1] + dy, lo_cell[2] + dz];
+                let weight: f32 = (0..3)
+                    .map(|a| catmull_rom_kernel(p[a] - cell[a] as f32))
+                    .product();
+                let texel = grid.cell_clamped(cell[0], cell[1], cell[2]);
+                let nearest = [dx, dy, dz].iter().all(|d| (0..=1).contains(d));
+                for (c, t) in texel.into_iter().enumerate() {
+                    sum[c] += t * weight;
+                    if nearest {
+                        lo[c] = lo[c].min(t);
+                        hi[c] = hi[c].max(t);
+                    }
+                }
+            }
+        }
+    }
+    // max/min, not `clamp`: an all-NaN neighborhood leaves lo > hi, which `clamp` panics on.
+    std::array::from_fn(|c| sum[c].max(lo[c]).min(hi[c]))
+}
+
+/// How many of `current`'s spreads the history's luminance lies from the softened luminance,
+/// with the spread floored at [`FOG_HISTORY_NOISE_FLOOR`] of the luminance.
+#[must_use]
+pub fn fog_history_z_score(current: &SoftenedFroxel, history: [f32; 4]) -> f32 {
+    let floor = FOG_HISTORY_NOISE_FLOOR * current.luminance.abs() + 1.0e-6;
+    (fog_luminance([history[0], history[1], history[2]]) - current.luminance).abs()
+        / current.spread.max(floor)
+}
+
+/// The fog history filter's blend: `history` (from [`sample_froxel_history`]) mixed into this
+/// frame's softened froxel. `history_weight` is the history's share (clamped to 0..0.95), as in
+/// [`blend_history`]; while `scene_moving`, history several spreads from this frame
+/// ([`fog_history_z_score`]) is stale light and the blend follows this frame faster
+/// ([`fog_history_rate`]). Invalid history returns this frame's value.
+#[must_use]
+pub fn filter_fog_history(
+    current: &SoftenedFroxel,
+    history: [f32; 4],
+    history_weight: f32,
+    history_valid: bool,
+    scene_moving: bool,
+) -> [f32; 4] {
+    let value = current.value;
+    if !history_valid {
+        return value;
+    }
+    let mut rate = 1.0 - history_weight.clamp(0.0, 0.95);
+    if scene_moving {
+        rate = fog_history_rate(rate, fog_history_z_score(current, history));
+    }
+    // A non-finite history component is replaced by this frame's instead of persisting.
+    std::array::from_fn(|c| {
+        let out = history[c] + (value[c] - history[c]) * rate;
+        if out.is_finite() { out } else { value[c] }
+    })
+}
+
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -767,5 +1058,198 @@ mod tests {
         assert!((kept[0] - 0.5).abs() < 1.0e-5);
         let rejected = blend_history([1.0, 0.0, 0.0, 1.0], [0.0; 4], 0.5, false);
         assert_eq!(rejected[0], 1.0);
+    }
+
+    #[test]
+    fn catmull_rom_kernel_sums_to_one_and_interpolates() {
+        for t in [0.0f32, 0.25, 0.5, 0.9] {
+            let sum: f32 = (-1..=2).map(|i| catmull_rom_kernel(t - i as f32)).sum();
+            assert!((sum - 1.0).abs() < 1.0e-6, "{t}: {sum}");
+        }
+        assert_eq!(catmull_rom_kernel(0.0), 1.0);
+        for d in [1.0, -1.0, 2.0, 2.5] {
+            assert!(catmull_rom_kernel(d).abs() < 1.0e-6, "{d}");
+        }
+        assert!(catmull_rom_kernel(1.5) < 0.0, "the negative lobe");
+    }
+
+    #[test]
+    fn fog_history_rate_ramps_between_the_sigmas() {
+        assert_eq!(fog_history_rate(0.15, 0.0), 0.15);
+        assert_eq!(fog_history_rate(0.15, FOG_HISTORY_REJECT_START_SIGMA), 0.15);
+        let mid = 0.5 * (FOG_HISTORY_REJECT_START_SIGMA + FOG_HISTORY_REJECT_FULL_SIGMA);
+        assert!((fog_history_rate(0.15, mid) - 0.5 * (0.15 + FOG_HISTORY_REJECT_RATE)).abs() < 1.0e-6);
+        assert_eq!(fog_history_rate(0.15, 100.0), FOG_HISTORY_REJECT_RATE);
+        // A setting that already favors the current frame is never lowered.
+        assert_eq!(fog_history_rate(0.7, 100.0), 0.7);
+    }
+
+    #[test]
+    fn softened_spread_is_the_weighted_means_deviation() {
+        // Inside the grid, a checker of two luminances: the 3×3 tent's sqrt(Σw²)/Σw is 3/8.
+        let size = [5, 5, 5];
+        let cells = grid_of(size, |x, y, s| {
+            if (x + y + s) % 2 == 0 {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        });
+        let grid = FroxelGrid { size, cells: &cells };
+        let soft = soften_froxel(&grid, 2, 2, 2);
+        let mean = soft.luminance;
+        let deviation = (mean * (1.0 - mean)).sqrt();
+        assert!((soft.spread - deviation * 0.375).abs() < 1.0e-5, "{soft:?}");
+        // In a corner fewer cells average, so the softened value wanders more.
+        let corner = soften_froxel(&grid, 0, 0, 0);
+        let corner_dev = (corner.luminance * (1.0 - corner.luminance)).sqrt();
+        assert!(corner.spread / corner_dev > soft.spread / deviation, "{corner:?}");
+    }
+
+    fn grid_of(size: [u32; 3], f: impl Fn(u32, u32, u32) -> [f32; 4]) -> Vec<[f32; 4]> {
+        let mut cells = Vec::new();
+        for s in 0..size[2] {
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    cells.push(f(x, y, s));
+                }
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn softening_keeps_a_uniform_grid_and_renormalizes_at_the_edges() {
+        let size = [4, 3, 5];
+        let cells = grid_of(size, |_, _, _| [0.2, 0.4, 0.6, 0.5]);
+        let grid = FroxelGrid { size, cells: &cells };
+        for (x, y, s) in [(0, 0, 0), (1, 1, 2), (3, 2, 4)] {
+            let soft = soften_froxel(&grid, x, y, s);
+            for (got, want) in soft.value.iter().zip(cells[0]) {
+                assert!((got - want).abs() < 1.0e-6, "{soft:?}");
+            }
+            assert!(soft.spread < 1.0e-4, "{soft:?}");
+        }
+        // Fog that grows with depth keeps each slice's own value: the tent never mixes slices.
+        let deepening = grid_of(size, |_, _, s| [0.1 * (s + 1) as f32, 0.0, 0.0, 1.0]);
+        let grid = FroxelGrid {
+            size,
+            cells: &deepening,
+        };
+        for s in 0..5 {
+            let soft = soften_froxel(&grid, 1, 1, s);
+            assert!(
+                (soft.value[0] - 0.1 * (s + 1) as f32).abs() < 1.0e-6,
+                "{s}: {soft:?}"
+            );
+        }
+        // A non-finite cell reads as clear air, not as a NaN in every neighbor.
+        let mut bad = cells.clone();
+        bad[5] = [f32::NAN, 0.4, f32::INFINITY, 0.5];
+        let grid = FroxelGrid { size, cells: &bad };
+        assert!(soften_froxel(&grid, 1, 1, 0).value.iter().all(|c| c.is_finite()));
+    }
+
+    #[test]
+    fn history_read_hits_cell_centers_and_never_overshoots_an_edge() {
+        let size = [8, 4, 6];
+        // A hard step in x: a plain Catmull-Rom read rings past both sides of it.
+        let cells = grid_of(size, |x, _, _| {
+            if x < 4 {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                [1.0, 1.0, 1.0, 0.2]
+            }
+        });
+        let grid = FroxelGrid { size, cells: &cells };
+        let center = |x: u32, y: u32, s: u32| {
+            [
+                (x as f32 + 0.5) / size[0] as f32,
+                (y as f32 + 0.5) / size[1] as f32,
+                (s as f32 + 0.5) / size[2] as f32,
+            ]
+        };
+        assert_eq!(sample_froxel_history(&grid, center(2, 1, 3)), cells[2]);
+        assert_eq!(
+            sample_froxel_history(&grid, center(5, 2, 0)),
+            [1.0, 1.0, 1.0, 0.2]
+        );
+        for i in 0..=40 {
+            let u = i as f32 / 40.0;
+            let v = sample_froxel_history(&grid, [u, 0.4, 0.5]);
+            assert!((0.0..=1.0).contains(&v[0]), "u {u}: {v:?}");
+            assert!((0.2..=1.0).contains(&v[3]), "u {u}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn a_still_scene_blends_like_blend_history() {
+        let current = SoftenedFroxel {
+            value: [1.0, 0.5, 0.25, 0.8],
+            luminance: 0.6,
+            spread: 0.0,
+        };
+        let history = [0.0, 0.0, 0.0, 1.0];
+        assert_eq!(
+            filter_fog_history(&current, history, 0.85, true, false),
+            blend_history(current.value, history, 0.85, true)
+        );
+        assert_eq!(
+            filter_fog_history(&current, history, 0.85, false, true),
+            current.value
+        );
+        let nan = filter_fog_history(&current, [f32::NAN, 0.0, 0.0, 1.0], 0.85, true, false);
+        assert_eq!(nan[0], current.value[0]);
+    }
+
+    /// A lamp leaves a froxel: with the scene moving, stale history far outside this frame's
+    /// spread decays at up to half per frame, against 15 % per frame for the plain blend.
+    #[test]
+    fn a_moving_scene_drops_stale_light_in_a_few_frames() {
+        let dark = SoftenedFroxel {
+            value: [0.01, 0.01, 0.01, 0.9],
+            luminance: 0.01,
+            spread: 0.001,
+        };
+        let frames_to_settle = |moving: bool| {
+            let mut history = [1.0, 1.0, 1.0, 0.5];
+            (1..=60)
+                .find(|_| {
+                    history = filter_fog_history(&dark, history, 0.85, true, moving);
+                    history[0] - dark.value[0] < 0.02
+                })
+                .unwrap_or(61)
+        };
+        let plain = frames_to_settle(false);
+        let filtered = frames_to_settle(true);
+        assert!(plain >= 20, "plain blend settles in {plain}");
+        assert!(filtered <= 8, "filtered settles in {filtered}");
+    }
+
+    /// Near 0.5 m and far 20 km, 16 exponential slices (ADR-16522). Slice 0 is under half a
+    /// metre; the slice that covers 100 m is about 94 m thick and the next about 182 m.
+    #[test]
+    fn a_20km_far_plane_thickens_the_slices_around_100m() {
+        let far = froxel_distribution_far(0.5, 20_000.0, 0.0);
+        assert!((far - 20_000.0).abs() < 1.0e-2, "{far}");
+        assert!((froxel_distribution_far(0.5, 20_000.0, f32::NAN) - far).abs() < 1.0e-3);
+        let t0 = froxel_slice_thickness(0, FROXEL_SLICE_COUNT, 0.5, far);
+        let t8 = froxel_slice_thickness(8, FROXEL_SLICE_COUNT, 0.5, far);
+        let t9 = froxel_slice_thickness(9, FROXEL_SLICE_COUNT, 0.5, far);
+        assert!((t0 - 0.4696).abs() < 0.01, "slice 0 {t0}");
+        assert!((t8 - 93.92).abs() < 0.2, "slice 8 {t8}");
+        assert!((t9 - 182.14).abs() < 0.5, "slice 9 {t9}");
+        let at_100 = froxel_slice_index(100.0, FROXEL_SLICE_COUNT, 0.5, far);
+        assert_eq!(at_100, 8, "100 m sits in the ~94 m slice");
+        let capped = froxel_distribution_far(0.5, 20_000.0, 400.0);
+        assert!((capped - 400.0).abs() < 1.0e-3, "{capped}");
+        let open_i = froxel_slice_index(20.0, FROXEL_SLICE_COUNT, 0.5, far);
+        let cap_i = froxel_slice_index(20.0, FROXEL_SLICE_COUNT, 0.5, capped);
+        let open_t = froxel_slice_thickness(open_i, FROXEL_SLICE_COUNT, 0.5, far);
+        let cap_t = froxel_slice_thickness(cap_i, FROXEL_SLICE_COUNT, 0.5, capped);
+        assert!(
+            cap_t < open_t * 0.7,
+            "a 400 m cap thins the slice at 20 m: capped {cap_t} open {open_t}"
+        );
     }
 }

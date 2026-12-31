@@ -48,8 +48,17 @@ bytes, its `.meta`, and every other file the importer reads (a `.gltf`'s buffers
 files, `lod_classes.toml` for models, the loudness configuration for sounds), each by project-relative name and
 hash. No absolute path and no machine-local stamp is in it, so two checkouts in different folders match.
 
-The engine build id is `regia_asset_pipeline <version> <arch>-<os>` plus the `REGIA_ENGINE_BUILD_ID` the engine was
-compiled with (release and CI builds stamp their commit there) or, without one, the BLAKE3 of the running executable.
+The engine build id is `regia_asset_pipeline <version> <arch>-<os> cxx:<canary>` plus the `REGIA_ENGINE_BUILD_ID` the
+engine was compiled with (release and CI builds stamp their commit there) or, without one, the BLAKE3 of the running
+executable. The canary is a hash of what this binary's C++ cook code (mesh simplification, ASTC) makes of a fixed input:
+two builds of one commit with different C++ compilers or flags can write different cooked bytes, so they never share an
+entry. The id is computed once per process, and only when a shared cache is configured. When the canary or the executable
+cannot be read, the shared cache is off for that run with one warning that says why.
+
+The canary joined the id after the cache was first released, so every shared key changed once: the first cooks with such an
+engine miss and publish again, and `regia cook cache prune` removes the old entries as the least recently used. The local
+cook cache is keyed without the engine build id and stays valid.
+
 One distributed engine binary therefore matches on every machine; a locally built engine matches only itself (or
 identical builds), so a changed importer never reads outputs an older importer wrote.
 

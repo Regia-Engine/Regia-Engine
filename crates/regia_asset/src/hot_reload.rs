@@ -18,12 +18,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, EventKind, RecursiveMode, Watcher};
 use tracing::instrument;
 
 use crate::id::AssetId;
 use crate::live::SourceKind;
 use crate::server::ReloadMessage;
+
+#[cfg(any(test, target_os = "freebsd"))]
+mod scan;
+
+/// The file watcher of this system for project trees: the operating system's own.
+#[cfg(not(target_os = "freebsd"))]
+pub type ProjectWatcher = notify::RecommendedWatcher;
+
+/// The file watcher of this system for project trees: one that compares listings, because kqueue
+/// keeps every watched file open (ADR-16025).
+#[cfg(target_os = "freebsd")]
+pub type ProjectWatcher = scan::ScanWatcher;
 
 /// Default quiet time before a changed asset is reloaded. Short enough that a save shows up well
 /// inside a second, long enough to merge the write/rename/chmod burst of one save.
@@ -36,9 +48,9 @@ pub const ASSET_DEBOUNCE: Duration = Duration::from_millis(120);
 pub fn spawn_cooked_watcher(
     cache_dir: &Path,
     reload_tx: Sender<ReloadMessage>,
-) -> Result<RecommendedWatcher, notify::Error> {
+) -> Result<ProjectWatcher, notify::Error> {
     let cache = cache_dir.to_path_buf();
-    let mut watcher = RecommendedWatcher::new(
+    let mut watcher = ProjectWatcher::new(
         move |res: Result<notify::Event, notify::Error>| {
             if let Ok(event) = res {
                 if !is_content_event(&event.kind) {
@@ -46,6 +58,7 @@ pub fn spawn_cooked_watcher(
                 }
                 for path in event.paths {
                     if path.extension().is_some_and(|e| e == "fckd")
+                        && !crate::cook_set::is_internal(&path)
                         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                         && let Ok(id) = stem.parse::<AssetId>()
                     {
@@ -134,13 +147,15 @@ pub struct WatcherGone;
 
 /// Debounced recursive watcher over one or more source directories.
 pub struct SourceWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: ProjectWatcher,
     rx: Receiver<Result<notify::Event, notify::Error>>,
     debounce: PathDebouncer,
     roots: Vec<PathBuf>,
     /// `(real path, root as given)` for roots reached through a link (macOS reports events under
     /// the real path: `/var` is `/private/var`), so reported paths stay under the given root.
     aliases: Vec<(PathBuf, PathBuf)>,
+    /// When the last event on a directory arrived.
+    folder_event: Option<Instant>,
 }
 
 impl SourceWatcher {
@@ -151,7 +166,7 @@ impl SourceWatcher {
     /// The platform watcher could not start, or no root could be watched.
     pub fn open(roots: &[PathBuf], quiet: Duration) -> Result<Self, notify::Error> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
+        let mut watcher = ProjectWatcher::new(tx, Config::default())?;
         let mut watched = Vec::new();
         let mut last_err = None;
         for root in roots {
@@ -178,6 +193,7 @@ impl SourceWatcher {
             debounce: PathDebouncer::new(quiet),
             roots: watched,
             aliases,
+            folder_event: None,
         })
     }
 
@@ -199,6 +215,14 @@ impl SourceWatcher {
             self.absorb(event, Instant::now());
         }
         self.debounce.take_ready(Instant::now())
+    }
+
+    /// True once after a directory was created, renamed or changed and then left alone for the quiet
+    /// time. A folder moved in with its files is one event on the folder, so the changed paths of
+    /// [`SourceWatcher::poll`] and [`SourceWatcher::wait`] do not name those files.
+    pub fn take_folder_change(&mut self) -> bool {
+        let quiet = self.debounce.quiet();
+        self.folder_event.take_if(|at| at.elapsed() >= quiet).is_some()
     }
 
     /// Blocks up to `timeout` for the next batch of debounced paths. Returns an empty batch on
@@ -242,6 +266,8 @@ impl SourceWatcher {
         for path in event.paths {
             if let Some(path) = relevant_path(&path) {
                 self.debounce.poke(self.under_given_root(path), now);
+            } else if path.is_dir() {
+                self.folder_event = Some(now);
             }
         }
     }

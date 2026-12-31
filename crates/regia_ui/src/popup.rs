@@ -215,8 +215,8 @@ pub struct PopupRequest {
     pub kind: PopupKind,
     /// The node to place against. The popup closes when it despawns.
     pub anchor: Option<Entity>,
-    /// A point anchor (physical px), used when `anchor` is `None` (context menus open at the
-    /// pointer).
+    /// A point anchor (window physical px), used when `anchor` is `None` (context menus open at
+    /// the pointer).
     pub point: Option<[f32; 2]>,
     /// Preferred side.
     pub placement: PopupPlacement,
@@ -628,10 +628,14 @@ pub(crate) fn popup_input(world: &mut World) {
     if pressed_now && let Some(p) = pos {
         let open: Vec<Entity> = world.resource::<PopupStack>().open.clone();
         let hit = open.iter().rposition(|root| {
+            let Some(panel) = world.get::<Popup>(*root).map(|popup| popup.panel) else {
+                return false;
+            };
+            let tag = world.get::<crate::world_target::UiTargetNode>(panel);
             world
-                .get::<Popup>(*root)
-                .and_then(|popup| world.get::<ComputedNode>(popup.panel))
-                .is_some_and(|node| contains(node.rect, p))
+                .get::<ComputedNode>(panel)
+                .and_then(|node| crate::interaction::window_rects(node.rect, node.clip_rect, tag))
+                .is_some_and(|(rect, _)| contains(rect, p))
         });
         let keep = hit.map_or(0, |i| i + 1);
         for root in open.iter().skip(keep).rev() {
@@ -640,6 +644,20 @@ pub(crate) fn popup_input(world: &mut World) {
                 close_popup(world, *root);
             }
         }
+    }
+}
+
+/// The area the popup of `root` may cover, in the space of its panel's rect: `window` (the
+/// [`popup_bounds`]), and under a window camera's root the camera's viewport.
+fn bounds_under(world: &World, root: Entity, panel: Entity, window: [f32; 4]) -> [f32; 4] {
+    let tag = world.get::<crate::world_target::UiTargetNode>(panel);
+    let Some([x, y]) = tag.and_then(|t| t.window_origin) else {
+        return window;
+    };
+    let local = [window[0] - x, window[1] - y, window[2], window[3]];
+    match world.get::<ComputedNode>(root) {
+        Some(node) if node.rect[2] > 0.0 && node.rect[3] > 0.0 => crate::draw::intersect(local, node.rect),
+        _ => local,
     }
 }
 
@@ -674,7 +692,8 @@ pub(crate) fn place_popups(world: &mut World) {
                 None => continue,
             },
             None => {
-                let p = popup.point.unwrap_or([0.0, 0.0]);
+                let tag = world.get::<crate::world_target::UiTargetNode>(popup.panel);
+                let p = crate::interaction::node_space(popup.point.unwrap_or([0.0, 0.0]), tag);
                 ([p[0], p[1], 0.0, 0.0], 0.0)
             }
         };
@@ -682,7 +701,7 @@ pub(crate) fn place_popups(world: &mut World) {
             anchor,
             [panel.rect[2], panel.rect[3]],
             popup.placement,
-            bounds,
+            bounds_under(world, root, popup.panel, bounds),
             gap,
         );
         let want = [placed.rect[0] / scale, placed.rect[1] / scale];
@@ -854,5 +873,62 @@ mod tests {
             assert_eq!(p.opposite().opposite(), p);
         }
         assert_eq!(PopupPlacement::parse("up"), None);
+    }
+
+    /// A world with one open popup whose panel is laid out at `rect` under a camera root that starts
+    /// at window x 960.
+    fn camera_popup(request: PopupRequest, rect: [f32; 4]) -> (World, PopupHandle) {
+        let mut world = World::new();
+        world.init_resource::<Messages<UiEvent>>();
+        world.init_resource::<crate::layout::LayoutDirty>();
+        world.init_resource::<UiPointer>();
+        world.insert_resource(UiScales {
+            window_size: [1920.0, 1080.0],
+            ..Default::default()
+        });
+        let handle = open_popup(&mut world, request);
+        for (node, rect) in [(handle.root, [0.0, 0.0, 960.0, 1080.0]), (handle.panel, rect)] {
+            world.entity_mut(node).insert((
+                ComputedNode {
+                    rect,
+                    clip_rect: rect,
+                    scale: 1.0,
+                    ..Default::default()
+                },
+                crate::world_target::UiTargetNode {
+                    root: handle.root,
+                    window_origin: Some([960.0, 0.0]),
+                },
+            ));
+        }
+        (world, handle)
+    }
+
+    #[test]
+    fn a_press_inside_a_camera_popup_keeps_it_open() {
+        let press = |at: [f32; 2]| {
+            let (mut world, handle) = camera_popup(PopupRequest::default(), [40.0, 20.0, 160.0, 120.0]);
+            let mut pointer = world.resource_mut::<UiPointer>();
+            pointer.cursor = Some(at);
+            pointer.primary_down = true;
+            popup_input(&mut world);
+            world.resource::<PopupStack>().contains(handle.root)
+        };
+        assert!(press([1040.0, 60.0]), "inside the panel as drawn");
+        assert!(!press([60.0, 60.0]), "over the panel's rect without its offset");
+    }
+
+    #[test]
+    fn a_camera_popup_is_placed_inside_its_viewport() {
+        for (point, left) in [([1000.0, 40.0], 40.0), ([1900.0, 40.0], 800.0)] {
+            let request = PopupRequest {
+                point: Some(point),
+                ..Default::default()
+            };
+            let (mut world, handle) = camera_popup(request, [0.0, 0.0, 160.0, 120.0]);
+            place_popups(&mut world);
+            let style = &world.get::<NodeStyle>(handle.panel).expect("panel").0;
+            assert_eq!(style.inset.left, Dimension::Points(left), "opened at {point:?}");
+        }
     }
 }

@@ -164,10 +164,12 @@ pub fn polygon_contains_xz(pts: &[[f32; 3]], x: f32, z: f32) -> bool {
 /// Returns `(f32::MAX, (x, z))` when `poly` is empty.
 #[must_use]
 pub fn closest_xz(poly: &[[f32; 3]], x: f32, z: f32) -> (f32, (f32, f32)) {
+    // Relative to the first corner: far from the origin the products would cancel to nothing.
     let mut area = 0.0;
+    let o = poly.first().copied().unwrap_or_default();
     for i in 0..poly.len() {
         let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-        area += a[0] * b[2] - b[0] * a[2];
+        area += (a[0] - o[0]) * (b[2] - o[2]) - (b[0] - o[0]) * (a[2] - o[2]);
     }
     if area.abs() > 1e-6 && polygon_contains_xz(poly, x, z) {
         return (0.0, (x, z));
@@ -261,4 +263,22 @@ pub fn segment_polygon_distance(poly: &[[f32; 3]], a: (f32, f32), b: (f32, f32))
         }
     }
     best
+}
+
+#[cfg(test)]
+mod far_polygon_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn closest_xz_detects_interior_point_away_from_origin() {
+        let poly = [
+            [10_000.0, 0.0, 10_000.0],
+            [10_001.0, 0.0, 10_000.0],
+            [10_000.0, 0.0, 10_001.0],
+        ];
+        let (dist, pt) = closest_xz(&poly, 10_000.25, 10_000.25);
+        assert_eq!(dist, 0.0, "interior point reported distance {dist} at {pt:?}");
+        assert_eq!(pt, (10_000.25, 10_000.25));
+    }
 }

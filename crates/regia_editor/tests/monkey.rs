@@ -921,6 +921,8 @@ struct Monkey {
     time: f64,
     pointer: egui::Pos2,
     labels: Vec<Label>,
+    /// The named widgets of the last frame drawn with AccessKit on (`play_or_stop`).
+    named: Vec<Label>,
     id_clashes: Vec<String>,
     focus: Panel,
     /// Panels still to visit before any repeats (shuffled from the seed).
@@ -1105,6 +1107,26 @@ fn bad_transforms(world: &mut World, which: &str) -> Vec<String> {
     bad
 }
 
+/// The widgets of an AccessKit tree update with an accessible name and bounds, as labels at their
+/// bounds (in points: these harnesses run at one pixel per point).
+fn collect_named(update: &egui::accesskit::TreeUpdate, named: &mut Vec<Label>) {
+    for (_, node) in &update.nodes {
+        let (Some(name), Some(b)) = (node.label(), node.bounds()) else {
+            continue;
+        };
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        );
+        if rect.is_positive() {
+            named.push(Label {
+                text: name.to_owned(),
+                rect,
+            });
+        }
+    }
+}
+
 /// Collects the painted text labels and the ID clash warnings of a frame's shapes.
 fn collect_shapes(shapes: &[egui::epaint::ClippedShape], labels: &mut Vec<Label>, clashes: &mut Vec<String>) {
     fn walk(
@@ -1217,6 +1239,7 @@ impl Monkey {
             time: 0.0,
             pointer: egui::Pos2::ZERO,
             labels: Vec::new(),
+            named: Vec::new(),
             id_clashes: Vec::new(),
             focus: Panel::Viewport,
             deck: Vec::new(),
@@ -1333,6 +1356,10 @@ impl Monkey {
         let mut clashes = Vec::new();
         collect_shapes(&output.shapes, &mut self.labels, &mut clashes);
         self.id_clashes.extend(clashes);
+        self.named.clear();
+        if let Some(update) = output.platform_output.accesskit_update.take() {
+            collect_named(&update, &mut self.named);
+        }
         self.stats.frames += 1;
         for panel in BUILT_IN_PANELS {
             if self.shell.panel_area(*panel).is_some_and(|a| a.active) {
@@ -1687,10 +1714,16 @@ impl Monkey {
     fn play_or_stop(&mut self) {
         let playing = self.session.is_some();
         let wanted = if playing { "⏹ Stop" } else { "▶ Play" };
+        // The toolbar draws a line icon in place of the label's symbol (and only the icon for
+        // Stop), so the button is found by its accessible name, the full registry label.
+        self.ctx.enable_accesskit();
+        self.frames(1, Vec::new());
+        self.ctx.disable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen);
         let button = self
-            .labels
+            .named
             .iter()
-            .find(|l| l.text.trim() == wanted)
+            .find(|l| l.text == wanted && screen.contains(l.rect.center()))
             .map(|l| l.rect.center());
         match button {
             Some(pos) => {

@@ -333,7 +333,7 @@ fn refuse(code: i64, reason: &str, message: String, hint: &str) -> RpcError {
 ///
 /// `extension_action_not_found`; `extension_action_disabled` when its predicates do not hold for
 /// the level selection; `extension_action_failed` with the callback's message (a panic in the
-/// callback is caught and reported the same way).
+/// callback is caught, its edits are rolled back, and it is reported the same way).
 pub fn run_action(world: &mut World, id: &str) -> Result<(String, String), RpcError> {
     let selection = MenuSelection::level(world);
     run_action_on(world, id, selection)
@@ -345,7 +345,8 @@ pub fn run_action(world: &mut World, id: &str) -> Result<(String, String), RpcEr
 /// # Errors
 ///
 /// `extension_action_not_found`; `extension_action_disabled` when its predicates do not hold for
-/// `selection`; `extension_action_failed` with the callback's message (a panic is caught).
+/// `selection`; `extension_action_failed` with the callback's message (a panic is caught and its
+/// edits are rolled back).
 pub fn run_action_on(
     world: &mut World,
     id: &str,
@@ -370,7 +371,10 @@ pub fn run_action_on(
     world.insert_resource(selection);
     let _span = tracing::info_span!("extension_action", id, owner = owner.as_str()).entered();
     let run = Arc::clone(&action.run);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(world))) {
+    let ran = super::origin::with_extension(world, &owner, |world| {
+        crate::command::guarded(world, id, |world| run(world))
+    });
+    match ran {
         Ok(Ok(message)) => Ok((owner, message)),
         Ok(Err(message)) => Err(refuse(
             protocol::INTERNAL_ERROR,
@@ -407,7 +411,7 @@ fn project_root(world: &World) -> Result<PathBuf, RpcError> {
 ///
 /// `asset_tool_not_found`; `no_project`; `bad_path` (absolute, `..`, or no such file);
 /// `asset_tool_wrong_type` when the tool does not take the file's suffix; `asset_tool_failed`
-/// with the callback's message (a panic is caught).
+/// with the callback's message (a panic is caught and its edits are rolled back).
 pub fn run_asset_tool(world: &mut World, id: &str, path: &str) -> Result<(String, Value), RpcError> {
     let Some((owner, tool)) = asset_tools(world).into_iter().find(|(_, t)| t.id == id) else {
         return Err(refuse(
@@ -449,7 +453,10 @@ pub fn run_asset_tool(world: &mut World, id: &str, path: &str) -> Result<(String
         file,
     };
     let run = Arc::clone(&tool.run);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(world, &input))) {
+    let ran = super::origin::with_extension(world, &owner, |world| {
+        crate::command::guarded(world, id, |world| run(world, &input))
+    });
+    match ran {
         Ok(Ok(answer)) => Ok((owner, answer)),
         Ok(Err(message)) => Err(refuse(
             protocol::INTERNAL_ERROR,
@@ -665,7 +672,7 @@ fn shortcuts(world: &mut World) -> ExtensionShortcuts {
     let Some(kept) = world
         .get_resource::<crate::editor_keymap::KeymapStore>()
         .filter(|store| store.loaded)
-        .map(|store| store.unknown.clone())
+        .map(|store| store.unknown.keys.clone())
     else {
         return shortcuts;
     };
@@ -888,7 +895,7 @@ pub fn reset_shortcut(world: &mut World, id: &str) -> bool {
     let Some(mut store) = world.get_resource::<crate::editor_keymap::KeymapStore>().cloned() else {
         return false;
     };
-    store.unknown.remove(id);
+    store.unknown.keys.remove(id);
     write_keymap(world, store)
 }
 
@@ -900,6 +907,7 @@ fn save_shortcut(world: &mut World, id: &str, chord: Option<KeyChord>) -> bool {
     };
     store
         .unknown
+        .keys
         .insert(id.to_owned(), chord.map(|c| c.label()).unwrap_or_default());
     write_keymap(world, store)
 }
@@ -964,7 +972,7 @@ pub fn keymap_section(ui: &mut egui::Ui, world: &mut World) {
                 .entry(action.id.clone())
                 .or_insert_with(|| current.clone());
             ui.add(
-                egui::TextEdit::singleline(draft)
+                crate::controls::floor_singleline(ui, draft)
                     .hint_text(tr!("ed-extension-ctrl-alt-g", "Ctrl+Alt+G"))
                     .desired_width(120.0),
             )
@@ -1088,7 +1096,7 @@ pub fn panel_text(world: &mut World, id: &str) -> Result<(String, PanelDesc, Vec
             "editor.extension_ui lists the panels of the loaded extensions",
         ));
     };
-    let text = offscreen_text(world, &panel.draw);
+    let text = super::origin::with_extension(world, &owner, |world| offscreen_text(world, &panel.draw));
     Ok((owner, panel, text))
 }
 

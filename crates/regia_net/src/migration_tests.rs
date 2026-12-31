@@ -1237,6 +1237,8 @@ fn hostile_payloads_are_refused_with_codes_and_mutations_never_panic() {
     // The host takes acknowledgments only, and only from its successors.
     let mut host = JournalHost::new(config());
     host.set_candidates(0, &[candidate(1, 10.0)]);
+    host.record_tick(5, &[], &[], None)
+        .expect("the tick the acknowledgments name");
     let ack = |appointment| {
         encode_ack(&Ack {
             appointment,
@@ -1461,4 +1463,337 @@ fn a_successor_keeps_the_newest_journal_control_record() {
         code(host.on_payload(PeerId(1), &control(1, 1, &[1]))),
         "journal_unexpected"
     );
+}
+
+/// The host sends its newest control record to every successor, and again to one it seeds anew:
+/// the reseed made that successor drop the record with its journal.
+#[test]
+fn a_reseeded_successor_gets_the_control_record_again() {
+    let mut rig = Rig::new(config(), &[(1, 20.0), (2, 30.0)], 4_000);
+    rig.run(60);
+    assert_eq!(rig.shadow(1).control(), None);
+    rig.host.record_control(40, &[4, 0]).expect("fits");
+    rig.host.record_control(50, &[5, 0]).expect("fits");
+    rig.host
+        .record_control(45, &[4, 5])
+        .expect("an older record is ignored");
+    rig.run(5);
+    for peer in [1, 2] {
+        assert_eq!(
+            rig.shadow(peer).control(),
+            Some((50, &[5u8, 0][..])),
+            "peer {peer}"
+        );
+    }
+    // The tick sequence jumps: the log restarts and both shadows are seeded again.
+    let before = rig.host.status().full_states;
+    rig.tick += 1_000;
+    rig.world.tick = rig.tick;
+    rig.run(120);
+    assert!(rig.host.status().full_states > before);
+    for peer in [1, 2] {
+        assert!(rig.host.is_warm(PeerId(peer)), "peer {peer} was seeded again");
+        assert_eq!(
+            rig.shadow(peer).control(),
+            Some((50, &[5u8, 0][..])),
+            "peer {peer} after the reseed"
+        );
+    }
+    // A new ledger at the same control tick replaces the old one.
+    rig.host.record_control(50, &[6]).expect("fits");
+    rig.run(5);
+    assert_eq!(rig.shadow(1).control(), Some((50, &[6u8][..])));
+    assert!(rig.refusals.is_empty(), "{:?}", rig.refusals);
+}
+
+/// A control record larger than a journal payload goes alone, the log and the full state go on
+/// after it, and one over the cap is refused.
+#[test]
+fn a_control_record_at_the_cap_does_not_stop_the_journal() {
+    let small = JournalConfig {
+        part_bytes: 1_024,
+        ..config()
+    };
+    let mut rig = Rig::new(small, &[(1, 20.0)], 30_000);
+    rig.allowance = Some(256 * 1024);
+    let ledger = vec![7; MAX_JOURNAL_CONTROL_BYTES];
+    rig.host.record_control(3, &ledger).expect("at the cap");
+    assert_eq!(
+        rig.host
+            .record_control(4, &vec![7; MAX_JOURNAL_CONTROL_BYTES + 1])
+            .expect_err("over the cap")
+            .code(),
+        "journal_record_too_large"
+    );
+    rig.run(900);
+    assert_eq!(rig.shadow(1).control(), Some((3, &ledger[..])));
+    assert!(rig.host.is_warm(PeerId(1)));
+    assert_eq!(rig.host.status().successors[0].fell_behind, 0);
+    assert!(rig.refusals.is_empty(), "{:?}", rig.refusals);
+}
+
+/// A successor that stays connected and stops acknowledging holds back durability for one
+/// journal window, then no longer counts, and gives its place to another client.
+#[test]
+fn a_successor_that_stops_acknowledging_holds_durability_for_one_window() {
+    use crate::handoff::reliable::Durable;
+    let short = JournalConfig {
+        depth_ticks: 120,
+        full_every_ms: 1_000,
+        ..config()
+    };
+    let mut rig = Rig::new(short, &[(1, 20.0), (2, 30.0)], 0);
+    rig.run(60);
+    assert!(matches!(rig.host.durable(), Durable::Through(_)));
+    // Client 2 keeps its connection and says nothing more.
+    rig.shadows.remove(&2);
+    let stopped = rig.tick;
+    rig.run(60);
+    assert!(
+        matches!(rig.host.durable(), Durable::Through(t) if t <= stopped),
+        "inside the window it holds the others back"
+    );
+    rig.run(120);
+    assert!(
+        matches!(rig.host.durable(), Durable::Through(t) if t + 2 >= rig.tick),
+        "{:?} at tick {}",
+        rig.host.durable(),
+        rig.tick
+    );
+    // With nobody to replace it, it stays; a third client takes its place.
+    assert_eq!(rig.host.successors(), vec![PeerId(1), PeerId(2)]);
+    rig.shadows.insert(3, JournalSuccessor::new(ToyWorld::default()));
+    rig.candidates.push(candidate(3, 90.0));
+    rig.run(700);
+    assert_eq!(rig.host.successors(), vec![PeerId(1), PeerId(3)]);
+    assert!(rig.events.contains(&JournalEvent::Dismissed {
+        peer: PeerId(2),
+        reason: "stalled"
+    }));
+    assert!(rig.host.is_warm(PeerId(3)));
+
+    // A lone successor that never acknowledged anything stops counting too.
+    let mut lone = Rig::new(
+        JournalConfig {
+            depth_ticks: 120,
+            ..config()
+        },
+        &[(1, 20.0)],
+        0,
+    );
+    lone.shadows.clear();
+    lone.run(60);
+    assert_eq!(lone.host.durable(), Durable::Nothing);
+    lone.run(120);
+    assert_eq!(lone.host.durable(), Durable::NoSuccessor);
+}
+
+/// A successor whose link does not carry the journal falls out of the log ring and is seeded
+/// again, over and over: durability never waits longer than the one window it may lag.
+#[test]
+fn a_successor_that_falls_out_of_the_ring_holds_durability_for_one_window() {
+    use crate::handoff::reliable::Durable;
+    let depth = 120;
+    let short = JournalConfig {
+        depth_ticks: depth,
+        full_every_ms: 1_000,
+        ..config()
+    };
+    let mut rig = Rig::new(short, &[(1, 20.0), (2, 30.0)], 0);
+    rig.run(60);
+    assert!(rig.host.is_warm(PeerId(2)));
+    // A quarter of this is under what the log takes.
+    rig.allowance_of.insert(2, 3_000);
+    let (mut seeding, mut oldest) = (0, 0);
+    for _ in 0..3_000 {
+        rig.step();
+        let Durable::Through(through) = rig.host.durable() else {
+            panic!(
+                "{:?} at tick {}: {:?}",
+                rig.host.durable(),
+                rig.tick,
+                rig.host.status()
+            );
+        };
+        oldest = oldest.max(rig.tick - through);
+        if rig.host.successors[1].out_of_ring {
+            seeding += 1;
+            assert!(
+                through + 2 >= rig.tick,
+                "waits for a successor out of the ring: {through} at tick {}",
+                rig.tick
+            );
+        }
+    }
+    let status = rig.host.status();
+    assert!(status.successors[1].fell_behind >= 2, "{status:?}");
+    assert!(seeding > 0);
+    assert!(
+        oldest > u64::from(depth) / 2 && oldest <= u64::from(depth) + 2,
+        "inside the window it holds the others back: {oldest}"
+    );
+}
+
+/// An acknowledgment of a tick the host never journaled is refused and changes nothing.
+#[test]
+fn an_acknowledgment_past_the_newest_tick_is_refused() {
+    let mut rig = Rig::new(config(), &[(1, 20.0)], 0);
+    rig.run(60);
+    let durable = rig.host.durable();
+    let appointment = rig.host.successors[0].appointment;
+    for tick in [rig.tick + 1, u64::MAX - 1] {
+        let ack = encode_ack(&Ack {
+            appointment,
+            state: ShadowState::Warm,
+            applied_tick: tick,
+            seen_seq: u32::MAX,
+            digest_mismatches: 0,
+            replay_divergences: 0,
+            refused: 0,
+        });
+        assert_eq!(
+            rig.host
+                .on_payload(PeerId(1), &ack)
+                .expect_err("not journaled yet")
+                .code(),
+            "journal_ack_past_newest"
+        );
+    }
+    assert_eq!(rig.host.durable(), durable);
+    assert!(rig.host.is_warm(PeerId(1)));
+}
+
+/// A loading client discarded a bundle containing both a log record and part of its seed.
+/// The next log exposes the gap before the seed can finish. The refusal must allow reseeding.
+#[test]
+fn a_gap_during_a_full_state_does_not_strand_a_stale_successor() {
+    let mut rig = Rig::new(config(), &[(1, 10.0)], 8_192);
+    rig.run(3);
+    assert!(rig.shadow(1).incoming.is_some());
+    rig.delay_ticks = 1;
+    rig.step();
+    rig.in_flight.pop_front().expect("one dropped bundle");
+    rig.run(20);
+    assert_eq!(rig.refusals.first(), Some(&(1, "journal_gap")));
+    assert!(!rig.shadow(1).promotable());
+    rig.run(99);
+    let expected = rig.world.digest();
+    rig.step();
+    assert!(
+        rig.host.is_warm(PeerId(1)),
+        "a rejected seed needs a fresh full state"
+    );
+    let promoted = rig.shadows.remove(&1).expect("shadow").promote().expect("warm");
+    assert_eq!(promoted.tick, rig.tick - 1);
+    assert_eq!(promoted.world.digest(), expected);
+}
+
+/// A state notification and the journal use independent streams. One can cross the next
+/// full-state boundary before the last player confirms a game tick on the other.
+#[test]
+fn common_tick_replays_the_previous_base_and_refuses_missing_history() {
+    use crate::handoff::ConfirmedTicks;
+    let mut rig = Rig::new(config(), &[(1, 10.0), (2, 20.0)], 80);
+    for shadow in rig.shadows.values_mut() {
+        *shadow = JournalSuccessor::new(ToyWorld::default()).with_previous_base();
+    }
+    let mut confirmed = ConfirmedTicks::new([PeerId(1), PeerId(2), PeerId(3)]);
+    rig.run(298);
+    let expected = rig.world.encode();
+    assert!(!confirmed.confirm(PeerId(4), 1));
+    assert!(confirmed.confirm(PeerId(3), rig.tick));
+    assert!(confirmed.confirm(PeerId(2), rig.tick + 1));
+    assert_eq!(confirmed.through(), None);
+    assert_eq!(confirmed.durable(&rig.host), Durable::Nothing);
+    rig.run(20);
+    assert!(confirmed.confirm(PeerId(1), rig.tick));
+    assert!(confirmed.confirm(PeerId(1), 1));
+    assert_eq!(confirmed.through(), Some(298));
+    assert_eq!(confirmed.durable(&rig.host), Durable::Through(298));
+    let shadow = rig.shadows.remove(&1).expect("successor");
+    assert!(shadow.base_tick().expect("new full state") > 298);
+    let promotion = shadow
+        .promote_at(confirmed.through().expect("all confirmed"))
+        .expect("kept base");
+    assert_eq!(promotion.world.encode(), expected);
+    assert_eq!(promotion.tick, 298);
+    assert_eq!(promotion.log.last().expect("prefix").tick, 298);
+    let stale = rig.shadows.remove(&2).expect("second successor");
+    assert_eq!(
+        stale.promote_at(0).expect_err("before both bases").code(),
+        "journal_no_base"
+    );
+}
+
+#[test]
+fn a_seed_behind_a_refused_log_is_rejected_in_the_same_appointment_only() {
+    let mut shadow = JournalSuccessor::new(ToyWorld::default());
+    shadow.on_payload(&encode_appoint(1, 0, 600)).expect("appointed");
+    let full = FullState {
+        seq: 1,
+        tick: 0,
+        bytes: ToyWorld::default().encode(),
+        digest: ToyWorld::default().world_digest(),
+    };
+    for bytes in full_payloads(1, &full, JOURNAL_PART_BYTES) {
+        shadow.on_payload(&bytes).expect("seed");
+    }
+    let skipped = JournalRecord {
+        tick: 2,
+        inputs: vec![2].into(),
+        events: vec![].into(),
+        digest: None,
+    };
+    let mut bundle = encode_log(1, 2, [skipped].iter());
+    let next = FullState {
+        seq: 2,
+        tick: 2,
+        ..full
+    };
+    bundle.extend_from_slice(&encode_full_begin(1, &next, false));
+    bundle.extend_from_slice(&encode_full_begin(2, &FullState { seq: 3, ..next }, false));
+    assert!(matches!(
+        shadow.on_payload(&bundle),
+        Err(JournalError::Gap { expected: 1, got: 2 })
+    ));
+    let ack = shadow.poll_ack().expect("refusal");
+    let Msg::Ack(ack) = decode(&ack).expect("ack") else {
+        panic!("ack")
+    };
+    assert_eq!(ack.state, ShadowState::Stale);
+    assert_eq!(ack.applied_tick, u64::MAX);
+    assert_eq!(ack.seen_seq, 2, "discarded seed in the current appointment");
+    assert!(!shadow.promotable());
+}
+
+#[test]
+fn exact_promotion_refuses_future_ticks_bad_digests_and_missing_records() {
+    fn warm() -> JournalSuccessor<ToyWorld> {
+        let mut rig = Rig::new(config(), &[(1, 10.0)], 80);
+        rig.run(60);
+        rig.shadows.remove(&1).expect("successor")
+    }
+    assert!(matches!(
+        warm().promote_at(61),
+        Err(JournalError::AckPastNewest { .. })
+    ));
+    let mut corrupt = warm();
+    corrupt.base.as_mut().expect("base").digest[0] ^= 1;
+    assert!(matches!(
+        corrupt.promote_at(30),
+        Err(JournalError::DigestMismatch { .. })
+    ));
+    let mut divergent = warm();
+    divergent.log[5].digest = Some([0xff; DIGEST_BYTES]);
+    assert!(matches!(
+        divergent.promote_at(30),
+        Err(JournalError::DigestMismatch { .. })
+    ));
+    let mut gap = warm();
+    gap.log.remove(10);
+    assert!(matches!(gap.promote_at(30), Err(JournalError::Gap { .. })));
+    let mut no_ledger = crate::handoff::ConfirmedTicks::new([PeerId(1)]);
+    assert!(no_ledger.confirm(PeerId(1), 55));
+    assert_eq!(no_ledger.durable(&JournalHost::new(config())), Durable::Nothing);
+    assert_eq!(crate::handoff::ConfirmedTicks::new([]).through(), None);
 }

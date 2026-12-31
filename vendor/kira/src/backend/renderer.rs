@@ -61,6 +61,7 @@ impl Renderer {
 	/// Called by the backend when it's time to process
 	/// a new batch of samples.
 	pub fn on_start_processing(&mut self) {
+		let _rt = super::rt_hook::Guard::enter();
 		self.resources.mixer.on_start_processing();
 		self.resources.clocks.on_start_processing();
 		self.resources.listeners.on_start_processing();
@@ -69,6 +70,7 @@ impl Renderer {
 
 	/// Produces the next [`Frame`]s of audio.
 	pub fn process(&mut self, out: &mut [f32], num_channels: u16) {
+		let _rt = super::rt_hook::Guard::enter();
 		for chunk in out.chunks_mut(self.internal_buffer_size * num_channels as usize) {
 			self.process_chunk(chunk, num_channels);
 		}
@@ -122,5 +124,36 @@ impl Renderer {
 			}
 		}
 		self.temp_buffer.fill(Frame::ZERO);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::manager::Capacities;
+	use crate::track::MainTrackBuilder;
+
+	#[test]
+	fn process_and_start_enter_the_rt_hook() {
+		let capacities = Capacities {
+			sub_track_capacity: 4,
+			send_track_capacity: 4,
+			clock_capacity: 4,
+			modulator_capacity: 4,
+			listener_capacity: 4,
+		};
+		let (resources, _controllers) = super::super::resources::create_resources(
+			capacities,
+			MainTrackBuilder::default(),
+			48_000,
+			8,
+		);
+		let shared = std::sync::Arc::new(RendererShared::new(48_000));
+		let mut renderer = Renderer::new(shared, 8, resources);
+		let before = super::super::rt_hook::rt_hook_entries();
+		renderer.on_start_processing();
+		let mut out = [0.0f32; 16];
+		renderer.process(&mut out, 2);
+		assert!(super::super::rt_hook::rt_hook_entries() >= before + 2);
 	}
 }

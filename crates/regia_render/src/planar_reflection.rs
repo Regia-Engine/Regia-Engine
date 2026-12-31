@@ -126,6 +126,13 @@ pub struct PlanarReflectionSettings {
     /// surface (a shore, a hull at the waterline, a displaced wave) does not leak a sliver of
     /// what lies under it into the reflection.
     pub clip_plane_bias: f32,
+    /// Draws the reflection with one cascade, a shadow map no larger than 512, half the local
+    /// shadow atlas, and no contact or extra directional shadows. The image is unchanged when
+    /// the main view already draws no shadows.
+    pub reduced_quality: bool,
+    /// Extra blur of the reflection, in screen radii per unit of perceptual roughness. `0`
+    /// keeps a single tap. A calm mirror stays sharp; a rougher surface softens.
+    pub roughness_blur: f32,
 }
 
 impl Default for PlanarReflectionSettings {
@@ -134,6 +141,8 @@ impl Default for PlanarReflectionSettings {
             resolution_scale: 0.5,
             max_distance: 150.0,
             clip_plane_bias: 0.02,
+            reduced_quality: false,
+            roughness_blur: 0.0,
         }
     }
 }
@@ -144,7 +153,7 @@ impl PlanarReflectionSettings {
 
     /// The settings with every value made usable: scale clamped to `MIN_SCALE..=1` (1 when not
     /// finite), distance at least 0 (0 when NaN, infinite means no limit), bias at least 0 (0
-    /// when not finite).
+    /// when not finite), blur at least 0 (0 when not finite). `reduced_quality` is kept.
     #[must_use]
     pub fn sanitized(self) -> Self {
         let finite_or = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
@@ -157,6 +166,8 @@ impl PlanarReflectionSettings {
             resolution_scale: finite_or(self.resolution_scale, 1.0).clamp(Self::MIN_SCALE, 1.0),
             max_distance,
             clip_plane_bias: finite_or(self.clip_plane_bias, 0.0).max(0.0),
+            reduced_quality: self.reduced_quality,
+            roughness_blur: finite_or(self.roughness_blur, 0.0).max(0.0),
         }
     }
 
@@ -283,13 +294,15 @@ pub fn oblique_projection(projection: Mat4, plane: Vec4) -> Option<Mat4> {
 }
 
 /// The main view's world-to-view and view-to-clip matrices (standard depth) for a look-at camera
-/// at `eye` facing `target` with vertical field of view `fov_y` (radians), as the frame builds
-/// them: Y up, and with `horizontal_plus` the field of view widened for aspect ratios past 16:9
+/// at `eye` facing `target` with the picture's up along `up` (+Y without roll) and vertical field of
+/// view `fov_y` (radians), as the frame builds them: with `horizontal_plus` the field of view widened for aspect ratios past 16:9
 /// ([`crate::output::horizontal_plus_fov_y`]). `None` for a degenerate camera.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // The plain camera values of three different camera types.
 pub fn main_view_projection(
     eye: Vec3,
     target: Vec3,
+    up: Vec3,
     fov_y: f32,
     near: f32,
     far: f32,
@@ -305,7 +318,7 @@ pub fn main_view_projection(
     if !eye.is_finite() || !target.is_finite() || eye.distance_squared(target) <= 0.0 {
         return None;
     }
-    let view = crate::view_math::look_at_view(eye, target, Vec3::Y);
+    let view = crate::view_math::look_at_view(eye, target, up);
     let projection = regia_core::glam::camera::rh::proj::directx::perspective(fov_y, aspect, near, far);
     (view.is_finite() && projection.is_finite()).then_some((view, projection))
 }
@@ -346,7 +359,9 @@ impl PlanarReflectionBudget {
 
     /// The budget of a render preset. Mobile and the Steam Deck draw none (a second view of
     /// the opaque world costs more than their frame has); Desktop Low draws one quarter-size
-    /// 1080p view's worth; High two full 1080p views; Ultra and Cinematic four.
+    /// 1080p view's worth; High, Ultra and Cinematic draw two full 1080p views. The profile's
+    /// `max_planar_reflectors` can lower or raise the view count; a `PlanarReflectionBudget`
+    /// resource replaces the whole row.
     #[must_use]
     pub fn for_preset(preset: crate::RenderProfilePreset) -> Self {
         use crate::RenderProfilePreset as Preset;
@@ -360,8 +375,8 @@ impl PlanarReflectionBudget {
                 max_texels: 2 * 1920 * 1080,
             },
             Preset::DesktopUltra | Preset::Cinematic => Self {
-                max_views: 4,
-                max_texels: 4 * 1920 * 1080,
+                max_views: 2,
+                max_texels: 2 * 1920 * 1080,
             },
             _ => Self::OFF,
         }
@@ -493,6 +508,496 @@ fn aabb_in_frustum(frustum: &crate::Frustum, min: Vec3, max: Vec3) -> bool {
         );
         plane[0] * corner.x + plane[1] * corner.y + plane[2] * corner.z + plane[3] >= 0.0
     })
+}
+
+/// Off-screen reflection strategy for water surfaces on a given tier (ADR-15932).
+///
+/// Hardware ray-traced reflections (`rt_reflections`) trace opaque geometry before translucent
+/// water passes draw, so water uses this tiered planar-reflection policy (with SSR blending on
+/// tiers that run water SSR) to reflect off-screen objects on every tier, including Steam Deck
+/// and Android.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaterReflectionMode {
+    /// No off-screen water reflection pass; water keeps screen-space reflections or sky fallback.
+    Off,
+    /// Culled, lower-detail planar reflection view budgeted for handheld, mobile and low tiers.
+    BudgetedPlanar,
+    /// Culled planar reflection view blended with screen-space reflections where SSR is valid.
+    #[default]
+    PlanarWithSsr,
+}
+
+impl WaterReflectionMode {
+    /// Stable lower-case protocol name (`"off"`, `"budgeted_planar"`, `"planar_with_ssr"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::BudgetedPlanar => "budgeted_planar",
+            Self::PlanarWithSsr => "planar_with_ssr",
+        }
+    }
+
+    /// Parses a stable protocol name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "off" => Some(Self::Off),
+            "budgeted_planar" => Some(Self::BudgetedPlanar),
+            "planar_with_ssr" => Some(Self::PlanarWithSsr),
+            _ => None,
+        }
+    }
+
+    /// True when this mode renders a mirrored planar reflection view.
+    #[must_use]
+    pub const fn uses_planar(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Scene-detail and culling budget applied to a planar reflection view (ADR-15932).
+///
+/// Controls how aggressively the mirrored reflection pass reduces resolution, draw distance,
+/// shadow passes, terrain shading and light counts so every tier stays within its frame budget.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarReflectionDetail {
+    /// Hard upper bound (px) on either side of the reflection texture; aspect ratio is preserved
+    /// when a larger viewport is clamped down to this edge.
+    pub max_edge: u32,
+    /// Far-plane clamp (m) applied to the mirrored camera so distant objects are frustum-culled
+    /// out of the reflection view. `f32::INFINITY` keeps the main camera's far plane.
+    pub max_draw_distance: f32,
+    /// Maximum sun shadow cascades rendered for the reflection view (`0` skips sun shadows).
+    pub sun_cascades: u32,
+    /// Sun shadow cascade edge resolution (px) when `sun_cascades > 0`.
+    pub shadow_resolution: u32,
+    /// Whether point and spot lights cast shadows into the reflection view.
+    pub local_shadows: bool,
+    /// Whether FXAA runs in the reflection view's post stack (`false` for water surfaces whose
+    /// wave normals already filter the lookup).
+    pub fxaa: bool,
+    /// Whether the reflection view runs a depth prepass (`false` avoids a second geometry pass when
+    /// screen-space effects are disabled).
+    pub depth_prepass: bool,
+    /// Uses simplified two-layer vertex-normal terrain shading in the reflection view.
+    pub simplified_terrain: bool,
+    /// Upper cap on local lights uploaded for the reflection view.
+    pub max_visible_lights: u32,
+}
+
+impl Default for PlanarReflectionDetail {
+    fn default() -> Self {
+        Self::for_preset(crate::RenderProfilePreset::DesktopHigh)
+    }
+}
+
+impl PlanarReflectionDetail {
+    /// Lower-detail culling profile tuned for `preset` (every preset, including mobile and Deck).
+    #[must_use]
+    pub const fn for_preset(preset: crate::RenderProfilePreset) -> Self {
+        use crate::RenderProfilePreset as Preset;
+        match preset {
+            Preset::MobileLow => Self {
+                max_edge: 192,
+                max_draw_distance: 80.0,
+                sun_cascades: 0,
+                shadow_resolution: 0,
+                local_shadows: false,
+                fxaa: false,
+                depth_prepass: false,
+                simplified_terrain: true,
+                max_visible_lights: 4,
+            },
+            Preset::MobileHigh => Self {
+                max_edge: 320,
+                max_draw_distance: 120.0,
+                sun_cascades: 0,
+                shadow_resolution: 0,
+                local_shadows: false,
+                fxaa: false,
+                depth_prepass: false,
+                simplified_terrain: true,
+                max_visible_lights: 8,
+            },
+            Preset::Deck => Self {
+                max_edge: 320,
+                max_draw_distance: 140.0,
+                sun_cascades: 0,
+                shadow_resolution: 0,
+                local_shadows: false,
+                fxaa: false,
+                depth_prepass: false,
+                simplified_terrain: true,
+                max_visible_lights: 8,
+            },
+            Preset::DesktopLow => Self {
+                max_edge: 480,
+                max_draw_distance: 180.0,
+                sun_cascades: 0,
+                shadow_resolution: 0,
+                local_shadows: false,
+                fxaa: false,
+                depth_prepass: false,
+                simplified_terrain: true,
+                max_visible_lights: 12,
+            },
+            Preset::DesktopHigh => Self {
+                max_edge: 960,
+                max_draw_distance: 280.0,
+                sun_cascades: 1,
+                shadow_resolution: 512,
+                local_shadows: false,
+                fxaa: false,
+                depth_prepass: false,
+                simplified_terrain: false,
+                max_visible_lights: 16,
+            },
+            Preset::DesktopUltra => Self {
+                max_edge: 1280,
+                max_draw_distance: 450.0,
+                sun_cascades: 2,
+                shadow_resolution: 1024,
+                local_shadows: false,
+                fxaa: false,
+                depth_prepass: false,
+                simplified_terrain: false,
+                max_visible_lights: 32,
+            },
+            Preset::Cinematic => Self {
+                max_edge: 1920,
+                max_draw_distance: 600.0,
+                sun_cascades: 2,
+                shadow_resolution: 1024,
+                local_shadows: true,
+                fxaa: false,
+                depth_prepass: false,
+                simplified_terrain: false,
+                max_visible_lights: 64,
+            },
+        }
+    }
+
+    /// Clamps every field into a valid, finite range.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let max_draw_distance = if self.max_draw_distance.is_nan() {
+            150.0
+        } else if self.max_draw_distance.is_infinite() && self.max_draw_distance.is_sign_positive() {
+            f32::INFINITY
+        } else {
+            self.max_draw_distance.max(1.0)
+        };
+        Self {
+            max_edge: self.max_edge.clamp(16, crate::TextureViewSettings::MAX_EDGE),
+            max_draw_distance,
+            sun_cascades: self.sun_cascades.min(crate::forward::CASCADE_COUNT),
+            shadow_resolution: if self.sun_cascades == 0 {
+                0
+            } else {
+                self.shadow_resolution.clamp(64, 2048)
+            },
+            local_shadows: self.local_shadows,
+            fxaa: self.fxaa,
+            depth_prepass: self.depth_prepass,
+            simplified_terrain: self.simplified_terrain,
+            max_visible_lights: self.max_visible_lights.min(crate::MAX_UPLOADED_LIGHTS),
+        }
+    }
+
+    /// Reflection texture size for a main view of `size` pixels: scales by
+    /// `settings.resolution_scale`, then shrinks proportionally so neither side exceeds
+    /// [`Self::max_edge`].
+    #[must_use]
+    pub fn extent(&self, settings: &PlanarReflectionSettings, size: [u32; 2]) -> [u32; 2] {
+        let detail = self.sanitized();
+        let raw = settings.extent(size);
+        let longest = raw[0].max(raw[1]);
+        if longest <= detail.max_edge {
+            return raw;
+        }
+        let ratio = detail.max_edge as f32 / longest as f32;
+        [
+            ((raw[0] as f32 * ratio).round() as u32).clamp(1, detail.max_edge),
+            ((raw[1] as f32 * ratio).round() as u32).clamp(1, detail.max_edge),
+        ]
+    }
+
+    /// Strips expensive main-view features from `quality` for the reflection pass so the mirrored
+    /// render stays lower-detail and strictly within tier budgets.
+    pub fn apply_quality(&self, quality: &mut crate::FrameQuality) {
+        let detail = self.sanitized();
+        quality.sun_shadow_trace = crate::hwrt::RtShadowRequest::Off;
+        quality.restir_gi = false;
+        quality.many_light_sampling = false;
+        quality.subsurface_scattering = false;
+        quality.order_independent_transparency = false;
+        quality.parallax_occlusion = false;
+        quality.horizon_ao = false;
+        quality.bent_normals = false;
+        quality.stochastic_shadows = crate::StochasticShadows::OFF;
+        quality.angular_sun_penumbra = false;
+        quality.emissive_lights = 0;
+        quality.max_visible_lights = quality.max_visible_lights.min(detail.max_visible_lights);
+        if detail.simplified_terrain {
+            quality.terrain_budget.far_layers_m = 1;
+            quality.terrain_budget.vertex_normal_m = 1;
+            quality.terrain_budget.virtual_texture = false;
+        }
+    }
+}
+
+/// Complete per-tier off-screen reflection policy for water surfaces (ADR-15932).
+///
+/// Unlike [`PlanarReflectionBudget::for_preset`] (which turns general-purpose `PlanarReflector`
+/// views off on handheld and mobile presets), every tier has a budgeted water off-screen
+/// reflection path here, with Steam Deck and Android running shadow-free, prepass-free,
+/// simplified-terrain low-resolution planar reflections.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaterReflectionPolicy {
+    /// Preset this policy belongs to.
+    pub preset: crate::RenderProfilePreset,
+    /// Off-screen reflection strategy for water on this tier.
+    pub mode: WaterReflectionMode,
+    /// Maximum water reflection views and texels per frame.
+    pub budget: PlanarReflectionBudget,
+    /// Default planar reflection settings (resolution scale, distance limit, clip bias).
+    pub settings: PlanarReflectionSettings,
+    /// Lower-detail culling profile for the mirrored scene render.
+    pub detail: PlanarReflectionDetail,
+    /// Blend valid screen-space reflection hits over the planar reflection where SSR is available.
+    pub ssr_blend: bool,
+}
+
+impl WaterReflectionPolicy {
+    /// Water off-screen reflection policy for `preset`.
+    #[must_use]
+    pub const fn for_preset(preset: crate::RenderProfilePreset) -> Self {
+        use crate::RenderProfilePreset as Preset;
+        let detail = PlanarReflectionDetail::for_preset(preset);
+        match preset {
+            Preset::MobileLow => Self {
+                preset,
+                mode: WaterReflectionMode::BudgetedPlanar,
+                budget: PlanarReflectionBudget {
+                    max_views: 1,
+                    max_texels: 192 * 108,
+                },
+                settings: PlanarReflectionSettings {
+                    resolution_scale: 0.25,
+                    max_distance: 80.0,
+                    clip_plane_bias: 0.04,
+                    reduced_quality: false,
+                    roughness_blur: 0.0,
+                },
+                detail,
+                ssr_blend: false,
+            },
+            Preset::MobileHigh => Self {
+                preset,
+                mode: WaterReflectionMode::BudgetedPlanar,
+                budget: PlanarReflectionBudget {
+                    max_views: 1,
+                    max_texels: 320 * 180,
+                },
+                settings: PlanarReflectionSettings {
+                    resolution_scale: 0.25,
+                    max_distance: 120.0,
+                    clip_plane_bias: 0.04,
+                    reduced_quality: false,
+                    roughness_blur: 0.0,
+                },
+                detail,
+                ssr_blend: false,
+            },
+            Preset::Deck => Self {
+                preset,
+                mode: WaterReflectionMode::BudgetedPlanar,
+                budget: PlanarReflectionBudget {
+                    max_views: 1,
+                    max_texels: 320 * 200,
+                },
+                settings: PlanarReflectionSettings {
+                    resolution_scale: 0.25,
+                    max_distance: 140.0,
+                    clip_plane_bias: 0.04,
+                    reduced_quality: false,
+                    roughness_blur: 0.0,
+                },
+                detail,
+                ssr_blend: false,
+            },
+            Preset::DesktopLow => Self {
+                preset,
+                mode: WaterReflectionMode::BudgetedPlanar,
+                budget: PlanarReflectionBudget {
+                    max_views: 1,
+                    max_texels: 480 * 270,
+                },
+                settings: PlanarReflectionSettings {
+                    resolution_scale: 0.25,
+                    max_distance: 180.0,
+                    clip_plane_bias: 0.03,
+                    reduced_quality: false,
+                    roughness_blur: 0.0,
+                },
+                detail,
+                ssr_blend: false,
+            },
+            Preset::DesktopHigh => Self {
+                preset,
+                mode: WaterReflectionMode::PlanarWithSsr,
+                budget: PlanarReflectionBudget {
+                    max_views: 1,
+                    max_texels: 960 * 540,
+                },
+                settings: PlanarReflectionSettings {
+                    resolution_scale: 0.5,
+                    max_distance: 250.0,
+                    clip_plane_bias: 0.03,
+                    reduced_quality: false,
+                    roughness_blur: 0.0,
+                },
+                detail,
+                ssr_blend: true,
+            },
+            Preset::DesktopUltra => Self {
+                preset,
+                mode: WaterReflectionMode::PlanarWithSsr,
+                budget: PlanarReflectionBudget {
+                    max_views: 1,
+                    max_texels: 1280 * 720,
+                },
+                settings: PlanarReflectionSettings {
+                    resolution_scale: 0.5,
+                    max_distance: 400.0,
+                    clip_plane_bias: 0.02,
+                    reduced_quality: false,
+                    roughness_blur: 0.0,
+                },
+                detail,
+                ssr_blend: true,
+            },
+            Preset::Cinematic => Self {
+                preset,
+                mode: WaterReflectionMode::PlanarWithSsr,
+                budget: PlanarReflectionBudget {
+                    max_views: 1,
+                    max_texels: 1920 * 1080,
+                },
+                settings: PlanarReflectionSettings {
+                    resolution_scale: 0.5,
+                    max_distance: 600.0,
+                    clip_plane_bias: 0.02,
+                    reduced_quality: false,
+                    roughness_blur: 0.0,
+                },
+                detail,
+                ssr_blend: true,
+            },
+        }
+    }
+
+    /// Policies for every render preset (all realtime tiers plus [`crate::RenderProfilePreset::Cinematic`]).
+    #[must_use]
+    pub const fn all_presets() -> [Self; 7] {
+        use crate::RenderProfilePreset as Preset;
+        [
+            Self::for_preset(Preset::MobileLow),
+            Self::for_preset(Preset::MobileHigh),
+            Self::for_preset(Preset::DesktopLow),
+            Self::for_preset(Preset::DesktopHigh),
+            Self::for_preset(Preset::DesktopUltra),
+            Self::for_preset(Preset::Deck),
+            Self::for_preset(Preset::Cinematic),
+        ]
+    }
+
+    /// Sanitizes settings and detail into valid ranges.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            settings: self.settings.sanitized(),
+            detail: self.detail.sanitized(),
+            ..self
+        }
+    }
+
+    /// Computes a reflection texture size that fits both `detail.max_edge` and `budget.max_texels`
+    /// while preserving viewport aspect ratio (covers portrait mobile and square viewports).
+    #[must_use]
+    pub fn fit_extent(&self, settings: &PlanarReflectionSettings, size: [u32; 2]) -> [u32; 2] {
+        let mut extent = self.detail.extent(settings, size);
+        let texels = u64::from(extent[0]) * u64::from(extent[1]);
+        if self.budget.max_texels > 0 && texels > self.budget.max_texels {
+            let ratio = (self.budget.max_texels as f64 / texels as f64).sqrt();
+            extent = [
+                ((f64::from(extent[0]) * ratio).floor() as u32).max(1),
+                ((f64::from(extent[1]) * ratio).floor() as u32).max(1),
+            ];
+        }
+        extent
+    }
+}
+
+/// Plans water off-screen planar reflections against `policy` (nearest visible water body first,
+/// honoring `policy.mode`, `policy.detail.max_edge`, and `policy.budget`).
+#[must_use]
+pub fn plan_water_reflections(
+    eye: Vec3,
+    clip_from_world: Mat4,
+    size: [u32; 2],
+    requests: &[PlanarReflectionRequest],
+    policy: &WaterReflectionPolicy,
+) -> Vec<PlanarReflectionDecision> {
+    let policy = policy.sanitized();
+    let effective_budget = if policy.mode.uses_planar() {
+        policy.budget
+    } else {
+        PlanarReflectionBudget::OFF
+    };
+    let frustum = crate::Frustum::from_view_proj(&clip_from_world);
+    let mut decisions: Vec<PlanarReflectionDecision> = requests
+        .iter()
+        .map(|request| {
+            let settings = request.settings.sanitized();
+            let closest = eye.clamp(request.bounds_min, request.bounds_max);
+            let distance = eye.distance(closest);
+            let extent = policy.fit_extent(&settings, size);
+            let skip = if effective_budget.max_views == 0 {
+                Some(PlanarReflectionSkip::Off)
+            } else if !clears_clip_plane(request.plane.signed_distance(eye), settings.clip_plane_bias) {
+                Some(PlanarReflectionSkip::BehindPlane)
+            } else if distance.is_nan() || distance > settings.max_distance {
+                Some(PlanarReflectionSkip::TooFar)
+            } else if !aabb_in_frustum(&frustum, request.bounds_min, request.bounds_max) {
+                Some(PlanarReflectionSkip::OutOfView)
+            } else {
+                None
+            };
+            PlanarReflectionDecision {
+                id: request.id,
+                distance,
+                size: extent,
+                skip,
+            }
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..decisions.len()).filter(|&i| decisions[i].drawn()).collect();
+    order.sort_by(|&a, &b| decisions[a].distance.total_cmp(&decisions[b].distance));
+    let mut views = 0_u32;
+    let mut texels = 0_u64;
+    for index in order {
+        let decision = &mut decisions[index];
+        let cost = u64::from(decision.size[0]) * u64::from(decision.size[1]);
+        if views < effective_budget.max_views && texels + cost <= effective_budget.max_texels {
+            views += 1;
+            texels += cost;
+        } else {
+            decision.skip = Some(PlanarReflectionSkip::Budget);
+        }
+    }
+    decisions
 }
 
 #[cfg(test)]
@@ -631,11 +1136,21 @@ mod tests {
             resolution_scale: f32::NAN,
             max_distance: f32::NAN,
             clip_plane_bias: -1.0,
+            reduced_quality: true,
+            roughness_blur: f32::NAN,
         }
         .sanitized();
         assert_eq!(broken.resolution_scale, 1.0);
         assert_eq!(broken.max_distance, 0.0);
         assert_eq!(broken.clip_plane_bias, 0.0);
+        assert!(broken.reduced_quality);
+        assert_eq!(broken.roughness_blur, 0.0);
+        let negative = PlanarReflectionSettings {
+            roughness_blur: -2.0,
+            ..PlanarReflectionSettings::default()
+        }
+        .sanitized();
+        assert_eq!(negative.roughness_blur, 0.0);
     }
 
     fn request(id: u64, center: Vec3, half: f32, max_distance: f32) -> PlanarReflectionRequest {
@@ -645,9 +1160,8 @@ mod tests {
             bounds_min: center - Vec3::new(half, 0.0, half),
             bounds_max: center + Vec3::new(half, 0.0, half),
             settings: PlanarReflectionSettings {
-                resolution_scale: 0.5,
                 max_distance,
-                clip_plane_bias: 0.02,
+                ..PlanarReflectionSettings::default()
             },
         }
     }
@@ -732,5 +1246,121 @@ mod tests {
             PlanarReflectionBudget::OFF
         );
         assert!(PlanarReflectionBudget::for_preset(Preset::DesktopHigh).max_views > 0);
+        assert_eq!(
+            PlanarReflectionBudget::for_preset(Preset::DesktopUltra).max_views,
+            2
+        );
+        assert_eq!(
+            PlanarReflectionBudget::for_preset(Preset::Cinematic).max_texels,
+            2 * 1920 * 1080
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::MobileLow).max_planar_reflectors,
+            0
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::MobileHigh).max_planar_reflectors,
+            0
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::Deck).max_planar_reflectors,
+            0
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::DesktopLow).max_planar_reflectors,
+            1
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::DesktopHigh).max_planar_reflectors,
+            2
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::DesktopUltra).max_planar_reflectors,
+            2
+        );
+        assert_eq!(crate::cinematic::cinematic_profile().max_planar_reflectors, 2);
+    }
+
+    #[test]
+    fn water_reflection_policy_covers_every_preset_including_deck_and_mobile() {
+        use crate::RenderProfilePreset as Preset;
+        for policy in WaterReflectionPolicy::all_presets() {
+            assert!(
+                policy.mode.uses_planar(),
+                "{:?} must enable an off-screen water reflection path",
+                policy.preset
+            );
+            assert!(policy.budget.max_views >= 1);
+            assert!(policy.budget.max_texels > 0);
+            assert!(policy.detail.max_edge >= 192);
+            // Portrait phone, landscape desktop, Deck and square viewports all fit the budget.
+            for viewport in [[1080, 2400], [1280, 800], [1920, 1080], [1024, 1024]] {
+                let extent = policy.fit_extent(&policy.settings, viewport);
+                assert!(extent[0] >= 1 && extent[1] >= 1);
+                assert!(extent[0] <= policy.detail.max_edge && extent[1] <= policy.detail.max_edge);
+                assert!(
+                    u64::from(extent[0]) * u64::from(extent[1]) <= policy.budget.max_texels,
+                    "{:?} viewport {viewport:?} -> {extent:?} > {}",
+                    policy.preset,
+                    policy.budget.max_texels
+                );
+            }
+        }
+        // Budgeted mobile, Deck and DesktopLow tiers run zero shadow passes and simplified terrain.
+        for budgeted in [
+            Preset::MobileLow,
+            Preset::MobileHigh,
+            Preset::Deck,
+            Preset::DesktopLow,
+        ] {
+            let p = WaterReflectionPolicy::for_preset(budgeted);
+            assert_eq!(p.mode, WaterReflectionMode::BudgetedPlanar);
+            assert_eq!(p.detail.sun_cascades, 0);
+            assert!(!p.detail.local_shadows);
+            assert!(!p.detail.depth_prepass);
+            assert!(p.detail.simplified_terrain);
+            assert!(!p.ssr_blend);
+        }
+        // High, Ultra and Cinematic blend planar reflections with SSR.
+        for ssr_tier in [Preset::DesktopHigh, Preset::DesktopUltra, Preset::Cinematic] {
+            let p = WaterReflectionPolicy::for_preset(ssr_tier);
+            assert_eq!(p.mode, WaterReflectionMode::PlanarWithSsr);
+            assert!(p.ssr_blend);
+        }
+    }
+
+    #[test]
+    fn water_reflection_mode_round_trips_names() {
+        for mode in [
+            WaterReflectionMode::Off,
+            WaterReflectionMode::BudgetedPlanar,
+            WaterReflectionMode::PlanarWithSsr,
+        ] {
+            assert_eq!(WaterReflectionMode::from_name(mode.as_str()), Some(mode));
+        }
+        assert_eq!(WaterReflectionMode::from_name("unknown"), None);
+    }
+
+    #[test]
+    fn plan_water_reflections_respects_mode_and_fits_portrait_mobile() {
+        let eye = Vec3::new(0.0, 5.0, 0.0);
+        let clip_from_world =
+            perspective(0.9, 1080.0 / 2400.0, 0.1, 1000.0) * look(eye, Vec3::new(0.0, 0.0, -20.0));
+        let reqs = [
+            request(1, Vec3::new(0.0, 0.0, -15.0), 8.0, 120.0),
+            request(2, Vec3::new(0.0, 0.0, -40.0), 8.0, 120.0),
+        ];
+        let mobile = WaterReflectionPolicy::for_preset(crate::RenderProfilePreset::MobileLow);
+        let plan = plan_water_reflections(eye, clip_from_world, [1080, 2400], &reqs, &mobile);
+        assert!(plan[0].drawn());
+        assert_eq!(plan[1].skip, Some(PlanarReflectionSkip::Budget));
+        assert!(u64::from(plan[0].size[0]) * u64::from(plan[0].size[1]) <= mobile.budget.max_texels);
+
+        let off = WaterReflectionPolicy {
+            mode: WaterReflectionMode::Off,
+            ..mobile
+        };
+        let off_plan = plan_water_reflections(eye, clip_from_world, [1080, 2400], &reqs, &off);
+        assert!(off_plan.iter().all(|d| d.skip == Some(PlanarReflectionSkip::Off)));
     }
 }

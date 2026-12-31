@@ -51,7 +51,8 @@ regia server --project . --level levels/arena.level.ron --port 7777 --clients 2 
 ```
 
 `--clients N` also starts N windowless clients on loopback and stops them with the server; `--agent`
-starts the agent protocol in the server process (dev builds only).
+starts the agent protocol in the server process (dev builds only), on a port of the system's choice.
+`--agent=7001` names the port and prints the address.
 
 ## 2. Package a server
 
@@ -78,9 +79,8 @@ builds a dev server. The result is an archive (`<slug>-server-linux.tar.gz` or
 ```
 
 The package keeps only what a simulation needs. It also stages `regia-lobby-hub`
-and `hub.toml` (the lobby hub). It does not stage a standalone relay binary. A
-relay runs inside the server process (`--relay local` or `--relay HOST:PORT`)
-or as your own `RelayServer`. The hub listens on the port in `hub.toml`
+and `hub.toml` (the lobby hub). Add `--with-relay` to stage the standalone relay
+too ([A relay on its own](#a-relay-on-its-own)). The hub listens on the port in `hub.toml`
 (7810 in the packaged default). A bad `hub.toml` exits 2 with one line per
 field. `SIGHUP` does not reload it. Restart the process. `GET /health` on the
 status bind (packaged default `127.0.0.1:7811`) returns JSON, and
@@ -169,11 +169,60 @@ client `server_shutting_down` and waits up to a grace period (5 seconds by defau
 | 2 | Configuration or command-line error |
 | 3 | A port could not be bound (game or status) |
 | 4 | Content error: pak, manifest or level |
-| 70 | Crash; the crash handler writes its bundle into `logs/` |
+| 70 | Crash (a panic or a native fault); see the crash record below |
 
 On Linux, SIGTERM and SIGINT drain (a second one exits at once with code 0). Restarting is the
 supervisor's job, for example a systemd unit with `Restart=on-failure`. On Windows, Ctrl+C, Ctrl+Break and
 console close drain, and a logoff is ignored so a service wrapper survives an admin leaving.
+
+A client that is told `server_shutting_down` shows it through its normal disconnect reason: the
+`Disconnected` session event, and `reason` in the agent protocol's `session.state`.
+
+**Crash record.** Before a panic ends the server, it writes `logs/server-crash-<unix ms>.txt` and the
+same line on stderr:
+
+```text
+server crash: build=1.4.0+3f2a9c1.shipping (engine 0.9.2) uptime_s=10834 live_connections=12 last_tick=650040 host_started=true at=src/rules.rs:88 exit=70
+```
+
+`build` is the game's version, commit and profile (`regia::build_info!()` and `regia build-env` fill
+them), `live_connections` the players at most a second before the crash, and `at` where the panic
+happened. The panic message stays out of this line, since it may carry player data; the full crash
+report (`logs/crash-<timestamp>.txt`, with the message, backtrace and recent log lines) is written next
+to it. A shipping build aborts on panic, and the record is written before the abort. On Linux and
+Windows a native fault (SIGSEGV in C code or a driver) also exits 70, without a record.
+
+**A systemd unit.** Run the server as its own user, stop it with SIGTERM so it drains, give the drain
+time to finish, and restart it after a crash:
+
+```ini
+# /etc/systemd/system/mygame-server.service
+[Unit]
+Description=mygame dedicated server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mygame
+WorkingDirectory=/opt/mygame-server
+ExecStart=/opt/mygame-server/mygame-server
+# SIGTERM drains: joins stop, clients hear server_shutting_down, the server exits 0.
+KillSignal=SIGTERM
+# Longer than the drain grace (5 s by default) plus the save hooks.
+TimeoutStopSec=30
+# Restart after a crash (70) or a lost port (3); a bad server.toml (2) or content (4) needs a fix first.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2 4
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl stop` sends one SIGTERM and waits `TimeoutStopSec`; only then does systemd send SIGKILL.
+`journalctl -u mygame-server` keeps stderr, so the `server crash:` line is there too. On Windows, run
+the server under a service wrapper that sends Ctrl+C (or closes the console) to stop it, and restarts
+it on a non-zero exit code other than 2 and 4.
 
 ### Health endpoint
 
@@ -272,6 +321,56 @@ join with `relay_too_old`; `relay_full` means a relay cap was reached (40 player
 With `--relay local` the console command `relay` and the agent method `net.relay_status` show the
 allocations, caps, refusals by reason and the bytes of each allocation; with a remote relay
 `net.relay_status` shows the join code and how many players came through the relay.
+
+### A relay on its own
+
+`regia-relay` is a relay with no game server and no lobby hub around it. Package it with your server, or
+take the binary from the engine build:
+
+```sh
+regia package --server --platform linux --with-relay
+./regia-relay --config regia-relay.toml
+```
+
+The package then also contains `regia-relay`, a sample `regia-relay.toml` and
+`deploy/regia-relay.service`. The file has the `[relay]` section of `hub.toml`:
+
+```toml
+format_version = 4
+
+[relay]
+bind = "0.0.0.0"
+port = 7813
+allocation_cap = 256
+per_address_per_sec = 128
+```
+
+`--bind 0.0.0.0:7900` overrides the address. The relay prints one status line when it starts, one a
+minute (`--status-every SECONDS`) and one when it stops; `--status-json` makes each one a JSON object.
+SIGTERM, SIGINT or Ctrl+C stops new allocations and waits up to 30 seconds for the open ones. Exit codes:
+0 after a clean stop, 2 for a wrong command line or config (one line per wrong field), 3 when the port
+could not be bound.
+
+The packaged lobby hub already runs a relay on UDP 7812 (`relay.enabled` in `hub.toml`). The sample uses
+7813, so both can run on one machine. To use only the standalone relay, set `relay.enabled = false` in
+`hub.toml`.
+
+**What it exposes.** The relay has no operator password: anyone who can reach its port can register a
+lobby and get a join code. What limits a stranger:
+
+- Requests: `per_address_per_sec` for each source address (`0` removes the limit). An answer is never
+  larger than the request, so the relay does not amplify a flood sent with a forged address.
+- Lobbies: 8 for each IP address (each /64 for IPv6), 4,096 in total. A host proves that it owns its
+  address before it gets a code.
+- Allocations: 8 for each IP address, 40 players for each host, and `allocation_cap` in total. An
+  allocation forwards only between the one host and the one player it was made for.
+- Bandwidth: 4 MiB/s for each direction of an allocation and 64 MiB/s for each host. There is no limit
+  for the relay as a whole, so set one at the network if your traffic is billed.
+
+A join code lets its holder reach the host, so share it like an invitation. Open the relay port and the
+UDP ports the system gives to allocations (on Linux `net.ipv4.ip_local_port_range`) in the firewall. For a
+private relay, let only your players' addresses through. Each allocation needs one open file; the relay
+says so on stderr when the system gave it fewer ports than `allocation_cap`.
 
 ### What a relay costs to run
 

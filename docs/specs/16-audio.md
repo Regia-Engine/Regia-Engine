@@ -3,6 +3,10 @@
 ## 1. Model
 - The `Audio` resource owns kira's `AudioManager` (cpal backend). If no output device exists
   (CI, headless), it falls back to the offline (null) backend and logs one warning (ADR-5614).
+  That fallback is mixed by `Audio::tick` (the tick's step of frames, at most 0.25 s, output discarded), so voices end
+  and the per-track sound capacity drains as they would on a device; a `headless` output stays caller-driven
+  (`render_offline`). A one-shot the backend refuses logs one warning per refusal streak and counts in
+  `Audio::rejected_count` (ADR-16098).
 - **Buses** (kira tracks) defined in `config/audio.ron`: tree rooted at `Master`; defaults
   `Master → {Music, Sfx → {World, Ui}, Voice, Ambience}`. Each bus: volume (dB), mute, effects chain,
   sends (e.g. `World` → `Reverb` send bus). User settings expose chosen buses as sliders.
@@ -35,6 +39,9 @@
   (`MasterLimiter`: ceiling 0 dBFS, release 80 ms by default; a mix below full scale passes bit for bit). It
   silences NaN/infinite samples and feeds an `OutputMeter` (peaks before and after, gain reduction). Mute is
   −100 dB (`MUTE_DB`), never −∞, so every volume tween stays finite; a layout bus with `mute` starts muted.
+  `Audio::set_limiter_linked(false)` gives each channel its own gain. A switch of the link moves the applied gain
+  between the shared and the per-channel envelope over 5 ms, so it does not click, and the ceiling holds meanwhile
+  (ADR-16810).
   Agent surface: `audio.mix`, `audio.set_bus`, `audio.set_limiter`, `audio.render_check` (`book/agents/audio-mix.md`).
   Loudness at import: `audio.loudness`, `audio.set_loudness_normalization` (`specs/95`, `book/agents/loudness-import.md`).
 
@@ -268,13 +275,17 @@ an optional Schroeder coda, a post-coda gain; no tracks, no allocation on the au
   `audio.probe_ambience`, `audio.footsteps`, `audio.set_footsteps`, `audio.footstep`
   (`book/agents/audio-ambience.md`).
 
-## 3f. Vehicle audio (ADR-3271)
-- `regia_audio::vehicle_audio`: `.vehicleaudio.ron` v1 ([`docs/formats/vehicle-audio.md`](../formats/vehicle-audio.md)) and
+## 3f. Vehicle audio (ADR-3271, ADR-17355)
+- `regia_audio::vehicle_audio`: `.vehicleaudio.ron` v2 ([`docs/formats/vehicle-audio.md`](../formats/vehicle-audio.md)) and
   a pure fixed-step model from the drivetrain and wheel readout to voices: engine loops recorded at known rpm in on-load
   and off-load sets, the two nearest the smoothed rpm crossfaded with equal power and pitched `rpm / recorded rpm`; the sets
   blended by load (throttle and engine torque); a rev-limiter cut, shift one-shots with a dip, an optional whine; tire squeal
   from combined slip (0 below a threshold), rolling noise per surface, suspension bumps; wind by speed. One-pole smoothing on
   every parameter; no per-step allocation; a parameter digest.
+- v2 transients (ADR-17355), all off by default: a boost value 0..1 (given by the game, else derived from load and rpm) with
+  its own spool time constants; a turbo loop whose level and pitch follow boost; a throttle-lift detector that starts seeded
+  pops whose density falls as `(1 − t / fade)²` and, above a boost threshold, a blow-off one-shot; one-shots on a named input
+  that rises faster than a set rate, with a cooldown (`regia_audio::rate_trigger::RateTrigger`, usable outside vehicles).
 - `regia_framework::vehicle_audio::VehicleAudioPlugin` plays it on emitter entities at the engine, exhaust and wheels through
   the emitter pipeline (the voice's own pitch multiplies Doppler), with the listener's own vehicle on the cockpit path, under
   a voice budget (nearest K vehicles full, the next ones one engine layer, the rest silent). Agent surface:
@@ -306,6 +317,15 @@ an optional Schroeder coda, a post-coda gain; no tracks, no allocation on the au
   Agent `audio.list_emitters.output` reports suspension, transition counts and persistent ownership.
   Public `regia_audio::{polyline, layer_outputs, LayerOutputs}` exposes the existing patch evaluation
   law for host probes. See `book/agents/audio-output-recovery.md`.
+- Device opens (ADR-16810): an output device opens without the output's lock held. Every open request takes the next
+  generation; the finished open compares its generation with the newest under the lock and installs only on a match.
+  An open overtaken by a newer request or by a suspend is cancelled and its device dropped on the opening thread, so
+  a stale device is never installed. `Audio::output_device_opens` and `audio.rt_stats.device` report the installed
+  generation, the requests and the cancelled opens.
+- No plugin processing on the audio thread (ADR-16810). Regia hosts no audio plugins (VST, CLAP or similar). A host
+  for them, if one is added, runs the plugin on its own thread and hands finished blocks to the callback through the
+  `rt_handoff` ring; a block that is late is a miss and fades. Plugin code may lock, allocate, block on its own
+  threads or crash, and the callback rules (ADR-15367) cannot be enforced on it.
 - Desktop output gate: the output pauses while every window is hidden (all modes), and after 5 consecutive
   frames ≥ 50 ms only when `AudioThrottle` arms it: `Auto` (default) only while a software adapter renders
   (`regia_platform::SoftwareRenderer`, published by the renderer), `On` always, `Off` never (ADR-187).
@@ -495,3 +515,81 @@ The previous snapshot state is restored if the bus rebuild fails (ADR-11063).
 ### Announcer pacing (ADR-11295)
 
 Per logical line/bank cooldown starts on successful playback, with current/queued duplicate rejection. Configurable silence after completion retains queued low-priority lines until due; active-line priority pre-emption remains immediate. Both timers use engine time, default to zero and require no format changes. `audio.announce` configures and reports pacing; see `book/agents/announcer-pacing.md`.
+
+### Hover drive presentation and derived patch rates (ADR-15952)
+
+The fixed-step hover drive reads energy, thrust, load and airspeed and publishes spool, pitch,
+loudness and brightness to a data-authored patch. A rate parameter takes the time derivative of
+a smoothed source and filters it with an authored time constant. See [audio patch v4](../formats/audio-patch-v4.md).
+A seated listener hears the drive over its direct hull path with unity Doppler. An exterior camera
+uses its own position and velocity, including for pan, attenuation and the pass-by pitch shift.
+
+A camera rig targeting a hover hull supplies its cockpit or exterior view to the default camera
+bridge. Switching rig mode changes the contact and pose in the same audio synchronization pass.
+
+## 3h. Multirotor audio (ADR-15930)
+
+- `regia_audio::rotor_audio`: real-time procedural synthesis for multirotor aircraft and jet-boosted drones.
+  Driven by the plain `RotorAudioInputs` struct/component (`rotor_count`, per-rotor `(rpm, load)`,
+  `jet_boost`, `airspeed_mps`) so any flight controller can feed it without coupling to `regia_audio`
+  internals.
+- Per rotor: blade-pass harmonic stack at `(rpm / 60) * blades` and brushless electric motor whine at
+  `(rpm / 60) * (pole_count / 2)`, with amplitude and spectral brightness (harmonic roll-off and TPT SVF
+  low-pass cutoff) rising with load; summing rotors with independent continuous phase accumulators gives
+  natural acoustic beating.
+- Additional procedural layers: two-band jet-boost mixing noise (rumble + hiss + optional turbine tone)
+  and two-stage cascaded bandpass broadband air-wake noise whose level and center frequency track airspeed.
+- Per-sample smoothing on all frequencies, gains, filter states, and spatial controls prevents zipper noise
+  on rapid RPM/load changes; steady-state stepping and rendering allocate nothing; each live voice reports
+  lock-free CPU cost telemetry (`RotorVoiceCpuStats`).
+- Spatialized through existing `AudioEmitter` tracks (`Audio::start_rotor_emitter`) and `RotorAudioPlugin`
+  under `RotorAudioBudget`. Agent surface: `audio.rotor_audio`, `audio.rotor_audio_set`,
+  `audio.rotor_audio_probe` (`book/agents/rotor-audio.md`).
+
+## 3h. Supersonic and retarded-time propagation (ADR-15929)
+
+Standard spatial emitters without `AudioSupersonic` keep their instantaneous, subsonic-clamped
+Doppler path unchanged (`spatial::doppler_ratio`, 150 m/s subsonic regression preserved). Entities
+carrying `AudioSupersonic` opt into causal retarded-time acoustic propagation:
+
+- **Retarded-time equation**: every frame `audio_supersonic_sync` (ordered `.after(audio_propagation_sync).before(audio_sync)`)
+  appends `(t, position, velocity)` to a bounded per-entity `TrajectoryHistory` (rebased cleanly on
+  `OriginShifted`) and solves `t - tau = ||x_l(t) - x_s(tau)|| / c` in closed quadratic form across
+  every history segment (`solve_retarded_roots`).
+- **Mach-cone silence and dual arrivals**: ahead of a supersonic body's Mach cone (`MachConeState::Ahead`),
+  no causal emission root exists and the source renders complete silence. Inside the cone
+  (`MachConeState::Inside`), two roots arrive concurrently: a forward-playing receding branch
+  (`d(tau)/dt > 0`) and a time-reversed approaching branch (`d(tau)/dt < 0`) where later emissions
+  are heard before earlier ones. `RetardedSound` renders up to 4 concurrent branches with lock-free
+  4-point Catmull-Rom interpolation, sub-sample birth delay, and 12 ms raised-cosine birth/death
+  envelopes so cone crossings are click-free and allocation-free on the audio thread.
+- **Double N-wave sonic booms**: interior and vertex radial-Mach crossings (`v_r >= c -> v_r < c`)
+  detected by `find_history_caustics` emit a `SonicBoomEvent` ECS message (flushed by
+  `send_sonic_booms` after `audio_sync`) and schedule `SonicBoomSound` at the sub-sample arrival
+  time. Nose and tail shocks are spaced by `body_length_m / speed_mps` (`MIN_SHOCK_GAP_SECS = 5 ms`)
+  with Whitham far-field overpressure scaling (`whitham_overpressure_pa`), zero-DC smooth Taylor
+  shocks (`n_wave_pressure`), and an 18 Hz acoustic high-pass.
+- **Kilometer-scale ISO 9613-1 air absorption**: `iso9613_attenuation_db_per_m` implements
+  ISO 9613-1:1993 classical plus O2/N2 vibrational relaxation attenuation (`AtmosphereConditions`),
+  scaled by the active `AudioMedium`, and drives a 4-pole cascaded Butterworth low-pass per branch
+  and per sonic boom (`iso9613_filter_cutoffs`).
+- **Far silent flashes**: distant stationary, subsonic, or decelerating sources obey the identical
+  retarded-time equation without special cases, remaining silent until `R / c` or the earlier
+  supersonic Mach cone reaches the moving listener.
+- **Agent surface**: `audio.supersonic_state`, `audio.arrival_time`, and `audio.set_supersonic`
+  (`book/agents/audio-supersonic.md`).
+- **Listening demo**: `cargo run --release -p regia_audio --example supersonic_demo -- [out-dir]`.
+- **Acceptance** (`cargo test -p regia_audio --lib supersonic --test supersonic`): a 150 m/s source
+  matches baseline subsonic Doppler; a 600 m/s source passing 1 km away renders silence ahead of
+  the Mach cone and fires a double N-wave boom at the exact arrival time (within 10 ms) with
+  nose-to-tail shock gap matching `body_length_m / speed_mps`; cone crossings have zero clicks;
+  approaching bursts inside the cone arrive in reversed chronological order; multi-kilometer
+  filtering matches ISO 9613-1; far silent flashes and decelerating supersonic paths produce late
+  arrivals without special cases; renders are bit-deterministic.
+
+### Audio editor tools: waveforms, WSOLA shuttle/scrub, and float32 WAV headroom (ADR-16853)
+
+- **Source-level waveforms and atomic cache** (`regia_editor::seq_timeline::waveform`): timeline waveforms are built from native source PCM at the source sample rate (peak `(min, max)` and frame-weighted RMS), never from resampled playback buffers. Finite peaks above `1.0` are kept in `WavePeaks` and clamped only at paint time. When a project root or cache directory is available, base-level blocks are written atomically to `<project>/.regia/derived/waveforms/<hash>.wpeak` (temp file + rename) with an FNV-1a checksum and exact byte-length check; any truncated, corrupt or stale cache file is detected on read, removed, and rebuilt from the source. Decode failures (missing source, corrupt container, worker disconnect or bounded timeout) settle into `WaveState::Failed` instead of re-queuing or spinning.
+- **Pitch-preserving J/K/L shuttle and reverse scrub** (`regia_audio::shuttle`): `ShuttleState` steps J/K/L transport speeds (`±1x → ±2x → ±4x`, `K` pauses, `K+J`/`K+L` `±0.5x`). `shuttle_render` and `ShuttleSoundData` (`Audio::play_shuttle`) reuse the WSOLA core in `regia_audio::timestretch` (forward via `SliceSource`, reverse via `ReversedSliceSource`, zero audio-thread allocations) to keep pitch within tolerance at `0.25x..=4x`. `scrub_window` and `Audio::play_scrub_grain` extract a declicked forward or reversed scrub window around the cursor.
+- **Float32 WAV headroom** (`regia_audio::wav_float`): `FloatTakeRecorder` captures `f32` samples from `AudioCapture` or pushed blocks without clamping finite values above 0 dBFS (sanitizing only non-finite values to `0.0`). `encode_wav_f32` / `save_wav_f32_atomic` / `SoundAsset::save_wav_f32` write standard 32-bit IEEE float WAV (`WAVE_FORMAT_IEEE_FLOAT = 3`, with `fact` chunk) atomically; `decode_wav_f32`, `load_wav_f32` and `SoundAsset::from_file_static` reopen samples (including `+6 dBFS` headroom) unchanged.
+- **Agent surface**: `audio.editor_tools` (`shuttle`, `scrub`, `float_wav_roundtrip`), `editor.seq_waveform` (`rms`, `status`, `cache_hits`, `cache_discards`, `allow_error`), and `editor.seq_transport` (`shuttle` op and J/K/L speed stepping); see `book/agents/audio-editor-tools.md`.

@@ -48,6 +48,7 @@
 use rapier3d::dynamics::{GenericJointBuilder, ImpulseJointHandle, JointAxesMask, JointAxis};
 use rapier3d::geometry::ColliderBuilder;
 use regia_app::prelude::*;
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Quat, Vec3};
 use regia_scene::Transform;
 use regia_scene::layers::LayerParked;
@@ -55,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug_span;
 
-use crate::components::{ColliderHandle, RigidBodyHandle};
+use crate::components::{BodyHandle, ColliderHandle};
 use crate::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_vec3};
 use crate::layers::PhysicsLayers;
 use crate::plugin::PhysicsStep;
@@ -828,7 +829,7 @@ fn kinematics(physics: &PhysicsWorld, handle: rapier3d::dynamics::RigidBodyHandl
 /// radians. Yaw is positive when the trailer's forward turns toward the tow's left.
 #[must_use]
 pub fn relative_yaw_pitch(tow_rotation: Quat, trailer_rotation: Quat) -> (f32, f32) {
-    let forward = (tow_rotation.inverse() * trailer_rotation) * FORWARD;
+    let forward = quat_rotate(quat_mul(tow_rotation.inverse(), trailer_rotation), FORWARD);
     // forward = (−sin yaw, ·, −cos yaw) for −Z turned by `yaw` about +Y.
     let yaw = (-forward.x).atan2(-forward.z);
     let horizontal = (forward.x * forward.x + forward.z * forward.z).sqrt();
@@ -879,12 +880,12 @@ impl Trailer {
     /// point and its rotation the tow body's, and couples it.
     ///
     /// # Errors
-    /// [`TrailerError::TowMissing`] for a tow body not in the world, or what [`Trailer::spawn`]
-    /// refuses; nothing is added then.
+    /// [`TrailerError::TowMissing`] for a tow body not in the world, or what [`Trailer::spawn`] or
+    /// [`Trailer::couple`] refuses; nothing is added then.
     pub fn spawn_coupled(
         physics: &mut PhysicsWorld,
         config: TrailerConfig,
-        tow: RigidBodyHandle,
+        tow: BodyHandle,
         hitch: Vec3,
     ) -> Result<Self, TrailerError> {
         if !hitch.is_finite() {
@@ -892,19 +893,24 @@ impl Trailer {
         }
         let tow_pose = kinematics(physics, tow.to_handle()).ok_or(TrailerError::TowMissing)?;
         let rotation = tow_pose.rotation;
-        let at = tow_pose.translation + rotation * hitch - rotation * config.coupling.point;
+        let at = tow_pose.translation + quat_rotate(rotation, hitch)
+            - quat_rotate(rotation, config.coupling.point);
         let mut trailer = Self::spawn(physics, config, at, rotation)?;
         let velocity = tow_pose.linear;
         if let Some(body) = physics.bodies.get_mut(trailer.chassis().to_handle()) {
             body.set_linvel(to_rapier_vec3(velocity), true);
         }
-        trailer.couple(physics, tow, hitch)?;
+        if let Err(error) = trailer.couple(physics, tow, hitch) {
+            // The caller gets no handle to remove it with.
+            trailer.remove(physics);
+            return Err(error);
+        }
         Ok(trailer)
     }
 
     /// The chassis body.
     #[must_use]
-    pub fn chassis(&self) -> RigidBodyHandle {
+    pub fn chassis(&self) -> BodyHandle {
         self.vehicle.chassis()
     }
 
@@ -935,7 +941,7 @@ impl Trailer {
         self.vehicle.set_config(physics, config.chassis.clone())?;
         if config.stand != self.config.stand {
             if let Some(handle) = self.stand_collider() {
-                physics.remove_collider(handle.to_handle());
+                physics.remove_collider(handle);
             }
             let chassis = self.chassis().to_handle();
             let stand = config.stand;
@@ -950,6 +956,9 @@ impl Trailer {
                 } = physics;
                 colliders.insert_with_parent(collider, chassis, bodies)
             });
+            if let (Some(stand), Some(entity)) = (self.stand, physics.entity_of_body_raw(chassis)) {
+                physics.register_extra_collider(stand, entity);
+            }
             if self.coupled.is_some() {
                 self.set_stand(physics, false);
             }
@@ -966,9 +975,8 @@ impl Trailer {
 
     /// The tow body, while coupled.
     #[must_use]
-    pub fn tow(&self) -> Option<RigidBodyHandle> {
-        self.coupled
-            .map(|coupled| RigidBodyHandle::from_rapier(coupled.tow))
+    pub fn tow(&self) -> Option<BodyHandle> {
+        self.coupled.map(|coupled| BodyHandle::from_rapier(coupled.tow))
     }
 
     /// The hitch point in the tow body's space, while coupled.
@@ -990,13 +998,13 @@ impl Trailer {
     pub fn hitch_distance(
         &self,
         physics: &PhysicsWorld,
-        tow: RigidBodyHandle,
+        tow: BodyHandle,
         hitch: Vec3,
     ) -> Result<f32, TrailerError> {
         let tow_pose = kinematics(physics, tow.to_handle()).ok_or(TrailerError::TowMissing)?;
         let own = kinematics(physics, self.chassis().to_handle()).ok_or(VehicleError::ChassisMissing)?;
-        let hitch_world = tow_pose.translation + tow_pose.rotation * hitch;
-        let point_world = own.translation + own.rotation * self.config.coupling.point;
+        let hitch_world = tow_pose.translation + quat_rotate(tow_pose.rotation, hitch);
+        let point_world = own.translation + quat_rotate(own.rotation, self.config.coupling.point);
         Ok(hitch_world.distance(point_world))
     }
 
@@ -1011,7 +1019,7 @@ impl Trailer {
     pub fn couple(
         &mut self,
         physics: &mut PhysicsWorld,
-        tow: RigidBodyHandle,
+        tow: BodyHandle,
         hitch: Vec3,
     ) -> Result<(), TrailerError> {
         if self.coupled.is_some() {
@@ -1158,7 +1166,7 @@ impl Trailer {
         } else {
             0.0
         };
-        let forward_speed = own.linear.dot(own.rotation * FORWARD);
+        let forward_speed = own.linear.dot(quat_rotate(own.rotation, FORWARD));
         let brake = if self.coupled.is_some() {
             self.service_brake(tow_brake, forward_speed, dt)
         } else {
@@ -1186,7 +1194,7 @@ impl Trailer {
         let own = kinematics(physics, self.chassis().to_handle()).ok_or(VehicleError::ChassisMissing)?;
         let mut readout = TrailerReadout {
             brake: self.applied_brake,
-            forward_speed: own.linear.dot(own.rotation * FORWARD),
+            forward_speed: own.linear.dot(quat_rotate(own.rotation, FORWARD)),
             ..TrailerReadout::default()
         };
         let Some(coupled) = self.coupled else {
@@ -1196,7 +1204,7 @@ impl Trailer {
             return Ok(readout);
         };
         let (yaw, pitch) = relative_yaw_pitch(tow.rotation, own.rotation);
-        let up = tow.rotation * Vec3::Y;
+        let up = quat_rotate(tow.rotation, Vec3::Y);
         let limit = self.config.coupling.kind.yaw_limit();
         readout.coupled = true;
         readout.articulation_angle = yaw;
@@ -1204,8 +1212,8 @@ impl Trailer {
         readout.relative_pitch = pitch;
         readout.jackknife_ratio = yaw.abs() / limit;
         readout.jackknife_warning = yaw.abs() >= self.config.coupling.jackknife_warning_angle;
-        let hitch = tow.translation + tow.rotation * coupled.hitch;
-        let point = own.translation + own.rotation * self.config.coupling.point;
+        let hitch = tow.translation + quat_rotate(tow.rotation, coupled.hitch);
+        let point = own.translation + quat_rotate(own.rotation, self.config.coupling.point);
         readout.coupling_gap = hitch.distance(point);
         Ok(readout)
     }
@@ -1284,7 +1292,7 @@ pub struct TrailerState {
 
 /// Creates a trailer in the app's `PhysicsWorld` and an entity that owns it, uncoupled.
 ///
-/// The entity gets the chassis' [`RigidBodyHandle`] and [`ColliderHandle`], a `Transform` at the
+/// The entity gets the chassis' [`BodyHandle`] and [`ColliderHandle`], a `Transform` at the
 /// pose, a [`TrailerController`], a [`TrailerState`] and, when the configuration has a
 /// `rear_hitch`, a [`TowHitch`]. Despawning the entity removes the chassis from the world.
 ///
@@ -1330,8 +1338,11 @@ pub fn spawn_trailer(
     let entity = entity.id();
     if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
         physics.register_body(chassis.to_handle(), entity);
-        for collider in [collider, stand].into_iter().flatten() {
+        if let Some(collider) = collider {
             physics.register_collider(collider.to_handle(), entity);
+        }
+        if let Some(stand) = stand {
+            physics.register_extra_collider(stand.to_handle(), entity);
         }
     }
     Ok(entity)
@@ -1407,7 +1418,7 @@ pub fn couple_trailer(world: &mut World, trailer: Entity, tow: Entity) -> Result
     }
     let hitch = world.get::<TowHitch>(tow).copied().ok_or(TrailerError::NoHitch)?;
     let tow_body = world
-        .get::<RigidBodyHandle>(tow)
+        .get::<BodyHandle>(tow)
         .copied()
         .ok_or(TrailerError::TowMissing)?;
     let mut occupied = world.query::<&TrailerController>();

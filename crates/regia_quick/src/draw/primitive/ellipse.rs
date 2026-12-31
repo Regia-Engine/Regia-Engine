@@ -80,7 +80,7 @@ impl draw::render::RenderPrimitive for Ellipse {
         // First get the dimensions of the ellipse (a depth is ignored: ellipses are flat).
         let w = dimensions.x.map(f32::abs).unwrap_or(100.0);
         let h = dimensions.y.map(f32::abs).unwrap_or(100.0);
-        if w <= 0.0 && h <= 0.0 {
+        if !w.is_finite() || !h.is_finite() || (w <= 0.0 && h <= 0.0) {
             return;
         }
         let opts = &polygon.opts;
@@ -105,7 +105,11 @@ impl draw::render::RenderPrimitive for Ellipse {
                 .unwrap_or_else(|| ctxt.theme.fill(&draw::theme::Primitive::Ellipse));
             draw::fast::push_ellipse_fill(mesh, &m, rect, segments, color, uv);
         }
-        if let Some(stroke) = opts.stroke {
+        // A non-positive or non-finite width draws no ring, like a line.
+        if let Some(stroke) = opts.stroke
+            && stroke.line_width.is_finite()
+            && stroke.line_width > 0.0
+        {
             let color = opts
                 .stroke_color
                 .unwrap_or_else(|| ctxt.theme.stroke(&draw::theme::Primitive::Ellipse));

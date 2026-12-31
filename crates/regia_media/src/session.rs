@@ -14,7 +14,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{self, DecodedPicture};
-use crate::container::{Demuxer, MediaInfo, MkvDemuxer, Packet, TrackKind};
+use crate::container::{Demuxer, MIN_DECLARED_DURATION_NS, MediaInfo, MkvDemuxer, Packet, TrackKind};
 use crate::error::MediaError;
 use crate::isolate::{DecodeCaps, GuardStats, Guarded, GuardedAudio, GuardedVideo};
 
@@ -88,6 +88,85 @@ pub struct FeedStats {
 /// Pictures of the next pass a looping session decodes at the end of a pass, before it reports
 /// the end, so the wrap shows them without waiting for a decode (specs/50 § 2.6, ADR-9460).
 pub const LOOP_PREROLL_PICTURES: usize = 2;
+
+/// Samples in one piece of silence given to the sink. The feed's ring holds many times this.
+const SILENCE_PIECE: [f32; 4096] = [0.0; 4096];
+
+/// Gives `sink` `samples` samples of silence from media time `pts_ns` in small pieces, so a long gap costs no buffer
+/// of its length.
+fn push_silence(sink: &mut dyn AudioSink, pts_ns: i64, samples: u64, channels: usize, rate: u32) {
+    let whole = SILENCE_PIECE.len() / channels * channels;
+    let mut given = 0u64;
+    while given < samples {
+        let n = (samples - given).min(whole as u64);
+        let offset_ns = u128::from(given / channels as u64) * 1_000_000_000 / u128::from(rate.max(1));
+        let pts = pts_ns.saturating_add(i64::try_from(offset_ns).unwrap_or(i64::MAX));
+        sink.push(pts, &SILENCE_PIECE[..n as usize]);
+        given += n;
+    }
+}
+
+/// Consecutive held samples: from [`HeldAudio::samples`], or silence.
+#[derive(Debug, Clone, Copy)]
+struct HeldRun {
+    pts_ns: i64,
+    samples: u64,
+    silent: bool,
+}
+
+/// The decoded audio of a pass prepared ahead, in order. Silence is only counted. Sound past
+/// [`HeldAudio::MAX_BYTES`] is replaced by as much silence, so what follows keeps its place.
+#[derive(Debug, Default)]
+struct HeldAudio {
+    samples: Vec<f32>,
+    runs: Vec<HeldRun>,
+}
+
+impl HeldAudio {
+    /// The most memory held sound may take: what the feed's PCM ring can hold, which would drop the rest at the wrap.
+    const MAX_BYTES: usize = crate::plugin::PCM_RING_MAX_BYTES;
+
+    fn push_silence(&mut self, pts_ns: i64, samples: u64) {
+        match self.runs.last_mut() {
+            Some(last) if last.silent => last.samples = last.samples.saturating_add(samples),
+            _ => self.runs.push(HeldRun {
+                pts_ns,
+                samples,
+                silent: true,
+            }),
+        }
+    }
+
+    fn push(&mut self, pts_ns: i64, samples: &[f32], channels: usize) {
+        let held = size_of_val(&self.samples[..]) + (self.runs.len() + 1) * size_of::<HeldRun>();
+        let room = Self::MAX_BYTES.saturating_sub(held) / size_of::<f32>() / channels * channels;
+        let (kept, rest) = samples.split_at(room.min(samples.len()));
+        if !kept.is_empty() {
+            self.samples.extend_from_slice(kept);
+            self.runs.push(HeldRun {
+                pts_ns,
+                samples: kept.len() as u64,
+                silent: false,
+            });
+        }
+        if !rest.is_empty() {
+            self.push_silence(pts_ns, rest.len() as u64);
+        }
+    }
+
+    fn release(self, sink: &mut dyn AudioSink, channels: usize, rate: u32) {
+        let mut sound = &self.samples[..];
+        for run in self.runs {
+            if run.silent {
+                push_silence(sink, run.pts_ns, run.samples, channels, rate);
+            } else {
+                let (now, later) = sound.split_at(run.samples as usize);
+                sink.push(run.pts_ns, now);
+                sound = later;
+            }
+        }
+    }
+}
 
 /// One poll of a frame feed.
 #[derive(Debug)]
@@ -165,7 +244,7 @@ pub struct Session {
     preroll_pending: bool,
     /// While a pass is prepared ahead: its decoded audio, held back from the sink until the wrap
     /// (a pass that never plays is never heard).
-    held_audio: Option<Vec<(i64, Vec<f32>)>>,
+    held_audio: Option<HeldAudio>,
     /// Pictures prepared ahead so far ([`FeedStats::loop_prerolled`]).
     loop_prerolled: u64,
 }
@@ -268,11 +347,12 @@ impl Session {
     }
 
     /// Audio frames in one loop pass at `rate`: the declared duration, else the end of the last
-    /// video picture seen (`None` until one is known).
+    /// video picture seen (`None` until one is known), at least [`MIN_DECLARED_DURATION_NS`] as
+    /// the player's pass is.
     fn pass_frames(&self, rate: u32) -> Option<u64> {
         let pass_ns = match self.info.duration_ns.filter(|d| *d > 0) {
             Some(d) => d,
-            None if self.video_end_ns > 0 => self.video_end_ns as u64,
+            None if self.video_end_ns > 0 => (self.video_end_ns as u64).max(MIN_DECLARED_DURATION_NS),
             None => return None,
         };
         Some((u128::from(pass_ns) * u128::from(rate) / 1_000_000_000).min(u128::from(u64::MAX)) as u64)
@@ -302,11 +382,11 @@ impl Session {
         }
         let channels = channels.max(1) as usize;
         let start_ns = (u128::from(self.audio_frames) * 1_000_000_000 / u128::from(rate.max(1))) as i64;
-        let silence = vec![0.0f32; missing as usize * channels];
+        let samples = missing * channels as u64;
         if let Some(held) = &mut self.held_audio {
-            held.push((start_ns, silence));
+            held.push_silence(start_ns, samples);
         } else if let Some(sink) = &mut self.sink {
-            sink.push(start_ns, &silence);
+            push_silence(sink.as_mut(), start_ns, samples, channels, rate);
         }
         self.audio_frames += missing;
     }
@@ -374,41 +454,55 @@ impl Session {
             && p.track == *track
         {
             self.scratch.clear();
-            dec.decode(
-                &p,
-                &mut self.scratch,
-                silence_samples(*channels, rate, p.duration_ns),
-            )?;
+            // The guard's own silence would be a buffer of the packet's length: it is asked for none, and a packet
+            // it rejects is counted here instead.
+            let rejected = dec.stats().corrupt;
+            dec.decode(&p, &mut self.scratch, 0)?;
+            let silent = dec.stats().corrupt > rejected;
             let channels = (*channels).max(1) as usize;
-            let mut keep = &self.scratch[..];
+            // Whole frames only: a part of one would move every later sample to another channel.
+            let decoded = self.scratch.len() / channels * channels;
+            let mut len = if silent {
+                silence_samples(channels as u32, rate, p.duration_ns)
+            } else {
+                decoded as u64
+            };
+            let mut skip = 0u64;
             let mut pts = p.pts_ns;
             if let Some(from) = self.audio_from_ns {
                 // An accurate seek: drop the audio before its target (the caller discards the
                 // pictures there), cutting the packet that holds the target.
                 let late_ns = from.saturating_sub(p.pts_ns).max(0) as u128;
-                let skip_frames = (late_ns * u128::from(rate) / 1_000_000_000) as usize;
-                let skip = skip_frames.saturating_mul(channels).min(keep.len());
-                if skip < keep.len() {
+                let skip_frames = (late_ns * u128::from(rate) / 1_000_000_000) as u64;
+                skip = skip_frames.saturating_mul(channels as u64).min(len);
+                if skip < len {
                     self.audio_from_ns = None;
                     pts = pts.max(from);
                 }
-                keep = &keep[skip..];
+                len -= skip;
             }
             if self.loop_audio
                 && let Some(pass) = self.pass_frames(rate)
             {
                 // Loop audio rule (specs/50 § 2.6): nothing past the pass length is queued.
                 let room = pass.saturating_sub(self.audio_frames);
-                let frames = (keep.len() / channels) as u64;
-                if frames > room {
-                    keep = &keep[..room as usize * channels];
-                }
+                len = len.min(room.saturating_mul(channels as u64));
             }
-            self.audio_frames += (keep.len() / channels) as u64;
-            if !keep.is_empty() {
-                // A pass prepared ahead holds its sound until the wrap (ADR-9460).
+            self.audio_frames += len / channels as u64;
+            if len == 0 {
+                return Ok(());
+            }
+            // A pass prepared ahead holds its sound until the wrap (ADR-9460).
+            if silent {
                 if let Some(held) = &mut self.held_audio {
-                    held.push((pts, keep.to_vec()));
+                    held.push_silence(pts, len);
+                } else if let Some(sink) = &mut self.sink {
+                    push_silence(sink.as_mut(), pts, len, channels, rate);
+                }
+            } else {
+                let keep = &self.scratch[skip as usize..(skip + len) as usize];
+                if let Some(held) = &mut self.held_audio {
+                    held.push(pts, keep, channels);
                 } else if let Some(sink) = &mut self.sink {
                     sink.push(pts, keep);
                 }
@@ -502,7 +596,7 @@ impl Session {
     fn preroll_next_pass(&mut self) {
         let _span = tracing::trace_span!("video_loop_preroll").entered();
         self.restart_at(0);
-        self.held_audio = Some(Vec::new());
+        self.held_audio = Some(HeldAudio::default());
         self.preroll_pending = true;
         while self.ready.len() < LOOP_PREROLL_PICTURES
             && !self.ended
@@ -517,12 +611,12 @@ impl Session {
 
 /// Samples of silence standing in for a rejected audio packet: its duration at the output rate, or 20 ms
 /// when the block carried none.
-fn silence_samples(channels: u32, rate: u32, duration_ns: Option<u64>) -> usize {
+fn silence_samples(channels: u32, rate: u32, duration_ns: Option<u64>) -> u64 {
     let ns = duration_ns.filter(|&d| d > 0).unwrap_or(20_000_000);
     let frames = (u128::from(ns) * u128::from(rate)).div_ceil(1_000_000_000);
     // 120 ms is the longest Opus packet; nothing legitimate is longer than a few seconds.
-    let frames = (frames as usize).min(rate as usize * 10);
-    frames * channels as usize
+    let frames = frames.min(u128::from(rate) * 10) as u64;
+    frames * u64::from(channels)
 }
 
 impl Session {
@@ -574,12 +668,13 @@ impl FrameFeed for Session {
             // Prepared at the end of the pass (ADR-9460): its pictures wait in `ready`, its sound
             // goes to the sink now.
             self.preroll_pending = false;
+            let format = self.audio.as_ref().map(|(_, c, _)| (*c).max(1) as usize);
+            let rate = self.audio_format().map_or(48_000, |(_, r)| r);
             if let Some(held) = self.held_audio.take()
+                && let Some(channels) = format
                 && let Some(sink) = &mut self.sink
             {
-                for (pts, samples) in held {
-                    sink.push(pts, &samples);
-                }
+                held.release(sink.as_mut(), channels, rate);
             }
             return;
         }

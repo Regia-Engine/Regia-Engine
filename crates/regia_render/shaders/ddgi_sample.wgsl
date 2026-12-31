@@ -20,15 +20,23 @@ fn ddgi_irradiance_texel(index: u32, dir: vec3<f32>) -> vec3<f32> {
     return mix(mix(a, c, b.z), mix(d, e, b.z), b.w);
 }
 
-// Mean and mean² of the hit distance toward `dir`.
-fn ddgi_moments(index: u32, dir: vec3<f32>) -> vec2<f32> {
+// Mean and mean² of the hit distance toward `dir` using a precomputed cascade distance limit
+// (`s * ddgi.sky.w`), avoiding per-tap cascade divisions and switches in the 8-probe gather.
+fn ddgi_moments_with_limit(index: u32, dir: vec3<f32>, limit: f32) -> vec2<f32> {
     let b = ddgi_oct_bilinear(dir, DDGI_VIS_RES);
     let t = vec2<u32>(b.xy);
-    let a = ddgi_vis_load(index, t);
-    let c = ddgi_vis_load(index, t + vec2<u32>(1u, 0u));
-    let d = ddgi_vis_load(index, t + vec2<u32>(0u, 1u));
-    let e = ddgi_vis_load(index, t + vec2<u32>(1u, 1u));
-    return mix(mix(a, c, b.z), mix(d, e, b.z), b.w);
+    let base = ddgi.words.y + index * DDGI_VIS_WORDS + t.y * DDGI_VIS_TILE + t.x;
+    let a = ddgi_unorm16x2(ddgi_data[base]);
+    let c = ddgi_unorm16x2(ddgi_data[base + 1u]);
+    let d = ddgi_unorm16x2(ddgi_data[base + DDGI_VIS_TILE]);
+    let e = ddgi_unorm16x2(ddgi_data[base + DDGI_VIS_TILE + 1u]);
+    let m = mix(mix(a, c, b.z), mix(d, e, b.z), b.w);
+    return vec2<f32>(m.x * limit, m.y * limit * limit);
+}
+
+// Mean and mean² of the hit distance toward `dir`.
+fn ddgi_moments(index: u32, dir: vec3<f32>) -> vec2<f32> {
+    return ddgi_moments_with_limit(index, dir, ddgi_vis_limit(index));
 }
 
 // How far inside cascade `c` (in cells) `p` lies; < 0.5 is too close to its edge to use.
@@ -134,6 +142,11 @@ fn ddgi_sample_cascade(c: u32, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec4
     let jx = select(0u, 1u, n.x < 0.0);
     let jy = select(2u, 3u, n.y < 0.0);
     let jz = select(4u, 5u, n.z < 0.0);
+    // Direct packed-tile offsets for open-air probes (`backs == 0u`), matching `ddgi_axis_texels`.
+    let ox = select(38u, 25u, n.x < 0.0);
+    let oy = select(52u, 11u, n.y < 0.0);
+    let oz = select(27u, 9u, n.z < 0.0);
+    let vis_limit = s * ddgi.sky.w;
     var ex = vec3<f32>(0.0);
     var ey = vec3<f32>(0.0);
     var ez = vec3<f32>(0.0);
@@ -156,7 +169,7 @@ fn ddgi_sample_cascade(c: u32, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec4
         w = w * w + 0.2;
         let from_probe = biased - probe_pos;
         let r = max(length(from_probe), 1e-4);
-        let m = ddgi_moments(index, from_probe / r);
+        let m = ddgi_moments_with_limit(index, from_probe / r, vis_limit);
         if (r > m.x) {
             let variance = max(abs(m.y - m.x * m.x), 1e-4 * s * s);
             let d = r - m.x;
@@ -167,6 +180,9 @@ fn ddgi_sample_cascade(c: u32, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec4
         }
         w = max(w, 1e-6);
         w = w * ddgi_front_weight(probe_pos, p, n, v, s);
+        if (w <= 0.0) {
+            continue;
+        }
         // Crush tiny weights so a barely visible probe cannot tint the result.
         if (w < 0.2) {
             w = w * w * w / (0.2 * 0.2);
@@ -176,11 +192,18 @@ fn ddgi_sample_cascade(c: u32, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec4
             // The ambient cube of the axis texels, each face at the probe or at the surface behind it
             // (ADR-5457): what the shading reads, so a probe's own bounce and the frame agree; this read feeds
             // a bounce, so it takes a far crease only where it adds light (`ddgi_crease_gain`, ADR-5552).
-            let relp = p - probe_pos;
             let backs = ddgi_surface_word(index);
-            ex = ex + w * ddgi_blend_root(ddgi_axis_irradiance(index, jx, relp, s, backs, true));
-            ey = ey + w * ddgi_blend_root(ddgi_axis_irradiance(index, jy, relp, s, backs, true));
-            ez = ez + w * ddgi_blend_root(ddgi_axis_irradiance(index, jz, relp, s, backs, true));
+            if (backs == 0u) {
+                let base = ddgi.words.w + index * DDGI_PACKED_IRR_WORDS;
+                ex = ex + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + ox]));
+                ey = ey + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + oy]));
+                ez = ez + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + oz]));
+            } else {
+                let relp = p - probe_pos;
+                ex = ex + w * ddgi_blend_root(ddgi_axis_irradiance(index, jx, relp, s, backs, true));
+                ey = ey + w * ddgi_blend_root(ddgi_axis_irradiance(index, jy, relp, s, backs, true));
+                ez = ez + w * ddgi_blend_root(ddgi_axis_irradiance(index, jz, relp, s, backs, true));
+            }
         } else {
             sum = sum + w * ddgi_irradiance_texel(index, n);
         }
@@ -420,6 +443,7 @@ fn ddgi_sample_cascade_basis(c: u32, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -
     var e4 = vec3<f32>(0.0);
     var e5 = vec3<f32>(0.0);
     var wsum = 0.0;
+    let vis_limit = s * ddgi.sky.w;
     for (var k = 0u; k < 8u; k = k + 1u) {
         let o = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32((k >> 2u) & 1u));
         let cell = ibase + o;
@@ -439,7 +463,7 @@ fn ddgi_sample_cascade_basis(c: u32, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -
         w = w * w + 0.2;
         let from_probe = biased - probe_pos;
         let r = max(length(from_probe), 1e-4);
-        let m = ddgi_moments(index, from_probe / r);
+        let m = ddgi_moments_with_limit(index, from_probe / r, vis_limit);
         if (r > m.x) {
             let variance = max(abs(m.y - m.x * m.x), 1e-4 * s * s);
             let d = r - m.x;
@@ -450,6 +474,9 @@ fn ddgi_sample_cascade_basis(c: u32, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -
         }
         w = max(w, 1e-6);
         w = w * ddgi_front_weight(probe_pos, p, n, v, s);
+        if (w <= 0.0) {
+            continue;
+        }
         if (w < 0.2) {
             w = w * w * w / (0.2 * 0.2);
         }
@@ -458,14 +485,25 @@ fn ddgi_sample_cascade_basis(c: u32, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -
             // Each face at the probe, or at the surface behind it where the point lies there (ADR-5457),
             // summed as its cube root (`ddgi_blend_root`, ADR-5506).
             // Named faces, not a loop over a local array (ADR-026, ADR-2644: `DdgiBasis`).
-            let relp = p - probe_pos;
             let backs = ddgi_surface_word(index);
-            e0 = e0 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 0u, relp, s, backs, false));
-            e1 = e1 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 1u, relp, s, backs, false));
-            e2 = e2 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 2u, relp, s, backs, false));
-            e3 = e3 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 3u, relp, s, backs, false));
-            e4 = e4 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 4u, relp, s, backs, false));
-            e5 = e5 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 5u, relp, s, backs, false));
+            if (backs == 0u) {
+                // Open-air probe: no behind-surface or crease terms; read the six axis texels directly.
+                let base = ddgi.words.w + index * DDGI_PACKED_IRR_WORDS;
+                e0 = e0 + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + 38u]));
+                e1 = e1 + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + 25u]));
+                e2 = e2 + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + 52u]));
+                e3 = e3 + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + 11u]));
+                e4 = e4 + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + 27u]));
+                e5 = e5 + w * ddgi_blend_root(ddgi_unpack_rgb9e5(ddgi_data[base + 9u]));
+            } else {
+                let relp = p - probe_pos;
+                e0 = e0 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 0u, relp, s, backs, false));
+                e1 = e1 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 1u, relp, s, backs, false));
+                e2 = e2 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 2u, relp, s, backs, false));
+                e3 = e3 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 3u, relp, s, backs, false));
+                e4 = e4 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 4u, relp, s, backs, false));
+                e5 = e5 + w * ddgi_blend_root(ddgi_axis_irradiance(index, 5u, relp, s, backs, false));
+            }
         } else {
             e0 = e0 + w * ddgi_irradiance_texel(index, ddgi_cube_dir(0u));
             e1 = e1 + w * ddgi_irradiance_texel(index, ddgi_cube_dir(1u));
@@ -592,19 +630,23 @@ fn ddgi_irradiance_basis_vis(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> DdgiBa
             break;
         }
         let inset = ddgi_inset(c, p);
+        let w = ddgi_blend_weight(c, p);
         if (inset >= 0.0 && edge == 99u) {
             edge = c;
-            let f = ddgi_sample_cascade_basis(c, p, n, v);
-            f0 = f.e[0];
-            f1 = f.e[1];
-            f2 = f.e[2];
-            f3 = f.e[3];
-            f4 = f.e[4];
-            f5 = f.e[5];
-            fine_cov = f.cov;
             fade = ddgi_vis_fade(c, p);
+            // When both `w` and `fade` are zero, neither this cascade nor any coarser cascade
+            // reads `f0..f5` or `fine_cov`, so skip the 8-probe gather completely.
+            if (w > 0.0 || fade > 0.0) {
+                let f = ddgi_sample_cascade_basis(c, p, n, v);
+                f0 = f.e[0];
+                f1 = f.e[1];
+                f2 = f.e[2];
+                f3 = f.e[3];
+                f4 = f.e[4];
+                f5 = f.e[5];
+                fine_cov = f.cov;
+            }
         }
-        let w = ddgi_blend_weight(c, p);
         if (w <= 0.0) {
             continue;
         }

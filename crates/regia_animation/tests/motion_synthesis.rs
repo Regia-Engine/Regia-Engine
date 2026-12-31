@@ -894,3 +894,297 @@ fn synth_refuses_uncapped_output_frame_budget_up_front() {
         "frame budget refusal must happen before search starts"
     );
 }
+
+#[test]
+fn kib_sequence_path_authoring_speed_profile_retimes_and_splits_segments() {
+    use regia_animation::motion_synthesis::{SpeedPoint, SpeedProfile, segment_speeds};
+
+    let raw = vec![
+        PathPoint {
+            time: 0.0,
+            position: Vec2::new(0.0, 0.0),
+            facing: Some(0.0),
+        },
+        PathPoint {
+            time: 2.0,
+            position: Vec2::new(0.0, 6.0),
+            facing: Some(0.25),
+        },
+    ];
+
+    // Constant 1.5 m/s over 6 m -> 4.0 s duration.
+    let constant = SpeedProfile {
+        points: vec![
+            SpeedPoint {
+                progress: 0.0,
+                speed: 1.5,
+            },
+            SpeedPoint {
+                progress: 1.0,
+                speed: 1.5,
+            },
+        ],
+    };
+    let retimed = constant.retime_path(&raw).expect("constant retime");
+    assert_eq!(retimed.len(), 2);
+    assert!((retimed[1].time - 4.0).abs() < 1e-4);
+    assert_eq!(retimed[0].facing, Some(0.0));
+    assert_eq!(retimed[1].facing, Some(0.25));
+    let speeds = segment_speeds(&retimed);
+    assert!((speeds[0] - 1.5).abs() < 1e-4);
+
+    // Interior knot at progress = 0.5 splits the 6 m segment into two 3 m sub-segments:
+    // first at mean 1.0 m/s (3.0 s), second accelerating 1.0 -> 3.0 m/s (mean 2.0 m/s -> 1.5 s).
+    let ramp = SpeedProfile {
+        points: vec![
+            SpeedPoint {
+                progress: 0.0,
+                speed: 1.0,
+            },
+            SpeedPoint {
+                progress: 0.5,
+                speed: 1.0,
+            },
+            SpeedPoint {
+                progress: 1.0,
+                speed: 3.0,
+            },
+        ],
+    };
+    let split = ramp.retime_path(&raw).expect("ramp retime");
+    assert_eq!(split.len(), 3, "interior profile knot splits long segment");
+    assert!((split[1].position.y - 3.0).abs() < 1e-4);
+    assert!((split[1].time - 3.0).abs() < 1e-4);
+    assert!((split[2].time - 4.5).abs() < 1e-4);
+    assert_eq!(split[1].facing, None);
+    assert_eq!(split[2].facing, Some(0.25));
+
+    // Stationary path keeps its timestamps.
+    let stationary = vec![
+        PathPoint {
+            time: 0.0,
+            position: Vec2::ZERO,
+            facing: None,
+        },
+        PathPoint {
+            time: 3.0,
+            position: Vec2::ZERO,
+            facing: None,
+        },
+    ];
+    let kept = constant.retime_path(&stationary).expect("stationary");
+    assert_eq!(kept, stationary);
+
+    // Invalid profiles refuse with synth_bad_speed_profile.
+    for bad in [
+        SpeedProfile {
+            points: vec![
+                SpeedPoint {
+                    progress: 0.6,
+                    speed: 1.5,
+                },
+                SpeedPoint {
+                    progress: 0.4,
+                    speed: 1.5,
+                },
+            ],
+        },
+        SpeedProfile {
+            points: vec![SpeedPoint {
+                progress: -0.1,
+                speed: 1.5,
+            }],
+        },
+        SpeedProfile {
+            points: vec![SpeedPoint {
+                progress: 0.5,
+                speed: 0.0,
+            }],
+        },
+        SpeedProfile {
+            points: vec![SpeedPoint {
+                progress: 0.5,
+                speed: f32::NAN,
+            }],
+        },
+    ] {
+        let err = bad.retime_path(&raw).expect_err("invalid profile");
+        assert_eq!(err.code(), "synth_bad_speed_profile");
+    }
+}
+
+#[test]
+fn kib_sequence_path_authoring_verb_table_roundtrip_and_validation() {
+    use regia_animation::motion_synthesis::{VerbEntry, VerbTable};
+
+    let mut table = VerbTable::default();
+    assert_eq!(table.resolve("walk").map(|e| e.tag.as_str()), Some("walk"));
+    assert_eq!(table.resolve("run").map(|e| e.tag.as_str()), Some("run"));
+    assert_eq!(table.resolve("crouch").map(|e| e.tag.as_str()), Some("crouch"));
+    assert_eq!(table.resolve("turn").map(|e| e.tag.as_str()), Some("turn"));
+
+    assert!(
+        table
+            .set_entry(VerbEntry {
+                verb: "sneak".into(),
+                tag: "crouch".into(),
+                default_speed: Some(0.9),
+            })
+            .expect("insert sneak")
+    );
+    assert!(
+        !table
+            .set_entry(VerbEntry {
+                verb: "sneak".into(),
+                tag: "crouch".into(),
+                default_speed: Some(0.85),
+            })
+            .expect("update sneak")
+    );
+    let ron = table.to_ron().expect("serialize");
+    let reloaded = VerbTable::from_ron(&ron).expect("parse");
+    assert_eq!(reloaded, table);
+
+    assert!(table.remove_verb("sneak"));
+    assert!(!table.remove_verb("sneak"));
+
+    // Invalid verb entries are refused.
+    let bad_verb = table
+        .set_entry(VerbEntry {
+            verb: "Bad Verb".into(),
+            tag: "walk".into(),
+            default_speed: None,
+        })
+        .expect_err("bad verb name");
+    assert_eq!(bad_verb.code(), "synth_bad_verb_table");
+
+    let bad_ver = VerbTable::from_ron("(version: 42, entries: [])").expect_err("bad version");
+    assert_eq!(bad_ver.code(), "synth_constraint_version");
+
+    let dup = VerbTable::from_ron(
+        "(version: 1, entries: [(verb: \"walk\", tag: \"walk\"), (verb: \"walk\", tag: \"run\")])",
+    )
+    .expect_err("duplicate verb");
+    assert_eq!(dup.code(), "synth_bad_verb_table");
+}
+
+#[test]
+fn kib_sequence_path_authoring_constraint_asset_roundtrip_and_synthesis() {
+    use regia_animation::motion_synthesis::{
+        SYNTH_CONSTRAINT_FORMAT_VERSION, SavedPathPoint, SavedSynthSettings, SpeedPoint, SpeedProfile,
+        SynthConstraintAsset, VerbCue, VerbEntry, VerbTable, synthesize_with_constraints,
+    };
+
+    let (db, skeleton, clips) = database();
+    let source = SynthSource {
+        database: &db,
+        skeleton: &skeleton,
+        clips: &clips,
+    };
+    let mut verb_table = VerbTable::default();
+    verb_table
+        .set_entry(VerbEntry {
+            verb: "stealth".into(),
+            tag: "crouch".into(),
+            default_speed: Some(1.0),
+        })
+        .expect("stealth verb");
+
+    let asset = SynthConstraintAsset {
+        version: SYNTH_CONSTRAINT_FORMAT_VERSION,
+        name: "stealth_walk".into(),
+        database: "anim/hero.motiondb.ron".into(),
+        sequence: Some("cine/intro.seq.ron".into()),
+        track: Some("hero_path".into()),
+        path: vec![
+            SavedPathPoint {
+                time: 0.0,
+                position: [0.0, 0.0],
+                facing: None,
+            },
+            SavedPathPoint {
+                time: 1.0,
+                position: [0.0, 6.0],
+                facing: None,
+            },
+        ],
+        speed_profile: SpeedProfile {
+            points: vec![
+                SpeedPoint {
+                    progress: 0.0,
+                    speed: 1.2,
+                },
+                SpeedPoint {
+                    progress: 1.0,
+                    speed: 1.2,
+                },
+            ],
+        },
+        verb_table,
+        verbs: vec![VerbCue {
+            time: 2.5,
+            verb: "stealth".into(),
+        }],
+        poses: Vec::new(),
+        seed: 7,
+        settings: SavedSynthSettings::default(),
+    };
+
+    let ron = asset.to_ron().expect("to_ron");
+    let roundtrip = SynthConstraintAsset::from_ron(&ron).expect("from_ron");
+    assert_eq!(roundtrip, asset);
+
+    let (compiled, result) =
+        synthesize_with_constraints(&source, &roundtrip, None, &mut |_| true).expect("synthesize");
+    assert!((compiled.path.last().expect("end").time - 5.0).abs() < 1e-4);
+    assert!((result.clip.duration - 5.0).abs() < 1e-4);
+    assert!(result.report.max_path_error <= 0.05);
+    assert_eq!(result.report.key_poses.len(), 1);
+    assert_eq!(result.report.key_poses[0].target, "tag:crouch");
+    assert!(result.report.key_poses[0].reached);
+
+    // Deterministic across runs.
+    let (_, again) =
+        synthesize_with_constraints(&source, &roundtrip, None, &mut |_| true).expect("synthesize again");
+    assert_eq!(
+        encode_clip_file(&result.clip).expect("enc1"),
+        encode_clip_file(&again.clip).expect("enc2")
+    );
+
+    // Unknown verb refuses with synth_unknown_verb.
+    let mut bad_verb = asset.clone();
+    bad_verb.verbs = vec![VerbCue {
+        time: 1.0,
+        verb: "fly".into(),
+    }];
+    assert_eq!(
+        bad_verb.compile_request(None).expect_err("unknown verb").code(),
+        "synth_unknown_verb"
+    );
+
+    // Infeasible speed profile refuses with synth_infeasible.
+    let mut too_fast = asset.clone();
+    too_fast.verbs.clear();
+    too_fast.speed_profile = SpeedProfile {
+        points: vec![
+            SpeedPoint {
+                progress: 0.0,
+                speed: 25.0,
+            },
+            SpeedPoint {
+                progress: 1.0,
+                speed: 25.0,
+            },
+        ],
+    };
+    let infeasible =
+        synthesize_with_constraints(&source, &too_fast, None, &mut |_| true).expect_err("infeasible");
+    assert_eq!(infeasible.code(), "synth_infeasible");
+
+    // Unsupported version refuses with synth_constraint_version.
+    let bad_ver = SynthConstraintAsset::from_ron(
+        "(version: 99, name: \"x\", database: \"anim/hero.motiondb.ron\", future_field: 1)",
+    )
+    .expect_err("bad version");
+    assert_eq!(bad_ver.code(), "synth_constraint_version");
+}

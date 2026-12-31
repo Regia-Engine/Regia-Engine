@@ -153,7 +153,8 @@ fn inputs_fingerprint_with_stats(project: &Path, platform: &str, edited: &str) -
         platform.to_owned()
     };
     let cache = regia_asset::cooked_cache_dir(project, &platform);
-    stat(&mut hasher, &regia_asset::registry::cache_registry_path(&cache));
+    let registry = regia_asset::registry::cache_registry_path(&cache);
+    stat(&mut hasher, &regia_asset::cook_set::resolve(&registry));
     let mut stats = 1usize;
     walk(&mut hasher, &project.join("assets"), "assets", &mut stats);
     (hasher.0, stats)
@@ -313,7 +314,8 @@ fn side(
         .parse()
         .or_else(|e| refuse("content_chunks_rules", format!("Regia.toml: {e}")))?;
     let rules = ChunkRules::from_table(&table).or_else(|e| refuse("content_chunks_rules", e.to_string()))?;
-    let decls = chunk_root_decls(startup_level_of(&table).as_deref(), &rules);
+    let mut decls = chunk_root_decls(startup_level_of(&table).as_deref(), &rules);
+    decls.extend(regia_asset_pipeline::closure_roots::loading_screen_decl(&table));
     let cooked: Vec<(regia_asset::AssetId, String)> =
         registry.entries().map(|e| (e.id, e.path.clone())).collect();
     let inputs = RootInputs {
@@ -720,7 +722,7 @@ impl ManifestEdit {
     fn write(&self, text: Option<&str>) {
         let result = match text {
             Some(text) => crate::level_io::write_atomic(&self.path, text.as_bytes()),
-            None => std::fs::remove_file(&self.path).map_err(|e| e.to_string()),
+            None => crate::atomic_write::remove_file(&self.path).map_err(|e| e.to_string()),
         };
         match result {
             Ok(()) => {
@@ -801,6 +803,9 @@ pub fn save_checked(
     platform: &str,
     source: &str,
 ) -> Result<CheckedSave, ChunksPanelError> {
+    if let Err(error) = crate::guarded_save::check_path(project) {
+        return refuse(error.code(), error.to_string());
+    }
     let Some(edited) = settings.manifest_text() else {
         return refuse("content_chunks_rules", "no Regia.toml is loaded");
     };

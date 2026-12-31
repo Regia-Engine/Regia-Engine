@@ -80,6 +80,8 @@ pub struct VfxHarness {
     lighting: VfxLighting,
     point: [f32; 4],
     point_color: [f32; 4],
+    /// Fog density, 1/m, and 1 to shade the ground by its slope ([`VfxHarness::set_ground`]).
+    ground_look: [f32; 2],
     // cached per-size targets (the harness reuses them across frames)
     /// Display target (`Rgba8UnormSrgb`).
     colour: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
@@ -341,6 +343,7 @@ impl VfxHarness {
             lighting: VfxLighting::default(),
             point: [0.0; 4],
             point_color: [0.0; 4],
+            ground_look: [0.0055, 0.0],
             colour: None,
             hdr: None,
             depth: None,
@@ -358,6 +361,50 @@ impl VfxHarness {
     /// Keep a linear pre-tonemap copy on the next [`Self::render`] (`OffscreenFrame::hdr`).
     pub fn set_capture_hdr(&mut self, enabled: bool) {
         self.capture_hdr = enabled;
+    }
+
+    /// Replaces the flat ground with the terrain `height(x, z)`: a square of `extent` metres
+    /// around the origin in `segments`² cells, shaded by its slope, under `fog` (density, 1/m).
+    pub fn set_ground(
+        &mut self,
+        device: &RenderDevice,
+        extent: f32,
+        segments: u32,
+        fog: f32,
+        height: &dyn Fn(f32, f32) -> f32,
+    ) {
+        let segments = segments.clamp(1, 1_024);
+        let step = extent / segments as f32;
+        let at = |i: u32| i as f32 * step - 0.5 * extent;
+        let mut verts: Vec<[f32; 3]> = Vec::with_capacity(((segments + 1) * (segments + 1)) as usize);
+        let mut indices: Vec<u32> = Vec::with_capacity((segments * segments * 6) as usize);
+        for row in 0..=segments {
+            for col in 0..=segments {
+                let (x, z) = (at(col), at(row));
+                verts.push([x, height(x, z), z]);
+                if row < segments && col < segments {
+                    let a = row * (segments + 1) + col;
+                    let (b, c, d) = (a + 1, a + segments + 1, a + segments + 2);
+                    indices.extend_from_slice(&[a, d, b, a, c, d]);
+                }
+            }
+        }
+        let buffer = |label, bytes: &[u8], usage| {
+            let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.len() as u64,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            device.queue.write_buffer(&buffer, 0, bytes);
+            buffer
+        };
+        let vertex = wgpu::BufferUsages::VERTEX;
+        self.ground_vb = buffer("vfx harness terrain vb", bytemuck::cast_slice(&verts), vertex);
+        let index = wgpu::BufferUsages::INDEX;
+        self.ground_ib = buffer("vfx harness terrain ib", bytemuck::cast_slice(&indices), index);
+        self.ground_indices = indices.len() as u32;
+        self.ground_look = [fog.max(0.0), 1.0];
     }
 
     /// Particle sun and ambient. The sky disc stays on the harness sun; this only changes
@@ -477,7 +524,12 @@ impl VfxHarness {
             cam_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 0.0],
             sun_dir: [sun.x, sun.y, sun.z, 0.0],
             sun_color: [1.05, 0.98, 0.85, 0.5],
-            params: [0.0055, 2.0, if self.bloom { 1.0 } else { 0.0 }, 0.0],
+            params: [
+                self.ground_look[0],
+                2.0,
+                if self.bloom { 1.0 } else { 0.0 },
+                self.ground_look[1],
+            ],
             point: self.point,
             point_color: self.point_color,
         };

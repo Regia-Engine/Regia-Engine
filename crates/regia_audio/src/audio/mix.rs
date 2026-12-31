@@ -93,6 +93,21 @@ impl Audio {
         self.backend.set_limiter(limiter);
     }
 
+    /// Whether the master limiter turns both channels down by one gain, taken from the louder one
+    /// (`true`, the default), or gives each channel its own ([`Audio::set_limiter_linked`]).
+    pub fn limiter_linked(&self) -> bool {
+        self.backend.limiter().linked()
+    }
+
+    /// Links the master limiter's channels, or gives each channel its own gain. Linked, a peak on
+    /// one side turns both down and the stereo image holds; unlinked, it leaves the other side
+    /// alone. The gain moves to the new mode over 5 ms from the next audio block, so a switch while
+    /// the limiter works does not click, and no sample goes over the ceiling meanwhile. Kept across
+    /// an output rebuild and while the limiter is bypassed.
+    pub fn set_limiter_linked(&mut self, linked: bool) {
+        self.backend.set_limiter_linked(linked);
+    }
+
     /// What the output stage measured since the last [`Audio::reset_output_meter`]: frames,
     /// peaks before and after the limiter, gain reduction, non-finite samples.
     pub fn output_meter(&self) -> OutputMeter {

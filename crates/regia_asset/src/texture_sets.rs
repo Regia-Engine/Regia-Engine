@@ -278,6 +278,10 @@ pub const TEXTURE_SUFFIX_TABLE: &[TextureSuffixRow] = &[
             "data",
             "curvature",
             "cavity",
+            // Flipbook motion vectors (`.vfx.ron` `render.motion_vectors`).
+            "mv",
+            "motionvector",
+            "motionvectors",
         ],
     },
 ];
@@ -1169,51 +1173,7 @@ fn load_or_create_meta(source: &Path) -> Result<MetaSidecar, TextureSetError> {
 /// Writes `bytes` to `path` only if `path` does not exist yet (a racing creator's file wins
 /// and is read back by the caller). `true` when this call created the file.
 fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool, TextureSetError> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}-{n}.tmp", std::process::id()));
-    let tmp = path.with_file_name(name);
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io_error(path, &e));
-    }
-    // Windows: a no-replace move, not a hard link, so the `.meta` stays replaceable at once
-    // (the hard link's unlinked temp stays delete-pending while a scanner reads it, ADR-8504).
-    #[cfg(windows)]
-    let linked = regia_platform::rename_no_replace(&tmp, path);
-    #[cfg(not(windows))]
-    let linked = std::fs::hard_link(&tmp, path);
-    if cfg!(not(windows)) || linked.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    match linked {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(file) => {
-                // The file closes at the end of its block, before the cleanup (a block, not `drop`:
-                // on wasm32 `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call).
-                let written = {
-                    let mut file = file;
-                    file.write_all(bytes)
-                };
-                if let Err(e) = written {
-                    let _ = std::fs::remove_file(path);
-                    return Err(io_error(path, &e));
-                }
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(io_error(path, &e)),
-        },
-    }
+    crate::new_file::write_new_atomic(path, bytes).map_err(|e| io_error(path, &e))
 }
 
 /// Writes `meta` (with its `settings` replaced) to the source's `.meta`, atomically.

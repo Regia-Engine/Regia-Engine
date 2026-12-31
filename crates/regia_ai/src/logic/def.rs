@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::state_tree::{Condition, Literal};
 
 /// Current `.logic.ron` format version (v2: typed entity and world variables; v3: comment frames
-/// and reroute points for the editor canvas, ADR-14432).
+/// and reroute points for the editor canvas, ADR-14432, and the read-only `event/` key scope,
+/// ADR-15292).
 pub const LOGIC_FORMAT_VERSION: u32 = 3;
 
 /// The most rules one graph may declare.

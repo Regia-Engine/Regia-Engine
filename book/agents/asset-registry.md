@@ -12,7 +12,7 @@ Where the running app reads it from:
   then the cache registry on top when there is one.
 
 The registry is read on the first call and kept. A call reads it again when one of its files changed
-on disk (size or modification time) or when it passes `refresh: true`. The live cook updates the
+on disk (a replace that keeps the size and time counts too) or when it passes `refresh: true`. The live cook updates the
 cache registry after each re-cook (only the re-cooked sources' records change), so in the editor a
 query after a save sees the new tags and dependencies. Every answer carries `registry: { records,
 generation, loads, sources }`; `loads` counts reads, so an agent can check that a repeated query did

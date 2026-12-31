@@ -1,0 +1,17 @@
+(
+    format: "garment",
+    entries: [
+        (
+            version: 1,
+            file: "v1.garment.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+        (
+            version: 1,
+            file: "v1-attach.garment.ron",
+            origin: "v1 fixture with the attachment and joint-pin layer fields, authored for ADR-16745",
+            exercises: "the optional `attach_slack`, `attach_damping` and `joint_pins` added inside the unreleased v1; v1.garment.ron stays byte-identical",
+        ),
+    ],
+)

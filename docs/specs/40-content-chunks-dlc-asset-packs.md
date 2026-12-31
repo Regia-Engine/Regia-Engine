@@ -431,7 +431,7 @@ source fetches, verifies and mounts the chunk and the game loads its level; an A
 | Hash verification | at least 1 GB/s on desktop, runs on the I/O pool | `content_verify` |
 | Per-frame cost of the manager with idle requests | at most 0.02 ms | `content_tick` |
 | Transfer loop | does not allocate per chunk of 64 KiB read after warm-up | `content_transfer` |
-| Chunk budget check (CT-27) | one `stat` per pak; one BLAKE3 pass per pak only in `regia assets chunks --budget` and the package (none at cook or editor refresh) | `content_budget_measure` |
+| Chunk budget check (CT-27) | one `stat` per pak; one BLAKE3 pass per pak in `regia assets chunks --budget`, the package and editor refresh (the editor refresh also verifies the Ed25519 manifest signature when `[content] trusted_keys` is configured; the cook, the package and `--budget` do not; cook skips the second hash pass on paks it just wrote) | `content_budget_measure` |
 | Closure walk work (CT-32) | each asset expanded at most once and each edge read at most once per walk (`chunks::assign_counted` → `ClosureWork`); asserted by `content_scale_counters` | `content_assign` |
 
 The content scale proof (CT-32, ADR-8684) measures the 100,000-asset / 500,000-edge assignment row above with
@@ -633,7 +633,10 @@ under the same field path or a path below it (`field:material` matches `material
 `materials.0`), because cooked dependency lists still have no field names (ADR-7236, ADR-14077,
 ADR-14194). A malformed token in either tag is an `optional_reference_syntax` error reported by
 `check_references_with` against the referrer (its chunk, else `base`); the valid tokens beside it
-still apply. The publication integrity check still reports a dependency that is not in the
-registry as `unknown_registry_id`; the field token only feeds the optional set the reference
-checks read. Existing
-unwritten-asset and pak hash/length checks remain in place. No serialized format changes.
+still apply. The publication integrity check reports a dependency that is not in the
+registry as `unknown_registry_id`, except when a `field:` token and a matching `reference_fields`
+entry already recorded that edge as optional: that missing id is not `unknown_registry_id`. A
+path glob, including `*`, still cannot hide an unknown id, because an unknown id has no path. An
+unknown root is still `unknown_registry_id`. A malformed token stays `optional_reference_syntax`
+and does not hide an unmarked unknown id. Existing unwritten-asset and pak hash/length checks
+remain in place. No serialized format changes.

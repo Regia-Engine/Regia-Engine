@@ -424,6 +424,10 @@ impl ChromeTextures {
                 out.push((id, full_delta(filter, stored)));
             }
         }
+        // A texture made and freed in one frame is in both lists: the free comes last.
+        for id in &delta.free {
+            self.drop_original(*id);
+        }
         let mut pixels = 0;
         while let Some(&id) = self.stale.first() {
             let Some(stored) = self.originals.get(&id) else {
@@ -957,6 +961,25 @@ mod tests {
                 Some(&json!(code)),
                 "{params}"
             );
+        }
+    }
+
+    /// A texture made and freed in the same frame is uploaded and not kept.
+    #[test]
+    fn a_texture_freed_in_the_frame_that_made_it_is_not_kept() {
+        let red = Color32::from_rgb(220, 40, 40);
+        for budget_bytes in [ChromeTextures::default().budget_bytes, 0] {
+            let mut textures = ChromeTextures {
+                budget_bytes,
+                ..ChromeTextures::default()
+            };
+            let mut delta = delta_of(42, image([2, 2], red), None);
+            delta.free.insert(egui::TextureId::Managed(42));
+            let uploads = run(&mut textures, &ColorVisionFilter::default(), delta);
+            assert_eq!(uploads.len(), 1);
+            assert_eq!((textures.tracked(), textures.untracked()), (0, 0));
+            let later = run(&mut textures, &deuteranopia(), egui::TexturesDelta::default());
+            assert!(later.is_empty(), "a freed texture is never uploaded again");
         }
     }
 }

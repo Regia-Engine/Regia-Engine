@@ -485,3 +485,71 @@ fn a_seek_into_a_stretched_section_matches_playing_through() {
     assert!(want.iter().any(|s| s.abs() > 0.1), "heard");
     assert!(worst < 1e-3, "seek vs play-through: {worst}");
 }
+
+/// A stopped player keeps its occlusion proxy for the next play. When it is despawned as the last
+/// player, one more sync takes the proxy and the queued rays away.
+#[test]
+fn a_stopped_player_that_despawns_leaves_no_occlusion_proxy() {
+    let ron = r#"(version: 5, name: "wall", tracks: [
+        (name: "hum", keys: Audio([(sound: "bright", start: 0.0, end: 3.0,
+            spatial: Some((source: Position((0.0, 0.0, -5.0)), occlusion: true))),
+        ])),
+    ], markers: [(name: "end", time: 3.0)])"#;
+    let key = |app: &App, player: Entity| {
+        app.world()
+            .resource::<SequenceVoices>()
+            .occlusion_key(player, &[0, 0])
+    };
+    let mut app = app();
+    app.insert_resource(AudioOcclusion::default());
+    let player = spawn(&mut app, ron);
+    frame(&mut app);
+    let proxy = key(&app, player).expect("a proxy");
+    app.world_mut()
+        .get_mut::<SequencePlayer>(player)
+        .expect("player")
+        .stop();
+    frame(&mut app);
+    app.world_mut().despawn(player);
+    frame(&mut app);
+    assert!(app.world().get_entity(proxy).is_err(), "the proxy leaked");
+    assert_eq!(key(&app, player), None);
+}
+
+/// The occlusion key of a section on a binding is the bound entity, while the section occludes.
+#[test]
+fn the_occlusion_key_of_a_bound_section_is_the_bound_entity() {
+    let ron = |occlusion: bool| {
+        format!(
+            r#"(version: 5, name: "car", tracks: [
+            (name: "hum", keys: Audio([(sound: "bright", start: 0.0, end: 1.0,
+                spatial: Some((source: Binding("car"), occlusion: {occlusion}))),
+            ])),
+        ], markers: [(name: "end", time: 3.0)])"#
+        )
+    };
+    for occlusion in [true, false] {
+        let mut app = app();
+        app.insert_resource(AudioOcclusion::default());
+        let player = spawn(&mut app, &ron(occlusion));
+        frame(&mut app);
+        let key = |app: &App| {
+            app.world()
+                .resource::<SequenceVoices>()
+                .occlusion_key(player, &[0, 0])
+        };
+        let bound = app
+            .world()
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .target_entities()
+            .get("car")
+            .copied();
+        assert!(bound.is_some());
+        assert_eq!(key(&app), bound.filter(|_| occlusion));
+        for _ in 0..70 {
+            frame(&mut app);
+        }
+        assert_eq!(key(&app), None, "past the section's end");
+    }
+}

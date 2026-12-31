@@ -47,6 +47,7 @@ const FIXTURES: &[(&str, &str)] = &[
     ("video", "assets/movies/logo.webm"),
     ("cloth", "assets/physics/flag.cloth.ron"),
     ("soft_body", "assets/physics/blob.soft.ron"),
+    ("garment", "assets/cloth/uniform.garment.ron"),
     ("motion_database", "assets/anim/hero.motiondb.ron"),
     ("biome", "assets/biomes/meadow.biome.ron"),
     ("logic_graph", "assets/logic/gate.logic.ron"),
@@ -106,6 +107,9 @@ fn write_fixture(root: &Path, kind: &str, rel: &str, registry: &regia_ecs::refle
         }
         "cloth" => new(NewAssetKind::Cloth),
         "soft_body" => new(NewAssetKind::SoftBody),
+        "garment" => text(
+            r#"(format_version: 1, name: "uniform", solver: Xpbd, layers: [(name: "shirt", layer_index: 0, sim_mesh: (source: "shirt.glb", node: "Sheet"), pattern_rest: RestMesh3d, rest_dihedrals: Flat)])"#,
+        ),
         "motion_database" => new(NewAssetKind::MotionDatabase),
         "biome" => new(NewAssetKind::Biome),
         "logic_graph" => new(NewAssetKind::LogicGraph),

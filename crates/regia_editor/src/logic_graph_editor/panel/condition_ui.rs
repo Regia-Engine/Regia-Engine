@@ -123,7 +123,7 @@ pub(super) fn text_field(
         .drafts
         .entry(key.clone())
         .or_insert_with(|| current.to_string());
-    let response = ui.text_edit_singleline(draft);
+    let response = ui.add(crate::controls::floor_text_line(ui, draft));
     let response = crate::a11y_audit::name(response, egui::WidgetType::TextEdit, name);
     if response.lost_focus() {
         let text = state.drafts.remove(&key).unwrap_or_default();
@@ -314,7 +314,7 @@ pub(super) fn condition_editor(
                     let term = format!("{path}{}.", i + 1);
                     ui.horizontal(|ui| {
                         ui.label(tr!("ed-logic-graph-editor-term", "term { $n }", n = i + 1));
-                        let button = ui.small_button("\u{1f5d9}");
+                        let button = ui.add(crate::controls::floor_button(ui, "\u{1f5d9}"));
                         let button = crate::a11y_audit::name(
                             button,
                             egui::WidgetType::Button,

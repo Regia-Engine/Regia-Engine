@@ -27,6 +27,8 @@ pub(super) struct GpuStateInputs<'a> {
 pub(super) struct FrameUniformInputs<'a> {
     /// The frame's scene (eye, clip planes, quality, exposure).
     pub(super) scene: &'a FrameScene<'a>,
+    /// The frame's modes and matrices.
+    pub(super) modes: &'a steps::modes::FrameModes,
     /// The CPU shadow plan (atlas size, tiles, light tiles).
     pub(super) plan: &'a shadow_plan::ShadowPlan,
     /// The local lights uploaded this frame.
@@ -37,59 +39,29 @@ pub(super) struct FrameUniformInputs<'a> {
     pub(super) directional: DirectionalLightUniform,
     /// The sky body's fill light, when there is one.
     pub(super) fill_light: Option<[[f32; 3]; 2]>,
-    /// The fog the forward pass applies.
-    pub(super) forward_fog: crate::FogSettings,
-    /// The view matrix.
-    pub(super) view: regia_core::glam::Mat4,
-    /// The jittered view-projection.
-    pub(super) view_proj: regia_core::glam::Mat4,
-    /// The unjittered view-projection.
-    pub(super) unjittered_vp: regia_core::glam::Mat4,
-    /// The previous frame's unjittered view-projection.
-    pub(super) prev_vp: [[f32; 4]; 4],
-    /// Vertical field of view (radians).
-    pub(super) fov_y: f32,
     /// Output aspect ratio.
     pub(super) aspect: f32,
     /// Output width.
     pub(super) width: u32,
     /// Output height.
     pub(super) height: u32,
-    /// Internal (pre-upscale) render width.
-    pub(super) internal_w: u32,
-    /// Internal (pre-upscale) render height.
-    pub(super) internal_h: u32,
-    /// The frame renders linear HDR.
-    pub(super) linear_hdr: bool,
-    /// The frame's pre-exposure scale.
-    pub(super) pre_exposure: f32,
-    /// Temporal AA/upscale is on.
-    pub(super) taau_on: bool,
-    /// The temporal upscaler is TSR this frame.
-    pub(super) tsr_frame: bool,
     /// Frames since the last camera cut (jitter and noise phase).
     pub(super) temporal_index: u64,
-    /// Texture LOD bias of the meshes.
-    pub(super) texture_lod_bias: f32,
-    /// Stochastic screen-space reflections read the material codes.
-    pub(super) sssr_on: bool,
-    /// The AO texture's layer 1 holds bent normals.
-    pub(super) bent_on: bool,
-    /// A planet frame without the LUT sky (the bake's sky map is the background).
-    pub(super) planet_ldr: bool,
 }
 
 impl FrameRenderer {
     /// The frame's blue-noise table (a step of `render_into`): uploaded on first use when `on`, and
     /// handed to the high-end gather (`None` when off).
     pub(super) fn begin_blue_noise(&mut self, d: &crate::TrackedDevice, queue: &wgpu::Queue, on: bool) {
-        self.blue_noise.begin_frame(d, queue, on);
+        let main_view = self.view_pass.is_none() && !self.capturing_probe;
+        self.blue_noise.begin_frame(d, queue, on, main_view);
         self.highend.set_blue_noise(self.blue_noise.active().cloned());
     }
 
     /// Creates the GPU state the frame needs once (pipelines, IBL or BRDF LUT, frame buffers,
     /// LTC table, probe atlas), refreshes the atmosphere IBL and plans the cloud transmittance
     /// map.
+    #[tracing::instrument(skip_all)]
     pub(super) fn ensure_gpu_state(
         &mut self,
         device: &RenderDevice,
@@ -120,8 +92,7 @@ impl FrameRenderer {
             self.ibl_generation += 1;
         }
         if !scene.ibl && self.brdf_lut.is_none() {
-            let lut = crate::ibl::build_brdf_lut();
-            self.brdf_lut = Some(upload_rgba(d, q, lut.width, lut.height, &lut.rgba).1);
+            self.brdf_lut = Some(upload_brdf_lut(d, q, &crate::ibl::build_brdf_lut()));
         }
         // A texture view lights with the IBL the main view baked.
         if scene.ibl && !view_pass {
@@ -198,35 +169,42 @@ impl FrameRenderer {
 
     /// Builds the frame uniform and defers this frame's buffer writes (frame, GI grid and
     /// probes, sun, lights, shadow tiles) to the staging belt.
+    #[tracing::instrument(skip_all)]
     pub(super) fn write_frame_uniforms(&mut self, d: &crate::TrackedDevice, inputs: FrameUniformInputs<'_>) {
         let FrameUniformInputs {
             scene,
+            modes,
             plan,
             uploaded,
             emissive_records,
             directional,
             fill_light,
+            aspect,
+            width,
+            height,
+            temporal_index,
+        } = inputs;
+        let &steps::modes::FrameModes {
             forward_fog,
             view,
             view_proj,
             unjittered_vp,
             prev_vp,
             fov_y,
-            aspect,
-            width,
-            height,
             internal_w,
             internal_h,
             linear_hdr,
             pre_exposure,
             taau_on,
             tsr_frame,
-            temporal_index,
             texture_lod_bias,
             sssr_on,
             bent_on,
             planet_ldr,
-        } = inputs;
+            ..
+        } = modes;
+        let card_temporal =
+            crate::hair::cards::temporal_frame(taau_on, scene.post, scene.quality.shadow_debug);
         let material_bias = texture_lod_bias + self.material_anisotropy_lod_offset();
         let ibl_lod = if scene.ibl {
             self.ibl.as_ref().map_or(0.0, |ibl| ibl.prefilter_mips)
@@ -297,6 +275,16 @@ impl FrameRenderer {
             report.frames = state.report.frames + u64::from(report.capsules > 0);
             report
         };
+        // The outdoor composite replaces forward fog on a LUT-sky frame. Lit surfaces must
+        // not also apply it. UnlitFog still needs the authored amount: a negative alpha is
+        // that mark. `apply_fog` mixes `color.rgb` and ignores alpha.
+        let mut fog_params = forward_fog.params_vec4();
+        let mut fog_color = forward_fog.color_vec4();
+        if !forward_fog.enabled && scene.fog.enabled {
+            fog_params = scene.fog.params_vec4();
+            fog_color = scene.fog.color_vec4();
+            fog_color[3] = -1.0;
+        }
         let frame = LabFrame {
             view_proj: view_proj.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
@@ -333,8 +321,8 @@ impl FrameRenderer {
                 crate::SKY_IBL_SCALE,
                 scene.ambient_lux,
             ],
-            fog_params: forward_fog.params_vec4(),
-            fog_color: forward_fog.color_vec4(),
+            fog_params,
+            fog_color,
             quality: [
                 scene.quality.shadow_filter_mode() as f32,
                 if gi_on { 2.0 } else { 0.0 },
@@ -342,7 +330,7 @@ impl FrameRenderer {
                 // Per-frame noise offset for the rotated shadow kernels: varies only
                 // under TAA (which averages it), so a non-temporal frame is stable.
                 // The interior flag lives in `camera_pos.w`; this channel is the noise.
-                temporal_noise_index(taau_on, temporal_index),
+                temporal_noise_index(card_temporal, temporal_index),
             ],
             prev_view_proj: prev_vp,
             unjittered_view_proj: unjittered_vp.to_cols_array_2d(),
@@ -396,7 +384,17 @@ impl FrameRenderer {
                         | (u8::from(clock_live) << 7),
                 );
                 let [x, y, z] = interior_box.map_or([0.0; 3], |v| v.half_extent);
-                [x, y, z, flags]
+                // Bit 8 enables hashed hair alpha on TAA without changing other masked materials.
+                // Bit 9 is silhouette POM (ADR-16683). Materials with it on lose early-Z only
+                // on the depth pipeline compiled with `SILHOUETTE_POM`.
+                [
+                    x,
+                    y,
+                    z,
+                    flags
+                        + if card_temporal { 256.0 } else { 0.0 }
+                        + if scene.quality.silhouette_pom { 512.0 } else { 0.0 },
+                ]
             },
             fill_dir: fill_light.map_or([0.0; 4], |[d, _]| [d[0], d[1], d[2], 1.0]),
             // `specular_aa.w` = 1 when the IBL is a reference studio's environment
@@ -439,6 +437,7 @@ impl FrameRenderer {
             interior_boxes,
             env_yaw: self.studio.env_yaw_uniform(&view),
         };
+        self.submitted_frame = Some(frame);
 
         // ---- Per-frame buffer writes (skipped when the bytes already match) ----
         // Deferred until the frame encoder exists, then uploaded as one chunk.

@@ -18,7 +18,8 @@ use regia_viewer_pack::cook::{self, CookOptions};
 #[derive(Debug, Subcommand)]
 pub enum ViewerCommand {
     /// Cook a product package from a part kit folder and a piece recipe; prints the size report.
-    Pack(PackArgs),
+    // Boxed: `PackArgs` holds many paths and would make every variant as large as it.
+    Pack(Box<PackArgs>),
     /// Verify a package folder: every file's size and BLAKE3, the package hash, the mesh file.
     Verify(VerifyArgs),
     /// Write the generic stand-in kit, recipes, material library and option records.

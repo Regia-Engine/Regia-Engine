@@ -973,3 +973,37 @@ fn discarded_edits_leave_the_shared_history() {
     assert_eq!(shared_undo_depth(&world), 1, "a saved document's edit stays");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The depths the panel reports and draws are the shared history's, also right after the
+/// editor's own Undo.
+#[test]
+fn the_reported_history_depths_follow_the_editors_undo() {
+    let dir = project("biome_panel_depths", &fixture().to_ron());
+    let mut world = hosted_world(&dir);
+    call(&mut world, "editor.biome_panel_open", json!({ "path": REL })).expect("open");
+    edit(
+        &mut world,
+        json!({ "op": "set", "path": "priority", "value": 42 }),
+    )
+    .expect("set");
+    assert!(crate::command::undo_world(&mut world));
+    let state = call(&mut world, "editor.biome_panel_get", json!({})).expect("get");
+    assert_eq!(state["undo_depth"], json!(0), "{state}");
+    assert_eq!(state["redo_depth"], json!(1), "{state}");
+
+    let ctx = egui::Context::default();
+    let update = crate::canvas_keys::test_input::frame(&ctx, [900.0, 700.0], vec![], |ui| {
+        biome_panel(ui, &mut world);
+    });
+    let disabled = |name: &str| {
+        update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(name))
+            .map(|(_, n)| n.is_disabled())
+            .unwrap_or_else(|| panic!("no {name} button"))
+    };
+    assert!(disabled("Undo"));
+    assert!(!disabled("Redo"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

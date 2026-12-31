@@ -50,8 +50,22 @@ use std::time::Instant;
 #[cfg(test)]
 thread_local! {
     /// Mesh buffer bytes [`SceneDigest::new`] has hashed on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MESH_BYTES_HASHED: Cell<u64> = const { Cell::new(0) };
     /// Item overlap tests [`SceneDigest::cell_hash`] has run on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CELL_ITEM_TESTS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -80,7 +94,7 @@ use crate::scene::{PtHeightfield, PtLight, PtMaterial, PtScene, PtSky};
 use crate::sha256::Sha256;
 
 /// Version of the state file; a state of another version is refused (the bake starts over).
-pub const STATE_FORMAT_VERSION: u32 = 1;
+pub const STATE_FORMAT_VERSION: u32 = 2;
 /// Terrain-layer columns per tile edge ([`IncrementalSettings::tile_columns`]).
 pub const DEFAULT_TILE_COLUMNS: u32 = 8;
 
@@ -1037,9 +1051,8 @@ pub struct BakeState {
     pub cells: Vec<CellState>,
 }
 
-/// Bytes of a probe record without its moment texels. The state keeps the traced components only
-/// (`crate::bake_quality::TRACED_COMPONENTS`; the extra suns' is zero in every bake, ADR-10494), so
-/// its layout did not change with `.fgiv` v6.
+/// Bytes of a probe record without its moment texels. The state keeps all traced components
+/// (`crate::bake_quality::TRACED_COMPONENTS`, including `ExtraSuns`, ADR-15791).
 const PROBE_FIXED_BYTES: usize =
     crate::bake_quality::TRACED_COMPONENTS * 12 * 4 + 4 + 3 * 4 + 2 + 3 * 4 + 3 * 4;
 
@@ -1816,8 +1829,12 @@ mod tests {
         let err = BakeState::from_bytes(&flipped).expect_err("damaged");
         assert!(err.to_string().contains("checksum"), "{err}");
         let mut newer = data.clone();
-        newer[4] = 2;
+        newer[4..8].copy_from_slice(&(STATE_FORMAT_VERSION + 1).to_le_bytes());
         let err = BakeState::from_bytes(&newer).expect_err("newer");
+        assert!(err.to_string().contains("version"), "{err}");
+        let mut older = data.clone();
+        older[4..8].copy_from_slice(&(STATE_FORMAT_VERSION - 1).to_le_bytes());
+        let err = BakeState::from_bytes(&older).expect_err("older");
         assert!(err.to_string().contains("version"), "{err}");
         assert!(BakeState::from_bytes(b"FGIVxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").is_err());
         std::fs::write(&path, &flipped).expect("damage the file");

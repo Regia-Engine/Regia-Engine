@@ -841,18 +841,29 @@ struct ReplayDue {
     stalled: bool,
 }
 
+/// Open levels that own a queued teleport move (ADR-8813, ADR-16585).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MoveOwnership {
+    /// No open level held the target when queued; lives until the last open level closes.
+    AnyOpen,
+    /// Belongs to these open levels (every overlapping level whose cooked bounds held the target
+    /// at queue time, or a single level named explicitly). Closing a level removes it from the
+    /// list; the move and its pin are dropped once the list becomes empty.
+    Levels(Vec<LevelId>),
+}
+
 /// A source waiting for its teleport target.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct TeleportMove {
-    /// The open level whose cells hold the target when the move was queued; `close_level` of it
-    /// drops the move (ADR-8813). `None`: no open level held it, and the move lives until the last
-    /// level closes.
-    pub(crate) level: Option<LevelId>,
+    /// The open levels owning this move (ADR-8813, ADR-16585).
+    pub(crate) ownership: MoveOwnership,
     pub(crate) pin: PinId,
     pub(crate) entity: Entity,
     pub(crate) target: [f64; 3],
     pub(crate) readiness: Readiness,
     pub(crate) radius_m: f64,
+    /// The target was ready but had no local position, and that was logged.
+    pub(crate) refused: bool,
 }
 
 /// The runtime side of the HLOD tree.
@@ -1075,12 +1086,23 @@ fn apply_batch(applied: u32, size: u32, budget: u32, time_left: bool) -> ApplyBa
 
 impl WorldStreaming {
     /// Starts streaming a level over `source`. Cells start `Unloaded`; the next step plans them.
+    ///
+    /// # Errors
+    ///
+    /// [`StreamRuntimeError::BadIndex`] when `level` is open already: its cells, entities and pins stay
+    /// as they are. Close it first to open it over another index or source. Also when the index does not
+    /// validate or its settings do not fit the planner.
     pub fn open_level(
         &mut self,
         level: LevelId,
         index: WorldIndex,
         source: Arc<dyn CellSource>,
     ) -> Result<(), StreamRuntimeError> {
+        if self.levels.contains_key(&level) {
+            return Err(StreamRuntimeError::BadIndex(format!(
+                "level {level} is already open; close it before opening it again"
+            )));
+        }
         index.validate()?;
         let settings = &index.settings;
         let budgets = settings.effective_budgets();
@@ -1175,6 +1197,8 @@ impl WorldStreaming {
                 rate_limited: false,
             },
         );
+        // A wait that was met did not ask this level.
+        self.pin_waits_met.clear();
         // A level opened during a low-memory trim plans at the trimmed budget from its first
         // step, like the levels that were open when the trim began (spec 78 § 19).
         if self.trimmed {
@@ -1233,17 +1257,45 @@ impl WorldStreaming {
             // The gauge describes the closed level's cut.
             self.log.stats.holes = 0;
         }
-        // A move into the level that just closed must not fire against another level's grid
-        // (ADR-8813); with no level left, no queued move has a target (it must not fire at the
-        // next one). Each takes its pin with it.
-        let (stale, kept): (Vec<TeleportMove>, Vec<TeleportMove>) = std::mem::take(&mut self.moves)
-            .into_iter()
-            .partition(|m| self.levels.is_empty() || m.level == Some(level));
+        // A move whose owning levels have all closed must not fire against another level's grid
+        // (ADR-8813, ADR-16585); overlapping moves survive as long as at least one owning level
+        // remains open, and with no level left every queued move is dropped with its pin.
+        let mut stale = Vec::new();
+        let mut kept = Vec::new();
+        for mut mv in std::mem::take(&mut self.moves) {
+            if self.levels.is_empty() {
+                stale.push(mv);
+                continue;
+            }
+            match &mut mv.ownership {
+                MoveOwnership::AnyOpen => kept.push(mv),
+                MoveOwnership::Levels(owners) => {
+                    owners.retain(|&id| id != level);
+                    if owners.is_empty() {
+                        stale.push(mv);
+                    } else {
+                        kept.push(mv);
+                    }
+                }
+            }
+        }
         self.moves = kept;
         for stale in stale {
             self.unpin(stale.pin);
         }
         if self.levels.is_empty() {
+            // The gauges describe what is open, and no step refreshes them any more.
+            let stats = &mut self.log.stats;
+            stats.pending_waits = 0;
+            stats.resident_cells = 0;
+            stats.resident_bytes_estimate = 0;
+            stats.resident_bytes_measured = 0;
+            stats.resident_vram_estimate = 0;
+            stats.vram_over_budget = false;
+            stats.inflight = 0;
+            stats.pending_bytes = 0;
+            stats.frozen_bodies = 0;
+            stats.holes = 0;
             self.last_points.clear();
             // A request no step took must not move the next streamed level's origin.
             self.rebase_request = None;
@@ -1426,13 +1478,51 @@ impl WorldStreaming {
     }
 
     /// [`Self::pin`] with priority +1000 and a wait for the cells around the target (spec 78 § 8.7).
+    ///
+    /// When multiple open levels overlap `target`, the wait radius is the maximum across the
+    /// covering levels (falling back to all open levels when none covers `target`), independent of
+    /// level id order (ADR-16585).
     pub fn prepare_teleport(&mut self, target: [f64; 3]) -> Result<PinId, StreamRuntimeError> {
-        let radius = self
-            .levels
-            .values()
-            .next()
-            .map(|l| l.planner.config().load_radius.min(l.grid.cell_size() * 2.0))
-            .ok_or(StreamRuntimeError::NotEnabled)?;
+        if self.levels.is_empty() {
+            return Err(StreamRuntimeError::NotEnabled);
+        }
+        let covering = self.levels_holding(target);
+        let radius = if !covering.is_empty() {
+            covering
+                .iter()
+                .filter_map(|id| self.levels.get(id))
+                .map(|l| l.planner.config().load_radius.min(l.grid.cell_size() * 2.0))
+                .fold(0.0_f64, f64::max)
+        } else {
+            self.levels
+                .values()
+                .map(|l| l.planner.config().load_radius.min(l.grid.cell_size() * 2.0))
+                .fold(0.0_f64, f64::max)
+        };
+        self.prepare_teleport_with_radius(target, radius)
+    }
+
+    /// [`Self::prepare_teleport`] sized for one explicit open level `level` (ADR-16585).
+    ///
+    /// # Errors
+    ///
+    /// [`StreamRuntimeError::NotEnabled`] when `level` is not open, or any error from
+    /// [`Self::pin`] / [`Self::set_pin_wait`] (leaving no stray pin behind).
+    pub fn prepare_teleport_in_level(
+        &mut self,
+        level: LevelId,
+        target: [f64; 3],
+    ) -> Result<PinId, StreamRuntimeError> {
+        let rt = self.levels.get(&level).ok_or(StreamRuntimeError::NotEnabled)?;
+        let radius = rt.planner.config().load_radius.min(rt.grid.cell_size() * 2.0);
+        self.prepare_teleport_with_radius(target, radius)
+    }
+
+    fn prepare_teleport_with_radius(
+        &mut self,
+        target: [f64; 3],
+        radius: f64,
+    ) -> Result<PinId, StreamRuntimeError> {
         let pin = self.pin("teleport", target, 1.0, 1000, None)?;
         let wait = Some(PinWait {
             radius_m: radius,
@@ -1814,9 +1904,11 @@ impl WorldStreaming {
     /// (or the pin's ttl running out) cancels the move. A second move on one pin replaces the
     /// first, so the queue never holds more moves than there are pins.
     ///
-    /// The move belongs to the first open level (by id) whose cooked cell bounds hold the target;
-    /// closing that level drops it and its pin (ADR-8813). A target outside every open level's
-    /// bounds ties the move to no level: it is dropped when the last level closes.
+    /// The move belongs to every open level whose cooked cell bounds hold `target` at queue time
+    /// (ADR-8813, ADR-16585). Closing one overlapping level removes it from the move's owner set;
+    /// the move and its pin survive until the last owning level closes (regardless of level id
+    /// order), and a level opened later does not inherit the move. A target outside every open
+    /// level's bounds ties the move to no specific level: it is dropped when the last level closes.
     pub fn queue_move(
         &mut self,
         pin: PinId,
@@ -1829,15 +1921,60 @@ impl WorldStreaming {
             return;
         }
         self.moves.retain(|m| m.pin != pin);
-        let level = self.level_holding(target);
+        let owners = self.levels_holding(target);
+        let ownership = if owners.is_empty() {
+            MoveOwnership::AnyOpen
+        } else {
+            MoveOwnership::Levels(owners)
+        };
         self.moves.push(TeleportMove {
-            level,
+            ownership,
             pin,
             entity,
             target,
             readiness,
             radius_m,
+            refused: false,
         });
+    }
+
+    /// [`Self::queue_move`] bound exclusively to one open level `level` (ADR-16585).
+    ///
+    /// When multiple open levels overlap `target`, the move belongs only to `level`: closing any
+    /// other overlapping level leaves it queued, closing `level` drops it and releases `pin`, and
+    /// readiness is evaluated against `level`.
+    ///
+    /// # Errors
+    ///
+    /// [`StreamRuntimeError::NotEnabled`] when `level` is not open, or
+    /// [`StreamRuntimeError::UnknownPin`] when `pin` does not exist. On refusal, nothing is
+    /// modified.
+    pub fn queue_move_for_level(
+        &mut self,
+        pin: PinId,
+        level: LevelId,
+        entity: Entity,
+        target: [f64; 3],
+        readiness: Readiness,
+        radius_m: f64,
+    ) -> Result<(), StreamRuntimeError> {
+        if !self.levels.contains_key(&level) {
+            return Err(StreamRuntimeError::NotEnabled);
+        }
+        if !self.pins.contains_key(&pin) {
+            return Err(StreamRuntimeError::UnknownPin(pin.0));
+        }
+        self.moves.retain(|m| m.pin != pin);
+        self.moves.push(TeleportMove {
+            ownership: MoveOwnership::Levels(vec![level]),
+            pin,
+            entity,
+            target,
+            readiness,
+            radius_m,
+            refused: false,
+        });
+        Ok(())
     }
 
     /// Teleport moves waiting for their target (each names a live pin).
@@ -1845,29 +1982,90 @@ impl WorldStreaming {
         self.moves.len()
     }
 
-    /// The level a teleport move queued on `pin` belongs to: `Some(None)` when it belongs to no
-    /// level, `None` when no move is queued on `pin` (ADR-8813).
+    /// The first remaining owning level of the teleport move queued on `pin`: `Some(None)` when it
+    /// belongs to no specific level (`AnyOpen`), `None` when no move is queued on `pin` (ADR-8813,
+    /// ADR-16585). Use [`Self::queued_move_levels`] to inspect every owning level when open levels
+    /// overlap.
     pub fn queued_move_level(&self, pin: PinId) -> Option<Option<LevelId>> {
-        self.moves.iter().find(|m| m.pin == pin).map(|m| m.level)
+        self.moves
+            .iter()
+            .find(|m| m.pin == pin)
+            .map(|m| match &m.ownership {
+                MoveOwnership::AnyOpen => None,
+                MoveOwnership::Levels(owners) => owners.first().copied(),
+            })
     }
 
-    /// The first open level (by id) whose cooked cell bounds hold the world position `target`.
-    fn level_holding(&self, target: [f64; 3]) -> Option<LevelId> {
-        self.levels.iter().find_map(|(id, rt)| {
-            let cell = rt.grid.cell_of(target[0], target[2]).ok()?;
-            let [lo, hi] = rt.index.bounds;
-            (lo.x <= cell.x && cell.x <= hi.x && lo.z <= cell.z && cell.z <= hi.z).then_some(*id)
-        })
+    /// Every open level currently owning the teleport move queued on `pin` (sorted by level id):
+    /// `Some(&[])` when the target lay outside every open level at queue time, `None` when no move
+    /// is queued on `pin` (ADR-16585).
+    pub fn queued_move_levels(&self, pin: PinId) -> Option<&[LevelId]> {
+        self.moves
+            .iter()
+            .find(|m| m.pin == pin)
+            .map(|m| match &m.ownership {
+                MoveOwnership::AnyOpen => &[][..],
+                MoveOwnership::Levels(owners) => owners.as_slice(),
+            })
+    }
+
+    /// Every open level (in sorted id order) whose cooked cell bounds hold `target`.
+    fn levels_holding(&self, target: [f64; 3]) -> Vec<LevelId> {
+        self.levels
+            .iter()
+            .filter_map(|(id, rt)| {
+                let cell = rt.grid.cell_of(target[0], target[2]).ok()?;
+                let [lo, hi] = rt.index.bounds;
+                (lo.x <= cell.x && cell.x <= hi.x && lo.z <= cell.z && cell.z <= hi.z).then_some(*id)
+            })
+            .collect()
+    }
+
+    /// Whether every cell within `radius_m` of `center` reached `readiness` across `owners`.
+    /// Fails closed if any owner is missing or refuses the area.
+    fn ready_near_in_levels(
+        &self,
+        gates: &StreamGates,
+        owners: &[LevelId],
+        center: [f64; 3],
+        radius_m: f64,
+        readiness: Readiness,
+    ) -> bool {
+        if owners.is_empty() {
+            return false;
+        }
+        for id in owners {
+            let Some(level) = self.levels.get(id) else {
+                return false;
+            };
+            let Ok(cells) = level.grid.cells_within(center[0], center[2], radius_m, 1 << 22) else {
+                return false;
+            };
+            for cell in cells {
+                if !level.cell_ready(gates, cell, readiness) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Takes the moves whose target is ready.
     pub(crate) fn ready_moves(&mut self, gates: &StreamGates) -> Vec<TeleportMove> {
         let moves = std::mem::take(&mut self.moves);
-        let (ready, waiting) = moves
-            .into_iter()
-            .partition(|m| self.ready_near(gates, m.target, m.radius_m, m.readiness));
+        let (ready, waiting) = moves.into_iter().partition(|m| match &m.ownership {
+            MoveOwnership::AnyOpen => self.ready_near(gates, m.target, m.radius_m, m.readiness),
+            MoveOwnership::Levels(owners) => {
+                self.ready_near_in_levels(gates, owners, m.target, m.radius_m, m.readiness)
+            }
+        });
         self.moves = waiting;
         ready
+    }
+
+    /// Puts a move [`Self::ready_moves`] handed out back: its pin still holds the target.
+    pub(crate) fn requeue_move(&mut self, moved: TeleportMove) {
+        self.moves.push(moved);
     }
 
     pub(crate) fn take_hlod(&mut self) -> Option<HlodRt> {
@@ -1908,6 +2106,8 @@ impl WorldStreaming {
             )));
         }
         hlod.voxels = table.nodes;
+        // Which nodes are ready to draw may differ now, and the cut's key does not name the table.
+        hlod.cut_key = None;
         Ok(())
     }
 
@@ -1916,6 +2116,13 @@ impl WorldStreaming {
         self.hlod
             .as_ref()
             .map_or(0, |h| h.voxels.iter().flatten().count())
+    }
+
+    /// Whether the members of `cell` are hidden behind a proxy since the last HLOD step.
+    pub(crate) fn hlod_hides(&self, level: LevelId, cell: CellCoord) -> bool {
+        self.hlod
+            .as_ref()
+            .is_some_and(|hlod| hlod.level == level && hlod.hidden.contains_key(&cell))
     }
 
     /// Whether a level is still in its open wait, when a hole only means a loading screen is up.
@@ -2198,15 +2405,16 @@ impl WorldStreaming {
         level.last_plan_step = step;
         level.planned_points.clone_from(points);
 
+        // The planner takes the plan whole or not at all: no cell starts to unload for a refused one.
+        if let Err(error) = level.planner.apply(&plan) {
+            tracing::warn!(target: "regia_world", "stream plan apply: {error}");
+            return;
+        }
         let mut draining = Vec::new();
         for order in &plan.unloads {
             if Self::begin_unload(level, log, order.cell) {
                 draining.push(order.cell);
             }
-        }
-        if let Err(error) = level.planner.apply(&plan) {
-            tracing::warn!(target: "regia_world", "stream plan apply: {error}");
-            return;
         }
         for cell in draining {
             let _ = level.planner.set_draining(cell, true);
@@ -2822,6 +3030,11 @@ impl WorldStreaming {
                     rt.measured = 0;
                 });
                 members_changed = true;
+                // The marks went with the entities. A cell that comes back with as many members
+                // must not pass for one that is marked already.
+                if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.level == level.id) {
+                    hlod.hidden.remove(&cell);
+                }
                 let _ = level.planner.set_draining(cell, false);
                 // The cell can be a load candidate again, so the rate-limit tail is stale.
                 Self::invalidate_plan(level);
@@ -2920,10 +3133,17 @@ impl WorldStreaming {
                         Err(error) => {
                             tracing::warn!(target: "regia_world", "cell {cell}: spawn failed: {error}");
                             level.apply.pop_front();
-                            let held = !rt.roots.is_empty();
-                            if held {
-                                level.despawn.push_back(cell);
+                            // The hierarchies before this one go now, not through the unload queue:
+                            // the cell never loaded, so nobody is told of its unload, a replayed
+                            // trace has no event to release it by, and a retry must not find it.
+                            while let Some((root, count)) = rt.pop_root() {
+                                if let Ok(entity) = world.get_entity_mut(root) {
+                                    entity.despawn();
+                                }
+                                applied += count;
+                                members_changed = true;
                             }
+                            rt.clear_entities();
                             Self::fail_cell(level, &mut self.log, cell, "cell_decode", true);
                             if over_budget {
                                 break 'cells;
@@ -3038,6 +3258,11 @@ impl WorldStreaming {
         for level in self.levels.values_mut() {
             if !level.readiness_dirty && level.gate_revision == revision {
                 continue;
+            }
+            if level.gate_revision != revision {
+                // A gate can take back what a met wait rests on, also over ground with no cell
+                // record, where no cell changes state with it.
+                self.pin_waits_met.clear();
             }
             level.readiness_dirty = false;
             level.gate_revision = revision;
@@ -3532,7 +3757,7 @@ impl WorldStreaming {
         from: Option<CellCoord>,
         x: f64,
         z: f64,
-    ) -> Option<CellCoord> {
+    ) -> Option<(LevelId, CellCoord)> {
         // The member moves inside the level whose cell lists it (audit v033b: with two levels open,
         // the move always edited the first one, so the old level kept the entity and despawned the
         // live body when that cell unloaded). An entity no level lists yet (an auto member) joins
@@ -3593,7 +3818,7 @@ impl WorldStreaming {
             rt.push_root(entity, count);
             rt.push_entity(entity);
             rt.extend_entities(descendants.iter().copied());
-            Some(to)
+            Some((level.id, to))
         };
         if moved.is_some() {
             self.hlod_members_dirty = true;
@@ -3810,5 +4035,227 @@ mod pin_wait_tests {
         streaming
             .prepare_teleport([5.0, 0.0, 5.0])
             .expect("a teleport inside the grid");
+    }
+}
+
+#[cfg(test)]
+mod kib_stream_upgrade_concurrency_tests {
+    use super::*;
+
+    struct QuietSource;
+    impl CellSource for QuietSource {
+        fn read(&self, _id: AssetId, _ticket: Ticket, _cancel: CancelToken, _sink: CellSink) {}
+    }
+
+    fn open_bounds(streaming: &mut WorldStreaming, id: u128, lo: CellCoord, hi: CellCoord) -> LevelId {
+        let level = LevelId(regia_core::id::Guid::from_u128(id));
+        let index = WorldIndex {
+            format_version: crate::format::WORLD_INDEX_FORMAT_VERSION,
+            level: level.0,
+            content_hash: [0; 32],
+            settings: LevelStreaming {
+                enabled: true,
+                cell_size_m: 100.0,
+                load_radius_m: 200.0,
+                unload_radius_m: 260.0,
+                ..LevelStreaming::default()
+            },
+            cells: Vec::new(),
+            bounds: [lo, hi],
+            hlod: None,
+            replicated: Vec::new(),
+            nav: None,
+        };
+        streaming
+            .open_level(level, index, Arc::new(QuietSource))
+            .expect("open level");
+        level
+    }
+
+    /// Two overlapping open levels both own a teleport into their shared cell range: closing the
+    /// lower level id leaves the move and its pin alive under the remaining covering level, and
+    /// closing the last covering level drops the move even while a non-overlapping level stays open.
+    #[test]
+    fn kib_stream_upgrade_concurrency_overlapping_levels_survive_closing_lower_level_id() {
+        let mut streaming = WorldStreaming::default();
+        let low = open_bounds(&mut streaming, 0x1001, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        let high = open_bounds(&mut streaming, 0x9009, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        let other = open_bounds(&mut streaming, 0xc00c, CellCoord::new(6, 0), CellCoord::new(8, 0));
+        let pin = streaming
+            .pin("tp-overlap", [150.0, 0.0, 50.0], 1.0, 1000, None)
+            .expect("pin");
+        streaming.queue_move(
+            pin,
+            Entity::from_bits(42),
+            [150.0, 0.0, 50.0],
+            Readiness::SimReady,
+            10.0,
+        );
+
+        assert!(streaming.close_level(low));
+        assert_eq!(
+            streaming.queued_moves(),
+            1,
+            "closing the lower overlapping level id dropped a move still covered by the higher level"
+        );
+        assert!(
+            streaming.pin_info(pin).is_some(),
+            "the pin was released while an overlapping covering level is still open"
+        );
+        assert_eq!(
+            streaming.queued_move_level(pin),
+            Some(Some(high)),
+            "remaining owner must be the surviving covering level"
+        );
+
+        assert!(streaming.close_level(high));
+        assert_eq!(
+            streaming.queued_moves(),
+            0,
+            "closing the last covering level must drop the move even while non-overlapping {other:?} stays open"
+        );
+        assert!(
+            streaming.pin_info(pin).is_none(),
+            "dropping the move must release its pin"
+        );
+    }
+
+    /// Cancelling a queued overlap move removes it immediately, and closing all covering levels
+    /// then reopening one does not revive a dropped move.
+    #[test]
+    fn kib_stream_upgrade_concurrency_overlapping_levels_cancel_and_reopen_never_fires() {
+        let mut streaming = WorldStreaming::default();
+        let low = open_bounds(&mut streaming, 0x1002, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        let high = open_bounds(&mut streaming, 0x900a, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        let third = open_bounds(&mut streaming, 0xc00d, CellCoord::new(6, 0), CellCoord::new(8, 0));
+
+        let cancelled = streaming
+            .pin("tp-cancel", [150.0, 0.0, 50.0], 1.0, 1000, None)
+            .expect("pin");
+        streaming.queue_move(
+            cancelled,
+            Entity::from_bits(7),
+            [150.0, 0.0, 50.0],
+            Readiness::SimReady,
+            10.0,
+        );
+        assert!(streaming.unpin(cancelled));
+        assert_eq!(streaming.queued_moves(), 0);
+
+        let pin = streaming
+            .pin("tp-live", [150.0, 0.0, 50.0], 1.0, 1000, None)
+            .expect("pin");
+        streaming.queue_move(
+            pin,
+            Entity::from_bits(8),
+            [150.0, 0.0, 50.0],
+            Readiness::SimReady,
+            10.0,
+        );
+        // Close lower first, then open a new overlapping level after queueing, then close high:
+        // the new level opened after queueing must not inherit the old move.
+        assert!(streaming.close_level(low));
+        assert_eq!(streaming.queued_moves(), 1, "high still covers the target");
+        let _late = open_bounds(&mut streaming, 0x5005, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        assert!(streaming.close_level(high));
+        assert_eq!(
+            streaming.queued_moves(),
+            0,
+            "closing every level that covered the target at queue time must drop the move even with {third:?} and late level open"
+        );
+        assert!(streaming.pin_info(pin).is_none());
+    }
+
+    /// Explicit level ownership binds a move solely to the chosen level among overlapping levels,
+    /// and refuses closed levels or unknown pins without mutating existing moves.
+    #[test]
+    fn kib_stream_upgrade_concurrency_explicit_level_binding_and_refusals() {
+        let mut streaming = WorldStreaming::default();
+        let low = open_bounds(&mut streaming, 0x1003, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        let high = open_bounds(&mut streaming, 0x900b, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        let closed = LevelId(regia_core::id::Guid::from_u128(0xdead));
+
+        let pin = streaming
+            .prepare_teleport_in_level(high, [150.0, 0.0, 50.0])
+            .expect("prepare in high");
+        assert!(matches!(
+            streaming.prepare_teleport_in_level(closed, [150.0, 0.0, 50.0]),
+            Err(StreamRuntimeError::NotEnabled)
+        ));
+        assert!(matches!(
+            streaming.queue_move_for_level(
+                pin,
+                closed,
+                Entity::from_bits(10),
+                [150.0, 0.0, 50.0],
+                Readiness::SimReady,
+                10.0,
+            ),
+            Err(StreamRuntimeError::NotEnabled)
+        ));
+        assert!(matches!(
+            streaming.queue_move_for_level(
+                PinId(9999),
+                high,
+                Entity::from_bits(10),
+                [150.0, 0.0, 50.0],
+                Readiness::SimReady,
+                10.0,
+            ),
+            Err(StreamRuntimeError::UnknownPin(9999))
+        ));
+        assert_eq!(streaming.queued_moves(), 0, "refusals store no move");
+
+        streaming
+            .queue_move_for_level(
+                pin,
+                high,
+                Entity::from_bits(10),
+                [150.0, 0.0, 50.0],
+                Readiness::SimReady,
+                10.0,
+            )
+            .expect("bind to high");
+        assert_eq!(streaming.queued_move_levels(pin), Some(&[high][..]));
+
+        // Closing the lower overlapping level leaves the high-bound move intact.
+        assert!(streaming.close_level(low));
+        assert_eq!(streaming.queued_moves(), 1);
+        assert_eq!(streaming.queued_move_levels(pin), Some(&[high][..]));
+
+        // Re-open low, then close high: closing the explicitly owned level drops the move even
+        // while the overlapping lower level stays open.
+        let _low_reopened = open_bounds(&mut streaming, 0x1003, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        assert!(streaming.close_level(high));
+        assert_eq!(streaming.queued_moves(), 0);
+        assert!(streaming.pin_info(pin).is_none());
+    }
+
+    /// Symmetry: closing the higher overlapping level first also leaves the move owned by the
+    /// lower level, and `queued_move_levels` reports both owners before either closes.
+    #[test]
+    fn kib_stream_upgrade_concurrency_overlapping_levels_symmetric_higher_close_first() {
+        let mut streaming = WorldStreaming::default();
+        let low = open_bounds(&mut streaming, 0x1004, CellCoord::new(0, 0), CellCoord::new(2, 0));
+        let high = open_bounds(&mut streaming, 0x900c, CellCoord::new(0, 0), CellCoord::new(2, 0));
+
+        let pin = streaming
+            .pin("tp-sym", [150.0, 0.0, 50.0], 1.0, 1000, None)
+            .expect("pin");
+        streaming.queue_move(
+            pin,
+            Entity::from_bits(22),
+            [150.0, 0.0, 50.0],
+            Readiness::SimReady,
+            10.0,
+        );
+        assert_eq!(streaming.queued_move_levels(pin), Some(&[low, high][..]));
+
+        assert!(streaming.close_level(high));
+        assert_eq!(streaming.queued_move_levels(pin), Some(&[low][..]));
+        assert_eq!(streaming.queued_move_level(pin), Some(Some(low)));
+        assert!(streaming.close_level(low));
+        assert_eq!(streaming.queued_moves(), 0);
+        assert!(streaming.pin_info(pin).is_none());
     }
 }

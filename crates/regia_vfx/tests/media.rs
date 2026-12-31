@@ -127,6 +127,7 @@ fn airless_ejecta_fly_ballistic_arcs_under_the_level_gravity() {
     let cam = VfxCamera {
         eye: Vec3::new(6.0, 5.0, 40.0),
         target: Vec3::new(6.0, 5.0, 0.0),
+        up: Vec3::Y,
         fov_y: 50.0_f32.to_radians(),
         near: 0.1,
         far: 200.0,

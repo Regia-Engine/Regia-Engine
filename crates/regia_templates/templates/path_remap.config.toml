@@ -8,6 +8,7 @@
 # these flags: restate every one there, home directory last.
 # `env!` values are not remapped. Read `CARGO_MANIFEST_DIR` from the environment
 # instead of `env!("CARGO_MANIFEST_DIR")`.
+# `/usr/home` holds the home directories of a FreeBSD system upgraded from an older release.
 
 [target.x86_64-unknown-linux-gnu]
 rustflags = [
@@ -23,6 +24,18 @@ rustflags = [
 [target.aarch64-unknown-linux-gnu]
 rustflags = [
     "--remap-path-prefix=/home=/builder",
+    "--remap-path-prefix=/media=/builder",
+    "--remap-path-prefix=/srv=/builder",
+    "--remap-path-prefix=/models=/builder",
+    "--remap-path-prefix=/root=/builder",
+    "--remap-path-prefix=/mnt=/builder",
+    "--remap-path-prefix=/Users=/builder",
+]
+
+[target.x86_64-unknown-freebsd]
+rustflags = [
+    "--remap-path-prefix=/home=/builder",
+    "--remap-path-prefix=/usr/home=/builder",
     "--remap-path-prefix=/media=/builder",
     "--remap-path-prefix=/srv=/builder",
     "--remap-path-prefix=/models=/builder",
@@ -114,6 +127,7 @@ rustflags = [
 [env]
 CXXFLAGS_x86_64_unknown_linux_gnu = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_aarch64_unknown_linux_gnu = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_x86_64_unknown_freebsd = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_aarch64_apple_darwin = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_x86_64_apple_darwin = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_aarch64_apple_ios = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"

@@ -135,7 +135,7 @@ On the simulator `xr.drive` adds six actions; on a real runtime they answer `xr_
   `stats.bad_poses` counted.
 - `{ "action": "input", "name": "select", "sub": "right", "value": 0.8 }` scripts a manifest action
   (a bool, a number or `[x, y]`); it is read at the next fixed-step sync and held until replaced. An
-  undeclared action is `xr_action_unknown`. A non-finite number or pose is `xr_invalid_value` and is not held.
+  undeclared action is `xr_action_unknown`. `action_name` names the action too and is read before `name`. A non-finite number or pose is `xr_invalid_value` and is not held.
 - `{ "action": "session_state", "state": "focused" }` moves the runtime to `ready`, `synchronized`,
   `visible`, `focused`, `stopping`, `loss_pending` or `exiting` through the shortest valid path, and
   the plugin applies its reactions at once. The answer carries `app_state`.

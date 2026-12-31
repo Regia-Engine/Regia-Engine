@@ -45,9 +45,22 @@ pub fn cull_source() -> String {
 }
 
 /// Composed WGSL of the impostor draw: `terrain` (the terrain shader source the draw was
-/// built with), the common prelude and the draw entry points.
+/// built with), the common prelude and the draw entry points, without the cards' surface weather
+/// (the dry draw every frame without weather compiles; spec 99 § 6.4).
 #[must_use]
 pub fn draw_source(terrain: &str) -> String {
+    format!(
+        "{terrain}\n{}\n{}",
+        include_str!("impostor_common.wgsl"),
+        super::without_surface_weather(include_str!("impostor.wgsl"))
+    )
+}
+
+/// [`draw_source`] with the cards' surface weather kept: the colour pass of a wet, snowy or rainy
+/// frame. `terrain` must keep its own weather code (the full `terrain.wgsl`, or
+/// [`super::hw_height_source`]): the cards read its `material.weather` rows and the occlusion tile.
+#[must_use]
+pub fn weather_draw_source(terrain: &str) -> String {
     format!(
         "{terrain}\n{}\n{}",
         include_str!("impostor_common.wgsl"),
@@ -145,6 +158,8 @@ pub struct ImpostorLayer {
     slots: std::collections::HashMap<u64, (u32, u32)>,
     /// Box of each uploaded tile ([`tile_box`]).
     tile_boxes: std::collections::HashMap<u64, ([f32; 3], [f32; 3])>,
+    /// [`ScatterField::impostor_tile_stamp`] each uploaded tile was read at.
+    tile_stamps: std::collections::HashMap<u64, u64>,
     /// Freed slot ranges (dead instances on the GPU), first fit.
     free: Vec<(u32, u32)>,
     /// Slots in use or freed (the cull walks `0..high`).
@@ -158,6 +173,8 @@ pub struct ImpostorLayer {
     /// The field's season generation the table holds.
     season_generation: Option<u64>,
     scratch_seasons: Vec<[f32; 4]>,
+    scratch_remap_delta: Vec<[f32; 4]>,
+    scratch_remap_axis: Vec<[f32; 4]>,
 }
 
 /// A slot the cull skips (`packed == 0xffffffff`).
@@ -301,6 +318,7 @@ impl ImpostorLayer {
             scratch_ids: Vec::new(),
             slots: std::collections::HashMap::new(),
             tile_boxes: std::collections::HashMap::new(),
+            tile_stamps: std::collections::HashMap::new(),
             free: Vec::new(),
             high: 0,
             rebuilds: 0,
@@ -308,6 +326,8 @@ impl ImpostorLayer {
             protos: atlas.protos.clone(),
             season_generation: None,
             scratch_seasons: Vec::new(),
+            scratch_remap_delta: Vec::new(),
+            scratch_remap_axis: Vec::new(),
         }
     }
 
@@ -317,7 +337,8 @@ impl ImpostorLayer {
 
     /// Uploads what changed in the field's impostor set since the last call
     /// ([`ScatterField::impostor_generation`]): each tile streamed in is written to free slots,
-    /// each tile evicted is marked dead, so a moving camera uploads a few tiles at a time. A
+    /// each tile evicted is marked dead, and a tile placed again (a crater, a brush stroke) is
+    /// both, so a moving camera uploads a few tiles at a time. A
     /// full re-upload happens on growth or when dead slots outnumber live ones. Returns the
     /// live instance count.
     #[tracing::instrument(skip_all, target = "regia_terrain")]
@@ -334,15 +355,18 @@ impl ImpostorLayer {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut live = state.live;
         let mut changed = false;
-        // Evicted tiles: their slots die.
+        // Evicted tiles and tiles placed again: their slots die.
         let gone: Vec<u64> = self
             .slots
             .keys()
-            .filter(|id| !current.contains(id))
+            .filter(|id| {
+                !current.contains(id) || self.tile_stamps.get(id).copied() != field.impostor_tile_stamp(**id)
+            })
             .copied()
             .collect();
         for id in gone {
             self.tile_boxes.remove(&id);
+            self.tile_stamps.remove(&id);
             if let Some((offset, len)) = self.slots.remove(&id)
                 && len > 0
             {
@@ -371,6 +395,9 @@ impl ImpostorLayer {
                 continue;
             }
             self.scratch.clear();
+            if let Some(stamp) = field.impostor_tile_stamp(id) {
+                self.tile_stamps.insert(id, stamp);
+            }
             field.impostor_tile_instances(id, &mut self.scratch);
             let len = self.scratch.len() as u32;
             changed = true;
@@ -411,11 +438,15 @@ impl ImpostorLayer {
             // Compact: every tile again, contiguous, in emission order.
             self.slots.clear();
             self.tile_boxes.clear();
+            self.tile_stamps.clear();
             self.free.clear();
             let mut all = std::mem::take(&mut self.scratch);
             all.clear();
             for &id in &ids {
                 let start = all.len() as u32;
+                if let Some(stamp) = field.impostor_tile_stamp(id) {
+                    self.tile_stamps.insert(id, stamp);
+                }
                 field.impostor_tile_instances(id, &mut all);
                 self.slots.insert(id, (start, all.len() as u32 - start));
                 self.tile_boxes.insert(id, tile_box(&all[start as usize..]));
@@ -468,10 +499,18 @@ impl ImpostorLayer {
         }
         self.season_generation = Some(generation);
         field.impostor_seasons(&mut self.scratch_seasons);
+        field.impostor_remaps(&mut self.scratch_remap_delta, &mut self.scratch_remap_axis);
         let mut changed = false;
-        for (proto, season) in self.protos.iter_mut().zip(&self.scratch_seasons) {
-            changed |= proto.season != *season;
+        for ((proto, season), (delta, axis)) in self
+            .protos
+            .iter_mut()
+            .zip(&self.scratch_seasons)
+            .zip(self.scratch_remap_delta.iter().zip(&self.scratch_remap_axis))
+        {
+            changed |= proto.season != *season || proto.remap_delta != *delta || proto.remap_axis != *axis;
             proto.season = *season;
+            proto.remap_delta = *delta;
+            proto.remap_axis = *axis;
         }
         if changed {
             let mut state = self.lock();
@@ -549,6 +588,13 @@ pub(crate) struct ImpostorDraw {
     /// The sets of the other color formats this draw has drawn or been prepared in (KI-WD-007,
     /// ADR-10738), swapped back in instead of compiled again.
     other_formats: Vec<ImpostorPipelines>,
+    /// The surface-weather colour pipeline of each format a wet frame or the weather warm asked for
+    /// ([`Self::ensure_weather_pipeline`]).
+    weather_color: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    /// The colour format of a frame that draws the weather variant; `None` on a dry frame.
+    weather_format: Option<wgpu::TextureFormat>,
+    /// Hash of the weather rows of a weather frame, 0 on a dry one.
+    weather_key: u64,
     /// `(cull, draw)` bind groups for the layer's buffers generation `.2`.
     binds: Option<(wgpu::BindGroup, wgpu::BindGroup, u64)>,
     /// Instances to cull this frame (0 = nothing recorded).
@@ -669,6 +715,9 @@ impl ImpostorDraw {
             draw_layout,
             pipelines: None,
             other_formats: Vec::new(),
+            weather_color: Vec::new(),
+            weather_format: None,
+            weather_key: 0,
             binds: None,
             count: 0,
             content: 0,
@@ -700,9 +749,11 @@ impl ImpostorDraw {
         let _span = tracing::info_span!("impostor_pipelines").entered();
         let d = &gpu.device;
         let terrain = if gpu.height_sampler.is_some() {
-            super::hw_height_source()
+            super::without_grass_far(&super::without_grass_ground(&super::hw_height_source()))
         } else {
-            super::without_surface_weather(include_str!("terrain.wgsl"))
+            super::without_grass_far(&super::without_grass_ground(&super::without_surface_weather(
+                include_str!("terrain.wgsl"),
+            )))
         };
         // The engine's light bindings ride in the colour pipeline's engine-CSM group when the device
         // has room: the extra directional lights' cascades shadow the impostors (ADR-10214).
@@ -808,6 +859,89 @@ impl ImpostorDraw {
         });
     }
 
+    /// Builds the colour pipeline of the surface-weather variant for `format` (spec 99 § 6.4): the
+    /// card draw composed with the weather code of `terrain.wgsl` and `impostor.wgsl` kept
+    /// ([`weather_draw_source`]). Only a frame with weather or [`Self::warm_weather`] calls it, so a
+    /// dry frame compiles nothing new. The other passes never shade and stay.
+    fn ensure_weather_pipeline(&mut self, gpu: &TerrainGpu, format: wgpu::TextureFormat) {
+        if self.weather_color.iter().any(|(built, _)| *built == format) {
+            return;
+        }
+        let _span = tracing::info_span!("impostor_pipelines_weather").entered();
+        let d = &gpu.device;
+        let terrain = if gpu.height_sampler.is_some() {
+            super::hw_height_source()
+        } else {
+            include_str!("terrain.wgsl").to_owned()
+        };
+        let terrain = if gpu.local_lights {
+            super::with_engine_lights(&terrain)
+        } else {
+            terrain
+        };
+        let source = super::device_source(d, weather_draw_source(&terrain));
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("impostor.wgsl (surface weather)"),
+            source: regia_render::wgsl_source(&source),
+        });
+        let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("impostor color (surface weather)"),
+            bind_group_layouts: &[
+                Some(&gpu.frame_layout),
+                Some(&gpu.terrain_layout),
+                Some(&self.draw_layout),
+                Some(&gpu.engine_csm_layout),
+            ],
+            immediate_size: 0,
+        });
+        let targets = [Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("impostor color (surface weather)"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_impostor"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_impostor_color"),
+                compilation_options: Default::default(),
+                targets: &targets,
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: gpu.depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: regia_render::pipeline_cache::cache_for(d).as_deref(),
+        });
+        self.weather_color.push((format, pipeline));
+    }
+
+    /// The weather warm (spec 99 § 6.4): with the terrain's [`TerrainGpu::set_warm_surface_weather`]
+    /// on, builds the cards' weather colour pipeline for `format` before a frame needs it. Off,
+    /// nothing is built.
+    pub(crate) fn warm_weather(&mut self, gpu: &TerrainGpu, format: wgpu::TextureFormat) {
+        if gpu.warm_surface_weather {
+            self.ensure_weather_pipeline(gpu, format);
+        }
+    }
+
     /// Writes this frame's parameters and resets the indirect draw; rebinds after a
     /// layer buffer reallocation. Records nothing when the layer is off or empty.
     ///
@@ -823,6 +957,18 @@ impl ImpostorDraw {
     ) {
         let _span = tracing::trace_span!("impostor_prepare").entered();
         self.ensure_pipelines(gpu, info.color_format);
+        self.weather_format = super::grass::frame_has_weather(info).then_some(info.color_format);
+        self.weather_key = 0;
+        if self.weather_format.is_some() {
+            self.ensure_weather_pipeline(gpu, info.color_format);
+            let rows = info.surface_weather.row().map(f32::to_bits);
+            self.weather_key = rows
+                .into_iter()
+                .chain([info.precip_extinction_per_m.to_bits()])
+                .fold(0xcbf2_9ce4_8422_2325_u64, |h, w| {
+                    (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3)
+                });
+        }
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.content = state.content;
         self.count = if state.enabled { state.walked } else { 0 };
@@ -954,7 +1100,10 @@ impl ImpostorDraw {
         }
         let pipeline = match kind {
             SharedPass::Depth => &pipelines.depth,
-            SharedPass::Color => &pipelines.color,
+            SharedPass::Color => self
+                .weather_format
+                .and_then(|format| self.weather_color.iter().find(|(built, _)| *built == format))
+                .map_or(&pipelines.color, |(_, weather)| weather),
             SharedPass::Velocity => &pipelines.velocity,
             SharedPass::Receiver => &pipelines.receiver,
             SharedPass::Shadow { .. } => return,
@@ -976,9 +1125,10 @@ impl ImpostorDraw {
         (self.portal_kept, self.portal_culled)
     }
 
-    /// Changes whenever what the impostors draw may change without the camera moving.
+    /// Changes whenever what the impostors draw may change without the camera moving. The weather rows
+    /// count on a weather frame; a dry frame's key does not know them.
     pub(crate) fn content_key(&self) -> u64 {
-        self.content.rotate_left(17) ^ u64::from(self.count)
+        self.content.rotate_left(17) ^ u64::from(self.count) ^ self.weather_key
     }
 }
 

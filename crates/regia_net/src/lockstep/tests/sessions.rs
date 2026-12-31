@@ -882,6 +882,33 @@ fn session_payloads_round_trip_and_hostile_ones_never_panic() {
     }
 }
 
+/// A catch-up at a tick no match reaches is refused: the seat's tick arithmetic would overflow.
+#[test]
+fn a_catch_up_near_the_last_tick_is_refused() {
+    for state_tick in [u64::MAX, u64::MAX - 3, u64::MAX - 5] {
+        let mut base = FrameState::new(5);
+        base.seats.insert(SeatId(2), wire::SeatDelta::default());
+        let bytes = wire::encode_catchup(&wire::CatchupHead {
+            state_tick,
+            base,
+            state_len: 0,
+            engine_len: 0,
+        });
+        let mut seat = LockstepSeat::<Game>::catching_up(config(), SeatId(2));
+        let got = seat.receive(Lane::Stream, &bytes, 0);
+        // What an application does next must not overflow whatever the seat made of the message.
+        let _ = seat.take_state();
+        for now in 0..4 {
+            let _ = seat.outgoing(now);
+            let _ = seat.submit_input(&Pad::default());
+        }
+        assert!(
+            matches!(got, Err(LockstepError::Malformed(_))),
+            "{state_tick}: {got:?}"
+        );
+    }
+}
+
 /// The moment a seat's `CaughtUp` event fired, and that its `StateReady` came first.
 fn caught_up_after_state(node: &SeatNode) -> u64 {
     let ready = node

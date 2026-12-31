@@ -399,6 +399,8 @@ fn scan_ftl(path: &str, text: &str) -> FtlScan {
     let mut messages = Vec::new();
     let mut diagnostics = Vec::new();
     let mut open: Option<OpenMessage> = None;
+    // A term's lines are not recorded, only that one is open.
+    let mut in_term = false;
     for (index, raw) in text.lines().enumerate() {
         let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
         let raw = if index == 0 {
@@ -431,7 +433,7 @@ fn scan_ftl(path: &str, text: &str) -> FtlScan {
             continue;
         }
         // The closing brace of a select expression may sit in column 1 (the Fluent serializer
-        // writes it there): it belongs to the open message.
+        // writes it there): it belongs to the open message or term.
         if raw.starts_with('}')
             && let Some(msg) = open.as_mut()
         {
@@ -443,7 +445,11 @@ fn scan_ftl(path: &str, text: &str) -> FtlScan {
             msg.block.push_str(raw);
             continue;
         }
-        // A column-1 line ends the open message.
+        if raw.starts_with('}') && in_term {
+            continue;
+        }
+        // A column-1 line ends the open message or term.
+        in_term = false;
         if let Some(msg) = open.take() {
             messages.push(msg.finish());
         }
@@ -465,7 +471,7 @@ fn scan_ftl(path: &str, text: &str) -> FtlScan {
                     pending_blank: 0,
                 });
             }
-            HeadLine::Term => {}
+            HeadLine::Term => in_term = true,
             HeadLine::Other => diagnostics.push(GatherDiagnostic {
                 code: "ftl_syntax",
                 message: format!("line {line_no} is not a message, term or comment"),
@@ -518,8 +524,23 @@ fn follows_loc_call(chars: &[char], start: usize) -> bool {
     j >= 3 && chars[j - 3..j] == ['L', 'o', 'c'] && (j == 3 || !is_ident_char(chars[j - 4]))
 }
 
-/// Finds every string literal outside comments, with its position. Handles `\"` style escapes
-/// and raw strings (`r"..."`, `r#"..."#`).
+/// The length in characters of the RON character literal (`'x'`, `'\n'`, `'\u{41}'`) at the start
+/// of `chars`, or `None` when the quote opens none.
+fn char_literal_len(chars: &[char]) -> Option<usize> {
+    // The longest escape is `\u{10FFFF}`.
+    const LONGEST: usize = 12;
+    match chars.get(1)? {
+        '\n' | '\'' => None,
+        '\\' => {
+            let close = chars.iter().take(LONGEST).skip(3).position(|&c| c == '\'')?;
+            Some(close + 4)
+        }
+        _ => (chars.get(2) == Some(&'\'')).then_some(3),
+    }
+}
+
+/// Finds every string literal outside comments, with its position. Handles `\"` style escapes,
+/// raw strings (`r"..."`, `r#"..."#`) and character literals (`'"'` opens no string).
 fn scan_ron_strings(path: &str, text: &str) -> RonScan {
     let chars: Vec<char> = text.chars().collect();
     let mut literals = Vec::new();
@@ -575,6 +596,11 @@ fn scan_ron_strings(path: &str, text: &str) -> RonScan {
                     at: Some(loc(start_line, start_col)),
                 });
             }
+        } else if c == '\''
+            && let Some(len) = char_literal_len(&chars[i..])
+        {
+            i += len;
+            col += u32::try_from(len).unwrap_or(0);
         } else if c == '"'
             || (c == 'r' && matches!(next, Some('"' | '#')) && (i == 0 || !is_ident_char(chars[i - 1])))
         {
@@ -912,5 +938,29 @@ greeting = Hello, { $name }!
     fn empty_input_gathers_nothing() {
         let g = gather(&[]);
         assert_eq!(g, Gathered::default());
+    }
+
+    #[test]
+    fn a_term_may_close_its_select_in_column_one() {
+        let g = gather(&[GatherSource::ftl(
+            "a.ftl",
+            "en",
+            "-brand = { $case ->\n    [nom] Regia\n   *[acc] Regia\n}\nmsg = Hi\n",
+        )]);
+        assert!(g.diagnostics.is_empty(), "{:?}", g.diagnostics);
+        assert_eq!(g.manifest.keys.len(), 1);
+        // A brace that closes nothing is still reported.
+        let g = gather(&[GatherSource::ftl("b.ftl", "en", "# note\n}\nmsg = Hi\n")]);
+        assert_eq!(g.diagnostics.len(), 1, "{:?}", g.diagnostics);
+    }
+
+    #[test]
+    fn ron_quote_characters_do_not_open_a_string() {
+        for quote in [r#"'"'"#, r#"'\"'"#, r#"b'"'"#] {
+            let text = format!(r#"(escaped: '\'', quote: {quote}, title: Loc("menu-start"))"#);
+            let g = gather(&[GatherSource::ui_asset("a.ron", &text)]);
+            assert!(g.diagnostics.is_empty(), "{quote}: {:?}", g.diagnostics);
+            assert!(g.manifest.keys.contains_key("menu-start"), "{quote}");
+        }
     }
 }

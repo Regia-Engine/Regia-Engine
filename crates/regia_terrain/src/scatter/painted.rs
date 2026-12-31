@@ -1253,7 +1253,12 @@ impl Occupied {
         let d2 = self.distance * self.distance;
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let Some(list) = self.cells.get(&(cx + dx, cz + dz)) else {
+                // `cell` saturates at the ends of the index range, where one side has no neighbour.
+                let Some(list) = cx
+                    .checked_add(dx)
+                    .zip(cz.checked_add(dz))
+                    .and_then(|cell| self.cells.get(&cell))
+                else {
                     continue;
                 };
                 if list.iter().any(|p| (p[0] - x).powi(2) + (p[1] - z).powi(2) < d2) {
@@ -2245,5 +2250,18 @@ mod tests {
             "scatter_paint_decode"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Spots whose hash cell sits at the end of the index range still keep their distance.
+    #[test]
+    fn a_spot_in_the_last_hash_cell_is_claimed_once() {
+        let mut occupied = Occupied {
+            distance: 1.0e-6,
+            cells: HashMap::new(),
+        };
+        for at in [1.0e6f32, -1.0e6] {
+            assert!(occupied.claim(at, at), "{at}: free");
+            assert!(!occupied.claim(at, at), "{at}: taken");
+        }
     }
 }

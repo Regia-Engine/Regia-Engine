@@ -10,10 +10,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use regia_render::foliage_leaf_light::{FOLIAGE_LEAF_SURFACE, LEAF_LIGHT_PUFF, LEAF_LIGHT_STRENGTH};
 use regia_render::{
-    DirectionalLightUniform, DynamicCasterShadows, FoliageSway, FrameMesh, FrameQuality, FrameRenderer,
-    LabLocalLight, LabMaterial, LabMesh, LabPointLight, LabScene, LabVertex, OutdoorParams, RenderDevice,
-    SharedFrameInfo, SharedPass, SharedPassDraw, SharedUpload,
+    DirectionalLightUniform, DynamicCasterShadows, FOLIAGE_SURFACE, FoliageSway, FrameMesh, FrameQuality,
+    FrameRenderer, GraphReadiness, LabLocalLight, LabMaterial, LabMesh, LabPointLight, LabScene, LabVertex,
+    OutdoorParams, RenderDevice, SharedFrameInfo, SharedPass, SharedPassDraw, SharedUpload,
 };
 
 /// Opaque green, lit (the shadow on the ground is what the test reads).
@@ -504,4 +505,189 @@ fn bench_dynamic_casters_frame_cost() {
             median(&mut frame_ms),
         );
     }
+}
+
+/// Width and height of the leaf-surface draw. One card fills this view.
+const LEAF_DRAW_W: u32 = 1920;
+const LEAF_DRAW_H: u32 = 1080;
+/// Timed frames per surface, after the graph pipelines have settled.
+const LEAF_DRAW_FRAMES: usize = 32;
+
+/// A sway that does not move vertices, so the off and on draws cover the same pixels.
+fn still_sway() -> FoliageSway {
+    FoliageSway {
+        stiffness: 0.0,
+        flutter_m: 0.0,
+        ..FoliageSway::default()
+    }
+}
+
+/// One camera-facing card. The eye sits on +Z, so this quad covers the 1920×1080 view.
+fn covering_card() -> (Vec<LabVertex>, Vec<u32>) {
+    let normal = [0.0, 0.0, 1.0];
+    let mut vertices = Vec::new();
+    for (position, uv) in [
+        ([-3.2, -2.2, 0.0], [0.0, 1.0]),
+        ([3.2, -2.2, 0.0], [1.0, 1.0]),
+        ([3.2, 2.2, 0.0], [1.0, 0.0]),
+        ([-3.2, 2.2, 0.0], [0.0, 0.0]),
+    ] {
+        let mut vertex = LabVertex::from_pos_normal_uv(position, normal, uv);
+        // Alpha below 1 so the lit path's occlusion term is live. The card stays opaque.
+        vertex.color = [0.2, 0.55, 0.15, 0.72];
+        vertices.push(vertex);
+    }
+    (vertices, vec![0, 1, 2, 0, 2, 3])
+}
+
+fn leaf_scene(graph: regia_render::SurfaceGraph) -> LabScene {
+    let (vertices, indices) = covering_card();
+    LabScene {
+        width: LEAF_DRAW_W,
+        height: LEAF_DRAW_H,
+        eye: [0.0, 0.0, 3.0],
+        target: [0.0, 0.0, 0.0],
+        fov_y: 0.9,
+        near: 0.05,
+        far: 30.0,
+        depth_prepass: false,
+        directional_shadows: false,
+        ibl: false,
+        exposure_ev: 12.0,
+        ambient_lux: 2_000.0,
+        double_sided: true,
+        post: None,
+        directional: DirectionalLightUniform::new([0.0, -0.15, -1.0], [1.0, 1.0, 1.0], 40_000.0),
+        local_lights: Vec::new(),
+        materials: vec![LabMaterial {
+            base_color: [0.15, 0.45, 0.12, 1.0],
+            roughness: 0.6,
+            double_sided: true,
+            surface_graph: Some(Arc::new(graph)),
+            ..LabMaterial::default()
+        }],
+        meshes: vec![LabMesh {
+            vertices,
+            indices,
+            ..LabMesh::unskinned()
+        }],
+    }
+}
+
+fn leaf_frame(
+    renderer: &mut FrameRenderer,
+    device: &RenderDevice,
+    scene: &regia_render::FrameScene<'_>,
+) -> Vec<u8> {
+    renderer.set_foliage_wind(Some([0.0, 0.0]));
+    renderer.set_material_clock(1.0, 1.0);
+    match renderer.render_offscreen(device, scene) {
+        Ok(frame) => frame.pixels,
+        Err(err) => panic!("leaf frame: {err}"),
+    }
+}
+
+/// p50, p95 and the count of finite positive samples. Index is `pct * (n - 1) / 100`.
+fn percentiles(values: &[f32]) -> (f32, f32, usize) {
+    let mut kept: Vec<f32> = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    assert!(!kept.is_empty(), "no positive GPU time samples");
+    let n = kept.len();
+    kept.sort_by(f32::total_cmp);
+    let at = |pct: usize| kept[(pct * (n - 1)) / 100];
+    (at(50), at(95), n)
+}
+
+/// Draw cost of the leaf surface against the standard foliage surface.
+///
+/// `off` draws [`FOLIAGE_SURFACE`]. `on` draws [`FOLIAGE_LEAF_SURFACE`] with the card puff and
+/// the two-sided strength set. Shadows, the depth prepass and image-based lighting stay off, so
+/// the forward pass is the colour draw of one full-frame card. The test prints p50 and p95 and
+/// does not assert a time budget. Run it on a card that supports timestamp queries.
+#[test]
+#[ignore = "prints leaf-surface forward percentiles; no time budget"]
+fn bench_leaf_surface_draw_cost() {
+    let device = device();
+    let info = device.adapter.get_info();
+    let kind = format!("{:?}", info.device_type);
+    println!("leaf-surface adapter {} ({kind}, {:?})", info.name, info.backend);
+    assert!(
+        kind.contains("Discrete") && info.name.contains("5080"),
+        "this print is the discrete 5080 draw; got {} ({kind})",
+        info.name
+    );
+
+    let sway = still_sway();
+    let off_lab = leaf_scene(sway.graph(FOLIAGE_SURFACE));
+    let mut on_graph = sway.graph(FOLIAGE_LEAF_SURFACE);
+    sway.apply_leaf_light(&mut on_graph, LEAF_LIGHT_PUFF, LEAF_LIGHT_STRENGTH);
+    let on_lab = leaf_scene(on_graph);
+    let off_scene = off_lab.as_frame_scene_with_quality(FrameQuality::LAB);
+    let on_scene = on_lab.as_frame_scene_with_quality(FrameQuality::LAB);
+
+    let mut off = FrameRenderer::new();
+    let mut on = FrameRenderer::new();
+    off.set_gpu_timing(&device, true);
+    on.set_gpu_timing(&device, true);
+
+    let _ = leaf_frame(&mut off, &device, &off_scene);
+    let _ = leaf_frame(&mut on, &device, &on_scene);
+    off.settle_material_graphs();
+    on.settle_material_graphs();
+    assert_eq!(
+        off.material_graph_readiness(&off_lab.materials[0]),
+        GraphReadiness::Ready,
+        "standard foliage surface"
+    );
+    assert_eq!(
+        on.material_graph_readiness(&on_lab.materials[0]),
+        GraphReadiness::Ready,
+        "leaf surface"
+    );
+
+    // A few frames after settle so the timestamp queue holds the real pipelines.
+    for _ in 0..4 {
+        let _ = leaf_frame(&mut off, &device, &off_scene);
+        let _ = leaf_frame(&mut on, &device, &on_scene);
+    }
+    let off_pixels = leaf_frame(&mut off, &device, &off_scene);
+    let on_pixels = leaf_frame(&mut on, &device, &on_scene);
+    let moved = differing(&off_pixels, &on_pixels, 0);
+    assert!(
+        moved > 100,
+        "turning the leaf surface on must change the image: {moved} pixels"
+    );
+
+    let mut off_forward = Vec::with_capacity(LEAF_DRAW_FRAMES);
+    let mut on_forward = Vec::with_capacity(LEAF_DRAW_FRAMES);
+    let mut off_frame = Vec::with_capacity(LEAF_DRAW_FRAMES);
+    let mut on_frame = Vec::with_capacity(LEAF_DRAW_FRAMES);
+    for _ in 0..LEAF_DRAW_FRAMES {
+        let _ = leaf_frame(&mut off, &device, &off_scene);
+        let off_gpu = off.gpu_timings();
+        off_forward.push(off_gpu.forward_ms);
+        off_frame.push(off_gpu.frame_ms);
+        let _ = leaf_frame(&mut on, &device, &on_scene);
+        let on_gpu = on.gpu_timings();
+        on_forward.push(on_gpu.forward_ms);
+        on_frame.push(on_gpu.frame_ms);
+    }
+
+    let report = |label: &str, forward: &[f32], frame: &[f32]| {
+        let (p50, p95, n) = percentiles(forward);
+        let (frame_p50, frame_p95, _) = percentiles(frame);
+        println!(
+            "FOLIAGE_LEAF_SURFACE {label}: {LEAF_DRAW_W}x{LEAF_DRAW_H} one card, forward p50 {p50:.4} ms p95 {p95:.4} ms, frame p50 {frame_p50:.4} ms p95 {frame_p95:.4} ms, n={n}"
+        );
+        (p50, p95)
+    };
+    let (off_p50, _) = report("before=off", &off_forward, &off_frame);
+    let (on_p50, _) = report("after=on", &on_forward, &on_frame);
+    println!(
+        "FOLIAGE_LEAF_SURFACE delta forward p50 {:.4} ms (on - off)",
+        on_p50 - off_p50
+    );
 }

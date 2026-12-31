@@ -42,7 +42,7 @@ use super::picker_links::{PickerLinks, PickerRequest};
 use crate::command::{EditorCommand, UndoStack};
 use crate::data_asset::DataAssetDoc;
 use crate::data_panels::PanelError;
-use crate::doc_autosave::{DocAutosaveRegistry, DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocAutosaveRegistry, DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 use crate::viewport_agent::Handler;
 
 /// The document autosave and Save all kind of inline asset documents.
@@ -267,6 +267,29 @@ pub fn doc_key(root: &Path, rel: &str) -> DocKey {
     DocKey::new(KIND, Some(&root.join(rel)))
 }
 
+/// The open documents, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open: open_docs,
+    file_text: None,
+};
+
+fn open_docs(world: &World) -> Vec<OpenDoc> {
+    let (Some(docs), Some(root)) = (
+        world.get_resource::<InlineAssetDocs>(),
+        crate::mesh_source::project_root(world),
+    ) else {
+        return Vec::new();
+    };
+    docs.docs
+        .keys()
+        .map(|rel| OpenDoc {
+            key: doc_key(&root, rel),
+            session: None,
+        })
+        .collect()
+}
+
 /// Reads the document at `rel` from disk.
 fn load(
     root: &Path,
@@ -297,7 +320,7 @@ fn load(
             data: Some(data),
         });
     }
-    let text = std::fs::read_to_string(&full)
+    let text = regia_agent::confined_fs::read_to_string(&full)
         .map_err(|e| err("asset_inline_not_found", format!("cannot read {rel}: {e}")))?;
     let (value, canonical) = decode_text(kind, &text)?;
     Ok(InlineDoc {
@@ -866,6 +889,24 @@ fn provider_snapshot(world: &World) -> Vec<DocSnapshot> {
         .collect()
 }
 
+/// Snapshots every open inline asset document (`.material.ron`, `.physmat.ron`, `.data.ron`),
+/// clean or dirty, for project history markers (`crate::history_markers`).
+pub(crate) fn snapshot_all_open(world: &World) -> Vec<DocSnapshot> {
+    let (Some(root), Some(docs)) = (
+        crate::mesh_source::project_root(world),
+        world.get_resource::<InlineAssetDocs>(),
+    ) else {
+        return Vec::new();
+    };
+    docs.docs
+        .iter()
+        .map(|(rel, doc)| DocSnapshot {
+            key: doc_key(&root, rel),
+            bytes: doc.text.as_bytes().to_vec(),
+        })
+        .collect()
+}
+
 /// Reopens an autosaved data asset, material or physics material as an inline document with
 /// unsaved edits (a data asset's value is rebuilt through the registry, KI-ED-029).
 fn provider_restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> {
@@ -904,7 +945,7 @@ fn provider_restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(),
     }
     let (value, canonical) = decode_text(kind, text).map_err(|e| e.message)?;
     // The file's own text is the clean state; a missing or unreadable file keeps the doc dirty.
-    let saved = std::fs::read_to_string(root.join(&rel))
+    let saved = regia_agent::confined_fs::read_to_string(root.join(&rel))
         .ok()
         .and_then(|disk| decode_text(kind, &disk).ok())
         .map(|(_, text)| text)
@@ -1044,7 +1085,7 @@ fn value_ui(
         }
         Value::String(text) => {
             let mut text = text.clone();
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(180.0));
+            let response = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(180.0));
             let response = crate::a11y_audit::name(response, egui::WidgetType::TextEdit, &spoken);
             if response.lost_focus() {
                 *seal = true;

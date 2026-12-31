@@ -276,8 +276,10 @@ fn shade(
     if k == kind::SEGMENT {
         let (a, b) = ([geo[0], geo[1]], [geo[2], geo[3]]);
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = (dx * dx + dy * dy).sqrt().max(0.0001);
-        let dir = [dx / len, dy / len];
+        let len = (dx * dx + dy * dy).sqrt();
+        // A segment this short is a point: a disc with round caps, else nothing.
+        let point = len <= 1.0e-6;
+        let dir = if point { [1.0, 0.0] } else { [dx / len, dy / len] };
         let rel = [p[0] - a[0], p[1] - a[1]];
         let along = rel[0] * dir[0] + rel[1] * dir[1];
         let across = rel[0] * -dir[1] + rel[1] * dir[0];
@@ -285,6 +287,8 @@ fn shade(
         let cov = if params[2] > 0.5 {
             let t = along.clamp(0.0, len);
             (hw - ((along - t).powi(2) + across * across).sqrt() + 0.5).clamp(0.0, 1.0)
+        } else if point {
+            0.0
         } else {
             let side = (hw - across.abs() + 0.5).clamp(0.0, 1.0);
             let ends = (along + 0.5).clamp(0.0, 1.0) * (len - along + 0.5).clamp(0.0, 1.0);

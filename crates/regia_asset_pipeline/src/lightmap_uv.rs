@@ -31,6 +31,7 @@
 
 mod atlas_layout;
 mod unwrap_meshlets;
+mod uv2_validate;
 
 use std::collections::HashMap;
 
@@ -42,6 +43,9 @@ use regia_core::glam::{DVec2, Vec3};
 pub use unwrap_meshlets::{
     SourceAttributes, chart_of_each_vertex, cluster_triangles_across_charts, meshlets_for_unwrap,
 };
+pub use uv2_validate::{LIGHTMAP_UV_OVERLAP_CODE, Uv2Overlap, find_uv2_overlap, validate_authored_uv2};
+
+use crate::atlas::AtlasBackend;
 
 /// Cosine of the largest angle a member's normal may have to its chart's final normal.
 const EJECT_COS: f32 = 0.087_155_74; // cos 85°
@@ -68,6 +72,9 @@ pub struct LightmapUvSettings {
     /// Most atlas pages the layout may open before it lowers the density (ADR-3300; 1 = one
     /// atlas, as before pages existed; at most `MAX_LIGHTMAP_PAGES`).
     pub max_pages: u32,
+    /// The code that makes the charts of [`build_atlas_layout`] (`book/agents/atlas.md`).
+    /// [`build_lightmap_layout`] makes its own charts and does not read it.
+    pub backend: AtlasBackend,
 }
 
 impl Default for LightmapUvSettings {
@@ -79,6 +86,7 @@ impl Default for LightmapUvSettings {
             max_chart_angle_deg: 60.0,
             min_chart_texels: 2,
             max_pages: 1,
+            backend: AtlasBackend::default(),
         }
     }
 }
@@ -689,23 +697,36 @@ struct MeshLayout {
 }
 
 /// Each chart's rectangle at `density`: its interior (at least `min_chart_texels` a side) plus
-/// `padding` gutter texels on every side.
-fn chart_rects(charts: &[Chart], density: f64, s: &LightmapUvSettings) -> Vec<PackRect> {
-    let side = |e: f64| ((e * density).ceil() as u32).max(s.min_chart_texels);
+/// `padding` gutter texels on every side. `None` when a chart's rectangle alone is wider or taller
+/// than the largest atlas (or its size is not a number): no packing can hold it.
+fn chart_rects(charts: &[Chart], density: f64, s: &LightmapUvSettings) -> Option<Vec<PackRect>> {
+    let side = |extent: f64| {
+        let texels = (extent * density).ceil();
+        if texels.is_nan() || texels > f64::from(s.max_atlas) {
+            return None;
+        }
+        // In range, so the cast keeps the value.
+        (texels as u32)
+            .max(s.min_chart_texels)
+            .checked_add(s.padding.checked_mul(2)?)
+            .filter(|&t| t <= s.max_atlas)
+    };
     charts
         .iter()
         .enumerate()
-        .map(|(id, c)| PackRect {
-            w: side(c.extent[0]) + 2 * s.padding,
-            h: side(c.extent[1]) + 2 * s.padding,
-            id,
+        .map(|(id, c)| {
+            Some(PackRect {
+                w: side(c.extent[0])?,
+                h: side(c.extent[1])?,
+                id,
+            })
         })
         .collect()
 }
 
 fn layout_mesh(charts: &[Chart], density: f64, s: &LightmapUvSettings) -> Option<MeshLayout> {
     let pad = s.padding;
-    let rects = chart_rects(charts, density, s);
+    let rects = chart_rects(charts, density, s)?;
     let total: f64 = rects.iter().map(|r| f64::from(r.w) * f64::from(r.h)).sum();
     let widest = rects.iter().map(|r| r.w).max().unwrap_or(1);
     let width = ((total / FILL_TARGET).sqrt().ceil() as u32).max(widest);
@@ -1158,7 +1179,7 @@ mod tests {
         let charts = generate_charts(&input("cube", &p, &i), &s).expect("charts");
         let m = layout_mesh(&charts, 4.0, &s).expect("mesh layout");
         // Each face: 4 m × 4 texels/m = 16 interior texels + 2 × 2 gutter.
-        let rects = chart_rects(&charts, 4.0, &s);
+        let rects = chart_rects(&charts, 4.0, &s).expect("rects");
         for r in &rects {
             assert_eq!([r.w, r.h], [20, 20]);
         }
@@ -1247,6 +1268,11 @@ mod tests {
             ..LightmapUvSettings::default()
         };
         let e = build_lightmap_layout(&[input("dust", &p, &idx)], &tiny).expect_err("full");
+        assert_eq!(e.code, "lightmap_uv_atlas_full");
+        // A chart whose texel size does not fit 32 bits is refused the same way, not wrapped.
+        let p = [[0.0, 0.0, 0.0], [6.0e8, 0.0, 0.0], [0.0, 6.0e8, 0.0]];
+        let e = build_lightmap_layout(&[input("huge", &p, &[0, 1, 2])], &LightmapUvSettings::default())
+            .expect_err("too large");
         assert_eq!(e.code, "lightmap_uv_atlas_full");
     }
 
@@ -1370,5 +1396,123 @@ mod tests {
         assert_eq!(kept, [0, 1]);
         assert_eq!(n, Vec3::Y);
         assert_eq!(chart_of[2], None);
+    }
+
+    fn glb_quad_with_optional_uv2(include_uv2: bool) -> Vec<u8> {
+        let mut bin = Vec::new();
+        for p in [
+            [0.0f32, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0],
+        ] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for uv0 in [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+            for c in uv0 {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut views = vec![
+            serde_json::json!({"buffer": 0, "byteOffset": 0, "byteLength": 48}),
+            serde_json::json!({"buffer": 0, "byteOffset": 48, "byteLength": 32}),
+        ];
+        let mut accessors = vec![
+            serde_json::json!({
+                "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [2.0, 0.0, 2.0]
+            }),
+            serde_json::json!({"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"}),
+        ];
+        let mut attrs = serde_json::json!({"POSITION": 0, "TEXCOORD_0": 1});
+        if include_uv2 {
+            let offset = bin.len();
+            for uv2 in [[0.1f32, 0.2], [0.8, 0.2], [0.8, 0.9], [0.1, 0.9]] {
+                for c in uv2 {
+                    bin.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            views.push(serde_json::json!({"buffer": 0, "byteOffset": offset, "byteLength": 32}));
+            accessors.push(
+                serde_json::json!({"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"}),
+            );
+            attrs["TEXCOORD_1"] = serde_json::json!(2);
+        }
+        let idx_offset = bin.len();
+        for idx in [0u16, 2, 1, 0, 3, 2] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        views.push(serde_json::json!({"buffer": 0, "byteOffset": idx_offset, "byteLength": 12}));
+        let idx_accessor = accessors.len();
+        accessors.push(serde_json::json!({
+            "bufferView": views.len() - 1, "componentType": 5123, "count": 6, "type": "SCALAR"
+        }));
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let gltf = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Floor", "mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": attrs, "indices": idx_accessor}]}],
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": views,
+            "accessors": accessors
+        });
+        let mut json_bytes = serde_json::to_vec(&gltf).expect("json");
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn kib_asset_cooked_lightmap_cooked_mesh_retains_authored_uv2() {
+        let import = |with_uv2: bool| {
+            let glb = glb_quad_with_optional_uv2(with_uv2);
+            let res = crate::gltf_import::import_gltf_glb_bytes(
+                &glb,
+                regia_asset::AssetId::NIL,
+                crate::Forward::Keep,
+                crate::host_platform(),
+                crate::TextureCookQuality::Low,
+            )
+            .expect("import glb");
+            res.primary_mesh.to_postcard().expect("postcard")
+        };
+        let with_uv2 = import(true);
+        let without_uv2 = import(false);
+        assert_ne!(
+            with_uv2, without_uv2,
+            "cooked mesh payload must store authored TEXCOORD_1 rather than discarding it"
+        );
+        // Decode both cooked meshes and verify UV0 is preserved and authored UV2 survives.
+        let decoded_with = regia_asset::CookedMesh::from_postcard(&with_uv2)
+            .expect("decode with uv2")
+            .to_cpu_mesh()
+            .expect("cpu with uv2");
+        let decoded_without = regia_asset::CookedMesh::from_postcard(&without_uv2)
+            .expect("decode without uv2")
+            .to_cpu_mesh()
+            .expect("cpu without uv2");
+        assert_eq!(decoded_with.uvs, decoded_without.uvs, "UV0 preserved");
+        assert!(decoded_without.uv1.is_empty());
+        assert_eq!(decoded_with.uv1.len(), decoded_with.positions.len());
+        validate_authored_uv2("Floor", &decoded_with.uv1, &decoded_with.indices)
+            .expect("cooked UV2 validates without overlap");
     }
 }

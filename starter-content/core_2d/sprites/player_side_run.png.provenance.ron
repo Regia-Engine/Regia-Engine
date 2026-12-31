@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_side_run.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 101,
+        params_hash: "b3:a537253c756a149805b29dacf597e9cc37b672fc7592590fda851e7a0a014569",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:a349e7a2345f57f0fbff490058905ad917e6c103d424ce79b155892f316926b3",
+)

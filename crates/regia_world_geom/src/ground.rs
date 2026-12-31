@@ -571,7 +571,7 @@ impl regia_phys_core::geom::tri_source::TriangleSource for GroundLattice<'_> {
             return;
         }
         let clamp_cell = |v: f32, pad: i64| -> u32 {
-            let est = ((v - self.x_first) / self.pitch_m).floor() as i64 + pad;
+            let est = (((v - self.x_first) / self.pitch_m).floor() as i64).saturating_add(pad);
             est.clamp(0, (cells - 1) as i64) as u32
         };
         let i_min = clamp_cell(aabb.lower.x, -1);
@@ -579,42 +579,56 @@ impl regia_phys_core::geom::tri_source::TriangleSource for GroundLattice<'_> {
         let j_min = clamp_cell(aabb.lower.z, -1);
         let j_max = clamp_cell(aabb.upper.z, 1);
         let per_side = self.lattice.tiles_per_side();
+        let first = self.tile_of_cell(i_min, j_min);
+        let last = self.tile_of_cell(i_max, j_max);
+        let (a_min, a_max) = (first % per_side, last % per_side);
 
-        for j in j_min..=j_max {
-            for i in i_min..=i_max {
-                let tile = self.tile_of_cell(i, j);
-                let level = self.tile_level(tile);
-                if level > 0 {
-                    let step = 1u32 << level;
-                    let (a, b) = (tile % per_side, tile / per_side);
-                    let (tx0, _) = self.lattice.tile_cells(a);
-                    let (tz0, _) = self.lattice.tile_cells(b);
-                    if !((i - tx0).is_multiple_of(step) && (j - tz0).is_multiple_of(step)) {
+        // A coarse cell is filed under its origin, up to `step - 1` cells west and south of the
+        // cells it covers, so the walk starts at the origin of the coarse cell under the window's
+        // corner. Tile rows, then cell rows, then tile columns: the ids ascend.
+        for b in first / per_side..=last / per_side {
+            let (tz0, tz1) = self.lattice.tile_cells(b);
+            let below = j_min.saturating_sub(tz0);
+            let j_start = (a_min..=a_max)
+                .map(|a| {
+                    let step = 1u32 << self.tile_level(b * per_side + a);
+                    tz0 + below / step * step
+                })
+                .min()
+                .unwrap_or(tz0);
+            for j in j_start..tz1.min(j_max + 1) {
+                for a in a_min..=a_max {
+                    let step = 1u32 << self.tile_level(b * per_side + a);
+                    if !(j - tz0).is_multiple_of(step) || j + step <= j_min {
                         continue;
                     }
-                }
-                let Some(tris) = self.cell_triangles(i, j) else {
-                    continue;
-                };
-                let cell_idx = j * cells + i;
-                for (t_idx, (raw, is_cut)) in tris.into_iter().enumerate() {
-                    if is_cut {
-                        continue;
-                    }
-                    let vertices = [
-                        Vec3::new(raw[0][0], raw[0][1], raw[0][2]),
-                        Vec3::new(raw[1][0], raw[1][1], raw[1][2]),
-                        Vec3::new(raw[2][0], raw[2][1], raw[2][2]),
-                    ];
-                    if aabb_overlaps_triangle(aabb, vertices)
-                        && !visit(SourceTriangle {
-                            id: 2 * cell_idx + t_idx as u32,
-                            vertices,
-                            edge_flags: 0,
-                            material: 0,
-                        })
-                    {
-                        return;
+                    let (tx0, tx1) = self.lattice.tile_cells(a);
+                    let i_start = tx0 + i_min.saturating_sub(tx0) / step * step;
+                    for i in (i_start..tx1.min(i_max + 1)).step_by(step as usize) {
+                        let Some(tris) = self.cell_triangles(i, j) else {
+                            continue;
+                        };
+                        let cell_idx = j * cells + i;
+                        for (t_idx, (raw, is_cut)) in tris.into_iter().enumerate() {
+                            if is_cut {
+                                continue;
+                            }
+                            let vertices = [
+                                Vec3::new(raw[0][0], raw[0][1], raw[0][2]),
+                                Vec3::new(raw[1][0], raw[1][1], raw[1][2]),
+                                Vec3::new(raw[2][0], raw[2][1], raw[2][2]),
+                            ];
+                            if aabb_overlaps_triangle(aabb, vertices)
+                                && !visit(SourceTriangle {
+                                    id: 2 * cell_idx + t_idx as u32,
+                                    vertices,
+                                    edge_flags: 0,
+                                    material: 0,
+                                })
+                            {
+                                return;
+                            }
+                        }
                     }
                 }
             }

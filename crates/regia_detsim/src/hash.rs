@@ -632,6 +632,15 @@ impl<const N: usize> SystemRing<N> {
         self.rows.is_empty()
     }
 
+    /// Borrow retained canonical rows and their validity flags, including across a deque wrap.
+    /// A local replay can use the full history without copying a wire-sized window.
+    pub(crate) fn rows_from(&self, start: u64) -> impl Iterator<Item = (&TraceRow<N>, bool)> {
+        self.rows
+            .iter()
+            .zip(self.partial.iter().copied())
+            .skip_while(move |(row, _)| row.tick < start)
+    }
+
     /// The rows with `to - count < tick <= to`, oldest first, at most [`MAX_TRACE_ROWS`].
     pub fn window(&self, to: u64, count: usize) -> Vec<TraceRow<N>> {
         let count = count.min(MAX_TRACE_ROWS);

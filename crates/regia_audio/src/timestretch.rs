@@ -80,14 +80,14 @@ pub fn check_rate(rate: f32) -> Result<f32, TimeStretchError> {
 }
 
 /// Where the core reads its input.
-trait Source {
+pub(crate) trait Source {
     /// The frame at `index` (silence outside the source unless it loops).
     fn frame(&self, index: i64) -> Frame;
 }
 
-struct SliceSource<'a> {
-    frames: &'a [Frame],
-    looping: bool,
+pub(crate) struct SliceSource<'a> {
+    pub(crate) frames: &'a [Frame],
+    pub(crate) looping: bool,
 }
 
 impl Source for SliceSource<'_> {
@@ -107,23 +107,44 @@ impl Source for SliceSource<'_> {
     }
 }
 
+/// Reads `frames` backward starting just before `start`: index `0` maps to `start - 1`,
+/// index `k` maps to `start - 1 - k`, and negative indices (used by WSOLA's startup overlap)
+/// map to frames immediately after `start - 1`.
+pub(crate) struct ReversedSliceSource<'a> {
+    pub(crate) frames: &'a [Frame],
+    pub(crate) start: i64,
+}
+
+impl Source for ReversedSliceSource<'_> {
+    #[inline]
+    fn frame(&self, index: i64) -> Frame {
+        let len = self.frames.len() as i64;
+        let src = self.start.saturating_sub(1).saturating_sub(index);
+        if (0..len).contains(&src) {
+            self.frames[src as usize]
+        } else {
+            Frame::ZERO
+        }
+    }
+}
+
 /// The WSOLA state: the overlap accumulator and the input positions. Allocation-free after
 /// [`Wsola::new`].
-struct Wsola {
+pub(crate) struct Wsola {
     window: Vec<f32>,
     /// Overlap accumulator, one window long.
     acc: Vec<Frame>,
     /// Input start of the previous segment.
-    prev: i64,
+    pub(crate) prev: i64,
     /// Nominal input position of the next segment.
-    pos: f64,
+    pub(crate) pos: f64,
     /// Search step of the coarse pass (1: exhaustive).
     coarse_step: usize,
 }
 
 impl Wsola {
     /// A core whose first output hop is the input from `start` on (see the module docs).
-    fn new(start: f64, coarse_step: usize, source: &dyn Source) -> Self {
+    pub(crate) fn new(start: f64, coarse_step: usize, source: &dyn Source) -> Self {
         let window: Vec<f32> = (0..WSOLA_WINDOW)
             .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / WSOLA_WINDOW as f32).cos())
             .collect();
@@ -139,7 +160,7 @@ impl Wsola {
     }
 
     /// Restarts in place (no allocation) so the next output hop is the input from `start` on.
-    fn restart(&mut self, start: f64, source: &dyn Source) {
+    pub(crate) fn restart(&mut self, start: f64, source: &dyn Source) {
         self.prev = start.round() as i64 - WSOLA_HOP as i64;
         self.pos = start;
         // The virtual segment one hop before the start: its falling half meets the first real
@@ -196,7 +217,7 @@ impl Wsola {
 
     /// Produces the next [`WSOLA_HOP`] output frames into `out` and advances the input by
     /// `rate × hop`.
-    fn next_hop(&mut self, source: &dyn Source, rate: f32, out: &mut [Frame]) {
+    pub(crate) fn next_hop(&mut self, source: &dyn Source, rate: f32, out: &mut [Frame]) {
         let nominal = self.pos.round() as i64;
         let start = self.search(source, nominal);
         for (n, slot) in self.acc.iter_mut().enumerate() {

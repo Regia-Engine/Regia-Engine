@@ -1099,6 +1099,7 @@ pub fn hitch_report(frames: &[FrameSample]) -> HitchReport {
             cpu_ms: s.cpu_ms,
             gpu_ms: s.gpu_ms,
             counters: s.counters(),
+            ..Default::default()
         })
         .collect();
     let mut report = HitchReport::new(&hitch_frames, HitchTargets::SPEC);
@@ -1259,7 +1260,8 @@ pub fn package_build_info() -> Option<String> {
     (text.len() < 64 * 1024).then_some(text)
 }
 
-/// The CPU model name: `/proc/cpuinfo` on Linux and Android, `PROCESSOR_IDENTIFIER` on Windows.
+/// The CPU model name: `/proc/cpuinfo` on Linux and Android, `PROCESSOR_IDENTIFIER` on Windows, the
+/// `hw.model` sysctl on FreeBSD.
 #[must_use]
 pub fn cpu_model() -> String {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1281,7 +1283,11 @@ pub fn cpu_model() -> String {
     {
         regia_core::brand::env_var("PROCESSOR_IDENTIFIER").unwrap_or_default()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows")))]
+    #[cfg(target_os = "freebsd")]
+    {
+        regia_platform::OsInfo::detect().cpu_model
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows)))]
     {
         String::new()
     }

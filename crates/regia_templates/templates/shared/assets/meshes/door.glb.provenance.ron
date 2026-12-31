@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/meshes/door.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen",
+        seed: 0,
+        params_hash: "b3:e4dd25104cc082706537049172c473387bfbd032f879be0573533b3b3ce862a5",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:38a64f3bad06505240b7f7de6bde62d5ec9dcc7fdcfe73d50b9bc973127cf932",
+)

@@ -85,11 +85,12 @@ pub(crate) struct PassDecl<'a> {
 /// Index of `slot` in [`FrameGraph::slot_order`].
 pub(crate) fn slot_index(slot: GraphSlot) -> usize {
     match slot {
-        GraphSlot::AfterOpaque => 0,
-        GraphSlot::AfterTransparent => 1,
-        GraphSlot::BeforePost => 2,
-        GraphSlot::AfterPost => 3,
-        GraphSlot::Overlay => 4,
+        GraphSlot::BeforeBlended => 0,
+        GraphSlot::AfterOpaque => 1,
+        GraphSlot::AfterTransparent => 2,
+        GraphSlot::BeforePost => 3,
+        GraphSlot::AfterPost => 4,
+        GraphSlot::Overlay => 5,
     }
 }
 
@@ -100,7 +101,7 @@ pub(crate) struct FrameGraph {
     /// Per node: the registered pass it stands for (index into the pass list).
     pass_of_node: Vec<Option<usize>>,
     /// Per slot ([`slot_index`]): the registered passes in the order the graph runs them.
-    slot_order: [Vec<usize>; 5],
+    slot_order: [Vec<usize>; 6],
     /// The live nodes' pipeline keys, each once, in execution order.
     warm_keys: Vec<&'static str>,
     /// The held built-in nodes and the slots in node order (ADR-4945): what
@@ -224,7 +225,7 @@ impl FrameGraph {
         if let Err(err) = &compiled {
             tracing::error!(target: "regia_render", "frame graph: {err}");
         }
-        let mut slot_order: [Vec<usize>; 5] = Default::default();
+        let mut slot_order: [Vec<usize>; 6] = Default::default();
         // A versioned graph runs in registration order, so every node keeps its place: the
         // slot lists follow the node order (culled registered passes included, see the module
         // docs).
@@ -516,7 +517,8 @@ pub(crate) enum FrameSite {
     VisbufferResolve,
     /// `subsurface_draws` and `subsurface_blur`.
     Subsurface,
-    /// `forward`, `oit_accum` (in its middle) and `oit_composite`.
+    /// `forward`, `oit_accum` (in its middle) and `oit_composite`; the `before_blended` slot
+    /// records inside it, between the opaque draws and the blended run ([`inner_slot_site`]).
     Forward,
     /// `rt_reflections` (optional, ADR-10115), `radiance_cache`, `ssgi` and `ssr`.
     ScreenSpace,
@@ -536,7 +538,47 @@ pub(crate) enum FrameSite {
     Slot(GraphSlot),
 }
 
-/// Most record sites a frame runs: one per [`FrameSite`] kind, each slot once.
+impl FrameSite {
+    /// The span of the CPU time spent recording this site (`render_into/encode/<site>`); the spans
+    /// of its passes nest inside it.
+    pub(crate) fn span(self) -> tracing::Span {
+        match self {
+            Self::Shadows => tracing::info_span!("site_shadows"),
+            Self::ClusterProbes => tracing::info_span!("site_cluster_probes"),
+            Self::DepthPasses => tracing::info_span!("site_depth_passes"),
+            Self::ScreenOcclusion => tracing::info_span!("site_screen_occlusion"),
+            Self::ManyLightSampling => tracing::info_span!("site_many_light_sampling"),
+            Self::VisbufferResolve => tracing::info_span!("site_visbuffer_resolve"),
+            Self::Subsurface => tracing::info_span!("site_subsurface"),
+            Self::Forward => tracing::info_span!("site_forward"),
+            Self::ScreenSpace => tracing::info_span!("site_screen_space"),
+            Self::Outdoor => tracing::info_span!("site_outdoor"),
+            Self::Temporal => tracing::info_span!("site_temporal"),
+            Self::TranslucentHdr => tracing::info_span!("site_translucent_hdr"),
+            Self::PostStack => tracing::info_span!("site_post_stack"),
+            Self::TranslucentLayers => tracing::info_span!("site_translucent_layers"),
+            Self::Overlays => tracing::info_span!("site_overlays"),
+            Self::Slot(_) => tracing::info_span!("site_slot"),
+        }
+    }
+}
+
+/// The built-in record site a slot records inside, when it has no site of its own: the
+/// `before_blended` passes run from the forward pass's hook, between its opaque draws and its
+/// blended run, so the chain `forward`, `before_blended`, `oit_accum` stays one forward site.
+pub(crate) const fn inner_slot_site(slot: GraphSlot) -> Option<FrameSite> {
+    match slot {
+        GraphSlot::BeforeBlended => Some(FrameSite::Forward),
+        GraphSlot::AfterOpaque
+        | GraphSlot::AfterTransparent
+        | GraphSlot::BeforePost
+        | GraphSlot::AfterPost
+        | GraphSlot::Overlay => None,
+    }
+}
+
+/// Most record sites a frame runs: one per [`FrameSite`] kind, each slot with a site of its own
+/// once ([`inner_slot_site`]).
 pub(crate) const MAX_SITES: usize = 20;
 
 /// What the frame dispatch saw of one built-in node this frame.
@@ -659,14 +701,25 @@ impl FrameDispatch {
     }
 
     /// Folds the graph's chain into record sites: consecutive nodes of one site are one site, each
-    /// slot is its own. A node whose site already ran earlier in the chain cannot be recorded by
-    /// its record function in that order: the sites are refused (none kept) and `Err` names it.
+    /// slot is its own, and a slot that records inside a built-in site ([`inner_slot_site`]) folds
+    /// into that site when it follows it. A node whose site already ran earlier in the chain cannot
+    /// be recorded by its record function in that order: the sites are refused (none kept) and
+    /// `Err` names it.
     fn place_sites(&mut self, chain: &[ChainStep]) -> Result<(), BuiltinNode> {
         self.site_count = 0;
         for step in chain {
             let (site, node) = match *step {
                 ChainStep::Node(node) => (node.site(), Some(node)),
-                ChainStep::Slot(slot) => (FrameSite::Slot(slot), None),
+                ChainStep::Slot(slot) => match inner_slot_site(slot) {
+                    Some(host) if self.site_count > 0 && self.sites[self.site_count - 1] == host => {
+                        continue;
+                    }
+                    Some(_) => {
+                        self.site_count = 0;
+                        return Err(BuiltinNode::Shadows);
+                    }
+                    None => (FrameSite::Slot(slot), None),
+                },
             };
             if node.is_some() && self.site_count > 0 && self.sites[self.site_count - 1] == site {
                 continue;
@@ -1599,6 +1652,7 @@ mod tests {
         assert_eq!(
             graph.warm_keys(),
             &[
+                "glass_caustics",
                 "blue_noise",
                 "sun_shadow_trace",
                 "restir_di",
@@ -1693,6 +1747,62 @@ mod tests {
         assert_eq!(&sites[..count], &SITES[..]);
         assert_eq!(graph.slot_order(GraphSlot::AfterOpaque), &[0]);
         assert_eq!(graph.slot_order(GraphSlot::AfterPost), &[1]);
+    }
+
+    /// The `before_blended` slot (ADR-16538) records inside the forward site: it sits between
+    /// `forward` and `oit_accum` in the chain, adds no site, and its passes version the color
+    /// the transparency composite reads after the opaque draws.
+    #[test]
+    fn before_blended_passes_record_inside_the_forward_site() {
+        let passes = [
+            decl("haze", GraphSlot::BeforeBlended, &["color", "depth"], &["color"]),
+            decl("tint", GraphSlot::AfterOpaque, &["color"], &["color"]),
+        ];
+        let graph = FrameGraph::build(&passes, FrameGraphOptions::default());
+        let mut dispatch = FrameDispatch::default();
+        dispatch.bind(&graph);
+        let (sites, count) = dispatch.sites();
+        assert_eq!(&sites[..count], &SITES[..]);
+        assert_eq!(graph.slot_order(GraphSlot::BeforeBlended), &[0]);
+        assert_eq!(graph.slot_order(GraphSlot::AfterOpaque), &[1]);
+        let at = |id: &str| {
+            graph
+                .graph
+                .nodes()
+                .iter()
+                .position(|node| node.id == id)
+                .unwrap_or_else(|| panic!("node `{id}`"))
+        };
+        assert!(at("forward") < at("haze"));
+        assert!(at("haze") < at("oit_accum"));
+        assert!(at("oit_composite") < at("tint"));
+        let chain = &graph.chain;
+        let slot_at = chain
+            .iter()
+            .position(|step| *step == ChainStep::Slot(GraphSlot::BeforeBlended))
+            .expect("the slot is in the chain");
+        assert_eq!(chain[slot_at - 1], ChainStep::Node(BuiltinNode::Forward));
+        assert_eq!(chain[slot_at + 1], ChainStep::Node(BuiltinNode::OitAccum));
+    }
+
+    /// A slot that records inside a built-in site is refused anywhere but right after that site.
+    #[test]
+    fn an_inner_slot_away_from_its_site_is_refused() {
+        let mut dispatch = FrameDispatch::default();
+        let chain = [
+            ChainStep::Node(BuiltinNode::Shadows),
+            ChainStep::Slot(GraphSlot::BeforeBlended),
+            ChainStep::Node(BuiltinNode::Forward),
+        ];
+        assert!(dispatch.place_sites(&chain).is_err());
+        assert_eq!(dispatch.sites().1, 0);
+        let chain = [
+            ChainStep::Node(BuiltinNode::Forward),
+            ChainStep::Slot(GraphSlot::BeforeBlended),
+            ChainStep::Node(BuiltinNode::OitAccum),
+        ];
+        assert_eq!(dispatch.place_sites(&chain), Ok(()));
+        assert_eq!(dispatch.sites().1, 1);
     }
 
     /// A site list the frame cannot run (a node whose site is not next) is refused at bind: the

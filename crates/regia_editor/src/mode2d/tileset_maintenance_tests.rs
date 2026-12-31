@@ -930,6 +930,37 @@ fn remap_undo_and_redo_update_the_open_map_of_the_file_they_restore() {
     assert!(!open_dirty(&world));
 }
 
+/// Opens `rel` of the project of `map` under another spelling of the same path.
+fn open_respelled(world: &mut World, map: &Path) -> PathBuf {
+    let folder = map.parent().expect("folder");
+    let respelled = folder.join("../maps").join(map.file_name().expect("file name"));
+    assert_ne!(respelled, map);
+    world
+        .resource_mut::<Mode2d>()
+        .load_map(&respelled, true)
+        .expect("opens");
+    respelled
+}
+
+/// A map that is open under another spelling of its path is still the open map: a remap step that
+/// replaces its file shows the new content, and one that changes it in memory does not skip it.
+#[test]
+fn remap_steps_find_the_open_map_under_another_spelling() {
+    let (a_path, b_path, mut world) = remapped_a_and_b("mode2d-maint-remap-respelled");
+    open_respelled(&mut world, &b_path);
+    call(&mut world, "editor.undo", json!({})).expect("undo");
+    assert_eq!(file_cells(&b_path), vec![1, 0, 0]);
+    assert_eq!(open_cells(&world), vec![1, 0, 0], "the open map shows its file");
+    assert!(!open_dirty(&world));
+
+    // A was the open map of the remap (its file still holds GID 1).
+    open_respelled(&mut world, &a_path);
+    assert_eq!(open_cells(&world), vec![1, 0, 0]);
+    call(&mut world, "editor.redo", json!({})).expect("redo");
+    assert_eq!(file_cells(&b_path), vec![2, 0, 0]);
+    assert_eq!(open_cells(&world), vec![2, 0, 0], "the open map takes the step");
+}
+
 #[test]
 fn remap_undo_keeps_the_file_of_an_open_map_with_unsaved_edits() {
     let (_a_path, b_path, mut world) = remapped_a_and_b("mode2d-maint-remap-open-dirty");
@@ -1320,11 +1351,32 @@ enum Op {
 
 thread_local! {
     /// The calls of one operation that fail, as an inclusive range counted per operation.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static FAIL_AT: Cell<Option<(Op, usize, usize)>> = const { Cell::new(None) };
     /// Calls of each operation since the last [`reset_faults`], in the order of [`Op`].
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CALLS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
     /// A file and the number of its read that answers changed bytes: a save by another process
     /// between two reads of the transaction.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CHANGE_AT_READ: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
 }
 

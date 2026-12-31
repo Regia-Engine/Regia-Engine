@@ -13,7 +13,10 @@ counts and limits them (master plan § 5.5a, ADR-2026):
    MobileLow and MobileHigh; Linux enumerates DesktopLow, DesktopHigh, DesktopUltra and Deck;
    Windows and macOS enumerate the three Desktop profiles. The list is `permutations.json` in
    the platform's cooked cache (`.regia/cooked/<platform>/`, format below). Two instances that
-   compile to the same code count once.
+   compile to the same code count once. A version 2 cooked graph (`COOKED_MATGRAPH_VERSION` 2)
+   stores one permutation per render-tier switch set and is drawn as its selected quality level's
+   permutation, so the list keys it by that permutation's code (`CookedMaterialGraph::active_code`),
+   the set the guard admits.
 2. **A budget per profile.** Each profile has a ceiling on graph pipelines and on the
    estimated cold compile time (no driver cache). The cook prints one line per profile:
 

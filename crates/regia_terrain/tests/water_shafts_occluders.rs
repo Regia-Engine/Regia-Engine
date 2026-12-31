@@ -87,6 +87,7 @@ fn camera(eye: [f32; 3], target: [f32; 3]) -> LayerCamera {
     LayerCamera {
         eye,
         target,
+        up: [0.0, 1.0, 0.0],
         fov_y: FOV,
         near: NEAR,
         far: FAR,
@@ -444,6 +445,34 @@ fn a_box_above_the_water_carves_its_shadow_out_of_the_shafts() {
     println!("in front: {outside} texels wholly clear, {lost} energy removed");
     assert!(outside >= 200, "only {outside} texels clear of the shadow");
     assert!(lost > 0.0, "the paths into the shadow lost no light");
+}
+
+/// The shadow map is the frame's, in its local space, while the bodies stay in the world (spec 78
+/// § 12.2): after a floating-origin rebase the deck still cuts the shafts under it.
+#[test]
+fn the_shadow_follows_a_floating_origin() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let total = |b: &[[f32; 4]]| b.iter().map(energy).sum::<f32>();
+    for offset in [[0.0f32; 3], [1024.0, 0.0, -512.0]] {
+        let mut body = clear_plane(shafts_on());
+        if let regia_terrain::WaterShape::Plane { center, .. } = &mut body.shape {
+            *center = offset;
+        }
+        let rig = rig(&device, &body, camera(SHADE_EYE, SHADE_TARGET), true);
+        rig.water.set_origin_offset(offset);
+        rig.water.set_sun_shadow(Some(shadow(&device, None)));
+        let clear = total(&rig.frame().0);
+        assert!(clear > 0.0, "origin {offset:?}: no shafts to cut");
+        for (name, caster) in [("deck", DECK), ("roof", ROOF)] {
+            rig.water.set_sun_shadow(Some(shadow(&device, Some(caster))));
+            let cut = total(&rig.frame().0);
+            println!("origin {offset:?}, {name}: {cut} of {clear}");
+            assert!(cut < 0.5 * clear, "origin {offset:?}: the {name} casts no shadow");
+        }
+    }
 }
 
 /// Whether the straight line from `q` to the sun meets the cave roof, for `q` and the points

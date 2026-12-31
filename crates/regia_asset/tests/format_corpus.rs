@@ -56,6 +56,33 @@ fn every_cooked_mesh_fixture_loads_round_trips_and_refuses_the_future() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// The curvature stream of a stored v4 file is `[k_t, k_b]` pairs of little-endian `f32`, one per vertex. The
+/// fixture was assembled by hand from the documented layout, so the reader and the writer are both checked against
+/// the document. A file without curvatures ends in front of the stream and keeps its bytes.
+#[test]
+fn the_v4_curvature_stream_is_pinned_and_a_file_without_one_keeps_its_bytes() {
+    let fixture = |name: &str| {
+        let path = format_corpus_support::corpus_dir().join("cooked-mesh").join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let curved = fixture("v4-curvature.fckd");
+    let (_, payload) = decode_cooked_file(&curved).expect("a cooked file");
+    let mesh = CookedMesh::from_postcard(payload).expect("a v4 mesh");
+    assert_eq!(mesh.curvatures(), [[1.0, 0.0], [2.0, -0.5], [-0.25, 4.0]]);
+    assert_eq!(
+        load(&curved).as_deref(),
+        Ok(curved.as_slice()),
+        "the writer keeps the documented bytes"
+    );
+
+    let plain = fixture("v4.fckd");
+    assert_eq!(load(&plain).as_deref(), Ok(plain.as_slice()));
+    let (_, plain_payload) = decode_cooked_file(&plain).expect("a cooked file");
+    assert_eq!(payload[..plain_payload.len()], *plain_payload);
+    let without = CookedMesh::from_postcard(plain_payload).expect("a v4 mesh");
+    assert!(without.stream_curvature.is_empty());
+}
+
 /// A small valid pak with a raw and an lz4 entry (the fixture of `tests/fuzz.rs`, built the same way), each with its
 /// FPAK v2 entry hash (ADR-10539).
 fn pak_fixture() -> Vec<u8> {

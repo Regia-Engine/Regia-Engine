@@ -2,6 +2,9 @@
 //! Session harness tests (spec 41 § 8, tests 14-16). The fake child is this test executable itself,
 //! re-run on `fake_child_entry`; its behavior comes from `REGIA_FAKE_MODE` (a role `env` entry).
 //! No wall-clock asserts and no sleeps as synchronization: waits are counted attempts that yield.
+//!
+//! The networked sessions at the end (§ 8 item 21) start real `regia_net` processes over loopback
+//! UDP: the child is `session_harness/net_child.rs`, entered through `net_child_entry`.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -15,6 +18,9 @@ use regia_cli::session::{
     SessionStatus, launch,
 };
 use serde_json::{Value, json};
+
+#[path = "session_harness/net_child.rs"]
+mod net_child;
 
 /// Entry point of the fake child. A normal test run has no `REGIA_FAKE_MODE`, so it returns at once.
 #[test]
@@ -89,6 +95,26 @@ fn fake_child_entry() {
                 std::fs::write(&marker, b"1").expect("marker");
                 std::process::exit(3);
             }
+            wait_for_stdin_close();
+        }
+        "dump_env" => {
+            let text = format!(
+                "REGIA_SESSION_RENDER={}\nREGIA_AGENT_DIR={}\nREGIA_SESSION_DRIVER={}\nREGIA_SESSION_LIMIT_FRAMES={}\n",
+                std::env::var("REGIA_SESSION_RENDER").unwrap_or_default(),
+                std::env::var("REGIA_AGENT_DIR").unwrap_or_default(),
+                std::env::var("REGIA_SESSION_DRIVER").unwrap_or_default(),
+                std::env::var("REGIA_SESSION_LIMIT_FRAMES").unwrap_or_default(),
+            );
+            std::fs::write(instance_dir.join("env.txt"), text).expect("env");
+            // Port 0 fails immediately on loopback without waiting for TCP SYN retries on Windows.
+            let endpoint = Endpoint {
+                url: "ws://127.0.0.1:0".into(),
+                pid: std::process::id(),
+                protocol: "0.1".into(),
+                token_file: String::new(),
+                app: "fake".into(),
+            };
+            regia_agent::endpoint::write(&agent_dir, &endpoint, "token").expect("publishes");
             wait_for_stdin_close();
         }
         other => panic!("unknown fake mode {other}"),
@@ -1014,4 +1040,464 @@ fn audit_local_failure_is_captured_before_its_process_is_stopped() {
             .any(|call| call == "seeing.screenshot")
     );
     cleanup(&options);
+}
+
+fn fleet_request(dir: &Path, copies: u32, mode: &str) -> regia_cli::test_fleet::FleetRequest {
+    regia_cli::test_fleet::FleetRequest {
+        copies,
+        exe: fake_exe(),
+        args: ["--exact", "fake_child_entry", "--nocapture", "--test-threads=1"]
+            .map(String::from)
+            .to_vec(),
+        level: None,
+        project: dir.to_path_buf(),
+        driver: None,
+        detect: Vec::new(),
+        frames: 0,
+        artifacts_dir: dir.to_path_buf(),
+        session_name: "fleet".into(),
+        poll: Poll {
+            interval: Duration::ZERO,
+            max_attempts: 2_000_000,
+        },
+        env: vec![("REGIA_FAKE_MODE".into(), mode.into())],
+    }
+}
+
+#[test]
+fn fleet_four_copies_report_four_verdicts() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_four");
+    let request = fleet_request(&dir, 4, "ok");
+    let report = regia_cli::test_fleet::run(&request).expect("four copies");
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(report.copies.len(), 4);
+    let lines = report.lines();
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    let mut pids = BTreeSet::new();
+    for (index, copy) in report.copies.iter().enumerate() {
+        assert_eq!(copy.instance, format!("game-{index}"));
+        assert_eq!(
+            copy.verdict,
+            regia_cli::test_fleet::FleetVerdict::Passed,
+            "{:?}",
+            copy.reasons
+        );
+        assert!(
+            lines[index].starts_with(&format!("game-{index} passed ")),
+            "{}",
+            lines[index]
+        );
+        for kind in ["dead_control", "soft_lock", "script_error", "silent_audio"] {
+            assert_eq!(copy.findings.get(kind).copied(), Some(0), "{kind}");
+        }
+        let agent = dir.join("fleet").join(&copy.instance).join("agent");
+        let (endpoint, token) = regia_agent::endpoint::read(&agent).expect("endpoint");
+        assert_eq!(token, "token");
+        pids.insert(endpoint.pid);
+    }
+    assert_eq!(pids.len(), 4, "four copies, four agent directories");
+    assert!(lines[4].starts_with("total passed "));
+    let json_path = dir.join("fleet-report.json");
+    report.write_json(&json_path).expect("json");
+    let value = read_json(&json_path);
+    assert_eq!(value["format_version"], 1);
+    assert_eq!(value["copies"].as_array().map(Vec::len), Some(4));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_sets_render_zero_and_its_own_agent_directory() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_env");
+    let mut request = fleet_request(&dir, 1, "dump_env");
+    request.driver = Some("walker".into());
+    request.frames = 3;
+    request.poll.max_attempts = 4_000;
+    let report = regia_cli::test_fleet::run(&request).expect("one copy");
+    // `--frames` above 0 calls `agent.hello`. This child publishes a URL that refuses it.
+    assert_eq!(report.exit_code(), 1, "{:?}", report.copies[0].reasons);
+    assert!(
+        report.copies[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("agent.hello:")),
+        "{:?}",
+        report.copies[0].reasons
+    );
+    assert!(report.copies[0].max_step_cpu_seconds.is_none());
+    let text = std::fs::read_to_string(dir.join("fleet/game-0/env.txt")).expect("env");
+    assert!(text.contains("REGIA_SESSION_RENDER=0\n"), "{text}");
+    assert!(text.contains("REGIA_SESSION_DRIVER=walker\n"), "{text}");
+    assert!(text.contains("REGIA_SESSION_LIMIT_FRAMES=3\n"), "{text}");
+    let agent = dir.join("fleet").join("game-0").join("agent");
+    let recorded_agent = text
+        .lines()
+        .find_map(|line| line.strip_prefix("REGIA_AGENT_DIR="))
+        .expect("REGIA_AGENT_DIR in env.txt");
+    assert_eq!(Path::new(recorded_agent), agent.as_path(), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_rejects_a_bad_count_and_an_unknown_kind_before_spawn() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_reject");
+    for copies in [0, 65] {
+        let mut request = fleet_request(&dir, copies, "ok");
+        request.exe = PathBuf::from("/no/such/fleet-exe");
+        let err = regia_cli::test_fleet::run(&request).expect_err("copies");
+        assert!(err.to_string().contains("1..=64"), "{copies}: {err}");
+    }
+    let mut request = fleet_request(&dir, 1, "ok");
+    request.exe = PathBuf::from("/no/such/fleet-exe");
+    request.detect = vec!["nope".into()];
+    let err = regia_cli::test_fleet::run(&request).expect_err("kind");
+    assert!(err.to_string().contains("detect_unknown_kind"), "{err}");
+    assert!(!dir.join("fleet").exists(), "nothing was started");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_a_nonzero_exit_fails_that_copy() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_exit");
+    let report = regia_cli::test_fleet::run(&fleet_request(&dir, 1, "nonzero_exit")).expect("ran");
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(
+        report.copies[0].verdict,
+        regia_cli::test_fleet::FleetVerdict::Failed
+    );
+    assert_eq!(report.copies[0].exit_code, Some(5));
+    assert!(
+        report.copies[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("exited with Some(5)")),
+        "{:?}",
+        report.copies[0].reasons
+    );
+    assert!(report.lines()[0].contains("exited with Some(5)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_a_child_that_never_becomes_ready_returns_an_error() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_early");
+    let err = regia_cli::test_fleet::run(&fleet_request(&dir, 1, "early_exit")).expect_err("ready");
+    assert!(err.to_string().contains("exited before"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Entry point of the networked child. An ordinary test run names no networked role, so it returns
+/// at once.
+#[test]
+fn net_child_entry() {
+    net_child::run_if_asked();
+}
+
+/// One server and two clients. The harness gives the server an OS-assigned port. The server's
+/// script waits for both joins, its test raises the counter, and each client's script waits for the
+/// value before its own test asserts it. `timeout_ms` only bounds a hang.
+const NET_SESSION: &str = r#"(
+    format_version: 2,
+    build: Packaged(path: "unused"),
+    roles: [
+        (name: "server", kind: Server, args: ["net-listen={port}"]),
+        (name: "client", kind: Client, count: 2, args: ["net-connect={server}"]),
+    ],
+    script: [
+        (role: "server", call: "play.wait_until", params: Some({
+            "timeout_ms": 90000,
+            "condition": {"entity": {"name": "net-probe"}, "component": "NetProbe", "path": "peers", "op": "eq", "value": 2},
+        })),
+        (role: "client", call: "play.wait_until", params: Some({
+            "timeout_ms": 90000,
+            "condition": {"entity": {"component": "NetCounter"}, "component": "NetCounter", "path": "value", "op": "eq", "value": 41},
+        })),
+        (role: "client", call: "play.expect", params: Some({
+            "assertions": [
+                {"name": "joined", "condition": {"entity": {"name": "net-probe"}, "component": "NetProbe", "path": "connected", "op": "eq", "value": true}},
+            ],
+        })),
+    ],
+    keep: (logs: true),
+)"#;
+
+/// The value the server raises the counter to.
+const NET_COUNTER: u64 = 41;
+
+/// [`NET_SESSION`] with `extra` arguments per role, run by this executable's networked child.
+fn net_session(server_extra: &[&str], client_extra: &[&str]) -> Session {
+    let mut session = Session::parse(NET_SESSION).expect("the networked session parses");
+    for role in &mut session.roles {
+        let extra = if role.kind == RoleKind::Server {
+            server_extra
+        } else {
+            client_extra
+        };
+        let mut args = ["--exact", "net_child_entry", "--nocapture", "--test-threads=1"]
+            .map(String::from)
+            .to_vec();
+        args.append(&mut role.args);
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        role.args = args;
+    }
+    session
+}
+
+/// Options of a networked session: the real agent client, a two-minute poll budget, and a home of
+/// its own for every child.
+fn net_options(tag: &str) -> LaunchOptions {
+    let mut o = LaunchOptions::new(regia_test_utils::unique_temp_dir(tag), "s");
+    o.exe_override = Some(fake_exe());
+    o.poll = Poll {
+        interval: Duration::from_millis(5),
+        max_attempts: 24_000,
+    };
+    o.params.insert("counter".into(), NET_COUNTER.to_string());
+    let home = o.artifacts_dir.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    for key in [
+        "HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        o.env.push((key.into(), home.display().to_string()));
+    }
+    o
+}
+
+const NET_INSTANCES: [&str; 3] = ["server-0", "client-0", "client-1"];
+
+/// The instances of a session whose process still runs: each holds its [`net_child::ALIVE_FILE`]
+/// locked until the OS ends it. The retries cover a system that releases a dead process's locks a
+/// moment after the exit is visible.
+fn live_children(o: &LaunchOptions) -> Vec<&'static str> {
+    NET_INSTANCES
+        .into_iter()
+        .filter(|key| {
+            let path = o.artifacts_dir.join("s").join(key).join(net_child::ALIVE_FILE);
+            let Ok(file) = std::fs::File::open(path) else {
+                return false;
+            };
+            for _ in 0..400 {
+                if file.try_lock().is_ok() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        })
+        .collect()
+}
+
+fn net_report(o: &LaunchOptions, instance: &str) -> Value {
+    read_json(
+        &o.artifacts_dir
+            .join("s")
+            .join(instance)
+            .join(net_child::REPORT_FILE),
+    )
+}
+
+/// The reasons of an outcome that name `instance`, as one text.
+fn reasons_of(outcome: &regia_cli::session::SessionOutcome, instance: &str) -> String {
+    outcome
+        .reasons
+        .iter()
+        .filter(|reason| reason.starts_with(instance))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn session_runs_a_net_server_with_two_clients() {
+    let o = net_options("session_net");
+    let outcome = launch(&net_session(&[], &[]), &o).expect("runs to a verdict");
+    assert_eq!(outcome.status, SessionStatus::Passed, "{:?}", outcome.reasons);
+    let ran: Vec<_> = outcome
+        .processes
+        .iter()
+        .map(|p| (p.instance.as_str(), p.exit_code, p.tests.len()))
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            ("server-0", Some(0), 1),
+            ("client-0", Some(0), 1),
+            ("client-1", Some(0), 1)
+        ]
+    );
+    for instance in NET_INSTANCES {
+        assert_eq!(net_report(&o, instance)["counter"], NET_COUNTER, "{instance}");
+    }
+    cleanup(&o);
+}
+
+#[test]
+fn session_survives_scripted_loss() {
+    // 80 to 100 ms one way, 8 % loss, duplicates and reorders in both directions.
+    let lossy = ["net-conditioner=wan_stress"];
+    let mut session = net_session(&lossy, &lossy);
+    // Nothing is judged before both kinds of end lost and delayed real packets.
+    for (at, role) in [(1, "server"), (2, "client")] {
+        session.script.insert(
+            at,
+            regia_cli::session::ScriptCall {
+                role: role.into(),
+                call: "play.wait_until".into(),
+                params: Some(json!({ "timeout_ms": 90_000, "condition": { "all": [
+                    { "entity": { "name": "net-probe" }, "component": "NetProbe", "path": "dropped", "op": "gt", "value": 0 },
+                    { "entity": { "name": "net-probe" }, "component": "NetProbe", "path": "delayed", "op": "gt", "value": 0 },
+                ] } })),
+            },
+        );
+    }
+    let o = net_options("session_net_loss");
+    let outcome = launch(&session, &o).expect("runs to a verdict");
+    assert_eq!(outcome.status, SessionStatus::Passed, "{:?}", outcome.reasons);
+    for instance in NET_INSTANCES {
+        let report = net_report(&o, instance);
+        assert_eq!(report["counter"], NET_COUNTER, "{instance}: {report}");
+        assert!(report["dropped"].as_u64() > Some(0), "{instance}: {report}");
+        assert!(report["delayed"].as_u64() > Some(0), "{instance}: {report}");
+    }
+    cleanup(&o);
+}
+
+#[test]
+fn session_reports_a_dead_client_by_role() {
+    // The second client leaves when the counter's first change reaches it.
+    let o = net_options("session_net_dead");
+    let session = net_session(&[], &["net-fault=die-on-counter", "net-fault-index=1"]);
+    let outcome = launch(&session, &o).expect("runs to a verdict");
+    assert_eq!(outcome.status, SessionStatus::Failed);
+    let dead = reasons_of(&outcome, "client-1");
+    assert!(
+        dead.contains(&format!("client-1 exited with Some({})", net_child::DEATH_CODE)),
+        "{dead}"
+    );
+    assert!(dead.contains(net_child::DEATH_LINE), "no log tail: {dead}");
+    for alive in ["server-0", "client-0"] {
+        assert_eq!(reasons_of(&outcome, alive), "", "{alive} did nothing wrong");
+    }
+    let written = std::fs::read_to_string(o.artifacts_dir.join("s/session-failure.json")).expect("reads");
+    assert!(written.contains(net_child::DEATH_LINE), "{written}");
+    cleanup(&o);
+}
+
+#[test]
+fn session_reports_a_client_that_dies_before_its_first_answer() {
+    let mut o = net_options("session_net_dead_early");
+    o.poll.max_attempts = 4_000;
+    let session = net_session(&[], &["net-fault=die-early", "net-fault-index=1"]);
+    match launch(&session, &o) {
+        Err(SessionError::ExitedBeforeReady {
+            instance,
+            code,
+            log_tail,
+        }) => {
+            assert_eq!(instance, "client-1");
+            assert_eq!(code, Some(net_child::DEATH_CODE));
+            assert!(log_tail.contains(net_child::DEATH_LINE), "{log_tail}");
+        }
+        other => panic!("expected ExitedBeforeReady, got {other:?}"),
+    }
+    cleanup(&o);
+}
+
+#[test]
+fn session_names_the_time_out_when_a_server_never_listens() {
+    // The server answers its agent and never opens its socket: the wait for the joins times out.
+    let mut session = net_session(&["net-fault=no-socket"], &[]);
+    for call in &mut session.script {
+        if let Some(params) = call.params.as_mut().filter(|p| p["timeout_ms"].is_u64()) {
+            params["timeout_ms"] = json!(500);
+        }
+    }
+    let o = net_options("session_net_mute");
+    let outcome = launch(&session, &o).expect("runs to a verdict");
+    assert_eq!(outcome.status, SessionStatus::Failed);
+    let server = reasons_of(&outcome, "server-0");
+    assert!(
+        server.contains("`play.wait_until`") && server.contains("500 ms time-out"),
+        "{server}"
+    );
+    let client = reasons_of(&outcome, "client-0");
+    assert!(
+        client.contains("`play.expect`") && client.contains("joined"),
+        "{client}"
+    );
+    cleanup(&o);
+
+    // The server never publishes an agent endpoint: the launch ends and says how long it waited.
+    let mut o = net_options("session_net_silent");
+    o.poll.max_attempts = 200;
+    let error = launch(&net_session(&["net-fault=no-endpoint"], &[]), &o)
+        .expect_err("never ready")
+        .to_string();
+    assert!(
+        error.contains("server-0") && error.contains(" s (200 attempts)"),
+        "{error}"
+    );
+    cleanup(&o);
+}
+
+#[test]
+fn session_leaves_no_child_behind() {
+    // A clean run, a run with a dead client, and a launch that failed.
+    for (tag, server, client) in [
+        ("clean", None, None),
+        ("dead", None, Some("net-fault=die-on-counter")),
+        ("launch", None, Some("net-fault=die-early")),
+    ] {
+        let o = net_options(&format!("session_net_left_{tag}"));
+        let session = net_session(server.as_slice(), client.as_slice());
+        let ended = launch(&session, &o);
+        assert_eq!(ended.is_err(), tag == "launch", "{tag}: {ended:?}");
+        let started = o.artifacts_dir.join("s/client-0").join(net_child::ALIVE_FILE);
+        assert!(started.exists(), "{tag}: the first client ran");
+        assert_eq!(live_children(&o), Vec::<&str>::new(), "{tag}");
+        cleanup(&o);
+    }
+
+    // A launch that unwinds drops its processes: a server deaf to its closed stdin ends with them.
+    let mut o = net_options("session_net_left_unwind");
+    o.connector = Some(Box::new(|instance, endpoint, token| {
+        assert!(instance.role == "server", "the connector gives up on clients");
+        regia_cli::session::ws_connector()(instance, endpoint, token)
+    }));
+    let session = net_session(&["net-fault=ignore-stop"], &[]);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| launch(&session, &o)));
+    assert!(unwound.is_err(), "the connector's panic leaves the launch");
+    assert!(
+        o.artifacts_dir
+            .join("s/server-0")
+            .join(net_child::ALIVE_FILE)
+            .exists()
+    );
+    assert_eq!(live_children(&o), Vec::<&str>::new());
+    cleanup(&o);
+}
+
+#[test]
+fn an_assigned_port_is_free_for_udp_too() {
+    // A game binds its port as UDP. With 150 UDP ports taken, 4000 assignments that only looked at
+    // TCP would hand out a taken one.
+    let taken: Vec<_> = (0..150)
+        .map(|_| std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("a UDP port"))
+        .collect();
+    let taken: (BTreeSet<u16>, Vec<_>) = (
+        taken
+            .iter()
+            .map(|s| s.local_addr().expect("address").port())
+            .collect(),
+        taken,
+    );
+    for _ in 0..4_000 {
+        let port = regia_cli::session::free_port().expect("a port");
+        assert!(!taken.0.contains(&port), "port {port} is taken for UDP");
+    }
 }

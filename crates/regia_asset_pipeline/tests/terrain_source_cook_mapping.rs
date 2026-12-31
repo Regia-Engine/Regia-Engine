@@ -232,11 +232,11 @@ fn a_noncentered_count_source_keeps_counts_meters_and_positions_through_cook_loa
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A rectangular, noncentered grid keeps its exact mapping and counts through the cook and back;
-/// the runtime map (square in world space) refuses it with `level_terrain_mapping` instead of
-/// resampling or stretching it.
+/// A rectangular, noncentered grid keeps its exact mapping and counts through the cook and
+/// loads into the runtime map with its exact world depth, 2D grid origin, sample positions and
+/// collision bounds (ADR-16594).
 #[test]
-fn a_rectangular_source_round_trips_its_mapping_and_the_runtime_refuses_rather_than_resamples() {
+fn a_rectangular_source_round_trips_its_mapping_and_loads_into_the_runtime_map() {
     let root = regia_test_utils::unique_temp_dir("terrain-mapping-rect");
     let (cols, rows) = (9u32, 5u32);
     write_project(
@@ -258,15 +258,21 @@ fn a_rectangular_source_round_trips_its_mapping_and_the_runtime_refuses_rather_t
         ((19_870.0f32 - 19_950.0) * 0.125).to_bits(),
         "below the datum"
     );
-    let err = regia_terrain::load_level_terrain(
+    let loaded = regia_terrain::load_level_terrain(
         &root.join("assets"),
         &cooked_cache_dir(&root, PLATFORM),
         LEVEL,
         Some(&block()),
     )
-    .expect_err("a rectangular grid is not loaded into the square runtime map");
-    assert_eq!(err.code(), "level_terrain_mapping");
-    assert!(err.to_string().contains("nothing was resampled"), "{err}");
+    .expect("a rectangular off-center grid loads into the runtime map");
+    let map = &loaded.terrain.expect("terrain").map;
+    assert_eq!((map.width(), map.height()), (cols, rows));
+    assert_eq!(map.world_width().to_bits(), 20.0f32.to_bits());
+    assert_eq!(map.world_depth().to_bits(), 10.0f32.to_bits());
+    assert_eq!(map.grid_origin(), [-91.5, 645.0]);
+    assert_eq!(bits(map.world_min()), bits([-101.5, 640.0]));
+    assert_eq!(bits(map.world_max()), bits([-81.5, 650.0]));
+    assert_eq!(map.height_at_sample(0, 0).to_bits(), first.to_bits());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -445,11 +451,11 @@ fn a_level_width_that_contradicts_the_mapping_is_refused() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// ADR-8871: a version-3 index that holds a Z spacing other than X or a valid-data mask is
-/// refused by the level load (`level_terrain_mapping`), never read with X's spacing on Z or a
-/// missing sample's count as a height; the same cooked map without them loads.
+/// ADR-8871, ADR-16594: a version-3 index that holds a Z spacing other than X or a valid-data
+/// mask loads into the runtime map with independent Z depth and terrain holes over missing
+/// samples, without stretching Z or turning missing sample counts into heights.
 #[test]
-fn a_v3_index_with_a_z_spacing_or_a_mask_is_refused_by_the_level_load() {
+fn a_v3_index_with_a_z_spacing_or_a_mask_loads_with_depth_and_holes() {
     let root = regia_test_utils::unique_temp_dir("terrain-mapping-v3-grid");
     let n = 17u32;
     write_project(
@@ -467,7 +473,7 @@ fn a_v3_index_with_a_z_spacing_or_a_mask_is_refused_by_the_level_load() {
     assert_eq!(
         (cooked.source_spacing_z_m, cooked.source_valid_mask.as_ref()),
         (None, None),
-        "the cook writes neither entry"
+        "an equal-spacing unmasked cook writes neither entry"
     );
     let load = || regia_terrain::load_level_terrain(&root.join("assets"), &cache, LEVEL, Some(&block()));
     load().expect("the cooked map loads");
@@ -486,12 +492,15 @@ fn a_v3_index_with_a_z_spacing_or_a_mask_is_refused_by_the_level_load() {
         source_spacing_z_m: Some(0.5),
         ..cooked.clone()
     });
-    let err = load().expect_err("a Z spacing other than X");
-    assert_eq!(err.code(), "level_terrain_mapping");
-    assert!(
-        err.to_string().contains("terrain_mapping_unrepresentable"),
-        "{err}"
-    );
+    let aniso = load().expect("a Z spacing other than X loads with world_depth");
+    assert_eq!(aniso.source_spacing_z_m, Some(0.5));
+    let aniso_map = aniso.terrain.expect("terrain").map;
+    assert_eq!(aniso_map.world_width().to_bits(), 16.0f32.to_bits());
+    assert_eq!(aniso_map.world_depth().to_bits(), 8.0f32.to_bits());
+    assert_eq!(aniso_map.sample_spacing().to_bits(), 1.0f32.to_bits());
+    assert_eq!(aniso_map.sample_spacing_z().to_bits(), 0.5f32.to_bits());
+    assert_eq!(aniso_map.sample_to_world(0, 0), [-8.0, -8.0]);
+    assert_eq!(aniso_map.sample_to_world(16, 16), [8.0, 0.0]);
 
     let mut flags = vec![true; (n * n) as usize];
     flags[40] = false;
@@ -500,11 +509,18 @@ fn a_v3_index_with_a_z_spacing_or_a_mask_is_refused_by_the_level_load() {
         source_valid_mask: regia_terrain::TerrainValidMaskIndex::from_valid_mask(&mask),
         ..cooked.clone()
     });
-    let err = load().expect_err("a sample without data");
-    assert_eq!(err.code(), "level_terrain_mapping");
+    let masked = load().expect("a masked index loads with holes");
+    let masked_terrain = masked.terrain.expect("terrain");
+    let holes = masked_terrain.holes.as_ref().expect("source mask hole");
+    let (mc, mr) = (40 % n, 40 / n);
+    let missing_xz = masked_terrain.map.sample_to_world(mc, mr);
+    assert!(holes.contains(missing_xz[0], missing_xz[1]));
     assert!(
-        err.to_string().contains("terrain_raster_missing_data: 1 of 289"),
-        "{err}"
+        masked_terrain
+            .map
+            .height_at_sample(i64::from(mc), i64::from(mr))
+            .abs()
+            <= 1e-6
     );
 
     std::fs::write(&path, &original).expect("restore");

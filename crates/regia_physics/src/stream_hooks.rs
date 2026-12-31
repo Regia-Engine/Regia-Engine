@@ -8,9 +8,8 @@
 //! - The `physics` gate marks a cell once its colliders exist. Sync is total, so that is the first
 //!   step after the cell spawned; `StreamGates::awaiting` is used instead of the `CellLoaded`
 //!   message because a fixed step does not run every frame and messages expire.
-//! - A rebase moves every body, static collider, stored pose and cloth particle.
+//! - A rebase moves every body, static collider, stored pose, pulley point and cloth particle.
 
-use rapier3d::prelude::IntegrationParameters;
 use regia_ecs::prelude::*;
 use regia_scene::streaming::{
     OriginShifted, Readiness, StreamFrozen, StreamGates, StreamGuarded, StreamTeleported, StreamingActive,
@@ -18,11 +17,12 @@ use regia_scene::streaming::{
 };
 use tracing::instrument;
 
+use crate::backend::ExtendedJointSpec;
 use crate::cloth::ClothSet;
 use crate::components::{
-    BodyKind, CharacterBody, Collider, ColliderShape, PhysicsPose, PreviousPhysicsPose, RigidBody, Teleport,
+    BodyKind, CharacterBody, Collider, ColliderShape, Joint, JointKind, PhysicsPose, PreviousPhysicsPose,
+    RigidBody, Teleport,
 };
-use crate::convert::{from_rapier_vec3, to_rapier_vec3};
 use crate::world::PhysicsWorld;
 use regia_core::math::Vec3;
 use regia_scene::level::LevelMember;
@@ -107,15 +107,15 @@ pub(crate) fn apply_stream_frozen(
     mut changes: ResMut<FrozenChanges>,
     mut physics: ResMut<PhysicsWorld>,
     frozen_now: Query<(), With<StreamFrozen>>,
-    rebuilt: Query<Entity, (With<StreamFrozen>, Added<crate::components::RigidBodyHandle>)>,
+    rebuilt: Query<Entity, (With<StreamFrozen>, Added<crate::components::BodyHandle>)>,
 ) {
     // A body rebuilt while its entity stays frozen (its layer parked and unparked, `RigidBody`
     // removed and re-added) is created enabled, and no freeze change is recorded for it: freeze
     // it here.
     for entity in &rebuilt {
         let handle = physics.body_handles.get(&entity).copied();
-        if let Some(body) = handle.and_then(|h| physics.bodies.get_mut(h)) {
-            body.set_enabled(false);
+        if let Some(h) = handle {
+            crate::backend::phys_v2::set_body_enabled_own(&mut physics, h, false);
         }
     }
     if changes.frozen.is_empty() && changes.woken.is_empty() {
@@ -124,8 +124,8 @@ pub(crate) fn apply_stream_frozen(
     let FrozenChanges { frozen, woken } = &mut *changes;
     for entity in woken.drain(..).chain(frozen.drain(..)) {
         let handle = physics.body_handles.get(&entity).copied();
-        if let Some(body) = handle.and_then(|h| physics.bodies.get_mut(h)) {
-            body.set_enabled(!frozen_now.contains(entity));
+        if let Some(h) = handle {
+            crate::backend::phys_v2::set_body_enabled_own(&mut physics, h, !frozen_now.contains(entity));
         }
     }
 }
@@ -174,13 +174,15 @@ pub(crate) fn mark_terrain_gate(
 }
 
 /// Shifts everything physics holds by a rebase. Rapier's bodies and colliders have no notion of an
-/// origin, so each one moves; a joint's anchors are relative to its bodies and do not change. Stored
-/// poses shift too, or `interpolate_transforms` would blend across the jump. Velocities stay.
+/// origin, so each one moves; a joint's anchors are relative to its bodies and do not change, but a
+/// pulley's fixed points are in world space and move. Stored poses shift too, or
+/// `interpolate_transforms` would blend across the jump. Velocities stay.
 #[instrument(skip_all, target = "regia_physics")]
 pub(crate) fn shift_physics_origin(
     mut shifted: MessageReader<OriginShifted>,
     mut physics: ResMut<PhysicsWorld>,
     mut poses: Query<(&mut PhysicsPose, &mut PreviousPhysicsPose)>,
+    mut joints: Query<&mut Joint>,
     cloth: Option<ResMut<ClothSet>>,
     destruction: Option<ResMut<crate::destruction::Destruction>>,
 ) {
@@ -189,30 +191,36 @@ pub(crate) fn shift_physics_origin(
     for message in shifted.read() {
         let shift = Vec3::from_array(message.rebase.shift);
         let physics = &mut *physics;
-        for (_, body) in physics.bodies.iter_mut() {
-            let mut pose = *body.position();
-            pose.translation = to_rapier_vec3(from_rapier_vec3(pose.translation) - shift);
-            body.set_position(pose, false);
-        }
-        for (_, collider) in physics.colliders.iter_mut() {
-            if collider.parent().is_none() {
-                let mut pose = *collider.position();
-                pose.translation = to_rapier_vec3(from_rapier_vec3(pose.translation) - shift);
-                collider.set_position(pose);
-            }
-        }
-        // Queries between here and the next step read the broad phase: bring it along now.
-        physics
-            .bodies
-            .propagate_modified_body_positions_to_colliders(&mut physics.colliders);
-        let params = IntegrationParameters::default();
-        for (handle, collider) in physics.colliders.iter() {
-            let aabb = collider.compute_broad_phase_aabb(&params, &physics.bodies);
-            physics.broad_phase.set_aabb(&params, handle, aabb);
+        {
+            crate::backend::phys_v2::shift_origin_own(physics, shift);
         }
         for (mut pose, mut previous) in &mut poses {
             pose.translation -= shift;
             previous.translation -= shift;
+        }
+        for (handle, _) in physics.impulse_joints.iter() {
+            if let Some(ExtendedJointSpec::Pulley {
+                fixed_point_a,
+                fixed_point_b,
+                ..
+            }) = physics.extended_joints.get_mut(&handle)
+            {
+                *fixed_point_a -= shift;
+                *fixed_point_b -= shift;
+            }
+        }
+        for mut joint in &mut joints {
+            // Not a change: a changed `Joint` is rebuilt, which measures an automatic rope length
+            // again and mends a broken joint.
+            if let JointKind::Pulley {
+                fixed_point_a,
+                fixed_point_b,
+                ..
+            } = &mut joint.bypass_change_detection().kind
+            {
+                *fixed_point_a -= shift;
+                *fixed_point_b -= shift;
+            }
         }
         if let Some(cloth) = cloth.as_deref_mut() {
             cloth.shift_all(shift);

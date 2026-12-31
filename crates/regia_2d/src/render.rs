@@ -7,19 +7,44 @@
 //! target is sRGB (decode on sample, encode on write: a texel round-trips unchanged), the sampler
 //! is nearest, and the blit is a 1:scale nearest copy.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use regia_core::math::{Mat4, UVec2, Vec2, Vec3};
-use regia_render::RenderDevice;
+use regia_render::{OverlayRedirect, RenderDevice, clear_overlay_redirect, set_overlay_redirect};
 use wgpu::util::DeviceExt;
 
 use crate::batch::{PreparedFrame, SpriteInstance};
-use crate::camera::{OrthoCamera, PixelPerfect};
+use crate::camera::{OrthoCamera, PixelPerfect, positive_fract};
+use crate::game2d_config::{Filter2d, ScaleMode2d, UiResolution2d};
+
+thread_local! {
+    /// Set when a `WindowOverlay` is installed, so the letterbox waits until UI has drawn into
+    /// the virtual target. Offscreen captures leave this false and blit inside the sprite pass.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    static DEFER_SPRITE_BLIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// When true, a pixel-perfect draw with virtual UI leaves the window blit for the blit overlay.
+pub fn set_defer_sprite_blit(defer: bool) {
+    DEFER_SPRITE_BLIT.with(|cell| cell.set(defer));
+}
+
+fn defer_sprite_blit() -> bool {
+    DEFER_SPRITE_BLIT.with(Cell::get)
+}
 
 const SHADER: &str = include_str!("../shaders/sprite2d.wgsl");
 
 /// What one draw renders: the prepared quads and how to view them.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DrawSettings {
     /// The camera.
     pub camera: OrthoCamera,
@@ -29,6 +54,53 @@ pub struct DrawSettings {
     pub snap: bool,
     /// Clear colour (sRGB-encoded) for the 2D target, `None` = draw over what is there.
     pub clear: Option<[f32; 4]>,
+    /// Integer letterbox, or a fractional fill of the limiting axis.
+    pub scale_mode: ScaleMode2d,
+    /// One extra virtual pixel on each axis, and a blit shift of the fractional camera position.
+    pub smooth_scroll: bool,
+    /// Round sprite and tile draw positions onto the virtual pixel grid at extraction.
+    pub snap_sprites: bool,
+    /// Virtual pixels per world unit for snap and smooth scroll.
+    pub pixels_per_unit: f32,
+    /// Sampler used when a sprite has no [`crate::sprite::SpriteFilter`].
+    pub filter: Filter2d,
+    /// Where UI layout runs: the window, or the virtual target.
+    pub ui_resolution: UiResolution2d,
+    /// When true and [`Self::lights`] is non-empty, sprites are lit. Off skips the light pass.
+    pub lighting: bool,
+    /// Visible lights, already capped. Empty keeps the unlit path.
+    pub lights: Vec<crate::light::GpuLight>,
+    /// Ambient RGB (`color × intensity`) cleared into the accumulation target.
+    pub ambient: [f32; 3],
+    /// Posterize steps. Values below 2 leave the light continuous.
+    pub light_bands: u32,
+    /// Projected occluder segments for the frame's shadowed lights.
+    pub shadow_segments: Vec<crate::light_shadow::GpuShadowSegment>,
+    /// Number of polar shadow rows referenced by [`Self::lights`] (`0` when no light casts shadows).
+    pub shadow_rows: u32,
+}
+
+impl Default for DrawSettings {
+    fn default() -> Self {
+        Self {
+            camera: OrthoCamera::default(),
+            pixel_perfect: None,
+            snap: false,
+            clear: None,
+            scale_mode: ScaleMode2d::Integer,
+            smooth_scroll: false,
+            snap_sprites: false,
+            pixels_per_unit: 1.0,
+            filter: Filter2d::Nearest,
+            ui_resolution: UiResolution2d::Window,
+            lighting: false,
+            lights: Vec::new(),
+            ambient: [1.0, 1.0, 1.0],
+            light_bands: 0,
+            shadow_segments: Vec::new(),
+            shadow_rows: 0,
+        }
+    }
 }
 
 impl DrawSettings {
@@ -44,23 +116,107 @@ impl DrawSettings {
 
     /// These settings with the pixel-perfect virtual size clamped to `max_dim` per axis (the device's
     /// 2D texture limit), so the texture, camera, letterbox and blit all use the same size.
+    ///
+    /// Smooth scroll needs one extra pixel, so the virtual size is clamped to `max_dim - 1`.
     #[must_use]
     pub fn with_virtual_limit(&self, max_dim: u32) -> Self {
         let mut s = self.clone();
         if let Some(pp) = s.pixel_perfect.as_mut() {
             // Low end too: a struct-literal `PixelPerfect` skips `PixelPerfect::new`'s clamp, and a
             // 0-pixel texture is a wgpu validation error.
-            pp.virtual_size = pp.virtual_size.clamp(UVec2::ONE, UVec2::splat(max_dim.max(1)));
+            let cap = if s.smooth_scroll {
+                max_dim.max(1).saturating_sub(1).max(1)
+            } else {
+                max_dim.max(1)
+            };
+            pp.virtual_size = pp.virtual_size.clamp(UVec2::ONE, UVec2::splat(cap));
         }
         s
     }
 
     /// The pixel size the sprites are rendered at for a window of `window` pixels: the virtual
-    /// size in pixel-perfect mode, else the window.
+    /// size in pixel-perfect mode, else the window. Smooth scroll adds one pixel on each axis.
     #[must_use]
     pub fn render_size(&self, window: UVec2) -> UVec2 {
-        self.pixel_perfect.map_or(window, |pp| pp.virtual_size)
+        match self.pixel_perfect {
+            Some(pp) if self.smooth_scroll => UVec2::new(
+                pp.virtual_size.x.saturating_add(1),
+                pp.virtual_size.y.saturating_add(1),
+            ),
+            Some(pp) => pp.virtual_size,
+            None => window,
+        }
     }
+
+    /// The camera the sprite pass uses. Smooth scroll moves the centre back to where the view's
+    /// left and top edges fall on whole virtual pixels (rotation 0 only) and leaves [`Self::snap`]
+    /// unused; the blit adds the rest. Every other mode uses [`Self::effective_camera`].
+    #[must_use]
+    pub fn sprite_render_camera(&self, size: UVec2) -> OrthoCamera {
+        if let Some((edge, half)) = self.scroll_edge() {
+            let ppu = self.camera_ppu();
+            let center = (edge.floor() + half) / ppu;
+            OrthoCamera {
+                center: Vec2::new(center.x, -center.y),
+                ..self.camera
+            }
+        } else {
+            self.effective_camera(size)
+        }
+    }
+
+    /// Virtual pixels per world unit of the camera (the project's value when the camera has none).
+    pub(crate) fn camera_ppu(&self) -> f32 {
+        positive_ppu(self.camera.pixels_per_unit).unwrap_or(positive_ppu(self.pixels_per_unit).unwrap_or(1.0))
+    }
+
+    /// The left and top edge of a smooth-scrolled view in virtual pixels (+Y down, like the
+    /// screen), and half the virtual size. `None` when the picture is not split into whole pixels
+    /// and a remainder: smooth scroll off, or a rotated camera.
+    fn scroll_edge(&self) -> Option<(Vec2, Vec2)> {
+        let pp = self.pixel_perfect.filter(|_| self.smooth_scroll)?;
+        if self.camera.rotation != 0.0 {
+            return None;
+        }
+        let half = pp.virtual_size.as_vec2() * 0.5;
+        let center = self.camera.center * self.camera_ppu();
+        Some((Vec2::new(center.x, -center.y) - half, half))
+    }
+
+    /// How far the view starts into the first virtual pixel, in virtual pixels (+Y down). The blit
+    /// shows the smooth-scroll target from there.
+    fn scroll_remainder(&self) -> Vec2 {
+        self.scroll_edge().map_or(Vec2::ZERO, |(edge, _)| {
+            Vec2::new(positive_fract(edge.x), positive_fract(edge.y))
+        })
+    }
+
+    /// The world to clip matrix of the sprite pass for a target of `render_size` pixels.
+    fn sprite_matrix(&self, render_size: UVec2) -> Mat4 {
+        let size = render_size.as_vec2();
+        let mut view = self.sprite_render_camera(render_size).view(size);
+        if self.smooth_scroll && self.pixel_perfect.is_some() {
+            // The extra column and row are the target's last ones, so the camera looks at the
+            // centre of the virtual screen, half a pixel left of and above the target's.
+            view.offset = Vec2::new(-1.0 / size.x.max(1.0), 1.0 / size.y.max(1.0));
+        }
+        view.matrix()
+    }
+
+    /// Layout size of UI drawn into the virtual target. Window UI (the default) uses `window`.
+    #[must_use]
+    pub fn ui_draw_size(&self, window: UVec2) -> UVec2 {
+        if self.ui_resolution == UiResolution2d::Virtual
+            && let Some(pp) = self.pixel_perfect
+        {
+            return pp.virtual_size;
+        }
+        window
+    }
+}
+
+fn positive_ppu(value: f32) -> Option<f32> {
+    (value.is_finite() && value > 0.0).then_some(value)
 }
 
 /// sRGB-encoded → linear, per colour channel (alpha unchanged).
@@ -208,10 +364,18 @@ pub struct SpriteRenderer {
     texture_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
+    /// Nearest sampler. LOD is clamped to 0 so a 1-mip pixel-art page never reads a mip.
     sampler: wgpu::Sampler,
+    /// Linear sampler for batches that asked for bilinear filtering.
+    linear_sampler: wgpu::Sampler,
     pipelines: HashMap<wgpu::TextureFormat, Pipelines>,
+    /// Nearest, 1-mip uploads. The default path.
     textures: HashMap<u64, CachedTexture>,
+    /// Linear uploads with a generated mip chain. Separate so the nearest pages stay 1 mip.
+    linear_textures: HashMap<u64, CachedTexture>,
     virtual_target: Option<VirtualTarget>,
+    /// The virtual target was drawn and the window blit is waiting for the blit overlay.
+    pending_blit: bool,
     frame: u64,
     /// The instances recolored for an sRGB target, kept so the allocation lasts.
     recolored: Vec<SpriteInstance>,
@@ -225,6 +389,8 @@ pub struct SpriteRenderer {
     instance_buffer_creates: u64,
     /// How many view uniform bind groups have been created (sprite view and blit view each count).
     view_bind_creates: u64,
+    /// Light targets and pipelines. Absent until a frame has a visible light.
+    light: Option<crate::light_pass::LightGpu>,
 }
 
 /// One uniform buffer and the bind group that reads it.
@@ -291,6 +457,17 @@ impl SpriteRenderer {
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 0.0,
+            ..Default::default()
+        });
+        let linear_sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sprite2d linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         Self {
@@ -300,9 +477,12 @@ impl SpriteRenderer {
             pipeline_layout,
             shader,
             sampler,
+            linear_sampler,
             pipelines: HashMap::new(),
             textures: HashMap::new(),
+            linear_textures: HashMap::new(),
             virtual_target: None,
+            pending_blit: false,
             frame: 0,
             recolored: Vec::new(),
             instance_buffer: None,
@@ -310,6 +490,7 @@ impl SpriteRenderer {
             blit_view: None,
             instance_buffer_creates: 0,
             view_bind_creates: 0,
+            light: None,
         }
     }
 
@@ -402,7 +583,13 @@ impl SpriteRenderer {
         })
     }
 
-    fn texture_bind(&self, device: &wgpu::Device, view: &wgpu::TextureView, label: &str) -> wgpu::BindGroup {
+    fn texture_bind(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        label: &str,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.texture_layout,
@@ -413,7 +600,7 @@ impl SpriteRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
         })
@@ -423,65 +610,180 @@ impl SpriteRenderer {
     fn upload(&mut self, device: &RenderDevice, frame: &PreparedFrame) {
         // Mark the resident images this frame uses, then free the expired ones before any new
         // page is allocated, so the frees are available to the allocation.
-        for (image, _) in &frame.batches {
+        for (image, _, filter) in &frame.batches {
+            let key = image.key;
+            // Each arm borrows one map. A `match` that returns a reference from either map
+            // holds both borrows at once.
+            if *filter == Filter2d::Linear {
+                if let Some(cached) = self.linear_textures.get_mut(&key) {
+                    cached.last_used = self.frame;
+                }
+            } else if let Some(cached) = self.textures.get_mut(&key) {
+                cached.last_used = self.frame;
+            }
+        }
+        for image in &frame.normal_images {
             if let Some(cached) = self.textures.get_mut(&image.key) {
                 cached.last_used = self.frame;
             }
         }
         self.expire_textures();
-        for (image, _) in &frame.batches {
+        for (image, _, filter) in &frame.batches {
+            if *filter == Filter2d::Linear {
+                if !self.linear_textures.contains_key(&image.key) {
+                    self.upload_linear(device, image);
+                }
+                continue;
+            }
             if self.textures.contains_key(&image.key) {
                 continue;
             }
-            let img = &image.image;
-            let limit = device.device.limits().max_texture_dimension_2d;
-            if img.validate().is_err() || img.width > limit || img.height > limit {
-                tracing::warn!(target: "regia_2d", key = image.key, "sprite image has a bad size; skipped");
-                continue;
+            self.upload_nearest(device, image);
+        }
+        for image in &frame.normal_images {
+            if !self.textures.contains_key(&image.key) {
+                self.upload_nearest(device, image);
             }
-            let texture = device.device.create_texture_with_data(
-                &device.queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("sprite2d image"),
-                    size: wgpu::Extent3d {
-                        width: img.width,
-                        height: img.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        }
+    }
+
+    /// Uploads one nearest, 1-mip page. Normal maps use this path so they stay linear.
+    fn upload_nearest(&mut self, device: &RenderDevice, image: &crate::sprite::GpuImage) {
+        let img = &image.image;
+        let limit = device.device.limits().max_texture_dimension_2d;
+        if img.validate().is_err() || img.width > limit || img.height > limit {
+            tracing::warn!(target: "regia_2d", key = image.key, "sprite image has a bad size; skipped");
+            return;
+        }
+        let texture = device.device.create_texture_with_data(
+            &device.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("sprite2d image"),
+                size: wgpu::Extent3d {
+                    width: img.width,
+                    height: img.height,
+                    depth_or_array_layers: 1,
                 },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &img.rgba8,
-            );
-            let unorm_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let srgb_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
-                ..Default::default()
-            });
-            let unorm = self.texture_bind(&device.device, &unorm_view, "sprite2d image (unorm)");
-            let srgb = self.texture_bind(&device.device, &srgb_view, "sprite2d image (srgb)");
-            self.textures.insert(
-                image.key,
-                CachedTexture {
-                    _texture: texture,
-                    unorm,
-                    srgb,
-                    last_used: self.frame,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &img.rgba8,
+        );
+        let unorm_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let srgb_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            ..Default::default()
+        });
+        let unorm = self.texture_bind(
+            &device.device,
+            &unorm_view,
+            &self.sampler,
+            "sprite2d image (unorm)",
+        );
+        let srgb = self.texture_bind(&device.device, &srgb_view, &self.sampler, "sprite2d image (srgb)");
+        self.textures.insert(
+            image.key,
+            CachedTexture {
+                _texture: texture,
+                unorm,
+                srgb,
+                last_used: self.frame,
+            },
+        );
+    }
+
+    /// Uploads `image` with a 2×2 box mip chain and the linear sampler.
+    fn upload_linear(&mut self, device: &RenderDevice, image: &crate::sprite::GpuImage) {
+        let img = &image.image;
+        let limit = device.device.limits().max_texture_dimension_2d;
+        if img.validate().is_err() || img.width > limit || img.height > limit {
+            tracing::warn!(target: "regia_2d", key = image.key, "sprite image has a bad size; skipped");
+            return;
+        }
+        let chain = crate::atlas::box_mip_chain(img);
+        if chain.is_empty() {
+            return;
+        }
+        let mip_level_count = chain.len() as u32;
+        let texture = device.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sprite2d image (linear)"),
+            size: wgpu::Extent3d {
+                width: img.width,
+                height: img.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        });
+        for (level, mip) in chain.iter().enumerate() {
+            let (bytes, stride) = padded_rgba_rows(mip);
+            device.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(mip.height),
+                },
+                wgpu::Extent3d {
+                    width: mip.width,
+                    height: mip.height,
+                    depth_or_array_layers: 1,
                 },
             );
         }
+        let unorm_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(mip_level_count),
+            ..Default::default()
+        });
+        let srgb_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            mip_level_count: Some(mip_level_count),
+            ..Default::default()
+        });
+        let unorm = self.texture_bind(
+            &device.device,
+            &unorm_view,
+            &self.linear_sampler,
+            "sprite2d linear (unorm)",
+        );
+        let srgb = self.texture_bind(
+            &device.device,
+            &srgb_view,
+            &self.linear_sampler,
+            "sprite2d linear (srgb)",
+        );
+        self.linear_textures.insert(
+            image.key,
+            CachedTexture {
+                _texture: texture,
+                unorm,
+                srgb,
+                last_used: self.frame,
+            },
+        );
     }
 
     /// Drops cached textures unused for more than `TEXTURE_TTL` draws.
     fn expire_textures(&mut self) {
         let frame_no = self.frame;
-        self.textures
-            .retain(|_, t| frame_no.saturating_sub(t.last_used) <= TEXTURE_TTL);
+        let keep = |_: &u64, t: &mut CachedTexture| frame_no.saturating_sub(t.last_used) <= TEXTURE_TTL;
+        self.textures.retain(keep);
+        self.linear_textures.retain(keep);
     }
 
     /// Grows the instance buffer until it holds `bytes` (a multiple of 4). The buffer is
@@ -589,7 +891,7 @@ impl SpriteRenderer {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind = self.texture_bind(device, &view, "sprite2d virtual screen");
+        let bind = self.texture_bind(device, &view, &self.sampler, "sprite2d virtual screen");
         self.virtual_target = Some(VirtualTarget {
             _texture: texture,
             view,
@@ -624,15 +926,21 @@ impl SpriteRenderer {
     ) {
         // Idle draws (minimized window, nothing to show) still advance the clock so unused
         // textures expire, and a left pixel-perfect mode frees its virtual screen.
+        let lit = settings.lighting && !settings.lights.is_empty();
         let idle = width == 0
             || height == 0
-            || (frame.instances.is_empty() && settings.clear.is_none() && settings.pixel_perfect.is_none());
+            || (!lit
+                && frame.instances.is_empty()
+                && settings.clear.is_none()
+                && settings.pixel_perfect.is_none());
         if settings.pixel_perfect.is_none() {
             self.virtual_target = None;
         }
         self.frame += 1;
         if idle {
             self.expire_textures();
+            self.pending_blit = false;
+            clear_overlay_redirect();
             return;
         }
         let d = &device.device;
@@ -642,10 +950,7 @@ impl SpriteRenderer {
         self.upload(device, frame);
         let window = UVec2::new(width, height);
         let render_size = settings.render_size(window);
-        let camera = settings.effective_camera(render_size);
-        let matrix = camera
-            .view(Vec2::new(render_size.x as f32, render_size.y as f32))
-            .matrix();
+        let matrix = settings.sprite_matrix(render_size);
         let view_bind = self.write_view(d, &device.queue, matrix, false);
         if srgb {
             let _converted = recolor_runs(&frame.instances, &mut self.recolored);
@@ -671,8 +976,8 @@ impl SpriteRenderer {
             };
             device.queue.write_buffer(buffer, 0, bytemuck::cast_slice(data));
         }
-        if let Some(pp) = settings.pixel_perfect {
-            self.ensure_virtual_target(d, pp.virtual_size, format);
+        if settings.pixel_perfect.is_some() {
+            self.ensure_virtual_target(d, render_size, format);
         }
         self.pipelines(d, format);
         // Clone the handles so the later blit can rewrite its view uniform without holding
@@ -694,6 +999,17 @@ impl SpriteRenderer {
         if sprite_is_virtual && virtual_screen.is_none() {
             return;
         }
+        let color_target = if lit {
+            let view_layout = self.view_layout.clone();
+            let texture_layout = self.texture_layout.clone();
+            let light = self.light.get_or_insert_with(|| {
+                crate::light_pass::LightGpu::new(device, &view_layout, &texture_layout)
+            });
+            Some(light.color_target(d, render_size, format))
+        } else {
+            None
+        };
+        let blend_over = lit && !sprite_is_virtual && settings.clear.is_none();
         let sprite_load = if sprite_is_virtual {
             let mut clear = clear_value(settings.clear.unwrap_or([0.0; 4]), srgb);
             // Premultiply after the sRGB decode, in the space the blend operates in.
@@ -701,12 +1017,17 @@ impl SpriteRenderer {
             clear.g *= clear.a;
             clear.b *= clear.a;
             wgpu::LoadOp::Clear(clear)
+        } else if blend_over {
+            // The light pass's own color target: only this frame's sprites, blended over the output.
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         } else {
             settings
                 .clear
                 .map_or(wgpu::LoadOp::Load, |c| wgpu::LoadOp::Clear(clear_value(c, srgb)))
         };
-        let sprite_target: &wgpu::TextureView = if sprite_is_virtual {
+        let sprite_target: &wgpu::TextureView = if let Some(view) = color_target.as_ref() {
+            view
+        } else if sprite_is_virtual {
             let Some((view, _)) = virtual_screen.as_ref() else {
                 return;
             };
@@ -732,58 +1053,281 @@ impl SpriteRenderer {
                 pass.set_pipeline(&sprite_pipeline);
                 pass.set_bind_group(0, view_bind, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..byte_len as u64));
-                for (image, range) in &frame.batches {
-                    let Some(cached) = self.textures.get(&image.key) else {
+                for (image, range, filter) in &frame.batches {
+                    let Some(bind) = self.sprite_bind(image.key, *filter, srgb) else {
                         continue;
                     };
-                    pass.set_bind_group(1, if srgb { &cached.srgb } else { &cached.unorm }, &[]);
+                    pass.set_bind_group(1, bind, &[]);
                     pass.draw(0..6, range.clone());
                 }
             }
         }
 
-        if let Some(pp) = settings.pixel_perfect {
-            let Some((_, screen_bind)) = virtual_screen.as_ref() else {
-                return;
+        if lit && let Some(view_bind) = view_bind.as_ref() {
+            let dest = if sprite_is_virtual {
+                virtual_screen.as_ref().map(|(view, _)| view)
+            } else {
+                Some(target)
             };
-            let lb = pp.letterbox(window);
-            // A window smaller than the virtual screen shows its centre: crop the UVs.
-            let shown = Vec2::new(lb.width as f32, lb.height as f32) / lb.scale as f32;
-            let full = Vec2::new(pp.virtual_size.x as f32, pp.virtual_size.y as f32);
-            let uv_scale = shown / full;
-            let uv_offset = (full - shown) * 0.5 / full;
-            let uv_matrix = Mat4::from_translation(Vec3::new(uv_offset.x, uv_offset.y, 0.0))
-                * Mat4::from_scale(Vec3::new(uv_scale.x, uv_scale.y, 1.0));
-            let Some(blit_view) = self.write_view(d, &device.queue, uv_matrix, true) else {
-                return;
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sprite2d letterbox"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_value(pp.bar_color, srgb)),
-                        store: wgpu::StoreOp::Store,
+            let color_batches: Vec<(wgpu::BindGroup, std::ops::Range<u32>)> = frame
+                .batches
+                .iter()
+                .filter_map(|(image, range, filter)| {
+                    let bind = self.sprite_bind(image.key, *filter, srgb)?;
+                    Some((bind.clone(), range.clone()))
+                })
+                .collect();
+            let normal_binds: Vec<Option<wgpu::BindGroup>> = frame
+                .normal_images
+                .iter()
+                .map(|image| self.textures.get(&image.key).map(|cached| cached.unorm.clone()))
+                .collect();
+            if let Some(dest) = dest
+                && let Some(light) = self.light.as_mut()
+            {
+                light.shade(
+                    device,
+                    encoder,
+                    &crate::light_pass::ShadeInput {
+                        dest,
+                        dest_format: format,
+                        blend_over,
+                        size: render_size,
+                        layers: &frame.layers,
+                        color_batches: &color_batches,
+                        normal_batches: &frame.normal_batches,
+                        normal_binds: &normal_binds,
+                        lights: &settings.lights,
+                        shadow_segments: &settings.shadow_segments,
+                        shadow_rows: settings.shadow_rows,
+                        ambient: settings.ambient,
+                        bands: settings.light_bands,
+                        instances: instance_buffer.as_ref(),
+                        instance_bytes: byte_len as u64,
+                        view_bind,
                     },
-                })],
-                ..Default::default()
-            });
-            pass.set_viewport(
-                lb.x as f32,
-                lb.y as f32,
-                lb.width as f32,
-                lb.height as f32,
-                0.0,
-                1.0,
+                );
+            }
+        }
+
+        let defer_blit = settings.ui_resolution == UiResolution2d::Virtual
+            && settings.pixel_perfect.is_some()
+            && defer_sprite_blit();
+        if defer_blit {
+            if let Some((view, _)) = virtual_screen.as_ref() {
+                set_overlay_redirect(OverlayRedirect {
+                    view: Arc::new(view.clone()),
+                    width: render_size.x,
+                    height: render_size.y,
+                    format,
+                });
+                self.pending_blit = true;
+            }
+            return;
+        }
+        clear_overlay_redirect();
+        self.pending_blit = false;
+        if let Some(pp) = settings.pixel_perfect {
+            let Some((_, screen_bind)) = virtual_screen else {
+                return;
+            };
+            self.blit_virtual(
+                d,
+                &device.queue,
+                encoder,
+                target,
+                &blit_pipeline,
+                &screen_bind,
+                srgb,
+                window,
+                render_size,
+                pp,
+                settings,
             );
-            pass.set_pipeline(&blit_pipeline);
-            pass.set_bind_group(0, &blit_view, &[]);
-            pass.set_bind_group(1, screen_bind, &[]);
-            pass.draw(0..6, 0..1);
         }
     }
+
+    /// The uploaded texture `key` with the sampler of `filter`, as the sprite pass binds it.
+    fn sprite_bind(&self, key: u64, filter: Filter2d, srgb: bool) -> Option<&wgpu::BindGroup> {
+        let cache = if filter == Filter2d::Linear {
+            &self.linear_textures
+        } else {
+            &self.textures
+        };
+        let cached = cache.get(&key)?;
+        Some(if srgb { &cached.srgb } else { &cached.unorm })
+    }
+
+    /// Letterbox the virtual target into `target`. Integer scale with smooth scroll off is the
+    /// historical blit. Fractional scale fills the limiting axis. Smooth scroll fills the same
+    /// rectangle from the one-pixel-larger target, starting at the fraction of a virtual pixel the
+    /// view starts at.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_virtual(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        blit_pipeline: &wgpu::RenderPipeline,
+        screen_bind: &wgpu::BindGroup,
+        srgb: bool,
+        window: UVec2,
+        render_size: UVec2,
+        pp: PixelPerfect,
+        settings: &DrawSettings,
+    ) {
+        let fractional = settings.scale_mode == ScaleMode2d::Fractional;
+        let (viewport, scale) = if fractional {
+            let lb = pp.fractional_letterbox(window);
+            ([lb.x, lb.y, lb.width, lb.height], lb.scale)
+        } else {
+            let lb = pp.letterbox(window);
+            let viewport = [lb.x as f32, lb.y as f32, lb.width as f32, lb.height as f32];
+            (viewport, lb.scale as f32)
+        };
+        let shown = Vec2::new(viewport[2], viewport[3]);
+        let uv_matrix = if settings.smooth_scroll {
+            let remainder = settings.scroll_remainder();
+            uv_scroll(shown, scale, pp.virtual_size, render_size, remainder, !fractional)
+        } else {
+            uv_crop(shown.x, shown.y, scale, pp.virtual_size)
+        };
+        let Some(blit_view) = self.write_view(device, queue, uv_matrix, true) else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sprite2d letterbox"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_value(pp.bar_color, srgb)),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_viewport(viewport[0], viewport[1], viewport[2], viewport[3], 0.0, 1.0);
+        pass.set_pipeline(blit_pipeline);
+        pass.set_bind_group(0, &blit_view, &[]);
+        pass.set_bind_group(1, screen_bind, &[]);
+        pass.draw(0..6, 0..1);
+    }
+
+    /// Blits a virtual target whose window copy was deferred so UI could draw into it first.
+    /// Does nothing when this frame's [`Self::draw`] already blitted, or never started one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_if_pending(
+        &mut self,
+        device: &RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        settings: &DrawSettings,
+    ) {
+        if !self.pending_blit {
+            return;
+        }
+        self.pending_blit = false;
+        clear_overlay_redirect();
+        if width == 0 || height == 0 {
+            return;
+        }
+        let d = &device.device;
+        let limited = settings.with_virtual_limit(d.limits().max_texture_dimension_2d);
+        let Some(pp) = limited.pixel_perfect else {
+            return;
+        };
+        let Some(bind) = self.virtual_target.as_ref().map(|vt| vt.bind.clone()) else {
+            return;
+        };
+        let render_size = self
+            .virtual_target
+            .as_ref()
+            .map(|vt| vt.size)
+            .unwrap_or(UVec2::ONE);
+        self.pipelines(d, format);
+        let Some(blit_pipeline) = self
+            .pipelines
+            .get(&format)
+            .map(|pipelines| pipelines.blit.clone())
+        else {
+            return;
+        };
+        self.blit_virtual(
+            d,
+            &device.queue,
+            encoder,
+            target,
+            &blit_pipeline,
+            &bind,
+            format.is_srgb(),
+            UVec2::new(width, height),
+            render_size,
+            pp,
+            &limited,
+        );
+    }
+}
+
+fn uv_crop(shown_w: f32, shown_h: f32, scale: f32, full: UVec2) -> Mat4 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let shown = Vec2::new(shown_w, shown_h) / scale;
+    let full = Vec2::new(full.x as f32, full.y as f32).max(Vec2::ONE);
+    let uv_scale = shown / full;
+    let uv_offset = (full - shown) * 0.5 / full;
+    Mat4::from_translation(Vec3::new(uv_offset.x, uv_offset.y, 0.0))
+        * Mat4::from_scale(Vec3::new(uv_scale.x, uv_scale.y, 1.0))
+}
+
+/// The part of the smooth-scroll target (`target` pixels, one more than `virtual_size` on each
+/// axis) a blit rectangle of `shown` window pixels samples: the centre crop of the virtual screen,
+/// moved right and down by `remainder` virtual pixels.
+///
+/// `whole` rounds the start to a window pixel, for an integer `scale`. A window pixel shows the
+/// texel under its centre, so the rounding changes only a centre that lies on a texel edge.
+fn uv_scroll(
+    shown: Vec2,
+    scale: f32,
+    virtual_size: UVec2,
+    target: UVec2,
+    remainder: Vec2,
+    whole: bool,
+) -> Mat4 {
+    let scale = positive_ppu(scale).unwrap_or(1.0);
+    let shown = shown / scale;
+    let target = target.as_vec2().max(Vec2::ONE);
+    let mut start = (virtual_size.as_vec2() - shown) * 0.5 + remainder;
+    if whole {
+        start = (start * scale).round() / scale;
+    }
+    Mat4::from_translation((start / target).extend(0.0)) * Mat4::from_scale((shown / target).extend(1.0))
+}
+
+fn padded_rgba_rows(image: &crate::atlas::RgbaImage) -> (Vec<u8>, u32) {
+    let row = image.width.saturating_mul(4);
+    let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    if stride == row || image.height == 0 {
+        return (image.rgba8.clone(), stride.max(row));
+    }
+    let mut out = vec![0u8; stride as usize * image.height as usize];
+    for y in 0..image.height as usize {
+        let src = y * row as usize;
+        let dst = y * stride as usize;
+        let end = src + row as usize;
+        if end <= image.rgba8.len() {
+            out[dst..dst + row as usize].copy_from_slice(&image.rgba8[src..end]);
+        }
+    }
+    (out, stride)
 }
 
 /// Renders a prepared frame offscreen and reads it back (tight RGBA8 rows): clears to `clear`
@@ -813,7 +1357,29 @@ pub fn render_offscreen(
         "sprites2d",
         crate::sprite_overlay(&pass),
     );
-    regia_render::clear_to_pixels_format(device, clear, width, height, format, Some(&overlay))
+    // A windowed app sets the defer flag on this thread. An offscreen capture has no UI layer
+    // and must blit inside the sprite pass, or the readback would be the uncleared window.
+    let restore_defer = DeferBlitGuard::override_with(false);
+    let pixels = regia_render::clear_to_pixels_format(device, clear, width, height, format, Some(&overlay));
+    drop(restore_defer);
+    pixels
+}
+
+/// Restores [`set_defer_sprite_blit`] when dropped.
+struct DeferBlitGuard(bool);
+
+impl DeferBlitGuard {
+    fn override_with(defer: bool) -> Self {
+        let previous = defer_sprite_blit();
+        set_defer_sprite_blit(defer);
+        Self(previous)
+    }
+}
+
+impl Drop for DeferBlitGuard {
+    fn drop(&mut self) {
+        set_defer_sprite_blit(self.0);
+    }
 }
 
 #[cfg(test)]
@@ -973,6 +1539,14 @@ mod tests {
         let found =
             regia_render::wgsl_function_layout_errors("sprite2d.wgsl", SHADER).expect("sprite2d emits");
         assert!(found.is_empty(), "{found:?}");
+        let light_src = include_str!("../shaders/sprite2d_light.wgsl");
+        let light_found = regia_render::wgsl_function_layout_errors("sprite2d_light.wgsl", light_src)
+            .expect("sprite2d_light emits");
+        assert!(light_found.is_empty(), "{light_found:?}");
+        let shadow_src = include_str!("../shaders/sprite2d_shadow.wgsl");
+        let shadow_found = regia_render::wgsl_function_layout_errors("sprite2d_shadow.wgsl", shadow_src)
+            .expect("sprite2d_shadow emits");
+        assert!(shadow_found.is_empty(), "{shadow_found:?}");
     }
 
     #[test]

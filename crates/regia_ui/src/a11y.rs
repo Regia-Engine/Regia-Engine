@@ -44,6 +44,13 @@ use std::sync::{Arc, Mutex};
 thread_local! {
     /// Times `build_a11y_tree` ran. A quiet live reader, and a request served from the stored
     /// tree, must not increase this. Per test thread, so a parallel test cannot bump another count.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static A11Y_TREE_BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 

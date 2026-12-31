@@ -9,13 +9,18 @@ ComponentDecl impl Serialize	derive(Serialize)
 ComponentDecl::initial_values	pub fn initial_values(&self) -> Vec<(String, ScriptValue)>
 ComponentDecl::prop	pub fn prop(&self, _: &str) -> Option<&PropDecl>
 ComponentDecl::reconcile	pub fn reconcile(&self, _: &BTreeMap<String, LuaValue>) -> BTreeMap<String, LuaValue>
+DEFAULT_LUA_RULES_MAX_BYTES	pub const DEFAULT_LUA_RULES_MAX_BYTES: usize
 DEFAULT_MAX_COMMAND_BYTES	pub const DEFAULT_MAX_COMMAND_BYTES: u64
 DEFAULT_MAX_ENTITIES_PER_MOD	pub const DEFAULT_MAX_ENTITIES_PER_MOD: usize
 DEFAULT_MAX_PENDING_COMMANDS	pub const DEFAULT_MAX_PENDING_COMMANDS: usize
-EcsModWorld	pub struct EcsModWorld<'w> { .. }
-EcsModWorld impl ModWorld	impl ModWorld for EcsModWorld<'_>
-EcsModWorld::new	impl<'w> EcsModWorld<'w>: pub fn new(_: &'w mut World) -> Self
-EcsModWorld::take_component_visits	impl<'w> EcsModWorld<'w>: pub fn take_component_visits(&mut self) -> u64
+DEFAULT_SHARED_CELL	pub const DEFAULT_SHARED_CELL: f32
+DIALECT	#[cfg(feature = "luau")] pub const DIALECT: &str
+DIALECT	#[cfg(not(feature = "luau"))] pub const DIALECT: &str
+EcsModWorld	#[cfg(feature = "ecs")] pub struct EcsModWorld<'w> { .. }
+EcsModWorld impl ModWorld	#[cfg(feature = "ecs")] impl ModWorld for EcsModWorld<'_>
+EcsModWorld impl ModWorldView	#[cfg(feature = "ecs")] impl ModWorldView for EcsModWorld<'_>
+EcsModWorld::new	#[cfg(feature = "ecs")] impl<'w> EcsModWorld<'w>: pub fn new(_: &'w mut World) -> Self
+EcsModWorld::take_component_visits	#[cfg(feature = "ecs")] impl<'w> EcsModWorld<'w>: pub fn take_component_visits(&mut self) -> u64
 EmittedEvent	pub struct EmittedEvent { pub mod_id: String, pub name: String, pub value: ScriptValue, pub target: Option<u64> }
 EmittedEvent impl Clone	derive(Clone)
 EmittedEvent impl Debug	derive(Debug)
@@ -50,20 +55,22 @@ LUAMOD_FILE	pub const LUAMOD_FILE: &str
 LUAMOD_FORMAT_VERSION	pub const LUAMOD_FORMAT_VERSION: u32
 LUASTATE_FORMAT_VERSION	pub const LUASTATE_FORMAT_VERSION: u32
 LUASTATE_MAGIC	pub const LUASTATE_MAGIC: &[u8; 4]
+LUAU_LICENSE_NOTICE	pub const LUAU_LICENSE_NOTICE: &str
+LUAU_NATIVE_CODEGEN	pub const LUAU_NATIVE_CODEGEN: bool
 LUA_LICENSE_NOTICE	pub const LUA_LICENSE_NOTICE: &str
 LUA_STATE_SECTION	pub const LUA_STATE_SECTION: &str
 LuaComponent	pub struct LuaComponent { pub decl: String, pub props: BTreeMap<String, LuaValue> }
 LuaComponent impl Clone	derive(Clone)
-LuaComponent impl Component	derive(Component)
+LuaComponent impl Component	#[cfg(feature = "ecs")] derive(Component)
 LuaComponent impl Debug	derive(Debug)
 LuaComponent impl Default	derive(Default)
 LuaComponent impl PartialEq	derive(PartialEq)
-LuaComponent impl Reflect	derive(Reflect)
+LuaComponent impl Reflect	#[cfg(feature = "ecs")] derive(Reflect)
 LuaComponent::from_decl	pub fn from_decl(_: &ComponentDecl) -> Self
 LuaComponent::get	pub fn get(&self, _: &str) -> Option<&LuaValue>
 LuaComponent::set_values	pub fn set_values(&mut self, _: Vec<(String, ScriptValue)>)
 LuaComponent::values	pub fn values(&self) -> Vec<(String, ScriptValue)>
-LuaErrorCode	pub enum LuaErrorCode { Syntax, Runtime, InstructionBudget, Memory, BadValue, Require, Disabled, Manifest, Io, TooLarge, UnknownMod, State, EntityCap, IdTaken }
+LuaErrorCode	pub enum LuaErrorCode { Syntax, Runtime, InstructionBudget, Memory, BadValue, Require, Disabled, Manifest, Io, TooLarge, UnknownMod, State, EntityCap, IdTaken, Dialect }
 LuaErrorCode impl Clone	derive(Clone)
 LuaErrorCode impl Copy	derive(Copy)
 LuaErrorCode impl Debug	derive(Debug)
@@ -73,7 +80,7 @@ LuaErrorCode impl Eq	derive(Eq)
 LuaErrorCode impl Hash	derive(Hash)
 LuaErrorCode impl PartialEq	derive(PartialEq)
 LuaErrorCode impl Serialize	derive(Serialize)
-LuaErrorCode::ALL	pub const ALL: [LuaErrorCode; 14]
+LuaErrorCode::ALL	pub const ALL: [LuaErrorCode; 15]
 LuaErrorCode::code	pub const fn code(self) -> &'static str
 LuaLimits	pub struct LuaLimits { pub instruction_budget: u64, pub memory_limit_bytes: u64, pub hook_interval: u32, pub max_mod_bytes: u64, pub max_log_lines: usize, pub max_spawns_per_call: u32, pub max_emits_per_call: u32, pub max_state_bytes: u64, pub max_state_items: usize, pub max_state_entities: usize, pub max_state_total_bytes: u64, pub max_emit_bytes_per_call: u64, pub max_call_millis: u32, pub max_entities_per_mod: usize }
 LuaLimits impl Clone	derive(Clone)
@@ -99,17 +106,20 @@ LuaMod::host_commands_refused	pub fn host_commands_refused(&self) -> u64
 LuaMod::id	pub fn id(&self) -> &str
 LuaMod::is_active	pub fn is_active(&self) -> bool
 LuaMod::last_reload	pub fn last_reload(&self) -> Option<&ReloadOutcome>
+LuaMod::last_tick_ms	pub fn last_tick_ms(&self) -> f64
 LuaMod::limits	pub fn limits(&self) -> LuaLimits
 LuaMod::log	pub fn log(&self) -> Vec<String>
 LuaMod::manifest	pub fn manifest(&self) -> &LuaModManifest
 LuaMod::memory_after_gc	pub fn memory_after_gc(&self) -> u64
 LuaMod::mount	pub fn mount(&self) -> Option<&str>
+LuaMod::parallel_tick	pub fn parallel_tick(&self) -> bool
 LuaMod::pending_host_commands	pub fn pending_host_commands(&self) -> usize
+LuaMod::query_counters	pub fn query_counters(&self) -> QueryCounters
 LuaMod::save_key	pub fn save_key(&self) -> &str
 LuaMod::snapshot_builds	pub fn snapshot_builds(&self) -> u64
 LuaMod::status	pub fn status(&self) -> &ModStatus
 LuaMod::subscriptions	pub fn subscriptions(&self) -> Vec<String>
-LuaModManifest	pub struct LuaModManifest { pub format_version: u32, pub id: String, pub name: String, pub version: String, pub entry: String, pub api_version: u32, pub instruction_budget: Option<u64>, pub memory_limit_bytes: Option<u64> }
+LuaModManifest	pub struct LuaModManifest { pub format_version: u32, pub id: String, pub name: String, pub version: String, pub entry: String, pub api_version: u32, pub instruction_budget: Option<u64>, pub memory_limit_bytes: Option<u64>, pub parallel_tick: bool }
 LuaModManifest impl Clone	derive(Clone)
 LuaModManifest impl Debug	derive(Debug)
 LuaModManifest impl Deserialize	derive(Deserialize)
@@ -120,7 +130,8 @@ LuaModManifest::parse	pub fn parse(_: &str) -> Result<Self, ManifestError>
 LuaModManifest::validate	pub fn validate(&self) -> Result<(), ManifestError>
 LuaMods	pub struct LuaMods { .. }
 LuaMods impl Debug	derive(Debug)
-LuaMods impl Resource	derive(Resource)
+LuaMods impl Resource	#[cfg(feature = "ecs")] derive(Resource)
+LuaMods::apply_rules	pub fn apply_rules(&mut self, _: &mut dyn ModWorld, _: &[u8], _: u64, _: u64, _: usize) -> LuaRulesApplyResult
 LuaMods::authority	pub fn authority(&self) -> ScriptAuthority
 LuaMods::call_function	pub fn call_function(&mut self, _: &mut dyn ModWorld, _: &str, _: &str, _: ScriptValue) -> Result<ScriptValue, ModError>
 LuaMods::call_tick	pub fn call_tick(&mut self, _: &mut dyn ModWorld, _: f64)
@@ -143,42 +154,85 @@ LuaMods::last_save	pub fn last_save(&self) -> Option<&SaveReport>
 LuaMods::limits	pub fn limits(&self) -> LuaLimits
 LuaMods::load	pub fn load(&mut self, _: ModFiles, _: &mut dyn ModWorld) -> Result<String, ModError>
 LuaMods::new	pub fn new(_: u64, _: LuaLimits) -> Self
+LuaMods::parallel_ticks	pub fn parallel_ticks(&self) -> bool
 LuaMods::peek_host_commands	pub fn peek_host_commands(&self, _: usize) -> Vec<HostCommand>
 LuaMods::peek_state	pub fn peek_state(&self, _: &str, _: &mut dyn ModWorld) -> Result<ModState, ModError>
 LuaMods::pending_host_commands	pub fn pending_host_commands(&self) -> usize
 LuaMods::poll_files	pub fn poll_files(&mut self, _: &mut dyn ModWorld) -> Vec<ReloadOutcome>
 LuaMods::poll_files_at	pub fn poll_files_at(&mut self, _: &mut dyn ModWorld, _: std::time::SystemTime) -> Vec<ReloadOutcome>
 LuaMods::publish_snapshot	pub fn publish_snapshot(&mut self, _: &mut dyn ModWorld, _: ScriptValue) -> Result<bool, ModError>
+LuaMods::query_workers	pub fn query_workers(&self) -> usize
 LuaMods::reload	pub fn reload(&mut self, _: &str, _: Option<ModFiles>, _: &mut dyn ModWorld) -> Result<ReloadOutcome, ModError>
 LuaMods::restart	pub fn restart(&mut self, _: &str, _: &mut dyn ModWorld) -> Result<(), ModError>
 LuaMods::restore_state	pub fn restore_state(&mut self, _: Option<&[u8]>, _: &mut dyn ModWorld) -> RestoreReport
+LuaMods::rules_generation	pub fn rules_generation(&self) -> u64
+LuaMods::rules_hash	pub fn rules_hash(&self) -> Option<u64>
+LuaMods::rules_value	pub fn rules_value(&self) -> Option<&ScriptValue>
 LuaMods::run_chunk	pub fn run_chunk(&mut self, _: &mut dyn ModWorld, _: Option<&str>, _: &str) -> Result<RunOutcome, ModError>
 LuaMods::save_state	pub fn save_state(&mut self, _: &mut dyn ModWorld) -> (Vec<u8>, SaveReport)
 LuaMods::seed	pub fn seed(&self) -> u64
+LuaMods::serialize_rules	pub fn serialize_rules(&mut self, _: &mut dyn ModWorld, _: usize) -> Result<Option<LuaRulesPayload>, ModError>
 LuaMods::set_entity_cap	pub fn set_entity_cap(&mut self, _: &str, _: Option<usize>) -> Result<usize, ModError>
 LuaMods::set_host_commands	pub fn set_host_commands(&mut self, _: HostCommandRules)
+LuaMods::set_parallel_ticks	pub fn set_parallel_ticks(&mut self, _: bool)
+LuaMods::set_query_workers	pub fn set_query_workers(&mut self, _: usize)
+LuaMods::set_rules	pub fn set_rules(&mut self, _: ScriptValue, _: usize) -> Result<LuaRulesPayload, ModError>
+LuaMods::set_shared_rows	pub fn set_shared_rows(&mut self, _: Option<SharedRows>) -> Result<(), ModError>
+LuaMods::set_tick_workers	pub fn set_tick_workers(&mut self, _: usize)
 LuaMods::set_watch	pub fn set_watch(&mut self, _: u32)
+LuaMods::shared_rows	pub fn shared_rows(&self) -> Option<&SharedRows>
+LuaMods::shared_stats	pub fn shared_stats(&self) -> SharedStats
 LuaMods::snapshot	pub fn snapshot(&self) -> Option<&ScriptValue>
 LuaMods::snapshot_generation	pub fn snapshot_generation(&self) -> u64
+LuaMods::tick_times	pub fn tick_times(&self) -> TickTimes
 LuaMods::tick_watch	pub fn tick_watch(&mut self, _: &mut dyn ModWorld) -> Vec<ReloadOutcome>
+LuaMods::tick_workers	pub fn tick_workers(&self) -> usize
+LuaMods::tune_set	pub fn tune_set(&self) -> Arc<Mutex<TuneSet>>
 LuaMods::watch_every	pub fn watch_every(&self) -> u32
 LuaMods::with_authority	pub fn with_authority(mut self, _: ScriptAuthority) -> Self
 LuaMods::with_host_commands	pub fn with_host_commands(mut self, _: HostCommandRules) -> Self
-LuaModsPlugin	pub struct LuaModsPlugin { .. }
-LuaModsPlugin impl Clone	derive(Clone)
-LuaModsPlugin impl Plugin	impl Plugin for LuaModsPlugin
-LuaModsPlugin::new	pub fn new(_: Vec<ModFiles>) -> Self
-LuaModsPlugin::with_authority	pub fn with_authority(mut self, _: ScriptAuthority) -> Self
-LuaModsPlugin::with_host_commands	pub fn with_host_commands(mut self, _: HostCommandRules) -> Self
-LuaModsPlugin::with_limits	pub fn with_limits(mut self, _: LuaLimits) -> Self
-LuaModsPlugin::with_seed	pub fn with_seed(mut self, _: u64) -> Self
-LuaModsPlugin::with_watch	pub fn with_watch(mut self, _: u32) -> Self
-LuaSpawned	pub struct LuaSpawned { pub mod_id: String }
-LuaSpawned impl Clone	derive(Clone)
-LuaSpawned impl Component	derive(Component)
-LuaSpawned impl Debug	derive(Debug)
-LuaSpawned impl Eq	derive(Eq)
-LuaSpawned impl PartialEq	derive(PartialEq)
+LuaMods::with_tune	pub fn with_tune(mut self, _: Arc<Mutex<TuneSet>>) -> Result<Self, ModError>
+LuaModsPlugin	#[cfg(feature = "ecs")] pub struct LuaModsPlugin { .. }
+LuaModsPlugin impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+LuaModsPlugin impl Plugin	#[cfg(feature = "ecs")] impl Plugin for LuaModsPlugin
+LuaModsPlugin::new	#[cfg(feature = "ecs")] pub fn new(_: Vec<ModFiles>) -> Self
+LuaModsPlugin::with_authority	#[cfg(feature = "ecs")] pub fn with_authority(mut self, _: ScriptAuthority) -> Self
+LuaModsPlugin::with_host_commands	#[cfg(feature = "ecs")] pub fn with_host_commands(mut self, _: HostCommandRules) -> Self
+LuaModsPlugin::with_limits	#[cfg(feature = "ecs")] pub fn with_limits(mut self, _: LuaLimits) -> Self
+LuaModsPlugin::with_parallel_ticks	#[cfg(feature = "ecs")] pub fn with_parallel_ticks(mut self, _: bool) -> Self
+LuaModsPlugin::with_seed	#[cfg(feature = "ecs")] pub fn with_seed(mut self, _: u64) -> Self
+LuaModsPlugin::with_tick_workers	#[cfg(feature = "ecs")] pub fn with_tick_workers(mut self, _: usize) -> Self
+LuaModsPlugin::with_watch	#[cfg(feature = "ecs")] pub fn with_watch(mut self, _: u32) -> Self
+LuaModsSet	#[cfg(feature = "ecs")] pub enum LuaModsSet { Tick, DrainEmitted, Update }
+LuaModsSet impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+LuaModsSet impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+LuaModsSet impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+LuaModsSet impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+LuaModsSet impl Hash	#[cfg(feature = "ecs")] derive(Hash)
+LuaModsSet impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+LuaModsSet impl SystemSet	#[cfg(feature = "ecs")] derive(SystemSet)
+LuaRulesApplyResult	pub enum LuaRulesApplyResult { Applied { local_hash: u64 }, Refused { local_hash: u64, reason: String } }
+LuaRulesApplyResult impl Clone	derive(Clone)
+LuaRulesApplyResult impl Debug	derive(Debug)
+LuaRulesApplyResult impl Deserialize	derive(Deserialize)
+LuaRulesApplyResult impl Eq	derive(Eq)
+LuaRulesApplyResult impl PartialEq	derive(PartialEq)
+LuaRulesApplyResult impl Serialize	derive(Serialize)
+LuaRulesPayload	pub struct LuaRulesPayload { pub bytes: Vec<u8>, pub hash: u64, pub digest: [u8; 32] }
+LuaRulesPayload impl Clone	derive(Clone)
+LuaRulesPayload impl Debug	derive(Debug)
+LuaRulesPayload impl Deserialize	derive(Deserialize)
+LuaRulesPayload impl Eq	derive(Eq)
+LuaRulesPayload impl PartialEq	derive(PartialEq)
+LuaRulesPayload impl Serialize	derive(Serialize)
+LuaRulesPayload::decode_value	pub fn decode_value(&self, _: usize) -> Result<ScriptValue, ModError>
+LuaRulesPayload::from_value	pub fn from_value(_: &ScriptValue, _: usize) -> Result<Self, ModError>
+LuaSpawned	#[cfg(feature = "ecs")] pub struct LuaSpawned { pub mod_id: String }
+LuaSpawned impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+LuaSpawned impl Component	#[cfg(feature = "ecs")] derive(Component)
+LuaSpawned impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+LuaSpawned impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+LuaSpawned impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
 LuaStateFile	pub struct LuaStateFile { pub mods: Vec<ModState> }
 LuaStateFile impl Clone	derive(Clone)
 LuaStateFile impl Debug	derive(Debug)
@@ -191,10 +245,11 @@ LuaValue impl Clone	derive(Clone)
 LuaValue impl Debug	derive(Debug)
 LuaValue impl Deserialize	derive(Deserialize)
 LuaValue impl PartialEq	derive(PartialEq)
-LuaValue impl Reflect	derive(Reflect)
+LuaValue impl Reflect	#[cfg(feature = "ecs")] derive(Reflect)
 LuaValue impl Serialize	derive(Serialize)
 LuaValue::from_script	pub fn from_script(_: &ScriptValue) -> Self
 LuaValue::to_script	pub fn to_script(&self) -> ScriptValue
+MAX_BATCH_ENTITIES	pub const MAX_BATCH_ENTITIES: usize
 MAX_CHUNK_BYTES	pub const MAX_CHUNK_BYTES: usize
 MAX_COMMAND_NAME_BYTES	pub const MAX_COMMAND_NAME_BYTES: usize
 MAX_DECLS_PER_MOD	pub const MAX_DECLS_PER_MOD: usize
@@ -206,7 +261,10 @@ MAX_ENUM_OPTIONS	pub const MAX_ENUM_OPTIONS: usize
 MAX_ENUM_OPTION_BYTES	pub const MAX_ENUM_OPTION_BYTES: usize
 MAX_ERRORS_KEPT	pub const MAX_ERRORS_KEPT: usize
 MAX_HANDLERS_PER_EVENT	pub const MAX_HANDLERS_PER_EVENT: usize
+MAX_INDEX_ROWS	pub const MAX_INDEX_ROWS: usize
 MAX_ITEMS	pub const MAX_ITEMS: usize
+MAX_LISTED_HITS	pub const MAX_LISTED_HITS: usize
+MAX_LUA_RULES_DEPTH	pub const MAX_LUA_RULES_DEPTH: usize
 MAX_MOUNT_BYTES	pub const MAX_MOUNT_BYTES: usize
 MAX_NAME_BYTES	pub const MAX_NAME_BYTES: usize
 MAX_PROPS_PER_DECL	pub const MAX_PROPS_PER_DECL: usize
@@ -247,7 +305,7 @@ ModFiles impl Eq	impl Eq for ModFiles
 ModFiles impl PartialEq	impl PartialEq for ModFiles
 ModFiles::from_dir	pub fn from_dir(_: &Path, _: u64) -> Result<Self, FilesError>
 ModFiles::from_map	pub fn from_map<P: Into<String>, T: Into<String>>(_: impl IntoIterator<Item = (P, T)>) -> Self
-ModFiles::from_mods_vfs	pub fn from_mods_vfs(_: &regia_asset::mods_vfs::ModsVfs, _: &str, _: u64) -> Result<Self, FilesError>
+ModFiles::from_mods_vfs	#[cfg(feature = "ecs")] pub fn from_mods_vfs(_: &regia_asset::mods_vfs::ModsVfs, _: &str, _: u64) -> Result<Self, FilesError>
 ModFiles::get	pub fn get(&self, _: &str) -> Option<&str>
 ModFiles::mount	pub fn mount(&self) -> Option<&str>
 ModFiles::paths	pub fn paths(&self) -> impl Iterator<Item = &str>
@@ -286,6 +344,7 @@ ModStatus impl Serialize	derive(Serialize)
 ModWorld	pub trait ModWorld { fn find(&mut self, _: &str) -> Option<u64>; fn alive(&mut self, _: u64) -> bool; fn name(&mut self, _: u64) -> Option<String>; fn position(&mut self, _: u64) -> Option<Vec3>; fn set_position(&mut self, _: u64, _: Vec3) -> bool; fn spawn(&mut self, _: &str, _: &str, _: Vec3) -> Option<u64>; fn despawn(&mut self, _: &str, _: u64) -> bool; .. }
 ModWorld::attach_component	fn attach_component(&mut self, _: u64, _: &str, _: PropValues) -> bool { .. }
 ModWorld::component_cost	fn component_cost(&mut self) -> u64 { .. }
+ModWorld::component_prop	fn component_prop(&mut self, _: u64, _: &str, _: &str) -> Option<crate::ScriptValue> { .. }
 ModWorld::component_props	fn component_props(&mut self, _: u64, _: &str) -> Option<PropValues> { .. }
 ModWorld::entities_with	fn entities_with(&mut self, _: &str) -> Vec<u64> { .. }
 ModWorld::find_cost	fn find_cost(&mut self) -> u64 { .. }
@@ -299,6 +358,18 @@ ModWorld::remove_component	fn remove_component(&mut self, _: u64, _: &str) -> bo
 ModWorld::set_component_prop	fn set_component_prop(&mut self, _: u64, _: &str, _: &str, _: crate::ScriptValue) -> bool { .. }
 ModWorld::set_component_props	fn set_component_props(&mut self, _: u64, _: &str, _: PropValues) -> bool { .. }
 ModWorld::take_scanned	fn take_scanned(&mut self) -> u64 { .. }
+ModWorld::view	fn view(&mut self) -> Option<&dyn ModWorldView> { .. }
+ModWorldView	pub trait ModWorldView: Sync { fn find_except(&self, _: &str, _: &[u64]) -> Option<u64>; fn alive(&self, _: u64) -> bool; fn name(&self, _: u64) -> Option<String>; fn position(&self, _: u64) -> Option<Vec3>; fn owned(&self, _: &str) -> Vec<u64>; fn owns(&self, _: &str, _: u64) -> bool; .. }
+ModWorldView::component	fn component(&self, _: u64) -> Option<crate::LuaComponent> { .. }
+ModWorldView::component_cost	fn component_cost(&self) -> u64 { .. }
+ModWorldView::component_prop	fn component_prop(&self, _: u64, _: &str, _: &str) -> Option<crate::ScriptValue> { .. }
+ModWorldView::entities_with	fn entities_with(&self, _: &str) -> Vec<u64> { .. }
+ModWorldView::find_cost	fn find_cost(&self) -> u64 { .. }
+ModWorldView::find_scanned	fn find_scanned(&self) -> u64 { .. }
+ModWorldView::has_component	fn has_component(&self, _: u64, _: &str) -> bool { .. }
+ModWorldView::metadata	fn metadata(&self, _: u64, _: &str) -> Option<crate::ScriptValue> { .. }
+ModWorldView::metadata_keys	fn metadata_keys(&self, _: u64) -> Vec<String> { .. }
+ModWorldView::owned_count	fn owned_count(&self, _: &str) -> usize { .. }
 NoWorld	pub struct NoWorld;
 NoWorld impl Clone	derive(Clone)
 NoWorld impl Copy	derive(Copy)
@@ -322,6 +393,13 @@ PropType impl Eq	derive(Eq)
 PropType impl PartialEq	derive(PartialEq)
 PropType impl Serialize	derive(Serialize)
 PropType::name	pub const fn name(self) -> &'static str
+QueryCounters	pub struct QueryCounters { pub builds: u64, pub rows: u64, pub calls: u64, pub queries: u64, pub hits: u64, pub workers: u64, pub host_ms: f64 }
+QueryCounters impl Clone	derive(Clone)
+QueryCounters impl Copy	derive(Copy)
+QueryCounters impl Debug	derive(Debug)
+QueryCounters impl Default	derive(Default)
+QueryCounters impl PartialEq	derive(PartialEq)
+QueryCounters impl Serialize	derive(Serialize)
 ReloadOutcome	pub struct ReloadOutcome { pub id: String, pub ok: bool, pub stage: ReloadStage, pub state: Option<StateCarry>, pub note: Option<String>, pub error: Option<ModError>, pub version_before: String, pub version_after: String }
 ReloadOutcome impl Clone	derive(Clone)
 ReloadOutcome impl Debug	derive(Debug)
@@ -352,6 +430,8 @@ RunOutcome impl Debug	derive(Debug)
 RunOutcome impl Deserialize	derive(Deserialize)
 RunOutcome impl PartialEq	derive(PartialEq)
 RunOutcome impl Serialize	derive(Serialize)
+SANDBOX_MODE	#[cfg(feature = "luau")] pub const SANDBOX_MODE: &str
+SANDBOX_MODE	#[cfg(not(feature = "luau"))] pub const SANDBOX_MODE: &str
 SaveReport	pub struct SaveReport { pub mods: Vec<ModSaveLine>, pub kept: Vec<String>, pub bytes: u64 }
 SaveReport impl Clone	derive(Clone)
 SaveReport impl Debug	derive(Debug)
@@ -386,6 +466,21 @@ ScriptValue impl Deserialize	derive(Deserialize)
 ScriptValue impl PartialEq	derive(PartialEq)
 ScriptValue impl Serialize	derive(Serialize)
 ScriptValue::to_json	pub fn to_json(&self) -> serde_json::Value
+SharedRows	pub struct SharedRows { pub entities: Vec<u64>, pub masks: Vec<u64>, pub radius: f32, pub cell: f32 }
+SharedRows impl Clone	derive(Clone)
+SharedRows impl Debug	derive(Debug)
+SharedRows impl PartialEq	derive(PartialEq)
+SharedRows::new	pub fn new(_: Vec<u64>) -> Self
+SharedRows::with_cell	pub fn with_cell(mut self, _: f32) -> Self
+SharedRows::with_masks	pub fn with_masks(mut self, _: Vec<u64>) -> Self
+SharedRows::with_radius	pub fn with_radius(mut self, _: f32) -> Self
+SharedStats	pub struct SharedStats { pub rows: u64, pub placed: u64, pub builds: u64, pub last_ms: f64, pub host_ms: f64 }
+SharedStats impl Clone	derive(Clone)
+SharedStats impl Copy	derive(Copy)
+SharedStats impl Debug	derive(Debug)
+SharedStats impl Default	derive(Default)
+SharedStats impl PartialEq	derive(PartialEq)
+SharedStats impl Serialize	derive(Serialize)
 StateCarry	pub enum StateCarry { Fresh, Carried, Migrated { from: u32, to: u32 }, Reset { from: u32, to: u32 } }
 StateCarry impl Clone	derive(Clone)
 StateCarry impl Copy	derive(Copy)
@@ -417,15 +512,41 @@ StateValue impl Debug	derive(Debug)
 StateValue impl Deserialize	derive(Deserialize)
 StateValue impl PartialEq	derive(PartialEq)
 StateValue impl Serialize	derive(Serialize)
+TickTimes	pub struct TickTimes { pub wall_ms: f64, pub mods_ms: f64, pub apply_ms: f64, pub parallel_groups: u32, pub parallel_mods: u32, pub workers: u32 }
+TickTimes impl Clone	derive(Clone)
+TickTimes impl Copy	derive(Copy)
+TickTimes impl Debug	derive(Debug)
+TickTimes impl Default	derive(Default)
+TickTimes impl Deserialize	derive(Deserialize)
+TickTimes impl PartialEq	derive(PartialEq)
+TickTimes impl Serialize	derive(Serialize)
+TypeCheckError	pub struct TypeCheckError { pub code: &'static str, pub message: String, pub line: u32 }
+TypeCheckError impl Clone	derive(Clone)
+TypeCheckError impl Debug	derive(Debug)
+TypeCheckError impl Eq	derive(Eq)
+TypeCheckError impl PartialEq	derive(PartialEq)
+TypeCheckReport	pub struct TypeCheckReport { pub dialect: &'static str, pub checked: bool, pub analyzer: &'static str, pub definitions: String, pub errors: Vec<TypeCheckError> }
+TypeCheckReport impl Clone	derive(Clone)
+TypeCheckReport impl Debug	derive(Debug)
+TypeCheckReport impl Eq	derive(Eq)
+TypeCheckReport impl PartialEq	derive(PartialEq)
+decode_lua_rules	pub fn decode_lua_rules(_: &[u8], _: usize) -> Result<ScriptValue, ModError>
+decode_lua_rules_checked	pub fn decode_lua_rules_checked(_: &[u8], _: u64, _: usize) -> Result<ScriptValue, ModError>
 decode_luastate	pub fn decode(_: &[u8], _: &LuaLimits) -> Result<LuaStateFile, ModError>
-fuzz	pub mod fuzz
-fuzz::fuzz_targets	pub fn fuzz_targets() -> Vec<FuzzTarget>
+encode_lua_rules	pub fn encode_lua_rules(_: &ScriptValue, _: usize) -> Result<Vec<u8>, ModError>
+fuzz	#[cfg(feature = "ecs")] pub mod fuzz
+fuzz::fuzz_targets	#[cfg(feature = "ecs")] pub fn fuzz_targets() -> Vec<FuzzTarget>
+lua_rules_digest	pub fn lua_rules_digest(_: &[u8]) -> [u8; 32]
+lua_rules_hash	pub fn lua_rules_hash(_: &[u8]) -> u64
 luamod_migration_sources	pub fn luamod_migration_sources() -> Vec<u32>
 luamod_schema_fingerprint	pub fn luamod_schema_fingerprint() -> String
 luastate_migration_sources	pub fn luastate_migration_sources() -> Vec<u32>
 luastate_schema_fingerprint	pub fn luastate_schema_fingerprint() -> String
+migrate_luamod_ron	pub fn migrate_luamod_ron(_: &str) -> Result<String, String>
 mod_file_body_reads	pub fn mod_file_body_reads() -> u64
+regia_api_definitions	pub fn regia_api_definitions() -> String
 reset_mod_file_body_reads	pub fn reset_mod_file_body_reads()
 reset_vec3_userdata_creates	pub fn reset_vec3_userdata_creates()
+type_check	pub fn type_check(_: &str) -> TypeCheckReport
 upgrade_luastate	pub fn upgrade_luastate(_: &[u8]) -> Result<Vec<u8>, String>
 vec3_userdata_creates	pub fn vec3_userdata_creates() -> u64

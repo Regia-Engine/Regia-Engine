@@ -661,6 +661,13 @@ impl<'a> VariantIndex<'a> {
 #[cfg(test)]
 thread_local! {
     /// Variants step 3 looked at by scanning, for the tests that pin opening a product as linear.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static VARIANT_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

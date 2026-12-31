@@ -412,6 +412,32 @@ The job drives the render clock exactly as without a map and sets the simulation
 `Time::time_scale`. At 0.25 a burst of particles plays at its normal speed while the ship that fired it
 moves at a quarter.
 
+What each system does under a `time_map`:
+
+| System | Clock | What it covers |
+|---|---|---|
+| Animation: skeletons | render | `Animator` clips and graphs; montages, morph targets, motion matching and gait with them |
+| Animation: crowds | simulation | `CrowdAnimationPlugin`: one crowd step per fixed step |
+| Animation: properties | simulation | `PropertyAnimator` and node animation, in `FixedUpdate` |
+| Particles | render | `.vfx.ron` effects and their lights |
+| Cloth | simulation | the cloth and soft-body solver; the drawn mesh is blended between fixed steps |
+| Water | simulation | `WaterClock`: waves, ripples, and the water height that buoyancy reads |
+| Water: swash sheet | drawn frame | the GPU swash solver: one fixed step per frame drawn, whatever the map or `fps` (see below) |
+| Audio stems | render | the mix and every stem with the default `audio.timeline` (`render`); `output` and `sim` follow the simulation clock |
+| Camera shots | render | `ShotPlayer`, `render.sequence` and camera cuts |
+| UI | render | tweens, transitions, widgets and UI materials |
+| UI: subtitles | simulation | the subtitle queue; captions and dialogue lines with it, so they stay with the speaker |
+| Physics | simulation | bodies, joints, vehicles and everything else in `FixedUpdate` |
+| Replays | simulation | `replay.play` and the simulation bridges |
+| Replays: network | render | a recorded network session (`net.replay_*`), which plays on `RealTime` |
+
+`crates/regia_agent/tests/render_out_two_clocks.rs` renders a half-speed job for every row and measures
+the system named by the row.
+
+- **The swash sheet follows neither clock.** It advances by one fixed step per frame drawn. A job whose
+  `fps` equals the fixed rate, without a map, shows it at its true speed. At half speed it still runs at
+  full speed, and at 120 fps over a 60 Hz loop it runs twice as fast. Render shots of the swash zone at
+  the fixed rate and without a map until this changes.
 - **It is not motion blur.** `subframes` and `shutter_angle` still sample inside each frame on the
   render clock; the simulation moves by the same share of the frame's simulation step between
   subframes, so in simulation time the blur shortens, as with a high-speed camera. The two parameters
@@ -427,6 +453,51 @@ moves at a quarter.
   presentation only ([replay](replay.md#replayplay)).
 - **Gameplay in `Update`.** A system that moves gameplay in `Update` with `Time::delta` stays at render
   speed under a map. Move it to `FixedUpdate`, or read `Time::sim_delta`.
+
+## Rendering a live take again (`demo.play`, `start: "render_out"`)
+
+`demo.play` takes `start`: `"now"` (the default) plays the take at once, and `"render_out"` arms it for the
+next render job.
+
+A take recorded with `demo.record_start` and `demo.record_stop` (a `.frec`: the inputs of every fixed step
+plus the world at tick 0) can be rendered again offline, at any size and quality:
+
+```text
+demo.play        { "path": "takes/flight.frec", "start": "render_out" }   → { "armed": true, "steps": 3600 }
+render.out_start { "out": "renders/flight", "name": "flight", "frames": 720, "fps": 60,
+                   "width": 1080, "height": 1920, "layout": "portrait", "hud": false, "bit_depth": 16,
+                   "audio": { "stems": ["Sfx"] }, "aovs": ["depth"], "time_map": [{ "frame": 0, "scale": 0.5 }] }
+```
+
+The next job puts the world back to tick 0 and starts the recorded inputs on frame 0. Arm the take again
+before each job: one `demo.play` serves one job. All of the options above combine in one job, and two jobs
+from one take give the same `frame_hashes`, AOVs and stems.
+
+- **The size sets the picture, `layout` sets the UI.** `layout` picks the `UiVariant` that is laid out and
+  does nothing with `hud: false`. A 9:16 picture comes from `width` and `height`.
+- **9:16 is rendered, not cropped.** With the profile's `horizontal_plus` on (the desktop presets) a frame
+  narrower than 16:9 keeps the horizontal field of view a 16:9 frame has and shows more above and below. With it
+  off (the mobile presets) the vertical field of view stays, and a 9:16 frame shows the middle strip of
+  the 16:9 one, at full resolution. Set `horizontal_plus` for the job if the take was framed for 16:9.
+- **A slowed job needs fewer recorded steps.** The inputs run on the simulation clock, so 720 frames at half
+  speed use 360 steps of a 60 Hz take. The game runs on without input after the last recorded step.
+
+What does not combine is refused before anything is created, with an error that names both sides:
+
+| Asked for together | Do instead |
+| --- | --- |
+| `bit_depth: 16` and a movie `format` | `format` `"png"` or `"raw"` |
+| `bit_depth: 16` and `calibration: "applied"` | `calibration: "neutral"` |
+| `bit_depth: 16` and `hud: true`, in an app that has a HUD | `hud: false` |
+| `format: "exr"` and `bit_depth: 16` | drop `bit_depth`; EXR frames are 32-bit float |
+| `format: "exr"` and `calibration: "applied"` | `calibration: "neutral"` |
+| `format: "exr"` and `hud: true`, in an app that has a HUD | `hud: false` |
+| `aovs` and a movie `format` | `format` `"png"`, `"raw"` or `"exr"` |
+| `aov_format` `"png"` or `"png16"` and `depth`, `id`, `motion` or `material_id` | `aov_format` `"exr"` or `"raw"` |
+| a `time_map` scale that needs more than 64 fixed steps in one frame | a lower `scale` or a higher `fps` |
+
+`hud` is on by default, so a 16-bit or EXR job in a game with a HUD has to pass `hud: false`.
+`crates/regia_agent/tests/render_out_live_take.rs` checks the re-render and every row of this table.
 
 ## AOVs: depth, ids and motion vectors (`aovs`, `aov_format`)
 
@@ -546,8 +617,12 @@ Frame files (`format: "png"` or `"raw"`) are encoded and written by a pool of wo
 the thread that renders. The render thread renders, hashes and hands the frame over; it waits only when
 the queue is full (back-pressure), so memory stays flat: at most `writers` frames wait and `writers`
 more are being written. `writers` is 0..=16; 0 (the default) is automatic: half the cores, at most 8.
-A file appears under its final name only when it is complete (it is written to `<file>.part` and
-renamed). Progress reports `frame` (handed over) and `written` (the unbroken run on disk from frame 0).
+A file appears under its final name only when it is complete. Frame, AOV and WAV writers claim
+unique sibling temporaries exclusively and keep their writing handles until encoding finishes;
+they never open or remove an existing `<file>.part`. Concurrent writers own separate temporaries,
+and a failed frame write removes only its own temporary. A WAV that fails to sync stays unpublished
+under its unique temporary name for diagnosis. Progress reports `frame` (handed over) and `written`
+(the unbroken run on disk from frame 0).
 
 - **`png_compression`**: `"fast"` (the default), `"balanced"` or `"best"`. Fast deflate is several times
   quicker than best and the files are somewhat larger; best is the smallest file the encoder makes.
@@ -562,10 +637,14 @@ renamed). Progress reports `frame` (handed over) and `written` (the unbroken run
   encoding, so PNG at every level, raw, and any number of writers give the same hashes and the same
   decoded pixels (`crates/regia_agent/tests/render_out_frames.rs`).
 - **Cancel and failure guarantee.** Every frame handed over before a cancel is written: after a cancel
-  the files are exactly frames 0 to `frame - 1`, in order, none missing, none after, no `.part` file.
+  the files are exactly frames 0 to `frame - 1`, in order, none missing, none after, and no
+  temporary owned by a completed frame writer remains.
   If a write fails (disk full), the job fails and keeps only the unbroken run from frame 0 (a later
   file that finished first is removed); `frame`, `files` and the manifest's `frame_hashes` all stop at
   that run.
+- **Encoder discovery** searches `PATH` in directory order. Unix candidates must be regular files
+  with an execute bit. Windows uses `PATHEXT` in its configured order, including `.cmd` and `.bat`
+  shims; when unset, the suffixes are `.COM;.EXE;.BAT;.CMD`. An explicit suffix is used directly.
 - **No GPL tool is required.** Only the `ffv1`, `prores` and `dnxhr` formats pipe to an `ffmpeg` found
   on `PATH`, and they are optional; the default needs nothing. A deliverable can be made from the PNG or
   raw frames with any external encoder whose licence you are happy with: read the PNG sequence, or read
@@ -586,6 +665,9 @@ Workflow and the HUD layouts from the game side: [Rendering a video](../user-gui
 To render takes of a shot list or a sequence (folders per take, an automatic cut list, a job file
 that `regia render --job` runs headless), see [render jobs](render-jobs.md) (`render.out_job`,
 ADR-1616).
+
+To render one camera move through a scene, from the command line, over a local URL or in a running app,
+see [headless scene render](scene-render.md) (`render.scene`, ADR-16819).
 
 ## WebM movies without ffmpeg (`format: "webm"`)
 

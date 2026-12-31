@@ -25,6 +25,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 
+use crate::weekly_release::SnapshotDate;
+
 /// The decision log, relative to the workspace root.
 pub const DECISIONS: &str = "docs/decisions.md";
 /// The generated index, relative to the workspace root.
@@ -193,10 +195,17 @@ pub fn mentions(text: &str) -> BTreeSet<u32> {
     out
 }
 
-/// A release-notes file name (`v0.1.19.md`) as a sortable version, or `None` for fragments such as
-/// `v0.1.19-hair-cards.md`.
+/// A release-notes file name as a sortable key and its label, or `None` for fragments such as
+/// `v0.1.19-hair-cards.md`. A note is named for its version (`v0.1.19.md`) or, for a weekly, for its snapshot tag
+/// (`2026.12.24.md`). Weeklies sort by date, after every `0.x` version and before 1.0 (ADR-16714).
 pub fn release_version(file_name: &str) -> Option<(Vec<u32>, String)> {
-    let stem = file_name.strip_suffix(".md")?.strip_prefix('v')?;
+    let stem = file_name.strip_suffix(".md")?;
+    if let Some(date) = SnapshotDate::parse(stem) {
+        let mut key = vec![0, u32::MAX];
+        key.extend(date.parts());
+        return Some((key, stem.to_owned()));
+    }
+    let stem = stem.strip_prefix('v')?;
     let parts: Option<Vec<u32>> = stem.split('.').map(|p| p.parse::<u32>().ok()).collect();
     parts.map(|p| (p, format!("v{stem}")))
 }
@@ -584,6 +593,26 @@ Date: 2026-10-06   Status: proposed
         assert_eq!(first.get(&5).map(String::as_str), Some("v0.1.10"));
     }
 
+    /// ADR-16714: weekly notes are named by date. They come after the 0.x versions and before 1.0.
+    #[test]
+    fn a_weekly_note_is_a_release_between_the_0_x_versions_and_1_0() {
+        let releases = [
+            ("v1.0.0.md", "ADR-5 ADR-6 ADR-7 ADR-8"),
+            ("2026.12.31.md", "ADR-5 ADR-6 ADR-7"),
+            ("2026.12.24.md", "ADR-5 ADR-6"),
+            ("v0.9.1.md", "ADR-5"),
+            ("2026.12.24-lane.md", "ADR-8"),
+            ("2026.13.01.md", "ADR-8"),
+        ]
+        .map(|(name, text)| (name.to_string(), text.to_string()));
+        let first = first_release(&releases);
+        let label = |n: u32| first.get(&n).map(String::as_str);
+        assert_eq!(label(5), Some("v0.9.1"));
+        assert_eq!(label(6), Some("2026.12.24"));
+        assert_eq!(label(7), Some("2026.12.31"));
+        assert_eq!(label(8), Some("v1.0.0"));
+    }
+
     #[test]
     fn render_lists_every_adr_gaps_and_is_stable() {
         let adrs = parse(LOG);
@@ -668,6 +697,18 @@ Date: d   Status: accepted
     /// the duplicate and does not fail on it; this test does.
     #[test]
     fn adr_8862_is_used_once() {
+        assert_used_once(8862);
+    }
+
+    /// The decal grid ADR sits in the middle of the log, so appending the same entry again merges
+    /// without a conflict.
+    #[test]
+    fn adr_16295_is_used_once() {
+        assert_used_once(16295);
+    }
+
+    /// Fails when `docs/decisions.md` has no entry, or more than one, with this number.
+    fn assert_used_once(number: u32) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root");
@@ -675,13 +716,13 @@ Date: d   Status: accepted
         let parsed = parse(&text);
         let titles: Vec<&str> = parsed
             .iter()
-            .filter(|adr| adr.number == 8862)
+            .filter(|adr| adr.number == number)
             .map(|adr| adr.title.as_str())
             .collect();
         assert_eq!(
             titles.len(),
             1,
-            "ADR-8862 is numbered {} times: {}",
+            "ADR-{number} is numbered {} times: {}",
             titles.len(),
             titles.join(" / ")
         );

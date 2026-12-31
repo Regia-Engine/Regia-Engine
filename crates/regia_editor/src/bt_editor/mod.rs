@@ -23,6 +23,7 @@ use regia_ai::bt_edit::{self, BtIssue, BtOp};
 use regia_ai::{BehaviorTree, BehaviorTreeDef, BtDebugger, BtStatus, BtTaskRegistry};
 use regia_ecs::prelude::*;
 
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::command::{EditorCommand, UndoStack};
 use crate::pie::PieSession;
 
@@ -52,6 +53,8 @@ pub struct BtEditor {
     pub doc: BehaviorTreeDef,
     /// The document as last opened or saved (`None`: never saved).
     saved: Option<BehaviorTreeDef>,
+    /// The file's bytes as last read or written here: a save refuses to replace any others.
+    disk: Option<DiskBase>,
     /// Bumped by every document change.
     pub revision: u64,
     /// Which document is open: undo entries of another document do nothing.
@@ -77,6 +80,11 @@ pub struct BtEditor {
 }
 
 impl BtEditor {
+    /// The open document's identity in the undo history ([`crate::command::HistoryScope`]).
+    pub(crate) fn history_session(&self) -> u64 {
+        self.session
+    }
+
     /// Whether the document differs from the file.
     #[must_use]
     pub fn dirty(&self) -> bool {
@@ -98,6 +106,7 @@ impl BtEditor {
     /// Starts a new, empty tree (saved to `path` later).
     pub fn new_tree(&mut self, path: Option<PathBuf>) {
         self.doc = BehaviorTreeDef::default();
+        self.disk = path.as_deref().and_then(|path| DiskBase::read(path).ok());
         self.path = path;
         self.saved = None;
         self.session = crate::graph_kit::tabs::new_session();
@@ -114,11 +123,12 @@ impl BtEditor {
     ///
     /// The file cannot be read or parsed.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let doc = bt_edit::parse_bt_ron(&text).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
         self.doc = doc;
         self.saved = Some(self.doc.clone());
+        self.disk = Some(DiskBase::new(path, text.into_bytes()));
         self.path = Some(path.to_path_buf());
         self.session = crate::graph_kit::tabs::new_session();
         self.key_catalog = keys::KeyCatalog::default();
@@ -134,7 +144,8 @@ impl BtEditor {
     ///
     /// # Errors
     ///
-    /// No path, a path that is not a `.bt.ron`, or a failed write.
+    /// No path, a path that is not a `.bt.ron`, the open file changed on disk since it was opened
+    /// or saved here, a lock another user holds on it, or a failed write.
     pub fn save(&mut self, path: Option<&Path>, valid: bool) -> Result<PathBuf, String> {
         let path = path
             .map(Path::to_path_buf)
@@ -144,7 +155,15 @@ impl BtEditor {
             return Err(format!("{} is not a .bt.ron path", path.display()));
         }
         let text = bt_edit::to_canonical_ron(&self.doc)?;
-        write_atomic(&path, &text)?;
+        let written = save_checked(&path, self.disk.as_ref(), Some(text.as_bytes()), false).map_err(|e| match e {
+            CheckedSaveError::Conflict { path } => format!(
+                "{} changed on disk since it was opened or saved; nothing was written: open it again or save to \
+                 another path",
+                path.display()
+            ),
+            e => e.to_string(),
+        })?;
+        self.disk = Some(written.base);
         self.path = Some(path.clone());
         self.saved = Some(self.doc.clone());
         self.toast = if valid {
@@ -154,17 +173,6 @@ impl BtEditor {
         };
         Ok(path)
     }
-}
-
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("ron.new");
-    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
 /// Every problem of the open tree, with leaf tasks checked against the world's registry when it
@@ -240,6 +248,12 @@ impl BtEdit {
 }
 
 impl EditorCommand for BtEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::session(
+            crate::command::scope::BEHAVIOR_TREE,
+            self.session,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(world, self.session, &self.after, &self.layout_after);
     }
@@ -306,7 +320,7 @@ pub fn edit(
         layout_before,
         layout_after,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
@@ -324,7 +338,7 @@ fn commit_clipboard(world: &mut World, label: &str, after: BehaviorTreeDef, layo
         layout_before: editor.ui.clipboard_layout.clone(),
         layout_after,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
@@ -745,6 +759,60 @@ mod tests {
             .save(Some(&dir.join("x.ron")), true)
             .expect_err("wrong extension");
         assert!(err.contains(".bt.ron"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link planted beside the tree is never written through.
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_write_through_a_link_beside_the_tree() {
+        let dir = regia_test_utils::unique_temp_dir("bt-editor-link");
+        let outside = regia_test_utils::unique_temp_dir("bt-editor-link-outside");
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "keep").expect("victim");
+        std::os::unix::fs::symlink(&victim, dir.join("guard.bt.ron.new")).expect("link");
+        let path = dir.join("guard.bt.ron");
+        let mut editor = BtEditor::default();
+        editor.new_tree(Some(path.clone()));
+        editor.save(None, true).expect("saves");
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep");
+        let meta = std::fs::symlink_metadata(&path).expect("tree");
+        assert!(meta.file_type().is_file(), "{meta:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn save_refuses_a_tree_another_user_locked() {
+        let dir = regia_test_utils::unique_temp_dir("bt-editor-locked");
+        let path = dir.join("guard.bt.ron");
+        let mut editor = BtEditor::default();
+        editor.new_tree(Some(path.clone()));
+        let locks = [("guard.bt.ron".to_string(), "someone".to_string())];
+        crate::atomic_write::set_locked_by_others(&dir, locks.into());
+        let err = editor.save(None, true).expect_err("locked");
+        crate::atomic_write::set_locked_by_others(&dir, Default::default());
+        assert!(err.contains("locked_by_other"), "{err}");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_a_file_that_changed_on_disk_since_it_was_opened() {
+        let dir = regia_test_utils::unique_temp_dir("bt-editor-changed");
+        let path = dir.join("guard.bt.ron");
+        let mut editor = BtEditor::default();
+        editor.new_tree(Some(path.clone()));
+        editor.save(None, true).expect("saves");
+        editor.save(None, true).expect("saves over its own file");
+        editor.open(&path).expect("opens");
+        std::fs::write(&path, "external").expect("external edit");
+        let err = editor.save(None, true).expect_err("changed on disk");
+        assert!(err.contains("changed on disk"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("disk"), "external");
+        let copy = dir.join("copy.bt.ron");
+        editor.save(Some(&copy), true).expect("save as another path");
+        assert!(copy.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

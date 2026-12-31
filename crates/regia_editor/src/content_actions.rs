@@ -366,7 +366,7 @@ pub fn kind_key(rel: &str) -> String {
 /// The asset id in `rel`'s `.meta`.
 fn meta_asset_id(root: &Path, rel: &str) -> Option<regia_asset::AssetId> {
     let full = root.join(project_rel(rel));
-    std::fs::read(regia_asset::meta_path_for(&full))
+    regia_agent::confined_fs::read(regia_asset::meta_path_for(&full))
         .ok()
         .and_then(|bytes| regia_asset::MetaSidecar::from_ron(&bytes).ok())
         .map(|meta| meta.id)
@@ -430,7 +430,7 @@ pub fn plan_retarget(root: &Path, from: &str, to: &str) -> Vec<FileRewrite> {
         if rel == from || rel == to {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&full) else {
+        let Ok(text) = regia_agent::confined_fs::read_to_string(&full) else {
             continue;
         };
         if let Some(after) = rewrite_pair(&text, &from, &to, ids.as_ref()) {
@@ -460,13 +460,14 @@ fn rewrite_pair(text: &str, from: &str, to: &str, ids: Option<&(String, String)>
 
 /// Writes `bytes` to `path` atomically (temp file + rename).
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::atomic_write::guard_direct_write_io(path)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.regia-retarget.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    regia_agent::confined_fs::write(&tmp, bytes)?;
+    regia_agent::confined_fs::rename(&tmp, path)
 }
 
 /// Writes each file's `after` (or `before` with `back`), newest-first rollback on a failure.
@@ -497,6 +498,8 @@ pub(crate) struct DeletedFile {
 
 impl DeletedFile {
     pub(crate) fn delete(&self) -> std::io::Result<()> {
+        // Before the `.meta` goes, so a refusal leaves the pair whole.
+        crate::atomic_write::guard_remove(&self.full).map_err(std::io::Error::other)?;
         if self.meta.is_some() {
             let _ = std::fs::remove_file(regia_asset::meta_path_for(&self.full));
         }
@@ -513,6 +516,92 @@ impl DeletedFile {
         }
         Ok(())
     }
+}
+
+struct CreatedAsset {
+    full: PathBuf,
+    label: String,
+    folder: bool,
+    file: Option<DeletedFile>,
+    applied: bool,
+}
+
+impl EditorCommand for CreatedAsset {
+    fn apply(&mut self, world: &mut World) {
+        if self.applied {
+            return;
+        }
+        let result = if self.folder {
+            std::fs::create_dir(&self.full)
+        } else if let Some(file) = &self.file {
+            file.restore()
+        } else {
+            return;
+        };
+        match result {
+            Ok(()) => self.applied = true,
+            Err(error) => tracing::warn!("Cannot redo asset creation: {error}"),
+        }
+        crate::content_index::invalidate(world);
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        if !self.applied {
+            return;
+        }
+        let result = if self.folder {
+            std::fs::remove_dir(&self.full)
+        } else {
+            (|| {
+                let bytes = std::fs::read(&self.full)?;
+                let meta = match std::fs::read(regia_asset::meta_path_for(&self.full)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+                let file = DeletedFile {
+                    full: self.full.clone(),
+                    bytes,
+                    meta,
+                };
+                file.delete()?;
+                self.file = Some(file);
+                Ok(())
+            })()
+        };
+        match result {
+            Ok(()) => self.applied = false,
+            Err(error) => tracing::warn!("Cannot undo asset creation: {error}"),
+        }
+        crate::content_index::invalidate(world);
+    }
+
+    fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+        false
+    }
+    fn changes_level_state(&self) -> bool {
+        false
+    }
+    fn description(&self) -> String {
+        self.label.clone()
+    }
+}
+
+/// Records an already-created asset in the shared undo stack, retaining its bytes on undo.
+pub(crate) fn record_created_asset(world: &mut World, root: &Path, rel: &str) {
+    let full = root.join(rel);
+    let folder = full.is_dir();
+    push_undo(
+        world,
+        CreatedAsset {
+            full,
+            label: format!("Create {rel}"),
+            folder,
+            file: None,
+            applied: true,
+        },
+    );
+    crate::content_index::invalidate(world);
 }
 
 /// The undo entry of a retarget (and of a delete with replace): file-only, so it never marks
@@ -706,8 +795,8 @@ pub fn retarget(
 ///
 /// # Errors
 /// The [`retarget`] refusals (except `retarget_nothing`: an unreferenced asset is just deleted),
-/// `asset_missing`, `asset_replace_folder`, or `asset_delete_failed` (the references are put
-/// back).
+/// `asset_missing`, `asset_replace_folder`, `locked_by_other` (someone else locks the file; no
+/// reference is touched), or `asset_delete_failed` (the references are put back).
 pub fn delete_with_replace(
     world: &mut World,
     root: &Path,
@@ -722,9 +811,10 @@ pub fn delete_with_replace(
             format!("{from} is a folder: only a file can be replaced"),
         ));
     }
-    let bytes = std::fs::read(&full)
+    crate::atomic_write::guard_remove(&full).map_err(|e| ActionError::new("locked_by_other", e))?;
+    let bytes = regia_agent::confined_fs::read(&full)
         .map_err(|e| ActionError::new("asset_missing", format!("cannot read {from}: {e}")))?;
-    let meta = std::fs::read(regia_asset::meta_path_for(&full)).ok();
+    let meta = regia_agent::confined_fs::read(regia_asset::meta_path_for(&full)).ok();
     let files = plan_retarget(root, &from, &to);
     write_all(&files, false)?;
     let deleted = DeletedFile { full, bytes, meta };
@@ -896,7 +986,7 @@ pub fn retarget_many(
         if skip.contains(&rel.as_str()) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&full) else {
+        let Ok(text) = regia_agent::confined_fs::read_to_string(&full) else {
             continue;
         };
         let mut current = text.clone();
@@ -1414,9 +1504,11 @@ impl AssetDetails {
         let kind = crate::asset_search::asset_type(&rel).to_string();
         let cooked_bytes = meta_asset_id(root, &rel).and_then(|id| {
             let dir = regia_asset::cooked_cache_dir(root, regia_asset_pipeline::host_platform());
-            std::fs::metadata(dir.join(regia_asset::cooked_file_name(id)))
-                .ok()
-                .map(|m| m.len())
+            std::fs::metadata(regia_asset::cook_set::resolve(
+                &dir.join(regia_asset::cooked_file_name(id)),
+            ))
+            .ok()
+            .map(|m| m.len())
         });
         let (triangles, dimensions, duration_ms) = match kind.as_str() {
             "mesh" => (gltf_triangles(&full), None, None),
@@ -1500,7 +1592,7 @@ impl AssetDetails {
 /// Triangles of a glTF/GLB file from its JSON alone (index count / 3, or vertex count / 3 for a
 /// non-indexed primitive; triangle-list primitives only). No buffer is read.
 fn gltf_triangles(full: &Path) -> Option<u64> {
-    let bytes = std::fs::read(full).ok()?;
+    let bytes = regia_agent::confined_fs::read(full).ok()?;
     let gltf = gltf::Gltf::from_slice_without_validation(&bytes).ok()?;
     let mut total = 0u64;
     for mesh in gltf.meshes() {
@@ -1522,7 +1614,7 @@ fn gltf_triangles(full: &Path) -> Option<u64> {
 /// layout, public format description); other formats answer `None`.
 fn wav_duration_ms(full: &Path) -> Option<u64> {
     use std::io::Read;
-    let mut file = std::fs::File::open(full).ok()?;
+    let mut file = regia_agent::confined_fs::open(full).ok()?;
     let mut head = vec![0u8; 4096];
     let read = file.read(&mut head).ok()?;
     head.truncate(read);
@@ -2021,7 +2113,9 @@ pub fn picker_window(ctx: &egui::Context, world: &mut World, toast: &mut Option<
                 )),
             };
             let label = ui.label(tr!("ed-content-actions-filter", "Filter"));
-            let field = ui.text_edit_singleline(&mut job.filter).labelled_by(label.id);
+            let field = ui
+                .add(crate::controls::floor_text_line(ui, &mut job.filter))
+                .labelled_by(label.id);
             if !picker.focus_asked {
                 field.request_focus();
                 picker.focus_asked = true;
@@ -2283,7 +2377,7 @@ mod tests {
         let mut text = String::new();
         for events in [vec![], vec![key(Key::ArrowDown, Modifiers::NONE)]] {
             frame(&ctx, [400.0, 300.0], events, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut text).id(field))
+                ui.add(crate::controls::floor_singleline(ui, &mut text).id(field))
                     .request_focus();
                 selection_keys(ui.ctx(), &mut selection, &LISTED, 1, true);
             });

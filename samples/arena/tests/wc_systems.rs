@@ -406,6 +406,7 @@ fn first_bot(client: &mut Client) -> u64 {
 #[test]
 fn an_agent_drives_the_gameplay_systems_of_the_arena() {
     let project: PathBuf = regia_test_utils_temp("regia-wc-arena");
+    regia_test_utils::drive_seat(&project);
     let script_ok = Arc::new(AtomicBool::new(false));
     let flag = script_ok.clone();
     let script_project = project.clone();

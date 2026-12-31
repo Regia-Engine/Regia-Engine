@@ -71,7 +71,7 @@ During silence in VAD mode, nothing is sent (discontinuous transmission); the re
 
 ### 2.4 Limits and edge cases
 
-- At most 8 speakers are decoded and mixed per listener at once (`max_mixed_speakers`, default 8, range 1..=16). Overflow ranks speakers by `priority class` (team above proximity above party above global is the default, configurable), then by recent energy, then by lower sender id; ranking is re-evaluated every 10 frames with hysteresis so the audible set does not flap. Dropped speakers are neither decoded nor buffered.
+- At most 8 speakers are stream-decoded and mixed per listener by default (`max_mixed_speakers`, range 1..=16). Overflow ranks speakers by `priority class` (team above proximity above party above global is the default, configurable), then by recent energy, then by lower sender id. Ranking is re-evaluated every 10 frames with hysteresis. Parked speakers stay outside the jitter buffer and stream decoder. The listener can sample their energy from an individual packet with a separate, bounded probe.
 - Maximum transmit rate per sender enforced by the server: 60 packets/s average, bursts of 10. Excess is dropped and counted.
 - Maximum packet payload 400 bytes; larger encoder output is a bug (the encoder is capped, see § 2.6).
 - Sequence numbers wrap at 65536; timestamps wrap at 2^32; comparison is serial-number arithmetic.
@@ -101,7 +101,7 @@ A processing chain runs between conversion and encoding, each stage disabled by 
 3. **Echo cancellation** (`echo_cancel: off | on`): a frequency-domain adaptive filter in the style of the public WebRTC-family AEC (partitioned block frequency-domain NLMS plus a residual suppressor and delay estimation). Needs a reference signal: the final mixed output of the game, tapped after the bus tree on the audio thread into a ring buffer with the output latency recorded. It is only useful with open speakers; the default stays off, and headset users do not need it. A missing reference (no output device) turns it off with a warning.
 4. **Automatic gain** (`agc: off | on`): slow digital gain toward a target of about -20 dBFS RMS, max +18 dB, with a hard limiter, applied only while speech is detected.
 
-*Implementation status (ADR-2608, updated ADR-11571):* all four steps run. The chain order is high-pass, echo cancellation, noise suppression, automatic gain (echo cancellation before the non-linear suppressor), then voice activity and the encoder; the numbered list above is not the order. `strong` noise suppression runs as `light` (the network is not built) and `effective_processing` reports `noise_suppression_light`. Echo cancellation includes bulk delay estimation (up to `AEC_MAX_DELAY_MS` = 400 ms at 10 ms resolution), a two-path double-talk guard, and a post-convergence residual echo suppressor; it takes its reference from the session's own voice playout (`EchoReference::Playout`), the lock-free main-track final-mix bus-tree tap (`EchoReference::BusTap`, `Audio::drain_echo_reference`, recording output block latency), or frames the host pushes manually (`EchoReference::External`). The automatic gain also holds during far-end single talk so it never boosts residual echo. `voice_chat.processing` sets the stages and reads per-stage counters.
+*Implementation status (ADR-2608, updated ADR-11571):* all four steps run. The chain order is high-pass, echo cancellation, noise suppression, automatic gain (echo cancellation before the non-linear suppressor), then voice activity and the encoder; the numbered list above is not the order. `strong` noise suppression runs the recurrent network with the feature `voice-denoise-rnn` (ADR-16837; `noise_suppression_strong` in `effective_processing`; it adds 10 ms at 48 kHz and 13 ms at 16 and 24 kHz); without the feature it runs as `light` and `effective_processing` reports `noise_suppression_light`. Echo cancellation includes bulk delay estimation (up to `AEC_MAX_DELAY_MS` = 400 ms at 10 ms resolution), a two-path double-talk guard, and a post-convergence residual echo suppressor; it takes its reference from the session's own voice playout (`EchoReference::Playout`), the lock-free main-track final-mix bus-tree tap (`EchoReference::BusTap`, `Audio::drain_echo_reference`, recording output block latency), or frames the host pushes manually (`EchoReference::External`). The automatic gain also holds during far-end single talk so it never boosts residual echo. `voice_chat.processing` sets the stages and reads per-stage counters.
 
 All stages operate on 20 ms frames, are allocation-free after construction and are skipped (bypass, not silence) on any internal error. Their combined cost has a budget in § 10.
 
@@ -259,7 +259,7 @@ Access classes follow `specs/23`: *read* observes, *play* acts in a running game
 
 | Method | Class | Params | Result |
 |---|---|---|---|
-| `voice_chat.status` | read | none | `{ state, consent, can_prompt, mode, quality, device, rate, channels: [{id, name, kind, joined, active}], speakers: [{sender, state, entity?, muted, blocked, level}], effective_processing, loopback, test_mode }` |
+| `voice_chat.status` | read | none | `{ state, consent, can_prompt, mode, quality, device, rate, channels: [{id, name, kind, joined, active}], speakers: [{sender, state, entity?, muted, blocked, level, hrtf}], hrtf, effective_processing, noise_suppression: {requested, active, latency_ms}, loopback, test_mode }` |
 | `voice_chat.set_channel` | play | `{ channel, join?: bool, active?: bool, radius?: f32 }` | updated channel record; `active: true` makes it the transmit channel |
 | `voice_chat.mute` | play | `{ target: "self" \| "deafen" \| {sender} \| {account}, muted: bool, block?: bool, persist?: bool }` | `{ applied, persisted }` |
 | `voice_chat.loopback` | play | `{ enabled: bool, source?: "mic" \| "sine" \| "noise" }` | `{ enabled, source }` |
@@ -278,6 +278,8 @@ Guide page: `book/agents/voice-chat.md`. COVERAGE.md row text: `Voice chat | voi
 ## 6. Editor surface
 
 Brief; the agent protocol is primary. A "Voice chat" panel (desktop editor, PIE): channel list with join/active toggles and radius gizmo in the viewport for proximity channels, a speaker list with level bars and mute/block buttons, a stats readout (jitter depth, loss, bitrate), and the test-source/loopback/network-simulator controls. The inspector edits `config/voice_chat.ron` through reflection. The panel never opens the microphone in the editor unless consent is set in the editor's own profile.
+
+*Implementation status (ADR-16837):* the mixer dock's Voice chat section shows the transmit state, talk gate, active noise suppressor and the speaker list (level, jitter, loss, placement) with a mute switch per speaker; `editor.voice_panel_get` and `editor.voice_panel_mute` are its agent surface. Channel toggles, the radius gizmo, block, bitrate and the test controls are not in the section; they are reachable through `voice_chat.*`.
 
 ## 7. Determinism notes
 
@@ -316,7 +318,7 @@ No test below needs a microphone or sound device unless marked (device). None as
 - **macOS** (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`): CoreAudio through cpal; the microphone privacy prompt is requested by the OS on first open, and a missing usage-description entry makes the open fail, mapped to `permission_denied`.
 - **Dependencies (decided, ADR-1585; each needs a `docs/03` row and a passing `cargo deny check`)**:
   - Opus: feature `voice-opus`, rules and fallback in § 3 (Decision: codec dependency). libopus is C: the one native dependency this feature may add, built with `cc` only, never on by default.
-  - Recurrent-network noise suppression of the RNNoise class: feature `voice-denoise-rnn`, off by default; a Rust implementation with a BSD/MIT licence only, otherwise the feature stays unbuilt and `strong` behaves as `light`. Not part of the first delivery.
+  - Recurrent-network noise suppression of the RNNoise class: feature `voice-denoise-rnn`, off by default; a Rust implementation with a BSD/MIT licence only, otherwise the feature stays unbuilt and `strong` behaves as `light`. Built with `nnnoiseless` (BSD-3-Clause, network weights in the crate), ADR-16837.
   - AEC: implement the public algorithm in Rust (partitioned-block frequency-domain adaptive filter); do not link a large third-party media stack.
   - Resampling: the baseline linear resampler stays for playout; capture conversion uses a small windowed-sinc polyphase resampler written in `regia_audio::voice_chat` (no new dependency).
   - Frames (FFT for tests and AEC): reuse an FFT already in the workspace lockfile if one exists, else a local radix-2 in `voice_chat::dsp`; no new dependency for this.
@@ -346,7 +348,7 @@ No per-frame heap allocation on the capture and audio-callback paths; all buffer
 Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Third-party voice SDKs and platform voice services (a platform adapter may implement `VoiceChatTransport` or replace the codec later; not designed here).
-- Speech-to-text, text-to-speech, voice changers, spatial HRTF for chat beyond what the spatial path already offers, recording or replay of voice, server-side mixing, multi-track transcript export.
+- Speech-to-text, text-to-speech, voice changers, spatial HRTF for chat beyond what the spatial path already offers (a placed speaker goes through the engine's HRTF sphere when the listener has HRTF on, ADR-16837), recording or replay of voice, server-side mixing, multi-track transcript export.
 - Peer-to-peer topology (format compatible, § 2.10) and a relay cluster.
 - Text chat (separate feature; shares the channel ids).
 - Automatic language detection or profanity filtering; the moderation hooks only forward reports.
@@ -376,8 +378,8 @@ Decisions made in review (ADR-1585):
 
 As built (ADR-5642): a local account mute also queues a `mute_hint` for every slot bound to that account (once per change);
 `voice_chat.mute` refuses `block: true` with a `{ sender }` target (blocks are per account); `voice_chat.stats` is a *play*
-method because `reset` mutates counters; `voice_chat_denoise` is opened by the light suppressor (strong runs as light,
-ADR-2608) and `voice_chat_decode` by both codecs. Not built at v0.5 (follow-ups): the `DecodedFrame` event and
+method because `reset` mutates counters; `voice_chat_denoise` is opened by the suppressor that runs (light, or strong with
+`voice-denoise-rnn`) and `voice_chat_decode` by both codecs. Not built at v0.5 (follow-ups): the `DecodedFrame` event and
 `emit_decoded_frames`, the 10 Hz debounce of `SpeakerActivity` (edges are sent as they happen), `VoiceChatModeration::on_report`,
 skipping buffer and decode for speakers outside the audible set (they are reset every 10 frames and, while the set is full, not mixed), the fade over
 the frame after five concealed frames (output steps to silence), `speakers[].entity` in `voice_chat.status`, and the
@@ -411,6 +413,13 @@ not open falls back to the system default in the session, with one warning per n
 kind is capped at 256 pending events; drops are counted in `SessionStats::events_dropped` and
 `decoded_frames_dropped` (`voice_chat.stats` totals). `decode_errors` counts every refused payload, also when the
 concealment covers the frame.
+
+ADR-16590 and ADR-17200 update parked ranking to use sampled packet energy at equal priority.
+PCM is measured directly. Opus uses a resettable probe per supported quality. Each voice frame
+admits at most 16 sample attempts, including at most 8 Opus probes. Failed attempts spend budget
+and record floor energy until the speaker can be sampled again.
+The minimum interval between attempts grows with the number of parked speakers to
+leave room for a full round of probes when senders use two-frame packets.
 
 As built in v0.9 follow-up round (ADR-11571): SP-32's three clauses (`VoiceChatModeration::on_report`,
 skipping decode outside a full audible set, and the device-fallback "logs once" guard) were verified

@@ -3,7 +3,7 @@
 //! fixed tables and seeds, so the checked-in pack regenerates bit-identically.
 //!
 //! Textures are 1 m per repeat on materials (2 m on terrain), albedo and normal maps at
-//! [`TEXTURE_SIZE`] and ORM and height maps at half that. Materials are `.material.ron` v7,
+//! [`TEXTURE_SIZE`] and ORM and height maps at half that. Materials are `.material.ron` v9,
 //! the terrain stack is `.terrain.layers.ron` v5 and the primitives are GLB.
 
 use super::meshgen::{self, Mesh};
@@ -716,7 +716,7 @@ fn tex_path(set: &str, map: &str) -> String {
 /// The `.material.ron` version the pack's materials are written at. `regia_asset` is only a
 /// dev-dependency here, so the number is restated; `core_materials_parse_and_name_pack_textures`
 /// fails when it falls behind `regia_asset::MATERIAL_FORMAT_VERSION`.
-const MATERIAL_FORMAT_VERSION: u32 = 8;
+const MATERIAL_FORMAT_VERSION: u32 = 9;
 
 fn material_ron(name: &str, surface: Surface) -> String {
     let f = |v: f32| format!("{v:?}");

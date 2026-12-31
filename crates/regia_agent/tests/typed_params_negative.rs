@@ -44,6 +44,7 @@ const SKIP: &[(&str, &str)] = &[
     ("seeing.compare", "path traces and writes `map_png`"),
     ("quality.detect", "enumerates GPU adapters"),
     ("play.hitch_report", "measures wall-clock frame times"),
+    ("play.replay_budget", "measures wall-clock frame times"),
 ];
 
 /// Frames run after each request, so deferred handlers (`play.step`, `play.wait_until`) and the

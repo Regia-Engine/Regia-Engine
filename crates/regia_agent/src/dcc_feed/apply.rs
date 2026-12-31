@@ -34,9 +34,9 @@ use super::registry::{ItemRecord, ItemState};
 use super::session::SessionId;
 use super::settings::{DccFeedSettings, Playout};
 use super::wire::{
-    CameraFrame, ClipPush, ErrorCode, FeedKind, FrameInfo, ItemDeclare, Lens, LightFrame, MeshUpdate,
-    Message, PoseFrame, SkeletonStatic, TexturePush, TextureSource, TransformBlock, TransformFrame,
-    WireError, section,
+    CameraFrame, ClipPush, ClipTrack, ErrorCode, FeedKind, FrameInfo, ItemDeclare, Lens, LightFrame,
+    MeshUpdate, Message, PoseFrame, SkeletonStatic, TexturePush, TextureSource, TransformBlock,
+    TransformFrame, WireError, section,
 };
 
 /// Range of a point light the sender left unbounded (0 on the wire), in meters.
@@ -1439,7 +1439,7 @@ fn resolve_texture_path(project: Option<&Path>, path: &str) -> Result<std::path:
 
 fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, WireError> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(|e| wire_err(ErrorCode::PathDenied, e.to_string()))?;
+    let file = crate::confined_fs::open(path).map_err(|e| wire_err(ErrorCode::PathDenied, e.to_string()))?;
     let mut data = Vec::new();
     file.take(cap as u64 + 1)
         .read_to_end(&mut data)
@@ -1494,7 +1494,39 @@ fn decode_png(bytes: &[u8], max_dim: u32, max_decoded_bytes: u64) -> Option<LabT
 
 fn on_clip(registry: &mut DccFeedRegistry, session: SessionId, c: ClipPush) {
     let bound = registry.table.resolve(session, c.bind_handle).ok();
+    registry.clip_order.retain(|(name, _)| *name != c.name);
+    registry.clip_order.push_back((c.name.clone(), clip_bytes(&c)));
     registry.clips.insert(c.name.clone(), FeedClip { clip: c, bound });
+    trim_clips(registry, MAX_TRANSIENT_CLIP_BYTES);
+}
+
+/// Most transient clips kept at once, whatever their size.
+const MAX_TRANSIENT_CLIPS: usize = 4096;
+/// Most bytes of transient clips kept at once; the newest clip stays even when it alone is larger.
+const MAX_TRANSIENT_CLIP_BYTES: u64 = 512 << 20;
+
+/// The memory `clip` holds: its keys, names and track records.
+fn clip_bytes(clip: &ClipPush) -> u64 {
+    let tracks: usize = clip
+        .tracks
+        .iter()
+        .map(|t| {
+            size_of::<ClipTrack>() + t.target.len() + (t.times.len() + t.values.len()) * size_of::<f32>()
+        })
+        .sum();
+    (clip.name.len() + tracks) as u64
+}
+
+/// Drops the least recently pushed clips above `cap` bytes or above [`MAX_TRANSIENT_CLIPS`].
+fn trim_clips(registry: &mut DccFeedRegistry, cap: u64) {
+    let mut total: u64 = registry.clip_order.iter().map(|(_, bytes)| bytes).sum();
+    while registry.clip_order.len() > 1 && (total > cap || registry.clip_order.len() > MAX_TRANSIENT_CLIPS) {
+        let Some((name, bytes)) = registry.clip_order.pop_front() else {
+            return;
+        };
+        registry.clips.remove(&name);
+        total = total.saturating_sub(bytes);
+    }
 }
 
 #[cfg(test)]
@@ -1692,5 +1724,47 @@ mod tests {
         evict_textures(&mut registry, u64::MAX);
         assert_eq!(registry.textures.len(), MAX_TRANSIENT_TEXTURES);
         assert!(!registry.textures.contains_key("t0") && registry.textures.contains_key("t4105"));
+    }
+
+    fn clip(name: &str, keys: usize) -> ClipPush {
+        ClipPush {
+            name: name.to_owned(),
+            fps: 30.0,
+            duration_s: 1.0,
+            looping: false,
+            bind_handle: 0,
+            tracks: vec![ClipTrack {
+                target: "root".to_owned(),
+                property: 0,
+                interp: 1,
+                times: vec![0.0; keys],
+                values: vec![0.0; keys * 3],
+            }],
+        }
+    }
+
+    /// A sender that pushes clip after clip under new names does not grow the store without bound:
+    /// the least recently pushed ones go first, by count and by bytes.
+    #[test]
+    fn transient_clips_are_bounded() {
+        let mut registry = DccFeedRegistry::default();
+        on_clip(&mut registry, 1, clip("kept", 1));
+        for i in 0..MAX_TRANSIENT_CLIPS + 10 {
+            on_clip(&mut registry, 1, clip(&format!("n{i}"), 1));
+            if i % 100 == 0 {
+                on_clip(&mut registry, 1, clip("kept", 1));
+            }
+        }
+        assert_eq!(registry.clips.len(), MAX_TRANSIENT_CLIPS);
+        assert!(registry.clips.contains_key("kept"), "pushed again, so recent");
+        assert!(!registry.clips.contains_key("n0"));
+
+        let mut registry = DccFeedRegistry::default();
+        on_clip(&mut registry, 1, clip("a", 1));
+        on_clip(&mut registry, 1, clip("b", 1));
+        trim_clips(&mut registry, clip_bytes(&clip("b", 1)));
+        assert_eq!(registry.clips.keys().collect::<Vec<_>>(), ["b"]);
+        trim_clips(&mut registry, 0);
+        assert_eq!(registry.clips.len(), 1, "the newest clip always stays");
     }
 }

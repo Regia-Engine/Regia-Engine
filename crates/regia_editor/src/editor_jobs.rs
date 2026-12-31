@@ -530,6 +530,8 @@ pub fn tick(world: &mut World) {
     crate::project_health::tick_job(world);
     // The Retarget panel's "Retarget clips…" batch (ADR-7801).
     crate::anim::retarget_panel::tick_batch(world);
+    // Animation ▸ Import video capture (ADR-17670).
+    crate::anim::video_mocap::tick(world);
     crate::world_edit::tick(world);
     crate::blockout::tick(world);
     crate::platforms_panel::tick(world);
@@ -539,11 +541,15 @@ pub fn tick(world: &mut World) {
     crate::terrain_source_import::tick_job(world);
     // Terrain ▸ Overview (ADR-8596): a returned bake ends its job.
     crate::terrain_overview_job::tick_job(world);
+    crate::terrain_erosion_job::tick_job(world);
+    crate::terrain_cover::tick_job(world);
+    crate::terrain_rules::tick_job(world);
     // The content scale proof's progress and report identity events (CT-32, ADR-8684).
     crate::content_scale_jobs::tick(world);
     crate::cloth_panel::tick_paint_job(world);
     // Polygon modeling ▸ Export (spec 127 § 10): a returned writer publishes its GLB.
     crate::modeling_export::tick(world);
+    crate::geometry_processing::tick(world);
     // The material analyzer's project scan (AST-22).
     crate::material_analyzer::tick(world);
 }

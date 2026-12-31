@@ -21,6 +21,7 @@ wgpu = { workspace = true }
 bytemuck = { workspace = true }
 serde = { workspace = true }
 ron = { workspace = true }
+toml = { workspace = true }
 postcard = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -29,3 +30,4 @@ tracing = { workspace = true }
 regia_test_utils = { workspace = true }
 regia_ecs = { workspace = true }
 png = { workspace = true }
+tracing-subscriber = { workspace = true }

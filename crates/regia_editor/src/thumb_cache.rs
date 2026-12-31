@@ -13,19 +13,24 @@
 //!   old files are pruned oldest-first when the folder grows past [`DEFAULT_DISK_BUDGET`]
 //!   ([`prune_disk`]). The folder is a cache: deleting it is always safe.
 //! - **Worker:** one background thread reads cached files and makes texture thumbnails (decode,
-//!   shrink to fit, center on a transparent square, store). Requests are only made for tiles in
-//!   view; a queued request that is not renewed for [`KEEP_FRAMES`] frames (the user scrolled
-//!   away) is dropped before it costs anything.
+//!   shrink to fit, center on a transparent square, store). A worker that stopped is replaced; no
+//!   picture is ever decoded on the thread that draws ([`decodes_on_this_thread`] counts them).
+//! - **Cancelling:** requests are only made for tiles in view, and a tile in view renews its
+//!   request every frame. One that is not renewed for [`KEEP_FRAMES`] frames (the user scrolled
+//!   away) is cancelled wherever it is: dropped from the queue, skipped by the worker when it has
+//!   not started on it (ADR-16857), or taken off the list of models to draw.
 //! - **GPU:** models and materials (on the built-in sphere) the disk cache does not have wait for
-//!   [`ThumbCache::render_meshes`], which draws a few per frame on the main thread with the batch
-//!   [`ThumbnailRenderer`] and hands the pixels to the worker to store.
+//!   [`ThumbCache::render_meshes`]. It has the worker load the next few from their files, draws the
+//!   loaded ones, a few per frame, on the main thread with the batch [`ThumbnailRenderer`], and
+//!   hands the pixels to the worker to store.
 //!
 //! Every step is counted in [`ThumbStats`], which is how tests and agents check the cache without a
 //! clock (`editor.asset_thumbnails`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,8 +55,31 @@ pub const DEFAULT_MEMORY_ENTRIES: usize = 512;
 pub const DEFAULT_DISK_BUDGET: u64 = 256 * 1024 * 1024;
 /// Requests handed to the worker at once.
 pub const MAX_IN_FLIGHT: usize = 8;
-/// A queued request not renewed for more than this many frames is dropped.
+/// A request not renewed for more than this many frames is cancelled.
 pub const KEEP_FRAMES: u64 = 2;
+/// Models and materials kept loaded (or loading) for the GPU at once: enough that the next one is
+/// ready when its turn comes, few enough that a folder of large models does not fill memory.
+pub const MAX_SUBJECTS: usize = 4;
+
+/// The `last` frame of a request that is not tied to a tile in view: never out of view.
+const KEPT: u64 = u64::MAX;
+
+thread_local! {
+    static DECODES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts one picture, model or material read from its file on the calling thread.
+fn note_decode() {
+    DECODES.with(|count| count.set(count.get() + 1));
+}
+
+/// How many pictures, models and materials the thumbnail code has read from files on the calling
+/// thread. Asked on the thread that draws the editor it is the number of times a thumbnail held up
+/// a frame, so it stays 0 (`ui_decodes` of `editor.asset_thumbnails`).
+#[must_use]
+pub fn decodes_on_this_thread() -> u64 {
+    DECODES.with(Cell::get)
+}
 
 /// What a thumbnail is made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,8 +231,11 @@ pub struct ThumbStats {
     pub failed: u64,
     /// Pictures evicted from memory.
     pub evicted: u64,
-    /// Queued requests dropped because their tile left the view.
+    /// Requests dropped before the worker had them (or while they waited for the GPU) because
+    /// their tile left the view.
     pub dropped: u64,
+    /// Requests the worker skipped because their tile left the view while they were with it.
+    pub cancelled: u64,
     /// Worker results thrown away because the file changed (or the project closed) meanwhile.
     pub stale_results: u64,
     /// Disk files removed by pruning.
@@ -222,6 +253,16 @@ enum Job {
         file: PathBuf,
         kind: ThumbSource,
         px: u32,
+        /// Set when the tile left the view: a job not started yet is skipped.
+        cancel: Arc<AtomicBool>,
+    },
+    /// Load the model or material a GPU thumbnail shows.
+    Subject {
+        root: PathBuf,
+        rel: String,
+        key: u64,
+        library: MeshLibrary,
+        cancel: Arc<AtomicBool>,
     },
     /// Store a GPU-rendered picture.
     Store { file: PathBuf, rgba: Vec<u8>, px: u32 },
@@ -233,10 +274,21 @@ enum Outcome {
     Image(egui::ColorImage, ThumbOrigin),
     NeedsGpu(Option<Arc<LoadedModel>>),
     Failed(String),
+    /// Skipped: the tile had left the view.
+    Cancelled,
 }
 
 enum Reply {
-    Loaded { rel: String, key: u64, outcome: Outcome },
+    Loaded {
+        rel: String,
+        key: u64,
+        outcome: Outcome,
+    },
+    Subject {
+        rel: String,
+        key: u64,
+        subject: Result<Arc<LoadedModel>, String>,
+    },
     Pruned(usize),
 }
 
@@ -266,7 +318,7 @@ fn spawn_worker() -> Option<Worker> {
             replies: Mutex::new(reply_rx),
         }),
         Err(err) => {
-            tracing::warn!(target: "regia_editor", "thumbnail thread: {err}; thumbnails load on the UI thread");
+            tracing::warn!(target: "regia_editor", "thumbnail thread: {err}; no thumbnails until it starts");
             None
         }
     }
@@ -282,10 +334,26 @@ fn run_job(job: Job) -> Option<Reply> {
             file,
             kind,
             px,
+            cancel,
         } => {
             let _span = tracing::info_span!(target: "regia_editor", "thumb_load").entered();
-            let outcome = load_or_make(&root, &rel, &source, &file, kind, px);
+            let outcome = load_or_make(&root, &rel, &source, &file, kind, px, &cancel);
             Some(Reply::Loaded { rel, key, outcome })
+        }
+        Job::Subject {
+            root,
+            rel,
+            key,
+            library,
+            cancel,
+        } => {
+            // Nobody waits for a cancelled subject, so it needs no reply.
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let _span = tracing::info_span!(target: "regia_editor", "thumb_subject").entered();
+            let subject = load_subject(&library, &root, &rel);
+            Some(Reply::Subject { rel, key, subject })
         }
         Job::Store { file, rgba, px } => {
             if let Err(err) = store_png(&file, &rgba, px) {
@@ -297,16 +365,34 @@ fn run_job(job: Job) -> Option<Reply> {
     }
 }
 
-fn load_or_make(root: &Path, rel: &str, source: &Path, file: &Path, kind: ThumbSource, px: u32) -> Outcome {
+fn load_or_make(
+    root: &Path,
+    rel: &str,
+    source: &Path,
+    file: &Path,
+    kind: ThumbSource,
+    px: u32,
+    cancel: &AtomicBool,
+) -> Outcome {
+    if cancel.load(Ordering::Relaxed) {
+        return Outcome::Cancelled;
+    }
     if let Some(image) = read_cached(file, px) {
         return Outcome::Image(image, ThumbOrigin::Disk);
     }
+    // The cache read may have waited for the disk: look again before the expensive part.
+    if cancel.load(Ordering::Relaxed) {
+        return Outcome::Cancelled;
+    }
     match kind {
         ThumbSource::Mesh | ThumbSource::Material => Outcome::NeedsGpu(None),
-        ThumbSource::Procgen => match crate::procgen::plant_preview::plant_thumbnail_model(root, rel, 0) {
-            Ok(model) => Outcome::NeedsGpu(Some(model)),
-            Err(err) => Outcome::Failed(err),
-        },
+        ThumbSource::Procgen => {
+            note_decode();
+            match crate::procgen::plant_preview::plant_thumbnail_model(root, rel, 0) {
+                Ok(model) => Outcome::NeedsGpu(Some(model)),
+                Err(err) => Outcome::Failed(err),
+            }
+        }
         ThumbSource::Texture => match make_texture_thumb(source, px) {
             Ok(rgba) => {
                 if let Err(err) = store_png(file, &rgba, px) {
@@ -325,7 +411,8 @@ fn load_or_make(root: &Path, rel: &str, source: &Path, file: &Path, kind: ThumbS
 
 /// A cached picture of exactly `px`×`px`, or `None` (missing, unreadable, or another size).
 fn read_cached(file: &Path, px: u32) -> Option<egui::ColorImage> {
-    let bytes = std::fs::read(file).ok()?;
+    let bytes = regia_agent::confined_fs::read(file).ok()?;
+    note_decode();
     let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         .ok()?
         .to_rgba8();
@@ -355,11 +442,16 @@ pub fn fit_size(width: u32, height: u32, px: u32) -> (u32, u32) {
 /// A texture thumbnail: the image decoded, shrunk to fit `px` (aspect kept) and centered on a
 /// transparent `px`×`px` square. Returns unpremultiplied RGBA8.
 ///
+/// Reads and decodes on the calling thread: panels draw from a [`ThumbCache`] or
+/// [`crate::picture_loader`], which call it on a background thread.
+///
 /// # Errors
 ///
 /// The file cannot be read or decoded, or the image is empty.
 pub fn make_texture_thumb(source: &Path, px: u32) -> Result<Vec<u8>, String> {
-    let bytes = std::fs::read(source).map_err(|err| format!("cannot read {}: {err}", source.display()))?;
+    note_decode();
+    let bytes = regia_agent::confined_fs::read(source)
+        .map_err(|err| format!("cannot read {}: {err}", source.display()))?;
     let decoded = image::load_from_memory(&bytes)
         .map_err(|err| format!("cannot decode {}: {err}", source.display()))?
         .to_rgba8();
@@ -396,11 +488,22 @@ fn store_png(file: &Path, rgba: &[u8], px: u32) -> Result<(), String> {
         .map_err(|err| format!("png encode: {err}"))?;
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp = file.with_extension(format!("{}-{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, &bytes).map_err(|err| format!("cannot write {}: {err}", tmp.display()))?;
-    std::fs::rename(&tmp, file).map_err(|err| {
+    regia_agent::confined_fs::write(&tmp, &bytes)
+        .map_err(|err| format!("cannot write {}: {err}", tmp.display()))?;
+    regia_agent::confined_fs::rename(&tmp, file).map_err(|err| {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot rename to {}: {err}", file.display())
     })
+}
+
+/// The model or material sphere a GPU thumbnail of `rel` shows, loaded from its file.
+fn load_subject(library: &MeshLibrary, root: &Path, rel: &str) -> Result<Arc<LoadedModel>, String> {
+    note_decode();
+    match ThumbSource::of(rel) {
+        Some(ThumbSource::Material) => material_sphere(library, root, rel),
+        Some(ThumbSource::Procgen) => crate::procgen::plant_preview::plant_thumbnail_model(root, rel, 0),
+        _ => library.model(Some(root), rel),
+    }
 }
 
 /// The built-in sphere wearing the material at `rel` (a material's thumbnail subject).
@@ -491,6 +594,34 @@ struct Slot {
     origin: ThumbOrigin,
 }
 
+/// A request the worker has.
+struct InFlight {
+    rel: String,
+    key: u64,
+    /// The last frame it was requested.
+    last: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// What the GPU thumbnail of a [`GpuWait`] shows.
+enum Subject {
+    /// Not loaded yet (waits for a GPU device, or for its turn).
+    Missing,
+    /// The worker is loading it.
+    Loading(Arc<AtomicBool>),
+    /// Loaded, or why it could not be.
+    Loaded(Result<Arc<LoadedModel>, String>),
+}
+
+/// A model or material waiting for its GPU thumbnail.
+struct GpuWait {
+    rel: String,
+    key: u64,
+    /// The last frame it was requested.
+    last: u64,
+    subject: Subject,
+}
+
 /// The Content Browser's thumbnail cache (see the module docs).
 #[derive(Resource)]
 pub struct ThumbCache {
@@ -499,6 +630,8 @@ pub struct ThumbCache {
     capacity: usize,
     disk_budget: u64,
     frame: u64,
+    /// The egui frame `frame` was last advanced for ([`Self::begin_ui_frame`]).
+    ui_frame: Option<u64>,
     entries: HashMap<String, Slot>,
     /// Path → current key (`None`: the file is missing), read once per path until forgotten.
     keys: HashMap<String, Option<u64>>,
@@ -506,13 +639,14 @@ pub struct ThumbCache {
     queue: VecDeque<String>,
     /// Queued path → the last frame it was requested.
     queued: HashMap<String, u64>,
-    /// Outstanding (path, source key) pairs, including superseded versions awaiting replies.
-    in_flight: HashSet<(String, u64)>,
-    gpu_wait: VecDeque<(String, u64, Option<Arc<LoadedModel>>)>,
-    gpu_waiting: HashSet<String>,
+    /// Outstanding requests, one per path and source key, including superseded versions and
+    /// cancelled ones awaiting replies (at most [`MAX_IN_FLIGHT`]).
+    in_flight: Vec<InFlight>,
+    gpu_wait: VecDeque<GpuWait>,
     worker: Option<Worker>,
     worker_started: bool,
-    /// Replies of jobs run on the UI thread when the worker could not start.
+    /// Replies that did not come through the worker's channel: the ones a stopped worker left
+    /// behind, and the refusals of a worker that could not start.
     inline: VecDeque<Reply>,
     renderer: Mutex<Option<ThumbnailRenderer>>,
     stats: ThumbStats,
@@ -537,14 +671,14 @@ impl ThumbCache {
             capacity: capacity.max(1),
             disk_budget: DEFAULT_DISK_BUDGET,
             frame: 0,
+            ui_frame: None,
             entries: HashMap::new(),
             keys: HashMap::new(),
             failed: HashMap::new(),
             queue: VecDeque::new(),
             queued: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: Vec::new(),
             gpu_wait: VecDeque::new(),
-            gpu_waiting: HashSet::new(),
             worker: None,
             worker_started: false,
             inline: VecDeque::new(),
@@ -579,7 +713,8 @@ impl ThumbCache {
         self.stats
     }
 
-    /// Zeroes the counters.
+    /// Zeroes the counters ([`decodes_on_this_thread`] is the thread's, not the cache's, and
+    /// keeps counting).
     pub fn reset_stats(&mut self) {
         self.stats = ThumbStats::default();
     }
@@ -621,6 +756,14 @@ impl ThumbCache {
             return;
         }
         self.root = root.map(Path::to_path_buf);
+        for load in &self.in_flight {
+            load.cancel.store(true, Ordering::Relaxed);
+        }
+        for wait in &self.gpu_wait {
+            if let Subject::Loading(cancel) = &wait.subject {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
         self.entries.clear();
         self.keys.clear();
         self.failed.clear();
@@ -628,7 +771,6 @@ impl ThumbCache {
         self.queued.clear();
         self.in_flight.clear();
         self.gpu_wait.clear();
-        self.gpu_waiting.clear();
         self.customs.clear();
         if let Some(root) = root {
             self.send(Job::Prune {
@@ -641,6 +783,17 @@ impl ThumbCache {
     /// Starts a frame: requests made from now on are this frame's.
     pub fn begin_frame(&mut self) {
         self.frame += 1;
+    }
+
+    /// Starts a frame for the egui frame `number` (`Context::cumulative_frame_nr_for` the root
+    /// viewport). Several panels, several browser windows and egui's second layout pass share one
+    /// cache in one frame: only the first call with a number advances it, so a request ages by
+    /// frames drawn and not by panels.
+    pub fn begin_ui_frame(&mut self, number: u64) {
+        if self.ui_frame != Some(number) {
+            self.ui_frame = Some(number);
+            self.begin_frame();
+        }
     }
 
     /// Drops every picture from memory (the disk cache stays).
@@ -694,8 +847,20 @@ impl ThumbCache {
     }
 
     /// Asks for the picture of a project-relative path this frame (call it for the tiles in view
-    /// only). Never blocks: a missing picture is queued and the answer is [`ThumbState::Pending`].
+    /// only: a request not renewed for [`KEEP_FRAMES`] frames is cancelled). Never blocks: a
+    /// missing picture is queued and the answer is [`ThumbState::Pending`].
     pub fn request(&mut self, rel: &str) -> ThumbState {
+        self.request_until(rel, self.frame)
+    }
+
+    /// [`Self::request`] for a caller that asks once and comes back later (an agent): the request
+    /// is not cancelled when no tile shows it.
+    pub fn request_kept(&mut self, rel: &str) -> ThumbState {
+        self.request_until(rel, KEPT)
+    }
+
+    /// [`Self::request`], renewing the request to the frame `last`.
+    fn request_until(&mut self, rel: &str, last: u64) -> ThumbState {
         self.stats.requests += 1;
         if self.root.is_none() || (ThumbSource::of(rel).is_none() && self.custom_stamp(rel).is_none()) {
             return ThumbState::Unsupported;
@@ -715,25 +880,65 @@ impl ThumbCache {
         {
             return ThumbState::Failed(message.clone());
         }
-        if self.gpu_waiting.contains(rel) {
+        if let Some(wait) = self.gpu_wait.iter_mut().find(|wait| wait.rel == rel) {
+            wait.last = wait.last.max(last);
             return ThumbState::NeedsGpu;
         }
-        // At most MAX_IN_FLIGHT pairs: avoid allocating a path just for this lookup.
-        if self
+        if let Some(load) = self
             .in_flight
-            .iter()
-            .any(|(path, active_key)| path == rel && *active_key == key)
+            .iter_mut()
+            .find(|load| load.rel == rel && load.key == key)
         {
+            // Back in view before the worker got to it: do it after all.
+            load.last = load.last.max(last);
+            load.cancel.store(false, Ordering::Relaxed);
             return ThumbState::Pending;
         }
+        self.enqueue(rel, last);
+        ThumbState::Pending
+    }
+
+    /// Queues `rel` for the worker, or renews its place in the queue.
+    fn enqueue(&mut self, rel: &str, last: u64) {
         match self.queued.get_mut(rel) {
-            Some(last) => *last = self.frame,
+            Some(renewed) => *renewed = (*renewed).max(last),
             None => {
-                self.queued.insert(rel.to_string(), self.frame);
+                self.queued.insert(rel.to_string(), last);
                 self.queue.push_back(rel.to_string());
             }
         }
-        ThumbState::Pending
+    }
+
+    /// Whether a request last renewed in the frame `last` is of a tile that left the view.
+    fn out_of_view(&self, last: u64) -> bool {
+        self.frame.saturating_sub(last) > KEEP_FRAMES
+    }
+
+    /// Cancels the requests of tiles that left the view: takes them off the queue and the GPU's
+    /// list, and tells the worker to skip the ones it has not started.
+    fn cancel_out_of_view(&mut self) {
+        let frame = self.frame;
+        let left = |last: u64| frame.saturating_sub(last) > KEEP_FRAMES;
+        let before = self.queued.len() + self.gpu_wait.len();
+        let queued = self.queued.len();
+        self.queued.retain(|_, last| !left(*last));
+        if self.queued.len() != queued {
+            let queued = &self.queued;
+            self.queue.retain(|rel| queued.contains_key(rel));
+        }
+        self.gpu_wait.retain(|wait| {
+            let keep = !left(wait.last);
+            if !keep && let Subject::Loading(cancel) = &wait.subject {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
+        self.stats.dropped += (before - self.queued.len() - self.gpu_wait.len()) as u64;
+        for load in &self.in_flight {
+            if left(load.last) {
+                load.cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The state of a path without requesting it (no file access, no counters).
@@ -757,7 +962,7 @@ impl ThumbCache {
         if self.keys.get(rel) == Some(&None) {
             return ThumbState::Failed("the file is missing".to_string());
         }
-        if self.gpu_waiting.contains(rel) {
+        if self.gpu_wait.iter().any(|wait| wait.rel == rel) {
             return ThumbState::NeedsGpu;
         }
         ThumbState::Pending
@@ -789,38 +994,59 @@ impl ThumbCache {
         Some(texture.id())
     }
 
-    /// Hands a job to the worker, starting it on first use; runs the job here when there is no
-    /// worker.
-    fn send(&mut self, job: Job) {
-        if !self.worker_started {
-            self.worker_started = true;
-            self.worker = spawn_worker();
-        }
-        let job = match &self.worker {
-            Some(worker) => match worker.jobs.send(job) {
+    /// Hands a job to the worker, starting it on first use and replacing one that stopped. When no
+    /// thread can start, a request fails (its answer says so) and disk housekeeping is skipped:
+    /// the job never runs here, on the thread that draws.
+    fn send(&mut self, mut job: Job) {
+        // A worker that stopped since the last job is only found out by sending: one more try.
+        for _ in 0..2 {
+            if self.worker.is_none() {
+                self.worker = spawn_worker();
+                if self.worker.is_some() && self.worker_started {
+                    tracing::info!(target: "regia_editor", "thumbnail thread restarted");
+                }
+                self.worker_started = true;
+            }
+            let Some(worker) = &self.worker else {
+                break;
+            };
+            match worker.jobs.send(job) {
                 Ok(()) => return,
-                Err(std::sync::mpsc::SendError(job)) => {
-                    let keep = match &job {
+                Err(std::sync::mpsc::SendError(back)) => {
+                    let keep = match &back {
                         Job::Load { rel, key, .. } => Some((rel.clone(), *key)),
                         _ => None,
                     };
                     self.worker_lost(keep.as_ref());
-                    job
+                    job = back;
                 }
-            },
-            None => job,
-        };
-        // No worker, or it stopped: run the job here.
-        self.worker = None;
-        if let Some(reply) = run_job(job) {
-            self.inline.push_back(reply);
+            }
+        }
+        let refusal = "the thumbnail thread could not start".to_string();
+        match job {
+            Job::Load { rel, key, .. } => self.inline.push_back(Reply::Loaded {
+                rel,
+                key,
+                outcome: Outcome::Failed(refusal),
+            }),
+            Job::Subject { rel, key, .. } => self.inline.push_back(Reply::Subject {
+                rel,
+                key,
+                subject: Err(refusal),
+            }),
+            Job::Store { file, .. } => {
+                tracing::warn!(target: "regia_editor", "thumbnail store: {} not written: {refusal}", file.display());
+            }
+            Job::Prune { .. } => {
+                tracing::warn!(target: "regia_editor", "thumbnail cache not pruned: {refusal}");
+            }
         }
     }
 
     /// The worker thread is gone: keep its buffered replies and fail only unanswered current
-    /// source keys. `keep` is a send's request about to run here instead.
+    /// source keys. `keep` is a send's request about to go to the next worker.
     fn worker_lost(&mut self, keep: Option<&(String, u64)>) {
-        tracing::warn!(target: "regia_editor", "thumbnail thread stopped; thumbnails load on the UI thread");
+        tracing::warn!(target: "regia_editor", "thumbnail thread stopped; the next request starts another");
         if let Some(worker) = self.worker.take() {
             let receiver = worker
                 .replies
@@ -835,15 +1061,24 @@ impl ThumbCache {
             .iter()
             .filter_map(|reply| match reply {
                 Reply::Loaded { rel, key, .. } => Some((rel.clone(), *key)),
-                Reply::Pruned(_) => None,
+                Reply::Subject { .. } | Reply::Pruned(_) => None,
             })
             .collect();
-        for request in std::mem::take(&mut self.in_flight) {
+        for wait in &mut self.gpu_wait {
+            let loaded = self.inline.iter().any(
+                |reply| matches!(reply, Reply::Subject { rel, key, .. } if *rel == wait.rel && *key == wait.key),
+            );
+            if !loaded && matches!(wait.subject, Subject::Loading(_)) {
+                wait.subject = Subject::Loaded(Err("the thumbnail thread stopped".to_string()));
+            }
+        }
+        for load in std::mem::take(&mut self.in_flight) {
+            let request = (load.rel.clone(), load.key);
             if answered.contains(&request) || keep == Some(&request) {
-                self.in_flight.insert(request);
+                self.in_flight.push(load);
                 continue;
             }
-            let (rel, key) = request;
+            let InFlight { rel, key, .. } = load;
             if self.keys.get(&rel).copied().flatten() == Some(key) {
                 self.failed
                     .insert(rel, (key, "the thumbnail thread stopped".to_string()));
@@ -852,9 +1087,10 @@ impl ThumbCache {
         }
     }
 
-    /// Hands queued requests to the worker (at most [`MAX_IN_FLIGHT`] at once), dropping the ones
-    /// whose tiles left the view.
+    /// Cancels the requests whose tiles left the view, then hands queued ones to the worker (at
+    /// most [`MAX_IN_FLIGHT`] at once).
     fn dispatch(&mut self) {
+        self.cancel_out_of_view();
         while self.in_flight.len() < MAX_IN_FLIGHT {
             let Some(rel) = self.queue.pop_front() else {
                 break;
@@ -862,10 +1098,6 @@ impl ThumbCache {
             let Some(last) = self.queued.remove(&rel) else {
                 continue;
             };
-            if self.frame.saturating_sub(last) > KEEP_FRAMES {
-                self.stats.dropped += 1;
-                continue;
-            }
             // A custom thumbnail (ADR-7788) is a picture: the worker shrinks it like a texture.
             let custom = self.customs.get(&rel).copied().flatten().is_some();
             let kind = if custom {
@@ -878,7 +1110,13 @@ impl ThumbCache {
             else {
                 continue;
             };
-            self.in_flight.insert((rel.clone(), key));
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.in_flight.push(InFlight {
+                rel: rel.clone(),
+                key,
+                last,
+                cancel: Arc::clone(&cancel),
+            });
             self.stats.dispatched += 1;
             self.send(Job::Load {
                 source: if custom {
@@ -892,13 +1130,24 @@ impl ThumbCache {
                 key,
                 kind,
                 px: self.px,
+                cancel,
             });
         }
+    }
+
+    /// Whether the worker still owes an answer somebody waits for.
+    fn awaiting_reply(&self) -> bool {
+        !self.in_flight.is_empty()
+            || self
+                .gpu_wait
+                .iter()
+                .any(|wait| matches!(wait.subject, Subject::Loading(_)))
     }
 
     /// Takes the worker's results; with `block`, waits for one when none is ready and work is in
     /// flight. Returns how many results were taken.
     fn collect(&mut self, block: bool) -> usize {
+        let block = block && self.awaiting_reply();
         let mut replies: Vec<Reply> = self.inline.drain(..).collect();
         let mut disconnected = false;
         if let Some(worker) = &mut self.worker {
@@ -906,7 +1155,7 @@ impl ThumbCache {
                 .replies
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if block && replies.is_empty() && !self.in_flight.is_empty() {
+            if block && replies.is_empty() {
                 match receiver.recv() {
                     Ok(reply) => replies.push(reply),
                     Err(_) => disconnected = true,
@@ -939,12 +1188,27 @@ impl ThumbCache {
     fn accept(&mut self, reply: Reply) {
         let (rel, key, outcome) = match reply {
             Reply::Loaded { rel, key, outcome } => (rel, key, outcome),
+            Reply::Subject { rel, key, subject } => {
+                // Without an entry its tile left the view after the worker had started.
+                if let Some(wait) = self
+                    .gpu_wait
+                    .iter_mut()
+                    .find(|wait| wait.rel == rel && wait.key == key)
+                {
+                    wait.subject = Subject::Loaded(subject);
+                }
+                return;
+            }
             Reply::Pruned(files) => {
                 self.stats.pruned_files += files as u64;
                 return;
             }
         };
-        self.in_flight.remove(&(rel.clone(), key));
+        let last = self
+            .in_flight
+            .iter()
+            .position(|load| load.rel == rel && load.key == key)
+            .map_or(self.frame, |at| self.in_flight.swap_remove(at).last);
         if self.keys.get(&rel).copied().flatten() != Some(key) {
             self.stats.stale_results += 1;
             return;
@@ -959,8 +1223,20 @@ impl ThumbCache {
                 self.insert(rel, key, image, origin);
             }
             Outcome::NeedsGpu(prebuilt) => {
-                if self.gpu_waiting.insert(rel.clone()) {
-                    self.gpu_wait.push_back((rel, key, prebuilt));
+                if !self.gpu_wait.iter().any(|wait| wait.rel == rel) {
+                    self.gpu_wait.push_back(GpuWait {
+                        rel,
+                        key,
+                        last,
+                        subject: prebuilt.map_or(Subject::Missing, |model| Subject::Loaded(Ok(model))),
+                    });
+                }
+            }
+            Outcome::Cancelled => {
+                self.stats.cancelled += 1;
+                // The tile came back while the worker was skipping it.
+                if !self.out_of_view(last) {
+                    self.enqueue(&rel, last);
                 }
             }
             Outcome::Failed(message) => {
@@ -1020,9 +1296,66 @@ impl ThumbCache {
         }
     }
 
+    /// Asks the worker to load the next models and materials waiting for the GPU, keeping at most
+    /// [`MAX_SUBJECTS`] of them loaded or loading.
+    fn load_subjects(&mut self, root: &Path, library: &MeshLibrary) {
+        loop {
+            let held = self
+                .gpu_wait
+                .iter()
+                .filter(|wait| !matches!(wait.subject, Subject::Missing))
+                .count();
+            if held >= MAX_SUBJECTS {
+                return;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let Some(wait) = self
+                .gpu_wait
+                .iter_mut()
+                .find(|wait| matches!(wait.subject, Subject::Missing))
+            else {
+                return;
+            };
+            let job = Job::Subject {
+                root: root.to_path_buf(),
+                rel: wait.rel.clone(),
+                key: wait.key,
+                library: library.clone(),
+                cancel: Arc::clone(&cancel),
+            };
+            let at = (wait.rel.clone(), wait.key);
+            // Marked after sending: a send that finds the worker gone fails the subjects it had.
+            self.send(job);
+            if let Some(wait) = self
+                .gpu_wait
+                .iter_mut()
+                .find(|wait| wait.rel == at.0 && wait.key == at.1)
+            {
+                wait.subject = Subject::Loading(cancel);
+            }
+        }
+    }
+
+    /// Renders every waiting model and material thumbnail, waiting for the worker to load them (the
+    /// agent; panels use [`Self::render_meshes`]). Returns how many were rendered or failed.
+    pub fn finish_meshes(&mut self, device: &RenderDevice, library: &MeshLibrary) -> usize {
+        let mut done = 0;
+        while !self.gpu_wait.is_empty() {
+            let rendered = self.render_meshes(device, library, usize::MAX);
+            done += rendered;
+            if rendered == 0 && self.collect(true) == 0 && !self.awaiting_reply() {
+                // Nothing can arrive any more.
+                break;
+            }
+        }
+        done
+    }
+
     /// Renders up to `budget` waiting model and material thumbnails on `device` (main thread; a
-    /// few per frame keeps the frame smooth) and stores them on disk through the worker. Returns
-    /// how many were rendered or failed.
+    /// few per frame keeps the frame smooth) and stores them on disk through the worker. The
+    /// worker loads them from their files first, so one is drawn some frames after it began to
+    /// wait: call this every frame while [`Self::gpu_waiting`] is not 0. Returns how many were
+    /// rendered or failed.
     pub fn render_meshes(&mut self, device: &RenderDevice, library: &MeshLibrary, budget: usize) -> usize {
         if self.gpu_wait.is_empty() || budget == 0 {
             return 0;
@@ -1031,27 +1364,31 @@ impl ThumbCache {
             return 0;
         };
         let _span = tracing::info_span!(target: "regia_editor", "thumb_render_meshes").entered();
+        self.collect(false);
+        self.load_subjects(&root, library);
         let mut done = 0;
         while done < budget {
-            let Some((rel, key, prebuilt)) = self.gpu_wait.pop_front() else {
+            let Some(at) = self
+                .gpu_wait
+                .iter()
+                .position(|wait| matches!(wait.subject, Subject::Loaded(_)))
+            else {
                 break;
             };
-            self.gpu_waiting.remove(&rel);
+            let Some(GpuWait {
+                rel,
+                key,
+                subject: Subject::Loaded(subject),
+                ..
+            }) = self.gpu_wait.remove(at)
+            else {
+                break;
+            };
             done += 1;
             if self.keys.get(&rel).copied().flatten() != Some(key) {
                 self.stats.stale_results += 1;
                 continue;
             }
-            let subject = match prebuilt {
-                Some(model) => Ok(model),
-                None => match ThumbSource::of(&rel) {
-                    Some(ThumbSource::Material) => material_sphere(library, &root, &rel),
-                    Some(ThumbSource::Procgen) => {
-                        crate::procgen::plant_preview::plant_thumbnail_model(&root, &rel, 0)
-                    }
-                    _ => library.model(Some(root.as_path()), &rel),
-                },
-            };
             let rendered = subject.and_then(|model| {
                 let mut guard = self
                     .renderer
@@ -1089,6 +1426,8 @@ impl ThumbCache {
                 }
             }
         }
+        // The next ones load while this frame is drawn.
+        self.load_subjects(&root, library);
         done
     }
 
@@ -1113,6 +1452,8 @@ impl ThumbCache {
             "failed": stats.failed,
             "evicted": stats.evicted,
             "dropped": stats.dropped,
+            "cancelled": stats.cancelled,
+            "ui_decodes": decodes_on_this_thread(),
             "stale_results": stats.stale_results,
             "pruned_files": stats.pruned_files,
         })
@@ -1192,7 +1533,8 @@ fn asset_thumbnails_method(world: &mut World, params: &Value) -> Result<Value, R
     }
     cache.begin_frame();
     for path in &paths {
-        cache.request(path);
+        // Kept: no tile renews a request made here, and a later call asks for the answer.
+        cache.request_kept(path);
     }
     if wait {
         cache.finish();
@@ -1200,7 +1542,7 @@ fn asset_thumbnails_method(world: &mut World, params: &Value) -> Result<Value, R
             && let Some(device) = world.get_resource::<RenderDevice>().cloned()
         {
             let library = world.get_resource_or_insert_with(MeshLibrary::default).clone();
-            cache.render_meshes(&device, &library, usize::MAX);
+            cache.finish_meshes(&device, &library);
         }
     } else {
         cache.pump();
@@ -1240,7 +1582,10 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "asset_thumbnails",
                 description: "The Content Browser's thumbnail cache: requests pictures for project-relative \
                 paths (from memory, the .regia/thumbs disk cache, a texture decode, or a GPU render \
-                of a mesh) and reports each path's state and the cache counters.",
+                of a mesh) and reports each path's state and the cache counters. Pictures are read and \
+                decoded on a background thread, for the tiles in view; a tile that scrolls away cancels \
+                its request (dropped before the thread had it, cancelled after). ui_decodes counts files \
+                the thumbnail code decoded on the editor's own thread: 0 is right.",
                 params: &[
                     ParamSchema {
                         name: "paths",
@@ -1253,7 +1598,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "boolean",
                         required: false,
                         description: "Finish the requests before replying (meshes render when the editor has a \
-                        GPU device). Default true; false only queues them.",
+                        GPU device). Default true; false only queues them, and they are not cancelled when \
+                        no tile shows them.",
                     },
                     ParamSchema {
                         name: "clear_memory",
@@ -1265,7 +1611,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 ],
                 result: "{ thumbnails: [{ path, state, origin?, error? }], stats: { px, memory_entries, capacity, \
                 queued, in_flight, gpu_waiting, requests, memory_hits, file_stats, dispatched, disk_hits, made, \
-                rendered, failed, evicted, dropped, stale_results, pruned_files }, cache_dir }",
+                rendered, failed, evicted, dropped, cancelled, ui_decodes, stale_results, pruned_files }, cache_dir }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1743,6 +2089,173 @@ mod tests {
         assert_eq!(cache.stats().made, 2);
         assert_eq!(cache.stats().failed, 0);
         assert!(!cache.busy());
+        std::fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn a_dispatched_request_whose_tile_left_the_view_is_skipped_by_the_worker() {
+        let root = epoch_project();
+        let mut cache = ThumbCache::new(16, 4);
+        let worker = ControlledWorker::install(&mut cache, &root);
+        cache.begin_frame();
+        cache.request(EPOCH_PATH);
+        cache.pump();
+        assert_eq!((cache.in_flight(), cache.queued()), (1, 0));
+        for _ in 0..=KEEP_FRAMES {
+            cache.begin_frame();
+        }
+        cache.pump();
+        let before = decodes_on_this_thread();
+        let (_, file, reply) = worker.load(EPOCH_PATH);
+        assert!(matches!(
+            reply,
+            Reply::Loaded {
+                outcome: Outcome::Cancelled,
+                ..
+            }
+        ));
+        assert_eq!(
+            decodes_on_this_thread(),
+            before,
+            "a cancelled job decodes nothing"
+        );
+        assert!(!file.exists(), "and writes nothing");
+        worker.deliver(&mut cache, reply);
+        assert_eq!(cache.stats().cancelled, 1);
+        assert_eq!((cache.stats().made, cache.stats().failed), (0, 0));
+        assert_eq!(cache.queued(), 0, "nobody asked again");
+        assert!(!cache.busy());
+
+        // Back in view: loaded as if it had never been asked for.
+        cache.begin_frame();
+        assert_eq!(cache.request(EPOCH_PATH), ThumbState::Pending);
+        cache.pump();
+        let (_, _, reply) = worker.load(EPOCH_PATH);
+        assert_eq!(
+            decodes_on_this_thread(),
+            before + 1,
+            "the counter counts the thread that decodes (the test runs the worker's job itself)"
+        );
+        worker.deliver(&mut cache, reply);
+        assert_picture(&cache, EPOCH_PATH, egui::Color32::RED);
+        std::fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn a_tile_back_in_view_takes_its_cancelled_request_up_again() {
+        let root = epoch_project();
+        let mut cache = ThumbCache::new(16, 4);
+        let worker = ControlledWorker::install(&mut cache, &root);
+        let leave = |cache: &mut ThumbCache| {
+            for _ in 0..=KEEP_FRAMES {
+                cache.begin_frame();
+            }
+            cache.pump();
+        };
+        // The worker had not reached the job yet: renewing the request is enough.
+        cache.begin_frame();
+        cache.request(EPOCH_PATH);
+        cache.pump();
+        leave(&mut cache);
+        assert_eq!(cache.request(EPOCH_PATH), ThumbState::Pending);
+        cache.pump();
+        assert_eq!(cache.stats().dispatched, 1, "no second job");
+        let (_, _, reply) = worker.load(EPOCH_PATH);
+        worker.deliver(&mut cache, reply);
+        assert_picture(&cache, EPOCH_PATH, egui::Color32::RED);
+        assert_eq!(cache.stats().cancelled, 0);
+
+        // The worker had already skipped it: the request goes back in the queue.
+        cache.request(OTHER_PATH);
+        cache.pump();
+        leave(&mut cache);
+        let (_, _, skipped) = worker.load(OTHER_PATH);
+        assert_eq!(cache.request(OTHER_PATH), ThumbState::Pending);
+        worker.deliver(&mut cache, skipped);
+        assert_eq!((cache.stats().cancelled, cache.queued()), (1, 1));
+        cache.pump();
+        let (_, _, reply) = worker.load(OTHER_PATH);
+        worker.deliver(&mut cache, reply);
+        assert_picture(&cache, OTHER_PATH, egui::Color32::GREEN);
+        std::fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn a_kept_request_survives_without_a_tile() {
+        let root = epoch_project();
+        let mut cache = ThumbCache::new(16, 4);
+        let worker = ControlledWorker::install(&mut cache, &root);
+        cache.begin_frame();
+        cache.request_kept(EPOCH_PATH);
+        // A tile showing the same file for one frame does not make the request the tile's.
+        cache.request(EPOCH_PATH);
+        for _ in 0..=KEEP_FRAMES {
+            cache.begin_frame();
+        }
+        cache.pump();
+        assert_eq!((cache.stats().dropped, cache.in_flight()), (0, 1));
+        for _ in 0..=KEEP_FRAMES {
+            cache.begin_frame();
+        }
+        cache.pump();
+        let (_, _, reply) = worker.load(EPOCH_PATH);
+        worker.deliver(&mut cache, reply);
+        assert_picture(&cache, EPOCH_PATH, egui::Color32::RED);
+        assert_eq!(cache.stats().cancelled, 0);
+        std::fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn a_model_whose_tile_left_the_view_leaves_the_gpu_list() {
+        let root = epoch_project();
+        let mut cache = ThumbCache::new(16, 4);
+        cache.set_root(Some(&root));
+        let loading = Arc::new(AtomicBool::new(false));
+        let wait = |rel: &str, last: u64, subject: Subject| GpuWait {
+            rel: rel.to_string(),
+            key: 1,
+            last,
+            subject,
+        };
+        cache
+            .gpu_wait
+            .push_back(wait("assets/a.glb", 0, Subject::Missing));
+        cache
+            .gpu_wait
+            .push_back(wait("assets/b.glb", 0, Subject::Loading(Arc::clone(&loading))));
+        cache
+            .gpu_wait
+            .push_back(wait("assets/kept.glb", KEPT, Subject::Missing));
+        for _ in 0..=KEEP_FRAMES {
+            cache.begin_frame();
+        }
+        cache.cancel_out_of_view();
+        assert_eq!(cache.gpu_waiting(), 1, "only the kept request waits on");
+        assert_eq!(cache.stats().dropped, 2);
+        assert!(loading.load(Ordering::Relaxed), "the worker is told to skip it");
+        std::fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn panels_of_one_egui_frame_age_requests_once() {
+        let root = epoch_project();
+        let mut cache = ThumbCache::new(16, 4);
+        cache.set_root(Some(&root));
+        for number in 0..=KEEP_FRAMES {
+            cache.begin_ui_frame(number);
+            if number == 0 {
+                cache.request(EPOCH_PATH);
+            }
+            // More panels, or egui's second pass, in the same frame.
+            for _ in 0..5 {
+                cache.begin_ui_frame(number);
+            }
+            cache.cancel_out_of_view();
+            assert_eq!(cache.queued(), 1, "still within KEEP_FRAMES at frame {number}");
+        }
+        cache.begin_ui_frame(KEEP_FRAMES + 1);
+        cache.cancel_out_of_view();
+        assert_eq!((cache.queued(), cache.stats().dropped), (0, 1));
         std::fs::remove_dir_all(root).expect("remove fixture");
     }
 

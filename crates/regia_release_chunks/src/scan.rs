@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::ChunkError;
+use crate::glob::{self, Folders};
 
 /// Caps, directory roles and grouping rules for one release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -443,13 +444,14 @@ fn link_text(target: &Path) -> Result<String, ChunkError> {
         ));
     }
     let mut text = String::new();
-    for (index, component) in target.components().enumerate() {
+    for component in target.components() {
         match component {
             Component::Normal(part) => {
                 let part = part
                     .to_str()
                     .ok_or_else(|| ChunkError::new("path_rejected", "symlink target is not UTF-8"))?;
-                if index > 0 {
+                // `./a` has a component before its first name.
+                if !text.is_empty() {
                     text.push('/');
                 }
                 text.push_str(part);
@@ -508,63 +510,10 @@ fn glob_match(pattern: &str, path: &str) -> bool {
     }
     if !pattern.contains('/') {
         let base = path.rsplit_once('/').map(|(_, base)| base).unwrap_or(path);
-        if match_glob(pattern.as_bytes(), base.as_bytes()) {
+        if glob::matches(pattern, base, Folders::AnyRun) {
             return true;
         }
     }
-    match_glob(pattern.as_bytes(), path.as_bytes())
-}
-
-fn match_glob(pattern: &[u8], text: &[u8]) -> bool {
-    fn rec(pattern: &[u8], text: &[u8]) -> bool {
-        if pattern.is_empty() {
-            return text.is_empty();
-        }
-        if pattern.starts_with(b"**") {
-            let rest = if pattern.len() > 2 && pattern[2] == b'/' {
-                &pattern[3..]
-            } else {
-                &pattern[2..]
-            };
-            if rest.is_empty() {
-                return true;
-            }
-            let mut at = 0usize;
-            loop {
-                if rec(rest, &text[at..]) {
-                    return true;
-                }
-                if at >= text.len() {
-                    return false;
-                }
-                at += 1;
-            }
-        }
-        if pattern[0] == b'*' {
-            let mut at = 0usize;
-            loop {
-                if rec(&pattern[1..], &text[at..]) {
-                    return true;
-                }
-                if at >= text.len() || text[at] == b'/' {
-                    return false;
-                }
-                at += 1;
-            }
-        }
-        if text.is_empty() {
-            return false;
-        }
-        if pattern[0] == b'?' {
-            if text[0] == b'/' {
-                return false;
-            }
-            return rec(&pattern[1..], &text[1..]);
-        }
-        if pattern[0] != text[0] {
-            return false;
-        }
-        rec(&pattern[1..], &text[1..])
-    }
-    rec(pattern, text)
+    // `Folders::AnyRun`: a stricter `**/` would move files of existing rules to another group.
+    glob::matches(pattern, path, Folders::AnyRun)
 }

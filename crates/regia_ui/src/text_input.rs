@@ -1391,14 +1391,15 @@ fn caret_key(world: &World, label: Entity, place: &Placement) -> Option<(u64, Op
     let generation = world
         .get_resource::<Localization>()
         .map_or(0, |loc| loc.generation.0);
-    let min_px = world
+    let (min_px, text_scale) = world
         .get_resource::<TextSystem>()
-        .map_or(0.0, |fonts| fonts.min_font_px);
+        .map_or((0.0, 1.0), |fonts| (fonts.min_font_px, fonts.text_scale));
     let mut hasher = DefaultHasher::new();
     crate::text::text_digest(text, generation).hash(&mut hasher);
     place.scale.to_bits().hash(&mut hasher);
     max_w.map(f32::to_bits).hash(&mut hasher);
     min_px.to_bits().hash(&mut hasher);
+    text_scale.to_bits().hash(&mut hasher);
     Some((hasher.finish(), max_w))
 }
 
@@ -1745,6 +1746,7 @@ pub fn ui_text_inputs(world: &mut World) {
                 &place,
                 map.as_ref().map_or(0.0, CaretMap::height),
             );
+            let p = crate::interaction::node_space(p, world.get::<crate::world_target::UiTargetNode>(entity));
             let local = [p[0] - origin[0], p[1] - origin[1]];
             let extend = was_dragging || shift_held;
             if input.pointer_at(local, extend, map.as_ref()) {
@@ -1818,6 +1820,10 @@ pub fn ui_text_inputs(world: &mut World) {
                                 input.blink = 0.0;
                             }
                         }
+                        // A read-only field takes no commit, so it shows no composition either.
+                        regia_platform::ImeEvent::Preedit(..)
+                        | regia_platform::ImeEvent::PreeditCursor(..)
+                            if input.read_only => {}
                         regia_platform::ImeEvent::Preedit(_, s) => {
                             input.preedit.clone_from(s);
                             input.preedit_cursor = None;
@@ -2015,15 +2021,20 @@ fn update_visuals(world: &mut World, entity: Entity, focused: bool, dt: f32) {
     }
     let origin = block_origin(world, entity, view, &place, map_h);
     let to_inner = |x: f32, y: f32| [x - place.inner[0], y - place.inner[1]];
-    // The window-space caret and IME rect (derived output: no change mark, like blink).
+    // The window-space caret and IME rect (derived output: no change mark, like blink). Node rects
+    // of a camera viewport's root start at the viewport.
+    let [window_x, window_y] = world
+        .get::<crate::world_target::UiTargetNode>(entity)
+        .and_then(|tag| tag.window_origin)
+        .unwrap_or_default();
     let caret_px = [
-        origin[0] + caret_block[0],
-        origin[1] + caret_block[1],
+        window_x + origin[0] + caret_block[0],
+        window_y + origin[1] + caret_block[1],
         caret_block[2],
     ];
     let ime_rect = match preedit_x {
         Some([a, b]) => [
-            origin[0] + a,
+            window_x + origin[0] + a,
             caret_px[1],
             (b - a).max(CARET_WIDTH),
             caret_block[2],

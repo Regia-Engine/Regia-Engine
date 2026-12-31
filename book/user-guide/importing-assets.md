@@ -46,9 +46,9 @@ Extensions are matched in lower case. "Agent page" links go to the method-level 
 
 | Extensions | Produces | Settings (`.meta`) | Limits and errors | Agent page |
 |---|---|---|---|---|
-| `.glb`, `.gltf` | Meshes (with LODs and a meshlet hierarchy on request), materials, textures, models, skeletons, clips, morph targets | `generate_lods`, `meshlets`, `drop_double_sided_on_closed`, `vertex_ao`, `skin_influences` (4 or 8), `fracture`, `collision` (`ConvexDecomposition`, tuned by `collision_hulls`), `voxel_far` | Node nesting 256 deep and 1,048,576 node visits; a `.glb` with a header length below 12 bytes is refused before parsing | [glTF conventions](../agents/gltf-conventions.md), [glTF hierarchy](../agents/gltf-hierarchy.md) |
+| `.glb`, `.gltf` | Meshes (with LODs and a meshlet hierarchy on request), materials, textures, models, skeletons, clips, morph targets | `generate_lods`, `meshlets`, `drop_double_sided_on_closed`, `vertex_ao`, `skin_influences` (4 or 8), `fracture`, `collision` (`ConvexDecomposition`, tuned by `collision_hulls`), `voxel_far`, `compute_curvature` ([mesh curvature](../agents/silhouette-pom.md)) | Node nesting 256 deep and 1,048,576 node visits; a `.glb` with a header length below 12 bytes is refused before parsing | [glTF conventions](../agents/gltf-conventions.md), [glTF hierarchy](../agents/gltf-hierarchy.md) |
 | `.fbx` (binary or ASCII, FBX 6.1 to 7.7) | The same outputs as glTF: the file is converted to an in-memory glTF and cooked through the glTF importer | `scale`, `import_animation`, `sample_rate` (1 to 240), `uv_set`, `limits`, plus the glTF keys above | File 512 MiB, record depth 64; `fbx_bad_params`, `fbx_io`, `fbx_too_large`, `fbx_not_fbx`, `fbx_too_deep`, `fbx_malformed`, `fbx_parse`, `fbx_unsupported_version`, `fbx_limit`, `fbx_bad_settings`, `fbx_no_mesh` | [FBX and OBJ import](../agents/fbx-import.md) |
-| `.obj` (and its `.mtl`) | One mesh per object, one primitive per material, converted through the glTF importer. Read as meters, +Y up | `scale`, plus the glTF keys | Caps on file size, vertices, indices, polygon corners and objects; `obj_bad_params`, `obj_io`, `obj_too_large`, `obj_parse` (with the line), `obj_limit`, `obj_bad_settings`, `obj_no_mesh` | [FBX and OBJ import](../agents/fbx-import.md) |
+| `.obj` (and its `.mtl`) | One mesh per object, one primitive per material, converted through the glTF importer. Read as meters, +Y up | `scale`, plus the glTF keys | Caps on file size, vertices, indices, polygon corners and objects; `obj_bad_params`, `obj_io`, `obj_too_large`, `obj_parse` (with the line), `obj_limit`, `obj_bad_settings`, `obj_no_mesh`, `obj_truncated`. A cut-off last line is dropped with one warning | [FBX and OBJ import](../agents/fbx-import.md) |
 | `.bvh` | A skeleton and a clip `clip/<name>`; optionally a clip retargeted onto a project character | `unit`, `unit_scale`, `up_axis`, `keep_forward`, `root_motion`, `rotation_tolerance_degrees`, `translation_tolerance`, `end_sites`, `clip_name`, `retarget`, `limits` | File 256 MiB, 1,024 joints, 1,000,000 frames, 8,192 channels per frame, depth 256; `bvh_bad_params`, `bvh_io`, `bvh_too_large`, `bvh_syntax`, `bvh_channels`, `bvh_duplicate_joint`, `bvh_motion`, `bvh_limit`, `bvh_bad_settings`, `bvh_retarget` | [BVH import](../agents/bvh-import.md) |
 | `.tmx`, `.tmj` (with `.tsx`, `.tsj` tilesets) | A tile map: finite maps in every Tiled orientation, tile and object layers, group layers flattened | none | XML files 32 MiB and 256 attributes per element | [2D](../agents/2d.md), [2D editor](../agents/editor-2d.md) |
 
@@ -107,7 +107,7 @@ Aseprite, LDtk, and MaterialX are not behind those features.
 
 | Extensions | Cooks as | Detail |
 |---|---|---|
-| `.ply`, `.stl` | An in-memory glTF, then the glTF importer. One mesh, no material. | [PLY, STL and PSD import](../agents/mesh-image-import.md) |
+| `.ply`, `.stl` | An in-memory glTF, then the glTF importer. One mesh, no material. A file cut short keeps its whole faces or triangles, with one warning. | [PLY, STL and PSD import](../agents/mesh-image-import.md) |
 | `.psd` | An RGBA8 image, then the PNG texture path. | [PLY, STL and PSD import](../agents/mesh-image-import.md) |
 | `.usda`, `.usdc`, `.usd`, `.usdz` | A composed stage, then an in-memory glTF. | [FBX and OBJ import](../agents/fbx-import.md#usd) |
 | `.svg` | Pixels at cook time. The pak holds the raster, not the SVG. | [SVG import](../agents/svg-import.md) |
@@ -132,18 +132,21 @@ $ regia export usda --glb assets/models/crate.glb --out build/exchange/crate.usd
 Success prints `wrote <path> (<bytes> bytes, <nodes> nodes, <meshes> meshes)` and exits 0.
 The file is `#usda 1.0`, default prim `World`, `metersPerUnit` 1, `upAxis` Y. Each glTF
 node becomes an `Xform`. Each triangle primitive becomes a `Mesh` (points, face counts,
-indices, normals when the primitive has them, and the first UV set). Materials, textures,
-skins, animation, cameras, lights, and morph targets are not written. The UV `t` coordinate
-is copied as stored. A primitive that is not a triangle is skipped.
+indices, normals and UV sets when the primitive has them). Materials, skins, morph targets,
+the first animation, cameras, and lights are written too. PNG and JPEG textures are copied
+beside the stage as `crate.<image>.png` or `.jpg`; each one prints its own `wrote <path>`
+line. The UV `t` coordinate is flipped to USD's lower-left origin. Each thing the stage cannot
+hold prints a `not copied: ...` line, and the stage holds the same list.
 
 | Code | Meaning |
 |---|---|
 | `usda_glb_missing` | `--glb` does not exist. |
 | `usda_glb_invalid` | Not a glTF 2 binary, or a value cannot be written (non-finite number, bad index, a node cycle). |
 | `usda_empty` | No triangle mesh. The output path is left as it was. |
-| `usda_write` | The stage could not be written or renamed. |
+| `usda_write` | The stage or a texture could not be written or renamed. |
 
-The stage text is written beside the destination and renamed into place. The field list is
+The stage and its textures are written beside the destination and renamed into place. A failed
+run leaves the files that were there before. The field list is
 on [Exporting a glTF binary to USDA](../agents/export-usda.md). The task steps, including
 FBX and OBJ, are in [Import a model](../how-to/create/import-a-model.md).
 

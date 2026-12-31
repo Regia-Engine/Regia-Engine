@@ -550,7 +550,7 @@ fn a_dx12_selection_opens_dx12_and_the_vendors_fall_back() {
     let q = quality(0.67);
     let frames = 4;
     let plain = render(&device, &mut FrameRenderer::new(), q, frames);
-    for vendor in [VendorUpscaler::Dlss, VendorUpscaler::Xess] {
+    for vendor in VendorUpscaler::ALL {
         let mut renderer = FrameRenderer::new();
         renderer.set_vendor_upscaler(Some(vendor));
         let frame = render(&device, &mut renderer, q, frames);

@@ -958,7 +958,11 @@ impl Buses {
         let mut inputs: HashMap<String, TrackHandle> = HashMap::new();
         for bus in &layout.buses {
             // A layout-muted bus is built silent, so it is silent from its first rendered sample.
-            let initial_db = if bus.mute { MUTE_DB } else { bus.volume_db };
+            let initial_db = if bus.mute {
+                MUTE_DB
+            } else {
+                finite_db(bus.volume_db)
+            };
             // A bus with a pre-fader send is split (ADR-8590): `builder` becomes the input track
             // (unity volume, effects, meter, pre-fader sends) under a fader track that carries
             // the volume and the post-fader sends. Otherwise one track does both.
@@ -998,7 +1002,7 @@ impl Buses {
             meters.insert(bus.name.clone(), meter);
             for send in &bus.sends {
                 if let Some(target) = send_tracks.get(&send.bus) {
-                    let level = Decibels(send.volume_db);
+                    let level = Decibels(finite_db(send.volume_db));
                     if split && send.tap == SendTap::PostFader {
                         fader = fader.with_send(target, level);
                     } else {
@@ -1309,10 +1313,14 @@ impl Buses {
         let Some(def) = self.layout.buses.iter().find(|b| b.name == name) else {
             return 0;
         };
+        // The cutoffs the filters were built with (`finite_effect`).
         let authored = def.effects.iter().filter_map(|effect| match effect {
-            BusEffect::LowPass { cutoff_hz, .. } | BusEffect::HighPass { cutoff_hz, .. } => {
-                Some(f64::from(*cutoff_hz))
-            }
+            BusEffect::LowPass { .. } | BusEffect::HighPass { .. } => match finite_effect(effect, false) {
+                BusEffect::LowPass { cutoff_hz, .. } | BusEffect::HighPass { cutoff_hz, .. } => {
+                    Some(f64::from(cutoff_hz))
+                }
+                _ => None,
+            },
             _ => None,
         });
         let Some(list) = self.filters.get_mut(name) else {

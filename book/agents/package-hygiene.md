@@ -512,7 +512,11 @@ against `max_entries`; each entry against `max_file_bytes`, `max_total_bytes`,
 budget (a big `.fpak` inside a ZIP or tar.gz) is streamed once, scanned as it streams, into a
 generated spool file (`.regia-hygiene-spool-<pid>-<n>`) in the artifact's directory, opened
 from there, scanned like any other container (a nested `tar.gz`, ZIP or `.fpak`) and removed; entry names never become file names. If the spool cannot be written
-the entry fails with `nested_limit`. A deflate entry that expands past its declared size
+the entry fails with `nested_limit`. In a directory, the chunk files of a [page pack](web-page-pack.md)
+(`<file>.c00000` and on) are joined in such a spool file and scanned as `<file>`. An allowance for a cooked
+file's content has to match both its name in `packs/` before the split and its shipped name with the hash:
+`packs/beach*.fpak::*` does. `--audit-dir` scans each chunk as plain bytes; use `--audit-artifact` for a page
+pack. A deflate entry that expands past its declared size
 fails with `decompression_bomb`. Allowances match the in-archive path and the path with the
 packager's root prefix removed (`<slug>/` for desktop and server archives, `assets/` and
 `lib/` for an APK, `base/assets/` and `base/lib/` for an AAB).

@@ -1,11 +1,13 @@
 # UV editor (agents)
 
 The UV editor inspects and edits UV channels on polygon-modeling documents (`ModelingDocument`,
-ADR-14250, ADR-14893) in a docked 2D UV view (`Panel::UvEditor`) beside the 3D viewport. Channel 0
+ADR-14250, ADR-14893, ADR-16593) in a docked 2D UV view (`Panel::UvEditor`) beside the 3D viewport. Channel 0
 lives in `EditMesh::uvs` (the render channel, cooked as UV0); extra UV channels
 (`1..MAX_UV_CHANNELS`, up to 8 total) and canonical seam edges persist in `.model.ron` v2
 (`extra_uvs`, `uv_seams`) as well as glTF `TEXCOORD_0..TEXCOORD_7`. Lightmap UV2 is baker-owned and
-not edited here.
+not edited here. Runtime 1001-based multi-tile (UDIM) texture sampling (`regia_render::uv_tiles`)
+and interactive 3D UV projection gizmo handles (`Panel::UvEditor` **3D Gizmo** toggle and 3D
+viewport cage/handle grips) connect directly to the same UV channels and global undo stack.
 
 Every channel, seam, split, unwrap, projection, pack, align, distribute, straighten, transform and
 direct UV write records one entry on the editor's single global undo stack (`editor.undo` /
@@ -60,7 +62,7 @@ preview state on the open document.
 {"method": "editor.uv_status", "params": {"channel": 0}}
 ```
 
-Returns `{ doc, document_path, open, read_only, active_channel, channel_count, channels, seams, seam_count, checker_preview, checker_tiles, view, selection, islands, last_warning }`.
+Returns `{ doc, document_path, open, read_only, active_channel, channel_count, channels, seams, seam_count, checker_preview, checker_tiles, view, selection, projection_gizmo, islands, last_warning }`.
 
 ## `editor.uv_stats`
 
@@ -108,12 +110,18 @@ View state never adds an undo entry.
 | `select_triangles` | UV triangle indices to select. |
 | `select_islands` | UV island ids to select. |
 | `clear_selection` | Clear the 2D UV selection before applying new selection fields. |
+| `projection_gizmo` | Show or hide the interactive 3D UV projection gizmo cage and handles in the 3D viewport. |
+| `projection_mode` | 3D projection gizmo shape: `planar`, `box` or `cylinder`. |
+| `projection_origin` | 3D projection gizmo center `[x, y, z]` in object space. |
+| `projection_rotation` | 3D projection gizmo XYZ Euler rotation `[rx, ry, rz]` in degrees. |
+| `projection_scale` | 3D projection gizmo extents `[sx, sy, sz]` in metres (`>= 1e-4`). |
+| `projection_fit` | Normalize projected UVs to `[0, 1]^2` while dragging 3D projection handles (`false` allows shifting across tiles `1001`, `1002`, ...). |
 
 ```json
-{"method": "editor.uv_view", "params": {"open": true, "show_stretch": true, "show_overlap": true}}
+{"method": "editor.uv_view", "params": {"open": true, "show_stretch": true, "show_overlap": true, "projection_gizmo": true, "projection_mode": "planar"}}
 ```
 
-Returns `{ open, active_channel, checker_preview, checker_tiles, view, selection }`.
+Returns `{ open, active_channel, checker_preview, checker_tiles, view, selection, projection_gizmo }`.
 
 ## `editor.uv_channel`
 
@@ -140,12 +148,12 @@ along chart or seam boundaries, every UV channel splits in lockstep.
 
 | Parameter | Meaning and default |
 |---|---|
-| `op` | Required. `mark_seams`, `clear_seams`, `seams_from_islands`, `cut`, `sew`, `split_triangles`, `split_bowties`, `auto_unwrap`, `unwrap`, `project`, `pack`, `align`, `distribute`, `straighten`, `transform` or `set_uvs`. |
+| `op` | Required. `mark_seams`, `clear_seams`, `seams_from_islands`, `cut`, `sew`, `split_triangles`, `split_bowties`, `auto_unwrap`, `unwrap`, `project`, `projection_gizmo_drag`, `pack`, `align`, `distribute`, `straighten`, `transform` or `set_uvs`. |
 | `channel` | Target UV channel index (default active channel). |
 | `edges` | `mark_seams` / `clear_seams` / `cut` / `sew`: array of `[a, b]` vertex index pairs. |
 | `triangles` | `split_triangles` / `project`: triangle indices. |
 | `all` | `clear_seams`: clear every marked seam when `true`. |
-| `method` | `auto_unwrap` / `unwrap`: `fast` (atlas generator), `angle` (normal-cone) or `conformal` (LSCM). |
+| `method` | `auto_unwrap` / `unwrap`: `fast` (atlas generator), `foil` (the generator's [foil backend](atlas.md#backends)), `angle` (normal-cone) or `conformal` (LSCM). |
 | `angle_limit_deg` | `auto_unwrap`: maximum normal deviation in degrees (`1..=180`, default `66`). |
 | `margin` | `auto_unwrap` / `pack`: gutter padding in UV units (`0..=0.25`, default `0.01`). |
 | `margin_px` | `pack`: optional gutter in pixels at `texture_size`. |
@@ -169,6 +177,11 @@ along chart or seam boundaries, every UV channel splits in lockstep.
 | `pivot_mode` | `transform`: `selection` (default), `island_centers`, `origin` or `custom`. |
 | `absolute` | `transform`: move pivot directly to `translate` instead of adding a relative delta. |
 | `uvs` | `set_uvs`: array of `[u, v]` coordinate pairs matching `vertices` or all mesh vertices. |
+| `origin` | `project`: explicit 3D projection frame center `[x, y, z]`. |
+| `rotation` | `project`: explicit 3D projection frame XYZ Euler degrees `[rx, ry, rz]`. |
+| `projection_scale` | `project`: explicit 3D projection frame extents `[sx, sy, sz]`. |
+| `handle` | `projection_gizmo_drag`: 3D handle id (`center`, `move_x`, `move_y`, `move_z`, `rotate_x`, `rotate_y`, `rotate_z`, `scale_x`, `scale_y` or `scale_z`). |
+| `delta` | `projection_gizmo_drag`: handle drag amount (metres for move/scale, degrees for rotate). |
 
 ```json
 {"method": "editor.uv_edit", "params": {"op": "auto_unwrap", "method": "fast", "margin": 0.01}}
@@ -201,16 +214,21 @@ or the level dirty flag, and stays off the undo stack.
 | Parameter | Meaning and default |
 |---|---|
 | `entity` | Target entity id (integer bits); omitted when `mode` is `clear_all`. |
-| `mode` | Required. `original`, `checker` (numbered checks), `texture` or `clear_all`. |
+| `mode` | Required. `original`, `checker` (numbered checks), `texture`, `multi_tile` (1001-based UDIM tile set) or `clear_all`. |
 | `density` | `checker`: cells per UV unit (`1..=128`, default `8`). |
 | `texture` | `texture`: project-relative texture asset path. |
+| `tiles` | `multi_tile`: object mapping 1001-based tile ids (`"1001"`, `"1002"`, ...) to project-relative texture asset paths. |
+| `pattern` | `multi_tile`: project-relative `<UDIM>` or `1001` tile path pattern (e.g. `assets/textures/crate.<UDIM>.png`) to discover sibling tiles automatically. |
 | `channel` | UV channel index (`0` or `1`, default `0`). |
 
 ```json
-{"method": "editor.preview_material", "params": {"entity": 4294967296, "mode": "checker", "density": 12.0, "channel": 0}}
+{"method": "editor.preview_material", "params": {"entity": 4294967296, "mode": "multi_tile", "tiles": {"1001": "assets/textures/crate.1001.png", "1002": "assets/textures/crate.1002.png"}, "channel": 0}}
 ```
 
-Returns `{ entity?, mode, channel?, active_overrides }`.
+Returns `{ entity?, mode, channel?, tile_count?, tiles?, active_overrides }`.
+
+Multi-tile materials are not remapped in the full forward pass on Adreno devices, where the tile set
+is sampled as one texture. The Forward-Lite path remaps them on every device.
 
 ## Error codes
 
@@ -255,4 +273,16 @@ Returns `{ entity?, mode, channel?, active_overrides }`.
 - `cargo test -p regia_editor --test uv_editor_agent`:
   `uv_editor_channels_seams_unwrap_pack_align_distribute_and_save_through_dispatcher`,
   `uv_editor_view_and_checker_preview_stay_off_undo_stack`,
-  `uv_editor_part_b_open_stats_preview_and_v2_round_trip`.
+  `uv_editor_part_b_open_stats_preview_and_v2_round_trip`,
+  `kib_editor_model_uv_multi_tile_preview_1001_1002`,
+  `kib_editor_model_uv_projection_gizmo_handles_and_undo`.
+- `cargo test -p regia_render --lib uv_tiles`:
+  `kib_editor_model_uv_tile_coords_and_validation`,
+  `kib_editor_model_uv_pack_and_sample_tiles_1001_1002_no_bleed`,
+  `kib_editor_model_uv_discover_udim_pattern_and_refusals`.
+- `cargo test -p regia_render --test kib_editor_model_uv_tiles`:
+  `kib_editor_model_uv_runtime_gpu_samples_tiles_1001_1002_and_matches_cpu`.
+- `cargo test -p regia_editor --lib kib_editor_model_uv`:
+  `kib_editor_model_uv_channels_0_to_7_v1_migrate_save_export_undo`,
+  `kib_editor_model_uv_projection_gizmo_draw_drag_cancel_and_undo`,
+  `kib_editor_model_uv_runtime_and_editor_matching_multi_tile_samples`.

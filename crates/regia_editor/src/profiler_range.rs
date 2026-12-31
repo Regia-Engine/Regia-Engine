@@ -229,6 +229,8 @@ pub struct RangeTableWorker {
     last_request_hash: Option<u64>,
     /// Shared with the Timeline tab. A repaint clones the `Arc`, not the rows.
     latest: Option<Arc<RangeTable>>,
+    /// The request `latest` answers. An older background reply does not replace it.
+    latest_generation: u64,
 }
 
 impl Default for RangeTableWorker {
@@ -259,6 +261,7 @@ impl RangeTableWorker {
             pending_generation: 0,
             last_request_hash: None,
             latest: None,
+            latest_generation: 0,
         }
     }
 
@@ -318,6 +321,7 @@ impl RangeTableWorker {
         if frames_touched <= ASYNC_RANGE_FRAME_THRESHOLD || !self.ensure_started() {
             let table = compute_range_table(&strip, range, clipped, &options);
             self.latest = Some(Arc::new(table));
+            self.latest_generation = self.next_generation;
             self.pending_generation = self.next_generation;
             self.next_generation += 1;
             self.busy.store(false, Ordering::Release);
@@ -354,7 +358,10 @@ impl RangeTableWorker {
             && let Ok(guard) = channels.lock()
         {
             while let Ok(reply) = guard.rx.try_recv() {
-                self.latest = Some(Arc::new(reply.table));
+                if reply.generation > self.latest_generation {
+                    self.latest = Some(Arc::new(reply.table));
+                    self.latest_generation = reply.generation;
+                }
                 if reply.generation >= self.pending_generation {
                     self.busy.store(false, Ordering::Release);
                 }
@@ -2145,6 +2152,32 @@ mod tests {
         worker.request(hash, strip, None, false, opts);
         assert!(!worker.is_busy());
         assert!(worker.has_hash(hash));
+    }
+
+    /// A background table that finishes after a newer request was already answered is dropped.
+    #[test]
+    fn a_late_background_table_does_not_replace_a_newer_one() {
+        let opts = RangeTableOptions::default();
+        let mut worker = RangeTableWorker::new();
+        worker.request(1, Arc::new(fixture_strip(150)), None, false, opts.clone());
+        worker.request(2, Arc::new(fixture_strip(10)), None, false, opts.clone());
+        assert_eq!(worker.latest().expect("table").frames_in_range, 10);
+        {
+            let done = worker.completed.0.lock().expect("lock");
+            let (done, timeout) = worker
+                .completed
+                .1
+                .wait_timeout_while(done, Duration::from_secs(30), |done| *done < 1)
+                .expect("wait");
+            assert!(!timeout.timed_out() && *done == 1, "the background job ran");
+        }
+        worker.poll();
+        assert_eq!(worker.latest().expect("table").frames_in_range, 10);
+        assert!(worker.has_hash(2) && !worker.is_busy());
+        // A later background request still arrives.
+        worker.request(3, Arc::new(fixture_strip(120)), None, false, opts);
+        let table = worker.wait_idle(Duration::from_secs(30)).expect("table");
+        assert_eq!(table.frames_in_range, 120);
     }
 
     /// Isolation dims non-matching bars and toggles off on second call.

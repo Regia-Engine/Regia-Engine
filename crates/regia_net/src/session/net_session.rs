@@ -8,7 +8,7 @@
 //! transport. Remote players get a `Player`-side entity carrying [`NetPlayer`] from `Welcome` until
 //! `Gone`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,24 +16,25 @@ use std::sync::{Arc, Mutex};
 use regia_app::{App, Lifecycle, Plugin, PreUpdate};
 use regia_ecs::prelude::*;
 
-use crate::client::{ClientConfig, ClientEnd, ClientEvent, NetClient};
-use crate::connection::{Channel, LinkStats};
-use crate::crypto::{ResumeCredential, ServerIdentity, ServerKey, secret_would_be_plain};
-use crate::handshake::DisconnectReason as TransportReason;
-use crate::handshake::RESUME_TICKET_BYTES;
-use crate::known_hosts::{FirstUsePin, KnownHostsError};
+use crate::connection::{LinkStats, PeerPacing};
+use crate::crypto::{ServerIdentity, ServerKey};
+use crate::known_hosts::FirstUsePin;
 use crate::model::{NetPlayer, NetPlayerId, PeerId};
 use crate::payload::NetGame;
 use crate::plugin::NetSet;
 use crate::reconnect::{ReconnectPolicy, ReconnectStep, Reconnector};
-use crate::server::{NetServer, ServerConfig, ServerEvent};
-use crate::server_host::join::{JoinError, RelaySpec};
-use crate::server_host::relay_path::{JoinPath, JoinRoute, JoinSocket, fresh_allocation_key};
+use crate::server_host::join::RelaySpec;
+use crate::server_host::relay_path::JoinRoute;
 use crate::session::bans::{BanError, BanId, BanKind};
 use crate::session::conditioner::SessionConditioner;
+use crate::session::endpoint::{
+    ClientLink, DEFERRED_RELIABLE_CAP, EndpointWire, HOST_KEY_CHANGED_CODE, Rejoin, ServerLink,
+    check_client_secret, check_host_secret, client_config, client_step, code_client_config, endpoint_client,
+    endpoint_server, hello, join_link, prepare_host_options, server_config, server_step,
+};
 use crate::session::hub::{LOOPBACK_LINK_BASE, LoopbackClients, MAX_SIMULATED_CLIENTS, SimInput};
 use crate::session::lifecycle::{
-    ClientSessionEvent, ClientSessionState, HostOptions, JoinDecision, LinkId, PeerState, ServerSessionEvent,
+    ClientSessionEvent, ClientSessionState, HostOptions, JoinDecision, PeerState, ServerSessionEvent,
     SessionClient, SessionServer, SessionSettings,
 };
 use crate::session::manifest::{ContentManifest, ManifestMod};
@@ -42,27 +43,21 @@ use crate::session::players::{
     NetHandOffs, NetPlayerHooks, NetPlayerStats, NetStatsOverlay, OwnedHandOff, PlayerHook, PlayerLinkStats,
     apply_hand_off, default_hand_off, owned_by,
 };
-use crate::session::proto::{DisconnectReason, Hello};
+use crate::session::proto::{DisconnectReason, Hello, RECONNECT_TOKEN_BYTES};
+use crate::session::rules_transfer::{
+    RULES_TRANSFER_WIRE_VERSION, RulesApplyResult, RulesMismatchEvent, RulesPayload, RulesSyncState,
+    RulesTransferError, RulesTransferStatus,
+};
 use crate::session::streams::{StreamEvent, StreamId, StreamRefusal};
 use crate::session::travel::{
-    JoinRecord, JoinSnapshotCounts, NetPersistAcrossTravel, TravelCounts, despawn_for_travel,
-    drop_copies_for_travel, join_snapshots_for, travel_keep_for,
+    JoinCapture, JoinRecord, JoinSnapshotCounts, NetPersistAcrossTravel, TravelCounts, despawn_for_travel,
+    drop_copies_for_travel, travel_keep_for,
 };
 use crate::socket::{DatagramSocket, UdpTransport};
 
 /// Most undrained session events kept per side; older ones are dropped (a host that never reads
 /// its events must not grow without bound).
 pub const MAX_PENDING_SESSION_EVENTS: usize = 4096;
-
-fn truncate_text(s: &mut String, max: usize) {
-    if s.len() > max {
-        let mut end = max;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-    }
-}
 
 /// Data events (game messages, stream progress) stop here, so a flood of them cannot evict a join
 /// or a leave: the last quarter of the queue is for lifecycle events.
@@ -110,18 +105,6 @@ fn push_bounded<T: SessionEventKind>(queue: &mut Vec<T>, e: T) {
     queue.push(e);
 }
 
-/// The datagram game carrying session messages over the `regia_net` endpoints.
-#[derive(Debug, Clone, Copy)]
-pub struct SessionWire;
-
-impl NetGame for SessionWire {
-    type Message = Vec<u8>;
-    type Input = ();
-    type JoinData = ();
-    const GAME_ID: &'static str = "regia.session";
-    const PROTOCOL_VERSION: u32 = 1;
-}
-
 /// Opens a fresh client socket of the transport kind a session connected with (UDP, Steam
 /// sockets, QUIC, ...): [`NetSession::resume`] calls it to reconnect after a suspend over the
 /// same kind of link (spec 120 § 10.3). Set by [`NetSession::connect_via`] or
@@ -151,112 +134,28 @@ pub enum ConnectTarget {
     JoinCode(String),
 }
 
-/// Client-side options of [`NetSession::connect`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectOptions {
-    /// One name per local player.
-    pub player_names: Vec<String>,
-    /// Password.
-    pub password: Option<String>,
-    /// Opaque authenticator data.
-    pub auth: Option<Vec<u8>>,
-    /// The client's downstream limit, bytes per second.
-    pub client_rate_bytes: u32,
-    /// Resume the last session's grace slot with its reconnect token.
-    pub resume: bool,
-    /// The server's public key. Without it the client trusts the key on first use through the
-    /// session's known-hosts store ([`NetSession::set_known_hosts`], ADR-3283), or, with no store,
-    /// takes any key, which stops a listener but not an attacker in the middle (ADR-1901). An
-    /// explicit key wins: the store is neither read nor written.
-    pub server_key: Option<ServerKey>,
-    /// Skip the known-hosts store for this connection: neither check nor record the server's key
-    /// (LAN development against servers that make a new key every run). Off by default; with it
-    /// and no `server_key`, an attacker in the middle can read the `Hello` and its password.
-    pub allow_unpinned: bool,
+pub use super::endpoint::{ConnectOptions, SessionError};
+
+/// The datagram game carrying session messages over the `regia_net` endpoints.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionWire;
+
+impl NetGame for SessionWire {
+    type Message = Vec<u8>;
+    type Input = ();
+    type JoinData = ();
+    const GAME_ID: &'static str = EndpointWire::GAME_ID;
+    const PROTOCOL_VERSION: u32 = EndpointWire::PROTOCOL_VERSION;
 }
 
-impl Default for ConnectOptions {
-    fn default() -> Self {
-        Self {
-            player_names: vec!["player".into()],
-            password: None,
-            auth: None,
-            client_rate_bytes: 49_152,
-            resume: false,
-            server_key: None,
-            allow_unpinned: false,
-        }
-    }
-}
+/// Most bytes of reliable session messages one link may hold back while its transport window is
+/// full. Below it a full window is flow control (streams pause, the messages wait); past it the
+/// backlog is a true overflow and the link ends (spec 120 § 10.3).
+pub const MAX_DEFERRED_RELIABLE_BYTES: usize = DEFERRED_RELIABLE_CAP;
 
-/// Why a session call failed (spec 77 § 11).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SessionError {
-    /// A session is already running.
-    #[error("a session is already running")]
-    AlreadyInSession,
-    /// Server-only call on a client or idle session.
-    #[error("not a server")]
-    NotServer,
-    /// Client-only call on a server or idle session.
-    #[error("not a client")]
-    NotClient,
-    /// No such player.
-    #[error("unknown player")]
-    PlayerUnknown,
-    /// No such level.
-    #[error("level not found")]
-    LevelNotFound,
-    /// A stream above 64 MiB.
-    #[error("stream larger than 64 MiB")]
-    StreamTooLarge,
-    /// Already 4 streams in flight.
-    #[error("too many streams in flight")]
-    TooManyStreams,
-    /// More than 256 simulated clients.
-    #[error("at most 256 simulated clients")]
-    SimClientsLimit,
-    /// A ban entry that does not parse.
-    #[error("bad ban entry: {0}")]
-    BadBan(String),
-    /// The ban entry was added (it applies for this run) but `bans.ron` could not be saved
-    /// (a locked file, a read-only store, a full disk): the caller should still remove the
-    /// peer, and the operator keeps the entry only until the next restart.
-    #[error("ban list save failed: {0}")]
-    BanStoreSaveFailed(String),
-    /// The transport failed.
-    #[error("transport: {0}")]
-    Transport(String),
-    /// A password or admin token would cross a non-loopback link in the clear.
-    #[error("a password or admin token needs an encrypted link: `encryption` is off")]
-    PasswordNeedsEncryption,
-    /// The known-hosts store could not be used (damaged, newer, bad host id): the connection is
-    /// refused rather than made unpinned. The code is the store's (`net_known_hosts_unreadable`,
-    /// `net_known_hosts_newer`, `net_bad_host_id`).
-    #[error("known hosts: {0}")]
-    KnownHosts(KnownHostsError),
-}
-
-impl SessionError {
-    /// The lowercase agent error code.
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::AlreadyInSession => "already_in_session",
-            Self::NotServer => "net_not_server",
-            Self::NotClient => "net_not_client",
-            Self::PlayerUnknown => "player_unknown",
-            Self::LevelNotFound => "level_not_found",
-            Self::StreamTooLarge => "stream_too_large",
-            Self::TooManyStreams => "too_many_streams",
-            Self::SimClientsLimit => "sim_clients_limit",
-            Self::BadBan(_) => "ban_invalid",
-            Self::BanStoreSaveFailed(_) => "ban_store_save_failed",
-            Self::Transport(_) => "transport_error",
-            Self::PasswordNeedsEncryption => "password_needs_encryption",
-            Self::KnownHosts(e) => e.code(),
-        }
-    }
-}
+/// The code a client ends with when the server proved a key other than the one pinned for its
+/// host in the known-hosts store (ADR-3283; the `NetLink` code of ADR-2416).
+pub const HOST_KEY_CHANGED: &str = HOST_KEY_CHANGED_CODE;
 
 /// Network-only game hooks (spec 77 § 9). Every method has a default; install with
 /// [`SessionAppExt::set_session_rules`].
@@ -306,6 +205,23 @@ pub trait SessionRules: Send + Sync + 'static {
         let _ = world;
         false
     }
+    /// Host: serializes the resolved gameplay rule set as plain canonical bytes to transfer to
+    /// joining clients and on mid-match rule changes (ADR-17231). Return `None` when the game
+    /// does not supply a rules payload through `SessionRules`.
+    fn serialize_rules(&mut self, world: &World) -> Option<RulesPayload> {
+        let _ = world;
+        None
+    }
+    /// Client: applies integrity-checked plain-data rules bytes received from the joined host and
+    /// returns the recomputed local rules hash or a refusal reason (ADR-17231). `apply_tick` is
+    /// `0` during initial join and the exact simulation tick on mid-match rule changes.
+    fn apply_rules(&mut self, world: &mut World, bytes: &[u8], apply_tick: u64) -> RulesApplyResult {
+        let _ = (world, bytes, apply_tick);
+        RulesApplyResult::Refused {
+            local_hash: 0,
+            reason: "rules_apply_unsupported".to_owned(),
+        }
+    }
 }
 
 /// The defaults of every hook.
@@ -325,642 +241,6 @@ pub struct NetSessionEvents {
     pub server: Vec<ServerSessionEvent>,
     /// Client events.
     pub client: Vec<ClientSessionEvent>,
-}
-
-trait ServerLink: Send {
-    fn receive(&mut self, now_ms: u64, core: &mut SessionServer);
-    fn flush(
-        &mut self,
-        now_ms: u64,
-        core: &mut SessionServer,
-        out: Vec<crate::session::lifecycle::Outgoing>,
-        closes: Vec<LinkId>,
-    );
-    fn local_addr(&self) -> Option<SocketAddr>;
-    fn server_key(&self) -> Option<ServerKey>;
-    /// The transport's estimates for one link (`None` for a link it does not know).
-    fn link_stats(&self, link: LinkId) -> Option<LinkStats>;
-    /// Marks a relay's IP (see `NetServer::add_relay_ip`).
-    fn add_relay_ip(&mut self, ip: std::net::IpAddr);
-    /// The transport's connection quality for one link (ADR-8182).
-    fn link_quality(&self, _link: LinkId) -> Option<crate::quality::PeerQuality> {
-        None
-    }
-    /// The transport endpoint's counters.
-    fn totals(&self) -> crate::status::EndpointTotals;
-}
-
-trait ClientLink: Send {
-    fn receive(&mut self, now_ms: u64, core: &mut SessionClient);
-    fn flush(&mut self, now_ms: u64, core: &mut SessionClient);
-    fn server_key(&self) -> Option<ServerKey>;
-    fn is_sealed(&self) -> bool;
-    /// The transport's estimates for the link to the server.
-    fn link_stats(&self) -> Option<LinkStats>;
-    /// The join-by-code path, for a client that joined by code.
-    fn join_route(&self) -> Option<JoinRoute> {
-        None
-    }
-
-    /// What the transport's last accept gave this client to come back with; `None` before the
-    /// first accept.
-    fn rejoin(&self) -> Option<Rejoin> {
-        None
-    }
-
-    /// The transport endpoint's counters; `None` before there is an endpoint.
-    fn totals(&self) -> Option<crate::status::EndpointTotals>;
-
-    /// The socket back, for a reconnect on the same transport (ADR-8352).
-    fn into_socket(self: Box<Self>) -> Box<dyn DatagramSocket + Send>;
-
-    /// The transport's connection quality of the link to the server (ADR-8182).
-    fn link_quality(&self) -> Option<crate::quality::PeerQuality> {
-        None
-    }
-
-    /// Backward steps of the client's server-tick estimate (`NetClient::clock_steps_back`).
-    fn clock_steps_back(&self) -> u64 {
-        0
-    }
-}
-
-/// What a session client's reconnect presents to the transport beside the session's reconnect
-/// token (spec 120 § 10.3): the transport's resume ticket of the last accept and, on a sealed
-/// link to a host that keeps tickets, its resumption credential. With the credential the
-/// transport connect is a one-round-trip resume (wire 6, ADR-8858, ADR-8902, ADR-10088); with the
-/// ticket alone, or when the host refuses the resume, it is the full handshake of three round
-/// trips that presents the ticket.
-#[derive(Clone)]
-struct Rejoin {
-    ticket: [u8; RESUME_TICKET_BYTES],
-    credential: Option<ResumeCredential>,
-}
-
-/// The versions a session endpoint announces at the transport (version probe answers and stamped
-/// `protocol_mismatch` denies): this build's wire version and the manifest's game version,
-/// protocol version and content hash (ADR-7985).
-fn manifest_stamp(manifest: &ContentManifest) -> crate::version_probe::VersionStamp {
-    crate::version_probe::VersionStamp::new(
-        crate::payload::REGIA_NET_WIRE_VERSION,
-        &manifest.game_version,
-        manifest.protocol_version,
-        manifest.content_hash,
-    )
-}
-
-fn map_transport(reason: TransportReason) -> DisconnectReason {
-    match reason {
-        TransportReason::Left => DisconnectReason::ClientQuit,
-        TransportReason::Timeout => DisconnectReason::Timeout,
-        TransportReason::MalformedPacket => DisconnectReason::MalformedPacket,
-        TransportReason::Flood => DisconnectReason::Flood,
-        TransportReason::ReliableOverflow => DisconnectReason::ReliableOverflow,
-        other => DisconnectReason::TransportError(other.as_str().to_owned()),
-    }
-}
-
-/// Most bytes of reliable session messages one link may hold back while its transport window is
-/// full. Below it a full window is flow control (streams pause, the messages wait); past it the
-/// backlog is a true overflow and the link ends (spec 120 § 10.3).
-pub const MAX_DEFERRED_RELIABLE_BYTES: usize = 8 * 1024 * 1024;
-
-/// Reliable session messages a link's transport refused for now, in send order.
-#[derive(Debug, Default)]
-struct Deferred {
-    queue: std::collections::VecDeque<Vec<u8>>,
-    bytes: usize,
-}
-
-impl Deferred {
-    fn push(&mut self, bytes: Vec<u8>) {
-        self.bytes += bytes.len();
-        self.queue.push_back(bytes);
-    }
-
-    fn over_cap(&self) -> bool {
-        self.bytes > MAX_DEFERRED_RELIABLE_BYTES
-    }
-}
-
-/// What a refused send means for the session: wait and retry, or end the link.
-fn send_refusal_is_flow_control(e: &crate::connection::SendError) -> bool {
-    matches!(
-        e,
-        crate::connection::SendError::Backpressure(_) | crate::connection::SendError::RateLimited
-    )
-}
-
-/// True when a link's reliable window is at least half full: the session stops adding stream
-/// chunks before the transport has to refuse anything.
-fn window_backed_up(in_flight: usize, window: usize) -> bool {
-    in_flight.saturating_mul(2) >= window.max(1)
-}
-
-struct EndpointServer<S: DatagramSocket> {
-    server: NetServer<SessionWire, S>,
-    /// Reliable messages waiting for room in a link's window.
-    deferred: BTreeMap<LinkId, Deferred>,
-    /// Old links of token takeovers, dropped without a goodbye at the next flush.
-    quiet: Vec<LinkId>,
-}
-
-impl<S: DatagramSocket + Send> EndpointServer<S> {
-    /// Closes a link and tells the far end why. A link whose player the session holds in grace
-    /// (a suspend's goodbye, the session's own silence timeout, an overflow on a silent link)
-    /// keeps its transport ticket for the grace, as a transport timeout does (ADR-10088): the
-    /// player's reconnect is then a one-round-trip resume of the same link.
-    fn close(&mut self, core: &SessionServer, link: LinkId, reason: TransportReason) {
-        if core.grace_holds_link(link) {
-            self.server.kick_held(PeerId(link.0), reason);
-        } else {
-            self.server.kick(PeerId(link.0), reason);
-        }
-    }
-}
-
-impl<S: DatagramSocket + Send> ServerLink for EndpointServer<S> {
-    fn receive(&mut self, now_ms: u64, core: &mut SessionServer) {
-        // Ban decisions read the core's injected clock (ADR-4772), not the system clock.
-        self.server.set_unix_now_s(core.now_unix_s());
-        for peer in core.peer_ids() {
-            if let Some(link) = core.link_of(peer) {
-                self.server
-                    .set_started(PeerId(link.0), core.peer_state(peer) == Some(PeerState::InGame));
-            }
-        }
-        self.server.receive(now_ms);
-        for p in self.server.session().peers() {
-            core.note_link_activity(LinkId(p.id.0), p.last_seen_ms);
-            // An authenticated rebind moved the peer: bans and rows follow the new address.
-            core.set_link_addr(LinkId(p.id.0), p.addr);
-        }
-        while let Some(e) = self.server.poll_event() {
-            match e {
-                ServerEvent::PeerInterrupted { peer } => core.set_interrupted(LinkId(peer.0), true),
-                ServerEvent::PeerRestored { peer } => core.set_interrupted(LinkId(peer.0), false),
-                // A resumed transport peer keeps its id (ADR-10088): the core sees the link come up
-                // again and waits for the hello with the session's reconnect token. Nothing held
-                // for the connection the id had before may reach the new one.
-                ServerEvent::PeerJoined { peer, .. } | ServerEvent::PeerResumed { peer, .. } => {
-                    self.deferred.remove(&LinkId(peer.0));
-                    let addr = self
-                        .server
-                        .session()
-                        .peer(peer)
-                        .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |p| p.addr);
-                    core.link_up(LinkId(peer.0), addr, now_ms);
-                    if !self.server.peer_sealed(peer) {
-                        core.mark_link_plain(LinkId(peer.0));
-                    }
-                }
-                ServerEvent::PeerLeft { peer, reason } => {
-                    core.link_down(LinkId(peer.0), map_transport(reason), now_ms)
-                }
-                // The transport holds the timed-out player's id and ticket for the grace
-                // (ADR-10088). The session holds the player itself only when it enters grace: for
-                // any other player (one still loading its first join) the transport's hold has
-                // nothing to come back to and ends here, so it never outlives the session's.
-                ServerEvent::PeerDormant { peer, reason } => {
-                    let link = LinkId(peer.0);
-                    self.deferred.remove(&link);
-                    core.link_down(link, map_transport(reason), now_ms);
-                    if !core.grace_holds_link(link) {
-                        self.server.forget_dormant(peer);
-                    }
-                }
-                ServerEvent::Message { peer, message, .. } => core.receive(LinkId(peer.0), &message, now_ms),
-                // Scored by the transport; a fatal one is followed by `PeerLeft` (ADR-7892).
-                ServerEvent::Rejected { .. } => {}
-                // Read through `NetSession::peer_quality` (ADR-8182).
-                ServerEvent::QualityChanged { .. } => {}
-                // Read through the server's `net.status` (ADR-14597).
-                ServerEvent::PasswordRefused { .. } => {}
-            }
-        }
-        self.quiet.extend(core.take_quiet_closes());
-    }
-
-    fn flush(
-        &mut self,
-        now_ms: u64,
-        core: &mut SessionServer,
-        out: Vec<crate::session::lifecycle::Outgoing>,
-        closes: Vec<LinkId>,
-    ) {
-        let mut failed: Vec<LinkId> = Vec::new();
-        // Messages held back on earlier flushes go first, in order.
-        for (link, d) in &mut self.deferred {
-            while let Some(front) = d.queue.front() {
-                let wire = crate::session::proto::wire_channel(Channel::GAME_RPC, front);
-                match self.server.send(PeerId(link.0), wire, front) {
-                    Ok(()) => {
-                        d.bytes -= front.len();
-                        d.queue.pop_front();
-                    }
-                    Err(e) if send_refusal_is_flow_control(&e) => break,
-                    Err(e) => {
-                        tracing::warn!(link = link.0, error = ?e, "net session: held reliable send failed; disconnecting");
-                        failed.push(*link);
-                        break;
-                    }
-                }
-            }
-        }
-        self.deferred.retain(|_, d| !d.queue.is_empty());
-        // The transport would hold a reliable message for a dormant player and deliver it after
-        // its resume, ahead of the new welcome: nothing is sent to a link that is down.
-        let dormant: Vec<PeerId> = self.server.dormant_peers().map(|(p, _)| p).collect();
-        for o in out {
-            if failed.contains(&o.link) || dormant.contains(&PeerId(o.link.0)) {
-                continue;
-            }
-            // Order on the reliable channel: behind anything already held for this link.
-            if o.channel == Channel::GAME_RPC
-                && let Some(d) = self.deferred.get_mut(&o.link)
-            {
-                d.push(o.bytes);
-                continue;
-            }
-            // Session control on stream 0, session streams on the bulk stream (ADR-8302).
-            let wire = crate::session::proto::wire_channel(o.channel, &o.bytes);
-            if let Err(e) = self.server.send(PeerId(o.link.0), wire, &o.bytes) {
-                if o.channel != Channel::GAME_RPC {
-                    tracing::debug!(link = o.link.0, error = ?e, "net session: send failed");
-                } else if send_refusal_is_flow_control(&e) {
-                    // A full window is flow control, not a broken link (spec 120 § 10.3): hold
-                    // the message and retry on the next flush.
-                    self.deferred.entry(o.link).or_default().push(o.bytes);
-                } else {
-                    // A lost reliable session message (a join record, the InGame marker, a stream
-                    // chunk) would leave the peer stuck: end the connection instead.
-                    tracing::warn!(link = o.link.0, error = ?e, "net session: reliable send failed; disconnecting");
-                    failed.push(o.link);
-                }
-            }
-        }
-        for (link, d) in &self.deferred {
-            if d.over_cap() && !failed.contains(link) {
-                tracing::warn!(
-                    link = link.0,
-                    held = d.bytes,
-                    "net session: reliable backlog past its cap; disconnecting"
-                );
-                failed.push(*link);
-            }
-        }
-        for link in failed {
-            self.deferred.remove(&link);
-            // A backlog that grew while the link was silent enters grace (`peer_lost`).
-            core.link_down(link, DisconnectReason::ReliableOverflow, now_ms);
-            self.close(core, link, TransportReason::ReliableOverflow);
-        }
-        for link in std::mem::take(&mut self.quiet) {
-            self.deferred.remove(&link);
-            self.server.drop_quietly(PeerId(link.0), TransportReason::Kicked);
-        }
-        for link in closes {
-            self.deferred.remove(&link);
-            self.close(core, link, TransportReason::Kicked);
-        }
-        // The flow-control signal for the next tick's streams.
-        let window = self.server.config().link.max_reliable_in_flight;
-        for peer in core.peer_ids() {
-            let Some(link) = core.link_of(peer) else {
-                continue;
-            };
-            let in_flight = self
-                .server
-                .session()
-                .peer(PeerId(link.0))
-                .map_or(0, |p| p.link.reliable_in_flight);
-            let backed_up = self.deferred.contains_key(&link) || window_backed_up(in_flight, window);
-            core.set_link_backpressure(link, backed_up);
-        }
-        self.server.flush(now_ms);
-    }
-
-    fn local_addr(&self) -> Option<SocketAddr> {
-        self.server.local_addr()
-    }
-
-    fn server_key(&self) -> Option<ServerKey> {
-        self.server.server_key()
-    }
-
-    fn link_stats(&self, link: LinkId) -> Option<LinkStats> {
-        self.server.session().peer(PeerId(link.0)).map(|p| p.link)
-    }
-
-    fn add_relay_ip(&mut self, ip: std::net::IpAddr) {
-        self.server.add_relay_ip(ip);
-    }
-
-    fn link_quality(&self, link: LinkId) -> Option<crate::quality::PeerQuality> {
-        self.server.peer_quality(PeerId(link.0))
-    }
-
-    fn totals(&self) -> crate::status::EndpointTotals {
-        self.server.totals()
-    }
-}
-
-/// The code a client ends with when the server proved a key other than the one pinned for its
-/// host in the known-hosts store (ADR-3283; the `NetLink` code of ADR-2416).
-pub const HOST_KEY_CHANGED: &str = "net_host_key_changed";
-
-struct EndpointClient<S: DatagramSocket> {
-    client: NetClient<SessionWire, S>,
-    /// Trust on first use for this connection; `None` with no store, an explicit key or
-    /// `allow_unpinned`.
-    pin: Option<FirstUsePin>,
-    /// The store refused the key after the transport connected, and the connection was closed.
-    refused: bool,
-    /// Reliable messages waiting for room in the window (spec 120 § 10.3).
-    deferred: Deferred,
-    /// The transport's reliable window, fragments.
-    window: usize,
-}
-
-impl<S: DatagramSocket + Send> EndpointClient<S> {
-    /// The transport is up and the server proved its key: check it against the store before the
-    /// session sends its `Hello` (which carries the password). `Err` = refuse with this code.
-    fn trust_server(&mut self) -> Result<(), &'static str> {
-        let (Some(pin), Some(key)) = (self.pin.as_mut(), self.client.server_key()) else {
-            // No store, or a plain link: no key to pin.
-            return Ok(());
-        };
-        match pin.on_connected(key) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                // Another process pinned a different key between our load and this connection, or
-                // the store went bad: do not stay connected to a key the store disagrees with.
-                tracing::warn!(target: "regia_net", error = %e, "net session: known hosts refused the server's key");
-                Err(e.code())
-            }
-        }
-    }
-}
-
-impl<S: DatagramSocket + Send + 'static> ClientLink for EndpointClient<S> {
-    fn into_socket(self: Box<Self>) -> Box<dyn DatagramSocket + Send> {
-        Box::new(self.client.into_socket())
-    }
-
-    fn rejoin(&self) -> Option<Rejoin> {
-        self.client.resume_ticket().map(|ticket| Rejoin {
-            ticket,
-            credential: self.client.resumption(),
-        })
-    }
-
-    fn totals(&self) -> Option<crate::status::EndpointTotals> {
-        Some(self.client.totals())
-    }
-
-    fn receive(&mut self, now_ms: u64, core: &mut SessionClient) {
-        self.client
-            .set_started(core.state() == &ClientSessionState::InGame);
-        self.client.receive(now_ms);
-        core.note_link_activity(self.client.last_heard_ms());
-        while let Some(e) = self.client.poll_event() {
-            match e {
-                ClientEvent::PeerInterrupted => core.set_interrupted(true),
-                ClientEvent::PeerRestored => core.set_interrupted(false),
-                // The client has already raised its input lead (ADR-8077); the grade is read
-                // through `NetSession::link_quality` (ADR-8182).
-                ClientEvent::InputsLate { .. } | ClientEvent::QualityChanged { .. } => {}
-                ClientEvent::Connected { .. } => match self.trust_server() {
-                    Ok(()) => core.link_up(now_ms),
-                    Err(code) => {
-                        self.refused = true;
-                        self.client.disconnect();
-                        core.link_down(DisconnectReason::TransportError(code.to_owned()), now_ms);
-                    }
-                },
-                ClientEvent::Message { message, .. } => core.receive(&message, now_ms),
-                // The refusal's detail already named the side when the server stamped it; a
-                // probe answer (or its absence) arrives after the link went down.
-                ClientEvent::VersionMismatch { side, message, .. } => {
-                    tracing::info!(target: "regia_net", side = side.as_str(), %message, "net session: version mismatch");
-                }
-                // The store already ended this connection and said why.
-                ClientEvent::Ended(_) if self.refused => {}
-                ClientEvent::Ended(end) => {
-                    let pinned_by_store = self.pin.as_ref().is_some_and(FirstUsePin::pinned_by_store);
-                    let reason = match end {
-                        ClientEnd::Disconnected(r) => map_transport(r),
-                        ClientEnd::ConnectTimeout => DisconnectReason::Timeout,
-                        // Keep the transport's detail: it names both versions and the older side.
-                        ClientEnd::Denied {
-                            reason: crate::handshake::DenyReason::ProtocolMismatch,
-                            detail,
-                        } => DisconnectReason::ProtocolMismatch(detail),
-                        // The key pinned on an earlier visit is not the one the server proved.
-                        ClientEnd::ServerKeyMismatch if pinned_by_store => {
-                            DisconnectReason::TransportError(HOST_KEY_CHANGED.to_owned())
-                        }
-                        other => DisconnectReason::TransportError(other.as_str().to_owned()),
-                    };
-                    core.link_down(reason, now_ms);
-                }
-            }
-        }
-    }
-
-    fn flush(&mut self, now_ms: u64, core: &mut SessionClient) {
-        let mut failed = false;
-        while let Some(front) = self.deferred.queue.front() {
-            let wire = crate::session::proto::wire_channel(Channel::GAME_RPC, front);
-            match self.client.send(wire, front) {
-                Ok(()) => {
-                    self.deferred.bytes -= front.len();
-                    self.deferred.queue.pop_front();
-                }
-                Err(e) if send_refusal_is_flow_control(&e) => break,
-                Err(e) => {
-                    tracing::warn!(error = ?e, "net session: held reliable send failed; disconnecting");
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        for (channel, bytes) in core.take_outgoing() {
-            if failed {
-                break;
-            }
-            if channel == Channel::GAME_RPC && !self.deferred.queue.is_empty() {
-                self.deferred.push(bytes);
-                continue;
-            }
-            let wire = crate::session::proto::wire_channel(channel, &bytes);
-            if let Err(e) = self.client.send(wire, &bytes) {
-                if channel != Channel::GAME_RPC {
-                    tracing::debug!(error = ?e, "net session: send failed");
-                } else if send_refusal_is_flow_control(&e) {
-                    self.deferred.push(bytes);
-                } else {
-                    tracing::warn!(error = ?e, "net session: reliable send failed; disconnecting");
-                    failed = true;
-                }
-            }
-        }
-        if failed || self.deferred.over_cap() {
-            self.deferred = Deferred::default();
-            core.link_down(DisconnectReason::ReliableOverflow, now_ms);
-            self.client.disconnect();
-        }
-        let in_flight = self.client.status().link.map_or(0, |l| l.reliable_in_flight);
-        core.set_backpressure(!self.deferred.queue.is_empty() || window_backed_up(in_flight, self.window));
-        if core.take_close() {
-            self.client.disconnect();
-        }
-        self.client.flush(now_ms);
-    }
-
-    fn server_key(&self) -> Option<ServerKey> {
-        self.client.server_key()
-    }
-
-    fn is_sealed(&self) -> bool {
-        self.client.is_sealed()
-    }
-
-    fn link_stats(&self) -> Option<LinkStats> {
-        self.client.status().link
-    }
-
-    fn link_quality(&self) -> Option<crate::quality::PeerQuality> {
-        self.client.quality()
-    }
-
-    fn clock_steps_back(&self) -> u64 {
-        self.client.clock_steps_back()
-    }
-}
-
-/// A client that joins by code (spec 120 § 10.7, ADR-8183): the relay's `Lookup`, then the
-/// direct attempt raced against a relay allocation ([`JoinPath`]); the endpoint starts once the
-/// ticket is in, on the same socket.
-struct JoinLink<S: DatagramSocket + Send + 'static> {
-    path: JoinPath<S>,
-    config: ClientConfig,
-    client: Option<EndpointClient<JoinSocket<S>>>,
-    failed: bool,
-}
-
-impl<S: DatagramSocket + Send + 'static> JoinLink<S> {
-    fn fail(&mut self, code: &str, now_ms: u64, core: &mut SessionClient) {
-        self.failed = true;
-        if let Some(c) = &mut self.client {
-            c.refused = true;
-            c.client.disconnect();
-        }
-        core.link_down(DisconnectReason::TransportError(code.to_owned()), now_ms);
-    }
-}
-
-impl<S: DatagramSocket + Send + 'static> ClientLink for JoinLink<S> {
-    fn rejoin(&self) -> Option<Rejoin> {
-        self.client.as_ref().and_then(|c| c.rejoin())
-    }
-
-    fn totals(&self) -> Option<crate::status::EndpointTotals> {
-        self.client.as_ref().and_then(|c| c.totals())
-    }
-
-    fn receive(&mut self, now_ms: u64, core: &mut SessionClient) {
-        if self.failed {
-            return;
-        }
-        self.path.update(now_ms);
-        if let Some(code) = self.path.error().map(JoinError::code) {
-            return self.fail(code, now_ms, core);
-        }
-        if self.client.is_none()
-            && let Some(ticket) = self.path.ticket().cloned()
-            && let Some(socket) = self.path.take_socket()
-        {
-            // An explicit key wins; otherwise the key the host deposited with its join code.
-            let config = ClientConfig {
-                server_key: self.config.server_key.or(ticket.server_key),
-                ..self.config.clone()
-            };
-            let window = config.link.max_reliable_in_flight;
-            match NetClient::connect(socket, ticket.addr, config, &()) {
-                Ok(client) => {
-                    self.client = Some(EndpointClient {
-                        client,
-                        pin: None,
-                        refused: false,
-                        deferred: Deferred::default(),
-                        window,
-                    });
-                }
-                Err(e) => return self.fail(&format!("join_connect_failed: {e}"), now_ms, core),
-            }
-        }
-        if let Some(c) = &mut self.client {
-            c.receive(now_ms, core);
-        }
-    }
-
-    fn flush(&mut self, now_ms: u64, core: &mut SessionClient) {
-        match &mut self.client {
-            Some(c) if !self.failed => c.flush(now_ms, core),
-            _ => {
-                if core.take_close() {
-                    self.failed = true;
-                }
-            }
-        }
-    }
-
-    fn server_key(&self) -> Option<ServerKey> {
-        self.client.as_ref().and_then(|c| c.server_key())
-    }
-
-    fn is_sealed(&self) -> bool {
-        self.client.as_ref().is_some_and(|c| c.is_sealed())
-    }
-
-    fn link_stats(&self) -> Option<LinkStats> {
-        self.client.as_ref().and_then(|c| c.link_stats())
-    }
-
-    fn clock_steps_back(&self) -> u64 {
-        self.client.as_ref().map_or(0, |c| c.clock_steps_back())
-    }
-
-    fn join_route(&self) -> Option<JoinRoute> {
-        Some(self.path.route())
-    }
-
-    /// A join by code keeps no `last_connect`, so the reconnect never asks for this socket; it is
-    /// the endpoint's once the path chose a route, else a closed one (ADR-8352, ADR-8487).
-    fn into_socket(self: Box<Self>) -> Box<dyn DatagramSocket + Send> {
-        match self.client {
-            Some(c) => Box::new(c.client.into_socket()),
-            None => Box::new(ClosedSocket),
-        }
-    }
-}
-
-/// The socket of a join by code that never reached its host: every call fails `NotConnected`.
-struct ClosedSocket;
-
-impl DatagramSocket for ClosedSocket {
-    fn send_to(&mut self, _bytes: &[u8], _dest: SocketAddr) -> std::io::Result<()> {
-        Err(std::io::ErrorKind::NotConnected.into())
-    }
-
-    fn recv_from(&mut self, _buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
-        Err(std::io::ErrorKind::NotConnected.into())
-    }
-
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        Err(std::io::ErrorKind::NotConnected.into())
-    }
 }
 
 enum Role {
@@ -1002,7 +282,13 @@ pub struct NetSession {
     /// Clients send `LevelReady` as soon as a level is named (games with real level loading turn
     /// this off and call [`NetSession::level_loaded`]).
     pub auto_level_ready: bool,
+    /// The framework may report the first uncovered present for its loading screen. Turn this
+    /// off when also drawing a custom overlay and call [`Self::presentation_ready`] explicitly.
+    pub auto_presentation_ready: bool,
     server_events: Vec<ServerSessionEvent>,
+    /// Copies server events into playtest telemetry rows while a recorder runs; `None` costs
+    /// one branch per event.
+    playtest_tap: Option<Box<crate::playtest::SessionTap>>,
     client_events: Vec<ClientSessionEvent>,
     players: BTreeMap<NetPlayerId, Entity>,
     last_session_id: Option<u64>,
@@ -1018,6 +304,9 @@ pub struct NetSession {
     /// `resume` cannot rebuild that socket, so `resume` refuses and the caller reconnects with
     /// [`Self::resume_on`]. `connect` (UDP) clears it.
     last_connect_custom: bool,
+    /// The application's send limit on a client's link to its server (ADR-16453), kept across
+    /// connects so a reconnect sends under the same limit.
+    client_pacing: Option<PeerPacing>,
     /// How [`Self::resume`] opens its socket: the transport kind of the last connect (`None` after
     /// a [`Self::connect_on`] with no [`Self::set_socket_opener`]: UDP, the old behavior).
     opener: Option<SocketOpener>,
@@ -1051,6 +340,10 @@ pub struct NetSession {
     mounted_mods: Option<Vec<ManifestMod>>,
     /// The match rules' content hash the manifest carries (ADR-8694); `None` adds no entry.
     rules_hash: Option<u64>,
+    /// The host's resolved rules payload transferred to clients on join (ADR-17231).
+    rules_payload: Option<RulesPayload>,
+    /// Rules-transfer wire version advertised by a client (`0` simulates an old client).
+    rules_transfer_version: u8,
     /// The `ModsVfs` revision `mounted_mods` was read at.
     mods_revision: Option<u64>,
     /// The server core's join source reads its snapshots here (spec 77 § 6.1, ADR-7212).
@@ -1072,16 +365,37 @@ pub struct NetSession {
 /// Persistent `NetId`s a session remembers from its last travel (the `net.session` status).
 pub const MAX_PERSISTENT_IDS: usize = 64;
 
+/// Row counts of a server session's per-connection tables ([`NetSession::table_sizes`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NetTables {
+    /// The session core's tables.
+    pub session: crate::session::lifecycle::SessionTables,
+    /// The datagram transport's tables; `None` when the server has no datagram endpoint.
+    pub transport: Option<crate::server::TransportTables>,
+    /// Links with reliable messages waiting for room in their window.
+    pub deferred_links: usize,
+    /// Old links of token takeovers waiting to drop without a goodbye.
+    pub quiet_links: usize,
+    /// Loopback and simulated clients.
+    pub loopback_clients: usize,
+    /// Player entities the session maps.
+    pub players: usize,
+    /// Join snapshots captured for loading peers.
+    pub join_snapshots: usize,
+    /// Server events not taken yet (bounded).
+    pub server_events: usize,
+}
+
 /// The snapshots `net_session_system` captured from the world for peers that may join this step,
 /// read by the server core's join source.
 #[derive(Debug, Default)]
 struct JoinFeed {
     /// The server tick the snapshots were captured at.
     tick: u64,
-    pending: BTreeMap<PeerId, crate::session::lifecycle::JoinSnapshot>,
+    pending: BTreeSet<PeerId>,
+    capture: JoinCapture,
     counts: JoinSnapshotCounts,
-    /// The replication inputs `pending` was captured from. A peer reuses its capture until the
-    /// stamp changes (and `pending` holds no entry for it until its first capture).
+    /// The replication inputs of the shared capture, including the common removal list.
     stamp: JoinStamp,
 }
 
@@ -1197,7 +511,9 @@ impl NetSession {
             rules_explicit: false,
             conditioner: SessionConditioner::default(),
             auto_level_ready: true,
+            auto_presentation_ready: true,
             server_events: Vec::new(),
+            playtest_tap: None,
             client_events: Vec::new(),
             players: BTreeMap::new(),
             last_session_id: None,
@@ -1205,6 +521,7 @@ impl NetSession {
             last_rejoin: None,
             last_connect: None,
             last_connect_custom: false,
+            client_pacing: None,
             opener: None,
             suspended: false,
             reconnect_policy: ReconnectPolicy {
@@ -1223,6 +540,8 @@ impl NetSession {
             protocol_types: Vec::new(),
             mounted_mods: None,
             rules_hash: None,
+            rules_payload: None,
+            rules_transfer_version: RULES_TRANSFER_WIRE_VERSION,
             mods_revision: None,
             join_feed: Arc::new(Mutex::new(JoinFeed::default())),
             client_join: JoinSnapshotCounts::default(),
@@ -1256,6 +575,163 @@ impl NetSession {
     /// The match rules' content hash the next session start adds to the manifest.
     pub fn rules_hash(&self) -> Option<u64> {
         self.rules_hash
+    }
+
+    /// Sets the host's resolved gameplay rules payload transferred to joining clients (ADR-17231).
+    /// When already hosting, updates the live server core immediately for subsequent joins; call
+    /// [`Self::broadcast_rules`] to resend to already-connected peers mid-match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RulesTransferError::Oversize`] if `payload` exceeds
+    /// `SessionSettings::effective_rules_transfer_max_bytes`.
+    pub fn set_rules_payload(&mut self, payload: Option<RulesPayload>) -> Result<(), RulesTransferError> {
+        let cap = self.settings.effective_rules_transfer_max_bytes();
+        if let Some(ref p) = payload
+            && p.bytes.len() > cap as usize
+        {
+            return Err(RulesTransferError::Oversize {
+                len: p.bytes.len(),
+                max: cap,
+            });
+        }
+        if let Role::Server { core, .. } = &mut self.role {
+            core.set_rules_payload(payload.clone())?;
+        }
+        self.rules_payload = payload;
+        Ok(())
+    }
+
+    /// The host's active resolved gameplay rules payload, if any.
+    #[must_use]
+    pub fn rules_payload(&self) -> Option<&RulesPayload> {
+        match &self.role {
+            Role::Server { core, .. } => core.rules_payload(),
+            _ => self.rules_payload.as_ref(),
+        }
+    }
+
+    /// Server: broadcasts a mid-match rules update reliably in chunks to every connected peer
+    /// supporting rules transfer, taking effect on `apply_tick` on both host and clients
+    /// (ADR-17231). Returns the allocated `transfer_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RulesTransferError::NotServer`] when not hosting,
+    /// [`RulesTransferError::Oversize`] when `payload` exceeds the configured cap, or
+    /// [`RulesTransferError::ApplyTickInPast`] when `apply_tick` is behind the host's sim tick.
+    pub fn broadcast_rules(
+        &mut self,
+        payload: RulesPayload,
+        apply_tick: u64,
+    ) -> Result<u32, RulesTransferError> {
+        let Role::Server { core, .. } = &mut self.role else {
+            return Err(RulesTransferError::NotServer);
+        };
+        let id = core.broadcast_rules(payload.clone(), apply_tick)?;
+        if let Some(active) = core.rules_payload().cloned() {
+            self.rules_payload = Some(active);
+        }
+        Ok(id)
+    }
+
+    /// Advances the active session core's authoritative simulation tick so scheduled mid-match
+    /// rule changes activate on host and clients on the exact same `apply_tick` (ADR-17231).
+    pub fn advance_sim_tick(&mut self, sim_tick: u64) {
+        match &mut self.role {
+            Role::Server { core, .. } => {
+                core.advance_sim_tick(sim_tick);
+                if let Some(active) = core.rules_payload().cloned() {
+                    self.rules_payload = Some(active);
+                }
+            }
+            Role::Client { core, .. } => core.advance_sim_tick(sim_tick),
+            Role::Idle => {}
+        }
+    }
+
+    /// Configures whether this client advertises rules-transfer support (`true` = v1, the default;
+    /// `false` = legacy version 0 fallback; ADR-17231).
+    pub fn set_rules_transfer_supported(&mut self, supported: bool) {
+        self.set_rules_transfer_version(if supported { RULES_TRANSFER_WIRE_VERSION } else { 0 });
+    }
+
+    /// Configures the rules-transfer wire version this client advertises (`0` = legacy fallback).
+    pub fn set_rules_transfer_version(&mut self, version: u8) {
+        self.rules_transfer_version = version;
+        if let Role::Client { core, .. } = &mut self.role {
+            core.set_rules_transfer_version(version);
+        }
+    }
+
+    /// Live rules-transfer synchronization status for HUDs and agent methods (ADR-17231).
+    #[must_use]
+    pub fn rules_transfer_status(&self) -> RulesTransferStatus {
+        match &self.role {
+            Role::Client { core, .. } => core.rules_transfer_status().clone(),
+            Role::Server { core, .. } => {
+                let active = core.rules_payload();
+                let pending = core.pending_rules();
+                let hash = active.map(|p| p.rules_hash).or(self.rules_hash);
+                let total_bytes = pending
+                    .map(|p| p.payload.bytes.len())
+                    .or_else(|| active.map(|p| p.bytes.len()))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
+                let (state, reason, transfer_id, apply_tick) = if let Some(p) = pending {
+                    (
+                        RulesSyncState::Pending,
+                        "staged_for_apply_tick".to_owned(),
+                        p.transfer_id,
+                        p.apply_tick,
+                    )
+                } else if active.is_some() {
+                    (RulesSyncState::Synced, "ok".to_owned(), 0, 0)
+                } else {
+                    (RulesSyncState::Idle, "idle".to_owned(), 0, 0)
+                };
+                RulesTransferStatus {
+                    state,
+                    reason,
+                    local_rules_hash: hash,
+                    remote_rules_hash: hash,
+                    transfer_id,
+                    bytes_received: total_bytes,
+                    total_bytes,
+                    apply_tick,
+                    wire_version: RULES_TRANSFER_WIRE_VERSION,
+                    transfers_completed: 0,
+                    transfers_rejected: 0,
+                }
+            }
+            Role::Idle => RulesTransferStatus {
+                local_rules_hash: self.rules_hash,
+                wire_version: self.rules_transfer_version,
+                ..RulesTransferStatus::default()
+            },
+        }
+    }
+
+    /// Client: finishes applying a [`ClientSessionEvent::RulesReceived`] payload, flushes the
+    /// resulting `RulesAck` (and `InGame` if join was held), and returns any follow-up client
+    /// session events emitted synchronously.
+    pub fn complete_client_rules_apply(
+        &mut self,
+        transfer_id: u32,
+        result: RulesApplyResult,
+    ) -> Vec<ClientSessionEvent> {
+        let now = self.now_ms();
+        let mut follow_up = Vec::new();
+        if let Role::Client { core, link, .. } = &mut self.role {
+            core.complete_rules_apply(transfer_id, result);
+            while let Some(e) = core.poll_event() {
+                follow_up.push(e);
+            }
+            if let Some(l) = link {
+                lock(l).flush(now, core);
+            }
+        }
+        follow_up
     }
 
     fn mods_manifest(&self) -> ContentManifest {
@@ -1535,6 +1011,14 @@ impl NetSession {
         }
     }
 
+    /// The client core, mutably.
+    pub fn client_mut(&mut self) -> Option<&mut SessionClient> {
+        match &mut self.role {
+            Role::Client { core, .. } => Some(core),
+            _ => None,
+        }
+    }
+
     /// The server's bound transport address.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         match &self.role {
@@ -1561,26 +1045,26 @@ impl NetSession {
         if cfg!(debug_assertions) {
             core.set_protocol_types(self.protocol_types.clone());
         }
+        core.set_host_time(self.now_ms());
         core.set_ticket_check(self.ticket_check.clone());
         // Spec 77 § 6.1 (ADR-7212): the join snapshot comes from replication; `net_session_system`
         // captures it from the world for the peers that may join this step.
         {
             let mut feed = lock(&self.join_feed);
-            feed.pending.clear();
-            feed.counts = JoinSnapshotCounts::default();
-            feed.stamp = JoinStamp::default();
+            *feed = JoinFeed::default();
         }
         let feed = self.join_feed.clone();
         core.set_join_source(Box::new(move |peer| {
             let mut feed = lock(&feed);
             let tick = feed.tick;
-            let snapshot =
-                feed.pending
-                    .remove(&peer)
-                    .unwrap_or_else(|| crate::session::lifecycle::JoinSnapshot {
-                        tick,
-                        ..Default::default()
-                    });
+            let snapshot = if feed.pending.remove(&peer) {
+                feed.capture.snapshot(peer, &feed.stamp.removed, tick)
+            } else {
+                crate::session::lifecycle::JoinSnapshot {
+                    tick,
+                    ..Default::default()
+                }
+            };
             feed.counts.snapshots += 1;
             feed.counts.removed += snapshot.removed.len() as u64;
             feed.counts.records += snapshot.records.len() as u64;
@@ -1590,6 +1074,11 @@ impl NetSession {
         core.set_join_rule(Box::new(move |hello: &Hello| {
             lock(&rules).on_player_joining(hello)
         }));
+        if let Some(payload) = self.rules_payload.clone()
+            && let Err(e) = core.set_rules_payload(Some(payload))
+        {
+            tracing::warn!(error = %e, "net session: rules payload exceeds cap; skipped");
+        }
         // The capacity check clamps to this on Android even when a later `set_options` raises
         // `max_players` (spec 72 § 14).
         if cfg!(target_os = "android") && !dedicated {
@@ -1604,23 +1093,9 @@ impl NetSession {
         if !matches!(self.role, Role::Idle) {
             return Err(SessionError::AlreadyInSession);
         }
-        // `Welcome` carries these in length-limited fields: a longer level is refused, longer texts
-        // are cut (at a character boundary).
-        if opts.level.len() > 255 {
-            return Err(SessionError::LevelNotFound);
-        }
-        let mut opts = opts;
-        truncate_text(&mut opts.name, 255);
-        truncate_text(&mut opts.motd, 4096);
-        // Android listen servers serve at most `replication.android_listen_max_clients` players
-        // (spec 72 § 14): cap the options so the reported capacity matches what the capacity
-        // check enforces. No-op on other platforms and on dedicated servers.
-        opts.max_players = crate::settings::listen_capacity(
-            cfg!(target_os = "android"),
-            dedicated,
-            opts.max_players,
-            self.android_listen_max_clients,
-        );
+        // Length-limited `Welcome` fields and the Android listen cap (spec 72 § 14,
+        // `replication.android_listen_max_clients`).
+        let opts = prepare_host_options(opts, dedicated, self.android_listen_max_clients)?;
         let core = self.make_server(opts, dedicated);
         let id = core.session_id();
         let mut sims = LoopbackClients::new(self.settings.clone());
@@ -1645,13 +1120,7 @@ impl NetSession {
         if !matches!(self.role, Role::Idle) {
             return Err(SessionError::AlreadyInSession);
         }
-        let has_secret = !opts.password.is_empty() || opts.admin_token.is_some();
-        if has_secret
-            && let Ok(bind) = socket.local_addr()
-            && secret_would_be_plain(self.settings.encryption, bind)
-        {
-            return Err(SessionError::PasswordNeedsEncryption);
-        }
+        check_host_secret(&self.settings, &opts, &socket)?;
         // A listen host without an explicit identity persists one, the way the dedicated host
         // does, so returning clients whose known-hosts store pins the key are not locked out by a
         // fresh per-run key (ADR-4936). Unreadable or unwritable store: warn and stay ephemeral.
@@ -1670,35 +1139,11 @@ impl NetSession {
                 }
             }
         }
-        let config = ServerConfig {
-            health: crate::session::HealthPolicy::default().with_timeouts(self.settings.timeout_policy()),
-            max_peers: (opts.max_players + self.settings.max_handshaking) as usize,
-            tick_rate_hz: opts.tick_hz,
-            crypto: self.settings.encryption,
-            identity,
-            link: crate::LinkConfig {
-                rate: self.settings.rate_control.server(),
-                ..crate::LinkConfig::default()
-            },
-            // The transport keeps a timed-out player's ticket for the session's reconnect grace
-            // (ADR-10088): its reconnect is then a one-round-trip transport resume under the same
-            // link, followed by the session's own token resume. 0 keeps none, as the session's
-            // grace of 0 keeps no slot.
-            resume_grace_ms: (self.settings.reconnect_grace_s.max(0.0) * 1000.0) as u64,
-            // A listen server's clients share the host's home uplink (spec 120 § 4.2 item 8).
-            shared_uplink: !dedicated && self.settings.rate_control.listen_shared_uplink,
-            uplink_bytes_per_second: self.settings.rate_control.uplink_bytes_per_second,
-            ..ServerConfig::default()
-        };
-        let mut server = NetServer::new(socket, config);
-        server.set_version_stamp(manifest_stamp(&self.manifest));
+        let config = server_config(&self.settings, &opts, dedicated, identity);
+        let server = endpoint_server(socket, config, &self.manifest);
         let id = self.host_local(opts, dedicated)?;
         if let Role::Server { link, .. } = &mut self.role {
-            *link = Some(Mutex::new(Box::new(EndpointServer {
-                server,
-                deferred: BTreeMap::new(),
-                quiet: Vec::new(),
-            })));
+            *link = Some(Mutex::new(Box::new(server)));
         }
         Ok(id)
     }
@@ -1717,6 +1162,29 @@ impl NetSession {
         self.host_on(socket, opts, dedicated)
     }
 
+    /// Client: the newest reconnect token the server gave this session (spec 77 § 16): the live
+    /// connection's welcome, or the last one kept through a disconnect. `None` before the first
+    /// welcome. A game that wants a restarted process to reclaim its slot saves this after every
+    /// welcome (each welcome rotates it) and hands it back with [`Self::set_reconnect_token`].
+    ///
+    /// The token is a bearer secret: whoever presents it takes the slot. Store it where only this
+    /// user can read it and write it atomically.
+    pub fn reconnect_token(&self) -> Option<[u8; RECONNECT_TOKEN_BYTES]> {
+        match &self.role {
+            Role::Client { core, .. } => core.reconnect_token().or(self.last_token),
+            _ => self.last_token,
+        }
+    }
+
+    /// Client: installs a reconnect token saved by an earlier process ([`Self::reconnect_token`]),
+    /// so the next connect with [`ConnectOptions::resume`] presents it. While the server holds the
+    /// slot (grace, or a link it still thinks is live) the session comes back as the same peer and
+    /// players; a spent, stale or foreign token matches no held slot, the server raises
+    /// `TokenRefused` and the join is a fresh one. `None` forgets the token.
+    pub fn set_reconnect_token(&mut self, token: Option<[u8; RECONNECT_TOKEN_BYTES]>) {
+        self.last_token = token;
+    }
+
     /// What a connect with these options presents to the transport: the last accept's ticket and
     /// credential on a `resume: true` connect (every reconnect path), nothing on a fresh join.
     fn rejoin_for(&self, opts: &ConnectOptions) -> Option<Rejoin> {
@@ -1728,16 +1196,12 @@ impl NetSession {
     }
 
     fn hello(&self, opts: &ConnectOptions) -> Hello {
-        Hello {
-            protocol_version: crate::settings::MIN_NET_PROTOCOL_VERSION,
-            protocol_hash: self.manifest.protocol_hash,
-            manifest: self.session_manifest(),
-            player_names: opts.player_names.clone(),
-            password: opts.password.clone(),
-            auth: opts.auth.clone(),
-            client_rate_bytes: opts.client_rate_bytes,
-            reconnect_token: if opts.resume { self.last_token } else { None },
-        }
+        hello(
+            self.manifest.protocol_hash,
+            self.session_manifest(),
+            opts,
+            self.last_token,
+        )
     }
 
     /// Connects on a datagram socket.
@@ -1834,10 +1298,7 @@ impl NetSession {
         if !matches!(self.role, Role::Idle) {
             return Err(SessionError::AlreadyInSession);
         }
-        let has_password = opts.password.as_deref().is_some_and(|p| !p.is_empty());
-        if has_password && secret_would_be_plain(self.settings.encryption, server) {
-            return Err(SessionError::PasswordNeedsEncryption);
-        }
+        check_client_secret(&self.settings, &opts, server)?;
         // Trust on first use (ADR-3283): a key the store holds for this host becomes
         // the transport's pin, so a different key fails the handshake before any secret is sent.
         let (server_key, pin) = match (opts.server_key, self.known_hosts.as_deref()) {
@@ -1848,26 +1309,12 @@ impl NetSession {
             }
             (key, _) => (key, None),
         };
-        let rejoin = self.rejoin_for(&opts);
-        let config = ClientConfig {
-            name: opts.player_names.first().cloned().unwrap_or_default(),
-            connect_timeout_ms: (self.settings.connect_timeout_s * 1000.0) as u64,
-            crypto: self.settings.encryption,
-            server_key,
-            resume: rejoin.as_ref().map(|r| r.ticket),
-            resumption: rejoin.and_then(|r| r.credential),
-            link: crate::LinkConfig {
-                rate: self.settings.rate_control.client(),
-                ..crate::LinkConfig::default()
-            },
-            ..ClientConfig::default()
-        }
-        .with_timeouts(self.settings.timeout_policy());
-        let window = config.link.max_reliable_in_flight;
-        let mut client = NetClient::connect(socket, server, config, &())
-            .map_err(|e| SessionError::Transport(e.to_string()))?;
-        client.set_version_stamp(manifest_stamp(&self.manifest));
+        let config = client_config(&self.settings, &opts, server_key, self.rejoin_for(&opts));
+        let mut client = endpoint_client(socket, server, config, &self.manifest, pin)?;
+        client.set_pacing(self.client_pacing);
         let mut core = SessionClient::new(self.settings.clone());
+        core.set_rules_transfer_version(self.rules_transfer_version);
+        core.set_local_rules_hash(self.rules_hash);
         if cfg!(debug_assertions) {
             core.set_protocol_types(self.protocol_types.clone());
         }
@@ -1879,13 +1326,7 @@ impl NetSession {
         self.suspended = false;
         self.role = Role::Client {
             core: Box::new(core),
-            link: Some(Mutex::new(Box::new(EndpointClient {
-                client,
-                pin,
-                refused: false,
-                deferred: Deferred::default(),
-                window,
-            }))),
+            link: Some(Mutex::new(Box::new(client))),
             server: Some(server),
         };
         Ok(())
@@ -1945,23 +1386,13 @@ impl NetSession {
         if !matches!(self.role, Role::Idle) {
             return Err(SessionError::AlreadyInSession);
         }
-        let has_password = opts.password.as_deref().is_some_and(|p| !p.is_empty());
-        if has_password && secret_would_be_plain(self.settings.encryption, relay) {
-            return Err(SessionError::PasswordNeedsEncryption);
-        }
-        let path = JoinPath::new(socket, relay, code, fresh_allocation_key())
-            .map_err(|e| SessionError::Transport(format!("{}: {e}", e.code())))?;
-        let rejoin = self.rejoin_for(&opts);
-        let config = ClientConfig {
-            name: opts.player_names.first().cloned().unwrap_or_default(),
-            connect_timeout_ms: (self.settings.connect_timeout_s * 1000.0) as u64,
-            crypto: self.settings.encryption,
-            server_key: opts.server_key,
-            resume: rejoin.as_ref().map(|r| r.ticket),
-            resumption: rejoin.and_then(|r| r.credential),
-            ..ClientConfig::default()
-        };
+        check_client_secret(&self.settings, &opts, relay)?;
+        let config = code_client_config(&self.settings, &opts, self.rejoin_for(&opts));
+        let mut link = join_link(socket, relay, code, config)?;
+        link.set_pacing(self.client_pacing);
         let mut core = SessionClient::new(self.settings.clone());
+        core.set_rules_transfer_version(self.rules_transfer_version);
+        core.set_local_rules_hash(self.rules_hash);
         let now = self.now_ms();
         core.connect(self.hello(&opts), now);
         self.suspended = false;
@@ -1969,12 +1400,7 @@ impl NetSession {
         self.last_code = Some((relay, code.to_owned(), opts));
         self.role = Role::Client {
             core: Box::new(core),
-            link: Some(Mutex::new(Box::new(JoinLink {
-                path,
-                config,
-                client: None,
-                failed: false,
-            }))),
+            link: Some(Mutex::new(Box::new(link))),
             server: None,
         };
         Ok(())
@@ -2229,6 +1655,24 @@ impl NetSession {
         }
     }
 
+    /// Reports a visible frame from a custom loading screen. Supply the travel id captured
+    /// when loading began. Duplicate and stale calls return false.
+    pub fn presentation_ready(&mut self, travel_id: u32) -> bool {
+        let now = self.now_ms();
+        if let Role::Client { core, .. } = &mut self.role {
+            return core.presentation_ready(travel_id, now);
+        }
+        false
+    }
+
+    /// Polls the server's start barrier. Waiting leaves replication and simulation running.
+    pub fn presentation_barrier(&mut self) -> Result<crate::PresentationBarrier, SessionError> {
+        Ok(self
+            .server_mut()
+            .ok_or(SessionError::NotServer)?
+            .presentation_barrier())
+    }
+
     /// The level of `travel_id` finished loading (client; with `auto_level_ready` off).
     pub fn level_loaded(&mut self, travel_id: u32) {
         let now = self.now_ms();
@@ -2355,6 +1799,32 @@ impl NetSession {
         Ok(sims.clients().len())
     }
 
+    /// Row counts of a server's per-connection tables (`net.stats` `tables`); `None` on a client
+    /// or idle session. Every count follows the live, pending and held peers: one that grows with
+    /// the total of joins a long run has seen is a leak.
+    pub fn table_sizes(&self) -> Option<NetTables> {
+        let Role::Server { core, sims, link, .. } = &self.role else {
+            return None;
+        };
+        let (transport, deferred_links, quiet_links) = match link {
+            Some(l) => {
+                let (t, d, q) = lock(l).table_sizes();
+                (Some(t), d, q)
+            }
+            None => (None, 0, 0),
+        };
+        Some(NetTables {
+            session: core.table_sizes(),
+            transport,
+            deferred_links,
+            quiet_links,
+            loopback_clients: sims.clients().len(),
+            players: self.players.len(),
+            join_snapshots: lock(&self.join_feed).pending.len(),
+            server_events: self.server_events.len(),
+        })
+    }
+
     /// One stats-overlay row per loopback or simulated client (spec 77 § 10.2). Empty unless this
     /// is a server.
     pub fn connection_stats(&self) -> Vec<ConnectionStats> {
@@ -2388,6 +1858,68 @@ impl NetSession {
             }
         }
         by_peer
+    }
+
+    /// Limits what this session sends on one datagram link to `pacing` (ADR-16453; see
+    /// [`NetServer::set_peer_pacing`](crate::server::NetServer::set_peer_pacing)): on a server, the
+    /// link to `peer`; on a client, the link to its server (`peer` is `None`), kept across
+    /// reconnects (and applied while the link is down). `None` clears the limit. False when the
+    /// session has no such link: an unknown peer, a loopback or simulated client, an idle session,
+    /// a client given a peer, or a server given none.
+    pub fn set_link_pacing(&mut self, peer: Option<PeerId>, pacing: Option<PeerPacing>) -> bool {
+        // The client stores the limit on the session, which the match below also borrows through
+        // `role`, so the store happens first.
+        if matches!(self.role, Role::Client { .. }) && peer.is_none() {
+            self.client_pacing = pacing;
+        }
+        match &mut self.role {
+            Role::Server {
+                core, link: Some(l), ..
+            } => {
+                let Some(peer) = peer else {
+                    return false;
+                };
+                core.link_of(peer)
+                    .is_some_and(|id| lock(l).set_pacing(id, pacing))
+            }
+            Role::Client { link, .. } if peer.is_none() => {
+                if let Some(l) = link {
+                    lock(l).set_pacing(pacing);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The transport estimates of every datagram link that has an application send limit
+    /// ([`PeerPacing`], ADR-16453): one row per server peer with a limit set, or the client's link
+    /// to its server (peer `None`); empty on an idle session and for loopback or simulated
+    /// clients. [`LinkStats::pacing`], [`LinkStats::paced_bytes`] and
+    /// [`LinkStats::pacing_delay_ms`] say what the limit held.
+    #[must_use]
+    pub fn link_pacing(&self) -> Vec<(Option<PeerId>, LinkStats)> {
+        match &self.role {
+            Role::Server {
+                core, link: Some(l), ..
+            } => {
+                let l = lock(l);
+                core.peer_ids()
+                    .into_iter()
+                    .filter_map(|peer| {
+                        let stats = core.link_of(peer).and_then(|id| l.link_stats(id))?;
+                        stats.pacing.is_some().then_some((Some(peer), stats))
+                    })
+                    .collect()
+            }
+            Role::Client { link: Some(l), .. } => lock(l)
+                .link_stats()
+                .filter(|s| s.pacing.is_some())
+                .map(|s| (None, s))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Connection quality per datagram peer on a server (spec 120 § 13.1, ADR-8182); empty on a
@@ -2446,11 +1978,43 @@ impl NetSession {
     }
 
     /// Times a datagram client's server-tick estimate stepped back to the server's tick after
-    /// the server's tick syncs fell silent ([`NetClient::clock_steps_back`]); `None` on a server,
+    /// the server's tick syncs fell silent ([`crate::client::NetClient::clock_steps_back`]); `None` on a server,
     /// an idle session and a client without a transport.
     pub fn clock_steps_back(&self) -> Option<u64> {
         match &self.role {
             Role::Client { link: Some(l), .. } => Some(lock(l).clock_steps_back()),
+            _ => None,
+        }
+    }
+
+    /// Observed server tick progression rate relative to nominal on a datagram client
+    /// ([`crate::client::NetClient::clock_rate`], ADR-16869); `None` on a server, an idle session
+    /// and a client without a transport.
+    pub fn clock_rate(&self) -> Option<f64> {
+        match &self.role {
+            Role::Client { link: Some(l), .. } => Some(lock(l).clock_rate()),
+            _ => None,
+        }
+    }
+
+    /// Rate-tracking state of a datagram client's server-tick estimate at the session's current
+    /// clock ([`crate::client::NetClient::clock_rate_state`], ADR-16869); `None` on a server, an
+    /// idle session and a client without a transport.
+    pub fn clock_rate_state(&self) -> Option<crate::feedback::ClockRateState> {
+        let now = self.now_ms();
+        match &self.role {
+            Role::Client { link: Some(l), .. } => Some(lock(l).clock_rate_state(now)),
+            _ => None,
+        }
+    }
+
+    /// Input sends of a datagram client whose passive packet-pair capacity reading fell under the
+    /// input send rate with no standing queue, so it did not trim the input redundancy
+    /// ([`crate::client::NetClient::uplink_trims_unconfirmed`], ADR-16164); `None` on a server, an idle session
+    /// and a client without a transport.
+    pub fn uplink_trims_unconfirmed(&self) -> Option<u64> {
+        match &self.role {
+            Role::Client { link: Some(l), .. } => Some(lock(l).uplink_trims_unconfirmed()),
             _ => None,
         }
     }
@@ -2503,13 +2067,9 @@ impl NetSession {
             Role::Server { core, sims, link, .. } => {
                 // Ban and join decisions read this clock (ADR-4772), not the system clock.
                 core.set_unix_now_s(self.start_unix_s.saturating_add(now_ms / 1000));
-                if let Some(l) = link {
-                    lock(l).receive(now_ms, core);
-                }
-                let (out, closes) = sims.step(core, now_ms);
-                if let Some(l) = link {
-                    lock(l).flush(now_ms, core, out, closes);
-                }
+                let mut guard = link.as_ref().map(lock);
+                server_step(core, sims, guard.as_deref_mut().map(|l| &mut **l), now_ms);
+                drop(guard);
                 for gone in sims.prune() {
                     if self.sim_endings.len() >= MAX_SIMULATED_CLIENTS {
                         self.sim_endings.pop_front();
@@ -2521,32 +2081,23 @@ impl NetSession {
                     );
                 }
                 while let Some(e) = core.poll_event() {
+                    if let Some(tap) = &mut self.playtest_tap {
+                        tap.see(&e);
+                    }
                     push_bounded(&mut self.server_events, e);
                 }
             }
             Role::Client { core, link, .. } => {
-                if let Some(l) = link {
-                    lock(l).receive(now_ms, core);
-                }
-                core.update(now_ms);
-                let mut load = None;
-                while let Some(e) = core.poll_event() {
-                    if let ClientSessionEvent::LoadLevel { travel_id, .. } = &e {
-                        load = Some(*travel_id);
-                    }
-                    if let ClientSessionEvent::Welcomed(w) = &e {
-                        self.last_token = Some(w.reconnect_token);
-                    }
-                    fresh.push(e);
-                }
-                if self.auto_level_ready
-                    && let Some(t) = load
-                {
-                    core.level_loaded(t, now_ms);
-                }
-                if let Some(l) = link {
-                    lock(l).flush(now_ms, core);
-                }
+                let mut guard = link.as_ref().map(lock);
+                client_step(
+                    core,
+                    guard.as_deref_mut().map(|l| &mut **l),
+                    now_ms,
+                    self.auto_level_ready,
+                    &mut self.last_token,
+                    &mut fresh,
+                );
+                drop(guard);
             }
         }
         // An attempt whose socket could not open leaves the role idle; the timeline still runs.
@@ -2701,6 +2252,29 @@ impl NetSession {
         std::mem::take(&mut self.server_events)
     }
 
+    /// Turns the playtest event tap on or off. While on, every server event is also mapped to a
+    /// telemetry [`EventKind`](crate::playtest::EventKind) for
+    /// [`NetSession::take_playtest_events`]; the session's own event queue is unchanged.
+    pub fn set_playtest_tap(&mut self, on: bool) {
+        match (on, self.playtest_tap.is_some()) {
+            (true, false) => self.playtest_tap = Some(Box::default()),
+            (false, true) => self.playtest_tap = None,
+            _ => {}
+        }
+    }
+
+    /// Moves the tapped telemetry events into `out`; returns how many events the tap dropped
+    /// because it was full.
+    pub fn take_playtest_events(&mut self, out: &mut Vec<crate::playtest::EventKind>) -> u64 {
+        match &mut self.playtest_tap {
+            Some(tap) => {
+                tap.drain_into(out);
+                tap.lost()
+            }
+            None => 0,
+        }
+    }
+
     /// Takes the client events of the last updates.
     pub fn take_client_events(&mut self) -> Vec<ClientSessionEvent> {
         std::mem::take(&mut self.client_events)
@@ -2795,28 +2369,72 @@ pub fn net_session_system(world: &mut World) {
         return;
     };
     sync_android_listen_cap(&mut session, android_listen_max_clients);
+    let is_server = session.server().is_some();
+    let needs_rules_payload = is_server && session.rules_payload().is_none();
+    let rules = session.rules();
+    if needs_rules_payload
+        && let Some(payload) = lock(&rules).serialize_rules(world)
+        && let Some(mut session) = world.get_resource_mut::<NetSession>()
+        && let Err(e) = session.set_rules_payload(Some(payload))
+    {
+        tracing::warn!(error = %e, "net session: serialize_rules payload rejected");
+    }
     sync_mounted_mods(world);
     feed_join_snapshots(world);
     feed_travel_keep(world);
+    let node_tick = world
+        .get_resource::<crate::runtime::NetNode>()
+        .map_or(0, |n| u64::from(n.tick.0));
     let Some(mut session) = world.get_resource_mut::<NetSession>() else {
         return;
     };
+    if node_tick > 0 {
+        session.advance_sim_tick(node_tick);
+    }
     session.update();
     publish_session_peers(world);
     let Some(mut session) = world.get_resource_mut::<NetSession>() else {
         return;
     };
     let server = session.take_server_events();
-    let client = session.take_client_events();
+    let raw_client = session.take_client_events();
     let rules = session.rules();
-    for e in &client {
-        if let ClientSessionEvent::Welcomed(w) = e
+    let mut client = Vec::with_capacity(raw_client.len());
+    let mut pending_client = std::collections::VecDeque::from(raw_client);
+    while let Some(e) = pending_client.pop_front() {
+        if let ClientSessionEvent::Welcomed(w) = &e
             && let Some(mut n) = world.get_resource_mut::<crate::interp::NetInterpolation>()
         {
             n.clock
                 .set_server_rate(f64::from(w.tick_hz), f64::from(w.send_every_ticks));
         }
-        apply_client_event(world, e);
+        if let ClientSessionEvent::RulesReceived {
+            transfer_id,
+            bytes,
+            apply_tick,
+            ..
+        } = &e
+        {
+            let result = lock(&rules).apply_rules(world, bytes, *apply_tick);
+            if let Some(mut s) = world.get_resource_mut::<NetSession>() {
+                let follow_up = s.complete_client_rules_apply(*transfer_id, result);
+                pending_client.extend(follow_up);
+            }
+        }
+        apply_client_event(world, &e);
+        client.push(e);
+    }
+    let rules_status = world
+        .get_resource::<NetSession>()
+        .map(NetSession::rules_transfer_status);
+    if let Some(status) = rules_status {
+        if let Some(mut res) = world.get_resource_mut::<RulesTransferStatus>() {
+            if *res != status {
+                *res = status;
+            }
+        } else {
+            world.insert_resource(status);
+        }
     }
     // Cloned only when there is something to apply (the hooks are a few function pointers; an
     // empty frame allocates nothing).
@@ -2885,16 +2503,14 @@ fn manifest_mods(vfs: &regia_asset::mods_vfs::ModsVfs) -> Vec<ManifestMod> {
         .collect()
 }
 
-/// Captures the join snapshots (spec 77 § 6.1) of the server's loading peers from the replication
-/// state, for the core's join source to hand out when a peer's `LevelReady` arrives this step. A
-/// peer is re-captured only when the replication state changed since its capture, so a quiet
-/// frame costs no full pass over the replicated entities.
+/// Gather the replication state once for all loading peers (spec 77 § 6.1). Queued peers
+/// see the latest capture on dispatch. Unchanged inputs need no new gather or buffer per peer.
 fn feed_join_snapshots(world: &mut World) {
     let Some(core) = world.get_resource::<NetSession>().and_then(NetSession::server) else {
         return;
     };
     let tick = core.tick();
-    let loading: Vec<PeerId> = core
+    let loading: BTreeSet<PeerId> = core
         .peer_ids()
         .into_iter()
         .filter(|p| core.peer_state(*p) == Some(PeerState::Loading))
@@ -2904,37 +2520,26 @@ fn feed_join_snapshots(world: &mut World) {
             let mut feed = lock(&session.join_feed);
             feed.tick = tick;
             feed.pending.clear();
+            feed.capture = JoinCapture::default();
         }
         return;
     }
     let stamp = join_stamp(world);
-    // Peers without a capture (new to Loading) and peers whose capture predates a change.
-    let dirty: Vec<PeerId> = {
+    let dirty = {
         let session = world.resource::<NetSession>();
         let feed = lock(&session.join_feed);
-        loading
-            .iter()
-            .copied()
-            .filter(|p| feed.pending.get(p).is_none_or(|_| feed.stamp != stamp))
-            .collect()
+        feed.pending.is_empty() || feed.stamp != stamp
     };
-    if !dirty.is_empty() {
-        let captured = join_snapshots_for(world, &dirty, tick);
-        if let Some(session) = world.get_resource::<NetSession>() {
-            let mut feed = lock(&session.join_feed);
-            feed.pending.extend(captured);
-            feed.stamp = stamp.clone();
-            feed.counts.captures += 1;
-        }
-    }
+    let capture = dirty.then(|| JoinCapture::gather(world));
     if let Some(session) = world.get_resource::<NetSession>() {
         let mut feed = lock(&session.join_feed);
         feed.tick = tick;
-        // Reused captures keep up with the session tick; their items are unchanged.
-        for snapshot in feed.pending.values_mut() {
-            snapshot.tick = tick;
+        feed.pending = loading;
+        if let Some(capture) = capture {
+            feed.capture = capture;
+            feed.stamp = stamp;
+            feed.counts.captures += 1;
         }
-        feed.pending.retain(|p, _| loading.contains(p));
     }
 }
 
@@ -2997,8 +2602,44 @@ fn apply_client_event(world: &mut World, e: &ClientSessionEvent) {
                 s.client_join.snapshots += 1;
             }
         }
+        ClientSessionEvent::RulesApplied { rules_hash, .. } => {
+            if let Some(mut s) = world.get_resource_mut::<NetSession>() {
+                s.rules_hash = Some(*rules_hash);
+            }
+            if world.contains_resource::<crate::predict::ClientPrediction>()
+                || world.contains_resource::<crate::predict::PredictionRegistry>()
+            {
+                crate::predict::report_rules_hashes(world, *rules_hash, *rules_hash, true);
+            }
+        }
+        ClientSessionEvent::RulesMismatch {
+            transfer_id,
+            local_hash,
+            remote_hash,
+            apply_tick,
+            reason,
+        } => {
+            let ev = RulesMismatchEvent {
+                local_hash: *local_hash,
+                remote_hash: *remote_hash,
+                reason: reason.clone(),
+                transfer_id: *transfer_id,
+                apply_tick: *apply_tick,
+            };
+            if let Some(mut msgs) = world.get_resource_mut::<Messages<RulesMismatchEvent>>() {
+                msgs.write(ev);
+            }
+            if world.contains_resource::<crate::predict::ClientPrediction>()
+                || world.contains_resource::<crate::predict::PredictionRegistry>()
+            {
+                crate::predict::report_rules_hashes(world, *local_hash, *remote_hash, true);
+            }
+        }
         ClientSessionEvent::Disconnected { .. } => {
             world.insert_resource(crate::model::LocalPeer(None));
+            if world.contains_resource::<crate::predict::ClientPrediction>() {
+                crate::predict::clear_rules_hashes(world);
+            }
         }
         _ => {}
     }
@@ -3218,7 +2859,9 @@ impl Plugin for NetSessionPlugin {
                 .resource_mut::<NetSession>()
                 .set_settings(settings);
         }
-        app.init_resource::<NetSessionEvents>()
+        app.add_message::<RulesMismatchEvent>()
+            .init_resource::<RulesTransferStatus>()
+            .init_resource::<NetSessionEvents>()
             .init_resource::<NetPlayerHooks>()
             .init_resource::<NetHandOffs>()
             .init_resource::<NetPlayerStats>()
@@ -3967,6 +3610,8 @@ mod tests {
 
     #[test]
     fn transport_reasons_map_to_session_codes() {
+        use crate::handshake::DisconnectReason as TransportReason;
+        use crate::session::endpoint::map_transport;
         assert_eq!(map_transport(TransportReason::Flood).code(), "flood");
         assert_eq!(
             map_transport(TransportReason::ReliableOverflow).code(),

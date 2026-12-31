@@ -169,20 +169,29 @@ pub(crate) struct CutObject {
 
 /// Content signature of an object: its model matrix, vertex and index counts, and the
 /// positions of its first, middle and last vertices (meshes baked into world space all carry
-/// the identity matrix). Constant time per object.
+/// the identity matrix). Constant time per object, and it runs for every mesh of every frame:
+/// the floats go in two at a time, down two chains that do not wait for each other. Every step
+/// is a bijection of its input, so one changed float always changes the signature.
 pub(crate) fn content_signature(model: &[[f32; 4]; 4], vertices: &[crate::LabVertex], indices: usize) -> u64 {
-    let mut h = (vertices.len() as u64) ^ ((indices as u64) << 32);
-    let mut add = |value: f32| {
-        h = (h.rotate_left(5) ^ u64::from(value.to_bits())).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    };
-    model.iter().flatten().for_each(|&v| add(v));
+    const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+    let pair = |low: f32, high: f32| u64::from(low.to_bits()) | (u64::from(high.to_bits()) << 32);
+    let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(K);
+    let mut a = (vertices.len() as u64) ^ ((indices as u64) << 32);
+    let mut b = K;
+    for &[x, y, z, w] in model {
+        a = mix(a, pair(x, y));
+        b = mix(b, pair(z, w));
+    }
     if let (Some(first), Some(last)) = (vertices.first(), vertices.last()) {
         let middle = &vertices[vertices.len() / 2];
         for vertex in [first, middle, last] {
-            vertex.position.iter().for_each(|&v| add(v));
+            let [x, y, z] = vertex.position;
+            a = mix(a, pair(x, y));
+            b = mix(b, u64::from(z.to_bits()));
         }
     }
-    h
+    // The upper half of a pair reaches only upper bits: fold it down before the last step.
+    mix(a ^ (a >> 32), b ^ (b >> 32))
 }
 
 /// Compares each frame's view and objects with the last frame's.
@@ -502,6 +511,49 @@ mod tests {
         assert_ne!(a, content_signature(&model, &quad(5.0), 6), "baked elsewhere");
         model[3][0] = 0.01;
         assert_ne!(a, content_signature(&model, &quad(0.0), 6), "moved");
+    }
+
+    /// Every float of the matrix and of the sampled vertices counts, and objects that differ
+    /// along one axis only spread over the scene-change sample.
+    #[test]
+    fn content_signature_reads_every_float_and_spreads() {
+        let base = [[0.5f32; 4]; 4];
+        let quad = |at: usize, axis: usize, by: f32| -> Vec<crate::LabVertex> {
+            (0..3)
+                .map(|i| {
+                    let mut position = [1.0, 2.0, 3.0];
+                    if i == at {
+                        position[axis] += by;
+                    }
+                    crate::LabVertex::from_pos_normal_uv(position, [0.0, 1.0, 0.0], [0.0; 2])
+                })
+                .collect()
+        };
+        let same = content_signature(&base, &quad(0, 0, 0.0), 3);
+        for column in 0..4 {
+            for row in 0..4 {
+                let mut model = base;
+                model[column][row] = 0.75;
+                assert_ne!(same, content_signature(&model, &quad(0, 0, 0.0), 3));
+            }
+        }
+        for at in 0..3 {
+            for axis in 0..3 {
+                assert_ne!(same, content_signature(&base, &quad(at, axis, 0.25), 3));
+            }
+        }
+        for axis in 0..3 {
+            let signatures: std::collections::HashSet<u64> = (0..6400u16)
+                .map(|step| {
+                    let mut model = base;
+                    model[3][axis] = f32::from(step);
+                    content_signature(&model, &[], 3)
+                })
+                .collect();
+            assert_eq!(signatures.len(), 6400);
+            let in_sample = signatures.iter().filter(|&&s| sampled(s)).count();
+            assert!((50..200).contains(&in_sample), "axis {axis}: {in_sample} of 6400");
+        }
     }
 
     #[test]

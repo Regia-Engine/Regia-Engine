@@ -914,7 +914,10 @@ pub fn verify_level(
         if only.is_none() {
             for name in read_pgouts(existing)?.keys() {
                 let real = existing.join(name);
-                if !wrote.contains(&real) && !named.contains(&real) {
+                // A layered member's bake is right while its layer is absent, as `plan_prune` keeps it.
+                let layered = regia_procgen::world::bake_file_guid(name)
+                    .is_some_and(|guid| session.layered_owners.contains(&guid));
+                if !layered && !wrote.contains(&real) && !named.contains(&real) {
                     // The same rule as `plan_prune`.
                     let hint = match regia_procgen::world::bake_file_guid(name) {
                         Some(g) if held.contains(&g) => format!(
@@ -1569,7 +1572,7 @@ mod bake_tests {
         g.nodes.insert(3, NodeEntry::new("out.points"));
         g.edges = vec![Edge::new(1, "out", 2, "region"), Edge::new(2, "out", 3, "in")];
         std::fs::write(dir.join("g.pgraph.ron"), g.to_ron()).expect("graph");
-        let levels = dir.join("assets/levels");
+        let levels = dir.join("assets").join("levels");
         let sub = levels.join("sub.level.ron");
         let main = levels.join("main.level.ron");
 
@@ -1782,11 +1785,13 @@ mod bake_tests {
         std::fs::write(&file, cell_bake()).expect("cell bake");
         let diffs = verify_level(&main, &dir, None, &main_dir).expect("verify runs");
         assert_eq!(diffs.len(), 1, "{diffs:?}");
+        let normalized_diff = diffs[0].replace('\\', "/");
+        let normalized_file = file.to_string_lossy().replace('\\', "/");
         assert!(
             diffs[0].starts_with("anchored_generator_missing:")
                 && diffs[0].contains(&LOST_GEN.to_string())
                 && diffs[0].contains("sub.level.ron")
-                && diffs[0].contains(&file.display().to_string()),
+                && normalized_diff.contains(&normalized_file),
             "named with the sublevel and the real file: {diffs:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2060,6 +2065,27 @@ mod bake_tests {
         assert!(
             kept,
             "bake --prune deleted the member bake of an Absent-layer prefab instance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bake of an `Absent`-layer member belongs to a generator the session cannot re-bake, so
+    /// `verify` does not call it an orphan (`bake --prune` keeps it); a file no generator owns still is.
+    #[test]
+    fn verify_accepts_the_bake_of_an_absent_layer_member() {
+        let (dir, level) = prefab_project_with("cli_procgen_verify_absent", PrefabCase::AbsentLayer);
+        let member = regia_scene::prefab::derived_guid(TPL_INST, TPL_LOCAL.as_u128());
+        let bake_dir = regia_procgen::world::level_bake_dir(&level);
+        std::fs::create_dir_all(&bake_dir).expect("bake dir");
+        std::fs::write(bake_dir.join(format!("{member}.pgout")), cell_bake()).expect("member bake");
+        let diffs = verify_level(&level, &dir, None, &bake_dir).expect("verify");
+        assert!(diffs.is_empty(), "{diffs:?}");
+        let orphan = regia_core::id::Guid(0x0fa1_1e0c);
+        std::fs::write(bake_dir.join(format!("{orphan}.pgout")), cell_bake()).expect("orphan");
+        let diffs = verify_level(&level, &dir, None, &bake_dir).expect("verify");
+        assert!(
+            diffs.len() == 1 && diffs[0].contains(&orphan.to_string()),
+            "{diffs:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -143,7 +143,8 @@ on the thread that gathers, never per frame. A disabled or reloaded extension's 
 The Extensions panel's **New extension…** button opens a form with **Id**, **Display name**, **Kind** (code or content)
 and **Folder**. Each field is checked as it is typed and its problem is shown under it; **Create** stays disabled until
 there is none. Create writes the files `regia plugin new` writes (the same scaffold code): `<folder>/<id>/regia_extension.toml`
-plus `Cargo.toml` and `src/lib.rs` for code, or an empty `content/` for content. The new extension is discovered at
+plus `Cargo.toml` (its own workspace, with the project's engine and [patch table](../user-guide/project-structure.md#root-patch-table)),
+the project's `Cargo.lock` and `src/lib.rs` for code, or an empty `content/` for content. The new extension is discovered at
 once and selected in the panel, listed as `available`; **Enable** (or `plugin.enable`) loads it. A content extension
 is active straight away; a code extension still needs its library built (`regia plugin build`).
 
@@ -339,8 +340,8 @@ panel shows without a window; take a screenshot of the docked tab for the look.
 | `extension_new_reserved_id` | the id is a reserved name or method namespace |
 | `extension_new_taken_id` | a project extension already has the id |
 | `extension_new_bad_name` | the display name is longer than 64 characters or has a control character |
-| `extension_new_bad_folder` | the folder is absolute, contains `..`, or is not a folder extensions are found in (or inside one) |
-| `extension_new_exists` | `<folder>/<id>` already exists |
+| `extension_new_bad_folder` | the folder is absolute, contains `..`, is not a folder extensions are found in (or inside one), or leads out of the project through a link |
+| `extension_new_exists` | `<folder>/<id>` already exists (a link counts, whatever it points at) |
 | `extension_new_write_failed` | a file could not be written |
 | `extension_preset_bad_name` | the preset name is empty, longer than 40 characters, or has a character other than letters, digits, spaces, `_` and `-` |
 | `extension_preset_not_found` | the extension has no preset of that name in that scope |
@@ -391,6 +392,24 @@ that only grows, and its data uses project-relative paths with `/` separators. T
 | `selection_changed` | `{ entities }` (entity bits) | the level selection changed |
 | `play_started` | `{ kind }` (`play` or `simulate`) | a play session started |
 | `play_stopped` | `{}` | the play session ended |
+| `properties_changed` | `{ extension, edits, truncated }` | edits, an undo or a redo changed the level or an asset, once no pointer button is held |
+
+`properties_changed` (ADR-16856) comes from the undo history. A drag, a scrub or a slider that writes on
+every frame gives **one** event after the button is released, not one per frame; edits without a drag
+give one event at the end of their frame. `edits` lists each place once:
+`[{ document, entity, guid, asset, property }]`, at most 256, and `truncated: true` says there were more
+(read everything again). `extension` is the id of the extension whose code made the edits, `null` for
+the user and agents. **An extension's handlers do not get the event for its own edits**, so a handler may
+write without calling itself; other extensions and agent subscriptions get it. Undoing an
+extension's edit is the user's (or the agent's) edit, so the extension is told. A transaction counts
+when it commits and not when it is rolled back. A change that is not on the undo history (a live preview,
+a system of the edit world that writes components directly) gives no event.
+
+The editor knows whose code runs in actions, asset tools, component actions, panels, overlays,
+viewport tools, dialog answers, document hooks, startup entries and event handlers. Wrap edits made
+elsewhere, for example in a system the extension added, in
+`regia_editor::extension::origin::with_extension(world, "<id>", |world| …)`. An inspector customization
+draws a widget for a value the Inspector writes: that edit is the user's.
 
 From Rust, `regia_editor::extension::ToolExtensionContext::register_event_handler` takes an
 `extension::events::EventHandlerDesc` (an owned id, the kinds it takes, where empty means all,
@@ -438,7 +457,8 @@ Like other registrations, they go away when the extension is disabled.
 The agent methods:
 
 - `editor.dialogs` lists the open boxes and forms. Each answers `{ id, kind, title }`. A box adds
-  `message`, `buttons` and `default`; a form adds `values`.
+  `message`, `buttons` and `default`; a form adds `values`. It also answers `open`, `top` and `veil`,
+  the editor's whole dialog stack ([Dialog stack](shell-dialogs-docking.md)).
 - `editor.dialog_answer { id, answer | values | cancel }` answers a box with a button key, or
   submits a form. `values` is merged over the current fields, and `cancel: true` cancels the
   form. The answer runs on the next frame.

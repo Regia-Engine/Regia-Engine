@@ -486,7 +486,7 @@ impl MatchSession {
         }
         if flow.ran {
             let _span = tracing::trace_span!("match_rules_step").entered();
-            let before = self.board.events.len();
+            let before = self.board.event_mark();
             let phases = self.flow.settings.phases;
             // One objective tick per step: the phase path runs it inside its play window. (The
             // v06s-final merge ran both rules a second time after this branch: double hill points,
@@ -755,12 +755,12 @@ impl MatchSession {
         if !plan.play || self.board.match_over {
             return;
         }
-        let events_from = self.board.events.len();
+        let events_from = self.board.event_mark();
         self.board.ctf_tick_with(flow.match_tick, units, drop_check);
         self.board.koth_tick(flow.match_tick, units);
         self.board.zones_tick(flow.match_tick, units);
         let score_limit = if self.board.match_over {
-            self.board.events[events_from..]
+            self.board.events[self.board.index_of_mark(events_from)..]
                 .iter()
                 .rev()
                 .find_map(|e| match e {
@@ -1131,8 +1131,8 @@ impl MatchSession {
     /// living unit of that team inside the zone or hill, in the host's order, once per unit id: a
     /// unit the host lists twice is credited once (ADR-8657). Unbound units add nothing, and the
     /// team-score vector is not written again.
-    fn credit_objective_events(&mut self, before: usize, units: &[Contestant]) {
-        let fresh: Vec<RulesEvent> = self.board.events.iter().skip(before).cloned().collect();
+    fn credit_objective_events(&mut self, before: u64, units: &[Contestant]) {
+        let fresh = self.board.events[self.board.index_of_mark(before)..].to_vec();
         for event in fresh {
             match event {
                 RulesEvent::FlagCaptured { tick, unit, .. } => {
@@ -2036,5 +2036,85 @@ mod tests {
             .apply(&FlowInput::Seat { team: 1, slot: 0 })
             .expect("seat again");
         assert_eq!(session.respawns.due_of(a), Some(40));
+    }
+
+    /// One king-of-the-hill step that reaches the score limit, with three deaths queued between
+    /// steps, under the pending-event cap `cap`.
+    fn hill_win_with_queued_events(cap: u32, rounds: Option<crate::phases::RoundSettings>) -> MatchSession {
+        let mut session = MatchSession::new(SessionSettings {
+            flow: FlowSettings {
+                start_delay_ticks: 0,
+                phases: PhaseSettings {
+                    time_limit_ticks: Some(100),
+                    rounds,
+                    ..PhaseSettings::default()
+                },
+                ..FlowSettings::default()
+            },
+            objectives: ObjectiveSettings {
+                max_pending_events: cap,
+                hill_score_limit: 1,
+                hill_accrual_ticks: 1,
+                ..ObjectiveSettings::default()
+            },
+            ..SessionSettings::default()
+        });
+        session
+            .apply(&FlowInput::Seat { team: 1, slot: 0 })
+            .expect("seat");
+        session.ledgers.bind_unit(SeatId::new(1, 0), 9).expect("unit");
+        session.board.mode = MatchMode::KingOfTheHill;
+        session
+            .board
+            .install_hill_volume(
+                20,
+                HillVolume {
+                    min: [-4.0, -1.0, -4.0],
+                    max: [4.0, 3.0, 4.0],
+                },
+            )
+            .expect("hill");
+        for tick in 0..3 {
+            session.board.push_event(RulesEvent::Eliminated {
+                tick,
+                team: 2,
+                slot: 0,
+            });
+        }
+        // Past the cap, as the rules that push without it leave the queue.
+        let queued = session.board.events[0].clone();
+        session.board.events.resize(3, queued);
+        session.step(&[Contestant {
+            id: 9,
+            team: 1,
+            position: [0.0; 3],
+            alive: true,
+        }]);
+        session
+    }
+
+    /// The pending-event cap only bounds the queue: a step whose events push older ones out ends
+    /// the match, books the round and credits the seat as it does with room for all of them.
+    #[test]
+    fn a_small_event_cap_does_not_change_how_a_step_ends_the_match() {
+        for rounds in [None, Some(crate::phases::RoundSettings::default())] {
+            let roomy = hill_win_with_queued_events(0, rounds);
+            let expected = if rounds.is_some() {
+                crate::phases::MatchPhase::RoundEnd
+            } else {
+                crate::phases::MatchPhase::PostMatch
+            };
+            assert_eq!(roomy.flow.phases.phase, expected);
+            for cap in 1..6 {
+                let tight = hill_win_with_queued_events(cap, rounds);
+                assert_eq!(tight.flow.phases, roomy.flow.phases, "cap {cap}");
+                assert_eq!(tight.board.match_over, roomy.board.match_over, "cap {cap}");
+                assert_eq!(tight.board.end_reason, roomy.board.end_reason, "cap {cap}");
+                assert_eq!(tight.winner, roomy.winner, "cap {cap}");
+                if cap > 1 {
+                    assert_eq!(tight.ledgers, roomy.ledgers, "cap {cap}");
+                }
+            }
+        }
     }
 }

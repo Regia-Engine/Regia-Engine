@@ -368,6 +368,10 @@ fn quieter_ceiling(mut audio: ResMut<Audio>) {
 }
 ```
 
+The limiter turns both channels down together, so the stereo image holds.
+`audio.set_limiter_linked(false)` limits each channel by itself instead; the gain moves between the
+two modes over 5 ms, so it can be switched while the game plays.
+
 Stopping or pausing a sound that has been heard always fades over at least 10 ms
 (`regia_audio::DECLICK_FADE`), so a `Duration::ZERO` stop does not click. Agents read and set the
 same state with `audio.mix`, `audio.set_bus`, `audio.set_limiter` and `audio.render_check`
@@ -420,3 +424,9 @@ twice the number of clipped source samples. The numbers are those of `regia_audi
 are null for a silent file. A file that cannot be read has `"ok": false` and `"error": {"code", "message"}`; the other
 files are still measured. Exit 0 means every file is under the limit with no clipped samples, exit 1 means a file is
 over the limit or clips, and exit 2 is `audio_levels_usage` or `audio_levels_read` (a file that cannot be decoded).
+
+## Timeline waveforms, J/K/L shuttle and float32 take headroom
+
+- **Source-level waveforms**: audio sections on the sequence timeline decode native source PCM peaks and RMS (never resampled playback), cache base blocks atomically under `.regia/derived/waveforms/`, discard and rebuild truncated cache files automatically, and settle decode failures into a visible error indicator instead of spinning.
+- **Pitch-preserving shuttle and reverse scrub**: pressing `L` or `J` repeatedly steps shuttle speed (`1x -> 2x -> 4x` forward, `-1x -> -2x -> -4x` reverse; `K` pauses). `regia_audio::shuttle` reuses the WSOLA time-stretcher to keep pitch intact during shuttle playback and extracts declicked forward or reversed windows for scrubbing.
+- **Float32 take headroom**: `regia_audio::wav_float::FloatTakeRecorder` and `save_wav_f32_atomic` record and save takes as 32-bit IEEE float WAV (`WAVE_FORMAT_IEEE_FLOAT = 3`) so headroom above 0 dBFS (such as `+6 dBFS`) reopens bit-for-bit unchanged.

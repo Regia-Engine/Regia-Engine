@@ -63,7 +63,7 @@ mod memory_probe;
 #[cfg(target_os = "android")]
 mod android;
 
-#[cfg(any(target_os = "macos", target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "android", target_os = "macos", all(test, target_os = "linux")))]
 mod inproc;
 #[cfg(any(target_os = "macos", test))]
 mod mach;
@@ -673,7 +673,7 @@ mod linux {
 }
 
 /// Whether a handler is attached in this process (never, on this target).
-#[cfg(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
 #[must_use]
 pub fn is_attached() -> bool {
     false

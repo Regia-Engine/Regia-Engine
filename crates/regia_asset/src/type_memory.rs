@@ -61,6 +61,7 @@ pub fn mesh_bytes(mesh: &CpuMesh) -> u64 {
     vec_bytes(&mesh.positions)
         + vec_bytes(&mesh.normals)
         + vec_bytes(&mesh.uvs)
+        + vec_bytes(&mesh.uv1)
         + vec_bytes(&mesh.tangents)
         + vec_bytes(&mesh.indices)
         + vec_bytes(&mesh.colors)

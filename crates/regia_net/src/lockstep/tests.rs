@@ -2687,6 +2687,56 @@ fn with_a_checkpoint_every_tick_a_resynced_seat_is_taken_back_and_not_resynced_a
     }
 }
 
+/// The same hand-over when the new player comes in through a catch-up: the previous holder is still
+/// owed the frame that lists its leave, and the new player's counters start at zero.
+#[test]
+fn a_late_joiner_on_a_seat_just_left_hands_the_previous_holder_its_leave() {
+    let config = LockstepConfig::at_rate(50);
+    let mut host = LockstepHost::<Game>::new(config, HostRole::Relay);
+    host.add_seat(SeatId(1));
+    host.add_seat(SeatId(2));
+    host.start(0);
+    // Neither seat sends an input: both count as missing.
+    let mut now = 0u64;
+    for _ in 0..40 {
+        while host.poll_frame(now).is_some() {}
+        host.outgoing(now);
+        now += 20;
+    }
+    let missing = |host: &mut LockstepHost<Game>, now| {
+        let status = host.status(now);
+        status
+            .seats
+            .iter()
+            .find(|s| s.seat == 2)
+            .expect("seat 2")
+            .inputs_missing
+    };
+    assert!(missing(&mut host, now) > 0, "the previous holder missed inputs");
+    host.remove_seat(SeatId(2));
+    let leave = host.poll_frame(now).expect("the frame is due");
+    host.outgoing(now);
+    while host.poll_event().is_some() {}
+    host.catch_up(SeatId(2), leave.tick, &[1], now)
+        .expect("a late join");
+    let handed: Vec<u64> = std::iter::from_fn(|| host.poll_event())
+        .filter_map(|e| match e {
+            HostEvent::SeatHandover {
+                seat: SeatId(2),
+                leave_tick,
+                payloads,
+            } if !payloads.is_empty() => Some(leave_tick),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        handed,
+        vec![leave.tick],
+        "the previous holder is owed its leave frame"
+    );
+    assert_eq!(missing(&mut host, now), 0, "the new player's own counter");
+}
+
 /// A seat that is added again while its previous holder has not acknowledged the frame that lists
 /// its leave: the host hands the frames the previous holder still lacks to the application, which
 /// sends them to the connection that held the seat. The previous holder steps its own leave.
@@ -3660,5 +3710,6 @@ fn per_seat_delay_follows_the_median_not_one_reporting_seat() {
     assert!(host.delay_ticks() > initial, "a majority of needs is the median");
 }
 
+mod frame_budget;
 mod rollback;
 mod sessions;

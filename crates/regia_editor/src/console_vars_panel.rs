@@ -206,7 +206,7 @@ fn row_ui(
         });
     let field = ui.add_enabled(
         !parked,
-        egui::TextEdit::singleline(&mut text).desired_width(ui.spacing().text_edit_width * 0.6),
+        crate::controls::floor_singleline(ui, &mut text).desired_width(ui.spacing().text_edit_width * 0.6),
     );
     let field = field.labelled_by(name.id);
     if field.changed() {

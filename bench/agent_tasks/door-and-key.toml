@@ -1,0 +1,42 @@
+format_version = 2
+id = "door-and-key"
+title = "Open a door with a key and reach the goal"
+prompt = """
+Build a small level in the blank project. Spawn an entity named Door at [0, 3, 0], raised so it reads as open. Spawn an entity named Key at [20, 0, 0]. Spawn an entity named Player at [20, 0, 0]. Spawn an entity named Goal at [20, 0, 0]. The level is done when the door's height is at least 2.5, the key and the player are at x = 20, and Goal exists.
+"""
+kind = "capstone"
+time_budget_s = 120
+features = ["scene"]
+crates = ["regia_agent"]
+call_budget = 8
+
+[setup]
+target = "scene"
+
+[[check]]
+name = "door is open"
+method = "play.expect"
+params = { assertions = [{ name = "up", condition = { entity = { name = "Door" }, component = "Transform", path = "translation.y", op = "gte", value = 2.5 } }] }
+pointer = "/pass"
+expect = { kind = "equals", value = true }
+
+[[check]]
+name = "key is in the far room"
+method = "scene.query_entities"
+params = { name = "Key", limit = 5 }
+pointer = "/entities/0/translation"
+expect = { kind = "within_distance", point = [20.0, 0.0, 0.0], max = 0.5 }
+
+[[check]]
+name = "player is in the far room"
+method = "scene.query_entities"
+params = { name = "Player", limit = 5 }
+pointer = "/entities/0/translation"
+expect = { kind = "within_distance", point = [20.0, 0.0, 0.0], max = 0.5 }
+
+[[check]]
+name = "goal exists"
+method = "scene.query_entities"
+params = { name = "Goal", limit = 5 }
+pointer = "/count"
+expect = { kind = "equals", value = 1 }

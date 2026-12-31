@@ -47,7 +47,7 @@ Cases: the default layer at 25 %, 50 % and 80 % coverage, sun 60° and 15° (beh
 
 `--plates DIR` writes `<case>_ground_pt.png`, `<case>_ground_<model>_<switches>.png` and `..._flip.png`, and
 `<case>_view_pt.png`, `_view_raster.png`, `_view_flip.png`. `--rows-rs FILE` writes the ground rows as the table
-`render.get_clouds` reports (`crates/regia_agent/src/clouds_pt_rows.rs`).
+`render.get_clouds` reports (`crates/regia_agent_render/src/clouds_pt_rows.rs`).
 
 The example needs a GPU adapter (lavapipe is enough at the default sizes, slowly).
 

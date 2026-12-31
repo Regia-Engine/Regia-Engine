@@ -7,78 +7,26 @@
 //! rigid-body lateral load transfer `m·a·h/t`, the load-sensitivity factor, the friction ellipse,
 //! a held car that does not creep, and momentum shared with a free platform.
 
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
-use rapier3d::dynamics::{RigidBodyBuilder, RigidBodyHandle};
-use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
-use regia_physics::PhysicsWorld;
-use regia_physics::convert::{from_rapier_vec3, to_rapier_vec3};
 use regia_physics::vehicle::{Vehicle, VehicleConfig, VehicleError, VehicleInput};
 use regia_physics::vehicle_drivetrain::{Drivetrain, DrivetrainConfig};
 use regia_physics::vehicle_tire::{LateralCurve, SlipTire, TireModel};
+use regia_physics::{BodyDescriptor, BodyHandle, ColliderDescriptor, PhysicsWorld};
 
 const DT: f32 = 1.0 / 60.0;
 const G: f32 = 9.81;
 
-/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
+/// Steps the selected backend once.
 fn step(physics: &mut PhysicsWorld) {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-    {
-        physics.step_simulation(Vec3::new(0.0, -G, 0.0), DT);
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt: DT,
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(Vec3::new(0.0, -G, 0.0)),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
+    physics.step_simulation(Vec3::new(0.0, -G, 0.0), DT);
 }
-
 /// A world with a flat plane at y = 0, 4 km across.
 fn flat_world() -> PhysicsWorld {
     let mut physics = PhysicsWorld::default();
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -0.5, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    colliders.insert_with_parent(ColliderBuilder::cuboid(2000.0, 0.5, 2000.0).build(), body, bodies);
+    let body = physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -0.5, 0.0)));
+    physics.spawn_collider(&ColliderDescriptor::cuboid(2000.0, 0.5, 2000.0), Some(body));
     physics
 }
-
 /// The default car with these tires front and rear, every wheel driven, no rolling resistance.
 fn slip_car(front: SlipTire, rear: SlipTire) -> VehicleConfig {
     let mut config = VehicleConfig {
@@ -102,7 +50,6 @@ fn drive(physics: &mut PhysicsWorld, vehicle: &mut Vehicle, input: VehicleInput,
         step(physics);
     }
 }
-
 /// A steady-state cornering sample: speed, yaw rate, lateral acceleration and the wheel loads.
 #[derive(Debug, Clone, Copy)]
 struct Corner {
@@ -117,7 +64,6 @@ struct Corner {
     /// Distance between the left and right contacts (m).
     track: f32,
 }
-
 /// Holds `speed` m/s with a proportional throttle and the steer input fixed, for `steps` steps,
 /// and returns the mean of the last `window` steps. The car turns right.
 fn corner(
@@ -141,8 +87,10 @@ fn corner(
         drive(physics, vehicle, input, 1);
         if index + window >= steps {
             let state = vehicle.state(physics).expect("state");
-            let body = &physics.bodies[vehicle.chassis().to_handle()];
-            let com = from_rapier_vec3(body.mass_properties().world_com);
+            let com = physics
+                .body_snapshot(vehicle.chassis())
+                .expect("chassis")
+                .center_of_mass;
             let right = state.rotation * Vec3::X;
             let wheels = &state.wheels;
             let contact = |i: usize| wheels[i].contact_point.unwrap_or(Vec3::ZERO);
@@ -176,7 +124,6 @@ fn corner(
         track: mean(6),
     }
 }
-
 /// The skidpad: a fixed steer and a slowly rising target speed, so the car goes from a steady turn
 /// into the tire's limit. Returns the highest one-second mean lateral acceleration.
 ///
@@ -217,7 +164,6 @@ fn skidpad_plateau(mut config: VehicleConfig) -> f32 {
     }
     best
 }
-
 /// A tire with the side force at the center of mass's height: no load transfer, so every wheel
 /// keeps a quarter of the weight.
 fn level_tire() -> SlipTire {
@@ -226,7 +172,6 @@ fn level_tire() -> SlipTire {
         ..SlipTire::default()
     }
 }
-
 #[test]
 fn the_skidpad_lateral_acceleration_plateaus_at_mu_g() {
     for mu in [0.8_f32, 1.0] {
@@ -242,7 +187,6 @@ fn the_skidpad_lateral_acceleration_plateaus_at_mu_g() {
         );
     }
 }
-
 #[test]
 fn a_raised_load_exponent_lowers_the_plateau_by_the_load_factor() {
     // Every wheel carries a quarter of the weight (no transfer): the grip falls by
@@ -266,7 +210,6 @@ fn a_raised_load_exponent_lowers_the_plateau_by_the_load_factor() {
         "plateau {flat} → {lowered}: ratio {ratio} against {predicted}"
     );
 }
-
 #[test]
 fn the_understeer_gradient_matches_the_bicycle_model() {
     // Linear range: a high µ keeps the tires far from their limit at these lateral accelerations.
@@ -306,7 +249,6 @@ fn the_understeer_gradient_matches_the_bicycle_model() {
         "understeer gradient {measured} rad/(m/s²) against the bicycle model's {gradient} ({samples:?})"
     );
 }
-
 #[test]
 fn skidpad_load_transfer_matches_the_rigid_body_formula() {
     // Stiff springs keep the roll small, so the center of mass barely moves sideways.
@@ -341,7 +283,6 @@ fn skidpad_load_transfer_matches_the_rigid_body_formula() {
         "roll_influence 0 still moved {level_transfer} N"
     );
 }
-
 #[test]
 fn full_braking_in_a_turn_cuts_the_side_force_as_the_ellipse_says() {
     let tire = SlipTire::default();
@@ -384,21 +325,13 @@ fn full_braking_in_a_turn_cuts_the_side_force_as_the_ellipse_says() {
         "braked {braked} N against cornering {cornering} N"
     );
 }
-
 /// A world tilted by `tilt` and a held car on it, facing −Z in the slope's frame.
 fn held_on_slope(config: VehicleConfig, tilt: Quat) -> (PhysicsWorld, Vehicle) {
     let mut physics = PhysicsWorld::default();
-    let body = physics.bodies.insert(RigidBodyBuilder::fixed().build());
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    colliders.insert_with_parent(
-        ColliderBuilder::cuboid(500.0, 0.5, 500.0)
-            .translation(to_rapier_vec3(tilt * Vec3::new(0.0, -0.5, 0.0)))
-            .rotation(to_rapier_vec3(tilt.to_scaled_axis()))
-            .build(),
-        body,
-        bodies,
+    let body = physics.spawn_body(&BodyDescriptor::static_body());
+    physics.spawn_collider(
+        &ColliderDescriptor::cuboid(500.0, 0.5, 500.0).with_pose(tilt * Vec3::new(0.0, -0.5, 0.0), tilt),
+        Some(body),
     );
     let vehicle = Vehicle::spawn(&mut physics, config, tilt * Vec3::new(0.0, 0.9, 0.0), tilt).expect("spawn");
     (physics, vehicle)
@@ -410,7 +343,6 @@ fn held() -> VehicleInput {
         ..VehicleInput::default()
     }
 }
-
 /// How far a held car moves over 600 steps after two seconds to settle.
 fn held_drift(config: VehicleConfig, tilt: Quat) -> f32 {
     let (mut physics, mut vehicle) = held_on_slope(config, tilt);
@@ -421,7 +353,6 @@ fn held_drift(config: VehicleConfig, tilt: Quat) -> f32 {
     assert!(after.translation.is_finite());
     (after.translation - before).length()
 }
-
 #[test]
 fn a_held_car_on_15_degrees_does_not_creep() {
     let slope = 15.0_f32.to_radians();
@@ -449,7 +380,6 @@ fn a_held_car_on_15_degrees_does_not_creep() {
     let creep = held_drift(damper, Quat::from_rotation_x(slope));
     assert!(creep > 0.1, "the damper car moved only {creep} m");
 }
-
 #[test]
 fn a_held_car_past_its_grip_still_slides() {
     // tan(40°) = 0.84 is beyond µ = 0.6: the hold must let go.
@@ -471,54 +401,41 @@ fn a_held_car_past_its_grip_still_slides() {
     let drift = held_drift(config, Quat::from_rotation_x(40.0_f32.to_radians()));
     assert!(drift > 1.0, "moved only {drift} m");
 }
-
 /// A 6 t platform on a frictionless floor, free to slide, and its handle.
-fn platform_world() -> (PhysicsWorld, RigidBodyHandle) {
+fn platform_world() -> (PhysicsWorld, BodyHandle) {
     let mut physics = PhysicsWorld::default();
-    let floor = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -1.5, 0.0)))
-            .build(),
+    let floor =
+        physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -1.5, 0.0)));
+    let platform = physics.spawn_body(
+        &BodyDescriptor::dynamic()
+            .with_translation(Vec3::new(0.0, -0.5, 0.0))
+            .with_can_sleep(false),
     );
-    let platform = physics.bodies.insert(
-        RigidBodyBuilder::dynamic()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -0.5, 0.0)))
-            .can_sleep(false)
-            .build(),
+    physics.spawn_collider(
+        &ColliderDescriptor::cuboid(500.0, 0.5, 500.0).with_friction(0.0),
+        Some(floor),
     );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    colliders.insert_with_parent(
-        ColliderBuilder::cuboid(500.0, 0.5, 500.0).friction(0.0).build(),
-        floor,
-        bodies,
-    );
-    colliders.insert_with_parent(
-        ColliderBuilder::cuboid(60.0, 0.5, 60.0)
-            .friction(0.0)
-            .mass(6000.0)
-            .build(),
-        platform,
-        bodies,
+    physics.spawn_collider(
+        &ColliderDescriptor::cuboid(60.0, 0.5, 60.0)
+            .with_friction(0.0)
+            .with_mass(6000.0),
+        Some(platform),
     );
     (physics, platform)
 }
-
 /// Horizontal momentum of a body (kg·m/s).
-fn horizontal_momentum(physics: &PhysicsWorld, body: RigidBodyHandle) -> Vec3 {
-    let body = &physics.bodies[body];
-    let momentum = from_rapier_vec3(body.linvel()) * body.mass();
+fn horizontal_momentum(physics: &PhysicsWorld, body: BodyHandle) -> Vec3 {
+    let snap = physics.body_snapshot(body).expect("body");
+    let momentum = snap.linear_velocity * snap.mass;
     Vec3::new(momentum.x, 0.0, momentum.z)
 }
-
 /// Drives a car in a circle on the free platform; returns the momentum changes of the car and of
 /// the platform.
 fn circle_on_platform(config: VehicleConfig) -> (Vec3, Vec3) {
     let (mut physics, platform) = platform_world();
     let mut vehicle = spawn(&mut physics, config);
     drive(&mut physics, &mut vehicle, VehicleInput::default(), 60);
-    let chassis = vehicle.chassis().to_handle();
+    let chassis = vehicle.chassis();
     let car_before = horizontal_momentum(&physics, chassis);
     let platform_before = horizontal_momentum(&physics, platform);
     corner(&mut physics, &mut vehicle, 0.3, |i| 3.0 + i as f32 * 0.02, 300, 1);
@@ -527,7 +444,6 @@ fn circle_on_platform(config: VehicleConfig) -> (Vec3, Vec3) {
         horizontal_momentum(&physics, platform) - platform_before,
     )
 }
-
 #[test]
 fn a_car_cornering_on_a_free_platform_pushes_it_back() {
     let tire = SlipTire::default();
@@ -546,7 +462,6 @@ fn a_car_cornering_on_a_free_platform_pushes_it_back() {
         "{damper_platform}"
     );
 }
-
 #[test]
 fn a_slip_car_steers_the_right_way_and_reports_its_tires() {
     let tire = SlipTire {
@@ -599,7 +514,6 @@ fn a_slip_car_steers_the_right_way_and_reports_its_tires() {
         );
     }
 }
-
 #[test]
 fn damper_cars_report_rapier_s_side_force_and_keep_their_digest_rules() {
     let mut physics = flat_world();
@@ -612,7 +526,6 @@ fn damper_cars_report_rapier_s_side_force_and_keep_their_digest_rules() {
     assert!(forces.iter().map(|t| t.lateral_force.abs()).sum::<f32>() > 1000.0);
     assert!(!vehicle.config().has_slip_tires());
 }
-
 #[test]
 fn a_bad_slip_tire_is_refused_with_its_field() {
     let mut config = slip_car(SlipTire::default(), SlipTire::default());
@@ -627,7 +540,6 @@ fn a_bad_slip_tire_is_refused_with_its_field() {
         })
     );
 }
-
 /// The `Slip` trajectory digest: a scripted run of a geared car with slip tires.
 fn slip_trace() -> u64 {
     let tire = SlipTire {
@@ -683,69 +595,22 @@ fn slip_trace() -> u64 {
     }
     hash
 }
-
 #[test]
 fn two_slip_runs_give_the_same_trajectory() {
     assert_eq!(slip_trace(), slip_trace());
 }
-
-/// Captured on Linux x86_64 at the commit that added slip tires (ADR-2719), re-pinned when the
-/// tire math moved to the platform-independent kernels (ADR-4773): the
-/// angles and powers now come from the deterministic kernels, so the trajectory bits are the
-/// same on every host instead of the glibc bits.
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism"),
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-const PIN_SLIP: u64 = 0xb1c5_7498_5338_8708;
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism"),
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-#[test]
-fn the_slip_trajectory_keeps_its_pinned_bits() {
-    let trace = slip_trace();
-    assert_eq!(trace, PIN_SLIP, "slip trajectory digest {trace:#018x}");
-}
-
-/// `PIN_SLIP` with `physics-cross-platform-determinism` on (rapier's `enhanced-determinism`
-/// float path): one value for every target (ADR-10139).
-#[cfg(all(
-    feature = "physics-cross-platform-determinism",
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-const PIN_SLIP_ENHANCED: u64 = 0x502b_9a88_70de_3bf0;
-
-#[cfg(all(
-    feature = "physics-cross-platform-determinism",
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-#[test]
-fn the_slip_trajectory_keeps_its_enhanced_determinism_bits() {
-    let trace = slip_trace();
-    assert_eq!(
-        trace, PIN_SLIP_ENHANCED,
-        "enhanced-determinism slip trajectory digest {trace:#018x}"
-    );
-}
-
 #[test]
 fn a_held_car_keeps_its_hold_through_a_floating_origin_rebase() {
     // Ground with no body: the stick anchors live in world space and must move with the rebase.
     let slope = 10.0_f32.to_radians();
     let tilt = Quat::from_rotation_x(slope);
     let mut physics = PhysicsWorld::default();
-    let ground = physics.colliders.insert(
-        ColliderBuilder::cuboid(500.0, 0.5, 500.0)
-            .translation(to_rapier_vec3(tilt * Vec3::new(0.0, -0.5, 0.0)))
-            .rotation(to_rapier_vec3(tilt.to_scaled_axis()))
-            .build(),
-    );
+    let ground = physics
+        .spawn_collider(
+            &ColliderDescriptor::cuboid(500.0, 0.5, 500.0).with_pose(tilt * Vec3::new(0.0, -0.5, 0.0), tilt),
+            None,
+        )
+        .expect("ground");
     let tire = SlipTire::default();
     let mut vehicle = Vehicle::spawn(
         &mut physics,
@@ -759,16 +624,12 @@ fn a_held_car_keeps_its_hold_through_a_floating_origin_rebase() {
     // Small enough that the broad phase, refreshed only by a world step, still holds the ground
     // where the first ray after the rebase looks; far enough that a stale anchor breaks the hold.
     let shift = Vec3::new(64.0, 0.0, -32.0);
-    let chassis = vehicle.chassis().to_handle();
+    let chassis = vehicle.chassis();
     let before = vehicle.state(&physics).expect("state").translation - shift;
-    {
-        let body = &mut physics.bodies[chassis];
-        let moved = from_rapier_vec3(body.translation()) - shift;
-        body.set_translation(to_rapier_vec3(moved), true);
-        let collider = &mut physics.colliders[ground];
-        let moved = from_rapier_vec3(collider.translation()) - shift;
-        collider.set_translation(to_rapier_vec3(moved));
-    }
+    let (chassis_pos, chassis_rot) = physics.body_pose(chassis).expect("chassis");
+    physics.set_body_pose(chassis, chassis_pos - shift, chassis_rot, true);
+    let ground_snap = physics.collider_snapshot(ground).expect("ground");
+    physics.set_collider_pose(ground, ground_snap.translation - shift, ground_snap.rotation);
     vehicle.shift_origin(shift);
     // The very next step still holds: a stale anchor 71 m away would have broken every hold.
     drive(&mut physics, &mut vehicle, held(), 1);

@@ -626,6 +626,7 @@ pub const ASSET_KIND_ICONS: &[(&str, IconId)] = &[
     ("video", IconId::Video),
     ("cloth", IconId::Cloth),
     ("soft_body", IconId::Cloth),
+    ("garment", IconId::Cloth),
     ("motion_database", IconId::Anim),
     ("biome", IconId::Tree),
     ("logic_graph", IconId::Graph),

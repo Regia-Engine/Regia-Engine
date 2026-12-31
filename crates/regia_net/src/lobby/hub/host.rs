@@ -2,17 +2,17 @@
 //! [`HubHost`]: a [`HubServer`] behind a [`NetServer`] that always seals with the hub's identity.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use super::limits::AdmitGate;
 use super::policy::HubRequestPolicy;
 use super::wire::{self, DirectoryPage, HubMessage, HubRequest, HubWire};
-use super::{HubError, HubEvent, HubLimits, HubReport, HubServer, HubSettings};
+use super::{HubError, HubEvent, HubLimits, HubRefusal, HubReport, HubServer, HubSettings};
 use crate::connection::{Channel, SendError};
 use crate::crypto::{CryptoMode, PlayerKey, ServerIdentity, ServerKey, verify_player_proof};
 use crate::handshake::DisconnectReason;
-use crate::lobby::{LobbyId, LobbySpec, MemberId};
+use crate::lobby::{LeaveReason, LobbyId, LobbySpec, MemberId};
 use crate::server::{NetServer, ServerConfig, ServerEvent};
 use crate::session::PeerId;
 use crate::socket::DatagramSocket;
@@ -192,6 +192,56 @@ impl<S: DatagramSocket> HubHost<S> {
             .set_max_peers_per_ip(usize::try_from(limits.peers_per_address).unwrap_or(usize::MAX));
     }
 
+    /// Replaces the hub's settings while it runs (ADR-16453); [`HubServer::set_settings`] gives
+    /// the rule for each field. Lowering a cap never removes what is live: a lower
+    /// [`HubSettings::session_cap`] refuses new sessions (the endpoint's
+    /// [`ServerConfig::max_peers`] follows it) until enough leave, and a lower
+    /// [`HubSettings::lobby_cap`] refuses the next `Create` with `hub_lobby_cap` while the
+    /// lobbies already open stay. [`HubSettings::reliable_msgs_per_s`] reaches every link from
+    /// its next one-second window.
+    pub fn set_settings(&mut self, settings: HubSettings) {
+        self.core.set_settings(settings);
+        let applied = self.core.settings();
+        let session_cap = applied.session_cap;
+        let reliable = applied.reliable_msgs_per_s;
+        self.server.set_max_peers(session_cap);
+        self.server.set_reliable_msgs_per_s(reliable);
+    }
+
+    /// The settings in force.
+    pub fn settings(&self) -> &HubSettings {
+        self.core.settings()
+    }
+
+    /// Sets or clears the operator's notice (ADR-16453; [`HubServer::set_notice`]): sessions on
+    /// hub wire [`super::HUB_WIRE_VERSION_V3`] receive [`HubEvent::Notice`] at the next update's
+    /// flush, and later ones when they connect. Older clients are sent nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::NoticeInvalid`] for text [`super::check_notice`] refuses.
+    pub fn set_notice(&mut self, notice: Option<String>) -> Result<(), HubError> {
+        self.core.set_notice(notice)
+    }
+
+    /// The operator's notice, if one is set.
+    pub fn notice(&self) -> Option<&str> {
+        self.core.notice()
+    }
+
+    /// Replaces the endpoint's handshake rates without a restart (ADR-16453;
+    /// [`NetServer::set_handshake_rates`]): key exchanges per second over the whole hub, and
+    /// proved handshake packets per address block per second. `0` lifts either limit.
+    pub fn set_handshake_rates(&mut self, max_per_s: u32, per_address_per_s: u32) {
+        self.server.set_handshake_rates(max_per_s, per_address_per_s);
+    }
+
+    /// Replaces the endpoint's link silence timeouts without a restart (ADR-16453;
+    /// [`NetServer::set_timeouts`]); links already open use them from the next update.
+    pub fn set_link_timeouts(&mut self, policy: crate::session::TimeoutPolicy) {
+        self.server.set_timeouts(policy);
+    }
+
     /// The request gate (its allowances and counted keys per address).
     #[must_use]
     pub fn gate(&self) -> &AdmitGate {
@@ -211,6 +261,52 @@ impl<S: DatagramSocket> HubHost<S> {
         now_ms: u64,
     ) -> Result<(), HubError> {
         self.limits.admit(addr, identity, now_ms)
+    }
+
+    /// Bans `ip`'s address block (the IPv4 address, or the whole IPv6 /64) for `seconds` (`0` =
+    /// permanently) on the hub endpoint, and drops every link already in it (ADR-16453). Their
+    /// sessions end at the next [`HubHost::update`], as any departure does; new handshakes from
+    /// the block are refused until the ban lapses or [`HubHost::unban_ip`] lifts it.
+    pub fn ban_ip(&mut self, ip: IpAddr, seconds: u64) {
+        self.server.ban_ip(ip, "hub_operator", seconds);
+    }
+
+    /// Lifts the endpoint ban on `ip`'s block. True when one existed.
+    pub fn unban_ip(&mut self, ip: IpAddr) -> bool {
+        self.server.unban_ip(ip)
+    }
+
+    /// The transport address of `member`'s live link, for operator tools ([`HubHost::ban_ip`]).
+    /// `None` when the member has no session or its link has ended. The hub never sends it to a
+    /// client or puts it in a report.
+    #[must_use]
+    pub fn member_addr(&self, member: MemberId) -> Option<SocketAddr> {
+        let peer = self.by_member.get(&member)?;
+        self.server.session().peer(*peer).map(|row| row.addr)
+    }
+
+    /// Closes `lobby` on the operator's word, whoever owns it ([`HubServer::remove_lobby`]): its
+    /// members are sent `Left { lobby, reason }` now, and the directory drops it at the next
+    /// flush. Returns `false` when there is no such lobby.
+    pub fn remove_lobby(&mut self, lobby: LobbyId, reason: LeaveReason) -> bool {
+        let removed = self.core.remove_lobby(lobby, reason);
+        if removed {
+            self.drain_all();
+        }
+        removed
+    }
+
+    /// Takes every refusal since the last call, oldest first ([`HubServer::take_refusals`]):
+    /// the code, the member when the refused message came from a session, the source address
+    /// when the link had one, and the hub clock of the update that handled it.
+    pub fn take_refusals(&mut self) -> Vec<HubRefusal> {
+        self.core.take_refusals()
+    }
+
+    /// Sets how many refusals [`HubHost::take_refusals`] keeps between calls
+    /// ([`HubServer::set_refusal_capacity`]).
+    pub fn set_refusal_capacity(&mut self, capacity: usize) {
+        self.core.set_refusal_capacity(capacity);
     }
 
     /// True while the hub is draining.
@@ -272,6 +368,7 @@ impl<S: DatagramSocket> HubHost<S> {
     /// write.
     pub fn update(&mut self, now_ms: u64) {
         let _span = tracing::trace_span!("lobby_hub_update").entered();
+        self.core.set_refusal_clock(Some(now_ms));
         self.core.expire_reach(now_ms);
         self.server.receive(now_ms);
         while let Some(event) = self.server.poll_event() {
@@ -336,7 +433,8 @@ impl<S: DatagramSocket> HubHost<S> {
             .collect();
         for peer in silent {
             self.unconfirmed.remove(&peer);
-            self.core.note_refused("hub_no_hello");
+            let addr = self.peer_ip(peer);
+            self.core.note_refused_from("hub_no_hello", None, addr);
             self.server.kick(peer, DisconnectReason::Timeout);
         }
         // A link answered a ListOnce that did not say goodbye goes after the linger.
@@ -371,6 +469,7 @@ impl<S: DatagramSocket> HubHost<S> {
             self.drain_all();
         }
         self.server.flush(now_ms);
+        self.core.set_refusal_clock(None);
     }
 
     fn drain_all(&mut self) {
@@ -398,7 +497,9 @@ impl<S: DatagramSocket> HubHost<S> {
         let wire = self.peer_wire.get(&peer).copied().unwrap_or(1);
         let mut events = self.core.take_events(member).into_iter();
         while let Some(event) = events.next() {
-            let event = rewrite_for_wire(wire, event);
+            let Some(event) = rewrite_for_wire(wire, event) else {
+                continue;
+            };
             let message = HubMessage::Event(event);
             match self.server.send(peer, Channel::GAME_RPC, &message) {
                 Ok(()) => {}
@@ -407,13 +508,21 @@ impl<S: DatagramSocket> HubHost<S> {
                         return;
                     };
                     let mut rest = vec![event];
-                    rest.extend(events.map(|event| rewrite_for_wire(wire, event)));
+                    rest.extend(events.filter_map(|event| rewrite_for_wire(wire, event)));
                     self.core.requeue(member, rest);
                     return;
                 }
-                Err(_) => self.core.note_refused("hub_send_failed"),
+                Err(_) => {
+                    let addr = self.peer_ip(peer);
+                    self.core.note_refused_from("hub_send_failed", Some(member), addr);
+                }
             }
         }
+    }
+
+    /// The transport source address of `peer`'s link, while it has one.
+    fn peer_ip(&self, peer: PeerId) -> Option<IpAddr> {
+        self.server.session().peer(peer).map(|row| row.addr.ip())
     }
 
     /// Sends the `ListOnce` answers still going out, in order; what the link will not take yet
@@ -434,7 +543,8 @@ impl<S: DatagramSocket> HubHost<S> {
                         break;
                     }
                     Err(_) => {
-                        self.core.note_refused("hub_send_failed");
+                        let addr = self.peer_ip(peer);
+                        self.core.note_refused_from("hub_send_failed", None, addr);
                         reply.next += 1;
                     }
                 }
@@ -447,7 +557,8 @@ impl<S: DatagramSocket> HubHost<S> {
                     Err(SendError::Backpressure(_) | SendError::RateLimited) => blocked = true,
                     sent => {
                         if sent.is_err() {
-                            self.core.note_refused("hub_send_failed");
+                            let addr = self.peer_ip(peer);
+                            self.core.note_refused_from("hub_send_failed", None, addr);
                         }
                         // Only a link without a session lingers: one that said hello while the
                         // answer went out is a session now (ADR-11881).
@@ -540,10 +651,13 @@ impl<S: DatagramSocket> HubHost<S> {
         let Some(info) = self.core.lobby_info(lobby) else {
             return false;
         };
-        if info.owner == member || !info.has_member(member) {
+        // A dedicated lobby's server approves the ask, not its player owner, who may be gone (the
+        // lobby is then in grace).
+        let approver = self.core.approver_of(lobby).unwrap_or(info.owner);
+        if approver == member || !info.has_member(member) {
             return false;
         }
-        let Some(owner_peer) = self.by_member.get(&info.owner) else {
+        let Some(owner_peer) = self.by_member.get(&approver) else {
             return true;
         };
         u32::from(self.peer_wire.get(owner_peer).copied().unwrap_or(1)) < wire::HUB_WIRE_VERSION
@@ -561,7 +675,16 @@ impl<S: DatagramSocket> HubHost<S> {
         }
     }
 
+    /// Handles one message from `peer` with the refusal log tagged with its member and address.
     fn on_message(&mut self, peer: PeerId, message: HubMessage, now_ms: u64) {
+        let member = self.by_peer.get(&peer).copied();
+        let addr = self.peer_ip(peer);
+        self.core.set_refusal_source(member, addr);
+        self.on_message_inner(peer, message, now_ms);
+        self.core.set_refusal_source(None, None);
+    }
+
+    fn on_message_inner(&mut self, peer: PeerId, message: HubMessage, now_ms: u64) {
         let HubMessage::Request(request) = message else {
             // A client never sends events.
             self.core.note_refused("hub_unexpected_event");
@@ -638,6 +761,8 @@ impl<S: DatagramSocket> HubHost<S> {
                             self.dormant.remove(&old);
                             self.peer_wire.remove(&old);
                             self.server.kick(old, DisconnectReason::Kicked);
+                            // This link has announced nothing yet, whatever the old one had.
+                            self.core.set_wire(member, 1);
                         }
                         self.by_peer.insert(peer, member);
                         if let Some(hash) = self.server.peer_handshake_hash(peer) {
@@ -674,7 +799,10 @@ impl<S: DatagramSocket> HubHost<S> {
             return;
         }
         if let HubRequest::AnnounceWire { version } = request {
-            if version == wire::HUB_WIRE_VERSION as u8 {
+            // Generation 2, or 3 (the operator notice, ADR-16453). A client announces 2 then 3, so
+            // a hub that knows only 2 refuses the second and the link stays on 2.
+            if u32::from(version) == wire::HUB_WIRE_VERSION || u32::from(version) == wire::HUB_WIRE_VERSION_V3
+            {
                 self.peer_wire.insert(peer, version);
                 self.core.set_wire(member, u32::from(version));
             } else {
@@ -845,7 +973,9 @@ impl<S: DatagramSocket> HubHost<S> {
         }
         let replaced = self.core.take_replaced_servers();
         for old in replaced {
-            self.core.note_refused(HubError::ServerInUse.code());
+            let old_addr = self.by_member.get(&old).and_then(|p| self.peer_ip(*p));
+            self.core
+                .note_refused_from(HubError::ServerInUse.code(), Some(old), old_addr);
             let Some(old_peer) = self.by_member.remove(&old) else {
                 continue;
             };
@@ -873,17 +1003,45 @@ impl<S: DatagramSocket> HubHost<S> {
     }
 }
 
+/// Fits one event to the generation a link speaks; `None` drops it.
+///
 /// A wire-1 peer still decodes [`HubEvent::ServerSet`]. `SessionConfirmed` has no address, and
 /// neither does the `ServerSet` of `None` a version-1 peer is sent instead. Wire 2 and newer
-/// receive `SessionConfirmed`.
-fn rewrite_for_wire(wire: u8, event: HubEvent) -> HubEvent {
-    if wire >= 2 {
-        return event;
-    }
-    if let HubEvent::SessionConfirmed { lobby, .. } = event {
-        HubEvent::ServerSet { lobby, server: None }
-    } else {
-        event
+/// receive `SessionConfirmed`, the server, binding and grace events, and directory pages with
+/// dedicated lobbies, server cards and the cards' generation-2 fields. [`HubEvent::Notice`] goes
+/// only to wire 3 and newer.
+fn rewrite_for_wire(wire: u8, event: HubEvent) -> Option<HubEvent> {
+    match event {
+        // An operator notice only reaches a link that announced generation 3: an older decoder
+        // ends the link on an event tag it does not know.
+        HubEvent::Notice(_) if u32::from(wire) < wire::HUB_WIRE_VERSION_V3 => None,
+        HubEvent::SessionConfirmed { lobby, .. } if wire < 2 => {
+            Some(HubEvent::ServerSet { lobby, server: None })
+        }
+        // Event tags a generation-1 decoder does not know.
+        HubEvent::ServerOnline(_)
+        | HubEvent::ServerOffline(_)
+        | HubEvent::LobbyAssigned { .. }
+        | HubEvent::GraceStarted { .. }
+        | HubEvent::GraceEnded { .. }
+        | HubEvent::BindingChanged { .. }
+            if wire < 2 =>
+        {
+            None
+        }
+        // A page built for a newer link of the same session: any of these would add the tail a
+        // generation-1 decoder refuses.
+        HubEvent::Directory(mut page) if wire < 2 => {
+            page.servers.clear();
+            page.lobbies.retain(|c| c.kind == super::LobbyKind::Listen);
+            for card in &mut page.lobbies {
+                card.relay_only = false;
+                card.capacity = 0;
+                card.load = 0;
+            }
+            Some(HubEvent::Directory(page))
+        }
+        event => Some(event),
     }
 }
 
@@ -1316,6 +1474,110 @@ mod tests {
         })
     }
 
+    /// Pumps like [`pump`] and returns the operator notices the link received.
+    fn pump_notices(
+        hub: &mut HubHost<LoopbackSocket>,
+        raw: &mut NetClient<HubWire, LoopbackSocket>,
+        now: &mut u64,
+        steps: u32,
+    ) -> (Vec<Option<String>>, Vec<String>) {
+        let mut notices = Vec::new();
+        let mut refused = Vec::new();
+        for _ in 0..steps {
+            *now += 10;
+            raw.update(*now);
+            hub.update(*now);
+            while let Some(event) = raw.poll_event() {
+                match event {
+                    ClientEvent::Message {
+                        message: HubMessage::Event(HubEvent::Notice(text)),
+                        ..
+                    } => notices.push(text),
+                    ClientEvent::Message {
+                        message: HubMessage::Event(HubEvent::Refused { code }),
+                        ..
+                    } => refused.push(code),
+                    _ => {}
+                }
+            }
+        }
+        (notices, refused)
+    }
+
+    /// The operator notice goes only to a link that announced wire 3: a wire-2 link (a client
+    /// from before the notice) is never sent the event its decoder does not know, and an
+    /// unknown generation is refused without moving the link off wire 2.
+    #[test]
+    fn only_a_wire_3_link_is_sent_the_operator_notice() {
+        let (net, key, mut hub) = open_hub(0x31);
+        let mut now = 0;
+        hub.set_notice(Some("Restart soon.".into())).expect("valid");
+
+        let old_id = PlayerIdentity::from_private([31; 32]).expect("curve");
+        let mut old = connect_raw(&net, &mut hub, 6900, key, &mut now);
+        let proof = old_id
+            .prove(&key, &old.handshake_hash().expect("sealed"))
+            .expect("proof");
+        old.send(Channel::GAME_RPC, &hello("old", proof)).expect("hello");
+        old.send(
+            Channel::GAME_RPC,
+            &HubMessage::Request(HubRequest::AnnounceWire { version: 2 }),
+        )
+        .expect("announce 2");
+        let (notices, refused) = pump_notices(&mut hub, &mut old, &mut now, 40);
+        assert!(
+            notices.is_empty() && refused.is_empty(),
+            "{notices:?} {refused:?}"
+        );
+        let old_member = hub.core().member_by_handle("old").expect("session");
+        assert_eq!(hub.core().wire(old_member), 2);
+
+        old.send(
+            Channel::GAME_RPC,
+            &HubMessage::Request(HubRequest::AnnounceWire { version: 4 }),
+        )
+        .expect("announce 4");
+        let (notices, refused) = pump_notices(&mut hub, &mut old, &mut now, 20);
+        assert!(notices.is_empty());
+        assert_eq!(refused, ["hub_needs_wire_v2".to_owned()]);
+        assert_eq!(
+            hub.core().wire(old_member),
+            2,
+            "an unknown generation keeps wire 2"
+        );
+
+        let new_id = PlayerIdentity::from_private([32; 32]).expect("curve");
+        let mut new = connect_raw(&net, &mut hub, 6901, key, &mut now);
+        let proof = new_id
+            .prove(&key, &new.handshake_hash().expect("sealed"))
+            .expect("proof");
+        new.send(Channel::GAME_RPC, &hello("new", proof)).expect("hello");
+        for version in [2, 3] {
+            new.send(
+                Channel::GAME_RPC,
+                &HubMessage::Request(HubRequest::AnnounceWire { version }),
+            )
+            .expect("announce");
+        }
+        let (notices, refused) = pump_notices(&mut hub, &mut new, &mut now, 40);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(notices, [Some("Restart soon.".to_owned())]);
+
+        hub.set_notice(Some("Restarting.".into())).expect("valid");
+        let (notices, _) = pump_notices(&mut hub, &mut new, &mut now, 2);
+        assert_eq!(notices, [Some("Restarting.".to_owned())]);
+        let (notices, refused) = pump_notices(&mut hub, &mut old, &mut now, 20);
+        assert!(
+            notices.is_empty() && refused.is_empty(),
+            "{notices:?} {refused:?}"
+        );
+        assert!(old.is_connected());
+
+        hub.set_notice(None).expect("clear");
+        let (notices, _) = pump_notices(&mut hub, &mut new, &mut now, 2);
+        assert_eq!(notices, [None]);
+    }
+
     /// A v0.7.0 peer (no `AnnounceWire`) stays on wire 1. A version-2 call is
     /// `hub_needs_wire_v2` and the link stays up. After generation 2 is announced a dummy
     /// presence proof is `hub_binding_invalid` and a heartbeat still works.
@@ -1476,6 +1738,118 @@ mod tests {
         assert!(srv.is_connected());
     }
 
+    /// A generation-1 decoder ends the link on an event tag it does not know: none of the later
+    /// tags goes to one, and a directory page loses what only its later tail can carry.
+    #[test]
+    fn a_wire_1_link_gets_no_later_event() {
+        use super::rewrite_for_wire;
+        use crate::lobby::hub::{
+            BindingState, DirectoryPage, HubLobbyCard, LobbyKind, ServerCard, ServerNotice,
+        };
+        use crate::lobby::{LobbyId, MemberId};
+        let notice = ServerNotice {
+            server_key: ServerKey([1; 32]),
+            capacity: 8,
+            load: 0,
+            protocol: 1,
+            game_version: "2".into(),
+            relay_only: false,
+            grace_ms: 0,
+            owner_count: 1,
+        };
+        let lobby = LobbyId(5);
+        let events = [
+            HubEvent::ServerOnline(notice.clone()),
+            HubEvent::ServerOffline(notice),
+            HubEvent::BindingChanged {
+                server_key: ServerKey([1; 32]),
+                serial: 1,
+                state: BindingState::Live,
+            },
+            HubEvent::GraceEnded { lobby },
+        ];
+        for event in events {
+            assert_eq!(rewrite_for_wire(1, event.clone()), None);
+            for wire in [2, 3] {
+                assert_eq!(rewrite_for_wire(wire, event.clone()), Some(event.clone()));
+            }
+        }
+        let card = |id, kind| HubLobbyCard {
+            id: LobbyId(id),
+            owner: MemberId(id),
+            owner_handle: "o".into(),
+            visibility: LobbyVisibility::Public,
+            max_members: 8,
+            member_count: 1,
+            joinable: true,
+            data: Default::default(),
+            kind,
+            relay_only: false,
+            capacity: 0,
+            load: 0,
+        };
+        let page = DirectoryPage {
+            done: true,
+            lobbies: vec![card(1, LobbyKind::Listen), card(2, LobbyKind::Dedicated)],
+            servers: vec![ServerCard {
+                server_key: ServerKey([1; 32]),
+                capacity: 8,
+                load: 0,
+                protocol: 1,
+                game_version: "2".into(),
+                relay_only: false,
+                owner_count: 1,
+            }],
+            ..DirectoryPage::default()
+        };
+        assert_eq!(
+            rewrite_for_wire(2, HubEvent::Directory(page.clone())),
+            Some(HubEvent::Directory(page.clone()))
+        );
+        assert_eq!(
+            rewrite_for_wire(1, HubEvent::Directory(page.clone())),
+            Some(HubEvent::Directory(DirectoryPage {
+                lobbies: vec![card(1, LobbyKind::Listen)],
+                servers: Vec::new(),
+                ..page
+            }))
+        );
+    }
+
+    /// A second link under the same key takes the session over at generation 1, whatever the first
+    /// link had announced, and is not sent anything of a later one until it announces it.
+    #[test]
+    fn a_takeover_starts_at_wire_1() {
+        let (net, key, mut hub) = open_hub(0x34);
+        let mut now = 0u64;
+        let ann = PlayerIdentity::from_private([13; 32]).expect("curve");
+        let hello_of = |raw: &NetClient<HubWire, LoopbackSocket>| {
+            let hash = raw.handshake_hash().expect("sealed");
+            hello("ann", ann.prove(&key, &hash).expect("proof"))
+        };
+        let mut old = connect_raw(&net, &mut hub, 6950, key, &mut now);
+        let msg = hello_of(&old);
+        old.send(Channel::GAME_RPC, &msg).expect("hello");
+        assert!(pump(&mut hub, &mut old, &mut now, 40).is_empty());
+        for version in [2, 3] {
+            old.send(
+                Channel::GAME_RPC,
+                &HubMessage::Request(HubRequest::AnnounceWire { version }),
+            )
+            .expect("announce");
+        }
+        assert!(pump(&mut hub, &mut old, &mut now, 20).is_empty());
+        let member = hub.core().member_by_handle("ann").expect("a session");
+        assert_eq!(hub.core().wire(member), 3);
+        let mut new = connect_raw(&net, &mut hub, 6951, key, &mut now);
+        let msg = hello_of(&new);
+        new.send(Channel::GAME_RPC, &msg).expect("hello");
+        assert!(pump(&mut hub, &mut new, &mut now, 40).is_empty());
+        assert_eq!(hub.core().member_by_handle("ann"), Some(member), "one session");
+        assert_eq!(hub.core().wire(member), 1);
+        assert!(new.is_connected());
+    }
+
     fn pump_two(
         hub: &mut HubHost<LoopbackSocket>,
         owner: &mut NetClient<HubWire, LoopbackSocket>,
@@ -1605,6 +1979,93 @@ mod tests {
             asks.is_empty() && member_refused == ["hub_needs_wire_v2".to_owned()],
             "a relay-only ask toward a wire-1 owner is hub_needs_wire_v2 and is not forwarded; \
              owner asks {asks:?}; member refused {member_refused:?}"
+        );
+    }
+    /// In grace a dedicated lobby has no owner, but its server still approves asks: a relay-only
+    /// ask from a generation-2 member reaches it.
+    #[test]
+    fn a_relay_only_ask_reaches_a_dedicated_server_in_grace() {
+        let (net, key, mut hub) = open_hub(0x32);
+        let mut now = 0;
+        let game = ServerIdentity::from_private([0x72; 32]).expect("curve");
+        let owner_id = PlayerIdentity::from_private([14; 32]).expect("curve");
+        let member_id = PlayerIdentity::from_private([15; 32]).expect("curve");
+        let mut server = connect_raw(&net, &mut hub, 6920, key, &mut now);
+        let mut member = connect_raw(&net, &mut hub, 6921, key, &mut now);
+        let proof = member_id
+            .prove(&key, &member.handshake_hash().expect("sealed"))
+            .expect("proof");
+        let announce = HubMessage::Request(HubRequest::AnnounceWire { version: 2 });
+        for (link, hello) in [
+            (&mut server, hello("srv", Vec::new())),
+            (&mut member, hello("member", proof)),
+        ] {
+            link.send(Channel::GAME_RPC, &hello).expect("hello");
+            link.send(Channel::GAME_RPC, &announce).expect("announce");
+        }
+        let _ = pump_two(&mut hub, &mut server, &mut member, &mut now, 40);
+        let server_member = hub.core().member_by_handle("srv").expect("server session");
+        let member_member = hub.core().member_by_handle("member").expect("member session");
+        let claims = crate::lobby::hub::BindingClaims {
+            version: 1,
+            server_key: game.public(),
+            expiry_ms: 0,
+            serial: 1,
+        };
+        let payload = crate::lobby::hub::encode_binding_payload(&claims).expect("payload");
+        let presence = crate::lobby::hub::ServerPresence {
+            server_proof: crate::crypto::binding::prove_server_presence(
+                &game,
+                &key,
+                &server.handshake_hash().expect("sealed"),
+            )
+            .expect("presence"),
+            proofs: vec![crate::crypto::binding::prove_binding(&owner_id, &key, &payload).expect("binding")],
+            capacity: 8,
+            load: 0,
+            protocol: 1,
+            game_version: "2".into(),
+            relay_only: false,
+            grace_ms: 0,
+            bans: Vec::new(),
+        };
+        let core = hub.core_mut();
+        core.register_server(server_member, &presence, now)
+            .expect("register");
+        let owner = core
+            .connect_player(owner_id.public(), "owner", now)
+            .expect("owner");
+        core.set_wire(owner, 2);
+        let lobby = core
+            .create_delegated(owner, &LobbySpec::default(), game.public(), now)
+            .expect("lobby");
+        core.join(member_member, lobby, None, now).expect("join");
+        let mut offer = crate::lobby::hub::ReachOffer {
+            candidates: vec![crate::nat::Candidate::new(
+                crate::nat::CandidateKind::Host,
+                SocketAddr::from(([10, 0, 0, 2], 7777)),
+            )],
+            ..crate::lobby::hub::ReachOffer::default()
+        };
+        core.offer_reach(server_member, lobby, offer.clone(), now)
+            .expect("offer");
+        core.disconnect(owner);
+        assert!(core.lobby_info(lobby).is_some(), "the lobby is in grace");
+
+        offer.relay_only = true;
+        member
+            .send(
+                Channel::GAME_RPC,
+                &HubMessage::Request(HubRequest::AskReach { lobby, offer }),
+            )
+            .expect("ask");
+        let (refused, server_events) = pump_two(&mut hub, &mut server, &mut member, &mut now, 40);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(
+            server_events
+                .iter()
+                .any(|e| matches!(e, HubEvent::ReachAsk { .. })),
+            "the server got the ask: {server_events:?}"
         );
     }
 }

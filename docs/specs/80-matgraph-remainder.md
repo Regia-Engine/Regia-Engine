@@ -200,8 +200,7 @@ Added on v036 (2026-11-04), editor only (no format change):
    `editor.matgraph_instance_open/_set`, `editor.matgraph_tabs`; codes `matgraph_collapse_invalid`,
    `matgraph_expand_invalid`, `matgraph_read_only`, `matgraph_instance_invalid`. (Since
    w8-editor-smalls-z: `editor.matgraph_find`, the non-mutating twin of the canvas node search
-   `editor.matgraph_search` — same listing, no `add` — so a read-only agent can list results;
-   rev-claude-47-k finding 3.)
+   `editor.matgraph_search` — same listing, no `add` — so a read-only agent can list results.)
 
 Tests: a collapse (inline and to a file) leaves the normalized WGSL unchanged and expand restores it; a
 signature change marks both users stale and the fix rewires one; an instance override written from the canvas
@@ -301,10 +300,11 @@ Editor only, no format change. Code: `crates/regia_editor/src/matgraph_editor/ti
 helpers) and `agent_tidy.rs` (agent methods).
 
 1. **Graph cleanup.** A node is *reachable* when a sink slot (a surface output of a graph, a named output of a
-   function) reads it, directly or through the inputs of other reachable nodes. Clean up removes every other node,
+   function) or a layer entry's mask reads it, directly, through the inputs of other reachable nodes, or through a
+   named reroute (a usage reads its declaration). Clean up removes every other node,
    with its canvas position and reroute points, as one undo step ("clean up graph"). A function keeps its `Input`
    nodes, which show the signature on the canvas even while nothing reads them. Refused: an instance (read-only),
-   and a document with nodes whose sink reads nothing (cleanup would empty it; wire an output first). Nothing to
+   and a document with nodes whose sink and layer masks read nothing (cleanup would empty it; wire an output first). Nothing to
    remove pushes no undo entry. Surfaces: the toolbar's **Clean up** button (after Redo; the status line answers
    "Removed N unused nodes") and `editor.matgraph_cleanup { dry_run? }`.
 2. **Ignored outputs.** The surface outputs that the shading does not read are dimmed on the canvas sink (weak text

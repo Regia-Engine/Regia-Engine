@@ -287,8 +287,13 @@ impl Audio {
         &self.listeners
     }
 
+    /// Whether the last listener sync selected an exterior camera as the observer.
+    pub fn exterior_listener(&self) -> bool {
+        self.exterior_listener
+    }
+
     /// The listener nearest to `position`.
-    pub(super) fn listener_for(&self, position: Vec3) -> ListenerFrame {
+    pub(crate) fn listener_for(&self, position: Vec3) -> ListenerFrame {
         self.listeners
             .get(self.listener_index_for(position))
             .map(|(_, frame)| *frame)
@@ -377,7 +382,7 @@ impl Audio {
     }
 
     /// The shared HRIR spectra (the synthesized sphere, built on first need).
-    fn hrir_spectra(&mut self) -> Option<Arc<SphereSpectra>> {
+    pub(crate) fn hrir_spectra(&mut self) -> Option<Arc<SphereSpectra>> {
         if self.hrir.spectra.is_none() && !self.hrir.failed {
             let sphere = HrirSphere::synthesized();
             if sphere.hrir_len() == 0 {
@@ -391,6 +396,91 @@ impl Audio {
     }
 
     // ----------------------------------------------------------------------- emitter voices
+
+    /// Starts a procedural multirotor synthesizer voice attached to an entity's emitter
+    /// (ADR-15930). Distance rolloff, panning, binaural HRTF, occlusion, air absorption, and
+    /// Doppler pitch are driven automatically by the existing emitter pipeline (`AudioSync`).
+    pub fn start_rotor_emitter(
+        &mut self,
+        entity: Entity,
+        emitter: &AudioEmitter,
+        shared: Arc<crate::rotor_audio::RotorSynthShared>,
+        volume_db: f32,
+    ) -> Result<SoundInstanceId, AudioError> {
+        let _span = tracing::info_span!("audio_start_rotor_emitter").entered();
+        let bus = emitter
+            .bus
+            .clone()
+            .or_else(|| shared.config().bus.clone())
+            .unwrap_or_else(|| "World".to_string());
+        let rate = self.mixdown().map_or(self.output_sample_rate, |j| j.sample_rate);
+        // Lightweight looping placeholder asset so VoiceManager bookkeeping treats the voice as
+        // an endless emitter voice (0 dB offset, neutral pitch 1.0).
+        let placeholder_clip = crate::clip::SoundClip::new(vec![0.0; 16], rate.max(8_000))
+            .map_err(|e| AudioError::Invalid(e.to_string()))?;
+        let asset = SoundAsset::from_clip(&placeholder_clip);
+        let params = PlaybackParams {
+            bus: Some(bus.clone()),
+            volume_db,
+            priority: Some(emitter.priority),
+            loop_region: Some(LoopRegion {
+                start_secs: 0.0,
+                end_secs: None,
+            }),
+            ..PlaybackParams::default()
+        };
+        let frame = self.emitters.get(&entity).map(|s| s.frame).unwrap_or_default();
+        let listener = self.listener_for(frame.position);
+        let spatial = spatialize(&listener, &frame, emitter);
+        let binaural = listener.hrtf && emitter.spatial_blend > 0.0 && !self.hrir.failed;
+        self.ensure_track(entity, &bus, binaural);
+        let spec = self.emitter_air_spec(entity, &listener, &frame, emitter, &bus);
+        let data = crate::sound::PlayData::RotorSynth(crate::rotor_audio::RotorSynthData::new(
+            Arc::clone(&shared),
+            rate,
+            Duration::ZERO,
+        ));
+        let state = self.emitters.entry(entity).or_default();
+        if let Some(track) = state.track.as_ref()
+            && let Some(control) = &track.hrtf
+        {
+            control.set(spatial.head_direction, emitter.spatial_blend);
+        }
+        let instance = match state.track.as_mut() {
+            Some(track) => play_wrapped(&mut track.handle, data, spec.clone())?,
+            None => {
+                let track = self
+                    .buses
+                    .track(&bus)
+                    .ok_or_else(|| AudioError::UnknownBus(bus.clone()))?;
+                play_wrapped(track, data, spec.clone())?
+            }
+        };
+        let id = self.register_voice(
+            asset,
+            params,
+            VoiceKind::Emitter(entity),
+            None,
+            spatial.gain,
+            instance,
+            None,
+        );
+        self.rotor_voices.insert(id, shared);
+        self.note_emitter_air(id, Some(spec));
+        if let Some(entry) = self.voices.get_mut(id) {
+            entry.emitter_pitch = emitter.pitch;
+            let initial_db = entry.effective_volume_db();
+            let initial_pitch = entry.effective_pitch() * spatial.pitch_ratio;
+            if let Some(instance) = entry.instance.as_mut() {
+                instance.set_volume_db(initial_db, Duration::ZERO);
+                instance.set_pan(spatial.pan, Duration::ZERO);
+                instance.set_pitch(initial_pitch, Duration::ZERO);
+            }
+        }
+        let state = self.emitters.entry(entity).or_default();
+        state.voice_ids.push(id);
+        Ok(id)
+    }
 
     /// Starts a looping sound attached to an entity's emitter. The `AudioSync` system updates
     /// gain/pan/pitch/filtering from the entity's transform every frame. Emitters with a sound
@@ -430,6 +520,9 @@ impl Audio {
         params: PlaybackParams,
         filter_cutoff_hz: Option<f32>,
     ) -> Result<SoundInstanceId, AudioError> {
+        // Count the request before a missing clip or a full voice list returns, so silence
+        // after Play is visible.
+        self.note_emitter_play(entity);
         let bus = params
             .bus
             .clone()
@@ -542,9 +635,21 @@ impl Audio {
         for entity in entities {
             self.stop_emitter(entity, fade);
         }
+        let attached: Vec<_> = self
+            .patches
+            .iter()
+            .filter(|p| p.space.is_some())
+            .map(|p| p.id)
+            .collect();
+        for id in attached {
+            self.despawn_patch(id);
+        }
         self.forget_propagation_entities(fade);
-        self.listeners.clear();
+        self.supersonic.clear_entities();
+        self.set_listeners(&[]);
+        self.exterior_listener = false;
         self.sync_live.clear();
+        self.extended_overrides.clear();
     }
 
     /// Stops every voice of an entity's emitter and forgets it.
@@ -615,6 +720,8 @@ impl Audio {
             old.stop(HANDOFF);
             let asset = entry.asset.clone();
             let spec = self.replay_spec(id);
+            let rotor_shared = self.rotor_voices.get(&id).cloned();
+            let output_rate = self.mixdown().map_or(self.output_sample_rate, |j| j.sample_rate);
             let Some(track) = self.emitters.get_mut(&entity).and_then(|s| s.track.as_mut()) else {
                 if let Some(entry) = self.voices.get_mut(id) {
                     entry.virtual_cursor_secs = params.start_offset_secs;
@@ -627,7 +734,13 @@ impl Audio {
                 Some(filter) => filter,
                 None => &mut track.handle,
             };
-            match asset.play_data(&params).and_then(|data| match spec {
+            let prepared = match rotor_shared {
+                Some(shared) => Ok(crate::sound::PlayData::RotorSynth(
+                    crate::rotor_audio::RotorSynthData::new(shared, output_rate, HANDOFF),
+                )),
+                None => asset.play_data(&params),
+            };
+            match prepared.and_then(|data| match spec {
                 Some(spec) => play_wrapped(target, data, spec),
                 None => play_data_on_track(target, data),
             }) {
@@ -717,6 +830,7 @@ impl Audio {
         self.reverb.applied = None;
         self.reset_convolution_after_rebuild();
         self.reset_stretch_after_rebuild();
+        self.supersonic.reset_voices_after_rebuild();
     }
 
     // ----------------------------------------------------------------------- per-frame sync
@@ -797,6 +911,9 @@ impl Audio {
         rays.clear();
         let mut zone_layers = Vec::new();
         for update in updates {
+            if self.supersonic.is_active(update.entity) {
+                continue;
+            }
             self.autoplay(&update, sounds, cues);
             // A spectral loss (ADR-11235) replaces the obstacle amount when its fan is blocked;
             // rock thickness stays. A clear fan keeps the provider's report (ADR-11825): the
@@ -839,6 +956,7 @@ impl Audio {
         sounds: Option<&SoundAssets>,
         cues: Option<&CueAssets>,
     ) {
+        let _span = tracing::trace_span!("audio_emitter_autoplay").entered();
         let state = self.emitters.entry(update.entity).or_default();
         state.frame = update.frame;
         if update.emitter.has_cue() {
@@ -1056,6 +1174,8 @@ impl Audio {
         if !has_voices {
             return None;
         }
+        let _span = tracing::trace_span!("audio_emitter_one").entered();
+        let route_span = tracing::trace_span!("audio_emitter_route").entered();
         let listener_index = self.listener_index_for(update.frame.position);
         let (listener_entity, listener) = self.listeners[listener_index];
         let base = update.emitter;
@@ -1096,6 +1216,7 @@ impl Audio {
             .map(|o| o.apply(emitter));
         let emitter = extended.as_ref().unwrap_or(emitter);
         let spatial = spatialize(&listener, &frame, emitter);
+        drop(route_span);
         let state = self.emitters.get_mut(&update.entity)?;
         state.zone_scale = zone_scale;
         state.routed = route.is_some();
@@ -1212,6 +1333,38 @@ impl Audio {
             .collect();
         out.sort_by_key(|s| s.entity);
         out
+    }
+
+    /// How many emitter play requests [`Audio::take_emitter_play_requests`] keeps.
+    pub(crate) const EMITTER_PLAY_CAP: usize = 256;
+
+    /// Records that `entity` was asked to play. The oldest request drops past
+    /// `EMITTER_PLAY_CAP` (256).
+    pub fn note_emitter_play(&mut self, entity: Entity) {
+        if self.emitter_play_requests.len() == Self::EMITTER_PLAY_CAP {
+            self.emitter_play_requests.remove(0);
+        }
+        self.emitter_play_requests.push(entity);
+    }
+
+    /// Play requests since the last call, oldest first. The log is empty afterwards.
+    pub fn take_emitter_play_requests(&mut self) -> Vec<Entity> {
+        std::mem::take(&mut self.emitter_play_requests)
+    }
+
+    /// Loudest live voice on `entity`, in dB. `None` when that emitter has no live voice.
+    #[must_use]
+    pub fn emitter_peak_db(&self, entity: Entity) -> Option<f32> {
+        let state = self.emitters.get(&entity)?;
+        let mut peak: Option<f32> = None;
+        for id in &state.voice_ids {
+            let Some(voice) = self.voices.get(*id) else {
+                continue;
+            };
+            let db = voice.effective_volume_db();
+            peak = Some(peak.map_or(db, |best| best.max(db)));
+        }
+        peak
     }
 
     // ----------------------------------------------------------------------- reverb zones

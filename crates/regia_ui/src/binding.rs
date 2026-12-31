@@ -28,8 +28,22 @@ use crate::{UiError, text::TextSpan};
 #[cfg(test)]
 thread_local! {
     /// Reflect calls on this test thread (bindings are not formatted when the source is unchanged).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static REFLECT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Display calls on this test thread (skipped when the raw field text is unchanged).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static DISPLAY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

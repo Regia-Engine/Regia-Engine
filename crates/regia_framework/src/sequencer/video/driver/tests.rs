@@ -1185,3 +1185,56 @@ fn an_exact_scrub_during_a_pending_seek_raises_no_seek_bound_until_it_resolves()
     assert!(!status(&app, p)[0].certain);
     assert_eq!(seek_bound_issues(&app, p), 1, "a real miss is still reported");
 }
+
+/// The resync cooldown runs on the source time, which jumps back when a clip loops or the clock is
+/// scrubbed. A resync late in one pass must not switch drift correction off for the next ones.
+#[test]
+fn drift_correction_survives_a_loop_wrap() {
+    let bytes = clip(120, 60).to_webm();
+    let mut app = app_with(&[(CLIP, bytes.clone())]);
+    app.insert_resource(TimeUpdateStrategy::Automatic);
+    let mut section = VideoSection::new(CLIP, 0.0, 10.0);
+    section.looping = true;
+    let p = app
+        .world_mut()
+        .spawn(external(sequence(vec![video_track("wall", vec![section])])))
+        .id();
+    set_time(&mut app, p, 0.0);
+    let media = status(&app, p)[0].media.expect("a session");
+    let options = SessionOptions::default();
+    let mut session = Session::open(std::io::Cursor::new(bytes), &options, None).expect("opens");
+    let info = session.info().clone();
+    let FeedPoll::Frame(first) = session.poll(true) else {
+        panic!("a first picture");
+    };
+    let feed = StalledFeed {
+        first: Some(first),
+        seeks: Arc::new(AtomicU64::new(0)),
+    };
+    app.world_mut()
+        .get_mut::<VideoPlayerState>(media)
+        .expect("session")
+        .core_mut()
+        .open(
+            Box::new(feed),
+            info,
+            ClockMode::External,
+            LoopMode::Off,
+            false,
+            0.0,
+        );
+    let mut resyncs_at = |t: f64| {
+        set_time(&mut app, p, t);
+        status(&app, p)[0].resyncs
+    };
+    assert_eq!(resyncs_at(0.1), 0);
+    assert_eq!(resyncs_at(0.4), 1);
+    assert_eq!(resyncs_at(1.5), 2, "late in the first pass");
+    assert_eq!(resyncs_at(2.05), 2, "the clip wraps");
+    assert_eq!(
+        resyncs_at(2.5),
+        2,
+        "the wrap itself repositioned: still cooling down"
+    );
+    assert_eq!(resyncs_at(3.2), 3, "a second into the second pass");
+}

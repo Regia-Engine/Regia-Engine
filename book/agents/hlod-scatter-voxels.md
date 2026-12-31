@@ -103,3 +103,52 @@ Bounds measured by the tests (lavapipe, fixed camera): a cell's voxel proxy cove
 proxy pixel lies more than a voxel diagonal outside them, and the covered area is at most the trees' grown by one
 voxel edge (1.72 times the trees' for sparse crowns at 450 m: the proxy reads fuller than the trees far away). The
 proxy shadow bound (within 4 screen pixels of the full-detail caster's shadow) has a test that has not run yet.
+
+## Canopy skin
+
+`StreamAssets::scatter_proxy_shape` is `Boxes` unless a host asks for `Skin` (ADR-16415). Boxes stay the default.
+A skin is a cooked mesh at `hlod/<node>/skin`, not a new renderer: the HLOD step spawns `HlodProxyMesh` and
+`HlodCanopySkin`, and that marker satisfies the node's voxel residency. `world.hlod_proxy` names it on the voxel
+object as `shape` (`boxes` or `skin`). `assets.voxel_far` reports `proxy_shape: boxes` for a voxel proxy; the skin's
+shape is the HLOD node's, because the skin is a mesh.
+
+The `.wvoxels` table is format v2. A v1 table loads as boxes. `regia upgrade-project` rewrites it. The cook warns
+`stream_hlod_skin_over_budget` and keeps boxes for a node whose skin is empty or has more than twice that node's
+exposed box faces. A skin file larger than the box file, or an extract longer than 1.5 times the voxel step, is
+logged and still ships when the triangle budget holds.
+
+Coverage bars on the same 450 m readback as the box test: sparse crowns cover at most 1.25 times the trees, and a
+dense crown covers every tree pixel within one pixel. The box test and its bars are unchanged.
+
+## Canopy crowns
+
+`ScatterProxyShape::Crowns` (ADR-16649) is opt-in as the skin is. The cook simplifies each source mesh to one hull and
+a trunk, 22 to 72 triangles, and writes the node's trees as instances of them at `hlod/<node>/crowns` (format
+`canopy-crowns`, `docs/formats/canopy-crowns.md`). The runtime expands the file into one mesh when it loads, so a node
+is still one draw. `world.hlod_proxy` reports `shape: crowns`, and `voxels` and `voxel_size_m` still describe the voxel
+proxy the node was measured against.
+
+A node ships the finest hulls that draw no more triangles than its boxes, in a file no larger than theirs. When none
+fits (a parent node of a large forest, or very dense scatter) the node keeps its boxes. The cook raises one
+`stream_hlod_crowns_over_budget` warning per level, with the number of leaf nodes that kept boxes and the first one's
+sizes; the log names every node, parents too, at info level.
+
+How much of the boxes' luminance change at the switch is left (RTX 5080, 2560×1440, mean over the pixels either draws,
+lower is better, the bar is 0.7):
+
+| Trees | Noon | Morning |
+|---|---|---|
+| Solid crowns | 0.23 | 0.27 |
+| 70 alpha-tested leaf cards each | 0.55 to 0.59 | 0.78 to 0.82 |
+
+The range is against boxes with the crowns' matte surface and with the default material the runtime gives them. The hull
+of a leaf-card tree has the right outline and mean color, but a smooth lit and dark side where the cards are lit one by
+one. Boxes stay the default for that reason; look at your own trees in low sun before you choose crowns.
+
+The hulls are fitted to views near the horizon. A mesh with several separate crowns becomes one hull, and a view from
+high above shows a coarser outline than the boxes' grid would suggest.
+
+A build that does not know shape 2 refuses the whole voxel table and draws the level without scatter proxies, so cook
+crowns only for hosts of the same build.
+
+A node that ships a skin or crowns has no voxel proxy, so the far canopy medium (ADR-16450) gets no density from it.

@@ -58,7 +58,8 @@ fn not_installed() -> RpcError {
 }
 
 /// Runs a `ui.*` method through the registered host.
-pub(crate) fn dispatch(world: &mut World, method: &str, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn dispatch(world: &mut World, method: &str, params: &Value) -> Result<Value, RpcError> {
     let host = world
         .get_resource::<UiAgentHost>()
         .copied()
@@ -133,6 +134,7 @@ pub(crate) fn dispatch_theme(world: &mut World, method: &str, params: &Value) ->
         if !permissions.allows(crate::schema::Permission::Assets) {
             return Err(permissions.denied_error(crate::schema::Permission::Assets));
         }
+        crate::scope::check_caller_permission(world, method, crate::schema::Permission::Assets)?;
     }
     // Without the world's device the UI side opens a headless one for the preview; a host that
     // opened no GPU on purpose refuses first (ADR-5180).
@@ -199,7 +201,8 @@ fn finish_preview(world: &World, out: &mut Value) -> Result<(), RpcError> {
 /// A `wait_until` / `play.expect` atom `{ "predicate": "ui.node_exists" | "ui.node_state" |
 /// "ui.theme_generation", ... }`: `Ok((holds, detail))`, or `Err` when it cannot be evaluated at
 /// all.
-pub(crate) fn predicate(world: &mut World, name: &str, atom: &Value) -> Result<(bool, String), String> {
+#[doc(hidden)]
+pub fn predicate(world: &mut World, name: &str, atom: &Value) -> Result<(bool, String), String> {
     // `play.expect` / `play.wait_until` are read-only: only the read predicates may reach the host
     // (the theme generation of book/agents/ui-theme.md among them, ADR-1384), never `ui.click` /
     // `ui.focus` / `ui.type` / `ui.set_value` / `ui.layers` / `ui.theme_select`.
@@ -444,6 +447,13 @@ mod tests {
 
     thread_local! {
         /// `ui.theme_preview` calls that reached the UI side, whose preview opens a device.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static PREVIEWS_ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
@@ -523,5 +533,37 @@ mod tests {
             world_click(&mut world, &json!([1, 2])).expect("echo")["params"],
             json!([1, 2])
         );
+    }
+
+    /// Persisting a theme writes a project file: a tool scope or profile without `assets` is
+    /// refused before the host runs.
+    #[test]
+    fn persisting_a_theme_needs_the_callers_own_assets_permission() {
+        use crate::schema::Permission;
+        let mut world = World::new();
+        world.insert_resource(UiAgentHost::new(echo));
+        let persist = json!({ "persist": true });
+        dispatch_theme(&mut world, "ui.theme_set", &persist).expect("the master agent");
+        let scope = |permissions: &[Permission]| {
+            crate::scope::AgentCaller(std::sync::Arc::new(crate::scope::ToolScope::new(
+                "painter",
+                permissions.iter().copied(),
+                vec!["ui.*".into()],
+            )))
+        };
+        world.insert_resource(scope(&[
+            Permission::Read,
+            Permission::Play,
+            Permission::EditScene,
+        ]));
+        let refused = dispatch_theme(&mut world, "ui.theme_set", &persist).expect_err("no assets");
+        assert_eq!(refused.code, protocol::PERMISSION_DENIED);
+        assert_eq!(
+            refused.data.expect("data")["code"],
+            crate::scope::TOOL_SCOPE_DENIED
+        );
+        dispatch_theme(&mut world, "ui.theme_set", &json!({ "persist": false })).expect("no file is written");
+        world.insert_resource(scope(&[Permission::Read, Permission::Assets]));
+        dispatch_theme(&mut world, "ui.theme_set", &persist).expect("the scope has assets");
     }
 }

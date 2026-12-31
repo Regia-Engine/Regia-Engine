@@ -50,7 +50,7 @@ impl ImportReports {
     #[must_use]
     pub fn load(cache_dir: &Path) -> Self {
         let path = cache_dir.join(IMPORT_REPORTS_FILE);
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = regia_asset::cook_set::read(&path) else {
             return Self::new();
         };
         match serde_json::from_slice::<ImportReports>(&bytes) {

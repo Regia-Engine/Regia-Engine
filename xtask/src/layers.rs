@@ -61,25 +61,64 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         "regia_nav_det" => Layer::Foundation,
         // Spec 122 § 1: integer voxel fields; no dependency on any other Regia crate (ADR-8116).
         "regia_voxel_core" => Layer::Foundation,
+        // ADR-17180: the Alembic reader and writer; no Regia crate, so an out-of-process tool links it without the engine.
+        "regia_alembic" => Layer::Foundation,
         // ADR-14443: feel recordings and tolerance comparison; serde and ron only, no ECS, GPU or platform crate.
         "regia_feel" => Layer::Foundation,
+        // ADR-16640: design tokens, type scale, icon and font bytes; no Regia crate, no UI library by default.
+        "regia_style" => Layer::Foundation,
+        // Live dials. tracing only unless the ecs feature is on (ADR-16389).
+        "regia_tune" => Layer::Foundation,
+        // Digest pins for build scripts and xtask; no Regia dependency, and never in a game (ADR-16774).
+        "regia_pins" => Layer::Foundation,
         "regia_platform" | "regia_dlss" | "regia_xess" | "regia_web_bridge" => Layer::Platform,
+        // Third-party crates only, no engine crate (ADR-16806).
+        "regia_dylib_platform" => Layer::Platform,
         // Spec 141 § 4: the browser worker-job seam; no Regia crate, so any runtime layer may use it.
         "regia_web_jobs" => Layer::Platform,
         "regia_scene" | "regia_asset" | "regia_input" => Layer::World,
         "regia_render" | "regia_physics" | "regia_audio" | "regia_animation" | "regia_ui"
         | "regia_terrain" | "regia_pick" | "regia_vfx" | "regia_nav" | "regia_matgraph" | "regia_pt"
         | "regia_2d" | "regia_net" | "regia_xr" | "regia_world" | "regia_fluid" | "regia_viewer"
-        | "regia_looks" | "regia_viewer_view" | "regia_viewer_pack" | "regia_gen" => Layer::Systems,
-        "regia_framework" | "regia_agent" | "regia_steam" | "regia_ai" | "regia_crash" | "regia_quick"
-        | "regia_telemetry" | "regia_procgen" | "regia_media" | "regia_script_lua" | "regia_configurator"
-        | "regia_web" | "regia_web_game" | "regia_update" => Layer::Gameplay,
-        "regia" | "regia_dylib" => Layer::Umbrella,
+        | "regia_looks" | "regia_viewer_view" | "regia_viewer_pack" | "regia_gen" | "regia_handoff" => {
+            Layer::Systems
+        }
+        // Spec 146: tier-1 GPU physics; its GPU features draw through the renderer and the particle passes (ADR-15690).
+        "regia_phys_gpu" => Layer::Systems,
+        "regia_framework"
+        | "regia_agent"
+        | "regia_agent_core"
+        | "regia_agent_content"
+        | "regia_agent_play"
+        | "regia_agent_render"
+        | "regia_agent_sim"
+        | "regia_agent_world"
+        | "regia_steam"
+        | "regia_ai"
+        | "regia_crash"
+        | "regia_quick"
+        | "regia_telemetry"
+        | "regia_procgen"
+        | "regia_media"
+        | "regia_script_lua"
+        | "regia_configurator"
+        | "regia_web"
+        | "regia_web_game"
+        | "regia_update" => Layer::Gameplay,
+        // Spec 143 § 4.2: the gameplay kit, beside `regia_ai` whose tasks and inbox it uses (ADR-15278).
+        "regia_kit" => Layer::Gameplay,
+        "regia" | "regia_internal" | "regia_dylib" => Layer::Umbrella,
         "regia_asset_pipeline" | "regia_templates" | "regia_release_chunks" | "render_lab" => Layer::Pipeline,
         "regia_cli" | "regia_editor" => Layer::Tools,
+        // ADR-15799: the show-your-work presenter is a desktop egui component that any desktop app mounts;
+        // in the tools layer, no runtime crate or sample can depend on it.
+        "regia_presenter" => Layer::Tools,
         "regia_project_upgrade" => Layer::Pipeline,
-        "regia_test_utils" | "regia_net_soak" => Layer::TestOnly,
+        "regia_test_utils" | "regia_net_soak" | "regia_perf_contract" => Layer::TestOnly,
         "xtask" => Layer::Automation,
+        // Compiles Pipeline-generated programs and compares them with the runtime.
+        "regia_eject_proof" => Layer::TestOnly,
+        "regia_mesh_bool" => Layer::Foundation,
         "hello_window"
         | "hello_window_android"
         | "dedicated_server"
@@ -90,7 +129,9 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         | "ui_gallery_android"
         | "audio_lab"
         | "anim_lab"
+        | "army_bench"
         | "crowd_lab"
+        | "beach_lab"
         | "terrain_lab"
         | "procgen_common"
         | "procgen_roads"
@@ -121,14 +162,21 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         | "flight_lab"
         | "bike_lab"
         | "hud_draw2d"
-        | "lockstep_toy" => Layer::Sample,
+        | "lockstep_toy"
+        | "handoff_demo"
+        | "handoff_demo_android"
+        | "companion_app"
+        | "companion_app_android"
+        | "fps_kit"
+        | "fps_kit_android" => Layer::Sample,
+        "regia_sculpt" => Layer::Systems,
         _ => return None,
     })
 }
 
 /// `hot_fixture`'s `hot-reload` feature names the editor so a game rebuild resolves the editor's
 /// features and does not relink `regia_dylib` (specs/20 § 1). The fixture source does not
-/// reference it. The facade feature on `regia` is the project-template form of the same anchor.
+/// reference it. The `regia` facade's `hot-reload` feature names `regia_dylib`, not the editor.
 const FEATURE_ANCHOR: &[(&str, &str)] = &[("hot_fixture", "regia_editor"), ("ext_fixture", "regia_editor")];
 
 /// Dependencies between crates of the same layer that 02 § 1 allows explicitly.
@@ -150,10 +198,47 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_2d", "regia_render"),
     // Material graphs compile to the forward pass's surface hook (`regia_render::surface_graph`).
     ("regia_matgraph", "regia_render"),
+    // A particle emitter draws its billboards with a cooked particle-domain material graph (ADR-16099).
+    ("regia_vfx", "regia_matgraph"),
+    // GPU bodies are drawn from the solver's own buffers, without a CPU copy (spec 146, ADR-15690).
+    ("regia_phys_gpu", "regia_render"),
+    ("regia_phys_gpu", "regia_vfx"),
     // The reference path tracer reads the renderer's extracted frame and the terrain map (specs/27 § 1.1).
     ("regia_pt", "regia_render"),
     ("regia_pt", "regia_terrain"),
-    ("regia_dylib", "regia"),
+    ("regia_dylib", "regia_internal"),
+    ("regia", "regia_internal"),
+    ("regia", "regia_dylib"),
+    // The agent server re-exports its protocol core (ADR-17672).
+    ("regia_agent", "regia_agent_core"),
+    // The method crates per area: the server links them, they use the core (ADR-17672).
+    ("regia_agent", "regia_agent_content"),
+    ("regia_agent_content", "regia_agent_core"),
+    ("regia_agent", "regia_agent_play"),
+    ("regia_agent_play", "regia_agent_core"),
+    ("regia_agent", "regia_agent_render"),
+    ("regia_agent_render", "regia_agent_core"),
+    ("regia_agent", "regia_agent_sim"),
+    ("regia_agent_sim", "regia_agent_core"),
+    ("regia_agent", "regia_agent_world"),
+    ("regia_agent_world", "regia_agent_core"),
+    // What the server's edges below allow, for the area crate that holds the methods.
+    ("regia_agent_content", "regia_framework"),
+    ("regia_agent_content", "regia_configurator"),
+    ("regia_agent_content", "regia_telemetry"),
+    ("regia_agent_content", "regia_crash"),
+    ("regia_agent_content", "regia_update"),
+    ("regia_agent_play", "regia_framework"),
+    ("regia_agent_play", "regia_procgen"),
+    ("regia_agent_play", "regia_media"),
+    ("regia_agent_render", "regia_framework"),
+    ("regia_agent_sim", "regia_framework"),
+    ("regia_agent_sim", "regia_ai"),
+    ("regia_agent_sim", "regia_procgen"),
+    ("regia_agent_world", "regia_framework"),
+    ("regia_agent_world", "regia_ai"),
+    ("regia_agent_world", "regia_procgen"),
+    ("regia_agent_world", "regia_quick"),
     // The agent server exposes framework tools (scripts, cameras, settings, sim bridge) — ADR-018.
     ("regia_agent", "regia_framework"),
     // The agent server reports the quick draw layer (`quick.draw_list`, the `QuickDraw` predicate).
@@ -167,6 +252,9 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_agent", "regia_ai"),
     // Smart objects v2 match slots by gameplay tags (`regia_framework::tags`, spec 39 § 2).
     ("regia_ai", "regia_framework"),
+    // The gameplay kit's actions are `BtTask`s and its components raise events into the logic inbox
+    // (spec 143 § 4.2, ADR-15278).
+    ("regia_kit", "regia_ai"),
     // The agent server exposes procedural generators and graphs (`procgen.*`, specs/62 § 9, ADR-1596).
     ("regia_agent", "regia_procgen"),
     // Steam is an optional crate (the `steam` feature of the facade): it registers `steam.status` on the
@@ -213,12 +301,21 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_fluid", "regia_physics"),
     // Physics v2 ragdoll bridge maps `regia_animation::Skeleton` and `Pose` to core ragdolls (ADR-14307).
     ("regia_physics", "regia_animation"),
+    // Collision-aware convex decomposition uses capped plane clipping from `regia_gen` (ADR-15487).
+    ("regia_physics", "regia_gen"),
     // The lockstep world geometry calls the lockstep kit's libm trig and `det_*` min/max/clamp (ADR-8166).
     ("regia_world_geom", "regia_detsim"),
     // The lattice ground answers the physics core's shared terrain trait (`geom::TerrainHeight`, ADR-14207).
     ("regia_world_geom", "regia_phys_core"),
+    // With `d2_voxels` the world geometry cooks and queries the integer voxel field (spec 122 § 11, ADR-16872).
+    ("regia_world_geom", "regia_voxel_core"),
     // The lockstep kit re-exports the physics core's math, FP guard, state codec and word mix (ADR-14144).
     ("regia_detsim", "regia_phys_core"),
+    // The physics core and the lockstep kit declare their live dials; the dial registry is a leaf crate with no
+    // workspace dependency (specs/146). The drivetrain, hull and aim dials are plain data packs without its
+    // `ecs` feature (ADR-16406).
+    ("regia_phys_core", "regia_tune"),
+    ("regia_detsim", "regia_tune"),
     // ECS-free match rules use the lockstep tick constants (ADR-8239).
     ("regia_rules", "regia_detsim"),
     // The deterministic navigation takes the lockstep kit's math, `det_*` extrema and golden harness, and the
@@ -231,6 +328,8 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_project_upgrade", "regia_asset_pipeline"),
     ("regia_project_upgrade", "regia_templates"),
     ("regia_project_upgrade", "regia_release_chunks"),
+    // The editor mounts the show-your-work presenter (ADR-15799, ADR-16639).
+    ("regia_editor", "regia_presenter"),
 ];
 
 /// External crates that must never be compiled into a runtime crate (06 § 7), plus tokio/rmcp (no async
@@ -277,6 +376,8 @@ const ALLOWED_RUNTIME_EDGES: &[(&str, &str)] = &[
     // It links neither `regia_ui` nor `regia_render`; games still may not reach egui.
     ("product_viewer", "egui"),
     ("product_viewer", "egui-wgpu"),
+    // LAN bundle discovery is the fallback when no QR address answers (ADR-16512). Other runtime crates stay forbidden.
+    ("regia_handoff", "mdns-sd"),
 ];
 
 /// Crates that must resolve to a single version in the runtime graph (03 § 2 coupling groups).
@@ -590,9 +691,86 @@ pub fn check_net_core_tree(tree: &Graph) -> Vec<String> {
     errors
 }
 
+/// The package and `cargo tree` arguments of the style crate's base tree (what [`check_style_tree`]
+/// reads): its default features, which are none.
+pub const STYLE_TREE: (&str, &[&str]) = ("regia_style", &[]);
+
+/// The package and `cargo tree` arguments of the style crate with its UI-library controls.
+pub const STYLE_EGUI_TREE: (&str, &[&str]) = ("regia_style", &["--features", "egui"]);
+
+/// ADR-16640: the resolved tree of `regia_style` (root = package 0) reaches no other workspace crate
+/// (so never the editor) and, unless `ui_library` is set, no egui crate and no SVG rasterizer. An app
+/// that wants the tokens, type scale and icon bytes links nothing else.
+pub fn check_style_tree(tree: &Graph, ui_library: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (reached, path) in tree.reachable(0, |_, _| false) {
+        if reached == 0 {
+            continue;
+        }
+        let dep = &tree.packages[reached];
+        // Decided by name first: the vendored egui is a path crate under the root, so the tree marks it as a
+        // workspace crate.
+        let ui_crate = runtime_forbidden(&dep.name)
+            || matches!(dep.name.as_str(), "emath" | "ecolor" | "resvg" | "usvg");
+        let rule = if ui_crate && !ui_library {
+            "a UI library only with the `egui` feature"
+        } else if dep.workspace && !ui_crate {
+            "no other workspace crate, with or without the `egui` feature"
+        } else {
+            continue;
+        };
+        errors.push(format!(
+            "regia_style reaches {}: {} (ADR-16640: {rule})",
+            dep.name,
+            tree.path_string(&path)
+        ));
+    }
+    errors
+}
+
+/// Crates `regia_script_lua --no-default-features --features <dialect>` never links (ADR-16218): the ECS library and the
+/// crates the `ecs` feature brings in, so a game that owns its simulation hosts Lua mods without them.
+pub const LUA_CORE_FORBIDDEN: &[&str] = &[
+    "regia_ecs",
+    "regia_app",
+    "regia_framework",
+    "regia_scene",
+    "regia_asset",
+    "regia_agent",
+    "regia_agent_core",
+    "regia_agent_content",
+    "regia_agent_play",
+    "regia_agent_render",
+    "regia_agent_sim",
+    "regia_agent_world",
+    "bevy_ecs",
+];
+
+/// The package and `cargo tree` arguments of the ECS-free Lua host's tree (what
+/// [`check_lua_core_tree`] reads).
+pub const LUA_CORE_TREE: (&str, &[&str]) = ("regia_script_lua", &["--no-default-features"]);
+
+/// The resolved normal + build tree of `regia_script_lua --no-default-features --features <dialect>` (root = package 0)
+/// reaches none of [`LUA_CORE_FORBIDDEN`].
+pub fn check_lua_core_tree(tree: &Graph) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (reached, path) in tree.reachable(0, |_, _| false) {
+        let dep = &tree.packages[reached];
+        if LUA_CORE_FORBIDDEN.contains(&dep.name.as_str()) {
+            errors.push(format!(
+                "regia_script_lua (--no-default-features) reaches {}: {} (ADR-16218: only the `ecs` feature may)",
+                dep.name,
+                tree.path_string(&path)
+            ));
+        }
+    }
+    errors
+}
+
 /// Crates `regia_asset_pipeline --no-default-features` never links (ADR-7972): the `https://`
 /// cache client and its TLS stack (`http_cache`), the test-only certificate generator, and the
-/// FBX, USD, SVG and Vorbis importers. A player build that cooks glTF at run time builds that way.
+/// FBX, USD, SVG and Vorbis importers, and the inference runtime of the video capture detector
+/// (ADR-17670). A player build that cooks glTF at run time builds that way.
 pub const PIPELINE_RUNTIME_FORBIDDEN: &[&str] = &[
     "ureq",
     "rustls",
@@ -603,6 +781,7 @@ pub const PIPELINE_RUNTIME_FORBIDDEN: &[&str] = &[
     "resvg",
     "usvg",
     "vorbis_rs",
+    "tract-onnx",
 ];
 
 /// Transitive rule on the resolved tree of `regia_asset_pipeline --no-default-features`.
@@ -623,7 +802,20 @@ pub fn check_pipeline_runtime_tree(tree: &Graph) -> Vec<String> {
 
 /// Adds the versions of coupled crates in one runtime crate's resolved tree to `into`.
 pub fn collect_coupled(tree: &Graph, into: &mut BTreeMap<String, BTreeSet<String>>) {
-    for reached in tree.reachable(0, skip_allowed(tree)).into_keys() {
+    let skip = skip_allowed(tree);
+    for reached in tree
+        .reachable(0, |from, to| {
+            let parent = &tree.packages[from];
+            let child = &tree.packages[to];
+            // ADR-15402: the unmodified backend isolates its math behind array boundaries.
+            skip(from, to)
+                || (parent.name == "boolmesh"
+                    && parent.version == "0.2.3"
+                    && child.name == "glam"
+                    && child.version == "0.32.1")
+        })
+        .into_keys()
+    {
         let dep = &tree.packages[reached];
         if COUPLED.contains(&dep.name.as_str()) {
             into.entry(dep.name.clone())
@@ -650,6 +842,8 @@ pub fn check_versions(versions: &BTreeMap<String, BTreeSet<String>>) -> Vec<Stri
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn base() -> (Graph, usize, usize, usize) {
@@ -733,6 +927,23 @@ mod tests {
         assert!(check_direct(&g).is_empty(), "{:?}", check_direct(&g));
         g.link(core, tu, false);
         assert!(!check_direct(&g).is_empty());
+    }
+
+    #[test]
+    fn the_presenter_is_desktop_only_and_mountable_by_the_editor() {
+        assert_eq!(layer_of("regia_presenter"), Some(Layer::Tools));
+        assert!(!Layer::Tools.ships_in_games());
+        let (mut g, _, render, editor) = base();
+        let agent = g.add("regia_agent", "0.1.0", true);
+        let presenter = g.add("regia_presenter", "0.1.0", true);
+        g.link(presenter, agent, false);
+        g.link(editor, presenter, false);
+        assert_eq!(check_direct(&g), Vec::<String>::new());
+        g.link(render, presenter, false);
+        assert_eq!(
+            check_direct(&g),
+            vec!["regia_render (Systems) must not depend on regia_presenter (Tools)"]
+        );
     }
 
     #[test]
@@ -890,6 +1101,64 @@ mod tests {
     }
 
     #[test]
+    fn the_style_tree_may_not_reach_a_workspace_crate_or_a_ui_library() {
+        let mut t = tree("regia_style");
+        let ron = t.add("ron", "0.12.0", false);
+        t.link(0, ron, false);
+        assert_eq!(check_style_tree(&t, false), Vec::<String>::new());
+
+        let egui = t.add("egui", "0.36.2", false);
+        let epaint = t.add("epaint", "0.36.2", false);
+        t.link(0, egui, false);
+        t.link(egui, epaint, false);
+        let errors = check_style_tree(&t, false);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("regia_style -> egui -> epaint")),
+            "{errors:?}"
+        );
+        assert_eq!(check_style_tree(&t, true), Vec::<String>::new());
+
+        // The vendored egui is a path crate, so its tree marks it as a workspace crate. Same rule.
+        let mut vendored = tree("regia_style");
+        let egui = vendored.add("egui", "0.36.2", true);
+        vendored.link(0, egui, false);
+        assert_eq!(check_style_tree(&vendored, false).len(), 1);
+        assert_eq!(check_style_tree(&vendored, true), Vec::<String>::new());
+
+        // A workspace crate is a finding in both trees.
+        let editor = t.add("regia_editor", "0.9.2", true);
+        t.link(0, editor, false);
+        let errors = check_style_tree(&t, true);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("regia_style reaches regia_editor"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn the_resolved_style_trees_keep_the_editor_and_egui_out() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let base = Graph::tree_offline_first(root, STYLE_TREE.0, STYLE_TREE.1).expect("style tree");
+        assert_eq!(check_style_tree(&base, false), Vec::<String>::new());
+        let controls =
+            Graph::tree_offline_first(root, STYLE_EGUI_TREE.0, STYLE_EGUI_TREE.1).expect("style egui tree");
+        assert_eq!(check_style_tree(&controls, true), Vec::<String>::new());
+        // The feature is what brings egui in, so the base check is not passing on an empty tree.
+        assert!(controls.packages.iter().any(|p| p.name == "egui"));
+        assert!(base.packages.iter().any(|p| p.name == "ron"));
+    }
+
+    #[test]
+    fn the_style_crate_is_a_foundation_crate_that_ships_in_games() {
+        assert_eq!(layer_of("regia_style"), Some(Layer::Foundation));
+        assert!(Layer::Foundation.ships_in_games());
+    }
+
+    #[test]
     fn the_net_core_tree_is_read_without_default_features() {
         assert_eq!(NET_CORE_TREE, ("regia_net", &["--no-default-features"][..]));
         for name in [
@@ -901,6 +1170,38 @@ mod tests {
         ] {
             assert!(NET_CORE_FORBIDDEN.contains(&name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_lua_core_tree_may_not_reach_an_ecs_crate() {
+        let mut t = tree("regia_script_lua");
+        for (name, workspace) in [("regia_core", true), ("regia_phys_core", true), ("mlua", false)] {
+            let dep = t.add(name, "0.5.0", workspace);
+            t.link(0, dep, false);
+        }
+        assert!(
+            check_lua_core_tree(&t).is_empty(),
+            "{:?}",
+            check_lua_core_tree(&t)
+        );
+        assert_eq!(
+            LUA_CORE_TREE,
+            ("regia_script_lua", &["--no-default-features"][..])
+        );
+        // A path to the ECS library through a core dependency is a finding with its path.
+        let core = t.add("regia_core", "0.5.0", true);
+        let bevy = t.add("bevy_ecs", "0.20.0", false);
+        t.link(core, bevy, false);
+        let ecs = t.add("regia_ecs", "0.5.0", true);
+        t.link(0, ecs, false);
+        let errors = check_lua_core_tree(&t);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("regia_script_lua -> regia_core -> bevy_ecs")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -1152,6 +1453,41 @@ mod tests {
         collect_coupled(&a, &mut versions);
         assert!(check_versions(&versions).is_empty());
         collect_coupled(&b, &mut versions);
+        assert_eq!(
+            check_versions(&versions),
+            vec!["glam resolves to 2 versions in runtime crates: 0.32.1, 0.33.12"]
+        );
+    }
+
+    #[test]
+    fn handoff_may_use_mdns_sd() {
+        // The pairing fallback is the one runtime edge (ADR-16512). Other roots stay forbidden.
+        let mut t = tree("regia_handoff");
+        let mdns = t.add("mdns-sd", "0.22.1", false);
+        t.link(0, mdns, false);
+        assert!(check_runtime_tree(&t).is_empty());
+
+        let mut other = tree("regia_scene");
+        let mdns = other.add("mdns-sd", "0.22.1", false);
+        other.link(0, mdns, false);
+        assert_eq!(check_runtime_tree(&other).len(), 1);
+    }
+
+    #[test]
+    fn boolmesh_glam_exception_does_not_hide_another_consumer() {
+        let mut graph = tree("regia_mesh_bool");
+        let backend = graph.add("boolmesh", "0.2.3", false);
+        let private_glam = graph.add("glam", "0.32.1", false);
+        let engine_glam = graph.add("glam", "0.33.12", false);
+        graph.link(0, backend, false);
+        graph.link(backend, private_glam, false);
+        graph.link(0, engine_glam, false);
+        let mut versions = BTreeMap::new();
+        collect_coupled(&graph, &mut versions);
+        assert_eq!(versions["glam"], BTreeSet::from(["0.33.12".into()]));
+        graph.link(0, private_glam, false);
+        let mut versions = BTreeMap::new();
+        collect_coupled(&graph, &mut versions);
         assert_eq!(
             check_versions(&versions),
             vec!["glam resolves to 2 versions in runtime crates: 0.32.1, 0.33.12"]

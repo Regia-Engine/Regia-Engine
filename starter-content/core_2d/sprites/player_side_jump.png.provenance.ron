@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_side_jump.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 102,
+        params_hash: "b3:5bd0981ae22428a587bc95d8587fdbc49c839245bdacdbda06c3769480e87f78",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:03642968f624d11630a1acd054cc433efc59fcb42c5589eec5f9d22d602c5378",
+)

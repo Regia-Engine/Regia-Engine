@@ -25,7 +25,7 @@ status = "planned"
 needs = ["gpu-exclusive", "partner-content"]
 results = "<scratch>>/ (sweep.csv, sweep.json, per-scene folders)"
 owner = "the maintainers"
-refs = ["ADR-199", "sprint C29 (work branch nightly-sweep adds the sub-command)", "the cron line in nightly-sweep.sh", ".github/workflows/nightly.yml player-sweep (self-hosted, off until vars.FERRITE_GPU_RUNNER=true), ADR-1379"]
+refs = ["ADR-199", "sprint C29 (work branch nightly-sweep adds the sub-command)", "the cron line in nightly-sweep.sh", ".github/workflows/nightly.yml player-sweep (self-hosted, off until vars.REGIA_GPU_RUNNER=true), ADR-1379"]
 
 [[job]]
 id = "player-sweep-four-gpu"
@@ -197,7 +197,7 @@ refs = ["ADR-296", "book/user-guide/windows.md"]
 
 [[job]]
 id = "fuzz"
-what = "Coverage-guided fuzzing of the fuzz registry under libFuzzer and ASan (ADR-2723, spec 97 section 10): every target, among them the pak reader, cooked headers, RON scene loader and save loader (docs/06 section 1), then the regia_media cargo-fuzz targets decode and opus_packet (ADR-11215). A finding is minimized into fuzz/findings/<target>/<hash>; the job fails and uploads it. Committed findings replay on stable in regia_agent/tests/fuzz_findings.rs."
+what = "Coverage-guided fuzzing of the fuzz registry under libFuzzer and ASan (ADR-2723, spec 97 section 10): every target, among them the pak reader, cooked headers, RON scene loader and save loader (docs/06 section 1), then the regia_media cargo-fuzz targets decode and opus_packet (ADR-11215) and the regia_mesh_bool targets adapter and cutters. A finding is minimized into fuzz/findings/<target>/<hash>; the job fails and uploads it. Committed findings replay on stable in regia_agent/tests/fuzz_findings.rs."
 command = "cargo xtask fuzz run-all --seconds-per-target 60 --parallel 4"
 wrapper = ".github/workflows/nightly.yml"
 host = "GitHub Actions ubuntu-24.04 with a nightly toolchain (no GPU)"
@@ -344,13 +344,25 @@ id = "binary-size"
 what = "Shipping binary size of the blank and third_person templates by crate against docs/ci/size-budgets.toml, on Linux x86_64 and Android aarch64."
 command = "cargo xtask binary-size --check && cargo xtask binary-size --check --target aarch64-linux-android"
 wrapper = "maintainer-scripts/binary-size.sh"
-host = "the build server (CPU only, two fat-LTO shipping builds per target; Android needs cargo-ndk and the NDK)"
+host = "the build server CPU (Linux; Android needs cargo-ndk and the NDK). Windows is owed (`cargo xtask binary-size --check --target x86_64-pc-windows-gnu` on mini-windows)."
 schedule = "daily 05:00"
-status = "planned"
+status = "manual"
 needs = []
 results = "the exit code and the per-crate lines on stderr; re-record with --update when growth is intended"
 owner = "the maintainers"
 refs = ["ADR-3188", "book/user-guide/binary-size.md"]
+
+[[job]]
+id = "dist-size"
+what = "Editor and engine install-archive size against docs/ci/dist-size.toml. The bar is not enforced until three recordings exist."
+command = "cargo xtask dist-size --check"
+host = "the build server CPU (Linux). Windows is owed (`cargo xtask dist-size --check --target windows` on mini-windows)."
+schedule = "daily 05:00"
+status = "manual"
+needs = []
+results = "archive bytes, unpacked bytes and the 20 largest files; `recorded, not enforced (n/3)` until three recordings"
+owner = "the maintainers"
+refs = ["ADR-16417", "book/user-guide/binary-size.md"]
 
 [[job]]
 id = "toolchain-canary"
@@ -399,6 +411,18 @@ needs = ["display"]
 results = "target/walkthrough/report.json and one log per stage and template"
 owner = "the maintainers"
 refs = ["ADR-2954", "docs/06-testing-and-ci.md section 5", "book/agents/walkthrough.md"]
+
+[[job]]
+id = "tutorial-release"
+what = "The book's editor tutorials (`sh,tutorial=<step-id>` fences) run headless with the editor and `regia` of an unpacked release, never a workspace build, each in new project, home and settings folders. A failed step is named by its id."
+command = "cargo xtask walkthrough --release <release folder>"
+host = "a Linux host with a Vulkan driver (lavapipe is enough) and the Windows build host; the Mac for the macOS archive"
+schedule = "per-tag"
+status = "manual"
+needs = []
+results = "target/tutorials/report.json (schema 2), one log per tutorial and a screenshot per failed step"
+owner = "the maintainers"
+refs = ["ADR-16894", "docs/06-testing-and-ci.md section 5", "book/agents/walkthrough.md"]
 
 [[job]]
 id = "package-smoke-windows"
@@ -508,3 +532,28 @@ needs = []
 results = "target/editor-soak/<UTC time>/ (summary.md, result.json, soak.log, monkey.log)"
 owner = "the maintainers"
 refs = ["ADR-11339", "book/agents/editor-soak.md"]
+
+[[job]]
+id = "army200-nightly"
+what = "Bench 1 of the many-unit benchmark: army_bench --headless --contract army200 three times, median of the per-run tick means against the 16.7 ms guard, median p95 and each contract window's p95, one JSON line per night. Records only; it does not gate."
+command = "bash scripts/bench/army-nightly.sh"
+wrapper = "none: the build machines nightly gate runs it after its own stages on a quiet host and copies the record"
+host = "the test machine (quiet host; loaded-host numbers are not comparable, docs/perf/army-bench.md)"
+schedule = "daily 05:00"
+status = "planned"
+needs = []
+results = "target/army-nightly/record.jsonl plus target/army-nightly/<UTC time>/ (run-N.json, run-N.log)"
+owner = "the maintainers"
+refs = ["ADR-16087", "docs/perf/army-bench.md", "book/agents/army-bench.md"]
+
+[[job]]
+id = "export-roundtrip"
+what = "Export a sample triangle to glTF, OBJ and USDA, re-import each file through the engine importers, and run gltf-validator, f3d and usdchecker as separate processes when they are installed. A missing program is a skip with the note tool missing. Not part of the merge gate."
+command = "cargo xtask export-roundtrip --out target/export-roundtrip/report.json"
+host = "the build server CPU (no GPU card)"
+schedule = "daily 04:40"
+status = "manual"
+blocking = false
+results = "target/export-roundtrip/report.json (per-format pass, skip or fail)"
+owner = "the maintainers"
+refs = ["ADR-15571", "book/how-to/export-roundtrip.md"]

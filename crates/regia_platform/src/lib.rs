@@ -45,13 +45,21 @@
 
 pub mod asset_packs;
 pub mod background;
+pub mod bonjour;
+#[doc(hidden)]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub mod build_jobs;
 /// Byte cap for the user disk cache (ADR-8011).
 pub mod cache_cap;
+/// Android companion handoff JNI bridge (spec 146, ADR-16558).
+pub mod handoff;
 // Child processes that end with their parent (play-in-editor separate processes, ADR-2682).
 pub mod child_bind;
 pub mod console_ctrl;
 pub mod crash;
 mod deliberate_exit;
+// Game controllers as evdev devices: the FreeBSD gamepad source (ADR-15360).
+pub mod evdev;
 mod events;
 #[cfg(has_window)]
 mod exit;
@@ -63,6 +71,8 @@ pub mod hid;
 mod lifecycle;
 pub mod lifecycle_drill;
 mod locale_hints;
+#[cfg(any(target_os = "ios", test))]
+mod mobile_screen;
 pub mod native_crash;
 pub mod paths;
 mod platform;
@@ -79,14 +89,21 @@ mod wide;
 mod window;
 #[cfg(has_window)]
 mod window_os;
+// Custom OS cursor images: the runner-side queue, cache and OS calls (ADR-16514).
+#[cfg(has_window)]
+mod cursor_image;
 pub mod xr;
 // The screen-reader OS bridge, platform half (ADR-1998); documented by its inner docs.
 #[cfg(feature = "accesskit-adapters")]
 pub mod accessibility;
 // Resident memory from the OS, Windows included (n150-minspec-pass, ADR-3288).
 mod process_memory;
+// File identity and hard link count behind the platform seam (ADR-16773).
+mod file_facts;
 // Whether the active network is metered (spec 40 § 2.5, ADR-7236).
 pub mod network;
+// High contrast, text size and reduced motion as the OS reports them (ADR-16831).
+mod os_accessibility;
 // File drops the windowing layer misses: Wayland data device (ADR-14937).
 pub mod os_drop;
 
@@ -99,11 +116,14 @@ mod single_instance;
 mod fast_exit;
 // Monitors, video modes and exclusive fullscreen (ADR-10274).
 mod display_modes;
+// The size of the next fullscreen or exclusive switch, per monitor (ADR-20134).
+mod output_size;
 // Cursor-grab fallback table, typed errors and effective state (ADR-11565).
 mod cursor_grab;
 // Close-on-exec for backend handles before spawn and exec (ADR-11031).
 pub mod lifeline;
 pub mod process;
+pub mod procfs;
 /// Linux window-backend preference before event-loop creation.
 pub mod window_backend;
 // Browser page lifecycle: hidden tabs, freeze, pagehide and the back/forward cache (spec 141 § 8, ADR-11335).
@@ -112,6 +132,15 @@ pub mod web_lifecycle;
 pub mod keymap;
 // Launch arguments from the Android launching intent (ADR-14499).
 pub mod launch_args;
+pub mod launch_refusal;
+pub mod open_files;
+// Skip acquire and present while a window is occluded or minimized (ADR-16437).
+mod present_skip;
+// Native OS color-scheme feed (Linux XDG Desktop Portal Settings).
+#[cfg(any(has_window, test))]
+mod system_theme;
+// The ICC color profiles installed on the machine (ADR-16019).
+pub mod icc;
 
 pub use process_memory::{
     MemoryFootprint, ProcessMemory, VmAccounting, memory_footprint, private_commit_bytes, process_memory,
@@ -120,21 +149,30 @@ pub use process_memory::{
 
 use regia_app::prelude::*;
 
+pub use file_facts::{FileFacts, FileIdentity, file_facts, path_facts, refuse_final_link};
+
 pub use deliberate_exit::{
     DeliberateExit, begin_deliberate_exit, deliberate_exit_code, finish_deliberate_exit, finish_exit,
 };
 pub use events::{
-    BackPressed, ButtonState, ClosePolicy, CursorMoved, FileDropped, ImeEvent, InputTimestamp, InputTiming,
-    InputTimingPlugin, KeyboardInput, MouseButton, MouseButtonInput, MouseMotion, MouseWheel, QuitRequest,
-    SystemThemeChanged, TouchForce, TouchInput, TouchPhase, WheelUnit, WindowCloseRequested, WindowFocused,
-    WindowResized, WindowScaleFactorChanged, input_epoch, request_quit,
+    BackPressed, ButtonState, ClosePolicy, CursorMoved, FileDropped, FocusWindow, ImeEvent, InputTimestamp,
+    InputTiming, InputTimingPlugin, KeySynthetic, KeyboardInput, MouseButton, MouseButtonInput, MouseMotion,
+    MouseWheel, NativeKeyCode, NativeKeyInput, QuitRequest, SystemThemeChanged, TextTyped, TouchForce,
+    TouchInput, TouchPhase, WheelUnit, WindowCloseRequested, WindowFocused, WindowOccluded, WindowResized,
+    WindowScaleFactorChanged, input_epoch, request_quit,
 };
 #[cfg(has_window)]
 pub use exit::{
     CleanExitReport, CleanExitSettings, DoneHook, ExitHook, ExitHooks, ExitStep, ExitStepTiming,
-    ExitWatchdog, FullscreenWindow, arm_exit_watchdog, clean_exit_progress, leave_fullscreen,
-    request_clean_exit, run_clean_exit,
+    ExitWatchdog, FullscreenWindow, GpuStageTimer, StageCapture, arm_exit_watchdog, clean_exit_progress,
+    leave_fullscreen, request_clean_exit, run_clean_exit,
 };
+#[cfg(has_window)]
+pub use exit::{
+    GPU_SHUTDOWN_STAGES, GPU_STAGE_BUFFERS, GPU_STAGE_DEVICE, GPU_STAGE_PIPELINES, GPU_STAGE_SURFACE,
+};
+#[cfg(has_window)]
+pub use exit::{set_shutdown_stage_recording, shutdown_stage_recording};
 // The clean exit's timed teardown (ADR-10973).
 #[cfg(has_window)]
 pub use exit::{SLOW_DROPS_KEPT, WORLD_REST_DROP};
@@ -164,7 +202,7 @@ pub use single_instance::{
 pub struct CleanExitInProgress;
 pub use gamepad::{
     GamepadAxis, GamepadAxisChanged, GamepadButton, GamepadButtonChanged, GamepadConnected,
-    GamepadDisconnected, GamepadMotion, RumbleRequest,
+    GamepadDisconnected, GamepadMotion, NATIVE_PAD_AXES, NativePadAxes, RumbleRequest,
 };
 // GPU worker threads the end of the process waits for (ADR-287).
 pub use gpu_worker_registry::{
@@ -177,6 +215,12 @@ pub use lifecycle::{
 };
 pub use lifecycle_drill::{LifecycleDrill, SurfaceAudit, SurfaceObservation, record_surface_observation};
 pub use locale_hints::{LOCALE_ENV, LOCALE_FLAG, LocaleHints, flag_from_args};
+#[cfg(has_window)]
+pub use os_accessibility::OsAccessibilityWatcher;
+pub use os_accessibility::{
+    MAX_OS_TEXT_SCALE, MIN_OS_TEXT_SCALE, OsAccessibility, OsAccessibilityChanged, OsAccessibilitySettings,
+    report_os_accessibility, simulate_os_accessibility,
+};
 /// The launching intent's string extras (the editor's dev launch options, ADR-8472).
 #[cfg(target_os = "android")]
 pub use platform::launch_intent_string_extra;
@@ -193,8 +237,8 @@ pub use platform::WaylandPhysicalKeyboard;
 #[cfg(target_os = "android")]
 pub use platform::{AndroidApp, AndroidAppHandle, ApkAssetMount, exit_process};
 /// Gamepad device discovery and rumble through the platform seam (Android: `InputManager` JNI;
-/// desktop: handled by gilrs in `regia_input`).
-pub use platform::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble};
+/// desktop: `regia_input`'s own backend handles it).
+pub use platform::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble, native_pad_axes};
 #[cfg(has_window)]
 pub use runner::{FocusedWindow, RunnerSettings, SoftwareRenderer, SurfacesHidden, SystemSleepStats};
 #[cfg(has_window)]
@@ -211,6 +255,7 @@ pub use services::{
 pub use services::{
     MicrophonePermission, microphone_permission, request_microphone_permission, resolve_microphone_permission,
 };
+pub use services::{PickRequest, PickResult, pick_document};
 pub use vfs::{
     DirMount, MountPoint, Vfs, VfsDirEntry, VfsError, VfsMount, VfsPath, VfsPathError, VfsReader,
     is_reserved_device_name,
@@ -227,9 +272,11 @@ pub use window::{
 // When the primary window is shown: at creation, after its first frame, or on request (ADR-11184).
 pub use window::{PrimaryWindowPresented, WindowReveal};
 // Mobile screen options: orientation, deferred edge gestures, home indicator (spec 140 § 4, § 6.1).
-pub use window::{MANIFEST_IOS_ORIENTATION, MobileScreen, ScreenOrientation};
+pub use window::{MANIFEST_IOS_ORIENTATION, MobileScreen, MobileScreenApplied, ScreenOrientation};
 // The cursor hand-over to a system overlay and its call counts (ADR-7349).
 pub use window::{CursorCalls, CursorRelease};
+// A custom OS cursor image on a window (ADR-16514).
+pub use window::{CursorImage, CursorImageError, MAX_CURSOR_IMAGE_SIZE};
 #[cfg(has_window)]
 pub use window::{DisplayHandle, WindowHandles};
 /// The OS window behind a [`Window`] entity (see [`WindowHandles`]).
@@ -245,6 +292,10 @@ pub use window::{
 pub use window::{
     ExtraWindowRefusal, ExtraWindowRefused, WINDOW_EXTRA_CREATE_FAILED, WINDOW_EXTRA_FIXED_PLATFORM,
 };
+// The OS's last occlusion report for a window.
+pub use window::WindowOcclusion;
+// Present skip while occluded or minimized, and the skipped-frame counter (ADR-16437).
+pub use present_skip::{RenderFramesSkipped, WindowMinimized, WindowPresent, apply_present_skip};
 // Monitors, video modes, exclusive fullscreen and its fallbacks (ADR-10274).
 pub use display_modes::{
     EXCLUSIVE_MODE_REFUSED, EXCLUSIVE_NO_MONITOR, EXCLUSIVE_NO_VIDEO_MODES,
@@ -254,6 +305,10 @@ pub use display_modes::{
 };
 // Monitor selection for fullscreen windows; no fullscreen request goes out without an output.
 pub use display_modes::{FULLSCREEN_NO_MONITOR, MonitorSelector, resolve_monitor};
+// The size of the next fullscreen or exclusive switch, per monitor (ADR-20134).
+pub use output_size::{
+    FullscreenOutputs, OUTPUT_SIZE_UNKNOWN, OUTPUT_SIZE_WINDOWED, OutputSize, wayland_fullscreen_extent,
+};
 // Cursor-grab fallback table, typed errors and effective state (ADR-11565).
 #[cfg(has_window)]
 pub use cursor_grab::apply_cursor_grab;
@@ -277,6 +332,15 @@ pub struct PlatformPlugin;
 impl Plugin for PlatformPlugin {
     fn build(&self, app: &mut App) {
         platform::init(app.world());
+        // `--no-update-check` on the command line or in the launch intent (ADR-16006).
+        regia_core::update_check::apply_launch_args(std::env::args().chain(launch_args::launch_args()));
+        // The soft open-files limit toward the hard limit; a limit still too low ends the start
+        // with one sentence instead of failing later on some file open (ADR-16006).
+        if let Some(refusal) = open_files::raise_at_start().refusal() {
+            refusal.report();
+            regia_core::log::flush_installed();
+            std::process::exit(launch_refusal::EXIT_LAUNCH_REFUSED);
+        }
         if !app.world().contains_resource::<Vfs>() {
             let vfs = Vfs::with_default_mounts(app.world());
             tracing::info!(target: "regia_platform", "vfs mounts: {vfs:?}");
@@ -330,7 +394,10 @@ impl Plugin for PlatformPlugin {
             registry.register::<Window>();
             registry.register::<PrimaryWindow>();
             registry.register::<Name>();
+            registry.register::<MobileScreen>();
         }
+        // The window outlives a stage change, so what it was asked for does too.
+        regia_app::stage::carry_resource::<MobileScreen>(app);
         let initial_safe_area_override = SafeAreaOverride::from_env();
         let initial_safe_area = initial_safe_area_override.0.unwrap_or_default();
         app.add_message::<LifecycleEvent>()
@@ -340,10 +407,12 @@ impl Plugin for PlatformPlugin {
             .init_resource::<SurfaceAudit>()
             .init_resource::<PlatformCaps>()
             .init_resource::<MobileScreen>()
+            .init_resource::<MobileScreenApplied>()
             .init_resource::<WindowSettings>()
             .init_resource::<CursorRelease>()
             .init_resource::<CursorCalls>()
             .init_resource::<Monitors>()
+            .init_resource::<FullscreenOutputs>()
             .init_resource::<Clipboard>()
             .insert_resource(initial_safe_area)
             .insert_resource(initial_safe_area_override)
@@ -375,11 +444,13 @@ impl Plugin for PlatformPlugin {
         // The window half: without it a headless host drives the app itself.
         #[cfg(has_window)]
         app.init_resource::<WindowHandles>()
+            .init_resource::<cursor_image::PendingCursorImages>()
             .init_resource::<PrimaryWindowPresented>()
             .init_resource::<RunnerSettings>()
             .init_resource::<SurfacesHidden>()
             .init_resource::<OccludedAcquires>()
             .init_resource::<FocusedWindow>()
+            .add_systems(PreUpdate, present_skip::poll_minimized)
             .add_systems(
                 PostUpdate,
                 (
@@ -389,6 +460,8 @@ impl Plugin for PlatformPlugin {
                     // ADR-10274: the monitor list, and the exclusive window's focus hand-back.
                     window::refresh_monitors.after(window::apply_window_changes),
                     window::exclusive_focus.after(window::apply_window_changes),
+                    // `FocusWindow` requests, after the frame's mode and size changes.
+                    window::focus_windows::<WindowHandles>.after(window::apply_window_changes),
                 ),
             )
             .set_runner(runner::run);
@@ -429,7 +502,12 @@ pub use platform::set_web_canvas;
 /// Asynchronous browser platform sources (ADR-11302).
 #[cfg(target_arch = "wasm32")]
 pub mod web {
-    pub use crate::platform::{WebFetchError, preload_web_assets};
+    pub use crate::platform::{WebFetchError, preload_web_assets, web_same_origin_dir};
+    // Streaming fetch and the Cache API store of game content (ADR-17446).
+    pub use crate::platform::{
+        WebContentEvent, WebContentFailure, WebContentSink, WebContentStore, WebFetchAbort,
+        web_fetch_content, web_page_origin,
+    };
     // Page lifecycle listeners (ADR-11335).
     pub use crate::platform::{
         install_web_page_listeners, push_web_page_event, remove_web_page_listeners, take_web_page_events,
@@ -439,6 +517,22 @@ pub mod web {
 
 /// Read-only preloaded bytes for asynchronous platform sources (ADR-11302).
 pub use vfs::PreloadedMount;
+
+/// Returns the local operating system's host name when available.
+#[must_use]
+pub fn local_host_name() -> Option<String> {
+    platform::local_host_name()
+}
+
+/// Whether a PID exists on this host. An indeterminate result cannot establish a stale project lock.
+#[must_use]
+pub fn local_process_alive(pid: u32) -> Option<bool> {
+    platform::process_alive(pid)
+}
+
+#[cfg(test)]
+#[path = "kib_ios_lifecycle_platform/tests.rs"]
+mod kib_ios_lifecycle_platform_tests;
 
 #[cfg(test)]
 mod tests {

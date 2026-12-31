@@ -239,12 +239,13 @@ next tick.
 ## 10. Dev loop: `regia server`
 
 ```
-regia server [--project DIR] [--level PATH] [--port N] [--clients N] [--agent]
+regia server [--project DIR] [--level PATH] [--port N] [--clients N] [--agent[=PORT]]
 ```
 
 - Builds the game with the `server` feature in the dev profile and runs it from the project's dev asset cache (no pak). `--clients N` also
   launches N headless clients (the client build, offscreen) that join it on loopback; this is the hook the session harness of spec 41 uses.
 - `--agent` starts the agent protocol server in the dedicated server process (dev builds only), so agents can drive it (§ 12).
+  `--agent=PORT` names its loopback port and prints the listening line of spec 23 § 2 (ADR-16022); the clients do not get the port.
 
 ## 11. Tests and acceptance
 

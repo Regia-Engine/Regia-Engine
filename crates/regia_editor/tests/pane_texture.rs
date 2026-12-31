@@ -283,6 +283,54 @@ fn a_panel_registers_rebinds_and_frees_its_native_texture_without_leaking() {
     assert_eq!((stats.live, stats.registered, stats.freed), (0, 2, 2));
 }
 
+/// A hidden main window (ADR-16811): its panes submit no picture, whatever the number of UI passes,
+/// keep the last one registered, and draw again on the first frame after the window comes back.
+#[test]
+fn a_hidden_window_renders_no_pane_and_resumes_with_its_picture() {
+    use regia_editor::window_visibility::MainPanesPaused;
+
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let mut world = world();
+    world.insert_resource(camera());
+    let textures = PaneTextures::new(PanePath::Gpu);
+    world.insert_resource(textures.clone());
+    let mut renderer = egui_renderer(&device);
+    let ctx = egui::Context::default();
+    let mut state = ViewportPanelState::default();
+    let mut frame = |world: &mut World| {
+        let mut out = panel_frame(&ctx, world, &device, &mut state, egui::vec2(400.0, 260.0));
+        out.textures_delta.clear();
+        textures.apply(&mut EguiNative {
+            renderer: &mut renderer,
+            device: &device.device,
+        });
+        user_ids(&out)
+    };
+    frame(&mut world);
+    let shown = frame(&mut world);
+    assert_eq!(shown.len(), 1, "the pane paints its picture");
+    let before = textures.stats();
+
+    world.insert_resource(MainPanesPaused(true));
+    for tick in 0..10 {
+        assert!(frame(&mut world).is_empty(), "tick {tick} draws no picture");
+    }
+    let hidden = textures.stats();
+    assert_eq!(hidden.frames, before.frames, "nothing was submitted while hidden");
+    assert_eq!((hidden.live, hidden.freed), (1, 0), "the last picture is kept");
+
+    world.insert_resource(MainPanesPaused(false));
+    assert_eq!(
+        frame(&mut world),
+        shown,
+        "the first visible frame has the picture"
+    );
+    assert_eq!(textures.stats().frames, before.frames + 1);
+}
+
 #[test]
 fn the_cpu_path_is_the_fallback_and_frees_every_slot() {
     let _gpu = SERIAL_GPU

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "net_game/assets/thumbnail.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 1004,
+        params_hash: "b3:7ad8f0ba0250410743223f2c7e46762bc53c34e83e6d40522e154ddfe2b697c7",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:34abe670cba26e7f096bf1608bcfc8ae9f0c26705268e879de97e8592a6ca0ba",
+)

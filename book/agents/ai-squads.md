@@ -254,8 +254,9 @@ the file adds a spacing scale and a fill order. The scale multiplies every offse
 declaration order; otherwise it lists every slot name once, and a lower rank wins a distance tie.
 
 `ai.formation_set` with `shape` set to `ring`, `line` or `wedge` installs that built-in preset (the first ring,
-the first line row, or the first four wedge rows) and assigns by cost. `asset` is a path to a `.formation.ron`
-file. Pass one of the two, not both. `ai.formation_get` reads the shape, the asset path, the slots and who stands
+the first line row, or the first four wedge rows) and assigns by cost. `asset` is the path of a `.formation.ron`
+file in the project, at most 1 MiB. A path that is absolute, has `..` or leads out through a link is refused
+(`path_outside_project`), and one that names no readable file is `invalid_asset`. Pass one of the two, not both. `ai.formation_get` reads the shape, the asset path, the slots and who stands
 where.
 
 A slot with a role tag takes only a member whose `AiSquadMember.role` equals that tag. An untagged slot takes

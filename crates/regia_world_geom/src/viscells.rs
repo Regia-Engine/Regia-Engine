@@ -593,7 +593,7 @@ fn on_portal(p: [f64; 3], quad: &[[f64; 3]; 4]) -> bool {
     dist2_point_quad(p, *quad) <= PORTAL_SEAL_MM * PORTAL_SEAL_MM
 }
 
-fn zone_contains(zone: &CookedZoneShape, p: [f64; 3]) -> bool {
+pub(crate) fn zone_contains(zone: &CookedZoneShape, p: [f64; 3]) -> bool {
     match *zone {
         CookedZoneShape::OrientedBox {
             center_mm,

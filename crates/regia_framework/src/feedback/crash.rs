@@ -100,13 +100,19 @@ pub fn crash_dir() -> Option<PathBuf> {
     with_context(|c| c.dir.clone())
 }
 
-/// Installs the crash-bundle panic hook, chaining to the previous hook. Idempotent.
+/// Installs the crash-bundle panic hook, chaining to the previous hook. Idempotent. A panic of a
+/// device-lost listener, which is caught, writes no bundle: it would take the slot of the
+/// device-lost bundle that follows within 5 s.
 pub fn install_crash_hook() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if regia_render::gpu_health::catching_listener_panic() {
+            previous(info);
+            return;
+        }
         let message = info
             .payload()
             .downcast_ref::<&str>()

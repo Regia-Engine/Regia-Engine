@@ -10,15 +10,13 @@
 
 use std::time::{Duration, Instant};
 
-use rapier3d::dynamics::RigidBodyHandle as RapierBody;
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
-use regia_physics::convert::{from_rapier_pose, from_rapier_vec3};
 use regia_physics::vehicle::{VehicleConfig, VehicleController, VehicleInput, VehiclePlugin, spawn_vehicle};
 use regia_physics::{
-    Collider, ColliderShape, Joint, JointKind, JointNoContacts, PhysicsPlugin, PhysicsWorld, QueryFilter,
-    RigidBody, RigidBodyHandle, ShapeAxis, Velocity, WorldQueries,
+    BodyHandle, Collider, ColliderShape, Joint, JointKind, JointNoContacts, PhysicsPlugin, PhysicsWorld,
+    QueryFilter, RigidBody, ShapeAxis, Velocity, WorldQueries,
 };
 use regia_scene::Transform;
 
@@ -273,33 +271,28 @@ impl Run {
         }
     }
 
-    /// The rapier handle of each entity that has a body.
-    fn handles(&self, entities: &[Entity]) -> Vec<RapierBody> {
+    /// The body handle of each entity that has a body.
+    fn handles(&self, entities: &[Entity]) -> Vec<BodyHandle> {
         entities
             .iter()
-            .filter_map(|entity| self.app.world().get::<RigidBodyHandle>(*entity))
-            .map(RigidBodyHandle::to_handle)
+            .filter_map(|entity| self.app.world().get::<BodyHandle>(*entity).copied())
             .collect()
     }
 
     /// World positions of `handles`, written into `out`.
-    fn positions(&self, handles: &[RapierBody], out: &mut Vec<Vec3>) {
+    fn positions(&self, handles: &[BodyHandle], out: &mut Vec<Vec3>) {
         let physics = self.physics();
         out.clear();
-        out.extend(handles.iter().filter_map(|handle| {
-            physics
-                .bodies
-                .get(*handle)
-                .map(|body| from_rapier_pose(body.position()).0)
-        }));
+        out.extend(
+            handles
+                .iter()
+                .filter_map(|handle| physics.body_pose(*handle).map(|(t, _)| t)),
+        );
     }
 
     /// World pose of one body, `None` when it is gone.
-    fn pose(&self, handle: RapierBody) -> Option<(Vec3, Quat)> {
-        self.physics()
-            .bodies
-            .get(handle)
-            .map(|body| from_rapier_pose(body.position()))
+    fn pose(&self, handle: BodyHandle) -> Option<(Vec3, Quat)> {
+        self.physics().body_pose(handle)
     }
 
     /// [`count_fell_through`] on this run's plate.
@@ -784,7 +777,7 @@ impl JointError {
 
     /// Records every joint's limit excess and the distance between its two anchors in world
     /// space after step `step` of `steps`. A joint whose body is gone is skipped.
-    fn record(&mut self, run: &Run, joints: &[RagdollJoint<RapierBody>], step: u64, steps: u64) {
+    fn record(&mut self, run: &Run, joints: &[RagdollJoint<BodyHandle>], step: u64, steps: u64) {
         for joint in joints {
             let (Some((child_at, child_rot)), Some((parent_at, parent_rot))) =
                 (run.pose(joint.child), run.pose(joint.parent))
@@ -831,15 +824,15 @@ impl JointError {
     }
 }
 
-fn joint_handles(run: &Run, ragdolls: &RagdollJoints) -> Vec<RagdollJoint<RapierBody>> {
+fn joint_handles(run: &Run, ragdolls: &RagdollJoints) -> Vec<RagdollJoint<BodyHandle>> {
     ragdolls
         .joints
         .iter()
         .filter_map(|joint| {
             let world = run.app.world();
             Some(RagdollJoint {
-                child: world.get::<RigidBodyHandle>(joint.child)?.to_handle(),
-                parent: world.get::<RigidBodyHandle>(joint.parent)?.to_handle(),
+                child: *world.get::<BodyHandle>(joint.child)?,
+                parent: *world.get::<BodyHandle>(joint.parent)?,
                 basis: joint.basis,
                 limits: joint.limits,
                 anchor: joint.anchor,
@@ -945,8 +938,8 @@ fn run_ragdoll_impact(scene: Scene, steps: u64) -> SceneReport {
     let physics = run.physics();
     let (approach_min, approach_max) = segments
         .iter()
-        .filter_map(|handle| physics.bodies.get(*handle))
-        .map(|body| f64::from(-from_rapier_vec3(body.linvel()).z))
+        .filter_map(|handle| physics.body_velocity(*handle))
+        .map(|(linvel, _)| f64::from(-linvel.z))
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
             (lo.min(v), hi.max(v))
         });

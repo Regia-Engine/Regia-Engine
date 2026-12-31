@@ -115,7 +115,7 @@ const HEIGHTFIELD_LINES: usize = 48;
 const GRID_HALF_EXTENT: i32 = 10;
 
 /// The overlay names the runtime `seeing.screenshot` draws.
-pub const RUNTIME_OVERLAYS: &[&str] = &["colliders", "light_radii", "bounds", "grid"];
+pub const RUNTIME_OVERLAYS: &[&str] = &["colliders", "light_radii", "bounds", "grid", "agent_changes"];
 
 /// Overlay names that need editor state; the runtime answers `F0013` with reason
 /// `overlay_needs_editor` for them.
@@ -671,6 +671,76 @@ pub fn hull_labels(world: &World) -> Vec<OverlayLabel> {
     out
 }
 
+/// Wire boxes for [`crate::agent_outline::AgentChangeOutline`].
+///
+/// Each listed entity with a [`GlobalTransform`] contributes the 12 edges of a 1 m box centered
+/// on that translation. The current turn uses `turn_color`; earlier session touches use
+/// `earlier_color`. A disabled or missing resource contributes nothing. An id that is also in
+/// the current turn is not drawn again in the fainter set.
+pub fn agent_change_segments(world: &World) -> Vec<OverlaySegment> {
+    let Some(outline) = world.get_resource::<crate::agent_outline::AgentChangeOutline>() else {
+        return Vec::new();
+    };
+    if !outline.enabled {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut drawn = std::collections::BTreeSet::new();
+    for bits in &outline.turn {
+        push_agent_box(world, *bits, outline.turn_color, &mut drawn, &mut out);
+    }
+    for bits in &outline.earlier {
+        push_agent_box(world, *bits, outline.earlier_color, &mut drawn, &mut out);
+    }
+    out
+}
+
+fn push_agent_box(
+    world: &World,
+    bits: u64,
+    color: [u8; 4],
+    drawn: &mut std::collections::BTreeSet<u64>,
+    out: &mut Vec<OverlaySegment>,
+) {
+    if !drawn.insert(bits) || out.len() >= MAX_SEGMENTS {
+        return;
+    }
+    let Some(entity) = Entity::try_from_bits(bits) else {
+        return;
+    };
+    let Some(global) = world.get::<GlobalTransform>(entity) else {
+        return;
+    };
+    let center = global.translation();
+    if !center.is_finite() {
+        return;
+    }
+    const HALF: f32 = 0.5;
+    let min = center - Vec3::splat(HALF);
+    let max = center + Vec3::splat(HALF);
+    let corner = |i: usize| {
+        Vec3::new(
+            if i & 1 == 0 { min.x } else { max.x },
+            if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z },
+        )
+    };
+    for i in 0..8usize {
+        for bit in [1usize, 2, 4] {
+            if i & bit == 0 && out.len() < MAX_SEGMENTS {
+                let (a, b) = (corner(i), corner(i | bit));
+                if a.is_finite() && b.is_finite() {
+                    out.push(OverlaySegment {
+                        a: a.to_array(),
+                        b: b.to_array(),
+                        color,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// The segments of the named runtime overlays ([`RUNTIME_OVERLAYS`]), in the order given.
 /// Unknown names are the caller's to refuse first.
 pub fn segments_for(world: &World, names: &[&str]) -> Vec<OverlaySegment> {
@@ -681,6 +751,7 @@ pub fn segments_for(world: &World, names: &[&str]) -> Vec<OverlaySegment> {
             "light_radii" => light_radius_segments(world),
             "bounds" => bounds_segments(world),
             "grid" => grid_segments(),
+            "agent_changes" => agent_change_segments(world),
             _ => Vec::new(),
         };
         out.extend(more.into_iter().take(MAX_SEGMENTS.saturating_sub(out.len())));
@@ -711,6 +782,8 @@ pub struct OverlayView {
     pub eye: [f32; 3],
     /// A point the camera looks at.
     pub target: [f32; 3],
+    /// Up direction of the picture (+Y without roll).
+    pub up: [f32; 3],
     /// Vertical field of view, radians.
     pub fov_y: f32,
     /// Near plane distance, meters.
@@ -726,6 +799,7 @@ impl OverlayView {
         Self {
             eye: camera.eye,
             target: camera.target,
+            up: camera.up,
             fov_y: camera.fov_y,
             near: camera.near,
             far: camera.far,
@@ -737,7 +811,7 @@ impl OverlayView {
     fn clip_from_world(&self, width: u32, height: u32) -> (Mat4, Mat4, f32) {
         let eye = Vec3::from_array(self.eye);
         let target = Vec3::from_array(self.target);
-        let view = regia_render::view_math::look_at_view(eye, target, Vec3::Y);
+        let view = regia_render::view_math::look_at_view(eye, target, Vec3::from_array(self.up));
         let (fov_y, near, far) = regia_render::view_math::usable_projection(self.fov_y, self.near, self.far);
         let aspect = width.max(1) as f32 / height.max(1) as f32;
         let projection = regia_core::glam::camera::rh::proj::directx::perspective(fov_y, aspect, near, far);
@@ -1052,6 +1126,7 @@ mod tests {
         OverlayView {
             eye: [0.0, 0.0, 5.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 0.9,
             near: 0.1,
             far: 100.0,

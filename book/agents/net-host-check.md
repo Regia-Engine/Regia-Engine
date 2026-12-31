@@ -34,8 +34,8 @@ Each check:
 |---|---|
 | `label`, `relay`, `join_code` | The label it was published under, the relay, the join code (or `null`). |
 | `mapping` | `mapper` (`pcp`, `nat_pmp` or `upnp`), `external` (the public address clients use), `internal_port`, `lifetime_s` (0: a permanent UPnP mapping), `renewals`; `null` without a mapping. |
-| `mapping_error` | Why there is no mapping: `port_map_refused` (a gateway answered and refused), `port_map_unavailable` (no gateway answered, or none was found), `port_map_lapsed` (renewals failed until the lifetime ran out; the host keeps trying), `port_map_off` (a local relay), `port_map_disabled` (the dedicated host ran with `--no-port-map`, N-19, ADR-10069); `null` while the race runs or with a mapping. |
-| `reachable` | `checking`; `reachable` (the probe arrived); `unreachable` (the relay sent it four times and nothing arrived within 1 s of the last); `no_mapping`; `relay_cannot_probe` (the relay has no probe port); `relay_no_answer` (four requests, no acknowledgement); `relay_too_old` (a relay older than protocol 3). |
+| `mapping_error` | Why there is no mapping: `port_map_refused` (a gateway answered and refused), `port_map_unavailable` (no gateway answered, or none was found), `port_map_lapsed` (renewals failed until the lifetime ran out; the host keeps trying), `port_map_off` (a local relay), `port_map_disabled` (the dedicated host ran with `--no-port-map` or `server.toml` v5 `[net] port_mapping = false`, N-19, ADR-10069, ADR-15967); `null` while the race runs or with a mapping. |
+| `reachable` | `checking`; `reachable` (the probe arrived); `reachable_same_ip` (the probe arrived from the relay's own control IP when a distinct secondary probe IP was required, RFC 5780 § 4.4); `unreachable` (the relay sent it four times and nothing arrived within 1 s of the last); `no_mapping`; `relay_cannot_probe` (the relay has no probe port); `relay_no_answer` (four requests, no acknowledgement); `relay_too_old` (a relay older than protocol 3). |
 | `uplink_bytes_per_second` | The measured uplink toward the relay; `null` until a sample. |
 | `uplink_end` | `running`, `full_pipe` (the estimate is the uplink), `capped` (time or byte cap first: the uplink is at least the estimate), `relay_no_answer`, `relay_too_old`; `null` when the measurement does not run. |
 | `per_client_bytes_per_second` | The budget the estimate divides by. |
@@ -65,10 +65,12 @@ Each check:
 - `unreachable` with a mapping: the router granted the mapping but something in front of it (a
   second NAT, a carrier-grade NAT, a firewall) drops inbound UDP. Clients still join by code through
   hole punching or the relay.
-- Limit: the relay has one IP. Behind a NAT that filters by address only (not port), the probe also
-  passes through the NAT's own state toward the relay, so `reachable` then means "a new client from
-  the relay's address would get in", which a second relay address would be needed to tell apart
-  (RFC 5780 § 4.4).
+- Distinct-IP probe (RFC 5780 § 4.4, ADR-15967): when the relay binds its probe socket on a secondary
+  IP (`RelayServer::bind_with_probe_ip` or `with_probe_socket`), `ProbeHello` arrives from that
+  secondary IP through `relay_split` and proves an open port forward even behind an
+  address-dependent-filtering NAT. When the relay has only one IP and the host sets
+  `RelayRegistrar::set_require_distinct_probe_ip(true)`, a probe from the relay's control IP settles
+  as `reachable_same_ip` instead of `reachable` to flag the address-only filtering ambiguity.
 - `estimated_clients` is the uplink alone: CPU, the per-host relay caps
   (`caps.max_clients_per_host` in `net.relay_status`) and the game's own rate can bind first.
 

@@ -18,17 +18,13 @@ fn compute_skinning_matches_the_vertex_path_on_the_fox() {
             return;
         }
     };
+    // The model is on this machine: one that does not load is a failure, with or without an adapter.
+    let mut scene =
+        load_gltf_model_with_view(&path, LabView::ModelPortrait, Some(("Walk", 0.5))).expect("Fox loads");
     let device = match RenderDevice::headless() {
         Ok(d) => d,
         Err(err) => {
             eprintln!("skip compute_skinning_fox: {err}");
-            return;
-        }
-    };
-    let mut scene = match load_gltf_model_with_view(&path, LabView::ModelPortrait, Some(("Walk", 0.5))) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("skip compute_skinning_fox: load failed: {err}");
             return;
         }
     };

@@ -166,7 +166,7 @@ fn source_names_are_lowercase() {
     assert_eq!(RefreshPeriodSource::Monitor.as_str(), "monitor");
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 #[test]
 fn driver_times_are_placed_on_the_instant_timeline() {
     let now = Instant::now() + Duration::from_secs(10);

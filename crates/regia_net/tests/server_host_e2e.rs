@@ -428,6 +428,31 @@ fn a_session_server_joins_by_code_reports_health_and_drains_to_exit_0() {
     }
     assert_eq!(code, Some(ExitCode::Ok), "drained and stopped");
     assert_eq!(host.state(), HostState::Stopped);
+    // The drain told the client why on the reliable channel before the host stopped: the client
+    // ends with the typed reason, not a silence timeout.
+    for _ in 0..30 {
+        if matches!(client.state(), ClientSessionState::Disconnected(Some(_))) {
+            break;
+        }
+        client.advance_manual_clock(16);
+        client.update();
+    }
+    let ClientSessionState::Disconnected(Some(reason)) = client.state() else {
+        panic!(
+            "the client was not told the server is going: {:?}",
+            client.state()
+        );
+    };
+    assert_eq!(reason.code(), "server_shutting_down");
+    let left = client.take_client_events();
+    assert!(
+        left.iter().any(|e| matches!(
+            e,
+            regia_net::session::lifecycle::ClientSessionEvent::Disconnected { reason }
+                if reason.code() == "server_shutting_down"
+        )),
+        "the client's events carry the reason: {left:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -715,4 +740,120 @@ fn the_console_revokecode_withdraws_the_join_code() {
         .expect_err("the withdrawn code resolved");
     assert_eq!(err.code(), "join_refused", "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child side of `a_panicking_server_writes_a_crash_record_and_exits_70`: only acts with the
+/// variable set (its value is the server directory).
+const CRASH_CHILD_ENV: &str = "REGIA_TEST_SERVER_CRASH_CHILD";
+
+fn crash_build_id() -> String {
+    "e2e-build+abc.dev".to_owned()
+}
+
+// Ignored: on its own it has nothing to check. The parent test runs it with `--ignored`.
+#[test]
+#[ignore = "the child process of a_panicking_server_writes_a_crash_record_and_exits_70"]
+fn server_crash_child() {
+    let Some(dir) = std::env::var_os(CRASH_CHILD_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let clock = TestClock::new();
+    let mut host = host(&dir, &[], &clock);
+    let mut game = SessionOnlyGame::new(NetSession::default());
+    game.clock = Some(clock.clone());
+    host.start(&mut game, HostTransport::UdpAnyPort).expect("start");
+    regia_net::server_host::install_panic_exit(dir.join("logs"), crash_build_id);
+    for _ in 0..5 {
+        assert_eq!(host.run_once(&mut game), None);
+    }
+    panic!("a deliberate crash after 5 ticks");
+}
+
+/// A panic in a running server writes `logs/server-crash-<ms>.txt` and a `server crash:` stderr
+/// line with the build id, uptime, live connections and last tick, then exits 70 (not 101 and not
+/// an abort), so a supervisor restarts it.
+#[test]
+fn a_panicking_server_writes_a_crash_record_and_exits_70() {
+    let dir = unique_temp_dir("crash");
+    write(&dir.join("server.toml"), &toml(""));
+    let exe = std::env::current_exe().expect("test binary");
+    let out = std::process::Command::new(exe)
+        .args([
+            "server_crash_child",
+            "--exact",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(CRASH_CHILD_ENV, &dir)
+        .output()
+        .expect("child runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{:?}\n{stderr}", out.status);
+    let records: Vec<PathBuf> = std::fs::read_dir(dir.join("logs"))
+        .expect("log dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(regia_net::server_host::CRASH_RECORD_PREFIX))
+        })
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = std::fs::read_to_string(&records[0]).expect("record");
+    for want in [
+        "server crash: build=e2e-build+abc.dev ",
+        " live_connections=0 ",
+        " host_started=true ",
+        " exit=70",
+        "server_host_e2e.rs:",
+    ] {
+        assert!(record.contains(want), "{want:?} not in {record}");
+    }
+    assert!(record.contains(" uptime_s="), "{record}");
+    let last_tick: u64 = record
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("last_tick="))
+        .and_then(|v| v.parse().ok())
+        .expect("last_tick field");
+    assert!(last_tick >= 5, "five ticks ran before the panic: {record}");
+    // The panic message stays out of the record (it may carry player data).
+    assert!(!record.contains("deliberate"), "{record}");
+    assert!(
+        stderr.contains(record.trim()),
+        "stderr lacks the record line:\n{stderr}"
+    );
+}
+
+/// A goodbye with a reason code this build does not know (a newer server's) does not decode; the
+/// client core then ends with `malformed_packet` (`SessionClient::receive`), which is a final
+/// disconnect, not a drop that enters the reconnect grace and retries.
+#[test]
+fn an_unknown_disconnect_reason_fails_safe() {
+    use regia_net::session::proto::{DISCONNECT_CODES, DisconnectReason, SessionMsg};
+    let shutting = SessionMsg::Goodbye(DisconnectReason::ServerShuttingDown)
+        .encode()
+        .expect("encode");
+    let timeout = SessionMsg::Goodbye(DisconnectReason::Timeout)
+        .encode()
+        .expect("encode");
+    assert_eq!(shutting.len(), timeout.len());
+    let at: Vec<usize> = (0..shutting.len())
+        .filter(|&i| shutting[i] != timeout[i])
+        .collect();
+    assert_eq!(
+        at.len(),
+        1,
+        "one byte holds the reason code: {shutting:?} {timeout:?}"
+    );
+    assert!(matches!(
+        SessionMsg::decode(&shutting),
+        Ok(SessionMsg::Goodbye(DisconnectReason::ServerShuttingDown))
+    ));
+    let mut unknown = shutting.clone();
+    unknown[at[0]] = u8::try_from(DISCONNECT_CODES.len()).expect("fits") + 7;
+    assert!(SessionMsg::decode(&unknown).is_err());
+    assert!(!DisconnectReason::MalformedPacket.enters_grace());
+    assert!(DisconnectReason::from_code("a_reason_from_the_future", "").is_none());
 }

@@ -19,23 +19,98 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Frame, RELAY_ALLOCATE_REQUEST_BYTES, RELAY_ALLOCATION_KEY_BYTES, RELAY_BIND_KEY_BYTES,
-    RELAY_BIND_REPLACE_IDLE_MS, RELAY_COOKIE_BYTES, RELAY_FLOW_IDLE_MS, RELAY_FORWARD_BYTES_PER_SECOND,
-    RELAY_HOST_BYTES_PER_SECOND, RELAY_MAX_ALLOCATIONS, RELAY_MAX_ALLOCATIONS_PER_IP,
-    RELAY_MAX_CLIENTS_PER_HOST, RELAY_PROTOCOL_VERSION, RELAY_REFRESH_REQUEST_BYTES, RelayCore, RelayError,
-    RelayTag, control_v, frame,
+    Frame, RELAY_ALLOCATE_REQUEST_BYTES, RELAY_ALLOCATION_BYTES_PER_SECOND, RELAY_ALLOCATION_KEY_BYTES,
+    RELAY_BIND_KEY_BYTES, RELAY_BIND_REPLACE_IDLE_MS, RELAY_COOKIE_BYTES, RELAY_FLOW_IDLE_MS,
+    RELAY_FORWARD_BYTES_PER_SECOND, RELAY_HOST_BYTES_PER_SECOND, RELAY_MAX_ALLOCATIONS,
+    RELAY_MAX_ALLOCATIONS_PER_IP, RELAY_MAX_CLIENTS_PER_HOST, RELAY_MAX_LOBBIES_PER_IP,
+    RELAY_PROTOCOL_VERSION, RELAY_REFRESH_REQUEST_BYTES, RELAY_SOURCE_REQUEST_BURST,
+    RELAY_SOURCE_REQUESTS_PER_SECOND, RelayCore, RelayError, RelayRoute, RelayTag, control_v, frame,
 };
 use crate::addr_block::AddrBlock;
+use crate::fast_map::FastMap;
 use crate::handshake::{decode_addr, encode_addr};
 use crate::wire::{WireReader, constant_time_eq};
 
 /// Cookie context of an `Allocate` (a `Register` uses 0).
-const COOKIE_ALLOCATE: u64 = 1;
+pub(super) const COOKIE_ALLOCATE: u64 = 1;
+/// At a cap, how long a client must be quiet, and how long its host must have gone on sending to
+/// other clients without sending to it, before its allocation may go to a new client: ten keepalive
+/// intervals, so a peer the host dropped frees its allocation well before the client-only
+/// threshold.
+const RELAY_RECLAIM_FLOW_IDLE_MS: u64 = 1_000;
 /// Cookie context of a `Refresh`; the allocation port is mixed in above it.
 const COOKIE_REFRESH: u64 = 2 << 16;
 
-/// Operator settings of a relay's allocations (spec 120 § 10.6). Every cap answers
-/// [`super::RelayReply::Full`] with its value when reached.
+/// The caps a relay enforces (spec 120 § 10.6, ADR-16964), without the port settings of
+/// [`RelayConfig`]. Build a relay with them through `RelayConfig::from(limits)` or
+/// [`RelayConfig::with_limits`]:
+///
+/// ```
+/// use regia_net::relay::{RelayConfig, RelayCore, RelayLimits};
+///
+/// let limits = RelayLimits {
+///     max_clients_per_host: 128,
+///     ..RelayLimits::default()
+/// };
+/// let relay = RelayCore::with_config(1, [7; 32], RelayConfig::from(limits));
+/// assert_eq!(relay.relay_config().limits(), limits);
+/// ```
+///
+/// Every value is a hard cap: a source or a host over it is refused or dropped, whatever the rest
+/// of the relay is doing. In the byte and request rates `0` means no limit; in the counts it means
+/// none are allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelayLimits {
+    /// Relayed clients one host may have at once (default
+    /// [`RELAY_MAX_CLIENTS_PER_HOST`](super::RELAY_MAX_CLIENTS_PER_HOST)). Size it for players,
+    /// spectators and the reconnects that race an expiring allocation.
+    pub max_clients_per_host: u32,
+    /// Allocations one source IP (or IPv6 /64) may hold at once (default
+    /// [`RELAY_MAX_ALLOCATIONS_PER_IP`](super::RELAY_MAX_ALLOCATIONS_PER_IP)).
+    pub max_allocations_per_ip: u32,
+    /// Lobbies one source IP (or IPv6 /64) may hold at once (default
+    /// [`RELAY_MAX_LOBBIES_PER_IP`](super::RELAY_MAX_LOBBIES_PER_IP)).
+    pub max_lobbies_per_ip: u32,
+    /// Control requests one source IP (or IPv6 /64) may make per second (default
+    /// [`RELAY_SOURCE_REQUESTS_PER_SECOND`](super::RELAY_SOURCE_REQUESTS_PER_SECOND)).
+    pub source_requests_per_second: u32,
+    /// Control requests one source may make at once before the rate holds it (default
+    /// [`RELAY_SOURCE_REQUEST_BURST`](super::RELAY_SOURCE_REQUEST_BURST)); `0` is two seconds of
+    /// the rate.
+    pub source_request_burst: u32,
+    /// Bytes per second one direction of a protocol 1 flow forwards, and its burst (default
+    /// [`RELAY_FORWARD_BYTES_PER_SECOND`](super::RELAY_FORWARD_BYTES_PER_SECOND)).
+    pub flow_bytes_per_second: u64,
+    /// Bytes per second one direction of one allocation forwards, and its burst (default
+    /// [`RELAY_ALLOCATION_BYTES_PER_SECOND`](super::RELAY_ALLOCATION_BYTES_PER_SECOND)).
+    pub allocation_bytes_per_second: u64,
+    /// Bytes per second one host's allocations forward together, both directions (default
+    /// [`RELAY_HOST_BYTES_PER_SECOND`](super::RELAY_HOST_BYTES_PER_SECOND)).
+    pub host_bytes_per_second: u64,
+    /// Bytes per second every allocation of the relay forwards together (default `0`, no cap).
+    pub relay_bytes_per_second: u64,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            max_clients_per_host: RELAY_MAX_CLIENTS_PER_HOST,
+            max_allocations_per_ip: RELAY_MAX_ALLOCATIONS_PER_IP,
+            max_lobbies_per_ip: RELAY_MAX_LOBBIES_PER_IP,
+            source_requests_per_second: RELAY_SOURCE_REQUESTS_PER_SECOND,
+            source_request_burst: RELAY_SOURCE_REQUEST_BURST,
+            flow_bytes_per_second: RELAY_FORWARD_BYTES_PER_SECOND,
+            allocation_bytes_per_second: RELAY_ALLOCATION_BYTES_PER_SECOND,
+            host_bytes_per_second: RELAY_HOST_BYTES_PER_SECOND,
+            relay_bytes_per_second: 0,
+        }
+    }
+}
+
+/// Operator settings of a relay (spec 120 § 10.6): its port pool and its caps
+/// ([`RelayLimits`] holds the caps alone). An allocation cap answers [`super::RelayReply::Full`]
+/// with its value when reached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RelayConfig {
@@ -44,13 +119,24 @@ pub struct RelayConfig {
     pub allocation_ports: u16,
     /// First allocation port; `0` lets the system pick each one.
     pub allocation_port_base: u16,
-    /// Relayed clients one host may have at once (default 40: a partner game runs 16 per player host and
-    /// 32, later 40, per community dedicated server).
+    /// Relayed clients one host may have at once (default 64: a 40-player match, its spectators
+    /// and the reconnects that race an expiring allocation).
     pub max_clients_per_host: u32,
-    /// Allocations one source IP (or IPv6 /64) may hold at once (default 8).
+    /// Allocations one source IP (or IPv6 /64) may hold at once (default 64).
     pub max_allocations_per_ip: u32,
+    /// Lobbies one source IP (or IPv6 /64) may hold at once (default 32).
+    pub max_lobbies_per_ip: u32,
+    /// Control requests one source IP (or IPv6 /64) may make per second (default 128; `0` is no
+    /// limit). [`RelayCore::set_source_rate`] replaces it.
+    pub source_requests_per_second: u32,
+    /// Control requests one source may make at once before the rate holds it (default 256; `0` is
+    /// two seconds of the rate).
+    pub source_request_burst: u32,
+    /// Bytes per second one direction of a protocol 1 flow forwards, and its burst (default
+    /// 16 MiB/s; `0` is no limit).
+    pub flow_bytes_per_second: u64,
     /// Bytes per second one direction of one allocation forwards, and its burst (default
-    /// 4 MiB/s, the protocol 1 flow rate).
+    /// 4 MiB/s; `0` is no limit).
     pub allocation_bytes_per_second: u64,
     /// Bytes per second one host's allocations forward together, both directions (default
     /// 64 MiB/s).
@@ -61,14 +147,52 @@ pub struct RelayConfig {
 
 impl Default for RelayConfig {
     fn default() -> Self {
+        Self::from(RelayLimits::default())
+    }
+}
+
+impl From<RelayLimits> for RelayConfig {
+    /// The default port pool under `limits`.
+    fn from(limits: RelayLimits) -> Self {
         Self {
             allocation_ports: RELAY_MAX_ALLOCATIONS as u16,
             allocation_port_base: 0,
-            max_clients_per_host: RELAY_MAX_CLIENTS_PER_HOST,
-            max_allocations_per_ip: RELAY_MAX_ALLOCATIONS_PER_IP,
-            allocation_bytes_per_second: RELAY_FORWARD_BYTES_PER_SECOND,
-            host_bytes_per_second: RELAY_HOST_BYTES_PER_SECOND,
-            relay_bytes_per_second: 0,
+            max_clients_per_host: limits.max_clients_per_host,
+            max_allocations_per_ip: limits.max_allocations_per_ip,
+            max_lobbies_per_ip: limits.max_lobbies_per_ip,
+            source_requests_per_second: limits.source_requests_per_second,
+            source_request_burst: limits.source_request_burst,
+            flow_bytes_per_second: limits.flow_bytes_per_second,
+            allocation_bytes_per_second: limits.allocation_bytes_per_second,
+            host_bytes_per_second: limits.host_bytes_per_second,
+            relay_bytes_per_second: limits.relay_bytes_per_second,
+        }
+    }
+}
+
+impl RelayConfig {
+    /// These port settings under `limits`.
+    #[must_use]
+    pub fn with_limits(self, limits: RelayLimits) -> Self {
+        Self {
+            allocation_ports: self.allocation_ports,
+            allocation_port_base: self.allocation_port_base,
+            ..Self::from(limits)
+        }
+    }
+
+    /// The caps alone.
+    pub fn limits(&self) -> RelayLimits {
+        RelayLimits {
+            max_clients_per_host: self.max_clients_per_host,
+            max_allocations_per_ip: self.max_allocations_per_ip,
+            max_lobbies_per_ip: self.max_lobbies_per_ip,
+            source_requests_per_second: self.source_requests_per_second,
+            source_request_burst: self.source_request_burst,
+            flow_bytes_per_second: self.flow_bytes_per_second,
+            allocation_bytes_per_second: self.allocation_bytes_per_second,
+            host_bytes_per_second: self.host_bytes_per_second,
+            relay_bytes_per_second: self.relay_bytes_per_second,
         }
     }
 }
@@ -104,7 +228,8 @@ pub struct RelayStatus {
     pub host_rate_dropped: u64,
     /// Datagrams dropped because the relay was over its total allocation rate.
     pub relay_rate_dropped: u64,
-    /// Datagrams to an allocation port from an address with no permission there.
+    /// Datagrams to an allocation port from an address with no permission there, and datagrams on
+    /// a protocol 1 flow that carried a message only the relay may send.
     pub permission_dropped: u64,
     /// `Refresh` requests whose key matched neither side.
     pub refresh_refused: u64,
@@ -112,10 +237,19 @@ pub struct RelayStatus {
     pub refreshed: u64,
     /// `Allocate` requests refused by a cap.
     pub full_refused: u64,
+    /// Allocations released early so a new client fit under a cap: their client side had been
+    /// quiet for `RELAY_BIND_REPLACE_IDLE_MS` (it left or lost its link), or for 1 s while the host
+    /// went on sending to its other clients and not to this one (the host dropped that peer).
+    #[serde(default)]
+    pub reclaimed: u64,
     /// Requests answered `VersionTooOld` or `VersionTooNew`.
     pub version_refused: u64,
     /// Control requests dropped by the per-source limit.
     pub rate_limited: u64,
+    /// Forwards and answers the relay's sockets did not take (a full send buffer or a send
+    /// error). Counted by [`RelayServer`](super::RelayServer); a bare core reports 0.
+    #[serde(default)]
+    pub send_dropped: u64,
 }
 
 /// Token bucket of one rate (`0` is no limit).
@@ -155,6 +289,17 @@ impl Bucket {
 enum Side {
     Client,
     Host,
+}
+
+/// Which allocations a cap counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CapScope {
+    /// One host's clients (`RelayConfig::max_clients_per_host`).
+    Host(SocketAddr),
+    /// One source block's allocations (`RelayConfig::max_allocations_per_ip`).
+    Block(AddrBlock),
+    /// The whole port pool.
+    Pool,
 }
 
 /// One client's allocation.
@@ -234,13 +379,15 @@ pub struct RelayAllocationView {
 struct HostShare {
     clients: u32,
     bytes: Bucket,
+    /// When the host last sent to any of its clients.
+    sent_ms: u64,
 }
 
 /// The allocation tables of a [`RelayCore`].
 #[derive(Debug)]
 pub(super) struct Allocations {
     config: RelayConfig,
-    table: HashMap<u16, Allocation>,
+    table: FastMap<u16, Allocation>,
     /// `(registered host, client key) -> port`.
     by_client: HashMap<(SocketAddr, [u8; RELAY_ALLOCATION_KEY_BYTES]), u16>,
     hosts: HashMap<SocketAddr, HostShare>,
@@ -253,6 +400,11 @@ pub(super) struct Allocations {
     global: Bucket,
     key_secret: [u8; 32],
     next_key: u64,
+    /// Whether the caps an unproved `Allocate` met hold a reclaimable allocation, by scope, as
+    /// found at `full_checked_ms`. An unproved sender may be forged, so it must not be able to
+    /// buy a table scan with every datagram.
+    full_checked: HashMap<Vec<CapScope>, bool>,
+    full_checked_ms: u64,
     pub(super) status: RelayStatus,
 }
 
@@ -261,7 +413,7 @@ impl Allocations {
         let global = Bucket::new(config.relay_bytes_per_second, 0);
         Self {
             config,
-            table: HashMap::new(),
+            table: FastMap::default(),
             by_client: HashMap::new(),
             hosts: HashMap::new(),
             per_ip: HashMap::new(),
@@ -271,12 +423,21 @@ impl Allocations {
             global,
             key_secret: blake3::derive_key("regia_net relay host key v2", secret),
             next_key: 0,
+            full_checked: HashMap::new(),
+            full_checked_ms: 0,
             status: RelayStatus::default(),
         }
     }
 
     pub(super) fn config(&self) -> &RelayConfig {
         &self.config
+    }
+
+    /// Records the control limit [`RelayCore::set_source_rate`] put in place, so the reported
+    /// config is the one in force.
+    pub(super) fn set_source_rate(&mut self, per_second: u32) {
+        self.config.source_requests_per_second = per_second;
+        self.config.source_request_burst = per_second.saturating_mul(2);
     }
 
     /// Stops reserving a port for a client key that does not already hold one.
@@ -313,6 +474,77 @@ impl Allocations {
             }
         }
         self.free.push_back(port);
+    }
+
+    /// Every cap a new allocation for `host` from source block `block` would go over, in the order
+    /// a refusal names them: the host's clients, the block's allocations, the pool.
+    fn caps_reached(&self, host: SocketAddr, block: AddrBlock) -> Vec<(u32, CapScope)> {
+        let config = &self.config;
+        let mut caps = Vec::new();
+        if self.hosts.get(&host).map_or(0, |s| s.clients) >= config.max_clients_per_host {
+            caps.push((config.max_clients_per_host, CapScope::Host(host)));
+        }
+        if self.per_ip.get(&block).copied().unwrap_or(0) >= config.max_allocations_per_ip {
+            caps.push((config.max_allocations_per_ip, CapScope::Block(block)));
+        }
+        if self.free.is_empty() {
+            caps.push((self.known.len() as u32, CapScope::Pool));
+        }
+        caps
+    }
+
+    /// Whether the host dropped the client of `a`: it has forwarded to it, the client has been
+    /// quiet for [`RELAY_RECLAIM_FLOW_IDLE_MS`], and the host went on sending to its other clients
+    /// for that long without sending to this one. A host sends every live peer state or keepalives
+    /// several times a second. A host that is silent toward all of its clients is stalled, or its
+    /// path is, and says nothing about any one of them.
+    fn host_dropped(&self, a: &Allocation, now_ms: u64) -> bool {
+        let host_sent_ms = self.hosts.get(&a.lobby_host).map_or(0, |s| s.sent_ms);
+        a.bytes_to_client > 0
+            && now_ms.saturating_sub(a.client_sent_ms) >= RELAY_RECLAIM_FLOW_IDLE_MS
+            && host_sent_ms.saturating_sub(a.host_sent_ms) >= RELAY_RECLAIM_FLOW_IDLE_MS
+    }
+
+    /// The allocation inside every scope in `caps` whose client is gone, so its port may go to a
+    /// new client. A client is gone when [`Allocations::host_dropped`] says so, or when it has been
+    /// quiet for [`RELAY_BIND_REPLACE_IDLE_MS`]. A client its host dropped goes first, because the
+    /// host may still hold a place for a client that only went quiet; then the one quiet longest;
+    /// then the lower port, so the choice does not depend on table order. Releasing it lowers every
+    /// reached count by one, so no cap is exceeded.
+    fn reclaimable(&self, caps: &[(u32, CapScope)], now_ms: u64) -> Option<u16> {
+        self.table
+            .iter()
+            .filter(|(_, a)| {
+                caps.iter().all(|(_, scope)| match *scope {
+                    CapScope::Host(host) => a.lobby_host == host,
+                    CapScope::Block(block) => a.block == block,
+                    CapScope::Pool => true,
+                })
+            })
+            .filter_map(|(port, a)| {
+                let dropped = self.host_dropped(a, now_ms);
+                let quiet = now_ms.saturating_sub(a.client_sent_ms) >= RELAY_BIND_REPLACE_IDLE_MS;
+                (dropped || quiet).then_some((!dropped, a.client_sent_ms, *port))
+            })
+            .min()
+            .map(|(_, _, port)| port)
+    }
+
+    /// Whether [`Allocations::reclaimable`] finds an allocation for `caps`, scanning the table at
+    /// most once per reached set of caps and millisecond. The answer only chooses between a
+    /// challenge and `Full`; a proved request scans again before anything is released.
+    fn may_reclaim(&mut self, caps: &[(u32, CapScope)], now_ms: u64) -> bool {
+        if self.full_checked_ms != now_ms {
+            self.full_checked.clear();
+            self.full_checked_ms = now_ms;
+        }
+        let scopes: Vec<CapScope> = caps.iter().map(|(_, scope)| *scope).collect();
+        if let Some(&known) = self.full_checked.get(&scopes) {
+            return known;
+        }
+        let found = self.reclaimable(caps, now_ms).is_some();
+        self.full_checked.insert(scopes, found);
+        found
     }
 
     /// Drops allocations whose two sides were both quiet for [`RELAY_FLOW_IDLE_MS`].
@@ -383,6 +615,17 @@ impl RelayCore {
     /// Ports with an allocation, in no particular order.
     pub fn live_allocation_ports(&self) -> Vec<u16> {
         self.alloc.table.keys().copied().collect()
+    }
+
+    /// Replaces `out` with the ports that hold an allocation, reusing its storage.
+    pub(super) fn fill_live_allocation_ports(&self, out: &mut Vec<u16>) {
+        out.clear();
+        out.extend(self.alloc.table.keys().copied());
+    }
+
+    /// True when `port` holds an allocation.
+    pub(super) fn has_allocation(&self, port: u16) -> bool {
+        self.alloc.table.contains_key(&port)
     }
 
     /// Every allocation with its addresses and the bytes it forwarded each way, by port.
@@ -467,7 +710,10 @@ impl RelayCore {
         if host == from {
             return refusal(RelayError::NotAHost, from);
         }
-        if !constant_time_eq(&lobby.bind_key, &bind_key) {
+        // The lobby's half of the key; the other half is bound to the address that looked it up,
+        // and a NAT may have moved the client since. The cookie proves this address.
+        let half = super::RELAY_LOBBY_KEY_BYTES;
+        if !constant_time_eq(&lobby.bind_key[..half], &bind_key[..half]) {
             return refusal(RelayError::BadKey, from);
         }
         let proved = cookie.is_some_and(|c| self.cookies.verify(from, COOKIE_ALLOCATE, &c, now_ms).is_some());
@@ -500,24 +746,34 @@ impl RelayCore {
             self.alloc.status.full_refused += 1;
             return full(self.alloc.known.len() as u32, from);
         }
-        let config = &self.alloc.config;
         let block = AddrBlock::of(from.ip());
-        let cap = if self.clients_of(host) >= config.max_clients_per_host {
-            Some(config.max_clients_per_host)
-        } else if self.alloc.per_ip.get(&block).copied().unwrap_or(0) >= config.max_allocations_per_ip {
-            Some(config.max_allocations_per_ip)
-        } else if self.alloc.free.is_empty() {
-            Some(self.alloc.known.len() as u32)
-        } else {
-            None
-        };
-        if let Some(cap) = cap {
-            self.alloc.status.full_refused += 1;
-            return full(cap, from);
+        // A cap counts only clients that are still there: an allocation whose client is gone (a
+        // live one sends at least a keepalive every 100 ms, see `Allocations::reclaimable`) is
+        // reclaimed for this request instead of refusing it. Under join and
+        // leave churn the departed clients' allocations would otherwise hold the cap until the
+        // idle expiry, and refuse valid joins below the host's real player count.
+        let mut reclaim = None;
+        let caps = self.alloc.caps_reached(host, block);
+        if let Some(&(cap, _)) = caps.first() {
+            let fits = if proved {
+                reclaim = self.alloc.reclaimable(&caps, now_ms);
+                reclaim.is_some()
+            } else {
+                self.alloc.may_reclaim(&caps, now_ms)
+            };
+            if !fits {
+                self.alloc.status.full_refused += 1;
+                return full(cap, from);
+            }
         }
-        // Nothing is reserved for an address that has not proved it can read this.
+        // Nothing is reserved, and nothing reclaimed, for an address that has not proved it can
+        // read this.
         if !proved {
             return ask(self);
+        }
+        if let Some(port) = reclaim {
+            self.alloc.release(port);
+            self.alloc.status.reclaimed += 1;
         }
         let Some(port) = self.alloc.free.pop_front() else {
             return full(0, from);
@@ -550,6 +806,7 @@ impl RelayCore {
             .or_insert(HostShare {
                 clients: 0,
                 bytes: Bucket::new(host_rate, now_ms),
+                sent_ms: now_ms,
             })
             .clients += 1;
         *self.alloc.per_ip.entry(block).or_insert(0) += 1;
@@ -595,18 +852,33 @@ impl RelayCore {
         datagram: &[u8],
         now_ms: u64,
     ) -> Vec<(Vec<u8>, SocketAddr)> {
+        self.route_allocation(port, from, datagram, now_ms)
+            .into_datagrams(datagram)
+    }
+
+    /// [`RelayCore::handle_allocation`] without copying a forwarded datagram: the permitted
+    /// peer's datagram comes back as [`RelayRoute::Forward`] with its destination, and the caller
+    /// sends the bytes it already holds from port `port`. The forward path allocates nothing
+    /// (spec 120 § 10.6, ADR-16175).
+    pub fn route_allocation(
+        &mut self,
+        port: u16,
+        from: SocketAddr,
+        datagram: &[u8],
+        now_ms: u64,
+    ) -> RelayRoute {
         if now_ms >= self.next_expire_ms {
             self.expire(now_ms);
         }
         let Some(a) = self.alloc.table.get(&port) else {
             self.alloc.status.permission_dropped += 1;
-            return Vec::new();
+            return RelayRoute::Drop;
         };
         if let Some(head) = frame(datagram)
             && head.version >= 2
             && head.tag == RelayTag::Refresh as u8
         {
-            return self.refresh(port, from, datagram, head, now_ms);
+            return RelayRoute::reply(self.refresh(port, from, datagram, head, now_ms));
         }
         let side = if from == a.client {
             Side::Client
@@ -614,7 +886,7 @@ impl RelayCore {
             Side::Host
         } else {
             self.alloc.status.permission_dropped += 1;
-            return Vec::new();
+            return RelayRoute::Drop;
         };
         let bytes = datagram.len() as u64;
         let config = &self.alloc.config;
@@ -624,7 +896,10 @@ impl RelayCore {
             config.relay_bytes_per_second,
         );
         let Some(a) = self.alloc.table.get_mut(&port) else {
-            return Vec::new();
+            return RelayRoute::Drop;
+        };
+        let Some(share) = self.alloc.hosts.get_mut(&a.lobby_host) else {
+            return RelayRoute::Drop;
         };
         let (bucket, dst) = match side {
             Side::Client => {
@@ -633,24 +908,21 @@ impl RelayCore {
             }
             Side::Host => {
                 a.host_sent_ms = now_ms;
+                share.sent_ms = now_ms;
                 (&mut a.to_client, a.client)
             }
         };
         if !bucket.refill(rate, bytes, now_ms) {
             self.forward_dropped += 1;
-            return Vec::new();
+            return RelayRoute::Drop;
         }
-        let lobby_host = a.lobby_host;
-        let Some(share) = self.alloc.hosts.get_mut(&lobby_host) else {
-            return Vec::new();
-        };
         if !share.bytes.refill(host_rate, bytes, now_ms) {
             self.alloc.status.host_rate_dropped += 1;
-            return Vec::new();
+            return RelayRoute::Drop;
         }
         if !self.alloc.global.refill(relay_rate, bytes, now_ms) {
             self.alloc.status.relay_rate_dropped += 1;
-            return Vec::new();
+            return RelayRoute::Drop;
         }
         share.bytes.take(host_rate, bytes);
         self.alloc.global.take(relay_rate, bytes);
@@ -667,7 +939,7 @@ impl RelayCore {
             }
         }
         self.forwarded += 1;
-        vec![(datagram.to_vec(), dst)]
+        RelayRoute::Forward(dst)
     }
 
     /// `Refresh` on allocation port `port`: confirms the sender's permission, or moves it to the
@@ -851,11 +1123,12 @@ mod tests {
         let host = addr(1, 7777);
         let key = register(&mut relay, host, 0);
         let (a, b) = (addr(2, 5000), addr(3, 5000));
-        // Protocol 1: one client per host address.
-        assert!(relay.handle(a, &encode_bind(host, &key), 0).is_empty());
+        // Protocol 1: one client per host address, each with the key its own lookup gives.
+        let (key_a, key_b) = (relay.client_bind_key(&key, a), relay.client_bind_key(&key, b));
+        assert!(relay.handle(a, &encode_bind(host, &key_a), 0).is_empty());
         assert_eq!(relay.handle(a, b"play", 10), vec![(b"play".to_vec(), host)]);
         assert_eq!(
-            only(&relay.handle(b, &encode_bind(host, &key), 20)),
+            only(&relay.handle(b, &encode_bind(host, &key_b), 20)),
             RelayReply::Error(RelayError::Busy),
             "protocol 1 keeps one relayed client per host"
         );
@@ -890,8 +1163,10 @@ mod tests {
     /// `Full { cap: 32 }`; the per-IP cap and the pool answer `Full` with their own caps.
     #[test]
     fn caps_answer_full_with_their_value() {
+        const PER_IP: u16 = 8;
         let config = RelayConfig {
             max_clients_per_host: 32,
+            max_allocations_per_ip: u32::from(PER_IP),
             ..RelayConfig::default()
         };
         let mut relay = relay(config, 64);
@@ -924,7 +1199,7 @@ mod tests {
         // Per source IP: the ninth allocation of one address block.
         let other_host = addr(2, 7777);
         let other_key = register(&mut relay, other_host, 4);
-        for i in 0..RELAY_MAX_ALLOCATIONS_PER_IP as u16 {
+        for i in 0..PER_IP {
             let client = addr(200, 7000 + i);
             port_of(
                 &allocate(&mut relay, client, other_host, &other_key, [100 + i as u8; 16], 5),
@@ -939,9 +1214,7 @@ mod tests {
                 &encode_allocate(other_host, &other_key, &[250; 16], None),
                 6
             )),
-            RelayReply::Full {
-                cap: RELAY_MAX_ALLOCATIONS_PER_IP as u16
-            }
+            RelayReply::Full { cap: PER_IP }
         );
 
         // The pool: a relay with two ports.
@@ -965,6 +1238,274 @@ mod tests {
             only(&none.handle(addr(40, 1), &encode_allocate(host, &key, &[9; 16], None), 2)),
             RelayReply::Full { cap: 0 }
         );
+    }
+
+    /// At a host's cap, a proved `Allocate` takes the place of the client that has been quiet
+    /// longest when that is at least `RELAY_BIND_REPLACE_IDLE_MS`; nothing is released before the
+    /// cookie, and a client that sent recently is never released.
+    #[test]
+    fn a_cap_reclaims_the_quietest_departed_client() {
+        let config = RelayConfig {
+            max_clients_per_host: 2,
+            ..RelayConfig::default()
+        };
+        let mut relay = relay(config, 8);
+        let host = addr(1, 7777);
+        let key = register(&mut relay, host, 0);
+        let (a, b) = (addr(10, 1), addr(11, 1));
+        let port_a = port_of(&allocate(&mut relay, a, host, &key, [1; 16], 1), a, host);
+        let port_b = port_of(&allocate(&mut relay, b, host, &key, [2; 16], 1), b, host);
+        assert_eq!(
+            relay.handle_allocation(port_b, b, &[2], 4_000),
+            vec![(vec![2], host)]
+        );
+
+        // Before the idle threshold of the quietest client: refused with the cap.
+        let early = addr(12, 1);
+        assert_eq!(
+            only(&relay.handle(early, &encode_allocate(host, &key, &[3; 16], None), 4_500)),
+            RelayReply::Full { cap: 2 }
+        );
+        assert_eq!(relay.status().reclaimed, 0);
+
+        // Past it: an unproved request only gets a challenge, and nothing is released yet.
+        let c = addr(13, 1);
+        let first = relay.handle(c, &encode_allocate(host, &key, &[4; 16], None), 6_000);
+        let RelayReply::Challenge(cookie) = only(&first) else {
+            panic!("expected a challenge, got {first:?}");
+        };
+        assert_eq!(relay.allocation_count(), 2);
+        assert_eq!(relay.status().reclaimed, 0);
+        let again = relay.handle(c, &encode_allocate(host, &key, &[4; 16], Some(&cookie)), 6_000);
+        let port_c = port_of(&decode(&again), c, host);
+        assert_ne!(
+            port_c, port_a,
+            "a reclaimed port goes to the back of the free list"
+        );
+        assert_eq!(relay.status().reclaimed, 1);
+        assert_eq!(relay.clients_of(host), 2);
+        assert!(
+            relay.handle_allocation(port_a, a, &[1], 6_001).is_empty(),
+            "the departed client's port no longer forwards"
+        );
+        assert_eq!(
+            relay.handle_allocation(port_b, b, &[2], 6_001),
+            vec![(vec![2], host)],
+            "the client that sent at 4 s keeps its port"
+        );
+
+        // b sent at 6 s and c was just allocated: neither is reclaimed.
+        let d = addr(14, 1);
+        assert_eq!(
+            only(&relay.handle(d, &encode_allocate(host, &key, &[5; 16], None), 9_000)),
+            RelayReply::Full { cap: 2 }
+        );
+        assert_eq!(relay.status().reclaimed, 1);
+    }
+
+    /// A client the host has forwarded to, and whose two sides have both been quiet for 1 s,
+    /// left: the host dropped it. Its allocation is reclaimed before the client-only threshold,
+    /// while one the host still sends to is not.
+    #[test]
+    fn a_cap_reclaims_a_client_its_host_stopped_sending_to() {
+        let config = RelayConfig {
+            max_clients_per_host: 2,
+            ..RelayConfig::default()
+        };
+        let mut relay = relay(config, 8);
+        let host = addr(1, 7777);
+        let key = register(&mut relay, host, 0);
+        let (a, b) = (addr(10, 1), addr(11, 1));
+        let port_a = port_of(&allocate(&mut relay, a, host, &key, [1; 16], 0), a, host);
+        let port_b = port_of(&allocate(&mut relay, b, host, &key, [2; 16], 0), b, host);
+        // Both clients talk to the host and the host answers both, up to 1 s.
+        for (port, client) in [(port_a, a), (port_b, b)] {
+            assert_eq!(
+                relay.handle_allocation(port, client, &[1], 1_000),
+                vec![(vec![1], host)]
+            );
+            assert_eq!(
+                relay.handle_allocation(port, host, &[2], 1_000),
+                vec![(vec![2], client)]
+            );
+        }
+        // The host keeps sending to `b` (its client went quiet: a cut link), and stops sending to
+        // `a`, which said goodbye.
+        assert_eq!(
+            relay.handle_allocation(port_b, host, &[3], 2_000),
+            vec![(vec![3], b)]
+        );
+
+        // 1.9 s: `a` has been quiet both ways for 0.9 s only.
+        let c = addr(12, 1);
+        assert_eq!(
+            only(&relay.handle(c, &encode_allocate(host, &key, &[3; 16], None), 1_900)),
+            RelayReply::Full { cap: 2 }
+        );
+        // 2.1 s: `a` is quiet both ways for 1.1 s and is reclaimed; `b`'s host still sends to it.
+        let port_c = port_of(&allocate(&mut relay, c, host, &key, [3; 16], 2_100), c, host);
+        assert_ne!(port_c, port_a);
+        assert_eq!(relay.status().reclaimed, 1);
+        assert!(relay.handle_allocation(port_a, a, &[1], 2_100).is_empty());
+        assert_eq!(
+            relay.handle_allocation(port_b, host, &[4], 2_100),
+            vec![(vec![4], b)],
+            "a client whose host still sends to it keeps its port"
+        );
+    }
+
+    /// A client key of its own for each client address.
+    fn client_key(client: SocketAddr) -> [u8; RELAY_ALLOCATION_KEY_BYTES] {
+        let mut key = [0xC0; RELAY_ALLOCATION_KEY_BYTES];
+        if let std::net::IpAddr::V4(ip) = client.ip() {
+            key[..4].copy_from_slice(&ip.octets());
+        }
+        key
+    }
+
+    /// A relay whose host `addr(1, 7777)` is at its cap of two, with `a` and `b` on the returned
+    /// ports. Each client sent last at its time in `client_ms`, and the host answered both at 1 s.
+    fn full_host(client_ms: [u64; 2]) -> (RelayCore, [u8; RELAY_BIND_KEY_BYTES], [(u16, SocketAddr); 2]) {
+        let config = RelayConfig {
+            max_clients_per_host: 2,
+            ..RelayConfig::default()
+        };
+        let mut relay = relay(config, 8);
+        let host = addr(1, 7777);
+        let key = register(&mut relay, host, 0);
+        let clients = [addr(10, 1), addr(11, 1)].map(|c| {
+            let replies = allocate(&mut relay, c, host, &key, client_key(c), 0);
+            (port_of(&replies, c, host), c)
+        });
+        for ((port, client), sent) in clients.into_iter().zip(client_ms) {
+            assert_eq!(relay.handle_allocation(port, client, &[1], sent).len(), 1);
+        }
+        for (port, _) in clients {
+            assert_eq!(relay.handle_allocation(port, host, &[2], 1_000).len(), 1);
+        }
+        (relay, key, clients)
+    }
+
+    /// A host and its clients that all go silent together (the host loads a map, its uplink drops)
+    /// have not left: the 1 s rule needs the host to be sending to somebody. Once the host is back
+    /// and sends to every client, they still keep their ports.
+    #[test]
+    fn a_stalled_host_does_not_give_its_clients_away() {
+        let (mut relay, key, clients) = full_host([1_000, 1_000]);
+        let host = addr(1, 7777);
+        let ask = |relay: &mut RelayCore, now| {
+            only(&relay.handle(addr(12, 1), &encode_allocate(host, &key, &[3; 16], None), now))
+        };
+        assert_eq!(ask(&mut relay, 2_500), RelayReply::Full { cap: 2 });
+        for (port, client) in clients {
+            assert_eq!(
+                relay.handle_allocation(port, host, &[3], 2_600),
+                vec![(vec![3], client)]
+            );
+        }
+        assert_eq!(ask(&mut relay, 2_700), RelayReply::Full { cap: 2 });
+        assert_eq!(relay.status().reclaimed, 0);
+        for (port, client) in clients {
+            assert_eq!(
+                relay.handle_allocation(port, client, &[4], 2_800),
+                vec![(vec![4], host)]
+            );
+        }
+    }
+
+    /// Of two quiet clients the one its host dropped is released, even when the other, which the
+    /// host still sends to, has been quiet longer.
+    #[test]
+    fn a_client_its_host_dropped_is_reclaimed_before_a_stalled_one() {
+        let (mut relay, key, [(stalled_port, stalled), (dropped_port, dropped)]) = full_host([500, 1_000]);
+        let host = addr(1, 7777);
+        for now in [2_000, 3_000, 4_000, 5_000, 6_000] {
+            assert_eq!(relay.handle_allocation(stalled_port, host, &[3], now).len(), 1);
+        }
+        let c = addr(12, 1);
+        port_of(&allocate(&mut relay, c, host, &key, [3; 16], 6_100), c, host);
+        assert_eq!(relay.status().reclaimed, 1);
+        assert!(
+            relay
+                .handle_allocation(dropped_port, dropped, &[1], 6_200)
+                .is_empty()
+        );
+        assert_eq!(
+            relay.handle_allocation(stalled_port, stalled, &[1], 6_200),
+            vec![(vec![1], host)]
+        );
+    }
+
+    /// Unproved `Allocate`s at a cap, whose sources may be forged, scan the table once per
+    /// millisecond however many arrive, and the answer follows the table when time moves on.
+    #[test]
+    fn unproved_requests_at_a_cap_share_one_table_scan() {
+        let (mut relay, key, _) = full_host([1_000, 1_000]);
+        let host = addr(1, 7777);
+        for (now, challenged) in [(1_500, false), (7_000, true)] {
+            for i in 0..50u8 {
+                let from = addr(100 + i, 1);
+                let out = relay.handle(from, &encode_allocate(host, &key, &[i; 16], None), now);
+                assert_eq!(
+                    matches!(only(&out), RelayReply::Challenge(_)),
+                    challenged,
+                    "request {i} at {now} ms"
+                );
+                assert_eq!(relay.alloc.full_checked.len(), 1);
+            }
+        }
+        assert_eq!(
+            relay.allocation_count(),
+            2,
+            "an unproved request releases nothing"
+        );
+    }
+
+    /// When a host's cap and the source block's cap are both reached, only an allocation inside
+    /// both is reclaimed, so neither cap is exceeded.
+    #[test]
+    fn a_reclaim_honors_every_reached_cap() {
+        let config = RelayConfig {
+            max_clients_per_host: 2,
+            max_allocations_per_ip: 1,
+            ..RelayConfig::default()
+        };
+        let mut relay = relay(config, 8);
+        let host = addr(1, 7777);
+        let key = register(&mut relay, host, 0);
+        let other_host = addr(2, 7777);
+        let other_key = register(&mut relay, other_host, 0);
+        // The block of `addr(20, _)` holds one allocation, on the other host; this host's two
+        // clients come from other blocks. All three are quiet.
+        let shared = addr(20, 1);
+        port_of(
+            &allocate(&mut relay, shared, other_host, &other_key, [1; 16], 1),
+            shared,
+            other_host,
+        );
+        for i in 0..2u8 {
+            let c = addr(30 + i, 1);
+            port_of(&allocate(&mut relay, c, host, &key, [10 + i; 16], 1), c, host);
+        }
+        // A new client of `host` from the full block: the host's quiet clients are outside the
+        // block, and the block's quiet allocation is outside the host, so nothing fits both.
+        let late = addr(20, 2);
+        assert_eq!(
+            only(&relay.handle(late, &encode_allocate(host, &key, &[9; 16], None), 10_000)),
+            RelayReply::Full { cap: 2 }
+        );
+        assert_eq!(relay.allocation_count(), 3);
+        assert_eq!(relay.status().reclaimed, 0);
+        // From another block only the host cap is reached: one of its quiet clients is released.
+        let fresh = addr(40, 1);
+        port_of(
+            &allocate(&mut relay, fresh, host, &key, [8; 16], 10_000),
+            fresh,
+            host,
+        );
+        assert_eq!(relay.status().reclaimed, 1);
+        assert_eq!(relay.clients_of(host), 2);
+        assert_eq!(relay.allocation_count(), 3);
     }
 
     /// Acceptance (N112): a forger on a third address that knows the port can neither
@@ -1357,6 +1898,127 @@ mod tests {
         }
     }
 
+    /// A full match behind one address gets its allocations in one burst at the defaults, and the
+    /// next allocation from that address is refused whichever host it is for; another address is
+    /// not affected.
+    #[test]
+    fn a_full_host_behind_one_address_fits_and_the_next_is_refused() {
+        let per_ip = u16::try_from(RELAY_MAX_ALLOCATIONS_PER_IP).expect("small");
+        let mut relay = relay(RelayConfig::default(), per_ip + 8);
+        let host = addr(1, 7777);
+        let key = register(&mut relay, host, 0);
+        let mut ports = HashSet::new();
+        for i in 0..per_ip {
+            let client = addr(200, 7000 + i);
+            let out = allocate(&mut relay, client, host, &key, [i as u8 + 1; 16], 1);
+            assert!(ports.insert(port_of(&out, client, host)), "client {i}");
+        }
+        assert_eq!(relay.status().rate_limited, 0, "one burst carries the wave");
+        let other_host = addr(2, 7777);
+        let other_key = register(&mut relay, other_host, 1);
+        let over = encode_allocate(other_host, &other_key, &[250; 16], None);
+        assert_eq!(
+            only(&relay.handle(addr(200, 9000), &over, 1)),
+            RelayReply::Full { cap: per_ip }
+        );
+        let elsewhere = addr(201, 9000);
+        port_of(
+            &allocate(&mut relay, elsewhere, other_host, &other_key, [251; 16], 1),
+            elsewhere,
+            other_host,
+        );
+    }
+
+    /// A 40-player match with 16 spectators fits one host at the defaults, with room for
+    /// reconnects that race an expiring allocation.
+    #[test]
+    fn a_full_match_with_spectators_and_reconnects_fits_one_host() {
+        let mut relay = relay(RelayConfig::default(), 80);
+        let host = addr(1, 7777);
+        let key = register(&mut relay, host, 0);
+        for i in 0..64u8 {
+            let client = addr(10 + i, 6000);
+            port_of(
+                &allocate(&mut relay, client, host, &key, [i + 1; 16], 1),
+                client,
+                host,
+            );
+        }
+        assert_eq!(relay.clients_of(host), 64);
+        assert_eq!(
+            only(&relay.handle(addr(99, 6000), &encode_allocate(host, &key, &[99; 16], None), 2)),
+            RelayReply::Full { cap: 64 }
+        );
+    }
+
+    /// Every cap in `RelayLimits` reaches the core it was given to.
+    #[test]
+    fn custom_limits_apply() {
+        let limits = RelayLimits {
+            max_lobbies_per_ip: 1,
+            source_requests_per_second: 1,
+            source_request_burst: 6,
+            flow_bytes_per_second: 1000,
+            ..RelayLimits::default()
+        };
+        let config = RelayConfig {
+            allocation_ports: 3,
+            ..RelayConfig::default()
+        }
+        .with_limits(limits);
+        assert_eq!((config.allocation_ports, config.limits()), (3, limits));
+        let mut relay = relay(config, 0);
+        let host = addr(1, 7777);
+        let key = register(&mut relay, host, 0);
+        // The second lobby of the address: its challenge, then the refusal.
+        let cookie = match only(&relay.handle(addr(1, 2), &encode_register(60, b"").expect("fits"), 0)) {
+            RelayReply::RegisterChallenge(c) => c,
+            other => panic!("{other:?}"),
+        };
+        let proved = encode_register_with_cookie(60, b"", &cookie).expect("fits");
+        assert_eq!(
+            only(&relay.handle(addr(1, 2), &proved, 0)),
+            RelayReply::Error(RelayError::Full)
+        );
+        let client = addr(5, 5000);
+        let key = relay.client_bind_key(&key, client);
+        relay.handle(client, &encode_bind(host, &key), 0);
+        assert_eq!(relay.handle(client, &[0; 600], 0).len(), 1);
+        assert!(relay.handle(client, &[0; 600], 0).is_empty(), "over 1000 bytes/s");
+        assert_eq!(relay.handle(client, &[0; 600], 200).len(), 1, "refilled");
+        let asker = addr(6, 1);
+        let answered = (0..20)
+            .filter(|_| !relay.handle(asker, &encode_list_games(), 0).is_empty())
+            .count();
+        assert_eq!(answered, 6, "the configured burst");
+        relay.set_source_rate(9);
+        assert_eq!(relay.relay_config().source_requests_per_second, 9);
+        assert_eq!(relay.relay_config().source_request_burst, 18);
+    }
+
+    #[test]
+    fn relay_limits_and_config_round_trip_through_serde() {
+        let limits = RelayLimits {
+            max_clients_per_host: 100,
+            max_lobbies_per_ip: 3,
+            source_request_burst: 7,
+            ..RelayLimits::default()
+        };
+        let text = toml::to_string(&limits).expect("serializes");
+        assert_eq!(toml::from_str::<RelayLimits>(&text).expect("parses"), limits);
+        let config = RelayConfig::from(limits);
+        let text = toml::to_string(&config).expect("serializes");
+        assert_eq!(toml::from_str::<RelayConfig>(&text).expect("parses"), config);
+        // A file from before a field existed keeps that field's default.
+        let old: RelayConfig = toml::from_str("max_clients_per_host = 12").expect("parses");
+        assert_eq!(old.max_clients_per_host, 12);
+        assert_eq!(old.max_lobbies_per_ip, RELAY_MAX_LOBBIES_PER_IP);
+        assert_eq!(
+            toml::from_str::<RelayLimits>("").expect("parses"),
+            RelayLimits::default()
+        );
+    }
+
     #[test]
     fn relay_config_defaults_follow_spec_120() {
         let c = RelayConfig::default();
@@ -1366,8 +2028,11 @@ mod tests {
                 c.max_clients_per_host,
                 c.max_allocations_per_ip
             ),
-            (4096, 40, 8)
+            (4096, 64, 64)
         );
+        assert_eq!((c.max_lobbies_per_ip, c.source_requests_per_second), (32, 128));
+        assert_eq!(c.source_request_burst, 256);
+        assert_eq!(c.flow_bytes_per_second, 16 * 1024 * 1024);
         assert_eq!(c.allocation_bytes_per_second, 4 * 1024 * 1024);
         assert_eq!(c.host_bytes_per_second, 64 * 1024 * 1024);
         assert_eq!(c.relay_bytes_per_second, 0);

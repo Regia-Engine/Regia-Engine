@@ -9,96 +9,38 @@
 
 use std::time::Duration;
 
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
-use rapier3d::dynamics::RigidBodyBuilder;
-use rapier3d::geometry::ColliderBuilder;
 use regia_app::prelude::*;
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
-use regia_physics::PhysicsWorld;
-use regia_physics::convert::to_rapier_vec3;
 use regia_physics::vehicle::{
     Vehicle, VehicleConfig, VehicleController, VehicleError, VehicleInput, VehiclePlugin, WheelConfig,
     spawn_vehicle,
 };
-use regia_physics::{PhysicsPlugin, RigidBodyHandle};
+use regia_physics::{
+    BodyDescriptor, BodyHandle, ColliderDescriptor, ColliderHandle, LayerGroups, PhysicsPlugin, PhysicsWorld,
+};
 use regia_scene::Transform;
-
 /// The fixed step every test runs at.
 const DT: f32 = 1.0 / 60.0;
-
 /// Gravity used by the bare-world helper (the engine default).
 const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
-
 /// Steps the selected backend once (gravity, fixed dt).
-///
-/// The rapier build keeps the direct pipeline step, so the historical digest pins stay on
-/// rapier's own integration. The `phys_v2` build steps the core through
-/// [`PhysicsWorld::step_simulation`].
 fn step(physics: &mut PhysicsWorld) {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-    {
-        physics.step_simulation(GRAVITY, DT);
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt: DT,
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(GRAVITY),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
+    physics.step_simulation(GRAVITY, DT);
 }
-
 /// Adds a fixed box whose top face is at y = 0, centred on (`x`, `z`) with the given
 /// half extents in x and z.
 fn ground_box(physics: &mut PhysicsWorld, centre_x: f32, centre_z: f32, half_x: f32, half_z: f32) {
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(centre_x, -0.5, centre_z)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = physics;
-    colliders.insert_with_parent(ColliderBuilder::cuboid(half_x, 0.5, half_z).build(), body, bodies);
+    let body = physics
+        .spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(centre_x, -0.5, centre_z)));
+    physics.spawn_collider(&ColliderDescriptor::cuboid(half_x, 0.5, half_z), Some(body));
 }
-
 /// A world with a 400 m × 400 m flat plane at y = 0.
 fn flat_world() -> PhysicsWorld {
     let mut physics = PhysicsWorld::default();
     ground_box(&mut physics, 0.0, 0.0, 200.0, 200.0);
     physics
 }
-
 /// Height the default car's chassis centre rests at: wheel hard point (−0.2 below the
 /// centre) plus the settled suspension length plus the wheel radius above the ground.
 fn rest_height(config: &VehicleConfig) -> f32 {
@@ -107,7 +49,6 @@ fn rest_height(config: &VehicleConfig) -> f32 {
     let compression = GRAVITY.length() / (wheels * wheel.suspension_stiffness);
     -wheel.position.y + (wheel.suspension_rest_length - compression) + wheel.radius
 }
-
 /// Drives `vehicle` for `steps` fixed steps with a constant input.
 fn drive(physics: &mut PhysicsWorld, vehicle: &mut Vehicle, input: VehicleInput, steps: usize) {
     for _ in 0..steps {
@@ -115,7 +56,6 @@ fn drive(physics: &mut PhysicsWorld, vehicle: &mut Vehicle, input: VehicleInput,
         step(physics);
     }
 }
-
 /// A default car spawned just above the plane at the origin facing −Z, settled for 300 steps.
 fn settled_car() -> (PhysicsWorld, Vehicle) {
     let mut physics = flat_world();
@@ -125,12 +65,10 @@ fn settled_car() -> (PhysicsWorld, Vehicle) {
     drive(&mut physics, &mut vehicle, VehicleInput::default(), 300);
     (physics, vehicle)
 }
-
 /// Chassis translation in world space.
 fn chassis_position(physics: &PhysicsWorld, vehicle: &Vehicle) -> Vec3 {
     vehicle.state(physics).expect("state").translation
 }
-
 /// Yaw of the chassis' forward axis (−Z) around +Y, radians; positive turns left.
 fn heading_yaw(physics: &PhysicsWorld, vehicle: &Vehicle) -> f32 {
     let forward = vehicle.state(physics).expect("state").forward;
@@ -141,7 +79,6 @@ fn heading_yaw(physics: &PhysicsWorld, vehicle: &Vehicle) -> f32 {
 // ---------------------------------------------------------------------------
 // Configuration and error paths
 // ---------------------------------------------------------------------------
-
 #[test]
 fn default_config_is_a_valid_four_wheel_car() {
     let config = VehicleConfig::default();
@@ -160,7 +97,6 @@ fn default_config_is_a_valid_four_wheel_car() {
             .all(|w| w.position.z < 0.0)
     );
 }
-
 #[test]
 fn invalid_configs_are_rejected_with_a_named_error() {
     let mut physics = flat_world();
@@ -246,10 +182,9 @@ fn invalid_configs_are_rejected_with_a_named_error() {
     assert_eq!(bad_pose.map(|_| ()), Err(VehicleError::InvalidPose));
 
     // Nothing was added to the world by the failed spawns: only the ground.
-    assert_eq!(physics.bodies.len(), 1);
-    assert_eq!(physics.colliders.len(), 1);
+    assert_eq!(physics.body_count(), 1);
+    assert_eq!(physics.collider_count(), 1);
 }
-
 #[test]
 fn error_codes_are_stable_lowercase_identifiers() {
     let errors = [
@@ -295,7 +230,6 @@ fn error_codes_are_stable_lowercase_identifiers() {
         );
     }
 }
-
 #[test]
 fn a_bad_time_step_is_rejected_without_touching_the_world() {
     let (mut physics, mut vehicle) = settled_car();
@@ -309,11 +243,10 @@ fn a_bad_time_step_is_rejected_without_touching_the_world() {
     }
     assert_eq!(physics.state_digest(), before);
 }
-
 #[test]
 fn a_removed_chassis_is_an_error_not_a_panic() {
     let (mut physics, mut vehicle) = settled_car();
-    physics.remove_body(vehicle.chassis().to_handle());
+    physics.remove_body(vehicle.chassis());
     assert_eq!(
         vehicle.update(&mut physics, VehicleInput::default(), DT),
         Err(VehicleError::ChassisMissing)
@@ -331,7 +264,6 @@ fn a_removed_chassis_is_an_error_not_a_panic() {
         Err(VehicleError::ChassisMissing)
     );
 }
-
 #[test]
 fn wheel_states_into_reuses_the_caller_buffer_and_matches_wheel_states() {
     let (physics, vehicle) = settled_car();
@@ -349,42 +281,28 @@ fn wheel_states_into_reuses_the_caller_buffer_and_matches_wheel_states() {
     assert_eq!(out.as_ptr(), pointer, "the buffer was reallocated");
     // The error path leaves the buffer empty.
     let (mut physics, vehicle) = settled_car();
-    physics.remove_body(vehicle.chassis().to_handle());
+    physics.remove_body(vehicle.chassis());
     assert_eq!(
         vehicle.wheel_states_into(&physics, &mut out),
         Err(VehicleError::ChassisMissing)
     );
     assert!(out.is_empty());
 }
-
 #[test]
 fn attach_needs_an_existing_dynamic_body() {
     let mut physics = flat_world();
-    let fixed = physics.bodies.insert(RigidBodyBuilder::fixed().build());
+    let fixed = physics.spawn_body(&BodyDescriptor::static_body());
     assert_eq!(
-        Vehicle::attach(
-            &mut physics,
-            RigidBodyHandle::from_rapier(fixed),
-            VehicleConfig::default()
-        )
-        .map(|_| ()),
+        Vehicle::attach(&mut physics, fixed, VehicleConfig::default()).map(|_| ()),
         Err(VehicleError::ChassisNotDynamic)
     );
-    let massless = physics.bodies.insert(RigidBodyBuilder::dynamic().build());
+    let massless = physics.spawn_body(&BodyDescriptor::dynamic());
     assert_eq!(
-        Vehicle::attach(
-            &mut physics,
-            RigidBodyHandle::from_rapier(massless),
-            VehicleConfig::default()
-        )
-        .map(|_| ()),
+        Vehicle::attach(&mut physics, massless, VehicleConfig::default()).map(|_| ()),
         Err(VehicleError::ChassisMassless)
     );
     physics.remove_body(massless);
-    let missing = RigidBodyHandle {
-        raw: 999,
-        generation: 7,
-    };
+    let missing = BodyHandle::from_raw_parts(999, 7);
     assert_eq!(
         Vehicle::attach(&mut physics, missing, VehicleConfig::default()).map(|_| ()),
         Err(VehicleError::ChassisMissing)
@@ -393,23 +311,12 @@ fn attach_needs_an_existing_dynamic_body() {
     // A dynamic body with its own collider drives like a spawned one.
     let config = VehicleConfig::default();
     let at = Vec3::new(0.0, rest_height(&config) + 0.05, 0.0);
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::dynamic()
-            .translation(to_rapier_vec3(at))
-            .build(),
+    let body = physics.spawn_body(&BodyDescriptor::dynamic().with_translation(at));
+    physics.spawn_collider(
+        &ColliderDescriptor::cuboid(0.9, 0.35, 2.1).with_mass(1200.0),
+        Some(body),
     );
-    {
-        let PhysicsWorld {
-            bodies, colliders, ..
-        } = &mut physics;
-        colliders.insert_with_parent(
-            ColliderBuilder::cuboid(0.9, 0.35, 2.1).mass(1200.0).build(),
-            body,
-            bodies,
-        );
-    }
-    let mut vehicle =
-        Vehicle::attach(&mut physics, RigidBodyHandle::from_rapier(body), config).expect("attach");
+    let mut vehicle = Vehicle::attach(&mut physics, body, config).expect("attach");
     drive(&mut physics, &mut vehicle, VehicleInput::default(), 240);
     let wheels = vehicle.wheel_states(&physics).expect("wheels");
     assert!(wheels.iter().all(|w| w.grounded), "{wheels:?}");
@@ -422,19 +329,14 @@ fn attach_needs_an_existing_dynamic_body() {
     );
     assert!(vehicle.chassis_collider().is_none());
 }
-
 /// The first collider attached to `body`.
-fn physics_collider_of(
-    physics: &PhysicsWorld,
-    body: rapier3d::dynamics::RigidBodyHandle,
-) -> rapier3d::geometry::ColliderHandle {
-    physics.bodies[body].colliders()[0]
+fn physics_collider_of(physics: &PhysicsWorld, body: BodyHandle) -> ColliderHandle {
+    physics.body_colliders(body)[0]
 }
 
 // ---------------------------------------------------------------------------
 // Behavior
 // ---------------------------------------------------------------------------
-
 #[test]
 fn a_car_on_a_flat_plane_settles_with_its_suspension_compressed_within_range() {
     let (mut physics, mut vehicle) = settled_car();
@@ -498,7 +400,6 @@ fn a_car_on_a_flat_plane_settles_with_its_suspension_compressed_within_range() {
     drive(&mut physics, &mut vehicle, VehicleInput::default(), 60);
     assert!(chassis_position(&physics, &vehicle).distance(before) < 1.0e-3);
 }
-
 #[test]
 fn throttle_accelerates_along_the_chassis_forward_axis() {
     let (mut physics, mut vehicle) = settled_car();
@@ -552,7 +453,6 @@ fn throttle_accelerates_along_the_chassis_forward_axis() {
     assert!(moved.z > 1.0, "reverse goes +Z: {moved}");
     assert!(vehicle.state(&physics).expect("state").forward_speed < -1.0);
 }
-
 #[test]
 fn forward_follows_the_chassis_rotation() {
     // Yawed 90° left: the chassis' −Z now points along world −X.
@@ -580,7 +480,6 @@ fn forward_follows_the_chassis_rotation() {
     let heading = Vec3::new(forward.x, 0.0, forward.z).normalize();
     assert!(heading.abs_diff_eq(Vec3::NEG_X, 1.0e-3), "{forward}");
 }
-
 #[test]
 fn steering_turns_right_and_left_with_the_right_sign() {
     let turn = |steer: f32| {
@@ -653,7 +552,6 @@ fn steering_turns_right_and_left_with_the_right_sign() {
     assert!((half_wheels[0].steer_angle + 0.5 * max).abs() < 1.0e-6);
     assert!(half_yaw < 0.0 && half_yaw > yaw, "half {half_yaw} vs full {yaw}");
 }
-
 #[test]
 fn the_brake_stops_the_car_and_holds_it() {
     let (mut physics, mut vehicle) = settled_car();
@@ -715,7 +613,6 @@ fn the_brake_stops_the_car_and_holds_it() {
     );
     assert!(chassis_position(&physics, &vehicle).distance(start) < 1.0e-3);
 }
-
 #[test]
 fn coasting_slows_down_through_rolling_resistance_only() {
     let (mut physics, mut vehicle) = settled_car();
@@ -735,7 +632,6 @@ fn coasting_slows_down_through_rolling_resistance_only() {
     assert!(coasted < fast, "{fast} -> {coasted}");
     assert!(coasted > 0.8 * fast, "{fast} -> {coasted}");
 }
-
 #[test]
 fn a_wheel_over_a_hole_reports_not_grounded() {
     // Ground under the left half only (x < 0): the right wheels (x = +0.8) hang over nothing.
@@ -782,7 +678,6 @@ fn a_wheel_over_a_hole_reports_not_grounded() {
     }
     assert_eq!(vehicle.state(&physics).expect("state").grounded_wheels, 2);
 }
-
 #[test]
 fn a_falling_car_has_no_grounded_wheel_until_it_lands() {
     let mut physics = flat_world();
@@ -800,7 +695,6 @@ fn a_falling_car_has_no_grounded_wheel_until_it_lands() {
     drive(&mut physics, &mut vehicle, VehicleInput::default(), 280);
     assert_eq!(vehicle.state(&physics).expect("state").grounded_wheels, 4);
 }
-
 #[test]
 fn wheel_poses_follow_the_chassis_and_the_suspension() {
     let (mut physics, mut vehicle) = settled_car();
@@ -853,7 +747,6 @@ fn wheel_poses_follow_the_chassis_and_the_suspension() {
     assert!(rear_axle.abs_diff_eq(right, 1.0e-4));
     assert!((front_axle.dot(right) - state.wheels[0].steer_angle.cos()).abs() < 1.0e-4);
 }
-
 #[test]
 fn reset_returns_the_car_to_its_spawn_pose_at_rest() {
     let mut physics = flat_world();
@@ -906,7 +799,6 @@ fn reset_returns_the_car_to_its_spawn_pose_at_rest() {
     );
     assert!(chassis_position(&physics, &vehicle).abs_diff_eq(elsewhere, 1.0e-5));
 }
-
 #[test]
 fn non_finite_and_out_of_range_input_is_sanitized() {
     let input = VehicleInput {
@@ -948,7 +840,6 @@ fn non_finite_and_out_of_range_input_is_sanitized() {
     drive(&mut b, &mut vb, VehicleInput::default(), 30);
     assert_eq!(a.state_digest(), b.state_digest());
 }
-
 #[test]
 fn the_same_inputs_give_a_bit_identical_run_over_300_steps() {
     /// Scripted input for step `i`: launch, weave, brake, reverse.
@@ -1003,34 +894,6 @@ fn the_same_inputs_give_a_bit_identical_run_over_300_steps() {
 // are bit-identical on every host, so every angle and rotation behind them comes from the
 // deterministic kernels, never the platform libm.
 // ---------------------------------------------------------------------------
-
-/// `vehicle.state_digest()` after the scripted run below, pinned. Linux/x86_64 only: the run
-/// crosses 120 rapier steps, and rapier is deterministic per platform, not across platforms
-/// (spec 15 § 5) — on another target a last-ulp rapier difference would diverge the digest for
-/// reasons unrelated to the kernels this pin guards.
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism"),
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-const SLIP_RUN_DIGEST: u64 = 14_357_029_193_857_743_748;
-/// `wheel_states()[0]` after the scripted run below: `(slip_angle, local_rotation.xyzw)`.
-/// Gated like [`SLIP_RUN_DIGEST`].
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism"),
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-const SLIP_RUN_WHEEL0_BITS: [u32; 5] = [
-    3_166_716_703,
-    1_063_709_619,
-    1_026_332_564,
-    1_035_557_590,
-    3_201_762_624,
-];
-
 #[test]
 fn slip_tire_run_pins_digest_and_wheel_readout_bits() {
     use regia_physics::vehicle_tire::{SlipTire, TireModel};
@@ -1060,73 +923,9 @@ fn slip_tire_run_pins_digest_and_wheel_readout_bits() {
     );
     // The bit pins cross 120 rapier steps, so they hold on Linux x86_64 only (spec 15 § 5).
     // The phys_v2 step does not compile those rapier constants.
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        not(feature = "physics-cross-platform-determinism"),
-        any(not(feature = "phys_v2"), feature = "rapier")
-    ))]
-    {
-        let w = &wheels[0];
-        assert_eq!(
-            vehicle.state_digest(),
-            SLIP_RUN_DIGEST,
-            "the vehicle digest folds the tire words; both must be platform-independent"
-        );
-        assert_eq!(
-            [
-                w.slip_angle.to_bits(),
-                w.local_rotation.x.to_bits(),
-                w.local_rotation.y.to_bits(),
-                w.local_rotation.z.to_bits(),
-                w.local_rotation.w.to_bits(),
-            ],
-            SLIP_RUN_WHEEL0_BITS,
-            "steer/spin quaternions and the contact slip angle use the deterministic kernels"
-        );
-    }
     // With `physics-cross-platform-determinism` on, rapier's float path is the same on every
     // target, so the run is pinned with no target gate (ADR-10139).
-    #[cfg(all(
-        feature = "physics-cross-platform-determinism",
-        any(not(feature = "phys_v2"), feature = "rapier")
-    ))]
-    {
-        let w = &wheels[0];
-        let digest = vehicle.state_digest();
-        let bits = [
-            w.slip_angle.to_bits(),
-            w.local_rotation.x.to_bits(),
-            w.local_rotation.y.to_bits(),
-            w.local_rotation.z.to_bits(),
-            w.local_rotation.w.to_bits(),
-        ];
-        assert_eq!(
-            (digest, bits),
-            (SLIP_RUN_DIGEST_ENHANCED, SLIP_RUN_WHEEL0_BITS_ENHANCED),
-            "enhanced-determinism slip run: digest {digest}, wheel 0 bits {bits:?}"
-        );
-    }
 }
-
-/// `SLIP_RUN_DIGEST` with `physics-cross-platform-determinism` on, for every target (ADR-10139).
-#[cfg(all(
-    feature = "physics-cross-platform-determinism",
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-const SLIP_RUN_DIGEST_ENHANCED: u64 = 3_068_736_096_497_136_083;
-/// `SLIP_RUN_WHEEL0_BITS` with `physics-cross-platform-determinism` on, for every target.
-#[cfg(all(
-    feature = "physics-cross-platform-determinism",
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-const SLIP_RUN_WHEEL0_BITS_ENHANCED: [u32; 5] = [
-    3_166_716_706,
-    1_063_709_619,
-    1_026_332_564,
-    1_035_557_590,
-    3_201_762_624,
-];
 
 // ---------------------------------------------------------------------------
 // ECS: VehiclePlugin
@@ -1143,7 +942,6 @@ fn vehicle_app() -> App {
         .add_plugins((PhysicsPlugin, VehiclePlugin));
     app
 }
-
 #[test]
 fn the_plugin_drives_a_spawned_vehicle_entity_from_its_input_component() {
     let mut app = vehicle_app();
@@ -1157,11 +955,7 @@ fn the_plugin_drives_a_spawned_vehicle_entity_from_its_input_component() {
     // The chassis is registered to the entity, so queries and events name it.
     {
         let physics = app.world().resource::<PhysicsWorld>();
-        let handle = app
-            .world()
-            .get::<RigidBodyHandle>(entity)
-            .expect("handle")
-            .to_handle();
+        let handle = *app.world().get::<BodyHandle>(entity).expect("handle");
         assert_eq!(physics.entity_of_body(handle), Some(entity));
     }
     for _ in 0..240 {
@@ -1199,17 +993,16 @@ fn the_plugin_drives_a_spawned_vehicle_entity_from_its_input_component() {
     assert!(driven.z < settled.z - 2.0, "{settled} -> {driven}");
 
     // Despawning the entity takes the chassis out of the world; the plugin keeps running.
-    let bodies_before = app.world().resource::<PhysicsWorld>().bodies.len();
+    let bodies_before = app.world().resource::<PhysicsWorld>().body_count();
     app.world_mut().despawn(entity);
     for _ in 0..5 {
         app.update();
     }
     assert_eq!(
-        app.world().resource::<PhysicsWorld>().bodies.len(),
+        app.world().resource::<PhysicsWorld>().body_count(),
         bodies_before - 1
     );
 }
-
 #[test]
 fn spawn_vehicle_without_a_physics_world_is_an_error() {
     let mut app = App::new();
@@ -1228,7 +1021,6 @@ fn spawn_vehicle_without_a_physics_world_is_an_error() {
         0
     );
 }
-
 #[test]
 fn a_vehicle_whose_chassis_vanished_records_the_error_instead_of_panicking() {
     let mut app = vehicle_app();
@@ -1239,17 +1031,12 @@ fn a_vehicle_whose_chassis_vanished_records_the_error_instead_of_panicking() {
         Quat::IDENTITY,
     )
     .expect("spawn_vehicle");
-    let handle = app
-        .world()
-        .get::<RigidBodyHandle>(entity)
-        .expect("handle")
-        .to_handle();
+    let handle = *app.world().get::<BodyHandle>(entity).expect("handle");
     app.world_mut().resource_mut::<PhysicsWorld>().remove_body(handle);
     app.update();
     let controller = app.world().get::<VehicleController>(entity).expect("controller");
     assert_eq!(controller.last_error, Some(VehicleError::ChassisMissing));
 }
-
 #[test]
 fn wheel_world_poses_are_finite_for_rendering_every_step() {
     let (mut physics, mut vehicle) = settled_car();
@@ -1266,32 +1053,15 @@ fn wheel_world_poses_are_finite_for_rendering_every_step() {
         }
     }
 }
-
 /// A fixed plane (top at y = 0) whose collider is a member of `layer` only.
 fn ground_on_layer(physics: &mut PhysicsWorld, layer: u32) {
-    use rapier3d::geometry::{Group, InteractionGroups, InteractionTestMode};
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -0.5, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = physics;
-    let groups = InteractionGroups::new(
-        Group::from_bits_retain(1 << layer),
-        Group::all(),
-        InteractionTestMode::And,
-    );
-    colliders.insert_with_parent(
-        ColliderBuilder::cuboid(100.0, 0.5, 100.0)
-            .collision_groups(groups)
-            .build(),
-        body,
-        bodies,
+    let body = physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -0.5, 0.0)));
+    let groups = LayerGroups::new(1 << layer, u32::MAX);
+    physics.spawn_collider(
+        &ColliderDescriptor::cuboid(100.0, 0.5, 100.0).with_collision_groups(groups),
+        Some(body),
     );
 }
-
 /// Grounded wheel count after one ray cast of a default car over the layer-2 plane.
 fn grounded_over_layer_two(config: VehicleConfig, layers: Option<&regia_physics::PhysicsLayers>) -> usize {
     let mut physics = PhysicsWorld::default();
@@ -1309,7 +1079,6 @@ fn grounded_over_layer_two(config: VehicleConfig, layers: Option<&regia_physics:
         .filter(|w| w.grounded)
         .count()
 }
-
 #[test]
 fn wheel_rays_only_hit_the_ground_layers_of_the_config() {
     let with = |ground_layers| VehicleConfig {
@@ -1334,7 +1103,6 @@ fn wheel_rays_only_hit_the_ground_layers_of_the_config() {
         "an empty mask sees nothing"
     );
 }
-
 #[test]
 fn the_query_layer_row_of_the_matrix_filters_the_wheel_rays() {
     let mut layers = regia_physics::PhysicsLayers::default();
@@ -1369,7 +1137,6 @@ fn the_query_layer_row_of_the_matrix_filters_the_wheel_rays() {
 // ---------------------------------------------------------------------------
 // Floating origin (ADR-2435)
 // ---------------------------------------------------------------------------
-
 /// The suspension force and compression of every wheel.
 fn wheel_loads(app: &App, entity: Entity) -> Vec<(f32, f32)> {
     let controller = app.world().get::<VehicleController>(entity).expect("controller");
@@ -1382,11 +1149,9 @@ fn wheel_loads(app: &App, entity: Entity) -> Vec<(f32, f32)> {
         .map(|w| (w.suspension_force, w.compression))
         .collect()
 }
-
 /// A rebase pending for the next fixed step (what `regia_world`'s `rebase_step` does).
 #[derive(Resource, Default)]
 struct PendingRebase(Option<[f32; 3]>);
-
 /// `StreamSet::Rebase` for the test: shifts root transforms and writes `OriginShifted`.
 fn apply_pending_rebase(
     mut pending: ResMut<PendingRebase>,
@@ -1407,7 +1172,6 @@ fn apply_pending_rebase(
         origin_cell: [10, 0, 0],
     });
 }
-
 /// A car resting 10 km out is rebased to the origin between two fixed steps, the way the streaming
 /// runtime does it (roots' `Transform` plus `OriginShifted` in `StreamSet::Rebase`, after the physics
 /// step). The wheels' contact record moves with the shift at once, every wheel stays grounded, and
@@ -1527,7 +1291,6 @@ fn wheel_contacts_survive_a_rebase_without_a_suspension_spike() {
         }
     }
 }
-
 /// `Vehicle::shift_origin` moves the readout's contacts at once; the next update casts afresh.
 #[test]
 fn shift_origin_moves_the_wheel_contacts_until_the_next_update() {
@@ -1565,19 +1328,10 @@ fn shift_origin_moves_the_wheel_contacts_until_the_next_update() {
 // ---------------------------------------------------------------------------
 // Floating-origin rebase (gap-audit-1102 row 655)
 // ---------------------------------------------------------------------------
-
 /// What `shift_physics_origin` does to the bare world's bodies: every body moves by `-shift`.
 fn rebase_bodies(physics: &mut PhysicsWorld, shift: Vec3) {
-    for (_, body) in physics.bodies.iter_mut() {
-        let mut pose = *body.position();
-        pose.translation -= to_rapier_vec3(shift);
-        body.set_position(pose, false);
-    }
-    physics
-        .bodies
-        .propagate_modified_body_positions_to_colliders(&mut physics.colliders);
+    physics.shift_origin(shift);
 }
-
 #[test]
 fn a_rebase_moves_the_wheel_contacts_with_the_chassis() {
     let (mut physics, mut vehicle) = settled_car();
@@ -1626,7 +1380,6 @@ fn a_rebase_moves_the_wheel_contacts_with_the_chassis() {
         twice.wheels[0].contact_point
     );
 }
-
 /// ADR-7431 (5): every wheel setting has a maximum. An anti-roll bar of 1e30 N/m was already
 /// refused (the drivetrain module's 1e9 limit); the wheel settings took any finite value before
 /// (a suspension of 1e30 N/m, a wheel radius of 1e30 m), whose products leave `f32` in the first
@@ -1673,7 +1426,6 @@ fn settings_past_the_maximum_are_refused_with_their_field() {
         assert_eq!(refused.code(), "vehicle_invalid_wheel");
     }
 }
-
 /// ADR-7431 (5): the limit itself is a valid setting; one step past it is not.
 #[test]
 fn the_vehicle_setting_limit_is_inclusive() {
@@ -1691,7 +1443,6 @@ fn the_vehicle_setting_limit_is_inclusive() {
         })
     );
 }
-
 /// ADR-7431 (5): the slip-angle readout between a
 /// rebase and the next update. The contact point is corrected by the pending shift, and the
 /// chassis (and ground) moved with the world, so a car sliding and yawing reads the same slip
@@ -1701,10 +1452,9 @@ fn the_vehicle_setting_limit_is_inclusive() {
 #[test]
 fn slip_angles_read_the_same_across_a_rebase_before_the_next_update() {
     let (mut physics, mut vehicle) = settled_car();
-    let chassis = vehicle.chassis().to_handle();
-    let body = physics.bodies.get_mut(chassis).expect("chassis");
-    body.set_linvel(to_rapier_vec3(Vec3::new(2.0, 0.0, -8.0)), true);
-    body.set_angvel(to_rapier_vec3(Vec3::new(0.0, 0.6, 0.0)), true);
+    let chassis = vehicle.chassis();
+    assert!(physics.set_body_linear_velocity(chassis, Vec3::new(2.0, 0.0, -8.0), true));
+    assert!(physics.set_body_angular_velocity(chassis, Vec3::new(0.0, 0.6, 0.0), true));
     let slips = |physics: &PhysicsWorld, vehicle: &Vehicle| -> Vec<f32> {
         vehicle
             .wheel_states(physics)

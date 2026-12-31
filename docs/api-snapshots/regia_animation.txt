@@ -322,6 +322,9 @@ CrowdStats impl Clone	derive(Clone)
 CrowdStats impl Debug	derive(Debug)
 CrowdStats impl Default	derive(Default)
 CrowdStats impl PartialEq	derive(PartialEq)
+DEFAULT_CHECKPOINT_INTERVAL	pub const DEFAULT_CHECKPOINT_INTERVAL: u64
+DEFAULT_MAX_CACHE_BYTES	pub const DEFAULT_MAX_CACHE_BYTES: usize
+DEFAULT_MAX_SIM_STEPS	pub const DEFAULT_MAX_SIM_STEPS: u64
 DRIVERS_FORMAT_VERSION	pub const DRIVERS_FORMAT_VERSION: u32
 DecayMethod	pub enum DecayMethod { Quintic, Spring }
 DecayMethod impl Clone	derive(Clone)
@@ -538,6 +541,18 @@ FlattenMode impl PartialEq	derive(PartialEq)
 FlattenMode impl Serialize	derive(Serialize)
 FlattenMode::every_frame	pub const fn every_frame() -> Self
 FlattenMode::on_twos	pub const fn on_twos(_: u32) -> Self
+FpsHandIkTarget	pub struct FpsHandIkTarget { pub chain: IkChain, pub target: Vec3, pub pole: Option<Vec3>, pub weight: f32 }
+FpsHandIkTarget impl Clone	derive(Clone)
+FpsHandIkTarget impl Copy	derive(Copy)
+FpsHandIkTarget impl Debug	derive(Debug)
+FpsHandIkTarget impl PartialEq	derive(PartialEq)
+FpsWeaponAnimLayer	pub struct FpsWeaponAnimLayer { pub enabled: bool, pub weapon_joint: Option<u32>, pub weapon_joint_name: Option<String>, pub additive_translation: Vec3, pub additive_rotation: Quat, pub additive_weight: f32, pub left_hand: Option<FpsHandIkTarget>, pub right_hand: Option<FpsHandIkTarget> }
+FpsWeaponAnimLayer impl Clone	derive(Clone)
+FpsWeaponAnimLayer impl Component	derive(Component)
+FpsWeaponAnimLayer impl Debug	derive(Debug)
+FpsWeaponAnimLayer impl Default	impl Default for FpsWeaponAnimLayer
+FpsWeaponAnimLayer impl PartialEq	derive(PartialEq)
+FpsWeaponAnimLayer::is_active	pub fn is_active(&self) -> bool
 Gaze	pub struct Gaze { .. }
 Gaze impl Clone	derive(Clone)
 Gaze impl Component	derive(Component)
@@ -674,6 +689,31 @@ LayerBlendMode impl Eq	derive(Eq)
 LayerBlendMode impl Hash	derive(Hash)
 LayerBlendMode impl PartialEq	derive(PartialEq)
 LayerBlendMode impl Serialize	derive(Serialize)
+LivePose	pub struct LivePose<'a> { pub pose: &'a Pose, pub valid: Option<&'a[bool]>, pub dt: f32 }
+LivePose impl Clone	derive(Clone)
+LivePose impl Copy	derive(Copy)
+LivePose impl Debug	derive(Debug)
+LivePose::new	impl<'a> LivePose<'a>: pub fn new(_: &'a Pose, _: f32) -> Self
+LiveRetargetSettings	pub struct LiveRetargetSettings { pub look_back: f32, pub contact: ContactSettings, pub root_motion_joint: Option<u32> }
+LiveRetargetSettings impl Clone	derive(Clone)
+LiveRetargetSettings impl Debug	derive(Debug)
+LiveRetargetSettings impl Default	impl Default for LiveRetargetSettings
+LiveRetargetSettings impl PartialEq	derive(PartialEq)
+LiveRetargeter	pub struct LiveRetargeter { .. }
+LiveRetargeter impl Clone	derive(Clone)
+LiveRetargeter impl Debug	derive(Debug)
+LiveRetargeter::finish	pub fn finish(&mut self, _: &mut Pose) -> Option<LiveStatus>
+LiveRetargeter::latency_frames	pub fn latency_frames(&self) -> u32
+LiveRetargeter::new	pub fn new(_: Retargeter, _: LiveRetargetSettings) -> Self
+LiveRetargeter::push	pub fn push(&mut self, _: &LivePose<'_>, _: &mut Pose) -> LiveStatus
+LiveRetargeter::reset	pub fn reset(&mut self)
+LiveRetargeter::retargeter	pub fn retargeter(&self) -> &Retargeter
+LiveStatus	pub struct LiveStatus { pub frame: Option<u64>, pub missing: usize, pub latency: f32 }
+LiveStatus impl Clone	derive(Clone)
+LiveStatus impl Copy	derive(Copy)
+LiveStatus impl Debug	derive(Debug)
+LiveStatus impl Default	derive(Default)
+LiveStatus impl PartialEq	derive(PartialEq)
 LocalFrame	pub struct LocalFrame { pub position: [f32; 3], pub rotation: [f32; 4] }
 LocalFrame impl Clone	derive(Clone)
 LocalFrame impl Copy	derive(Copy)
@@ -1049,7 +1089,7 @@ RetargetIssue impl Clone	derive(Clone)
 RetargetIssue impl Debug	derive(Debug)
 RetargetIssue impl PartialEq	derive(PartialEq)
 RetargetIssue impl Serialize	derive(Serialize)
-RetargetOptions	pub struct RetargetOptions { pub roles: BTreeMap<String, RoleSettings>, pub translation_scale: ScaleRule, pub root_motion: RootMotionScale, pub align_facing: bool, pub ik_goals: Vec<IkGoalSpec> }
+RetargetOptions	pub struct RetargetOptions { pub roles: BTreeMap<String, RoleSettings>, pub translation_scale: ScaleRule, pub root_motion: RootMotionScale, pub align_facing: bool, pub ik_goals: Vec<IkGoalSpec>, pub solver: RetargetSolver, pub foot_plant: bool }
 RetargetOptions impl Clone	derive(Clone)
 RetargetOptions impl Debug	derive(Debug)
 RetargetOptions impl Default	impl Default for RetargetOptions
@@ -1060,7 +1100,7 @@ RetargetReport impl Debug	derive(Debug)
 RetargetReport impl PartialEq	derive(PartialEq)
 RetargetReport impl Serialize	derive(Serialize)
 RetargetReport::ok	pub fn ok(&self) -> bool
-RetargetSetup	pub struct RetargetSetup { pub format_version: u32, pub name: String, pub source: RigRoles, pub target: RigRoles, pub roles: BTreeMap<String, RoleSettings>, pub translation_scale: ScaleRule, pub root_motion: RootMotionScale, pub align_facing: bool, pub ik_goals: Vec<IkGoalSpec> }
+RetargetSetup	pub struct RetargetSetup { pub format_version: u32, pub name: String, pub source: RigRoles, pub target: RigRoles, pub roles: BTreeMap<String, RoleSettings>, pub translation_scale: ScaleRule, pub root_motion: RootMotionScale, pub align_facing: bool, pub ik_goals: Vec<IkGoalSpec>, pub solver: RetargetSolver, pub foot_plant: bool }
 RetargetSetup impl Clone	derive(Clone)
 RetargetSetup impl Debug	derive(Debug)
 RetargetSetup impl Default	impl Default for RetargetSetup
@@ -1076,6 +1116,15 @@ RetargetSetupError	pub enum RetargetSetupError { RonParse(ron::error::SpannedErr
 RetargetSetupError impl Debug	derive(Debug)
 RetargetSetupError impl Error	derive(Error)
 RetargetSetupError::code	pub fn code(&self) -> &'static str
+RetargetSolver	pub enum RetargetSolver { Transfer, WholeBody }
+RetargetSolver impl Clone	derive(Clone)
+RetargetSolver impl Copy	derive(Copy)
+RetargetSolver impl Debug	derive(Debug)
+RetargetSolver impl Default	derive(Default)
+RetargetSolver impl Deserialize	derive(Deserialize)
+RetargetSolver impl Eq	derive(Eq)
+RetargetSolver impl PartialEq	derive(PartialEq)
+RetargetSolver impl Serialize	derive(Serialize)
 RigDrivers	pub struct RigDrivers { pub rig: Arc<CompiledRig>, pub state: RigState }
 RigDrivers impl Clone	derive(Clone)
 RigDrivers impl Component	derive(Component)
@@ -1325,12 +1374,30 @@ SocketTargets	pub struct SocketTargets(pub HashMap<(Entity, String), Vec3>);
 SocketTargets impl Debug	derive(Debug)
 SocketTargets impl Default	derive(Default)
 SocketTargets impl Resource	derive(Resource)
+SolverComparison	pub struct SolverComparison { pub transfer: SolverQuality, pub whole_body: SolverQuality }
+SolverComparison impl Clone	derive(Clone)
+SolverComparison impl Debug	derive(Debug)
+SolverComparison impl Default	derive(Default)
+SolverComparison impl PartialEq	derive(PartialEq)
+SolverComparison impl Serialize	derive(Serialize)
+SolverQuality	pub struct SolverQuality { pub foot_slide: f32, pub joint_limit_hits: u32, pub hand_reach_error_max: f32, pub hand_reach_error_mean: f32, pub planted_frames: u32 }
+SolverQuality impl Clone	derive(Clone)
+SolverQuality impl Debug	derive(Debug)
+SolverQuality impl Default	derive(Default)
+SolverQuality impl PartialEq	derive(PartialEq)
+SolverQuality impl Serialize	derive(Serialize)
 SourceNode	pub struct SourceNode { pub index: u32, pub name: String }
 SourceNode impl Clone	derive(Clone)
 SourceNode impl Component	derive(Component)
 SourceNode impl Debug	derive(Debug)
 SourceNode impl Eq	derive(Eq)
 SourceNode impl PartialEq	derive(PartialEq)
+SpringBakeReport	pub struct SpringBakeReport { pub step_hz: f32, pub checkpoint_interval: u64, pub max_cache_bytes: usize, pub cached_bytes: usize, pub timeline_count: usize, pub checkpoint_count: usize, pub evictions: u64, pub active_timeline: Option<u64>, pub current_step: u64, pub current_sim_time: f64, pub last_restored_step: Option<u64>, pub last_resim_steps: u64, pub total_evaluations: u64, pub cache_hits: u64, pub cache_misses: u64, pub state_digest: u64 }
+SpringBakeReport impl Clone	derive(Clone)
+SpringBakeReport impl Copy	derive(Copy)
+SpringBakeReport impl Debug	derive(Debug)
+SpringBakeReport impl Default	derive(Default)
+SpringBakeReport impl PartialEq	derive(PartialEq)
 SpringBoneSetup	pub struct SpringBoneSetup { pub format_version: u32, pub step_hz: f32, pub lod: SpringLod, pub chains: Vec<SpringChain>, pub colliders: Vec<SpringCollider> }
 SpringBoneSetup impl Clone	derive(Clone)
 SpringBoneSetup impl Debug	derive(Debug)
@@ -1346,18 +1413,33 @@ SpringBones impl Clone	derive(Clone)
 SpringBones impl Component	derive(Component)
 SpringBones impl Debug	derive(Debug)
 SpringBones.enabled	pub enabled: bool
+SpringBones::apply_current_state	pub fn apply_current_state(&mut self, _: &Skeleton, _: &mut Pose, _: &Transform)
+SpringBones::apply_impulse	pub fn apply_impulse(&mut self, _: Option<&str>, _: Vec3) -> usize
+SpringBones::apply_impulse_at	pub fn apply_impulse_at(&mut self, _: Option<&str>, _: Vec3, _: f32, _: Vec3) -> usize
+SpringBones::bake_range	pub fn bake_range<F>(&mut self, _: &Skeleton, _: u64, _: f64, _: F) -> SpringBakeReport where F: FnMut(f64, &mut Pose) -> Transform
+SpringBones::bake_report	pub fn bake_report(&self) -> SpringBakeReport
 SpringBones::chain_bound	pub fn chain_bound(&self, _: &str) -> bool
 SpringBones::chain_positions	pub fn chain_positions(&self, _: &str) -> Vec<Vec3>
+SpringBones::clear_seek_cache	pub fn clear_seek_cache(&mut self)
+SpringBones::evaluate_at_time	pub fn evaluate_at_time<F>(&mut self, _: &Skeleton, _: u64, _: f64, _: &mut Pose, _: F) where F: FnMut(f64, &mut Pose) -> Transform
+SpringBones::evaluate_clip_at_time	pub fn evaluate_clip_at_time<R>(&mut self, _: &Skeleton, _: &AnimationClip, _: bool, _: f64, _: R, _: &mut Pose) where R: FnMut(f64) -> Transform
 SpringBones::frozen	pub fn frozen(&self) -> bool
+SpringBones::has_seek_override	pub fn has_seek_override(&self) -> bool
 SpringBones::new	pub fn new(_: SpringBoneSetup) -> Self
 SpringBones::problems	pub fn problems(&self) -> &[String]
 SpringBones::reduced	pub fn reduced(&self) -> bool
 SpringBones::reset	pub fn reset(&mut self)
+SpringBones::seek_config	pub fn seek_config(&self) -> SpringSeekConfig
+SpringBones::set_seek_config	pub fn set_seek_config(&mut self, _: SpringSeekConfig)
+SpringBones::set_seek_override	pub fn set_seek_override(&mut self, _: bool)
 SpringBones::setup	pub fn setup(&self) -> &SpringBoneSetup
 SpringBones::setup_mut	pub fn setup_mut(&mut self) -> &mut SpringBoneSetup
+SpringBones::state_digest	pub fn state_digest(&self) -> u64
 SpringBones::steps_last_frame	pub fn steps_last_frame(&self) -> u32
+SpringBones::take_seek_override	pub fn take_seek_override(&mut self) -> bool
+SpringBones::timeline_key	pub fn timeline_key(_: &str, _: u64) -> u64
 SpringBones::update	pub fn update(&mut self, _: &Skeleton, _: &mut Pose, _: &Transform, _: f32, _: Option<f32>)
-SpringChain	pub struct SpringChain { pub name: String, pub joints: Vec<String>, pub stiffness: f32, pub damping: f32, pub gravity_dir: Vec3, pub gravity_power: f32, pub hit_radius: f32, pub colliders: Vec<String>, pub enabled: bool }
+SpringChain	pub struct SpringChain { pub name: String, pub joints: Vec<String>, pub stiffness: f32, pub damping: f32, pub gravity_dir: Vec3, pub gravity_power: f32, pub hit_radius: f32, pub colliders: Vec<String>, pub enabled: bool, pub joint_limits: Vec<SpringJointLimit>, pub tuning: Option<SpringTuning>, pub stretch: f32, pub root_travel: f32 }
 SpringChain impl Clone	derive(Clone)
 SpringChain impl Debug	derive(Debug)
 SpringChain impl Default	impl Default for SpringChain
@@ -1373,6 +1455,13 @@ SpringCollider impl Serialize	derive(Serialize)
 SpringError	pub enum SpringError { Ron(ron::error::SpannedError), RonWrite(ron::Error), UnknownVersion(u32), Invalid(String) }
 SpringError impl Debug	derive(Debug)
 SpringError impl Error	derive(Error)
+SpringJointLimit	pub struct SpringJointLimit { pub joint: String, pub cone_half_angle: Option<f32>, pub twist_min: Option<f32>, pub twist_max: Option<f32> }
+SpringJointLimit impl Clone	derive(Clone)
+SpringJointLimit impl Debug	derive(Debug)
+SpringJointLimit impl Default	derive(Default)
+SpringJointLimit impl Deserialize	derive(Deserialize)
+SpringJointLimit impl PartialEq	derive(PartialEq)
+SpringJointLimit impl Serialize	derive(Serialize)
 SpringLod	pub struct SpringLod { pub reduced_distance: f32, pub reduced_step_hz: f32, pub freeze_distance: f32 }
 SpringLod impl Clone	derive(Clone)
 SpringLod impl Copy	derive(Copy)
@@ -1381,6 +1470,20 @@ SpringLod impl Default	impl Default for SpringLod
 SpringLod impl Deserialize	derive(Deserialize)
 SpringLod impl PartialEq	derive(PartialEq)
 SpringLod impl Serialize	derive(Serialize)
+SpringSeekConfig	pub struct SpringSeekConfig { pub checkpoint_interval: u64, pub max_cache_bytes: usize, pub max_sim_steps: u64 }
+SpringSeekConfig impl Clone	derive(Clone)
+SpringSeekConfig impl Copy	derive(Copy)
+SpringSeekConfig impl Debug	derive(Debug)
+SpringSeekConfig impl Default	impl Default for SpringSeekConfig
+SpringSeekConfig impl Eq	derive(Eq)
+SpringSeekConfig impl PartialEq	derive(PartialEq)
+SpringTuning	pub struct SpringTuning { pub frequency_hz: f32, pub damping_ratio: f32 }
+SpringTuning impl Clone	derive(Clone)
+SpringTuning impl Copy	derive(Copy)
+SpringTuning impl Debug	derive(Debug)
+SpringTuning impl Deserialize	derive(Deserialize)
+SpringTuning impl PartialEq	derive(PartialEq)
+SpringTuning impl Serialize	derive(Serialize)
 SyncError	pub enum SyncError { Ron(ron::error::SpannedError), RonWrite(ron::Error), UnknownVersion(u32), Invalid(String) }
 SyncError impl Debug	derive(Debug)
 SyncError impl Error	derive(Error)
@@ -1593,6 +1696,7 @@ animedit_migration_sources	pub fn animedit_migration_sources() -> Vec<u32>
 animedit_schema_fingerprint	pub fn animedit_schema_fingerprint() -> String
 animgraph_migration_sources	pub fn animgraph_migration_sources() -> Vec<u32>
 animgraph_schema_fingerprint	pub fn animgraph_schema_fingerprint() -> String
+apply_fps_weapon_layer	pub fn apply_fps_weapon_layer(_: &Skeleton, _: &mut Pose, _: &FpsWeaponAnimLayer, _: &mut Vec<Mat4>)
 authoring	pub mod authoring
 authoring::ANIMEDIT_FORMAT_VERSION	pub use ANIMEDIT_FORMAT_VERSION
 authoring::AnimEditDocument	pub use AnimEditDocument
@@ -1610,14 +1714,14 @@ authoring::ClipEdits impl Serialize	derive(Serialize)
 authoring::ClipEdits::edited_duration	pub fn edited_duration(&self, _: f32) -> f32
 authoring::ClipEdits::effective_time_scale	pub fn effective_time_scale(&self) -> f32
 authoring::ClipEdits::resize_end	pub fn resize_end(&mut self, _: f32, _: f32, _: bool)
-authoring::EditCurve	pub struct EditCurve { pub name: String, pub curve: Curve }
+authoring::EditCurve	pub struct EditCurve { pub name: String, pub curve: Curve, pub handles: Vec<CurveKeyHandles> }
 authoring::EditCurve impl Clone	derive(Clone)
 authoring::EditCurve impl Debug	derive(Debug)
 authoring::EditCurve impl Default	derive(Default)
 authoring::EditCurve impl Deserialize	derive(Deserialize)
 authoring::EditCurve impl PartialEq	derive(PartialEq)
 authoring::EditCurve impl Serialize	derive(Serialize)
-authoring::EditPropertyTrack	pub struct EditPropertyTrack { pub path: String, pub curve: Curve }
+authoring::EditPropertyTrack	pub struct EditPropertyTrack { pub path: String, pub curve: Curve, pub handles: Vec<CurveKeyHandles> }
 authoring::EditPropertyTrack impl Clone	derive(Clone)
 authoring::EditPropertyTrack impl Debug	derive(Debug)
 authoring::EditPropertyTrack impl Default	derive(Default)
@@ -1674,6 +1778,59 @@ blendspace::BlendSpace2D impl Serialize	derive(Serialize)
 blendspace::BlendSpace2D::triangulate	pub fn triangulate(&mut self)
 blendspace::BlendSpace2D::weights	pub fn weights(&self, _: [f32; 2]) -> Vec<(usize, f32)>
 blendspace::BlendSpace2D::weights_into	pub fn weights_into(&self, _: [f32; 2], _: &mut Vec<[usize; 3]>, _: &mut usize, _: &mut u64, _: &mut Vec<(usize, f32)>)
+bone_naming	pub mod bone_naming
+bone_naming::BONE_NAMINGS	pub static BONE_NAMINGS: &[BoneNaming]
+bone_naming::BONE_NAMING_AUTO	pub const BONE_NAMING_AUTO: &str
+bone_naming::BoneNaming	pub struct BoneNaming { pub id: &'static str, pub label: &'static str, pub prefixes: &'static[&'static str], pub sides: [&'static str; 2], pub spine: &'static[&'static str], pub bones: &'static[(&'static str, &'static[&'static str])], pub twist: &'static[&'static str] }
+bone_naming::BoneNaming impl Clone	derive(Clone)
+bone_naming::BoneNaming impl Copy	derive(Copy)
+bone_naming::BoneNaming impl Debug	derive(Debug)
+bone_naming::BoneNaming impl Eq	derive(Eq)
+bone_naming::BoneNaming impl PartialEq	derive(PartialEq)
+bone_naming::BoneNaming::problems	pub fn problems(&self) -> Vec<String>
+bone_naming::BoneNaming::roles	pub fn roles(&self) -> BTreeSet<String>
+bone_naming::BoneNamingError	pub struct BoneNamingError { pub id: String, pub known: String }
+bone_naming::BoneNamingError impl Clone	derive(Clone)
+bone_naming::BoneNamingError impl Debug	derive(Debug)
+bone_naming::BoneNamingError impl Eq	derive(Eq)
+bone_naming::BoneNamingError impl Error	derive(Error)
+bone_naming::BoneNamingError impl PartialEq	derive(PartialEq)
+bone_naming::BoneNamingError::code	pub fn code(&self) -> &'static str
+bone_naming::NamingChoice	pub enum NamingChoice { Auto, Named(&'static BoneNaming) }
+bone_naming::NamingChoice impl Clone	derive(Clone)
+bone_naming::NamingChoice impl Copy	derive(Copy)
+bone_naming::NamingChoice impl Debug	derive(Debug)
+bone_naming::NamingChoice impl Default	derive(Default)
+bone_naming::NamingChoice impl Eq	derive(Eq)
+bone_naming::NamingChoice impl PartialEq	derive(PartialEq)
+bone_naming::NamingChoice::id	pub fn id(&self) -> &'static str
+bone_naming::NamingChoice::parse	pub fn parse(_: &str) -> Result<Self, BoneNamingError>
+bone_naming::NamingChoice::parse_in	pub fn parse_in(_: &str, _: &'static[BoneNaming]) -> Result<Self, BoneNamingError>
+bone_naming::NamingDetection	pub struct NamingDetection { pub scores: Vec<NamingScore>, pub best: Option<usize>, pub tied: Vec<&'static str> }
+bone_naming::NamingDetection impl Clone	derive(Clone)
+bone_naming::NamingDetection impl Debug	derive(Debug)
+bone_naming::NamingDetection impl Default	derive(Default)
+bone_naming::NamingDetection impl Eq	derive(Eq)
+bone_naming::NamingDetection impl PartialEq	derive(PartialEq)
+bone_naming::NamingDetection::top_score	pub fn top_score(&self) -> f32
+bone_naming::NamingMap	pub struct NamingMap { pub convention: Option<&'static str>, pub score: f32, pub tied: Vec<&'static str>, pub profile: RetargetProfile, pub guessed: Vec<String>, pub twist: Vec<String>, pub unmapped: Vec<String> }
+bone_naming::NamingMap impl Clone	derive(Clone)
+bone_naming::NamingMap impl Debug	derive(Debug)
+bone_naming::NamingMap impl Default	derive(Default)
+bone_naming::NamingMap impl PartialEq	derive(PartialEq)
+bone_naming::NamingMap::role_of	pub fn role_of(&self, _: &str) -> Option<&str>
+bone_naming::NamingScore	pub struct NamingScore { pub id: &'static str, pub matched: u32, pub required: u32 }
+bone_naming::NamingScore impl Clone	derive(Clone)
+bone_naming::NamingScore impl Copy	derive(Copy)
+bone_naming::NamingScore impl Debug	derive(Debug)
+bone_naming::NamingScore impl Eq	derive(Eq)
+bone_naming::NamingScore impl PartialEq	derive(PartialEq)
+bone_naming::NamingScore::value	pub fn value(&self) -> f32
+bone_naming::detect_naming	pub fn detect_naming(_: &Skeleton, _: &[BoneNaming]) -> NamingDetection
+bone_naming::map_skeleton	pub fn map_skeleton(_: &Skeleton, _: NamingChoice) -> NamingMap
+bone_naming::map_skeleton_in	pub fn map_skeleton_in(_: &Skeleton, _: NamingChoice, _: &'static[BoneNaming]) -> NamingMap
+bone_naming::unmapped_joints	pub fn unmapped_joints(_: &Skeleton, _: &RetargetProfile, _: Option<&BoneNaming>) -> (Vec<String>, Vec<String>)
+canonical_step_hz	pub fn canonical_step_hz(_: f32) -> f32
 capsule_rig	pub mod capsule_rig
 capsule_rig::CapsuleBone	pub struct CapsuleBone { pub start: u32, pub tip: CapsuleTip, pub radius: f32 }
 capsule_rig::CapsuleBone impl Clone	derive(Clone)
@@ -2045,6 +2202,211 @@ crowd::CrowdSettings	pub use CrowdSettings
 crowd::CrowdStats	pub use CrowdStats
 crowd::apply_crowd_animation	pub fn apply_crowd_animation(_: Commands, _: Res<CrowdAnimation>, _: Query<CrowdMemberRig, With<SkinnedMesh>>)
 crowd::step_crowd_animation	pub fn step_crowd_animation(_: ResMut<CrowdAnimation>, _: Res<regia_app::FixedTime>)
+crowd_archetype	pub mod crowd_archetype
+crowd_archetype::ArchetypeBakeDef	pub struct ArchetypeBakeDef { pub clip_tex_format: ClipTexFormatDef, pub impostor: bool, pub impostor_views: u8 }
+crowd_archetype::ArchetypeBakeDef impl Clone	derive(Clone)
+crowd_archetype::ArchetypeBakeDef impl Copy	derive(Copy)
+crowd_archetype::ArchetypeBakeDef impl Debug	derive(Debug)
+crowd_archetype::ArchetypeBakeDef impl Default	impl Default for ArchetypeBakeDef
+crowd_archetype::ArchetypeBakeDef impl Deserialize	derive(Deserialize)
+crowd_archetype::ArchetypeBakeDef impl Eq	derive(Eq)
+crowd_archetype::ArchetypeBakeDef impl PartialEq	derive(PartialEq)
+crowd_archetype::ArchetypeBakeDef impl Serialize	derive(Serialize)
+crowd_archetype::ArchetypeClipDef	pub struct ArchetypeClipDef { pub name: String, pub source: ClipSourceDef, pub looping: bool, pub additive: bool, pub impostor_frames: Option<u16> }
+crowd_archetype::ArchetypeClipDef impl Clone	derive(Clone)
+crowd_archetype::ArchetypeClipDef impl Debug	derive(Debug)
+crowd_archetype::ArchetypeClipDef impl Deserialize	derive(Deserialize)
+crowd_archetype::ArchetypeClipDef impl PartialEq	derive(PartialEq)
+crowd_archetype::ArchetypeClipDef impl Serialize	derive(Serialize)
+crowd_archetype::ArchetypeGaitDef	pub struct ArchetypeGaitDef { pub clip: String, pub speed_mps: GaitSpeedDef }
+crowd_archetype::ArchetypeGaitDef impl Clone	derive(Clone)
+crowd_archetype::ArchetypeGaitDef impl Debug	derive(Debug)
+crowd_archetype::ArchetypeGaitDef impl Deserialize	derive(Deserialize)
+crowd_archetype::ArchetypeGaitDef impl PartialEq	derive(PartialEq)
+crowd_archetype::ArchetypeGaitDef impl Serialize	derive(Serialize)
+crowd_archetype::ArchetypeMeshDef	pub struct ArchetypeMeshDef { pub mesh: String, pub screen_size: f32 }
+crowd_archetype::ArchetypeMeshDef impl Clone	derive(Clone)
+crowd_archetype::ArchetypeMeshDef impl Debug	derive(Debug)
+crowd_archetype::ArchetypeMeshDef impl Deserialize	derive(Deserialize)
+crowd_archetype::ArchetypeMeshDef impl PartialEq	derive(PartialEq)
+crowd_archetype::ArchetypeMeshDef impl Serialize	derive(Serialize)
+crowd_archetype::CROWD_ARCHETYPE_FORMAT	pub const CROWD_ARCHETYPE_FORMAT: &str
+crowd_archetype::CROWD_ARCHETYPE_FORMAT_VERSION	pub const CROWD_ARCHETYPE_FORMAT_VERSION: u32
+crowd_archetype::CROWD_ARCHETYPE_SUFFIX	pub const CROWD_ARCHETYPE_SUFFIX: &str
+crowd_archetype::ClipSourceDef	pub struct ClipSourceDef { pub path: String, pub take: Option<String> }
+crowd_archetype::ClipSourceDef impl Clone	derive(Clone)
+crowd_archetype::ClipSourceDef impl Debug	derive(Debug)
+crowd_archetype::ClipSourceDef impl Deserialize	derive(Deserialize)
+crowd_archetype::ClipSourceDef impl Eq	derive(Eq)
+crowd_archetype::ClipSourceDef impl PartialEq	derive(PartialEq)
+crowd_archetype::ClipSourceDef impl Serialize	derive(Serialize)
+crowd_archetype::ClipTexFormatDef	pub enum ClipTexFormatDef { Rgba16Float, Rgba32Float }
+crowd_archetype::ClipTexFormatDef impl Clone	derive(Clone)
+crowd_archetype::ClipTexFormatDef impl Copy	derive(Copy)
+crowd_archetype::ClipTexFormatDef impl Debug	derive(Debug)
+crowd_archetype::ClipTexFormatDef impl Default	derive(Default)
+crowd_archetype::ClipTexFormatDef impl Deserialize	derive(Deserialize)
+crowd_archetype::ClipTexFormatDef impl Eq	derive(Eq)
+crowd_archetype::ClipTexFormatDef impl PartialEq	derive(PartialEq)
+crowd_archetype::ClipTexFormatDef impl Serialize	derive(Serialize)
+crowd_archetype::CrowdArchetypeDef	pub struct CrowdArchetypeDef { pub format_version: u32, pub name: String, pub skeleton: String, pub meshes: Vec<ArchetypeMeshDef>, pub clips: Vec<ArchetypeClipDef>, pub gaits: Vec<ArchetypeGaitDef>, pub sync_markers: Vec<ClipSyncMarkersDef>, pub motion_tree: Option<String>, pub brain: Option<String>, pub tint_mask: Option<String>, pub bake: ArchetypeBakeDef, pub tags: Vec<String> }
+crowd_archetype::CrowdArchetypeDef impl Clone	derive(Clone)
+crowd_archetype::CrowdArchetypeDef impl Debug	derive(Debug)
+crowd_archetype::CrowdArchetypeDef impl Deserialize	derive(Deserialize)
+crowd_archetype::CrowdArchetypeDef impl PartialEq	derive(PartialEq)
+crowd_archetype::CrowdArchetypeDef impl Serialize	derive(Serialize)
+crowd_archetype::CrowdArchetypeDef::from_ron	pub fn from_ron(_: &str) -> Result<Self, AuthoredError>
+crowd_archetype::CrowdArchetypeDef::to_ron_string	pub fn to_ron_string(&self) -> Result<String, AuthoredError>
+crowd_archetype::CrowdArchetypeDef::validate	pub fn validate(&self) -> Result<(), AuthoredError>
+crowd_archetype::GaitSpeedDef	pub enum GaitSpeedDef { Auto, Fixed(f32) }
+crowd_archetype::GaitSpeedDef impl Clone	derive(Clone)
+crowd_archetype::GaitSpeedDef impl Copy	derive(Copy)
+crowd_archetype::GaitSpeedDef impl Debug	derive(Debug)
+crowd_archetype::GaitSpeedDef impl Default	derive(Default)
+crowd_archetype::GaitSpeedDef impl Deserialize	derive(Deserialize)
+crowd_archetype::GaitSpeedDef impl PartialEq	derive(PartialEq)
+crowd_archetype::GaitSpeedDef impl Serialize	derive(Serialize)
+crowd_archetype::MAX_ARCHETYPE_CLIPS	pub const MAX_ARCHETYPE_CLIPS: usize
+crowd_archetype::MAX_ARCHETYPE_LODS	pub const MAX_ARCHETYPE_LODS: usize
+crowd_archetype::MAX_ARCHETYPE_TAGS	pub const MAX_ARCHETYPE_TAGS: usize
+crowd_archetype::MAX_IMPOSTOR_FRAMES	pub const MAX_IMPOSTOR_FRAMES: u32
+crowd_archetype::crowd_archetype_migration_sources	pub fn crowd_archetype_migration_sources() -> Vec<u32>
+crowd_archetype::crowd_archetype_schema_fingerprint	pub fn crowd_archetype_schema_fingerprint() -> String
+crowd_archetype::migrate_crowd_archetype_ron	pub fn migrate_crowd_archetype_ron(_: &str) -> Result<String, AuthoredError>
+crowd_motion	pub mod crowd_motion
+crowd_motion::ADDITIVE_SLOTS	pub const ADDITIVE_SLOTS: u8
+crowd_motion::ActionFinish	pub enum ActionFinish { Hold, TransitionTo(String) }
+crowd_motion::ActionFinish impl Clone	derive(Clone)
+crowd_motion::ActionFinish impl Debug	derive(Debug)
+crowd_motion::ActionFinish impl Default	derive(Default)
+crowd_motion::ActionFinish impl Deserialize	derive(Deserialize)
+crowd_motion::ActionFinish impl Eq	derive(Eq)
+crowd_motion::ActionFinish impl PartialEq	derive(PartialEq)
+crowd_motion::ActionFinish impl Serialize	derive(Serialize)
+crowd_motion::ActionVariantDef	pub struct ActionVariantDef { pub clip: String, pub weight: f32 }
+crowd_motion::ActionVariantDef impl Clone	derive(Clone)
+crowd_motion::ActionVariantDef impl Debug	derive(Debug)
+crowd_motion::ActionVariantDef impl Deserialize	derive(Deserialize)
+crowd_motion::ActionVariantDef impl PartialEq	derive(PartialEq)
+crowd_motion::ActionVariantDef impl Serialize	derive(Serialize)
+crowd_motion::AdditiveLayerDef	pub struct AdditiveLayerDef { pub name: String, pub slot: u8, pub clip: String, pub mode: LayerBlendMode, pub reference: AdditiveRef, pub looping: bool, pub speed: f32, pub mask_roots: Vec<String> }
+crowd_motion::AdditiveLayerDef impl Clone	derive(Clone)
+crowd_motion::AdditiveLayerDef impl Debug	derive(Debug)
+crowd_motion::AdditiveLayerDef impl Deserialize	derive(Deserialize)
+crowd_motion::AdditiveLayerDef impl PartialEq	derive(PartialEq)
+crowd_motion::AdditiveLayerDef impl Serialize	derive(Serialize)
+crowd_motion::AdditiveRef	pub enum AdditiveRef { BindPose, FrameZero }
+crowd_motion::AdditiveRef impl Clone	derive(Clone)
+crowd_motion::AdditiveRef impl Copy	derive(Copy)
+crowd_motion::AdditiveRef impl Debug	derive(Debug)
+crowd_motion::AdditiveRef impl Default	derive(Default)
+crowd_motion::AdditiveRef impl Deserialize	derive(Deserialize)
+crowd_motion::AdditiveRef impl Eq	derive(Eq)
+crowd_motion::AdditiveRef impl PartialEq	derive(PartialEq)
+crowd_motion::AdditiveRef impl Serialize	derive(Serialize)
+crowd_motion::BlendCurveDef	pub enum BlendCurveDef { Linear, Smoothstep }
+crowd_motion::BlendCurveDef impl Clone	derive(Clone)
+crowd_motion::BlendCurveDef impl Copy	derive(Copy)
+crowd_motion::BlendCurveDef impl Debug	derive(Debug)
+crowd_motion::BlendCurveDef impl Default	derive(Default)
+crowd_motion::BlendCurveDef impl Deserialize	derive(Deserialize)
+crowd_motion::BlendCurveDef impl Eq	derive(Eq)
+crowd_motion::BlendCurveDef impl PartialEq	derive(PartialEq)
+crowd_motion::BlendCurveDef impl Serialize	derive(Serialize)
+crowd_motion::CROWD_MOTION_FORMAT	pub const CROWD_MOTION_FORMAT: &str
+crowd_motion::CROWD_MOTION_FORMAT_VERSION	pub const CROWD_MOTION_FORMAT_VERSION: u32
+crowd_motion::CROWD_MOTION_SUFFIX	pub const CROWD_MOTION_SUFFIX: &str
+crowd_motion::ClipSyncMarkersDef	pub struct ClipSyncMarkersDef { pub clip: String, pub markers: Vec<MotionSyncMarkerDef> }
+crowd_motion::ClipSyncMarkersDef impl Clone	derive(Clone)
+crowd_motion::ClipSyncMarkersDef impl Debug	derive(Debug)
+crowd_motion::ClipSyncMarkersDef impl Deserialize	derive(Deserialize)
+crowd_motion::ClipSyncMarkersDef impl PartialEq	derive(PartialEq)
+crowd_motion::ClipSyncMarkersDef impl Serialize	derive(Serialize)
+crowd_motion::CrowdMotionTreeDef	pub struct CrowdMotionTreeDef { pub format_version: u32, pub name: String, pub default_state: String, pub terrain: TerrainAdaptDef, pub sync_markers: Vec<ClipSyncMarkersDef>, pub states: Vec<MotionStateDef>, pub transitions: Vec<MotionTransitionDef>, pub additive_layers: Vec<AdditiveLayerDef> }
+crowd_motion::CrowdMotionTreeDef impl Clone	derive(Clone)
+crowd_motion::CrowdMotionTreeDef impl Debug	derive(Debug)
+crowd_motion::CrowdMotionTreeDef impl Deserialize	derive(Deserialize)
+crowd_motion::CrowdMotionTreeDef impl PartialEq	derive(PartialEq)
+crowd_motion::CrowdMotionTreeDef impl Serialize	derive(Serialize)
+crowd_motion::CrowdMotionTreeDef::from_ron	pub fn from_ron(_: &str) -> Result<Self, AuthoredError>
+crowd_motion::CrowdMotionTreeDef::to_ron_string	pub fn to_ron_string(&self) -> Result<String, AuthoredError>
+crowd_motion::CrowdMotionTreeDef::validate	pub fn validate(&self) -> Result<(), AuthoredError>
+crowd_motion::GroundPinMode	pub enum GroundPinMode { Inherit, None }
+crowd_motion::GroundPinMode impl Clone	derive(Clone)
+crowd_motion::GroundPinMode impl Copy	derive(Copy)
+crowd_motion::GroundPinMode impl Debug	derive(Debug)
+crowd_motion::GroundPinMode impl Default	derive(Default)
+crowd_motion::GroundPinMode impl Deserialize	derive(Deserialize)
+crowd_motion::GroundPinMode impl Eq	derive(Eq)
+crowd_motion::GroundPinMode impl PartialEq	derive(PartialEq)
+crowd_motion::GroundPinMode impl Serialize	derive(Serialize)
+crowd_motion::LayerBlendMode	pub enum LayerBlendMode { Additive, Override }
+crowd_motion::LayerBlendMode impl Clone	derive(Clone)
+crowd_motion::LayerBlendMode impl Copy	derive(Copy)
+crowd_motion::LayerBlendMode impl Debug	derive(Debug)
+crowd_motion::LayerBlendMode impl Default	derive(Default)
+crowd_motion::LayerBlendMode impl Deserialize	derive(Deserialize)
+crowd_motion::LayerBlendMode impl Eq	derive(Eq)
+crowd_motion::LayerBlendMode impl PartialEq	derive(PartialEq)
+crowd_motion::LayerBlendMode impl Serialize	derive(Serialize)
+crowd_motion::MAX_ACTION_VARIANTS	pub const MAX_ACTION_VARIANTS: usize
+crowd_motion::MAX_ADDITIVE_LAYERS	pub const MAX_ADDITIVE_LAYERS: usize
+crowd_motion::MAX_MASK_ROOTS	pub const MAX_MASK_ROOTS: usize
+crowd_motion::MAX_MOTION_STATES	pub const MAX_MOTION_STATES: usize
+crowd_motion::MAX_MOTION_TRANSITIONS	pub const MAX_MOTION_TRANSITIONS: usize
+crowd_motion::MAX_SYNC_MARKERS	pub const MAX_SYNC_MARKERS: usize
+crowd_motion::MotionStateDef	pub struct MotionStateDef { pub name: String, pub kind: MotionStateKind, pub allow_foot_lock: bool, pub ground_pin: GroundPinMode }
+crowd_motion::MotionStateDef impl Clone	derive(Clone)
+crowd_motion::MotionStateDef impl Debug	derive(Debug)
+crowd_motion::MotionStateDef impl Deserialize	derive(Deserialize)
+crowd_motion::MotionStateDef impl PartialEq	derive(PartialEq)
+crowd_motion::MotionStateDef impl Serialize	derive(Serialize)
+crowd_motion::MotionStateKind	pub enum MotionStateKind { Locomotion, Action { variants: Vec<ActionVariantDef>, looping: bool, speed: f32, on_finish: ActionFinish } }
+crowd_motion::MotionStateKind impl Clone	derive(Clone)
+crowd_motion::MotionStateKind impl Debug	derive(Debug)
+crowd_motion::MotionStateKind impl Deserialize	derive(Deserialize)
+crowd_motion::MotionStateKind impl PartialEq	derive(PartialEq)
+crowd_motion::MotionStateKind impl Serialize	derive(Serialize)
+crowd_motion::MotionSyncMarkerDef	pub struct MotionSyncMarkerDef { pub name: String, pub phase: f32 }
+crowd_motion::MotionSyncMarkerDef impl Clone	derive(Clone)
+crowd_motion::MotionSyncMarkerDef impl Debug	derive(Debug)
+crowd_motion::MotionSyncMarkerDef impl Deserialize	derive(Deserialize)
+crowd_motion::MotionSyncMarkerDef impl PartialEq	derive(PartialEq)
+crowd_motion::MotionSyncMarkerDef impl Serialize	derive(Serialize)
+crowd_motion::MotionTransitionDef	pub struct MotionTransitionDef { pub from: TransitionFrom, pub to: String, pub duration_s: f32, pub curve: BlendCurveDef, pub sync: SyncModeDef, pub exit_time: Option<f32> }
+crowd_motion::MotionTransitionDef impl Clone	derive(Clone)
+crowd_motion::MotionTransitionDef impl Debug	derive(Debug)
+crowd_motion::MotionTransitionDef impl Deserialize	derive(Deserialize)
+crowd_motion::MotionTransitionDef impl PartialEq	derive(PartialEq)
+crowd_motion::MotionTransitionDef impl Serialize	derive(Serialize)
+crowd_motion::SyncModeDef	pub enum SyncModeDef { None, NormalizedPhase, Marker(String) }
+crowd_motion::SyncModeDef impl Clone	derive(Clone)
+crowd_motion::SyncModeDef impl Debug	derive(Debug)
+crowd_motion::SyncModeDef impl Default	derive(Default)
+crowd_motion::SyncModeDef impl Deserialize	derive(Deserialize)
+crowd_motion::SyncModeDef impl Eq	derive(Eq)
+crowd_motion::SyncModeDef impl PartialEq	derive(PartialEq)
+crowd_motion::SyncModeDef impl Serialize	derive(Serialize)
+crowd_motion::TerrainAdaptDef	pub struct TerrainAdaptDef { pub enabled: bool, pub max_slope_lean_deg: f32, pub counter_lean_scale: f32, pub stance_span_m: f32, pub max_pelvis_drop_m: f32, pub slope_smooth_hz: f32 }
+crowd_motion::TerrainAdaptDef impl Clone	derive(Clone)
+crowd_motion::TerrainAdaptDef impl Copy	derive(Copy)
+crowd_motion::TerrainAdaptDef impl Debug	derive(Debug)
+crowd_motion::TerrainAdaptDef impl Default	impl Default for TerrainAdaptDef
+crowd_motion::TerrainAdaptDef impl Deserialize	derive(Deserialize)
+crowd_motion::TerrainAdaptDef impl PartialEq	derive(PartialEq)
+crowd_motion::TerrainAdaptDef impl Serialize	derive(Serialize)
+crowd_motion::TransitionFrom	pub enum TransitionFrom { State(String), Any }
+crowd_motion::TransitionFrom impl Clone	derive(Clone)
+crowd_motion::TransitionFrom impl Debug	derive(Debug)
+crowd_motion::TransitionFrom impl Deserialize	derive(Deserialize)
+crowd_motion::TransitionFrom impl Eq	derive(Eq)
+crowd_motion::TransitionFrom impl Ord	derive(Ord)
+crowd_motion::TransitionFrom impl PartialEq	derive(PartialEq)
+crowd_motion::TransitionFrom impl PartialOrd	derive(PartialOrd)
+crowd_motion::TransitionFrom impl Serialize	derive(Serialize)
+crowd_motion::crowd_motion_migration_sources	pub fn crowd_motion_migration_sources() -> Vec<u32>
+crowd_motion::crowd_motion_schema_fingerprint	pub fn crowd_motion_schema_fingerprint() -> String
+crowd_motion::migrate_crowd_motion_ron	pub fn migrate_crowd_motion_ron(_: &str) -> Result<String, AuthoredError>
 curve	pub mod curve
 curve::Curve	pub struct Curve { pub keys: Vec<CurveKey>, pub pre: CurveExtrapolation, pub post: CurveExtrapolation }
 curve::Curve impl Clone	derive(Clone)
@@ -2127,6 +2489,40 @@ curve::GradientKey impl Reflect	derive(Reflect)
 curve::GradientKey impl Serialize	derive(Serialize)
 curve::extrapolate	pub fn extrapolate(_: f32, _: CurveEnds, _: CurveExtrapolation, _: impl FnOnce(f32) -> f32) -> f32
 curve::hermite	pub fn hermite(_: f32, _: f32, _: f32, _: f32, _: f32) -> f32
+curve_tangents	pub mod curve_tangents
+curve_tangents::CurveKeyHandles	pub struct CurveKeyHandles { pub mode: TangentMode, pub left_weight: f32, pub right_weight: f32 }
+curve_tangents::CurveKeyHandles impl Clone	derive(Clone)
+curve_tangents::CurveKeyHandles impl Copy	derive(Copy)
+curve_tangents::CurveKeyHandles impl Debug	derive(Debug)
+curve_tangents::CurveKeyHandles impl Default	impl Default for CurveKeyHandles
+curve_tangents::CurveKeyHandles impl Deserialize	derive(Deserialize)
+curve_tangents::CurveKeyHandles impl PartialEq	derive(PartialEq)
+curve_tangents::CurveKeyHandles impl Serialize	derive(Serialize)
+curve_tangents::CurveKeyHandles::new	pub fn new(_: TangentMode) -> Self
+curve_tangents::TangentMode	pub enum TangentMode { Auto, AutoClamped, Linear, Constant, Free, Aligned, Broken }
+curve_tangents::TangentMode impl Clone	derive(Clone)
+curve_tangents::TangentMode impl Copy	derive(Copy)
+curve_tangents::TangentMode impl Debug	derive(Debug)
+curve_tangents::TangentMode impl Default	derive(Default)
+curve_tangents::TangentMode impl Deserialize	derive(Deserialize)
+curve_tangents::TangentMode impl Eq	derive(Eq)
+curve_tangents::TangentMode impl PartialEq	derive(PartialEq)
+curve_tangents::TangentMode impl Serialize	derive(Serialize)
+curve_tangents::TangentMode::from_name	pub fn from_name(_: &str) -> Option<Self>
+curve_tangents::TangentMode::name	pub fn name(self) -> &'static str
+curve_tangents::UNWEIGHTED_TANGENT_WEIGHT	pub const UNWEIGHTED_TANGENT_WEIGHT: f32
+curve_tangents::auto_slope	pub fn auto_slope(_: &[CurveKey], _: usize) -> f32
+curve_tangents::bake_authored	pub fn bake_authored(_: &Curve, _: &[CurveKeyHandles], _: f32, _: f32) -> TrackCurve<f32>
+curve_tangents::clamped_slope	pub fn clamped_slope(_: &[CurveKey], _: usize) -> f32
+curve_tangents::euler_filter_curve	pub fn euler_filter_curve(_: &mut Curve, _: f32) -> bool
+curve_tangents::euler_filter_values	pub fn euler_filter_values(_: &mut[f32], _: f32)
+curve_tangents::infer_handle	pub fn infer_handle(_: &[CurveKey], _: usize) -> CurveKeyHandles
+curve_tangents::infer_handles	pub fn infer_handles(_: &Curve) -> Vec<CurveKeyHandles>
+curve_tangents::resolved_kind	pub fn resolved_kind(_: &[CurveKey], _: &[CurveKeyHandles], _: usize) -> CurveKeyKind
+curve_tangents::sanitize_weight	pub fn sanitize_weight(_: f32) -> f32
+curve_tangents::value_at_authored	pub fn value_at_authored(_: &Curve, _: &[CurveKeyHandles], _: f32) -> f32
+curve_tangents::weighted_bezier_at_u	pub fn weighted_bezier_at_u(_: (f32, f32), _: (f32, f32), _: f32, _: f32, _: (f32, f32), _: f32) -> (f32, f32)
+curve_tangents::with_resolved_kinds	pub fn with_resolved_kinds(_: &Curve, _: &[CurveKeyHandles]) -> Curve
 debug	pub mod debug
 debug::GraphDebug	pub struct GraphDebug { pub nodes: Vec<NodeDebug>, pub parameters: Vec<(String, ParamValue)>, pub ik: Vec<IkNodeDebug> }
 debug::GraphDebug impl Clone	derive(Clone)
@@ -2578,7 +2974,7 @@ foot_ik::PlantLockStep impl Debug	derive(Debug)
 foot_ik::PlantLockStep impl Default	derive(Default)
 foot_ik::PlantLockStep impl Eq	derive(Eq)
 foot_ik::PlantLockStep impl PartialEq	derive(PartialEq)
-foot_ik::PlantRelease	pub enum PlantRelease { Fixed, Follow }
+foot_ik::PlantRelease	pub enum PlantRelease { Fixed, Follow, FollowAfterLift }
 foot_ik::PlantRelease impl Clone	derive(Clone)
 foot_ik::PlantRelease impl Copy	derive(Copy)
 foot_ik::PlantRelease impl Debug	derive(Debug)
@@ -2671,6 +3067,10 @@ foot_ik::shape::find_step_edge	pub use foot_ik::find_step_edge
 foot_ik::shape::foot_shape_from_bind	pub use foot_ik::foot_shape_from_bind
 foot_ik::shape::probe_foot_sole	pub use foot_ik::probe_foot_sole
 foot_ik::solve_foot_ik	pub fn solve_foot_ik(_: &Skeleton, _: &mut Pose, _: &FootIkPlan, _: &[FootIkLeg], _: Option<Vec3>)
+fps_layer	pub mod fps_layer
+fps_layer::FpsHandIkTarget	pub use FpsHandIkTarget
+fps_layer::FpsWeaponAnimLayer	pub use FpsWeaponAnimLayer
+fps_layer::apply_fps_weapon_layer	pub use apply_fps_weapon_layer
 full_body_ik	pub mod full_body_ik
 gait	pub mod gait
 gait::FootMode	pub enum FootMode { Tripod, Forced, Waiting, Hanging }
@@ -3262,6 +3662,58 @@ graph::migrate_document	pub fn migrate_document(_: &mut AnimGraphDocument) -> Re
 graph::migrate_with	pub fn migrate_with(_: &mut AnimGraphDocument, _: &[MigrationStep]) -> Result<u32, AnimGraphError>
 graph::registered_migrations	pub fn registered_migrations() -> &'static[MigrationStep]
 graph::trigger_decl	pub fn trigger_decl(_: &str) -> ParamDecl
+hair_sim	pub mod hair_sim
+hair_sim::HairCollider	pub struct HairCollider { pub transform: Affine3A, pub shape: ColliderShape }
+hair_sim::HairCollider impl Clone	derive(Clone)
+hair_sim::HairCollider impl Copy	derive(Copy)
+hair_sim::HairCollider impl Debug	derive(Debug)
+hair_sim::HairCollider impl PartialEq	derive(PartialEq)
+hair_sim::HairGuideSim	pub struct HairGuideSim { .. }
+hair_sim::HairGuideSim impl Clone	derive(Clone)
+hair_sim::HairGuideSim impl Debug	derive(Debug)
+hair_sim::HairGuideSim::advance_to	pub fn advance_to<'a>(&mut self, _: u64, _: impl FnMut(u64) -> HairStepInput<'a>) -> Result<(), HairSimError>
+hair_sim::HairGuideSim::checkpoint	pub fn checkpoint(&self) -> HairSimState
+hair_sim::HairGuideSim::fraction	pub fn fraction(&self, _: f32) -> f32
+hair_sim::HairGuideSim::from_groom	pub fn from_groom(_: &GroomAsset, _: HairSimParams) -> Result<Self, HairSimError>
+hair_sim::HairGuideSim::from_guides	pub fn from_guides(_: &[Vec3], _: &[u32], _: HairSimParams) -> Result<Self, HairSimError>
+hair_sim::HairGuideSim::guide_count	pub fn guide_count(&self) -> usize
+hair_sim::HairGuideSim::guide_offsets	pub fn guide_offsets(&self) -> &[u32]
+hair_sim::HairGuideSim::local_positions	pub fn local_positions(&self) -> Vec<Vec3>
+hair_sim::HairGuideSim::max_deflection	pub fn max_deflection(&self) -> f32
+hair_sim::HairGuideSim::params	pub fn params(&self) -> &HairSimParams
+hair_sim::HairGuideSim::read_local	pub fn read_local(&self, _: f32, _: &mut Vec<Vec3>)
+hair_sim::HairGuideSim::reset	pub fn reset(&mut self)
+hair_sim::HairGuideSim::restore	pub fn restore(&mut self, _: &HairSimState) -> Result<(), HairSimError>
+hair_sim::HairGuideSim::seek	pub fn seek<'a>(&mut self, _: u64, _: impl FnMut(u64) -> HairStepInput<'a>) -> Result<(), HairSimError>
+hair_sim::HairGuideSim::set_params	pub fn set_params(&mut self, _: HairSimParams) -> Result<(), HairSimError>
+hair_sim::HairGuideSim::step	pub fn step(&mut self, _: f32, _: &HairStepInput<'_>) -> Result<u32, HairSimError>
+hair_sim::HairGuideSim::steps	pub fn steps(&self) -> u64
+hair_sim::HairGuideSim::world_positions	pub fn world_positions(&self) -> Vec<Vec3>
+hair_sim::HairSimError	pub enum HairSimError { Groom(GroomError), Guides(&'static str), TooManyPoints(usize), TooManyColliders(usize), Value(&'static str), Checkpoint }
+hair_sim::HairSimError impl Clone	derive(Clone)
+hair_sim::HairSimError impl Debug	derive(Debug)
+hair_sim::HairSimError impl Error	derive(Error)
+hair_sim::HairSimError impl PartialEq	derive(PartialEq)
+hair_sim::HairSimParams	pub struct HairSimParams { pub step_hz: f32, pub stiffness: f32, pub tip_stiffness: f32, pub damping: f32, pub air_drag: f32, pub gravity: Vec3, pub rest_down: Vec3, pub hit_radius: f32, pub teleport_distance: f32 }
+hair_sim::HairSimParams impl Clone	derive(Clone)
+hair_sim::HairSimParams impl Copy	derive(Copy)
+hair_sim::HairSimParams impl Debug	derive(Debug)
+hair_sim::HairSimParams impl Default	impl Default for HairSimParams
+hair_sim::HairSimParams impl PartialEq	derive(PartialEq)
+hair_sim::HairSimParams::validate	pub fn validate(&self) -> Result<(), HairSimError>
+hair_sim::HairSimState	pub struct HairSimState { .. }
+hair_sim::HairSimState impl Clone	derive(Clone)
+hair_sim::HairSimState impl Debug	derive(Debug)
+hair_sim::HairSimState impl PartialEq	derive(PartialEq)
+hair_sim::HairStepInput	pub struct HairStepInput<'a> { pub root: Affine3A, pub wind: Vec3, pub colliders: &'a[HairCollider] }
+hair_sim::HairStepInput impl Clone	derive(Clone)
+hair_sim::HairStepInput impl Copy	derive(Copy)
+hair_sim::HairStepInput impl Debug	derive(Debug)
+hair_sim::HairStepInput impl Default	derive(Default)
+hair_sim::HairStepInput impl PartialEq	derive(PartialEq)
+hair_sim::MAX_HAIR_COLLIDERS	pub const MAX_HAIR_COLLIDERS: usize
+hair_sim::MAX_HAIR_SIM_POINTS	pub const MAX_HAIR_SIM_POINTS: usize
+hair_sim::MAX_HAIR_SUBSTEPS	pub const MAX_HAIR_SUBSTEPS: u32
 ik	pub mod ik
 ik::IkChain	pub struct IkChain { pub root: u32, pub mid: u32, pub tip: u32 }
 ik::IkChain impl Clone	derive(Clone)
@@ -3344,6 +3796,7 @@ live::FeedPoseBuffer	pub use FeedPoseBuffer
 live::FeedPoseTarget	pub use FeedPoseTarget
 live::apply_feed_pose_targets	pub fn apply_feed_pose_targets(_: Option<ResMut<FeedPoseBuffer>>, _: Query<(&SkinnedMesh, &FeedPoseTarget, Option<&mut Animator>)>, _: Query<&mut Transform, Without<SkinnedMesh>>)
 migrate_retarget	pub fn migrate_retarget(_: &str) -> Result<String, RetargetSetupError>
+migrate_spring	pub fn migrate_spring(_: &str) -> Result<String, SpringError>
 montage	pub mod montage
 montage::ClipSpan	pub struct ClipSpan { pub clip: Arc<AnimationClip>, pub from: f32, pub to: f32, pub entered: bool }
 montage::ClipSpan impl Clone	derive(Clone)
@@ -3702,9 +4155,34 @@ motion_matching::CostParts impl Copy	derive(Copy)
 motion_matching::CostParts impl Debug	derive(Debug)
 motion_matching::CostParts impl Default	derive(Default)
 motion_matching::CostParts impl PartialEq	derive(PartialEq)
+motion_matching::CustomChannelSchema	pub struct CustomChannelSchema { pub name: String, pub is_vector: bool, pub dims: usize, pub weight: f32 }
+motion_matching::CustomChannelSchema impl Clone	derive(Clone)
+motion_matching::CustomChannelSchema impl Debug	derive(Debug)
+motion_matching::CustomChannelSchema impl PartialEq	derive(PartialEq)
+motion_matching::CustomChannelSchema::scalar	pub fn scalar(_: impl Into<String>, _: f32) -> Self
+motion_matching::CustomChannelSchema::vector	pub fn vector(_: impl Into<String>, _: usize, _: f32) -> Self
+motion_matching::CustomFeatureChannel	pub struct CustomFeatureChannel { pub name: String, pub value: CustomFeatureValue, pub weight: f32 }
+motion_matching::CustomFeatureChannel impl Clone	derive(Clone)
+motion_matching::CustomFeatureChannel impl Debug	derive(Debug)
+motion_matching::CustomFeatureChannel impl Deserialize	derive(Deserialize)
+motion_matching::CustomFeatureChannel impl PartialEq	derive(PartialEq)
+motion_matching::CustomFeatureChannel impl Serialize	derive(Serialize)
+motion_matching::CustomFeatureQuery	pub struct CustomFeatureQuery { pub name: String, pub value: CustomFeatureValue, pub weight: f32 }
+motion_matching::CustomFeatureQuery impl Clone	derive(Clone)
+motion_matching::CustomFeatureQuery impl Debug	derive(Debug)
+motion_matching::CustomFeatureQuery impl PartialEq	derive(PartialEq)
+motion_matching::CustomFeatureQuery::scalar	pub fn scalar(_: impl Into<String>, _: f32, _: f32) -> Self
+motion_matching::CustomFeatureQuery::vector	pub fn vector(_: impl Into<String>, _: Vec<f32>, _: f32) -> Self
+motion_matching::CustomFeatureValue	pub enum CustomFeatureValue { Scalar(f32), Vector(Vec<f32>) }
+motion_matching::CustomFeatureValue impl Clone	derive(Clone)
+motion_matching::CustomFeatureValue impl Debug	derive(Debug)
+motion_matching::CustomFeatureValue impl Deserialize	derive(Deserialize)
+motion_matching::CustomFeatureValue impl PartialEq	derive(PartialEq)
+motion_matching::CustomFeatureValue impl Serialize	derive(Serialize)
+motion_matching::CustomFeatureValue::dimensions	pub fn dimensions(&self) -> usize
 motion_matching::DEFAULT_SAMPLE_RATE	pub const DEFAULT_SAMPLE_RATE: f32
 motion_matching::DEFAULT_TRAJECTORY_TIMES	pub const DEFAULT_TRAJECTORY_TIMES: [f32; 3]
-motion_matching::EntrySource	pub struct EntrySource { pub clip: String, pub looping: bool, pub tags: Vec<String>, pub mirrored: bool, pub trim: (f32, f32), pub spans: Vec<SpanSource>, pub distance_matched: bool }
+motion_matching::EntrySource	pub struct EntrySource { pub clip: String, pub looping: bool, pub tags: Vec<String>, pub mirrored: bool, pub trim: (f32, f32), pub spans: Vec<SpanSource>, pub distance_matched: bool, pub custom_features: Vec<CustomFeatureChannel> }
 motion_matching::EntrySource impl Clone	derive(Clone)
 motion_matching::EntrySource impl Debug	derive(Debug)
 motion_matching::EntrySource impl Deserialize	derive(Deserialize)
@@ -3749,11 +4227,15 @@ motion_matching::FeatureGroup::COUNT	pub const COUNT: usize
 motion_matching::FeatureGroup::from_name	pub fn from_name(_: &str) -> Option<FeatureGroup>
 motion_matching::FeatureGroup::index	pub fn index(self) -> usize
 motion_matching::FeatureGroup::name	pub fn name(self) -> &'static str
-motion_matching::FeatureSchema	pub struct FeatureSchema { pub root_joint: u32, pub forward: Vec3, pub feet: Vec<u32>, pub trajectory_times: Vec<f32>, pub sample_rate: f32, pub weights: FeatureWeights, pub history_times: Vec<f32>, pub pose_joints: Vec<PoseJoint>, pub sample_weights: SampleWeights, pub normalization: NormalizationMode, pub contacts: Option<ContactSettings> }
+motion_matching::FeatureSchema	pub struct FeatureSchema { pub root_joint: u32, pub forward: Vec3, pub feet: Vec<u32>, pub trajectory_times: Vec<f32>, pub sample_rate: f32, pub weights: FeatureWeights, pub history_times: Vec<f32>, pub pose_joints: Vec<PoseJoint>, pub sample_weights: SampleWeights, pub normalization: NormalizationMode, pub contacts: Option<ContactSettings>, pub custom_channels: Vec<CustomChannelSchema> }
 motion_matching::FeatureSchema impl Clone	derive(Clone)
 motion_matching::FeatureSchema impl Debug	derive(Debug)
 motion_matching::FeatureSchema impl PartialEq	derive(PartialEq)
+motion_matching::FeatureSchema::base_dimensions	pub fn base_dimensions(&self) -> usize
 motion_matching::FeatureSchema::contact_count	pub fn contact_count(&self) -> usize
+motion_matching::FeatureSchema::custom_channel_by_name	pub fn custom_channel_by_name(&self, _: &str) -> Option<(usize, &CustomChannelSchema, Range<usize>)>
+motion_matching::FeatureSchema::custom_channel_range	pub fn custom_channel_range(&self, _: usize) -> Option<Range<usize>>
+motion_matching::FeatureSchema::custom_feature_dims	pub fn custom_feature_dims(&self) -> usize
 motion_matching::FeatureSchema::dimension_weights	pub fn dimension_weights(&self) -> Vec<f32>
 motion_matching::FeatureSchema::dimensions	pub fn dimensions(&self) -> usize
 motion_matching::FeatureSchema::group_range	pub fn group_range(&self, _: FeatureGroup) -> Range<usize>
@@ -3870,6 +4352,7 @@ motion_matching::LoadedMotionDatabase impl Debug	derive(Debug)
 motion_matching::LoadedMotionDatabase::built	pub fn built(_: MotionDatabase, _: Skeleton, _: Vec<AnimationClip>) -> Self
 motion_matching::LoadedMotionDatabase::player	pub fn player(&self) -> Option<MotionMatchPlayer>
 motion_matching::MAX_BIAS	pub const MAX_BIAS: f32
+motion_matching::MAX_CUSTOM_FEATURE_DIMS	pub const MAX_CUSTOM_FEATURE_DIMS: usize
 motion_matching::MAX_DIMENSIONS	pub const MAX_DIMENSIONS: usize
 motion_matching::MAX_GROUP_WEIGHT	pub const MAX_GROUP_WEIGHT: f32
 motion_matching::MAX_HISTORY_SAMPLES	pub const MAX_HISTORY_SAMPLES: usize
@@ -3918,6 +4401,7 @@ motion_matching::MotionDatabase::bake_arc_lengths	pub fn bake_arc_lengths(&mut s
 motion_matching::MotionDatabase::bake_named_distance_clips	pub fn bake_named_distance_clips(&mut self, _: &Skeleton, _: &[AnimationClip], _: &[String]) -> Result<(), MotionMatchError>
 motion_matching::MotionDatabase::build	pub fn build(_: &Skeleton, _: &[MotionClip<'_>], _: FeatureSchema) -> Result<Self, MotionMatchError>
 motion_matching::MotionDatabase::build_entries	pub fn build_entries(_: &Skeleton, _: &[MotionEntry<'_>], _: FeatureSchema, _: Option<&MirrorTable>) -> Result<Self, MotionMatchError>
+motion_matching::MotionDatabase::build_entries_with_custom_features	pub fn build_entries_with_custom_features(_: &Skeleton, _: &[MotionEntry<'_>], _: &[&[CustomFeatureChannel]], _: FeatureSchema, _: Option<&MirrorTable>) -> Result<Self, MotionMatchError>
 motion_matching::MotionDatabase::clip_speed	pub fn clip_speed(&self, _: usize) -> Option<f32>
 motion_matching::MotionDatabase::clip_speeds	pub fn clip_speeds(&self) -> &[f32]
 motion_matching::MotionDatabase::clips	pub fn clips(&self) -> &[ClipRange]
@@ -3927,12 +4411,16 @@ motion_matching::MotionDatabase::cooked_arc_lengths	pub fn cooked_arc_lengths(&s
 motion_matching::MotionDatabase::cooked_payload_version	pub fn cooked_payload_version(_: &[u8]) -> Result<u32, MotionMatchError>
 motion_matching::MotionDatabase::cost	pub fn cost(&self, _: &[f32], _: usize) -> Option<f32>
 motion_matching::MotionDatabase::cost_parts	pub fn cost_parts(&self, _: &[f32], _: usize) -> Option<CostParts>
+motion_matching::MotionDatabase::cost_query	pub fn cost_query(&self, _: &MotionQuery, _: usize) -> Result<Option<f32>, MotionMatchError>
+motion_matching::MotionDatabase::custom_channel_costs	pub fn custom_channel_costs(&self, _: &[f32], _: usize) -> Option<Vec<(String, f32)>>
+motion_matching::MotionDatabase::custom_channel_costs_query	pub fn custom_channel_costs_query(&self, _: &MotionQuery, _: usize) -> Result<Option<Vec<(String, f32)>>, MotionMatchError>
 motion_matching::MotionDatabase::dimensions	pub fn dimensions(&self) -> usize
 motion_matching::MotionDatabase::exclusion_around	pub fn exclusion_around(&self, _: usize, _: usize) -> Exclusion
 motion_matching::MotionDatabase::features	pub fn features(&self, _: usize) -> Option<&[f32]>
 motion_matching::MotionDatabase::forces_brute_force	pub fn forces_brute_force(&self) -> bool
 motion_matching::MotionDatabase::frame	pub fn frame(&self, _: usize) -> Option<FrameRef>
 motion_matching::MotionDatabase::frame_at	pub fn frame_at(&self, _: usize, _: f32) -> Option<usize>
+motion_matching::MotionDatabase::frame_custom_feature	pub fn frame_custom_feature(&self, _: usize, _: &str) -> Option<CustomFeatureValue>
 motion_matching::MotionDatabase::frame_meta	pub fn frame_meta(&self, _: usize) -> Option<FrameMeta>
 motion_matching::MotionDatabase::frame_query	pub fn frame_query(&self, _: usize) -> Option<MotionQuery>
 motion_matching::MotionDatabase::from_cooked_payload	pub fn from_cooked_payload(_: &[u8]) -> Result<MotionDatabase, MotionMatchError>
@@ -3958,13 +4446,17 @@ motion_matching::MotionDatabase::search	pub fn search(&self, _: &[f32], _: Exclu
 motion_matching::MotionDatabase::search_detailed	pub fn search_detailed(&self, _: &[f32], _: Exclusion, _: SearchFilter, _: f32, _: impl Fn(usize) -> bool, _: SearchMethod) -> SearchOutcome
 motion_matching::MotionDatabase::search_filtered	pub fn search_filtered(&self, _: &[f32], _: SearchFilter, _: Exclusion, _: SearchMethod) -> Option<SearchHit>
 motion_matching::MotionDatabase::search_query	pub fn search_query(&self, _: &MotionQuery, _: Exclusion, _: SearchMethod) -> Result<Option<SearchHit>, MotionMatchError>
+motion_matching::MotionDatabase::search_query_detailed	pub fn search_query_detailed(&self, _: &MotionQuery, _: Exclusion, _: SearchFilter, _: f32, _: impl Fn(usize) -> bool, _: SearchMethod) -> Result<SearchOutcome, MotionMatchError>
+motion_matching::MotionDatabase::search_query_filtered	pub fn search_query_filtered(&self, _: &MotionQuery, _: SearchFilter, _: Exclusion, _: SearchMethod) -> Result<Option<SearchHit>, MotionMatchError>
 motion_matching::MotionDatabase::search_top_k	pub fn search_top_k(&self, _: &[f32], _: SearchFilter, _: Exclusion, _: usize) -> Vec<SearchHit>
+motion_matching::MotionDatabase::search_top_k_query	pub fn search_top_k_query(&self, _: &MotionQuery, _: SearchFilter, _: Exclusion, _: usize) -> Result<Vec<SearchHit>, MotionMatchError>
 motion_matching::MotionDatabase::search_with	pub fn search_with(&self, _: &[f32], _: Exclusion, _: SearchFilter, _: f32, _: impl Fn(usize) -> bool, _: SearchMethod) -> Option<SearchHit>
 motion_matching::MotionDatabase::tag_count	pub fn tag_count(&self, _: usize) -> u32
 motion_matching::MotionDatabase::tag_table	pub fn tag_table(&self) -> &TagTable
 motion_matching::MotionDatabase::target_count	pub fn target_count(&self) -> usize
 motion_matching::MotionDatabase::to_cooked_payload	pub fn to_cooked_payload(&self) -> Result<Vec<u8>, MotionMatchError>
 motion_matching::MotionDatabase::warnings	pub fn warnings(&self) -> &[BuildWarning]
+motion_matching::MotionDatabase::with_custom_channel_weights	pub fn with_custom_channel_weights(&self, _: &[(&str, f32)]) -> Result<MotionDatabase, MotionMatchError>
 motion_matching::MotionDatabase::with_weight_overlay	pub fn with_weight_overlay(&self, _: FeatureWeights) -> Result<MotionDatabase, MotionMatchError>
 motion_matching::MotionDatabaseAsset	pub struct MotionDatabaseAsset;
 motion_matching::MotionDatabaseAsset impl Clone	derive(Clone)
@@ -4007,6 +4499,7 @@ motion_matching::MotionDatabaseSource::build	pub fn build<'c>(&self, _: &Skeleto
 motion_matching::MotionDatabaseSource::from_ron_str	pub fn from_ron_str(_: &str) -> Result<Self, MotionMatchError>
 motion_matching::MotionDatabaseSource::resolve_schema	pub fn resolve_schema(&self, _: &Skeleton) -> Result<FeatureSchema, MotionMatchError>
 motion_matching::MotionDatabaseSource::to_ron_string	pub fn to_ron_string(&self) -> Result<String, MotionMatchError>
+motion_matching::MotionDatabaseSource::validate_custom_features	pub fn validate_custom_features(&self) -> Result<(), MotionMatchError>
 motion_matching::MotionDatabases	pub struct MotionDatabases { .. }
 motion_matching::MotionDatabases impl Debug	derive(Debug)
 motion_matching::MotionDatabases impl Default	derive(Default)
@@ -4031,7 +4524,7 @@ motion_matching::MotionMatchBudget impl Default	derive(Default)
 motion_matching::MotionMatchBudget impl Eq	derive(Eq)
 motion_matching::MotionMatchBudget impl PartialEq	derive(PartialEq)
 motion_matching::MotionMatchBudget impl Resource	derive(Resource)
-motion_matching::MotionMatchError	pub enum MotionMatchError { NoClips, BadSampleRate(f32), BadTrajectoryTime(f32), BadWeight { group: &'static str, value: f32 }, BadForward(Vec3), JointOutOfRange { joint: u32, joints: usize }, BadClipDuration { clip: String, duration: f32 }, NonFiniteFeature { clip: String, time: f32 }, TooManyFrames(usize), QueryShape { part: &'static str, got: usize, expected: usize }, NonFiniteQuery, FrameOutOfRange { frame: usize, frames: usize }, BadHistoryTime(f32), TooManyDimensions { what: &'static str, got: usize, max: usize }, DuplicateJoint(u32), BadMirrorTable(String), UnknownJoint(String), UnknownClip { entry: usize, clip: String }, NoMirrorTable { entry: usize }, UnknownTag { entry: usize, tag: String }, BadSpan { entry: usize, reason: String }, UnsupportedFormatVersion { found: u32, supported: u32 }, CorruptDatabase(String), BadSource(String), SampleWeightCount { group: &'static str, got: usize, expected: usize }, BadContacts(String) }
+motion_matching::MotionMatchError	pub enum MotionMatchError { NoClips, BadSampleRate(f32), BadTrajectoryTime(f32), BadWeight { group: &'static str, value: f32 }, BadForward(Vec3), JointOutOfRange { joint: u32, joints: usize }, BadClipDuration { clip: String, duration: f32 }, NonFiniteFeature { clip: String, time: f32 }, TooManyFrames(usize), QueryShape { part: &'static str, got: usize, expected: usize }, NonFiniteQuery, FrameOutOfRange { frame: usize, frames: usize }, BadHistoryTime(f32), TooManyDimensions { what: &'static str, got: usize, max: usize }, DuplicateJoint(u32), BadMirrorTable(String), UnknownJoint(String), UnknownClip { entry: usize, clip: String }, NoMirrorTable { entry: usize }, UnknownTag { entry: usize, tag: String }, BadSpan { entry: usize, reason: String }, UnsupportedFormatVersion { found: u32, supported: u32 }, CorruptDatabase(String), BadSource(String), SampleWeightCount { group: &'static str, got: usize, expected: usize }, BadContacts(String), BadCustomFeature(String) }
 motion_matching::MotionMatchError impl Clone	derive(Clone)
 motion_matching::MotionMatchError impl Debug	derive(Debug)
 motion_matching::MotionMatchError impl Error	derive(Error)
@@ -4095,6 +4588,7 @@ motion_matching::MotionMatcher impl Debug	derive(Debug)
 motion_matching::MotionMatcher impl Default	derive(Default)
 motion_matching::MotionMatcher impl PartialEq	derive(PartialEq)
 motion_matching::MotionMatcher impl Reflect	derive(Reflect)
+motion_matching::MotionMatcher.custom_features	pub custom_features: Vec<CustomFeatureQuery>
 motion_matching::MotionMatcher.filter	pub filter: SearchFilter
 motion_matching::MotionMatcher.live_pose	pub live_pose: Option<LivePose>
 motion_matching::MotionMatcher.rate_scale	pub rate_scale: f32
@@ -4102,6 +4596,7 @@ motion_matching::MotionMatcher.scope	pub scope: Option<SearchFilter>
 motion_matching::MotionMatcher.settings	pub settings: MatcherSettings
 motion_matching::MotionMatcher::candidate_report	pub fn candidate_report(&self, _: &MotionDatabase, _: usize) -> Option<CandidateReport>
 motion_matching::MotionMatcher::current_query	pub fn current_query(&self, _: &MotionDatabase, _: &[TrajectoryPoint]) -> Result<MotionQuery, MotionMatchError>
+motion_matching::MotionMatcher::custom_channel_costs	pub fn custom_channel_costs(&self, _: &MotionDatabase, _: usize) -> Option<Vec<(String, f32)>>
 motion_matching::MotionMatcher::deferrals	pub fn deferrals(&self) -> u64
 motion_matching::MotionMatcher::deferred_updates	pub fn deferred_updates(&self) -> u32
 motion_matching::MotionMatcher::effective_filter	pub fn effective_filter(&self) -> SearchFilter
@@ -4130,7 +4625,7 @@ motion_matching::MotionMatching::new	pub fn new(_: Arc<MotionDatabase>, _: Match
 motion_matching::MotionMatching::set_weight_overlay	pub fn set_weight_overlay(&mut self, _: Option<FeatureWeights>) -> Result<(), MotionMatchError>
 motion_matching::MotionMatching::step	pub fn step(&mut self, _: f32) -> Result<MatchStep, MotionMatchError>
 motion_matching::MotionMatching::step_budgeted	pub fn step_budgeted(&mut self, _: f32, _: bool) -> Result<MatchStep, MotionMatchError>
-motion_matching::MotionQuery	pub struct MotionQuery { pub root_velocity: Vec3, pub trajectory: Vec<TrajectoryPoint>, pub feet: Vec<FootFeature>, pub history: Vec<Vec2>, pub pose_joints: Vec<FootFeature>, pub contacts: Vec<f32>, pub phases: Vec<Vec2> }
+motion_matching::MotionQuery	pub struct MotionQuery { pub root_velocity: Vec3, pub trajectory: Vec<TrajectoryPoint>, pub feet: Vec<FootFeature>, pub history: Vec<Vec2>, pub pose_joints: Vec<FootFeature>, pub contacts: Vec<f32>, pub phases: Vec<Vec2>, pub custom_features: Vec<CustomFeatureQuery> }
 motion_matching::MotionQuery impl Clone	derive(Clone)
 motion_matching::MotionQuery impl Debug	derive(Debug)
 motion_matching::MotionQuery impl Default	derive(Default)
@@ -4366,7 +4861,10 @@ motion_matching::animator::drive_animators_from_motion_matching	pub use motion_m
 motion_matching::apply_stage	pub fn apply_stage(_: &mut Animator, _: &MotionMatchPlayer, _: f32, _: bool, _: Option<&mut RootMotionOutput>)
 motion_matching::asset	pub mod asset
 motion_matching::asset::COOKED_MOTIONDB_VERSION	pub use motion_matching::COOKED_MOTIONDB_VERSION
+motion_matching::asset::CustomFeatureChannel	pub use motion_matching::CustomFeatureChannel
+motion_matching::asset::CustomFeatureValue	pub use motion_matching::CustomFeatureValue
 motion_matching::asset::EntrySource	pub use motion_matching::EntrySource
+motion_matching::asset::MAX_CUSTOM_FEATURE_DIMS	pub use motion_matching::MAX_CUSTOM_FEATURE_DIMS
 motion_matching::asset::MOTIONDB_FORMAT_VERSION	pub use motion_matching::MOTIONDB_FORMAT_VERSION
 motion_matching::asset::MotionDatabaseSource	pub use motion_matching::MotionDatabaseSource
 motion_matching::asset::NormalizationSource	pub use motion_matching::NormalizationSource
@@ -4389,6 +4887,7 @@ motion_matching::contacts::FootLockSettings	pub use motion_matching::FootLockSet
 motion_matching::contacts::FootLocker	pub use motion_matching::FootLocker
 motion_matching::contacts::MotionMatchFootLocks	pub use motion_matching::MotionMatchFootLocks
 motion_matching::contacts::label_contacts	pub fn label_contacts(_: &[f32], _: &[f32], _: bool, _: &ContactSettings) -> Vec<bool>
+motion_matching::contacts::next_contact	pub fn next_contact(_: bool, _: f32, _: f32, _: &ContactSettings) -> bool
 motion_matching::contacts::phase_distance	pub fn phase_distance(_: f32, _: f32) -> f32
 motion_matching::contacts::phase_feature	pub fn phase_feature(_: Option<f32>) -> Vec2
 motion_matching::contacts::phase_of_feature	pub fn phase_of_feature(_: Vec2) -> Option<f32>
@@ -4587,9 +5086,16 @@ motion_matching::warp::apply_stride_pose	pub fn apply_stride_pose(_: &Skeleton, 
 motion_matching::warp::apply_stride_pose_scratch	pub fn apply_stride_pose_scratch(_: &Skeleton, _: &mut Pose, _: &[FootIkLeg], _: StrideRequest, _: &mut StrideWarpScratch) -> f32
 motion_matching::warp::orientation_delta	pub fn orientation_delta(_: &OrientationWarpSettings, _: f32, _: f32) -> f32
 motion_synthesis	pub mod motion_synthesis
+motion_synthesis::ConstraintError	pub enum ConstraintError { UnsupportedVersion { found: u32, supported: u32 }, Parse(String), Invalid(String), BadSpeedProfile(String), BadVerbTable(String), UnknownVerb { index: usize, verb: String }, Synth(SynthError) }
+motion_synthesis::ConstraintError impl Clone	derive(Clone)
+motion_synthesis::ConstraintError impl Debug	derive(Debug)
+motion_synthesis::ConstraintError impl Error	derive(Error)
+motion_synthesis::ConstraintError impl PartialEq	derive(PartialEq)
+motion_synthesis::ConstraintError::code	pub fn code(&self) -> &'static str
 motion_synthesis::KeyPose	pub struct KeyPose { pub time: f32, pub target: KeyPoseTarget }
 motion_synthesis::KeyPose impl Clone	derive(Clone)
 motion_synthesis::KeyPose impl Debug	derive(Debug)
+motion_synthesis::KeyPose impl From	impl From<SavedKeyPose> for KeyPose
 motion_synthesis::KeyPose impl PartialEq	derive(PartialEq)
 motion_synthesis::KeyPoseResult	pub struct KeyPoseResult { pub time: f32, pub target: String, pub pose_distance: f32, pub tag_present: Option<bool>, pub reached: bool }
 motion_synthesis::KeyPoseResult impl Clone	derive(Clone)
@@ -4598,23 +5104,90 @@ motion_synthesis::KeyPoseResult impl PartialEq	derive(PartialEq)
 motion_synthesis::KeyPoseTarget	pub enum KeyPoseTarget { Frame { clip: String, frame: usize }, Tag(String) }
 motion_synthesis::KeyPoseTarget impl Clone	derive(Clone)
 motion_synthesis::KeyPoseTarget impl Debug	derive(Debug)
+motion_synthesis::KeyPoseTarget impl From	impl From<SavedKeyPoseTarget> for KeyPoseTarget
 motion_synthesis::KeyPoseTarget impl PartialEq	derive(PartialEq)
 motion_synthesis::PathPoint	pub struct PathPoint { pub time: f32, pub position: Vec2, pub facing: Option<f32> }
 motion_synthesis::PathPoint impl Clone	derive(Clone)
 motion_synthesis::PathPoint impl Copy	derive(Copy)
 motion_synthesis::PathPoint impl Debug	derive(Debug)
+motion_synthesis::PathPoint impl From	impl From<SavedPathPoint> for PathPoint
 motion_synthesis::PathPoint impl PartialEq	derive(PartialEq)
+motion_synthesis::SYNTH_CONSTRAINT_FORMAT_VERSION	pub const SYNTH_CONSTRAINT_FORMAT_VERSION: u32
 motion_synthesis::SYNTH_MAX_BEAM	pub const SYNTH_MAX_BEAM: usize
 motion_synthesis::SYNTH_MAX_DURATION	pub const SYNTH_MAX_DURATION: f32
 motion_synthesis::SYNTH_MAX_FRAMES	pub const SYNTH_MAX_FRAMES: usize
 motion_synthesis::SYNTH_MAX_KEY_POSES	pub const SYNTH_MAX_KEY_POSES: usize
+motion_synthesis::SYNTH_MAX_NAME	pub const SYNTH_MAX_NAME: usize
 motion_synthesis::SYNTH_MAX_PATH_POINTS	pub const SYNTH_MAX_PATH_POINTS: usize
+motion_synthesis::SYNTH_MAX_SPEED	pub const SYNTH_MAX_SPEED: f32
+motion_synthesis::SYNTH_MAX_SPEED_POINTS	pub const SYNTH_MAX_SPEED_POINTS: usize
+motion_synthesis::SYNTH_MAX_VERBS	pub const SYNTH_MAX_VERBS: usize
+motion_synthesis::SYNTH_MIN_SPEED	pub const SYNTH_MIN_SPEED: f32
+motion_synthesis::SavedKeyPose	pub struct SavedKeyPose { pub time: f32, pub target: SavedKeyPoseTarget }
+motion_synthesis::SavedKeyPose impl Clone	derive(Clone)
+motion_synthesis::SavedKeyPose impl Debug	derive(Debug)
+motion_synthesis::SavedKeyPose impl Deserialize	derive(Deserialize)
+motion_synthesis::SavedKeyPose impl From	impl From<KeyPose> for SavedKeyPose
+motion_synthesis::SavedKeyPose impl PartialEq	derive(PartialEq)
+motion_synthesis::SavedKeyPose impl Serialize	derive(Serialize)
+motion_synthesis::SavedKeyPoseTarget	pub enum SavedKeyPoseTarget { Frame { clip: String, frame: usize }, Tag(String) }
+motion_synthesis::SavedKeyPoseTarget impl Clone	derive(Clone)
+motion_synthesis::SavedKeyPoseTarget impl Debug	derive(Debug)
+motion_synthesis::SavedKeyPoseTarget impl Deserialize	derive(Deserialize)
+motion_synthesis::SavedKeyPoseTarget impl From	impl From<KeyPoseTarget> for SavedKeyPoseTarget
+motion_synthesis::SavedKeyPoseTarget impl PartialEq	derive(PartialEq)
+motion_synthesis::SavedKeyPoseTarget impl Serialize	derive(Serialize)
+motion_synthesis::SavedPathPoint	pub struct SavedPathPoint { pub time: f32, pub position: [f32; 2], pub facing: Option<f32> }
+motion_synthesis::SavedPathPoint impl Clone	derive(Clone)
+motion_synthesis::SavedPathPoint impl Copy	derive(Copy)
+motion_synthesis::SavedPathPoint impl Debug	derive(Debug)
+motion_synthesis::SavedPathPoint impl Deserialize	derive(Deserialize)
+motion_synthesis::SavedPathPoint impl From	impl From<PathPoint> for SavedPathPoint
+motion_synthesis::SavedPathPoint impl PartialEq	derive(PartialEq)
+motion_synthesis::SavedPathPoint impl Serialize	derive(Serialize)
+motion_synthesis::SavedSynthSettings	pub struct SavedSynthSettings { pub beam_width: usize, pub candidates: usize, pub decision_interval: f32, pub transition_cost: f32, pub transition_pose_weight: f32, pub pose_threshold: f32, pub position_weight: f32, pub facing_weight: f32, pub key_pose_weight: f32, pub key_pose_lookahead: f32, pub lookahead_weight: f32, pub blend_time: f32, pub foot_lock: bool, pub foot_release: f32, pub speed_margin: f32 }
+motion_synthesis::SavedSynthSettings impl Clone	derive(Clone)
+motion_synthesis::SavedSynthSettings impl Copy	derive(Copy)
+motion_synthesis::SavedSynthSettings impl Debug	derive(Debug)
+motion_synthesis::SavedSynthSettings impl Default	impl Default for SavedSynthSettings
+motion_synthesis::SavedSynthSettings impl Deserialize	derive(Deserialize)
+motion_synthesis::SavedSynthSettings impl From	impl From<SynthSettings> for SavedSynthSettings
+motion_synthesis::SavedSynthSettings impl PartialEq	derive(PartialEq)
+motion_synthesis::SavedSynthSettings impl Serialize	derive(Serialize)
 motion_synthesis::SkateStats	pub struct SkateStats { pub contacts: usize, pub mean_cm: f32, pub max_cm: f32 }
 motion_synthesis::SkateStats impl Clone	derive(Clone)
 motion_synthesis::SkateStats impl Copy	derive(Copy)
 motion_synthesis::SkateStats impl Debug	derive(Debug)
 motion_synthesis::SkateStats impl Default	derive(Default)
 motion_synthesis::SkateStats impl PartialEq	derive(PartialEq)
+motion_synthesis::SpeedPoint	pub struct SpeedPoint { pub progress: f32, pub speed: f32 }
+motion_synthesis::SpeedPoint impl Clone	derive(Clone)
+motion_synthesis::SpeedPoint impl Copy	derive(Copy)
+motion_synthesis::SpeedPoint impl Debug	derive(Debug)
+motion_synthesis::SpeedPoint impl Deserialize	derive(Deserialize)
+motion_synthesis::SpeedPoint impl PartialEq	derive(PartialEq)
+motion_synthesis::SpeedPoint impl Serialize	derive(Serialize)
+motion_synthesis::SpeedProfile	pub struct SpeedProfile { pub points: Vec<SpeedPoint> }
+motion_synthesis::SpeedProfile impl Clone	derive(Clone)
+motion_synthesis::SpeedProfile impl Debug	derive(Debug)
+motion_synthesis::SpeedProfile impl Default	derive(Default)
+motion_synthesis::SpeedProfile impl Deserialize	derive(Deserialize)
+motion_synthesis::SpeedProfile impl PartialEq	derive(PartialEq)
+motion_synthesis::SpeedProfile impl Serialize	derive(Serialize)
+motion_synthesis::SpeedProfile::retime_path	pub fn retime_path(&self, _: &[PathPoint]) -> Result<Vec<PathPoint>, ConstraintError>
+motion_synthesis::SpeedProfile::sample	pub fn sample(&self, _: f32) -> Option<f32>
+motion_synthesis::SpeedProfile::validate	pub fn validate(&self) -> Result<(), ConstraintError>
+motion_synthesis::SynthConstraintAsset	pub struct SynthConstraintAsset { pub version: u32, pub name: String, pub database: String, pub sequence: Option<String>, pub track: Option<String>, pub path: Vec<SavedPathPoint>, pub speed_profile: SpeedProfile, pub verb_table: VerbTable, pub verbs: Vec<VerbCue>, pub poses: Vec<SavedKeyPose>, pub seed: u64, pub settings: SavedSynthSettings }
+motion_synthesis::SynthConstraintAsset impl Clone	derive(Clone)
+motion_synthesis::SynthConstraintAsset impl Debug	derive(Debug)
+motion_synthesis::SynthConstraintAsset impl Default	impl Default for SynthConstraintAsset
+motion_synthesis::SynthConstraintAsset impl Deserialize	derive(Deserialize)
+motion_synthesis::SynthConstraintAsset impl PartialEq	derive(PartialEq)
+motion_synthesis::SynthConstraintAsset impl Serialize	derive(Serialize)
+motion_synthesis::SynthConstraintAsset::compile_request	pub fn compile_request(&self, _: Option<&[PathPoint]>) -> Result<SynthRequest, ConstraintError>
+motion_synthesis::SynthConstraintAsset::from_ron	pub fn from_ron(_: &str) -> Result<Self, ConstraintError>
+motion_synthesis::SynthConstraintAsset::to_ron	pub fn to_ron(&self) -> Result<String, ConstraintError>
+motion_synthesis::SynthConstraintAsset::validate	pub fn validate(&self) -> Result<(), ConstraintError>
 motion_synthesis::SynthError	pub enum SynthError { BadRequest(String), BadPath { index: usize, reason: String }, UnknownClip { index: usize, clip: String }, BadFrame { index: usize, frame: usize, frames: usize }, UnknownTag { index: usize, tag: String }, Infeasible { segment: usize, speed: f32, top_speed: f32 }, SourceMismatch(String), Cancelled, Measure(String) }
 motion_synthesis::SynthError impl Clone	derive(Clone)
 motion_synthesis::SynthError impl Debug	derive(Debug)
@@ -4637,6 +5210,7 @@ motion_synthesis::SynthSettings impl Clone	derive(Clone)
 motion_synthesis::SynthSettings impl Copy	derive(Copy)
 motion_synthesis::SynthSettings impl Debug	derive(Debug)
 motion_synthesis::SynthSettings impl Default	impl Default for SynthSettings
+motion_synthesis::SynthSettings impl From	impl From<SavedSynthSettings> for SynthSettings
 motion_synthesis::SynthSettings impl PartialEq	derive(PartialEq)
 motion_synthesis::SynthSource	pub struct SynthSource<'a> { pub database: &'a MotionDatabase, pub skeleton: &'a Skeleton, pub clips: &'a[AnimationClip] }
 motion_synthesis::SynthSource impl Clone	derive(Clone)
@@ -4646,11 +5220,40 @@ motion_synthesis::SynthTransition	pub struct SynthTransition { pub time: f32, pu
 motion_synthesis::SynthTransition impl Clone	derive(Clone)
 motion_synthesis::SynthTransition impl Debug	derive(Debug)
 motion_synthesis::SynthTransition impl PartialEq	derive(PartialEq)
+motion_synthesis::VERB_TABLE_FORMAT_VERSION	pub const VERB_TABLE_FORMAT_VERSION: u32
+motion_synthesis::VerbCue	pub struct VerbCue { pub time: f32, pub verb: String }
+motion_synthesis::VerbCue impl Clone	derive(Clone)
+motion_synthesis::VerbCue impl Debug	derive(Debug)
+motion_synthesis::VerbCue impl Deserialize	derive(Deserialize)
+motion_synthesis::VerbCue impl PartialEq	derive(PartialEq)
+motion_synthesis::VerbCue impl Serialize	derive(Serialize)
+motion_synthesis::VerbEntry	pub struct VerbEntry { pub verb: String, pub tag: String, pub default_speed: Option<f32> }
+motion_synthesis::VerbEntry impl Clone	derive(Clone)
+motion_synthesis::VerbEntry impl Debug	derive(Debug)
+motion_synthesis::VerbEntry impl Deserialize	derive(Deserialize)
+motion_synthesis::VerbEntry impl PartialEq	derive(PartialEq)
+motion_synthesis::VerbEntry impl Serialize	derive(Serialize)
+motion_synthesis::VerbTable	pub struct VerbTable { pub version: u32, pub entries: Vec<VerbEntry> }
+motion_synthesis::VerbTable impl Clone	derive(Clone)
+motion_synthesis::VerbTable impl Debug	derive(Debug)
+motion_synthesis::VerbTable impl Default	impl Default for VerbTable
+motion_synthesis::VerbTable impl Deserialize	derive(Deserialize)
+motion_synthesis::VerbTable impl PartialEq	derive(PartialEq)
+motion_synthesis::VerbTable impl Serialize	derive(Serialize)
+motion_synthesis::VerbTable::empty	pub fn empty() -> Self
+motion_synthesis::VerbTable::from_ron	pub fn from_ron(_: &str) -> Result<Self, ConstraintError>
+motion_synthesis::VerbTable::remove_verb	pub fn remove_verb(&mut self, _: &str) -> bool
+motion_synthesis::VerbTable::resolve	pub fn resolve(&self, _: &str) -> Option<&VerbEntry>
+motion_synthesis::VerbTable::set_entry	pub fn set_entry(&mut self, _: VerbEntry) -> Result<bool, ConstraintError>
+motion_synthesis::VerbTable::to_ron	pub fn to_ron(&self) -> Result<String, ConstraintError>
+motion_synthesis::VerbTable::validate	pub fn validate(&self) -> Result<(), ConstraintError>
 motion_synthesis::clip_pose_distance	pub fn clip_pose_distance(_: &SynthSource<'_>, _: &AnimationClip, _: f32, _: usize) -> Result<f32, SynthError>
 motion_synthesis::encode_clip_file	pub fn encode_clip_file(_: &AnimationClip) -> Result<Vec<u8>, String>
 motion_synthesis::foot_skate	pub fn foot_skate(_: &Skeleton, _: &AnimationClip, _: &[u32], _: &[Vec<bool>], _: f32) -> SkateStats
 motion_synthesis::median_pose_nn	pub fn median_pose_nn(_: &MotionDatabase) -> f32
+motion_synthesis::segment_speeds	pub fn segment_speeds(_: &[PathPoint]) -> Vec<f32>
 motion_synthesis::synthesize	pub fn synthesize(_: &SynthSource<'_>, _: &SynthRequest, _: &mut dyn FnMut(f32) -> bool) -> Result<SynthResult, SynthError>
+motion_synthesis::synthesize_with_constraints	pub fn synthesize_with_constraints(_: &SynthSource<'_>, _: &SynthConstraintAsset, _: Option<&[PathPoint]>, _: &mut dyn FnMut(f32) -> bool) -> Result<(SynthRequest, SynthResult), ConstraintError>
 node_driver	pub mod node_driver
 node_driver::DriveKind	pub enum DriveKind { Hinge { axis: Vec3, min: f32, max: f32, rate: f32 }, Spin { axis: Vec3 }, Slew { yaw_axis: Vec3, pitch_axis: Vec3, max_rate: f32, limits: SlewLimits } }
 node_driver::DriveKind impl Clone	derive(Clone)
@@ -5149,11 +5752,14 @@ retarget::RetargetProfile::by_name	pub fn by_name(_: &Skeleton) -> Self
 retarget::RetargetProfile::guess_humanoid	pub fn guess_humanoid(_: &Skeleton) -> Self
 retarget::RetargetProfile::missing_humanoid_roles	pub fn missing_humanoid_roles(&self) -> Vec<HumanoidBone>
 retarget::RetargetProfile::with	pub fn with(mut self, _: impl Into<String>, _: impl Into<String>) -> Self
+retarget::RetargetSolver	pub use RetargetSolver
 retarget::Retargeter	pub struct Retargeter { .. }
 retarget::Retargeter impl Clone	derive(Clone)
 retarget::Retargeter impl Debug	derive(Debug)
 retarget::Retargeter::check	pub fn check(&self, _: Option<&AnimationClip>) -> RetargetReport
+retarget::Retargeter::compare_solvers	pub fn compare_solvers(&self, _: &AnimationClip) -> SolverComparison
 retarget::Retargeter::facing_yaw	pub fn facing_yaw(&self) -> f32
+retarget::Retargeter::foot_plant	pub fn foot_plant(&self) -> bool
 retarget::Retargeter::humanoid	pub fn humanoid(_: &Skeleton, _: &Skeleton) -> Result<Self, RetargetError>
 retarget::Retargeter::ik_goals	pub fn ik_goals(&self) -> impl Iterator<Item = &IkGoalSpec>
 retarget::Retargeter::mapped_joints	pub fn mapped_joints(&self) -> usize
@@ -5170,6 +5776,7 @@ retarget::Retargeter::retarget_pose	pub fn retarget_pose(&self, _: &Pose, _: &mu
 retarget::Retargeter::role_of	pub fn role_of(&self, _: u32) -> Option<&str>
 retarget::Retargeter::root_motion_scale	pub fn root_motion_scale(&self) -> Option<f32>
 retarget::Retargeter::scale	pub fn scale(&self) -> f32
+retarget::Retargeter::solver	pub fn solver(&self) -> RetargetSolver
 retarget::Retargeter::source	pub fn source(&self) -> &Skeleton
 retarget::Retargeter::source_of	pub fn source_of(&self, _: u32) -> Option<u32>
 retarget::Retargeter::target	pub fn target(&self) -> &Skeleton
@@ -5231,6 +5838,11 @@ retarget_goals::CONTACT_BLEND_SECONDS	pub const CONTACT_BLEND_SECONDS: f32
 retarget_goals::CONTACT_HOLD_MAX_TRAVEL	pub const CONTACT_HOLD_MAX_TRAVEL: f32
 retarget_goals::IkGoalMode	pub use IkGoalMode
 retarget_goals::IkGoalSpec	pub use IkGoalSpec
+retarget_live	pub mod retarget_live
+retarget_live::LivePose	pub use LivePose
+retarget_live::LiveRetargetSettings	pub use LiveRetargetSettings
+retarget_live::LiveRetargeter	pub use LiveRetargeter
+retarget_live::LiveStatus	pub use LiveStatus
 retarget_migration_sources	pub fn retarget_migration_sources() -> Vec<u32>
 retarget_schema_fingerprint	pub fn retarget_schema_fingerprint() -> String
 retarget_setup	pub mod retarget_setup
@@ -5242,6 +5854,10 @@ retarget_setup::RoleSource	pub use RoleSource
 retarget_setup::migrate_retarget	pub use migrate_retarget
 retarget_setup::retarget_migration_sources	pub use retarget_migration_sources
 retarget_setup::retarget_schema_fingerprint	pub use retarget_schema_fingerprint
+retarget_solve	pub mod retarget_solve
+retarget_solve::root_height_correction	pub fn root_height_correction(_: &[(f32, f32, Vec3)], _: f32, _: f32) -> f32
+retarget_solve::scaled_effector	pub fn scaled_effector(_: Vec3, _: Vec3, _: Quat, _: Vec3, _: f32) -> Vec3
+retarget_solve::smooth_joint_filter	pub fn smooth_joint_filter(_: f32, _: f32, _: f32, _: f32, _: f32) -> f32
 rig_graph	pub mod rig_graph
 rig_graph::ChainLimits	pub use graph::ChainLimits
 rig_graph::ChainResidual	pub struct ChainResidual { pub chain: usize, pub residual: f32 }
@@ -5518,16 +6134,30 @@ slots_migration_sources	pub fn slots_migration_sources() -> Vec<u32>
 slots_schema_fingerprint	pub fn slots_schema_fingerprint() -> String
 spring	pub mod spring
 spring::ColliderShape	pub use ColliderShape
+spring::DEFAULT_CHECKPOINT_INTERVAL	pub use DEFAULT_CHECKPOINT_INTERVAL
+spring::DEFAULT_MAX_CACHE_BYTES	pub use DEFAULT_MAX_CACHE_BYTES
+spring::DEFAULT_MAX_SIM_STEPS	pub use DEFAULT_MAX_SIM_STEPS
+spring::MAX_SPRING_DAMPING_RATIO	pub const MAX_SPRING_DAMPING_RATIO: f32
+spring::MAX_SPRING_IMPULSE	pub const MAX_SPRING_IMPULSE: f32
+spring::MAX_SPRING_STRETCH	pub const MAX_SPRING_STRETCH: f32
 spring::MAX_SUBSTEPS	pub const MAX_SUBSTEPS: u32
+spring::MIN_SPRING_FREQUENCY_HZ	pub const MIN_SPRING_FREQUENCY_HZ: f32
 spring::SPRING_FORMAT_VERSION	pub use SPRING_FORMAT_VERSION
+spring::SpringBakeReport	pub use SpringBakeReport
 spring::SpringBoneSetup	pub use SpringBoneSetup
 spring::SpringBones	pub use SpringBones
 spring::SpringChain	pub use SpringChain
 spring::SpringCollider	pub use SpringCollider
 spring::SpringError	pub use SpringError
+spring::SpringJointLimit	pub use SpringJointLimit
 spring::SpringLod	pub use SpringLod
+spring::SpringSeekConfig	pub use SpringSeekConfig
+spring::SpringTuning	pub use SpringTuning
+spring::canonical_step_hz	pub use canonical_step_hz
+spring::migrate_spring	pub use migrate_spring
 spring::spring_migration_sources	pub use spring_migration_sources
 spring::spring_schema_fingerprint	pub use spring_schema_fingerprint
+spring::step_index_at	pub use step_index_at
 spring_migration_sources	pub fn spring_migration_sources() -> Vec<u32>
 spring_schema_fingerprint	pub fn spring_schema_fingerprint() -> String
 state_machine	pub mod state_machine
@@ -5573,6 +6203,7 @@ state_machine::TransitionDef impl Debug	derive(Debug)
 state_machine::TransitionDef impl Deserialize	derive(Deserialize)
 state_machine::TransitionDef impl PartialEq	derive(PartialEq)
 state_machine::TransitionDef impl Serialize	derive(Serialize)
+step_index_at	pub fn step_index_at(_: f64, _: f32, _: u64) -> u64
 sync	pub mod sync
 sync::ClipMarkers	pub struct ClipMarkers { pub clip: String, pub markers: Vec<SyncMarker> }
 sync::ClipMarkers impl Clone	derive(Clone)

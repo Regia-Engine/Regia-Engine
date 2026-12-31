@@ -23,7 +23,7 @@ use regia_framework::save_game::{
 };
 
 /// Every checked-in fixture: path under `tests/fixtures/formats/`, byte length, FNV-1a 64.
-const FIXTURES: [(&str, usize, u64); 9] = [
+const FIXTURES: [(&str, usize, u64); 11] = [
     ("demo/v1.regiademo", 733, 0x34b5_30ce_8e47_cfcb),
     ("demo/v2.regiademo", 809, 0xc018_cb4d_52d3_fd16),
     ("demo/v3_future.regiademo", 733, 0xca40_cf8c_0737_d0db),
@@ -33,6 +33,8 @@ const FIXTURES: [(&str, usize, u64); 9] = [
     ("save/v2_future.save", 89, 0xc36e_5507_658f_b5e4),
     ("save/v2_refs.save", 116, 0x1e32_1360_85c0_55ea),
     ("save/v3_future.save", 116, 0x316e_1d82_8744_fe05),
+    ("save/v3_runtime_parents.save", 117, 0x2a66_aac5_802e_ee30),
+    ("save/v4_future.save", 117, 0x56b0_4df2_a9d9_1e70),
 ];
 
 fn root() -> PathBuf {
@@ -139,6 +141,11 @@ fn dump_save(raw: &SaveFileRaw) -> String {
     // Format 2 (ADR-3239): the save id table, when the file has one.
     if !raw.entity_ids.is_empty() {
         let _ = writeln!(out, "entity_ids: {:?}", raw.entity_ids);
+    }
+    // Format 3 (ADR-16582): persisted runtime id allocator high-water mark when it carries state
+    // beyond what `entity_ids` alone implies.
+    if raw.next_runtime_id != regia_framework::save_entity_refs::inferred_next_runtime_id(&raw.entity_ids) {
+        let _ = writeln!(out, "next_runtime_id: {}", raw.next_runtime_id);
     }
     out
 }
@@ -262,6 +269,35 @@ fn populated_save_v2(version: u32) -> MirrorRawV2 {
     }
 }
 
+/// Format 3: the format 2 fields, then the monotonic runtime id high-water mark (ADR-16582).
+#[derive(serde::Serialize)]
+struct MirrorRawV3 {
+    version: u32,
+    game_version: String,
+    engine_version: String,
+    timestamp_secs: f64,
+    thumbnail: Option<Vec<u8>>,
+    entities: Vec<MirrorEntity>,
+    resources: Vec<MirrorResource>,
+    entity_ids: Vec<MirrorEntityId>,
+    next_runtime_id: u32,
+}
+
+fn populated_save_v3(version: u32) -> MirrorRawV3 {
+    let v2 = populated_save_v2(version);
+    MirrorRawV3 {
+        version: v2.version,
+        game_version: v2.game_version,
+        engine_version: v2.engine_version,
+        timestamp_secs: v2.timestamp_secs,
+        thumbnail: v2.thumbnail,
+        entities: v2.entities,
+        resources: v2.resources,
+        entity_ids: v2.entity_ids,
+        next_runtime_id: 4,
+    }
+}
+
 fn load_save(rel: &str) -> Result<SaveFileRaw, SaveError> {
     let slot = SaveSlot {
         name: "fixture".into(),
@@ -283,6 +319,11 @@ fn bless_binary_fixtures() {
     write_if_missing("save/v2_future.save", &frame_save(2, &populated_save(2)));
     write_if_missing("save/v2_refs.save", &frame_save(2, &populated_save_v2(2)));
     write_if_missing("save/v3_future.save", &frame_save(3, &populated_save_v2(3)));
+    write_if_missing(
+        "save/v3_runtime_parents.save",
+        &frame_save(3, &populated_save_v3(3)),
+    );
+    write_if_missing("save/v4_future.save", &frame_save(4, &populated_save_v3(4)));
 }
 
 #[test]
@@ -348,7 +389,7 @@ fn frec_v1_loads_to_the_demo_golden_and_a_newer_one_is_refused() {
 #[test]
 fn save_v1_loads_to_the_golden() {
     assert_eq!(
-        SAVE_FORMAT_VERSION, 2,
+        SAVE_FORMAT_VERSION, 3,
         "a new save version needs a new fixture and migrator input"
     );
     let raw = load_save("save/v1_populated.save").expect("v1 save loads");
@@ -366,20 +407,37 @@ fn save_v2_loads_to_the_golden() {
         4,
         "two saved entities, one external, one lost"
     );
+    assert_eq!(raw.next_runtime_id, 1, "inferred from Runtime(0)");
     assert_golden("save/v2_refs.golden.txt", &dump_save(&raw));
 }
 
 #[test]
+fn save_v3_loads_to_the_golden() {
+    let raw = load_save("save/v3_runtime_parents.save").expect("v3 save loads");
+    assert_eq!(
+        raw.entity_ids.len(),
+        4,
+        "two saved entities, one external, one lost"
+    );
+    assert_eq!(raw.next_runtime_id, 4, "format 3 preserves high-water mark");
+    assert_golden("save/v3_runtime_parents.golden.txt", &dump_save(&raw));
+}
+
+#[test]
 fn a_newer_save_is_refused_with_both_versions_named() {
-    let err = load_save("save/v3_future.save").expect_err("v3 refused");
+    let err = load_save("save/v4_future.save").expect_err("v4 refused");
     let msg = err.to_string();
     assert!(
-        msg.contains("version 3") && msg.contains("newer") && msg.contains("(2)"),
+        msg.contains("version 4") && msg.contains("newer") && msg.contains("(3)"),
         "{msg}"
     );
     // The file that stood for "newer" before format 2 existed has the format 1 layout under a
     // version 2 header: it lacks the id table and is refused, never misread.
     let err = load_save("save/v2_future.save").expect_err("a v2 header over a v1 payload");
+    assert!(matches!(err, SaveError::Deserialize(_)), "{err:?}");
+    // The file that stood for "newer" before format 3 existed has the format 2 layout under a
+    // version 3 header: it lacks `next_runtime_id` and is refused, never misread.
+    let err = load_save("save/v3_future.save").expect_err("a v3 header over a v2 payload");
     assert!(matches!(err, SaveError::Deserialize(_)), "{err:?}");
 }
 
@@ -422,10 +480,13 @@ fn the_save_upgrade_is_lossless_on_every_fixture() {
         "save/v2_refs.save",
         "save/v2_future.save",
         "save/v3_future.save",
+        "save/v3_runtime_parents.save",
+        "save/v4_future.save",
         "../empty.save",
         "../legacy-brand/v0129.save",
         "../../../../regia_agent/tests/fixtures/format-corpus/save/v1.save",
         "../../../../regia_agent/tests/fixtures/format-corpus/save/v2.save",
+        "../../../../regia_agent/tests/fixtures/format-corpus/save/v3.save",
     ];
     for rel in fixtures {
         let bytes = read(rel);
@@ -465,15 +526,16 @@ fn the_save_upgrade_is_lossless_on_every_fixture() {
     }
 }
 
-/// The header version word is outside the CRC: a format 2 save whose header was damaged to 0 or
-/// 1 still loads (the loader follows the payload's own version), so the upgrade must follow the
-/// payload too and keep its id table, never re-read it with the format 1 layout and drop it.
+/// The header version word is outside the CRC: a format 3 save whose header was damaged to 0, 1
+/// or 2 still loads (the loader follows the payload's own version), so the upgrade must follow the
+/// payload too and keep its id table and `next_runtime_id`, never re-read it with an older layout
+/// and drop them.
 #[test]
 fn the_save_upgrade_follows_the_payload_version_over_a_damaged_header() {
     use regia_framework::save_entity_refs::upgrade_save_bytes;
-    let bytes = read("save/v2_refs.save");
-    let golden = dump_save(&load_save_bytes(&bytes).expect("v2 loads"));
-    for header in [0u32, 1] {
+    let bytes = read("save/v3_runtime_parents.save");
+    let golden = dump_save(&load_save_bytes(&bytes).expect("v3 loads"));
+    for header in [0u32, 1, 2] {
         let mut damaged = bytes.clone();
         damaged[4..8].copy_from_slice(&header.to_le_bytes());
         let loaded = load_save_bytes(&damaged).expect("the loader reads a damaged header");
@@ -488,6 +550,10 @@ fn the_save_upgrade_follows_the_payload_version_over_a_damaged_header() {
             after.entity_ids.len(),
             4,
             "header {header}: the id table survives the upgrade"
+        );
+        assert_eq!(
+            after.next_runtime_id, 4,
+            "header {header}: next_runtime_id survives the upgrade"
         );
         assert_eq!(dump_save(&after), golden, "header {header}: lossless");
     }

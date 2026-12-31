@@ -38,6 +38,7 @@
 | `ssr` | Screen-space reflections. | false | false | false | true | true | false |
 | `reflection_probes` | Captured reflection probes. | false | false | false | true | true | false |
 | `parallax_occlusion` | Parallax occlusion mapping (material scale must be set too). | false | false | false | true | true | false |
+| `silhouette_pom` | Silhouette-clipped parallax with a depth offset (Desktop Medium and up; mobile and web opt in per material). | false | false | false | true | true | false |
 | `terrain_budget` | Opt-in cheaper terrain shading (off in every preset). | off | off | off | off | off | off |
 | `depth_velocity` | Static TAAU motion reconstructed from depth. | true | true | true | true | true | true |
 

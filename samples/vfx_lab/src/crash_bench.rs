@@ -125,6 +125,7 @@ pub fn camera(view: &str) -> VfxCamera {
     VfxCamera {
         eye,
         target: Vec3::new(0.0, 450.0, 0.0),
+        up: Vec3::Y,
         fov_y: (if view == "near" { 60.0f32 } else { 26.0 }).to_radians(),
         near: 1.0,
         far: 20_000.0,

@@ -43,9 +43,9 @@ fn partner_fixture() -> CarveParams {
 struct PartnerQuantizer;
 
 impl HeightQuantizer for PartnerQuantizer {
-    fn raw_sample(&self, height: f32, height_scale: f32) -> f32 {
+    fn raw_sample(&self, height: f32, height_scale: regia_phys_core::geom::height::Scale) -> f32 {
         let sample = regia_phys_core::float::det_max(height * 10.0 + 0.5, 0.0) as u32;
-        (sample as f32 / 10.0) / height_scale
+        height_scale.invert(sample as f32 / 10.0)
     }
 }
 
@@ -202,7 +202,7 @@ fn every_cell_uses_the_height_grids_own_triangle_enumeration() {
                 origin: [-16.0, 8.0],
                 spacing: 2.0,
                 mirror_x,
-                height_scale: 0.5,
+                height_scale: regia_phys_core::geom::height::Scale::Mul(0.5),
                 ..GridFrame::default()
             };
             let map = HeightGrid::new(
@@ -298,12 +298,12 @@ fn sample_cap_still_updates_selected_keys_and_zero_disables_raising() {
 fn quantization_is_reflected_in_the_map_geometry_and_diagnostics() {
     struct WholeRaw;
     impl HeightQuantizer for WholeRaw {
-        fn raw_sample(&self, height: f32, scale: f32) -> f32 {
-            (height / scale).floor()
+        fn raw_sample(&self, height: f32, scale: regia_phys_core::geom::height::Scale) -> f32 {
+            scale.invert(height).floor()
         }
     }
     let frame = GridFrame {
-        height_scale: 0.25,
+        height_scale: regia_phys_core::geom::height::Scale::Mul(0.25),
         ..GridFrame::default()
     };
     let map = HeightGrid::new(
@@ -338,7 +338,7 @@ fn quantization_is_reflected_in_the_map_geometry_and_diagnostics() {
 fn bad_inputs_return_stable_errors_without_mutating_the_grid() {
     struct Invalid;
     impl HeightQuantizer for Invalid {
-        fn raw_sample(&self, _height: f32, _scale: f32) -> f32 {
+        fn raw_sample(&self, _height: f32, _scale: regia_phys_core::geom::height::Scale) -> f32 {
             f32::INFINITY
         }
     }
@@ -490,7 +490,9 @@ fn preexisting_grid_holes_keep_their_mask_and_emit_no_floor_faces() {
 fn identity_storage_keeps_the_requested_bits_at_unit_scale() {
     for height in [0.0, -0.0, 0.125, 17.25, f32::from_bits(0x421f_ffff)] {
         assert_eq!(
-            IdentityQuantizer.raw_sample(height, 1.0).to_bits(),
+            IdentityQuantizer
+                .raw_sample(height, regia_phys_core::geom::height::Scale::IDENTITY)
+                .to_bits(),
             height.to_bits()
         );
     }

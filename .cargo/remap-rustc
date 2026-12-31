@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # Account remap for a plain cargo build (ADR-10606).
 #
@@ -13,76 +13,99 @@
 # when that file exists. Do not replace this script with a .cmd: Rust runs batch
 # wrappers through cmd.exe, whose command line stops at 8191 characters.
 #
+# POSIX sh only: every compile on every Unix host runs this file, and FreeBSD has no bash.
+#
 # REGIA_REMAP_RUSTC_DRY_RUN=1 prints the final argv, NUL-separated, rustc first, and
 # does not execute rustc. A home change between builds can leave stale rlibs; rebuild.
 
-set -euo pipefail
+set -eu
 
-if [[ $# -lt 1 ]]; then
-    echo "remap-rustc: missing rustc path" >&2
+if [ "$#" -lt 1 ]; then
+    printf 'remap-rustc: missing rustc path\n' >&2
     exit 2
 fi
 
 rustc=$1
 shift
-args=("$@")
 
-# Strip trailing slashes. "/" and "\" stay put and are not used as a prefix.
+# Sets `dir` to $1 without its trailing slashes. "/" and "\" stay put and are not used as a prefix.
 norm_dir() {
-    local d=$1
-    while [[ $d != "/" && $d != "\\" && ( $d == */ || $d == *\\ ) ]]; do
-        d=${d%/}
-        d=${d%\\}
+    dir=$1
+    while :; do
+        case $dir in
+            / | \\) return 0 ;;
+            */ | *\\) dir=${dir%?} ;;
+            *) return 0 ;;
+        esac
     done
-    printf '%s' "$d"
 }
 
-prefix_from() {
-    local arg=$1
-    local rest got
-    [[ $arg == --remap-path-prefix=* ]] || return 1
-    rest=${arg#--remap-path-prefix=}
-    got=${rest%%=*}
-    norm_dir "$got"
-}
-
-has_from() {
-    local from=$1
-    local arg got
-    for arg in "${args[@]}"; do
-        if got=$(prefix_from "$arg"); then
-            if [[ $got == "$from" ]]; then
-                return 0
-            fi
-        fi
+# needs_home DIR ARG...: sets `home` to the directory and succeeds when no ARG remaps it yet.
+needs_home() {
+    norm_dir "$1"
+    shift
+    case $dir in
+        '' | / | \\) return 1 ;;
+    esac
+    home=$dir
+    for arg in "$@"; do
+        case $arg in
+            --remap-path-prefix=*)
+                arg=${arg#--remap-path-prefix=}
+                norm_dir "${arg%%=*}"
+                if [ "$dir" = "$home" ]; then
+                    return 1
+                fi
+                ;;
+        esac
     done
-    return 1
+    return 0
 }
 
-append_home() {
-    local raw=$1
-    local dir
-    [[ -n $raw ]] || return 0
-    dir=$(norm_dir "$raw")
-    [[ -n $dir && $dir != "/" && $dir != "\\" ]] || return 0
-    if has_from "$dir"; then
-        return 0
+if needs_home "${HOME:-}" "$@"; then
+    set -- "$@" "--remap-path-prefix=$home=/builder"
+fi
+
+if [ -n "${USERPROFILE:-}" ]; then
+    if needs_home "$USERPROFILE" "$@"; then
+        set -- "$@" "--remap-path-prefix=$home=/builder"
     fi
-    args+=("--remap-path-prefix=${dir}=/builder")
-}
-
-append_home "${HOME:-}"
-
-if [[ -n ${USERPROFILE:-} ]]; then
-    append_home "$USERPROFILE"
-    if [[ $USERPROFILE == *\\* ]]; then
-        append_home "${USERPROFILE//\\//}"
+    forward=
+    rest=$USERPROFILE
+    while :; do
+        case $rest in
+            *\\*)
+                forward=$forward${rest%%\\*}/
+                rest=${rest#*\\}
+                ;;
+            *) break ;;
+        esac
+    done
+    if needs_home "$forward$rest" "$@"; then
+        set -- "$@" "--remap-path-prefix=$home=/builder"
     fi
 fi
 
-if [[ ${REGIA_REMAP_RUSTC_DRY_RUN:-} == 1 ]]; then
-    printf '%s\0' "$rustc" "${args[@]}"
+if [ "${REGIA_REMAP_RUSTC_DRY_RUN:-}" = 1 ]; then
+    printf '%s\0' "$rustc" "$@"
     exit 0
 fi
 
-exec "$rustc" "${args[@]}"
+# cargo gives integration tests the paths of their binaries in variables such as
+# CARGO_BIN_EXE_regia-editor. dash (/bin/sh on Debian) drops an inherited variable whose name is
+# not a shell identifier; Linux still shows the environment the script started with in /proc.
+# bash and FreeBSD's sh pass such variables on themselves.
+if [ -z "${BASH_VERSION:-}" ] && [ -r "/proc/$$/environ" ]; then
+    binaries=$(tr '\0' '\n' <"/proc/$$/environ" | sed -n '/^CARGO_BIN_EXE_/p')
+    if [ -n "$binaries" ]; then
+        set -- "$rustc" "$@"
+        while IFS= read -r binary; do
+            set -- "$binary" "$@"
+        done <<LIST
+$binaries
+LIST
+        exec env "$@"
+    fi
+fi
+
+exec "$rustc" "$@"

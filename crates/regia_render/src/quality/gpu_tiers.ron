@@ -212,11 +212,28 @@
 
         // ---- Integrated GPUs (also the fallback; named so the survey's iGPUs are covered) -------
         (
+            id: "amd_radeon_610m",
+            vendor: Some(0x1002),
+            device_ids: [0x1506, 0x164e],
+            any: ["610m"],
+            class: Some(Integrated),
+            tier: VeryLow,
+            evidence: ByClass("2-CU RDNA2 iGPU (Radeon 610M / Raphael iGPU, PCI 1002:1506 / 1002:164e): misses 30 fps at Desktop Low 1080p, starts on VeryLow"),
+        ),
+        (
             id: "amd_integrated",
             vendor: Some(0x1002),
             class: Some(Integrated),
             tier: Low,
             evidence: ByClass("APU graphics (Radeon Graphics / 680M / 780M / Vega): Low; Steam Sep 2026: Radeon Graphics 1.51 %, Radeon(TM) Graphics 0.82 %, 780M 0.27 %, Vega 8 0.26 %"),
+        ),
+        (
+            id: "amd_radeon_graphics_generic",
+            any: ["radeon(tm) graphics", "radeon graphics"],
+            all: ["amd"],
+            none: ["rx ", "pro ", "instinct"],
+            tier: Low,
+            evidence: ByClass("generic AMD APU graphics name without RX/Pro model: avoids unknown-GPU fallback when a driver reports DeviceType::Other or an alternate vendor id"),
         ),
         // Intel N-series built-in graphics (ADR-7882): the N150 laptop, the engine's Windows minimum, runs Desktop
         // Low at about 14 fps (GPU-bound), so its row picks Very Low (Low at 1/3 scale with SGSR); its unmeasured

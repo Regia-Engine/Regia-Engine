@@ -234,4 +234,4 @@ Tests: `cargo test -p regia_detsim --lib hash` (`raw_ring_names_a_zero_sign_spli
 `a_nan_payload_split_is_named_by_the_raw_ring_only`, `the_raw_ring_leaves_the_canonical_rows_alone`,
 `a_failing_serialize_marks_the_hash_partial`, `mixer_has_no_collisions_over_seeded_single_bit_flips`);
 `cargo test -p regia_framework --lib sim_host` (`a_folding_sim_records_a_row_per_step_before_the_publish`);
-`cargo test -p regia_agent --lib desync_rows` (`sim_desync_rows_answers_for_an_external_sim`).
+`cargo test -p regia_agent_play --lib desync_rows` (`sim_desync_rows_answers_for_an_external_sim`).

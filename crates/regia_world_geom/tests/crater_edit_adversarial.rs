@@ -227,6 +227,7 @@ fn kind_tag(kind: regia_world_geom::SurfaceKind) -> u8 {
         regia_world_geom::SurfaceKind::Roof => 3,
         regia_world_geom::SurfaceKind::Wall => 4,
         regia_world_geom::SurfaceKind::Blocker => 5,
+        regia_world_geom::SurfaceKind::Voxel => 6,
     }
 }
 
@@ -358,6 +359,11 @@ fn assert_segments(geom: &WorldGeom, state: &GeomState, what: &str) -> u64 {
         }
     }
     println!("{what}: t-only {t_only}, point {point}, miss {miss}");
+    assert_eq!(
+        (t_only, point, miss),
+        (0, 0, 0),
+        "{what}: (t, point, miss) differences between the pyramid walk and the full walk"
+    );
     let n = geom.cooked().lattice.lattice_n;
     let step = (n / 8).max(1);
     for j in (0..n).step_by(step as usize) {

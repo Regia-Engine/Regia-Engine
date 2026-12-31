@@ -33,17 +33,20 @@ Every platform's cook writes that heightfield: Android cooks the same tiled terr
 tiles instead of BCn (ADR-5294, which replaced ADR-4914's heightfield-only Android index), so the same level loads the
 same heights there.
 
-A terrain whose `heightfield.json` carries a schema-2 count mapping (ADR-8471, `docs/formats/terrain.md` § 9a) loads from
-that mapping instead: heights are `(count - zero_counts) * meters_per_count` and samples sit at the source's registration
-(`sample0 + (col, row) * cell_m`, the map's grid origin at the grid's center). `height_scale_m` and `height_offset_m` do
-not apply; `world_width_m` must be absent or equal `(cols - 1) * cell_m`. A mapping the runtime map cannot hold exactly is
-refused with `level_terrain_mapping`, never resampled.
+A terrain whose `heightfield.json` carries a schema-2 count mapping (ADR-8471, ADR-16594, `docs/formats/terrain.md`
+§§ 9a–9b) loads from that mapping instead: heights are `(count - zero_counts) * meters_per_count` and samples sit at
+the source's registration (`sample0 + (col * spacing_x, row * spacing_z)` with independent 2D grid origin `[ox, oz]`).
+Rectangular grids, off-center origins with distinct X and Z centers, unequal X/Z spacing (`source_spacing_z_m` in
+`TerrainIndex` v3) and accepted missing-data masks (`source_valid_mask`, installed under `SOURCE_VALID_MASK_HOLE_ID` as
+an open `HoleShape::Raster`) all load directly without resampling. `height_scale_m` and `height_offset_m` do not apply;
+`world_width_m` must be absent or equal `(cols - 1) * cell_m`, and `world_depth_m` must be absent or equal
+`(rows - 1) * spacing_z_m`. An inexact mapping is refused with `level_terrain_mapping`, never resampled.
 
 | Method | Params | Reply |
 |---|---|---|
-| `terrain.level_terrain` | `level` (optional, relative to `assets/`) | `{ terrain, files, loaded, status }`: the block, the files it resolves to (each `{ path, exists }`), the level terrains in the world (`entity`, `level`, `digest`, `map_id`) and the plugin's last status |
+| `terrain.level_terrain` | `level` (optional, relative to `assets/`) | `{ terrain, files, loaded, status }`: the block (including `world_depth_m` and `grid_origin_m`), the files it resolves to (each `{ path, exists }`), the level terrains in the world (`entity`, `level`, `digest`, `map_id`) and the plugin's last status |
 | `terrain.set_level_terrain` | `terrain`: the block (missing fields take their defaults) or `null` | `{ terrain, changed }`; the next level save writes it |
-| `terrain.load_level_terrain` | `level` | `{ entity, replaced, digest, map_id, cooked_heightfield, files, source_mapping }`; replaces an earlier level terrain; `entity` is `null` when the level names no heightfield; `source_mapping` is the cooked count mapping the terrain was built from (`null` for a legacy terrain, ADR-8471) |
+| `terrain.load_level_terrain` | `level` | `{ entity, replaced, digest, map_id, cooked_heightfield, files, source_mapping, source_grid }`; replaces an earlier level terrain; `entity` is `null` when the level names no heightfield; `source_mapping` is the cooked count mapping (`null` for a legacy terrain, ADR-8471) and `source_grid` is `{ spacing_m, missing_samples }` (`null` for a legacy terrain, ADR-16594) |
 
 The `digest` is FNV-1a 64 over the heightfield samples and mapping, the holes, the painted weights and the grass density:
 two loads of the same terrain give the same digest.
@@ -99,7 +102,7 @@ Save button.
 | `level_terrain_invalid` | A path in the block or the level path leaves `assets/` (absolute, `..`, a drive), `layers` is not a `.terrain.layers.ron`, `world_width_m` or `height_scale_m` is not finite and above 0, or `height_offset_m` is not finite (`0` is valid) |
 | `level_terrain_read` | The layer file, its `.meta` or the cooked heightfield is missing or cannot be read |
 | `level_terrain_decode` | A named file does not parse: the layer file, the `.meta`, the cooked heightfield, a holes, weights or density file, or weights of another grid size |
-| `level_terrain_mapping` | The terrain's cooked count mapping (a schema-2 `heightfield.json`, ADR-8471) cannot load exactly into the runtime map: a rectangular grid, a grid center that differs on X and Z, sample positions or exported counts that would move. Or the level's `world_width_m` is not the mapping's `(cols - 1) * cell_m`. Nothing is resampled; `terrain.inspect_source { mapping }` reports `runtime_map.loadable` before a cook |
+| `level_terrain_mapping` | The terrain's cooked count mapping (a schema-2 `heightfield.json` or v2 `heightfield.raster.json`, ADR-8471, ADR-16594) cannot load exactly into the runtime map: sample positions or exported counts would move, the valid-data raster hole cannot be installed, or `CellCentered` was combined with a count mapping. Or the level's `world_width_m` / `world_depth_m` is not the mapping's extent. Nothing is resampled; `terrain.inspect_source { mapping, raster }` reports `runtime_map.loadable` before a cook |
 | `grass_density_bad_stroke` | A stroke field is out of range (an empty or non-finite path, a radius outside (0, 4096], hardness, strength or target outside 0..1), or the axis-aligned texel box of the path expanded by the radius, times the path segments, would cost more than 2²⁸ texel checks |
 | `grass_density_unreadable` | The editor has marked the open level's density file unreadable, so the stroke paints nothing |
 | `grass_density_none` | The terrain has no painted grass density yet |

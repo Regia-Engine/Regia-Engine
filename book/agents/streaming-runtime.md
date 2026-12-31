@@ -62,6 +62,13 @@ A dynamic body or character near a cell that is not `sim_ready` is frozen (`Stre
 its velocity and wakes when the ground is there. `frozen_bodies` and `source_frozen_steps` count them;
 a frozen source is the visible symptom of a budget that is too small.
 
+## Opening a level twice
+
+`stream.open` in the tools and `WorldStreaming::open_level` in code start one level. A second
+`WorldStreaming::open_level` of a level that is still open returns an error (`already open`) and changes
+nothing: the level keeps its cells, their entities and its pins. To stream it from another index or source,
+unload the level first (`WorldStreaming::close_level`), then open it again.
+
 ## Sources and pins
 
 An entity with a `StreamingSource` is a source: `kind` (`Camera`, `Player`, `Scripted`), `radius_scale`,
@@ -76,7 +83,14 @@ are the ones `StreamStats.sources_dropped` counts.
 Far-away work: `stream.teleport` (`WorldStreaming::prepare_teleport`) pins the target at priority +1000
 and waits for it; pass `move_source` to move a source's entity once the target is ready. Without that,
 wait for it yourself before moving the player. The move lives as long as its pin: `stream.unpin` on the
-teleport's pin (or its `ttl_steps` running out) cancels the move, and it never fires later.
+teleport's pin (or its `ttl_steps` running out) cancels the move, and it never fires later. The target is a
+world position for a child entity too: its local `Transform` is set against its parent. A target with no
+position there (past the origin grid, or a parent scaled to 0) logs one warning and keeps the move and its
+pin until it has one. When multiple
+open levels overlap the target, the move is owned symmetrically by every covering open level (closing any
+one leaves it alive under the remaining covering levels until the last covering level closes), or callers
+can bind a move to one specific open level with `WorldStreaming::queue_move_for_level` and inspect active
+owners with `WorldStreaming::queued_move_levels` (ADR-16585).
 
 ## Methods
 

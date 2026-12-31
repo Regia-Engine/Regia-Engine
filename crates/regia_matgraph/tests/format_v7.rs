@@ -12,7 +12,8 @@ use regia_matgraph::{
 
 #[test]
 fn matgraph_v7_shared_params_layers_named_reroutes_and_function_metadata() {
-    assert_eq!(MATGRAPH_FORMAT_VERSION, 7);
+    // v8 (ADR-16099) adds only the optional `domain`; the v7 fields below are unchanged.
+    assert_eq!(MATGRAPH_FORMAT_VERSION, 8);
     assert_eq!(MATFUNC_FORMAT_VERSION, 6);
     assert_eq!(MATPARAMS_FORMAT_VERSION, 1);
     assert_eq!(MATLAYER_FORMAT_VERSION, 1);

@@ -31,19 +31,43 @@ Physics v2 `World`:
   and the corrected pose, ready for `regia_phys_core::smoothing::CorrectionSmoother`.
 - **Strict check.** With `strict_check` (on in debug builds), the replay up to `tick` must
   reproduce the recording bit for bit; a mismatch is counted in `history_mismatches` and asserts.
+- **Distance-tiered prediction (opt-in, default off, ADR-16727).** Set
+  `PredictionSettings::tiered.enabled = true` (or configure via `physics.prediction_tiered`, or
+  from `config/net.ron` `prediction.tiered`) to cut whole-world rewind cost by island distance from
+  the focus (`set_focus_position` / `set_focus_entities`):
+  - **Near** (`<= near_radius_m`, default 30 m, plus any focus body's island): full rewind and
+    selective re-simulation through `World::step_body_subset`, skipping narrow-phase, support
+    solving, constraint solving and integration for Mid and Far islands while matching full
+    `World::step` bit for bit on isolated Near islands. When no Near body exceeds threshold,
+    checkpoint restore and rewind are skipped completely.
+  - **Mid** (`near_radius_m < d <= mid_radius_m`, default 100 m): no rewind; the authority delta is
+    carried onto the present state and handed to `CorrectionSmoother::correct_with_blend` (scaled
+    by `mid_blend_scale`) to blend away visually.
+  - **Far** (`> mid_radius_m`): no rewind; deterministic kinematic extrapolation from the
+    authoritative state forward to the present tick (`extrapolate_body_state`, clamped to
+    `max_extrapolate_ticks`, optional gravity).
+  - Whole-island coherence keeps every body in a connected contact/joint island in one tier, and
+    `hysteresis_m` (default 2 m) prevents boundary thrashing. `CorrectionSmoother::correct_in_parent`,
+    `display_in_parent` and `interpolate_in_parent` smooth and interpolate riders in a moving
+    parent body's local frame.
 
 `regia_physics::prediction::PhysicsPrediction` is the ECS resource: it owns the predicted
 `World`, the `Predictor` and a `CorrectionSmoother`, binds entities to bodies, and draws bound
 entities through `display(entity)`. Only the Physics v2 backend can be predicted: asking for the
 rapier backend answers `unsupported_backend`, because the rapier-backed `PhysicsWorld` has no
-bit-exact save and restore. Networked ECS rigid-body prediction (spec 73) is not part of this; see ADR-14720.
+bit-exact save and restore. For opt-in client-side contact prediction of pushed networked props
+(ADR-16963), `PhysicsPrediction` also exposes `new_strict`, `upsert_entity_body`,
+`set_kinematic_target`, `step_active_subset`, `capture_checkpoint`/`restore_checkpoint` and
+rate-clamped `smooth_entity_transition`/`display_for`, consumed by `regia_framework::net_body`
+(see [Networked rigid bodies](net-bodies.md#pushing-props)).
 
 ## Agent methods
 
 | Method | Kind | What it does |
 |---|---|---|
-| `physics.prediction_stats` | read-only (`read`) | Read the prediction counters and the last reconcile report. |
+| `physics.prediction_stats` | read-only (`read`) | Read the prediction counters, tiered config and the last reconcile report. |
 | `physics.prediction_inject` | mutating (`play`), development builds | Fake a server disagreement: move a bound entity's body by an offset some ticks back and reconcile it. |
+| `physics.prediction_tiered` | mutating (`play`) | Configure or inspect distance-tiered prediction (`enabled`, radii, hysteresis, extrapolation clamp, gravity, blend scale, focus) and list each bound entity's classified tier. |
 
 ### `physics.prediction_inject` parameters
 
@@ -52,15 +76,34 @@ bit-exact save and restore. Networked ECS rigid-body prediction (spec 73) is not
 - `position_offset` (`[x, y, z]`, required): meters added to the recorded position, finite within
   ±1000.
 
-The result is `{ report, stats }`: `report.kind` is `within`, `resimulated`, `too_old` or
-`budget_exceeded`, with that variant's fields; `stats` is the `physics.prediction_stats` result
-after the reconcile.
+The result is `{ report, stats }`: `report.kind` is `within`, `resimulated`, `too_old`,
+`budget_exceeded` or `tiered`, with that variant's fields; `stats` is the
+`physics.prediction_stats` result after the reconcile.
+
+### `physics.prediction_tiered` parameters
+
+All fields are optional; omitting every field classifies and returns the current configuration and
+bound entity tiers without changing settings:
+
+- `enabled` (boolean): enable or disable tiered prediction (default `false`).
+- `near_radius_m` (number, `>= 0`): Near island re-simulation radius, meters.
+- `mid_radius_m` (number, `>= near_radius_m`): Mid snap-and-blend radius, meters.
+- `hysteresis_m` (number, `>= 0`): outward hysteresis margin at tier boundaries, meters.
+- `max_extrapolate_ticks` (integer): maximum ticks Far bodies extrapolate from an authoritative state.
+- `extrapolate_with_gravity` (boolean): include world gravity in Far dynamic body extrapolation.
+- `mid_blend_scale` (number, `> 0`): blend duration multiplier for Mid snap-and-blend corrections.
+- `focus_position` (`[x, y, z]`): explicit world-space focus point.
+- `focus_entities` (`[integer, ...]`): bound entity ids whose bodies act as focus points and pin
+  their islands to `near`.
+
+The result is `{ tiered, entities: [{ entity, tier }], stats }`.
 
 ### Example calls
 
-Inject a 0.5 m error four ticks back, then read the counters:
+Enable tiered prediction, inject a 0.5 m error four ticks back, then read the counters:
 
 ```json
+physics.prediction_tiered {"enabled": true, "near_radius_m": 30.0, "mid_radius_m": 100.0, "focus_position": [0.0, 0.0, 0.0]}
 physics.prediction_inject {"entity": 4294967297, "ticks_ago": 4, "position_offset": [0.5, 0.0, 0.0]}
 physics.prediction_stats {}
 ```
@@ -88,6 +131,15 @@ With the default thresholds (0.01 m) the injection re-simulates four ticks, `res
 | `smoother_snaps` | Corrections too large to smooth, drawn as a snap. |
 | `smoother_active` | Entities with an error still blending out. |
 | `over_budget` | The smoother's snap budget is exceeded: the prediction is often wrong. |
+| `tiered` | Active tiered prediction configuration (`enabled`, `near_radius_m`, `mid_radius_m`, `hysteresis_m`, `max_extrapolate_ticks`, `extrapolate_with_gravity`, `mid_blend_scale`). |
+| `tiered_reconciles` | Reconciles handled with tiered prediction enabled. |
+| `near_resims` | Tiered reconciles that ran a Near-only subset re-simulation. |
+| `near_resim_ticks_total` | Subset rewind steps run for Near islands. |
+| `skipped_whole_world_rewinds` | Tiered reconciles where only Mid/Far disagreed, skipping rewind completely. |
+| `mid_snaps` | Mid-tier bodies snapped for smooth blending. |
+| `far_extrapolations` | Far-tier bodies linearly extrapolated. |
+| `last_near_bodies` / `last_mid_bodies` / `last_far_bodies` | Tracked bodies classified into each tier on the last classification. |
+| `last_resim_constraints` | Solver constraints processed during the last rewind (whole-world or Near-only subset). |
 | `last_report` | The last reconcile report, `null` before the first. |
 
 ### Errors

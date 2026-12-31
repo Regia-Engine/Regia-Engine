@@ -140,7 +140,7 @@ impl PhysicsWorld {
                             .is_some_and(|rb| rb.body_type() == RigidBodyType::Fixed)
                     })
             })
-            .filter_map(|(handle, co)| Some((handle, self.entity_of_collider(handle)?, co.clone())))
+            .filter_map(|(handle, co)| Some((handle, self.entity_of_collider_raw(handle)?, co.clone())))
             .collect();
         colliders.sort_by_key(|(handle, _, _)| handle.into_raw_parts());
         FloorMap { colliders }

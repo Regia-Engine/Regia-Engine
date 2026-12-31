@@ -123,8 +123,10 @@ pub struct TerrainBakeReport {
     /// The authored ground mode (`Full` or `Nested { max_level: N }`). The cook never switches it.
     pub ground_mode: String,
     /// The spec 121 § 11 sim-ground bytes of the authored mode (`pitch::sim_ground_bytes`: counts,
-    /// overrides and pins, cut bitmaps, canonical triangles, tile levels; a `Full` lattice's counts
-    /// alone are `2 * n * n`), or 0 when the cook stopped before the ground. ADR-8436.
+    /// overrides and pins, cut bitmaps, canonical tiles and triangles, tile levels, sections,
+    /// portals, zones, plugs, packed support pages, query index, segment tables and height
+    /// pyramid; a `Full` lattice's counts alone are `2 * n * n`), or 0 when the cook stopped
+    /// before the ground. ADR-8436, ADR-10448.
     pub memory_bytes: u64,
     /// Canonical `content_hash`, hex, or empty when the cook stopped early.
     pub content_hash: String,
@@ -772,7 +774,12 @@ fn mode_name(mode: GroundMode) -> String {
     }
 }
 
-fn pass(out: &mut Vec<CheckFinding>, code: &'static str, location: &str, measured: impl Into<String>) {
+pub(crate) fn pass(
+    out: &mut Vec<CheckFinding>,
+    code: &'static str,
+    location: &str,
+    measured: impl Into<String>,
+) {
     out.push(CheckFinding {
         code,
         passed: true,
@@ -786,7 +793,7 @@ fn pass(out: &mut Vec<CheckFinding>, code: &'static str, location: &str, measure
     });
 }
 
-fn fail(code: &'static str, location: &str, measured: impl Into<String>) -> CheckFinding {
+pub(crate) fn fail(code: &'static str, location: &str, measured: impl Into<String>) -> CheckFinding {
     CheckFinding {
         code,
         passed: false,
@@ -1307,36 +1314,9 @@ fn push_zones(out: &mut Vec<CheckFinding>, inputs: &AuditInputs<'_>) {
     }
 }
 
+/// The run time's zone test ([`crate::viscells`]) at a point in metres.
 fn zone_contains(zone: &crate::cooked::CookedZone, p: [f32; 3]) -> bool {
-    let x = f64::from(p[0]) * 1000.0;
-    let y = f64::from(p[1]) * 1000.0;
-    let z = f64::from(p[2]) * 1000.0;
-    match zone.shape {
-        crate::cooked::CookedZoneShape::OrientedBox {
-            center_mm, half_mm, ..
-        } => {
-            let pad = f64::from(half_mm[0].abs()) + f64::from(half_mm[1].abs()) + f64::from(half_mm[2].abs());
-            (x - f64::from(center_mm[0])).abs() <= pad
-                && (y - f64::from(center_mm[1])).abs() <= pad
-                && (z - f64::from(center_mm[2])).abs() <= pad
-        }
-        crate::cooked::CookedZoneShape::Capsule {
-            a_mm,
-            b_mm,
-            radius_mm,
-        } => {
-            let r = f64::from(radius_mm.abs());
-            let axis = |i: usize, a: i32, b: i32| {
-                let v = [x, y, z][i];
-                // det-scan: allow(std_float_fn): `a` and `b` are i32 (Ord::min/max), not floats.
-                let lo = f64::from(a.min(b)) - r;
-                // det-scan: allow(std_float_fn): `a` and `b` are i32 (Ord::min/max), not floats.
-                let hi = f64::from(a.max(b)) + r;
-                v >= lo && v <= hi
-            };
-            axis(0, a_mm[0], b_mm[0]) && axis(1, a_mm[1], b_mm[1]) && axis(2, a_mm[2], b_mm[2])
-        }
-    }
+    crate::viscells::zone_contains(&zone.shape, p.map(|v| f64::from(v) * 1000.0))
 }
 
 fn push_hidden(out: &mut Vec<CheckFinding>, audit: &BakeAudit) {
@@ -1789,4 +1769,46 @@ fn finite3(label: &str, v: [f32; 3]) -> Result<(), String> {
         finite1(&format!("{label}[{i}]"), *c)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cooked::{CookedZone, CookedZoneShape};
+
+    fn zone(shape: CookedZoneShape) -> CookedZone {
+        CookedZone {
+            section: 0,
+            shape,
+            exposure: [0.0; 3],
+            reverb_preset: String::new(),
+            reverb_size_m: 1.0,
+        }
+    }
+
+    /// The audit's zone test is the run time's: each half extent on its own axis after the yaw, and
+    /// the distance to a capsule's segment.
+    #[test]
+    fn a_zone_holds_only_the_points_the_run_time_finds_in_it() {
+        let bar = |yaw: f32| {
+            zone(CookedZoneShape::OrientedBox {
+                center_mm: [0, 0, 0],
+                half_mm: [1000, 100, 100],
+                yaw,
+            })
+        };
+        assert!(zone_contains(&bar(0.0), [0.9, 0.05, 0.05]));
+        assert!(!zone_contains(&bar(0.0), [0.0, 0.5, 0.0]));
+        assert!(!zone_contains(&bar(0.0), [0.0, 0.0, 0.9]));
+        let quarter = core::f32::consts::FRAC_PI_2;
+        assert!(zone_contains(&bar(quarter), [0.0, 0.0, 0.9]));
+        assert!(!zone_contains(&bar(quarter), [0.9, 0.0, 0.0]));
+        let ball = zone(CookedZoneShape::Capsule {
+            a_mm: [0; 3],
+            b_mm: [0; 3],
+            radius_mm: 1000,
+        });
+        assert!(zone_contains(&ball, [0.7, 0.7, 0.0]));
+        assert!(!zone_contains(&ball, [0.9, 0.9, 0.0]));
+    }
 }

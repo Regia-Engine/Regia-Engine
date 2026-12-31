@@ -1,4 +1,4 @@
-# agent-task: agent benchmark task v1
+# agent-task: agent benchmark task v1 and v2
 
 Files: `bench/agent_tasks/<id>.toml` and `bench/agent_tasks/<id>.oracle.jsonl`.
 Library: `xtask::agent_bench` (`parse_task`, `parse_oracle`, `evaluate`). Command: `cargo xtask agent-bench`.
@@ -34,12 +34,14 @@ expect = { kind = "count_range", min = 30, max = 30 }
 
 | Field | Meaning |
 |---|---|
-| `format_version` | Must be 1. Another value fails with `format_version N is not supported`. |
+| `format_version` | 1 or 2. Any other value fails with `format_version N is not supported`. A file uses 2 only when it sets `kind`, `time_budget_s`, or a `pixel_region` check. A v1 file that sets one of those is refused. |
 | `id` | Lowercase ascii, digits and `-`; equal to the file stem. |
 | `title`, `prompt` | One line for the report; the natural-language request the model gets. |
 | `features` | Areas the task exercises: `scene`, `terrain`, `materials`, `lighting`, `ui`, `audio`, `nav`, `physics`, `sequencer`, `scripting`. At least one. |
 | `crates` | Engine crates whose features it needs. Informational. |
 | `call_budget` | The most protocol calls a model may use. The oracle has to fit it. |
+| `kind` | `feature` (the default, and what a v1 file reads as) or `capstone`. Setting it requires `format_version = 2`. |
+| `time_budget_s` | Optional soft wall-time budget in seconds, at least 1. Going over it is listed in the report and is not a failure. Setting it requires `format_version = 2`. |
 | `setup.target` | The headless target to start (below). |
 | `setup.call` | Calls that build the starting world, run once before the model. `save = { name = "/json/pointer" }` binds a result value as `"$name"` for later calls. |
 | `check` | One or more criteria; every one must hold. |
@@ -58,6 +60,7 @@ expect = { kind = "count_range", min = 30, max = 30 }
 | `exists` / `absent` | none | The pointer resolves to something (nothing, or `null`). |
 | `contains` | `text` | The string contains `text`, or an array item equals it. |
 | `image_differs` | none | The value (usually a screenshot's `png_base64`) differs from what it was when the setup ended. |
+| `pixel_region` | `region`, `background = [r, g, b]`, `tolerance`, `min_fraction` | At least `min_fraction` of the pixels in `region` differ from `background` by more than `tolerance` on some channel. `region` is `{ normalized = [x, y, w, h] }` with each component in `0..=1`, or `{ pixels = [x, y, w, h] }`. Exactly one of those. The value at the pointer is a base64 PNG string or an object with `png_base64`. The rect is clamped to the image; a clamp that leaves no pixels fails. Requires `format_version = 2`. |
 
 ## Targets
 
@@ -80,5 +83,20 @@ expect = { kind = "count_range", min = 30, max = 30 }
 Lines starting with `#` and empty lines are skipped. `"$rock"` (a string that is exactly `$name`) in a later `params` is
 replaced by the saved value. The oracle plays after the setup; its length must not exceed `call_budget`.
 
-Migration: none at v1. A shape change needs a `format_version` bump and a migrator (`task_migration_sources()`),
-and `cargo xtask check-formats --update` re-records the hash (`docs/specs/12-assets.md` § 4a).
+Migration: a v1 file reads as v2 with `kind = "feature"` and no time budget. There is no byte rewrite.
+`task_migration_sources()` returns `[1]`. `cargo xtask check-formats` records the v2 hash
+(`docs/specs/12-assets.md` § 4a). Task files live in the engine repository, not in user projects, so
+`regia upgrade-project` is not involved.
+
+## Score record
+
+`bench/agent_scores/<YYYY-MM-DD>-<model>.json` is the `--json` report of `cargo xtask agent-bench --score`.
+New reports use `format_version` 2. A v1 record still reads. The record is not a separate frozen content
+format: there is no `agent-score` row in `docs/formats/format-hashes.ron`.
+
+v2 adds, on the report: `regia_version`, `tool_list` (`full`, `compact`, or `toolsets:<names>`), `client`,
+`model`, `host_class`, `tokens_in`, `tokens_out`, `wall_ms`, and the single-feature and capstone pass counts
+and rates. A total is present only when every task reported that count. On each task: `kind`, `wall_ms`,
+`errors` (`0` is a real count; absent means not reported), `tokens_in`, `tokens_out` (absent when the client
+does not report them, never 0), and `time_note` when the soft budget was exceeded. The 80% bar is
+`feature_rate` (a v1 record uses its stored `success_rate`). Capstones do not move that bar.

@@ -18,11 +18,15 @@
 //!   task's budget fails the task.
 //! - `--score <dir>`: merge the `--check-only` reports of a model run (one file per task) into one
 //!   report over the whole set and judge it against [`PASS_BAR`]. A task with no report fails.
+//!   The bar is the single-feature rate. Capstones are a separate line (ADR-16402).
+//! - `--trend`: one row per record in `bench/agent_scores/`, and a flag when the single-feature
+//!   rate drops between two records that share a model and a tool list.
 //!
 //! This file holds the format, the predicates, the oracle player and the report. The headless
-//! targets are in [`targets`].
+//! targets are in [`targets`]. Pixel-region checks, cost and the trend reader are in [`v2`].
 
 pub mod targets;
+pub mod v2;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,11 +37,12 @@ use clap::Args as ClapArgs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// The task format version (`docs/formats/agent-task.md`). A shape change needs a bump and a migrator.
-pub const TASK_FORMAT_VERSION: u32 = 1;
+/// The task format version (`docs/formats/agent-task.md`). v1 files still parse. A file that sets
+/// `kind`, `time_budget_s` or a `pixel_region` check uses version 2.
+pub const TASK_FORMAT_VERSION: u32 = 2;
 
-/// The version of the `--json` report shape.
-pub const REPORT_FORMAT_VERSION: u32 = 1;
+/// The version of the `--json` report shape. New reports write 2. A v1 score record still reads.
+pub const REPORT_FORMAT_VERSION: u32 = 2;
 
 /// The number of tasks the set holds (spec 23 § 8).
 pub const TASK_COUNT: usize = 25;
@@ -136,6 +141,18 @@ pub enum Predicate {
     /// The value (a screenshot's `png_base64`, or anything else) differs from what it was when the
     /// setup finished.
     ImageDiffers,
+    /// At least `min_fraction` of the pixels inside `region` differ from `background` by more than
+    /// `tolerance` on some channel. The value is a base64 PNG string or an object with `png_base64`.
+    PixelRegion {
+        /// The rectangle, as fractions of the frame or as pixels.
+        region: v2::PixelRect,
+        /// Background color, one byte per channel.
+        background: [u8; 3],
+        /// A channel may differ by at most this and still count as the background.
+        tolerance: u8,
+        /// The smallest fraction of differing pixels that passes.
+        min_fraction: f64,
+    },
 }
 
 /// A benchmark task (`bench/agent_tasks/<id>.toml`).
@@ -157,6 +174,12 @@ pub struct Task {
     pub crates: Vec<String>,
     /// The most protocol calls a model may use; the oracle fits it.
     pub call_budget: u32,
+    /// `feature` (a single-feature task; the default) or `capstone`.
+    #[serde(default = "default_kind", skip_serializing_if = "is_feature_kind")]
+    pub kind: String,
+    /// Soft wall-time budget in seconds. Going over it is listed and does not fail the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_budget_s: Option<u32>,
     /// The starting world.
     pub setup: Setup,
     /// The success criteria; all must hold.
@@ -186,20 +209,29 @@ pub const FEATURE_AREAS: &[&str] = &[
 #[must_use]
 pub fn task_schema_fingerprint() -> String {
     [
-        "Task{format_version,id,title,prompt,features,crates,call_budget,setup,check}",
+        "Task{format_version,id,title,prompt,features,crates,call_budget,kind,time_budget_s,setup,check}",
         "Setup{target,call}",
         "Call{method,params,save}",
         "Check{name,method,params,pointer,expect}",
         "Predicate{equals(value),not_equals(value),count_range(min,max),number_range(min,max),\
-         within_distance(point,max),exists,absent,contains(text),image_differs}",
+         within_distance(point,max),exists,absent,contains(text),image_differs,\
+         pixel_region(region,background,tolerance,min_fraction)}",
     ]
     .join("|")
 }
 
-/// The `from` versions of the registered task migrators (none at v1).
+/// v1 task text loads as v2 (`kind = "feature"`, no time budget). There is no byte rewrite.
 #[must_use]
 pub fn task_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
+}
+
+fn default_kind() -> String {
+    v2::KIND_FEATURE.to_string()
+}
+
+fn is_feature_kind(kind: &String) -> bool {
+    kind == v2::KIND_FEATURE
 }
 
 /// Parses a task file. Fails on a wrong `format_version`, an unknown field, an id that is not the
@@ -208,13 +240,20 @@ pub fn task_migration_sources() -> Vec<u32> {
 /// # Errors
 /// A message naming the problem.
 pub fn parse_task(text: &str, expected_id: Option<&str>) -> Result<Task> {
-    let task: Task = toml::from_str(text).context("parsing the task")?;
-    if task.format_version != TASK_FORMAT_VERSION {
-        bail!(
-            "format_version {} is not supported (this tool reads {TASK_FORMAT_VERSION})",
-            task.format_version
-        );
+    let raw: toml::Value = toml::from_str(text).context("parsing the task")?;
+    let version = raw
+        .get("format_version")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or(-1);
+    if version != 1 && version != i64::from(TASK_FORMAT_VERSION) {
+        bail!("format_version {version} is not supported (this tool reads 1 and {TASK_FORMAT_VERSION})");
     }
+    if version == 1
+        && let Some(field) = v2::v1_new_field(&raw)
+    {
+        bail!("format_version 1 cannot set {field}; a file uses format_version 2 when it uses a new field");
+    }
+    let task = Task::deserialize(raw).context("parsing the task")?;
     if task.id.is_empty()
         || !task
             .id
@@ -262,6 +301,26 @@ pub fn parse_task(text: &str, expected_id: Option<&str>) -> Result<Task> {
                 check.pointer
             );
         }
+        if let Predicate::PixelRegion {
+            region, min_fraction, ..
+        } = &check.expect
+        {
+            v2::validate_pixel_predicate(region, *min_fraction)
+                .with_context(|| format!("check {:?}", check.name))?;
+        }
+    }
+    if task.kind != v2::KIND_FEATURE && task.kind != v2::KIND_CAPSTONE {
+        bail!(
+            "kind {:?} must be \"{}\" or \"{}\"",
+            task.kind,
+            v2::KIND_FEATURE,
+            v2::KIND_CAPSTONE
+        );
+    }
+    if let Some(budget) = task.time_budget_s
+        && budget < 1
+    {
+        bail!("time_budget_s must be at least 1");
     }
     Ok(task)
 }
@@ -425,6 +484,15 @@ pub fn evaluate(predicate: &Predicate, value: Option<&Value>, baseline: Option<&
             (None, _) => (false, "nothing at the pointer".into()),
             (_, None) => (false, "no baseline was recorded".into()),
         },
+        Predicate::PixelRegion {
+            region,
+            background,
+            tolerance,
+            min_fraction,
+        } => match value {
+            Some(got) => v2::judge_pixels(region, *background, *tolerance, *min_fraction, got),
+            None => (false, "nothing at the pointer".into()),
+        },
     }
 }
 
@@ -508,6 +576,44 @@ pub struct TaskOutcome {
     pub error: Option<String>,
     /// The checks, in order.
     pub checks: Vec<CheckOutcome>,
+    /// `feature` or `capstone`. Absent in a v1 record, which reads as `feature`.
+    #[serde(default = "default_kind", skip_serializing_if = "is_feature_kind")]
+    pub kind: String,
+    /// Wall time of the task in milliseconds, when a start stamp or an in-process play measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_ms: Option<u64>,
+    /// Protocol errors the run's calls returned. `Some(0)` is a real count; absent means not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errors: Option<u64>,
+    /// Input tokens, when the client reported them. Never 0: a missing count stays absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_in: Option<u64>,
+    /// Output tokens, when the client reported them. Never 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_out: Option<u64>,
+    /// Set when `wall_ms` is over the task's soft `time_budget_s`. Not a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_note: Option<String>,
+}
+
+impl Default for TaskOutcome {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            pass: false,
+            oracle_calls: 0,
+            call_budget: 0,
+            error: None,
+            checks: Vec::new(),
+            kind: default_kind(),
+            wall_ms: None,
+            errors: None,
+            tokens_in: None,
+            tokens_out: None,
+            time_note: None,
+        }
+    }
 }
 
 /// The baselines of the checks that need one, by check name: hashes of the values at setup end.
@@ -606,13 +712,14 @@ pub fn play_task(session: &mut dyn Session, loaded: &Loaded, oracle: bool) -> Ta
         pass: false,
         oracle_calls: 0,
         call_budget: task.call_budget,
-        error: None,
-        checks: Vec::new(),
+        kind: task.kind.clone(),
+        ..TaskOutcome::default()
     };
     let (mut vars, baselines) = match prepare(session, task) {
         Ok(prepared) => prepared,
         Err(e) => {
             outcome.error = Some(format!("{e:#}"));
+            seal_play(&mut outcome);
             return outcome;
         }
     };
@@ -621,6 +728,7 @@ pub fn play_task(session: &mut dyn Session, loaded: &Loaded, oracle: bool) -> Ta
             Ok(n) => outcome.oracle_calls = n,
             Err(e) => {
                 outcome.error = Some(format!("oracle: {e:#}"));
+                seal_play(&mut outcome);
                 return outcome;
             }
         }
@@ -633,7 +741,13 @@ pub fn play_task(session: &mut dyn Session, loaded: &Loaded, oracle: bool) -> Ta
     }
     outcome.checks = evaluate_checks(session, task, &baselines, &vars);
     outcome.pass = outcome.error.is_none() && outcome.checks.iter().all(|c| c.pass);
+    seal_play(&mut outcome);
     outcome
+}
+
+/// An in-process play always reports an error count: 1 when `error` is set, otherwise 0.
+fn seal_play(outcome: &mut TaskOutcome) {
+    outcome.errors = Some(u64::from(outcome.error.is_some()));
 }
 
 /// The run's report.
@@ -649,8 +763,50 @@ pub struct Report {
     pub passed: usize,
     /// Tasks run.
     pub total: usize,
-    /// `passed / total`.
+    /// `passed / total`, over every task including capstones.
     pub success_rate: f64,
+    /// The engine version that wrote the report. Absent on a v1 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regia_version: Option<String>,
+    /// `full`, `compact`, or `toolsets:<names>`. Absent on a v1 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_list: Option<String>,
+    /// The program that drove the model, when the run named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    /// The model name, when the run named one. A v1 file name still carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The host class of the run (`cpu` or `card`), when the run named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_class: Option<String>,
+    /// Sum of per-task input tokens. Absent unless every task reported a count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_in: Option<u64>,
+    /// Sum of per-task output tokens. Absent unless every task reported a count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_out: Option<u64>,
+    /// Sum of per-task wall time. Absent unless every task reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_ms: Option<u64>,
+    /// Single-feature tasks that passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_passed: Option<usize>,
+    /// Single-feature tasks in the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_total: Option<usize>,
+    /// `feature_passed / feature_total`. Absent when there are no single-feature tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_rate: Option<f64>,
+    /// Capstone tasks that passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capstone_passed: Option<usize>,
+    /// Capstone tasks in the report. `Some(0)` when the set has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capstone_total: Option<usize>,
+    /// `capstone_passed / capstone_total`. Absent when there are no capstones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capstone_rate: Option<f64>,
 }
 
 impl Report {
@@ -659,9 +815,29 @@ impl Report {
     pub fn new(mode: &str, tasks: Vec<TaskOutcome>) -> Self {
         let passed = tasks.iter().filter(|t| t.pass).count();
         let total = tasks.len();
+        let feature_total = tasks.iter().filter(|t| t.kind != v2::KIND_CAPSTONE).count();
+        let feature_passed = tasks
+            .iter()
+            .filter(|t| t.kind != v2::KIND_CAPSTONE && t.pass)
+            .count();
+        let capstone_total = tasks.iter().filter(|t| t.kind == v2::KIND_CAPSTONE).count();
+        let capstone_passed = tasks
+            .iter()
+            .filter(|t| t.kind == v2::KIND_CAPSTONE && t.pass)
+            .count();
+        let rate = |n: usize, d: usize| (d > 0).then_some(n as f64 / d as f64);
         Self {
             format_version: REPORT_FORMAT_VERSION,
             mode: mode.to_string(),
+            tokens_in: v2::sum_reported(tasks.iter().map(|t| t.tokens_in)),
+            tokens_out: v2::sum_reported(tasks.iter().map(|t| t.tokens_out)),
+            wall_ms: v2::sum_reported(tasks.iter().map(|t| t.wall_ms)),
+            feature_passed: Some(feature_passed),
+            feature_total: Some(feature_total),
+            feature_rate: rate(feature_passed, feature_total),
+            capstone_passed: Some(capstone_passed),
+            capstone_total: Some(capstone_total),
+            capstone_rate: rate(capstone_passed, capstone_total),
             tasks,
             passed,
             total,
@@ -670,7 +846,21 @@ impl Report {
             } else {
                 passed as f64 / total as f64
             },
+            regia_version: None,
+            tool_list: None,
+            client: None,
+            model: None,
+            host_class: None,
         }
+    }
+
+    /// Copies the run's identity onto the report. Token and wall totals stay the per-task sums.
+    pub fn stamp(&mut self, args: &Args) {
+        self.regia_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        self.tool_list.clone_from(&args.tool_list);
+        self.client.clone_from(&args.client);
+        self.model.clone_from(&args.model);
+        self.host_class.clone_from(&args.host_class);
     }
 
     /// The table for a terminal: one row per task, failures with their first failing check.
@@ -686,6 +876,9 @@ impl Report {
                 t.oracle_calls,
                 t.title
             ));
+            if let Some(note) = &t.time_note {
+                out.push_str(&format!("{:width$}    {note}\n", ""));
+            }
             if !t.pass {
                 if let Some(e) = &t.error {
                     out.push_str(&format!("{:width$}    error: {e}\n", ""));
@@ -701,13 +894,25 @@ impl Report {
             self.total,
             self.success_rate * 100.0
         ));
+        if self.capstone_total.unwrap_or(0) > 0 {
+            out.push_str(&format!(
+                "single-feature {} of {} ({:.0}%); capstones {} of {} ({:.0}%)\n",
+                self.feature_passed.unwrap_or(0),
+                self.feature_total.unwrap_or(0),
+                self.feature_rate.unwrap_or(0.0) * 100.0,
+                self.capstone_passed.unwrap_or(0),
+                self.capstone_total.unwrap_or(0),
+                self.capstone_rate.unwrap_or(0.0) * 100.0
+            ));
+        }
         out
     }
 
-    /// Whether the run reaches [`PASS_BAR`].
+    /// Whether the single-feature rate reaches [`PASS_BAR`]. A report with no feature split uses
+    /// [`Self::success_rate`], which is what a v1 record stored.
     #[must_use]
     pub fn meets_bar(&self) -> bool {
-        self.success_rate >= PASS_BAR
+        self.feature_rate.unwrap_or(self.success_rate) >= PASS_BAR
     }
 
     /// One line: the score against [`PASS_BAR`] and the ids of the failing tasks.
@@ -719,7 +924,7 @@ impl Report {
             .filter(|t| !t.pass)
             .map(|t| t.id.as_str())
             .collect();
-        format!(
+        let base = format!(
             "score {:.0}% ({} of {}), bar {:.0}%: {}; failing: {}",
             self.success_rate * 100.0,
             self.passed,
@@ -735,7 +940,20 @@ impl Report {
             } else {
                 failing.join(", ")
             }
-        )
+        );
+        if self.capstone_total.unwrap_or(0) == 0 {
+            base
+        } else {
+            format!(
+                "{base}; single-feature {:.0}% ({} of {}); capstones {:.0}% ({} of {})",
+                self.feature_rate.unwrap_or(0.0) * 100.0,
+                self.feature_passed.unwrap_or(0),
+                self.feature_total.unwrap_or(0),
+                self.capstone_rate.unwrap_or(0.0) * 100.0,
+                self.capstone_passed.unwrap_or(0),
+                self.capstone_total.unwrap_or(0)
+            )
+        }
     }
 }
 
@@ -783,14 +1001,16 @@ pub fn score_runs(set: &[Loaded], runs: &[TaskOutcome]) -> Result<Report> {
                     id: task.id.clone(),
                     title: task.title.clone(),
                     pass: false,
-                    oracle_calls: 0,
                     call_budget: task.call_budget,
                     error: Some("not run: no report for this task".to_string()),
-                    checks: Vec::new(),
+                    kind: task.kind.clone(),
+                    ..TaskOutcome::default()
                 },
             };
             row.title.clone_from(&task.title);
             row.call_budget = task.call_budget;
+            row.kind.clone_from(&task.kind);
+            v2::note_time_budget(&mut row, task.time_budget_s);
             let names: Vec<&str> = row.checks.iter().map(|c| c.name.as_str()).collect();
             let wanted: Vec<&str> = task.checks.iter().map(|c| c.name.as_str()).collect();
             if row.error.is_none() && names != wanted {
@@ -820,6 +1040,13 @@ pub fn read_runs(dir: &Path) -> Result<Vec<TaskOutcome>> {
         let text = std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
         let report: Report =
             serde_json::from_str(&text).with_context(|| format!("{}: not a report", file.display()))?;
+        if report.format_version != 1 && report.format_version != REPORT_FORMAT_VERSION {
+            bail!(
+                "{}: format_version {} is not supported (this tool reads 1 and {REPORT_FORMAT_VERSION})",
+                file.display(),
+                report.format_version
+            );
+        }
         if report.mode != "check-only" {
             bail!(
                 "{}: a {:?} report; a model run is scored from check-only reports",
@@ -836,13 +1063,13 @@ pub fn read_runs(dir: &Path) -> Result<Vec<TaskOutcome>> {
 #[derive(ClapArgs, Debug, Clone)]
 pub struct Args {
     /// Start each task's headless target, play its oracle and evaluate its checks.
-    #[arg(long, conflicts_with_all = ["check_only", "serve"])]
+    #[arg(long, conflicts_with_all = ["check_only", "serve", "trend"])]
     pub oracle: bool,
     /// With `--oracle`: play no oracle. Every task must then fail (the checks can fail).
     #[arg(long, requires = "oracle")]
     pub empty: bool,
     /// Start one task's target, apply its setup and wait for an outside MCP client.
-    #[arg(long, value_name = "TASK", conflicts_with = "check_only")]
+    #[arg(long, value_name = "TASK", conflicts_with_all = ["check_only", "trend"])]
     pub serve: Option<String>,
     /// Evaluate the checks against an engine a client has driven (needs `--attach`).
     #[arg(long, requires = "attach")]
@@ -858,12 +1085,39 @@ pub struct Args {
     pub calls: Option<usize>,
     /// Score a model run: merge the `--check-only` reports in DIR (one per task) into one report
     /// over the whole set. A task with no report fails. Succeeds when the score reaches the bar.
-    #[arg(long, value_name = "DIR", conflicts_with_all = ["oracle", "check_only", "serve", "probe"])]
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["oracle", "check_only", "serve", "probe", "trend"])]
     pub score: Option<PathBuf>,
     /// Dev aid for writing oracles: run the JSONL calls on stdin against a fresh TARGET and print
     /// every answer.
-    #[arg(long, value_name = "TARGET", conflicts_with_all = ["oracle", "check_only", "serve"])]
+    #[arg(long, value_name = "TARGET", conflicts_with_all = ["oracle", "check_only", "serve", "trend"])]
     pub probe: Option<String>,
+    /// Print one row per score record and flag a single-feature pass-rate drop.
+    #[arg(long, conflicts_with_all = ["oracle", "check_only", "serve", "score", "probe"])]
+    pub trend: bool,
+    /// With `--trend`: the score directory (default `bench/agent_scores`).
+    #[arg(long, value_name = "DIR")]
+    pub scores: Option<PathBuf>,
+    /// With `--check-only` on one task: input tokens the client reported. 0 is refused.
+    #[arg(long, value_name = "N", requires = "check_only")]
+    pub tokens_in: Option<u64>,
+    /// With `--check-only` on one task: output tokens the client reported. 0 is refused.
+    #[arg(long, value_name = "N", requires = "check_only")]
+    pub tokens_out: Option<u64>,
+    /// With `--check-only` on one task: protocol errors the client's calls returned. 0 is a real count.
+    #[arg(long, value_name = "N", requires = "check_only")]
+    pub errors: Option<u64>,
+    /// Tool-list mode stamped on the report: `full`, `compact`, or `toolsets:<names>`.
+    #[arg(long, value_name = "MODE")]
+    pub tool_list: Option<String>,
+    /// Client program stamped on the report.
+    #[arg(long)]
+    pub client: Option<String>,
+    /// Model name stamped on the report.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Host class stamped on the report (`cpu` or `card`).
+    #[arg(long, value_name = "CLASS")]
+    pub host_class: Option<String>,
     /// Limit to these task ids (repeatable; default all).
     #[arg(long = "task", value_name = "ID")]
     pub tasks: Vec<String>,
@@ -883,6 +1137,19 @@ pub struct Args {
 /// # Errors
 /// An unreadable task set, an engine that would not start or connect.
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
+    if let Some(list) = &args.tool_list {
+        v2::validate_tool_list(list)?;
+    }
+    if args.trend {
+        let dir = args
+            .scores
+            .clone()
+            .unwrap_or_else(|| root.join("bench/agent_scores"));
+        return v2::print_trend(&dir, args.json);
+    }
+    if args.scores.is_some() {
+        bail!("--scores is only used with --trend");
+    }
     if let Some(target) = &args.probe {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).context("reading stdin")?;
@@ -895,7 +1162,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             bail!("--score judges the whole set; --task does not apply");
         }
         let report = score_runs(&loaded, &read_runs(runs)?)?;
-        finish(&report, args, false)?;
+        let _ = finish(&report, args, false)?;
         eprintln!("agent-bench: {}", report.verdict());
         return Ok(if report.meets_bar() {
             ExitCode::SUCCESS
@@ -932,7 +1199,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     if !args.oracle {
         bail!(
-            "choose a mode: --oracle [--empty], --serve <task>, --check-only --attach <DIR|URL>, or --score <DIR>"
+            "choose a mode: --oracle [--empty], --serve <task>, --check-only --attach <DIR|URL>, --score <DIR>, or --trend"
         );
     }
     let mut outcomes = Vec::new();
@@ -949,10 +1216,14 @@ fn check_only(loaded: &[Loaded], args: &Args) -> Result<ExitCode> {
     let Some(attach) = &args.attach else {
         bail!("--check-only needs --attach");
     };
+    if loaded.len() != 1 && (args.tokens_in.is_some() || args.tokens_out.is_some() || args.errors.is_some()) {
+        bail!("--tokens-in, --tokens-out and --errors apply to one task; pass --task <id>");
+    }
+    v2::reject_zero_tokens(args.tokens_in, args.tokens_out)?;
     let mut outcomes = Vec::new();
     let mut client = targets::attach(attach, args.token_file.as_deref())?;
     for item in loaded {
-        let (baselines, vars) = targets::read_served(attach, &item.task.id);
+        let (baselines, vars, started_ms) = targets::read_served_meta(attach, &item.task.id);
         let checks = evaluate_checks(&mut client, &item.task, &baselines, &vars);
         let mut outcome = TaskOutcome {
             id: item.task.id.clone(),
@@ -960,9 +1231,17 @@ fn check_only(loaded: &[Loaded], args: &Args) -> Result<ExitCode> {
             pass: checks.iter().all(|c| c.pass),
             oracle_calls: args.calls.unwrap_or(0),
             call_budget: item.task.call_budget,
-            error: None,
+            kind: item.task.kind.clone(),
             checks,
+            ..TaskOutcome::default()
         };
+        if loaded.len() == 1 {
+            v2::apply_task_cost(&mut outcome, args.tokens_in, args.tokens_out, args.errors)?;
+        }
+        if let (Some(started), Some(now)) = (started_ms, v2::unix_millis_now()) {
+            outcome.wall_ms = v2::wall_between(started, now);
+        }
+        v2::note_time_budget(&mut outcome, item.task.time_budget_s);
         apply_budget(&mut outcome);
         outcomes.push(outcome);
     }
@@ -971,6 +1250,8 @@ fn check_only(loaded: &[Loaded], args: &Args) -> Result<ExitCode> {
 
 /// Prints and saves the report. `expect_failure`: the empty run succeeds when every task fails.
 fn finish(report: &Report, args: &Args, expect_failure: bool) -> Result<ExitCode> {
+    let mut report = report.clone();
+    report.stamp(args);
     let json = serde_json::to_string_pretty(&json!(report)).context("serializing the report")?;
     if let Some(out) = &args.out {
         std::fs::write(out, format!("{json}\n")).with_context(|| out.display().to_string())?;
@@ -1060,8 +1341,20 @@ expect = { kind = "equals", value = 1 }
 
     #[test]
     fn bad_tasks_are_refused() {
-        let wrong_version = TASK.replace("format_version = 1", "format_version = 2");
+        let v2_same = TASK.replace("format_version = 1", "format_version = 2");
+        assert!(
+            parse_task(&v2_same, None).is_ok(),
+            "version 2 with no new field still parses"
+        );
+        let wrong_version = TASK.replace("format_version = 1", "format_version = 3");
         assert!(parse_task(&wrong_version, None).is_err());
+        let with_kind = TASK.replace("call_budget = 5", "call_budget = 5\nkind = \"feature\"");
+        assert!(
+            parse_task(&with_kind, None).is_err(),
+            "a v1 file that sets kind is refused"
+        );
+        let with_budget = TASK.replace("call_budget = 5", "call_budget = 5\ntime_budget_s = 30");
+        assert!(parse_task(&with_budget, None).is_err());
         assert!(parse_task(&TASK.replace("id = \"demo\"", "id = \"Demo\""), None).is_err());
         assert!(parse_task(TASK, Some("other")).is_err());
         assert!(parse_task(&TASK.replace("target = \"scene\"", "target = \"nope\""), None).is_err());
@@ -1263,8 +1556,7 @@ expect = { kind = "equals", value = 1 }
             pass: true,
             oracle_calls: 2,
             call_budget: 5,
-            error: None,
-            checks: Vec::new(),
+            ..TaskOutcome::default()
         };
         let bad = TaskOutcome {
             id: "b".into(),
@@ -1272,12 +1564,12 @@ expect = { kind = "equals", value = 1 }
             pass: false,
             oracle_calls: 0,
             call_budget: 5,
-            error: None,
             checks: vec![CheckOutcome {
                 name: "c".into(),
                 pass: false,
                 detail: "count 1, want 2..=3".into(),
             }],
+            ..TaskOutcome::default()
         };
         let report = Report::new("oracle", vec![ok, bad]);
         assert_eq!((report.passed, report.total), (1, 2));
@@ -1309,12 +1601,12 @@ expect = { kind = "equals", value = 1 }
             pass,
             oracle_calls: calls,
             call_budget: 99,
-            error: None,
             checks: vec![CheckOutcome {
                 name: "one".into(),
                 pass,
                 detail: String::new(),
             }],
+            ..TaskOutcome::default()
         }
     }
 
@@ -1435,12 +1727,34 @@ expect = { kind = "equals", value = 1 }
     #[test]
     fn the_shipped_set_has_25_sound_tasks() {
         let set = shipped();
-        assert_eq!(set.len(), TASK_COUNT, "spec 23 § 8 asks for 25 tasks");
-        let mut ids: Vec<&str> = set.iter().map(|l| l.task.id.as_str()).collect();
-        ids.dedup();
-        assert_eq!(ids.len(), TASK_COUNT, "ids are unique");
+        let feature = set.iter().filter(|l| l.task.kind == v2::KIND_FEATURE).count();
+        let capstone = set.iter().filter(|l| l.task.kind == v2::KIND_CAPSTONE).count();
+        assert_eq!(
+            feature, TASK_COUNT,
+            "spec 23 § 8 asks for 25 single-feature tasks"
+        );
+        assert_eq!(capstone, 2, "collect-the-coins and door-and-key");
+        let ids: Vec<&str> = set.iter().map(|l| l.task.id.as_str()).collect();
+        let mut unique = ids.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "ids are unique");
+        assert!(ids.contains(&"collect-the-coins"));
+        assert!(ids.contains(&"door-and-key"));
+        assert!(!ids.contains(&"timed-platforms"));
         for item in &set {
             let task = &item.task;
+            if task.kind == v2::KIND_CAPSTONE {
+                assert_eq!(task.format_version, TASK_FORMAT_VERSION, "{}", task.id);
+                assert!(task.time_budget_s.is_some(), "{}", task.id);
+                assert!(
+                    task.setup.calls.is_empty(),
+                    "{}: a capstone starts blank",
+                    task.id
+                );
+            } else {
+                assert_eq!(task.format_version, 1, "{} stays a v1 file", task.id);
+                assert!(task.time_budget_s.is_none(), "{}", task.id);
+            }
             assert!(!item.oracle.is_empty(), "{}: an oracle has calls", task.id);
             assert!(
                 item.oracle.len() <= task.call_budget as usize,
@@ -1573,7 +1887,11 @@ expect = { kind = "equals", value = 1 }
             "{}: name the file <YYYY-MM-DD>-<model>.json",
             path.display()
         );
-        assert_eq!(record["format_version"], json!(REPORT_FORMAT_VERSION));
+        assert_eq!(
+            record["format_version"],
+            json!(1),
+            "the checked-in model record stays a v1 score"
+        );
         assert_eq!(
             record["mode"],
             json!("model"),
@@ -1582,13 +1900,18 @@ expect = { kind = "equals", value = 1 }
         let set = shipped();
         let rows = record["tasks"].as_array().expect("tasks");
         let ids: Vec<&str> = rows.iter().filter_map(|t| t["id"].as_str()).collect();
-        let shipped_ids: Vec<&str> = set.iter().map(|l| l.task.id.as_str()).collect();
+        let feature_ids: Vec<&str> = set
+            .iter()
+            .filter(|l| l.task.kind == v2::KIND_FEATURE)
+            .map(|l| l.task.id.as_str())
+            .collect();
         assert_eq!(
-            ids, shipped_ids,
-            "the score covers exactly the shipped set, none dropped"
+            ids, feature_ids,
+            "the v1 score covers exactly the single-feature set, none dropped"
         );
         let mut passed = 0;
-        for (row, item) in rows.iter().zip(&set) {
+        let features: Vec<&Loaded> = set.iter().filter(|l| l.task.kind == v2::KIND_FEATURE).collect();
+        for (row, item) in rows.iter().zip(&features) {
             let task = &item.task;
             assert_eq!(row["call_budget"], json!(task.call_budget), "{}: budget", task.id);
             let checks = row["checks"].as_array().cloned().unwrap_or_default();
@@ -1635,8 +1958,107 @@ expect = { kind = "equals", value = 1 }
     #[test]
     fn the_fingerprint_names_every_predicate() {
         let f = task_schema_fingerprint();
-        for kind in ["equals", "count_range", "within_distance", "image_differs"] {
+        for kind in [
+            "equals",
+            "count_range",
+            "within_distance",
+            "image_differs",
+            "pixel_region",
+        ] {
             assert!(f.contains(kind), "{kind}");
         }
+    }
+
+    #[test]
+    fn a_v2_capstone_parses_and_an_unknown_field_is_refused() {
+        let text = r#"
+format_version = 2
+id = "demo"
+title = "Demo"
+prompt = "Do the thing."
+features = ["scene"]
+crates = ["regia_agent"]
+call_budget = 5
+kind = "capstone"
+time_budget_s = 120
+
+[setup]
+target = "scene"
+
+[[check]]
+name = "mark"
+method = "scene.query_entities"
+params = { name = "Mark" }
+pointer = "/count"
+expect = { kind = "equals", value = 1 }
+
+[[check]]
+name = "ink"
+method = "scene.query_entities"
+pointer = ""
+expect = { kind = "pixel_region", region = { normalized = [0.0, 0.0, 0.5, 0.5] }, background = [0, 0, 0], tolerance = 8, min_fraction = 0.01 }
+"#;
+        let task = parse_task(text, Some("demo")).expect("v2 parses");
+        assert_eq!(task.kind, v2::KIND_CAPSTONE);
+        assert_eq!(task.time_budget_s, Some(120));
+        assert!(matches!(
+            task.checks[1].expect,
+            Predicate::PixelRegion { min_fraction, .. } if (min_fraction - 0.01).abs() < 1e-9
+        ));
+        assert!(parse_task(&format!("{text}\nextra = 1\n"), None).is_err());
+        let bad_kind = text.replace("kind = \"capstone\"", "kind = \"boss\"");
+        assert!(parse_task(&bad_kind, None).is_err());
+        let zero_budget = text.replace("time_budget_s = 120", "time_budget_s = 0");
+        assert!(parse_task(&zero_budget, None).is_err());
+    }
+
+    #[test]
+    fn capstones_do_not_move_the_single_feature_bar() {
+        let mut set = two_tasks();
+        set[1].task.kind = v2::KIND_CAPSTONE.to_string();
+        set[1].task.format_version = TASK_FORMAT_VERSION;
+        let report = score_runs(&set, &[run_of("a", 1, false), run_of("b", 1, true)]).expect("scores");
+        assert_eq!(report.feature_total, Some(1));
+        assert_eq!(report.feature_passed, Some(0));
+        assert_eq!(report.capstone_total, Some(1));
+        assert_eq!(report.capstone_passed, Some(1));
+        assert!(!report.meets_bar(), "the bar is the single-feature rate");
+        let verdict = report.verdict();
+        assert!(verdict.contains("capstones"), "{verdict}");
+        let mut passed = two_tasks();
+        passed[1].task.kind = v2::KIND_CAPSTONE.to_string();
+        let report = score_runs(&passed, &[run_of("a", 1, true), run_of("b", 1, false)]).expect("scores");
+        assert!(
+            report.meets_bar(),
+            "one passing feature task meets the bar even when the capstone fails"
+        );
+    }
+
+    #[test]
+    fn migration_sources_name_v1() {
+        assert_eq!(task_migration_sources(), vec![1]);
+        assert_eq!(TASK_FORMAT_VERSION, 2);
+        assert_eq!(REPORT_FORMAT_VERSION, 2);
+    }
+
+    /// The committed `agent-task` row is version 2 and the BLAKE3 of [`task_schema_fingerprint`].
+    #[test]
+    fn the_committed_agent_task_hash_matches_the_fingerprint() {
+        let live = blake3::hash(task_schema_fingerprint().as_bytes())
+            .to_hex()
+            .to_string();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/formats/format-hashes.ron");
+        let text = std::fs::read_to_string(&path).expect("format-hashes.ron reads");
+        let start = text.find("\"agent-task\":").expect("agent-task entry");
+        let end = (start + 220).min(text.len());
+        let window = &text[start..end];
+        assert!(
+            window.contains("version: 2"),
+            "agent-task must be version 2; live hash {live}\n{window}"
+        );
+        assert!(
+            window.contains(&live),
+            "docs/formats/format-hashes.ron agent-task hash must be {live}\n{window}"
+        );
     }
 }

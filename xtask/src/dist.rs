@@ -51,7 +51,7 @@ use crate::dist_archive::{self, Entry};
 use crate::dist_binary::{self, DllClass};
 
 /// File name of the manifest at the root of every bundle.
-pub const MANIFEST_FILE: &str = "dist-manifest.json";
+pub const MANIFEST_FILE: &str = regia_cli::walkthrough::release::MANIFEST_FILE;
 
 /// Version of `dist-manifest.json`; [`verify`] refuses any other.
 pub const SCHEMA: u64 = 1;
@@ -370,6 +370,60 @@ pub fn profile_dir(profile: &str) -> &str {
     }
 }
 
+/// Apple Silicon triple of a macOS install. Cargo writes those binaries under
+/// `target/<triple>/<profile>/` because the macOS package always passes `--target`.
+pub const MACOS_INSTALL_TRIPLE: &str = "aarch64-apple-darwin";
+
+/// `MACOSX_DEPLOYMENT_TARGET` the macOS package exports so the binary's minimum
+/// matches the package (ADR-8821 item 2).
+pub const MACOS_DEPLOYMENT_TARGET: &str = "13.0";
+
+/// Path of `profile`'s binaries under the cargo target directory.
+///
+/// `None` is a host build (`cargo build` with no `--target`): `release`. `Some` is the
+/// cross or `--target` layout [`plan`] uses: `<triple>/<profile>`.
+#[must_use]
+pub fn artifact_rel(triple: Option<&str>, profile: &str) -> String {
+    match triple {
+        Some(triple) => format!("{triple}/{}", profile_dir(profile)),
+        None => profile_dir(profile).to_string(),
+    }
+}
+
+/// `cargo build` of `bins` on the host toolchain.
+///
+/// Argument order matches [`build_command`]: `build`, `--profile`, optional `--target`,
+/// then `-p` and `--bin`. `triple` omitted is the host build (no `--target`).
+#[must_use]
+pub fn host_cargo_build(profile: &str, triple: Option<&str>, bins: &[BinSpec]) -> BuildCommand {
+    let mut args = vec!["build".to_string(), "--profile".to_string(), profile.to_string()];
+    if let Some(triple) = triple {
+        args.extend(["--target".to_string(), triple.to_string()]);
+    }
+    push_bin_selectors(&mut args, bins);
+    BuildCommand {
+        tool: "cargo",
+        program: "cargo".to_string(),
+        args,
+    }
+}
+
+/// `-p` once per package, then `--bin` for each spec. Same order as [`build_command`].
+fn push_bin_selectors(args: &mut Vec<String>, bins: &[BinSpec]) {
+    let mut packages: Vec<&str> = Vec::new();
+    for spec in bins {
+        if !packages.contains(&spec.package.as_str()) {
+            packages.push(spec.package.as_str());
+        }
+    }
+    for package in packages {
+        args.extend(["-p".to_string(), package.to_string()]);
+    }
+    for spec in bins {
+        args.extend(["--bin".to_string(), spec.bin.clone()]);
+    }
+}
+
 /// The build command for `target` on a `host_os` (`std::env::consts::OS`) machine.
 ///
 /// # Errors
@@ -413,18 +467,7 @@ pub fn build_command(
         "--target".to_string(),
         triple,
     ]);
-    let mut packages: Vec<&str> = Vec::new();
-    for spec in bins {
-        if !packages.contains(&spec.package.as_str()) {
-            packages.push(&spec.package);
-        }
-    }
-    for package in packages {
-        args.extend(["-p".to_string(), package.to_string()]);
-    }
-    for spec in bins {
-        args.extend(["--bin".to_string(), spec.bin.clone()]);
-    }
+    push_bin_selectors(&mut args, bins);
     if crt_static {
         args.extend([
             "--config".to_string(),
@@ -1932,6 +1975,15 @@ mod tests {
         let native = build_command(Target::Windows, "windows", "release", &bins, false)?;
         assert_eq!(native.tool, "cargo");
         assert_eq!(native.args[0], "build");
+        let host = host_cargo_build("release", Some(Target::Windows.triple()), &bins);
+        assert_eq!(
+            host.args, native.args,
+            "host cargo and the Windows package share one argument list"
+        );
+        assert_eq!(
+            artifact_rel(Some(Target::Windows.triple()), "release"),
+            format!("{}/release", Target::Windows.triple())
+        );
         let static_crt = build_command(Target::Windows, "linux", "shipping", &bins, true)?;
         assert!(static_crt.args.contains(&"shipping".to_string()));
         assert_eq!(

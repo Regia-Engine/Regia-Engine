@@ -115,7 +115,11 @@ pub fn pt_mesh_from_cpu(mesh: &regia_asset::CpuMesh) -> PtMesh {
         } else {
             Vec::new()
         },
-        uv2: Vec::new(),
+        uv2: if mesh.uv1.len() == mesh.positions.len() {
+            mesh.uv1.clone()
+        } else {
+            Vec::new()
+        },
         colors: Vec::new(),
         tangents: Vec::new(),
         indices: mesh.indices.clone(),

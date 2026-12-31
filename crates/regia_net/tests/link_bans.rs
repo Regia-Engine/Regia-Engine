@@ -332,6 +332,27 @@ fn an_admin_ban_of_an_ipv6_peer_writes_a_block_ban() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ADR-16231: peers of a transport without addresses (here Steam's spelling) differ only in the
+/// low 64 bits of their made-up addresses, so banning one must not write a `/64`.
+#[test]
+fn an_admin_ban_of_a_platform_peer_names_that_peer_only() {
+    let dir = temp_dir("link-ban-platform");
+    let net = LoopbackNet::new();
+    let mut sv = server(&net, &dir);
+    let mut a = client(&net, "[fd52:6567:6961:0:110:1:0:42]:5000");
+    let mut b = client(&net, "[fd52:6567:6961:0:110:1:0:43]:5000");
+    pump(&mut sv, &mut [&mut a, &mut b], 30);
+    assert_eq!(peers(&sv).len(), 2);
+    let pa = peer_of(&sv, "[fd52:6567:6961:0:110:1:0:42]:5000");
+    ban_link_peer(sv.world_mut(), &format!("{pa}.0"), None, "spam").expect("ban");
+    let saved = BanList::from_ron(&std::fs::read_to_string(dir.join("bans.ron")).expect("bans.ron written"))
+        .expect("parses");
+    assert_eq!(saved.entries[0].value, "fd52:6567:6961:0:110:1:0:42/128");
+    pump(&mut sv, &mut [&mut a, &mut b], 20);
+    assert_eq!(peers(&sv).len(), 1, "the other platform peer stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_saved_ban_outlives_the_host_process() {
     let dir = temp_dir("link-ban-restart");

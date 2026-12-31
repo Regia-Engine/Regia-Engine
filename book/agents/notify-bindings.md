@@ -129,7 +129,7 @@ publishes the per-method error codes and `errors.explain` supplies their recover
 Run `cargo test -p regia_framework --test notify_bindings --features net` for looping
 sounds, bone attachment, crowd-tier culling, large-step order, bank equivalence,
 fixed-only gameplay delivery, client denial, filters and caps. Agent tests:
-`cargo test -p regia_agent --lib anim_notify_bindings`. Editor path:
+`cargo test -p regia_agent_sim --lib anim_notify_bindings`. Editor path:
 `cargo test -p regia_editor --lib notify_bindings_panel`.
 Read the log after `play.step` to confirm actions and drops on a running character.
 

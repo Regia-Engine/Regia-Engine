@@ -928,6 +928,53 @@ fn scene_queries_land_in_the_queries_channel() {
     );
 }
 
+fn batch_scene_queries(query: crate::PhysicsQuery) {
+    // More rays than one chunk, so worker threads answer them. Each has its own length.
+    let rays: Vec<crate::RayQuery> = (0..40)
+        .map(|i| crate::RayQuery::new(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, 10.0 + i as f32))
+        .collect();
+    let _ = query.raycast_batch(&rays, &crate::BatchOptions::new().layers(0b1));
+}
+
+/// A batch records one query per ray in input order, whatever thread answered it.
+#[test]
+fn batched_queries_are_recorded_in_input_order() {
+    use regia_app::FixedUpdate;
+
+    let mut app = app(true);
+    ground(&mut app);
+    let channels = RecordChannels {
+        queries: true,
+        ..RecordChannels::default()
+    };
+    recorder_mut(&mut app).start(channels, "queries");
+    let channels = recorder(&app).capture().expect("capture").channels;
+    app.world()
+        .resource::<CaptureInbox>()
+        .sync_armed_flags(true, channels);
+    app.add_systems(
+        FixedUpdate,
+        batch_scene_queries.after(crate::PhysicsStep).before(sync_inbox),
+    );
+    run_steps(&mut app, 1);
+    let capture = recorder(&app).capture().expect("capture");
+    let recorded = capture
+        .frames
+        .iter()
+        .find(|frame| !frame.queries.is_empty())
+        .expect("a step with queries");
+    let lengths: Vec<f32> = recorded.queries.iter().map(|query| query.max_distance).collect();
+    let asked: Vec<f32> = (0..40).map(|i| 10.0 + i as f32).collect();
+    assert_eq!(lengths, asked);
+    assert!(
+        recorded
+            .queries
+            .iter()
+            .all(|query| query.filter_mask == 0b1 && query.kind == RecordedQueryKind::Ray),
+        "every record carries the batch's kind and mask"
+    );
+}
+
 #[test]
 fn canonical_physrec_matches_the_corpus_fixture() {
     let frozen =
@@ -1068,4 +1115,34 @@ fn disarmed_inbox_and_scene_query_allocate_nothing() {
         0,
         "disarmed PhysicsQuery::raycast allocates"
     );
+}
+
+/// The contacts channel holds the solver's contacts: a ball resting on the ground shows one
+/// between the two, at the ground's surface, carrying the ball's weight.
+#[test]
+fn a_resting_ball_records_its_contact() {
+    let mut app = app(true);
+    let floor = ground(&mut app);
+    let body = ball(&mut app, Vec3::new(0.0, 0.5, 0.0), Vec3::ZERO, 0.5);
+    run_steps(&mut app, 60);
+    recorder_mut(&mut app).start(RecordChannels::default(), "contacts");
+    run_steps(&mut app, 2);
+    let last = step_count(&app);
+    let capture = recorder(&app).capture().expect("capture");
+    let frame = capture.frame_at(None, last).expect("a recorded frame");
+    assert_eq!(frame.contacts.len(), 1, "{:?}", frame.contacts);
+    let contact = &frame.contacts[0];
+    let pair = [contact.collider1, contact.collider2];
+    assert!(
+        pair.contains(&Some(floor)) && pair.contains(&Some(body)),
+        "{pair:?}"
+    );
+    let bodies = [contact.body1, contact.body2];
+    assert!(
+        bodies.contains(&Some(floor)) && bodies.contains(&Some(body)),
+        "{bodies:?}"
+    );
+    assert!(contact.point.length() < 0.05, "{:?}", contact.point);
+    assert!(contact.normal.y.abs() > 0.99, "{:?}", contact.normal);
+    assert!(contact.impulse > 0.0, "{}", contact.impulse);
 }

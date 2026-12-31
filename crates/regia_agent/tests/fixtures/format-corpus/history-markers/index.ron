@@ -1,0 +1,11 @@
+(
+    format: "history-markers",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "handwritten (docs/formats/history-markers-ron.md's example, ADR-16448)",
+            exercises: "version 1: user and agent markers with optional note, undo entry id, author metadata and multi-document version paths",
+        ),
+    ],
+)

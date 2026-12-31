@@ -1,0 +1,86 @@
+// Sample: a hill whose north faces hold snow and whose ridges hold bare rock.
+//
+// This is the `.terrain.layers.ron` v6 format (ADR-16307). The `aspect` filter keeps snow on the
+// north arc (350°..10° clockwise from +Z) and the `curvature` filter puts rock on ridges
+// (curvature above 0.3 over 4 m). A layer without either filter is unconstrained by it, so the
+// grass base still covers the flat south faces. Drop this beside a `heightfield.png` (16-bit
+// grayscale) and cook it to see the effect.
+(
+    version: 6,
+    wetness_default: 0.0,
+    layers: [
+        (
+            name: "grass",
+            albedo: (0.9, 1.0, 0.85),
+            roughness: 0.9,
+            tiling: 0.4,
+            slope_min: 0.0,
+            slope_max: 0.9,
+            altitude_min: -10.0,
+            altitude_max: 200.0,
+            blend_sharpness: 0.15,
+            triplanar: false,
+            albedo_texture: None,
+            normal_texture: None,
+            height_texture: None,
+            orm_texture: None,
+            detail_normal_strength: 0.0,
+            height_blend: 0.0,
+            weather: None,
+        ),
+        (
+            name: "rock",
+            albedo: (0.42, 0.40, 0.38),
+            roughness: 0.85,
+            tiling: 0.4,
+            slope_min: 0.0,
+            slope_max: 1.6,
+            altitude_min: -10.0,
+            altitude_max: 200.0,
+            blend_sharpness: 0.15,
+            triplanar: true,
+            albedo_texture: None,
+            normal_texture: None,
+            height_texture: None,
+            orm_texture: None,
+            detail_normal_strength: 0.0,
+            height_blend: 0.0,
+            weather: None,
+            // v6: rock only on ridges and bulges (curvature above 0.3 over 4 m).
+            curvature: Some((
+                radius_m: 4.0,
+                min: 0.3,
+                max: 1.0,
+                fade: 0.1,
+                invert: false,
+            )),
+        ),
+        (
+            name: "snow",
+            albedo: (0.97, 0.99, 1.0),
+            roughness: 0.9,
+            tiling: 0.4,
+            slope_min: 0.0,
+            slope_max: 0.9,
+            altitude_min: 60.0,
+            altitude_max: 200.0,
+            blend_sharpness: 0.15,
+            triplanar: false,
+            albedo_texture: None,
+            normal_texture: None,
+            height_texture: None,
+            orm_texture: None,
+            detail_normal_strength: 0.0,
+            height_blend: 0.0,
+            weather: None,
+            // v6: snow only on the north arc (350°..10° clockwise from +Z, i.e. slopes facing north).
+            aspect: Some((
+                min_deg: 350.0,
+                max_deg: 10.0,
+                fade_deg: 5.0,
+                invert: false,
+            )),
+        ),
+    ],
+    puddles: true,
+)

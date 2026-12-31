@@ -58,6 +58,7 @@ impl FrameRenderer {
             state.ramp.reset();
         }
     }
+    #[tracing::instrument(skip_all)]
     pub(super) fn prepare_menu_uploads<'a>(&mut self, scene: &FrameScene<'a>) -> Option<FrameScene<'a>> {
         if crate::pipeline_warm::in_warm_or_blocking_scope() {
             return None;

@@ -3,7 +3,8 @@
 `regia_quick::draw2d` is an instanced 2D draw list for HUDs and menus that redraw every frame. A
 frame is a flat list of instances: rounded boxes, box outlines (rings), anti-aliased segments,
 glyphs of shaped text and images. The layer draws the whole list with one pipeline, one shader
-(`draw2d.wgsl`) and one draw call. Glyphs live in a paged atlas: a glyph is rasterized and its
+(`draw2d.wgsl`) and one draw call per change of image slot (a list with no image, or images of
+one slot, is one draw call). Glyphs live in a paged atlas: a glyph is rasterized and its
 page uploaded once, then only looked up. Once its buffers have grown, a steady frame allocates
 nothing and uploads only its instances (80 bytes each).
 
@@ -21,7 +22,8 @@ look at it with `seeing.screenshot`.
     "by_kind": { "box": 12, "outline": 3, "segment": 8, "glyph": 33, "image": 1, "triangle": 0 },
     "atlas_pages": 1, "glyphs_cached": 21, "glyphs_rasterized": 22, "glyphs_refused": 0,
     "pages_staged": 1, "bytes_uploaded": 4560, "instance_capacity": 262144,
-    "layer_frames": 239, "pipelines": 1, "buffers": 2, "textures": 4,
+    "layer_frames": 239, "draws": 1, "pipelines": 1, "buffers": 2, "textures": 4,
+    "blend_space": "linear", "display_fallback": false,
     "tiles": { "dirty_regions": false, "tiles": 0, "painted": 0, "dirty": 0, "runs": 0,
                "painted_runs": 0, "redrawn_instances": 0, "redrawn_total": 0, "clean_frames": 0 } }
 ```
@@ -38,6 +40,10 @@ look at it with `seeing.screenshot`.
 - `bytes_uploaded` is what the layer wrote to the GPU in its last draw (instances, new atlas
   pages, new images, the uniform when the target size changed). A steady frame uploads only its
   instances. It is one frame behind the list, because the layer draws after extraction.
+- `draws` is the instanced draws the layer recorded in its last draw: one per run of instances that
+  sample one image slot, so a list that alternates two image slots between instances draws more
+  often than one that draws each slot's images together. With dirty regions on it counts those
+  runs in each redrawn run of tiles, and is 0 on a frame that redraws nothing.
 - `layer_frames`, `pipelines`, `buffers` and `textures` count what the layer did and created.
   `pipelines` is one per target format. After `warm` these stay flat. A growing `buffers` means
   the instance buffer grew (it grows by powers of two and never shrinks).
@@ -69,6 +75,22 @@ composite blends the painted tiles of the UI target over the frame. The result c
 - A resize, a recycled atlas page or a refilled image slot redraws every tile once.
 
 All zero with dirty regions off (`Draw2dSettings { dirty_regions: false, .. }`).
+
+## Blend space
+
+`blend_space` says where translucent instances blend (ADR-16463). Set it with
+`Draw2dSettings { blend_space, .. }` or `Draw2dLayer::set_blend_space` on a shell's own layer.
+
+- `"linear"` (the default) blends in linear light, like the rest of the frame. A half-transparent
+  panel over a dark scene looks lighter than the same panel in an image editor.
+- `"display_srgb"` blends display (sRGB-encoded) values: `out = src × a + screen × (1 − a)` per
+  channel in display bytes, within one byte of what an image editor or a browser shows, with alpha 0
+  and 255 exact. Image and color-glyph texels count as display values premultiplied in display space.
+  On an 8-bit unorm target the hardware blend does it directly. On an sRGB or float target the layer
+  copies the frame under the painted tiles first, so that target needs `COPY_SRC` usage; an HDR value
+  under the HUD is clipped to 1 where a translucent instance covers it.
+- `display_fallback: true` means the target could not be copied (no `COPY_SRC`, multisampled, or
+  smaller than the draw): the layer drew in linear blend instead and logged a warning once.
 
 ## Assert on it
 
@@ -108,7 +130,13 @@ Shells that own their loop keep a `Draw2dList` and a `Draw2dLayer`: `warm` at lo
   round caps (crosshairs, brackets, pointers, markers).
 - `push_text(fonts, shaped, origin, color)`: a run shaped once with `TextSystem::shape` and kept.
   Shaping allocates, so a HUD shapes when the string changes, not every frame.
-- `push_image(slot, rect, uv, tint)`: part of one of four image slots, filled with `set_image`.
+- `push_image(slot, rect, uv, tint)`: part of one of the 16 image slots (`IMAGE_SLOTS`,
+  `Draw2dImage(0)` to `Draw2dImage(15)`), filled with `set_image(slot, image)`. Each slot is its own
+  texture of its own size, and filling one leaves the others alone, so a menu keeps its background,
+  atlas and font images and swaps one panel slot on a screen change. A slot past the last draws
+  nothing and logs one warning; `try_push_image` and `try_set_image` return
+  `Draw2dImageError::SlotOutOfRange` instead. Draw images of one slot next to each other where the
+  order allows: each change of slot between image instances is one more draw call.
 - `set_clip(Some(rect))`: clips the instances pushed after it.
 
 `HudLayer` (`regia_quick::draw2d::hud`) wraps a list for one frame with screen anchors and HUD

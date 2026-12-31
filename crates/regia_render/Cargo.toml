@@ -12,6 +12,9 @@ workspace = true
 
 [dependencies]
 regia_core = { workspace = true }
+# The camera's vertical field of view is a dial (ADR-16406). The trait is ECS-free; the
+# framework binds the component.
+regia_tune = { workspace = true }
 # DLSS Super Resolution through NGX (ADR-2002), only with the `dlss` feature.
 regia_dlss = { workspace = true, optional = true }
 regia_xess = { workspace = true, optional = true }
@@ -45,13 +48,14 @@ ron = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu-hal = { workspace = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", windows))'.dependencies]
-# The sky worker's thread priority and the exit hook (`platform/linux.rs`, `platform/macos.rs`, `platform/windows.rs`).
+[target.'cfg(not(any(target_os = "ios", target_arch = "wasm32")))'.dependencies]
+# The sky worker's thread priority and the exit hook (`platform/linux.rs`, `platform/freebsd.rs`, `platform/macos.rs`,
+# `platform/windows.rs`).
 libc = { workspace = true }
 
-# Vulkan handles for the OpenXR image wrap (spec 58 § 3.4, ADR-10502). Same `ash` the workspace
+# Vulkan handles for the OpenXR image wrap (spec 58 § 3.4, ADR-10502) and driver present times. Same `ash` the workspace
 # already uses through wgpu-hal. Not built for targets without a Vulkan backend.
-[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows))'.dependencies]
 ash = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
@@ -59,6 +63,12 @@ ash = { workspace = true }
 # `platform/ios.rs`, ADR-5860, ADR-10913). Already in the graph through wgpu-hal's Metal backend,
 # same version and feature.
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# MetalFX's scalers (ADR-16909, the `metalfx` feature; `upscaler/vendor/metalfx/native.rs`): bindings to a
+# framework that is part of macOS. The feature turns on the objc2-metal traits its calls take.
+objc2 = { workspace = true, optional = true }
+objc2-metal-fx = { version = "0.3.2", default-features = false, features = ["std", "MTLFXSpatialScaler", "MTLFXTemporalScaler"], optional = true }
 
 [build-dependencies]
 # `build.rs` hashes every engine shader source for the pipeline-cache key (`src/shader_sources.rs`).
@@ -90,6 +100,9 @@ frame-gen = []
 dlss = ["dep:regia_dlss", "regia_dlss/sdk"]
 # Intel XeSS SR, external Windows SDK; other builds retain a stub (ADR-4656).
 xess = ["dep:regia_xess", "regia_xess/sdk"]
+# Apple MetalFX scalers (ADR-16909). The binding is built for macOS only; on every other target the
+# feature adds no dependency and the backend reports `not_bundled`. Off by default.
+metalfx = ["dep:objc2", "dep:objc2-metal-fx"]
 # Build on the crates.io wgpu-hal and naga when the root Cargo.toml lacks the engine's
 # `[patch.crates-io]` table (ADR-14772). Without it such a native build stops with
 # `engine_patch_table_missing` (build_vendored.rs); with it the build goes on without the vendored

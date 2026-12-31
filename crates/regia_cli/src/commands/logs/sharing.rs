@@ -3,7 +3,7 @@
 //! (`docs/specs/28-log-contract.md` § 10, ADR-10631). The default is no; nothing is sent unless
 //! the user said yes, except one report `regia logs send` shows and the user confirms.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
 use clap::Args;
@@ -13,6 +13,8 @@ use regia_crash::relay::scrub::Scrubber;
 use regia_crash::relay::send::{LogSharing, Prepared, SendResult, SharingError, Status};
 use regia_crash::relay::{self, Reason};
 use serde_json::{Value, json};
+
+use regia_cli::console;
 
 /// `--json` only.
 #[derive(Debug, Args)]
@@ -184,14 +186,9 @@ fn read_yes() -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-/// Whether stdin and stderr (where the question goes) are both a terminal: a person can answer.
-fn interactive() -> bool {
-    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
-}
-
 /// Asks the question and saves the answer. `Ok(None)` without a terminal.
 fn ask_and_save(sharing: &LogSharing) -> Result<Option<Answer>, SharingError> {
-    if !interactive() {
+    if !console::interactive() {
         return Ok(None);
     }
     eprint!(
@@ -200,7 +197,7 @@ fn ask_and_save(sharing: &LogSharing) -> Result<Option<Answer>, SharingError> {
          removed. Details: book/user-guide/log-sharing.md\n[y/N] ",
         consent::QUESTION
     );
-    let _ = std::io::stderr().flush();
+    let _ = console::stderr().flush();
     if read_yes() {
         sharing.turn_on(None)?;
         Ok(Some(Answer::Yes))
@@ -328,14 +325,14 @@ fn send(args: &SendArgs) -> Result<(Value, String), Failure> {
         return Ok((value, preview_text(&prepared)));
     }
     if !args.yes {
-        if !interactive() {
+        if !console::interactive() {
             return Err(Failure {
                 code: "logs_send_needs_confirm",
                 message: "show the user `regia logs send --dry-run`, then run `regia logs send --yes` if they agree".into(),
             });
         }
         eprint!("{}Send this report? [y/N] ", preview_text(&prepared));
-        let _ = std::io::stderr().flush();
+        let _ = console::stderr().flush();
         if !read_yes() {
             return Ok((json!({"sent": false, "declined": true}), "Not sent.\n".to_owned()));
         }

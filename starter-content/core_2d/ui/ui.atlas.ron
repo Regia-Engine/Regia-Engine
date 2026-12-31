@@ -1,0 +1,19 @@
+// HUD icons and the pause, win and lose screen frames.
+// docs/formats/atlas-ron.md v1; images are relative to this file.
+(
+    version: 1,
+    max_size: 1024,
+    padding: 1,
+    extrude: 1,
+    trim: true,
+    sprites: [
+        // heart full, heart half, heart empty, coin, key, timer
+        (name: "hud", image: "hud_icons.png", pivot: (0.5, 0.5), grid: Some((16, 16))),
+        // pause screen panel, 9-slice
+        (name: "frame_pause", image: "frame_pause.png", pivot: (0.5, 0.5), nine_slice: Some((8, 8, 8, 8))),
+        // win screen panel, 9-slice
+        (name: "frame_win", image: "frame_win.png", pivot: (0.5, 0.5), nine_slice: Some((8, 8, 8, 8))),
+        // lose screen panel, 9-slice
+        (name: "frame_lose", image: "frame_lose.png", pivot: (0.5, 0.5), nine_slice: Some((8, 8, 8, 8))),
+    ],
+)

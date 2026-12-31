@@ -10,7 +10,13 @@
         sun_illuminance_lux: None,
         cloud_coverage: 0.0,
         cloud_type: 0.0,
-        sky_body: None,
+        sky_body: Some((
+            direction: (0.906, 0.423, 0.0),
+            angular_diameter_deg: 0.52,
+            tint: (0.12, 0.12, 0.12),
+            bands: 0.0,
+            fill_lux: None,
+        )),
         moons: [],
         haze: (
             density: 0.0,

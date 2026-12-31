@@ -2,9 +2,10 @@
 
 //! Feel-target measurement rig (plan row S-08, ADR-8393).
 //!
-//! Fly a hull over scripted ground, measure the feel targets, and dump the report. The caller
-//! passes [`HoverParams`]. Cruise speed stays the authored cap; [`world_params`] scales thrust by
-//! the world's gravity the way [`crate::site_physics::thrust_scale`] does.
+//! Fly a hull over scripted ground, measure the feel targets, and dump the report. [`measure`]
+//! steps [`HoverLimits::DEFAULT`] and [`ClimbTuning::AIR_TIME`]. [`measure_hull`] steps the limits
+//! and climb the caller passes. Cruise speed stays the authored cap; [`world_params`] scales
+//! thrust by the world's gravity the way [`crate::site_physics::thrust_scale`] does.
 
 use std::ffi::OsString;
 use std::fs;
@@ -12,8 +13,12 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ballistic::LowG;
 use crate::float::{det_max, det_min};
-use crate::hover::{HoverParams, HoverState, apply_hull_hop, compute_lean, hop_launch_speed, step_world};
+use crate::hover::{
+    ClimbTuning, HoverLimits, HoverParams, HoverState, WorldPhysics, apply_hull_hop_with, compute_lean,
+    hop_launch_speed_for, step_with,
+};
 use crate::math;
 use crate::site_physics::{EARTH_G, thrust_scale};
 
@@ -193,8 +198,27 @@ pub fn flat(_x: f32, _z: f32) -> f32 {
     0.0
 }
 
-/// Fly `secs` over `ground`. Position integrates the same way a host does: the step, then the
-/// velocity times [`DT`].
+/// Limits, climb and gravity one feel window steps.
+struct Rig<'a> {
+    params: &'a HoverParams,
+    limits: &'a HoverLimits,
+    climb: &'a ClimbTuning,
+    g: f32,
+}
+
+/// The world a gravity-only feel step uses: air density 0, vacuum flag clear (drag reads the density).
+fn feel_world(g: f32) -> WorldPhysics {
+    WorldPhysics {
+        gravity_m_s2: g,
+        air_density_kg_m3: 0.0,
+        vacuum: false,
+        low_g: LowG::Governor,
+    }
+}
+
+/// Fly `secs` over `ground` with [`HoverLimits::DEFAULT`] and [`ClimbTuning::AIR_TIME`].
+///
+/// Position integrates the same way a host does: the step, then the velocity times [`DT`].
 pub fn fly(
     params: &HoverParams,
     state: &mut HoverState,
@@ -203,14 +227,40 @@ pub fn fly(
     input: &dyn Fn(f32) -> [f32; 3],
     ground: Ground<'_>,
 ) -> Trace {
+    let rig = Rig {
+        params,
+        limits: &HoverLimits::DEFAULT,
+        climb: &ClimbTuning::AIR_TIME,
+        g,
+    };
+    fly_rig(&rig, state, secs, input, ground)
+}
+
+fn fly_rig(
+    rig: &Rig<'_>,
+    state: &mut HoverState,
+    secs: f32,
+    input: &dyn Fn(f32) -> [f32; 3],
+    ground: Ground<'_>,
+) -> Trace {
     let n = (secs / DT).round() as usize;
     let mut pos = [0.0_f32, 0.0];
     let mut dist = 0.0_f32;
     let mut out = Vec::with_capacity(n + 1);
+    let world = feel_world(rig.g);
     for i in 0..n {
         let t = i as f32 * DT;
         let terrain = ground(pos[0], pos[1]);
-        step_world(params, state, &input(t), terrain, DT, g, 0.0);
+        step_with(
+            rig.params,
+            rig.limits,
+            rig.climb,
+            &world,
+            state,
+            &input(t),
+            terrain,
+            DT,
+        );
         pos[0] += state.velocity[0] * DT;
         pos[1] += state.velocity[2] * DT;
         let speed = math::sqrt(state.velocity[0] * state.velocity[0] + state.velocity[2] * state.velocity[2]);
@@ -244,25 +294,58 @@ pub fn measure(params: &HoverParams, g: f32) -> Report {
 
 /// [`measure`] with an explicit thrust floor. `legacy_floor` selects the 0.6 floor.
 ///
-/// One tracing span covers the whole measurement. The windows below are the copied ones: their
-/// durations and thresholds are part of the rig, not a fit.
+/// Steps [`HoverLimits::DEFAULT`] and [`ClimbTuning::AIR_TIME`]. One tracing span covers the whole
+/// measurement. The windows below are the copied ones: their durations and thresholds are part of
+/// the rig, not a fit.
 pub fn measure_with(base: &HoverParams, g: f32, legacy_floor: bool) -> Report {
+    measure_rig(
+        base,
+        &HoverLimits::DEFAULT,
+        &ClimbTuning::AIR_TIME,
+        g,
+        legacy_floor,
+    )
+}
+
+/// Measure `params` on a world of gravity `g` with these limits and this climb tuning.
+///
+/// [`measure`] is this function with [`HoverLimits::DEFAULT`], [`ClimbTuning::AIR_TIME`] and the
+/// current thrust floor. Thrust is scaled by [`world_params`]. The window durations match
+/// [`measure`].
+#[must_use]
+pub fn measure_hull(params: &HoverParams, limits: &HoverLimits, climb: &ClimbTuning, g: f32) -> Report {
+    measure_rig(params, limits, climb, g, false)
+}
+
+fn measure_rig(
+    base: &HoverParams,
+    limits: &HoverLimits,
+    climb: &ClimbTuning,
+    g: f32,
+    legacy_floor: bool,
+) -> Report {
     let span = tracing::debug_span!("handling_measure");
     let _enter = span.enter();
     let params = world_params_for(base, g, legacy_floor);
+    let rig = Rig {
+        params: &params,
+        limits,
+        climb,
+        g,
+    };
     let cruise = params.max_forward_speed;
-    let t_to_cruise_s = accel_time(&params, g, cruise);
-    let (boost_m_s, t_to_boost_s) = boost_run(base, g, legacy_floor);
-    let coast = coast_run(&params, g, cruise);
-    let brake = brake_run(&params, g, cruise);
-    let spin_rate_rad_s = spin_rate(&params, g);
-    let turn = turn_run(&params, g, cruise);
-    let slide_keep = slide_keep(&params, g, cruise);
-    let strafe = strafe_run(&params, g);
-    let crest = crest_run(&params, g, cruise);
-    let slope_speed_keep = slope_keep(&params, g, cruise);
-    let uphill_coast_ratio = uphill_dist(&params, g, cruise) / coast.dist;
-    let hop_apex_m = hop_apex(&params, g);
+    let t_to_cruise_s = accel_time(&rig, cruise);
+    let (boost_m_s, t_to_boost_s) = boost_run(base, limits, climb, g, legacy_floor);
+    let coast = coast_run(&rig, cruise);
+    let brake = brake_run(&rig, cruise);
+    let spin_rate_rad_s = spin_rate(&rig);
+    let turn = turn_run(&rig, cruise);
+    let slide_keep = slide_keep(&rig, cruise);
+    let strafe = strafe_run(&rig);
+    let crest = crest_run(&rig, cruise);
+    let slope_speed_keep = slope_keep(&rig, cruise);
+    let uphill_coast_ratio = uphill_dist(&rig, cruise) / coast.dist;
+    let hop_apex_m = hop_apex(&rig);
     Report {
         cruise_m_s: cruise,
         boost_m_s,
@@ -387,16 +470,28 @@ fn hold_strafe(_t: f32) -> [f32; 3] {
     [0.0, 1.0, 0.0]
 }
 
-fn accel_time(params: &HoverParams, g: f32, cruise: f32) -> f32 {
-    let mut state = hover_state_at(params, 0.0);
-    let trace = fly(params, &mut state, g, 6.0, &hold_forward, &flat);
+fn accel_time(rig: &Rig<'_>, cruise: f32) -> f32 {
+    let mut state = hover_state_at(rig.params, 0.0);
+    let trace = fly_rig(rig, &mut state, 6.0, &hold_forward, &flat);
     time_to(&trace, |sample| sample.fwd >= 0.9 * cruise)
 }
 
-fn boost_run(base: &HoverParams, g: f32, legacy_floor: bool) -> (f32, f32) {
+fn boost_run(
+    base: &HoverParams,
+    limits: &HoverLimits,
+    climb: &ClimbTuning,
+    g: f32,
+    legacy_floor: bool,
+) -> (f32, f32) {
     let boosted = world_params_for(&boost_params(base), g, legacy_floor);
+    let rig = Rig {
+        params: &boosted,
+        limits,
+        climb,
+        g,
+    };
     let mut state = hover_state_at(&boosted, 0.0);
-    let trace = fly(&boosted, &mut state, g, 8.0, &hold_forward, &flat);
+    let trace = fly_rig(&rig, &mut state, 8.0, &hold_forward, &flat);
     let speed = trace.last().map_or(0.0, |sample| sample.fwd);
     let t = time_to(&trace, |sample| sample.fwd >= 0.9 * boosted.max_forward_speed);
     (speed, t)
@@ -408,9 +503,9 @@ struct CoastFeel {
     half: f32,
 }
 
-fn coast_run(params: &HoverParams, g: f32, cruise: f32) -> CoastFeel {
-    let mut state = hover_state_at(params, cruise);
-    let trace = fly(params, &mut state, g, 30.0, &hold_still, &flat);
+fn coast_run(rig: &Rig<'_>, cruise: f32) -> CoastFeel {
+    let mut state = hover_state_at(rig.params, cruise);
+    let trace = fly_rig(rig, &mut state, 30.0, &hold_still, &flat);
     CoastFeel {
         time: time_to(&trace, |sample| sample.speed < 0.3),
         dist: trace
@@ -426,9 +521,9 @@ struct BrakeFeel {
     time: f32,
 }
 
-fn brake_run(params: &HoverParams, g: f32, cruise: f32) -> BrakeFeel {
-    let mut state = hover_state_at(params, cruise);
-    let trace = fly(params, &mut state, g, 10.0, &hold_brake, &flat);
+fn brake_run(rig: &Rig<'_>, cruise: f32) -> BrakeFeel {
+    let mut state = hover_state_at(rig.params, cruise);
+    let trace = fly_rig(rig, &mut state, 10.0, &hold_brake, &flat);
     BrakeFeel {
         time: time_to(&trace, |sample| sample.speed < 0.3),
         dist: trace
@@ -438,9 +533,9 @@ fn brake_run(params: &HoverParams, g: f32, cruise: f32) -> BrakeFeel {
     }
 }
 
-fn spin_rate(params: &HoverParams, g: f32) -> f32 {
-    let mut state = hover_state_at(params, 0.0);
-    let trace = fly(params, &mut state, g, 3.0, &hold_steer, &flat);
+fn spin_rate(rig: &Rig<'_>) -> f32 {
+    let mut state = hover_state_at(rig.params, 0.0);
+    let trace = fly_rig(rig, &mut state, 3.0, &hold_steer, &flat);
     trace.last().map_or(0.0, |sample| sample.yaw_rate)
 }
 
@@ -452,40 +547,37 @@ struct TurnFeel {
     roll_deg: f32,
 }
 
-fn turn_run(params: &HoverParams, g: f32, cruise: f32) -> TurnFeel {
-    let mut state = hover_state_at(params, cruise);
-    let trace = fly(params, &mut state, g, 4.0, &hold_turn, &flat);
+fn turn_run(rig: &Rig<'_>, cruise: f32) -> TurnFeel {
+    let mut state = hover_state_at(rig.params, cruise);
+    let trace = fly_rig(rig, &mut state, 4.0, &hold_turn, &flat);
     // Steady yaw is read at 1.2 s: long enough for the speed yaw lag to settle, throttle held.
     let rate = trace
         .iter()
         .find(|sample| sample.t >= 1.2)
         .map_or(0.0, |sample| sample.yaw_rate);
     let start = time_to(&trace, |sample| sample.yaw_rate >= 0.9 * rate);
-    let (pitch, roll) = peak_lean(params, g, cruise, &hold_turn, 3.0);
+    let (pitch, roll) = peak_lean(rig, cruise, &hold_turn, 3.0);
     TurnFeel {
         rate,
         start,
-        stop: turn_stop_time(params, g, cruise, rate),
+        stop: turn_stop_time(rig, cruise, rate),
         pitch_deg: pitch.to_degrees(),
         roll_deg: roll.to_degrees(),
     }
 }
 
-fn peak_lean(
-    params: &HoverParams,
-    g: f32,
-    fwd: f32,
-    input: &dyn Fn(f32) -> [f32; 3],
-    secs: f32,
-) -> (f32, f32) {
-    let mut state = hover_state_at(params, fwd);
+fn peak_lean(rig: &Rig<'_>, fwd: f32, input: &dyn Fn(f32) -> [f32; 3], secs: f32) -> (f32, f32) {
+    let mut state = hover_state_at(rig.params, fwd);
     let mut roll = 0.0_f32;
     let mut pitch = 0.0_f32;
     let n = (secs / DT) as usize;
+    let world = feel_world(rig.g);
     for _ in 0..n {
         let axes = input(0.0);
-        step_world(params, &mut state, &axes, 0.0, DT, g, 0.0);
-        let (pi, ro) = compute_lean(params, &state, &axes);
+        step_with(
+            rig.params, rig.limits, rig.climb, &world, &mut state, &axes, 0.0, DT,
+        );
+        let (pi, ro) = compute_lean(rig.params, &state, &axes);
         roll = det_max(roll, ro.abs());
         pitch = det_max(pitch, pi.abs());
     }
@@ -493,16 +585,16 @@ fn peak_lean(
 }
 
 /// Seconds for the yaw rate to fall below 10% of `rate` once steer is released.
-fn turn_stop_time(params: &HoverParams, g: f32, cruise: f32, rate: f32) -> f32 {
-    let mut state = hover_state_at(params, cruise);
+fn turn_stop_time(rig: &Rig<'_>, cruise: f32, rate: f32) -> f32 {
+    let mut state = hover_state_at(rig.params, cruise);
     state.yaw_rate = rate;
-    let trace = fly(params, &mut state, g, 3.0, &hold_still, &flat);
+    let trace = fly_rig(rig, &mut state, 3.0, &hold_still, &flat);
     time_to(&trace, |sample| sample.yaw_rate.abs() <= 0.1 * rate.abs())
 }
 
-fn slide_keep(params: &HoverParams, g: f32, cruise: f32) -> f32 {
-    let mut state = hover_state_at(params, cruise);
-    let trace = fly(params, &mut state, g, 1.0, &hold_steer, &flat);
+fn slide_keep(rig: &Rig<'_>, cruise: f32) -> f32 {
+    let mut state = hover_state_at(rig.params, cruise);
+    let trace = fly_rig(rig, &mut state, 1.0, &hold_steer, &flat);
     trace.last().map_or(0.0, |sample| sample.speed / cruise)
 }
 
@@ -512,12 +604,12 @@ struct StrafeFeel {
     roll_deg: f32,
 }
 
-fn strafe_run(params: &HoverParams, g: f32) -> StrafeFeel {
-    let mut state = hover_state_at(params, 0.0);
-    let trace = fly(params, &mut state, g, 5.0, &hold_strafe, &flat);
+fn strafe_run(rig: &Rig<'_>) -> StrafeFeel {
+    let mut state = hover_state_at(rig.params, 0.0);
+    let trace = fly_rig(rig, &mut state, 5.0, &hold_strafe, &flat);
     let speed = trace.last().map_or(0.0, |sample| sample.lat);
-    let t90 = time_to(&trace, |sample| sample.lat >= 0.9 * params.max_strafe_speed);
-    let (_pitch, roll) = peak_lean(params, g, 0.0, &hold_strafe, 2.0);
+    let t90 = time_to(&trace, |sample| sample.lat >= 0.9 * rig.params.max_strafe_speed);
+    let (_pitch, roll) = peak_lean(rig, 0.0, &hold_strafe, 2.0);
     StrafeFeel {
         speed,
         t90,
@@ -531,7 +623,7 @@ struct CrestFeel {
     settle: f32,
 }
 
-fn crest_run(params: &HoverParams, g: f32, cruise: f32) -> CrestFeel {
+fn crest_run(rig: &Rig<'_>, cruise: f32) -> CrestFeel {
     let hump = |x: f32, z: f32| -> f32 {
         let d = math::sqrt(x * x + z * z) - 100.0;
         if d.abs() >= 20.0 {
@@ -540,11 +632,11 @@ fn crest_run(params: &HoverParams, g: f32, cruise: f32) -> CrestFeel {
             3.0 * (1.0 - d.abs() / 20.0)
         }
     };
-    let mut state = hover_state_at(params, cruise);
-    let trace = fly(params, &mut state, g, 8.0, &hold_forward, &hump);
+    let mut state = hover_state_at(rig.params, cruise);
+    let trace = fly_rig(rig, &mut state, 8.0, &hold_forward, &hump);
     let high = trace
         .iter()
-        .filter(|sample| sample.altitude > params.ride_height + 0.25 && sample.dist > 60.0)
+        .filter(|sample| sample.altitude > rig.params.ride_height + 0.25 && sample.dist > 60.0)
         .count();
     let air = (high as f32) * DT;
     let mut peak = 0.0_f32;
@@ -553,7 +645,7 @@ fn crest_run(params: &HoverParams, g: f32, cruise: f32) -> CrestFeel {
     }
     let mut last_off = 0.0_f32;
     for sample in &trace {
-        let off_ride = (sample.altitude - params.ride_height).abs() > 0.1;
+        let off_ride = (sample.altitude - rig.params.ride_height).abs() > 0.1;
         if sample.dist > 100.0 && off_ride {
             last_off = det_max(last_off, sample.t);
         }
@@ -576,29 +668,32 @@ fn slope_ground(x: f32, z: f32) -> f32 {
     det_max(d, 0.0) * grade
 }
 
-fn slope_keep(params: &HoverParams, g: f32, cruise: f32) -> f32 {
-    let mut state = hover_state_at(params, cruise);
-    let trace = fly(params, &mut state, g, 3.0, &hold_forward, &slope_ground);
+fn slope_keep(rig: &Rig<'_>, cruise: f32) -> f32 {
+    let mut state = hover_state_at(rig.params, cruise);
+    let trace = fly_rig(rig, &mut state, 3.0, &hold_forward, &slope_ground);
     trace.last().map_or(0.0, |sample| sample.speed / cruise)
 }
 
-fn uphill_dist(params: &HoverParams, g: f32, cruise: f32) -> f32 {
-    let mut state = hover_state_at(params, cruise);
-    let trace = fly(params, &mut state, g, 30.0, &hold_still, &slope_ground);
+fn uphill_dist(rig: &Rig<'_>, cruise: f32) -> f32 {
+    let mut state = hover_state_at(rig.params, cruise);
+    let trace = fly_rig(rig, &mut state, 30.0, &hold_still, &slope_ground);
     trace
         .iter()
         .find(|sample| sample.speed < 0.5)
         .map_or(f32::NAN, |sample| sample.dist)
 }
 
-fn hop_apex(params: &HoverParams, g: f32) -> f32 {
-    let mut state = hover_state_at(params, 0.0);
-    let launch = hop_launch_speed(g, 0.0, DT);
-    apply_hull_hop(&mut state, launch);
+fn hop_apex(rig: &Rig<'_>) -> f32 {
+    let mut state = hover_state_at(rig.params, 0.0);
+    let world = feel_world(rig.g);
+    let launch = hop_launch_speed_for(rig.limits, &world, DT);
+    apply_hull_hop_with(rig.limits, &mut state, launch);
     let start = state.altitude;
     let mut apex = 0.0_f32;
-    for _ in 0..20000 {
-        step_world(params, &mut state, &[0.0; 3], 0.0, DT, g, 0.0);
+    for _ in 0..20_000 {
+        step_with(
+            rig.params, rig.limits, rig.climb, &world, &mut state, &[0.0; 3], 0.0, DT,
+        );
         apex = det_max(apex, state.altitude - start);
         if !state.airborne {
             break;

@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "client")]
+use regia_app::prelude::{App, Plugin};
 use regia_ecs::prelude::*;
 use serde_json::Value;
 
@@ -73,7 +75,7 @@ impl PackagedConfig {
     }
 
     #[cfg(any(target_os = "android", test))]
-    fn read_mount(mount: &dyn regia_platform::VfsMount) -> Self {
+    pub(crate) fn read_mount(mount: &dyn regia_platform::VfsMount) -> Self {
         Self::read_result(mount.read(FILE), "apk:assets/build_info.json".to_string(), None)
     }
 
@@ -152,6 +154,113 @@ impl PackagedConfig {
             Some(error) => Err(error),
             None => Ok(self.data.get("runtime")),
         }
+    }
+
+    /// The level the packaged game starts in: `[project] startup_level`, a path under `assets/`
+    /// (a named build profile without that level names one it ships). As written: an empty text
+    /// names none. `None` for a package made before the key existed.
+    ///
+    /// # Errors
+    /// The report could not be read or was not a JSON object.
+    pub fn startup_level(&self) -> Result<Option<&str>, &str> {
+        self.text("startup_level")
+    }
+
+    /// The packaged `[project] loading_screen`: a prefab path under `assets/` or `asset:<guid>`.
+    ///
+    /// # Errors
+    /// The report could not be read or was not a JSON object.
+    pub fn loading_screen(&self) -> Result<Option<&str>, &str> {
+        self.text("loading_screen")
+    }
+
+    /// The packaged `[game2d]` table (`docs/formats/regia-toml-game2d.md`).
+    ///
+    /// # Errors
+    /// The report could not be read or was not a JSON object.
+    pub fn game2d(&self) -> Result<Option<&Value>, &str> {
+        match self.read_error.as_deref() {
+            Some(error) => Err(error),
+            None => Ok(self.data.get("game2d")),
+        }
+    }
+
+    /// The packaged `[render] low_memory_step_down`; `None` when the package does not set it.
+    ///
+    /// # Errors
+    /// The report could not be read or was not a JSON object.
+    pub fn low_memory_step_down(&self) -> Result<Option<bool>, &str> {
+        match self.read_error.as_deref() {
+            Some(error) => Err(error),
+            None => Ok(self
+                .data
+                .get("render")
+                .and_then(|render| render.get("low_memory_step_down"))
+                .and_then(Value::as_bool)),
+        }
+    }
+
+    /// The text at `key`; a value of another type counts as absent, as in the manifest.
+    fn text(&self, key: &str) -> Result<Option<&str>, &str> {
+        match self.read_error.as_deref() {
+            Some(error) => Err(error),
+            None => Ok(self.data.get(key).and_then(Value::as_str)),
+        }
+    }
+
+    /// Where the packaged asset `rel` (a path under `assets/`) is: beside the report on the
+    /// desktop. A report without a host directory gives `assets/<rel>`, which the readers look up
+    /// in the `assets://` mount.
+    pub(crate) fn asset_path(&self, rel: &Path) -> PathBuf {
+        self.directory()
+            .map_or_else(|| PathBuf::from("assets"), |dir| dir.join("assets"))
+            .join(rel)
+    }
+}
+
+/// Starts [`regia_2d::Sprite2dPlugin`] of a packaged game with the project's `[game2d]` table.
+///
+/// That plugin reads the table from `Regia.toml`, which a package does not carry. Without a
+/// manifest this plugin (part of `regia::DefaultPlugins`, so built before the game's own plugins)
+/// inserts the packaged table as [`regia_2d::Game2dConfig`]. A config the game inserts itself
+/// replaces it; a package without the table changes nothing.
+#[cfg(feature = "client")]
+#[derive(Debug, Default)]
+pub struct PackagedGame2dPlugin;
+
+#[cfg(feature = "client")]
+impl Plugin for PackagedGame2dPlugin {
+    fn build(&self, app: &mut App) {
+        if app.world().contains_resource::<regia_2d::Game2dConfig>()
+            || app.world().contains_resource::<regia_2d::Game2dProjectRoot>()
+            || regia_core::brand::project_manifest(&regia_asset::detect_project_root()).is_some()
+        {
+            return;
+        }
+        ensure_loaded(app.world_mut());
+        // An unreadable report was logged when it was loaded.
+        let Ok(Some(value)) = app.world().resource::<PackagedConfig>().game2d() else {
+            return;
+        };
+        let table = match toml::Table::try_from(value) {
+            Ok(table) => table,
+            Err(error) => {
+                tracing::warn!(target: "regia_framework", code = "game2d_settings_invalid", "build_info.json game2d: {error}");
+                return;
+            }
+        };
+        let (config, errors) = regia_2d::Game2dConfig::from_table(&table);
+        for error in errors {
+            tracing::warn!(
+                target: "regia_framework",
+                code = "game2d_settings_invalid",
+                key = %error.key,
+                "[game2d] {}: {}; the default is kept",
+                error.key,
+                error.message
+            );
+        }
+        app.insert_resource(config);
     }
 }
 
@@ -246,6 +355,43 @@ mod tests {
             Some(regia_render::RenderProfilePreset::MobileLow)
         );
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// A packaged 2D game keeps its `[game2d]` table: the 2D plugin starts with it.
+    #[test]
+    #[cfg(feature = "client")]
+    fn a_packaged_game_starts_2d_with_its_game2d_table() {
+        let started = |info: &[u8], own: Option<regia_2d::Game2dConfig>| {
+            let mut app = App::new();
+            app.insert_resource(PackagedConfig::read_result(
+                Ok(info.to_vec()),
+                "fixture".to_string(),
+                None,
+            ));
+            app.add_plugins((
+                regia_app::MinimalPlugins,
+                regia_scene::ScenePlugin,
+                PackagedGame2dPlugin,
+            ));
+            if let Some(own) = own {
+                app.insert_resource(own);
+            }
+            app.add_plugins(regia_2d::Sprite2dPlugin);
+            app.world().resource::<regia_2d::Game2dConfig>().clone()
+        };
+        let info =
+            br#"{"game2d":{"virtual_resolution":[480,270],"pixels_per_unit":16,"filter":"linear","grid":3}}"#;
+        let config = started(info, None);
+        assert!(config.present);
+        assert_eq!(config.virtual_resolution, Some([480, 270]));
+        assert_eq!(config.pixels_per_unit, 16.0);
+        assert_eq!(config.filter(), regia_2d::Filter2d::Linear);
+        assert!(!started(b"{}", None).present, "no table, no 2D project");
+        let own = regia_2d::Game2dConfig {
+            pixels_per_unit: 8.0,
+            ..Default::default()
+        };
+        assert_eq!(started(info, Some(own)).pixels_per_unit, 8.0, "code wins");
     }
 
     #[test]

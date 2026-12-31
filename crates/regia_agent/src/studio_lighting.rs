@@ -125,7 +125,8 @@ fn plane_json(plane: &EnvGroundPlane) -> Value {
 }
 
 /// `render.get_studio_environment`: what the frames read now.
-pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn get(world: &mut World) -> Result<Value, RpcError> {
     let runtime = world.get_resource::<RuntimeRenderer>().ok_or_else(no_renderer)?;
     let renderer = &runtime.0;
     let requested = renderer.studio_env_resolution();
@@ -286,11 +287,12 @@ fn debug_view_name(mode: regia_render::DebugViewMode) -> &'static str {
         M::ShadowBiasCheck => "shadow_bias_check",
         M::ShadowPages => "shadow_pages",
         M::ShadowDepth => "shadow_depth",
+        M::Matcap => "matcap",
     }
 }
 
 /// The names `render.set_debug_view` takes.
-const DEBUG_VIEWS: [&str; 31] = [
+const DEBUG_VIEWS: &[&str] = &[
     "lit",
     "wireframe",
     "uv_checker",
@@ -322,13 +324,20 @@ const DEBUG_VIEWS: [&str; 31] = [
     "shadow_bias_check",
     "shadow_pages",
     "shadow_depth",
+    "matcap",
     // ADR-10992: lit shading plus the crowd-LOD overlay (`regia_framework::crowd_promotion`).
     "crowd_lod",
+    // ADR-16494: lit shading plus scatter instances colored by mesh LOD, fade, or impostor.
+    "scatter_lod",
 ];
 
 /// The debug-view name of the crowd-LOD overlay: the render mode stays `Lit` and
 /// `CrowdDebugView` draws the agents by LOD tier and promotion state.
 const CROWD_LOD: &str = "crowd_lod";
+
+/// The debug-view name of the scatter-LOD overlay: the render mode stays `Lit` and
+/// `ScatterLodDebug` colors each scatter instance.
+const SCATTER_LOD: &str = "scatter_lod";
 
 fn crowd_lod_on(world: &World) -> bool {
     world
@@ -346,6 +355,20 @@ fn set_crowd_lod(world: &mut World, on: bool) {
     }
 }
 
+fn scatter_lod_on(world: &World) -> bool {
+    world
+        .get_resource::<regia_terrain::ScatterLodDebug>()
+        .is_some_and(|v| v.enabled)
+}
+
+fn set_scatter_lod(world: &mut World, on: bool) {
+    if on {
+        world.insert_resource(regia_terrain::ScatterLodDebug { enabled: true });
+    } else if let Some(mut view) = world.get_resource_mut::<regia_terrain::ScatterLodDebug>() {
+        view.enabled = false;
+    }
+}
+
 fn no_debug_view() -> RpcError {
     RpcError::not_found(
         "no DebugView resource in this app",
@@ -354,9 +377,12 @@ fn no_debug_view() -> RpcError {
 }
 
 /// `render.get_debug_view`.
-pub(crate) fn get_debug_view(world: &mut World) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn get_debug_view(world: &mut World) -> Result<Value, RpcError> {
     let view = world.get_resource::<DebugView>().ok_or_else(no_debug_view)?;
-    let mode = if view.mode == regia_render::DebugViewMode::Lit && crowd_lod_on(world) {
+    let mode = if view.mode == regia_render::DebugViewMode::Lit && scatter_lod_on(world) {
+        SCATTER_LOD
+    } else if view.mode == regia_render::DebugViewMode::Lit && crowd_lod_on(world) {
         CROWD_LOD
     } else {
         debug_view_name(view.mode)
@@ -364,17 +390,42 @@ pub(crate) fn get_debug_view(world: &mut World) -> Result<Value, RpcError> {
     Ok(json!({ "mode": mode, "modes": DEBUG_VIEWS }))
 }
 
+/// `render.view_mode`: omit `mode` to read the current view, or pass a string to set it.
+///
+/// A non-string `mode` is invalid. `scatter_lod` keeps lit shading and colors scatter instances.
+#[doc(hidden)]
+pub fn view_mode(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    match params.get("mode") {
+        None => get_debug_view(world),
+        Some(value) if value.is_string() => set_debug_view(world, params),
+        Some(_) => Err(RpcError::invalid_params(
+            "pass `mode` as a string from render.get_debug_view, or omit it",
+        )),
+    }
+}
+
 /// `render.set_debug_view { mode, tile_m?, target_px_per_m?, tolerance? }`.
-pub(crate) fn set_debug_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn set_debug_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let name = params
         .get("mode")
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params("pass `mode`, a name from render.get_debug_view"))?;
+    if name == SCATTER_LOD {
+        world
+            .get_resource_mut::<DebugView>()
+            .ok_or_else(no_debug_view)?
+            .mode = regia_render::DebugViewMode::Lit;
+        set_crowd_lod(world, false);
+        set_scatter_lod(world, true);
+        return Ok(json!({ "mode": name }));
+    }
     if name == CROWD_LOD {
         world
             .get_resource_mut::<DebugView>()
             .ok_or_else(no_debug_view)?
             .mode = regia_render::DebugViewMode::Lit;
+        set_scatter_lod(world, false);
         set_crowd_lod(world, true);
         return Ok(json!({ "mode": name }));
     }
@@ -395,7 +446,174 @@ pub(crate) fn set_debug_view(world: &mut World, params: &Value) -> Result<Value,
         .ok_or_else(no_debug_view)?
         .mode = mode;
     set_crowd_lod(world, false);
+    set_scatter_lod(world, false);
     Ok(json!({ "mode": name }))
+}
+
+fn decode_png_matcap(bytes: &[u8]) -> Result<regia_render::MatcapImage, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("cannot decode PNG matcap: {err}"))?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "matcap dimensions must be non-zero (got {width}x{height})"
+        ));
+    }
+    if width > regia_render::MAX_MATCAP_SIZE || height > regia_render::MAX_MATCAP_SIZE {
+        return Err(format!(
+            "matcap dimensions {width}x{height} exceed the {}px limit",
+            regia_render::MAX_MATCAP_SIZE
+        ));
+    }
+    let output_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "matcap PNG buffer size overflow".to_owned())?;
+    let mut buf = vec![0u8; output_len];
+    let out_info = reader
+        .next_frame(&mut buf)
+        .map_err(|err| format!("cannot read PNG matcap frame: {err}"))?;
+    let data = &buf[..out_info.buffer_size()];
+    let pixels = (out_info.width as usize)
+        .checked_mul(out_info.height as usize)
+        .ok_or_else(|| "matcap pixel count overflow".to_owned())?;
+    let mut rgba8 = Vec::with_capacity(pixels * 4);
+    match out_info.color_type {
+        png::ColorType::Rgba => rgba8.extend_from_slice(data),
+        png::ColorType::Rgb => {
+            for px in data.as_chunks::<3>().0 {
+                rgba8.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in data.as_chunks::<2>().0 {
+                rgba8.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in data {
+                rgba8.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        other => {
+            return Err(format!("unsupported PNG color type {other:?}"));
+        }
+    }
+    regia_render::MatcapImage::new(out_info.width, out_info.height, rgba8).map_err(|e| e.to_string())
+}
+
+fn matcap_json(world: &World) -> Result<Value, RpcError> {
+    let view = world.get_resource::<DebugView>().ok_or_else(no_debug_view)?;
+    let mode = if view.mode == regia_render::DebugViewMode::Lit && crowd_lod_on(world) {
+        CROWD_LOD
+    } else {
+        debug_view_name(view.mode)
+    };
+    let source = world
+        .get_resource::<regia_render::MatcapSettings>()
+        .map(|m| m.source.clone())
+        .unwrap_or_default();
+    let img = source.image();
+    Ok(json!({
+        "active": view.mode == regia_render::DebugViewMode::Matcap,
+        "mode": mode,
+        "matcap": {
+            "kind": source.kind_name(),
+            "preset": source.preset().map(regia_render::MatcapPreset::name),
+            "label": source.label(),
+            "width": img.width,
+            "height": img.height,
+        },
+        "presets": regia_render::MatcapPreset::NAMES,
+    }))
+}
+
+/// `render.get_matcap` (ADR-15975).
+pub(crate) fn get_matcap(world: &mut World) -> Result<Value, RpcError> {
+    matcap_json(world)
+}
+
+/// `render.set_matcap { enabled?, preset?, path?, png_base64?, label? }` (ADR-15975).
+pub(crate) fn set_matcap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if !world.contains_resource::<DebugView>() {
+        return Err(no_debug_view());
+    }
+    let preset_name = crate::params::opt_str(params, "preset")?;
+    let path_str = crate::params::opt_str(params, "path")?;
+    let b64_str = crate::params::opt_str(params, "png_base64")?;
+    let source_count =
+        usize::from(preset_name.is_some()) + usize::from(path_str.is_some()) + usize::from(b64_str.is_some());
+    if source_count > 1 {
+        return Err(RpcError::invalid_params(
+            "pass at most one of `preset`, `path` or `png_base64`",
+        ));
+    }
+    let enabled = crate::params::opt_bool(params, "enabled")?;
+    let label_param = crate::params::opt_str(params, "label")?;
+
+    let new_source = if let Some(name) = preset_name {
+        let preset = regia_render::MatcapPreset::from_name(name).ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "unknown matcap preset `{name}`: use {}",
+                regia_render::MatcapPreset::NAMES.join(", ")
+            ))
+        })?;
+        Some(regia_render::MatcapSource::Builtin(preset))
+    } else if let Some(text) = b64_str {
+        let bytes = crate::image::base64_decode(text).map_err(RpcError::invalid_params)?;
+        let image = decode_png_matcap(&bytes).map_err(RpcError::invalid_params)?;
+        Some(regia_render::MatcapSource::custom(
+            label_param.unwrap_or("custom"),
+            std::sync::Arc::new(image),
+        ))
+    } else if let Some(path) = path_str {
+        let file = crate::render_out::confine_path(world, "path", std::path::Path::new(path))?;
+        let bytes = crate::req_path::read_file_capped(&file, crate::req_path::MAX_READ_BYTES)
+            .map_err(|err| RpcError::invalid_params(format!("cannot read `{path}`: {err}")))?;
+        let image = decode_png_matcap(&bytes).map_err(RpcError::invalid_params)?;
+        let label = label_param
+            .map(str::to_owned)
+            .or_else(|| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "custom".to_owned());
+        Some(regia_render::MatcapSource::custom(
+            label,
+            std::sync::Arc::new(image),
+        ))
+    } else {
+        None
+    };
+
+    if let Some(source) = new_source {
+        if let Some(mut runtime) = world.get_resource_mut::<RuntimeRenderer>() {
+            runtime.0.set_matcap_source_deferred(&source);
+        }
+        world
+            .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+            .source = source;
+    }
+
+    let switch = match enabled {
+        Some(true) => Some(regia_render::DebugViewMode::Matcap),
+        Some(false) => Some(regia_render::DebugViewMode::Lit),
+        None if source_count > 0 => Some(regia_render::DebugViewMode::Matcap),
+        None => None,
+    };
+    if let Some(mode) = switch {
+        world
+            .get_resource_mut::<DebugView>()
+            .ok_or_else(no_debug_view)?
+            .mode = mode;
+        set_crowd_lod(world, false);
+    }
+    matcap_json(world)
 }
 
 fn capture_json(info: &LocalCaptureInfo) -> Value {
@@ -644,6 +862,49 @@ mod tests {
                 .resource::<regia_framework::crowd_promotion::CrowdDebugView>()
                 .enabled
         );
+        set_debug_view(&mut world, &json!({ "mode": "scatter_lod" })).expect("set");
+        assert_eq!(
+            world.resource::<DebugView>().mode,
+            regia_render::DebugViewMode::Lit
+        );
+        assert_eq!(
+            get_debug_view(&mut world).expect("get")["mode"],
+            json!("scatter_lod")
+        );
+        assert!(world.resource::<regia_terrain::ScatterLodDebug>().enabled);
+        assert!(
+            !world
+                .resource::<regia_framework::crowd_promotion::CrowdDebugView>()
+                .enabled
+        );
+        assert!(
+            get_debug_view(&mut world).expect("get")["modes"]
+                .as_array()
+                .expect("modes")
+                .contains(&json!("scatter_lod"))
+        );
+        set_debug_view(&mut world, &json!({ "mode": "crowd_lod" })).expect("set");
+        assert_eq!(
+            get_debug_view(&mut world).expect("get")["mode"],
+            json!("crowd_lod")
+        );
+        assert!(!world.resource::<regia_terrain::ScatterLodDebug>().enabled);
+        set_debug_view(&mut world, &json!({ "mode": "scatter_lod" })).expect("set");
+        assert!(
+            !world
+                .resource::<regia_framework::crowd_promotion::CrowdDebugView>()
+                .enabled
+        );
+        assert_eq!(
+            view_mode(&mut world, &json!({})).expect("read")["mode"],
+            json!("scatter_lod")
+        );
+        assert_eq!(
+            view_mode(&mut world, &json!({ "mode": "lit" })).expect("set")["mode"],
+            json!("lit")
+        );
+        assert!(!world.resource::<regia_terrain::ScatterLodDebug>().enabled);
+        assert!(view_mode(&mut world, &json!({ "mode": 1 })).is_err());
         assert!(set_debug_view(&mut world, &json!({ "mode": "plasma" })).is_err());
         assert!(set_debug_view(&mut world, &json!({})).is_err());
     }
@@ -701,5 +962,49 @@ mod tests {
                 .message
                 .contains("DebugView")
         );
+    }
+
+    /// `path` obeys the rule of the other studio image paths: inside the project (or an allowed
+    /// root), and a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn a_matcap_or_background_path_is_confined_and_never_a_pipe() {
+        for path in ["/etc/hostname", "../matcap.png"] {
+            let error = set_matcap(&mut world(), &json!({ "path": path })).expect_err(path);
+            assert_eq!(
+                error.data.expect("data")["reason"],
+                "path_outside_project",
+                "{path}"
+            );
+        }
+        let refused = crate::req_path::pipes::answers(|| {
+            let dir = regia_test_utils::unique_temp_dir("studio-pipe");
+            let pipe = dir.join("pipe.exr");
+            crate::req_path::pipes::pipe(&pipe);
+            let path = pipe.to_string_lossy();
+            set_matcap(&mut world(), &json!({ "path": path })).is_err()
+                && crate::studio_environment::read_exr_texels(&pipe).is_err()
+        });
+        assert_eq!(refused, Some(true));
+
+        // A project-relative image loads.
+        let dir = regia_test_utils::unique_temp_dir("studio-matcap");
+        let file = std::fs::File::create(dir.join("ball.png")).expect("file");
+        let mut encoder = png::Encoder::new(file, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .expect("header")
+            .write_image_data(&[128; 16])
+            .expect("data");
+        let mut world = world();
+        world.insert_resource(crate::AgentSettings {
+            project_dir: Some(dir.clone()),
+        });
+        let set = set_matcap(&mut world, &json!({ "path": "ball.png" })).expect("a project image");
+        assert_eq!(set["matcap"]["label"], "ball.png");
+        assert_eq!(set["matcap"]["width"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

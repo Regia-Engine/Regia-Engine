@@ -11,8 +11,8 @@ Guide topic: `agent.guide {"topic": "ui"}`.
 
 These methods do not change state, and their permission is `read`: granted by default, still allowed under
 `read_only = true`, and denied with `F0012` when an explicit `.regia/agent.toml` `permissions` list omits `read`.
-The report actions of `ui.layers` (`list`), `ui.list` (`info`, `items`), `ui.tween` (`query`) and `ui.accessibility`
-(no parameters) are not in this table: those methods need `edit_scene` for every action, so `read_only = true` denies
+The report actions of `ui.layers` (`list`), `ui.list` (`info`, `items`), `ui.tween` (`query`), `ui.accessibility`
+and `ui.os_accessibility` (no parameters) are not in this table: those methods need `edit_scene` for every action, so `read_only = true` denies
 them with `F0012` (see Writes).
 
 | Method | Returns | Page |
@@ -58,6 +58,7 @@ them with `F0012` (see Writes).
 | `ui.tween` (`query`, `start`, `show`, `hide`, `stop`, `set_transform`) | Running tweens; animate or move a node | [Tweens](ui-animation.md) |
 | `ui.layers` (`list`, `push`, `pop`) | The input layer stack; push or pop an input layer | [Input and layers](ui-input.md) |
 | `ui.accessibility` | Reports (no parameters) or changes the accessibility settings: text scale, reduced motion, high contrast, locale | [Accessibility](ui-accessibility.md) |
+| `ui.os_accessibility` | Reports the OS accessibility settings the UI follows, or simulates a change of them | [OS accessibility settings](ui-os-accessibility.md) |
 | `ui.theme_set`, `ui.theme_select`, `ui.theme_reload` | Edit, switch, reload themes | [Themes](ui-theme.md) |
 | `editor.theme_panel_open`, `editor.theme_panel_set`, `editor.theme_panel_save` | Edit and save a theme file in the editor | [Theme panel](ui-theme-panel.md) |
 | `editor.theme_panel_generate` | Build a whole theme from base color, accent, contrast, border width and corner radius | [Theme panel](ui-theme-panel.md#generate-a-theme) |
@@ -87,8 +88,8 @@ them with `F0012` (see Writes).
 | `ui.tree`, `ui.data_grid`, `ui.search_box`, `ui.progress_dialog`, `ui.color_picker` | Drive the tree view, data grid, search box, progress dialog and color picker | [Tree view](ui-tree.md), [Data grid](ui-data-grid.md), [Color picker](ui-color-picker.md) |
 | `ui.set_group`, `ui.set_scale_mode` | Group opacity, clip and mask; how UI pixels map to physical pixels | [Group layers](ui-group-layers.md) |
 
-`ui.layers`, `ui.list`, `ui.tween`, `ui.accessibility`, `ui.scroll`, `ui.drag_drop`, `ui.motion`, `ui.theme_mode` and the
-game widget methods also report state (with no parameters, or the `list`, `info`, `items` and `query` actions), but
+`ui.layers`, `ui.list`, `ui.tween`, `ui.accessibility`, `ui.os_accessibility`, `ui.scroll`, `ui.drag_drop`, `ui.motion`,
+`ui.theme_mode` and the game widget methods also report state (with no parameters, or the `list`, `info`, `items` and `query` actions), but
 they need `edit_scene` even then, and `read_only = true` denies those reports too. In a read-only session a write is refused with `F0012` before anything is queued. `ui.theme_set` with `persist: true`, and
 `editor.theme_panel_open` from a file and `editor.theme_panel_save`, also need the `assets` permission.
 

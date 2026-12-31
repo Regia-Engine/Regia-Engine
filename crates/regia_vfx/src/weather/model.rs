@@ -8,6 +8,7 @@
 //! `p²` rate curve and the class split are Regia's own.
 
 use regia_core::math::{det_exp, det_ln, det_powf_nonnegative};
+use regia_ecs::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{WeatherConfig, WeatherState};
@@ -29,8 +30,24 @@ const MAX_DROP_MM: f32 = 6.0;
 /// Koschmieder's constant at a 2 % contrast threshold.
 const KOSCHMIEDER: f32 = 3.912;
 
+/// A game-defined particulate look: an index into
+/// [`crate::weather::ParticulateConfig::custom`] (`Custom(0)` in `weather.ron`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+#[reflect(Default, Clone)]
+#[serde(transparent)]
+pub struct VfxHandle(
+    /// The index.
+    pub u32,
+);
+
 /// What falls from the sky.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// `Rain`, `Snow`, `Sleet` and `Auto` are water: they wet and whiten surfaces. `Dust`, `Ash` and
+/// `Custom` are particulates: airborne motes drawn in the same camera box, hidden by the same
+/// occlusion view and thickening the fog through their own extinction
+/// ([`crate::weather::ParticulateLook`]); they leave surfaces dry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+#[reflect(Default, Clone)]
 pub enum PrecipitationKind {
     /// By the temperature ([`crate::weather::PrecipitationConfig::snow_all_below_c`] and
     /// [`crate::weather::PrecipitationConfig::rain_all_above_c`]).
@@ -42,10 +59,17 @@ pub enum PrecipitationKind {
     Snow,
     /// Half and half.
     Sleet,
+    /// Wind-blown dust ([`crate::weather::ParticulateConfig::dust`]).
+    Dust,
+    /// Volcanic ash ([`crate::weather::ParticulateConfig::ash`]).
+    Ash,
+    /// A look the game defines ([`crate::weather::ParticulateConfig::custom`]).
+    Custom(VfxHandle),
 }
 
 impl PrecipitationKind {
-    /// The name the agent protocol uses.
+    /// The name the agent protocol uses (`"custom"` for every [`Self::Custom`]; see
+    /// [`Self::label`]).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -53,10 +77,24 @@ impl PrecipitationKind {
             Self::Rain => "rain",
             Self::Snow => "snow",
             Self::Sleet => "sleet",
+            Self::Dust => "dust",
+            Self::Ash => "ash",
+            Self::Custom(_) => "custom",
         }
     }
 
-    /// The kind of an agent-protocol name.
+    /// The name with the handle: [`Self::name`], or `"custom:N"` for [`Self::Custom`].
+    /// [`Self::from_name`] reads it back.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Custom(VfxHandle(n)) => format!("custom:{n}"),
+            other => other.name().to_owned(),
+        }
+    }
+
+    /// The kind of an agent-protocol name: a [`Self::name`] other than `"custom"`, or
+    /// `"custom:N"`.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -64,8 +102,61 @@ impl PrecipitationKind {
             "rain" => Some(Self::Rain),
             "snow" => Some(Self::Snow),
             "sleet" => Some(Self::Sleet),
-            _ => None,
+            "dust" => Some(Self::Dust),
+            "ash" => Some(Self::Ash),
+            _ => name
+                .strip_prefix("custom:")
+                .and_then(|n| n.parse::<u32>().ok())
+                .map(|n| Self::Custom(VfxHandle(n))),
         }
+    }
+
+    /// `true` for the dry kinds: [`Self::Dust`], [`Self::Ash`] and [`Self::Custom`].
+    #[must_use]
+    pub fn is_particulate(self) -> bool {
+        matches!(self, Self::Dust | Self::Ash | Self::Custom(_))
+    }
+}
+
+/// How a particulate kind looks and how much it hides (`weather.ron` `particulates`, format v2).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ParticulateLook {
+    /// Horizontal visibility at full intensity (m): the extinction is `3.912 / visibility_m`
+    /// times `precipitation²`.
+    pub visibility_m: f32,
+    /// Linear color of a lit mote, each channel `0..1`.
+    pub tint: [f32; 3],
+    /// How fast the motes settle (m/s); the wind carries them sideways.
+    pub fall_m_per_s: f32,
+    /// Drawn mote size (mm).
+    pub size_mm: f32,
+    /// Peak opacity of a mote, `0..1`.
+    pub opacity: f32,
+}
+
+impl ParticulateLook {
+    /// The engine's dust: brown, slow, fine.
+    pub const DUST: Self = Self {
+        visibility_m: 500.0,
+        tint: [0.55, 0.42, 0.28],
+        fall_m_per_s: 0.4,
+        size_mm: 1.5,
+        opacity: 0.6,
+    };
+    /// The engine's ash: grey, coarser, settles faster.
+    pub const ASH: Self = Self {
+        visibility_m: 800.0,
+        tint: [0.25, 0.25, 0.25],
+        fall_m_per_s: 0.8,
+        size_mm: 3.0,
+        opacity: 0.8,
+    };
+}
+
+impl Default for ParticulateLook {
+    fn default() -> Self {
+        Self::DUST
     }
 }
 
@@ -84,6 +175,11 @@ pub struct PrecipitationRates {
     pub drop_lambda_per_mm: f32,
     /// Horizontal visibility from the precipitation alone, m ([`f32::INFINITY`] when none falls).
     pub visibility_m: f32,
+    /// Particulate loading, `0..1` (`precipitation²` of a dust, ash or custom weather; 0 for
+    /// water): scales the drawn motes.
+    pub particulate: f32,
+    /// The look of the particulate, meaningful while [`Self::particulate`] is above 0.
+    pub particulate_look: ParticulateLook,
 }
 
 impl Default for PrecipitationRates {
@@ -125,6 +221,8 @@ impl PrecipitationRates {
         snow_depth_mm_per_h: 0.0,
         drop_lambda_per_mm: 0.0,
         visibility_m: f32::INFINITY,
+        particulate: 0.0,
+        particulate_look: ParticulateLook::DUST,
     };
 
     /// The precipitation's extinction `σ_p` (1/m), 0 when nothing falls.
@@ -137,20 +235,40 @@ impl PrecipitationRates {
         }
     }
 
-    /// `true` when nothing falls.
+    /// `true` when nothing falls and no particulate hangs in the air.
     #[must_use]
     pub fn is_none(&self) -> bool {
-        self.rain_mm_per_h <= 0.0 && self.snow_we_mm_per_h <= 0.0
+        self.rain_mm_per_h <= 0.0 && self.snow_we_mm_per_h <= 0.0 && self.particulate <= 0.0
     }
 
     /// `a` blended toward `b` by `t`, field by field; the slope comes from the blended rain rate
-    /// and the visibility from the blended extinction.
+    /// and the visibility from the blended extinction. The particulate look is the side's that
+    /// carries a loading, mixed when both do.
     #[must_use]
     pub fn blend(a: &Self, b: &Self, t: f32, config: &WeatherConfig) -> Self {
         let t = t.clamp(0.0, 1.0);
         let mix = |x: f32, y: f32| x + (y - x) * t;
         let rain = mix(a.rain_mm_per_h, b.rain_mm_per_h);
         let snow = mix(a.snow_we_mm_per_h, b.snow_we_mm_per_h);
+        let particulate_look = match (a.particulate > 0.0, b.particulate > 0.0) {
+            (true, false) => a.particulate_look,
+            (false, true) => b.particulate_look,
+            (true, true) => {
+                let (la, lb) = (&a.particulate_look, &b.particulate_look);
+                ParticulateLook {
+                    visibility_m: mix(la.visibility_m, lb.visibility_m),
+                    tint: [
+                        mix(la.tint[0], lb.tint[0]),
+                        mix(la.tint[1], lb.tint[1]),
+                        mix(la.tint[2], lb.tint[2]),
+                    ],
+                    fall_m_per_s: mix(la.fall_m_per_s, lb.fall_m_per_s),
+                    size_mm: mix(la.size_mm, lb.size_mm),
+                    opacity: mix(la.opacity, lb.opacity),
+                }
+            }
+            (false, false) => b.particulate_look,
+        };
         Self {
             snow_fraction: mix(a.snow_fraction, b.snow_fraction),
             rain_mm_per_h: rain,
@@ -158,16 +276,21 @@ impl PrecipitationRates {
             snow_depth_mm_per_h: snow * config.precipitation.snow_ratio,
             drop_lambda_per_mm: lambda_of(rain),
             visibility_m: visibility_of(mix(a.extinction_per_m(), b.extinction_per_m())),
+            particulate: mix(a.particulate, b.particulate),
+            particulate_look,
         }
     }
 }
 
 impl WeatherState {
-    /// The fraction of the precipitation that falls as snow, `0..1`.
+    /// The fraction of the precipitation that falls as snow, `0..1` (0 for a particulate kind).
     #[must_use]
     pub fn snow_fraction(&self, config: &WeatherConfig) -> f32 {
         match self.precipitation_kind {
-            PrecipitationKind::Rain => 0.0,
+            PrecipitationKind::Rain
+            | PrecipitationKind::Dust
+            | PrecipitationKind::Ash
+            | PrecipitationKind::Custom(_) => 0.0,
             PrecipitationKind::Snow => 1.0,
             PrecipitationKind::Sleet => 0.5,
             PrecipitationKind::Auto => {
@@ -179,10 +302,22 @@ impl WeatherState {
 
     /// What falls in this weather when it is settled ([`crate::weather::Weather::rates`] blends
     /// two of these during a transition).
+    ///
+    /// A particulate kind drops no water: its loading is `precipitation²` and its extinction
+    /// `3.912 · precipitation² / visibility_m` of its [`ParticulateLook`].
     #[must_use]
     pub fn rates(&self, config: &WeatherConfig) -> PrecipitationRates {
-        let s = self.snow_fraction(config);
         let p2 = self.precipitation * self.precipitation;
+        if self.precipitation_kind.is_particulate() {
+            let look = config.particulate_look(self.precipitation_kind);
+            return PrecipitationRates {
+                visibility_m: visibility_of(KOSCHMIEDER * p2 / look.visibility_m),
+                particulate: p2,
+                particulate_look: look,
+                ..PrecipitationRates::NONE
+            };
+        }
+        let s = self.snow_fraction(config);
         let c = &config.precipitation;
         let rain = c.max_rain_mm_per_h * p2 * (1.0 - s);
         let snow = c.max_snow_we_mm_per_h * p2 * s;
@@ -195,6 +330,7 @@ impl WeatherState {
             snow_depth_mm_per_h: snow * c.snow_ratio,
             drop_lambda_per_mm: lambda_of(rain),
             visibility_m: visibility_of(extinction),
+            ..PrecipitationRates::NONE
         }
     }
 }
@@ -667,9 +803,75 @@ mod tests {
             PrecipitationKind::Rain,
             PrecipitationKind::Snow,
             PrecipitationKind::Sleet,
+            PrecipitationKind::Dust,
+            PrecipitationKind::Ash,
         ] {
             assert_eq!(PrecipitationKind::from_name(kind.name()), Some(kind));
+            assert_eq!(kind.label(), kind.name());
         }
+        let custom = PrecipitationKind::Custom(VfxHandle(3));
+        assert_eq!(custom.name(), "custom");
+        assert_eq!(custom.label(), "custom:3");
+        assert_eq!(PrecipitationKind::from_name("custom:3"), Some(custom));
+        assert_eq!(PrecipitationKind::from_name("custom"), None);
+        assert_eq!(PrecipitationKind::from_name("custom:x"), None);
         assert_eq!(PrecipitationKind::from_name("hail"), None);
+    }
+
+    /// A particulate kind drops no water, carries `precipitation²` of loading, and its extinction
+    /// is Koschmieder's over its own visibility: dust and ash differ, and both are dry.
+    #[test]
+    fn particulate_kinds_thicken_the_air_and_drop_no_water() {
+        let c = config();
+        let at = |kind, p: f32| {
+            WeatherState {
+                precipitation: p,
+                precipitation_kind: kind,
+                ..WeatherState::STORM
+            }
+            .rates(&c)
+        };
+        for (kind, look) in [
+            (PrecipitationKind::Dust, ParticulateLook::DUST),
+            (PrecipitationKind::Ash, ParticulateLook::ASH),
+        ] {
+            assert!(kind.is_particulate());
+            let r = at(kind, 0.8);
+            assert_eq!(
+                (r.rain_mm_per_h, r.snow_we_mm_per_h, r.snow_fraction),
+                (0.0, 0.0, 0.0)
+            );
+            assert!((r.particulate - 0.64).abs() < 1.0e-6);
+            assert_eq!(r.particulate_look, look);
+            assert!((r.extinction_per_m() - 3.912 * 0.64 / look.visibility_m).abs() < 1.0e-6);
+            assert!(!r.is_none());
+            assert!(at(kind, 0.0).is_none());
+            assert_eq!(at(kind, 0.0).extinction_per_m(), 0.0);
+        }
+        assert_ne!(
+            at(PrecipitationKind::Dust, 1.0).extinction_per_m(),
+            at(PrecipitationKind::Ash, 1.0).extinction_per_m()
+        );
+        assert!(!PrecipitationKind::Rain.is_particulate());
+        assert!(!PrecipitationKind::Auto.is_particulate());
+    }
+
+    /// Dust blending into clear keeps the dust look while the loading fades.
+    #[test]
+    fn a_particulate_blend_keeps_the_loaded_look() {
+        let c = config();
+        let ash = WeatherState {
+            precipitation: 1.0,
+            precipitation_kind: PrecipitationKind::Ash,
+            ..WeatherState::STORM
+        }
+        .rates(&c);
+        let clear = WeatherState::CLEAR.rates(&c);
+        let half = PrecipitationRates::blend(&ash, &clear, 0.5, &c);
+        assert_eq!(half.particulate_look, ParticulateLook::ASH);
+        assert!((half.particulate - 0.5).abs() < 1.0e-6);
+        assert!((half.extinction_per_m() - ash.extinction_per_m() * 0.5).abs() < 1.0e-6);
+        let back = PrecipitationRates::blend(&clear, &ash, 0.25, &c);
+        assert_eq!(back.particulate_look, ParticulateLook::ASH);
     }
 }

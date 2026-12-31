@@ -8,7 +8,7 @@
 //! and "partner report"; test fixture ids use `partner-game`.
 //!
 //! This module is the matcher and holds no name. The terms are data, in `xtask/partner-names.toml`,
-//! which the public export leaves out (ADR-14227). Publishing and packaging require that policy.
+//! which the public export leaves out (ADR-14227). Publishing requires that policy.
 //! [`run`] scans the private tree; [`run_public`] (`cargo xtask check-public-names DIR`) scans a
 //! built public export, which `public_export.rs` also does before it lets an export stand.
 //!
@@ -80,8 +80,6 @@ struct ListFile {
     public: Vec<String>,
     /// Byte pattern of the public check on binary files.
     public_binary: Option<String>,
-    /// Lower-case alphanumeric strings [`marker`] looks for.
-    squashed: Vec<String>,
 }
 
 /// One term: its kind and its regex body, without separators.
@@ -103,7 +101,6 @@ struct List {
     allowed_direct: Option<Regex>,
     public: Vec<Regex>,
     public_binary: Option<regex::bytes::Regex>,
-    squashed: Vec<String>,
 }
 
 fn list_path() -> PathBuf {
@@ -120,17 +117,6 @@ fn compile(text: &str) -> Result<List> {
         terms.push((t.kind, pattern));
     }
     anyhow::ensure!(!terms.is_empty(), "the term list has no `[[term]]`");
-    anyhow::ensure!(
-        !file.squashed.is_empty(),
-        "the term list has no packaging markers"
-    );
-    anyhow::ensure!(
-        file.squashed.iter().all(|marker| !marker.is_empty()
-            && marker
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())),
-        "packaging markers must be nonempty lowercase ASCII alphanumeric strings"
-    );
     let public = file
         .public
         .iter()
@@ -152,7 +138,6 @@ fn compile(text: &str) -> Result<List> {
             .as_deref()
             .map(|p| regex::bytes::Regex::new(p).with_context(|| format!("term pattern `{p}`")))
             .transpose()?,
-        squashed: file.squashed,
     })
 }
 
@@ -205,26 +190,6 @@ fn required_list(loaded: &Result<Option<List>, String>) -> Result<&List> {
         Ok(None) => anyhow::bail!("name_policy_missing: no term list at {}", list_path().display()),
         Err(e) => anyhow::bail!("name_policy_invalid: {e}"),
     }
-}
-
-/// The strings [`marker`] looks for; empty without the list.
-pub fn markers() -> &'static [String] {
-    &list().squashed
-}
-
-/// The first partner marker in `text`, ignoring case and punctuation. Content packaging refuses on
-/// it, so it fails closed on a harmless look-alike.
-#[must_use]
-pub fn marker(text: &str) -> Option<&'static str> {
-    let squashed: String = text
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    markers()
-        .iter()
-        .map(String::as_str)
-        .find(|m| squashed.contains(m))
 }
 
 /// A base64 run: 40 or more characters of the base64 alphabet with at least one `+` or `/`.
@@ -603,7 +568,7 @@ pub fn scan_text(path: &str, text: &str) -> Vec<Hit> {
 /// The tracked files plus the untracked, not-ignored ones (a file a lane is about to add). In a tree
 /// with no `.git` (a source export, a build host's copy) every file is a candidate: the walk of
 /// [`crate::notices`] that honors `.gitignore` and skips `target` and the project caches.
-fn tree_files(root: &Path) -> Result<Vec<String>> {
+pub(crate) fn tree_files(root: &Path) -> Result<Vec<String>> {
     if !root.join(".git").exists() {
         return crate::notices::repository_files(root);
     }
@@ -711,23 +676,22 @@ mod tests {
                 .to_string()
                 .contains("name_policy_invalid")
         );
-        assert!(compile("[[term]]\nkind = \"name\"\nbody = \"sample\"\n").is_err());
+        assert!(compile("public = [\"(sample)\"]\n").is_err());
     }
 
     #[test]
     fn malformed_policy_cannot_disable_a_matcher() {
-        for marker in ["", "UPPER", "with-punctuation"] {
-            let text = format!("squashed = [{marker:?}]\n[[term]]\nkind = \"name\"\nbody = \"sample\"\n");
-            assert!(compile(&text).is_err());
-        }
-        assert!(compile("squashed = [\"sample\"]\n[[term]]\nkind = \"name\"\nbody = \"\"\n").is_err());
-        assert!(compile("squashed = [\"sample\"]\npublic = [\"without_capture\"]\n[[term]]\nkind = \"name\"\nbody = \"sample\"\n").is_err());
+        assert!(compile("[[term]]\nkind = \"name\"\nbody = \"\"\n").is_err());
+        assert!(
+            compile("public = [\"without_capture\"]\n[[term]]\nkind = \"name\"\nbody = \"sample\"\n")
+                .is_err()
+        );
+        assert!(compile("public = [\"()\"]\n[[term]]\nkind = \"name\"\nbody = \"sample\"\n").is_err());
     }
 
     #[test]
     fn a_term_list_compiles_and_a_broken_one_is_an_error() {
-        let list =
-            compile("squashed = [\"zzgame\"]\n[[term]]\nkind = \"name\"\nbody = \"zzgame\"\n").unwrap();
+        let list = compile("[[term]]\nkind = \"name\"\nbody = \"zzgame\"\n").unwrap();
         assert_eq!(list.terms.len(), 1);
         assert!(list.terms[0].1.is_match("x_ZZGame_y"));
         assert!(!list.terms[0].1.is_match("zzgames"));

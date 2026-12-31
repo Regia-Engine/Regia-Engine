@@ -123,6 +123,7 @@ pub struct ClipVertex {
 /// The incident face of `hull` at vertex `vertex_index` against `ref_normal` (`b3FindIncidentFace`):
 /// of the edges around the vertex, the one most perpendicular to `ref_normal`, then of its two
 /// faces the one most anti-parallel to `ref_normal`.
+#[inline]
 pub fn find_incident_face(hull: &Hull, ref_normal: Vec3, vertex_index: usize) -> usize {
     debug_assert!(vertex_index < hull.vertex_count());
     let edges = &hull.edges;
@@ -185,6 +186,7 @@ pub fn validate_polygon(polygon: &[ClipVertex]) -> bool {
 /// of shape A as its outgoing (entering) or incoming (leaving) feature, and its separation is
 /// measured from `ref_plane`. Writes into `out` (room for `2 * polygon.len()` points) and returns
 /// the count.
+#[inline]
 pub fn clip_polygon(
     out: &mut [ClipVertex],
     polygon: &[ClipVertex],

@@ -5,6 +5,7 @@ AvoidanceParams impl Copy	derive(Copy)
 AvoidanceParams impl Debug	derive(Debug)
 AvoidanceParams impl Default	impl Default for AvoidanceParams
 AvoidanceParams impl PartialEq	derive(PartialEq)
+AvoidanceParams impl Tunable	impl Tunable for AvoidanceParams
 CapsuleWalkSettings	pub struct CapsuleWalkSettings { pub agent: NavAgentParams, pub cell_size_m: f32, pub cell_height_m: f32 }
 CapsuleWalkSettings impl Clone	derive(Clone)
 CapsuleWalkSettings impl Debug	derive(Debug)
@@ -54,6 +55,7 @@ CrowdAgentParams impl Copy	derive(Copy)
 CrowdAgentParams impl Debug	derive(Debug)
 CrowdAgentParams impl Default	impl Default for CrowdAgentParams
 CrowdAgentParams impl PartialEq	derive(PartialEq)
+CrowdAgentParams impl Tunable	impl Tunable for CrowdAgentParams
 CrowdAgentParams::new	pub fn new(_: f32, _: f32, _: f32, _: f32) -> Self
 CrowdAgentParams::validate	pub fn validate(&self) -> Result<(), NavCrowdError>
 CrowdAgentState	pub enum CrowdAgentState { Idle, Walking, Arrived, NoPath, OffMeshLink, Dormant, AwaitingTile, LinkQueued, LinkTimedOut, Stuck }
@@ -78,16 +80,243 @@ CrowdStats impl PartialEq	derive(PartialEq)
 DEFAULT_LINK_RADIUS	pub const DEFAULT_LINK_RADIUS: f32
 DEFAULT_PATH_EXTENTS	pub const DEFAULT_PATH_EXTENTS: Vec3
 DEFAULT_STUCK_MIN_PROGRESS_M	pub const DEFAULT_STUCK_MIN_PROGRESS_M: f32
+DetAgentsView	pub type DetAgentsView = det_view::DetAgentsView
+DetFlightQuery	pub struct DetFlightQuery { pub tick: u64, pub revision: u64, pub octree_digest: u64, pub path_digest: u64, pub path: FlightPath }
+DetFlightQuery impl Clone	derive(Clone)
+DetFlightQuery impl Debug	derive(Debug)
+DetFlightQuery impl Eq	derive(Eq)
+DetFlightQuery impl PartialEq	derive(PartialEq)
+DetFlightQuery impl Serialize	derive(Serialize)
+DetFlightQueryError	pub enum DetFlightQueryError { NoOctree, Query(FlightQueryError) }
+DetFlightQueryError impl Clone	derive(Clone)
+DetFlightQueryError impl Debug	derive(Debug)
+DetFlightQueryError impl Eq	derive(Eq)
+DetFlightQueryError impl PartialEq	derive(PartialEq)
+DetFlightQueryError::code	pub fn code(&self) -> &'static str
+DetFlightView	pub struct DetFlightView { .. }
+DetFlightView impl Clone	impl Clone for DetFlightView
+DetFlightView impl Debug	derive(Debug)
+DetFlightView impl Default	derive(Default)
+DetFlightView impl Resource	derive(Resource)
+DetFlightView.octree	pub octree: Option<Arc<FlightOctree>>
+DetFlightView.tick	pub tick: u64
+DetFlightView::clear	pub fn clear(&mut self)
+DetFlightView::publish	pub fn publish(&mut self, _: u64, _: &FlightOctree)
+DetFlightView::publish_shared	pub fn publish_shared(&mut self, _: u64, _: Arc<FlightOctree>)
+DetFlightView::query	pub fn query(&self, _: [i32; 3], _: [i32; 3], _: &FlightConstraints) -> Result<DetFlightQuery, DetFlightQueryError>
+DetFlowView	pub type DetFlowView = det_view::DetFlowView
 FLANK_AREA_COST	pub const FLANK_AREA_COST: f32
 FORMATION_CATCH_UP	pub const FORMATION_CATCH_UP: f32
 FORMATION_HEADING_SPEED	pub const FORMATION_HEADING_SPEED: f32
 FORMATION_OFF_MESH	pub const FORMATION_OFF_MESH: f32
+FlightAgent	pub struct FlightAgent { .. }
+FlightAgent impl Clone	derive(Clone)
+FlightAgent impl Debug	derive(Debug)
+FlightAgent::ground_agent	pub const fn ground_agent(&self) -> Option<CrowdAgentId>
+FlightAgent::id	pub const fn id(&self) -> FlightAgentId
+FlightAgent::params	pub const fn params(&self) -> &FlightAgentParams
+FlightAgent::position	pub const fn position(&self) -> Vec3
+FlightAgent::state	pub const fn state(&self) -> FlightAgentState
+FlightAgent::target	pub const fn target(&self) -> Option<Vec3>
+FlightAgent::velocity	pub const fn velocity(&self) -> Vec3
+FlightAgent::waypoints	pub fn waypoints(&self) -> &[Vec3]
+FlightAgentId	pub struct FlightAgentId(pub u64);
+FlightAgentId impl Clone	derive(Clone)
+FlightAgentId impl Copy	derive(Copy)
+FlightAgentId impl Debug	derive(Debug)
+FlightAgentId impl Display	impl Display for FlightAgentId
+FlightAgentId impl Eq	derive(Eq)
+FlightAgentId impl Hash	derive(Hash)
+FlightAgentId impl Ord	derive(Ord)
+FlightAgentId impl PartialEq	derive(PartialEq)
+FlightAgentId impl PartialOrd	derive(PartialOrd)
+FlightAgentParams	pub struct FlightAgentParams { pub radius: f32, pub max_speed: f32, pub max_acceleration: f32, pub neighbor_range: f32, pub time_horizon: f32, pub avoidance: bool, pub avoid_walls: bool, pub handoff_speed: f32, pub ground_params: CrowdAgentParams }
+FlightAgentParams impl Clone	derive(Clone)
+FlightAgentParams impl Copy	derive(Copy)
+FlightAgentParams impl Debug	derive(Debug)
+FlightAgentParams impl Default	impl Default for FlightAgentParams
+FlightAgentParams impl PartialEq	derive(PartialEq)
+FlightAgentParams::validate	pub fn validate(&self) -> Result<(), FlightCrowdError>
+FlightAgentState	pub enum FlightAgentState { Idle, Flying, Arrived, NoPath, TakingOff, Landing, Landed }
+FlightAgentState impl Clone	derive(Clone)
+FlightAgentState impl Copy	derive(Copy)
+FlightAgentState impl Debug	derive(Debug)
+FlightAgentState impl Eq	derive(Eq)
+FlightAgentState impl PartialEq	derive(PartialEq)
+FlightAgentState::name	pub const fn name(self) -> &'static str
+FlightCrowd	pub struct FlightCrowd { .. }
+FlightCrowd impl Clone	derive(Clone)
+FlightCrowd impl Debug	derive(Debug)
+FlightCrowd impl Default	impl Default for FlightCrowd
+FlightCrowd impl Resource	derive(Resource)
+FlightCrowd::add_agent	pub fn add_agent(&mut self, _: Vec3, _: FlightAgentParams) -> Result<FlightAgentId, FlightCrowdError>
+FlightCrowd::agent	pub fn agent(&self, _: FlightAgentId) -> Option<&FlightAgent>
+FlightCrowd::agents	pub fn agents(&self) -> &[FlightAgent]
+FlightCrowd::config	pub const fn config(&self) -> &FlightCrowdConfig
+FlightCrowd::handoff_events	pub fn handoff_events(&self) -> &[FlightHandoffEvent]
+FlightCrowd::handoff_links	pub fn handoff_links(&self) -> &[FlightHandoffLink]
+FlightCrowd::is_empty	pub fn is_empty(&self) -> bool
+FlightCrowd::len	pub fn len(&self) -> usize
+FlightCrowd::new	pub fn new(_: FlightCrowdConfig) -> Result<Self, FlightCrowdError>
+FlightCrowd::remove_agent	pub fn remove_agent(&mut self, _: FlightAgentId) -> bool
+FlightCrowd::request_landing	pub fn request_landing(&mut self, _: FlightAgentId, _: &NavMesh, _: &FlightTileCache, _: Option<Vec3>, _: f32, _: &FlightQueryConstraints) -> Result<Vec3, FlightCrowdError>
+FlightCrowd::set_handoff_links	pub fn set_handoff_links(&mut self, _: Vec<FlightHandoffLink>)
+FlightCrowd::set_route	pub fn set_route(&mut self, _: FlightAgentId, _: &FlightRoute) -> Result<(), FlightCrowdError>
+FlightCrowd::set_target	pub fn set_target(&mut self, _: &FlightTileCache, _: FlightAgentId, _: Vec3, _: &FlightQueryConstraints) -> Result<(), FlightCrowdError>
+FlightCrowd::state_digest	pub fn state_digest(&self) -> u64
+FlightCrowd::stats	pub const fn stats(&self) -> FlightCrowdStats
+FlightCrowd::step	pub fn step(&mut self, _: &FlightTileCache)
+FlightCrowd::step_with_ground	pub fn step_with_ground(&mut self, _: &FlightTileCache, _: &mut NavCrowd, _: &NavMesh)
+FlightCrowd::takeoff_from_crowd	pub fn takeoff_from_crowd(&mut self, _: &mut NavCrowd, _: CrowdAgentId, _: &NavMesh, _: &FlightTileCache, _: FlightAgentParams, _: f32) -> Result<FlightAgentId, FlightCrowdError>
+FlightCrowdConfig	pub struct FlightCrowdConfig { pub step_seconds: f32, pub max_agents: usize, pub grid_cell_size: f32, pub waypoint_tolerance: f32, pub arrival_tolerance: f32, pub min_altitude: Option<f32>, pub max_altitude: Option<f32> }
+FlightCrowdConfig impl Clone	derive(Clone)
+FlightCrowdConfig impl Copy	derive(Copy)
+FlightCrowdConfig impl Debug	derive(Debug)
+FlightCrowdConfig impl Default	impl Default for FlightCrowdConfig
+FlightCrowdConfig impl PartialEq	derive(PartialEq)
+FlightCrowdConfig::validate	pub fn validate(&self) -> Result<(), FlightCrowdError>
+FlightCrowdError	pub enum FlightCrowdError { InvalidConfig(&'static str), InvalidParams(&'static str), InvalidPosition(&'static str), CrowdFull, UnknownAgent(FlightAgentId), HandoffFailed(&'static str) }
+FlightCrowdError impl Clone	derive(Clone)
+FlightCrowdError impl Debug	derive(Debug)
+FlightCrowdError impl Error	derive(Error)
+FlightCrowdError impl PartialEq	derive(PartialEq)
+FlightCrowdError::code	pub fn code(&self) -> &'static str
+FlightCrowdStats	pub struct FlightCrowdStats { pub steps: u64, pub orca_solves: u64, pub takeoffs: u64, pub landings: u64 }
+FlightCrowdStats impl Clone	derive(Clone)
+FlightCrowdStats impl Copy	derive(Copy)
+FlightCrowdStats impl Debug	derive(Debug)
+FlightCrowdStats impl Default	derive(Default)
+FlightCrowdStats impl Eq	derive(Eq)
+FlightCrowdStats impl PartialEq	derive(PartialEq)
+FlightHandoffEvent	pub struct FlightHandoffEvent { pub flight_agent: FlightAgentId, pub ground_agent: Option<CrowdAgentId>, pub phase: FlightHandoffPhase, pub position: Vec3 }
+FlightHandoffEvent impl Clone	derive(Clone)
+FlightHandoffEvent impl Copy	derive(Copy)
+FlightHandoffEvent impl Debug	derive(Debug)
+FlightHandoffEvent impl PartialEq	derive(PartialEq)
+FlightHandoffGenParams	pub struct FlightHandoffGenParams { pub hover_clearance: f32, pub liftoff_offset: f32, pub min_spacing: f32, pub max_links: usize, pub first_user_id: u64 }
+FlightHandoffGenParams impl Clone	derive(Clone)
+FlightHandoffGenParams impl Copy	derive(Copy)
+FlightHandoffGenParams impl Debug	derive(Debug)
+FlightHandoffGenParams impl Default	impl Default for FlightHandoffGenParams
+FlightHandoffGenParams impl PartialEq	derive(PartialEq)
+FlightHandoffKind	pub enum FlightHandoffKind { Bidirectional, TakeoffOnly, LandingOnly }
+FlightHandoffKind impl Clone	derive(Clone)
+FlightHandoffKind impl Copy	derive(Copy)
+FlightHandoffKind impl Debug	derive(Debug)
+FlightHandoffKind impl Default	derive(Default)
+FlightHandoffKind impl Eq	derive(Eq)
+FlightHandoffKind impl PartialEq	derive(PartialEq)
+FlightHandoffKind::allows_landing	pub const fn allows_landing(self) -> bool
+FlightHandoffKind::allows_takeoff	pub const fn allows_takeoff(self) -> bool
+FlightHandoffKind::name	pub const fn name(self) -> &'static str
+FlightHandoffLink	pub struct FlightHandoffLink { pub surface_pos: Vec3, pub hover_pos: Vec3, pub radius: f32, pub kind: FlightHandoffKind, pub user_id: u64, pub enabled: bool }
+FlightHandoffLink impl Clone	derive(Clone)
+FlightHandoffLink impl Copy	derive(Copy)
+FlightHandoffLink impl Debug	derive(Debug)
+FlightHandoffLink impl PartialEq	derive(PartialEq)
+FlightHandoffLink::is_valid	pub fn is_valid(&self) -> bool
+FlightHandoffLink::new	pub fn new(_: Vec3, _: Vec3) -> Self
+FlightHandoffPhase	pub enum FlightHandoffPhase { TakeoffStarted, TakeoffCompleted, LandingStarted, Landed }
+FlightHandoffPhase impl Clone	derive(Clone)
+FlightHandoffPhase impl Copy	derive(Copy)
+FlightHandoffPhase impl Debug	derive(Debug)
+FlightHandoffPhase impl Eq	derive(Eq)
+FlightHandoffPhase impl PartialEq	derive(PartialEq)
+FlightHandoffPhase::name	pub const fn name(self) -> &'static str
+FlightNavParams	pub struct FlightNavParams { pub voxel_size: f32, pub tile_voxels: u16, pub agent_radius: f32, pub max_memory_bytes: usize, pub bounds_min: Option<Vec3>, pub bounds_max: Option<Vec3>, pub sky_padding: f32 }
+FlightNavParams impl Clone	derive(Clone)
+FlightNavParams impl Copy	derive(Copy)
+FlightNavParams impl Debug	derive(Debug)
+FlightNavParams impl Default	impl Default for FlightNavParams
+FlightNavParams impl PartialEq	derive(PartialEq)
+FlightNavParams::to_det	pub fn to_det(&self) -> Result<FlightBuildParams, FlightBuildError>
+FlightNavPlugin	pub struct FlightNavPlugin;
+FlightNavPlugin impl Default	derive(Default)
+FlightNavPlugin impl Plugin	impl Plugin for FlightNavPlugin
+FlightNavStep	pub struct FlightNavStep;
+FlightNavStep impl Clone	derive(Clone)
+FlightNavStep impl Copy	derive(Copy)
+FlightNavStep impl Debug	derive(Debug)
+FlightNavStep impl Eq	derive(Eq)
+FlightNavStep impl Hash	derive(Hash)
+FlightNavStep impl PartialEq	derive(PartialEq)
+FlightNavStep impl SystemSet	derive(SystemSet)
+FlightNoFlyVolume	pub enum FlightNoFlyVolume { Box { min: Vec3, max: Vec3 }, Cylinder { base: Vec3, radius: f32, height: f32 }, Sphere { center: Vec3, radius: f32 } }
+FlightNoFlyVolume impl Clone	derive(Clone)
+FlightNoFlyVolume impl Copy	derive(Copy)
+FlightNoFlyVolume impl Debug	derive(Debug)
+FlightNoFlyVolume impl PartialEq	derive(PartialEq)
+FlightNoFlyVolume::to_det	pub fn to_det(self) -> Result<NoFlyVolume, FlightQueryError>
+FlightQueryConstraints	pub struct FlightQueryConstraints { pub min_altitude: Option<f32>, pub max_altitude: Option<f32>, pub no_fly: Vec<FlightNoFlyVolume>, pub snap_radius: f32, pub max_expansions: u32, pub cost: FlightCostParams, pub smooth: bool, pub smooth_iterations: u8 }
+FlightQueryConstraints impl Clone	derive(Clone)
+FlightQueryConstraints impl Debug	derive(Debug)
+FlightQueryConstraints impl Default	impl Default for FlightQueryConstraints
+FlightQueryConstraints impl PartialEq	derive(PartialEq)
+FlightQueryConstraints::to_det	pub fn to_det(&self) -> Result<FlightConstraints, FlightQueryError>
+FlightQueryId	pub struct FlightQueryId(pub u64);
+FlightQueryId impl Clone	derive(Clone)
+FlightQueryId impl Copy	derive(Copy)
+FlightQueryId impl Debug	derive(Debug)
+FlightQueryId impl Eq	derive(Eq)
+FlightQueryId impl Hash	derive(Hash)
+FlightQueryId impl Ord	derive(Ord)
+FlightQueryId impl PartialEq	derive(PartialEq)
+FlightQueryId impl PartialOrd	derive(PartialOrd)
+FlightQueryOutcome	pub struct FlightQueryOutcome { pub id: FlightQueryId, pub tag: u64, pub result: Result<FlightRoute, FlightQueryError> }
+FlightQueryOutcome impl Clone	derive(Clone)
+FlightQueryOutcome impl Debug	derive(Debug)
+FlightQueryQueue	pub struct FlightQueryQueue { .. }
+FlightQueryQueue impl Debug	impl Debug for FlightQueryQueue
+FlightQueryQueue impl Default	impl Default for FlightQueryQueue
+FlightQueryQueue impl Resource	derive(Resource)
+FlightQueryQueue::active_len	pub fn active_len(&self) -> usize
+FlightQueryQueue::completed_len	pub fn completed_len(&self) -> usize
+FlightQueryQueue::drain_completed	pub fn drain_completed(&mut self) -> std::vec::Drain<'_, FlightQueryOutcome>
+FlightQueryQueue::new	pub fn new(_: usize, _: usize) -> Self
+FlightQueryQueue::pending_len	pub fn pending_len(&self) -> usize
+FlightQueryQueue::submit	pub fn submit(&mut self, _: u64, _: Vec3, _: Vec3, _: &FlightQueryConstraints) -> Result<FlightQueryId, FlightQueryError>
+FlightQueryQueue::tick	pub fn tick(&mut self, _: &FlightTileCache, _: u32, _: u32) -> usize
+FlightRoute	pub struct FlightRoute { pub waypoints: Vec<Vec3>, pub waypoints_mm: Vec<[i32; 3]>, pub length: f32, pub cost: u64, pub expansions: u32, pub snapped_start: bool, pub snapped_goal: bool, pub digest: u64 }
+FlightRoute impl Clone	derive(Clone)
+FlightRoute impl Debug	derive(Debug)
+FlightRoute impl From	impl From<FlightPath> for FlightRoute
+FlightRoute impl PartialEq	derive(PartialEq)
+FlightTileCache	pub struct FlightTileCache { .. }
+FlightTileCache impl Clone	derive(Clone)
+FlightTileCache impl Debug	derive(Debug)
+FlightTileCache impl Resource	derive(Resource)
+FlightTileCache::bounds	pub fn bounds(&self) -> Option<(Vec3, Vec3)>
+FlightTileCache::build	pub fn build(_: FlightNavParams, _: &[[Vec3; 3]]) -> Result<Self, FlightBuildError>
+FlightTileCache::build_parallel	pub fn build_parallel(_: FlightNavParams, _: &[[Vec3; 3]], _: usize) -> Result<Self, FlightBuildError>
+FlightTileCache::content_digest	pub fn content_digest(&self) -> u64
+FlightTileCache::empty	pub fn empty(_: FlightNavParams) -> Result<Self, FlightBuildError>
+FlightTileCache::find_path	pub fn find_path(&self, _: Vec3, _: Vec3, _: &FlightQueryConstraints) -> Result<FlightRoute, FlightQueryError>
+FlightTileCache::find_path_with_scratch	pub fn find_path_with_scratch(&self, _: Vec3, _: Vec3, _: &FlightQueryConstraints, _: &mut FlightScratch) -> Result<FlightRoute, FlightQueryError>
+FlightTileCache::has_line_of_sight	pub fn has_line_of_sight(&self, _: Vec3, _: Vec3, _: &FlightQueryConstraints) -> bool
+FlightTileCache::is_point_free	pub fn is_point_free(&self, _: Vec3) -> bool
+FlightTileCache::leaf_brick_count	pub fn leaf_brick_count(&self) -> usize
+FlightTileCache::load_cell	pub fn load_cell(&mut self, _: u64, _: &[TileCoord], _: &[[Vec3; 3]]) -> Result<usize, FlightBuildError>
+FlightTileCache::loaded_cell_count	pub fn loaded_cell_count(&self) -> usize
+FlightTileCache::memory_bytes	pub const fn memory_bytes(&self) -> usize
+FlightTileCache::node_count	pub fn node_count(&self) -> usize
+FlightTileCache::occupied_voxel_count	pub fn occupied_voxel_count(&self) -> u64
+FlightTileCache::octree	pub const fn octree(&self) -> &FlightOctree
+FlightTileCache::params	pub const fn params(&self) -> &FlightBuildParams
+FlightTileCache::rebuild_region	pub fn rebuild_region(&mut self, _: Vec3, _: Vec3, _: &[[Vec3; 3]], _: bool) -> Result<FlightRegionRebuild, FlightBuildError>
+FlightTileCache::rebuild_tile	pub fn rebuild_tile(&mut self, _: TileCoord, _: &[[Vec3; 3]]) -> Result<FlightTileRebuild, FlightBuildError>
+FlightTileCache::revision	pub const fn revision(&self) -> u64
+FlightTileCache::start_path_job	pub fn start_path_job(&self, _: Vec3, _: Vec3, _: &FlightQueryConstraints) -> Result<FlightPathJob, FlightQueryError>
+FlightTileCache::tile_count	pub fn tile_count(&self) -> usize
+FlightTileCache::unload_cell	pub fn unload_cell(&mut self, _: u64) -> usize
 HOVER_HEIGHT_EXTRA	pub const HOVER_HEIGHT_EXTRA: f32
 HULL_SIDE_CLEARANCE	pub const HULL_SIDE_CLEARANCE: f32
 HULL_STEP	pub const HULL_STEP: f32
 LAYER_LINK_SNAP_RADIUS	pub const LAYER_LINK_SNAP_RADIUS: f32
 MAX_CROWD_AGENTS	pub const MAX_CROWD_AGENTS: usize
 MAX_CROWD_NEIGHBOURS	pub const MAX_CROWD_NEIGHBOURS: usize
+MAX_FLIGHT_CROWD_AGENTS	pub const MAX_FLIGHT_CROWD_AGENTS: usize
+MAX_FLIGHT_HANDOFF_LINKS	pub const MAX_FLIGHT_HANDOFF_LINKS: usize
+MAX_FLIGHT_NEIGHBOURS	pub const MAX_FLIGHT_NEIGHBOURS: usize
 MAX_LANE_AGENTS	pub const MAX_LANE_AGENTS: usize
 MAX_LANE_POINTS	pub const MAX_LANE_POINTS: usize
 MAX_LINK_TRAVERSAL_STEPS	pub const MAX_LINK_TRAVERSAL_STEPS: u32
@@ -121,6 +350,7 @@ NavAgent impl Debug	derive(Debug)
 NavAgent impl Default	impl Default for NavAgent
 NavAgent impl PartialEq	derive(PartialEq)
 NavAgent impl Reflect	derive(Reflect)
+NavAgent impl Tunable	impl Tunable for NavAgent
 NavAgent::sanitized	pub fn sanitized(&self) -> Self
 NavAgentParams	pub struct NavAgentParams { pub radius: f32, pub height: f32, pub max_climb: f32, pub max_slope: f32 }
 NavAgentParams impl Clone	derive(Clone)
@@ -990,6 +1220,16 @@ OffMeshLink::with_flags	pub fn with_flags(mut self, _: u16) -> Self
 OffMeshLink::with_kind	pub fn with_kind(mut self, _: NavLinkKind) -> Self
 OffMeshLink::with_radius	pub fn with_radius(mut self, _: f32) -> Self
 OffMeshLink::with_user_id	pub fn with_user_id(mut self, _: u64) -> Self
+Orca3dPlane	pub struct Orca3dPlane { pub point: Vec3, pub normal: Vec3 }
+Orca3dPlane impl Clone	derive(Clone)
+Orca3dPlane impl Copy	derive(Copy)
+Orca3dPlane impl Debug	derive(Debug)
+Orca3dPlane impl PartialEq	derive(PartialEq)
+Orca3dScratch	pub struct Orca3dScratch { .. }
+Orca3dScratch impl Clone	derive(Clone)
+Orca3dScratch impl Debug	derive(Debug)
+Orca3dScratch impl Default	derive(Default)
+Orca3dScratch::with_capacity	pub fn with_capacity(_: usize) -> Self
 PILOT_HEIGHT	pub const PILOT_HEIGHT: f32
 PILOT_RADIUS	pub const PILOT_RADIUS: f32
 PILOT_STEP	pub const PILOT_STEP: f32
@@ -1000,6 +1240,11 @@ Portal impl Debug	derive(Debug)
 Portal impl Deserialize	derive(Deserialize)
 Portal impl PartialEq	derive(PartialEq)
 Portal impl Serialize	derive(Serialize)
+ResolvedHandoffLink	pub struct ResolvedHandoffLink { pub index: usize, pub surface_poly: u32, pub surface_pos: Vec3, pub hover_pos: Vec3, pub kind: FlightHandoffKind, pub user_id: u64 }
+ResolvedHandoffLink impl Clone	derive(Clone)
+ResolvedHandoffLink impl Copy	derive(Copy)
+ResolvedHandoffLink impl Debug	derive(Debug)
+ResolvedHandoffLink impl PartialEq	derive(PartialEq)
 StairDirection	pub enum StairDirection { PosX, NegX, PosZ, NegZ }
 StairDirection impl Clone	derive(Clone)
 StairDirection impl Copy	derive(Copy)
@@ -1264,6 +1509,244 @@ det::crowd::FLOW_IDLE_TICKS	pub const FLOW_IDLE_TICKS: u64
 det::crowd::LANE_COUNT	pub const LANE_COUNT: usize
 det::crowd::LANE_WIDTH_M	pub const LANE_WIDTH_M: f32
 det::crowd::SLOT_GAP_M	pub const SLOT_GAP_M: f32
+det::flight	pub mod flight
+det::flight::DEFAULT_MAX_MEMORY_BYTES	pub const DEFAULT_MAX_MEMORY_BYTES: usize
+det::flight::DEFAULT_TILE_VOXELS	pub const DEFAULT_TILE_VOXELS: u16
+det::flight::DEFAULT_VOXEL_MM	pub const DEFAULT_VOXEL_MM: i32
+det::flight::FLIGHT_MAX_EXPANSIONS_DEFAULT	pub const FLIGHT_MAX_EXPANSIONS_DEFAULT: u32
+det::flight::FLIGHT_MAX_NO_FLY_VOLUMES	pub const FLIGHT_MAX_NO_FLY_VOLUMES: usize
+det::flight::FLIGHT_NAV_BITS_VERSION	pub const FLIGHT_NAV_BITS_VERSION: u32
+det::flight::FLIGHT_SNAP_RADIUS_DEFAULT_MM	pub const FLIGHT_SNAP_RADIUS_DEFAULT_MM: i32
+det::flight::FlightBuildBudget	pub struct FlightBuildBudget { .. }
+det::flight::FlightBuildBudget impl Debug	derive(Debug)
+det::flight::FlightBuildBudget::build_tiles	pub fn build_tiles(&self, _: &[FlightTileInput]) -> Result<Vec<FlightTile>, FlightBuildError>
+det::flight::FlightBuildBudget::new	pub fn new(_: &FlightBuildParams, _: usize) -> Result<Self, FlightBuildError>
+det::flight::FlightBuildError	pub enum FlightBuildError { NoGeometry, InvalidParams(&'static str), MemoryBudgetExceeded { needed: usize, limit: usize }, TooManyTiles { count: usize, max: usize }, InvalidRegion(&'static str) }
+det::flight::FlightBuildError impl Clone	derive(Clone)
+det::flight::FlightBuildError impl Debug	derive(Debug)
+det::flight::FlightBuildError impl Eq	derive(Eq)
+det::flight::FlightBuildError impl Error	derive(Error)
+det::flight::FlightBuildError impl PartialEq	derive(PartialEq)
+det::flight::FlightBuildError::code	pub fn code(&self) -> &'static str
+det::flight::FlightBuildParams	pub struct FlightBuildParams { pub voxel_size_mm: i32, pub tile_voxels: u16, pub agent_radius_mm: i32, pub max_memory_bytes: usize, pub bounds_min_mm: Option<[i32; 3]>, pub bounds_max_mm: Option<[i32; 3]>, pub sky_padding_mm: i32 }
+det::flight::FlightBuildParams impl Clone	derive(Clone)
+det::flight::FlightBuildParams impl Copy	derive(Copy)
+det::flight::FlightBuildParams impl Debug	derive(Debug)
+det::flight::FlightBuildParams impl Default	impl Default for FlightBuildParams
+det::flight::FlightBuildParams impl Deserialize	derive(Deserialize)
+det::flight::FlightBuildParams impl Eq	derive(Eq)
+det::flight::FlightBuildParams impl PartialEq	derive(PartialEq)
+det::flight::FlightBuildParams impl Serialize	derive(Serialize)
+det::flight::FlightBuildParams::root_size_log2	pub const fn root_size_log2(&self) -> u8
+det::flight::FlightBuildParams::tile_size_mm	pub const fn tile_size_mm(&self) -> i64
+det::flight::FlightBuildParams::validate	pub fn validate(&self) -> Result<(), FlightBuildError>
+det::flight::FlightConstraints	pub struct FlightConstraints { pub min_altitude_mm: Option<i32>, pub max_altitude_mm: Option<i32>, pub no_fly: Vec<NoFlyVolume>, pub snap_radius_mm: i32, pub max_expansions: u32, pub cost: FlightCostParams, pub smooth: bool, pub smooth_iterations: u8 }
+det::flight::FlightConstraints impl Clone	derive(Clone)
+det::flight::FlightConstraints impl Debug	derive(Debug)
+det::flight::FlightConstraints impl Default	impl Default for FlightConstraints
+det::flight::FlightConstraints impl Deserialize	derive(Deserialize)
+det::flight::FlightConstraints impl Eq	derive(Eq)
+det::flight::FlightConstraints impl PartialEq	derive(PartialEq)
+det::flight::FlightConstraints impl Serialize	derive(Serialize)
+det::flight::FlightConstraints::validated	pub fn validated(&self) -> Result<Self, FlightQueryError>
+det::flight::FlightCostParams	pub struct FlightCostParams { pub size_cost_permille: [u32; 7] }
+det::flight::FlightCostParams impl Clone	derive(Clone)
+det::flight::FlightCostParams impl Copy	derive(Copy)
+det::flight::FlightCostParams impl Debug	derive(Debug)
+det::flight::FlightCostParams impl Default	impl Default for FlightCostParams
+det::flight::FlightCostParams impl Deserialize	derive(Deserialize)
+det::flight::FlightCostParams impl Eq	derive(Eq)
+det::flight::FlightCostParams impl PartialEq	derive(PartialEq)
+det::flight::FlightCostParams impl Serialize	derive(Serialize)
+det::flight::FlightCostParams::min_permille	pub fn min_permille(&self) -> u32
+det::flight::FlightCostParams::permille_for	pub const fn permille_for(&self, _: u8) -> u32
+det::flight::FlightCostParams::uniform	pub const fn uniform() -> Self
+det::flight::FlightCostParams::validate	pub fn validate(&self) -> Result<(), FlightQueryError>
+det::flight::FlightJobStatus	pub enum FlightJobStatus { InProgress { expansions_done: u32 }, Complete(FlightPath), Failed(FlightQueryError) }
+det::flight::FlightJobStatus impl Clone	derive(Clone)
+det::flight::FlightJobStatus impl Debug	derive(Debug)
+det::flight::FlightJobStatus impl Eq	derive(Eq)
+det::flight::FlightJobStatus impl PartialEq	derive(PartialEq)
+det::flight::FlightNodeId	pub struct FlightNodeId(pub u64);
+det::flight::FlightNodeId impl Clone	derive(Clone)
+det::flight::FlightNodeId impl Copy	derive(Copy)
+det::flight::FlightNodeId impl Debug	derive(Debug)
+det::flight::FlightNodeId impl Deserialize	derive(Deserialize)
+det::flight::FlightNodeId impl Eq	derive(Eq)
+det::flight::FlightNodeId impl Hash	derive(Hash)
+det::flight::FlightNodeId impl Ord	derive(Ord)
+det::flight::FlightNodeId impl PartialEq	derive(PartialEq)
+det::flight::FlightNodeId impl PartialOrd	derive(PartialOrd)
+det::flight::FlightNodeId impl Serialize	derive(Serialize)
+det::flight::FlightNodeId::pack	pub const fn pack(_: u32, _: u8, _: u8, _: u8, _: u8) -> Self
+det::flight::FlightNodeId::size_log2	pub const fn size_log2(self) -> u8
+det::flight::FlightNodeId::tile_slot	pub const fn tile_slot(self) -> u32
+det::flight::FlightNodeId::vx	pub const fn vx(self) -> u8
+det::flight::FlightNodeId::vy	pub const fn vy(self) -> u8
+det::flight::FlightNodeId::vz	pub const fn vz(self) -> u8
+det::flight::FlightOctree	pub struct FlightOctree { .. }
+det::flight::FlightOctree impl Clone	derive(Clone)
+det::flight::FlightOctree impl Debug	derive(Debug)
+det::flight::FlightOctree impl Eq	derive(Eq)
+det::flight::FlightOctree impl PartialEq	derive(PartialEq)
+det::flight::FlightOctree::bounds_mm	pub fn bounds_mm(&self) -> Option<([i32; 3], [i32; 3])>
+det::flight::FlightOctree::build	pub fn build(_: FlightBuildParams, _: &[[[i32; 3]; 3]]) -> Result<Self, FlightBuildError>
+det::flight::FlightOctree::build_single_tile	pub fn build_single_tile(_: &FlightBuildParams, _: TileCoord, _: &[[[i32; 3]; 3]]) -> FlightTile
+det::flight::FlightOctree::content_digest	pub fn content_digest(&self) -> u64
+det::flight::FlightOctree::empty	pub fn empty(_: FlightBuildParams) -> Result<Self, FlightBuildError>
+det::flight::FlightOctree::find_path	pub fn find_path(&self, _: [i32; 3], _: [i32; 3], _: &FlightConstraints, _: &mut FlightScratch) -> Result<FlightPath, FlightQueryError>
+det::flight::FlightOctree::from_tiles	pub fn from_tiles(_: FlightBuildParams, _: Vec<FlightTile>) -> Result<Self, FlightBuildError>
+det::flight::FlightOctree::has_line_of_sight	pub fn has_line_of_sight(&self, _: [i32; 3], _: [i32; 3], _: &FlightConstraints) -> bool
+det::flight::FlightOctree::is_point_free	pub fn is_point_free(&self, _: [i32; 3]) -> bool
+det::flight::FlightOctree::is_voxel_occupied	pub fn is_voxel_occupied(&self, _: i32, _: i32, _: i32) -> bool
+det::flight::FlightOctree::leaf_brick_count	pub fn leaf_brick_count(&self) -> usize
+det::flight::FlightOctree::locate_free_node	pub fn locate_free_node(&self, _: i32, _: i32, _: i32) -> Option<FlightNodeId>
+det::flight::FlightOctree::memory_bytes	pub const fn memory_bytes(&self) -> usize
+det::flight::FlightOctree::node_bounds_mm	pub fn node_bounds_mm(&self, _: FlightNodeId) -> Option<([i64; 3], [i64; 3])>
+det::flight::FlightOctree::node_center_mm	pub fn node_center_mm(&self, _: FlightNodeId) -> Option<[i32; 3]>
+det::flight::FlightOctree::node_count	pub fn node_count(&self) -> usize
+det::flight::FlightOctree::occupied_voxel_count	pub fn occupied_voxel_count(&self) -> u64
+det::flight::FlightOctree::params	pub const fn params(&self) -> &FlightBuildParams
+det::flight::FlightOctree::rebuild_region	pub fn rebuild_region(&mut self, _: [i32; 3], _: [i32; 3], _: &[[[i32; 3]; 3]], _: bool) -> Result<FlightRegionRebuild, FlightBuildError>
+det::flight::FlightOctree::rebuild_tile	pub fn rebuild_tile(&mut self, _: TileCoord, _: &[[[i32; 3]; 3]]) -> Result<FlightTileRebuild, FlightBuildError>
+det::flight::FlightOctree::rebuild_tiles	pub fn rebuild_tiles(&mut self, _: &[TileCoord], _: &[[[i32; 3]; 3]]) -> Result<FlightRegionRebuild, FlightBuildError>
+det::flight::FlightOctree::remove_tile	pub fn remove_tile(&mut self, _: TileCoord) -> bool
+det::flight::FlightOctree::revision	pub const fn revision(&self) -> u64
+det::flight::FlightOctree::shares_snapshot	pub fn shares_snapshot(&self, _: &Self) -> bool
+det::flight::FlightOctree::split_voxel	pub fn split_voxel(&self, _: i32, _: i32, _: i32) -> (TileCoord, [u16; 3])
+det::flight::FlightOctree::start_path_job	pub fn start_path_job(&self, _: [i32; 3], _: [i32; 3], _: FlightConstraints) -> Result<FlightPathJob, FlightQueryError>
+det::flight::FlightOctree::start_path_job_with_scratch	pub fn start_path_job_with_scratch(&self, _: [i32; 3], _: [i32; 3], _: FlightConstraints, _: FlightScratch) -> Result<FlightPathJob, FlightQueryError>
+det::flight::FlightOctree::tile	pub fn tile(&self, _: TileCoord) -> Option<&FlightTile>
+det::flight::FlightOctree::tile_count	pub fn tile_count(&self) -> usize
+det::flight::FlightOctree::tile_inputs	pub fn tile_inputs(_: FlightBuildParams, _: &[[[i32; 3]; 3]]) -> Result<Vec<FlightTileInput>, FlightBuildError>
+det::flight::FlightOctree::tile_range_for	pub fn tile_range_for(_: &FlightBuildParams, _: &[[[i32; 3]; 3]]) -> Result<(TileCoord, TileCoord), FlightBuildError>
+det::flight::FlightOctree::tile_window_mm	pub fn tile_window_mm(&self, _: TileCoord) -> ([i32; 3], [i32; 3])
+det::flight::FlightOctree::world_to_voxel	pub fn world_to_voxel(&self, _: [i32; 3]) -> [i32; 3]
+det::flight::FlightPath	pub struct FlightPath { pub waypoints_mm: Vec<[i32; 3]>, pub cost: u64, pub length_mm: u64, pub expansions: u32, pub snapped_start: bool, pub snapped_goal: bool }
+det::flight::FlightPath impl Clone	derive(Clone)
+det::flight::FlightPath impl Debug	derive(Debug)
+det::flight::FlightPath impl Default	derive(Default)
+det::flight::FlightPath impl Deserialize	derive(Deserialize)
+det::flight::FlightPath impl Eq	derive(Eq)
+det::flight::FlightPath impl PartialEq	derive(PartialEq)
+det::flight::FlightPath impl Serialize	derive(Serialize)
+det::flight::FlightPath::digest	pub fn digest(&self) -> u64
+det::flight::FlightPathJob	pub struct FlightPathJob { .. }
+det::flight::FlightPathJob impl Clone	derive(Clone)
+det::flight::FlightPathJob impl Debug	derive(Debug)
+det::flight::FlightPathJob::expansions	pub const fn expansions(&self) -> u32
+det::flight::FlightPathJob::into_scratch	pub fn into_scratch(self) -> FlightScratch
+det::flight::FlightPathJob::new_into	pub fn new_into(_: &FlightOctree, _: [i32; 3], _: [i32; 3], _: FlightConstraints, _: FlightScratch) -> Result<Self, FlightQueryError>
+det::flight::FlightPathJob::octree_revision	pub const fn octree_revision(&self) -> u64
+det::flight::FlightPathJob::start	pub fn start(_: &FlightOctree, _: [i32; 3], _: [i32; 3], _: FlightConstraints) -> Result<Self, FlightQueryError>
+det::flight::FlightPathJob::start_reusing	pub fn start_reusing(_: &FlightOctree, _: [i32; 3], _: [i32; 3], _: FlightConstraints, _: &mut FlightScratch) -> Result<Self, FlightQueryError>
+det::flight::FlightPathJob::step	pub fn step(&mut self, _: &FlightOctree, _: u32) -> FlightJobStatus
+det::flight::FlightQueryError	pub enum FlightQueryError { EmptyOctree, InvalidInput(&'static str), StartBlocked, GoalBlocked, NoPath, BudgetExceeded }
+det::flight::FlightQueryError impl Clone	derive(Clone)
+det::flight::FlightQueryError impl Debug	derive(Debug)
+det::flight::FlightQueryError impl Eq	derive(Eq)
+det::flight::FlightQueryError impl Error	derive(Error)
+det::flight::FlightQueryError impl PartialEq	derive(PartialEq)
+det::flight::FlightQueryError::code	pub fn code(&self) -> &'static str
+det::flight::FlightRegionRebuild	pub struct FlightRegionRebuild { pub rebuilt: Vec<TileCoord>, pub memory_bytes: usize, pub revision: u64 }
+det::flight::FlightRegionRebuild impl Clone	derive(Clone)
+det::flight::FlightRegionRebuild impl Debug	derive(Debug)
+det::flight::FlightRegionRebuild impl Default	derive(Default)
+det::flight::FlightRegionRebuild impl Eq	derive(Eq)
+det::flight::FlightRegionRebuild impl PartialEq	derive(PartialEq)
+det::flight::FlightScratch	pub struct FlightScratch { .. }
+det::flight::FlightScratch impl Clone	derive(Clone)
+det::flight::FlightScratch impl Debug	derive(Debug)
+det::flight::FlightScratch impl Default	derive(Default)
+det::flight::FlightScratch::with_capacity	pub fn with_capacity(_: usize) -> Self
+det::flight::FlightTile	pub struct FlightTile { pub coord: TileCoord, pub nodes: Vec<OctreeNode>, pub leaf_masks: Vec<u64>, pub occupied_voxels: u32 }
+det::flight::FlightTile impl Clone	derive(Clone)
+det::flight::FlightTile impl Debug	derive(Debug)
+det::flight::FlightTile impl Deserialize	derive(Deserialize)
+det::flight::FlightTile impl Eq	derive(Eq)
+det::flight::FlightTile impl PartialEq	derive(PartialEq)
+det::flight::FlightTile impl Serialize	derive(Serialize)
+det::flight::FlightTile::is_local_voxel_occupied	pub fn is_local_voxel_occupied(&self, _: u16, _: u16, _: u16) -> bool
+det::flight::FlightTile::memory_bytes	pub fn memory_bytes(&self) -> usize
+det::flight::FlightTileInput	pub struct FlightTileInput { .. }
+det::flight::FlightTileInput impl Debug	derive(Debug)
+det::flight::FlightTileInput::build	pub fn build(&self) -> FlightTile
+det::flight::FlightTileRebuild	pub struct FlightTileRebuild { pub coord: TileCoord, pub nodes: usize, pub leaf_bricks: usize, pub occupied_voxels: u32, pub memory_bytes: usize, pub revision: u64 }
+det::flight::FlightTileRebuild impl Clone	derive(Clone)
+det::flight::FlightTileRebuild impl Copy	derive(Copy)
+det::flight::FlightTileRebuild impl Debug	derive(Debug)
+det::flight::FlightTileRebuild impl Eq	derive(Eq)
+det::flight::FlightTileRebuild impl PartialEq	derive(PartialEq)
+det::flight::MAX_FLIGHT_BIN_ENTRIES	pub const MAX_FLIGHT_BIN_ENTRIES: usize
+det::flight::MAX_FLIGHT_TILES	pub const MAX_FLIGHT_TILES: usize
+det::flight::MAX_TILE_VOXELS	pub const MAX_TILE_VOXELS: u16
+det::flight::MIN_TILE_VOXELS	pub const MIN_TILE_VOXELS: u16
+det::flight::NoFlyVolume	pub enum NoFlyVolume { Box { min_mm: [i32; 3], max_mm: [i32; 3] }, Cylinder { base_mm: [i32; 3], radius_mm: i32, height_mm: i32 }, Sphere { center_mm: [i32; 3], radius_mm: i32 } }
+det::flight::NoFlyVolume impl Clone	derive(Clone)
+det::flight::NoFlyVolume impl Copy	derive(Copy)
+det::flight::NoFlyVolume impl Debug	derive(Debug)
+det::flight::NoFlyVolume impl Deserialize	derive(Deserialize)
+det::flight::NoFlyVolume impl Eq	derive(Eq)
+det::flight::NoFlyVolume impl PartialEq	derive(PartialEq)
+det::flight::NoFlyVolume impl Serialize	derive(Serialize)
+det::flight::NoFlyVolume::validated	pub fn validated(self) -> Result<Self, FlightQueryError>
+det::flight::NodeKind	pub enum NodeKind { Free = 0, Occupied = 1, Mixed = 2, LeafMask = 3 }
+det::flight::NodeKind impl Clone	derive(Clone)
+det::flight::NodeKind impl Copy	derive(Copy)
+det::flight::NodeKind impl Debug	derive(Debug)
+det::flight::NodeKind impl Deserialize	derive(Deserialize)
+det::flight::NodeKind impl Eq	derive(Eq)
+det::flight::NodeKind impl Hash	derive(Hash)
+det::flight::NodeKind impl PartialEq	derive(PartialEq)
+det::flight::NodeKind impl Serialize	derive(Serialize)
+det::flight::NodeLink	pub struct NodeLink { pub tile: u32, pub node: u32 }
+det::flight::NodeLink impl Clone	derive(Clone)
+det::flight::NodeLink impl Copy	derive(Copy)
+det::flight::NodeLink impl Debug	derive(Debug)
+det::flight::NodeLink impl Deserialize	derive(Deserialize)
+det::flight::NodeLink impl Eq	derive(Eq)
+det::flight::NodeLink impl Hash	derive(Hash)
+det::flight::NodeLink impl Ord	derive(Ord)
+det::flight::NodeLink impl PartialEq	derive(PartialEq)
+det::flight::NodeLink impl PartialOrd	derive(PartialOrd)
+det::flight::NodeLink impl Serialize	derive(Serialize)
+det::flight::NodeLink::NONE	pub const NONE: Self
+det::flight::NodeLink::is_some	pub const fn is_some(self) -> bool
+det::flight::OctreeNode	pub struct OctreeNode { pub size_log2: u8, pub kind: NodeKind, pub parent: u32, pub payload: u32, pub voxel_min: [u16; 3], pub neighbors: [NodeLink; 6] }
+det::flight::OctreeNode impl Clone	derive(Clone)
+det::flight::OctreeNode impl Copy	derive(Copy)
+det::flight::OctreeNode impl Debug	derive(Debug)
+det::flight::OctreeNode impl Deserialize	derive(Deserialize)
+det::flight::OctreeNode impl Eq	derive(Eq)
+det::flight::OctreeNode impl PartialEq	derive(PartialEq)
+det::flight::OctreeNode impl Serialize	derive(Serialize)
+det::flight::TileCoord	pub struct TileCoord { pub x: i32, pub y: i32, pub z: i32 }
+det::flight::TileCoord impl Clone	derive(Clone)
+det::flight::TileCoord impl Copy	derive(Copy)
+det::flight::TileCoord impl Debug	derive(Debug)
+det::flight::TileCoord impl Default	derive(Default)
+det::flight::TileCoord impl Deserialize	derive(Deserialize)
+det::flight::TileCoord impl Eq	derive(Eq)
+det::flight::TileCoord impl Hash	derive(Hash)
+det::flight::TileCoord impl Ord	derive(Ord)
+det::flight::TileCoord impl PartialEq	derive(PartialEq)
+det::flight::TileCoord impl PartialOrd	derive(PartialOrd)
+det::flight::TileCoord impl Serialize	derive(Serialize)
+det::flight::TileCoord::new	pub const fn new(_: i32, _: i32, _: i32) -> Self
+det::flight::TileCoord::step	pub const fn step(self, _: usize) -> Self
+det::flight::query	pub mod query
+det::flight::query::FLIGHT_MAX_EXPANSIONS_DEFAULT	pub use det::flight::FLIGHT_MAX_EXPANSIONS_DEFAULT
+det::flight::query::FLIGHT_MAX_NO_FLY_VOLUMES	pub use det::flight::FLIGHT_MAX_NO_FLY_VOLUMES
+det::flight::query::FLIGHT_MAX_SMOOTH_ITERATIONS	pub const FLIGHT_MAX_SMOOTH_ITERATIONS: u8
+det::flight::query::FLIGHT_SNAP_RADIUS_DEFAULT_MM	pub use det::flight::FLIGHT_SNAP_RADIUS_DEFAULT_MM
+det::flight::query::FlightConstraints	pub use det::flight::FlightConstraints
+det::flight::query::FlightCostParams	pub use det::flight::FlightCostParams
+det::flight::query::FlightJobStatus	pub use det::flight::FlightJobStatus
+det::flight::query::FlightPath	pub use det::flight::FlightPath
+det::flight::query::FlightPathJob	pub use det::flight::FlightPathJob
+det::flight::query::FlightQueryError	pub use det::flight::FlightQueryError
+det::flight::query::FlightScratch	pub use det::flight::FlightScratch
+det::flight::query::NoFlyVolume	pub use det::flight::NoFlyVolume
 det::flow	pub mod flow
 det::flow::BYTES_PER_CELL	pub const BYTES_PER_CELL: usize
 det::flow::CacheStats	pub struct CacheStats { pub hits: u32, pub misses: u32, pub evictions: u32, pub invalidated: u32 }
@@ -1305,6 +1788,7 @@ det::flow::ClusterFlow::goals	pub fn goals(&self) -> &[u32]
 det::flow::ClusterFlow::integration	pub fn integration(&mut self, _: &NavGrid, _: u32) -> Option<u32>
 det::flow::ClusterFlow::memory_bytes	pub fn memory_bytes(&self) -> usize
 det::flow::ClusterFlow::next_cell	pub fn next_cell(&mut self, _: &NavGrid, _: u32) -> Option<u32>
+det::flow::ClusterFlow::on_dirty_clusters	pub fn on_dirty_clusters(&mut self, _: &NavGrid, _: &[u32])
 det::flow::ClusterFlow::on_sync	pub fn on_sync(&mut self, _: &NavGrid, _: &StampSync)
 det::flow::ClusterFlow::profile	pub fn profile(&self) -> Profile
 det::flow::ClusterFlow::region_cost	pub fn region_cost(&self, _: RegionKey) -> Option<u32>
@@ -1345,6 +1829,7 @@ det::flow::FlowCache::is_empty	pub fn is_empty(&self) -> bool
 det::flow::FlowCache::keys	pub fn keys(&self) -> Vec<FlowKey>
 det::flow::FlowCache::len	pub fn len(&self) -> usize
 det::flow::FlowCache::new	pub fn new(_: FlowCacheSettings) -> FlowCache
+det::flow::FlowCache::on_dirty_clusters	pub fn on_dirty_clusters(&mut self, _: &NavGrid, _: &[u32])
 det::flow::FlowCache::on_sync	pub fn on_sync(&mut self, _: &NavGrid, _: &StampSync)
 det::flow::FlowCache::settings	pub fn settings(&self) -> FlowCacheSettings
 det::flow::FlowCache::stats	pub fn stats(&self) -> CacheStats
@@ -1466,7 +1951,20 @@ det::grid::CostOverlay impl Deserialize	derive(Deserialize)
 det::grid::CostOverlay impl Eq	derive(Eq)
 det::grid::CostOverlay impl PartialEq	derive(PartialEq)
 det::grid::CostOverlay impl Serialize	derive(Serialize)
+det::grid::CostRule	pub enum CostRule<'a> { Slope, PerCell(&'a dyn Fn(CostSample) -> u32) }
+det::grid::CostSample	pub struct CostSample { pub move_class: usize, pub x: usize, pub z: usize, pub cell: u32, pub height_cm: i32 }
+det::grid::CostSample impl Clone	derive(Clone)
+det::grid::CostSample impl Copy	derive(Copy)
+det::grid::CostSample impl Debug	derive(Debug)
+det::grid::CostSample impl Eq	derive(Eq)
+det::grid::CostSample impl PartialEq	derive(PartialEq)
 det::grid::DEFAULT_AREA_NAME	pub const DEFAULT_AREA_NAME: &str
+det::grid::DirectedLink	pub struct DirectedLink { pub from: u32, pub to: u32, pub cost: u32 }
+det::grid::DirectedLink impl Clone	derive(Clone)
+det::grid::DirectedLink impl Copy	derive(Copy)
+det::grid::DirectedLink impl Debug	derive(Debug)
+det::grid::DirectedLink impl Eq	derive(Eq)
+det::grid::DirectedLink impl PartialEq	derive(PartialEq)
 det::grid::ExclusionDisc	pub struct ExclusionDisc { pub center_x: f32, pub center_z: f32, pub radius: f32, pub below_y: f32 }
 det::grid::ExclusionDisc impl Clone	derive(Clone)
 det::grid::ExclusionDisc impl Copy	derive(Copy)
@@ -1474,7 +1972,7 @@ det::grid::ExclusionDisc impl Debug	derive(Debug)
 det::grid::ExclusionDisc impl Deserialize	derive(Deserialize)
 det::grid::ExclusionDisc impl PartialEq	derive(PartialEq)
 det::grid::ExclusionDisc impl Serialize	derive(Serialize)
-det::grid::GridError	pub enum GridError { BadCellSize(f32), CanvasTooSmall([usize; 2]), EmptyList(&'static str), TooManyProfiles(usize), BadMoveClass { index: usize }, BadSizeClass { index: usize }, ProfileClassMissing { index: usize, move_class: u8, size_class: u8 }, GroundTooSmall { cols: usize, rows: usize, spacing: f32 }, TooManyCells(usize), BadClusterSize(usize), ClosedMaskLength { got: usize, cells: usize }, BadAreaCost { index: usize }, DuplicateAreaName(String), TooManyAreas(usize), AreaMissing(u8), OverlayLength { got: usize, cells: usize }, BadPolygon(usize) }
+det::grid::GridError	pub enum GridError { BadCellSize(f32), CanvasTooSmall([usize; 2]), EmptyList(&'static str), TooManyProfiles(usize), BadMoveClass { index: usize }, BadSizeClass { index: usize }, ProfileClassMissing { index: usize, move_class: u8, size_class: u8 }, GroundTooSmall { cols: usize, rows: usize, spacing: f32 }, TooManyCells(usize), BadClusterSize(usize), ClosedMaskLength { got: usize, cells: usize }, BadAreaCost { index: usize }, DuplicateAreaName(String), TooManyAreas(usize), AreaMissing(u8), OverlayLength { got: usize, cells: usize }, TooManyOverlays(usize), BadPolygon(usize), BadStepLimit { up_cm: i32, down_cm: i32 }, BadDirectedLink { from: u32, to: u32, cost: u32, cells: usize }, CellOutOfRange { cell: u32, cells: usize }, DynamicMaskLength { got: usize, cells: usize } }
 det::grid::GridError impl Clone	derive(Clone)
 det::grid::GridError impl Debug	derive(Debug)
 det::grid::GridError impl Error	derive(Error)
@@ -1540,6 +2038,7 @@ det::grid::LabelWidth impl PartialEq	derive(PartialEq)
 det::grid::LabelWidth impl Serialize	derive(Serialize)
 det::grid::MAX_AREAS	pub const MAX_AREAS: usize
 det::grid::MAX_CLUSTER_CELLS	pub const MAX_CLUSTER_CELLS: usize
+det::grid::MAX_OVERLAYS	pub const MAX_OVERLAYS: usize
 det::grid::MAX_REGIONS	pub const MAX_REGIONS: usize
 det::grid::MoveClass	pub struct MoveClass { pub free: f32, pub steep: f32, pub cliff: f32 }
 det::grid::MoveClass impl Clone	derive(Clone)
@@ -1576,13 +2075,18 @@ det::grid::NavGrid::cell_at	pub fn cell_at(&self, _: f32, _: f32) -> u32
 det::grid::NavGrid::cell_center_cm	pub fn cell_center_cm(&self, _: usize, _: usize) -> [i64; 2]
 det::grid::NavGrid::cell_coords	pub fn cell_coords(&self, _: f32, _: f32) -> (i32, i32)
 det::grid::NavGrid::cell_m	pub fn cell_m(&self) -> f32
+det::grid::NavGrid::cell_mask_generation	pub fn cell_mask_generation(&self, _: u32) -> u32
 det::grid::NavGrid::center	pub fn center(&self, _: u32) -> [f32; 2]
 det::grid::NavGrid::clamp_coords	pub fn clamp_coords(&self, _: i32, _: i32) -> (usize, usize)
+det::grid::NavGrid::clear_overlays	pub fn clear_overlays(&mut self) -> usize
+det::grid::NavGrid::clearance_layer	pub fn clearance_layer(&self, _: Profile) -> &[u8]
 det::grid::NavGrid::cluster_cells	pub fn cluster_cells(&self) -> usize
 det::grid::NavGrid::cluster_generation	pub fn cluster_generation(&self, _: usize) -> u64
 det::grid::NavGrid::cluster_of	pub fn cluster_of(&self, _: u32) -> usize
 det::grid::NavGrid::cost	pub fn cost(&self, _: Profile, _: u32) -> u32
+det::grid::NavGrid::directed_links	pub fn directed_links(&self) -> &[DirectedLink]
 det::grid::NavGrid::dirty_clusters	pub fn dirty_clusters(&self) -> &[u32]
+det::grid::NavGrid::dynamic_blocked	pub fn dynamic_blocked(&self, _: u32) -> bool
 det::grid::NavGrid::excluded	pub fn excluded(&self, _: u32) -> bool
 det::grid::NavGrid::exclusions	pub fn exclusions(&self) -> &[ExclusionDisc]
 det::grid::NavGrid::generation	pub fn generation(&self) -> u64
@@ -1591,19 +2095,31 @@ det::grid::NavGrid::in_bounds_world	pub fn in_bounds_world(&self, _: f32, _: f32
 det::grid::NavGrid::index	pub fn index(&self, _: usize, _: usize) -> u32
 det::grid::NavGrid::label	pub fn label(&self, _: Profile, _: u32) -> u8
 det::grid::NavGrid::label_width	pub fn label_width(&self) -> LabelWidth
+det::grid::NavGrid::link_stamp	pub fn link_stamp(&self) -> u64
+det::grid::NavGrid::links_from	pub fn links_from(&self, _: u32) -> &[DirectedLink]
 det::grid::NavGrid::los	pub fn los(&self, _: Profile, _: u32, _: u32, _: u32, _: i32) -> bool
+det::grid::NavGrid::mask_clock	pub fn mask_clock(&self) -> u32
 det::grid::NavGrid::max_regions	pub fn max_regions(&self) -> usize
 det::grid::NavGrid::nearest_passable	pub fn nearest_passable(&self, _: Profile, _: u32, _: i32) -> Option<u32>
 det::grid::NavGrid::new	pub fn new(_: Arc<NavStatic>) -> Result<NavGrid, GridError>
 det::grid::NavGrid::overlay	pub fn overlay(&self) -> Option<&Arc<CostOverlay>>
+det::grid::NavGrid::overlay_count	pub fn overlay_count(&self) -> usize
+det::grid::NavGrid::overlay_slot	pub fn overlay_slot(&self, _: u32) -> Option<&Arc<CostOverlay>>
+det::grid::NavGrid::overlay_slots	pub fn overlay_slots(&self) -> &[(u32, Arc<CostOverlay>)]
 det::grid::NavGrid::paint_area	pub fn paint_area(&mut self, _: &PaintRegion, _: u8) -> Result<usize, GridError>
 det::grid::NavGrid::painted_cells	pub fn painted_cells(&self) -> usize
 det::grid::NavGrid::passable	pub fn passable(&self, _: Profile, _: u32) -> bool
 det::grid::NavGrid::region_label	pub fn region_label(&self, _: Profile, _: u32) -> u16
 det::grid::NavGrid::relabel_cluster	pub fn relabel_cluster(&mut self, _: usize)
+det::grid::NavGrid::set_directed_links	pub fn set_directed_links(&mut self, _: &[DirectedLink]) -> Result<(), GridError>
+det::grid::NavGrid::set_dynamic_blocked	pub fn set_dynamic_blocked(&mut self, _: u32, _: bool) -> Result<(), GridError>
+det::grid::NavGrid::set_dynamic_mask	pub fn set_dynamic_mask(&mut self, _: &[u8]) -> Result<(), GridError>
 det::grid::NavGrid::set_exclusions	pub fn set_exclusions(&mut self, _: &[ExclusionDisc])
 det::grid::NavGrid::set_overlay	pub fn set_overlay(&mut self, _: Option<Arc<CostOverlay>>) -> Result<(), GridError>
+det::grid::NavGrid::set_overlay_slot	pub fn set_overlay_slot(&mut self, _: u32, _: Option<Arc<CostOverlay>>) -> Result<usize, GridError>
 det::grid::NavGrid::settings	pub fn settings(&self) -> &GridSettings
+det::grid::NavGrid::shape_class_bytes	pub fn shape_class_bytes(&self) -> usize
+det::grid::NavGrid::shape_class_count	pub fn shape_class_count(&self) -> usize
 det::grid::NavGrid::shapes	pub fn shapes(&self) -> &[(u32, StampShape)]
 det::grid::NavGrid::stamp	pub fn stamp(&mut self, _: Stamp, _: bool) -> Option<(usize, usize, usize, usize)>
 det::grid::NavGrid::stamp_shape	pub fn stamp_shape(&mut self, _: &StampShape, _: bool) -> Option<(usize, usize, usize, usize)>
@@ -1623,6 +2139,7 @@ det::grid::NavStatic impl Debug	derive(Debug)
 det::grid::NavStatic::bits_hash	pub fn bits_hash(&self) -> u64
 det::grid::NavStatic::build	pub fn build(_: Option<&dyn GridGround>, _: Arc<GridSettings>) -> Result<NavStatic, GridError>
 det::grid::NavStatic::build_sized	pub fn build_sized(_: Option<&dyn GridGround>, _: Option<[f32; 2]>, _: Arc<GridSettings>) -> Result<NavStatic, GridError>
+det::grid::NavStatic::build_with	pub fn build_with(_: Option<&dyn GridGround>, _: Option<[f32; 2]>, _: Arc<GridSettings>, _: &StepRule<'_>, _: &CostRule<'_>) -> Result<NavStatic, GridError>
 det::grid::PaintRegion	pub enum PaintRegion { CellRect { min: [u32; 2], max: [u32; 2] }, Polygon(Vec<[i32; 2]>) }
 det::grid::PaintRegion impl Clone	derive(Clone)
 det::grid::PaintRegion impl Debug	derive(Debug)
@@ -1701,6 +2218,7 @@ det::grid::SizeClass impl Serialize	derive(Serialize)
 det::grid::SizeClass::LARGE	pub const LARGE: SizeClass
 det::grid::SizeClass::MEDIUM	pub const MEDIUM: SizeClass
 det::grid::SizeClass::SMALL	pub const SMALL: SizeClass
+det::grid::SizeClass::layer_bytes	pub const fn layer_bytes(_: usize) -> usize
 det::grid::Stamp	pub struct Stamp { pub x_cm: i32, pub z_cm: i32, pub r_cm: i32 }
 det::grid::Stamp impl Clone	derive(Clone)
 det::grid::Stamp impl Copy	derive(Copy)
@@ -1734,7 +2252,15 @@ det::grid::StampSync impl Default	derive(Default)
 det::grid::StampSync impl Eq	derive(Eq)
 det::grid::StampSync impl PartialEq	derive(PartialEq)
 det::grid::StampSync impl Serialize	derive(Serialize)
+det::grid::StepRule	pub enum StepRule<'a> { SlopeCliff, MaxRise { up_cm: i32, down_cm: i32 }, Predicate(&'a dyn Fn(StepSample) -> bool) }
+det::grid::StepSample	pub struct StepSample { pub move_class: usize, pub from_x: usize, pub from_z: usize, pub to_x: usize, pub to_z: usize, pub dx: i32, pub dz: i32, pub rise_cm: i32 }
+det::grid::StepSample impl Clone	derive(Clone)
+det::grid::StepSample impl Copy	derive(Copy)
+det::grid::StepSample impl Debug	derive(Debug)
+det::grid::StepSample impl Eq	derive(Eq)
+det::grid::StepSample impl PartialEq	derive(PartialEq)
 det::grid::dir_index	pub fn dir_index(_: i32, _: i32) -> Option<usize>
+det::grid::meters_to_cm	pub fn meters_to_cm(_: f32) -> i32
 det::grid::patch_signature	pub fn patch_signature<'a>(_: impl IntoIterator<Item = (usize, usize, &'a[f32])>) -> u64
 det::grid::supercover	pub fn supercover(_: i32, _: i32, _: i32, _: i32, _: impl FnMut(i32, i32, i32, i32) -> bool) -> bool
 det::layer	pub mod layer
@@ -1743,6 +2269,16 @@ det::layer::ATTACH_Y_M	pub const ATTACH_Y_M: f32
 det::layer::CUT_MARGIN_M	pub const CUT_MARGIN_M: f32
 det::layer::FLANK_COST_PCT	pub const FLANK_COST_PCT: u32
 det::layer::FUNNEL_MARGIN_M	pub const FUNNEL_MARGIN_M: f32
+det::layer::FloorTriCm	pub struct FloorTriCm { pub verts: [[i32; 3]; 3], pub passage: u16, pub level: i8 }
+det::layer::FloorTriCm impl Clone	derive(Clone)
+det::layer::FloorTriCm impl Copy	derive(Copy)
+det::layer::FloorTriCm impl Debug	derive(Debug)
+det::layer::FloorTriCm impl Deserialize	derive(Deserialize)
+det::layer::FloorTriCm impl Eq	derive(Eq)
+det::layer::FloorTriCm impl PartialEq	derive(PartialEq)
+det::layer::FloorTriCm impl Serialize	derive(Serialize)
+det::layer::FloorTriCm::from_world_m	pub fn from_world_m(_: [[f32; 3]; 3], _: u16, _: i8) -> Self
+det::layer::FloorTriCm::new	pub const fn new(_: [[i32; 3]; 3], _: u16, _: i8) -> Self
 det::layer::MOUTH_M	pub const MOUTH_M: f32
 det::layer::PORTAL_COST	pub const PORTAL_COST: u32
 det::layer::PRESET_TUNNEL_SIZE_LIMIT	pub const PRESET_TUNNEL_SIZE_LIMIT: u8
@@ -1755,6 +2291,22 @@ det::layer::TNode impl Copy	derive(Copy)
 det::layer::TNode impl Debug	derive(Debug)
 det::layer::TNode impl PartialEq	derive(PartialEq)
 det::layer::TUNNEL_COST_PCT	pub const TUNNEL_COST_PCT: u32
+det::layer::TriangleLayerConfig	pub struct TriangleLayerConfig { pub vertex_weld_cm: i32, pub portal_max_y_gap_cm: i32, pub open_cut_depth_cm: i32, pub cut_margin_cm: i32, pub ramp_min_dy_cm: i32, pub junction_snap_xz_cm: i32, pub junction_max_dy_cm: i32 }
+det::layer::TriangleLayerConfig impl Clone	derive(Clone)
+det::layer::TriangleLayerConfig impl Copy	derive(Copy)
+det::layer::TriangleLayerConfig impl Debug	derive(Debug)
+det::layer::TriangleLayerConfig impl Default	impl Default for TriangleLayerConfig
+det::layer::TriangleLayerConfig impl Deserialize	derive(Deserialize)
+det::layer::TriangleLayerConfig impl Eq	derive(Eq)
+det::layer::TriangleLayerConfig impl PartialEq	derive(PartialEq)
+det::layer::TriangleLayerConfig impl Serialize	derive(Serialize)
+det::layer::TriangleLayerConfig::validate	pub fn validate(&self) -> Result<(), TriangleLayerError>
+det::layer::TriangleLayerError	pub enum TriangleLayerError { NegativeParam(&'static str), TooManyTriangles(usize), BadCellSize }
+det::layer::TriangleLayerError impl Clone	derive(Clone)
+det::layer::TriangleLayerError impl Debug	derive(Debug)
+det::layer::TriangleLayerError impl Eq	derive(Eq)
+det::layer::TriangleLayerError impl Error	derive(Error)
+det::layer::TriangleLayerError impl PartialEq	derive(PartialEq)
 det::layer::TunnelLayer	pub struct TunnelLayer { .. }
 det::layer::TunnelLayer impl Clone	impl Clone for TunnelLayer
 det::layer::TunnelLayer impl Debug	derive(Debug)
@@ -1764,7 +2316,9 @@ det::layer::TunnelLayer.cell_m	pub cell_m: f32
 det::layer::TunnelLayer.junctions	pub junctions: Vec<u32>
 det::layer::TunnelLayer.nodes	pub nodes: Vec<TNode>
 det::layer::TunnelLayer.portals	pub portals: Vec<(u32, u32)>
+det::layer::TunnelLayer::bits_hash	pub fn bits_hash(&self) -> u64
 det::layer::TunnelLayer::build	pub fn build(_: &MapTunnels, _: &NavStatic) -> (TunnelLayer, Vec<u8>)
+det::layer::TunnelLayer::build_from_triangles	pub fn build_from_triangles(_: &[FloorTriCm], _: &NavStatic, _: &TriangleLayerConfig) -> Result<(TunnelLayer, Vec<u8>), TriangleLayerError>
 det::layer::TunnelLayer::closed	pub fn closed(&self) -> Vec<u32>
 det::layer::TunnelLayer::is_closed	pub fn is_closed(&self, _: u32) -> bool
 det::layer::TunnelLayer::is_empty	pub fn is_empty(&self) -> bool
@@ -1776,6 +2330,7 @@ det::layer::TunnelLayer::set_closed	pub fn set_closed(&self, _: Vec<u32>)
 det::layer::TunnelLayer::set_levels	pub fn set_levels(&mut self, _: &[(u32, i8)])
 det::layer::UNDER_M	pub const UNDER_M: f32
 det::layer::layer_for	pub fn layer_for<'a>(_: &NavGrid, _: Option<&'a TunnelLayer>, _: Profile, _: u8) -> Option<&'a TunnelLayer>
+det::layer::octile_cm	pub fn octile_cm(_: i64, _: i64, _: i64, _: i64, _: i64) -> u32
 det::layer::octile_m	pub fn octile_m(_: f32, _: f32, _: f32, _: f32, _: f32) -> u32
 det::layers	pub mod layers
 det::layers::DEFAULT_TILE_MM	pub const DEFAULT_TILE_MM: i32
@@ -1963,6 +2518,7 @@ det::navmesh::NavMesh impl Debug	derive(Debug)
 det::navmesh::NavMesh impl Default	derive(Default)
 det::navmesh::NavMesh::bake	pub fn bake(_: &BakeParts) -> Result<NavMesh, BakeError>
 det::navmesh::NavMesh::bake_id	pub fn bake_id(&self) -> u64
+det::navmesh::NavMesh::bake_id_for	pub fn bake_id_for(_: &BakeParts) -> u64
 det::navmesh::NavMesh::describe	pub fn describe(&self) -> String
 det::navmesh::NavMesh::extent_m	pub fn extent_m(&self) -> f32
 det::navmesh::NavMesh::find_path	pub fn find_path(&self, _: [f32; 3], _: [f32; 3], _: &MeshAgent) -> Option<MeshPlan>
@@ -2023,6 +2579,15 @@ det::region_graph::RegionGraph::generation	pub fn generation(&self) -> u64
 det::region_graph::RegionGraph::repair	pub fn repair(&mut self, _: &NavGrid, _: &[u32]) -> usize
 det::region_graph::RegionGraph::sync	pub fn sync(&mut self, _: &NavGrid) -> usize
 det::requests	pub mod requests
+det::requests::LayeredQuery	pub struct LayeredQuery { pub from: [f32; 2], pub from_tunnel: Option<u32>, pub to: [f32; 2], pub goal_tunnel: Option<u32>, pub profile: Profile, pub tunnel_pct: u32, pub size_limit: Option<u8> }
+det::requests::LayeredQuery impl Clone	derive(Clone)
+det::requests::LayeredQuery impl Copy	derive(Copy)
+det::requests::LayeredQuery impl Debug	derive(Debug)
+det::requests::LayeredQuery impl PartialEq	derive(PartialEq)
+det::requests::LayeredQuery::new	pub const fn new(_: [f32; 2], _: [f32; 2], _: Profile) -> Self
+det::requests::LayeredQuery::with_size_limit	pub const fn with_size_limit(mut self, _: u8) -> Self
+det::requests::LayeredQuery::with_tunnel_pct	pub const fn with_tunnel_pct(mut self, _: u32) -> Self
+det::requests::LayeredQuery::with_tunnels	pub const fn with_tunnels(mut self, _: Option<u32>, _: Option<u32>) -> Self
 det::requests::MAX_CACHED_ROUTES	pub const MAX_CACHED_ROUTES: usize
 det::requests::NO_PLAN_WORK	pub const NO_PLAN_WORK: i64
 det::requests::PathRequests	pub struct PathRequests { .. }
@@ -2038,7 +2603,9 @@ det::requests::PathRequests::poll	pub fn poll(&mut self, _: Ticket) -> Poll
 det::requests::PathRequests::ready	pub fn ready(&self) -> usize
 det::requests::PathRequests::region_graph	pub fn region_graph(&self) -> &RegionGraph
 det::requests::PathRequests::request	pub fn request(&mut self, _: u32, _: [f32; 2], _: [f32; 2], _: Profile) -> Ticket
+det::requests::PathRequests::request_layered	pub fn request_layered(&mut self, _: u32, _: LayeredQuery) -> Ticket
 det::requests::PathRequests::serve	pub fn serve(&mut self, _: &NavGrid, _: &mut Scratch)
+det::requests::PathRequests::serve_layered	pub fn serve_layered(&mut self, _: &NavGrid, _: Option<&TunnelLayer>, _: &mut Scratch)
 det::requests::PathRequests::set_settings	pub fn set_settings(&mut self, _: RequestSettings)
 det::requests::PathRequests::settings	pub fn settings(&self) -> &RequestSettings
 det::requests::PathRequests::state_hash	pub fn state_hash(&self) -> u64
@@ -2104,13 +2671,59 @@ det::search::Scratch	pub struct Scratch { .. }
 det::search::Scratch impl Clone	impl Clone for Scratch
 det::search::Scratch impl Debug	derive(Debug)
 det::search::Scratch impl Default	derive(Default)
+det::search::SearchJob	pub struct SearchJob { .. }
+det::search::SearchJob impl Clone	derive(Clone)
+det::search::SearchJob impl Debug	derive(Debug)
+det::search::SearchJob impl Eq	derive(Eq)
+det::search::SearchJob impl PartialEq	derive(PartialEq)
+det::search::SearchJob::adopt_mask_clock	pub fn adopt_mask_clock(&mut self, _: u32)
+det::search::SearchJob::from_snapshot	pub fn from_snapshot(_: &NavGrid, _: &SearchSnapshot) -> Result<SearchJob, SnapshotError>
+det::search::SearchJob::resume	pub fn resume(mut self, _: &NavGrid, _: u32) -> SearchStatus
+det::search::SearchJob::saw	pub fn saw(&self, _: u32) -> bool
+det::search::SearchJob::snapshot	pub fn snapshot(&self) -> SearchSnapshot
+det::search::SearchJob::spent	pub fn spent(&self) -> u32
+det::search::SearchJob::start	pub fn start(_: &NavGrid, _: Profile, _: u32, _: u32, _: u32) -> SearchStatus
+det::search::SearchSnapshot	pub struct SearchSnapshot { pub start: u32, pub goal: u32, pub profile: u8, pub width: u32, pub height: u32, pub g: Vec<u32>, pub parent: Vec<u32>, pub seen: Vec<u8>, pub closed: Vec<u8>, pub open: Vec<[u32; 3]>, pub phase: u8, pub expand_cell: u32, pub expand_g: u32, pub spent: u32, pub mask_clock: u32, pub link_stamp: u64, pub area_diag: Option<u32> }
+det::search::SearchSnapshot impl Clone	derive(Clone)
+det::search::SearchSnapshot impl Debug	derive(Debug)
+det::search::SearchSnapshot impl Deserialize	derive(Deserialize)
+det::search::SearchSnapshot impl Eq	derive(Eq)
+det::search::SearchSnapshot impl PartialEq	derive(PartialEq)
+det::search::SearchSnapshot impl Serialize	derive(Serialize)
+det::search::SearchStatus	pub enum SearchStatus { Finished { cells: Vec<u32>, expansions: u32 }, Paused(SearchJob), Exhausted { expansions: u32 }, Invalid }
+det::search::SearchStatus impl Clone	derive(Clone)
+det::search::SearchStatus impl Debug	derive(Debug)
+det::search::SearchStatus impl Eq	derive(Eq)
+det::search::SearchStatus impl PartialEq	derive(PartialEq)
+det::search::SnapshotError	pub enum SnapshotError { Shape, Index }
+det::search::SnapshotError impl Clone	derive(Clone)
+det::search::SnapshotError impl Copy	derive(Copy)
+det::search::SnapshotError impl Debug	derive(Debug)
+det::search::SnapshotError impl Eq	derive(Eq)
+det::search::SnapshotError impl PartialEq	derive(PartialEq)
 det::search::fine_expansions_for	pub fn fine_expansions_for(_: usize, _: usize) -> u32
 det::search::octile	pub fn octile(_: &NavGrid, _: u32, _: u32) -> u32
 det::search::path_tick_budget_for	pub fn path_tick_budget_for(_: usize, _: usize) -> i64
 det::search::plan	pub fn plan(_: &NavGrid, _: &mut Scratch, _: Profile, _: [f32; 2], _: [f32; 2]) -> Option<Plan>
 det::search::plan_layered	pub fn plan_layered(_: &NavGrid, _: Option<&TunnelLayer>, _: &mut Scratch, _: Profile, _: [f32; 2], _: Option<u32>, _: [f32; 2], _: Option<u32>, _: u32) -> Option<Plan>
 det::tunnel_bake	pub mod tunnel_bake
+det::tunnel_bake::CookedTunnelNavBake	pub struct CookedTunnelNavBake { .. }
+det::tunnel_bake::CookedTunnelNavBake impl Clone	derive(Clone)
+det::tunnel_bake::CookedTunnelNavBake impl Debug	derive(Debug)
+det::tunnel_bake::CookedTunnelNavBake impl TunnelNavBake	impl TunnelNavBake for CookedTunnelNavBake
+det::tunnel_bake::CookedTunnelNavBake::from_bytes	pub fn from_bytes(_: Option<Vec<u8>>, _: TunnelNavMeshBake) -> Self
+det::tunnel_bake::CookedTunnelNavBake::from_dir	pub fn from_dir(_: &Path, _: &str, _: TunnelNavMeshBake) -> Self
+det::tunnel_bake::CookedTunnelNavBake::resolve	pub fn resolve(&self, _: &SampledLayout, _: Option<&TerrainSampler>) -> Option<(Arc<NavMesh>, bool)>
+det::tunnel_bake::CookedTunnelNavBake::with_fallback	pub fn with_fallback(mut self, _: bool) -> Self
+det::tunnel_bake::CookedTunnelNavError	pub enum CookedTunnelNavError { NoTerrain, InvalidBytes, BakeIdMismatch { cooked: u64, expected: u64 } }
+det::tunnel_bake::CookedTunnelNavError impl Clone	derive(Clone)
+det::tunnel_bake::CookedTunnelNavError impl Copy	derive(Copy)
+det::tunnel_bake::CookedTunnelNavError impl Debug	derive(Debug)
+det::tunnel_bake::CookedTunnelNavError impl Eq	derive(Eq)
+det::tunnel_bake::CookedTunnelNavError impl Error	derive(Error)
+det::tunnel_bake::CookedTunnelNavError impl PartialEq	derive(PartialEq)
 det::tunnel_bake::NavTunnelsState	pub type NavTunnelsState = TunnelsState<NavMesh>
+det::tunnel_bake::TUNNEL_NAVMESH_FILE	pub const TUNNEL_NAVMESH_FILE: &str
 det::tunnel_bake::TunnelNavMeshBake	pub struct TunnelNavMeshBake { pub hover_cliff: f32 }
 det::tunnel_bake::TunnelNavMeshBake impl Clone	derive(Clone)
 det::tunnel_bake::TunnelNavMeshBake impl Copy	derive(Copy)
@@ -2118,8 +2731,14 @@ det::tunnel_bake::TunnelNavMeshBake impl Debug	derive(Debug)
 det::tunnel_bake::TunnelNavMeshBake impl Default	impl Default for TunnelNavMeshBake
 det::tunnel_bake::TunnelNavMeshBake impl PartialEq	derive(PartialEq)
 det::tunnel_bake::TunnelNavMeshBake impl TunnelNavBake	impl TunnelNavBake for TunnelNavMeshBake
+det::tunnel_bake::TunnelNavMeshBake::cook_bytes	pub fn cook_bytes(&self, _: &SampledLayout, _: Option<&TerrainSampler>) -> Option<Vec<u8>>
+det::tunnel_bake::TunnelNavMeshBake::cook_to_dir	pub fn cook_to_dir(&self, _: &Path, _: &str, _: &SampledLayout, _: Option<&TerrainSampler>) -> Result<Option<u64>, std::io::Error>
+det::tunnel_bake::TunnelNavMeshBake::expected_bake_id	pub fn expected_bake_id(&self, _: &SampledLayout, _: Option<&TerrainSampler>) -> Option<u64>
+det::tunnel_bake::TunnelNavMeshBake::load_cooked_verified	pub fn load_cooked_verified(&self, _: &[u8], _: &SampledLayout, _: Option<&TerrainSampler>) -> Result<NavMesh, CookedTunnelNavError>
 det::tunnel_bake::TunnelNavMeshBake::parts	pub fn parts(&self, _: &SampledLayout, _: Option<&TerrainSampler>) -> Option<BakeParts>
+det::tunnel_bake::load_cooked_tunnel_navmesh_bytes	pub fn load_cooked_tunnel_navmesh_bytes(_: &Path, _: &str) -> Option<Vec<u8>>
 det::tunnel_bake::navmesh_ground	pub fn navmesh_ground(_: &TerrainSampler, _: f32) -> GroundRaster
+det::tunnel_bake::tunnel_navmesh_path	pub fn tunnel_navmesh_path(_: &Path, _: &str) -> PathBuf
 det::walls	pub mod walls
 det::walls::segments_from_grid_window	pub fn segments_from_grid_window(_: &NavGrid, _: Profile, _: [f32; 2], _: f32, _: &mut Vec<OrcaSegment>)
 det_view	pub mod det_view
@@ -2129,6 +2748,9 @@ det_view::DetAgentsView impl Debug	derive(Debug)
 det_view::DetAgentsView impl Default	derive(Default)
 det_view::DetAgentsView impl Resource	derive(Resource)
 det_view::DetAgentsView::publish	pub fn publish(&mut self, _: u64, _: &DetAgents)
+det_view::DetFlightQuery	pub use DetFlightQuery
+det_view::DetFlightQueryError	pub use DetFlightQueryError
+det_view::DetFlightView	pub use DetFlightView
 det_view::DetFlowView	pub struct DetFlowView { .. }
 det_view::DetFlowView impl Clone	impl Clone for DetFlowView
 det_view::DetFlowView impl Debug	derive(Debug)
@@ -2162,9 +2784,80 @@ det_view::FlowQueryKind impl Debug	derive(Debug)
 det_view::FlowQueryKind impl Eq	derive(Eq)
 det_view::FlowQueryKind impl PartialEq	derive(PartialEq)
 det_view::FlowQueryKind impl Serialize	derive(Serialize)
+dials	pub mod dials
+dials::NavDialCopy	pub struct NavDialCopy { .. }
+dials::NavDialCopy impl Resource	derive(Resource)
+dials::apply_nav_dials	pub fn apply_nav_dials(_: Option<Res<SharedTune>>, _: Option<ResMut<NavDialCopy>>, _: Query<&mut NavAgent>)
+dials::install	pub fn install(_: &mut World)
+dials::seed	pub fn seed(_: &mut TuneSet) -> Result<(), TuneError>
+flight	pub mod flight
+flight::FlightAgent	pub use FlightAgent
+flight::FlightAgentId	pub use FlightAgentId
+flight::FlightAgentParams	pub use FlightAgentParams
+flight::FlightAgentState	pub use FlightAgentState
+flight::FlightCrowd	pub use FlightCrowd
+flight::FlightCrowdConfig	pub use FlightCrowdConfig
+flight::FlightCrowdError	pub use FlightCrowdError
+flight::FlightCrowdStats	pub use FlightCrowdStats
+flight::FlightHandoffEvent	pub use FlightHandoffEvent
+flight::FlightHandoffGenParams	pub use FlightHandoffGenParams
+flight::FlightHandoffKind	pub use FlightHandoffKind
+flight::FlightHandoffLink	pub use FlightHandoffLink
+flight::FlightHandoffPhase	pub use FlightHandoffPhase
+flight::FlightNavParams	pub use FlightNavParams
+flight::FlightNavPlugin	pub use FlightNavPlugin
+flight::FlightNavStep	pub use FlightNavStep
+flight::FlightNoFlyVolume	pub use FlightNoFlyVolume
+flight::FlightQueryConstraints	pub use FlightQueryConstraints
+flight::FlightQueryId	pub use FlightQueryId
+flight::FlightQueryOutcome	pub use FlightQueryOutcome
+flight::FlightQueryQueue	pub use FlightQueryQueue
+flight::FlightRoute	pub use FlightRoute
+flight::FlightTileCache	pub use FlightTileCache
+flight::MAX_FLIGHT_CROWD_AGENTS	pub use MAX_FLIGHT_CROWD_AGENTS
+flight::MAX_FLIGHT_HANDOFF_LINKS	pub use MAX_FLIGHT_HANDOFF_LINKS
+flight::MAX_FLIGHT_NEIGHBOURS	pub use MAX_FLIGHT_NEIGHBOURS
+flight::Orca3dPlane	pub use Orca3dPlane
+flight::Orca3dScratch	pub use Orca3dScratch
+flight::ResolvedHandoffLink	pub use ResolvedHandoffLink
+flight::crowd	pub mod crowd
+flight::crowd::FlightAgent	pub use FlightAgent
+flight::crowd::FlightAgentId	pub use FlightAgentId
+flight::crowd::FlightAgentParams	pub use FlightAgentParams
+flight::crowd::FlightAgentState	pub use FlightAgentState
+flight::crowd::FlightCrowd	pub use FlightCrowd
+flight::crowd::FlightCrowdConfig	pub use FlightCrowdConfig
+flight::crowd::FlightCrowdError	pub use FlightCrowdError
+flight::crowd::FlightCrowdStats	pub use FlightCrowdStats
+flight::crowd::FlightHandoffEvent	pub use FlightHandoffEvent
+flight::crowd::FlightHandoffPhase	pub use FlightHandoffPhase
+flight::crowd::FlightNavPlugin	pub use FlightNavPlugin
+flight::crowd::FlightNavStep	pub use FlightNavStep
+flight::crowd::MAX_FLIGHT_CROWD_AGENTS	pub use MAX_FLIGHT_CROWD_AGENTS
+flight::crowd::MAX_FLIGHT_NEIGHBOURS	pub use MAX_FLIGHT_NEIGHBOURS
+flight::generate_flight_handoffs	pub use generate_flight_handoffs
+flight::handoff	pub mod handoff
+flight::handoff::FlightHandoffGenParams	pub use FlightHandoffGenParams
+flight::handoff::FlightHandoffKind	pub use FlightHandoffKind
+flight::handoff::FlightHandoffLink	pub use FlightHandoffLink
+flight::handoff::MAX_FLIGHT_HANDOFF_LINKS	pub use MAX_FLIGHT_HANDOFF_LINKS
+flight::handoff::ResolvedHandoffLink	pub use ResolvedHandoffLink
+flight::handoff::generate_flight_handoffs	pub use generate_flight_handoffs
+flight::handoff::resolve_handoff_links	pub use resolve_handoff_links
+flight::mm_to_vec3	pub use mm_to_vec3
+flight::orca3d	pub mod orca3d
+flight::orca3d::Orca3dPlane	pub use Orca3dPlane
+flight::orca3d::Orca3dScratch	pub use Orca3dScratch
+flight::orca3d::orca_velocity_3d	pub use orca_velocity_3d
+flight::orca3d::orca_velocity_3d_with_scratch	pub use orca_velocity_3d_with_scratch
+flight::orca_velocity_3d	pub use orca_velocity_3d
+flight::orca_velocity_3d_with_scratch	pub use orca_velocity_3d_with_scratch
+flight::resolve_handoff_links	pub use resolve_handoff_links
+flight::vec3_to_mm	pub use vec3_to_mm
 formation_heading	pub fn formation_heading(_: Vec3, _: Vec3, _: Option<Vec3>) -> Vec3
 formation_offset_world	pub fn formation_offset_world(_: Vec3, _: Vec3, _: Vec3) -> Vec3
 generate_clear_links	pub fn generate_clear_links(_: &NavMesh, _: &NavLinkGenParams, _: &[[Vec3; 3]]) -> Result<(Vec<OffMeshLink>, usize), NavLinkError>
+generate_flight_handoffs	pub fn generate_flight_handoffs(_: &NavMesh, _: &FlightTileCache, _: &FlightHandoffGenParams) -> Vec<FlightHandoffLink>
 generate_links	pub fn generate_links(_: &NavMesh, _: &NavLinkGenParams, _: impl FnMut(&NavLinkCandidate) -> bool) -> Result<Vec<OffMeshLink>, NavLinkError>
 lanes	pub mod lanes
 lanes::MAX_LANE_AGENTS	pub use MAX_LANE_AGENTS
@@ -2251,6 +2944,7 @@ mesh::NavPoly	pub use NavPoly
 mesh::OffMeshLink	pub use OffMeshLink
 mesh::Portal	pub use Portal
 migrate_nav_lanes	pub fn migrate_nav_lanes(_: &str) -> Result<String, NavLaneError>
+mm_to_vec3	pub fn mm_to_vec3(_: [i32; 3]) -> Vec3
 nav_cell_id	pub fn nav_cell_id(_: CellCoord) -> u64
 nav_lanes_migration_sources	pub fn nav_lanes_migration_sources() -> Vec<u32>
 nav_lanes_schema_fingerprint	pub fn nav_lanes_schema_fingerprint() -> String
@@ -2263,6 +2957,8 @@ obstacle::NavObstacles	pub use NavObstacles
 orca	pub mod orca
 orca::orca_velocity	pub fn orca_velocity(_: Vec3, _: Vec3, _: Vec3, _: f32, _: f32, _: f32, _: &[(Vec3, Vec3, f32)]) -> Vec3
 orca::orca_velocity_with_step	pub fn orca_velocity_with_step(_: Vec3, _: Vec3, _: Vec3, _: f32, _: f32, _: f32, _: f32, _: &[(Vec3, Vec3, f32)]) -> Vec3
+orca_velocity_3d	pub fn orca_velocity_3d(_: Vec3, _: Vec3, _: Vec3, _: f32, _: f32, _: f32, _: f32, _: &[(Vec3, Vec3, f32)], _: &[Orca3dPlane]) -> Vec3
+orca_velocity_3d_with_scratch	pub fn orca_velocity_3d_with_scratch(_: &mut Orca3dScratch, _: Vec3, _: Vec3, _: Vec3, _: f32, _: f32, _: f32, _: f32, _: &[(Vec3, Vec3, f32)], _: &[Orca3dPlane]) -> Vec3
 origin	pub mod origin
 origin::NavOriginPlugin	pub use NavOriginPlugin
 paint_triangle_areas	pub fn paint_triangle_areas(_: &[[regia_core::math::Vec3; 3]], _: &[u8], _: &[NavAreaVolume], _: f32) -> Vec<u8>
@@ -2283,6 +2979,7 @@ region_queue::NavRegionQueue	pub use NavRegionQueue
 region_queue::NavRegionStats	pub use NavRegionStats
 region_queue::NavRegionStep	pub use NavRegionStep
 region_queue::apply_nav_regions	pub use apply_nav_regions
+resolve_handoff_links	pub fn resolve_handoff_links(_: &[FlightHandoffLink], _: &NavMesh, _: &FlightTileCache) -> Vec<ResolvedHandoffLink>
 stream_gate	pub mod stream_gate
 stream_gate::NAV_GATE	pub use NAV_GATE
 stream_gate::NavStreamPlugin	pub use NavStreamPlugin
@@ -2313,6 +3010,7 @@ tile_cache::NavTileUpdate	pub use NavTileUpdate
 tile_cache::nav_cell_migration_sources	pub fn nav_cell_migration_sources() -> Vec<u32>
 tile_cache::nav_cell_schema_fingerprint	pub fn nav_cell_schema_fingerprint() -> String
 validate_links	pub fn validate_links(_: &[OffMeshLink]) -> Result<(), NavLinkError>
+vec3_to_mm	pub fn vec3_to_mm(_: Vec3) -> [i32; 3]
 walk	pub mod walk
 walk::CapsuleWalkSettings	pub use CapsuleWalkSettings
 walk::StairDirection	pub use StairDirection

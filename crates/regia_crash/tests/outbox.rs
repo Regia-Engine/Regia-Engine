@@ -458,6 +458,84 @@ fn a_private_key_block_is_never_split_across_parts() {
     }
 }
 
+/// Flushes `bytes` as one finished log at the smallest cap and returns what was sent.
+fn flush_small(tag: &str, bytes: &[u8]) -> String {
+    let dir = unique_temp_dir(tag);
+    let log = dir.join("2026-11-17_17-00-00.log");
+    std::fs::write(&log, bytes).expect("log");
+    let settings = OutboxSettings {
+        part_cap: 4096,
+        max_parts_per_flush: 1000,
+        ..OutboxSettings::default()
+    };
+    let mut fake = Fake::default();
+    let mut outbox = Outbox::open(ledger(&dir), settings);
+    let flush = outbox.flush(&reporter(), &sources(&[&log], None), &mut fake);
+    assert_eq!(flush.failed, 0, "{flush:?}");
+    assert_eq!(outbox.ledger().rows[0].confirmed, bytes.len() as u64);
+    for got in &fake.got {
+        assert!(got.body.len() <= 4096, "{}", got.name);
+    }
+    String::from_utf8(concat(&fake.got)).expect("utf8")
+}
+
+/// A part whose scrubbed text outgrows the cap is cut again, and that cut must not land inside a
+/// private-key block either, wherever the block sits in the part.
+#[test]
+fn a_part_shrunk_to_the_cap_is_never_cut_inside_a_key_block() {
+    for lead in [0usize, 200, 1000] {
+        let mut log = Vec::new();
+        if lead > 0 {
+            // Every invalid byte is three bytes after scrubbing.
+            log.extend(std::iter::repeat_n(0xffu8, lead));
+            log.push(b'\n');
+        }
+        log.extend(b"-----BEGIN PRIVATE KEY-----\n");
+        for _ in 0..40 {
+            log.extend(b"MIIEpAIBAAKCAQEAzSECRETSECRETSECRETSECRETSECRETSECRETSECRET\n");
+        }
+        log.extend(b"-----END PRIVATE KEY-----\n");
+        log.extend(std::iter::repeat_n(0xffu8, 4000 - log.len()));
+        log.extend(b"\nafter the key\n");
+        let all = flush_small("outbox-key-shrink", &log);
+        assert!(
+            !all.contains("SECRET"),
+            "lead {lead}: key material left the machine"
+        );
+        assert!(all.contains("[redacted]"), "lead {lead}");
+        assert!(all.ends_with("after the key\n"), "lead {lead}");
+    }
+}
+
+/// A line longer than the cap is cut anywhere, so the cut can fall in the BEGIN marker itself.
+#[test]
+fn a_cut_inside_the_begin_marker_keeps_the_key_block_whole() {
+    let marker = "-----BEGIN RSA PRIVATE KEY-----";
+    for inside in 1..marker.len() {
+        let mut log = "z".repeat(4096 - inside);
+        log.push_str(marker);
+        log.push_str(&"\\nMIIEpAIBAAKSECRETSECRETSECRET".repeat(30));
+        log.push_str("\\n-----END RSA PRIVATE KEY-----\nafter the key\n");
+        let all = flush_small("outbox-key-marker", log.as_bytes());
+        assert!(
+            !all.contains("SECRET"),
+            "{inside} marker bytes: key material left the machine"
+        );
+        assert!(all.ends_with("[redacted]\nafter the key\n"), "{inside}: {all}");
+    }
+}
+
+/// `private_key=` in front of a block takes the first word of the BEGIN line for its value; the
+/// rest of the block still goes.
+#[test]
+fn a_key_block_after_a_secret_key_name_is_hidden_whole() {
+    let body = "MIIEvQIBADANBgkqSECRETSECRETSECRET\n".repeat(4);
+    let log =
+        format!("before\nprivate_key=-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\nafter\n");
+    let all = flush_small("outbox-key-named", log.as_bytes());
+    assert_eq!(all, "before\nprivate_key=[redacted]\nafter\n");
+}
+
 #[test]
 fn the_live_log_holds_its_unfinished_last_line() {
     let dir = unique_temp_dir("outbox-live");
@@ -679,5 +757,41 @@ fn ki_cr_003_allowlist_drops_embedded_and_nested_unlisted_payload() {
     assert!(uploaded.contains("code=kv"), "{uploaded}");
     assert!(uploaded.contains("\"code\":\"lp\""), "{uploaded}");
     assert!(uploaded.contains("t=1"), "{uploaded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The field filter walks nested values: a log line nested deeper than any real one is dropped, not followed to
+/// the end of the upload thread's stack.
+#[test]
+fn a_deeply_nested_payload_line_is_dropped_without_overflowing_the_stack() {
+    let dir = unique_temp_dir("outbox-nesting");
+    regia_test_utils::write_atomic(
+        &dir.join("sanitized-payload.manifest"),
+        br#"(
+    version: 1,
+    policy: "regia.recovery.privacy",
+    sanitized: true,
+    allowed_fields: ["msg", "code"],
+    crash_logs: [],
+)
+"#,
+    )
+    .expect("write manifest");
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let log = dir.join("2026-11-17_19-00-00.log");
+    let deep = nested(20_000);
+    append(
+        &log,
+        &format!(
+            "{{\"msg\":{}}}\n{{\"msg\":{deep}}}\nmsg={{\"msg\":{deep}}} code=token\ncode=after\n",
+            nested(40)
+        ),
+    );
+    let mut fake = Fake::default();
+    let mut outbox = Outbox::open(ledger(&dir), OutboxSettings::default());
+    let flush = outbox.flush(&reporter(), &sources(&[&log], Some(&dir)), &mut fake);
+    assert_eq!(flush.failed, 0, "{flush:?}");
+    let uploaded = String::from_utf8(concat(&fake.got)).expect("utf8");
+    assert_eq!(uploaded, format!("{{\"msg\":{}}}\ncode=after\n", nested(40)));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -553,23 +553,87 @@ impl UiAccessibility {
     }
 }
 
+/// Whether the UI follows the OS accessibility settings ([`regia_platform::OsAccessibility`],
+/// ADR-16831): on by default, and when the resource is absent. Off leaves only the player's own
+/// choices. The framework copies `GameSettings.accessibility.follow_os` into it.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowOsAccessibility(pub bool);
+
+impl Default for FollowOsAccessibility {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+/// The accessibility settings in force: the player's choices together with the OS settings the UI
+/// follows (ADR-16831). High contrast and reduced motion are on when either asks for them; the two
+/// text sizes multiply. Not following the OS leaves the player's choices alone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectiveAccessibility {
+    /// The text size multiplier, within [`UiAccessibility::MIN_TEXT_SCALE`]..=
+    /// [`UiAccessibility::MAX_TEXT_SCALE`].
+    pub text_scale: f32,
+    /// Animations jump to their end value.
+    pub reduced_motion: bool,
+    /// Themes pick their high-contrast colors.
+    pub high_contrast: bool,
+}
+
+impl EffectiveAccessibility {
+    /// Combines the player's choices with the OS settings (`None`: the OS is not followed).
+    #[must_use]
+    pub fn new(access: &UiAccessibility, os: Option<&regia_platform::OsAccessibilitySettings>) -> Self {
+        let os = os.copied().unwrap_or_default().sanitized();
+        Self {
+            text_scale: combined_text_scale(access, os.text_factor()),
+            reduced_motion: access.reduced_motion || os.wants_reduced_motion(),
+            high_contrast: access.high_contrast || os.wants_high_contrast(),
+        }
+    }
+
+    /// The settings in force in `world` right now.
+    #[must_use]
+    pub fn of(world: &World) -> Self {
+        let access = world
+            .get_resource::<UiAccessibility>()
+            .copied()
+            .unwrap_or_default();
+        let follow = world
+            .get_resource::<FollowOsAccessibility>()
+            .copied()
+            .unwrap_or_default();
+        let os = world
+            .get_resource::<regia_platform::OsAccessibility>()
+            .filter(|_| follow.0)
+            .map(regia_platform::OsAccessibility::current);
+        Self::new(&access, os.as_ref())
+    }
+}
+
+/// The player's text size times the OS one, limited to the range the UI accepts.
+fn combined_text_scale(access: &UiAccessibility, os: f32) -> f32 {
+    (access.effective_text_scale() * os)
+        .clamp(UiAccessibility::MIN_TEXT_SCALE, UiAccessibility::MAX_TEXT_SCALE)
+}
+
 /// `PreUpdate`: applies [`UiAccessibility::text_scale`] to the text system, times the OS text size
-/// ([`regia_platform::SystemTextScale`]: Android's font size setting, 1 elsewhere) and limited to
+/// ([`regia_platform::SystemTextScale`]) while [`FollowOsAccessibility`] is on, and limited to
 /// [`UiAccessibility::MIN_TEXT_SCALE`]..=[`UiAccessibility::MAX_TEXT_SCALE`] (ADR-4932). A change
 /// bumps the localization generation, which every text cache key and the layout dirty check already
 /// follow, so all text re-measures and re-lays out on the next layout pass.
 pub fn apply_ui_accessibility(
     access: Res<UiAccessibility>,
     system: Option<Res<regia_platform::SystemTextScale>>,
+    follow: Option<Res<FollowOsAccessibility>>,
     mut text: ResMut<crate::text::TextSystem>,
     mut loc: ResMut<crate::localization::Localization>,
 ) {
     let os = system
+        .filter(|_| follow.is_none_or(|follow| follow.0))
         .map(|s| s.0)
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or(1.0);
-    let wanted = (access.effective_text_scale() * os)
-        .clamp(UiAccessibility::MIN_TEXT_SCALE, UiAccessibility::MAX_TEXT_SCALE);
+    let wanted = combined_text_scale(&access, os);
     if text.text_scale != wanted {
         text.text_scale = wanted;
         loc.generation.0 += 1;
@@ -666,18 +730,22 @@ fn pick_startup_window(primary: Option<Entity>, windows: impl Iterator<Item = En
         .or_else(|| all.into_iter().min_by_key(|e| e.to_bits()))
 }
 
-/// `PreUpdate`: follow resize / scale-factor messages, then reconcile with the live surface config.
+/// `PreUpdate`: follow the primary window's resize / scale-factor messages (every window's when none
+/// is marked primary), then reconcile with the live surface config.
 pub fn track_window_size(
     mut scales: ResMut<UiScales>,
     mut resized: MessageReader<regia_platform::WindowResized>,
     mut sf: MessageReader<regia_platform::WindowScaleFactorChanged>,
+    primary: Query<Entity, With<regia_platform::PrimaryWindow>>,
     surfaces: Option<Res<regia_render::WindowSurfaces>>,
+    virtual_ui: Option<Res<regia_render::VirtualUiPixels>>,
 ) {
     let _span = tracing::debug_span!("track_window_size").entered();
-    for e in resized.read() {
+    let ours = |window: Entity| primary.is_empty() || primary.contains(window);
+    for e in resized.read().filter(|e| ours(e.window)) {
         scales.window_size = [e.width as f32, e.height as f32];
     }
-    for e in sf.read() {
+    for e in sf.read().filter(|e| ours(e.window)) {
         scales.scale_factor = e.scale_factor;
     }
     // Surface config wins: layout must match the texture the overlay actually samples into.
@@ -690,6 +758,15 @@ pub fn track_window_size(
         if scales.window_size != size {
             scales.window_size = size;
         }
+    }
+    // A pixel-perfect project that draws UI into the virtual target lays out at that size.
+    // The resource is absent (or `None`) for window UI, which keeps the surface size above.
+    if let Some(virtual_ui) = virtual_ui.as_ref()
+        && let Some([width, height]) = virtual_ui.size
+        && width > 0
+        && height > 0
+    {
+        scales.window_size = [width as f32, height as f32];
     }
 }
 
@@ -916,5 +993,34 @@ mod tests {
             ScaleMode::ConstantPhysicalSize,
             "a mode the game set stays"
         );
+    }
+
+    #[test]
+    fn another_windows_size_and_scale_leave_the_ui_alone() {
+        use regia_platform::{PrimaryWindow, WindowResized, WindowScaleFactorChanged};
+        let mut app = App::new();
+        app.insert_resource(UiScales {
+            window_size: [1280.0, 720.0],
+            scale_factor: 1.0,
+        })
+        .add_message::<WindowResized>()
+        .add_message::<WindowScaleFactorChanged>()
+        .add_systems(Update, track_window_size);
+        let primary = app.world_mut().spawn(PrimaryWindow).id();
+        let second = app.world_mut().spawn_empty().id();
+        let mut send = |window: Entity, width: u32, height: u32, scale_factor: f64| {
+            let world = app.world_mut();
+            world.write_message(WindowResized {
+                window,
+                width,
+                height,
+            });
+            world.write_message(WindowScaleFactorChanged { window, scale_factor });
+            app.update();
+            let scales = app.world().resource::<UiScales>();
+            (scales.window_size, scales.scale_factor)
+        };
+        assert_eq!(send(second, 640, 480, 2.0), ([1280.0, 720.0], 1.0));
+        assert_eq!(send(primary, 1920, 1080, 1.5), ([1920.0, 1080.0], 1.5));
     }
 }

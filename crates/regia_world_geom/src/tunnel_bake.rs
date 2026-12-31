@@ -1719,6 +1719,14 @@ pub const FILES: [&str; 7] = [
     "report.json",
 ];
 
+/// The folder in the bake's folder that [`bake_to_dir`] writes the new files into. A folder of this name is
+/// an unfinished bake and holds no set.
+pub const STAGING_DIR: &str = "bake.partial";
+
+/// The name [`STAGING_DIR`] takes once every file in it is written: a whole new set whose files
+/// [`finish_bake_dir`] still has to move into place.
+pub const READY_DIR: &str = "bake.ready";
+
 /// Why [`bake_to_dir`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum BakeDirError {
@@ -1735,8 +1743,13 @@ pub enum BakeDirError {
     },
 }
 
-/// Bakes (strict) and writes one canonical JSON file per output ([`FILES`]), each through a temporary file and a
-/// rename. Returns the paths.
+/// Bakes (strict) and writes one canonical JSON file per output ([`FILES`]). Returns the paths.
+///
+/// The seven files are one set, so they are replaced as one: all of them are written into
+/// [`STAGING_DIR`], that folder is renamed to [`READY_DIR`], and [`finish_bake_dir`] moves them into
+/// place. A bake that fails or is killed before the rename leaves the last set untouched; one killed
+/// after it leaves the new set, which [`finish_bake_dir`] (or the next bake) puts in place. A reader
+/// calls [`finish_bake_dir`] before it opens the files.
 ///
 /// # Errors
 ///
@@ -1747,11 +1760,7 @@ pub fn bake_to_dir(
     ground: Option<&TerrainSampler>,
 ) -> Result<Vec<PathBuf>, BakeDirError> {
     let baked = bake(desc, ground, true)?;
-    let io = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| BakeDirError::Io { path, source }
-    };
-    std::fs::create_dir_all(dir).map_err(io(dir))?;
+    std::fs::create_dir_all(dir).map_err(io_at(dir))?;
     let parts: [Result<Vec<u8>, serde_json::Error>; 7] = [
         serde_json::to_vec(&baked.description),
         serde_json::to_vec(&baked.sampled),
@@ -1761,18 +1770,76 @@ pub fn bake_to_dir(
         serde_json::to_vec(&baked.nav),
         serde_json::to_vec(&baked.report),
     ];
-    let mut written = Vec::with_capacity(FILES.len());
+    finish_bake_dir(dir)?;
+    let staging = dir.join(STAGING_DIR);
+    remove_folder(&staging)?;
+    std::fs::create_dir(&staging).map_err(io_at(&staging))?;
     for (name, bytes) in FILES.iter().zip(parts) {
-        let path = dir.join(name);
+        let path = staging.join(name);
         let mut bytes = bytes.map_err(|e| BakeDirError::Io {
             path: path.clone(),
             source: std::io::Error::other(e),
         })?;
         bytes.push(b'\n');
-        let tmp = dir.join(format!("{name}.tmp"));
-        std::fs::write(&tmp, &bytes).map_err(io(&tmp))?;
-        std::fs::rename(&tmp, &path).map_err(io(&path))?;
-        written.push(path);
+        write_synced(&path, &bytes).map_err(io_at(&path))?;
     }
-    Ok(written)
+    let ready = dir.join(READY_DIR);
+    std::fs::rename(&staging, &ready).map_err(io_at(&ready))?;
+    finish_bake_dir(dir)?;
+    Ok(FILES.iter().map(|name| dir.join(name)).collect())
+}
+
+/// Puts the files of a bake that was killed after it had written its whole set ([`READY_DIR`]) into
+/// place, so `dir` holds that set. Does nothing when no such bake is there. Safe to call again after it
+/// was itself killed.
+///
+/// # Errors
+///
+/// [`BakeDirError::Io`]; the files not moved yet stay in [`READY_DIR`] for the next call.
+pub fn finish_bake_dir(dir: &Path) -> Result<(), BakeDirError> {
+    let ready = dir.join(READY_DIR);
+    if !ready.is_dir() {
+        return Ok(());
+    }
+    for name in FILES {
+        let path = dir.join(name);
+        match std::fs::rename(ready.join(name), &path) {
+            // Moved by the call that was killed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            moved => moved.map_err(io_at(&path))?,
+        }
+    }
+    remove_folder(&ready)
+}
+
+fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> BakeDirError + use<> {
+    let path = path.to_path_buf();
+    move |source| BakeDirError::Io { path, source }
+}
+
+/// Removes the folder `path` and what is in it; a missing one is fine.
+fn remove_folder(path: &Path) -> Result<(), BakeDirError> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed.map_err(io_at(path)),
+    }
+}
+
+/// Writes `bytes` and flushes them to storage, so the rename that makes the set valid does not reach
+/// the disk before its files do. A volume without a flush still holds the bytes.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    match file.sync_all() {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        synced => synced,
+    }
 }

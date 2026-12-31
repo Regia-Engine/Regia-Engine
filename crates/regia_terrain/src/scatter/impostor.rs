@@ -168,7 +168,7 @@ pub struct ImpostorCard {
     pub normal_depth: Vec<Vec<u8>>,
 }
 
-/// Per-prototype draw parameters (`ImpProto` in `impostor_common.wgsl`; 80 bytes).
+/// Per-prototype draw parameters (`ImpProto` in `impostor_common.wgsl`; 112 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ImpostorProto {
@@ -181,11 +181,23 @@ pub struct ImpostorProto {
     /// z = impostor far end, w = metallic.
     pub range: [f32; 4],
     /// x = tint variants, y = the card a leafless instance draws (atlas layer; negative: it draws
-    /// none, ADR-3146), zw unused.
+    /// none, ADR-3146), z = the material's weather response (`WeatherResponse::packed_bits`, a whole
+    /// number; 0 for the default response), w = captures per side of a card that came in a model file
+    /// (ADR-16896): its grid may be smaller than the layer's, each sample moves by its stored depth
+    /// before the blend, and the plant fades into the ground over
+    /// [`crate::scatter::impostor_import::GROUND_CONTACT_RADII`] (`0`: baked by the layer at the layer's
+    /// grid, flat lookup, no soft contact).
     pub extra: [f32; 4],
     /// RGB = the class season's tint on the leaf card, A = its density ([`crate::ScatterSeason`]; `1` for
     /// all four without a season). Rewritten on a season change; instances stay as they are.
+    /// Ignored for colour when [`Self::remap_axis`]`.w` is above 0.5; the density in A still decides
+    /// which instances keep leaves.
     pub season: [f32; 4],
+    /// xyz = season-map delta (`c' − s`), w = brightness. Zero with mode 0 keeps the multiply
+    /// (ADR-16411).
+    pub remap_delta: [f32; 4],
+    /// xyz = season-map axis `u = s / |s|²`, w = mode (`1` runs the map).
+    pub remap_axis: [f32; 4],
 }
 
 /// One instance the GPU culls and draws as an impostor (`ImpInstance` in `impostor.wgsl`;
@@ -288,7 +300,7 @@ impl ImpostorAtlas {
     }
 }
 
-fn srgb_to_linear(c: f32) -> f32 {
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.040_45 {
         c / 12.92
     } else {
@@ -310,7 +322,7 @@ fn unorm(v: f32) -> u8 {
 }
 
 /// Bilinear sample of an RGBA8 texture with wrap addressing, bytes / 255.
-fn sample_texture(t: &LabTexture, uv: [f32; 2]) -> [f32; 4] {
+pub(crate) fn sample_texture(t: &LabTexture, uv: [f32; 2]) -> [f32; 4] {
     let (w, h) = (t.width.max(1) as i64, t.height.max(1) as i64);
     // u128 so 2^31 x 2^31 x 4 cannot wrap to a small number and let the reads run past `rgba`.
     if (t.rgba.len() as u128) < (w as u128) * (h as u128) * 4 {
@@ -347,6 +359,27 @@ struct Texel {
     /// Depth toward the camera, bounding radii.
     depth: f32,
     covered: bool,
+}
+
+/// `normal` turned by the material's normal map at `uv`, or unchanged without a map or a tangent.
+pub(crate) fn mapped_normal(material: &LabMaterial, normal: Vec3, tangent: [f32; 4], uv: [f32; 2]) -> Vec3 {
+    let Some(map) = &material.normal_map else {
+        return normal;
+    };
+    let t = Vec3::new(tangent[0], tangent[1], tangent[2]);
+    if material.normal_scale == 0.0 || t.length_squared() <= 1e-8 {
+        return normal;
+    }
+    let t = (t - normal * normal.dot(t)).normalize_or(Vec3::X);
+    let bsign = if tangent[3] < 0.0 { -1.0 } else { 1.0 };
+    let bt = normal.cross(t) * bsign;
+    let s = sample_texture(map, uv);
+    let tn = Vec3::new(
+        (s[0] * 2.0 - 1.0) * material.normal_scale,
+        (s[1] * 2.0 - 1.0) * material.normal_scale,
+        s[2] * 2.0 - 1.0,
+    );
+    (t * tn.x + bt * tn.y + normal * tn.z).normalize_or(normal)
 }
 
 /// Rasterises a mesh's `parts` seen along `forward` into a `size²` orthographic image of the
@@ -453,21 +486,9 @@ fn rasterise_part(
                     [srgb_to_linear(s[0]), srgb_to_linear(s[1]), srgb_to_linear(s[2])]
                 });
                 let mut nrm = Vec3::from_array(lerp3(a.normal, b.normal, c.normal)).normalize_or(f);
-                if let Some(map) = normal_map {
+                if normal_map.is_some() {
                     let t4 = [0, 1, 2, 3].map(|k| w0 * a.tangent[k] + w1 * b.tangent[k] + w2 * c.tangent[k]);
-                    let t = Vec3::new(t4[0], t4[1], t4[2]);
-                    if t.length_squared() > 1e-8 {
-                        let t = (t - nrm * nrm.dot(t)).normalize_or(Vec3::X);
-                        let bsign = if t4[3] < 0.0 { -1.0 } else { 1.0 };
-                        let bt = nrm.cross(t) * bsign;
-                        let s = sample_texture(map, uv);
-                        let tn = Vec3::new(
-                            (s[0] * 2.0 - 1.0) * material.normal_scale,
-                            (s[1] * 2.0 - 1.0) * material.normal_scale,
-                            s[2] * 2.0 - 1.0,
-                        );
-                        nrm = (t * tn.x + bt * tn.y + nrm * tn.z).normalize_or(nrm);
-                    }
+                    nrm = mapped_normal(material, nrm, t4, uv);
                 }
                 out[o] = Texel {
                     albedo: [0, 1, 2].map(|k| colour[k] * tex[k] * part_colour[k]),
@@ -514,7 +535,7 @@ fn resolve(samples: &[Texel], ss: usize, cell: usize) -> (Vec<[f32; 4]>, Vec<[f3
 /// Fills transparent texels' colour, normal and depth from their covered neighbours (up to
 /// `passes` texels out; the rest take the image mean), so bilinear and mip filtering never
 /// pull in a meaningless background. Alpha is unchanged.
-fn dilate(albedo: &mut [[f32; 4]], nd: &mut [[f32; 4]], side: usize, passes: usize) {
+pub(crate) fn dilate(albedo: &mut [[f32; 4]], nd: &mut [[f32; 4]], side: usize, passes: usize) {
     let mut known: Vec<bool> = albedo.iter().map(|a| a[3] > 0.0).collect();
     for _ in 0..passes {
         let mut next = known.clone();
@@ -611,20 +632,46 @@ fn coverage_scale(alpha: &[f32], target: f32) -> f32 {
     hi
 }
 
-/// Bakes one capture image: `grid²` captures of `cell²`, the mip chain per capture with
-/// alpha-test coverage preserved, encoded to RGBA8.
+/// Rays per texel side of the captures the scatter layer bakes for itself.
+const LAYER_SAMPLES: usize = 2;
+
+/// Rays per texel side of a plant's own captures. A leaf in the far crown is narrower than a texel, and
+/// four rays per texel misplace enough of the crown's edge to show in the switch check.
+const PLANT_SAMPLES: usize = 4;
+
+/// Bakes one capture image: `grid²` captures of `cell²` with `samples²` rays per texel, the mip chain per
+/// capture with alpha-test coverage preserved, encoded to RGBA8.
 fn bake_card(
     parts: &[ImpostorPart<'_>],
     centre_y: f32,
     radius: f32,
     settings: &ImpostorSettings,
+    samples: usize,
+) -> ImpostorCard {
+    let cell = settings.cell as usize;
+    let centre = Vec3::new(0.0, centre_y, 0.0);
+    card_from_captures(centre_y, radius, settings, |i, j| {
+        let forward = capture_direction(i, j, settings.grid);
+        let raster = rasterise(parts, centre, radius, forward, (cell * samples) as u32);
+        let (mut albedo, mut nd) = resolve(&raster, samples, cell);
+        dilate(&mut albedo, &mut nd, cell, cell);
+        (albedo, nd)
+    })
+}
+
+/// A card from its captures at mip 0: `capture(i, j)` gives the linear albedo + coverage and the
+/// normal + depth of one capture (`cell²` texels each, transparent texels already filled from their
+/// covered neighbours). Each capture filters down on its own, so no mip mixes two view directions.
+pub(crate) fn card_from_captures(
+    centre_y: f32,
+    radius: f32,
+    settings: &ImpostorSettings,
+    mut capture: impl FnMut(u32, u32) -> (Vec<[f32; 4]>, Vec<[f32; 4]>),
 ) -> ImpostorCard {
     let grid = settings.grid as usize;
     let cell = settings.cell as usize;
     let side = grid * cell;
     let mips = settings.mip_count() as usize;
-    const SS: usize = 2;
-    let centre = Vec3::new(0.0, centre_y, 0.0);
     // Per capture, per mip: linear float images (albedo, normal-depth).
     let mut levels_albedo: Vec<Vec<[f32; 4]>> = (0..mips)
         .map(|m| vec![[0.0; 4]; (side >> m) * (side >> m)])
@@ -632,13 +679,8 @@ fn bake_card(
     let mut levels_nd: Vec<Vec<[f32; 4]>> = levels_albedo.clone();
     for j in 0..grid {
         for i in 0..grid {
-            let forward = capture_direction(i as u32, j as u32, grid as u32);
-            let raster = rasterise(parts, centre, radius, forward, (cell * SS) as u32);
-            let (mut albedo, mut nd) = resolve(&raster, SS, cell);
-            let target = coverage(&albedo.iter().map(|a| a[3]).collect::<Vec<_>>(), 1.0);
-            dilate(&mut albedo, &mut nd, cell, cell);
-            let mut level_a = albedo;
-            let mut level_n = nd;
+            let (mut level_a, mut level_n) = capture(i as u32, j as u32);
+            let target = coverage(&level_a.iter().map(|a| a[3]).collect::<Vec<_>>(), 1.0);
             let mut c = cell;
             for m in 0..mips {
                 // Write this level into the atlas at capture (i, j).
@@ -751,7 +793,9 @@ pub struct ImpostorSource<'a> {
 pub fn bake_cards(sources: &[ImpostorSource<'_>], settings: &ImpostorSettings) -> Vec<ImpostorCard> {
     let _span = tracing::info_span!("impostor_bake", cards = sources.len()).entered();
     let settings = settings.sanitized();
-    let bake = |s: &ImpostorSource<'_>| bake_card(&s.parts, s.centre_y, s.radius.max(1e-4), &settings);
+    let bake = |s: &ImpostorSource<'_>| {
+        bake_card(&s.parts, s.centre_y, s.radius.max(1e-4), &settings, LAYER_SAMPLES)
+    };
     if sources.len() < 2 {
         return sources.iter().map(bake).collect();
     }
@@ -763,10 +807,38 @@ pub fn bake_cards(sources: &[ImpostorSource<'_>], settings: &ImpostorSettings) -
     })
 }
 
+/// Bakes the captures a plant file carries: [`bake_cards`] for one source, with [`PLANT_SAMPLES`] rays per
+/// texel side. They are baked once at export, so the finer bake costs nothing at load.
+pub(crate) fn bake_plant_card(source: &ImpostorSource<'_>, settings: &ImpostorSettings) -> ImpostorCard {
+    let _span = tracing::info_span!("impostor_bake_plant", grid = settings.grid).entered();
+    bake_card(
+        &source.parts,
+        source.centre_y,
+        source.radius.max(1e-4),
+        &settings.sanitized(),
+        PLANT_SAMPLES,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scatter::rock::{RockStyle, procedural_rock};
+
+    /// The draw fades the foot of a card from a model file over the height the import documents.
+    #[test]
+    fn the_shader_uses_the_ground_contact_of_the_import() {
+        let line = format!(
+            "const IMP_GROUND_CONTACT_RADII: f32 = {:?};",
+            crate::scatter::impostor_import::GROUND_CONTACT_RADII
+        );
+        assert!(include_str!("../gpu/impostor.wgsl").contains(&line), "{line}");
+    }
+
+    #[test]
+    fn the_prototype_is_112_bytes() {
+        assert_eq!(std::mem::size_of::<ImpostorProto>(), 112);
+    }
 
     #[test]
     fn sample_texture_with_wrapping_dimensions_is_neutral() {

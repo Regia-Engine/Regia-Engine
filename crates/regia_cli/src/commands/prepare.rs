@@ -172,18 +172,30 @@ fn request_from(args: &PrepareArgs, cache_dir: PathBuf) -> PrepareRequest {
     }
 }
 
-/// The `--scene` maps, in order. With `frames`, each level is loaded and extracted; without,
-/// only its name and fingerprint are read (no device, no spawn).
+/// The `--scene` maps (or automatically discovered project maps + uncatalogued content when
+/// `--scene` is omitted on a project with `Regia.toml` or `build_info.json`), in order. With
+/// `frames`, each level is loaded and extracted and terrain/effects warm jobs are attached;
+/// without, only names and fingerprints are read (no device, no spawn).
 fn maps_of(args: &PrepareArgs, frames: bool) -> Result<Vec<PrepareMap>, String> {
-    let mut maps = Vec::with_capacity(args.scenes.len());
-    for path in &args.scenes {
-        let path = if path.is_absolute() || path.exists() {
-            path.clone()
-        } else {
-            args.project.join(path)
-        };
-        let name = scene::map_name(&args.project, &path);
-        let fingerprint = scene::fingerprint(&args.project, &path)?;
+    let scene_paths: Vec<PathBuf> = if args.scenes.is_empty() {
+        scene::discover_project_scenes(&args.project)?
+    } else {
+        args.scenes
+            .iter()
+            .map(|path| {
+                if path.is_absolute() || path.exists() {
+                    path.clone()
+                } else {
+                    args.project.join(path)
+                }
+            })
+            .collect()
+    };
+
+    let mut maps = Vec::with_capacity(scene_paths.len());
+    for path in &scene_paths {
+        let name = scene::map_name(&args.project, path);
+        let fingerprint = scene::fingerprint(&args.project, path)?;
         let mut map = PrepareMap::new(name, fingerprint);
         if frames {
             println!(
@@ -198,11 +210,63 @@ fn maps_of(args: &PrepareArgs, frames: bool) -> Result<Vec<PrepareMap>, String> 
                     None,
                 )
             );
-            map.frames.push(scene::frame_of(&args.project, &path)?);
+            let prepared = scene::load_scene(&args.project, path)?;
+            map = attach_scene_jobs(map, prepared, args.profile);
         }
         maps.push(map);
     }
+
+    if args.scenes.is_empty()
+        && let Some((name, fingerprint, prepared)) = scene::uncatalogued_project_map(&args.project, frames)?
+    {
+        let mut map = PrepareMap::new(name, fingerprint);
+        if let Some(prepared) = prepared {
+            map = attach_scene_jobs(map, prepared, args.profile);
+        }
+        maps.push(map);
+    }
+
     Ok(maps)
+}
+
+fn attach_scene_jobs(
+    mut map: PrepareMap,
+    prepared: scene::PreparedScene,
+    profile: Option<RenderProfilePreset>,
+) -> PrepareMap {
+    map.frames.push(prepared.frame);
+    if prepared.has_terrain {
+        map = map.with_job("terrain", move |device, format| {
+            let mut formats = vec![format, wgpu::TextureFormat::Rgba16Float];
+            if device.capabilities.rg11b10_renderable {
+                formats.push(wgpu::TextureFormat::Rg11b10Ufloat);
+            }
+            for registered in regia_render::pipeline_warm::registered_warm_formats() {
+                if !formats.contains(&registered) {
+                    formats.push(registered);
+                }
+            }
+            regia_terrain::warm_terrain_pipelines(device, &formats).map(drop)
+        });
+    }
+    if prepared.has_effects {
+        let vfx_profile = match profile {
+            Some(
+                RenderProfilePreset::MobileLow | RenderProfilePreset::MobileHigh | RenderProfilePreset::Deck,
+            ) => regia_vfx::VfxProfile::mobile_high(),
+            Some(RenderProfilePreset::DesktopUltra) => regia_vfx::VfxProfile::desktop_ultra(),
+            _ => regia_vfx::VfxProfile::desktop_high(),
+        };
+        map = map.with_job("vfx", move |device, format| {
+            let formats = regia_vfx::VfxGpu::warm_formats(format);
+            regia_vfx::VfxGpu::new_warmed(device, vfx_profile, &formats)
+                .map_err(|err| format!("vfx warm: {err}"))?;
+            regia_render::pipeline_warm::warm_decal_receiver(device)
+                .map_err(|err| format!("decal receiver warm: {err}"))?;
+            Ok(())
+        });
+    }
+    map
 }
 
 fn cache_dir_of(args: &PrepareArgs) -> Result<PathBuf, String> {
@@ -591,5 +655,193 @@ mod tests {
         assert_eq!(parse_target("BGRA8-SRGB").expect("target").samples, 1);
         assert!(parse_target("rgba16fx3").is_err());
         assert!(parse_target("r8").is_err());
+    }
+
+    /// KI-RN-020: `regia prepare --scene` enumerates a glTF's own materials (blend/double-sided,
+    /// unlit, transmission, thin-film, skinned), hashes the glTF JSON into the fingerprint, and
+    /// warms terrain, effects and registered/prefab spawned content.
+    #[test]
+    fn kib_scene_prewarm_content_ki_rn_020_scene_enumerates_gltf_materials_terrain_and_effects() {
+        let dir = regia_test_utils::unique_temp_dir("kib-prepare-gltf-mats");
+        std::fs::create_dir_all(dir.join("levels")).expect("levels");
+        std::fs::create_dir_all(dir.join("assets")).expect("assets");
+
+        let gltf_json = br#"{
+            "asset": {"version": "2.0"},
+            "materials": [
+                {
+                    "name": "CanopyGlass",
+                    "alphaMode": "BLEND",
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.95, 1.0, 0.4], "roughnessFactor": 0.1},
+                    "extensions": {
+                        "KHR_materials_transmission": {"transmissionFactor": 0.85},
+                        "KHR_materials_ior": {"ior": 1.5}
+                    }
+                },
+                {
+                    "name": "BeaconUnlit",
+                    "extensions": {
+                        "KHR_materials_unlit": {}
+                    }
+                },
+                {
+                    "name": "OilFilm",
+                    "pbrMetallicRoughness": {"metallicFactor": 0.9, "roughnessFactor": 0.2},
+                    "extensions": {
+                        "KHR_materials_iridescence": {"iridescenceFactor": 1.0, "iridescenceIor": 1.3, "iridescenceThicknessMaximum": 400.0}
+                    }
+                }
+            ],
+            "skins": [{"joints": [0]}],
+            "nodes": [{}],
+            "meshes": [{
+                "primitives": [
+                    {"attributes": {"POSITION": 0}, "material": 0},
+                    {"attributes": {"POSITION": 0}, "material": 1},
+                    {"attributes": {"POSITION": 0}, "material": 2}
+                ]
+            }]
+        }"#;
+        regia_test_utils::write_atomic(&dir.join("assets/props.gltf"), gltf_json).expect("gltf");
+        // Non-level effect and terrain assets plus a prefab referencing a code-spawned material.
+        regia_test_utils::write_atomic(&dir.join("assets/sparks.vfx.ron"), b"()").expect("vfx");
+        regia_test_utils::write_atomic(&dir.join("assets/ground.terrain.ron"), b"()").expect("terrain");
+        let mut spawned_mat = regia_asset::MaterialAssetRon::default_standard();
+        spawned_mat.render_state.alpha_mode = regia_asset::AlphaMode::Mask;
+        spawned_mat.render_state.cull_mode = Some(regia_asset::CullMode::None);
+        regia_test_utils::write_atomic(
+            &dir.join("assets/foliage_spawned.material.ron"),
+            spawned_mat.to_ron_string().expect("ron").as_bytes(),
+        )
+        .expect("spawned mat");
+        let prefab = format!(
+            r#"(format_version: 13, entities: [
+    (guid: "{}", name: "SpawnedFoliage", components: {{
+        "regia_scene::transform::Transform": (translation: (0.0, 0.0, 0.0)),
+        "regia_render::runtime::MeshSource": (mesh: "builtin:cube", material: "assets/foliage_spawned.material.ron"),
+    }}),
+])"#,
+            regia_core::id::Guid::from_u128(0x501)
+        );
+        regia_test_utils::write_atomic(&dir.join("assets/foliage.prefab.ron"), prefab.as_bytes())
+            .expect("prefab");
+
+        // Level with empty `material: ""` (uses the glTF's own materials).
+        let level_ron = format!(
+            r#"(format_version: 13, entities: [
+    (guid: "{}", name: "MultiMatProp", components: {{
+        "regia_scene::transform::Transform": (translation: (0.0, 0.0, 0.0)),
+        "regia_render::runtime::MeshSource": (mesh: "assets/props.gltf", material: ""),
+    }}),
+])"#,
+            regia_core::id::Guid::from_u128(0x502)
+        );
+        regia_test_utils::write_atomic(&dir.join("levels/main.level.ron"), level_ron.as_bytes())
+            .expect("level");
+
+        let root = dir.display().to_string();
+        let cli = args(&["--project", &root, "--scene", "levels/main.level.ron"]);
+        let maps = maps_of(&cli, true).expect("maps_of");
+        assert_eq!(maps.len(), 1);
+        let frame = maps[0].frames.first().expect("frame");
+        assert!(
+            frame
+                .meshes
+                .iter()
+                .any(|m| m.material.alpha_mode == regia_render::ALPHA_BLEND && m.material.double_sided),
+            "expected glTF's own double-sided blended material in warm frame"
+        );
+        assert!(
+            frame.meshes.iter().any(|m| m.material.transmission > 0.0),
+            "expected glTF's own transmissive material in warm frame"
+        );
+        assert!(
+            frame.meshes.iter().any(|m| m.material.unlit),
+            "expected glTF's own unlit material in warm frame"
+        );
+        assert!(
+            frame.meshes.iter().any(|m| m.material.thin_film.is_on()),
+            "expected glTF's own iridescence/thin-film material in warm frame"
+        );
+        assert!(
+            frame
+                .meshes
+                .iter()
+                .any(|m| m.material.alpha_mode == regia_render::ALPHA_MASK && m.material.double_sided),
+            "expected prefab/spawned material in warm frame"
+        );
+        assert!(
+            maps[0].jobs.iter().any(|(label, _)| label.contains("terrain")),
+            "expected terrain warm job on prepared map; got {:?}",
+            maps[0].jobs.iter().map(|(l, _)| l).collect::<Vec<_>>()
+        );
+        assert!(
+            maps[0].jobs.iter().any(|(label, _)| label.contains("vfx")),
+            "expected vfx/effects warm job on prepared map; got {:?}",
+            maps[0].jobs.iter().map(|(l, _)| l).collect::<Vec<_>>()
+        );
+
+        // Changing a glTF material must invalidate the scene fingerprint.
+        let fp_before = scene::fingerprint(&dir, &dir.join("levels/main.level.ron")).expect("fp");
+        let mutated = String::from_utf8_lossy(gltf_json).replace("\"BLEND\"", "\"MASK\"");
+        regia_test_utils::write_atomic(&dir.join("assets/props.gltf"), mutated.as_bytes())
+            .expect("mutated gltf");
+        let fp_after = scene::fingerprint(&dir, &dir.join("levels/main.level.ron")).expect("fp2");
+        assert_ne!(
+            fp_before, fp_after,
+            "mutating a glTF's own material must invalidate the map fingerprint"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// KI-RN-019: `regia prepare --project DIR` discovers uncatalogued game maps and uncatalogued
+    /// project materials even when `--scene` is omitted.
+    #[test]
+    fn kib_scene_prewarm_content_ki_rn_019_project_discovers_uncatalogued_maps_and_materials() {
+        let dir = project();
+        regia_test_utils::write_atomic(
+            &dir.join("Regia.toml"),
+            b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("manifest");
+        let mut extra = regia_asset::MaterialAssetRon::default_standard();
+        extra.render_state.alpha_mode = regia_asset::AlphaMode::Mask;
+        extra.render_state.cull_mode = Some(regia_asset::CullMode::None);
+        regia_test_utils::write_atomic(
+            &dir.join("assets/uncatalogued_mask.material.ron"),
+            extra.to_ron_string().expect("ron").as_bytes(),
+        )
+        .expect("extra mat");
+
+        let root = dir.display().to_string();
+        let cli = args(&["--project", &root]);
+        let maps = maps_of(&cli, true).expect("project discovery");
+        assert!(
+            maps.len() >= 2,
+            "expected project discovery to enumerate both levels/a and levels/b, got {}",
+            maps.len()
+        );
+        let saw_uncatalogued = maps.iter().flat_map(|m| &m.frames).any(|frame| {
+            frame.meshes.iter().any(|mesh| {
+                mesh.material.alpha_mode == regia_render::ALPHA_MASK && mesh.material.double_sided
+            })
+        });
+        assert!(
+            saw_uncatalogued,
+            "expected uncatalogued project material to be warmed"
+        );
+
+        // Refusal: a malformed or missing-file prepare-content.ron must fail explicitly.
+        regia_test_utils::write_atomic(
+            &dir.join("prepare-content.ron"),
+            b"(materials: [\"assets/does_not_exist.material.ron\"])",
+        )
+        .expect("bad manifest");
+        let err = maps_of(&cli, true).expect_err("missing manifest material must be refused");
+        assert!(err.contains("missing material"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

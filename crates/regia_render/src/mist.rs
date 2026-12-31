@@ -444,6 +444,80 @@ impl ValleyMist {
             [origin[0], origin[1], inv_cell, self.flat_ground_y],
         ]
     }
+
+    /// Ground, hollow, density and (when `view` is set) the froxel slice at `point`.
+    ///
+    /// `grid_bound` is whether the shader reads a height grid: row 3's `z` of [`Self::gpu_rows`]
+    /// is positive. A tier of [`MistQuality::Off`] reports the grid unbound and a density of 0,
+    /// and still reports the stored ground. Without `view`, the slice fields are `None`.
+    #[must_use]
+    pub fn probe_point(
+        &self,
+        point: [f32; 3],
+        quality: MistQuality,
+        view: Option<MistFroxelView>,
+    ) -> ValleyMistProbe {
+        let [ground, concavity] = self.ground(point[0], point[2]);
+        let hollow = smoothstep(0.0, self.hollow_depth_m.max(1.0e-3), concavity);
+        let grid_bound = self.gpu_rows(quality)[3][2] > 0.0;
+        let (slice_index, slice_thickness_m) = view.map_or((None, None), |view| {
+            let far = crate::volumetrics::froxel_distribution_far(view.near, view.far, view.max_distance_m);
+            let count = view.slice_count.max(1);
+            let dx = point[0] - view.eye[0];
+            let dy = point[1] - view.eye[1];
+            let dz = point[2] - view.eye[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let index = crate::volumetrics::froxel_slice_index(dist, count, view.near, far);
+            let thickness = crate::volumetrics::froxel_slice_thickness(index, count, view.near, far);
+            (Some(index), Some(thickness))
+        });
+        ValleyMistProbe {
+            ground_height: ground,
+            concavity_m: concavity,
+            hollow,
+            density: self.density_at(point, quality),
+            grid_bound,
+            slice_index,
+            slice_thickness_m,
+        }
+    }
+}
+
+/// Most positions [`ValleyMist::probe_point`] is asked for in one `render.probe_valley_mist` call.
+pub const VALLEY_MIST_PROBE_POINTS: usize = 64;
+
+/// One sample from [`ValleyMist::probe_point`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValleyMistProbe {
+    /// Ground height under the point, metres.
+    pub ground_height: f32,
+    /// How far the ground lies below the mean ground in the concavity window, metres.
+    pub concavity_m: f32,
+    /// Hollow amount, `0..1`.
+    pub hollow: f32,
+    /// Mist extinction at the point, 1/metres. Zero when the quality tier is off.
+    pub density: f32,
+    /// The shader reads a height grid. False when the tier is off or no grid is stored.
+    pub grid_bound: bool,
+    /// Froxel slice that contains the point. `None` when no view was passed.
+    pub slice_index: Option<u32>,
+    /// Thickness of that slice, metres. `None` when no view was passed.
+    pub slice_thickness_m: Option<f32>,
+}
+
+/// The camera [`ValleyMist::probe_point`] uses to name a froxel slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MistFroxelView {
+    /// Eye position, metres.
+    pub eye: [f32; 3],
+    /// Camera near plane, metres. The shader floors this at 0.05.
+    pub near: f32,
+    /// Camera far plane, metres.
+    pub far: f32,
+    /// Fog-range cap, metres. Zero uses `far`.
+    pub max_distance_m: f32,
+    /// Slice count. The froxel grid has [`crate::volumetrics::FROXEL_SLICE_COUNT`] slices.
+    pub slice_count: u32,
 }
 
 /// The quality tier a frame draws the mist at: [`MistQuality::Full`] with `volumetric_fog`,
@@ -798,5 +872,141 @@ mod tests {
         let whole = MistHeightGrid::from_fn([0.0, 0.0], 1.0, 8, 8, 1000.0, h).expect("grid");
         assert_eq!(big.texels(), whole.texels());
         assert!(big.texels().iter().all(|t| t[1].is_finite() && t[1] >= 0.0));
+    }
+
+    fn open_ground() -> ValleyMist {
+        ValleyMist {
+            density: 0.004,
+            scale_height_m: 15.0,
+            max_height_m: 40.0,
+            open_ground_fraction: 1.0,
+            noise_strength: 0.0,
+            flat_ground_y: 0.0,
+            ..ValleyMist::default()
+        }
+    }
+
+    /// One-sample froxel transmittance, the shader's `integrate_column` plus `accumulated`.
+    fn froxel_transmittance(ext_at: impl Fn(f32) -> f32, surface: f32, near: f32, far: f32) -> f32 {
+        let count = crate::volumetrics::FROXEL_SLICE_COUNT;
+        let near_s = near.max(crate::volumetrics::FROXEL_SHADER_NEAR_M);
+        let far_s = far.max(near_s + 0.05);
+        let mut ext = [0.0_f32; 16];
+        let mut len = [0.0_f32; 16];
+        for s in 0..count {
+            let start = crate::volumetrics::froxel_slice_edge(s, count, near, far);
+            let end = crate::volumetrics::froxel_slice_edge(s + 1, count, near, far);
+            // Exponential midpoint, the shader's `slice_center`, not the arithmetic mean.
+            let center = near_s * (far_s / near_s).powf((s as f32 + 0.5) / count as f32);
+            len[s as usize] = (end - start).max(0.01);
+            ext[s as usize] = ext_at(center.min(surface));
+        }
+        let mut prefix_t = [1.0_f32; 16];
+        let mut transmit = 1.0_f32;
+        for s in 0..count {
+            transmit *= (-ext[s as usize] * len[s as usize]).exp();
+            prefix_t[s as usize] = transmit;
+        }
+        let dist = surface.clamp(near_s, far_s);
+        let slice = (dist / near_s).ln() / (far_s / near_s).ln();
+        let fs = slice * count as f32 - 1.0;
+        if fs < 0.0 {
+            return 1.0 + (prefix_t[0] - 1.0) * (fs + 1.0);
+        }
+        let s0 = (fs.floor() as u32).min(count - 1) as usize;
+        let s1 = (s0 + 1).min(count as usize - 1);
+        let tz = (fs - fs.floor()).clamp(0.0, 1.0);
+        prefix_t[s0] * (1.0 - tz) + prefix_t[s1] * tz
+    }
+
+    fn ray_od(mist: &ValleyMist, eye: [f32; 3], dir: [f32; 3], dist: f32) -> f32 {
+        let steps = 256;
+        let dt = dist / steps as f32;
+        let mut od = 0.0;
+        for i in 0..steps {
+            let t = (i as f32 + 0.5) * dt;
+            let p = [eye[0] + dir[0] * t, eye[1] + dir[1] * t, eye[2] + dir[2] * t];
+            od += mist.density_at(p, MistQuality::Full) * dt;
+        }
+        od
+    }
+
+    #[test]
+    fn a_camera_inside_open_ground_mist_keeps_its_optical_depth_at_20km() {
+        let mist = open_ground();
+        let far = crate::volumetrics::froxel_distribution_far(0.5, 20_000.0, 0.0);
+        let horizontal = |dist: f32| {
+            let eye = [0.0, 10.0, 0.0];
+            let dir = [0.0, 0.0, -1.0];
+            let analytic = ray_od(&mist, eye, dir, dist);
+            let froxel = -froxel_transmittance(
+                |d| mist.density_at([eye[0], eye[1], eye[2] - d], MistQuality::Full),
+                dist,
+                0.5,
+                far,
+            )
+            .ln();
+            (analytic, froxel)
+        };
+        let (a100, f100) = horizontal(100.0);
+        assert!(a100 > 0.08 && a100 < 0.14, "100 m analytic {a100}");
+        let ratio = f100 / a100;
+        assert!(
+            (0.90..=1.20).contains(&ratio),
+            "in-layer 100 m froxel {f100} analytic {a100} ratio {ratio}"
+        );
+        // 60 m above open ground, 5° down: the ray crosses the 20 m ceiling inside one thick
+        // slice, so the froxel column keeps less than the stepped integral.
+        let elev = 5.0_f32.to_radians();
+        let dir = [0.0, -elev.sin(), -elev.cos()];
+        let eye = [0.0, 60.0, 0.0];
+        let surface = 60.0 / elev.sin();
+        let analytic = ray_od(&mist, eye, dir, surface);
+        let froxel = -froxel_transmittance(
+            |d| {
+                mist.density_at(
+                    [eye[0] + dir[0] * d, eye[1] + dir[1] * d, eye[2] + dir[2] * d],
+                    MistQuality::Full,
+                )
+            },
+            surface,
+            0.5,
+            far,
+        )
+        .ln();
+        assert!(analytic > 0.15, "overview analytic {analytic}");
+        assert!(
+            froxel < analytic * 0.75,
+            "overview froxel {froxel} analytic {analytic}"
+        );
+    }
+
+    #[test]
+    fn probe_point_reports_the_grid_and_the_slice_at_the_eye() {
+        let mist = bowl_mist();
+        let off = mist.probe_point([0.0, 2.0, 0.0], MistQuality::Off, None);
+        assert!(!off.grid_bound);
+        assert_eq!(off.density, 0.0);
+        assert!(off.slice_index.is_none());
+        assert!(off.ground_height.is_finite());
+        let view = MistFroxelView {
+            eye: [0.0, 2.0, 0.0],
+            near: 0.5,
+            far: 20_000.0,
+            max_distance_m: 0.0,
+            slice_count: crate::volumetrics::FROXEL_SLICE_COUNT,
+        };
+        let hit = mist.probe_point([0.0, 2.0, -100.0], MistQuality::Full, Some(view));
+        assert!(hit.grid_bound);
+        assert!(hit.density > 0.0);
+        let far = crate::volumetrics::froxel_distribution_far(0.5, 20_000.0, 0.0);
+        let expect = crate::volumetrics::froxel_slice_index(100.0, view.slice_count, 0.5, far);
+        assert_eq!(hit.slice_index, Some(expect));
+        let thick = crate::volumetrics::froxel_slice_thickness(expect, view.slice_count, 0.5, far);
+        assert_eq!(hit.slice_thickness_m, Some(thick));
+        assert!(
+            thick > 50.0,
+            "100 m at a 20 km far plane is a thick slice: {thick}"
+        );
     }
 }

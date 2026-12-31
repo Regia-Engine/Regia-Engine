@@ -379,8 +379,9 @@ impl PlayerManager {
     }
 
     /// Removes a player and their controller, freeing their device and notifying
-    /// [`GameRules::on_player_left`](crate::rules::GameRules::on_player_left). Returns whether
-    /// the player existed.
+    /// [`GameRules::on_player_left`](crate::rules::GameRules::on_player_left). A local player also
+    /// leaves the input system: its device assignment goes, and its input contexts too unless it is
+    /// player 0, whose contexts are the app's own. Returns whether the player existed.
     pub fn remove_player(&mut self, world: &mut World, index: u8) -> bool {
         let Some(player_entity) = self.players.remove(&index) else {
             return false;
@@ -389,6 +390,21 @@ impl PlayerManager {
         self.local_indices.remove(&index);
         #[cfg(feature = "client")]
         self.directors.remove(&index);
+        // A remote player's index names no seat on this machine.
+        if world
+            .get::<Player>(player_entity)
+            .is_some_and(|p| p.kind == PlayerKind::Local)
+        {
+            if let Some(mut inputs) = world.get_resource_mut::<regia_input::PlayerInputs>() {
+                inputs.players.remove(&index);
+            }
+            // A player with contexts but no assignment is evaluated with every device.
+            if index != 0
+                && let Some(mut contexts) = world.get_resource_mut::<regia_input::InputContexts>()
+            {
+                contexts.remove_player(index);
+            }
+        }
 
         // Notify the game rules (the resource may be absent in bare tests).
         if world.get_resource::<crate::rules::GameRulesResource>().is_some() {
@@ -1899,6 +1915,58 @@ mod tests {
             app.world().resource::<Changes>().0,
             after_joins,
             "no write while steady"
+        );
+    }
+
+    /// A player that left no longer reads its pad: not through its assignment, nor through the
+    /// contexts pushed for it, which on their own would read every device.
+    #[test]
+    fn leaving_forgets_the_input_assignment_and_contexts() {
+        let mut app = join_app(4);
+        for pad in [7, 8] {
+            press_south(&mut app, pad);
+            app.update();
+        }
+        app.world_mut()
+            .resource_mut::<regia_input::InputContexts>()
+            .push(1, "Vehicle");
+        app.update();
+        let inputs = app.world().resource::<regia_input::PlayerInputs>();
+        assert_eq!(inputs.assignment(1), regia_input::DeviceAssignment::Gamepad(8));
+
+        assert!(PlayerManager::remove_player_static(app.world_mut(), 1));
+        let inputs = app.world().resource::<regia_input::PlayerInputs>();
+        assert!(!inputs.players.contains_key(&1), "{:?}", inputs.players);
+        assert!(inputs.players.contains_key(&0), "the other player keeps its pad");
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<regia_input::Actions>()
+                .players
+                .contains_key(&1),
+            "the departed player is not evaluated any more"
+        );
+
+        assert!(PlayerManager::remove_player_static(app.world_mut(), 0));
+        let inputs = app.world().resource::<regia_input::PlayerInputs>();
+        assert!(inputs.players.is_empty(), "{:?}", inputs.players);
+    }
+
+    /// A remote player's index is not a seat on this machine: its leaving touches no local input.
+    #[test]
+    fn a_leaving_remote_player_keeps_the_local_assignments() {
+        let mut app = join_app(4);
+        let world = app.world_mut();
+        PlayerManager::spawn_player_static(world, PlayerKind::Remote).expect("remote");
+        let keyboard = regia_input::DeviceAssignment::KeyboardMouse;
+        world
+            .resource_mut::<regia_input::PlayerInputs>()
+            .players
+            .insert(0, keyboard);
+        assert!(PlayerManager::remove_player_static(world, 0));
+        assert_eq!(
+            world.resource::<regia_input::PlayerInputs>().assignment(0),
+            keyboard
         );
     }
 }

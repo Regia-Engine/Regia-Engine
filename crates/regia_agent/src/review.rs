@@ -249,15 +249,9 @@ pub struct ReviewQueue {
     pub root: PathBuf,
     /// The last persistence error, if any.
     pub last_error: Option<String>,
-    /// The queue file's modification time and length when last read or written: another process
+    /// Which version of the queue file was last read or written: another process
     /// (`regia golden accept`) writing it makes [`queue`] read it again.
-    pub stamp: Option<(std::time::SystemTime, u64)>,
-}
-
-/// The modification time and length of `path`.
-fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    pub stamp: Option<regia_core::file_stamp::FileIdentity>,
 }
 
 /// Where the queue of `root` persists.
@@ -275,20 +269,21 @@ impl ReviewQueue {
     #[must_use]
     pub fn load(root: &Path) -> Self {
         let path = queue_path(root);
-        let (file, last_error) = match std::fs::read_to_string(&path) {
-            Ok(text) => match QueueFile::from_json(&text) {
-                Ok(file) => (file, None),
+        let (file, last_error) =
+            match crate::req_path::read_text_capped(&path, crate::req_path::MAX_READ_BYTES) {
+                Ok(text) => match QueueFile::from_json(&text) {
+                    Ok(file) => (file, None),
+                    Err(e) => (QueueFile::default(), Some(format!("{}: {e}", path.display()))),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (QueueFile::default(), None),
                 Err(e) => (QueueFile::default(), Some(format!("{}: {e}", path.display()))),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (QueueFile::default(), None),
-            Err(e) => (QueueFile::default(), Some(format!("{}: {e}", path.display()))),
-        };
+            };
         Self {
             file: QueueFile {
                 format_version: REVIEW_QUEUE_FORMAT_VERSION,
                 ..file
             },
-            stamp: file_stamp(&path),
+            stamp: regia_core::file_stamp::FileIdentity::of(&path),
             path: Some(path),
             root: root.to_path_buf(),
             last_error,
@@ -309,7 +304,7 @@ impl ReviewQueue {
             tracing::warn!(target: "regia_agent", "review queue {}: {e}", path.display());
         }
         self.last_error = result.err();
-        self.stamp = file_stamp(&path);
+        self.stamp = regia_core::file_stamp::FileIdentity::of(&path);
     }
 
     /// Pending changes.
@@ -417,6 +412,8 @@ fn remove_staged_images(root: &Path, golden: &GoldenProposal) {
 /// file is created new (a leftover or a planted link at its name is removed first, never
 /// followed).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use crate::confined_fs::ConfinedOps;
+    use regia_core::atomic_file::{self, ReadOnlyTarget};
     use std::io::Write as _;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
@@ -425,16 +422,33 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
-    let renamed = written.and_then(|()| std::fs::rename(&tmp, path));
+    let written = crate::confined_fs::create_new(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        atomic_file::sync_file(&ConfinedOps, &file, path)
+    });
+    let renamed =
+        written.and_then(|_| atomic_file::rename_replace(&ConfinedOps, &tmp, path, ReadOnlyTarget::Refuse));
     renamed.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })
+}
+
+/// A file under review: a regular one of at most [`MAX_TEXT_BYTES`] (`InvalidInput` otherwise), so a
+/// pipe a project planted cannot hold the world thread.
+fn read_reviewed(path: &Path) -> std::io::Result<Vec<u8>> {
+    crate::req_path::read_file_capped(path, MAX_TEXT_BYTES as u64)
+}
+
+/// The `review_conflict` refusal of `change`.
+fn changed_since(change: &StagedChange) -> (&'static str, String) {
+    (
+        "review_conflict",
+        format!(
+            "{} changed since the proposal; ask the agent to propose again",
+            change.path
+        ),
+    )
 }
 
 /// Applies an accepted change: the file must still hold `before` (or still be absent).
@@ -448,19 +462,17 @@ fn apply(root: &Path, change: &StagedChange) -> Result<(), (&'static str, String
     }
     let path = regia_core::project_path::resolve_write(root, &change.path)
         .map_err(|e| ("review_path_denied", format!("{}: {e}", change.path)))?;
-    let current = match std::fs::read(&path) {
+    let current = match read_reviewed(&path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // A file grown past the limit is not the one the proposal read.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput && path.is_file() => {
+            return Err(changed_since(change));
+        }
         Err(e) => return Err(("review_write_failed", format!("{}: {e}", change.path))),
     };
     if current.as_deref() != change.before.as_deref().map(str::as_bytes) {
-        return Err((
-            "review_conflict",
-            format!(
-                "{} changed since the proposal; ask the agent to propose again",
-                change.path
-            ),
-        ));
+        return Err(changed_since(change));
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| ("review_write_failed", e.to_string()))?;
@@ -477,7 +489,7 @@ fn stamp_reviewed(root: &Path, change: &StagedChange) -> &'static str {
         return "failed";
     };
     let meta_path = regia_asset::meta_path_for(&source);
-    let Ok(bytes) = std::fs::read(&meta_path) else {
+    let Ok(bytes) = crate::req_path::read_file_capped(&meta_path, crate::req_path::MAX_READ_BYTES) else {
         return "no_meta";
     };
     let Ok(mut meta) = regia_asset::MetaSidecar::from_ron(&bytes) else {
@@ -768,7 +780,7 @@ pub fn queue(world: &mut World) -> Mut<'_, ReviewQueue> {
     // later save here does not undo that decision.
     if let Some(mut existing) = world.get_resource_mut::<ReviewQueue>()
         && let Some(path) = existing.path.clone()
-        && file_stamp(&path) != existing.stamp
+        && regia_core::file_stamp::FileIdentity::of(&path) != existing.stamp
     {
         let root = existing.root.clone();
         let reloaded = ReviewQueue::load(&root);
@@ -910,7 +922,7 @@ pub(crate) fn propose(world: &mut World, params: &Value) -> Result<Value, RpcErr
                 ),
             ));
         }
-        let before = match std::fs::read(&path) {
+        let before = match read_reviewed(&path) {
             Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
                 denied(
                     "review_not_text",
@@ -918,6 +930,9 @@ pub(crate) fn propose(world: &mut World, params: &Value) -> Result<Value, RpcErr
                 )
             })?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(denied("review_not_text", format!("{rel}: {e}")));
+            }
             Err(e) => return Err(RpcError::internal(format!("cannot read {rel}: {e}"))),
         };
         staged.push((normalized, before, text.to_string()));
@@ -1088,6 +1103,7 @@ fn selected(queue: &ReviewQueue, params: &Value) -> Result<Vec<u64>, RpcError> {
 /// # Errors
 /// `F0002` when the selection is malformed.
 pub fn decide_selected(world: &mut World, params: &Value, accept: bool, by: &str) -> Result<Value, RpcError> {
+    crate::seat::current(world);
     let note = crate::params::opt_str(params, "note")?.map(str::to_string);
     let mut queue = queue(world);
     let ids = selected(&queue, params)?;
@@ -1138,15 +1154,15 @@ pub(crate) fn accept(world: &mut World, params: &Value) -> Result<Value, RpcErro
     decide_selected(world, params, true, &by)
 }
 
-/// Whether the caller holds the `review` permission (its profile, and its tool scope when the
-/// call came through a scoped token).
-fn may_review(world: &World) -> bool {
+/// Whether the caller holds the `review` permission: its profile, and the tool scope, run grant or
+/// seat the call came through.
+fn may_review(world: &mut World) -> bool {
     let profile = world
         .get_resource::<crate::safety::AgentPermissions>()
         .is_some_and(|p| p.allows(crate::schema::Permission::Review));
-    let scope = crate::scope::current_caller(world)
-        .is_none_or(|s| s.allows_permission(crate::schema::Permission::Review));
-    profile && scope
+    profile
+        && crate::scope::check_caller_permission(world, "review.reject", crate::schema::Permission::Review)
+            .is_ok()
 }
 
 /// `review.reject`. Without the `review` permission an agent withdraws only its own changes
@@ -2068,5 +2084,71 @@ mod tests {
             "reject has other params"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ----- special files, and callers below the profile -------------------------------------
+
+    /// A pipe a project planted has no writer: opening it would never return.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_reviewed_file_is_refused() {
+        use crate::req_path::pipes::{answers, pipe};
+        let refused = answers(|| {
+            let root = project("review-pipe-propose");
+            pipe(&root.join("pipe.txt"));
+            let mut app = app(&root, &["read", "assets"], "a", "s");
+            call(
+                &mut app,
+                "review.propose",
+                json!({ "changes": [{ "path": "pipe.txt", "text": "x" }], "reason": "r" }),
+            )
+            .error
+            .is_some()
+        });
+        assert_eq!(refused, Some(true), "propose");
+        let accepted = answers(|| {
+            let root = project("review-pipe-accept");
+            let mut app = app(&root, &["read", "assets", "review"], "a", "s");
+            propose_one(&mut app, "new.txt", "x");
+            pipe(&root.join("new.txt"));
+            ok(&mut app, "review.accept", json!({ "all": true }))["applied"].clone()
+        });
+        assert_eq!(accepted, Some(json!(0)), "accept over a pipe");
+        let stamped = answers(|| {
+            let root = project("review-pipe-meta");
+            let mut app = app(&root, &["read", "assets", "review"], "a", "s");
+            propose_one(&mut app, "a.txt", CHANGED);
+            pipe(&regia_asset::meta_path_for(&root.join("a.txt")));
+            ok(&mut app, "review.accept", json!({ "all": true }))["results"][0]["applied"].clone()
+        });
+        assert_eq!(stamped, Some(json!(true)), "a pipe for the sidecar");
+    }
+
+    /// The profile grants `review`, the caller's seat or run grant does not: such a caller withdraws
+    /// its own proposals only.
+    #[test]
+    fn a_seat_or_a_run_grant_without_review_rejects_only_its_own_changes() {
+        for grant in [false, true] {
+            let root = project("review-seat");
+            let mut app = app(&root, &["read", "assets", "review"], "owner-agent", "s1");
+            propose_one(&mut app, "a.txt", CHANGED);
+            app.world_mut().insert_resource(AgentSession {
+                client: "other".into(),
+                model: "m".into(),
+                session: "s2".into(),
+            });
+            if grant {
+                let grants = crate::automation::AutomationTokens::new(std::path::PathBuf::new());
+                grants.issue_device_launch("run-grant".into());
+                let context = grants.lookup("run-grant").expect("grant");
+                app.world_mut().insert_resource(context);
+            } else {
+                app.world_mut()
+                    .insert_resource(crate::seat::AssistantContext { id: 1 });
+            }
+            let answer = reject(app.world_mut(), &json!({ "ids": [1] })).expect("answers");
+            assert_eq!(answer["decided"], 0, "grant {grant}: {answer}");
+            assert_eq!(answer["results"][0]["reason"], "review_not_yours", "{answer}");
+        }
     }
 }

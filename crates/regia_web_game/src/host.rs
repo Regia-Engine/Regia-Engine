@@ -145,11 +145,10 @@ impl HostClock {
         if gap_ms <= 0.0 {
             return (Duration::ZERO, false);
         }
-        let gap = Duration::from_secs_f64(gap_ms / 1000.0);
-        if gap > max_gap {
-            (max_gap, true)
-        } else {
-            (gap, false)
+        // A gap too long for a `Duration` is an error here, and longer than any `max_gap`.
+        match Duration::try_from_secs_f64(gap_ms / 1000.0) {
+            Ok(gap) if gap <= max_gap => (gap, false),
+            _ => (max_gap, true),
         }
     }
 
@@ -367,5 +366,16 @@ mod tests {
         assert_eq!(clock.delta(61_010.0, max), (max, true));
         clock.reset();
         assert_eq!(clock.delta(90_000.0, max), (Duration::ZERO, false));
+    }
+
+    /// A gap a `Duration` cannot hold is clamped like any other long gap.
+    #[test]
+    fn a_gap_too_long_for_a_duration_is_clamped() {
+        let max = Duration::from_millis(250);
+        for (from, to) in [(0.0, 1e23), (0.0, f64::MAX), (-f64::MAX, f64::MAX)] {
+            let mut clock = HostClock::default();
+            assert_eq!(clock.delta(from, max), (Duration::ZERO, false));
+            assert_eq!(clock.delta(to, max), (max, true), "{from} to {to}");
+        }
     }
 }

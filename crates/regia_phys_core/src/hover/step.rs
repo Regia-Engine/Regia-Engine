@@ -4,8 +4,9 @@
 use super::ground::GroundView;
 use super::primitives::clamp_keep_bits;
 use super::{
-    AxisStep, HoverClass, HoverError, HoverGround, HoverInput, HoverIntegrator, HoverParams, HoverPilot,
-    HoverRules, HoverState, axis_speed, coast_friction, finite_velocity, ground_spring, jet_accel, quad_drag,
+    AxisStep, HoverClass, HoverError, HoverGround, HoverInput, HoverIntegrator, HoverNonFinite, HoverParams,
+    HoverPilot, HoverRules, HoverState, axis_speed, coast_friction, finite_velocity, ground_spring,
+    jet_accel, quad_drag,
 };
 use crate::Mode;
 use crate::float::{det_max, det_min};
@@ -67,7 +68,7 @@ impl HoverIntegrator for HoverState {
         g: &G,
         p: &HoverParams,
     ) -> Result<HoverOutcome, HoverError> {
-        if !p.is_valid() || !self.params.valid() {
+        if !p.is_valid() || !self.params.valid(p.policy.class_range) {
             return Err(HoverError::BadParams);
         }
         let finite = |v: Vec3| v.to_array().iter().all(|x| x.is_finite());
@@ -77,6 +78,7 @@ impl HoverIntegrator for HoverState {
                 ..HoverOutcome::default()
             });
         }
+        let recover = p.policy.non_finite == HoverNonFinite::Recover;
         let surface = g.hover_surface(self.pose.position);
         let mut pose = self.pose;
         self.pilot = input.pilot();
@@ -102,8 +104,10 @@ impl HoverIntegrator for HoverState {
             &mut self.roll_rate,
         ] {
             if !value.is_finite() {
-                *value = 0.0;
                 non_finite = true;
+                if recover {
+                    *value = 0.0;
+                }
             }
         }
         let hit = integrate(&mut pose, self, Some(&ground), input, p, &mut non_finite);
@@ -115,16 +119,19 @@ impl HoverIntegrator for HoverState {
             &mut self.roll_rate,
         ] {
             if !value.is_finite() {
-                *value = 0.0;
                 non_finite = true;
+                if recover {
+                    *value = 0.0;
+                }
             }
         }
 
-        if finite(pose.position) {
+        let pose_finite = finite(pose.position);
+        non_finite |= !pose_finite;
+        if pose_finite || !recover {
             self.pose = pose;
         } else {
             self.velocity = Vec3::ZERO;
-            non_finite = true;
         }
         Ok(HoverOutcome {
             hit,
@@ -653,13 +660,14 @@ fn integrate<G: HoverGround + ?Sized>(
     let roll_limit = tuning.max_tilt.hmax(bank_lean.abs());
     let roll_target = (slope_r - bank_lean).hclamp(-roll_limit, roll_limit);
     let (w, z) = (tuning.tilt_omega, tuning.tilt_zeta);
+    let recover = tuning.policy.non_finite == HoverNonFinite::Recover;
     let swing = |tilt: &mut f32, rate: &mut f32, target: f32| {
         *rate += (w * w * (target - *tilt) - 2.0 * z * w * *rate) * dt;
         *tilt += *rate * dt;
         if (target - *tilt).abs() < tuning.tilt_position_epsilon && rate.abs() < tuning.tilt_rate_epsilon {
             (*tilt, *rate) = (target, 0.0);
         }
-        if !(tilt.is_finite() && rate.is_finite()) {
+        if recover && !(tilt.is_finite() && rate.is_finite()) {
             (*tilt, *rate) = (target, 0.0);
         }
     };

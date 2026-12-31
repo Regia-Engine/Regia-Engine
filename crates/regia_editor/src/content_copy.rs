@@ -225,13 +225,14 @@ fn file_name(rel: &str) -> &str {
 
 /// Writes `bytes` to `path` atomically (temp file + rename).
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::atomic_write::guard_direct_write_io(path)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.regia-copy.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    regia_agent::confined_fs::write(&tmp, bytes)?;
+    regia_agent::confined_fs::rename(&tmp, path)
 }
 
 /// One asset file and its `.meta` as bytes, so an undo entry can write it back or remove it.
@@ -251,11 +252,14 @@ impl StoredFile {
         if !kind.is_file() {
             return Err("only files are moved or copied here, not folders or links".into());
         }
-        let bytes = std::fs::read(full).map_err(|e| format!("cannot read it: {e}"))?;
+        let bytes = regia_agent::confined_fs::read(full).map_err(|e| format!("cannot read it: {e}"))?;
         let meta_path = regia_asset::meta_path_for(full);
         let meta = match meta_path.symlink_metadata() {
             Ok(m) if !m.is_file() => return Err("only regular .meta files are supported".into()),
-            Ok(_) => Some(std::fs::read(&meta_path).map_err(|e| format!("cannot read its .meta: {e}"))?),
+            Ok(_) => Some(
+                regia_agent::confined_fs::read(&meta_path)
+                    .map_err(|e| format!("cannot read its .meta: {e}"))?,
+            ),
             Err(_) => None,
         };
         Ok(Self {
@@ -280,6 +284,8 @@ impl StoredFile {
     }
 
     fn remove(&self) -> std::io::Result<()> {
+        // Before the `.meta` goes, so a refusal leaves the pair whole.
+        crate::atomic_write::guard_remove(&self.full).map_err(std::io::Error::other)?;
         if self.meta.is_some() {
             std::fs::remove_file(regia_asset::meta_path_for(&self.full))?;
         }

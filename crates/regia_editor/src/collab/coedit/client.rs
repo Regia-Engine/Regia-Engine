@@ -72,6 +72,10 @@ pub struct EditClient {
     queued: VecDeque<QueuedRequest>,
     results: BTreeMap<RequestId, ResultFrame>,
     result_order: VecDeque<RequestId>,
+    pub(super) own: super::OwnHistory,
+    pub(super) holds: super::leases::LeaseTable,
+    pub(super) manifest: Vec<frame::ManifestRow>,
+    pub(super) manifest_counter: u64,
     names: BTreeMap<u64, String>,
     log: VecDeque<LogRow>,
     step: u64,
@@ -112,6 +116,10 @@ impl EditClient {
             queued: VecDeque::new(),
             results: BTreeMap::new(),
             result_order: VecDeque::new(),
+            own: Default::default(),
+            holds: Default::default(),
+            manifest: Vec::new(),
+            manifest_counter: 0,
             names: BTreeMap::new(),
             log: VecDeque::new(),
             step: 0,
@@ -126,6 +134,28 @@ impl EditClient {
             nonce,
         });
         client
+    }
+
+    pub(super) fn manifest_digest(&self) -> String {
+        let mut manifest = super::assets::AssetManifest::default();
+        manifest.replace_mirror(
+            self.manifest_counter,
+            self.manifest
+                .iter()
+                .map(|r| super::assets::AssetManifestRow {
+                    path: r.path.clone(),
+                    blake3: r.hash.clone(),
+                    size: r.size,
+                    meta_blake3: r.meta_hash.clone(),
+                    meta_size: None,
+                })
+                .collect(),
+        );
+        manifest.digest()
+    }
+
+    pub(super) fn step_count(&self) -> u64 {
+        self.step
     }
 
     /// The accepted epoch (`0` before `welcome`).
@@ -197,7 +227,7 @@ impl EditClient {
     }
 
     /// The session log as this machine saw it, oldest first (bounded).
-    pub fn log(&self) -> impl Iterator<Item = &LogRow> {
+    pub fn log(&self) -> impl DoubleEndedIterator<Item = &LogRow> {
         self.log.iter()
     }
 
@@ -515,11 +545,35 @@ impl EditClient {
                     self.scope = capabilities;
                 }
             }
-            // Lease and asset frames are ignored until those features are enabled.
-            Frame::Lease { .. }
-            | Frame::AssetManifest { .. }
-            | Frame::AssetChunk { .. }
-            | Frame::AssetAck { .. } => {}
+            Frame::Lease {
+                entity,
+                path,
+                holder,
+                action,
+                ttl_steps,
+                gesture,
+            } => {
+                let key = match (entity, path) {
+                    (Some(guid), None) => super::leases::LeaseKey::Entity(guid),
+                    (None, Some(path)) => super::leases::LeaseKey::Path(path),
+                    _ => return self.protocol_error("invalid lease key"),
+                };
+                self.holds.mirror(
+                    key,
+                    (action == frame::LeaseAction::Grant).then(|| super::leases::Lease {
+                        holder,
+                        granted: self.step,
+                        expires: self.step.saturating_add(ttl_steps.unwrap_or(0)),
+                        gesture,
+                    }),
+                );
+            }
+            Frame::AssetManifest { counter, rows } => {
+                self.manifest_counter = counter;
+                self.manifest = rows;
+            }
+            Frame::AssetAck { manifest_counter, .. } => self.manifest_counter = manifest_counter,
+            Frame::AssetChunk { .. } => {}
             Frame::Keepalive {} => {}
             other => self.protocol_error(&format!("a host does not send {}", other.kind())),
         }
@@ -579,7 +633,7 @@ impl EditClient {
     fn apply_commit(&mut self, commit: &CommitFrame, world: &mut dyn EditWorld) -> bool {
         let _span = tracing::info_span!(target: "regia_editor", "coedit::apply", seq = commit.seq).entered();
         let author = self.author(commit.author);
-        if let Err(refusal) = world.apply(&commit.command, &author) {
+        if let Err(refusal) = world.apply_committed(commit, &author) {
             // The world diverged from the host's: rebuild from a snapshot.
             tracing::warn!(target: "regia_editor", "coedit: commit {} did not apply: {}", commit.seq, refusal.message);
             self.stash.clear();
@@ -591,12 +645,16 @@ impl EditClient {
             .extend(commit.revisions.iter().map(|(g, r)| (*g, *r)));
         self.level_revision = commit.level_revision;
         self.counters.commits += 1;
+        if Some(commit.author) == self.participant {
+            self.own.record(commit);
+        }
         self.log.push_back(LogRow {
             seq: commit.seq,
             author: commit.author,
             method: commit.command_method().into(),
             affected: commit.affected.clone(),
             outcome: "committed".into(),
+            undo_of: commit.undo_of.as_ref().map(|id| id.as_str().to_owned()),
         });
         while self.log.len() > LOG_ROWS {
             self.log.pop_front();
@@ -641,6 +699,7 @@ impl EditClient {
         self.applied = body.seq;
         self.revisions = body.revisions;
         self.level_revision = body.level_revision;
+        self.own = Default::default();
         self.counters.snapshots += 1;
         self.awaiting_snapshot = false;
         self.rebase_queued_after_snapshot();
@@ -683,6 +742,8 @@ impl CommitFrame {
     pub fn command_method(&self) -> &'static str {
         use super::frame::EditCommand;
         match self.command {
+            EditCommand::Subtrees { ref copies, .. } if !copies.is_empty() => "editor.duplicate",
+            EditCommand::Subtrees { .. } => "editor.restore",
             EditCommand::Spawn { .. } => "editor.spawn",
             EditCommand::SetProperty { .. } => "editor.set_property",
             EditCommand::Delete { .. } => "editor.delete",

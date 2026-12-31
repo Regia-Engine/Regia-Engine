@@ -423,6 +423,7 @@ fn shared_terrain_aerial_is_not_flat_grey() {
         base_height: 0.0,
         color: [0.45, 0.45, 0.45],
         sky_inscatter: false,
+        ..FogSettings::default()
     };
     let mut flat = lab.as_frame_scene_with_quality(FrameQuality::LAB);
     flat.post = Some(&post);

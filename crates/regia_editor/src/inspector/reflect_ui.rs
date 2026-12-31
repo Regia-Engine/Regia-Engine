@@ -108,6 +108,8 @@ pub struct InspectorContext {
     pinned: Vec<String>,
     /// **Pin to top** / **Unpin** picks from field context menus this frame: `(path, on)`.
     pin_requests: Vec<(String, bool)>,
+    /// Reflect paths whose **Pin to Live Tuning** item was picked this frame.
+    live_tune_requests: Vec<String>,
     /// Field paths of the inspected component that the prefab instance overrides: each such field
     /// row carries an override marker next to its label (ADR-7744).
     overrides: BTreeSet<String>,
@@ -462,6 +464,11 @@ impl InspectorContext {
         std::mem::take(&mut self.pin_requests)
     }
 
+    /// Takes the **Pin to Live Tuning** picks of this frame.
+    pub fn take_live_tune_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.live_tune_requests)
+    }
+
     /// Notes a **Pin to top** (`on`) or **Unpin** pick for the field at reflect `path`.
     pub fn request_pin(&mut self, path: &str, on: bool) {
         self.pin_requests.push((path.to_owned(), on));
@@ -680,6 +687,13 @@ pub enum ListOp {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CLONE_CONCRETE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -995,6 +1009,13 @@ impl<'a> InspectorUi<'a> {
             }
         }
 
+        // A `Curve` value draws its key list and the before/after pickers (ADR-7786).
+        if let Some(changed) =
+            super::curve_drawer::animation_curve_ui(value, ui, id, self.type_registry, self.context)
+        {
+            return changed;
+        }
+
         // Curve and gradient key lists draw a mini graph with a popover editor (ADR-7786).
         if let Some(changed) =
             super::curve_drawer::curve_field_ui(value, ui, id, self.type_registry, self.context)
@@ -1234,6 +1255,10 @@ impl<'a> InspectorUi<'a> {
                 }
                 // The reset arrow beside a field that differs from its default (P-114).
                 if modified && !read_only {
+                    // Compact, so the label column leaves the width to the value.
+                    let spacing = ui.spacing_mut();
+                    spacing.item_spacing.x = spacing.item_spacing.x.min(4.0);
+                    spacing.button_padding.x = spacing.button_padding.x.min(4.0);
                     let reset = crate::agent_parity::action_button_text(
                         ui,
                         &crate::agent_parity::INSPECTOR_RESET_FIELD,
@@ -1314,7 +1339,7 @@ impl<'a> InspectorUi<'a> {
                 draw(this, ui)
             }
         };
-        let (changed, label) = if mirrored {
+        let (changed, label) = if mirrored && !label_above(ui) {
             self.context.label_scrub = ui
                 .ctx()
                 .data_mut(|d| d.remove_temp::<(f64, egui::Modifiers)>(scrub_id));
@@ -1486,6 +1511,10 @@ impl<'a> InspectorUi<'a> {
                 self.context.pin_requests.push((path.clone(), !pinned));
                 ui.close();
             }
+            if crate::agent_parity::action_button(ui, &crate::agent_parity::LIVE_TUNING_PIN_FIELD).clicked() {
+                self.context.live_tune_requests.push(path.clone());
+                ui.close();
+            }
             // The field's page in the offline API reference (context help, HLP-05).
             if crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_API_REFERENCE).clicked()
             {
@@ -1585,7 +1614,7 @@ impl<'a> InspectorUi<'a> {
                         continue;
                     }
                     let sub = id.with(("category", name));
-                    let header = egui::CollapsingHeader::new(name).id_salt(sub).default_open(true);
+                    let header = category_header(ui, name, sub);
                     // The stored state (inspector::sections) when the panel lent it.
                     let stored = self
                         .context
@@ -1662,7 +1691,7 @@ impl<'a> InspectorUi<'a> {
         let label = tr!("ed-inspector-advanced-fields", "Advanced fields");
         crate::agent_parity::action_note(&crate::agent_parity::INSPECTOR_ADVANCED_FIELDS);
         let fold_id = id.with("advanced");
-        let opened = egui::CollapsingHeader::new(label)
+        let opened = egui::CollapsingHeader::new(fit_title(ui, &label))
             .id_salt(fold_id)
             .show_background(true)
             .show(ui, |ui| self.struct_grid(value, parts, &advanced, ui, fold_id));
@@ -1686,11 +1715,12 @@ impl<'a> InspectorUi<'a> {
         ui: &mut egui::Ui,
         id: egui::Id,
     ) -> bool {
-        !indices.is_empty()
-            && Grid::new(id)
-                .num_columns(2)
-                .show(ui, |ui| self.struct_rows(value, parts, indices, ui))
-                .inner
+        if indices.is_empty() {
+            return false;
+        }
+        // Stack the label above the value when the pane cannot hold both plus one lane.
+        // Side by side, the label column uses the shared Inspector width.
+        show_fields(ui, id, Some(2), |ui| self.struct_rows(value, parts, indices, ui))
     }
 
     /// The rows of struct fields `indices` (one grid's worth of [`Self::field_row`]s).
@@ -2384,13 +2414,13 @@ fn pager(ui: &mut egui::Ui, id: egui::Id, len: usize) -> std::ops::Range<usize> 
             page = last;
         }
         let field = ui.add(
-            egui::TextEdit::singleline(&mut jump)
+            crate::controls::floor_singleline(ui, &mut jump)
                 .hint_text(tr!("ed-inspector-index", "index"))
                 .desired_width(56.0),
         );
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (ui
-            .small_button(tr!("ed-inspector-go", "Go"))
+            .add(crate::controls::floor_button(ui, tr!("ed-inspector-go", "Go")))
             .on_hover_text(tr!(
                 "ed-inspector-show-the-page-holding-this",
                 "Show the page holding this index"
@@ -2565,7 +2595,7 @@ fn maybe_grid(
     match len {
         0 => false,
         1 => f(ui, false),
-        _ => Grid::new(id).show(ui, |ui| f(ui, true)).inner,
+        _ => show_fields(ui, id, None, |ui| f(ui, true)),
     }
 }
 
@@ -2579,8 +2609,173 @@ fn maybe_grid_label_if(
     match len {
         0 => false,
         1 if !always_show_label => f(ui, false),
-        _ => Grid::new(id).show(ui, |ui| f(ui, true)).inner,
+        _ => show_fields(ui, id, None, |ui| f(ui, true)),
     }
+}
+
+/// The temp flag set while a property grid draws each label above its value.
+fn stack_id() -> egui::Id {
+    egui::Id::new("insp-stack")
+}
+
+/// Shortens `title` so a collapsing header's icon and label fit in the dock clip.
+///
+/// An unwrapped title is allocated at its full width and widens the panel past the clip, which
+/// pushes later rows outside the pane.
+pub(super) fn fit_title(ui: &egui::Ui, title: &str) -> String {
+    fit_title_reserve(ui, title, 0.0)
+}
+
+/// A section header title: shortened to the clip, then indented for the component icon.
+pub(super) fn section_header_text(ui: &egui::Ui, title: &str) -> egui::WidgetText {
+    let fitted = fit_title_reserve(ui, title, crate::section_chrome::header_title_lead(ui));
+    crate::section_chrome::header_title(ui, &fitted)
+}
+
+/// [`fit_title`] with `reserve` points held back for a leading icon inside the title galley.
+fn fit_title_reserve(ui: &egui::Ui, title: &str, reserve: f32) -> String {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let available = ui.available_rect_before_wrap();
+    let clip = ui.clip_rect();
+    let right = available.right().min(clip.right());
+    let left = available.left().max(clip.left());
+    let max_text = (right - left - ui.spacing().indent - ui.spacing().button_padding.x - reserve).max(8.0);
+    ellipsize(ui, title, max_text, &font)
+}
+
+/// A category header fitted to the clip, open the first time it is shown.
+fn category_header(ui: &egui::Ui, name: &str, salt: egui::Id) -> egui::CollapsingHeader {
+    egui::CollapsingHeader::new(fit_title(ui, name))
+        .id_salt(salt)
+        .default_open(true)
+}
+
+/// Draws `add` in a property grid whose width stops at the dock clip.
+///
+/// A two-column grid whose pane cannot hold the label and one value lane draws the label above
+/// the value instead. Only the left and right edges move in to the clip. The height stays the
+/// parent's: a scroll area's content rectangle is one viewport tall and grows when a child
+/// extends below it. Clamping that height would stop the growth, so a row under the fold would
+/// never be laid out. Under a right-aligned layout the unclipped width sits past the clip.
+fn show_fields(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    columns: Option<usize>,
+    add: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let available = ui.available_rect_before_wrap();
+    let clip = ui.clip_rect();
+    let left = available.left().max(clip.left());
+    let right = available.right().min(clip.right());
+    if !left.is_finite() || !right.is_finite() || right - left < 1.0 {
+        return lay_fields(ui, id, columns, add);
+    }
+    let mut bounds = available;
+    bounds.min.x = left;
+    bounds.max.x = right;
+    ui.scope_builder(
+        egui::UiBuilder::new().id_salt(("pane-grid", id)).max_rect(bounds),
+        |ui| lay_fields(ui, id, columns, add),
+    )
+    .inner
+}
+
+/// The grid or the stacked column inside `show_fields`'s clip.
+fn lay_fields(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    columns: Option<usize>,
+    add: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    if columns == Some(2) && !label_beside_value(ui) {
+        let stack = stack_id();
+        let previous = ui.ctx().data(|data| data.get_temp::<bool>(stack));
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(stack, true);
+        });
+        let changed = ui.vertical(add).inner;
+        ui.ctx().data_mut(|data| {
+            if let Some(value) = previous {
+                data.insert_temp(stack, value);
+            } else {
+                data.remove::<bool>(stack);
+            }
+        });
+        changed
+    } else {
+        let mut grid = Grid::new(id).min_col_width(crate::section_chrome::label_column_width(ui));
+        if let Some(columns) = columns {
+            grid = grid.num_columns(columns);
+        }
+        grid.show(ui, add).inner
+    }
+}
+
+/// Whether the visible pane can hold a short field label, its reset slot and one value lane.
+fn label_beside_value(ui: &egui::Ui) -> bool {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let spacing = ui.spacing();
+    let label = text_width(ui, "translation", &font) + 2.0 * spacing.button_padding.x;
+    let lane = spacing.interact_size.x.max(48.0);
+    let need = label + reset_slot(ui) + spacing.item_spacing.x + lane;
+    visible_span(ui) >= need
+}
+
+/// Whether the property grid currently drawing is stacked (label above the value).
+fn label_above(ui: &egui::Ui) -> bool {
+    ui.ctx()
+        .data(|data| data.get_temp::<bool>(stack_id()).unwrap_or(false))
+}
+
+/// The width of the reset arrow drawn beside a modified field, including its tight padding.
+fn reset_slot(ui: &egui::Ui) -> f32 {
+    let spacing = ui.spacing();
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let mark = text_width(ui, "\u{21ba}", &font);
+    let pad = spacing.button_padding.x.min(4.0);
+    let gap = spacing.item_spacing.x.min(4.0);
+    mark + pad * 2.0 + gap
+}
+
+/// The width of `ui` that lies inside the clip, from the cursor.
+fn visible_span(ui: &egui::Ui) -> f32 {
+    let available = ui.available_rect_before_wrap();
+    let clip = ui.clip_rect();
+    let visible = available.intersect(clip);
+    let width = visible.width();
+    if width.is_finite() { width.max(0.0) } else { 0.0 }
+}
+
+/// `text` unchanged when it fits in `max_width`, otherwise a prefix plus an ellipsis that does.
+fn ellipsize(ui: &egui::Ui, text: &str, max_width: f32, font: &egui::FontId) -> String {
+    if text_width(ui, text, font) <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = "…";
+    if text_width(ui, ellipsis, font) >= max_width {
+        return ellipsis.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut low = 0usize;
+    let mut high = chars.len();
+    while low + 1 < high {
+        let mid = low.midpoint(high);
+        let candidate: String = chars[..mid].iter().copied().chain(ellipsis.chars()).collect();
+        if text_width(ui, &candidate, font) <= max_width {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    chars[..low].iter().copied().chain(ellipsis.chars()).collect()
+}
+
+/// The unwrapped width of `text` in `font`.
+fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+        .size()
+        .x
 }
 
 #[cfg(test)]

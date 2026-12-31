@@ -15,7 +15,7 @@ workspace = true
 # default; `--no-default-features` builds the soak kit on the ECS-free regia_net core, which is how
 # `tests/lockstep_server_host.rs` proves the lockstep server needs no ECS (ADR-8558).
 default = ["ecs"]
-ecs = ["dep:regia_ecs", "regia_net/ecs"]
+ecs = ["dep:regia_ecs", "dep:regia_core", "regia_net/ecs"]
 # The lockstep fault hook: `LockSim::perturb`, the scenario's planted drift and the bot's
 # `--inject-desync-at` (ADR-8146). Off by default and enabled by nothing else: the hook is in a
 # build exactly when this feature is named (ADR-8209; the earlier guard keyed on debug assertions,
@@ -30,11 +30,16 @@ regia_net = { path = "../regia_net", default-features = false }
 regia_detsim = { workspace = true }
 # The time harness (`timed`, ADR-8185) runs ECS worlds; regia_net already depends on it.
 regia_ecs = { workspace = true, optional = true }
+# The time harness counts the server's and the clients' heap under named owners
+# (`regia_core::memory::MemoryOwner`); regia_net already depends on it.
+regia_core = { workspace = true, optional = true }
 # The `lockstep-mix+pause` row drives the pause ledger's controls (ADR-11575); regia_net depends on it.
 regia_rules = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+# The load bot's configuration file (`load::config`, ADR-16178); regia_net already depends on it.
+toml = { workspace = true }
 
 # The time harness's test game (tests/time_harness.rs): the transform and math types regia_net's
 # own prediction tests use.
@@ -43,3 +48,8 @@ regia_scene = { workspace = true }
 glam = { workspace = true }
 # The lag-compensation window test (tests/lagcomp_window.rs) casts `regia_core::math::Ray`s.
 regia_core = { workspace = true }
+# The 900-entity soak (tests/nine_hundred_ecs_free.rs) runs its all-pairs overlap pass through the
+# physics query world; without the `parallel` feature this pulls no ECS or task-pool crate.
+regia_phys_core = { workspace = true }
+# The host load the timing rows of tests/input_delay_soak.rs print (`regia_platform::procfs`).
+regia_platform = { path = "../regia_platform", default-features = false }

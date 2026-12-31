@@ -179,3 +179,96 @@ fn a_probe_inside_the_box_sees_back_faces_on_both() {
     assert!(g[0].back_face_fraction() > 0.9, "{}", g[0].back_face_fraction());
     assert!(c[0].back_face_fraction() > 0.9, "{}", c[0].back_face_fraction());
 }
+
+fn assert_gpu_cpu_parity(label: &str, scene: &PtScene) {
+    let g = gpu()
+        .trace(scene, &PROBES, &settings(), &mut |_, _| true)
+        .expect("gpu trace");
+    let c = CpuProbeTracer::new()
+        .trace(scene, &PROBES, &settings(), &mut |_, _| true)
+        .expect("cpu trace");
+    for (k, (g, c)) in g.iter().zip(&c).enumerate() {
+        assert_eq!((g.rejected, c.rejected), (0, 0), "{label} probe {k}");
+        assert_eq!(g.rays, c.rays, "{label} probe {k}");
+        let hit_g = g.hits as f32 / g.rays as f32;
+        let hit_c = c.hits as f32 / c.rays as f32;
+        assert!(
+            (hit_g - hit_c).abs() < 0.02,
+            "{label} probe {k}: hit fraction {hit_g} vs {hit_c}"
+        );
+        for comp in [GiComponent::SunBounce, GiComponent::Sky] {
+            for n in [
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+            ] {
+                let eg = irradiance(&g.sh[comp as usize], n);
+                let ec = irradiance(&c.sh[comp as usize], n);
+                for ch in 0..3 {
+                    let tol = 0.06 * eg[ch].abs().max(ec[ch].abs()) + 0.5;
+                    assert!(
+                        (eg[ch] - ec[ch]).abs() <= tol,
+                        "{label} probe {k} {comp:?} n {n:?} ch {ch}: gpu {} cpu {}",
+                        eg[ch],
+                        ec[ch]
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// CPU and GPU probe tracers agree within the unchanged vacuum quality bar on scenes with
+/// homogeneous chromatic scattering/absorbing fog and with mixed exponential aerial + height fog.
+#[test]
+fn kib_cpu_bake_media_cpu_and_gpu_probes_agree_in_homogeneous_and_exponential_media() {
+    use regia_pt::{PtMedia, PtMediumLayer, PtPhase};
+
+    // 1. Homogeneous chromatic scattering + absorbing slab around the floor and box.
+    let mut homogeneous = scene();
+    homogeneous.media = PtMedia {
+        layers: vec![PtMediumLayer {
+            scattering: [0.04, 0.06, 0.09],
+            absorption: [0.02, 0.03, 0.05],
+            reference_height: 0.0,
+            falloff: 0.0,
+            min_height: 0.0,
+            max_height: 8.0,
+            phase: PtPhase::HenyeyGreenstein([0.5, 0.3, 0.1]),
+            aerial: false,
+        }],
+        escape_distance: 0.0,
+    };
+    assert_gpu_cpu_parity("homogeneous", &homogeneous);
+
+    // 2. Mixed exponential Rayleigh aerial air + non-aerial exponential height fog with finite
+    //    `escape_distance`.
+    let mut mixed = scene();
+    mixed.media = PtMedia {
+        layers: vec![
+            PtMediumLayer {
+                scattering: [0.01, 0.02, 0.04],
+                absorption: [0.005, 0.005, 0.01],
+                reference_height: 0.0,
+                falloff: 0.05,
+                min_height: 0.0,
+                max_height: 50.0,
+                phase: PtPhase::Rayleigh,
+                aerial: true,
+            },
+            PtMediumLayer {
+                scattering: [0.03, 0.04, 0.05],
+                absorption: [0.01, 0.015, 0.02],
+                reference_height: 0.0,
+                falloff: 0.15,
+                min_height: 0.0,
+                max_height: 12.0,
+                phase: PtPhase::HenyeyGreenstein([0.4, 0.4, 0.4]),
+                aerial: false,
+            },
+        ],
+        escape_distance: 20.0,
+    };
+    assert_gpu_cpu_parity("mixed_aerial_and_height_fog", &mixed);
+}

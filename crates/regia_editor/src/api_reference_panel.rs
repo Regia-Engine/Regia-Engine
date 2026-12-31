@@ -415,7 +415,7 @@ fn search_bar(
         let width = (ui.available_width() - ui.spacing().interact_size.x * 6.0)
             .max(ui.spacing().text_edit_width * 0.5);
         let response = ui.add(
-            egui::TextEdit::singleline(&mut text)
+            crate::controls::floor_singleline(ui, &mut text)
                 .id(search_id())
                 .hint_text(tr!(
                     "ed-api-reference-panel-search-hint",
@@ -679,7 +679,7 @@ fn find_bar(ui: &mut egui::Ui, panel: &mut ApiReferencePanel, state: &ApiReferen
     let spoken = tr!("ed-api-reference-panel-find", "Find in page");
     let mut text = state.find.text().to_owned();
     let response = ui.add(
-        egui::TextEdit::singleline(&mut text)
+        crate::controls::floor_singleline(ui, &mut text)
             .id(find_id())
             .hint_text(spoken.clone())
             .desired_width(ui.spacing().text_edit_width * 0.8),

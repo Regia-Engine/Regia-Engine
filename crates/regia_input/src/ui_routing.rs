@@ -9,9 +9,11 @@
 //!   focus navigation from them while the context is enabled, so rebinding them rebinds UI
 //!   navigation. [`InputConfig::with_menu_context`] declares the defaults.
 //! * [`InputAction`]: a typed action enum, usually `#[derive(InputAction)]`, instead of strings.
+//! * [`PanelInputGate`]: while the live-dials panel is open, the buttons, keys and sticks it is
+//!   driving read as released for every context, including [`MENU_CONTEXT`].
 
 use regia_app::prelude::*;
-use regia_platform::GamepadButton;
+use regia_platform::{GamepadAxis, GamepadButton};
 
 use crate::actions::Actions;
 use crate::config::{ActionKind, Binding, InputConfig, InputContext, InputSource, Stick};
@@ -102,6 +104,75 @@ impl UiPointerGate {
     /// Whether `source`, bound in `context`, is hidden this evaluation.
     pub fn hides(&self, context: &str, source: &InputSource) -> bool {
         self.ui_consumed && matches!(source, InputSource::MouseButton(_)) && !self.exempt(context)
+    }
+}
+
+/// Sources the live-dials panel ate this frame.
+///
+/// [`UiPointerGate`] only hides mouse buttons, and it leaves [`MENU_CONTEXT`] alone. The panel
+/// also drives the D-pad, shoulders, a few keys and (unless pass-through is on) the sticks, and
+/// a menu that is open at the same time must not see those sources either. An inactive gate
+/// hides nothing, so a short tap of the open button still reaches the game.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
+pub struct PanelInputGate {
+    /// When false, [`Self::hides`] is false for every source.
+    pub active: bool,
+    /// Pad buttons the panel is using.
+    pub buttons: Vec<GamepadButton>,
+    /// Key names the panel is using (`"ArrowUp"`, `"F8"`). Shift is never listed.
+    pub keys: Vec<String>,
+    /// Hide both sticks and their axes. Pass-through leaves this false so the game keeps aiming.
+    pub hide_sticks: bool,
+    /// Hide mouse buttons. Set while the pointer is over the panel or a drag started there.
+    pub hide_mouse_buttons: bool,
+    /// Hide mouse delta while a slider drag is active.
+    pub hide_mouse_delta: bool,
+}
+
+impl PanelInputGate {
+    /// Whether `source` is hidden this evaluation. `context` is ignored: the panel is not exempt
+    /// in [`MENU_CONTEXT`].
+    pub fn hides(&self, _context: &str, source: &InputSource) -> bool {
+        if !self.active {
+            return false;
+        }
+        match source {
+            InputSource::Key(key) => self.keys.iter().any(|name| name == key.as_str()),
+            InputSource::Keys2D {
+                up,
+                down,
+                left,
+                right,
+            } => [up, down, left, right]
+                .iter()
+                .any(|key| self.keys.iter().any(|name| name == key.as_str())),
+            InputSource::MouseButton(_) => self.hide_mouse_buttons,
+            InputSource::MouseDelta => self.hide_mouse_delta,
+            InputSource::GamepadButton(button) => self.buttons.contains(button),
+            InputSource::GamepadStick(_) => self.hide_sticks,
+            InputSource::GamepadAxis(axis) => self.hides_axis(*axis),
+            InputSource::GamepadGyro { .. } => false,
+            InputSource::MouseWheel { .. } | InputSource::MouseWheelAxis(_) => self.hide_mouse_buttons,
+        }
+    }
+
+    /// Analog axes that correspond to a hidden button or to a hidden stick.
+    ///
+    /// A trigger or a D-pad hat still fires a gameplay binding when only the digital button is
+    /// listed, so those axes are hidden with the button.
+    fn hides_axis(&self, axis: GamepadAxis) -> bool {
+        let listed = |button: GamepadButton| self.buttons.contains(&button);
+        match axis {
+            GamepadAxis::LeftStickX
+            | GamepadAxis::LeftStickY
+            | GamepadAxis::RightStickX
+            | GamepadAxis::RightStickY => self.hide_sticks,
+            GamepadAxis::LeftTrigger => listed(GamepadButton::LeftTrigger),
+            GamepadAxis::RightTrigger => listed(GamepadButton::RightTrigger),
+            GamepadAxis::DPadX => listed(GamepadButton::DPadLeft) || listed(GamepadButton::DPadRight),
+            GamepadAxis::DPadY => listed(GamepadButton::DPadUp) || listed(GamepadButton::DPadDown),
+            GamepadAxis::Raw(_) => false,
+        }
     }
 }
 
@@ -268,6 +339,37 @@ mod tests {
             !gate.hides("Gameplay", &InputSource::MouseDelta),
             "mouse look passes"
         );
+    }
+
+    #[test]
+    fn the_panel_gate_hides_listed_sources_in_every_context_until_it_is_inactive() {
+        use regia_platform::{GamepadAxis, GamepadButton};
+        let mut gate = PanelInputGate {
+            active: true,
+            buttons: vec![
+                GamepadButton::DPadDown,
+                GamepadButton::LeftTrigger,
+                GamepadButton::East,
+            ],
+            keys: vec!["ArrowUp".to_string(), "F8".to_string()],
+            hide_sticks: true,
+            hide_mouse_buttons: true,
+            hide_mouse_delta: false,
+        };
+        assert!(gate.hides("Menu", &InputSource::gamepad_button(GamepadButton::DPadDown)));
+        assert!(gate.hides("Gameplay", &InputSource::key("F8")));
+        assert!(!gate.hides("Gameplay", &InputSource::key("ShiftLeft")));
+        assert!(gate.hides("Menu", &InputSource::gamepad_stick(Stick::Left)));
+        assert!(gate.hides("Menu", &InputSource::gamepad_axis(GamepadAxis::DPadY)));
+        assert!(gate.hides("Menu", &InputSource::gamepad_axis(GamepadAxis::LeftTrigger)));
+        assert!(gate.hides("Gameplay", &InputSource::mouse_button(MouseButton::Left)));
+        assert!(!gate.hides("Gameplay", &InputSource::MouseDelta));
+        gate.hide_sticks = false;
+        assert!(!gate.hides("Gameplay", &InputSource::gamepad_stick(Stick::Right)));
+        assert!(!gate.hides("Gameplay", &InputSource::gamepad_axis(GamepadAxis::LeftStickX)));
+        gate.active = false;
+        assert!(!gate.hides("Menu", &InputSource::gamepad_button(GamepadButton::East)));
+        assert!(!gate.hides("Menu", &InputSource::key("ArrowUp")));
     }
 
     #[test]

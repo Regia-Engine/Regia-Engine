@@ -1527,3 +1527,96 @@ fn the_grace_after_a_drop_while_loading_still_ends() {
     s.update(200 + grace);
     assert_eq!(s.peer_state(peer), None, "the grace ended");
 }
+
+// --- Client process restart with a saved token (ADR-16171) ------------------------------------
+
+/// The client process dies without a goodbye on a full server, and a fresh `NetSession` comes
+/// back with the token the old one saved: it reclaims the same peer and slot, and the welcome
+/// rotates the token. A replay of the spent token from another fresh process matches no held slot
+/// (`TokenRefused`) and, the server being full, is refused; the seat holder plays on.
+fn restart_with_saved_token(profile: Profile) {
+    let opts = HostOptions {
+        max_players: 2,
+        ..host_opts()
+    };
+    let mut w = World::new(profile, SessionSettings::default(), opts);
+    let (mut a, a_old, peer_a) = joined(&mut w, SessionSettings::default(), ConnectOptions::default());
+    let (mut b, _, peer_b) = joined(&mut w, SessionSettings::default(), ConnectOptions::default());
+    play_until_flap(&mut w, &mut a);
+    let saved = a.reconnect_token().expect("a holds a token");
+    w.server_events.clear();
+    // The process dies: nothing it sends on the way down arrives.
+    a_old.mute.store(true, Ordering::Relaxed);
+    drop(a);
+    w.run_for(&mut [&mut b], 3_000);
+
+    let resume = ConnectOptions {
+        resume: true,
+        ..ConnectOptions::default()
+    };
+    let fresh_with = |w: &mut World, token: [u8; 16]| {
+        let (socket, _) = w.socket("127.0.0.1:0");
+        let mut c = NetSession::new(SessionSettings::default(), manifest());
+        c.set_manual_clock(w.clock.now());
+        assert_eq!(c.reconnect_token(), None, "a fresh process holds no token");
+        c.set_reconnect_token(Some(token));
+        c.connect_on(socket, w.server_addr, resume.clone())
+            .expect("connect");
+        c
+    };
+    let mut a = fresh_with(&mut w, saved);
+    assert!(
+        w.run_until(&mut [&mut a, &mut b], 15_000, |_, cs| in_game(cs[0])),
+        "{}: the restarted process got back in ({:?})",
+        profile.name,
+        a.state()
+    );
+    w.run_for(&mut [&mut a, &mut b], 2_000);
+    assert_eq!(
+        welcomed_peer(&a.take_client_events()),
+        Some(peer_a),
+        "{}",
+        profile.name
+    );
+    assert!(
+        resumed(&w.server_events, peer_a),
+        "{}: PlayerResumed",
+        profile.name
+    );
+    assert_eq!(left(&w.server_events, peer_a), None, "{}", profile.name);
+    assert_eq!(w.core().peer_ids(), vec![peer_a, peer_b], "{}", profile.name);
+    assert_eq!(w.core().players_in_use(), 2, "{}", profile.name);
+    let rotated = a.reconnect_token().expect("a new token");
+    assert_ne!(rotated, saved, "{}: the welcome rotated the token", profile.name);
+
+    // A replay of the spent token.
+    w.server_events.clear();
+    let mut thief = fresh_with(&mut w, saved);
+    w.run_for(&mut [&mut a, &mut b, &mut thief], 3_000);
+    assert!(
+        w.server_events
+            .iter()
+            .any(|e| matches!(e, ServerSessionEvent::TokenRefused { .. })),
+        "{}: the spent token is refused: {:?}",
+        profile.name,
+        w.server_events
+    );
+    assert!(!in_game(&thief), "{}: the replay does not get in", profile.name);
+    assert!(in_game(&a), "{}: the seat holder plays on", profile.name);
+    assert!(
+        !resumed(&w.server_events, peer_a),
+        "{}: no second resume",
+        profile.name
+    );
+    assert_eq!(w.core().peer_ids(), vec![peer_a, peer_b], "{}", profile.name);
+}
+
+#[test]
+fn a_restarted_process_reclaims_its_slot_with_the_saved_token_good_wifi() {
+    restart_with_saved_token(GOOD_WIFI);
+}
+
+#[test]
+fn a_restarted_process_reclaims_its_slot_with_the_saved_token_flappy() {
+    restart_with_saved_token(FLAPPY);
+}

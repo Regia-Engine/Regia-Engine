@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_8dir_fall.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 203,
+        params_hash: "b3:b450c3f4098175d530aabc155a50f43d41d4715dd8bc8123f70356c65c829092",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:e507232ff3f7238ba6736cfdeaae760c391a3f54bfd3b1a8624d19c3f474a04c",
+)

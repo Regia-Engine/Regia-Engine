@@ -44,6 +44,8 @@ struct Inner {
     canvas: HtmlCanvasElement,
     options: PlayerOptions,
     backend: Cell<&'static str>,
+    /// The visibility path's switch and what the last device set-up found for it.
+    webvg: Cell<crate::webvg::WebvgSwitch>,
     listeners: RefCell<Vec<(String, js_sys::Function)>>,
     raf_closure: RefCell<Option<FrameClosure>>,
     raf_id: Cell<Option<i32>>,
@@ -143,7 +145,14 @@ impl Inner {
     }
 
     fn flush_events(self: &Rc<Self>) {
-        let events = self.player.borrow_mut().drain_events();
+        let (events, destroyed) = {
+            let mut player = self.player.borrow_mut();
+            (player.drain_events(), player.destroyed())
+        };
+        // The page let go of a destroyed player: the call that failed throws, and nothing else is told.
+        if destroyed {
+            return;
+        }
         for event in events {
             match &event {
                 PlayerEvent::Error(e) => {
@@ -278,6 +287,8 @@ impl Inner {
         let id = e.pointer_id();
         // Capture fails for an untrusted (scripted) pointer; the path works without it.
         let _ = self.canvas.set_pointer_capture(id);
+        // The id is still pressed: its release never reached the canvas. That press ends here.
+        let stale = self.release(id);
         self.pressed.borrow_mut().push(id);
         let (x, y) = self.pointer_xy(e);
         let class = match (e.pointer_type().as_str(), e.button()) {
@@ -286,6 +297,10 @@ impl Inner {
             _ => PointerClass::Touch,
         };
         let t = e.time_stamp();
+        if stale {
+            let schedule = self.with(|p| p.pointer_cancel(id as u32 as u64));
+            self.apply(schedule);
+        }
         let schedule = self.with(|p| p.pointer_down(id as u32 as u64, class, x, y, t));
         self.apply(schedule);
     }
@@ -349,6 +364,12 @@ impl Inner {
         let schedule = self.with(|p| p.set_visible(!hidden));
         if hidden {
             self.cancel_frame();
+            // A release while the page is hidden may never reach the canvas, and a later hover would go on as
+            // a drag. The player is hidden by now, so ending the presses asks for no frame.
+            for id in std::mem::take(&mut *self.pressed.borrow_mut()) {
+                let schedule = self.with(|p| p.pointer_cancel(id as u32 as u64));
+                self.apply(schedule);
+            }
         }
         self.apply(schedule);
     }
@@ -368,8 +389,10 @@ impl Inner {
             "webgl2" => crate::BackendChoice::Webgl2,
             _ => self.options.backend,
         };
-        let gpu = gpu::create(&self.canvas, choice, size).await?;
+        let webvg = crate::webvg::WebvgSwitch::new(self.options.webvg);
+        let gpu = gpu::create(&self.canvas, choice, size, webvg).await?;
         self.backend.set(gpu.backend);
+        self.webvg.set(gpu.webvg.with_isolated(cross_origin_isolated()));
         let format = gpu.format();
         let sample_count = match self.options.msaa {
             1 => 1,
@@ -566,21 +589,23 @@ impl Inner {
         package::verify(&manifest, &by_name)
     }
 
-    async fn open(self: &Rc<Self>, url: String) -> Result<(), WebError> {
+    async fn open(self: &Rc<Self>, url: String) -> Result<(), OpenFailure> {
         let generation = self.open_generation.get() + 1;
         self.open_generation.set(generation);
-        let package = Self::fetch_package(&url).await?;
-        if generation != self.open_generation.get() {
-            return Err(WebError::new(
-                "open_superseded",
-                "a later open() replaced this one",
-            ));
+        let fetched = Self::fetch_package(&url).await;
+        // What happened to the player meanwhile comes before how the fetch ended: the failure of an open
+        // that no longer counts must not read as (or show an overlay for) a failure of the product shown.
+        if self.player.borrow().destroyed() {
+            return Err(WebError::new("destroyed", "the player was destroyed").into());
         }
+        if generation != self.open_generation.get() {
+            return Err(WebError::new("open_superseded", "a later open() replaced this one").into());
+        }
+        let package = fetched?;
         let mut product = PackageProduct::open(package, &self.studio_id)?;
         let view = ProductView::for_product(&mut product)?;
-        self.player
-            .borrow_mut()
-            .install(Box::new(product), Box::new(view))?;
+        self.with(|p| p.install(Box::new(product), Box::new(view)))
+            .map_err(OpenFailure::Reported)?;
         self.installed_generation.set(generation);
         let waiter = js_sys::Promise::new(&mut |resolve, reject| {
             self.ready_waiters
@@ -604,9 +629,29 @@ impl Inner {
                 .map(|(known, _)| *known)
                 .find(|known| code.as_deref() == Some(known))
                 .unwrap_or("render_failed");
-            WebError::new(code, describe(&e))
+            let error = WebError::new(code, describe(&e));
+            // `open_superseded` came with another open's `ready`; every other code came with its `error` event.
+            if code == "open_superseded" {
+                OpenFailure::New(error)
+            } else {
+                OpenFailure::Reported(error)
+            }
         })?;
         Ok(())
+    }
+}
+
+/// Why an open failed, and whether the page was told: each failure is one `error` event.
+enum OpenFailure {
+    /// No event was sent yet.
+    New(WebError),
+    /// The player sent the event itself.
+    Reported(WebError),
+}
+
+impl From<WebError> for OpenFailure {
+    fn from(error: WebError) -> Self {
+        Self::New(error)
     }
 }
 
@@ -646,6 +691,15 @@ pub struct RegiaViewer {
     inner: Rc<Inner>,
 }
 
+/// Whether the page is cross-origin isolated (`crossOriginIsolated`); false where the global has no such
+/// flag.
+fn cross_origin_isolated() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"crossOriginIsolated".into())
+        .ok()
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(false)
+}
+
 fn throw(inner: &Rc<Inner>, error: WebError) -> JsValue {
     let error = inner.with(|p| p.report(error));
     error_value(&error)
@@ -673,12 +727,14 @@ impl RegiaViewer {
                 error_value(&e)
             })?;
             let id = NEXT_ID.with(|n| n.replace(n.get() + 1));
+            let webvg = Cell::new(crate::webvg::WebvgSwitch::new(options.webvg));
             let inner = Rc::new(Inner {
                 id,
                 player: RefCell::new(Player::new(Box::new(now_ms))),
                 canvas,
                 options,
                 backend: Cell::new("none"),
+                webvg,
                 listeners: RefCell::default(),
                 raf_closure: RefCell::default(),
                 raf_id: Cell::new(None),
@@ -723,7 +779,8 @@ impl RegiaViewer {
         future_to_promise(async move {
             match inner.open(url).await {
                 Ok(()) => Ok(JsValue::UNDEFINED),
-                Err(e) => Err(throw(&inner, e)),
+                Err(OpenFailure::New(e)) => Err(throw(&inner, e)),
+                Err(OpenFailure::Reported(e)) => Err(error_value(&e)),
             }
         })
     }
@@ -809,7 +866,10 @@ impl RegiaViewer {
     /// Loop and draw counters, the backend, and the last switch time.
     pub fn stats(&self) -> Result<JsValue, JsValue> {
         let backend = self.inner.backend.get();
-        let v = self.inner.player.borrow().stats(backend);
+        let mut v = self.inner.player.borrow().stats(backend);
+        if let Some(stats) = v.as_object_mut() {
+            stats.insert("webvg".to_owned(), self.inner.webvg.get().status());
+        }
         to_js(&v)
     }
 

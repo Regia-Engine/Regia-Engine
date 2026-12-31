@@ -15,7 +15,8 @@ use crate::geom::height::{HeightGrid, HeightHookResolver, NoHeightHooks, normal 
 use crate::geom::poly2::{polygon_contains, segment_distance};
 use crate::geom::tri_source::{
     HeightSurface, SourceTriangle, TriangleSource, height_bounds, height_is_convex_vertex,
-    height_is_in_vertex_cone, height_neighbor_normal, height_triangle_by_id, height_visit_overlaps,
+    height_is_in_vertex_cone, height_neighbor_normal, height_triangle_by_id, height_triangle_vertices_by_id,
+    height_visit_overlap_ids, height_visit_overlaps,
 };
 use crate::geom::tris::{GroundHit, LayeredGroundParams, StaticTriSet};
 use crate::hash::{Mix, StateHash};
@@ -377,6 +378,25 @@ impl TriangleSource for LayeredTerrain {
         });
     }
 
+    fn visit_overlap_ids(&self, aabb: Aabb, visit: &mut dyn FnMut(u32) -> bool) {
+        let mut keep_going = true;
+        let _span = tracing::trace_span!("layered_terrain_triangles").entered();
+        height_visit_overlap_ids(self.surface(), aabb, &mut |id| {
+            if !visit(id) {
+                keep_going = false;
+                false
+            } else {
+                true
+            }
+        });
+        if !keep_going {
+            return;
+        }
+        let base_id = self.grid_triangle_count();
+        self.layers
+            .visit_overlap_ids(aabb, &mut |id| visit(base_id.saturating_add(id)));
+    }
+
     fn triangle_by_id(&self, id: u32) -> Option<SourceTriangle> {
         let _span = tracing::trace_span!("layered_terrain_triangle").entered();
         let base_id = self.grid_triangle_count();
@@ -386,6 +406,16 @@ impl TriangleSource for LayeredTerrain {
             let mut tri = self.layers.triangle_by_id(id - base_id)?;
             tri.id = id;
             Some(tri)
+        }
+    }
+
+    fn triangle_vertices_by_id(&self, id: u32) -> Option<[Vec3; 3]> {
+        let _span = tracing::trace_span!("layered_terrain_triangle").entered();
+        let base_id = self.grid_triangle_count();
+        if id < base_id {
+            height_triangle_vertices_by_id(self.surface(), id)
+        } else {
+            self.layers.triangle_vertices_by_id(id - base_id)
         }
     }
 

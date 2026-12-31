@@ -83,8 +83,14 @@ pub struct CookArgs {
     /// ids; a sidecar that names another id stops the cook (`asset_id_conflict`).
     #[arg(long, value_name = "FILE", conflicts_with_all = ["stats", "size_report", "pack_report"])]
     pub ids: Option<PathBuf>,
+    /// Build profile (`dev`, `shipping`, `server`, or `[profiles.<name>]` in `Regia.toml`) whose
+    /// serialized `texture_tier` feeds the tier cook unless overridden by `--texture-tier`
+    /// (ADR-15746).
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["stats", "size_report", "pack_report"])]
+    pub profile: Option<String>,
     /// Derive alternative pak directories from cached texture mips, e.g. LOW=1024, HIGH=2048,
-    /// ULTRA=0 (full chain). Repeatable; writes texture_tiers/<NAME>/ beside the ordinary paks.
+    /// ULTRA=0 (full chain). Repeatable; writes `texture_tiers/<NAME>/` beside the ordinary paks.
+    /// Overrides `[profiles.<name>] texture_tier` when combined with `--profile`.
     #[arg(long = "texture-tier", value_name = "NAME=MAX_EDGE_PX", conflicts_with_all = ["stats", "size_report", "pack_report"])]
     pub texture_tier: Vec<regia_asset_pipeline::texture_tiers::TextureTier>,
     /// `cache prune | stats`: maintain the shared cook cache instead of cooking.
@@ -354,7 +360,7 @@ fn run_cache_action(args: &CookArgs, action: &CacheAction) -> anyhow::Result<()>
             .map_err(anyhow::Error::msg)?;
             let (entries, bytes) = cook_cache::cache_totals(backend.as_ref())?;
             let platform = platform_tag(args)?;
-            let last = cook_cache::last_summary(&regia_asset::cooked_cache_dir(&args.project, &platform));
+            let last = cook_cache::last_summary(&super::settled_cache_dir(&args.project, &platform));
             if args.json {
                 let value = serde_json::json!({
                     "location": backend.location(),
@@ -398,6 +404,9 @@ pub fn run(args: &CookArgs) -> anyhow::Result<()> {
     if args.action.is_some() && !args.texture_tier.is_empty() {
         anyhow::bail!("texture_tier_invalid: --texture-tier requires a cook, not a cache action");
     }
+    if args.action.is_some() && args.profile.is_some() {
+        anyhow::bail!("texture_tier_invalid: --profile requires a cook, not a cache action");
+    }
     if let Some(CookAction::Cache(action)) = &args.action {
         return run_cache_action(args, action);
     }
@@ -434,7 +443,7 @@ pub fn run(args: &CookArgs) -> anyhow::Result<()> {
     // and independent of the project's actual assets. Recorded in docs/evidence/terrain-data/budgets.md.
     if args.stats && args.json {
         let platform = platform_tag(args)?;
-        let cache_dir = regia_asset::cooked_cache_dir(&args.project, &platform);
+        let cache_dir = super::settled_cache_dir(&args.project, &platform);
         let stats = texture_stats::texture_format_stats(&cache_dir, &platform).map_err(anyhow::Error::msg)?;
         println!(
             "{}",
@@ -453,7 +462,7 @@ pub fn run(args: &CookArgs) -> anyhow::Result<()> {
             regia_asset_pipeline::format_budget_report_for_platform(&params, &budget, &platform)
         );
         // Actual tiled sizes, per slot and per map, from the cooked cache.
-        let cache_dir = regia_asset::cooked_cache_dir(&args.project, &platform);
+        let cache_dir = super::settled_cache_dir(&args.project, &platform);
         match regia_asset_pipeline::format_terrain_stats(&cache_dir) {
             Ok(Some(stats)) => println!("{stats}"),
             Ok(None) => eprintln!("stats: no cooked terrain in {}", cache_dir.display()),
@@ -551,10 +560,26 @@ fn cook_and_pack(args: &CookArgs) -> anyhow::Result<serde_json::Value> {
         return Ok(serde_json::Value::Null);
     }
 
+    // Without this a mistyped `--project` cooks nothing, writes a cache folder there and succeeds.
+    if !args.project.is_dir() {
+        anyhow::bail!("{} is not a project folder", args.project.display());
+    }
+
     // Validate quality.
     if args.quality != "fast" && args.quality != "final" {
         anyhow::bail!("--quality must be `fast` or `final`, got `{}`", args.quality);
     }
+    // Resolve profile and texture tier precedence before cleaning or cooking so unknown profiles,
+    // malformed manifest tiers, or server CLI overrides refuse without touching cache or paks.
+    let resolved_profile = match &args.profile {
+        Some(name) => {
+            let manifest = crate::manifest::Manifest::load(&args.project)?;
+            Some(super::build_profile::resolve(&manifest, name)?)
+        }
+        None => None,
+    };
+    let effective_tiers =
+        super::build_profile::resolve_cook_texture_tiers(resolved_profile.as_ref(), &args.texture_tier)?;
     // A ship cook refuses C++ compiled other than the engine's; a plain cook warns (ADR-14773).
     cxx_canary_gate(args.ship)?;
     // `--ids` (ADR-8460): the missing sidecars of sources not in version control get their
@@ -576,7 +601,7 @@ fn cook_and_pack(args: &CookArgs) -> anyhow::Result<serde_json::Value> {
 
     // Clean if requested.
     if args.clean {
-        let cache_dir = regia_asset::cooked_cache_dir(&args.project, &platform);
+        let cache_dir = super::settled_cache_dir(&args.project, &platform);
         if cache_dir.is_dir() {
             tracing::info!("cleaning {}", cache_dir.display());
             std::fs::remove_dir_all(&cache_dir)?;
@@ -608,7 +633,7 @@ fn cook_and_pack(args: &CookArgs) -> anyhow::Result<serde_json::Value> {
     super::assets_validate::cook_validation(&args.project, &platform)?;
 
     // Generate pak files from cooked assets.
-    let cache_dir = regia_asset::cooked_cache_dir(&args.project, &platform);
+    let cache_dir = super::settled_cache_dir(&args.project, &platform);
     let compress = args.quality == "final";
     let gpu_meshes = gpu_meshes_choice(args, &platform, gpu_meshes_for(&cache_dir))?;
     let mut paks = pack_paks(
@@ -620,10 +645,10 @@ fn cook_and_pack(args: &CookArgs) -> anyhow::Result<serde_json::Value> {
         gpu_meshes,
     )?;
 
-    // Tier paks follow the ordinary paks' lz4 minimum saving (ADR-7971, ADR-8574).
+    // Tier paks follow the ordinary paks' lz4 minimum saving (ADR-7971, ADR-8574, ADR-15746).
     let tier_paks = regia_asset_pipeline::texture_tiers::write_texture_tier_paks_with(
         &pak_dir,
-        &args.texture_tier,
+        &effective_tiers,
         compress,
         pak_min_ratio(args),
     )?;
@@ -953,6 +978,7 @@ mod tests {
             size_report: false,
             lightmap_tiers: false,
             ids: None,
+            profile: None,
             texture_tier: Vec::new(),
             shared_cache: None,
             read_only: false,

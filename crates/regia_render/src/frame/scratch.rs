@@ -81,6 +81,14 @@ impl<B: Reuse> Slot<B> {
         buf
     }
 
+    /// The buffer, keeping its elements from the last frame, with the room it had. Hand it back
+    /// with [`Self::give`].
+    pub(crate) fn take_kept(&mut self) -> B {
+        let buf = std::mem::take(&mut self.buf);
+        self.room = buf.room();
+        buf
+    }
+
     /// Keeps `buf` for the next frame. Counts a growth when it holds more room than it was
     /// taken out with (it reallocated, or a dropped buffer was replaced by a new one).
     pub(crate) fn give(&mut self, buf: B) {
@@ -91,6 +99,12 @@ impl<B: Reuse> Slot<B> {
         self.buf = buf;
     }
 
+    /// Room of the stored buffer.
+    #[cfg(test)]
+    pub(crate) fn held_room(&self) -> usize {
+        self.buf.room()
+    }
+
     /// Growths since the slot was created.
     pub(crate) fn growths(&self) -> u64 {
         self.growths
@@ -98,6 +112,11 @@ impl<B: Reuse> Slot<B> {
 }
 
 impl<T> Slot<Vec<T>> {
+    /// Elements stored in the buffer from the last frame.
+    pub(crate) fn held_len(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Allocation of the stored buffer. An empty buffer's pointer is dangling.
     #[cfg(test)]
     pub(crate) fn vec_ptr(&self) -> *const T {
@@ -217,26 +236,27 @@ pub(super) struct FrameScratch {
     pub(super) caster_slot: Slot<Vec<usize>>,
     /// The frame's shadow jobs.
     pub(super) shadow_jobs: Slot<Vec<super::ShadowJob>>,
+    /// The moving casters of one cascade by shadow page.
+    pub(super) overlay_bins: Slot<super::overlay_bins::OverlayBins>,
     /// Rigid opaque draws submitted to the GPU cull.
     pub(super) cull_meshes: Slot<Vec<crate::gpu_driven::CullMesh>>,
-    /// Indirect command index by object key, after the cull upload.
-    pub(super) cull_slots: Slot<KeyMap<u64, u32>>,
-    /// First draw index by object key, for the storage-object upload.
-    pub(super) object_draw: Slot<KeyMap<u64, usize>>,
+    /// Indirect command index of each frame draw, after the cull upload.
+    pub(super) cull_slots: Slot<Vec<u32>>,
     /// The storage objects' bytes (`GPU_OBJECT_STRIDE` per culled draw).
     pub(super) object_bytes: Slot<Vec<u8>>,
     /// The frame's draws. Taken by `build_draw_list` and given back from `finish_frame`.
     pub(super) draws: Slot<Vec<super::Draw>>,
+    /// The cache visits settled ahead of the draw list, one row per submitted mesh.
+    pub(super) settled: Slot<Vec<super::settled::SettledRow>>,
     /// Stream-pass order: `(material key, mesh index, priority)`. The mesh index names
     /// `scene.meshes`, so the slot does not borrow a material across the frame.
     pub(super) stream_order: Slot<Vec<(u64, u32, f32)>>,
     /// First mesh index of each material key in this frame's stream pass.
     pub(super) stream_in_scene: Slot<KeyMap<u64, u32>>,
-    /// The velocity pass: `(mesh, skinned, cull none, order, draw)` sort keys, instances, the
+    /// The velocity pass: `(mesh, skinned, cull none, order, draw)` sort keys, the
     /// skinned palettes (current and previous) and the batched draws (emptied before they are
     /// kept, so no buffer handle outlives the frame).
-    pub(super) velocity_keyed: Slot<Vec<VelocityKey>>,
-    pub(super) velocity_instances: Slot<Vec<crate::taau::VelocityInstance>>,
+    pub(super) velocity_keyed: Slot<crate::kept_sort::KeptSort<VelocityKey>>,
     pub(super) velocity_joints: Slot<Vec<crate::skin::JointMatrix>>,
     pub(super) velocity_draws: Slot<Vec<crate::taau::VelocityDraw>>,
     /// Growth total at the start of the current frame.
@@ -276,15 +296,15 @@ impl FrameScratch {
             self.casters.growths(),
             self.caster_slot.growths(),
             self.shadow_jobs.growths(),
+            self.overlay_bins.growths(),
             self.cull_meshes.growths(),
             self.cull_slots.growths(),
-            self.object_draw.growths(),
             self.object_bytes.growths(),
             self.velocity_keyed.growths(),
-            self.velocity_instances.growths(),
             self.velocity_joints.growths(),
             self.velocity_draws.growths(),
             self.draws.growths(),
+            self.settled.growths(),
             self.stream_order.growths(),
             self.stream_in_scene.growths(),
         ]
@@ -339,7 +359,7 @@ impl FrameScratch {
 ///
 /// One id per draw, not per [`crate::FrameMesh::object_key`]. Two draws that share an object
 /// key (a LOD cross-fade, or two meshes of one object) keep their own `lod_dither` and their
-/// own indirect command. A repeated id still shares the first draw's record.
+/// own indirect command.
 #[inline]
 pub(super) fn gpu_record_id(index: usize) -> u64 {
     index as u64
@@ -369,26 +389,23 @@ pub(super) fn object_uniform_key(object: u64, lod_dither_bits: u32) -> (u64, u32
 /// Packs one object record per GPU-culled draw at its object slot (`GPU_OBJECT_STRIDE` each)
 /// into `bytes`, for `GpuCuller::write_objects`.
 ///
-/// `draw_objects` are the record ids of the frame's draws in draw order ([`gpu_record_id`]).
-/// A GPU draw takes the record of the first draw with its id (`object_at(draw index)`).
-/// `first_draw` and `bytes` are scratch: both are cleared here and keep their room for the
-/// next frame.
+/// A GPU draw's `object` is the [`gpu_record_id`] of one of the frame's `draw_count` draws, that
+/// is its index, and takes the record `object_at(index)`; an id past them keeps a zero record.
+/// `bytes` is scratch: it is cleared here and keeps its room for the next frame.
 pub(super) fn pack_gpu_objects(
     bytes: &mut Vec<u8>,
-    first_draw: &mut KeyMap<u64, usize>,
-    draw_objects: impl Iterator<Item = u64>,
+    draw_count: usize,
     gpu_draws: &[crate::gpu_driven::GpuDraw],
     object_at: impl Fn(usize) -> super::ObjectData,
 ) {
-    first_draw.clear();
-    for (index, object) in draw_objects.enumerate() {
-        first_draw.entry(object).or_insert(index);
-    }
     let stride = size_of::<super::ObjectData>();
     bytes.clear();
     bytes.resize(gpu_draws.len() * stride, 0);
     for gpu in gpu_draws {
-        let Some(&index) = first_draw.get(&gpu.object) else {
+        let Some(index) = usize::try_from(gpu.object)
+            .ok()
+            .filter(|&index| index < draw_count)
+        else {
             continue;
         };
         let start = gpu.object_slot as usize * stride;
@@ -532,30 +549,28 @@ mod tests {
     }
 
     #[test]
-    fn gpu_objects_land_at_their_slots_and_the_first_draw_of_a_key_wins() {
+    fn gpu_objects_land_at_their_slots() {
         let mut bytes = Vec::new();
-        let mut first = KeyMap::default();
-        // Draw order: objects 10, 20, 10 (a duplicate key takes the first draw), 30 (not culled).
-        let keys = [10u64, 20, 10, 30];
+        // Four draws; the cull took the first two and an id that names no draw.
         let objects = [object(1.0, 1), object(2.0, 2), object(3.0, 3), object(4.0, 4)];
         let gpu = [
             GpuDraw {
-                object: 20,
+                object: gpu_record_id(1),
                 index: 0,
                 object_slot: 0,
             },
             GpuDraw {
-                object: 10,
+                object: gpu_record_id(0),
                 index: 1,
                 object_slot: 1,
             },
             GpuDraw {
-                object: 99,
+                object: gpu_record_id(objects.len()),
                 index: 2,
                 object_slot: 2,
             },
         ];
-        pack_gpu_objects(&mut bytes, &mut first, keys.iter().copied(), &gpu, |i| objects[i]);
+        pack_gpu_objects(&mut bytes, objects.len(), &gpu, |i| objects[i]);
         let stride = size_of::<super::super::ObjectData>();
         assert_eq!(bytes.len(), 3 * stride);
         assert_eq!(&bytes[..stride], bytemuck::bytes_of(&objects[1]));
@@ -564,11 +579,10 @@ mod tests {
             bytes[2 * stride..].iter().all(|&b| b == 0),
             "an unknown object stays zero"
         );
-        // A second frame of the same draws reuses both buffers.
-        let (bytes_at, room) = (bytes.as_ptr(), first.capacity());
-        pack_gpu_objects(&mut bytes, &mut first, keys.iter().copied(), &gpu, |i| objects[i]);
+        // A second frame of the same draws reuses the buffer.
+        let bytes_at = bytes.as_ptr();
+        pack_gpu_objects(&mut bytes, objects.len(), &gpu, |i| objects[i]);
         assert_eq!(bytes.as_ptr(), bytes_at);
-        assert_eq!(first.capacity(), room);
         assert_eq!(&bytes[stride..2 * stride], bytemuck::bytes_of(&objects[0]));
     }
 
@@ -579,7 +593,6 @@ mod tests {
     #[test]
     fn a_cross_fade_pair_that_shares_an_object_key_keeps_both_dithers() {
         let mut bytes = Vec::new();
-        let mut first = KeyMap::default();
         let plus = 0.4f32.to_bits();
         let minus = (-0.4f32).to_bits();
         let objects = [object_y(plus), object_y(minus)];
@@ -600,7 +613,7 @@ mod tests {
                 object_slot: 1,
             },
         ];
-        pack_gpu_objects(&mut bytes, &mut first, ids.into_iter(), &gpu, |i| objects[i]);
+        pack_gpu_objects(&mut bytes, ids.len(), &gpu, |i| objects[i]);
         let stride = size_of::<super::super::ObjectData>();
         assert_eq!(bytes.len(), 2 * stride);
         let skin_y = |slot: usize| {

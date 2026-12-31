@@ -9,7 +9,7 @@ use regia_physics::cloth::{
 };
 use regia_physics::convex_decomposition::ConvexHull;
 use regia_physics::platformer2d::PlatformerWorld;
-use regia_physics::step::shape_to_shared_shape;
+use regia_physics::validate_shape;
 
 fn target(p: Vec3) -> PoseTarget {
     PoseTarget {
@@ -125,10 +125,10 @@ fn negative_zero_cylinder_sizes_are_rejected() {
         radius,
         axis: regia_physics::ShapeAxis::Y,
     };
-    assert!(shape_to_shared_shape(&cyl(1.0, 1.0)).is_some());
-    assert!(shape_to_shared_shape(&cyl(0.0, 1.0)).is_some());
-    assert!(shape_to_shared_shape(&cyl(-0.0, 1.0)).is_none());
-    assert!(shape_to_shared_shape(&cyl(1.0, -0.0)).is_none());
+    assert!(validate_shape(&cyl(1.0, 1.0)));
+    assert!(validate_shape(&cyl(0.0, 1.0)));
+    assert!(!validate_shape(&cyl(-0.0, 1.0)));
+    assert!(!validate_shape(&cyl(1.0, -0.0)));
 }
 
 #[test]

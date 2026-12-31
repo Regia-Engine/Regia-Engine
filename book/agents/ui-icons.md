@@ -39,13 +39,15 @@ commands.spawn((UiNode, Icon::new("gear").with_size(IconSize::Small)));
   size (a node whose size is `Auto`, or still the size the icon wrote, follows the icon).
 - **Scaling rules**, for the size in physical px (UI size times the UI scale):
   1. a drawing within 1 px of it draws at its own size, texel for texel;
-  2. otherwise the smallest larger drawing, scaled down to whole pixels;
+  2. otherwise the smallest larger drawing, scaled down to whole pixels. Up to 64 px it is drawn from a copy
+     box-averaged to exactly that size (every source pixel counts by the area it covers, in linear light with
+     premultiplied alpha), so thin strokes do not shimmer or drop out; the node reports `downsampled`;
   3. otherwise the largest drawing, scaled up, flagged `upscaled` (softer).
 - **Tint** (`IconTint`): `Theme` (default) takes the nearest themed ancestor's `icon_color`, else its text color, else
   the theme's `color.text`, so icons follow a theme switch and its cross-fade. `Color(c)` is fixed. `Original` keeps
   full-color artwork.
 
-`IconState` records the outcome on the node: `missing`, `variant_px`, `draw_px`, `upscaled`, `tint`, `ui_px`. A
+`IconState` records the outcome on the node: `missing`, `variant_px`, `draw_px`, `upscaled`, `downsampled`, `tint`, `ui_px`. A
 missing icon draws nothing.
 
 ## Method
@@ -53,8 +55,9 @@ missing icon draws nothing.
 `ui.icons { entity? }` (read-only, permission `read`).
 
 - Without `entity`: `{ sheets, generation, pending_pages, icons: [{ name, sizes }], nodes: [...], missing,
-  upscaled }`. `missing` lists the names of icon nodes whose icon is not loaded; `upscaled` counts soft icons.
-- With `entity` (alias `node`): that node's `{ entity, name, missing, ui_px, variant_px, draw_px, upscaled, tint,
+  upscaled, downsampled }`. `missing` lists the names of icon nodes whose icon is not loaded; `upscaled` counts soft icons, `downsampled` those
+  drawn from a box-averaged copy.
+- With `entity` (alias `node`): that node's `{ entity, name, missing, ui_px, variant_px, draw_px, upscaled, downsampled, tint,
   resolved }`.
 
 ```json

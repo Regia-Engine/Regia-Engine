@@ -71,10 +71,12 @@ pub fn keyframe_with_messages(keyframe: &[u8], tick_frame: &[u8]) -> Result<Vec<
         .map_err(|e| NetDemoError::Corrupt(format!("a frame does not decode: {e:?}")))
 }
 
-/// Whether a frame is a `TICK` frame.
+/// Whether a frame is a `TICK` frame (either removal form, ADR-16163).
 #[must_use]
 pub fn is_tick_frame(bytes: &[u8]) -> bool {
-    bytes.first().is_some_and(|tag| *tag == runtime::TAG_TICK)
+    bytes
+        .first()
+        .is_some_and(|tag| runtime::tick_removal_form(*tag).is_some())
 }
 
 /// Whether any registered component can hold an entity reference.

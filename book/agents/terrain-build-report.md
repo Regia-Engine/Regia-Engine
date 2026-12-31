@@ -89,4 +89,4 @@ one height grid.
 
 `cargo test -p regia_terrain --lib bake_report`
 
-`cargo test -p regia_agent --lib terrain_bake`
+`cargo test -p regia_agent_world --lib terrain_bake`

@@ -77,3 +77,11 @@ Re-record only when the growth is intended, and say why in the commit message. B
 the same compiler version and flags.
 
 See also [Android packaging](android.md) for `regia apk-size`, which splits an APK or AAB by entry kind.
+
+## Install archive
+
+`cargo xtask dist-size [--target linux|windows|macos] [--json] [--check] [--update]` builds `regia` and `regia-editor` and reports the ustar archive size, the unpacked size and the 20 largest files (ADR-16417). `--from DIR` measures a tree that is already built. Linux is a host `cargo build --profile release` (artifact directory `target/release`). Windows is `x86_64-pc-windows-msvc`, the same cargo line as `cargo xtask dist --target windows`: `cargo build --target x86_64-pc-windows-msvc` on Windows and `cargo xwin build --target x86_64-pc-windows-msvc` on Linux, with the binaries read from `target/x86_64-pc-windows-msvc/release`. macOS is `aarch64-apple-darwin` (`cargo build --target aarch64-apple-darwin`, binaries in `target/aarch64-apple-darwin/release`) and is built on the Mac. macOS off the Mac prints `mac_owed` and exits 0. Linux off Linux prints `build_unavailable` and exits 0. A host that cannot start the packaging build (no `cargo-xwin` for Windows off Windows) prints `build_unavailable` and the reason, and exits 1. A build that runs and fails does the same. Nothing is recorded in those cases.
+
+`docs/ci/dist-size.toml` stores one row per target. The tolerance is 5 percent of the latest recording, and the ceiling is the first recording. `--check` prints `recorded, not enforced (n/3)` until three recordings exist. After that, a size past the tolerance or the ceiling prints `over_budget` and exits 1. `--update` does not raise a ceiling that is already set. A shipped game still uses `docs/ci/size-budgets.toml` and its 3 percent tolerance. Empty or unreadable trees print `dist_size_empty` or `dist_size_unreadable`.
+
+Error codes: `build_unavailable`, `mac_owed`, `dist_size_unreadable`, `dist_size_empty`.

@@ -3,8 +3,8 @@
 //! the baseline goldens for both built-in schemes.
 //!
 //! Goldens: `tests/goldens/theme_sheet_{dark,light}.png`. Bless on the lavapipe reference with
-//! `REGIA_BLESS=1 cargo test -p ui_gallery --test theme_sheet` (reason for the commit message:
-//! "baseline before default-design changes"). Until a golden file exists the capture is only
+//! `REGIA_BLESS=1 cargo test -p ui_gallery --test theme_sheet` (the commit message
+//! says which part of the default design changed). Until a golden file exists the capture is only
 //! checked for being non-blank and the comparison is reported as not done.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -20,7 +20,9 @@ use regia_ui::{
 };
 use ui_gallery::gallery::UiGallery;
 use ui_gallery::shots::{capture, headless_app, resize};
-use ui_gallery::theme_sheet::{SHEET_SIZES, SHEET_STATES, SHEET_WIDGETS, SheetCell, SheetState, sheet_cells};
+use ui_gallery::theme_sheet::{
+    SHEET_SIZES, SHEET_STATES, SHEET_WIDGETS, SheetCell, SheetState, SheetWidget, sheet_cells,
+};
 
 fn main() {}
 
@@ -133,6 +135,29 @@ fn disabled_cells_dim_and_normal_cells_do_not() {
             "{widget:?} normal is dimmed: {:?}",
             normal.opacity
         );
+        if widget == SheetWidget::Progress {
+            // The default design marks a disabled progress bar by its fill, not by fading the bar:
+            // `color.text-disabled` in place of the accent (docs/specs/ui-default-design.md).
+            let gray = app
+                .world()
+                .resource::<UiThemes>()
+                .set
+                .resolve("regia-dark", None)
+                .expect("the dark theme resolves")
+                .color("color.text-disabled");
+            assert!(gray.is_some(), "the theme has no color.text-disabled");
+            assert_eq!(
+                disabled.accent, gray,
+                "a disabled progress bar keeps its accent fill"
+            );
+            assert_ne!(normal.accent, gray, "a normal progress bar has the disabled fill");
+            assert!(
+                disabled.opacity.is_none_or(|o| o >= 1.0),
+                "a disabled progress bar is faded as well: {:?}",
+                disabled.opacity
+            );
+            continue;
+        }
         assert!(
             disabled.opacity.is_some_and(|o| o <= DISABLED_OPACITY + 1e-3),
             "{widget:?} disabled is not dimmed: {:?}",

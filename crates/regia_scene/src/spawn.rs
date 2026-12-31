@@ -13,7 +13,7 @@ use regia_core::id::Guid;
 use regia_ecs::ecs::component::ComponentId;
 use regia_ecs::prelude::*;
 use regia_ecs::reflect::{AppTypeRegistry, CreateTypeData, ReflectRef, TypeRegistration};
-use regia_ecs::serialize::{ReflectCodec, SerializeError, UnknownTypePolicy};
+use regia_ecs::serialize::{ReflectCodec, SerializeError};
 
 use crate::components::{EntityGuid, Name};
 use crate::format::{SceneEntity, SceneFile};
@@ -52,14 +52,26 @@ pub struct SpawnOptions {
     pub unknown_types: UnknownTypePolicyOption,
 }
 
-/// Mirror of [`UnknownTypePolicy`] for [`SpawnOptions`] (the codec's enum is not `Default`-friendly).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Policy for a single spawn or a whole world. Installing `Preserve` as a resource keeps
+/// even default scene and prefab spawns lossless in worlds used for editing.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnknownTypePolicyOption {
     /// Skip unknown types with a warning (runtime default).
     #[default]
     Skip,
     /// Preserve unknown types as raw RON (editor).
     Preserve,
+}
+
+impl SpawnOptions {
+    /// Apply the world's preservation policy without downgrading an explicit `Preserve`.
+    pub(crate) fn in_world(&self, world: &World) -> Self {
+        let mut options = self.clone();
+        if let Some(UnknownTypePolicyOption::Preserve) = world.get_resource::<UnknownTypePolicyOption>() {
+            options.unknown_types = UnknownTypePolicyOption::Preserve;
+        }
+        options
+    }
 }
 
 /// The outcome of a successful spawn.
@@ -79,6 +91,49 @@ pub struct SpawnedScene {
 #[derive(Component, Reflect, Clone, Debug, Default, PartialEq)]
 #[reflect(Component, Default)]
 pub struct UnregisteredComponents(pub BTreeMap<String, String>);
+
+/// Values that component requirements supplied in place of authored data that could not be read,
+/// by type path. While such a value is unchanged the authored text is what a snapshot writes.
+#[derive(Component, Default)]
+struct RequiredDefaults(BTreeMap<&'static str, String>);
+
+/// Puts `preserved` on `entity`, noting which of its types a requirement has filled in meanwhile.
+pub(crate) fn keep_unreadable(
+    world: &mut World,
+    entity: Entity,
+    registry: &TypeRegistry,
+    preserved: UnregisteredComponents,
+) {
+    let mut defaults = RequiredDefaults::default();
+    let mut codec = ReflectCodec::new(registry);
+    for key in preserved.0.keys() {
+        if let Some(registration) =
+            regia_core::brand::lookup_type_path(key, |p| registry.get_with_type_path(p))
+            && let Some(data) = registration.data::<ReflectComponent>()
+            && let Some(value) = data.reflect(world.entity(entity))
+            && let Ok(text) = codec.to_ron_typed(value.as_partial_reflect())
+        {
+            defaults.0.insert(registration.type_info().type_path(), text);
+        }
+    }
+    let mut target = world.entity_mut(entity);
+    if !defaults.0.is_empty() {
+        target.insert(defaults);
+    }
+    target.insert(preserved);
+}
+
+/// Keep the original text alongside the part the current component can represent. Comparing
+/// canonical values lets an undo restore the ability to save without losing newer fields.
+#[derive(Component, Default)]
+struct ExtraFields(BTreeMap<&'static str, PartialComponent>);
+
+struct PartialComponent {
+    key: String,
+    raw: Box<ron::value::RawValue>,
+    known: Option<String>,
+    warning: String,
+}
 
 /// Components that never appear in the `components` map of a scene file (they are structural or
 /// derived). Keep in sync with the format documentation.
@@ -103,6 +158,13 @@ pub(crate) fn structural_type_paths() -> &'static HashSet<&'static str> {
             "bevy_ecs::hierarchy::Children",
             // Written from the live `Children` order by the snapshot itself, consumed on load.
             crate::hierarchy::CHILD_ORDER_PATH,
+            // Put on live entities by the streaming runtime and the physics guard, which own them: a
+            // file that carried one would load entities frozen, hidden or in a cell that is not
+            // there. `StreamAutoMember` is authored and stays.
+            "regia_scene::streaming::CellMember",
+            "regia_scene::streaming::CellRenderHidden",
+            "regia_scene::streaming::StreamFrozen",
+            "regia_scene::streaming::StreamGuarded",
         ])
     })
 }
@@ -224,7 +286,8 @@ pub fn spawn_scene(
     file: &SceneFile,
     opts: &SpawnOptions,
 ) -> Result<SpawnedScene, SceneSpawnError> {
-    spawn_scene_adopting(world, file, opts, &HashMap::new())
+    let options = opts.in_world(world);
+    spawn_scene_adopting(world, file, &options, &HashMap::new())
 }
 
 /// [`spawn_scene`] where records whose guid is in `adopt` are not spawned: the listed live
@@ -277,15 +340,16 @@ pub(crate) fn spawn_scene_adopting(
     result.entities = rows.len();
 
     // Pass 2: components.
-    let policy = match opts.unknown_types {
-        UnknownTypePolicyOption::Skip => UnknownTypePolicy::Skip,
-        UnknownTypePolicyOption::Preserve => UnknownTypePolicy::Preserve,
-    };
     for (entity, record) in &rows {
-        let unregistered = spawn_components(world, *entity, &record.components, &registry, policy);
+        let unregistered =
+            spawn_components(world, *entity, &record.components, &registry, opts.unknown_types);
         if !unregistered.is_empty() {
+            let action = match opts.unknown_types {
+                UnknownTypePolicyOption::Skip => "skipped",
+                UnknownTypePolicyOption::Preserve => "preserved",
+            };
             result.warnings.push(format!(
-                "entity {}: skipped unregistered component types: {}",
+                "entity {}: {action} unregistered component types: {}",
                 record.guid,
                 unregistered.join(", ")
             ));
@@ -348,6 +412,12 @@ pub(crate) fn spawn_scene_adopting(
             })
         };
         match parent {
+            Some(parent) if crate::hierarchy::would_create_cycle(world, entity, parent) => {
+                result.warnings.push(format!(
+                    "entity {}: parent {parent_guid} would close a parent cycle; left as a root",
+                    record.guid
+                ));
+            }
             Some(parent) => {
                 if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
                     entity_mut.insert(ChildOf(parent));
@@ -422,60 +492,71 @@ pub(crate) fn cycle_closing_links(parent_of: &[Option<usize>]) -> Vec<bool> {
 /// Inserts the component values of one entity record. Returns the type paths that were not
 /// registered (already turned into a warning by the caller; under `Preserve` they are also kept
 /// on the entity in [`UnregisteredComponents`]).
-fn spawn_components(
+pub(crate) fn spawn_components(
     world: &mut World,
     entity: Entity,
     components: &BTreeMap<String, Box<ron::value::RawValue>>,
     registry: &TypeRegistry,
-    policy: UnknownTypePolicy,
+    policy: UnknownTypePolicyOption,
 ) -> Vec<String> {
     let mut unregistered = Vec::new();
     let mut preserved = BTreeMap::new();
-    let mut codec = ReflectCodec::new(registry).unknown_types(policy);
+    let mut extra = ExtraFields::default();
+    let mut codec = ReflectCodec::new(registry);
     let mut entity_mut = match world.get_entity_mut(entity) {
         Ok(entity) => entity,
         Err(_) => return unregistered,
     };
     for (type_path, raw) in components {
-        let Some(registration) =
-            regia_core::brand::lookup_type_path(type_path.as_str(), |p| registry.get_with_type_path(p))
-        else {
-            unregistered.push(type_path.clone());
-            if policy == UnknownTypePolicy::Preserve {
-                preserved.insert(type_path.clone(), raw.get_ron().to_owned());
-            }
-            continue;
-        };
-        let Some(reflect_component) = registration.data::<ReflectComponent>() else {
-            unregistered.push(format!("{type_path} (no ReflectComponent)"));
-            continue;
-        };
-        let decoded = codec
-            .from_ron_typed(raw.get_ron(), registration)
-            .map_err(|err| err.to_string())
-            .and_then(|value| {
-                check_format_version(registration, value.as_partial_reflect())?;
-                Ok(value)
+        let before = codec.warnings().len();
+        let decoded = regia_core::brand::lookup_type_path(type_path, |p| registry.get_with_type_path(p))
+            .ok_or_else(|| type_path.clone())
+            .and_then(|registration| {
+                let component = registration
+                    .data::<ReflectComponent>()
+                    .ok_or_else(|| format!("{type_path} (no ReflectComponent)"))?;
+                let value = codec
+                    .from_ron_typed(raw.get_ron(), registration)
+                    .map_err(|err| format!("{type_path} ({err})"))?;
+                check_format_version(registration, value.as_partial_reflect())
+                    .map_err(|err| format!("{type_path} ({err})"))?;
+                if policy == UnknownTypePolicyOption::Preserve
+                    && let Some(warning) = codec.warnings().get(before).cloned()
+                {
+                    extra.0.insert(
+                        registration.type_info().type_path(),
+                        PartialComponent {
+                            key: type_path.clone(),
+                            raw: raw.clone(),
+                            known: codec.to_ron_typed(value.as_partial_reflect()).ok(),
+                            warning,
+                        },
+                    );
+                }
+                Ok((component, value))
             });
         match decoded {
-            Ok(value) => reflect_component.insert(&mut entity_mut, &*value, registry),
-            Err(err) => {
-                unregistered.push(format!("{type_path} ({err})"));
-                if policy == UnknownTypePolicy::Preserve {
+            Ok((component, value)) => component.insert(&mut entity_mut, &*value, registry),
+            Err(reason) => {
+                unregistered.push(reason);
+                if policy == UnknownTypePolicyOption::Preserve {
                     preserved.insert(type_path.clone(), raw.get_ron().to_owned());
                 }
             }
         }
     }
+    if !extra.0.is_empty() {
+        entity_mut.insert(extra);
+    }
     if !preserved.is_empty() {
-        entity_mut.insert(UnregisteredComponents(preserved));
+        keep_unreadable(world, entity, registry, UnregisteredComponents(preserved));
     }
     unregistered
 }
 
 /// A reflected component saved with a `format_version` field. Add `FormatVersion` to its `#[reflect(...)]` list and
 /// [`spawn_scene`] leaves a component written by a newer build out of the world, with a warning (and, under
-/// [`UnknownTypePolicy::Preserve`], its text kept for the next save), the same way as a type it does not know.
+/// [`UnknownTypePolicyOption::Preserve`], its text kept for the next save), the same way as a type it does not know.
 pub trait FormatVersion {
     /// The newest `format_version` this build reads.
     const CURRENT: u32;
@@ -632,7 +713,26 @@ pub trait SnapshotCache {
 pub fn snapshot_scene_cached(
     world: &mut World,
     filter: &SnapshotFilter,
+    cache: Option<&mut (dyn SnapshotCache + '_)>,
+) -> Result<SceneFile, SceneSpawnError> {
+    snapshot_filtered(world, filter, cache, None)
+}
+
+/// [`snapshot_scene`] of the `selected` live entities only; a child of an entity outside the
+/// selection becomes a root. An entity outside it that cannot be saved does not fail the call.
+#[doc(hidden)]
+pub fn snapshot_selection(
+    world: &mut World,
+    selected: &HashSet<Entity>,
+) -> Result<SceneFile, SceneSpawnError> {
+    snapshot_filtered(world, &SnapshotFilter::default(), None, Some(selected))
+}
+
+fn snapshot_filtered(
+    world: &mut World,
+    filter: &SnapshotFilter,
     mut cache: Option<&mut (dyn SnapshotCache + '_)>,
+    selected: Option<&HashSet<Entity>>,
 ) -> Result<SceneFile, SceneSpawnError> {
     sync_feed_attach(world);
     let registry_handle = world.resource::<AppTypeRegistry>().0.clone();
@@ -645,7 +745,9 @@ pub fn snapshot_scene_cached(
     let mut query_state = QueryState::<(Entity, &EntityGuid)>::new(world);
     for (entity, guid) in query_state.iter(world) {
         let _ = guid;
-        candidates.push(entity);
+        if selected.is_none_or(|selected| selected.contains(&entity)) {
+            candidates.push(entity);
+        }
     }
     drop(query_state);
     // Query order depends on archetype creation order; write records in guid order so a resave is
@@ -712,6 +814,7 @@ pub fn snapshot_scene_cached(
             &registry,
             &mut codec,
             cache.as_deref_mut(),
+            selected.is_none(),
         )?
         else {
             continue;
@@ -722,9 +825,10 @@ pub fn snapshot_scene_cached(
                 added_under.entry(placed.instance_root).or_default().push(*entity);
             }
             None => {
-                if world
-                    .get::<ChildOf>(*entity)
-                    .is_some_and(|link| world.get::<prefab::PrefabLink>(link.parent()).is_some())
+                if selected.is_none()
+                    && world
+                        .get::<ChildOf>(*entity)
+                        .is_some_and(|link| world.get::<prefab::PrefabLink>(link.parent()).is_some())
                 {
                     tracing::warn!(target: "regia_scene", "snapshot: {} hangs under a prefab instance outside the snapshot; saving as root", guid_of(world, *entity));
                 }
@@ -753,6 +857,9 @@ pub fn snapshot_scene_cached(
 
     drop(registry);
     drop(registry_handle);
+    if selected.is_none() {
+        crate::layers::include_unloaded(world, filter.level, &mut file);
+    }
     file.validate()?;
     Ok(file)
 }
@@ -947,6 +1054,40 @@ fn serialize_components(
         if let Some(watched) = watched.as_mut() {
             watched.push(component_id);
         }
+        if let Some(original) = world
+            .get::<ExtraFields>(entity)
+            .and_then(|extra| extra.0.get(type_path))
+        {
+            let current = world
+                .get_entity(entity)
+                .ok()
+                .and_then(|entity| reflect_component.reflect(entity))
+                .and_then(|value| codec.to_ron_typed(value.as_partial_reflect()).ok());
+            // A later origin adjustment rewrites transforms, which would erase the raw fields.
+            let shifted = type_id == std::any::TypeId::of::<crate::Transform>()
+                && world
+                    .get_resource::<crate::streaming::OriginOffset>()
+                    .is_some_and(|offset| offset.0 != [0.0; 3]);
+            if shifted || current.is_none() || current != original.known {
+                return Err(SceneSpawnError::Invalid(format!(
+                    "cannot save {type_path} on {guid} without losing data ({}). Undo the edit or open with a compatible version",
+                    original.warning
+                )));
+            }
+            components.insert(original.key.clone(), original.raw.clone());
+            continue;
+        }
+        // Parking hides a member temporarily. Its descendants keep their own visibility.
+        if type_id == std::any::TypeId::of::<crate::components::Visibility>()
+            && let Some(parked) = world.get::<crate::layers::LayerParked>(entity)
+            && !parked.inherited
+        {
+            let text = codec.to_ron_typed(&parked.restore)?;
+            let raw = ron::value::RawValue::from_ron(text.trim_end())
+                .map_err(|err| SceneSpawnError::Invalid(format!("visibility on {guid}: {err}")))?;
+            components.insert(type_path.to_owned(), raw.to_owned());
+            continue;
+        }
         let cloned = world
             .get_entity_mut(entity)
             .ok()
@@ -974,12 +1115,31 @@ fn serialize_components(
         }
     }
 
-    // Preserved unknown types (editor policy) go back verbatim.
+    // Registration alone does not replace a preserved value, and neither does an unchanged
+    // required default. Any other serialized live component wins, including when the file used
+    // its old type path.
     if let Some(preserved) = world.get::<UnregisteredComponents>(entity) {
+        let defaults = world.get::<RequiredDefaults>(entity);
         for (type_path, text) in &preserved.0 {
-            if let Ok(raw) = ron::value::RawValue::from_ron(text) {
-                components.insert(type_path.clone(), raw.to_owned());
+            let live_path =
+                regia_core::brand::lookup_type_path(type_path, |p| registry.get_with_type_path(p))
+                    .map(|registration| registration.type_info().type_path());
+            if let Some(path) = live_path
+                && let Some(live) = components.get(path)
+            {
+                let default = defaults.and_then(|values| values.0.get(path));
+                if default.is_none_or(|text| text.trim_end() != live.get_ron()) {
+                    continue;
+                }
+                // The original key may use an older spelling.
+                components.remove(path);
             }
+            let raw = ron::value::RawValue::from_ron(text).map_err(|err| {
+                SceneSpawnError::Invalid(format!(
+                    "invalid preserved component {type_path} on {guid}: {err}"
+                ))
+            })?;
+            components.insert(type_path.clone(), raw.to_owned());
         }
         if let Some(watched) = watched {
             watched.extend(world.component_id::<UnregisteredComponents>());
@@ -988,7 +1148,8 @@ fn serialize_components(
     Ok(components)
 }
 
-/// Snapshots one entity; `None` if the entity has no scene-relevant content at all.
+/// Snapshots one entity; `None` if the entity has no scene-relevant content at all. `warn_rerooted`
+/// reports a parent outside the snapshot, which is expected for a selection.
 fn snapshot_entity(
     world: &mut World,
     entity: Entity,
@@ -996,6 +1157,7 @@ fn snapshot_entity(
     registry: &TypeRegistry,
     codec: &mut ReflectCodec,
     cache: Option<&mut (dyn SnapshotCache + '_)>,
+    warn_rerooted: bool,
 ) -> Result<Option<SceneEntity>, SceneSpawnError> {
     let guid = world.get::<EntityGuid>(entity).map(|g| g.0).unwrap_or_default();
 
@@ -1007,7 +1169,8 @@ fn snapshot_entity(
             world.get::<EntityGuid>(parent).map(|g| g.0)
         } else {
             // A child of a feed-owned entity saves a `FeedAttach` instead of the link.
-            if world.get::<prefab::PrefabLink>(parent).is_none()
+            if warn_rerooted
+                && world.get::<prefab::PrefabLink>(parent).is_none()
                 && world.get::<crate::components::FeedOwned>(parent).is_none()
             {
                 tracing::warn!(target: "regia_scene", "snapshot: parent of {guid} is outside the filter; saving as root");
@@ -1326,6 +1489,56 @@ mod tests {
     }
 
     #[test]
+    fn invalid_preserved_text_refuses_the_snapshot_instead_of_dropping_a_key() {
+        let mut world = test_world();
+        let guid = Guid::new_random();
+        world.spawn((
+            EntityGuid(guid),
+            UnregisteredComponents([("game::Tide".into(), "(".into())].into()),
+        ));
+        let error = snapshot_scene(&mut world, &SnapshotFilter::default()).expect_err("invalid text");
+        let message = error.to_string();
+        assert!(
+            message.contains("game::Tide") && message.contains(&guid.to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn late_registration_keeps_text_until_a_live_value_is_saved() {
+        let path = std::any::type_name::<Tags2>();
+        let raw = r#"(kind: "old", count: 3)"#;
+        let guid = Guid::new_random();
+        let file = SceneFile::from_ron_str(&format!(
+            r#"(format_version: 1, entities: [(guid: "{guid}", components: {{ "{path}": {raw} }})])"#
+        ))
+        .expect("parse");
+        let mut app = regia_app::App::new();
+        app.add_plugins(crate::ScenePlugin);
+        app.insert_resource(UnknownTypePolicyOption::Preserve);
+        let spawned = spawn_scene(app.world_mut(), &file, &SpawnOptions::default()).expect("spawn");
+        let entity = spawned.roots[0];
+        assert_eq!(
+            app.world().get::<UnregisteredComponents>(entity).expect("kept").0[path],
+            raw
+        );
+
+        app.register_type::<Tags2>();
+        let before = snapshot_scene(app.world_mut(), &SnapshotFilter::default()).expect("raw");
+        assert_eq!(before.entities[0].components[path].get_ron(), raw);
+
+        let edited = Tags2 {
+            kind: "updated".into(),
+            count: 7,
+        };
+        app.world_mut().entity_mut(entity).insert(edited.clone());
+        let after = snapshot_scene(app.world_mut(), &SnapshotFilter::default()).expect("live");
+        let mut loaded = test_world();
+        let restored = spawn_scene(&mut loaded, &after, &SpawnOptions::default()).expect("reload");
+        assert_eq!(loaded.get::<Tags2>(restored.roots[0]), Some(&edited));
+    }
+
+    #[test]
     fn missing_fields_default_unknown_fields_warn() {
         let guid = Guid::new_random();
         let text = format!(
@@ -1354,6 +1567,26 @@ mod tests {
         assert_eq!(tags.count, 0, "missing field defaults");
         assert_eq!(tags.kind, "half");
         let _ = spawned;
+
+        let mut editor = test_world();
+        let opts = SpawnOptions {
+            unknown_types: UnknownTypePolicyOption::Preserve,
+            ..Default::default()
+        };
+        let loaded = spawn_scene(&mut editor, &file, &opts).expect("open");
+        let saved = snapshot_scene(&mut editor, &SnapshotFilter::default()).expect("save");
+        let reopened = SceneFile::from_ron_str(&saved.to_ron_string().expect("write")).expect("reopen");
+        let path = std::any::type_name::<Tags2>();
+        assert_eq!(
+            reopened.entities[0].components[path].get_ron(),
+            r#"(kind: "half", stray_field: true)"#
+        );
+
+        let tags = editor.get::<Tags2>(loaded.roots[0]).expect("known fields");
+        assert_eq!(tags.kind, "half");
+        editor.get_mut::<Tags2>(loaded.roots[0]).expect("edit").count = 4;
+        let error = snapshot_scene(&mut editor, &SnapshotFilter::default()).expect_err("lossy edit");
+        assert!(error.to_string().contains(path) && error.to_string().contains("stray_field"));
     }
 
     #[test]

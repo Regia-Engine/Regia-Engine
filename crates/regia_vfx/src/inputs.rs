@@ -1084,7 +1084,7 @@ fn check_value(range: Option<RangeDef>, value: VfxParamValue) -> Result<VfxParam
     }
 }
 
-fn clamp_float(range: Option<RangeDef>, v: f32) -> f32 {
+pub(crate) fn clamp_float(range: Option<RangeDef>, v: f32) -> f32 {
     // `f32::clamp` panics when the ends are inverted or non-finite. A saved range is checked
     // at load; a hand-built definition can still carry one, and a write must not abort.
     let Some(range) = range else {

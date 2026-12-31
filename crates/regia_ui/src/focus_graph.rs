@@ -185,6 +185,121 @@ impl FocusGroup {
     }
 }
 
+/// Where the rules of a group in the focus graph come from: an explicit [`FocusGroup`], or the
+/// default of the container's kind (`docs/specs/ui-default-design.md` § 5).
+///
+/// A container without a [`FocusGroup`] and without one of these kinds forms no group, so a move at
+/// its edge escapes into whatever is around it. A default is read from the container when the graph
+/// is built and is never inserted as a component: adding a [`FocusGroup`] replaces it whole, and
+/// removing that component brings it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupSource {
+    /// A [`FocusGroup`] component on the container.
+    Explicit,
+    /// A [`crate::scroll::ListView`] (a tree view is one too) or an open dropdown's option list.
+    List,
+    /// An open menu ([`crate::menu::MenuPopup`]).
+    Menu,
+    /// A [`crate::menu::MenuBar`].
+    MenuBar,
+    /// A [`crate::widgets::TabBar`].
+    TabStrip,
+}
+
+impl GroupSource {
+    /// The agent-protocol name: `explicit`, `list`, `menu`, `menu_bar` or `tab_strip`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::List => "list",
+            Self::Menu => "menu",
+            Self::MenuBar => "menu_bar",
+            Self::TabStrip => "tab_strip",
+        }
+    }
+
+    /// The rules a container of this kind has without a [`FocusGroup`].
+    ///
+    /// The ends of a list or menu stop, its sides escape so a gamepad can leave it. A menu bar is
+    /// the same on its side: left and right stop, up and down escape. A tab strip wraps left and
+    /// right.
+    pub const fn default_rules(self) -> FocusGroup {
+        match self {
+            Self::Explicit => FocusGroup::new(),
+            Self::List | Self::Menu => FocusGroup::new()
+                .with_edge(NavDirection::Up, EdgeRule::Stop)
+                .with_edge(NavDirection::Down, EdgeRule::Stop),
+            Self::MenuBar => FocusGroup::new()
+                .with_edge(NavDirection::Left, EdgeRule::Stop)
+                .with_edge(NavDirection::Right, EdgeRule::Stop),
+            Self::TabStrip => FocusGroup::wrap_horizontal(),
+        }
+    }
+}
+
+/// The components that decide the focus rules of a container.
+type ContainerParts = (
+    Option<&'static FocusGroup>,
+    Has<crate::menu::MenuPopup>,
+    Has<crate::menu::MenuBar>,
+    Has<crate::scroll::ListView>,
+    Has<crate::widgets::TabBar>,
+    Option<&'static crate::popup::Popup>,
+);
+
+/// Any node [`ContainerParts`] may give rules to.
+type ContainerFilter = Or<(
+    With<FocusGroup>,
+    With<crate::menu::MenuPopup>,
+    With<crate::menu::MenuBar>,
+    With<crate::scroll::ListView>,
+    With<crate::widgets::TabBar>,
+    With<crate::popup::Popup>,
+)>;
+
+fn rules_of(
+    (explicit, menu, menu_bar, list, tabs, popup): (
+        Option<&FocusGroup>,
+        bool,
+        bool,
+        bool,
+        bool,
+        Option<&crate::popup::Popup>,
+    ),
+) -> Option<(FocusGroup, GroupSource)> {
+    if let Some(rules) = explicit {
+        return Some((*rules, GroupSource::Explicit));
+    }
+    let source = if menu {
+        GroupSource::Menu
+    } else if menu_bar {
+        GroupSource::MenuBar
+    } else if list || popup.is_some_and(|p| p.kind == crate::popup::PopupKind::Dropdown) {
+        GroupSource::List
+    } else if tabs {
+        GroupSource::TabStrip
+    } else {
+        return None;
+    };
+    Some((source.default_rules(), source))
+}
+
+/// The focus rules of `entity` as a container and where they come from: its [`FocusGroup`], else
+/// the default of its kind, else `None` (it forms no group).
+pub fn container_rules(world: &World, entity: Entity) -> Option<(FocusGroup, GroupSource)> {
+    // Read one by one: `EntityRef::get_components` fails for the whole tuple while any of its
+    // component types is still unregistered in the world, which would drop the other rules too.
+    let container = world.get_entity(entity).ok()?;
+    rules_of((
+        container.get::<FocusGroup>(),
+        container.contains::<crate::menu::MenuPopup>(),
+        container.contains::<crate::menu::MenuBar>(),
+        container.contains::<crate::scroll::ListView>(),
+        container.contains::<crate::widgets::TabBar>(),
+        container.get::<crate::popup::Popup>(),
+    ))
+}
+
 /// Explicit Tab position. Positive values come first in ascending order, then nodes without an
 /// index (or index 0) in reading order. A negative value removes the node from Tab and the
 /// shoulder buttons; directional moves still reach it.
@@ -683,6 +798,19 @@ impl NavGraph {
         }
     }
 
+    /// The edge rule that applies to `from` in `dir` once its groups have no further member that
+    /// way, and the index of the group it belongs to: the innermost rule that is not
+    /// [`EdgeRule::Escape`]. `(Escape, None)` when every group lets the move out, for a node
+    /// outside the graph and for `Next`/`Prev`.
+    pub fn edge_rule(&self, from: Entity, dir: NavDirection) -> (EdgeRule, Option<usize>) {
+        self.node(from)
+            .into_iter()
+            .flat_map(|n| n.groups.iter().copied())
+            .map(|g| (self.groups[g].rules.edge(dir), Some(g)))
+            .find(|(rule, _)| *rule != EdgeRule::Escape)
+            .unwrap_or((EdgeRule::Escape, None))
+    }
+
     fn best_in(
         &self,
         pool: impl Iterator<Item = usize>,
@@ -898,7 +1026,7 @@ pub type FocusableQuery<'w, 's> =
 /// and [`FocusMemory`].
 #[derive(SystemParam)]
 pub struct NavWorld<'w, 's> {
-    groups: Query<'w, 's, (&'static FocusGroup, Option<&'static ComputedNode>)>,
+    groups: Query<'w, 's, (ContainerParts, Option<&'static ComputedNode>), ContainerFilter>,
     tab_indices: Query<'w, 's, &'static TabIndex>,
     parents: Query<'w, 's, &'static ChildOf>,
     nodes: Query<'w, 's, &'static ComputedNode>,
@@ -928,7 +1056,10 @@ impl NavWorld<'_, '_> {
                 .filter(|(entity, ..)| !self.subtree_disabled(*entity) && self.mode_allows_nav(*entity))
                 .map(|(e, c, f)| (e, c.rect, f.nav, self.tab_indices.get(e).ok().map(|t| t.0))),
             |e| self.parents.get(e).ok().map(|p| p.0),
-            |e| self.groups.get(e).ok().map(|(g, c)| (*g, c.map(|c| c.rect))),
+            |e| {
+                let (parts, node) = self.groups.get(e).ok()?;
+                Some((rules_of(parts)?.0, node.map(|c| c.rect)))
+            },
             scope,
         ))
     }
@@ -1148,9 +1279,8 @@ pub fn world_graph(world: &mut World) -> NavGraph {
         focusables.into_iter(),
         |e| world_ref.get::<ChildOf>(e).map(|p| p.0),
         |e| {
-            world_ref
-                .get::<FocusGroup>(e)
-                .map(|g| (*g, world_ref.get::<ComputedNode>(e).map(|c| c.rect)))
+            container_rules(world_ref, e)
+                .map(|(rules, _)| (rules, world_ref.get::<ComputedNode>(e).map(|c| c.rect)))
         },
         scope,
     ))

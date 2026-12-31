@@ -185,6 +185,13 @@ thread_local! {
     /// meanwhile (`PIE_DEPTH` is process-wide and the test binary runs PIE tests in parallel; the
     /// several-client PIE worlds go through `with_pie_kind` since ADR-7340). Set by the crash
     /// tests' `catch_panic` around their own deliberate panics only.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static EDITOR_PANIC_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -578,9 +585,9 @@ pub fn open_report_folder(path: &Path) {
 fn spawn_file_manager(folder: &Path) {
     let shown = folder.display().to_string();
     #[cfg(windows)]
-    let result = std::process::Command::new("explorer").arg(folder).spawn();
+    let result = regia_core::program::command("explorer").arg(folder).spawn();
     #[cfg(not(windows))]
-    let result = std::process::Command::new("xdg-open").arg(folder).spawn();
+    let result = regia_core::program::command("xdg-open").arg(folder).spawn();
     if result.is_err() {
         tracing::warn!(target: "regia_editor", "cannot open a file manager at {shown}");
     }

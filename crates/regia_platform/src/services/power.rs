@@ -4,8 +4,8 @@
 //! Linux reads a directory shaped like the kernel `power_supply` class
 //! (`Documentation/power/power_supply_class.rst`, attribute names and strings from
 //! `Documentation/ABI/testing/sysfs-class-power`). Android reads the sticky
-//! `ACTION_BATTERY_CHANGED` extras. Tests pass a temporary directory and do not open
-//! `/sys`. The host read is [`power_state`].
+//! `ACTION_BATTERY_CHANGED` extras. FreeBSD reads the `hw.acpi` sysctls (`acpi(4)`). Tests
+//! pass a temporary directory and do not open `/sys`. The host read is [`power_state`].
 
 use std::io::Read;
 use std::path::Path;
@@ -139,7 +139,8 @@ pub fn read_power_supply_dir(dir: &Path) -> Result<PowerState, ServiceError> {
 ///
 /// Linux reads [`LINUX_POWER_SUPPLY_CLASS`]. Android reads the sticky battery intent and,
 /// when that JNI call fails, logs the error and returns [`PowerState::unknown`] (that is
-/// not `power_unavailable`). Windows, macOS, and every other host return
+/// not `power_unavailable`). FreeBSD reads the `hw.acpi.battery` and `hw.acpi.acline` sysctls; a
+/// machine without them is [`PowerState::unknown`]. Windows, macOS, and every other host return
 /// [`PowerState::unknown`] without reading a device.
 ///
 /// # Errors
@@ -161,7 +162,11 @@ pub fn power_state() -> Result<PowerState, ServiceError> {
             }
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "freebsd")]
+    {
+        Ok(crate::platform::acpi_power())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
     {
         Ok(PowerState::unknown())
     }
@@ -193,6 +198,23 @@ pub(crate) fn from_android_battery(present: bool, plugged: i32, level: i32, scal
         return assemble(PowerSource::Battery, percent_from_level_scale(level, scale));
     }
     if plugged != 0 {
+        return assemble(PowerSource::Ac, None);
+    }
+    PowerState::unknown()
+}
+
+/// Maps FreeBSD's `hw.acpi` integers to a [`PowerState`]: the number of batteries, their combined
+/// charge in percent (`-1` when unknown) and the AC line (`1` on line). A sysctl the machine does
+/// not have is `None`.
+///
+/// As on Linux, a battery is [`PowerSource::Battery`] while it charges too.
+#[cfg(any(test, target_os = "freebsd"))]
+pub(crate) fn from_acpi(batteries: Option<i32>, life: Option<i32>, ac_line: Option<i32>) -> PowerState {
+    if batteries.is_some_and(|count| count > 0) {
+        let percent = life.and_then(|l| u8::try_from(l).ok()).filter(|p| *p <= 100);
+        return assemble(PowerSource::Battery, percent);
+    }
+    if ac_line == Some(1) {
         return assemble(PowerSource::Ac, None);
     }
     PowerState::unknown()
@@ -262,7 +284,12 @@ fn read_attribute_with(path: &Path, before_open: impl FnOnce()) -> Option<String
 
 /// Opens an attribute for reading without waiting for a FIFO writer. On a regular file
 /// `O_NONBLOCK` changes nothing.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
 fn open_attribute(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -273,7 +300,12 @@ fn open_attribute(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Opens an attribute for reading (no FIFOs to wait on here; the handle is still checked).
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+)))]
 fn open_attribute(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
@@ -723,12 +755,28 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
     #[test]
     fn other_hosts_report_unknown() {
         assert_eq!(
             power_state().unwrap_or_else(|err| panic!("{err}")),
             PowerState::unknown()
         );
+    }
+
+    #[test]
+    fn acpi_sysctls_name_the_supply() {
+        let battery = from_acpi(Some(1), Some(15), Some(0));
+        assert_eq!(battery.source, PowerSource::Battery);
+        assert_eq!(battery.percent, Some(15));
+        assert!(battery.low_power);
+        let charging = from_acpi(Some(2), Some(80), Some(1));
+        assert_eq!(charging.source, PowerSource::Battery);
+        assert!(!charging.low_power);
+        let unreadable = from_acpi(Some(1), Some(-1), None);
+        assert_eq!(unreadable.source, PowerSource::Battery);
+        assert_eq!(unreadable.percent, None);
+        assert_eq!(from_acpi(Some(0), Some(-1), Some(1)).source, PowerSource::Ac);
+        assert_eq!(from_acpi(None, None, None), PowerState::unknown());
     }
 }

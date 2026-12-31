@@ -1,0 +1,15 @@
+(
+    version: 1,
+    networks: [
+        (
+            name: "example-detector",
+            kind: Detector,
+            license: "Apache-2.0",
+            sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            trained_on: [(name: "example pictures", license: "CC0-1.0")],
+            shipped: false,
+            note: "a pinned file that the user supplies",
+        ),
+        (name: "example-lifter", kind: Lifter, license: "MPL-2.0"),
+    ],
+)

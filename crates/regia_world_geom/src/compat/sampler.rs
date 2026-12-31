@@ -18,7 +18,7 @@
 use regia_detsim::float::{det_max, det_min};
 use regia_phys_core::geom::TerrainHeight;
 use regia_phys_core::geom::height::{
-    EdgeRule, GridConvention, GridFrame, HeightGrid as PhysHeightGrid, HeightInterp, PatchRule,
+    EdgeRule, GridConvention, GridFrame, HeightGrid as PhysHeightGrid, HeightInterp, PatchRule, Scale,
     sample_bilinear_diff_clamped,
 };
 use regia_phys_core::geom::tri_source::{SourceTriangle, TriangleSource, aabb_overlaps_triangle};
@@ -70,11 +70,13 @@ impl HeightGrid {
     /// A grid of raw samples; `None` unless `heights.len() == width * height`
     /// and both dimensions are >= 2.
     pub fn new(width: usize, height: usize, heights: Vec<u16>) -> Option<HeightGrid> {
-        (width >= 2 && height >= 2 && heights.len() == width * height).then_some(HeightGrid {
-            width,
-            height,
-            heights,
-        })
+        (width >= 2 && height >= 2 && width.checked_mul(height) == Some(heights.len())).then_some(
+            HeightGrid {
+                width,
+                height,
+                heights,
+            },
+        )
     }
 
     /// A square grid (`width == height`); `None` unless `heights.len() == side²`
@@ -267,7 +269,7 @@ impl TerrainSampler {
             origin: [-self.half_x, -self.half_z],
             spacing: self.spacing,
             mirror_x: false,
-            height_scale: 1.0,
+            height_scale: Scale::IDENTITY,
             convention: GridConvention::SpanN,
         };
         let patches = self.patches.iter().map(|p| p.to_phys_patch()).collect();
@@ -435,12 +437,18 @@ impl TriangleSource for TerrainSampler {
             return;
         }
         let inv_s = 1.0 / self.spacing;
-        let c0 = (((aabb.lower.x - min_x) * inv_s).floor() as isize - 1).max(0) as usize;
-        let c1 = (((aabb.upper.x - min_x) * inv_s).floor() as isize + 1).clamp(0, (cell_cols - 1) as isize)
-            as usize;
-        let r0 = (((aabb.lower.z - min_z) * inv_s).floor() as isize - 1).max(0) as usize;
-        let r1 = (((aabb.upper.z - min_z) * inv_s).floor() as isize + 1).clamp(0, (cell_rows - 1) as isize)
-            as usize;
+        let c0 = (((aabb.lower.x - min_x) * inv_s).floor() as isize)
+            .saturating_sub(1)
+            .max(0) as usize;
+        let c1 = (((aabb.upper.x - min_x) * inv_s).floor() as isize)
+            .saturating_add(1)
+            .clamp(0, (cell_cols - 1) as isize) as usize;
+        let r0 = (((aabb.lower.z - min_z) * inv_s).floor() as isize)
+            .saturating_sub(1)
+            .max(0) as usize;
+        let r1 = (((aabb.upper.z - min_z) * inv_s).floor() as isize)
+            .saturating_add(1)
+            .clamp(0, (cell_rows - 1) as isize) as usize;
         for iz in r0..=r1 {
             for ix in c0..=c1 {
                 if self.cell_is_hole(ix, iz) {
@@ -709,5 +717,34 @@ mod tests {
         let none = sample_floor(None, 1.0, 2.0, -10.0, FloorSurface::TunnelFloor);
         assert_eq!(none.surface, FloorSurface::Heightfield);
         assert_eq!(none.point, [1.0, 0.0, 2.0]);
+    }
+
+    #[test]
+    fn a_grid_whose_sample_count_overflows_is_refused() {
+        let side = 1usize << (usize::BITS / 2);
+        assert!(HeightGrid::new(side, side, Vec::new()).is_none());
+        assert!(HeightGrid::new(usize::MAX, 2, vec![0; 4]).is_none());
+        assert!(HeightGrid::square(side, Vec::new()).is_none());
+    }
+
+    #[test]
+    fn a_huge_finite_box_visits_every_triangle() {
+        let sampler = TerrainSampler::from_cells(ramp_grid(), 5.0);
+        let ids = |half: f32| {
+            let mut ids = Vec::new();
+            sampler.visit_overlaps(
+                Aabb {
+                    lower: Vec3::new(-half, -half, -half),
+                    upper: Vec3::new(half, half, half),
+                },
+                &mut |tri| {
+                    ids.push(tri.id);
+                    true
+                },
+            );
+            ids
+        };
+        assert_eq!(ids(1.0e4), (0..18).collect::<Vec<u32>>());
+        assert_eq!(ids(f32::MAX), ids(1.0e4));
     }
 }

@@ -26,7 +26,7 @@ use regia_app::prelude::*;
 use regia_core::math::{Quat, Vec3};
 use regia_framework::character::{
     Character, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState,
-    use_rapier_character_controller,
+    use_physics_character_controller,
 };
 use regia_physics::{CharacterBody, Collider, RigidBody, Velocity};
 use regia_scene::Transform;
@@ -223,7 +223,7 @@ fn add_core_plugins(app: &mut App) {
         regia_framework::damage::DamagePlugin,
         regia_framework::coroutine::CoroutinePlugin,
     ));
-    use_rapier_character_controller(app);
+    use_physics_character_controller(app);
 }
 
 /// The headless scene `cargo xtask shuffle-check` runs, with deterministic time.

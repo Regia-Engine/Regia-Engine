@@ -37,10 +37,31 @@ struct Counting;
 thread_local! {
     /// Whether this thread's allocations count toward the frame: the drawing thread and the
     /// renderer's encode workers.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNTED: Cell<bool> = const { Cell::new(false) };
     /// Depth of the layer calls this thread is inside (its allocations are the layer's).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_LAYER: Cell<u32> = const { Cell::new(0) };
     /// The layer call this thread is inside (an index into [`CALLS`]).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CALL: Cell<usize> = const { Cell::new(0) };
 }
 /// The layer's calls, for the per-call breakdown the test prints.
@@ -491,6 +512,7 @@ fn the_precipitation_prepare_adds_nothing_to_its_upload() {
         camera: regia_vfx::VfxCamera {
             eye: regia_core::math::Vec3::new(0.0, 1.6, 8.0 - 0.01 * frame as f32),
             target: regia_core::math::Vec3::new(0.0, 1.0, 0.0),
+            up: regia_core::math::Vec3::Y,
             fov_y: 1.0,
             near: 0.1,
             far: 120.0,

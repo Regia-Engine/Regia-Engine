@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bounded standard-session file writer. See ADR-11291.
+// The browser stand-ins for file handles and locks have no destructor.
+#![cfg_attr(target_arch = "wasm32", allow(clippy::drop_non_drop))]
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
@@ -130,12 +134,226 @@ impl Record {
             .collect()
     }
 }
+#[cfg(any(windows, test))]
+const SLOT_EMPTY: u8 = 0;
+#[cfg(any(windows, test))]
+const SLOT_WRITING: u8 = 1;
+#[cfg(any(windows, test))]
+const SLOT_PENDING: u8 = 2;
+#[cfg(any(windows, test))]
+const SLOT_WRITTEN: u8 = 3;
+
+/// Extra slots beyond `queue_records` so concurrent producers claiming a slot before `try_send`
+/// do not starve the channel bound (the bounded channel still enforces `queue_records`).
+#[cfg(any(windows, test))]
+const EXTRA_SLOTS: usize = 64;
+
+#[cfg(any(windows, test))]
+struct PendingSlot {
+    state: AtomicU8,
+    seq: AtomicU64,
+    entry: parking_lot::RwLock<Option<Record>>,
+}
+
+#[cfg(any(windows, test))]
+impl PendingSlot {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_EMPTY),
+            seq: AtomicU64::new(0),
+            entry: parking_lot::RwLock::new(None),
+        }
+    }
+}
+
+/// Shared pending-record slots and duplicated OS file handles so a Windows `DLL_PROCESS_DETACH`
+/// callback (`ExitProcess`) can drain queued records directly on the exiting thread after the OS
+/// has already terminated background worker threads.
+#[cfg(any(windows, test))]
+struct ExitDrain {
+    slots: Box<[PendingSlot]>,
+    /// Records admitted to the queue and not yet taken by the worker; at most `queue_records`.
+    queued: AtomicUsize,
+    queue_records: usize,
+    alloc_cursor: AtomicUsize,
+    next_seq: AtomicU64,
+    text_file: File,
+    json_file: Option<File>,
+    drained: AtomicBool,
+}
+
+#[cfg(any(windows, test))]
+impl ExitDrain {
+    fn new(queue_records: usize, text_file: File, json_file: Option<File>) -> Self {
+        let queue_records = queue_records.max(1);
+        let len = queue_records.saturating_add(EXTRA_SLOTS);
+        let slots = (0..len).map(|_| PendingSlot::new()).collect();
+        Self {
+            slots,
+            queued: AtomicUsize::new(0),
+            queue_records,
+            alloc_cursor: AtomicUsize::new(0),
+            next_seq: AtomicU64::new(1),
+            text_file,
+            json_file,
+            drained: AtomicBool::new(false),
+        }
+    }
+
+    /// Counts one record into the queue, or refuses it when the queue is full. A stalled worker
+    /// leaves nearly every slot pending, so a refusal here keeps a log storm from searching all of
+    /// them for each dropped event on the producer's thread.
+    fn admit(&self) -> bool {
+        if self.queued.load(Ordering::Relaxed) >= self.queue_records {
+            return false;
+        }
+        if self.queued.fetch_add(1, Ordering::Relaxed) >= self.queue_records {
+            self.leave_queue();
+            return false;
+        }
+        true
+    }
+
+    /// Uncounts an admitted record: the worker took it, or it never reached the queue.
+    fn leave_queue(&self) {
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn store(&self, record: Record) -> Option<usize> {
+        let len = self.slots.len();
+        let start = self.alloc_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let slot = &self.slots[idx];
+            if slot
+                .state
+                .compare_exchange(SLOT_EMPTY, SLOT_WRITING, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                *slot.entry.write() = Some(record);
+                slot.seq.store(seq, Ordering::Relaxed);
+                slot.state.store(SLOT_PENDING, Ordering::Release);
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn read_slot(&self, idx: usize) -> Option<Record> {
+        self.slots[idx].entry.read().clone()
+    }
+
+    fn mark_written(&self, idx: usize) {
+        self.slots[idx].state.store(SLOT_WRITTEN, Ordering::Release);
+    }
+
+    fn release_slot(&self, idx: usize) {
+        let slot = &self.slots[idx];
+        slot.state.store(SLOT_WRITTEN, Ordering::Release);
+        *slot.entry.write() = None;
+        slot.state.store(SLOT_EMPTY, Ordering::Release);
+    }
+
+    /// Drains all `SLOT_PENDING` records in FIFO order directly to the duplicated OS file handles.
+    ///
+    /// Performs no heap allocations, no blocking lock acquisitions, and no thread waits, so it is
+    /// safe to call during Windows `DLL_PROCESS_DETACH` after `ExitProcess` has terminated all
+    /// other threads. Runs at most once.
+    fn emergency_drain(&self) {
+        if self.drained.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut last_seq = 0u64;
+        loop {
+            let mut best: Option<(usize, u64)> = None;
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if slot.state.load(Ordering::Acquire) != SLOT_PENDING {
+                    continue;
+                }
+                let seq = slot.seq.load(Ordering::Relaxed);
+                if seq <= last_seq {
+                    continue;
+                }
+                if best.is_none_or(|(_, best_seq)| seq < best_seq) {
+                    best = Some((idx, seq));
+                }
+            }
+            let Some((idx, seq)) = best else {
+                break;
+            };
+            last_seq = seq;
+            if let Some(guard) = self.slots[idx].entry.try_read()
+                && let Some(record) = guard.as_ref()
+            {
+                let mut text_file = &self.text_file;
+                let _ = text_file.write_all(record.text.as_bytes());
+                if let Some(mut json_file) = self.json_file.as_ref() {
+                    let _ = write_jsonl_no_alloc(&mut json_file, record);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn write_json_escaped(w: &mut impl Write, text: &str) -> io::Result<()> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            0x08 => Some(b"\\b"),
+            0x0c => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            w.write_all(&bytes[start..i])?;
+        }
+        if let Some(esc) = esc {
+            w.write_all(esc)?;
+        } else {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let buf = [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(b >> 4) as usize],
+                HEX[(b & 0x0f) as usize],
+            ];
+            w.write_all(&buf)?;
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        w.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn write_jsonl_no_alloc(w: &mut impl Write, record: &Record) -> io::Result<()> {
+    write!(w, "{{\"level\":\"{}\",\"message\":\"", record.level)?;
+    write_json_escaped(w, &record.text)?;
+    writeln!(w, "\",\"tick\":{}}}", record.tick)
+}
+
 enum Command {
     Line(Record, Instant),
+    #[cfg(any(windows, test))]
+    Slot(usize, Instant),
     Flush(SyncSender<bool>),
 }
 
-/// Cloneable bounded producer for a session worker. Only the worker owns file handles.
+/// Cloneable bounded producer for a session worker. Only the worker owns file handles during
+/// normal operation; a duplicated handle is retained on Windows for emergency drain on
+/// `ExitProcess`.
 ///
 /// Event submission uses `try_send`; dropping the last producer closes the queue and the
 /// worker drains it. Use `flush_within` before process exit; a kill can lose queued records.
@@ -145,6 +363,8 @@ pub struct AsyncFileSink {
     path: Arc<PathBuf>,
     counters: Arc<Counters>,
     max_event_bytes: usize,
+    #[cfg(any(windows, test))]
+    exit_drain: Option<Arc<ExitDrain>>,
 }
 impl std::fmt::Debug for AsyncFileSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -175,8 +395,30 @@ impl AsyncFileSink {
                         .as_ref()
                         .map(|path| fs::OpenOptions::new().write(true).create_new(true).open(path))
                         .transpose()?;
-                    Ok::<_, io::Error>((path, file, json))
+                    #[cfg(any(windows, test))]
+                    let drain = {
+                        let text_clone = file.try_clone()?;
+                        let json_clone = json.as_ref().map(File::try_clone).transpose()?;
+                        Arc::new(ExitDrain::new(options.queue_records, text_clone, json_clone))
+                    };
+                    #[cfg(any(windows, test))]
+                    {
+                        Ok::<_, io::Error>((path, file, json, drain))
+                    }
+                    #[cfg(not(any(windows, test)))]
+                    {
+                        Ok::<_, io::Error>((path, file, json))
+                    }
                 })();
+                #[cfg(any(windows, test))]
+                let (path, file, json, drain) = match opened {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                #[cfg(not(any(windows, test)))]
                 let (path, file, json) = match opened {
                     Ok(opened) => opened,
                     Err(error) => {
@@ -184,6 +426,11 @@ impl AsyncFileSink {
                         return;
                     }
                 };
+                #[cfg(any(windows, test))]
+                if ready.send(Ok((path.clone(), drain.clone()))).is_err() {
+                    return;
+                }
+                #[cfg(not(any(windows, test)))]
                 if ready.send(Ok(path.clone())).is_err() {
                     return;
                 }
@@ -194,7 +441,12 @@ impl AsyncFileSink {
                     // event writes and exit flush barriers never stall behind zstd.
                     loop {
                         match rx.try_recv() {
-                            Ok(command) => handle_command(command, &mut policy, &shared, start),
+                            Ok(command) => {
+                                #[cfg(any(windows, test))]
+                                handle_command(command, &mut policy, &shared, start, Some(&drain));
+                                #[cfg(not(any(windows, test)))]
+                                handle_command(command, &mut policy, &shared, start);
+                            }
                             Err(mpsc::TryRecvError::Empty) => break,
                             Err(mpsc::TryRecvError::Disconnected) => break 'worker,
                         }
@@ -215,7 +467,12 @@ impl AsyncFileSink {
                     };
 
                     match rx.recv_timeout(timeout) {
-                        Ok(command) => handle_command(command, &mut policy, &shared, start),
+                        Ok(command) => {
+                            #[cfg(any(windows, test))]
+                            handle_command(command, &mut policy, &shared, start, Some(&drain));
+                            #[cfg(not(any(windows, test)))]
+                            handle_command(command, &mut policy, &shared, start);
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => policy.idle(start.elapsed()),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'worker,
                     }
@@ -225,6 +482,11 @@ impl AsyncFileSink {
                     archiver.abort();
                 }
             })?;
+        #[cfg(any(windows, test))]
+        let (path, drain) = initialized
+            .recv()
+            .map_err(|_| io::Error::other("log worker ended during initialization"))??;
+        #[cfg(not(any(windows, test)))]
         let path = initialized
             .recv()
             .map_err(|_| io::Error::other("log worker ended during initialization"))??;
@@ -233,6 +495,8 @@ impl AsyncFileSink {
             path: Arc::new(path),
             counters,
             max_event_bytes,
+            #[cfg(any(windows, test))]
+            exit_drain: Some(drain),
         })
     }
     /// Path of the human-readable session file.
@@ -272,10 +536,38 @@ impl AsyncFileSink {
     pub fn flush(&self) {
         self.flush_within(super::EXIT_FLUSH_TIMEOUT);
     }
+    /// Drains any queued records directly to the OS file handles without waiting on the worker
+    /// thread. Called by the Windows `DLL_PROCESS_DETACH` callback during `ExitProcess`.
+    #[cfg(any(windows, test))]
+    pub(crate) fn emergency_drain(&self) {
+        if let Some(drain) = &self.exit_drain {
+            drain.emergency_drain();
+        }
+    }
     fn enqueue(&self, record: Record) {
         self.counters.offered.fetch_add(1, Ordering::Relaxed);
         if record.text.len() > self.max_event_bytes {
             self.counters.oversize.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        #[cfg(any(windows, test))]
+        if let Some(drain) = &self.exit_drain {
+            if !drain.admit() {
+                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let Some(idx) = drain.store(record) else {
+                drain.leave_queue();
+                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
+                self.tx.try_send(Command::Slot(idx, Instant::now()))
+            {
+                drain.release_slot(idx);
+                drain.leave_queue();
+                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
@@ -527,12 +819,31 @@ impl<'a, W: Durable> Policy<'a, W> {
     }
 }
 
-fn handle_command(command: Command, policy: &mut Policy<'_, File>, shared: &Counters, start: Instant) {
+fn handle_command(
+    command: Command,
+    policy: &mut Policy<'_, File>,
+    shared: &Counters,
+    start: Instant,
+    #[cfg(any(windows, test))] drain: Option<&ExitDrain>,
+) {
     match command {
         Command::Line(record, emitted) => {
             policy.line(record, emitted.saturating_duration_since(start));
             policy.sync(start.elapsed());
             shared.processed.fetch_add(1, Ordering::Release);
+        }
+        #[cfg(any(windows, test))]
+        Command::Slot(idx, emitted) => {
+            if let Some(drain) = drain {
+                drain.leave_queue();
+                if let Some(record) = drain.read_slot(idx) {
+                    policy.line(record, emitted.saturating_duration_since(start));
+                    drain.mark_written(idx);
+                    policy.sync(start.elapsed());
+                    drain.release_slot(idx);
+                    shared.processed.fetch_add(1, Ordering::Release);
+                }
+            }
         }
         Command::Flush(reply) => {
             let ok = policy.flush(start.elapsed());
@@ -972,6 +1283,7 @@ mod tests {
             path: Arc::new(PathBuf::new()),
             counters: Arc::new(Counters::default()),
             max_event_bytes: 32,
+            exit_drain: None,
         };
         for _ in 0..100_000 {
             sink.enqueue(record("storm", false));
@@ -1019,6 +1331,7 @@ mod tests {
             path: Arc::new(PathBuf::new()),
             counters: Arc::new(Counters::default()),
             max_event_bytes: 64,
+            exit_drain: None,
         };
         tracing::subscriber::with_default(
             tracing_subscriber::registry().with(
@@ -1166,10 +1479,14 @@ mod tests {
             path: Arc::new(PathBuf::new()),
             counters: Arc::new(Counters::default()),
             max_event_bytes: 64 * 1024,
+            exit_drain: None,
         };
         run(&paused, "worker makes zero progress");
         assert_eq!(paused.stats().dropped, 1_000_000 - 1024);
         assert_eq!(paused.stats().processed, 0);
+        let (paused, _drain, _rx) = stalled_sink_with_exit_drain(&dir, 1024);
+        run(&paused, "worker makes zero progress, Windows exit slots");
+        assert_eq!(paused.stats().dropped, 1_000_000 - 1024);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1253,11 +1570,23 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Writes an executable shell script that stands in for the compressor. Bodies copy with
+    /// `cat | cat`, never a lone `cat`: between two regular files FreeBSD's `cat` calls
+    /// `copy_file_range`, which on ZFS (`vfs.zfs.bclone_wait_dirty=1`) waits until a just-written
+    /// source reaches the disk, up to tens of seconds on a busy pool.
     #[cfg(unix)]
     fn write_unix_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        fs::write(&path, body).expect("write script");
+        // A shell writes the file: were it open for writing here, a child forked by another test
+        // could inherit the open file, and starting the script would then fail as "text file busy".
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$1\" > \"$0\""])
+            .arg(&path)
+            .arg(body)
+            .status()
+            .expect("start the shell");
+        assert!(written.success(), "write script");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
         path
     }
@@ -1277,7 +1606,7 @@ mod tests {
     fn archive_succeeds_and_removes_planted_stale_pending_file() {
         let dir = regia_test_utils::unique_temp_dir("archive-stale-pending-ok");
         let bin_dir = regia_test_utils::unique_temp_dir("archive-stale-pending-bin");
-        let script = write_unix_script(&bin_dir, "fake-zstd.sh", "#!/bin/sh\nexec cat\n");
+        let script = write_unix_script(&bin_dir, "fake-zstd.sh", "#!/bin/sh\ncat | cat\n");
 
         // Plant a stale `.log.zst.pending` alongside an unarchived `.log`.
         let path = dir.join("2020-01-01_00-00-00.log");
@@ -1338,7 +1667,7 @@ mod tests {
                      sleep 0.01\n\
                      i=$((i + 1))\n\
                  done\n\
-                 exec cat\n",
+                 cat | cat\n",
                 started.display(),
                 release.display()
             ),
@@ -1435,7 +1764,7 @@ mod tests {
                      sleep 0.01\n\
                      i=$((i + 1))\n\
                  done\n\
-                 exec cat\n",
+                 cat | cat\n",
                 started.display(),
                 release.display()
             ),
@@ -1490,5 +1819,129 @@ mod tests {
 
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(bin_dir);
+    }
+
+    /// A sink whose worker never runs, with its exit slots, writing to files in `dir`.
+    fn stalled_sink_with_exit_drain(
+        dir: &Path,
+        queue_records: usize,
+    ) -> (AsyncFileSink, Arc<ExitDrain>, mpsc::Receiver<Command>) {
+        let path = dir.join("session.log");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("text file");
+        let drain = Arc::new(ExitDrain::new(queue_records, file, None));
+        let (tx, rx) = mpsc::sync_channel(queue_records);
+        let sink = AsyncFileSink {
+            tx,
+            path: Arc::new(path),
+            counters: Arc::new(Counters::default()),
+            max_event_bytes: 64 * 1024,
+            exit_drain: Some(drain.clone()),
+        };
+        (sink, drain, rx)
+    }
+
+    #[test]
+    fn a_full_queue_refuses_an_event_without_searching_the_exit_slots() {
+        let dir = regia_test_utils::unique_temp_dir("async-full-exit-slots");
+        let (sink, drain, rx) = stalled_sink_with_exit_drain(&dir, 8);
+        for i in 0..8 {
+            sink.enqueue(record(&format!("kept {i}\n"), false));
+        }
+        assert_eq!(sink.stats().dropped, 0);
+        let searches = drain.alloc_cursor.load(Ordering::Relaxed);
+        for _ in 0..10_000 {
+            sink.enqueue(record("storm\n", false));
+        }
+        assert_eq!(sink.stats().offered, 10_008);
+        assert_eq!(sink.stats().dropped, 10_000);
+        assert_eq!(
+            drain.alloc_cursor.load(Ordering::Relaxed),
+            searches,
+            "a dropped event searched the exit slots on the producer thread"
+        );
+
+        // The worker taking one event frees one place in the queue.
+        let stats = Counters::default();
+        let mut policy = Policy::new(
+            fs::File::create(dir.join("worker.log")).expect("worker file"),
+            None,
+            u64::MAX,
+            &stats,
+        );
+        let command = rx.try_recv().expect("a queued event");
+        handle_command(command, &mut policy, &sink.counters, Instant::now(), Some(&drain));
+        sink.enqueue(record("after\n", false));
+        sink.enqueue(record("over\n", false));
+        assert_eq!(sink.stats().dropped, 10_001);
+
+        sink.emergency_drain();
+        let text = fs::read_to_string(sink.path()).expect("read text");
+        let want: String = (1..8).map(|i| format!("kept {i}\n")).collect();
+        assert_eq!(text, want + "after\n");
+        drop((sink, drain, rx));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn emergency_drain_writes_pending_records_in_fifo_order_without_worker() {
+        let dir = regia_test_utils::unique_temp_dir("async-emergency-drain");
+        let text_path = dir.join("session.log");
+        let json_path = dir.join("session.jsonl");
+        let text_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&text_path)
+            .expect("text file");
+        let json_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&json_path)
+            .expect("json file");
+        let drain = Arc::new(ExitDrain::new(8, text_file, Some(json_file)));
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let sink = AsyncFileSink {
+            tx,
+            path: Arc::new(text_path.clone()),
+            counters: Arc::new(Counters::default()),
+            max_event_bytes: 1024,
+            exit_drain: Some(drain.clone()),
+        };
+
+        // Mark one record as already written by the worker so it is skipped on drain.
+        let done_idx = drain.store(record("already-written\n", false)).expect("slot");
+        drain.mark_written(done_idx);
+
+        // Leave three records pending with no running worker (simulating ExitProcess).
+        sink.enqueue(record("first line\n", false));
+        sink.enqueue(record("quote \" \\ \t \x07 end\n", true));
+        sink.enqueue(record("third line\n", false));
+
+        // Drain twice; the second call must be a no-op.
+        sink.emergency_drain();
+        sink.emergency_drain();
+
+        let text = fs::read_to_string(&text_path).expect("read text");
+        assert_eq!(text, "first line\nquote \" \\ \t \x07 end\nthird line\n");
+
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&json_path)
+            .expect("read jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid jsonl row"))
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["level"], "INFO");
+        assert_eq!(rows[0]["message"], "first line\n");
+        assert_eq!(rows[0]["tick"], 7);
+        assert_eq!(rows[1]["level"], "WARN");
+        assert_eq!(rows[1]["message"], "quote \" \\ \t \x07 end\n");
+        assert_eq!(rows[2]["message"], "third line\n");
+
+        drop(sink);
+        drop(drain);
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -13,6 +13,13 @@ use regia_ecs::prelude::*;
 // one step per archetype, not one step per allocated entity index.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ENTITY_COUNT_STEPS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -167,7 +174,10 @@ impl Plugin for DiagnosticsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Diagnostics>()
             .insert_resource(self.config.clone())
-            .add_systems(Last, update_diagnostics);
+            .add_systems(
+                Last,
+                update_diagnostics.in_set(crate::LastAnchor::UpdateDiagnostics),
+            );
     }
 }
 

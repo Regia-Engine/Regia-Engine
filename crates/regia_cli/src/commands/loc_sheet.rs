@@ -87,11 +87,14 @@ pub fn run(command: &SheetCommand) -> Result<bool> {
     }
 }
 
-/// A locale's real translations (no gather placeholders), key to pattern; later files win.
+/// A locale's real translations (no gather placeholders, no drafts), key to pattern; later files win.
 fn patterns(files: &[(String, String)]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (_, text) in files {
         for block in loc_po::ftl_blocks(text) {
+            if block.draft.is_some() {
+                continue;
+            }
             if block.placeholder {
                 out.remove(&block.key);
             } else {
@@ -292,7 +295,8 @@ pub fn import(args: &SheetImportArgs) -> Result<bool> {
     let (po, missing) = sheet_to_po(project, &args.locale, &text)?;
     for path in &missing {
         if args.common.json {
-            println!(
+            // stdout holds the import's one report (ADR-7217).
+            eprintln!(
                 "{}",
                 json!({ "code": "loc_sheet_missing_recording", "recording": path })
             );

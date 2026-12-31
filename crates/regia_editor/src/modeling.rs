@@ -464,6 +464,11 @@ impl ModelingDocument {
         self.dirty
     }
 
+    /// Marks the current mesh as not saved (a recovered document, which its file does not hold yet).
+    pub fn mark_unsaved(&mut self) {
+        self.dirty = true;
+    }
+
     /// Marks the current mesh as saved.
     pub fn mark_saved(&mut self) {
         self.dirty = false;
@@ -543,6 +548,7 @@ impl ModelingDocument {
 
 /// Opens `document` as the world's modeling document, replacing any open one.
 pub fn open_document(world: &mut World, mut document: ModelingDocument) {
+    crate::model_subdivision::clear_document(world);
     document.identity = next_token();
     document.preview_token = next_token();
     let uv_count = document.uv_channel_count();
@@ -561,6 +567,7 @@ pub fn open_document(world: &mut World, mut document: ModelingDocument) {
             uv.active_channel.min(uv_count - 1)
         };
         uv.selection.clear();
+        uv.projection_gizmo = crate::uv_editor::UvProjectionGizmo::default();
         uv.last_error = None;
     }
 }
@@ -569,8 +576,10 @@ pub fn open_document(world: &mut World, mut document: ModelingDocument) {
 /// Closing is not an edit: it adds no undo entry, and the closed document's entries stop
 /// applying (they name its identity).
 pub fn close_document(world: &mut World) {
+    crate::uv_editor::cancel_projection_gizmo_drag(world);
     cancel_drag(world);
     world.remove_resource::<ModelingDocument>();
+    crate::model_subdivision::clear_document(world);
     if let Some(mut mode) = world.get_resource_mut::<ModelingMode>() {
         mode.hover = None;
         mode.last_pointer = None;
@@ -582,7 +591,25 @@ pub fn close_document(world: &mut World) {
     if let Some(mut uv) = world.get_resource_mut::<crate::uv_editor::UvEditorState>() {
         uv.active_channel = 0;
         uv.selection.clear();
+        uv.projection_gizmo = crate::uv_editor::UvProjectionGizmo::default();
         uv.last_error = None;
+    }
+}
+
+/// Restores `mesh`, `uv_data` and `selection` on the open [`ModelingDocument`] when its session
+/// identity matches `document_id` (used by 3D UV projection gizmo drags and undo/redo).
+pub(crate) fn restore_document_uv_state(
+    world: &mut World,
+    document_id: u64,
+    mesh: Arc<EditMesh>,
+    uv_data: Arc<crate::uv_editor::ModelUvData>,
+    selection: ModelSelection,
+) {
+    if let Some(mut doc) = world.get_resource_mut::<ModelingDocument>()
+        && doc.identity == document_id
+    {
+        doc.set_state_with_uv(mesh, uv_data, selection);
+        invalidate_hover(world);
     }
 }
 
@@ -2242,6 +2269,9 @@ pub fn preview_mesh(world: &mut World) -> Option<(u64, PreviewMesh)> {
     if !is_live(world) {
         return None;
     }
+    if let Some(preview) = crate::model_subdivision::viewport_preview(world) {
+        return Some(preview);
+    }
     let revision = world.resource::<ModelingDocument>().preview_token;
     let (uv_channel, uv_scale) = crate::uv_editor::preview_uv_settings(world);
     let cache_key = (revision, uv_channel, uv_scale.to_bits());
@@ -2485,7 +2515,11 @@ fn toolbar(ui: &egui::Ui, world: &mut World, rect: egui::Rect, frame: u64) {
                 {
                     actions.push(ModelKey::Apply);
                 }
+                // On this row, which is empty for the select tool, the menu adds no height: the strip
+                // must leave the mesh clickable in a small pane.
+                crate::geometry_processing::menu(world, ui);
             });
+            crate::model_subdivision::toolbar(ui, world);
             export_clicked = export_row(ui, &mut form, linked, exporting);
             match &form.message {
                 Some(Ok(job)) => {
@@ -2552,7 +2586,7 @@ fn export_row(
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-modeling-export-path", "Export to"));
         ui.add(
-            egui::TextEdit::singleline(&mut form.out)
+            crate::controls::floor_singleline(ui, &mut form.out)
                 .hint_text(tr!("ed-modeling-export-path-hint", "assets/models/<new>.glb")),
         )
         .labelled_by(label.id);

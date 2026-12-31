@@ -418,6 +418,15 @@ fn update_camera_body(
     body.advance(t, WakeBody { position, velocity }, CameraBodySource::Follow);
 }
 
+/// Hands the host's [`SprayGround`] height to the blast dust and the shock ring
+/// (`regia_vfx::crash::BlastGround`, ADR-17543) when it changes. A host that sets `BlastGround`
+/// itself and leaves the spray without a height keeps its own.
+fn share_ground_with_blasts(spray: Res<SprayGround>, blast: Option<ResMut<regia_vfx::crash::BlastGround>>) {
+    if let (true, Some(height), Some(mut blast)) = (spray.is_changed(), &spray.height, blast) {
+        blast.height = Some(regia_vfx::crash::GroundHeight::from_arc(height.clone()));
+    }
+}
+
 /// Adds [`CameraBody`] (default spec unless one is inserted first), its update after the shot
 /// player, the spray trail and the rigid-body push.
 pub struct CameraBodyPlugin;
@@ -434,6 +443,7 @@ impl Plugin for CameraBodyPlugin {
                     .in_set(CameraBodySet)
                     .before(PostUpdateSet::TransformPropagate),
             )
+            .add_systems(PreUpdate, share_ground_with_blasts)
             .add_systems(
                 FixedUpdate,
                 push::push_rigid_bodies.before(regia_physics::PhysicsStep),

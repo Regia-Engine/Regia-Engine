@@ -63,7 +63,7 @@ fn text(ui: &mut egui::Ui, label: &str, value: &str) -> Option<String> {
     ui.horizontal(|ui| {
         ui.label(label);
         if ui
-            .add(egui::TextEdit::singleline(&mut v).desired_width(140.0))
+            .add(crate::controls::floor_singleline(ui, &mut v).desired_width(140.0))
             .changed()
         {
             out = Some(v.clone());
@@ -617,7 +617,14 @@ fn chain_ik_ui(
         c.pole = Some(v);
         push(pending, "pole", &c);
     }
-    if c.pole.is_some() && ui.small_button(tr!("ed-anim-clear-pole", "Clear pole")).clicked() {
+    if c.pole.is_some()
+        && ui
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-anim-clear-pole", "Clear pole"),
+            ))
+            .clicked()
+    {
         c.pole = None;
         push(pending, "pole", &c);
     }
@@ -707,7 +714,10 @@ fn body_aim_ui(
             {
                 changed = true;
             }
-            if ui.small_button(tr!("ed-anim-x", "x")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(ui, tr!("ed-anim-x", "x")))
+                .clicked()
+            {
                 remove = Some(i);
             }
         });
@@ -879,7 +889,10 @@ fn stride_warp_ui(
                             }
                         });
                 }
-                if ui.small_button(tr!("ed-anim-x", "x")).clicked() {
+                if ui
+                    .add(crate::controls::floor_button(ui, tr!("ed-anim-x", "x")))
+                    .clicked()
+                {
                     remove = Some(i);
                 }
             });
@@ -888,7 +901,13 @@ fn stride_warp_ui(
             w.legs.remove(i);
             legs_changed = true;
         }
-        if ui.small_button(tr!("ed-anim-add-leg", "Add leg")).clicked() {
+        if ui
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-anim-add-leg", "Add leg"),
+            ))
+            .clicked()
+        {
             w.legs.push(Default::default());
             legs_changed = true;
         }
@@ -962,7 +981,10 @@ fn orientation_warp_ui(
             {
                 changed = true;
             }
-            if ui.small_button(tr!("ed-anim-x", "x")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(ui, tr!("ed-anim-x", "x")))
+                .clicked()
+            {
                 remove = Some(i);
             }
         });
@@ -972,7 +994,10 @@ fn orientation_warp_ui(
         changed = true;
     }
     if ui
-        .small_button(tr!("ed-anim-add-spine-joint", "Add spine joint"))
+        .add(crate::controls::floor_button(
+            ui,
+            tr!("ed-anim-add-spine-joint", "Add spine joint"),
+        ))
         .clicked()
     {
         w.spine.push((String::new(), 0.0));
@@ -1108,7 +1133,10 @@ fn limits_ui(
                                     }
                                 }
                             });
-                        if ui.small_button(tr!("ed-anim-x", "x")).clicked() {
+                        if ui
+                            .add(crate::controls::floor_button(ui, tr!("ed-anim-x", "x")))
+                            .clicked()
+                        {
                             remove = Some(i);
                         }
                     });
@@ -1119,7 +1147,10 @@ fn limits_ui(
                     changed = true;
                 }
                 if ui
-                    .small_button(tr!("ed-anim-add-joint-limit", "Add joint limit"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-anim-add-joint-limit", "Add joint limit"),
+                    ))
                     .clicked()
                 {
                     list.push(NamedJointLimit {
@@ -1238,7 +1269,7 @@ fn layers_ui(
                 for (j, joint) in layer.mask.joints.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.monospace(joint);
-                        if ui.small_button("×").clicked() {
+                        if ui.add(crate::controls::floor_button(ui, "×")).clicked() {
                             drop = Some(j);
                         }
                     });
@@ -1254,7 +1285,10 @@ fn layers_ui(
                     changed = true;
                 }
                 if ui
-                    .small_button(tr!("ed-anim-remove-layer", "Remove layer"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-anim-remove-layer", "Remove layer"),
+                    ))
                     .clicked()
                 {
                     remove = Some(i);
@@ -1321,7 +1355,7 @@ fn state_ui(
         .data(|d| d.get_temp(rename_id))
         .unwrap_or_else(|| name.to_string());
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut new_name).desired_width(110.0));
+        ui.add(crate::controls::floor_singleline(ui, &mut new_name).desired_width(110.0));
         if ui.button(tr!("ed-anim-rename", "Rename")).clicked() && new_name != name {
             let (from, to) = (name.to_string(), new_name.clone());
             ui_state.selected_state = Some(to.clone());
@@ -1434,7 +1468,7 @@ fn condition_ui(ui: &mut egui::Ui, salt: (NodeId, usize, usize), c: &mut Conditi
         Condition::Notify(name) => {
             ui.label(tr!("ed-anim-notify", "notify"));
             changed |= ui
-                .add(egui::TextEdit::singleline(name).desired_width(100.0))
+                .add(crate::controls::floor_singleline(ui, name).desired_width(100.0))
                 .changed();
         }
     });
@@ -1502,7 +1536,7 @@ fn transition_ui(
     let mut remove = None;
     for (i, c) in t.conditions.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            if ui.small_button("×").clicked() {
+            if ui.add(crate::controls::floor_button(ui, "×")).clicked() {
                 remove = Some(i);
             }
             changed |= condition_ui(ui, (machine, index, i), c, docs);
@@ -1515,7 +1549,7 @@ fn transition_ui(
     ui.horizontal(|ui| {
         ui.label(tr!("ed-anim-add", "Add"));
         for kind in CONDITION_KINDS {
-            if ui.small_button(kind).clicked()
+            if ui.add(crate::controls::floor_button(ui, kind)).clicked()
                 && let Some(c) = default_condition(kind, docs)
             {
                 t.conditions.push(c);

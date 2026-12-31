@@ -210,6 +210,13 @@ thread_local! {
     static SETTINGS_CTX: egui::Context = egui::Context::default();
     /// How many accepted manifests drew the panel so far (every 8th draws: a frame costs more
     /// than a parse).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SETTINGS_DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 

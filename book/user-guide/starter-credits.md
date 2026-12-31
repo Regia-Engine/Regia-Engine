@@ -8,8 +8,8 @@ This page is generated from the files themselves (`regia_templates::starter::cre
 
 | License | Files |
 |---|---|
-| CC0-1.0 | 212 |
-| MIT-0 | 107 |
+| CC0-1.0 | 260 |
+| MIT-0 | 119 |
 | license text | 2 |
 
 The CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, and beside the templates in `LICENSE-CC0-1.0.txt`; the MIT-0 text is beside the templates in `LICENSE-MIT-0.txt`.
@@ -238,6 +238,9 @@ The CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, an
 | `crates/regia_templates/templates/blank/android/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/blank/android/src/lib.rs` | MIT-0 | Sphenisca Regia LLC; template code |
 | `crates/regia_templates/templates/blank/assets/levels/main.level.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/blank/assets/thumbnail.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/blank/assets/thumbnail.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/blank/brief.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/blank/config/.gitkeep` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/blank/editor/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/blank/editor/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
@@ -247,6 +250,7 @@ The CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, an
 | `crates/regia_templates/templates/blank/gitignore.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/blank/launcher/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/blank/launcher/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
+| `crates/regia_templates/templates/blank/template.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/camera_presets/first_person.camera.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/camera_presets/free.camera.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/camera_presets/overhead.camera.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
@@ -257,6 +261,9 @@ The CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, an
 | `crates/regia_templates/templates/first_person/android/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/first_person/android/src/lib.rs` | MIT-0 | Sphenisca Regia LLC; template code |
 | `crates/regia_templates/templates/first_person/assets/levels/main.level.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/first_person/assets/thumbnail.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/first_person/assets/thumbnail.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/first_person/brief.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/first_person/config/.gitkeep` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/first_person/editor/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/first_person/editor/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
@@ -272,10 +279,14 @@ The CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, an
 | `crates/regia_templates/templates/first_person/gitignore.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/first_person/launcher/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/first_person/launcher/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
+| `crates/regia_templates/templates/first_person/template.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/net_game/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/net_game/README.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/net_game/Regia.toml` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/net_game/assets/levels/arena.level.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/net_game/assets/thumbnail.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/net_game/assets/thumbnail.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/net_game/brief.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/net_game/client/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/net_game/client/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
 | `crates/regia_templates/templates/net_game/game/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
@@ -289,19 +300,63 @@ The CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, an
 | `crates/regia_templates/templates/net_game/gitignore.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/net_game/server/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/net_game/server/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
+| `crates/regia_templates/templates/net_game/template.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/path_remap.config.toml` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/quick/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/quick/README.md` | MIT-0 | Sphenisca Regia LLC; template project file |
+| `crates/regia_templates/templates/quick/brief.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/quick/gitignore.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/quick/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
+| `crates/regia_templates/templates/quick/template.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/rust-toolchain-quick.toml` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/rust-toolchain.toml` | MIT-0 | Sphenisca Regia LLC; template project file |
+| `crates/regia_templates/templates/shared/assets/audio/death.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/death.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/door.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/door.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/footstep.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/footstep.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/hit.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/hit.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/loop_explore.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/loop_explore.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/lose.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/lose.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/pickup.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/pickup.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/ui_click.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/ui_click.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/win.wav` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/audio/win.wav.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/fonts/regia_pixel.ttf` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/fonts/regia_pixel.ttf.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/coin.glb` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/coin.glb.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/door.glb` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/door.glb.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/enemy.glb` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/enemy.glb.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/flag.glb` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/flag.glb.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/key.glb` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/meshes/key.glb.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/ui/frame_lose.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/ui/frame_lose.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/ui/frame_pause.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/ui/frame_pause.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/ui/frame_win.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/ui/frame_win.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/ui/hud_icons.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/shared/assets/ui/hud_icons.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
 | `crates/regia_templates/templates/third_person/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/third_person/README.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/third_person/Regia.toml` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/third_person/android/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/third_person/android/src/lib.rs` | MIT-0 | Sphenisca Regia LLC; template code |
 | `crates/regia_templates/templates/third_person/assets/levels/main.level.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/third_person/assets/thumbnail.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/third_person/assets/thumbnail.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/third_person/brief.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/third_person/config/.gitkeep` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/third_person/editor/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/third_person/editor/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
@@ -322,12 +377,16 @@ The CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, an
 | `crates/regia_templates/templates/third_person/launcher/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/third_person/launcher/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
 | `crates/regia_templates/templates/third_person/smoke/playback.frec` | MIT-0 | Sphenisca Regia LLC; template project file |
+| `crates/regia_templates/templates/third_person/template.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/README.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/Regia.toml` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/android/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/android/src/lib.rs` | MIT-0 | Sphenisca Regia LLC; template code |
 | `crates/regia_templates/templates/top_down/assets/levels/main.level.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/top_down/assets/thumbnail.png` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/top_down/assets/thumbnail.png.provenance.ron` | CC0-1.0 | Sphenisca Regia LLC; template asset |
+| `crates/regia_templates/templates/top_down/brief.md` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/config/.gitkeep` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/editor/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/editor/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
@@ -342,5 +401,6 @@ The CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, an
 | `crates/regia_templates/templates/top_down/gitignore.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/launcher/Cargo.toml.tmpl` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/top_down/launcher/src/main.rs` | MIT-0 | Sphenisca Regia LLC; template code |
+| `crates/regia_templates/templates/top_down/template.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/weather.ron` | MIT-0 | Sphenisca Regia LLC; template project file |
 | `crates/regia_templates/templates/windows_build.rs` | MIT-0 | Sphenisca Regia LLC; template code |

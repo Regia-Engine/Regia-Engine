@@ -725,8 +725,11 @@ pub fn apply_param(node: &mut UiNodeDef, property: ParamProperty, value: &ParamV
             }
         }
         ParamProperty::Visible => {
+            use crate::style::Display;
             if !value.flag() {
-                node.style.display = crate::style::Display::None;
+                node.style.display = Display::None;
+            } else if node.style.display == Display::None {
+                node.style.display = Display::default();
             }
         }
         ParamProperty::Disabled => node.disabled = value.flag(),
@@ -916,19 +919,28 @@ impl ComponentInfo {
 }
 
 /// Every `.ui.ron` under `assets_dir` (recursively) that declares `component:`, sorted by path.
-/// Unreadable or unparsable files are skipped.
+/// Unreadable or unparsable files are skipped, and so is a folder link that leads back to a folder it
+/// is in.
 pub fn scan_components(assets_dir: &std::path::Path) -> Vec<ComponentInfo> {
     let mut out = Vec::new();
-    let mut stack = vec![assets_dir.to_path_buf()];
+    // Each folder with the real paths of the folders it was reached through.
+    let mut stack = vec![(assets_dir.to_path_buf(), Vec::new())];
     let migrators = UiMigrators::default();
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, mut through)) = stack.pop() {
+        let Ok(real) = dir.canonicalize() else {
+            continue;
+        };
+        if through.contains(&real) {
+            continue;
+        }
+        through.push(real);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                stack.push((path, through.clone()));
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1165,5 +1177,46 @@ mod tests {
             out.root.children[0].children[0].bind.as_ref().unwrap().source,
             ".name"
         );
+    }
+
+    #[test]
+    fn a_visible_parameter_shows_a_part_hidden_in_the_file() {
+        use crate::style::Display;
+        const BADGE: &str = r#"(version: 9,
+            component: (params: [
+                (name: "on", type: bool, default: false, targets: [(node: "Dot", property: visible)]),
+            ]),
+            root: (name: "Badge", children: [(name: "Dot", style: (display: none))]),
+        )"#;
+        let m = UiMigrators::default();
+        for (on, display) in [("true", Display::Flex), ("false", Display::None)] {
+            let mut load = text_loader(files(&[("ui/badge.ui.ron", BADGE)]), &m);
+            let file = doc(&format!(
+                r#"(version: 9, root: (children: [(use: "ui/badge.ui.ron", name: "B", params: {{"on": {on}}})]))"#
+            ));
+            let expanded = expand(&file, "ui/doc.ui.ron", &mut load);
+            assert!(expanded.diagnostics.is_empty(), "{:?}", expanded.diagnostics);
+            let dot = &expanded.root.children[0].children[0];
+            assert_eq!(dot.style.display, display, "on: {on}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_back_to_a_parent_is_scanned_once() {
+        use std::os::unix::fs::symlink;
+        let assets = regia_test_utils::TempDir::new("component-links");
+        let shared = regia_test_utils::TempDir::new("component-shared");
+        let ui = assets.path().join("ui");
+        std::fs::create_dir(&ui).unwrap();
+        std::fs::write(ui.join("bar.ui.ron"), BAR).unwrap();
+        std::fs::write(shared.path().join("tag.ui.ron"), BAR).unwrap();
+        symlink("..", ui.join("loop")).unwrap();
+        symlink(shared.path(), ui.join("shared")).unwrap();
+        let paths: Vec<String> = scan_components(assets.path())
+            .into_iter()
+            .map(|info| info.path)
+            .collect();
+        assert_eq!(paths, ["ui/bar.ui.ron", "ui/shared/tag.ui.ron"]);
     }
 }

@@ -8,10 +8,10 @@
 // Indirect light is a baked lightmap or L2 SH irradiance; the sun has two fixed cascades in one
 // depth atlas. The tone map runs here and the target is SDR.
 //
-// Bind groups: 0 frame + shadow atlas, 1 material, 2 skin palette (vs_skinned and
-// vs_shadow_skinned only), 3 shadow pass (the three vs_shadow* entries only; fs_shadow_masked
-// also reads group 1). Uniform sizes: Frame 1200 B, Material 80 B, Skin 3072 B, ShadowPass 64 B,
-// all far inside WebGL2's 16 KiB binding limit.
+// Bind groups: 0 frame + shadow atlas, 1 material, 2 skin palette (vs_skinned, vs_shadow_skinned
+// and vs_shadow_skinned_masked only), 3 shadow pass (the four vs_shadow* entries only;
+// fs_shadow_masked also reads group 1). Uniform sizes: Frame 1200 B, Material 80 B, Skin 3072 B,
+// ShadowPass 64 B, all far inside WebGL2's 16 KiB binding limit.
 
 struct Light {
     // xyz world position, w range (0 = directional, not used for punctual lights).
@@ -161,8 +161,9 @@ fn identity_skin() -> SkinRows {
 
 // Weight-normalized sum of the joints' affine rows (linear blend skinning, bounded palette).
 // Matches `cpu_skin_positions`: zero total weight or an out-of-range joint with positive weight
-// keeps the bind pose (identity rows). Shared by the forward and the shadow entry, so a skinned
-// caster's shadow matches its forward pose and CPU-skinned non-opaque meshes exactly.
+// keeps the bind pose (identity rows). Shared by the forward and skinned shadow entries
+// (`vs_skinned`, `vs_shadow_skinned`, `vs_shadow_skinned_masked`), so a skinned caster's shadow
+// matches its forward pose and CPU-skinned non-opaque meshes exactly.
 fn blend_skin(joints: vec4<u32>, weights: vec4<f32>) -> SkinRows {
     var total = 0.0;
     for (var k = 0u; k < 4u; k = k + 1u) {
@@ -236,6 +237,20 @@ struct ShadowMaskedOut {
 @vertex
 fn vs_shadow_masked(v: StaticIn) -> ShadowMaskedOut {
     let world = affine_point(v.model_row0, v.model_row1, v.model_row2, v.position);
+    var out: ShadowMaskedOut;
+    out.clip = shadow_pass.view_proj * vec4<f32>(world, 1.0);
+    out.uv0 = v.uv0;
+    return out;
+}
+
+// Palette-skinned alpha-tested casters: the forward pose (blend_skin), cascade projection, plus
+// the UV for the cutoff in fs_shadow_masked. Draws with the material at group 1, the skin
+// palette at group 2, the shadow pass at group 3 and the skin vertex stream at slot 2.
+@vertex
+fn vs_shadow_skinned_masked(v: SkinnedIn) -> ShadowMaskedOut {
+    let m = blend_skin(v.joints, v.weights);
+    let local = affine_point(m.r0, m.r1, m.r2, v.position);
+    let world = affine_point(v.model_row0, v.model_row1, v.model_row2, local);
     var out: ShadowMaskedOut;
     out.clip = shadow_pass.view_proj * vec4<f32>(world, 1.0);
     out.uv0 = v.uv0;

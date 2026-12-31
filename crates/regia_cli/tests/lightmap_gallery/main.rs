@@ -15,6 +15,7 @@
 //!   entry fits its imported mesh (`receiver_mesh`), so the runtime draws it with the bake's UV2.
 //! - `the_cook_carries_the_unwrap` (CPU): `regia cook` after the bake keeps the unwrap in the cooked
 //!   lightmap, it still fits the imported meshes, and the source glTF files are still byte-identical.
+//! - `atlas_backends` (CPU): both atlas backends on the same meshes, and a hand-run bake comparison.
 //! - `gallery_lightmap_against_the_path_tracer` (GPU, any adapter, lavapipe in CI): the bake on the
 //!   frame against the tracer's indirect light, beside the flat ambient. Quick settings by default
 //!   (what the gate runs); the evidence settings (8192 spp, 1024 samples, 6 bounces, a density sweep
@@ -40,6 +41,7 @@
 //! amplitude a noiseless perfect image would meet (the difference of the two is half of `A - B`, whose
 //! variance is the full-budget render's).
 
+mod atlas_backends;
 mod gallery;
 mod lmspace;
 mod screen;

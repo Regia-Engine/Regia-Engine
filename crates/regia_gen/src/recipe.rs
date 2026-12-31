@@ -239,11 +239,11 @@ pub struct RecipeLimits {
 }
 
 impl Default for RecipeLimits {
-    /// The agent's limits: 1024 points per ring, 64 holes, 256 segments, 64 operations, merge
+    /// The agent's limits: 16 384 points per ring, 64 holes, 256 segments, 64 operations, merge
     /// nesting 4, 1 000 000 vertices.
     fn default() -> Self {
         Self {
-            ring_points: 1024,
+            ring_points: 16_384,
             holes: 64,
             segments: 256,
             ops: 64,

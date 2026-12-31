@@ -1,0 +1,9 @@
+(
+    format: "project-undo",
+    entries: [(
+        version: 1,
+        file: "v1.ron",
+        origin: "Original guarded-save format example, ADR-15973",
+        exercises: "v1 field names and canonical round trip",
+    )],
+)

@@ -8,8 +8,8 @@ project's foliage dynamics settings. Reader: `regia_render::foliage_dynamics::Fo
 
 **A missing file is the defaults**: a project without `config/foliage.ron` behaves exactly as before (no
 change to any frame). Every section exists in v1, including fields reserved for follow-up systems
-(trample classes, resistance, rustle, `field_drives_sway`), so the format does not change when
-they are wired.
+(trample classes, resistance, rustle), so the format does not change when they are wired. `field_drives_sway`
+is wired: `FoliageSway` materials read the wind field's mean at the view (spec 141 § 11.1, ADR-14802).
 
 ## v1
 
@@ -52,7 +52,7 @@ RON. `format_version` is read before the typed parse, so a newer file is refused
         caps: [(class: "lawn", cap: 0.0), (class: "tall_grass", cap: 0.1), (class: "dense_shrub", cap: 0.4)],
     ),
     rustle: (enabled: true, voices: 8, max_rate_hz: 4.0), // spec 141 § 6.6; voices <= 64
-    field_drives_sway: false,        // reserved for FoliageSway to read the wind field's mean (spec 141 § 11.1; not yet wired)
+    field_drives_sway: false,        // FoliageSway reads the wind field's mean at the view (spec 141 § 11.1, ADR-14802)
 )
 ```
 

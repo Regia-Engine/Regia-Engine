@@ -876,11 +876,11 @@ fn a_game_type_authored_in_the_level_is_live_in_play() {
     let world = session.app.world_mut();
     let ball = entity_by_guid(world, ball).expect("ball");
     assert!(
-        world.get::<regia::physics::RigidBodyHandle>(ball).is_some(),
-        "the level's body has a rapier body"
+        world.get::<regia::physics::BodyHandle>(ball).is_some(),
+        "the level's body has a physics body"
     );
     assert_eq!(
-        world.resource::<regia::physics::PhysicsWorld>().colliders.len(),
+        world.resource::<regia::physics::PhysicsWorld>().collider_count(),
         1,
         "the level's collider is in the game's physics world"
     );
@@ -909,6 +909,8 @@ struct RecordingPlatform {
     recreations: u32,
     captures: Vec<bool>,
     fail_open: bool,
+    layout: regia_editor::play_window::MonitorLayout,
+    on_top: Vec<bool>,
 }
 
 impl PlayWindowPlatform for RecordingPlatform {
@@ -935,6 +937,14 @@ impl PlayWindowPlatform for RecordingPlatform {
 
     fn close(&mut self) {
         self.closed += 1;
+    }
+
+    fn monitors(&self) -> regia_editor::play_window::MonitorLayout {
+        self.layout.clone()
+    }
+
+    fn set_on_top(&mut self, on_top: bool) {
+        self.on_top.push(on_top);
     }
 }
 
@@ -3625,6 +3635,135 @@ fn creating_a_decal_creates_no_pipeline_on_the_ui_thread() {
         created, 0,
         "Create ▸ Decal and the frame after it created {created} pipelines on the UI thread"
     );
+}
+
+/// PIE-11: the play window opens centered on the chosen monitor, stays on top when asked, and a
+/// change of the on-top setting reaches the open window on the next frame (once).
+#[test]
+fn pie11_play_window_opens_centered_on_the_chosen_monitor_and_follows_on_top() {
+    use regia_editor::play_window::{MonitorLayout, MonitorRect};
+    use serde_json::json;
+    let mut app = edit_app();
+    create_ball(&mut app);
+    app.world_mut().insert_resource(PlayWindowSupport);
+    let set = call(
+        app.world_mut(),
+        "editor.play_window_placement",
+        json!({ "placement": "centered", "monitor": 1, "on_top": true }),
+    )
+    .expect("placement");
+    assert_eq!(set["changed"].as_array().map(Vec::len), Some(3), "{set}");
+    call(app.world_mut(), "editor.play", json!({ "window": true })).expect("play");
+    let mut session = None;
+    drain(&mut app, &mut session);
+    let mut platform = RecordingPlatform {
+        layout: MonitorLayout {
+            monitors: vec![
+                MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                MonitorRect {
+                    x: 1920,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+            ],
+            editor: Some(0),
+        },
+        ..RecordingPlatform::default()
+    };
+    let mut window = PlayWindow::default();
+    window.sync(app.world_mut(), session.as_mut(), &mut platform);
+    assert_eq!(platform.opened.len(), 1);
+    assert_eq!(
+        platform.opened[0].position,
+        Some([1920 + 640, 360]),
+        "centered on monitor 1"
+    );
+    assert_eq!(platform.on_top, vec![true], "on top from the start");
+    // Frames with no preference change ask nothing more.
+    window.sync(app.world_mut(), session.as_mut(), &mut platform);
+    assert_eq!(platform.on_top, vec![true]);
+    let state = call(app.world_mut(), "editor.play_window_placement", json!({})).expect("read");
+    assert_eq!(state["open"], true, "{state}");
+    assert_eq!(state["monitors"].as_array().map(Vec::len), Some(2), "{state}");
+    assert_eq!(state["monitors"][0]["editor"], true, "{state}");
+    assert_eq!(state["last"]["monitor"], 1, "{state}");
+    assert_eq!(state["last"]["position"], json!([2560, 360]), "{state}");
+    assert_eq!(state["last"]["on_top"], true, "{state}");
+    // Turning it off reaches the open window on the next frame.
+    call(
+        app.world_mut(),
+        "editor.play_window_placement",
+        json!({ "on_top": false }),
+    )
+    .expect("off");
+    window.sync(app.world_mut(), session.as_mut(), &mut platform);
+    assert_eq!(platform.on_top, vec![true, false]);
+    // A placement change is for the next open; the open window stays where it is.
+    call(
+        app.world_mut(),
+        "editor.play_window_placement",
+        json!({ "placement": "system" }),
+    )
+    .expect("system");
+    window.sync(app.world_mut(), session.as_mut(), &mut platform);
+    assert_eq!(platform.opened.len(), 1);
+    assert_eq!(platform.on_top, vec![true, false]);
+    let state = call(app.world_mut(), "editor.play_window_placement", json!({})).expect("read");
+    assert_eq!(state["last"]["on_top_requests"], 2, "{state}");
+}
+
+/// PIE-13: `editor.play_dock` sets the tabs and the log clear by name; a play session's start and
+/// end, seen by the shell's per-frame step, ask for those tabs once each and clear the log once.
+#[test]
+fn pie13_play_dock_by_name_drives_the_start_and_stop_edges() {
+    use regia_editor::pie_dock;
+    use serde_json::json;
+    let mut app = edit_app();
+    create_ball(&mut app);
+    assert_eq!(
+        reason(call(
+            app.world_mut(),
+            "editor.play_dock",
+            json!({ "tab_on_play": "nowhere" })
+        )),
+        "play_dock_bad_tab"
+    );
+    let set = call(
+        app.world_mut(),
+        "editor.play_dock",
+        json!({ "tab_on_play": "output_log", "tab_on_stop": "inspector", "clear_log_on_play": true }),
+    )
+    .expect("set");
+    assert_eq!(set["changed"].as_array().map(Vec::len), Some(3), "{set}");
+    // The first frame only records that no session runs.
+    assert_eq!(pie_dock::step(app.world_mut()), pie_dock::DockActions::default());
+    call(app.world_mut(), "editor.play", json!({})).expect("play");
+    let mut session = None;
+    drain(&mut app, &mut session);
+    let start = pie_dock::step(app.world_mut());
+    assert_eq!(start.focus.map(|p| p.id()), Some("output_log"));
+    assert!(start.clear_log);
+    assert_eq!(
+        pie_dock::step(app.world_mut()),
+        pie_dock::DockActions::default(),
+        "once per edge"
+    );
+    let _ = apply_request(app.world_mut(), &mut session, PieRequest::Stop, None);
+    sync_status(app.world_mut(), session.as_ref());
+    let stop = pie_dock::step(app.world_mut());
+    assert_eq!(stop.focus.map(|p| p.id()), Some("inspector"));
+    assert!(!stop.clear_log);
+    let state = call(app.world_mut(), "editor.play_dock", json!({})).expect("read");
+    assert_eq!(state["starts"], 1, "{state}");
+    assert_eq!(state["stops"], 1, "{state}");
+    assert_eq!(state["log_clears"], 1, "{state}");
+    assert_eq!(state["last_focus"], "inspector", "{state}");
 }
 
 /// NAV-12: with `viewport.restore_cameras_after_play` on (the default) every pane's editor camera

@@ -52,6 +52,22 @@ cargo run --release -p lookdev --bin partner_chase -- --list-gpus
 
 `regia_render::list_adapters()` returns the same list.
 
+## A perf test for your game
+
+Record a play session, put the file in the project, and give it a frame-time budget in `Regia.toml`:
+
+```toml
+[perf_budget]
+replay = "tests/replays/first-level.regiademo"
+p95_ms = 16.6
+max_ms = 50.0
+```
+
+`cargo xtask replay-budget --project path/to/my_game` replays it without a window and fails when the 95th percentile
+or the slowest frame is over its limit, or when the replay desyncs. The report names the five slowest frames and what
+they spent their time on. Run it on one machine and set the limits from what that machine measures. The steps, the
+options and the report are in [Replay budget](../agents/replay-budget.md).
+
 ## The partner frame bench
 
 `partner_chase` (in `samples/lookdev`) replays a partner game's chase on a partner game's own content through the full runtime frame

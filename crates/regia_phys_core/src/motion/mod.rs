@@ -65,6 +65,13 @@ pub trait SlideGround {
     fn floor_after_motion(&self, from: [f32; 3], to: [f32; 3]) -> (f32, [f32; 2]);
     /// [`SlideGround::floor_after_motion`] plus the body-tilt gradient.
     fn floor_and_tilt_after_motion(&self, from: [f32; 3], to: [f32; 3]) -> (f32, [f32; 2], [f32; 2]);
+    /// The height of [`SlideGround::floor_after_motion`] alone, bit for bit.
+    ///
+    /// The wall-slide bisection probes compare floor heights only, so a ground whose gradient or
+    /// tilt costs extra height samples overrides this to skip them.
+    fn floor_height_after_motion(&self, from: [f32; 3], to: [f32; 3]) -> f32 {
+        self.floor_after_motion(from, to).0
+    }
 }
 
 impl<T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> SlideGround for LayeredGround<'_, T, I> {
@@ -81,6 +88,11 @@ impl<T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> SlideGround for LayeredGro
     #[inline]
     fn floor_and_tilt_after_motion(&self, from: [f32; 3], to: [f32; 3]) -> (f32, [f32; 2], [f32; 2]) {
         LayeredGround::floor_and_tilt_after_motion(self, from, to)
+    }
+
+    #[inline]
+    fn floor_height_after_motion(&self, from: [f32; 3], to: [f32; 3]) -> f32 {
+        LayeredGround::floor_height_after_motion(self, from, to)
     }
 }
 

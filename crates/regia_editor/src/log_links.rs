@@ -90,6 +90,7 @@ const ASSET_SUFFIXES: &[&str] = &[
     ".vfx.ron",
     ".cloth.ron",
     ".soft.ron",
+    ".garment.ron",
     ".motiondb.ron",
     ".biome.ron",
     ".logic.ron",

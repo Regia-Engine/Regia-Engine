@@ -91,18 +91,26 @@ pub struct PrivateDisplay {
 }
 
 impl PrivateDisplay {
-    /// `None` when `Xvfb` is not installed or did not come up.
+    /// A server with one 1280x720 screen. `None` when `Xvfb` is not installed or did not come up.
     pub fn start() -> Option<Self> {
-        let mut child = Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1280x720x24",
-                "-nolisten",
-                "tcp",
-            ])
+        Self::start_sized(1280, 720)
+    }
+
+    /// [`Self::start`] with one `width` x `height` screen.
+    pub fn start_sized(width: u32, height: u32) -> Option<Self> {
+        let screen = format!("{width}x{height}x24");
+        let mut command = Command::new("Xvfb");
+        command.args(["-displayfd", "1", "-screen", "0", &screen, "-nolisten", "tcp"]);
+        // A server with a CRTC option reports a 1280x1024 monitor through RandR whatever the screen
+        // measures, unless the CRTC gets its own size. An older server refuses the option.
+        let help = Command::new("Xvfb").arg("-help").output().ok()?;
+        if [help.stdout, help.stderr]
+            .iter()
+            .any(|text| String::from_utf8_lossy(text).contains("-crtcs"))
+        {
+            command.args(["-crtcs", &format!("1@{width}x{height}")]);
+        }
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -131,6 +139,48 @@ impl PrivateDisplay {
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("XAUTHORITY");
     }
+}
+
+/// Whether a program called `name` is in a directory of `PATH`. A test of a script that needs a tool
+/// the engine does not (`bash` on FreeBSD is a package) asks this first and reports a skip.
+#[must_use]
+pub fn installed(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+}
+
+/// Whether process `pid` still runs. A zombie (ended, waiting for its parent to reap it) does not.
+///
+/// Linux and Android read `/proc`. The other Unix systems ask `ps`: FreeBSD and macOS mount no
+/// `/proc`, so a missing entry there says nothing about the process.
+///
+/// # Panics
+/// When the process cannot be inspected: `/proc` is not readable, or `ps` does not start. A test
+/// that read that as "ended" would pass without having looked.
+#[cfg(unix)]
+#[must_use]
+pub fn process_running(pid: u32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let state = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The state follows the parenthesised command name, which may hold spaces and parentheses.
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or_default(),
+        // ENOENT when no such process exists, ESRCH (3) when it ends between the open and the read.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) => {
+            String::new()
+        }
+        Err(error) => panic!("cannot inspect process {pid}: {error}"),
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let state = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_else(|error| panic!("cannot run ps to inspect process {pid}: {error}"));
+    !(state.is_empty() || state.starts_with(['Z', 'X']))
 }
 
 /// Writes the executable script `path` (mode 0755) through a short-lived `/bin/sh`, so this
@@ -207,9 +257,33 @@ mod tests {
             .spawn()
             .expect("run sleep");
         let pid = child.id();
+        assert!(process_running(pid), "the child runs before the drop");
         drop(Running(child));
-        // Reaped as well as killed: a zombie would still answer here.
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!process_running(pid));
+        // Reaped as well as killed: `kill -0` still succeeds on a zombie.
+        let answers = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .expect("run kill");
+        assert!(!answers.success());
+    }
+
+    #[test]
+    fn a_child_nobody_reaped_does_not_count_as_running() {
+        let mut child = Command::new("true").spawn().expect("run true");
+        let pid = child.id();
+        // Ended is the condition; the pid stays taken until the `wait` below.
+        while process_running(pid) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.wait().expect("reap").success());
+    }
+
+    #[test]
+    fn installed_finds_programs_on_the_path_only() {
+        assert!(installed("sh"));
+        assert!(!installed("regia-no-such-program"));
     }
 
     /// The fixed-number race `xvfb-run` needs a retry loop for cannot happen here.

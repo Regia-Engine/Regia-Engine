@@ -1082,3 +1082,112 @@ fn octave_offset_splits_into_lattice_shift_and_fraction() {
         }
     }
 }
+
+#[test]
+fn trade_is_a_steady_mean_with_a_slower_gust_than_the_default() {
+    let bare = WindField::default();
+    assert_eq!(bare.mean_m_per_s, [0.0, 0.0]);
+    assert!((bare.gustiness - 0.15).abs() < 1.0e-6);
+    let trade = WindField::trade();
+    assert_eq!(trade.mean_m_per_s, [6.0, 0.0]);
+    assert!((trade.gustiness - 0.08).abs() < 1.0e-6);
+    assert!(trade.gustiness < bare.gustiness);
+    assert_eq!(trade.seed, bare.seed);
+}
+
+/// Rotation and scale of the parents reach the child, before `GlobalTransform` is propagated.
+#[test]
+fn world_affine_composes_rotation_and_scale_up_the_parents() {
+    use regia_core::math::Quat;
+    use regia_ecs::ecs::system::SystemState;
+
+    let mut world = World::new();
+    let head = world
+        .spawn(Transform {
+            translation: Vec3::new(1.0, 2.0, 3.0),
+            rotation: Quat::from_rotation_y(core::f32::consts::FRAC_PI_2),
+            scale: Vec3::splat(2.0),
+        })
+        .id();
+    let hair = world
+        .spawn((
+            Transform::from_translation(Vec3::new(0.5, 0.0, 0.0)),
+            ChildOf(head),
+        ))
+        .id();
+    let mut state = SystemState::<PoseNodeQuery<'_, '_>>::new(&mut world);
+    let nodes = state.get(&world).expect("a query is always valid");
+    let affine = world_affine(hair, &nodes);
+    assert!(
+        affine
+            .transform_point3(Vec3::X)
+            .distance(Vec3::new(1.0, 2.0, 0.0))
+            < 1.0e-5
+    );
+    assert_eq!(world_translation(hair, &nodes), Vec3::from(affine.translation));
+}
+
+/// A tick near the end of the counter saturates: the front never arrives, instead of wrapping to a
+/// tick in the past (or stopping a build with overflow checks).
+#[test]
+fn arrival_and_spent_ticks_saturate_at_the_end_of_the_counter() {
+    let front = gust(u64::MAX - 1, 7.2);
+    assert_eq!(front.peak_tick_at([500.0, 0.0], HZ), Some(u64::MAX));
+    assert_eq!(front.spent_tick_at([500.0, 0.0], 60.0, HZ), u64::MAX);
+    assert_eq!(blast_spent_tick(10.0, 340.0, u64::MAX - 1, HZ), u64::MAX);
+}
+
+/// A blast with [`WIND_BLAST_DECAYING_FRONT`] arrives on its charge's clock, and the pulse behind
+/// it is timed on that clock to 2 % of its positive phase (the shader integrates the same
+/// expression, so the bound holds there too). It lives until its far tail is spent.
+#[test]
+fn a_decaying_blast_runs_on_the_shared_clock() {
+    let charge_kg = 450_000.0f32;
+    let front = regia_core::blast_front::BlastFront::new(charge_kg);
+    let cbrt = det_cbrt(charge_kg);
+    for d in [40.0f32, 139.0, 500.0, 1_000.0, 3_308.9, 9_000.0] {
+        let t_plus = blast_duration_ms(d / cbrt) * cbrt * 1.0e-3;
+        for phases in [0.0f32, 0.25, 0.5, 1.0, 2.0, 4.0] {
+            let since = f64::from(phases * t_plus);
+            let radius = front.radius(front.arrival_seconds(f64::from(d)) + since) as f32;
+            let got = decaying_front_seconds(d, radius, cbrt);
+            let error = (f64::from(got) - since).abs() / f64::from(t_plus);
+            assert!(error < 0.02, "{d} m, {phases} phases: {error}");
+        }
+    }
+    let spent = blast_spent_tick(charge_kg, WIND_BLAST_DECAYING_FRONT, 7, HZ);
+    let reach = front.arrival_seconds(f64::from(BLAST_SPENT_SCALED_DISTANCE * cbrt));
+    assert!(spent > 7 + (reach * f64::from(HZ)) as u64);
+    assert!(spent < blast_spent_tick(charge_kg, 343.0, 7, HZ));
+}
+
+/// The pulse of a small charge (5 kg on the ground) lasts milliseconds, less than a step. The
+/// step its front arrives on blows outward at every distance and rate all the same, so a body's
+/// push does not depend on where the pulse falls between two steps.
+#[test]
+fn a_small_decaying_blast_is_never_missed_between_steps() {
+    let charge_kg = 9.0f32;
+    let front = regia_core::blast_front::BlastFront::new(charge_kg);
+    for hz in [30.0f32, 60.0, 120.0] {
+        let mut field = WindField {
+            turbulence_override: Some(0.0),
+            tick_hz: hz,
+            ..WindField::default()
+        };
+        field.set_sources(vec![instance(
+            1,
+            [0.0, 2.0, 0.0],
+            WindSourceKind::Blast {
+                charge_kg,
+                front_speed_m_per_s: WIND_BLAST_DECAYING_FRONT,
+                start_tick: 0,
+            },
+        )]);
+        for i in 0..200u16 {
+            let d = 3.0 + 0.2 * f32::from(i);
+            let step = front.arrival_step(f64::from(d), hz);
+            let wind = field.sample([d, 2.0, 0.0], step).velocity_vec3();
+            assert!(wind.x > 0.0, "{d} m, {hz} Hz: {wind:?}");
+        }
+    }
+}

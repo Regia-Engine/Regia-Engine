@@ -18,13 +18,14 @@ use regia_ecs::ecs::entity::Entity;
 use regia_ecs::prelude::*;
 use regia_scene::prelude::{Name, Transform};
 
-use crate::command::EditorCommand as _;
+use crate::command::EditorCommand;
 use crate::command::{SetProperty, SpawnEntities, UndoStack};
 use crate::dnd::{ContentDrag, DropAction, DropPayload, DropTarget, EntityDrag, drop_verdict};
 use crate::hierarchy_ops::{
     self, CommandBatch, EntityKey, HierarchyError, ReparentEntities, ReparentMove, SelectScope,
 };
 use crate::selection::{SelectMode, Selection};
+use crate::view_scroll::{self, ScrollView};
 
 /// One outliner row: the entity, its label, its icon, its search facts and children (sorted by
 /// name for stable order).
@@ -368,9 +369,9 @@ pub(crate) fn create_child(world: &mut World, parent: Entity) -> Option<Entity> 
     let Ok(mut spawn) = SpawnEntities::new_entity(world, guid, "New entity", Transform::default()) else {
         return None;
     };
-    spawn.apply(world);
+    spawn.apply_or_unwind(world);
     let child = hierarchy_ops::guid_entity(world, guid)?;
-    let mut place = ReparentEntities {
+    let place = ReparentEntities {
         moves: vec![ReparentMove {
             entity: EntityKey::capture(world, child),
             old_parent: None,
@@ -380,12 +381,13 @@ pub(crate) fn create_child(world: &mut World, parent: Entity) -> Option<Entity> 
         }],
         ..ReparentEntities::default()
     };
-    place.apply(world);
+    let mut commands: Vec<Box<dyn EditorCommand>> = vec![Box::new(spawn)];
+    crate::command::apply_next(world, &mut commands, Box::new(place));
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(CommandBatch {
             label: "Create child".to_string(),
-            commands: vec![Box::new(spawn), Box::new(place)],
+            commands,
         }));
     Some(child)
 }
@@ -581,6 +583,11 @@ enum OutlinerAction {
         /// The entities, in counter order.
         entities: Vec<Entity>,
     },
+    /// Name the entities after their mesh, material or component (ADR-16857).
+    AutoName {
+        /// The entities, in numbering order.
+        entities: Vec<Entity>,
+    },
     /// Ctrl+D style duplicate.
     Duplicate {
         /// The entities.
@@ -701,11 +708,7 @@ fn perform(
             }
             world.insert_resource(selection);
         }
-        OutlinerAction::RenameFolder { path, to } => {
-            if let Err(err) = crate::outliner_folders::rename_folder(world, &path, &to) {
-                tracing::warn!(target: "regia_editor", "outliner: {err} ({})", err.code());
-            }
-        }
+        OutlinerAction::RenameFolder { path, to } => commit_folder_rename(world, &path, &to),
         OutlinerAction::FolderMove { entities, path } => {
             if let Err(err) = crate::outliner_folders::move_to_folder(world, &entities, path.as_deref()) {
                 tracing::warn!(target: "regia_editor", "outliner: {err} ({})", err.code());
@@ -784,18 +787,14 @@ fn perform(
                 tracing::warn!(target: "regia_editor", "move siblings: {err} ({})", err.code());
             }
         }
-        OutlinerAction::Rename { entity, name } => {
-            // A marked entity's name stays unique (ADR-7772).
-            if let Some(code) = crate::outliner_columns::rename_refusal(world, entity, &name) {
-                tracing::warn!(target: "regia_editor", "rename: {code}");
-            } else if let Err((code, err)) = rename_entity(world, entity, &name) {
-                tracing::warn!(target: "regia_editor", "rename: {err} ({code})");
-            }
-        }
+        OutlinerAction::Rename { entity, name } => commit_rename(world, entity, &name),
         OutlinerAction::Delete { entities } => {
             report(crate::delete_refs::request_delete(world, &entities).map(drop));
         }
         OutlinerAction::RenameMany { entities } => crate::rename_many::open(world, entities),
+        OutlinerAction::AutoName { entities } => {
+            crate::auto_name::run(world, &entities);
+        }
         OutlinerAction::Extension { id, entities } => {
             let selection = crate::extension::actions::MenuSelection {
                 entities,
@@ -855,13 +854,13 @@ fn perform(
             let _ = create_child(world, entity);
         }
         OutlinerAction::Undo => {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
             let mut selection = selection_of(world);
             selection.retain_alive(world);
             world.insert_resource(selection);
         }
         OutlinerAction::Redo => {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
             let mut selection = selection_of(world);
             selection.retain_alive(world);
             world.insert_resource(selection);
@@ -923,13 +922,30 @@ pub fn rename_entity(world: &mut World, entity: Entity, name: &str) -> Result<()
     }
     match SetProperty::capture(world, entity, "Name", "", Box::new(Name::new(name.to_string()))) {
         Ok(mut command) => {
-            command.apply(world);
+            command.apply_or_unwind(world);
             let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
             stack.push(Box::new(command));
             stack.seal();
             Ok(())
         }
         Err(err) => Err(("rename_failed", err.to_string())),
+    }
+}
+
+/// Stores a name typed in an entity's row.
+fn commit_rename(world: &mut World, entity: Entity, name: &str) {
+    // A marked entity's name stays unique (ADR-7772).
+    if let Some(code) = crate::outliner_columns::rename_refusal(world, entity, name) {
+        tracing::warn!(target: "regia_editor", "rename: {code}");
+    } else if let Err((code, err)) = rename_entity(world, entity, name) {
+        tracing::warn!(target: "regia_editor", "rename: {err} ({code})");
+    }
+}
+
+/// Stores a name typed in a folder's row.
+fn commit_folder_rename(world: &mut World, path: &str, to: &str) {
+    if let Err(err) = crate::outliner_folders::rename_folder(world, path, to) {
+        tracing::warn!(target: "regia_editor", "outliner: {err} ({})", err.code());
     }
 }
 
@@ -1212,7 +1228,8 @@ fn flatten_node(
 }
 
 /// Flattens the "Group by category" sections: one heading per category, then its rows when the
-/// category is not in `collapsed_categories`.
+/// category is not in `collapsed_categories`. While `filtering`, every section is open so a match
+/// is never hidden in a closed one; the closed state returns with the search cleared.
 #[must_use]
 pub fn flatten_groups(
     groups: &[(String, Vec<HierarchyNode>)],
@@ -1222,7 +1239,7 @@ pub fn flatten_groups(
 ) -> Vec<FlatRow> {
     let mut out = Vec::new();
     for (name, nodes) in groups {
-        let open = !collapsed_categories.contains(name);
+        let open = filtering || !collapsed_categories.contains(name);
         out.push(FlatRow::Category {
             name: name.clone(),
             count: nodes.len(),
@@ -1527,6 +1544,9 @@ pub struct OutlinerView {
     levels: Option<crate::layers_panel::LevelGrouping>,
     /// Level groups shown closed, by document id.
     collapsed_levels: HashSet<u128>,
+    /// The search the rows last scrolled to the first match of: a new search scrolls once, a
+    /// re-flattening for the same search leaves the scroll to the user.
+    found_for: Option<String>,
     /// The staleness check's kept queries (ADR-10809).
     row_queries: RowValueQueries,
     /// Rows a live drag opened by resting on them (ADR-13586).
@@ -1831,6 +1851,7 @@ impl OutlinerView {
         }
         let pin_order = pinned_entity_order(world, &self.tree);
         let empty = crate::outliner_folders::empty_folders(world);
+        let no_levels = HashSet::new();
         let flatten_rest = |tree: &[HierarchyNode]| -> Vec<FlatRow> {
             if grouped {
                 flatten_groups(
@@ -1840,7 +1861,13 @@ impl OutlinerView {
                     filtering,
                 )
             } else if let Some(levels) = &self.levels {
-                flatten_level_groups(tree, levels, &self.collapsed_levels, &|nodes| {
+                // A search opens the closed level groups as it opens closed sections.
+                let collapsed_levels = if filtering {
+                    &no_levels
+                } else {
+                    &self.collapsed_levels
+                };
+                flatten_level_groups(tree, levels, collapsed_levels, &|nodes| {
                     flatten_with_folders(
                         nodes,
                         &|entity| crate::outliner_folders::folder_of(world, entity),
@@ -1923,6 +1950,23 @@ impl OutlinerView {
         let values = self.values_revision(world, filter);
         self.view_key = Some((filter.to_string(), grouped, self.open_revision, values));
         self.flattens += 1;
+        // A new search brings its first match into view (centred) on the next draw.
+        if !filtering {
+            self.found_for = None;
+        } else if self.found_for.as_deref() != Some(filter) {
+            self.found_for = Some(filter.to_owned());
+            if let Some(index) = self.first_match() {
+                self.scroll_to = Some((index, true));
+            }
+        }
+    }
+
+    /// The row index of the first entity the search matches itself.
+    fn first_match(&self) -> Option<usize> {
+        let matched = self.matched.as_ref()?;
+        self.rows
+            .iter()
+            .position(|row| row.entity().is_some_and(|entity| matched.contains(&entity)))
     }
 
     /// The scroll offset that brings row `index` into view (`None` when it already is).
@@ -1997,6 +2041,46 @@ fn inline_rename(ctx: &egui::Context) -> Option<InlineRename> {
     ctx.data(|d| d.get_temp::<InlineRename>(egui::Id::new(INLINE_RENAME)))
 }
 
+/// The path of folder `path` once its last segment is the typed `draft`.
+fn renamed_folder(path: &str, draft: &str) -> String {
+    let name = draft.trim().replace('/', "-");
+    match crate::outliner_folders::parent_path(path) {
+        Some(parent) => format!("{parent}/{name}"),
+        None => name,
+    }
+}
+
+/// Notes the name being typed in a row, so that it is stored before another command runs.
+fn note_inline_rename(ctx: &egui::Context, world: &mut World) {
+    let Some(state) = inline_rename(ctx) else {
+        return;
+    };
+    let changed = match &state.target {
+        RenameTarget::Entity(entity) => world
+            .get::<Name>(*entity)
+            .is_some_and(|name| name.as_str() != state.draft.trim()),
+        RenameTarget::Folder(path) => renamed_folder(path, &state.draft) != *path,
+    };
+    if !changed || state.draft.trim().is_empty() {
+        return;
+    }
+    let ctx = ctx.clone();
+    let id = egui::Id::new(INLINE_RENAME);
+    crate::command::pending_text::note(world, id, move |world| {
+        let Some(state) = inline_rename(&ctx) else {
+            return;
+        };
+        ctx.data_mut(|d| d.remove::<InlineRename>(id));
+        match state.target {
+            RenameTarget::Entity(entity) => commit_rename(world, entity, state.draft.trim()),
+            RenameTarget::Folder(path) => {
+                let to = renamed_folder(&path, &state.draft);
+                commit_folder_rename(world, &path, &to);
+            }
+        }
+    });
+}
+
 /// Starts editing `target`'s name in place, with its current name as the draft.
 fn begin_rename(ctx: &egui::Context, world: &World, target: RenameTarget) {
     let draft = match &target {
@@ -2029,7 +2113,7 @@ fn inline_rename_field(
 ) -> Option<egui::Response> {
     let mut state = inline_rename(ui.ctx()).filter(|state| state.target == *target)?;
     let field = ui.add(
-        egui::TextEdit::singleline(&mut state.draft)
+        crate::controls::floor_singleline(ui, &mut state.draft)
             .desired_width(ui.available_width().max(ui.spacing().interact_size.x * 2.0)),
     );
     let field = crate::a11y_audit::name(
@@ -2058,11 +2142,7 @@ fn inline_rename_field(
                     name: state.draft.trim().to_string(),
                 }),
                 RenameTarget::Folder(path) => {
-                    let name = state.draft.trim().replace('/', "-");
-                    let to = match crate::outliner_folders::parent_path(path) {
-                        Some(parent) => format!("{parent}/{name}"),
-                        None => name,
-                    };
+                    let to = renamed_folder(path, &state.draft);
                     if to != *path {
                         actions.push(OutlinerAction::RenameFolder {
                             path: path.clone(),
@@ -2231,6 +2311,14 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
         .ctx()
         .data(|d| d.get_temp::<String>(filter_id))
         .unwrap_or_default();
+    // A search set by `editor.outliner_find` lands in the search box of the next Outliner drawn.
+    if let Some(query) = world
+        .get_resource_mut::<OutlinerFind>()
+        .and_then(|mut find| find.pending.take())
+    {
+        filter = query;
+        ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+    }
     let top_level = selection
         .entities()
         .iter()
@@ -2258,7 +2346,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     ui.horizontal_wrapped(|ui| {
         ui.strong(tr!("ed-outliner-outliner", "Outliner"));
         if ui
-            .small_button(tr!("ed-outliner-select-all", "Select all"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-outliner-select-all", "Select all"),
+            ))
             .on_hover_text(crate::os_input::host_text(
                 "Select every row the search matches (Ctrl+A)",
             ))
@@ -2280,7 +2371,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             ui.ctx().data_mut(|d| d.insert_temp(group_id, grouped));
         }
         if ui
-            .small_button(tr!("ed-outliner-expand-all", "Expand all"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-outliner-expand-all", "Expand all"),
+            ))
             .on_hover_text(crate::os_input::host_text(
                 "Open every row and folder (Ctrl+Shift+Plus)",
             ))
@@ -2289,7 +2383,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             toggles.push(RowToggle::All(true));
         }
         if ui
-            .small_button(tr!("ed-outliner-collapse-all", "Collapse all"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-outliner-collapse-all", "Collapse all"),
+            ))
             .on_hover_text(crate::os_input::host_text(
                 "Close every row and folder (Ctrl+Shift+Minus)",
             ))
@@ -2298,7 +2395,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             toggles.push(RowToggle::All(false));
         }
         if ui
-            .small_button(tr!("ed-outliner-new-folder", "New folder"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-outliner-new-folder", "New folder"),
+            ))
             .on_hover_text(crate::os_input::host_text(
                 "A folder holding the selected top-level entities (Ctrl+Shift+N)",
             ))
@@ -2318,15 +2418,41 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             ));
         }
     });
+    // The search icon sits inside the field's left margin (ADR-16181).
+    let search_icon = crate::tree_rows::icon_side(ui);
+    let field_margin = ui.spacing().button_padding;
     let search = ui.add(
-        egui::TextEdit::singleline(&mut filter)
+        crate::controls::floor_singleline(ui, &mut filter)
             .id(search_box)
+            .margin(egui::Margin {
+                left: (search_icon + 2.0 * field_margin.x).round() as i8,
+                right: field_margin.x.round() as i8,
+                top: field_margin.y.round() as i8,
+                bottom: field_margin.y.round() as i8,
+            })
             .hint_text(tr!(
                 "ed-outliner-search-name-kind-type-tag",
                 "Search: name, kind:, type:, tag:, has:, under:, Light.intensity>1000, and / or / not"
             ))
             .desired_width(f32::INFINITY),
     );
+    if let Some(texture) = crate::icons::texture(
+        ui.ctx(),
+        crate::icons::Icon::Search,
+        search_icon,
+        egui::Color32::WHITE,
+    ) {
+        let center = egui::pos2(
+            search.rect.left() + field_margin.x + search_icon * 0.5,
+            search.rect.center().y,
+        );
+        ui.painter().image(
+            texture.id(),
+            egui::Rect::from_center_size(center, egui::Vec2::splat(search_icon)),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            crate::theme::ui_tokens(ui.ctx()).muted,
+        );
+    }
     let search = crate::a11y_audit::name_lazy(search, egui::WidgetType::TextEdit, || {
         tr!(
             "ed-outliner-search-the-outliner-ctrl-f",
@@ -2395,6 +2521,9 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     {
         area = area.vertical_scroll_offset(offset);
     }
+    if let Some(y) = view_scroll::take_request(world, ScrollView::Outliner).y {
+        area = area.vertical_scroll_offset(y);
+    }
     let listed = view.rows.len();
     let mut band: Option<egui::Response> = None;
     let output = area.show_rows(ui, row_height, listed, |ui, range| {
@@ -2423,6 +2552,7 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
         }
     });
     view.viewport = (output.state.offset.y, output.inner_rect.height());
+    view_scroll::record_area(world, ScrollView::Outliner, &output);
     hover_open_frame(
         ui,
         world,
@@ -2439,10 +2569,14 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     // rows are back in the world, so the new selection is not overwritten by this frame's state.
     let mut quick_create: Option<String> = None;
     if view.tree.is_empty() && view.folders.is_empty() {
-        ui.weak(tr!(
-            "ed-outliner-empty-level-create-an-entity",
-            "(empty level — create an entity)"
-        ));
+        crate::dialog_chrome::empty_state(
+            ui,
+            crate::icons::Icon::Scene,
+            &tr!(
+                "ed-outliner-empty-level-create-an-entity",
+                "(empty level — create an entity)"
+            ),
+        );
         quick_create = quick_create_buttons(ui, world);
     } else if !view.rows.iter().any(|row| row.entity().is_some()) && state.filtering {
         ui.weak(tr!(
@@ -2754,6 +2888,7 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     if let Some(target) = rename_next {
         begin_rename(ui.ctx(), world, target);
     }
+    note_inline_rename(ui.ctx(), world);
     if acted {
         // The panel's own selection changes never scroll (the row is already on screen, or the
         // arrow key asked for its own scroll).
@@ -2784,7 +2919,11 @@ fn quick_create_buttons(ui: &mut egui::Ui, world: &World) -> Option<String> {
     ui.horizontal_wrapped(|ui| {
         crate::create_picks::for_each_quick_create_kind(world, |kind| {
             // The button's text is its accessible name.
-            let mut response = ui.button(crate::create_picks::kind_label(kind));
+            let mut response = crate::controls::button(
+                ui,
+                crate::controls::ButtonKind::Secondary,
+                &crate::create_picks::kind_label(kind),
+            );
             if crate::create_picks::has_kind_description(kind) {
                 response = response.on_hover_ui(|ui| {
                     if let Some(description) = crate::create_picks::kind_description(kind) {
@@ -2863,7 +3002,8 @@ pub(crate) fn create_prefab_dialog(ctx: &egui::Context, world: &mut World) {
         ));
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-outliner-file", "File"));
-            ui.text_edit_singleline(&mut dialog.path).labelled_by(label.id);
+            ui.add(crate::controls::floor_text_line(ui, &mut dialog.path))
+                .labelled_by(label.id);
         });
         if let Some(error) = &dialog.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -2972,10 +3112,12 @@ fn draw_folder_row(
         count,
         open,
     } = row;
+    let line = crate::theme::ui_tokens(ui.ctx()).line;
+    crate::tree_rows::paint_indent_guides(ui, ui.max_rect(), depth, ui.spacing().indent, line);
     ui.add_space(depth as f32 * ui.spacing().indent);
     let toggle = ui.add_enabled(
         !state.filtering,
-        egui::Button::new(if open { "\u{25be}" } else { "\u{25b8}" }).small(),
+        crate::tree_rows::IconToggle::new(crate::tree_rows::disclosure_icon(open)),
     );
     let toggle = crate::a11y_audit::name(
         toggle,
@@ -2989,8 +3131,15 @@ fn draw_folder_row(
         rows.folders.push((path.to_string(), field.rect));
         return;
     }
+    let side = crate::tree_rows::icon_side(ui);
+    crate::icons::icon_tinted(
+        ui,
+        crate::icons::Icon::Folder,
+        side,
+        crate::theme::ui_tokens(ui.ctx()).muted,
+    );
     let label = ui
-        .add(egui::Button::new(format!("\u{1f4c1} {name} ({count})")).frame(false))
+        .add(egui::Button::new(format!("{name} ({count})")).frame(false))
         .on_hover_text(tr!(
             "ed-outliner-folder-drop-entities-here-f2",
             "Folder { $path }: drop entities here; F2 renames, Delete deletes it",
@@ -3201,7 +3350,9 @@ fn draw_row(
     }
     match row {
         FlatRow::Category { name, count, open } => {
-            let heading = format!("{} {name} ({count})", if *open { "\u{25be}" } else { "\u{25b8}" });
+            // The chevron marks the open state; the heading button is the control.
+            ui.add(crate::tree_rows::IconToggle::new(crate::tree_rows::disclosure_icon(*open)).decor());
+            let heading = format!("{name} ({count})");
             if ui
                 .add(egui::Button::new(egui::RichText::new(heading).strong()).frame(false))
                 .clicked()
@@ -3218,11 +3369,14 @@ fn draw_row(
         } => {
             // A focusable button: Tab reaches it and Enter or Space opens or closes the group.
             let tokens = crate::theme::tokens(world);
-            let heading = format!(
-                "{} {label} ({count})",
-                if *open { "\u{25be}" } else { "\u{25b8}" }
-            );
             let color = if *active { tokens.signal } else { tokens.strong };
+            // The chevron paints the open state only; the heading button is the one focus stop.
+            ui.add(
+                crate::tree_rows::IconToggle::new(crate::tree_rows::disclosure_icon(*open))
+                    .color(color)
+                    .decor(),
+            );
+            let heading = format!("{label} ({count})");
             if ui
                 .add(egui::Button::new(egui::RichText::new(heading).strong().color(color)).frame(false))
                 .clicked()
@@ -3368,12 +3522,24 @@ fn draw_entity_row(
     // The row's user color (ADR-7772).
     let tint = crate::outliner_columns::paint_row_tint(ui, world, entity, ui.max_rect());
     let shows_visible_locked = crate::outliner_columns::shows_visible_locked(world);
+    // The full-row hover and selection band, then a guide per ancestor level (ADR-16181).
+    let tokens = crate::theme::tokens(world);
+    let row_rect = ui.max_rect();
+    crate::tree_rows::paint_row_fill(
+        ui,
+        row_rect,
+        selected,
+        ui.rect_contains_pointer(row_rect),
+        tokens.text,
+    );
+    crate::tree_rows::paint_indent_guides(ui, row_rect, row.depth, ui.spacing().indent, tokens.line);
     ui.add_space(row.depth as f32 * ui.spacing().indent);
-    // The disclosure toggle (disabled without children or while searching), the eye and the lock
-    // (ADR-7204), then the prefab link and its override marker.
+    // The disclosure toggle (blank without children, disabled while searching), the eye and the
+    // lock (ADR-7204), then the prefab link and its override marker.
     let toggle = ui.add_enabled(
         row.has_children && !state.filtering,
-        egui::Button::new(if row.open { "\u{25be}" } else { "\u{25b8}" }).small(),
+        crate::tree_rows::IconToggle::new(crate::tree_rows::disclosure_icon(row.open))
+            .blank(!row.has_children),
     );
     // The glyph is the only text: give the button a spoken name (ADR-9810, E-2).
     let toggle = crate::a11y_audit::name(
@@ -3397,16 +3563,17 @@ fn draw_entity_row(
     // An entity hidden in the editor only (H, isolate; ADR-7770) shows a dimmed eye; the eye
     // itself stays the saved visibility.
     let editor_hidden = visible && crate::view_state::has_view_hidden(world, entity);
-    let glyph = egui::RichText::new(if visible { "\u{1f441}" } else { "\u{2013}" });
-    let glyph = if editor_hidden {
-        glyph.color(crate::theme::tokens(world).muted)
+    let eye_icon = crate::tree_rows::IconToggle::new(if visible {
+        crate::icons::Icon::Eye
     } else {
-        glyph
+        crate::icons::Icon::EyeOff
+    });
+    let eye_icon = if editor_hidden || !visible {
+        eye_icon.color(tokens.muted)
+    } else {
+        eye_icon
     };
-    let eye = ui.add_visible(
-        shows_visible_locked,
-        egui::Button::new(glyph).small().frame(false),
-    );
+    let eye = ui.add_visible(shows_visible_locked, eye_icon);
     // The glyph alone is no name a screen reader can speak: say what it does, to which row (ADR-7746).
     let spoken = if visible {
         format!("Hide {} in the viewport", row.label)
@@ -3431,11 +3598,14 @@ fn draw_entity_row(
         });
     }
     let locked = world.get::<crate::viewport_ops::EditorLocked>(entity).is_some();
+    // An unlocked row's open lock is muted, so the locked rows stand out down the column.
     let lock = ui.add_visible(
         shows_visible_locked,
-        egui::Button::new(if locked { "\u{1f512}" } else { "\u{1f513}" })
-            .small()
-            .frame(false),
+        if locked {
+            crate::tree_rows::IconToggle::new(crate::icons::Icon::Lock)
+        } else {
+            crate::tree_rows::IconToggle::new(crate::icons::Icon::Unlock).color(tokens.muted)
+        },
     );
     let spoken = if locked {
         format!("Unlock {}: pickable in the viewport", row.label)
@@ -3483,10 +3653,15 @@ fn draw_entity_row(
         }
     }
     crate::collab::outliner_indicator(ui, world, entity);
+    crate::agent_presence::outliner_dot(ui, world, entity);
     let (prefab, overridden) = crate::viewport_ops::prefab_marks(world, entity);
     if prefab {
-        ui.label("\u{1f517}")
-            .on_hover_text(tr!("ed-outliner-prefab-instance", "Prefab instance"));
+        // The link icon in the accent color, spoken as what it marks.
+        let side = crate::tree_rows::icon_side(ui);
+        let link = crate::icons::icon_tinted(ui, crate::icons::Icon::Link, side, tokens.signal);
+        let spoken = tr!("ed-outliner-prefab-instance", "Prefab instance");
+        link.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &spoken));
+        link.on_hover_text(spoken);
     }
     if overridden {
         // The override dot opens the instance's Overrides window (ADR-7790).
@@ -3529,7 +3704,14 @@ fn draw_entity_row(
         row.label.to_owned()
     };
     let row = EntityRow { label: &shown, ..row };
-    let response = ui.add(egui::Button::selectable(selected, row.label).sense(egui::Sense::click_and_drag()));
+    // The label paints no fill of its own: the row band painted above shows hover and selection
+    // across the whole row (ADR-16181).
+    let response = ui.add(
+        egui::Button::selectable(selected, row.label)
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .sense(egui::Sense::click_and_drag()),
+    );
     let response = if unnamed {
         response.on_hover_text(tr!(
             "ed-outliner-entity-id",
@@ -3726,7 +3908,7 @@ fn draw_entity_row(
             });
             ui.close();
         }
-        // Copy reference (ADR-13232): the row's guid or hierarchy path, onto the system clipboard
+        // Copy reference (ADR-13232): the row's guid, hierarchy path or link, onto the system clipboard
         // and as the copied reference an entity field's Paste reference takes.
         if !many {
             for (action, form) in [
@@ -3737,6 +3919,10 @@ fn draw_entity_row(
                 (
                     &crate::agent_parity::OUTLINER_COPY_REFERENCE_PATH,
                     crate::entity_reference::ReferenceForm::Path,
+                ),
+                (
+                    &crate::agent_parity::OUTLINER_COPY_LINK,
+                    crate::entity_reference::ReferenceForm::Link,
                 ),
             ] {
                 let available = crate::entity_reference::reference_available(world, entity, form);
@@ -3921,6 +4107,12 @@ fn draw_entity_row(
         ui.separator();
         if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::OUTLINER_RENAME_MANY).clicked() {
             actions.push(OutlinerAction::RenameMany {
+                entities: targets.clone(),
+            });
+            ui.close();
+        }
+        if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::OUTLINER_AUTO_NAME).clicked() {
+            actions.push(OutlinerAction::AutoName {
                 entities: targets.clone(),
             });
             ui.close();
@@ -4157,6 +4349,14 @@ fn outliner_rename_method(
             false,
             "rename_entity_missing",
             format!("entity {} is not in the level", entity.to_bits()),
+        ));
+    }
+    // A marked entity's name stays unique (ADR-7772).
+    if let Some(code) = crate::outliner_columns::rename_refusal(world, entity, name) {
+        return Err(outliner_error(
+            true,
+            code,
+            format!("another entity marked unique is named `{name}`"),
         ));
     }
     rename_entity(world, entity, name).map_err(|(code, message)| outliner_error(true, code, message))?;
@@ -4546,8 +4746,72 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
         },
         outliner_rows_method as crate::viewport_agent::Handler,
     ));
+    methods.push((
+        MethodSchema {
+            name: "editor.outliner_find",
+            tool: "outliner_find",
+            description: "Search the Outliner as its search box does: closed sections, level groups and \
+                parents holding a match open while the search is set, and the panel scrolls to the \
+                first match on its next draw (the search box shows the query). An empty query clears \
+                the search and gives the closed sections back. Edits nothing in the level.",
+            params: &[ParamSchema {
+                name: "query",
+                kind: "string",
+                required: true,
+                description: "The search text (the Outliner search syntax; empty clears it).",
+            }],
+            result: "{ query, matches, first, first_index, listed, filter_error }",
+            mutating: false,
+            permission: Permission::Read,
+        },
+        outliner_find_method as crate::viewport_agent::Handler,
+    ));
     methods.push(asset_drop::method());
     methods
+}
+
+/// A search for the Outliner's search box, set by `editor.outliner_find` and taken by the next
+/// Outliner drawn.
+#[derive(Resource, Debug, Default)]
+pub struct OutlinerFind {
+    /// The search not yet shown in a search box.
+    pub pending: Option<String>,
+}
+
+/// `editor.outliner_find`: runs the search on the Outliner's rows and hands it to the panel.
+fn outliner_find_method(
+    world: &mut World,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, regia_agent::protocol::RpcError> {
+    use regia_agent::protocol::RpcError;
+    use serde_json::{Value, json};
+    let query = params
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::wrong_type("query", "a string"))?
+        .to_owned();
+    let mut view = world.remove_resource::<OutlinerView>().unwrap_or_default();
+    let grouped = view.view_key.as_ref().is_some_and(|key| key.1);
+    view.update(world, &query, grouped);
+    let first_index = view.first_match();
+    let first = first_index
+        .and_then(|index| view.rows.get(index))
+        .and_then(FlatRow::entity)
+        .map(Entity::to_bits);
+    let reply = json!({
+        "query": query,
+        "matches": view.matched.as_ref().map_or(0, HashSet::len),
+        "first": first,
+        "first_index": first_index,
+        "listed": view.rows.len(),
+        "filter_error": view.query_error.as_ref().map(ToString::to_string),
+    });
+    world.insert_resource(view);
+    match world.get_resource_mut::<OutlinerFind>() {
+        Some(mut find) => find.pending = Some(query),
+        None => world.insert_resource(OutlinerFind { pending: Some(query) }),
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -4576,6 +4840,48 @@ mod tests {
         let mut app = regia_app::App::new();
         app.add_plugins(regia_scene::ScenePlugin);
         app
+    }
+
+    /// A name still being typed in a row is stored as one undo step before another command runs. A
+    /// rename that was cancelled since stores nothing.
+    #[test]
+    fn a_name_being_typed_is_stored_before_the_next_command() {
+        let mut app = scene_app();
+        let world = app.world_mut();
+        world.init_resource::<UndoStack>();
+        let lamp = world.spawn((Name::new("Lamp"), EntityGuid::new_random())).id();
+        let ctx = egui::Context::default();
+        let id = egui::Id::new(INLINE_RENAME);
+        let typing = |ctx: &egui::Context, world: &mut World, draft: &str| {
+            begin_rename(ctx, world, RenameTarget::Entity(lamp));
+            let mut state = inline_rename(ctx).expect("the rename is open");
+            state.draft = draft.to_owned();
+            ctx.data_mut(|d| d.insert_temp(id, state));
+            note_inline_rename(ctx, world);
+        };
+        let name = |world: &World| world.get::<Name>(lamp).map(|name| name.as_str().to_owned());
+
+        typing(&ctx, world, "Lamp");
+        assert!(
+            !crate::command::pending_text::flush(world),
+            "nothing was typed yet"
+        );
+
+        typing(&ctx, world, "Torch");
+        assert!(crate::command::pending_text::flush(world));
+        assert_eq!(name(world).as_deref(), Some("Torch"));
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+        assert!(inline_rename(&ctx).is_none(), "the field closed");
+
+        typing(&ctx, world, "Candle");
+        ctx.data_mut(|d| d.remove::<InlineRename>(id));
+        crate::command::pending_text::flush(world);
+        assert_eq!(
+            name(world).as_deref(),
+            Some("Torch"),
+            "a cancelled rename stays cancelled"
+        );
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
     }
 
     /// OUT-12 (ADR-13268): the empty level's quick-create buttons are named, keyboard reachable,
@@ -5163,6 +5469,43 @@ mod tests {
         assert_eq!(shut.len(), 1, "a closed section lists only its heading");
     }
 
+    /// Find (DG63): a match inside a closed category section still lists (the section opens while
+    /// searching), and a new search scrolls to its first match, centred.
+    #[test]
+    fn find_opens_closed_sections_and_scrolls_to_the_first_match() {
+        let mut world = world_with_hierarchy();
+        let child = entity(&world, "Child");
+        let tree = hierarchy_tree(&world);
+        let groups = group_by_category(&filter_tree(&tree, "chi"));
+        let section = match flatten_groups(&groups, &HashSet::new(), &HashSet::new(), true).first() {
+            Some(FlatRow::Category { name, .. }) => name.clone(),
+            _ => String::new(),
+        };
+        let closed = HashSet::from([section.clone()]);
+        let rows = flatten_groups(&groups, &closed, &HashSet::new(), true);
+        assert!(
+            rows.iter().any(|row| row.entity() == Some(child)),
+            "a match inside a closed section is listed while searching"
+        );
+        assert!(matches!(&rows[0], FlatRow::Category { open: true, .. }));
+        let mut view = OutlinerView::default();
+        view.update(&mut world, "", true);
+        view.set_category_open(&section, false);
+        view.update(&mut world, "", true);
+        assert!(view.index_of(child).is_none(), "closed while not searching");
+        view.scroll_to = None;
+        view.update(&mut world, "chi", true);
+        let index = view.index_of(child).expect("the match is listed");
+        assert_eq!(view.scroll_to, Some((index, true)), "scrolled to the first match");
+        // The same search again (a later frame) leaves the scroll alone.
+        view.scroll_to = None;
+        view.update(&mut world, "chi", true);
+        assert_eq!(view.scroll_to, None);
+        // Clearing the search gives the section its own closed state back.
+        view.update(&mut world, "", true);
+        assert!(view.index_of(child).is_none());
+    }
+
     #[test]
     fn arrow_targets_and_scroll_offsets() {
         let world = world_with_hierarchy();
@@ -5380,6 +5723,73 @@ mod tests {
         assert!(
             filter_tree(&view.tree, "tag:loot").is_empty(),
             "a removed tag leaves no ghost match"
+        );
+    }
+
+    fn moved_transform() -> (World, Entity) {
+        use crate::command::EditorCommand as _;
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let entity = world.spawn(Transform::IDENTITY).id();
+        let mut command = crate::command::SetTransform::capture(
+            &world,
+            entity,
+            Transform::from_translation(Vec3::new(4.0, 0.0, 0.0)),
+        );
+        command.apply(&mut world);
+        {
+            let mut stack = world.resource_mut::<UndoStack>();
+            stack.push(Box::new(command));
+            stack.seal();
+        }
+        (world, entity)
+    }
+
+    fn run_undo(world: &mut World) {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = super::perform(ui, super::OutlinerAction::Undo, world, &[], None);
+        });
+        output.textures_delta.clear();
+    }
+
+    /// The Outliner's Undo key posts the same success toast as the shell shortcut.
+    #[test]
+    fn kib_editor_accessible_controls_outliner_undo_posts_a_success_toast() {
+        let (mut world, entity) = moved_transform();
+        run_undo(&mut world);
+        let toast = world
+            .get_resource::<crate::notifications::Notifications>()
+            .and_then(|center| center.latest(crate::command::HISTORY_NOTICE_SOURCE))
+            .map(|notice| notice.text.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.starts_with("Undid"),
+            "the panel undo posts a success toast, got `{toast}`"
+        );
+        let x = world
+            .get::<Transform>(entity)
+            .map(|transform| transform.translation.x)
+            .unwrap_or(f32::NAN);
+        assert!(x.abs() < 1e-4, "the undo moved the entity back, x={x}");
+
+        let (mut held, held_entity) = moved_transform();
+        crate::command::set_pointer_held(&mut held, true);
+        let before = held.resource::<UndoStack>().undo_depth();
+        run_undo(&mut held);
+        assert_eq!(held.resource::<UndoStack>().undo_depth(), before);
+        let x = held
+            .get::<Transform>(held_entity)
+            .map(|transform| transform.translation.x)
+            .unwrap_or(f32::NAN);
+        assert!((x - 4.0).abs() < 1e-4, "a held pointer refuses the undo");
+        let notices: Vec<String> = held
+            .get_resource::<crate::notifications::Notifications>()
+            .map(|center| center.history().map(|notice| notice.text.clone()).collect())
+            .unwrap_or_default();
+        assert!(
+            notices.iter().all(|text| !text.starts_with("Undid")),
+            "a refusal is not a success toast: {notices:?}"
         );
     }
 }

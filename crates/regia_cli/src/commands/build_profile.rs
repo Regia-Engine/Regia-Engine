@@ -25,9 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use regia_asset::{
-    AssetId, AssetManifest, ManifestEntry, cooked_cache_dir, cooked_file_name, decode_cooked_file,
-};
+use regia_asset::{AssetId, AssetManifest, ManifestEntry, cooked_file_name, decode_cooked_file};
 use regia_asset_pipeline::closure_roots::{
     self, RootDecl, RootEvidence, RootInputs, RootKind, resolve_roots,
 };
@@ -310,7 +308,7 @@ fn profile_root_decls(spec: &BuildProfile) -> Vec<RootDecl> {
 /// No cooked cache, an entry level that is neither a raw file nor a cooked asset, an unreadable raw
 /// file, a malformed level or UI layout (`content_root_*`), or an unreadable cooked file.
 pub fn compute_closure(project_dir: &Path, platform: &str, spec: Option<&BuildProfile>) -> Result<Closure> {
-    let cooked_dir = cooked_cache_dir(project_dir, platform);
+    let cooked_dir = super::settled_cache_dir(project_dir, platform);
     let manifest = AssetManifest::read_from_cache(&cooked_dir)
         .map_err(|e| anyhow::anyhow!("reading the cooked manifest in {}: {e}", cooked_dir.display()))?
         .unwrap_or_default();
@@ -364,10 +362,12 @@ pub fn compute_closure(project_dir: &Path, platform: &str, spec: Option<&BuildPr
                 cooked: &cooked,
                 exclude: &excluded,
             };
-            roots = resolve_roots(&inputs, &profile_root_decls(spec), true)
-                .map_err(|e| super::content::root_error(&e))?;
+            let mut decls = profile_root_decls(spec);
+            // The runtime reads the loading screen at start and no level names it.
+            decls.extend(closure_roots::project_loading_screen_decl(project_dir));
+            roots = resolve_roots(&inputs, &decls, true).map_err(|e| super::content::root_error(&e))?;
             for decl in &roots.unmatched {
-                tracing::warn!(declared_by = %decl, "build profile include glob matches nothing");
+                tracing::warn!(declared_by = %decl, "build profile root matches nothing");
             }
             raw = roots
                 .raw
@@ -672,7 +672,7 @@ pub fn write_profile_pak_with_diet(
     regia_asset_pipeline::lightmap_tiers::TierPakPlan,
     Option<regia_asset_pipeline::cook_diet::DietReport>,
 )> {
-    let cooked_dir = cooked_cache_dir(project_dir, platform);
+    let cooked_dir = super::settled_cache_dir(project_dir, platform);
     let registry = super::content::project_registry(&cooked_dir)?;
     let shipped = closure.assets.iter().map(|a| a.id).collect();
     check_profile_integrity(&cooked_dir, &registry, &[], &shipped)?;
@@ -883,7 +883,7 @@ fn lightmap_tier_plan(
         .map(|a| a.id)
         .collect();
     let plan = regia_asset_pipeline::lightmap_tiers::plan_tier_pak(
-        &cooked_cache_dir(project_dir, platform),
+        &super::settled_cache_dir(project_dir, platform),
         &ids,
         tier,
         rule,
@@ -919,6 +919,86 @@ fn lightmap_tier_plan(
     Ok(plan)
 }
 
+/// Resolves the effective texture tier for a single package profile (ADR-10537, ADR-15746).
+///
+/// Precedence: a CLI `--texture-tier` override wins over `[profiles.<name>] texture_tier`.
+/// Server profiles ignore `[profiles.<name>] texture_tier` and refuse an explicit CLI override
+/// with `texture_tier_invalid`.
+///
+/// # Errors
+///
+/// `texture_tier_invalid` when a server profile receives a CLI override or the profile's stored
+/// `texture_tier` is malformed.
+pub fn resolve_texture_tier(
+    profile: &ResolvedProfile,
+    cli_override: Option<&regia_asset_pipeline::texture_tiers::TextureTier>,
+) -> Result<Option<regia_asset_pipeline::texture_tiers::TextureTier>> {
+    if profile.server {
+        if cli_override.is_some() {
+            bail!(
+                "texture_tier_invalid: --texture-tier applies to client profiles only, not server profile `{}`",
+                profile.name
+            );
+        }
+        return Ok(None);
+    }
+    if let Some(tier) = cli_override {
+        return Ok(Some(tier.clone()));
+    }
+    profile
+        .spec
+        .as_ref()
+        .map(BuildProfile::texture_tier)
+        .transpose()
+        .with_context(|| format!("[profiles.{}] texture_tier", profile.name))?
+        .flatten()
+        .map_or(Ok(None), |tier| Ok(Some(tier)))
+}
+
+/// Resolves the texture tier list passed to the tier cooker during `regia cook` (ADR-15746).
+///
+/// Precedence: explicit CLI `--texture-tier` flags replace `[profiles.<name>] texture_tier`. When
+/// no CLI `--texture-tier` flags are passed and `--profile <name>` names a client profile with a
+/// `texture_tier`, that single tier reaches the cooker. A server profile ignores its manifest key
+/// and refuses explicit CLI `--texture-tier` flags with `texture_tier_invalid`.
+///
+/// # Errors
+///
+/// `texture_tier_duplicate` for duplicate CLI tier names, or `texture_tier_invalid` when a server
+/// profile receives CLI tier flags or a profile's stored `texture_tier` is malformed.
+pub fn resolve_cook_texture_tiers(
+    profile: Option<&ResolvedProfile>,
+    cli_tiers: &[regia_asset_pipeline::texture_tiers::TextureTier],
+) -> Result<Vec<regia_asset_pipeline::texture_tiers::TextureTier>> {
+    regia_asset_pipeline::texture_tiers::validate_texture_tiers(cli_tiers)?;
+    if !cli_tiers.is_empty() {
+        if let Some(resolved) = profile
+            && resolved.server
+        {
+            bail!(
+                "texture_tier_invalid: --texture-tier applies to client profiles only, not server profile `{}`",
+                resolved.name
+            );
+        }
+        return Ok(cli_tiers.to_vec());
+    }
+    match profile {
+        Some(resolved) => Ok(resolve_texture_tier(resolved, None)?.into_iter().collect()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Destination directories for [`stage_content_with_texture_tier`].
+#[derive(Debug, Clone, Copy)]
+pub struct StageTargets<'a> {
+    /// Package root passed to `ship_check`.
+    pub root: &'a Path,
+    /// Directory receiving cooked paks and content metadata.
+    pub content_dir: &'a Path,
+    /// Directory receiving raw assets.
+    pub assets_dir: &'a Path,
+}
+
 /// Stages a package's content: the paks into `content_dir`, the raw assets into `assets_dir`
 /// (both from the profile's closure when it has one), then runs `ship_check` over `root` for
 /// shipping builds: no stray pak, no editor content, no forbidden feature in the game's
@@ -928,6 +1008,7 @@ fn lightmap_tier_plan(
 /// # Errors
 ///
 /// A copy fails, or the shipping package fails `ship_check`.
+#[cfg(test)]
 pub fn stage_content(
     project_dir: &Path,
     platform: &str,
@@ -937,6 +1018,45 @@ pub fn stage_content(
     assets_dir: &Path,
     copy_plain_raw: impl FnOnce() -> Result<usize>,
 ) -> Result<()> {
+    stage_content_with_texture_tier(
+        project_dir,
+        platform,
+        profile,
+        StageTargets {
+            root,
+            content_dir,
+            assets_dir,
+        },
+        copy_plain_raw,
+        None,
+    )
+}
+
+/// Stages package content with an optional CLI `--texture-tier` override (ADR-15746).
+///
+/// When `texture_tier_override` is `Some`, it overrides `[profiles.<name>] texture_tier` and also
+/// derives and stages that tier for built-in client profiles (`dev`, `shipping`). Validation runs
+/// before clearing `content_dir` or `assets_dir` so a refused tier leaves prior staged files
+/// intact. `None` keeps the profile's own tier, or the ordinary paks when the profile has none.
+///
+/// # Errors
+///
+/// A copy fails, the shipping package fails `ship_check`, or tier resolution or cooking fails
+/// (`texture_tier_*`).
+pub fn stage_content_with_texture_tier(
+    project_dir: &Path,
+    platform: &str,
+    profile: &ResolvedProfile,
+    targets: StageTargets<'_>,
+    copy_plain_raw: impl FnOnce() -> Result<usize>,
+    texture_tier_override: Option<&regia_asset_pipeline::texture_tiers::TextureTier>,
+) -> Result<()> {
+    let StageTargets {
+        root,
+        content_dir,
+        assets_dir,
+    } = targets;
+    let texture_tier = resolve_texture_tier(profile, texture_tier_override)?;
     let closure = compute_closure(project_dir, platform, profile.spec.as_ref())?;
     // Start from a clean slate so a previous run (another profile, a dev package) cannot leak into
     // this one. On Android the assets dir is the APK assets root: nothing but this step fills it
@@ -958,11 +1078,6 @@ pub fn stage_content(
                 Some(profile.name.as_str()),
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let texture_tier = spec
-                .map(BuildProfile::texture_tier)
-                .transpose()
-                .with_context(|| format!("[profiles.{}] texture_tier", profile.name))?
-                .flatten();
             write_profile_pak_with_diet(
                 project_dir,
                 platform,
@@ -987,7 +1102,20 @@ pub fn stage_content(
         }
         None => {
             copy_plain_raw()?;
-            project_dir.join("build").join("paks").join(platform)
+            let base_pak_dir = project_dir.join("build").join("paks").join(platform);
+            match &texture_tier {
+                Some(tier) => {
+                    let options = regia_asset_pipeline::PakWriteOptions::default();
+                    regia_asset_pipeline::texture_tiers::write_texture_tier_paks_with(
+                        &base_pak_dir,
+                        std::slice::from_ref(tier),
+                        options.compress,
+                        options.min_ratio,
+                    )?;
+                    profile_texture_tier_dir(&base_pak_dir, tier)
+                }
+                None => base_pak_dir,
+            }
         }
     };
     // Fonts ship as raw files: the staged copies become the subsets of the shipped locales (ADR-2697).
@@ -1075,6 +1203,17 @@ fn copy_paks(pak_dir: &Path, content_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The project folders whose `Cargo.toml` can turn on features of a packaged binary: the root (a
+/// one-crate project), the `game` library every binary links, and the crate the package builds. A
+/// crate of another platform or of the server is not in this package.
+fn packaged_crates(platform: &str, server: bool) -> &'static [&'static str] {
+    match (server, platform) {
+        (true, _) => &["", "game", "server"],
+        (false, "android") => &["", "game", "android"],
+        (false, _) => &["", "game", "launcher", "client"],
+    }
+}
+
 /// The content half of `ship_check` for shipping builds.
 fn run_ship_checks(
     project_dir: &Path,
@@ -1090,17 +1229,19 @@ fn run_ship_checks(
             <[String]>::to_vec,
         );
         ship_check::check_package_tree(root, content_dir, &expected)?;
-        let cargo_toml = project_dir.join("Cargo.toml");
-        let cargo_text = std::fs::read_to_string(&cargo_toml).ok();
         // Named profiles only: plain `shipping` keeps working for games on regia's default features.
         let enforce = profile.spec.is_some() || profile.server;
-        if let Some(text) = cargo_text.as_deref() {
+        for dir in packaged_crates(platform, profile.server) {
+            let cargo_toml = project_dir.join(dir).join("Cargo.toml");
+            let Ok(text) = std::fs::read_to_string(&cargo_toml) else {
+                continue;
+            };
             if enforce {
-                ship_check::check_cargo_features(text, profile.allow_agent())
+                ship_check::check_cargo_features(&text, profile.allow_agent())
                     .with_context(|| format!("in {}", cargo_toml.display()))?;
             }
             // The glTF / PNG importer as a runtime dependency (ADR-1594): a warning on plain shipping.
-            ship_check::check_cargo_runtime_importers(text, enforce)
+            ship_check::check_cargo_runtime_importers(&text, enforce)
                 .with_context(|| format!("in {}", cargo_toml.display()))?;
         }
         // Cooked packs (ADR-1594): no staged pak entry is transcoded at load or fails to load.
@@ -1119,7 +1260,7 @@ fn run_ship_checks(
 /// without the check.
 fn stage_permutation_list(project_dir: &Path, platform: &str, content_dir: &Path) -> Result<()> {
     let name = regia_render::permutation_policy::PERMUTATION_MANIFEST_FILE;
-    let source = regia_asset::cooked_cache_dir(project_dir, platform).join(name);
+    let source = super::settled_cache_dir(project_dir, platform).join(name);
     if source.is_file() {
         std::fs::copy(&source, content_dir.join(name))
             .with_context(|| format!("staging {}", source.display()))?;
@@ -1173,6 +1314,7 @@ pub fn stage_server_content(
 ///
 /// The closure cannot be computed.
 pub fn dry_run(project_dir: &Path, profile: &ResolvedProfile, args: &PackageArgs) -> Result<String> {
+    let effective_tier = resolve_texture_tier(profile, args.texture_tier.as_ref())?;
     let platform = platform_name(args.platform);
     let closure = compute_closure(project_dir, platform, profile.spec.as_ref())?;
     if profile.server {
@@ -1180,6 +1322,18 @@ pub fn dry_run(project_dir: &Path, profile: &ResolvedProfile, args: &PackageArgs
         return Ok(server_content::dry_run_report(profile, platform, &content));
     }
     let mut report = size_report(profile, platform, &closure);
+    if let Some(tier) = effective_tier {
+        let source = if args.texture_tier.is_some() {
+            "cli override"
+        } else {
+            "profile"
+        };
+        report.push_str(&format!(
+            "texture tier: {}={} ({source})\n",
+            tier.name(),
+            tier.max_edge_px()
+        ));
+    }
     // A named profile's cook diet (ADR-8461): what the pak would trim, without writing it.
     if profile.spec.is_some()
         && let Some(rules) =
@@ -1196,7 +1350,7 @@ pub fn dry_run(project_dir: &Path, profile: &ResolvedProfile, args: &PackageArgs
             })
             .collect();
         let plan = regia_asset_pipeline::cook_diet::plan_diet(
-            &cooked_cache_dir(project_dir, platform),
+            &super::settled_cache_dir(project_dir, platform),
             &assets,
             &rules,
             &profile.name,
@@ -1228,6 +1382,7 @@ pub fn platform_name(platform: Platform) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regia_asset::cooked_cache_dir;
     use regia_framework::level_assets::LevelSourceIndex;
 
     /// A scratch project removed on drop.
@@ -1321,6 +1476,43 @@ mod tests {
         );
         let left_raw: Vec<&str> = c.excluded_raw.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(left_raw, ["config/about.txt", "levels/debug.level.ron"]);
+        Ok(())
+    }
+
+    /// No level names the project's loading screen, but every package shows it: the prefab and what
+    /// it draws are in a named profile's closure and among a chunk cook's boot assets.
+    #[test]
+    fn the_loading_screen_is_in_the_closure_with_what_it_draws() -> Result<()> {
+        let f = project("closure-loading-screen");
+        f.write(
+            "ui/loading.prefab.ron",
+            r#"(entities: [(name: "l", material: "materials/unused.material.ron")])"#,
+        );
+        f.cook();
+        let profile = spec(&["levels/main.level.ron"]);
+        let c = compute_closure(&f.0, "linux", Some(&profile))?;
+        assert!(!paths(&c).1.contains(&"ui/loading.prefab.ron"), "not declared");
+
+        std::fs::write(
+            f.0.join("Regia.toml"),
+            "[project]\nname = \"x\"\nid = \"a.b\"\nloading_screen = \"ui/loading.prefab.ron\"\n",
+        )?;
+        let c = compute_closure(&f.0, "linux", Some(&profile))?;
+        let (assets, raw) = paths(&c);
+        assert!(raw.contains(&"ui/loading.prefab.ron"), "{raw:?}");
+        assert!(
+            assets.iter().any(|p| p.ends_with("unused.material.ron")),
+            "{assets:?}"
+        );
+
+        let cooked_dir = super::super::settled_cache_dir(&f.0, "linux");
+        let registry = super::super::content::project_registry(&cooked_dir)?;
+        let boot = regia_asset_pipeline::chunks::startup_assets(&f.0, &registry);
+        let drawn = registry
+            .entries()
+            .find(|e| e.path.ends_with("unused.material.ron"))
+            .expect("cooked");
+        assert!(boot.contains(&drawn.id));
         Ok(())
     }
 
@@ -2047,18 +2239,81 @@ mod tests {
         Ok(())
     }
 
-    /// The pinned BLAKE3 of [`a_profile_without_texture_tier_writes_the_v070_pak_bytes`]'s
-    /// `base.fpak`, the pak a profile writes without `texture_tier` (ADR-10537). It moves
-    /// only when the cooked material or pak layout moves. Re-pinned for the pak layout step
-    /// `FPAK_VERSION` 1 -> 2 (entry hashes, ADR-10539; x86-64 Linux, rustc 1.99.0; the v1 pin was
-    /// 559dc916, the v2 pre-material-v8 pin was cb8488aa) and for material v8 specular/sheen
-    /// blocks (which changed the cooked material bytes in `base.fpak`).
+    /// Plain profile, pak v2 with entry hashes, authored material v8 and cooked material v9.
     const V070_PLAIN_PROFILE_PAK_BLAKE3: &str =
         "03dd2d9ad55249e75d96c2cfb6e391ce4d98452b077dee9b09740c46804fc864";
+    /// The same pak with authored material v9 and cooked material v10 (ADR-15797, ADR-16524):
+    /// each cooked material ends in three more `None` bytes (`real_size_mm`, `card_maps`,
+    /// `mesh_blend_px`).
+    const MATERIAL_V9_PLAIN_PROFILE_PAK_BLAKE3: &str =
+        "9ad9abca592b54cca7a03fdad0514db98e86885f3628384ac643c4debff98f81";
+    /// The same pak with cooked material v11, which appends the silhouette block (ADR-16683).
+    const COOKED_MATERIAL_V11_PLAIN_PROFILE_PAK_BLAKE3: &str =
+        "c4fdaee2f014bf84ca776525cce8cec0ec1f4df04725399841ef1659dfa88a6e";
+    /// The same pak with cooked material v12, which appends the weathering block and the bent-normal
+    /// map (ADR-16670).
+    const COOKED_MATERIAL_V12_PLAIN_PROFILE_PAK_BLAKE3: &str =
+        "ad26b5618a8b8d50457d8232a2c11f28a6b5ade7c7296e9d0a007b0f7da0c51e";
+
+    /// Repack the fixture with only the version tags and the trailing options of each older
+    /// material layout. The loader must read exactly the same material from each payload, and
+    /// each pak must have the bytes that layout wrote.
+    fn check_previous_material_paks(f: &Fixture, closure: &Closure) -> Result<()> {
+        use regia_asset::CookedStandardMaterial;
+
+        let cache = cooked_cache_dir(&f.0, "linux");
+        assert_eq!(closure.assets.len(), 2);
+        let mut cooked = Vec::new();
+        for asset in &closure.assets {
+            let path = cache.join(cooked_file_name(asset.id));
+            let file = std::fs::read(&path)?;
+            cooked.push((path, file));
+        }
+        // Cooked and authored version tags (postcard encodes each small one in one byte), the
+        // count of trailing options the layout has, and its pak.
+        for (label, tags, options, expected) in [
+            (
+                "cooked_v11",
+                [11, 9],
+                4,
+                COOKED_MATERIAL_V11_PLAIN_PROFILE_PAK_BLAKE3,
+            ),
+            ("cooked_v10", [10, 9], 3, MATERIAL_V9_PLAIN_PROFILE_PAK_BLAKE3),
+            ("cooked_v9", [9, 8], 0, V070_PLAIN_PROFILE_PAK_BLAKE3),
+        ] {
+            for (path, file) in &cooked {
+                let (mut header, current) = regia_asset::decode_cooked_file(file)?;
+                // The six trailing options are absent physical size, card maps, mesh blend width,
+                // silhouette block, weathering and bent normal.
+                let body = current
+                    .strip_prefix(&[12, 9])
+                    .and_then(|bytes| bytes.strip_suffix(&[0, 0, 0, 0, 0, 0]))
+                    .expect("the fixture has exactly the current version tags and empty options");
+                let mut previous = tags.to_vec();
+                previous.extend_from_slice(body);
+                previous.resize(previous.len() + options, 0);
+                assert_eq!(
+                    CookedStandardMaterial::from_postcard(&previous)?,
+                    CookedStandardMaterial::from_postcard(current)?,
+                    "{label}"
+                );
+                header.payload_len = previous.len() as u64;
+                std::fs::write(path, regia_asset::encode_cooked_file(&header, &previous)?)?;
+            }
+            let dir = profile_pak_dir(&f.0, label, "linux");
+            write_profile_pak(&f.0, "linux", closure, &dir, None)?;
+            assert_eq!(
+                regia_asset::content::hash_file(&dir.join("base.fpak"))?,
+                expected,
+                "{label}"
+            );
+        }
+        Ok(())
+    }
 
     /// Without `texture_tier` a profile writes the ordinary pak exactly as before the key existed
-    /// (ADR-10537): the materials-only fixture's `base.fpak`, with pinned asset ids, hashes to the
-    /// value the pre-`texture_tier` code writes, the diet entry point with no tier writes the same bytes, and nothing else appears.
+    /// (ADR-10537). Every material layout has an exact reference. The diet entry point with no
+    /// tier writes identical bytes and no extra files.
     #[test]
     fn a_profile_without_texture_tier_writes_the_v070_pak_bytes() -> Result<()> {
         let f = project("texture_tier_absent");
@@ -2070,7 +2325,7 @@ mod tests {
         let hash = regia_asset::content::hash_file(&dir.join("base.fpak"))?;
         assert_eq!(
             hash,
-            V070_PLAIN_PROFILE_PAK_BLAKE3,
+            COOKED_MATERIAL_V12_PLAIN_PROFILE_PAK_BLAKE3,
             "the ordinary profile pak moved ({} bytes)",
             bytes.len()
         );
@@ -2090,7 +2345,7 @@ mod tests {
             names.iter().all(|n| n.starts_with("base.")),
             "only the pak and its registry: {names:?}"
         );
-        Ok(())
+        check_previous_material_paks(&f, &c)
     }
 
     /// A level whose material uses a 2048² base color map and a 64² emissive map (ADR-10537). The
@@ -2278,6 +2533,142 @@ mod tests {
         Ok(())
     }
 
+    /// ADR-15746: saving a nondefault profile `texture_tier` into `Regia.toml`, reloading it,
+    /// staging with profile default vs CLI `--texture-tier` override, honoring old defaults
+    /// (`texture_tier: None`), applying CLI override to built-in profiles, and preserving staged
+    /// output when a server profile refuses an explicit CLI override.
+    #[test]
+    fn kib_build_profile_tier_saved_profile_and_cli_override_stage_to_cooker() -> Result<()> {
+        let f = texture_project("kib_stage_override")?;
+        let low_spec = BuildProfile {
+            texture_tier: Some("LOW=1024".to_string()),
+            ..texture_spec()
+        };
+        let plain_spec = texture_spec();
+        let srv_spec = BuildProfile {
+            target: Some("server".to_string()),
+            texture_tier: Some("LOW=1024".to_string()),
+            ..texture_spec()
+        };
+        Manifest::save_profile(&f.0, "low", &low_spec)?;
+        Manifest::save_profile(&f.0, "plain", &plain_spec)?;
+        Manifest::save_profile(&f.0, "srv", &srv_spec)?;
+
+        let manifest = Manifest::load(&f.0)?;
+        let low = resolve(&manifest, "low")?;
+        let plain = resolve(&manifest, "plain")?;
+        let srv = resolve(&manifest, "srv")?;
+        let dev = resolve(&manifest, "dev")?;
+
+        let c = compute_closure(&f.0, "linux", Some(&plain_spec))?;
+        let large = c
+            .assets
+            .iter()
+            .find(|a| a.path.ends_with("large.png"))
+            .map(|a| a.id)
+            .context("large.png asset id")?;
+
+        let pkg = f.0.join("pkg");
+        let stage_with =
+            |p: &ResolvedProfile,
+             override_tier: Option<&regia_asset_pipeline::texture_tiers::TextureTier>| {
+                stage_content_with_texture_tier(
+                    &f.0,
+                    "linux",
+                    p,
+                    StageTargets {
+                        root: &pkg,
+                        content_dir: &pkg.join("content"),
+                        assets_dir: &pkg.join("assets"),
+                    },
+                    || {
+                        std::fs::create_dir_all(pkg.join("assets"))?;
+                        Ok(0)
+                    },
+                    override_tier,
+                )
+            };
+
+        // 1. Saved nondefault profile reaches the tier cooker and stages 1024x1024.
+        stage_with(&low, None)?;
+        {
+            let staged = regia_asset::PakReader::open(&pkg.join("content/base.fpak"))?;
+            let (_, tex) = pak_texture(&staged, large)?;
+            assert_eq!((tex.width, tex.height), (1024, 1024));
+        }
+
+        // 2. CLI override beats the saved profile's LOW=1024 and removes stale LOW tier dir.
+        let cli_high: regia_asset_pipeline::texture_tiers::TextureTier =
+            "HIGH=512".parse().map_err(anyhow::Error::msg)?;
+        stage_with(&low, Some(&cli_high))?;
+        {
+            let staged = regia_asset::PakReader::open(&pkg.join("content/base.fpak"))?;
+            let (_, tex) = pak_texture(&staged, large)?;
+            assert_eq!((tex.width, tex.height), (512, 512));
+        }
+        let low_dir = profile_pak_dir(&f.0, "low", "linux");
+        assert!(
+            !low_dir.join("texture_tiers/LOW").exists(),
+            "stale profile tier dir must be cleaned when overridden"
+        );
+        assert!(low_dir.join("texture_tiers/HIGH/base.fpak").is_file());
+
+        // 3. Old default profile (absent texture_tier) stages full 2048x2048 when no CLI override.
+        stage_with(&plain, None)?;
+        {
+            let staged = regia_asset::PakReader::open(&pkg.join("content/base.fpak"))?;
+            let (_, tex) = pak_texture(&staged, large)?;
+            assert_eq!((tex.width, tex.height), (2048, 2048));
+        }
+        assert!(
+            !profile_pak_dir(&f.0, "plain", "linux")
+                .join("texture_tiers")
+                .exists()
+        );
+
+        // 4. CLI override on an old default profile reaches the tier cooker.
+        let cli_low: regia_asset_pipeline::texture_tiers::TextureTier =
+            "LOW=1024".parse().map_err(anyhow::Error::msg)?;
+        stage_with(&plain, Some(&cli_low))?;
+        {
+            let staged = regia_asset::PakReader::open(&pkg.join("content/base.fpak"))?;
+            let (_, tex) = pak_texture(&staged, large)?;
+            assert_eq!((tex.width, tex.height), (1024, 1024));
+        }
+
+        // 5. Built-in client profile (`dev`) accepts CLI override when project paks are packed.
+        let base_pak_dir = f.0.join("build/paks/linux");
+        crate::commands::content::pack_project_chunks(
+            &f.0,
+            &cooked_cache_dir(&f.0, "linux"),
+            &base_pak_dir,
+            "linux",
+            true,
+            false,
+        )?;
+        stage_with(&dev, Some(&cli_high))?;
+        {
+            let staged = regia_asset::PakReader::open(&pkg.join("content/base.fpak"))?;
+            let (_, tex) = pak_texture(&staged, large)?;
+            assert_eq!((tex.width, tex.height), (512, 512));
+        }
+
+        // 6. Refusal/rollback: server profile refuses explicit CLI override before clearing staged content.
+        let staged_before = std::fs::read(pkg.join("content/base.fpak"))?;
+        let srv_err = stage_with(&srv, Some(&cli_low))
+            .expect_err("server profile must refuse explicit CLI --texture-tier");
+        assert!(
+            format!("{srv_err:#}").contains("texture_tier_invalid"),
+            "{srv_err:#}"
+        );
+        assert_eq!(
+            std::fs::read(pkg.join("content/base.fpak"))?,
+            staged_before,
+            "refused override must leave previously staged pak intact"
+        );
+        Ok(())
+    }
+
     #[test]
     fn stray_pak_fails_a_shipping_stage_and_profile_stage_is_clean() -> Result<()> {
         let f = project("stage");
@@ -2450,6 +2841,59 @@ mod tests {
         let err = stage(&resolve(&manifest, "demo")?).expect_err("must fail");
         assert!(format!("{err:#}").contains("agent"), "{err:#}");
         stage(&resolve(&manifest, "playtest")?)?;
+        Ok(())
+    }
+
+    /// The features a package ships with are named in the crate cargo builds (`launcher/`, `server/`,
+    /// `android/`) and in the game crate, not only in the project's root manifest.
+    #[test]
+    fn a_dev_feature_in_the_built_crate_fails_a_shipping_stage() -> Result<()> {
+        let f = project("agent_member");
+        std::fs::write(f.0.join("Cargo.toml"), "[workspace]\nmembers = [\"game\"]\n")?;
+        let root = f.0.join("pkg");
+        std::fs::create_dir_all(root.join("content"))?;
+        let profile = |server: bool| ResolvedProfile {
+            name: "demo".into(),
+            cargo: Profile::Shipping,
+            spec: Some(spec(&["levels/main.level.ron"])),
+            server,
+        };
+        let check = |platform: &str, server: bool| {
+            let content = root.join("content");
+            run_ship_checks(&f.0, platform, &profile(server), &root, &content, Some(&[]))
+        };
+        let member = |dir: &str, features: &str| -> Result<()> {
+            std::fs::create_dir_all(f.0.join(dir))?;
+            std::fs::write(
+                f.0.join(dir).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"g\"\n[dependencies]\nregia = {{ path = \"x\", features = [{features}] }}\n"
+                ),
+            )?;
+            Ok(())
+        };
+        check("linux", false)?;
+        for (dir, platform, server) in [
+            ("launcher", "linux", false),
+            ("client", "windows", false),
+            ("game", "linux", false),
+            ("game", "android", false),
+            ("android", "android", false),
+            ("server", "linux", true),
+        ] {
+            member(dir, "\"agent\"")?;
+            let err = check(platform, server)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default();
+            assert!(err.contains("agent"), "{dir} on {platform}: {err:?}");
+            assert!(err.contains(dir), "the manifest is named: {err}");
+            member(dir, "\"ui\"")?;
+            check(platform, server)?;
+        }
+        // A crate the package does not build is not its concern.
+        member("android", "\"agent\"")?;
+        check("linux", false)?;
         Ok(())
     }
 
@@ -2689,6 +3133,7 @@ mod tests {
 mod placed_bake_tests {
     use std::collections::BTreeMap;
 
+    use regia_asset::cooked_cache_dir;
     use regia_core::id::Guid;
     use regia_procgen::exec::{Collision, Instance, InstanceSet, RunOutput};
     use regia_procgen::pgout::{PgoutHeader, encode};
@@ -3319,6 +3764,9 @@ mod placed_bake_tests {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         }
     }
 

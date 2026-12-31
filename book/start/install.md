@@ -4,16 +4,57 @@
 > *"Set Regia up for me."* It follows the same steps and asks you before every download and every administrator
 > command: [Set up with your AI assistant](assistant-setup.md).
 
-Regia Engine is open source (MPL-2.0, see [Licensing](../user-guide/licensing.md)) and distributed as source. You build the command-line tool and the editor
-from your engine checkout, and every project you create path-depends on that checkout. This
-chapter sets up a machine for desktop development and, optionally, for Android.
+Regia Engine is open source (MPL-2.0, see [Licensing](../user-guide/licensing.md)). There are two ways to get the
+editor and the `regia` command-line tool: [download them ready-made](#download-the-ready-made-programs), or
+build them from the engine's source ([step 0](#0-get-the-engine) onward). Either way your own games are
+compiled on your machine, so Rust and a C compiler are needed (steps 1 and 2). This chapter sets up a
+machine for desktop development and, optionally, for Android.
+
+**What the first build of a game needs:** 16 GB of memory, 12 GB of free disk space and time. It compiles the
+whole engine once: about half an hour on 16 slow threads (2.2 GHz) with 12 GB of memory to use, less on a faster
+computer. Close other large programs while it runs. Later builds compile only your game. `regia run` and the
+editor start fewer compilers at once when the computer has little memory; set `CARGO_BUILD_JOBS` to choose the
+number yourself.
+
+## Download the ready-made programs
+
+1. Open the [releases page](https://github.com/Regia-Engine/Regia-Engine/releases) and download the file for
+   your system and `SHA256SUMS`:
+
+   | System | File |
+   |---|---|
+   | Linux, x86-64 | `regia-<date>-linux-x86_64.tar.gz` |
+   | Windows 10 or 11, x64 | `regia-<date>-windows-x64.zip` |
+   | macOS 13 or later, Apple silicon | `regia-<date>-macos-arm64.dmg` |
+
+2. Check the download. On Linux run `sha256sum --ignore-missing -c SHA256SUMS` in the download folder; on
+   macOS run `shasum -a 256 --ignore-missing -c SHA256SUMS`. On Windows compare the output of
+   `Get-FileHash <file>` in PowerShell with the line in `SHA256SUMS`.
+3. Linux and Windows: unpack the archive where it will stay, and add the unpacked folder to your `PATH`.
+   macOS: follow [Install on macOS](../user-guide/install-macos.md). The `regia` tool is inside the app, in
+   `Regia Editor.app/Contents/MacOS/`.
+4. Install Rust ([step 1](#1-rust)) and your system's packages (step 2).
+5. Run `regia doctor`. It lists anything that is still missing. `regia editor install-launcher` adds the
+   editor to your application menu ([The editor launcher](../user-guide/editor-launcher.md)).
+
+Then [create your first project](../getting-started.md). A project made with the downloaded programs takes
+the engine from the public repository, at the release the programs came from, so its first build needs a
+network connection and compiles the engine. The rest of this chapter's build steps are for working from
+the engine's source.
 
 ## 0. Get the engine
 
-An engine release arrives as one archive, `regia-engine-<version>.tar.gz` (made with
-`regia engine package`, [Distribution and upgrades](../agents/distribution-upgrade.md)). Unpack it
-where it will stay, because every project you create refers to that folder by path, and work inside
-it for the rest of this chapter. In a terminal, in the folder that holds the archive:
+To work from source, clone the public repository and work inside the clone for the rest of this chapter:
+
+```text
+git clone https://github.com/Regia-Engine/Regia-Engine regia-engine
+cd regia-engine
+```
+
+If someone gave you the engine as one archive, `regia-engine-<version>.tar.gz` (made with
+`regia engine package`, [Distribution and upgrades](../agents/distribution-upgrade.md)), unpack that instead.
+Put the engine where it will stay, because every project you create from it refers to that folder by path.
+In a terminal, in the folder that holds the archive:
 
 ```sh,walkthrough=install
 tar -xzf regia-engine-<version>.tar.gz
@@ -32,7 +73,7 @@ the first time you run `cargo` inside the checkout. Rustup also adds the Android
 A distribution `rustc` builds the desktop targets if its version matches, but cannot add
 Android targets.
 
-On Linux and macOS, rustup's installer is one command; it installs for your user only, with no
+On Linux, FreeBSD and macOS, rustup's installer is one command; it installs for your user only, with no
 administrator rights. `--default-toolchain none` skips the default toolchain, because the engine's
 `rust-toolchain.toml` names the one to fetch, and the second line puts `cargo` on `PATH` in this
 terminal (new terminals get it from your shell profile):
@@ -43,7 +84,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --defaul
 ```
 
 The command needs `curl`, which some minimal installs lack (`sudo apt install curl`,
-`sudo dnf install curl` or `sudo pacman -S curl`). On a machine with no C compiler yet, the installer
+`sudo dnf install curl`, `sudo pacman -S curl`, or `pkg install curl` as root on FreeBSD). On a machine with no C compiler yet, the installer
 warns that no default linker (`cc`) was found; the packages in § 2 install it. On Windows, run
 `rustup-init.exe` from [rustup.rs](https://rustup.rs) instead.
 
@@ -56,14 +97,16 @@ software driver runs every headless test, slowly; it is what the engine's golden
 recorded on.
 
 On Linux the build also needs a C/C++ compiler, `pkg-config` and the development headers of ALSA,
-udev, D-Bus, xkbcommon and Wayland (the same set the engine's CI installs). `regia setup` prints the
-same command for your distribution (its `system_packages` step):
+udev, D-Bus, xkbcommon and Wayland (the same set the engine's CI installs). FreeBSD's base system has the
+compiler, and the build there needs neither udev nor D-Bus. `regia setup` prints the same command for your
+system (its `system_packages` step):
 
 | Distribution | Command |
 |---|---|
 | Debian, Ubuntu | `sudo apt install build-essential pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev mesa-vulkan-drivers` |
 | Fedora | `sudo dnf install gcc gcc-c++ make pkgconf-pkg-config alsa-lib-devel systemd-devel dbus-devel libxkbcommon-devel wayland-devel mesa-vulkan-drivers` |
 | Arch | `sudo pacman -S --needed base-devel pkgconf alsa-lib systemd-libs dbus libxkbcommon wayland vulkan-icd-loader` |
+| FreeBSD (as root) | `pkg install pkgconf alsa-lib libxkbcommon wayland vulkan-loader mesa-dri curl` |
 
 Optional, for diagnostics: `vulkaninfo` (so `regia doctor` can describe the driver) and `spirv-val`
 (the engine's shader tests); `regia setup` lists them as its optional `diagnostic_tools` step:
@@ -73,6 +116,7 @@ Optional, for diagnostics: `vulkaninfo` (so `regia doctor` can describe the driv
 | Debian, Ubuntu | `sudo apt install vulkan-tools spirv-tools` |
 | Fedora | `sudo dnf install vulkan-tools spirv-tools` |
 | Arch | `sudo pacman -S --needed vulkan-tools spirv-tools` |
+| FreeBSD (as root) | `pkg install vulkan-tools spirv-tools` |
 
 To run a game without a display (a server, CI), also install `xvfb` and start it under `xvfb-run`.
 
@@ -124,6 +168,10 @@ tests):
 |---|---|
 | `regia` | The command-line tool: create projects, cook, package, preview assets, run the MCP server, call the agent protocol ([CLI reference](../reference/cli.md)) |
 | `regia-editor` | The editor ([Editor tour](editor-tour.md)) |
+
+`regia-editor --version` (or `-V`) prints `regia-editor <version> (<commit>)`, or
+`regia-editor <version> (<tag>, <commit>)` in a release, and exits without opening a window;
+`regia-editor --help` (or `-h`) lists the editor's command-line options the same way.
 
 Check that the engine folder is complete and unmodified against the release manifest
 (`regia-engine.release.ron`; a git checkout has none, so skip this there):

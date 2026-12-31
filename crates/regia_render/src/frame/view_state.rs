@@ -50,7 +50,7 @@ pub(crate) struct ViewState {
     ssao_pass: crate::ssao::SsaoPass,
     contact_pass: crate::contact_shadows::ContactShadowPass,
     taau_pass: crate::taau::TaauPass,
-    prev_models: crate::key_hash::KeyMap<u64, [[f32; 4]; 4]>,
+    prev_models: super::prev_models::PrevModels,
     prev_palettes: crate::key_hash::KeyMap<u64, (u32, u32)>,
     prev_joints: Vec<crate::JointMatrix>,
     prev_view_proj: [[f32; 4]; 4],
@@ -62,6 +62,9 @@ pub(crate) struct ViewState {
     vendor_upscaler: crate::upscaler::vendor::dlss::FrameVendor,
     texture_lod_bias: f32,
     sun_pages: crate::paged_shadow::SunPageCache,
+    extra_pages: crate::paged_shadow::SunPageCache,
+    extra_pages_count: usize,
+    extra_tile_rects: [Option<[u32; 4]>; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
     foliage_drift: crate::foliage_dynamics::FoliageShadowDrift,
     atlas_tiles: crate::paged_shadow::AtlasTileCache,
     csm_valid: bool,
@@ -86,7 +89,11 @@ pub(crate) struct ViewState {
     transients: crate::TransientPool,
     keyed_transients: crate::TransientPool,
     shared_shadow_keys: [Option<([[f32; 4]; 4], u64)>; 4],
+    shared_extra_shadow_keys: [Option<([[f32; 4]; 4], u64)>; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    shared_local_shadow_stamp: Option<super::SharedLocalShadowStamp>,
     cascade_anchors: [Option<crate::cascade_anchor::CascadeAnchor>; 4],
+    extra_anchors:
+        [Option<crate::cascade_anchor::CascadeAnchor>; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
     near_anchor: Option<[f32; 3]>,
     shared_shadow_draws: u64,
     shared_shadow_region_draws: u64,
@@ -99,6 +106,7 @@ pub(crate) struct ViewState {
     translucent_maps: translucent_shadow::TranslucentMaps,
     translucent_view_gen: u64,
     cloud_map_view_gen: u64,
+    canopy_medium_view_gen: u64,
     ibl_view_gen: u64,
     frame_buf: Option<wgpu::Buffer>,
     frame_bytes: Vec<u8>,
@@ -177,6 +185,9 @@ impl ViewState {
             vendor_upscaler: Default::default(),
             texture_lod_bias: 0.0,
             sun_pages: Default::default(),
+            extra_pages: Default::default(),
+            extra_pages_count: 0,
+            extra_tile_rects: [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
             foliage_drift: Default::default(),
             atlas_tiles: Default::default(),
             csm_valid: false,
@@ -201,7 +212,10 @@ impl ViewState {
             transients: crate::TransientPool::default(),
             keyed_transients: crate::TransientPool::default(),
             shared_shadow_keys: [None; 4],
+            shared_extra_shadow_keys: [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+            shared_local_shadow_stamp: None,
             cascade_anchors: [None; 4],
+            extra_anchors: [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
             near_anchor: None,
             shared_shadow_draws: 0,
             shared_shadow_region_draws: 0,
@@ -214,6 +228,7 @@ impl ViewState {
             translucent_maps: Default::default(),
             translucent_view_gen: 0,
             cloud_map_view_gen: 0,
+            canopy_medium_view_gen: 0,
             ibl_view_gen: 0,
             frame_buf: None,
             frame_bytes: Vec::new(),
@@ -312,6 +327,9 @@ impl FrameRenderer {
         swap(&mut self.vendor_upscaler, &mut view.vendor_upscaler);
         swap(&mut self.texture_lod_bias, &mut view.texture_lod_bias);
         swap(&mut self.sun_pages, &mut view.sun_pages);
+        swap(&mut self.extra_pages, &mut view.extra_pages);
+        swap(&mut self.extra_pages_count, &mut view.extra_pages_count);
+        swap(&mut self.extra_tile_rects, &mut view.extra_tile_rects);
         swap(&mut self.foliage_drift, &mut view.foliage_drift);
         swap(&mut self.atlas_tiles, &mut view.atlas_tiles);
         swap(&mut self.csm_valid, &mut view.csm_valid);
@@ -336,7 +354,16 @@ impl FrameRenderer {
         swap(&mut self.transients, &mut view.transients);
         swap(&mut self.keyed_transients, &mut view.keyed_transients);
         swap(&mut self.shared_shadow_keys, &mut view.shared_shadow_keys);
+        swap(
+            &mut self.shared_extra_shadow_keys,
+            &mut view.shared_extra_shadow_keys,
+        );
+        swap(
+            &mut self.shared_local_shadow_stamp,
+            &mut view.shared_local_shadow_stamp,
+        );
         swap(&mut self.cascade_anchors, &mut view.cascade_anchors);
+        swap(&mut self.extra_anchors, &mut view.extra_anchors);
         swap(&mut self.near_anchor, &mut view.near_anchor);
         swap(&mut self.shared_shadow_draws, &mut view.shared_shadow_draws);
         swap(
@@ -352,6 +379,7 @@ impl FrameRenderer {
         swap(&mut self.translucent_maps, &mut view.translucent_maps);
         swap(&mut self.translucent_view_gen, &mut view.translucent_view_gen);
         swap(&mut self.cloud_map_view_gen, &mut view.cloud_map_view_gen);
+        swap(&mut self.canopy_medium_view_gen, &mut view.canopy_medium_view_gen);
         swap(&mut self.ibl_view_gen, &mut view.ibl_view_gen);
         swap(&mut self.frame_buf, &mut view.frame_buf);
         swap(&mut self.frame_bytes, &mut view.frame_bytes);
@@ -379,6 +407,19 @@ impl FrameRenderer {
         swap(&mut self.probe_atlas, &mut view.probe_atlas);
         swap(&mut self.probe_atlas_bytes, &mut view.probe_atlas_bytes);
         self.culler.swap_view_data(&mut view.cull);
+    }
+}
+
+impl ViewState {
+    /// Drops cached skinned centroids for explicitly released meshes.
+    pub(super) fn forget_centroids(&mut self, keys: &[u64]) {
+        self.caster_list_cache.forget_centroids(keys);
+    }
+
+    /// Retains centroids for resident meshes and trims per-view auxiliary hash tables.
+    pub(super) fn trim_caches<V>(&mut self, meshes: &crate::key_hash::KeyMap<u64, V>) {
+        self.caster_list_cache.retain_centroids(meshes);
+        crate::runtime::trim_identity_table(&mut self.prev_palettes);
     }
 }
 

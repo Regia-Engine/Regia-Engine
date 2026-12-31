@@ -38,6 +38,8 @@ out. The spans are not rewritten.
 `check_theme_schema(source, path)` accepts the built-in themes and rejects an unknown structural key on
 the document, a font, a type, a variation or a style rule. Token maps and property maps stay open.
 `parse_theme_ron` still ignores unknown top-level fields. The key list is `docs/formats/theme.schema.json`.
+It also lists the types the built-in themes hold, such as `Checkbox`, `Radio`, `SpinBox`, `Tabs.indicator` and
+`Toast.bar` (ADR-16834). A type of your own is still accepted: the list is for editors that complete names.
 
 ## Errors
 

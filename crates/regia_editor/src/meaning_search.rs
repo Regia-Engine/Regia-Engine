@@ -43,7 +43,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regia_agent::protocol::{INTERNAL_ERROR, INVALID_PARAMS, RpcError, UNSUPPORTED};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -1233,11 +1233,14 @@ pub fn command_runner(args: Vec<String>) -> EmbedRunner {
     Arc::new(move |request: &EmbedRequest| run_command(&args, request, COMMAND_TIMEOUT))
 }
 
+/// How often [`run_command`] looks whether a program that answered has exited.
+const EXIT_POLL: Duration = Duration::from_millis(5);
+
 /// Runs one request: the JSON request on the program's standard input, its standard output read
-/// (at most [`MAX_ANSWER_BYTES`]) on a reader thread so a stuck program is stopped after
-/// `timeout`, and the answer parsed.
+/// (at most [`MAX_ANSWER_BYTES`]) on a reader thread, and the answer parsed. A program that has
+/// not answered and exited after `timeout` is stopped.
 fn run_command(args: &[String], request: &EmbedRequest, timeout: Duration) -> Result<Vec<Vec<f32>>, String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let (program, rest) = args
         .split_first()
         .ok_or_else(|| "search.meaning.command names no program".to_owned())?;
@@ -1247,7 +1250,8 @@ fn run_command(args: &[String], request: &EmbedRequest, timeout: Duration) -> Re
         "texts": request.texts,
     }))
     .map_err(|err| format!("could not write the request: {err}"))?;
-    let mut child = Command::new(program)
+    let deadline = Instant::now() + timeout;
+    let mut child = regia_core::program::command_at(program)
         .args(rest)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1261,7 +1265,8 @@ fn run_command(args: &[String], request: &EmbedRequest, timeout: Duration) -> Re
     };
     // The request is written on its own thread: a program that answers before it reads all of
     // its input must not block the writer and the reader on each other's pipes.
-    let writer = std::thread::spawn(move || stdin.write_all(&body));
+    // Nothing waits for it: it ends when the program reads the request or exits.
+    std::thread::spawn(move || stdin.write_all(&body));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut answer = Vec::new();
@@ -1292,10 +1297,25 @@ fn run_command(args: &[String], request: &EmbedRequest, timeout: Duration) -> Re
             ));
         }
     };
-    let _ = writer.join();
-    let status = child
-        .wait()
-        .map_err(|err| format!("could not wait for `{program}`: {err}"))?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(EXIT_POLL),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`{program}` answered but did not exit within {} s",
+                    timeout.as_secs()
+                ));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for `{program}`: {err}"));
+            }
+        }
+    };
     if !status.success() {
         return Err(format!("`{program}` failed ({status})"));
     }
@@ -2181,5 +2201,20 @@ mod tests {
         // The cancelled first job stops after its first batch (32 of 40) instead of running batch 2.
         assert_eq!(first.progress(), (BATCH, 40));
         assert_eq!(second.progress(), (40, 40));
+    }
+
+    /// The time limit also covers a program that closes its output and does not exit.
+    #[cfg(unix)]
+    #[test]
+    fn command_runner_stops_a_program_that_hangs_after_its_answer() {
+        let args = ["sh", "-c", "printf '{\"vectors\":[[1]]}'; exec >&-; exec sleep 5"]
+            .map(str::to_owned)
+            .to_vec();
+        let request = EmbedRequest {
+            kind: "query",
+            texts: vec!["rock".to_owned()],
+        };
+        let err = run_command(&args, &request, Duration::from_secs(1)).expect_err("stopped");
+        assert!(err.contains("did not exit"), "{err}");
     }
 }

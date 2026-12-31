@@ -314,6 +314,10 @@ pub fn ui_video_controls(
         let Ok(video) = videos.get(control.video) else {
             continue;
         };
+        // Hover and focus events ask for nothing (with any clip length and loop state).
+        if control_for(control.action, &event.kind, Some(1.0), false).is_none() {
+            continue;
+        }
         let Some(source) = source else {
             stats.refused += 1;
             stats.last_error = Some("no_video_source".into());
@@ -739,5 +743,39 @@ mod tests {
         world.despawn(gone);
         world.run_system_once(ui_video_controls).expect("runs");
         assert!(world.resource::<UiVideoPendingSeeks>().pending.is_empty());
+    }
+
+    #[test]
+    fn only_transport_events_count_as_refused() {
+        let mut world = World::new();
+        world.init_resource::<Messages<UiEvent>>();
+        world.init_resource::<UiVideoStats>();
+        world.init_resource::<UiVideoPendingSeeks>();
+        let video = world.spawn(UiVideo::new(1)).id();
+        let play = world
+            .spawn(UiVideoControl {
+                video,
+                action: UiVideoAction::Play,
+            })
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(ui_video_controls);
+        for kind in [
+            UiEventKind::PointerEnter,
+            UiEventKind::FocusChanged(true),
+            UiEventKind::PointerLeave,
+        ] {
+            world.write_message(UiEvent::new(play, kind));
+        }
+        schedule.run(&mut world);
+        let stats = world.resource::<UiVideoStats>();
+        assert_eq!((stats.refused, stats.last_error.as_deref()), (0, None));
+        world.write_message(UiEvent::new(play, UiEventKind::Click));
+        schedule.run(&mut world);
+        let stats = world.resource::<UiVideoStats>();
+        assert_eq!(
+            (stats.refused, stats.last_error.as_deref()),
+            (1, Some("no_video_source"))
+        );
     }
 }

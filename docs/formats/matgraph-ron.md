@@ -11,9 +11,10 @@ Material graphs compile to the forward pass's `material_surface` function (`docs
 |---|---|---|
 | `format_version` | u32 | 6. A newer file is rejected before its body is read; older files run the migrator chain (`1 → 2` only moves the version: every v2 field is optional; `2 → 3` only moves the version: v3 only adds the `Wind` node; `3 → 4` only moves the version: v4 only adds the `Noise` node; `4 → 5` only moves the version: v5 only adds the `Code` node; `5 → 6` only moves the version: v6 only adds the optional switch `tiers` and Code `outputs`, ADR-10496). |
 | `name` | string | Display name (not part of the generated code). |
+| `domain` | `Surface` or `Particle`, v8 | The output domain (ADR-16099), default `Surface` (every earlier file). `Particle` cooks the graph for `.vfx.ron` `render.graph` billboards: inputs `Input("uv")` (Vec2, v grows down the sprite), `Input("color")` (Vec4, the particle color), `Input("age")` (normalized 0..1), `Input("frame")` and `Input("frame_blend")` (Float, the flipbook frame and its cross-fade), `Time` and baked `Param`s; outputs `base_color`, `alpha` and `emissive`. Compile refuses, naming the node or output: lit-only nodes (`WorldPosition`, `WorldNormal`, `ViewDirection`, `CameraDistance`, `ObjectPosition`, `Fresnel`, `Parallax`, `Triplanar`, `UnpackNormal`, `NormalStrength`, `BlendNormals`), `TexCoord1`, `Sample` and `Code` texture inputs, `Wind`, `SharedParam`, surface `Input`s, and every output other than those three. `v7 → v8` only moves the version. |
 | `params` | `[(name, value, category?, tooltip?, range?)]` | Up to 15 parameters, in uniform-slot order. `value` is `Float(x)`, `Vec2((x, y))`, `Vec3(..)`, `Vec4(..)` or `Color((r, g, b))` (linear); its variant is the parameter's type. v5 fold (ADR-8105 (b)), editor-only, ignored by compile: `category` (string, default empty = ungrouped), `tooltip` (string, default empty), `range: Some((min, max, step))` (`step` default 0 = continuous; default `None` = unbounded). The loader refuses a non-finite bound, `min >= max`, a step outside `0..=max - min` and a default outside the range. |
 | `textures` | `[(name, path, color_space)]` | Up to 7 textures, in slot order. `color_space`: `Srgb` (colour) or `Linear` (data). `path` is the default image. |
-| `switches` | `[(name, default, tiers?)]`, v2 | Static switches: compile-time booleans. A `Switch(switch, on, off)` node takes `on` or `off`; only that branch is emitted. Each combination is its own permutation (code, pipeline key). v6 (KI-ED-072, ADR-10496): `tiers: {"DesktopUltra": true, ...}`, a value per render tier, keyed by the render profile names the preview's Tier picker lists (`MobileLow`, `MobileHigh`, `DesktopLow`, `DesktopHigh`, `DesktopUltra`, `Deck`, `Cinematic`; exact spelling; any other key is refused at load). A compile for a tier (`compile::compile_with_tier`) takes an instance override, else the tier's value, else `default`; tiers that agree share one permutation. Default empty, not written. The cook compiles `default` (tiers are not cooked yet; see the v0.8 release notes). |
+| `switches` | `[(name, default, tiers?)]`, v2 | Static switches: compile-time booleans. A `Switch(switch, on, off)` node takes `on` or `off`; only that branch is emitted. Each combination is its own permutation (code, pipeline key). v6 (KI-ED-072, ADR-10496): `tiers: {"DesktopUltra": true, ...}`, a value per render tier, keyed by the render profile names the preview's Tier picker lists (`MobileLow`, `MobileHigh`, `DesktopLow`, `DesktopHigh`, `DesktopUltra`, `Deck`, `Cinematic`; exact spelling; any other key is refused at load). A compile for a tier (`compile::compile_with_tier`) takes an instance override, else the tier's value, else `default`; tiers that agree share one permutation. Default empty, not written. The cook (`COOKED_MATGRAPH_VERSION` 2, ADR-15812) stores one permutation per distinct tier switch set. A version 1 cooked payload migrates by repeating its single permutation on every tier. |
 | `functions` | map name → `Inline(function)` or `File("assets/….matfunc.ron")`, v2 | Material functions (sub-graphs) that `Call` nodes expand in place. A `File` is resolved by the loader and the cook (`MaterialGraph::resolve_function_files`). |
 | `nodes` | map name → node | Inputs refer to other nodes by name; names are `[A-Za-z0-9_]`, ≤ 64 chars. Unreachable nodes are allowed and not emitted. |
 | `output` | struct | `base_color` (Vec3), `alpha`, `metallic`, `roughness`, `occlusion` (Float), `normal` (Vec3), `emissive` (Vec3): `Some("node")` or absent (contract default: 0.8 grey, 1, 0, 0.5, 1, geometric normal, 0). `normal_space`: `Tangent` (default) or `World`. v2: `world_position_offset` (Vec3, metres): evaluated per vertex in every pass (forward, depth prepass, shadows, motion vectors); eye-dependent nodes (`ViewDirection`, `CameraDistance`, `Fresnel`) and `Parallax` may not feed it; a `Sample` without `lod` reads level 0 there. |
@@ -95,14 +96,18 @@ switch values share one compiled function and one pipeline set.
 
 ## Cooked form
 
-`regia cook` compiles every `.matgraph.ron` (its switch defaults) and `.matinst.ron` (its
-parent's permutation for its switches, with its overrides), validates the code in every host
-shader, and writes `regia_matgraph::CookedMaterialGraph` (postcard, `COOKED_MATGRAPH_VERSION =
-1`): the generated WGSL, the parameter block, texture bindings and the shading block. Each
-texture is also cooked as an RGBA8 sub-asset `<image path>#rgba8`. `.matfunc.ron` files cook into
-the graphs that call them; editing one recooks them. A game loads graphs through the asset server
+`regia cook` compiles every `.matgraph.ron` and `.matinst.ron` (instance overrides win, then each
+render tier's switch value, then the declared default), validates the code in every host shader,
+and writes `regia_matgraph::CookedMaterialGraph` (postcard, `COOKED_MATGRAPH_VERSION = 2`): the
+no-tier WGSL, the parameter block, texture bindings, the shading block, and one permutation per
+distinct tier switch set (`permutations`, `level_branches`, `selected_level`). Tiers that resolve
+to the same switches share one permutation. A version 1 payload has no permutation table; loading
+it builds one permutation listed for every render tier and selects `high`, without compiling.
+A version newer than 2 is refused before the body is decoded. Each texture is also cooked as an
+RGBA8 sub-asset `<image path>#rgba8`. `.matfunc.ron` files cook into the graphs that call them;
+editing one recooks them. A game loads graphs through the asset server
 (`MaterialGraphRef` → `GraphMaterials`) without compiling: no graph compile and no WGSL validation
-at run time.
+at run time. The active permutation is the one `selected_level` names.
 
 ## GPU binding contract
 
@@ -140,5 +145,5 @@ ADR-2435, ADR-5005). A parameter the graph declares and never reads leaves its s
 
 `SurfaceInput` ends with `facing: f32` (1 on a front face, -1 on a back face). Generated tangent-space normals
 multiply the tangent by it, so a double-sided back face uses the front frame negated. This is the shader
-function's argument list, not the cooked payload: the `.matgraph.ron` schema and `COOKED_MATGRAPH_VERSION` stay
-as they are. A graph cooked before this change keeps its old surface text until it is recooked.
+function's argument list, not a `.matgraph.ron` schema change. A graph cooked before this facing field was
+added keeps its old surface text until it is recooked.

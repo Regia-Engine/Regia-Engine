@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The whole default relay pool over real UDP: `RelayServer::bind` with `RelayConfig::default()`
-//! (4,096 allocation ports), 4,096 allocations from 4,096 client addresses to 103 hosts at the
-//! default caps (40 per host, 8 per IP), then `RelayServer::update` with traffic on every
+//! (4,096 allocation ports), 4,096 allocations from 4,096 client addresses to 64 hosts at the
+//! default caps (64 per host, 64 per IP), then `RelayServer::update` with traffic on every
 //! allocation both ways. Counts only: simulated time, no wall clock.
 //!
 //! Ignored because it holds about 8,300 sockets (the relay's 4,096 ports plus the 4,096 clients
-//! and 103 hosts in the same process). Run it in release:
+//! and 64 hosts in the same process). Run it in release:
 //!
 //! ```sh
 //! cargo test --release -p regia_net --test relay_full_pool -- --ignored --nocapture
@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Instant;
 
 use regia_net::prelude::*;
 use regia_net::relay::{
@@ -27,7 +28,7 @@ use regia_net::relay::{
 
 /// Simulated steps of traffic: 819,200 datagrams each way at 4,096 allocations.
 const STEPS: u64 = 200;
-/// Relay control + probe ports, 4,096 allocation ports, 4,096 clients, 103 hosts, one looker at a
+/// Relay control + probe ports, 4,096 allocation ports, 4,096 clients, 64 hosts, one looker at a
 /// time, plus the test harness's own descriptors.
 const NOFILE_NEEDED: libc::rlim_t = 8_704;
 /// `update` calls one request may take before its answer must be there. Loopback UDP delivers in
@@ -210,7 +211,7 @@ fn the_default_relay_pool_carries_4096_allocations_both_ways() {
 
     let want = RELAY_MAX_ALLOCATIONS;
     let host_count = want.div_ceil(per_host);
-    assert_eq!(host_count, 103);
+    assert_eq!(host_count, 64);
     let mut now = 1u64;
     let mut hosts = Vec::with_capacity(host_count);
     for h in 0..host_count {
@@ -264,8 +265,11 @@ fn the_default_relay_pool_carries_4096_allocations_both_ways() {
     assert_eq!(held.rate_limited, 0);
 
     // Every client sends one 96-byte datagram a step; every host answers each one it got.
+    // Collect informational per-call `RelayServer::update` durations (never asserted; printed for
+    // operator / KI-NT-042 measurement records).
     let payload = [0x5Au8; 96];
     let mut traffic = Traffic::default();
+    let mut update_us: Vec<u64> = Vec::with_capacity((STEPS as usize) * 2);
     for _ in 0..STEPS {
         now += 10;
         for (socket, via) in clients.iter_mut() {
@@ -273,11 +277,28 @@ fn the_default_relay_pool_carries_4096_allocations_both_ways() {
                 traffic.sent_up += 1;
             }
         }
+        let t0 = Instant::now();
         relay.update(now);
+        update_us.push(t0.elapsed().as_micros() as u64);
         traffic.hosts_answer(&mut hosts, relay_addr, &payload);
+        let t1 = Instant::now();
         relay.update(now);
+        update_us.push(t1.elapsed().as_micros() as u64);
         traffic.clients_read(&mut clients, &payload);
     }
+    update_us.sort_unstable();
+    let mean_us = if update_us.is_empty() {
+        0.0
+    } else {
+        update_us.iter().sum::<u64>() as f64 / update_us.len() as f64
+    };
+    let p50_us = update_us.get(update_us.len() / 2).copied().unwrap_or(0);
+    let p95_us = update_us.get((update_us.len() * 95) / 100).copied().unwrap_or(0);
+    let max_us = update_us.last().copied().unwrap_or(0);
+    println!(
+        "relay_full_pool: update_calls={} mean_us={mean_us:.1} p50_us={p50_us} p95_us={p95_us} max_us={max_us}",
+        update_us.len()
+    );
     // Anything still in a socket after the last step: bounded rounds until a round moves nothing.
     for _ in 0..DRAIN_ROUNDS {
         relay.update(now);

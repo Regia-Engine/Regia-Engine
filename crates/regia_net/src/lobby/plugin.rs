@@ -639,11 +639,12 @@ impl Lobbies {
         if let Err(e) = published {
             // Half-published: roll it back best-effort (the state and the server key), so no
             // member spends its single auto-connect attempt on a dead session.
-            if let Err(rollback) = self
-                .backend
-                .set_data(lobby, keys::STATE, Some("open"))
-                .and_then(|()| self.backend.clear_server(lobby))
-            {
+            // Both steps run whatever the other one gives: either alone spares the members.
+            let undone = [
+                self.backend.set_data(lobby, keys::STATE, Some("open")),
+                self.backend.clear_server(lobby),
+            ];
+            for rollback in undone.into_iter().filter_map(Result::err) {
                 tracing::warn!(target: "regia_net", lobby = %lobby.0, error = %rollback, "lobby launch rolled back, but the un-publish failed");
             }
             return Err(e);
@@ -1453,6 +1454,8 @@ mod tests {
         Data(&'static str),
         /// Refuse the first `set_joinable(false)`.
         Close,
+        /// Refuse every `set_data`.
+        EveryData,
     }
 
     struct ScriptBackend {
@@ -1486,6 +1489,12 @@ mod tests {
             self.inner.lobby(lobby)
         }
         fn set_data(&self, lobby: LobbyId, key: &str, value: Option<&str>) -> Result<(), LobbyError> {
+            if matches!(
+                self.refusal.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
+                Some(Refusal::EveryData)
+            ) {
+                return Err(LobbyError::Platform("SetLobbyData refused".into()));
+            }
             let refuse = value.is_some_and(|v| {
                 matches!(
                     self.refusal.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
@@ -1555,6 +1564,23 @@ mod tests {
         let lobby = l.current().expect("in lobby");
         assert!(l.is_owner());
         (l, lobby, backend)
+    }
+
+    /// A refused state write does not stop the rollback: the server is withdrawn as well.
+    #[test]
+    fn a_rollback_whose_state_write_is_refused_still_clears_the_server() {
+        let hub = LocalLobbyHub::new();
+        let (mut owner, lobby, backend) = scripted_backend(&hub, 1, Refusal::EveryData);
+        owner
+            .launch(LobbyServer::Steam(9))
+            .expect_err("the state write is refused");
+        assert_eq!(
+            *backend.platform_server.lock().unwrap_or_else(|e| e.into_inner()),
+            None,
+            "the platform game-server field still names the dead session"
+        );
+        let seen = hub.member(1, "owner").lobby(lobby).expect("the lobby");
+        assert!(seen.server.is_none(), "members would connect to a dead session");
     }
 
     /// KI-NT-050 (ADR-10069): a backend that also writes a platform field in `set_server` (the

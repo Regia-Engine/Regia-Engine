@@ -785,7 +785,8 @@ pub fn biome_world_for(world: &mut World, generator: Entity) -> (BiomeWorld, Vec
 /// re-baked (the pre-ADR-7214 behavior).
 #[derive(Resource, Clone)]
 pub struct GrassRebake {
-    /// The set the layer draws.
+    /// The set the host made the layer with. Once a set is loaded at runtime
+    /// ([`regia_terrain::TerrainGrassHandle::load_set`]) the re-bake reads the loaded one instead.
     pub set: regia_terrain::GrassSet,
     /// The layer's handle ([`regia_terrain::GrassLayer::handle`]).
     pub handle: regia_terrain::TerrainGrassHandle,
@@ -827,9 +828,14 @@ type RebakeTerrains<'w, 's> = Query<'w, 's, (&'static regia_terrain::Terrain, Op
 /// reads the primary terrain (lowest guid; else `ProcGenTerrain`, heights only) with its layers
 /// and holes, and the current multipliers (none once the resource is removed), and is a pure
 /// function of those inputs.
+///
+/// A [`GrassCoverMap`](regia_scene::grass_cover::GrassCoverMap) resource is rebuilt from the new
+/// mask, so grass cover follows the biome (ADR-16717). As on the mask, density edits made since the
+/// last bake are gone. The system never inserts the resource: the host opts in.
 pub fn grass_rebake(
     multipliers: Option<Res<regia_terrain::grass::GrassMultipliers>>,
     rebake: Option<ResMut<GrassRebake>>,
+    cover: Option<ResMut<regia_scene::grass_cover::GrassCoverMap>>,
     terrains: RebakeTerrains,
     fallback: Option<Res<crate::world::ProcGenTerrain>>,
     mut had_multipliers: Local<bool>,
@@ -868,12 +874,26 @@ pub fn grass_rebake(
         },
         (None, None) => return,
     };
-    let _span = tracing::info_span!("procgen.grass_rebake", classes = rebake.set.classes.len()).entered();
-    match regia_terrain::GrassMask::build(&rebake.set, &inputs) {
+    // A set loaded at runtime (`terrain.load_grass_set`) replaced the host's: a mask baked from the
+    // host's would put its classes' ground under the loaded blades.
+    let loaded = rebake.handle.loaded_set();
+    let set = loaded.as_ref().unwrap_or(&rebake.set);
+    let _span = tracing::info_span!("procgen.grass_rebake", classes = set.classes.len()).entered();
+    match regia_terrain::GrassMask::build(set, &inputs) {
         Ok(mask) => {
+            let mut cover_error = None;
+            if let Some(mut cover) = cover {
+                match mask.cover_map(set, inputs.map) {
+                    Ok(map) => *cover = map,
+                    Err(e) => {
+                        tracing::warn!(target: "regia_procgen", code = "procgen_grass_cover_failed", "grass cover map kept: {e}");
+                        cover_error = Some(e.to_string());
+                    }
+                }
+            }
             rebake.handle.replace_mask(mask);
             rebake.rebakes += 1;
-            rebake.last_error = None;
+            rebake.last_error = cover_error;
         }
         Err(e) => {
             tracing::warn!(target: "regia_procgen", code = "procgen_grass_rebake_failed", "grass re-bake failed: {e}");

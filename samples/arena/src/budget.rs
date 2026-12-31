@@ -51,7 +51,7 @@ pub fn budget_counts(world: &mut World) -> BudgetCounts {
     };
     let bodies = world
         .get_resource::<regia_physics::PhysicsWorld>()
-        .map(|physics| physics.bodies.len())
+        .map(regia_physics::PhysicsWorld::body_count)
         .unwrap_or(0);
     let particles = world
         .get_resource::<VfxScene>()

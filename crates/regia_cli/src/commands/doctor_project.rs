@@ -321,10 +321,9 @@ pub(super) fn check_patch_table(files: &ProjectFiles) -> Check {
     let pin = match &files.pin {
         Ok(pin) => pin,
         Err(why) => {
-            return Check::problem(
+            return Check::incomplete(
                 S,
                 name,
-                CheckStatus::Warn,
                 "engine_dependency_unreadable",
                 format!("the engine dependency lines could not be read ({why})"),
                 "regia upgrade-project (it names the line it cannot read)",
@@ -364,11 +363,12 @@ pub(super) fn check_patch_table(files: &ProjectFiles) -> Check {
     let wanted: Vec<(&str, PatchSource, String)> = match &site.source {
         DepSource::Path(_) => {
             let Some(engine) = &files.engine_root else {
-                return Check::info(
+                return Check::incomplete(
                     S,
                     name,
-                    "no_engine_dependency",
-                    "the engine path could not be resolved",
+                    "engine_path_unresolved",
+                    "the engine path could not be resolved, so the patch lines were not checked",
+                    "point the engine dependency's `path` at an engine checkout",
                 );
             };
             if files.vendor_copies.is_empty() {
@@ -671,7 +671,7 @@ pub(super) enum SdkFeature {
     Dlss,
     /// XeSS (`regia/xess`, `regia_xess/sdk`).
     Xess,
-    /// The real Steamworks backend (`regia_steam/steamworks`).
+    /// The real Steamworks backend (`regia/steamworks`, `regia_steam/steamworks`).
     Steamworks,
     /// The x86 AV1 assembly (`regia/media-codecs-asm`).
     MediaCodecsAsm,
@@ -693,7 +693,7 @@ impl SdkFeature {
         match (krate, feature) {
             ("regia", "dlss") | ("regia_dlss", "sdk") => Some(Self::Dlss),
             ("regia", "xess") | ("regia_xess", "sdk") => Some(Self::Xess),
-            ("regia_steam", "steamworks") => Some(Self::Steamworks),
+            ("regia" | "regia_steam", "steamworks") => Some(Self::Steamworks),
             ("regia", "media-codecs-asm") => Some(Self::MediaCodecsAsm),
             _ => None,
         }

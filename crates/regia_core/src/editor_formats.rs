@@ -18,7 +18,8 @@
 pub struct EditorFormat {
     /// The registry name (`docs/formats/format-hashes.ron`, `regia upgrade-project`).
     pub name: &'static str,
-    /// The file names (`/name`, a whole file name) and suffixes (`.suffix`) the format owns.
+    /// The file names (`/name`, a whole file name), suffixes (`.suffix`) and project-relative
+    /// path patterns (`/.regia/collab/pins/*`) the format owns. See [`editor_file_owns`].
     pub files: &'static [&'static str],
     /// The current version.
     pub version: u32,
@@ -38,18 +39,25 @@ pub fn editor_format(name: &str) -> Option<&'static EditorFormat> {
 /// Every editor file format.
 pub const EDITOR_FORMATS: &[EditorFormat] = &[
     EditorFormat {
-        name: "editor-keymap",
-        files: &["/editor_keymap.ron"],
+        name: "collab-session-log",
+        files: &["/.regia/collab/sessions/*.jsonl"],
         version: 1,
         migration_sources: &[],
-        fingerprint: "format_version,bindings",
+        fingerprint: "format_version,kind,epoch,project,level,seq,first,rows;seq,author,method,affected,outcome,undo_of",
+    },
+    EditorFormat {
+        name: "editor-keymap",
+        files: &["/editor_keymap.ron"],
+        version: 2,
+        migration_sources: &[1],
+        fingerprint: "format_version,bindings,mouse",
     },
     EditorFormat {
         name: "editor-layout",
         files: &["/editor_layout.ron", ".editor_layout.ron"],
-        version: 4,
-        migration_sources: &[1, 2, 3],
-        fingerprint: "format_version,root,known_panels,floating,instances;tabs,active,rect;filter,folder,columns,locked;Tabs,Split;0:{tabs,active},1:{axis,fraction,first,second};Horizontal,Vertical",
+        version: 5,
+        migration_sources: &[1, 2, 3, 4],
+        fingerprint: "format_version,root,known_panels,floating,instances,closed_tabs,grid,motion_db,pinned_inspectors;tabs,active,rect;filter,folder,columns,locked;Tabs,Split;0:{tabs,active},1:{axis,fraction,first,second};Horizontal,Vertical;panel,tab_index,was_active,before,after,collapsed;Split,Floating;0:{axis,first,fraction,sibling_tabs},1:{rect};plane,major_every;open,path,rect;id,rect,os_window,open",
     },
     EditorFormat {
         name: "editor-panel",
@@ -94,11 +102,46 @@ pub const EDITOR_FORMATS: &[EditorFormat] = &[
         fingerprint: "format_version,projects,order;monitor,position,size,fullscreen,maximized,level,asset_tabs",
     },
     EditorFormat {
+        name: "history-markers",
+        files: &["/markers.ron"],
+        version: 1,
+        migration_sources: &[],
+        fingerprint: "format_version,version,markers;id,name,note,utc_unix_ms,undo_entry,author,versions;kind,client,session,turn,participant;user,agent,collaborator,tool",
+    },
+    EditorFormat {
         name: "inspector-pins",
         files: &["/inspector_pins.ron"],
         version: 1,
         migration_sources: &[],
         fingerprint: "format_version,pins",
+    },
+    EditorFormat {
+        name: "macro",
+        files: &[".macro.ron"],
+        version: 1,
+        migration_sources: &[],
+        fingerprint: "format_version,name,parameters,steps;command,args;name,step,arg,default",
+    },
+    EditorFormat {
+        name: "project-lock",
+        files: &[".project-lock.ron"],
+        version: 1,
+        migration_sources: &[],
+        fingerprint: "format_version,user,host,pid",
+    },
+    EditorFormat {
+        name: "project-save",
+        files: &[".project-save.ron"],
+        version: 1,
+        migration_sources: &[],
+        fingerprint: "format_version,revision,files",
+    },
+    EditorFormat {
+        name: "project-undo",
+        files: &[".project-undo.ron"],
+        version: 1,
+        migration_sources: &[],
+        fingerprint: "format_version,revision,before,manifest_digest",
     },
     EditorFormat {
         name: "render-layers",
@@ -123,6 +166,48 @@ pub const EDITOR_FORMATS: &[EditorFormat] = &[
     },
 ];
 // END GENERATED
+
+/// Whether registry pattern `pattern` owns the project-relative path `relative`.
+///
+/// `/name` (one slash) is a whole file name. A `/` pattern that contains another `/` is a
+/// project-relative path: `*` is one non-empty path segment, and `*.ext` is one segment that
+/// ends in `.ext` and is longer than that suffix. `~suffix` is a file-name suffix that ignores
+/// ASCII case. Any other pattern is a file-name suffix. A `\` in `relative` is treated as `/`.
+#[must_use]
+pub fn editor_file_owns(pattern: &str, relative: &str) -> bool {
+    let normalized = relative.replace('\\', "/");
+    let relative = normalized.trim_start_matches("./");
+    let file_name = relative.rsplit('/').next().unwrap_or(relative);
+    if let Some(rest) = pattern.strip_prefix('/') {
+        if let Some((dir, leaf)) = rest.rsplit_once('/') {
+            let Some((rel_dir, rel_leaf)) = relative.rsplit_once('/') else {
+                return false;
+            };
+            return rel_dir == dir && segment_matches(leaf, rel_leaf);
+        }
+        return file_name == rest;
+    }
+    if let Some(any_case) = pattern.strip_prefix('~') {
+        let (name, suffix) = (file_name.as_bytes(), any_case.as_bytes());
+        return name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix);
+    }
+    file_name.ends_with(pattern)
+}
+
+/// `pattern` against one path segment. `*` is any non-empty segment; `*.ext` requires a longer
+/// stem so a file named only `.ext` does not match.
+fn segment_matches(pattern: &str, segment: &str) -> bool {
+    if segment.is_empty() || segment.contains('/') {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        return !suffix.is_empty() && segment.len() > suffix.len() && segment.ends_with(suffix);
+    }
+    pattern == segment
+}
 
 #[cfg(test)]
 mod tests {
@@ -153,5 +238,17 @@ mod tests {
         }
         assert_eq!(editor_format("inspector-pins").map(|f| f.version), Some(1));
         assert!(editor_format("nope").is_none());
+    }
+
+    #[test]
+    fn collab_session_log_owns_its_directory_only() {
+        let log = editor_format("collab-session-log").expect("log").files[0];
+        assert!(editor_file_owns(log, ".regia/collab/sessions/3.jsonl"));
+        assert!(!editor_file_owns(log, ".regia/collab/sessions/.jsonl"));
+        assert!(!editor_file_owns(log, "events.jsonl"));
+        assert!(!editor_file_owns(log, ".regia/agent/audit.jsonl"));
+        assert!(editor_file_owns("/net.ron", "net.ron"));
+        assert!(!editor_file_owns("/net.ron", "cabinet.ron"));
+        assert!(editor_file_owns("/server.key", ".regia/collab/server.key"));
     }
 }

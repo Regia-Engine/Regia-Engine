@@ -329,7 +329,8 @@ font draws is reported on purpose.
 `--charset-out DIR` (also on `regia loc gather`) writes `<DIR>/<locale>.txt`: the visible characters the locale uses,
 in code point order on one line, the form font subsetting tools read (`pyftsubset --text-file=en.txt`). Regia also
 subsets your fonts itself when it cooks and packages them, to the characters the shipped locales use: see
-[Font subsetting](../agents/font-subset.md). At run time `localization.glyph_coverage` answers the same question for the running app
+[Font subsetting](../agents/font-subset.md), which also covers a subset for your own list of characters
+(`regia assets font-subset --codepoints`). At run time `localization.glyph_coverage` answers the same question for the running app
 (see the [agent guide](../agents/localization.md)).
 
 Key display for testers: `Localization::set_key_display(true)` makes every resolved text show `⟪key⟫` (with

@@ -10,7 +10,9 @@
 
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
 use super::{
     Branches, Change, EntryKind, FileDiff, FileStatus, LogEntry, MergeOutcome, RepoStatus, RevisionControl,
@@ -50,7 +52,7 @@ impl GitProgram {
     /// A command for this program in `cwd` with the environment every call gets: no terminal
     /// prompt, no inherited repository overrides, stdin closed unless the caller pipes it.
     fn command(&self, cwd: &Path) -> Command {
-        let mut command = Command::new(&self.0);
+        let mut command = regia_core::program::command_at(&self.0);
         command
             .current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -90,6 +92,58 @@ impl GitProgram {
         }
     }
 
+    /// [`run`] with `GIT_SSH_COMMAND=ssh -o BatchMode=yes`, so a remote call fails instead of
+    /// asking for a password or a host key, and with untranslated messages (the remote jobs read
+    /// the error code out of them). `cancelled` is asked while git runs: once it answers `true`,
+    /// git is stopped and the call fails with `cancelled`. A git that has already ended keeps its
+    /// own result.
+    pub(super) fn run_batch(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, VcsError> {
+        /// How often a running remote call looks at its exit status and its cancel flag.
+        const POLL: Duration = Duration::from_millis(20);
+        let _span = tracing::debug_span!("vcs_git", op = args.first().copied().unwrap_or("")).entered();
+        let mut child = self
+            .command(cwd)
+            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+            .env("LANGUAGE", "C")
+            .args(args)
+            .spawn()
+            .map_err(|e| spawn_error(&self.0, &e))?;
+        // Both pipes are read while git runs: a full pipe would stop it.
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => {
+                    stop(&mut child);
+                    return Err(VcsError::new("git_failed", format!("waiting for git: {e}")));
+                }
+            }
+            if cancelled() {
+                // The readers are left to end by themselves: a transport helper of git can hold
+                // the pipes open a little longer than git.
+                stop(&mut child);
+                return Err(VcsError::new(
+                    "cancelled",
+                    format!("git {} was cancelled", args.first().copied().unwrap_or("")),
+                ));
+            }
+            std::thread::sleep(POLL);
+        };
+        if status.success() {
+            Ok(stdout.recv().unwrap_or_default())
+        } else {
+            let text = stderr.recv().unwrap_or_default();
+            Err(VcsError::new("git_failed", failure_text(args, &text)))
+        }
+    }
+
     /// Whether `args` exits with status 0 (a query whose answer is its exit status).
     fn succeeds(&self, cwd: &Path, args: &[&str]) -> Result<bool, VcsError> {
         let output = self
@@ -99,6 +153,45 @@ impl GitProgram {
             .map_err(|e| spawn_error(&self.0, &e))?;
         Ok(output.status.success())
     }
+}
+
+/// Reads `pipe` to its end on a thread; the receiver gets the bytes.
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> Receiver<Vec<u8>> {
+    let (tx, rx) = channel();
+    if let Some(mut pipe) = pipe {
+        // Without the thread the receiver answers an error, which reads as no output.
+        let _ = std::thread::Builder::new()
+            .name("vcs-git-pipe".into())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                let _ = tx.send(bytes);
+            });
+    }
+    rx
+}
+
+/// Ends a running git. On unix it is asked first (`TERM`), so it removes its lock files and
+/// partial packs; one that has not ended after two seconds is killed.
+fn stop(child: &mut Child) {
+    if cfg!(unix)
+        && regia_core::program::command("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    {
+        for _ in 0..100 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn spawn_error(program: &Path, error: &std::io::Error) -> VcsError {
@@ -120,7 +213,12 @@ fn spawn_error(program: &Path, error: &std::io::Error) -> VcsError {
 
 fn failure_text(args: &[&str], stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let first: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).take(4).collect();
+    // Git prints its advice (`hint:`) before the reason; only the reason is kept.
+    let first: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("hint:"))
+        .take(4)
+        .collect();
     let op = args.first().copied().unwrap_or("git");
     if first.is_empty() {
         format!("git {op} failed")
@@ -820,6 +918,79 @@ impl RevisionControl for GitDriver {
 }
 
 impl GitDriver {
+    /// `git fetch --prune`. Does not prompt. Stops when `cancelled` answers `true`.
+    ///
+    /// # Errors
+    /// `git_failed`, `git_not_found` or `cancelled`.
+    pub fn fetch(&self, cancelled: &dyn Fn() -> bool) -> Result<(), VcsError> {
+        self.program
+            .run_batch(&self.top, &["fetch", "--prune"], cancelled)
+            .map(|_| ())
+    }
+
+    /// The two steps of `git pull --ff-only`: `git fetch`, then
+    /// `git merge --ff-only @{upstream}`. Does not prompt. The caller refuses a dirty work tree
+    /// first. Only the fetch can be cancelled: the merge writes the work tree and always runs to
+    /// its end, so a cancel never leaves half of a pull.
+    ///
+    /// # Errors
+    /// `git_failed` (including a history that cannot fast-forward), `git_not_found` or
+    /// `cancelled`.
+    pub fn pull_ff_only(&self, cancelled: &dyn Fn() -> bool) -> Result<(), VcsError> {
+        self.program.run_batch(&self.top, &["fetch"], cancelled)?;
+        if cancelled() {
+            return Err(VcsError::new("cancelled", "git pull was cancelled"));
+        }
+        self.program
+            .run_batch(&self.top, &["merge", "--ff-only", "@{upstream}"], &|| false)
+            .map(|_| ())
+    }
+
+    /// `git push`. Does not prompt. Uncommitted files are not part of the push. Stops when
+    /// `cancelled` answers `true`; the server may have taken the commits by then.
+    ///
+    /// # Errors
+    /// `git_failed`, `git_not_found` or `cancelled`.
+    pub fn push(&self, cancelled: &dyn Fn() -> bool) -> Result<(), VcsError> {
+        self.program
+            .run_batch(&self.top, &["push"], cancelled)
+            .map(|_| ())
+    }
+
+    /// Whether the work tree has a change that is not ignored (staged, unstaged, untracked or
+    /// conflicted). A pull is refused in that state so it cannot overwrite those files.
+    ///
+    /// # Errors
+    /// See [`RevisionControl::status`].
+    pub fn worktree_dirty(&self) -> Result<bool, VcsError> {
+        let status = self.status()?;
+        Ok(status
+            .files
+            .iter()
+            .any(|file| file.kind != super::EntryKind::Ignored))
+    }
+
+    /// `(ahead, behind, upstream)` against `@{upstream}`. Missing upstream is `(0, 0, "")`.
+    #[must_use]
+    pub fn ahead_behind(&self) -> (u32, u32, String) {
+        let Ok(upstream) =
+            self.git_text(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+        else {
+            return (0, 0, String::new());
+        };
+        let upstream = upstream.trim().to_string();
+        if upstream.is_empty() {
+            return (0, 0, String::new());
+        }
+        let Ok(counts) = self.git_text(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) else {
+            return (0, 0, upstream);
+        };
+        let mut parts = counts.split_whitespace();
+        let ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        (ahead, behind, upstream)
+    }
+
     /// A checked branch name that exists and is not the current branch.
     fn existing_other_branch(&self, name: &str) -> Result<String, VcsError> {
         let name = self.check_branch_name(name)?;

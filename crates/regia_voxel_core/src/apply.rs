@@ -101,7 +101,8 @@ fn write_run(op: &Op, plans: &[VolPlan], run: &mut [Work]) -> (u64, u64) {
 
 impl VoxelField {
     /// The evaluated range of every volume the op reaches, and whether the rim clipped the extent (spec 122 § 6.1).
-    fn plan(&self, op: &Op) -> Result<(Vec<VolPlan>, bool), OpError> {
+    /// `only` limits the op to one volume and opens that volume's rim (an authored op, spec 122 § 11.2 item 5).
+    fn plan(&self, op: &Op, only: Option<VolumeId>) -> Result<(Vec<VolPlan>, bool), OpError> {
         let (shape_lo, shape_hi) = op.shape.bounds_mm();
         let mut plans = Vec::new();
         let mut clipped = false;
@@ -109,7 +110,10 @@ impl VoxelField {
         for (vi, spec) in self.specs.iter().enumerate() {
             let v = i64::from(spec.voxel_mm);
             let n = spec.points().map(i64::from);
-            let rim = i64::from(spec.rim);
+            if only.is_some_and(|id| id != spec.id) {
+                continue;
+            }
+            let rim = if only.is_some() { 0 } else { i64::from(spec.rim) };
             let origin = spec.origin_mm.map(i64::from);
             let mut reached = true;
             let mut editable = true;
@@ -168,11 +172,34 @@ impl VoxelField {
         threads: NonZeroUsize,
         report: &mut OpReport,
     ) -> Result<(), OpError> {
+        self.apply_planned(op, None, threads, report)
+    }
+
+    /// Applies one authored op to volume `volume` only, its rim included (spec 122 § 11.2 item 5). For a cook: the
+    /// rim is what holds a run-time edit off the seam with the static world, so a caller that opens it checks the
+    /// seam again. A volume the field does not have is no change.
+    pub fn apply_authored(
+        &mut self,
+        volume: VolumeId,
+        op: &Op,
+        threads: NonZeroUsize,
+        report: &mut OpReport,
+    ) -> Result<(), OpError> {
+        self.apply_planned(op, Some(volume), threads, report)
+    }
+
+    fn apply_planned(
+        &mut self,
+        op: &Op,
+        only: Option<VolumeId>,
+        threads: NonZeroUsize,
+        report: &mut OpReport,
+    ) -> Result<(), OpError> {
         report.dirty.clear();
         report.changed_voxels = 0;
         report.clipped_by_rim = false;
         op.validate()?;
-        let (plans, clipped) = self.plan(op)?;
+        let (plans, clipped) = self.plan(op, only)?;
         report.clipped_by_rim = clipped;
 
         // Step 1 (calling thread): touched bricks in ascending (volume, linear index); uniform ones made dense.

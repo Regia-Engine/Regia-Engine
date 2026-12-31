@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux services (and other desktop Unix until macOS gets its own module, ADR-009).
+//! Linux services, and the part of them FreeBSD shares (ADR-15360): the X11 and Wayland desktop,
+//! `xdg-open`, the XDG runtime directory and the POSIX calls. What Linux reads from procfs or
+//! sysfs, or asks of a Linux-only call, has its FreeBSD counterpart in `freebsd.rs`; the items
+//! here that stay Linux-only say so in their `cfg`.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-use crate::services::parse::{locale_from_env, meminfo_total_bytes, os_release_value};
-use crate::services::{OsInfo, ServiceError};
+use crate::services::ServiceError;
+use crate::services::parse::locale_from_env;
+#[cfg(target_os = "linux")]
+use crate::services::{
+    OsInfo,
+    parse::{meminfo_total_bytes, os_release_value},
+};
 
 /// Hands the URL to `xdg-open` and returns without waiting for the browser.
 pub(crate) fn open_url(url: &str) -> Result<(), ServiceError> {
-    let mut child = Command::new("xdg-open")
+    let mut child = regia_core::program::command("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -34,11 +42,39 @@ pub(crate) fn open_url(url: &str) -> Result<(), ServiceError> {
     Ok(())
 }
 
+/// What a borderless window gets on `monitor` (ADR-20134). X11, Xwayland included: the CRTC's
+/// rectangle in physical pixels. Wayland: the logical size times the scale the compositor will
+/// prefer, which winit's integer output scale does not give.
+#[cfg(has_window)]
+pub(crate) fn fullscreen_extent(
+    monitor: &winit::monitor::MonitorHandle,
+    fractional: bool,
+) -> crate::window::MonitorExtent {
+    use winit::platform::wayland::MonitorHandleExtWayland as _;
+    let size: (u32, u32) = monitor.size().into();
+    let scale = monitor.scale_factor();
+    match monitor.logical_size() {
+        Some(logical) => crate::wayland_fullscreen_extent(size, Some(logical), scale, fractional),
+        None => crate::window::MonitorExtent {
+            physical_size: size,
+            scale_factor: scale,
+        },
+    }
+}
+
+/// Whether the compositor draws windows at fractional scales (Wayland only).
+#[cfg(has_window)]
+pub(crate) fn fractional_scaling(event_loop: &winit::event_loop::ActiveEventLoop) -> bool {
+    use winit::platform::wayland::ActiveEventLoopExtWayland as _;
+    event_loop.has_fractional_scaling()
+}
+
 /// `LC_ALL`, then `LC_MESSAGES`, then `LANG`.
 pub(crate) fn system_locale() -> Option<String> {
     locale_from_env(|var| regia_core::brand::env_var(var).ok())
 }
 
+#[cfg(target_os = "linux")]
 fn read_trimmed(path: &str) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
@@ -46,7 +82,19 @@ fn read_trimmed(path: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The machine's name from its firmware's maker and product strings: the product alone when it
+/// already starts with the maker, and empty when the firmware gives neither.
+pub(crate) fn device_model(vendor: Option<String>, product: Option<String>) -> String {
+    match (vendor, product) {
+        (Some(v), Some(p)) if !p.starts_with(&v) => format!("{v} {p}"),
+        (_, Some(p)) => p,
+        (Some(v), None) => v,
+        (None, None) => String::new(),
+    }
+}
+
 /// `/etc/os-release`, `/proc/meminfo` and the DMI product name.
+#[cfg(target_os = "linux")]
 pub(crate) fn os_info() -> OsInfo {
     let mut info = OsInfo::unknown();
     let os_release = std::fs::read_to_string("/etc/os-release")
@@ -59,14 +107,10 @@ pub(crate) fn os_info() -> OsInfo {
         Some(kernel) => format!("{distro} (kernel {kernel})"),
         None => distro,
     };
-    let vendor = read_trimmed("/sys/devices/virtual/dmi/id/sys_vendor");
-    let product = read_trimmed("/sys/devices/virtual/dmi/id/product_name");
-    info.device_model = match (vendor, product) {
-        (Some(v), Some(p)) if !p.starts_with(&v) => format!("{v} {p}"),
-        (_, Some(p)) => p,
-        (Some(v), None) => v,
-        (None, None) => String::new(),
-    };
+    info.device_model = device_model(
+        read_trimmed("/sys/devices/virtual/dmi/id/sys_vendor"),
+        read_trimmed("/sys/devices/virtual/dmi/id/product_name"),
+    );
     info.total_ram_bytes = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|m| meminfo_total_bytes(&m))
@@ -87,17 +131,10 @@ pub(crate) fn with_app_id(
 }
 
 /// Ends the process now with `code`, without running exit handlers (the clean exit's watchdog).
-#[cfg(target_os = "linux")]
 pub(crate) fn exit_immediately(code: i32) -> ! {
     // SAFETY: `_exit` takes no pointers and never returns; skipping the exit handlers (where a
     // stuck GPU driver blocks) is the point.
     unsafe { libc::_exit(code) }
-}
-
-/// Ends the process now, without running exit handlers (other desktop Unix: no `libc` here).
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn exit_immediately(_code: i32) -> ! {
-    std::process::abort()
 }
 
 /// The screen-reader bridge's AT-SPI adapter (`accesskit` feature, ADR-1998): AccessKit's Unix adapter
@@ -146,19 +183,12 @@ pub(crate) fn instance_lock_dir() -> Option<(std::path::PathBuf, String)> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn user_id() -> u32 {
     // SAFETY: getuid takes no arguments and cannot fail.
     unsafe { libc::getuid() }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn user_id() -> String {
-    std::env::var("USER").unwrap_or_else(|_| "user".to_owned())
-}
-
 /// Whether process `pid` is alive (`kill(pid, 0)`; EPERM: alive under another user).
-#[cfg(target_os = "linux")]
 pub(crate) fn process_alive(pid: u32) -> Option<bool> {
     let pid = libc::pid_t::try_from(pid).ok()?;
     // SAFETY: signal 0 only checks that the pid exists; no signal is sent.
@@ -170,12 +200,6 @@ pub(crate) fn process_alive(pid: u32) -> Option<bool> {
         Some(libc::EPERM) => Some(true),
         _ => None,
     }
-}
-
-/// Other desktop Unix: no `libc` here; liveness unknown.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn process_alive(_pid: u32) -> Option<bool> {
-    None
 }
 
 /// Raising another process's window needs the compositor's say on Wayland and X11 (focus
@@ -212,8 +236,9 @@ pub(crate) fn hide_window_now(window: &winit::window::Window) -> &'static str {
 /// Attaches a null buffer to `surface` and commits, then flushes `display`, through the
 /// libwayland-client winit already loaded. Adapted from the absorbed fast-quit source
 /// (docs/ported-sources.toml); requests per the Wayland core protocol (`wl_surface.attach`
-/// opcode 1, `wl_surface.commit` opcode 6).
-#[cfg(all(has_window, target_os = "linux"))]
+/// opcode 1, `wl_surface.commit` opcode 6). The library has the same name and interface on
+/// FreeBSD.
+#[cfg(has_window)]
 fn wayland_unmap(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void) -> Result<(), String> {
     use std::ffi::c_void;
     /// `union wl_argument` (8 bytes).
@@ -285,12 +310,6 @@ fn wayland_unmap(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void)
     Ok(())
 }
 
-/// Other desktop Unix: no `libc` here.
-#[cfg(all(has_window, not(target_os = "linux")))]
-fn wayland_unmap(_display: *mut std::ffi::c_void, _surface: *mut std::ffi::c_void) -> Result<(), String> {
-    Err("no Wayland unmap on this platform".into())
-}
-
 /// Identifies whether `window` is connected over X11/Xwayland or Wayland (ADR-11565).
 #[cfg(has_window)]
 pub(crate) fn cursor_grab_backend(window: &winit::window::Window) -> crate::cursor_grab::CursorGrabBackend {
@@ -359,8 +378,11 @@ pub(crate) fn apply_window_backend<T>(builder: &mut winit::event_loop::EventLoop
     }
 }
 
-// Fixed-code virtual keyboard for isolated physical play proofs (ADR-12145).
+// Fixed-code virtual keyboard for isolated physical play proofs (ADR-12145). Linux only: its key
+// numbers are Linux evdev codes and its descriptor passing is written against Linux's `msghdr`.
+#[cfg(target_os = "linux")]
 pub(crate) mod virtual_keyboard;
+#[cfg(target_os = "linux")]
 pub use virtual_keyboard::WaylandPhysicalKeyboard;
 
 // Wayland file drops through a data device of the window's own connection (ADR-14937).
@@ -368,3 +390,63 @@ pub use virtual_keyboard::WaylandPhysicalKeyboard;
 mod wayland_drop;
 #[cfg(all(target_os = "linux", has_window))]
 pub(crate) use wayland_drop::{WaylandDropWorker, start_wayland_drop};
+
+// Native Linux OS color-scheme feed over XDG Desktop Portal Settings (D-Bus).
+#[cfg(all(target_os = "linux", any(has_window, test)))]
+mod theme_portal;
+#[cfg(all(test, has_window, target_os = "linux"))]
+pub(crate) use theme_portal::set_session_bus_override;
+#[cfg(all(target_os = "linux", has_window))]
+pub(crate) use theme_portal::{
+    query_system_dark_appearance as system_dark_appearance, start_linux_theme_feed,
+};
+
+/// Where Linux and the BSDs keep ICC profiles: `icc` in the user's data folder, `color/icc` in each
+/// `XDG_DATA_DIRS` folder, colord's store, and the older `~/.color/icc`.
+pub(crate) fn icc_profile_dirs() -> Vec<std::path::PathBuf> {
+    let shared = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
+    icc_profile_dirs_from(dirs::data_dir(), dirs::home_dir(), &shared)
+}
+
+fn icc_profile_dirs_from(
+    data: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+    shared: &str,
+) -> Vec<std::path::PathBuf> {
+    // The base directory spec's default, read even when the variable leaves it out.
+    let defaults = ["/usr/local/share", "/usr/share"];
+    let shared = shared.split(':').filter(|d| d.starts_with('/')).chain(defaults);
+    let mut out: Vec<std::path::PathBuf> = data.map(|d| d.join("icc")).into_iter().collect();
+    out.extend(home.map(|h| h.join(".color/icc")));
+    out.extend(shared.map(|d| std::path::Path::new(d).join("color/icc")));
+    out.push("/var/lib/color/icc".into());
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|d| seen.insert(d.clone()));
+    out
+}
+
+#[cfg(test)]
+mod icc_tests {
+    /// User folders come first, each folder once, and a relative entry is ignored as the base
+    /// directory spec asks.
+    #[test]
+    fn icc_folders_follow_the_base_directories() {
+        let dirs = super::icc_profile_dirs_from(
+            Some("/home/a/.local/share".into()),
+            Some("/home/a".into()),
+            "/opt/share:relative:/usr/share",
+        );
+        let dirs: Vec<_> = dirs.iter().filter_map(|d| d.to_str()).collect();
+        assert_eq!(
+            dirs,
+            [
+                "/home/a/.local/share/icc",
+                "/home/a/.color/icc",
+                "/opt/share/color/icc",
+                "/usr/share/color/icc",
+                "/usr/local/share/color/icc",
+                "/var/lib/color/icc",
+            ]
+        );
+    }
+}

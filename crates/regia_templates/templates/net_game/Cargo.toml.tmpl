@@ -7,6 +7,8 @@ members = ["game", "server", "client"]
 # server and the client are never built in one cargo invocation. `cargo build` / `cargo run` here build
 # the client; build the server with `cargo build -p {{crate_name}}_server`. Avoid `--workspace`.
 default-members = ["game", "client"]
+# Extensions (`regia plugin new`) are workspaces of their own.
+exclude = ["extensions"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +19,8 @@ publish = false
 # Debug assertions stay enabled, including the development network conditioner.
 [profile.dev.package."*"]
 opt-level = 2
+# Full debug info of the engine takes more than twice the memory to compile; panics keep their lines.
+debug = "line-tables-only"
 
 # `regia package --profile shipping` builds with this profile (specs/21 § 4): fat LTO, one codegen
 # unit, abort on panic, line tables kept and nothing stripped by cargo. `regia package` extracts the
@@ -30,10 +34,14 @@ debug = "line-tables-only"
 strip = "none"
 
 # Cargo applies `[patch]` only from the root manifest of a build, so the engine's own patch table
-# does not reach this game: these lines give it the engine's copies of naga and wgpu-hal
+# does not reach this game: these lines give it the engine's patched copies of egui, egui-wgpu,
+# naga, wgpu-hal and winit
 # (vendor/*/REGIA-PATCHES.md in the engine, ADR-12561). Without them a native build stops with
 # `engine_patch_table_missing` (ADR-14772) unless regia's `upstream-wgpu-hal` feature is on.
 # `regia upgrade-project --engine-source` repoints them with the engine dependencies.
 [patch.crates-io]
+egui = { path = "{{engine}}/vendor/egui" }
+egui-wgpu = { path = "{{engine}}/vendor/egui-wgpu" }
 naga = { path = "{{engine}}/vendor/naga" }
 wgpu-hal = { path = "{{engine}}/vendor/wgpu-hal" }
+winit = { path = "{{engine}}/vendor/winit" }

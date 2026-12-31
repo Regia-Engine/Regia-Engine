@@ -432,6 +432,39 @@ pub fn pack_aux(height: Option<&LabTexture>, curvature: Option<&LabTexture>) -> 
     }))
 }
 
+/// Pack a 16-bit height map (R, `65535` = geometric surface) and optional 8-bit curvature map
+/// (G, `32768` = flat) into interleaved `RG16` samples (`[h0, c0, h1, c1, ...]`) for
+/// `wgpu::TextureFormat::Rg16Unorm` upload (ADR-15974).
+///
+/// Returns `None` when `height` has zero dimensions or fewer than `width * height` samples.
+#[must_use]
+pub fn pack_aux_16(
+    height: &crate::LabHeight16,
+    curvature: Option<&LabTexture>,
+) -> Option<(u32, u32, Vec<u16>)> {
+    if !height.is_valid() {
+        return None;
+    }
+    let width = height.width;
+    let height_px = height.height;
+    let count = (width as usize).checked_mul(height_px as usize)?;
+    let mut rg16 = Vec::with_capacity(count.checked_mul(2)?);
+    for y in 0..height_px {
+        let v = (y as f32 + 0.5) / height_px as f32;
+        for x in 0..width {
+            let idx = (y as usize) * (width as usize) + (x as usize);
+            let h = height.samples[idx];
+            let c = curvature.map_or(32_768u16, |tex| {
+                let u = (x as f32 + 0.5) / width as f32;
+                u16::from(channel(tex, u, v, 0)) * 257
+            });
+            rg16.push(h);
+            rg16.push(c);
+        }
+    }
+    Some((width, height_px, rg16))
+}
+
 /// Pixels for the hard-surface slots. `.material.ron` stores paths, not images.
 ///
 /// The mesh bind group packs these into the detail, detail-normal, and height
@@ -448,12 +481,19 @@ pub struct AuthoredSurfaceMaps {
     pub detail_mask: Option<LabTexture>,
     /// Parallax height in R. 255 is the geometric surface.
     pub height_map: Option<LabTexture>,
+    /// 16-bit single-channel parallax height map (ADR-15974). Takes precedence over
+    /// [`Self::height_map`] when present.
+    pub height_map_16: Option<crate::LabHeight16>,
     /// Curvature in R. 128 is flat.
     pub curvature_map: Option<LabTexture>,
     /// Thin film coverage in R.
     pub thin_film_coverage: Option<LabTexture>,
     /// Thin film thickness in G: 0 is `thickness_min`, 255 `thickness_max`.
     pub thin_film_thickness: Option<LabTexture>,
+    /// Weathering mask: edge wear in R, cavity dirt in G, dust in B.
+    pub weathering_mask: Option<LabTexture>,
+    /// Bent normal, tangent space.
+    pub bent_normal: Option<LabTexture>,
 }
 
 impl LabMaterial {
@@ -478,6 +518,7 @@ impl LabMaterial {
         };
         mat.alpha_cutoff = asset.render_state.alpha_cutoff;
         mat.double_sided = asset.render_state.cull_mode == Some(regia_asset::CullMode::None);
+        mat.real_size_mm = asset.real_size_mm;
         if let Some(t) = &asset.transmission
             && t.factor > 0.0
         {
@@ -494,6 +535,14 @@ impl LabMaterial {
                 ior: film.ior,
                 thickness_min: film.thickness_min,
                 thickness_max: film.thickness_max,
+            };
+        }
+        if let Some(weathering) = &asset.weathering {
+            mat.weathering = crate::WeatheringFactors {
+                wear: weathering.wear,
+                dirt: weathering.dirt,
+                age: weathering.age,
+                worn: weathering.worn,
             };
         }
         if let Some(spec) = &asset.specular {
@@ -571,6 +620,13 @@ impl LabMaterial {
                 mat.hard_surface.edge_contrast = wear.contrast;
             }
         }
+        if let Some(block) = &asset.silhouette_pom {
+            mat.hard_surface.pom_fade_start = block.fade_start;
+            mat.hard_surface.pom_fade_end = block.fade_end;
+            mat.hard_surface.pom_opt_in = block.opt_in;
+            mat.hard_surface.pom_clip_mask = block.clip_mask;
+        }
+        mat.mesh_blend_px = asset.mesh_blend_px.unwrap_or(0).min(16);
         mat
     }
 
@@ -586,11 +642,14 @@ impl LabMaterial {
         mat.detail_roughness = maps.detail_roughness;
         mat.detail_mask = maps.detail_mask;
         mat.height_map = maps.height_map;
+        mat.height_map_16 = maps.height_map_16;
         mat.curvature_map = maps.curvature_map;
         mat.thin_film_map = crate::pack_thin_film_map(
             maps.thin_film_coverage.as_ref(),
             maps.thin_film_thickness.as_ref(),
         );
+        mat.weathering_mask = maps.weathering_mask;
+        mat.bent_normal_map = maps.bent_normal;
         mat
     }
 }
@@ -1219,6 +1278,40 @@ mod tests {
     }
 
     #[test]
+    fn authored_silhouette_block_reaches_the_lab_material() {
+        let plain = LabMaterial::from_authored(&regia_asset::MaterialAssetRon::default_standard());
+        assert_eq!(plain.hard_surface.pom_fade_start, 0.0);
+        assert_eq!(plain.hard_surface.pom_fade_end, 0.0);
+        assert!(!plain.hard_surface.pom_opt_in);
+        assert!(!plain.hard_surface.pom_clip_mask);
+        let mut authored = regia_asset::MaterialAssetRon::default_standard();
+        authored.hard_surface = Some(regia_asset::HardSurfaceParams {
+            parallax: Some(regia_asset::ParallaxParams {
+                scale: 0.04,
+                min_steps: 8,
+                max_steps: 16,
+                ..regia_asset::ParallaxParams::default()
+            }),
+            ..regia_asset::HardSurfaceParams::default()
+        });
+        authored.silhouette_pom = Some(regia_asset::SilhouettePomParams {
+            fade_start: 6.0,
+            fade_end: 18.0,
+            opt_in: true,
+            clip_mask: true,
+            compute_curvature: false,
+        });
+        let mat = LabMaterial::from_authored(&authored);
+        assert!(near(mat.hard_surface.pom_scale, 0.04));
+        assert!(near(mat.hard_surface.pom_min_steps, 8.0));
+        assert!(near(mat.hard_surface.pom_max_steps, 16.0));
+        assert!(near(mat.hard_surface.pom_fade_start, 6.0));
+        assert!(near(mat.hard_surface.pom_fade_end, 18.0));
+        assert!(mat.hard_surface.pom_opt_in);
+        assert!(mat.hard_surface.pom_clip_mask);
+    }
+
+    #[test]
     fn detail_fades_out_with_distance_and_multiplies_around_grey() {
         assert!(near(detail_fade(1.0, 0.0, 0.0), 1.0));
         assert!(near(detail_fade(0.0, 2.0, 10.0), 1.0));
@@ -1307,7 +1400,7 @@ mod tests {
         assert!((m - 1.68).abs() < 0.002, "{m}");
         // The table's B channel is the height-correlated albedo: 1 when smooth, lower when rough.
         let lut = crate::build_brdf_lut();
-        let b = |x: usize, y: usize| f32::from(lut.rgba[(y * 32 + x) * 4 + 2]) / 255.0;
+        let b = |x: u32, y: u32| lut.texel(x, y)[2];
         assert!(
             b(31, 0) > 0.95 && b(31, 31) < 0.5 && b(31, 31) > 0.3,
             "{} {}",
@@ -1316,7 +1409,7 @@ mod tests {
         );
         // The A channel is the row's hemispherical average: 1 when smooth, about 0.5 at r 0.9,
         // the same along a row.
-        let a = |x: usize, y: usize| f32::from(lut.rgba[(y * 32 + x) * 4 + 3]) / 255.0;
+        let a = |x: u32, y: u32| lut.texel(x, y)[3];
         assert!(
             a(0, 0) > 0.95 && a(5, 28) > 0.4 && a(5, 28) < 0.6,
             "{} {}",

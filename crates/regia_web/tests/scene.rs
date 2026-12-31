@@ -703,6 +703,154 @@ fn opening_product_after_product_never_runs_out_of_lookup_rows() {
     }
 }
 
+/// A [`LutProduct`] whose plan `spoil` changed into one the renderer cannot show.
+struct SpoiltProduct {
+    product: LutProduct,
+    spoil: Box<dyn Fn(&mut regia_web::seams::ScenePlan)>,
+}
+
+impl ProductModel for SpoiltProduct {
+    fn serial(&self) -> u64 {
+        self.product.serial()
+    }
+
+    fn plan(&self) -> Result<regia_web::seams::ScenePlan, regia_web::WebError> {
+        let mut plan = self.product.plan()?;
+        (self.spoil)(&mut plan);
+        Ok(plan)
+    }
+
+    fn meshes(&self) -> &[regia_viewer_pack::MeshData] {
+        self.product.meshes()
+    }
+
+    fn options(&self) -> Value {
+        self.product.options()
+    }
+
+    fn set_pick(
+        &mut self,
+        group: &str,
+        value: &Value,
+        adjust: bool,
+    ) -> Result<regia_web::seams::PickApplied, regia_web::WebError> {
+        self.product.set_pick(group, value, adjust)
+    }
+
+    fn build(&self, view: &regia_web::seams::ViewValues) -> Result<Value, regia_web::WebError> {
+        self.product.build(view)
+    }
+
+    fn incomplete(&self) -> bool {
+        self.product.incomplete()
+    }
+}
+
+/// Gives the plan `zones` more zones, the material of each made by `material` from the body's.
+fn add_zones(
+    plan: &mut regia_web::seams::ScenePlan,
+    zones: u32,
+    material: impl Fn(u32, regia_web::seams::PlannedMaterial) -> regia_web::seams::PlannedMaterial,
+) {
+    let body = plan.materials["body"].clone();
+    for i in 0..zones {
+        plan.materials
+            .insert(format!("zone {i}"), material(i, body.clone()));
+    }
+}
+
+/// A product whose meshes upload but whose plan the renderer refuses leaves the product on screen, its
+/// materials and its lookup rows as they were.
+#[test]
+fn a_product_with_a_plan_the_renderer_refuses_leaves_the_shown_one() {
+    let Some((mut scene, last)) = lut_scene() else {
+        return;
+    };
+    use regia_web::seams::SceneBackend;
+    type Spoil = Box<dyn Fn(&mut regia_web::seams::ScenePlan)>;
+
+    let with_lut = |mut material: regia_web::seams::PlannedMaterial, entries: Vec<[f32; 3]>| {
+        if let regia_looks::LookMaterial::Metal(metal) = &mut material.look {
+            metal.anodize_lut = Some(entries);
+        }
+        material
+    };
+    let slots = scene.renderer().max_material_slots();
+    let cases: Vec<(&str, &str, Spoil)> = vec![
+        (
+            "more tables than lookup rows",
+            "render_failed",
+            Box::new(move |plan| {
+                add_zones(plan, regia_viewer::LUT_ROWS, |i, m| {
+                    with_lut(m, vec![[i as f32 / 100.0; 3]; 2])
+                });
+            }),
+        ),
+        (
+            "more materials than slots",
+            "render_failed",
+            Box::new(move |plan| add_zones(plan, slots, |_, m| m)),
+        ),
+        (
+            "a table of one entry",
+            "render_failed",
+            Box::new(move |plan| add_zones(plan, 1, |_, m| with_lut(m, vec![[0.5; 3]]))),
+        ),
+        (
+            "a draw without a material",
+            "package_invalid",
+            Box::new(|plan| plan.draws[0].zone = "missing".into()),
+        ),
+        (
+            "a draw without a mesh",
+            "package_invalid",
+            Box::new(|plan| plan.draws[0].mesh = "missing".into()),
+        ),
+        (
+            "a draw nowhere",
+            "render_failed",
+            Box::new(|plan| plan.draws[0].transforms.clear()),
+        ),
+        (
+            "a transform that is not finite",
+            "render_failed",
+            Box::new(|plan| plan.draws[0].transforms[0].translation.x = f32::NAN),
+        ),
+        (
+            "a morph past the number range",
+            "render_failed",
+            Box::new(|plan| {
+                plan.draws[0].morph_weights.insert("huge".into(), 10.0);
+            }),
+        ),
+    ];
+    let before = shown(&mut scene, &last, &LutProduct::new(1, RED.to_vec()));
+    let rows = scene.renderer().lut_rows();
+    let mut failures = Vec::new();
+    for (i, (name, code, spoil)) in cases.into_iter().enumerate() {
+        let mut product = LutProduct::new(10 + i as u64, BLUE.to_vec());
+        product.meshes[0]
+            .morph_targets
+            .push(regia_viewer_pack::MorphTarget {
+                name: "huge".into(),
+                vertices: vec![0],
+                position_deltas: vec![[f32::MAX, 0.0, 0.0]],
+            });
+        let refused = scene.sync_product(&SpoiltProduct { product, spoil }, true);
+        if refused.as_ref().err().map(|e| e.code) != Some(code) {
+            failures.push(format!("{name}: {refused:?}"));
+        }
+        assert_eq!(scene.draw(&square_pose()).expect("draws"), DrawOutcome::Drawn);
+        let changed = differing(&before, &last.borrow());
+        if changed != 0 || scene.renderer().lut_rows() != rows {
+            failures.push(format!("{name}: {changed} pixels of the shown product changed"));
+        }
+        // Each case starts from the shown product, also when the one before lost it.
+        shown(&mut scene, &last, &LutProduct::new(100 + i as u64, RED.to_vec()));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[test]
 fn morph_target_and_bone_scale_change_rendered_pixels_without_new_pipelines() {
     let Some((mut scene, last)) = lut_scene() else {

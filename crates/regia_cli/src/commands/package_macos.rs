@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use super::package_ios;
+
 /// The one macOS target Regia Engine ships: Apple Silicon (ADR-8821 item 1; no Intel, no universal
 /// binary).
 pub const MACOS_TARGET: &str = "aarch64-apple-darwin";
@@ -71,12 +73,17 @@ pub struct BundleInfo {
     pub build_number: u32,
     /// `NSMicrophoneUsageDescription`, present only when the game enables voice chat.
     pub microphone_usage: Option<String>,
+    /// `NSCameraUsageDescription` of the companion handoff. Present only with the handoff, whose
+    /// Bonjour service and local network text go into the bundle with it.
+    pub handoff_camera_usage: Option<String>,
 }
 
 /// A plist value this writer emits.
 enum Value {
     Text(String),
     Bool(bool),
+    /// An array of strings.
+    Texts(Vec<String>),
 }
 
 /// Text that goes into the XML plist: refuses characters XML 1.0 cannot carry (control
@@ -134,10 +141,17 @@ pub fn info_plist(info: &BundleInfo) -> Result<String> {
     keys.insert("LSApplicationCategoryType", Value::Text(GAMES_CATEGORY.into()));
     keys.insert("LSMinimumSystemVersion", Value::Text(MIN_MACOS.into()));
     keys.insert("NSHighResolutionCapable", Value::Bool(true));
-    keys.insert(
-        "NSLocalNetworkUsageDescription",
-        Value::Text(LOCAL_NETWORK_USAGE.into()),
-    );
+    let mut local_network = LOCAL_NETWORK_USAGE.to_owned();
+    if let Some(usage) = &info.handoff_camera_usage {
+        local_network.push(' ');
+        local_network.push_str(package_ios::DEFAULT_HANDOFF_LOCAL_NETWORK_USAGE);
+        keys.insert("NSCameraUsageDescription", Value::Text(usage.clone()));
+        keys.insert(
+            "NSBonjourServices",
+            Value::Texts(vec![package_ios::HANDOFF_BONJOUR_SERVICE.into()]),
+        );
+    }
+    keys.insert("NSLocalNetworkUsageDescription", Value::Text(local_network));
     if let Some(usage) = &info.microphone_usage {
         keys.insert("NSMicrophoneUsageDescription", Value::Text(usage.clone()));
     }
@@ -155,6 +169,14 @@ pub fn info_plist(info: &BundleInfo) -> Result<String> {
             }
             Value::Bool(true) => out.push_str("\t<true/>\n"),
             Value::Bool(false) => out.push_str("\t<false/>\n"),
+            Value::Texts(items) => {
+                out.push_str("\t<array>\n");
+                for text in items {
+                    check_text(key, text)?;
+                    out.push_str(&format!("\t\t<string>{}</string>\n", escape_xml(text)));
+                }
+                out.push_str("\t</array>\n");
+            }
         }
     }
     out.push_str("</dict>\n</plist>\n");
@@ -800,6 +822,7 @@ mod tests {
             short_version: "1.2.3".into(),
             build_number: 42,
             microphone_usage: None,
+            handoff_camera_usage: None,
         }
     }
 
@@ -997,6 +1020,7 @@ mod tests {
             short_version: "0.1.0".into(),
             build_number: 1,
             microphone_usage: None,
+            handoff_camera_usage: None,
         })?;
         let icns = write_icns(&image::DynamicImage::ImageRgba8(image::RgbaImage::new(64, 64)))?;
         assemble_app(&flat, &app, "my-game", &plist, &icns)?;

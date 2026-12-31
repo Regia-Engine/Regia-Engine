@@ -165,10 +165,13 @@ impl Fraction {
         }
     }
 
-    /// Exact order: `self` against `other`.
+    /// Exact order: `self` against `other`. A denominator that is not above 0 (a restored state
+    /// can hold one) reads as the default fraction, 0, so any set of fractions sorts.
     pub fn cmp_exact(&self, other: &Self) -> std::cmp::Ordering {
-        let left = i128::from(self.num) * i128::from(other.den);
-        let right = i128::from(other.num) * i128::from(self.den);
+        let read = |f: &Self| if f.den > 0 { *f } else { Self::default() };
+        let (a, b) = (read(self), read(other));
+        let left = i128::from(a.num) * i128::from(b.den);
+        let right = i128::from(b.num) * i128::from(a.den);
         left.cmp(&right)
     }
 }
@@ -914,5 +917,29 @@ mod tests {
         settings.checkpoints = vec![gate(1, 0.0, vec![2]), gate(2, 50.0, vec![1])];
         settings.laps = 0;
         assert_eq!(settings.validate(), Err(bad("laps_range")));
+    }
+
+    /// `cmp_exact` is a total order over every pair of words a save can hold: the standings sort
+    /// needs one. A denominator that is not above 0 reads as the default fraction, 0.
+    #[test]
+    fn fractions_with_a_bad_denominator_still_order() {
+        let words = [i64::MIN, -3, -1, 0, 1, 2, i64::MAX];
+        let all: Vec<Fraction> = words
+            .iter()
+            .flat_map(|&num| words.iter().map(move |&den| Fraction { num, den }))
+            .collect();
+        for a in &all {
+            for b in &all {
+                assert_eq!(a.cmp_exact(b), b.cmp_exact(a).reverse(), "{a:?} {b:?}");
+                for c in &all {
+                    if a.cmp_exact(b).is_le() && b.cmp_exact(c).is_le() {
+                        assert!(a.cmp_exact(c).is_le(), "{a:?} <= {b:?} <= {c:?}");
+                    }
+                }
+            }
+        }
+        let bad = Fraction { num: 5, den: 0 };
+        assert!(bad.cmp_exact(&Fraction::default()).is_eq());
+        assert!(bad.cmp_exact(&Fraction { num: 1, den: 9 }).is_lt());
     }
 }

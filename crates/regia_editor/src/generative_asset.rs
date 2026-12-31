@@ -33,6 +33,9 @@ pub const INLINE_VALIDATE_MAX_BYTES: u64 = 64 * 1024;
 pub const INLINE_VALIDATE_MAX_SIDE: u32 = 128;
 /// Notification center source identifier for generative asset notices.
 pub const NOTIFICATION_SOURCE: &str = "generative_asset";
+/// `editor.tool_call` budget for a provider start and for each later job poll.
+/// This is `MAX_CALL_TIMEOUT` (10 minutes), not a fixed 120 second deadline.
+const PROVIDER_CALL_TIMEOUT_MS: u64 = 600_000;
 
 type Handler = fn(&mut World, &Value) -> Result<Value, RpcError>;
 
@@ -283,6 +286,17 @@ struct Pending {
     provider: ProviderConfig,
     seed: u64,
     prompt_hash: String,
+    /// A quote asks for an estimate and does not stage a texture.
+    quote: bool,
+}
+
+/// A provider that answered `{"pending": "<job>"}` and has not returned pixels yet.
+#[derive(Clone)]
+struct ProviderJob {
+    id: String,
+    provider: ProviderConfig,
+    seed: u64,
+    prompt_hash: String,
 }
 
 struct Validating {
@@ -302,18 +316,24 @@ pub struct GenerativeSession {
     requested_root: Option<PathBuf>,
     provider: Option<ProviderConfig>,
     pending: Option<Pending>,
+    /// Set when the provider asked the editor to poll a job. Cleared when pixels arrive or the request is dropped.
+    provider_job: Option<ProviderJob>,
+    /// The tick that recorded `provider_job` does not poll it; the next tick does.
+    skip_job_poll: bool,
     validating: Option<Validating>,
     staged: Option<StagedAsset>,
     error: Option<String>,
     history: VecDeque<GenerativeHistoryEntry>,
     next_seq: u64,
+    /// Last provider estimate from `quote`. Display only; start does not send it.
+    quote: Option<crate::agent_usage::QuoteEstimate>,
 }
 
 impl GenerativeSession {
     /// Current workflow phase.
     #[must_use]
     pub fn phase(&self) -> GenerativePhase {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.provider_job.is_some() {
             GenerativePhase::WaitingProvider
         } else if self.validating.is_some() {
             GenerativePhase::Validating
@@ -370,7 +390,10 @@ impl GenerativeSession {
     }
 
     fn is_busy(&self) -> bool {
-        self.pending.is_some() || self.validating.is_some() || self.staged.is_some()
+        self.pending.is_some()
+            || self.provider_job.is_some()
+            || self.validating.is_some()
+            || self.staged.is_some()
     }
 
     fn push_history(&mut self, mut entry: GenerativeHistoryEntry) {
@@ -513,6 +536,9 @@ fn status_json(session: &GenerativeSession, window_open: bool) -> Value {
             "model": provider.model,
         });
     }
+    if let Some(job) = &session.provider_job {
+        result["job"] = json!(job.id);
+    }
     if let Some(staged) = &session.staged {
         result["asset"] = json!({
             "width": staged.width,
@@ -528,6 +554,17 @@ fn status_json(session: &GenerativeSession, window_open: bool) -> Value {
     }
     if let Some(error) = &session.error {
         result["error"] = json!(error);
+    }
+    if let Some(estimate) = &session.quote {
+        let mut object = json!({
+            "amount": estimate.amount.canonical(),
+            "currency": estimate.currency,
+            "text": estimate.sentence(),
+        });
+        if let Some(note) = &estimate.note {
+            object["note"] = json!(note);
+        }
+        result["estimate"] = object;
     }
     result
 }
@@ -704,7 +741,7 @@ fn validate_output_path(root: &Path, result: Value) -> Result<ValidatedOutputPat
 /// validation without risking a frame hitch on a compressed 4K PNG.
 fn peek_png_dimensions(path: &Path) -> Option<(u32, u32)> {
     const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = regia_agent::confined_fs::open(path).ok()?;
     let mut head = [0u8; 24];
     file.read_exact(&mut head).ok()?;
     if head[..8] != PNG_SIG || &head[12..16] != b"IHDR" {
@@ -980,30 +1017,198 @@ fn begin_validation(
     }
 }
 
+/// Stores a quote reply. A `{path, license}` result clears any estimate and is not a failure.
+/// A tool error or a bad `estimate` object is `generative_quote_failed`.
+fn apply_quote(session: &mut GenerativeSession, result: Result<Value, RpcError>) -> Result<(), RpcError> {
+    let rejected = || {
+        bad(
+            "generative_quote_failed",
+            "The provider estimate is missing or not a decimal amount and a 3-letter currency",
+        )
+    };
+    match result {
+        Ok(value) => match crate::agent_usage::read_quote(&value) {
+            crate::agent_usage::QuoteClass::Estimate(estimate) => {
+                session.quote = Some(estimate);
+                session.error = None;
+                Ok(())
+            }
+            crate::agent_usage::QuoteClass::NoEstimate => {
+                session.quote = None;
+                session.error = None;
+                Ok(())
+            }
+            crate::agent_usage::QuoteClass::Malformed => {
+                session.error = Some("generative_quote_failed".to_string());
+                Err(rejected())
+            }
+        },
+        Err(_) => {
+            session.error = Some("generative_quote_failed".to_string());
+            Err(rejected())
+        }
+    }
+}
+
+/// A provider reply is either pixels, an exact pending job, or a refusal.
+enum ClassifiedReply {
+    Job(String),
+    Output(Value),
+    Failed(RpcError),
+}
+
+/// Job ids are a single token: letters, digits and `_` `.` `:` `-`, 1–128 bytes, no `..` and no slash.
+fn valid_job_id(job: &str) -> bool {
+    (1..=128).contains(&job.len())
+        && !job.contains("..")
+        && !job.contains('/')
+        && !job.contains('\\')
+        && job
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+}
+
+/// `{"pending": "<job>"}` with no other field stays waiting. Any other `pending` object is refused
+/// and is not staged. A result with no `pending` field is the path and license the validator reads.
+fn classify_provider_value(result: Result<Value, RpcError>) -> ClassifiedReply {
+    let value = match result {
+        Ok(value) => value,
+        Err(_) => {
+            return ClassifiedReply::Failed(bad("generative_provider_failed", "provider request failed"));
+        }
+    };
+    let Some(obj) = value.as_object() else {
+        return ClassifiedReply::Output(value);
+    };
+    if !obj.contains_key("pending") {
+        return ClassifiedReply::Output(value);
+    }
+    if obj.len() != 1 {
+        return ClassifiedReply::Failed(bad(
+            "generative_bad_output",
+            "a pending reply contains only the pending field",
+        ));
+    }
+    let Some(job) = obj.get("pending").and_then(Value::as_str) else {
+        return ClassifiedReply::Failed(bad("generative_bad_output", "pending must be a job id"));
+    };
+    if !valid_job_id(job) {
+        return ClassifiedReply::Failed(bad(
+            "generative_bad_output",
+            "pending job id must be 1–128 bytes of letters, digits, '_', '.', ':' or '-', with no '..'",
+        ));
+    }
+    ClassifiedReply::Job(job.to_owned())
+}
+
+fn accept_provider_reply(
+    world: &mut World,
+    session: &mut GenerativeSession,
+    provider: ProviderConfig,
+    seed: u64,
+    prompt_hash: String,
+    result: Result<Value, RpcError>,
+) {
+    match classify_provider_value(result) {
+        ClassifiedReply::Job(id) => {
+            session.provider_job = Some(ProviderJob {
+                id,
+                provider,
+                seed,
+                prompt_hash,
+            });
+            session.skip_job_poll = true;
+            session.error = None;
+        }
+        ClassifiedReply::Output(value) => {
+            session.provider_job = None;
+            session.skip_job_poll = false;
+            begin_validation(world, session, provider, seed, prompt_hash, Ok(value));
+        }
+        ClassifiedReply::Failed(error) => {
+            session.provider_job = None;
+            session.skip_job_poll = false;
+            finish_staging(world, session, provider, seed, prompt_hash, Err(error));
+        }
+    }
+}
+
+/// Asks the same tool and method for the recorded job. The prompt is not sent again.
+fn poll_provider_job(world: &mut World, session: &mut GenerativeSession) {
+    if session.skip_job_poll || session.pending.is_some() || session.validating.is_some() {
+        return;
+    }
+    let Some(job) = session.provider_job.clone() else {
+        return;
+    };
+    match regia_agent::call_local(
+        world,
+        "editor.tool_call",
+        json!({
+            "tool": job.provider.tool,
+            "method": job.provider.method,
+            "params": { "job": job.id },
+            "timeout_ms": PROVIDER_CALL_TIMEOUT_MS,
+        }),
+        Some("editor:generative"),
+    ) {
+        LocalReply::Done(result) => {
+            accept_provider_reply(world, session, job.provider, job.seed, job.prompt_hash, result)
+        }
+        LocalReply::Pending(receiver) => {
+            session.pending = Some(Pending {
+                receiver,
+                provider: job.provider,
+                seed: job.seed,
+                prompt_hash: job.prompt_hash,
+                quote: false,
+            });
+        }
+    }
+}
+
 fn poll(world: &mut World, session: &mut GenerativeSession) {
+    // A job recorded on an earlier call is eligible. One recorded below sets the flag again.
+    session.skip_job_poll = false;
     if let Some(pending) = session.pending.take() {
         match pending.receiver.try_recv() {
-            Ok(response) => begin_validation(
-                world,
-                session,
-                pending.provider,
-                pending.seed,
-                pending.prompt_hash,
-                response.result.ok_or_else(|| {
+            Ok(response) => {
+                let result = response.result.ok_or_else(|| {
                     response
                         .error
                         .unwrap_or_else(|| bad("generative_provider_failed", "provider returned no result"))
-                }),
-            ),
+                });
+                if pending.quote {
+                    // The status call already returned. The error string is what the next status reads.
+                    let _ = apply_quote(session, result);
+                } else {
+                    accept_provider_reply(
+                        world,
+                        session,
+                        pending.provider,
+                        pending.seed,
+                        pending.prompt_hash,
+                        result,
+                    );
+                }
+            }
             Err(crossbeam_channel::TryRecvError::Empty) => session.pending = Some(pending),
-            Err(crossbeam_channel::TryRecvError::Disconnected) => finish_staging(
-                world,
-                session,
-                pending.provider,
-                pending.seed,
-                pending.prompt_hash,
-                Err(bad("generative_provider_failed", "provider disconnected")),
-            ),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                if pending.quote {
+                    session.error = Some("generative_quote_failed".to_string());
+                } else {
+                    session.provider_job = None;
+                    session.skip_job_poll = false;
+                    finish_staging(
+                        world,
+                        session,
+                        pending.provider,
+                        pending.seed,
+                        pending.prompt_hash,
+                        Err(bad("generative_provider_failed", "provider disconnected")),
+                    );
+                }
+            }
         }
     }
     if let Some(validating) = session.validating.take() {
@@ -1029,6 +1234,9 @@ fn poll(world: &mut World, session: &mut GenerativeSession) {
                 )),
             ),
         }
+    }
+    if !session.skip_job_poll {
+        poll_provider_job(world, session);
     }
 }
 
@@ -1134,10 +1342,10 @@ fn write_generated_folder(
         let png_tmp = destination.join(format!(".{png_name}.{token}.tmp"));
         let meta_tmp = destination.join(format!(".{meta_name}.{token}.tmp"));
         let write_in_place = || -> Result<(), std::io::Error> {
-            std::fs::write(&png_tmp, png)?;
-            std::fs::write(&meta_tmp, meta_ron)?;
-            std::fs::rename(&png_tmp, &png_dest)?;
-            std::fs::rename(&meta_tmp, &meta_dest)?;
+            regia_agent::confined_fs::write(&png_tmp, png)?;
+            regia_agent::confined_fs::write(&meta_tmp, meta_ron)?;
+            regia_agent::confined_fs::rename(&png_tmp, &png_dest)?;
+            regia_agent::confined_fs::rename(&meta_tmp, &meta_dest)?;
             Ok(())
         };
         let res = write_in_place();
@@ -1164,8 +1372,8 @@ fn write_generated_folder(
                 .ok_or_else(|| std::io::Error::other("missing staging parent"))?,
         )?;
         std::fs::create_dir(&staging)?;
-        std::fs::write(staging.join(&png_name), png)?;
-        std::fs::write(staging.join(&meta_name), meta_ron)?;
+        regia_agent::confined_fs::write(staging.join(&png_name), png)?;
+        regia_agent::confined_fs::write(staging.join(&meta_name), meta_ron)?;
         std::fs::create_dir_all(
             destination
                 .parent()
@@ -1177,7 +1385,7 @@ fn write_generated_folder(
                 "destination exists",
             ));
         }
-        std::fs::rename(&staging, &destination)
+        regia_agent::confined_fs::rename(&staging, &destination)
     };
     let result = publish();
     if staging.is_dir() {
@@ -1283,6 +1491,10 @@ impl EditorCommand for PublishGeneratedAsset {
         let Ok(dir) = regia_core::project_path::resolve_write(&self.root, &self.dir_rel) else {
             return;
         };
+        if let Err(e) = crate::atomic_write::guard_remove(&dir.join(format!("{}.png", self.name))) {
+            tracing::warn!(target: "regia_editor", "undo generative asset {}: {e}", self.asset_rel);
+            return;
+        }
         let mut removed_all = true;
         for file_name in [format!("{}.png", self.name), format!("{}.png.meta", self.name)] {
             let path = dir.join(file_name);
@@ -1295,7 +1507,7 @@ impl EditorCommand for PublishGeneratedAsset {
                         path.display()
                     );
                     removed_all = false;
-                } else if let Err(e) = std::fs::remove_file(&path) {
+                } else if let Err(e) = crate::atomic_write::remove_file(&path) {
                     tracing::warn!(
                         target: "regia_editor",
                         "undo generative asset {}: {e}",
@@ -1477,15 +1689,18 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             Ok(json!({ "revealed": path, "seq": seq }))
         }
         "discard" => {
-            if let Some(pending) = session.pending.take() {
+            session.skip_job_poll = false;
+            if let Some(job) = session.provider_job.take() {
+                // The in-flight poll is the same request. Drop it so the history has one row.
+                session.pending = None;
                 session.push_history(GenerativeHistoryEntry {
                     seq: 0,
                     outcome: HistoryOutcome::Discarded,
-                    provider_tool: pending.provider.tool,
-                    provider_method: pending.provider.method,
-                    model: pending.provider.model,
-                    seed: pending.seed,
-                    prompt_hash: pending.prompt_hash,
+                    provider_tool: job.provider.tool,
+                    provider_method: job.provider.method,
+                    model: job.provider.model,
+                    seed: job.seed,
+                    prompt_hash: job.prompt_hash,
                     license: None,
                     width: None,
                     height: None,
@@ -1494,6 +1709,26 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                     asset_id: None,
                     error_code: None,
                 });
+            } else if let Some(pending) = session.pending.take() {
+                // A quote never staged a texture, so it has no generation history row.
+                if !pending.quote {
+                    session.push_history(GenerativeHistoryEntry {
+                        seq: 0,
+                        outcome: HistoryOutcome::Discarded,
+                        provider_tool: pending.provider.tool,
+                        provider_method: pending.provider.method,
+                        model: pending.provider.model,
+                        seed: pending.seed,
+                        prompt_hash: pending.prompt_hash,
+                        license: None,
+                        width: None,
+                        height: None,
+                        digest: None,
+                        asset_path: None,
+                        asset_id: None,
+                        error_code: None,
+                    });
+                }
             }
             if let Some(validating) = session.cancel_validating() {
                 session.push_history(GenerativeHistoryEntry {
@@ -1532,6 +1767,7 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 });
             }
             session.error = None;
+            session.quote = None;
             Ok(status_json(&session, is_window_open(world)))
         }
         "configure" => {
@@ -1586,12 +1822,12 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                         "model": provider.model,
                         "seed": args.seed,
                     },
-                    "timeout_ms": 120_000,
+                    "timeout_ms": PROVIDER_CALL_TIMEOUT_MS,
                 }),
                 Some("editor:generative"),
             ) {
                 LocalReply::Done(result) => {
-                    begin_validation(world, &mut session, provider, args.seed, hash, result)
+                    accept_provider_reply(world, &mut session, provider, args.seed, hash, result);
                 }
                 LocalReply::Pending(receiver) => {
                     session.pending = Some(Pending {
@@ -1599,6 +1835,60 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                         provider,
                         seed: args.seed,
                         prompt_hash: hash,
+                        quote: false,
+                    });
+                }
+            }
+            Ok(status_json(&session, is_window_open(world)))
+        }
+        "quote" => {
+            let provider = session.provider.clone().ok_or_else(|| {
+                bad(
+                    "generative_no_provider",
+                    "configure an external model provider first",
+                )
+            })?;
+            if session.is_busy() {
+                return Err(bad(
+                    "generative_busy",
+                    "discard or accept the current request first",
+                ));
+            }
+            if session.root.is_none() {
+                return Err(bad("generative_no_project", "open a project"));
+            }
+            let prompt = args
+                .prompt
+                .filter(|p| !p.trim().is_empty() && p.len() <= 4096)
+                .ok_or_else(|| bad("generative_bad_params", "prompt must contain 1–4096 bytes"))?;
+            let hash = blake3::hash(prompt.as_bytes()).to_hex().to_string();
+            // A new quote clears the last error. It does not start generation and does not
+            // drop a previous estimate until the provider answers.
+            session.error = None;
+            match regia_agent::call_local(
+                world,
+                "editor.tool_call",
+                json!({
+                    "tool": provider.tool,
+                    "method": provider.method,
+                    "params": {
+                        "quote": true,
+                        "prompt": prompt,
+                        "model": provider.model,
+                        "seed": args.seed,
+                    },
+                    "timeout_ms": 30_000,
+                }),
+                Some("editor:generative"),
+            ) {
+                LocalReply::Done(result) => apply_quote(&mut session, result)?,
+                LocalReply::Pending(receiver) => {
+                    session.pending = Some(Pending {
+                        receiver,
+                        provider,
+                        seed: args.seed,
+                        prompt_hash: hash,
+                        quote: true,
                     });
                 }
             }
@@ -1679,13 +1969,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.generative_asset",
             tool: "generative_asset",
-            description: "Configure a user model-provider tool, generate a PNG into review staging, inspect, discard or explicitly accept a new source asset (undoable on the global undo stack), or inspect session history and discovered provider tools. No bundled model or credentials.",
+            description: "Configure a user model-provider tool, ask it for a cost estimate, generate a PNG into review staging, inspect, discard or explicitly accept a new source asset (undoable on the global undo stack), or inspect session history and discovered provider tools. No bundled model or credentials. quote does not start generation.",
             params: &[
                 ParamSchema {
                     name: "action",
                     kind: "string",
                     required: false,
-                    description: "status, configure, start, discard, accept, history, providers, reveal, open or close.",
+                    description: "status, configure, quote, start, discard, accept, history, providers, reveal, open or close.",
                 },
                 ParamSchema {
                     name: "tool",
@@ -1742,7 +2032,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "History entry for reveal; it must be an accepted entry.",
                 },
             ],
-            result: "{ state?, phase?, progress?, window_open?, history_count?, configured?, provider?, asset?, error?, path?, asset_id?, reviewer?, entries?, count?, capacity?, providers?, revealed?, seq? }",
+            result: "{ state?, phase?, progress?, window_open?, history_count?, configured?, provider?, asset?, error?, path?, asset_id?, reviewer?, entries?, count?, capacity?, providers?, revealed?, seq?, estimate? }. estimate is {amount, currency, note?, text} from quote.",
             mutating: true,
             permission: Permission::Tools,
         },
@@ -1828,6 +2118,10 @@ pub fn error_recovery_text(code: &str) -> String {
         "generative_not_found" => tr!(
             "ed-generative-asset-recover-not-found",
             "That history entry is gone or was not accepted."
+        ),
+        "generative_quote_failed" => tr!(
+            "ed-generative-asset-recover-quote",
+            "The provider did not return a decimal amount and a 3-letter currency. Generation was not started."
         ),
         _ => tr!(
             "ed-generative-asset-recover-provider",
@@ -1960,6 +2254,15 @@ pub fn show_window(ctx: &egui::Context, world: &mut World) {
     let configured = session.is_some_and(|s| s.provider().is_some());
     let staged = session.and_then(GenerativeSession::staged);
     let session_error = session.and_then(GenerativeSession::error_code);
+    let estimate_view = session.and_then(|s| {
+        s.quote.as_ref().map(|quote| {
+            (
+                quote.amount.canonical(),
+                quote.currency.clone(),
+                quote.note.clone(),
+            )
+        })
+    });
     let staged_digest = staged.map(|s| s.digest.as_str());
     if form.reviewed_digest.as_deref() != staged_digest {
         // A new staged image needs its own review.
@@ -2078,7 +2381,7 @@ pub fn show_window(ctx: &egui::Context, world: &mut World) {
             ] {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&label);
-                    let response = ui.text_edit_singleline(value);
+                    let response = ui.add(crate::controls::floor_text_line(ui, value));
                     crate::a11y_bridge::name_node(&response, &label);
                 });
             }
@@ -2122,6 +2425,38 @@ pub fn show_window(ctx: &egui::Context, world: &mut World) {
                 let drag = ui.add(egui::DragValue::new(&mut form.seed));
                 crate::a11y_audit::named_drag_value(drag, &seed_label, form.seed as f64);
             });
+            if let Some((amount, currency, note)) = &estimate_view {
+                let sentence = match note {
+                    Some(note) => tr!(
+                        "ed-generative-asset-estimate-note",
+                        "The provider estimates { $amount } { $currency }. { $note }",
+                        amount = amount.as_str(),
+                        currency = currency.as_str(),
+                        note = note.as_str()
+                    ),
+                    None => tr!(
+                        "ed-generative-asset-estimate",
+                        "The provider estimates { $amount } { $currency }.",
+                        amount = amount.as_str(),
+                        currency = currency.as_str()
+                    ),
+                };
+                ui.label(sentence);
+            }
+            if crate::agent_parity::action_enabled(
+                ui,
+                configured && !is_busy,
+                &crate::agent_parity::GENERATIVE_QUOTE,
+                None,
+            )
+            .clicked()
+            {
+                action = Some(json!({
+                    "action": "quote",
+                    "prompt": form.prompt,
+                    "seed": form.seed,
+                }));
+            }
             if crate::agent_parity::action_enabled(
                 ui,
                 configured && !is_busy,
@@ -2211,7 +2546,7 @@ pub fn show_window(ctx: &egui::Context, world: &mut World) {
                 ui.horizontal_wrapped(|ui| {
                     let name_label = tr!("ed-generative-asset-new-name", "New asset name");
                     ui.label(&name_label);
-                    let response = ui.text_edit_singleline(&mut form.name);
+                    let response = ui.add(crate::controls::floor_text_line(ui, &mut form.name));
                     crate::a11y_bridge::name_node(&response, &name_label);
                 });
                 let reviewed_label = tr!(
@@ -2619,5 +2954,201 @@ mod tests {
             session.history().next_back().expect("newest").seed,
             (MAX_HISTORY_ENTRIES + 9) as u64
         );
+    }
+
+    #[test]
+    fn generative_quote_shows_the_estimate_and_start_stays_unchanged() {
+        let root = regia_test_utils::TempDir::new("generative_quote");
+        let mut world = world(&root);
+        configure(&mut world);
+        let quoted = handle(
+            &mut world,
+            &json!({"action":"quote","prompt":"stone tiles","seed":17}),
+        )
+        .expect("quote");
+        assert_eq!(quoted["state"], "pending");
+        let answer = world
+            .remove_resource::<Answer>()
+            .expect("provider received quote");
+        assert_eq!(
+            answer.params["params"],
+            json!({"quote":true,"prompt":"stone tiles","model":"user-model","seed":17})
+        );
+        assert_eq!(answer.params["timeout_ms"], 30_000);
+        assert!(answer.reply.send(Ok(json!({
+            "estimate": {"amount":"0.042","currency":"usd","note":"rough"}
+        }))));
+        tick(&mut world);
+        let status = handle(&mut world, &json!({})).expect("status");
+        assert_eq!(status["phase"], "idle");
+        assert_eq!(status["estimate"]["amount"], "0.042");
+        assert_eq!(status["estimate"]["currency"], "USD");
+        assert!(
+            status["estimate"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("The provider estimates")
+        );
+        let started = handle(
+            &mut world,
+            &json!({"action":"start","prompt":"stone tiles","seed":17}),
+        )
+        .expect("start");
+        assert_eq!(started["state"], "pending");
+        let start = world
+            .remove_resource::<Answer>()
+            .expect("provider received start");
+        assert_eq!(
+            start.params["params"],
+            json!({"prompt":"stone tiles","model":"user-model","seed":17})
+        );
+        assert_eq!(start.params["timeout_ms"], PROVIDER_CALL_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn generative_quote_without_an_estimate_still_allows_start() {
+        let root = regia_test_utils::TempDir::new("generative_quote_plain");
+        let path = source(&root);
+        let mut world = world(&root);
+        configure(&mut world);
+        handle(&mut world, &json!({"action":"quote","prompt":"stone"})).expect("quote");
+        let answer = world.remove_resource::<Answer>().expect("quote request");
+        assert!(answer.reply.send(Ok(json!({"path":path,"license":"CC0-1.0"}))));
+        tick(&mut world);
+        let status = handle(&mut world, &json!({})).expect("status");
+        assert!(status.get("estimate").is_none(), "{status}");
+        assert!(status.get("error").is_none(), "{status}");
+        assert_eq!(status["phase"], "idle");
+        let started = handle(&mut world, &json!({"action":"start","prompt":"stone"})).expect("start");
+        assert_eq!(started["state"], "pending");
+    }
+
+    #[test]
+    fn generative_quote_rejects_a_bad_estimate_and_a_tool_error() {
+        let root = regia_test_utils::TempDir::new("generative_quote_bad");
+        let mut world = world(&root);
+        configure(&mut world);
+        handle(&mut world, &json!({"action":"quote","prompt":"stone"})).expect("quote");
+        let answer = world.remove_resource::<Answer>().expect("quote request");
+        assert!(answer.reply.send(Ok(json!({
+            "estimate": {"amount":"1.2.3","currency":"USD"}
+        }))));
+        tick(&mut world);
+        let status = handle(&mut world, &json!({})).expect("status");
+        assert_eq!(status["error"], "generative_quote_failed");
+
+        handle(&mut world, &json!({"action":"discard"})).expect("discard");
+        handle(&mut world, &json!({"action":"quote","prompt":"stone"})).expect("quote again");
+        let answer = world.remove_resource::<Answer>().expect("second quote");
+        assert!(
+            answer
+                .reply
+                .send(Err(bad("generative_provider_failed", "provider failed",)))
+        );
+        tick(&mut world);
+        let status = handle(&mut world, &json!({})).expect("status");
+        assert_eq!(status["error"], "generative_quote_failed");
+        assert_eq!(status["history_count"], 0);
+    }
+
+    /// A `{"pending": job}` reply stays in the provider phase. The next tick polls that job.
+    /// A later path reply stages. The call budget is the tool maximum, not 120 seconds.
+    #[test]
+    fn a_pending_job_is_polled_on_a_later_tick_and_then_stages() {
+        let root = regia_test_utils::TempDir::new("generative_pending_job");
+        let path = source(&root);
+        let mut world = world(&root);
+        configure(&mut world);
+        let started = handle(
+            &mut world,
+            &json!({"action":"start","prompt":"stone tiles","seed":17}),
+        )
+        .expect("start");
+        assert_eq!(started["state"], "pending");
+        assert_eq!(started["phase"], "provider");
+        let first = world
+            .remove_resource::<Answer>()
+            .expect("provider received the start");
+        assert_eq!(first.params["timeout_ms"], PROVIDER_CALL_TIMEOUT_MS);
+        assert_ne!(first.params["timeout_ms"], 120_000);
+        assert_eq!(
+            first.params["params"],
+            json!({"prompt":"stone tiles","model":"user-model","seed":17})
+        );
+        assert!(first.reply.send(Ok(json!({"pending":"job-9"}))));
+        tick(&mut world);
+        assert!(
+            world.get_resource::<Answer>().is_none(),
+            "the tick that records the job does not poll it"
+        );
+        let waiting = handle(&mut world, &json!({})).expect("status polls the job");
+        assert_eq!(waiting["state"], "pending");
+        assert_eq!(waiting["phase"], "provider");
+        assert_eq!(waiting["job"], "job-9");
+        assert!(waiting.get("asset").is_none(), "a pending job is not staged");
+        let poll = world.remove_resource::<Answer>().expect("the later tick polls");
+        assert_eq!(poll.params["params"], json!({"job":"job-9"}));
+        assert!(poll.params["params"].get("prompt").is_none());
+        assert_eq!(poll.params["timeout_ms"], PROVIDER_CALL_TIMEOUT_MS);
+        assert_eq!(poll.params["tool"], "local-provider");
+        assert_eq!(poll.params["method"], "texture.generate");
+        tick(&mut world);
+        tick(&mut world);
+        assert!(
+            world.get_resource::<Answer>().is_none(),
+            "a poll already in flight is not sent again"
+        );
+        assert_eq!(
+            handle(&mut world, &json!({})).expect("still waiting")["state"],
+            "pending"
+        );
+        assert!(poll.reply.send(Ok(json!({"pending":"job-10"}))));
+        tick(&mut world);
+        assert!(
+            world.get_resource::<Answer>().is_none(),
+            "a new job id waits one tick"
+        );
+        let again = handle(&mut world, &json!({})).expect("polls the new id");
+        assert_eq!(again["job"], "job-10");
+        assert_eq!(again["state"], "pending");
+        let poll = world.remove_resource::<Answer>().expect("job-10 poll");
+        assert_eq!(poll.params["params"], json!({"job":"job-10"}));
+        assert!(poll.reply.send(Ok(json!({"path": path, "license": "CC0-1.0"}))));
+        tick(&mut world);
+        let staged = handle(&mut world, &json!({})).expect("staged");
+        assert_eq!(staged["state"], "staged");
+        assert_eq!(staged["phase"], "staged");
+        assert!(staged.get("job").is_none(), "a finished job leaves the status");
+        assert_eq!(staged["asset"]["width"], 1);
+    }
+
+    /// A pending object with another field, or a job id that is not one token, is not staged.
+    #[test]
+    fn a_pending_reply_with_extra_fields_or_a_bad_job_id_is_not_staged() {
+        let bad = [
+            json!({"pending":"job-9","path":".regia/generative/provider.png"}),
+            json!({"pending":"../job"}),
+            json!({"pending":"a/b"}),
+            json!({"pending":"a\\b"}),
+            json!({"pending":""}),
+            json!({"pending":"job 9"}),
+            json!({"pending": 1}),
+        ];
+        for reply in bad {
+            let root = regia_test_utils::TempDir::new("generative_pending_bad");
+            let _path = source(&root);
+            let mut world = world(&root);
+            configure(&mut world);
+            handle(&mut world, &json!({"action":"start","prompt":"stone"})).expect("start");
+            let answer = world.remove_resource::<Answer>().expect("request");
+            assert!(answer.reply.send(Ok(reply)));
+            tick(&mut world);
+            let status = handle(&mut world, &json!({})).expect("failed");
+            assert_eq!(status["state"], "failed", "{status}");
+            assert_eq!(status["error"], "generative_bad_output");
+            assert!(status.get("job").is_none());
+            assert!(status.get("asset").is_none());
+            assert!(!root.join("assets").exists());
+        }
     }
 }

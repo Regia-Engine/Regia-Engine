@@ -14,6 +14,9 @@
 //!   no unsaved edits, otherwise show its Reload / Keep mine / Save as prompt
 //!   (`crate::utility_editor::on_file_changed`, ADR-8691).
 //!
+//! A [`MediaWatcher`] runs beside the cooker and keeps the project's media catalog up to date
+//! (ADR-16868); media that went missing is told in a notification, never relinked.
+//!
 //! The status line shows the latest [`AssetWatchStatus`] entry ("reloaded X in 120 ms" /
 //! "cook error in Y: …"); agents read the same through `assets.watch_status`. Agents answer the
 //! changed-on-disk prompt with `editor.level_reload_resolve { choice }` ([`methods`], ADR-7747).
@@ -25,6 +28,7 @@ use std::time::Instant;
 
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_asset::media_catalog::watch::{MediaWatchEvent, MediaWatcher};
 use regia_asset::{
     AssetWatchStatus, ReloadMessage, SourceKind, WatchEntry, WatchOutcome, apply_reload_messages,
     display_path,
@@ -35,6 +39,7 @@ use serde_json::{Value, json};
 
 use crate::command::UndoStack;
 use crate::level_io::{self, OpenLevel};
+use crate::notifications::{NotificationLevel, Notifications};
 
 /// Turns live asset reload on for projects opened in this world ([`crate::project::open_project`]
 /// starts the watcher when present and enabled). The editor binary inserts it unless
@@ -60,6 +65,9 @@ impl LiveAssetReload {
 pub struct EditorAssetWatch {
     _cooker: LiveCooker,
     rx: Mutex<Receiver<ReloadMessage>>,
+    /// `None` when its watcher did not start; the catalog is then only scanned on request.
+    _media: Option<MediaWatcher>,
+    media_rx: Mutex<Receiver<MediaWatchEvent>>,
     project_root: PathBuf,
 }
 
@@ -92,9 +100,15 @@ pub fn start_asset_watch(world: &mut World, project_root: &Path) -> Result<(), S
     status.roots = cooker.roots().to_vec();
     status.debounce_ms = cooker.quiet().as_millis() as u64;
     tracing::info!(target: "regia_editor", roots = ?cooker.roots(), "live asset reload on");
+    let (media_tx, media_rx) = std::sync::mpsc::channel();
+    let media = MediaWatcher::spawn(project_root, media_tx)
+        .inspect_err(|e| tracing::warn!(target: "regia_editor", "media catalog watcher: {e}"))
+        .ok();
     world.insert_resource(EditorAssetWatch {
         _cooker: cooker,
         rx: Mutex::new(rx),
+        _media: media,
+        media_rx: Mutex::new(media_rx),
         project_root: project_root.to_path_buf(),
     });
     Ok(())
@@ -107,6 +121,7 @@ pub fn pump_asset_watch(edit: &mut World, play: Option<&mut World>) -> usize {
     crate::fast_iterate::observe(edit);
     // Launched-game IDE code watch (spec 20 § 7.1, ADR-14453): debounced source saves and trigger file.
     crate::launch_code_watch::pump_launch_code_watch(edit);
+    pump_media_watch(edit);
     let messages: Vec<ReloadMessage> = match edit.get_resource::<EditorAssetWatch>() {
         Some(watch) => match watch.rx.lock() {
             Ok(rx) => rx.try_iter().collect(),
@@ -163,6 +178,44 @@ pub fn pump_asset_watch(edit: &mut World, play: Option<&mut World>) -> usize {
         }
     }
     count
+}
+
+/// Posts a notification for each media scan that found new losses, and for a catalog that does not
+/// load or save.
+fn pump_media_watch(world: &mut World) {
+    let events: Vec<MediaWatchEvent> = match world.get_resource::<EditorAssetWatch>() {
+        Some(watch) => match watch.media_rx.lock() {
+            Ok(rx) => rx.try_iter().collect(),
+            Err(_) => return,
+        },
+        None => return,
+    };
+    for event in events {
+        note_media_event(world, &event);
+    }
+}
+
+fn note_media_event(world: &mut World, event: &MediaWatchEvent) {
+    let (level, text) = match event {
+        MediaWatchEvent::Scanned { report, .. } => match report.missing.as_slice() {
+            [] => return,
+            [one] => (
+                NotificationLevel::Warning,
+                format!("Missing media: {one}. assets.media_relink finds a moved file."),
+            ),
+            [first, rest @ ..] => (
+                NotificationLevel::Warning,
+                format!(
+                    "Missing media: {first} and {} more. assets.media_relink finds moved files.",
+                    rest.len()
+                ),
+            ),
+        },
+        MediaWatchEvent::Failed(error) => (NotificationLevel::Error, format!("Media catalog: {error}")),
+    };
+    world
+        .get_resource_or_insert_with(Notifications::default)
+        .post(level, "media_catalog", &text);
 }
 
 fn shown(world: &World, path: &Path) -> String {
@@ -400,6 +453,27 @@ fn on_prefab_changed(world: &mut World, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_media_loss_posts_one_warning_and_a_quiet_scan_none() {
+        let mut world = World::new();
+        let mut report = regia_asset::media_catalog::ScanReport::default();
+        note_media_event(
+            &mut world,
+            &MediaWatchEvent::Scanned {
+                report: report.clone(),
+                missing: 3,
+            },
+        );
+        assert!(world.get_resource::<Notifications>().is_none());
+        report.missing = vec!["assets/a.png".into(), "assets/b.png".into()];
+        note_media_event(&mut world, &MediaWatchEvent::Scanned { report, missing: 5 });
+        let center = world.resource::<Notifications>();
+        let note = center.history().next_back().expect("posted");
+        assert_eq!(center.len(), 1);
+        assert_eq!(note.level, NotificationLevel::Warning);
+        assert!(note.text.contains("assets/a.png and 1 more"), "{}", note.text);
+    }
 
     #[test]
     fn same_file_compares_through_symlinks_and_text() {

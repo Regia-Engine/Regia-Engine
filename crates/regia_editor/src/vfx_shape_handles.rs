@@ -49,9 +49,9 @@ const CIRCLE_SEGMENTS: usize = 32;
 /// What a handle edits: one init-module parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShapeHandleKind {
-    /// Sphere `radius_max`.
+    /// Sphere or ring `radius_max`.
     RadiusMax,
-    /// Sphere `radius_min`.
+    /// Sphere or ring `radius_min`.
     RadiusMin,
     /// Box `half_x`.
     HalfX,
@@ -128,6 +128,10 @@ fn local_points(shape: &ShapeDef) -> Vec<(ShapeHandleKind, Vec3)> {
             (ShapeHandleKind::RadiusMax, Vec3::X * radius.max),
             (ShapeHandleKind::RadiusMin, Vec3::Y * radius.min),
         ],
+        ShapeDef::Ring { radius } => vec![
+            (ShapeHandleKind::RadiusMax, Vec3::X * radius.max),
+            (ShapeHandleKind::RadiusMin, Vec3::Y * radius.min),
+        ],
         ShapeDef::Box { half_extents, .. } => vec![
             (ShapeHandleKind::HalfX, Vec3::X * half_extents.0),
             (ShapeHandleKind::HalfY, Vec3::Y * half_extents.1),
@@ -178,8 +182,12 @@ pub fn resized(shape: &ShapeDef, object: Affine3A, kind: ShapeHandleKind, point:
         return None;
     }
     let value = match (shape, kind) {
-        (ShapeDef::Sphere { radius, .. }, ShapeHandleKind::RadiusMax) => local.x.max(radius.min).max(0.0),
-        (ShapeDef::Sphere { radius, .. }, ShapeHandleKind::RadiusMin) => local.y.min(radius.max).max(0.0),
+        (ShapeDef::Sphere { radius, .. } | ShapeDef::Ring { radius }, ShapeHandleKind::RadiusMax) => {
+            local.x.max(radius.min).max(0.0)
+        }
+        (ShapeDef::Sphere { radius, .. } | ShapeDef::Ring { radius }, ShapeHandleKind::RadiusMin) => {
+            local.y.min(radius.max).max(0.0)
+        }
         (ShapeDef::Box { .. }, ShapeHandleKind::HalfX) => local.x.max(0.0),
         (ShapeDef::Box { .. }, ShapeHandleKind::HalfY) => local.y.max(0.0),
         (ShapeDef::Box { .. }, ShapeHandleKind::HalfZ) => local.z.max(0.0),
@@ -212,8 +220,8 @@ fn circle(out: &mut Vec<(Vec3, Vec3)>, center: Vec3, axis: usize, radius: f32) {
 }
 
 /// The wireframe of `shape` in its local frame: a sphere's three great circles at each nonzero
-/// radius, a box's twelve edges, a cone's two length discs and four apex-to-rim lines. Empty for a
-/// point or a mesh.
+/// radius, a ring's circle at each nonzero radius, a box's twelve edges, a cone's two length discs
+/// and four apex-to-rim lines. Empty for a point or a mesh.
 #[must_use]
 pub fn wire_segments(shape: &ShapeDef) -> Vec<(Vec3, Vec3)> {
     let mut out = Vec::new();
@@ -224,6 +232,13 @@ pub fn wire_segments(shape: &ShapeDef) -> Vec<(Vec3, Vec3)> {
                     for axis in 0..3 {
                         circle(&mut out, Vec3::ZERO, axis, r);
                     }
+                }
+            }
+        }
+        ShapeDef::Ring { radius } => {
+            for r in [radius.max, radius.min] {
+                if r > 0.0 {
+                    circle(&mut out, Vec3::ZERO, 2, r);
                 }
             }
         }
@@ -279,7 +294,7 @@ fn carries(world: &World, entity: Entity) -> bool {
 }
 
 /// Whether the shape handles show on `entity`: an effect is open, the switch is on, the selected
-/// emitter's shape has handles (a sphere, box or cone), and the entity is live and not owned by the
+/// emitter's shape has handles (a sphere, ring, box or cone), and the entity is live and not owned by the
 /// DCC feed.
 #[must_use]
 pub fn handles_show(world: &World, entity: Entity) -> bool {
@@ -544,6 +559,7 @@ fn shape_name(shape: &ShapeDef) -> &'static str {
         ShapeDef::Sphere { .. } => "sphere",
         ShapeDef::Box { .. } => "box",
         ShapeDef::Cone { .. } => "cone",
+        ShapeDef::Ring { .. } => "ring",
         ShapeDef::MeshSurface { .. } => "mesh_surface",
         ShapeDef::SkinnedMesh { .. } => "skinned_mesh",
     }

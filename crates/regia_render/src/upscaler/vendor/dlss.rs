@@ -736,6 +736,7 @@ fn binding_for(vendor: VendorUpscaler, device: &wgpu::Device) -> Box<dyn GpuBind
     match vendor {
         VendorUpscaler::Dlss => Box::new(DlssNgx::for_device(device)),
         VendorUpscaler::Xess => Box::new(super::xess::Xess::for_device(device)),
+        VendorUpscaler::MetalFx => Box::new(super::metalfx::MetalFx::for_device(device)),
     }
 }
 
@@ -800,9 +801,11 @@ impl FrameVendor {
         queue: &wgpu::Queue,
         size: (u32, u32),
     ) -> Result<wgpu::TextureView, UpscaleError> {
+        let usage = output_usage(self.selected);
         if let Some((texture, view)) = self.output.as_ref()
             && texture.width() == size.0
             && texture.height() == size.1
+            && texture.usage() == usage
         {
             return Ok(view.clone());
         }
@@ -818,10 +821,7 @@ impl FrameVendor {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
+            usage,
             view_formats: &[],
         });
         // wgpu zero-fills a texture before its first read unless wgpu itself wrote it, and NGX's
@@ -973,6 +973,19 @@ impl FrameVendor {
     }
 }
 
+/// The usages of the slot's output texture. MetalFX's temporal scaler also asks for a render
+/// target ([`super::metalfx`]); the other runtimes write through a storage binding.
+fn output_usage(vendor: Option<VendorUpscaler>) -> wgpu::TextureUsages {
+    let common = wgpu::TextureUsages::STORAGE_BINDING
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST;
+    match vendor {
+        Some(VendorUpscaler::MetalFx) => common | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        _ => common,
+    }
+}
+
 /// The zero-fill of a vendor output texture of `size` (`Rgba16Float`, 8 bytes a texel): its byte
 /// count and row pitch, or a backend error, so the frame falls back to the built-in upscaler, for a
 /// size the device cannot hold or whose fill does not fit the arithmetic.
@@ -997,6 +1010,20 @@ fn output_zero_fill(size: (u32, u32), max_dimension: u32) -> Result<(usize, u32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only MetalFX's output is a render target; the DLSS and XeSS outputs keep their usages.
+    #[test]
+    fn only_the_metalfx_output_is_a_render_target() {
+        for vendor in VendorUpscaler::ALL {
+            let usage = output_usage(Some(vendor));
+            assert!(usage.contains(output_usage(None)), "{vendor:?}");
+            assert_eq!(
+                usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+                vendor == VendorUpscaler::MetalFx,
+                "{vendor:?}"
+            );
+        }
+    }
 
     /// Audit wave 5 (upscalers M1, L3): an output the device cannot hold is a backend error (the
     /// frame then falls back), never an overflow or a panic; an ordinary one keeps its layout.

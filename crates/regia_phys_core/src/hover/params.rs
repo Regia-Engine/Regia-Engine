@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Hover class data and the independently tunable axis-spring family.
 
+use super::policy::{HoverClassRange, HoverPolicy};
 use crate::float::{det_clamp, det_min};
 use crate::hash::Mix;
 use crate::motion::TerrainWallParams;
@@ -132,15 +133,19 @@ impl HoverClass {
     pub fn omega_blend(&self, drive: f32) -> f32 {
         self.omega_spin + (self.omega_turn - self.omega_spin) * det_clamp(drive, 0.0, 1.0)
     }
-    pub(super) fn valid(self) -> bool {
-        self.to_array().iter().all(|v| v.is_finite())
-            && self.altitude > 0.0
-            && self.veloc_forward >= 0.0
-            && self.veloc_reverse >= 0.0
-            && self.veloc_strafe >= 0.0
-            && self.accel_thrust >= 0.0
-            && self.accel_brake >= 0.0
-            && self.accel_jump >= 0.0
+    pub(super) fn valid(self, range: HoverClassRange) -> bool {
+        let signs = range == HoverClassRange::AnyFinite
+            || [
+                self.veloc_forward,
+                self.veloc_reverse,
+                self.veloc_strafe,
+                self.accel_thrust,
+                self.accel_brake,
+                self.accel_jump,
+            ]
+            .iter()
+            .all(|v| *v >= 0.0);
+        self.to_array().iter().all(|v| v.is_finite()) && self.altitude > 0.0 && signs
     }
 }
 impl StateHash for HoverClass {
@@ -181,6 +186,8 @@ impl DetState for HoverClass {
 pub struct HoverParams {
     /// Floating-point environment and execution mode.
     pub mode: Mode,
+    /// Opt-in edge rules; the default keeps the behavior described above.
+    pub policy: HoverPolicy,
     /// Terrain wall family used after position integration.
     pub wall: TerrainWallParams,
     /// Optional effective movement settings; the saved state keeps its original class block.
@@ -314,6 +321,7 @@ impl Default for HoverParams {
     fn default() -> Self {
         Self {
             mode: Mode::Strict,
+            policy: HoverPolicy::default(),
             wall: TerrainWallParams::default(),
             class_override: None,
             tick_hz: 60.0,
@@ -463,7 +471,9 @@ impl HoverParams {
         .all(|x| x.is_finite());
         let wall = &self.wall;
         finite
-            && self.class_override.is_none_or(HoverClass::valid)
+            && self
+                .class_override
+                .is_none_or(|class| class.valid(self.policy.class_range))
             && self.tick_hz > 0.0
             && self.dt().is_finite()
             && self.craft_max_speed > 0.0
@@ -494,7 +504,7 @@ impl HoverParams {
 }
 impl StateHash for HoverParams {
     fn hash_into(&self, m: &mut Mix) {
-        u8::from(self.mode == Mode::Fast).hash_into(m);
+        self.policy.encode(self.mode).hash_into(m);
         self.wall.hash_into(m);
         self.class_override.hash_into(m);
         self.tick_hz.hash_into(m);
@@ -565,7 +575,7 @@ impl DetState for HoverParams {
     const STATE_TAG: [u8; 8] = *b"hoverpar";
     const STATE_VERSION: u32 = 1;
     fn save(&self, w: &mut DetWriter) {
-        w.u8(u8::from(self.mode == Mode::Fast));
+        w.u8(self.policy.encode(self.mode));
         self.wall.save(w);
         w.bool(self.class_override.is_some());
         if let Some(class) = self.class_override {
@@ -635,13 +645,10 @@ impl DetState for HoverParams {
         w.f32(self.lookahead_samples);
     }
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
-        let mode = match r.u8()? {
-            0 => Mode::Strict,
-            1 => Mode::Fast,
-            _ => return Err(DetStateError::bad_value("hover mode")),
-        };
+        let (mode, policy) = HoverPolicy::decode(r.u8()?)?;
         Ok(Self {
             mode,
+            policy,
             wall: TerrainWallParams::load(r)?,
             class_override: if r.bool()? {
                 Some(HoverClass::load(r)?)

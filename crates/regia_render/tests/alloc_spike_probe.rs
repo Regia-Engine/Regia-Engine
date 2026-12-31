@@ -74,7 +74,21 @@ struct Probe;
 thread_local! {
     /// This thread's tag: `None` for threads not counted, 0 for the drawing thread, 1.. for the
     /// encode workers.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TAG: Cell<Option<u8>> = const { Cell::new(None) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 /// Allocations of the counted threads.

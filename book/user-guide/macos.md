@@ -9,9 +9,7 @@ games you build with Regia Engine package as an arm64 `.app` inside a `.dmg`. Th
 no universal binary. Until the Apple Developer account exists, packages are ad-hoc signed and not
 notarized: players approve the app once (see [Installing an unsigned game](#installing-an-unsigned-game)).
 
-The Mac pass for each release candidate is recorded in its report. For v0.1.22 on an Apple M5 (32 GB,
-macOS 26.6, Metal 4) with Homebrew `rustc` 1.99.1, the whole workspace built and 4979 of 5006 test cases
-passed (472 test binaries, 38 ignored). The current list of Metal failures is in the newest Mac pass report.
+Known problems on macOS are listed in each release's notes.
 
 ## Check the Mac
 
@@ -206,8 +204,8 @@ bundle (ADR-10151). No setup and no early call in `main` are needed. To try it: 
 
 ## Not verified on macOS
 
-Frame-rate budgets, Vulkan SPIR-V validation, SpaceMouse (the `hid` backend has no macOS
-implementation), Steam, audio devices, the Android and Windows builds from a Mac, and a launch on
+Frame-rate budgets, Vulkan SPIR-V validation, axes and buttons of a physical
+[SpaceMouse](spacemouse.md#macos-input-monitoring), Steam, audio devices, the Android and Windows builds from a Mac, and a launch on
 macOS 13 (the minimum is set, not yet tested on that release).
 
 For the rest of the platform story see [Android](android.md) and [Steam Deck](steam-deck.md); the

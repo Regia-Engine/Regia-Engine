@@ -108,11 +108,11 @@ fn device_identity(device: &RenderDevice) -> Option<usize> {
         Some(identity(&*guard))
     }
     match device.adapter.get_info().backend {
-        #[cfg(any(target_os = "linux", windows, target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows))]
         wgpu::Backend::Vulkan => address::<hal::api::Vulkan>(&device.device),
         #[cfg(windows)]
         wgpu::Backend::Dx12 => address::<hal::api::Dx12>(&device.device),
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         wgpu::Backend::Metal => address::<hal::api::Metal>(&device.device),
         _ => None,
     }

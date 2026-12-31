@@ -333,6 +333,8 @@ pub struct ValidationConfig {
     pub texture_power_of_two: bool,
     /// Most triangles one mesh may have.
     pub mesh_triangle_budget: u64,
+    /// Most bones one skin or skeleton may have. The default is the renderer's joint limit per skin.
+    pub mesh_bone_budget: u32,
     /// Longest allowed asset path in bytes.
     pub max_path_len: usize,
 }
@@ -343,6 +345,7 @@ impl Default for ValidationConfig {
             max_texture_dimension: 4096,
             texture_power_of_two: false,
             mesh_triangle_budget: 200_000,
+            mesh_bone_budget: 256,
             max_path_len: 200,
         }
     }

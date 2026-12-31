@@ -104,6 +104,7 @@ pub struct SplinePoint {
 | `spline.edit` | edit_scene | `{ entity, ops: [insert {index, point} \| remove {index} \| move {index, position} \| set_mode {index, mode} \| set_value {index, attr, value}] }` | `{ length, points }` |
 | `spline.sample` | read | `{ entity, at: [distance_m...] \| count: n, world?: bool }` | samples |
 | `spline.closest` | read | `{ entity, point: [x,y,z] }` | the `ClosestHit` |
+| `spline.bspline_eval` | read | `{ degree, points, knots?, at?: [u...] \| count?: n }` | `{ degree, domain, knots, samples: [{ u, span, position }] }` (§ 2.5) |
 
 Errors (answered as `F0002`, or `F0003` for an unknown entity, with `data.reason` = the code; lowercase, listed on the page; a row in
 `book/COVERAGE.md` covers every `spline.*` method): `not_a_spline`, `spline_index_out_of_range`, `spline_attr_unknown`, `spline_too_many_points`. Edits are undoable in
@@ -133,6 +134,27 @@ path (`regia_scene::Shape`), check-formats name `shape`, migrator `Shape::migrat
 lower bound outside (it can understate the true distance, e.g. 9 vs about 12.7 at (10, 10, 0) for a unit cube)), `aabb(transform)`. Region values use the signed distance with the entity's `GlobalTransform` (non-
 uniform scale: distance computed in local space and scaled by the smallest axis scale, documented as approximate).
 Agent: shapes are edited through the generic `scene.*` component methods; the editor draws them as wire volumes.
+
+### 2.5 Clamped B-splines (`regia_scene::bspline`, ADR-16008)
+
+The `Spline` component is Hermite-based (§ 2.1), so it passes through its control points. Curves imported from CAD
+data or other tools are often clamped B-splines instead. `ClampedBSpline` evaluates them: degree `p` from 1 to 5,
+`n + 1` control points with `n >= p` (at most the spline point limit), and a knot vector of `n + p + 2` finite,
+non-decreasing values. The first `p + 1` knots and the last `p + 1` knots are equal and the interior knots lie strictly
+between them. `ClampedBSpline::uniform` builds the clamped knot vector with evenly spaced interior knots on `[0, 1]`.
+
+- Evaluation is de Boor's algorithm in `f64`. The span is the largest `k` in `p..=n` with `knots[k] <= u`, so
+  `u = end` uses the last non-empty span.
+- `at(u)` clamps `u` to the domain `[knots[p], knots[n + 1]]`; a NaN reads as the start.
+- Each round blends `(1 - a) * left + a * right`. At either end every round has `a` equal to 0 or 1, so `at(start)`
+  equals the first control point and `at(end)` the last one exactly (a `-0.0` coordinate may come back as `0.0`).
+- The constructor refuses a bad curve with one code per rule, checked in this order: `bspline_degree`,
+  `bspline_point_count`, `bspline_knot_count`, `bspline_non_finite`, `bspline_knots_decreasing`,
+  `bspline_not_clamped`.
+
+`spline.bspline_eval` (§ 2.3) exposes the evaluator to agents. It is read-only and needs no entity. `at` takes
+parameter values, `count` takes evenly spaced samples over the domain (default 2: the two ends), and each sample reports
+the clamped `u`, the span and the position.
 
 ## 3. Polygons (`regia_procgen::polygon`)
 
@@ -362,6 +384,11 @@ Unit tests (`regia_scene` spline, `regia_procgen` polygon and nodes; no GPU):
     after a bake; with `[procgen] terrain_edits` off (or `allow_terrain_edits` false) the run fails with
     `terrain_edits_not_allowed` and the terrain is untouched.
 14. Shape: `signed_distance` of box, sphere and capsule matches analytic values at 1 000 seeded points within 1e-5 m.
+15. Clamped B-spline ends (§ 2.5, `crates/regia_scene/tests/bspline_ends.rs`): for degrees 1 to 5, with uniform and
+    non-uniform knots and a shifted domain, `at(start)` equals the first control point and `at(end)` the last one
+    exactly, and the span at the end is the last non-empty one. The Hermite `Spline` passes the same check at
+    parameter 0 and 1, open and closed, and at distance 0 and `length()` (`spline_ends.rs`). A distance at or past
+    `length()` is the end of the curve, so the `f32` length never lands short of the last control point.
 
 Acceptance (sample level `samples/procgen_roads`): a road network of three roads with one crossing and one T, curbs from
 `out_edges`, markings, a fence along a field polygon built by `polygon.cut`, rocks scattered with `road.exclusion` removing

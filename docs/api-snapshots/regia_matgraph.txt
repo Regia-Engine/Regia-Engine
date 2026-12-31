@@ -4,6 +4,8 @@ COMPILE_ERROR_CODES	pub const COMPILE_ERROR_CODES: [&str; 8]
 COMPILE_ERROR_CODES	pub use compile::COMPILE_ERROR_CODES
 COOKED_MATGRAPH_TYPE_PATH	pub const COOKED_MATGRAPH_TYPE_PATH: &str
 COOKED_MATGRAPH_VERSION	pub const COOKED_MATGRAPH_VERSION: u32
+COOKED_PARTICLE_GRAPH_TYPE_PATH	pub const COOKED_PARTICLE_GRAPH_TYPE_PATH: &str
+COOKED_PARTICLE_GRAPH_VERSION	pub const COOKED_PARTICLE_GRAPH_VERSION: u32
 CacheStats	pub struct CacheStats { pub hits: u64, pub misses: u64, pub entries: usize }
 CacheStats impl Clone	derive(Clone)
 CacheStats impl Copy	derive(Copy)
@@ -57,7 +59,7 @@ CompileErrors impl Debug	derive(Debug)
 CompileErrors impl Eq	derive(Eq)
 CompileErrors impl Error	derive(Error)
 CompileErrors impl PartialEq	derive(PartialEq)
-CompiledGraph	pub struct CompiledGraph { pub wgsl: Arc<str>, pub vertex_wgsl: Option<Arc<str>>, pub uses_uv1: bool, pub uses_time: bool, pub key: u64, pub graph_hash: u64, pub switches: BTreeMap<String, bool>, pub params: Vec<ParamSlot>, pub textures: Vec<TextureSlot>, pub node_types: BTreeMap<String, ValueType>, pub lowered_nodes: usize, pub function_calls: usize, pub shared_param_sets: Vec<SharedParamSetUse>, pub shared_params: Vec<SharedParamSlot>, pub warnings: Vec<String> }
+CompiledGraph	pub struct CompiledGraph { pub domain: GraphDomain, pub wgsl: Arc<str>, pub vertex_wgsl: Option<Arc<str>>, pub uses_uv1: bool, pub uses_time: bool, pub key: u64, pub graph_hash: u64, pub switches: BTreeMap<String, bool>, pub params: Vec<ParamSlot>, pub textures: Vec<TextureSlot>, pub node_types: BTreeMap<String, ValueType>, pub lowered_nodes: usize, pub function_calls: usize, pub shared_param_sets: Vec<SharedParamSetUse>, pub shared_params: Vec<SharedParamSlot>, pub warnings: Vec<String> }
 CompiledGraph	pub use compile::CompiledGraph
 CompiledGraph impl Clone	derive(Clone)
 CompiledGraph impl Debug	derive(Debug)
@@ -69,7 +71,7 @@ ComposedLayerStack	pub struct ComposedLayerStack { pub graph: MaterialGraph, pub
 ComposedLayerStack impl Clone	derive(Clone)
 ComposedLayerStack impl Debug	derive(Debug)
 ComposedLayerStack impl PartialEq	derive(PartialEq)
-CookedGraphError	pub enum CookedGraphError { Compile(CompileErrors), Instance(InstanceError), Postcard(postcard::Error), NewerVersion { found: u32 }, ParamSlots(usize), TextureSlot(u8), BadValue(&'static str) }
+CookedGraphError	pub enum CookedGraphError { Compile(CompileErrors), Instance(InstanceError), Postcard(postcard::Error), NewerVersion { found: u32 }, ParamSlots(usize), TextureSlot(u8), BadValue(&'static str), UnknownTier(String), DuplicateTier(String), UnknownLevel(String), BadBranch { level: String, index: u32 }, Scheme(String) }
 CookedGraphError impl Debug	derive(Debug)
 CookedGraphError impl Error	derive(Error)
 CookedGraphTexture	pub struct CookedGraphTexture { pub slot: u8, pub srgb: bool, pub image: Option<AssetId>, pub path: String }
@@ -78,17 +80,46 @@ CookedGraphTexture impl Debug	derive(Debug)
 CookedGraphTexture impl Deserialize	derive(Deserialize)
 CookedGraphTexture impl PartialEq	derive(PartialEq)
 CookedGraphTexture impl Serialize	derive(Serialize)
-CookedMaterialGraph	pub struct CookedMaterialGraph { pub version: u32, pub name: String, pub surface_wgsl: String, pub vertex_wgsl: Option<String>, pub uses_uv1: bool, pub uses_time: bool, pub params: Vec<[f32; 4]>, pub textures: Vec<CookedGraphTexture>, pub shading: Shading, pub switches: BTreeMap<String, bool> }
+CookedMaterialGraph	pub struct CookedMaterialGraph { pub version: u32, pub name: String, pub surface_wgsl: String, pub vertex_wgsl: Option<String>, pub uses_uv1: bool, pub uses_time: bool, pub params: Vec<[f32; 4]>, pub textures: Vec<CookedGraphTexture>, pub shading: Shading, pub switches: BTreeMap<String, bool>, pub permutations: Vec<CookedTierPermutation>, pub level_branches: BTreeMap<String, u32>, pub selected_level: String }
 CookedMaterialGraph impl Clone	derive(Clone)
 CookedMaterialGraph impl Debug	derive(Debug)
 CookedMaterialGraph impl Deserialize	derive(Deserialize)
 CookedMaterialGraph impl PartialEq	derive(PartialEq)
 CookedMaterialGraph impl Serialize	derive(Serialize)
+CookedMaterialGraph::active_code	pub fn active_code(&self) -> GraphCode
+CookedMaterialGraph::active_permutation	pub fn active_permutation(&self) -> Option<&CookedTierPermutation>
 CookedMaterialGraph::code	pub fn code(&self) -> GraphCode
 CookedMaterialGraph::cook	pub fn cook(_: &MaterialGraph, _: Option<&MaterialInstance>, _: &mut dyn FnMut(&str) -> Option<AssetId>) -> Result<Self, CookedGraphError>
+CookedMaterialGraph::cook_with_scheme	pub fn cook_with_scheme(_: &MaterialGraph, _: Option<&MaterialInstance>, _: Option<&MaterialQualityScheme>, _: &mut dyn FnMut(&str) -> Option<AssetId>) -> Result<Self, CookedGraphError>
 CookedMaterialGraph::from_postcard	pub fn from_postcard(_: &[u8]) -> Result<Self, CookedGraphError>
+CookedMaterialGraph::permutation_for_level	pub fn permutation_for_level(&self, _: &str) -> Option<&CookedTierPermutation>
+CookedMaterialGraph::permutation_for_tier	pub fn permutation_for_tier(&self, _: &str) -> Option<&CookedTierPermutation>
+CookedMaterialGraph::reload_from_postcard	pub fn reload_from_postcard(&mut self, _: &[u8]) -> Result<(), CookedGraphError>
+CookedMaterialGraph::to_active_material	pub fn to_active_material(&self, _: &BTreeMap<u8, LabTexture>) -> LabMaterial
 CookedMaterialGraph::to_material	pub fn to_material(&self, _: &BTreeMap<u8, LabTexture>) -> LabMaterial
+CookedMaterialGraph::to_material_for_level	pub fn to_material_for_level(&self, _: &str, _: &BTreeMap<u8, LabTexture>) -> Result<LabMaterial, CookedGraphError>
 CookedMaterialGraph::to_postcard	pub fn to_postcard(&self) -> Result<Vec<u8>, CookedGraphError>
+CookedMaterialGraph::to_postcard_v1	pub fn to_postcard_v1(&self) -> Result<Vec<u8>, CookedGraphError>
+CookedParticleError	pub enum CookedParticleError { Compile(CompileErrors), NotParticle(String), Postcard(postcard::Error), NewerVersion { found: u32 }, BadParams }
+CookedParticleError impl Debug	derive(Debug)
+CookedParticleError impl Error	derive(Error)
+CookedParticleGraph	pub struct CookedParticleGraph { pub version: u32, pub name: String, pub wgsl: String, pub uses_time: bool, pub params: Vec<[f32; 4]>, pub key: u64 }
+CookedParticleGraph impl Clone	derive(Clone)
+CookedParticleGraph impl Debug	derive(Debug)
+CookedParticleGraph impl Deserialize	derive(Deserialize)
+CookedParticleGraph impl PartialEq	derive(PartialEq)
+CookedParticleGraph impl Serialize	derive(Serialize)
+CookedParticleGraph::cook	pub fn cook(_: &MaterialGraph) -> Result<Self, CookedParticleError>
+CookedParticleGraph::from_postcard	pub fn from_postcard(_: &[u8]) -> Result<Self, CookedParticleError>
+CookedParticleGraph::shader_source	pub fn shader_source(&self) -> String
+CookedParticleGraph::to_postcard	pub fn to_postcard(&self) -> Result<Vec<u8>, CookedParticleError>
+CookedTierPermutation	pub struct CookedTierPermutation { pub tiers: Vec<String>, pub surface_wgsl: String, pub vertex_wgsl: Option<String>, pub uses_uv1: bool, pub uses_time: bool, pub textures: Vec<CookedGraphTexture>, pub switches: BTreeMap<String, bool> }
+CookedTierPermutation impl Clone	derive(Clone)
+CookedTierPermutation impl Debug	derive(Debug)
+CookedTierPermutation impl Deserialize	derive(Deserialize)
+CookedTierPermutation impl PartialEq	derive(PartialEq)
+CookedTierPermutation impl Serialize	derive(Serialize)
+CookedTierPermutation::code	pub fn code(&self) -> GraphCode
 FormatError	pub enum FormatError { NewerVersion { found: u32, expected: u32 }, Ron(String), Migration(String), Function(String), Param(String) }
 FormatError impl Debug	derive(Debug)
 FormatError impl Error	derive(Error)
@@ -115,6 +146,17 @@ GraphAlphaMode impl Default	derive(Default)
 GraphAlphaMode impl Deserialize	derive(Deserialize)
 GraphAlphaMode impl PartialEq	derive(PartialEq)
 GraphAlphaMode impl Serialize	derive(Serialize)
+GraphDomain	pub enum GraphDomain { Surface, Particle }
+GraphDomain impl Clone	derive(Clone)
+GraphDomain impl Copy	derive(Copy)
+GraphDomain impl Debug	derive(Debug)
+GraphDomain impl Default	derive(Default)
+GraphDomain impl Deserialize	derive(Deserialize)
+GraphDomain impl Eq	derive(Eq)
+GraphDomain impl Hash	derive(Hash)
+GraphDomain impl PartialEq	derive(PartialEq)
+GraphDomain impl Serialize	derive(Serialize)
+GraphDomain::is_surface	pub fn is_surface(&self) -> bool
 GraphLoadError	pub enum GraphLoadError { NotCooked(String), Bad { path: String, reason: String } }
 GraphLoadError impl Clone	derive(Clone)
 GraphLoadError impl Debug	derive(Debug)
@@ -139,6 +181,7 @@ GraphMaterials::stale	pub fn stale(&self, _: &AssetServer) -> bool
 GraphMaterials::take_prewarm	pub fn take_prewarm(&mut self) -> Vec<Arc<SurfaceGraph>>
 GraphMaterials::take_reload_all	pub fn take_reload_all(&mut self) -> bool
 GraphMaterials::take_settle_pending	pub fn take_settle_pending(&mut self) -> bool
+HIGH_BRANCH_TIER	pub const HIGH_BRANCH_TIER: &str
 InstanceError	pub enum InstanceError { UnknownParam(String), TypeMismatch { name: String, expected: ValueType, found: ValueType }, NotFinite(String), UnknownTexture(String), UnknownSwitch(String), Cycle { path: String }, ChainDepth, Parent { path: String, message: String } }
 InstanceError impl Clone	derive(Clone)
 InstanceError impl Debug	derive(Debug)
@@ -146,6 +189,7 @@ InstanceError impl Error	derive(Error)
 InstanceError impl PartialEq	derive(PartialEq)
 InstanceError::code	pub fn code(&self) -> &'static str
 LAYER_STACK_ERROR_CODES	pub const LAYER_STACK_ERROR_CODES: [&str; 10]
+LOW_BRANCH_TIER	pub const LOW_BRANCH_TIER: &str
 LayerComposeOptions	pub struct LayerComposeOptions { pub preview: LayerPreviewMode, pub missing_policy: MissingLayerPolicy }
 LayerComposeOptions impl Clone	derive(Clone)
 LayerComposeOptions impl Copy	derive(Copy)
@@ -194,6 +238,7 @@ LibraryEntry	pub struct LibraryEntry { pub graph: MaterialGraph, pub revision: u
 LibraryEntry impl Clone	derive(Clone)
 LibraryEntry impl Debug	derive(Debug)
 LibraryEntry impl PartialEq	derive(PartialEq)
+MATERIAL_QUALITY_SCHEME_TYPE_PATH	pub const MATERIAL_QUALITY_SCHEME_TYPE_PATH: &str
 MATFUNC_FORMAT_VERSION	pub const MATFUNC_FORMAT_VERSION: u32
 MATGRAPH_FORMAT_VERSION	pub const MATGRAPH_FORMAT_VERSION: u32
 MATINST_FORMAT_VERSION	pub const MATINST_FORMAT_VERSION: u32
@@ -224,7 +269,7 @@ MaterialFunction impl PartialEq	derive(PartialEq)
 MaterialFunction impl Serialize	derive(Serialize)
 MaterialFunction::from_ron	pub fn from_ron(_: &str) -> Result<Self, FormatError>
 MaterialFunction::to_ron	pub fn to_ron(&self) -> Result<String, FormatError>
-MaterialGraph	pub struct MaterialGraph { pub format_version: u32, pub name: String, pub params: Vec<ParamDecl>, pub textures: Vec<TextureDecl>, pub switches: Vec<SwitchDecl>, pub functions: BTreeMap<String, FunctionSource>, pub shared_param_sets: BTreeMap<String, String>, pub layers: Vec<crate::layer::MaterialLayerSlot>, pub nodes: BTreeMap<String, Node>, pub output: SurfaceOutputs, pub shading: Shading }
+MaterialGraph	pub struct MaterialGraph { pub format_version: u32, pub name: String, pub domain: GraphDomain, pub params: Vec<ParamDecl>, pub textures: Vec<TextureDecl>, pub switches: Vec<SwitchDecl>, pub functions: BTreeMap<String, FunctionSource>, pub shared_param_sets: BTreeMap<String, String>, pub layers: Vec<crate::layer::MaterialLayerSlot>, pub nodes: BTreeMap<String, Node>, pub output: SurfaceOutputs, pub shading: Shading }
 MaterialGraph impl Clone	derive(Clone)
 MaterialGraph impl Debug	derive(Debug)
 MaterialGraph impl Deserialize	derive(Deserialize)
@@ -248,6 +293,7 @@ MaterialGraphLibrary impl Default	derive(Default)
 MaterialGraphLibrary impl Resource	derive(Resource)
 MaterialGraphLibrary::cache_stats	pub fn cache_stats(&self) -> CacheStats
 MaterialGraphLibrary::compile	pub fn compile(&mut self, _: &str) -> Option<Result<(Arc<CompiledGraph>, bool), CompileErrors>>
+MaterialGraphLibrary::compile_for_tier	pub fn compile_for_tier(&mut self, _: &str, _: &std::collections::BTreeMap<String, bool>, _: Option<&str>) -> Option<Result<(Arc<CompiledGraph>, bool), CompileErrors>>
 MaterialGraphLibrary::compile_with	pub fn compile_with(&mut self, _: &str, _: &std::collections::BTreeMap<String, bool>) -> Option<Result<(Arc<CompiledGraph>, bool), CompileErrors>>
 MaterialGraphLibrary::get	pub fn get(&self, _: &str) -> Option<&LibraryEntry>
 MaterialGraphLibrary::names	pub fn names(&self) -> impl Iterator<Item = &str>
@@ -306,6 +352,24 @@ MaterialParamSet::from_ron	pub fn from_ron(_: &str) -> Result<Self, ParamSetErro
 MaterialParamSet::new	pub fn new(_: impl Into<String>) -> Self
 MaterialParamSet::to_ron	pub fn to_ron(&self) -> Result<String, ParamSetError>
 MaterialParamSet::validate	pub fn validate(&self) -> Result<(), ParamSetError>
+MaterialQualityScheme	pub struct MaterialQualityScheme { pub format_version: u32, pub selected: String, pub high: String, pub medium: String, pub low: String, pub lowest: String }
+MaterialQualityScheme impl Clone	derive(Clone)
+MaterialQualityScheme impl Debug	derive(Debug)
+MaterialQualityScheme impl Default	impl Default for MaterialQualityScheme
+MaterialQualityScheme impl Deserialize	derive(Deserialize)
+MaterialQualityScheme impl Eq	derive(Eq)
+MaterialQualityScheme impl PartialEq	derive(PartialEq)
+MaterialQualityScheme impl Reflect	derive(Reflect)
+MaterialQualityScheme impl Resource	derive(Resource)
+MaterialQualityScheme impl Serialize	derive(Serialize)
+MaterialQualityScheme::apply_edit	pub fn apply_edit(&mut self, _: SchemeEdit<'_>) -> Result<(), QualitySchemeError>
+MaterialQualityScheme::from_ron	pub fn from_ron(_: &str) -> Result<Self, QualitySchemeError>
+MaterialQualityScheme::preview_level_keys	pub fn preview_level_keys(&self, _: &MaterialGraph) -> Result<Vec<QualityLevelPreview>, QualitySchemeError>
+MaterialQualityScheme::replace_from_ron	pub fn replace_from_ron(&mut self, _: &str) -> Result<(), QualitySchemeError>
+MaterialQualityScheme::switches_for_level	pub fn switches_for_level(&self, _: &MaterialGraph, _: &BTreeMap<String, bool>, _: &str) -> Result<BTreeMap<String, bool>, QualitySchemeError>
+MaterialQualityScheme::tier_for_level	pub fn tier_for_level(&self, _: &str) -> Result<&str, QualitySchemeError>
+MaterialQualityScheme::to_ron	pub fn to_ron(&self) -> Result<String, QualitySchemeError>
+MaterialQualityScheme::validate	pub fn validate(&self) -> Result<(), QualitySchemeError>
 MissingLayerPolicy	pub enum MissingLayerPolicy { Error, SkipUpperWithWarning }
 MissingLayerPolicy impl Clone	derive(Clone)
 MissingLayerPolicy impl Copy	derive(Copy)
@@ -344,6 +408,8 @@ NormalSpace impl Deserialize	derive(Deserialize)
 NormalSpace impl Eq	derive(Eq)
 NormalSpace impl PartialEq	derive(PartialEq)
 NormalSpace impl Serialize	derive(Serialize)
+PARTICLE_CONTRACT_WGSL	pub const PARTICLE_CONTRACT_WGSL: &str
+PARTICLE_INPUTS	pub const PARTICLE_INPUTS: [(&str, ValueType); 5]
 ParamDecl	pub struct ParamDecl { pub name: String, pub value: ParamValue, pub category: String, pub tooltip: String, pub range: Option<ParamRange> }
 ParamDecl impl Clone	derive(Clone)
 ParamDecl impl Debug	derive(Debug)
@@ -383,10 +449,23 @@ ParamValue impl Serialize	derive(Serialize)
 ParamValue::is_finite	pub fn is_finite(self) -> bool
 ParamValue::to_vec4	pub fn to_vec4(self) -> [f32; 4]
 ParamValue::value_type	pub fn value_type(self) -> ValueType
+QUALITY_LEVEL_NAMES	pub const QUALITY_LEVEL_NAMES: [&str; 4]
+QualityLevelPreview	pub struct QualityLevelPreview { pub level: String, pub tier: String, pub key: u64 }
+QualityLevelPreview impl Clone	derive(Clone)
+QualityLevelPreview impl Debug	derive(Debug)
+QualityLevelPreview impl Eq	derive(Eq)
+QualityLevelPreview impl PartialEq	derive(PartialEq)
+QualitySchemeError	pub enum QualitySchemeError { Ron(String), NewerVersion { found: u32 }, UnknownLevel(String), UnknownTier(String), Compile(String) }
+QualitySchemeError impl Debug	derive(Debug)
+QualitySchemeError impl Eq	derive(Eq)
+QualitySchemeError impl Error	derive(Error)
+QualitySchemeError impl PartialEq	derive(PartialEq)
 ResolvedLayerEntry	pub struct ResolvedLayerEntry { pub index: usize, pub name: String, pub layer: String, pub blend: Option<String>, pub mask_node: Option<String>, pub weight: f32, pub enabled: bool, pub missing: bool, pub param_names: BTreeMap<String, String>, pub texture_names: BTreeMap<String, String>, pub texture_count: usize, pub output_slots: Vec<String> }
 ResolvedLayerEntry impl Clone	derive(Clone)
 ResolvedLayerEntry impl Debug	derive(Debug)
 ResolvedLayerEntry impl PartialEq	derive(PartialEq)
+SCHEME_FORMAT_VERSION	pub const SCHEME_FORMAT_VERSION: u32
+SchemeEdit	pub struct SchemeEdit<'a> { pub selected: Option<&'a str>, pub high: Option<&'a str>, pub medium: Option<&'a str>, pub low: Option<&'a str>, pub lowest: Option<&'a str> }
 ShaderCache	pub struct ShaderCache { .. }
 ShaderCache impl Debug	derive(Debug)
 ShaderCache impl Default	derive(Default)
@@ -547,6 +626,7 @@ ValueType::of_width	pub fn of_width(_: usize) -> Option<Self>
 ValueType::wgsl	pub fn wgsl(self) -> &'static str
 ValueType::width	pub fn width(self) -> usize
 apply_material_graphs	pub fn apply_material_graphs(_: ResMut<GraphMaterials>, _: Option<ResMut<AssetServer>>, _: Query<(Entity, Ref<MaterialGraphRef>, &mut MeshRenderer)>, _: RemovedComponents<MaterialGraphRef>, _: RemovedComponents<MeshRenderer>)
+apply_saved_scheme	pub fn apply_saved_scheme(_: &mut World, _: &str) -> Result<(), QualitySchemeError>
 cache	pub mod cache
 cache::CacheStats	pub use CacheStats
 cache::MAX_CACHED_GRAPHS	pub const MAX_CACHED_GRAPHS: usize
@@ -665,6 +745,7 @@ cooked::COOKED_MATGRAPH_VERSION	pub use COOKED_MATGRAPH_VERSION
 cooked::CookedGraphError	pub use CookedGraphError
 cooked::CookedGraphTexture	pub use CookedGraphTexture
 cooked::CookedMaterialGraph	pub use CookedMaterialGraph
+cooked::CookedTierPermutation	pub use CookedTierPermutation
 default_params	pub fn default_params(_: &MaterialGraph, _: f32) -> [[f32; 4]; GRAPH_PARAM_SLOTS]
 default_params	pub use compile::default_params
 drive_material_clock	pub fn drive_material_clock(_: Option<Res<Time>>, _: Option<ResMut<RuntimeRenderer>>)
@@ -683,6 +764,7 @@ format::FormatError	pub use FormatError
 format::FunctionInput	pub use FunctionInput
 format::FunctionSource	pub use FunctionSource
 format::GraphAlphaMode	pub use GraphAlphaMode
+format::GraphDomain	pub use GraphDomain
 format::MATFUNC_FORMAT_VERSION	pub use MATFUNC_FORMAT_VERSION
 format::MATGRAPH_FORMAT_VERSION	pub use MATGRAPH_FORMAT_VERSION
 format::MaterialFunction	pub use MaterialFunction
@@ -719,6 +801,7 @@ instance::matinst_schema_fingerprint	pub use matinst_schema_fingerprint
 instance::parent_names_instance	pub fn parent_names_instance(_: &str) -> bool
 instance::resolve_chain	pub fn resolve_chain(_: &MaterialInstance, _: &str, _: &mut dyn FnMut(&str) -> Result<MaterialInstance, InstanceError>) -> Result<MaterialInstance, InstanceError>
 instance_material	pub fn instance_material(_: &MaterialGraph, _: &CompiledGraph, _: &MaterialInstance, _: &BTreeMap<String, LabTexture>, _: f32) -> Result<LabMaterial, MaterialBuildError>
+is_quality_level	pub fn is_quality_level(_: &str) -> bool
 lab_material	pub fn lab_material(_: &MaterialGraph, _: &CompiledGraph, _: [[f32; 4]; GRAPH_PARAM_SLOTS], _: &BTreeMap<String, LabTexture>) -> Result<LabMaterial, MaterialBuildError>
 layer	pub mod layer
 layer::LayerError	pub use LayerError
@@ -771,10 +854,38 @@ param_set::SharedParamDecl	pub use SharedParamDecl
 param_set::matparams_migration_sources	pub use matparams_migration_sources
 param_set::matparams_schema_fingerprint	pub use matparams_schema_fingerprint
 param_value_to_constant_node	pub fn param_value_to_constant_node(_: ParamValue, _: ValueType) -> Node
+particle	pub mod particle
+particle::COOKED_PARTICLE_GRAPH_TYPE_PATH	pub use COOKED_PARTICLE_GRAPH_TYPE_PATH
+particle::COOKED_PARTICLE_GRAPH_VERSION	pub use COOKED_PARTICLE_GRAPH_VERSION
+particle::CookedParticleError	pub use CookedParticleError
+particle::CookedParticleGraph	pub use CookedParticleGraph
+particle::PARTICLE_CONTRACT_WGSL	pub use PARTICLE_CONTRACT_WGSL
+particle::PARTICLE_INPUTS	pub use PARTICLE_INPUTS
+particle::particle_input	pub use particle_input
+particle::particle_param_wgsl	pub use particle_param_wgsl
+particle::validate_particle_code	pub use validate_particle_code
+particle_input	pub fn particle_input(_: &str) -> Option<(ValueType, &'static str)>
+particle_param_wgsl	pub fn particle_param_wgsl(_: &[[f32; 4]]) -> String
 permutation_hash	pub fn permutation_hash(_: &MaterialGraph, _: &BTreeMap<String, bool>) -> u64
 permutation_hash	pub use compile::permutation_hash
 pins	pub mod pins
 prewarm_graph_pipelines	pub fn prewarm_graph_pipelines(_: ResMut<GraphMaterials>, _: Option<Res<RenderDevice>>, _: Option<ResMut<RuntimeRenderer>>, _: MessageReader<regia_scene::level::LevelLoaded>)
+quality	pub mod quality
+quality::HIGH_BRANCH_TIER	pub use HIGH_BRANCH_TIER
+quality::LOW_BRANCH_TIER	pub use LOW_BRANCH_TIER
+quality::MATERIAL_QUALITY_SCHEME_TYPE_PATH	pub use MATERIAL_QUALITY_SCHEME_TYPE_PATH
+quality::MaterialQualityScheme	pub use MaterialQualityScheme
+quality::QUALITY_LEVEL_NAMES	pub use QUALITY_LEVEL_NAMES
+quality::QualityLevelPreview	pub use QualityLevelPreview
+quality::QualitySchemeError	pub use QualitySchemeError
+quality::SCHEME_FORMAT_VERSION	pub use SCHEME_FORMAT_VERSION
+quality::SchemeEdit	pub use SchemeEdit
+quality::apply_saved_scheme	pub use apply_saved_scheme
+quality::is_quality_level	pub use is_quality_level
+quality::quality_level_branch_node	pub use quality_level_branch_node
+quality::register_material_quality_scheme	pub use register_material_quality_scheme
+quality_level_branch_node	pub fn quality_level_branch_node(_: MaterialQualityLevel, _: GraphRecord, _: GraphRecord) -> RenderGraphNode
+register_material_quality_scheme	pub fn register_material_quality_scheme(_: &mut World)
 reset_level_shared_values	pub fn reset_level_shared_values(_: ResMut<SharedMaterialValues>, _: MessageReader<LevelLoaded>)
 runtime	pub mod runtime
 runtime::GraphLoadError	pub use GraphLoadError
@@ -800,3 +911,4 @@ shared_values::sync_shared_material_values	pub use sync_shared_material_values
 sync_shared_material_values	pub fn sync_shared_material_values(_: ResMut<SharedMaterialValues>, _: Option<ResMut<RuntimeRenderer>>)
 thread_compile_count	pub fn thread_compile_count() -> u64
 thread_compile_count	pub use compile::thread_compile_count
+validate_particle_code	pub fn validate_particle_code(_: &str) -> Result<(), String>

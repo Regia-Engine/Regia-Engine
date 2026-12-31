@@ -45,8 +45,8 @@ The existing agent handler tests exercise those happy and error calls without in
 agent method:
 
 ```sh
-cargo test -p regia_agent --lib stream::tests::the_read_methods_describe_a_running_world
-cargo test -p regia_agent --lib stream::tests::budgets_timing_retry_and_rebase_change_the_runtime
+cargo test -p regia_agent_world --lib stream::tests::the_read_methods_describe_a_running_world
+cargo test -p regia_agent_world --lib stream::tests::budgets_timing_retry_and_rebase_change_the_runtime
 ```
 
 For mutation validation, remove only the decoder's final cancellation check after the

@@ -1,0 +1,29 @@
+[package]
+name = "regia_dylib_platform"
+description = "The third-party platform stack (GPU, window, fonts, audio, gamepads) as one Rust dylib that `regia_dylib` links, so each library stays under the Windows export limit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+
+[lints]
+workspace = true
+
+# Third-party crates only: an engine crate here would leave `regia_dylib` and drop out of its exports.
+# Each entry takes the workspace dependency with no extra feature, so this crate never turns on a feature the
+# engine crates did not ask for (ADR-16806).
+[dependencies]
+wgpu = { workspace = true }
+winit = { workspace = true }
+cosmic-text = { workspace = true }
+kira = { workspace = true }
+symphonia = { workspace = true }
+cpal = { workspace = true }
+
+# Android gamepads arrive through `android-activity` (`regia_input`); on FreeBSD gilrs needs a Linux udev.
+[target.'cfg(not(any(target_os = "freebsd", target_os = "android")))'.dependencies]
+gilrs = { workspace = true }

@@ -106,7 +106,7 @@ a lowercase `data.reason`:
 | `fluid_too_many_sims` | More than 16 simulations in the world. |
 | `fluid_unknown_preset` | `preset` is not `pour`, `dam_break`, `splash` or `stream`. |
 | `fluid_step_budget` | `steps * (cells + particles)` is over one call's budget. |
-| `fluid_no_cache` | `fluid.play` with nothing baked, or a `path` that cannot be read. With `stop: true` only the unreadable `path` case is raised. |
+| `fluid_no_cache` | `fluid.play` with nothing baked, or a `path` that cannot be read or is not a regular file. With `stop: true` only the unreadable `path` case is raised. |
 | `fluid_frame_out_of_range` | `frame` is past the cache's last frame. Not raised when `stop` is true, even if `frame` is also set. |
 | `fluid_write_failed` | `fluid.bake` could not write `path`. |
 | `fluidcache_truncated` | The `.fluidcache` ends early, or claims more points than its bytes can hold. |

@@ -902,7 +902,7 @@ fn compute_scan(cx: &WorkerContext, work: &ScanWork) -> ScanEnd {
         if cx.cancelled() {
             return ScanEnd::Cancelled;
         }
-        match std::fs::read(work.root.join(rel)) {
+        match regia_agent::confined_fs::read(work.root.join(rel)) {
             Ok(bytes) => {
                 hashes.insert(rel.clone(), source_lint::content_hash(&bytes));
                 owned.push((rel.clone(), bytes));
@@ -1019,7 +1019,7 @@ fn spawn_scan(
 
 fn hashes_match(root: &Path, paths: &[String], recorded: &BTreeMap<String, String>) -> bool {
     for rel in paths {
-        let bytes = match std::fs::read(root.join(rel)) {
+        let bytes = match regia_agent::confined_fs::read(root.join(rel)) {
             Ok(bytes) => bytes,
             Err(_) => return false,
         };

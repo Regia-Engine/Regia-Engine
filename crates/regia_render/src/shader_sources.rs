@@ -34,6 +34,15 @@ pub const SHADER_CRATES: &[&str] = &[
     // The quick-start 2D draw list (`draw2d.wgsl`, gpu-2d-drawlist): its pipeline is built on the
     // engine's device (ADR-8598).
     "regia_quick",
+    // Tier-1 GPU physics compute shaders (`integrate.wgsl`, `sleep.wgsl`, broadphase, narrow/solve,
+    // coupling, and queries; spec 146, ADR-15690).
+    "regia_phys_gpu",
+    // The mesh map bake's compute shader (`mesh_map_bake/bake.wgsl`), which runs in the asset tools on their
+    // own device, and channel packs and texture effects (`texture_gpu`, ADR-16020), which the editor runs on
+    // the engine's device.
+    "regia_asset_pipeline",
+    // Cloth compute pipelines load their WGSL from the physics crate.
+    "regia_physics",
 ];
 
 /// Text that marks a Rust source as carrying WGSL (attributes, address spaces, vector types).
@@ -196,6 +205,9 @@ mod tests {
             "regia_ui/shaders/ui-overlay.wgsl",
             "regia_2d/shaders/sprite2d.wgsl",
             "regia_fluid/src/fluid_flip.wgsl",
+            "regia_asset_pipeline/src/mesh_map_bake/bake.wgsl",
+            "regia_asset_pipeline/src/texture_gpu/texture-pack.wgsl",
+            "regia_physics/src/cloth/learned/shaders/dat-apply.wgsl",
             // The composer and WGSL built in Rust.
             "regia_render/src/shader_lib.rs",
             "regia_render/src/decal_receiver.rs",
@@ -247,6 +259,7 @@ mod tests {
             "regia_vfx/src/gpu",
             "regia_ui/shaders",
             "regia_fluid/src",
+            "regia_physics/src/cloth/learned/shaders",
         ] {
             assert!(
                 dirs.contains(&crates.join(must)),

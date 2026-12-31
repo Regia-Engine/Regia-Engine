@@ -21,6 +21,17 @@ fn device() -> Option<RenderDevice> {
     }
 }
 
+/// `REGIA_DUMP_DIR=…` writes the image there before any assertion (look-dev aid, mirroring
+/// `planet_frames`).
+fn dump(name: &str, pixels: &[u8], width: u32, height: u32) {
+    if let Ok(dir) = regia_core::brand::env_var("REGIA_DUMP_DIR") {
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        if let Err(err) = image::save_buffer(&path, pixels, width, height, image::ColorType::Rgba8) {
+            eprintln!("dump {name}: {err}");
+        }
+    }
+}
+
 fn luma_at(pixels: &[u8], width: u32, x: u32, y: u32) -> f32 {
     let i = ((y * width + x) * 4) as usize;
     0.2126 * pixels[i] as f32 + 0.7152 * pixels[i + 1] as f32 + 0.0722 * pixels[i + 2] as f32
@@ -75,7 +86,8 @@ fn sky_four_times_of_day_have_the_right_hue() {
     let dawn = render_sky_view(&device, &pano(TimeOfDay::dawn())).expect("dawn");
     let dusk = render_sky_view(&device, &pano(TimeOfDay::dusk())).expect("dusk");
     let dawn_disk = render_time_of_day_sky(&device, &TimeOfDay::dawn(), size, fov, true).expect("dawn disk");
-    // Wide view of the horizon. A zenith crop would hide the moonlit gradient.
+    // Wide view of the horizon. With no sky body there is no moonlit air: the horizon must
+    // stay as dark as the upper sky.
     let night = render_time_of_day_sky(
         &device,
         &TimeOfDay::night(),
@@ -115,8 +127,8 @@ fn sky_four_times_of_day_have_the_right_hue() {
 
     let night_mean = mean_luma(&night.pixels);
     assert!(
-        night_mean > 8.0 && night_mean < 80.0,
-        "night mean {night_mean} should be a dark sky, not black and not daylight"
+        night_mean < 12.0,
+        "night mean {night_mean}: a moonless night at the daylight exposure is a dark sky"
     );
     assert_night_horizon_and_stars(&night.pixels, night.width, night.height);
 
@@ -206,24 +218,17 @@ fn assert_glow_on_sun_side(pixels: &[u8], width: u32, height: u32, time: &TimeOf
     );
 }
 
-/// Horizon band is brighter and bluer than the upper sky, and a few pixels
-/// stick out of their neighbourhood (stars). A clear-to-black, a flat fill,
-/// and a luma<80 gate all fail this.
+/// A moonless night: the horizon band glows no brighter than the upper sky (there is no
+/// light source for the air), and a few pixels stick out of their neighbourhood (stars). A
+/// clear-to-black and a flat fill both fail this.
 fn assert_night_horizon_and_stars(pixels: &[u8], width: u32, height: u32) {
     let upper = band_rgb(pixels, width, height, height / 4, height * 2 / 5);
     let horizon = band_rgb(pixels, width, height, height * 58 / 100, height * 72 / 100);
     assert!(
-        horizon.3 > upper.3 * 1.35 + 4.0,
-        "moonlit horizon luma {} should rise above the upper sky {}",
+        horizon.3 <= upper.3 + 3.0,
+        "a moonless horizon glows: luma {} over the upper sky {}",
         horizon.3,
         upper.3
-    );
-    assert!(
-        horizon.2 > horizon.0 + 6.0,
-        "horizon should be blue, rgb ({}, {}, {})",
-        horizon.0,
-        horizon.1,
-        horizon.2
     );
     let stars = star_pixels(pixels, width, height);
     let fraction = stars as f32 / (width * height) as f32;
@@ -533,6 +538,7 @@ fn cloud_coverage_matches_the_setting_within_ten_percent() {
         adjacent_contrast(&image.pixels, image.width) > 2.0,
         "the cloud field has no edges"
     );
+    dump("cloud_coverage", &image.pixels, image.width, image.height);
     compare_rgba8_to_png(
         &image.pixels,
         image.width,

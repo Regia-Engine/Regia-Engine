@@ -2143,3 +2143,55 @@ fn moderation_logs_once() {
         "two identical fallback events must emit exactly one warning"
     );
 }
+
+/// A configured depth beyond the sequence window plays at the window's depth; it does not restart forever.
+#[test]
+fn a_jitter_depth_beyond_the_window_still_plays() {
+    for start_ms in [1_240, 1_260, 1_280, 1_300, 60_000] {
+        let mut buffer = JitterBuffer::new(JitterSettings {
+            min_ms: 40,
+            start_ms,
+            max_ms: start_ms,
+        });
+        for i in 0..200u16 {
+            // Two-frame packets, the most one arrival holds.
+            if i.is_multiple_of(2) {
+                buffer.insert(i, u32::from(i) * 960, false, &[1], u64::from(i));
+                buffer.insert_following(i + 1, false, &[1]);
+            }
+            buffer.pull();
+        }
+        let stats = buffer.stats();
+        assert_eq!(stats.resyncs, 0, "{start_ms} ms");
+        assert!(stats.played > 100, "{start_ms} ms: played {}", stats.played);
+    }
+}
+
+/// Rates no device has: an absurd ratio is refused before its filter table is built, and the high-pass stays finite
+/// and stable.
+#[test]
+fn extreme_capture_rates_are_refused_or_harmless() {
+    for (from, to) in [(384_000, 1), (384_000, 1_000)] {
+        let error = Resampler::new(from, to).expect_err("refused");
+        assert_eq!(error.code(), "unsupported_format", "{from} -> {to}");
+    }
+    for from in [8_000, 44_100, 48_000, 192_000, 384_000] {
+        assert!(Resampler::new(from, 8_000).is_ok(), "{from} -> 8000");
+        assert!(Resampler::new(8_000, from).is_ok(), "8000 -> {from}");
+    }
+    for (cutoff, rate) in [
+        (90.0, 0),
+        (90.0, 150),
+        (90.0, 180),
+        (f32::NAN, 16_000),
+        (-90.0, 16_000),
+    ] {
+        let mut samples = vec![0.1f32; 4_000];
+        HighPass::new(cutoff, rate).process(&mut samples);
+        assert!(
+            samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+            "{cutoff} Hz at {rate} Hz: {:?}",
+            &samples[samples.len() - 3..]
+        );
+    }
+}

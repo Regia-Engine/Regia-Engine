@@ -180,6 +180,7 @@ fn connect(project: &Path) -> Client {
 
 /// Runs `script` against a fresh app on (`project`, `data`) until it finishes.
 fn run_phase(project: PathBuf, data: PathBuf, script: impl FnOnce(&mut Client) + Send + 'static) {
+    regia_test_utils::drive_seat(&project);
     std::fs::create_dir_all(project.join(".regia")).expect("project dir");
     std::fs::write(
         project.join(".regia/agent.toml"),

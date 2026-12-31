@@ -32,6 +32,7 @@ pub(crate) enum View {
     Montage,
     RetargetSource,
     RetargetTarget,
+    VideoCapture,
 }
 
 impl View {
@@ -68,6 +69,7 @@ impl View {
             "montage" => Self::Montage,
             "retarget_source" => Self::RetargetSource,
             "retarget_target" => Self::RetargetTarget,
+            "video_capture" => Self::VideoCapture,
             _ => return None,
         })
     }
@@ -257,6 +259,13 @@ impl AutomaticMesh {
         skeleton: Arc<Skeleton>,
         ctx: Option<&egui::Context>,
     ) -> Option<Arc<PreviewMesh>> {
+        if matches!(source, MeshSource::None) {
+            // No request runs for such a rig. The last key is forgotten too, so the rig it belongs
+            // to loads its mesh again when it comes back.
+            self.result = None;
+            self.job.forget();
+            return None;
+        }
         if self.job.requested() != Some(key) {
             self.result = None;
         }
@@ -265,10 +274,8 @@ impl AutomaticMesh {
         {
             self.result = Some(result);
         }
-        if !matches!(source, MeshSource::None) {
-            self.job
-                .request(key, ctx, move || source.prepare(&skeleton).map(Arc::new));
-        }
+        self.job
+            .request(key, ctx, move || source.prepare(&skeleton).map(Arc::new));
         self.result
             .as_ref()
             .and_then(|result| result.as_ref().ok())
@@ -357,7 +364,7 @@ pub(crate) fn controls(
         ui.checkbox(&mut bones, view.bones_name());
         let label = tr!("ed-anim-preview-mesh-path", "Preview mesh path");
         let text = ui.add(
-            egui::TextEdit::singleline(&mut path)
+            crate::controls::floor_singleline(ui, &mut path)
                 .id(id)
                 .hint_text(label.clone()),
         );
@@ -654,6 +661,9 @@ fn view_skeleton(world: &mut World, view: View) -> Option<Arc<Skeleton>> {
             };
             Some(rig.as_ref()?.skeleton.clone())
         }
+        View::VideoCapture => world
+            .get_resource::<super::video_mocap::VideoMocap>()?
+            .preview_skeleton(),
     }
 }
 
@@ -1390,5 +1400,20 @@ pub(super) mod tests {
             !labels.iter().any(|label| label == past),
             "a row past the lookahead stays virtualized; labels: {labels:?}"
         );
+    }
+
+    /// Showing a rig without a mesh in between does not leave the first rig's mesh loading forever.
+    #[test]
+    fn a_mesh_loads_again_after_a_rig_without_one() {
+        let skeleton = PreviewRig::demo().skeleton;
+        let mut automatic = AutomaticMesh::default();
+        let mut load = |key: u64, source: fn() -> MeshSource| {
+            let first = automatic.get(key, source(), Arc::clone(&skeleton), None);
+            crate::preview_worker::wait_idle();
+            first.or_else(|| automatic.get(key, source(), Arc::clone(&skeleton), None))
+        };
+        assert!(load(1, || MeshSource::Demo).is_some());
+        assert!(load(2, || MeshSource::None).is_none());
+        assert!(load(1, || MeshSource::Demo).is_some());
     }
 }

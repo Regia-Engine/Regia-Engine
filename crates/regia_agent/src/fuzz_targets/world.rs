@@ -25,6 +25,7 @@ use regia_scene::shape::{Shape, ShapeKind};
 use regia_scene::spline::{
     Spline, SplineAttrDecl, SplineAttrType, SplinePoint, SplineUp, SplineValue, TangentMode,
 };
+use regia_terrain::{CORRIDOR_FORMAT_VERSION, CorridorProfile};
 
 use super::formats::{pretty, reflected_fixture, reflected_load, text};
 use super::{FuzzInput, FuzzTarget};
@@ -238,6 +239,15 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             true,
             || reflected_fixture(procgen_register, &RoadOf::new("roads/main.road.ron")),
             |s| reflected_load::<RoadOf>(s, procgen_register, RoadOf::migrate),
+        ),
+        // Spline cut-and-fill corridor profiles (`.corridor.ron` v1, spec 82 § 16, ADR-16089).
+        text(
+            "corridor",
+            Some("corridor"),
+            CORRIDOR_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/corridor.ron").into(),
+            |s| CorridorProfile::from_ron(s).and_then(|p| p.to_ron()).map_err(e),
         ),
         // Biomes (specs/65) and the plant index (specs/68).
         text(
@@ -494,6 +504,7 @@ fn hlod_voxels_fixture() -> Vec<u8> {
                 voxels: 1500,
                 voxel_size_m: 4.0,
                 bytes: 24_000,
+                shape: regia_world::hlod_voxels::HLOD_SCATTER_SHAPE_BOXES,
             }),
         ],
     }

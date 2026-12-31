@@ -20,6 +20,7 @@ use crate::gltf_hierarchy::GltfEditorOnly;
 /// Marks an edit-world entity (and its descendants) as editor scaffolding: never written to a saved
 /// level, an autosave or an export.
 #[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[require(regia_scene::layers::KeepLayerResident)]
 pub struct EditorOnly;
 
 /// The guids of every entity marked [`EditorOnly`] or [`GltfEditorOnly`].

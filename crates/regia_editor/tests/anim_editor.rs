@@ -120,6 +120,11 @@ fn expected_root() -> AnimNode {
 }
 
 fn edit_app(project_dir: PathBuf) -> App {
+    let manifest = project_dir.join("Regia.toml");
+    if !manifest.exists() {
+        std::fs::write(&manifest, "[project]\nname='Animation fixture'\n").expect("manifest");
+    }
+    regia_agent::seat::write(&project_dir, regia_agent::seat::Seat::Drive).expect("Drive fixture");
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     app.add_plugins(regia_scene::ScenePlugin);
@@ -321,8 +326,7 @@ fn third_person_locomotion_graph_built_through_editor_calls() {
     let _gpu = SERIAL_GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let project = std::env::temp_dir().join(format!("regia-anim-editor-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&project);
+    let project = regia_test_utils::unique_temp_dir("regia-anim-editor-e2e");
     std::fs::create_dir_all(project.join("assets")).expect("project");
     let result: Arc<Mutex<Option<Result<Value, String>>>> = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&result);

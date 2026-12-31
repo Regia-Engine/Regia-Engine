@@ -613,7 +613,11 @@ fn uv_ac4_split_bowties_eliminates_both_bowtie_vertices() {
 
 #[test]
 fn uv_ac5_auto_unwrap_fast_zero_overlap_and_inside_tile_1001() {
-    for shape in PrimitiveShape::ALL {
+    let methods = [UnwrapMethod::Fast, UnwrapMethod::Foil];
+    for (shape, method) in PrimitiveShape::ALL
+        .into_iter()
+        .flat_map(|shape| methods.map(|method| (shape, method)))
+    {
         let mut world = World::new();
         open_document(
             &mut world,
@@ -621,15 +625,15 @@ fn uv_ac5_auto_unwrap_fast_zero_overlap_and_inside_tile_1001() {
         );
         world.insert_resource(UndoStack::new());
 
-        let report = auto_unwrap(&mut world, Some(0), UnwrapMethod::Fast, 66.0, 0.01).expect("fast");
-        assert!(report.islands >= 1, "{shape}: {report:?}");
+        let report = auto_unwrap(&mut world, Some(0), method, 66.0, 0.01).expect("fast");
+        assert!(report.islands >= 1, "{shape} {method:?}: {report:?}");
 
         let doc = world.resource::<ModelingDocument>();
         let uvs = doc.uv_channel(0).expect("uv0");
         let overlap = tools::compute_overlap_stats(doc.mesh(), uvs);
         assert!(
             overlap.overlapping_triangles.is_empty(),
-            "{shape}: Fast auto unwrap produced {} overlapping triangles (area {})",
+            "{shape}: {method:?} auto unwrap produced {} overlapping triangles (area {})",
             overlap.overlapping_triangles.len(),
             overlap.overlap_area
         );
@@ -1033,4 +1037,372 @@ fn uv_panel_renders_islands_channels_and_stays_zero_work_on_idle_frames() {
     });
     out.textures_delta.clear();
     assert_eq!(world.resource::<panel::UvPanelCache>().recomputes(), 2);
+}
+
+#[test]
+fn kib_editor_model_uv_channels_0_to_7_v1_migrate_save_export_undo() {
+    let dir = regia_test_utils::unique_temp_dir("kib_uv_channels_0_7");
+    std::fs::create_dir_all(dir.join("assets/models")).expect("models dir");
+
+    // 1. Frozen v1 document migrates cleanly on load.
+    let v1_ron = include_str!("../../../regia_agent/tests/fixtures/format-corpus/modeling-document/v1.ron");
+    let v1_doc = ModelingDocument::from_ron(v1_ron).expect("v1 migrates");
+    assert_eq!(v1_doc.uv_channel_count(), 1);
+    assert!(v1_doc.uv_seams().is_empty());
+
+    // 2. Open box document and populate all 8 UV channels (0..=7) with distinct coordinates.
+    let mut world = box_world();
+    let v_count = world.resource::<ModelingDocument>().mesh().positions.len();
+    for ch in 1..8usize {
+        let added = add_channel(&mut world, UvChannelInit::Zero).expect("add channel");
+        assert_eq!(added, ch);
+        let distinct: Vec<[f32; 2]> = (0..v_count)
+            .map(|vi| [ch as f32 + (vi as f32) * 0.01, (ch as f32) * 0.1 + 0.05])
+            .collect();
+        set_uvs(&mut world, Some(ch), None, &distinct).expect("set channel uvs");
+    }
+    assert_eq!(world.resource::<ModelingDocument>().uv_channel_count(), 8);
+    // Adding a 9th channel is refused with uv_limit_reached.
+    let over = add_channel(&mut world, UvChannelInit::Zero).expect_err("cap 8");
+    assert_eq!(over.code, codes::LIMIT_REACHED);
+
+    let expected_channels: Vec<Vec<[f32; 2]>> = (0..8)
+        .map(|ch| {
+            world
+                .resource::<ModelingDocument>()
+                .uv_channel(ch)
+                .expect("ch")
+                .to_vec()
+        })
+        .collect();
+
+    // 3. Save .model.ron v2 and reload: all 8 channels survive bit-for-bit.
+    let ron_rel = "assets/models/all8.model.ron";
+    let ron_disk = dir.join(ron_rel);
+    let saved = save_model_ron(&mut world, ron_rel, &ron_disk).expect("save v2");
+    assert_eq!(saved.format_version, 2);
+    assert_eq!(saved.saved_channels, 8);
+    assert_eq!(saved.extra_channels_omitted, 0);
+
+    let reloaded = ModelingDocument::open(&ron_disk).expect("reload v2");
+    assert_eq!(reloaded.uv_channel_count(), 8);
+    for (ch, want) in expected_channels.iter().enumerate() {
+        assert_eq!(
+            reloaded.uv_channel(ch),
+            Some(want.as_slice()),
+            "channel {ch} must survive .model.ron v2 round-trip"
+        );
+    }
+
+    // 4. Export .glb with all 8 UV channels (TEXCOORD_0..TEXCOORD_7) and re-import.
+    let glb_bytes = {
+        let doc = world.resource::<ModelingDocument>();
+        regia_asset_pipeline::modeling_document::model_glb_with_uv_channels(
+            "all8",
+            doc.mesh(),
+            doc.extra_uv_channels(),
+        )
+        .expect("export glb")
+    };
+    let glb_disk = dir.join("assets/models/all8.glb");
+    std::fs::write(&glb_disk, &glb_bytes).expect("write glb");
+    let (seeded, extra) = regia_asset_pipeline::modeling_document::seed_from_gltf_with_uv_channels(
+        "assets/models/all8.glb",
+        &glb_disk,
+    )
+    .expect("reimport glb");
+    assert!(!seeded.mesh.uvs.is_empty());
+    assert_eq!(extra.len(), 7, "all 7 extra UV channels must survive GLB export");
+
+    // 5. Undo/redo restores channel 7 edits while retaining channels 0..6.
+    let before_ch7 = expected_channels[7].clone();
+    let edited_ch7: Vec<[f32; 2]> = vec![[1.25, 0.75]; v_count];
+    set_uvs(&mut world, Some(7), None, &edited_ch7).expect("edit ch7");
+    assert_eq!(
+        world.resource::<ModelingDocument>().uv_channel(7),
+        Some(edited_ch7.as_slice())
+    );
+    let mut stack = world.remove_resource::<UndoStack>().expect("undo");
+    assert!(stack.undo(&mut world));
+    assert_eq!(
+        world.resource::<ModelingDocument>().uv_channel(7),
+        Some(before_ch7.as_slice())
+    );
+    assert!(stack.redo(&mut world));
+    assert_eq!(
+        world.resource::<ModelingDocument>().uv_channel(7),
+        Some(edited_ch7.as_slice())
+    );
+    for (ch, want) in expected_channels.iter().enumerate().take(7) {
+        assert_eq!(
+            world.resource::<ModelingDocument>().uv_channel(ch),
+            Some(want.as_slice()),
+            "untouched channel {ch} must stay intact across undo/redo"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn kib_editor_model_uv_projection_gizmo_draw_drag_cancel_and_undo() {
+    let mut world = box_world();
+    let camera = crate::viewport::EditorCamera {
+        target: regia_core::math::Vec3::ZERO,
+        distance: 5.0,
+        yaw: 0.4,
+        pitch: 0.3,
+        ..crate::viewport::EditorCamera::default()
+    };
+    let size = regia_core::math::Vec2::new(640.0, 480.0);
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(size.x, size.y));
+
+    // Activate 3D projection gizmo (Planar, fit = false) and verify drawn cage & all 10 handles.
+    let opened =
+        open_projection_gizmo(&mut world, UvProjectMode::Planar, Some(0), None, false).expect("open gizmo");
+    assert!(opened.active);
+    let ctx = egui::Context::default();
+    let mut report = None;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        report = paint_projection_gizmo_overlay(ui, &world, &camera, rect);
+    });
+    out.textures_delta.clear();
+    let report = report.expect("active gizmo must draw");
+    assert!(
+        !report.cage_segments.is_empty(),
+        "planar projection cage segments must be drawn"
+    );
+    assert_eq!(
+        report.handles.len(),
+        ProjectionGizmoHandle::ALL.len(),
+        "all 10 3D projection handles must project and draw on screen"
+    );
+
+    // Interactive pointer drag on MoveX handle changes projected UVs in ONE undo step.
+    let move_x_screen = report
+        .handles
+        .iter()
+        .find(|(h, _)| *h == ProjectionGizmoHandle::MoveX)
+        .map(|(_, p)| regia_core::math::Vec2::new(p[0], p[1]))
+        .expect("MoveX screen pos");
+    let uvs_before = world
+        .resource::<ModelingDocument>()
+        .uv_channel(0)
+        .expect("uv0")
+        .to_vec();
+    let frame_before = world.resource::<UvEditorState>().projection_gizmo.frame;
+    let undo_before = undo_depth(&world);
+
+    // Hover + press + drag + release on MoveX.
+    assert!(handle_projection_gizmo_pointer(
+        &mut world,
+        &camera,
+        size,
+        crate::modeling::PointerInput {
+            pos: Some(move_x_screen),
+            pressed: true,
+            down: true,
+            ..Default::default()
+        },
+    ));
+    assert!(handle_projection_gizmo_pointer(
+        &mut world,
+        &camera,
+        size,
+        crate::modeling::PointerInput {
+            pos: Some(move_x_screen + regia_core::math::Vec2::new(60.0, 0.0)),
+            down: true,
+            ..Default::default()
+        },
+    ));
+    assert!(handle_projection_gizmo_pointer(
+        &mut world,
+        &camera,
+        size,
+        crate::modeling::PointerInput {
+            pos: Some(move_x_screen + regia_core::math::Vec2::new(60.0, 0.0)),
+            released: true,
+            ..Default::default()
+        },
+    ));
+
+    assert_eq!(
+        undo_depth(&world),
+        undo_before + 1,
+        "a complete handle drag must record exactly one undo step"
+    );
+    let uvs_after = world
+        .resource::<ModelingDocument>()
+        .uv_channel(0)
+        .expect("uv0")
+        .to_vec();
+    let frame_after = world.resource::<UvEditorState>().projection_gizmo.frame;
+    assert_ne!(uvs_after, uvs_before, "MoveX handle drag must change UVs");
+    assert_ne!(
+        frame_after, frame_before,
+        "MoveX handle drag must move gizmo frame"
+    );
+
+    // Undo restores BOTH UVs and gizmo frame byte-for-byte; redo reapplies BOTH.
+    let mut stack = world.remove_resource::<UndoStack>().expect("undo");
+    assert!(stack.undo(&mut world));
+    assert_eq!(
+        world.resource::<ModelingDocument>().uv_channel(0),
+        Some(uvs_before.as_slice())
+    );
+    assert_eq!(
+        world.resource::<UvEditorState>().projection_gizmo.frame,
+        frame_before
+    );
+    assert!(stack.redo(&mut world));
+    assert_eq!(
+        world.resource::<ModelingDocument>().uv_channel(0),
+        Some(uvs_after.as_slice())
+    );
+    assert_eq!(
+        world.resource::<UvEditorState>().projection_gizmo.frame,
+        frame_after
+    );
+    world.insert_resource(stack);
+
+    // Drag + Alt cancel restores pre-drag state with ZERO extra undo entries.
+    let undo_pre_cancel = undo_depth(&world);
+    assert!(handle_projection_gizmo_pointer(
+        &mut world,
+        &camera,
+        size,
+        crate::modeling::PointerInput {
+            pos: Some(move_x_screen),
+            pressed: true,
+            down: true,
+            ..Default::default()
+        },
+    ));
+    assert!(handle_projection_gizmo_pointer(
+        &mut world,
+        &camera,
+        size,
+        crate::modeling::PointerInput {
+            pos: Some(move_x_screen + regia_core::math::Vec2::new(40.0, 0.0)),
+            down: true,
+            ..Default::default()
+        },
+    ));
+    handle_projection_gizmo_pointer(
+        &mut world,
+        &camera,
+        size,
+        crate::modeling::PointerInput {
+            pos: Some(move_x_screen + regia_core::math::Vec2::new(40.0, 0.0)),
+            alt: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(undo_depth(&world), undo_pre_cancel);
+    assert_eq!(
+        world.resource::<ModelingDocument>().uv_channel(0),
+        Some(uvs_after.as_slice())
+    );
+    assert_eq!(
+        world.resource::<UvEditorState>().projection_gizmo.frame,
+        frame_after
+    );
+
+    // Box and Cylinder modes draw valid cages and programmatic RotateZ / ScaleX drags update UVs.
+    for mode in [UvProjectMode::Box, UvProjectMode::Cylinder] {
+        open_projection_gizmo(&mut world, mode, Some(0), None, false).expect("mode");
+        let mut r = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            r = paint_projection_gizmo_overlay(ui, &world, &camera, rect);
+        });
+        out.textures_delta.clear();
+        assert!(!r.expect("drawn").cage_segments.is_empty());
+        drag_projection_gizmo_handle(&mut world, ProjectionGizmoHandle::RotateZ, 30.0).expect("rotate_z");
+        drag_projection_gizmo_handle(&mut world, ProjectionGizmoHandle::ScaleX, 0.5).expect("scale_x");
+    }
+
+    // Closing the gizmo makes programmatic drag fail cleanly.
+    close_projection_gizmo(&mut world);
+    let closed_err =
+        drag_projection_gizmo_handle(&mut world, ProjectionGizmoHandle::MoveX, 0.5).expect_err("closed");
+    assert_eq!(closed_err.code, codes::INVALID_INPUT);
+}
+
+#[test]
+fn kib_editor_model_uv_runtime_and_editor_matching_multi_tile_samples() {
+    use regia_render::uv_tiles::{UvTileSet, UvTileSlot, sample_atlas_srgb_u8};
+
+    let dir = regia_test_utils::unique_temp_dir("kib_uv_match_samples");
+    let tex_dir = dir.join("assets/textures");
+    std::fs::create_dir_all(&tex_dir).expect("textures dir");
+
+    let tile_1001_rgba = [224u8, 32, 32, 255];
+    let tile_1002_rgba = [32u8, 64, 224, 255];
+    let write_png = |path: &std::path::Path, rgba: [u8; 4]| {
+        let mut img = image::RgbaImage::new(8, 8);
+        for px in img.pixels_mut() {
+            *px = image::Rgba(rgba);
+        }
+        img.save(path).expect("save png");
+    };
+    let p1001 = tex_dir.join("prop.1001.png");
+    let p1002 = tex_dir.join("prop.1002.png");
+    write_png(&p1001, tile_1001_rgba);
+    write_png(&p1002, tile_1002_rgba);
+
+    let mut world = World::new();
+    let open = crate::level_io::new_level(&mut world);
+    world.insert_resource(open);
+    let mut stack = UndoStack::new();
+    stack.mark_saved();
+    world.insert_resource(stack);
+    let entity = world.spawn_empty().id();
+
+    let mut tiles_arg = std::collections::BTreeMap::new();
+    tiles_arg.insert(1001, ("assets/textures/prop.1001.png".to_owned(), p1001.clone()));
+    tiles_arg.insert(1002, ("assets/textures/prop.1002.png".to_owned(), p1002.clone()));
+
+    let ids = set_entity_multi_tile_preview(&mut world, entity, &tiles_arg, 0).expect("set multi_tile");
+    assert_eq!(ids, vec![1001, 1002]);
+    assert!(!world.resource::<UndoStack>().is_dirty());
+
+    // Build the matching runtime UvTileSet + LabMaterial independently and verify editor and
+    // runtime samples match on tile 1001, tile 1002, tile borders, and missing tile 1003.
+    let mut runtime_set = UvTileSet::new();
+    let solid = |rgba: [u8; 4]| regia_render::LabTexture {
+        width: 8,
+        height: 8,
+        rgba: rgba.iter().copied().cycle().take(8 * 8 * 4).collect(),
+    };
+    runtime_set
+        .insert_albedo(1001, solid(tile_1001_rgba))
+        .expect("1001");
+    runtime_set
+        .insert_albedo(1002, solid(tile_1002_rgba))
+        .expect("1002");
+    let mut runtime_mat = LabMaterial::default();
+    let grid = runtime_set.apply_to_material(&mut runtime_mat).expect("apply");
+    let runtime_atlas = runtime_mat.albedo.as_ref().expect("atlas");
+
+    for uv in [[0.5, 0.5], [0.999, 0.5], [1.001, 0.5], [1.5, 0.5], [2.5, 0.5]] {
+        let ed = sample_entity_uv_preview(&world, entity, uv).expect("editor sample");
+        let rt_set = runtime_set.sample_slot_srgb_u8(UvTileSlot::Albedo, uv);
+        let rt_atlas = sample_atlas_srgb_u8(runtime_atlas, grid, UvTileSlot::Albedo, uv);
+        assert_eq!(ed, rt_set, "editor and runtime UvTileSet mismatch at uv={uv:?}");
+        assert_eq!(ed, rt_atlas, "editor and runtime atlas mismatch at uv={uv:?}");
+    }
+    assert_eq!(
+        sample_entity_uv_preview(&world, entity, [0.5, 0.5]),
+        Some(tile_1001_rgba)
+    );
+    assert_eq!(
+        sample_entity_uv_preview(&world, entity, [1.5, 0.5]),
+        Some(tile_1002_rgba)
+    );
+    assert_eq!(
+        sample_entity_uv_preview(&world, entity, [2.5, 0.5]),
+        Some([255, 255, 255, 255])
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
 }

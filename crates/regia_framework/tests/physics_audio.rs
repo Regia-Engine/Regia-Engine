@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_audio::{
-    AudioPlugin, AudioSettings, ContactLoop, ImpactBank, ImpactBankDef, ImpactSet, SoundAsset, SoundAssets,
-    SoundClip,
+    AudioPlugin, AudioSettings, ContactLoop, ImpactBank, ImpactBankDef, ImpactSet, ImpactSetRef, SoundAsset,
+    SoundAssets, SoundClip,
 };
 use regia_core::math::Vec3;
 use regia_ecs::prelude::{ChildOf, Entity};
@@ -690,4 +690,175 @@ fn an_inaudible_rattle_is_still_cooled_down() {
             "an inaudible impact restarted within the {cooldown}-step cooldown: steps {logged_at:?}"
         );
     }
+}
+
+#[test]
+fn two_prefabs_with_the_same_physics_material_play_their_own_impacts() {
+    use regia_core::id::Guid;
+    use regia_ecs::prelude::Children;
+    use regia_ecs::reflect::AppTypeRegistry;
+    use regia_scene::prefab::PrefabTemplate;
+    use regia_scene::prelude::{PrefabLibrary, PrefabWorldExt, SceneFile, SpawnOptions};
+
+    let mut app = app();
+    app.init_resource::<PrefabLibrary>();
+    let registry = app.world().resource::<AppTypeRegistry>().0.clone();
+    let mut bodies = Vec::new();
+    for (i, set) in ["crate", "door"].into_iter().enumerate() {
+        let guid = Guid::from_u128(10 + i as u128);
+        let asset = Guid::from_u128(20 + i as u128);
+        let file = SceneFile::from_ron_str(&format!(
+            r#"(format_version: 1, entities: [(guid: "{guid}", components: {{
+                "regia_audio::impacts::ImpactSetRef": (set: "{set}"),
+            }})])"#
+        ))
+        .expect("authored prefab");
+        let template = PrefabTemplate::from_scene_file(asset, &file, &registry.read()).expect("bake");
+        app.world_mut().resource_mut::<PrefabLibrary>().insert(template);
+        let instance = app
+            .world_mut()
+            .spawn_prefab(
+                asset,
+                None,
+                &SpawnOptions::default(),
+                Guid::from_u128(30 + i as u128),
+            )
+            .expect("spawn prefab");
+        let body = app.world().get::<Children>(instance).expect("prefab content")[0];
+        app.world_mut().entity_mut(body).insert((
+            Transform::from_translation(Vec3::new(i as f32 * 3.0, 1.25, 0.0)),
+            RigidBody::dynamic(),
+            sounding_collider(ColliderShape::Box {
+                half_extents: Vec3::splat(0.25),
+            }),
+            PhysicsMaterialRef("wood".into()),
+        ));
+        bodies.push(body);
+    }
+    let mut def = bank_def();
+    for (name, clip) in [("crate", "wood_1"), ("door", "concrete_2")] {
+        def.materials
+            .insert(name.into(), ImpactSet::new(vec![clip.into()]));
+    }
+    app.insert_resource(ImpactBank::new(def));
+    step(&mut app, 90);
+    for (body, clip) in bodies.into_iter().zip(["wood_1", "concrete_2"]) {
+        let plays = impacts_of(&app, body);
+        assert!(
+            plays
+                .iter()
+                .any(|p| p.started && p.sound == clip && p.source.as_str() == "asset")
+        );
+    }
+}
+
+#[test]
+fn a_struck_floor_wins_over_a_moving_body_with_its_own_set() {
+    let mut app = app();
+    let floor = floor_entity(&mut app);
+    let body = spawn_box(&mut app, 0.0, 0.0, 1.0, Vec3::ZERO);
+    app.world_mut()
+        .entity_mut(body)
+        .insert(ImpactSetRef { set: "wood".into() });
+    app.world_mut().entity_mut(floor).insert(ImpactSetRef {
+        set: "concrete".into(),
+    });
+    step(&mut app, 90);
+    let plays = impacts_of(&app, body);
+    assert!(plays.iter().any(|p| p.started
+        && p.sound.starts_with("concrete_")
+        && p.source == regia_audio::ImpactSource::Asset(regia_audio::ImpactAssetRole::Struck)));
+}
+
+#[test]
+fn destruction_uses_the_matching_placed_assets_explicit_breaks() {
+    use regia_physics::destruction::DestructibleSourceStatus;
+    let mut app = app();
+    let mut def = bank_def();
+    def.materials.insert(
+        "door".into(),
+        ImpactSet {
+            breaks: vec!["wood_2".into()],
+            ..ImpactSet::default()
+        },
+    );
+    app.insert_resource(ImpactBank::new(def));
+    let id = DestructibleId(9);
+    app.world_mut().spawn((
+        DestructibleSourceStatus::Defined(id),
+        ImpactSetRef { set: "door".into() },
+    ));
+    step(&mut app, 2);
+    app.world_mut().write_message(DestructionFxMessage(DestructionFx {
+        destructible: id,
+        kind: FxKind::BondBreak,
+        position: [0.0; 3],
+        magnitude: 12.0,
+        fx_tag: "brick".into(),
+        seed: 42,
+    }));
+    step(&mut app, 2);
+    let play = app
+        .world()
+        .resource::<ImpactBank>()
+        .recent()
+        .find(|p| p.kind == "break")
+        .expect("break played");
+    assert!(play.started);
+    assert_eq!(
+        play.source,
+        regia_audio::ImpactSource::Asset(regia_audio::ImpactAssetRole::Destructible)
+    );
+    assert_eq!(play.sound, "wood_2");
+}
+
+#[test]
+fn editing_a_sliding_instances_ref_switches_between_asset_and_pair_clips() {
+    use regia_audio::{ImpactAssetRole, ImpactPair, ImpactSetName, ImpactSource};
+
+    let mut app = app();
+    let mut def = bank_def();
+    def.pairs.push(ImpactPair {
+        a: "wood".into(),
+        b: "concrete".into(),
+        set: ImpactSet {
+            scrape: Some("concrete_scrape".into()),
+            ..ImpactSet::default()
+        },
+    });
+    app.insert_resource(ImpactBank::new(def));
+    let floor = floor_entity(&mut app);
+    let body = spawn_box(&mut app, 0.0, 0.0, 0.0, Vec3::new(4.0, 0.0, 0.0));
+    let pair = |app: &App| {
+        let state = app.world().resource::<PhysicsAudioState>();
+        let pair = state.pair(body, floor).expect("active sliding pair");
+        assert!(pair.voice.is_some());
+        (pair.sound.clone(), pair.selection.clone())
+    };
+    step(&mut app, 6);
+    let pair_entry = (
+        Some("concrete_scrape".into()),
+        Some((
+            ImpactSource::Pair,
+            ImpactSetName::Pair(["wood".into(), "concrete".into()]),
+        )),
+    );
+    assert_eq!(pair(&app), pair_entry);
+    app.world_mut()
+        .entity_mut(body)
+        .insert(ImpactSetRef { set: "wood".into() });
+    step(&mut app, 2);
+    assert_eq!(
+        pair(&app),
+        (
+            Some("wood_scrape".into()),
+            Some((
+                ImpactSource::Asset(ImpactAssetRole::Other),
+                ImpactSetName::Named("wood".into())
+            ))
+        )
+    );
+    app.world_mut().entity_mut(body).remove::<ImpactSetRef>();
+    step(&mut app, 2);
+    assert_eq!(pair(&app), pair_entry);
 }

@@ -88,7 +88,7 @@ fn texel(result: &AtlasResult, v: u32) -> [f64; 2] {
     ]
 }
 
-fn chart_triangles(result: &AtlasResult) -> Vec<(u32, [[f64; 2]; 3])> {
+pub(super) fn chart_triangles(result: &AtlasResult) -> Vec<(u32, [[f64; 2]; 3])> {
     let mut out = Vec::new();
     for (c, chart) in result.charts.iter().enumerate() {
         for &face in &chart.faces {
@@ -99,7 +99,7 @@ fn chart_triangles(result: &AtlasResult) -> Vec<(u32, [[f64; 2]; 3])> {
     out
 }
 
-fn signed_area(t: &[[f64; 2]; 3]) -> f64 {
+pub(super) fn signed_area(t: &[[f64; 2]; 3]) -> f64 {
     0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]))
 }
 
@@ -140,7 +140,7 @@ fn triangles_overlap(a: &[[f64; 2]; 3], b: &[[f64; 2]; 3], shrink: f64) -> bool 
 
 /// The shared validity checks: every chart triangle counter-clockwise with positive area, inside
 /// the atlas, and no two triangles overlapping (exact pairwise test).
-fn assert_valid(result: &AtlasResult, face_count: usize) {
+pub(super) fn assert_valid(result: &AtlasResult, face_count: usize) {
     assert_eq!(result.indices.len(), face_count * 3);
     for v in &result.vertices {
         assert!(
@@ -185,7 +185,7 @@ fn assert_valid(result: &AtlasResult, face_count: usize) {
 
 /// Footprint texels of every chart (texels whose interior a chart triangle covers), as a label
 /// grid; asserts two charts never share a texel.
-fn footprints(result: &AtlasResult) -> Vec<u32> {
+pub(super) fn footprints(result: &AtlasResult) -> Vec<u32> {
     let (w, h) = (result.width as usize, result.height as usize);
     let mut label = vec![u32::MAX; w * h];
     let mut mask = vec![false; w * h];
@@ -598,16 +598,20 @@ fn awkward_meshes_still_produce_valid_atlases() {
     }
     cases.push(("thin strip", positions, indices));
     for (name, positions, indices) in cases {
-        let result = generate(
-            &AtlasMesh::new(&positions, &indices),
-            &AtlasOptions {
-                resolution: 256,
-                ..AtlasOptions::default()
-            },
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(result.warnings.is_empty(), "{name}: {:?}", result.warnings);
-        assert_valid(&result, indices.len() / 3);
-        footprints(&result);
+        for backend in AtlasBackend::ALL {
+            let name = format!("{name}, {}", backend.name());
+            let result = generate(
+                &AtlasMesh::new(&positions, &indices),
+                &AtlasOptions {
+                    backend,
+                    resolution: 256,
+                    ..AtlasOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(result.warnings.is_empty(), "{name}: {:?}", result.warnings);
+            assert_valid(&result, indices.len() / 3);
+            footprints(&result);
+        }
     }
 }

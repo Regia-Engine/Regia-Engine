@@ -159,6 +159,7 @@ pub(crate) fn row_filter(
 pub(crate) fn component_ui(
     ui: &mut egui::Ui,
     world: &mut World,
+    entity: Entity,
     value: &mut dyn PartialReflect,
     assets: &Arc<[(String, ContentKind)]>,
     filter: Option<&RowFilter>,
@@ -188,6 +189,7 @@ pub(crate) fn component_ui(
     let visible = |prop: &PropDecl| filter.is_none_or(|filter| filter.row_visible(&prop_path(&prop.name)));
     let mut edited = false;
     let mut pin_requests: Vec<(String, bool)> = Vec::new();
+    let mut live_tune: Vec<String> = Vec::new();
     let pinned: Vec<&PropDecl> = decl
         .props
         .iter()
@@ -205,7 +207,7 @@ pub(crate) fn component_ui(
                         pinned: true,
                         filter,
                     };
-                    edited |= row.ui(ui, world, component, assets, &mut pin_requests);
+                    edited |= row.ui(ui, world, component, assets, &mut pin_requests, &mut live_tune);
                 }
             });
     }
@@ -217,13 +219,17 @@ pub(crate) fn component_ui(
             pinned,
             filter,
         };
-        edited |= row.ui(ui, world, component, assets, &mut pin_requests);
+        edited |= row.ui(ui, world, component, assets, &mut pin_requests, &mut live_tune);
     }
     // A pin pick is an input event (one pass only) and setting a pin is idempotent.
     for (path, on) in pin_requests {
         if let Err(err) = crate::inspector::pinned::set_pin(world, TYPE_PATH, &path, on) {
             tracing::warn!(target: "regia_editor", "pin script property: {err}");
         }
+    }
+    // A live-tuning pin writes a file, so the discarded layout pass must not run it.
+    if !ui.ctx().will_discard() && !live_tune.is_empty() {
+        crate::tune_pins::pin_lua_properties(world, entity, &decl.name, &live_tune);
     }
     if !edited {
         return Vec::new();
@@ -251,6 +257,7 @@ impl PropRow<'_> {
         component: &mut LuaComponent,
         assets: &Arc<[(String, ContentKind)]>,
         pins: &mut Vec<(String, bool)>,
+        live_tune: &mut Vec<String>,
     ) -> bool {
         let path = prop_path(&self.prop.name);
         let positions = self
@@ -274,6 +281,13 @@ impl PropRow<'_> {
                 .clicked()
                 {
                     pins.push((pin_path(&self.decl.name, &self.prop.name), !self.pinned));
+                    ui.close();
+                }
+                if matches!(self.prop.ty, PropType::Number | PropType::Bool)
+                    && crate::agent_parity::action_button(ui, &crate::agent_parity::LIVE_TUNING_PIN_FIELD)
+                        .clicked()
+                {
+                    live_tune.push(self.prop.name.clone());
                     ui.close();
                 }
             });
@@ -334,7 +348,7 @@ fn prop_ui(
                 ui.add(egui::TextEdit::multiline(&mut s).desired_rows(3))
                     .changed()
             } else {
-                ui.add(egui::TextEdit::singleline(&mut s).desired_width(160.0))
+                ui.add(crate::controls::floor_singleline(ui, &mut s).desired_width(160.0))
                     .changed()
             };
             if changed {
@@ -462,7 +476,14 @@ fn prop_ui(
                     ui.weak(tr!("ed-lua-inspector-none", "none"));
                 }
             }
-            if bits.is_some() && ui.small_button(tr!("ed-lua-inspector-clear", "clear")).clicked() {
+            if bits.is_some()
+                && ui
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-lua-inspector-clear", "clear"),
+                    ))
+                    .clicked()
+            {
                 cleared = true;
             }
             if cleared {

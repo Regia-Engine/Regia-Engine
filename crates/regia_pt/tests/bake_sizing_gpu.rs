@@ -55,11 +55,10 @@ fn a_bake_of_the_small_stand_in_matches_its_sizing() {
     );
     let v = &bake.volume;
     let ground = v.terrain.as_ref().map_or(0, |t| t.ground.len() as u64 * 4);
-    // The renderer's buffer holds four SH records per probe (the extra suns folded into the sun
-    // bounce), the file five (359ac22f28, v08-fgiv-extra-suns, ADR-10494): the runtime bytes count
-    // `runtime_sh_bytes`, as `bake_sizing`'s own unit test does since that commit (ADR-11460).
+    // The renderer's buffer holds all five SH records per probe unchanged (ADR-15791): runtime
+    // bytes count `runtime_sh_bytes`, matching the file's SH section.
     let runtime_sh = v.runtime_sh_bytes().len();
-    assert_eq!(runtime_sh * 5, v.sh_bytes().len() * 4);
+    assert_eq!(runtime_sh, v.sh_bytes().len());
     assert_eq!(
         sizing.volume.runtime,
         (v.meta_bytes().len() + runtime_sh + v.moment_bytes().len()) as u64

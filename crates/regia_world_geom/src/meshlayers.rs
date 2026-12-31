@@ -17,16 +17,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::{GeomSettings, SettingsError};
 
-/// The version this engine writes and reads (2, ADR-10408). A newer file is refused
-/// ([`MeshLayersError::NewerVersion`]). A v1 file reads as v2: `render_only` is false and `cover`
-/// is absent. v1 is the only older version ([`mesh_layers_migration_sources`]).
-pub const MESH_LAYERS_FORMAT_VERSION: u32 = 2;
+/// The version this engine writes and reads (3, ADR-16872). A newer file is refused
+/// ([`MeshLayersError::NewerVersion`]). A v1 file has no `render_only` and no `cover` (ADR-10408), and a
+/// v1 or v2 file has no `voxel_volumes` and no `voxel_seam_mm`: each reads as its default.
+pub const MESH_LAYERS_FORMAT_VERSION: u32 = 3;
 
-/// Versions `upgrade-project` rewrites to [`MESH_LAYERS_FORMAT_VERSION`] (ADR-10408). The step is
-/// the version number only; `<map>.passages.ron` is the same family and the same step.
+/// Versions `upgrade-project` rewrites to [`MESH_LAYERS_FORMAT_VERSION`] (ADR-10408, ADR-16872). Each step
+/// is the version number only; `<map>.passages.ron` is the same family and the same step.
 #[must_use]
 pub fn mesh_layers_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
 /// Default render chunk side, metres (spec 26 § 2a.5).
@@ -98,6 +98,19 @@ pub struct MeshLayersDocument {
     /// absent does not fail. Old documents still parse.
     #[serde(default)]
     pub audit: crate::checks::BakeAudit,
+    /// Voxel volumes: boxes of ground the sim can dig (spec 122 § 11.1), in document order. Omitted =
+    /// none, and the cooked bytes are those of a build without the feature.
+    #[cfg(feature = "d2_voxels")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voxel_volumes: Vec<crate::voxel_source::VoxelVolumeSource>,
+    /// The largest step between the cooked ground and a volume's field at the volume's ring, millimetres (spec 122
+    /// § 11.2 item 6, `voxel_ring_step`; default 10). A cook limit, not a run-time setting.
+    #[cfg(feature = "d2_voxels")]
+    #[serde(
+        default = "crate::voxel_source::default_voxel_seam_mm",
+        skip_serializing_if = "crate::voxel_source::is_default_voxel_seam_mm"
+    )]
+    pub voxel_seam_mm: u32,
 }
 
 /// The sim ground mode (spec 121 § 3).
@@ -429,6 +442,10 @@ impl MeshLayersDocument {
             layers: Vec::new(),
             waive: Vec::new(),
             audit: crate::checks::BakeAudit::default(),
+            #[cfg(feature = "d2_voxels")]
+            voxel_volumes: Vec::new(),
+            #[cfg(feature = "d2_voxels")]
+            voxel_seam_mm: crate::voxel_source::DEFAULT_VOXEL_SEAM_MM,
         }
     }
 
@@ -572,15 +589,19 @@ impl MeshLayersDocument {
                 }
             }
         }
+        #[cfg(feature = "d2_voxels")]
+        crate::voxel_source::validate_volumes(&self.voxel_volumes, self.voxel_seam_mm, &holes)?;
         crate::checks::validate_authored(&self.waive, &self.audit).map_err(MeshLayersError::Invalid)?;
         Ok(())
     }
 
     /// The paths of every file the document names, in layer order, then the shell cover files in
-    /// layer order (the cook hashes them into the input hash).
+    /// layer order, then the voxel volumes' op files in document order (the cook hashes them into the
+    /// input hash).
     #[must_use]
     pub fn named_files(&self) -> Vec<&str> {
-        self.layers
+        let files = self
+            .layers
             .iter()
             .map(|l| match &l.source {
                 LayerSource::Passages { path }
@@ -592,8 +613,10 @@ impl MeshLayersDocument {
                 self.layers
                     .iter()
                     .filter_map(|l| l.cover.as_ref().map(|c| c.path.as_str())),
-            )
-            .collect()
+            );
+        #[cfg(feature = "d2_voxels")]
+        let files = files.chain(self.voxel_volumes.iter().filter_map(|v| v.ops.as_deref()));
+        files.collect()
     }
 }
 

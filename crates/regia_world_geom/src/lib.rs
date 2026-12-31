@@ -95,6 +95,20 @@ pub mod settings;
 pub mod tunnel_bake;
 pub mod units;
 pub mod viscells;
+#[cfg(feature = "d2_voxels")]
+pub mod voxel_cook;
+// The rectangles where the voxel field is the ground: empty without the feature `d2_voxels`.
+#[cfg(feature = "stage_b")]
+mod voxel_domains;
+// The field's part of the queries, and of the state, the edits and the snapshot (spec 122 §§ 11.3 and 11.4).
+#[cfg(feature = "d2_voxels")]
+mod voxel_queries;
+#[cfg(feature = "d2_voxels")]
+pub mod voxel_source;
+#[cfg(feature = "d2_voxels")]
+mod voxel_state;
+#[cfg(feature = "d2_voxels")]
+pub mod voxel_table;
 mod zipper;
 pub mod zones;
 
@@ -107,7 +121,7 @@ pub use los::GroundLos;
 pub use los::NativeLos;
 
 pub use cooked::{CookedMeshLayers, GeomLoadError, WorldGeomCooked};
-pub use geom::{TriRef, WorldGeom};
+pub use geom::{GeomHandshake, GeomHandshakeError, QueryTableBytes, TriRef, WorldGeom};
 pub use meshlayers::{GroundMode, MeshLayersDocument};
 pub use settings::GeomSettings;
 pub use units::{m_to_mm, mm_to_m};
@@ -140,7 +154,6 @@ pub const QUERY_BITS_VERSION: u32 = 8;
 
 #[cfg(feature = "stage_b")]
 pub mod query;
-#[cfg(feature = "stage_b")]
 mod query_index;
 #[cfg(all(feature = "stage_b", any(test, feature = "stats")))]
 pub use query::QueryStats;
@@ -160,7 +173,6 @@ pub use query_segment::{FaceMask, SegmentHit};
 mod query_pyramid;
 
 // The segment and disc-push tables built at load (plan row W-11, ADR-8815).
-#[cfg(feature = "stage_b")]
 mod query_seg_index;
 
 // Test support only: reuse the audited allocator without pulling in rendering or ECS.
@@ -181,7 +193,6 @@ pub mod allocation_counter;
 #[cfg(all(feature = "stage_b", test))]
 mod query_ground;
 // The fine column directory, its box table and the per-hit evaluation (ADR-8817).
-#[cfg(feature = "stage_b")]
 mod query_column;
 
 // The capsule wall push and its vertical rule, and the character mover (ADR-8323).
@@ -199,6 +210,8 @@ pub use edit::{
     DirtyRect, EditStats, Generation, GeomEditError, GeomSnapshotError, GeomState, GroundEdit, GroundEdits,
     HeightRectMm,
 };
+#[cfg(feature = "d2_voxels")]
+pub use voxel_state::{VoxelDirty, VoxelOp};
 
 #[cfg(feature = "stage_b")]
 pub mod blockers;
@@ -230,3 +243,9 @@ mod plane_math;
 // The capsule mover as the lockstep walker's `regia_detsim::walker::DetMover`.
 #[cfg(feature = "stage_b")]
 pub mod walker_mover;
+
+// Generic cooked support-grid collider (floors, wall spans, door mouths; ADR-16861).
+pub mod support_grid;
+
+// Grid-based on-foot character controller (`GridFootStep`) and sphere buckets (ADR-16861).
+pub mod grid_foot;

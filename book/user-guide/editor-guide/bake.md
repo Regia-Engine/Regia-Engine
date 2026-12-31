@@ -9,7 +9,7 @@ a crash in a bake cannot take the editor down. One bake runs at a time per tab.
 
 | Tab | Runs | Use it to |
 |---|---|---|
-| **Bake** | `regia bake-gi` on a description the tab writes | Place one probe volume in the level, choose a quality and bake it |
+| **Bake** | `regia bake-gi` on a description the tab writes | Place one or more probe boxes in the level, save them, choose a quality and bake them |
 | **Bake runner** | `regia bake-gi` on a built-in scene or a project `.bake.ron` | Run a hand-written description with progress and cancel |
 | **Lightmaps** | `regia bake-lightmaps` | Bake per-mesh lightmaps for the open level or a description, and review the atlas |
 
@@ -73,8 +73,9 @@ Enter or Space.
 ## Known limits
 
 - The CLI program must be found; without it a bake reports `bake_spawn_failed`.
-- The Bake tab's volume is one box; for bricks over a whole level, write a `.bake.ron` and use the
-  Bake runner.
+- The Bake tab places boxes one at a time or, with **Boxes from level**, over the whole level. Interior
+  shells and terrain layers are written in a `.bake.ron` by hand and run in the Bake runner.
+- The Bake tab brings back the boxes of a level's saved description, not its quality settings.
 - The seam **Budget** here is a preview value; a shipping package reads `[lightmaps] seam_budget` in
   `Regia.toml`.
 

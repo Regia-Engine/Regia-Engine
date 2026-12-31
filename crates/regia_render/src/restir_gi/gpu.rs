@@ -10,55 +10,72 @@ use regia_core::glam::Mat4;
 use super::{RestirGiAllocation, RestirGiAllocationKind, RestirGiError, RestirGiSettings, RestirGiWork};
 use crate::TrackedDevice;
 use crate::frame_work::counted::*;
+use crate::gi_denoise::confidence::{MAX_CONFIDENCE_PASSES, confidence_cells};
+use crate::gi_denoise::gpu::confidence_bytes;
 
 /// Full module: ray-query extension declarations must precede every other declaration.
-pub(crate) const SOURCE: &str = concat!(
+/// Uses global-buffer hit-attribute fetch (`rt_hit_attributes.wgsl`), requiring no `vertex_return`.
+pub const SOURCE: &str = concat!(
     "enable wgpu_ray_query;\n",
-    "enable wgpu_ray_query_vertex_return;\n",
     "enable f16;\n",
     include_str!("../../shaders/ddgi_common.wgsl"),
     "\n",
     include_str!("../../shaders/ddgi_sample.wgsl"),
     "\n",
-    include_str!("../../shaders/gi_denoise.wgsl"),
+    include_str!("../../shaders/rt_hit_attributes.wgsl"),
+    "\n",
+    include_str!("../../shaders/gi_confidence.wgsl"),
     "\n",
     include_str!("restir_gi.wgsl"),
 );
 
 const WORKGROUP: u32 = 8;
-const VEC4: u64 = 16;
-// The packed reservoir (ADR-10164): visible/hit/object_hit/weights stay f32, the two octahedral
-// normals and the HDR radiance pack to f16. Five vec4 = 80 bytes, down from the six-vec4 96.
-const RESERVOIR_BYTES: u64 = 80;
-const INPUT_SLOTS: u64 = 3;
-const HISTORY_SLOTS: u64 = 3;
-const ACC_SLOTS: u64 = 2;
+// Packed reservoir (ADR-10164): 15 32-bit words (60 B), omitting fields dead across pass
+// boundaries (visible.w, object_hit.w, weight_sum, valid) and packing normals + radiance + M
+// into four f16x2 words while keeping positions, object_hit and contribution W in f32.
+const RESERVOIR_BYTES: u64 = 60;
+// Persistent denoiser history (ADR-10164): f16 RGB + length, f32 moments + depth, f16x2 normal.
+const DENOISE_HISTORY_BYTES: u64 = 24;
+// Short luminance average of the change detector (ADR-16292), allocated only while it is on.
+const SHORT_HISTORY_BYTES: u64 = 4;
+// Word layout of Phase-2 denoiser scratch aliased onto `resources.temporal` (15 u32 words/px):
+// ping (3) + pong (3) + acc (6) + anti-lag blocks (<= 1) <= 13 words/px <= 15 words/px.
+const SCRATCH_PING_WORDS: u64 = 3;
+const SCRATCH_PONG_WORDS: u64 = 3;
+const SCRATCH_ACC_WORDS: u64 = 6;
+const SCRATCH_WORDS_PER_PIXEL: u64 = RESERVOIR_BYTES / 4;
 const PARAM_SLOTS: u64 = 1 + crate::gi_denoise::MAX_ATROUS_ITERATIONS as u64;
 const STATS_BYTES: u64 = 13 * 4;
+// History confidence adds the three retrace counters while it is on (ADR-16976).
+const CONFIDENT_STATS_BYTES: u64 = STATS_BYTES + 3 * 4;
+// One slot with the whole pass count for the passes around the filter, then one per filter pass.
+const CONFIDENCE_SLOTS: u64 = 1 + MAX_CONFIDENCE_PASSES as u64;
 const FLAG_HISTORY: u32 = 1;
 const FLAG_TEMPORAL: u32 = 2;
 const FLAG_VALIDATE: u32 = 4;
 const FLAG_STORE_FIRST_PASS: u32 = 2;
+const FLAG_CONFIDENCE: u32 = 4;
 const MAP_PENDING: u8 = 0;
 const MAP_DONE: u8 = 1;
 const MAP_FAILED: u8 = 2;
 
-const _: () = assert!(RESERVOIR_BYTES == 5 * VEC4);
+const _: () = assert!(RESERVOIR_BYTES == 15 * 4);
+const _: () = assert!(DENOISE_HISTORY_BYTES == 6 * 4);
+// The anti-lag squares and the shortened-history marks take at most one word per pixel each.
+const _: () =
+    assert!(SCRATCH_PING_WORDS + SCRATCH_PONG_WORDS + SCRATCH_ACC_WORDS + 2 <= SCRATCH_WORDS_PER_PIXEL);
+const _: () = assert!(PARAM_SLOTS >= 2);
 
 // Buffer labels: the same constant names the created object and its memory-report row.
 const L_PARAMS: &str = "restir gi params";
 const L_DENOISE_PARAMS: &str = "restir gi denoise params";
-const L_NULL_READ: &str = "restir gi null read";
-const L_NULL_WRITE: &str = "restir gi null write";
 const L_RESERVOIR_0: &str = "restir gi reservoir 0";
 const L_RESERVOIR_1: &str = "restir gi reservoir 1";
 const L_TEMPORAL: &str = "restir gi temporal";
-const L_DENOISE_INPUT: &str = "restir gi denoise input";
 const L_DENOISE_HISTORY: &str = "restir gi denoise history";
-const L_DENOISE_ACC: &str = "restir gi denoise acc";
-const L_DENOISE_BLOCKS: &str = "restir gi denoise blocks";
-const L_DENOISE_PING: &str = "restir gi denoise ping";
-const L_DENOISE_PONG: &str = "restir gi denoise pong";
+const L_SHORT_HISTORY: &str = "restir gi short history";
+const L_CELLS: &str = "restir gi confidence cells";
+const L_CONFIDENCE_PARAMS: &str = "restir gi confidence params";
 const L_STATS: &str = "restir gi stats";
 const L_STATS_READBACK: &str = "restir gi stats readback";
 
@@ -93,10 +110,16 @@ pub struct RestirGiInputs<'a> {
     pub ddgi_uniform: &'a wgpu::Buffer,
     /// Existing probe data, including the screen region this pass replaces.
     pub ddgi_data: &'a wgpu::Buffer,
-    /// `HitMaterial` records indexed by each opaque instance's `custom_data - 1`.
+    /// `HitMaterial` records indexed by each record's `material_index - 1`.
     pub materials: &'a wgpu::Buffer,
     /// Records in `materials`.
     pub material_count: u32,
+    /// Per-instance [`crate::hwrt::RtHitRecord`] buffer indexed by `instance_custom_data - 1`.
+    pub hit_records: &'a wgpu::Buffer,
+    /// Global `u32` triangle index buffer for ray-hit attribute fetch.
+    pub hit_indices: &'a wgpu::Buffer,
+    /// Global `f32` vertex attribute buffer for ray-hit attribute fetch.
+    pub hit_vertices: &'a wgpu::Buffer,
     /// Camera position.
     pub eye: [f32; 3],
     /// Longest path and visibility ray, world units.
@@ -135,11 +158,131 @@ struct DenoiseParamsGpu {
     edge: [f32; 4],
     extra: [f32; 4],
     antilag: [f32; 4],
+    offsets: [u32; 4],
+    fast: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ConfidenceParamsGpu {
+    size: [u32; 4],
+    grid: [f32; 4],
+    tune: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct HitMaterialLayout {
+    base_color: [f32; 4],
+    emissive: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct PackedReservoirLayout {
+    visible_x: f32,
+    visible_y: f32,
+    visible_z: f32,
+    material_id: u32,
+    hit_x: f32,
+    hit_y: f32,
+    hit_z: f32,
+    contribution: f32,
+    object_hit_x: f32,
+    object_hit_y: f32,
+    object_hit_z: f32,
+    visible_normal: [u16; 2],
+    hit_normal: [u16; 2],
+    radiance_rg: [u16; 2],
+    radiance_bm: [u16; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct DenoiseHistoryLayout {
+    color_rg: [u16; 2],
+    color_b_len: [u16; 2],
+    m1: f32,
+    m2: f32,
+    depth: f32,
+    normal_oct: [u16; 2],
+}
+
+const _: () = assert!(size_of::<PackedReservoirLayout>() as u64 == RESERVOIR_BYTES);
+const _: () = assert!(size_of::<DenoiseHistoryLayout>() as u64 == DENOISE_HISTORY_BYTES);
+
+/// Shader-contract rows for `restir_gi.wgsl` (`RtHitRecord` is in `hwrt::hit_attr::contract_rows`
+/// and `DdgiUniform` is in `ddgi::contract_rows`).
+pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
+    const FILE: &str = "restir_gi.wgsl";
+    vec![
+        crate::contract_row!(
+            FILE,
+            "RestirParams",
+            ParamsGpu {
+                world_from_clip,
+                size,
+                cfg,
+                tol,
+                ray,
+                validation,
+                eye
+            }
+        ),
+        crate::contract_row!(
+            FILE,
+            "DenoiseParams",
+            DenoiseParamsGpu {
+                size,
+                temporal,
+                edge,
+                extra,
+                antilag,
+                offsets,
+                fast
+            }
+        ),
+        crate::contract_row!(FILE, "ConfidenceParams", ConfidenceParamsGpu { size, grid, tune }),
+        crate::contract_row!(FILE, "HitMaterial", HitMaterialLayout { base_color, emissive }),
+        crate::contract_row!(
+            FILE,
+            "PackedReservoir",
+            PackedReservoirLayout {
+                visible_x,
+                visible_y,
+                visible_z,
+                material_id,
+                hit_x,
+                hit_y,
+                hit_z,
+                contribution,
+                object_hit_x,
+                object_hit_y,
+                object_hit_z,
+                visible_normal,
+                hit_normal,
+                radiance_rg,
+                radiance_bm
+            }
+        ),
+        crate::contract_row!(
+            FILE,
+            "DenoiseHistory",
+            DenoiseHistoryLayout {
+                color_rg,
+                color_b_len,
+                m1,
+                m2,
+                depth,
+                normal_oct
+            }
+        ),
+    ]
 }
 
 struct Pipelines {
     restir_layout: wgpu::BindGroupLayout,
-    composite_layout: wgpu::BindGroupLayout,
+    phase2_layout: wgpu::BindGroupLayout,
     initial_temporal: wgpu::ComputePipeline,
     spatial: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
@@ -153,6 +296,18 @@ struct Pipelines {
     store: wgpu::ComputePipeline,
 }
 
+/// The history-confidence passes (ADR-16976), compiled the first time the switch is on.
+struct ConfidencePipelines {
+    /// Group 0 of the retrace: the cells and their parameters. It leaves the history out, so the
+    /// pass binds ten storage buffers and no more.
+    retrace_layout: wgpu::BindGroupLayout,
+    /// Group 0 of the cell passes: the denoiser history, the cells and their parameters.
+    cells_layout: wgpu::BindGroupLayout,
+    retrace: wgpu::ComputePipeline,
+    init: wgpu::ComputePipeline,
+    filter: wgpu::ComputePipeline,
+}
+
 #[derive(Clone, PartialEq)]
 struct BindKey {
     generation: u64,
@@ -163,6 +318,9 @@ struct BindKey {
     ddgi_uniform: wgpu::Buffer,
     ddgi_data: wgpu::Buffer,
     materials: wgpu::Buffer,
+    hit_records: wgpu::Buffer,
+    hit_indices: wgpu::Buffer,
+    hit_vertices: wgpu::Buffer,
     scene_epoch: u64,
 }
 
@@ -174,24 +332,26 @@ impl Resources {
                 (L_RESERVOIR_0, &self.reservoirs[0]),
                 (L_RESERVOIR_1, &self.reservoirs[1]),
                 (L_TEMPORAL, &self.temporal),
-                (L_DENOISE_INPUT, &self.frame_input),
                 (L_DENOISE_HISTORY, &self.denoise_history),
-                (L_DENOISE_ACC, &self.acc),
-                (L_DENOISE_BLOCKS, &self.blocks),
-                (L_DENOISE_PING, &self.ping),
-                (L_DENOISE_PONG, &self.pong),
                 (L_STATS, &self.stats),
                 (L_STATS_READBACK, &self.stats_staging),
             ]
             .map(|(label, buffer)| buffer_row(label, buffer, true)),
         );
+        if let Some(short) = &self.short_history {
+            out.push(buffer_row(L_SHORT_HISTORY, short, true));
+        }
+        if let Some(confidence) = &self.confidence {
+            out.push(buffer_row(L_CELLS, &confidence.cells, true));
+            out.push(buffer_row(L_CONFIDENCE_PARAMS, &confidence.params, true));
+        }
     }
 }
 
 struct RestirGroup {
     key: BindKey,
     group: wgpu::BindGroup,
-    composite: wgpu::BindGroup,
+    phase2: wgpu::BindGroup,
 }
 
 enum StatsReadback {
@@ -204,24 +364,50 @@ struct Pending {
     parity: usize,
     size: (u32, u32),
     screen_size: (u32, u32),
+    /// Columns and rows of history-confidence cells, on a frame that retraces.
+    cells: Option<(u32, u32)>,
+}
+
+/// The buffers only a setting asks for. Off, neither exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Extras {
+    /// Hold the short luminance average (ADR-16292).
+    short_history: bool,
+    /// Side of a history-confidence cell in pixels; 0 while that switch is off.
+    cell_side: u32,
+}
+
+/// What history confidence holds while it is on (ADR-16976).
+struct ConfidenceResources {
+    cells: wgpu::Buffer,
+    /// [`CONFIDENCE_SLOTS`] dynamic-offset slots.
+    params: wgpu::Buffer,
+}
+
+/// The two bind groups of the confidence passes.
+#[derive(Clone)]
+struct ConfidenceGroups {
+    retrace: wgpu::BindGroup,
+    cells: wgpu::BindGroup,
 }
 
 struct Resources {
+    extras: Extras,
     size: (u32, u32),
     reservoirs: [wgpu::Buffer; 2],
     temporal: wgpu::Buffer,
-    frame_input: wgpu::Buffer,
     denoise_history: wgpu::Buffer,
-    acc: wgpu::Buffer,
-    blocks: wgpu::Buffer,
-    ping: wgpu::Buffer,
-    pong: wgpu::Buffer,
+    /// Short luminance average (ADR-16292); `None` while the change detector is off.
+    short_history: Option<wgpu::Buffer>,
+    /// `None` while history confidence is off.
+    confidence: Option<ConfidenceResources>,
+    /// Built by the first frame that retraces.
+    confidence_groups: Option<ConfidenceGroups>,
     stats: wgpu::Buffer,
     stats_staging: wgpu::Buffer,
     stats_state: StatsReadback,
     groups: [Option<RestirGroup>; 2],
-    to_ping: wgpu::BindGroup,
-    to_pong: wgpu::BindGroup,
+    denoise_group: wgpu::BindGroup,
 }
 
 /// Persistent ReSTIR GI pipelines, reservoirs, denoiser history and asynchronous work readback.
@@ -229,9 +415,11 @@ pub struct RestirGiGpu {
     settings: RestirGiSettings,
     seed: u32,
     pipes: Pipelines,
-    null_group: wgpu::BindGroup,
-    null_read: wgpu::Buffer,
-    null_write: wgpu::Buffer,
+    module: wgpu::ShaderModule,
+    confidence_pipes: Option<ConfidencePipelines>,
+    confidence_stride: u64,
+    confidence_bytes: Vec<u8>,
+    empty_group: wgpu::BindGroup,
     params: wgpu::Buffer,
     params_bytes: ParamsGpu,
     denoise_params: wgpu::Buffer,
@@ -321,18 +509,121 @@ fn denoise_layout(device: &TrackedDevice) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
-            storage(1, true),
+            storage(1, false),
             storage(2, false),
             storage(3, false),
-            storage(4, true),
-            storage(5, false),
-            storage(6, false),
+            storage(4, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<ConfidenceParamsGpu>() as u64),
+                },
+                count: None,
+            },
         ],
     })
 }
 
+/// Bytes between two dynamic-offset slots of a `size`-byte uniform block.
+fn uniform_stride(device: &TrackedDevice, size: usize) -> u64 {
+    let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+    (size as u64).div_ceil(align) * align
+}
+
+/// The first `size` bytes of a slot in `buffer`; a dynamic offset selects the slot.
+fn uniform_slot(binding: u32, buffer: &wgpu::Buffer, size: usize) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new(size as u64),
+        }),
+    }
+}
+
+impl ConfidencePipelines {
+    fn new(
+        device: &TrackedDevice,
+        module: &wgpu::ShaderModule,
+        restir_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let _span = tracing::debug_span!("restir_gi_confidence_compile").entered();
+        let slot = wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(size_of::<ConfidenceParamsGpu>() as u64),
+            },
+            count: None,
+        };
+        let group_layout = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries,
+            })
+        };
+        let retrace_layout = group_layout("restir gi retrace bgl", &[storage(4, false), slot]);
+        let cells_layout = group_layout(
+            "restir gi confidence bgl",
+            &[storage(1, false), storage(4, false), slot],
+        );
+        let pipe = |entry: &str, groups: &[Option<&wgpu::BindGroupLayout>]| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry),
+                bind_group_layouts: groups,
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: crate::pipeline_cache::cache_for(device).as_deref(),
+            })
+        };
+        let retrace = pipe("gi_retrace", &[Some(&retrace_layout), Some(restir_layout)]);
+        let init = pipe("confidence_init", &[Some(&cells_layout)]);
+        let filter = pipe("confidence_filter", &[Some(&cells_layout)]);
+        Self {
+            retrace_layout,
+            cells_layout,
+            retrace,
+            init,
+            filter,
+        }
+    }
+
+    fn groups(
+        &self,
+        device: &TrackedDevice,
+        history: &wgpu::Buffer,
+        confidence: &ConfidenceResources,
+    ) -> ConfidenceGroups {
+        let slot = || uniform_slot(5, &confidence.params, size_of::<ConfidenceParamsGpu>());
+        ConfidenceGroups {
+            retrace: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("restir gi retrace"),
+                layout: &self.retrace_layout,
+                entries: &[buf(4, &confidence.cells), slot()],
+            }),
+            cells: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("restir gi confidence"),
+                layout: &self.cells_layout,
+                entries: &[buf(1, history), buf(4, &confidence.cells), slot()],
+            }),
+        }
+    }
+}
+
 impl RestirGiGpu {
-    /// Compiles every pass on a ray-query, hit-vertex-return device.
+    /// Compiles every pass on a ray-query device with `SHADER_F16` (no `vertex_return` required).
     ///
     /// # Errors
     /// [`RestirGiError::InvalidSetting`] or [`RestirGiError::Unsupported`].
@@ -342,9 +633,6 @@ impl RestirGiGpu {
         if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
             return Err(RestirGiError::Unsupported("EXPERIMENTAL_RAY_QUERY"));
         }
-        if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) {
-            return Err(RestirGiError::Unsupported("EXPERIMENTAL_RAY_HIT_VERTEX_RETURN"));
-        }
         if !features.contains(wgpu::Features::SHADER_F16) {
             return Err(RestirGiError::Unsupported("SHADER_F16"));
         }
@@ -352,6 +640,10 @@ impl RestirGiGpu {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("restir gi"),
             source: crate::wgsl_source(SOURCE),
+        });
+        let empty_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("restir gi empty bgl"),
+            entries: &[],
         });
         let denoise_layout = denoise_layout(device);
         let restir_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -365,7 +657,7 @@ impl RestirGiGpu {
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::AccelerationStructure { vertex_return: true },
+                    ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
                     count: None,
                 },
                 buffer_entry(6, wgpu::BufferBindingType::Uniform),
@@ -375,31 +667,32 @@ impl RestirGiGpu {
                 storage(10, false),
                 storage(11, false),
                 storage(12, false),
-                storage(13, false),
+                storage(14, true),
+                storage(15, true),
+                storage(16, true),
             ],
         });
         let restir_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("restir gi"),
-            bind_group_layouts: &[Some(&denoise_layout), Some(&restir_layout)],
+            bind_group_layouts: &[Some(&empty_bgl), Some(&restir_layout)],
             immediate_size: 0,
         });
-        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("restir gi composite bgl"),
+        let phase2_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("restir gi phase2 bgl"),
             entries: &[
                 buffer_entry(0, wgpu::BufferBindingType::Uniform),
+                texture(1, false),
+                texture(2, false),
+                texture(3, false),
                 texture(4, true),
                 buffer_entry(6, wgpu::BufferBindingType::Uniform),
                 storage(7, false),
+                storage(11, false),
             ],
         });
-        let composite_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("restir gi composite"),
-            bind_group_layouts: &[Some(&denoise_layout), Some(&composite_layout)],
-            immediate_size: 0,
-        });
-        let denoise_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("restir gi denoise"),
-            bind_group_layouts: &[Some(&denoise_layout)],
+        let phase2_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("restir gi phase2"),
+            bind_group_layouts: &[Some(&denoise_layout), Some(&phase2_layout)],
             immediate_size: 0,
         });
         let restir_pipe = |entry: &str| {
@@ -412,18 +705,10 @@ impl RestirGiGpu {
                 cache: crate::pipeline_cache::cache_for(device).as_deref(),
             })
         };
-        let composite = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("gi_composite"),
-            layout: Some(&composite_pipeline_layout),
-            module: &module,
-            entry_point: Some("gi_composite"),
-            compilation_options: Default::default(),
-            cache: crate::pipeline_cache::cache_for(device).as_deref(),
-        });
-        let denoise_pipe = |entry: &str| {
+        let phase2_pipe = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
-                layout: Some(&denoise_pipeline_layout),
+                layout: Some(&phase2_pipeline_layout),
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
@@ -432,70 +717,46 @@ impl RestirGiGpu {
         };
         let pipes = Pipelines {
             restir_layout,
-            composite_layout,
+            phase2_layout,
             initial_temporal: restir_pipe("gi_initial_temporal"),
             spatial: restir_pipe("gi_spatial"),
-            resolve: restir_pipe("gi_resolve"),
-            composite,
+            resolve: phase2_pipe("gi_resolve"),
+            composite: phase2_pipe("gi_composite"),
             denoise_layout,
-            reproject: denoise_pipe("reproject"),
-            antilag: denoise_pipe("antilag"),
-            temporal: denoise_pipe("temporal"),
-            variance: denoise_pipe("variance"),
-            atrous: denoise_pipe("atrous"),
-            store: denoise_pipe("store_history"),
+            reproject: phase2_pipe("reproject"),
+            antilag: phase2_pipe("antilag"),
+            temporal: phase2_pipe("temporal"),
+            variance: phase2_pipe("variance"),
+            atrous: phase2_pipe("atrous"),
+            store: phase2_pipe("store_history"),
         };
+        let empty_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("restir gi empty group"),
+            layout: &empty_bgl,
+            entries: &[],
+        });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(L_PARAMS),
             size: size_of::<ParamsGpu>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
-        let denoise_stride = (size_of::<DenoiseParamsGpu>() as u64).div_ceil(align) * align;
+        let denoise_stride = uniform_stride(device, size_of::<DenoiseParamsGpu>());
         let denoise_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(L_DENOISE_PARAMS),
             size: denoise_stride * PARAM_SLOTS,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let null_buffer = |label: &str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
-        };
-        let null_read = null_buffer(L_NULL_READ);
-        let null_write = null_buffer(L_NULL_WRITE);
-        let null_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("restir gi null denoise group"),
-            layout: &pipes.denoise_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &denoise_params,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(size_of::<DenoiseParamsGpu>() as u64),
-                    }),
-                },
-                buf(1, &null_read),
-                buf(2, &null_write),
-                buf(3, &null_write),
-                buf(4, &null_read),
-                buf(5, &null_write),
-                buf(6, &null_write),
-            ],
-        });
         Ok(Self {
             settings,
             seed,
             pipes,
-            null_group,
-            null_read,
-            null_write,
+            module,
+            confidence_pipes: None,
+            confidence_stride: uniform_stride(device, size_of::<ConfidenceParamsGpu>()),
+            confidence_bytes: Vec::new(),
+            empty_group,
             params,
             params_bytes: ParamsGpu::default(),
             denoise_params,
@@ -573,17 +834,14 @@ impl RestirGiGpu {
         (sizes, self.resource_builds)
     }
 
-    /// Appends every buffer this sampler created and still holds: the four fixed ones, then the
-    /// eleven per-size ones once a frame was prepared (ADR-10164).
+    /// Appends every buffer this sampler created and still holds: the two fixed parameter
+    /// buffers, then the per-size buffers once a frame was prepared (ADR-10164): six, one more
+    /// while the change detector is on (ADR-16292) and two more while history confidence is on
+    /// (ADR-16976).
     pub fn allocations(&self, out: &mut Vec<RestirGiAllocation>) {
         out.extend(
-            [
-                (L_PARAMS, &self.params),
-                (L_DENOISE_PARAMS, &self.denoise_params),
-                (L_NULL_READ, &self.null_read),
-                (L_NULL_WRITE, &self.null_write),
-            ]
-            .map(|(label, buffer)| buffer_row(label, buffer, false)),
+            [(L_PARAMS, &self.params), (L_DENOISE_PARAMS, &self.denoise_params)]
+                .map(|(label, buffer)| buffer_row(label, buffer, false)),
         );
         if let Some(resources) = self.resources.as_ref() {
             resources.allocations(out);
@@ -597,22 +855,35 @@ impl RestirGiGpu {
     }
 
     /// Approximate bytes held at `width × height`, excluding external TLAS/probe/material resources.
-    /// The exact list of live objects is [`Self::allocations`].
+    /// Three packed 60 B reservoirs (with `temporal` reused as Phase-2 denoiser scratch) plus
+    /// 24 B persistent denoiser history = 204 B/px. The change detector (`denoise.fast_frames`
+    /// above 0, off by default) holds 4 B/px more, and history confidence (`denoise.confidence`,
+    /// off by default) 48 bytes per cell and its small parameter block. The exact list of live objects is
+    /// [`Self::allocations`].
     #[must_use]
     pub fn bytes_at(width: u32, height: u32) -> u64 {
         let pixels = u64::from(width) * u64::from(height);
-        let reservoirs = 3 * RESERVOIR_BYTES;
-        let denoise = (INPUT_SLOTS + HISTORY_SLOTS + ACC_SLOTS + 2) * VEC4;
-        pixels * (reservoirs + denoise) + u64::from(width.div_ceil(2)) * u64::from(height.div_ceil(2)) * VEC4
+        pixels * (3 * RESERVOIR_BYTES + DENOISE_HISTORY_BYTES)
     }
 
-    /// Builds the per-size buffers for `size` unless they are already that size; a rebuild
+    /// Builds the per-size buffers for `size` unless they are already that size and the settings
+    /// ask for the same optional buffers; a rebuild
     /// drops reservoir and denoiser history. Returns whether it rebuilt. [`Self::prepare`]
     /// calls this.
     pub(crate) fn ensure_size(&mut self, device: &TrackedDevice, size: (u32, u32)) -> bool {
+        let denoise = &self.settings.denoise;
+        let extras = Extras {
+            short_history: denoise.fast_frames > 0.0,
+            cell_side: if denoise.confidence {
+                denoise.confidence_divisor
+            } else {
+                0
+            },
+        };
         let rebuilt = Self::ensure_resources(
             device,
             size,
+            extras,
             &mut self.resources,
             &mut self.resource_builds,
             &self.pipes.denoise_layout,
@@ -648,6 +919,12 @@ impl RestirGiGpu {
                 "far must be finite and above zero".into(),
             ));
         }
+        let pixels = u64::from(inputs.size.0) * u64::from(inputs.size.1);
+        if pixels.saturating_mul(SCRATCH_WORDS_PER_PIXEL) > u64::from(u32::MAX) {
+            return Err(RestirGiError::BadInput(
+                "frame exceeds denoiser scratch index capacity".into(),
+            ));
+        }
         self.ensure_size(device, inputs.size);
         let parity = self.frame as usize & 1;
         let key = BindKey {
@@ -659,6 +936,9 @@ impl RestirGiGpu {
             ddgi_uniform: inputs.ddgi_uniform.clone(),
             ddgi_data: inputs.ddgi_data.clone(),
             materials: inputs.materials.clone(),
+            hit_records: inputs.hit_records.clone(),
+            hit_indices: inputs.hit_indices.clone(),
+            hit_vertices: inputs.hit_vertices.clone(),
             scene_epoch: inputs.scene_epoch,
         };
         let resources = self
@@ -666,21 +946,31 @@ impl RestirGiGpu {
             .as_mut()
             .ok_or_else(|| RestirGiError::BadInput("resources were not created".into()))?;
         if resources.groups[parity].as_ref().is_none_or(|g| g.key != key) {
-            let (group, composite) = Self::build_restir_group(
+            let (group, phase2) = Self::build_restir_group(
                 device,
                 &self.pipes.restir_layout,
-                &self.pipes.composite_layout,
+                &self.pipes.phase2_layout,
                 &self.params,
                 inputs,
                 resources,
                 parity,
             );
-            resources.groups[parity] = Some(RestirGroup {
-                key,
-                group,
-                composite,
-            });
+            resources.groups[parity] = Some(RestirGroup { key, group, phase2 });
             self.bind_group_builds += 2;
+        }
+        // The retrace needs a previous frame: its reservoirs and the denoiser's history.
+        let mut cells = None;
+        if let Some(confidence) = resources.confidence.as_ref().filter(|_| self.has_history) {
+            let pipes = self.confidence_pipes.get_or_insert_with(|| {
+                ConfidencePipelines::new(device, &self.module, &self.pipes.restir_layout)
+            });
+            if resources.confidence_groups.is_none() {
+                resources.confidence_groups =
+                    Some(pipes.groups(device, &resources.denoise_history, confidence));
+                self.bind_group_builds += 2;
+            }
+            let side = resources.extras.cell_side;
+            cells = Some(confidence_cells(inputs.size.0, inputs.size.1, side));
         }
         let validate_now = self.settings.validation_interval > 0
             && self.frame.is_multiple_of(self.settings.validation_interval);
@@ -725,11 +1015,13 @@ impl RestirGiGpu {
             ],
             eye: [inputs.eye[0], inputs.eye[1], inputs.eye[2], 0.0],
         };
-        self.fill_denoise_params(inputs.size);
+        self.fill_denoise_params(inputs.size, cells.is_some());
+        self.fill_confidence_params(inputs.size, cells);
         self.pending = Some(Pending {
             parity,
             size: inputs.size,
             screen_size: inputs.screen_size,
+            cells,
         });
         Ok(())
     }
@@ -746,12 +1038,35 @@ impl RestirGiGpu {
         (&self.denoise_params, &self.denoise_bytes)
     }
 
-    /// Records initial/temporal/spatial reuse, denoising and DDGI-screen composition.
+    /// History-confidence parameter buffer and all dynamic-offset slots for the caller's upload;
+    /// `None` on a frame that runs without confidence.
+    #[must_use]
+    pub fn confidence_params_upload(&self) -> Option<(&wgpu::Buffer, &[u8])> {
+        self.pending.as_ref()?.cells?;
+        let confidence = self.resources.as_ref()?.confidence.as_ref()?;
+        Some((&confidence.params, &self.confidence_bytes))
+    }
+
+    /// Records the history-confidence passes (while on), initial/temporal/spatial reuse,
+    /// denoising and DDGI-screen composition.
     pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.encode_stamped(encoder, |_, _| {});
+    }
+
+    /// [`Self::encode`], calling `stamp` at the dispatch boundaries of [`super::stamps`] inside the
+    /// compute passes.
+    pub(crate) fn encode_stamped(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        stamp: impl Fn(&mut wgpu::ComputePass<'_>, u32),
+    ) {
+        use super::stamps;
+
         let Some(Pending {
             parity,
             size,
             screen_size,
+            cells,
         }) = self.pending.take()
         else {
             return;
@@ -766,83 +1081,155 @@ impl RestirGiGpu {
             self.work = Some(work);
         }
         encoder.clear_buffer(&resources.stats, 0, None);
-        let Some((restir_group, composite_group)) = resources.groups[parity]
+        let Some((restir_group, phase2_group)) = resources.groups[parity]
             .as_ref()
-            .map(|g| (g.group.clone(), g.composite.clone()))
+            .map(|g| (g.group.clone(), g.phase2.clone()))
         else {
             return;
         };
-        let to_ping = resources.to_ping.clone();
-        let to_pong = resources.to_pong.clone();
+        let denoise_group = resources.denoise_group.clone();
         let groups = (size.0.div_ceil(WORKGROUP), size.1.div_ceil(WORKGROUP));
         let iterations = self.settings.denoise.atrous_iterations;
         let store_first = self.settings.denoise.history_from_first_pass && iterations > 0;
         let slot_offset = |slot: u32| (u64::from(slot) * self.denoise_stride) as u32;
-        let mut pass = encoder.counted_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("restir gi"),
-            timestamp_writes: None,
-        });
-        pass.counted_set_bind_group(0, &self.null_group, &[0]);
-        pass.counted_set_bind_group(1, &restir_group, &[]);
-        pass.counted_set_pipeline(&self.pipes.initial_temporal);
-        pass.counted_dispatch(groups.0, groups.1, 1);
-        pass.counted_set_pipeline(&self.pipes.spatial);
-        pass.counted_dispatch(groups.0, groups.1, 1);
-        pass.counted_set_pipeline(&self.pipes.resolve);
-        pass.counted_dispatch(groups.0, groups.1, 1);
-
-        pass.counted_set_bind_group(0, &to_ping, &[slot_offset(0)]);
-        pass.counted_set_bind_group(1, &composite_group, &[]);
-        pass.counted_set_pipeline(&self.pipes.reproject);
-        pass.counted_dispatch(groups.0, groups.1, 1);
-        pass.counted_set_pipeline(&self.pipes.antilag);
-        let side = self.settings.denoise.antilag_block;
-        pass.counted_dispatch(
-            size.0.div_ceil(side).div_ceil(WORKGROUP),
-            size.1.div_ceil(side).div_ceil(WORKGROUP),
-            1,
-        );
-        pass.counted_set_pipeline(&self.pipes.temporal);
-        pass.counted_dispatch(groups.0, groups.1, 1);
-        pass.counted_set_pipeline(&self.pipes.variance);
-        pass.counted_dispatch(groups.0, groups.1, 1);
-        pass.counted_set_pipeline(&self.pipes.atrous);
-        for k in 0..iterations {
-            let group = if k.is_multiple_of(2) { &to_pong } else { &to_ping };
-            pass.counted_set_bind_group(0, group, &[slot_offset(k + 1)]);
+        let confidence = cells
+            .zip(self.confidence_pipes.as_ref())
+            .zip(resources.confidence_groups.clone());
+        // Phase 1: ReSTIR initial/temporal/spatial resampling (`resources.temporal` is `gi_temporal`).
+        {
+            let mut pass = encoder.counted_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("restir gi"),
+                timestamp_writes: None,
+            });
+            if let Some(((cells, pipes), confidence)) = confidence {
+                // The previous frame's samples, traced again before this frame replaces them, and
+                // the cells filtered from them on the previous frame's guide.
+                let slot = |k: u32| (u64::from(k) * self.confidence_stride) as u32;
+                let cells = (cells.0.div_ceil(WORKGROUP), cells.1.div_ceil(WORKGROUP));
+                pass.counted_set_bind_group(0, &confidence.retrace, &[slot(0)]);
+                pass.counted_set_bind_group(1, &restir_group, &[]);
+                pass.counted_set_pipeline(&pipes.retrace);
+                stamp(&mut pass, stamps::RETRACE);
+                pass.counted_dispatch(cells.0, cells.1, 1);
+                stamp(&mut pass, stamps::RETRACE + 1);
+                pass.counted_set_bind_group(0, &confidence.cells, &[slot(0)]);
+                pass.counted_set_pipeline(&pipes.init);
+                stamp(&mut pass, stamps::INIT);
+                pass.counted_dispatch(cells.0, cells.1, 1);
+                stamp(&mut pass, stamps::FILTER);
+                pass.counted_set_pipeline(&pipes.filter);
+                for k in 0..self.settings.denoise.confidence_passes {
+                    pass.counted_set_bind_group(0, &confidence.cells, &[slot(k + 1)]);
+                    pass.counted_dispatch(cells.0, cells.1, 1);
+                    stamp(&mut pass, stamps::FILTER + k + 1);
+                }
+            }
+            pass.counted_set_bind_group(0, &self.empty_group, &[]);
+            pass.counted_set_bind_group(1, &restir_group, &[]);
+            pass.counted_set_pipeline(&self.pipes.initial_temporal);
             pass.counted_dispatch(groups.0, groups.1, 1);
-            if k == 0 && store_first {
-                pass.counted_set_bind_group(0, &to_ping, &[slot_offset(0)]);
+            pass.counted_set_pipeline(&self.pipes.spatial);
+            pass.counted_dispatch(groups.0, groups.1, 1);
+        }
+        // Phase 2: resolve, SVGF + à-trous denoise and composite (`resources.temporal` is reused
+        // as `gi_scratch` in group 0 after Phase 1 ends; `phase2_group` omits binding 10).
+        {
+            let mut pass = encoder.counted_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("restir gi denoise"),
+                timestamp_writes: None,
+            });
+            pass.counted_set_bind_group(0, &denoise_group, &[slot_offset(0)]);
+            pass.counted_set_bind_group(1, &phase2_group, &[]);
+            pass.counted_set_pipeline(&self.pipes.resolve);
+            pass.counted_dispatch(groups.0, groups.1, 1);
+            pass.counted_set_pipeline(&self.pipes.reproject);
+            pass.counted_dispatch(groups.0, groups.1, 1);
+            pass.counted_set_pipeline(&self.pipes.antilag);
+            let side = self.settings.denoise.antilag_block;
+            pass.counted_dispatch(
+                size.0.div_ceil(side).div_ceil(WORKGROUP),
+                size.1.div_ceil(side).div_ceil(WORKGROUP),
+                1,
+            );
+            pass.counted_set_pipeline(&self.pipes.temporal);
+            stamp(&mut pass, stamps::TEMPORAL);
+            pass.counted_dispatch(groups.0, groups.1, 1);
+            stamp(&mut pass, stamps::TEMPORAL + 1);
+            pass.counted_set_pipeline(&self.pipes.variance);
+            pass.counted_dispatch(groups.0, groups.1, 1);
+            pass.counted_set_pipeline(&self.pipes.atrous);
+            for k in 0..iterations {
+                pass.counted_set_bind_group(0, &denoise_group, &[slot_offset(k + 1)]);
+                pass.counted_dispatch(groups.0, groups.1, 1);
+                if k == 0 && store_first {
+                    pass.counted_set_bind_group(0, &denoise_group, &[slot_offset(0)]);
+                    pass.counted_set_pipeline(&self.pipes.store);
+                    pass.counted_dispatch(groups.0, groups.1, 1);
+                    pass.counted_set_pipeline(&self.pipes.atrous);
+                }
+            }
+            if !store_first {
+                pass.counted_set_bind_group(0, &denoise_group, &[slot_offset(0)]);
                 pass.counted_set_pipeline(&self.pipes.store);
                 pass.counted_dispatch(groups.0, groups.1, 1);
-                pass.counted_set_pipeline(&self.pipes.atrous);
             }
+            let result_slot = if iterations.is_multiple_of(2) { 1 } else { 0 };
+            pass.counted_set_bind_group(0, &denoise_group, &[slot_offset(result_slot)]);
+            pass.counted_set_pipeline(&self.pipes.composite);
+            pass.counted_dispatch(
+                screen_size.0.div_ceil(WORKGROUP),
+                screen_size.1.div_ceil(WORKGROUP),
+                1,
+            );
         }
-        if !store_first {
-            pass.counted_set_bind_group(0, &to_ping, &[slot_offset(0)]);
-            pass.counted_set_pipeline(&self.pipes.store);
-            pass.counted_dispatch(groups.0, groups.1, 1);
-        }
-        let result_group = if iterations.is_multiple_of(2) {
-            &to_pong
-        } else {
-            &to_ping
-        };
-        pass.counted_set_bind_group(0, result_group, &[0]);
-        pass.counted_set_pipeline(&self.pipes.composite);
-        pass.counted_dispatch(
-            screen_size.0.div_ceil(WORKGROUP),
-            screen_size.1.div_ceil(WORKGROUP),
-            1,
-        );
-        drop(pass);
         self.frame = self.frame.wrapping_add(1);
         self.has_history = true;
     }
 
-    fn fill_denoise_params(&mut self, size: (u32, u32)) {
+    /// Fills every slot of the confidence parameters for `cells` columns and rows; nothing on a
+    /// frame without them.
+    fn fill_confidence_params(&mut self, size: (u32, u32), cells: Option<(u32, u32)>) {
+        let Some((cols, rows)) = cells else {
+            return;
+        };
+        let settings = &self.settings.denoise;
+        self.confidence_bytes
+            .resize((self.confidence_stride * CONFIDENCE_SLOTS) as usize, 0);
+        for slot in 0..CONFIDENCE_SLOTS {
+            let done = match slot {
+                0 => settings.confidence_passes,
+                k => k as u32 - 1,
+            };
+            let params = ConfidenceParamsGpu {
+                size: [size.0, size.1, 0, 0],
+                grid: [
+                    settings.confidence_divisor as f32,
+                    cols as f32,
+                    rows as f32,
+                    done as f32,
+                ],
+                tune: [
+                    settings.depth_tolerance,
+                    settings.normal_tolerance,
+                    settings.confidence_sensitivity,
+                    0.0,
+                ],
+            };
+            let start = (slot * self.confidence_stride) as usize;
+            self.confidence_bytes[start..start + size_of::<ConfidenceParamsGpu>()]
+                .copy_from_slice(bytemuck::bytes_of(&params));
+        }
+    }
+
+    /// `confident` says the cells hold this frame's history confidence when `temporal` runs.
+    fn fill_denoise_params(&mut self, size: (u32, u32), confident: bool) {
         let settings = &self.settings.denoise;
         let stride = self.denoise_stride;
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        let off_ping = 0u32;
+        let off_pong = (SCRATCH_PING_WORDS * pixels) as u32;
+        let off_acc = ((SCRATCH_PING_WORDS + SCRATCH_PONG_WORDS) * pixels) as u32;
+        let off_blocks = ((SCRATCH_PING_WORDS + SCRATCH_PONG_WORDS + SCRATCH_ACC_WORDS) * pixels) as u32;
         let make = |slot: u32| {
             let mut flags = 0;
             if self.has_history {
@@ -851,6 +1238,16 @@ impl RestirGiGpu {
             if settings.history_from_first_pass && settings.atrous_iterations > 0 {
                 flags |= FLAG_STORE_FIRST_PASS;
             }
+            if confident {
+                flags |= FLAG_CONFIDENCE;
+            }
+            // Even slots (0, 2, 4, ...) read from pong and write to ping; odd slots (1, 3, ...)
+            // read from ping and write to pong.
+            let offsets = if slot.is_multiple_of(2) {
+                [off_pong, off_ping, off_acc, off_blocks]
+            } else {
+                [off_ping, off_pong, off_acc, off_blocks]
+            };
             DenoiseParamsGpu {
                 size: [size.0, size.1, 1 << slot, flags],
                 temporal: [
@@ -877,6 +1274,13 @@ impl RestirGiGpu {
                     size.0.div_ceil(settings.antilag_block) as f32,
                     size.1.div_ceil(settings.antilag_block) as f32,
                 ],
+                offsets,
+                fast: [
+                    settings.fast_frames,
+                    settings.fast_band,
+                    settings.fast_floor,
+                    settings.fast_restart,
+                ],
             }
         };
         for slot in 0..PARAM_SLOTS {
@@ -892,15 +1296,21 @@ impl RestirGiGpu {
     fn ensure_resources(
         device: &TrackedDevice,
         size: (u32, u32),
+        extras: Extras,
         resources: &mut Option<Resources>,
         generation: &mut u64,
         layout: &wgpu::BindGroupLayout,
         params: &wgpu::Buffer,
     ) -> bool {
-        if resources.as_ref().is_some_and(|r| r.size == size) {
+        if resources
+            .as_ref()
+            .is_some_and(|r| r.size == size && r.extras == extras)
+        {
             return false;
         }
-        *resources = Some(Self::build_resources(device, size, layout, params));
+        // Release the previous resolution's buffers before allocating the new set.
+        *resources = None;
+        *resources = Some(Self::build_resources(device, size, extras, layout, params));
         *generation += 1;
         true
     }
@@ -908,14 +1318,15 @@ impl RestirGiGpu {
     fn build_resources(
         device: &TrackedDevice,
         size: (u32, u32),
+        extras: Extras,
         layout: &wgpu::BindGroupLayout,
         params: &wgpu::Buffer,
     ) -> Resources {
         let pixels = u64::from(size.0) * u64::from(size.1);
-        let buffer = |label: &str, slots: u64, extra: wgpu::BufferUsages| {
+        let buffer = |label: &str, bytes_per_pixel: u64, extra: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: (pixels * slots).max(16),
+                size: (pixels * bytes_per_pixel).max(16),
                 usage: wgpu::BufferUsages::STORAGE | extra,
                 mapped_at_creation: false,
             })
@@ -925,80 +1336,82 @@ impl RestirGiGpu {
             buffer(L_RESERVOIR_1, RESERVOIR_BYTES, wgpu::BufferUsages::empty()),
         ];
         let temporal = buffer(L_TEMPORAL, RESERVOIR_BYTES, wgpu::BufferUsages::empty());
-        let frame_input = buffer(L_DENOISE_INPUT, INPUT_SLOTS * VEC4, wgpu::BufferUsages::empty());
         let history = buffer(
             L_DENOISE_HISTORY,
-            HISTORY_SLOTS * VEC4,
+            DENOISE_HISTORY_BYTES,
             wgpu::BufferUsages::empty(),
         );
-        let acc = buffer(L_DENOISE_ACC, ACC_SLOTS * VEC4, wgpu::BufferUsages::empty());
-        let blocks = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(L_DENOISE_BLOCKS),
-            size: u64::from(size.0.div_ceil(2)) * u64::from(size.1.div_ceil(2)) * VEC4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
+        let short_history = extras
+            .short_history
+            .then(|| buffer(L_SHORT_HISTORY, SHORT_HISTORY_BYTES, wgpu::BufferUsages::empty()));
+        let confidence = (extras.cell_side > 0).then(|| ConfidenceResources {
+            cells: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(L_CELLS),
+                size: confidence_bytes(size.0, size.1, extras.cell_side).max(16),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            params: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(L_CONFIDENCE_PARAMS),
+                size: uniform_stride(device, size_of::<ConfidenceParamsGpu>()) * CONFIDENCE_SLOTS,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
         });
-        let ping = buffer(L_DENOISE_PING, VEC4, wgpu::BufferUsages::empty());
-        let pong = buffer(L_DENOISE_PONG, VEC4, wgpu::BufferUsages::empty());
+        let stats_bytes = if confidence.is_some() {
+            CONFIDENT_STATS_BYTES
+        } else {
+            STATS_BYTES
+        };
         let stats = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(L_STATS),
-            size: STATS_BYTES,
+            size: stats_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let stats_staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(L_STATS_READBACK),
-            size: STATS_BYTES,
+            size: stats_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let denoise_group = |src: &wgpu::Buffer, dst: &wgpu::Buffer, label: &str| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: params,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(size_of::<DenoiseParamsGpu>() as u64),
-                        }),
-                    },
-                    buf(1, &frame_input),
-                    buf(2, &history),
-                    buf(3, &acc),
-                    buf(4, src),
-                    buf(5, dst),
-                    buf(6, &blocks),
-                ],
-            })
-        };
-        let to_ping = denoise_group(&pong, &ping, "restir gi denoise to ping");
-        let to_pong = denoise_group(&ping, &pong, "restir gi denoise to pong");
+        let denoise_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("restir gi denoise"),
+            layout,
+            entries: &[
+                uniform_slot(0, params, size_of::<DenoiseParamsGpu>()),
+                buf(1, &history),
+                buf(2, &temporal),
+                buf(3, short_history.as_ref().unwrap_or(&history)),
+                buf(4, confidence.as_ref().map_or(&history, |c| &c.cells)),
+                uniform_slot(
+                    5,
+                    confidence.as_ref().map_or(params, |c| &c.params),
+                    size_of::<ConfidenceParamsGpu>(),
+                ),
+            ],
+        });
         Resources {
+            extras,
             size,
             reservoirs,
             temporal,
-            frame_input,
             denoise_history: history,
-            acc,
-            blocks,
-            ping,
-            pong,
+            short_history,
+            confidence,
+            confidence_groups: None,
             stats,
             stats_staging,
             stats_state: StatsReadback::Idle,
             groups: [None, None],
-            to_ping,
-            to_pong,
+            denoise_group,
         }
     }
 
     fn build_restir_group(
         device: &TrackedDevice,
         layout: &wgpu::BindGroupLayout,
-        composite_layout: &wgpu::BindGroupLayout,
+        phase2_layout: &wgpu::BindGroupLayout,
         params: &wgpu::Buffer,
         inputs: &RestirGiInputs<'_>,
         resources: &Resources,
@@ -1023,21 +1436,27 @@ impl RestirGiGpu {
                 buf(9, &resources.reservoirs[parity ^ 1]),
                 buf(10, &resources.temporal),
                 buf(11, &resources.reservoirs[parity]),
-                buf(12, &resources.frame_input),
-                buf(13, &resources.stats),
+                buf(12, &resources.stats),
+                buf(14, inputs.hit_records),
+                buf(15, inputs.hit_indices),
+                buf(16, inputs.hit_vertices),
             ],
         });
-        let composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("restir gi composite"),
-            layout: composite_layout,
+        let phase2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("restir gi phase2"),
+            layout: phase2_layout,
             entries: &[
                 buf(0, params),
+                view(1, inputs.depth),
+                view(2, inputs.normal_roughness),
+                view(3, inputs.motion),
                 view(4, inputs.scene_depth),
                 buf(6, inputs.ddgi_uniform),
                 buf(7, inputs.ddgi_data),
+                buf(11, &resources.reservoirs[parity]),
             ],
         });
-        (group, composite)
+        (group, phase2)
     }
 }
 
@@ -1067,9 +1486,11 @@ fn step_stats_readback(
                         sun_visible,
                         probe_lum_sum,
                         motion_rejections,
-                        ..,
+                        ref retrace @ ..,
                     ] = words.as_slice()
                     {
+                        // The retrace counters are there only while history confidence is on.
+                        let retrace = |k: usize| u64::from(retrace.get(k).copied().unwrap_or(0));
                         out = Some(RestirGiWork {
                             rays: u64::from(rays),
                             initial_rays: u64::from(initial),
@@ -1084,6 +1505,9 @@ fn step_stats_readback(
                             sun_visible: u64::from(sun_visible),
                             probe_lum_sum: u64::from(probe_lum_sum),
                             motion_rejections: u64::from(motion_rejections),
+                            retrace_rays: retrace(0),
+                            retrace_samples: retrace(1),
+                            retrace_changed: retrace(2),
                         });
                     }
                 }
@@ -1095,7 +1519,13 @@ fn step_stats_readback(
     }
     match resources.stats_state {
         StatsReadback::Idle => {
-            encoder.copy_buffer_to_buffer(&resources.stats, 0, &resources.stats_staging, 0, STATS_BYTES);
+            encoder.copy_buffer_to_buffer(
+                &resources.stats,
+                0,
+                &resources.stats_staging,
+                0,
+                resources.stats.size(),
+            );
             resources.stats_state = StatsReadback::Copied;
         }
         StatsReadback::Copied => {
@@ -1134,6 +1564,7 @@ mod tests {
         assert!(RestirGiGpu::ensure_resources(
             &d,
             (4, 4),
+            Extras::default(),
             &mut resources,
             &mut generation,
             &layout,
@@ -1143,7 +1574,7 @@ mod tests {
         let r = resources.as_mut().expect("buffer audit");
         let old_pair = r.reservoirs.clone();
         let old_temporal = r.temporal.clone();
-        let old_ping = r.to_ping.clone();
+        let old_denoise = r.denoise_group.clone();
         let texture = d.create_texture(&wgpu::TextureDescriptor {
             label: Some("GI lifetime test key"),
             size: wgpu::Extent3d {
@@ -1183,11 +1614,14 @@ mod tests {
                     motion: view.clone(),
                     scene_depth: view.clone(),
                     ddgi_uniform: params.clone(),
-                    ddgi_data: r.frame_input.clone(),
-                    materials: r.frame_input.clone(),
+                    ddgi_data: r.denoise_history.clone(),
+                    materials: r.denoise_history.clone(),
+                    hit_records: r.denoise_history.clone(),
+                    hit_indices: r.denoise_history.clone(),
+                    hit_vertices: r.denoise_history.clone(),
                     scene_epoch: 0,
                 },
-                composite: group.clone(),
+                phase2: group.clone(),
                 group,
             })
         });
@@ -1195,6 +1629,7 @@ mod tests {
         assert!(!RestirGiGpu::ensure_resources(
             &d,
             (4, 4),
+            Extras::default(),
             &mut resources,
             &mut generation,
             &layout,
@@ -1212,6 +1647,7 @@ mod tests {
         assert!(RestirGiGpu::ensure_resources(
             &d,
             (8, 4),
+            Extras::default(),
             &mut resources,
             &mut generation,
             &layout,
@@ -1222,12 +1658,12 @@ mod tests {
         assert!(r.groups.iter().all(Option::is_none));
         assert!(r.reservoirs.iter().all(|b| !old_pair.contains(b)));
         assert_ne!(r.temporal, old_temporal);
-        assert_ne!(r.to_ping, old_ping);
+        assert_ne!(r.denoise_group, old_denoise);
         assert_eq!(r.temporal.size(), 8 * 4 * RESERVOIR_BYTES);
     }
 
     /// ADR-10164: the per-size rows equal the device wrapper's own buffer counters, on a
-    /// device without ray queries too (the fixed four buffers need the ray-query pipelines and
+    /// device without ray queries too (the fixed two buffers need the ray-query pipelines and
     /// are checked by `restir_gi_buffer_report_matches_allocations`).
     #[test]
     fn per_size_allocations_match_the_device_counters() {
@@ -1240,9 +1676,21 @@ mod tests {
             usage: wgpu::BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
-        for size in [(1, 1), (7, 5), (64, 48)] {
+        for (size, short_history, cell_side) in [
+            ((1, 1), false, 0),
+            ((7, 5), false, 0),
+            ((64, 48), false, 0),
+            ((64, 48), true, 0),
+            ((1, 1), false, 5),
+            ((64, 48), false, 5),
+            ((64, 48), true, 5),
+        ] {
+            let extras = Extras {
+                short_history,
+                cell_side,
+            };
             let before = crate::frame_stats::counters();
-            let resources = RestirGiGpu::build_resources(&d, size, &layout, &params);
+            let resources = RestirGiGpu::build_resources(&d, size, extras, &layout, &params);
             let created = crate::frame_stats::counters().since(before);
             let mut rows = Vec::new();
             resources.allocations(&mut rows);
@@ -1257,6 +1705,26 @@ mod tests {
                     .all(|r| r.per_size && r.kind == RestirGiAllocationKind::Buffer)
             );
             assert_eq!(created.textures, 0);
+            // The switch adds the cells, the parameter block and three counters, nothing else.
+            let confident = rows.iter().any(|r| r.label == L_CELLS);
+            assert_eq!(confident, cell_side > 0);
+            assert_eq!(
+                rows.len(),
+                6 + usize::from(short_history) + 2 * usize::from(confident)
+            );
+            let stats = rows
+                .iter()
+                .find(|r| r.label == L_STATS)
+                .map(|r| r.bytes)
+                .expect("the counters");
+            assert_eq!(
+                stats,
+                if confident {
+                    CONFIDENT_STATS_BYTES
+                } else {
+                    STATS_BYTES
+                }
+            );
         }
     }
 
@@ -1267,12 +1735,10 @@ mod tests {
             .expect("restir_gi.wgsl parses");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::RAY_QUERY
-                | naga::valid::Capabilities::RAY_HIT_VERTEX_POSITION
-                | naga::valid::Capabilities::SHADER_FLOAT16,
+            naga::valid::Capabilities::RAY_QUERY | naga::valid::Capabilities::SHADER_FLOAT16,
         )
         .validate(&module)
-        .expect("restir_gi.wgsl validates");
+        .expect("restir_gi.wgsl validates without vertex_return");
         for entry in [
             "gi_initial_temporal",
             "gi_spatial",
@@ -1284,6 +1750,9 @@ mod tests {
             "atrous",
             "store_history",
             "gi_composite",
+            "gi_retrace",
+            "confidence_init",
+            "confidence_filter",
         ] {
             assert!(module.entry_points.iter().any(|e| e.name == entry), "{entry}");
         }
@@ -1292,11 +1761,105 @@ mod tests {
     #[test]
     fn parameter_layouts_match_wgsl() {
         assert_eq!(size_of::<ParamsGpu>(), 160);
-        assert_eq!(size_of::<DenoiseParamsGpu>(), 80);
-        assert_eq!(RESERVOIR_BYTES, 80);
-        assert_eq!(
-            RestirGiGpu::bytes_at(64, 48),
-            64 * 48 * (240 + 160) + 32 * 24 * 16
+        assert_eq!(size_of::<DenoiseParamsGpu>(), 112);
+        assert_eq!(size_of::<ConfidenceParamsGpu>(), 48);
+        assert_eq!(RESERVOIR_BYTES, 60);
+        assert_eq!(DENOISE_HISTORY_BYTES, 24);
+        assert_eq!(RestirGiGpu::bytes_at(64, 48), 64 * 48 * 204);
+    }
+
+    /// ADR-10164: per-pixel live storage must fit within ADR-10164's <= 240 B/px total
+    /// target (<= 212 B/px in `RestirGiGpu` plus 28 B/px in `DepthGBuffer`, under 845 MiB at
+    /// 2560x1440), verified both by `RestirGiGpu::bytes_at` and by live `TrackedDevice` buffer
+    /// allocations across build, steady reuse, and resize.
+    #[test]
+    fn kib_render_gi_memory_restir_gi_per_pixel_cap_and_resize() {
+        const GBUFFER_BYTES_PER_PX: u64 = 28;
+        const ADR10164_MAX_TOTAL_BYTES_PER_PX: u64 = 240;
+        const MAX_SAMPLER_BYTES_PER_PX: u64 = ADR10164_MAX_TOTAL_BYTES_PER_PX - GBUFFER_BYTES_PER_PX;
+
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            let pixels = u64::from(w) * u64::from(h);
+            let sampler_bytes = RestirGiGpu::bytes_at(w, h);
+            let total_bytes = sampler_bytes + pixels * GBUFFER_BYTES_PER_PX;
+            assert!(
+                total_bytes <= pixels * ADR10164_MAX_TOTAL_BYTES_PER_PX,
+                "{w}x{h}: ReSTIR GI allocates {} B/px ({:.1} MiB total), exceeding ADR-10164's {ADR10164_MAX_TOTAL_BYTES_PER_PX} B/px cap",
+                total_bytes / pixels,
+                total_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        let mib_1440p = (RestirGiGpu::bytes_at(2560, 1440) + 2560 * 1440 * GBUFFER_BYTES_PER_PX) as f64
+            / (1024.0 * 1024.0);
+        assert!(
+            mib_1440p < 845.0,
+            "2560x1440 total {mib_1440p:.1} MiB must stay under ADR-10164's 845 MiB target"
+        );
+
+        let device = crate::test_device();
+        let d = device.tracked();
+        let layout = denoise_layout(&d);
+        let params = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kib restir gi cap params"),
+            size: 256,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let mut resources = None;
+        let mut generation = 0;
+
+        let before = crate::frame_stats::counters();
+        assert!(RestirGiGpu::ensure_resources(
+            &d,
+            (64, 48),
+            Extras::default(),
+            &mut resources,
+            &mut generation,
+            &layout,
+            &params
+        ));
+        let created = crate::frame_stats::counters().since(before);
+        let pixels = 64u64 * 48;
+        let mut rows = Vec::new();
+        resources.as_ref().expect("resources").allocations(&mut rows);
+        let reported: u64 = rows.iter().map(|r| r.bytes).sum();
+        assert_eq!(reported, created.buffer_bytes);
+        assert!(
+            created.buffer_bytes <= pixels * MAX_SAMPLER_BYTES_PER_PX + 2 * STATS_BYTES,
+            "live GPU allocations {} B ({:.1} B/px) exceed cap {} B/px",
+            created.buffer_bytes,
+            created.buffer_bytes as f64 / pixels as f64,
+            MAX_SAMPLER_BYTES_PER_PX
+        );
+
+        // Steady size allocates nothing; resize drops old per-size buffers and stays under cap.
+        let steady_before = crate::frame_stats::counters();
+        assert!(!RestirGiGpu::ensure_resources(
+            &d,
+            (64, 48),
+            Extras::default(),
+            &mut resources,
+            &mut generation,
+            &layout,
+            &params
+        ));
+        assert_eq!(crate::frame_stats::counters().since(steady_before).buffers, 0);
+
+        let resize_before = crate::frame_stats::counters();
+        assert!(RestirGiGpu::ensure_resources(
+            &d,
+            (96, 64),
+            Extras::default(),
+            &mut resources,
+            &mut generation,
+            &layout,
+            &params
+        ));
+        let resized = crate::frame_stats::counters().since(resize_before);
+        assert!(
+            resized.buffer_bytes <= 96 * 64 * MAX_SAMPLER_BYTES_PER_PX + 2 * STATS_BYTES,
+            "resized GPU allocations {} B exceed cap",
+            resized.buffer_bytes
         );
     }
 }

@@ -75,12 +75,8 @@ pub fn evaluate_player_effects(
     // Pre-collect poses for bound entities so we hold no conflicting world borrows.
     let mut poses: BTreeMap<String, (Vec3, Vec3)> = BTreeMap::new();
     if let Some(table) = &bindings {
-        for (name, binding) in table.iter() {
-            let entity = match binding {
-                regia_framework::sequencer::Binding::Entity(e) => Some(e),
-                regia_framework::sequencer::Binding::Guid(_) => None,
-            };
-            if let Some(e) = entity {
+        for (name, _) in table.iter() {
+            if let Some(e) = crate::seq_tracks::resolve_binding(world, player, name) {
                 let pose = if let Some(g) = world.get::<GlobalTransform>(e) {
                     let (_, rot, pos) = g.0.to_scale_rotation_translation();
                     (pos, rot * Vec3::Z)
@@ -277,4 +273,66 @@ pub(super) fn seq_effect_state(world: &mut World, params: &Value) -> Result<Valu
         "stop_mode": stop_mode.name(),
         "effects": filtered,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regia_core::id::Guid;
+    use regia_framework::sequencer::{Binding, EffectSection, Sequence, Track};
+    use regia_scene::prelude::EntityGuid;
+
+    /// The particle state of a `sparks` section at 0.5 s, its target bound as `bind` says to an
+    /// entity away from the origin.
+    fn state_with(bind: impl Fn(Entity, Guid) -> Option<Binding>) -> u64 {
+        let mut world = World::new();
+        let guid = Guid::from_u128(77);
+        let hero = world
+            .spawn((
+                EntityGuid(guid),
+                GlobalTransform::IDENTITY
+                    .mul_transform(&Transform::from_translation(Vec3::new(10.0, 2.0, -5.0))),
+            ))
+            .id();
+        let sequence = Sequence {
+            fps: 30.0,
+            tracks: vec![Track {
+                name: "fx".into(),
+                target: "hero".into(),
+                property: String::new(),
+                keys: Channel::Effect(vec![EffectSection::new("sparks", 0.0, 2.0)]),
+                enabled: true,
+                locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
+            }],
+            ..Sequence::default()
+        };
+        let mut table = SequenceBindings::default();
+        if let Some(binding) = bind(hero, guid) {
+            table.bind("hero", binding);
+        }
+        let player = world.spawn((SequencePlayer::new(sequence), table)).id();
+        let states =
+            evaluate_player_effects(&mut world, player, 0.5, false, EffectStopMode::ClearImmediately);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].error, None);
+        assert!(states[0].live_particles > 0);
+        states[0].state_hash
+    }
+
+    /// An effect plays at its target whether the binding names the entity or its guid.
+    #[test]
+    fn a_guid_binding_places_the_effect_like_an_entity_binding() {
+        let by_entity = state_with(|e, _| Some(Binding::Entity(e)));
+        let unbound = state_with(|_, _| None);
+        assert_ne!(by_entity, unbound, "the pose reaches the effect");
+        assert_eq!(state_with(|_, guid| Some(Binding::Guid(guid))), by_entity);
+        assert_eq!(
+            state_with(|_, _| Some(Binding::Guid(Guid::from_u128(5)))),
+            unbound,
+            "a guid no entity has is no pose"
+        );
+    }
 }

@@ -396,6 +396,14 @@ fn manifest_files(dir: &Path, trace: Option<&str>) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// The newest closed segment of `session.log`, from the file names. For a directory whose live file
+/// is gone.
+pub(super) fn newest_closed_human(dir: &Path) -> Option<String> {
+    fallback_files(dir, None)
+        .into_iter()
+        .rfind(|name| name != "session.log")
+}
+
 fn fallback_files(dir: &Path, trace: Option<&str>) -> Vec<String> {
     let mut numbered = Vec::new();
     let mut live = None;
@@ -663,7 +671,7 @@ fn try_remove(session: &OwnedSession, observer: &RetentionObserver) -> io::Resul
             .read(true)
             .write(true)
             .open(session.path.join("active.lock"))?;
-        match lease.try_lock() {
+        match super::platform::try_lease(&lease) {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(RemoveOutcome::SkipLive),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
@@ -677,7 +685,7 @@ fn try_remove(session: &OwnedSession, observer: &RetentionObserver) -> io::Resul
             .read(true)
             .write(true)
             .open(session.path.join("active.lock"))?;
-        match lease.try_lock() {
+        match super::platform::try_lease(&lease) {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(RemoveOutcome::SkipLive),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
@@ -703,7 +711,7 @@ fn lease_is_live(path: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     let file = OpenOptions::new().read(true).write(true).open(lock_path)?;
-    match file.try_lock() {
+    match super::platform::try_lease(&file) {
         Ok(()) => Ok(false),
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
@@ -1206,9 +1214,25 @@ pub(super) fn publish_manifest(dir: &Path, segments: &SegmentIndex) -> io::Resul
     publish_atomic(dir, "segments.manifest", segments.render().as_bytes())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's next rotations fail where the empty file takes the `session.log` name.
+    pub(super) static FAIL_LIVE_REPLACEMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Gives the empty file `next` the live name.
+fn put_live(next: &Path, live: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_LIVE_REPLACEMENT.get() {
+        return Err(io::Error::from(io::ErrorKind::StorageFull));
+    }
+    fs::rename(next, live)
+}
+
 /// Rotates `session.log` when `line_len` does not fit. Returns the number of new segments (0 or 1).
 ///
-/// An empty live file always accepts the line. The live name stays `session.log`.
+/// An empty live file always accepts the line. The live name stays `session.log`: the next live file
+/// exists before the full one moves, and an error puts the full one back under that name.
 pub(super) fn rotate_human_if_needed(
     dir: &Path,
     log: &mut BufWriter<File>,
@@ -1232,8 +1256,16 @@ pub(super) fn rotate_human_if_needed(
     let old = std::mem::replace(log, BufWriter::new(spare));
     drop(old);
     let (seq, closed, next) = segments.close_human();
-    if let Err(error) = fs::rename(dir.join("session.log"), dir.join(&closed)) {
-        if let Ok(file) = OpenOptions::new().append(true).open(dir.join("session.log")) {
+    let live = dir.join("session.log");
+    let full = dir.join(&closed);
+    let swapped = fs::rename(&live, &full).and_then(|()| {
+        // The writer is already on `hold`, and stays on it under the live name.
+        put_live(&hold, &live).inspect_err(|_| {
+            let _ = fs::rename(&full, &live);
+        })
+    });
+    if let Err(error) = swapped {
+        if let Ok(file) = OpenOptions::new().append(true).open(&live) {
             let spare = std::mem::replace(log, BufWriter::new(file));
             drop(spare);
         }
@@ -1244,13 +1276,6 @@ pub(super) fn rotate_human_if_needed(
         let _ = fs::remove_file(&hold);
         return Err(error);
     }
-    let new_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join("session.log"))?;
-    let spare = std::mem::replace(log, BufWriter::new(new_file));
-    drop(spare);
-    let _ = fs::remove_file(&hold);
     *log_bytes = 0;
     publish_human_meta(dir, seq, &closed)?;
     publish_human_meta(dir, next, "session.log")?;

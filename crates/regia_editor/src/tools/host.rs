@@ -9,13 +9,22 @@
 //! panel view. [`ToolHost::tick`] reaps exited tools, kills tools past their stop grace, hands
 //! queued work to a waiting poll and expires calls; every deadline is measured from the `now`
 //! the caller passes, so tests drive time with explicit instants.
+//!
+//! Crash containment (ADR-15345): each tool runs in its own process group (a job object on
+//! Windows), and a stop or kill ends the whole group. A tool that ends with a non-zero code or a
+//! signal without being asked to stop, or that misses its heartbeat (`launch.heartbeat_secs`), is
+//! [`ToolStatus::Crashed`]; its last log lines are kept in a [`CrashReport`]. A format-2 manifest
+//! with `restart = "on-crash"` is relaunched after [`RESTART_BACKOFF`] and left crashed after the
+//! last step. The log channel is bounded ([`LOG_CHANNEL`]), so a tool that floods its output costs
+//! the editor at most that many lines per frame; the rest is dropped and counted.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +36,12 @@ use regia_agent::server::WakeHook;
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
-use super::manifest::{DiscoveredTool, ManifestSource, ToolManifest, discover, discovery_dirs};
+use regia_platform::child_bind::{ChildGroup, ProcessLimits};
+
+use super::manifest::{
+    DiscoveredTool, ManifestSource, RestartPolicy, ToolLimits, ToolManifest, discover,
+    discover_with_packaged, discovery_dirs, editor_version, packaged_editor_tools, version_refusal,
+};
 
 /// The scoped listener's URL (`ws://127.0.0.1:<port>`), in the tool's environment.
 pub const ENDPOINT_ENV: &str = regia_agent::scope::ENDPOINT_ENV;
@@ -39,6 +53,8 @@ pub const ID_ENV: &str = regia_agent::scope::ID_ENV;
 pub const PROTOCOL_ENV: &str = "REGIA_TOOL_PROTOCOL";
 /// The open project's root, in the tool's environment (absent without a project).
 pub const PROJECT_DIR_ENV: &str = "REGIA_PROJECT_DIR";
+/// This editor's package version, in the tool's environment.
+pub const EDITOR_VERSION_ENV: &str = "REGIA_EDITOR_VERSION";
 
 /// How long a proxied call waits for the tool by default.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(25);
@@ -50,15 +66,30 @@ pub const MAX_POLL_WAIT: Duration = Duration::from_secs(60);
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Most tasks a tool shows; finished tasks drop oldest first.
 pub const MAX_TASKS: usize = 32;
-/// Most items in a tool's view.
+/// Most items in a tool's view, including row cells and buttons.
 pub const MAX_VIEW_ITEMS: usize = 256;
 /// Log lines kept per tool (stdout and stderr together).
 pub const LOG_LINES: usize = 200;
+/// Most log lines waiting between the tool's pipe readers and the editor, and most lines the
+/// editor takes per tool per frame; lines past it are dropped and counted.
+pub const LOG_CHANNEL: usize = 4096;
+/// Log lines a [`CrashReport`] keeps.
+pub const CRASH_LOG_LINES: usize = 20;
+/// The waits before each automatic relaunch of a crashed tool (`restart = "on-crash"`); after
+/// the last one a crash leaves the tool crashed.
+pub const RESTART_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+/// A launch that ran this long before it crashed starts a new backoff series.
+pub const STABLE_RUN: Duration = Duration::from_secs(60);
 /// Most undelivered events per tool.
 pub const MAX_QUEUED: usize = 1024;
 /// Most events one poll answer carries.
 pub const MAX_EVENTS_PER_POLL: usize = 64;
-/// Longest text in a view item or a task, in bytes (longer text is cut).
+/// Longest display text in a view item or task, in bytes (longer text is cut).
+/// Image paths above this limit are refused.
 pub const MAX_TEXT_BYTES: usize = 4096;
 
 /// The methods every tool token may call besides its manifest scope.
@@ -95,6 +126,28 @@ pub const TOOL_ERROR: &str = "tool_error";
 pub const TOOL_CALLER_REQUIRED: &str = "tool_caller_required";
 /// `editor.tool_reply` names a call that is not open.
 pub const TOOL_UNKNOWN_CALL: &str = "tool_unknown_call";
+/// The editor version is outside the tool's range or the add-on's engine window.
+pub const TOOL_VERSION_RANGE: &str = "tool_version_range";
+
+/// Who a launch is for. A person can be asked; an unattended launch never opens a dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchAudience {
+    /// The Tools panel. A missing grant is shown and the program is not started.
+    Person,
+    /// An agent method, autostart, or a headless editor. A missing grant is an error.
+    Unattended,
+}
+
+/// A permission ask waiting for a person at the Tools panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantPrompt {
+    /// The tool id.
+    pub tool: String,
+    /// The project the answer is stored in.
+    pub project: PathBuf,
+    /// The manifest ask, in plain words.
+    pub text: String,
+}
 
 /// A refused tool operation: a stable code and a sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +156,12 @@ pub struct ToolError {
     pub code: &'static str,
     /// What went wrong.
     pub message: String,
+}
+
+impl From<crate::tools::grants::GrantError> for ToolError {
+    fn from(error: crate::tools::grants::GrantError) -> Self {
+        Self::new(error.code, error.message)
+    }
 }
 
 impl ToolError {
@@ -157,6 +216,30 @@ impl ToolError {
                 protocol::NOT_FOUND,
                 "the call was answered already, timed out, or belongs to another launch",
             ),
+            TOOL_VERSION_RANGE => (
+                protocol::INVALID_REQUEST,
+                "the editor version is outside the tool's requires.regia range or the add-on's engine window; editor.tool_list shows the reason",
+            ),
+            crate::tools::grants::TOOL_GRANT_REQUIRED => (
+                protocol::PERMISSION_DENIED,
+                "editor.tool_grant { tool, allow: true } records a yes for this project, or Allow in the Tools panel",
+            ),
+            crate::tools::grants::TOOL_GRANT_DENIED => (
+                protocol::PERMISSION_DENIED,
+                "the ask was refused for this project; editor.tool_grant { allow: true } records a yes, or the manifest must ask for more",
+            ),
+            crate::tools::grants::TOOL_GRANT_NO_PROJECT => (
+                protocol::INVALID_REQUEST,
+                "open a project first; grants are stored in the project, not in the tool manifest",
+            ),
+            crate::tools::grants::TOOL_GRANT_CALLER => (
+                protocol::PERMISSION_DENIED,
+                "a launched tool cannot record a grant; call editor.tool_grant with the editor's own token",
+            ),
+            crate::tools::grants::TOOL_GRANT_IO => (
+                protocol::INTERNAL_ERROR,
+                "the grant file must be a regular file inside the project state directory; a symbolic link is refused",
+            ),
             regia_agent::scope::TOOL_TOKEN_REVOKED => (
                 protocol::PERMISSION_DENIED,
                 "the tool was stopped or relaunched; use the token of the current launch",
@@ -188,10 +271,13 @@ pub enum ToolStatus {
     Exited(Option<i32>),
     /// It could not be started.
     Failed(String),
+    /// It ended without being asked to (a non-zero exit code or a signal), or missed its
+    /// heartbeat and was killed; the text says which.
+    Crashed(String),
 }
 
 impl ToolStatus {
-    /// `stopped`, `running`, `stopping`, `exited` or `failed`.
+    /// `stopped`, `running`, `stopping`, `exited`, `failed` or `crashed`.
     #[must_use]
     pub fn name(&self) -> &'static str {
         match self {
@@ -200,6 +286,7 @@ impl ToolStatus {
             Self::Stopping => "stopping",
             Self::Exited(_) => "exited",
             Self::Failed(_) => "failed",
+            Self::Crashed(_) => "crashed",
         }
     }
 
@@ -275,46 +362,9 @@ impl ToolTask {
     }
 }
 
-/// One item of a tool's declarative panel view (`editor.tool_set_view`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum ViewItem {
-    /// A section heading.
-    Heading(String),
-    /// A line of text.
-    Label(String),
-    /// A label and a value side by side.
-    Value {
-        /// The label.
-        label: String,
-        /// The value.
-        value: String,
-    },
-    /// A progress bar.
-    Progress {
-        /// The text on the bar.
-        label: String,
-        /// 0 to 1.
-        fraction: f32,
-    },
-    /// A button; a press is delivered to the tool as a `click` event.
-    Button {
-        /// The id the click event carries.
-        id: String,
-        /// The text on the button.
-        label: String,
-    },
-    /// A link the panel opens in the browser.
-    Link {
-        /// The link text.
-        label: String,
-        /// An `http` or `https` URL.
-        url: String,
-    },
-    /// A horizontal line.
-    Separator,
-}
+pub use super::view::ViewItem;
 
-fn cut(mut text: String) -> String {
+pub(super) fn cut(mut text: String) -> String {
     if text.len() > MAX_TEXT_BYTES {
         let mut end = MAX_TEXT_BYTES;
         while !text.is_char_boundary(end) {
@@ -323,93 +373,6 @@ fn cut(mut text: String) -> String {
         text.truncate(end);
     }
     text
-}
-
-fn text_field(item: &Value, key: &str, required: bool) -> Result<String, String> {
-    match item.get(key) {
-        Some(Value::String(text)) => Ok(cut(text.clone())),
-        Some(_) => Err(format!("`{key}` must be a string")),
-        None if required => Err(format!("`{key}` is required")),
-        None => Ok(String::new()),
-    }
-}
-
-impl ViewItem {
-    /// Parses one item: `{ kind, ... }` with `kind` = `heading`, `label`, `value`, `progress`,
-    /// `button`, `link` or `separator`.
-    ///
-    /// # Errors
-    ///
-    /// What is wrong with the item.
-    pub fn parse(item: &Value) -> Result<Self, String> {
-        let kind = item
-            .get("kind")
-            .and_then(Value::as_str)
-            .ok_or("`kind` is required")?;
-        Ok(match kind {
-            "heading" => Self::Heading(text_field(item, "text", true)?),
-            "label" => Self::Label(text_field(item, "text", true)?),
-            "value" => Self::Value {
-                label: text_field(item, "label", true)?,
-                value: text_field(item, "value", true)?,
-            },
-            "progress" => {
-                let fraction = item
-                    .get("fraction")
-                    .and_then(Value::as_f64)
-                    .filter(|f| f.is_finite())
-                    .ok_or("`fraction` must be a finite number")?;
-                Self::Progress {
-                    label: text_field(item, "label", false)?,
-                    fraction: fraction.clamp(0.0, 1.0) as f32,
-                }
-            }
-            "button" => {
-                let id = text_field(item, "id", true)?;
-                if id.is_empty() || id.len() > super::manifest::MAX_NAME_BYTES {
-                    return Err("`id` must be 1-64 bytes".into());
-                }
-                let label = text_field(item, "label", false)?;
-                Self::Button {
-                    label: if label.is_empty() { id.clone() } else { label },
-                    id,
-                }
-            }
-            "link" => {
-                let url = text_field(item, "url", true)?;
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    return Err("`url` must start with http:// or https://".into());
-                }
-                let label = text_field(item, "label", false)?;
-                Self::Link {
-                    label: if label.is_empty() { url.clone() } else { label },
-                    url,
-                }
-            }
-            "separator" => Self::Separator,
-            other => {
-                return Err(format!(
-                    "unknown kind {other:?} (heading, label, value, progress, button, link, separator)"
-                ));
-            }
-        })
-    }
-
-    /// The item as `editor.tool_status` lists it (the shape [`Self::parse`] reads).
-    #[must_use]
-    pub fn to_json(&self) -> Value {
-        match self {
-            Self::Heading(text) => json!({ "kind": "heading", "text": text }),
-            Self::Label(text) => json!({ "kind": "label", "text": text }),
-            Self::Value { label, value } => json!({ "kind": "value", "label": label, "value": value }),
-            Self::Progress { label, fraction } => {
-                json!({ "kind": "progress", "label": label, "fraction": fraction })
-            }
-            Self::Button { id, label } => json!({ "kind": "button", "id": id, "label": label }),
-            Self::Link { label, url } => json!({ "kind": "link", "label": label, "url": url }),
-            Self::Separator => json!({ "kind": "separator" }),
-        }
-    }
 }
 
 /// Work queued for a tool, delivered by `editor.tool_poll`.
@@ -429,6 +392,13 @@ pub enum ToolEvent {
         /// The button id.
         item: String,
     },
+    /// A control changed in the panel or through `editor.tool_change`.
+    Change {
+        /// The control id.
+        item: String,
+        /// A string, number or boolean validated against the current control.
+        value: Value,
+    },
     /// The editor asks the tool to exit (it is killed after [`STOP_GRACE`]).
     Shutdown,
 }
@@ -442,8 +412,58 @@ impl ToolEvent {
                 json!({ "kind": "call", "call": call, "method": method, "params": params })
             }
             Self::Click { item } => json!({ "kind": "click", "item": item }),
+            Self::Change { item, value } => json!({"kind":"change", "item":item, "value":value}),
             Self::Shutdown => json!({ "kind": "shutdown" }),
         }
+    }
+}
+
+/// The last crash of a tool: what [`ToolStatus::Crashed`] said and the log lines before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashReport {
+    /// Why it crashed: `exit code N`, `killed by signal N` or `no heartbeat for N s`.
+    pub reason: String,
+    /// The launch that crashed (1 is the first in this editor session).
+    pub launch: u32,
+    /// The last [`CRASH_LOG_LINES`] log lines, oldest first, the editor's own lines included.
+    pub log: Vec<String>,
+    /// Whether a relaunch was scheduled after it.
+    pub restarting: bool,
+    /// Whether it ended the backoff series: `restart = "on-crash"` and every relaunch was used.
+    pub gave_up: bool,
+}
+
+/// What follows a crash, from the policy, the relaunches already made in the current series
+/// and how long the crashed launch ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartPlan {
+    /// The policy is `never`.
+    Off,
+    /// Relaunch after `delay`; `restarts` is the series count before it.
+    After {
+        /// The wait before the relaunch.
+        delay: Duration,
+        /// Relaunches already made in this series (a stable run resets it to 0).
+        restarts: u32,
+    },
+    /// Every relaunch of the series was used.
+    GaveUp,
+}
+
+/// The plan after a crash (ADR-15345): [`RESTART_BACKOFF`] in order, a launch that ran at least
+/// [`STABLE_RUN`] starting a new series.
+#[must_use]
+pub fn plan_restart(policy: RestartPolicy, restarts: u32, ran_for: Duration) -> RestartPlan {
+    if policy == RestartPolicy::Never {
+        return RestartPlan::Off;
+    }
+    let restarts = if ran_for >= STABLE_RUN { 0 } else { restarts };
+    match usize::try_from(restarts)
+        .ok()
+        .and_then(|i| RESTART_BACKOFF.get(i))
+    {
+        Some(&delay) => RestartPlan::After { delay, restarts },
+        None => RestartPlan::GaveUp,
     }
 }
 
@@ -471,18 +491,44 @@ impl Poller {
 pub struct ToolRuntime {
     status: ToolStatus,
     child: Option<Child>,
+    /// The child was waited for outside [`ToolHost::tick`] (tests): its pid may name another
+    /// process now, so no group signal is sent to it.
+    reaped: bool,
+    /// The tool's job object (Windows; dropping it ends every process in it).
+    group: Option<ChildGroup>,
     log_rx: Option<Mutex<Receiver<String>>>,
+    /// Lines the pipe readers dropped because [`LOG_CHANNEL`] was full, not yet reported.
+    dropped: Arc<AtomicU64>,
+    /// Every line dropped since the launch.
+    dropped_total: u64,
     log: VecDeque<String>,
     scope: Option<Arc<ToolScope>>,
     tasks: Vec<ToolTask>,
     task_seq: u64,
     view: Vec<ViewItem>,
+    view_revision: u64,
+    view_roots: Vec<PathBuf>,
     queue: VecDeque<ToolEvent>,
     poller: Option<Poller>,
     calls: BTreeMap<u64, PendingCall>,
     stop_deadline: Option<Instant>,
     requests: u64,
     launches: u32,
+    project: Option<PathBuf>,
+    restart: RestartPolicy,
+    heartbeat: Option<Duration>,
+    limits: ToolLimits,
+    limits_enforced: bool,
+    /// When the launch was first ticked (the run time of a crash counts from here).
+    started_at: Option<Instant>,
+    /// The last tick that saw the tool alive: a new request, or a poll waiting.
+    last_seen: Option<Instant>,
+    requests_seen: u64,
+    /// Why the host killed it (a missed heartbeat), so its exit reads as a crash.
+    hang_reason: Option<String>,
+    restarts: u32,
+    restart_at: Option<Instant>,
+    last_crash: Option<CrashReport>,
 }
 
 impl ToolRuntime {
@@ -490,19 +536,99 @@ impl ToolRuntime {
         Self {
             status: ToolStatus::Stopped,
             child: None,
+            reaped: false,
+            group: None,
             log_rx: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+            dropped_total: 0,
             log: VecDeque::new(),
             scope: None,
             tasks: Vec::new(),
             task_seq: 0,
             view: Vec::new(),
+            view_revision: 0,
+            view_roots: Vec::new(),
             queue: VecDeque::new(),
             poller: None,
             calls: BTreeMap::new(),
             stop_deadline: None,
             requests: 0,
             launches,
+            project: None,
+            restart: RestartPolicy::Never,
+            heartbeat: None,
+            limits: ToolLimits::default(),
+            limits_enforced: false,
+            started_at: None,
+            last_seen: None,
+            requests_seen: 0,
+            hang_reason: None,
+            restarts: 0,
+            restart_at: None,
+            last_crash: None,
         }
+    }
+
+    /// Takes the manifest's crash-containment settings.
+    fn configure(&mut self, manifest: &ToolManifest) {
+        self.restart = manifest.launch.restart;
+        self.heartbeat = manifest.launch.heartbeat_secs.map(Duration::from_secs);
+        self.limits = manifest.launch.limits;
+    }
+
+    /// The manifest's `launch.restart`.
+    #[must_use]
+    pub fn restart_policy(&self) -> RestartPolicy {
+        self.restart
+    }
+
+    /// Automatic relaunches made in the current backoff series.
+    #[must_use]
+    pub fn restarts(&self) -> u32 {
+        self.restarts
+    }
+
+    /// When a crashed tool is relaunched, when one is scheduled.
+    #[must_use]
+    pub fn restart_at(&self) -> Option<Instant> {
+        self.restart_at
+    }
+
+    /// The manifest's `launch.heartbeat_secs`.
+    #[must_use]
+    pub fn heartbeat(&self) -> Option<Duration> {
+        self.heartbeat
+    }
+
+    /// The last tick that saw the tool alive (a new request or a waiting poll).
+    #[must_use]
+    pub fn last_seen(&self) -> Option<Instant> {
+        self.last_seen
+    }
+
+    /// The manifest's `launch.limits`.
+    #[must_use]
+    pub fn limits(&self) -> ToolLimits {
+        self.limits
+    }
+
+    /// Whether the OS enforces the limits for the current launch
+    /// ([`ChildGroup::limit`]).
+    #[must_use]
+    pub fn limits_enforced(&self) -> bool {
+        self.limits_enforced
+    }
+
+    /// Log lines dropped since the launch because the tool wrote faster than the editor read.
+    #[must_use]
+    pub fn dropped_log_lines(&self) -> u64 {
+        self.dropped_total
+    }
+
+    /// The last crash in this editor session, kept across relaunches.
+    #[must_use]
+    pub fn last_crash(&self) -> Option<&CrashReport> {
+        self.last_crash.as_ref()
     }
 
     /// The status.
@@ -521,6 +647,10 @@ impl ToolRuntime {
     #[must_use]
     pub fn view(&self) -> &[ViewItem] {
         &self.view
+    }
+
+    pub(super) fn view_roots(&self) -> &[PathBuf] {
+        &self.view_roots
     }
 
     /// The last `limit` log lines, oldest first.
@@ -567,10 +697,12 @@ impl ToolRuntime {
         self.log.push_back(cut(line));
     }
 
+    /// Moves at most [`LOG_CHANNEL`] waiting lines into the log, so a tool that floods its output
+    /// cannot hold the frame; reports lines the readers dropped.
     fn drain_log(&mut self) {
         let mut lines = Vec::new();
         if let Some(rx) = self.log_rx.as_mut().and_then(|rx| rx.get_mut().ok()) {
-            loop {
+            while lines.len() < LOG_CHANNEL {
                 match rx.try_recv() {
                     Ok(line) => lines.push(line),
                     Err(TryRecvError::Empty) => break,
@@ -583,6 +715,13 @@ impl ToolRuntime {
         }
         for line in lines {
             self.push_log(line);
+        }
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            self.dropped_total = self.dropped_total.saturating_add(dropped);
+            self.push_log(format!(
+                "[editor] {dropped} log lines dropped: the tool writes faster than the editor reads"
+            ));
         }
     }
 
@@ -616,14 +755,99 @@ impl ToolRuntime {
         }
         self.queue.clear();
         self.child = None;
+        // Closing the job object ends whatever the tool left running (Windows).
+        self.group = None;
         self.stop_deadline = None;
+        self.hang_reason = None;
         self.status = status;
     }
 
+    /// Kills the tool's whole process group (Unix: the group the tool leads; Windows: the job
+    /// object, through `TerminateProcess` of the tool and the job's close at [`Self::finish`]),
+    /// then the tool itself.
     fn kill(&mut self) {
         if let Some(child) = self.child.as_mut() {
+            // Unreaped, the child's pid still names its group.
+            #[cfg(unix)]
+            if !self.reaped {
+                let _ = regia_platform::child_bind::kill_process_group(child.id());
+            }
             let _ = child.kill();
         }
+    }
+
+    /// The process exited and is not reaped yet: end the processes it left in its group while
+    /// its pid still names the group (Linux and Android; elsewhere the check is not available and
+    /// Windows ends them when the job closes).
+    fn end_leftovers(&mut self) {
+        if let Some(child) = self.child.as_ref()
+            && !self.reaped
+            && regia_platform::child_bind::exited_unreaped(child) == Some(true)
+        {
+            #[cfg(unix)]
+            let _ = regia_platform::child_bind::kill_process_group(child.id());
+        }
+    }
+
+    /// Ends the launch as crashed with `reason`: records the [`CrashReport`], says in the log what
+    /// happens next, and schedules a relaunch when the policy allows one.
+    fn crash(&mut self, id: &str, reason: String, now: Instant, tokens: &ToolTokens) {
+        let ran_for = self
+            .started_at
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        let plan = plan_restart(self.restart, self.restarts, ran_for);
+        let next = match plan {
+            RestartPlan::Off => {
+                "restart is off (`restart = \"on-crash\"` in [launch] of a format-2 manifest turns it on)"
+                    .to_string()
+            }
+            RestartPlan::After { delay, restarts } => {
+                self.restarts = restarts;
+                self.restart_at = Some(now + delay);
+                format!(
+                    "restarting in {} s ({} of {})",
+                    delay.as_secs(),
+                    restarts + 1,
+                    RESTART_BACKOFF.len()
+                )
+            }
+            RestartPlan::GaveUp => format!(
+                "not restarting: it crashed after {} restarts in a row",
+                RESTART_BACKOFF.len()
+            ),
+        };
+        tracing::warn!(target: "regia_editor", "tool {id} crashed: {reason}; {next}");
+        self.push_log(format!("[editor] tool crashed: {reason}; {next}"));
+        self.last_crash = Some(CrashReport {
+            reason: reason.clone(),
+            launch: self.launches,
+            log: self.log_tail(CRASH_LOG_LINES),
+            restarting: matches!(plan, RestartPlan::After { .. }),
+            gave_up: plan == RestartPlan::GaveUp,
+        });
+        self.finish(ToolStatus::Crashed(reason), tokens);
+    }
+
+    /// Heartbeat: a new request or a waiting poll counts as alive; a tool silent for its whole
+    /// `heartbeat_secs` is killed (its exit then reads as a crash). Returns the reason when it
+    /// missed the heartbeat.
+    fn check_heartbeat(&mut self, now: Instant) -> Option<String> {
+        let heartbeat = self.heartbeat?;
+        if self.status != ToolStatus::Running || self.hang_reason.is_some() {
+            return None;
+        }
+        if self.requests != self.requests_seen || self.poller.is_some() {
+            self.requests_seen = self.requests;
+            self.last_seen = Some(now);
+        }
+        let last_seen = *self.last_seen.get_or_insert(now);
+        if now.saturating_duration_since(last_seen) < heartbeat {
+            return None;
+        }
+        let reason = format!("no heartbeat for {} s", heartbeat.as_secs());
+        self.hang_reason = Some(reason.clone());
+        self.kill();
+        Some(reason)
     }
 }
 
@@ -636,7 +860,8 @@ pub struct SpawnRequest {
     pub args: Vec<String>,
     /// Its working directory.
     pub cwd: PathBuf,
-    /// The manifest's variables plus the launcher's `REGIA_TOOL_*` and `REGIA_PROJECT_DIR`.
+    /// The manifest's variables plus the launcher's `REGIA_TOOL_*`, `REGIA_EDITOR_VERSION` and
+    /// `REGIA_PROJECT_DIR`.
     pub env: Vec<(String, String)>,
 }
 
@@ -660,6 +885,7 @@ impl SpawnRequest {
         env.push((TOKEN_ENV.into(), token.into()));
         env.push((ID_ENV.into(), manifest.id.clone()));
         env.push((PROTOCOL_ENV.into(), protocol::PROTOCOL_VERSION.into()));
+        env.push((EDITOR_VERSION_ENV.into(), editor_version().to_string()));
         if let Some(project) = project {
             env.push((PROJECT_DIR_ENV.into(), project.display().to_string()));
         }
@@ -677,14 +903,54 @@ impl SpawnRequest {
     ///
     /// The OS error when the program cannot be started.
     pub fn spawn(&self) -> std::io::Result<Child> {
-        Command::new(&self.program)
-            .args(&self.args)
+        self.command().spawn()
+    }
+
+    /// The command [`Self::spawn`] runs: piped stdout and stderr, no stdin.
+    #[must_use]
+    pub fn command(&self) -> Command {
+        let mut cmd = regia_core::program::command_at(&self.program);
+        cmd.args(&self.args)
             .current_dir(&self.cwd)
             .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .env_remove("REGIA_AUTOMATION_TOKEN")
+            .env_remove("REGIA_AUTOMATION_METHODS")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// Starts the process as [`Self::spawn`] does, leading its own process group (Unix) inside a
+    /// new [`ChildGroup`] (the job object on Windows), with `limits` applied where the OS
+    /// supports them (ADR-15345). Returns the child, its group, whether the limits are enforced,
+    /// and why the group could not take the child, when it could not (it runs anyway).
+    ///
+    /// # Errors
+    ///
+    /// The OS error when the program cannot be started, or the job refused the limits.
+    pub fn spawn_contained(
+        &self,
+        limits: ToolLimits,
+    ) -> std::io::Result<(Child, ChildGroup, bool, Option<std::io::Error>)> {
+        let mut cmd = self.command();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        let group = ChildGroup::new();
+        let enforced = group.limit(&mut cmd, process_limits(limits))?;
+        let spawned = group.spawn(&mut cmd)?;
+        Ok((spawned.child, group, enforced, spawned.outside))
+    }
+}
+
+/// The manifest's limits in the platform's units.
+fn process_limits(limits: ToolLimits) -> ProcessLimits {
+    ProcessLimits {
+        memory_bytes: limits.memory_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+        cpu: limits.cpu_secs.map(Duration::from_secs),
     }
 }
 
@@ -703,9 +969,19 @@ fn describe_exit(status: std::process::ExitStatus) -> String {
     "terminated without an exit code".to_string()
 }
 
-fn pump(reader: impl Read, tx: &Sender<String>, prefix: &str) {
+/// Reads `reader` into `tx` until end of file. A full channel drops the line and counts it in
+/// `dropped`, so the tool never blocks on its pipe and the editor's memory stays bounded; a
+/// closed channel ends the read.
+fn pump(reader: impl Read, tx: &SyncSender<String>, prefix: &str, dropped: &AtomicU64) {
     for_each_line_lossy(reader, MAX_LOG_LINE, |line| {
-        tx.send(format!("{prefix}{line}")).is_ok()
+        match tx.try_send(format!("{prefix}{line}")) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
     });
 }
 
@@ -757,22 +1033,24 @@ pub(crate) fn for_each_line_lossy(reader: impl Read, max_line: usize, mut each: 
     }
 }
 
-/// Reads a child's pipes line by line into one channel (two reader threads).
-fn pipe_log(child: &mut Child, id: &str) -> Mutex<Receiver<String>> {
-    let (tx, rx) = mpsc::channel();
+/// Reads a child's pipes line by line into one bounded channel (two reader threads).
+fn pipe_log(child: &mut Child, id: &str, dropped: &Arc<AtomicU64>) -> Mutex<Receiver<String>> {
+    let (tx, rx) = mpsc::sync_channel(LOG_CHANNEL);
     if let Some(stdout) = child.stdout.take() {
         let tx = tx.clone();
+        let dropped = Arc::clone(dropped);
         let spawned = std::thread::Builder::new()
             .name(format!("tool-{id}-stdout"))
-            .spawn(move || pump(stdout, &tx, ""));
+            .spawn(move || pump(stdout, &tx, "", &dropped));
         if let Err(err) = spawned {
             tracing::warn!(target: "regia_editor", "tool {id}: cannot read stdout: {err}");
         }
     }
     if let Some(stderr) = child.stderr.take() {
+        let dropped = Arc::clone(dropped);
         let spawned = std::thread::Builder::new()
             .name(format!("tool-{id}-stderr"))
-            .spawn(move || pump(stderr, &tx, "stderr: "));
+            .spawn(move || pump(stderr, &tx, "stderr: ", &dropped));
         if let Err(err) = spawned {
             tracing::warn!(target: "regia_editor", "tool {id}: cannot read stderr: {err}");
         }
@@ -796,6 +1074,10 @@ pub struct ToolHost {
     pub focus_panel: bool,
     /// The last launch or stop error, shown in the panel until the next action.
     pub last_error: Option<String>,
+    /// Wakes the editor event loop when a proxied call is queued (in-process `editor.tool_call`).
+    wake: Option<WakeHook>,
+    /// Set when a person launches a tool that still needs a grant. Unattended launches leave it empty.
+    pub pending_grant: Option<GrantPrompt>,
 }
 
 impl ToolHost {
@@ -805,9 +1087,12 @@ impl ToolHost {
         Self::default()
     }
 
-    /// Re-reads the manifests for `project` from the standard directories.
+    /// Re-reads the manifests for `project` from the standard directories and enabled add-ons.
     pub fn refresh(&mut self, project: Option<&Path>) {
-        self.refresh_from(&discovery_dirs(project));
+        let dirs = discovery_dirs(project);
+        let user = regia_platform::paths::user_dir();
+        let packaged = packaged_editor_tools(project, user.as_deref());
+        self.discovered = discover_with_packaged(&dirs, &packaged);
         self.discovered_for = Some(project.map(Path::to_path_buf));
     }
 
@@ -815,6 +1100,13 @@ impl ToolHost {
     pub fn refresh_from(&mut self, dirs: &[(PathBuf, ManifestSource)]) {
         self.discovered = discover(dirs);
         self.discovered_for = None;
+    }
+
+    /// Re-reads the manifests from `dirs` and marks discovery current for `project`, so later
+    /// [`Self::ensure_discovered`] calls for `project` keep these directories (ADR-15350).
+    pub fn refresh_for_project_from(&mut self, project: Option<&Path>, dirs: &[(PathBuf, ManifestSource)]) {
+        self.discovered = discover(dirs);
+        self.discovered_for = Some(project.map(Path::to_path_buf));
     }
 
     /// Reads the manifests for `project` unless they were read for it already. Returns whether
@@ -905,6 +1197,21 @@ impl ToolHost {
         self.endpoint
     }
 
+    /// Remembers the event-loop waker used when a proxied call is queued.
+    ///
+    /// The scoped listener gets the same hook when it starts. An in-process `editor.tool_call`
+    /// (the generative provider, and any deferred handler already inside a frame) does not pass
+    /// through that listener, so [`Self::call`] fires this hook itself.
+    pub fn set_wake(&mut self, wake: WakeHook) {
+        self.wake = Some(wake);
+    }
+
+    fn fire_wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+
     /// Starts the scoped listener unless it runs. Returns the inbox the caller must insert into
     /// the world (once, at the start).
     ///
@@ -941,13 +1248,44 @@ impl ToolHost {
     }
 
     /// Launches `id` with a fresh scoped token. The listener must run
-    /// ([`Self::ensure_listener`]).
+    /// ([`Self::ensure_listener`]). With no project, the grant check is skipped.
+    ///
+    /// An unattended launch (an agent, autostart, headless) that still needs a grant returns
+    /// `tool_grant_required` and does not open a dialog.
     ///
     /// # Errors
     ///
-    /// [`TOOL_UNKNOWN`], [`TOOL_MANIFEST_INVALID`], [`TOOL_ALREADY_RUNNING`] or
-    /// [`TOOL_SPAWN_FAILED`].
+    /// [`TOOL_UNKNOWN`], [`TOOL_MANIFEST_INVALID`], [`TOOL_ALREADY_RUNNING`],
+    /// [`TOOL_VERSION_RANGE`], [`TOOL_SPAWN_FAILED`], or a grant refusal.
     pub fn launch(&mut self, id: &str, project: Option<&Path>) -> Result<(), ToolError> {
+        self.launch_for(id, project, LaunchAudience::Unattended)
+    }
+
+    /// [`Self::launch`] for `audience`. A person with a missing grant gets [`GrantPrompt`] and
+    /// the program stays stopped.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::launch`]. A person who is shown a prompt gets `Ok(())`.
+    pub fn launch_for(
+        &mut self,
+        id: &str,
+        project: Option<&Path>,
+        audience: LaunchAudience,
+    ) -> Result<(), ToolError> {
+        self.launch_inner(id, project, audience, None)
+    }
+
+    /// [`Self::launch_for`]; `relaunch_at` is set for an automatic relaunch after a crash, which
+    /// keeps the log, the last crash and the series count. A relaunch is unattended: a grant that
+    /// is no longer there refuses it instead of prompting.
+    fn launch_inner(
+        &mut self,
+        id: &str,
+        project: Option<&Path>,
+        audience: LaunchAudience,
+        relaunch_at: Option<Instant>,
+    ) -> Result<(), ToolError> {
         let manifest = self.manifest(id)?.clone();
         let dir = self.find(id).map(DiscoveredTool::dir).unwrap_or_default();
         if self.status(id).is_live() {
@@ -956,20 +1294,99 @@ impl ToolHost {
                 format!("tool `{id}` is running"),
             ));
         }
+        if let Some(tool) = self.find(id)
+            && let Some(reason) = version_refusal(tool, &editor_version())
+        {
+            return Err(ToolError::new(TOOL_VERSION_RANGE, reason));
+        }
+        if let Some(project) = project
+            && crate::tools::grants::asks_beyond_read(&manifest)
+        {
+            match crate::tools::grants::decide(project, &manifest)? {
+                crate::tools::grants::GrantDecision::NotRequired
+                | crate::tools::grants::GrantDecision::Allowed => {
+                    if self
+                        .pending_grant
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.tool == id)
+                    {
+                        self.pending_grant = None;
+                    }
+                }
+                crate::tools::grants::GrantDecision::Denied => {
+                    self.pending_grant = None;
+                    return Err(ToolError::new(
+                        crate::tools::grants::TOOL_GRANT_DENIED,
+                        crate::tools::grants::denied_message(&manifest),
+                    ));
+                }
+                crate::tools::grants::GrantDecision::Ask => match audience {
+                    LaunchAudience::Unattended => {
+                        self.pending_grant = None;
+                        return Err(ToolError::new(
+                            crate::tools::grants::TOOL_GRANT_REQUIRED,
+                            crate::tools::grants::required_message(&manifest),
+                        ));
+                    }
+                    LaunchAudience::Person => {
+                        self.pending_grant = Some(GrantPrompt {
+                            tool: manifest.id.clone(),
+                            project: project.to_path_buf(),
+                            text: crate::tools::grants::plain_words(&manifest),
+                        });
+                        return Ok(());
+                    }
+                },
+            }
+        }
         let Some(endpoint) = self.endpoint else {
             return Err(ToolError::new(
                 TOOL_SPAWN_FAILED,
                 "the tool listener is not running",
             ));
         };
-        let launches = self.runtimes.get(id).map_or(0, |r| r.launches) + 1;
+        let previous = self.runtimes.remove(id);
+        let launches = previous.as_ref().map_or(0, |r| r.launches) + 1;
         let mut runtime = ToolRuntime::new(launches);
+        runtime.view_roots = project
+            .into_iter()
+            .chain(std::iter::once(dir.as_path()))
+            .filter_map(|root| regia_core::project_path::canonicalize_plain(root).ok())
+            .collect();
+        runtime.configure(&manifest);
+        runtime.project = project.map(Path::to_path_buf);
+        if let Some(previous) = previous {
+            runtime.last_crash = previous.last_crash;
+            if relaunch_at.is_some() {
+                runtime.log = previous.log;
+                runtime.restarts = previous.restarts + 1;
+            }
+        }
+        runtime.started_at = relaunch_at;
         let (token, scope) = self.tokens.issue(Self::scope_for(&manifest));
         let request = SpawnRequest::new(&manifest, &dir, endpoint, &token, project);
-        match request.spawn() {
-            Ok(mut child) => {
-                runtime.log_rx = Some(pipe_log(&mut child, id));
+        match request.spawn_contained(manifest.launch.limits) {
+            Ok((mut child, group, enforced, outside)) => {
+                if let Some(err) = outside {
+                    runtime.push_log(format!(
+                        "[editor] the tool runs outside its job object, so processes it starts may outlive it: {err}"
+                    ));
+                }
+                if manifest.launch.limits.any() && !enforced {
+                    runtime.push_log("[editor] launch.limits are not enforced on this system".to_string());
+                }
+                if let Some(at) = relaunch_at {
+                    runtime.push_log(format!(
+                        "[editor] relaunching after a crash ({} of {})",
+                        runtime.restarts,
+                        RESTART_BACKOFF.len()
+                    ));
+                    runtime.last_seen = Some(at);
+                }
+                runtime.limits_enforced = enforced;
+                runtime.log_rx = Some(pipe_log(&mut child, id, &runtime.dropped));
                 runtime.child = Some(child);
+                runtime.group = Some(group);
                 runtime.scope = Some(scope);
                 runtime.status = ToolStatus::Running;
                 tracing::info!(
@@ -996,13 +1413,25 @@ impl ToolHost {
         }
     }
 
-    /// Asks `id` to stop: a `shutdown` event, then a kill after [`STOP_GRACE`] from `now` (at
-    /// once with `force`).
+    /// Asks `id` to stop: a `shutdown` event, then a kill of its process group after
+    /// [`STOP_GRACE`] from `now` (at once with `force`). On a crashed tool waiting for its
+    /// relaunch, cancels the relaunch.
     ///
     /// # Errors
     ///
     /// [`TOOL_NOT_RUNNING`].
     pub fn stop(&mut self, id: &str, force: bool, now: Instant) -> Result<(), ToolError> {
+        // A crashed tool waiting for its relaunch: stopping it cancels the relaunch.
+        if let Some(runtime) = self.runtimes.get_mut(id)
+            && matches!(runtime.status, ToolStatus::Crashed(_))
+            && runtime.restart_at.take().is_some()
+        {
+            runtime.push_log("[editor] relaunch canceled by a stop".to_string());
+            if let Some(crash) = runtime.last_crash.as_mut() {
+                crash.restarting = false;
+            }
+            return Ok(());
+        }
         let runtime = self.live_runtime(id)?;
         if force {
             runtime.kill();
@@ -1096,24 +1525,67 @@ impl ToolHost {
             params,
         });
         runtime.deliver();
+        self.fire_wake();
         Ok(call)
+    }
+
+    /// Records the pending grant and, on a yes, launches. A no is stored and returned as
+    /// `tool_grant_denied`.
+    ///
+    /// # Errors
+    ///
+    /// No prompt is waiting, the grant file cannot be written, or the launch fails after a yes.
+    pub fn answer_grant(&mut self, allow: bool) -> Result<(), ToolError> {
+        let Some(prompt) = self.pending_grant.clone() else {
+            return Err(bad_params("no tool is waiting for a grant"));
+        };
+        let manifest = self.manifest(&prompt.tool)?.clone();
+        crate::tools::grants::store(&prompt.project, &manifest, allow)?;
+        self.pending_grant = None;
+        if !allow {
+            return Err(ToolError::new(
+                crate::tools::grants::TOOL_GRANT_DENIED,
+                crate::tools::grants::denied_message(&manifest),
+            ));
+        }
+        self.launch_for(
+            &prompt.tool,
+            Some(prompt.project.as_path()),
+            LaunchAudience::Unattended,
+        )
     }
 
     /// Presses button `item` of `tool`'s view: a `click` event for the tool.
     ///
     /// # Errors
     ///
-    /// [`TOOL_NOT_RUNNING`], `F0002` when the view has no such button, or [`TOOL_ERROR`] when
-    /// the queue is full.
+    /// [`TOOL_NOT_RUNNING`], `F0002` when the view has no such button or requires confirmation,
+    /// or [`TOOL_ERROR`] when the queue is full.
     pub fn click(&mut self, tool: &str, item: &str) -> Result<(), ToolError> {
+        let (_, confirm, _, _) = self.button_info(tool, item)?;
+        if confirm {
+            return Err(bad_params("button requires confirmation"));
+        }
+        self.click_confirmed(tool, item)
+    }
+
+    pub(super) fn button_info(
+        &mut self,
+        tool: &str,
+        item: &str,
+    ) -> Result<(String, bool, u32, u64), ToolError> {
         let runtime = self.running_runtime(tool)?;
-        let known = runtime
+        let (label, confirm) = runtime
             .view
             .iter()
-            .any(|v| matches!(v, ViewItem::Button { id, .. } if id == item));
-        if !known {
-            return Err(bad_params(format!("tool `{tool}`'s view has no button `{item}`")));
-        }
+            .find_map(|v| v.button(item))
+            .ok_or_else(|| bad_params(format!("tool `{tool}`'s view has no button `{item}`")))?;
+        Ok((label.to_owned(), confirm, runtime.launches, runtime.view_revision))
+    }
+
+    pub(super) fn click_confirmed(&mut self, tool: &str, item: &str) -> Result<(), ToolError> {
+        self.button_info(tool, item)?;
+        let runtime = self.running_runtime(tool)?;
         if runtime.queue.len() >= MAX_QUEUED {
             return Err(ToolError::new(
                 TOOL_ERROR,
@@ -1121,10 +1593,41 @@ impl ToolHost {
             ));
         }
         runtime.queue.push_back(ToolEvent::Click {
-            item: item.to_string(),
+            item: item.to_owned(),
         });
         runtime.deliver();
         Ok(())
+    }
+
+    /// Edits a current control and queues one typed `change` event, unless the value is unchanged.
+    /// The stored view changes only after validation and a queue-capacity check succeed.
+    ///
+    /// # Errors
+    /// `tool_not_running`, `F0002` for an unknown control or invalid value, or `tool_error` for a full queue.
+    pub fn change(&mut self, tool: &str, item: &str, value: Value) -> Result<bool, ToolError> {
+        let runtime = self.running_runtime(tool)?;
+        let control = runtime
+            .view
+            .iter_mut()
+            .find(|v| v.ids().contains(&item))
+            .ok_or_else(|| bad_params("view has no editable control with that id"))?;
+        let mut next = control.clone();
+        if !next.change(item, &value).map_err(bad_params)? {
+            return Ok(false);
+        }
+        if runtime.queue.len() >= MAX_QUEUED {
+            return Err(ToolError::new(
+                TOOL_ERROR,
+                format!("tool `{tool}` is not polling"),
+            ));
+        }
+        *control = next;
+        runtime.queue.push_back(ToolEvent::Change {
+            item: item.to_owned(),
+            value,
+        });
+        runtime.deliver();
+        Ok(true)
     }
 
     /// The tool's poll: answered at once when work is queued (or `wait` is zero), else when
@@ -1227,16 +1730,41 @@ impl ToolHost {
     ///
     /// # Errors
     ///
-    /// `tool_token_revoked`, or `F0002` above [`MAX_VIEW_ITEMS`] items.
+    /// `tool_token_revoked`, or `F0002` for excess items, duplicate ids or an image outside
+    /// the launched tool's allowed roots.
     pub fn set_view(&mut self, caller: &ToolScope, items: Vec<ViewItem>) -> Result<usize, ToolError> {
-        if items.len() > MAX_VIEW_ITEMS {
+        let cost: usize = items.iter().map(ViewItem::cost).sum();
+        if cost > MAX_VIEW_ITEMS {
             return Err(bad_params(format!(
-                "`items` holds {} items; at most {MAX_VIEW_ITEMS}",
-                items.len()
+                "`items` holds {cost} items including row cells and buttons; at most {MAX_VIEW_ITEMS}"
             )));
         }
         let runtime = self.caller_runtime(caller)?;
-        runtime.view = items;
+        let mut ids = std::collections::BTreeSet::new();
+        for (index, item) in items.iter().enumerate() {
+            for id in item.ids() {
+                if !ids.insert(id) {
+                    return Err(bad_params(format!("items[{index}]: duplicate view id `{id}`")));
+                }
+            }
+            if let ViewItem::Image { path, .. } = item {
+                super::images::resolve(&runtime.view_roots, path)
+                    .map_err(|e| bad_params(format!("items[{index}]: image path refused: {e}")))?;
+            }
+        }
+        let mut unknown = std::collections::BTreeSet::new();
+        let mut accepted = Vec::new();
+        for item in items {
+            if let ViewItem::Unknown(kind) = item {
+                if unknown.insert(kind.clone()) {
+                    runtime.push_log(format!("[editor] skipped unknown view kind {kind:?}"));
+                }
+            } else {
+                accepted.push(item);
+            }
+        }
+        runtime.view = accepted;
+        runtime.view_revision = runtime.view_revision.wrapping_add(1);
         Ok(runtime.view.len())
     }
 
@@ -1244,11 +1772,31 @@ impl ToolHost {
     /// hands queued work to waiting polls, and answers expired polls and calls.
     pub fn tick(&mut self, now: Instant) {
         let tokens = self.tokens.clone();
+        let mut relaunch = Vec::new();
         for (id, runtime) in &mut self.runtimes {
+            if matches!(runtime.status, ToolStatus::Crashed(_)) {
+                if runtime.restart_at.is_some_and(|at| now >= at) {
+                    runtime.restart_at = None;
+                    relaunch.push((id.clone(), runtime.project.clone()));
+                }
+                continue;
+            }
             runtime.drain_log();
+            if runtime.status.is_live() {
+                runtime.started_at.get_or_insert(now);
+            }
             if runtime.status == ToolStatus::Stopping && runtime.stop_deadline.is_some_and(|d| now >= d) {
                 runtime.kill();
             }
+            if let Some(reason) = runtime.check_heartbeat(now) {
+                if runtime.child.is_none() {
+                    // No process to reap (an attached tool): the crash is final now.
+                    runtime.crash(id, reason, now, &tokens);
+                    continue;
+                }
+                runtime.push_log(format!("[editor] {reason}; killing the tool"));
+            }
+            runtime.end_leftovers();
             let exited = match runtime.child.as_mut().map(Child::try_wait) {
                 Some(Ok(Some(status))) => Some((status.code(), describe_exit(status))),
                 Some(Ok(None)) | None => None,
@@ -1267,7 +1815,14 @@ impl ToolHost {
                     tracing::warn!(target: "regia_editor", "tool {id} stopped: {description}");
                     runtime.push_log(format!("[editor] tool stopped: {description}"));
                 }
-                runtime.finish(ToolStatus::Exited(code), &tokens);
+                // An exit the editor asked for is a stop; otherwise a non-zero end (or a kill
+                // after a missed heartbeat) is a crash.
+                let asked = runtime.status == ToolStatus::Stopping;
+                match runtime.hang_reason.take() {
+                    Some(reason) if !asked => runtime.crash(id, reason, now, &tokens),
+                    _ if asked || code == Some(0) => runtime.finish(ToolStatus::Exited(code), &tokens),
+                    _ => runtime.crash(id, description, now, &tokens),
+                }
                 continue;
             }
             runtime.deliver();
@@ -1295,6 +1850,12 @@ impl ToolHost {
                 }
             }
         }
+        for (id, project) in relaunch {
+            let relaunch = self.launch_inner(&id, project.as_deref(), LaunchAudience::Unattended, Some(now));
+            if let Err(err) = relaunch {
+                tracing::warn!(target: "regia_editor", "tool {id}: relaunch after a crash failed: {}", err.message);
+            }
+        }
     }
 
     /// The ids of discovered tools that start with the editor and are not running.
@@ -1311,6 +1872,13 @@ impl ToolHost {
     /// The tools to autostart for `project`, once per project: empty without a project and on
     /// every later call for the same project (reading the manifests elsewhere does not use it up).
     pub fn take_autostart(&mut self, project: Option<&Path>) -> Vec<String> {
+        self.take_autostart_with(project, &[])
+    }
+
+    /// Like [`Self::take_autostart`], also including `extra` installed tool ids (from
+    /// `Regia.toml [extensions] start_on_open`, ADR-15350). Any id whose discovered manifest comes
+    /// from [`ManifestSource::Project`] is never included.
+    pub fn take_autostart_with(&mut self, project: Option<&Path>, extra: &[String]) -> Vec<String> {
         let Some(project) = project else {
             return Vec::new();
         };
@@ -1318,12 +1886,25 @@ impl ToolHost {
             return Vec::new();
         }
         self.autostarted_for = Some(project.to_path_buf());
-        self.autostart_ids()
+        let mut ids = self.autostart_ids();
+        for id in extra {
+            if ids.contains(id) || self.status(id).is_live() {
+                continue;
+            }
+            if let Some(tool) = self.find(id)
+                && tool.source != ManifestSource::Project
+                && tool.manifest.is_ok()
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 
     /// Kills every running tool and revokes every token (the editor is closing).
     pub fn shutdown_all(&mut self) {
         for runtime in self.runtimes.values_mut() {
+            runtime.restart_at = None;
             if runtime.status.is_live() {
                 runtime.kill();
                 if let Some(child) = runtime.child.as_mut() {
@@ -1340,6 +1921,7 @@ impl ToolHost {
     pub(crate) fn attach_for_test(&mut self, manifest: ToolManifest) -> Arc<ToolScope> {
         let (_, scope) = self.tokens.issue(Self::scope_for(&manifest));
         let mut runtime = ToolRuntime::new(1);
+        runtime.configure(&manifest);
         runtime.scope = Some(Arc::clone(&scope));
         runtime.status = ToolStatus::Running;
         self.runtimes.insert(manifest.id.clone(), runtime);
@@ -1347,10 +1929,22 @@ impl ToolHost {
             path: PathBuf::from(format!("{}{}", manifest.id, super::manifest::MANIFEST_SUFFIX)),
             source: ManifestSource::User,
             manifest: Ok(manifest),
+            package_engine: None,
         });
         // Count the list as read for "no project", so handlers do not re-read the real dirs.
         self.discovered_for = Some(None);
         scope
+    }
+
+    /// The permission names on the token of a running tool (tests).
+    #[cfg(test)]
+    pub(crate) fn scope_permissions_for_test(&self, id: &str) -> Option<Vec<String>> {
+        self.runtimes.get(id).and_then(|runtime| {
+            runtime
+                .scope
+                .as_ref()
+                .map(|scope| scope.permissions.iter().cloned().collect())
+        })
     }
 
     /// Marks an attached test tool as exited, as [`Self::tick`] does for a real process.
@@ -1366,19 +1960,42 @@ impl ToolHost {
     /// (tests; no sleeping: the log channel disconnects when the reader threads end).
     #[cfg(test)]
     pub(crate) fn wait_exit_for_test(&mut self, id: &str) {
+        assert!(
+            self.wait_exit_for_test_at(id, Instant::now()),
+            "tool {id}: its pipes stayed open"
+        );
+    }
+
+    /// [`Self::wait_exit_for_test`], ticking at `now`. Returns whether both pipes closed; a
+    /// generous bound on the wait only turns a pipe that never closes (a process left alive)
+    /// into a failure.
+    #[cfg(test)]
+    pub(crate) fn wait_exit_for_test_at(&mut self, id: &str, now: Instant) -> bool {
+        let mut closed = true;
         if let Some(runtime) = self.runtimes.get_mut(id) {
             if let Some(child) = runtime.child.as_mut() {
                 let _ = child.wait();
+                runtime.reaped = true;
             }
             if let Some(rx) = runtime.log_rx.take()
                 && let Ok(rx) = rx.into_inner()
             {
-                for line in rx.iter() {
-                    runtime.push_log(line);
+                let bound = Instant::now() + Duration::from_secs(120);
+                loop {
+                    let left = bound.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(left) {
+                        Ok(line) => runtime.push_log(line),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            closed = false;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        self.tick(Instant::now());
+        self.tick(now);
+        closed
     }
 }
 
@@ -1397,15 +2014,61 @@ mod tests {
     /// would die of SIGPIPE on its next write).
     #[test]
     fn a_non_utf8_log_line_does_not_end_the_reader() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(8);
         let bytes: &[u8] = b"first\n\xff\xfe binary progress\nafter\n";
-        pump(bytes, &tx, "> ");
+        pump(bytes, &tx, "> ", &AtomicU64::new(0));
         drop(tx);
         let lines: Vec<String> = rx.iter().collect();
         assert_eq!(lines.len(), 3, "the reader stopped at the bad line: {lines:?}");
         assert_eq!(lines[0], "> first");
         assert!(lines[1].ends_with(" binary progress"), "{lines:?}");
         assert_eq!(lines[2], "> after");
+    }
+
+    /// A full channel drops lines and counts them instead of blocking the reader (a blocked
+    /// reader would block the tool on its pipe write).
+    #[test]
+    fn a_full_log_channel_drops_and_counts_instead_of_blocking() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let dropped = AtomicU64::new(0);
+        let bytes: &[u8] = b"a\nb\nc\nd\ne\n";
+        pump(bytes, &tx, "", &dropped);
+        drop(tx);
+        let lines: Vec<String> = rx.iter().collect();
+        assert_eq!(lines, ["a", "b"]);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
+    }
+
+    /// The backoff steps run 1 s, 5 s, 30 s, then stop; `never` never relaunches; a launch that
+    /// ran a stable minute starts the series again.
+    #[test]
+    fn restart_plans_follow_the_backoff_and_reset_after_a_stable_run() {
+        let short = Duration::from_secs(2);
+        assert_eq!(plan_restart(RestartPolicy::Never, 0, short), RestartPlan::Off);
+        for (restarts, secs) in [(0, 1), (1, 5), (2, 30)] {
+            assert_eq!(
+                plan_restart(RestartPolicy::OnCrash, restarts, short),
+                RestartPlan::After {
+                    delay: Duration::from_secs(secs),
+                    restarts
+                }
+            );
+        }
+        assert_eq!(
+            plan_restart(RestartPolicy::OnCrash, 3, short),
+            RestartPlan::GaveUp
+        );
+        assert_eq!(
+            plan_restart(RestartPolicy::OnCrash, u32::MAX, short),
+            RestartPlan::GaveUp
+        );
+        assert_eq!(
+            plan_restart(RestartPolicy::OnCrash, 3, STABLE_RUN),
+            RestartPlan::After {
+                delay: RESTART_BACKOFF[0],
+                restarts: 0
+            }
+        );
     }
 
     fn manifest(id: &str) -> ToolManifest {
@@ -1601,6 +2264,7 @@ mod tests {
             ViewItem::Button {
                 id: "approve".into(),
                 label: "Approve".into(),
+                confirm: false,
             },
         ];
         assert_eq!(host.set_view(&scope, items).expect("set"), 2);
@@ -1658,6 +2322,177 @@ mod tests {
     }
 
     #[test]
+    fn view_changes_are_typed_deduplicated_and_atomic_when_full() {
+        let mut host = ToolHost::new();
+        let scope = host.attach_for_test(manifest("t"));
+        let examples = [
+            (
+                json!({"kind":"text_input","id":"text","label":"Text","value":""}),
+                json!("new"),
+                json!(false),
+            ),
+            (
+                json!({"kind":"number_input","id":"n","label":"Number","value":1.0,"min":0.0,"max":3.0,"step":0.1}),
+                json!(2.0),
+                json!(4.0),
+            ),
+            (
+                json!({"kind":"toggle","id":"flag","label":"Flag","value":false}),
+                json!(true),
+                json!(1),
+            ),
+            (
+                json!({"kind":"choice","id":"pick","label":"Pick","value":"A","options":["A","B"]}),
+                json!("B"),
+                json!("C"),
+            ),
+        ];
+        host.set_view(
+            &scope,
+            examples
+                .iter()
+                .map(|(item, _, _)| ViewItem::parse(item).expect("item"))
+                .collect(),
+        )
+        .expect("view");
+        for (item, valid, invalid) in &examples {
+            let id = item["id"].as_str().expect("id");
+            assert!(host.change("t", id, valid.clone()).expect("changed"));
+            assert!(!host.change("t", id, valid.clone()).expect("same value"));
+            assert!(host.change("t", id, invalid.clone()).is_err());
+        }
+        assert_eq!(host.runtime("t").expect("runtime").queued(), 4);
+        let (poll, rx) = reply();
+        host.poll(&scope, Duration::ZERO, poll, Instant::now())
+            .expect("poll");
+        let events = events(&rx.try_recv().expect("reply"));
+        for ((item, value, _), event) in examples.iter().zip(events) {
+            assert_eq!(event, json!({"kind":"change","item":item["id"],"value":value}));
+        }
+        let runtime = host.runtimes.get_mut("t").expect("runtime");
+        runtime.queue = VecDeque::from(vec![ToolEvent::Shutdown; MAX_QUEUED]);
+        assert_eq!(
+            host.change("t", "text", json!("blocked")).expect_err("full").code,
+            TOOL_ERROR
+        );
+        assert_eq!(
+            host.runtime("t").expect("runtime").view()[0].to_json()["value"],
+            "new"
+        );
+    }
+
+    #[test]
+    fn row_clicks_require_confirmation_before_delivery() {
+        let mut host = ToolHost::new();
+        let scope = host.attach_for_test(manifest("t"));
+        host.set_view(
+            &scope,
+            vec![
+                ViewItem::parse(
+                    &json!({"kind":"row","cells":["Job"],"buttons":[{"id":"delete","confirm":true}]}),
+                )
+                .expect("row"),
+            ],
+        )
+        .expect("view");
+        assert!(host.click("t", "delete").is_err());
+        assert_eq!(host.runtime("t").expect("runtime").queued(), 0);
+        host.click_confirmed("t", "delete").expect("confirmed");
+        assert_eq!(host.runtime("t").expect("runtime").queued(), 1);
+    }
+
+    #[test]
+    fn a_refused_image_path_preserves_the_installed_view() {
+        let root = regia_test_utils::TempDir::new("tool-view-host");
+        let mut host = ToolHost::new();
+        let scope = host.attach_for_test(manifest("t"));
+        host.runtimes.get_mut("t").expect("runtime").view_roots = vec![root.path().to_path_buf()];
+        host.set_view(&scope, vec![ViewItem::Label("Existing view".into())])
+            .expect("old view");
+        let escaping = ViewItem::parse(&json!({"kind":"image","path":"../secret.png"})).expect("typed image");
+        assert_eq!(
+            host.set_view(&scope, vec![escaping]).expect_err("escape").code,
+            "F0002"
+        );
+        assert_eq!(
+            host.runtime("t").expect("runtime").view(),
+            &[ViewItem::Label("Existing view".into())]
+        );
+    }
+
+    #[test]
+    fn rows_and_duplicate_ids_cannot_bypass_view_limits() {
+        let mut host = ToolHost::new();
+        let scope = host.attach_for_test(manifest("t"));
+        let row = ViewItem::parse(&json!({"kind":"row", "cells":vec!["x";128], "buttons":[]})).expect("row");
+        assert!(host.set_view(&scope, vec![row.clone(), row]).is_err());
+        let button = ViewItem::parse(&json!({"kind":"button", "id":"same"})).expect("button");
+        assert!(host.set_view(&scope, vec![button.clone(), button]).is_err());
+        for item in [
+            json!({"kind":"number_input","id":"n","label":"N","value":2,"min":3,"max":1,"step":1}),
+            json!({"kind":"number_input","id":"n","label":"N","value":1,"min":0,"max":2,"step":0}),
+            json!({"kind":"choice","id":"c","label":"C","value":"A","options":["A","A"]}),
+            json!({"kind":"button","id":"b","confirm":"yes"}),
+            json!({"kind":"image","path":"a.png","width":-1}),
+        ] {
+            assert!(ViewItem::parse(&item).is_err(), "{item}");
+        }
+    }
+
+    #[test]
+    fn rich_view_strings_keep_utf8_byte_limits_and_overlong_paths_are_refused() {
+        let long = "é".repeat(MAX_TEXT_BYTES);
+        for item in [
+            json!({"kind":"text_input","id":"text","label":"Text","value":long}),
+            json!({"kind":"choice","id":"pick","label":"Pick","options":[long],"value":long}),
+            json!({"kind":"row","cells":[long],"buttons":[]}),
+        ] {
+            let value = ViewItem::parse(&item).expect("text cut").to_json();
+            let text = if value["kind"] == "row" {
+                value["cells"][0].as_str().expect("cell")
+            } else {
+                value["value"].as_str().expect("value")
+            };
+            assert_eq!(text.len(), MAX_TEXT_BYTES);
+            assert!(text.chars().all(|c| c == 'é'));
+        }
+        assert!(ViewItem::parse(&json!({"kind":"image","path":"x".repeat(MAX_TEXT_BYTES+1)})).is_err());
+        let mut host = ToolHost::new();
+        let scope = host.attach_for_test(manifest("t"));
+        host.set_view(
+            &scope,
+            vec![
+                ViewItem::parse(&json!({"kind":"text_input","id":"text","label":"Text","value":""}))
+                    .expect("text"),
+            ],
+        )
+        .expect("view");
+        assert!(host.change("t", "text", json!(long)).is_err());
+        assert_eq!(host.runtime("t").expect("runtime").queued(), 0);
+    }
+
+    #[test]
+    fn rich_view_items_parse_before_drawing() {
+        for item in [
+            json!({"kind":"image", "path":"thumb.png", "width":128.0}),
+            json!({"kind":"text_input", "id":"search", "label":"Search", "value":""}),
+            json!({"kind":"number_input", "id":"size", "label":"Size", "value":2.0, "min":0.0, "max":10.0, "step":0.5}),
+            json!({"kind":"toggle", "id":"enabled", "label":"Enabled", "value":false}),
+            json!({"kind":"choice", "id":"preset", "label":"Preset", "options":["A","B"], "value":"A"}),
+            json!({"kind":"row", "cells":["Job", "Ready"], "buttons":[{"id":"rerun", "label":"Rerun", "confirm":true}]}),
+        ] {
+            let parsed = ViewItem::parse(&item).expect("rich item parses");
+            assert_eq!(parsed.to_json(), item);
+        }
+    }
+
+    #[test]
+    fn confirmed_button_flag_is_preserved() {
+        let item = json!({"kind":"button", "id":"delete", "label":"Delete", "confirm":true});
+        assert_eq!(ViewItem::parse(&item).expect("button").to_json(), item);
+    }
+
+    #[test]
     fn view_items_parse_and_round_trip() {
         let items = [
             json!({ "kind": "heading", "text": "Review queue" }),
@@ -1682,7 +2517,6 @@ mod tests {
         );
         for bad in [
             json!({ "text": "no kind" }),
-            json!({ "kind": "marquee" }),
             json!({ "kind": "label" }),
             json!({ "kind": "label", "text": 5 }),
             json!({ "kind": "progress", "fraction": "half" }),
@@ -1729,7 +2563,37 @@ mod tests {
         assert_eq!(env[TOKEN_ENV], "secret");
         assert_eq!(env[ID_ENV], "t");
         assert_eq!(env[PROTOCOL_ENV], protocol::PROTOCOL_VERSION);
+        assert_eq!(
+            env[EDITOR_VERSION_ENV],
+            crate::tools::manifest::editor_version().to_string()
+        );
         assert_eq!(env[PROJECT_DIR_ENV], "proj");
+    }
+
+    /// A tool outside its range is listed and refused before the listener is required.
+    #[test]
+    fn a_tool_outside_its_range_is_not_launchable() {
+        let root = regia_test_utils::unique_temp_dir("tool-range");
+        std::fs::write(
+            root.join("wide.tool.toml"),
+            "format = 2\nid = \"wide\"\n[launch]\nprogram = \"true\"\n[requires]\nregia = \">=9.0.0, <10.0.0\"\n",
+        )
+        .expect("manifest");
+        std::fs::write(
+            root.join("fit.tool.toml"),
+            "format = 2\nid = \"fit\"\n[launch]\nprogram = \"true\"\n[requires]\nregia = \">=0.1.0, <99.0.0\"\n",
+        )
+        .expect("manifest");
+        let mut host = ToolHost::new();
+        host.refresh_from(&[(root.clone(), ManifestSource::User)]);
+        assert_eq!(host.discovered().len(), 2);
+        let wide = host.launch("wide", None).expect_err("outside the range");
+        assert_eq!(wide.code, TOOL_VERSION_RANGE);
+        assert!(wide.message.contains("outside the range"), "{}", wide.message);
+        let fit = host.launch("fit", None).expect_err("no listener");
+        assert_eq!(fit.code, TOOL_SPAWN_FAILED);
+        assert!(fit.message.contains("listener is not running"), "{}", fit.message);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A real launch: the test binary itself, asked for `--help`, starts, prints, exits 0; its
@@ -1815,25 +2679,372 @@ mod tests {
         assert_eq!(host.status(id), ToolStatus::Running);
     }
 
-    /// A tool that exits 1 is marked exited with that code, says why in its log, loses its
-    /// token, and the host (the editor) carries on: the same tool launches again.
+    /// Aborts (a signal on Unix, an abnormal exit code on Windows).
+    #[test]
+    fn tool_child_aborts() {
+        if std::env::var_os(ID_ENV).is_some() {
+            std::process::abort();
+        }
+    }
+
+    /// Writes far more stderr lines than [`LOG_CHANNEL`], then exits 3. Writes through the
+    /// stream itself: libtest captures only the print macros.
+    #[test]
+    fn tool_child_floods_stderr() {
+        if std::env::var_os(ID_ENV).is_some() {
+            use std::io::Write as _;
+            let mut err = std::io::stderr().lock();
+            for i in 0..100_000 {
+                let _ = writeln!(err, "flood line {i}");
+            }
+            let _ = writeln!(err, "flood done");
+            let _ = err.flush();
+            std::process::exit(3);
+        }
+    }
+
+    const GRANDCHILD_ENV: &str = "REGIA_TEST_TOOL_GRANDCHILD";
+
+    /// Starts a grandchild that sleeps with the tool's pipes, prints its pid, then hangs: a
+    /// stop has to end the grandchild too, or the pipes stay open. The grandchild is never
+    /// waited on: the test that launches this tool checks it died with the group.
+    #[test]
+    #[allow(clippy::zombie_processes)]
+    fn tool_child_leaves_grandchild() {
+        if std::env::var_os(ID_ENV).is_some() && std::env::var_os(GRANDCHILD_ENV).is_none() {
+            use std::io::Write as _;
+            let exe = std::env::current_exe().expect("test binary");
+            let grandchild = Command::new(exe)
+                .args(["tool_grandchild_sleeps", "--test-threads", "1"])
+                .env(GRANDCHILD_ENV, "1")
+                .spawn()
+                .expect("grandchild");
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "grandchild pid {}", grandchild.id());
+            let _ = out.flush();
+            drop(out);
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+    }
+
+    /// The grandchild of `tool_child_leaves_grandchild`.
+    #[test]
+    fn tool_grandchild_sleeps() {
+        if std::env::var_os(GRANDCHILD_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+    }
+
+    /// [`launch_test_child`] with a format-2 manifest and extra `[launch]` lines.
+    fn launch_test_child_with(host: &mut ToolHost, root: &Path, id: &str, filter: &str, launch: &str) {
+        let exe = std::env::current_exe().expect("test binary");
+        let text = format!(
+            "format = 2\nid = \"{id}\"\n[launch]\nprogram = {:?}\nargs = [\"{filter}\", \"--test-threads\", \"1\"]\n{launch}\n",
+            exe.display().to_string()
+        );
+        std::fs::write(root.join(format!("{id}.tool.toml")), text).expect("manifest");
+        host.refresh_from(&[(root.to_path_buf(), ManifestSource::ToolPath)]);
+        host.ensure_listener(None).expect("listener");
+        host.launch(id, None).expect("launches");
+        assert_eq!(host.status(id), ToolStatus::Running);
+    }
+
+    fn crash_reason(host: &ToolHost, id: &str) -> String {
+        match host.status(id) {
+            ToolStatus::Crashed(reason) => reason,
+            other => panic!("tool {id} is {other:?}, not crashed"),
+        }
+    }
+
+    /// A tool that exits 1 by itself crashed: the status says the code, the log says why and
+    /// what happens next, the token is revoked, and the host (the editor) carries on: the same
+    /// tool launches again.
     #[test]
     fn a_tool_that_exits_one_is_marked_stopped_with_its_code() {
         let root = regia_test_utils::unique_temp_dir("tool-exit-one");
         let mut host = ToolHost::new();
         launch_test_child(&mut host, &root, "failing", "tool_child_exit_one");
         host.wait_exit_for_test("failing");
-        assert_eq!(host.status("failing"), ToolStatus::Exited(Some(1)));
+        assert_eq!(host.status("failing"), ToolStatus::Crashed("exit code 1".into()));
         assert!(host.tokens().is_empty(), "the token is revoked at exit");
         let log = host.runtime("failing").expect("runtime").log_tail(LOG_LINES);
         assert!(
             log.iter().any(|line| line.contains("tool stopped: exit code 1")),
             "{log:?}"
         );
+        assert!(
+            log.iter()
+                .any(|line| line.contains("tool crashed: exit code 1; restart is off")),
+            "{log:?}"
+        );
+        let crash = host
+            .runtime("failing")
+            .and_then(ToolRuntime::last_crash)
+            .expect("crash report");
+        assert_eq!(
+            (crash.reason.as_str(), crash.launch, crash.gave_up),
+            ("exit code 1", 1, false)
+        );
+        assert_eq!(host.runtime("failing").and_then(ToolRuntime::restart_at), None);
         host.launch("failing", None)
-            .expect("a stopped tool launches again");
+            .expect("a crashed tool launches again");
         host.wait_exit_for_test("failing");
-        assert_eq!(host.status("failing"), ToolStatus::Exited(Some(1)));
+        assert_eq!(host.status("failing"), ToolStatus::Crashed("exit code 1".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An aborting tool crashed, named by its signal on Unix; the editor carries on.
+    #[test]
+    fn an_aborting_tool_is_marked_crashed() {
+        let root = regia_test_utils::unique_temp_dir("tool-abort");
+        let mut host = ToolHost::new();
+        launch_test_child(&mut host, &root, "aborting", "tool_child_aborts");
+        host.wait_exit_for_test("aborting");
+        let reason = crash_reason(&host, "aborting");
+        #[cfg(unix)]
+        // SIGABRT is 6 on Linux, Android and macOS.
+        assert_eq!(reason, "killed by signal 6");
+        #[cfg(not(unix))]
+        assert!(reason.starts_with("exit code"), "{reason}");
+        assert!(host.tokens().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A tool that floods stderr: each frame takes at most [`LOG_CHANNEL`] lines, the log stays
+    /// at [`LOG_LINES`], the tool is never blocked on its pipe (it runs to its own exit), and its
+    /// crash keeps its last stderr lines.
+    #[test]
+    fn a_tool_that_floods_stderr_stays_bounded_and_is_reported() {
+        let root = regia_test_utils::unique_temp_dir("tool-flood");
+        let mut host = ToolHost::new();
+        launch_test_child(&mut host, &root, "flood", "tool_child_floods_stderr");
+        let t0 = Instant::now();
+        let mut frames = 0;
+        while host.status("flood").is_live() {
+            host.tick(t0);
+            if let Some(runtime) = host.runtime("flood") {
+                assert!(runtime.log.len() <= LOG_LINES, "{}", runtime.log.len());
+            }
+            frames += 1;
+            if frames > 100_000 {
+                // The tool is blocked or the drain never ends: let the bounded wait below decide.
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if host.status("flood").is_live() {
+            assert!(
+                host.wait_exit_for_test_at("flood", t0),
+                "the flooding tool never exited"
+            );
+        }
+        assert_eq!(crash_reason(&host, "flood"), "exit code 3");
+        let runtime = host.runtime("flood").expect("runtime");
+        assert!(runtime.log.len() <= LOG_LINES);
+        let crash = runtime.last_crash().expect("crash report");
+        assert!(crash.log.len() <= CRASH_LOG_LINES, "{:?}", crash.log);
+        assert!(
+            crash.log.iter().any(|line| line.starts_with("stderr: flood")),
+            "{:?}",
+            crash.log
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The editor takes at most [`LOG_CHANNEL`] lines per tool per frame.
+    #[test]
+    fn one_frame_drains_at_most_the_channel() {
+        let mut runtime = ToolRuntime::new(1);
+        let (tx, rx) = mpsc::sync_channel(LOG_CHANNEL * 2);
+        for i in 0..LOG_CHANNEL + 10 {
+            tx.send(format!("line {i}")).expect("send");
+        }
+        runtime.log_rx = Some(Mutex::new(rx));
+        runtime.dropped.store(7, Ordering::Relaxed);
+        runtime.drain_log();
+        let rx = runtime
+            .log_rx
+            .as_mut()
+            .and_then(|rx| rx.get_mut().ok())
+            .expect("rx");
+        assert_eq!(rx.try_iter().count(), 10, "the rest waits for the next frame");
+        assert_eq!(runtime.dropped_log_lines(), 7);
+        assert!(runtime.log_tail(1)[0].contains("7 log lines dropped"));
+    }
+
+    /// A forced stop ends the tool's whole process group: the grandchild holding its pipes dies
+    /// too, so the pipes close and the stop completes.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_ends_the_tools_process_group() {
+        let root = regia_test_utils::unique_temp_dir("tool-group");
+        let mut host = ToolHost::new();
+        launch_test_child(&mut host, &root, "parent", "tool_child_leaves_grandchild");
+        let t0 = Instant::now();
+        let bound = t0 + Duration::from_secs(120);
+        let pid = loop {
+            host.tick(t0);
+            let log = host.runtime("parent").expect("runtime").log_tail(LOG_LINES);
+            // libtest prints the test name on the same line before the child's own output.
+            if let Some(pid) = log
+                .iter()
+                .find_map(|line| line.split_once("grandchild pid ").map(|(_, pid)| pid))
+                .and_then(|pid| pid.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < bound, "no grandchild pid: {log:?}");
+            std::thread::yield_now();
+        };
+        host.stop("parent", true, t0).expect("stops");
+        assert!(
+            host.wait_exit_for_test_at("parent", t0),
+            "a process held the pipes open"
+        );
+        assert!(matches!(host.status("parent"), ToolStatus::Exited(_)));
+        // The grandchild is gone (reaped by init) or at most a zombie.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        assert!(
+            status.is_empty() || status.contains("State:\tZ"),
+            "grandchild {pid} lives: {status}"
+        );
+        let _ = status;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A tool silent for its whole heartbeat is killed and marked crashed with the reason.
+    #[test]
+    fn a_tool_that_misses_its_heartbeat_is_killed_and_crashed() {
+        let root = regia_test_utils::unique_temp_dir("tool-heartbeat");
+        let mut host = ToolHost::new();
+        launch_test_child_with(
+            &mut host,
+            &root,
+            "silent",
+            "tool_child_hang",
+            "heartbeat_secs = 5",
+        );
+        let t0 = Instant::now();
+        host.tick(t0);
+        host.tick(t0 + Duration::from_secs(4));
+        assert_eq!(host.status("silent"), ToolStatus::Running);
+        host.tick(t0 + Duration::from_secs(5));
+        assert!(host.wait_exit_for_test_at("silent", t0 + Duration::from_secs(5)));
+        assert_eq!(crash_reason(&host, "silent"), "no heartbeat for 5 s");
+        let log = host.runtime("silent").expect("runtime").log_tail(LOG_LINES);
+        assert!(
+            log.iter()
+                .any(|line| line.contains("no heartbeat for 5 s; killing the tool")),
+            "{log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Polls keep a tool alive past its heartbeat; when they stop, the tool crashes (an attached
+    /// tool has no process, so the crash is final at once).
+    #[test]
+    fn polls_are_the_heartbeat() {
+        let mut host = ToolHost::new();
+        let manifest =
+            ToolManifest::parse("format = 2\nid = \"beat\"\n[launch]\nprogram = \"p\"\nheartbeat_secs = 5\n")
+                .expect("manifest");
+        let scope = host.attach_for_test(manifest);
+        let t0 = Instant::now();
+        host.tick(t0);
+        for secs in [3, 6, 9, 12] {
+            let (reply, _rx) = reply();
+            host.poll(&scope, Duration::ZERO, reply, t0 + Duration::from_secs(secs))
+                .expect("polls");
+            host.tick(t0 + Duration::from_secs(secs));
+            assert_eq!(host.status("beat"), ToolStatus::Running, "at {secs} s");
+        }
+        host.tick(t0 + Duration::from_secs(16));
+        assert_eq!(host.status("beat"), ToolStatus::Running);
+        host.tick(t0 + Duration::from_secs(17));
+        assert_eq!(crash_reason(&host, "beat"), "no heartbeat for 5 s");
+        assert!(host.tokens().is_empty());
+    }
+
+    /// `restart = "on-crash"` relaunches after 1 s, 5 s and 30 s, then leaves the tool crashed
+    /// with the reason; every step is driven by explicit instants.
+    #[test]
+    fn a_crashing_tool_restarts_with_backoff_then_gives_up() {
+        let root = regia_test_utils::unique_temp_dir("tool-restart");
+        let mut host = ToolHost::new();
+        launch_test_child_with(
+            &mut host,
+            &root,
+            "flaky",
+            "tool_child_exit_one",
+            "restart = \"on-crash\"",
+        );
+        let t0 = Instant::now();
+        assert!(host.wait_exit_for_test_at("flaky", t0));
+        let mut at = t0;
+        for (step, secs) in [(1u32, 1u64), (2, 5), (3, 30)] {
+            let runtime = host.runtime("flaky").expect("runtime");
+            assert_eq!(
+                runtime.restart_at(),
+                Some(at + Duration::from_secs(secs)),
+                "step {step}"
+            );
+            assert!(runtime.last_crash().is_some_and(|c| c.restarting));
+            host.tick(at + Duration::from_secs(secs) - Duration::from_millis(1));
+            assert!(
+                matches!(host.status("flaky"), ToolStatus::Crashed(_)),
+                "not before its time"
+            );
+            at += Duration::from_secs(secs);
+            host.tick(at);
+            assert_eq!(host.status("flaky"), ToolStatus::Running, "step {step}");
+            assert_eq!(host.runtime("flaky").map(ToolRuntime::restarts), Some(step));
+            assert!(host.wait_exit_for_test_at("flaky", at));
+        }
+        assert_eq!(crash_reason(&host, "flaky"), "exit code 1");
+        let runtime = host.runtime("flaky").expect("runtime");
+        assert_eq!(runtime.launches(), 4);
+        assert_eq!(runtime.restart_at(), None);
+        let crash = runtime.last_crash().expect("crash report");
+        assert!(
+            crash.gave_up && !crash.restarting && crash.launch == 4,
+            "{crash:?}"
+        );
+        let log = runtime.log_tail(LOG_LINES);
+        assert!(
+            log.iter()
+                .any(|line| line.contains("relaunching after a crash (3 of 3)")),
+            "the log is kept across relaunches: {log:?}"
+        );
+        assert!(
+            log.last().is_some_and(|line| line.contains("not restarting")),
+            "{log:?}"
+        );
+        host.tick(at + Duration::from_secs(1000));
+        assert!(matches!(host.status("flaky"), ToolStatus::Crashed(_)));
+        assert_eq!(host.runtime("flaky").map(ToolRuntime::launches), Some(4));
+        // A manual launch starts a new series.
+        host.launch("flaky", None).expect("launches");
+        assert_eq!(host.runtime("flaky").map(ToolRuntime::restarts), Some(0));
+        let later = at + Duration::from_secs(2000);
+        assert!(host.wait_exit_for_test_at("flaky", later));
+        assert_eq!(
+            host.runtime("flaky").and_then(ToolRuntime::restart_at),
+            Some(later + RESTART_BACKOFF[0])
+        );
+        host.stop("flaky", false, later)
+            .expect("a stop cancels the relaunch");
+        host.tick(later + Duration::from_secs(60));
+        assert!(matches!(host.status("flaky"), ToolStatus::Crashed(_)));
+        assert_eq!(host.runtime("flaky").map(ToolRuntime::launches), Some(5));
+        assert_eq!(
+            host.stop("flaky", false, later)
+                .expect_err("nothing to stop")
+                .code,
+            TOOL_NOT_RUNNING
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1903,15 +3114,181 @@ mod tests {
             (TOOL_ERROR, protocol::INTERNAL_ERROR),
             (TOOL_CALLER_REQUIRED, protocol::INVALID_REQUEST),
             (TOOL_UNKNOWN_CALL, protocol::NOT_FOUND),
+            (TOOL_VERSION_RANGE, protocol::INVALID_REQUEST),
             (
                 regia_agent::scope::TOOL_TOKEN_REVOKED,
                 protocol::PERMISSION_DENIED,
             ),
             ("F0002", protocol::INVALID_PARAMS),
+            (
+                crate::tools::grants::TOOL_GRANT_REQUIRED,
+                protocol::PERMISSION_DENIED,
+            ),
+            (
+                crate::tools::grants::TOOL_GRANT_DENIED,
+                protocol::PERMISSION_DENIED,
+            ),
+            (
+                crate::tools::grants::TOOL_GRANT_NO_PROJECT,
+                protocol::INVALID_REQUEST,
+            ),
+            (
+                crate::tools::grants::TOOL_GRANT_CALLER,
+                protocol::PERMISSION_DENIED,
+            ),
+            (crate::tools::grants::TOOL_GRANT_IO, protocol::INTERNAL_ERROR),
         ] {
             let error = ToolError::new(code, "x").rpc();
             assert_eq!(error.code, class, "{code}");
             assert_eq!(error.data.expect("data")["code"], code);
         }
+    }
+
+    /// Queueing a proxied call wakes the editor and answers a waiting poller in that call.
+    /// The keep-alive counter is a step this test never takes: progress does not depend on it.
+    #[test]
+    fn a_proxied_call_wakes_the_host_without_a_keepalive_step() {
+        let mut host = ToolHost::new();
+        let scope = host.attach_for_test(manifest("waker"));
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = std::sync::Arc::clone(&wakes);
+        host.set_wake(std::sync::Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        let (poll_reply, poll_rx) = reply();
+        host.poll(&scope, Duration::from_secs(1), poll_reply, Instant::now())
+            .expect("poll waits");
+        let keep_alive_steps = 0;
+        let (call_reply, _) = reply();
+        host.call(
+            "waker",
+            "pick.list",
+            json!({}),
+            DEFAULT_CALL_TIMEOUT,
+            call_reply,
+            Instant::now(),
+        )
+        .expect("queued");
+        assert_eq!(
+            keep_alive_steps, 0,
+            "the call does not wait for a keep-alive step"
+        );
+        assert!(
+            wakes.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "queueing the call wakes the event loop"
+        );
+        let events = poll_rx.try_recv().expect("the poller is answered inside call");
+        assert_eq!(events.result.expect("result")["events"][0]["method"], "pick.list");
+    }
+
+    /// A read-only tool launches in a project with no grant file and does not create one.
+    #[test]
+    fn a_read_only_tool_launches_in_a_project_without_a_grant() {
+        let root = regia_test_utils::unique_temp_dir("grant-readonly-launch");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        let exe = std::env::current_exe().expect("test binary");
+        let text = format!(
+            "format = 1\nid = \"look\"\n[launch]\nprogram = {:?}\nargs = [\"--help\"]\n\
+             [scope]\npermissions = [\"read\"]\n",
+            exe.display().to_string()
+        );
+        std::fs::write(root.join("look.tool.toml"), text).expect("manifest");
+        let mut host = ToolHost::new();
+        host.refresh_from(&[(root.clone(), ManifestSource::ToolPath)]);
+        host.ensure_listener(None).expect("listener");
+        host.launch("look", Some(project.as_path())).expect("read-only");
+        assert!(host.pending_grant.is_none());
+        assert_eq!(host.status("look"), ToolStatus::Running);
+        let grant = regia_core::brand::project_state_dir(&project).join("tool-grants.toml");
+        assert!(!grant.exists(), "a read-only launch writes no grant");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// First launch in a project asks, a no sticks, a wider manifest asks again, and a yes
+    /// launches without copying unknown permissions onto the token.
+    #[test]
+    fn a_project_launch_asks_stores_a_no_and_asks_again_when_the_manifest_grows() {
+        let root = regia_test_utils::unique_temp_dir("grant-launch");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        let exe = std::env::current_exe().expect("test binary");
+        let program = exe.display().to_string();
+        let write_manifest = |permissions: &str| {
+            let text = format!(
+                "format = 1\nid = \"wide\"\n[launch]\nprogram = {program:?}\nargs = [\"--help\"]\n\
+                 [scope]\npermissions = [{permissions}]\nmethods = [\"scene.query_*\"]\n\
+                 [[provides]]\nname = \"ping\"\n"
+            );
+            std::fs::write(root.join("wide.tool.toml"), text).expect("manifest");
+        };
+        write_manifest("\"edit_scene\"");
+        let mut host = ToolHost::new();
+        host.refresh_from(&[(root.clone(), ManifestSource::ToolPath)]);
+        host.ensure_listener(None).expect("listener");
+
+        let missing = host
+            .launch("wide", Some(project.as_path()))
+            .expect_err("no grant");
+        assert_eq!(missing.code, crate::tools::grants::TOOL_GRANT_REQUIRED);
+        assert!(
+            missing.message.contains("Change the open scene."),
+            "{}",
+            missing.message
+        );
+        assert!(missing.message.contains("scene.query_"), "{}", missing.message);
+        assert!(
+            host.pending_grant.is_none(),
+            "an unattended launch does not open a dialog"
+        );
+        assert_eq!(host.status("wide"), ToolStatus::Stopped);
+
+        host.launch_for("wide", Some(project.as_path()), LaunchAudience::Person)
+            .expect("prompt");
+        assert_eq!(host.status("wide"), ToolStatus::Stopped);
+        let prompt = host.pending_grant.clone().expect("the panel has the ask");
+        assert!(prompt.text.contains("This out-of-process add-on asks to:"));
+
+        let refused = host.answer_grant(false).expect_err("stored no");
+        assert_eq!(refused.code, crate::tools::grants::TOOL_GRANT_DENIED);
+        assert!(host.pending_grant.is_none());
+        let denied = host
+            .launch_for("wide", Some(project.as_path()), LaunchAudience::Person)
+            .expect_err("the same ask stays refused");
+        assert_eq!(denied.code, crate::tools::grants::TOOL_GRANT_DENIED);
+        assert!(
+            host.pending_grant.is_none(),
+            "a stored no does not open the dialog again"
+        );
+
+        write_manifest("\"edit_scene\", \"assets\"");
+        host.refresh_from(&[(root.clone(), ManifestSource::ToolPath)]);
+        host.launch_for("wide", Some(project.as_path()), LaunchAudience::Person)
+            .expect("the wider ask is shown again");
+        assert!(host.pending_grant.is_some());
+        host.answer_grant(true).expect("yes launches");
+        assert_eq!(host.status("wide"), ToolStatus::Running);
+        let perms = host.scope_permissions_for_test("wide").expect("token");
+        assert!(perms.iter().any(|name| name == "edit_scene"));
+        assert!(perms.iter().any(|name| name == "assets"));
+        assert!(!perms.iter().any(|name| name == "tools"));
+
+        host.stop("wide", true, Instant::now()).expect("stop");
+        host.wait_exit_for_test("wide");
+        let grant = regia_core::brand::project_state_dir(&project).join("tool-grants.toml");
+        std::fs::write(
+            &grant,
+            "format = 1\n\n[[grant]]\nid = \"wide\"\nallow = true\n\
+             permissions = [\"tools\", \"edit_scene\", \"assets\"]\nmethods = [\"scene.query_*\"]\n",
+        )
+        .expect("hostile grant");
+        host.launch("wide", Some(project.as_path()))
+            .expect("the real permissions still cover the ask");
+        let perms = host.scope_permissions_for_test("wide").expect("token");
+        assert!(
+            !perms.iter().any(|name| name == "tools"),
+            "a grant row cannot put tools on the launched token: {perms:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -21,7 +21,8 @@ use regia_terrain::{
 use regia_world_geom::cook::GroundInput;
 
 use crate::terrain_mesh_layers::{
-    MeshLayersCookOutcome, MeshLayersCookRequest, cook_mesh_layers, material_resolver, stage_a_sampler,
+    MeshLayersCookOutcome, MeshLayersCookRequest, cook_mesh_layers_with_voxel_cap, material_resolver,
+    project_voxel_cap, stage_a_sampler,
 };
 
 /// The manifest type path of a chunk LOD mesh.
@@ -259,6 +260,25 @@ fn sim_ground_mapping(
             ground.height_scale_m / 65535.0,
         ));
     };
+    if let Some(z) = ground.source_spacing_z_m {
+        return Err(LevelMeshLayersError::Terrain(
+            regia_terrain::LevelTerrainError::Mapping(format!(
+                "terrain_mapping_unrepresentable: the cooked source spacing [{}, {z}] differs on X and Z; \
+                 the mesh-layer ground lattice requires uniform spacing",
+                mapping.cell_m
+            )),
+        ));
+    }
+    if let Some(mask) = &ground.source_valid_mask {
+        return Err(LevelMeshLayersError::Terrain(
+            regia_terrain::LevelTerrainError::Mapping(format!(
+                "terrain_raster_missing_data: {} of {} cooked samples hold no data; \
+                 the mesh-layer ground lattice requires all samples valid",
+                mask.missing,
+                u64::from(mask.cols) * u64::from(mask.rows)
+            )),
+        ));
+    }
     let center = map.grid_origin();
     if center != [0.0, 0.0] {
         return Err(LevelMeshLayersError::GroundOffset {
@@ -272,7 +292,7 @@ fn sim_ground_mapping(
 
 /// Reads a file a `.meshlayers.ron` names, relative to the document's directory. An absolute path
 /// or one with `..` is refused, so a document cannot read outside its folder.
-fn read_named(dir: &Path, path: &str) -> Result<Vec<u8>, String> {
+fn read_named(dir: &Path, path: &str, cap_bytes: u64) -> Result<Vec<u8>, String> {
     let rel = Path::new(path);
     if rel.is_absolute()
         || rel
@@ -283,11 +303,25 @@ fn read_named(dir: &Path, path: &str) -> Result<Vec<u8>, String> {
             "{path}: must be relative to the layers file, without `..`"
         ));
     }
-    std::fs::read(dir.join(rel)).map_err(|e| format!("{path}: {e}"))
+    let file = dir.join(rel);
+    if rel
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("voxfield"))
+    {
+        let bytes = std::fs::metadata(&file)
+            .map_err(|e| format!("{path}: {e}"))?
+            .len();
+        if bytes > cap_bytes {
+            return Err(format!(
+                "{path}: {bytes} bytes is over the voxel field cap of {cap_bytes}"
+            ));
+        }
+    }
+    std::fs::read(file).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Cooks one job: the same call a host makes with [`cook_mesh_layers`], with the ground's Stage A
-/// sampler, the default CDLOD config, a centered map and `manifest`'s materials.
+/// Cooks one job: the same call a host makes with [`cook_mesh_layers_with_voxel_cap`], with the project's voxel
+/// field cap, the ground's Stage A sampler, the default CDLOD config, a centered map and `manifest`'s materials.
 ///
 /// # Errors
 ///
@@ -305,10 +339,12 @@ pub fn cook_level_job(
         },
     })?;
     let dir = job.source.parent().unwrap_or_else(|| Path::new("."));
-    let read = |p: &str| read_named(dir, p);
     let sampler = stage_a_sampler(&job.ground);
     let resolve = material_resolver(manifest);
-    cook_mesh_layers(&MeshLayersCookRequest {
+    let cap =
+        project_voxel_cap(&document, &job.source).map_err(|error| LevelMeshLayersError::Cook { error })?;
+    let read = |p: &str| read_named(dir, p, cap);
+    let req = MeshLayersCookRequest {
         document: &document,
         ground: &job.ground,
         terrain: sampler.as_ref(),
@@ -319,8 +355,8 @@ pub fn cook_level_job(
         cdlod: CdlodConfig::default(),
         origin: [0.0, 0.0],
         resolve_material: &resolve,
-    })
-    .map_err(|error| LevelMeshLayersError::Cook { error })
+    };
+    cook_mesh_layers_with_voxel_cap(&req, &[], cap).map_err(|error| LevelMeshLayersError::Cook { error })
 }
 
 /// The manifest rows of a cooked presentation: one per chunk LOD, under `source_rel`

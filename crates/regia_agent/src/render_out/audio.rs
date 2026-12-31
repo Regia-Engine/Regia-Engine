@@ -40,8 +40,8 @@
 //! at clock 0. The WAV therefore does not depend on `warmup_frames` or on how long the ambience
 //! played before the job, and two jobs with one request write the same samples.
 //!
-//! Samples are written as they are made, to `<file>.part`; the header is written and the file
-//! renamed when the job ends (done, cancelled or failed). The WAV then covers exactly the frames
+//! Samples are written as they are made, to an exclusively created temporary; the header is written
+//! and the file renamed when the job ends (done, cancelled or failed). The WAV then covers exactly the frames
 //! kept on disk. The hash of each file is FNV-1a over its data chunk (the sample bytes).
 //!
 //! Closing a WAV syncs it before the rename, so a file under its final name is whole on disk. That
@@ -60,141 +60,13 @@ use serde_json::{Value, json};
 
 use super::plan::Request;
 use crate::protocol::{self, RpcError};
-
-/// The default mixdown sample rate, Hz.
-pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+pub use crate::render_out_values::{DEFAULT_SAMPLE_RATE, SampleFormat, Timeline};
 
 /// Largest WAV the job writes: the RIFF size field is 32 bits.
 const MAX_WAV_BYTES: u64 = u32::MAX as u64;
 
 /// The keys an `audio` object may carry.
 const AUDIO_KEYS: [&str; 4] = ["sample_rate", "format", "stems", "timeline"];
-
-/// How each sample is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SampleFormat {
-    /// 16-bit signed integer PCM.
-    Pcm16,
-    /// 24-bit signed integer PCM (the default).
-    Pcm24,
-    /// 32-bit IEEE float (the mixer's own samples, unquantized).
-    Float32,
-}
-
-impl SampleFormat {
-    /// Every sample format, in the order the protocol lists them.
-    pub const ALL: [Self; 3] = [Self::Pcm16, Self::Pcm24, Self::Float32];
-
-    /// Parses the `audio.format` parameter.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "pcm16" => Some(Self::Pcm16),
-            "pcm24" => Some(Self::Pcm24),
-            "float32" => Some(Self::Float32),
-            _ => None,
-        }
-    }
-
-    /// Stable name (protocol, manifest).
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Pcm16 => "pcm16",
-            Self::Pcm24 => "pcm24",
-            Self::Float32 => "float32",
-        }
-    }
-
-    /// Bits per sample.
-    pub fn bits(self) -> u16 {
-        match self {
-            Self::Pcm16 => 16,
-            Self::Pcm24 => 24,
-            Self::Float32 => 32,
-        }
-    }
-
-    /// Bytes per sample.
-    fn bytes(self) -> u64 {
-        u64::from(self.bits() / 8)
-    }
-
-    /// The WAV format tag: 1 = integer PCM, 3 = IEEE float.
-    fn tag(self) -> u16 {
-        if self == Self::Float32 { 3 } else { 1 }
-    }
-
-    /// Bytes before the data: RIFF, `fmt ` (18 bytes for float, with `cbSize`), a `fact` chunk for
-    /// float, and the data chunk header.
-    fn header_len(self) -> u64 {
-        if self == Self::Float32 { 58 } else { 44 }
-    }
-
-    /// Appends `sample` (clamped to ±1, NaN as 0) in this format, little-endian.
-    fn push(self, sample: f32, out: &mut Vec<u8>) {
-        let x = if sample.is_nan() {
-            0.0
-        } else {
-            sample.clamp(-1.0, 1.0)
-        };
-        match self {
-            Self::Pcm16 => out.extend_from_slice(&((x * 32_767.0).round() as i16).to_le_bytes()),
-            Self::Pcm24 => {
-                let code = (x * 8_388_607.0).round() as i32;
-                out.extend_from_slice(&code.to_le_bytes()[..3]);
-            }
-            Self::Float32 => out.extend_from_slice(&x.to_le_bytes()),
-        }
-    }
-}
-
-/// Which clock the WAV's samples follow (ADR-1554).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Timeline {
-    /// The render clock's (the default): the mixer steps by the output frame step, so a time map
-    /// changes neither the WAV's length nor its pitch.
-    Render,
-    /// The simulation clock's, resampled to the video's length: a time map is varispeed.
-    Output,
-    /// The simulation clock's, unresampled: a time map changes the WAV's length, not its pitch.
-    Sim,
-}
-
-impl Timeline {
-    /// Every timeline, in the order the protocol lists them.
-    pub const ALL: [Self; 3] = [Self::Render, Self::Output, Self::Sim];
-
-    /// Parses the `audio.timeline` parameter.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "render" => Some(Self::Render),
-            "output" => Some(Self::Output),
-            "sim" => Some(Self::Sim),
-            _ => None,
-        }
-    }
-
-    /// Stable name (protocol, manifest).
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Render => "render",
-            Self::Output => "output",
-            Self::Sim => "sim",
-        }
-    }
-
-    /// The clock the mixer steps by: `"render"` or `"sim"` (the manifest's `clock`).
-    pub fn clock(self) -> &'static str {
-        match self {
-            Self::Render => "render",
-            Self::Output | Self::Sim => "sim",
-        }
-    }
-
-    /// True when the mixer steps by the simulation clock.
-    fn follows_sim(self) -> bool {
-        self != Self::Render
-    }
-}
 
 /// A validated `render.out_start` `audio` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,11 +371,12 @@ impl Default for RenderOutFileSync {
     }
 }
 
-/// One WAV file being written: samples go to `<file>.part`; the header is written at the end.
+/// One WAV file being written through its claimed temporary; the header is written at the end.
 struct WavWriter {
-    part: PathBuf,
-    path: PathBuf,
+    // Close the buffered handle before the guard removes an abandoned temporary on Windows.
     file: BufWriter<File>,
+    part: super::writer::PartFile,
+    path: PathBuf,
     format: SampleFormat,
     rate: u32,
     /// Sample frames written.
@@ -517,12 +390,6 @@ struct WavFile {
     path: PathBuf,
     frames: u64,
     hash: u64,
-}
-
-fn part_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    path.with_file_name(name)
 }
 
 /// The WAV header for `frames` stereo sample frames.
@@ -557,19 +424,12 @@ fn wav_header(format: SampleFormat, rate: u32, frames: u64) -> Vec<u8> {
 
 impl WavWriter {
     fn create(path: PathBuf, format: SampleFormat, rate: u32) -> Result<Self, String> {
-        let part = part_path(&path);
         // Read access too: a cut re-hashes the kept samples from the file.
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&part)
-            .map_err(|e| format!("{}: {e}", part.display()))?;
+        let (part, file) = super::writer::PartFile::create(&path)?;
         let mut file = BufWriter::with_capacity(1 << 16, file);
         // A placeholder header, rewritten with the sizes at the end.
         file.write_all(&wav_header(format, rate, 0))
-            .map_err(|e| format!("{}: {e}", part.display()))?;
+            .map_err(|e| format!("{}: {e}", part.path().display()))?;
         Ok(Self {
             part,
             path,
@@ -590,7 +450,7 @@ impl WavWriter {
         }
         self.file
             .write_all(&self.scratch)
-            .map_err(|e| format!("{}: {e}", self.part.display()))?;
+            .map_err(|e| format!("{}: {e}", self.part.path().display()))?;
         self.hash = fnv1a_extend(self.hash, &self.scratch);
         self.frames += (samples.len() / 2) as u64;
         Ok(())
@@ -598,8 +458,9 @@ impl WavWriter {
 
     /// Cuts the file to `keep` sample frames (when fewer), writes the header, syncs it and renames
     /// it into place. Blocks on the disk: closing thread only.
-    fn finish(self, keep: u64, sync: &RenderOutFileSync) -> Result<WavFile, String> {
-        let shown = |e: std::io::Error| format!("{}: {e}", self.part.display());
+    fn finish(mut self, keep: u64, sync: &RenderOutFileSync) -> Result<WavFile, String> {
+        self.part.retain();
+        let shown = |e: std::io::Error| format!("{}: {e}", self.part.path().display());
         let mut file = self.file.into_inner().map_err(|e| shown(e.into_error()))?;
         let block = 2 * self.format.bytes();
         let header = self.format.header_len();
@@ -622,7 +483,8 @@ impl WavWriter {
             .map_err(shown)?;
         sync.0(&file).map_err(shown)?;
         drop(file);
-        std::fs::rename(&self.part, &self.path).map_err(shown)?;
+        crate::confined_fs::refuse_hard_link(&self.path).map_err(shown)?;
+        std::fs::rename(self.part.path(), &self.path).map_err(shown)?;
         Ok(WavFile {
             path: self.path,
             frames,
@@ -633,7 +495,7 @@ impl WavWriter {
     /// Removes the unfinished file (a job that never started).
     fn discard(self) {
         drop(self.file);
-        let _ = std::fs::remove_file(&self.part);
+        drop(self.part);
     }
 }
 
@@ -886,6 +748,113 @@ impl AudioClose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn part_path(path: &Path) -> PathBuf {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".part");
+        path.with_file_name(name)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_wav_part_symlink() {
+        let dir = regia_test_utils::unique_temp_dir("kib-wav-part");
+        let path = dir.join("audio.wav");
+        let sentinel = dir.join("sentinel");
+        std::fs::write(&sentinel, b"untouched").expect("sentinel");
+        std::os::unix::fs::symlink(&sentinel, part_path(&path)).expect("planted link");
+        let mut writer = WavWriter::create(path.clone(), SampleFormat::Pcm16, 8_000).expect("writer");
+        writer.write(&[0.25, -0.25]).expect("samples");
+        writer.finish(1, &RenderOutFileSync::default()).expect("finish");
+        assert_eq!(std::fs::read(&sentinel).expect("sentinel"), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(part_path(&path))
+                .expect("link")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&path).expect("WAV").len(), 48);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn kib_render_out_atomic_concurrent_wav_writers() {
+        let dir = regia_test_utils::unique_temp_dir("kib-wav-writers");
+        let path = dir.join("audio.wav");
+        std::fs::write(&path, b"previous complete WAV").expect("old output");
+        let mut first = WavWriter::create(path.clone(), SampleFormat::Pcm16, 8_000).expect("first");
+        let mut second = WavWriter::create(path.clone(), SampleFormat::Pcm16, 8_000).expect("second");
+        assert_ne!(
+            first.part, second.part,
+            "each producer owns a different temporary"
+        );
+        first.write(&[0.25; 8]).expect("first samples");
+        second.write(&[-0.5; 8]).expect("second samples");
+        assert_eq!(
+            std::fs::read(&path).expect("old output"),
+            b"previous complete WAV"
+        );
+        first
+            .finish(2, &RenderOutFileSync::default())
+            .expect("first publish");
+        let first_bytes = std::fs::read(&path).expect("first WAV");
+        assert_eq!(&first_bytes[..44], wav_header(SampleFormat::Pcm16, 8_000, 2));
+        assert_eq!(first_bytes.len(), 52, "cut contains exactly two stereo frames");
+        second
+            .finish(4, &RenderOutFileSync::default())
+            .expect("second publish");
+        let second_bytes = std::fs::read(&path).expect("second WAV");
+        assert_eq!(&second_bytes[..44], wav_header(SampleFormat::Pcm16, 8_000, 4));
+        assert_eq!(second_bytes.len(), 60);
+        assert_ne!(&first_bytes[44..], &second_bytes[44..52]);
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn kib_render_out_atomic_wav_failed_sync_preserves_other_writer() {
+        let dir = regia_test_utils::unique_temp_dir("kib-wav-rollback");
+        let path = dir.join("audio.wav");
+        std::fs::write(&path, b"previous complete WAV").expect("old output");
+        let mut first = WavWriter::create(path.clone(), SampleFormat::Pcm16, 8_000).expect("first");
+        let mut second = WavWriter::create(path.clone(), SampleFormat::Pcm16, 8_000).expect("second");
+        let failed_part = first.part.path().to_owned();
+        let second_part = second.part.path().to_owned();
+        first.write(&[0.25; 8]).expect("first samples");
+        second.write(&[-0.5; 8]).expect("second samples");
+        let sync = RenderOutFileSync(Arc::new(|_| Err(std::io::Error::other("injected sync failure"))));
+        assert!(first.finish(4, &sync).is_err());
+        assert_eq!(
+            std::fs::read(&path).expect("old output"),
+            b"previous complete WAV"
+        );
+        assert!(failed_part.is_file(), "unsynced WAV is retained for diagnosis");
+        assert!(second_part.is_file(), "other producer's temporary stays intact");
+        second
+            .finish(4, &RenderOutFileSync::default())
+            .expect("second publish");
+        assert!(
+            failed_part.is_file(),
+            "publishing the other WAV leaves the unsynced WAV intact"
+        );
+        assert_eq!(std::fs::read(&path).expect("WAV").len(), 60);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn kib_render_out_atomic_wav_discard_owns_its_temporary() {
+        let dir = regia_test_utils::unique_temp_dir("kib-wav-discard");
+        let path = dir.join("audio.wav");
+        let first = WavWriter::create(path.clone(), SampleFormat::Pcm16, 8_000).expect("first");
+        let second = WavWriter::create(path, SampleFormat::Pcm16, 8_000).expect("second");
+        let kept = second.part.path().to_owned();
+        first.discard();
+        assert!(kept.is_file(), "discard leaves the other producer's file intact");
+        second.discard();
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 0);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
 
     fn request(params: Value) -> Request {
         Request::parse(&params).expect("request")
@@ -1214,6 +1183,7 @@ mod tests {
         writer.write(&[0.5, -0.5, 0.25, -0.25]).expect("write");
         writer.write(&[1.0, 1.0]).expect("write");
         assert!(!path.exists(), "only the part file exists while writing");
+        let temporary = writer.part.path().to_owned();
         let file = writer.finish(2, &RenderOutFileSync::default()).expect("finish");
         assert_eq!(file.frames, 2);
         let bytes = std::fs::read(&path).expect("read");
@@ -1221,7 +1191,7 @@ mod tests {
         assert_eq!(&bytes[..44], wav_header(SampleFormat::Pcm16, 8_000, 2).as_slice());
         assert_eq!(file.hash, fnv1a_extend(FNV_START, &bytes[44..]));
         assert_eq!(file.hash, super::super::plan::fnv1a(&bytes[44..]));
-        assert!(!part_path(&path).exists());
+        assert!(!temporary.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

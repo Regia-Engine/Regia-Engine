@@ -131,7 +131,8 @@ fn the_cook_lists_every_profiles_graph_sets_once_per_code() {
 }
 
 /// The promise a shipping guard rests on: the key the cook lists is the key the runtime draws. A
-/// mismatch would refuse every cooked graph and draw a whole game with standard surfaces.
+/// mismatch would refuse every cooked graph and draw a whole game with standard surfaces. The
+/// material is built the way `GraphMaterials` builds it (`to_active_material`).
 #[test]
 fn every_cooked_graph_is_admitted_with_the_key_its_material_draws() {
     let root = project(None);
@@ -150,7 +151,7 @@ fn every_cooked_graph_is_admitted_with_the_key_its_material_draws() {
         let bytes = std::fs::read(cache.join(&entry.cooked_rel)).expect("cooked file");
         let (_, payload) = decode_cooked_file(&bytes).expect("cooked header");
         let graph = CookedMaterialGraph::from_postcard(payload).expect("cooked graph");
-        let material = graph.to_material(&std::collections::BTreeMap::new());
+        let material = graph.to_active_material(&std::collections::BTreeMap::new());
         let key = material.surface_graph.as_ref().expect("a graph material").key;
         assert_eq!(
             guard.admit(key, &GraphTarget::HDR),
@@ -165,6 +166,76 @@ fn every_cooked_graph_is_admitted_with_the_key_its_material_draws() {
         "every listed code is drawn by some material"
     );
     assert_eq!(guard.stats().refused, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A switch with a value per render tier: `DesktopHigh` and `DesktopUltra` compile it on, every
+/// other tier and the declared default compile it off.
+const TIERED: &str = r#"(
+    format_version: 6,
+    name: "detail",
+    switches: [(
+        name: "detail",
+        default: false,
+        tiers: { "DesktopHigh": true, "DesktopUltra": true }
+    )],
+    nodes: {
+        "plain": Vec3((0.5, 0.5, 0.5)),
+        "fine": Vec3((0.9, 0.4, 0.1)),
+        "base": Switch(switch: "detail", on: "fine", off: "plain"),
+    },
+    output: (base_color: Some("base")),
+)"#;
+
+fn tiered_project() -> std::path::PathBuf {
+    let root = regia_test_utils::unique_temp_dir("permutation_cook_tiered");
+    let materials = root.join("assets/materials");
+    std::fs::create_dir_all(&materials).expect("materials dir");
+    std::fs::write(materials.join("detail.matgraph.ron"), TIERED).expect("detail");
+    root
+}
+
+/// A tiered graph cooks several permutations and is drawn as the one the selected quality level
+/// names, which is not the no-tier compile. The shipping list holds that drawn code: admitted,
+/// while the no-tier compile nobody draws is refused.
+#[test]
+fn kib_material_quality_permutations_a_tiered_graph_is_admitted_as_drawn() {
+    let root = tiered_project();
+    cook(&root);
+    let cache = cooked_cache_dir(&root, "linux");
+    let manifest = read_manifest(&cache).expect("readable").expect("written");
+    assert_eq!(manifest.graphs, 1, "{manifest:?}");
+    let mut guard =
+        PermutationGuard::from_manifest(&manifest, "DesktopHigh", PermutationEnforcement::Fallback)
+            .expect("guard");
+    let db = AssetDatabase::open(&root).expect("db");
+    let mut checked = 0;
+    for (source, entry) in &db.entries {
+        if !source.ends_with(".matgraph.ron") {
+            continue;
+        }
+        let bytes = std::fs::read(cache.join(&entry.cooked_rel)).expect("cooked file");
+        let (_, payload) = decode_cooked_file(&bytes).expect("cooked header");
+        let graph = CookedMaterialGraph::from_postcard(payload).expect("cooked graph");
+        assert_ne!(graph.active_code().key(), graph.code().key(), "{source}");
+        let drawn = graph.to_active_material(&std::collections::BTreeMap::new());
+        let key = drawn.surface_graph.as_ref().expect("a graph material").key;
+        assert_eq!(
+            guard.admit(key, &GraphTarget::HDR),
+            PermutationAdmission::Listed,
+            "{source} draws an unlisted key"
+        );
+        let no_tier = graph.to_material(&std::collections::BTreeMap::new());
+        let no_tier_key = no_tier.surface_graph.as_ref().expect("a graph material").key;
+        assert_eq!(
+            guard.admit(no_tier_key, &GraphTarget::HDR),
+            PermutationAdmission::Refused,
+            "the no-tier compile is not what the game draws and is not listed"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 1, "the project has one graph");
+    assert_eq!(guard.stats().refused, 1);
     let _ = std::fs::remove_dir_all(&root);
 }
 

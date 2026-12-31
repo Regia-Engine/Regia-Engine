@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+regia_gen = { workspace = true }
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
@@ -36,6 +37,11 @@ regia_core = { workspace = true }
 regia_physics = { workspace = true }
 # `check-formats` hashes the convex collision model layout (`regia_phys_core::geom`, ADR-14206).
 regia_phys_core = { workspace = true }
+# `check-shaders` compares the GPU physics host structs with their WGSL structs (`regia_phys_gpu::uniforms`,
+# ADR-3002).
+regia_phys_gpu = { workspace = true }
+# `fetch-test-assets` checks downloads against the pinned digests (ADR-16774).
+regia_pins = { workspace = true }
 # The window messages the code-only UI target registers (`agent-bench`, ADR-2621).
 regia_platform = { workspace = true }
 regia_procgen = { workspace = true }
@@ -46,6 +52,8 @@ regia_fluid = { workspace = true }
 regia_audio = { workspace = true }
 regia_media = { workspace = true }
 regia_framework = { workspace = true, features = ["functional-tests", "net"] }
+# `check-formats` hashes the `.regiabundle` container shape (`regia_handoff::container`, ADR-16560).
+regia_handoff = { workspace = true }
 regia_input = { workspace = true }
 regia_matgraph = { workspace = true }
 regia_render = { workspace = true }
@@ -57,10 +65,13 @@ regia_script_lua = { workspace = true }
 regia_configurator = { workspace = true }
 regia_world = { workspace = true }
 regia_terrain = { workspace = true }
+regia_voxel_core = { workspace = true }
 # check-formats: the meshlayers formats (spec 121 § 9, ADR-8112).
 regia_world_geom = { workspace = true }
 # `check-formats` hashes the feel recording and tolerance formats (ADR-14443).
 regia_feel = { workspace = true }
+# The fuzz registry reads damaged Alembic archives (ADR-17180).
+regia_alembic = { path = "../crates/regia_alembic" }
 regia_ui = { workspace = true }
 # `check-formats` hashes the update manifest shape; the fuzz registry signs its fixture (`regia_update::sign`).
 regia_update = { workspace = true, features = ["signing"] }
@@ -88,7 +99,6 @@ goblin = { workspace = true }
 minidump-processor = { workspace = true }
 minidump-unwind = { workspace = true }
 postcard = { workspace = true }
-rapier3d = { workspace = true }
 # `perf-budgets`: the metric regex of each registry entry (ADR-2704). Already in the lock file through criterion and tracing.
 regex = { workspace = true }
 ron = { workspace = true }
@@ -106,10 +116,17 @@ tracing-subscriber = { workspace = true }
 
 # The template ids `templates-check` builds.
 regia_templates = { workspace = true }
+# Live dial format fingerprint (ADR-16389).
+regia_tune = { workspace = true }
 
 [dev-dependencies]
 # Unique temp dirs for the `dist` bundle and `gpu-bench` tests.
 regia_test_utils = { workspace = true }
+# The tests of `walkthrough --record` film a page with the real presenter and agent dispatcher, in this
+# process and without a GPU; a channel stands in for the WebSocket inbox.
+crossbeam-channel = { workspace = true }
+egui = { workspace = true }
+regia_presenter = { workspace = true, features = ["agent", "record"] }
 
 # A child process segfaults on purpose; the test reads the bundle's minidump (ADR-158). Its own
 # `main`: the crash monitor is the test binary re-launched.

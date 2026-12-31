@@ -97,7 +97,7 @@ pub fn project_assets(root: &Path) -> Vec<String> {
 /// The asset id in the `.meta` sidecar of `root/rel`, if it has one.
 #[must_use]
 pub fn asset_id(root: &Path, rel: &str) -> Option<String> {
-    let bytes = std::fs::read(regia_asset::meta_path_for(&root.join(rel))).ok()?;
+    let bytes = regia_agent::confined_fs::read(regia_asset::meta_path_for(&root.join(rel))).ok()?;
     regia_asset::MetaSidecar::from_ron(&bytes)
         .ok()
         .map(|meta| meta.id.to_string())
@@ -144,7 +144,7 @@ impl ReferenceIndex {
             let mut found = BTreeSet::new();
             let small = std::fs::metadata(&full).is_ok_and(|m| m.len() <= MAX_SCAN_BYTES);
             if small && lower.ends_with(".ron") {
-                if let Ok(text) = std::fs::read_to_string(&full) {
+                if let Ok(text) = regia_agent::confined_fs::read_to_string(&full) {
                     for other in assets.iter().filter(|other| *other != rel) {
                         let needle = other.strip_prefix("assets/").unwrap_or(other);
                         let by_id = ids.get(other).is_some_and(|id| text.contains(id.as_str()));
@@ -165,7 +165,7 @@ impl ReferenceIndex {
 /// The project assets a `.gltf` names by relative `uri` (buffers and images; `data:` URIs skipped).
 fn gltf_uris(root: &Path, rel: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+    let Ok(text) = regia_agent::confined_fs::read_to_string(root.join(rel)) else {
         return out;
     };
     let Ok(json) = serde_json::from_str::<Value>(&text) else {
@@ -247,7 +247,7 @@ fn copy_file(from: &Path, to: &Path) -> Result<(), PackageError> {
         std::fs::create_dir_all(parent)
             .map_err(|e| PackageError::new("pkg_io", format!("cannot create {}: {e}", parent.display())))?;
     }
-    std::fs::copy(from, to).map(|_| ()).map_err(|e| {
+    regia_agent::confined_fs::copy(from, to).map(|_| ()).map_err(|e| {
         PackageError::new(
             "pkg_io",
             format!("cannot copy {} to {}: {e}", from.display(), to.display()),
@@ -377,7 +377,7 @@ pub fn export_package_with(
     let mut assets = Vec::new();
     for rel in closure.iter().filter(|rel| !exclude.contains(*rel)) {
         let from = root.join(rel);
-        let bytes = std::fs::read(&from)
+        let bytes = regia_agent::confined_fs::read(&from)
             .map_err(|e| PackageError::new("pkg_io", format!("cannot read {rel}: {e}")))?;
         let meta = regia_asset::meta_path_for(&from);
         assets.push(AssetPackageEntry {
@@ -389,7 +389,7 @@ pub fn export_package_with(
         if archive {
             files.insert(rel.clone(), bytes);
             if meta.is_file() {
-                let meta_bytes = std::fs::read(&meta).map_err(|e| {
+                let meta_bytes = regia_agent::confined_fs::read(&meta).map_err(|e| {
                     PackageError::new("pkg_io", format!("cannot read {}: {e}", meta.display()))
                 })?;
                 files.insert(meta_rel(rel), meta_bytes);
@@ -609,7 +609,7 @@ impl ImportPackageReport {
 /// `pkg_too_large`).
 pub fn read_manifest(package: &Path) -> Result<AssetPackageManifest, PackageError> {
     let file = package.join(ASSET_PACKAGE_MANIFEST);
-    let text = std::fs::read_to_string(&file).map_err(|e| {
+    let text = regia_agent::confined_fs::read_to_string(&file).map_err(|e| {
         PackageError::new(
             "pkg_no_manifest",
             format!(
@@ -705,7 +705,7 @@ impl PackageSource {
                         format!("{rel} is a symlink; a package folder must hold plain files"),
                     ));
                 }
-                std::fs::read(dir.join(rel))
+                regia_agent::confined_fs::read(dir.join(rel))
                     .map_err(|e| PackageError::new("pkg_io", format!("cannot read {rel}: {e}")))
             }
             Self::Archive(archive) => match archive.read(rel) {
@@ -1037,7 +1037,7 @@ pub fn import_package_with(
     for step in &steps {
         let to = root.join(&step.to);
         let mut write = |path: &Path, bytes: &[u8]| -> Result<(), PackageError> {
-            let before = std::fs::read(path).ok();
+            let before = regia_agent::confined_fs::read(path).ok();
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     PackageError::new("pkg_io", format!("cannot create {}: {e}", parent.display()))

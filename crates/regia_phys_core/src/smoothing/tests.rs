@@ -156,3 +156,47 @@ fn bad_frame_times_are_ignored() {
     s.clear();
     assert_eq!(s.stats().active, 0);
 }
+
+#[test]
+fn shorten_takes_length_off_and_keeps_the_pace() {
+    let mut s = CorrectionSmoother::new(SmoothingSettings::default()).expect("valid defaults");
+    let shown = Transform::from_translation(Vec3::new(0.6, 0.0, 0.0));
+    s.correct_with_blend(1, shown, Transform::IDENTITY, 0.6);
+    s.advance(0.1);
+    assert!((s.offset(1).x - 0.5).abs() < 1e-5);
+    s.shorten(1, 0.1);
+    assert!((s.offset(1).x - 0.4).abs() < 1e-5);
+    s.advance(0.1);
+    assert!(
+        (s.offset(1).x - 0.3).abs() < 1e-5,
+        "still 1 m/s: {:?}",
+        s.offset(1)
+    );
+    for nothing in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        s.shorten(1, nothing);
+        assert!((s.offset(1).x - 0.3).abs() < 1e-5);
+    }
+    s.shorten(2, 0.1);
+    assert_eq!(s.offset(2), Vec3::ZERO);
+    s.shorten(1, 5.0);
+    assert_eq!(s.offset(1), Vec3::ZERO);
+}
+
+#[test]
+fn shorten_leaves_the_drawn_rotation() {
+    let mut s = CorrectionSmoother::new(SmoothingSettings::default()).expect("valid defaults");
+    let q = Quaternion::new(Vec3::new(0.0, 0.2, 0.0), 0.98).normalize();
+    let shown = Transform {
+        p: Vec3::new(0.2, 0.0, 0.0),
+        q,
+    };
+    s.correct(1, shown, Transform::IDENTITY);
+    s.advance(0.05);
+    let before = s.display(1, Transform::IDENTITY).q;
+    s.shorten(1, 1.0);
+    let after = s.display(1, Transform::IDENTITY);
+    assert!(after.q.dot(before) > 0.999_999, "{before:?} to {:?}", after.q);
+    assert_eq!(after.p, Vec3::ZERO);
+    s.advance(0.2);
+    assert_eq!(s.display(1, Transform::IDENTITY), Transform::IDENTITY);
+}

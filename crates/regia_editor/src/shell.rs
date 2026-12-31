@@ -229,6 +229,13 @@ pub enum Panel {
     TagManager,
     /// The Physics Recorder panel: record during play, scrub the capture, and open a `.physrec` file (ADR-15324).
     PhysicsRecorder,
+    /// The Live Tuning dock: dials on the running game (ADR-16404).
+    LiveTuning,
+    /// One out-of-process editor tool's view in its own dock tab, by tool id (ADR-15350).
+    /// Saved in layouts as `tool:<id>`; a missing tool shows a "not installed" stub.
+    ToolView(&'static str),
+    /// Tangent-space mesh maps baked from a high mesh onto a low mesh (ADR-15356).
+    MeshMaps,
 }
 
 /// The highest instance number of an instanced panel (`outliner#7`): instance 0 and seven more.
@@ -487,6 +494,9 @@ impl Panel {
             Self::RenderQueue => "Render Queue",
             Self::TagManager => "Tag Manager",
             Self::PhysicsRecorder => "Physics Recorder",
+            Self::LiveTuning => "Live Tuning",
+            Self::ToolView(id) => id,
+            Self::MeshMaps => "Mesh maps",
         }
     }
 
@@ -498,6 +508,7 @@ impl Panel {
     pub fn display_title(self) -> String {
         match self {
             Self::ExtensionPanel(_, title) | Self::UtilityPanel(_, title) => title.to_owned(),
+            Self::ToolView(id) => id.to_owned(),
             Self::GameView(role) => crate::pie_process_view::tab_title(role),
             other => {
                 // Catalog keys are immutable panel metadata, independent of language and context.
@@ -601,6 +612,12 @@ pub struct EditorShell {
     os: crate::os_windows::OsWindows,
     /// Content Browser instances and a restored layout's instance states (P-003, ADR-8105 (a)).
     instances: crate::panel_instances::ShellInstances,
+    /// Extension panel ids restored from a saved layout whose extension has not registered yet
+    /// (ADR-15350): kept in place instead of dropped on startup until the extension registers.
+    restored_extension_tabs: std::collections::BTreeSet<&'static str>,
+    /// The panel brought forward since the dock last drew: a narrow dock's tab strip shows it
+    /// (ADR-16010).
+    brought_forward: Option<Panel>,
 }
 
 /// The close prompt's line for a dirty shot list with no file (detached, or adopted from a
@@ -669,6 +686,8 @@ impl EditorShell {
             layout_naming: crate::workspaces::LayoutNaming::default(),
             os: crate::os_windows::OsWindows::default(),
             instances: crate::panel_instances::ShellInstances::default(),
+            restored_extension_tabs: std::collections::BTreeSet::new(),
+            brought_forward: None,
         }
     }
 
@@ -794,6 +813,9 @@ impl EditorShell {
     /// The clean exit with the world: waits for queued autosave writes (bounded), then clears
     /// every autosave not on offer ([`Self::exit_cleanup`]).
     pub fn exit_cleanup_with(&mut self, world: &mut World) {
+        if crate::guarded_save::is_read_only(world) {
+            return;
+        }
         self.save_exit_thumbnail(world);
         self.sync_offers(world);
         crate::doc_autosave::flush(world, std::time::Duration::from_secs(10));
@@ -980,7 +1002,7 @@ impl EditorShell {
         if !requests.is_empty() {
             let results = requests
                 .iter()
-                .map(|id| (id.clone(), self.save_shell_row(id).err()))
+                .map(|id| (id.clone(), self.save_shell_row(world, id).err()))
                 .collect();
             crate::save_all_dialog::record_shell_results(world, results);
         }
@@ -991,11 +1013,11 @@ impl EditorShell {
 
     /// Saves one of the shell's own rows ([`Self::shell_dirty_rows`]): the Material panel's
     /// material or the Project Settings' `Regia.toml`.
-    fn save_shell_row(&mut self, id: &str) -> Result<(), String> {
+    fn save_shell_row(&mut self, world: &World, id: &str) -> Result<(), String> {
         match id {
             "shell:material" => self.material.save(),
             "shell:settings" => match self.project_root() {
-                Some(root) => self.settings.save(&root),
+                Some(root) => self.settings.save_for(&root, world.get_resource()),
                 None => Err("no project is open".to_string()),
             },
             _ => Ok(()),
@@ -1017,7 +1039,7 @@ impl EditorShell {
             SaveDecision::Saved { extra } => {
                 let mut failed = Vec::new();
                 for id in extra {
-                    if let Err(e) = self.save_shell_row(id) {
+                    if let Err(e) = self.save_shell_row(world, id) {
                         failed.push(format!("{id}: {e}"));
                     }
                 }
@@ -1092,6 +1114,7 @@ impl EditorShell {
     ///
     /// The first save that failed; the exit must not go ahead.
     pub fn save_other_documents(&mut self, world: &mut World) -> Result<(), String> {
+        crate::guarded_save::precheck(world).map_err(|err| err.to_string())?;
         // A document someone else locks (git LFS) refuses the save (ADR-7864).
         crate::vcs::locks::guard_documents(world)?;
         if self.material.dirty {
@@ -1101,7 +1124,7 @@ impl EditorShell {
             let root = self
                 .project_root()
                 .ok_or("project settings have edits but no project is open")?;
-            self.settings.save(&root)?;
+            self.settings.save_for(&root, world.get_resource())?;
         }
         if let Some(mut designer) = world.get_resource_mut::<crate::ui_designer::UiDesigner>()
             && designer.doc().is_some_and(crate::ui_designer::UiDesign::dirty)
@@ -1125,11 +1148,45 @@ impl EditorShell {
         Ok(())
     }
 
+    /// The unsaved documents only the shell holds (the Material panel, Project Settings), as their
+    /// saves would write them. Offers of the recovery window go to the world first, so a write
+    /// after this keeps clear of them.
+    pub fn recovery_snapshots(&mut self, world: &mut World) -> Vec<crate::doc_autosave::DocSnapshot> {
+        use crate::doc_autosave::{DocKey, DocSnapshot};
+        self.sync_offers(world);
+        let mut out = Vec::new();
+        if self.material.dirty {
+            match self.material.material.to_ron_string() {
+                Ok(text) => out.push(DocSnapshot {
+                    key: DocKey::new("material", self.material.path.as_deref()),
+                    bytes: text.into_bytes(),
+                }),
+                Err(err) => tracing::error!(target: "regia_editor", "the material has no copy: {err}"),
+            }
+        }
+        if self.settings.is_dirty()
+            && let Some(root) = self.project_root()
+            && let Some(text) = self.settings.recovery_text(&root)
+        {
+            let manifest = crate::project_settings::manifest_path(&root);
+            out.push(DocSnapshot {
+                key: DocKey::new("settings", Some(&manifest)),
+                bytes: text.into_bytes(),
+            });
+        }
+        out
+    }
+
     /// `quit.request`: the agent's exit never prompts, so a dirty level is autosaved now (the
     /// 5-minute tick alone could be up to one interval behind) and kept for the next launch;
     /// a clean level clears the autosaves like any clean exit. Returns whether the session was
-    /// clean (without it, edits since the last tick would be lost).
+    /// clean (without it, edits since the last tick would be lost). A read-only project cannot be
+    /// autosaved: the answer is whether anything unsaved is left in it.
     pub fn prepare_agent_quit(&mut self, world: &mut World) -> bool {
+        if crate::guarded_save::is_read_only(world) {
+            crate::command::revert_read_only_edits(world);
+            return self.unsaved_documents(world).is_empty();
+        }
         let others: Vec<String> = self
             .unsaved_documents(world)
             .into_iter()
@@ -1226,6 +1283,7 @@ impl EditorShell {
     /// Brings `panel`'s tab forward, restoring its last hidden dock slot when remembered, else
     /// adding it to the focused tab group when it is closed.
     pub fn open_panel(&mut self, panel: Panel) {
+        self.brought_forward = Some(panel);
         // Another tab maximized: the panel opens in the restored dock, never in the one-tab dock
         // that a restore would drop (ADR-7753).
         if self.views.maximized().is_some_and(|shown| shown != panel) {
@@ -1290,6 +1348,7 @@ impl EditorShell {
                 .map(|(id, state)| (id.clone(), state.clone()))
                 .collect();
         }
+        crate::editor_layout::fill_saved_view_state(&mut doc, world, self.views.saved_closed_tabs());
         doc
     }
 
@@ -1304,6 +1363,7 @@ impl EditorShell {
         if self.views.maximized().is_some() {
             self.views.restore(&mut self.dock);
         }
+        self.brought_forward = Some(panel);
         if let Some(path) = self.dock.find_tab(&panel) {
             let _ = self.dock.set_active_tab(path);
             return;
@@ -1505,6 +1565,7 @@ impl EditorShell {
 
     /// Replaces the dock and republishes the snapshot on the next frame.
     fn set_layout(&mut self, dock: DockState<Panel>, source: crate::editor_layout::LayoutSource) {
+        self.os.reset_layout();
         self.dock = dock;
         self.window_rects = crate::workspaces::restored_window_rects(&self.dock);
         self.views.forget_maximize();
@@ -1575,10 +1636,13 @@ impl EditorShell {
                 // Utility panel tabs load their panels now (layout version 4).
                 let gone = crate::utility_panel::resolve_restored_tabs(world, &mut dock, &report.utility);
                 report.dropped.extend(gone);
+                self.note_restored_extension_tabs(&dock);
                 self.set_layout(dock, source);
                 self.layout_report = report;
                 // The instances' own state comes back with their tabs (ADR-8105 (a)).
-                self.instances.pending = Some(doc.instances);
+                self.instances.pending = Some(doc.instances.clone());
+                self.views.import_closed_slots(&doc.closed_tabs);
+                crate::editor_layout::apply_saved_view_state(world, &doc);
             }
             Err(err) => tracing::warn!(target: "regia_editor", "saved layout not restored: {err}"),
         }
@@ -1602,6 +1666,7 @@ impl EditorShell {
                         let gone =
                             crate::utility_panel::resolve_restored_tabs(world, &mut dock, &report.utility);
                         report.dropped.extend(gone);
+                        self.note_restored_extension_tabs(&dock);
                         let before = self
                             .views
                             .persistent_snapshot(&self.dock, &self.window_rects, world);
@@ -1610,6 +1675,8 @@ impl EditorShell {
                         self.layout_report = report;
                         // The instances' own state comes back with their tabs (ADR-8105 (a)).
                         self.instances.pending = Some(doc.instances.clone());
+                        self.views.import_closed_slots(&doc.closed_tabs);
+                        crate::editor_layout::apply_saved_view_state(world, &doc);
                     }
                     Err(err) => self.toast = format!("layout not applied: {err}"),
                 },
@@ -1726,7 +1793,7 @@ impl EditorShell {
     /// The exit's layout save: into the project when Preferences ▸ Layout ▸ Save layout on exit
     /// is on (the default) and a project is open. Returns the file written.
     pub fn save_layout_on_exit(&mut self, world: &World) -> Option<std::path::PathBuf> {
-        if crate::safe_mode::enabled(world) {
+        if crate::safe_mode::enabled(world) || crate::guarded_save::is_read_only(world) {
             return None;
         }
         let on = world
@@ -1817,8 +1884,8 @@ impl EditorShell {
         }
     }
 
-    /// Posts the shell's, the material editor's and the project settings' status lines to the
-    /// notification center and clears them (their level is read from the text).
+    /// Posts the shell's, the material editor's, the project settings', the XR settings' and the
+    /// physics layer matrix's status messages to the notification center and clears them.
     fn post_toasts(&mut self, world: &mut World) {
         for (source, line) in [
             ("editor", &mut self.toast),
@@ -1831,6 +1898,12 @@ impl EditorShell {
                 crate::notifications::post(world, level, source, &text);
             }
         }
+        if let Some((level, text)) = self.settings.xr.take_notification() {
+            crate::notifications::post(world, level, "xr_settings", &text);
+        }
+        for (level, text) in self.settings.physics_notifications.drain(..) {
+            crate::notifications::post(world, level, "physics_matrix", &text);
+        }
     }
 
     /// Draws one full editor frame: menus, dock area, status bar.
@@ -1840,6 +1913,15 @@ impl EditorShell {
     /// discarded on stop); the content browser and the File menu keep editing the edit world.
     #[tracing::instrument(target = "regia_editor", skip_all, name = "editor_shell_ui")]
     pub fn ui(&mut self, ui: &mut egui::Ui, world: &mut World, play: Option<&mut World>) {
+        // With a dialog open, Enter and Escape wait for the top dialog (ADR-16010).
+        crate::dialog_stack::begin_frame(ui.ctx(), world);
+        let seat = regia_agent::seat::current(world);
+        self.settings.sync_seat(seat);
+        if seat == regia_agent::seat::Seat::Off
+            && let Some(path) = self.dock.find_tab(&Panel::Agent)
+        {
+            self.dock.remove_tab(path);
+        }
         // The viewport writes a fresh aim only while the pointer is over a pane this frame.
         world.remove_resource::<crate::content::ViewportDropAim>();
         // A held pointer button (a drag, a scrub) refuses undo and redo until its release seals
@@ -1849,11 +1931,15 @@ impl EditorShell {
         self.sync_preferences(ui.ctx(), world);
         // A pending language switch applies before any label is drawn (spec 126 § 7.1).
         crate::l10n::begin_pass(world);
+        // Poll watched `.tokens.ron` files for hot-reload before syncing visuals (ADR-15346).
+        crate::design_tokens::sync_hot_reload(world);
         // The theme tokens in the world style the egui context (a change shows next frame).
         crate::theme::sync(ui.ctx(), world);
         crate::radial_menu::frame(ui.ctx(), world);
         // Motion and density: instant state changes, the control and text floors (ADR-8705).
         crate::brand_motion::sync(ui.ctx(), world);
+        // Before the first window, so every dialog opens above the viewport toolbars.
+        crate::viewport_overlays::reserve_layers(ui.ctx());
         crate::safe_mode::banner(ui, world);
         crate::window_session::recovery_dialog(ui.ctx(), world);
         if let Some(status) = crate::window_session::take_notice(world) {
@@ -1877,10 +1963,47 @@ impl EditorShell {
             if stale {
                 world.insert_resource(device.clone());
             }
+            let _ = crate::play_warm::ensure_warm_queue(world, device);
         }
         // An agent `editor.new_project` / `editor.open_project` writes `EditorProject` between
         // frames. Adopt it before deciding whether the dock or the project browser draws.
         self.adopt_project(world);
+        if let Some(session) = world
+            .get_resource::<crate::guarded_save::ProjectSession>()
+            .filter(|s| s.read_only())
+        {
+            let holder = session.holder();
+            ui.label(tr!(
+                "ed-shell-read-only",
+                "Read-only — { $user } on { $host } (PID { $pid }), revision { $revision }",
+                user = holder.user,
+                host = holder.host,
+                pid = holder.pid,
+                revision = session.revision()
+            ));
+            if ui.button(tr!("ed-shell-open-level", "Open level…")).clicked() {
+                self.toast = self.file_open_level(world, false);
+            }
+            if ui.button(tr!("ed-shell-open-project", "Open project…")).clicked()
+                && let Some(path) = crate::file_dialog::FileDialog::new().pick_folder()
+            {
+                self.toast = match crate::project::open_project(world, &path) {
+                    Ok(opened) => opened.warning.unwrap_or_default(),
+                    Err(err) => err,
+                };
+            }
+            if !self.toast.is_empty() {
+                ui.label(&self.toast);
+            }
+            viewport_panel(ui, world, self.device.as_ref(), &mut self.viewport);
+            // Closing with documents left unsaved from before the project turned read-only
+            // still asks: without the dialog the window could not be closed.
+            let ctx = ui.ctx().clone();
+            self.save_all_window(&ctx, world);
+            self.save_all_answer(world);
+            crate::dialog_stack::end_frame(&ctx, world);
+            return;
+        }
         crate::debug_colors::sync_play(world, play.as_deref_mut());
         // Animation debugging, live parameter writes and the recorder follow the play world whichever
         // panels are open (KI-ED-088; the Anim Graph panel used to be the only caller).
@@ -1891,6 +2014,8 @@ impl EditorShell {
         let kit_open = world
             .get_resource::<crate::kit_view::KitView>()
             .is_some_and(crate::kit_view::KitView::is_open);
+        // Show your work (ADR-16767): what this frame draws is what the next agent call is shown on.
+        crate::ui_routes::begin_frame(ui.ctx(), world);
         if self.project_root().is_none() && !kit_open {
             crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_hidden(ui.ctx(), world);
             self.draw_project_browser(ui, world);
@@ -1901,6 +2026,7 @@ impl EditorShell {
             // The project browser's controls get the keyboard focus ring as the dock's do.
             let ring = crate::focus_visible::paint(ui.ctx());
             crate::focus_visible::publish(world, ring);
+            crate::ui_routes::show(ui.ctx(), world);
             return;
         }
 
@@ -1915,6 +2041,7 @@ impl EditorShell {
         }
         crate::collab::show_window(&ctx, world);
         crate::generative_asset::show_window(&ctx, world);
+        crate::anim::video_mocap::ui::show_window(&ctx, world);
         // The focused tab's panel picks the shortcut scope; F1 opens its help (ADR-7767).
         let focused = self.dock.find_active_focused().map(|(_, tab)| *tab);
         if world
@@ -2009,6 +2136,7 @@ impl EditorShell {
         }
         self.tool_focus(world);
         self.mode2d_focus(world);
+        self.play_dock(world);
         self.sync_extension_tabs(world);
         self.sync_game_tabs(world);
         // Complete baseline initialization without discarding queued edits after a dock switch.
@@ -2073,6 +2201,7 @@ impl EditorShell {
                 device,
                 os,
                 instances,
+                brought_forward,
                 ..
             } = self;
             if let Some(path) = content.view_request.take() {
@@ -2101,6 +2230,14 @@ impl EditorShell {
             // Reborrow `world` so the modals can use it after this block. `play` is moved
             // in; the dock is the only user.
             let world = &mut *world;
+            // A narrow dock draws its columns as one tab strip; the wide tree is set aside and
+            // comes back after the dock with the strip's closes and opens (ADR-16010).
+            let narrow = crate::narrow_dock::begin(
+                world,
+                dock.main_surface_mut(),
+                ui.available_rect_before_wrap().width(),
+                brought_forward.take(),
+            );
             let tabs = crate::tab_appearance::TabFrame::new(world, ui.ctx(), dock);
             let mut viewer = PanelViewer {
                 world,
@@ -2118,6 +2255,7 @@ impl EditorShell {
                 rects: &self.window_rects,
             };
             let mut dock_style = crate::theme::dock_style(ui.style().as_ref());
+            crate::dock_chrome::apply(&mut dock_style, &crate::theme::ui_tokens(ui.ctx()));
             if dock_has_window(dock) {
                 // egui_dock 0.21 ids the tab-bar scroll handle by node index alone, so two surfaces
                 // with an overflowing group at the same index put one id on two layers (a panic
@@ -2141,9 +2279,15 @@ impl EditorShell {
             dock_rect = egui::CentralPanel::default()
                 .show(ui, |ui| {
                     let close_buttons = viewer.tabs.show_close_buttons();
+                    let splits = if narrow.is_some() {
+                        egui_dock::AllowedSplits::None
+                    } else {
+                        egui_dock::AllowedSplits::All
+                    };
                     DockArea::new(dock)
                         .style(dock_style)
                         .show_close_buttons(close_buttons)
+                        .allowed_splits(splits)
                         .show_inside(ui, &mut viewer);
                     if let Some(guard) = drop_guard {
                         guard.end(dock);
@@ -2154,6 +2298,9 @@ impl EditorShell {
                 .rect;
             if os.active() {
                 os.unpark(dock);
+            }
+            if let Some(swap) = narrow {
+                crate::narrow_dock::end(viewer.world, dock.main_surface_mut(), swap);
             }
             crate::workspaces::DockGroups::refresh(viewer.world, dock);
         }
@@ -2198,6 +2345,7 @@ impl EditorShell {
         // window draw over the dock, above the status bar (LAY-03).
         self.post_toasts(world);
         crate::notifications::frame_ui(&ctx, world, status_rect.height());
+        crate::gpu_recovery::serve_actions(world);
         // A tab torn off this frame is a new OS window; every OS window is announced to egui
         // (its `viewport_output` lists them for the runner).
         if os_active {
@@ -2223,8 +2371,27 @@ impl EditorShell {
             crate::physics_matrix::push_matrix_undo(world, command);
         }
         // Content-chunk settings saves (Regia.toml), likewise (CT-26).
+        if let Some(seat) = self.settings.seat_choice.take() {
+            match regia_agent::seat::set_owner(world, seat) {
+                Ok(_) => self.settings.sync_seat(seat),
+                Err(error) => self.settings.toast = error.message,
+            }
+        }
+        if let Some((dest, manifest)) = self.settings.save_copy.take() {
+            self.settings.toast = match crate::guarded_save::settings_save_as(world, &dest, manifest) {
+                Ok(revision) => format!(
+                    "Saved {} at revision {revision}. Open the copy to continue editing.",
+                    dest.display()
+                ),
+                Err(error) => format!("Save As failed: {error}"),
+            };
+        }
         for command in std::mem::take(&mut self.settings.manifest_undo) {
             crate::closure_settings::push_manifest_undo(world, command);
+        }
+        // [game2d] writes of the Project Settings 2D section, likewise.
+        for command in std::mem::take(&mut self.settings.game2d.undo) {
+            crate::project2d::push_game2d_undo(world, command);
         }
         self.window_rects = crate::editor_layout::read_window_rects(&ctx, &self.dock);
         if os_active {
@@ -2252,6 +2419,8 @@ impl EditorShell {
         // modal control gets it too.
         let ring = crate::focus_visible::paint(&ctx);
         crate::focus_visible::publish(world, ring);
+        // The agent pointer, the outlined control and the caption card, over everything else.
+        crate::ui_routes::show(&ctx, world);
         // Overlays opened by the pointer this pass fade in, 100 ms linear (ADR-8705); menus and
         // popups closed by it fade out (ADR-12877).
         crate::brand_motion::fade_overlays(&ctx);
@@ -2263,6 +2432,8 @@ impl EditorShell {
         crate::material_editor::sync_shared_history(world, &mut self.material);
         // The panel may have changed this frame; the next agent call must see it.
         self.publish_material_status(world);
+        // Pinned over the dock so a checklist stays visible while Play is running.
+        crate::playtest_checklist::panel(&ctx, world);
     }
 
     /// Brings the Kit tab forward when a kit is opening (re-adding it when it was closed), and
@@ -2289,10 +2460,23 @@ impl EditorShell {
         self.open_panel(panel);
     }
 
+    /// Records extension panel ids placed by a restored layout so `sync_extension_tabs` preserves
+    /// their saved dock slot when the extension is not loaded yet (ADR-15350).
+    fn note_restored_extension_tabs(&mut self, dock: &DockState<Panel>) {
+        self.restored_extension_tabs.clear();
+        for (_, tab) in dock.iter_all_tabs() {
+            if let Panel::ExtensionPanel(id, _) = tab {
+                self.restored_extension_tabs.insert(*id);
+            }
+        }
+    }
+
     /// Keeps a tab for every panel an active extension registered and closes tabs whose panel
-    /// went away (a disabled or reloaded extension leaves no dead tab).
+    /// went away (a disabled or reloaded extension leaves no dead tab). Restored tabs whose
+    /// extension has not registered yet stay in their saved slot until the extension registers.
     fn sync_extension_tabs(&mut self, world: &World) {
-        let (wanted, gone) = {
+        self.refresh_extension_tab_titles(world);
+        let (wanted, mut gone) = {
             // The dock a maximized tab replaced: the one-tab dock never holds extension tabs.
             let open: Vec<&'static str> = self
                 .views
@@ -2305,7 +2489,51 @@ impl EditorShell {
                 .collect();
             crate::extension::panel::tab_changes(world, &open)
         };
+        gone.retain(|id| !self.restored_extension_tabs.contains(id));
         self.apply_extension_tabs(wanted, gone);
+    }
+
+    /// Replaces placeholder titles on restored `Panel::ExtensionPanel(id, id)` tabs in place once
+    /// the extension registers its panel, keeping the saved dock slot (ADR-15350).
+    fn refresh_extension_tab_titles(&mut self, world: &World) {
+        use regia_framework::extension::registry::RegistrationKind;
+        let Some(editor) = world.get_resource::<crate::extension::context::EditorExtensions>() else {
+            return;
+        };
+        let Some(registry) = world.get_resource::<regia_framework::extension::ExtensionRegistry>() else {
+            return;
+        };
+        let live: Vec<(String, String)> = editor
+            .panels()
+            .filter(|(owner, panel)| {
+                registry.owner_of(RegistrationKind::EditorPanel, &panel.id) == Some(*owner)
+            })
+            .map(|(_, panel)| (panel.id.clone(), panel.title_key.clone()))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let dock = self.views.base_dock_mut(&mut self.dock);
+        for (live_id, live_title) in &live {
+            self.restored_extension_tabs.remove(live_id.as_str());
+            let found = dock.iter_all_tabs().find_map(|(_, tab)| match tab {
+                Panel::ExtensionPanel(id, title)
+                    if *id == live_id.as_str() && *title != live_title.as_str() =>
+                {
+                    Some(*tab)
+                }
+                _ => None,
+            });
+            if let Some(old_tab) = found
+                && let Some(path) = dock.find_tab(&old_tab)
+                && let Ok(leaf) = dock.leaf_mut(path.node_path())
+                && let Some(slot) = leaf.tabs.get_mut(path.tab.0)
+            {
+                let id_static = crate::utility_panel::intern(live_id);
+                let title_static = crate::utility_panel::intern(live_title);
+                *slot = Panel::ExtensionPanel(id_static, title_static);
+            }
+        }
     }
 
     /// Adds the `wanted` extension tabs and removes the `gone` ones, in the dock a maximized tab
@@ -2360,6 +2588,7 @@ impl EditorShell {
         if let Some(role) = focus
             && let Some(path) = self.dock.find_tab(&Panel::GameView(role))
         {
+            self.brought_forward = Some(Panel::GameView(role));
             let _ = self.dock.set_active_tab(path);
         }
     }
@@ -2373,6 +2602,18 @@ impl EditorShell {
             return;
         }
         self.open_panel(Panel::Tool);
+    }
+
+    /// A play session started or ended: bring the preferred tab forward and, on a start, empty the
+    /// Output Log when the preference asks (`crate::pie_dock`).
+    fn play_dock(&mut self, world: &mut World) {
+        let actions = crate::pie_dock::step(world);
+        if actions.clear_log {
+            self.log.clear();
+        }
+        if let Some(panel) = actions.focus {
+            self.open_panel(panel);
+        }
     }
 
     /// The 2D mode turned on without a map: focus the 2D tab (re-adding it when it was closed).
@@ -2415,6 +2656,12 @@ impl EditorShell {
             return;
         }
         self.note_project_opened(root);
+        if let Some(notice) = world
+            .get_resource::<crate::guarded_save::ProjectSession>()
+            .and_then(crate::guarded_save::ProjectSession::notice)
+        {
+            self.toast = notice;
+        }
     }
 
     /// The browser just opened `root` (or the agent did, and the shell is catching up).
@@ -2426,35 +2673,72 @@ impl EditorShell {
         self.toast = tr!("ed-shell-opened", "opened { $display }", display = root.display());
     }
 
-    /// Recent projects, Blank template, Open folder (`specs/19` § 6).
+    /// The Projects screen (`specs/19` § 6) over a status bar with the engine version and Open kit.
     fn draw_project_browser(&mut self, ui: &mut egui::Ui, world: &mut World) {
         // Kits open without a project (an outside modder viewing exported kits has none).
         let mut kit_dir = None;
-        egui::Panel::bottom("project-browser-kit").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::FILE_OPEN_KIT).clicked() {
-                    kit_dir = crate::file_dialog::FileDialog::new().pick_folder();
-                }
-                ui.weak(tr!(
-                    "ed-shell-view-an-exported-vehicle-prop",
-                    "View an exported vehicle, prop or character kit."
-                ));
+        let tokens = crate::theme::ui_tokens(ui.ctx());
+        egui::Panel::bottom("project-browser-kit")
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.raised)
+                    .inner_margin(egui::Margin::symmetric(16, 4)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr!(
+                            "ed-shell-regia-version",
+                            "Regia { $version }",
+                            version = regia_core::engine_version::CURRENT
+                        ))
+                        .monospace()
+                        .color(tokens.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::agent_parity::action_button(ui, &crate::agent_parity::FILE_OPEN_KIT)
+                            .clicked()
+                        {
+                            kit_dir = crate::file_dialog::FileDialog::new().pick_folder();
+                        }
+                        ui.label(
+                            egui::RichText::new(tr!(
+                                "ed-shell-view-an-exported-vehicle-prop",
+                                "View an exported vehicle, prop or character kit."
+                            ))
+                            .color(tokens.muted),
+                        );
+                    });
+                });
             });
-        });
         if let Some(dir) = kit_dir {
             self.browser.status = self.open_kit(world, &dir);
             return;
         }
         let action = crate::project::browser_panel_with_world(ui, &mut self.browser, world);
+        let mut run = false;
         let opened = match action {
             Some(crate::project::BrowserAction::Open(path)) => crate::project::open_project(world, &path),
+            Some(crate::project::BrowserAction::Run(path)) => {
+                run = true;
+                crate::project::open_project(world, &path)
+            }
             Some(crate::project::BrowserAction::Create) => {
-                let name = self.browser.name.clone();
-                let parent = std::path::PathBuf::from(&self.browser.parent);
-                // The browser's template picker; `editor.new_project` and `regia new` take the
-                // same ids.
-                let template = self.browser.template.clone();
-                let mut opened = crate::project::create_and_open(world, &name, &parent, &template);
+                // The wizard's six choices; `editor.new_project`, `project.new` and `regia new`
+                // take the same ids and option spellings.
+                let choices = self.browser.choices();
+                // Spec 143 § 3.5: Create writes through the per-file progress callback. The
+                // browser status is replaced by the open result when this returns.
+                let mut opened = crate::project::create_and_open_with_progress(world, &choices, &mut |_| {})
+                    .map_or_else(
+                        |failure| Err(failure.message),
+                        |(created, mut opened)| {
+                            if opened.warning.is_none() && !created.warnings.is_empty() {
+                                opened.warning = Some(created.warnings.join("; "));
+                            }
+                            Ok(opened)
+                        },
+                    );
                 if self.browser.revision_control
                     && let Ok(project) = &mut opened
                 {
@@ -2466,8 +2750,14 @@ impl EditorShell {
         };
         match opened {
             Ok(opened) => {
-                self.browser.status = opened.warning.unwrap_or_default();
-                self.note_project_opened(opened.root);
+                self.note_browser_project_result(world, opened);
+                if run
+                    && let Err(err) =
+                        crate::launch::launch(world, crate::launch::LaunchTarget::Standalone, None)
+                {
+                    // The project is open; the launch failure is the editor's toast.
+                    self.toast = err.message;
+                }
             }
             Err(err) => {
                 self.browser.status = if crate::project_upgrade::prompt(world).is_some() {
@@ -2476,6 +2766,16 @@ impl EditorShell {
                     err
                 };
             }
+        }
+    }
+
+    fn note_browser_project_result(&mut self, world: &World, opened: crate::project::OpenedProject) {
+        self.browser.status = opened.warning.unwrap_or_default();
+        if world
+            .get_resource::<crate::agent_ext::EditorProject>()
+            .is_some_and(|project| project.root.as_ref() == Some(&opened.root))
+        {
+            self.note_project_opened(opened.root);
         }
     }
 
@@ -2505,6 +2805,10 @@ impl EditorShell {
         crate::diagnostics_panel::window(ctx, world);
         // The Motion database editor window (spec 52 § 6, ADR-7740) floats over the dock.
         crate::mm_db_editor::panel::window(ctx, world);
+        let motion_open = world
+            .get_resource::<crate::mm_db_editor::MmDbEditor>()
+            .is_some_and(|editor| editor.ui.window_open);
+        crate::editor_layout::sync_motion_db_dock_tab(&mut self.dock, motion_open);
         // The Rendering Debug window (View → Rendering Debug, ADR-7770).
         crate::render_debug_panel::window(ctx, world);
         // The Asset Jobs window (View → Asset Jobs, ADR-7788); an error click filters the Output Log.
@@ -2527,6 +2831,7 @@ impl EditorShell {
         crate::go_to_position::window(ctx, world);
         // The default-level dialog of the play toolbar's Level menu (ADR-13224).
         crate::play_target::default_level_dialog(ctx, world);
+        crate::write_check::play_check_dialog(ctx, world);
         crate::delete_refs::window(ctx, world);
         crate::rename_many::window(ctx, world);
         let report = self.pending_reports.last().cloned();
@@ -2578,18 +2883,29 @@ impl EditorShell {
                 }
             }
         }
-        // The Save all dialog (ADR-7822): File ▸ Save all, and the close's unsaved-changes prompt
-        // (one list with checkboxes in place of the old per-document prompt).
+        self.save_all_window(ctx, world);
+        // The missing-references dialog an open raised (ADR-13301).
+        if let Some(toast) = crate::missing_refs::dialog_window(ctx, world) {
+            self.toast = toast;
+        }
+        self.save_all_answer(world);
+        // The stacked dialogs drawn above: the veil, the modal layer and the stack order.
+        crate::dialog_stack::end_frame(ctx, world);
+    }
+
+    /// The Save all dialog (ADR-7822): File ▸ Save all, and the close's unsaved-changes prompt
+    /// (one list with checkboxes in place of the old per-document prompt).
+    fn save_all_window(&mut self, ctx: &egui::Context, world: &mut World) {
         if self.close_prompt {
             self.close_prompt = false;
             crate::save_all_dialog::open_dialog(world, crate::save_all_dialog::SavePurpose::Close);
         }
         let extra = self.sync_save_all_rows(world);
         crate::save_all_dialog::dialog_window(ctx, world, &extra);
-        // The missing-references dialog an open raised (ADR-13301).
-        if let Some(toast) = crate::missing_refs::dialog_window(ctx, world) {
-            self.toast = toast;
-        }
+    }
+
+    /// Carries out what the person chose in the Save all dialog, if they did.
+    fn save_all_answer(&mut self, world: &mut World) {
         let decision = world
             .get_resource_mut::<crate::save_all_dialog::SaveAllDialog>()
             .and_then(|mut dialog| dialog.take_decision());
@@ -2610,14 +2926,12 @@ impl EditorShell {
         let path = mode.editing().expect("checked").display().to_string();
         egui::Panel::top("editor-prefab-mode").show(ui, |ui| {
             crate::l10n::horizontal(ui, |ui| {
-                ui.colored_label(
-                    crate::theme::tone(
+                let kib_status_color_1 = crate::theme::tone(
                         ui.ctx(),
                         crate::theme::Tone::Warn,
                         egui::Color32::from_rgb(200, 160, 60),
-                    ),
-                    tr!("ed-shell-prefab-edit-mode", "⬛ prefab edit mode"),
-                );
+                    );
+                ui.colored_label(kib_status_color_1, crate::controls::status_line(crate::theme::Tone::Warn, tr!("ed-shell-prefab-edit-mode", "⬛ prefab edit mode"),));
                 ui.weak(path);
                 if mode.read_only() {
                     ui.weak(tr!(
@@ -2626,6 +2940,12 @@ impl EditorShell {
                     ));
                 }
                 crate::budget::prefab_budget_ui(ui, world);
+                if mode.disk_conflict && crate::file_swap::keep_mine_prompt(ui) {
+                    match crate::prefab_edit::save_prefab_with(world, true) {
+                        Ok(_) => self.toast.clear(),
+                        Err(err) => self.toast = err,
+                    }
+                }
                 ui.with_layout(crate::l10n::trailing_layout(), |ui| {
                     // A model's generated prefab is read-only (P-166): no save, no logic graph;
                     // Create prefab from opens an editable copy instead.
@@ -2708,7 +3028,7 @@ impl EditorShell {
             // height (at least one row) the rows, the mode toolbar's included, scroll, so a small
             // window keeps its dock (ADR-8679, ADR-8705).
             let max_rows = (ui.ctx().content_rect().height() * 0.15)
-                .max(ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y);
+                .max(crate::toolbar_chrome::row_height(ui) + 2.0 * ui.spacing().item_spacing.y);
             egui::ScrollArea::vertical()
                 .id_salt("play-toolbar-rows")
                 .max_height(max_rows)
@@ -2716,137 +3036,248 @@ impl EditorShell {
                 // toolbar inside, text scale 2 passes 64 points on a large window (ADR-8705).
                 .min_scrolled_height(max_rows)
                 .show(ui, |ui| {
+                    // The row (ADR-16180): the transform cluster, the play cluster centered in
+                    // the row, the play state and Compile, the secondary controls (in the
+                    // overflow menu when the row is too narrow for them) and the workspace
+                    // switcher at the end. The plan reads the widths the last pass measured.
+                    let widths = crate::toolbar_chrome::load_widths(ui.ctx());
+                    let plan = crate::toolbar_chrome::plan(
+                        ui.available_width(),
+                        widths,
+                        ui.spacing().item_spacing.x,
+                    );
+                    let mut measured = widths;
                     crate::l10n::horizontal_wrapped(ui, |ui| {
-                        let paused = status.mode == Some(crate::pie::PlayMode::Paused);
-                        let playing = status.mode == Some(crate::pie::PlayMode::Playing);
-                        let active = playing || paused;
-                        let queue = |world: &mut World, request: crate::pie::PieRequest| {
-                            world
-                                .get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
-                                .push(request);
-                        };
+                        measured.tools = crate::toolbar_chrome::transform_cluster(ui, world).rect.width();
+                        if plan.center_pad > 0.0 {
+                            ui.add_space(plan.center_pad);
+                        }
                         // Play, Simulate, Pause or Resume, Stop, Step (ADR-9810 E-1, ADR-7381).
                         // Play repeats the last play mode (ADR-13366).
                         let launch = crate::play_memory::button_launch(world);
-                        if let Some(request) = play_buttons_for(ui, status.mode, launch) {
+                        let play = ui.horizontal(|ui| play_buttons_for(ui, status.mode, launch));
+                        measured.play = play.response.rect.width();
+                        if let Some(request) = play.inner {
                             // A window start goes through the once-per-frame guard: egui runs the
                             // toolbar twice in some frames, and a second start would restart the
                             // session the first one opened.
                             if matches!(&request, crate::pie::PieRequest::PlayWith(o) if o.window) {
-                                crate::play_window::queue_play_in_window(world, ui.ctx().cumulative_frame_nr());
+                                crate::play_window::queue_play_in_window(
+                                    world,
+                                    ui.ctx().cumulative_frame_nr(),
+                                );
                             } else {
-                                queue(world, request);
+                                world
+                                    .get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
+                                    .push(request);
                             }
                         }
-                        // Start option, speed and mute (ADR-7829); the network view switch with client worlds.
-                        crate::pie_controls::toolbar_controls(ui, world, &status);
-                        // The level play starts from: open, default or picked (ADR-13224).
-                        crate::play_target::toolbar_menu(ui, world);
-                        crate::pie_worlds::view_switch(ui, world);
-                        crate::loc_panel::preview::preview_locale_picker(ui, world);
-                        // The separate play window (ADR-7272), where the host has a window system.
-                        if world.contains_resource::<crate::play_window::PlayWindowSupport>()
-                            && ui
-                                .button(tr!("ed-shell-play-in-window", "🗗 Play in window"))
-                                .on_hover_text(
-                                    tr!("ed-shell-play-with-the-game-camera", "Play with the game camera in a separate window; closing it stops play (Shift+F1 frees the mouse)"),
-                                )
-                                .clicked()
-                        {
-                            crate::play_window::queue_play_in_window(world, ui.ctx().cumulative_frame_nr());
-                        }
-                        if world.contains_resource::<crate::play_window::PlayWindowSupport>() {
-                            play_resolution_menu(ui, world);
-                            // Device simulation in the play window (ADR-7829).
-                            crate::play_device::device_menu(ui, world);
-                        }
-                        // The most used settings in one menu, each its home control's op (ADR-7754).
-                        crate::shell_status::quick_settings_menu(ui, world);
-                        if ui
-                            .add_enabled(active, egui::Button::new(tr!("ed-shell-keep-changes", "⤓ Keep changes")))
-                            .on_hover_text(
-                                tr!("ed-shell-copy-the-selected-entities-play", "Copy the selected entities' play state back to the level (one undo step)"),
-                            )
-                            .clicked()
-                        {
-                            queue(world, crate::pie::PieRequest::KeepSimulationChanges(None));
-                        }
-                        // Toolbar actions extensions register (ADR-9850).
-                        if let Some(message) = crate::extension::actions::toolbar(ui, world) {
-                            self.toast = message;
-                        }
-                        match status.mode {
-                            Some(crate::pie::PlayMode::Playing) => {
-                                ui.strong(tr!("ed-shell-playing-frame", "▶ playing · frame { $frames }", frames = status.frames));
-                                if let Some(game) = &status.game {
-                                    ui.weak(tr!("ed-shell-game", "· game { $game }", game = game));
-                                }
-                            }
-                            Some(crate::pie::PlayMode::Paused) => {
-                                ui.strong(tr!("ed-shell-paused-frame", "⏸ paused · frame { $frames }", frames = status.frames));
-                            }
-                            None => {
-                                ui.weak(tr!("ed-shell-play-stopped-alt-p-to", "play stopped — Alt+P to play"));
-                            }
-                        }
-                        if let Some(line) = &status.xr {
-                            ui.weak(format!("· {line}"));
-                        }
-                        if let Some(panic) = &status.panic {
-                            ui.colored_label(
-                                crate::theme::ui_tokens(ui.ctx()).accents.error_text,
-                                tr!("ed-shell-last-play-ended-by", "· last play ended by: { $panic }", panic = panic),
-                            );
-                        }
-                        ui.separator();
-                        // Game code (specs/19 § 5): Compile + idle/compiling/error/reloaded.
-                        let code = world
-                            .get_resource::<crate::code_reload::CodeReloadStatus>()
-                            .cloned()
-                            .unwrap_or_default();
-                        let compiling =
-                            matches!(code.state, Some(crate::hot_reload::CompileState::Compiling(_)));
-                        let can_compile = code.game.is_some() && !compiling;
-                        if crate::agent_parity::action_enabled(
-                            ui,
-                            can_compile,
-                            &crate::agent_parity::PLAY_COMPILE,
-                            None,
-                        )
-                        .on_hover_text(crate::os_input::host_text(
-                            "Rebuild and hot-reload the game code (Ctrl+Alt+F11)",
-                        ))
-                        .clicked()
-                        {
-                            world.insert_resource(crate::code_reload::CompileRequest(true));
-                        }
-                        let label = code.display_label();
-                        match code.state {
-                            Some(crate::hot_reload::CompileState::Error(_)) => {
-                                ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.error_text, label);
-                            }
-                            Some(crate::hot_reload::CompileState::Compiling(_)) => {
-                                ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.unsaved, label);
-                                // The build's Cancel (ADR-9770; `editor.cancel_task { id: "game_build" }`).
-                                if crate::tasks::cancel_button(ui, world, crate::tasks::GAME_BUILD) {
-                                    self.toast = tr!("ed-shell-cancelling-the-game-build", "cancelling the game build");
-                                }
-                            }
-                            _ => {
-                                ui.weak(label);
+                        measured.status = ui
+                            .horizontal(|ui| self.play_toolbar_status(ui, world, &status))
+                            .response
+                            .rect
+                            .width();
+                        // The tail of the secondary controls overflows first, so the head
+                        // (start option, speed, target, net view, preview language) stays in
+                        // the row, and in the accessibility tree, as long as it fits.
+                        if plan.overflow {
+                            let more = tr!("ed-shell-toolbar-more", "More play options");
+                            measured.more = crate::toolbar_chrome::overflow_menu(ui, &more, |ui| {
+                                self.play_toolbar_secondary_head(ui, world, &status);
+                                self.play_toolbar_secondary_tail(ui, world, &status);
+                            })
+                            .rect
+                            .width();
+                        } else {
+                            measured.secondary = ui
+                                .horizontal(|ui| self.play_toolbar_secondary_head(ui, world, &status))
+                                .response
+                                .rect
+                                .width();
+                            if plan.overflow_tail {
+                                let more = tr!("ed-shell-toolbar-more", "More play options");
+                                measured.more = crate::toolbar_chrome::overflow_menu(ui, &more, |ui| {
+                                    self.play_toolbar_secondary_tail(ui, world, &status);
+                                })
+                                .rect
+                                .width();
+                            } else {
+                                measured.tail = ui
+                                    .horizontal(|ui| self.play_toolbar_secondary_tail(ui, world, &status))
+                                    .response
+                                    .rect
+                                    .width();
                             }
                         }
                         // The workspace switcher at the toolbar's right end (ADR-7753).
                         ui.with_layout(crate::l10n::trailing_layout(), |ui| {
-                            crate::workspaces::workspace_switcher(ui, world);
+                            measured.switcher = ui
+                                .horizontal(|ui| crate::workspaces::workspace_switcher(ui, world))
+                                .response
+                                .rect
+                                .width();
                         });
                     });
+                    crate::toolbar_chrome::store_widths(ui.ctx(), measured);
                     // The mode toolbar shares the cap: with 24-point controls (ADR-8705) its rows
                     // would otherwise leave a small window (the editor-smoke's 400 x 300 points)
                     // no dock.
                     crate::workspaces::mode_toolbar(ui, world);
                 });
         });
+    }
+
+    /// The head of the play toolbar's secondary controls: start option, speed and mute, the play
+    /// target, the network view switch and the preview locale. Drawn in the row, or in the
+    /// overflow menu when the row is too narrow even without the tail (ADR-16180).
+    fn play_toolbar_secondary_head(
+        &mut self,
+        ui: &mut egui::Ui,
+        world: &mut World,
+        status: &crate::pie::PieStatus,
+    ) {
+        // Start option, speed and mute (ADR-7829); the network view switch with client worlds.
+        crate::pie_controls::toolbar_controls(ui, world, status);
+        // The level play starts from: open, default or picked (ADR-13224).
+        crate::play_target::toolbar_menu(ui, world);
+        crate::pie_worlds::view_switch(ui, world);
+        crate::loc_panel::preview::preview_locale_picker(ui, world);
+    }
+
+    /// The tail of the play toolbar's secondary controls: the play window and its resolution and
+    /// device, Quick settings, Keep changes and the extensions' toolbar actions. Drawn in the row,
+    /// or in the overflow menu, which it enters before the head does (ADR-16180).
+    fn play_toolbar_secondary_tail(
+        &mut self,
+        ui: &mut egui::Ui,
+        world: &mut World,
+        status: &crate::pie::PieStatus,
+    ) {
+        use crate::toolbar_chrome::{Show, tool_button};
+        let active = status.mode.is_some();
+        // The separate play window (ADR-7272), where the host has a window system.
+        if world.contains_resource::<crate::play_window::PlayWindowSupport>() {
+            let label = tr!("ed-shell-play-in-window", "🗗 Play in window");
+            if tool_button(ui, true, crate::icons::Icon::External, &label, Show::IconAndLabel, None, &label)
+                .on_hover_text(tr!(
+                    "ed-shell-play-with-the-game-camera",
+                    "Play with the game camera in a separate window; closing it stops play (Shift+F1 frees the mouse)"
+                ))
+                .clicked()
+            {
+                crate::play_window::queue_play_in_window(world, ui.ctx().cumulative_frame_nr());
+            }
+            play_resolution_menu(ui, world);
+            // Device simulation in the play window (ADR-7829).
+            crate::play_device::device_menu(ui, world);
+        }
+        // The most used settings in one menu, each its home control's op (ADR-7754).
+        crate::shell_status::quick_settings_menu(ui, world);
+        let keep = tr!("ed-shell-keep-changes", "⤓ Keep changes");
+        if tool_button(
+            ui,
+            active,
+            crate::icons::Icon::Download,
+            &keep,
+            Show::IconAndLabel,
+            None,
+            &keep,
+        )
+        .on_hover_text(tr!(
+            "ed-shell-copy-the-selected-entities-play",
+            "Copy the selected entities' play state back to the level (one undo step)"
+        ))
+        .clicked()
+        {
+            world
+                .get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
+                .push(crate::pie::PieRequest::KeepSimulationChanges(None));
+        }
+        // Toolbar actions extensions register (ADR-9850).
+        if let Some(message) = crate::extension::actions::toolbar(ui, world) {
+            self.toast = message;
+        }
+    }
+
+    /// The play toolbar's state text (playing or paused at a frame, or stopped), the XR line, the
+    /// last play's panic, and the game code's Compile with its state (`specs/19` § 5).
+    fn play_toolbar_status(&mut self, ui: &mut egui::Ui, world: &mut World, status: &crate::pie::PieStatus) {
+        let tokens = crate::theme::ui_tokens(ui.ctx());
+        match status.mode {
+            Some(crate::pie::PlayMode::Playing) => {
+                ui.strong(tr!(
+                    "ed-shell-playing-frame",
+                    "▶ playing · frame { $frames }",
+                    frames = status.frames
+                ));
+                if let Some(game) = &status.game {
+                    ui.weak(tr!("ed-shell-game", "· game { $game }", game = game));
+                }
+            }
+            Some(crate::pie::PlayMode::Paused) => {
+                ui.strong(tr!(
+                    "ed-shell-paused-frame",
+                    "⏸ paused · frame { $frames }",
+                    frames = status.frames
+                ));
+            }
+            None => {
+                ui.weak(tr!(
+                    "ed-shell-play-stopped-alt-p-to",
+                    "play stopped — Alt+P to play"
+                ));
+            }
+        }
+        if let Some(line) = &status.xr {
+            ui.weak(format!("· {line}"));
+        }
+        if let Some(panic) = &status.panic {
+            ui.colored_label(
+                tokens.accents.error_text,
+                tr!(
+                    "ed-shell-last-play-ended-by",
+                    "· last play ended by: { $panic }",
+                    panic = panic
+                ),
+            );
+        }
+        ui.separator();
+        // Game code (specs/19 § 5): Compile + idle/compiling/error/reloaded.
+        let code = world
+            .get_resource::<crate::code_reload::CodeReloadStatus>()
+            .cloned()
+            .unwrap_or_default();
+        let compiling = matches!(code.state, Some(crate::hot_reload::CompileState::Compiling(_)));
+        let can_compile = code.game.is_some() && !compiling;
+        if crate::agent_parity::action_tool_button(
+            ui,
+            can_compile,
+            &crate::agent_parity::PLAY_COMPILE,
+            crate::icons::Icon::Code,
+            crate::toolbar_chrome::Show::IconAndLabel,
+            None,
+        )
+        .on_hover_text(crate::os_input::host_text(
+            "Rebuild and hot-reload the game code (Ctrl+Alt+F11)",
+        ))
+        .clicked()
+        {
+            world.insert_resource(crate::code_reload::CompileRequest(true));
+        }
+        match code.state {
+            Some(crate::hot_reload::CompileState::Compiling(_)) => {
+                ui.colored_label(tokens.accents.unsaved, code.display_label());
+                // The build's Cancel (ADR-9770; `editor.cancel_task { id: "game_build" }`).
+                if crate::tasks::cancel_button(ui, world, crate::tasks::GAME_BUILD) {
+                    self.toast = tr!("ed-shell-cancelling-the-game-build", "cancelling the game build");
+                }
+            }
+            _ => {
+                // A finished or failed build is reported by its notification; the toolbar rests.
+                let idle = crate::code_reload::CodeReloadStatus::default();
+                ui.weak(idle.display_label());
+            }
+        }
     }
 
     /// Switches the level at once when nothing is unsaved; otherwise opens the Save all dialog,
@@ -2910,7 +3341,11 @@ impl EditorShell {
         }
         egui::Panel::top("editor-menu").show(ui, |ui| {
             crate::l10n::horizontal(ui, |ui| {
+                // The brand mark, then the menus at the toolbar's control height (ADR-16180).
+                crate::toolbar_chrome::menu_bar_spacing(ui);
+                crate::toolbar_chrome::brand_mark(ui);
                 ui.strong(tr!("ed-shell-regia-engine", "Regia Engine"));
+                ui.add_space(crate::theme::ui_tokens(ui.ctx()).metrics.spacing_sm);
                 let mut toast = String::new();
                 // The File and Edit items shared with `editor.menu_invoke` (ADR-7204).
                 let menu = |world: &mut World, path: &str| match crate::viewport_ops::invoke_menu(world, path)
@@ -3073,7 +3508,7 @@ impl EditorShell {
                             regia_scene::prelude::Transform::default(),
                         ) {
                             Ok(mut command) => {
-                                command.apply(world);
+                                command.apply_or_unwind(world);
                                 world
                                     .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
                                     .push(Box::new(command));
@@ -3100,14 +3535,21 @@ impl EditorShell {
                     }
                 });
                 crate::agent_parity::menu(ui, "Edit", |ui| {
-                    // Read-only snapshot of the stack's labels/depths (the stack itself is
-                    // moved out of the world when the buttons act — see `undo_world`).
+                    // The next step of the focused document's history, or of the whole history.
                     let (can_undo, can_redo, undo_label, redo_label) = {
-                        let undo = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
+                        use crate::command::HistoryDirection;
+                        let focus = crate::command::focused_history(world);
+                        world.init_resource::<UndoStack>();
+                        let next = |direction| {
+                            world
+                                .resource::<UndoStack>()
+                                .next_in(world, direction, focus.as_ref())
+                        };
+                        let (undo, redo) = (next(HistoryDirection::Undo), next(HistoryDirection::Redo));
                         (
-                            undo.undo_depth() > 0,
-                            undo.redo_depth() > 0,
-                            undo.next_undo().map_or_else(
+                            undo.is_some(),
+                            redo.is_some(),
+                            undo.map_or_else(
                                 || crate::agent_parity::EDIT_UNDO.label_text(),
                                 |d| {
                                     tr!(
@@ -3117,7 +3559,7 @@ impl EditorShell {
                                     )
                                 },
                             ),
-                            undo.next_redo().map_or_else(
+                            redo.map_or_else(
                                 || crate::agent_parity::EDIT_REDO.label_text(),
                                 |d| {
                                     tr!(
@@ -3137,7 +3579,7 @@ impl EditorShell {
                     )
                     .clicked()
                     {
-                        crate::command::step_world_with_feedback(
+                        crate::command::step_focused_with_feedback(
                             world,
                             crate::command::HistoryDirection::Undo,
                         );
@@ -3151,7 +3593,7 @@ impl EditorShell {
                     )
                     .clicked()
                     {
-                        crate::command::step_world_with_feedback(
+                        crate::command::step_focused_with_feedback(
                             world,
                             crate::command::HistoryDirection::Redo,
                         );
@@ -3187,6 +3629,16 @@ impl EditorShell {
                             &crate::agent_parity::EDIT_PASTE_REPLACING,
                             "Edit/Paste replacing selection",
                             clip && any,
+                        ),
+                        (
+                            &crate::agent_parity::EDIT_COPY_ATTRIBUTES,
+                            "Edit/Copy attributes",
+                            any,
+                        ),
+                        (
+                            &crate::agent_parity::EDIT_PASTE_ATTRIBUTES,
+                            "Edit/Paste attributes",
+                            any && crate::inspector::paste_attributes::can_paste(world),
                         ),
                         (&crate::agent_parity::EDIT_DUPLICATE, "Edit/Duplicate", any),
                         (&crate::agent_parity::EDIT_DELETE, "Edit/Delete", any),
@@ -3410,6 +3862,18 @@ impl EditorShell {
                         );
                         ui.close();
                     }
+                    // View ▸ 2D layout / 3D layout: the 2D scene view switch (ADR-15329). Both are drawn,
+                    // the active one greyed out, as `menus::item_enabled` answers it.
+                    let two_d = crate::mode2d::scene_view::is_active(world);
+                    for (action, to_2d) in [
+                        (&crate::agent_parity::VIEW_LAYOUT_2D, true),
+                        (&crate::agent_parity::VIEW_LAYOUT_3D, false),
+                    ] {
+                        if crate::agent_parity::action_enabled(ui, two_d != to_2d, action, None).clicked() {
+                            crate::mode2d::scene_view::set_layout(world, to_2d);
+                            ui.close();
+                        }
+                    }
                     // Workspaces, named layouts, maximize, full screen, panels and feature profiles
                     // (ADR-7753).
                     ui.separator();
@@ -3481,7 +3945,9 @@ impl EditorShell {
                         self.open_panel(Panel::UndoHistory);
                         ui.close();
                     }
-                    if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::WINDOW_AGENT).clicked()
+                    if regia_agent::seat::current(world) != regia_agent::seat::Seat::Off
+                        && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::WINDOW_AGENT)
+                            .clicked()
                     {
                         self.open_panel(Panel::Agent);
                         ui.close();
@@ -3567,10 +4033,18 @@ impl EditorShell {
                             .open = true;
                         ui.close();
                     }
+                    if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::LIVE_TUNING_OPEN)
+                        .clicked()
+                    {
+                        crate::live_tuning::open_dock(world);
+                        ui.close();
+                    }
                     // Window ▸ Utility Panels (ADR-8189).
                     if let Some(message) = crate::utility_panel::window_menu(ui, world) {
                         toast = message;
                     }
+                    // Window ▸ Tools (ADR-15350): open any discovered tool in its own dock tab.
+                    crate::tools::panel::window_menu(ui, world);
                 });
                 if let Some(message) = crate::menus::windows(ctx, world) {
                     toast = message;
@@ -3657,6 +4131,28 @@ impl EditorShell {
         if let Some(refusal) = crate::prefab_edit::level_save_refusal(world) {
             return format!("Save refused: {refusal}");
         }
+        if let Some(session) = world.get_resource::<crate::guarded_save::ProjectSession>() {
+            match session.check_revision() {
+                Err(crate::guarded_save::SaveError::Conflict { .. }) => {
+                    let Some(dest) = crate::file_dialog::FileDialog::new()
+                        .set_title("Save the edited level in a new project")
+                        .set_file_name("Project copy")
+                        .save_file()
+                    else {
+                        return String::new();
+                    };
+                    return match level_io::save_level_copy(world, &dest) {
+                        Ok(revision) => format!(
+                            "Saved {} at revision {revision}. Open the copy to continue editing.",
+                            dest.display()
+                        ),
+                        Err(error) => format!("Save As failed: {error}"),
+                    };
+                }
+                Err(error) => return error.to_string(),
+                Ok(_) => {}
+            }
+        }
         let default_name = crate::level_storage::default_save_level_filename(world);
         let Some(path) = crate::file_dialog::FileDialog::new()
             .add_filter("Regia Engine level", &["ron", "d"])
@@ -3669,9 +4165,10 @@ impl EditorShell {
             .get_resource::<OpenLevel>()
             .cloned()
             .unwrap_or_else(|| level_io::new_level(world));
-        if level_io::save_level_and_terrain(world, &open, &path).is_err() {
-            return "Save failed".into();
-        }
+        let saved = match level_io::save_level_documents(world, &open, &path) {
+            Ok(saved) => saved,
+            Err(err) => return format!("Save failed: {err}"),
+        };
         if let Some(root) = self.project_root() {
             crate::autosave::clear_autosave_after_save(&root, &open, &path);
         }
@@ -3679,7 +4176,7 @@ impl EditorShell {
         world.insert_resource(open);
         crate::terrain_tool::commit_terrain_save(world);
         // Clean only once the tile map is written too (ADR-7412).
-        let tiles = crate::mode2d::save_dirty_tilemap_and_mark_saved(world);
+        let tiles = saved.mark_saved(world);
         format!("Saved {}{tiles}", path.display())
     }
 
@@ -3760,8 +4257,8 @@ impl EditorShell {
         let Some(path) = open.path.clone() else {
             return "Save canceled".into();
         };
-        match level_io::save_level_and_terrain(world, &open, &path) {
-            Ok(_) => {
+        match level_io::save_level_documents(world, &open, &path) {
+            Ok(saved) => {
                 // A successful save supersedes the level's autosave, including the
                 // `untitled` file when this was the first save (specs/19 § 7).
                 if let Some(root) = self.project_root() {
@@ -3770,7 +4267,7 @@ impl EditorShell {
                 world.insert_resource(open);
                 crate::terrain_tool::commit_terrain_save(world);
                 // Clean only once the tile map is written too (ADR-7412).
-                let tiles = crate::mode2d::save_dirty_tilemap_and_mark_saved(world);
+                let tiles = saved.mark_saved(world);
                 format!("Saved {}{tiles}", path.display())
             }
             Err(err) => format!("Save failed: {err}"),
@@ -3814,7 +4311,7 @@ impl EditorShell {
                     );
                 }
                 let attention = crate::agent_sessions::attention_count(world);
-                if attention > 0 {
+                if attention > 0 && regia_agent::seat::current(world) != regia_agent::seat::Seat::Off {
                     ui.colored_label(
                         crate::theme::ui_tokens(ui.ctx()).accents.unsaved,
                         tr!(
@@ -3861,12 +4358,21 @@ impl EditorShell {
                         ),
                     );
                     if ui
-                        .small_button(tr!("ed-shell-reload-from-disk", "Reload from disk"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-shell-reload-from-disk", "Reload from disk"),
+                        ))
                         .clicked()
                     {
                         crate::asset_watch::resolve_level_reload(world, true);
                     }
-                    if ui.small_button(tr!("ed-shell-keep-mine", "Keep mine")).clicked() {
+                    if ui
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-shell-keep-mine", "Keep mine"),
+                        ))
+                        .clicked()
+                    {
                         crate::asset_watch::resolve_level_reload(world, false);
                     }
                     ui.separator();
@@ -3891,17 +4397,20 @@ impl EditorShell {
                         "· no GPU device (viewport cleared, gizmos active)"
                     ));
                 }
-                ui.with_layout(
-                    crate::l10n::trailing_layout(),
-                    |ui| match crate::shell_status::indicators(ui, world) {
+                ui.with_layout(crate::l10n::trailing_layout(), |ui| {
+                    // The fps, frame time and memory meters sit at the far trailing edge.
+                    if !crate::clean_capture::is_on(world) {
+                        crate::status_chrome::meters(ui);
+                    }
+                    match crate::shell_status::indicators(ui, world) {
                         Some(crate::shell_status::StatusClick::SaveAll) => save_all = true,
                         Some(crate::shell_status::StatusClick::Toast(toast)) => {
                             let level = crate::notifications::NotificationLevel::infer(&toast);
                             crate::notifications::post(world, level, "status_bar", &toast);
                         }
                         None => {}
-                    },
-                );
+                    }
+                });
                 // The revision-control slot (spec 19 § 1.6, ADR-7837): branch and changed files.
                 crate::vcs::status_bar_slot(ui, world);
             });
@@ -3917,7 +4426,12 @@ impl EditorShell {
     /// Applies shell-level per-frame side effects (viewport drops from the content browser,
     /// the autosave tick).
     pub fn frame_effects(&mut self, ctx: &egui::Context, world: &mut World) {
+        if crate::guarded_save::is_read_only(world) {
+            crate::command::revert_read_only_edits(world);
+            return;
+        }
         crate::collab::frame_tick(world, ctx);
+        crate::agent_presence::tick(world);
         crate::extension_http::frame_tick(world, ctx);
         crate::generative_asset::tick(world);
         // Bookkeeping entities that appeared since the last frame (protocol, platform) join
@@ -3933,6 +4447,8 @@ impl EditorShell {
         crate::terrain_spline::frame_effects(world);
         // Water splines: rebuild changed water bodies, carve shapes that settled, restore removed carves.
         crate::water_spline::frame_effects(world);
+        // The Bake panel's boxes belong to the open level.
+        crate::bake_panel::boxes::frame_effects(world);
         // Polygon modeling (ADR-10879): the frame's preview rebuild; nothing while the mode is off.
         crate::modeling::frame_effects(world);
         // Procedural graphs: hot-reload poll, preview quiet period, visualization, tool re-runs.
@@ -4071,7 +4587,8 @@ fn dock_has_window(dock: &DockState<Panel>) -> bool {
 
 /// The undo side of a frame, after the panels drew: Ctrl+Z undoes, Ctrl+Shift+Z and Ctrl+Y redo
 /// (Cmd on macOS; not while a text field has focus, which keeps its own undo, nor during play),
-/// and a released pointer seals the stack so the next drag or scrub starts its own entry. While a
+/// and a released pointer seals the stack so the next drag or scrub starts its own entry. With a
+/// document editor in focus the step is that document's ([`crate::command::step_focused`]). While a
 /// pointer button is held the step is refused with a notice
 /// ([`crate::command::PointerGesture`]); a step that runs shows a toast naming the entry.
 pub fn edit_shortcuts(ctx: &egui::Context, world: &mut World, playing: bool) {
@@ -4094,11 +4611,12 @@ pub fn edit_shortcuts(ctx: &egui::Context, world: &mut World, playing: bool) {
                 ))
             });
         if redo {
-            crate::command::step_world_with_feedback(world, crate::command::HistoryDirection::Redo);
+            crate::command::step_focused_with_feedback(world, crate::command::HistoryDirection::Redo);
         } else if undo {
-            crate::command::step_world_with_feedback(world, crate::command::HistoryDirection::Undo);
+            crate::command::step_focused_with_feedback(world, crate::command::HistoryDirection::Undo);
         }
     }
+    crate::command::revert_read_only_edits(world);
     if ctx.input(|i| i.pointer.any_released()) {
         world
             .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
@@ -4152,8 +4670,10 @@ pub fn play_buttons_for(
     launch: crate::play_memory::PlayLaunch,
 ) -> Option<crate::pie::PieRequest> {
     use crate::agent_parity::{
-        PLAY_PAUSE, PLAY_PLAY, PLAY_RESUME, PLAY_STEP, PLAY_STOP, action_button, action_enabled,
+        PLAY_PAUSE, PLAY_PLAY, PLAY_RESUME, PLAY_SIMULATE, PLAY_STEP, PLAY_STOP, action_tool_button,
     };
+    use crate::icons::Icon;
+    use crate::toolbar_chrome::Show;
     let active = mode.is_some();
     let paused = mode == Some(crate::pie::PlayMode::Paused);
     let mut pressed = None;
@@ -4163,38 +4683,66 @@ pub fn play_buttons_for(
             "Play the level in the editor (Alt+P)"
         )
     });
-    if action_button(ui, &PLAY_PLAY).on_hover_text(hover).clicked() {
-        pressed = Some(launch.request());
-    }
-    if launch != crate::play_memory::PlayLaunch::Viewport {
-        ui.weak(launch.label());
-    }
-    if crate::agent_parity::action_button(ui, &crate::agent_parity::PLAY_SIMULATE)
+    // One outlined cluster: Play and Simulate with their labels, then Pause or Resume, Stop and
+    // Step as icons (ADR-16180).
+    crate::toolbar_chrome::cluster(ui, |ui| {
+        if action_tool_button(ui, true, &PLAY_PLAY, Icon::Play, Show::IconAndLabel, None)
+            .on_hover_text(hover)
+            .clicked()
+        {
+            pressed = Some(launch.request());
+        }
+        if launch != crate::play_memory::PlayLaunch::Viewport {
+            ui.weak(launch.label());
+        }
+        if action_tool_button(
+            ui,
+            true,
+            &PLAY_SIMULATE,
+            Icon::PhysicsBody,
+            Show::IconAndLabel,
+            None,
+        )
         .on_hover_text(tr!(
             "ed-shell-run-physics-ai-and-scripts",
             "Run physics, AI and scripts with no player; the camera stays free"
         ))
         .clicked()
-    {
-        pressed = Some(crate::pie::PieRequest::PlayWith(crate::pie::PlayOptions {
-            kind: crate::pie::PlayKind::Simulate,
-            ..crate::pie::PlayOptions::default()
-        }));
-    }
-    let (_, request) = pause_button(mode);
-    let pause = if paused { &PLAY_RESUME } else { &PLAY_PAUSE };
-    if action_enabled(ui, active, pause, None).clicked() {
-        pressed = Some(request);
-    }
-    if action_enabled(ui, active, &PLAY_STOP, None)
-        .on_hover_text(tr!("ed-shell-stop-play-escape", "Stop play (Escape)"))
-        .clicked()
-    {
-        pressed = Some(crate::pie::PieRequest::Stop);
-    }
-    if paused && action_button(ui, &PLAY_STEP).clicked() {
-        pressed = Some(crate::pie::PieRequest::Step(1));
-    }
+        {
+            pressed = Some(crate::pie::PieRequest::PlayWith(crate::pie::PlayOptions {
+                kind: crate::pie::PlayKind::Simulate,
+                ..crate::pie::PlayOptions::default()
+            }));
+        }
+        ui.separator();
+        let (_, request) = pause_button(mode);
+        let (pause, pause_icon) = if paused {
+            (&PLAY_RESUME, Icon::Play)
+        } else {
+            (&PLAY_PAUSE, Icon::Pause)
+        };
+        let pause_tip = crate::toolbar_chrome::strip_glyph(&pause.label_text()).to_owned();
+        if action_tool_button(ui, active, pause, pause_icon, Show::IconOnly, None)
+            .on_hover_text(pause_tip)
+            .clicked()
+        {
+            pressed = Some(request);
+        }
+        if action_tool_button(ui, active, &PLAY_STOP, Icon::Stop, Show::IconOnly, None)
+            .on_hover_text(tr!("ed-shell-stop-play-escape", "Stop play (Escape)"))
+            .clicked()
+        {
+            pressed = Some(crate::pie::PieRequest::Stop);
+        }
+        // Step one frame while paused; drawn disabled otherwise, so the cluster keeps its width.
+        let step_tip = crate::toolbar_chrome::strip_glyph(&PLAY_STEP.label_text()).to_owned();
+        if action_tool_button(ui, paused, &PLAY_STEP, Icon::Step, Show::IconOnly, None)
+            .on_hover_text(step_tip)
+            .clicked()
+        {
+            pressed = Some(crate::pie::PieRequest::Step(1));
+        }
+    });
     pressed
 }
 
@@ -4254,6 +4802,17 @@ impl EditorShell {
                         ),
                         Err(err) => err,
                     }
+                }
+                OsWindowRequest::DockTo { panel, target } => {
+                    if !crate::os_windows::dock_to(&mut self.dock, panel, target) {
+                        continue;
+                    }
+                    tr!(
+                        "ed-shell-panel-docked-to",
+                        "{ $panel } docked beside { $target }",
+                        panel = panel.display_title(),
+                        target = target.display_title()
+                    )
                 }
                 OsWindowRequest::Dock(panel) => match crate::os_windows::dock_panel(&mut self.dock, panel) {
                     Ok(true) => tr!(
@@ -4417,6 +4976,7 @@ impl EditorShell {
                 rects: &self.window_rects,
             };
             let mut dock_style = crate::theme::dock_style(ui.style().as_ref());
+            crate::dock_chrome::apply(&mut dock_style, &crate::theme::ui_tokens(ui.ctx()));
             crate::workspaces::reserve_tab_buttons(&mut dock_style);
             let bar_height = dock_style.tab_bar.height;
             egui::CentralPanel::default().show(ui, |ui| {
@@ -4443,6 +5003,7 @@ impl EditorShell {
                 if let Some(slot) = self.dock.get_surface_mut(new) {
                     *slot = surface;
                 }
+                self.os.note_detached(new, &ctx);
             }
         }
         crate::workspaces::DockGroups::refresh(world, &self.dock);
@@ -4686,6 +5247,8 @@ impl TabViewer for PanelViewer<'_> {
         if *tab == Panel::OutputLog {
             let base = self.tabs.appearance.title(*tab);
             crate::log_panel::dock_tab_title(&base, self.log).into()
+        } else if let Panel::ToolView(id) = *tab {
+            crate::tools::panel::tool_view_tab_title(self.world, id).into()
         } else {
             self.tabs.appearance.title_widget(*tab)
         }
@@ -4734,6 +5297,8 @@ impl TabViewer for PanelViewer<'_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
+        crate::os_windows::tab_drag(*tab, response);
+        crate::os_windows::tab_drop(self.world, &response.ctx, response.rect, response.layer_id, *tab);
         crate::workspaces::tab_drag_dwell(self.world, *tab, response);
         crate::dock_targets::note_tab_drag(self.world, *tab, response);
         crate::workspaces::note_tab_rect(self.world, *tab, response);
@@ -4755,6 +5320,9 @@ impl TabViewer for PanelViewer<'_> {
                 node.set_description(phrase);
             });
         }
+        if self.tabs.is_active(panel) {
+            crate::dock_chrome::paint_indicator(response);
+        }
         if self.tabs.appearance.label == crate::tab_appearance::TabLabel::Icon {
             response.clone().on_hover_text(tab_title());
         }
@@ -4762,6 +5330,7 @@ impl TabViewer for PanelViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        crate::os_windows::tab_drop(self.world, ui.ctx(), ui.max_rect(), ui.layer_id(), *tab);
         self.tabs.drawn();
         // Each dock panel is a named pane for screen readers (ADR-7746).
         let panel = *tab;
@@ -4780,6 +5349,7 @@ impl TabViewer for PanelViewer<'_> {
             ui.max_rect().intersect(ui.clip_rect()),
             ui.layer_id(),
         );
+        crate::ui_routes::note_panel(*tab, ui);
         // Text panels lay out from the trailing edge under a right-to-left language (spec 126 § 9.2);
         // the canvases `mirrors_panel` excludes keep their left-to-right geometry (§ 9.3).
         if crate::l10n::mirrored() && mirrors_panel(tab) {
@@ -5011,12 +5581,44 @@ impl PanelViewer<'_> {
             Panel::RenderQueue => crate::render_queue_panel::render_queue_panel(ui, self.world),
             Panel::TagManager => crate::tag_manager::tag_manager_panel(ui, self.world),
             Panel::PhysicsRecorder => crate::physics_recorder_panel::show(ui, self.world),
+            Panel::LiveTuning => crate::live_tuning::show(ui, self.world),
+            Panel::ToolView(id) => crate::tools::panel::tool_view_panel(ui, self.world, id),
+            Panel::MeshMaps => crate::mesh_map_panel::mesh_map_panel(ui, self.world),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_created_project_with_an_open_warning_does_not_mark_the_browser_open() {
+        let root = regia_test_utils::unique_temp_dir("browser-open-warning");
+        let mut world = World::new();
+        let mut shell = EditorShell::new(None, None);
+        shell.note_browser_project_result(
+            &world,
+            crate::project::OpenedProject {
+                root: root.clone(),
+                warning: Some("manifest unavailable".into()),
+            },
+        );
+        assert_eq!(shell.browser.status, "manifest unavailable");
+        assert!(shell.content.project_root.is_none());
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        shell.note_browser_project_result(
+            &world,
+            crate::project::OpenedProject {
+                root: root.clone(),
+                warning: Some("startup unavailable".into()),
+            },
+        );
+        assert_eq!(shell.browser.status, "startup unavailable");
+        assert_eq!(shell.content.project_root.as_ref(), Some(&root));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
     use super::*;
     use regia_ecs::ecs::entity::Entity;
 
@@ -5104,6 +5706,78 @@ mod tests {
         assert_eq!(shell.views.maximized(), None);
         assert!(shell.dock.find_tab(&ext).is_none(), "no dead tab");
         assert!(shell.dock.find_tab(&Panel::Viewport).is_some());
+    }
+
+    /// The panel ids each tab group of the layout shows.
+    fn shown_tabs(node: &crate::editor_layout::LayoutNode, out: &mut Vec<String>) {
+        match node {
+            crate::editor_layout::LayoutNode::Tabs { tabs, active } => {
+                out.extend(tabs.get(*active).cloned());
+            }
+            crate::editor_layout::LayoutNode::Split { first, second, .. } => {
+                shown_tabs(first, out);
+                shown_tabs(second, out);
+            }
+        }
+    }
+
+    #[test]
+    fn pie13_play_and_stop_bring_the_preferred_tabs_forward_and_clear_the_log() {
+        use crate::editor_prefs::{EditorPreferences, PrefValue};
+        let mut shell = EditorShell::new(None, None);
+        let mut world = World::new();
+        let mut prefs = EditorPreferences::default();
+        for (key, value) in [
+            (
+                crate::pie_dock::PREF_TAB_ON_PLAY,
+                PrefValue::Text("output_log".into()),
+            ),
+            (
+                crate::pie_dock::PREF_TAB_ON_STOP,
+                PrefValue::Text("content".into()),
+            ),
+            (crate::pie_dock::PREF_CLEAR_LOG_ON_PLAY, PrefValue::Bool(true)),
+        ] {
+            prefs.set(key, &value).expect("a known preference");
+        }
+        world.insert_resource(prefs);
+        world.insert_resource(crate::pie::PieStatus::default());
+        shell.log.ingest([regia_core::log::ring::LogRecord {
+            seq: 1,
+            unix_ms: 0,
+            level: "INFO".into(),
+            target: "t".into(),
+            message: "before play".into(),
+            context: Default::default(),
+            completeness: None,
+        }]);
+        shell.play_dock(&mut world);
+        let shown = |shell: &EditorShell| {
+            let mut out = Vec::new();
+            shown_tabs(&shell.layout().root, &mut out);
+            out
+        };
+        assert!(shown(&shell).contains(&"content".to_owned()));
+        assert_eq!(shell.log.kept(), 1);
+
+        world.resource_mut::<crate::pie::PieStatus>().mode = Some(crate::pie::PlayMode::Playing);
+        shell.play_dock(&mut world);
+        assert!(
+            shown(&shell).contains(&"output_log".to_owned()),
+            "{:?}",
+            shown(&shell)
+        );
+        assert_eq!(shell.log.kept(), 0, "play cleared the log");
+
+        world.resource_mut::<crate::pie::PieStatus>().mode = None;
+        shell.play_dock(&mut world);
+        assert!(
+            shown(&shell).contains(&"content".to_owned()),
+            "{:?}",
+            shown(&shell)
+        );
+        let status = world.resource::<crate::pie_dock::PieDockStatus>();
+        assert_eq!((status.starts, status.stops, status.log_clears), (1, 1, 1));
     }
 
     /// E-1 (docs/evidence/editor-a11y-2026-11.md): while paused the toolbar offers Resume, and every
@@ -5235,6 +5909,7 @@ mod tests {
             Panel::CueEditor,
             Panel::AgentChanges,
             Panel::Terrain,
+            Panel::MeshMaps,
             Panel::BehaviorTree,
             Panel::MotionMatching,
             Panel::UiInspector,
@@ -5458,6 +6133,65 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| shell.ui(ui, app.world_mut(), None));
             output.textures_delta.clear();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dialog that was already open when the first viewport pane appears stays above the pane's
+    /// toolbars: their layers are reserved under every window before the shell draws one.
+    #[test]
+    fn a_viewport_opened_under_an_open_dialog_keeps_its_toolbars_below_it() {
+        let dir = regia_test_utils::unique_temp_dir("editor_shell_dialog_order");
+        std::fs::create_dir_all(dir.join("assets")).expect("dir");
+        std::fs::write(
+            dir.join("Regia.toml"),
+            "[project]\nname = \"W\"\nid = \"com.example.w\"\n",
+        )
+        .expect("manifest");
+        let mut app = dirty_level_app("Rock");
+        let mut shell = EditorShell::new(None, Some(dir.clone()));
+        shell.dock = egui_dock::DockState::new(vec![Panel::OutputLog]);
+        crate::about::open_about(app.world_mut());
+        let ctx = egui::Context::default();
+        let run = |shell: &mut EditorShell, app: &mut regia_app::prelude::App| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| shell.ui(ui, app.world_mut(), None));
+            output.textures_delta.clear();
+            ctx.memory(|m| {
+                m.layer_ids()
+                    .filter(|layer| layer.order != egui::Order::Background)
+                    .filter(|layer| m.area_rect(layer.id).is_some())
+                    .map(|layer| layer.id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut before = Vec::new();
+        for _ in 0..3 {
+            before = run(&mut shell, &mut app);
+        }
+        // The id `egui::Window::new` gives its window: the title's optional text.
+        let about = egui::Id::new(egui::IntoAtoms::into_atoms("About Regia Engine").text());
+        assert!(before.contains(&about), "the dialog is open first: {before:?}");
+        shell.dock = egui_dock::DockState::new(vec![Panel::Viewport]);
+        let mut after = Vec::new();
+        for _ in 0..3 {
+            after = run(&mut shell, &mut app);
+        }
+        let dialog = after.iter().position(|id| *id == about).expect("still open");
+        let toolbars: Vec<usize> = (0..after.len())
+            .filter(|at| !before.contains(&after[*at]))
+            .collect();
+        assert!(toolbars.len() >= 7, "the pane's toolbars are drawn: {after:?}");
+        assert!(
+            toolbars.iter().all(|at| *at < dialog),
+            "toolbars {toolbars:?} are under the dialog {dialog}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5961,6 +6695,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A project another editor holds cannot be autosaved, so the quit reports what is lost.
+    #[test]
+    fn agent_quit_of_a_read_only_project_reports_what_was_unsaved() {
+        let dir = regia_test_utils::unique_temp_dir("editor_shell_agent_quit_read_only");
+        std::fs::create_dir_all(dir.join("assets")).expect("dir");
+        std::fs::write(dir.join("Regia.toml"), "[project]\nname = \"Quit\"\n").expect("manifest");
+        let writer = crate::guarded_save::ProjectSession::open(&dir).expect("writer");
+        let reader = crate::guarded_save::ProjectSession::open(&dir).expect("reader");
+        assert!(reader.read_only());
+        let mut app = dirty_level_app("QuitReadOnly");
+        let world = app.world_mut();
+        let mut shell = EditorShell::new(None, Some(dir.clone()));
+        world.insert_resource(reader);
+        assert!(!shell.prepare_agent_quit(world), "the level is dirty");
+        world.resource_mut::<UndoStack>().mark_saved();
+        assert!(shell.prepare_agent_quit(world));
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// ADR-7412: `quit.request` does not write its autosave over a crash-recovery autosave the
     /// recovery window still offers (the 5-minute tick refuses that write too). The crashed
     /// session's only copy must survive the quit.
@@ -6371,6 +7125,58 @@ mod tests {
             "after the release Ctrl+Z undoes the whole drag"
         );
         assert_eq!(depth(&world), (0, 1));
+    }
+
+    /// Ctrl+Z in a focused text field undoes the typing and leaves the scene alone; once the field
+    /// has lost the focus the same key steps the scene.
+    #[test]
+    fn undo_in_a_focused_text_field_undoes_text_not_the_scene() {
+        use history_rig::{ctrl, depth, drag, world, x};
+
+        let (mut world, entity) = world();
+        drag(&mut world, entity, 5.0);
+        let ctx = egui::Context::default();
+        let field = egui::Id::new("undo_text_field");
+        let mut text = String::from("old");
+        let mut time = 0.0;
+        let mut frame = |world: &mut World, text: &mut String, events: Vec<egui::Event>| {
+            // The field records an undo point once the text has rested for a moment.
+            time += 2.0;
+            let raw = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .min_size(egui::vec2(0.0, 24.0))
+                        .id(field),
+                );
+                edit_shortcuts(ui.ctx(), world, false);
+            });
+            output.textures_delta.clear();
+        };
+        frame(&mut world, &mut text, vec![]);
+        ctx.memory_mut(|m| m.request_focus(field));
+        frame(&mut world, &mut text, vec![]);
+        frame(&mut world, &mut text, vec![]);
+        frame(&mut world, &mut text, vec![egui::Event::Text("new ".into())]);
+        assert!(text.contains("new "), "typed into the field: {text}");
+        frame(&mut world, &mut text, vec![]);
+        frame(&mut world, &mut text, vec![ctrl(egui::Key::Z)]);
+        assert_eq!(text, "old", "the typing is undone");
+        assert_eq!(
+            (x(&world, entity), depth(&world)),
+            (5.0, (1, 0)),
+            "the scene is not"
+        );
+
+        ctx.memory_mut(|m| m.surrender_focus(field));
+        frame(&mut world, &mut text, vec![]);
+        frame(&mut world, &mut text, vec![ctrl(egui::Key::Z)]);
+        assert_eq!((x(&world, entity), depth(&world)), (0.0, (0, 1)));
+        assert_eq!(text, "old");
     }
 
     /// UND-03: the undo and redo feedback names the entry the Edit menu shows ("Undo — …") in

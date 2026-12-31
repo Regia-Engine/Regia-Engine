@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// File name of the project manifest at the root of every Regia Engine project.
 pub const MANIFEST_FILE: &str = regia_core::brand::MANIFEST_FILE;
@@ -54,6 +54,14 @@ pub struct Manifest {
     /// preserved in package metadata so a packaged game without a loose `Regia.toml` keeps it.
     #[serde(default)]
     pub runtime: Option<toml::Table>,
+    /// The optional `[render]` table (`low_memory_step_down`, ADR-16401); package metadata keeps
+    /// that key for a packaged game without a loose `Regia.toml`.
+    #[serde(default)]
+    pub render: Option<toml::Value>,
+    /// The optional `[game2d]` table (`docs/formats/regia-toml-game2d.md`), preserved in package
+    /// metadata so a packaged 2D game without a loose `Regia.toml` keeps it.
+    #[serde(default)]
+    pub game2d: Option<toml::Value>,
 }
 
 /// The `[cook]` table's keys the CLI manifest reads (spec 21 § 2, ADR-7217).
@@ -147,7 +155,7 @@ pub struct ProcgenConfig {
 /// cooked files' dependency lists, raw files through the strings the levels contain) plus the
 /// `include` globs, minus the `exclude` globs. Nothing is obfuscated, and the pak is not encrypted
 /// unless the profile opts in with `encrypt_content` (ADR-13430).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BuildProfile {
     /// Cargo profile the binary is built with: `"shipping"` (default) or `"dev"`.
@@ -167,14 +175,18 @@ pub struct BuildProfile {
     pub allow_agent: bool,
     /// `"server"` makes this a dedicated-server profile (spec 76 § 3); absent or `"client"` is a
     /// client package. Older tools ignore the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// The lightmap tier this package ships (`[lightmaps.tiers]`, ADR-3120): every lightmap in the
     /// pak is that tier's, derived from the bake; `None` ships the cooked lightmaps as they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lightmap_tier: Option<String>,
     /// The texture package this profile ships (`NAME=MAX_EDGE_PX`, as `regia cook --texture-tier`;
-    /// ADR-8059, ADR-10537): the package's paks are that tier's chunk set, derived from the profile
-    /// pak by `regia_asset_pipeline::texture_tiers::write_texture_tier_paks_with`. `None` (the key
-    /// absent) ships the ordinary profile pak, byte for byte. A server profile ignores it.
+    /// ADR-8059, ADR-10537, ADR-15746): the package's paks are that tier's chunk set, derived from
+    /// the profile pak by `regia_asset_pipeline::texture_tiers::write_texture_tier_paks_with`.
+    /// `None` (the key absent) ships the ordinary profile pak, byte for byte. A server profile
+    /// ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub texture_tier: Option<String>,
     /// Seal the package's pak with the project content key (XChaCha20-Poly1305,
     /// `regia_asset::pak_seal`, ADR-13430); the game decrypts it with the key built into it. Off by
@@ -221,6 +233,17 @@ impl BuildProfile {
             .map(|value| value.parse().map_err(anyhow::Error::msg))
             .transpose()
     }
+
+    /// Serializes this build profile table to TOML (ADR-15746). Absent optional fields (`target`,
+    /// `lightmap_tier`, `texture_tier`) are omitted so default profiles stay compact and backward
+    /// compatible.
+    ///
+    /// # Errors
+    ///
+    /// TOML serialization fails.
+    pub fn to_toml_string(&self) -> Result<String> {
+        toml::to_string(self).context("serializing build profile")
+    }
 }
 
 /// The `[project]` table.
@@ -236,6 +259,21 @@ pub struct Project {
     /// Monotonic build number (Android `versionCode`).
     #[serde(default = "default_build_number")]
     pub build_number: u32,
+    /// The level the game starts in, a path under `assets/` (ADR-7203). A value that is no text
+    /// reads as absent, as at run time.
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub startup_level: Option<String>,
+    /// The loading-screen prefab, a path under `assets/` or `asset:<guid>` (ADR-7263). A value that
+    /// is no text reads as absent, as at run time.
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub loading_screen: Option<String>,
+}
+
+/// A text value; `None` for a value of another type.
+fn text_or_none<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(toml::Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::to_owned))
 }
 
 /// The `[platforms]` table; Android's build fields and the packaging keys of the desktop tables
@@ -294,6 +332,13 @@ pub struct IosPlatform {
     /// `NSMicrophoneUsageDescription` text when the game enables voice chat. Unset: a default
     /// sentence. Ignored when voice chat is off (the key is then absent).
     pub microphone_usage: Option<String>,
+    /// Whether the app embeds the companion handoff QR/LAN receiver (`NSCameraUsageDescription`,
+    /// `NSLocalNetworkUsageDescription`, and `_regia-handoff._tcp` in `NSBonjourServices`). Unset:
+    /// auto-detected from `regia_handoff` in `Cargo.toml`.
+    pub handoff: Option<bool>,
+    /// `NSCameraUsageDescription` text when companion handoff QR scanning is enabled. Unset: a
+    /// plain US-English default sentence.
+    pub camera_usage: Option<String>,
 }
 
 /// `[platforms.ios] orientation`.
@@ -500,6 +545,13 @@ pub struct MacosPlatform {
     /// `NSMicrophoneUsageDescription` text when the game enables voice chat. Unset: a default
     /// sentence. Ignored when voice chat is off (the key is then absent).
     pub microphone_usage: Option<String>,
+    /// Whether the app embeds the companion handoff QR/LAN receiver (`NSCameraUsageDescription`,
+    /// `NSLocalNetworkUsageDescription`, and `_regia-handoff._tcp` in `NSBonjourServices`). Unset:
+    /// auto-detected from `regia_handoff` in `Cargo.toml`.
+    pub handoff: Option<bool>,
+    /// `NSCameraUsageDescription` text when companion handoff QR scanning is enabled. Unset: a
+    /// plain US-English default sentence.
+    pub camera_usage: Option<String>,
 }
 
 /// `[platforms.linux]`.
@@ -584,6 +636,14 @@ pub struct AndroidPlatform {
     /// Adaptive-icon foreground PNG, a project-relative path. Unset: `assets/branding/icon_fg.png`,
     /// then `assets/branding/icon_foreground.png`.
     pub adaptive_icon_foreground: Option<String>,
+    /// Declare an `androidx.core.content.FileProvider` (`<id>.fileprovider`) exposing `files/handoff/`
+    /// and `cache/handoff/`, plus `<queries>` for `org.regiaengine.companion.IMPORT_BUNDLE`, so the app
+    /// can hand off verified bundles to Regia games with a read-only URI grant (ADR-16863). Off by
+    /// default so ordinary games carry no `FileProvider`.
+    pub file_provider: bool,
+    /// Marks the Android application as a game (`android:isGame="true"`, `android:appCategory="game"`).
+    /// Defaults to `true`; utility apps such as Regia Companion set `false` (`appCategory="productivity"`).
+    pub is_game: bool,
 }
 
 impl Default for AndroidPlatform {
@@ -602,6 +662,8 @@ impl Default for AndroidPlatform {
             key_password: String::new(),
             icon: None,
             adaptive_icon_foreground: None,
+            file_provider: false,
+            is_game: true,
         }
     }
 }
@@ -785,6 +847,56 @@ impl Manifest {
             )
         })?;
         Self::parse(&text).with_context(|| format!("in {}", path.display()))
+    }
+
+    /// Validates and atomically writes `[profiles.<name>]` into the project manifest (ADR-15746).
+    ///
+    /// Validation runs against both the profile and the full updated manifest before touching the
+    /// manifest on disk, so an invalid `texture_tier` or profile field leaves the file
+    /// byte-for-byte unchanged. The edit parses the file as a TOML table, replaces that one
+    /// profile, and pretty-prints the table back: comments and the original layout are not kept,
+    /// and keys inside the replaced profile that `BuildProfile` does not model are dropped. Keys
+    /// outside that profile stay, including tables `Manifest` does not model.
+    ///
+    /// # Errors
+    ///
+    /// Profile validation fails (`texture_tier_invalid` for malformed `texture_tier`), the manifest
+    /// cannot be read or parsed, or the atomic write fails.
+    pub fn save_profile(project_dir: &Path, name: &str, profile: &BuildProfile) -> Result<()> {
+        validate_profile(name, profile)?;
+        let path = regia_core::brand::project_manifest(project_dir)
+            .unwrap_or_else(|| project_dir.join(MANIFEST_FILE));
+        let text = std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "cannot read {} (is `{}` a Regia Engine project?)",
+                path.display(),
+                project_dir.display()
+            )
+        })?;
+        let mut table: toml::Table =
+            toml::from_str(&text).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let serialized = toml::Value::try_from(profile).context("serializing build profile")?;
+        let profiles = table
+            .entry("profiles".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let profiles_table = profiles
+            .as_table_mut()
+            .with_context(|| format!("`[profiles]` in {} is not a table", path.display()))?;
+        profiles_table.insert(name.to_string(), serialized);
+        let updated = toml::to_string_pretty(&table).context("serializing Regia.toml")?;
+        Self::parse(&updated).with_context(|| format!("validating updated {}", path.display()))?;
+        let parent = path.parent().unwrap_or(project_dir);
+        let pid = std::process::id();
+        let tmp = parent.join(format!(".{MANIFEST_FILE}.{pid}.tmp"));
+        if let Err(err) = std::fs::write(&tmp, updated.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("writing temporary {}", tmp.display()));
+        }
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("replacing {}", path.display()));
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -1495,6 +1607,107 @@ windows = 480002
         assert!(Manifest::parse(&profile("encrypt_content = \"yes\"\n")).is_err());
         Ok(())
     }
+
+    /// ADR-15746: `BuildProfile` serializes `texture_tier`, omits optional keys when `None`,
+    /// round-trips nondefault and legacy profiles through `Manifest::save_profile`/`Manifest::load`,
+    /// and refuses malformed profiles without touching `Regia.toml`.
+    #[test]
+    fn kib_build_profile_tier_save_load_nondefault_and_default_roundtrip() -> Result<()> {
+        let dir = regia_test_utils::unique_temp_dir("kib_profile_tier_manifest");
+        let manifest_path = dir.join(MANIFEST_FILE);
+        let initial = format!(
+            "{MINIMAL}\n\
+             # cook note dropped by the pretty-printer\n\
+             [cook]\ntexture_quality = \"draft\"\n\n\
+             [custom.unmodelled]\nflag = true\n\n\
+             [profiles.legacy]\nentry_levels = [\"levels/main.level.ron\"]\n\
+             extra_key = 1\n\n\
+             [profiles.low]\nentry_levels = [\"levels/old.level.ron\"]\n\
+             mystery_key = 7\n"
+        );
+        std::fs::write(&manifest_path, &initial)?;
+
+        let low = BuildProfile {
+            base: "shipping".to_string(),
+            entry_levels: vec!["levels/main.level.ron".to_string()],
+            include: vec!["textures/*.png".to_string()],
+            texture_tier: Some("LOW=1024".to_string()),
+            ..BuildProfile::default()
+        };
+        let toml_text = low.to_toml_string()?;
+        assert!(toml_text.contains("texture_tier = \"LOW=1024\""), "{toml_text}");
+        assert!(!toml_text.contains("target ="), "{toml_text}");
+        assert!(!toml_text.contains("lightmap_tier ="), "{toml_text}");
+
+        Manifest::save_profile(&dir, "low", &low)?;
+        let reloaded = Manifest::load(&dir)?;
+        assert_eq!(reloaded.profiles["low"], low);
+        let parsed_tier = reloaded.profiles["low"]
+            .texture_tier()?
+            .context("saved tier must reload")?;
+        assert_eq!((parsed_tier.name(), parsed_tier.max_edge_px()), ("LOW", 1024));
+        assert_eq!(reloaded.profiles["legacy"].texture_tier, None);
+        assert_eq!(
+            reloaded.profiles["legacy"].entry_levels,
+            vec!["levels/main.level.ron".to_string()]
+        );
+        assert_eq!(reloaded.cook.texture_quality, "draft");
+        let on_disk = std::fs::read_to_string(&manifest_path)?;
+        assert!(
+            on_disk.contains("flag = true"),
+            "tables outside the replaced profile stay: {on_disk}"
+        );
+        assert!(
+            on_disk.contains("extra_key"),
+            "keys in a profile that was not replaced stay: {on_disk}"
+        );
+        assert!(
+            !on_disk.contains("mystery_key"),
+            "keys inside the replaced profile that BuildProfile does not model are dropped: {on_disk}"
+        );
+
+        let plain = BuildProfile {
+            entry_levels: vec!["levels/main.level.ron".to_string()],
+            ..BuildProfile::default()
+        };
+        let plain_toml = plain.to_toml_string()?;
+        assert!(!plain_toml.contains("texture_tier"), "{plain_toml}");
+        Manifest::save_profile(&dir, "plain", &plain)?;
+        let reloaded_plain = Manifest::load(&dir)?;
+        assert_eq!(reloaded_plain.profiles["plain"], plain);
+        assert_eq!(reloaded_plain.profiles["plain"].texture_tier()?, None);
+
+        // Refusal and rollback: invalid texture_tier or built-in profile name leaves Regia.toml untouched.
+        let before_refusal = std::fs::read(&manifest_path)?;
+        let bad = BuildProfile {
+            texture_tier: Some("LOW".to_string()),
+            ..low.clone()
+        };
+        let err =
+            Manifest::save_profile(&dir, "bad", &bad).expect_err("malformed texture_tier must refuse save");
+        let text = format!("{err:#}");
+        assert!(text.contains("texture_tier_invalid"), "{text}");
+        assert!(text.contains("[profiles.bad] texture_tier"), "{text}");
+        assert_eq!(
+            std::fs::read(&manifest_path)?,
+            before_refusal,
+            "failed save must not modify Regia.toml"
+        );
+
+        let builtin_err =
+            Manifest::save_profile(&dir, "dev", &low).expect_err("built-in profile name must be refused");
+        assert!(
+            format!("{builtin_err:#}").contains("built-in profile"),
+            "{builtin_err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&manifest_path)?,
+            before_refusal,
+            "built-in refusal must not modify Regia.toml"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1504,8 +1717,10 @@ mod template_application_id_tests {
     #[test]
     fn every_java_reserved_suffix_is_rejected_by_template_naming() {
         for keyword in JAVA_RESERVED {
+            // `regia new` names crates by this rule. The path resolves in the library and in the test
+            // targets that include this file by path.
             assert!(
-                regia_cli::new_project::crate_name_for(keyword).is_err(),
+                regia_templates::project_crate_name(keyword).is_none(),
                 "{keyword}"
             );
         }

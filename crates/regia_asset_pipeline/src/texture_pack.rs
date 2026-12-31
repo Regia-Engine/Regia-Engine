@@ -29,12 +29,15 @@
 //!
 //! Every failure carries a stable code ([`TexPackError::code`]), listed in the format page.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use regia_asset::TextureCookUsage;
 use serde::Deserialize;
 
+use crate::texture_gpu::{SourceImage, TextureBackend, TextureGpuError, TextureProcessor};
 use crate::texture_settings::TextureUsageSetting;
 
 /// The current `.texpack.ron` format version.
@@ -49,6 +52,9 @@ pub const MAX_SOURCES: usize = 4;
 pub const MAX_EDGE: u32 = 16384;
 /// How deep recipes may nest (a recipe whose source is a recipe ...).
 pub const MAX_DEPTH: usize = 8;
+/// The most bytes of packed nested recipes one pack keeps for the recipes that still read them
+/// (four of the largest images): sixteen shared 8192 x 8192 recipes.
+pub const MAX_SHARED_BYTES: u64 = 4 << 30;
 
 /// Error codes (`docs/formats/texpack-ron.md`).
 pub mod codes {
@@ -72,7 +78,8 @@ pub mod codes {
     pub const DECODE: &str = "texpack_decode";
     /// The sources differ in size under `size_mismatch: error`.
     pub const SIZE_MISMATCH: &str = "texpack_size_mismatch";
-    /// `size` has a zero edge or an edge above 16384, or no source and no `size` gives a size.
+    /// `size` has a zero edge or an edge above 16384, no source and no `size` gives a size, or the
+    /// nested recipes several recipes share are larger than 4 GiB together.
     pub const BAD_SIZE: &str = "texpack_bad_size";
     /// A recipe reaches itself through its sources, or nests deeper than eight recipes.
     pub const CYCLE: &str = "texpack_cycle";
@@ -100,6 +107,12 @@ impl TexPackError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         self.code
+    }
+}
+
+impl From<TextureGpuError> for TexPackError {
+    fn from(error: TextureGpuError) -> Self {
+        Self::new(error.code, error.message)
     }
 }
 
@@ -489,7 +502,47 @@ fn with_format<R: std::io::BufRead + std::io::Seek>(
 /// `texpack_decode`).
 pub fn plan_pack(path: &Path) -> Result<PackPlan, TexPackError> {
     let _span = tracing::info_span!("texpack_plan").entered();
-    plan_inner(path, &mut Vec::new())
+    plan_inner(path, &mut Vec::new(), &mut BTreeMap::new()).map(|(plan, _)| plan)
+}
+
+/// Files in the order a pack first reads them, each named once.
+#[derive(Default)]
+struct Inputs {
+    list: Vec<PathBuf>,
+    seen: BTreeSet<PathBuf>,
+}
+
+impl Inputs {
+    fn add(&mut self, path: &Path) {
+        if !self.seen.contains(path) {
+            self.seen.insert(path.to_path_buf());
+            self.list.push(path.to_path_buf());
+        }
+    }
+}
+
+/// What the plan keeps of a nested recipe for the other recipes that read it.
+struct PlannedRecipe {
+    width: u32,
+    height: u32,
+    inputs: Vec<PathBuf>,
+    levels: usize,
+}
+
+fn too_deep(path: &Path) -> TexPackError {
+    TexPackError::new(
+        codes::CYCLE,
+        format!("{}: recipes nest deeper than {MAX_DEPTH}", path.display()),
+    )
+}
+
+/// The depth check of [`enter`] for the recipe at `path` that was read before and is `levels`
+/// recipes deep.
+fn check_depth(path: &Path, levels: usize, stack: &[PathBuf]) -> Result<(), TexPackError> {
+    if stack.len() + levels > MAX_DEPTH {
+        return Err(too_deep(path));
+    }
+    Ok(())
 }
 
 fn enter(path: &Path, stack: &mut Vec<PathBuf>) -> Result<(), TexPackError> {
@@ -506,24 +559,28 @@ fn enter(path: &Path, stack: &mut Vec<PathBuf>) -> Result<(), TexPackError> {
         ));
     }
     if stack.len() >= MAX_DEPTH {
-        return Err(TexPackError::new(
-            codes::CYCLE,
-            format!("{}: recipes nest deeper than {MAX_DEPTH}", path.display()),
-        ));
+        return Err(too_deep(path));
     }
     stack.push(id);
     Ok(())
 }
 
-fn plan_inner(path: &Path, stack: &mut Vec<PathBuf>) -> Result<PackPlan, TexPackError> {
+/// The plan of the recipe at `path` and how many recipes deep it is. `done` holds the nested recipes
+/// already planned, by [`identity`]: a recipe many recipes read is planned once.
+fn plan_inner(
+    path: &Path,
+    stack: &mut Vec<PathBuf>,
+    done: &mut BTreeMap<PathBuf, PlannedRecipe>,
+) -> Result<(PackPlan, usize), TexPackError> {
     enter(path, stack)?;
     let recipe = read_recipe(path)?;
     let resolved = resolve_sources(path, &recipe)?;
     let mut sizes = Vec::with_capacity(resolved.len());
-    let mut inputs = Vec::new();
+    let mut inputs = Inputs::default();
+    let mut levels = 1;
     let mut nested = Vec::with_capacity(resolved.len());
     for (name, file) in &resolved {
-        inputs.push(file.clone());
+        inputs.add(file);
         let (w, h, recipe_source) = if is_texpack(file) {
             if !file.is_file() {
                 return Err(TexPackError::new(
@@ -535,8 +592,26 @@ fn plan_inner(path: &Path, stack: &mut Vec<PathBuf>) -> Result<PackPlan, TexPack
                     ),
                 ));
             }
-            let inner = plan_inner(file, stack)?;
-            inputs.extend(inner.inputs.iter().cloned());
+            let inner = match done.entry(identity(file)) {
+                Entry::Occupied(entry) => {
+                    check_depth(file, entry.get().levels, stack)?;
+                    &*entry.into_mut()
+                }
+                Entry::Vacant(entry) => {
+                    let id = entry.into_key();
+                    let (plan, levels) = plan_inner(file, stack, done)?;
+                    &*done.entry(id).or_insert(PlannedRecipe {
+                        width: plan.width,
+                        height: plan.height,
+                        inputs: plan.inputs,
+                        levels,
+                    })
+                }
+            };
+            for input in &inner.inputs {
+                inputs.add(input);
+            }
+            levels = levels.max(inner.levels + 1);
             (inner.width, inner.height, true)
         } else {
             let (w, h) = image_size(file).map_err(|e| {
@@ -565,13 +640,14 @@ fn plan_inner(path: &Path, stack: &mut Vec<PathBuf>) -> Result<PackPlan, TexPack
             resized: (w, h) != (width, height),
         })
         .collect();
-    Ok(PackPlan {
+    let plan = PackPlan {
         recipe,
         sources,
         width,
         height,
-        inputs,
-    })
+        inputs: inputs.list,
+    };
+    Ok((plan, levels))
 }
 
 /// The files the recipe at `path` reads, best effort (a recipe that does not plan names the
@@ -598,14 +674,33 @@ pub fn recipe_inputs(path: &Path) -> Vec<PathBuf> {
 /// # Errors
 /// Any [`codes`] value.
 pub fn pack_rgba8(path: &Path) -> Result<PackedImage, TexPackError> {
+    pack_rgba8_with(path, &TextureProcessor::cpu()).map(|(image, _)| image)
+}
+
+/// [`pack_rgba8`] with the channels combined by `processor`, and where that ran (ADR-16020). The
+/// bytes are the same on both backends. Sources are decoded and resized on the CPU, as are the
+/// recipes a recipe nests.
+///
+/// # Errors
+/// Any [`codes`] value, or a [`crate::texture_gpu::codes`] value when `processor` requires a GPU
+/// that cannot run the pack.
+pub fn pack_rgba8_with(
+    path: &Path,
+    processor: &TextureProcessor,
+) -> Result<(PackedImage, TextureBackend), TexPackError> {
     let _span = tracing::info_span!("texpack_pack").entered();
-    pack_inner(path, &mut Vec::new())
+    let mut walk = PackWalk {
+        uses: recipe_uses(path),
+        ..PackWalk::default()
+    };
+    let (image, backend, _) = pack_inner(path, &mut walk, processor.has_gpu().then_some(processor))?;
+    Ok((image, backend))
 }
 
 /// A decoded RGBA8 source: width, height and the texels.
-type DecodedRgba = (u32, u32, Vec<u8>);
+pub(crate) type DecodedRgba = (u32, u32, Vec<u8>);
 
-fn decode_image(path: &Path) -> Result<DecodedRgba, TexPackError> {
+pub(crate) fn decode_image(path: &Path) -> Result<DecodedRgba, TexPackError> {
     let bytes = std::fs::read(path)
         .map_err(|e| TexPackError::new(codes::MISSING_SOURCE, format!("{}: {e}", path.display())))?;
     let reader = with_format(image::ImageReader::new(std::io::Cursor::new(bytes)), path)
@@ -618,68 +713,190 @@ fn decode_image(path: &Path) -> Result<DecodedRgba, TexPackError> {
     Ok((w, h, img.into_raw()))
 }
 
-fn pack_inner(path: &Path, stack: &mut Vec<PathBuf>) -> Result<PackedImage, TexPackError> {
-    enter(path, stack)?;
+/// A source of a recipe with its texels.
+struct LoadedSource {
+    image: DecodedRgba,
+    /// The files a nested recipe read.
+    inputs: Vec<PathBuf>,
+    /// How many recipes deep a nested recipe is; 0 for an image file.
+    levels: usize,
+}
+
+/// The state of one pack: the recipes being packed (outermost first), and the packed nested recipes
+/// that another recipe still reads, by [`identity`].
+#[derive(Default)]
+struct PackWalk {
+    stack: Vec<PathBuf>,
+    /// How many recipes still have to read each nested recipe.
+    uses: BTreeMap<PathBuf, usize>,
+    shared: BTreeMap<PathBuf, (PackedImage, usize)>,
+    /// Texel bytes in `shared`.
+    shared_bytes: u64,
+}
+
+/// How many recipes read each nested recipe below the one at `path`. Best effort: a recipe that
+/// does not read is the pack's error.
+fn recipe_uses(path: &Path) -> BTreeMap<PathBuf, usize> {
+    let mut uses = BTreeMap::new();
+    let mut level = vec![path.to_path_buf()];
+    for _ in 0..MAX_DEPTH {
+        let mut next = Vec::new();
+        for path in level {
+            let Ok(sources) = read_recipe(&path).and_then(|recipe| resolve_sources(&path, &recipe)) else {
+                continue;
+            };
+            let files: BTreeSet<PathBuf> = sources.into_iter().map(|(_, file)| file).collect();
+            for file in files.into_iter().filter(|file| is_texpack(file)) {
+                let count = uses.entry(identity(&file)).or_insert(0);
+                *count += 1;
+                if *count == 1 {
+                    next.push(file);
+                }
+            }
+        }
+        level = next;
+    }
+    uses
+}
+
+/// The texels of the source file `file` (a nested recipe packs). A nested recipe that other recipes
+/// read too is packed once and kept until the last of them has it.
+fn load_source(file: &Path, walk: &mut PackWalk) -> Result<LoadedSource, TexPackError> {
+    if !is_texpack(file) {
+        return Ok(LoadedSource {
+            image: decode_image(file)?,
+            inputs: Vec::new(),
+            levels: 0,
+        });
+    }
+    let id = identity(file);
+    let left = walk.uses.get_mut(&id).map_or(0, |uses| {
+        *uses = uses.saturating_sub(1);
+        *uses
+    });
+    let bytes = |image: &PackedImage| image.rgba8.len() as u64;
+    let (image, levels) = if let Some((image, levels)) = walk.shared.remove(&id) {
+        walk.shared_bytes -= bytes(&image);
+        check_depth(file, levels, &walk.stack)?;
+        (image, levels)
+    } else {
+        let (image, _, levels) = pack_inner(file, walk, None)?;
+        (image, levels)
+    };
+    if left > 0 {
+        walk.shared_bytes += bytes(&image);
+        if walk.shared_bytes > MAX_SHARED_BYTES {
+            return Err(TexPackError::new(
+                codes::BAD_SIZE,
+                format!(
+                    "{}: the nested recipes several recipes read are larger than {MAX_SHARED_BYTES} bytes together",
+                    file.display()
+                ),
+            ));
+        }
+        walk.shared.insert(id, (image.clone(), levels));
+    }
+    Ok(LoadedSource {
+        image: (image.width, image.height, image.rgba8),
+        inputs: image.inputs,
+        levels,
+    })
+}
+
+/// Packs the recipe at `path`: the image, where the channels were combined, and how many recipes
+/// deep it is.
+fn pack_inner(
+    path: &Path,
+    walk: &mut PackWalk,
+    processor: Option<&TextureProcessor>,
+) -> Result<(PackedImage, TextureBackend, usize), TexPackError> {
+    enter(path, &mut walk.stack)?;
     let recipe = read_recipe(path)?;
     let resolved = resolve_sources(path, &recipe)?;
-    let mut images: Vec<(String, DecodedRgba)> = Vec::with_capacity(resolved.len());
-    let mut inputs = Vec::new();
+    // One entry per file: two names for one file share its texels.
+    let mut images: BTreeMap<&Path, LoadedSource> = BTreeMap::new();
+    let mut inputs = Inputs::default();
+    let mut levels = 1;
     for (name, file) in &resolved {
-        inputs.push(file.clone());
-        let image = if is_texpack(file) {
-            if !file.is_file() {
-                return Err(TexPackError::new(
-                    codes::MISSING_SOURCE,
-                    format!(
-                        "{}: source `{name}`: {}: no such file",
-                        path.display(),
-                        file.display()
-                    ),
-                ));
+        inputs.add(file);
+        let loaded = match images.entry(file) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if !file.is_file() {
+                    return Err(TexPackError::new(
+                        codes::MISSING_SOURCE,
+                        format!(
+                            "{}: source `{name}`: {}: no such file",
+                            path.display(),
+                            file.display()
+                        ),
+                    ));
+                }
+                let loaded = load_source(file, walk).map_err(|e| {
+                    // A nested recipe's error already names its file.
+                    if is_texpack(file) {
+                        return e;
+                    }
+                    TexPackError::new(
+                        e.code,
+                        format!("{}: source `{name}`: {}", path.display(), e.message),
+                    )
+                })?;
+                entry.insert(loaded)
             }
-            let inner = pack_inner(file, stack)?;
-            inputs.extend(inner.inputs.iter().cloned());
-            (inner.width, inner.height, inner.rgba8)
-        } else {
-            if !file.is_file() {
-                return Err(TexPackError::new(
-                    codes::MISSING_SOURCE,
-                    format!(
-                        "{}: source `{name}`: {}: no such file",
-                        path.display(),
-                        file.display()
-                    ),
-                ));
-            }
-            decode_image(file).map_err(|e| {
-                TexPackError::new(
-                    e.code,
-                    format!("{}: source `{name}`: {}", path.display(), e.message),
-                )
-            })?
         };
-        images.push((name.clone(), image));
+        for input in &loaded.inputs {
+            inputs.add(input);
+        }
+        levels = levels.max(loaded.levels + 1);
     }
-    let sizes: Vec<(String, u32, u32)> = images.iter().map(|(n, (w, h, _))| (n.clone(), *w, *h)).collect();
-    let (width, height) = output_size(path, &recipe, &sizes)?;
-    stack.pop();
-    let images: BTreeMap<String, Vec<u8>> = images
-        .into_iter()
-        .map(|(name, (w, h, px))| {
-            let px = if (w, h) == (width, height) {
-                px
-            } else {
-                resize_rgba8(w, h, &px, width, height)
-            };
-            (name, px)
+    let inputs = inputs.list;
+    let sizes: Vec<(String, u32, u32)> = resolved
+        .iter()
+        .filter_map(|(name, file)| {
+            images
+                .get(file.as_path())
+                .map(|source| (name.clone(), source.image.0, source.image.1))
         })
         .collect();
+    let (width, height) = output_size(path, &recipe, &sizes)?;
+    walk.stack.pop();
+    let mut resized: BTreeMap<&Path, Arc<SourceImage>> = BTreeMap::new();
+    for (file, source) in images {
+        let (w, h, px) = source.image;
+        let px = if (w, h) == (width, height) {
+            px
+        } else {
+            resize_rgba8(w, h, &px, width, height)
+        };
+        let image = SourceImage::new(width, height, px)
+            .map_err(|e| TexPackError::new(codes::DECODE, format!("{}: {}", file.display(), e.message)))?;
+        resized.insert(file, image);
+    }
+    let images: BTreeMap<String, Arc<SourceImage>> = resolved
+        .iter()
+        .filter_map(|(name, file)| Some((name.clone(), Arc::clone(resized.get(file.as_path())?))))
+        .collect();
+    if let Some(processor) = processor {
+        let packed = processor
+            .pack_recipe(&images, recipe.channels())
+            .map_err(|e| TexPackError::new(e.code, format!("{}: {}", path.display(), e.message)))?;
+        if let Some(packed) = packed {
+            let image = PackedImage {
+                width,
+                height,
+                rgba8: packed.rgba8,
+                inputs,
+            };
+            return Ok((image, packed.backend, levels));
+        }
+    }
     let texels = width as usize * height as usize;
     let mut rgba8 = vec![0u8; texels * 4];
     for (out_channel, channel) in recipe.channels().into_iter().enumerate() {
         match channel {
             PackChannel::Constant(value) => {
-                let v = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let v = constant_byte(*value);
                 for px in rgba8.as_chunks_mut::<4>().0 {
                     px[out_channel] = v;
                 }
@@ -697,7 +914,7 @@ fn pack_inner(path: &Path, stack: &mut Vec<PathBuf>) -> Result<PackedImage, TexP
                     .as_chunks_mut::<4>()
                     .0
                     .iter_mut()
-                    .zip(src.as_chunks::<4>().0)
+                    .zip(src.rgba8().as_chunks::<4>().0)
                 {
                     let v = read_channel(px, channel);
                     out[out_channel] = if *invert { 255 - v } else { v };
@@ -705,12 +922,18 @@ fn pack_inner(path: &Path, stack: &mut Vec<PathBuf>) -> Result<PackedImage, TexP
             }
         }
     }
-    Ok(PackedImage {
+    let image = PackedImage {
         width,
         height,
         rgba8,
         inputs,
-    })
+    };
+    Ok((image, TextureBackend::Cpu, levels))
+}
+
+/// The byte a constant channel stores.
+pub(crate) fn constant_byte(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// One texel's `channel` (`r`, `g`, `b`, `a`, `luma`).
@@ -720,11 +943,15 @@ fn read_channel(px: &[u8; 4], channel: &str) -> u8 {
         "g" => px[1],
         "b" => px[2],
         "a" => px[3],
-        // Rec. 709 luma over the stored values.
-        _ => (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
-            .round()
-            .clamp(0.0, 255.0) as u8,
+        _ => luma(px),
     }
+}
+
+/// Rec. 709 luma over the stored values.
+pub(crate) fn luma(px: &[u8; 4]) -> u8 {
+    (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 /// The source taps and weights of each of `dst` output samples along an edge of `src` texels:
@@ -828,7 +1055,11 @@ pub(crate) fn cook_texpack(
         crate::texture_settings::TextureImporterSettings::from_meta_string(meta.settings.as_deref());
     let usage = settings.usage_or(recipe.usage());
     let packed = pack_rgba8(source).map_err(err)?;
-    let own = format!("{};texpack;usage={usage:?};", settings.fingerprint());
+    let own = format!(
+        "{};texpack;usage={usage:?};{}",
+        settings.fingerprint(),
+        crate::cook_diet::cap_key_text(crate::cook_diet::texture_cap())
+    );
     let mut own = own.into_bytes();
     own.extend_from_slice(bytes);
     let settings_hash = crate::cook::input_files_hash(&own, packed.inputs.iter().cloned());

@@ -115,6 +115,10 @@ impl std::error::Error for CollisionModelShapeError {}
 
 /// A collision shape in body coordinates.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "ADR-16934: hulls and height fields stay inline, so contacts and queries read them without a pointer hop"
+)]
 pub enum Shape {
     /// A sphere.
     Sphere(Sphere),

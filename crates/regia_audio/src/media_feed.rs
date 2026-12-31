@@ -531,6 +531,7 @@ impl SoundData for MediaStreamData {
                 pos: 1.0,
                 taken,
                 seen_pace_epoch,
+                last_out: Frame::ZERO,
             }),
             handle,
         ))
@@ -586,6 +587,8 @@ struct MediaStreamSound {
     taken: u64,
     /// The pacing epoch `taken` counts in.
     seen_pace_epoch: u64,
+    /// Last frame written, so a busy reader fades from it instead of cutting to silence.
+    last_out: Frame,
 }
 
 impl MediaStreamSound {
@@ -639,6 +642,7 @@ impl Sound for MediaStreamSound {
         if self.control.paused.load(Ordering::Acquire) {
             // Held (the player is not playing): silence, nothing taken, no frames counted.
             out.fill(Frame::ZERO);
+            self.last_out = Frame::ZERO;
             return;
         }
         // The player's rate resamples the feed; outside the audible range the stream is muted
@@ -647,13 +651,19 @@ impl Sound for MediaStreamSound {
         let rate = self.control.rate();
         let audible = MEDIA_FEED_RATES.contains(&rate);
         let step = dt * self.feed_rate * f64::from(rate);
-        // The reader for this block. Never blocks the audio thread: a lock held elsewhere (only a
-        // rebuilt stream's first block can meet the old one's) plays the block as an underrun.
+        // The reader for this block. Never blocks the audio thread. A lock held elsewhere fades
+        // this block from the last good frame and leaves the feed unread (the holder has it).
         let control = Arc::clone(&self.control);
         let mut taken = match control.reader.try_lock() {
             Ok(guard) => Some(guard),
             Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::WouldBlock) => {
+                crate::rt_handoff::note_miss();
+                crate::rt_handoff::note_fade();
+                self.last_out = crate::rt_handoff::fade_frames(self.last_out, out);
+                self.control.frames.fetch_add(out.len() as u64, Ordering::AcqRel);
+                return;
+            }
         };
         let mut none = None;
         let reader = match taken.as_deref_mut() {
@@ -747,6 +757,9 @@ impl Sound for MediaStreamSound {
             }
         }
         self.control.frames.fetch_add(out.len() as u64, Ordering::AcqRel);
+        if let Some(frame) = out.last().copied() {
+            self.last_out = frame;
+        }
     }
 
     fn finished(&self) -> bool {
@@ -890,6 +903,8 @@ pub fn attach_media_feeds(audio: Option<ResMut<crate::Audio>>, registry: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn downmix_keeps_the_centre_and_surrounds_and_drops_the_lfe() {
@@ -1316,5 +1331,77 @@ mod tests {
             "a rebuilt stream skipped {} feed frames it had already taken (taken before {taken_before})",
             skipped_after.saturating_sub(skipped_before)
         );
+    }
+
+    fn assert_fade(from_left: f32, frames: &[Frame]) {
+        assert!(frames.len() >= 2);
+        let mut prev = from_left;
+        let limit = from_left.abs() / frames.len() as f32 + 1.0e-4;
+        for (i, frame) in frames.iter().enumerate() {
+            let step = (frame.left - prev).abs().max((frame.right - prev).abs());
+            assert!(step <= limit, "step {step} at {i} exceeds {limit}");
+            prev = frame.left;
+        }
+        assert!(frames[0].left > from_left * 0.5);
+        assert!(frames[frames.len() - 1].left.abs() < 0.05);
+    }
+
+    #[test]
+    fn a_held_reader_fades_instead_of_cutting_to_silence() {
+        let (mut producer, consumer) = PcmFeed::channel(1, 4_096).expect("one channel");
+        producer.push(&[0.8; 4_000]);
+        let data = MediaStreamData::new(consumer, 48_000, 48_000, 1.0);
+        let (mut sound, handle) = data.into_sound().expect("infallible");
+        let info = kira::info::MockInfoBuilder::new().build();
+        let mut out = vec![Frame::ZERO; 64];
+        sound.process(&mut out, 1.0 / 48_000.0, &info);
+        assert!(out.last().expect("frame").left > 0.5, "the block is the feed");
+        let guard = handle.control.reader.lock().expect("reader");
+        let before = crate::rt_handoff::rt_stats();
+        let mut missed = vec![
+            Frame {
+                left: 1.0,
+                right: 1.0
+            };
+            32
+        ];
+        sound.process(&mut missed, 1.0 / 48_000.0, &info);
+        assert_fade(out.last().expect("frame").left, &missed);
+        assert!(crate::rt_handoff::rt_stats().misses > before.misses);
+        assert!(crate::rt_handoff::rt_stats().fades > before.fades);
+        drop(guard);
+    }
+
+    #[test]
+    fn a_reader_held_on_another_thread_fades_and_returns() {
+        let (mut producer, consumer) = PcmFeed::channel(1, 4_096).expect("one channel");
+        producer.push(&[0.8; 4_000]);
+        let data = MediaStreamData::new(consumer, 48_000, 48_000, 1.0);
+        let (mut sound, handle) = data.into_sound().expect("infallible");
+        let info = kira::info::MockInfoBuilder::new().build();
+        let mut out = vec![Frame::ZERO; 64];
+        sound.process(&mut out, 1.0 / 48_000.0, &info);
+        let from = out.last().expect("frame").left;
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let control = Arc::clone(&handle.control);
+        let entered_holder = Arc::clone(&entered);
+        let release_holder = Arc::clone(&release);
+        let holder = std::thread::spawn(move || {
+            let guard = control.reader.lock().expect("reader");
+            entered_holder.store(true, Ordering::Release);
+            while !release_holder.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            drop(guard);
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        let mut missed = vec![Frame::ZERO; 32];
+        sound.process(&mut missed, 1.0 / 48_000.0, &info);
+        assert_fade(from, &missed);
+        release.store(true, Ordering::Release);
+        holder.join().expect("holder thread");
     }
 }

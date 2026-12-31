@@ -727,8 +727,21 @@ fn a_mesh_field_gets_its_picture_without_the_content_browser_grid() {
         crate::thumb_cache::ThumbState::NeedsGpu,
         "the worker hands a model to the GPU"
     );
-    // The next inspector frame renders it (one per frame).
-    repaint_delay(&ctx, world);
+    // The next inspector frame asks the worker for the model file, and the one after the answer
+    // renders it. Until then the panel keeps repainting, so the picture needs no input to appear.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let delay = repaint_delay(&ctx, world);
+        let waiting = world.resource::<crate::thumb_cache::ThumbCache>().gpu_waiting();
+        if waiting == 0 || std::time::Instant::now() > give_up {
+            break;
+        }
+        assert!(
+            delay < std::time::Duration::from_secs(1),
+            "repaints while the model loads: {delay:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     world.resource_mut::<crate::thumb_cache::ThumbCache>().finish();
     let thumbs = world.resource::<crate::thumb_cache::ThumbCache>();
     assert_eq!(thumbs.gpu_waiting(), 0, "nothing waits for the GPU any more");

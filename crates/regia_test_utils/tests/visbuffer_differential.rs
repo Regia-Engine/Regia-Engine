@@ -217,7 +217,7 @@ fn scenes() -> Vec<(&'static str, LabScene, Tolerance)> {
     // and classic against the path falls to a handful (ADR-2071).
     let sponza = ensure_model("Sponza")
         .ok()
-        .and_then(|path| load_gltf_model_with_view(&path, LabView::SponzaAtrium, None).ok())
+        .map(|path| load_gltf_model_with_view(&path, LabView::SponzaAtrium, None).expect("Sponza loads"))
         .map(|mut scene| {
             scene.width = GOLDEN_WIDTH;
             scene.height = GOLDEN_HEIGHT;
@@ -246,17 +246,39 @@ const SINGLE_PASS: VisibilityPath = VisibilityPath {
     single_pass_resolve: true,
 };
 
-/// The level request is process-wide: only one test at a time may create a device.
-static DEVICE_CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// One device per texture-table level. `RenderDevice::shared_headless` keeps the first device whatever level is
+/// requested later, so it cannot serve two. The level request is process-wide: the lock also keeps device creation to
+/// one test at a time.
 fn device_at(level: u32) -> Result<RenderDevice, RenderError> {
-    let _guard = DEVICE_CREATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    static SHARED: std::sync::Mutex<Vec<(u32, RenderDevice)>> = std::sync::Mutex::new(Vec::new());
+    let mut devices = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, device)) = devices.iter().find(|(of, _)| *of == level) {
+        return Ok(device.clone());
+    }
     regia_render::texture_table::set_device_level_request(level);
-    let device = RenderDevice::shared_headless();
+    let device = RenderDevice::headless();
     regia_render::texture_table::set_device_level_request(0);
-    device
+    let device = device?;
+    devices.push((level, device.clone()));
+    Ok(device)
+}
+
+/// The table level gets a device with the table's features after another test took the default level's device.
+#[test]
+fn each_level_gets_its_own_device() {
+    use regia_render::texture_table::{TABLE_FEATURES, TEXTURE_TABLE_LEVEL};
+    let (plain, table) = match (device_at(0), device_at(TEXTURE_TABLE_LEVEL)) {
+        (Ok(plain), Ok(table)) => (plain, table),
+        (Err(err), _) | (_, Err(err)) => {
+            eprintln!("skip: {err}");
+            return;
+        }
+    };
+    if !plain.adapter.features().contains(TABLE_FEATURES) {
+        eprintln!("skip: the adapter cannot carry the texture table");
+        return;
+    }
+    assert!(table.device.features().contains(TABLE_FEATURES));
 }
 
 #[test]

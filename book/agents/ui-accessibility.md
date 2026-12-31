@@ -4,7 +4,7 @@ ADR-273 item 2, ADR-341.
 
 ## Settings
 
-`GameSettings.accessibility` has three UI fields; the framework copies them into the `regia_ui::UiAccessibility`
+`GameSettings.accessibility` has these UI fields; the framework copies them into the `regia_ui::UiAccessibility`
 resource whenever the settings change.
 
 | Field | Meaning |
@@ -13,12 +13,14 @@ resource whenever the settings change.
 | `reduced_motion` | Animations jump to their end value: tweens, theme cross-fades (a theme swap applies at once; copied into `ActiveTheme`, UI D15) and [motion presets](ui-motion.md) (presets keep a short fade). The same flag also stops framework camera shake, handheld sway and walk bob, and forces motion blur off (ADR-3464, [accessibility](../user-guide/accessibility.md)). |
 | `high_contrast` | The theme switches to its high-contrast variant (`<theme>-high-contrast`, else `regia-high-contrast`; UI D15, [theme switch](ui-theme-switch.md)). `regia-light` has `regia-light-high-contrast`, so a light-scheme player stays light. |
 | `color_scheme` | `GameSettings` only: `None` (default) leaves the theme to the game; `Some(Dark)`, `Some(Light)` or `Some(System)` sets `ThemeMode::follow` ([theme switch](ui-theme-switch.md)). |
+| `follow_os` | On by default: the OS high contrast, text size and reduced motion settings add to the first three fields while the game runs. Off: only the player's choices count ([OS accessibility settings](ui-os-accessibility.md), ADR-16831). |
 
 `reduced_motion`, `high_contrast` and `color_scheme` are missing in older settings files and load as `false` /
-`None`. Changing `text_scale` re-shapes all text and re-runs layout on the next frame.
+`None`; `follow_os` loads as `true`. Changing `text_scale` re-shapes all text and re-runs layout on the next frame.
 
 Set them with `settings.set` (`accessibility.text_scale`, `accessibility.reduced_motion`,
-`accessibility.high_contrast`, `accessibility.color_scheme`) or with `ui.accessibility` (all but `color_scheme`).
+`accessibility.high_contrast`, `accessibility.color_scheme`, `accessibility.follow_os`) or with `ui.accessibility` (the first three).
+`ui.accessibility` reports the player's choices; `ui.os_accessibility` reports the settings in force.
 
 ## Right-to-left layout
 

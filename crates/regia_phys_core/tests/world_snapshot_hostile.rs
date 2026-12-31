@@ -375,7 +375,7 @@ fn hostile_height_field_with_non_finite_bounds_is_rejected() {
         origin: [0.0, 0.0],
         spacing: 1.0,
         mirror_x: false,
-        height_scale: 1.0e38,
+        height_scale: regia_phys_core::geom::height::Scale::Mul(1.0e38),
         ..GridFrame::default()
     };
     let grid =

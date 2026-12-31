@@ -287,3 +287,26 @@ fn whole_mip_preview_point_samples_on_the_gpu() {
     let red = read.texels.get(0, 0, 0).unwrap_or(0.0);
     assert!(red > 0.9, "{red}");
 }
+
+/// After a device loss the registry still lists the targets of the lost device. Reading one with
+/// the new device is an error, not an image of zeros.
+#[test]
+fn a_target_of_another_device_is_refused() {
+    let Some(first) = device() else { return };
+    let second = RenderDevice::headless().expect("a second device");
+    set_debug_readback(true);
+    let label = "inspector other device";
+    let bytes = [255u8; 32 * 32 * 4];
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let _texture = tracked(&first, label, format, 32, 32, Some((&bytes, 32 * 4)));
+    let codes = [
+        dump_resource(&second, label, 0, 0, None).map(|_| ()),
+        regia_render::read_texels(&second, label, 0, 0).map(|_| ()),
+        regia_render::read_texels_preview(&second, label, 0, 0, 64).map(|_| ()),
+        regia_render::read_texels_preview(&second, label, 0, 0, 8).map(|_| ()),
+    ]
+    .map(|read| read.map_err(|err| err.code()));
+    assert_eq!(codes, [Err("readback_failed"); 4]);
+    // The device that owns the target still reads it.
+    regia_render::read_texels_preview(&first, label, 0, 0, 8).expect("the owner reads it");
+}

@@ -8,9 +8,9 @@
 //! and `workers` more are being encoded. The wait is a reservation of a queue slot (`Slots`),
 //! taken in short slices so that a cancel request can interrupt it (ADR-2396): the app thread
 //! then keeps the frame and lets the request be handled instead of waiting on a stalled disk for
-//! good. Workers finish in any order; a frame file is written to
-//! `<name>.part` and renamed, so a file under its final name is always complete. The pool tracks
-//! the longest run of finished frames from frame 0 (`written`), which is what progress and the
+//! good. Workers finish in any order; a frame file is written to an exclusively created temporary
+//! and renamed, so a file under its final name is always complete. The pool tracks the longest run
+//! of finished frames from frame 0 (`written`), which is what progress and the
 //! manifest report and what [`WriterPool::finish`] keeps: every frame below it exists, nothing
 //! at or above it is left on disk.
 
@@ -402,11 +402,66 @@ fn work(request: &Request, state: &Mutex<State>, receiver: &Receiver<Task>, slot
     }
 }
 
-/// The path a file is written to before it is renamed into place.
-fn part_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".part");
-    PathBuf::from(name)
+/// An exclusively claimed sibling file, removed on abandonment unless retained for diagnosis.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PartFile {
+    path: PathBuf,
+    retained: bool,
+}
+
+impl PartFile {
+    /// Claims a fresh file without opening or removing any existing entry.
+    pub(super) fn create(path: &Path) -> Result<(Self, File), String> {
+        for _ in 0..16 {
+            let mut name = path.file_name().unwrap_or_default().to_os_string();
+            name.push(format!(".{}.part", uuid::Uuid::new_v4().simple()));
+            let part = path.with_file_name(name);
+            match File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&part)
+            {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path: part,
+                            retained: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("{}: {error}", part.display())),
+            }
+        }
+        Err(format!("{}: cannot claim a fresh temporary file", path.display()))
+    }
+
+    /// The name owned by this guard.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Leaves an unfinished file available for diagnosis after a close-time error.
+    pub(super) fn retain(&mut self) {
+        self.retained = true;
+    }
+
+    /// Publishes a completed file. Its writing handle must have closed first.
+    fn publish(mut self, path: &Path) -> Result<(), String> {
+        std::fs::rename(&self.path, path).map_err(|error| format!("{}: {error}", path.display()))?;
+        self.retained = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.retained {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Writes one frame file (`format` is [`Format::Png`], [`Format::Raw`] or [`Format::Exr`])
@@ -419,35 +474,35 @@ pub fn write_frame(
     format: Format,
     level: PngLevel,
 ) -> Result<(), String> {
-    let part = part_path(path);
-    let written = match (format, data) {
-        (Format::Exr, FrameData::RgbF32(rgb)) => super::exr_file::write_planes(
-            &part,
-            width,
-            height,
-            &super::exr_file::RGB_CHANNELS,
-            &super::exr_file::rgb_planes(rgb),
-        ),
-        (_, FrameData::RgbF32(_)) | (Format::Exr, _) => Err(format!(
-            "{}: scene-linear frames are written as EXR only",
-            path.display()
-        )),
-        (Format::Raw, FrameData::Rgba8(rgba)) => write_raw(&part, rgba),
-        (Format::Raw, FrameData::Rgba16(rgba16)) => write_raw(&part, &raw16_bytes(rgba16)),
-        (_, FrameData::Rgba8(rgba)) => write_png(&part, rgba, width, height, level),
-        (_, FrameData::Rgba16(rgba16)) => write_png16(&part, rgba16, width, height, level),
+    let part = {
+        let (part, mut output) = PartFile::create(path)?;
+        let written = match (format, data) {
+            (Format::Exr, FrameData::RgbF32(rgb)) => super::exr_file::write_planes_to(
+                &mut output,
+                width,
+                height,
+                &super::exr_file::RGB_CHANNELS,
+                &super::exr_file::rgb_planes(rgb),
+            ),
+            (_, FrameData::RgbF32(_)) | (Format::Exr, _) => {
+                Err("scene-linear frames are written as EXR only".into())
+            }
+            (Format::Raw, FrameData::Rgba8(rgba)) => write_raw(&mut output, rgba),
+            (Format::Raw, FrameData::Rgba16(rgba16)) => write_raw(&mut output, &raw16_bytes(rgba16)),
+            (_, FrameData::Rgba8(rgba)) => {
+                encode_png(&mut output, rgba, width, height, png::BitDepth::Eight, level)
+            }
+            (_, FrameData::Rgba16(rgba16)) => {
+                let bytes: Vec<u8> = rgba16.iter().flat_map(|v| v.to_be_bytes()).collect();
+                encode_png(&mut output, &bytes, width, height, png::BitDepth::Sixteen, level)
+            }
+        };
+        written.map_err(|error| format!("{}: {error}", path.display()))?;
+        part
     };
-    finish_part(&part, path, written)
-}
-
-/// Renames a finished `part` file into place, or removes it after a failed write.
-fn finish_part(part: &Path, path: &Path, written: Result<(), String>) -> Result<(), String> {
-    let result =
-        written.and_then(|()| std::fs::rename(part, path).map_err(|e| format!("{}: {e}", path.display())));
-    if result.is_err() {
-        let _ = std::fs::remove_file(part);
-    }
-    result
+    // The writer thread is outside the call that named the output folder (ADR-16773).
+    crate::confined_fs::refuse_hard_link(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    part.publish(path)
 }
 
 /// Writes one AOV file atomically: an EXR with the AOV's channels, or the raw interleaved bytes.
@@ -458,22 +513,30 @@ pub fn write_aov(
     height: u32,
     format: AovFormat,
 ) -> Result<(), String> {
-    let part = part_path(path);
-    let written = match format {
-        AovFormat::Exr => {
-            super::exr_file::write_planes(&part, width, height, file.aov.channels(), &file.planes)
-        }
-        AovFormat::Raw => write_raw(&part, &file.planes.interleaved_le()),
-        AovFormat::Png | AovFormat::Png16 => super::aov_png::write_png_aov(
-            &part,
-            width,
-            height,
-            file.aov,
-            &file.planes,
-            format == AovFormat::Png16,
-        ),
+    let part = {
+        let (part, mut output) = PartFile::create(path)?;
+        let written = match format {
+            AovFormat::Exr => super::exr_file::write_planes_to(
+                &mut output,
+                width,
+                height,
+                file.aov.channels(),
+                &file.planes,
+            ),
+            AovFormat::Raw => write_raw(&mut output, &file.planes.interleaved_le()),
+            AovFormat::Png | AovFormat::Png16 => super::aov_png::write_png_aov_to(
+                &mut output,
+                width,
+                height,
+                file.aov,
+                &file.planes,
+                format == AovFormat::Png16,
+            ),
+        };
+        written.map_err(|error| format!("{}: {error}", path.display()))?;
+        part
     };
-    finish_part(&part, path, written)
+    part.publish(path)
 }
 
 /// The bytes of a raw 16-bit frame: each code little-endian.
@@ -481,10 +544,8 @@ pub fn raw16_bytes(rgba16: &[u16]) -> Vec<u8> {
     rgba16.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn write_raw(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))
+fn write_raw(file: &mut File, bytes: &[u8]) -> Result<(), String> {
+    file.write_all(bytes).map_err(|e| e.to_string())
 }
 
 fn compression(level: PngLevel) -> png::Compression {
@@ -495,14 +556,35 @@ fn compression(level: PngLevel) -> png::Compression {
     }
 }
 
+fn encode_png(
+    file: impl Write,
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    depth: png::BitDepth,
+    level: PngLevel,
+) -> Result<(), String> {
+    let mut encoder = png::Encoder::new(BufWriter::with_capacity(1 << 20, file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(depth);
+    encoder.set_compression(compression(level));
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(bytes).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())
+}
+
 /// Writes `rgba` as an 8-bit RGBA PNG. The encoder is deterministic: the same pixels and level
 /// give the same file.
+#[cfg(test)]
 pub fn write_png(path: &Path, rgba: &[u8], width: u32, height: u32, level: PngLevel) -> Result<(), String> {
-    encode_png(path, rgba, width, height, png::BitDepth::Eight, level)
+    let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    encode_png(file, rgba, width, height, png::BitDepth::Eight, level)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Writes `rgba16` (RGBA, 16-bit codes) as a 16-bit RGBA PNG (big-endian samples, as PNG stores
 /// them). Deterministic like [`write_png`].
+#[cfg(test)]
 pub fn write_png16(
     path: &Path,
     rgba16: &[u16],
@@ -511,34 +593,350 @@ pub fn write_png16(
     level: PngLevel,
 ) -> Result<(), String> {
     let bytes: Vec<u8> = rgba16.iter().flat_map(|v| v.to_be_bytes()).collect();
-    encode_png(path, &bytes, width, height, png::BitDepth::Sixteen, level)
-}
-
-fn encode_png(
-    path: &Path,
-    bytes: &[u8],
-    width: u32,
-    height: u32,
-    depth: png::BitDepth,
-    level: PngLevel,
-) -> Result<(), String> {
     let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut encoder = png::Encoder::new(BufWriter::with_capacity(1 << 20, file), width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(depth);
-    encoder.set_compression(compression(level));
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    writer
-        .write_image_data(bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    writer.finish().map_err(|e| format!("{}: {e}", path.display()))
+    encode_png(file, &bytes, width, height, png::BitDepth::Sixteen, level)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn planted_part(path: &Path) -> PathBuf {
+        let target = path.with_extension("sentinel");
+        std::fs::write(&target, b"untouched").expect("sentinel");
+        let mut part = path.as_os_str().to_owned();
+        part.push(".part");
+        std::os::unix::fs::symlink(&target, PathBuf::from(part)).expect("planted link");
+        target
+    }
+
+    #[cfg(unix)]
+    fn frame_part_symlink_case(name: &str, format: Format, data: FrameData) {
+        let dir = regia_test_utils::unique_temp_dir("kib-frame-part");
+        let path = dir.join(name);
+        let target = planted_part(&path);
+        let result = write_frame(&path, &data, 2, 2, format, PngLevel::Fast);
+        assert_eq!(std::fs::read(&target).expect("sentinel"), b"untouched", "{name}");
+        result.expect("frame published");
+        assert!(path.is_file(), "{name}");
+        assert!(
+            std::fs::symlink_metadata(dir.join(format!("{name}.part")))
+                .expect("link remains")
+                .file_type()
+                .is_symlink()
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_frame_png8_part_symlink() {
+        frame_part_symlink_case("png8", Format::Png, FrameData::Rgba8(vec![17; 16]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_frame_png16_part_symlink() {
+        frame_part_symlink_case("png16", Format::Png, FrameData::Rgba16(vec![1234; 16]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_frame_raw8_part_symlink() {
+        frame_part_symlink_case("raw8", Format::Raw, FrameData::Rgba8(vec![19; 16]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_frame_raw16_part_symlink() {
+        frame_part_symlink_case("raw16", Format::Raw, FrameData::Rgba16(vec![4321; 16]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_frame_exr_part_symlink() {
+        frame_part_symlink_case("exr", Format::Exr, FrameData::RgbF32(vec![0.5; 12]));
+    }
+
+    #[cfg(unix)]
+    fn aov_part_symlink_case(name: &str, format: AovFormat) {
+        let dir = regia_test_utils::unique_temp_dir("kib-aov-part");
+        let file = AovFile {
+            aov: Aov::Roughness,
+            planes: AovPlanes::F32(vec![vec![0.25; 4]]),
+        };
+        let path = dir.join(name);
+        let target = planted_part(&path);
+        let result = write_aov(&path, &file, 2, 2, format);
+        assert_eq!(std::fs::read(&target).expect("sentinel"), b"untouched", "{name}");
+        result.expect("AOV published");
+        assert!(path.is_file(), "{name}");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_aov_raw_part_symlink() {
+        aov_part_symlink_case("raw", AovFormat::Raw);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_aov_exr_part_symlink() {
+        aov_part_symlink_case("exr", AovFormat::Exr);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_aov_png_part_symlink() {
+        aov_part_symlink_case("png", AovFormat::Png);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_aov_png16_part_symlink() {
+        aov_part_symlink_case("png16", AovFormat::Png16);
+    }
+
+    #[test]
+    fn kib_render_out_atomic_codec_bytes_unchanged() {
+        let dir = regia_test_utils::unique_temp_dir("kib-codec-bytes");
+        let path = dir.join("published");
+        let reference = dir.join("reference");
+        let rgba = vec![31; 16];
+        write_png(&reference, &rgba, 2, 2, PngLevel::Fast).expect("reference PNG8");
+        write_frame(
+            &path,
+            &FrameData::Rgba8(rgba.clone()),
+            2,
+            2,
+            Format::Png,
+            PngLevel::Fast,
+        )
+        .expect("PNG8");
+        assert_eq!(
+            std::fs::read(&path).expect("PNG8"),
+            std::fs::read(&reference).expect("reference")
+        );
+        write_frame(
+            &path,
+            &FrameData::Rgba8(rgba.clone()),
+            2,
+            2,
+            Format::Raw,
+            PngLevel::Fast,
+        )
+        .expect("raw8");
+        assert_eq!(std::fs::read(&path).expect("raw8"), rgba);
+        let wide = vec![12345; 16];
+        write_png16(&reference, &wide, 2, 2, PngLevel::Best).expect("reference PNG16");
+        write_frame(
+            &path,
+            &FrameData::Rgba16(wide.clone()),
+            2,
+            2,
+            Format::Png,
+            PngLevel::Best,
+        )
+        .expect("PNG16");
+        assert_eq!(
+            std::fs::read(&path).expect("PNG16"),
+            std::fs::read(&reference).expect("reference")
+        );
+        write_frame(
+            &path,
+            &FrameData::Rgba16(wide.clone()),
+            2,
+            2,
+            Format::Raw,
+            PngLevel::Fast,
+        )
+        .expect("raw16");
+        assert_eq!(std::fs::read(&path).expect("raw16"), raw16_bytes(&wide));
+        let rgb = vec![0.25; 12];
+        super::super::exr_file::write_planes(
+            &reference,
+            2,
+            2,
+            &super::super::exr_file::RGB_CHANNELS,
+            &super::super::exr_file::rgb_planes(&rgb),
+        )
+        .expect("reference EXR");
+        write_frame(&path, &FrameData::RgbF32(rgb), 2, 2, Format::Exr, PngLevel::Fast).expect("EXR");
+        assert_eq!(
+            std::fs::read(&path).expect("EXR"),
+            std::fs::read(&reference).expect("reference")
+        );
+        let file = AovFile {
+            aov: Aov::Roughness,
+            planes: AovPlanes::F32(vec![vec![0.0, 0.25, 0.5, 1.0]]),
+        };
+        for (format, sixteen) in [(AovFormat::Png, false), (AovFormat::Png16, true)] {
+            super::super::aov_png::write_png_aov(&reference, 2, 2, file.aov, &file.planes, sixteen)
+                .expect("reference AOV PNG");
+            write_aov(&path, &file, 2, 2, format).expect("AOV PNG");
+            assert_eq!(
+                std::fs::read(&path).expect("AOV PNG"),
+                std::fs::read(&reference).expect("reference")
+            );
+        }
+        super::super::exr_file::write_planes(&reference, 2, 2, file.aov.channels(), &file.planes)
+            .expect("reference AOV EXR");
+        write_aov(&path, &file, 2, 2, AovFormat::Exr).expect("AOV EXR");
+        assert_eq!(
+            std::fs::read(&path).expect("AOV EXR"),
+            std::fs::read(&reference).expect("reference")
+        );
+        write_aov(&path, &file, 2, 2, AovFormat::Raw).expect("AOV raw");
+        assert_eq!(
+            std::fs::read(&path).expect("AOV raw"),
+            file.planes.interleaved_le()
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("dir").count(),
+            2,
+            "no temporary survives publication"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn kib_render_out_atomic_concurrent_frames() {
+        let dir = regia_test_utils::unique_temp_dir("kib-concurrent-frame");
+        let path = dir.join("frame.raw");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (1..=8)
+                .map(|value| {
+                    let path = &path;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for _ in 0..8 {
+                            write_frame(
+                                path,
+                                &FrameData::Rgba8(vec![value; 262_144]),
+                                256,
+                                256,
+                                Format::Raw,
+                                PngLevel::Fast,
+                            )
+                            .expect("publish");
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("writer");
+            }
+        });
+        let bytes = std::fs::read(&path).expect("published frame");
+        assert_eq!(bytes.len(), 262_144);
+        assert!(
+            bytes.iter().all(|v| *v == bytes[0]),
+            "one complete producer's frame"
+        );
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1, "no temporaries");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_refused_frame_preserves_unowned_part() {
+        let dir = regia_test_utils::unique_temp_dir("kib-frame-refused");
+        let path = dir.join("frame.png");
+        let target = planted_part(&path);
+        std::fs::write(&path, b"previous complete frame").expect("old output");
+        assert!(
+            write_frame(
+                &path,
+                &FrameData::Rgba8(vec![1]),
+                2,
+                2,
+                Format::Png,
+                PngLevel::Fast
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&target).expect("sentinel"), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(dir.join("frame.png.part"))
+                .expect("unowned link")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("old output"),
+            b"previous complete frame"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_refused_aov_preserves_unowned_part() {
+        let dir = regia_test_utils::unique_temp_dir("kib-aov-refused");
+        let path = dir.join("depth.exr");
+        let target = planted_part(&path);
+        let file = AovFile {
+            aov: Aov::Depth,
+            planes: AovPlanes::F32(vec![vec![1.0]]),
+        };
+        assert!(write_aov(&path, &file, 2, 2, AovFormat::Exr).is_err());
+        assert_eq!(std::fs::read(&target).expect("sentinel"), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(dir.join("depth.exr.part"))
+                .expect("unowned link")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn kib_render_out_atomic_failed_frame_rolls_back() {
+        let dir = regia_test_utils::unique_temp_dir("kib-frame-rollback");
+        let path = dir.join("frame.png");
+        std::fs::write(&path, b"previous complete frame").expect("old output");
+        assert!(
+            write_frame(
+                &path,
+                &FrameData::Rgba8(vec![1]),
+                2,
+                2,
+                Format::Png,
+                PngLevel::Fast
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("old output"),
+            b"previous complete frame"
+        );
+        let blocked = dir.join("blocked");
+        std::fs::create_dir(&blocked).expect("block rename");
+        assert!(
+            write_frame(
+                &blocked,
+                &FrameData::Rgba8(vec![1; 16]),
+                2,
+                2,
+                Format::Raw,
+                PngLevel::Fast
+            )
+            .is_err()
+        );
+        assert!(blocked.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("dir").count(),
+            2,
+            "owned temps removed"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
 
     impl WriterPool {
         /// Queues frame `index`, waiting while the queue is full.

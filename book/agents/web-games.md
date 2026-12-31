@@ -185,7 +185,7 @@ The renderer never draws an arbitrary default material in place of a refused one
 A Low-tier skinned draw reads at most 64 joints from a uniform palette. The web cook splits a skin with more joints
 into submeshes of at most 64 joints each (`split_skin_palettes`): shared vertices are duplicated, joint indices are
 rewritten to palette slots and weights are unchanged, so every vertex skins to exactly the same position. Both the GPU
-`blend_skin` shader helper (used by `vs_skinned` and `vs_shadow_skinned`) and `cpu_skin_positions` normalize positive
+`blend_skin` shader helper (used by `vs_skinned`, `vs_shadow_skinned` and `vs_shadow_skinned_masked`) and `cpu_skin_positions` normalize positive
 weights by their sum and keep the bind pose when the weight sum is zero or a positive-weight joint is out of range.
 Meshes that cannot use a palette are skinned on the CPU (`cpu_skin_positions`). Codes: `skin_palette_bad_mesh` (the index
 or vertex arrays are inconsistent), `skin_palette_triangle_too_wide` (one triangle alone needs more joints than a
@@ -203,7 +203,7 @@ kernel, so gameplay that reads a particle's position or its death sees the same 
 oldest particle; `LowParticleStats` keeps exact counts of `spawned`, `overwritten`, `died` and `refused` (a lifetime
 that is not positive and finite), so the cap reduces only visual density, never the event count.
 
-The browser host creates the Low tier's ten pipelines with `LowPipelines::new`, which gates every pipeline's
+The browser host creates the Low tier's eleven pipelines with `LowPipelines::new`, which gates every pipeline's
 layout against the probed device first and creates nothing when one is refused (`web_low_pipeline_refused`).
 `LowPipelineKind::for_draw` maps a draw-list entry to its pipeline; a skinned mesh that is not opaque is skinned on
 the CPU and drawn with the static pipeline of its class.
@@ -217,8 +217,8 @@ post) into the caller's encoder and returns `LowFrameStats`:
 | Counter | Meaning |
 |---|---|
 | `shadows` | The sun's cascades are on (`cascade_params.y > 0`), so the shadow pass ran |
-| `shadow_draws` | Casters recorded per cascade (opaque, alpha-tested and palette-skinned opaque draws with `casts_shadow`, culled per cascade; alpha-tested casters apply their cutoff, so a cut-out card casts only its kept texels; skinned casters cast in their skinned pose) |
-| `shadow_palette_refused` | Alpha-tested casters skipped because they carry a palette (no skinned masked shadow pipeline; CPU-skin a cut-out mesh that must cast) |
+| `shadow_draws` | Casters recorded per cascade (opaque, alpha-tested, palette-skinned opaque and palette-skinned alpha-tested draws with `casts_shadow`, culled per cascade; alpha-tested casters apply their cutoff, so a cut-out card casts only its kept texels; skinned casters cast in their skinned pose) |
+| `shadow_palette_refused` | Palette-skinned casters skipped because no shadow pipeline existed for their class (retained for schema stability; `0` now that both opaque and alpha-tested palette casters cast shadows) |
 | `opaque_draws`, `blended_draws`, `instances` | What the forward pass recorded |
 | `frustum_culled`, `distance_culled`, `unbounded` | From the CPU draw list |
 | `palette_refused` | Non-opaque draws skipped because they carried a palette; such a draw is never drawn in the bind pose |
@@ -511,8 +511,9 @@ browser package (anything else is refused with `web_output_exists`).
 1. Arguments: `--server` (`server_platform_unsupported`), native options
    (`web_option_unsupported`), named profiles (`web_profile_unsupported`), `--skip-wasm-opt` on
    shipping (`web_optimizer_required`).
-2. Project: source assets (`web_assets_unsupported`, until the assets phase), `[web]` in
-   `Regia.toml` (`web_config_invalid`), the cdylib target (`web_cdylib_missing`).
+2. Project: `[web]` in `Regia.toml` (`web_config_invalid`), source assets without `[web.page]`
+   (`web_assets_unsupported`), the page scene's cooked files ([Page packs](web-page-pack.md)), the cdylib
+   target (`web_cdylib_missing`).
 3. Tools: wasm-bindgen version (`web_bindgen_version`), optimizer present and pinned
    (`web_optimizer_missing`, `web_optimizer_version`), Brotli for shipping (`web_brotli_missing`).
 4. Dependencies: a native-only crate or feature reachable in the wasm graph is refused with its
@@ -539,6 +540,9 @@ first_playable_mib = 40
 Keys: `startup_wasm_mib`, `first_playable_mib`, `complete_content_mib`, `initial_memory_mib`,
 `maximum_memory_mib`. The 8 KiB bootstrap limit cannot be raised.
 
+For the default values and the other limits of a browser build, see
+[Browser build budgets](../user-guide/web-budgets.md).
+
 ### Hosting
 
 Serve over HTTPS (localhost is fine for tests). `host/_headers` and `host/nginx.conf` give the
@@ -547,7 +551,8 @@ headers: `application/wasm` for `.wasm`, the original type plus `Content-Encodin
 `immutable` only under `packs/`. Open `host/diagnostics.html` on the real host to see what it
 sends and whether the page is cross-origin isolated. The threaded variant and its
 COOP/COEP headers arrive with the threads phase (W07); until then the manifest records
-`threaded` as absent and the bootstrap loads `single`.
+`threaded` as absent and the bootstrap loads `single`. A package with a scene (`[web.page]`) sends the
+isolation headers already: [Page packs](web-page-pack.md#serve-it).
 
 ### Error codes
 
@@ -558,8 +563,9 @@ COOP/COEP headers arrive with the threads phase (W07); until then the manifest r
 | `web_option_unsupported` | a native-only option, or `--skip-wasm-opt` on another platform |
 | `web_optimizer_required` | `--skip-wasm-opt` with `--profile shipping` |
 | `web_output_exists` | the output exists and is not a browser package |
-| `web_assets_unsupported` | the project has source assets (assets phase not landed) |
-| `web_config_invalid` | `[web]` in `Regia.toml` has an unknown key, a zero/oversized budget or a non-origin endpoint |
+| `web_assets_unsupported` | the project has source assets and no `[web.page]` that names cooked files |
+| `web_config_invalid` | `[web]` in `Regia.toml` has an unknown key, a zero/oversized budget, a non-origin endpoint or a bad `[web.page]` |
+| `web_page_pack_missing`, `web_page_scene_missing`, `web_page_invalid` | a page pack's cooked file, scene or startup item is missing or unreadable ([Page packs](web-page-pack.md#error-codes)) |
 | `web_cdylib_missing` | no `cdylib` library target, or cargo produced no wasm |
 | `web_bindgen_version` | wasm-bindgen differs from the workspace lock |
 | `web_optimizer_missing` | no `wasm-opt` found |
@@ -591,6 +597,7 @@ packager's host-independent flags, never raw host `RUSTFLAGS`.
 Shipping packaging starts the staged entry in headless Chromium before publishing.
 Provide `REGIA_HEADLESS_CHROME` or `chromium` on `PATH`; the temporary browser profile
 is discarded. `host/browser-smoke.txt` records the browser version and startup result.
+The game can read its own manifest and page pack during this check.
 This software startup check supplements the real fixture's 120-tick acceptance;
 it does not establish hardware performance. A browser failure leaves the previous
 package intact.

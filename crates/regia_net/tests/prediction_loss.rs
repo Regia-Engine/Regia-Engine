@@ -30,10 +30,19 @@ impl NetGame for Game {
 
 const SERVER: u16 = 7777;
 const TICK_HZ: u32 = 60;
+/// Default per-packet jitter each way on the internet profiles, milliseconds.
+const JITTER_MS: u64 = 20;
+/// Wider per-packet jitter each way, milliseconds: enough to spread a four-packet connect train on
+/// a fast random-loss link so the passive capacity reading falls under a 256-byte input stream and
+/// the standing-queue gate (ADR-16164) must hold the uplink trim back.
+const HIGH_JITTER_MS: u64 = 40;
 /// Client steps before the measured frames, milliseconds.
 const STEP_MS: u64 = 5;
 /// Encoded input size, bytes (a craft's throttle, aim and fire keys).
 const INPUT_BYTES: usize = 20;
+/// A large input, bytes, whose encoding is past the size whose repeats a queued connect caps (an
+/// order with a list of units, or a seat that sends a short history of its own inputs).
+const LARGE_INPUT_BYTES: usize = 256;
 /// The server sends each client a state every this many ticks.
 const STATE_EVERY: u64 = 3;
 /// State message size, bytes (a two-craft match's delta).
@@ -105,6 +114,9 @@ struct Outcome {
     dropped: u64,
     connected: bool,
     lead: u64,
+    /// The first client's input sends whose passive capacity reading alone read the send as over
+    /// the uplink's share (`NetClient::uplink_trims_unconfirmed`, ADR-16164).
+    trims_unconfirmed: u64,
 }
 
 struct Sim {
@@ -119,17 +131,18 @@ struct Sim {
     newest_state: Option<u64>,
     streak: u64,
     join_missing: u64,
+    input_bytes: usize,
 }
 
 impl Sim {
-    fn new(rtt_ms: u64, loss: f64) -> Self {
+    fn new(rtt_ms: u64, loss: f64, redundancy: usize, input_bytes: usize, jitter_ms: u64) -> Self {
         let net = LoopbackNet::new();
         let server = NetServer::with_secret(
             net.bind(addr(SERVER)).expect("bind"),
             ServerConfig {
                 crypto: CryptoMode::Auto,
                 tick_rate_hz: TICK_HZ,
-                conditioner: conditioner(110, loss, rtt_ms / 2, 20),
+                conditioner: conditioner(110, loss, rtt_ms / 2, jitter_ms),
                 ..ServerConfig::default()
             },
             [7; 32],
@@ -141,8 +154,8 @@ impl Sim {
                     addr(SERVER),
                     ClientConfig {
                         crypto: CryptoMode::Auto,
-                        input_redundancy: 6,
-                        conditioner: conditioner(211 + k, loss, rtt_ms / 2, 20),
+                        input_redundancy: redundancy,
+                        conditioner: conditioner(211 + k, loss, rtt_ms / 2, jitter_ms),
                         ..ClientConfig::default()
                     },
                     &(),
@@ -162,6 +175,7 @@ impl Sim {
             newest_state: None,
             streak: 0,
             join_missing: 0,
+            input_bytes,
         }
     }
 
@@ -213,7 +227,7 @@ impl Sim {
                     o.max_due = o.max_due.max(due.end - due.start);
                 }
                 for tick in due {
-                    if client.send_input(tick, stamped(tick, INPUT_BYTES)).is_ok() && k == 0 {
+                    if client.send_input(tick, stamped(tick, self.input_bytes)).is_ok() && k == 0 {
                         self.newest_sent = Some(self.newest_sent.map_or(tick, |n| n.max(tick)));
                         self.first_sent.get_or_insert(tick);
                     }
@@ -275,7 +289,34 @@ impl Sim {
 }
 
 fn run(rtt_ms: u64, loss_pct: u32) -> Outcome {
-    let mut sim = Sim::new(rtt_ms, f64::from(loss_pct) / 100.0);
+    run_with(rtt_ms, loss_pct, 6)
+}
+
+/// [`run`] with a client `input_redundancy` of `redundancy`.
+fn run_with(rtt_ms: u64, loss_pct: u32, redundancy: usize) -> Outcome {
+    run_sized(rtt_ms, loss_pct, redundancy, INPUT_BYTES)
+}
+
+/// [`run_with`] with inputs of `input_bytes`.
+fn run_sized(rtt_ms: u64, loss_pct: u32, redundancy: usize, input_bytes: usize) -> Outcome {
+    run_jittered(rtt_ms, loss_pct, redundancy, input_bytes, JITTER_MS)
+}
+
+/// [`run_sized`] with per-packet jitter of `jitter_ms` each way.
+fn run_jittered(
+    rtt_ms: u64,
+    loss_pct: u32,
+    redundancy: usize,
+    input_bytes: usize,
+    jitter_ms: u64,
+) -> Outcome {
+    let mut sim = Sim::new(
+        rtt_ms,
+        f64::from(loss_pct) / 100.0,
+        redundancy,
+        input_bytes,
+        jitter_ms,
+    );
     let mut out = Outcome::default();
     // Connect (within 6 s), then five seconds before the frames.
     let mut now = 0u64;
@@ -311,6 +352,7 @@ fn run(rtt_ms: u64, loss_pct: u32) -> Outcome {
     out.dropped = sim.clients[0].status().link.map_or(0, |s| s.unreliable_dropped);
     out.connected = sim.clients[0].is_connected();
     out.lead = sim.clients[0].input_lead_ticks();
+    out.trims_unconfirmed = sim.clients[0].uplink_trims_unconfirmed();
     out
 }
 
@@ -361,5 +403,159 @@ fn prediction_holds_under_random_loss() {
         failures.is_empty(),
         "the prediction lost ticks:\n{}",
         failures.join("\n")
+    );
+}
+
+/// Heavier random loss, 5, 10 and 20 % each way, on a 60 and a 120 ms round trip, with a game's
+/// redundancy of 6 and with the default: at most one tick in a thousand steps without the
+/// client's own input (an input rides in enough datagrams for a residual loss of 0.1 %), never a
+/// wrong one, no forward resync, and no state the prediction cannot place (ADR-16146).
+#[test]
+fn prediction_holds_under_heavy_random_loss() {
+    let mut failures = Vec::new();
+    for redundancy in [6, regia_net::tick::MAX_BUNDLE_INPUTS] {
+        for rtt in [60, 120] {
+            for loss in [5, 10, 20] {
+                let o = run_with(rtt, loss, redundancy);
+                println!(
+                    "prediction-heavy-loss redundancy={redundancy} rtt={rtt} loss={loss}% connected={} dropped={} join_missing={} ticks={} missing={} wrong={} worst_streak={} resyncs={} states={} ahead={} behind={} max_lag={} clock_error={} max_due={} lead={}",
+                    o.connected,
+                    o.dropped,
+                    o.join_missing,
+                    o.ticks,
+                    o.missing,
+                    o.wrong,
+                    o.worst_streak,
+                    o.resyncs,
+                    o.states,
+                    o.ahead,
+                    o.behind,
+                    o.max_lag,
+                    o.max_clock_error,
+                    o.max_due,
+                    o.lead
+                );
+                if !o.connected
+                    || o.ticks == 0
+                    || o.missing * 1_000 > o.ticks
+                    || o.wrong > 0
+                    || o.resyncs > 0
+                    || o.states == 0
+                    || o.ahead > 0
+                    || o.behind > 0
+                {
+                    failures.push(format!("redundancy={redundancy} rtt={rtt} loss={loss}%: {o:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "the prediction lost ticks under heavy loss:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The rows of 256-byte inputs that miss a bar at the default [`JITTER_MS`]: the light rows (1-3 %
+/// loss) may lose no input at the join or after it, the heavy rows at most one tick in a thousand,
+/// and no row a wrong input or a resync. Returns those failures and the sum over the rows of the
+/// first client's `uplink_trims_unconfirmed`.
+fn large_input_failures(rows: impl IntoIterator<Item = (u64, u32, usize)>) -> (Vec<String>, u64) {
+    large_input_failures_with_jitter(rows, JITTER_MS)
+}
+
+/// [`large_input_failures`] with `jitter_ms` of per-packet jitter each way.
+fn large_input_failures_with_jitter(
+    rows: impl IntoIterator<Item = (u64, u32, usize)>,
+    jitter_ms: u64,
+) -> (Vec<String>, u64) {
+    let mut failures = Vec::new();
+    let mut unconfirmed = 0;
+    for (rtt, loss, redundancy) in rows {
+        let o = run_jittered(rtt, loss, redundancy, LARGE_INPUT_BYTES, jitter_ms);
+        println!(
+            "prediction-large-input redundancy={redundancy} rtt={rtt} jitter={jitter_ms} loss={loss}% connected={} join_missing={} ticks={} missing={} wrong={} worst_streak={} resyncs={} lead={} trims_unconfirmed={}",
+            o.connected,
+            o.join_missing,
+            o.ticks,
+            o.missing,
+            o.wrong,
+            o.worst_streak,
+            o.resyncs,
+            o.lead,
+            o.trims_unconfirmed
+        );
+        let light = loss <= 3;
+        if !o.connected
+            || o.ticks == 0
+            || (light && (o.join_missing > 0 || o.missing > 0))
+            || o.missing * 1_000 > o.ticks
+            || o.wrong > 0
+            || o.resyncs > 0
+        {
+            failures.push(format!(
+                "redundancy={redundancy} rtt={rtt} jitter={jitter_ms} loss={loss}%: {o:?}"
+            ));
+        }
+        unconfirmed += o.trims_unconfirmed;
+    }
+    (failures, unconfirmed)
+}
+
+/// The heavy rows of the large-input sweep at `loss` % each way: 60 and 120 ms, redundancy 6
+/// and the default.
+fn heavy_large_rows(loss: &'static [u32]) -> impl Iterator<Item = (u64, u32, usize)> {
+    [6, regia_net::tick::MAX_BUNDLE_INPUTS]
+        .into_iter()
+        .flat_map(move |r| {
+            [60, 120]
+                .into_iter()
+                .flat_map(move |rtt| loss.iter().map(move |&l| (rtt, l, r)))
+        })
+}
+
+/// Large inputs keep their redundancy under random loss: with 256-byte inputs, the light rows
+/// (1-3 % loss, 60, 120 and 200 ms) lose no input at the join or after it, and the 5 and 10 %
+/// rows (60 and 120 ms, redundancy 6 and the default) at most one tick in a thousand.
+#[test]
+fn prediction_holds_under_random_loss_with_large_inputs() {
+    let light = [60, 120, 200]
+        .into_iter()
+        .flat_map(|rtt| [1, 2, 3].map(|loss| (rtt, loss, 6)));
+    let (failures, _) = large_input_failures(light.chain(heavy_large_rows(&[5, 10])));
+    assert!(
+        failures.is_empty(),
+        "large inputs lost ticks under random loss:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The 20 % rows of the large-input sweep, held to the same bar. On a random-loss link with no
+/// bottleneck, per-packet jitter spreads a pair of small input datagrams, so a passive pair alone
+/// reads a capacity under the send rate of 256-byte inputs and the uplink trim (ADR-11160 (4))
+/// would send each input once. On the 20 ms jitter rows the connect train's own dispersion keeps
+/// the reading at the path's rate (ADR-16242). At [`HIGH_JITTER_MS`] jitter the connect train
+/// spreads too, so the passive dispersion reading falls under the send rate with no standing
+/// queue; the ADR-16164 gate holds the trim back so no tick goes missing.
+#[test]
+fn prediction_holds_under_twenty_percent_loss_with_large_inputs() {
+    let (failures, _) = large_input_failures(heavy_large_rows(&[20]));
+    assert!(
+        failures.is_empty(),
+        "large inputs lost ticks at 20 % random loss:\n{}",
+        failures.join("\n")
+    );
+    let (high_jitter_failures, unconfirmed) =
+        large_input_failures_with_jitter(heavy_large_rows(&[20]), HIGH_JITTER_MS);
+    assert!(
+        high_jitter_failures.is_empty(),
+        "large inputs lost ticks at 20 % random loss with {HIGH_JITTER_MS} ms jitter:\n{}",
+        high_jitter_failures.join("\n")
+    );
+    // The ADR-16164 rule acted on the wider-jitter rows: a reading under the send rate came with
+    // no standing queue, and holding the trim back kept those rows within the loss bar.
+    assert!(
+        unconfirmed > 0,
+        "no unconfirmed capacity reading on the {HIGH_JITTER_MS} ms jitter 20 % rows"
     );
 }

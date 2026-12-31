@@ -1451,6 +1451,40 @@ fn templates_load_from_files_and_reload_when_changed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A template replaced twice by files of the same size and modification time reloads both times.
+#[test]
+fn two_replaces_with_one_modification_time_both_reload() {
+    let dir = regia_test_utils::unique_temp_dir("spatial-query-same-mtime");
+    let path = dir.join("ring.spatialquery.ron");
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let save = |radius: f32| {
+        let tmp = dir.join("ring.saving");
+        std::fs::write(
+            &tmp,
+            text("Point", &format!("Ring(radius: {radius:.1}, count: 1)"), "", ""),
+        )
+        .expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.set_modified(when))
+            .expect("time");
+        std::fs::rename(&tmp, &path).expect("replace");
+    };
+    let mut app = app();
+    let asker = spawn_at(&mut app, Vec3::ZERO);
+    manager(&mut app).asset_root = dir.clone();
+    for radius in [1.0, 2.0, 3.0] {
+        save(radius);
+        let found = run(&mut app, SpatialQueryRequest::new("ring.spatialquery.ron", asker));
+        assert!(
+            close(found.items[0].position, Vec3::new(radius, 0.0, 0.0)),
+            "radius {radius}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Geometry tests not covered above: InsideZone, TagMatch, Clearance, Route, Snap.
 #[test]
 fn inside_zone_exact_and_bounds() {
@@ -2210,4 +2244,53 @@ fn pick_all_with_zero_survivors_reports_a_real_reason_on_the_blackboard() {
         "the reason must not name the status it failed on"
     );
     assert!(text.contains("no item"), "a real reason, got {text}");
+}
+
+/// The pairs one test compares for one item are the product of two anchor lists: past the limit the
+/// query fails before it builds them.
+#[test]
+fn a_test_with_too_many_pairs_fails_the_query() {
+    let mut app = physics_app();
+    let asker = spawn_at(&mut app, Vec3::ZERO);
+    for i in 0..300 {
+        let x = i as f32;
+        spawn_tagged(&mut app, Vec3::new(x, 0.0, 5.0), "many");
+        if i < 20 {
+            spawn_tagged(&mut app, Vec3::new(x, 0.0, 9.0), "few");
+        }
+    }
+    let many = r#"Entity(tag: "many")"#;
+    let few = r#"Between(Entity(tag: "few"), Entity(tag: "few"))"#;
+    // A candidate height keeps the anchor per item instead of resolved once.
+    for (test, ok) in [
+        (
+            format!(
+                r#"Facing(id: "t", purpose: Filter, a: Between({many}, {many}), b: Forward(Asker), min: -2.0)"#
+            ),
+            false,
+        ),
+        (
+            format!(r#"Facing(id: "t", purpose: Filter, a: {few}, b: {few}, min: -2.0)"#),
+            false,
+        ),
+        (
+            format!(
+                r#"Facing(id: "t", purpose: Filter, a: {few}, b: Between({many}, Candidate()), min: -2.0)"#
+            ),
+            false,
+        ),
+        (
+            format!(r#"Cast(id: "t", purpose: Filter, from: {many}, to: {many}, want_hit: false)"#),
+            false,
+        ),
+        (
+            format!(r#"Facing(id: "t", purpose: Filter, a: {few}, b: Forward(Asker), min: -2.0)"#),
+            true,
+        ),
+    ] {
+        register(&mut app, &text("Point", "AtAnchor(anchor: Asker)", &test, ""));
+        let result = run(&mut app, all(asker));
+        let want = (!ok).then_some("sq_too_many_items");
+        assert_eq!(result.code, want, "{test}: {:?}", result.status);
+    }
 }

@@ -106,6 +106,36 @@ fn aec_with_delay_estimation_and_residual_suppression_allocates_nothing() {
     assert_eq!(aec.stats().blocks, (frames * 2) as u64);
 }
 
+/// `strong` noise suppression at every profile rate: the constructor prepares the network's
+/// transforms, so no voice frame allocates, the first included.
+#[cfg(feature = "voice-denoise-rnn")]
+#[test]
+fn strong_adds_no_allocation_per_frame() {
+    use regia_audio::voice_chat::{NoiseSuppression, ProcessingChain};
+    for rate in [16_000u32, 24_000, 48_000] {
+        let frame = (rate / 50) as usize;
+        let mut chain = ProcessingChain::new(
+            ProcessingSettings {
+                noise_suppression: NoiseSuppression::Strong,
+                ..ProcessingSettings::default()
+            },
+            rate,
+        );
+        assert_eq!(chain.active_noise_suppression(), NoiseSuppression::Strong);
+        let mut rng = Pcg32::new(5);
+        let mut audio: Vec<f32> = (0..frame * 100)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1)
+            .collect();
+        let before = allocations();
+        for f in audio.chunks_mut(frame) {
+            chain.process(f);
+        }
+        let allocs = allocations() - before;
+        assert_eq!(allocs, 0, "{rate} Hz: 100 frames allocated {allocs} times");
+        assert_eq!(chain.stats().stages[2].frames, 100);
+    }
+}
+
 #[test]
 fn bus_tap_push_and_resample_allocates_nothing_in_steady_state() {
     let settings = VoiceChatSettings {
@@ -135,5 +165,46 @@ fn bus_tap_push_and_resample_allocates_nothing_in_steady_state() {
     assert_eq!(
         allocs, 0,
         "120 steady bus-tap resampled drains allocated {allocs} times"
+    );
+}
+
+/// KIF-0405: steady-state parked speaker energy sampling and periodic ranking allocate nothing.
+#[test]
+fn kib_media_voice_lifecycle_parked_energy_sampling_allocates_nothing() {
+    let settings = VoiceChatSettings {
+        deterministic: true,
+        quality: VoiceQuality::Narrow,
+        max_mixed_speakers: 2,
+        ..VoiceChatSettings::default()
+    };
+    let mut session = match VoiceChatSession::new(settings, VoiceChatUserSettings::default()) {
+        Ok(session) => session,
+        Err(error) => panic!("session: {error}"),
+    };
+    session.set_output_tap(true);
+    if let Err(error) = session.set_channel(1, Some(true), Some(true), None) {
+        panic!("join: {error}");
+    }
+    session.set_fake_speaker(1, Some(TestSource::sine(220.0, -12.0)));
+    session.set_fake_speaker(2, Some(TestSource::sine(330.0, -12.0)));
+    // Parked speakers at lower/equal level whose packets are sampled on the bounded cadence.
+    session.set_fake_speaker(3, Some(TestSource::sine(440.0, -24.0)));
+    session.set_fake_speaker(4, Some(TestSource::sine(550.0, -18.0)));
+    for _ in 0..40 {
+        session.tick(false);
+        session.acknowledge_output();
+    }
+    assert!(session.speaker(3).is_some_and(|s| s.is_parked()));
+    assert!(session.speaker(4).is_some_and(|s| s.is_parked()));
+
+    let before = allocations();
+    for _ in 0..100 {
+        session.tick(false);
+        session.acknowledge_output();
+    }
+    let allocs = allocations() - before;
+    assert_eq!(
+        allocs, 0,
+        "100 steady frames with parked energy sampling allocated {allocs} times"
     );
 }

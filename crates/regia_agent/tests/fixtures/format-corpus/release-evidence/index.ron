@@ -1,0 +1,11 @@
+(
+    format: "release-evidence",
+    entries: [
+        (
+            version: 1,
+            file: "v1.json",
+            origin: "frozen from the registry fixture: docs/formats/release-evidence.example.json (the writer output, checked by regia_release_chunks the_evidence_example_is_what_the_writer_writes), ADR-16774",
+            exercises: "the current version: what regia release evidence record writes today must stay readable",
+        ),
+    ],
+)

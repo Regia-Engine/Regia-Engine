@@ -9,12 +9,18 @@ use serde_json::{Value, json};
 /// Apple's supported Rust targets, device then Simulator.
 pub const TARGETS: [&str; 2] = ["aarch64-apple-ios", "aarch64-apple-ios-sim"];
 /// Runtime crates whose warnings are errors in IOS-01.
-pub const LINT_PACKAGES: [&str; 6] = [
+pub const LINT_PACKAGES: [&str; 12] = [
     "regia_platform",
     "regia_input",
     "regia_audio",
     "regia_render",
     "regia_agent",
+    "regia_agent_content",
+    "regia_agent_core",
+    "regia_agent_play",
+    "regia_agent_render",
+    "regia_agent_sim",
+    "regia_agent_world",
     "regia",
 ];
 
@@ -34,7 +40,13 @@ pub fn supported_package(name: &str) -> bool {
     crate::layers::layer_of(name).is_some_and(|layer| layer.is_runtime())
         && !matches!(
             name,
-            "regia_steam" | "regia_dlss" | "regia_xess" | "regia_dylib" | "regia_xr" | "regia_media"
+            "regia_steam"
+                | "regia_dlss"
+                | "regia_xess"
+                | "regia_dylib"
+                | "regia_dylib_platform"
+                | "regia_xr"
+                | "regia_media"
         )
 }
 
@@ -132,6 +144,7 @@ mod tests {
             "regia_xr",
             "regia_media",
             "regia_dylib",
+            "regia_dylib_platform",
             "hello_window",
             "unknown",
         ] {

@@ -683,7 +683,7 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
             panel.attachment = Attachment::Pie;
         }
         ui.add(
-            egui::TextEdit::singleline(&mut panel.project_dir)
+            crate::controls::floor_singleline(ui, &mut panel.project_dir)
                 .hint_text(tr!(
                     "ed-ui-inspector-project-dir-of-a-running",
                     "project dir of a running game"
@@ -718,9 +718,11 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
             ));
     });
     if let Some(e) = &panel.error {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            e,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
     let mut pie_source;
@@ -765,10 +767,12 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
     work.refresh(source, now, false);
     ui.ctx()
         .request_repaint_after(Duration::from_secs_f64(1.0 / work.model.refresh_hz()));
-    ui.add(egui::TextEdit::singleline(&mut work.model.search).hint_text(tr!(
-        "ed-ui-inspector-search-kind-name-text-class",
-        "search kind, name, text, class, id"
-    )));
+    ui.add(
+        crate::controls::floor_singleline(ui, &mut work.model.search).hint_text(tr!(
+            "ed-ui-inspector-search-kind-name-text-class",
+            "search kind, name, text, class, id"
+        )),
+    );
     let mut clicked = None;
     let mut toggled = None;
     let mut picked_on_map = None;
@@ -789,7 +793,13 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
                     ui.horizontal(|ui| {
                         ui.add_space(row.depth as f32 * 12.0);
                         if row.has_children {
-                            if ui.small_button(if row.expanded { "v" } else { ">" }).clicked() {
+                            if ui
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    if row.expanded { "v" } else { ">" },
+                                ))
+                                .clicked()
+                            {
                                 toggled = Some(row.id);
                             }
                         } else {
@@ -1062,10 +1072,12 @@ fn live_controls(
     {
         panel.live_value = value.to_string();
     }
-    ui.add(egui::TextEdit::singleline(&mut panel.live_value).hint_text(tr!(
-        "ed-ui-inspector-json-value-for-the-live",
-        "JSON value for the live field"
-    )));
+    ui.add(
+        crate::controls::floor_singleline(ui, &mut panel.live_value).hint_text(tr!(
+            "ed-ui-inspector-json-value-for-the-live",
+            "JSON value for the live field"
+        )),
+    );
     let apply = ui.button(tr!("ed-ui-inspector-apply-live-edit", "Apply live edit"));
     #[cfg(test)]
     ui.data_mut(|d| d.insert_temp(egui::Id::new("ui-inspector-apply-id"), apply.id));
@@ -1318,7 +1330,10 @@ fn last_click_bar(ui: &mut egui::Ui, answer: Option<&Value>) -> Option<u64> {
         let click = answer.map(|a| &a["click"]).filter(|c| c["alive"] == true);
         if let Some(node) = click.and_then(|c| c["node"].as_u64())
             && ui
-                .small_button(tr!("ed-ui-inspector-select-clicked", "Select"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-ui-inspector-select-clicked", "Select"),
+                ))
                 .on_hover_text(tr!(
                     "ed-ui-inspector-select-clicked-hint",
                     "Select the last clicked control in the tree"

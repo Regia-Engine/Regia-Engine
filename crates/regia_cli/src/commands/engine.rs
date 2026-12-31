@@ -112,6 +112,7 @@ fn engine_json() -> Value {
     let release = engine_checkout().and_then(|root| distribution::read_release(&root).ok());
     json!({
         "version": engine_version::CURRENT.to_string(),
+        "snapshot_tag": engine_version::SNAPSHOT_TAG,
         "line": engine_version::CURRENT.line().to_string(),
         "oldest_upgradable_line": OLDEST_UPGRADABLE_LINE.to_string(),
         "release_lines": RELEASE_LINES.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -120,14 +121,17 @@ fn engine_json() -> Value {
 }
 
 #[cfg(test)]
+use regia_project_upgrade::engine::requirement_json;
+#[cfg(test)]
 use regia_project_upgrade::engine::source_version;
-pub use regia_project_upgrade::engine::{JSON_SCHEMA, pin_json, requirement_json, status_problem};
+pub use regia_project_upgrade::engine::{JSON_SCHEMA, pin_json, project_json, status_problem};
 
 fn info(args: &InfoArgs) -> Result<()> {
     let mut problems = Vec::new();
     let engine = engine_version::CURRENT;
     eprintln!(
-        "engine {engine} (line {}; upgrades from {} on)",
+        "engine {} (line {}; upgrades from {} on)",
+        engine_version::VERSION_TEXT,
         engine.line(),
         OLDEST_UPGRADABLE_LINE
     );
@@ -135,6 +139,7 @@ fn info(args: &InfoArgs) -> Result<()> {
     let has_manifest = regia_core::brand::is_project_root(&args.project);
     let project = if has_manifest || args.project.join("Cargo.toml").is_file() {
         let mut section = json!({ "dir": args.project.display().to_string(), "engine": null });
+        let pin = read_pin(&args.project);
         if has_manifest {
             match read_requirement(&args.project) {
                 Ok(requirement) => {
@@ -145,13 +150,14 @@ fn info(args: &InfoArgs) -> Result<()> {
                         requirement.map_or("unset".to_string(), |r| r.minimum.to_string()),
                         status.code()
                     );
-                    section["engine"] = requirement_json(requirement.as_ref(), &status);
+                    section["engine"] =
+                        project_json(&args.project, pin.as_ref().ok(), requirement.as_ref(), &status);
                     problems.extend(status_problem(&status));
                 }
                 Err(err) => problems.push(err.into()),
             }
         }
-        match read_pin(&args.project) {
+        match pin {
             Ok(pin) => {
                 let (doc, found) = pin_json(&args.project, &pin, engine);
                 for source in pin.sources(&args.project) {

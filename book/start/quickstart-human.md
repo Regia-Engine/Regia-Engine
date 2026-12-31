@@ -9,9 +9,10 @@ can follow [Set up with your AI assistant](assistant-setup.md) instead of typing
 term from another tool has a different name here, the [Glossary](glossary.md) maps it to the Regia
 Engine name.
 
-## 1. Build the tools
+## 1. Get the tools
 
-From the engine folder (the unpacked release, or a git checkout):
+Either [download the ready-made programs](install.md#download-the-ready-made-programs) and skip to step 2, or
+build them from the engine folder (a git checkout, or an unpacked engine archive):
 
 ```console
 $ cargo build --release -p regia_cli -p regia_editor
@@ -39,6 +40,17 @@ $ cd my_game
 `blank`: an empty game plugin and a startup level with two entities. Other templates are
 `--template first_person`, `third_person`, `top_down`, `quick` and `net-game`. The table and the
 naming rules are in [Your first project](../getting-started.md).
+
+`regia new` with no name asks six questions in order: template, gameplay, starter content,
+platforms, agent seat and name. Enter takes the default shown in brackets (First Person, starter
+content on, this computer's platform, agent seat `assist`, `My Game`). The same choices are flags:
+`--gameplay`, `--starter on|off`, `--platforms linux,android` and `--seat drive|assist|off`.
+
+In the editor, the project browser's New project wizard asks the same questions on three pages:
+pick a template card (Left and Right move, Enter picks; **More** shows Top Down and Net Game), set
+the options (each has a **Learn more** link), then name the project, choose its folder and press
+**Create project**. The editor opens the new project's startup level.
+[Project creation](../agents/project-creation.md) describes every choice.
 
 ## 3. Run it
 

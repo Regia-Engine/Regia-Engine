@@ -248,6 +248,100 @@ Garment layers and reaction torque (ADR-2425): a cooked asset's `layer` map puts
 (`ClothSolver::set_layers`; inner layers push outer layers, never the reverse), and with `reaction: true` the body
 under the cloth also receives the torque of the contact impulses about its center of mass.
 
+## Garment files
+
+`.garment.ron` describes a garment made of several cloth layers: a tunic under a coat, the stitches between them, a
+padded trim, the body colliders, and what each LOD asks for (`docs/formats/garment.md`). The Cloth panel of the editor
+edits and previews it.
+
+### A garment on a character
+
+`GarmentSim` puts a garment on an entity. It follows the nearest `SkinnedMesh` up the parents, or the ragdoll that
+drives that skeleton, so it stays on through an animation, a fall and getting up again:
+
+```rust
+use std::sync::Arc;
+
+use regia::ecs::prelude::*;
+use regia::physics::cloth::garment::lod::GarmentAsset;
+use regia_framework::cloth::garment::GarmentSim;
+
+fn dress(commands: &mut Commands, character: Entity, coat: Arc<GarmentAsset>) {
+    let mut sim = GarmentSim::new(coat);
+    sim.skinned_mesh = Some(character); // or make the garment a child of the character
+    commands.spawn(sim);
+}
+```
+
+A level stores a `GarmentSimSource` with the path of the file. The entity's own `MeshRenderer` shows the garment; a
+child named after a layer shows that layer with its own material. In the editor, Play loads the file from the
+project by itself. There is no cooked garment file yet, so a shipped game cooks its garments in code with
+`GarmentAsset::cook` and adds them with `GarmentLibrary::insert`.
+
+Capsules and spheres with `ClothBodyProxy` on the character keep the cloth out of the body, as they do for other cloth;
+the garment file names the ones it uses. It can also bring its own body shapes and a body mesh.
+
+A garment runs on one of three solvers: a trained network on the graphics device, the CPU solver, or none, in which case
+it only follows the skeleton. The engine takes the best one that the device, the distance to the camera and two budgets
+allow: `LearnedClothBudget` for the graphics device and `ClothBudget` for the CPU. Each change sends a
+`ClothFallbackChanged` message with the reason ([list](../agents/garments.md#why-a-garment-runs-on-another-solver)). The
+engine ships no trained network, so without one of your own a garment runs on the CPU solver.
+
+Garments are for show. They do not push bodies, and network snapshots and saves do not hold them.
+
+`samples/physics_lab` has a crew that walks in trousers and jackets while one of them falls.
+
+### Reading and previewing one in code
+
+```rust
+use regia::physics::cloth::{GarmentError, GarmentSource};
+
+fn canonical_garment(text: &str) -> Result<String, GarmentError> {
+    let garment = GarmentSource::from_ron_str(text)?; // refuses unknown fields and values out of range
+    garment.to_ron_string()                           // checks again, then writes the canonical text
+}
+```
+
+An error has a stable code such as `garment_bad_stitch` (`GarmentError::code`) and names the layer, stitch or field.
+
+`ClothPreview` runs a garment outside a game, for an editor or an exporter: no `World`, no renderer. Give it the sim
+mesh of each layer, the body's skeleton and colliders, then a pose per fixed step, and read the positions back into
+your own buffer. `GarmentSim` steps the same type, so the results are the same bits.
+
+```rust
+use regia::core::math::Vec3;
+use regia::physics::cloth::asset::SimMeshInput;
+use regia::physics::cloth::garment::build::{BodyPose, CookedGarment};
+use regia::physics::cloth::preview::{ClothPreview, PreviewBody};
+use regia::physics::cloth::GarmentSource;
+
+fn simulate(
+    garment: &GarmentSource,
+    meshes: &[SimMeshInput],
+    body: PreviewBody,
+    poses: &[BodyPose],
+) -> Result<Vec<Vec3>, Box<dyn std::error::Error>> {
+    let cooked = CookedGarment::cook(garment, meshes, body.skeleton.as_ref())?;
+    let mut preview = ClothPreview::new(cooked, body)?;
+    if let Some(first) = poses.first() {
+        preview.reset(first)?; // starts at rest in the first pose
+    }
+    let mut positions = vec![Vec3::ZERO; preview.particle_count()];
+    for pose in poses {
+        preview.set_pose(pose)?;
+        preview.step(1.0 / 60.0)?;
+        preview.positions(&mut positions)?;
+    }
+    Ok(positions)
+}
+```
+
+Material values in a garment have physical units: `docs/formats/garment.md` says how to get them from a fabric's
+Young's modulus, bending rigidity, or the springs of another tool. Agents call the same preview with
+`physics.cloth_preview` ([Cloth and ropes (agents)](../agents/cloth.md#garment-preview)).
+
+`regia upgrade-project` lists garment files with the other formats.
+
 ## Scene wind and the Cloth panel
 
 Cloth placed with `ClothSim` (or `ClothSimSource` in a level) moves with the scene wind: when the scene has a

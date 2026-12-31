@@ -3,9 +3,10 @@
 //! bearer token in `<project>/.regia/agent/token` (mode 0600 on Unix).
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::owner_only::refuse_linked_agent_dir;
+pub use crate::owner_only::{prepare_dir, write_owner_only, write_owner_only_os};
 use crate::protocol::Endpoint;
 
 /// Directory holding `endpoint.json` and `token` for a project. `REGIA_AGENT_DIR`, when set and
@@ -51,6 +52,37 @@ fn advertise_dir_with(
     }
 }
 
+/// Selects an editor reader's advertisement outside its project, even when its user data
+/// directory has been redirected below the project. The private directory is created by
+/// `prepare_dir` before publishing the token.
+pub(crate) fn reader_dir(project: Option<&Path>, data: Option<PathBuf>) -> Option<PathBuf> {
+    let root = match project {
+        Some(path) => Some(path.canonicalize().ok()?),
+        None => None,
+    };
+    let outside = |path: &Path| {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        root.as_ref().is_none_or(|root| {
+            let existing = path.ancestors().find(|part| part.symlink_metadata().is_ok());
+            existing
+                .and_then(|part| part.canonicalize().ok())
+                .is_some_and(|part| !part.starts_with(root))
+        })
+    };
+    data.map(|logs| logs.with_file_name("agent").join(std::process::id().to_string()))
+        .filter(|dir| outside(dir))
+        .or_else(|| {
+            let dir = std::env::temp_dir().join(format!("regia-agent-{}", uuid::Uuid::new_v4()));
+            outside(&dir).then_some(dir)
+        })
+}
+
 /// Finds the project directory: an explicit setting, else `REGIA_PROJECT_DIR`, else the nearest
 /// ancestor of the current directory that contains `Regia.toml`, else `None` (the caller then uses
 /// the per-user data directory).
@@ -94,142 +126,18 @@ pub fn write(dir: &Path, endpoint: &Endpoint, token: &str) -> std::io::Result<()
     )
 }
 
-/// Whether `dir`, or the project state folder that holds it, is a symbolic link (a Windows junction
-/// counts). A project is often a cloned repository, and git stores links: `.regia/agent -> ~/.config/x`
-/// would put the token and the audit log in the link's target, with the renames below replacing
-/// files there. A link above the state folder is the user's own layout and is not looked at.
-fn linked_agent_dir(dir: &Path) -> bool {
-    let is_link = |path: &Path| {
-        path.symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-    };
-    is_link(dir)
-        || dir.parent().is_some_and(|parent| {
-            parent.file_name().is_some_and(|name| {
-                name == regia_core::brand::PROJECT_STATE_DIR
-                    || name == regia_core::brand::LEGACY_PROJECT_STATE_DIR
-            }) && is_link(parent)
-        })
-}
-
-fn refuse_linked_agent_dir(dir: &Path) -> std::io::Result<()> {
-    if linked_agent_dir(dir) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{}: the agent folder must not be a symbolic link", dir.display()),
-        ));
-    }
-    Ok(())
-}
-
-/// Creates the agent directory (owner-only on Unix, its parents keep the umask), refusing one that
-/// is, or lies in a state folder that is, a symbolic link. Nothing is created through a refused
-/// link. Every writer of the folder calls this first, so the mode holds whichever one runs first.
-///
-/// # Errors
-/// [`std::io::ErrorKind::InvalidInput`] for a link, or the IO error of creating the folders.
-pub fn prepare_dir(dir: &Path) -> std::io::Result<()> {
+/// Updates the advertised address after a trusted listener rebind without changing its token.
+pub(crate) fn update_url(dir: &Path, url: &str) -> std::io::Result<()> {
     refuse_linked_agent_dir(dir)?;
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-    };
-    #[cfg(not(unix))]
-    let builder = fs::DirBuilder::new();
-    match builder.create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
-        Err(e) => return Err(e),
-    }
-    Ok(())
-}
-
-/// Creates `path` exclusively (it must not exist) for writing, readable by its owner only: mode
-/// 0600 on Unix; on Windows a DACL naming only this account, `SYSTEM` and `Administrators`, set at
-/// creation so the file never carries its folder's inherited entries (`BUILTIN\Users`,
-/// `Authenticated Users`; ADR-5489). Other targets create a plain file.
-pub(crate) fn create_owner_only(path: &Path) -> std::io::Result<fs::File> {
-    #[cfg(windows)]
-    {
-        regia_net::private_file::create_private(path)
-    }
-    #[cfg(not(windows))]
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(path)
-    }
-}
-
-/// Writes `dir/name` through `dir/name.<pid>.tmp` (created exclusively and owner-only: mode 0600
-/// on Unix, an owner-only DACL on Windows) and a rename, which replaces whatever `name` was (a
-/// symlink included) instead of following it. The rename keeps the temp file's DACL on Windows.
-///
-/// Public for other owner-only secrets of `.regia/agent/` (the `regia mcp --http` token, ADR-2346).
-///
-/// # Errors
-/// IO errors creating, writing or renaming the file.
-pub fn write_owner_only(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    write_owner_only_os(dir, std::ffi::OsStr::new(name), bytes)
-}
-
-/// [`write_owner_only`] for a file name that is not guaranteed to be UTF-8 (a recording
-/// path taken from the command line, for example). The temporary sibling is built as an
-/// [`std::ffi::OsString`], so non-UTF-8 names round-trip unchanged.
-///
-/// # Errors
-/// IO errors creating, writing or renaming the file.
-pub fn write_owner_only_os(dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> std::io::Result<()> {
-    refuse_linked_agent_dir(dir)?;
-    write_replacing(dir, name, bytes)
-}
-
-/// The temp-file-and-rename write of [`write_owner_only_os`] without its agent-folder link check,
-/// for files a user places anywhere (a DCC feed recording, ADR-5597): a user's folder may well be,
-/// or sit under, a symbolic link. A link planted at the temporary name is still replaced, never
-/// followed.
-///
-/// # Errors
-/// IO errors creating, writing or renaming the file.
-pub(crate) fn write_replacing(dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp_name = name.to_os_string();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = dir.join(tmp_name);
-    // A leftover from a crashed run (or a planted link) is removed, not opened: `remove_file`
-    // unlinks a symlink itself.
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let mut file = create_owner_only(&tmp)?;
-    let written = (|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Through the descriptor: the umask may have cleared bits of the creation mode.
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
-    drop(file);
-    let renamed = written.and_then(|()| fs::rename(&tmp, dir.join(name)));
-    if renamed.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    renamed
+    let bytes =
+        regia_core::project_path::read_regular_capped(&dir.join("endpoint.json"), MAX_ENDPOINT_BYTES)?;
+    let mut endpoint: Endpoint = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+    endpoint.url = url.into();
+    write_owner_only(
+        dir,
+        "endpoint.json",
+        &serde_json::to_vec_pretty(&endpoint).map_err(std::io::Error::other)?,
+    )
 }
 
 /// Whether `url` is a plain `ws://` URL to the loopback address `127.0.0.1` (the only host the
@@ -281,18 +189,28 @@ pub fn read(dir: &Path) -> std::io::Result<(Endpoint, String)> {
 /// Largest `endpoint.json` a client reads.
 const MAX_ENDPOINT_BYTES: u64 = 64 * 1024;
 /// Longest token a client reads, and more than any token this engine mints.
-const MAX_TOKEN_BYTES: u64 = 256;
+pub(crate) const MAX_TOKEN_BYTES: u64 = 256;
 
 /// The token file: at most [`MAX_TOKEN_BYTES`] of `[A-Za-z0-9_-]` around optional whitespace.
 fn read_token(dir: &Path) -> std::io::Result<String> {
+    read_named_token(dir, "token")
+}
+
+/// Reads the setup-created assistant credential without following links or unbounded files.
+pub fn read_assistant_token(dir: &Path) -> std::io::Result<String> {
+    refuse_linked_agent_dir(dir)?;
+    read_named_token(dir, "assistant-token")
+}
+
+fn read_named_token(dir: &Path, name: &str) -> std::io::Result<String> {
     let bad = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{}: not an agent token", dir.join("token").display()),
+            format!("{}: not an agent token", dir.join(name).display()),
         )
     };
     let bytes =
-        regia_core::project_path::read_regular_capped(&dir.join("token"), MAX_TOKEN_BYTES).map_err(|e| {
+        regia_core::project_path::read_regular_capped(&dir.join(name), MAX_TOKEN_BYTES).map_err(|e| {
             if e.kind() == std::io::ErrorKind::InvalidData {
                 bad()
             } else {
@@ -358,7 +276,7 @@ pub fn write_socket(dir: &Path, address: &str) -> std::io::Result<()> {
 /// fallback directory a server of `dir` binds in when `<dir>/agent.sock` is too long for the
 /// platform's socket path limit. Both sides are compared resolved: on macOS `/var` is a link to
 /// `/private/var`, and a client that spelled the project one way while the app spelled it the
-/// other refused every advertisement (ADR-7335).
+/// other refused every advertisement (ADR-7335). The socket's own entry must not be a link.
 ///
 /// # Errors
 ///
@@ -382,12 +300,25 @@ pub fn read_socket(dir: &Path) -> std::io::Result<Option<String>> {
     if !valid_socket_address(address, cfg!(windows)) {
         return Err(bad());
     }
-    #[cfg(all(unix, not(target_os = "android")))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     {
         let socket = Path::new(address);
+        // A server binds the socket itself. A link in its place (a cloned project can carry one)
+        // would lead the token to a listener outside the folder checked below.
+        if socket
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(bad());
+        }
         let parent = fs::canonicalize(socket.parent().ok_or_else(bad)?).map_err(|_| bad())?;
         let inside = fs::canonicalize(dir).is_ok_and(|dir| dir == parent);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
         let inside = inside
             || crate::platform::fallback_socket_dir(dir)
                 .and_then(|fallback| fs::canonicalize(fallback).ok())
@@ -796,7 +727,7 @@ mod tests {
     /// lexical "inside the agent dir" check would refuse a valid advertisement (`not a local
     /// transport address`). The check compares resolved paths: one directory under two spellings
     /// is accepted, a socket in another real directory is still refused.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
     #[test]
     fn a_socket_advertisement_matches_the_agent_dir_under_any_spelling() {
         let base = regia_test_utils::unique_temp_dir("endpoint-spelling");
@@ -930,5 +861,24 @@ mod tests {
             "an empty override is ignored"
         );
         assert_eq!(advertise_dir_with(None, None, || None), None);
+    }
+
+    /// The advertised socket is a socket, never a link: a link in the agent folder would hand the
+    /// bearer token to whatever listens at its target.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_socket_advertisement_that_names_a_link_is_refused() {
+        let base = regia_test_utils::unique_temp_dir("endpoint-sock-link");
+        let (agent, outside) = (base.join("agent"), base.join("outside"));
+        prepare_dir(&agent).expect("agent dir");
+        fs::create_dir_all(&outside).expect("outside");
+        let target = outside.join("other.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&target).expect("listener");
+        let address = agent.join("agent.sock");
+        std::os::unix::fs::symlink(&target, &address).expect("link");
+        write_socket(&agent, address.to_str().expect("utf-8")).expect("advertised");
+        let err = read_socket(&agent).expect_err("the address is a link");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -20,7 +20,7 @@ use regia_ecs::prelude::Entity;
 use regia_physics::capture::{
     CaptureChannels, PhysicsCapture, RAPIER_SUPPORTED, StepInfo, StepObserver, StepView, draw_sphere,
 };
-use regia_physics::{Collider, ColliderShape, PhysicsPlugin, PhysicsWorld, RigidBody};
+use regia_physics::{Collider, ColliderShape, PhysicsPlugin, PhysicsSettings, PhysicsWorld, RigidBody};
 use regia_scene::Transform;
 
 const HZ: f64 = 60.0;
@@ -290,4 +290,66 @@ fn channels_respected() {
         log.iter().all(|c| c.user.as_ref().is_none_or(|u| u.is_empty())),
         "a draw made while USER was off reached an observer"
     );
+}
+
+/// The joint channel reports the impulse the solver used: a box hanging from a fixed anchor pulls
+/// with its weight every step.
+#[test]
+fn a_loaded_joint_reports_its_impulse() {
+    struct Impulses(Arc<Mutex<Vec<f32>>>);
+    impl StepObserver for Impulses {
+        fn channels(&self) -> CaptureChannels {
+            CaptureChannels::JOINTS
+        }
+        fn on_step(&mut self, _: &StepInfo, view: &StepView<'_>) {
+            let mut out = self.0.lock().expect("impulses");
+            if let Some(joints) = view.joints() {
+                joints.for_each(|j| out.push(j.impulse));
+            }
+        }
+    }
+    let _serial = serial();
+    let mut app = physics_app();
+    let anchor = body(
+        &mut app,
+        RigidBody::static_body(),
+        Vec3::splat(0.1),
+        Vec3::new(0.0, 5.0, 0.0),
+    );
+    let hanging = body(
+        &mut app,
+        RigidBody {
+            can_sleep: false,
+            ..RigidBody::dynamic()
+        },
+        Vec3::splat(0.5),
+        Vec3::new(0.0, 4.0, 0.0),
+    );
+    app.world_mut().entity_mut(hanging).insert(regia_physics::Joint {
+        kind: regia_physics::JointKind::Fixed,
+        connected: anchor,
+        anchor: Vec3::new(0.0, 1.0, 0.0),
+        ..regia_physics::Joint::default()
+    });
+    for _ in 0..60 {
+        app.update();
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    app.world_mut()
+        .resource_mut::<PhysicsCapture>()
+        .attach(Box::new(Impulses(Arc::clone(&seen))));
+    for _ in 0..3 {
+        app.update();
+    }
+    let seen = seen.lock().expect("impulses");
+    assert_eq!(seen.len(), 3);
+    // The weight of one cubic metre at the default density of 1, over the step's last substep.
+    let substeps = app.world().resource::<PhysicsSettings>().solver_iterations;
+    let expected = 9.81 / HZ as f32 / substeps as f32;
+    for impulse in seen.iter() {
+        assert!(
+            (impulse - expected).abs() < 0.1 * expected,
+            "{impulse} vs {expected}"
+        );
+    }
 }

@@ -41,7 +41,7 @@ fn grass_height(xz: vec2<f32>) -> f32 {
     // Square maps (depth.y == map.y) keep the historical expression. A rectangle
     // maps Z through the depth lane, the same split as `terrain.wgsl` `sample_coord`.
     var s = (xz + vec2<f32>(params.map.x)) / params.map.y * params.map.zw;
-    if (params.depth.y != params.map.y) {
+    if (params.depth.y != params.map.y || params.depth.x != params.map.x) {
         s = (xz + vec2<f32>(params.map.x, params.depth.x)) / vec2<f32>(params.map.y, params.depth.y) * params.map.zw;
     }
     let dims = vec2<i32>(params.map.zw) + vec2<i32>(1);
@@ -89,7 +89,7 @@ fn grass_eval(gp: GrassPatch, k: u32) -> GrassEval {
     let half = params.map.x;
     var outside = false;
     var uv = vec2<f32>(0.0);
-    if (params.depth.y != params.map.y) {
+    if (params.depth.y != params.map.y || params.depth.x != params.map.x) {
         let lo = vec2<f32>(-half, -params.depth.x);
         let hi = vec2<f32>(params.map.y - half, params.depth.y - params.depth.x);
         outside = any(cand.xz < lo) || any(cand.xz >= hi);

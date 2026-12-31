@@ -10,8 +10,9 @@
 //! 1. **Phase 1** (compute): every depth-prepass instance takes the frustum test and the
 //!    conservative Hi-Z sphere test (ADR-1238) against *last frame's* pyramid, projected with the
 //!    view-projection that pyramid was built with. The survivors draw into the depth buffer, with
-//!    one `multi_draw_indexed_indirect` per instanced batch (an instance count of 0 or 1 per
-//!    command, so the batch keeps its instance order).
+//!    `multi_draw_indexed_indirect` over the instanced batches (an instance count of 0 or 1 per
+//!    command, so a batch keeps its instance order). Opaque neighbours in one mesh buffer share
+//!    a multi-draw (`crate::submission`).
 //! 2. The pyramid is rebuilt from that depth.
 //! 3. **Phase 2** (compute): the instances phase 1 skipped are tested against the new pyramid
 //!    with this frame's matrix, and the survivors draw in a second depth pass.
@@ -48,7 +49,8 @@ pub struct PrepassOcclusionStats {
     /// drawn in phase 1. A rigid morph keeps its rest sphere plus `morph.inflate` and is culled
     /// with it, so it is not counted here.
     pub unbounded: u32,
-    /// Instanced batches: one indirect multi-draw per batch and phase.
+    /// Instanced batches. Each phase draws them indirectly; opaque neighbours in one mesh buffer
+    /// share a multi-draw.
     pub batches: u32,
     /// Frames that culled their prepass in two phases since the renderer was made.
     pub frames: u64,

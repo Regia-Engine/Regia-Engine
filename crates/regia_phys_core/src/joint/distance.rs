@@ -122,6 +122,9 @@ impl DistanceJoint {
         ];
         if !finite.iter().all(|x| x.is_finite())
             || def.length <= 0.0
+            || def.hertz < 0.0
+            || def.damping_ratio < 0.0
+            || def.max_motor_force < 0.0
             || def.lower_spring_force > def.upper_spring_force
         {
             return Err(JointError::InvalidDef);

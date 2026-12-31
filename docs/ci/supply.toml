@@ -1,0 +1,21 @@
+# Allowlist of `cargo xtask check-supply` (docs/specs/21-tooling-and-packaging.md § 10, ADR-16852).
+# A row covers the findings of one rule in one file whose line contains `text`. A row that matches
+# nothing is stale and fails the check.
+
+[[allow]]
+path = "crates/regia_cli/src/commands/package_appimage.rs"
+rule = "installer-script"
+text = "\"#!/bin/sh"
+reason = "AppRun, the entry point an AppImage must have: it starts the packaged program as the user who opened it; nothing runs at install time"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/editor_launcher.rs"
+rule = "installer-script"
+text = "\"#!/bin/sh"
+reason = "the launcher in the user's own bin folder: one `exec` of the editor, written by a command the user ran; nothing runs at install time"
+
+[[allow]]
+path = "crates/regia_asset_pipeline/src/precommit.rs"
+rule = "installer-script"
+text = "\"#!/bin/sh"
+reason = "the git pre-commit hook of the user's project: git runs hooks as scripts; written on request and part of no package"

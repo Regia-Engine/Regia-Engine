@@ -95,6 +95,25 @@ both participants when a pair's contact force crosses a collider's `contact_forc
 - To test dynamics (settling, stacking), pause and step first: `play.pause` then
   `play.step { "frames": 120 }`, then raycast to check where things landed.
 
+## Textbook accuracy checks
+
+`crates/regia_physics/tests/textbook.rs` compares the solvers with closed-form mechanics. Use the same
+numbers when you judge a scene of your own; a larger error usually means a setting, not a rounding.
+
+| Check | Expected | Tolerance |
+|---|---|---|
+| Solid sphere rolling down a ramp of 5 to 30 degrees for 2 s, friction 0.8, 60 and 120 Hz | `v^2 = v0^2 + 10/7 g h` | 1 % on speed, slip under 1 % of speed |
+| The same sphere without friction | `v^2 = v0^2 + 2 g h` | 0.5 % on speed |
+| 2 m cloth strip hung over a 1.6 m span | Sag of a catenary, 0.531 m | 4 % at 4 substeps, 1.5 % at 8 and 16; 8 against 16 within 1 % |
+| Soft body set down on a floor, 8 against 16 substeps | Same height and width | 1.5 %; volume models keep their volume within 0.1 % |
+| Cloth and soft bodies, 600 steps with no input, 4 to 16 substeps | Kinetic plus gravitational energy never above its start | None on the total; 0.5 % of weight times 1 m between successive 60-step peaks |
+
+- A sphere rolls because of contact friction alone. A `Collider` has no rolling-resistance setting, so set
+  `angular_damping` on the `RigidBody` when a ball should slow down on level ground.
+- Early in a descent the ball lags the formula (2.4 % after half a second on a 5 degree ramp): measure after it has
+  dropped at least 0.1 m.
+- Sand has its own checks: see [terrain sand](terrain-sand.md).
+
 ## Prediction with rewind
 
 The rapier-backed world cannot be rewound. Client-side prediction with rewind runs on a Physics v2
@@ -113,8 +132,12 @@ world through the `PhysicsPrediction` resource: see
     "ccd_bodies": 0,
     "colliders": 22, "sensors": 0, "query_only_shapes": 0,
     "complex_query_shapes": 0, "joints": 0, "contact_pairs": 35,
+    "articulations": 0, "articulation_links": 0, "articulation_rows": 0,
     "steps": 1200, "last_step_ms": 0.08,
+    "step_times_ms": { "sync": 0.002, "broadphase": 0.01, "narrowphase": 0.03,
+      "solver": 0.02, "finalize": 0.01, "events": 0.001, "write_back": 0.004 },
     "non_finite_inputs": 0, "events_last_frame": 2,
+    "queries_last_frame": 600, "query_batches_last_frame": 1, "query_ms_last_frame": 0.21,
     "solver_iterations": 4, "ccd_substeps": 1,
     "digest": "9c1e0b7d44a2f310",
     "steps_last_frame": 1, "step_lengths_ms_last_frame": [16.666667],
@@ -125,6 +148,12 @@ world through the `PhysicsPrediction` resource: see
 - `query_only_shapes` counts colliders with `role` `QueryOnly`; `complex_query_shapes` counts
   colliders whose `query_shape` is in use (one out of bounds is skipped and not counted).
   `colliders` counts each collider once, without its query shape.
+- `articulations` counts the trees of links that the core solves in joint coordinates,
+  `articulation_links` their links and `articulation_rows` their generalized rows (one per joint
+  degree of freedom: a hinge or slider adds one, a ball joint three, a free root six). Every
+  link is also a dynamic body, so it is counted in `bodies` and `dynamic` and it sleeps and wakes
+  with the rest of its tree. The legacy `rapier` backend reports zero for all three. More in
+  [Articulation links in the world](phys-core.md#articulation-links-in-the-world).
 - `awake` / `sleeping` count dynamic bodies only. A settled pile should be all
   `sleeping`: asleep bodies cost no solver time. A pile that never sleeps is
   jittering. Check stacking with `play.step`, then `physics.stats`.
@@ -134,9 +163,15 @@ world through the `PhysicsPrediction` resource: see
   a script, a deserialized scene or a networked value is writing NaN or infinity. Find
   the writer, fix it at the source — the guard keeps the world alive, it does not make
   the value meaningful.
-- `last_step_ms` is the wall time of the last rapier step alone. Sync and write-back are
-  not included; the frame profile has those. Use it to compare scene sizes, not as a
-  budget check.
+- `last_step_ms` is the wall time of the last backend step alone. The component sync before it
+  and the write-back after it are not included; the frame profile has those. Use it to compare
+  scene sizes, not as a budget check.
+- `step_times_ms` splits that step: `sync` (changes handed to the core), `broadphase` (pair
+  search, contact creation and removal), `narrowphase` (contact updates), `solver`, `finalize`
+  (final poses, continuous collision, sleeping) and `events`. `write_back` is the copy of poses
+  and velocities to the components after the step, on top of `last_step_ms`. The legacy
+  `rapier` backend fills only `write_back`. How to act on the split:
+  [Step execution](#step-execution-mode-and-workers).
 - `digest` is a 64-bit hash of every body's pose, velocities and sleep flag, bit-exact,
   in 16 hex digits. Two runs of the same build with the same inputs have the same digest
   at the same `steps`. To check that a scene replays deterministically, reset or reload
@@ -145,6 +180,10 @@ world through the `PhysicsPrediction` resource: see
   code.
 - `events_last_frame` counts the physics messages (every kind) the fixed steps of the last
   completed frame delivered. A frame that ran no fixed step reports 0.
+- `queries_last_frame` counts the scene queries (ray casts, shape casts, overlaps and the rest) of
+  the last completed frame. Each query of a batch counts, and `query_batches_last_frame` counts the
+  batch calls. `query_ms_last_frame` is the time callers spent in them. Many queries with few batches
+  is the sign to switch to batch calls: see [Queries for many units](many-unit-queries.md).
 - `solver_iterations` and `ccd_substeps` echo `PhysicsSettings`. Raise
   `solver_iterations` (default 4) for tall stacks, long chains and large mass ratios.
   Raise `ccd_substeps` (default 1) so a fast CCD body keeps the rest of its motion after
@@ -262,6 +301,34 @@ With the frame three times longer than a 16.7 ms step, `steps_last_frame` is 3 a
 `max_substeps` and `dropped_time_ms_total` grows. `physics.settings {}` reads the settings
 without changing them; `{ "step_policy": "fixed" }` goes back to the default.
 
+## Step execution: mode and workers
+
+`physics.settings` also reads and sets how one step executes (ADR-16071). None of these settings
+changes a step's result on one binary: `physics.stats` `digest` stays the same.
+
+- `mode`: `"strict"` (the default) steps on one thread and is bit-identical on every target.
+  `"fast"` may use worker threads and wider vectors, and is not promised to match across
+  targets. A lockstep build (`physics-cross-platform-determinism`) answers `UNSUPPORTED`
+  (`F0011`, reason `lockstep_requires_strict`) to `"fast"`.
+- `workers` (0 to 64): threads of a fast step, the calling thread included. 0 (the default)
+  picks automatically: the compute pool up to a fixed cap on desktop, 1 on phones and tablets.
+  Strict always uses 1. `resolved_workers` in the answer is what the step asks for.
+- `min_parallel_collisions` and `min_parallel_contacts`: the fewest awake contacts for which
+  contact updates use the workers, and the fewest solver contacts for which the solver does. A
+  smaller step runs that part inline, because waking workers costs more than it saves.
+
+```json
+physics.settings { "mode": "fast", "workers": 4 }
+→ { "step_policy": "fixed", "max_substeps": 5, "fixed_hz": 60.0, "lockstep": false,
+    "mode": "fast", "workers": 4, "resolved_workers": 4,
+    "min_parallel_collisions": 2048, "min_parallel_contacts": 4096 }
+```
+
+To speed up a slow step, read `step_times_ms` first. Workers help `narrowphase` and `solver`
+only. A large `narrowphase` with few contacts points at detailed static meshes: use simpler
+collision shapes. A large `finalize` points at many `ccd` bodies. Many `awake` bodies that should
+be at rest point at a pile that never settles. A call with one bad value changes nothing.
+
 ## Events: order across steps
 
 A slow frame runs several fixed steps (a 20 fps frame runs three 60 Hz steps). Every physics
@@ -333,6 +400,7 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 physics.stats
+physics.settings { "mode": "fast", "workers": 4 }
 physics.settings { "step_policy": { "even_split": { "max_step_ms": 20 } }, "max_substeps": 4 }
 physics.events { "since_step": 0, "kinds": ["trigger_enter", "trigger_exit"] }
 physics.sleep_events { "since_step": 0 }

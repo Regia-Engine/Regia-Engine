@@ -514,11 +514,13 @@ impl AabbTree {
             if best_cost <= lower_cost1 && best_cost <= lower_cost2 {
                 break;
             }
-            if lower_cost1 == lower_cost2 && !leaf1 {
+            if lower_cost1 == lower_cost2 && !leaf1 && !leaf2 {
                 lower_cost1 = (center(box1) - center_d).length_squared();
                 lower_cost2 = (center(box2) - center_d).length_squared();
             }
-            if lower_cost1 < lower_cost2 && !leaf1 {
+            // A leaf has no children to visit: with costs past the f32 range the comparison alone
+            // could pick it.
+            if !leaf1 && (leaf2 || lower_cost1 < lower_cost2) {
                 index = child1;
                 area_base = area1;
                 direct_cost = direct_cost1;
@@ -1515,6 +1517,41 @@ mod tests {
         t.rebuild(true);
         let fresh = t.area_ratio();
         assert!(fresh > 0.0 && churned > 0.0);
+        assert_eq!(t.validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod huge_box_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    fn cube(center: Vec3, half: f32) -> Aabb {
+        Aabb {
+            lower: center - Vec3::new(half, half, half),
+            upper: center + Vec3::new(half, half, half),
+        }
+    }
+
+    #[test]
+    fn huge_box_insert_does_not_panic_in_find_best_sibling() {
+        let mut t = AabbTree::new();
+        let id0 = t.create_proxy(cube(Vec3::ZERO, 0.5), 1, 0, false);
+        let _id1 = t.create_proxy(cube(Vec3::ZERO, 0.5), 1, 1, false);
+        t.destroy_proxy(id0);
+        // Reuses proxy_id 0 at node 3 (child2 of root).
+        let _id0_reused = t.create_proxy(cube(Vec3::new(100.0, 100.0, 100.0), 0.5), 1, 2, false);
+        // Turns node 2 (child1 of root) internal while node 3 stays leaf with proxy_id 0.
+        let _id2 = t.create_proxy(cube(Vec3::new(0.1, 0.1, 0.1), 0.5), 1, 3, false);
+        // Finite box whose perimeter overflows f32 to +inf; panics out-of-bounds before fix.
+        let _id3 = t.create_proxy(
+            Aabb {
+                lower: Vec3::ZERO,
+                upper: Vec3::new(1e20, 1e20, 1e20),
+            },
+            1,
+            4,
+            false,
+        );
         assert_eq!(t.validate(), Ok(()));
     }
 }

@@ -170,7 +170,7 @@ pub struct Created {
 
 /// A table value of a TOML file, when the file parses.
 fn toml_file(path: &Path) -> Option<toml::Value> {
-    toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    toml::from_str(&regia_core::regular_file::read_to_string(path).ok()?).ok()
 }
 
 fn preview_of(dir: &Path) -> Option<PathBuf> {
@@ -194,7 +194,7 @@ fn child_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// The first paragraph line of a `README.md` that is not a heading.
 fn readme_summary(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("README.md")).ok()?;
+    let text = regia_core::regular_file::read_to_string(dir.join("README.md")).ok()?;
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('#'))
@@ -399,6 +399,7 @@ pub fn create(sample: &Sample, parent: &Path, name: Option<&str>) -> Result<Crea
             name: name.to_owned(),
             template: tail.to_owned(),
             parent: parent.to_path_buf(),
+            ..Default::default()
         })
         .map_err(|err| match err {
             crate::scaffold::NewProjectError::BadName(_) => {
@@ -555,36 +556,15 @@ pub fn open_window(world: &mut World, id: Option<&str>) {
     }
 }
 
-/// The picture of a sample, decoded once and kept in egui's memory; `None` when it did not decode.
-#[derive(Clone)]
-struct PreviewTexture(Option<egui::TextureHandle>);
-
 const PREVIEW_POINTS: f32 = 64.0;
 
-fn preview_texture(ctx: &egui::Context, source: &Path) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new(("sample-preview", source));
-    if let Some(PreviewTexture(texture)) = ctx.data(|d| d.get_temp::<PreviewTexture>(id)) {
-        return texture;
-    }
-    let texture = crate::thumb_cache::make_texture_thumb(source, 128)
-        .ok()
-        .map(|rgba| {
-            ctx.load_texture(
-                format!("sample-preview:{}", source.display()),
-                egui::ColorImage::from_rgba_unmultiplied([128, 128], &rgba),
-                egui::TextureOptions::LINEAR,
-            )
-        });
-    ctx.data_mut(|d| d.insert_temp(id, PreviewTexture(texture.clone())));
-    texture
-}
-
-/// Draws a sample's picture, or its kind letter when it has none.
+/// Draws a sample's picture, or its first letter when it has none (or not yet: a background thread
+/// decodes it).
 fn draw_preview(ui: &mut egui::Ui, sample: &Sample) {
     match sample
         .preview
         .as_deref()
-        .and_then(|src| preview_texture(ui.ctx(), src))
+        .and_then(|src| crate::picture_loader::picture(ui.ctx(), src))
     {
         Some(texture) => {
             ui.add(
@@ -708,7 +688,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-samples-browser-folder", "Folder"));
-                let field = ui.text_edit_singleline(&mut state.folder);
+                let field = ui.add(crate::controls::floor_singleline(ui, &mut state.folder));
                 crate::a11y_audit::name(
                     field.clone(),
                     egui::WidgetType::TextEdit,
@@ -728,10 +708,12 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
             });
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-samples-browser-name", "Name"));
-                let field = ui.add(egui::TextEdit::singleline(&mut state.name).hint_text(tr!(
-                    "ed-samples-browser-the-sample-s-own-name",
-                    "the sample's own name"
-                )));
+                let field = ui.add(
+                    crate::controls::floor_singleline(ui, &mut state.name).hint_text(tr!(
+                        "ed-samples-browser-the-sample-s-own-name",
+                        "the sample's own name"
+                    )),
+                );
                 crate::a11y_audit::name(
                     field.clone(),
                     egui::WidgetType::TextEdit,
@@ -808,7 +790,7 @@ pub fn extension_samples_section(
     ui.strong(tr!("ed-samples-browser-samples", "Samples"));
     ui.horizontal(|ui| {
         ui.label(tr!("ed-samples-browser-copy-into", "Copy into"));
-        let field = ui.text_edit_singleline(folder);
+        let field = ui.add(crate::controls::floor_singleline(ui, folder));
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,

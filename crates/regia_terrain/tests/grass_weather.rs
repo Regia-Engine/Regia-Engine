@@ -298,6 +298,9 @@ fn the_dry_blade_source_has_none_of_the_weather() {
         assert!(!dry.contains(name), "the dry draw holds `{name}`");
         assert!(full.contains(name), "the weather draw lacks `{name}`");
     }
+    // The blades' own draw never takes the ground's far field tint (ADR-16655).
+    let blades = regia_terrain::gpu::without_grass_far(&dry);
+    assert!(!blades.contains("grass_far"), "the blade draw holds the far tint");
     assert!(dry.contains("let albedo = in.albedo;"));
     assert!(dry.contains("let rough = clamp(cls.base.w, 0.04, 1.0);"));
 }

@@ -11,19 +11,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rapier3d::dynamics::{RigidBodyBuilder, RigidBodyHandle};
-use rapier3d::geometry::ColliderBuilder;
 use regia_app::prelude::*;
 use regia_app::{App, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
-use regia_physics::convert::to_rapier_vec3;
 use regia_physics::destruction::{
     Authority, BoxGrid, BreakKind, ChunkState, DestructibleAsset, DestructibleId, DestructiblePose,
     Destruction, DestructionImpact, DestructionMaterial, DestructionPhysics, DestructionPlugin,
     DestructionWorld, DetachCause, GridSupport, ImpactHit, ImpactSettings, add_fixed_box, step_standalone,
 };
 use regia_physics::vehicle::{Vehicle, VehicleConfig, VehicleInput};
-use regia_physics::{PhysicsPlugin, PhysicsWorld};
+use regia_physics::{BodyDescriptor, BodyHandle, ColliderDescriptor, PhysicsPlugin, PhysicsWorld};
 
 const DT: f32 = 1.0 / 60.0;
 const GRAVITY: [f32; 3] = [0.0, -9.81, 0.0];
@@ -83,19 +80,13 @@ impl Scene {
         self.world.instance(id).expect("instance").bond_damage().to_vec()
     }
 
-    fn add_box(&mut self, centre: [f32; 3], half: f32, mass: f32) -> RigidBodyHandle {
-        let body = self.physics.bodies.insert(
-            RigidBodyBuilder::dynamic()
-                .translation(to_rapier_vec3(Vec3::from_array(centre)))
-                .build(),
-        );
-        let PhysicsWorld {
-            bodies, colliders, ..
-        } = &mut self.physics;
-        colliders.insert_with_parent(
-            ColliderBuilder::cuboid(half, half, half).mass(mass).build(),
-            body,
-            bodies,
+    fn add_box(&mut self, centre: [f32; 3], half: f32, mass: f32) -> BodyHandle {
+        let body = self
+            .physics
+            .spawn_body(&BodyDescriptor::dynamic().with_translation(Vec3::from_array(centre)));
+        self.physics.spawn_collider(
+            &ColliderDescriptor::cuboid(half, half, half).with_mass(mass),
+            Some(body),
         );
         body
     }
@@ -261,10 +252,11 @@ fn crash(authority: Authority, enabled: bool) -> Crash {
     let mut hits = Vec::new();
     drive(&mut scene, &mut car, 120, &mut hits);
     assert!(hits.is_empty(), "settling hits nothing");
-    let chassis = car.chassis().to_handle();
-    let rb = scene.physics.bodies.get_mut(chassis).expect("chassis");
-    rb.enable_ccd(true);
-    rb.set_linvel(to_rapier_vec3(Vec3::new(0.0, 0.0, -CRASH_SPEED)), true);
+    let chassis = car.chassis();
+    scene.physics.set_body_ccd(chassis, true);
+    scene
+        .physics
+        .set_body_linear_velocity(chassis, Vec3::new(0.0, 0.0, -CRASH_SPEED), true);
     drive(&mut scene, &mut car, 120, &mut hits);
     Crash { scene, id, hits }
 }
@@ -510,18 +502,10 @@ fn the_plugin_converts_after_the_physics_step() {
             )
             .expect("define");
         add_fixed_box(&mut physics, [0.0, -0.5, 0.0], [50.0, 0.5, 50.0]);
-        let body = physics.bodies.insert(
-            RigidBodyBuilder::dynamic()
-                .translation(to_rapier_vec3(Vec3::new(-0.5, 9.0, 0.0)))
-                .build(),
-        );
-        let PhysicsWorld {
-            bodies, colliders, ..
-        } = &mut physics;
-        colliders.insert_with_parent(
-            ColliderBuilder::cuboid(0.2, 0.2, 0.2).mass(50.0).build(),
-            body,
-            bodies,
+        let body = physics.spawn_body(&BodyDescriptor::dynamic().with_translation(Vec3::new(-0.5, 9.0, 0.0)));
+        physics.spawn_collider(
+            &ColliderDescriptor::cuboid(0.2, 0.2, 0.2).with_mass(50.0),
+            Some(body),
         );
         world
             .resource_mut::<DestructionImpact>()

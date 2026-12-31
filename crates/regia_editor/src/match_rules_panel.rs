@@ -399,10 +399,8 @@ pub fn game_rules_row(ui: &mut egui::Ui, world: &mut World) {
                 }
             });
         if status == "custom" {
-            ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, WARN),
-                tr!("ed-match-rules-panel-custom", "⚠ custom"),
-            )
+            let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, WARN);
+            ui.colored_label(kib_status_color_1, crate::controls::status_line(crate::theme::Tone::Warn, tr!("ed-match-rules-panel-custom", "⚠ custom"),))
             .on_hover_text(tr!("ed-match-rules-panel-no-registered-rules-type-and", "{ $n }: no registered rules type and no rule set has this name; the level falls back to DefaultRules. Edit the text below to keep a custom name.", n = codes::GAME_RULES_UNREGISTERED));
         }
         if crate::agent_parity::action_button(ui, &crate::agent_parity::MATCH_RULES_OPEN_PANEL)
@@ -464,6 +462,10 @@ fn set_doc_set(world: &mut World, path: &str, set: &RuleSet) {
 }
 
 impl EditorCommand for EditRuleSet {
+    fn changes_nothing(&self) -> bool {
+        self.old == self.new
+    }
+
     fn apply(&mut self, world: &mut World) {
         set_doc_set(world, &self.path, &self.new);
     }
@@ -839,7 +841,7 @@ pub fn edit_rules_field(world: &mut World, field: &str, value: Value) -> Result<
         new: next,
         field: field.to_owned(),
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -1031,6 +1033,10 @@ fn clear_playlist_drafts(drafts: &mut BTreeMap<String, String>) {
 }
 
 impl EditorCommand for EditPlaylist {
+    fn changes_nothing(&self) -> bool {
+        self.old == self.new
+    }
+
     fn apply(&mut self, world: &mut World) {
         set_doc_playlist(world, &self.path, &self.new);
     }
@@ -1307,7 +1313,7 @@ pub fn edit_playlist(world: &mut World, op: &str, params: &Value) -> Result<bool
         new: next,
         op: op.to_owned(),
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -1842,15 +1848,19 @@ pub fn match_rules_panel(ui: &mut egui::Ui, world: &mut World) {
 fn rules_section(ui: &mut egui::Ui, world: &mut World) {
     ui.strong(tr!("ed-match-rules-panel-rule-set", "Rule set"));
     for (file, error) in load_errors(world) {
+        let kib_status_color_2 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ERROR);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ERROR),
-            tr!(
-                "ed-match-rules-panel-not-loaded-at",
-                "not loaded: { $file }: { $code } at { $path }: { $message }",
-                file = file,
-                code = error.code,
-                path = error.path,
-                message = error.message
+            kib_status_color_2,
+            crate::controls::status_line(
+                crate::theme::Tone::Error,
+                tr!(
+                    "ed-match-rules-panel-not-loaded-at",
+                    "not loaded: { $file }: { $code } at { $path }: { $message }",
+                    file = file,
+                    code = error.code,
+                    path = error.path,
+                    message = error.message
+                ),
             ),
         );
     }
@@ -1865,7 +1875,7 @@ fn rules_section(ui: &mut egui::Ui, world: &mut World) {
     let mut open = false;
     let mut discard = false;
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut input).hint_text(tr!(
+        ui.add(crate::controls::floor_singleline(ui, &mut input).hint_text(tr!(
             "ed-match-rules-panel-assets-rules-ctf-long-rules",
             "assets/rules/ctf_long.rules.ron"
         )));
@@ -1900,14 +1910,18 @@ fn rules_section(ui: &mut egui::Ui, world: &mut World) {
         return;
     };
     for error in &doc.errors {
+        let kib_status_color_3 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ERROR);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ERROR),
-            tr!(
-                "ed-match-rules-panel-error-at",
-                "error: { $code } at { $path }: { $message }",
-                code = error.code,
-                path = error.path,
-                message = error.message
+            kib_status_color_3,
+            crate::controls::status_line(
+                crate::theme::Tone::Error,
+                tr!(
+                    "ed-match-rules-panel-error-at",
+                    "error: { $code } at { $path }: { $message }",
+                    code = error.code,
+                    path = error.path,
+                    message = error.message
+                ),
             ),
         );
     }
@@ -1943,16 +1957,17 @@ fn rules_section(ui: &mut egui::Ui, world: &mut World) {
                     .iter()
                     .any(|e| e.path.contains(path.rsplit('.').next().unwrap_or("")));
                 if flagged {
+                    let kib_status_color_4 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ERROR);
                     ui.colored_label(
-                        crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ERROR),
-                        &path,
+                        kib_status_color_4,
+                        crate::controls::status_line(crate::theme::Tone::Error, &path),
                     );
                 } else {
                     ui.label(&path);
                 }
                 let text = drafts.entry(path.clone()).or_insert_with(|| value_text(&value));
                 let response = ui.add(
-                    egui::TextEdit::singleline(text)
+                    crate::controls::floor_singleline(ui, text)
                         .hint_text(tr!("ed-match-rules-panel-inherited", "inherited"))
                         .desired_width(260.0),
                 );
@@ -1990,7 +2005,7 @@ fn playlist_section(ui: &mut egui::Ui, world: &mut World) {
     let mut open = false;
     let mut discard = false;
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut input).hint_text(tr!(
+        ui.add(crate::controls::floor_singleline(ui, &mut input).hint_text(tr!(
             "ed-match-rules-panel-assets-rotation-playlist-ron",
             "assets/rotation.playlist.ron"
         )));
@@ -2144,7 +2159,7 @@ fn playlist_section(ui: &mut egui::Ui, world: &mut World) {
                         .entry(format!("playlist[{index}].{field}"))
                         .or_insert_with(|| value.clone());
                     let response = ui.add(
-                        egui::TextEdit::singleline(text)
+                        crate::controls::floor_singleline(ui, text)
                             .hint_text(hint)
                             .desired_width(width),
                     );
@@ -2153,18 +2168,31 @@ fn playlist_section(ui: &mut egui::Ui, world: &mut World) {
                     }
                 }
                 ui.horizontal(|ui| {
-                    if index > 0 && ui.small_button(tr!("ed-match-rules-panel-up", "Up")).clicked() {
+                    if index > 0
+                        && ui
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-match-rules-panel-up", "Up"),
+                            ))
+                            .clicked()
+                    {
                         op = Some(("move".into(), json!({ "from": index, "to": index - 1 })));
                     }
                     if index < last
                         && ui
-                            .small_button(tr!("ed-match-rules-panel-down", "Down"))
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-match-rules-panel-down", "Down"),
+                            ))
                             .clicked()
                     {
                         op = Some(("move".into(), json!({ "from": index, "to": index + 1 })));
                     }
                     if ui
-                        .small_button(tr!("ed-match-rules-panel-remove", "Remove"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-match-rules-panel-remove", "Remove"),
+                        ))
                         .clicked()
                     {
                         op = Some(("remove".into(), json!({ "index": index })));

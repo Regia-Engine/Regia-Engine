@@ -833,3 +833,122 @@ fn the_exchange_row_is_operable_from_the_keyboard() {
     );
     assert_eq!(data.undo_depth(), 2, "the remove and the import");
 }
+
+fn import_weapons_csv(world: &mut World, dir: &Path) -> std::path::PathBuf {
+    call(world, "editor.tables_panel_open", json!({ "path": PATH })).expect("open");
+    edit(world, json!({ "op": "remove_row", "key": "odd" })).expect("remove odd");
+    call(
+        world,
+        "editor.tables_panel_export",
+        json!({ "path": "sheets/weapons.csv" }),
+    )
+    .expect("export");
+    let source = dir.join("assets/sheets/weapons.csv");
+    call(
+        world,
+        "editor.tables_panel_import",
+        json!({ "path": "sheets/weapons.csv" }),
+    )
+    .expect("import");
+    source
+}
+
+/// A same-size edit is a change even when the modification time is put back, and identical
+/// bytes with a new modification time are not.
+#[test]
+fn kib_asset_cook_cache_table_source_digests_content() {
+    let dir = project("kib-table-digest");
+    let mut world = world_with(&dir);
+    with_loaded_table(&mut world);
+    let source = import_weapons_csv(&mut world, &dir);
+    let text = std::fs::read_to_string(&source).expect("csv");
+    let stamp = std::fs::metadata(&source)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
+    let edited = text.replacen(",30,", ",31,", 1);
+    assert_eq!(edited.len(), text.len(), "the edit keeps the file length");
+    assert_ne!(edited, text);
+    std::fs::write(&source, &edited).expect("edit");
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .expect("open")
+        .set_modified(stamp)
+        .expect("restore mtime");
+    let changed = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(
+        changed["data"]["source"]["changed"], true,
+        "a same-size edit is noticed when the modification time matches"
+    );
+    std::fs::write(&source, &text).expect("restore bytes");
+    let opened = std::fs::File::options().write(true).open(&source).expect("open");
+    opened
+        .set_modified(stamp + std::time::Duration::from_secs(30))
+        .expect("touch");
+    drop(opened);
+    let same = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(
+        same["data"]["source"]["changed"], false,
+        "identical bytes are not a change"
+    );
+}
+
+/// The file a table was imported from is still bound after the editor world is created again.
+#[test]
+fn kib_asset_cook_cache_table_source_persists_across_restart() {
+    let dir = project("kib-table-restart");
+    let mut world = world_with(&dir);
+    with_loaded_table(&mut world);
+    import_weapons_csv(&mut world, &dir);
+    drop(world);
+    let mut again = world_with(&dir);
+    with_loaded_table(&mut again);
+    call(&mut again, "editor.tables_panel_open", json!({ "path": PATH })).expect("open");
+    let got = call(&mut again, "editor.tables_panel_get", json!({})).expect("get");
+    assert!(
+        got["data"]["source"].is_object(),
+        "the source link survives an editor restart: {}",
+        got["data"]["source"]
+    );
+    assert_eq!(got["data"]["source"]["format"], "csv");
+    assert!(
+        got["data"]["source"]["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("weapons.csv")),
+        "{}",
+        got["data"]["source"]
+    );
+}
+
+/// Renaming the source file reports it missing until Import binds the new path, and that
+/// binding is what a restarted editor loads.
+#[test]
+fn kib_asset_cook_cache_table_source_rename_rebinds() {
+    let dir = project("kib-table-rename");
+    let mut world = world_with(&dir);
+    with_loaded_table(&mut world);
+    let source = import_weapons_csv(&mut world, &dir);
+    let renamed = dir.join("assets/sheets/weapons-2.csv");
+    std::fs::rename(&source, &renamed).expect("rename");
+    let missing = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(missing["data"]["source"]["missing"], true, "the old path is gone");
+    call(
+        &mut world,
+        "editor.tables_panel_import",
+        json!({ "path": "sheets/weapons-2.csv" }),
+    )
+    .expect("bind the new path");
+    drop(world);
+    let mut again = world_with(&dir);
+    with_loaded_table(&mut again);
+    call(&mut again, "editor.tables_panel_open", json!({ "path": PATH })).expect("open");
+    let got = call(&mut again, "editor.tables_panel_get", json!({})).expect("get");
+    assert!(
+        got["data"]["source"]["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("weapons-2.csv")),
+        "the renamed binding survives restart: {}",
+        got["data"]["source"]
+    );
+}

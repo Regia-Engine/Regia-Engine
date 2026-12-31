@@ -17,6 +17,8 @@ use tungstenite::http::{HeaderValue, StatusCode};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message as WsMessage, WebSocket, accept_hdr_with_config};
 
+use crate::json_depth;
+
 use super::core::{FeedCore, SessionWriter};
 use super::net::{ACCEPT_POLL, ConnectionSlot, MessageAssembler, lock, pre_hello_limits};
 use super::session::{Phase, SessionId, Transport};
@@ -564,6 +566,9 @@ fn build_text(v: &Value) -> Result<Message, WireError> {
 /// `malformed_frame`, `invalid_value`, `kind_not_supported` (mesh, texture, clip and pose are
 /// binary only), or any error of [`wire::decode`].
 pub fn parse_text(text: &str, limits: &Limits) -> Result<Message, WireError> {
+    if json_depth::nested_past(text, json_depth::MAX_JSON_DEPTH) {
+        return Err(malformed("the message nests too many arrays and objects"));
+    }
     let value: Value = serde_json::from_str(text).map_err(|e| malformed(e.to_string()))?;
     let msg = build_text(&value)?;
     let mut frame = Vec::new();

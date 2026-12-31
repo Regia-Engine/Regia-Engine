@@ -20,6 +20,10 @@ crate-type = ["rlib"]
 [features]
 # Deterministic allocation refusal for acceptance harnesses; never enable in shipping output.
 test-hooks = []
+# The opt-in WebGPU visibility path (spec 147 § 5, ADR-16978): `PlayerOptions::webvg` then asks a WebGPU
+# adapter that passes the limits gate for a device at WebGPU core limits. Off in a default player, which
+# does not link `regia_render` and reports `webvg_unavailable` when a page asks for the path.
+webvg = ["dep:regia_render"]
 
 [dependencies]
 glam = { workspace = true }
@@ -27,6 +31,7 @@ glam = { workspace = true }
 # builds without the JSON Schema validator and its `regex` (ADR-2535, measured in ADR-2541).
 regia_configurator = { path = "../regia_configurator", default-features = false }
 regia_looks = { workspace = true, features = ["viewer"] }
+regia_render = { workspace = true, optional = true }
 regia_viewer = { workspace = true }
 regia_viewer_pack = { workspace = true }
 regia_viewer_view = { workspace = true }

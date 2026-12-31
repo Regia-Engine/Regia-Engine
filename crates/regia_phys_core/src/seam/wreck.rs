@@ -34,6 +34,7 @@ impl Seam {
             self.world.destroy_body(anchor);
         }
         self.controllers.remove(slot);
+        self.controller_hulls.remove(slot);
         self.touches.retain(|&(a, b), _| a != disc.id && b != disc.id);
         // Preserve the last classification of surviving pairs, including custom hook decisions.
         if !self.kinds.is_empty() {

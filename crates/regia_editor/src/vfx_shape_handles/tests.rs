@@ -224,6 +224,32 @@ fn fx03_sphere_box_and_cone_handles_resize_in_the_object_frame() {
     );
 }
 
+/// A ring has the radius handles of a sphere and draws flat, across the object's forward axis.
+#[test]
+fn ring_handles_resize_both_radii_and_draw_flat_circles() {
+    let object = object_transform().compute_affine();
+    let at = |local: Vec3| object.transform_point3(local);
+    let ring = |min: f32, max: f32| ShapeDef::Ring {
+        radius: RangeDef { min, max },
+    };
+    let r = ring(0.2, 0.5);
+    let grips = handles_for(&r, object);
+    assert_eq!(
+        grips.iter().map(|g| g.kind).collect::<Vec<_>>(),
+        [ShapeHandleKind::RadiusMax, ShapeHandleKind::RadiusMin]
+    );
+    assert!((grips[0].handle.anchor() - at(Vec3::X * 0.5)).length() < 1e-4);
+    let v = resized(&r, object, ShapeHandleKind::RadiusMax, at(Vec3::X * 0.9));
+    assert!(v.is_some_and(|v| near(v, 0.9)), "{v:?}");
+    let v = resized(&r, object, ShapeHandleKind::RadiusMin, at(Vec3::Y * 0.8));
+    assert!(v.is_some_and(|v| near(v, 0.5)), "{v:?}");
+
+    let lines = wire_segments(&r);
+    assert_eq!(lines.len(), 2 * CIRCLE_SEGMENTS);
+    assert!(lines.iter().all(|(a, b)| near(a.z, 0.0) && near(b.z, 0.0)));
+    assert_eq!(wire_segments(&ring(0.0, 0.5)).len(), CIRCLE_SEGMENTS);
+}
+
 #[test]
 fn fx03_wireframe_follows_the_shape() {
     let segments = |shape: &ShapeDef| wire_segments(shape).len();

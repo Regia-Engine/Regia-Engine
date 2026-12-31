@@ -1781,6 +1781,42 @@ fn row_height_key(component: &str, path: &str) -> String {
     format!("{component}::{path}")
 }
 
+/// Whether `label` sits above the value. The row cannot hold the name, the diff
+/// marker and one value lane side by side.
+fn compare_label_above(ui: &egui::Ui, label: &str) -> bool {
+    let spacing = ui.spacing();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let marker = spacing.interact_size.y.min(24.0);
+    let lane = spacing.interact_size.x.max(48.0);
+    let need = 6.0 + marker + spacing.item_spacing.x + text + spacing.item_spacing.x + lane;
+    ui.available_width() < need
+}
+
+/// Draws `text` in `color` and returns its response.
+///
+/// egui does not paint a label whose rect misses the clip. The name is still
+/// added to the pass, under the same clip, so a pinned compare records the row
+/// when a stacked value or a label on its own line puts it below the fold.
+fn record_compare_text(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
+    let response = ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate());
+    if !ui.is_rect_visible(response.rect) {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        ui.painter().text(
+            response.rect.left_top(),
+            egui::Align2::LEFT_TOP,
+            text,
+            font,
+            color,
+        );
+    }
+    response
+}
+
 /// Paints one aligned comparison row with a synchronized minimum height, theme-token difference
 /// highlight, left accent bar, and non-color diff indicator (`≠`, `+`, `—`). Returns the row's
 /// natural height (points) before padding.
@@ -1834,54 +1870,72 @@ fn paint_aligned_row(
     let bar_idx = ui.painter().add(egui::Shape::Noop);
     let min_h = synced_min_h.max(ui.spacing().interact_size.y);
     let avail_w = ui.available_width().max(ui.spacing().interact_size.x * 6.0);
-    let label_w = (avail_w * 0.42).clamp(
-        ui.spacing().interact_size.x * 3.5,
-        ui.spacing().interact_size.x * 9.0,
-    );
+    let label_above = compare_label_above(ui, &row.label);
+    let label_color = if !present_on_side {
+        ui.visuals().weak_text_color()
+    } else if row.status == RowDiffStatus::Different {
+        tokens.accents.unsaved
+    } else {
+        ui.visuals().text_color()
+    };
 
     let row_out = ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let inner = ui.horizontal_top(|ui| {
-            ui.add_space(6.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(label_w, ui.spacing().interact_size.y),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    if let Some(glyph) = marker {
-                        let marker_resp =
-                            ui.add(egui::Label::new(egui::RichText::new(glyph).color(marker_color)));
-                        if let Some(tip) = marker_tip {
-                            marker_resp.on_hover_text(tip);
-                        }
-                    }
-                    let label_text = if !present_on_side {
-                        egui::RichText::new(&row.label).weak()
-                    } else if row.status == RowDiffStatus::Different {
-                        egui::RichText::new(&row.label).color(tokens.accents.unsaved)
-                    } else {
-                        egui::RichText::new(&row.label)
-                    };
-                    let label_resp = ui.add(egui::Label::new(label_text).truncate());
-                    if row.status == RowDiffStatus::Different {
-                        let other_val = if side == 0 {
-                            row.right_display.as_deref().unwrap_or("—")
-                        } else {
-                            row.left_display.as_deref().unwrap_or("—")
-                        };
-                        label_resp.on_hover_text(tr!(
-                            "ed-inspector-compare-other-value",
-                            "Other Inspector: { $value }",
-                            value = other_val
-                        ));
-                    }
-                },
-            );
+        let paint_name = |ui: &mut egui::Ui| {
+            if let Some(glyph) = marker {
+                let marker_resp = record_compare_text(ui, glyph, marker_color);
+                if let Some(tip) = marker_tip.clone() {
+                    marker_resp.on_hover_text(tip);
+                }
+            }
+            let label_resp = record_compare_text(ui, &row.label, label_color);
+            if row.status == RowDiffStatus::Different {
+                let other_val = if side == 0 {
+                    row.right_display.as_deref().unwrap_or("—")
+                } else {
+                    row.left_display.as_deref().unwrap_or("—")
+                };
+                label_resp.on_hover_text(tr!(
+                    "ed-inspector-compare-other-value",
+                    "Other Inspector: { $value }",
+                    value = other_val
+                ));
+            }
+        };
+        let inner = if label_above {
+            // The name is a line of its own, then the value uses the full width.
+            ui.spacing_mut().item_spacing.y = 2.0;
             ui.vertical(|ui| {
-                ui.set_min_height(ui.spacing().interact_size.y);
-                draw_value(ui);
-            });
-        });
-        let natural_h = inner.response.rect.height().max(ui.spacing().interact_size.y);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    paint_name(ui);
+                });
+                ui.vertical(|ui| {
+                    ui.set_min_height(ui.spacing().interact_size.y);
+                    draw_value(ui);
+                });
+            })
+            .response
+        } else {
+            let label_w = (avail_w * 0.42).clamp(
+                ui.spacing().interact_size.x * 3.5,
+                ui.spacing().interact_size.x * 9.0,
+            );
+            ui.horizontal_top(|ui| {
+                ui.add_space(6.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(label_w, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| paint_name(ui),
+                );
+                ui.vertical(|ui| {
+                    ui.set_min_height(ui.spacing().interact_size.y);
+                    draw_value(ui);
+                });
+            })
+            .response
+        };
+        let natural_h = inner.rect.height().max(ui.spacing().interact_size.y);
         let pad = (min_h - natural_h).max(0.0);
         if pad > 0.0 {
             ui.allocate_space(egui::vec2(0.0, pad));

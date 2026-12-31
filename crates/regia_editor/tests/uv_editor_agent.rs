@@ -373,3 +373,176 @@ fn uv_editor_part_b_open_stats_preview_and_v2_round_trip() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// KIR-445 regression: multi-tile (1001/1002) material preview through `editor.preview_material`
+/// binds a runtime multi-tile material whose tile 1001 and tile 1002 samples match the authored
+/// tiles without dirtying the level or undo stack.
+#[test]
+fn kib_editor_model_uv_multi_tile_preview_1001_1002() {
+    let root = regia_test_utils::unique_temp_dir("kib_uv_multi_tile_preview");
+    let tex_dir = root.join("assets/textures");
+    std::fs::create_dir_all(&tex_dir).expect("textures dir");
+
+    // Write distinct solid PNGs for tile 1001 (red) and tile 1002 (blue).
+    let write_solid = |path: &std::path::Path, rgba: [u8; 4]| {
+        let mut img = image::RgbaImage::new(8, 8);
+        for px in img.pixels_mut() {
+            *px = image::Rgba(rgba);
+        }
+        img.save(path).expect("save tile png");
+    };
+    write_solid(&tex_dir.join("crate.1001.png"), [230, 32, 32, 255]);
+    write_solid(&tex_dir.join("crate.1002.png"), [32, 64, 230, 255]);
+
+    let mut app = editor(&root);
+    app.world_mut()
+        .init_resource::<regia_editor::command::UndoStack>();
+    app.world_mut()
+        .resource_mut::<regia_editor::command::UndoStack>()
+        .mark_saved();
+    let entity = app.world_mut().spawn_empty().id();
+    let entity_bits = entity.to_bits();
+
+    let prev = call(
+        &mut app,
+        "editor.preview_material",
+        json!({
+            "entity": entity_bits,
+            "mode": "multi_tile",
+            "tiles": {
+                "1001": "assets/textures/crate.1001.png",
+                "1002": "assets/textures/crate.1002.png"
+            },
+            "channel": 0
+        }),
+    )
+    .expect("preview multi_tile must succeed");
+    assert_eq!(prev["mode"], "multi_tile", "{prev}");
+    assert_eq!(prev["tile_count"], 2, "{prev}");
+    assert_eq!(prev["active_overrides"], 1, "{prev}");
+    assert!(
+        !app.world()
+            .resource::<regia_editor::command::UndoStack>()
+            .is_dirty(),
+        "multi_tile preview must not dirty the level"
+    );
+    assert_eq!(
+        regia_editor::uv_editor::sample_entity_uv_preview(app.world(), entity, [0.5, 0.5]),
+        Some([230, 32, 32, 255])
+    );
+    assert_eq!(
+        regia_editor::uv_editor::sample_entity_uv_preview(app.world(), entity, [1.5, 0.5]),
+        Some([32, 64, 230, 255])
+    );
+
+    // Pattern-based <UDIM> discovery also binds tiles 1001 & 1002.
+    let by_pattern = call(
+        &mut app,
+        "editor.preview_material",
+        json!({
+            "entity": entity_bits,
+            "mode": "multi_tile",
+            "pattern": "assets/textures/crate.<UDIM>.png",
+            "channel": 0
+        }),
+    )
+    .expect("preview multi_tile by <UDIM> pattern");
+    assert_eq!(by_pattern["tiles"], json!([1001, 1002]), "{by_pattern}");
+
+    // Out-of-range tile id 1000 is refused with uv_invalid_input.
+    assert_eq!(
+        call(
+            &mut app,
+            "editor.preview_material",
+            json!({
+                "entity": entity_bits,
+                "mode": "multi_tile",
+                "tiles": { "1000": "assets/textures/crate.1001.png" }
+            })
+        ),
+        Err("uv_invalid_input".to_owned())
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// KIR-445 regression: 3D projection gizmo activation, handle drag, changed UV projection and
+/// exact undo/redo round-trip through the editor agent surface.
+#[test]
+fn kib_editor_model_uv_projection_gizmo_handles_and_undo() {
+    let root = regia_test_utils::unique_temp_dir("kib_uv_proj_gizmo");
+    std::fs::create_dir_all(root.join("assets/models")).expect("models dir");
+    let mut app = editor(&root);
+
+    call(&mut app, "editor.model_new", json!({ "seed": "box" })).expect("model_new");
+    let view = call(
+        &mut app,
+        "editor.uv_view",
+        json!({
+            "open": true,
+            "projection_gizmo": true,
+            "projection_mode": "planar",
+            "projection_fit": false
+        }),
+    )
+    .expect("uv_view projection_gizmo");
+    assert_eq!(view["projection_gizmo"]["active"], true, "{view}");
+    assert_eq!(view["projection_gizmo"]["mode"], "planar", "{view}");
+
+    let status_before = call(&mut app, "editor.uv_status", json!({})).expect("uv_status");
+    assert_eq!(
+        status_before["projection_gizmo"]["active"], true,
+        "{status_before}"
+    );
+    let uvs_before = app
+        .world()
+        .resource::<regia_editor::modeling::ModelingDocument>()
+        .uv_channel(0)
+        .expect("uv0")
+        .to_vec();
+
+    // Drag the 3D projection gizmo's +X move handle; UV coordinates must update in one undo step.
+    let dragged = call(
+        &mut app,
+        "editor.uv_edit",
+        json!({
+            "op": "projection_gizmo_drag",
+            "handle": "move_x",
+            "delta": 1.0
+        }),
+    )
+    .expect("projection_gizmo_drag");
+    assert_eq!(dragged["op"], "projection_gizmo_drag", "{dragged}");
+    let uvs_after = app
+        .world()
+        .resource::<regia_editor::modeling::ModelingDocument>()
+        .uv_channel(0)
+        .expect("uv0")
+        .to_vec();
+    assert_ne!(
+        uvs_before, uvs_after,
+        "dragging a 3D projection gizmo handle must change projected UVs"
+    );
+
+    // Undo restores the pre-drag UVs byte-for-byte.
+    call(&mut app, "editor.undo", json!({})).expect("undo");
+    let uvs_undone = app
+        .world()
+        .resource::<regia_editor::modeling::ModelingDocument>()
+        .uv_channel(0)
+        .expect("uv0")
+        .to_vec();
+    assert_eq!(uvs_undone, uvs_before, "undo must restore UVs byte-for-byte");
+
+    // Redo re-applies the changed projection byte-for-byte.
+    call(&mut app, "editor.redo", json!({})).expect("redo");
+    let uvs_redone = app
+        .world()
+        .resource::<regia_editor::modeling::ModelingDocument>()
+        .uv_channel(0)
+        .expect("uv0")
+        .to_vec();
+    assert_eq!(uvs_redone, uvs_after, "redo must reapply changed UVs");
+
+    let _ = std::fs::remove_dir_all(root);
+}

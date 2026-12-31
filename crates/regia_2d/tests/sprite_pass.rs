@@ -127,6 +127,7 @@ fn settings(center: Vec2) -> DrawSettings {
         }),
         snap: true,
         clear: Some(SKY),
+        ..DrawSettings::default()
     }
 }
 
@@ -288,6 +289,7 @@ fn check_pixel_perfect_alpha(clear: Option<[f32; 4]>, bar_color: [f32; 4], unorm
             }),
             clear,
             snap: true,
+            ..DrawSettings::default()
         };
         let pixels =
             render_offscreen(&device, frame.prepare(), settings, 10, 10, format, [0.0; 4]).expect("renders");
@@ -512,6 +514,7 @@ fn rebased_wide_tilemap_renders_neighboring_cells_separately() {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         }],
         layers: vec![MapLayer::Tiles(TileLayer {
             name: "ground".into(),
@@ -752,6 +755,7 @@ fn retained_buffers_are_created_once_per_renderer() {
         pixel_perfect: None,
         snap: false,
         clear: Some(SKY),
+        ..DrawSettings::default()
     };
     let texture = device.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sprite2d retain test"),
@@ -816,7 +820,7 @@ fn retained_buffers_are_created_once_per_renderer() {
     let mut grown = prepared.clone();
     let proto = grown.instances[0];
     grown.instances.resize(need, proto);
-    if let Some((_, range)) = grown.batches.last_mut() {
+    if let Some((_, range, _)) = grown.batches.last_mut() {
         range.end = grown.instances.len() as u32;
     }
     submit(&mut renderer, &grown, &settings);

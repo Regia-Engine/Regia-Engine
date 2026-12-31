@@ -5,13 +5,8 @@
 <!-- index: Direct3D 12 -->
 <!-- index: Cursor grab -->
 
-The v0.2.17 Windows pass exercised Vulkan and DX12 on the owner's a test machine, including
-native crash capture, deliberate device-loss exit and clean quits; the N150 laptop also had
-a native pass. See the v0217 notes, `docs/releases/v0.1.28-windows-pass-v0217.md`.
-That evidence belongs to its recorded source revision. **The v0.2.20 candidate still needs
-its own native Windows acceptance**; its handoff, `docs/evidence/windows/v02020-acceptance-b.md`,
-records the frozen source and exact commands. Windows is verified on the owner's machines
-only (ADR-009); there are no hosted Windows runners.
+Windows 10 and 11 on x64 are supported for the editor and for games, with Vulkan or DX12. The recorded test
+passes are in `docs/evidence/windows/`, and known problems are in each release's notes.
 
 ## What a Windows package is
 
@@ -112,7 +107,7 @@ rules for Windows:
 
 `.github/workflows/windows-dx12.yml` is defined for the owner's self-hosted runners and has not run:
 the `policy` job (no GPU, `WINDOWS_RUNNER=true`) runs these rules' tests and compiles the FXC and
-DXC paths; the `gpu` job (`WINDOWS_GPU_RUNNER=true`, a runner labeled `ferrite-gpu`) runs
+DXC paths; the `gpu` job (`WINDOWS_GPU_RUNNER=true`, a runner labeled `regia-gpu`) runs
 `cargo xtask windows-pass` and keeps the evidence folder, crash bundles and minidumps as an artifact.
 
 ## Native crash capture

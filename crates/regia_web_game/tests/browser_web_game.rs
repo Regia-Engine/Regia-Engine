@@ -71,6 +71,29 @@ catch (e) { report = JSON.stringify({ ok: false, failures: ['module_error:' + St
 await fetch('/result', { method: 'POST', body: report });\
 </script>";
 
+/// The page: tears a game down while the page is hidden, then on a page that hides during the teardown.
+/// `document.hidden` and the frame callbacks are the page's own stand-ins (a hidden page's callbacks are
+/// never called), so the case needs no window to hide; the game never ticks.
+const HIDDEN_TEARDOWN_PAGE: &str = "<!doctype html><meta charset=utf-8><title>regia_web_game hidden teardown</title>\
+<script type=module>\
+import init, { start_fixture, teardown } from './regia_web_game.js';\
+const failures = [];\
+try {\
+  await init();\
+  window.requestAnimationFrame = () => 1;\
+  for (const hides_after of [0, 300]) {\
+    const game = await start_fixture(0);\
+    let hidden = hides_after === 0;\
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });\
+    setTimeout(() => { hidden = true; }, hides_after);\
+    const hung = new Promise((done) => setTimeout(() => done('hung'), 10000));\
+    const status = await Promise.race([teardown(game), hung]);\
+    if (!hidden || !status.includes('\"state\":\"destroyed\"')) failures.push(`hides after ${hides_after} ms: ${status}`);\
+  }\
+} catch (e) { failures.push('module_error:' + String(e)); }\
+await fetch('/result', { method: 'POST', body: JSON.stringify({ failures }) });\
+</script>";
+
 /// The browser family `REGIA_WEB_GAME_BROWSER` selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Browser {
@@ -192,11 +215,16 @@ fn request(stream: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
     Ok((path, bytes[header_end..end].to_vec()))
 }
 
-fn serve(mut stream: TcpStream, pkg: &Path, results: &mpsc::Sender<String>) -> std::io::Result<()> {
+fn serve(
+    mut stream: TcpStream,
+    page: &str,
+    pkg: &Path,
+    results: &mpsc::Sender<String>,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(WATCHDOG))?;
     let (path, body) = request(&mut stream)?;
     let (status, kind, content) = match path.as_str() {
-        "/" | "/index.html" => ("200 OK", "text/html", PAGE.as_bytes().to_vec()),
+        "/" | "/index.html" => ("200 OK", "text/html", page.as_bytes().to_vec()),
         "/regia_web_game.js" => (
             "200 OK",
             "text/javascript",
@@ -225,9 +253,8 @@ fn serve(mut stream: TcpStream, pkg: &Path, results: &mpsc::Sender<String>) -> s
     stream.write_all(&content)
 }
 
-#[test]
-#[ignore = "needs a browser and the wasm-bindgen module: set REGIA_WEB_GAME_PKG and the browser variables, run with --ignored"]
-fn browser_web_game_ticks_tears_down_and_yields() {
+/// Opens `page` in the selected browser and returns the report it posts.
+fn run_page(page: &'static str) -> String {
     let kind = browser_kind();
     let pkg = env_path("REGIA_WEB_GAME_PKG");
     for file in [format!("{MODULE}.js"), format!("{MODULE}_bg.wasm")] {
@@ -257,7 +284,7 @@ fn browser_web_game_ticks_tears_down_and_yields() {
                 let pkg = server_pkg.clone();
                 let send = send.clone();
                 std::thread::spawn(move || {
-                    let _ = serve(stream, &pkg, &send);
+                    let _ = serve(stream, page, &pkg, &send);
                 });
             }
         }
@@ -302,6 +329,13 @@ fn browser_web_game_ticks_tears_down_and_yields() {
         }
     };
     println!("browser ({kind:?}) report: {report}");
+    report
+}
+
+#[test]
+#[ignore = "needs a browser and the wasm-bindgen module: set REGIA_WEB_GAME_PKG and the browser variables, run with --ignored"]
+fn browser_web_game_ticks_tears_down_and_yields() {
+    let report = run_page(PAGE);
     if let Ok(out) = std::env::var("REGIA_WEB_GAME_REPORT") {
         let _ = std::fs::write(out, &report);
     }
@@ -311,4 +345,13 @@ fn browser_web_game_ticks_tears_down_and_yields() {
     );
     assert!(report.contains("\"failures\":[]"), "{report}");
     assert!(report.contains("\"startups\":1"), "{report}");
+}
+
+/// A page that is hidden, or hides while the teardown waits, gets no animation frame; the teardown still
+/// resolves with the game destroyed.
+#[test]
+#[ignore = "needs a browser and the wasm-bindgen module: set REGIA_WEB_GAME_PKG and the browser variables, run with --ignored"]
+fn browser_web_game_teardown_ends_on_a_hidden_page() {
+    let report = run_page(HIDDEN_TEARDOWN_PAGE);
+    assert_eq!(report, "{\"failures\":[]}");
 }

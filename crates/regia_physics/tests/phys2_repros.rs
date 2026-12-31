@@ -26,7 +26,6 @@ use regia_physics::{
     QueryFilter, RigidBody, ShapeAxis, TriggerEnter, Velocity, WorldQueries, move_character,
 };
 use regia_scene::Transform;
-
 /// The fixed step (s).
 const DT: f32 = 1.0 / 60.0;
 /// Gravity magnitude (m/s²), the facade default.
@@ -37,7 +36,6 @@ const MAX_TICK_MOVE: f32 = 1.0;
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
-
 /// A physics app stepping at 60 Hz, one fixed step per update.
 fn physics_app() -> App {
     let mut app = App::new();
@@ -49,14 +47,12 @@ fn physics_app() -> App {
     app.insert_resource(fixed).add_plugins(PhysicsPlugin);
     app
 }
-
 /// A physics app with these settings in place of the defaults.
 fn physics_app_with(settings: PhysicsSettings) -> App {
     let mut app = physics_app();
     app.insert_resource(settings);
     app
 }
-
 /// Settings with gravity off.
 fn zero_gravity() -> PhysicsSettings {
     PhysicsSettings {
@@ -70,13 +66,11 @@ fn steps(app: &mut App, count: usize) {
         app.update();
     }
 }
-
 /// Runs a few updates so newly spawned bodies and colliders reach the rapier world and its
 /// query structures.
 fn settle(app: &mut App) {
     steps(app, 3);
 }
-
 /// The body's position after the last fixed step (the interpolated `Transform` may lag it).
 fn position_of(app: &App, entity: Entity) -> Vec3 {
     if let Some(pose) = app.world().get::<PhysicsPose>(entity) {
@@ -87,7 +81,6 @@ fn position_of(app: &App, entity: Entity) -> Vec3 {
         .map(|t| t.translation)
         .unwrap_or(Vec3::NAN)
 }
-
 /// The body's rotation after the last fixed step.
 fn rotation_of(app: &App, entity: Entity) -> Quat {
     if let Some(pose) = app.world().get::<PhysicsPose>(entity) {
@@ -108,7 +101,6 @@ fn set_velocity(app: &mut App, entity: Entity, linear: Vec3, angular: Vec3) {
         *velocity = Velocity { linear, angular };
     }
 }
-
 /// Reads every new message of type `M` since the cursor.
 fn read_new<M: Message + Clone>(app: &App, cursor: &mut MessageCursor<M>) -> Vec<M> {
     cursor
@@ -123,7 +115,6 @@ fn queries(app: &App) -> WorldQueries<'_> {
         layers: None,
     }
 }
-
 /// A static collider at `translation` rotated by `rotation`.
 fn spawn_static(app: &mut App, translation: Vec3, rotation: Quat, shape: ColliderShape) -> Entity {
     app.world_mut()
@@ -142,7 +133,6 @@ fn spawn_static(app: &mut App, translation: Vec3, rotation: Quat, shape: Collide
         ))
         .id()
 }
-
 /// A static axis-aligned box with this centre and half extents.
 fn static_box(app: &mut App, centre: Vec3, half: Vec3) -> Entity {
     spawn_static(
@@ -152,12 +142,10 @@ fn static_box(app: &mut App, centre: Vec3, half: Vec3) -> Entity {
         ColliderShape::Box { half_extents: half },
     )
 }
-
 /// A wide static ground plate whose top is at `top`.
 fn ground_plate(app: &mut App, top: f32) -> Entity {
     static_box(app, Vec3::new(0.0, top - 0.5, 0.0), Vec3::new(60.0, 0.5, 60.0))
 }
-
 /// A dynamic body with this shape, density and friction, starting at rest.
 fn dynamic(app: &mut App, translation: Vec3, body: RigidBody, collider: Collider) -> Entity {
     app.world_mut()
@@ -200,7 +188,6 @@ fn upright_capsule(half_height: f32, radius: f32, density: f32) -> Collider {
         ..Collider::default()
     }
 }
-
 /// Two representable crossings of the sensor surface must each deliver an enter and an exit.
 #[test]
 fn a_sensor_reports_each_shallow_reentry() {
@@ -252,13 +239,11 @@ fn a_sensor_reports_each_shallow_reentry() {
         }
     }
 }
-
 /// Kinetic energy of a body from its velocity and mass (rotational energy left out: every
 /// body this is used on starts without spin and the check is about the linear exchange).
 fn linear_ke(mass: f32, velocity: Vec3) -> f32 {
     0.5 * mass * velocity.length_squared()
 }
-
 /// A triangle mesh built quad by quad.
 #[derive(Default)]
 struct Mesh {
@@ -274,7 +259,6 @@ impl Mesh {
         self.indices.push([base, base + 1, base + 2]);
         self.indices.push([base, base + 2, base + 3]);
     }
-
     /// Adds a horizontal quad over `x0..x1`, `z0..z1` at height `y`.
     fn floor(&mut self, x0: f32, x1: f32, z0: f32, z1: f32, y: f32) {
         self.quad(
@@ -284,7 +268,6 @@ impl Mesh {
             Vec3::new(x1, y, z0),
         );
     }
-
     /// Spawns the mesh as one static collider at the origin.
     fn spawn(self, app: &mut App) -> Entity {
         spawn_static(
@@ -298,7 +281,6 @@ impl Mesh {
         )
     }
 }
-
 /// A square heightfield on the engine terrain's sample spacing (`size / (n - 1)`), centred on
 /// `centre` in XZ, with each sample's height given in world metres by `height(x, z)`. A NaN
 /// sample removes every cell touching it (a hole).
@@ -346,14 +328,12 @@ impl Heightfield {
 // ---------------------------------------------------------------------------
 // Character (kinematic mover) harness
 // ---------------------------------------------------------------------------
-
 /// Capsule radius of the walking character (m).
 const RADIUS: f32 = 0.4;
 /// Capsule half height of the walking character, cylinder part only (m).
 const HALF_HEIGHT: f32 = 0.5;
 /// Centre height of the character standing on a floor at y = 0 (with the controller's skin).
 const REST_Y: f32 = HALF_HEIGHT + RADIUS + 0.02;
-
 /// A walking character: a position and a vertical speed the test integrates under gravity,
 /// moved each tick by the facade's collide-and-slide controller.
 struct Walker {
@@ -372,7 +352,6 @@ impl Walker {
             snap: 0.3,
         }
     }
-
     /// One tick at horizontal velocity `drive` (m/s). Returns the controller result; `pos`
     /// moves by its translation.
     fn tick(&mut self, app: &mut App, drive: Vec3) -> CharacterMove {
@@ -404,13 +383,11 @@ impl Walker {
         }
         result
     }
-
     /// Height of the top of the capsule.
     fn top(&self) -> f32 {
         self.pos.y + HALF_HEIGHT + RADIUS
     }
 }
-
 /// Per-tick movement record of a driven body: the largest single-tick move and the largest
 /// horizontal speed implied by position deltas (how a host's telemetry reads speed).
 #[derive(Default, Debug)]
@@ -436,20 +413,17 @@ impl MoveTrace {
 // ---------------------------------------------------------------------------
 // Shared scenes
 // ---------------------------------------------------------------------------
-
 /// Half width of the square shaft (m).
 const SHAFT_HALF: f32 = 6.0;
 /// Height of the shaft floor (m).
 const SHAFT_FLOOR_Y: f32 = -92.0;
 /// Height of the kill plane across the shaft (m).
 const KILL_Y: f32 = -30.0;
-
 /// The shaft scene's entities.
 struct ShaftScene {
     shaft: Entity,
     kill: Entity,
 }
-
 /// Flat ground at y = 0 (a 96 m heightfield, 2 m samples) with a hole over `|x|, |z| < 6`, a
 /// mesh shaft under the hole whose walls run from y = 0 down to its floor at
 /// [`SHAFT_FLOOR_Y`], and a kill-plane sensor across the shaft at [`KILL_Y`].
@@ -511,12 +485,10 @@ fn shaft_scene(app: &mut App) -> ShaftScene {
         .id();
     ShaftScene { shaft, kill }
 }
-
 /// Top of the rock block in the floor scene (m).
 const ROCK_TOP: f32 = 2.0;
 /// Height of the ledge quad in the floor scene (m).
 const LEDGE_Y: f32 = 3.0;
-
 /// The shaft scene plus a rock (a static box centred at x = 16, top at [`ROCK_TOP`]) and a
 /// ledge (a one-sided mesh quad over x ∈ [-19, -13], z ∈ [-3, 3] at [`LEDGE_Y`]).
 fn floor_scene(app: &mut App) -> ShaftScene {
@@ -531,7 +503,6 @@ fn floor_scene(app: &mut App) -> ShaftScene {
     ledge.spawn(app);
     scene
 }
-
 /// Floor probes for [`floor_scene`]: `(x, probe y, z, true floor y)`.
 const FLOOR_PROBES: [(f32, f32, f32, f32); 8] = [
     (30.0, 20.0, 30.0, 0.0),
@@ -543,7 +514,6 @@ const FLOOR_PROBES: [(f32, f32, f32, f32); 8] = [
     (2.0, KILL_Y - 1.0, 2.0, SHAFT_FLOOR_Y),
     (5.5, 10.0, 0.0, SHAFT_FLOOR_Y),
 ];
-
 /// Floor under `(x, z)` below `probe_y` by a downward ray against the collision world.
 fn floor_by_ray(app: &App, x: f32, probe_y: f32, z: f32) -> Option<f32> {
     queries(app)
@@ -555,7 +525,6 @@ fn floor_by_ray(app: &App, x: f32, probe_y: f32, z: f32) -> Option<f32> {
         )
         .map(|hit| hit.point.y)
 }
-
 /// Floor under `(x, z)` below `probe_y` by a downward 5 cm sphere cast.
 fn floor_by_sphere_cast(app: &App, x: f32, probe_y: f32, z: f32) -> Option<f32> {
     let radius = 0.05;
@@ -573,7 +542,6 @@ fn floor_by_sphere_cast(app: &App, x: f32, probe_y: f32, z: f32) -> Option<f32> 
 // ---------------------------------------------------------------------------
 // Partner A P1: shaft eject
 // ---------------------------------------------------------------------------
-
 /// Partner A P1 (immortal pilot in the shaft): a pilot ejected over the shaft falls through the
 /// terrain hole, crosses the kill plane (the sensor reports the contact) and comes to rest on
 /// the true shaft floor, not held at the kill plane by another floor answer.
@@ -614,7 +582,6 @@ fn partner_a_p1_ejected_body_crosses_the_kill_plane_and_lands_on_the_shaft_floor
         "the body rests on the shaft floor: y {y}, expected {resting}"
     );
 }
-
 /// Partner A P1 with the kinematic mover: a character stepped off over the shaft is never reported
 /// grounded until it stands on the shaft floor mesh.
 #[test]
@@ -648,7 +615,6 @@ fn partner_a_p1_character_falls_down_the_shaft_onto_its_floor() {
 // ---------------------------------------------------------------------------
 // Partner A P2: one floor answer
 // ---------------------------------------------------------------------------
-
 /// Partner A P2 (floor queries disagree), collision-world queries: a downward ray and a downward
 /// sphere cast give the same floor at the same XZ and probe height, over open ground, a rock, a
 /// ledge (from above and from under it) and down the shaft (from above and from under the kill
@@ -668,7 +634,6 @@ fn partner_a_p2_ray_and_sphere_cast_agree_on_the_floor() {
         );
     }
 }
-
 /// Partner A P2 (floor queries disagree), every floor source: the floor source a system reaches
 /// for without a physics world must give the same floor as the collision world at the same XZ
 /// and probe height. A height-only terrain sampler cannot: it answers the heightfield alone
@@ -700,7 +665,6 @@ fn partner_a_p2_every_floor_source_gives_one_answer() {
 // ---------------------------------------------------------------------------
 // Partner A P3 / P4: slide, not snap
 // ---------------------------------------------------------------------------
-
 /// Partner A P3 and P4 (teleport snaps, speed spikes), kinematic mover: a character driven at
 /// 6 m/s through a step up, a step down, along a wall it meets at an angle, into an inside
 /// corner and off a 2.5 m ledge never moves more than 1 m in a tick, and its position-delta
@@ -761,7 +725,6 @@ fn partner_a_p3_p4_character_course_never_snaps() {
         on_deck.pos.y
     );
 }
-
 /// Partner A P3 (push-out snaps): a character starting 0.3 m inside a wall and driven along it is
 /// eased out, never thrown more than 1 m in one tick.
 #[test]
@@ -785,7 +748,6 @@ fn partner_a_p3_character_spawned_in_a_wall_is_not_thrown() {
         trace.worst_move_tick
     );
 }
-
 /// Partner A P3 and P4, dynamic bodies: a hull (dynamic box) whose drive sets its velocity every
 /// tick, pushed into a wall at 45° and then started 0.4 m deep inside a second wall, never
 /// moves more than 1 m in a tick and never shows a position-delta speed above 1.5× its drive.
@@ -835,7 +797,6 @@ fn partner_a_p3_p4_dynamic_hull_never_snaps() {
 // ---------------------------------------------------------------------------
 // Partner A P5: tunnels (mesh ceiling, mouth, ramp)
 // ---------------------------------------------------------------------------
-
 /// Tunnel floor height at `x` (m): 0 to x = 10, a ramp up to 2.5 m at x = 20, then flat.
 fn tunnel_floor(x: f32) -> f32 {
     (((x - 10.0) / 10.0).clamp(0.0, 1.0)) * 2.5
@@ -844,7 +805,6 @@ fn tunnel_floor(x: f32) -> f32 {
 const TUNNEL_HEIGHT: f32 = 3.0;
 /// Tunnel half width (m).
 const TUNNEL_HALF: f32 = 2.0;
-
 /// A hill (heightfield, flat at 0 for x < 0, rising to 6 m at x = 3) with a tunnel mouth cut
 /// into it, and a mesh tunnel running +x from an apron at x = -1 (level with the ground: the
 /// mouth seam) to x = 40: floor, ramp, walls and a ceiling [`TUNNEL_HEIGHT`] above the floor.
@@ -898,7 +858,6 @@ fn tunnel_scene(app: &mut App) -> Entity {
     }
     mesh.spawn(app)
 }
-
 /// Partner A P5 (tunnels are janky), walking: a character walks from open ground through the
 /// tunnel mouth seam, along the tunnel floor and up the ramp. It stays grounded, never moves
 /// more than 1 m in a tick, never stalls, ends on the upper floor, and its head never rises
@@ -943,7 +902,6 @@ fn partner_a_p5_character_walks_through_the_tunnel_mouth_and_up_the_ramp() {
         walker.pos.y
     );
 }
-
 /// Partner A P5 (no ceiling contact): a character jumping inside the tunnel is stopped by the mesh
 /// ceiling (reported as a ceiling hit) and a dynamic body thrown up at 15 m/s never passes it.
 #[test]
@@ -989,7 +947,6 @@ fn partner_a_p5_tunnel_ceiling_stops_a_jump_and_a_thrown_body() {
 // ---------------------------------------------------------------------------
 // Partner A P6: chunks
 // ---------------------------------------------------------------------------
-
 /// Partner A P6 (chunks go through walls): 24 box chunks thrown at 30 m/s at a 0.5 m wall from
 /// several angles and spins never end up inside it or past it.
 #[test]
@@ -1031,7 +988,6 @@ fn partner_a_p6_chunks_thrown_at_a_wall_never_end_inside_it() {
         }
     }
 }
-
 /// Partner A P6 (chunks stack inside each other): 30 sphere chunks dropped into a 1.2 m bin never
 /// interpenetrate by more than a solver allowance, and the settled pile has no overlaps.
 #[test]
@@ -1087,7 +1043,6 @@ fn partner_a_p6_chunks_do_not_interpenetrate() {
 // ---------------------------------------------------------------------------
 // Partner A P7: pickups on the real floor
 // ---------------------------------------------------------------------------
-
 /// Partner A P7 (pickups float): a pickup placed by the floor query over a rock, on a ledge and
 /// under that ledge sits on the real floor there: dropped as a dynamic body, it neither falls
 /// nor rises by more than 2 cm.
@@ -1133,12 +1088,10 @@ fn partner_a_p7_pickups_placed_by_the_floor_query_sit_on_the_real_floor() {
 // ---------------------------------------------------------------------------
 // Partner A P8: sim-grid heightfield sampling
 // ---------------------------------------------------------------------------
-
 /// Sim-grid height of sample `(col, row)` (an arbitrary but non-planar pattern).
 fn sim_grid_height(col: usize, row: usize) -> f32 {
     ((col * 7 + row * 13) % 11) as f32 * 0.25
 }
-
 /// Partner A P8 (sim ground and drawn ground disagree): a game's sim grid spaces `n` samples
 /// `width / n` apart from its origin (sample `(c, r)` at `(c·width/n, r·width/n)`). Loaded into
 /// a heightfield collider in sim-grid placement ([`Collider::sim_grid_heightfield`]), the
@@ -1187,7 +1140,6 @@ fn partner_a_p8_sim_grid_heightfield_matches_its_reference_samples() {
         worst.0
     );
 }
-
 /// Sim-grid placement on a non-square grid on a moved body: 3 samples along X by 5 along Z,
 /// 2 m apart, heights on the tilted plane `0.5 x + 0.25 z` (sample `(ix, iz)` at
 /// `heights[iz + ix * 5]`). A plane reads the same under either cell diagonal, so every probe
@@ -1235,7 +1187,6 @@ fn partner_a_p8_non_square_sim_grid_keeps_its_axes() {
 // ---------------------------------------------------------------------------
 // Partner A P9: contact never adds energy
 // ---------------------------------------------------------------------------
-
 /// Partner A P9 (contact pumps energy), overlap start: a walker (capsule) and a hull (box) that
 /// start 0.3 m interpenetrated and at rest, with gravity off, are separated without being
 /// given speed: total kinetic energy stays near zero.
@@ -1267,12 +1218,10 @@ fn partner_a_p9_overlapping_walker_and_hull_are_separated_without_gaining_energy
     let bound = linear_ke(masses.0 + masses.1, Vec3::new(0.1, 0.0, 0.0));
     assert!(peak <= bound, "contact gave the pair {peak} J (bound {bound} J)");
 }
-
 /// Volume of a capsule (m³).
 fn capsule_volume(half_height: f32, radius: f32) -> f32 {
     std::f32::consts::PI * radius * radius * (2.0 * half_height + 4.0 / 3.0 * radius)
 }
-
 /// Partner A P9 (contact pumps energy), driven contact: a walker whose gait sets its velocity to
 /// 3 m/s into a resting hull every tick pushes it along; neither body ever exceeds 1.5× the
 /// gait speed, and with gravity off the pair's energy never rises above what the gait put in.
@@ -1306,14 +1255,9 @@ fn partner_a_p9_walker_pushing_a_hull_never_pumps_speed() {
         "contact pumped a body to {fastest} m/s (gait {gait} m/s)"
     );
 }
-
 /// Partner A P9 (contact pumps energy), free collision: a walker at 5 m/s hits a resting hull with
 /// restitution 1; at no tick is the pair's kinetic energy above the starting energy.
 #[test]
-#[cfg_attr(
-    any(not(feature = "phys_v2"), feature = "rapier"),
-    ignore = "fails on the current engine: a restitution-1 walker/hull hit leaves the pair with 7 % more linear kinetic energy than it started with; phys2 D10 adds energy-safe contact"
-)]
 fn partner_a_p9_elastic_walker_hull_collision_never_raises_energy() {
     let mut app = physics_app_with(zero_gravity());
     let mut capsule = upright_capsule(0.9, 0.5, 900.0);
@@ -1338,7 +1282,6 @@ fn partner_a_p9_elastic_walker_hull_collision_never_raises_energy() {
         );
     }
 }
-
 /// Partner A P9 on the lockstep contact pass: a walker disc driven into a hull disc every tick
 /// (overlapping at the start), resolved by `regia_detsim::contact`, never leaves the pass
 /// with more kinetic energy than it entered with.
@@ -1393,7 +1336,6 @@ fn partner_a_p9_lockstep_contact_pass_never_raises_energy() {
 // ---------------------------------------------------------------------------
 // Partner A P10: slide along walls
 // ---------------------------------------------------------------------------
-
 /// Partner A P10 (hulls stuck against walls), kinematic mover: a character driven at 45° into a
 /// long wall slides along it, keeping most of the along-wall part of its drive, every half
 /// second, and never ends inside the wall.
@@ -1426,7 +1368,6 @@ fn partner_a_p10_character_driven_into_a_wall_at_an_angle_slides_along_it() {
         }
     }
 }
-
 /// Partner A P10 (hulls stuck against walls), dynamic hull: a hull whose drive sets its velocity
 /// at 45° into a wall every tick slides along it and never stalls.
 #[test]
@@ -1468,7 +1409,6 @@ fn partner_a_p10_dynamic_hull_driven_into_a_wall_slides_along_it() {
 // ---------------------------------------------------------------------------
 // Partner B #3: creases, slanted faces, crater rims
 // ---------------------------------------------------------------------------
-
 /// Partner B #3 (stuck in creases): a character driven along a V crease between two 35° faces,
 /// with a 0.25 m sample notch in its path, keeps at least 80 % of its drive; driven across the
 /// crease, it climbs out at the speed left after projection onto the face; it never moves more
@@ -1513,7 +1453,6 @@ fn partner_b_3_character_is_not_trapped_in_a_crease() {
     );
     assert!(trace.worst_move <= MAX_TICK_MOVE, "{trace:?}");
 }
-
 /// Crater surface height at distance `r` from its centre: a bowl 2 m deep inside r = 8, an
 /// inner rim face rising to 1.5 m at r = 9.5 and an outer face back to 0 at r = 12.
 fn crater_height(r: f32) -> f32 {
@@ -1527,7 +1466,6 @@ fn crater_height(r: f32) -> f32 {
         0.0
     }
 }
-
 /// Partner B #3 (stuck on crater rims): a character starting in a crater bowl and driven straight
 /// out over the rim gets out (past r = 13 in 5 s) without a tick over 1 m.
 #[test]
@@ -1552,12 +1490,10 @@ fn partner_b_3_character_drives_out_over_a_crater_rim() {
 // ---------------------------------------------------------------------------
 // Partner B #4: multi-floor support
 // ---------------------------------------------------------------------------
-
 /// Height of the lower floor under the hole in the multi-floor scene (m).
 const LOWER_FLOOR_Y: f32 = -6.0;
 /// Height of the deck over the hole (m).
 const DECK_Y: f32 = 4.0;
-
 /// Ground at y = 0 with the [-6, 6]² hole, a lower floor under the hole at
 /// [`LOWER_FLOOR_Y`], and a deck over x ∈ [-12, 12], z ∈ [-2, 2] at [`DECK_Y`]. Returns
 /// `(ground, lower floor, deck)`.
@@ -1582,7 +1518,6 @@ fn multi_floor_scene(app: &mut App) -> (Entity, Entity, Entity) {
     );
     (ground, lower, deck)
 }
-
 /// Partner B #4 (missing support outside a hole, then a snap): a character walking along the
 /// hole's edge, 0.6 m outside it, keeps ground support from the terrain on every tick and
 /// never changes height.
@@ -1608,7 +1543,6 @@ fn partner_b_4_walking_beside_a_hole_keeps_terrain_support() {
         }
     }
 }
-
 /// Partner B #4 (support from the right layer): a character crossing the deck over the hole is
 /// supported by the deck on every tick, never by the ground or the lower floor, and never
 /// changes height.
@@ -1634,7 +1568,6 @@ fn partner_b_4_deck_over_a_hole_supports_from_the_deck_layer() {
         }
     }
 }
-
 /// Partner B #4 (recovery snap): a character walking off the hole's edge falls to the lower floor
 /// and lands on it; its height never rises on the way down (no recovery snap) and no tick
 /// moves it further than its fall speed allows.
@@ -1684,12 +1617,10 @@ fn partner_b_4_walking_into_the_hole_falls_to_the_lower_floor_without_a_snap() {
 // ---------------------------------------------------------------------------
 // Partner B #5: caves (static-mesh floor and ceiling)
 // ---------------------------------------------------------------------------
-
 /// Cave ceiling height at `x` (m): 2.6 m to x = 6, sloping down to 1.2 m at x = 8.
 fn cave_ceiling(x: f32) -> f32 {
     2.6 - ((x - 6.0) / 2.0).clamp(0.0, 1.0) * 1.4
 }
-
 /// A closed mesh cave: floor at y = 0 over x ∈ [-2, 12], z ∈ [-3, 3], walls at z = ±3 and
 /// x = -2 / 12, and a ceiling following [`cave_ceiling`].
 fn cave_scene(app: &mut App) -> Entity {
@@ -1733,7 +1664,6 @@ fn cave_scene(app: &mut App) -> Entity {
     );
     mesh.spawn(app)
 }
-
 /// Partner B #5 (no real caves): a character walking into a cave passage whose ceiling drops
 /// below its height is stopped by the ceiling: its head never passes through the mesh, its
 /// feet never sink through the floor, and it stays supported by the cave floor.
@@ -1772,7 +1702,6 @@ fn partner_b_5_cave_ceiling_stops_a_walker_that_does_not_fit() {
         walker.pos.x
     );
 }
-
 /// Distance from the point `(x, y)` (in the cave's XY section) to the ceiling profile, negative
 /// when the point is above it. Measured against the profile sampled every centimeter within 2 m.
 fn cave_ceiling_clearance(x: f32, y: f32) -> f32 {
@@ -1786,7 +1715,6 @@ fn cave_ceiling_clearance(x: f32, y: f32) -> f32 {
         })
         .fold(f32::INFINITY, f32::min)
 }
-
 /// Partner B #5 (no real caves): a dynamic body thrown up at 20 m/s inside the cave never passes
 /// the mesh ceiling and comes to rest on the cave floor.
 #[test]
@@ -1818,12 +1746,10 @@ fn partner_b_5_cave_ceiling_and_floor_hold_a_thrown_body() {
 // ---------------------------------------------------------------------------
 // Partner B #8: contact reports with closing speed, in a fixed order
 // ---------------------------------------------------------------------------
-
 /// The closing speed a facade contact event carries.
 fn reported_closing_speed(event: &CollisionStarted) -> Option<f32> {
     Some(event.closing_speed)
 }
-
 /// Two 0.5 m spheres on the x axis closing at `closing` m/s, with collision events on.
 fn closing_pair(app: &mut App, centre: Vec3, closing: f32) -> (Entity, Entity) {
     let mut make = |x: f32, vx: f32| {
@@ -1845,7 +1771,6 @@ fn closing_pair(app: &mut App, centre: Vec3, closing: f32) -> (Entity, Entity) {
     let b = make(1.5, -closing * 0.5);
     (a, b)
 }
-
 /// Partner B #8 (ram damage needs the closing speed): two bodies closing at 7 m/s raise a contact
 /// event that carries their closing speed.
 #[test]
@@ -1868,7 +1793,6 @@ fn partner_b_8_contact_event_carries_the_closing_speed() {
         "closing speed reported: {speed:?} (expected 7 m/s)"
     );
 }
-
 /// The closing speed of the first contact between a spinning two-sphere compound and a static
 /// box. The compound's spheres (radius 0.5) sit at x = ±2 around the body origin, and the body
 /// spins at -3 rad/s about Z, so the +x sphere sweeps down at 6 m/s onto the box top 0.1 m
@@ -1912,7 +1836,6 @@ fn spinning_compound_closing_speed(compound_first: bool) -> Option<f32> {
     }
     None
 }
-
 /// Partner B #8 on a compound collider: the closing speed is the relative velocity at the
 /// contact point, including the spin term, whichever collider of the pair comes first. The
 /// contact lands within 0.1 rad of the sphere's lowest point, so the expected speed is
@@ -1927,7 +1850,6 @@ fn partner_b_8_spinning_compound_reports_the_contact_point_speed() {
         );
     }
 }
-
 /// Runs three pairs that touch on the same tick, spawned in `order`, and returns the contact
 /// events of that tick as entity indices `(lower, higher, event's own first entity)`. Indices,
 /// not `Entity`'s `Ord`: that ordering does not follow the index, and the games key their
@@ -1958,15 +1880,10 @@ fn same_tick_events(order: [usize; 3]) -> Vec<(u32, u32, u32)> {
     }
     Vec::new()
 }
-
 /// Partner B #8 (contact reports in a fixed order): when several pairs touch on the same tick,
 /// their events come in ascending entity-index order with the lower index first, whatever order
 /// the pairs were spawned in.
 #[test]
-#[cfg_attr(
-    any(not(feature = "phys_v2"), feature = "rapier"),
-    ignore = "fails on the current engine: same-tick contact events come in spatial order, not entity order (spawn order [2, 0, 1] reports indices 54, 56, 52); phys2 D6 orders contact events by entity"
-)]
 fn partner_b_8_same_tick_contact_events_come_in_entity_order() {
     for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
         let events = same_tick_events(order);
@@ -1983,7 +1900,6 @@ fn partner_b_8_same_tick_contact_events_come_in_entity_order() {
         }
     }
 }
-
 /// Partner B #8 on the lockstep contact pass: three disc pairs closing at different speeds on the
 /// same tick produce ram reports carrying each pair's closing speed, in ascending pair order.
 #[test]
@@ -2021,7 +1937,6 @@ fn partner_b_8_lockstep_rams_carry_closing_speed_in_pair_order() {
 // ---------------------------------------------------------------------------
 // Partner B #12: debris settles without jitter
 // ---------------------------------------------------------------------------
-
 /// Partner B #12 (chunks and debris look bad): 40 spinning box chunks dropped in a heap settle
 /// within 5 s and then hold still: over the next 2 s no chunk moves more than 1 mm in a tick,
 /// none sinks into the ground, and none is still moving faster than 2 cm/s.
@@ -2071,15 +1986,10 @@ fn partner_b_12_debris_heap_settles_without_jitter() {
 // ---------------------------------------------------------------------------
 // Rigid-body quality bars
 // ---------------------------------------------------------------------------
-
 /// RB-1 (box stack): a 20-high stack of 1 m boxes rests for 10 simulated minutes. Sleeping is
 /// off so the solver itself must hold the stack; the top box drifts less than 5 cm sideways,
 /// sinks less than 5 cm and tilts less than 2°.
 #[test]
-#[cfg_attr(
-    any(not(feature = "phys_v2"), feature = "rapier"),
-    ignore = "fails on the current engine: the stack compresses and the top box sinks 10.6 cm in the first minute (drift and tilt hold); phys2 S1 replaces the solver core"
-)]
 fn rb1_twenty_box_stack_rests_for_ten_minutes() {
     let mut app = physics_app();
     ground_plate(&mut app, 0.0);
@@ -2109,7 +2019,6 @@ fn rb1_twenty_box_stack_rests_for_ten_minutes() {
         );
     }
 }
-
 /// Signed hinge angle about the parent's Z axis and the off-axis error, from the relative
 /// rotation of child to parent (rad).
 fn hinge_angles(parent: Quat, child: Quat) -> (f32, f32) {
@@ -2125,17 +2034,12 @@ fn hinge_angles(parent: Quat, child: Quat) -> (f32, f32) {
     let off_axis = (rel * Vec3::Z).angle_between(Vec3::Z);
     (twist, off_axis)
 }
-
 /// RB-2 (ragdoll limits): a hanging arm (torso box, upper arm and forearm boxes on hinges
 /// about Z with limits ±60° at the shoulder and 0..120° at the elbow) is struck by a 10 kg
 /// projectile at 50 m/s, once in the hinge plane and once across it. At every tick the hinge
 /// angles stay within 5° of their limits, the off-axis error stays under 5° and the anchors
 /// stay within 5 cm.
 #[test]
-#[cfg_attr(
-    any(not(feature = "phys_v2"), feature = "rapier"),
-    ignore = "fails on the current engine: the shoulder anchors open 8 cm on the impact tick; phys2 S5 replaces the joint solver"
-)]
 fn rb2_ragdoll_joints_hold_limits_under_a_50_m_s_impact() {
     for across in [false, true] {
         let mut app = physics_app_with(zero_gravity());
@@ -2245,7 +2149,6 @@ fn rb2_ragdoll_joints_hold_limits_under_a_50_m_s_impact() {
         }
     }
 }
-
 /// RB-3 (tunnelling): a 500 m/s, 2 cm bullet fired at a 0.1 m static wall never passes it.
 #[test]
 fn rb3_bullet_at_500_m_s_does_not_tunnel_a_thin_wall() {
@@ -2269,15 +2172,10 @@ fn rb3_bullet_at_500_m_s_does_not_tunnel_a_thin_wall() {
         assert!(x < 0.0, "tick {tick}: bullet at x {x} passed the wall");
     }
 }
-
 /// RB-3 (tunnelling, speed kept): a 500 m/s bullet keeps its speed in flight, so it covers
 /// the 20 m to the wall in its first three ticks rather than being slowed to a per-body
 /// speed cap that a v2 solver must not have.
 #[test]
-#[cfg_attr(
-    any(not(feature = "phys_v2"), feature = "rapier"),
-    ignore = "fails on the current engine: rapier caps a body's speed at 400 m/s; phys2 S3 (speculative contacts + TOI) carries full-speed bodies"
-)]
 fn rb3_bullet_keeps_500_m_s_in_flight() {
     let mut app = physics_app_with(zero_gravity());
     let bullet = dynamic(

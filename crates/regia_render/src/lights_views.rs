@@ -63,8 +63,9 @@ pub const EXTRA_DIRECTIONAL_CONSUMERS: &[&str] = &[
 /// the extra lights since ADR-10214). A `.bake.ron` lists up to four suns since format v3 (`bake_description` above, ADR-7818), and the
 /// two writers of bake descriptions from a level, the level export (`level.export_bake`, `regia
 /// bake-gi --from-scene`) and the editor's bake panel, write the frame's suns since ADR-10204
-/// ([`frame_directional_lights`]). The baked volume still records one sun, so `follow_sun` scales
-/// the extra suns' bounce with the first (a known issue, ADR-10204).
+/// ([`frame_directional_lights`]). Baked volumes store extra directional lights' bounce in their
+/// own component (`GiComponent::ExtraSuns`, `.fgiv` v6, ADR-10494, ADR-15791), so `follow_sun`
+/// scales only the primary sun's bounce.
 pub const SUN_ONLY_PATHS: &[&str] = &["water"];
 
 /// The paths that compile the forward shader (`lab_forward.wgsl`), whose extra directional
@@ -395,6 +396,15 @@ pub fn extra_shadow_tile_code(tiles: Option<(usize, usize)>) -> f32 {
     }
 }
 
+/// The forward shader's view code for [`DebugViewMode::Matcap`] (`view_mode.x`, ADR-15975).
+pub const MATCAP_VIEW_CODE: u32 = 16;
+
+/// Returns true when a frame uniform's `view_mode.x` selects [`DebugViewMode::Matcap`].
+#[must_use]
+pub fn is_matcap_code(view_code: f32) -> bool {
+    view_code.is_finite() && view_code >= 0.0 && (view_code + 0.5) as u32 == MATCAP_VIEW_CODE
+}
+
 /// The forward shader's code for a debug view mode it draws (`view_mode.x` in `lab_forward.wgsl`),
 /// 0 for every other mode.
 #[must_use]
@@ -416,6 +426,8 @@ pub fn shading_view_code(mode: DebugViewMode) -> u32 {
         DebugViewMode::ShadowBiasCheck => 13,
         DebugViewMode::ShadowPages => 14,
         DebugViewMode::ShadowDepth => 15,
+        // ADR-15975: material-capture viewport mode.
+        DebugViewMode::Matcap => MATCAP_VIEW_CODE,
         _ => 0,
     }
 }
@@ -880,6 +892,11 @@ mod tests {
             assert!(crate::debug_shading::handles(mode));
         }
         assert_eq!(shading_view_code(DebugViewMode::Lit), 0);
+        assert_eq!(shading_view_code(DebugViewMode::Matcap), MATCAP_VIEW_CODE);
+        assert!(is_matcap_code(MATCAP_VIEW_CODE as f32));
+        assert!(!is_matcap_code(0.0));
+        assert!(!is_matcap_code(15.0));
+        assert!(!is_matcap_code(f32::NAN));
     }
 
     #[test]

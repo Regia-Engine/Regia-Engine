@@ -14,6 +14,7 @@ use std::time::UNIX_EPOCH;
 use super::Reason;
 use super::scrub::Scrubber;
 use super::zip::{END_BYTES, ZipWriter, entry_overhead};
+use crate::reporter::{open_no_follow, opened_directly};
 
 /// The only extra (non-log-folder) entries a report may hold.
 pub const EXTRA_NAMES: [&str; 1] = ["doctor.txt"];
@@ -170,23 +171,27 @@ fn folder_label(dir: &Path, index: usize) -> String {
         .unwrap_or_else(|| format!("logs{index}"))
 }
 
-/// Reads at most [`PER_FILE_CAP`] bytes from the end of `path` (lossy UTF-8; a cut first line is
-/// dropped). Symlinks are not followed.
-fn read_tail(path: &Path) -> Option<String> {
+/// Reads at most `cap` bytes from the end of `path` (lossy UTF-8; a cut first line is dropped, and so are
+/// the lines of a private-key block whose BEGIN line was cut off).
+/// Symlinks are not followed.
+pub(super) fn read_tail(path: &Path, cap: u64) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = open_no_follow(path).ok()?;
+    if !opened_directly(path, &file) {
+        return None;
+    }
     let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(PER_FILE_CAP);
+    let start = len.saturating_sub(cap);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
-    file.take(PER_FILE_CAP).read_to_end(&mut bytes).ok()?;
+    file.take(cap).read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Some(if start > 0 {
-        text.split_once('\n')
-            .map_or(String::new(), |(_, rest)| rest.to_owned())
+        let rest = text.split_once('\n').map_or("", |(_, rest)| rest);
+        crate::outbox::skip_cut_key_block(rest).to_owned()
     } else {
         text
     })
@@ -220,7 +225,7 @@ pub fn build(input: &BundleInput<'_>) -> Bundle {
     let mut candidates: Vec<Candidate> = listed
         .into_iter()
         .filter_map(|(name, path, modified)| {
-            read_tail(&path).map(|text| Candidate {
+            read_tail(&path, PER_FILE_CAP).map(|text| Candidate {
                 name,
                 modified,
                 text: input.scrubber.scrub(&text),

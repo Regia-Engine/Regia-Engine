@@ -103,8 +103,10 @@ mod tests {
     #[test]
     fn opt_in_features_keep_the_preset() {
         type Opt = fn(&mut crate::RenderProfile);
-        let opts: [(&str, Opt); 12] = [
+        let opts: [(&str, Opt); 15] = [
             ("subsurface_scattering", |p| p.subsurface_scattering = true),
+            ("mesh_blend", |p| p.mesh_blend = true),
+            ("glass_caustics", |p| p.glass_caustics = true),
             // `render.set_many_light_sampling {"mode":"production"}` (ADR-2652).
             ("many_light_sampling", |p| p.many_light_sampling = true),
             ("blue_noise", |p| p.blue_noise = true),
@@ -131,6 +133,8 @@ mod tests {
             ("shadow_occlusion", |p| p.shadow_occlusion = true),
             // ADR-3294: the ground's haze and the weather from the atmosphere tables.
             ("aerial_from_tables", |p| p.aerial_from_tables = true),
+            // `render.set_weather { sky_update_hz }`: the pace of the sky tables.
+            ("sky_update_hz", |p| p.sky_update_hz = 13),
         ];
         for preset in crate::RenderProfilePreset::WITH_OFFLINE {
             for (name, opt) in opts {

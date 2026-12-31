@@ -191,3 +191,35 @@ fn viewer_pwa_shell_uses_the_player_error_code() {
     }
     std::fs::remove_dir_all(root).expect("cleanup");
 }
+
+/// The player files and the studio have a size limit, checked before they are read. The files are sparse.
+#[test]
+fn viewer_pwa_refuses_oversized_inputs() {
+    let (root, out, player) = fixture();
+    let studio = root.join("studio-input");
+    std::fs::create_dir_all(&studio).expect("studio input");
+    std::fs::write(studio.join("env.renv"), b"studio").expect("studio env");
+    let player_limit = 256 << 20;
+    for (file, limit) in [
+        (player.join("regia_web.js"), player_limit),
+        (player.join("regia_web_bg.wasm"), player_limit),
+        (studio.join("env.renv"), regia_viewer_pack::MAX_FILE_BYTES),
+    ] {
+        let kept = std::fs::read(&file).expect("input");
+        std::fs::File::create(&file)
+            .and_then(|f| f.set_len(limit + 1))
+            .expect("sparse file");
+        assert_eq!(
+            regia_viewer_pack::pwa::write(&out, &player, Some(&studio))
+                .map_err(|e| e.code)
+                .err(),
+            Some("pack_too_large"),
+            "{}",
+            file.display()
+        );
+        assert!(!out.join("index.html").exists(), "nothing was written");
+        std::fs::write(&file, kept).expect("restore");
+    }
+    regia_viewer_pack::pwa::write(&out, &player, Some(&studio)).expect("inputs inside the limit");
+    std::fs::remove_dir_all(root).expect("cleanup");
+}

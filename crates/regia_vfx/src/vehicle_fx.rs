@@ -59,7 +59,12 @@ pub const SMOKE_RATE_MAX: f32 = 120.0;
 pub const DUST_RATE_MAX: f32 = 160.0;
 /// Spawn rate of [`WHEEL_SPRAY`] at intensity 1, particles per second.
 pub const SPRAY_RATE_MAX: f32 = 200.0;
-/// The most wheels one [`VehicleFx`] tracks; further keys are ignored.
+/// The longest way one step draws a mark along, in stamp spacings; a wheel that moved further was
+/// put there. At the default spacing it is far past what the fastest car covers in a slow frame.
+const MAX_RUN_STEP_STAMPS: f32 = 128.0;
+
+/// The most wheels one [`VehicleFx`] tracks. A further key takes the place of the wheel longest
+/// without a sample; it is ignored while all of them are in use.
 pub const MAX_FX_WHEELS: usize = 64;
 /// The largest stamp cap any tier or caller may ask for.
 pub const MAX_STAMP_CAP: usize = 8192;
@@ -429,6 +434,8 @@ struct Run {
 #[derive(Clone, Debug)]
 struct WheelFx {
     key: u64,
+    /// The [`VehicleFx::steps`] it was last sampled in.
+    last_step: u64,
     prev_contact: Option<Vec3>,
     run: Option<Run>,
     skid_on: bool,
@@ -457,6 +464,8 @@ pub struct VehicleFx {
     /// `(serial, birth time)`, oldest first.
     ring: VecDeque<(u64, f32)>,
     clock: f32,
+    /// Calls of [`Self::step`] so far.
+    steps: u64,
     next_serial: u64,
     stats: StampStats,
     fresh: Vec<NewStamp>,
@@ -478,6 +487,7 @@ impl VehicleFx {
             wheels: Vec::new(),
             ring: VecDeque::with_capacity(cap + 1),
             clock: 0.0,
+            steps: 0,
             next_serial: 0,
             stats: StampStats::default(),
             fresh: Vec::with_capacity(64),
@@ -559,7 +569,8 @@ impl VehicleFx {
     }
 
     /// Advances every sampled wheel by `dt` seconds and fills `out` (cleared first) with one
-    /// output per sample, in sample order. Wheels missing from `samples` keep their state.
+    /// output per sample, in sample order. Wheels missing from `samples` keep their state until
+    /// another wheel needs their place ([`MAX_FX_WHEELS`]).
     pub fn step(&mut self, dt: f32, samples: &[WheelSample], out: &mut Vec<WheelOutput>) {
         let _span = tracing::debug_span!("vehicle_fx_step", wheels = samples.len()).entered();
         out.clear();
@@ -571,6 +582,7 @@ impl VehicleFx {
             1.0 / 60.0
         };
         self.clock += dt;
+        self.steps += 1;
         for sample in samples {
             let output = self.step_wheel(dt, sample);
             out.push(output);
@@ -600,13 +612,23 @@ impl VehicleFx {
 
     fn slot(&mut self, key: u64) -> Option<usize> {
         if let Some(i) = self.wheels.iter().position(|w| w.key == key) {
+            self.wheels[i].last_step = self.steps;
             return Some(i);
         }
         if self.wheels.len() >= MAX_FX_WHEELS {
-            return None;
+            // Only a wheel that sat out the whole last step is free: when more wheels than the cap
+            // are in use, taking turns would leave every one of them without a mark.
+            let (idle, _) = self
+                .wheels
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.last_step + 1 < self.steps)
+                .min_by_key(|(_, w)| w.last_step)?;
+            self.wheels.remove(idle);
         }
         self.wheels.push(WheelFx {
             key,
+            last_step: self.steps,
             prev_contact: None,
             run: None,
             skid_on: false,
@@ -744,6 +766,11 @@ impl VehicleFx {
         };
         let delta = smooth_plane(p - run.last_vertex, style.normal);
         let dist = delta.length();
+        // A respawn or teleport is not a drive: the mark ends here and a new one starts there.
+        if dist > spacing * MAX_RUN_STEP_STAMPS {
+            self.wheels[i].run = None;
+            return self.lay(i, p, dir, style, kind);
+        }
         let new_dir = if dist > 1e-5 { delta / dist } else { run.last_dir };
         let turned = new_dir.dot(run.last_dir).clamp(-1.0, 1.0).acos() > cfg.max_turn;
         let accept = dist >= spacing || (turned && dist >= spacing * 0.25);

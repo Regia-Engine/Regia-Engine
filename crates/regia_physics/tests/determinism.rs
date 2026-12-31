@@ -297,8 +297,8 @@ fn spawn_rotation_bits_reach_rapier_unchanged() {
     // operation — the libm round trip this test pins is in the spawn conversion).
     app.update();
     let world = app.world().resource::<PhysicsWorld>();
-    let (_, rb) = world.bodies.iter().next().expect("the spawned body");
-    let r = rb.position().rotation;
+    let handle = *world.body_handles().first().expect("the spawned body");
+    let (_, r) = world.body_pose(handle).expect("the spawned body");
     let stored = [r.x.to_bits(), r.y.to_bits(), r.z.to_bits(), r.w.to_bits()];
     let authored = [
         rotation.x.to_bits(),
@@ -308,8 +308,8 @@ fn spawn_rotation_bits_reach_rapier_unchanged() {
     ];
     // What must NOT be in the stored bits is the axis-angle round trip: `atan2` then
     // `sin`/`cos`, whose value depends on the platform libm (pre-fix this test failed).
-    let round_trip =
-        rapier3d::math::Rotation::from_scaled_axis(regia_physics::convert::to_rapier_angvec(rotation));
+    let (axis, angle) = rotation.normalize().to_axis_angle();
+    let round_trip = Quat::from_axis_angle(axis, angle);
     let round_trip = [
         round_trip.x.to_bits(),
         round_trip.y.to_bits(),

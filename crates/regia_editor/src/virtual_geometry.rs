@@ -77,7 +77,7 @@ struct MeshInfo {
 /// Reads the triangle count and skin state of a glTF/GLB document without reading external buffers
 /// or decoding images. Only `TRIANGLES` primitives are counted (matching `gltf_import`).
 fn read_mesh_info(full: &Path) -> Result<MeshInfo, SkipReason> {
-    let bytes = std::fs::read(full).map_err(|_| SkipReason::Unreadable)?;
+    let bytes = regia_agent::confined_fs::read(full).map_err(|_| SkipReason::Unreadable)?;
     let gltf = regia_asset_pipeline::parse_gltf_document(&bytes).map_err(|_| SkipReason::Unreadable)?;
     let document = &gltf.document;
     let mut triangles: u64 = 0;
@@ -294,7 +294,8 @@ fn classify(
         return Err((rel.to_string(), SkipReason::Unreadable));
     }
     let meta_path = regia_asset::meta_path_for(full);
-    let meta_bytes = std::fs::read(&meta_path).map_err(|_| (rel.to_string(), SkipReason::NotImported))?;
+    let meta_bytes =
+        regia_agent::confined_fs::read(&meta_path).map_err(|_| (rel.to_string(), SkipReason::NotImported))?;
     let meta = regia_asset::MetaSidecar::from_ron(&meta_bytes)
         .map_err(|_| (rel.to_string(), SkipReason::Unreadable))?;
     if meta.importer != "gltf" {

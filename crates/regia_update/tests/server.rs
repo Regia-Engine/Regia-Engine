@@ -318,7 +318,221 @@ fn a_swap_cut_off_is_put_back_at_the_next_start() {
         .unwrap_or_default()
         .replace("probation", "swapping");
     fs::write(&journal, text).unwrap_or_else(|err| panic!("{err}"));
-    let (_, lines) = w.start("0.2.0", false);
+    let (next, lines) = w.start("0.2.0", false);
     assert!(lines[0].contains("was cut off"), "{lines:?}");
     assert_eq!(w.running(), "server 0.1.0");
+    // The 0.2.0 program is running over 0.1.0 files: the version put back starts instead.
+    assert_eq!(next, Next::Restart { fresh: false });
+    // The old program itself goes on to update as usual.
+    assert_eq!(w.start("0.1.0", false).0, Next::Restart { fresh: true });
+    assert_eq!(w.running(), "server 0.2.0");
+}
+
+/// A journal that does not read leaves the old files in `previous/` for the owner: this start must not clear them
+/// with a new update.
+#[test]
+fn an_update_that_could_not_be_undone_is_not_followed_by_another() {
+    let w = World::new("damaged", "0.1.0");
+    w.publish("0.2.0");
+    write(&w.root.join(".update/journal.json"), "{not json");
+    write(&w.root.join(".update/previous/kept.txt"), "old file");
+    let (next, lines) = w.start("0.1.0", false);
+    assert_eq!(next, Next::Serve, "{lines:?}");
+    assert!(w.root.join(".update/journal.json.bad").exists());
+    assert!(w.root.join(".update/previous/kept.txt").exists());
+    assert_eq!(w.running(), "server 0.1.0");
+}
+
+/// Every file under `.update/previous`, `journal.json` included, as (path, text).
+fn way_back(root: &Path) -> Vec<(PathBuf, String)> {
+    fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                out.push((path, text));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root.join(".update/previous"), &mut out);
+    let journal = root.join(".update/journal.json");
+    let text = fs::read_to_string(&journal).unwrap_or_default();
+    out.push((journal, text));
+    out.sort();
+    out
+}
+
+/// Marks the finished swap of `w` as one that was cut off before its last step.
+fn cut_off(w: &World) {
+    let journal = w.root.join(".update/journal.json");
+    let text = fs::read_to_string(&journal)
+        .unwrap_or_default()
+        .replace("probation", "swapping");
+    fs::write(&journal, text).unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn archive_requests(w: &World) -> usize {
+    w.server
+        .requests()
+        .iter()
+        .filter(|r| r.contains(".tar.gz"))
+        .count()
+}
+
+/// The running program may be the new version whose files were just moved away, so a recovery ends in a restart of
+/// the old version and never goes on to an install; the start after it serves, so the restart cannot repeat.
+#[test]
+fn a_recovered_start_restarts_the_old_version_once() {
+    let w = World::new("cut-restart", "0.1.0");
+    w.publish("0.2.0");
+    assert_eq!(w.start("0.1.0", false).0, Next::Restart { fresh: true });
+    cut_off(&w);
+    w.publish("0.3.0");
+    let before = archive_requests(&w);
+    let (next, lines) = w.start("0.2.0", false);
+    assert_eq!(next, Next::Restart { fresh: false }, "{lines:?}");
+    assert_eq!(archive_requests(&w), before, "nothing is downloaded: {lines:?}");
+    assert_eq!(w.running(), "server 0.1.0");
+    assert!(w.install().journal().is_none());
+    w.publish("0.1.0");
+    assert_eq!(
+        w.start("0.1.0", false),
+        (Next::Serve, vec![]),
+        "no second restart"
+    );
+}
+
+/// While a recovery cannot finish, no start may touch the journal or `previous/`: they are the only way back.
+#[test]
+fn a_failed_recovery_serves_and_keeps_the_way_back() {
+    let w = World::new("cut-stuck", "0.1.0");
+    w.publish("0.2.0");
+    assert_eq!(w.start("0.1.0", false).0, Next::Restart { fresh: true });
+    cut_off(&w);
+    w.publish("0.3.0");
+    // A file where the folder for the undone files belongs stops the recovery before its first move.
+    let blocker = w.root.join(".update/failed");
+    write(&blocker, "in the way");
+    let kept = way_back(&w.root);
+    let before = archive_requests(&w);
+    for start in 1..=2 {
+        let (next, lines) = w.start("0.2.0", false);
+        assert_eq!(next, Next::Serve, "start {start}: {lines:?}");
+        assert!(lines[0].contains("could not go back"), "start {start}: {lines:?}");
+        assert_eq!(way_back(&w.root), kept, "start {start}");
+        assert_eq!(archive_requests(&w), before, "start {start}: {lines:?}");
+    }
+    fs::remove_file(&blocker).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(w.start("0.2.0", false).0, Next::Restart { fresh: false });
+    assert_eq!(w.running(), "server 0.1.0");
+}
+
+/// A journal that does not read says nothing about which files are old, so the start that finds it installs
+/// nothing, and a later update keeps the old files beside its own until it is confirmed.
+#[test]
+fn a_damaged_journal_never_costs_the_old_files() {
+    let w = World::new("cut-damaged", "0.1.0");
+    w.publish("0.2.0");
+    assert_eq!(w.start("0.1.0", false).0, Next::Restart { fresh: true });
+    write(&w.root.join(".update/journal.json"), "{not json");
+    w.publish("0.3.0");
+    let old_server = Path::new("bin").join(exe("partner-game-server"));
+    let (next, lines) = w.start("0.2.0", false);
+    assert_eq!(next, Next::Serve, "{lines:?}");
+    assert_eq!(w.running(), "server 0.2.0");
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+    assert_eq!(
+        read(w.root.join(".update/previous").join(&old_server)),
+        "server 0.1.0"
+    );
+    let (next, lines) = w.start("0.2.0", false);
+    assert_eq!(next, Next::Restart { fresh: true }, "{lines:?}");
+    assert_eq!(w.running(), "server 0.3.0");
+    assert_eq!(
+        read(w.root.join(".update/previous").join(&old_server)),
+        "server 0.2.0"
+    );
+    let set_aside = w.root.join(".update/previous.bad");
+    assert_eq!(read(set_aside.join(&old_server)), "server 0.1.0");
+    w.install().confirm();
+    assert!(
+        !set_aside.exists(),
+        "a version that came up needs no older way back"
+    );
+    assert!(!w.root.join(".update/journal.json.bad").exists());
+}
+
+fn confirm_now(w: &World) {
+    confirm_later(&w.root, &layout(), Duration::ZERO)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .join()
+        .unwrap_or_else(|_| panic!("confirm thread"));
+}
+
+/// The timer of a running server fires whatever another start of the same install did meanwhile: it keeps an
+/// update on probation and leaves a swap in progress, or a version marked bad, as they are.
+#[test]
+fn a_late_confirm_leaves_another_start_s_update_alone() {
+    let w = World::new("confirm-late", "0.1.0");
+    w.publish("0.2.0");
+    assert_eq!(w.start("0.1.0", false).0, Next::Restart { fresh: true });
+    cut_off(&w);
+    let kept = way_back(&w.root);
+    confirm_now(&w);
+    assert_eq!(way_back(&w.root), kept, "a swap in progress is not confirmed");
+    assert_eq!(w.start("0.2.0", false).0, Next::Restart { fresh: false });
+
+    assert_eq!(w.start("0.1.0", false).0, Next::Restart { fresh: true });
+    assert_eq!(
+        w.start("0.2.0", false).0,
+        Next::Restart { fresh: false },
+        "rolled back"
+    );
+    assert_eq!(w.install().bad_version(), Some(v("0.2.0")));
+    confirm_now(&w);
+    assert_eq!(w.install().bad_version(), Some(v("0.2.0")), "still known bad");
+}
+
+/// The timer belongs to the version that started it: an update another start put on probation since is not its to
+/// keep.
+#[test]
+fn a_confirm_keeps_only_the_update_it_was_started_for() {
+    let w = World::new("confirm-other", "0.1.0");
+    w.publish("0.2.0");
+    assert_eq!(w.start("0.1.0", false).0, Next::Restart { fresh: true });
+    let held = w
+        .install()
+        .lock(&mut || panic!("nobody else holds it"))
+        .unwrap_or_else(|| panic!("held"));
+    let timer =
+        confirm_later(&w.root, &layout(), Duration::from_millis(50)).unwrap_or_else(|err| panic!("{err}"));
+    let journal = w.root.join(".update/journal.json");
+    let other = fs::read_to_string(&journal)
+        .unwrap_or_default()
+        .replace("0.2.0", "0.3.0");
+    fs::write(&journal, &other).unwrap_or_else(|err| panic!("{err}"));
+    drop(held);
+    timer.join().unwrap_or_else(|_| panic!("confirm thread"));
+    assert_eq!(fs::read_to_string(&journal).unwrap_or_default(), other);
+}
+
+/// A confirm never runs beside another process's update step, and gives up rather than wait for one that hangs.
+#[test]
+fn a_confirm_does_not_run_beside_an_update_step_or_wait_for_ever() {
+    let w = World::new("confirm-locked", "0.1.0");
+    w.publish("0.2.0");
+    assert_eq!(w.start("0.1.0", false).0, Next::Restart { fresh: true });
+    let kept = way_back(&w.root);
+    let held = w
+        .install()
+        .lock(&mut || panic!("nobody else holds it"))
+        .unwrap_or_else(|| panic!("held"));
+    confirm_now(&w);
+    assert_eq!(way_back(&w.root), kept, "the lock is held elsewhere");
+    drop(held);
+    confirm_now(&w);
+    assert!(w.install().journal().is_none(), "confirmed once the lock is free");
 }

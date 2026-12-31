@@ -6,15 +6,21 @@
 //! true }`, no editor and no window), using [`regia_agent::render_queue::resolve_entry_job`] and
 //! `regia_agent::render_out_host::out_job` so frames and frame hashes match the editor's Render
 //! Queue panel and `render.out_job`.
+//!
+//! Internal: this app has no `MeshSource` resolver, so it does not draw a level's authored meshes.
+//! The supported path-shot host is `regia editor --headless --render-job` (ADR-16650).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use regia::prelude::*;
+use regia_agent::protocol::RpcError;
 use regia_agent::render_job::{JobBinding, is_valid_date};
 use regia_agent::render_out_host;
 use regia_agent::render_queue::{
@@ -115,12 +121,13 @@ fn run_inner(args: &RenderArgs) -> Result<u8> {
         let label = entry.display_name();
         if !entry.enabled {
             disabled_count += 1;
-            println!("job {} ({label}): disabled", idx + 1);
+            emit_stdout(&format!("job {} ({label}): disabled", idx + 1));
             continue;
         }
-        println!("job {} ({label}): queued", idx + 1);
+        emit_stdout(&format!("job {} ({label}): queued", idx + 1));
         let level_rel = entry.level.as_deref().or(default_level.as_deref());
-        match execute_single_headless_job(&project_dir, entry, level_rel, &date, args.job_timeout_s) {
+        match execute_single_headless_job(&project_dir, entry, idx + 1, level_rel, &date, args.job_timeout_s)
+        {
             JobOutcome::Done {
                 out,
                 frames,
@@ -128,29 +135,33 @@ fn run_inner(args: &RenderArgs) -> Result<u8> {
                 manifest,
             } => {
                 done_count += 1;
-                println!(
+                emit_stdout(&format!(
                     "job {} ({label}): done out={out} frames={frames} first_hash={} manifest={}",
                     idx + 1,
                     first_hash.as_deref().unwrap_or("-"),
                     manifest.as_deref().unwrap_or("-"),
-                );
+                ));
             }
             JobOutcome::Failed { code, message } => {
                 failed_count += 1;
-                println!("job {} ({label}): failed ({code}: {message})", idx + 1);
+                emit_stdout(&format!("job {} ({label}): failed ({code}: {message})", idx + 1));
                 // Failure does not stop the queue: continue to the next job.
             }
             JobOutcome::Cancelled { frames } => {
                 cancelled_count += 1;
-                println!("job {} ({label}): cancelled frames={frames}", idx + 1);
+                emit_stdout(&format!("job {} ({label}): cancelled frames={frames}", idx + 1));
                 // Cancel marks remaining enabled jobs cancelled too.
                 for (rem_idx, rem) in queue.entries.iter().enumerate().skip(idx + 1) {
                     if rem.enabled {
                         cancelled_count += 1;
-                        println!("job {} ({}): cancelled", rem_idx + 1, rem.display_name());
+                        emit_stdout(&format!(
+                            "job {} ({}): cancelled",
+                            rem_idx + 1,
+                            rem.display_name()
+                        ));
                     } else {
                         disabled_count += 1;
-                        println!("job {} ({}): disabled", rem_idx + 1, rem.display_name());
+                        emit_stdout(&format!("job {} ({}): disabled", rem_idx + 1, rem.display_name()));
                     }
                 }
                 break;
@@ -158,9 +169,9 @@ fn run_inner(args: &RenderArgs) -> Result<u8> {
         }
     }
 
-    println!(
+    emit_stdout(&format!(
         "queue summary: done={done_count} failed={failed_count} cancelled={cancelled_count} disabled={disabled_count}"
-    );
+    ));
     if failed_count > 0 {
         Ok(EXIT_FAILED)
     } else if cancelled_count > 0 {
@@ -170,7 +181,8 @@ fn run_inner(args: &RenderArgs) -> Result<u8> {
     }
 }
 
-enum JobOutcome {
+/// How one headless job ended.
+pub(crate) enum JobOutcome {
     Done {
         out: String,
         frames: u64,
@@ -236,7 +248,7 @@ fn build_queue(args: &RenderArgs, project_dir: &Path) -> Result<RenderQueue, Str
     Ok(queue)
 }
 
-fn project_default_level(project_dir: &Path) -> Option<String> {
+pub(crate) fn project_default_level(project_dir: &Path) -> Option<String> {
     let manifest_path = project_dir.join("Regia.toml");
     let text = std::fs::read_to_string(&manifest_path)
         .or_else(|_| std::fs::read_to_string(project_dir.join("regia.toml")))
@@ -249,9 +261,17 @@ fn project_default_level(project_dir: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// One status line on stdout, flushed. A pipe is block-buffered, so the editor's
+/// separate-process reader would otherwise see nothing until the child exits.
+fn emit_stdout(line: &str) {
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+}
+
 fn execute_single_headless_job(
     project_dir: &Path,
     entry: &RenderQueueEntry,
+    job_number: usize,
     level_rel: Option<&str>,
     date: &str,
     timeout_s: u64,
@@ -310,7 +330,16 @@ fn execute_single_headless_job(
         }
     };
 
-    let mut app = build_headless_app(project_dir, level_rel);
+    if let Some(level) = level_rel
+        && let Err(message) = check_level(project_dir, level)
+    {
+        return bad_level(message);
+    }
+
+    let mut app = match build_headless_app(project_dir, level_rel) {
+        Ok(app) => app,
+        Err(message) => return bad_level(message),
+    };
     if app
         .world()
         .get_resource::<regia_render::RuntimeRenderer>()
@@ -348,7 +377,27 @@ fn execute_single_headless_job(
         }
     };
 
-    let started = match render_out_host::out_job(app.world_mut(), &json!({ "job": job_text, "date": date })) {
+    let started = render_out_host::out_job(app.world_mut(), &json!({ "job": job_text, "date": date }));
+    let label = entry.display_name();
+    drive_job(&mut app, started, out, timeout_s, None, |frame, total| {
+        if total > 0 {
+            emit_stdout(&format!("job {job_number} ({label}): {frame}/{total} frames"));
+        }
+    })
+}
+
+/// Updates `app` until the render-out job that `started` answers for ends. A job past `timeout_s`
+/// (0: no limit), or whose `cancel` flag turns true, is cancelled at its next frame. `on_frame` gets
+/// the frames delivered so far and the job's total (0 while unknown), once per change.
+pub(crate) fn drive_job(
+    app: &mut App,
+    started: Result<Value, RpcError>,
+    out: String,
+    timeout_s: u64,
+    cancel: Option<&AtomicBool>,
+    mut on_frame: impl FnMut(u64, u64),
+) -> JobOutcome {
+    let started = match started {
         Ok(v) => v,
         Err(e) => {
             let code = e
@@ -374,6 +423,7 @@ fn execute_single_headless_job(
 
     let deadline = (timeout_s > 0).then(|| Instant::now() + Duration::from_secs(timeout_s));
     let mut cancel_sent = false;
+    let mut reported = 0;
     for _ in 0..HANG_GUARD_FRAMES {
         app.update();
         let progress =
@@ -387,8 +437,13 @@ fn execute_single_headless_job(
                 }
             };
         let status = progress.get("status").and_then(Value::as_str).unwrap_or("");
+        let frames = progress.get("frame").and_then(Value::as_u64).unwrap_or(0);
+        if frames != reported {
+            let total = progress.get("frames").and_then(Value::as_u64).unwrap_or(0);
+            on_frame(frames, total);
+            reported = frames;
+        }
         if !matches!(status, "running" | "cancelling") {
-            let frames = progress.get("frame").and_then(Value::as_u64).unwrap_or(0);
             let first_hash = progress
                 .pointer("/hashes/hashes/0")
                 .and_then(Value::as_str)
@@ -415,7 +470,8 @@ fn execute_single_headless_job(
                 },
             };
         }
-        if !cancel_sent && deadline.is_some_and(|d| Instant::now() > d) {
+        let asked = cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if !cancel_sent && (asked || deadline.is_some_and(|d| Instant::now() > d)) {
             let _ = render_out_host::cancel(app.world_mut(), &json!({ "job": job_id }));
             cancel_sent = true;
         }
@@ -427,7 +483,26 @@ fn execute_single_headless_job(
     }
 }
 
-fn build_headless_app(project_dir: &Path, level_rel: Option<&str>) -> App {
+/// The failure of a job whose level does not load.
+fn bad_level(message: String) -> JobOutcome {
+    JobOutcome::Failed {
+        code: "render_queue_bad_level".to_string(),
+        message,
+    }
+}
+
+/// Reads and parses the level a job names, before a device is opened. The error names the level.
+fn check_level(project_dir: &Path, level: &str) -> Result<(), String> {
+    let path = regia_core::project_path::resolve_read(project_dir, level.trim())
+        .map_err(|e| format!("{level}: {e}"))?;
+    regia_framework::level_assets::load_level_source(&mut World::new(), &path)
+        .map(|_| ())
+        .map_err(|e| format!("{level}: {e}"))
+}
+
+/// The app every headless render runs in: scene, renderer and agent plugins, and the deterministic
+/// desktop-low profile. It holds no level and no camera, and its plugins are not finished yet.
+pub(crate) fn headless_base_app(project_dir: &Path) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     app.add_plugins(regia_scene::ScenePlugin);
@@ -444,39 +519,48 @@ fn build_headless_app(project_dir: &Path, level_rel: Option<&str>) -> App {
     app.insert_resource(settings);
     app.add_systems(
         PostUpdate,
-        camera_global_update.after(regia_framework::sequencer::SequencerSet::Apply),
+        camera_global_update
+            .after(regia_framework::sequencer::SequencerSet::Apply)
+            .after(regia_framework::shots::ShotDriveSet),
     );
+    app
+}
 
+/// Spawns the "CameraTrack" camera when the world has none.
+pub(crate) fn ensure_camera(world: &mut World) {
+    let mut cameras = world.query::<&Camera>();
+    if cameras.iter(world).next().is_some() {
+        return;
+    }
+    let camera = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, 2.6));
+    world.spawn((
+        camera,
+        GlobalTransform(camera.compute_affine()),
+        Name::new("CameraTrack"),
+        Camera {
+            exposure_ev: Some(14.0),
+            clear: ClearMode::Color([0.05, 0.07, 0.12, 1.0]),
+            ..Camera::default()
+        },
+    ));
+}
+
+/// The headless app of one job, with `level_rel` open. The error names a level that does not open:
+/// rendering the placeholder scene in its place would report the wrong picture as done.
+fn build_headless_app(project_dir: &Path, level_rel: Option<&str>) -> Result<App, String> {
+    let mut app = headless_base_app(project_dir);
     if let Some(level_rel) = level_rel {
-        let level_path: PathBuf = project_dir.join(level_rel);
-        if level_path.exists()
-            && let Ok(report) = regia_framework::level_assets::load_level_source(app.world_mut(), &level_path)
-            && let Some(id) = report.level
-        {
-            let _ =
-                regia_scene::level::open_level(app.world_mut(), id, regia_scene::level::LoadMode::Replace);
+        let level_path: PathBuf = project_dir.join(level_rel.trim());
+        let report = regia_framework::level_assets::load_level_source(app.world_mut(), &level_path)
+            .map_err(|e| format!("{level_rel}: {e}"))?;
+        if let Some(id) = report.level {
+            regia_scene::level::open_level(app.world_mut(), id, regia_scene::level::LoadMode::Replace)
+                .map_err(|e| format!("{level_rel}: {e}"))?;
         }
     }
 
     // Ensure at least one active camera exists so standalone sequences without a level still render.
-    let has_camera = {
-        let world = app.world_mut();
-        let mut q = world.query::<&Camera>();
-        q.iter(world).next().is_some()
-    };
-    if !has_camera {
-        let camera = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, 2.6));
-        app.world_mut().spawn((
-            camera,
-            GlobalTransform(camera.compute_affine()),
-            Name::new("CameraTrack"),
-            Camera {
-                exposure_ev: Some(14.0),
-                clear: ClearMode::Color([0.05, 0.07, 0.12, 1.0]),
-                ..Camera::default()
-            },
-        ));
-    }
+    ensure_camera(app.world_mut());
 
     // A frame is renderable only when extraction found a view and a mesh. A sequence-only
     // project has the camera above and nothing else, so the offscreen capture refuses it.
@@ -509,7 +593,7 @@ fn build_headless_app(project_dir: &Path, level_rel: Option<&str>) -> App {
 
     app.finish_plugins();
     app.update();
-    app
+    Ok(app)
 }
 
 fn camera_global_update(mut cameras: Query<(&Transform, &mut GlobalTransform), With<Camera>>) {
@@ -540,4 +624,50 @@ fn collect_world_bindings(world: &mut World, sequence: &Sequence) -> BTreeMap<St
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEQUENCE: &str = r#"(version: 3, name: "shot", fps: 10.0, tracks: [
+        (name: "camera", target: "CameraTrack", property: "transform.position",
+         keys: Vec3([(time: 0.0, value: (0.0, 0.0, 2.6)), (time: 1.0, value: (1.0, 0.0, 2.6))])),
+    ])"#;
+
+    /// A level the job names and the runner cannot load fails the job, with the level's name,
+    /// before a device is opened: rendering the placeholder scene instead would report `done` for
+    /// the wrong picture. A job without a level still gets past this check.
+    #[test]
+    fn a_level_that_does_not_load_fails_its_job() {
+        let root = regia_test_utils::unique_temp_dir("render_queue_bad_level");
+        std::fs::create_dir_all(root.join("assets")).expect("assets");
+        std::fs::write(root.join("assets/shot.seq.ron"), SEQUENCE).expect("sequence");
+        std::fs::write(root.join("assets/broken.level.ron"), "not a level").expect("level");
+        let entry = RenderQueueEntry {
+            name: "shot".into(),
+            enabled: true,
+            source: RenderQueueSource::Sequence("assets/shot.seq.ron".into()),
+            level: None,
+            overrides: RenderQueueOverrides::default(),
+        };
+        let code =
+            |level: Option<&str>| match execute_single_headless_job(&root, &entry, 1, level, "2026-01-01", 1)
+            {
+                JobOutcome::Failed { code, message } => (code, message),
+                JobOutcome::Done { .. } => ("done".into(), String::new()),
+                JobOutcome::Cancelled { .. } => ("cancelled".into(), String::new()),
+            };
+        for level in [
+            "assets/missing.level.ron",
+            "assets/broken.level.ron",
+            "../outside.level.ron",
+        ] {
+            let (code, message) = code(Some(level));
+            assert_eq!(code, "render_queue_bad_level", "{level}: {message}");
+            assert!(message.contains(level), "{level}: {message}");
+        }
+        assert_ne!(code(None).0, "render_queue_bad_level");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

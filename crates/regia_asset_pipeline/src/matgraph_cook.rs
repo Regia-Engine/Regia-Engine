@@ -461,4 +461,56 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// The cooker writes version 2: two tiers that disagree are two permutations.
+    #[test]
+    fn kib_material_quality_permutations() {
+        let root = regia_test_utils::unique_temp_dir("kib-material-quality-permutations");
+        let source = write(
+            &root,
+            "assets/quality.matgraph.ron",
+            r#"(
+                format_version: 6,
+                name: "quality",
+                switches: [(
+                    name: "detail",
+                    default: false,
+                    tiers: { "DesktopHigh": true, "DesktopUltra": true }
+                )],
+                nodes: {
+                    "hi": Vec3((1.0, 0.0, 0.0)),
+                    "lo": Vec3((0.0, 0.0, 1.0)),
+                    "pick": Switch(switch: "detail", on: "hi", off: "lo"),
+                },
+                output: (base_color: Some("pick")),
+            )"#,
+        );
+        let bytes = std::fs::read(&source).expect("source");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let cooked = cook_matgraph(&source, &bytes, &root, &cache, false).expect("cook");
+        let decoded = regia_matgraph::CookedMaterialGraph::from_postcard(&cooked.payload).expect("payload");
+        assert_eq!(decoded.version, 2);
+        assert!(
+            decoded.permutations.len() >= 2,
+            "distinct tier sets stay distinct: {:?}",
+            decoded
+                .permutations
+                .iter()
+                .map(|perm| perm.tiers.clone())
+                .collect::<Vec<_>>()
+        );
+        let high = decoded.permutation_for_tier("DesktopHigh").expect("high");
+        let mobile = decoded.permutation_for_tier("MobileLow").expect("mobile");
+        assert_ne!(high.surface_wgsl, mobile.surface_wgsl);
+        assert_eq!(
+            decoded.permutation_for_level("high").expect("level").surface_wgsl,
+            high.surface_wgsl
+        );
+        assert_eq!(
+            decoded.permutation_for_level("low").expect("level").surface_wgsl,
+            mobile.surface_wgsl
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

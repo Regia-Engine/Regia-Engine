@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use regia_core::user_config::UserConfigError;
 use regia_ecs::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +48,24 @@ pub const USER_LAYOUT_FILE: &str = "editor_layout.ron";
 /// Preference key storing persisted per-workspace editor mode overrides as a JSON object
 /// (`{ "<workspace id>": "<mode id>" }`, ADR-14111).
 pub const WORKSPACE_MODES_PREF: &str = "layout.workspace_modes";
+
+/// Preference key of the graphics backend the editor window starts on (ADR-16870). Read once, when
+/// the window opens ([`graphics_backend_choice`]).
+pub const GRAPHICS_BACKEND_PREF: &str = "graphics.backend";
+/// The names [`GRAPHICS_BACKEND_PREF`] takes, those of
+/// [`BackendChoice::NATIVE`](regia_render::startup_ladder::BackendChoice::NATIVE).
+const GRAPHICS_BACKEND_CHOICES: &[&str] = &["auto", "vulkan", "dx12", "metal"];
+/// The launch flag that starts the window on a backend whatever [`GRAPHICS_BACKEND_PREF`] holds:
+/// `--graphics-backend <auto|vulkan|dx12|metal>`.
+pub const GRAPHICS_BACKEND_FLAG: &str = "--graphics-backend";
+
+/// The start-up ladder's backend choice for these preferences: the backend the user set, or
+/// `Auto` while [`GRAPHICS_BACKEND_PREF`] is at its default.
+#[must_use]
+pub fn graphics_backend_choice(prefs: &EditorPreferences) -> regia_render::startup_ladder::BackendChoice {
+    regia_render::startup_ladder::BackendChoice::parse(prefs.text_ref(GRAPHICS_BACKEND_PREF))
+        .unwrap_or_default()
+}
 
 pub(crate) const SHOW_ADVANCED_PREF: &str = "inspector.show_advanced";
 
@@ -305,6 +324,8 @@ pub const THEME_CHOICES: &[&str] = &[
 
 /// The preference naming the saved custom theme in use (empty: the Theme choice).
 pub const CUSTOM_THEME_PREF: &str = "appearance.custom_theme";
+/// The theme choice preference.
+pub const THEME_PREF: &str = "appearance.theme";
 /// The text scale preference (egui text sizes, separate from the whole-UI scale).
 pub const TEXT_SCALE_PREF: &str = "appearance.text_scale";
 /// The diagnostic color preferences, `#rrggbb` or empty for the theme's color: error, warning,
@@ -340,7 +361,7 @@ fn is_theme_override_key(key: &str) -> bool {
 
 /// Whether a change of `key` recomposes the editor theme ([`apply_appearance`]).
 fn is_appearance_color_key(key: &str) -> bool {
-    key == "appearance.theme" || key == CUSTOM_THEME_PREF || is_theme_override_key(key)
+    key == THEME_PREF || key == CUSTOM_THEME_PREF || is_theme_override_key(key)
 }
 
 /// Extra checks of text preferences whose kind alone is too loose: a diagnostic color is empty or
@@ -371,6 +392,14 @@ fn check_text_value(key: &str, text: &str) -> Result<(), String> {
     {
         return Err(format!(
             "{key} takes a JSON object mapping workspace ids to mode ids (world, terrain, tiles2d, animation, ui_design, modeling), or \"\" for none"
+        ));
+    }
+    if key == crate::brush_stroke::STROKE_PREFS_KEY {
+        crate::brush_stroke::check_pref(text)?;
+    }
+    if key == "agents.session_budget" && !crate::agent_usage::session_budget_ok(text) {
+        return Err(format!(
+            "{key} takes \"\" or a JSON object of 3-letter currency codes to decimal amount strings, such as {{\"USD\":\"1.00\"}}"
         ));
     }
     Ok(())
@@ -406,10 +435,10 @@ pub const PREFS: &[PrefDef] = &[
         tier: PrefTier::Advanced,
     },
     PrefDef {
-        key: "appearance.theme",
+        key: THEME_PREF,
         category: "Appearance",
         label: "Theme",
-        description: "The editor's colors: Piercing Graphite (default), AMOLED Night, Paper, high contrast, or one of the built-in UI themes.",
+        description: "The editor's colors: Piercing Graphite (default), AMOLED Night, Paper, high contrast, or one of the built-in UI themes. Until you choose one, the OS high contrast setting picks the high-contrast theme.",
         kind: PrefKind::Choice(THEME_CHOICES),
         default: PrefDefault::Text("default"),
         tier: PrefTier::Basic,
@@ -428,7 +457,7 @@ pub const PREFS: &[PrefDef] = &[
         key: TEXT_SCALE_PREF,
         category: "Appearance",
         label: "Text scale",
-        description: "Size of the editor's text, separate from the UI scale (which also grows spacing and icons).",
+        description: "Size of the editor's text, separate from the UI scale (which also grows spacing and icons). Until you set it, it follows the OS text size.",
         kind: PrefKind::Float { min: 0.8, max: 2.0 },
         default: PrefDefault::Float(1.0),
         tier: PrefTier::Basic,
@@ -459,7 +488,7 @@ pub const PREFS: &[PrefDef] = &[
         key: crate::brand_motion::REDUCED_MOTION_PREF,
         category: "Appearance",
         label: "Reduce motion",
-        description: "No overlay fades, a static … instead of the spinner, and a parked progress block.",
+        description: "No overlay fades, a static … instead of the spinner, and a parked progress block. Until you set it, it follows the OS setting.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
         tier: PrefTier::Basic,
@@ -649,6 +678,15 @@ pub const PREFS: &[PrefDef] = &[
             on change and the editor idles (ADR-10809).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: "viewport.matcap",
+        category: "Viewport",
+        label: "Matcap preset",
+        description: "Built-in matcap preset used when a viewport pane switches to Matcap view (ADR-15975).",
+        kind: PrefKind::Choice(&regia_render::MatcapPreset::NAMES),
+        default: PrefDefault::Text("clay"),
         tier: PrefTier::Basic,
     },
     PrefDef {
@@ -1018,6 +1056,62 @@ pub const PREFS: &[PrefDef] = &[
         default: PrefDefault::Text("viewport"),
         tier: PrefTier::Basic,
     },
+    // Where the play window opens and whether it stays above other windows (`crate::play_window`, ADR-13414).
+    PrefDef {
+        key: crate::play_window::PREF_PLACEMENT,
+        category: "Play",
+        label: "Play window placement",
+        description: "Where the play window opens: remembered (where it was last closed, centered when that spot is on no monitor now), centered on the chosen monitor, or system (the window manager decides).",
+        kind: PrefKind::Choice(crate::play_window::PLACEMENT_CHOICES),
+        default: PrefDefault::Text(crate::play_window::PLACEMENT_REMEMBERED),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::play_window::PREF_MONITOR,
+        category: "Play",
+        label: "Play window monitor",
+        description: "Monitor the play window centers on: -1 for the editor window's monitor, else the monitor's number from 0 (a number past the last monitor uses the editor's).",
+        kind: PrefKind::Int { min: -1, max: 31 },
+        default: PrefDefault::Int(-1),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::play_window::PREF_ON_TOP,
+        category: "Play",
+        label: "Play window always on top",
+        description: "Keep the play window above other windows, the editor's included, while it is open.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    // What the dock does when play starts and stops (`crate::pie_dock`, ADR-13414).
+    PrefDef {
+        key: crate::pie_dock::PREF_TAB_ON_PLAY,
+        category: "Play",
+        label: "Tab to show on play",
+        description: "Dock tab brought forward when a play session starts (none leaves the dock as it is).",
+        kind: PrefKind::Choice(crate::pie_dock::TAB_CHOICES),
+        default: PrefDefault::Text(crate::pie_dock::TAB_NONE),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::pie_dock::PREF_TAB_ON_STOP,
+        category: "Play",
+        label: "Tab to show on stop",
+        description: "Dock tab brought forward when a play session ends (none leaves the dock as it is).",
+        kind: PrefKind::Choice(crate::pie_dock::TAB_CHOICES),
+        default: PrefDefault::Text(crate::pie_dock::TAB_NONE),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::pie_dock::PREF_CLEAR_LOG_ON_PLAY,
+        category: "Play",
+        label: "Clear the Output Log on play",
+        description: "Empty the Output Log's lines when a play session starts, so it shows only the session's output.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
     // Viewport navigation (ADR-7755): the session defaults of `camera_nav::CameraNav` and the clip planes.
     PrefDef {
         key: "camera.invert_orbit_x",
@@ -1199,6 +1293,18 @@ pub const PREFS: &[PrefDef] = &[
         default: PrefDefault::Bool(false),
         tier: PrefTier::Basic,
     },
+    PrefDef {
+        key: GRAPHICS_BACKEND_PREF,
+        category: "Viewport",
+        label: "Graphics backend",
+        description: "The graphics API the editor starts on, at the next start: auto (the platform's \
+            default, with safer steps when it fails), vulkan, dx12 (Windows) or metal (macOS). \
+            A backend you pick is never replaced on its own: when it fails, the editor says so \
+            and stops, and --graphics-backend auto starts it again.",
+        kind: PrefKind::Choice(GRAPHICS_BACKEND_CHOICES),
+        default: PrefDefault::Text("auto"),
+        tier: PrefTier::Advanced,
+    },
     // Box and lasso selection rules (`crate::region_select`, ADR-13223); read where they act.
     PrefDef {
         key: "viewport.box_select_mode",
@@ -1322,6 +1428,15 @@ pub const PREFS: &[PrefDef] = &[
         tier: PrefTier::Advanced,
     },
     PrefDef {
+        key: crate::history_markers::PREF_MARK_BEFORE_PLAN,
+        category: "Agents",
+        label: "Mark history before plan approval",
+        description: "Automatically create a project history marker named after the plan's first step when approving a hosted agent plan.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
         key: "vcs.lock_on_edit",
         category: "Revision control",
         label: "Lock on edit",
@@ -1347,6 +1462,16 @@ pub const PREFS: &[PrefDef] = &[
         description: "Record and match shortcuts by where a key sits on the keyboard, not by the letter the layout prints on it, so a binding fires on the same keys on any layout. Stored shortcuts name the key at that position on a US layout.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
+    },
+    // Letter shortcuts by position (`crate::letter_keys::LETTER_POSITIONS_PREF`, ADR-16754).
+    PrefDef {
+        key: crate::letter_keys::LETTER_POSITIONS_PREF,
+        category: "Keyboard",
+        label: "Match letter shortcuts by key position",
+        description: "On AZERTY, QWERTZ, Dvorak and other layouts, match letter shortcuts without Ctrl or Cmd (W/A/S/D, Q/W/E/R) by where the key sits, so they stay under the same fingers as on a US keyboard. Menus name the key your layout prints. Ctrl and Cmd shortcuts follow the printed letter.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(true),
         tier: PrefTier::Advanced,
     },
     // Radial menu hold mouse trigger and favorite commands (P-031, ADR-14139).
@@ -1477,6 +1602,24 @@ pub const PREFS: &[PrefDef] = &[
         default: PrefDefault::Bool(false),
         tier: PrefTier::Basic,
     },
+    PrefDef {
+        key: crate::brush_stroke::STROKE_PREFS_KEY,
+        category: "Brushes",
+        label: "Stroke settings",
+        description: "Per-brush stroke controls (spacing, stabilizer, lazy mouse, jitter, symmetry and pressure) as one JSON object. Empty keeps every brush at its previous dab placement.",
+        kind: PrefKind::Text { max: 8192 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "agents.session_budget",
+        category: "Agents",
+        label: "Session budget",
+        description: "Per-session reported-cost ceilings, one decimal amount per 3-letter currency. Empty means no ceiling. When a session's reported cost reaches a ceiling, that session's edits stop until Continue. The editor keeps working. This does not stop spending outside the protocol and stores no balance.",
+        kind: PrefKind::Text { max: 1024 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
 ];
 
 /// Preferences only the owner sets: `editor.prefs_set` refuses them. The code editor command names a
@@ -1491,6 +1634,7 @@ pub const OWNER_ONLY_PREFS: &[&str] = &[
     crate::content_external::TERMINAL_PREF,
     crate::content_external::PROGRAMS_PREF,
     crate::remote_sessions::TRACY_PATH_PREF,
+    "agents.session_budget",
 ];
 
 /// The setting called `key`.
@@ -1554,27 +1698,44 @@ impl std::fmt::Display for PrefsError {
 
 impl std::error::Error for PrefsError {}
 
-/// The user's editor preferences (only the values that differ from the defaults).
+/// The user's editor preferences: the values that differ from the defaults, and any value set for a
+/// preference that follows the OS while unset ([`crate::os_accessibility::OS_FOLLOWING_PREFS`]).
 #[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct EditorPreferences {
     values: BTreeMap<&'static str, PrefValue>,
     /// Keys this build does not know, kept so a save does not drop a newer editor's settings.
     unknown: BTreeMap<String, PrefValue>,
+    /// Values in force over the user's own until they are cleared ([`set_session_prefs`]). They are
+    /// never written to a file.
+    session: BTreeMap<&'static str, PrefValue>,
     /// Bumped by every change ([`Self::generation`]).
     generation: u64,
 }
 
+/// Whether `value` is stored: it differs from the default, or `def` follows the OS while unset, so
+/// a stored default overrides the OS.
+fn keeps_value(def: &PrefDef, value: &PrefValue) -> bool {
+    crate::os_accessibility::follows_os(def.key) || *value != def.default.value()
+}
+
 impl EditorPreferences {
-    /// The effective value of `key` (the default when unset). `None` for an unknown key.
+    /// The value of `key` (the default when unset, whatever the OS says;
+    /// [`crate::os_accessibility::effective`] adds the OS). `None` for an unknown key.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<PrefValue> {
         let def = find_pref(key)?;
-        Some(
-            self.values
-                .get(def.key)
-                .cloned()
-                .unwrap_or_else(|| def.default.value()),
-        )
+        if let Some(value) = self.session.get(def.key) {
+            return Some(value.clone());
+        }
+        Some(self.own(def))
+    }
+
+    /// The user's own value of `def`, whatever this session shows over it.
+    fn own(&self, def: &PrefDef) -> PrefValue {
+        self.values
+            .get(def.key)
+            .cloned()
+            .unwrap_or_else(|| def.default.value())
     }
 
     /// A bool setting's value (`false` for an unknown key or another kind).
@@ -1617,7 +1778,7 @@ impl EditorPreferences {
         let Some(def) = find_pref(key) else {
             return "";
         };
-        match self.values.get(def.key) {
+        match self.session.get(def.key).or_else(|| self.values.get(def.key)) {
             Some(PrefValue::Text(value)) => value,
             Some(_) => "",
             None => match def.default {
@@ -1627,14 +1788,15 @@ impl EditorPreferences {
         }
     }
 
-    /// Whether `key` holds its default.
+    /// Whether `key` is unset, so it holds its default (or follows the OS).
     #[must_use]
     pub fn is_default(&self, key: &str) -> bool {
-        !self.values.contains_key(key)
+        !self.values.contains_key(key) && !self.session.contains_key(key)
     }
 
-    /// Sets `key` to `value` (a value equal to the default is stored as "unset"). Returns whether
-    /// the effective value changed.
+    /// Sets the user's own `key` to `value`. A value equal to the default is stored as "unset", except
+    /// for a preference that follows the OS, where it is an override of the OS value. Returns whether
+    /// anything changed.
     ///
     /// # Errors
     ///
@@ -1642,13 +1804,16 @@ impl EditorPreferences {
     pub fn set(&mut self, key: &str, value: &PrefValue) -> Result<bool, PrefsError> {
         let def = find_pref(key).ok_or_else(|| PrefsError::UnknownPref(key.to_owned()))?;
         let value = def.check(value).map_err(PrefsError::BadValue)?;
-        let before = self.get(def.key);
-        if value == def.default.value() {
-            self.values.remove(def.key);
+        let before = if keeps_value(def, &value) {
+            self.values.insert(def.key, value.clone())
         } else {
-            self.values.insert(def.key, value);
-        }
-        let changed = before != self.get(def.key);
+            self.values.remove(def.key)
+        };
+        // An unset preference that follows the OS differs from one set to the default.
+        let changed = match before {
+            Some(before) => before != value,
+            None => self.values.contains_key(def.key),
+        };
         if changed {
             self.generation += 1;
         }
@@ -1731,6 +1896,7 @@ impl EditorPreferences {
             crate::editor_keymap::ImportMode::Replace => Self {
                 values: file.values.clone(),
                 unknown: file.unknown.clone(),
+                session: self.session.clone(),
                 generation: self.generation,
             },
         };
@@ -1760,7 +1926,11 @@ impl EditorPreferences {
         applied.sort();
         let changed: Vec<String> = PREFS
             .iter()
-            .filter(|d| self.get(d.key) != next.get(d.key))
+            .filter(|d| {
+                self.own(d) != next.own(d)
+                    || (crate::os_accessibility::follows_os(d.key)
+                        && self.values.contains_key(d.key) != next.values.contains_key(d.key))
+            })
             .map(|d| d.key.to_owned())
             .collect();
         if !changed.is_empty() {
@@ -1868,7 +2038,7 @@ impl EditorPreferences {
                     prefs.unknown.insert(key, value);
                 }
                 Some(def) => match def.check(&value) {
-                    Ok(value) if value == def.default.value() => {}
+                    Ok(value) if !keeps_value(def, &value) => {}
                     Ok(value) => {
                         prefs.values.insert(def.key, value);
                     }
@@ -2025,27 +2195,33 @@ fn migrate_prefs(text: &str) -> Result<PrefsFileV1, PrefsError> {
     Ok(file)
 }
 
-/// The per-user editor configuration directory: [`regia_core::user_config::user_config_dir`],
+/// The per-user editor configuration directory: [`regia_core::user_config::resolve_user_config_dir`],
 /// which `regia setup` resolves too (spec 125 § 6.3, ADR-10187; the rules are documented there).
 ///
 /// - `$REGIA_EDITOR_CONFIG_DIR` (and its pre-rename spelling) always wins.
-/// - On Windows: `%APPDATA%`, then `%USERPROFILE%`, then the temp directory.
+/// - In a cargo test process: a temporary directory of the process's own, never the user's.
+/// - On Windows: `%APPDATA%`, then `%USERPROFILE%`.
 /// - Elsewhere: `$XDG_CONFIG_HOME`, then `$HOME/.config`, then `%APPDATA%`, then
-///   `%USERPROFILE%`, then the temp directory (ADR-4825).
+///   `%USERPROFILE%` (ADR-4825).
 ///
 /// The chosen base gets a `regia` sub-directory.
-#[must_use]
-pub fn user_config_dir() -> PathBuf {
-    regia_core::user_config::user_config_dir()
+///
+/// # Errors
+/// [`UserConfigError`]: there is no such directory. No other one takes its place, so the caller writes no
+/// per-user file (ADR-16830).
+pub fn user_config_dir() -> Result<PathBuf, UserConfigError> {
+    regia_core::user_config::resolve_user_config_dir()
 }
 
 /// Pure resolution of [`user_config_dir`] over an `env` lookup closure
-/// ([`regia_core::user_config::user_config_dir_from`]).
+/// ([`regia_core::user_config::resolve_user_config_dir_from`]). Only the resolver tests call it; the
+/// editor itself resolves through [`user_config_dir`].
+#[cfg(test)]
 pub(crate) fn user_config_dir_from(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
     windows: bool,
-) -> PathBuf {
-    regia_core::user_config::user_config_dir_from(env, windows)
+) -> Result<PathBuf, UserConfigError> {
+    regia_core::user_config::resolve_user_config_dir_from(env, windows)
 }
 
 /// Where the per-user editor files live. Insert it to make the editor read and write them
@@ -2054,15 +2230,41 @@ pub(crate) fn user_config_dir_from(
 pub struct EditorConfigPaths {
     /// The directory holding `editor_prefs.ron`, `editor_keymap.ron` and `editor_layout.ron`.
     pub dir: Option<PathBuf>,
+    /// Why there is no directory, when the user should have one. The preferences and the keymap then
+    /// report themselves as read-only with this reason.
+    pub refused: Option<UserConfigError>,
 }
 
 impl EditorConfigPaths {
-    /// The real user directory ([`user_config_dir`]).
+    /// The real user directory ([`user_config_dir`]), or the reason there is none.
     #[must_use]
     pub fn user() -> Self {
-        Self {
-            dir: Some(user_config_dir()),
+        Self::from_resolved(user_config_dir())
+    }
+
+    fn from_resolved(resolved: Result<PathBuf, UserConfigError>) -> Self {
+        match resolved {
+            Ok(dir) => Self::at(dir),
+            Err(error) => {
+                tracing::warn!(
+                    target: "regia_editor",
+                    code = error.code(),
+                    "{error}; settings are kept for this session only"
+                );
+                Self {
+                    dir: None,
+                    refused: Some(error),
+                }
+            }
         }
+    }
+
+    /// The `read_only` text of a store whose directory was refused: the code and the reason.
+    #[must_use]
+    pub fn refused_text(&self) -> Option<String> {
+        self.refused
+            .as_ref()
+            .map(|error| format!("{}: {error}", error.code()))
     }
 
     /// A given directory (tests, portable installs).
@@ -2070,6 +2272,7 @@ impl EditorConfigPaths {
     pub fn at(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: Some(dir.into()),
+            refused: None,
         }
     }
 
@@ -2099,7 +2302,8 @@ pub struct PrefsStore {
     pub loaded: bool,
     /// The generation last written (or read).
     pub saved_generation: u64,
-    /// Set when the file must not be written (a newer editor wrote it); the reason.
+    /// Set when the file must not be written (a newer editor wrote it, or there is no settings
+    /// directory); the reason.
     pub read_only: Option<String>,
     /// What the last read reported (dropped values, unknown keys).
     pub diagnostics: Vec<String>,
@@ -2119,6 +2323,9 @@ pub fn load_prefs(world: &mut World) {
         .and_then(EditorConfigPaths::prefs_file);
     let mut store = PrefsStore {
         loaded: true,
+        read_only: world
+            .get_resource::<EditorConfigPaths>()
+            .and_then(EditorConfigPaths::refused_text),
         ..Default::default()
     };
     let mut prefs = EditorPreferences::default();
@@ -2149,8 +2356,17 @@ pub fn load_prefs(world: &mut World) {
         .cloned()
     {
         for def in PREFS {
-            if let Some(value) = session.get(def.key).filter(|_| !session.is_default(def.key)) {
-                let _ = prefs.set(def.key, &value);
+            if let Some(value) = session.values.get(def.key) {
+                let _ = prefs.set(def.key, value);
+            }
+        }
+        if !session.session.is_empty() {
+            let unsaved = prefs.generation != store.saved_generation;
+            prefs.session = session.session;
+            // Applied like a change, but on its own no reason to save.
+            prefs.generation += 1;
+            if !unsaved {
+                store.saved_generation = prefs.generation;
             }
         }
     }
@@ -2164,7 +2380,7 @@ pub fn load_prefs(world: &mut World) {
 ///
 /// The file cannot be read, does not parse, or is from a newer editor.
 pub fn read_prefs_file(path: &Path) -> Result<Option<(EditorPreferences, Vec<String>)>, PrefsError> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match regia_core::regular_file::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(PrefsError::Io(format!("cannot read {}: {e}", path.display()))),
@@ -2209,17 +2425,47 @@ pub fn persist_prefs(world: &mut World) -> bool {
     wrote
 }
 
-/// What the last [`apply_prefs`] applied: the effective value of every setting.
+/// Puts `values` in force over the user's own preferences, or with an empty list ends that. The
+/// user's file, and what [`EditorPreferences::set`] stores meanwhile, stay as they are: a process
+/// that is killed has nothing to put back. Unknown keys and values of the wrong kind are ignored.
+pub fn set_session_prefs(world: &mut World, values: &[(&str, PrefValue)]) {
+    let session: BTreeMap<&'static str, PrefValue> = values
+        .iter()
+        .filter_map(|(key, value)| {
+            let def = find_pref(key)?;
+            Some((def.key, def.check(value).ok()?))
+        })
+        .collect();
+    let mut prefs = world.get_resource_or_insert_with(EditorPreferences::default);
+    if prefs.session == session {
+        return;
+    }
+    let before = prefs.generation;
+    prefs.session = session;
+    prefs.generation += 1;
+    let now = prefs.generation;
+    // Nothing of the user's changed, so there is nothing to save.
+    if let Some(mut store) = world.get_resource_mut::<PrefsStore>()
+        && store.saved_generation == before
+    {
+        store.saved_generation = now;
+    }
+}
+
+/// What the last [`apply_prefs`] applied: the effective value of every setting, and the OS settings
+/// it was computed from.
 #[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct AppliedPrefs {
     generation: Option<u64>,
+    os: regia_platform::OsAccessibilitySettings,
     values: BTreeMap<&'static str, PrefValue>,
 }
 
-/// Applies changed preferences to the editor: theme (with the custom theme and diagnostic colors,
+/// Applies changed preferences, and a change of the OS accessibility settings the unset ones follow
+/// ([`crate::os_accessibility`]), to the editor: theme (with the custom theme and diagnostic colors,
 /// [`apply_appearance`]), UI scale and text scale (`ctx`), camera speed and field of view, viewport
-/// grid and realtime. The first call applies only the settings that are not at
-/// their default, so an editor without preferences is left exactly as it was; later calls apply
+/// grid and realtime. The first call applies only the settings that are set or
+/// not at their default, so an editor without preferences is left exactly as it was; later calls apply
 /// the settings whose value changed. Returns the keys it applied.
 pub fn apply_prefs(ctx: Option<&egui::Context>, world: &mut World) -> Vec<&'static str> {
     // ADR-7733: egui's keyboard zoom is off (its Ctrl+0 reset clashed with camera bookmark 0);
@@ -2232,11 +2478,12 @@ pub fn apply_prefs(ctx: Option<&egui::Context>, world: &mut World) -> Vec<&'stat
     let Some(prefs) = world.get_resource::<EditorPreferences>() else {
         return Vec::new();
     };
-    // An idle frame only reads the generation; snapshot ownership is needed on a change
+    let os = crate::os_accessibility::current(world);
+    // An idle frame only reads the generation and the OS settings; snapshot ownership is needed on a change
     // because applying a preference mutates the world (ADR-11279).
     if world
         .get_resource::<AppliedPrefs>()
-        .is_some_and(|applied| applied.generation == Some(prefs.generation()))
+        .is_some_and(|applied| applied.generation == Some(prefs.generation()) && applied.os == os)
     {
         return Vec::new();
     }
@@ -2247,9 +2494,10 @@ pub fn apply_prefs(ctx: Option<&egui::Context>, world: &mut World) -> Vec<&'stat
     let mut appearance = false;
     let mut theme_reload = false;
     for def in PREFS {
-        let value = prefs.get(def.key).unwrap_or_else(|| def.default.value());
+        let value =
+            crate::os_accessibility::effective(&prefs, &os, def.key).unwrap_or_else(|| def.default.value());
         let differs = if first {
-            !prefs.is_default(def.key)
+            !prefs.is_default(def.key) || value != def.default.value()
         } else {
             applied.values.get(def.key) != Some(&value)
         };
@@ -2265,6 +2513,7 @@ pub fn apply_prefs(ctx: Option<&egui::Context>, world: &mut World) -> Vec<&'stat
         }
     }
     applied.generation = Some(prefs.generation());
+    applied.os = os;
     world.insert_resource(applied);
     // A theme choice reloads the theme file; a diagnostic color alone is reapplied over the tokens
     // in the world, so an unsaved Theme page edit survives.
@@ -2281,6 +2530,19 @@ pub fn apply_prefs(ctx: Option<&egui::Context>, world: &mut World) -> Vec<&'stat
 /// The theme tokens [`apply_appearance`] loaded, before the diagnostic color overrides.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct AppearanceBase(pub crate::theme::ThemeTokens);
+
+/// Installs `tokens` as the loaded theme ([`AppearanceBase`]) and as the editor's look, with the
+/// diagnostic color and the selection and gizmo look preferences applied over them.
+pub fn wear_theme(world: &mut World, mut tokens: crate::theme::ThemeTokens) {
+    let prefs = world
+        .get_resource::<EditorPreferences>()
+        .cloned()
+        .unwrap_or_default();
+    world.insert_resource(AppearanceBase(tokens.clone()));
+    diagnostic_colors(&prefs).apply_to(&mut tokens);
+    overlay_overrides(&prefs).apply_to(&mut tokens);
+    world.insert_resource(tokens);
+}
 
 /// Reapplies the diagnostic color and the selection and gizmo look preferences over the world's
 /// tokens: their slots go back to the loaded theme ([`AppearanceBase`]), then the overrides apply;
@@ -2392,7 +2654,7 @@ pub fn overlay_overrides(prefs: &EditorPreferences) -> crate::theme::OverlayOver
 }
 
 /// Composes the editor theme from the preferences and installs it (tokens and source): the Theme
-/// choice, replaced by the saved custom theme when `appearance.custom_theme` names one that loads
+/// choice in force ([`crate::os_accessibility::theme_choice`]), replaced by the saved custom theme when `appearance.custom_theme` names one that loads
 /// (from [`EditorConfigPaths`]), then the diagnostic color overrides. A custom theme that does not
 /// load keeps the Theme choice and is reported in [`AppearanceStatus`].
 pub fn apply_appearance(world: &mut World) {
@@ -2401,7 +2663,8 @@ pub fn apply_appearance(world: &mut World) {
         .get_resource::<EditorPreferences>()
         .cloned()
         .unwrap_or_default();
-    let choice = prefs.text("appearance.theme"); // l10n: verbatim
+    let os = crate::os_accessibility::current(world);
+    let choice = crate::os_accessibility::theme_choice(&prefs, &os).to_owned();
     let (mut tokens, mut source) = match crate::theme::builtin_editor_theme(&choice) {
         Ok(found) => found,
         Err(err) => {
@@ -2430,17 +2693,45 @@ pub fn apply_appearance(world: &mut World) {
             }
         }
     }
-    world.insert_resource(AppearanceBase(tokens.clone()));
-    diagnostic_colors(&prefs).apply_to(&mut tokens);
-    overlay_overrides(&prefs).apply_to(&mut tokens);
-    world.insert_resource(tokens);
+    let brand_worn = custom.is_empty() || status.custom_theme_error.is_some();
+    if brand_worn
+        && let Some(mode) = crate::design_tokens::brand_mode_for_choice(&choice)
+        && let Some(seeded) = world
+            .get_resource::<crate::design_tokens::DesignTokenRegistry>()
+            .and_then(|registry| registry.seeded_brand_tokens(mode))
+    {
+        tokens = seeded;
+    }
+    wear_theme(world, tokens);
     world.insert_resource(source);
     world.insert_resource(status);
+    if let Some(mode) = crate::design_tokens::brand_mode_for_choice(&choice) {
+        let mut reg = world.get_resource_or_insert_with(crate::design_tokens::DesignTokenRegistry::default);
+        reg.active_theme = crate::design_tokens::BRAND_THEME_NAME.to_owned();
+        reg.active_mode = mode.to_owned();
+    }
 }
 
 /// Id of the unscaled text styles kept in an egui context by [`apply_text_scale`].
 fn text_base_key() -> egui::Id {
     egui::Id::new("regia_editor::editor_prefs::text_base")
+}
+
+/// Id of the last scale passed to [`apply_text_scale`], kept in the egui context.
+fn text_scale_key() -> egui::Id {
+    egui::Id::new("regia_editor::editor_prefs::text_scale")
+}
+
+/// Takes the current text style sizes of `ctx` as the new unscaled sizes and applies the last
+/// [`apply_text_scale`] scale to them again. A theme that sets its own type scale calls this after
+/// writing its sizes, so the text scale preference keeps applying on top of the new sizes instead
+/// of the previous theme's.
+pub fn rebase_text_scale(ctx: &egui::Context) {
+    let scale: Option<f32> = ctx.data(|d| d.get_temp(text_scale_key()));
+    ctx.data_mut(|d| d.remove::<std::sync::Arc<BTreeMap<egui::TextStyle, f32>>>(text_base_key()));
+    if let Some(scale) = scale {
+        apply_text_scale(ctx, scale);
+    }
 }
 
 /// Scales every egui text style of `ctx` to `scale` times its size before the first call (kept in
@@ -2468,6 +2759,7 @@ pub fn apply_text_scale(ctx: &egui::Context, scale: f32) {
     } else {
         1.0
     };
+    ctx.data_mut(|d| d.insert_temp(text_scale_key(), scale));
     ctx.all_styles_mut(|style| {
         for (text_style, font) in &mut style.text_styles {
             if let Some(size) = base.get(text_style) {
@@ -2520,6 +2812,13 @@ fn apply_one(ctx: Option<&egui::Context>, world: &mut World, key: &str, value: &
             world
                 .get_resource_or_insert_with(crate::viewport::ViewportSettings::default)
                 .realtime = *on;
+        }
+        ("viewport.matcap", PrefValue::Text(name)) => {
+            if let Some(preset) = regia_render::MatcapPreset::from_name(name) {
+                world
+                    .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+                    .source = regia_render::MatcapSource::Builtin(preset);
+            }
         }
         // The camera preview size (ADR-7768).
         ("viewport.camera_preview", PrefValue::Text(name)) => {
@@ -2619,6 +2918,32 @@ mod tests {
         assert_eq!(tokens.signal, edited);
     }
 
+    /// An accent seed stays when the preferences load the theme again, and the diagnostic color
+    /// preferences keep applying over the seeded look.
+    #[test]
+    fn an_accent_seed_survives_a_theme_reload_and_keeps_the_color_preferences() {
+        let mut world = World::new();
+        world.insert_resource(EditorPreferences::default());
+        world
+            .resource_mut::<EditorPreferences>()
+            .set("appearance.color_error", &PrefValue::Text("#fa0a0a".into()))
+            .unwrap();
+        apply_appearance(&mut world);
+        let shipped = world.resource::<crate::theme::ThemeTokens>().signal;
+        let seed = regia_ui::theme_tokens::parse_hex_color("#e0487a");
+        let brand = crate::design_tokens::BRAND_THEME_NAME;
+        let applied = crate::design_tokens::set_accent_seed(&mut world, brand, None, seed).unwrap();
+        assert!(applied);
+        let seeded = world.resource::<crate::theme::ThemeTokens>().clone();
+        assert_ne!(seeded.signal, shipped);
+        assert_eq!(seeded.error, egui::Color32::from_rgb(250, 10, 10));
+        apply_appearance(&mut world);
+        assert_eq!(*world.resource::<crate::theme::ThemeTokens>(), seeded);
+        crate::design_tokens::set_accent_seed(&mut world, brand, None, None).unwrap();
+        apply_appearance(&mut world);
+        assert_eq!(world.resource::<crate::theme::ThemeTokens>().signal, shipped);
+    }
+
     /// VPD-07: the selection and gizmo look preferences override the theme's overlay tokens
     /// without reloading it, are checked as colors and ranges, and clearing them restores the
     /// theme's values.
@@ -2679,6 +3004,55 @@ mod tests {
     /// FU-4 (ADR-7733): Ctrl+Plus / Ctrl+= / Ctrl+Minus step `appearance.ui_scale`, the zoom
     /// reset has its own rebindable binding (Ctrl+Alt+0 built in), egui's own keyboard zoom is
     /// off, and the scale the keys set survives a save and load of the preferences.
+    #[test]
+    fn session_values_win_until_they_end_and_never_reach_the_file() {
+        let dir = regia_test_utils::TempDir::new("session-prefs");
+        let mut own = EditorPreferences::default();
+        own.set("appearance.ui_scale", &PrefValue::Float(1.25))
+            .expect("scale");
+        let file = own.to_text();
+        std::fs::write(dir.path().join("editor_prefs.ron"), &file).expect("write");
+        let on_disk = || std::fs::read_to_string(dir.path().join("editor_prefs.ron")).expect("read");
+        let scale = |world: &World| world.resource::<EditorPreferences>().float("appearance.ui_scale");
+
+        // Asked for before the file is read, as a call before the first frame does.
+        let mut world = World::new();
+        world.insert_resource(EditorConfigPaths::at(dir.path()));
+        set_session_prefs(&mut world, &[("appearance.ui_scale", PrefValue::Float(1.5))]);
+        load_prefs(&mut world);
+        assert_eq!(scale(&world), 1.5);
+        assert!(!persist_prefs(&mut world), "nothing of the user's changed");
+        assert_eq!(on_disk(), file);
+
+        // What the user changes meanwhile is stored, and shows when the session values end.
+        world
+            .resource_mut::<EditorPreferences>()
+            .set("appearance.ui_scale", &PrefValue::Float(2.0))
+            .expect("scale");
+        assert_eq!(scale(&world), 1.5);
+        assert!(persist_prefs(&mut world));
+        let (read, _) = EditorPreferences::from_text(&on_disk()).expect("reads back");
+        assert_eq!(read.float("appearance.ui_scale"), 2.0);
+        set_session_prefs(&mut world, &[]);
+        assert_eq!(scale(&world), 2.0);
+        assert!(!persist_prefs(&mut world));
+    }
+
+    #[test]
+    fn unknown_or_wrong_session_values_are_ignored() {
+        let mut world = World::new();
+        set_session_prefs(
+            &mut world,
+            &[
+                ("no.such.key", PrefValue::Bool(true)),
+                ("appearance.ui_scale", PrefValue::Text("big".into())),
+            ],
+        );
+        let prefs = world.resource::<EditorPreferences>();
+        assert!(prefs.is_default("appearance.ui_scale"));
+        assert_eq!(prefs.generation(), 0);
+    }
+
     #[test]
     fn zoom_keys_change_the_saved_ui_scale_and_reset_has_its_own_binding() {
         use egui::{Key, Modifiers};
@@ -2866,14 +3240,49 @@ mod tests {
     /// functions are the shared resolver, so `editor_prefs.ron` stays where it was.
     #[test]
     fn user_config_dir_is_the_shared_resolver() {
-        assert_eq!(user_config_dir(), regia_core::user_config::user_config_dir());
+        assert_eq!(
+            user_config_dir(),
+            regia_core::user_config::resolve_user_config_dir()
+        );
         let env = env_map(&[("XDG_CONFIG_HOME", "/home/dev/.xdg"), ("HOME", "/home/dev")]);
-        let shared = regia_core::user_config::user_config_dir_from(
+        let shared = regia_core::user_config::resolve_user_config_dir_from(
             env_map(&[("XDG_CONFIG_HOME", "/home/dev/.xdg"), ("HOME", "/home/dev")]),
             false,
         );
         assert_eq!(user_config_dir_from(env, false), shared);
-        assert_eq!(shared, PathBuf::from("/home/dev/.xdg/regia"));
+        assert_eq!(shared, Ok(PathBuf::from("/home/dev/.xdg/regia")));
+    }
+
+    /// With no settings directory the preferences and the keymap stay in the session: the stores say
+    /// why, and a change writes no file (ADR-16830).
+    #[test]
+    fn without_a_settings_folder_nothing_is_saved_and_the_stores_say_why() {
+        let refused = user_config_dir_from(|_| None, cfg!(windows));
+        assert_eq!(refused, Err(UserConfigError::Unresolved));
+        let paths = EditorConfigPaths::from_resolved(refused);
+        assert_eq!(
+            (paths.prefs_file(), paths.keymap_file(), paths.user_layout_file()),
+            (None, None, None)
+        );
+        let mut world = World::new();
+        world.insert_resource(paths);
+        load_prefs(&mut world);
+        crate::editor_keymap::load_keymap(&mut world);
+        world
+            .resource_mut::<EditorPreferences>()
+            .set("appearance.ui_scale", &PrefValue::Float(1.5))
+            .expect("scale");
+        assert!(!persist_prefs(&mut world), "nothing to write to");
+        for reason in [
+            world.resource::<PrefsStore>().read_only.clone(),
+            world
+                .resource::<crate::editor_keymap::KeymapStore>()
+                .read_only
+                .clone(),
+        ] {
+            let reason = reason.expect("a reason");
+            assert!(reason.starts_with("config_dir_unresolved: "), "{reason}");
+        }
     }
 
     #[test]
@@ -2884,18 +3293,18 @@ mod tests {
         let env = env_map(&[("APPDATA", "/odd/appdata")]);
         assert_eq!(
             user_config_dir_from(env, false),
-            PathBuf::from("/odd/appdata/regia")
+            Ok(PathBuf::from("/odd/appdata/regia"))
         );
         let env = env_map(&[("USERPROFILE", "/odd/userprofile")]);
         assert_eq!(
             user_config_dir_from(env, false),
-            PathBuf::from("/odd/userprofile/regia")
+            Ok(PathBuf::from("/odd/userprofile/regia"))
         );
         // HOME still beats both fallbacks.
         let env = env_map(&[("HOME", "/home/dev"), ("APPDATA", "/odd/appdata")]);
         assert_eq!(
             user_config_dir_from(env, false),
-            PathBuf::from("/home/dev/.config/regia")
+            Ok(PathBuf::from("/home/dev/.config/regia"))
         );
     }
 
@@ -2911,13 +3320,13 @@ mod tests {
         ]);
         assert_eq!(
             user_config_dir_from(env, true),
-            PathBuf::from(r"C:\Users\dev\AppData\Roaming").join("regia")
+            Ok(PathBuf::from(r"C:\Users\dev\AppData\Roaming").join("regia"))
         );
         // No APPDATA: fall back to USERPROFILE, never to HOME.
         let env = env_map(&[("HOME", r"C:\Users\dev"), ("USERPROFILE", r"C:\Users\dev")]);
         assert_eq!(
             user_config_dir_from(env, true),
-            PathBuf::from(r"C:\Users\dev").join("regia")
+            Ok(PathBuf::from(r"C:\Users\dev").join("regia"))
         );
     }
 
@@ -2930,19 +3339,19 @@ mod tests {
         ]);
         assert_eq!(
             user_config_dir_from(env, false),
-            PathBuf::from("/home/dev/.xdg/regia")
+            Ok(PathBuf::from("/home/dev/.xdg/regia"))
         );
         let env = env_map(&[("HOME", "/home/dev"), ("APPDATA", "/odd/appdata")]);
         assert_eq!(
             user_config_dir_from(env, false),
-            PathBuf::from("/home/dev/.config/regia")
+            Ok(PathBuf::from("/home/dev/.config/regia"))
         );
         // The explicit override wins everywhere.
         let env = env_map(&[
             ("REGIA_EDITOR_CONFIG_DIR", "/override"),
             ("XDG_CONFIG_HOME", "/home/dev/.xdg"),
         ]);
-        assert_eq!(user_config_dir_from(env, false), PathBuf::from("/override"));
+        assert_eq!(user_config_dir_from(env, false), Ok(PathBuf::from("/override")));
     }
 
     /// An empty variable counts as unset: `XDG_CONFIG_HOME=` must not resolve to the relative
@@ -2956,12 +3365,12 @@ mod tests {
         ]);
         assert_eq!(
             user_config_dir_from(env, false),
-            PathBuf::from("/home/dev/.config/regia")
+            Ok(PathBuf::from("/home/dev/.config/regia"))
         );
         let env = env_map(&[("APPDATA", ""), ("USERPROFILE", "C:/Users/dev")]);
         assert_eq!(
             user_config_dir_from(env, true),
-            PathBuf::from("C:/Users/dev").join("regia")
+            Ok(PathBuf::from("C:/Users/dev").join("regia"))
         );
     }
 

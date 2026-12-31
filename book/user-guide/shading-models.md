@@ -11,13 +11,13 @@ Character shading for realistic faces and garments (Tincal engine items B3, B4 a
 | Model | What it adds | Cost |
 |---|---|---|
 | `ShadingModel::Skin` | Light scatters under the skin: the terminator turns soft and warm where the surface curves tightly, the diffuse normal blurs (red most), thin parts (ears, nostrils) glow red when lit from behind, and a second, rougher specular lobe sits under the main one. | A curvature estimate and a 6-term kernel per pixel, a few ALU per light. |
-| `ShadingModel::Eye` | The iris is seen through the cornea (refracted, so it shifts with the view as a real recessed iris does), a dark limbal ring, a wet, glossy cornea over the whole eye, and darkening toward the eyeball's edge under the lids. | One extra base-colour sample, the coat lobe. |
+| `ShadingModel::Eye` | The iris is seen through the cornea (refracted, so it shifts with the view as a real recessed iris does), a dark limbal ring, a wet, glossy cornea over the whole eye, a sharp tear-film highlight on the cornea and the sclera, an optional lower-lid tear line, and darkening toward the eyeball's edge under the lids. | One extra base-colour sample, the coat lobe and the tear-film lobe. |
 | `sheen: Some(FabricSheen)` | A sheen lobe (velvet, cotton, felt): a soft highlight that peaks at grazing angles, with the layer under it dimmed to keep energy. Works with the standard and skin models. | A few ALU per light. |
 
 No new pipeline is built for these materials: they draw with the standard forward pipelines,
 which branch on the material's model word. Materials without a model draw exactly as before.
-Skin runs on every quality tier: there is no screen-space pass and no lookup texture. The
-authoring steps, including when to use a `.material.ron` instead, are in
+The skin falloff runs on every quality tier: it needs no screen-space pass and no lookup
+texture. The authoring steps, including when to use a `.material.ron` instead, are in
 [Materials](../how-to/picture/materials.md).
 
 ## Using it
@@ -53,7 +53,8 @@ its own material.
 
 Pre-integrated subsurface scattering (Penner & Borshukov 2011) with the measured skin diffusion
 profile of d'Eon & Luebke 2007, evaluated in closed form per pixel from the surface's own
-curvature. There is no screen-space pass and no lookup texture, so it runs on every tier.
+curvature. The falloff needs no screen-space pass and no lookup texture, so it runs on every
+tier.
 
 | Field | Default | Effect |
 |---|---|---|
@@ -67,9 +68,16 @@ curvature. There is no screen-space pass and no lookup texture, so it runs on ev
 
 Limits: the shadow map cuts the scattered light at the terminator where the surface shadows
 itself (there is no pre-integrated shadow penumbra yet), and the transmitted light is not
-shadowed (another object between the light and a thin ear does not block it). Wrinkle maps,
-region tint masks and the screen-space separable SSS of B3 are not in this version; tint masks
-come from mask recolor (B7).
+shadowed (another object between the light and a thin ear does not block it). Wrinkle maps and
+region tint masks are not in this version; tint masks come from mask recolor (B7).
+
+A frame whose render profile turns `subsurface_scattering` on (no preset does) swaps the falloff
+for a screen-space separable blur of the lit skin. `FrameRenderer::set_skin_scatter` picks the
+blur's skin row: `SkinScatterPath::PreIntegrated` (the default) keeps the Gaussian mixture above,
+and `SkinScatterPath::Screen` uses Christensen and Burley's normalized diffusion (Pixar technical
+memo 15-04, 2015) on the same 17 taps. `QualityTier::skin_scatter` is the row a tier is meant to
+use: `Screen` from Medium up, `PreIntegrated` on Low and the mobile tiers. The agent page
+[Subsurface scattering](../agents/subsurface.md) covers the pass and its reports.
 
 ## Eye
 
@@ -83,7 +91,9 @@ recessed iris plane that is `iris_depth` deep at the pupil and meets the cornea 
 | `limbus_width`, `limbus_darkening` | 0.025, 0.6 | The dark ring around the iris. |
 | `iris_depth` | 0.04 | 0 turns refraction off. |
 | `cornea_ior` | 1.376 | Higher bends more (less parallax). |
-| `cornea_roughness` | 0.05 | The wet film's highlight. It uses the clearcoat lobe, so a coat authored on the material is replaced. |
+| `cornea_roughness` | 0.05 | The clearcoat's highlight over the whole eye. It uses the clearcoat lobe, so a coat authored on the material is replaced. |
+| `tear_roughness`, `tear_weight` | 0.02, 1 | The tear film: a second, sharper specular lobe at water's reflectance on the cornea and the sclera, on top of the clearcoat and without dimming the base. Weight 0 leaves the clearcoat only. Adreno's forward shader compiles the tear film out (ADR-15773). |
+| `meniscus_strength`, `meniscus_v`, `meniscus_width` | 0, 0.68, 0.04 | An optional lower-lid tear line: a band centred at mesh UV v = `meniscus_v`, of half-width `meniscus_width` in UV, that darkens the base and adds film. Strength 0 draws no band. Adreno's forward shader compiles the band out too. The band follows mesh UV, so it suits the planar front mapping (v grows downward), not an atlas layout. |
 | `socket_occlusion`, `occlusion_start`, `occlusion_end` | 0.35, 0.3, 0.5 | Darkening from UV radius `start` to `end`, for the lids' shadow; use 0 with a separate occlusion shell mesh. |
 
 The refraction needs the standard surface: a material-graph eye gets the cornea and occlusion

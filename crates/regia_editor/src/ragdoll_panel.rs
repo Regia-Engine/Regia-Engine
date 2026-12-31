@@ -124,6 +124,10 @@ impl RagdollEdit {
 }
 
 impl crate::command::EditorCommand for RagdollEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         self.restore(world, &self.after);
     }
@@ -196,9 +200,9 @@ fn with_shared<T>(
         if let Some(frame) = frame {
             crate::command::navigate_world_once(world, frame, redo);
         } else if redo {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
         } else {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
         }
     }
     if let Some(depths) = shared_depths(world)
@@ -1081,10 +1085,12 @@ fn draw(
         ),
     );
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
-            "ed-ragdoll-panel-assets-chars-hero-ragdoll-ron",
-            "assets/chars/hero.ragdoll.ron"
-        )));
+        ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_input).hint_text(tr!(
+                "ed-ragdoll-panel-assets-chars-hero-ragdoll-ron",
+                "assets/chars/hero.ragdoll.ron"
+            )),
+        );
         if ui.button(tr!("ed-ragdoll-panel-open", "Open")).clicked() {
             *action = Action::Open(panel.path_input.trim().to_owned());
         }
@@ -1236,7 +1242,7 @@ fn draw(
                     None,
                 ));
             }
-            if ui.small_button(tr!("ed-ragdoll-panel-remove", "Remove")).clicked() {
+            if ui.add(crate::controls::floor_button(ui, tr!("ed-ragdoll-panel-remove", "Remove"))).clicked() {
                 edits.push((json!({ "op": "remove_bone", "index": i }), None));
             }
             ui.end_row();
@@ -1346,7 +1352,7 @@ fn draw(
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.add_joint)
+            crate::controls::floor_singleline(ui, &mut panel.add_joint)
                 .hint_text(tr!("ed-ragdoll-panel-joint", "joint"))
                 .desired_width(100.0),
         );
@@ -1357,13 +1363,17 @@ fn draw(
         }
     });
     for issue in issues {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 170, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 170, 80),
+                format!("{}: {}", issue.code, issue.message),
             ),
-            format!("{}: {}", issue.code, issue.message),
         );
     }
 }

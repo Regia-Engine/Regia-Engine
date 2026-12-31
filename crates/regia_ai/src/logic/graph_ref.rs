@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use regia_app::prelude::*;
 use regia_asset::{AssetServer, SourceAssetChanged};
+use regia_core::project_path::ProjectPathError;
 use regia_scene::spawn::ReflectFormatVersion;
 use serde::{Deserialize, Serialize};
 
@@ -106,10 +107,11 @@ pub enum LogicGraphRefError {
     /// The reference names no file.
     #[error("the logic graph reference names no file")]
     NoGraph,
-    /// The path is absolute, climbs out of the project or is otherwise not a project path.
+    /// The path is absolute, leads out of the project (also through a link) or is otherwise not a
+    /// project path.
     #[error("{0}: not a project-relative path")]
     BadPath(String),
-    /// The file could not be read.
+    /// The file could not be read, or is larger than 1 MiB.
     #[error("{path}: cannot be read: {reason}")]
     Unreadable {
         /// The project path.
@@ -195,11 +197,17 @@ impl LogicGraphRef {
     ///
     /// Any [`LogicGraphRefError`] but a compile error.
     pub fn definition(&self, root: &Path) -> Result<LogicGraphDef, LogicGraphRefError> {
-        let file = self.file(root)?;
-        let text = std::fs::read_to_string(&file).map_err(|e| LogicGraphRefError::Unreadable {
+        let unreadable = |reason: String| LogicGraphRefError::Unreadable {
             path: self.graph.clone(),
-            reason: e.to_string(),
+            reason,
+        };
+        // The spelling is checked first, so an empty or a bad path keeps its own error.
+        self.file(root)?;
+        let file = crate::content_file::locate(root, self.graph.trim()).map_err(|e| match e {
+            ProjectPathError::Io(reason) => unreadable(reason),
+            _ => LogicGraphRefError::BadPath(self.graph.clone()),
         })?;
+        let text = crate::content_file::read(&file).map_err(|e| unreadable(e.to_string()))?;
         let mut def = LogicGraphDef::from_ron(&text).map_err(|error| LogicGraphRefError::Graph {
             path: self.graph.clone(),
             error,

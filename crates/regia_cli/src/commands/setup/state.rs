@@ -255,7 +255,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// The engine folder the state file records (`answers.engine_dir`), for `regia new`'s engine
 /// resolution; `None` when there is no readable state or no such answer.
 pub fn recorded_engine_dir() -> Option<PathBuf> {
-    let state = SetupState::load(&regia_core::user_config::user_config_dir()).ok()?;
+    let config = regia_core::user_config::resolve_user_config_dir().ok()?;
+    let state = SetupState::load(&config).ok()?;
     state
         .answers
         .get("engine_dir")

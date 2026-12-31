@@ -65,7 +65,7 @@ The log drawer and the Output Log tab end with a console line. It runs:
 
 - an editor command id: `edit.undo` (runs `editor.command { run: "edit.undo" }`; the log prints the
   palette's status line);
-- an agent method with JSON parameters: `editor.focus {"entity": 12}` (no parameters: `{}`);
+- an agent method with JSON parameters: `editor.focus {"entities": [12]}` (no parameters: `{}`);
 - a project console variable, when the project registers any (`console::ConsoleVars::register`):
   `name` prints it, `name value` sets it.
 

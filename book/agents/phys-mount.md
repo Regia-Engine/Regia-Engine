@@ -273,4 +273,4 @@ The result has this shape:
   report bits: a run in Strict and one in Fast must agree tick by tick, and the word each run folds its
   ticks into must equal the locked word. Each run prints a `regia-mount-golden` line for platform legs
   to compare.
-- `cargo test -p regia_agent --lib det_mount` runs the agent method's tests.
+- `cargo test -p regia_agent_sim --lib det_mount` runs the agent method's tests.

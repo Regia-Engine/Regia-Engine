@@ -962,7 +962,7 @@ fn morph_deltas_follow_the_base_attributes_under_a_scaled_parent() {
 
 /// The `skin_influences: 8` importer opt-in (ADR-1622): a skin with a second influence set
 /// cooks with `skin_influences` 8 and unpacks with `eight_influences`; without the opt-in the
-/// cooked mesh is the default (4) and differs from the opt-in cook only in that trailing byte.
+/// cooked mesh is the default (4) and differs from the opt-in cook only in that byte.
 /// A skin with four influences stays at 4 even when it asks for eight.
 #[test]
 fn eight_influences_are_an_importer_opt_in_that_changes_one_byte() {
@@ -994,12 +994,15 @@ fn eight_influences_are_an_importer_opt_in_that_changes_one_byte() {
     let default_bytes = default.to_postcard().expect("encode");
     let eight_bytes = eight.to_postcard().expect("encode");
     assert_eq!(default_bytes.len(), eight_bytes.len());
+    assert!(default.stream_curvature.is_empty());
     let differ: Vec<usize> = (0..default_bytes.len())
         .filter(|&i| default_bytes[i] != eight_bytes[i])
         .collect();
     assert_eq!(
         differ,
-        vec![default_bytes.len() - 1],
+        // The two empty version 4 blocks after it are one zero length byte each; a mesh without
+        // curvatures writes no `stream_curvature` block.
+        vec![default_bytes.len() - 3],
         "only skin_influences differs"
     );
 

@@ -9,6 +9,9 @@
 //!
 //! # Exact operation order
 //!
+//! 0. When the largest offset of a point or the center from the first point lies outside
+//!    `1e-12..=1e15` meters, squares would leave the `f32` range: steps 1 to 4 run on the offsets
+//!    divided by the power of two at or below it, and the result is multiplied back.
 //! 1. Copy at most [`MAX_LEGS`] points and insertion-sort lexicographically by `(x, z)`.
 //! 2. Build the counter-clockwise convex hull with Andrew's monotone chain (`cross <= 0.0` drops
 //!    collinear and clockwise points).
@@ -17,7 +20,7 @@
 //!    negate when outside. All square roots go through [`DetMath::sqrt`].
 
 use crate::det_math::DetMath;
-use crate::float::{det_clamp, det_min};
+use crate::float::{det_clamp, det_max, det_min};
 
 use super::pattern::MAX_LEGS;
 
@@ -32,6 +35,30 @@ pub fn support_margin<M: DetMath + ?Sized>(math: &M, points: &[[f32; 2]], center
     if n == 0 {
         return f32::NEG_INFINITY;
     }
+    let o = points[0];
+    let span = points[..n]
+        .iter()
+        .chain(core::iter::once(&center))
+        .fold(0.0, |span, p| {
+            det_max(span, det_max((p[0] - o[0]).abs(), (p[1] - o[1]).abs()))
+        });
+    if span.is_finite() && span > 0.0 && !(1.0e-12..=1.0e15).contains(&span) {
+        // The exponent bits alone: scaling by it and back is exact.
+        let unit = f32::from_bits(det_max(span, f32::MIN_POSITIVE).to_bits() & 0x7f80_0000);
+        let inv = 1.0 / unit;
+        let offset = |p: [f32; 2]| [(p[0] - o[0]) * inv, (p[1] - o[1]) * inv];
+        let mut scaled = [[0.0_f32; 2]; MAX_LEGS];
+        for (to, from) in scaled.iter_mut().zip(&points[..n]) {
+            *to = offset(*from);
+        }
+        return scaled_margin(math, &scaled[..n], offset(center)) * unit;
+    }
+    scaled_margin(math, &points[..n], center)
+}
+
+/// [`support_margin`] for one to [`MAX_LEGS`] points whose squared offsets fit in `f32`.
+fn scaled_margin<M: DetMath + ?Sized>(math: &M, points: &[[f32; 2]], center: [f32; 2]) -> f32 {
+    let n = points.len();
     let mut sorted = [[0.0_f32; 2]; MAX_LEGS];
     sorted[..n].copy_from_slice(&points[..n]);
     for k in 1..n {
@@ -99,4 +126,21 @@ fn segment_distance<M: DetMath + ?Sized>(math: &M, a: [f32; 2], b: [f32; 2], p: 
     let ex = a[0] + dx * t - p[0];
     let ez = a[1] + dz * t - p[1];
     DetMath::sqrt(math, ex * ex + ez * ez)
+}
+
+#[cfg(test)]
+mod margin_scale_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn support_margin_handles_huge_and_tiny_scales() {
+        let tri = [[0.0, 0.0], [2.0e19, 0.0], [0.0, 2.0e19]];
+        let m_huge = support_margin(&crate::PinnedLibm, &tri, [1.0e19, 1.0]);
+        assert!((m_huge - 1.0).abs() < 1.0e-3, "got {m_huge}");
+
+        let sq = [[0.0, 0.0], [1.0e-23, 0.0], [1.0e-23, 1.0e-23], [0.0, 1.0e-23]];
+        let m_tiny = support_margin(&crate::PinnedLibm, &sq, [5.0e-24, 5.0e-24]);
+        assert!(m_tiny > 0.0, "got {m_tiny}");
+    }
 }

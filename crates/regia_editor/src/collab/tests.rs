@@ -14,6 +14,7 @@ fn collab_agent_surface_is_registered() {
         "editor.collab_leave",
         "editor.collab_participants",
         "editor.collab_jump",
+        "editor.collab_follow",
     ] {
         assert!(extension.method(method).is_some(), "missing {method}");
     }
@@ -122,6 +123,45 @@ fn collab_two_worlds_converge_in_three_ticks_and_jump_preserves_selection() {
     step(&mut host, 3);
     assert!(selected_by(&host, h).is_empty());
     assert_eq!(host.resource::<Session>().participants().len(), 1);
+}
+
+#[test]
+fn collab_follow_copies_ten_host_updates_then_stops_on_escape() {
+    let (mut host, mut guest, _) = pair();
+    host.insert_resource(EditorCamera::default());
+    guest.insert_resource(EditorCamera::default());
+    admit(&mut host, &mut guest);
+    crate::agent_presence::collab_follow(&mut guest, &serde_json::json!({"participant": 1})).expect("follow");
+    for step_index in 0..10u64 {
+        let yaw = 0.1 * (step_index as f32 + 1.0);
+        host.resource_mut::<EditorCamera>().yaw = yaw;
+        step(&mut host, 10 + step_index);
+        step(&mut guest, 10 + step_index);
+        crate::agent_presence::tick(&mut guest);
+        assert_eq!(guest.resource::<EditorCamera>().yaw, yaw);
+    }
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    // run_ui allocates a font atlas. Clear it before drop; epaint panics if a delta is left.
+    ctx.run_ui(input, |ui| {
+        assert!(crate::agent_presence::take_escape(ui, &mut guest));
+    })
+    .textures_delta
+    .clear();
+    host.resource_mut::<EditorCamera>().yaw = 2.5;
+    step(&mut host, 30);
+    step(&mut guest, 30);
+    crate::agent_presence::tick(&mut guest);
+    assert_ne!(guest.resource::<EditorCamera>().yaw, 2.5);
 }
 
 #[test]
@@ -1254,6 +1294,11 @@ fn coedit_session(host: &mut Dispatcher, guest: &mut Dispatcher) -> (serde_json:
         .expect("join");
     step(guest.app.world_mut(), 0);
     step_when_delivered(host.app.world_mut(), 1);
+    host.call(
+        "editor.collab_edit_scope",
+        json!({"participant":2,"capabilities":["edit"]}),
+    )
+    .expect("grant edit");
     host.call("editor.collab_host", json!({"action":"accept","participant":2}))
         .expect("accept");
     let mut clock = 1;
@@ -1315,6 +1360,10 @@ fn coedit_a_presence_session_carries_the_edit_channel_and_local_calls_replicate(
         coedit_digest(host.app.world_mut()),
         coedit_digest(guest.app.world_mut())
     );
+
+    // Release the host's spawn lease so the participant can take the entity lease and edit it.
+    host.call("editor.collab_lock", json!({"action": "release_all"}))
+        .expect("release host leases");
 
     // The participant's `editor.set_property` is a request: nothing applies locally until the
     // host commits it.
@@ -1418,7 +1467,7 @@ fn coedit_edits_outside_the_channel_never_diverge_silently() {
     // Edits through the channel still work after both.
     let entity = coedit_entity(guest.app.world_mut(), host_guid).expect("entity");
     guest
-        .call("editor.delete", json!({"entity": entity.to_bits()}))
+        .call("editor.delete", json!({"entities": [entity.to_bits()]}))
         .expect("submitted");
     assert!(
         coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
@@ -1552,6 +1601,12 @@ fn coedit_routed_edit_methods_package_calls_and_refuse_what_cannot_replicate() {
     assert_eq!(committed["seq"], 1, "{committed}");
     assert_eq!(committed["pending"], false);
     assert!(committed["entity"].is_u64());
+    let duplicated = editor
+        .call("editor.duplicate", json!({"entity": local_entity}))
+        .expect("host duplicate replicates");
+    assert_eq!(duplicated["seq"], 2, "{duplicated}");
+    assert_eq!(duplicated["pending"], false, "{duplicated}");
+    assert!(duplicated["copies"].is_object(), "{duplicated}");
     let dry = editor
         .call("editor.spawn", json!({"name":"Dry","dry_run":true}))
         .ok();
@@ -1563,11 +1618,6 @@ fn coedit_routed_edit_methods_package_calls_and_refuse_what_cannot_replicate() {
         error.data.and_then(|d| d["code"].as_str().map(str::to_owned))
     };
     for (method, params, expected) in [
-        (
-            "editor.duplicate",
-            json!({"entity": local_entity}),
-            "collab_schema_mismatch",
-        ),
         (
             "editor.set_property",
             json!({"entities":[local_entity],"component":"Transform","path":"translation","value":[0.0, 0.0, 0.0]}),
@@ -1596,7 +1646,7 @@ fn coedit_routed_edit_methods_package_calls_and_refuse_what_cannot_replicate() {
         coedit::CoeditSession::Host { host, .. } => host.sequence(),
         coedit::CoeditSession::Client { .. } => unreachable!(),
     };
-    assert_eq!(sequence, 1, "refusals committed nothing");
+    assert_eq!(sequence, 2, "refusals committed nothing");
 
     // A participant: the call is a request; the local world does not change.
     let before = coedit_digest(editor.app.world_mut());
@@ -1658,6 +1708,9 @@ fn coedit_settled_property_edits_outside_the_calls_replicate_as_requests() {
         (1, 0),
         "packaged, not snapshotted"
     );
+
+    host.call("editor.collab_lock", json!({"action": "release_all"}))
+        .expect("release host leases");
 
     // The participant's Inspector path: undone locally, sent, and applied with its commit.
     let entity = coedit_entity(guest.app.world_mut(), guid).expect("guest entity");
@@ -1744,6 +1797,8 @@ fn coedit_structural_edits_outside_the_calls_replicate_as_requests() {
     );
     assert_eq!(coedit_parent(host.app.world_mut(), child), Some(parent));
     assert_eq!(coedit_translation(guest.app.world_mut(), parent), [1.0, 2.0, 3.0]);
+    host.call("editor.collab_lock", json!({"action": "release_all"}))
+        .expect("release host leases");
 
     // The participant: add a component.
     {
@@ -1761,6 +1816,16 @@ fn coedit_structural_edits_outside_the_calls_replicate_as_requests() {
         coedit_status(&mut guest)
     );
 
+    guest
+        .call("editor.collab_lock", json!({"action": "release_all"}))
+        .expect("release guest leases");
+    assert!(coedit_rounds(&mut host, &mut guest, &mut clock, |h, _| {
+        h.call("editor.collab_locks", json!({}))
+            .ok()
+            .and_then(|v| v["leases"].as_array().map(Vec::is_empty))
+            .unwrap_or(false)
+    }));
+
     // The host: remove it again.
     {
         let world = host.app.world_mut();
@@ -1776,6 +1841,9 @@ fn coedit_structural_edits_outside_the_calls_replicate_as_requests() {
         "the host's removed component replicated: {}",
         coedit_status(&mut host)
     );
+
+    host.call("editor.collab_lock", json!({"action": "release_all"}))
+        .expect("release host leases");
 
     // The participant: an Outliner move to the root that keeps the world pose.
     {
@@ -1807,6 +1875,15 @@ fn coedit_structural_edits_outside_the_calls_replicate_as_requests() {
         coedit_status(&mut guest)
     );
     assert_eq!(coedit_translation(host.app.world_mut(), child), [5.0, 6.0, 7.0]);
+    guest
+        .call("editor.collab_lock", json!({"action": "release_all"}))
+        .expect("release guest leases");
+    assert!(coedit_rounds(&mut host, &mut guest, &mut clock, |h, _| {
+        h.call("editor.collab_locks", json!({}))
+            .ok()
+            .and_then(|v| v["leases"].as_array().map(Vec::is_empty))
+            .unwrap_or(false)
+    }));
 
     // The host: delete both.
     {
@@ -2234,4 +2311,65 @@ fn rv2_ephemeral_presence_address_keeps_ipv6_scope_and_flow() {
         agent::ephemeral_presence_address("127.0.0.1:0".parse().expect("IPv4"), 34567),
         "127.0.0.1:34567".parse().expect("IPv4 with port")
     );
+}
+
+#[test]
+fn reconcile_ui_lock_badge_inspector_notice_and_soft_silhouette() {
+    use crate::picking::IdBuffer;
+    use crate::render::{PaneFrame, PaneInfo};
+    use crate::views::ViewCamera;
+
+    let mut host = Dispatcher::new();
+    let mut guest = Dispatcher::new();
+    let (_, mut clock) = coedit_session(&mut host, &mut guest);
+    let spawned = host
+        .call("editor.spawn", serde_json::json!({"name": "Leased"}))
+        .expect("spawn");
+    let guid: Guid = serde_json::from_value(spawned["guid"].clone()).expect("guid");
+    assert!(coedit_rounds(&mut host, &mut guest, &mut clock, |_, g| {
+        coedit_status(g)["sequence"] == 1
+    }));
+    let guest_entity = coedit_entity(guest.app.world_mut(), guid).expect("guest entity");
+    let host_entity = coedit_entity(host.app.world_mut(), guid).expect("host entity");
+
+    // Host owns the spawn lease: guest sees the Inspector lock notice, host does not.
+    assert!(inspector_lock_notice(host.app.world(), host_entity).is_none());
+    let notice = inspector_lock_notice(guest.app.world(), guest_entity).expect("guest sees host lock");
+    assert!(notice.contains("Host") && notice.contains('1'), "{notice}");
+
+    // Viewport soft silhouette tints the leased entity on the guest.
+    let base = egui::ColorImage::filled([9, 9], egui::Color32::from_rgba_unmultiplied(40, 40, 40, 255));
+    let make_frame = || PaneFrame {
+        image: base.clone(),
+        view: ViewCamera::of(ViewKind::Perspective, &EditorCamera::default()),
+        ids: Some(IdBuffer {
+            width: 9,
+            height: 9,
+            ids: vec![1; 81],
+            distance: vec![1.0; 81],
+            entities: vec![guest_entity],
+        }),
+        info: PaneInfo::default(),
+    };
+    let mut tinted = make_frame();
+    indicators::paint(&mut tinted, guest.app.world());
+    assert_ne!(
+        tinted.image.pixels[40], base.pixels[40],
+        "remote lease tints the viewport silhouette"
+    );
+
+    // Host releases the lease: guest lock notice and viewport tint clear.
+    host.call("editor.collab_lock", serde_json::json!({"action": "release_all"}))
+        .expect("release");
+    assert!(coedit_rounds(&mut host, &mut guest, &mut clock, |_, g| {
+        inspector_lock_notice(g.app.world(), guest_entity).is_none()
+    }));
+    let mut clean = make_frame();
+    indicators::paint(&mut clean, guest.app.world());
+    assert_eq!(
+        clean.image.pixels[40], base.pixels[40],
+        "no tint after lease release"
+    );
+    host.call("editor.collab_leave", serde_json::json!({}))
+        .expect("leave");
 }

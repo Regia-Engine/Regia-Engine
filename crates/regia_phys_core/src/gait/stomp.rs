@@ -296,6 +296,14 @@ impl DetState for FootContactParams {
     }
 
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Self::load_for_legs(r, MAX_LEGS)
+    }
+}
+
+impl FootContactParams {
+    /// Loads parameters of a walker with `legs` legs: the radii of the other slots are unused and
+    /// may be zero, as in [`Self::is_valid`].
+    pub(crate) fn load_for_legs(r: &mut DetReader<'_>, legs: usize) -> Result<Self, DetStateError> {
         let mut foot_radius = [0.0; MAX_LEGS];
         for slot in &mut foot_radius {
             *slot = r.f32()?;
@@ -316,7 +324,7 @@ impl DetState for FootContactParams {
             stomp_layer_gap_m,
             stomp_reach_extra_m,
         };
-        if !out.is_valid(MAX_LEGS) {
+        if !out.is_valid(legs) {
             return Err(DetStateError::BadValue {
                 detail: "invalid FootContactParams".into(),
             });

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::det_math::DetMath;
 use crate::float::{det_clamp, det_max};
-use crate::linalg::{Mat3, Matrix2, Quaternion, Vec2, Vec3, mul_add, mul_sub};
+use crate::linalg::{Mat3, Matrix2, Quaternion, TINY_SQ, Vec2, Vec3, mul_add, mul_sub};
 use crate::solver::{BodyState, Softness, make_soft};
 
 /// A wheel joint (Box3D's `b3WheelJointDef`). Frame A's x axis is the suspension axis; frame B's z
@@ -168,7 +168,8 @@ fn steering(m_a: &Mat3, m_b: &Mat3) -> (f32, f32, Vec3) {
     let cs = m_b.cz.dot(m_a.cz);
     let ss = -m_b.cz.dot(m_a.cy);
     let den = cs * cs + ss * ss;
-    let den = if den > 0.0 { 1.0 / den } else { 0.0 };
+    // At gimbal lock the steering angle is undefined and the inverse overflows.
+    let den = if den > TINY_SQ { 1.0 / den } else { 0.0 };
     let axis = m_b.cz.cross(m_a.cy.scale(-cs) - m_a.cz.scale(ss)).scale(den);
     (cs, ss, axis)
 }
@@ -220,7 +221,19 @@ impl WheelJoint {
             def.lower_steering_limit,
             def.upper_steering_limit,
         ];
-        if !finite.iter().all(|x| x.is_finite()) || def.lower_suspension_limit > def.upper_suspension_limit {
+        let not_negative = [
+            def.suspension_hertz,
+            def.suspension_damping_ratio,
+            def.max_spin_torque,
+            def.steering_hertz,
+            def.steering_damping_ratio,
+            def.max_steering_torque,
+        ];
+        if !finite.iter().all(|x| x.is_finite())
+            || not_negative.iter().any(|x| *x < 0.0)
+            || def.lower_suspension_limit > def.upper_suspension_limit
+            || def.lower_steering_limit > def.upper_steering_limit
+        {
             return Err(JointError::InvalidDef);
         }
         Ok(Self {
@@ -472,7 +485,7 @@ impl WheelJoint {
                 let u = m_b.cz.cross(m_a.cx);
                 let cdot = (vel.w_b - vel.w_a).dot(u);
                 let k = u.dot(inv_sum.mul_v(u));
-                let perp_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
+                let perp_mass = if k > TINY_SQ { 1.0 / k } else { 0.0 };
                 let delta = -ms * perp_mass * (cdot + bias) - is * self.angular_impulse.x;
                 self.angular_impulse.x += delta;
                 vel.w_a = mul_sub(vel.w_a, delta, p.inv_i_a.mul_v(u));

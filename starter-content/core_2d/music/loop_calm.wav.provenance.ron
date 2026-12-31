@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "music/loop_calm.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 951,
+        params_hash: "b3:d99341c6a71fc557dfd2d45fb96632f69bb3627b5d22fd5094d3b504cc7247bf",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:72a9d49d3124f5eaeb3ab0ec41d0fb661aa3e7dbe57f1c545e3a432406c09060",
+)

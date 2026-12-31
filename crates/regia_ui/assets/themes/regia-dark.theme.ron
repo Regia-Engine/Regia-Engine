@@ -319,6 +319,332 @@
                 "elevation": 2,
             },
         ),
+        // The box of a checkbox. `selected` is the checked look.
+        "Checkbox": (
+            props: {
+                "background": "@color.surface-sunken",
+                "border_width": "@border.width.hairline",
+                "border_color": "@color.border-strong",
+                "radius": "@radius.sm",
+                "text_color": "@color.on-accent",
+                "min_width": 20,
+                "min_height": 20,
+                "translate": [0, 0],
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "border_color": "@color.text-muted",
+            },
+            pressed: {
+                "background": "@color.surface-raised",
+            },
+            selected: {
+                "background": "@color.accent",
+                "border_color": "@color.accent",
+            },
+            error: {
+                "border_color": "@color.danger",
+            },
+        ),
+        // A radio option: the row, the ring `Radio.mark` and the dot `Radio.dot`. The parts take the
+        // option's state.
+        "Radio": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.sm",
+                "text_color": "@color.text",
+                "gap": "@space.3",
+                "padding": "@space.3",
+                "translate": [0, 0],
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "background": "#00000000",
+            },
+            pressed: {
+                "background": "#00000000",
+                "translate": [0, 0],
+            },
+            selected: {
+                "background": "#00000000",
+            },
+            error: {
+                "text_color": "@color.danger",
+            },
+        ),
+        "Radio.mark": (
+            props: {
+                "background": "@color.surface-sunken",
+                "border_width": "@border.width.hairline",
+                "border_color": "@color.border-strong",
+                "radius": "@radius.pill",
+                "min_width": 20,
+                "min_height": 20,
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "border_color": "@color.text-muted",
+            },
+            pressed: {
+                "background": "@color.surface-raised",
+            },
+            selected: {
+                "background": "@color.accent",
+                "border_color": "@color.accent",
+            },
+            error: {
+                "border_color": "@color.danger",
+            },
+        ),
+        "Radio.dot": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.pill",
+                "min_width": 8,
+                "min_height": 8,
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            selected: {
+                "background": "@color.on-accent",
+            },
+        ),
+        // A number field with its two step glyphs. The inline padding keeps the value clear of them.
+        "SpinBox": (
+            props: {
+                "background": "@color.surface-sunken",
+                "border_width": "@border.width.hairline",
+                "border_color": "@color.border",
+                "radius": "@radius.md",
+                "text_color": "@color.text",
+                "min_height": "@size.control.sm",
+                "padding_x": "@space.6",
+                "translate": [0, 0],
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "border_color": "@color.border-strong",
+            },
+            error: {
+                "border_color": "@color.danger",
+            },
+            focused: {
+                "border_color": "@color.accent",
+            },
+        ),
+        "SpinBox.step": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.sm",
+                "text_color": "@color.text-muted",
+                "min_width": "@size.icon.md",
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "text_color": "@color.text",
+            },
+        ),
+        // The header of a foldable section, its body and its chevron.
+        "Foldable": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.sm",
+                "text_color": "@color.text",
+                "gap": "@space.2",
+                "padding": "@space.3",
+                "translate": [0, 0],
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "background": "alpha(@color.text, 0.05)",
+            },
+            pressed: {
+                "background": "alpha(@color.text, 0.08)",
+            },
+            error: {
+                "text_color": "@color.danger",
+            },
+        ),
+        "Foldable.body": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.none",
+                "padding": "@space.4",
+            },
+        ),
+        "Foldable.chevron": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.none",
+                "text_color": "@color.text-muted",
+                "min_width": "@size.icon.sm",
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "text_color": "@color.text",
+            },
+            selected: {
+                "text_color": "@color.text",
+            },
+            error: {
+                "text_color": "@color.danger",
+            },
+        ),
+        // One tab of a tab bar, and the line under the active one.
+        "Tabs": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.sm",
+                "text_color": "@color.text-muted",
+                "min_height": "@size.control.sm",
+                "padding": "@space.3",
+                "focus_ring_offset": "@border.width.focus-inset",
+                "translate": [0, 0],
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "text_color": "@color.text",
+            },
+            pressed: {
+                "background": "alpha(@color.text, 0.05)",
+            },
+            selected: {
+                "text_color": "@color.text",
+            },
+            error: {
+                "text_color": "@color.danger",
+            },
+        ),
+        "Tabs.indicator": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.none",
+                "min_height": "@border.width.thick",
+                "transition": ["@motion.base", "@ease.standard"],
+            },
+            selected: {
+                "background": "@color.accent",
+            },
+            error: {
+                "background": "@color.danger",
+            },
+        ),
+        // A toast and the bar at its leading edge. `Toast.bar.success`, `.warning` and `.danger` hold the
+        // other roles.
+        "Toast": (
+            props: {
+                "background": "@color.surface-overlay",
+                "border_width": "@border.width.hairline",
+                "border_color": "@color.border",
+                "radius": "@radius.sm",
+                "text_color": "@color.text",
+                "elevation": 2,
+                "padding": "@space.4",
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+        ),
+        "Toast.bar": (
+            props: {
+                "background": "@color.info",
+                "border_width": 0,
+                "radius": "@radius.none",
+                "min_width": 3,
+            },
+        ),
+        // A progress bar: the track, and the color of its filled part. The disabled fill has a color of its
+        // own, so the bar does not fade as well.
+        "Progress": (
+            props: {
+                "background": "@color.surface-sunken",
+                "border_width": 0,
+                "radius": "@radius.pill",
+                "min_height": 6,
+            },
+            disabled: {
+                "opacity": 1.0,
+            },
+        ),
+        "Progress.fill": (
+            props: {
+                "background": "@color.accent",
+            },
+            error: {
+                "background": "@color.danger",
+            },
+            disabled: {
+                "background": "@color.text-disabled",
+            },
+        ),
+        // A scroll bar: `Scroll` is the track and its thickness (`hover` while the pointer is on the bar),
+        // `Scroll.thumb` the thumb.
+        "Scroll": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.pill",
+                "min_width": "@size.scrollbar",
+            },
+            hover: {
+                "min_width": "@size.scrollbar-hover",
+            },
+        ),
+        "Scroll.thumb": (
+            props: {
+                "background": "alpha(@color.text, 0.25)",
+                "border_width": 0,
+                "radius": "@radius.pill",
+            },
+            hover: {
+                "background": "alpha(@color.text, 0.40)",
+            },
+            pressed: {
+                "background": "alpha(@color.text, 0.55)",
+            },
+        ),
+        // The divider of a split view: `Split` is the strip that takes the pointer, `Split.line` the line
+        // drawn in its middle.
+        "Split": (
+            props: {
+                "background": "#00000000",
+                "border_width": 0,
+                "radius": "@radius.none",
+                "min_width": "@space.3",
+                "min_height": "@space.3",
+                "focus_ring_offset": "@border.width.focus-inset",
+            },
+        ),
+        "Split.line": (
+            props: {
+                "background": "@color.border",
+                "border_width": 0,
+                "radius": "@radius.none",
+                "min_width": "@border.width.hairline",
+                "min_height": "@border.width.hairline",
+                "transition": ["@motion.fast", "@ease.standard"],
+            },
+            hover: {
+                "background": "@color.border-strong",
+                "min_width": "@border.width.thick",
+                "min_height": "@border.width.thick",
+            },
+            pressed: {
+                "background": "@color.accent",
+                "min_width": "@border.width.thick",
+                "min_height": "@border.width.thick",
+            },
+            focused: {
+                "background": "@color.accent",
+                "min_width": "@border.width.thick",
+                "min_height": "@border.width.thick",
+            },
+        ),
     },
     variations: {
         "Button.primary": (
@@ -413,6 +739,24 @@
             },
             focused: {
                 "background": "#00000000",
+            },
+        ),
+        "Toast.bar.success": (
+            extends: "Toast.bar",
+            props: {
+                "background": "@color.success",
+            },
+        ),
+        "Toast.bar.warning": (
+            extends: "Toast.bar",
+            props: {
+                "background": "@color.warning",
+            },
+        ),
+        "Toast.bar.danger": (
+            extends: "Toast.bar",
+            props: {
+                "background": "@color.danger",
             },
         ),
     },

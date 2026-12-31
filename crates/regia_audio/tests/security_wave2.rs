@@ -258,3 +258,43 @@ fn a_zero_hz_wav_is_a_load_error_not_a_panic() {
         );
     }
 }
+
+/// A stream is opened by the same rules as a sound decoded whole: a header without a usable rate, or one the
+/// decoder cannot take, is an error.
+#[test]
+fn a_stream_with_a_damaged_header_is_a_load_error() {
+    let mut many_channels = wav(48_000, 8);
+    many_channels[22..24].copy_from_slice(&0xf601u16.to_le_bytes());
+    let dir = std::env::temp_dir().join(format!("regia-audio-stream-header-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    for (name, bytes) in [
+        ("zero.wav", wav(0, 8)),
+        ("empty_zero.wav", wav(0, 0)),
+        ("too_fast.wav", {
+            let mut fast = wav(48_000, 8);
+            fast[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+            fast
+        }),
+        ("channels.wav", many_channels),
+        ("cut.wav", wav(48_000, 8)[..20].to_vec()),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).expect("file");
+        let file = SoundAsset::from_file_streaming(path.display().to_string()).err();
+        let memory = SoundAsset::streaming_from_bytes(std::sync::Arc::new(bytes), name).err();
+        for error in [file, memory] {
+            assert!(
+                matches!(
+                    error,
+                    Some(AudioError::LoadFailed { .. } | AudioError::SampleRateTooHigh { .. })
+                ),
+                "{name}: {error:?}"
+            );
+        }
+    }
+    let good = dir.join("good.wav");
+    std::fs::write(&good, wav(48_000, 4_800)).expect("file");
+    let stream = SoundAsset::from_file_streaming(good.display().to_string()).expect("a good stream");
+    assert!((stream.duration_secs() - 0.1).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(&dir);
+}

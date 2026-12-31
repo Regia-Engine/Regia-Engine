@@ -7,7 +7,8 @@
 
 use regia_core::math::Vec3;
 use regia_physics::cloth::{
-    ClothCollider, ClothConfig, ClothError, ClothGrid, ClothRope, ClothShape, ClothSolver,
+    ClothCollider, ClothConfig, ClothError, ClothGrid, ClothRope, ClothShape, ClothSolver, PoseMaps,
+    maps::{MapEdit, edit_values},
 };
 
 /// One fixed step at the default rate.
@@ -816,6 +817,44 @@ fn invalid_input_is_rejected_with_a_typed_error() {
     assert_eq!(
         (stats.particles, stats.distance_constraints, stats.colliders),
         (2, 0, 0)
+    );
+}
+
+#[test]
+fn a_particle_added_later_grows_every_map() {
+    let mut s = solver(ClothConfig::default());
+    let a = s.add_particle(Vec3::ZERO, 0.0).expect("particle");
+    let b = s.add_particle(Vec3::new(0.1, 0.0, 0.0), 1.0).expect("particle");
+    s.add_distance(a, b, 0.0).expect("link");
+    s.set_layers(&[0, 1]).expect("layers");
+    s.set_pose_maps(PoseMaps {
+        reach: vec![0.5; 2],
+        standoff: vec![0.1; 2],
+        pose_pull: vec![0.0; 2],
+        sim_mix: vec![1.0; 2],
+        mass_scale: vec![1.0; 2],
+    })
+    .expect("maps");
+    run(&mut s, 2);
+    let c = s.add_particle(Vec3::new(0.2, 0.0, 0.0), 1.0).expect("particle");
+    s.add_distance(b, c, 0.0).expect("link");
+    assert_eq!(run(&mut s, 10), 10);
+    assert!(s.particles().iter().all(|p| p.position.is_finite()));
+}
+
+#[test]
+fn a_map_edit_refuses_a_triangle_past_the_values() {
+    let rest = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let edit = MapEdit::Set {
+        vertices: vec![(0, 1.0)],
+    };
+    assert_eq!(
+        edit_values(&[0.0; 3], &rest, &[[0, 1, 3]], &edit),
+        Err(ClothError::ParticleOutOfRange { index: 3, len: 3 })
+    );
+    assert_eq!(
+        edit_values(&[0.0; 3], &rest, &[[0, 1, 2]], &edit),
+        Ok(vec![1.0, 0.0, 0.0])
     );
 }
 

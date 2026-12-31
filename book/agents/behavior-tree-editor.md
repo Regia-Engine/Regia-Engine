@@ -85,6 +85,7 @@ Each issue is `{ code, severity, node, message }`. Errors stop the tree from com
 | `bridge_parse_failed` | error | A file on a bridge chain is not valid RON of its kind. |
 | `bridge_cycle` | error | A bridge chain comes back to a file that is already open on it. |
 | `bridge_depth` | error | More than four bridges would be open at once (the compile's limit). |
+| `bridge_limit` | error | The tree opens more than 1,024 bridges in all (the compile's limit; a file counts once per use). The check stops there. |
 | `bridge_chain_too_deep` | error | The heights of the behavior trees along one bridge chain sum to more than 256 (`MAX_BT_DEPTH`, ADR-7596). |
 | `bridge_tree_invalid` | error | A behavior tree on a bridge chain has errors of its own (validate that file for the list). |
 
@@ -105,7 +106,8 @@ the registry here; compile the tree, or validate the state tree with `ai.statetr
 Failures are `F0002` with a lowercase `data.reason`: `missing_param`, `bad_path`, `not_found`, `parse_failed`,
 `bad_ops`, `too_many_ops` (more than 512), `write_failed`, `bad_value` and the failing op's own reason:
 `bad_node`, `bad_root`, `no_children_allowed`, `decorator_full`, `would_cycle`, `not_a_child`, `bad_index`,
-`bad_field`, `too_many_nodes` (a tree holds at most 4096 nodes).
+`bad_field`, `too_many_nodes` (a tree holds at most 4096 nodes). A `.bt.ron` or `.statetree.ron` over 16 MiB, or one
+that is no regular file, counts as `not_found`.
 
 ## Live state: `ai.bt_live`
 
@@ -137,7 +139,7 @@ method, `BehaviorTreeStatus` (see [AI](ai.md)) still holds the last status of ev
 | `editor.bt_key_catalog { keys }` | Replaces the active tab's declared blackboard keys. |
 | `editor.bt_set_key { node, field, key }` | Assigns a declared key to a node in one undoable edit. |
 | `editor.bt_edit { ops?, select?, label? }` | One undoable edit (the whole `ops` list is one undo step); `select` picks a node (-1 clears). A new node becomes the selection. |
-| `editor.bt_save { path? }` | Saves the canonical text, atomically. |
+| `editor.bt_save { path? }` | Saves the canonical text, atomically. Refused with `save_failed` when the file changed on disk since it was opened or saved, or when another user locked it. |
 | `editor.bt_history { node? }` | The watched agent's recent ticks, cursor and breakpoints; `node` adds `node_changes`, the ticks on which that node's status changed. |
 | `editor.bt_history_control { step? \| tick? \| live? \| change? \| break?, node?, on? }` | Moves the cursor through the recorded ticks or sets a breakpoint. |
 

@@ -304,8 +304,16 @@ Restore opens it in the editor, unsaved; Save all calls the editor's Save (refus
 
 `editor.open_project { "path": "/path/to/project" }` inspects the engine requirement and
 registered source formats before opening the project. A project pinned to an older supported
-engine line returns `{ root, upgrade_required: true, backup: true, files }` and offers
-**Upgrade project** in the editor; `files` counts the source documents in older formats.
+engine line, or whose git dependencies name an older release that moves to the one of this editor,
+returns `{ root, upgrade_required: true, backup: true, files, engine_from, engine_to, project_files,
+release_notes, warnings }` and offers **Upgrade project** in the editor. `files` counts the source
+documents in older formats. `engine_from` and `engine_to` are the engine sources before and after
+(`[]` and `null` when the lines stay), and `project_files` lists every manifest, build script and
+settings file the upgrade writes (`old -> new` for a rename); the dialog shows the same.
+A project that needs an upgrade while its engine dependencies cannot move is refused with
+`engine_pin_unmovable` and the command to run
+([Upgrading without `--engine`](distribution-upgrade.md#upgrading-without---engine)).
+Inspecting, refusing and canceling write nothing in the project folder.
 Older content formats in a project with no older pin open without a prompt: the editor reads
 them as before and a save writes the current version (`regia upgrade-project --write` migrates
 them all at once). No migration runs until confirmation. The same flow serves the project browser,
@@ -313,7 +321,9 @@ recent-project opening and the editor's project argument.
 
 Confirm with `editor.open_project { "path": "/path/to/project", "upgrade": true }`.
 The default saves a dated `.tar` archive beside the project before running the same migrators
-as `regia upgrade-project --write`. The result is `{ root, warning, backup_archive }`.
+as `regia upgrade-project --write`. The result is `{ root, warning, backup_archive, engine_to,
+project_files, release_notes }`. After an upgrade confirmed in the dialog, a second dialog shows the
+archive and the release notes until it is closed.
 The archive holds the original source files, including the old manifest. It uses the existing
 source-backup exclusions: build output, caches, repository metadata and symbolic links are
 omitted. State-directory files are retained, but their cache/history subdirectories are omitted.
@@ -337,6 +347,7 @@ The prompt's `upgrade_required` is a successful response. Upgrade failures use t
 `invalid_params` JSON-RPC envelope; the message starts with `backup_failed` if archive
 creation failed, `format_newer` for newer source content, `engine_too_old` for a project
 requiring a newer engine, or `upgrade_unsupported` outside the supported upgrade window.
+`engine_pin_unmovable` and `engine_dep_layout` mean that the engine dependencies cannot move.
 Invalid manifests and engine requirements retain `manifest_invalid` and
 `engine_requirement_invalid`. No migration follows a failed archive. A completed archive
 is kept if a later migration fails. No automatic rollback is promised.

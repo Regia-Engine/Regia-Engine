@@ -181,6 +181,24 @@ fn to_rgb(v: [f32; 7]) -> [f32; 3] {
     TO_RGB.map(|row| row[0] * xyz[0] + row[1] * xyz[1] + row[2] * xyz[2])
 }
 
+/// CIE 1931 2° XYZ at `wavelength_nm`, the multi-lobe fit used by the film.
+#[must_use]
+pub(crate) fn cie_xyz(wavelength_nm: f64) -> [f64; 3] {
+    cmf(wavelength_nm)
+}
+
+/// Rec.709 linear RGB from CIE XYZ, using the film's `TO_RGB` matrix.
+#[must_use]
+pub(crate) fn xyz_to_rec709(xyz: [f64; 3]) -> [f64; 3] {
+    let (x, y, z) = (xyz[0], xyz[1], xyz[2]);
+    let m = TO_RGB.map(|row| row.map(f64::from));
+    [
+        m[0][0] * x + m[0][1] * y + m[0][2] * z,
+        m[1][0] * x + m[1][1] * y + m[1][2] * z,
+        m[2][0] * x + m[2][1] * y + m[2][2] * z,
+    ]
+}
+
 fn dielectric_fresnel(cos_1: f32, cos_2: f32, n1: f32, n2: f32) -> f32 {
     let rs = (n1 * cos_1 - n2 * cos_2) / (n1 * cos_1 + n2 * cos_2).max(1e-6);
     let rp = (n2 * cos_1 - n1 * cos_2) / (n2 * cos_1 + n1 * cos_2).max(1e-6);

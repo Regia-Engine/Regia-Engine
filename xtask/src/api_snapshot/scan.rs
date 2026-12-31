@@ -14,6 +14,9 @@
 //! the crate at `crates/<name>/src/lib.rs` next to the scanned one) is read like the module it stands
 //! for: the sibling's public items are listed under the alias, and `crate::` inside the sibling means
 //! the sibling (ADR-8877: `regia_nav::det` became the `regia_nav_det` crate with unchanged paths).
+//! A sibling in that list that no whole-crate re-export names is read as an outside crate whose modules
+//! the scanned crate re-exports one by one (`pub use regia_agent_core::protocol;`): a path that starts
+//! with its name lands on its items, and each public item is listed under the re-exporting path (ADR-17672).
 //! Every other re-export of an outside crate is kept as one line as written.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -52,6 +55,7 @@ pub fn scan_crate_with(lib_rs: &Path, moved: &[&str]) -> Result<Vec<ApiLine>> {
         ..Tree::default()
     };
     tree.load_root(lib_rs)?;
+    tree.load_externs()?;
     tree.walk_exports();
     Ok(tree.lines())
 }
@@ -216,6 +220,8 @@ struct Tree {
     moved: BTreeSet<String>,
     /// The sibling crates read so far through a whole-crate re-export (a cycle guard).
     grafted: BTreeSet<String>,
+    /// The root module of each other sibling in `moved`, which paths reach by the crate's name.
+    externs: BTreeMap<String, usize>,
     /// Public path to item, with the conditions on the way there.
     item_paths: BTreeMap<usize, BTreeSet<(String, Vec<String>)>>,
     lines: BTreeSet<ApiLine>,
@@ -415,6 +421,20 @@ fn whole_crate(tree: &UseTree) -> Option<(String, String)> {
     (!keyword(&name) && !keyword(&alias)).then_some((name, alias))
 }
 
+/// `use name::*;` naming a whole crate for an inline facade re-export: `name`. `self`, `crate`,
+/// `super`, `Self` and `_` are not crates.
+fn whole_crate_glob(tree: &UseTree) -> Option<String> {
+    let UseTree::Path(path) = tree else {
+        return None;
+    };
+    if !matches!(*path.tree, UseTree::Glob(_)) {
+        return None;
+    }
+    let name = path.ident.to_string();
+    let keyword = matches!(name.as_str(), "self" | "crate" | "super" | "Self" | "_");
+    (!keyword).then_some(name)
+}
+
 fn flatten_use(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<(Option<String>, Vec<String>)>) {
     match tree {
         UseTree::Path(p) => {
@@ -490,10 +510,17 @@ impl Tree {
             && is_public(&u.vis)
             && !test_only(&u.attrs)
             && !doc_hidden(&u.attrs)
-            && let Some((krate, alias)) = whole_crate(&u.tree)
-            && let Some(lib) = self.sibling_lib(&krate)
         {
-            return self.graft(module, &krate, &alias, cfgs(&u.attrs), &lib);
+            if let Some((krate, alias)) = whole_crate(&u.tree)
+                && let Some(lib) = self.sibling_lib(&krate)
+            {
+                return self.graft(module, &krate, &alias, cfgs(&u.attrs), &lib);
+            }
+            if let Some(krate) = whole_crate_glob(&u.tree)
+                && let Some(lib) = self.sibling_lib(&krate)
+            {
+                return self.graft_inline(module, &krate, &lib);
+            }
         }
         let info: Option<(String, bool, Vec<Attribute>)> = match &item {
             Item::Mod(m) => {
@@ -597,6 +624,48 @@ impl Tree {
         self.load_items(id, items, &dir, &dir)
     }
 
+    /// Reads every sibling in `moved` that no whole-crate re-export stands for. Such a crate is no
+    /// module of the scanned crate: only a `use` path that starts with its name reaches it.
+    fn load_externs(&mut self) -> Result<()> {
+        for krate in self.moved.clone() {
+            let Some(lib) = self.sibling_lib(&krate) else {
+                continue;
+            };
+            self.grafted.insert(krate.clone());
+            let id = self.modules.len();
+            self.modules.push(Module {
+                parent: None,
+                root: id,
+                name: krate.clone(),
+                public: false,
+                hidden: false,
+                cfg: Vec::new(),
+                items: Vec::new(),
+                children: Vec::new(),
+                uses: Vec::new(),
+            });
+            self.externs.insert(krate, id);
+            let dir = lib
+                .parent()
+                .with_context(|| format!("{} has no parent", lib.display()))?
+                .to_owned();
+            let items = parse_items(&lib)?;
+            self.load_items(id, items, &dir, &dir)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the sibling crate at `lib` directly into `module` (a root facade `pub use <krate>::*;`).
+    fn graft_inline(&mut self, module: usize, krate: &str, lib: &Path) -> Result<()> {
+        self.grafted.insert(krate.to_owned());
+        let dir = lib
+            .parent()
+            .with_context(|| format!("{} has no parent", lib.display()))?
+            .to_owned();
+        let items = parse_items(lib)?;
+        self.load_items(module, items, &dir, &dir)
+    }
+
     fn load_module(&mut self, parent: usize, m: &syn::ItemMod, dir: &Path, path_base: &Path) -> Result<()> {
         let name = m.ident.to_string();
         let id = self.modules.len();
@@ -658,7 +727,16 @@ impl Tree {
                 cfg: self.modules[module].cfg.clone(),
             }];
         };
-        let found = self.lookup(module, head, visiting);
+        let mut found = self.lookup(module, head, visiting);
+        if found.is_empty()
+            && !anchored
+            && let Some(root) = self.externs.get(head)
+        {
+            found.push(Resolution {
+                target: Target::Module(*root),
+                cfg: Vec::new(),
+            });
+        }
         if found.is_empty() {
             return if anchored {
                 Vec::new()

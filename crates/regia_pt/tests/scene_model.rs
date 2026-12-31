@@ -402,12 +402,17 @@ fn cloud_field_defaults_are_the_physical_reference() {
     assert_eq!(field.albedo, 1.0);
     assert!(field.curl);
     assert_eq!(field.planet_radius_m, 6_371_000.0);
-    assert_eq!(field.phase, PtCloudPhase::DROPLET);
+    // The physical reference is the Mie droplet phase of the settings' diameter (20 µm).
+    assert_eq!(
+        field.phase,
+        PtCloudPhase::mie(regia_render::CLOUD_DROPLET_DIAMETER_UM)
+    );
     // The raster march's dual lobe: weights add to one and the lobes are within the HG range.
     let dual = PtCloudPhase::RASTER_DUAL_LOBE;
     assert!(dual.forward_weight > 0.0 && dual.forward_weight < 1.0);
     assert!(dual.forward_g.abs() <= 0.99 && dual.back_g.abs() <= 0.99);
     assert_eq!(PtCloudPhase::DROPLET.forward_weight, 1.0, "a single lobe");
+    assert_eq!(dual.draine_alpha, 0.0, "the dual lobe is two plain HG lobes");
 }
 
 #[test]

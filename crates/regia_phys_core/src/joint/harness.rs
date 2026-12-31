@@ -10,15 +10,20 @@
 //! in joint id order; every stage runs on one thread.
 
 use super::{
-    ConeJointDef, DistanceJointDef, JointBody, JointContext, JointDef, JointError, JointEvent, JointId,
-    JointKind, JointSet, JointType, MotorJointDef, MotorState, PrismaticJointDef, RevoluteJointDef,
-    SixDofAxis, SixDofJointDef, SphericalJointDef, SwingTwistJointDef, WeldJointDef, WheelJointDef,
+    ConeJointDef, DistanceJointDef, GearJointDef, JointBody, JointContext, JointDef, JointError, JointEvent,
+    JointId, JointKind, JointSet, JointType, MotorJointDef, MotorSettings, MotorState, PathJointDef,
+    PrismaticJointDef, PulleyJointDef, RackAndPinionJointDef, RevoluteJointDef, SixDofAxis, SixDofJointDef,
+    SphericalJointDef, SwingTwistJointDef, WeldJointDef, WheelJointDef,
     cone::ConeJoint,
     distance::DistanceJoint,
+    gear::GearJoint,
     joint_type_of,
     motor::MotorJoint,
     part::{swing_twist_x, twist_angle_x},
+    path::PathJoint,
     prismatic::PrismaticJoint,
+    pulley::PulleyJoint,
+    rack_and_pinion::RackAndPinionJoint,
     revolute::RevoluteJoint,
     six_dof::SixDofJoint,
     spherical::SphericalJoint,
@@ -33,9 +38,8 @@ use crate::constants::MAX_ROTATION;
 use crate::det_math::{DetMath, Mode};
 use crate::graph::ConstraintGraph;
 use crate::hash::{Mix, StateHash};
-use crate::linalg::sqrt;
 use crate::linalg::{Mat3, Quaternion, Transform, Vec3, mul_add};
-use crate::solver::BodyState;
+use crate::solver::{BodyState, clamp_speed};
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 
 /// Largest body speed, in meters per second (the world default).
@@ -231,8 +235,12 @@ impl JointHarness {
             && def.mass.is_finite()
             && def.linear_damping.is_finite()
             && def.angular_damping.is_finite()
-            && def.gravity_scale.is_finite();
-        if !finite || (def.dynamic && def.mass <= 0.0) {
+            && def.gravity_scale.is_finite()
+            && def.inertia.cx.is_finite()
+            && def.inertia.cy.is_finite()
+            && def.inertia.cz.is_finite();
+        // The inverse of a subnormal mass is not finite.
+        if !finite || (def.dynamic && !(def.mass > 0.0 && (1.0 / def.mass).is_finite())) {
             return Err(JointError::InvalidDef);
         }
         let q = def.rotation.normalize();
@@ -465,6 +473,104 @@ impl JointHarness {
         )
     }
 
+    /// Add a gear joint coupling body A and body B angular velocities.
+    ///
+    /// # Errors
+    /// An unknown body, the same body twice, or an invalid def.
+    pub fn create_gear_joint(
+        &mut self,
+        a: HarnessBodyId,
+        b: HarnessBodyId,
+        def: &GearJointDef,
+    ) -> Result<JointId, JointError> {
+        self.add_joint(a, b, &def.base, GearJoint::from_def(def).map(JointKind::Gear))
+    }
+
+    /// Add a rack-and-pinion joint coupling body A rotation with body B translation.
+    ///
+    /// # Errors
+    /// An unknown body, the same body twice, or an invalid def.
+    pub fn create_rack_and_pinion_joint(
+        &mut self,
+        a: HarnessBodyId,
+        b: HarnessBodyId,
+        def: &RackAndPinionJointDef,
+    ) -> Result<JointId, JointError> {
+        self.add_joint(
+            a,
+            b,
+            &def.base,
+            RackAndPinionJoint::from_def(def).map(JointKind::RackAndPinion),
+        )
+    }
+
+    /// Add a pulley joint linking body A and body B over two fixed world points.
+    ///
+    /// # Errors
+    /// An unknown body, the same body twice, or an invalid def.
+    pub fn create_pulley_joint(
+        &mut self,
+        a: HarnessBodyId,
+        b: HarnessBodyId,
+        def: &PulleyJointDef,
+    ) -> Result<JointId, JointError> {
+        self.add_joint(a, b, &def.base, PulleyJoint::from_def(def).map(JointKind::Pulley))
+    }
+
+    /// Add a path joint constraining body B along a cubic Hermite spline on body A.
+    ///
+    /// # Errors
+    /// An unknown body, the same body twice, or an invalid def.
+    pub fn create_path_joint(
+        &mut self,
+        a: HarnessBodyId,
+        b: HarnessBodyId,
+        def: &PathJointDef,
+    ) -> Result<JointId, JointError> {
+        self.add_joint(
+            a,
+            b,
+            &def.base,
+            PathJoint::from_def(def).map(|j| JointKind::Path(Box::new(j))),
+        )
+    }
+
+    /// Read the current path fraction of a live path joint.
+    ///
+    /// # Errors
+    /// [`JointError::InvalidJoint`] if `id` is not a live path joint.
+    pub fn path_joint_fraction(&self, id: JointId) -> Result<f32, JointError> {
+        match &self.joints.get(id)?.kind {
+            JointKind::Path(j) => Ok(j.path_fraction),
+            _ => Err(JointError::InvalidJoint),
+        }
+    }
+
+    /// Update the motor settings and targets of a live path joint.
+    ///
+    /// # Errors
+    /// [`JointError::InvalidJoint`] or [`JointError::InvalidDef`].
+    pub fn update_path_joint_motor(
+        &mut self,
+        id: JointId,
+        state: MotorState,
+        settings: MotorSettings,
+        target_velocity: f32,
+        target_path_fraction: f32,
+        max_friction_force: f32,
+    ) -> Result<(), JointError> {
+        match &mut self.joints.get_mut(id)?.kind {
+            JointKind::Path(j) => j.update_motor(
+                state,
+                settings,
+                target_velocity,
+                target_path_fraction,
+                max_friction_force,
+            ),
+            _ => Err(JointError::InvalidJoint),
+        }
+    }
+
     /// Update the swing and twist motor operating states on a swing-twist joint.
     ///
     /// # Errors
@@ -684,7 +790,7 @@ impl JointHarness {
         mut observe: impl FnMut(&JointSet, &[BodyState]),
     ) {
         let _span = tracing::trace_span!("joint_harness_step").entered();
-        if dt <= 0.0 {
+        if !(dt > 0.0 && dt.is_finite()) {
             return;
         }
         let _fp = self.mode.enter_step();
@@ -747,11 +853,11 @@ impl JointHarness {
             for state in &mut states {
                 let v2 = state.v.length_squared();
                 if v2 > MAX_LINEAR_SPEED * MAX_LINEAR_SPEED {
-                    state.v = state.v.scale(MAX_LINEAR_SPEED / sqrt(v2));
+                    state.v = clamp_speed(state.v, v2, MAX_LINEAR_SPEED);
                 }
                 let w2 = state.w.length_squared();
                 if w2 > max_angular_speed * max_angular_speed {
-                    state.w = state.w.scale(max_angular_speed / sqrt(w2));
+                    state.w = clamp_speed(state.w, w2, max_angular_speed);
                 }
                 state.dp = mul_add(state.dp, h, state.v);
                 state.dq = state.dq.integrate(state.w.scale(h));

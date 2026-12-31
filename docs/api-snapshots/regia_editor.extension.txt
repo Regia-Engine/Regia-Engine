@@ -308,7 +308,7 @@ extension::document_hooks::save_states	pub fn save_states(_: &mut World, _: &Pat
 extension::document_hooks::state_path	pub fn state_path(_: &Path, _: &Path, _: &str) -> PathBuf
 extension::document_hooks::unsaved	pub fn unsaved(_: &World) -> Vec<UnsavedHook>
 extension::events	pub mod events
-extension::events::EditorEvent	pub enum EditorEvent { LevelOpened { path: Option<String> }, LevelSaved { path: String }, LevelClosed { path: Option<String> }, AssetImported { path: String }, AssetSaved { path: String }, AssetMoved { from: String, to: String }, AssetDeleted { path: String }, SelectionChanged { entities: Vec<Entity> }, PlayStarted { kind: String }, PlayStopped }
+extension::events::EditorEvent	pub enum EditorEvent { LevelOpened { path: Option<String> }, LevelSaved { path: String }, LevelClosed { path: Option<String> }, AssetImported { path: String }, AssetSaved { path: String }, AssetMoved { from: String, to: String }, AssetDeleted { path: String }, SelectionChanged { entities: Vec<Entity> }, PlayStarted { kind: String }, PlayStopped, PropertiesChanged { extension: Option<String>, edits: Vec<CommandTouch>, truncated: bool } }
 extension::events::EditorEvent impl Clone	derive(Clone)
 extension::events::EditorEvent impl Debug	derive(Debug)
 extension::events::EditorEvent impl Eq	derive(Eq)
@@ -325,7 +325,7 @@ extension::events::EditorEventBus::poll	pub fn poll(&mut self, _: u64, _: usize)
 extension::events::EditorEventBus::startup_outcomes	pub fn startup_outcomes(&self) -> &[StartupOutcome]
 extension::events::EditorEventBus::subscribe	pub fn subscribe(&mut self, _: Vec<EditorEventKind>) -> u64
 extension::events::EditorEventBus::unsubscribe	pub fn unsubscribe(&mut self, _: u64) -> bool
-extension::events::EditorEventKind	pub enum EditorEventKind { LevelOpened, LevelSaved, LevelClosed, AssetImported, AssetSaved, AssetMoved, AssetDeleted, SelectionChanged, PlayStarted, PlayStopped }
+extension::events::EditorEventKind	pub enum EditorEventKind { LevelOpened, LevelSaved, LevelClosed, AssetImported, AssetSaved, AssetMoved, AssetDeleted, SelectionChanged, PlayStarted, PlayStopped, PropertiesChanged }
 extension::events::EditorEventKind impl Clone	derive(Clone)
 extension::events::EditorEventKind impl Copy	derive(Copy)
 extension::events::EditorEventKind impl Debug	derive(Debug)
@@ -334,7 +334,7 @@ extension::events::EditorEventKind impl Hash	derive(Hash)
 extension::events::EditorEventKind impl Ord	derive(Ord)
 extension::events::EditorEventKind impl PartialEq	derive(PartialEq)
 extension::events::EditorEventKind impl PartialOrd	derive(PartialOrd)
-extension::events::EditorEventKind::ALL	pub const ALL: [Self; 10]
+extension::events::EditorEventKind::ALL	pub const ALL: [Self; 11]
 extension::events::EditorEventKind::name	pub fn name(self) -> &'static str
 extension::events::EditorEventKind::parse	pub fn parse(_: &str) -> Option<Self>
 extension::events::EditorEventRecord	pub struct EditorEventRecord { pub seq: u64, pub event: EditorEvent }
@@ -466,6 +466,9 @@ extension::new_dialog::check	pub fn check(_: &World, _: &ScaffoldRequest) -> Vec
 extension::new_dialog::create	pub fn create(_: &mut World, _: &ScaffoldRequest) -> Result<PathBuf, ScaffoldError>
 extension::new_dialog::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
 extension::new_dialog::new_extension_form	pub fn new_extension_form(_: &mut egui::Ui, _: &mut World) -> Option<ScaffoldRequest>
+extension::origin	pub mod origin
+extension::origin::active_extension	pub fn active_extension(_: &World) -> Option<Arc<str>>
+extension::origin::with_extension	pub fn with_extension<R>(_: &mut World, _: &str, _: impl FnOnce(&mut World) -> R) -> R
 extension::panel	pub mod panel
 extension::panel::ExtensionsPanelState	pub struct ExtensionsPanelState { .. }
 extension::panel::ExtensionsPanelState impl Default	derive(Default)

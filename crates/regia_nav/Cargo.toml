@@ -31,6 +31,9 @@ serde = { workspace = true }
 ron = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+# Live dials for the agent, the crowd, and the velocity planner (ADR-16506). `ecs` copies
+# `NavAgent`. Crowd and steering values stay ECS-free.
+regia_tune = { workspace = true, features = ["ecs"] }
 
 [dev-dependencies]
 regia_test_utils = { workspace = true }

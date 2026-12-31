@@ -94,6 +94,19 @@ pub struct StandardMaterial {
     /// maps that large hard surfaces need. The four masked layers on
     /// [`LayeredStandardMaterial`] stay authored data — the renderer does not shade them.
     pub hard_surface: crate::HardSurfaceFactors,
+    /// Physical real-world dimensions of one UV tile in millimetres `[width_mm, height_mm]`
+    /// (ADR-15797, ADR-15974). `None` when no physical tile size is authored.
+    pub real_size_mm: Option<[f32; 2]>,
+}
+
+impl StandardMaterial {
+    /// World-space UV scale in tiles per metre derived from [`Self::real_size_mm`]
+    /// (`[1000 / width_mm, 1000 / height_mm]`), for world-aligned or triplanar mapping.
+    /// Returns `None` when [`Self::real_size_mm`] is absent or invalid.
+    #[must_use]
+    pub fn world_uv_scale(&self) -> Option<[f32; 2]> {
+        self.real_size_mm.and_then(regia_asset::real_size_mm_to_uv_scale)
+    }
 }
 
 impl Default for StandardMaterial {
@@ -114,6 +127,7 @@ impl Default for StandardMaterial {
             clearcoat_roughness: 0.0,
             anisotropy: 0.0,
             hard_surface: crate::HardSurfaceFactors::OFF,
+            real_size_mm: None,
         }
     }
 }

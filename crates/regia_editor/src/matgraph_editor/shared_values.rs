@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 use crate::command::{EditorCommand, UndoStack};
 
 use super::model::{MatGraphDoc, valid_node_name};
-use super::{FileWrite, MatGraphEditor, project_root, resolve_path, usages, write_atomic};
+use super::{FileWrite, MatGraphEditor, project_root, resolve_path, save_refusal, usages, write_atomic};
+use crate::atomic_write::{DiskBase, save_checked};
 
 /// One material graph node referencing a shared material value set entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub struct SharedValuesEditor {
     pub scope: SharedParamScope,
     /// Document snapshot as last opened or saved (tracks `dirty` across undo/redo).
     saved_snapshot: Option<MaterialParamSet>,
+    /// The file as last read or written: a save over other bytes is refused (ADR-8691).
+    disk: Option<DiskBase>,
     /// Monotonic edit counter.
     pub revision: u64,
     /// Session counter bumped on every open/create (guards undo commands).
@@ -93,6 +96,7 @@ impl Default for SharedValuesEditor {
             doc: MaterialParamSet::new(""),
             scope: SharedParamScope::default(),
             saved_snapshot: None,
+            disk: None,
             revision: 0,
             session: 0,
             sessions: 0,
@@ -352,20 +356,10 @@ impl SharedValuesEditCmd {
             ed.revision = ed.revision.wrapping_add(1);
         }
 
-        for file in &self.files {
-            let bytes = if undo {
-                file.before.as_deref()
-            } else {
-                Some(file.after.as_slice())
-            };
-            if let Some(bytes) = bytes {
-                if let Err(err) = write_atomic(&file.path, &String::from_utf8_lossy(bytes)) {
-                    let mut ed = world.get_resource_or_insert_with(SharedValuesEditor::default);
-                    ed.toast = err;
-                }
-            } else {
-                let _ = std::fs::remove_file(&file.path);
-            }
+        let failed: Vec<String> = self.files.iter().filter_map(|f| f.put(undo).err()).collect();
+        if !failed.is_empty() {
+            let mut ed = world.get_resource_or_insert_with(SharedValuesEditor::default);
+            ed.toast = failed.join("; ");
         }
 
         if !self.open_tabs.is_empty()
@@ -408,8 +402,8 @@ fn stored_scope(world: &mut World, key: &str) -> SharedParamScope {
 /// Keeps one level entity per level-scoped set. Project scope removes that entity.
 ///
 /// The saved file has no scope field, so the entity is the only record that a reload should
-/// reset this set.
-fn sync_level_entity(world: &mut World, key: &str, scope: SharedParamScope) {
+/// reset this set. Returns whether the level changed.
+fn sync_level_entity(world: &mut World, key: &str, scope: SharedParamScope) -> bool {
     let existing: Vec<Entity> = world
         .query::<(Entity, &LevelSharedParamSet)>()
         .iter(world)
@@ -419,13 +413,16 @@ fn sync_level_entity(world: &mut World, key: &str, scope: SharedParamScope) {
     match scope {
         SharedParamScope::Level if existing.is_empty() => {
             let _ = world.spawn(LevelSharedParamSet::new(key)).id();
+            true
         }
         SharedParamScope::Project => {
+            let changed = !existing.is_empty();
             for entity in existing {
                 world.despawn(entity);
             }
+            changed
         }
-        SharedParamScope::Level => {}
+        SharedParamScope::Level => false,
     }
 }
 
@@ -465,7 +462,9 @@ impl EditorCommand for SharedValuesEditCmd {
     }
 
     fn changes_level_state(&self) -> bool {
-        false
+        // The set's file is its own document, but the level scope is an entity of the level
+        // (`sync_level_entity`).
+        self.before_scope != self.after_scope
     }
 }
 
@@ -512,11 +511,16 @@ pub fn create_set(
         ed.doc = doc.clone();
         ed.scope = scope;
         ed.saved_snapshot = Some(doc.clone());
+        ed.disk = Some(DiskBase::new(&abs, ron.into_bytes()));
         ed.revision = ed.revision.wrapping_add(1);
         ed.toast = format!("created {}", abs.display());
     }
     sync_live(world, &key, &doc, scope, None);
-    sync_level_entity(world, &key, scope);
+    if sync_level_entity(world, &key, scope)
+        && let Some(mut stack) = world.get_resource_mut::<UndoStack>()
+    {
+        stack.mark_dirty();
+    }
     refresh_cached_refs(world);
     Ok((abs, key))
 }
@@ -543,20 +547,28 @@ pub fn open_set(world: &mut World, path_str: &str) -> Result<(PathBuf, String), 
         ed.doc = doc.clone();
         ed.scope = scope;
         ed.saved_snapshot = Some(doc.clone());
+        ed.disk = Some(DiskBase::new(&abs, text.into_bytes()));
         ed.revision = ed.revision.wrapping_add(1);
         ed.toast = format!("opened {}", abs.display());
     }
     sync_live(world, &key, &doc, scope, None);
-    sync_level_entity(world, &key, scope);
+    if sync_level_entity(world, &key, scope)
+        && let Some(mut stack) = world.get_resource_mut::<UndoStack>()
+    {
+        stack.mark_dirty();
+    }
     refresh_cached_refs(world);
     Ok((abs, key))
 }
 
-/// Saves the currently open `.matparams.ron` document atomically.
+/// Saves the currently open `.matparams.ron` document atomically. Saving over the open file is
+/// refused while it holds other bytes than the editor read or last wrote; another path is not
+/// checked.
 ///
 /// # Errors
 ///
-/// Returns an error message if no document is open, validation fails, or disk IO fails.
+/// Returns an error message if no document is open, validation fails, the file changed on disk, or
+/// disk IO fails.
 pub fn save_set(world: &mut World, path_override: Option<&str>) -> Result<PathBuf, String> {
     let target = match path_override {
         Some(p) => resolve_path(world, p),
@@ -565,16 +577,18 @@ pub fn save_set(world: &mut World, path_override: Option<&str>) -> Result<PathBu
             .and_then(|e| e.path.clone())
             .ok_or_else(|| "no shared material values set is open".to_string())?,
     };
-    let (doc, scope) = {
+    let (doc, scope, disk) = {
         let ed = world
             .get_resource::<SharedValuesEditor>()
             .filter(|e| e.is_open())
             .ok_or_else(|| "no shared material values set is open".to_string())?;
-        (ed.doc.clone(), ed.scope)
+        (ed.doc.clone(), ed.scope, ed.disk.clone())
     };
     doc.validate().map_err(|e| e.to_string())?;
     let ron = doc.to_ron().map_err(|e| e.to_string())?;
-    write_atomic(&target, &ron)?;
+    let disk = save_checked(&target, disk.as_ref(), Some(ron.as_bytes()), false)
+        .map_err(save_refusal)?
+        .base;
 
     let root = project_root(world);
     let key = canonical_set_key(root.as_deref(), &target);
@@ -583,10 +597,15 @@ pub fn save_set(world: &mut World, path_override: Option<&str>) -> Result<PathBu
         ed.path = Some(target.clone());
         ed.canonical_key = Some(key.clone());
         ed.saved_snapshot = Some(doc.clone());
+        ed.disk = Some(disk);
         ed.toast = format!("saved {}", target.display());
     }
     sync_live(world, &key, &doc, scope, None);
-    sync_level_entity(world, &key, scope);
+    if sync_level_entity(world, &key, scope)
+        && let Some(mut stack) = world.get_resource_mut::<UndoStack>()
+    {
+        stack.mark_dirty();
+    }
     refresh_cached_refs(world);
     Ok(target)
 }
@@ -640,7 +659,7 @@ pub fn set_header(world: &mut World, name: String, description: String) -> Resul
 }
 
 fn push_edit(world: &mut World, mut cmd: SharedValuesEditCmd) {
-    cmd.apply(world);
+    cmd.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(cmd));
@@ -1090,4 +1109,136 @@ pub fn delete_entry(world: &mut World, name: &str) -> Result<usize, String> {
         },
     );
     Ok(converted_nodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn world(label: &str) -> (World, PathBuf) {
+        let root = regia_test_utils::unique_temp_dir(label);
+        std::fs::create_dir_all(root.join("assets")).expect("assets");
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        (world, root)
+    }
+
+    fn wetness() -> Vec<SharedParamDecl> {
+        MaterialParamSet::from_ron(
+            r#"(format_version: 1, name: "w", params: [(name: "wetness", value: Float(0.5))])"#,
+        )
+        .expect("set parses")
+        .params
+    }
+
+    /// Save refuses to write over a set that changed on disk since it was read or written; the
+    /// edits stay and Save as another path works.
+    #[test]
+    fn save_set_refuses_a_file_changed_on_disk() {
+        let (mut world, root) = world("shared-values-conflict");
+        let rel = "assets/w.matparams.ron";
+        let (path, _) =
+            create_set(&mut world, rel, None, None, wetness(), SharedParamScope::Project).expect("create");
+        save_set(&mut world, None).expect("own write");
+        for reopen in [false, true] {
+            if reopen {
+                std::fs::copy(root.join("assets/copy.matparams.ron"), &path).expect("reset");
+                open_set(&mut world, rel).expect("open");
+            }
+            std::fs::write(&path, "// external edit\n").expect("external");
+            set_header(&mut world, format!("mine {reopen}"), String::new()).expect("edit");
+            let err = save_set(&mut world, None).expect_err("conflict");
+            assert!(err.contains("changed on disk"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read"),
+                "// external edit\n"
+            );
+            assert!(world.resource::<SharedValuesEditor>().dirty());
+            save_set(&mut world, Some("assets/copy.matparams.ron")).expect("save as");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Undo and redo of a rename leave a graph file that changed since alone and say so.
+    #[test]
+    fn undo_of_a_rename_keeps_an_external_graph_change() {
+        let (mut world, root) = world("shared-values-undo");
+        let rel = "assets/w.matparams.ron";
+        create_set(&mut world, rel, None, None, wetness(), SharedParamScope::Project).expect("create");
+        let mut graph = MaterialGraph::new("g");
+        graph.nodes.insert(
+            "n".into(),
+            Node::SharedParam {
+                set: rel.into(),
+                name: "wetness".into(),
+                ty: ValueType::Float,
+            },
+        );
+        let file = root.join("assets/g.matgraph.ron");
+        let original = graph.to_ron().expect("ron");
+        std::fs::write(&file, &original).expect("graph");
+        assert_eq!(rename_entry(&mut world, "wetness", "damp").expect("rename"), 1);
+        assert!(std::fs::read_to_string(&file).expect("read").contains("damp"));
+        crate::command::undo_world(&mut world);
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), original);
+        crate::command::redo_world(&mut world);
+
+        std::fs::write(&file, "// external edit\n").expect("external");
+        crate::command::undo_world(&mut world);
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "// external edit\n"
+        );
+        let editor = world.resource::<SharedValuesEditor>();
+        assert_eq!(editor.doc.params[0].name, "wetness", "the set is undone");
+        assert!(editor.toast.contains("changed on disk"), "{}", editor.toast);
+        crate::command::redo_world(&mut world);
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "// external edit\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The level scope lives in a level entity, so changing it makes the level unsaved; an edit of
+    /// the set's own file does not.
+    #[test]
+    fn a_scope_change_marks_the_level_dirty() {
+        let (mut world, root) = world("shared-values-scope");
+        world.resource_mut::<UndoStack>().mark_saved();
+        create_set(
+            &mut world,
+            "assets/w.matparams.ron",
+            None,
+            None,
+            wetness(),
+            SharedParamScope::Project,
+        )
+        .expect("create");
+        set_header(&mut world, "other".into(), String::new()).expect("header");
+        assert!(!world.resource::<UndoStack>().is_dirty());
+        set_scope(&mut world, SharedParamScope::Level).expect("scope");
+        assert!(world.resource::<UndoStack>().is_dirty());
+        crate::command::undo_world(&mut world);
+        assert!(!world.resource::<UndoStack>().is_dirty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A set created with the level scope adds a level entity, so the level is unsaved; opening
+    /// the set again changes nothing in the level.
+    #[test]
+    fn creating_a_level_scoped_set_marks_the_level_dirty() {
+        let (mut world, root) = world("shared-values-level-create");
+        world.resource_mut::<UndoStack>().mark_saved();
+        let rel = "assets/w.matparams.ron";
+        create_set(&mut world, rel, None, None, wetness(), SharedParamScope::Level).expect("create");
+        assert!(world.resource::<UndoStack>().is_dirty());
+        world.resource_mut::<UndoStack>().mark_saved();
+        open_set(&mut world, rel).expect("open");
+        assert!(!world.resource::<UndoStack>().is_dirty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

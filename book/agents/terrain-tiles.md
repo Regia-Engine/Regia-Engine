@@ -53,10 +53,11 @@ The call is read-only.
   The encoding is the KTX2 `vkFormat` of each slot's tail, not a field of the index.
 - `source_grid` is null unless the index carries a count mapping (a schema-2 `heightfield.json`, a raster
   descriptor or a source tile set). Then `spacing_m` is `[x, z]` in meters and `missing_samples` the samples
-  without data. A version-3 index can hold a Z spacing other than X and a valid-data mask (ADR-8871); the
-  cook still refuses both (`terrain_mapping_unrepresentable`, `terrain_raster_missing_data`), and a level
-  whose cooked index holds either fails to load with `level_terrain_mapping`, so today a loaded map always
-  reports equal spacing and 0.
+  without data. A version-3 index stores a Z spacing other than X (`source_spacing_z_m`) and an accepted
+  valid-data mask (`source_valid_mask` under `missing_data: "holes"`, ADR-8871, ADR-16594); `regia cook`
+  writes both from `heightfield.raster.json` v2 and `terrain.load_level_terrain` loads them directly into
+  the runtime map and `HolesMask`. Missing samples under `missing_data: "refuse"` (or a v1 descriptor) are
+  still refused at cook.
 - `final_heights`, `holes` and `material` describe what a host's package step cooked into the map
   ([Cooked photoreal terrain](terrain-cooked-photoreal.md)); all three are null for a standard cook.
 - `encoding` is `bcn` or `astc` when every texture slot agrees, `mixed` when they do not, and null

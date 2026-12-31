@@ -59,10 +59,13 @@ fn read_cooked(world: &mut World, path: &str) -> Result<String, AnimLoadError> {
 /// the world's [`UiAnimLibrary`] (same names are replaced) and returns the names it brought.
 ///
 /// # Errors
-/// [`AnimLoadError::Read`] when nothing is there, [`AnimLoadError::Invalid`] with the library's own
+/// [`AnimLoadError::Read`] when nothing is there or `path` is not a plain relative path (`..`, an
+/// absolute path, a drive), [`AnimLoadError::Invalid`] with the library's own
 /// error when the file is malformed; the world is unchanged in both cases.
 pub fn load_uianim_file(world: &mut World, path: &str) -> Result<Vec<String>, AnimLoadError> {
     let _span = tracing::debug_span!(target: "regia_ui", "uianim_load").entered();
+    regia_core::project_path::check_relative(path)
+        .map_err(|e| AnimLoadError::Read(format!("{path}: {e}")))?;
     let text = match read_source(world, path) {
         Some(text) => text,
         None => read_cooked(world, path)?,
@@ -72,4 +75,40 @@ pub fn load_uianim_file(world: &mut World, path: &str) -> Result<Vec<String>, An
     let mut target = world.get_resource_or_insert_with(UiAnimLibrary::default);
     target.animations.extend(lib.animations);
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIBRARY: &str = r#"(format_version: 1, animations: {
+        "hud::pop": (tracks: [(property: "opacity", keys: [(time: 0.0, value: 0.0), (time: 0.2, value: 1.0)])]),
+    })"#;
+
+    #[test]
+    fn a_library_path_stays_in_assets() {
+        let base = regia_test_utils::unique_temp_dir("uianim-path");
+        let root = base.join("project");
+        std::fs::create_dir_all(root.join("assets/ui")).expect("assets");
+        std::fs::write(root.join("assets/ui/hud.uianim.ron"), LIBRARY).expect("inside");
+        std::fs::write(base.join("outside.uianim.ron"), LIBRARY).expect("outside");
+        let mut world = World::new();
+        world.insert_resource(
+            AssetServer::open(regia_asset::AssetServerSettings {
+                project_root: root,
+                platform: regia_asset::current_platform(),
+                content_dir: None,
+            })
+            .expect("asset server"),
+        );
+        let absolute = base.join("outside.uianim.ron").display().to_string();
+        for bad in ["../../outside.uianim.ron", absolute.as_str()] {
+            let got = load_uianim_file(&mut world, bad);
+            assert!(matches!(got, Err(AnimLoadError::Read(_))), "{bad}: {got:?}");
+        }
+        assert!(world.get_resource::<UiAnimLibrary>().is_none());
+        let names = load_uianim_file(&mut world, "ui/hud.uianim.ron").expect("inside assets");
+        assert_eq!(names, ["hud::pop"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

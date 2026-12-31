@@ -28,8 +28,13 @@ use std::collections::HashMap;
 #[cfg(test)]
 use crate::RenderDevice;
 use crate::capabilities::RenderCapabilities;
+use crate::kept_sort::KeptSort;
 use crate::shader_lib::compose_source;
 use crate::{LabVertex, RenderError};
+
+mod instance_ranks;
+
+use instance_ranks::InstanceRanks;
 
 /// How indirect draws are submitted for the GPU-driven path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,14 +197,22 @@ struct PipeKey {
     restir_di: bool,
     /// The forward module's per-frame blocks (ADR-10767).
     extras: crate::ForwardExtras,
+    /// The BRDF model latched when this colour pipeline was asked for (ADR-15816).
+    brdf: crate::BrdfEnergy,
 }
 
+/// Which instanced depth-prepass pipeline a batch draws with.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct DepthPipeKey {
-    double_sided: bool,
-    samples: u32,
+pub(crate) struct DepthPipeKey {
+    /// Back faces draw too.
+    pub(crate) double_sided: bool,
+    /// Sample count of the depth target; `0` reads as `1`.
+    pub(crate) samples: u32,
     /// Mask pipelines keep `discard`. Opaque pipelines omit it so early-Z stays on.
-    alpha_test: bool,
+    pub(crate) alpha_test: bool,
+    /// Silhouette POM mode: `0` = geometric (early-Z on), `1` = flat `SILHOUETTE_POM`,
+    /// `2` = curved `SILHOUETTE_POM` + `SILHOUETTE_CURVATURE` (slot-1 curvature buffer; ADR-16822).
+    pub(crate) silhouette: u8,
 }
 
 /// One rigid instance packed into the shadow/depth object buffer.
@@ -244,6 +257,16 @@ pub(crate) struct InstanceBatch {
 struct InstanceObject {
     model: [[f32; 4]; 4],
     skin: [u32; 4],
+}
+
+impl InstanceObject {
+    /// The packed object of `src`.
+    fn of(src: &InstanceSrc) -> Self {
+        Self {
+            model: src.model,
+            skin: [src.joint_base, src.lod_dither.to_bits(), 0, 0],
+        }
+    }
 }
 
 struct HizPyramid {
@@ -291,7 +314,19 @@ impl ParkedHiz {
     }
 }
 
-/// Persistent GPU culler: indirect buffers, the Hi-Z pyramid and the storage-object pipeline.
+/// The compute cull and Hi-Z pipelines with their layouts, one set per device
+/// ([`GpuCuller::share_pipelines`]). They depend on no renderer setting.
+#[derive(Clone)]
+struct CullPipelines {
+    cull_pipe: wgpu::ComputePipeline,
+    cull_bgl: wgpu::BindGroupLayout,
+    copy_pipe: wgpu::ComputePipeline,
+    copy_bgl: wgpu::BindGroupLayout,
+    down_pipe: wgpu::ComputePipeline,
+    down_bgl: wgpu::BindGroupLayout,
+    spd: Option<crate::depth_pyramid::SpdKernel>,
+}
+
 impl Default for GpuCuller {
     fn default() -> Self {
         Self {
@@ -303,6 +338,7 @@ impl Default for GpuCuller {
             down_bgl: None,
             spd: None,
             legacy_hiz: false,
+            shared: None,
             params: None,
             spheres: None,
             indirect: None,
@@ -344,7 +380,7 @@ impl Default for GpuCuller {
             sphere_bytes: Vec::new(),
             param_bytes: Vec::new(),
             object_bytes: Vec::new(),
-            batch_bytes: Vec::new(),
+            batch_held: Vec::new(),
             reserved: 0,
             no_hiz: false,
             // Order-fixed compaction on: two runs of one submission draw the same image
@@ -358,7 +394,7 @@ impl Default for GpuCuller {
             depth_order: Vec::new(),
             instance_order: crate::frame::scratch::Slot::default(),
             instance_objects: crate::frame::scratch::Slot::default(),
-            instance_shadow_src: crate::frame::scratch::Slot::default(),
+            instance_ranks: crate::frame::scratch::Slot::default(),
             instance_depth_src: crate::frame::scratch::Slot::default(),
             last_instance_bytes: 0,
         }
@@ -377,6 +413,8 @@ pub struct GpuCuller {
     spd: Option<crate::depth_pyramid::SpdKernel>,
     /// Tests: build with the per-mip dispatches even when SPD is available.
     legacy_hiz: bool,
+    /// Device-wide pipeline registry ([`Self::share_pipelines`]); `None` builds per culler.
+    shared: Option<std::sync::Arc<crate::device_pipelines::DevicePipelines>>,
     params: Option<wgpu::Buffer>,
     spheres: Option<wgpu::Buffer>,
     indirect: Option<wgpu::Buffer>,
@@ -438,7 +476,7 @@ pub struct GpuCuller {
     sphere_bytes: Vec<u8>,
     param_bytes: Vec<u8>,
     object_bytes: Vec<u8>,
-    batch_bytes: Vec<u8>,
+    batch_held: Vec<InstanceObject>,
     /// Instances the per-instance buffers are sized for at least ([`Self::reserve`]).
     reserved: u32,
     /// The active camera never tests or binds the Hi-Z pyramid ([`CullViewData::texture_view`]).
@@ -450,7 +488,7 @@ pub struct GpuCuller {
     foliage_soft_q: u32,
     /// [`Self::upload`]'s per-frame lists, kept between frames (ADR-385; not per view: each
     /// upload rebuilds them).
-    order_scratch: crate::frame::scratch::Slot<Vec<usize>>,
+    order_scratch: crate::frame::scratch::Slot<KeptSort<CullSortKey>>,
     sphere_scratch: crate::frame::scratch::Slot<Vec<SphereGpu>>,
     cmd_scratch: crate::frame::scratch::Slot<Vec<u32>>,
     /// For each depth-prepass object of the last [`Self::upload_instance_lists`], in object
@@ -458,33 +496,26 @@ pub struct GpuCuller {
     /// `crate::prepass_occlusion`).
     depth_order: Vec<u32>,
     /// Sort keys of [`Self::upload_instance_lists`], kept between frames.
-    instance_order: crate::frame::scratch::Slot<Vec<InstanceSortKey>>,
+    instance_order: crate::frame::scratch::Slot<KeptSort<InstanceSortKey>>,
     /// Packed instance objects of [`Self::upload_instance_lists`], kept between frames.
     instance_objects: crate::frame::scratch::Slot<Vec<InstanceObject>>,
-    /// Per-job shadow instance sources, kept between frames.
-    instance_shadow_src: crate::frame::scratch::Slot<crate::frame::scratch::ListOfLists<InstanceSrc>>,
+    /// The shadow casters in batch order, which every shadow job's list is packed from.
+    instance_ranks: crate::frame::scratch::Slot<InstanceRanks>,
     /// Depth-prepass instance sources, kept between frames.
     instance_depth_src: crate::frame::scratch::Slot<Vec<InstanceSrc>>,
-    /// Bytes [`crate::staging::defer_changed`] wrote on the last instance-list upload.
+    /// Bytes [`crate::staging::defer_changed_list`] wrote on the last instance-list upload.
     last_instance_bytes: usize,
 }
 
 impl GpuCuller {
-    /// The shadow and depth instance-source lists, emptied, for one
-    /// [`Self::upload_instance_lists`]. [`Self::give_instance_lists`] keeps them.
-    pub(crate) fn take_instance_lists(
-        &mut self,
-    ) -> (crate::frame::scratch::ListOfLists<InstanceSrc>, Vec<InstanceSrc>) {
-        (self.instance_shadow_src.take(), self.instance_depth_src.take())
+    /// The depth instance-source list, emptied, for one [`Self::upload_instance_lists`].
+    /// [`Self::give_depth_list`] keeps it.
+    pub(crate) fn take_depth_list(&mut self) -> Vec<InstanceSrc> {
+        self.instance_depth_src.take()
     }
 
-    /// Returns the lists from [`Self::take_instance_lists`].
-    pub(crate) fn give_instance_lists(
-        &mut self,
-        shadow: crate::frame::scratch::ListOfLists<InstanceSrc>,
-        depth: Vec<InstanceSrc>,
-    ) {
-        self.instance_shadow_src.give(shadow);
+    /// Returns the list from [`Self::take_depth_list`].
+    pub(crate) fn give_depth_list(&mut self, depth: Vec<InstanceSrc>) {
         self.instance_depth_src.give(depth);
     }
 }
@@ -520,7 +551,7 @@ pub(crate) struct CullViewData {
     sphere_bytes: Vec<u8>,
     param_bytes: Vec<u8>,
     object_bytes: Vec<u8>,
-    batch_bytes: Vec<u8>,
+    batch_held: Vec<InstanceObject>,
     no_hiz: bool,
 }
 
@@ -628,7 +659,7 @@ impl GpuCuller {
         swap(&mut self.sphere_bytes, &mut view.sphere_bytes);
         swap(&mut self.param_bytes, &mut view.param_bytes);
         swap(&mut self.object_bytes, &mut view.object_bytes);
-        swap(&mut self.batch_bytes, &mut view.batch_bytes);
+        swap(&mut self.batch_held, &mut view.batch_held);
         swap(&mut self.no_hiz, &mut view.no_hiz);
     }
 
@@ -653,21 +684,24 @@ impl GpuCuller {
         // their usual order, then the double-sided ones, so the colour pass switches pipelines
         // once. A mesh drawn both rigid and skinned gets two batches, side by side. The `Static`
         // marker is not part of the key (ADR-5906). The index
-        // breaks ties, so the unstable sort (no merge buffer) keeps the stable order.
+        // breaks ties, so the unstable sort (no merge buffer) keeps the stable order. The order
+        // is kept while the meshes bring the same keys (they moved, nothing else).
         let mut order = self.order_scratch.take();
-        order.extend(0..meshes.len());
-        order.sort_unstable_by_key(|&i| (batch_key(&meshes[i]), i));
+        for mesh in meshes {
+            let place = order.next_place();
+            order.push((batch_key(mesh), place));
+        }
+        order.finish();
         self.draws.clear();
         self.batches.clear();
         let mut spheres = self.sphere_scratch.take();
         let mut batch_start = 0u32;
         let mut batch_id = 0u32;
-        let mut current: Option<(bool, u64, u64, bool, Option<u64>)> = None;
+        let mut current: Option<CullBatchKey> = None;
         // Every member of the open batch is static-eligible so far.
         let mut all_static = true;
-        for (sorted_i, &src) in order.iter().enumerate() {
-            let mesh = &meshes[src];
-            let key = batch_key(mesh);
+        for (sorted_i, &(key, src)) in order.sorted().iter().enumerate() {
+            let mesh = &meshes[src as usize];
             if current != Some(key) {
                 if let Some((double_sided, mesh_key, material_key, skinned, graph)) = current {
                     let count = sorted_i as u32 - batch_start;
@@ -800,7 +834,7 @@ impl GpuCuller {
             + self.cmd_scratch.growths()
             + self.instance_order.growths()
             + self.instance_objects.growths()
-            + self.instance_shadow_src.growths()
+            + self.instance_ranks.growths()
             + self.instance_depth_src.growths()
     }
 
@@ -1156,16 +1190,56 @@ impl GpuCuller {
         self.extras = extras;
     }
 
-    /// Moves the color pipeline variants `warmed` built and this culler lacks (a color format
-    /// or sample count a warm copy renderer drew into first, `FrameRenderer::adopt_warm_pipelines`).
-    /// The caller checks that both were built over equal forward layouts; this culler's own
-    /// layouts then have the same descriptors, which wgpu deduplicates. Returns whether any moved.
-    pub(crate) fn adopt_color_pipelines(&mut self, warmed: &mut Self) -> bool {
-        let before = self.color_pipes.len();
-        for (key, pipe) in warmed.color_pipes.drain() {
-            self.color_pipes.entry(key).or_insert(pipe);
+    /// Moves the pipeline state `warmed` built and this culler lacks (`FrameRenderer::adopt_warm_pipelines`).
+    ///
+    /// The compute cull and Hi-Z pyramid pipelines depend only on device-fixed layouts and are always
+    /// adopted atomically when this culler has not built them yet. Forward-layout-dependent pipelines
+    /// (`color_pipes`, `depth_pipes`, `shadow_pipes`, `mask_shadow_pipes`) move only when
+    /// `same_forward_layouts` holds (the caller verified both renderers share equal forward layout
+    /// descriptors, which wgpu deduplicates). No per-frame buffers or bind groups move.
+    pub(crate) fn adopt_pipelines(&mut self, warmed: &mut Self, same_forward_layouts: bool) -> bool {
+        let mut moved = false;
+        if self.cull_pipe.is_none() && warmed.cull_pipe.is_some() {
+            self.cull_pipe = warmed.cull_pipe.take();
+            self.cull_bgl = warmed.cull_bgl.take();
+            self.copy_pipe = warmed.copy_pipe.take();
+            self.copy_bgl = warmed.copy_bgl.take();
+            self.down_pipe = warmed.down_pipe.take();
+            self.down_bgl = warmed.down_bgl.take();
+            if self.spd.is_none() {
+                self.spd = warmed.spd.take();
+            }
+            if self.dummy_hiz.is_none() {
+                self.dummy_hiz = warmed.dummy_hiz.take();
+            }
+            moved = true;
         }
-        self.color_pipes.len() > before
+        if same_forward_layouts {
+            let color_before = self.color_pipes.len();
+            for (key, pipe) in warmed.color_pipes.drain() {
+                self.color_pipes.entry(key).or_insert(pipe);
+            }
+            moved |= self.color_pipes.len() > color_before;
+
+            let depth_before = self.depth_pipes.len();
+            for (key, pipe) in warmed.depth_pipes.drain() {
+                self.depth_pipes.entry(key).or_insert(pipe);
+            }
+            moved |= self.depth_pipes.len() > depth_before;
+
+            let shadow_before = self.shadow_pipes.len();
+            for (key, pipe) in warmed.shadow_pipes.drain() {
+                self.shadow_pipes.entry(key).or_insert(pipe);
+            }
+            moved |= self.shadow_pipes.len() > shadow_before;
+
+            let mask_before = self.mask_shadow_pipes.len();
+            for (key, pipe) in warmed.mask_shadow_pipes.drain() {
+                self.mask_shadow_pipes.entry(key).or_insert(pipe);
+            }
+            moved |= self.mask_shadow_pipes.len() > mask_before;
+        }
+        moved
     }
 
     /// Colour pipelines built so far, by their per-frame forward blocks (ADR-10767).
@@ -1268,6 +1342,7 @@ impl GpuCuller {
             studio_off,
             restir_di,
             extras,
+            brdf: crate::brdf_energy::stamp_brdf(),
         };
         let mut missing: Vec<PipeKey> = Vec::new();
         for &variant in variants {
@@ -1328,12 +1403,13 @@ impl GpuCuller {
             studio_off,
             restir_di,
             extras,
+            brdf,
         } = key;
         let _manifest = crate::pipeline_manifest::scope(
             crate::pipeline_manifest::kinds::GPU_DRIVEN_COLOR,
             || {
                 format!(
-                    "format={format:?};encode={encode};double_sided={double_sided};samples={samples};alpha_test={alpha_test};instanced={instanced};sun_rt={sun_rt};studio_off={studio_off};restir_di={restir_di};extras={extras:?}"
+                    "format={format:?};encode={encode};double_sided={double_sided};samples={samples};alpha_test={alpha_test};instanced={instanced};sun_rt={sun_rt};studio_off={studio_off};restir_di={restir_di};extras={extras:?};brdf={brdf:?}"
                 )
             },
         );
@@ -1360,13 +1436,15 @@ impl GpuCuller {
                 naga_oil::compose::ShaderDefValue::Bool(true),
             );
         }
-        let module = shader_module(
-            device,
-            "lab_forward_gpu",
-            "lab_forward.wgsl",
-            include_str!("../shaders/lab_forward.wgsl"),
-            defs,
-        )?;
+        let module = crate::brdf_energy::compose_with_model(brdf, || {
+            shader_module(
+                device,
+                "lab_forward_gpu",
+                "lab_forward.wgsl",
+                include_str!("../shaders/lab_forward.wgsl"),
+                defs,
+            )
+        })?;
         let multisample = wgpu::MultisampleState {
             count: samples.max(1),
             mask: u64::MAX,
@@ -1487,19 +1565,28 @@ impl GpuCuller {
     /// the buffer in the same submit. Empty inputs produce empty batch lists.
     /// Uploads one instanced caster list per shadow job, then the depth-prepass list, into
     /// one object buffer; returns each list's batches with `start` offset into that buffer.
-    pub(crate) fn upload_instance_lists(
+    ///
+    /// `casters` is every shadow caster of the frame as `(draw index, source)`, the indices
+    /// below `draw_count`. Each shadow list names its casters by draw index, in the order
+    /// `casters` gives them.
+    pub(crate) fn upload_instance_lists<L: AsRef<[usize]>>(
         &mut self,
         device: &wgpu::Device,
         belt: &mut crate::staging::StagingBelt,
-        shadow: &[Vec<InstanceSrc>],
+        draw_count: usize,
+        casters: impl Iterator<Item = (usize, InstanceSrc)>,
+        shadow: &[L],
         depth: &[InstanceSrc],
     ) -> Result<(Vec<Vec<InstanceBatch>>, Vec<InstanceBatch>), RenderError> {
         let mut objects = self.instance_objects.take();
         let mut keys = self.instance_order.take();
-        let mut shadow_batches = Vec::with_capacity(shadow.len());
-        for list in shadow {
-            shadow_batches.push(pack_instances(list, true, None, &mut keys, &mut objects));
-        }
+        let mut ranks = self.instance_ranks.take();
+        ranks.build(draw_count, casters);
+        let shadow_batches: Vec<_> = shadow
+            .iter()
+            .map(|list| ranks.pack(list.as_ref(), &mut objects))
+            .collect();
+        self.instance_ranks.give(ranks);
         let depth_batches = pack_instances(depth, true, Some(&mut self.depth_order), &mut keys, &mut objects);
         if objects.is_empty() {
             self.instance_objects.give(objects);
@@ -1526,13 +1613,12 @@ impl GpuCuller {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             ));
             self.batch_cap = cap;
-            self.batch_bytes.clear();
+            self.batch_held.clear();
             self.instance_cache.clear();
         }
         let written = match self.batch_objects.clone() {
             Some(buf) => {
-                let bytes = bytemuck::cast_slice(&objects);
-                crate::staging::defer_changed(belt, device, &buf, bytes, &mut self.batch_bytes)
+                crate::staging::defer_changed_list(belt, device, &buf, &mut objects, &mut self.batch_held)
             }
             None => {
                 self.instance_objects.give(objects);
@@ -1547,6 +1633,12 @@ impl GpuCuller {
         self.instance_objects.give(objects);
         self.instance_order.give(keys);
         Ok((shadow_batches, depth_batches))
+    }
+
+    /// Bytes the last [`Self::upload_instance_lists`] wrote. Zero when the lists were unchanged
+    /// or empty.
+    pub(crate) fn instance_upload_bytes(&self) -> usize {
+        self.last_instance_bytes
     }
 
     /// Bind group of the instanced object buffer plus the frame skin palette.
@@ -1652,7 +1744,7 @@ impl GpuCuller {
 
     /// Depth-prepass pipeline (storage objects).
     ///
-    /// `alpha_test` compiles `fs_depth` with `discard` for masked materials.
+    /// `key.alpha_test` compiles `fs_depth` with `discard` for masked materials.
     /// Opaque draws leave it off: a `discard` disables early-Z for every fragment
     /// in the pipeline, which is most of the prepass cost on a fully opaque scene.
     pub(crate) fn instanced_depth_pipeline(
@@ -1660,9 +1752,7 @@ impl GpuCuller {
         device: &wgpu::Device,
         view_bgl: &wgpu::BindGroupLayout,
         mat_bgl: &wgpu::BindGroupLayout,
-        double_sided: bool,
-        samples: u32,
-        alpha_test: bool,
+        key: DepthPipeKey,
     ) -> Result<wgpu::RenderPipeline, RenderError> {
         let device = &crate::device::TrackedDevice::observe(device);
         self.ensure_object_layout(device)?;
@@ -1682,26 +1772,42 @@ impl GpuCuller {
             }));
         }
         let key = DepthPipeKey {
-            double_sided,
-            samples: samples.max(1),
-            alpha_test,
+            samples: key.samples.max(1),
+            ..key
         };
+        let DepthPipeKey {
+            double_sided,
+            samples,
+            alpha_test,
+            silhouette,
+        } = key;
         if let Some(pipe) = self.depth_pipes.get(&key) {
             return Ok(pipe.clone());
         }
-        let _manifest =
-            crate::pipeline_manifest::scope(crate::pipeline_manifest::kinds::GPU_DRIVEN_DEPTH, || {
-                let DepthPipeKey {
-                    double_sided,
-                    samples,
-                    alpha_test,
-                } = key;
-                format!("double_sided={double_sided};samples={samples};alpha_test={alpha_test}")
-            });
+        let _manifest = crate::pipeline_manifest::scope(
+            crate::pipeline_manifest::kinds::GPU_DRIVEN_DEPTH,
+            || {
+                format!(
+                    "double_sided={double_sided};samples={samples};alpha_test={alpha_test};silhouette={silhouette}"
+                )
+            },
+        );
         let mut defs = HashMap::new();
         defs.insert("GPU_DRIVEN".into(), naga_oil::compose::ShaderDefValue::Bool(true));
         if alpha_test {
             defs.insert("ALPHA_TEST".into(), naga_oil::compose::ShaderDefValue::Bool(true));
+        }
+        if silhouette > 0 {
+            defs.insert(
+                "SILHOUETTE_POM".into(),
+                naga_oil::compose::ShaderDefValue::Bool(true),
+            );
+        }
+        if silhouette >= 2 {
+            defs.insert(
+                "SILHOUETTE_CURVATURE".into(),
+                naga_oil::compose::ShaderDefValue::Bool(true),
+            );
         }
         let module = shader_module(
             device,
@@ -1710,6 +1816,18 @@ impl GpuCuller {
             include_str!("../shaders/lab_forward.wgsl"),
             defs,
         )?;
+        const CURV_ATTRS: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 7,
+            format: wgpu::VertexFormat::Float32x2,
+        }];
+        let curv_layout = wgpu::VertexBufferLayout {
+            array_stride: 8,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &CURV_ATTRS,
+        };
+        let one = [Some(LabVertex::layout())];
+        let two = [Some(LabVertex::layout()), Some(curv_layout)];
         let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(match (alpha_test, double_sided) {
                 (true, false) => "instanced depth mask",
@@ -1725,7 +1843,7 @@ impl GpuCuller {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(LabVertex::layout())],
+                buffers: if silhouette >= 2 { &two[..] } else { &one[..] },
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1952,11 +2070,19 @@ impl GpuCuller {
         Ok(built)
     }
 
-    fn ensure_pipes(&mut self, device: &wgpu::Device) -> Result<(), RenderError> {
-        let device = &crate::device::TrackedDevice::observe(device);
-        if self.cull_pipe.is_some() {
-            return Ok(());
+    /// Shares the compute cull and Hi-Z pipelines across every renderer and view on one device
+    /// (`RenderDevice::shared_pipelines`). Idempotent.
+    pub(crate) fn share_pipelines(
+        &mut self,
+        registry: &std::sync::Arc<crate::device_pipelines::DevicePipelines>,
+    ) {
+        if self.shared.is_none() {
+            self.shared = Some(registry.clone());
         }
+    }
+
+    /// Compiles the compute cull and Hi-Z pipelines.
+    fn build_pipes(device: &crate::device::TrackedDevice) -> Result<CullPipelines, RenderError> {
         let cull_mod = shader_module(
             device,
             "gpu_cull",
@@ -1978,7 +2104,7 @@ impl GpuCuller {
             include_str!("../shaders/hiz_down.wgsl"),
             HashMap::new(),
         )?;
-        self.cull_bgl = Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gpu cull bgl"),
             entries: &[
                 uniform_entry(0),
@@ -1988,60 +2114,97 @@ impl GpuCuller {
                 storage_entry(7, false, false),
                 storage_entry(8, false, false),
             ],
-        }));
-        self.copy_bgl = Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        });
+        let copy_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hiz copy bgl"),
             entries: &[depth_tex_entry(0), storage_tex_entry(1)],
-        }));
-        self.down_bgl = Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        });
+        let down_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hiz down bgl"),
             entries: &[float_tex_entry(0), storage_tex_entry(1)],
-        }));
+        });
         let cull_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("gpu cull layout"),
-            bind_group_layouts: &[Some(self.cull_bgl.as_ref().expect("bgl"))],
+            bind_group_layouts: &[Some(&cull_bgl)],
             immediate_size: 0,
         });
         let copy_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hiz copy layout"),
-            bind_group_layouts: &[Some(self.copy_bgl.as_ref().expect("bgl"))],
+            bind_group_layouts: &[Some(&copy_bgl)],
             immediate_size: 0,
         });
         let down_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hiz down layout"),
-            bind_group_layouts: &[Some(self.down_bgl.as_ref().expect("bgl"))],
+            bind_group_layouts: &[Some(&down_bgl)],
             immediate_size: 0,
         });
-        self.cull_pipe = Some(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let cull_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("gpu cull"),
             layout: Some(&cull_layout),
             module: &cull_mod,
             entry_point: Some("cs_main"),
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::cache_for(&device).as_deref(),
-        }));
-        self.copy_pipe = Some(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        });
+        let copy_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("hiz copy"),
             layout: Some(&copy_layout),
             module: &copy_mod,
             entry_point: Some("copy_depth"),
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::cache_for(&device).as_deref(),
-        }));
-        self.down_pipe = Some(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        });
+        let down_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("hiz down"),
             layout: Some(&down_layout),
             module: &down_mod,
             entry_point: Some("downsample"),
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::cache_for(&device).as_deref(),
-        }));
-        if crate::depth_pyramid::SpdKernel::supported(device) {
-            self.spd = Some(crate::depth_pyramid::SpdKernel::new(
+        });
+        let spd = if crate::depth_pyramid::SpdKernel::supported(device) {
+            Some(crate::depth_pyramid::SpdKernel::new(
                 device,
                 crate::depth_pyramid::Reduce::Max,
-            )?);
+            )?)
+        } else {
+            None
+        };
+        Ok(CullPipelines {
+            cull_pipe,
+            cull_bgl,
+            copy_pipe,
+            copy_bgl,
+            down_pipe,
+            down_bgl,
+            spd,
+        })
+    }
+
+    fn ensure_pipes(&mut self, device: &wgpu::Device) -> Result<(), RenderError> {
+        let device = &crate::device::TrackedDevice::observe(device);
+        if self.cull_pipe.is_some() {
+            return Ok(());
         }
+        // A shader edit moves the epoch, so a rebuilt renderer never finds the old shaders' set.
+        let key = crate::device_pipelines::pipeline_key(&("gpu cull", crate::shader_reload::shader_epoch()));
+        let pipes = match self.shared.as_ref() {
+            Some(registry) => match registry.get::<CullPipelines>(key) {
+                Some(pipes) => pipes,
+                None => {
+                    let built = Self::build_pipes(device)?;
+                    registry.get_or_create(key, || built)
+                }
+            },
+            None => Self::build_pipes(device)?,
+        };
+        self.cull_pipe = Some(pipes.cull_pipe);
+        self.cull_bgl = Some(pipes.cull_bgl);
+        self.copy_pipe = Some(pipes.copy_pipe);
+        self.copy_bgl = Some(pipes.copy_bgl);
+        self.down_pipe = Some(pipes.down_pipe);
+        self.down_bgl = Some(pipes.down_bgl);
+        self.spd = pipes.spd;
         if self.dummy_hiz.is_none() {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("hiz dummy"),
@@ -2205,13 +2368,16 @@ impl GpuCuller {
     }
 }
 
-/// Groups `items` into instanced batches. `by_material` keeps alpha-tested
-/// depth draws on the right material; shadows group by mesh only. The cull mode is part of the
-/// key: double-sided batches sort after the culled ones (one pipeline switch per list).
+/// `(cull mode, mesh, material, skinned, material graph)` of a colour batch.
+type CullBatchKey = (bool, u64, u64, bool, Option<u64>);
+
+/// A culled mesh's batch and its place among the meshes.
+type CullSortKey = (CullBatchKey, u32);
+
 /// The instanced colour batch of `mesh`: `(cull mode, mesh, material, skinned)`. The `Static`
 /// marker is not part of it (ADR-5906): splitting a mesh+material by it would only add draws,
 /// since instance upload already skips unchanged bytes.
-fn batch_key(mesh: &CullMesh) -> (bool, u64, u64, bool, Option<u64>) {
+fn batch_key(mesh: &CullMesh) -> CullBatchKey {
     (
         mesh.double_sided,
         mesh.mesh,
@@ -2235,6 +2401,31 @@ pub fn static_batch_eligible(mesh: &crate::FrameMesh<'_>) -> bool {
 }
 
 #[cfg(test)]
+impl GpuCuller {
+    /// [`Self::upload_instance_lists`] with each shadow list given by its sources: every source
+    /// is one caster, numbered across the lists.
+    fn upload_source_lists(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut crate::staging::StagingBelt,
+        shadow: &[Vec<InstanceSrc>],
+        depth: &[InstanceSrc],
+    ) -> Result<(Vec<Vec<InstanceBatch>>, Vec<InstanceBatch>), RenderError> {
+        let mut count = 0;
+        let lists: Vec<Vec<usize>> = shadow
+            .iter()
+            .map(|list| {
+                let first = count;
+                count += list.len();
+                (first..count).collect()
+            })
+            .collect();
+        let casters = shadow.iter().flatten().copied().enumerate();
+        self.upload_instance_lists(device, belt, count, casters, &lists, depth)
+    }
+}
+
+#[cfg(test)]
 fn group_instances(items: &[InstanceSrc], by_material: bool) -> (Vec<InstanceObject>, Vec<InstanceBatch>) {
     group_instances_into(items, by_material, None)
 }
@@ -2246,7 +2437,7 @@ fn group_instances_into(
     by_material: bool,
     order_out: Option<&mut Vec<u32>>,
 ) -> (Vec<InstanceObject>, Vec<InstanceBatch>) {
-    let mut keys = Vec::new();
+    let mut keys = KeptSort::default();
     let mut objects = Vec::new();
     let batches = pack_instances(items, by_material, order_out, &mut keys, &mut objects);
     (objects, batches)
@@ -2256,34 +2447,44 @@ fn group_instances_into(
 /// `(double-sided, mesh, material, material graph, source index)`.
 type InstanceSortKey = (bool, u64, u64, Option<u64>, u32);
 
-/// Appends `items` to `objects`, reusing `keys` for the sort. Batch `start` is an index into
-/// `objects` (absolute, so a second list continues past the first).
+/// The sort key of `src` at `place` in its list. `by_material` off leaves the material and its
+/// graph out of the key.
+fn instance_sort_key(src: &InstanceSrc, by_material: bool, place: u32) -> InstanceSortKey {
+    (
+        src.double_sided,
+        src.mesh,
+        if by_material { src.material } else { 0 },
+        if by_material { src.graph } else { None },
+        place,
+    )
+}
+
+/// Appends `items` to `objects` in batch order; `keys` keeps the order between calls.
+/// `by_material` keeps alpha-tested depth draws on the right material; shadows group by mesh
+/// only. The cull mode is part of the key: double-sided batches sort after the culled ones (one
+/// pipeline switch per list). Batch
+/// `start` is an index into `objects` (absolute, so a second list continues past the first).
 fn pack_instances(
     items: &[InstanceSrc],
     by_material: bool,
     mut order_out: Option<&mut Vec<u32>>,
-    keys: &mut Vec<InstanceSortKey>,
+    keys: &mut KeptSort<InstanceSortKey>,
     objects: &mut Vec<InstanceObject>,
 ) -> Vec<InstanceBatch> {
     if let Some(out) = order_out.as_deref_mut() {
         out.clear();
     }
-    keys.clear();
     let base = objects.len() as u32;
-    keys.extend(items.iter().enumerate().map(|(index, item)| {
-        (
-            item.double_sided,
-            item.mesh,
-            if by_material { item.material } else { 0 },
-            if by_material { item.graph } else { None },
-            index as u32,
-        )
-    }));
-    keys.sort_unstable();
+    keys.start();
+    for item in items {
+        let place = keys.next_place();
+        keys.push(instance_sort_key(item, by_material, place));
+    }
+    keys.finish();
     let mut batches = Vec::new();
     let mut batch_start = base;
     let mut current: Option<(bool, u64, u64, Option<u64>)> = None;
-    for (sorted_i, &(double_sided, mesh, material, graph, src)) in keys.iter().enumerate() {
+    for (sorted_i, &(double_sided, mesh, material, graph, src)) in keys.sorted().iter().enumerate() {
         let item = &items[src as usize];
         let key = (double_sided, mesh, material, graph);
         let at = base + sorted_i as u32;
@@ -2304,10 +2505,7 @@ fn pack_instances(
         if let Some(out) = order_out.as_deref_mut() {
             out.push(src);
         }
-        objects.push(InstanceObject {
-            model: item.model,
-            skin: [item.joint_base, item.lod_dither.to_bits(), 0, 0],
-        });
+        objects.push(InstanceObject::of(item));
     }
     if let Some((double_sided, mesh, material, graph)) = current {
         batches.push(InstanceBatch {
@@ -2773,7 +2971,7 @@ mod tests {
         let shadow = vec![vec![src(1), src(2), src(1)]];
         let depth = vec![src(2), src(4)];
         let (shadow_batches, depth_batches) = culler
-            .upload_instance_lists(&device.device, &mut belt, &shadow, &depth)
+            .upload_source_lists(&device.device, &mut belt, &shadow, &depth)
             .expect("upload");
         assert!(!shadow_batches[0].is_empty());
         assert!(!depth_batches.is_empty());
@@ -2787,7 +2985,7 @@ mod tests {
             "the first pack uploads the objects"
         );
         let (again_s, again_d) = culler
-            .upload_instance_lists(&device.device, &mut belt, &shadow, &depth)
+            .upload_source_lists(&device.device, &mut belt, &shadow, &depth)
             .expect("second");
         assert_eq!(again_s, shadow_batches);
         assert_eq!(again_d, depth_batches);
@@ -2834,7 +3032,7 @@ mod tests {
         let shadow = [vec![a, b], vec![c, a], vec![b], vec![c, b, a]];
         let depth = [a, c, b];
         let (shadow_batches, depth_batches) = culler
-            .upload_instance_lists(&device.device, &mut belt, &shadow, &depth)
+            .upload_source_lists(&device.device, &mut belt, &shadow, &depth)
             .expect("upload");
         for (list, batches) in shadow.iter().zip(&shadow_batches) {
             let (_, expect) = group_instances(list, true);
@@ -2860,24 +3058,24 @@ mod tests {
         assert_eq!(got, want);
         let caps = (
             culler.instance_objects.vec_capacity(),
-            culler.instance_order.vec_capacity(),
+            culler.instance_order.held_room(),
         );
         let growths = culler.scratch_growths();
         assert!(caps.0 > 0 && caps.1 > 0, "scratch filled: {caps:?}");
         let (shadow2, depth2) = culler
-            .upload_instance_lists(&device.device, &mut belt, &shadow, &depth)
+            .upload_source_lists(&device.device, &mut belt, &shadow, &depth)
             .expect("second upload");
         assert_eq!(shadow2, shadow_batches);
         assert_eq!(depth2, depth_batches);
         assert!(
             culler.scratch_growths() == growths
                 && culler.instance_objects.vec_capacity() == caps.0
-                && culler.instance_order.vec_capacity() == caps.1
+                && culler.instance_order.held_room() == caps.1
                 && culler.last_instance_bytes == 0,
             "growths {growths} -> {}, caps {caps:?} -> ({}, {}), wrote {}",
             culler.scratch_growths(),
             culler.instance_objects.vec_capacity(),
-            culler.instance_order.vec_capacity(),
+            culler.instance_order.held_room(),
             culler.last_instance_bytes,
         );
     }
@@ -4120,5 +4318,23 @@ mod tests {
         let again_slots = again.slots.clone().expect("slots");
         let own = &read_words(&device, &again_slots, 9)[3..9];
         assert_eq!(own, slots, "the slots are stable across runs");
+    }
+
+    /// A second culler on the device compiles nothing once the first has built its pipelines.
+    #[test]
+    fn shared_registry_reuses_cull_pipelines() {
+        let device = crate::test_device();
+        let mut first = GpuCuller::default();
+        first.share_pipelines(device.shared_pipelines());
+        first.prewarm_pipes(&device.device).expect("first culler");
+
+        let before = crate::pipeline_cache::pipelines_created_on_this_thread();
+        let mut second = GpuCuller::default();
+        second.share_pipelines(device.shared_pipelines());
+        second.prewarm_pipes(&device.device).expect("second culler");
+        assert!(second.cull_pipe.is_some() && second.dummy_hiz.is_some());
+        assert_eq!(second.spd.is_some(), first.spd.is_some());
+        let created = crate::pipeline_cache::pipelines_created_on_this_thread() - before;
+        assert_eq!(created, 0, "the second culler compiled {created} pipelines");
     }
 }

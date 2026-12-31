@@ -35,6 +35,8 @@ dispatcher (`HoverFleet::resolve_contacts_mode` with `FleetContactRequest::{Obb,
   on different `layer` ids never meet) or `Bands { below_m, above_m, tall_above_m }` (compat
   preset: `4.0`, `6.0`, `40.0` m; bodies both on open ground `layer == 0` always meet, and any
   pair involving a covered passage `layer != 0` meets only when their vertical bands overlap).
+  The pass reads `layer` and never writes it: refresh it from each hull's current position before
+  every pass, or a hull that was pushed into a passage is still judged by the floor it left.
 - **Airborne foot clearance:** when either side of a pair involving a `Foot` character is
   `airborne` (automatically synced from `HoverBody::state.airborne` when `HullDiscState::airborne`
   is `None`), pairs with `|y_a - y_b|` above `airborne_clear_mover_m` (against moving bodies;

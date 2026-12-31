@@ -20,8 +20,15 @@ use regia_core::math::{Mat4, Vec3};
 
 /// FNV-1a over every output of the motion-matching warp functions on fixed inputs, recorded by
 /// running this same loop before the move (x86_64 Linux). Every target but aarch64 macOS checks it.
+///
+/// One value per math path (ADR-5176): glam's scalar path (`cross-platform-determinism`) first, then its
+/// SIMD path. Each is what the functions gave before the move.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-const BASE_BITS: u64 = 0x796f_e70a_2f94_c0c6;
+const BASE_BITS: u64 = if cfg!(feature = "cross-platform-determinism") {
+    0x9c82_463f_560d_bc3b
+} else {
+    0x796f_e70a_2f94_c0c6
+};
 /// The same hash on aarch64 macOS, which computes other bits from the same code; recorded on
 /// the Apple M5 (ADR-8784).
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

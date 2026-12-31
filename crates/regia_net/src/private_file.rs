@@ -488,10 +488,11 @@ mod imp {
             let user = unsafe { &*(info.bytes().as_ptr() as *const TOKEN_USER) };
             // SAFETY: `user.User.Sid` is a valid SID inside `info`.
             let len = unsafe { GetLengthSid(user.User.Sid) } as usize;
-            let sid = vec![0u8; len];
-            // SAFETY: `sid` is `len` bytes, the exact SID length, and both pointers are valid.
-            let copied =
-                unsafe { windows_sys::Win32::Security::CopySid(len as u32, sid_ptr(&sid), user.User.Sid) };
+            let mut sid = vec![0u8; len];
+            // SAFETY: `sid` is `len` writable bytes, the exact SID length, and both pointers are valid.
+            let copied = unsafe {
+                windows_sys::Win32::Security::CopySid(len as u32, sid.as_mut_ptr().cast(), user.User.Sid)
+            };
             if copied == 0 {
                 Err(last_error("CopySid"))
             } else {

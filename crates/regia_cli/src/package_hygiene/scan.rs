@@ -129,6 +129,22 @@ struct Scan<'a> {
     artifact: Option<artifact::State>,
 }
 
+/// `path` as a report shows it. A policy match (`rules`, or the default policy's `privacy`) hides
+/// the entire path: overlapping rules cannot expose a fragment, and a byte regex cannot split
+/// UTF-8. The shared scrubber covers homes, keyed secrets and emails.
+pub(super) fn display_name(rules: &Compiled, privacy: &Compiled, path: &str) -> String {
+    if rules.matches_name(path)
+        || privacy
+            .raw
+            .iter()
+            .any(|rule| rule.regex.is_match(path.as_bytes()))
+    {
+        "[redacted]".to_owned()
+    } else {
+        regia_core::privacy::scrub_report(path)
+    }
+}
+
 impl<'a> Scan<'a> {
     fn new(
         policy: &'a Policy,
@@ -262,21 +278,9 @@ impl Scan<'_> {
         Ok(id)
     }
 
-    /// A policy match hides the entire path. Overlapping rules cannot expose a fragment, and a
-    /// byte regex cannot split UTF-8. The shared scrubber covers homes, keyed secrets and emails.
+    /// `original` as a report shows it ([`display_name`]).
     fn display_for(&self, original: &str) -> String {
-        let matched = self
-            .rules
-            .raw
-            .iter()
-            .chain(&self.rules.terms)
-            .chain(&self.privacy.raw)
-            .any(|rule| rule.regex.is_match(original.as_bytes()));
-        if matched {
-            "[redacted]".to_owned()
-        } else {
-            regia_core::privacy::scrub_report(original)
-        }
+        display_name(&self.rules, &self.privacy, original)
     }
 
     /// Publish one filesystem location. A repeat of the same original path keeps its ordinal.
@@ -1020,6 +1024,13 @@ impl Scan<'_> {
 
 thread_local! {
     static MUTATION_PROBE: Cell<Option<fn(&Path)>> = const { Cell::new(None) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PAK_OWNED_READS: Cell<bool> = const { Cell::new(false) };
 }
 

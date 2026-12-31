@@ -21,6 +21,7 @@
 
 use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
 use rapier3d::geometry::ColliderBuilder;
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3};
 use tracing::debug_span;
 
@@ -598,6 +599,7 @@ fn run_inner(
         digest: 0,
     };
     let mut lateral = [0.0_f32; LATERAL_WINDOW];
+    let mut at = start;
     let mut previous_speed = vehicle.state(&physics)?.forward_speed;
     for step in 0..steps {
         if let Some(retune) = retune.filter(|r| r.step == step) {
@@ -612,6 +614,9 @@ fn run_inner(
         if let Some(c) = course.as_deref_mut() {
             c.observe(&physics, &state)?;
         }
+        let moved = state.translation - at;
+        at = state.translation;
+        run.distance_m += Vec3::new(moved.x, 0.0, moved.z).length();
         let speed = state.forward_speed;
         if run.zero_to_100_s.is_none() && speed >= KMH_100 {
             let share = if speed > previous_speed {
@@ -622,7 +627,7 @@ fn run_inner(
             run.zero_to_100_s = Some(time + share * PROVING_DT);
         }
         run.top_speed_kmh = run.top_speed_kmh.max(speed * 3.6);
-        let up = state.rotation * Vec3::Y;
+        let up = quat_rotate(state.rotation, Vec3::Y);
         let lateral_g = (state.angular_velocity.dot(up) * speed).abs() / PROVING_GRAVITY;
         let slot = step as usize % LATERAL_WINDOW;
         lateral[slot] = lateral_g;
@@ -651,9 +656,6 @@ fn run_inner(
         }
         previous_speed = speed;
     }
-    let end = vehicle.state(&physics)?.translation;
-    let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
-    run.distance_m = (flat(end) - flat(start)).length();
     run.upshifts = vehicle
         .drivetrain()
         .map_or(0, |d| d.upshifts())

@@ -70,6 +70,18 @@ pub fn ensure_default_fp_env() -> FpEnvReport {
     report
 }
 
+/// Put back the control bits the calling thread had when `before` was taken (by
+/// [`ensure_default_fp_env`] or [`read_fp_env`] on this thread), keeping the current sticky status
+/// flags. Pairs with [`ensure_default_fp_env`] around a bounded piece of work on a thread the caller
+/// does not own (a task-pool worker): the work runs under the IEEE default and the thread's own
+/// setting, whatever it was, is handed back afterwards. A register read, and a write only when the
+/// control bits differ; a no-op when `before` is unsupported or on a target without a guard.
+pub fn restore_fp_env(before: &FpEnvReport) {
+    if before.supported {
+        imp::restore(before.raw_before);
+    }
+}
+
 /// Where an [`FpEnvWatch`] check ran, relative to the sim step it brackets (ADR-8840).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpCheckPoint {
@@ -286,6 +298,14 @@ mod imp {
         write(csr);
     }
 
+    pub(super) fn restore(raw: u64) {
+        let current = read() as u32;
+        let wanted = (current & !CONTROL_MASK) | (raw as u32 & CONTROL_MASK);
+        if wanted != current {
+            write(wanted);
+        }
+    }
+
     #[cfg(any(test, feature = "fp-test-hooks"))]
     pub(super) fn write_flush_to_zero(raw: u64) {
         write(raw as u32 | FTZ | DAZ);
@@ -294,10 +314,11 @@ mod imp {
     /// Load `csr` into MXCSR.
     pub(super) fn write(csr: u32) {
         // SAFETY: `ldmxcsr` loads MXCSR from the pointed-to `u32`, which is valid and aligned. The
-        // callers write either the default control field (which is the environment the compiler
-        // assumes, so no float code is affected) or, in tests (this crate's, and behind the
-        // `fp-test-hooks` feature), a planted FTZ value that the test resets before any float
-        // operation that matters runs.
+        // callers write the default control field (which is the environment the compiler assumes,
+        // so no float code is affected), the control field this thread already had before a guard
+        // replaced it (`restore`: the thread's code ran under it before, so nothing it assumes
+        // changes), or, in tests (this crate's, and behind the `fp-test-hooks` feature), a planted
+        // FTZ value that the test resets before any float operation that matters runs.
         unsafe {
             core::arch::asm!(
                 "ldmxcsr [{ptr}]",
@@ -357,6 +378,14 @@ mod imp {
         write(raw & !CONTROL);
     }
 
+    pub(super) fn restore(raw: u64) {
+        let current = read();
+        let wanted = (current & !CONTROL) | (raw & CONTROL);
+        if wanted != current {
+            write(wanted);
+        }
+    }
+
     #[cfg(any(test, feature = "fp-test-hooks"))]
     pub(super) fn write_flush_to_zero(raw: u64) {
         write(raw | FZ);
@@ -365,9 +394,11 @@ mod imp {
     /// Load `fpcr` into FPCR.
     pub(super) fn write(fpcr: u64) {
         // SAFETY: `msr fpcr` sets the float control register from a general register; it touches no
-        // memory. The callers write either the default control bits (the environment the compiler
-        // assumes) or, in tests (this crate's, and behind the `fp-test-hooks` feature), a planted FZ
-        // value that the test resets before any float operation that matters runs.
+        // memory. The callers write the default control bits (the environment the compiler assumes),
+        // the control bits this thread already had before a guard replaced them (`restore`: the
+        // thread's code ran under them before), or, in tests (this crate's, and behind the
+        // `fp-test-hooks` feature), a planted FZ value that the test resets before any float
+        // operation that matters runs.
         unsafe {
             core::arch::asm!(
                 "msr fpcr, {fpcr}",
@@ -400,6 +431,8 @@ mod imp {
     }
 
     pub(super) fn write_default(_raw: u64) {}
+
+    pub(super) fn restore(_raw: u64) {}
 
     #[cfg(any(test, feature = "fp-test-hooks"))]
     pub(super) fn write_flush_to_zero(_raw: u64) {}
@@ -497,6 +530,30 @@ mod tests {
         );
         let sub = subnormal_product();
         assert!(sub > 0.0 && sub.is_subnormal(), "{sub:e}");
+    }
+
+    /// ADR-16119: `restore_fp_env` hands a thread back the setting a guard replaced, and a default
+    /// report restores the default.
+    #[test]
+    fn restore_puts_back_the_replaced_setting() {
+        let supported = read_fp_env().supported;
+        set_flush_to_zero_for_tests();
+        let entry = ensure_default_fp_env();
+        let inside = read_fp_env();
+        let sub = subnormal_product();
+        restore_fp_env(&entry);
+        let restored = read_fp_env();
+        // Put the thread back before any assertion can unwind with FTZ still set.
+        let cleanup = ensure_default_fp_env();
+        assert!(inside.was_default(), "{inside:?}");
+        assert!(sub > 0.0 && sub.is_subnormal(), "{sub:e}");
+        assert_eq!(restored.flush_to_zero, supported, "{restored:?}");
+        assert_eq!(cleanup.flush_to_zero, supported, "{cleanup:?}");
+        let default_entry = ensure_default_fp_env();
+        restore_fp_env(&default_entry);
+        assert!(read_fp_env().was_default());
+        restore_fp_env(&FpEnvReport::default());
+        assert!(read_fp_env().was_default());
     }
 
     /// ADR-8840: a cadence of one checks around every step, and a change planted between two

@@ -13,7 +13,7 @@ use regia_asset::content::{
     ContentHost, ContentManifest, Delivery,
 };
 use regia_asset::registry::{AssetRegistry, RegistryEntry, cache_registry_path};
-use regia_asset::{AssetId, AssetManifest, cooked_cache_dir};
+use regia_asset::{AssetId, AssetManifest};
 use regia_asset_pipeline::chunk_budgets::{
     BudgetEvaluation, BudgetOverrides, BudgetPolicy, check_budget, size_map,
 };
@@ -793,7 +793,9 @@ pub struct BudgetCheck {
 }
 
 /// Resolves `policy` with `overrides` for the platform, measures every chunk and checks it
-/// ([`regia_asset_pipeline::chunk_budgets::check_budget`], the editor's check too).
+/// ([`regia_asset_pipeline::chunk_budgets::check_budget`]). Disk rows bind length, build id,
+/// target and BLAKE3. The editor Content Chunks refresh calls `check_budget_validated` and, when
+/// `[content] trusted_keys` is set, also verifies the detached manifest signature.
 fn evaluate_budget(
     i: &BudgetInputs<'_>,
     policy: &BudgetPolicy,
@@ -877,7 +879,7 @@ pub fn enforce_project_budgets(project: &Path, platform: &str) -> Result<()> {
 
 fn load(project: &Path, platform: Option<&String>) -> Result<Loaded> {
     let platform = platform_of(platform);
-    let cache_dir = cooked_cache_dir(project, &platform);
+    let cache_dir = super::settled_cache_dir(project, &platform);
     let rules = project_rules(project)?;
     let registry = project_registry(&cache_dir)?;
     if registry.is_empty() {
@@ -1186,7 +1188,7 @@ pub fn why_report(args: &AssetsWhyArgs) -> Result<String> {
 /// write failure.
 pub fn dlc(args: &ContentDlcArgs) -> Result<PathBuf> {
     let platform = platform_of(args.platform.as_ref());
-    let cache_dir = cooked_cache_dir(&args.project, &platform);
+    let cache_dir = super::settled_cache_dir(&args.project, &platform);
     let rules = project_rules(&args.project)?;
     let registry = project_registry(&cache_dir)?;
     let base_manifest = ContentManifest::read_from_dir(&args.against)?
@@ -1229,7 +1231,7 @@ pub fn dlc(args: &ContentDlcArgs) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regia_asset::ManifestEntry;
+    use regia_asset::{ManifestEntry, cooked_cache_dir};
     use regia_asset_pipeline::chunks::{assign, startup_assets};
 
     /// A project with a cooked cache (no real cook): `ui/menu.png` (base) and

@@ -1479,3 +1479,18 @@ fn cluster_flow_keeps_its_guarantees_at_every_cluster_size() {
         }
     }
 }
+
+#[test]
+fn rv2_stamp_sync_preserves_cache_invalidation_when_the_disc_is_off_grid() {
+    let mut grid = flat(16, 16);
+    let goal = grid.index(8, 8);
+    let mut cache = FlowCache::new(FlowCacheSettings::default());
+    cache.field(&grid, Profile::HOVER, &[goal], FlowSettings::default());
+
+    let sync = grid.sync_stamps(vec![(1, Stamp::from_world(10_000.0, 10_000.0, 1.0))]);
+    assert!(sync.changed);
+    assert!(sync.dirty_clusters.is_empty());
+    cache.on_sync(&grid, &sync);
+    assert!(cache.is_empty());
+    assert_eq!(cache.stats().invalidated, 1);
+}

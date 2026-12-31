@@ -69,7 +69,23 @@ fn override_on(o: vec2<u32>) -> bool {
 
 // Base-colour multiplier (rgb) and coverage (a); white without an override.
 fn override_tint(o: vec2<u32>) -> vec4<f32> {
+#ifdef FORWARD_TRIM
+    // The Adreno size limit leaves no room for the wet bit. `with_wetness` sets that bit there
+    // only on an instance without an override, which reads white with coverage 1.
     return select(vec4<f32>(1.0), unpack4x8unorm(o.x), override_on(o));
+#else
+    let tint = select(vec4<f32>(1.0), unpack4x8unorm(o.x), override_on(o));
+    // A wet instance holds its wetness in the coverage byte; its coverage is 1.
+    return vec4<f32>(tint.rgb, select(tint.a, 1.0, (o.y & OVERRIDE_WET) != 0u));
+#endif
+}
+
+// `skin.w` bit of an instance wet on its own (`crate::object_wetness`).
+const OVERRIDE_WET: u32 = 64u;
+
+// The instance's own wetness (0..1), 0 without one.
+fn override_wetness(o: vec2<u32>) -> f32 {
+    return select(0.0, unpack4x8unorm(o.x).w, (o.y & OVERRIDE_WET) != 0u);
 }
 
 // Added display-referred colour (bytes 1-3 of `y` when bit 4 is set).

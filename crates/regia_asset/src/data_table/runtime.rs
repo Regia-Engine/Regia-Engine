@@ -615,19 +615,17 @@ pub fn collect_data_table_changes(
         return;
     };
     for change in changes.read() {
-        // A table served from an overlay root matches only while that file is the one the
-        // resolver picks, so a shadowed overlay copy never replaces the project's rows (ADR-8845).
-        let served_from_overlay = |rel: &str| {
-            server.as_ref().is_some_and(|server| {
-                server.source_roots().overlay_key(&change.path).is_some()
-                    && server.source_path(rel) == change.path
-            })
+        // A file in an overlay root matches only while it is the one the resolver picks, so a
+        // shadowed overlay copy never replaces the project's rows (ADR-8845). An overlay root may
+        // itself be a folder named `assets`, so its files are not matched by their tail.
+        let overlay = server
+            .as_ref()
+            .filter(|server| server.source_roots().overlay_key(&change.path).is_some());
+        let is_table = |rel: &str| match overlay {
+            Some(server) => server.source_path(rel) == change.path,
+            None => is_asset_relative(&change.path, rel),
         };
-        if let Some(registration) = registrations
-            .entries
-            .iter()
-            .find(|r| is_asset_relative(&change.path, &r.path) || served_from_overlay(&r.path))
-        {
+        if let Some(registration) = registrations.entries.iter().find(|r| is_table(&r.path)) {
             pending.0.push((registration.path.clone(), change.path.clone()));
         }
     }

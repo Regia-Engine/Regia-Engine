@@ -59,7 +59,7 @@ pub(crate) fn name_lazy(
 
 /// A small glyph button (`glyph` drawn, `spoken` its accessible name and hover text).
 pub fn glyph_button(ui: &mut egui::Ui, glyph: &str, spoken: &str) -> egui::Response {
-    let response = ui.small_button(glyph);
+    let response = ui.add(crate::controls::floor_button(ui, glyph));
     name(response, egui::WidgetType::Button, spoken)
 }
 
@@ -184,14 +184,15 @@ fn focus_ring(t: &ThemeTokens) -> Color32 {
 }
 
 /// Number of rows of [`editor_contrast`].
-pub const CONTRAST_PAIRS: usize = 83;
+pub const CONTRAST_PAIRS: usize = 86;
 
 /// Every pair [`editor_contrast`] measures: name, foreground, background, requirement. The first 18
 /// are the original audit rows (same names); the rest port the pair list of the editor brand UI
 /// kit's contrast check (`ui/scripts/pxx/core.py` of the brand kit, `pairs()`; ADR-8585)
 /// onto the editor's tokens: each text role on each surface it is drawn on (the ground, panels,
-/// windows, fields and the rest, pressed and open control fills; a hovered control draws only its
-/// own `hover_text`, so the hover fill pairs with that alone), Signal as link and active text, the inverted
+/// windows, fields and the rest, pressed and open control fills; a hovered control draws its own
+/// `hover_text` and a hovered row keeps its secondary text, so the hover fill pairs with those two;
+/// secondary text also sits on striped rows and code blocks), Signal as link and active text, the inverted
 /// selection, every functional color on every surface, and the non-text marks (control outlines,
 /// the focus ring, the selection block, the play-session tints) at 3:1.
 const PAIRS: [(&str, Pick, Pick, f32); CONTRAST_PAIRS] = [
@@ -270,6 +271,9 @@ const PAIRS: [(&str, Pick, Pick, f32); CONTRAST_PAIRS] = [
     ("muted on idle", |t| t.muted, |t| t.widgets.idle, TEXT_AA),
     ("muted on pressed", |t| t.muted, |t| t.widgets.pressed, TEXT_AA),
     ("muted on open", |t| t.muted, |t| t.widgets.open, TEXT_AA),
+    ("muted on hover", |t| t.muted, |t| t.widgets.hover, TEXT_AA),
+    ("muted on shade", |t| t.muted, |t| t.shade, TEXT_AA),
+    ("muted on code", |t| t.muted, |t| t.widgets.code, TEXT_AA),
     ("signal on ground", |t| t.signal, |t| t.ground, TEXT_AA),
     ("signal on panel", |t| t.signal, |t| t.panel, TEXT_AA),
     ("signal on raised", |t| t.signal, |t| t.raised, TEXT_AA),

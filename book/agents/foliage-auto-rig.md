@@ -116,6 +116,12 @@ foliage.adopt { "mesh": "plants/oak.glb", "entity": 4294967297 }
 foliage.adopt { "mesh": "plants/fern.glb", "preset": "fern", "out_dir": "plants/cooked" }
 ```
 
+## The impostor of an exported plant
+
+The rig moves the mesh levels only. A plant exported with a billboard also carries a capture atlas, and the scatter
+layer draws it past the switch distance with the scatter wind sway, without bones. How to use it:
+[procgen](procgen.md), from export to scene. The two crossed quads in the same file are for other programs.
+
 ## Errors
 
 | Code | When |

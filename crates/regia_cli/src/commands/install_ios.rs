@@ -12,6 +12,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -224,6 +225,128 @@ pub fn parse_devicectl_pid(json: &str) -> Option<u32> {
     find(&serde_json::from_str(json).ok()?).and_then(|pid| u32::try_from(pid).ok())
 }
 
+/// The `xcrun` arguments that write the device's running processes to `json_output`.
+#[must_use]
+pub fn processes_command(udid: &str, json_output: &Path) -> Vec<String> {
+    vec![
+        "devicectl".into(),
+        "device".into(),
+        "info".into(),
+        "processes".into(),
+        "--device".into(),
+        udid.into(),
+        "--timeout".into(),
+        PROCESS_LIST_TIMEOUT_SECS.to_string(),
+        "--json-output".into(),
+        json_output.display().to_string(),
+    ]
+}
+
+/// The pid of the one process in a `devicectl device info processes` file whose executable URL ends
+/// in `executable` (`<Name>.app/<executable>`). None when no process or more than one matches: a
+/// wrong pid would aim a later terminate at another app.
+#[must_use]
+pub fn parse_process_list_pid(json: &str, executable: &str) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let suffix = format!("/{executable}");
+    let mut found = value["result"]["runningProcesses"]
+        .as_array()?
+        .iter()
+        .filter(|process| {
+            process["executable"]
+                .as_str()
+                .is_some_and(|url| percent_decoded(url).ends_with(suffix.as_bytes()))
+        })
+        .map(|process| process["processIdentifier"].as_u64());
+    match (found.next(), found.next()) {
+        (Some(pid), None) => pid.and_then(|pid| u32::try_from(pid).ok()),
+        _ => None,
+    }
+}
+
+/// `text` with its `%XX` escapes replaced by their bytes; a malformed escape stays as it is.
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let hex = |byte: Option<&u8>| {
+        byte.and_then(|b| char::from(*b).to_digit(16))
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        match (byte, hex(bytes.get(at + 1)), hex(bytes.get(at + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push(high * 16 + low);
+                at += 3;
+            }
+            _ => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A file in the temp directory that `devicectl` writes a result to, removed when dropped.
+struct ResultFile(PathBuf);
+
+impl ResultFile {
+    fn new(kind: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "regia-install-ios-{kind}-{}-{n}.json",
+            std::process::id()
+        ));
+        // A file left by an earlier process with this pid would name another launch.
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn read(&self) -> Option<String> {
+        std::fs::read_to_string(&self.0).ok()
+    }
+}
+
+impl Drop for ResultFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How long one process list call waits for the device.
+const PROCESS_LIST_TIMEOUT_SECS: u32 = 10;
+/// How often a console launch looks for its pid, and the pause between two looks: the app's first
+/// console line can come before `devicectl` has written the launch result.
+const PID_ATTEMPTS: u32 = 3;
+const PID_RETRY: Duration = Duration::from_millis(250);
+
+/// The pid of an app launched with its console attached: from the launch's own result file, else
+/// from the device's process list. None after [`PID_ATTEMPTS`] looks; the launch itself succeeded.
+fn console_pid(udid: &str, launch: &ResultFile, executable: Option<&str>) -> Option<u32> {
+    for attempt in 0..PID_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(PID_RETRY);
+        }
+        if let Some(pid) = launch.read().as_deref().and_then(parse_devicectl_pid) {
+            return Some(pid);
+        }
+        let Some(executable) = executable else { continue };
+        let list = ResultFile::new("processes");
+        if let Err(e) = process::output(&mut xcrun(&processes_command(udid, &list.0)), XCODE_FIX) {
+            tracing::debug!("the device's process list: {e:#}");
+        } else if let Some(pid) = list
+            .read()
+            .as_deref()
+            .and_then(|text| parse_process_list_pid(text, executable))
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
 /// The app's own arguments: the dev launch option first, then `--arg` values.
 #[must_use]
 pub fn app_arguments(dev_launch: Option<&str>, extra: &[String]) -> Vec<String> {
@@ -255,8 +378,8 @@ pub fn install_command(target: &InstallTarget, app: &Path) -> Vec<String> {
 }
 
 /// The `xcrun` arguments that launch `bundle_id` with `app_args` (ending any running copy).
-/// `console` streams the app's stdout and stderr until it exits; `json_output` (device, no
-/// console) is where `devicectl` writes the launched pid.
+/// `console` streams the app's stdout and stderr until it exits; `json_output` (device) is the file
+/// `devicectl` writes the launched pid to (with `--console` it takes a file, not stdout).
 #[must_use]
 pub fn launch_command(
     target: &InstallTarget,
@@ -290,7 +413,8 @@ pub fn launch_command(
             ];
             if console {
                 c.push("--console".into());
-            } else if let Some(path) = json_output {
+            }
+            if let Some(path) = json_output {
                 c.extend(["--json-output".into(), path.display().to_string()]);
             }
             c.push(bundle_id.to_owned());
@@ -348,18 +472,30 @@ pub fn error_code(err: &anyhow::Error) -> String {
 /// # Errors
 /// No readable `Info.plist`, or no `CFBundleIdentifier` in it.
 pub fn bundle_id_of(app: &Path) -> Result<String> {
+    info_plist_string(app, "CFBundleIdentifier")
+}
+
+/// The string value of `key` in a built bundle's `Info.plist`.
+fn info_plist_string(app: &Path, key: &str) -> Result<String> {
     let text = std::fs::read_to_string(app.join("Info.plist"))
         .with_context(|| format!("{} has no Info.plist (is it an .app bundle?)", app.display()))?;
     package_ios::parse_plist(&text)?
         .as_dict()
-        .and_then(|keys| keys.get("CFBundleIdentifier"))
+        .and_then(|keys| keys.get(key))
         .and_then(package_ios::PlistValue::as_str)
         .map(str::to_owned)
-        .with_context(|| format!("{}/Info.plist names no CFBundleIdentifier", app.display()))
+        .with_context(|| format!("{}/Info.plist names no {key}", app.display()))
+}
+
+/// `<Name>.app/<executable>`: how the installed app's executable path ends on the device.
+fn installed_executable(app: &Path) -> Option<String> {
+    let bundle = app.file_name()?.to_str()?;
+    let executable = info_plist_string(app, "CFBundleExecutable").ok()?;
+    Some(format!("{bundle}/{executable}"))
 }
 
 fn xcrun(args: &[String]) -> Command {
-    let mut command = Command::new("xcrun");
+    let mut command = regia_core::program::command("xcrun");
     command.args(args);
     command
 }
@@ -447,6 +583,11 @@ fn package_macos_app_name(manifest: &Manifest) -> Result<String> {
 /// that fails.
 pub fn run(args: &InstallIosArgs) -> Result<()> {
     package_ios::require_macos_host(std::env::consts::OS)?;
+    install_and_launch(args)
+}
+
+/// [`run`] after the host check: every Apple tool call goes through `xcrun` on `PATH`.
+fn install_and_launch(args: &InstallIosArgs) -> Result<()> {
     let project_dir = args
         .project
         .canonicalize()
@@ -502,22 +643,18 @@ pub fn run(args: &InstallIosArgs) -> Result<()> {
     };
     match (&target, console) {
         (InstallTarget::Device(_), false) => {
-            let json_path =
-                std::env::temp_dir().join(format!("regia-install-ios-{}.json", std::process::id()));
+            let launch_result = ResultFile::new("launch");
             let launched = process::output(
                 &mut xcrun(&launch_command(
                     &target,
                     &bundle_id,
                     &app_args,
                     false,
-                    Some(&json_path),
+                    Some(&launch_result.0),
                 )),
                 XCODE_FIX,
             );
-            let pid = std::fs::read_to_string(&json_path)
-                .ok()
-                .and_then(|text| parse_devicectl_pid(&text));
-            let _ = std::fs::remove_file(&json_path);
+            let pid = launch_result.read().as_deref().and_then(parse_devicectl_pid);
             launched.context(
                 "launching the app failed (an untrusted developer? Settings > General > VPN & Device Management > Trust)",
             )?;
@@ -536,12 +673,20 @@ pub fn run(args: &InstallIosArgs) -> Result<()> {
             }
             Ok(())
         }
-        (_, true) => stream_console(&target, &bundle_id, &app_args, args, &announce, &project_dir),
+        (_, true) => stream_console(
+            &target,
+            &bundle_id,
+            &app_args,
+            args,
+            &announce,
+            &project_dir,
+            installed_executable(&app).as_deref(),
+        ),
     }
 }
 
 /// Launches with the console attached: the result line comes first (the Simulator's pid is the
-/// first line `simctl` prints; a device's pid is not known in this mode), then every console line
+/// first line `simctl` prints, a device's comes from [`console_pid`]), then every console line
 /// goes to stdout (stderr under `--json`) until the app exits.
 fn stream_console(
     target: &InstallTarget,
@@ -550,8 +695,11 @@ fn stream_console(
     args: &InstallIosArgs,
     announce: &dyn Fn(Option<u32>),
     project_dir: &Path,
+    executable: Option<&str>,
 ) -> Result<()> {
-    let mut child = xcrun(&launch_command(target, bundle_id, app_args, true, None))
+    let launch_result = matches!(target, InstallTarget::Device(_)).then(|| ResultFile::new("launch"));
+    let result_path = launch_result.as_ref().map(|file| file.0.as_path());
+    let mut child = xcrun(&launch_command(target, bundle_id, app_args, true, result_path))
         .stdout(Stdio::piped())
         .stdin(Stdio::null())
         .spawn()
@@ -560,7 +708,15 @@ fn stream_console(
     let mut lines = BufReader::new(stdout).lines();
     match target {
         InstallTarget::Simulator(_) => {
-            let first = lines.next().transpose()?.unwrap_or_default();
+            let Some(first) = lines.next().transpose()? else {
+                // simctl prints the pid once the app is started, so no line means no launch yet.
+                let status = child.wait()?;
+                if !status.success() {
+                    bail!("the simulator launch failed: xcrun simctl ended with {status}");
+                }
+                announce(None);
+                return Ok(());
+            };
             let pid = parse_simctl_pid(&first);
             announce(pid);
             if pid.is_none() && !first.is_empty() {
@@ -570,14 +726,19 @@ fn stream_console(
                 attach_simulator_agent(target, bundle_id, project_dir);
             }
         }
-        InstallTarget::Device(_) => {
+        InstallTarget::Device(udid) => {
+            let pid = || {
+                launch_result
+                    .as_ref()
+                    .and_then(|file| console_pid(udid, file, executable))
+            };
             // Success is published only once the launch is confirmed (ADR-11011 (3)): the first
             // console line means devicectl started the app
             // and streams it. A devicectl that ends before printing anything has either refused
             // the launch (failure only, never a success first) or launched and exited at once.
             match lines.next().transpose()? {
                 Some(first) => {
-                    announce(None);
+                    announce(pid());
                     outln!("{first}");
                 }
                 None => {
@@ -585,7 +746,14 @@ fn stream_console(
                     if !status.success() {
                         bail!("the device launch failed: xcrun devicectl ended with {status}");
                     }
-                    announce(None);
+                    // The app has ended: only the launch result can name its pid.
+                    announce(
+                        launch_result
+                            .as_ref()
+                            .and_then(ResultFile::read)
+                            .as_deref()
+                            .and_then(parse_devicectl_pid),
+                    );
                     return Ok(());
                 }
             }
@@ -791,6 +959,65 @@ mod tests {
         Ok(())
     }
 
+    /// A Simulator launch that `simctl` refuses (it ends without printing a pid) is a failure: no
+    /// success is announced and no agent is awaited.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_simulator_console_launch_does_not_announce_success() -> Result<()> {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "REGIA_IOS_FAILED_SIMULATOR_LAUNCH_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let args = Wrapper::try_parse_from(["install", "--json"])?.args;
+            let announcements = Cell::new(0usize);
+            let outcome = stream_console(
+                &InstallTarget::Simulator("FIXTURE".into()),
+                "com.example.game",
+                &[],
+                &args,
+                &|_| announcements.set(announcements.get() + 1),
+                &root,
+                None,
+            );
+            assert!(outcome.is_err(), "the fake refuses the launch");
+            assert_eq!(announcements.get(), 0, "a failed launch emits only failure");
+            let calls = std::fs::read_to_string(root.join("calls"))?;
+            assert!(
+                !calls.contains("get_app_container"),
+                "no agent is awaited: {calls}"
+            );
+            regia_test_utils::write_atomic(&root.join("checked"), b"ok")?;
+            return Ok(());
+        }
+        let root = regia_test_utils::TempDir::new("ios-failed-simulator-console");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin)?;
+        let script = bin.join("xcrun");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"$@\" >> \"$REGIA_IOS_FAILED_SIMULATOR_LAUNCH_CHILD/calls\"\nexit 4\n",
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "commands::install_ios::tests::a_failed_simulator_console_launch_does_not_announce_success",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .env("PATH", bin)
+            .current_dir(root.path())
+            .output()?;
+        assert!(
+            output.status.success() && root.path().join("checked").is_file(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
     /// A failed device-console startup must not first publish ok:true to the editor/agent.
     #[cfg(unix)]
     #[test]
@@ -809,6 +1036,7 @@ mod tests {
                 &args,
                 &|_| announcements.set(announcements.get() + 1),
                 &root,
+                None,
             );
             assert!(root.join("invoked").is_file(), "the fake xcrun must actually run");
             assert!(outcome.is_err(), "the fake refuses the launch before startup");
@@ -846,6 +1074,276 @@ mod tests {
             "failed device launch must not announce success: {}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    /// What the fake `xcrun` of [`console_launch`] does when it launches the app.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Default)]
+    struct FakeLaunch {
+        /// Written to `--json-output` before the first console line.
+        json: Option<&'static str>,
+        /// Written to `--json-output` by `devicectl device info processes`.
+        processes: Option<&'static str>,
+        /// The app's console lines (none: it exits at once).
+        console: &'static [&'static str],
+        /// The exit status of the launch.
+        exit: u8,
+    }
+
+    /// Runs `install-ios --device FIXTURE --json` with a fake `xcrun` in a child process and returns
+    /// the result lines on its stdout, whether it succeeded, and the `xcrun` calls it made.
+    #[cfg(unix)]
+    fn console_launch(test: &str, fake: FakeLaunch) -> Result<(Vec<serde_json::Value>, bool, String)> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = regia_test_utils::TempDir::new("kib-ios-console-pid");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin)?;
+        let app = root.path().join("My Game.app");
+        std::fs::create_dir_all(&app)?;
+        std::fs::write(
+            app.join("Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\
+             <key>CFBundleExecutable</key><string>my_game</string>\n\
+             <key>CFBundleIdentifier</key><string>com.example.my-game</string>\n</dict>\n</plist>\n",
+        )?;
+        std::fs::write(
+            root.path().join("Regia.toml"),
+            "[project]\nname = \"My Game\"\nid = \"com.example.my_game\"\nversion = \"0.1.0\"\n",
+        )?;
+        for (name, text) in [("launch.json", fake.json), ("processes.json", fake.processes)] {
+            if let Some(text) = text {
+                std::fs::write(root.path().join(name), text)?;
+            }
+        }
+        let console: String = fake.console.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(root.path().join("console.txt"), console)?;
+        // Shell builtins only: PATH holds nothing but this script.
+        let script = format!(
+            r#"#!/bin/sh
+root="$REGIA_KIB_IOS_CONSOLE_CHILD"
+printf '%s\n' "$*" >> "$root/calls"
+out=
+previous=
+for argument in "$@"; do
+  [ "$previous" = --json-output ] && out="$argument"
+  previous="$argument"
+done
+copy() {{
+  [ -f "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$1"
+}}
+case "$*" in
+  *"process launch"*)
+    if [ -n "$out" ] && [ -f "$root/launch.json" ]; then copy "$root/launch.json" > "$out"; fi
+    copy "$root/console.txt"
+    exit {exit} ;;
+  *"info processes"*)
+    [ -f "$root/processes.json" ] || exit 1
+    [ -n "$out" ] && copy "$root/processes.json" > "$out"
+    exit 0 ;;
+esac
+exit 0
+"#,
+            exit = fake.exit
+        );
+        let xcrun = bin.join("xcrun");
+        let tmp = xcrun.with_extension("tmp");
+        std::fs::write(&tmp, script)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&tmp, &xcrun)?;
+        let temp = root.path().join("tmp");
+        std::fs::create_dir_all(&temp)?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                &format!("commands::install_ios::tests::{test}"),
+                "--nocapture",
+            ])
+            .env(CONSOLE_CHILD, root.path())
+            .env("PATH", &bin)
+            .env("TMPDIR", &temp)
+            .current_dir(root.path())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() && root.path().join("outcome").is_file(),
+            "the child ran the command: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_dir(&temp)?.count(),
+            0,
+            "no temporary result file is left behind"
+        );
+        // libtest prints `test <name> ... ` on the same line, before the first result.
+        let results = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line[line.find('{')?..]).ok())
+            .filter(|value| value.get("ok").is_some())
+            .collect();
+        Ok((
+            results,
+            std::fs::read_to_string(root.path().join("outcome"))? == "ok",
+            std::fs::read_to_string(root.path().join("calls"))?,
+        ))
+    }
+
+    /// Set to the fixture root in the child process of [`console_launch`].
+    #[cfg(unix)]
+    const CONSOLE_CHILD: &str = "REGIA_KIB_IOS_CONSOLE_CHILD";
+
+    /// The child half of [`console_launch`]: the real command after its host check. False in the
+    /// parent.
+    #[cfg(unix)]
+    fn console_child() -> Result<bool> {
+        let Some(root) = std::env::var_os(CONSOLE_CHILD).map(PathBuf::from) else {
+            return Ok(false);
+        };
+        let project = root.display().to_string();
+        let app = root.join("My Game.app").display().to_string();
+        let args = Wrapper::try_parse_from([
+            "install",
+            "--device",
+            "FIXTURE",
+            "--json",
+            "--project",
+            &project,
+            "--app",
+            &app,
+        ])?
+        .args;
+        crate::json_out::set(true);
+        let outcome = install_and_launch(&args);
+        crate::json_out::set(false);
+        if let Err(error) = &outcome {
+            eprintln!("{error:#}");
+        }
+        let text: &[u8] = if outcome.is_ok() { b"ok" } else { b"failed" };
+        regia_test_utils::write_atomic(&root.join("outcome"), text)?;
+        Ok(true)
+    }
+
+    #[cfg(unix)]
+    const LAUNCHED: &str = r#"{"info":{"outcome":"success"},"result":{"process":{"processIdentifier":812}}}"#;
+
+    /// The app's process between a helper of the same bundle and another app with the same
+    /// executable name.
+    #[cfg(unix)]
+    const PROCESSES: &str = r#"{"result":{"runningProcesses":[{"processIdentifier":1},{"executable":"file:///private/var/containers/Bundle/Application/A/Other.app/my_game","processIdentifier":400},{"executable":"file:///private/var/containers/Bundle/Application/B/My%20Game.app/PlugIns/W.appex/my_game","processIdentifier":401},{"executable":"file:///private/var/containers/Bundle/Application/B/My%20Game.app/my_game","processIdentifier":9134}]}}"#;
+
+    /// A device launch with its console attached reports the pid `devicectl` wrote for it, once,
+    /// and still streams the console.
+    #[cfg(unix)]
+    #[test]
+    fn kib_ios_package_metadata_console_launch_reports_the_device_pid() -> Result<()> {
+        if console_child()? {
+            return Ok(());
+        }
+        let (results, ok, calls) = console_launch(
+            "kib_ios_package_metadata_console_launch_reports_the_device_pid",
+            FakeLaunch {
+                json: Some(LAUNCHED),
+                console: &["Launched application", "hello from the game"],
+                ..FakeLaunch::default()
+            },
+        )?;
+        assert!(ok, "{calls}");
+        assert_eq!(results.len(), 1, "one result line: {results:?}");
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[0]["target"], "device");
+        assert_eq!(results[0]["udid"], "FIXTURE");
+        assert_eq!(results[0]["bundle_id"], "com.example.my-game");
+        assert_eq!(results[0]["pid"], 812, "{}", results[0]);
+        let launch = calls
+            .lines()
+            .find(|call| call.contains("process launch"))
+            .context("a launch call")?;
+        assert!(
+            launch.contains("--console"),
+            "the console stays attached: {launch}"
+        );
+        assert!(
+            !calls.contains("info processes"),
+            "no second query is needed: {calls}"
+        );
+        Ok(())
+    }
+
+    /// A `devicectl` that writes its result only when the console ends leaves the device's process
+    /// list, matched by the bundle's own executable and nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn kib_ios_package_metadata_console_launch_finds_the_pid_in_the_process_list() -> Result<()> {
+        if console_child()? {
+            return Ok(());
+        }
+        let (results, ok, calls) = console_launch(
+            "kib_ios_package_metadata_console_launch_finds_the_pid_in_the_process_list",
+            FakeLaunch {
+                processes: Some(PROCESSES),
+                console: &["Launched application"],
+                ..FakeLaunch::default()
+            },
+        )?;
+        assert!(ok, "{calls}");
+        assert_eq!(results.len(), 1, "one result line: {results:?}");
+        assert_eq!(results[0]["pid"], 9134, "{} {calls}", results[0]);
+        Ok(())
+    }
+
+    /// An app that ran and exited before printing a line still reports its pid.
+    #[cfg(unix)]
+    #[test]
+    fn kib_ios_package_metadata_console_launch_that_exits_at_once_reports_the_pid() -> Result<()> {
+        if console_child()? {
+            return Ok(());
+        }
+        let (results, ok, calls) = console_launch(
+            "kib_ios_package_metadata_console_launch_that_exits_at_once_reports_the_pid",
+            FakeLaunch {
+                json: Some(LAUNCHED),
+                ..FakeLaunch::default()
+            },
+        )?;
+        assert!(ok, "{calls}");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0]["pid"], 812, "{}", results[0]);
+        Ok(())
+    }
+
+    /// No pid anywhere: the confirmed launch still succeeds with `pid: null`. A refused launch
+    /// publishes no success, even when `devicectl` left a pid in its result file.
+    #[cfg(unix)]
+    #[test]
+    fn kib_ios_package_metadata_console_launch_without_a_pid_or_refused() -> Result<()> {
+        if console_child()? {
+            return Ok(());
+        }
+        const TEST: &str = "kib_ios_package_metadata_console_launch_without_a_pid_or_refused";
+        let (results, ok, calls) = console_launch(
+            TEST,
+            FakeLaunch {
+                console: &["Launched application"],
+                ..FakeLaunch::default()
+            },
+        )?;
+        assert!(ok, "an unknown pid never fails a confirmed launch: {calls}");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0]["pid"].is_null(), "{}", results[0]);
+        let (results, ok, calls) = console_launch(
+            TEST,
+            FakeLaunch {
+                json: Some(LAUNCHED),
+                exit: 1,
+                ..FakeLaunch::default()
+            },
+        )?;
+        assert!(!ok, "{calls}");
+        assert!(
+            results.is_empty(),
+            "a refused launch publishes no success: {results:?}"
         );
         Ok(())
     }

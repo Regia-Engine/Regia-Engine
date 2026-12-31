@@ -62,11 +62,18 @@ also cooks on its own, as any image under `assets/` does.
 | `texpack_missing_source` | A source file does not exist or cannot be read. |
 | `texpack_decode` | A source is not an image the cook decodes. |
 | `texpack_size_mismatch` | Sources differ in size under `size_mismatch: error`. |
-| `texpack_bad_size` | `size` has a zero edge or one above 16384, the output would exceed 16384, or nothing gives a size. |
+| `texpack_bad_size` | `size` has a zero edge or one above 16384, the output would exceed 16384, nothing gives a size, or the nested recipes that several recipes read are larger than 4 GiB together. |
 | `texpack_cycle` | A recipe reaches itself through its sources, or recipes nest deeper than eight. |
 
 A failing recipe is a cook error naming the file and the code; its previous cooked output stays.
 The agent's `assets.texpack_dry_run` reports the same codes without cooking.
+
+## Export to a PNG
+
+`regia assets texture-pack <recipe> --out <file.png>` and the editor's `asset.texture_pack_export`
+write the packed image as a PNG (ADR-16020). They pack on the GPU when the machine has a hardware
+adapter and on the CPU otherwise, with the same bytes as the cook's input either way. The cook
+itself packs on the CPU.
 
 ## Example
 

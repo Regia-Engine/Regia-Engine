@@ -3,15 +3,13 @@
 //! procgen capture PNGs, `.matgraph.ron`, level and bake description files): write a unique
 //! temp file next to the target, then rename over it.
 //!
-//! Windows caveats: renaming over
-//! a destination that another process holds open without delete sharing fails with
-//! `Access is denied` (a viewer, an external editor, or a transient antivirus/search-indexer
-//! lock), and renaming over a read-only destination (a Perforce-style sync) fails the same
-//! way. On that error the rename clears the read-only attribute once and is retried briefly
-//! with the same backoff as `regia_platform`'s `rename_replace`, then the save fails and the
-//! temp file is removed — the previous document is never truncated, so a failed save never
-//! tears the file either way. The temp file is always removed, on success and on failure, so
-//! a failed save never leaves a stale `.tmp` next to the document.
+//! Network shares and Windows (`regia_core::atomic_file`, ADR-16777): a flush the volume does not
+//! support is tolerated, the old file's permission bits are copied only where the volume has them,
+//! and a rename refused because a viewer, an external editor or a virus scanner holds the
+//! destination open is tried again for about 300 ms. On Windows a read-only destination (a
+//! Perforce-style sync) is made writable first. After that the save fails: the previous document is
+//! never truncated, so a failed save never tears the file. The temp file is always removed, on
+//! success and on failure, so a failed save never leaves a stale `.tmp` next to the document.
 
 // KI-ED-055 (ADR-10180): the autosave writer runs these functions, and under `panic = "abort"`
 // (the shipping profile) a panic ends the editor, so recoverable failures must stay `Err`s here.
@@ -30,11 +28,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Rename retries after a transient Windows sharing error (the destination is held open),
-/// before the save fails. Indexer locks are transient; six tries over about 150 ms cover
-/// them, matching `regia_platform::vfs::rename_replace`.
-#[cfg(windows)]
-const RENAME_ATTEMPTS: u32 = 6;
+use regia_agent::confined_fs::{self, ConfinedOps};
+use regia_core::atomic_file::{self, FileOps, ReadOnlyTarget};
 
 /// Per-process counter keeping every temp name unique (two editor processes, or two saves in
 /// one process, never share one temp file).
@@ -75,53 +70,205 @@ pub fn locked_by_other(path: &Path) -> Option<String> {
     })
 }
 
+/// Refuses `path` when someone else holds a git LFS lock on it.
+///
+/// # Errors
+///
+/// `cannot write <file>: locked by <owner> (locked_by_other)` when the file-lock cache
+/// published a foreign lock for `path`.
+pub fn guard_direct_write(path: &Path) -> Result<(), String> {
+    if let Some(owner) = locked_by_other(path) {
+        Err(format!(
+            "cannot write {}: locked by {owner} (locked_by_other)",
+            path.display()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// [`guard_direct_write`] for a writer that reports `std::io::Error`.
+///
+/// # Errors
+///
+/// The refusal of [`guard_direct_write`] as a `PermissionDenied` error.
+pub fn guard_direct_write_io(path: &Path) -> std::io::Result<()> {
+    guard_direct_write(path)
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message))
+}
+
+/// Refuses to delete `path` when someone else holds a git LFS lock on it, or, for a folder, on any
+/// file inside it. The folder does not have to be on disk: the check reads the published locks only.
+///
+/// # Errors
+///
+/// `cannot delete <file>: locked by <owner> (locked_by_other)`, naming the first locked file.
+pub fn guard_remove(path: &Path) -> Result<(), String> {
+    let all = LOCKED_BY_OTHERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hit = all.iter().find_map(|(root, locked)| {
+        let rel = crate::path_norm::strip_prefix_fold(root, path, crate::path_norm::FOLD_CASE)?;
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        locked
+            .iter()
+            .find(|(file, _)| {
+                file.strip_prefix(rel.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .map(|(file, owner)| (root.join(file), owner.clone()))
+    });
+    match hit {
+        Some((file, owner)) => Err(format!(
+            "cannot delete {}: locked by {owner} (locked_by_other)",
+            file.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// [`std::fs::remove_file`] after [`guard_remove`]: undo steps and saves that delete a project
+/// file use it, so a file someone else locks stays on disk.
+///
+/// # Errors
+///
+/// The lock refusal as a `PermissionDenied` error, or the removal's own error.
+pub fn remove_file(path: &Path) -> std::io::Result<()> {
+    guard_remove(path)
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message))?;
+    std::fs::remove_file(path)
+}
+
+/// Writes `bytes` to `path` in one shot, after [`guard_direct_write`].
+///
+/// A caller that does not use the temp-and-rename path (an export, a one-shot tool write) uses
+/// this so a file someone else locks is refused the same way [`write_atomic`] refuses it.
+///
+/// # Errors
+///
+/// The lock refusal, directory creation, or the write. A refusal leaves any existing bytes in
+/// place.
+pub fn write_direct(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    guard_direct_write(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    confined_fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 /// Writes `bytes` to `path` atomically: a temp file named `<file>.<pid>.<counter>.tmp` in the
 /// same directory, then a rename over the target, see the module docs.
 ///
 /// # Errors
 ///
 /// A git LFS lock held by someone else on `path` (`locked_by_other`), directory creation, temp
-/// write, or rename (after the transient-lock retries on Windows)
+/// write, or rename (after the retries while another program holds `path` open)
 /// failure; the temp file is removed before the error is returned and the previous contents
 /// of `path` are left untouched.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(owner) = locked_by_other(path) {
-        return Err(format!(
-            "cannot write {}: locked by {owner} (locked_by_other)",
-            path.display()
-        ));
-    }
+    crate::guarded_save::write_file(path, bytes)
+}
+
+/// Flushes a sibling temp and installs it, optionally refusing replacement of any existing file.
+pub(crate) fn install(path: &Path, bytes: &[u8], create_only: bool) -> Result<(), String> {
+    install_with(&ConfinedOps, path, bytes, create_only)
+}
+
+/// [`install`] through `ops`, so a test can inject the failures of a network share.
+fn install_with(ops: &dyn FileOps, path: &Path, bytes: &[u8], create_only: bool) -> Result<(), String> {
+    guard_direct_write(path)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let tmp = temp_path(path);
-    if let Err(e) = write_synced(&tmp, bytes) {
+    let (tmp, mut file) = loop {
+        let tmp = temp_path(path);
+        match confined_fs::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create {}: {e}", tmp.display())),
+        }
+    };
+    use std::io::Write as _;
+    let mode = if create_only {
+        Ok(false)
+    } else {
+        atomic_file::keep_mode(ops, &file, path)
+    };
+    let flushed = mode
+        .and_then(|_| file.write_all(bytes))
+        .and_then(|()| atomic_file::sync_file(ops, &file, path));
+    drop(file);
+    let result = flushed
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
+        .and_then(|_| {
+            #[cfg(test)]
+            if path.ends_with(".regia/guarded/manifest.project-save.ron")
+                && matches!(
+                    std::env::var("REGIA_GUARD_TEST_ACTION").as_deref(),
+                    Ok("interrupt" | "interrupt_bundle" | "interrupt_requirement")
+                )
+            {
+                std::process::exit(89);
+            }
+            if create_only {
+                std::fs::hard_link(&tmp, path).map_err(|e| format!("cannot publish {}: {e}", path.display()))
+            } else {
+                atomic_file::rename_replace(ops, &tmp, path, ReadOnlyTarget::Replace)
+                    .map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+            }
+        });
+    if create_only || result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write {}: {e}", tmp.display()));
     }
-    match rename_over(&tmp, path) {
-        Ok(()) => {
-            // The rename consumes the temp.
-            Ok(())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    result
 }
 
-/// Writes `bytes` to a new file at `tmp` and flushes it to the device before the caller renames
-/// it over the target: after a power loss the rename must not be durable while the data is not
-/// (a zero-length "saved" level or autosave). Matches the scene crate's directory-form level
-/// writer (ADR-7412).
-fn write_synced(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut file = std::fs::File::create(tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+/// Moves the finished file `src` over `dst` atomically. A rename is tried first (with the
+/// Windows transient-lock retries); when it fails, for example because `src` sits on another
+/// device, `src` is streamed into a synced temp next to `dst` and that temp is renamed over
+/// `dst`, so the file is never held in memory and `dst` is never seen half written. `src` is
+/// removed on success.
+///
+/// # Errors
+///
+/// Directory creation, the copy, or the final rename failed; the temp is removed and `dst` keeps
+/// its previous contents. `src` is left in place.
+pub(crate) fn publish_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let replace = |from: &Path| {
+        atomic_file::rename_replace(&ConfinedOps, from, dst, ReadOnlyTarget::Replace)
+            .map_err(|e| format!("cannot rename to {}: {e}", dst.display()))
+    };
+    let Err(rename_err) = replace(src) else {
+        return Ok(());
+    };
+    let tmp = temp_path(dst);
+    if let Err(e) = copy_synced(src, &tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{rename_err}; cannot copy to {}: {e}", tmp.display()));
+    }
+    if let Err(e) = replace(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+/// Streams `src` into a new file at `tmp` and flushes it to the device; `dst` names the file in the logs.
+fn copy_synced(src: &Path, tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut from = confined_fs::open(src)?;
+    let mut file = confined_fs::create(tmp)?;
+    std::io::copy(&mut from, &mut file)?;
+    atomic_file::sync_file(&ConfinedOps, &file, dst).map(drop)
 }
 
 /// The unique temp path for one `write_atomic` call, next to the target.
@@ -130,69 +277,6 @@ fn temp_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.{}.tmp", std::process::id(), n));
     path.with_file_name(name)
-}
-
-/// Renames `tmp` over `dst`. Atomic on Linux and Android. On Windows a transient sharing
-/// lock on the destination (access denied 5, sharing violation 32, lock violation 33) is
-/// retried a few times with a short backoff before the error is returned, after clearing a
-/// read-only attribute on the destination once; the write is never torn either way (mirrors
-/// `regia_platform::vfs::rename_replace`).
-fn rename_over(tmp: &Path, dst: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let mut attempt = 0;
-        loop {
-            match std::fs::rename(tmp, dst) {
-                Err(err) if attempt + 1 < RENAME_ATTEMPTS && is_transient_sharing_error(&err) => {
-                    if attempt == 0 {
-                        clear_readonly(dst);
-                    }
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(5 << attempt));
-                }
-                Ok(()) => return Ok(()),
-                Err(err) => return Err(format!("cannot rename to {}: {err}", dst.display())),
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(tmp, dst).map_err(|e| format!("cannot rename to {}: {e}", dst.display()))
-    }
-}
-
-/// Whether `err` is a Windows access denied (5), sharing violation (32) or lock violation
-/// (33), which clear once the other holder closes the file.
-#[cfg(windows)]
-fn is_transient_sharing_error(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(5 | 32 | 33))
-}
-
-/// Clears the read-only attribute on `path` when it is set. Windows refuses to replace a
-/// read-only destination (`MoveFileExW` fails with access denied, e.g. Perforce-style syncs
-/// mark saved files read-only); POSIX rename needs only directory write permission, so it
-/// exists on Windows only.
-#[cfg(windows)]
-fn clear_readonly(path: &Path) {
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.permissions().readonly()
-    {
-        let mut perms = meta.permissions();
-        // On Windows `set_readonly(false)` clears exactly FILE_ATTRIBUTE_READONLY, the bit
-        // `MoveFileExW` refuses on; the lint's concern (a world-writable Unix mode) cannot
-        // arise in this Windows-only function (ADR-5959).
-        #[expect(
-            clippy::permissions_set_readonly_false,
-            reason = "Windows only: clears the read-only attribute, no Unix mode bits (ADR-5959)"
-        )]
-        perms.set_readonly(false);
-        if let Err(e) = std::fs::set_permissions(path, perms) {
-            tracing::debug!(
-                "could not clear the read-only attribute on {}: {e}",
-                path.display()
-            );
-        }
-    }
 }
 
 /// The error code of a save refused because the file changed on disk since the editor read or
@@ -340,7 +424,7 @@ pub fn save_checked(
 
 /// The file's bytes (`None`: it does not exist).
 fn read_current(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match std::fs::read(path) {
+    match regia_agent::confined_fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
@@ -359,6 +443,125 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regia_core::atomic_file::HostFileOps;
+
+    /// A volume that answers `fsync`, `chmod` and `rename` with chosen errors.
+    #[derive(Default)]
+    struct Share {
+        sync: Option<i32>,
+        mode: Option<i32>,
+        /// Renames still to refuse with a sharing violation.
+        busy: std::cell::Cell<u32>,
+    }
+
+    impl FileOps for Share {
+        fn sync(&self, file: &std::fs::File) -> std::io::Result<()> {
+            self.sync.map_or_else(
+                || file.sync_all(),
+                |code| Err(std::io::Error::from_raw_os_error(code)),
+            )
+        }
+
+        fn set_mode(&self, file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+            self.mode.map_or_else(
+                || HostFileOps.set_mode(file, mode),
+                |code| Err(std::io::Error::from_raw_os_error(code)),
+            )
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            if self.busy.get() > 0 {
+                self.busy.set(self.busy.get() - 1);
+                return Err(std::io::Error::from_raw_os_error(
+                    regia_core::atomic_file::SHARING_VIOLATION,
+                ));
+            }
+            std::fs::rename(from, to)
+        }
+
+        fn pause(&self, _pause: std::time::Duration) {}
+    }
+
+    /// What `fsync` answers where the volume does not implement it: `ERROR_NOT_SUPPORTED`,
+    /// `EOPNOTSUPP` on Linux and Android, and on the BSDs and Apple.
+    const NOT_SUPPORTED: i32 = if cfg!(windows) {
+        50
+    } else if cfg!(any(target_os = "linux", target_os = "android")) {
+        95
+    } else if cfg!(target_os = "macos") {
+        102
+    } else {
+        45
+    };
+
+    #[test]
+    fn a_volume_without_fsync_still_saves() {
+        let dir = regia_test_utils::unique_temp_dir("editor-atomic-write-nosync");
+        let target = dir.join("arena.level.ron");
+        std::fs::write(&target, b"old").expect("seed");
+        let share = Share {
+            sync: Some(NOT_SUPPORTED),
+            ..Share::default()
+        };
+        install_with(&share, &target, b"new", false).expect("the save completes without the flush");
+        assert_eq!(std::fs::read(&target).expect("read"), b"new");
+        assert!(residue(&dir).is_empty(), "temp residue: {:?}", residue(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_flush_that_fails_fails_the_save_and_keeps_the_old_file() {
+        let dir = regia_test_utils::unique_temp_dir("editor-atomic-write-badsync");
+        let target = dir.join("arena.level.ron");
+        std::fs::write(&target, b"old").expect("seed");
+        let share = Share {
+            // ERROR_DISK_FULL, ENOSPC.
+            sync: Some(if cfg!(windows) { 112 } else { 28 }),
+            ..Share::default()
+        };
+        let error =
+            install_with(&share, &target, b"new", false).expect_err("the data did not reach the volume");
+        assert!(error.contains("cannot write"), "{error}");
+        assert_eq!(std::fs::read(&target).expect("read"), b"old");
+        assert!(residue(&dir).is_empty(), "temp residue: {:?}", residue(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rename_refused_twice_by_a_sharing_violation_still_saves() {
+        let dir = regia_test_utils::unique_temp_dir("editor-atomic-write-busy");
+        let target = dir.join("arena.level.ron");
+        std::fs::write(&target, b"old").expect("seed");
+        let share = Share {
+            busy: std::cell::Cell::new(2),
+            ..Share::default()
+        };
+        install_with(&share, &target, b"new", false).expect("the third try succeeds");
+        assert_eq!(share.busy.get(), 0);
+        assert_eq!(std::fs::read(&target).expect("read"), b"new");
+        assert!(residue(&dir).is_empty(), "temp residue: {:?}", residue(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_the_permission_bits_where_the_volume_has_them() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = regia_test_utils::unique_temp_dir("editor-atomic-write-mode");
+        let target = dir.join("export.sh");
+        std::fs::write(&target, b"old").expect("seed");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).expect("mode");
+        let mode = || std::fs::metadata(&target).expect("metadata").permissions().mode() & 0o777;
+        install_with(&HostFileOps, &target, b"new", false).expect("save");
+        assert_eq!(mode(), 0o750);
+        let share = Share {
+            mode: Some(NOT_SUPPORTED),
+            ..Share::default()
+        };
+        install_with(&share, &target, b"newer", false).expect("saved without the bits");
+        assert_eq!(std::fs::read(&target).expect("read"), b"newer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Temp-file residue (`*.tmp`, `*.ron.new`) left anywhere in `dir`.
     fn residue(dir: &Path) -> Vec<String> {
@@ -384,6 +587,27 @@ mod tests {
             "temp file left behind after the failed save: {:?}",
             residue(&dir)
         );
+    }
+
+    #[test]
+    fn publish_file_moves_the_source_and_a_failed_publish_leaves_no_temp() {
+        let dir = regia_test_utils::unique_temp_dir("editor-atomic-publish");
+        let src = dir.join("staged.part");
+        let target = dir.join("sub/asset.bin");
+        std::fs::write(&src, b"payload").expect("staged");
+        publish_file(&src, &target).expect("publish");
+        assert_eq!(std::fs::read(&target).expect("target"), b"payload");
+        assert!(!src.exists(), "the source is consumed");
+
+        // A directory at the target refuses both the rename and the copied temp's rename: the
+        // error is reported, the temp is removed and the staged source stays for the caller.
+        let blocked = dir.join("blocked.bin");
+        std::fs::create_dir(&blocked).expect("blocker dir");
+        std::fs::write(&src, b"again").expect("staged again");
+        let err = publish_file(&src, &blocked).expect_err("rename onto a directory must fail");
+        assert!(err.contains("cannot rename"), "unexpected error: {err}");
+        assert!(residue(&dir).is_empty(), "temp residue: {:?}", residue(&dir));
+        assert!(src.exists());
     }
 
     #[test]

@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use regia::prelude::*;
 use regia_core::math::{Quat, Vec3};
-use regia_physics::convert::{to_rapier_pose, to_rapier_vec3};
 use regia_physics::hover::{HoverConfig, HoverController, spawn_hovercraft};
 use regia_physics::vehicle::{VehicleConfig, VehicleController, VehicleInput, VehiclePlugin, spawn_vehicle};
 use regia_physics::vehicle_asset::VehicleAsset;
@@ -184,11 +183,10 @@ fn back_to_the_start(
         }
     }
     for controller in craft.iter() {
-        if let Some(body) = physics.bodies.get_mut(controller.craft.chassis().to_handle()) {
-            body.set_position(to_rapier_pose(CRAFT_SPAWN, Quat::IDENTITY), true);
-            body.set_linvel(to_rapier_vec3(Vec3::ZERO), true);
-            body.set_angvel(to_rapier_vec3(Vec3::ZERO), true);
-        }
+        let chassis = controller.craft.chassis();
+        physics.set_body_pose(chassis, CRAFT_SPAWN, Quat::IDENTITY, true);
+        physics.set_body_linear_velocity(chassis, Vec3::ZERO, true);
+        physics.set_body_angular_velocity(chassis, Vec3::ZERO, true);
     }
 }
 
@@ -249,16 +247,21 @@ pub struct HeadlessReport {
     pub car_digest: u64,
 }
 
-/// Runs the lab's physics without a renderer for [`HEADLESS_STEPS`] fixed steps at full throttle.
-///
-/// # Errors
-/// When the car's asset does not load, or a vehicle went missing.
-pub fn run_headless() -> Result<HeadlessReport, String> {
+fn vehicle_base() -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, VehicleLabPlugin))
         .insert_resource(TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f64(1.0 / 60.0),
         ));
+    app
+}
+
+/// Runs the lab's physics without a renderer for [`HEADLESS_STEPS`] fixed steps at full throttle.
+///
+/// # Errors
+/// When the car's asset does not load, or a vehicle went missing.
+pub fn run_headless() -> Result<HeadlessReport, String> {
+    let mut app = vehicle_base();
     // Startup and the sync chain that creates the track's colliders.
     for _ in 0..3 {
         app.update();
@@ -365,4 +368,58 @@ fn box_mesh(half: Vec3) -> Arc<CpuMesh> {
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
     Arc::new(CpuMesh { vertices, indices })
+}
+
+#[cfg(test)]
+mod det_thread_hash {
+    use super::*;
+    use regia::app::{ScheduleExecutor, ScheduleExecutorSetting};
+
+    const TICKS: usize = 32;
+
+    fn digests(threads: Option<usize>) -> (Vec<u64>, String) {
+        let mut app = vehicle_base();
+        match threads {
+            None => {
+                app.set_schedule_executor(ScheduleExecutor::SingleThreaded);
+            }
+            Some(n) => {
+                app.set_schedule_executor(ScheduleExecutor::DeterministicParallel);
+                app.world_mut()
+                    .resource_mut::<ScheduleExecutorSetting>()
+                    .deterministic_threads = n;
+            }
+        }
+        let mut out = Vec::with_capacity(TICKS);
+        for _ in 0..TICKS {
+            app.update();
+            let digest = app
+                .world()
+                .get_resource::<regia_physics::PhysicsWorld>()
+                .map(regia_physics::PhysicsWorld::state_digest)
+                .unwrap_or(0);
+            out.push(digest);
+        }
+        let rejected = app
+            .world()
+            .resource::<ScheduleExecutorSetting>()
+            .deterministic_rejections();
+        (out, format!("{rejected:?}"))
+    }
+
+    #[test]
+    fn sim_hash_matches_at_thread_counts() {
+        let (reference, _) = digests(None);
+        assert!(
+            reference.iter().any(|d| *d != 0),
+            "the vehicle lab spawned no physics"
+        );
+        for threads in [1usize, 2, 4, 8] {
+            let (hashes, rejected) = digests(Some(threads));
+            assert_eq!(
+                hashes, reference,
+                "vehicle_lab at {threads} threads diverged; rejections: {rejected}"
+            );
+        }
+    }
 }

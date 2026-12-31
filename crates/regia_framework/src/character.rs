@@ -4,8 +4,8 @@
 //! A [`Character`] is a capsule-shaped movable entity: it carries a [`CharacterMovement`] settings
 //! component that defines speeds, accelerations, jump mechanics, and the movement-mode state
 //! machine. The physics step (sweep-and-resolve through rapier, `specs/15` § 4) is plugged in
-//! through the [`CollisionQuery`] trait: the real backend is [`RapierCharacterQuery`] (installed
-//! with [`use_rapier_character_controller`]), which wraps `regia_physics`' kinematic character
+//! through the [`CollisionQuery`] trait: the real backend is [`PhysicsCharacterQuery`] (installed
+//! with [`use_physics_character_controller`]), which wraps `regia_physics`' kinematic character
 //! controller — autostep, slope limits, snap-to-ground, moving/rotating platform riding and
 //! pushing dynamic bodies. The framework also ships stub backends ([`FlatPlaneQuery`],
 //! [`HeightFieldQuery`]) so movement can be tested without physics.
@@ -144,7 +144,7 @@ pub struct CharacterMovement {
     pub crouch_half_height: f32,
     /// Horizontal speed multiplier while crouching.
     pub crouch_speed_multiplier: f32,
-    /// Mass in kg for pushing dynamic bodies. Used by [`RapierCharacterQuery`] when the entity has
+    /// Mass in kg for pushing dynamic bodies. Used by [`PhysicsCharacterQuery`] when the entity has
     /// no `regia_physics::CharacterBody`; a `CharacterBody` carries its own `mass` and wins.
     pub mass: f32,
     /// How the character's forward direction is controlled.
@@ -309,7 +309,7 @@ pub struct MoveResult {
 
 /// The physics-query surface the movement system needs (§ B4, specs/15 § 4).
 ///
-/// The real implementation is [`RapierCharacterQuery`] (wrapping `regia_physics`' character
+/// The real implementation is [`PhysicsCharacterQuery`] (wrapping `regia_physics`' character
 /// controller); the framework also ships stub backends ([`FlatPlaneQuery`],
 /// [`HeightFieldQuery`]) so movement can be tested without physics. Backends receive
 /// `&mut World` (rapier applies impulses to the bodies a character pushes) and the moving
@@ -419,7 +419,7 @@ impl CollisionQuery for FlatPlaneQuery {
 /// - resting characters within `snap_to_ground` above the floor snap down (downhill stays
 ///   grounded).
 ///
-/// The real rapier backend ([`RapierCharacterQuery`]) replaces this; the stub keeps the
+/// The real physics backend ([`PhysicsCharacterQuery`]) replaces this; the stub keeps the
 /// movement state machine testable end to end without a physics world.
 pub struct HeightFieldQuery {
     height: Box<dyn Fn(f32, f32) -> f32 + Send + Sync>,
@@ -572,17 +572,21 @@ impl Default for CharacterCollisionQuery {
 // Rapier backend (specs/15 § 4)
 // ---------------------------------------------------------------------------
 
-/// The rapier-backed [`CollisionQuery`] (specs/15 § 4): sweeps the character's capsule with
+/// The physics-backed [`CollisionQuery`] (specs/15 § 4): sweeps the character's capsule with
 /// `regia_physics`' kinematic character controller — autostep, slope limits, snap-to-ground,
 /// slide, skin width — and adds ground reporting, moving/rotating platform riding (the ground
 /// body's velocity at the character's position) and pushing of dynamic bodies (impulses
 /// proportional to the character's mass; none while `regia_net` resimulates a tick, spec 73 § 9).
 ///
-/// Install with [`use_rapier_character_controller`] (requires `PhysicsPlugin` so the
+/// Install with [`use_physics_character_controller`] (requires `PhysicsPlugin` so the
 /// `PhysicsWorld` exists). Per-character physics settings and the ground state (ground entity,
 /// normal, platform velocity, ceiling) live on `regia_physics::CharacterBody`; attach one to
 /// override them.
-pub struct RapierCharacterQuery;
+pub struct PhysicsCharacterQuery;
+
+/// Deprecated alias for [`PhysicsCharacterQuery`] (ADR-16908).
+#[deprecated(since = "0.9.6", note = "use `PhysicsCharacterQuery` (ADR-16908)")]
+pub type RapierCharacterQuery = PhysicsCharacterQuery;
 
 /// Queues the move when the recorder's character channel is armed.
 fn note_character_move(
@@ -624,7 +628,7 @@ fn sweep_body_settings(world: &World, entity: Entity) -> regia_physics::Characte
     body
 }
 
-impl CollisionQuery for RapierCharacterQuery {
+impl CollisionQuery for PhysicsCharacterQuery {
     #[allow(clippy::too_many_arguments)]
     fn move_shape(
         &self,
@@ -648,17 +652,22 @@ impl CollisionQuery for RapierCharacterQuery {
         // step instead of one per quantum.
         // Never sweep against the character's own body: its collider exists so sensors can
         // see the character, not to obstruct the controller.
-        let own_body = world
-            .get::<regia_physics::RigidBodyHandle>(entity)
-            .map(|handle| handle.to_handle());
+        let own_body = world.get::<regia_physics::BodyHandle>(entity).copied();
         let anchored = is_anchored(world, entity);
+        // Props the network push rule pushes instead of rapier (`net_body::predict`).
+        #[cfg(feature = "net")]
+        let by_rule = crate::net_body::predict::bodies_pushed_by_rule(world, entity);
+        #[cfg(feature = "net")]
+        let unpushed = by_rule.as_ref().map_or(&[][..], |bodies| bodies.as_slice());
+        #[cfg(not(feature = "net"))]
+        let unpushed = &[];
         // The physics borrow ends with this block, before the character body and the recorder
         // inbox are touched. `Mut` does not implement `Drop`, so the scope is what ends it.
         let result = {
             let Some(mut physics) = world.get_resource_mut::<regia_physics::PhysicsWorld>() else {
                 tracing::warn!(
                     target: "regia_framework",
-                    "RapierCharacterQuery needs PhysicsPlugin's PhysicsWorld; the character did not move"
+                    "PhysicsCharacterQuery needs PhysicsPlugin's PhysicsWorld; the character did not move"
                 );
                 return MoveResult {
                     position,
@@ -671,12 +680,7 @@ impl CollisionQuery for RapierCharacterQuery {
                     ground_entity: None,
                 };
             };
-            let sweep = if anchored {
-                regia_physics::character::move_anchored_character
-            } else {
-                regia_physics::character::move_character
-            };
-            sweep(
+            regia_physics::character::move_character_unpushed(
                 &mut physics,
                 &settings,
                 radius,
@@ -689,6 +693,8 @@ impl CollisionQuery for RapierCharacterQuery {
                 own_body,
                 dt,
                 carry_dt,
+                anchored,
+                unpushed,
             )
         };
 
@@ -741,9 +747,7 @@ impl CollisionQuery for RapierCharacterQuery {
         half_height: f32,
         rise: f32,
     ) -> bool {
-        let own_body = world
-            .get::<regia_physics::RigidBodyHandle>(entity)
-            .map(|handle| handle.to_handle());
+        let own_body = world.get::<regia_physics::BodyHandle>(entity).copied();
         let offset = world
             .get::<regia_physics::CharacterBody>(entity)
             .map_or(regia_physics::CharacterBody::default().offset, |b| b.offset);
@@ -766,15 +770,21 @@ impl CollisionQuery for RapierCharacterQuery {
     }
 }
 
-/// Installs the rapier-backed character controller ([`RapierCharacterQuery`]) as the
+/// Installs the physics-backed character controller ([`PhysicsCharacterQuery`]) as the
 /// [`CharacterCollisionQuery`] for this app (specs/15 § 4).
 ///
 /// The app must also add `regia_physics::PhysicsPlugin` — the backend moves against its
 /// colliders. Without it, the backend warns and characters do not move.
-pub fn use_rapier_character_controller(app: &mut App) {
+pub fn use_physics_character_controller(app: &mut App) {
     app.insert_resource(CharacterCollisionQuery {
-        query: Box::new(RapierCharacterQuery),
+        query: Box::new(PhysicsCharacterQuery),
     });
+}
+
+/// Deprecated alias for [`use_physics_character_controller`] (ADR-16908).
+#[deprecated(since = "0.9.6", note = "use `use_physics_character_controller` (ADR-16908)")]
+pub fn use_rapier_character_controller(app: &mut App) {
+    use_physics_character_controller(app);
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +800,7 @@ pub struct CharacterPlugin;
 
 impl Plugin for CharacterPlugin {
     fn build(&self, app: &mut App) {
+        crate::dials::install(app.world_mut());
         app.register_type::<Character>()
             .register_type::<CharacterMovement>()
             .register_type::<CharacterInput>()
@@ -808,9 +819,12 @@ impl Plugin for CharacterPlugin {
             // reads both.
             .add_systems(
                 FixedUpdate,
-                movement_step
-                    .after(regia_physics::PhysicsStep)
-                    .before(regia_scene::streaming::StreamSet::Sources),
+                (
+                    crate::dials::apply_framework_dials.before(movement_step),
+                    movement_step
+                        .after(regia_physics::PhysicsStep)
+                        .before(regia_scene::streaming::StreamSet::Sources),
+                ),
             )
             // Foot placement (ADR-8388, ADR-13676). The probe is installed only when the host has
             // not supplied one. Grounded is copied before both the graph pass (Update) and the
@@ -1461,6 +1475,16 @@ pub fn step_character(
         world
             .get::<regia_physics::RigidBody>(hit)
             .is_some_and(|body| body.kind == regia_physics::BodyKind::Dynamic)
+            || {
+                #[cfg(feature = "net")]
+                {
+                    crate::net_body::predict::is_opt_in_predicted_body(world, hit)
+                }
+                #[cfg(not(feature = "net"))]
+                {
+                    false
+                }
+            }
     });
     // The horizontal motion is compared with what a slope slide leaves of a horizontal move
     // (cos² of the ground angle), ADR-7417: comparing the 3D motion let a descent mask a blocked
@@ -2493,12 +2517,12 @@ mod tests {
         assert_eq!(state(&app, e).jumps_used, 2, "no further jump");
     }
 
-    /// The rapier backend without a `PhysicsWorld` warns and leaves the character in place.
+    /// The physics backend without a `PhysicsWorld` warns and leaves the character in place.
     #[test]
     fn rapier_backend_without_physics_world_does_not_move() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
-        let result = RapierCharacterQuery.move_shape(
+        let result = PhysicsCharacterQuery.move_shape(
             app.world_mut(),
             Entity::PLACEHOLDER,
             Vec3::new(1.0, 2.0, 3.0),
@@ -2516,7 +2540,7 @@ mod tests {
         assert_eq!(result.ground_angle, std::f32::consts::FRAC_PI_2);
     }
 
-    /// `use_rapier_character_controller` installs the backend as the app's query resource.
+    /// `use_physics_character_controller` installs the backend as the app's query resource.
     #[test]
     fn rapier_backend_installs_as_the_app_query_resource() {
         let mut app = App::new();
@@ -2528,13 +2552,13 @@ mod tests {
                 .as_any()
                 .is::<FlatPlaneQuery>()
         );
-        use_rapier_character_controller(&mut app);
+        use_physics_character_controller(&mut app);
         assert!(
             app.world()
                 .resource::<CharacterCollisionQuery>()
                 .query
                 .as_any()
-                .is::<RapierCharacterQuery>()
+                .is::<PhysicsCharacterQuery>()
         );
     }
 
@@ -2579,6 +2603,13 @@ mod tests {
         use super::*;
 
         thread_local! {
+            #[cfg_attr(
+                target_os = "android",
+                expect(
+                    clippy::missing_const_for_thread_local,
+                    reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+                )
+            )]
             static STACK: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
         }
 
@@ -2762,7 +2793,7 @@ mod tests {
             .resource::<regia_physics::recorder::CaptureInbox>()
             .sync_armed_flags(true, armed);
         let entity = app.world_mut().spawn_empty().id();
-        let _ = RapierCharacterQuery.move_shape(
+        let _ = PhysicsCharacterQuery.move_shape(
             app.world_mut(),
             entity,
             Vec3::ZERO,
@@ -2793,7 +2824,7 @@ mod tests {
             .resource::<regia_physics::recorder::CaptureInbox>()
             .sync_armed_flags(false, armed);
         let other = app.world_mut().spawn_empty().id();
-        let _ = RapierCharacterQuery.move_shape(
+        let _ = PhysicsCharacterQuery.move_shape(
             app.world_mut(),
             other,
             Vec3::ZERO,

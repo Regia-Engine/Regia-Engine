@@ -19,7 +19,9 @@ use regia_ecs::ecs::entity::Entity;
 use regia_ecs::prelude::*;
 use regia_scene::prelude::{EntityGuid, Transform};
 
-use crate::command::{EditorCommand, SpawnEntities, UndoStack, entity_from_bits};
+use crate::command::{
+    EditorCommand, HistoryDirection, HistoryScope, SpawnEntities, StepFailure, UndoStack, entity_from_bits,
+};
 use crate::selection::Selection;
 
 /// Deepest ancestor chain the hierarchy walks follow before giving up (a guard against a
@@ -281,6 +283,24 @@ fn set_parent(world: &mut World, entity: Entity, parent: Option<&EntityKey>) -> 
 }
 
 impl EditorCommand for ReparentEntities {
+    fn changes_nothing(&self) -> bool {
+        self.cleared_folders.is_empty()
+            && self.moves.iter().all(|step| {
+                step.old_parent == step.new_parent
+                    && (step.new_local.is_none() || step.old_local == step.new_local)
+            })
+    }
+
+    fn touched(&self) -> Vec<crate::command::CommandTouch> {
+        self.moves
+            .iter()
+            .map(|step| crate::command::CommandTouch {
+                guid: step.entity.guid.map(|guid| guid.to_string()),
+                ..crate::command::CommandTouch::entity(step.entity.bits, Some("ChildOf".into()))
+            })
+            .collect()
+    }
+
     fn apply(&mut self, world: &mut World) {
         self.cleared_folders.clear();
         for step in &self.moves {
@@ -459,7 +479,7 @@ pub fn reparent_entities(
     let plan = plan_reparent(world, entities, parent, keep_world)?;
     if !plan.command.moves.is_empty() {
         let mut command = plan.command.clone();
-        command.apply(world);
+        command.apply_or_unwind(world);
         push_undo(world, Box::new(command));
     }
     Ok(plan)
@@ -474,6 +494,17 @@ pub struct CommandBatch {
 }
 
 impl EditorCommand for CommandBatch {
+    fn changes_nothing(&self) -> bool {
+        self.commands.iter().all(|command| command.changes_nothing())
+    }
+
+    fn touched(&self) -> Vec<crate::command::CommandTouch> {
+        self.commands
+            .iter()
+            .flat_map(|command| command.touched())
+            .collect()
+    }
+
     fn apply(&mut self, world: &mut World) {
         for command in &mut self.commands {
             command.apply(world);
@@ -484,6 +515,18 @@ impl EditorCommand for CommandBatch {
         for command in self.commands.iter_mut().rev() {
             command.revert(world);
         }
+    }
+
+    fn try_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        crate::command::run_group(&mut self.commands, world, HistoryDirection::Redo)
+    }
+
+    fn try_revert(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        crate::command::run_group(&mut self.commands, world, HistoryDirection::Undo)
+    }
+
+    fn scopes(&self) -> Vec<HistoryScope> {
+        crate::command::scope::of_all(&self.commands)
     }
 
     fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
@@ -503,7 +546,8 @@ impl EditorCommand for CommandBatch {
 /// is a scene file, keyed by guid).
 ///
 /// # Errors
-/// When an entity is missing or internal, or none is given, or one sits on a `ChildOf` cycle.
+/// When an entity is missing or internal, or none is given, or one sits on a `ChildOf` cycle, or
+/// one cannot be written for the undo.
 pub fn delete_entities(world: &mut World, entities: &[Entity]) -> Result<Vec<Entity>, HierarchyError> {
     validate_entities(world, entities)?;
     refuse_parent_cycles(world, entities)?;
@@ -511,11 +555,10 @@ pub fn delete_entities(world: &mut World, entities: &[Entity]) -> Result<Vec<Ent
     // The undo stack's own delete (ADR-540): undo restores each root's parent, level and
     // sibling place and records the new ids in `EntityRemap`, so entries keyed by id bits
     // (`hierarchy_dnd::MoveEntities`, the inspector's edits) still find them (ADR-1354).
-    let mut command = crate::command::DespawnEntities {
-        entities: top.iter().map(|e| e.to_bits()).collect(),
-        snapshot: None,
-    };
-    command.apply(world);
+    let bits = top.iter().map(|e| e.to_bits()).collect();
+    let mut command = crate::command::DespawnEntities::prepared(world, bits)
+        .map_err(|err| HierarchyError::Scene(err.reason))?;
+    command.apply_or_unwind(world);
     push_undo(world, Box::new(command));
     let mut selection = world
         .get_resource_or_insert_with::<Selection>(Selection::default)
@@ -562,6 +605,66 @@ pub(crate) fn preview_duplicate(
     entities: &[Entity],
     offset: Vec3,
 ) -> Result<(Vec<Entity>, CommandBatch), HierarchyError> {
+    let DuplicatePlan {
+        file,
+        top,
+        source_guids,
+        remap,
+    } = plan_duplicate(world, entities, offset)?;
+    let mut spawn = SpawnEntities {
+        file,
+        spawned_guids: Vec::new(),
+        spawned_entities: Vec::new(),
+    };
+    spawn.apply_or_unwind(world);
+    // Copies of non-root originals go under the original's parent (the scene file cannot
+    // name a parent outside itself, so the spawn put them at the root).
+    let mut relink = ReparentEntities::default();
+    let mut copies: Vec<Entity> = Vec::with_capacity(top.len());
+    for (&original, source) in top.iter().zip(&source_guids) {
+        let Some(copy_guid) = remap.get(source).copied() else {
+            continue;
+        };
+        let Some(copy) = guid_entity(world, copy_guid) else {
+            continue;
+        };
+        copies.push(copy);
+        if let Some(parent) = world.get::<ChildOf>(original).map(ChildOf::parent) {
+            relink.moves.push(ReparentMove {
+                entity: EntityKey::capture(world, copy),
+                old_parent: None,
+                new_parent: Some(EntityKey::capture(world, parent)),
+                old_local: None,
+                new_local: None,
+            });
+        }
+    }
+    let mut commands: Vec<Box<dyn EditorCommand>> = vec![Box::new(spawn)];
+    crate::command::apply_next(world, &mut commands, Box::new(relink));
+    let batch = CommandBatch {
+        label: match top.len() {
+            1 => "Duplicate entity".to_string(),
+            n => format!("Duplicate {n} entities"),
+        },
+        commands,
+    };
+    select_exactly(world, &copies);
+    Ok((copies, batch))
+}
+
+/// Validated scene records and the identities assigned to their copies, before spawning.
+pub(crate) struct DuplicatePlan {
+    pub(crate) file: regia_scene::format::SceneFile,
+    pub(crate) top: Vec<Entity>,
+    pub(crate) source_guids: Vec<Guid>,
+    pub(crate) remap: HashMap<Guid, Guid>,
+}
+
+pub(crate) fn plan_duplicate(
+    world: &mut World,
+    entities: &[Entity],
+    offset: Vec3,
+) -> Result<DuplicatePlan, HierarchyError> {
     validate_entities(world, entities)?;
     refuse_parent_cycles(world, entities)?;
     let top = top_level(world, entities);
@@ -637,44 +740,12 @@ pub(crate) fn preview_duplicate(
     // (ADR-7663). In the file, so redo brings the copy back with the same id.
     crate::shapes::fresh_capture_ids(world, &mut file.entities);
 
-    let mut spawn = SpawnEntities {
+    Ok(DuplicatePlan {
         file,
-        spawned_guids: Vec::new(),
-        spawned_entities: Vec::new(),
-    };
-    spawn.apply(world);
-    // Copies of non-root originals go under the original's parent (the scene file cannot
-    // name a parent outside itself, so the spawn put them at the root).
-    let mut relink = ReparentEntities::default();
-    let mut copies: Vec<Entity> = Vec::with_capacity(top.len());
-    for (&original, source) in top.iter().zip(&source_guids) {
-        let Some(copy_guid) = remap.get(source).copied() else {
-            continue;
-        };
-        let Some(copy) = guid_entity(world, copy_guid) else {
-            continue;
-        };
-        copies.push(copy);
-        if let Some(parent) = world.get::<ChildOf>(original).map(ChildOf::parent) {
-            relink.moves.push(ReparentMove {
-                entity: EntityKey::capture(world, copy),
-                old_parent: None,
-                new_parent: Some(EntityKey::capture(world, parent)),
-                old_local: None,
-                new_local: None,
-            });
-        }
-    }
-    relink.apply(world);
-    let batch = CommandBatch {
-        label: match top.len() {
-            1 => "Duplicate entity".to_string(),
-            n => format!("Duplicate {n} entities"),
-        },
-        commands: vec![Box::new(spawn), Box::new(relink)],
-    };
-    select_exactly(world, &copies);
-    Ok((copies, batch))
+        top,
+        source_guids,
+        remap,
+    })
 }
 
 /// The duplicate naming rule (ADR-7757): a name splits into a stem and an optional trailing
@@ -821,12 +892,12 @@ pub fn group_entities(
         Transform::from_translation(local_translation),
     )
     .map_err(|err| HierarchyError::Scene(err.to_string()))?;
-    spawn.apply(world);
+    spawn.apply_or_unwind(world);
     let group = guid_entity(world, group_guid)
         .ok_or_else(|| HierarchyError::Scene("the group entity did not spawn".to_string()))?;
     let mut commands: Vec<Box<dyn EditorCommand>> = vec![Box::new(spawn)];
     if let Some(parent) = parent {
-        let mut place = ReparentEntities {
+        let place = ReparentEntities {
             moves: vec![ReparentMove {
                 entity: EntityKey::capture(world, group),
                 old_parent: None,
@@ -836,14 +907,11 @@ pub fn group_entities(
             }],
             ..ReparentEntities::default()
         };
-        place.apply(world);
-        commands.push(Box::new(place));
+        crate::command::apply_next(world, &mut commands, Box::new(place));
     }
     // The group is fresh and outside every member's subtree: this cannot fail validation.
     let plan = plan_reparent(world, &members, Some(group), true)?;
-    let mut adopt = plan.command;
-    adopt.apply(world);
-    commands.push(Box::new(adopt));
+    crate::command::apply_next(world, &mut commands, Box::new(plan.command));
     push_undo(
         world,
         Box::new(CommandBatch {
@@ -1212,6 +1280,32 @@ mod tests {
                 .code(),
             "hierarchy_no_guid"
         );
+    }
+
+    #[test]
+    fn a_delete_that_cannot_be_recorded_is_refused_and_leaves_others_deletable() {
+        use regia_scene::spawn::UnregisteredComponents;
+
+        let mut app = app();
+        let world = app.world_mut();
+        world.insert_resource(UndoStack::new());
+        let a = spawn(world, "A", Transform::default(), None);
+        let part = spawn(world, "Part", Transform::default(), Some(a));
+        let b = spawn(world, "B", Transform::default(), None);
+        world.entity_mut(part).insert(UnregisteredComponents(
+            [("example::Tide".into(), "(".into())].into(),
+        ));
+        let error = delete_entities(world, &[a]).expect_err("no undo record");
+        assert_eq!(error.code(), "hierarchy_scene");
+        assert!(error.to_string().contains("example::Tide"), "{error}");
+        assert!(crate::delete_refs::delete_with_referrers(world, &[a], true).is_err());
+        assert!(world.get_entity(a).is_ok() && world.get_entity(part).is_ok());
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+
+        delete_entities(world, &[b]).expect("another entity");
+        assert!(world.get_entity(b).is_err());
+        assert!(undo_world(world));
+        by_name(world, "B");
     }
 
     #[test]

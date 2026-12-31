@@ -1,0 +1,45 @@
+[package]
+name = "regia_presenter"
+description = "Show-your-work presenter for desktop egui apps: an on-screen agent pointer, target highlight, captions and a pacing clock that holds agent calls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The adapter that plugs the presenter into the agent dispatcher (`regia_agent::presenter`).
+agent = ["dep:regia_agent", "dep:serde_json"]
+# Recording to a WebM file (ADR-16768): the AV1 encoder of `regia_media` and the redaction helpers of
+# `regia_core`. Without it the size presets work and `record_start` answers that it is unavailable.
+record = ["dep:crossbeam-channel", "dep:regia_core", "dep:regia_media", "regia_media/media-encode"]
+
+[dependencies]
+crossbeam-channel = { workspace = true, optional = true }
+egui = { workspace = true }
+regia_agent = { workspace = true, optional = true }
+regia_core = { workspace = true, optional = true }
+regia_media = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+# `tests/agent_end_to_end.rs` drives the real agent plugin headless; a channel stands in for the
+# WebSocket inbox.
+crossbeam-channel = { workspace = true }
+regia_app = { workspace = true }
+# `tests/record_end_to_end.rs` decodes the recorded file and looks for planted paths in it.
+regia_media = { workspace = true, features = ["av1"] }
+regia_test_utils = { workspace = true }
+serde_json = { workspace = true }
+
+[[test]]
+name = "agent_end_to_end"
+required-features = ["agent"]
+
+[[test]]
+name = "record_end_to_end"
+required-features = ["agent", "record"]

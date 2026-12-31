@@ -304,6 +304,8 @@ pub(crate) fn surface_mesh_of(dims: &GridDims, pos: &[Vec3], resolution: u32) ->
 }
 
 /// Triangulates the zero set of `phi` (node values on an `n` lattice with spacing `h` from `origin`).
+/// Empty for fewer than two nodes along an axis, fewer values than nodes, or an `h` or `origin` that is
+/// not finite.
 #[must_use]
 pub fn polygonize(phi: &[f32], n: [usize; 3], h: f32, origin: Vec3) -> SurfaceMesh {
     let mut edges = HashMap::new();
@@ -326,7 +328,11 @@ fn polygonize_into(
     mesh.positions.clear();
     mesh.normals.clear();
     mesh.indices.clear();
-    if n.iter().any(|&v| v < 2) || phi.len() < n[0] * n[1] * n[2] {
+    let nodes = n[0].checked_mul(n[1]).and_then(|v| v.checked_mul(n[2]));
+    if n.iter().any(|&v| v < 2) || nodes.is_none_or(|nodes| phi.len() < nodes) {
+        return;
+    }
+    if !h.is_finite() || !origin.is_finite() {
         return;
     }
     let node = |i: usize, j: usize, k: usize| i + n[0] * (j + n[1] * k);
@@ -342,8 +348,10 @@ fn polygonize_into(
             return v;
         }
         let (pa, pb) = (phi[a], phi[b]);
-        let t = if (pa - pb).abs() > 1e-12 {
-            (pa / (pa - pb)).clamp(0.0, 1.0)
+        let t = pa / (pa - pb);
+        // The middle where the crossing is not a number: equal, infinite or NaN samples.
+        let t = if (pa - pb).abs() > 1e-12 && t.is_finite() {
+            t.clamp(0.0, 1.0)
         } else {
             0.5
         };
@@ -419,7 +427,9 @@ fn polygonize_into(
                         if normal.dot(outward) < 0.0 {
                             t.swap(1, 2);
                         }
-                        if normal.length_squared() <= 0.0 {
+                        // No area, or corners so far out that the area is not a number.
+                        let area = normal.length_squared();
+                        if area <= 0.0 || !area.is_finite() {
                             continue;
                         }
                         mesh.indices.extend_from_slice(&t);
@@ -516,5 +526,38 @@ mod tests {
             "the second level set allocated again"
         );
         assert_eq!(sim.level_set_phi_capacity(), cap);
+    }
+
+    /// Sizes whose product overflows, and numbers that are not finite, give no triangle and no
+    /// position that is not finite.
+    #[test]
+    fn unusable_sizes_and_numbers_give_no_broken_triangle() {
+        for n in [[1usize << 32, 1 << 32, 2], [usize::MAX / 2 + 1, 2, 2]] {
+            assert!(polygonize(&[], n, 0.1, Vec3::ZERO).indices.is_empty());
+        }
+        let corner = |value: f32| {
+            let mut phi = [1.0f32; 8];
+            phi[0] = value;
+            phi
+        };
+        let whole = polygonize(&corner(-1.0), [2; 3], 0.1, Vec3::ZERO);
+        assert!(!whole.indices.is_empty());
+        for value in [f32::NEG_INFINITY, f32::NAN, f32::MIN] {
+            let mesh = polygonize(&corner(value), [2; 3], 0.1, Vec3::ZERO);
+            assert!(mesh.positions.iter().flatten().all(|v| v.is_finite()), "{value}");
+            assert!(mesh.normals.iter().flatten().all(|v| v.is_finite()), "{value}");
+        }
+        for (h, origin) in [
+            (f32::NAN, Vec3::ZERO),
+            (f32::INFINITY, Vec3::ZERO),
+            (0.1, Vec3::NAN),
+            (0.1, Vec3::new(0.0, f32::INFINITY, 0.0)),
+        ] {
+            let mesh = polygonize(&corner(-1.0), [2; 3], h, origin);
+            assert!(
+                mesh.indices.is_empty() && mesh.positions.is_empty(),
+                "{h} {origin}"
+            );
+        }
     }
 }

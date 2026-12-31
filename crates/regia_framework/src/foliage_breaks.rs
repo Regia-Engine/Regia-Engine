@@ -19,10 +19,11 @@
 //! clients (including late joiners), while `destruction_net` ships the inline debris asset before
 //! any `Define` or `Snapshot` referencing it. Original code.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use regia_app::prelude::*;
+use regia_audio::ImpactBank;
 use regia_core::math::Vec3;
 use regia_ecs::ecs::system::SystemParam;
 #[cfg(feature = "net")]
@@ -41,22 +42,26 @@ use regia_net::plugin::NetSet;
 use regia_net::runtime::NetNode;
 use regia_physics::destruction::{
     Authority, DESTRUCTIBLE_FORMAT_VERSION, DestructibleAsset, DestructibleChunk, DestructibleError,
-    DestructibleId, DestructiblePose, Destruction, DestructionError, DestructionMaterial, DestructionPhysics,
-    DestructionWorld, FallingSettings, MAX_HULL_POINTS, MAX_HULLS_PER_CHUNK,
+    DestructibleId, DestructiblePose, Destruction, DestructionError, DestructionFx, DestructionFxMessage,
+    DestructionMaterial, DestructionPhysics, DestructionWorld, FallingSettings, FxKind, MAX_HULL_POINTS,
+    MAX_HULLS_PER_CHUNK,
 };
 use regia_physics::world::PhysicsWorld;
+use regia_render::foliage_dynamics::blowdown::{BlowdownForest, FoliageFractureRecord};
 use regia_render::foliage_dynamics::system::{
-    FoliageDynamicsRuntime, FoliageWeatherEvent, update_foliage_dynamics,
+    FoliageDynamicsRuntime, FoliageWeatherEvent, commit_foliage_blowdown, update_foliage_dynamics,
 };
 use regia_render::foliage_dynamics::weather::BreakDebris;
 use regia_render::{CpuMaterial, CpuMesh, LabVertex, MeshRenderer};
 use regia_scene::Transform;
 use regia_vfx::VfxScene;
 
+use crate::destruction_debris::DebrisBudget;
 use crate::destruction_draw::{
     DestructionChunkMeshes, DestructionIntactMesh, DestructionLodMeshes, DestructionMeshSet,
     DestructionMeshes,
 };
+use crate::destruction_fx::DestructionFxState;
 
 /// The sound/VFX tag of foliage debris.
 pub const FOLIAGE_DEBRIS_FX_TAG: &str = "wood";
@@ -340,13 +345,9 @@ pub fn spawn_break_debris(
     let id = world.define(Arc::new(asset), pose, seed)?;
     bridge.attach(physics, world, id)?;
     if let Some(handle) = bridge.intact_body(id)
-        && let Some(body) = physics.bodies.get_mut(handle)
         && velocity.iter().all(|v| v.is_finite())
     {
-        body.set_linvel(
-            regia_physics::convert::to_rapier_vec3(Vec3::from_array(velocity)),
-            true,
-        );
+        physics.set_body_linear_velocity(handle, Vec3::from_array(velocity), true);
     }
     Ok(id)
 }
@@ -382,6 +383,218 @@ pub struct FoliageWeatherTotals {
     pub bursts_skipped: u64,
 }
 
+/// Default per-frame cap on debris bodies spawned from [`BlowdownForest`] when no explicit
+/// [`DebrisBudget`] resource is present.
+pub const DEFAULT_FOREST_DEBRIS_PER_FRAME: u32 = 16;
+
+/// Maximum break audio messages forwarded from foliage fractures in a single frame: trunks first,
+/// then the strongest limbs. [`FoliageFractureEvent`]s are not capped.
+pub const MAX_FRACTURE_AUDIO_PER_FRAME: usize = 64;
+
+/// Fracture event emitted whenever a tree trunk or limb snaps in either the skeletal foliage
+/// runtime or [`BlowdownForest`] (ADR-15928).
+///
+/// Carries world position, characteristic member size, mass, and species so gameplay, VFX, and
+/// audio systems can react directly, in addition to the automatic break sound bank routing via
+/// [`DestructionFxMessage`].
+#[derive(Message, Clone, Debug, PartialEq)]
+pub struct FoliageFractureEvent {
+    /// Source plant entity, or `None` when the fracture originated in [`BlowdownForest`].
+    pub entity: Option<Entity>,
+    /// Instance index inside [`BlowdownForest`] when `entity` is `None`.
+    pub forest_instance: Option<u32>,
+    /// Stable deterministic plant key (`plant_key`).
+    pub instance_key: u64,
+    /// Broken joint bone index (`0` for root/trunk snap).
+    pub bone: u16,
+    /// True when the main trunk snapped; false when a branch/limb broke off.
+    pub is_trunk: bool,
+    /// World-space fracture origin, metres.
+    pub position: [f32; 3],
+    /// Characteristic member diameter / size, metres.
+    pub size_m: f32,
+    /// Mass of the fractured part, kg.
+    pub mass_kg: f32,
+    /// Species / preset name (e.g. `"conifer"`, `"broadleaf_tree"`).
+    pub species: String,
+    /// Unit world direction of the force that broke the part (`[0, 1, 0]` for forced breaks).
+    pub direction: [f32; 3],
+    /// Stress overload ratio at fracture (`>= 1.0`, or `0.0` for forced breaks).
+    pub overload: f32,
+    /// Simulation tick of the fracture.
+    pub tick: u64,
+    /// Deterministic variation seed.
+    pub seed: u64,
+}
+
+impl From<FoliageFractureRecord> for FoliageFractureEvent {
+    fn from(r: FoliageFractureRecord) -> Self {
+        Self {
+            entity: r.entity,
+            forest_instance: r.forest_instance,
+            instance_key: r.instance_key,
+            bone: r.bone,
+            is_trunk: r.is_trunk,
+            position: r.position,
+            size_m: r.size_m,
+            mass_kg: r.mass_kg,
+            species: r.species,
+            direction: r.direction,
+            overload: r.overload,
+            tick: r.tick,
+            seed: r.seed,
+        }
+    }
+}
+
+/// Most events [`FoliageFractureLog`] keeps.
+pub const FOLIAGE_FRACTURE_LOG_LEN: usize = 256;
+
+/// The latest [`FoliageFractureEvent`]s, oldest first, for tools that cannot read messages (the
+/// agent method `foliage.blowdown_state`). Gameplay code reads the messages.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct FoliageFractureLog {
+    events: VecDeque<FoliageFractureEvent>,
+}
+
+impl FoliageFractureLog {
+    /// Appends `event` and drops the oldest one above [`FOLIAGE_FRACTURE_LOG_LEN`].
+    pub fn push(&mut self, event: FoliageFractureEvent) {
+        if self.events.len() == FOLIAGE_FRACTURE_LOG_LEN {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    /// The newest `count` events, oldest first.
+    pub fn latest(&self, count: usize) -> impl Iterator<Item = &FoliageFractureEvent> {
+        self.events.iter().skip(self.events.len().saturating_sub(count))
+    }
+
+    /// Events held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Whether no event is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+}
+
+/// Cumulative counters for blowdown fracture events, debris budgeting, and break audio routing
+/// (ADR-15928).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FoliageBlowdownTotals {
+    /// Total [`FoliageFractureEvent`]s emitted.
+    pub fractures_emitted: u64,
+    /// Foliage debris bodies skipped because [`DebrisBudget`] refused the spawn.
+    pub debris_budget_dropped: u64,
+    /// Debris bodies spawned from [`BlowdownForest`] fractures.
+    pub forest_debris_spawned: u64,
+    /// Break audio [`DestructionFxMessage`]s forwarded to the break sound bank.
+    pub audio_fx_sent: u64,
+}
+
+/// Builds a synthetic log/limb [`BreakDebris`] proxy for a [`BlowdownForest`] fracture record so
+/// it spawns through the same [`spawn_break_debris`] destruction path as skeletal plant breaks.
+#[must_use]
+pub fn forest_fracture_debris(record: &FoliageFractureRecord) -> BreakDebris {
+    let radius = (0.5 * record.size_m).clamp(0.03, 1.5);
+    let length = if record.is_trunk {
+        (record.size_m * 14.0).clamp(2.0, 12.0)
+    } else {
+        (record.size_m * 10.0).clamp(0.8, 5.0)
+    };
+    let half_l = 0.5 * length;
+    let offsets = [
+        [radius, 0.0, 0.0],
+        [-radius, 0.0, 0.0],
+        [0.0, radius, 0.0],
+        [0.0, -radius, 0.0],
+        [0.0, 0.0, radius],
+        [0.0, 0.0, -radius],
+    ];
+    let mut hull = Vec::with_capacity(POINTS_PER_BONE);
+    for end in [[0.0, -half_l, 0.0], [0.0, half_l, 0.0]] {
+        for off in offsets {
+            hull.push([end[0] + off[0], end[1] + off[1], end[2] + off[2]]);
+        }
+    }
+    BreakDebris {
+        bone: record.bone,
+        tick: record.tick,
+        overload: record.overload,
+        bones: vec![record.bone],
+        mass_kg: record.mass_kg.max(0.5),
+        centroid: [0.0, 0.0, 0.0],
+        hull,
+    }
+}
+
+fn fracture_destructible_id(record: &FoliageFractureRecord) -> DestructibleId {
+    let mut h =
+        record.instance_key ^ record.tick.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(record.bone);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 31;
+    // Set high bit so synthetic foliage fracture ids never collide with low-numbered destructibles.
+    DestructibleId(0x8000_0000 | ((h as u32) & 0x7fff_ffff))
+}
+
+fn fracture_audio_magnitude(record: &FoliageFractureRecord) -> f32 {
+    let mass = if record.mass_kg.is_finite() {
+        record.mass_kg.max(0.5)
+    } else {
+        1.0
+    };
+    let size = if record.size_m.is_finite() {
+        record.size_m.max(0.02)
+    } else {
+        0.1
+    };
+    let overload = if record.overload.is_finite() {
+        record.overload.max(1.0)
+    } else {
+        1.0
+    };
+    (mass * (1.5 + size * 8.0) * overload).clamp(5.0, 50_000.0)
+}
+
+fn resolve_fracture_fx_tag(
+    species: &str,
+    impact_bank: Option<&ImpactBank>,
+    fx_state: Option<&DestructionFxState>,
+) -> String {
+    if !species.is_empty() {
+        let bank_knows = impact_bank.is_some_and(|bank| {
+            let def = bank.def();
+            def.destruction_materials.contains_key(species) || def.materials.contains_key(species)
+        });
+        let table_knows = fx_state
+            .and_then(|s| s.player.table())
+            .is_some_and(|t| t.rows.iter().any(|r| r.tag == species));
+        if bank_knows || table_knows {
+            return species.to_owned();
+        }
+    }
+    FOLIAGE_DEBRIS_FX_TAG.to_owned()
+}
+
+/// Nested system params for blowdown fractures, debris budgeting, and audio cue dispatch.
+#[derive(SystemParam)]
+struct BlowdownSyncParams<'w> {
+    forest: Option<ResMut<'w, BlowdownForest>>,
+    debris_budget: Option<ResMut<'w, DebrisBudget>>,
+    totals: ResMut<'w, FoliageBlowdownTotals>,
+    impact_bank: Option<Res<'w, ImpactBank>>,
+    fx_state: Option<Res<'w, DestructionFxState>>,
+    fracture_events: MessageWriter<'w, FoliageFractureEvent>,
+    fracture_log: ResMut<'w, FoliageFractureLog>,
+    fx_messages: MessageWriter<'w, DestructionFxMessage>,
+}
+
 /// ECS access for [`foliage_weather_sync`].
 #[derive(SystemParam)]
 pub struct FoliageWeatherIo<'w, 's> {
@@ -392,6 +605,7 @@ pub struct FoliageWeatherIo<'w, 's> {
     meshes: Option<ResMut<'w, DestructionMeshes>>,
     draws: ResMut<'w, FoliageDebrisDraws>,
     totals: ResMut<'w, FoliageWeatherTotals>,
+    blowdown: BlowdownSyncParams<'w>,
     plant_meshes: Query<'w, 's, &'static MeshRenderer>,
     commands: Commands<'w, 's>,
     #[cfg(feature = "net")]
@@ -459,8 +673,10 @@ pub fn foliage_weather_sync(mut io: FoliageWeatherIo<'_, '_>) {
     let net_client = false;
     let is_replica = foliage_is_replica(net_client, io.destruction.as_deref());
 
+    let mut fractures: Vec<FoliageFractureRecord> = Vec::new();
     if let Some(runtime) = io.runtime.as_deref_mut() {
         runtime.set_authoritative(!is_replica);
+        fractures.extend(runtime.take_fracture_records());
         let events = runtime.take_weather_events();
         if !events.is_empty() {
             let _span = tracing::debug_span!("foliage_weather_sync", events = events.len()).entered();
@@ -473,7 +689,20 @@ pub fn foliage_weather_sync(mut io: FoliageWeatherIo<'_, '_>) {
                         rotation,
                         velocity,
                     } => {
-                        let spawned = if is_replica {
+                        let seed = entity.to_bits() ^ (debris.tick << 16) ^ u64::from(debris.bone);
+                        let budget_ok = if is_replica {
+                            false
+                        } else if let Some(budget) = io.blowdown.debris_budget.as_deref_mut() {
+                            if budget.push(seed, 1) > 0 {
+                                true
+                            } else {
+                                io.blowdown.totals.debris_budget_dropped += 1;
+                                false
+                            }
+                        } else {
+                            true
+                        };
+                        let spawned = if !budget_ok {
                             None
                         } else {
                             match (io.destruction.as_deref_mut(), io.physics.as_deref_mut()) {
@@ -482,8 +711,6 @@ pub fn foliage_weather_sync(mut io: FoliageWeatherIo<'_, '_>) {
                                         translation,
                                         rotation,
                                     };
-                                    let seed =
-                                        entity.to_bits() ^ (debris.tick << 16) ^ u64::from(debris.bone);
                                     match spawn_break_debris(
                                         &mut d.world,
                                         &mut d.physics,
@@ -551,6 +778,123 @@ pub fn foliage_weather_sync(mut io: FoliageWeatherIo<'_, '_>) {
                     }
                 }
             }
+        }
+    }
+
+    if let Some(forest) = io.blowdown.forest.as_deref_mut() {
+        fractures.extend(forest.take_fractures());
+    }
+
+    if !fractures.is_empty() {
+        let _span = tracing::debug_span!("foliage_blowdown_fractures", count = fractures.len()).entered();
+        let mut forest_spawns_this_frame = 0u32;
+        let mut audio_candidates: Vec<(usize, bool, f32)> = Vec::with_capacity(fractures.len());
+
+        for (idx, record) in fractures.iter().enumerate() {
+            // Spawn debris bodies for BlowdownForest fractures (skeletal breaks already spawned
+            // above), gated by DebrisBudget (or the default per-frame cap).
+            if record.entity.is_none() && !is_replica {
+                let break_id = record.instance_key ^ (record.tick << 16) ^ u64::from(record.bone);
+                let budget_ok = if let Some(budget) = io.blowdown.debris_budget.as_deref_mut() {
+                    if budget.push(break_id, 1) > 0 {
+                        true
+                    } else {
+                        io.blowdown.totals.debris_budget_dropped += 1;
+                        io.totals.debris_skipped += 1;
+                        false
+                    }
+                } else if forest_spawns_this_frame < DEFAULT_FOREST_DEBRIS_PER_FRAME {
+                    true
+                } else {
+                    io.blowdown.totals.debris_budget_dropped += 1;
+                    io.totals.debris_skipped += 1;
+                    false
+                };
+                if budget_ok
+                    && let (Some(d), Some(p)) = (io.destruction.as_deref_mut(), io.physics.as_deref_mut())
+                    && d.world.authority() == Authority::Server
+                {
+                    let debris = forest_fracture_debris(record);
+                    let pose = DestructiblePose {
+                        translation: record.position,
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                    };
+                    match spawn_break_debris(
+                        &mut d.world,
+                        &mut d.physics,
+                        p,
+                        &debris,
+                        pose,
+                        record.velocity,
+                        record.seed,
+                    ) {
+                        Ok(id) => {
+                            if let Some(asset) = d.world.instance(id).map(|i| Arc::clone(i.asset())) {
+                                let chunk = &asset.chunks[0];
+                                let mesh = Arc::new(debris_proxy_mesh(chunk.bounds_min, chunk.bounds_max));
+                                let material = Arc::new(CpuMaterial::default());
+                                register_debris_mesh_set(
+                                    io.meshes.as_deref_mut(),
+                                    &asset.name,
+                                    &mesh,
+                                    &material,
+                                );
+                                io.draws.entries.insert(
+                                    id,
+                                    TrackedDebrisDraw {
+                                        asset_name: asset.name.clone(),
+                                        mesh,
+                                        material,
+                                        entity: None,
+                                    },
+                                );
+                            }
+                            forest_spawns_this_frame += 1;
+                            io.totals.debris += 1;
+                            io.blowdown.totals.forest_debris_spawned += 1;
+                        }
+                        Err(e) => {
+                            tracing::warn!(target: "regia_framework", code = e.code(), "forest debris: {e}");
+                            io.totals.debris_skipped += 1;
+                        }
+                    }
+                }
+            }
+
+            let mag = fracture_audio_magnitude(record);
+            audio_candidates.push((idx, record.is_trunk, mag));
+            let event = FoliageFractureEvent::from(record.clone());
+            io.blowdown.fracture_log.push(event.clone());
+            io.blowdown.fracture_events.write(event);
+            io.blowdown.totals.fractures_emitted += 1;
+        }
+
+        // Prioritize trunk snaps and strongest fractures when forwarding to the break sound bank.
+        if audio_candidates.len() > MAX_FRACTURE_AUDIO_PER_FRAME {
+            audio_candidates.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            audio_candidates.truncate(MAX_FRACTURE_AUDIO_PER_FRAME);
+            audio_candidates.sort_by_key(|a| a.0);
+        }
+        for (idx, _, mag) in audio_candidates {
+            let record = &fractures[idx];
+            let fx_tag = resolve_fracture_fx_tag(
+                &record.species,
+                io.blowdown.impact_bank.as_deref(),
+                io.blowdown.fx_state.as_deref(),
+            );
+            io.blowdown.fx_messages.write(DestructionFxMessage(DestructionFx {
+                destructible: fracture_destructible_id(record),
+                kind: FxKind::BondBreak,
+                position: record.position,
+                magnitude: mag,
+                fx_tag,
+                seed: record.seed,
+            }));
+            io.blowdown.totals.audio_fx_sent += 1;
         }
     }
 
@@ -877,13 +1221,22 @@ pub struct FoliageWeatherPlugin;
 
 impl Plugin for FoliageWeatherPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<FoliageWeatherTotals>()
+        app.add_message::<FoliageFractureEvent>()
+            .add_message::<DestructionFxMessage>()
+            .init_resource::<FoliageWeatherTotals>()
+            .init_resource::<FoliageBlowdownTotals>()
+            .init_resource::<FoliageFractureLog>()
             .init_resource::<FoliageDebrisDraws>()
             .add_systems(
                 PostUpdate,
                 foliage_break_authority.before(update_foliage_dynamics),
             )
-            .add_systems(PostUpdate, foliage_weather_sync.after(update_foliage_dynamics));
+            .add_systems(
+                PostUpdate,
+                foliage_weather_sync
+                    .after(update_foliage_dynamics)
+                    .after(commit_foliage_blowdown),
+            );
         #[cfg(feature = "net")]
         {
             install_foliage_breaks_net(app.world_mut());

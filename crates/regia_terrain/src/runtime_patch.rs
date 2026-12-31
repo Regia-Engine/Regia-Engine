@@ -689,6 +689,36 @@ impl TerrainHeightPatches {
         self.lock().budget
     }
 
+    /// Whether a waiting patch still has to write a sample inside `rect`.
+    pub(crate) fn overlaps_queued(&self, rect: &DirtyRect) -> bool {
+        self.lock().queue.iter().any(|p| {
+            p.col < rect.col_end
+                && rect.col_start < p.col + p.width
+                && p.row + p.next_row < rect.row_end
+                && rect.row_start < p.row + p.height
+        })
+    }
+
+    /// The error [`Self::request`] would return for a patch over `rect` with the right number of
+    /// finite heights.
+    pub(crate) fn accepts(&self, rect: &DirtyRect) -> Result<(), HeightPatchError> {
+        let shared = self.lock();
+        let target = shared.target.ok_or(HeightPatchError::NoTarget)?;
+        let adding = target.check_rect(
+            rect.col_start,
+            rect.row_start,
+            rect.col_end - rect.col_start,
+            rect.row_end - rect.row_start,
+        )?;
+        if shared.queued_samples + adding > MAX_QUEUED_PATCH_SAMPLES {
+            return Err(HeightPatchError::QueueFull {
+                queued: shared.queued_samples,
+                adding,
+            });
+        }
+        Ok(())
+    }
+
     /// `true` when nothing is queued.
     #[must_use]
     pub fn is_idle(&self) -> bool {
@@ -774,12 +804,12 @@ impl TerrainHeightPatches {
     }
 
     /// Whether a draw takes this queue's bands.
-    fn draw_is_linked(&self) -> bool {
+    pub(crate) fn draw_is_linked(&self) -> bool {
         self.lock().draw_linked
     }
 
     /// Queues `rect` of `map` for the linked draw only: the ECS map already holds these heights.
-    fn send_to_draw(&self, map: &TerrainMap, rect: DirtyRect) {
+    pub(crate) fn send_to_draw(&self, map: &TerrainMap, rect: DirtyRect) {
         let target = PatchTarget::of(map);
         let width = map.width() as usize;
         let samples: Arc<[u16]> = (rect.row_start..rect.row_end)
@@ -787,6 +817,38 @@ impl TerrainHeightPatches {
                 (rect.col_start..rect.col_end).map(move |col| row as usize * width + col as usize)
             })
             .map(|i| target.quantize(map.height_at_index(i)))
+            .collect();
+        self.lock().draw_pending.push(HeightBand {
+            patch: 0,
+            rect,
+            samples,
+            target,
+        });
+    }
+
+    /// Sends integer-millimeter heights from a padded local window directly to the linked GPU draw
+    /// without mutating the authoritative CPU map or emitting [`TerrainHeightsChanged`]
+    /// (visual-only intermediate frames during progressive sand slumping, ADR-16944).
+    pub(crate) fn send_window_mm_to_draw(
+        &self,
+        target: PatchTarget,
+        rect: DirtyRect,
+        pad_origin: [u32; 2],
+        pad_width: u32,
+        heights_mm: &[i32],
+    ) {
+        if rect.is_empty() || !self.draw_is_linked() {
+            return;
+        }
+        let samples: Arc<[u16]> = (rect.row_start..rect.row_end)
+            .flat_map(|row| (rect.col_start..rect.col_end).map(move |col| (col, row)))
+            .map(|(col, row)| {
+                let local = ((row - pad_origin[1]) * pad_width + (col - pad_origin[0])) as usize;
+                let mm = heights_mm.get(local).copied().unwrap_or(0);
+                target
+                    .quantize_mm(mm)
+                    .unwrap_or_else(|| target.quantize(regia_world_geom::units::mm_to_m(0, mm)))
+            })
             .collect();
         self.lock().draw_pending.push(HeightBand {
             patch: 0,
@@ -1035,8 +1097,8 @@ pub struct TerrainHeightsChanged {
 }
 
 /// `Update` ([`crate::TerrainPlugin`]): applies this frame's [`HeightBand`]s to the first
-/// `Terrain` (lowest entity id, the one `terrain.stroke` edits) and announces them. Does nothing
-/// while the queue is idle.
+/// `Terrain` (lowest entity id, the one `terrain.stroke` edits) and announces them. A queue
+/// without a target takes that terrain's; nothing else happens while the queue is idle.
 #[tracing::instrument(skip_all, target = "regia_terrain")]
 pub fn apply_terrain_height_patches(
     mut commands: Commands,
@@ -1050,7 +1112,7 @@ pub fn apply_terrain_height_patches(
     mut changed: MessageWriter<TerrainHeightsChanged>,
 ) {
     let Some(patches) = patches else { return };
-    if patches.is_idle() {
+    if patches.is_idle() && patches.target().is_some() {
         return;
     }
     let target = terrains.iter().map(|(e, ..)| e).min_by_key(|e| e.to_bits());
@@ -1059,6 +1121,9 @@ pub fn apply_terrain_height_patches(
         && let Ok((_, terrain, _, _)) = terrains.get(entity)
     {
         patches.set_target(PatchTarget::of(&terrain.map));
+    }
+    if patches.is_idle() {
+        return;
     }
     let bands = patches.take_frame();
     let generation = patches.state().generation - bands.len() as u64;
@@ -1509,5 +1574,29 @@ mod tests {
         };
         let cells: Vec<_> = edit_cells(&rect).into_iter().collect();
         assert_eq!(cells, vec![(0, 0), (1, 0)]);
+    }
+
+    /// The first terrain gives the queue its target while nothing is queued yet, so the first
+    /// request of a host without a linked draw is accepted.
+    #[test]
+    fn an_idle_queue_takes_its_target_from_the_terrain() {
+        let mut app = App::new();
+        app.add_plugins(crate::TerrainPlugin);
+        let map = flat_map(65);
+        let terrain = crate::Terrain::new(
+            &map.to_heightfield(),
+            64.0,
+            100.0,
+            0.0,
+            crate::CdlodConfig::default(),
+            4,
+            crate::TerrainLayers::default(),
+        )
+        .expect("terrain");
+        app.world_mut().spawn(terrain);
+        app.update();
+        let queue = app.world().resource::<TerrainHeightPatches>().clone();
+        assert_eq!(queue.target(), Some(PatchTarget::of(&map)));
+        assert_eq!(queue.request(patch(0, 0, 4, 4, 20.0)), Ok(1));
     }
 }

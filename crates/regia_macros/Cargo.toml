@@ -1,6 +1,6 @@
 [package]
 name = "regia_macros"
-description = "Procedural macros: #[derive(Script)], #[derive(BtTask)], #[derive(Replicate)], #[derive(NetMessage)] and #[derive(Asset)]."
+description = "Procedural macros: #[derive(Script)], #[derive(BtTask)], #[derive(Replicate)], #[derive(NetMessage)], #[derive(Asset)] and #[derive(Tunable)]."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

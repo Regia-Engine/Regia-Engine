@@ -676,3 +676,22 @@ fn a_message_that_formats_empty_stops_the_fallback_chain() {
     assert_eq!(l.resolve("blank", &[]), "");
     assert_eq!(l.resolve("other", &[]), "text");
 }
+
+/// A file past the size limit is skipped, and the files beside it are still gathered.
+#[test]
+fn gather_skips_a_file_past_the_size_limit() {
+    let root = regia_test_utils::unique_temp_dir("loc-gather-large");
+    write(&root, "assets/menu.ui.ron", "(a: Loc(\"own\"))\n");
+    write(&root, "assets/blob.ron", "(a: Loc(\"in-blob\"))\n");
+    // Sparse: the length grows without the bytes being written.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("assets/blob.ron"))
+        .and_then(|file| file.set_len(256 * 1024 * 1024 + 1))
+        .expect("grow the file");
+    let gathered = loc_gather::gather_project(&root, &GatherConfig::default()).expect("gather");
+    let keys: Vec<&str> = gathered.keys.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["own"]);
+    assert_eq!(gathered.files_scanned, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}

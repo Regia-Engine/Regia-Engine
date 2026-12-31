@@ -196,6 +196,7 @@ impl PhysicalCamera {
         let blur = MotionBlur {
             shutter_angle: self.shutter_fraction(),
             samples: self.motion_blur_samples,
+            max_blur_fraction: MotionBlur::MAX_BLUR_FRACTION,
         };
         blur.is_active().then_some(blur)
     }
@@ -298,6 +299,8 @@ pub(crate) struct LensInputs<'a> {
     pub projection: (f32, f32, f32),
     /// Frame index (noise decorrelation).
     pub frame: u64,
+    /// Motion blur limits the velocity target is tagged with (none at count 0).
+    pub object_blur: crate::object_motion_blur::ObjectBlurRows<'a>,
 }
 
 /// One lens target.
@@ -397,11 +400,14 @@ impl LensPasses {
                 belt,
                 encoder,
                 &src,
+                size,
                 velocity,
                 inputs.depth,
                 &output,
                 &blur,
+                (inputs.projection.1, inputs.projection.2),
                 inputs.frame,
+                inputs.object_blur,
             )?;
             // Depth of field reads the blurred image; its second pass writes `output` again,
             // after its first pass has read it into the scratch targets.

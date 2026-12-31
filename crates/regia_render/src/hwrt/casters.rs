@@ -34,10 +34,10 @@ pub const OPAQUE_INSTANCE_MASK: u8 = 0x01;
 /// Instance mask of alpha-masked casters.
 pub const MASKED_INSTANCE_MASK: u8 = 0x02;
 
-/// Fraction of rays an alpha-masked caster's triangles stop: the proxy's documented coverage. A
-/// cut-out card has no texture lookup in the ray-query module (that needs a per-instance material
-/// table, ADR-2310 "not done"), so its hits are accepted by a hash of the ray and the triangle
-/// against this value. Foliage cards are typically half covered.
+/// Fraction of rays an alpha-masked caster's triangles stop when the trace has no mask texture.
+/// The binding-array tier samples the albedo instead (ADR-16426). This tier, and a masked caster
+/// with no albedo, accept hits by a hash of the ray and the triangle against this value. Foliage
+/// cards are typically half covered.
 pub const MASKED_COVERAGE: f32 = 0.5;
 
 /// The 8-bit coverage a masked instance carries in its custom data (`0..=255`, 255 = opaque).

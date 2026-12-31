@@ -2,7 +2,7 @@
 
 Two showcase helpers that are pure functions of an integer frame, so a sequence renders the same
 every time: a flickering fire light (`regia_vfx::fire_light`) and the camera shake of a distant
-blast arriving at the speed of sound (`regia_framework::shock_shake`).
+blast arriving with its pressure front (`regia_framework::shock_shake`).
 
 ## Fire light
 
@@ -37,9 +37,9 @@ start_frame?: int (now), replace?: bool }`. Result: `{ added, total, start_frame
 
 ## Shock shake
 
-`ShockShake { energy, speed_m_s, reference_distance_m, max_amplitude, duration_s }`:
+`ShockShake { energy, speed_m_s, charge_kg, reference_distance_m, max_amplitude, duration_s }`:
 
-- `arrival_delay_s(d)` is `d / speed` (0 for a non-positive or NaN distance); 343 m is 1 s, which is
+- `arrival_delay_s(d)` is `d / speed`, or with `speed_m_s: 0` the arrival of the decaying front of `charge_kg` (ADR-17526) (0 for a non-positive or NaN distance); 343 m is 1 s, which is
   60 frames at 60 Hz.
 - `amplitude(d)` is `energy * reference / max(d, reference)` clamped to `0..=max_amplitude`; it
   never grows with distance, and a NaN distance gives 0.
@@ -72,13 +72,13 @@ delay_s, amplitude, pending }`; `scheduled` is false when the shock is negligibl
 
 The translation shake above is a fraction of a millimetre to a camera kilometres away, which no lens
 shows. `regia_framework::ground_shock` adds the angular term (ADR-1457). `GroundShock { yield_kt (0.35),
-coupling (0.05), p_speed_m_s (5500), air_speed_m_s (343), lever_m (1), mount_q (0.8), area_m2, stiffness_n_m (57600),
+coupling (0.05), p_speed_m_s (5500), air_speed_m_s (0: the decaying front of the yield), lever_m (1), mount_q (0.8), area_m2, stiffness_n_m (57600),
 dynamic_factor, surface_factor, seismic_decay_s (1.4), air_decay_s (0.4), seismic_shape, air_shape, visibility }` makes two `MountShock`s per blast:
 
 - **Seismic**, first: ground velocity from the USBM scaled-distance law, displacement at 6.5 Hz, the
   tripod turning it into a camera rotation `Q * u / L`. Arrives at `distance / 5.5 km/s`.
 - **Airblast**, later: Kinney-Graham overpressure of a surface burst loading the camera against the
-  tripod's stiffness. Arrives at `distance / 343 m/s`.
+  tripod's stiffness. Arrives with the decaying front of the yield, or at `distance / air_speed_m_s` when that is set.
 
 Each is pitch, yaw (0.8) and roll (0.3) under a rise-and-decay envelope with a sub-millimetre
 translation, so the same schedule replays identically. The seismic wave rings: damped sines at seeded 4 to
@@ -120,7 +120,7 @@ The coupling, `Q`, lever, area and stiffness are stated assumptions (`docs/prove
 ## Check it
 
 ```sh
-regia_agent call camera.shock_shake '{"distance_m": 343}'      # delay_s 1.0, arrival_frame 60
+regia_agent call camera.shock_shake '{"distance_m": 343, "speed_m_s": 343}'      # delay_s 1.0, arrival_frame 60
 regia_agent call camera.shock_shake '{"distance_m": 3300}'     # prediction.ground: seismic frame 36, airblast 578
 regia_agent call vfx.spawn_crash_fires '{"position": [0, 0, 0], "count": 40, "seed": 2026}'
 regia_agent call vfx.fire_lights '{}'                          # lit, intensity, color per fire

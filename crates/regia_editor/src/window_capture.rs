@@ -69,6 +69,10 @@ pub fn capture_editor_window(
         ctx.set_pixels_per_point(ppp);
         let mut output = ctx.run_ui(raw, |ui| shell.ui(ui, world, None));
         shell.frame_effects(ctx, world);
+        if frame + 1 < frames.max(1) {
+            crate::preview_worker::wait_idle();
+            crate::play_warm::wait_idle();
+        }
         let jobs = ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
         for (id, deltas) in &output.textures_delta.set {
             for delta in deltas {

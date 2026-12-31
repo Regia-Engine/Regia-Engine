@@ -5,6 +5,7 @@
 ```
 regia new <name> [--template blank|first_person|third_person|top_down|quick|net_game] [--path DIR]
 regia editor [PROJECT_DIR] [--headless]  # runs the regia-editor binary on the project; --headless: no window (specs/23 § 2, ADR-2412)
+regia editor --headless --render-job FILE [--level L]   # the supported path-shot host (ADR-16650): renders a .render_job.ron over a level and exits 0 done, 1 not started, 2 bad input, 3 failed, 4 cancelled, 5 no GPU
 regia run [--release] [--dev] [--level L] [--json]   # desktop dev run of launcher; --dev = live asset reload (specs/12 § 8, ADR-126); --level = start in L (REGIA_START_LEVEL, opened after the game's Startup)
 regia preview <asset> [--exit-after-frames N] # windowed standalone asset viewer (M4, specs/12 § 9)
 regia cook --platform <linux|windows|android|macos> [--quality fast|final] [--clean] [--json]     # macos: BC textures like the other desktops (ADR-8821, ADR-8827)
@@ -23,6 +24,8 @@ regia mcp token [--url]               # print the running `regia mcp --http` bea
 regia agent call <method> [json]      # one-off agent-protocol call (scripts, CI)
 regia gen run <name> | verify [<name>] # run / verify generators (specs/23 § 6, ADR-2412; diagnostics ADR-11340)
 regia steam upload --branch <b> [--live]   # steamcmd upload of a --steam package (specs/24)
+regia update --from DIR [--verify-only] [--trust-key KEY|FILE]... [--artifact NAME] [--install-dir DIR] [--json]   # engine self-update from a release folder: minisign-signed SHA256SUMS, then the archive hash, then an atomic swap that keeps the old binaries (§ 7, ADR-15344)
+regia update --rollback | --apply-pending [--install-dir DIR] [--json]   # put the kept version back; put in place binaries a Windows update scheduled because they were in use
 ```
 - Pure Rust; uses `std::process::Command` for cargo, gradle, adb, codesign. Human output by default,
   `--json` for CI/editor integration. As built (ADR-7217): `regia cook` (a plain cook too, not only its
@@ -120,7 +123,10 @@ screen-relative movement, F5/F9 quicksave) `quick` and `net_game` (alias `net-ga
 ### Common steps
 1. `regia cook --platform P --quality final` → paks.
 2. `cargo build --profile shipping -p launcher --target T` (or `-p android` via cargo-ndk).
-3. Assemble output layout, write `build_info.json` (version, git hash if any, engine version, date).
+3. Assemble output layout, write `build_info.json` (version, git hash if any, engine version, date, and the `Regia.toml`
+   keys the running game reads: `startup_level`, `loading_screen`, `boot`, `game`, `runtime`, `game2d`,
+   `render.low_memory_step_down`). A named profile that does not ship `startup_level` writes the first entry level it
+   ships instead (ADR-17809).
 4. Shipping profile: LTO fat, codegen-units 1, `panic = abort`, `debug = "line-tables-only"`,
    `strip = "none"` (cargo does not strip). `regia package` extracts a symbolication artifact into
    `dist/<p>/symbols/` and strips the shipped binary: Linux runs `objcopy --only-keep-debug` to keep
@@ -292,7 +298,8 @@ accepted with a warning. `build_info.json` records
 `signer_subject` and `signer_thumbprint` (SHA-1, uppercase hexadecimal, no separators). `--sign-dry-run`
 prints the sign and verify commands and does not cook. `--sign` on a platform other than Windows fails
 with `windows_sign_platform` before the cook. A missing path or password fails with
-`windows_sign_cert_missing`. A server package signs the server exe and `regia-lobby-hub.exe`.
+`windows_sign_cert_missing`. A server package signs the server exe, `regia-lobby-hub.exe` and, with
+`--with-relay`, `regia-relay.exe`.
 
 ### macOS (Apple Silicon; ADR-8821, ADR-8827)
 Built on a Mac only: any other host gets `package_needs_macos_host` before the cook (the Apple SDK the
@@ -570,7 +577,8 @@ changes, and the defaults are unchanged.
 After the archive (or dir format) is produced, a shipping package audits the generated
 artifact itself: ZIP/APK/AAB, tar, tar.gz and nested `.fpak` containers are read in place up
 to `max_container_depth` (default 3), with the same entry, byte, memory and work budgets,
-and nothing is extracted. Duplicate and traversal names, corrupt or ambiguous records and
+and nothing is extracted. The chunk files of a web page pack are joined and read as the file they
+split (ADR-17446). Duplicate and traversal names, corrupt or ambiguous records and
 over-limit content fail closed; encrypted entries and unsupported containers are listed as
 uninspected and refused under `strict_containers = true`. A pass writes
 `<artifact>.hygiene-receipt.json` beside the artifact (schema `regia.package_hygiene.receipt`
@@ -590,3 +598,340 @@ mean absolute RGB error / 255 against 0.03. Optional Linux syscall tracing obser
 outside AssetServer without a preload library. Every forbidden literal absent from the
 provided dev binary is reported as a dead rule and fails the player proof. Contracts,
 limits and platform requirements: `book/agents/crash-triage.md`, `book/agents/package-parity.md`.
+
+## 7. Launch, load and install-size measuring (ADR-16385)
+
+Status: proposed, not built. Lane SPEEDBARS.
+
+Regia records editor start-up in rounds (`docs/perf-log.md` "Start-up and editor launch": warm launch to first
+viewport picture 2.75 s median on the `third_person` project, the build server under load), has a level-load budget with no
+tool behind it (`docs/perf-budgets.md` `n150.load.sample_level`, tool gap G-01; spec 06 § 4: ≤ 1.5 s desktop, ≤ 4 s
+Android), and measures the shipped game binary (`cargo xtask binary-size`, ADR-3188, a `planned` nightly row). It does
+not measure launch-to-playing, does not track the editor install size, and runs none of these on a schedule. This
+section adds the tools and bars. Every bar records for three releases before it fails anything, and no bar is set
+from another engine's published numbers.
+
+### 7.1 Launch to playing
+
+- **Editor flags.** `regia editor --project P --play-on-start [--exit-after-play-frames N]` opens the project's
+  default level, starts play once the level is loaded, and exits N play frames after the first presented play frame
+  (default 1), saving nothing. With `--timing-stamp PATH` it writes:
+
+```json
+{"format": "launch-timing", "version": 1, "process_start_unix_ms": 0, "window_shown_ms": 0,
+ "level_loaded_ms": 0, "play_started_ms": 0, "first_play_present_ms": 0,
+ "binary": "<path>", "binary_hash": "<blake3>", "project": "<path>", "gpu": "<adapter name>", "cold": false}
+```
+
+  `process_start_unix_ms` is the OS's process start time (Linux `/proc/self/stat` start time; Windows
+  `GetProcessTimes`; macOS `proc_pidinfo`), so time before `main` counts. The other fields are milliseconds after it,
+  from a monotonic clock. The stamp is a measuring output, never read by the engine.
+- **Tool.** `cargo xtask launch-to-play [--project P] [--runs 7] [--cold] [--json] [--check]` runs the editor `runs + 1`
+  times (the first run warms the caches and is dropped), reads the stamps and reports the median and min-max of each
+  interval. `--cold` evicts the binary, its libraries and the project tree from the page cache before each run
+  (`posix_fadvise(POSIX_FADV_DONTNEED)` on every file, no root needed) and empties the engine pipeline cache and the
+  driver shader cache directories it knows; on Windows and macOS, where unprivileged eviction is not available, it
+  reports `cold_unavailable` and records nothing.
+- **Bar (proposed).** Warm launch to first presented play frame, `third_person` template, median of 7: ≤ 3.0 s on the
+  the test machine 5080 and on the test Mac. Cold: recorded only. Starting point: the 2.75 s warm launch to first viewport
+  recorded above plus spec 19's play-start budget. The bar is checked against `docs/ci/launch-baseline.toml` (one row per
+  host and GPU) only after three releases of records.
+
+### 7.2 Level load
+
+- The showcase stamp gains `level_load_wall_ms` (monotonic clock, from the load request to the first frame with every
+  streamed cell of the start region resident), beside the existing fixed-step counts. It is kept out of every
+  determinism hash and golden.
+- `cargo xtask level-load [--level L] [--runs 7] [--json] [--check]` loads the reference level with rendering on (load includes GPU
+  uploads, so a no-render run would under-count) and reports the median. This closes tool
+  gap G-01; `docs/perf-budgets.md` `n150.load.sample_level` gets its tool column.
+- **Bar.** The existing spec 06 § 4 values: ≤ 1.5 s desktop, ≤ 4 s Android (the TEST Pixel 9 Pro). Hosts: the test machine,
+  the test Mac, the TEST Pixel 9 Pro through its device lane.
+
+### 7.3 Install size
+
+- `cargo xtask dist-size [--target T] [--json] [--check] [--update]` builds the editor plus engine distribution
+  archive the release job builds, then reports the archive bytes, the unpacked install-tree bytes, and the 20 largest
+  files. Budgets live in `docs/ci/dist-size.toml` (`format_version = 1`, the same row shape and tolerance rules as
+  `docs/ci/size-budgets.toml`; registered the way that file is).
+- **Bar.** Per target (Linux, Windows; macOS on the Mac): the recorded size + 5 % per release, plus an absolute ceiling
+  set from the first recording and changed only with an ADR. The shipped game keeps ADR-3188's budgets and 3 %
+  tolerance.
+- `cargo xtask binary-size --check` moves from `planned` to an active row in `docs/ci/nightly-jobs.toml`, and
+  `dist-size --check` joins it, both on the build server CPU leg (Linux) and mini-windows (Windows).
+
+### 7.4 Formats, guide, tests
+
+**Frozen format impact.** None of the frozen content formats change. `launch-timing` v1 and `docs/ci/dist-size.toml`
+v1 are new measuring and CI files; if `cargo xtask check-formats` tracks CI files the lane registers both with their
+sample hashes. The showcase stamp gains an optional field (`#[serde(default)]`); if the stamp is a versioned format the
+lane bumps it under spec 12 § 4a.
+
+**Guide pages.** `book/agents/startup-idle.md` gains `launch-to-play` and the stamp; `book/user-guide/binary-size.md`
+gains `dist-size`; `book/agents/perf-budgets.md` links `level-load` from the G-01 row. COVERAGE rows for the new
+editor flags.
+
+**Tests and acceptance.**
+
+1. Unit: the stamp parser and the median/min-max code on fixed inputs; `--cold` on a temp tree evicts every file (read
+   back with `mincore` shows none resident).
+2. Integration: `regia editor --play-on-start --exit-after-play-frames 1 --timing-stamp` on the `third_person`
+   template exits 0 and writes a stamp whose intervals are in order.
+3. Recording: the lane runs `launch-to-play --runs 7` on the test machine and on the test Mac, `level-load --runs 7` on the
+   the test machine, and `dist-size` on Linux, and records the numbers and hosts in `docs/perf-log.md`.
+4. Nightly: both size rows run once on the nightly hosts and report green against the first recording.
+
+**Effort.** One lane, 5–7 h calendar on one work sessions, plus runs on the test machine (about 1 h), mini-windows (about 1 h
+for the Windows dist build) and the test Mac (about 1 h, owed as a Mac check if the Mac is away): editor flags and stamp
+2 h, the three xtask commands 2 h, tests and the nightly rows 1 h, the rest runs and build waits.
+
+## 8. Release trust chain and updates (ADR-15344)
+
+One trust chain covers the engine and editor binaries and the games built with them. Nothing is unpacked or swapped
+before its signature and its hash check pass, and every swap keeps the version it replaced.
+
+### 8.1 What a release publishes
+
+Every engine release publishes, next to its archives (`regia-<tag>-linux-x86_64.tar.gz`,
+`regia-<tag>-windows-x64.zip`, `regia-<tag>-macos-arm64.dmg`):
+- `SHA256SUMS`: one GNU `sha256sum` line per asset, `<64 lowercase hex>  <name>` (a `*` binary marker is accepted).
+- `SHA256SUMS.minisig`: a minisign signature of `SHA256SUMS` in the prehashed mode (Ed25519 over the BLAKE2b-512 of
+  the file, plus a global signature over the signature and its trusted comment). The legacy non-prehashed mode is
+  refused.
+
+The signer key is pinned in the engine (`regia_cli::commands::engine_update::PINNED_RELEASE_KEYS`): at most two keys,
+so a rotation can publish under the new key while builds that pin only the old key are retired. The key is chosen by
+its minisign key id. A signature whose id is not pinned is `wrong_signer`. A signature that names a pinned id but
+does not verify under it is `bad_signature`.
+
+**Maintainer step.** Generating and keeping the private key is the release owner's job and is never done by the engine,
+its tests or an agent. Make the key with the stock `minisign -G` on an offline machine, keep the secret key
+password-protected and out of every repository, sign each release with `minisign -Sm SHA256SUMS`, and put the public
+key line into `PINNED_RELEASE_KEYS` through a reviewed change. `book/user-guide/release-signing.md` is the checklist.
+Until a key is pinned, every update needs `--trust-key`. Tests sign with a throwaway key made from a fixed seed
+(`regia_update::sums::test_signer`, feature `test-support`).
+
+### 8.2 Verify before anything changes
+
+`regia_update::sums::verify(sums, signature, signers)`:
+1. Bounds: `SHA256SUMS` ≤ 1 MiB, the signature ≤ 4 KiB, at most 4096 lines, at most two signers.
+2. Reads the key id from the signature and picks the pinned signer with that id.
+3. Checks the signature and the global signature. Only then is a single line of `SHA256SUMS` parsed.
+4. Parses strictly. Each line is UTF-8, CRLF is tolerated and blank lines are skipped. The name is one plain file
+   name that every host accepts (no separator, no `..`, no Windows-reserved character, no control character, no
+   trailing dot or space, at most 255 bytes). A malformed, unsafe or repeated name refuses the whole file
+   (`bad_sums`).
+
+`SignedSums::check_file(name, path)` streams the file's SHA-256 and compares it with the signed line. A changed file
+and a cut-short download both fail as `hash_mismatch`. A name the file does not list is `not_listed`.
+
+### 8.3 Atomic swap with rollback (`regia_update::replace`)
+
+On Windows `Replacer::new` and `Install::new` turn `root` into its verbatim form (`\\?\C:\...`) once, and every path
+of the check, the staging, the swap and the rollback is derived from that form. An install path longer than
+`MAX_PATH`, or one with a name the plain form would normalize, is therefore written where it was checked (ADR-16830).
+Files are read through `regia_core::regular_file`, so a pipe or a device in the place of a file is an error and not a
+wait.
+
+`Replacer::new(root, work_dir)` replaces named files in `root` and uses `root/<work_dir>/` (the engine uses
+`.regia-update/`) for `incoming/`, `previous/`, `pending/`, `failed/` and the `journal.json`, `previous.json` and
+`pending.json` records.
+1. **Stage**: each new file is copied to `incoming/<name>.part`, synced, re-hashed against the expected SHA-256
+   (a mismatch stops here with nothing in `root` touched), marked executable where asked, then renamed into place.
+2. **Journal**: `journal.json` is written and synced before the first rename. A run that is cut off is undone by the
+   next `Replacer` call (`recover`). A damaged journal is set aside as `journal.json.bad` and reported, never guessed at.
+3. **Swap per file**:
+   - Unix: hard-link the live file into `previous/`, then rename the staged copy over the live name. The live name
+     is never missing, and a running binary keeps its inode.
+   - Windows: rename the live file into `previous/` (Windows allows that for a running image), then rename the
+     staged copy onto the now free name. A file still at the live name is never renamed onto or written over.
+     When the move aside is refused (sharing violation or access denied: another process holds the file open
+     without delete sharing), the staged copy moves to `pending/` and is recorded in `pending.json`.
+     `apply_pending` re-hashes and swaps it at a later start (`regia update --apply-pending`).
+   - Any other failure undoes the files already swapped and reports `swap_failed`, or `swap_failed_unrecovered`
+     when the undo itself fails.
+4. **Keep**: `previous.json` records the versions (`from`, `to`) and, per file, whether an old copy existed and
+   whether the new one is still scheduled. `roll_back` moves each new file to `failed/` and the kept one back (a file
+   that was new is removed, a still-scheduled copy is dropped) and then deletes the record, so a second rollback is
+   `no_previous`. The next update replaces the kept version. Old Windows images in `previous/` are deleted then,
+   once nothing runs them.
+
+The Windows rules are a pure function of the host kind (`plan`, `when_refused`). `Replacer::with_host(Host::Windows)`
+runs them on any machine, and the unit tests cover a running binary, a refused move aside and its later apply, a
+failure part way and a cut-off swap on both host kinds.
+
+### 8.4 `regia update` for the engine
+
+`regia update --from DIR` verifies `DIR/SHA256SUMS` and its signature, then picks the archive. That is `--artifact
+NAME`, or else the one entry ending `-linux-x86_64.tar.gz` (Linux x86-64) or `-windows-x64.zip` (Windows x86-64).
+`--verify-only` stops after the hash check and writes nothing. Otherwise the archive is first copied into the work
+folder and that copy is hashed, so the file that passed the check is the file unpacked. It is unpacked with the safe
+unpacker (`regia_update::archive`) into the work folder, and `regia` and `regia-editor` (with the platform's
+executable suffix, at the top of the archive or in its one top folder) are swapped into the folder of the running
+`regia` (`--install-dir` overrides it). `--rollback` puts the kept version back. With no flag, `regia update` prints
+the kept version, anything scheduled and whether a key is pinned. `--json` prints one object (`ok`, or `ok: false`
+with `error: {code, message}`) and shows the install folder in its plain spelling. A device name as `--install-dir` is
+`bad_install_dir`. The codes are listed in `book/agents/engine-update.md`. macOS installs from the
+`.dmg` and does not update an app bundle in place: `regia update --from DIR --artifact <name>.dmg --verify-only`
+checks a downloaded dmg.
+
+### 8.5 Exported games
+
+A game's self-updater (`regia_update::Install`, ADR-14442, ADR-14850) uses the same order with its own trust root.
+The game pins one or two Ed25519 keys and a signing context (`Trust`). The release manifest is verified before it is
+parsed. `Http::download` checks the size and SHA-256 that the signed manifest names before it returns. The archive
+is unpacked into staging. The journaled swap keeps `previous/` for rollback and marks a failed version bad. A game
+release may also publish a signed `SHA256SUMS` for players who download by hand. `regia update --from DIR
+--verify-only --trust-key <the game's minisign key> --artifact <archive>` checks it. The engine
+path reads a folder the user downloaded: over the network the engine reads only the signed list (`regia update
+--check-url`, § 10.3), never an archive.
+
+## 9. Release evidence, check states and pinned downloads (ADR-16774)
+
+### 9.1 Release evidence
+
+`release-scenarios.toml` (`release_scenarios = 1`) is the catalog: named release scenarios, each with the inputs it
+needs pinned by SHA-256. `release-evidence.json` (format `release-evidence` v1, `docs/formats/release-evidence.md`)
+lies in the release directory and records, per scenario, pass or fail, the fixtures it used and the release files it
+ran against, each with its SHA-256. `regia_release_chunks::release_checksum` is the only function that computes the
+digests of the manifests, the evidence and the check.
+
+`regia release evidence record` writes a result after hashing the fixtures against the catalog and the files against
+the listing. The listing is every release manifest in the directory plus `SHA256SUMS`. A result for another tag or
+commit is dropped, not kept beside the new one. `regia release evidence check` refuses a release when
+
+- a catalog scenario has no result, or a failed one;
+- the evidence is for another tag or commit, or for other fixtures than the catalog pins;
+- a recorded digest is not the listed digest, or the file on disk has another one;
+- a listed file was in no scenario's run.
+
+`regia release upload` runs the check before it contacts a backend. Without a catalog it says that nothing was
+checked, and `--require-evidence` refuses. A publish script that uploads on its own runs
+`regia release evidence check` between writing `SHA256SUMS` (§ 8.1) and its first upload. The evidence is not signed:
+it binds results to files, and § 8 proves who published the files. The agent method `release.evidence` is the check.
+
+### 9.2 Doctor check states
+
+A `regia doctor` check that ran ends as pass (`ok`, or `warn` with advice) or `fail`. A check that could not run is
+`incomplete`, with its own tag in the text (`????`), its own status and list in the JSON, and exit code 3 when nothing
+failed. It is never counted as a pass. A check the asked platforms do not need carries `required: false` and does not
+decide the outcome. Codes and exit codes: `book/agents/doctor.md`.
+
+### 9.3 Pinned digests of build-time downloads
+
+`crates/regia_pins/pins/native-pins.sha256` lists the SHA-256 of every file that a build script or `cargo xtask`
+takes from outside the repository and then links or tests with. `cargo xtask fetch-test-assets` checks each download
+and each cached file, and keeps none that differs. The build script of `regia_dlss` (feature `sdk`) checks the vendor
+library before it is linked: a mismatch fails the build; an SDK version the list does not name is a build warning,
+because the user supplies that SDK. A build uses no network for the check.
+
+The list is checked against a sigstore bundle under a compiled trust root (`regia_pins::SIGNER`). The certificate
+must chain to the pinned authority and have been valid for code signing at the time the pinned transparency log
+recorded; the log's signature must cover this list's digest, signature and certificate; and the identity and its
+issuer must be the pinned ones. A changed list, another root or a missing bundle is an error, and no file is accepted.
+The check does not read the certificate transparency timestamp in the certificate or the log's inclusion proof.
+
+**Maintainer step.** Signing needs the release owner's identity and is never done by the engine, its tests or an agent.
+Until it is done `SIGNER` is `None`: the digests are enforced, the list has no signature, and `fetch-test-assets` says
+so. To turn the signature check on:
+
+1. Review the list, then sign the exact bytes of `native-pins.sha256` with a sigstore client. The bundle must be the
+   JSON sigstore bundle (v0.1 to v0.3) with the signing certificate, a `hashedrekord` log entry and its signed entry
+   timestamp (`inclusionPromise`). A bundle that carries only an RFC 3161 timestamp is refused.
+2. Take `trusted_root.json` from the sigstore client's verified trust-root update, not from a web page.
+3. Commit both beside the list, and set `SIGNER` to `PinnedSigner { trusted_root: include_str!(..), bundle:
+   Some(include_str!(..)), identity: .., issuer: .. }`, where `identity` is the email address or workflow URI in the
+   certificate and `issuer` is the identity provider's URL. Both become public with the signature.
+4. Run `cargo test -p regia_pins`. `the_committed_list_opens_with_the_compiled_signer` checks the real bundle.
+
+Every later change of the list needs a new bundle in the same commit, or every use of the list fails.
+
+## 10. Program starts, CI supply and published files (ADR-16852)
+
+### 10.1 How shipped code starts programs
+
+- By full path. `regia_core::program::command("git")` finds the name in the absolute folders of `PATH`; relative and
+  empty entries are skipped, so the current folder is never searched. `command_at` takes a path or a name from a
+  setting. `system_program` gives a tool in the Windows system folder.
+- Never through a script host (`sh -c`, `cmd /c`, PowerShell, a `.bat` or `.cmd` file). Arguments are passed as
+  separate values.
+- `cargo xtask check-process-starts` reads `crates/*/src` without tests. Rules: `bare-name`, `script-host`,
+  `script-line`. `docs/ci/process-starts.toml` holds the crates that never ship and the starts that must stay, each with
+  a reason. An unused row fails the check. Starts of a variable the file does not bind to a literal are counted in the
+  summary line, not judged.
+
+### 10.2 CI downloads and installer scripts
+
+`cargo xtask check-supply` reads `.github`, `docs/ci`, `scripts` and `tools` for downloads, and also the asset, crate and
+packaging folders for installer definitions. Rules:
+
+- `unpinned-download`: a step downloads a file and does not compare it with a SHA-256 written in the same step;
+- `piped-download`: a download goes straight into another program;
+- `installer-script`: an installer with a script action (custom action, run section, package script), or a shell script
+  written by engine code.
+
+`docs/ci/supply.toml` holds the exceptions with reasons. Both checks run in `cargo xtask preflight` and in CI.
+
+### 10.3 Digest-named files and generations
+
+**Published files.** `regia_update::published` names a file `<sha256><extension>`. `read_list` and `fetch_list` verify the
+signed `SHA256SUMS` (§ 8.2), then refuse a list that gives a digest-shaped name another digest. `check_object` and
+`check_folder` refuse a file whose content is not the digest in its name (`name_not_digest`). A folder may hold a listed
+file under either name.
+
+**Generations.** `regia update --from DIR --generations ROOT` verifies as in § 8.4 and then:
+
+1. takes `ROOT/lock` (a second run answers `busy`);
+2. copies the archive to `ROOT/download.part` and hashes that copy;
+3. unpacks it into `ROOT/generations/<sha256>.staged/`, checks that `regia` is there, and flushes files and folders;
+4. renames the folder to `ROOT/generations/<sha256>/`;
+5. replaces `ROOT/current.json` with one rename. This is the only switch.
+
+A run stopped before step 5 leaves the old generation current and untouched; the next install clears the rest. After
+the switch the current and the previous generation stay and older ones are removed. `--generations ROOT --rollback`
+points back at the previous one. `--generations ROOT` alone reports. `current.json` (format 1) holds `current` and
+`previous`, each with `id` (the SHA-256) and `name`. A launcher takes the folder from `current_dir` in the JSON report.
+
+**The list of a release site (PROVISIONAL).** `regia update --check-url URL` fetches `URL/SHA256SUMS` and
+`URL/SHA256SUMS.minisig` and verifies them. It requests nothing else and downloads no archive, because the list has no
+file sizes to bound a download with. It also cannot tell an old signed list from the newest one.
+
+The agent method `release.published_check { dir, trust_keys }` makes the checks of this section over a folder.
+
+## 11. Command-line conventions and the gate's job image (ADR-16920)
+
+### 11.1 Exit codes and arguments
+
+- 0: the command did what it was asked. 1: it ran and failed. 2: the command line was refused and nothing ran.
+- An unknown command or flag is refused with 2, a message on stderr and an empty stdout. No command ignores one.
+- A command with more codes has a row in `regia_project_upgrade::cli_reference::COMMAND_EXIT_CODES`.
+
+### 11.2 One console
+
+Commands write through `regia_project_upgrade::console`, whose `println!` family replaces the standard one in the CLI. In a
+normal run the text goes to the process's streams at once. `console::capture(out, err, body)` sends it to the two given
+writers, and child processes started through `process::status` go there too. The tests run every command this way:
+`run(args, out, err) -> ExitCode`.
+
+Not captured: `regia editor` (it hands the process over), the protocol streams of `regia mcp` and `agent --stdio`, and
+children that are started with inherited streams (the download of `regia bench`, the processes of `regia server`).
+
+### 11.3 Completions and the command reference
+
+`regia completions <bash|zsh|fish|powershell|elvish>` prints the script made from the parser. `cli_commands.json` is the
+parser's command list (words, usage, flags) as committed data; a test fails when it differs from the parser. The agent
+method `cli.commands { command? }` answers from it. `regia package parity` reads its own arguments, so its row is
+written by hand and tested against what it accepts.
+
+### 11.4 MPL sources
+
+`cargo xtask check-mpl` fails on MPL source from another project: a file with the MPL notice text, an MPL file with a
+copyright holder's name, an MPL package under `vendor/` or behind `[patch]`, and an MPL dependency without a review row in
+`docs/03-workspace-and-dependencies.md` § 4f. It cannot recognize copied code whose header was removed.
+
+### 11.5 The gate's job image
+
+`tools/ci-runner/Containerfile` defines the environment of the gate's Linux jobs for the private farm and gate hosts: the
+packages the workflows install, the pinned toolchain and the cargo tools. The base image is pinned by digest and every
+download by SHA-256; `check-supply` reads container definitions and has the rule `unpinned-image`. No workflow uses the
+image, it holds no runner agent and no secret, and it is left out of the public export.

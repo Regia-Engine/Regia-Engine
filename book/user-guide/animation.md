@@ -203,13 +203,16 @@ grab a ledge).
 
 ### Full-body IK and hand grips as graph nodes
 
-`.animgraph.ron` v5 (ADR-10498) adds two graph nodes. `FullBodyIk` moves several end effectors at
-once: hands, feet, the head. Each effector is a chain from `root` down to `tip`, with a `target`
-(a vec3 parameter or a socket), an optional `pole` and an optional `weight_param`. Chains may share
-joints, such as two arms rooted at the spine. Each pass solves every effector's chain in list order,
-and the node stops once every tip is within `tolerance` or after `passes` passes (default 4, at most
-32). When goals conflict, the effector listed last wins the shared joints. An effector weight below
-1 moves the goal toward where the inner graph left the tip, so 0.5 reaches halfway.
+`.animgraph.ron` v5 (ADR-10498, ADR-16563) adds two graph nodes. `FullBodyIk` moves several end
+effectors at once: hands, feet, the head. Each effector is a chain from `root` down to `tip`, with
+a `target` (a vec3 parameter or a socket), an optional `pole` and an optional `weight_param`.
+Chains may share joints, such as two arms rooted at the spine or pelvis. Each pass solves all live
+effectors in canonical order (independent of list order), stopping once every tip is within
+`tolerance` or after `passes` passes (default 4, at most 32). When chains share rotating joints and
+their goals conflict, the solver settles on a weighted sub-base centroid and `so(3)` rotation
+compromise (symmetric for equal weights) instead of letting the last-listed effector win. An
+effector weight below 1 moves the goal toward where the inner graph left the tip (so 0.5 reaches
+halfway) and weights that effector's share of any shared-joint compromise.
 
 `HandGrip` puts a hand on a grip carried by another joint, such as a rifle's foregrip or the other
 hand on a two-handed sword. The grip frame is the `attach` joint's transform times `offset` and
@@ -298,11 +301,22 @@ fn planted_walks(source: &Skeleton, target: &Skeleton, clips: &[AnimationClip]) 
 }
 ```
 
-A `.retarget.ron` setup saves the goals in its `ik_goals` list (format v2; see
+A `.retarget.ron` setup saves the goals in its `ik_goals` list (see
 `docs/formats/retarget-ron.md`). The editor's Retarget panel has a goals list with role pickers and
 a toggle that previews the bake with its goals. `Retargeter::check` and `anim.retarget_check`
 report each goal's residual and the planted slide. See
 [Retargeting in the editor](../agents/retargeting.md).
+
+Two more options change how a clip is retargeted:
+
+- `RetargetOptions::solver`: `RetargetSolver::WholeBody` solves the hips and the joints together, so that the hands
+  and feet reach the source's places, scaled to the target. The default, `Transfer`, copies bone directions.
+- `RetargetOptions::foot_plant`: hold each foot where it lands. A clip without foot marks gets its contacts from the
+  height and speed of the feet.
+
+The result is an ordinary clip. For poses that arrive while the game runs, use `LiveRetargeter`: push a source pose
+each frame and get the target's pose back. It lags by one frame with foot planting and by none without. See
+[Retarget live poses](../agents/retarget-crowds.md#retarget-live-poses).
 
 ## Root motion on characters
 
@@ -441,7 +455,8 @@ The pose stays in the editor; it is not written into the level. Agent details ar
 ## Spring bones
 
 Hair, tails, antennae and cloth strips can move on their own after the animation: add `SpringBones` with a
-`.spring.ron` setup (chains of joints, stiffness, damping, gravity, body colliders). See
+`.spring.ron` setup (chains of joints, stiffness, damping, gravity, body colliders). A chain can also be tuned in
+swings per second and a damping ratio, may stretch, and can be kicked by a hit or a landing. See
 [Spring bones](../agents/spring-bones.md) and `docs/formats/spring-ron.md`.
 
 ## Foot contact curves

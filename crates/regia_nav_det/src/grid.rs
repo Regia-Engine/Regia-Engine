@@ -138,9 +138,48 @@ pub enum GridError {
         /// Cells in the grid.
         cells: usize,
     },
+    /// More simultaneous cost overlays than [`MAX_OVERLAYS`].
+    #[error("{0} cost overlays: at most {MAX_OVERLAYS}")]
+    TooManyOverlays(usize),
     /// A paint polygon with fewer than 3 vertices or no area.
     #[error("paint polygon with {0} vertices has no area")]
     BadPolygon(usize),
+    /// [`StepRule::MaxRise`] limits must be zero or positive centimeters.
+    #[error("step rule limits must be >= 0 cm (up {up_cm}, down {down_cm})")]
+    BadStepLimit {
+        /// Maximum climb, centimeters.
+        up_cm: i32,
+        /// Maximum drop, centimeters.
+        down_cm: i32,
+    },
+    /// A directed link is off the grid, a self-link, a zero cost, or a duplicate.
+    #[error("directed link {from} -> {to} cost {cost} is not usable on {cells} cells")]
+    BadDirectedLink {
+        /// Source cell.
+        from: u32,
+        /// Destination cell.
+        to: u32,
+        /// The cost the host passed.
+        cost: u32,
+        /// Cells in the grid.
+        cells: usize,
+    },
+    /// A cell index is outside the grid.
+    #[error("cell {cell} is outside the grid ({cells} cells)")]
+    CellOutOfRange {
+        /// The index.
+        cell: u32,
+        /// Cells in the grid.
+        cells: usize,
+    },
+    /// A dynamic blocked-cell mask whose length is not the grid's cell count.
+    #[error("dynamic mask has {got} entries, the grid has {cells} cells")]
+    DynamicMaskLength {
+        /// Entries in the mask.
+        got: usize,
+        /// Cells in the grid.
+        cells: usize,
+    },
 }
 
 /// Movement class: slope limits as rise over run.
@@ -222,6 +261,14 @@ pub struct SizeClass {
 }
 
 impl SizeClass {
+    /// Bytes of one clearance layer: one `u8` per cell, the count of inflated obstacles covering it.
+    ///
+    /// A grid stores one layer per [`SizeClass`] in [`GridSettings::size_classes`]. A query reads the
+    /// layer of the profile's size class ([`NavGrid::clearance_layer`]).
+    pub const fn layer_bytes(cells: usize) -> usize {
+        cells
+    }
+
     /// People on foot (radius up to 1.5 m, 1 m inflation).
     pub const SMALL: SizeClass = SizeClass {
         inflate_m: 1.0,
@@ -749,6 +796,117 @@ impl GroundKey {
     }
 }
 
+/// One directed step examined while a grid is built.
+///
+/// Heights are centimeters, half away from zero (`(meters * 100).round()`), the same rounding as
+/// [`Stamp::from_world`]. `rise_cm` is the destination height minus the source height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepSample {
+    /// Index into [`GridSettings::move_classes`].
+    pub move_class: usize,
+    /// Source column.
+    pub from_x: usize,
+    /// Source row.
+    pub from_z: usize,
+    /// Destination column.
+    pub to_x: usize,
+    /// Destination row.
+    pub to_z: usize,
+    /// Column step, `-1`, `0` or `1`.
+    pub dx: i32,
+    /// Row step, `-1`, `0` or `1`.
+    pub dz: i32,
+    /// Destination height minus source height, centimeters.
+    pub rise_cm: i32,
+}
+
+/// Which neighbor steps [`NavStatic::build_with`] bakes into the edge mask.
+///
+/// The mask is per source cell and per direction, so a step can be open one way and closed the
+/// other. [`StepRule::SlopeCliff`] is what [`NavStatic::build`] bakes. The rule runs once per
+/// directed neighbor at build time; searches then read the mask.
+pub enum StepRule<'a> {
+    /// `|destination - source| <= cliff * run`, symmetric. `cliff` is the movement class limit.
+    SlopeCliff,
+    /// Signed rise in centimeters. A step is open when `rise_cm <= up_cm` and
+    /// `rise_cm >= -down_cm`. Both limits are zero or positive.
+    MaxRise {
+        /// Maximum climb, centimeters.
+        up_cm: i32,
+        /// Maximum drop, centimeters.
+        down_cm: i32,
+    },
+    /// Host predicate, called once per directed 8-neighbor at build. Return true to open that
+    /// edge. The predicate must be a pure function of [`StepSample`]: every peer bakes the same mask.
+    Predicate(&'a dyn Fn(StepSample) -> bool),
+}
+
+/// One cell examined while a grid's terrain cost is baked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CostSample {
+    /// Index into [`GridSettings::move_classes`].
+    pub move_class: usize,
+    /// Column.
+    pub x: usize,
+    /// Row.
+    pub z: usize,
+    /// Cell index `z * width + x`.
+    pub cell: u32,
+    /// Ground height, centimeters, half away from zero. `0` when the canvas is flat.
+    pub height_cm: i32,
+}
+
+/// How [`NavStatic::build_with`] bakes the per-cell terrain cost.
+///
+/// The value is stored as a `u8` and searches read it as an integer. `0` blocks the cell.
+/// [`CostRule::Slope`] is what [`NavStatic::build`] bakes.
+pub enum CostRule<'a> {
+    /// The movement class's slope cost ([`MoveClass::cost`]).
+    Slope,
+    /// Host cost, called once per cell per movement class at build. `0` blocks the cell. Values
+    /// above 255 are stored as 255. The function must be pure: every peer bakes the same table.
+    PerCell(&'a dyn Fn(CostSample) -> u32),
+}
+
+/// Meters to centimeters, half away from zero.
+#[inline]
+pub fn meters_to_cm(meters: f32) -> i32 {
+    let cm = meters * 100.0;
+    let limited = if cm > SHAPE_LIMIT_CM as f32 {
+        SHAPE_LIMIT_CM as f32
+    } else if cm < -(SHAPE_LIMIT_CM as f32) {
+        -(SHAPE_LIMIT_CM as f32)
+    } else {
+        cm
+    };
+    limited.round() as i32
+}
+
+/// Store a host cost: 0 blocks, and anything above 255 is 255.
+#[inline]
+fn baked_cost(raw: u32) -> u8 {
+    if raw == 0 {
+        0
+    } else if raw > 255 {
+        255
+    } else {
+        raw as u8
+    }
+}
+
+/// Destination height minus source height, in centimeters, saturated to `i32`.
+#[inline]
+fn signed_rise_cm(from_m: f32, to_m: f32) -> i32 {
+    let rise = i64::from(meters_to_cm(to_m)) - i64::from(meters_to_cm(from_m));
+    if rise > i64::from(i32::MAX) {
+        i32::MAX
+    } else if rise < i64::from(i32::MIN) {
+        i32::MIN
+    } else {
+        rise as i32
+    }
+}
+
 /// The terrain half: built once per map, shared between clones of the grid.
 ///
 /// Rectangular maps are supported: `width` cells per row (X), `height` rows (Z), one cell size on
@@ -799,6 +957,36 @@ impl NavStatic {
         declared: Option<[f32; 2]>,
         settings: Arc<GridSettings>,
     ) -> Result<NavStatic, GridError> {
+        Self::build_with(
+            ground,
+            declared,
+            settings,
+            &StepRule::SlopeCliff,
+            &CostRule::Slope,
+        )
+    }
+
+    /// Build with a host step rule and a per-cell cost, both applied once here.
+    ///
+    /// [`StepRule::SlopeCliff`] and [`CostRule::Slope`] are what [`Self::build`] and [`Self::build_sized`]
+    /// bake, and they produce the same cost and edge bytes. A [`StepRule::MaxRise`] with a negative
+    /// limit returns [`GridError::BadStepLimit`] and builds nothing. Searches read the baked tables;
+    /// they do not call the rule again.
+    pub fn build_with(
+        ground: Option<&dyn GridGround>,
+        declared: Option<[f32; 2]>,
+        settings: Arc<GridSettings>,
+        step: &StepRule<'_>,
+        cost_rule: &CostRule<'_>,
+    ) -> Result<NavStatic, GridError> {
+        if let StepRule::MaxRise { up_cm, down_cm } = step
+            && (*up_cm < 0 || *down_cm < 0)
+        {
+            return Err(GridError::BadStepLimit {
+                up_cm: *up_cm,
+                down_cm: *down_cm,
+            });
+        }
         settings.validate()?;
         if let Some(t) = ground {
             let (cols, rows, spacing) = (t.cols(), t.rows(), t.spacing());
@@ -861,11 +1049,19 @@ impl NavStatic {
                 }
             }
             for (t, class) in settings.move_classes.iter().enumerate() {
-                let hard = class.cliff;
                 for z in 0..height {
                     for x in 0..width {
                         let i = z * width + x;
-                        cost[t][i] = class.cost(steep[i]);
+                        cost[t][i] = match cost_rule {
+                            CostRule::Slope => class.cost(steep[i]),
+                            CostRule::PerCell(cost_of) => baked_cost(cost_of(CostSample {
+                                move_class: t,
+                                x,
+                                z,
+                                cell: i as u32,
+                                height_cm: meters_to_cm(heights[i]),
+                            })),
+                        };
                         let mut mask = 0u8;
                         for (k, (dx, dz)) in NEIGHBOURS_8.iter().enumerate() {
                             let nx = x as i32 + dx;
@@ -873,13 +1069,83 @@ impl NavStatic {
                             if nx < 0 || nz < 0 || nx >= width as i32 || nz >= height as i32 {
                                 continue;
                             }
-                            let run = if *dx != 0 && *dz != 0 { diag } else { cell_m };
-                            let rise = (heights[nz as usize * width + nx as usize] - heights[i]).abs();
-                            if rise <= hard * run {
+                            let ni = nz as usize * width + nx as usize;
+                            let open = match step {
+                                StepRule::SlopeCliff => {
+                                    let hard = class.cliff;
+                                    let run = if *dx != 0 && *dz != 0 { diag } else { cell_m };
+                                    let rise = (heights[ni] - heights[i]).abs();
+                                    rise <= hard * run
+                                }
+                                StepRule::MaxRise { up_cm, down_cm } => {
+                                    let rise = i64::from(meters_to_cm(heights[ni]))
+                                        - i64::from(meters_to_cm(heights[i]));
+                                    rise <= i64::from(*up_cm) && rise >= -i64::from(*down_cm)
+                                }
+                                StepRule::Predicate(allow) => allow(StepSample {
+                                    move_class: t,
+                                    from_x: x,
+                                    from_z: z,
+                                    to_x: nx as usize,
+                                    to_z: nz as usize,
+                                    dx: *dx,
+                                    dz: *dz,
+                                    rise_cm: signed_rise_cm(heights[i], heights[ni]),
+                                }),
+                            };
+                            if open {
                                 mask |= 1 << k;
                             }
                         }
                         edges[t][i] = mask;
+                    }
+                }
+            }
+        } else {
+            // A flat canvas has no rise. Slope and MaxRise keep the open defaults above.
+            // A predicate and a per-cell cost can still close edges and cells.
+            if let CostRule::PerCell(cost_of) = cost_rule {
+                for (t, cost_layer) in cost.iter_mut().enumerate().take(classes) {
+                    for z in 0..height {
+                        for x in 0..width {
+                            let i = z * width + x;
+                            cost_layer[i] = baked_cost(cost_of(CostSample {
+                                move_class: t,
+                                x,
+                                z,
+                                cell: i as u32,
+                                height_cm: 0,
+                            }));
+                        }
+                    }
+                }
+            }
+            if let StepRule::Predicate(allow) = step {
+                for (t, edge_layer) in edges.iter_mut().enumerate().take(classes) {
+                    for z in 0..height {
+                        for x in 0..width {
+                            let mut mask = 0u8;
+                            for (k, (dx, dz)) in NEIGHBOURS_8.iter().enumerate() {
+                                let nx = x as i32 + dx;
+                                let nz = z as i32 + dz;
+                                if nx < 0 || nz < 0 || nx >= width as i32 || nz >= height as i32 {
+                                    continue;
+                                }
+                                if allow(StepSample {
+                                    move_class: t,
+                                    from_x: x,
+                                    from_z: z,
+                                    to_x: nx as usize,
+                                    to_z: nz as usize,
+                                    dx: *dx,
+                                    dz: *dz,
+                                    rise_cm: 0,
+                                }) {
+                                    mask |= 1 << k;
+                                }
+                            }
+                            edge_layer[z * width + x] = mask;
+                        }
                     }
                 }
             }
@@ -1249,6 +1515,10 @@ pub enum PaintRegion {
     Polygon(Vec<[i32; 2]>),
 }
 
+/// Most simultaneous [`CostOverlay`] slots one [`NavGrid`] holds. The bound keeps the cost of one
+/// step inside `u32` with every slot at `u16::MAX`.
+pub const MAX_OVERLAYS: usize = 64;
+
 /// Extra cost per cell on top of terrain and area costs, for the profiles in `profiles`: a threat
 /// map, a danger zone, congestion. A game rewrites it per tick or per cadence and hands it to
 /// [`NavGrid::set_overlay`]. Additive in cost units (flat ground costs [`COST_FLAT`] = 10); it
@@ -1283,6 +1553,20 @@ pub struct StampSync {
     /// Clusters that were relabeled, ascending (`cz * clusters_x + cx`). Routes through them need
     /// a re-plan.
     pub dirty_clusters: Vec<u32>,
+}
+
+/// One directed step the host adds on top of the 8-neighbor mask: a drop, a ramp, or a one-way gate.
+///
+/// Search walks `from` to `to` at `cost` (tenths of a cell, at least 1) and does not walk it back
+/// unless another link says so. The link does not have to be a neighbor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectedLink {
+    /// Source cell.
+    pub from: u32,
+    /// Destination cell.
+    pub to: u32,
+    /// Step cost, at least 1. Not scaled by the destination's terrain cost.
+    pub cost: u32,
 }
 
 /// Terrain plus live obstacles. Cloned with the sim state.
@@ -1324,8 +1608,8 @@ pub struct NavGrid {
     area: Arc<Vec<u8>>,
     /// Per profile index, per area id: the cost scale in percent, 0 when the area blocks the profile.
     area_pct: Arc<Vec<u16>>,
-    /// The dynamic cost overlay ([`Self::set_overlay`]).
-    overlay: Option<Arc<CostOverlay>>,
+    /// Dynamic cost overlays sorted by slot id ([`Self::set_overlay`], [`Self::set_overlay_slot`]).
+    overlays: Vec<(u32, Arc<CostOverlay>)>,
     /// Scratch of the stamp syncs: per cluster, touched this sync.
     sync_dirty: Vec<bool>,
     /// Clusters the last changing sync relabeled, ascending.
@@ -1334,6 +1618,14 @@ pub struct NavGrid {
     poly_scratch: Vec<[i64; 2]>,
     /// Scratch stack of the cluster flood (`cluster_cells^2` entries once warm).
     flood_stack: Vec<(u8, u8)>,
+    /// Directed links, sorted by `(from, to)`. Empty when the host has added none.
+    links: Vec<DirectedLink>,
+    /// Dynamic blocked cells (1 = blocked). Empty means the host has not set a mask.
+    dynamic_blocked: Vec<u8>,
+    /// Advanced each time a dynamic cell flips. Not part of [`Self::state_hash`].
+    mask_clock: u32,
+    /// [`Self::mask_clock`] at the cell's last flip. Empty until the first flip.
+    cell_mask_gen: Vec<u32>,
 }
 
 /// One profile's cost inputs, borrowed field by field so a relabel can write labels meanwhile.
@@ -1343,13 +1635,16 @@ struct CostView<'a> {
     area: &'a [u8],
     /// This profile's row of the area table (percent, 0 = blocked).
     pct: &'a [u16],
-    /// The overlay's cells when it applies to this profile.
-    overlay: Option<&'a [u16]>,
+    /// The profile whose matching overlays are summed.
+    profile: Profile,
+    /// Active cost overlays sorted by slot id.
+    overlays: &'a [(u32, Arc<CostOverlay>)],
 }
 
 impl CostView<'_> {
     /// The cell's cost before obstacles, closed and excluded cells: 0 when the terrain or the area
-    /// blocks it, else terrain scaled by the area's percent (half up, at least 1) plus the overlay.
+    /// blocks it, else terrain scaled by the area's percent (half up, at least 1) plus the sum of
+    /// every matching cost overlay.
     #[inline]
     fn cost(&self, i: usize) -> u32 {
         let t = u32::from(self.terrain[i]);
@@ -1366,8 +1661,12 @@ impl CostView<'_> {
                 c = ((t * pct + 50) / 100).max(1);
             }
         }
-        if let Some(extra) = self.overlay {
-            c += u32::from(extra[i]);
+        if !self.overlays.is_empty() {
+            for (_, ov) in self.overlays {
+                if ov.profiles.contains(self.profile) {
+                    c = c.saturating_add(u32::from(ov.cells[i]));
+                }
+            }
         }
         c
     }
@@ -1464,7 +1763,7 @@ impl NavGrid {
             shapes: Vec::new(),
             area: Arc::new(Vec::new()),
             area_pct: Arc::new(area_pct),
-            overlay: None,
+            overlays: Vec::new(),
             sync_dirty: vec![false; clusters_x * clusters_z],
             dirty_clusters: Vec::new(),
             poly_scratch: Vec::new(),
@@ -1484,6 +1783,10 @@ impl NavGrid {
             shift: cluster.trailing_zeros(),
             generation: 0,
             cluster_gen: vec![0; clusters_x * clusters_z],
+            links: Vec::new(),
+            dynamic_blocked: Vec::new(),
+            mask_clock: 0,
+            cell_mask_gen: Vec::new(),
         };
         for c in 0..clusters_x * clusters_z {
             grid.relabel_cluster(c);
@@ -1663,7 +1966,9 @@ impl NavGrid {
 
     #[inline]
     fn open_mask(&self, i: usize) -> bool {
-        (self.closed.is_empty() || self.closed[i] == 0) && self.excluded[i] == 0
+        (self.closed.is_empty() || self.closed[i] == 0)
+            && self.excluded[i] == 0
+            && (self.dynamic_blocked.is_empty() || self.dynamic_blocked[i] == 0)
     }
 
     /// True unless the cell's area ([`Self::paint_area`]) blocks the profile (by index).
@@ -1683,7 +1988,8 @@ impl NavGrid {
             terrain: &self.stat.cost[m],
             area: &self.area,
             pct: &self.area_pct[pi * stride..(pi + 1) * stride],
-            overlay: overlay_for(self.overlay.as_deref(), pi),
+            profile: Profile(pi as u8),
+            overlays: &self.overlays,
         }
     }
 
@@ -1745,6 +2051,214 @@ impl NavGrid {
             Some(k) => self.stat.edges[m][cell as usize] & (1 << k) != 0,
             None => false,
         }
+    }
+
+    /// The inflated-obstacle layer of this profile's size class: one `u8` per cell, a count of
+    /// covering obstacles. A query reads this layer and no other.
+    ///
+    /// Each size class is one layer ([`SizeClass::layer_bytes`] per class). The preset's three
+    /// classes are a small footprint, a vehicle, and a large vehicle. Inflation is a radius
+    /// (`SizeClass::inflate_m`) added to every stamped obstacle; it is not a separate footprint
+    /// shape. Obstacle shapes that are not discs are [`StampShape`].
+    #[inline]
+    pub fn clearance_layer(&self, profile: Profile) -> &[u8] {
+        let (_, size) = self.classes_of(profile);
+        &self.blockers[size]
+    }
+
+    /// How many size-class clearance layers this grid stores.
+    #[inline]
+    pub fn shape_class_count(&self) -> usize {
+        self.blockers.len()
+    }
+
+    /// Bytes of every clearance layer (`shape_class_count` times the cell count).
+    #[inline]
+    pub fn shape_class_bytes(&self) -> usize {
+        self.blockers.iter().map(Vec::len).sum()
+    }
+
+    /// Directed links, sorted by `(from, to)`.
+    #[inline]
+    pub fn directed_links(&self) -> &[DirectedLink] {
+        &self.links
+    }
+
+    /// Links that leave `cell`, in ascending destination order.
+    pub fn links_from(&self, cell: u32) -> &[DirectedLink] {
+        let start = self.links.partition_point(|link| link.from < cell);
+        let end = start + self.links[start..].partition_point(|link| link.from == cell);
+        &self.links[start..end]
+    }
+
+    /// A stamp of the link set. `0` when there are no links. An in-flight search stores it and
+    /// stops when the set changes.
+    pub fn link_stamp(&self) -> u64 {
+        if self.links.is_empty() {
+            return 0;
+        }
+        let mut hash = Fnv::new();
+        hash.u64(self.links.len() as u64);
+        for link in &self.links {
+            hash.u32(link.from);
+            hash.u32(link.to);
+            hash.u32(link.cost);
+        }
+        hash.finish()
+    }
+
+    /// Replace the directed links. Empty clears them.
+    ///
+    /// A link must name two different cells on the grid and a cost of at least 1. Duplicates
+    /// (the same `from` and `to`) are refused. The list is stored sorted by `(from, to)`. An
+    /// unchanged set does nothing. A change bumps [`Self::generation`] and does not rebuild
+    /// [`NavStatic`] or the region labels: a link is not a terrain step.
+    pub fn set_directed_links(&mut self, links: &[DirectedLink]) -> Result<(), GridError> {
+        let cells = self.width() * self.height();
+        let mut sorted = links.to_vec();
+        sorted.sort_by_key(|a| (a.from, a.to, a.cost));
+        for pair in sorted.windows(2) {
+            if pair[0].from == pair[1].from && pair[0].to == pair[1].to {
+                return Err(GridError::BadDirectedLink {
+                    from: pair[0].from,
+                    to: pair[0].to,
+                    cost: pair[0].cost,
+                    cells,
+                });
+            }
+        }
+        for link in &sorted {
+            if link.cost == 0
+                || link.from == link.to
+                || link.from as usize >= cells
+                || link.to as usize >= cells
+            {
+                return Err(GridError::BadDirectedLink {
+                    from: link.from,
+                    to: link.to,
+                    cost: link.cost,
+                    cells,
+                });
+            }
+        }
+        if self.links == sorted {
+            return Ok(());
+        }
+        self.links = sorted;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// True when the dynamic mask blocks `cell`. A cell with no mask set is not blocked.
+    pub fn dynamic_blocked(&self, cell: u32) -> bool {
+        self.dynamic_blocked.get(cell as usize).copied().unwrap_or(0) != 0
+    }
+
+    /// The dynamic-mask clock. `0` until the first flip.
+    #[inline]
+    pub fn mask_clock(&self) -> u32 {
+        self.mask_clock
+    }
+
+    /// The clock value at this cell's last flip, or `0` when it has never flipped.
+    pub fn cell_mask_generation(&self, cell: u32) -> u32 {
+        self.cell_mask_gen.get(cell as usize).copied().unwrap_or(0)
+    }
+
+    /// Block or open one cell without rebuilding [`NavStatic`].
+    ///
+    /// The cell's cluster is relabeled so later region searches see the door. An in-flight
+    /// [`crate::search::SearchJob`] that has already reached the cell becomes invalid; one that
+    /// has not reached it keeps going and reads the new bit. Setting the bit to the value it
+    /// already has does nothing.
+    pub fn set_dynamic_blocked(&mut self, cell: u32, blocked: bool) -> Result<(), GridError> {
+        let cells = self.width() * self.height();
+        let index = cell as usize;
+        if index >= cells {
+            return Err(GridError::CellOutOfRange { cell, cells });
+        }
+        let bit = u8::from(blocked);
+        if self.dynamic_blocked.is_empty() {
+            if bit == 0 {
+                return Ok(());
+            }
+            self.dynamic_blocked = vec![0; cells];
+        }
+        if self.dynamic_blocked[index] == bit {
+            return Ok(());
+        }
+        self.dynamic_blocked[index] = bit;
+        self.note_mask_flip(index);
+        let cluster = self.cluster_of(cell);
+        self.relabel_cluster(cluster);
+        Ok(())
+    }
+
+    /// Replace the dynamic mask. Empty, or a buffer of zeros, clears every dynamic block.
+    ///
+    /// Any non-zero byte blocks that cell. The length is the cell count, or 0 to clear. Cells
+    /// whose bit changes are recorded on the mask clock and their clusters are relabeled. This
+    /// does not rebuild [`NavStatic`].
+    pub fn set_dynamic_mask(&mut self, mask: &[u8]) -> Result<(), GridError> {
+        let cells = self.width() * self.height();
+        if !mask.is_empty() && mask.len() != cells {
+            return Err(GridError::DynamicMaskLength {
+                got: mask.len(),
+                cells,
+            });
+        }
+        let next_bit = |index: usize| -> u8 {
+            if mask.is_empty() {
+                0
+            } else {
+                u8::from(mask[index] != 0)
+            }
+        };
+        let current_bit = |index: usize| -> u8 {
+            if self.dynamic_blocked.is_empty() {
+                0
+            } else {
+                self.dynamic_blocked[index]
+            }
+        };
+        let mut changed = Vec::new();
+        for index in 0..cells {
+            if next_bit(index) != current_bit(index) {
+                changed.push(index);
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if self.dynamic_blocked.is_empty() {
+            self.dynamic_blocked = vec![0; cells];
+        }
+        let mut dirty = vec![false; self.clusters_x * self.clusters_z];
+        for index in changed {
+            self.dynamic_blocked[index] = next_bit(index);
+            self.note_mask_flip(index);
+            dirty[self.cluster_of(index as u32)] = true;
+        }
+        for (cluster, mark) in dirty.iter().enumerate() {
+            if *mark {
+                self.relabel_cluster(cluster);
+            }
+        }
+        Ok(())
+    }
+
+    /// Record one dynamic-mask flip. The clock skips 0 so an unseen cell stays distinguishable.
+    fn note_mask_flip(&mut self, index: usize) {
+        let cells = self.width() * self.height();
+        if self.cell_mask_gen.len() != cells {
+            self.cell_mask_gen = vec![0; cells];
+        }
+        let mut clock = self.mask_clock.wrapping_add(1);
+        if clock == 0 {
+            clock = 1;
+        }
+        self.mask_clock = clock;
+        self.cell_mask_gen[index] = clock;
     }
 
     /// Cluster id of a cell.
@@ -1953,9 +2467,9 @@ impl NavGrid {
         &self.shapes
     }
 
-    /// Clusters the last changing [`Self::sync_stamps_from`] or [`Self::sync_shapes_from`]
-    /// relabeled, ascending (empty after a sync that changed nothing). Routes through them need a
-    /// re-plan.
+    /// Clusters the last changing [`Self::sync_stamps_from`], [`Self::sync_shapes_from`],
+    /// [`Self::set_overlay`], [`Self::set_overlay_slot`], or [`Self::clear_overlays`] relabeled,
+    /// ascending (empty after a call that changed nothing). Routes through them need a re-plan.
     pub fn dirty_clusters(&self) -> &[u32] {
         &self.dirty_clusters
     }
@@ -2163,11 +2677,35 @@ impl NavGrid {
         self.area.iter().filter(|a| **a != 0).count()
     }
 
-    /// Set (or clear, `None`) the dynamic cost overlay. A new overlay relabels every cluster so the
-    /// coarse region costs include it, and bumps [`Self::generation`]; the same `Arc` again is a
-    /// no-op. Fails when the overlay's length is not the cell count.
+    /// Set (or clear, `None`) the default dynamic cost overlay (slot `0`).
+    ///
+    /// Relabels only the clusters whose effective cost changed (KI-WD-031, ADR-16508) and records
+    /// them in [`Self::dirty_clusters`]. The same `Arc` again is a no-op. Fails with
+    /// [`GridError::OverlayLength`] when the overlay's length is not the cell count.
     pub fn set_overlay(&mut self, overlay: Option<Arc<CostOverlay>>) -> Result<(), GridError> {
-        let _span = tracing::trace_span!("det_grid_set_overlay").entered();
+        self.set_overlay_slot(0, overlay).map(|_| ())
+    }
+
+    /// Set (or clear, `None`) a keyed dynamic cost overlay slot (KI-WD-031, ADR-16508).
+    ///
+    /// Multiple slots may be active simultaneously; each cell's cost adds every active slot whose
+    /// `profiles` mask contains the profile. Only clusters with at least one changed cell are
+    /// relabeled (in ascending cluster order) and stored in [`Self::dirty_clusters`]. Returns the
+    /// number of clusters relabeled. The same `Arc` again is a no-op (`Ok(0)`).
+    ///
+    /// A changed cell that no affected profile can stand in relabels nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`GridError::OverlayLength`] when the overlay's length is not the cell count, and
+    /// [`GridError::TooManyOverlays`] for a new slot past [`MAX_OVERLAYS`]. A refusal leaves the
+    /// grid, its generation and [`Self::dirty_clusters`] as they were.
+    pub fn set_overlay_slot(
+        &mut self,
+        slot: u32,
+        overlay: Option<Arc<CostOverlay>>,
+    ) -> Result<usize, GridError> {
+        let _span = tracing::trace_span!("det_grid_set_overlay", slot).entered();
         let n = self.stat.width * self.stat.height;
         if let Some(o) = &overlay
             && o.cells.len() != n
@@ -2177,24 +2715,140 @@ impl NavGrid {
                 cells: n,
             });
         }
-        let same = match (&self.overlay, &overlay) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        let pos = self.overlays.binary_search_by_key(&slot, |(id, _)| *id);
+        if overlay.is_some() && pos.is_err() && self.overlays.len() >= MAX_OVERLAYS {
+            return Err(GridError::TooManyOverlays(self.overlays.len() + 1));
+        }
+        let same = match (pos, &overlay) {
+            (Err(_), None) => true,
+            (Ok(i), Some(b)) => Arc::ptr_eq(&self.overlays[i].1, b),
             _ => false,
         };
+        self.dirty_clusters.clear();
         if same {
-            return Ok(());
+            return Ok(0);
         }
-        self.overlay = overlay;
-        for c in 0..self.clusters_x * self.clusters_z {
-            self.relabel_cluster(c);
-        }
-        Ok(())
+        let old = match (pos, overlay.clone()) {
+            (Ok(i), Some(next)) => Some(std::mem::replace(&mut self.overlays[i].1, next)),
+            (Ok(i), None) => Some(self.overlays.remove(i).1),
+            (Err(i), Some(next)) => {
+                self.overlays.insert(i, (slot, next));
+                None
+            }
+            (Err(_), None) => None,
+        };
+        let mut dirty = std::mem::take(&mut self.sync_dirty);
+        dirty.clear();
+        dirty.resize(self.clusters_x * self.clusters_z, false);
+        self.mark_overlay_diff_clusters(old.as_deref(), overlay.as_deref(), &mut dirty);
+        self.relabel_dirty(&dirty);
+        self.sync_dirty = dirty;
+        Ok(self.dirty_clusters.len())
     }
 
-    /// The current cost overlay.
+    /// Clear every active cost overlay slot, relabeling only clusters where a passable cell had
+    /// a non-zero active overlay entry. Returns the number of clusters relabeled.
+    pub fn clear_overlays(&mut self) -> usize {
+        let _span = tracing::trace_span!("det_grid_clear_overlays").entered();
+        self.dirty_clusters.clear();
+        if self.overlays.is_empty() {
+            return 0;
+        }
+        let old = std::mem::take(&mut self.overlays);
+        let mut dirty = std::mem::take(&mut self.sync_dirty);
+        dirty.clear();
+        dirty.resize(self.clusters_x * self.clusters_z, false);
+        for (_, o) in &old {
+            self.mark_overlay_diff_clusters(Some(o), None, &mut dirty);
+        }
+        self.relabel_dirty(&dirty);
+        self.sync_dirty = dirty;
+        self.dirty_clusters.len()
+    }
+
+    /// The current default cost overlay (slot `0`).
     pub fn overlay(&self) -> Option<&Arc<CostOverlay>> {
-        self.overlay.as_ref()
+        self.overlay_slot(0)
+    }
+
+    /// The current cost overlay in `slot`, if any.
+    pub fn overlay_slot(&self, slot: u32) -> Option<&Arc<CostOverlay>> {
+        let i = self.overlays.binary_search_by_key(&slot, |(id, _)| *id).ok()?;
+        Some(&self.overlays[i].1)
+    }
+
+    /// Every active cost overlay slot, in ascending slot order.
+    pub fn overlay_slots(&self) -> &[(u32, Arc<CostOverlay>)] {
+        &self.overlays
+    }
+
+    /// Number of active cost overlay slots.
+    pub fn overlay_count(&self) -> usize {
+        self.overlays.len()
+    }
+
+    /// Mark in `dirty` every cluster where swapping `old` for `new` changes the cost of a cell an
+    /// affected profile can stand in.
+    fn mark_overlay_diff_clusters(
+        &self,
+        old: Option<&CostOverlay>,
+        new: Option<&CostOverlay>,
+        dirty: &mut [bool],
+    ) {
+        let valid = self.active_profile_mask();
+        let old_mask = old.map_or(ProfileMask::NONE, |o| mask_and(o.profiles, valid));
+        let new_mask = new.map_or(ProfileMask::NONE, |o| mask_and(o.profiles, valid));
+        let removed = mask_and_not(old_mask, new_mask);
+        let added = mask_and_not(new_mask, old_mask);
+        let shared = mask_and(old_mask, new_mask);
+        if old_mask == ProfileMask::NONE && new_mask == ProfileMask::NONE {
+            return;
+        }
+        let (w, h, k) = (self.stat.width, self.stat.height, self.cluster);
+        let old_cells = old.map(|o| o.cells.as_slice());
+        let new_cells = new.map(|o| o.cells.as_slice());
+        for cz_cl in 0..self.clusters_z {
+            let z0 = cz_cl * k;
+            let z1 = (z0 + k).min(h);
+            for cx_cl in 0..self.clusters_x {
+                let c = cz_cl * self.clusters_x + cx_cl;
+                if dirty[c] {
+                    continue;
+                }
+                let x0 = cx_cl * k;
+                let x1 = (x0 + k).min(w);
+                'cluster: for z in z0..z1 {
+                    let row = z * w;
+                    for x in x0..x1 {
+                        let i = row + x;
+                        let ov = old_cells.map_or(0, |s| s[i]);
+                        let nv = new_cells.map_or(0, |s| s[i]);
+                        if (ov == nv && (ov == 0 || old_mask == new_mask)) || !self.open_mask(i) {
+                            continue;
+                        }
+                        let changed = (0..self.stat.settings.profiles.len()).any(|pi| {
+                            let profile = Profile(pi as u8);
+                            ((ov != 0 && removed.contains(profile))
+                                || (nv != 0 && added.contains(profile))
+                                || (ov != nv && shared.contains(profile)))
+                                && self.passable(profile, i as u32)
+                        });
+                        if changed {
+                            dirty[c] = true;
+                            break 'cluster;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn active_profile_mask(&self) -> ProfileMask {
+        let mut mask = ProfileMask::NONE;
+        for p in 0..self.stat.settings.profiles.len() {
+            mask = mask.with(Profile(p as u8));
+        }
+        mask
     }
 
     /// Re-flood one cluster's regions for every profile (4-connected), with region costs from
@@ -2226,12 +2880,14 @@ impl NavGrid {
                     terrain: &self.stat.cost[m],
                     area: &self.area,
                     pct: &self.area_pct[p * area_stride..(p + 1) * area_stride],
-                    overlay: overlay_for(self.overlay.as_deref(), p),
+                    profile: Profile(p as u8),
+                    overlays: &self.overlays,
                 },
                 edges: &self.stat.edges[m],
                 blockers: &self.blockers[s],
                 cut: &self.closed,
                 pit: &self.excluded,
+                door: &self.dynamic_blocked,
             };
             // Reuse the cluster's region buffers (no allocation once warm).
             let mut set = std::mem::take(&mut self.regions[p][cluster]);
@@ -2256,9 +2912,9 @@ impl NavGrid {
             return Some(from);
         }
         let (fx, fz) = self.xz(from);
-        let (fx, fz) = (fx as i32, fz as i32);
-        let (w, h) = (self.stat.width as i32, self.stat.height as i32);
-        let stride = self.stat.width as i32;
+        // A legal canvas may be `i32::MAX` cells wide: ring offsets need more than `i32`.
+        let (fx, fz) = (fx as i64, fz as i64);
+        let (w, h) = (self.stat.width as i64, self.stat.height as i64);
         let mut best: Option<(i32, u32)> = None;
         for ring in 1..=max_ring {
             if let Some((d, _)) = best
@@ -2271,11 +2927,11 @@ impl NavGrid {
                     if dx.abs() != ring && dz.abs() != ring {
                         continue;
                     }
-                    let (x, z) = (fx + dx, fz + dz);
+                    let (x, z) = (fx + i64::from(dx), fz + i64::from(dz));
                     if x < 0 || z < 0 || x >= w || z >= h {
                         continue;
                     }
-                    let cell = (z * stride + x) as u32;
+                    let cell = self.index(x as usize, z as usize);
                     if !self.passable(profile, cell) {
                         continue;
                     }
@@ -2351,7 +3007,8 @@ impl NavGrid {
             h.u32(0x4152_4541);
             h.bytes(&self.area);
         }
-        if let Some(o) = &self.overlay {
+        if self.overlays.len() == 1 && self.overlays[0].0 == 0 {
+            let o = &self.overlays[0].1;
             h.u32(0x4f56_524c);
             for word in o.profiles.0 {
                 h.u64(word);
@@ -2359,6 +3016,32 @@ impl NavGrid {
             for c in &o.cells {
                 h.bytes(&c.to_le_bytes());
             }
+        } else if !self.overlays.is_empty() {
+            h.u32(0x4f56_524d);
+            h.u64(self.overlays.len() as u64);
+            for (slot, o) in &self.overlays {
+                h.u32(*slot);
+                for word in o.profiles.0 {
+                    h.u64(word);
+                }
+                for c in &o.cells {
+                    h.bytes(&c.to_le_bytes());
+                }
+            }
+        }
+        // Links and the dynamic mask only when they change a route, so an unused grid keeps its hash.
+        if !self.links.is_empty() {
+            h.u32(0x4c49_4e4b);
+            h.u64(self.links.len() as u64);
+            for link in &self.links {
+                h.u32(link.from);
+                h.u32(link.to);
+                h.u32(link.cost);
+            }
+        }
+        if self.dynamic_blocked.iter().any(|bit| *bit != 0) {
+            h.u32(0x4d41_534b);
+            h.bytes(&self.dynamic_blocked);
         }
         h.finish()
     }
@@ -2387,7 +3070,7 @@ impl NavGrid {
             stamps: self.stamps.len(),
             shapes: self.shapes.len(),
             painted_cells: self.painted_cells(),
-            overlay: self.overlay.is_some(),
+            overlay: !self.overlays.is_empty(),
             closed_cells: self.closed.iter().filter(|c| **c != 0).count(),
             excluded_cells: self.excluded.iter().filter(|c| **c != 0).count(),
             lowered_cells: self.stat.lowered.iter().filter(|c| **c != 0).count(),
@@ -2461,6 +3144,8 @@ struct Cells<'a> {
     blockers: &'a [u8],
     cut: &'a [u8],
     pit: &'a [u8],
+    /// Dynamic blocked cells. Empty when the host has set no mask.
+    door: &'a [u8],
 }
 
 /// Label one profile's regions inside one cluster (4-connected flood in row order) into `set`
@@ -2480,7 +3165,7 @@ fn flood<L: RegionLabel>(
         cx1,
         cz1,
     } = *span;
-    let (view, edges, blockers, cut, pit) = (&c.view, c.edges, c.blockers, c.cut, c.pit);
+    let (view, edges, blockers, cut, pit, door) = (&c.view, c.edges, c.blockers, c.cut, c.pit, c.door);
     let zero = L::from_id(0);
     set.reps.clear();
     set.costs.clear();
@@ -2491,7 +3176,11 @@ fn flood<L: RegionLabel>(
         for x in cx0..cx1 {
             let i = z * stride + x;
             let cost = view.cost(i);
-            let pass = cost != 0 && blockers[i] == 0 && (cut.is_empty() || cut[i] == 0) && pit[i] == 0;
+            let pass = cost != 0
+                && blockers[i] == 0
+                && (cut.is_empty() || cut[i] == 0)
+                && pit[i] == 0
+                && (door.is_empty() || door[i] == 0);
             labels[i] = if pass { zero } else { L::BLOCKED };
             if pass {
                 open += 1;
@@ -2608,9 +3297,10 @@ pub fn supercover(
     let mut ix = 0;
     let mut iz = 0;
     while ix < dx || iz < dz {
-        // Compare (0.5 + ix) / dx with (0.5 + iz) / dz without division.
-        let lhs = (1 + 2 * ix) * dz;
-        let rhs = (1 + 2 * iz) * dx;
+        // Compare (0.5 + ix) / dx with (0.5 + iz) / dz without division. The products of two cell
+        // offsets on a legal canvas pass `i32::MAX`, so they are taken in `i64`.
+        let lhs = (1 + 2 * i64::from(ix)) * i64::from(dz);
+        let rhs = (1 + 2 * i64::from(iz)) * i64::from(dx);
         if lhs == rhs {
             // Exactly through a corner: both side cells count, and the step past them.
             if !visit(x, z, x + sx, z) || !visit(x, z, x, z + sz) || !visit(x + sx, z, x + sx, z + sz) {
@@ -2829,12 +3519,20 @@ fn region_cost(sum: u64, cells: u64) -> u16 {
     u16::try_from(mean).unwrap_or(u16::MAX)
 }
 
-/// The overlay's cells when it applies to profile index `pi`.
+/// Bitwise intersection of two [`ProfileMask`]s.
 #[inline]
-fn overlay_for(overlay: Option<&CostOverlay>, pi: usize) -> Option<&[u16]> {
-    overlay
-        .filter(|o| o.profiles.contains(Profile(pi as u8)))
-        .map(|o| o.cells.as_slice())
+const fn mask_and(a: ProfileMask, b: ProfileMask) -> ProfileMask {
+    ProfileMask([a.0[0] & b.0[0], a.0[1] & b.0[1], a.0[2] & b.0[2], a.0[3] & b.0[3]])
+}
+
+/// The profiles in `a` that are not in `b`.
+const fn mask_and_not(a: ProfileMask, b: ProfileMask) -> ProfileMask {
+    ProfileMask([
+        a.0[0] & !b.0[0],
+        a.0[1] & !b.0[1],
+        a.0[2] & !b.0[2],
+        a.0[3] & !b.0[3],
+    ])
 }
 
 /// FNV-1a 64 (public domain, http://www.isthe.com/chongo/tech/comp/fnv/).

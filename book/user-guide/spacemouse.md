@@ -3,7 +3,8 @@
 Regia Engine's desktop apps (the editor, Tincal, Red-Rouge and any app built on Regia Engine's UI) support
 3Dconnexion SpaceMouse devices for 3D viewport navigation and for 2D panes (image views,
 timelines, lists). They all use the same defaults and the same navigation function, so the device
-feels the same in every app. Plug it in at any time; nothing else is needed on Windows. On Linux,
+feels the same in every app. Plug it in at any time; nothing else is needed on Windows. macOS asks for
+the [Input Monitoring permission](#macos-input-monitoring) once. On Linux,
 Regia Engine uses the `spacenavd` daemon when it is running (no setup, and the device stays shared
 with other apps such as Blender); otherwise install the udev rule below once.
 
@@ -35,6 +36,20 @@ without the device.
 
 Regia Engine never touches the device's LEDs or settings. If 3Dconnexion's own driver holds the
 device so that it cannot be opened, the app shows nothing and keeps working.
+
+## macOS: Input Monitoring
+
+Regia Engine reads the device through IOKit, without a driver to install. macOS guards this with the
+Input Monitoring permission. When the app may not read the device, it logs one warning and carries
+on without it. To allow it:
+
+1. Open **System Settings > Privacy & Security > Input Monitoring**.
+2. Turn on the app. For an app started from a terminal, turn on the terminal app instead.
+3. Quit the app and start it again: macOS applies the permission at the next start.
+
+If 3Dconnexion's own driver holds the device exclusively, Regia Engine leaves it alone, and the
+device is reported as in use. Quit that driver to use the device in Regia Engine apps; they pick
+it up within about a second.
 
 ## Defaults
 

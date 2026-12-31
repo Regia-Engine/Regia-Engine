@@ -484,6 +484,16 @@ pub struct BodyMoveEvent {
     pub fell_asleep: bool,
 }
 
+impl BodyMoveEvent {
+    pub(crate) const EMPTY: Self = Self {
+        body_id: BodyId::from_index(0),
+        shape_id: ShapeId::new(0, 0),
+        user_data: 0,
+        transform: Transform::IDENTITY,
+        fell_asleep: false,
+    };
+}
+
 impl StateHash for BodyMoveEvent {
     fn hash_into(&self, mix: &mut Mix) {
         self.body_id.hash_into(mix);

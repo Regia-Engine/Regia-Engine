@@ -64,7 +64,7 @@ pub fn open_url(url: &str) -> Result<(), ServiceError> {
 /// worked). Not available on Android.
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub fn open_path(path: &std::path::Path) -> Result<(), ServiceError> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     if !path.exists() {
         return Err(ServiceError::Os {
@@ -73,7 +73,7 @@ pub fn open_path(path: &std::path::Path) -> Result<(), ServiceError> {
         });
     }
     tracing::info!(target: "regia_platform", "open_path {}", path.display());
-    let mut child = Command::new(file_manager_program())
+    let mut child = regia_core::program::command_at(file_manager_program())
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -122,16 +122,18 @@ pub fn system_locale() -> Option<String> {
 }
 
 /// The host's local UTC offset in seconds (east positive) at `unix_secs`, for showing wall-clock
-/// times: the C library's zone rules on Linux, macOS and Android, the registry's current bias on
-/// Windows; `None` when the OS cannot tell (show UTC then). ADR-8586.
+/// times: the C library's zone rules on Linux, macOS and Android, and on Windows the Dynamic DST
+/// rule for that instant's local year (the current year's rule when that table cannot be read).
+/// `None` when the OS cannot tell (show UTC then). ADR-8586, KI-ED-070.
 #[must_use]
 pub fn local_utc_offset_seconds(unix_secs: i64) -> Option<i32> {
     crate::platform::local_utc_offset_seconds(unix_secs)
 }
 
-/// The OS text size multiplier: Android's Settings font size (`Configuration.fontScale`), 1 on
-/// platforms that have none. The runner keeps it current on Android (window creation, resume, every
-/// configuration change); `regia_ui` multiplies it into the text scale (ADR-4932).
+/// The OS text size multiplier: Android's Settings font size, the desktop's text scaling on Linux,
+/// the Windows accessibility text size; 1 on platforms that have none. It follows
+/// [`OsAccessibility::current`](crate::OsAccessibility::current), and `regia_ui` multiplies it into
+/// the text scale (ADR-4932, ADR-16831).
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct SystemTextScale(pub f32);
 
@@ -203,7 +205,7 @@ pub fn display_luminance() -> DisplayLuminance {
 /// Facts about the device, filled when [`crate::PlatformPlugin`] is built.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct OsInfo {
-    /// `"linux"`, `"windows"`, `"macos"` or `"android"` (Rust's `std::env::consts::OS`).
+    /// `"linux"`, `"freebsd"`, `"windows"`, `"macos"` or `"android"` (Rust's `std::env::consts::OS`).
     pub os: String,
     /// Human-readable OS version: the distribution on Linux (`Arch Linux`), `Windows 11 Pro 24H2
     /// (build 26100)`, or `Android 14 (API 34)`. Empty when unknown.
@@ -241,6 +243,23 @@ impl OsInfo {
             cpu_count: 1,
             cpu_model: String::new(),
         }
+    }
+
+    /// An [`OsInfo`] whose only filled fact is `total_ram_bytes`. Tests inject a RAM total
+    /// without reading the machine.
+    #[must_use]
+    pub fn with_ram_bytes(total_ram_bytes: u64) -> Self {
+        Self {
+            total_ram_bytes,
+            ..Self::unknown()
+        }
+    }
+
+    /// `total_ram_bytes` in MiB, `None` when the OS did not report at least 1 MiB.
+    #[must_use]
+    pub fn total_ram_mib(&self) -> Option<u64> {
+        const MIB: u64 = 1024 * 1024;
+        (self.total_ram_bytes >= MIB).then_some(self.total_ram_bytes / MIB)
     }
 }
 
@@ -445,6 +464,107 @@ pub fn resolve_microphone_permission(granted: bool, prompt: i32, can_prompt: boo
             0 => MicrophonePermission::NotAsked,
             1 => MicrophonePermission::Pending,
             _ => MicrophonePermission::Denied { can_prompt },
+        }
+    }
+}
+
+/// What [`PickRequest::poll`] returns once the picker has an answer: `Ok(Some((name, file)))` for
+/// a picked document (its display name, empty when the provider gives none, and a read-only file),
+/// `Ok(None)` when the user backed out.
+pub type PickResult = Result<Option<(String, std::fs::File)>, ServiceError>;
+
+/// One open-document request from [`pick_document`]. Poll it once per frame until it returns
+/// `Some`; it returns `Some` exactly once and `None` afterwards.
+#[derive(Debug)]
+#[must_use = "a pick request does nothing until it is polled"]
+pub struct PickRequest {
+    start_error: Option<ServiceError>,
+    done: bool,
+}
+
+impl PickRequest {
+    /// `None` while the picker is open; `Some` once it has an answer, or at once when the picker
+    /// could not be shown (an [`Unsupported`](ServiceError::Unsupported) error off Android).
+    pub fn poll(&mut self) -> Option<PickResult> {
+        if self.done {
+            return None;
+        }
+        let answer = match self.start_error.take() {
+            Some(err) => Some(Err(err)),
+            None => crate::platform::poll_document_pick(),
+        };
+        self.done = answer.is_some();
+        answer
+    }
+
+    /// Whether [`poll`](Self::poll) has already returned the answer.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+/// Shows the system "open document" picker (Android `Intent.ACTION_OPEN_DOCUMENT` with
+/// `CATEGORY_OPENABLE`), filtered to `mimes` (empty: any document; wildcards such as `"image/*"`
+/// work). The picked document arrives as a read-only file opened through the `ContentResolver`, so
+/// it needs no storage permission. One picker runs at a time: a new request supersedes an
+/// unanswered one. Other platforms answer [`ServiceError::Unsupported`].
+pub fn pick_document(mimes: &[&str]) -> PickRequest {
+    let start_error = document_mime_list(mimes)
+        .and_then(|list| crate::platform::start_document_pick(&list))
+        .err();
+    PickRequest {
+        start_error,
+        done: false,
+    }
+}
+
+/// Joins MIME types into the newline-separated list the generated activity splits, refusing
+/// blank entries and entries with whitespace inside.
+pub(crate) fn document_mime_list(mimes: &[&str]) -> Result<String, ServiceError> {
+    let mut list = String::new();
+    for mime in mimes {
+        let mime = mime.trim();
+        if mime.is_empty() || mime.contains(char::is_whitespace) {
+            return Err(ServiceError::Os {
+                operation: "pick_document",
+                message: format!("invalid MIME type {mime:?}"),
+            });
+        }
+        if !list.is_empty() {
+            list.push('\n');
+        }
+        list.push_str(mime);
+    }
+    Ok(list)
+}
+
+/// The generated activity's picker state, `regiaPickState()`.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickStage {
+    /// No pick started, or its answer was already taken.
+    Idle,
+    /// The picker is on screen.
+    Pending,
+    /// A document was picked and waits to be opened.
+    Picked,
+    /// The user backed out.
+    Cancelled,
+    /// The picker could not be shown.
+    Failed,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl PickStage {
+    /// Maps the activity's state code; unknown codes read as [`Failed`](Self::Failed).
+    pub(crate) fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Idle,
+            1 => Self::Pending,
+            2 => Self::Picked,
+            3 => Self::Cancelled,
+            _ => Self::Failed,
         }
     }
 }
@@ -670,6 +790,79 @@ mod tests {
             "public void onRequestPermissionsResult(",
         ] {
             assert!(activity.contains(needed), "{needed}");
+        }
+    }
+
+    /// `jvm.rs` calls these picker methods by name and signature, and `PickStage::from_code`
+    /// mirrors the activity's state codes.
+    #[test]
+    fn the_generated_activity_has_the_document_picker() {
+        let activity = include_str!("../../../regia_cli/templates/android/RegiaActivity.java");
+        for needed in [
+            "public void regiaPickDocument(final String mimes)",
+            "protected void onActivityResult(int requestCode, int resultCode, Intent data)",
+            "public int regiaPickState()",
+            "public String regiaPickError()",
+            "public String regiaPickName()",
+            "public int regiaPickTakeFd()",
+            "new Intent(Intent.ACTION_OPEN_DOCUMENT)",
+            "intent.addCategory(Intent.CATEGORY_OPENABLE)",
+            "Intent.EXTRA_MIME_TYPES",
+            "mimes.split(\"\\n\")",
+            "pfd.detachFd()",
+            "private static final int PICK_IDLE = 0;",
+            "private static final int PICK_PENDING = 1;",
+            "private static final int PICK_PICKED = 2;",
+            "private static final int PICK_CANCELLED = 3;",
+            "private static final int PICK_FAILED = 4;",
+        ] {
+            assert!(activity.contains(needed), "{needed}");
+        }
+        assert!(
+            activity.contains("REQUEST_PICK_DOCUMENT = 0x5248"),
+            "the picker's request code must differ from the microphone's 0x5247"
+        );
+    }
+
+    #[test]
+    fn pick_stage_follows_the_activity_codes() {
+        assert_eq!(PickStage::from_code(0), PickStage::Idle);
+        assert_eq!(PickStage::from_code(1), PickStage::Pending);
+        assert_eq!(PickStage::from_code(2), PickStage::Picked);
+        assert_eq!(PickStage::from_code(3), PickStage::Cancelled);
+        assert_eq!(PickStage::from_code(4), PickStage::Failed);
+        assert_eq!(PickStage::from_code(-7), PickStage::Failed);
+    }
+
+    #[test]
+    fn document_mime_lists_join_with_newlines() -> Result<(), ServiceError> {
+        assert_eq!(document_mime_list(&[])?, "");
+        assert_eq!(document_mime_list(&["image/*"])?, "image/*");
+        assert_eq!(
+            document_mime_list(&[" application/json", "text/plain "])?,
+            "application/json\ntext/plain"
+        );
+        assert!(document_mime_list(&[""]).is_err());
+        assert!(document_mime_list(&["text/plain\nimage/png"]).is_err());
+        assert!(document_mime_list(&["text plain"]).is_err());
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn document_picks_are_unsupported_off_android() {
+        let mut request = pick_document(&["application/json"]);
+        assert!(!request.is_done());
+        match request.poll() {
+            Some(Err(ServiceError::Unsupported(_))) => {}
+            other => panic!("expected an Unsupported answer, got {other:?}"),
+        }
+        assert!(request.is_done());
+        assert!(request.poll().is_none(), "the answer comes exactly once");
+        // A bad MIME type is refused before any platform call.
+        match pick_document(&["bad type"]).poll() {
+            Some(Err(ServiceError::Os { operation, .. })) => assert_eq!(operation, "pick_document"),
+            other => panic!("expected an Os error, got {other:?}"),
         }
     }
 

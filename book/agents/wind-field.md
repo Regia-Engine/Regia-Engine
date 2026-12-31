@@ -35,7 +35,7 @@ Summed in this order at a point `p` on tick `t`:
 
 | `kind` | Model | Parameters (default, range) |
 |---|---|---|
-| `blast` | A radial front at `front_speed_m_per_s`; behind it a Friedlander pulse (positive, then a weaker reverse) whose peak follows the Kinney–Graham overpressure at the scaled distance `R / W^(1/3)`. Despawned once spent. | `charge_kg` (10, 0.001–1e6), `front_speed_m_per_s` (60, 1–2000), `start_tick` (now) |
+| `blast` | A radial front at `front_speed_m_per_s` (0: the decaying front of `charge_kg`, ADR-17526); behind it a Friedlander pulse (positive, then a weaker reverse) whose peak follows the Kinney–Graham overpressure at the scaled distance `R / W^(1/3)`. Despawned once spent. | `charge_kg` (10, 0.001–1e6), `front_speed_m_per_s` (60, 1–2000), `start_tick` (now) |
 | `rotor` | Momentum-theory downwash `v_i = sqrt(T / (2 ρ A))` in the column below the rotor; within one radius of the ground it turns into a radial wall jet that decays with radius. | `thrust_n` (19620, 1–1e7), `radius_m` (5, 0.1–100) |
 | `vehicle` | A pushed bow ahead and a following wake behind a moving body; nothing below 1 m/s. | `velocity_m_per_s` ([10, 0, 0], each component within ±200), `frontal_area_m2` (3, 0.01–500) |
 | `directional` | A soft-edged cylinder of constant velocity from the source along the velocity (a fan, a vent). | `velocity_m_per_s` ([0, 0, 5]), `length_m` (10, 0.1–1000), `radius_m` (2, 0.1–500), `soft_edge_m` (0.5, 0–100) |

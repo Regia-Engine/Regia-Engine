@@ -73,12 +73,18 @@ worlds keep their snapshot bytes and hashes. Saved content formats are unchanged
 A step run with a vehicle substep hook solves every island at the base substep rate; substep
 requests take effect again on the next step without a hook. Priority bands still apply.
 
+A world that holds an articulation (`World::create_articulation`, ADR-16988) runs every step as a
+hooked step, because its trees are brought up to date with their link bodies inside the substeps.
+Substep requests are stored and saved as usual and take effect again once the world holds no
+articulation. Priority bands still apply. See
+[articulation links in the world](phys-core.md#articulation-links-in-the-world).
+
 ## Verification
 
 `cargo test -p regia_phys_core --test priority_substeps -- --nocapture` checks static-last colors,
 priority bands, island isolation and merging, chain stretch, default equality, and snapshot replay.
 The ignored `color_band_overflow_measurements` test prints occupancy for 20,000 boxes and 30 ragdolls.
-Agent acceptance: `cargo test -p regia_agent --lib ragdoll_v2::tests -- --nocapture`.
+Agent acceptance: `cargo test -p regia_agent_sim --lib ragdoll_v2::tests -- --nocapture`.
 
 The 40-link, 100:1 end-mass fixture measures 3.14592%, 0.78589%, and 0.19634% peak total stretch
 at 1x, 2x, and 4x respectively (600 ticks at 60 Hz, 4 base substeps, 240 Hz joint stiffness cap).

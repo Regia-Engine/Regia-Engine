@@ -490,6 +490,20 @@ pub fn materialize_level(world: &World, level: &Path) -> Option<PathBuf> {
         let _ = std::fs::remove_file(&tmp);
         return None;
     }
+    // The cache outlives an update of the game: a sidecar the level no longer has goes.
+    let meta = regia_asset::meta_path_for(&dest);
+    let sidecar = regia_asset::meta_path_for(Path::new(&rel))
+        .to_str()
+        .and_then(|name| VfsPath::root(MountPoint::Assets).join(name).ok())
+        .and_then(|path| vfs.read_sync(&path).ok());
+    let kept = match sidecar {
+        Some(bytes) => std::fs::write(&meta, &bytes),
+        None if meta.exists() => std::fs::remove_file(&meta),
+        None => Ok(()),
+    };
+    if let Err(err) = kept {
+        tracing::warn!(target: "regia_framework", "start level {rel}: {}: {err}", meta.display());
+    }
     Some(dest)
 }
 

@@ -11,8 +11,8 @@ use regia_app::{App, FixedTime, FixedUpdate, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::{ChildOf, Entity, IntoScheduleConfigs, Query, With};
 use regia_physics::{
-    BodySample, Collider, ColliderShape, CollisionLayer, Falloff, FieldKind, FieldMode, FieldPose,
-    FieldVolume, ForceField, Mass, PhysicsPlugin, PhysicsSettings, PhysicsWorld, RigidBody, RigidBodyHandle,
+    BodyHandle, BodySample, Collider, ColliderShape, CollisionLayer, Falloff, FieldKind, FieldMode,
+    FieldPose, FieldVolume, ForceField, Mass, PhysicsPlugin, PhysicsSettings, PhysicsWorld, RigidBody,
     Velocity, probe_fields,
 };
 use regia_scene::Transform;
@@ -35,7 +35,6 @@ fn app_with_gravity(gravity: Vec3) -> App {
     app.add_plugins(PhysicsPlugin);
     app
 }
-
 /// A point-like dynamic body of `mass` kg that collides with nothing (a massless sensor sphere).
 fn spawn_mass(app: &mut App, at: Vec3, mass: f32, velocity: Vec3, layer: u16) -> Entity {
     app.world_mut()
@@ -67,7 +66,6 @@ fn spawn_field(app: &mut App, field: ForceField, at: Vec3) -> Entity {
         .spawn((field, Transform::from_translation(at)))
         .id()
 }
-
 /// A capsule whose straight-section length is not finite used to panic in `f32::clamp`
 /// (`NaN <= NaN` is false) on every physics step that tested the volume.
 #[test]
@@ -92,16 +90,10 @@ fn a_non_finite_capsule_contains_nothing() {
 }
 
 fn state(app: &App, e: Entity) -> (Vec3, Vec3) {
-    let handle = app
-        .world()
-        .get::<RigidBodyHandle>(e)
-        .expect("body handle")
-        .to_handle();
+    let handle = *app.world().get::<BodyHandle>(e).expect("body handle");
     let physics = app.world().resource::<PhysicsWorld>();
-    let rb = physics.bodies.get(handle).expect("rapier body");
-    let p = rb.translation();
-    let v = rb.linvel();
-    (Vec3::new(p.x, p.y, p.z), Vec3::new(v.x, v.y, v.z))
+    let rb = physics.body_snapshot(handle).expect("body");
+    (rb.translation, rb.linear_velocity)
 }
 
 fn sample(position: Vec3, velocity: Vec3, mass: f32) -> BodySample {
@@ -113,7 +105,6 @@ fn sample(position: Vec3, velocity: Vec3, mass: f32) -> BodySample {
         inertia: 0.5,
     }
 }
-
 #[test]
 fn radial_inverse_square_matches_closed_form_at_three_radii() {
     let field = ForceField::new(
@@ -151,7 +142,6 @@ fn radial_inverse_square_matches_closed_form_at_three_radii() {
     let per_step = 40.0 / 4.0 / 2.0 * DT;
     assert!(v.x < 0.0 && (v.x.abs() > per_step * 0.99), "v = {v:?}");
 }
-
 #[test]
 fn repel_and_falloffs() {
     let entity = Entity::from_raw_u32(1).expect("entity");
@@ -180,7 +170,6 @@ fn repel_and_falloffs() {
     assert_eq!(curve.factor(9.0), 0.0);
     assert_eq!(curve.factor(-1.0), 1.0);
 }
-
 #[test]
 fn vortex_orbits_with_bounded_tangential_speed() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -224,7 +213,6 @@ fn vortex_orbits_with_bounded_tangential_speed() {
     assert!(max_tangential > 4.0, "reaches the limit, got {max_tangential}");
     assert!(angle.abs() > std::f32::consts::TAU, "orbited {angle} rad");
 }
-
 #[test]
 fn gravity_override_falls_along_it_and_restores_outside() {
     let mut app = app_with_gravity(Vec3::new(0.0, -G, 0.0));
@@ -275,7 +263,6 @@ fn gravity_override_falls_along_it_and_restores_outside() {
         "{seen_before} {seen_inside} {seen_after}"
     );
 }
-
 #[test]
 fn gravity_override_priority_highest_wins() {
     let entity_a = Entity::from_raw_u32(1).expect("entity");
@@ -295,7 +282,6 @@ fn gravity_override_priority_highest_wins() {
     );
     assert_eq!(probe.gravity, Some((Vec3::Z - Vec3::new(0.0, -G, 0.0)) * 2.0));
 }
-
 #[test]
 fn linear_drag_reaches_terminal_velocity() {
     let (m, k) = (2.0f32, 4.0f32);
@@ -316,7 +302,6 @@ fn linear_drag_reaches_terminal_velocity() {
         "v = {v}, terminal = {terminal}"
     );
 }
-
 #[test]
 fn acceleration_mode_drag_ignores_mass() {
     let mut app = app_with_gravity(Vec3::new(0.0, -G, 0.0));
@@ -334,7 +319,6 @@ fn acceleration_mode_drag_ignores_mass() {
         assert!((v / terminal - 1.0).abs() < 0.02, "v = {v}");
     }
 }
-
 #[test]
 fn layer_mask_excludes() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -356,7 +340,6 @@ fn layer_mask_excludes() {
     assert_eq!(state(&app, miss0).1, Vec3::ZERO);
     assert_eq!(state(&app, miss1).1, Vec3::ZERO);
 }
-
 #[test]
 fn impulse_pad_changes_velocity_by_j_over_m_once_per_entry() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -390,7 +373,7 @@ fn impulse_pad_changes_velocity_by_j_over_m_once_per_entry() {
     assert!(p.x > 2.5, "passed through the pad: {p:?}");
     assert!((v.y - 3.0).abs() < 1e-5, "J / m = 3, got {}", v.y);
     // A second entry, from the other side.
-    let handle = app.world().get::<RigidBodyHandle>(body).copied().expect("handle");
+    let handle = app.world().get::<BodyHandle>(body).copied().expect("handle");
     let _ = handle;
     app.world_mut()
         .get_mut::<Velocity>(body)
@@ -407,7 +390,6 @@ fn impulse_pad_changes_velocity_by_j_over_m_once_per_entry() {
         v.y
     );
 }
-
 #[test]
 fn rotated_box_and_capsule_volumes() {
     let pose = FieldPose {
@@ -428,7 +410,6 @@ fn rotated_box_and_capsule_volumes() {
     assert!(!capsule.contains(&FieldPose::IDENTITY, Vec3::new(0.0, 3.1, 0.0)));
     assert!(capsule.contains(&FieldPose::IDENTITY, Vec3::new(0.9, 0.0, 0.0)));
 }
-
 #[test]
 fn disabled_field_and_non_dynamic_bodies_are_untouched() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -446,7 +427,6 @@ fn disabled_field_and_non_dynamic_bodies_are_untouched() {
     }
     assert_eq!(state(&app, body).1, Vec3::ZERO);
 }
-
 /// Fields as a scene would save them: the components reflect.
 #[test]
 fn field_components_are_registered_for_reflection() {
@@ -472,7 +452,6 @@ fn field_components_are_registered_for_reflection() {
 // ---------------------------------------------------------------------------
 // The pinned run
 // ---------------------------------------------------------------------------
-
 /// 500 sensor-sphere bodies in a 10 x 10 x 5 grid, four fields, 600 steps; folds every step's
 /// state digest (FNV-1a).
 fn run_pinned() -> u64 {
@@ -543,25 +522,8 @@ fn run_pinned() -> u64 {
     }
     fold
 }
-
-/// Digest pin for the 500-body run (Linux x86_64 only, like the other pins).
-///
-/// The rapier backend and `phys_v2` solve the same scene with different integrators, so each
-/// has its own known answer (ADR-15069). The rapier pin is the previous constant.
-#[cfg(all(
-    any(not(feature = "phys_v2"), feature = "rapier"),
-    target_os = "linux",
-    target_arch = "x86_64"
-))]
-const PINNED_DIGEST: u64 = 0xaaaf_0cf8_c367_d65f;
-#[cfg(all(
-    feature = "phys_v2",
-    not(feature = "rapier"),
-    target_os = "linux",
-    target_arch = "x86_64"
-))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const PINNED_DIGEST: u64 = 0x3302_9648_428e_3de2;
-
 #[test]
 fn five_hundred_bodies_four_fields_give_a_fixed_digest() {
     let a = run_pinned();
@@ -571,7 +533,6 @@ fn five_hundred_bodies_four_fields_give_a_fixed_digest() {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     assert_eq!(a, PINNED_DIGEST, "new pin: {a:#018x}");
 }
-
 /// Regression: fields wrote the velocity of disabled dynamic bodies too (frozen by
 /// streaming, parked chassis), so a frozen body piled up `a dt` every step and flew off when it
 /// came back.
@@ -606,7 +567,6 @@ fn a_frozen_body_gains_no_velocity_while_it_waits() {
         "came back at {back:?} after freezing at {frozen_at:?}"
     );
 }
-
 /// Regression: the vortex speed limit measured along the counterclockwise tangent, so a
 /// clockwise swirl (negative `tangential`) already past `max_speed` was still pushed faster.
 #[test]
@@ -650,7 +610,6 @@ fn a_clockwise_vortex_keeps_its_speed_limit() {
         );
     }
 }
-
 /// Regression: fields were folded in entity-id order, which parallel spawning makes
 /// thread-timing dependent (ADR-1347); the fold (and the gravity tie-break) follows the order the
 /// fields arrived, latest first, whatever ids they sit on.
@@ -688,7 +647,6 @@ fn equal_priority_gravity_ties_go_to_the_latest_spawned_field() {
     assert!(a.z > 0.0 && a.x == 0.0, "the latest field wins: {a:?}");
     assert_eq!(a, b, "the winner followed entity ids");
 }
-
 /// A compound body: a dynamic body whose only collider sits on a child entity.
 fn spawn_compound_body(app: &mut App, at: Vec3, child_layer: u16) -> Entity {
     let body = app
@@ -719,7 +677,6 @@ fn spawn_compound_body(app: &mut App, at: Vec3, child_layer: u16) -> Entity {
     ));
     body
 }
-
 #[test]
 fn compound_bodies_follow_child_collider_layers() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -760,7 +717,6 @@ fn move_root(mut roots: Query<&mut Transform, With<regia_scene::components::Name
         t.translation.x += 2.0;
     }
 }
-
 #[test]
 fn a_field_on_a_child_uses_the_current_fixed_step_pose() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -802,7 +758,6 @@ fn a_field_on_a_child_uses_the_current_fixed_step_pose() {
     assert_eq!(v.y, 0.0);
     assert_eq!(v.z, 0.0);
 }
-
 #[test]
 fn angular_drag_matches_closed_form_in_both_modes_and_decays_stepwise() {
     // Probe: torque = -k ω (Force) and -k ω I (Acceleration).
@@ -860,25 +815,18 @@ fn angular_drag_matches_closed_form_in_both_modes_and_decays_stepwise() {
     }
     let factor = 1.0 - 0.5 * DT;
     let expected = 3.0 * factor.powi(10);
-    let handle = app
-        .world()
-        .get::<RigidBodyHandle>(body)
-        .expect("body handle")
-        .to_handle();
-    let w = app
+    let handle = *app.world().get::<BodyHandle>(body).expect("body handle");
+    let (_, w) = app
         .world()
         .resource::<PhysicsWorld>()
-        .bodies
-        .get(handle)
-        .expect("rapier body")
-        .angvel();
+        .body_velocity(handle)
+        .expect("body");
     assert!(
         (w.y - expected).abs() < 1e-4,
         "ω decays by (1 - k dt) per step: got {:?}, expected {expected}",
         w
     );
 }
-
 #[test]
 fn gravity_override_with_non_finite_level_gravity_replaces_the_last_finite() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -908,7 +856,6 @@ fn gravity_override_with_non_finite_level_gravity_replaces_the_last_finite() {
     assert_eq!(v.x, 0.0);
     assert_eq!(v.z, 0.0);
 }
-
 #[test]
 fn a_readded_impulse_pad_forgets_previous_occupancy() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -940,7 +887,6 @@ fn a_readded_impulse_pad_forgets_previous_occupancy() {
     let (_, v) = state(&app, body);
     assert!((v.y - 6.0).abs() < 1e-5, "J / m applied twice: {v:?}");
 }
-
 /// Removing an unrelated field must not make a pad forget that a
 /// body is still standing in it (every jump pad in a level used to re-launch its occupant when
 /// any field was despawned or unloaded).
@@ -985,7 +931,6 @@ fn removing_another_field_does_not_refire_a_pad() {
     app.update();
     assert_eq!(entries(&app), 1, "despawning another field re-fired the pad");
 }
-
 /// ADR-10860: the pad-occupancy and body-table removals share one observer. Removing only a
 /// `Collider` from a pad's own entity marks the body table stale but keeps the pad's occupants, so
 /// the body standing in it is not launched again; removing the `ForceField` still forgets them.
@@ -1037,7 +982,6 @@ fn removing_a_collider_from_a_pad_entity_keeps_its_occupants() {
     app.update();
     assert_eq!(scratch(&app).0, 2, "a removed and re-added pad fires again");
 }
-
 /// A body whose only collider is on a layer index past 31 is on
 /// no field layer (like `ForceField::affects_layer`), not on the no-collider fallback layer 0.
 #[test]
@@ -1080,7 +1024,6 @@ fn a_collider_past_layer_31_is_not_the_no_collider_fallback() {
         "a collider on layer 40 matches no field mask"
     );
 }
-
 /// Regression: pad occupancy was only kept for dynamic bodies, so a body that
 /// stood in a pad while kinematic and was switched to dynamic there got the entry impulse on its
 /// first dynamic step (a cutscene prop or a ragdoll going limp on a jump pad was launched). A
@@ -1145,7 +1088,6 @@ fn a_kinematic_to_dynamic_switch_inside_a_pad_is_not_an_entry() {
     assert_eq!(entries(&app), 1, "coming back is an entry: v = {v:?}");
     assert!((v.y - 3.0).abs() < 1e-5, "J / m once: {v:?}");
 }
-
 #[test]
 #[ignore = "observational stable field membership micro; no wall-clock assertion"]
 fn core_perf_fields_micro() {
@@ -1184,7 +1126,6 @@ fn core_perf_fields_micro() {
         start.elapsed().as_secs_f64() * 1e6 / 120.0
     );
 }
-
 /// Field body-table rebuilds over 120 warm frames of 512 resting bodies under one global field,
 /// on two fresh worlds that must agree: the `perf-count` line of the `field_body_table_rebuilds`
 /// row in `docs/perf/budgets.ron` (ADR-10860). Stable membership reuses the table (0 per frame); the
@@ -1221,7 +1162,6 @@ fn perf_count_stable_field_body_table_rebuilds() {
     assert_eq!(rebuilds, measure(), "the count repeats");
     println!("perf-count field_body_table_rebuilds: ops={FRAMES} events={rebuilds}");
 }
-
 #[test]
 fn stable_field_membership_reuses_the_table_and_tracks_removals_between_runs() {
     let mut app = app_with_gravity(Vec3::ZERO);
@@ -1264,7 +1204,6 @@ fn stable_field_membership_reuses_the_table_and_tracks_removals_between_runs() {
         "removals persist while the run condition is false"
     );
 }
-
 /// The body-table removal observer (`clear_pad_occupancy`, ADR-10860) runs in every physics
 /// world, including scenes with no `ForceField`. A despawn must not leave an extra live entity
 /// behind (review-g's narrowing check).
@@ -1289,7 +1228,6 @@ fn a_body_despawn_without_a_force_field_spawns_no_entity() {
         "despawn grew the entity index table from {indices} to {indices_after}"
     );
 }
-
 /// The measured wins (audio frame allocs, empty morph inserts, socket lookups, field-table
 /// rebuilds) are not rows in the CPU budget registry. `cargo xtask perf-budgets` stays green if
 /// those caches are reverted. Counter tests in this crate cover one rebuild case; they are not

@@ -5,7 +5,7 @@ ADR-8358. Code: `regia_ai::formation_asset` (`FormationFile`), resolved by `regi
 `regia upgrade-project` has nothing to rewrite. A `format_version` other than 1 is refused
 (`unsupported_version`) before the body is read.
 
-A squad names a file through `ai.formation_set { asset }`. The file ships raw in a package. It is not cooked.
+A squad names a file of the project through `ai.formation_set { asset }`, which reads at most 1 MiB. The file ships raw in a package. It is not cooked.
 
 ## Schema
 

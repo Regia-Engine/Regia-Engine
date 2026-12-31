@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::sampler::TerrainMap;
+use crate::sampler::{SlumpTrigger, TerrainMap};
 
 /// Maximum scorch marks carried in the terrain uniform (shader loop bound).
 pub const MAX_SCORCH_MARKS: usize = 16;
@@ -177,6 +177,7 @@ pub fn apply_crater(map: &mut TerrainMap, crater: &Crater) -> Result<DirtyRect, 
     if rect.is_empty() {
         return Ok(rect);
     }
+    let mut changed = false;
     for row in rect.row_start..rect.row_end {
         for col in rect.col_start..rect.col_end {
             let [x, z] = map.sample_to_world(col, row);
@@ -186,9 +187,189 @@ pub fn apply_crater(map: &mut TerrainMap, crater: &Crater) -> Result<DirtyRect, 
                 let index = row as usize * map.width() as usize + col as usize;
                 let old = map.height_at_index(index);
                 map.set_height(index, old + delta);
+                changed = true;
             }
         }
     }
+    if changed {
+        map.record_slump_trigger(SlumpTrigger {
+            rect,
+            center: crater.center,
+            radius_m: crater.radius,
+            depth_m: crater.depth.abs() + crater.rim_height.abs(),
+        });
+    }
+    Ok(rect)
+}
+
+/// Applies a flat circular dig of `depth_m` (positive lowers terrain) directly to `map` and
+/// queues a [`SlumpTrigger`] so [`crate::SandSlumpRuntime`] wakes automatically (ADR-16944).
+///
+/// # Errors
+///
+/// See [`DeformError`].
+pub fn apply_dig(
+    map: &mut TerrainMap,
+    center: [f32; 2],
+    radius_m: f32,
+    depth_m: f32,
+) -> Result<DirtyRect, DeformError> {
+    if !center[0].is_finite() || !center[1].is_finite() {
+        return Err(DeformError::BadCentre(center));
+    }
+    if !radius_m.is_finite() || radius_m <= 0.0 {
+        return Err(DeformError::BadRadius(radius_m));
+    }
+    if !depth_m.is_finite() {
+        return Err(DeformError::BadDepth {
+            depth: depth_m,
+            rim: 0.0,
+        });
+    }
+    let probe = Crater {
+        center,
+        radius: radius_m,
+        depth: depth_m,
+        rim_height: 0.0,
+    };
+    let rect = crater_dirty_rect(map, &probe);
+    if rect.is_empty() || depth_m == 0.0 {
+        return Ok(rect);
+    }
+    let r2 = radius_m * radius_m;
+    let mut changed = false;
+    for row in rect.row_start..rect.row_end {
+        for col in rect.col_start..rect.col_end {
+            let [x, z] = map.sample_to_world(col, row);
+            let dx = x - center[0];
+            let dz = z - center[1];
+            if dx * dx + dz * dz < r2 {
+                let index = row as usize * map.width() as usize + col as usize;
+                let old = map.height_at_index(index);
+                map.set_height(index, old - depth_m);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        map.record_slump_trigger(SlumpTrigger {
+            rect,
+            center,
+            radius_m,
+            depth_m: depth_m.abs(),
+        });
+    }
+    Ok(rect)
+}
+
+/// Carves a dragged-body furrow along the world XZ segment `start_xz..=end_xz` and queues a
+/// [`SlumpTrigger`] so [`crate::SandSlumpRuntime`] wakes automatically (ADR-16944).
+///
+/// Material dug from the groove (`dist < radius_m`) is pushed onto the adjacent lateral banks
+/// (`radius_m <= dist < 2 * radius_m`), conserving height sum before the slump begins.
+///
+/// # Errors
+///
+/// See [`DeformError`].
+pub fn apply_drag_furrow(
+    map: &mut TerrainMap,
+    start_xz: [f32; 2],
+    end_xz: [f32; 2],
+    radius_m: f32,
+    depth_m: f32,
+) -> Result<DirtyRect, DeformError> {
+    if !start_xz[0].is_finite()
+        || !start_xz[1].is_finite()
+        || !end_xz[0].is_finite()
+        || !end_xz[1].is_finite()
+    {
+        return Err(DeformError::BadCentre(start_xz));
+    }
+    if !radius_m.is_finite() || radius_m <= 0.0 {
+        return Err(DeformError::BadRadius(radius_m));
+    }
+    if !depth_m.is_finite() || depth_m < 0.0 {
+        return Err(DeformError::BadDepth {
+            depth: depth_m,
+            rim: 0.0,
+        });
+    }
+    let outer = radius_m * 2.0;
+    let min_x = start_xz[0].min(end_xz[0]) - outer;
+    let max_x = start_xz[0].max(end_xz[0]) + outer;
+    let min_z = start_xz[1].min(end_xz[1]) - outer;
+    let max_z = start_xz[1].max(end_xz[1]) + outer;
+    let [u0, v0] = map.world_to_grid(min_x, min_z);
+    let [u1, v1] = map.world_to_grid(max_x, max_z);
+    let clamp_col = |v: f32| (v.floor().max(0.0) as u32).min(map.width().saturating_sub(1));
+    let clamp_row = |v: f32| (v.floor().max(0.0) as u32).min(map.height().saturating_sub(1));
+    let rect = DirtyRect {
+        col_start: clamp_col(u0),
+        col_end: (clamp_col(u1) + 1).min(map.width()),
+        row_start: clamp_row(v0),
+        row_end: (clamp_row(v1) + 1).min(map.height()),
+    };
+    if rect.is_empty() || depth_m == 0.0 {
+        return Ok(rect);
+    }
+    let seg_x = end_xz[0] - start_xz[0];
+    let seg_z = end_xz[1] - start_xz[1];
+    let seg_len_sq = seg_x * seg_x + seg_z * seg_z;
+    let mut groove: Vec<(usize, f32)> = Vec::new();
+    let mut banks: Vec<(usize, f32)> = Vec::new();
+    let mut removed_total = 0.0f64;
+    let mut bank_weight_total = 0.0f64;
+    for row in rect.row_start..rect.row_end {
+        for col in rect.col_start..rect.col_end {
+            let [x, z] = map.sample_to_world(col, row);
+            let t = if seg_len_sq > 1e-8 {
+                (((x - start_xz[0]) * seg_x + (z - start_xz[1]) * seg_z) / seg_len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let px = start_xz[0] + seg_x * t;
+            let pz = start_xz[1] + seg_z * t;
+            let dist = ((x - px).powi(2) + (z - pz).powi(2)).sqrt();
+            let index = row as usize * map.width() as usize + col as usize;
+            if dist < radius_m {
+                let u = dist / radius_m;
+                let cut = depth_m * (1.0 - u * u);
+                if cut > 0.0 {
+                    groove.push((index, cut));
+                    removed_total += f64::from(cut);
+                }
+            } else if dist < outer {
+                let u = (dist - radius_m) / radius_m;
+                let w = (1.0 - u) * (1.0 - u);
+                if w > 0.0 {
+                    banks.push((index, w));
+                    bank_weight_total += f64::from(w);
+                }
+            }
+        }
+    }
+    if groove.is_empty() {
+        return Ok(rect);
+    }
+    for (index, cut) in groove {
+        let old = map.height_at_index(index);
+        map.set_height(index, old - cut);
+    }
+    if bank_weight_total > 0.0 {
+        for (index, w) in banks {
+            let lift = (removed_total * f64::from(w) / bank_weight_total) as f32;
+            let old = map.height_at_index(index);
+            map.set_height(index, old + lift);
+        }
+    }
+    let center = [(start_xz[0] + end_xz[0]) * 0.5, (start_xz[1] + end_xz[1]) * 0.5];
+    let half_seg = 0.5 * seg_len_sq.sqrt();
+    map.record_slump_trigger(SlumpTrigger {
+        rect,
+        center,
+        radius_m: half_seg + outer,
+        depth_m,
+    });
     Ok(rect)
 }
 

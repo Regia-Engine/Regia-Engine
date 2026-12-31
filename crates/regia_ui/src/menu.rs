@@ -907,8 +907,21 @@ fn bar_title(world: &World, bar: Entity, index: usize) -> Option<Entity> {
         .find(|c| world.get::<MenuBarTitle>(*c).is_some_and(|t| t.0 == index))
 }
 
-/// Opens menu `index` of a menu bar below its title, closing the bar's other open menu.
+/// The next (`forward`) or previous enabled menu of a bar after menu `from`, wrapping around;
+/// `None` when there is no other.
+fn step_bar(menus: &[MenuItem], from: usize, forward: bool) -> Option<usize> {
+    let n = menus.len();
+    (1..n)
+        .map(|k| (from + if forward { k } else { n - k }) % n)
+        .find(|&i| menus[i].enabled)
+}
+
+/// Opens menu `index` of a menu bar below its title, closing the bar's other open menu. A disabled
+/// menu does not open.
 pub fn open_bar_menu(world: &mut World, bar: Entity, index: usize) -> Option<PopupHandle> {
+    if !world.get::<MenuBar>(bar)?.menus.get(index)?.enabled {
+        return None;
+    }
     for open in open_menus_of_host(world, bar) {
         close_popup(world, open);
     }
@@ -924,13 +937,26 @@ pub fn open_bar_menu(world: &mut World, bar: Entity, index: usize) -> Option<Pop
     )
 }
 
-/// Ensures each [`MenuBar`] has one focusable title child per menu, labelled.
+/// Makes a row's or title's [`Disabled`] marker match `enabled`.
+fn set_enabled(world: &mut World, entity: Entity, enabled: bool) {
+    if world.get::<Disabled>(entity).is_some() == enabled {
+        if enabled {
+            world.entity_mut(entity).remove::<Disabled>();
+        } else {
+            world.entity_mut(entity).insert(Disabled);
+        }
+    }
+}
+
+/// Ensures each [`MenuBar`] has one focusable title child per menu, labelled, and disabled with its
+/// menu.
 fn sync_menu_bars(world: &mut World) {
-    let bars: Vec<(Entity, Vec<String>)> = with_query::<(Entity, &MenuBar), (), _>(world, |world, q| {
-        q.iter(world)
-            .map(|(e, b)| (e, b.menus.iter().map(|m| m.label.clone()).collect()))
-            .collect()
-    });
+    let bars: Vec<(Entity, Vec<(String, bool)>)> =
+        with_query::<(Entity, &MenuBar), (), _>(world, |world, q| {
+            q.iter(world)
+                .map(|(e, b)| (e, b.menus.iter().map(|m| (m.label.clone(), m.enabled)).collect()))
+                .collect()
+        });
     for (bar, labels) in bars {
         if world.get::<Classes>(bar).is_none() {
             world
@@ -946,7 +972,8 @@ fn sync_menu_bars(world: &mut World) {
             })
             .unwrap_or_default();
         if titles.len() == labels.len() {
-            for (title, label) in titles.into_iter().zip(labels) {
+            for (title, (label, enabled)) in titles.into_iter().zip(labels) {
+                set_enabled(world, title, enabled);
                 let text_child = world
                     .get::<Children>(title)
                     .and_then(|c| c.iter().find(|e| world.get::<Text>(*e).is_some()));
@@ -967,7 +994,7 @@ fn sync_menu_bars(world: &mut World) {
         for title in titles {
             world.entity_mut(title).despawn();
         }
-        for (i, label) in labels.iter().enumerate() {
+        for (i, (label, enabled)) in labels.iter().enumerate() {
             let style = row_style(world);
             let title = world
                 .spawn((
@@ -982,6 +1009,7 @@ fn sync_menu_bars(world: &mut World) {
                     ChildOf(bar),
                 ))
                 .id();
+            set_enabled(world, title, *enabled);
             label_node(world, title, label, false);
         }
         world.resource_mut::<crate::layout::LayoutDirty>().mark();
@@ -1006,14 +1034,7 @@ pub fn refresh_open_rows(world: &mut World) {
         if world.get::<Classes>(entity).is_some_and(|c| c.0 != classes) {
             world.entity_mut(entity).insert(Classes(classes));
         }
-        let disabled = world.get::<Disabled>(entity).is_some();
-        if disabled == item.enabled {
-            if item.enabled {
-                world.entity_mut(entity).remove::<Disabled>();
-            } else {
-                world.entity_mut(entity).insert(Disabled);
-            }
-        }
+        set_enabled(world, entity, item.enabled);
         let glyph = if item.checkable && item.checked {
             CHECK_GLYPH
         } else {
@@ -1355,8 +1376,7 @@ fn menu_keys(world: &mut World, input: &FrameInput) {
             let MenuSource::Bar(i) = menu.source else {
                 return None;
             };
-            let n = world.get::<MenuBar>(menu.host)?.menus.len();
-            (n > 1).then(|| if forward { (i + 1) % n } else { (i + n - 1) % n })
+            step_bar(&world.get::<MenuBar>(menu.host)?.menus, i, forward)
         };
         if input.right {
             if has_submenu {
@@ -2156,5 +2176,50 @@ mod tests {
             path_keys(&world, host, MenuSource::Bar(0), &[0]),
             vec!["view".to_owned(), "grid".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_disabled_bar_menu_does_not_open() {
+        let mut world = World::new();
+        world.init_resource::<crate::layout::LayoutDirty>();
+        let menu = |id: &str| MenuItem::new(id, id).with_submenu(vec![MenuItem::new("a", "A").into()]);
+        let bar = world
+            .spawn((
+                UiNode,
+                MenuBar {
+                    menus: vec![menu("file"), menu("debug").disabled(), menu("help")],
+                },
+            ))
+            .id();
+        sync_menu_bars(&mut world);
+        let title = |world: &World, i: usize| bar_title(world, bar, i).expect("title");
+        assert!(world.get::<Disabled>(title(&world, 0)).is_none());
+        assert!(world.get::<Disabled>(title(&world, 1)).is_some());
+        open_bar_menu(&mut world, bar, 0).expect("an enabled menu opens");
+        assert!(open_bar_menu(&mut world, bar, 1).is_none());
+        assert!(
+            open_menu_of(&world, bar, MenuSource::Bar(0), &[]).is_some(),
+            "the open menu stays"
+        );
+        // Enabling it later is picked up by the title that already exists.
+        let first = title(&world, 1);
+        world.get_mut::<MenuBar>(bar).expect("bar").menus[1].enabled = true;
+        sync_menu_bars(&mut world);
+        assert_eq!(title(&world, 1), first);
+        assert!(world.get::<Disabled>(first).is_none());
+        assert!(open_bar_menu(&mut world, bar, 1).is_some());
+    }
+
+    #[test]
+    fn stepping_along_a_bar_passes_over_disabled_menus() {
+        let menus = [
+            MenuItem::new("file", "File"),
+            MenuItem::new("debug", "Debug").disabled(),
+            MenuItem::new("help", "Help"),
+        ];
+        assert_eq!(step_bar(&menus, 0, true), Some(2));
+        assert_eq!(step_bar(&menus, 2, false), Some(0));
+        assert_eq!(step_bar(&menus, 2, true), Some(0));
+        assert_eq!(step_bar(&menus[..2], 0, true), None);
     }
 }

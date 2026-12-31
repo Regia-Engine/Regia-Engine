@@ -211,6 +211,19 @@ pub fn should_use_bullet(shape: &Shape, linear_velocity: Vec3, cfg: &RigidDebris
     min_extent <= cfg.bullet_max_extent || speed_sq >= min_v * min_v
 }
 
+/// The shapes contacts are made for: the children of a compound with their transforms, or the shape
+/// itself.
+fn contact_leaves(shape: &Shape) -> Vec<(&Shape, Option<Transform>)> {
+    match shape {
+        Shape::Compound(compound) => compound
+            .children()
+            .iter()
+            .map(|child| (&child.shape, Some(child.transform)))
+            .collect(),
+        _ => vec![(shape, None)],
+    }
+}
+
 /// Query all live static bodies in `world` (in ascending [`BodyId`] order) for overlap with
 /// `(shape, transform)`. Returns the deepest overlap whose penetration exceeds `overlap_slop`.
 #[must_use]
@@ -230,11 +243,7 @@ pub fn query_static_overlap(
         is_static: false,
         is_fast: false,
     };
-    let cand_side = ContactShape {
-        shape,
-        material: Material::default(),
-        enable_hit_events: false,
-    };
+    let cand_leaves = contact_leaves(shape);
 
     let mut worst: Option<StaticOverlap> = None;
     for sid in world.static_body_ids_sorted() {
@@ -252,43 +261,69 @@ pub fn query_static_overlap(
             is_static: true,
             is_fast: false,
         };
-        let static_side = ContactShape {
-            shape: static_shape,
-            material: Material::default(),
-            enable_hit_events: false,
-        };
-
-        let flipped = needs_flip(static_shape, shape);
-        let mut sim = ContactSim::new(true, false);
-        if flipped {
-            sim.update(cand_side, &cand_body, static_side, &static_body);
-        } else {
-            sim.update(static_side, &static_body, cand_side, &cand_body);
-        }
-
-        let mut min_sep = f32::INFINITY;
-        for pt in sim.manifold.points() {
-            if pt.separation < min_sep {
-                min_sep = pt.separation;
-            }
-        }
-        let pen = -min_sep;
-        if pen > overlap_slop {
-            let push_normal = if flipped {
-                -sim.manifold.normal
-            } else {
-                sim.manifold.normal
+        for (static_leaf, static_local) in contact_leaves(static_shape) {
+            let static_side = ContactShape {
+                shape: static_leaf,
+                material: Material::default(),
+                enable_hit_events: false,
             };
-            let take = match worst {
-                None => true,
-                Some(prev) => pen > prev.penetration,
-            };
-            if take {
-                worst = Some(StaticOverlap {
-                    static_body: sid,
-                    penetration: pen,
-                    push_normal,
-                });
+
+            for &(cand_leaf, cand_local) in &cand_leaves {
+                let cand_side = ContactShape {
+                    shape: cand_leaf,
+                    material: Material::default(),
+                    enable_hit_events: false,
+                };
+                let flipped = needs_flip(static_leaf, cand_leaf);
+                let mut sim = ContactSim::new(true, false);
+                if flipped {
+                    sim.update_with_local_transforms(
+                        cand_side,
+                        &cand_body,
+                        cand_local,
+                        static_side,
+                        &static_body,
+                        static_local,
+                    );
+                } else {
+                    sim.update_with_local_transforms(
+                        static_side,
+                        &static_body,
+                        static_local,
+                        cand_side,
+                        &cand_body,
+                        cand_local,
+                    );
+                }
+
+                // A mesh or height field touches with one manifold per group of triangles.
+                for manifold in sim.manifolds() {
+                    let mut min_sep = f32::INFINITY;
+                    for pt in manifold.points() {
+                        if pt.separation < min_sep {
+                            min_sep = pt.separation;
+                        }
+                    }
+                    let pen = -min_sep;
+                    if pen > overlap_slop {
+                        let push_normal = if flipped {
+                            -manifold.normal
+                        } else {
+                            manifold.normal
+                        };
+                        let take = match worst {
+                            None => true,
+                            Some(prev) => pen > prev.penetration,
+                        };
+                        if take {
+                            worst = Some(StaticOverlap {
+                                static_body: sid,
+                                penetration: pen,
+                                push_normal,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -362,4 +397,79 @@ pub fn max_static_penetration(world: &World, id: BodyId) -> f32 {
     query_static_overlap(world, shape, xf, 0.0)
         .map(|o| o.penetration)
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod overlap_manifold_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::{BodyDef, BodyType, Quaternion, Shape, ShapeDef, Vec3, World, WorldDef};
+
+    #[test]
+    fn query_static_overlap_checks_all_mesh_manifolds() {
+        // Build an L-shaped static corner mesh (floor y=0 and wall x=0) so a sphere centered at
+        // (0.05, 0.35, 0.0) with radius 0.4 touches the floor (pen=0.05) and deeply penetrates
+        // the wall (pen=0.35), generating 2 manifolds where manifold 0 is the floor.
+        let verts = vec![
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(-2.0, 0.0, 2.0),
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(0.0, 2.0, -2.0),
+            Vec3::new(0.0, 2.0, 2.0),
+            Vec3::new(0.0, 0.0, 2.0),
+        ];
+        let tris = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7];
+        let mesh =
+            crate::geom::mesh::Mesh::build(&crate::geom::mesh::MeshDef::new(&verts, &tris)).expect("mesh");
+        let mut world = World::new(WorldDef::default());
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::ZERO,
+                ShapeDef::new(Shape::mesh(mesh)),
+            ))
+            .expect("static mesh");
+        let sphere = Shape::sphere(Vec3::ZERO, 0.4);
+        let hit = query_static_overlap(
+            &world,
+            &sphere,
+            Transform::new(Vec3::new(0.05, 0.35, 0.0), Quaternion::IDENTITY),
+            0.0,
+        )
+        .expect("overlap");
+        assert!(
+            hit.penetration > 0.3,
+            "missed deeper second manifold: {}",
+            hit.penetration
+        );
+    }
+}
+
+#[cfg(test)]
+mod overlap_compound_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::{BodyDef, BodyType, Shape, ShapeDef, Vec3, World, WorldDef};
+
+    #[test]
+    fn query_static_overlap_detects_static_compound_body() {
+        use crate::geom::compound::{Compound, CompoundChild};
+        let mut world = World::new(WorldDef::default());
+        let compound = Compound::new(vec![CompoundChild::new(
+            Shape::cuboid(1.0, 1.0, 1.0),
+            Transform::IDENTITY,
+        )])
+        .expect("compound");
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::ZERO,
+                ShapeDef::new(Shape::compound(compound)),
+            ))
+            .expect("static compound");
+        let sphere = Shape::sphere(Vec3::ZERO, 0.5);
+        assert!(query_static_overlap(&world, &sphere, Transform::IDENTITY, 0.0).is_some());
+    }
 }

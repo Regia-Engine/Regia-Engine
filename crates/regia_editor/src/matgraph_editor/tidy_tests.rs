@@ -636,3 +636,51 @@ fn texture_defaults_report_shared_linear_sampling_accurately() {
         assert_eq!(doc(&world).sink_get(color_slot), Some("alb"));
     }
 }
+
+/// Cleanup follows a named reroute from its usage to its declaration and what feeds it.
+#[test]
+fn cleanup_keeps_what_a_named_reroute_reads() {
+    let mut doc = MatGraphDoc::default();
+    let nodes = [
+        ("tint", Node::Vec3([1.0, 0.0, 0.0])),
+        (
+            "decl",
+            Node::NamedRerouteDecl {
+                name: "t".into(),
+                input: "tint".into(),
+            },
+        ),
+        ("read", Node::NamedRerouteUse("t".into())),
+        ("dead", Node::Float(1.0)),
+    ];
+    for (name, node) in nodes {
+        doc.add_node(Some(name), node, None).expect("add");
+    }
+    doc.set_output("base_color", Some("read")).expect("output");
+    assert_eq!(tidy::cleanup_doc(&mut doc).expect("cleanup"), ["dead"]);
+    assert!(model::diagnose(&doc.graph, None, None).ok);
+}
+
+/// Cleanup keeps the nodes a layer's mask reads, with or without a wired surface output.
+#[test]
+fn cleanup_keeps_what_a_layer_mask_reads() {
+    for wired in [false, true] {
+        let mut doc = MatGraphDoc::default();
+        doc.add_node(Some("k"), Node::Float(0.5), None).expect("add");
+        doc.add_node(Some("mask"), Node::Saturate("k".into()), None)
+            .expect("add");
+        doc.add_node(Some("dead"), Node::Float(1.0), None).expect("add");
+        if wired {
+            doc.add_node(Some("rough"), Node::Float(0.2), None).expect("add");
+            doc.set_output("roughness", Some("rough")).expect("output");
+        }
+        let mut slot = regia_matgraph::MaterialLayerSlot::new("top", "assets/top.matlayer.ron");
+        slot.mask_node = Some("mask".into());
+        doc.graph.layers.push(slot);
+        assert_eq!(
+            tidy::cleanup_doc(&mut doc).expect("cleanup"),
+            ["dead"],
+            "wired: {wired}"
+        );
+    }
+}

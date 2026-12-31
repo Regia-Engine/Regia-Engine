@@ -19,6 +19,8 @@ use crate::views::ViewKind;
 const PREF_KEY: &str = "viewport.overlays";
 const MAX_PRESETS: usize = 32;
 const MAX_SAVED_BYTES: usize = 256 * 1024;
+/// Collapsed overlay header width, logical points. The window's minimum inner width uses the same 72.
+pub(crate) const HEADER_WIDTH: f32 = 72.0;
 
 /// A toolbar control group; widget identities use its stable key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -606,11 +608,223 @@ fn text_scale(style: &egui::Style) -> f32 {
     }
 }
 
+/// The most button padding and row gap (points) a floating toolbar uses.
+const OVERLAY_BUTTON_PADDING: egui::Vec2 = egui::vec2(4.0, 1.0);
+const OVERLAY_ROW_GAP: f32 = 3.0;
+
+/// `style` with the spacing of the floating toolbars. They lie over the scene, so they are denser
+/// than a panel: roomier buttons wrap into more rows and hide more of the picture.
+fn overlay_style(style: &egui::Style) -> egui::Style {
+    let mut style = style.clone();
+    let spacing = &mut style.spacing;
+    spacing.button_padding = spacing.button_padding.min(OVERLAY_BUTTON_PADDING);
+    spacing.item_spacing.y = spacing.item_spacing.y.min(OVERLAY_ROW_GAP);
+    style
+}
+
 /// The width an expanded horizontal `group` gives its controls under `style`: the group's width
 /// at that text size less the 16 points of its frame.
 #[cfg(test)]
 pub(crate) fn row_width(group: Group, style: &egui::Style) -> f32 {
     (text_scale(style) * group.width() - 16.0).max(4.0)
+}
+
+/// What an overlay drawn over a pane belongs to, back to front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneStack {
+    /// Overlays extensions add.
+    Extensions,
+    /// The editor's own groups and the Overlays menu.
+    Groups,
+}
+
+impl PaneStack {
+    const ALL: [Self; 2] = [Self::Extensions, Self::Groups];
+
+    /// The empty layer the docked panes' overlays of this stack sit on.
+    fn base(self) -> egui::LayerId {
+        let key = match self {
+            Self::Extensions => "regia_editor::viewport_overlays::extensions",
+            Self::Groups => "regia_editor::viewport_overlays::groups",
+        };
+        egui::LayerId::new(egui::Order::Middle, egui::Id::new(key))
+    }
+}
+
+/// Puts the [`PaneStack`] base layers under every window. egui keeps layers of one order in the
+/// order they were first seen and only raises areas that open or are pressed, so the bases, which
+/// do neither, stay lowest when this runs before the first window of a context is drawn.
+pub(crate) fn reserve_layers(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| {
+        for base in PaneStack::ALL.map(PaneStack::base) {
+            if !memory.layer_ids().any(|layer| layer == base) {
+                memory.areas_mut().move_to_top(base);
+            }
+        }
+    });
+}
+
+/// An area drawn over the viewport pane of `ui`: above the pane, below every dialog and floating
+/// window, and still there after a click on it, which would raise a plain area over an open
+/// dialog. egui draws a sublayer right above its parent, so the parent is a [`reserve_layers`]
+/// base for a docked pane and the pane's own window for a floating one. Call once per pass.
+pub(crate) fn pane_area(ui: &egui::Ui, stack: PaneStack, id: egui::Id) -> egui::Area {
+    let ctx = ui.ctx();
+    let host = ui.layer_id();
+    let parent = if host.order < egui::Order::Middle {
+        reserve_layers(ctx);
+        stack.base()
+    } else {
+        host
+    };
+    ctx.set_sublayer(parent, egui::LayerId::new(parent.order, id));
+    egui::Area::new(id).order(parent.order)
+}
+
+/// Whether `layer` was placed by [`pane_area`] this pass: a toolbar over a pane, not a window.
+pub(crate) fn is_pane_layer(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    ctx.memory(|memory| memory.areas().parent_layer(layer).is_some())
+}
+
+/// Whether an expanded `group` is wider than the pane and folds into its header menu.
+fn too_wide(group: Group, state: &Overlay, text_scale: f32, rect: egui::Rect) -> bool {
+    let authored = if state.vertical { 240.0 } else { group.width() };
+    !state.collapsed && authored * text_scale > rect.width()
+}
+
+/// One default top-edge group after [`pack_top_groups`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PackedGroup {
+    /// Top-left inside the pane.
+    pub pos: egui::Pos2,
+    /// Size the group is drawn at.
+    pub size: egui::Vec2,
+    /// Draw the header only. The saved collapsed flag is left unchanged.
+    pub header_only: bool,
+}
+
+/// One slot per overlay group, in the order the sizes were given to [`pack_top_groups`].
+pub(crate) type PackedGroups = [Option<PackedGroup>; Group::ALL.len()];
+
+/// Packs default top-edge groups into rows that do not overlap each other or `reserved`.
+///
+/// Expanded sizes are used when every one fits inside `rect` without crossing `reserved`.
+/// Otherwise the header sizes are used. A group that still does not fit is `None` and is not
+/// drawn this pass.
+///
+/// Slot `i` of the result belongs to size `i`; slots past the sizes given are `None`. Every pane
+/// packs on every egui pass, so the result is a fixed array and nothing here allocates.
+pub(crate) fn pack_top_groups(
+    rect: egui::Rect,
+    margin: f32,
+    expanded: &[egui::Vec2],
+    header: &[egui::Vec2],
+    reserved: egui::Rect,
+) -> PackedGroups {
+    let count = expanded.len().min(header.len()).min(Group::ALL.len());
+    let expanded = &expanded[..count];
+    let header = &header[..count];
+    if let Some(placed) = try_pack(rect, margin, expanded, reserved, false) {
+        return placed;
+    }
+    if let Some(placed) = try_pack(rect, margin, header, reserved, true) {
+        return placed;
+    }
+    let above = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, reserved.min.y - margin));
+    if above.height() > 8.0
+        && let Some(placed) = try_pack(above, margin, header, egui::Rect::NOTHING, true)
+    {
+        return placed;
+    }
+    let beside = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2((reserved.min.x - margin).max(rect.min.x), rect.max.y),
+    );
+    if beside.width() > 8.0
+        && let Some(placed) = try_pack(beside, margin, header, egui::Rect::NOTHING, true)
+    {
+        return placed;
+    }
+    greedy_partial(rect, margin, header, reserved)
+}
+
+fn try_pack(
+    rect: egui::Rect,
+    margin: f32,
+    sizes: &[egui::Vec2],
+    reserved: egui::Rect,
+    header_only: bool,
+) -> Option<PackedGroups> {
+    let mut out: PackedGroups = [None; Group::ALL.len()];
+    let mut flow = rect.min;
+    let mut row_height = 0.0_f32;
+    for (index, size) in sizes.iter().enumerate() {
+        if size.x > rect.width() + 0.5 || size.y > rect.height() + 0.5 {
+            return None;
+        }
+        if flow.x > rect.min.x + 0.5 && flow.x + size.x > rect.max.x + 0.5 {
+            flow.x = rect.min.x;
+            flow.y += row_height + margin;
+            row_height = 0.0;
+        }
+        if flow.y + size.y > rect.max.y + 0.5 {
+            return None;
+        }
+        let candidate = egui::Rect::from_min_size(flow, *size);
+        if !fits_pack(rect, reserved, &out, candidate) {
+            return None;
+        }
+        out[index] = Some(PackedGroup {
+            pos: flow,
+            size: *size,
+            header_only,
+        });
+        flow.x += size.x + margin;
+        row_height = row_height.max(size.y);
+    }
+    Some(out)
+}
+
+fn greedy_partial(rect: egui::Rect, margin: f32, sizes: &[egui::Vec2], reserved: egui::Rect) -> PackedGroups {
+    let mut out: PackedGroups = [None; Group::ALL.len()];
+    let mut flow = rect.min;
+    let mut row_height = 0.0_f32;
+    for (index, size) in sizes.iter().enumerate() {
+        let mut at = flow;
+        let wrapped = at.x > rect.min.x + 0.5 && at.x + size.x > rect.max.x + 0.5;
+        if wrapped {
+            at.x = rect.min.x;
+            at.y += row_height + margin;
+        }
+        let candidate = egui::Rect::from_min_size(at, *size);
+        if fits_pack(rect, reserved, &out, candidate) {
+            out[index] = Some(PackedGroup {
+                pos: at,
+                size: *size,
+                header_only: true,
+            });
+            flow = egui::pos2(at.x + size.x + margin, at.y);
+            row_height = if wrapped { size.y } else { row_height.max(size.y) };
+        }
+    }
+    out
+}
+
+fn fits_pack(rect: egui::Rect, reserved: egui::Rect, placed: &PackedGroups, candidate: egui::Rect) -> bool {
+    candidate.min.x >= rect.min.x - 0.5
+        && candidate.min.y >= rect.min.y - 0.5
+        && candidate.max.x <= rect.max.x + 0.5
+        && candidate.max.y <= rect.max.y + 0.5
+        && !rects_overlap(candidate, reserved)
+        && placed
+            .iter()
+            .flatten()
+            .all(|prev| !rects_overlap(candidate, egui::Rect::from_min_size(prev.pos, prev.size)))
+}
+
+fn rects_overlap(a: egui::Rect, b: egui::Rect) -> bool {
+    let hit = a.intersect(b);
+    hit.width() > 1.0 && hit.height() > 1.0
 }
 
 /// Draws independent groups over `pane_rect`; never advances `ui`'s cursor. When `game_view` is
@@ -646,7 +860,7 @@ pub(crate) fn show(
         return;
     }
     // Orbit and pan are secondary and middle drags on the pane image, which is
-    // already drawn under these foreground areas. While either button is down the
+    // already drawn under these areas. While either button is down the
     // chrome stays out of the hit test so the drag reaches the camera (a small
     // instance pane is otherwise covered by the expanded groups).
     //
@@ -682,50 +896,117 @@ pub(crate) fn show(
         return;
     }
     let text_scale = text_scale(ui.style());
-    let mut flow = rect.min;
-    let mut row_height = 0.0_f32;
+    let overlay_style = std::sync::Arc::new(overlay_style(ui.style()));
+    let header_h = ui.spacing().interact_size.y + 16.0;
+    let menu_size_id = id.with("menu-size");
+    let menu_size = ctx
+        .data(|d| d.get_temp::<egui::Vec2>(menu_size_id))
+        .unwrap_or(egui::vec2(90.0, 30.0))
+        .min(rect.size());
+    let reserved = egui::Rect::from_min_size(rect.max - menu_size, menu_size);
+    // The groups sharing the top row, packed at the front of fixed arrays. `flow_slot[i]` is
+    // where `Group::ALL[i]` sits in them.
+    let mut flow_slot = [None; Group::ALL.len()];
+    let mut flow_expanded = [egui::Vec2::ZERO; Group::ALL.len()];
+    let mut flow_header = [egui::Vec2::ZERO; Group::ALL.len()];
+    let mut flow_count = 0;
     if !game_view {
-        for group in Group::ALL {
+        for (index, group) in Group::ALL.into_iter().enumerate() {
+            let Some(state) = layout.get(group.key()) else {
+                continue;
+            };
+            // Only the untouched top edge shares a row. A dragged or docked group keeps its own place.
+            if state.dock != Dock::Top || state.position != [0.0, 0.0] {
+                continue;
+            }
+            let header = egui::vec2(
+                (HEADER_WIDTH * text_scale).clamp(20.0, rect.width().max(20.0)),
+                header_h.clamp(1.0, rect.height().max(1.0)),
+            );
+            let expanded = if state.collapsed || too_wide(group, state, text_scale, rect) {
+                header
+            } else {
+                let authored = text_scale * if state.vertical { 240.0 } else { group.width() };
+                let estimate = egui::vec2(
+                    authored.clamp(20.0, rect.width().max(20.0)),
+                    header_h.clamp(1.0, rect.height().max(1.0)),
+                );
+                ctx.data(|d| d.get_temp::<egui::Vec2>(id.with(group.key()).with("expanded-size")))
+                    .unwrap_or(estimate)
+                    .min(rect.size())
+                    .max(egui::vec2(20.0, 1.0))
+            };
+            flow_slot[index] = Some(flow_count);
+            flow_expanded[flow_count] = expanded.min(rect.size());
+            flow_header[flow_count] = header;
+            flow_count += 1;
+        }
+    }
+    let packed = pack_top_groups(
+        rect,
+        margin,
+        &flow_expanded[..flow_count],
+        &flow_header[..flow_count],
+        reserved,
+    );
+    if !game_view {
+        for (index, group) in Group::ALL.into_iter().enumerate() {
             let Some(state) = layout.get(group.key()) else {
                 continue;
             };
             let area_id = id.with(group.key());
-            let width = text_scale
-                * if state.collapsed {
-                    72.0
-                } else if state.vertical {
-                    240.0
-                } else {
-                    group.width()
-                };
-            let width = width.min(rect.width()).max(20.0);
-            let size_id = area_id.with("measured-size");
-            let measured = ctx.data(|d| d.get_temp::<egui::Vec2>(size_id));
-            let size = measured.unwrap_or(egui::vec2(width, ui.spacing().interact_size.y + 16.0));
-            let size = size.min(rect.size());
-            let mut pos = position(rect, size, state);
-            // Default top-edge groups pack into rows. Customized positions remain independent.
-            if state.dock == Dock::Top && state.position == [0.0, 0.0] {
-                if flow.x > rect.min.x && flow.x + size.x > rect.max.x {
-                    flow.x = rect.min.x;
-                    flow.y += row_height + margin;
-                    row_height = 0.0;
-                }
-                pos = flow;
-                flow.x += size.x + margin;
-                row_height = row_height.max(size.y);
+            let default_top = state.dock == Dock::Top && state.position == [0.0, 0.0];
+            let pack = flow_slot[index].and_then(|slot: usize| packed[slot]);
+            // No free rectangle left: skip the group this pass rather than stack it on another.
+            if default_top && pack.is_none() {
+                continue;
             }
-            let free = (rect.size() - size).max(egui::Vec2::ZERO);
-            pos.x = pos.x.clamp(rect.min.x, rect.min.x + free.x);
-            pos.y = pos.y.clamp(rect.min.y, rect.min.y + free.y);
-            let shown = egui::Area::new(area_id)
-                .order(egui::Order::Foreground)
+            let folds = too_wide(group, state, text_scale, rect);
+            let size_id = area_id.with("measured-size");
+            let presentation_id = area_id.with("presentation");
+            let presentation = (folds, state.collapsed, state.vertical);
+            if ctx.data(|d| d.get_temp::<(bool, bool, bool)>(presentation_id)) != Some(presentation) {
+                ctx.data_mut(|d| {
+                    d.remove::<egui::Vec2>(size_id);
+                    d.insert_temp(presentation_id, presentation);
+                });
+            }
+            let measured = ctx.data(|d| d.get_temp::<egui::Vec2>(size_id));
+            let (pos, width, draw_collapsed, drawn) = if let Some(pack) = pack {
+                (
+                    pack.pos,
+                    pack.size.x.max(20.0),
+                    state.collapsed || folds || pack.header_only,
+                    pack.size,
+                )
+            } else {
+                let width = text_scale
+                    * if state.collapsed || folds {
+                        HEADER_WIDTH
+                    } else if state.vertical {
+                        240.0
+                    } else {
+                        group.width()
+                    };
+                let width = width.min(rect.width()).max(20.0);
+                let size = measured.unwrap_or(egui::vec2(width, header_h)).min(rect.size());
+                let mut pos = position(rect, size, state);
+                let free = (rect.size() - size).max(egui::Vec2::ZERO);
+                pos.x = pos.x.clamp(rect.min.x, rect.min.x + free.x);
+                pos.y = pos.y.clamp(rect.min.y, rect.min.y + free.y);
+                (pos, width, state.collapsed || folds, size)
+            };
+            // Header-only for lack of room: the saved layout stays expanded, and the glyph menu
+            // holds every control.
+            let overflow = draw_collapsed && !state.collapsed;
+            let shown = pane_area(ui, PaneStack::Groups, area_id)
                 .fixed_pos(pos)
                 .default_size(egui::vec2(width, 32.0))
                 .constrain_to(rect)
                 .movable(false)
                 .fade_in(false)
                 .show(&ctx, |ui| {
+                    ui.set_style(std::sync::Arc::clone(&overlay_style));
                     ui.set_width(width);
                     ui.set_clip_rect(rect);
                     // A named toolbar for screen readers: a reader announces the group as focus enters
@@ -755,15 +1036,28 @@ pub(crate) fn show(
                                     ));
                                 });
                             crate::a11y_bridge::name_node_lazy(&drag, || {
-                                format!("Drag {} overlay", group.label())
+                                tr!(
+                                    "ed-viewport-overlays-drag-name",
+                                    "Drag { $label } overlay",
+                                    label = group.label()
+                                )
                             });
                             if drag.dragged() && first_pass {
                                 pending.push(
                                 json!({"action":"set", "pane":pane, "group":group.key(), "dock":"floating",
-                                "position":normalized_position(rect, size, pos + drag.drag_delta())}),
+                                "position":normalized_position(rect, drawn, pos + drag.drag_delta())}),
                             );
                             }
-                            let menu = overlay_menu(ui, group.glyph(), |ui| {
+                            let button_label = if overflow {
+                                tr!(
+                                    "ed-viewport-overlays-overflow-button",
+                                    "{ $glyph } …",
+                                    glyph = group.glyph()
+                                )
+                            } else {
+                                group.glyph().to_owned()
+                            };
+                            let menu = overlay_menu(ui, &button_label, |ui| {
                                 ui.menu_button(tr!("ed-viewport-overlays-layout", "Layout"), |ui| {
                                     layout_controls(ui, pane, group, state, &mut pending)
                                 });
@@ -771,11 +1065,32 @@ pub(crate) fn show(
                                 egui::ScrollArea::both()
                                     .max_height(rect.height() * 0.7)
                                     .show(ui, |ui| {
-                                        group_controls(ui, world, group, pane, &mut pending, &mut controls);
+                                        ui.vertical(|ui| {
+                                            group_controls(
+                                                ui,
+                                                world,
+                                                group,
+                                                pane,
+                                                &mut pending,
+                                                &mut controls,
+                                            );
+                                        });
                                     });
                             });
                             crate::a11y_bridge::name_node_lazy(&menu, || {
-                                format!("{} overlay", group.label())
+                                if overflow {
+                                    tr!(
+                                        "ed-viewport-overlays-overflow-name",
+                                        "{ $label } overflow",
+                                        label = group.label()
+                                    )
+                                } else {
+                                    tr!(
+                                        "ed-viewport-overlays-group-name",
+                                        "{ $label } overlay",
+                                        label = group.label()
+                                    )
+                                }
                             });
                             menu.on_hover_ui(|ui| {
                                 ui.label(tr!(
@@ -787,7 +1102,7 @@ pub(crate) fn show(
                         });
                         // A scroll area must be a separate vertical child: inside a wrapped
                         // header row its painted controls can extend beyond the frame response.
-                        if !state.collapsed {
+                        if !draw_collapsed {
                             // The area's content is laid out in last frame's size, so the scroll area
                             // would never grow past it (egui falls back to its 64-point minimum): it
                             // grows to its content up to the cap instead, and wrapped rows of larger
@@ -816,6 +1131,11 @@ pub(crate) fn show(
                 // toolbar is visible and usable immediately, including after a view-kind switch.
                 ctx.request_discard("Measure viewport overlays");
             }
+            // A header-only pass must not replace the expanded measurement, or the next frame
+            // would think the expanded group fits and the two modes would alternate.
+            if !draw_collapsed {
+                ctx.data_mut(|d| d.insert_temp(area_id.with("expanded-size"), shown.response.rect.size()));
+            }
             ctx.data_mut(|d| d.insert_temp(size_id, shown.response.rect.size()));
         }
     }
@@ -823,13 +1143,7 @@ pub(crate) fn show(
     // drawn last so other groups cannot cover the keyboard recovery menu.
     // In the pane's bottom-right corner by its measured size (90 x 30 points until measured),
     // so a wider font or a larger text scale keeps it whole inside the pane (ADR-8679).
-    let menu_size_id = id.with("menu-size");
-    let menu_size = ctx
-        .data(|d| d.get_temp::<egui::Vec2>(menu_size_id))
-        .unwrap_or(egui::vec2(90.0, 30.0))
-        .min(rect.size());
-    let menu = egui::Area::new(id.with("menu"))
-        .order(egui::Order::Foreground)
+    let menu = pane_area(ui, PaneStack::Groups, id.with("menu"))
         .fixed_pos(rect.max - menu_size)
         .constrain_to(rect)
         .movable(false)
@@ -869,7 +1183,7 @@ pub(crate) fn show(
                             ui.separator();
                             let name_id = id.with("preset-name");
                             let mut name = ctx.data(|d| d.get_temp::<String>(name_id)).unwrap_or_default();
-                            let response = ui.text_edit_singleline(&mut name);
+                            let response = ui.add(crate::controls::floor_text_line(ui, &mut name));
                             crate::a11y_bridge::name_node(&response, "Overlay preset name");
                             ctx.data_mut(|d| d.insert_temp(name_id, name.clone()));
                             if ui
@@ -928,6 +1242,9 @@ pub(crate) fn show(
                 });
             });
         });
+    // Keep the recovery menu above sibling groups while its pane's parent layer
+    // still determines the relationship to floating editor windows.
+    ctx.move_to_top(menu.response.layer_id);
     let measured_menu = menu.response.rect.size();
     let stored_menu = ctx.data(|d| d.get_temp::<egui::Vec2>(menu_size_id));
     if stored_menu != Some(measured_menu) {
@@ -968,6 +1285,20 @@ fn needs_remeasure(stored: Option<egui::Vec2>, measured: egui::Vec2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The floating toolbars are denser than a panel, and a preference that is denser still stays.
+    #[test]
+    fn overlay_style_caps_the_spacing() {
+        let mut style = egui::Style::default();
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+        let capped = overlay_style(&style);
+        assert_eq!(capped.spacing.button_padding, egui::vec2(4.0, 1.0));
+        assert_eq!(capped.spacing.item_spacing, egui::vec2(8.0, 3.0));
+        style.spacing.button_padding = egui::vec2(2.0, 0.0);
+        style.spacing.item_spacing.y = 1.0;
+        assert_eq!(overlay_style(&style).spacing, style.spacing);
+    }
 
     /// ADR-10809: the overlays menu asks egui for a second pass only while its size is unknown or
     /// has moved by more than a point; sub-point wobble never discards.
@@ -1038,5 +1369,50 @@ mod tests {
             normalized_position(rect, rect.size(), rect.min - egui::vec2(10.0, 10.0)),
             [0.0, 0.0]
         );
+    }
+
+    fn rects_of(packed: &[Option<PackedGroup>]) -> Vec<egui::Rect> {
+        packed
+            .iter()
+            .flatten()
+            .map(|group| egui::Rect::from_min_size(group.pos, group.size))
+            .collect()
+    }
+
+    fn assert_separated(rects: &[egui::Rect]) {
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let hit = a.intersect(*b);
+                assert!(hit.width() <= 1.0 || hit.height() <= 1.0, "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_top_groups_fall_back_to_headers_instead_of_overlapping() {
+        assert_eq!(HEADER_WIDTH, 72.0);
+        assert_eq!(crate::window_state::min_inner_logical(), (904, 240));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(570.0, 100.0));
+        let menu = egui::Rect::from_min_size(egui::pos2(480.0, 70.0), egui::vec2(90.0, 30.0));
+        let expanded = vec![egui::vec2(400.0, 80.0); 6];
+        let header = vec![egui::vec2(HEADER_WIDTH, 40.0); 6];
+        let packed = pack_top_groups(rect, 8.0, &expanded, &header, menu);
+        assert!(
+            packed
+                .iter()
+                .all(|group| group.is_some_and(|group| group.header_only))
+        );
+        let mut rects = rects_of(&packed);
+        rects.push(menu);
+        assert_separated(&rects);
+
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+        let small = vec![egui::vec2(120.0, 32.0); 6];
+        let open = pack_top_groups(wide, 8.0, &small, &header, egui::Rect::NOTHING);
+        assert!(
+            open.iter()
+                .all(|group| group.is_some_and(|group| !group.header_only))
+        );
+        assert_separated(&rects_of(&open));
     }
 }

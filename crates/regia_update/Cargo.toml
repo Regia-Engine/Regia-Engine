@@ -19,11 +19,15 @@ signing = []
 github = ["dep:serde"]
 # `test-support`: `test_server`, a loopback HTTP server for update tests, the install failure hooks, and
 # `signing` so tests can publish signed manifests.
-test-support = ["signing"]
+test-support = ["signing", "dep:blake2"]
 
 [dependencies]
 # `UpdatePlugin` and the `Updates` resource (ADR-14850). Both are already in this crate's build through regia_asset.
 regia_app = { workspace = true }
+# The opener that refuses a FIFO or a device, the one spelling of a Windows install folder (ADR-16830), and the
+# process-wide update-check switch (`regia_core::update_check`, `--no-update-check`, ADR-16006). Already in this
+# crate's build through regia_app.
+regia_core = { workspace = true }
 # The `ed25519:<hex>` trusted-key parser and the two-key limit, shared with signed content manifests, and the
 # engine's HTTP client (`content-http`: ureq with rustls and the `ring` provider for `https://`) for checks and
 # downloads. Default features off: no file watcher.
@@ -40,3 +44,11 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 # Logs a failed check's detail; the player sees only the sentence.
 tracing = { workspace = true }
+# Verifies the minisign signature on an engine release's `SHA256SUMS` (`sums`, ADR-15344).
+minisign-verify = { workspace = true }
+# BLAKE2b-512 prehash for the throwaway minisign signer tests use (feature `test-support`).
+blake2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+blake2 = { workspace = true }
+regia_test_utils = { workspace = true }

@@ -261,10 +261,18 @@ impl AiRng {
         (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    /// Uniform integer in `[min, max]` inclusive.
+    /// Uniform integer in `[min, max]` inclusive; `min` when `max` is not above it. Spends one
+    /// [`Self::next_u64`] either way.
     pub fn range(&mut self, min: i64, max: i64) -> i64 {
-        let span = (max - min + 1).max(1) as u64;
-        min + (self.next_u64() % span) as i64
+        // `max - min` fits a `u64` for every pair; one more does not only for the full `i64` range.
+        let last = if max > min {
+            max.wrapping_sub(min) as u64
+        } else {
+            0
+        };
+        let word = self.next_u64();
+        let offset = last.checked_add(1).map_or(word, |span| word % span);
+        min.wrapping_add(offset as i64)
     }
 }
 
@@ -358,5 +366,26 @@ mod pipeline_tests {
             }
         }
         assert_eq!(cadence.next_decision_tick(u64::MAX, 9), u64::MAX);
+    }
+
+    /// The range is inclusive at both ends whatever its width, and a range narrower than 2^63
+    /// draws what it always drew.
+    #[test]
+    fn rng_range_holds_at_the_widest_bounds() {
+        for (min, max) in [(0, i64::MAX), (i64::MIN, i64::MAX), (i64::MIN, 0), (-5, i64::MAX)] {
+            let mut rng = AiRng::new(1);
+            let drawn: Vec<i64> = (0..64).map(|_| rng.range(min, max)).collect();
+            assert!(drawn.iter().all(|v| (min..=max).contains(v)), "{min}..={max}");
+            assert!(drawn.iter().any(|v| *v != drawn[0]), "{min}..={max}");
+        }
+        let (mut rng, mut words) = (AiRng::new(9), AiRng::new(9));
+        for (min, max) in [(0, 5), (-3, 3), (7, 7), (-1000, 1_000_000)] {
+            let span = (max - min + 1) as u64;
+            assert_eq!(rng.range(min, max), min + (words.next_u64() % span) as i64);
+        }
+        // An empty range still spends one draw and answers its low end.
+        assert_eq!(rng.range(3, 1), 3);
+        words.next_u64();
+        assert_eq!(rng.next_u64(), words.next_u64());
     }
 }

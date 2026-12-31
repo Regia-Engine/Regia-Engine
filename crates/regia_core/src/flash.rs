@@ -59,6 +59,13 @@ use std::collections::VecDeque;
 thread_local! {
     /// 10-degree windows [`observe`] actually sums. Steady frames whose cell
     /// counts did not change must not add to this.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static WINDOW_EVALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

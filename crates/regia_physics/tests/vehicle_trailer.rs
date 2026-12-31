@@ -10,91 +10,39 @@
 
 use std::time::Duration;
 
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
-use rapier3d::dynamics::RigidBodyBuilder;
-use rapier3d::geometry::ColliderBuilder;
 use regia_app::prelude::*;
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
-use regia_physics::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_vec3};
 use regia_physics::vehicle::{Vehicle, VehicleConfig, VehicleInput, VehiclePlugin, spawn_vehicle};
 use regia_physics::vehicle_trailer::{
     CouplingKind, TowHitch, Trailer, TrailerBrakes, TrailerConfig, TrailerController, TrailerError,
     TrailerPlugin, TrailerReadout, TrailerState, car_tow_hitch, couple_trailer, spawn_trailer,
     tractor_config, tractor_fifth_wheel, uncouple_trailer,
 };
-use regia_physics::{PhysicsPlugin, PhysicsWorld, RigidBodyHandle};
+use regia_physics::{
+    BodyDescriptor, BodyHandle, ColliderDescriptor, ColliderHandle, PhysicsPlugin, PhysicsWorld,
+};
 
 /// The fixed step every test runs at.
 const DT: f32 = 1.0 / 60.0;
-
 /// One degree in radians.
 const DEG: f32 = std::f32::consts::PI / 180.0;
 
-/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
+/// Steps the selected backend once.
 fn step(physics: &mut PhysicsWorld) {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-    {
-        physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt: DT,
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
+    physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
 }
-
 /// A fixed box whose top face is the plane y = 0.
 fn ground_box(physics: &mut PhysicsWorld, half: f32) {
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -1.0, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = physics;
-    colliders.insert_with_parent(ColliderBuilder::cuboid(half, 1.0, half).build(), body, bodies);
+    let body = physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -1.0, 0.0)));
+    physics.spawn_collider(&ColliderDescriptor::cuboid(half, 1.0, half), Some(body));
 }
-
 /// A world with a 4 km square flat plane at y = 0.
 fn flat_world() -> PhysicsWorld {
     let mut physics = PhysicsWorld::default();
     ground_box(&mut physics, 2000.0);
     physics
 }
-
 /// Height the default car's chassis center rests at.
 fn car_rest_height() -> f32 {
     let config = VehicleConfig::default();
@@ -102,7 +50,6 @@ fn car_rest_height() -> f32 {
     let compression = 9.81 / (config.wheels.len() as f32 * wheel.suspension_stiffness);
     -wheel.position.y + (wheel.suspension_rest_length - compression) + wheel.radius
 }
-
 /// A car and its trains, stepped together.
 struct Rig {
     physics: PhysicsWorld,
@@ -121,7 +68,6 @@ impl Rig {
             configs,
         )
     }
-
     /// [`Rig::new`] with any tow vehicle, its hitch and its rest height.
     fn with_tow(tow: VehicleConfig, hitch: Vec3, rest: f32, configs: Vec<TrailerConfig>) -> Self {
         let mut physics = flat_world();
@@ -154,7 +100,6 @@ impl Rig {
         rig.run(VehicleInput::default(), 120);
         rig
     }
-
     /// One fixed step: car, trailers front to back, world.
     fn step(&mut self, input: VehicleInput) {
         self.car.update(&mut self.physics, input, DT).expect("car update");
@@ -180,19 +125,17 @@ impl Rig {
     fn car_speed(&self) -> f32 {
         self.car.state(&self.physics).expect("state").forward_speed
     }
-
     /// Sets every body of the rig moving forward (−Z) at `speed`.
     fn launch(&mut self, speed: f32) {
         let mut bodies = vec![self.car.chassis()];
         bodies.extend(self.trailers.iter().map(Trailer::chassis));
         for handle in bodies {
-            if let Some(body) = self.physics.bodies.get_mut(handle.to_handle()) {
-                let (_, rotation) = from_rapier_pose(body.position());
-                body.set_linvel(to_rapier_vec3(rotation * Vec3::NEG_Z * speed), true);
+            if let Some((_, rotation)) = self.physics.body_pose(handle) {
+                self.physics
+                    .set_body_linear_velocity(handle, rotation * Vec3::NEG_Z * speed, true);
             }
         }
     }
-
     /// Throttle (or reverse throttle) holding the car at `target` m/s.
     fn hold(&self, target: f32, steer: f32) -> VehicleInput {
         let error = target - self.car_speed();
@@ -208,24 +151,21 @@ impl Rig {
         }
     }
 }
-
 /// A point of a body (body space) in world space and its velocity.
-fn point_motion(physics: &PhysicsWorld, body: RigidBodyHandle, local: Vec3) -> (Vec3, Vec3) {
-    let body = &physics.bodies[body.to_handle()];
-    let (t, r) = from_rapier_pose(body.position());
-    let world = t + r * local;
-    let velocity = from_rapier_vec3(body.velocity_at_point(to_rapier_vec3(world)));
+fn point_motion(physics: &PhysicsWorld, body: BodyHandle, local: Vec3) -> (Vec3, Vec3) {
+    let snap = physics.body_snapshot(body).expect("body");
+    let world = snap.translation + snap.rotation * local;
+    let velocity = snap.velocity_at_point(world);
     (world, velocity)
 }
 
-fn yaw_rate(physics: &PhysicsWorld, body: RigidBodyHandle) -> f32 {
-    from_rapier_vec3(physics.bodies[body.to_handle()].angvel()).y
+fn yaw_rate(physics: &PhysicsWorld, body: BodyHandle) -> f32 {
+    physics.body_velocity(body).expect("body").1.y
 }
 
 // ---------------------------------------------------------------------------
 // Acceptance
 // ---------------------------------------------------------------------------
-
 #[test]
 fn a_car_and_trailer_driving_straight_keep_the_articulation_under_half_a_degree() {
     let mut rig = Rig::new(vec![TrailerConfig::car_trailer()]);
@@ -255,7 +195,6 @@ fn a_car_and_trailer_driving_straight_keep_the_articulation_under_half_a_degree(
     assert!((rig.car_speed() - 15.0).abs() < 0.5, "{}", rig.car_speed());
     assert!(car_at.z < -200.0, "the car drove {car_at}");
 }
-
 #[test]
 fn the_steady_circle_articulation_matches_the_kinematic_off_tracking_geometry() {
     let mut rig = Rig::new(vec![TrailerConfig::car_trailer()]);
@@ -314,7 +253,6 @@ fn the_steady_circle_articulation_matches_the_kinematic_off_tracking_geometry() 
         "off-tracking {off_tracking} vs kinematic {predicted_off_tracking}"
     );
 }
-
 /// Distance the rig needs to stop from 20 m/s under full brake.
 fn stopping_distance(brakes: TrailerBrakes) -> f32 {
     let mut rig = Rig::new(vec![TrailerConfig {
@@ -339,7 +277,6 @@ fn stopping_distance(brakes: TrailerBrakes) -> f32 {
     assert!(rig.readout(0).articulation_angle.abs() < 2.0 * DEG);
     start.distance(end)
 }
-
 #[test]
 fn trailer_brakes_shorten_the_stop_from_20_meters_per_second() {
     let with = stopping_distance(TrailerBrakes::Follow {
@@ -356,7 +293,6 @@ fn trailer_brakes_shorten_the_stop_from_20_meters_per_second() {
     assert!(with < without * 0.95, "with {with} m, without {without} m");
     assert!(surge < without * 0.95, "surge {surge} m, without {without} m");
 }
-
 #[test]
 fn the_jackknife_stop_holds_under_hard_steering_in_reverse() {
     let limit = 50.0 * DEG;
@@ -392,21 +328,18 @@ fn the_jackknife_stop_holds_under_hard_steering_in_reverse() {
     assert!(warned, "the jackknife warning never fired");
     assert!(worst_gap < 0.05, "the coupling opened by {worst_gap} m");
 }
-
 /// The lowest point of the stand's foot, world y.
 fn stand_bottom(physics: &PhysicsWorld, trailer: &Trailer) -> f32 {
     let stand = trailer.config().stand.expect("stand");
     let (foot, _) = point_motion(physics, trailer.chassis(), stand.foot);
     foot.y
 }
-
 /// The chassis' speed in the ground plane, m/s (a body resting on ray-cast springs reads a small
 /// vertical velocity while it holds still; see `VehicleState::linear_velocity`).
 fn horizontal_speed(physics: &PhysicsWorld, trailer: &Trailer) -> f32 {
-    let velocity = from_rapier_vec3(physics.bodies[trailer.chassis().to_handle()].linvel());
+    let velocity = physics.body_velocity(trailer.chassis()).expect("body").0;
     Vec3::new(velocity.x, 0.0, velocity.z).length()
 }
-
 #[test]
 fn an_uncoupled_trailer_rests_on_its_stand() {
     // Spawned on its own, just above its coupled height.
@@ -460,7 +393,6 @@ fn an_uncoupled_trailer_rests_on_its_stand() {
     let (car_at, _) = point_motion(&rig.physics, rig.car.chassis(), Vec3::ZERO);
     assert!(car_at.z < -5.0, "the car left: {car_at}");
 }
-
 #[test]
 fn coupling_outside_the_capture_radius_fails_with_its_code() {
     let mut physics = flat_world();
@@ -489,7 +421,7 @@ fn coupling_outside_the_capture_radius_fails_with_its_code() {
     };
     assert!((distance - 1.0).abs() < 1.0e-3, "{distance}");
     assert!(!far.is_coupled());
-    assert_eq!(physics.impulse_joints.len(), 0);
+    assert_eq!(physics.joint_count(), 0);
     assert!(far.remove(&mut physics));
 
     // 0.2 m off is within the default 0.3 m: the joint pulls the gap shut.
@@ -519,7 +451,6 @@ fn coupling_outside_the_capture_radius_fails_with_its_code() {
     let gap = near.readout(&physics).expect("readout").coupling_gap;
     assert!(gap < 0.02, "gap {gap}");
 }
-
 #[test]
 fn a_two_trailer_train_damps_out_after_a_lane_change_at_25_meters_per_second() {
     let mut front = TrailerConfig::car_trailer();
@@ -584,7 +515,6 @@ fn a_two_trailer_train_damps_out_after_a_lane_change_at_25_meters_per_second() {
         );
     }
 }
-
 #[test]
 fn a_tractor_and_semi_trailer_track_straight_and_turn() {
     let tractor = tractor_config();
@@ -642,12 +572,11 @@ fn a_tractor_and_semi_trailer_track_straight_and_turn() {
     );
     assert!(turning.articulation_angle.abs() < 80.0 * DEG);
 }
-
 #[test]
 fn a_lost_tow_body_uncouples_the_trailer_onto_its_stand() {
     let mut rig = Rig::new(vec![TrailerConfig::car_trailer()]);
     let car = rig.car.chassis();
-    rig.physics.remove_body(car.to_handle());
+    rig.physics.remove_body(car);
     let error = rig.trailers[0]
         .update(&mut rig.physics, 0.0, DT, None)
         .expect_err("the tow is gone");
@@ -663,7 +592,6 @@ fn a_lost_tow_body_uncouples_the_trailer_onto_its_stand() {
     let foot = stand_bottom(&rig.physics, &rig.trailers[0]);
     assert!(foot > -0.02 && foot < 0.05, "stand foot at {foot}");
 }
-
 #[test]
 fn a_semi_trailer_on_a_dolly_behind_a_semi_trailer_makes_a_road_train() {
     let tractor = tractor_config();
@@ -701,7 +629,6 @@ fn a_semi_trailer_on_a_dolly_behind_a_semi_trailer_makes_a_road_train() {
 // ---------------------------------------------------------------------------
 // Determinism
 // ---------------------------------------------------------------------------
-
 /// A scripted car-and-trailer run: settle, accelerate, turn, brake. Returns the world digest and
 /// the trailer digest after it.
 fn scripted_run() -> (u64, u64) {
@@ -716,7 +643,6 @@ fn scripted_run() -> (u64, u64) {
     }
     (rig.physics.state_digest(), rig.trailers[0].state_digest())
 }
-
 #[test]
 fn the_same_inputs_give_a_bit_identical_trailer_run() {
     let a = scripted_run();
@@ -728,28 +654,8 @@ fn the_same_inputs_give_a_bit_identical_trailer_run() {
     );
     // Pinned on Linux x86_64 (rapier's floats go through the platform's libm); other targets only
     // check the two runs agree.
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        not(feature = "physics-cross-platform-determinism"),
-        any(not(feature = "phys_v2"), feature = "rapier")
-    ))]
-    assert_eq!(
-        a,
-        (0x342e_272e_5e48_8369, 0x4c2a_0511_3e97_1b4f),
-        "the trailer pin moved"
-    );
     // With `physics-cross-platform-determinism` on, rapier's float path is the same on every
     // target, so the pin has no target gate (ADR-10139).
-    #[cfg(all(
-        feature = "physics-cross-platform-determinism",
-        any(not(feature = "phys_v2"), feature = "rapier")
-    ))]
-    assert_eq!(
-        a,
-        (0x5b2b_5724_d67c_f388, 0x4c2a_0511_3e97_1b4f),
-        "the enhanced-determinism trailer pin moved"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -771,7 +677,6 @@ fn trailer_app() -> App {
     }
     app
 }
-
 #[test]
 fn the_plugin_couples_brakes_and_reports_a_train() {
     let mut app = trailer_app();
@@ -897,4 +802,86 @@ fn the_plugin_couples_brakes_and_reports_a_train() {
     let controller = app.world().get::<TrailerController>(back).expect("controller");
     assert!(!controller.trailer.is_coupled());
     assert_eq!(controller.tow, None);
+}
+
+/// The entity's collider is its chassis collider. The stand belongs to the entity too, so a hit
+/// on it names the trailer, also after a configuration change rebuilds it.
+#[test]
+fn the_stand_is_registered_beside_the_chassis_collider() {
+    let mut app = trailer_app();
+    let config = TrailerConfig::car_trailer();
+    let trailer = spawn_trailer(
+        app.world_mut(),
+        config.clone(),
+        Vec3::new(0.0, 1.0, 0.0),
+        Quat::IDENTITY,
+    )
+    .expect("trailer");
+    let stand_of = |app: &App| {
+        app.world()
+            .get::<TrailerController>(trailer)
+            .expect("controller")
+            .trailer
+            .stand_collider()
+            .expect("a stand")
+    };
+    let chassis = *app.world().get::<ColliderHandle>(trailer).expect("collider");
+    let stand = stand_of(&app);
+    assert_ne!(chassis, stand);
+    {
+        let physics = app.world().resource::<PhysicsWorld>();
+        assert_eq!(physics.collider_handle_of_entity(trailer), Some(chassis));
+        assert_eq!(physics.entity_of_collider(chassis), Some(trailer));
+        assert_eq!(physics.entity_of_collider(stand), Some(trailer));
+    }
+    let mut taller = config;
+    taller.stand.as_mut().expect("a stand").half_size *= 1.5;
+    app.world_mut()
+        .resource_scope(|world, mut physics: Mut<PhysicsWorld>| {
+            world
+                .get_mut::<TrailerController>(trailer)
+                .expect("controller")
+                .trailer
+                .set_config(&mut physics, taller)
+        })
+        .expect("set_config");
+    let physics = app.world().resource::<PhysicsWorld>();
+    assert_eq!(physics.entity_of_collider(stand_of(&app)), Some(trailer));
+    assert_eq!(physics.collider_handle_of_entity(trailer), Some(chassis));
+}
+
+/// A trailer that cannot be coupled where it was spawned is taken out again: the caller gets the
+/// error and no handle, so a body left behind could never be removed.
+#[test]
+fn a_failed_coupled_spawn_leaves_nothing_behind() {
+    let mut refused = 0;
+    for i in 0..32u8 {
+        let side = if i % 2 == 0 { 1.5 } else { -1.5 };
+        let mut physics = flat_world();
+        let car = Vehicle::spawn(
+            &mut physics,
+            VehicleConfig::default(),
+            Vec3::new(1020.03 + 0.17 * f32::from(i), car_rest_height(), 0.0),
+            Quat::from_rotation_y(side),
+        )
+        .expect("car");
+        let counts = |physics: &PhysicsWorld| {
+            (
+                physics.body_count(),
+                physics.collider_count(),
+                physics.joint_count(),
+            )
+        };
+        let before = counts(&physics);
+        let mut config = TrailerConfig::car_trailer();
+        // Below the spacing of `f32` positions this far out. A trailer beyond x = 1024 has coarser
+        // positions than a hitch before it, so rounding alone puts the coupling point out of reach.
+        config.coupling.capture_radius = 1.0e-7;
+        if let Err(error) = Trailer::spawn_coupled(&mut physics, config, car.chassis(), car_tow_hitch()) {
+            assert_eq!(error.code(), "trailer_out_of_reach");
+            assert_eq!(counts(&physics), before);
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "no place put the hitch out of reach");
 }

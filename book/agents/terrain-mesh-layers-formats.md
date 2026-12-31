@@ -269,7 +269,8 @@ cells a side, default 64) at full pitch. `Nested(max_level: k)` gives each tile 
 5. no pitch border within `geom.fine_band_m` (default 16 m) of a mouth ring or a layer's footprint.
 
 The budget is 35 MB on maps up to 2.56 km wide and 64 MB beyond (counts, overrides, pins, cut bitmaps, canonical
-triangles, tile levels). A `Full` map over it fails with `ground_over_budget` and names the smallest
+triangles, tile levels, sections, portals, zones, plugs, packed support pages, query index, segment tables and
+height pyramid). A `Full` map over it fails with `ground_over_budget` and names the smallest
 `Nested(max_level: k)` that fits. The refusal is a bake-check report (`CookError::Checks`, the same `terrain.bake_report`
 shape as every other check): its `ground_over_budget` finding carries `fits` (`"Nested { max_level: k }"`, absent when
 no `Nested` mode fits) or, for a `Nested` map, `tiles` (the first 32 tiles held finer than `max_level`), and
@@ -342,7 +343,7 @@ hides the drawn ground under it. Both are omitted when unset, so older documents
 | `zone_mismatch` | cook | a zone names a missing section, or a sample lies outside every zone |
 | `ground_vs_render` | cook | the authored ground and the render ground disagree (passes when no disagreement is authored) |
 | `ground_pitch_seam` | cook | neighbouring ground tiles differ by more than one level |
-| `ground_over_budget` | cook | the authored ground mode's sim bytes exceed 35 MB on a map up to 2.56 km, or 64 MB on a larger map (34 000 000 and 64 000 000 bytes). The finding's `fits` and `measured` name the smallest `Nested { max_level: k }` that fits a `Full` map; a `Nested` map's finding lists `tiles`. The cook does not switch mode (ADR-8436) |
+| `ground_over_budget` | cook | the authored ground mode's sim bytes (lattice counts, overrides, pins, cut bitmaps, canonical triangles, tile levels, sections/portals/zones/plugs, packed support pages, query index, segment tables and height pyramid) exceed 35 MB on a map up to 2.56 km, or 64 MB on a larger map (35 000 000 and 64 000 000 bytes). The finding's `fits` and `measured` name the smallest `Nested { max_level: k }` that fits a `Full` map; a `Nested` map's finding lists `tiles` and `fits`. The cook does not switch mode (ADR-8436, ADR-10448, ADR-10476) |
 | `column_over_max_floors` | cook | a column has more floors than `max_floors` or more than the span capacity (16) |
 | `header_mismatch` | cook | a stated header copy (claimed `max_floors`) differs from the canonical section |
 | `lattice_mismatch` | cook | a stated lattice `n` differs from the cooked lattice |
@@ -392,7 +393,8 @@ are set when the check names cooked triangles. `triangle_hash` is the BLAKE3 of 
 `check`, `triangles` and `triangle_hash`; a hash that does not match the cooked triangles does not waive.
 `ground_mode` is the authored mode (`Full` or `Nested { max_level: N }`). The cook never switches it.
 `memory_bytes` is the sim-ground bytes of that mode (spec 121 § 11: counts, overrides and pins, cut bitmaps, canonical
-triangles, tile levels; 0 when the cook stopped before the ground). Two fields appear only on a failed
+triangles, tile levels, sections, portals, zones, plugs, packed support pages, query index, segment tables and height
+pyramid; 0 when the cook stopped before the ground). Two fields appear only on a failed
 `ground_over_budget` finding: `fits` (a `Full` map: the smallest `"Nested { max_level: k }"` within the budget; absent
 when none fits) and `tiles` (a `Nested` map: up to 32 ground tiles held finer than `max_level`, ascending). ADR-8436.
 

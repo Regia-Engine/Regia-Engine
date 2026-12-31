@@ -86,7 +86,7 @@ mod remainder {
         Authority, BoxGrid, BreakEvent, BreakKind, DestructibleAsset, DestructionError, DestructionMaterial,
         DestructionWorld, GridSupport, MAX_DESTRUCTIBLE_STRING, MAX_EVENTS_PER_CALL,
     };
-    use regia_physics::step::shape_to_shared_shape;
+    use regia_physics::validate_shape;
 
     #[test]
     fn negative_zero_cylinder_is_rejected_not_aborted() {
@@ -95,13 +95,13 @@ mod remainder {
             radius: -0.0,
             axis: Default::default(),
         };
-        assert!(shape_to_shared_shape(&neg).is_none());
+        assert!(!validate_shape(&neg));
         let neg = ColliderShape::Cylinder {
             half_height: -0.0,
             radius: 0.5,
             axis: Default::default(),
         };
-        assert!(shape_to_shared_shape(&neg).is_none());
+        assert!(!validate_shape(&neg));
     }
 
     #[test]

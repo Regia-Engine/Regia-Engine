@@ -7,7 +7,8 @@
 //!   into the row once a frame.
 //! - [`confirm`]: a message or confirm box with buttons and a default answer. A headless editor
 //!   (`crate::headless::HeadlessEditor` present) answers it with its default in the next frame;
-//!   in the window, Enter picks the default and Escape the last button.
+//!   in the window, Enter picks the default and Escape the last button. Permission-gated boxes
+//!   wait for an explicit answer in headless runs.
 //! - [`form`]: a parameter dialog drawn from a reflected, serde struct (the inspector's widgets).
 //!   OK hands the edited value to the callback, Cancel hands `None`. A form waits for a person or
 //!   an agent in every run, headless included.
@@ -22,8 +23,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use regia_agent::AgentPermissions;
 use regia_agent::protocol::{self, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_agent::scope::current_caller;
 use regia_ecs::prelude::*;
 use regia_ecs::reflect::AppTypeRegistry;
 use serde::Serialize;
@@ -322,8 +325,12 @@ enum DialogBody {
 
 struct Dialog {
     id: String,
+    /// The extension that opened it: the answer runs as its code.
+    owner: Option<std::sync::Arc<str>>,
     title: String,
     body: DialogBody,
+    /// An additional permission required when an agent answers this dialog.
+    answer_permission: Option<Permission>,
     /// The egui frame that first drew it: keys pressed in that frame belong to whatever opened
     /// it, so Enter and Escape answer it only in a later frame.
     first_frame: Option<u64>,
@@ -335,8 +342,9 @@ enum Answer {
     Form(bool),
 }
 
-fn open_dialog(world: &mut World, dialog: Dialog) -> Result<(), UiKitError> {
+fn open_dialog(world: &mut World, mut dialog: Dialog) -> Result<(), UiKitError> {
     check_id(&dialog.id)?;
+    dialog.owner = super::origin::active_extension(world);
     let mut ui = world.get_resource_or_insert_with(ToolUi::default);
     if ui.dialogs.iter().any(|open| open.id == dialog.id) {
         return Err(UiKitError::Busy(dialog.id));
@@ -354,6 +362,16 @@ fn open_dialog(world: &mut World, dialog: Dialog) -> Result<(), UiKitError> {
 pub fn confirm(
     world: &mut World,
     request: ConfirmRequest,
+    on_answer: impl FnOnce(&mut World, &str) + Send + Sync + 'static,
+) -> Result<(), UiKitError> {
+    confirm_with_permission(world, request, None, on_answer)
+}
+
+/// Opens a confirmation whose RPC answers also require `answer_permission`.
+pub(crate) fn confirm_with_permission(
+    world: &mut World,
+    request: ConfirmRequest,
+    answer_permission: Option<Permission>,
     on_answer: impl FnOnce(&mut World, &str) + Send + Sync + 'static,
 ) -> Result<(), UiKitError> {
     if request.buttons.is_empty() {
@@ -377,7 +395,9 @@ pub fn confirm(
         world,
         Dialog {
             id: request.id.clone(),
+            owner: None,
             title: request.title.clone(),
+            answer_permission,
             first_frame: None,
             body: DialogBody::Confirm {
                 request,
@@ -407,7 +427,9 @@ where
         world,
         Dialog {
             id: id.to_owned(),
+            owner: None,
             title: title.into(),
+            answer_permission: None,
             first_frame: None,
             body: DialogBody::Form {
                 value: Box::new(Form {
@@ -458,7 +480,8 @@ pub fn sync(world: &mut World) {
     }
     if world.contains_resource::<crate::headless::HeadlessEditor>() {
         for dialog in &ui.dialogs {
-            if let DialogBody::Confirm { request, .. } = &dialog.body
+            if dialog.answer_permission.is_none()
+                && let DialogBody::Confirm { request, .. } = &dialog.body
                 && !ui.answers.iter().any(|(id, _)| *id == dialog.id)
             {
                 ui.answers
@@ -476,15 +499,18 @@ pub fn sync(world: &mut World) {
     world.insert_resource(ui);
     for (dialog, answer) in done {
         let id = dialog.id.clone();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match (dialog.body, answer) {
-                (DialogBody::Confirm { on_answer, .. }, Answer::Button(key)) => {
-                    on_answer(world, &key);
-                }
-                (DialogBody::Form { value }, Answer::Form(ok)) => value.submit(world, ok),
-                // Answers are checked against the dialog kind where they are given.
-                _ => {}
+        let owner = dialog.owner;
+        let answered = |world: &mut World| match (dialog.body, answer) {
+            (DialogBody::Confirm { on_answer, .. }, Answer::Button(key)) => {
+                on_answer(world, &key);
             }
+            (DialogBody::Form { value }, Answer::Form(ok)) => value.submit(world, ok),
+            // Answers are checked against the dialog kind where they are given.
+            _ => {}
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match owner {
+            Some(owner) => super::origin::with_extension(world, &owner, answered),
+            None => answered(world),
         }));
         if result.is_err() {
             tracing::warn!(target: "regia_editor", "dialog {id}: the answer callback panicked");
@@ -508,53 +534,51 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
         .map(|catalog| Arc::clone(&catalog.entries));
     let mut answers = Vec::new();
     let frame = ctx.cumulative_frame_nr();
-    // Enter and Escape go to the newest unanswered dialog only, and are consumed there, so one
-    // key press never answers two dialogs or also fires an editor shortcut.
-    let top = ui
-        .dialogs
-        .iter()
-        .rposition(|dialog| !ui.answers.iter().any(|(id, _)| *id == dialog.id));
-    for (index, dialog) in ui.dialogs.iter_mut().enumerate() {
+    // Enter and Escape go to the top of the editor's dialog stack only (ADR-16010), and are
+    // consumed there, so one key press never answers two dialogs or also fires an editor
+    // shortcut.
+    for dialog in &mut ui.dialogs {
         if ui.answers.iter().any(|(id, _)| *id == dialog.id) {
             continue;
         }
         let first_frame = *dialog.first_frame.get_or_insert(frame);
-        let keys = top == Some(index) && frame > first_frame;
+        let stack = crate::dialog_stack::begin(ctx, world, &dialog.id, &dialog.title);
+        let keys = stack.top && frame > first_frame;
         let window = egui::Window::new(dialog.title.as_str())
             .id(egui::Id::new(("ext_ui_kit_dialog", dialog.id.as_str())))
+            .order(stack.order())
             .collapsible(false)
             .resizable(matches!(dialog.body, DialogBody::Form { .. }))
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+        let layer: Option<egui::LayerId>;
         match &mut dialog.body {
             DialogBody::Confirm { request, .. } => {
                 let mut picked = None;
-                window.show(ctx, |ui| {
-                    ui.label(request.message.as_str());
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        for button in &request.buttons {
-                            let response = ui.button(button.label.as_str());
-                            // The default takes focus only when nothing has it, so Tab still
-                            // moves between the buttons.
-                            if button.key == request.default && ui.memory(|m| m.focused().is_none()) {
-                                response.request_focus();
+                layer = window
+                    .show(ctx, |ui| {
+                        ui.label(request.message.as_str());
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            for button in &request.buttons {
+                                let response = ui.button(button.label.as_str());
+                                // The default takes focus only when nothing has it, so Tab still
+                                // moves between the buttons.
+                                if button.key == request.default && ui.memory(|m| m.focused().is_none()) {
+                                    response.request_focus();
+                                }
+                                if response.clicked() {
+                                    picked = Some(button.key.clone());
+                                }
                             }
-                            if response.clicked() {
-                                picked = Some(button.key.clone());
-                            }
-                        }
-                    });
-                });
+                        });
+                    })
+                    .map(|shown| shown.response.layer_id);
                 if picked.is_none() && keys && consume_key(ctx, egui::Key::Escape) {
                     picked = request.buttons.last().map(|button| button.key.clone());
                 }
-                // A focused button takes Enter as its own click; with nothing focused Enter
-                // picks the default. Focus in another window keeps its Enter.
-                if picked.is_none()
-                    && keys
-                    && ctx.memory(|m| m.focused().is_none())
-                    && consume_key(ctx, egui::Key::Enter)
-                {
+                // A focused button takes Enter as its own click; otherwise Enter picks the
+                // default (the stack already dropped any focus outside this dialog).
+                if picked.is_none() && keys && consume_key(ctx, egui::Key::Enter) {
                     picked = Some(request.default.clone());
                 }
                 if let Some(key) = picked {
@@ -563,33 +587,36 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
             }
             DialogBody::Form { value } => {
                 let mut ended = None;
-                window.show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(ui.spacing().interact_size.y * 20.0)
-                        .show(ui, |ui| match &registry {
-                            Some(registry) => {
-                                let registry = registry.read();
-                                let mut context = crate::inspector::InspectorContext::new(dialog.id.clone());
-                                if let Some(assets) = &assets {
-                                    context.assets = Arc::clone(assets);
+                layer = window
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(ui.spacing().interact_size.y * 20.0)
+                            .show(ui, |ui| match &registry {
+                                Some(registry) => {
+                                    let registry = registry.read();
+                                    let mut context =
+                                        crate::inspector::InspectorContext::new(dialog.id.clone());
+                                    if let Some(assets) = &assets {
+                                        context.assets = Arc::clone(assets);
+                                    }
+                                    crate::inspector::InspectorUi::new(&registry, &mut context)
+                                        .ui_for_reflect(value.reflect_mut(), ui);
                                 }
-                                crate::inspector::InspectorUi::new(&registry, &mut context)
-                                    .ui_for_reflect(value.reflect_mut(), ui);
+                                None => {
+                                    ui.weak(tr!("ed-extension-ui-kit-no-registry", "No type registry"));
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(tr!("ed-extension-ui-kit-ok", "OK")).clicked() {
+                                ended = Some(true);
                             }
-                            None => {
-                                ui.weak(tr!("ed-extension-ui-kit-no-registry", "No type registry"));
+                            if ui.button(tr!("ed-extension-ui-kit-cancel", "Cancel")).clicked() {
+                                ended = Some(false);
                             }
                         });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button(tr!("ed-extension-ui-kit-ok", "OK")).clicked() {
-                            ended = Some(true);
-                        }
-                        if ui.button(tr!("ed-extension-ui-kit-cancel", "Cancel")).clicked() {
-                            ended = Some(false);
-                        }
-                    });
-                });
+                    })
+                    .map(|shown| shown.response.layer_id);
                 if ended.is_none() && keys && consume_key(ctx, egui::Key::Escape) {
                     ended = Some(false);
                 }
@@ -598,6 +625,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 }
             }
         }
+        crate::dialog_stack::end(ctx, world, &dialog.id, stack, layer);
     }
     ui.answers.extend(answers);
     world.insert_resource(ui);
@@ -627,7 +655,7 @@ pub fn asset_picker(
     let mut changed = false;
     ui.horizontal(|ui| {
         let response = ui.add(
-            egui::TextEdit::singleline(value)
+            crate::controls::floor_singleline(ui, value)
                 .hint_text(filter)
                 .desired_width(ui.spacing().text_edit_width),
         );
@@ -656,7 +684,7 @@ pub fn asset_picker(
                     .data(|data| data.get_temp::<String>(search_id))
                     .unwrap_or_default();
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut search)
+                    crate::controls::floor_singleline(ui, &mut search)
                         .hint_text(tr!("ed-extension-ui-kit-search", "search")),
                 );
                 crate::a11y_audit::name(
@@ -729,8 +757,13 @@ fn dialog_bad_answer(message: String) -> RpcError {
 }
 
 fn dialogs(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    let mut reply = json!({ "dialogs": [] });
+    // The editor's whole dialog stack, Save all included (ADR-16010).
+    for (key, value) in crate::dialog_stack::agent_state(world) {
+        reply[key] = value;
+    }
     let Some(ui) = world.get_resource::<ToolUi>() else {
-        return Ok(json!({ "dialogs": [] }));
+        return Ok(reply);
     };
     let dialogs: Vec<Value> = ui
         .dialogs
@@ -753,7 +786,27 @@ fn dialogs(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
             }),
         })
         .collect();
-    Ok(json!({ "dialogs": dialogs }))
+    reply["dialogs"] = json!(dialogs);
+    Ok(reply)
+}
+
+/// Answers a confirmation carrying exactly the requested extra permission.
+/// This keeps a specialized answer method from submitting an ordinary extension form.
+pub(crate) fn answer_with_permission(
+    world: &mut World,
+    id: &str,
+    answer: &str,
+    permission: Permission,
+) -> Result<Value, RpcError> {
+    let matches = world.get_resource::<ToolUi>().is_some_and(|ui| {
+        ui.dialogs
+            .iter()
+            .any(|dialog| dialog.id == id && dialog.answer_permission == Some(permission))
+    });
+    if !matches {
+        return Err(dialog_not_found(id));
+    }
+    dialog_answer(world, &json!({"id":id,"answer":answer}))
 }
 
 fn dialog_answer(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -772,6 +825,25 @@ fn dialog_answer(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             ));
         }
     };
+    if let Some(permission) = world.get_resource::<ToolUi>().and_then(|ui| {
+        ui.dialogs
+            .iter()
+            .find(|dialog| dialog.id == id)
+            .and_then(|dialog| dialog.answer_permission)
+    }) {
+        let profile = world
+            .get_resource::<AgentPermissions>()
+            .cloned()
+            .unwrap_or_default();
+        if !profile.allows(permission) {
+            return Err(profile.denied_error(permission));
+        }
+        if let Some(scope) = current_caller(world)
+            && !scope.allows_permission(permission)
+        {
+            return Err(scope.denied_error("editor.dialog_answer", permission));
+        }
+    }
     let mut ui = world.get_resource_or_insert_with(ToolUi::default);
     if ui.answers.iter().any(|(open, _)| *open == id) {
         return Err(dialog_not_found(&id));
@@ -833,9 +905,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.dialogs",
                 tool: "editor_dialogs",
-                description: "The message, confirm and form dialogs extensions have open: a box lists its buttons and default; a form lists its field values. Answer one with editor.dialog_answer.",
+                description: "The message, confirm and form dialogs extensions have open: a box lists its buttons and default; a form lists its field values. Answer one with editor.dialog_answer. `open` lists every dialog on the editor's stack bottom to top (the Save all dialog's key is `save_all`, an extension dialog's is its id), `top` is the key of the one that takes Enter and Escape (null when none is open), and `veil` is true while the dim under it blocks clicks on everything behind. A dialog opened this frame becomes the top on the next one.",
                 params: &[],
-                result: "{ dialogs: [{ id, kind: confirm|form, title, message?, buttons?: [{ key, label }], default?, values? }] }",
+                result: "{ dialogs: [{ id, kind: confirm|form, title, message?, buttons?: [{ key, label }], default?, values? }], open: [{ key, title, top }], top, veil }",
                 mutating: false,
                 permission: Permission::Read,
             },

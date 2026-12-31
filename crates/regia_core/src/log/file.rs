@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! File sink: one log file per session, named by UTC start time, keeping the newest `max_files`.
+// The browser stand-ins for file handles and locks have no destructor.
+#![cfg_attr(target_arch = "wasm32", allow(clippy::drop_non_drop))]
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -187,11 +189,23 @@ fn remove_if_unleased(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The newest start-time stem that still counts as written by a correct clock: one day from now,
+/// so a small clock correction does not reorder recent sessions.
+fn future_stamp() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (y, mo, d, h, mi, s) = civil_date_time(now.saturating_add(86_400));
+    format!("{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}")
+}
+
 /// Removes the oldest session logs this sink owns (see `is_owned_log`) in `dir` until at most
 /// `keep` remain and their bytes, including `live`, are at most `max_total_bytes`. Names sort
-/// by `log_sort_key` (stale `.log.zst.pending` first, then chronologically). `live` is never
-/// removed, even when a clock step backward makes its name the oldest. Every other entry is left
-/// in place and is not counted.
+/// by `log_sort_key` (stale `.log.zst.pending` first, then chronologically), except that names
+/// dated in the future (`future_stamp`) go before every other published log: a wrong clock wrote
+/// them, and counting them as the newest would push out the real last session at every start.
+/// `live` is never removed, even when a clock step backward makes its name the oldest. Every
+/// other entry is left in place and is not counted.
 fn prune(dir: &Path, keep: usize, live: &Path, max_total_bytes: u64) -> io::Result<()> {
     // Probe each candidate individually and release the probe lease immediately: holding all
     // leases at once would self-block when a leftover `.log.zst.pending` is hard-linked to
@@ -201,7 +215,11 @@ fn prune(dir: &Path, keep: usize, live: &Path, max_total_bytes: u64) -> io::Resu
         .filter(|p| p != live && is_owned_log(p))
         .filter(|path| matches!(super::platform::try_open(path), Ok(Some(_))))
         .collect();
-    logs.sort_by_key(|p| log_sort_key(p));
+    let future = future_stamp();
+    logs.sort_by_cached_key(|p| {
+        let (published, base, counter) = log_sort_key(p);
+        (published, base <= future, base, counter)
+    });
     // The live file counts toward `keep`.
     let excess = logs.len().saturating_sub(keep.saturating_sub(1));
     for old in &logs[..excess] {
@@ -506,6 +524,37 @@ mod tests {
         assert!(live.exists(), "the open session file must not be unlinked");
         let logs = fs::read_dir(&dir).expect("read dir").count();
         assert_eq!(logs, 2, "live file plus the newest other file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_dated_logs_do_not_push_out_the_last_session() {
+        let dir = test_dir("future");
+        for name in [
+            "9998-01-01_00-00-00.log",
+            "9998-01-02_00-00-00.log",
+            "2020-01-01_00-00-00.log",
+            "2020-01-02_00-00-00.log",
+        ] {
+            File::create(dir.join(name)).expect("log");
+        }
+        let live = dir.join("2020-01-03_00-00-00.log");
+        File::create(&live).expect("live");
+        prune(&dir, 3, &live, u64::MAX).expect("prune");
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "2020-01-01_00-00-00.log",
+                "2020-01-02_00-00-00.log",
+                "2020-01-03_00-00-00.log"
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

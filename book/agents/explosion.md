@@ -34,6 +34,9 @@ no damage (`skipped_replica`), but it does push its own flying debris: debris is
 process simulates its own. Force reaches a replica only if the game tells it about the blast (send
 your own net message, then write `ExplosionEvent` there; [`samples/destruction_lab`](destruction-net.md#a-sample-to-copy) shows it).
 
+Large rocks thrown out of the ground, which later blasts throw again, are a separate opt-in plugin:
+[thrown rocks](explosion-boulders.md). They are pushed when the blast front arrives, not by step 1.
+
 `ExplosionPlugin` is not in any default plugin set: add it yourself (after `PhysicsPlugin`), so
 the default simulation and its determinism traces are unchanged until a game opts in.
 

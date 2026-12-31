@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Distance and exponential height fog (`specs/13` § 6).
+//! Distance, exponential height, airless-geometry and underwater fog (`specs/13` § 6, ADR-14253).
 //!
 //! Optical depth grows with view distance and falls off with height so valleys
-//! hold more fog than peaks. Provenance: Hoffman & Preetham, "Rendering Outdoor
-//! Light Scattering", GDC 2002 (public slides); Filament atmospheric fog notes
-//! (Apache-2.0). Re-derived; no proprietary engine code consulted.
+//! hold more fog than peaks; underwater views apply per-channel Beer–Lambert
+//! extinction and homogeneous in-scattering along the water column. Provenance:
+//! Hoffman & Preetham, "Rendering Outdoor Light Scattering", GDC 2002 (public
+//! slides); Filament atmospheric fog notes (Apache-2.0); Mobley, *Light and Water*
+//! (1994) ch. 3 and Pope & Fry (1997) for Beer–Lambert water attenuation.
+//! Re-derived; no proprietary engine code consulted.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use regia_app::prelude::*;
 
 /// How the fog amount grows with distance ([`FogSettings::mode`], ADR-11442).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub enum FogMode {
     /// Exponential height fog (the default): amount `1 − exp(−τ)` with the optical depth `τ`
     /// from [`FogSettings::density`], [`FogSettings::height_falloff`] and
@@ -62,8 +65,165 @@ impl FogMode {
     }
 }
 
-/// Per-view fog (`specs/13` § 6: exponential height fog, or a linear distance band).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Default underwater per-channel extinction σ_t (1/metres, linear RGB) for clear natural water:
+/// red attenuates fastest, green moderately, blue least (Pope & Fry 1997; Mobley 1994).
+pub const DEFAULT_UNDERWATER_EXTINCTION: [f32; 3] = [0.45, 0.08, 0.04];
+
+/// Default underwater homogeneous in-scatter colour (linear, display-referred RGB).
+pub const DEFAULT_UNDERWATER_COLOR: [f32; 3] = [0.02, 0.14, 0.24];
+
+/// Per-view underwater optical medium (ADR-14253): homogeneous Beer–Lambert per-channel
+/// extinction and in-scattering along the camera-to-surface water column.
+///
+/// Transmittance over distance `d` (metres) is `T(d) = exp(-extinction * d)` per RGB channel,
+/// and the shaded radiance mixes as `scene * T(d) + color * (1 - T(d))`. Blended draws evaluate
+/// `d` at their own fragment depth, identically to [`FogMode::Linear`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UnderwaterFog {
+    /// Per-view enable flag. When true, the view renders inside this water column instead of
+    /// the above-water atmospheric fog. Also activated per view during runtime extraction when
+    /// the camera eye lies inside a [`WaterVolume`] component.
+    pub enabled: bool,
+    /// Per-channel extinction coefficient σ_t (1/metres, linear RGB, >= 0).
+    pub extinction: [f32; 3],
+    /// Homogeneous in-scatter colour (linear, display-referred RGB, >= 0).
+    pub color: [f32; 3],
+}
+
+impl Default for UnderwaterFog {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl UnderwaterFog {
+    /// Disabled underwater medium with the default clear-water parameters.
+    pub const OFF: Self = Self {
+        enabled: false,
+        extinction: DEFAULT_UNDERWATER_EXTINCTION,
+        color: DEFAULT_UNDERWATER_COLOR,
+    };
+
+    /// Enabled underwater medium with per-channel `extinction` (1/m) and homogeneous in-scatter
+    /// `color` (linear, display-referred RGB).
+    #[must_use]
+    pub const fn new(extinction: [f32; 3], color: [f32; 3]) -> Self {
+        Self {
+            enabled: true,
+            extinction,
+            color,
+        }
+    }
+
+    /// Non-negative, finite per-channel extinction σ_t (1/m); non-finite or negative components
+    /// clamp to `0`.
+    #[must_use]
+    pub fn sanitized_extinction(&self) -> [f32; 3] {
+        self.extinction
+            .map(|s| if s.is_finite() { s.max(0.0) } else { 0.0 })
+    }
+
+    /// Non-negative, finite in-scatter colour (linear, display-referred RGB); non-finite or
+    /// negative components clamp to `0`.
+    #[must_use]
+    pub fn sanitized_color(&self) -> [f32; 3] {
+        self.color.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 })
+    }
+
+    /// Per-channel Beer–Lambert transmittance `exp(-extinction * distance)` over `distance` metres.
+    /// Returns `[1.0; 3]` when disabled or `distance <= 0`.
+    #[must_use]
+    pub fn transmittance(&self, distance: f32) -> [f32; 3] {
+        if !self.enabled || !distance.is_finite() || distance <= 0.0 {
+            return [1.0; 3];
+        }
+        let sigma = self.sanitized_extinction();
+        [
+            (-sigma[0] * distance).exp(),
+            (-sigma[1] * distance).exp(),
+            (-sigma[2] * distance).exp(),
+        ]
+    }
+
+    /// Applies this water column to `scene_rgb` at `distance` metres:
+    /// `scene_rgb * T(d) + color * (1 - T(d))` per channel.
+    #[must_use]
+    pub fn apply(&self, scene_rgb: [f32; 3], distance: f32) -> [f32; 3] {
+        if !self.enabled {
+            return scene_rgb;
+        }
+        let t = self.transmittance(distance);
+        let c = self.sanitized_color();
+        [
+            c[0] + (scene_rgb[0] - c[0]) * t[0],
+            c[1] + (scene_rgb[1] - c[1]) * t[1],
+            c[2] + (scene_rgb[2] - c[2]) * t[2],
+        ]
+    }
+}
+
+/// An axis-aligned water volume (ADR-14253).
+///
+/// While a camera's eye lies inside one, runtime extraction activates [`FogSettings::underwater`]
+/// for that view with [`Self::medium`].
+#[derive(Component, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WaterVolume {
+    /// World centre, metres.
+    pub center: [f32; 3],
+    /// Half extents, metres. A non-positive or non-finite axis contains no point.
+    pub half_extent: [f32; 3],
+    /// Underwater optical medium applied while the camera eye lies inside the box.
+    pub medium: UnderwaterFog,
+}
+
+impl Default for WaterVolume {
+    fn default() -> Self {
+        Self {
+            center: [0.0; 3],
+            half_extent: [0.0; 3],
+            medium: UnderwaterFog {
+                enabled: true,
+                ..UnderwaterFog::OFF
+            },
+        }
+    }
+}
+
+impl WaterVolume {
+    /// Creates a water volume centred at `center` with `half_extent` (metres) and an active
+    /// underwater medium with per-channel `extinction` (1/m) and in-scatter `color`.
+    #[must_use]
+    pub const fn new(center: [f32; 3], half_extent: [f32; 3], extinction: [f32; 3], color: [f32; 3]) -> Self {
+        Self {
+            center,
+            half_extent,
+            medium: UnderwaterFog::new(extinction, color),
+        }
+    }
+
+    /// True when `point` lies inside the box, faces included.
+    #[must_use]
+    pub fn contains(self, point: [f32; 3]) -> bool {
+        if self
+            .half_extent
+            .iter()
+            .any(|axis| !axis.is_finite() || *axis <= 0.0)
+            || self.center.iter().any(|axis| !axis.is_finite())
+        {
+            return false;
+        }
+        point.iter().enumerate().all(|(axis, value)| {
+            value.is_finite() && (value - self.center[axis]).abs() <= self.half_extent[axis]
+        })
+    }
+}
+
+/// Per-view fog (`specs/13` § 6: exponential height fog, linear distance band, airless
+/// geometry-only option, or underwater Beer–Lambert water column).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct FogSettings {
     /// Master enable.
     pub enabled: bool,
@@ -93,6 +253,14 @@ pub struct FogSettings {
     /// sky the frame shows. The mesh forward pass and the shared terrain colour pass
     /// both honour this; the offscreen terrain path keeps the flat colour.
     pub sky_inscatter: bool,
+    /// Per-view underwater optical medium (ADR-14253). When enabled, replaces above-water fog
+    /// with Beer–Lambert per-channel extinction and homogeneous in-scatter colour on all
+    /// surfaces (including blended draws at their own depth) and the sky.
+    pub underwater: UnderwaterFog,
+    /// Airless-world geometry-only fog option (ADR-14253). When true, the fog band applies to
+    /// geometry only and leaves sky pixels above the horizon unfogged so black space, stars and
+    /// planets remain visible. Default `false`.
+    pub airless: bool,
 }
 
 impl Default for FogSettings {
@@ -105,6 +273,8 @@ impl Default for FogSettings {
             base_height: 0.0,
             color: [0.55, 0.62, 0.72],
             sky_inscatter: false,
+            underwater: UnderwaterFog::OFF,
+            airless: false,
         }
     }
 }
@@ -121,6 +291,8 @@ impl FogSettings {
             base_height: 0.0,
             color: [0.58, 0.66, 0.78],
             sky_inscatter: false,
+            underwater: UnderwaterFog::OFF,
+            airless: false,
         }
     }
 
@@ -138,6 +310,8 @@ impl FogSettings {
             base_height: 0.0,
             color: [0.70, 0.72, 0.75],
             sky_inscatter: true,
+            underwater: UnderwaterFog::OFF,
+            airless: false,
         }
     }
 
@@ -153,21 +327,50 @@ impl FogSettings {
         }
     }
 
+    /// Linear distance fog on an airless world: applies the band from `start` to `end` metres
+    /// to geometry only, leaving sky pixels unfogged (ADR-14253).
+    #[must_use]
+    pub fn linear_airless(start: f32, end: f32, color: [f32; 3]) -> Self {
+        Self {
+            airless: true,
+            ..Self::linear(start, end, color)
+        }
+    }
+
+    /// Active underwater medium with per-channel `extinction` (1/m) and homogeneous in-scatter
+    /// `color` (linear, display-referred RGB; ADR-14253).
+    #[must_use]
+    pub fn underwater(extinction: [f32; 3], color: [f32; 3]) -> Self {
+        Self {
+            underwater: UnderwaterFog::new(extinction, color),
+            ..Self::default()
+        }
+    }
+
     /// Packs into a GPU `vec4`.
     ///
-    /// Exponential: `(density, height_falloff, base_height, enabled 1/0)`. Linear
-    /// ([`FogMode::Linear`]): `(1 / (end − start), start, 0, 2 / 0)`: `w` is 2 when enabled, so
-    /// the shaders' "fog on" test (`w > 0.5 && x > 0`) holds for both modes and `w > 1.5`
-    /// selects the linear band ([`GPU_FOG_LINEAR_FLAG`]).
+    /// - Underwater ([`UnderwaterFog::enabled`], ADR-14253): `(σ_r, σ_g, σ_b, 4)`
+    ///   ([`GPU_FOG_UNDERWATER_FLAG`]).
+    /// - Linear ([`FogMode::Linear`], ADR-11442): `(1 / (end − start), start, 0, 2 / 3 / 0)`:
+    ///   `w` is `2` ([`GPU_FOG_LINEAR_FLAG`]) when enabled with sky fogged, `3`
+    ///   ([`GPU_FOG_LINEAR_AIRLESS_FLAG`]) when [`Self::airless`] keeps sky pixels unfogged,
+    ///   or `0` when disabled.
+    /// - Exponential: `(density, height_falloff, base_height, enabled 1/0)`.
     #[must_use]
     pub fn params_vec4(&self) -> [f32; 4] {
+        if self.underwater.enabled {
+            let [sr, sg, sb] = self.underwater.sanitized_extinction();
+            return [sr, sg, sb, GPU_FOG_UNDERWATER_FLAG];
+        }
         if let Some((start, end)) = self.mode.linear_band() {
-            return [
-                1.0 / (end - start),
-                start,
-                0.0,
-                if self.enabled { GPU_FOG_LINEAR_FLAG } else { 0.0 },
-            ];
+            let flag = if !self.enabled {
+                0.0
+            } else if self.airless {
+                GPU_FOG_LINEAR_AIRLESS_FLAG
+            } else {
+                GPU_FOG_LINEAR_FLAG
+            };
+            return [1.0 / (end - start), start, 0.0, flag];
         }
         [
             self.density.max(0.0),
@@ -178,8 +381,13 @@ impl FogSettings {
     }
 
     /// Packs fog colour into a GPU `vec4`; `a` = 1 for [`Self::sky_inscatter`].
+    /// When [`Self::underwater`] is enabled, packs the underwater in-scatter colour with `a = 0`.
     #[must_use]
     pub fn color_vec4(&self) -> [f32; 4] {
+        if self.underwater.enabled {
+            let [r, g, b] = self.underwater.sanitized_color();
+            return [r, g, b, 0.0];
+        }
         [
             self.color[0],
             self.color[1],
@@ -188,12 +396,35 @@ impl FogSettings {
         ]
     }
 
+    /// Per-channel transmittance for an additive contribution between the eye and a surface
+    /// (ADR-11644, ADR-14253). Underwater views return per-channel Beer–Lambert transmittance
+    /// `exp(-extinction * distance)`; air fog returns `[t; 3]` from [`Self::additive_transmittance`].
+    #[must_use]
+    pub fn additive_transmittance_rgb(&self, camera: [f32; 3], world: [f32; 3]) -> [f32; 3] {
+        if self.underwater.enabled {
+            let distance = camera
+                .into_iter()
+                .zip(world)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                .sqrt();
+            return self.underwater.transmittance(distance);
+        }
+        [self.additive_transmittance(camera, world); 3]
+    }
+
     /// Transmittance for an additive contribution between the eye and a surface.
     /// Uses the flat fog's endpoint density or the aerial fog's ray-integrated height density,
     /// with no in-scatter; a [`FogMode::Linear`] band gives `1 − amount` in either fog style
-    /// (ADR-11644). Disabled fog returns one. CPU mirror of the forward shader.
+    /// (ADR-11644). Underwater views return the Rec. 709 luminance-weighted Beer–Lambert
+    /// transmittance (use [`Self::additive_transmittance_rgb`] for the exact per-channel vector).
+    /// Disabled fog returns one. CPU mirror of the forward shader.
     #[must_use]
     pub fn additive_transmittance(&self, camera: [f32; 3], world: [f32; 3]) -> f32 {
+        if self.underwater.enabled {
+            let t = self.additive_transmittance_rgb(camera, world);
+            return (0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2]).clamp(0.0, 1.0);
+        }
         if !self.enabled {
             return 1.0;
         }
@@ -231,6 +462,31 @@ impl FogSettings {
 /// [`FogSettings::params_vec4`]'s `w` for an enabled [`FogMode::Linear`] fog.
 pub const GPU_FOG_LINEAR_FLAG: f32 = 2.0;
 
+/// [`FogSettings::params_vec4`]'s `w` for an enabled [`FogMode::Linear`] fog with
+/// [`FogSettings::airless`] set (applies to geometry only; leaves sky pixels unfogged; ADR-14253).
+pub const GPU_FOG_LINEAR_AIRLESS_FLAG: f32 = 3.0;
+
+/// [`FogSettings::params_vec4`]'s `w` for an enabled [`UnderwaterFog`] medium (ADR-14253):
+/// `params.xyz` holds per-channel Beer–Lambert extinction σ_t (1/m).
+pub const GPU_FOG_UNDERWATER_FLAG: f32 = 4.0;
+
+/// Per-channel Beer–Lambert transmittance `exp(-extinction * distance)` from packed
+/// [`FogSettings::params_vec4`] (`params.xyz` = per-channel extinction, `params.w > 3.5`).
+/// CPU mirror of the shaders' `underwater_transmittance`.
+#[must_use]
+pub fn underwater_transmittance_packed(distance: f32, params: [f32; 4]) -> [f32; 3] {
+    let d = if distance.is_finite() {
+        distance.max(0.0)
+    } else {
+        0.0
+    };
+    [
+        (-params[0].max(0.0) * d).exp(),
+        (-params[1].max(0.0) * d).exp(),
+        (-params[2].max(0.0) * d).exp(),
+    ]
+}
+
 /// The linear band's amount from the packed `params` ([`FogSettings::params_vec4`]):
 /// `clamp((distance − start) / (end − start), 0, 1)`. The CPU mirror of the shaders'
 /// `linear_fog_amount` (`fog.wgsl`, `terrain.wgsl` and the terrain crate's other passes).
@@ -241,12 +497,19 @@ pub fn linear_fog_amount_packed(distance: f32, params: [f32; 4]) -> f32 {
 
 /// Fog amount along a view ray of length `distance` ending at world height `world_y`.
 ///
+/// Underwater ([`UnderwaterFog::enabled`]): luminance-weighted absorption `1 − luma(exp(−σ_t · d))`
+/// (use [`UnderwaterFog::transmittance`] or [`apply_fog`] for the exact per-channel attenuation).
 /// Exponential ([`FogMode::Exponential`]): `1 − exp(−τ)` with `τ` =
 /// `distance · density · exp(−height_falloff · (world_y − base_height))`; the return is that
 /// amount, clamped to `[0, 1]`, not `τ` itself. Linear ([`FogMode::Linear`]):
 /// `clamp((distance − start) / (end − start), 0, 1)`, whatever `world_y`.
 #[must_use]
 pub fn fog_factor(distance: f32, world_y: f32, fog: &FogSettings) -> f32 {
+    if fog.underwater.enabled {
+        let t = fog.underwater.transmittance(distance);
+        let trans = 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
+        return (1.0 - trans).clamp(0.0, 1.0);
+    }
     if !fog.enabled || distance <= 0.0 {
         return 0.0;
     }
@@ -261,9 +524,13 @@ pub fn fog_factor(distance: f32, world_y: f32, fog: &FogSettings) -> f32 {
     1.0 - (-optical).exp()
 }
 
-/// Lerps `scene_rgb` toward fog colour by [`fog_factor`].
+/// Applies `fog` to `scene_rgb`: per-channel Beer–Lambert attenuation and in-scattering when
+/// [`FogSettings::underwater`] is enabled, otherwise lerps toward `fog.color` by [`fog_factor`].
 #[must_use]
 pub fn apply_fog(scene_rgb: [f32; 3], distance: f32, world_y: f32, fog: &FogSettings) -> [f32; 3] {
+    if fog.underwater.enabled {
+        return fog.underwater.apply(scene_rgb, distance);
+    }
     let t = fog_factor(distance, world_y, fog);
     [
         scene_rgb[0] + (fog.color[0] - scene_rgb[0]) * t,
@@ -807,5 +1074,121 @@ mod tests {
         assert_eq!(exp.params_vec4(), [0.018, 0.06, 0.0, 1.0]);
         assert_eq!(FogMode::default().as_str(), "exponential");
         assert_eq!(step.mode.as_str(), "linear");
+    }
+
+    #[test]
+    fn underwater_beer_lambert_transmittance_packing_and_sanitization() {
+        let ext = [0.45, 0.08, 0.04];
+        let color = [0.02, 0.14, 0.24];
+        let fog = FogSettings::underwater(ext, color);
+        assert!(fog.underwater.enabled);
+        assert_eq!(fog.params_vec4(), [0.45, 0.08, 0.04, GPU_FOG_UNDERWATER_FLAG]);
+        assert_eq!(fog.color_vec4(), [0.02, 0.14, 0.24, 0.0]);
+        // At d = 0 transmittance is 1 and scene colour is unchanged.
+        assert_eq!(fog.underwater.transmittance(0.0), [1.0; 3]);
+        assert_eq!(apply_fog([0.8, 0.7, 0.6], 0.0, 0.0, &fog), [0.8, 0.7, 0.6]);
+        // Per-channel Beer-Lambert: red attenuates much faster than green and blue.
+        let t5 = fog.underwater.transmittance(5.0);
+        assert!((t5[0] - (-0.45_f32 * 5.0).exp()).abs() < 1e-6);
+        assert!((t5[1] - (-0.08_f32 * 5.0).exp()).abs() < 1e-6);
+        assert!((t5[2] - (-0.04_f32 * 5.0).exp()).abs() < 1e-6);
+        assert!(t5[0] < t5[1] && t5[1] < t5[2]);
+        assert_eq!(underwater_transmittance_packed(5.0, fog.params_vec4()), t5);
+        assert_eq!(fog.additive_transmittance_rgb([0.0; 3], [0.0, 0.0, 5.0]), t5);
+        // Far distance converges to the in-scatter colour.
+        let far = apply_fog([1.0, 1.0, 1.0], 1000.0, 0.0, &fog);
+        for c in 0..3 {
+            assert!((far[c] - color[c]).abs() < 1e-5, "c={c}: {far:?}");
+        }
+        // Zero red extinction leaves red untouched while attenuating green and blue.
+        let zero_red = FogSettings::underwater([0.0, 0.5, 0.5], [0.0, 0.0, 0.0]);
+        let out = apply_fog([0.9, 0.9, 0.9], 4.0, 0.0, &zero_red);
+        assert!((out[0] - 0.9).abs() < 1e-6);
+        assert!(out[1] < 0.2 && out[2] < 0.2);
+        // Negative / non-finite values clamp cleanly to 0.
+        let bad = UnderwaterFog::new([-1.0, f32::NAN, f32::INFINITY], [-0.5, f32::NAN, 0.3]);
+        assert_eq!(bad.sanitized_extinction(), [0.0, 0.0, 0.0]);
+        assert_eq!(bad.sanitized_color(), [0.0, 0.0, 0.3]);
+        assert_eq!(bad.transmittance(10.0), [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn airless_linear_packs_distinct_flag_and_keeps_geometry_band() {
+        let fog = FogSettings::linear_airless(50.0, 175.0, [0.4, 0.3, 0.2]);
+        assert!(fog.airless);
+        let p = fog.params_vec4();
+        assert_eq!(p, [1.0 / 125.0, 50.0, 0.0, GPU_FOG_LINEAR_AIRLESS_FLAG]);
+        assert!((fog_factor(112.5, 0.0, &fog) - 0.5).abs() < 1e-6);
+        let off = FogSettings {
+            enabled: false,
+            ..fog
+        };
+        assert_eq!(off.params_vec4()[3], 0.0);
+    }
+
+    #[test]
+    fn water_volume_contains_and_rejects_degenerate_boxes() {
+        let vol = WaterVolume::new(
+            [0.0, -5.0, 0.0],
+            [10.0, 5.0, 10.0],
+            [0.4, 0.1, 0.05],
+            [0.0, 0.1, 0.2],
+        );
+        assert!(vol.contains([0.0, -5.0, 0.0]));
+        assert!(vol.contains([10.0, 0.0, -10.0]), "boundary faces included");
+        assert!(!vol.contains([0.0, 0.1, 0.0]), "above water surface");
+        assert!(!vol.contains([f32::NAN, -5.0, 0.0]));
+        assert!(
+            !WaterVolume::default().contains([0.0; 3]),
+            "zero half-extent contains nothing"
+        );
+        let bad = WaterVolume {
+            half_extent: [10.0, -1.0, 10.0],
+            ..vol
+        };
+        assert!(!bad.contains([0.0, -5.0, 0.0]));
+    }
+
+    #[test]
+    fn fog_settings_serde_defaults_load_legacy_json_and_ron() {
+        // Legacy JSON missing `mode`, `underwater`, and `airless`.
+        let legacy_json = r#"{
+            "enabled": true,
+            "density": 0.02,
+            "height_falloff": 0.05,
+            "base_height": 1.0,
+            "color": [0.4, 0.5, 0.6],
+            "sky_inscatter": false
+        }"#;
+        let parsed: FogSettings = serde_json::from_str(legacy_json).expect("legacy json");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.mode, FogMode::Exponential);
+        assert_eq!(parsed.underwater, UnderwaterFog::OFF);
+        assert!(!parsed.airless);
+        assert!((parsed.density - 0.02).abs() < 1e-6);
+
+        // Empty JSON object loads full defaults.
+        let empty: FogSettings = serde_json::from_str("{}").expect("empty json");
+        assert_eq!(empty, FogSettings::default());
+
+        // Legacy RON missing new fields.
+        let legacy_ron = "(enabled: true, density: 0.03, color: (0.2, 0.3, 0.4))";
+        let ron_parsed: FogSettings = ron::from_str(legacy_ron).expect("legacy ron");
+        assert!(ron_parsed.enabled);
+        assert_eq!(ron_parsed.mode, FogMode::Exponential);
+        assert_eq!(ron_parsed.underwater, UnderwaterFog::OFF);
+        assert!(!ron_parsed.airless);
+
+        // Round-trip of new airless and underwater settings in both JSON and RON.
+        let airless = FogSettings::linear_airless(40.0, 160.0, [0.3, 0.25, 0.2]);
+        assert_eq!(
+            serde_json::from_str::<FogSettings>(&serde_json::to_string(&airless).expect("ser")).expect("de"),
+            airless
+        );
+        let uw = FogSettings::underwater([0.5, 0.1, 0.05], [0.02, 0.14, 0.24]);
+        assert_eq!(
+            ron::from_str::<FogSettings>(&ron::to_string(&uw).expect("ser")).expect("de"),
+            uw
+        );
     }
 }

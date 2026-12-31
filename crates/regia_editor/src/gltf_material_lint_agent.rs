@@ -96,7 +96,7 @@ fn run(world: &mut World, params: &Value, fix: bool) -> Result<Value, RpcError> 
     }
     // A fix is one editor undo step (KI-TL-019, ADR-11421): exact bytes before and after.
     let before = if fix {
-        Some(std::fs::read(&path).map_err(|e| error("gltf_material_io", e.to_string()))?)
+        Some(regia_agent::confined_fs::read(&path).map_err(|e| error("gltf_material_io", e.to_string()))?)
     } else {
         None
     };
@@ -104,7 +104,8 @@ fn run(world: &mut World, params: &Value, fix: bool) -> Result<Value, RpcError> 
     if let Some(before) = before
         && report.changed
     {
-        let after = std::fs::read(&path).map_err(|e| error("gltf_material_io", e.to_string()))?;
+        let after =
+            regia_agent::confined_fs::read(&path).map_err(|e| error("gltf_material_io", e.to_string()))?;
         if after != before {
             world
                 .get_resource_or_insert_with::<crate::command::UndoStack>(crate::command::UndoStack::new)

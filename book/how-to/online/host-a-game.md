@@ -146,9 +146,9 @@ regia package --server --dry-run
 `--dry-run` lists what the server filter keeps and removes, and writes no
 archive. The archive contains the server binary, cooked gameplay content,
 `server.toml`, `bans.ron`, and `README-server.txt`. It also stages
-`regia-lobby-hub` and `hub.toml`. It does not stage a standalone relay binary.
-A relay runs inside the server (`--relay local` or `--relay HOST:PORT`) or as
-your own `RelayServer`.
+`regia-lobby-hub` and `hub.toml`. `--with-relay` adds the standalone `regia-relay`.
+A relay also runs inside the server (`--relay local` or `--relay HOST:PORT`), inside
+the lobby hub, or as your own `RelayServer`.
 
 `server.toml` (format `docs/formats/server-toml.md`) sets the name, bind, port,
 `max_players`, password, tick rate, level rotation, and net rates. An empty
@@ -343,7 +343,10 @@ are `STEAM_USERNAME`, `STEAM_PASSWORD`, and `STEAM_TOTP` in the environment.
 They do not belong in `Regia.toml`, a VDF, a log, or a command you commit.
 `--dry-run` prints the invocation and does not upload. `--branch default`
 publishes to the branch players get and needs `--live` plus confirmation
-(`--yes` in CI). There is no `--retries` field on this uploader.
+(`--yes` in CI). `--retries N` is how many steamcmd runs to allow, including the first
+(default 1, maximum 8). `steam_upload_retries_invalid`, `steam_upload_permanent`,
+`steam_upload_cancelled` and `steam_upload_retry_limit` are the failure codes.
+`regia release upload --retries` is a different command.
 
 Still open on Steam Input: action-set layers, more than one player on Steam
 Input controllers, Steam's per-origin glyph images, and the Deck's floating

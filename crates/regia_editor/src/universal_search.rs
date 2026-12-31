@@ -1385,6 +1385,7 @@ pub fn asset_preview_texture(world: &mut World, ctx: &egui::Context, rel: &str) 
         .unwrap_or_default();
     let root = crate::mesh_source::project_root(world);
     thumbs.set_root(root.as_deref());
+    thumbs.begin_ui_frame(ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT));
     let state = thumbs.request(rel);
     thumbs.pump();
     let texture = if state == crate::thumb_cache::ThumbState::Ready {
@@ -1413,6 +1414,7 @@ pub fn asset_grid_textures(
         .unwrap_or_default();
     let root = crate::mesh_source::project_root(world);
     thumbs.set_root(root.as_deref());
+    thumbs.begin_ui_frame(ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT));
     let states: Vec<_> = paths.iter().map(|rel| thumbs.request(rel)).collect();
     thumbs.pump();
     let textures = paths
@@ -1628,7 +1630,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                                     rerun = Some(entry.clone());
                                 }
                                 if ui
-                                    .small_button(tr!("ed-universal-search-delete", "Delete"))
+                                    .add(crate::controls::floor_button(ui, tr!("ed-universal-search-delete", "Delete")))
                                     .on_hover_text(tr!(
                                         "ed-universal-search-delete-the-saved-search",
                                         "Delete the saved search { $name }",
@@ -1649,7 +1651,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                     }
                     ui.separator();
                     ui.add(
-                        egui::TextEdit::singleline(&mut search.save_name)
+                        crate::controls::floor_singleline(ui, &mut search.save_name)
                             .hint_text(tr!("ed-universal-search-name", "Name"))
                             .desired_width(150.0),
                     );
@@ -1671,7 +1673,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                 ui.separator();
                 ui.vertical(|ui| {
                     let edit = ui.add(
-                        egui::TextEdit::singleline(&mut search.query)
+                        crate::controls::floor_singleline(ui, &mut search.query)
                             .id(query_id)
                             .hint_text(tr!(
                                 "ed-universal-search-search-assets-entities-commands-settings",

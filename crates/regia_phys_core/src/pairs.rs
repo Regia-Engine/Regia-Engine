@@ -29,7 +29,8 @@
 //!
 //! [`TreeBroadPhase`] adapts this type to [`crate::broad::BroadPhase`].
 
-use std::collections::BTreeSet;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::aabb_tree::{AabbTree, Node};
 use crate::broad::{BroadPhase, Proxy, can_pair};
@@ -37,6 +38,7 @@ use crate::constants::{AABB_MARGIN_FRACTION, MAX_AABB_MARGIN};
 use crate::float::det_min;
 use crate::hash::{Mix, StateHash};
 use crate::linalg::Aabb;
+use crate::solver::tasks::{SerialExecutor, TaskExecutor, block_partition_with_factor};
 use crate::state::{DetReadLimits, DetReader, DetState, DetStateError, DetWriter};
 
 /// Which tree a proxy lives in. Pairs need at least one dynamic member.
@@ -174,6 +176,8 @@ fn check_proxy_id(id: u32) -> Result<(), ProxyError> {
     Ok(())
 }
 
+const NULL_PAIR_LINK: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Record {
     kind: ProxyKind,
@@ -182,6 +186,270 @@ struct Record {
     filter: PairFilter,
     body: u32,
     pending: bool,
+    /// Head index in [`FlatPairSet::entries`] of pairs touching this proxy (`NULL_PAIR_LINK` if none).
+    /// Derived from the pair set and never saved or hashed.
+    head_pair: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PairEntry {
+    key: u64,
+    prev: [u32; 2],
+    next: [u32; 2],
+}
+
+#[inline(always)]
+const fn edge_of(key: u64, proxy_id: u32) -> usize {
+    let (a, _) = pair_ids(key);
+    if a == proxy_id { 0 } else { 1 }
+}
+
+#[inline(always)]
+const fn hash_u64_slot(key: u64, shift: u32) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
+}
+
+/// Deterministic open-addressed pair set with dense entry storage and per-proxy intrusive lists.
+///
+/// Uses backward-shift linear probing (no tombstones) and zero `std::collections::HashSet`
+/// iteration; sorted order is materialized on demand into a reusable scratch buffer for
+/// [`StateHash`], [`DetState`] and [`BroadPhasePairs::pairs`].
+#[derive(Default)]
+struct FlatPairSet {
+    entries: Vec<PairEntry>,
+    /// Power-of-two open-addressed index table storing `entry_idx + 1` (`0` = empty).
+    slots: Vec<u32>,
+    shift: u32,
+    /// Reusable buffer for [`Self::with_sorted_keys`] so repeated snapshots and hashes never
+    /// allocate after warmup (derived, never saved or hashed).
+    sorted_scratch: Mutex<Vec<u64>>,
+}
+
+impl Clone for FlatPairSet {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            slots: self.slots.clone(),
+            shift: self.shift,
+            sorted_scratch: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl core::fmt::Debug for FlatPairSet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FlatPairSet")
+            .field("len", &self.entries.len())
+            .finish()
+    }
+}
+
+impl FlatPairSet {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn contains(&self, key: u64) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_u64_slot(key, self.shift);
+        loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                return false;
+            }
+            if self.entries[(val - 1) as usize].key == key {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self, min_entries: usize) {
+        let new_slots = min_entries.saturating_mul(2).max(16).next_power_of_two();
+        self.slots.clear();
+        self.slots.resize(new_slots, 0);
+        self.shift = 64 - new_slots.trailing_zeros();
+        let mask = new_slots - 1;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut slot = hash_u64_slot(entry.key, self.shift);
+            while self.slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.slots[slot] = (idx + 1) as u32;
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        let needed = self.entries.len().saturating_add(additional);
+        self.entries.reserve(additional);
+        if needed.saturating_mul(2) > self.slots.len() {
+            self.grow(needed);
+        }
+    }
+
+    fn insert(&mut self, key: u64, records: &mut [Option<Record>]) -> bool {
+        if (self.entries.len() + 1).saturating_mul(2) > self.slots.len() {
+            self.grow(self.entries.len() + 1);
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_u64_slot(key, self.shift);
+        loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                break;
+            }
+            if self.entries[(val - 1) as usize].key == key {
+                return false;
+            }
+            slot = (slot + 1) & mask;
+        }
+
+        let idx = self.entries.len() as u32;
+        let (a, b) = pair_ids(key);
+        let mut entry = PairEntry {
+            key,
+            prev: [NULL_PAIR_LINK; 2],
+            next: [NULL_PAIR_LINK; 2],
+        };
+        for (edge, id) in [(0usize, a), (1usize, b)] {
+            if let Some(Some(rec)) = records.get_mut(id as usize) {
+                let old_head = rec.head_pair;
+                entry.next[edge] = old_head;
+                rec.head_pair = idx;
+                if old_head != NULL_PAIR_LINK {
+                    let oe = edge_of(self.entries[old_head as usize].key, id);
+                    self.entries[old_head as usize].prev[oe] = idx;
+                }
+            }
+        }
+        self.entries.push(entry);
+        self.slots[slot] = idx + 1;
+        true
+    }
+
+    fn remove(&mut self, key: u64, records: &mut [Option<Record>]) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_u64_slot(key, self.shift);
+        let idx = loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                return false;
+            }
+            let cand = (val - 1) as usize;
+            if self.entries[cand].key == key {
+                break cand;
+            }
+            slot = (slot + 1) & mask;
+        };
+
+        // 1. Unlink `idx` from both endpoint proxy lists while all indices are still valid.
+        let removed = self.entries[idx];
+        let (a, b) = pair_ids(removed.key);
+        for (edge, id) in [(0usize, a), (1usize, b)] {
+            let prev = removed.prev[edge];
+            let next = removed.next[edge];
+            if prev != NULL_PAIR_LINK {
+                let pe = edge_of(self.entries[prev as usize].key, id);
+                self.entries[prev as usize].next[pe] = next;
+            } else if let Some(Some(rec)) = records.get_mut(id as usize) {
+                rec.head_pair = next;
+            }
+            if next != NULL_PAIR_LINK {
+                let ne = edge_of(self.entries[next as usize].key, id);
+                self.entries[next as usize].prev[ne] = prev;
+            }
+        }
+
+        // 2. Backward-shift delete `slot` in `self.slots` before `swap_remove` mutates `entries`.
+        let mut hole = slot;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let val = self.slots[cur];
+            if val == 0 {
+                self.slots[hole] = 0;
+                break;
+            }
+            let home = hash_u64_slot(self.entries[(val - 1) as usize].key, self.shift);
+            let dist_cur = cur.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cur {
+                self.slots[hole] = val;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+
+        // 3. Swap-remove `entries[idx]` and relink the moved tail entry if `idx != last`.
+        let last = self.entries.len() - 1;
+        self.entries.swap_remove(idx);
+        if idx < last {
+            let moved = self.entries[idx];
+            let old_val = (last + 1) as u32;
+            let mut s = hash_u64_slot(moved.key, self.shift);
+            while self.slots[s] != old_val {
+                s = (s + 1) & mask;
+            }
+            self.slots[s] = (idx + 1) as u32;
+
+            let (ma, mb) = pair_ids(moved.key);
+            for (edge, id) in [(0usize, ma), (1usize, mb)] {
+                let prev = moved.prev[edge];
+                let next = moved.next[edge];
+                if prev != NULL_PAIR_LINK {
+                    let pe = edge_of(self.entries[prev as usize].key, id);
+                    self.entries[prev as usize].next[pe] = idx as u32;
+                } else if let Some(Some(rec)) = records.get_mut(id as usize) {
+                    rec.head_pair = idx as u32;
+                }
+                if next != NULL_PAIR_LINK {
+                    let ne = edge_of(self.entries[next as usize].key, id);
+                    self.entries[next as usize].prev[ne] = idx as u32;
+                }
+            }
+        }
+        true
+    }
+
+    fn sorted_keys_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        out.reserve(self.entries.len());
+        out.extend(self.entries.iter().map(|e| e.key));
+        out.sort_unstable();
+    }
+
+    fn sorted_keys(&self) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.entries.len());
+        self.sorted_keys_into(&mut out);
+        out
+    }
+
+    fn with_sorted_keys(&self, mut visit: impl FnMut(&[u64])) {
+        if self.entries.is_empty() {
+            visit(&[]);
+            return;
+        }
+        let mut scratch = match self.sorted_scratch.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        self.sorted_keys_into(&mut scratch);
+        visit(&scratch);
+    }
+}
+
+/// Independent AABB-tree search task executed during parallel `update_pairs_with`.
+#[derive(Clone, Copy, Debug)]
+enum TreeTask {
+    Cross { kind_b: u8, a: Node, b: Node },
+    SelfSubtree(usize),
 }
 
 /// Reusable traversal stacks for [`BroadPhasePairs::update_pairs`] (derived, never saved or hashed).
@@ -197,10 +465,7 @@ struct WalkScratch {
 pub struct BroadPhasePairs {
     trees: [AabbTree; 3],
     records: Vec<Option<Record>>,
-    pairs: BTreeSet<u64>,
-    /// The pair set keyed by (higher id, lower id), so a destroy finds the pairs where the id is the
-    /// higher member. Derived from `pairs`.
-    reverse: BTreeSet<u64>,
+    pairs: FlatPairSet,
     pending: Vec<u32>,
     candidates: Vec<u64>,
     walk: WalkScratch,
@@ -233,12 +498,32 @@ impl BroadPhasePairs {
 
     /// Every pair in the set, in key order.
     pub fn pairs(&self) -> impl Iterator<Item = u64> + '_ {
-        self.pairs.iter().copied()
+        self.pairs.sorted_keys().into_iter()
+    }
+
+    /// Visit every live pair key without allocating (unspecified order).
+    #[cfg(debug_assertions)]
+    pub(crate) fn visit_pairs(&self, mut visit: impl FnMut(u64)) {
+        for entry in &self.pairs.entries {
+            visit(entry.key);
+        }
     }
 
     /// Whether the set holds the pair of `a` and `b`.
     pub fn contains_pair(&self, a: u32, b: u32) -> bool {
-        self.pairs.contains(&pair_key(a, b))
+        self.pairs.contains(pair_key(a, b))
+    }
+
+    fn for_each_pair_of(&self, id: u32, mut visit: impl FnMut(u64)) {
+        let Some(rec) = self.record(id) else {
+            return;
+        };
+        let mut cur = rec.head_pair;
+        while cur != NULL_PAIR_LINK {
+            let entry = self.pairs.entries[cur as usize];
+            visit(entry.key);
+            cur = entry.next[edge_of(entry.key, id)];
+        }
     }
 
     fn record(&self, id: u32) -> Option<&Record> {
@@ -288,6 +573,7 @@ impl BroadPhasePairs {
             filter,
             body,
             pending: true,
+            head_pair: NULL_PAIR_LINK,
         });
         self.pending.push(id);
         Ok(())
@@ -325,20 +611,15 @@ impl BroadPhasePairs {
             self.pending.retain(|&p| p != id);
         }
         let start = ended.len();
-        let lo = (id as u64) << 32;
-        let hi = lo | u32::MAX as u64;
-        // Pairs where `id` is the lower member, then (through the reverse set) the higher member.
-        ended.extend(self.pairs.range(lo..=hi).copied());
-        ended.extend(
-            self.reverse
-                .range(lo..=hi)
-                .map(|&r| pair_key(r as u32, (r >> 32) as u32)),
-        );
+        let mut cur = record.head_pair;
+        while cur != NULL_PAIR_LINK {
+            let entry = self.pairs.entries[cur as usize];
+            ended.push(entry.key);
+            cur = entry.next[edge_of(entry.key, id)];
+        }
         ended[start..].sort_unstable();
         for &key in &ended[start..] {
-            let (a, b) = pair_ids(key);
-            self.pairs.remove(&key);
-            self.reverse.remove(&reverse_key(a, b));
+            self.pairs.remove(key, &mut self.records);
         }
         Ok(())
     }
@@ -355,57 +636,225 @@ impl BroadPhasePairs {
     /// `begun` in key order. Then the marks are cleared and the moved part of the dynamic and
     /// kinematic trees is rebuilt.
     pub fn update_pairs(&mut self, begun: &mut Vec<u64>) {
+        self.update_pairs_with(&SerialExecutor, 1, begun);
+    }
+
+    /// Parallel-capable variant of [`Self::update_pairs`]: expands top-level tree cross-pair tasks
+    /// across `workers` threads on `executor` when enough proxies moved, producing bit-identical
+    /// sorted `begun` keys.
+    pub(crate) fn update_pairs_with(
+        &mut self,
+        executor: &dyn TaskExecutor,
+        workers: usize,
+        begun: &mut Vec<u64>,
+    ) {
         let _span = tracing::trace_span!("phys_broadphase_update_pairs").entered();
         self.refit_trees();
 
         let mut candidates = core::mem::take(&mut self.candidates);
-        let mut walk = core::mem::take(&mut self.walk);
         candidates.clear();
-        {
-            let dynamic = &self.trees[ProxyKind::Dynamic as usize];
-            let dn = dynamic.nodes();
-            let mut push = |a: u32, b: u32| candidates.push(pair_key(a, b));
+
+        let run_parallel = workers > 1 && self.pending.len() >= 1024;
+        if run_parallel {
+            let trees = &self.trees;
+            let dn = trees[ProxyKind::Dynamic as usize].nodes();
+            let target_tasks = workers.saturating_mul(16).max(32);
+            let mut seeds: Vec<TreeTask> = Vec::with_capacity(target_tasks * 2);
+            let mut ready: Vec<TreeTask> = Vec::with_capacity(target_tasks * 2);
             for kind in [ProxyKind::Static, ProxyKind::Kinematic] {
-                let on = self.trees[kind as usize].nodes();
-                collide_cross_pairs(dn, on, dn[0], on[0], &mut walk, &mut push);
+                let on = trees[kind as usize].nodes();
+                if test_pair(&dn[0], &on[0]) {
+                    seeds.push(TreeTask::Cross {
+                        kind_b: kind as u8,
+                        a: dn[0],
+                        b: on[0],
+                    });
+                }
             }
             if dn[0].is_moved() && !dn[0].is_leaf() {
-                walk.subtree_stack.clear();
-                walk.subtree_stack.push(dn[0].index());
-                while let Some(pair) = walk.subtree_stack.pop() {
-                    let left = dn[pair];
-                    let right = dn[pair + 1];
-                    collide_cross_pairs(dn, dn, left, right, &mut walk, &mut push);
-                    if left.is_moved() && !left.is_leaf() {
-                        walk.subtree_stack.push(left.index());
+                seeds.push(TreeTask::SelfSubtree(dn[0].index()));
+            }
+            let mut head = 0usize;
+            while head < seeds.len() && (seeds.len() - head + ready.len()) < target_tasks {
+                let task = seeds[head];
+                head += 1;
+                match task {
+                    TreeTask::SelfSubtree(pair) => {
+                        let left = dn[pair];
+                        let right = dn[pair + 1];
+                        if test_pair(&left, &right) {
+                            seeds.push(TreeTask::Cross {
+                                kind_b: ProxyKind::Dynamic as u8,
+                                a: left,
+                                b: right,
+                            });
+                        }
+                        if left.is_moved() && !left.is_leaf() {
+                            seeds.push(TreeTask::SelfSubtree(left.index()));
+                        }
+                        if right.is_moved() && !right.is_leaf() {
+                            seeds.push(TreeTask::SelfSubtree(right.index()));
+                        }
                     }
-                    if right.is_moved() && !right.is_leaf() {
-                        walk.subtree_stack.push(right.index());
+                    TreeTask::Cross { kind_b, a, b } => {
+                        if !a.is_leaf() && !b.is_leaf() {
+                            let nb = trees[kind_b as usize].nodes();
+                            let pa = a.index();
+                            let pb = b.index();
+                            for i in 0..2 {
+                                for j in 0..2 {
+                                    let na = dn[pa + i];
+                                    let nb_node = nb[pb + j];
+                                    if test_pair(&na, &nb_node) {
+                                        seeds.push(TreeTask::Cross {
+                                            kind_b,
+                                            a: na,
+                                            b: nb_node,
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            ready.push(task);
+                        }
                     }
                 }
             }
+            ready.extend_from_slice(&seeds[head..]);
+
+            if ready.len() >= 2 {
+                let task_count = workers.min(ready.len());
+                let next_task = AtomicUsize::new(0);
+                let collected: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::with_capacity(task_count));
+                let pairs_ref = &self.pairs;
+                let records_ref = &self.records;
+                let ready_ref = &ready;
+                executor.run_workers(task_count, &|_| {
+                    let mut walk = WalkScratch::default();
+                    let mut local: Vec<u64> = Vec::new();
+                    let mut push = |a: u32, b: u32| {
+                        let key = pair_key(a, b);
+                        if !pairs_ref.contains(key) && pair_passes_filter(records_ref, key) {
+                            local.push(key);
+                        }
+                    };
+                    loop {
+                        let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                        if idx >= ready_ref.len() {
+                            break;
+                        }
+                        match ready_ref[idx] {
+                            TreeTask::Cross { kind_b, a, b } => {
+                                let nb = trees[kind_b as usize].nodes();
+                                collide_cross_pairs(dn, nb, a, b, &mut walk, &mut push);
+                            }
+                            TreeTask::SelfSubtree(root_pair) => {
+                                walk.subtree_stack.clear();
+                                walk.subtree_stack.push(root_pair);
+                                while let Some(pair) = walk.subtree_stack.pop() {
+                                    let left = dn[pair];
+                                    let right = dn[pair + 1];
+                                    collide_cross_pairs(dn, dn, left, right, &mut walk, &mut push);
+                                    if left.is_moved() && !left.is_leaf() {
+                                        walk.subtree_stack.push(left.index());
+                                    }
+                                    if right.is_moved() && !right.is_leaf() {
+                                        walk.subtree_stack.push(right.index());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !local.is_empty() {
+                        local.sort_unstable();
+                        local.dedup();
+                        let mut guard = collected.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push(local);
+                    }
+                });
+                let batches = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+                let total: usize = batches.iter().map(Vec::len).sum();
+                candidates.reserve(total);
+                for batch in batches {
+                    candidates.extend_from_slice(&batch);
+                }
+            } else if let Some(&task) = ready.first() {
+                let mut walk = core::mem::take(&mut self.walk);
+                let pairs_ref = &self.pairs;
+                let records_ref = &self.records;
+                let mut push = |a: u32, b: u32| {
+                    let key = pair_key(a, b);
+                    if !pairs_ref.contains(key) && pair_passes_filter(records_ref, key) {
+                        candidates.push(key);
+                    }
+                };
+                match task {
+                    TreeTask::Cross { kind_b, a, b } => {
+                        let nb = trees[kind_b as usize].nodes();
+                        collide_cross_pairs(dn, nb, a, b, &mut walk, &mut push);
+                    }
+                    TreeTask::SelfSubtree(root_pair) => {
+                        walk.subtree_stack.clear();
+                        walk.subtree_stack.push(root_pair);
+                        while let Some(pair) = walk.subtree_stack.pop() {
+                            let left = dn[pair];
+                            let right = dn[pair + 1];
+                            collide_cross_pairs(dn, dn, left, right, &mut walk, &mut push);
+                            if left.is_moved() && !left.is_leaf() {
+                                walk.subtree_stack.push(left.index());
+                            }
+                            if right.is_moved() && !right.is_leaf() {
+                                walk.subtree_stack.push(right.index());
+                            }
+                        }
+                    }
+                }
+                self.walk = walk;
+            }
+        } else {
+            let mut walk = core::mem::take(&mut self.walk);
+            {
+                let dynamic = &self.trees[ProxyKind::Dynamic as usize];
+                let dn = dynamic.nodes();
+                let pairs_ref = &self.pairs;
+                let records_ref = &self.records;
+                let mut push = |a: u32, b: u32| {
+                    let key = pair_key(a, b);
+                    if !pairs_ref.contains(key) && pair_passes_filter(records_ref, key) {
+                        candidates.push(key);
+                    }
+                };
+                for kind in [ProxyKind::Static, ProxyKind::Kinematic] {
+                    let on = self.trees[kind as usize].nodes();
+                    collide_cross_pairs(dn, on, dn[0], on[0], &mut walk, &mut push);
+                }
+                if dn[0].is_moved() && !dn[0].is_leaf() {
+                    walk.subtree_stack.clear();
+                    walk.subtree_stack.push(dn[0].index());
+                    while let Some(pair) = walk.subtree_stack.pop() {
+                        let left = dn[pair];
+                        let right = dn[pair + 1];
+                        collide_cross_pairs(dn, dn, left, right, &mut walk, &mut push);
+                        if left.is_moved() && !left.is_leaf() {
+                            walk.subtree_stack.push(left.index());
+                        }
+                        if right.is_moved() && !right.is_leaf() {
+                            walk.subtree_stack.push(right.index());
+                        }
+                    }
+                }
+            }
+            self.walk = walk;
         }
-        self.walk = walk;
+
         candidates.sort_unstable();
         candidates.dedup();
-        let start = begun.len();
-        for &key in &candidates {
-            if self.pairs.contains(&key) {
-                continue;
+        if !candidates.is_empty() {
+            begun.extend_from_slice(&candidates);
+            self.pairs.reserve(candidates.len());
+            for &key in &candidates {
+                self.pairs.insert(key, &mut self.records);
             }
-            let (a, b) = pair_ids(key);
-            let (Some(ra), Some(rb)) = (self.record(a), self.record(b)) else {
-                continue;
-            };
-            if ra.body == rb.body || !ra.filter.should_collide(rb.filter) {
-                continue;
-            }
-            begun.push(key);
-        }
-        for &key in &begun[start..] {
-            let (a, b) = pair_ids(key);
-            self.pairs.insert(key);
-            self.reverse.insert(reverse_key(a, b));
         }
         self.candidates = candidates;
 
@@ -422,12 +871,28 @@ impl BroadPhasePairs {
     /// Remove every pair whose fat boxes no longer overlap; the removed keys are appended to `ended`
     /// in key order.
     pub fn end_disjoint_pairs(&mut self, ended: &mut Vec<u64>) {
+        self.end_disjoint_pairs_with(&SerialExecutor, 1, true, ended);
+    }
+
+    /// Parallel-capable variant of [`Self::end_disjoint_pairs`]: scans the contiguous pair table in
+    /// parallel on full scans when the pair set is large; sorts `ended` when `sort_output` is true.
+    pub(crate) fn end_disjoint_pairs_with(
+        &mut self,
+        executor: &dyn TaskExecutor,
+        workers: usize,
+        sort_output: bool,
+        ended: &mut Vec<u64>,
+    ) {
         let _span = tracing::trace_span!("phys_broadphase_end_pairs").entered();
         if !self.dirty_disjoint_full && self.dirty_disjoint.is_empty() {
             return;
         }
         let start = ended.len();
-        if !self.dirty_disjoint_full && self.dirty_disjoint.len().saturating_mul(8) < self.pairs.len() {
+        let dirty_threshold = 64usize.saturating_mul(workers.max(1));
+        let use_dirty = !self.dirty_disjoint_full
+            && self.dirty_disjoint.len() < 4096
+            && self.dirty_disjoint.len().saturating_mul(dirty_threshold) < self.pairs.len();
+        if use_dirty {
             self.dirty_disjoint.sort_unstable();
             self.dirty_disjoint.dedup();
             for &id in &self.dirty_disjoint {
@@ -435,21 +900,16 @@ impl BroadPhasePairs {
                     continue;
                 };
                 let fat = rid.fat;
-                let lo = (id as u64) << 32;
-                let hi = lo | u32::MAX as u64;
-                for &key in self.pairs.range(lo..=hi) {
-                    let (_, b) = pair_ids(key);
-                    let apart = self.record(b).is_none_or(|rb| !fat.overlaps(rb.fat));
+                let mut cur = rid.head_pair;
+                while cur != NULL_PAIR_LINK {
+                    let entry = self.pairs.entries[cur as usize];
+                    let (a, b) = pair_ids(entry.key);
+                    let other = if a == id { b } else { a };
+                    let apart = self.record(other).is_none_or(|ro| !fat.overlaps(ro.fat));
                     if apart {
-                        ended.push(key);
+                        ended.push(entry.key);
                     }
-                }
-                for &rev in self.reverse.range(lo..=hi) {
-                    let a = rev as u32;
-                    let apart = self.record(a).is_none_or(|ra| !fat.overlaps(ra.fat));
-                    if apart {
-                        ended.push(pair_key(a, id));
-                    }
+                    cur = entry.next[usize::from(a != id)];
                 }
             }
             ended[start..].sort_unstable();
@@ -463,23 +923,70 @@ impl BroadPhasePairs {
             ended.truncate(write);
             self.dirty_disjoint.clear();
         } else {
-            for &key in &self.pairs {
-                let (a, b) = pair_ids(key);
-                let apart = match (self.record(a), self.record(b)) {
-                    (Some(ra), Some(rb)) => !ra.fat.overlaps(rb.fat),
-                    _ => true,
-                };
-                if apart {
-                    ended.push(key);
+            let entries = &self.pairs.entries;
+            let records = &self.records;
+            if workers > 1 && entries.len() >= 16_384 {
+                let (block_size, block_count, task_count) =
+                    block_partition_with_factor(entries.len(), 2048, workers, 4);
+                let next_block = AtomicUsize::new(0);
+                let collected: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::with_capacity(task_count));
+                executor.run_workers(task_count, &|_| {
+                    let mut local = Vec::new();
+                    loop {
+                        let block = next_block.fetch_add(1, Ordering::Relaxed);
+                        if block >= block_count {
+                            break;
+                        }
+                        let bstart = block * block_size;
+                        let bend = (bstart + block_size).min(entries.len());
+                        for entry in &entries[bstart..bend] {
+                            let (a, b) = pair_ids(entry.key);
+                            let apart = match (
+                                records.get(a as usize).and_then(Option::as_ref),
+                                records.get(b as usize).and_then(Option::as_ref),
+                            ) {
+                                (Some(ra), Some(rb)) => !ra.fat.overlaps(rb.fat),
+                                _ => true,
+                            };
+                            if apart {
+                                local.push(entry.key);
+                            }
+                        }
+                    }
+                    if !local.is_empty() {
+                        let mut guard = collected.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push(local);
+                    }
+                });
+                let batches = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+                let total: usize = batches.iter().map(Vec::len).sum();
+                ended.reserve(total);
+                for batch in batches {
+                    ended.extend_from_slice(&batch);
                 }
+            } else {
+                for entry in entries {
+                    let (a, b) = pair_ids(entry.key);
+                    let apart = match (
+                        records.get(a as usize).and_then(Option::as_ref),
+                        records.get(b as usize).and_then(Option::as_ref),
+                    ) {
+                        (Some(ra), Some(rb)) => !ra.fat.overlaps(rb.fat),
+                        _ => true,
+                    };
+                    if apart {
+                        ended.push(entry.key);
+                    }
+                }
+            }
+            if sort_output {
+                ended[start..].sort_unstable();
             }
             self.dirty_disjoint.clear();
             self.dirty_disjoint_full = false;
         }
         for &key in &ended[start..] {
-            let (a, b) = pair_ids(key);
-            self.pairs.remove(&key);
-            self.reverse.remove(&reverse_key(a, b));
+            self.pairs.remove(key, &mut self.records);
         }
     }
 
@@ -489,9 +996,16 @@ impl BroadPhasePairs {
     }
 }
 
-const fn reverse_key(a: u32, b: u32) -> u64 {
-    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-    ((hi as u64) << 32) | lo as u64
+#[inline(always)]
+fn pair_passes_filter(records: &[Option<Record>], key: u64) -> bool {
+    let (a, b) = pair_ids(key);
+    let (Some(ra), Some(rb)) = (
+        records.get(a as usize).and_then(Option::as_ref),
+        records.get(b as usize).and_then(Option::as_ref),
+    ) else {
+        return false;
+    };
+    ra.body != rb.body && ra.filter.should_collide(rb.filter)
 }
 
 /// Box3D's `b3TestPair`: either node moved and the boxes overlap.
@@ -583,10 +1097,12 @@ impl StateHash for BroadPhasePairs {
                 }
             }
         }
-        mix.u64(self.pairs.len() as u64);
-        for &key in &self.pairs {
-            mix.u64(key);
-        }
+        self.pairs.with_sorted_keys(|sorted| {
+            mix.u64(sorted.len() as u64);
+            for &key in sorted {
+                mix.u64(key);
+            }
+        });
     }
 }
 
@@ -608,10 +1124,12 @@ impl DetState for BroadPhasePairs {
                 w.bool(r.pending);
             }
         });
-        w.length(self.pairs.len());
-        for &key in &self.pairs {
-            w.u64(key);
-        }
+        self.pairs.with_sorted_keys(|sorted| {
+            w.length(sorted.len());
+            for &key in sorted {
+                w.u64(key);
+            }
+        });
     }
 
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
@@ -658,6 +1176,7 @@ impl DetState for BroadPhasePairs {
                 filter: s.filter,
                 body: s.body,
                 pending: s.pending,
+                head_pair: NULL_PAIR_LINK,
             });
             if s.pending {
                 out.pending.push(id as u32);
@@ -667,6 +1186,7 @@ impl DetState for BroadPhasePairs {
             tree.rebuild(true);
         }
         let n = r.length()?;
+        out.pairs.reserve(n);
         let mut previous = None;
         for _ in 0..n {
             let key = r.u64()?;
@@ -681,8 +1201,7 @@ impl DetState for BroadPhasePairs {
             if a >= b || (ra.kind != ProxyKind::Dynamic && rb.kind != ProxyKind::Dynamic) {
                 return Err(DetStateError::bad_value("pair is not a dynamic pair"));
             }
-            out.pairs.insert(key);
-            out.reverse.insert(reverse_key(a, b));
+            out.pairs.insert(key, &mut out.records);
         }
         out.dirty_disjoint_full = true;
         Ok(out)
@@ -772,14 +1291,23 @@ impl TreeBroadPhase {
         }
     }
 
-    fn finish_find_pairs(&mut self, proxies: &[Proxy], full_scan: bool, out: &mut Vec<(i32, i32)>) {
+    fn finish_find_pairs(
+        &mut self,
+        proxies: &[Proxy],
+        full_scan: bool,
+        executor: &dyn TaskExecutor,
+        workers: usize,
+        out: &mut Vec<(i32, i32)>,
+    ) {
         self.scratch.clear();
-        self.inner.update_pairs(&mut self.scratch);
+        self.inner.update_pairs_with(executor, workers, &mut self.scratch);
         self.ended_scratch.clear();
-        self.inner.end_disjoint_pairs(&mut self.ended_scratch);
+        self.inner
+            .end_disjoint_pairs_with(executor, workers, false, &mut self.ended_scratch);
         out.clear();
         if full_scan {
-            for key in self.inner.pairs() {
+            self.inner.pairs.sorted_keys_into(&mut self.scratch);
+            for &key in &self.scratch {
                 let (a, b) = pair_ids(key);
                 if can_pair(&proxies[a as usize], &proxies[b as usize]) {
                     out.push((a as i32, b as i32));
@@ -794,21 +1322,12 @@ impl TreeBroadPhase {
             }
             if !self.woke_scratch.is_empty() {
                 for &id in &self.woke_scratch {
-                    let lo = (id as u64) << 32;
-                    let hi = lo | u32::MAX as u64;
-                    for &key in self.inner.pairs.range(lo..=hi) {
+                    self.inner.for_each_pair_of(id, |key| {
                         let (a, b) = pair_ids(key);
                         if can_pair(&proxies[a as usize], &proxies[b as usize]) {
                             out.push((a as i32, b as i32));
                         }
-                    }
-                    for &rev in self.inner.reverse.range(lo..=hi) {
-                        let a = rev as u32;
-                        let b = id;
-                        if can_pair(&proxies[a as usize], &proxies[b as usize]) {
-                            out.push((a as i32, b as i32));
-                        }
-                    }
+                    });
                 }
                 out.sort_unstable();
                 out.dedup();
@@ -821,10 +1340,12 @@ impl TreeBroadPhase {
     /// When `full_scan` is `true`, `out` receives every live pair matching [`can_pair`] (identical to
     /// [`BroadPhase::find_pairs`]). When `full_scan` is `false`, `out` receives every newly begun
     /// pair plus every live pair touching a proxy that transitioned from asleep to awake.
-    pub(crate) fn update_and_find_pairs(
+    pub(crate) fn update_and_find_pairs_with(
         &mut self,
         proxies: &[Proxy],
         full_scan: bool,
+        executor: &dyn TaskExecutor,
+        workers: usize,
         out: &mut Vec<(i32, i32)>,
     ) {
         let _span = tracing::trace_span!("phys_tree_broadphase_find_pairs", n = proxies.len()).entered();
@@ -839,16 +1360,18 @@ impl TreeBroadPhase {
         for (i, &p) in proxies.iter().enumerate() {
             self.sync_proxy(i, p, full_scan);
         }
-        self.finish_find_pairs(proxies, full_scan, out);
+        self.finish_find_pairs(proxies, full_scan, executor, workers, out);
     }
 
     /// Synchronize only the `dirty` proxy indices when `self.known` already matches `proxies` length,
-    /// then populate `out` identically to [`Self::update_and_find_pairs`].
-    pub(crate) fn update_dirty_and_find_pairs(
+    /// then populate `out` identically to [`Self::update_and_find_pairs_with`].
+    pub(crate) fn update_dirty_and_find_pairs_with(
         &mut self,
         proxies: &[Proxy],
         dirty: &[i32],
         full_scan: bool,
+        executor: &dyn TaskExecutor,
+        workers: usize,
         out: &mut Vec<(i32, i32)>,
     ) {
         let _span = tracing::trace_span!(
@@ -865,19 +1388,54 @@ impl TreeBroadPhase {
                 self.sync_proxy(i, p, full_scan);
             }
         }
-        self.finish_find_pairs(proxies, full_scan, out);
+        self.finish_find_pairs(proxies, full_scan, executor, workers, out);
     }
 }
 
 impl BroadPhase for TreeBroadPhase {
     fn find_pairs(&mut self, proxies: &[Proxy], out: &mut Vec<(i32, i32)>) {
-        self.update_and_find_pairs(proxies, true, out);
+        self.update_and_find_pairs_with(proxies, true, &SerialExecutor, 1, out);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::linalg::Vec3;
+
+    struct TestScopedExecutor {
+        max_workers: usize,
+    }
+
+    impl TaskExecutor for TestScopedExecutor {
+        fn max_concurrency(&self) -> usize {
+            self.max_workers
+        }
+
+        fn run_workers(&self, worker_count: usize, f: &(dyn Fn(usize) + Sync)) {
+            let actual = worker_count.clamp(1, self.max_workers);
+            if actual <= 1 {
+                f(0);
+                return;
+            }
+            std::thread::scope(|scope| {
+                for worker in 1..actual {
+                    scope.spawn(move || f(worker));
+                }
+                f(0);
+            });
+        }
+    }
+
+    fn box_aabb(c: Vec3, half: f32) -> Aabb {
+        let e = Vec3::new(half, half, half);
+        Aabb {
+            lower: c - e,
+            upper: c + e,
+        }
+    }
 
     /// The id check accepts the limit itself and refuses the first id above it.
     #[test]
@@ -887,5 +1445,143 @@ mod tests {
         let above = MAX_PROXY_ID + 1;
         assert_eq!(check_proxy_id(above), Err(ProxyError::IdTooLarge(above)));
         assert_eq!(check_proxy_id(u32::MAX), Err(ProxyError::IdTooLarge(u32::MAX)));
+    }
+
+    /// Verify backward-shift deletion, tail swap-remove relinking of intrusive proxy lists,
+    /// `destroy_proxy`, and dirty-subset vs full-scan `end_disjoint_pairs` match a `BTreeSet` oracle.
+    #[test]
+    fn flat_pair_set_relink_swap_remove_and_destroy_match_oracle() -> Result<(), ProxyError> {
+        let mut bp = BroadPhasePairs::new();
+        let mut oracle: BTreeSet<u64> = BTreeSet::new();
+        let mut begun = Vec::new();
+        let mut ended = Vec::new();
+
+        // Create a dense overlapping cluster so every proxy participates in many pairs.
+        for id in 0..48u32 {
+            let c = Vec3::new(
+                (id % 6) as f32 * 0.4,
+                ((id / 6) % 4) as f32 * 0.4,
+                (id / 24) as f32 * 0.4,
+            );
+            bp.create_proxy(id, box_aabb(c, 0.55), ProxyKind::Dynamic, PairFilter::DEFAULT, id)?;
+        }
+        bp.update_pairs(&mut begun);
+        for &k in &begun {
+            assert!(oracle.insert(k));
+        }
+        assert_eq!(
+            bp.pairs().collect::<Vec<_>>(),
+            oracle.iter().copied().collect::<Vec<_>>()
+        );
+
+        // Move a subset away to exercise dirty-subset removal + tail swap-remove relinking.
+        for id in (0..48u32).step_by(3) {
+            bp.move_proxy(id, box_aabb(Vec3::new(100.0 + id as f32 * 5.0, 0.0, 0.0), 0.5))?;
+        }
+        ended.clear();
+        bp.end_disjoint_pairs(&mut ended);
+        assert!(
+            ended.windows(2).all(|w| w[0] < w[1]),
+            "ended keys must be strictly sorted"
+        );
+        for &k in &ended {
+            assert!(oracle.remove(&k));
+        }
+        assert_eq!(
+            bp.pairs().collect::<Vec<_>>(),
+            oracle.iter().copied().collect::<Vec<_>>()
+        );
+
+        // Destroy proxies in varied order (head, middle, tail of intrusive per-proxy lists).
+        for id in [1u32, 47, 13, 25, 4, 31] {
+            ended.clear();
+            bp.destroy_proxy(id, &mut ended)?;
+            assert!(ended.windows(2).all(|w| w[0] < w[1]));
+            for &k in &ended {
+                assert!(oracle.remove(&k));
+            }
+            assert_eq!(
+                bp.pairs().collect::<Vec<_>>(),
+                oracle.iter().copied().collect::<Vec<_>>()
+            );
+        }
+
+        // Move all remaining proxies far apart to exercise the full-scan removal path.
+        for id in 0..48u32 {
+            if bp.fat_aabb(id).is_some() {
+                bp.move_proxy(id, box_aabb(Vec3::new(500.0 + id as f32 * 10.0, 0.0, 0.0), 0.25))?;
+            }
+        }
+        ended.clear();
+        bp.end_disjoint_pairs(&mut ended);
+        assert!(ended.windows(2).all(|w| w[0] < w[1]));
+        for &k in &ended {
+            assert!(oracle.remove(&k));
+        }
+        assert!(oracle.is_empty());
+        assert_eq!(bp.pair_count(), 0);
+        Ok(())
+    }
+
+    /// Parallel `update_pairs_with` and `end_disjoint_pairs_with` match serial bit-for-bit across
+    /// worker counts on > 1,024 moving proxies.
+    #[test]
+    fn parallel_update_and_end_disjoint_pairs_match_serial_bit_exact() -> Result<(), ProxyError> {
+        let mut base = BroadPhasePairs::new();
+        let n = 1_200u32;
+        for id in 0..n {
+            let x = (id % 20) as f32 * 0.85;
+            let y = ((id / 20) % 12) as f32 * 0.85;
+            let z = (id / 240) as f32 * 0.85;
+            base.create_proxy(
+                id,
+                box_aabb(Vec3::new(x, y, z), 0.55),
+                ProxyKind::Dynamic,
+                PairFilter::DEFAULT,
+                id,
+            )?;
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct PairRunResult {
+            begun1: Vec<u64>,
+            begun2: Vec<u64>,
+            ended: Vec<u64>,
+            hash: u64,
+        }
+
+        let run = |workers: usize| -> Result<PairRunResult, ProxyError> {
+            let mut bp = base.clone();
+            let exec = TestScopedExecutor { max_workers: workers };
+            let mut begun1 = Vec::new();
+            bp.update_pairs_with(&exec, workers, &mut begun1);
+            // Move all proxies so both parallel update_pairs and parallel full-scan end_disjoint_pairs run.
+            for id in 0..n {
+                let shift = if id.is_multiple_of(2) { 0.45 } else { -0.45 };
+                let x = (id % 20) as f32 * 0.85 + shift;
+                let y = ((id / 20) % 12) as f32 * 0.85;
+                let z = (id / 240) as f32 * 0.85 + shift * 0.5;
+                bp.move_proxy(id, box_aabb(Vec3::new(x, y, z), 0.55))?;
+            }
+            let mut begun2 = Vec::new();
+            let mut ended = Vec::new();
+            bp.update_pairs_with(&exec, workers, &mut begun2);
+            bp.end_disjoint_pairs_with(&exec, workers, true, &mut ended);
+            Ok(PairRunResult {
+                begun1,
+                begun2,
+                ended,
+                hash: bp.state_hash(),
+            })
+        };
+
+        let ref_res = run(1)?;
+        assert!(!ref_res.begun1.is_empty());
+        assert!(!ref_res.ended.is_empty());
+        for workers in [2usize, 4, 8] {
+            let got = run(workers)?;
+            assert_eq!(got, ref_res, "broadphase diverged at workers={workers}");
+        }
+        Ok(())
     }
 }

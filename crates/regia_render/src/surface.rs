@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashMap};
 use regia_app::prelude::*;
 use regia_ecs::ecs::message::MessageCursor;
 use regia_platform::{
-    AppLifecycle, DisplayHandle, LifecycleEvent, OsWindow, SurfaceObservation, Window, WindowHandles,
-    WindowResized,
+    AppLifecycle, DisplayHandle, LifecycleEvent, OsWindow, RenderFramesSkipped, SurfaceObservation, Window,
+    WindowHandles, WindowPresent, WindowResized,
 };
 
 use crate::output::{HdrOutput, OutputSettings, PresentPolicy};
@@ -171,8 +171,18 @@ impl DeviceLostHooks {
 ///
 /// With [`crate::DeviceRecovery`] on and an attempt left, the device and surfaces are recreated
 /// instead (`crate::device_recovery`, ADR-11031) and nothing of the above runs.
+///
+/// Neither starts before the [`crate::gpu_health::on_device_lost`] listeners are done.
 pub(crate) fn handle_device_lost(world: &mut World, mut handled: Local<bool>) {
     if *handled {
+        return;
+    }
+    if crate::gpu_health::listeners_running() {
+        // Another thread reported the loss and its `on_device_lost` listeners still save: a later
+        // frame recovers or exits (their own watchdog bounds the wait).
+        if let Some(mut control) = world.get_resource_mut::<regia_app::LoopControl>() {
+            control.request_redraw();
+        }
         return;
     }
     if crate::device_recovery::try_recover(world) {
@@ -189,7 +199,7 @@ pub(crate) fn handle_device_lost(world: &mut World, mut handled: Local<bool>) {
 
 /// After a device loss the whole exit (clean exit, app drop) must finish within this, or the
 /// exit watchdog ends the process with the device-lost exit code.
-const DEVICE_LOST_EXIT_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const DEVICE_LOST_EXIT_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// [`handle_device_lost`]'s body, in its required order: the hooks (the crash bundle is written),
 /// then `begin_exit(code)` (the native crash handler is disarmed only once the bundle is on
@@ -589,9 +599,6 @@ fn create_surface(
             .get_resource::<DisplayHandle>()
             .cloned()
             .ok_or(RenderError::NoDisplay)?;
-        let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display.0));
-        descriptor.backends = crate::device::instance_backends();
-        descriptor.flags = crate::device::instance_flags();
         // The windowed app keeps its pipeline cache in `cache://pipelines` (`pipeline_cache`).
         if crate::pipeline_cache::directory().is_none()
             && let Some(dir) = world.get_resource::<regia_platform::Vfs>().and_then(|vfs| {
@@ -602,13 +609,6 @@ fn create_surface(
         {
             crate::pipeline_cache::set_directory(Some(dir));
         }
-        crate::boot::mark_named("instance_start");
-        let instance = crate::device::create_instance(descriptor);
-        crate::boot::mark_named("instance");
-        release_stale_layers(os_window);
-        let surface = instance
-            .create_surface(os_window.clone())
-            .map_err(RenderError::CreateSurface)?;
         // The render profile's traced sun or ReSTIR GI asks the device for ray queries.
         if let Some(settings) = world.get_resource::<crate::RenderSettings>() {
             crate::hwrt::set_device_request(if settings.profile.restir_gi {
@@ -621,13 +621,56 @@ fn create_surface(
                 crate::texture_table::set_device_level_request(crate::texture_table::TEXTURE_TABLE_LEVEL);
             }
         }
-        let device = RenderDevice::new(instance, Some(&surface))?;
+        // The start-up ladder (ADR-16006) records its rung in the settings folder (`user://`).
+        let record_dir = world.get_resource::<regia_platform::Vfs>().and_then(|vfs| {
+            regia_platform::VfsPath::parse("user://")
+                .ok()
+                .and_then(|p| vfs.host_path(&p))
+        });
+        let choice = world
+            .get_resource::<crate::startup_ladder::BackendChoice>()
+            .copied()
+            .unwrap_or_default();
+        let fallback = world
+            .get_resource::<crate::startup_ladder::BackendPickFallback>()
+            .cloned();
+        let ladder =
+            crate::startup_ladder::StartupLadder::from_env(record_dir.as_deref()).with_backend_choice(choice);
+        let climbed = ladder.climb_or_ask(fallback.as_ref(), |ladder, rung| {
+            let backends = ladder.backends_for(rung) & crate::device::instance_backends();
+            if backends.is_empty() {
+                return Err("this platform does not open the backend".to_owned());
+            }
+            let mut descriptor =
+                wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display.0.clone()));
+            descriptor.backends = backends;
+            descriptor.flags = crate::device::instance_flags();
+            crate::boot::mark_named("instance_start");
+            let instance = crate::device::create_instance(descriptor);
+            crate::boot::mark_named("instance");
+            release_stale_layers(os_window);
+            let surface = instance
+                .create_surface(os_window.clone())
+                .map_err(|err| RenderError::CreateSurface(err).to_string())?;
+            let device =
+                RenderDevice::new_on_rung(instance, Some(&surface), rung).map_err(|err| err.to_string())?;
+            Ok((device, surface))
+        });
+        let landed = climbed.map_err(RenderError::StartupRefused)?;
+        if landed.choice != choice {
+            world.insert_resource(landed.choice);
+        }
+        let (device, surface) = landed.value;
         // Loss, OOM and error counting work without the telemetry plugin (which replaces these).
         crate::gpu_health::install_device_hooks(&device.device);
         world
             .get_resource_or_init::<crate::RenderNotices>()
             .set_active(device.notices().to_vec());
+        let adapter_profile = crate::quality::AdapterProfile::from_device(&device);
         world.insert_resource(device);
+        // Classify the adapter before boot pipeline warming and before frame 1 so weak or
+        // integrated GPUs never stay on the default High profile.
+        let _ = crate::quality::classify_and_apply_startup_tier(world, &adapter_profile);
         return insert_surface(world, entity, surface, &window, os_window);
     }
     release_stale_layers(os_window);
@@ -638,16 +681,23 @@ fn create_surface(
     // window's surface, or the adapter cannot present to it, the window opens its own device as
     // if none had been inserted. The removed resource is not early, so the second pass takes
     // the branch above and cannot come back here.
+    // An early device on another backend than the user's pick is replaced the same way.
     if device.is_early() {
         let presentable = match &surface {
             Ok(surface) => device.adapter.is_surface_supported(surface),
             Err(_) => false,
         };
-        if !presentable {
+        let picked = world
+            .get_resource::<crate::startup_ladder::BackendChoice>()
+            .and_then(|choice| choice.picked());
+        let as_picked = picked.is_none_or(|backend| backend == device.capabilities.backend);
+        if !presentable || !as_picked {
             tracing::warn!(
                 target: "regia_render",
-                "surface: the early device's adapter ({}) cannot present to this window; opening the window's own device",
-                device.adapter.get_info().name
+                "surface: the early device's adapter ({}, {:?}) {}; opening the window's own device",
+                device.adapter.get_info().name,
+                device.capabilities.backend,
+                if as_picked { "cannot present to this window" } else { "is not on the picked backend" }
             );
             drop(surface);
             world.remove_resource::<RenderDevice>();
@@ -655,6 +705,10 @@ fn create_surface(
         }
     }
     let surface = surface.map_err(RenderError::CreateSurface)?;
+    if !world.contains_resource::<crate::quality::StartupAdapterClassification>() {
+        let adapter_profile = crate::quality::AdapterProfile::from_device(world.resource::<RenderDevice>());
+        let _ = crate::quality::classify_and_apply_startup_tier(world, &adapter_profile);
+    }
     insert_surface(world, entity, surface, &window, os_window)
 }
 
@@ -755,6 +809,15 @@ fn with_one_retry<E: std::fmt::Display>(mut create: impl FnMut() -> Result<(), E
     })
 }
 
+/// Ends a launch on which no graphics rung worked: the refusal goes to stderr and the log, and the
+/// process exits with [`regia_platform::launch_refusal::EXIT_LAUNCH_REFUSED`] before any frame,
+/// so there is no blank window and no panic.
+fn refuse_launch(failure: &crate::startup_ladder::LadderFailure) -> ! {
+    failure.refusal().report();
+    regia_core::log::flush_installed();
+    std::process::exit(regia_platform::launch_refusal::EXIT_LAUNCH_REFUSED)
+}
+
 fn create_all_surfaces(world: &mut World) {
     let handles: Vec<_> = world
         .resource::<WindowHandles>()
@@ -768,7 +831,12 @@ fn create_all_surfaces(world: &mut World) {
         // One retry (a transient failure right after resume is cheap to retry); then the game
         // has nothing to present to and exits with a report instead of spinning behind a blank
         // window (`gpu_health::SURFACE_UNAVAILABLE`).
-        if let Err(err) = with_one_retry(|| create_surface(world, entity, &os_window)) {
+        // A refused start-up has climbed every rung already: no retry, one clear message.
+        let created = with_one_retry(|| match create_surface(world, entity, &os_window) {
+            Err(RenderError::StartupRefused(failure)) => refuse_launch(&failure),
+            other => other,
+        });
+        if let Err(err) = created {
             tracing::error!(target: "regia_render", "cannot create surface for window {entity} (after a retry): {err}");
             crate::gpu_health::mark_device_lost(
                 crate::gpu_health::SURFACE_UNAVAILABLE,
@@ -1041,24 +1109,43 @@ fn present_splash_now(world: &mut World) {
         let focused_window = world
             .get_resource::<regia_platform::FocusedWindow>()
             .and_then(|f| f.0);
+        let runner = world
+            .get_resource::<regia_app::RunnerState>()
+            .copied()
+            .unwrap_or_default();
+        let skip_entities: Vec<Entity> = world
+            .resource::<WindowHandles>()
+            .iter()
+            .filter_map(|(e, _)| {
+                world
+                    .get::<regia_platform::WindowPresent>(e)
+                    .is_some_and(regia_platform::WindowPresent::skip)
+                    .then_some(e)
+            })
+            .collect();
         let mut surfaces = world.resource_mut::<WindowSurfaces>();
         let primary = surfaces.primary_window;
         for (entity, s) in &mut surfaces.surfaces {
-            if s.config.width == 0 || s.config.height == 0 {
+            if s.config.width == 0 || s.config.height == 0 || skip_entities.contains(entity) {
                 continue;
             }
             if Some(*entity) == primary && splash.waiting_for_handoff(&device, s.config.format) {
                 continue;
             }
             if s.needs_configure {
-                if configure_surface(&device.device, &s.surface, &s.config) == ConfigureOutcome::Retry {
+                if runner.surface_access == regia_app::SurfaceAccess::Skip
+                    || configure_surface(&device.device, &s.surface, &s.config) == ConfigureOutcome::Retry
+                {
                     continue;
                 }
                 s.needs_configure = false;
             }
-            let frame_tex = match s.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            let frame_tex = match acquire_window(s, runner.surface_access) {
+                Some((
+                    wgpu::CurrentSurfaceTexture::Success(frame)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame),
+                    _,
+                )) => frame,
                 _ => continue,
             };
             let view = frame_tex
@@ -1421,18 +1508,25 @@ pub(crate) fn track_resizes(world: &mut World, mut cursor: Local<MessageCursor<W
 pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &ExtractedFrame) {
     renderer.set_ambient_color(extracted.environment.ambient_color);
     renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
+    renderer.set_gaussian_splats(extracted.splat_scene.clone());
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
     renderer.set_glass(extracted.glass.clone());
     renderer.set_mask_decals(&extracted.mask_decals);
+    renderer.set_weathering(&extracted.weathering);
     renderer.set_mesh_occluders(extracted.mesh_occluders.clone());
     renderer.set_temporal_upscaler(extracted.temporal_upscaler);
     renderer.set_gizmos(Some(extracted.gizmos.clone()));
     renderer.set_morph_instances(&extracted.morphs);
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
     renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
+    renderer.sync_mesh_curvatures(&extracted.mesh_curvatures);
+    renderer.set_object_wetness(&extracted.object_wetness);
+    renderer.set_object_motion_blur(extracted.object_blur.keys.iter().copied());
     renderer.set_dynamic_gi_tier(extracted.dynamic_gi_tier);
+    renderer.set_resolution_reason(extracted.resolution_reason);
+    renderer.set_probe_updates_per_frame(extracted.probe_updates_per_frame);
     renderer.set_radiance_cache(extracted.radiance_cache);
     renderer.set_two_phase_occlusion(extracted.two_phase_occlusion);
     renderer.set_shadow_occlusion(extracted.shadow_occlusion);
@@ -1442,6 +1536,7 @@ pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &Extrac
     // The profile's ray-traced reflections request, applied on a change (ADR-10233).
     renderer.sync_profile_rt_reflections(extracted.rt_reflections);
     renderer.set_lights_views(&extracted.lights_views);
+    renderer.set_matcap_source_deferred(&extracted.matcap_source);
     // The daylit interior bake reads the enclosure shell (`None` drops a removed one).
     renderer.sync_interior_scene(extracted.enclosure.as_ref());
     renderer.release_meshes(&extracted.released_mesh_keys);
@@ -1556,6 +1651,7 @@ fn draw_views_offscreen_for_window(
         // (split-screen inside a cell, ADR-8843).
         renderer.set_occlusion_view(*view_index);
         renderer.set_outdoor_portals(extracted.outdoor_portals_for(*view_index));
+        renderer.set_next_view_up(extracted.view_up(*view_index));
         renderer
             .render_into(device, &scene, frame_target)
             .map_err(|e| e.to_string())?;
@@ -1595,14 +1691,17 @@ fn draw_views_offscreen_for_window(
     Ok(target)
 }
 
-/// [`render_windows`]'s view of window visibility: hidden by the runner, the focused window, and the
-/// count of ticks the OS refused every surface as occluded (ADR-7335).
-type VisibilityParams<'w> = (
+/// [`render_windows`]'s view of window visibility: hidden by the runner, the focused window, the
+/// count of ticks the OS refused every surface as occluded (ADR-7335), and per-window present
+/// skip gates (ADR-16437).
+type VisibilityParams<'w, 's> = (
     Option<Res<'w, regia_platform::SurfacesHidden>>,
     Option<Res<'w, regia_platform::FocusedWindow>>,
     Option<ResMut<'w, regia_platform::OccludedAcquires>>,
     Option<ResMut<'w, regia_platform::PrimaryWindowPresented>>,
     Option<ResMut<'w, StageFrameDrawn>>,
+    Option<Res<'w, regia_app::RunnerState>>,
+    Query<'w, 's, (&'static mut WindowPresent, &'static mut RenderFramesSkipped)>,
 );
 
 /// [`render_windows`]'s display inputs: the calibration, the HDR test pattern and the paused-scene
@@ -1621,6 +1720,7 @@ type FrameTailParams<'w, 's> = (
     Local<'s, crate::first_start::FirstSceneHold>,
     Option<ResMut<'w, crate::present_timing::PresentTimes>>,
     Option<Res<'w, regia_app::Time>>,
+    Option<ResMut<'w, crate::live_capture::LiveCaptureBridge>>,
 );
 
 /// [`render_windows`]'s boot inputs: the splash, the warm queue, the game-frame warm, the
@@ -1753,6 +1853,30 @@ impl HiddenCapture<'_> {
     }
 }
 
+fn timed_acquire(surface: &wgpu::Surface<'_>) -> (wgpu::CurrentSurfaceTexture, f32) {
+    let _span = tracing::info_span!("acquire").entered();
+    let start = std::time::Instant::now();
+    let image = surface.get_current_texture();
+    let ms = start.elapsed().as_secs_f32() * 1000.0;
+    crate::frame_stats::note_acquire(ms);
+    (image, ms)
+}
+
+/// Asks `window` for its next image. Without focus the wait is bounded where the backend can do that; elsewhere the
+/// runner limits how often a window without focus gets here, and pauses it after an image that was held back.
+fn acquire_window(
+    window: &WindowSurface,
+    access: regia_app::SurfaceAccess,
+) -> Option<(wgpu::CurrentSurfaceTexture, f32)> {
+    access.acquire(
+        || {
+            crate::platform::arm_acquire_poll(&window.surface);
+            true
+        },
+        || timed_acquire(&window.surface),
+    )
+}
+
 /// `Render`: render every window and present.
 ///
 /// The full pipeline extracted from the ECS ([`crate::runtime`]) draws into each
@@ -1766,9 +1890,15 @@ pub(crate) fn render_windows(
     clear: Res<ClearColor>,
     handles: Res<WindowHandles>,
     mut screenshots: ResMut<crate::ScreenshotRequests>,
-    (hidden, focus, mut occluded_acquires, mut primary_presented, mut stage_frame_drawn): VisibilityParams<
-        '_,
-    >,
+    (
+        hidden,
+        focus,
+        mut occluded_acquires,
+        mut primary_presented,
+        mut stage_frame_drawn,
+        runner,
+        mut gates,
+    ): VisibilityParams<'_, '_>,
     overlay: Option<Res<crate::WindowOverlay>>,
     extracted: Option<Res<ExtractedFrame>>,
     mut runtime: ResMut<RuntimeRenderer>,
@@ -1777,7 +1907,10 @@ pub(crate) fn render_windows(
     mut lod_viewport: Option<ResMut<crate::mesh_lod::LodViewport>>,
     overrides: Option<Res<crate::ExtractedRenderOverrides>>,
     scalar_overlays: Option<Res<crate::ExtractedScalarOverlays>>,
-    (shading, skinning, mut first_hold, mut present_times, app_time): FrameTailParams<'_, '_>,
+    (shading, skinning, mut first_hold, mut present_times, app_time, mut live_capture): FrameTailParams<
+        '_,
+        '_,
+    >,
     #[cfg(feature = "frame-gen")] mut frame_gen: FrameGenParams<'_>,
 ) {
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::FRAME);
@@ -1944,6 +2077,10 @@ pub(crate) fn render_windows(
     {
         deferral.poll(&device, &mut runtime);
     }
+    if let (Some(extracted_frame), Some(queue), Some(gw)) = (frame, warm.as_deref(), game_warm.as_deref_mut())
+    {
+        gw.poll_late_targets(queue, &mut runtime.0, extracted_frame, device.device_id());
+    }
     if let Some(extracted_frame) = frame {
         sync_window_frame(&mut runtime.0, extracted_frame);
         runtime
@@ -1961,7 +2098,23 @@ pub(crate) fn render_windows(
         }
     }
 
-    if hidden.is_some_and(|h| h.0) {
+    let runner = runner.as_deref().copied().unwrap_or_default();
+    let background = runner.surface_access != regia_app::SurfaceAccess::Normal;
+    #[cfg(feature = "frame-gen")]
+    let keep_generated_image = background && frame_gen.2.as_deref().is_some_and(|p| p.was_active);
+    #[cfg(not(feature = "frame-gen"))]
+    let keep_generated_image = false;
+    if hidden.is_some_and(|h| h.0)
+        || runner.surface_access == regia_app::SurfaceAccess::Skip
+        || keep_generated_image
+    {
+        for (entity, s) in &mut surfaces.surfaces {
+            if let Ok((mut present, _)) = gates.get_mut(*entity)
+                && present.consume_reconfigure()
+            {
+                s.needs_configure = true;
+            }
+        }
         // Nothing is presented: a resident prepare whose scene could draw is ready (ADR-7883).
         if let Some(gw) = game_warm.as_deref_mut() {
             gw.note_unpresented_scene(frame.is_some());
@@ -1995,9 +2148,11 @@ pub(crate) fn render_windows(
         frame_gen_present::hold_scene(&mut frame_gen);
     }
     let (mut lost_this_frame, mut acquired_any) = (false, false);
-    // Surfaces that asked for a texture this tick, and the ones the OS refused as occluded (ADR-7335).
+    let mut skipped_any = false;
+    // Count only actual OS occlusion toward the runner's hidden throttle.
     let mut attempted = 0u32;
-    let mut refused: Vec<Entity> = Vec::new();
+    let mut occluded = 0;
+    let mut offscreen_windows: Vec<Entity> = Vec::new();
     #[cfg(feature = "frame-gen")]
     let window_count = surfaces.surfaces.len();
     // Pipelines this thread created so far (a drawn scene frame's own count, ADR-7883).
@@ -2010,6 +2165,19 @@ pub(crate) fn render_windows(
 
     for (entity, s) in &mut surfaces.surfaces {
         if s.config.width == 0 || s.config.height == 0 {
+            continue;
+        }
+        let mut skip_present = false;
+        if let Ok((mut present, _)) = gates.get_mut(*entity) {
+            if present.consume_reconfigure() {
+                s.needs_configure = true;
+            }
+            skip_present = present.skip();
+        }
+        if skip_present {
+            // Occluded or minimized: do not acquire. Serve a pending screenshot offscreen.
+            skipped_any = true;
+            offscreen_windows.push(*entity);
             continue;
         }
         // Last frame's primary window size: extraction already ran, so LOD selection sees this
@@ -2025,9 +2193,10 @@ pub(crate) fn render_windows(
         // Present the first primary image plainly before handing images to its asynchronous
         // worker, so deferred window reveal observes a completed present, not a queued ticket.
         #[cfg(feature = "frame-gen")]
-        if primary_presented
-            .as_deref()
-            .is_none_or(|presented| presented.is_presented())
+        if !background
+            && primary_presented
+                .as_deref()
+                .is_none_or(|presented| presented.is_presented())
             && let Some(done) = frame_gen_present::take_window(
                 &mut frame_gen,
                 frame_gen_present::FrameGenWindow {
@@ -2036,6 +2205,7 @@ pub(crate) fn render_windows(
                     is_primary: Some(*entity) == primary,
                     surface: &mut *s,
                     windows: window_count,
+                    acquire_ms: &mut phases.acquire_ms,
                     frame: frame.map(|f| &**f),
                     splash_done: splash_phase == crate::boot::SplashPhase::Done,
                     overlay: overlay.as_deref(),
@@ -2077,13 +2247,12 @@ pub(crate) fn render_windows(
             s.needs_configure = false;
         }
         tracing::trace!(target: "regia_render", "acquire");
-        attempted += 1;
-        let acquire_started = std::time::Instant::now();
-        let acquired = {
-            let _acquire = tracing::info_span!("acquire").entered();
-            s.surface.get_current_texture()
+        let Some((acquired, ms)) = acquire_window(s, runner.surface_access) else {
+            offscreen_windows.push(*entity);
+            continue;
         };
-        phases.acquire_ms += acquire_started.elapsed().as_secs_f32() * 1000.0;
+        attempted += 1;
+        phases.acquire_ms += ms;
         tracing::trace!(target: "regia_render", "acquired");
         let frame_tex = match acquired {
             wgpu::CurrentSurfaceTexture::Success(frame) => {
@@ -2107,12 +2276,22 @@ pub(crate) fn render_windows(
                 continue;
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
-                regia_core::telemetry::add(regia_core::telemetry::Counter::SurfaceTimeout, 1);
+                if background {
+                    // No image ready at a zero-timeout poll is normal while the compositor is idle.
+                    offscreen_windows.push(*entity);
+                } else {
+                    regia_core::telemetry::add(regia_core::telemetry::Counter::SurfaceTimeout, 1);
+                }
                 continue;
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
-                regia_core::telemetry::add(regia_core::telemetry::Counter::SurfaceOther, 1);
-                refused.push(*entity);
+                // An OS-occluded swapchain is not a surface error: hold further acquires until
+                // the window becomes visible (ADR-16437).
+                occluded += 1;
+                if let Ok((mut present, mut skipped_frames)) = gates.get_mut(*entity) {
+                    present.note_occluded_acquire(&mut skipped_frames);
+                }
+                offscreen_windows.push(*entity);
                 continue;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
@@ -2248,6 +2427,7 @@ pub(crate) fn render_windows(
                     runtime
                         .0
                         .set_outdoor_portals(frame.outdoor_portals_for(*view_index));
+                    runtime.0.set_next_view_up(frame.view_up(*view_index));
                     if let Err(err) = runtime.0.render_into(&device, &scene, frame_target) {
                         tracing::error!(target: "regia_render", "ECS view {index} draw failed for window {entity}: {err}");
                         draw_error = Some(err.to_string());
@@ -2361,6 +2541,14 @@ pub(crate) fn render_windows(
             (staged, output, &calibration),
             (!neutral.is_empty(), !applied.is_empty()),
         );
+        // Asynchronous live capture tap of the primary window surface (zero stall, ADR-15934).
+        if (Some(*entity) == primary || primary.is_none())
+            && !output.is_hdr()
+            && let Some(bridge) = live_capture.as_deref_mut()
+            && bridge.is_active()
+        {
+            bridge.try_capture_window_texture(&device, &frame_tex.texture, s.config.format);
+        }
 
         let focused = focus.as_ref().is_some_and(|f| f.0 == Some(*entity));
         // Never on macOS: winit's call waits for the main thread, which may be blocked on this schedule (ADR-8784).
@@ -2461,20 +2649,21 @@ pub(crate) fn render_windows(
             tracing::info!(target: "regia_render", "regia render: first frame presented after resume");
         }
     }
-    // The OS refused these surfaces as occluded (a locked console, a sleeping display): tell the
-    // runner, which steps at the hidden rate from the third such tick, and answer their screenshots
-    // offscreen like a hidden window's, or they wait forever (ADR-7335).
+    if skipped_any
+        && !acquired_any
+        && let Some(gw) = game_warm.as_deref_mut()
+    {
+        // Nothing was presented. A scene prepare must not stay resident for the whole occlusion.
+        gw.note_unpresented_scene(frame.is_some());
+    }
     note_occluded_tick(
         occluded_acquires.as_deref_mut(),
         game_warm.as_deref_mut(),
-        (
-            attempted,
-            u32::try_from(refused.len()).unwrap_or(u32::MAX),
-            acquired_any,
-        ),
+        (attempted, occluded, acquired_any),
         frame.is_some(),
     );
-    if !refused.is_empty() && !screenshots.is_empty() {
+    // Complete screenshots even when a background poll or OS occlusion prevents presentation.
+    if !offscreen_windows.is_empty() && !screenshots.is_empty() {
         let offscreen = HiddenCapture {
             device: &device,
             clear: clear.0,
@@ -2483,7 +2672,7 @@ pub(crate) fn render_windows(
             calibration: &calibration,
             primary,
         };
-        for entity in &refused {
+        for entity in &offscreen_windows {
             if let Some(s) = surfaces.surfaces.get(entity) {
                 offscreen.serve(*entity, s, &mut screenshots, &mut runtime.0);
             }
@@ -3305,6 +3494,7 @@ mod tests {
             camera: ExtractedCamera {
                 eye: [0.0, 3.0, 4.0],
                 target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 1.0,
                 near: 0.1,
                 far: 30.0,
@@ -3632,6 +3822,7 @@ mod tests {
         frame.views[0].camera = crate::runtime::ExtractedCamera {
             eye: [0.0, 20.0, 24.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 100.0,
@@ -3640,6 +3831,7 @@ mod tests {
             camera: crate::runtime::ExtractedCamera {
                 eye: [0.0, 1.0, 3.0],
                 target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 1.0,
                 near: 0.1,
                 far: 100.0,
@@ -3713,6 +3905,7 @@ mod tests {
         frame.views[0].camera = crate::runtime::ExtractedCamera {
             eye: [0.0, 20.0, 24.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 100.0,
@@ -3721,6 +3914,7 @@ mod tests {
             camera: crate::runtime::ExtractedCamera {
                 eye: [0.0, 1.0, 3.0],
                 target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 1.0,
                 near: 0.1,
                 far: 100.0,

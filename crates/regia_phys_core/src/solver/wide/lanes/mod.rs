@@ -190,6 +190,9 @@ pub(crate) trait SimdWide: Copy + Sized {
     #[cfg(test)]
     fn soft_mask(index_a: &[i32], index_b: &[i32]) -> Self::Float;
 
+    /// Lane mask `a == b`.
+    fn eq(a: Self::Float, b: Self::Float) -> Self::Float;
+
     /// Lane mask `a > b`.
     fn gt(a: Self::Float, b: Self::Float) -> Self::Float;
 
@@ -201,6 +204,12 @@ pub(crate) trait SimdWide: Copy + Sized {
 
     /// `true` iff any lane of `mask` is true.
     fn any_true(mask: Self::Float) -> bool;
+
+    /// Bitmask of true lanes in `mask` (bit `i` set iff lane `i` is true).
+    fn mask_bits(mask: Self::Float) -> u32;
+
+    /// Horizontal maximum across all lanes (for finite non-NaN lanes).
+    fn hmax(a: Self::Float) -> f32;
 
     /// Lane-wise `if mask { b } else { a }`.
     fn blend(a: Self::Float, b: Self::Float, mask: Self::Float) -> Self::Float;
@@ -487,6 +496,136 @@ impl<W: SimdWide> BodyStateW<W> {
     }
 }
 
+/// Post-wrench substep motion of one body during `try_hold_support`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HoldVel {
+    pub linear: [f64; 3],
+    pub angular: [f64; 3],
+}
+
+/// One manifold of a held island with up to four contact points packed in four-wide SoA form.
+#[derive(Clone, Copy)]
+pub(crate) struct HoldBlockW4 {
+    pub normal: [f64; 3],
+    pub idx_a: u32,
+    pub idx_b: u32,
+    pub points: HoldBlockPointsW4,
+}
+
+/// Up to four contact points of a held manifold packed in structure-of-arrays form.
+///
+/// Unused lanes carry zero coordinates and are masked out by `active_mask`; `loaded_mask` marks
+/// lanes with positive `support_impulse` that also enforce the `-tol` lower residual bound.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct HoldBlockPointsW4 {
+    pub ra_x: [f32; 4],
+    pub ra_y: [f32; 4],
+    pub ra_z: [f32; 4],
+    pub rb_x: [f32; 4],
+    pub rb_y: [f32; 4],
+    pub rb_z: [f32; 4],
+    pub leaving: [f32; 4],
+    pub active_mask: u8,
+    pub loaded_mask: u8,
+}
+
+#[inline(always)]
+fn hold_vn_leaving_generic<W: SimdWide>(
+    vn_lin: f32,
+    n_wa: crate::linalg::Vec3,
+    n_wb: crate::linalg::Vec3,
+    pts: &mut HoldBlockPointsW4,
+) -> [f32; 4] {
+    let rbx = W::load(&pts.rb_x);
+    let rby = W::load(&pts.rb_y);
+    let rbz = W::load(&pts.rb_z);
+    let rax = W::load(&pts.ra_x);
+    let ray = W::load(&pts.ra_y);
+    let raz = W::load(&pts.ra_z);
+    let dot_b = W::add(
+        W::add(W::mul(rbx, W::splat(n_wb.x)), W::mul(rby, W::splat(n_wb.y))),
+        W::mul(rbz, W::splat(n_wb.z)),
+    );
+    let dot_a = W::add(
+        W::add(W::mul(rax, W::splat(n_wa.x)), W::mul(ray, W::splat(n_wa.y))),
+        W::mul(raz, W::splat(n_wa.z)),
+    );
+    let vn = W::sub(W::add(W::splat(vn_lin), dot_b), dot_a);
+    // `W::max(vn, zero)` evaluates `vn > 0 ? vn : +0`, matching `det_max(0.0, vn)` for every `f32`
+    // bit pattern including `-0.0` and `NaN`.
+    let leaving = W::max(vn, W::zero());
+    W::store(&mut pts.leaving, leaving);
+    let mut vn_out = [0.0f32; 4];
+    W::store(&mut vn_out, vn);
+    vn_out
+}
+
+/// Computes four-wide `vn = vn_lin + anchor_b.dot(n_wb) - anchor_a.dot(n_wa)` and stores
+/// `leaving = det_max(0.0, vn)` into `pts.leaving`, bit-identical to the scalar expressions.
+#[inline(always)]
+pub(crate) fn hold_vn_leaving_w4(
+    vn_lin: f32,
+    n_wa: crate::linalg::Vec3,
+    n_wb: crate::linalg::Vec3,
+    pts: &mut HoldBlockPointsW4,
+) -> [f32; 4] {
+    // det-scan: allow(arch_cfg): platform seam selects bit-identical 4-wide SSE2 on x86_64
+    #[cfg(target_arch = "x86_64")]
+    {
+        hold_vn_leaving_generic::<sse2::Sse2W4>(vn_lin, n_wa, n_wb, pts)
+    }
+    // det-scan: allow(arch_cfg): platform seam selects bit-identical 4-wide NEON on aarch64
+    #[cfg(target_arch = "aarch64")]
+    {
+        hold_vn_leaving_generic::<neon::NeonW4>(vn_lin, n_wa, n_wb, pts)
+    }
+    // det-scan: allow(arch_cfg): scalar 4-wide fallback on other architectures
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        hold_vn_leaving_generic::<ScalarW4>(vn_lin, n_wa, n_wb, pts)
+    }
+}
+
+/// Evaluates the four-wide `f64` residuals across all manifold blocks of a held island and returns
+/// `true` when any active point violates `tol` (or `-tol` for loaded points), bit-identical to
+/// scalar `dot3`.
+///
+/// Running the entire island's block loop inside one dispatch avoids per-block AVX2 target-feature
+/// call transitions and `vzeroupper` instructions. `use_avx2` must only be `true` when
+/// [`is_avx2_available`] holds.
+#[inline(always)]
+#[allow(unsafe_code)]
+pub(crate) fn hold_blocks_fail_w4(
+    blocks: &[HoldBlockW4],
+    vels: &[HoldVel],
+    tol: f64,
+    use_avx2: bool,
+) -> bool {
+    // det-scan: allow(arch_cfg): platform seam selects bit-identical non-FMA AVX2/SSE2 f64 backend
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_avx2 {
+            // SAFETY: caller passes `use_avx2` from `is_avx2_available()`.
+            unsafe { avx2::hold_blocks_fail_w4(blocks, vels, tol) }
+        } else {
+            sse2::hold_blocks_fail_w4(blocks, vels, tol)
+        }
+    }
+    // det-scan: allow(arch_cfg): platform seam selects bit-identical non-FMA NEON f64 backend
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = use_avx2;
+        neon::hold_blocks_fail_w4(blocks, vels, tol)
+    }
+    // det-scan: allow(arch_cfg): scalar f64 fallback on other architectures
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = use_avx2;
+        scalar::hold_blocks_fail_w4(blocks, vels, tol)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,6 +848,14 @@ mod tests {
         W::min_index(emb, 7)
     }
 
+    #[inline(always)]
+    fn check_eq_mask_hmax<W: SimdWide>(vals: &[f32]) -> (f32, u32) {
+        let v = W::load(vals);
+        let m = W::hmax(v);
+        let bits = W::mask_bits(W::eq(v, W::splat(m)));
+        (m, bits)
+    }
+
     #[test]
     fn scalar_w4_and_w8_agree_on_four_lanes() {
         let mut rng = Lcg(0x1234_5678_9ABC_DEF0);
@@ -752,6 +899,16 @@ mod tests {
             check_embed_min::<ScalarW4>(&vals, 16),
             check_embed_min::<sse2::Sse2W4>(&vals, 16)
         );
+        for test_vals in [
+            [3.5f32, 4.0, 4.0, 1.25],
+            [-0.0f32, 0.0, -1.0, -2.0],
+            [-5.0f32, -2.0, -2.0, -8.0],
+        ] {
+            let (ms, bs) = check_eq_mask_hmax::<ScalarW4>(&test_vals);
+            let (mv, bv) = check_eq_mask_hmax::<sse2::Sse2W4>(&test_vals);
+            assert_eq!(ms, mv);
+            assert_eq!(bs, bv);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -781,6 +938,11 @@ mod tests {
         unsafe fn run_min_avx2(vals: &[f32], base: i32) -> usize {
             check_embed_min::<avx2::Avx2W8>(vals, base)
         }
+        #[target_feature(enable = "avx2")]
+        // SAFETY: this test returns first when `is_avx2_available()` is false.
+        unsafe fn run_hmax_avx2(vals: &[f32]) -> (f32, u32) {
+            check_eq_mask_hmax::<avx2::Avx2W8>(vals)
+        }
         compare_backend::<ScalarW8, avx2::Avx2W8>(
             exercise_ops::<ScalarW8>,
             |a, b, c, ia, ib, out| {
@@ -798,6 +960,17 @@ mod tests {
         assert_eq!(check_embed_min::<ScalarW8>(&vals, 24), unsafe {
             run_min_avx2(&vals, 24)
         });
+        for test_vals in [
+            [3.5f32, 2.25, 6.0, 1.25, 5.0, 1.25, 6.0, 2.0],
+            [-0.0f32, 0.0, -1.0, -2.0, -3.0, 0.0, -4.0, -5.0],
+            [-9.0f32, -2.0, -7.0, -3.0, -2.0, -8.0, -4.0, -6.0],
+        ] {
+            let (ms, bs) = check_eq_mask_hmax::<ScalarW8>(&test_vals);
+            // SAFETY: guarded by `is_avx2_available()` above.
+            let (mv, bv) = unsafe { run_hmax_avx2(&test_vals) };
+            assert_eq!(ms, mv);
+            assert_eq!(bs, bv);
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -817,5 +990,178 @@ mod tests {
             check_embed_min::<ScalarW4>(&vals, 16),
             check_embed_min::<neon::NeonW4>(&vals, 16)
         );
+        for test_vals in [
+            [3.5f32, 4.0, 4.0, 1.25],
+            [-0.0f32, 0.0, -1.0, -2.0],
+            [-5.0f32, -2.0, -2.0, -8.0],
+        ] {
+            let (ms, bs) = check_eq_mask_hmax::<ScalarW4>(&test_vals);
+            let (mv, bv) = check_eq_mask_hmax::<neon::NeonW4>(&test_vals);
+            assert_eq!(ms, mv);
+            assert_eq!(bs, bv);
+        }
+    }
+
+    #[test]
+    fn hold_vn_leaving_w4_matches_scalar_bit_exact() {
+        let mut rng = Lcg(0xA5A5_5A5A_1234_5678);
+        let specials = [
+            0.0f32,
+            -0.0,
+            1.0e-7,
+            -1.0e-7,
+            3.0e-4,
+            -3.0e-4,
+            f32::NAN,
+            1.5,
+            -2.5,
+        ];
+        for trial in 0..2_000 {
+            let mut pts = HoldBlockPointsW4 {
+                ra_x: [0.0; 4],
+                ra_y: [0.0; 4],
+                ra_z: [0.0; 4],
+                rb_x: [0.0; 4],
+                rb_y: [0.0; 4],
+                rb_z: [0.0; 4],
+                leaving: [0.0; 4],
+                active_mask: 0x0F,
+                loaded_mask: 0x0F,
+            };
+            let (vn_lin, n_wa, n_wb) = if trial < specials.len() {
+                let s = specials[trial];
+                pts.ra_x = [s, -s, 0.5, -0.5];
+                pts.ra_y = [-0.5, 0.5, s, -s];
+                pts.ra_z = [0.25, -0.25, 0.25, -0.25];
+                pts.rb_x = [-0.5, 0.5, -s, s];
+                pts.rb_y = [0.5, -0.5, 0.5, -0.5];
+                pts.rb_z = [-0.25, 0.25, -0.25, 0.25];
+                (s, Vec3::new(0.1, -0.2, 0.3), Vec3::new(-0.3, 0.2, -0.1))
+            } else {
+                for k in 0..4 {
+                    pts.ra_x[k] = rng.next_f32();
+                    pts.ra_y[k] = rng.next_f32();
+                    pts.ra_z[k] = rng.next_f32();
+                    pts.rb_x[k] = rng.next_f32();
+                    pts.rb_y[k] = rng.next_f32();
+                    pts.rb_z[k] = rng.next_f32();
+                }
+                (
+                    rng.next_f32(),
+                    Vec3::new(rng.next_f32(), rng.next_f32(), rng.next_f32()),
+                    Vec3::new(rng.next_f32(), rng.next_f32(), rng.next_f32()),
+                )
+            };
+            let mut scalar_pts = pts;
+            let vn_scalar = hold_vn_leaving_generic::<ScalarW4>(vn_lin, n_wa, n_wb, &mut scalar_pts);
+            let vn_simd = hold_vn_leaving_w4(vn_lin, n_wa, n_wb, &mut pts);
+            for k in 0..4 {
+                let ra = Vec3::new(pts.ra_x[k], pts.ra_y[k], pts.ra_z[k]);
+                let rb = Vec3::new(pts.rb_x[k], pts.rb_y[k], pts.rb_z[k]);
+                let ref_vn = vn_lin + rb.dot(n_wb) - ra.dot(n_wa);
+                let ref_lv = crate::float::det_max(0.0, ref_vn);
+                if ref_vn.is_nan() {
+                    assert!(vn_simd[k].is_nan(), "trial {trial} lane {k}");
+                } else {
+                    assert_eq!(vn_simd[k].to_bits(), ref_vn.to_bits(), "trial {trial} lane {k}");
+                    assert_eq!(vn_scalar[k].to_bits(), ref_vn.to_bits(), "trial {trial} lane {k}");
+                }
+                assert_eq!(
+                    pts.leaving[k].to_bits(),
+                    ref_lv.to_bits(),
+                    "trial {trial} lane {k}"
+                );
+                assert_eq!(
+                    scalar_pts.leaving[k].to_bits(),
+                    ref_lv.to_bits(),
+                    "trial {trial} lane {k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hold_residuals_w4_matches_scalar_across_edges_and_nan() {
+        let mut rng = Lcg(0x1357_9BDF_2468_ACE0);
+        let tols = [1.0e-4_f64, 1.0e-3_f64, 0.0_f64];
+        for trial in 0..4_000 {
+            let mut pts = HoldBlockPointsW4 {
+                ra_x: [0.0; 4],
+                ra_y: [0.0; 4],
+                ra_z: [0.0; 4],
+                rb_x: [0.0; 4],
+                rb_y: [0.0; 4],
+                rb_z: [0.0; 4],
+                leaving: [0.0; 4],
+                active_mask: (rng.next_u32() & 0x0F) as u8,
+                loaded_mask: (rng.next_u32() & 0x0F) as u8,
+            };
+            for k in 0..4 {
+                pts.ra_x[k] = rng.next_f32() * 0.5;
+                pts.ra_y[k] = rng.next_f32() * 0.5;
+                pts.ra_z[k] = rng.next_f32() * 0.5;
+                pts.rb_x[k] = rng.next_f32() * 0.5;
+                pts.rb_y[k] = rng.next_f32() * 0.5;
+                pts.rb_z[k] = rng.next_f32() * 0.5;
+                pts.leaving[k] = if (rng.next_u32() & 3) == 0 {
+                    rng.next_f32().abs() * 1.0e-3
+                } else {
+                    0.0
+                };
+            }
+            if trial < 16 {
+                pts.ra_x[trial % 4] = f32::NAN;
+            }
+            let vels = [
+                HoldVel::default(),
+                HoldVel {
+                    linear: [
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                    ],
+                    angular: [
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                    ],
+                },
+                HoldVel {
+                    linear: [
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                    ],
+                    angular: [
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                        f64::from(rng.next_f32()) * 1.0e-3,
+                    ],
+                },
+            ];
+            let block = HoldBlockW4 {
+                normal: [
+                    f64::from(rng.next_f32()),
+                    f64::from(rng.next_f32()),
+                    f64::from(rng.next_f32()),
+                ],
+                idx_a: (trial % 2) as u32,
+                idx_b: 2,
+                points: pts,
+            };
+            let blocks = [block];
+            let tol = tols[trial % tols.len()];
+            let expected = scalar::hold_blocks_fail_w4(&blocks, &vels, tol);
+            assert_eq!(
+                hold_blocks_fail_w4(&blocks, &vels, tol, false),
+                expected,
+                "baseline SIMD mismatch at trial {trial}"
+            );
+            assert_eq!(
+                hold_blocks_fail_w4(&blocks, &vels, tol, is_avx2_available()),
+                expected,
+                "wide SIMD mismatch at trial {trial}"
+            );
+        }
     }
 }

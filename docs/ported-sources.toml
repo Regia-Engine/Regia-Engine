@@ -585,6 +585,37 @@ files_to = [
 ]
 
 [[source]]
+project = "Wicked Engine"
+url = "https://github.com/turanszkij/WickedEngine"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Turánszki János"
+commit = "d801e9eab2"
+files_from = [
+    "WickedEngine/shaders/mesh_blend_prepareCS.hlsl",
+    "WickedEngine/shaders/mesh_blend_expandCS.hlsl",
+    "WickedEngine/shaders/mesh_blendPS.hlsl",
+]
+files_to = [
+    "crates/regia_render/src/mesh_blend.rs",
+    "crates/regia_render/shaders/mesh_blend.wgsl",
+    "crates/regia_render/src/frame/mesh_blend_pass.rs",
+]
+
+[[source]]
+project = "Wicked Engine"
+url = "https://github.com/turanszkij/WickedEngine"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Turánszki János"
+commit = "d801e9eab2"
+files_from = [
+    "WickedEngine/wiScene.cpp",
+    "WickedEngine/wiRenderer.cpp",
+]
+files_to = [
+    "crates/regia_terrain/src/water_body/contact_ripples.rs",
+]
+
+[[source]]
 project = "geometry3Sharp"
 url = "https://github.com/gradientspace/geometry3Sharp"
 licence = "BSL-1.0"
@@ -683,6 +714,17 @@ files_from = ["lewton 0.10.2 source distribution (src/ and LICENSE)"]
 # The vendored distribution's attribution and patch manifest covers the complete source tree.
 # ADR-2164 and ADR-2723 record the local patches; upstream notices stay in the source files.
 files_to = ["vendor/lewton/REGIA-PATCHES.md"]
+
+[[source]]
+project = "intel_tex_2"
+url = "https://github.com/Traverse-Research/intel-tex-rs-2"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2019 Graham Wihlidal"
+commit = "0.5.0"
+files_from = ["intel_tex_2 0.5.0 source distribution (src/ with its prebuilt kernel archives, build.rs, README.md and the licence texts)"]
+# The vendored distribution's attribution and patch manifest covers the complete source tree.
+# ADR-16069 records the local patch (the FreeBSD kernel mapping); upstream notices stay in the files.
+files_to = ["vendor/intel_tex_2/REGIA-PATCHES.md"]
 
 [[source]]
 project = "kira"
@@ -1106,3 +1148,700 @@ files_from = ["Jolt/Physics/Body/MotionProperties.inl"]
 # ADR-14300, ADR-14728: per-axis linear and angular motion locks by zeroing locked rows and columns of
 # the world inverse inertia tensor and masking per-axis inverse mass and velocity components.
 files_to = ["crates/regia_phys_core/src/body.rs", "crates/regia_phys_core/src/solver/mod.rs", "crates/regia_phys_core/src/solver/contact.rs"]
+
+[[source]]
+project = "winit"
+url = "https://github.com/rust-windowing/winit"
+licence = "Apache-2.0"
+copyright = "Copyright (c) the winit contributors and Pierre Krieger"
+commit = "v0.30.13 (e9809ef54b18499bb4f2cac945719ecc2a61061b)"
+files_from = ["winit 0.30.13 source distribution (src/, examples/, build.rs, tests/, LICENSE, README.md)"]
+# The vendored distribution's attribution and patch manifest covers the complete source tree.
+# ADR-15354 records the local patches. Each patch names its commit on the public fork
+# listed in vendor/winit/REGIA-PATCHES.md. Upstream notices stay in the source files.
+files_to = ["vendor/winit/REGIA-PATCHES.md"]
+
+[[source]]
+project = "egui-wgpu"
+url = "https://github.com/emilk/egui"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) the egui authors"
+commit = "0.36.2"
+files_from = ["egui-wgpu 0.36.2 source distribution (src/, README.md, LICENSE.MIT, LICENSE.APACHE)"]
+# The vendored distribution's attribution and patch manifest covers the complete source tree.
+# ADR-15385 records the two local backports (surface fit + startup error scopes, and the no-panic
+# mesh upload); upstream notices stay in the source files.
+files_to = ["vendor/egui-wgpu/REGIA-PATCHES.md"]
+
+[[source]]
+project = "egui"
+url = "https://github.com/emilk/egui"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) the egui authors"
+commit = "0.36.2"
+files_from = ["egui 0.36.2 source distribution (src/, README.md, LICENSE.MIT, LICENSE.APACHE)"]
+# The vendored distribution's attribution and patch manifest covers the complete source tree.
+# ADR-15385 records the local backport (request-focus keeps an in-progress IME composition); upstream
+# notices stay in the source files.
+files_to = ["vendor/egui/REGIA-PATCHES.md"]
+
+[[source]]
+project = "SubCraft"
+url = "https://github.com/Aalzard/subcraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) Aalzard and the SubCraft contributors"
+commit = "17e35fb8d1bbf043559c87b79996dbf630245a36"
+files_from = ["crates/paint/src/path.rs"]
+files_to = ["crates/regia_editor/src/brush_stroke.rs"]
+
+[[source]]
+project = "TextureCraft"
+url = "https://github.com/storytold/texturecraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) ArtCraft Team and the TextureCraft contributors"
+commit = "9db7c11ba5a51955e6b9b9c6edd4d42064510af7"
+files_from = ["crates/paint/src/brush.rs", "crates/paint/src/stroke.rs", "apps/texturecraft/src/xwayland_pen.rs"]
+files_to = ["crates/regia_editor/src/brush_stroke.rs", "crates/regia_editor/src/pen_probe.rs"]
+
+[[source]]
+project = "LightCraft"
+url = "https://github.com/storytold/lightcraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the LightCraft contributors"
+commit = "bb23c0d718c786d538b6de440dfb9464b9977c8e"
+# ADR-15276: monotone cubic (Fritsch–Carlson), OkLCh mixer / vibrance / wheels, and the
+# half-resolution guided local-tone filter (He, Sun and Tang, TPAMI 2013).
+files_from = [
+    "crates/color/src/spline.rs",
+    "crates/gpu/src/wgsl/finish.wgsl",
+    "crates/gpu/src/wgsl/map.wgsl",
+]
+files_to = [
+    "crates/regia_render/src/grade.rs",
+    "crates/regia_render/src/local_tone.rs",
+    "crates/regia_render/shaders/local_tone.wgsl",
+]
+
+[[source]]
+project = "craft-libs"
+url = "https://github.com/storytold/craft-libs"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the LightCraft contributors"
+commit = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+# ADR-15276: parametric shadows / darks / lights / highlights curve.
+files_from = ["crates/develop/src/curve.rs"]
+files_to = ["crates/regia_render/src/grade.rs"]
+
+[[source]]
+project = "Jolt Physics"
+url = "https://github.com/jrouwe/JoltPhysics"
+licence = "MIT"
+copyright = "Copyright (c) 2021 Jorrit Rouwe"
+commit = "879106b09be5a88bc68a6316ee5acabd5d28934b"
+# ADR-16716: gear, rack-and-pinion, pulley (dual-axis) and cubic Hermite path constraints
+# ported onto the Soft Step solver under Strict determinism rules (unfused scalar math,
+# DetMath transcendentals, incremental phase error tracking, DetState and StateHash).
+files_from = [
+    "Jolt/Physics/Constraints/ConstraintPart/GearConstraintPart.h",
+    "Jolt/Physics/Constraints/ConstraintPart/RackAndPinionConstraintPart.h",
+    "Jolt/Physics/Constraints/ConstraintPart/DualAxisConstraintPart.h",
+    "Jolt/Physics/Constraints/GearConstraint.h",
+    "Jolt/Physics/Constraints/GearConstraint.cpp",
+    "Jolt/Physics/Constraints/RackAndPinionConstraint.h",
+    "Jolt/Physics/Constraints/RackAndPinionConstraint.cpp",
+    "Jolt/Physics/Constraints/PulleyConstraint.h",
+    "Jolt/Physics/Constraints/PulleyConstraint.cpp",
+    "Jolt/Physics/Constraints/PathConstraintPath.h",
+    "Jolt/Physics/Constraints/PathConstraintPathHermite.h",
+    "Jolt/Physics/Constraints/PathConstraintPathHermite.cpp",
+    "Jolt/Physics/Constraints/PathConstraint.h",
+    "Jolt/Physics/Constraints/PathConstraint.cpp",
+]
+files_to = [
+    "crates/regia_phys_core/src/joint/part.rs",
+    "crates/regia_phys_core/src/joint/gear.rs",
+    "crates/regia_phys_core/src/joint/rack_and_pinion.rs",
+    "crates/regia_phys_core/src/joint/pulley.rs",
+    "crates/regia_phys_core/src/joint/path.rs",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120f44c268ef43c3d9b30b94b7cc63fcadc8"
+# ADR-16501: synthesized surf, the damped-sinusoid ring pool and the trade-wind bed.
+files_from = [
+    "src/audio/dsp/surf.ts",
+    "src/audio/dsp/rings.ts",
+    "src/audio/dsp/wind.ts",
+    "src/audio/dsp/math.ts",
+    "src/audio/dsp/random.ts",
+]
+files_to = [
+    "crates/regia_audio/src/surf/math.rs",
+    "crates/regia_audio/src/surf/random.rs",
+    "crates/regia_audio/src/surf/rings.rs",
+    "crates/regia_audio/src/surf/wind.rs",
+    "crates/regia_audio/src/surf/synth.rs",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120f44c268ef43c3d9b30b94b7cc63fcadc8"
+# ADR-16499: ripple profile, flavour, Hapke moist albedo, and the rock wet band.
+files_from = [
+    "src/shaders/sand.wgsl",
+    "src/render/materials/sand.wgsl",
+    "src/world/rocks/rock.wgsl",
+]
+files_to = [
+    "crates/regia_terrain/src/sand_wet.rs",
+    "crates/regia_terrain/src/gpu/sand_wet.wgsl",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120"
+# ADR-16505: shallow-water swash solver (B1), surf bore/roller/foam/drift pass (B2), and analytic water/Homma lab checks.
+files_from = [
+    "src/sim/water.wgsl",
+    "src/sim/Water.ts",
+    "src/sim/surf.wgsl",
+    "src/shaders/foam.wgsl",
+    "src/shaders/noise.wgsl",
+    "lab/water/tests.ts",
+    "lab/sea/homma.ts",
+]
+files_to = [
+    "crates/regia_terrain/src/water_body/swash.rs",
+    "crates/regia_terrain/src/water_body/swash_gpu.rs",
+    "crates/regia_terrain/src/water_body/water_swash.wgsl",
+    "crates/regia_terrain/src/water_body/water_swash_draw.wgsl",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120f44c268ef43c3d9b30b94b7cc63fcadc8"
+# ADR-16500: submerged-volume buoyancy, per-face pressure and skin drag, slope lift,
+# and the surface-bobbing damper. Added mass, slam, the log-law bed current and air drag
+# are not ported.
+files_from = ["src/physics/waterForces.ts"]
+files_to = ["crates/regia_terrain/src/water_body/hull_water.rs"]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120"
+# ADR-16498: foam lace/rafts and the far-sea tile blend. WGSL rewritten around this render graph.
+files_from = [
+    "src/shaders/foam.wgsl",
+    "src/render/foam/foamBake.wgsl",
+    "src/render/foam/foamTextures.ts",
+    "src/shaders/ocean.wgsl",
+    "src/ocean/mips.wgsl",
+]
+files_to = [
+    "crates/regia_terrain/src/water_body/ocean_foam_look.rs",
+    "crates/regia_terrain/src/water_body/ocean_filter.rs",
+    "crates/regia_terrain/src/water_body/water_body.wgsl",
+]
+
+[[source]]
+project = "Wicked Engine"
+url = "https://github.com/turanszkij/WickedEngine"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Turánszki János"
+commit = "d801e9eab2"
+# ADR-16544: wetness memory that follows moving water, then dries. Rewritten; the HLSL is not pasted.
+files_from = [
+    "WickedEngine/shaders/wetmap_updateCS.hlsl",
+    "excerpts/wetmap_refresh.cpp",
+]
+files_to = [
+    "crates/regia_terrain/src/wave_wet.rs",
+    "crates/regia_terrain/src/gpu/wave_wet.wgsl",
+]
+
+[[source]]
+project = "botanic-gen"
+url = "https://github.com/Zicore/botanic-gen"
+licence = "ISC"
+copyright = "Copyright (c) Zicore"
+commit = "edf3a8b90a440ac90e0e0e849b318ccdc5a0167d"
+# ADR-16503: per-vertex sky visibility, crown normals, bough card shapes and the foliage light.
+files_from = [
+    "src/tree/generate.js",
+    "src/materials/foliageLight.js",
+]
+files_to = [
+    "crates/regia_procgen/src/botanic/crown.rs",
+    "crates/regia_procgen/src/botanic/cards.rs",
+    "crates/regia_procgen/src/botanic/light.rs",
+    "crates/regia_render/src/foliage_leaf_light.rs",
+    "crates/regia_render/shaders/foliage_leaf_light.wgsl",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120"
+# ADR-16507: underwater wet camera lens (D1), fitted water-optics presets and analytic haze (D2),
+# and split-screen waterline meniscus and medium composition (D3).
+files_from = [
+    "src/render/underwater/drops.ts",
+    "src/render/underwater/Lens.ts",
+    "src/render/underwater/lens.wgsl",
+    "src/render/underwater/optics.ts",
+    "src/render/underwater/optics.wgsl",
+    "src/render/underwater/waterline.wgsl",
+    "src/render/underwater/Medium.ts",
+    "src/render/underwater/medium.wgsl",
+]
+files_to = [
+    "crates/regia_render/src/underwater_optics.rs",
+    "crates/regia_render/src/underwater_lens.rs",
+    "crates/regia_render/src/underwater_medium.rs",
+    "crates/regia_render/shaders/underwater_lens.wgsl",
+    "crates/regia_render/shaders/underwater_medium.wgsl",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120f44c268ef43c3d9b30b94b7cc63fcadc8"
+# ADR-16530: open-sand cohesion law and the integer slide (bond, Culmann, pour slope, one flux per edge).
+files_from = [
+    "src/sim/sand/law.ts",
+    "src/sim/sand/common.wgsl",
+    "src/sim/sand/grid.wgsl",
+]
+files_to = ["crates/regia_terrain/src/sand_slump.rs"]
+
+[[source]]
+project = "egui-snarl"
+url = "https://github.com/zakarumych/egui-snarl"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2023 Zakarum"
+commit = "23e7489b51b56e9f51e756bae8efdabc49f12fec"
+files_from = ["src/ui/wire.rs"]
+files_to = ["crates/regia_editor/src/graph_kit/bezier5.rs"]
+
+[[source]]
+project = "Godot Engine"
+url = "https://github.com/godotengine/godot"
+licence = "MIT"
+copyright = "Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur."
+commit = "f2547cfeeaad81e43a4537c58ee5b27f2eaa19d7"
+files_from = [
+    "editor/animation/animation_bezier_editor.cpp",
+    "editor/animation/animation_track_editor.cpp",
+    "scene/resources/animation.cpp",
+]
+files_to = ["crates/regia_animation/src/curve_tangents.rs"]
+
+[[source]]
+project = "bevy_lookup_curve"
+url = "https://github.com/villor/bevy_lookup_curve"
+licence = "Apache-2.0"
+copyright = "Copyright (c) bevy_lookup_curve contributors"
+commit = "21e72bb2f55fc45585a5657af5586e66b6c2b6a1"
+files_from = ["src/lib.rs"]
+files_to = ["crates/regia_animation/src/curve_tangents.rs"]
+
+[[source]]
+project = "DeBroglie"
+url = "https://github.com/BorisTheBrave/DeBroglie"
+licence = "MIT"
+copyright = "Copyright (c) 2018 Adam Newgas"
+commit = "27b37fa7a54f7c532b52634622f36eddd2a3c7da"
+files_from = [
+    "DeBroglie/Constraints/BorderConstraint.cs",
+    "DeBroglie/Constraints/CountConstraint.cs",
+    "DeBroglie/Constraints/Path/ConnectedConstraint.cs",
+    "DeBroglie/Constraints/Path/PathConstraintUtils.cs",
+    "DeBroglie/Constraints/Path/PathView.cs",
+    "DeBroglie/Constraints/Path/EdgedPathView.cs",
+]
+files_to = [
+    "crates/regia_procgen/src/wfc_constraints.rs",
+]
+
+[[source]]
+project = "Model Synthesis"
+url = "https://github.com/merrell42/model-synthesis"
+licence = "MIT"
+copyright = "Copyright (c) 2007 - 2021 Paul Merrell"
+commit = "6c15a43c6ae113aad3e070af4194b2dabeef3dc2"
+files_from = [
+    "src/synthesizer.cpp",
+    "src/synthesizer.h",
+]
+files_to = [
+    "crates/regia_procgen/src/wfc_block_repair.rs",
+]
+
+[[source]]
+project = "TextureCraft"
+url = "https://github.com/storytold/texturecraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the TextureCraft contributors"
+commit = "9db7c11ba5a51955e6b9b9c6edd4d42064510af7"
+files_from = ["crates/texel/src/dilate.rs"]
+files_to = ["crates/regia_asset_pipeline/src/mesh_map_bake/dilate.rs"]
+
+[[source]]
+project = "Jolt Physics"
+url = "https://github.com/jrouwe/JoltPhysics"
+licence = "MIT"
+copyright = "Copyright (c) 2021 Jorrit Rouwe"
+commit = "879106b09be5a88bc68a6316ee5acabd5d28934b"
+files_from = [
+    "Jolt/Physics/Collision/Shape/PolyhedronSubmergedVolumeCalculator.h",
+    "Jolt/Physics/Collision/Shape/ConvexHullShape.cpp",
+    "Jolt/Physics/Body/Body.cpp",
+]
+# ADR-16720: submerged volume and center of buoyancy of a convex hull under a water plane.
+# Deviations: triangle hulls only (no polygon faces, scaling or debug drawing); a wholly submerged
+# hull uses the centroid of its volume, not the center of mass; upstream's quadratic, clamped drag
+# is not ported (drag is linear, as for the sphere floaters).
+files_to = ["crates/regia_terrain/src/water_body/hull_float.rs"]
+
+[[source]]
+project = "SOMA Retargeter"
+url = "https://github.com/NVIDIA/soma-retargeter"
+licence = "Apache-2.0"
+copyright = "Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved."
+commit = "cbdb2b494a2af82137bf9b6f15122d60167281c4"
+# ADR-16900: whole-body retargeting solve (effector table, scaled goals, joint filter, root height, pass order).
+files_from = [
+    "soma_retargeter/pipelines/ik_solver.py",
+    "soma_retargeter/pipelines/ik_objectives.py",
+    "soma_retargeter/pipelines/joint_limit_clamper.py",
+    "soma_retargeter/pipelines/ik_pass.py",
+    "soma_retargeter/pipelines/soma_retargeting_pipeline.py",
+    "soma_retargeter/pipelines/limb_stabilizer.py",
+    "soma_retargeter/robotics/human_to_robot_scaler.py",
+    "soma_retargeter/utils/pose_utils.py",
+    "soma_retargeter/animation/ik.py",
+]
+files_to = ["crates/regia_animation/src/retarget_solve.rs"]
+
+
+[[source]]
+project = "CoACD"
+url = "https://github.com/SarahWeiii/CoACD"
+licence = "MIT"
+copyright = "Copyright (c) 2022 Xinyue Wei, Minghua Liu"
+commit = "841fcd66e8720722db48abf633f59172dba5d2f8"
+files_from = ["src/cost.cpp", "src/mcts.cpp", "src/process.cpp"]
+files_to = ["crates/regia_physics/src/convex_decomposition/collision_aware.rs"]
+
+
+[[source]]
+project = "Dem Bones"
+url = "https://github.com/electronicarts/dem-bones"
+licence = "BSD-3-Clause"
+copyright = "Copyright (c) 2019, Electronic Arts. All rights reserved.; Copyright (c) 2025 Electronic Arts Inc. All rights reserved."
+commit = "09b899b4158ebb59c0c7a7f58e996eef52be77e3"
+# The pinned root license has an additional trademark/display condition; its complete text is retained in the port header.
+files_from = ["include/DemBones/DemBones.h", "include/DemBones/ConvexLS.h", "include/DemBones/DemBonesExt.h"]
+files_to = ["crates/regia_asset_pipeline/src/skin_decompose.rs"]
+licence_text = '''
+# BSD 3-Clause License
+
+Copyright (c) 2025 Electronic Arts Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of Electronic Arts, Inc. ("EA") nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+4. EA’s marks or logos, including SEED logos, may not be displayed or shared other than as part of a redistribution of this software, provided they are redistributed without modification. No other rights are provided for the use of these marks and logos.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+'''
+
+[[source]]
+project = "SculptGL"
+url = "https://github.com/stephomi/sculptgl"
+licence = "MIT"
+copyright = "Copyright (c) 2019 Stéphane GINIER"
+commit = "8e45dafc0f7906e5238dfffc1a2df742bd25f29d"
+files_from = ["src/editing/tools/Brush.js", "src/editing/tools/Inflate.js", "src/editing/tools/Flatten.js", "src/editing/tools/Pinch.js", "src/editing/tools/Crease.js", "src/editing/tools/Smooth.js", "src/editing/tools/Move.js", "src/editing/tools/Drag.js", "src/editing/tools/Masking.js", "src/editing/SurfaceNets.js", "src/mesh/multiresolution/MeshResolution.js"]
+files_to = ["crates/regia_sculpt/src/brush.rs", "crates/regia_sculpt/src/remesh.rs", "crates/regia_sculpt/src/multires.rs"]
+
+[[source]]
+project = "mesh-graph"
+url = "https://github.com/Synphonyte/mesh-graph"
+licence = "MIT"
+copyright = "Copyright (c) 2025 Synphonyte"
+commit = "c031ade789b8658b9778b2281100b52f868b58bd"
+files_from = ["src/ops/subdivide.rs", "src/ops/collapse.rs"]
+files_to = ["crates/regia_sculpt/src/topology.rs"]
+
+[[source]]
+project = "alembic_rust"
+url = "https://github.com/Algebraic-UG/alembic_rust"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Algebraic UG"
+commit = "6f7ad9b1265dc32b2626abaca15d793f33a59bd8"
+# ADR-17180: the Ogawa container, the header encodings and the points schema of the Alembic crate.
+files_from = [
+    "src/format/data_type.rs",
+    "src/format/layout.rs",
+    "src/format/metadata.rs",
+    "src/format/ogawa.rs",
+    "src/format/schema.rs",
+    "src/read/archive.rs",
+    "src/read/headers.rs",
+    "src/read/ogawa.rs",
+    "src/read/points.rs",
+    "src/read/tree.rs",
+    "src/write/archive.rs",
+    "src/write/compound.rs",
+    "src/write/headers.rs",
+    "src/write/metadata_dictionary.rs",
+    "src/write/ogawa.rs",
+    "src/write/points.rs",
+    "examples/points.rs",
+    "examples/points_edge_cases.rs",
+    "examples/empty.rs",
+    "examples/expected/points.txt",
+    "examples/expected/points_edge_cases.txt",
+    "examples/expected/empty.txt",
+]
+files_to = [
+    "crates/regia_alembic/src/format.rs",
+    "crates/regia_alembic/src/metadata.rs",
+    "crates/regia_alembic/src/read/archive.rs",
+    "crates/regia_alembic/src/read/headers.rs",
+    "crates/regia_alembic/src/read/ogawa.rs",
+    "crates/regia_alembic/src/read/tree.rs",
+    "crates/regia_alembic/src/write/archive.rs",
+    "crates/regia_alembic/src/write/fields.rs",
+    "crates/regia_alembic/src/write/headers.rs",
+    "crates/regia_alembic/src/write/ogawa.rs",
+    "crates/regia_alembic/tests/fixtures.rs",
+]
+
+[[source]]
+project = "pmp-library"
+url = "https://github.com/pmp-library/pmp-library"
+licence = "MIT"
+copyright = "Copyright (C) 2011-2026 the Polygon Mesh Processing Library developers; Copyright (C) 2001-2005 Computer Graphics Group, RWTH Aachen; Copyright 2020 Astrid Bunge, Philipp Herholz, Misha Kazhdan, Mario Botsch"
+commit = "1c0820b19bfbd6eb1e92859f5194e477e044c848"
+files_from = ["src/pmp/algorithms/curvature.cpp", "src/pmp/algorithms/laplace.cpp", "src/pmp/algorithms/fairing.cpp", "src/pmp/algorithms/hole_filling.cpp", "src/pmp/algorithms/geodesics.cpp", "src/pmp/algorithms/remeshing.cpp", "src/pmp/algorithms/decimation.cpp"]
+files_to = ["crates/regia_gen/src/edit/processing/mod.rs", "crates/regia_gen/src/edit/processing/topology.rs", "crates/regia_gen/src/edit/processing/analysis.rs", "crates/regia_gen/src/edit/processing/fairing.rs", "crates/regia_gen/src/edit/processing/holes.rs", "crates/regia_gen/src/edit/processing/remesh.rs", "crates/regia_gen/src/edit/processing/decimation.rs", "crates/regia_gen/src/edit/processing/hole_refine.rs"]
+
+[[source]]
+project = "Brush"
+url = "https://github.com/ArthurBrussee/brush"
+licence = "Apache-2.0"
+copyright = "Copyright Brush contributors"
+commit = "d43bd1e6b232c4d85112bdf7ad1c317b3973915e"
+files_from = ["crates/brush-render/src/kernels/project_visible.rs", "crates/brush-render/src/kernels/helpers.rs", "crates/brush-render/src/kernels/sh.rs", "crates/brush-render/src/kernels/rasterize.rs", "crates/brush-sort/src/kernels.rs"]
+files_to = ["crates/regia_render/src/gaussian_splats/math.rs", "crates/regia_render/shaders/gaussian-project.wgsl", "crates/regia_render/shaders/gaussian-sort.wgsl", "crates/regia_render/shaders/gaussian-raster.wgsl"]
+
+[[source]]
+project = "SPZ"
+url = "https://github.com/nianticlabs/spz"
+licence = "MIT"
+copyright = "Copyright (c) 2024 Niantic Labs"
+commit = "467602e5fb483717f1b83a7cc3b63a11d1f1b6ab"
+# ADR-16762: reader only (header, dequantization, extension records, coordinate systems); nothing from third_party/.
+files_from = [
+    "src/cc/load-spz.cc",
+    "src/cc/splat-types.cc",
+    "extensions/cc/splat-extensions.cc",
+    "extensions/cc/coordinate-system-adobe.cc",
+]
+files_to = ["crates/regia_asset_pipeline/src/splat_import/spz.rs"]
+
+[[source]]
+project = "subdiv-kernels"
+url = "https://github.com/virtualritz/subdiv-kernels"
+licence = "Apache-2.0"
+copyright = "Copyright 2026 Moritz Moeller"
+commit = "5499e3e4e70dbce27a9f1bc5d8461753338a180a"
+files_from = ["src/sharpness.rs (vertex classification and fractional transition blend)"]
+files_to = ["crates/regia_gen/src/subdivision/rules.rs"]
+
+[[source]]
+project = "SubCraft"
+url = "https://github.com/Aalzard/subcraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) Aalzard and the SubCraft contributors"
+commit = "17e35fb8d1bbf043559c87b79996dbf630245a36"
+files_from = ["crates/bake/src/name_match.rs", "crates/bake/src/skew.rs", "crates/bake/src/lib.rs"]
+files_to = [
+    "crates/regia_asset_pipeline/src/mesh_map_bake/parts.rs",
+    "crates/regia_asset_pipeline/src/mesh_map_bake/skew.rs",
+]
+
+[[source]]
+project = "foil"
+url = "https://github.com/codepawl/foil"
+licence = "MIT"
+copyright = "Copyright (c) 2026 CodePawl"
+commit = "3a525785a23092b85a918e7f5a3b9a31217c319a"
+# ADR-16899: charting and flattening behind the atlas generator's `foil` backend. Its packer, tiles, symmetry and
+# editing tools are not ported.
+files_from = [
+    "crates/foil-core/src/lib.rs",
+    "crates/foil-core/src/mesh.rs",
+    "crates/foil-core/src/bvh.rs",
+    "crates/foil-core/src/visibility.rs",
+    "crates/foil-core/src/segment.rs",
+    "crates/foil-core/src/parameterize.rs",
+    "crates/foil-core/src/parameterize/area.rs",
+    "crates/foil-core/src/join.rs",
+]
+files_to = [
+    "crates/regia_asset_pipeline/src/atlas/foil/mod.rs",
+    "crates/regia_asset_pipeline/src/atlas/foil/mesh.rs",
+    "crates/regia_asset_pipeline/src/atlas/foil/bvh.rs",
+    "crates/regia_asset_pipeline/src/atlas/foil/visibility.rs",
+    "crates/regia_asset_pipeline/src/atlas/foil/segment.rs",
+    "crates/regia_asset_pipeline/src/atlas/foil/parameterize.rs",
+    "crates/regia_asset_pipeline/src/atlas/foil/slim.rs",
+    "crates/regia_asset_pipeline/src/atlas/foil/area.rs",
+    "crates/regia_asset_pipeline/src/atlas/foil/join.rs",
+]
+
+[[source]]
+project = "TextureCraft"
+url = "https://github.com/storytold/texturecraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the TextureCraft contributors"
+commit = "8d5f47c709968382cc99a07f168f26ec5fb6a6a9"
+files_from = ["crates/render/src/shaders/export_orm.wgsl", "crates/render/src/gpu_orm_export.rs"]
+# ADR-16020: the channel-pack compute pass and its readback.
+files_to = ["crates/regia_asset_pipeline/src/texture_gpu/texture-pack.wgsl", "crates/regia_asset_pipeline/src/texture_gpu/gpu.rs"]
+
+[[source]]
+project = "EffectCraft"
+url = "https://github.com/storytold/effectcraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the EffectCraft contributors"
+commit = "212e73e0a0aff8df2c73f5de23f1d97cadbda49d"
+files_from = ["crates/gpu/src/upload.rs"]
+# ADR-16020: one converted upload per source texture, shared by the effects that read it.
+files_to = ["crates/regia_asset_pipeline/src/texture_gpu/uploads.rs"]
+
+[[source]]
+project = "Rapier"
+url = "https://github.com/dimforge/rapier"
+licence = "Apache-2.0"
+copyright = "Copyright (c) Sébastien Crozet and the Rapier contributors"
+commit = "475caa3ff4646fd9a796b67d14116256f4962bc7"
+# ADR-16971: the reduced-coordinate multibody of rapier3d 0.36.1 (crates/rapier3d), on the physics core's own math.
+files_from = [
+    "crates/rapier3d/src/dynamics/joint/multibody_joint/multibody.rs",
+    "crates/rapier3d/src/dynamics/joint/multibody_joint/multibody_link.rs",
+    "crates/rapier3d/src/dynamics/joint/multibody_joint/multibody_joint.rs",
+    "crates/rapier3d/src/dynamics/joint/multibody_joint/unit_multibody_joint.rs",
+    "crates/rapier3d/src/dynamics/joint/multibody_joint/multibody_ik.rs",
+]
+files_to = [
+    "crates/regia_phys_core/src/articulation/joint.rs",
+    "crates/regia_phys_core/src/articulation/tree.rs",
+    "crates/regia_phys_core/src/articulation/dynamics.rs",
+    "crates/regia_phys_core/src/articulation/ik.rs",
+]
+
+[[source]]
+project = "LightCraft"
+url = "https://github.com/storytold/lightcraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the LightCraft contributors"
+commit = "d26576a151ed065148a160a9a141c9edbc0fa2ad"
+# ADR-16809: which panics mean a lost GPU device, and when to restart instead of ending.
+files_from = ["apps/lightcraft/src/gpu_crash.rs"]
+files_to = ["crates/regia_render/src/device_restart.rs"]
+
+[[source]]
+project = "Project Chrono"
+url = "https://github.com/projectchrono/chrono"
+licence = "BSD-3-Clause"
+copyright = "Copyright (c) 2016, Project Chrono Development Team. All rights reserved."
+commit = "bfb9e63c403b021bb2acc23bc8c80eba4cdc3b56"
+# ADR-16973: soil contact model (SCM) node update: Bekker pressure with an elastic unload line and plastic
+# memory, Janosi-Hanamoto shear capped by Mohr-Coulomb, patch length from area and perimeter, and soil
+# pushed to the patch border and eroded to a slope limit.
+files_from = [
+    "src/chrono_vehicle/terrain/SCMTerrain.h",
+    "src/chrono_vehicle/terrain/SCMTerrain.cpp",
+]
+files_to = [
+    "crates/regia_phys_core/src/soft_soil.rs",
+    "crates/regia_phys_core/src/soft_soil/params.rs",
+    "crates/regia_phys_core/src/soft_soil/contact.rs",
+    "crates/regia_phys_core/src/soft_soil/displace.rs",
+]
+
+[[source]]
+project = "webgpu-virtual-mesh"
+url = "https://github.com/ericflo/webgpu-virtual-mesh"
+licence = "Apache-2.0"
+copyright = "Eric Flo / webgpu-virtual-mesh contributors (upstream LICENSE appendix copyright line unfilled)"
+commit = "563e2b04bdfeeb52ebbcc7da6d061f2a433a4167"
+# ADR-15788 (spec 147 §§ 2-3): VMZ8 Edgebreaker connectivity, predictive attribute codec, QuantGrid,
+# and rANS4 (11-bit, M=2048) + Order-1 rANS1 (8-bit, 6 contexts) page streams.
+files_from = [
+    "src/engine/meshlet-decoder.ts",
+    "src/engine/vgs-codec.ts",
+    "tools/vgm-builder/cluster_dag.hpp",
+    "tools/vgm-builder/vgm_format.hpp",
+    "tools/pack-static.mjs",
+]
+files_to = ["crates/regia_render/src/visbuffer/webvg_codec.rs"]
+
+[[source]]
+project = "LoopCraft"
+url = "https://github.com/storytold/loopcraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the LoopCraft contributors"
+commit = "8c8ffb89349b6c123dc86206296f189a85479e91"
+# ADR-16831: which desktop is asked for contrast, text size and motion, and the parsers of the answers.
+files_from = ["apps/loopcraft/src/system_settings.rs"]
+files_to = ["crates/regia_platform/src/platform/linux/accessibility_watch.rs"]
+
+[[source]]
+project = "wobble"
+url = "https://github.com/skevy/wobble"
+licence = "MIT"
+copyright = "Copyright 2017 Adam Miskiewicz"
+commit = "142d649f6351cae53c0eaa113bab7bac3e7e83fc"
+# ADR-16721: closed-form spring and velocity-preserving retarget.
+files_from = ["src/index.ts"]
+files_to = ["crates/regia_ui/src/spring.rs"]
+
+[[source]]
+project = "PhotoCraft"
+url = "https://github.com/storytold/photocraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors"
+commit = "7e8ac26e9cd0ebe8a077a4b485305652ae4d814c"
+# ADR-16755: a face covers a grapheme cluster when its character map answers each character with its variation selector.
+files_from = ["crates/text/src/fonts.rs"]
+files_to = ["crates/regia_ui/src/text_variants.rs"]

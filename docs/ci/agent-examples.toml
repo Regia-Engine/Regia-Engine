@@ -31,3 +31,27 @@ file = "book/agents/release-sign.md"
 class = "unknown_method"
 key = "release.upload_dry_run"
 reason = "Registered on the `AgentExtension` by the editor host (`regia_editor::release_agent`, installed by `regia_editor::agent_ext::install`) since the release tools left the runtime schema (ADR-10356), so the check's protocol has no row for it."
+
+[[row]]
+file = "book/agents/cli-conventions.md"
+class = "unknown_method"
+key = "cli.commands"
+reason = "Registered on the `AgentExtension` by the editor host (`regia_editor::cli_agent`, installed by `regia_editor::agent_ext::install`, ADR-16920), not by the runtime schema, so the check's protocol has no row for it."
+
+[[row]]
+file = "book/agents/engine-update.md"
+class = "unknown_method"
+key = "release.published_check"
+reason = "Registered on the `AgentExtension` by the editor host (`regia_editor::release_agent`, installed by `regia_editor::agent_ext::install`, ADR-16852), not by the runtime schema, so the check's protocol has no row for it."
+
+[[row]]
+file = "book/agents/kit-check.md"
+class = "unknown_method"
+key = "kit.check"
+reason = "Registered on the `AgentExtension` by the editor host (`regia_editor::kit_check_agent`, installed by `regia_editor::agent_ext::install`), because the runtime crates cannot depend on the asset pipeline (ADR-16651), so the check's protocol has no row for it."
+
+[[row]]
+file = "book/agents/video-mocap.md"
+class = "unknown_method"
+key = "assets.video_mocap_import"
+reason = "Registered on the `AgentExtension` by the editor host (`regia_editor::anim::video_mocap`, installed by `regia_editor::agent_ext::install`), because the runtime crates cannot depend on the asset pipeline (ADR-17670), so the check's protocol has no row for it."

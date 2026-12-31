@@ -23,13 +23,13 @@
 
 use regia_app::FixedTime;
 use regia_app::prelude::*;
+use regia_core::blast_front::SURFACE_BURST_FACTOR;
 use regia_core::math::Vec3;
-use regia_physics::convert::{from_rapier_vec3, to_rapier_vec3};
-use regia_physics::{PhysicsStep, PhysicsWorld, RigidBodyHandle, apply_force_fields, step_physics};
+use regia_physics::{BodyHandle, PhysicsStep, PhysicsWorld, apply_force_fields, step_physics};
 use regia_scene::Transform;
 use regia_scene::weather::{SceneWind, SceneWindMode};
 use regia_scene::wind_field::{
-    WIND_BLAST_FRONT_SPEED_M_PER_S, WindField, WindFieldAdvance, WindFieldPlugin, WindSource, WindSourceKind,
+    WIND_BLAST_DECAYING_FRONT, WindField, WindFieldAdvance, WindFieldPlugin, WindSource, WindSourceKind,
 };
 use tracing::{debug_span, instrument};
 
@@ -129,8 +129,8 @@ pub fn apply_wind_drag(
     field: Option<Res<WindField>>,
     density: Res<AirDensity>,
     mut physics: ResMut<PhysicsWorld>,
-    bodies: Query<(&'static RigidBodyHandle, &'static WindDrag)>,
-    mut order: Local<Vec<(RigidBodyHandle, WindDrag)>>,
+    bodies: Query<(&'static BodyHandle, &'static WindDrag)>,
+    mut order: Local<Vec<(BodyHandle, WindDrag)>>,
 ) {
     let _span = debug_span!("apply_wind_drag").entered();
     let dt = fixed.step().as_secs_f32();
@@ -140,25 +140,25 @@ pub fn apply_wind_drag(
     order.extend(bodies.iter().map(|(handle, drag)| (*handle, *drag)));
     // Live handles are unique, so the unstable sort (which allocates nothing) is repeatable.
     order.sort_unstable_by_key(|(handle, _)| (handle.raw, handle.generation));
-    for (handle, drag) in order.iter() {
-        let Some(rb) = physics.bodies.get_mut(handle.to_handle()) else {
+    for &(handle, drag) in order.iter() {
+        let Some(rb) = physics.body_snapshot(handle) else {
             continue;
         };
         if !rb.is_dynamic() {
             continue;
         }
-        let v = from_rapier_vec3(rb.linvel());
+        let v = rb.linear_velocity;
         let air = match &frame {
             Some(frame) => {
-                let at = from_rapier_vec3(rb.translation());
+                let at = rb.translation;
                 let w = frame.sample(at.to_array()).velocity_vec3();
                 if w.is_finite() { w } else { Vec3::ZERO }
             }
             None => air,
         };
-        let next = drag_velocity(v, air, drag, density.0, rb.mass(), dt);
+        let next = drag_velocity(v, air, &drag, density.0, rb.mass, dt);
         if next != v {
-            rb.set_linvel(to_rapier_vec3(next), true);
+            physics.set_body_linear_velocity(handle, next, true);
         }
     }
 }
@@ -190,8 +190,9 @@ impl Plugin for PhysicsWindPlugin {
 }
 
 /// `FixedUpdate`: every [`crate::explosion::ExplosionEvent`] with a TNT charge becomes a
-/// `Blast` wind source at its centre (spec 141 § 5.5) while a [`WindField`] exists: the
-/// default visual front speed, the field's current tick. The field's advance despawns it once
+/// `Blast` wind source at its centre (spec 141 § 5.5) while a [`WindField`] exists: the front of
+/// a surface burst of that charge, the one the explosion's effects and shake follow
+/// (ADR-17526), from the field's current tick. The field's advance despawns it once
 /// it is spent.
 pub fn explosions_to_wind_sources(
     field: Option<Res<WindField>>,
@@ -203,7 +204,7 @@ pub fn explosions_to_wind_sources(
         return;
     };
     for crate::explosion::ExplosionEvent(explosion) in events.read() {
-        let charge_kg = explosion.tnt_kg;
+        let charge_kg = explosion.tnt_kg * SURFACE_BURST_FACTOR;
         if !(charge_kg.is_finite() && charge_kg > 0.0 && explosion.center.is_finite()) {
             continue;
         }
@@ -212,7 +213,7 @@ pub fn explosions_to_wind_sources(
             WindSource {
                 kind: WindSourceKind::Blast {
                     charge_kg,
-                    front_speed_m_per_s: WIND_BLAST_FRONT_SPEED_M_PER_S,
+                    front_speed_m_per_s: WIND_BLAST_DECAYING_FRONT,
                     start_tick: field.tick,
                 },
                 gameplay: false,
@@ -280,14 +281,12 @@ mod tests {
     }
 
     fn velocity(app: &App, e: Entity) -> Vec3 {
-        let handle = app.world().get::<RigidBodyHandle>(e).expect("handle").to_handle();
-        let rb = app
-            .world()
+        let handle = *app.world().get::<BodyHandle>(e).expect("handle");
+        app.world()
             .resource::<PhysicsWorld>()
-            .bodies
-            .get(handle)
-            .expect("body");
-        from_rapier_vec3(rb.linvel())
+            .body_velocity(handle)
+            .expect("body")
+            .0
     }
 
     #[test]
@@ -459,7 +458,7 @@ mod tests {
             .expect("one");
         assert!(matches!(
             source.kind,
-            WindSourceKind::Blast { charge_kg, .. } if charge_kg == 5.0
+            WindSourceKind::Blast { charge_kg, .. } if charge_kg == 5.0 * SURFACE_BURST_FACTOR
         ));
     }
 
@@ -515,12 +514,8 @@ mod tests {
             boxes
                 .iter()
                 .filter(|e| {
-                    let h = app
-                        .world()
-                        .get::<RigidBodyHandle>(**e)
-                        .expect("handle")
-                        .to_handle();
-                    physics.bodies.get(h).is_some_and(|rb| rb.is_sleeping())
+                    let h = *app.world().get::<BodyHandle>(**e).expect("handle");
+                    physics.body_is_sleeping(h) == Some(true)
                 })
                 .count()
         };
@@ -545,9 +540,9 @@ mod tests {
         let woke: Vec<(u32, u32)> = app
             .world()
             .resource::<PhysicsWorld>()
-            .islands
-            .active_bodies()
-            .map(|h| h.into_raw_parts())
+            .active_body_handles()
+            .into_iter()
+            .map(BodyHandle::into_raw_parts)
             .collect();
         assert_eq!(woke.len(), boxes.len(), "the gust woke every box");
         for _ in 0..179 {
@@ -556,13 +551,9 @@ mod tests {
         let physics = app.world().resource::<PhysicsWorld>();
         let mut digest = 0xcbf2_9ce4_8422_2325u64;
         for e in &boxes {
-            let h = app
-                .world()
-                .get::<RigidBodyHandle>(*e)
-                .expect("handle")
-                .to_handle();
-            let rb = physics.bodies.get(h).expect("body");
-            let (p, r, v) = (rb.translation(), rb.rotation(), rb.linvel());
+            let h = *app.world().get::<BodyHandle>(*e).expect("handle");
+            let rb = physics.body_snapshot(h).expect("body");
+            let (p, r, v) = (rb.translation, rb.rotation, rb.linear_velocity);
             for x in [p.x, p.y, p.z, r.x, r.y, r.z, r.w, v.x, v.y, v.z] {
                 digest = (digest ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3);
             }

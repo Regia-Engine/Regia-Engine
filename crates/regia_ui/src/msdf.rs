@@ -1572,7 +1572,7 @@ fn charge(budget: &mut usize, n: usize) -> Result<(), MsdfError> {
 }
 
 /// Parses one glyph (simple or composite) by index, charging every segment it produces (and
-/// every component copy) against `budget`.
+/// every component, with its copied segments) against `budget`.
 fn parse_glyph(t: &Tables<'_>, index: u16, depth: u8, budget: &mut usize) -> Result<Outline, MsdfError> {
     if index >= t.num_glyphs {
         return Err(MsdfError::GlyphIndexOutOfRange {
@@ -1799,6 +1799,8 @@ fn parse_composite_glyph(
             // Point-number matching is a legacy feature; refuse instead of guessing.
             return Err(MsdfError::UnsupportedComposite);
         };
+        // The component itself costs one, so nested empty glyphs run out of budget too.
+        charge(budget, 1)?;
         let sub = parse_glyph(t, component, depth + 1, budget)?;
         charge(budget, sub.contours.iter().map(|c| c.segments.len()).sum())?;
         // SCALED_COMPONENT_OFFSET (0x0800) with UNSCALED_COMPONENT_OFFSET (0x1000) clear
@@ -1835,7 +1837,7 @@ fn parse_composite_glyph(
 /// [`MsdfError::UnsupportedFont`] for sfnt versions without `glyf` (CFF/OTF), the table and
 /// range errors for malformed bytes, [`MsdfError::CompositeDepth`] for cyclic composites,
 /// [`MsdfError::UnsupportedComposite`] for point-number-matched components,
-/// [`MsdfError::GlyphTooComplex`] past [`MAX_GLYPH_SEGMENTS`] segments. An empty glyph
+/// [`MsdfError::GlyphTooComplex`] past [`MAX_GLYPH_SEGMENTS`] segments and components. An empty glyph
 /// (`.notdef` with no outline, `loca[i] == loca[i+1]`) parses to an empty outline, not an
 /// error.
 pub fn parse_glyf_outline(font: &[u8], glyph_index: u16) -> Result<FontGlyph, MsdfError> {
@@ -3458,5 +3460,33 @@ mod tests {
                 (u - 8.2).abs() * 2.0f64.sqrt()
             );
         }
+    }
+
+    #[test]
+    fn exponential_empty_composites_are_refused() {
+        // Glyph 1 places the empty glyph 0 sixteen times, glyph k + 1 places glyph k sixteen
+        // times: 16⁶ component reads and not one segment.
+        let mut glyphs = vec![Vec::new()];
+        for level in 0..6u16 {
+            let mut g = cat(&[&i16b(-1), &i16b(0), &i16b(0), &i16b(0), &i16b(0)]);
+            for k in 0..16u16 {
+                let more = if k < 15 { 0x0020 } else { 0 };
+                g.extend_from_slice(&cat(&[
+                    &u16b(0x0001 | 0x0002 | more),
+                    &u16b(level),
+                    &i16b(k as i16),
+                    &i16b(0),
+                ]));
+            }
+            glyphs.push(g);
+        }
+        let font = build_font(&glyphs);
+        // One level is fine.
+        let g = parse_glyf_outline(&font, 1).unwrap_or_else(|e| panic!("parse failed: {e}"));
+        assert!(g.outline.contours.is_empty());
+        assert!(matches!(
+            parse_glyf_outline(&font, 6),
+            Err(MsdfError::GlyphTooComplex { .. })
+        ));
     }
 }

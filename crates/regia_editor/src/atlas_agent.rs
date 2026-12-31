@@ -9,7 +9,7 @@
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
-use regia_asset_pipeline::atlas::{self, AtlasMesh, AtlasOptions, ChartKind};
+use regia_asset_pipeline::atlas::{self, AtlasBackend, AtlasMesh, AtlasOptions, ChartKind};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
@@ -134,7 +134,11 @@ fn mesh_from_params(params: &Value) -> Result<(Vec<[f32; 3]>, Vec<u32>), RpcErro
     Ok((triples.to_vec(), indices))
 }
 
-fn options_from_params(params: &Value) -> AtlasOptions {
+/// The generator options named by the params.
+///
+/// # Errors
+/// `atlas_backend_unknown` for a `backend` that is not the name of one.
+fn options_from_params(params: &Value) -> Result<AtlasOptions, RpcError> {
     let mut options = AtlasOptions {
         // One worker per call keeps agent calls from saturating the editor machine.
         threads: 1,
@@ -148,6 +152,12 @@ fn options_from_params(params: &Value) -> AtlasOptions {
     };
     let f32_param = |name: &str| params.get(name).and_then(Value::as_f64).map(|v| v as f32);
     let bool_param = |name: &str| params.get(name).and_then(Value::as_bool);
+    if let Some(value) = params.get("backend").filter(|v| !v.is_null()) {
+        let name = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+        options.backend = name
+            .parse::<AtlasBackend>()
+            .map_err(|e| atlas_error(e.to_string(), e.code()))?;
+    }
     if let Some(v) = u32_param("resolution") {
         options.resolution = v;
     }
@@ -172,13 +182,13 @@ fn options_from_params(params: &Value) -> AtlasOptions {
     if let Some(v) = bool_param("bilinear") {
         options.bilinear = v;
     }
-    options
+    Ok(options)
 }
 
 /// `editor.atlas_generate`.
 fn atlas_generate_method(_world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let (positions, indices) = mesh_from_params(params)?;
-    let options = options_from_params(params);
+    let options = options_from_params(params)?;
     let result = atlas::generate(&AtlasMesh::new(&positions, &indices), &options)
         .map_err(|e| atlas_error(e.to_string(), e.code()))?;
     let kinds = [
@@ -192,6 +202,7 @@ fn atlas_generate_method(_world: &mut World, params: &Value) -> Result<Value, Rp
         chart_kinds.insert(kind.name().to_string(), json!(result.chart_count(kind)));
     }
     let mut out = json!({
+        "backend": options.backend.name(),
         "width": result.width,
         "height": result.height,
         "charts": result.charts.len(),
@@ -256,6 +267,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "Triangle list (at most 3,000,000 indices).",
                 },
                 ParamSchema {
+                    name: "backend",
+                    kind: "string",
+                    required: false,
+                    description: "What makes and flattens the charts: \"xatlas\" (default) or \"foil\". Both \
+                        use the same packer. max_cost and max_iterations do nothing with foil.",
+                },
+                ParamSchema {
                     name: "resolution",
                     kind: "integer",
                     required: false,
@@ -310,7 +328,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "Also return uvs (flat u, v in [0,1]), xref, indices and chart_faces.",
                 },
             ],
-            result: "{ width, height, charts, chart_kinds: {planar, ortho, lscm, piecewise}, faces, vertices, \
+            result: "{ backend, width, height, charts, chart_kinds: {planar, ortho, lscm, piecewise}, faces, vertices, \
                 texels_per_unit, utilization, pack_passes, warnings: [{code, message}], uvs?, xref?, \
                 indices?, chart_faces? }",
             mutating: false,
@@ -423,6 +441,28 @@ mod tests {
             let error = atlas_generate_method(&mut world, &params).expect_err("must fail");
             assert_eq!(code(&error), Some(expected), "{params}");
             assert_eq!(error.code, regia_agent::protocol::INVALID_PARAMS);
+        }
+    }
+
+    #[test]
+    fn atlas_backend_option_reaches_agent_and_cli() {
+        let mut world = World::new();
+        let mut call = |params: Value| atlas_generate_method(&mut world, &params);
+        let ask = |backend: &str| json!({ "shape": "sphere", "segments": 24, "resolution": 256, "backend": backend, "include_uvs": true });
+        let default =
+            call(json!({ "shape": "sphere", "segments": 24, "resolution": 256, "include_uvs": true }))
+                .expect("default");
+        let xatlas = call(ask("xatlas")).expect("xatlas");
+        let foil = call(ask("foil")).expect("foil");
+        assert_eq!(default, xatlas);
+        assert_eq!(xatlas["backend"], "xatlas");
+        assert_eq!(foil["backend"], "foil");
+        assert_ne!(foil["uvs"], xatlas["uvs"], "the option selects other charts");
+        assert!(foil["charts"].as_u64().is_some_and(|c| c > 0));
+        assert!(foil["utilization"].as_f64().is_some_and(|u| u > 0.0 && u <= 1.0));
+        for bad in [json!("blender"), json!(""), json!("Foil"), json!(3)] {
+            let error = call(json!({ "shape": "cube", "backend": bad })).expect_err("must fail");
+            assert_eq!(code(&error), Some("atlas_backend_unknown"), "{bad}");
         }
     }
 

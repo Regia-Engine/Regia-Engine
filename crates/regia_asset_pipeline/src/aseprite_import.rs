@@ -17,6 +17,7 @@
 //! runtime format. Clips, layers and warnings are written to the cook's `import_reports.json`
 //! (`crate::import_report`) for the agent method `import.report`.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 
 use regia_2d::atlas::{NineSlice, RgbaImage};
@@ -934,6 +935,7 @@ pub fn import_aseprite(bytes: &[u8], stem: &str) -> Result<ImportedAseprite, Ase
     // -- Compositing ---------------------------------------------------------
     // Budget the blend work first: linked cels reuse pixels without paying for them at parse
     // time, so a small file of many links to one large cel would otherwise composite for hours.
+    let mut links = CelLinks::new(&cels);
     let mut composite_pixels: u64 = 0;
     for frame_cels in &cels {
         for cel in frame_cels {
@@ -941,7 +943,7 @@ pub fn import_aseprite(bytes: &[u8], stem: &str) -> Result<ImportedAseprite, Ase
             if !compositable.get(layer_index).copied().unwrap_or(false) {
                 continue;
             }
-            if let Ok((w, h, _)) = resolve_cel_pixels(&cels, cel, frame_count) {
+            if let Ok((w, h, _)) = links.pixels(cel) {
                 composite_pixels += canvas_overlap(cel.x, cel.y, w, h, width, height)
                     .map_or(0, |[x0, x1, y0, y1]| u64::from(x1 - x0) * u64::from(y1 - y0));
                 if composite_pixels > limits::MAX_COMPOSITE_PIXELS {
@@ -977,7 +979,7 @@ pub fn import_aseprite(bytes: &[u8], stem: &str) -> Result<ImportedAseprite, Ase
             // Resolve linked cels within the same layer. The link supplies pixels only:
             // this cel's own header keeps the position and opacity (file spec, cel chunk).
             let (place_x, place_y, place_opacity) = (cel.x, cel.y, cel.opacity);
-            let (w, h, pixels) = match resolve_cel_pixels(&cels, cel, frame_count) {
+            let (w, h, pixels) = match links.pixels(cel) {
                 Ok(found) => found,
                 Err(LinkError::Loop) => {
                     warnings.push(format!(
@@ -1087,30 +1089,17 @@ pub fn import_aseprite(bytes: &[u8], stem: &str) -> Result<ImportedAseprite, Ase
     // key active at the clip's first such frame decides (bounds varying inside a clip warn).
     let mut sprite_meta: Vec<(Option<NineSlice>, Option<[f32; 2]>)> = vec![(None, None); clips.len()];
     let mut slice_used = vec![false; slices.len()];
+    let slice_keys: Vec<SliceTimeline> = slices.iter().map(|s| SliceTimeline::new(&s.keys)).collect();
     for (clip_index, clip) in clips.iter().enumerate() {
-        for (slice_index, slice) in slices.iter().enumerate() {
-            // In playback order: a reverse clip starts at its highest frame.
-            let active = clip.frames.iter().find_map(|&f| {
-                slice
-                    .keys
-                    .iter()
-                    .filter(|key| key.frame <= f)
-                    .max_by_key(|key| key.frame)
-                    .map(|key| (f, key))
-            });
-            let Some((first_frame, key)) = active else {
+        // A clip plays every frame between its lowest and highest one.
+        let span = (
+            clip.frames.iter().copied().min().unwrap_or(0),
+            clip.frames.iter().copied().max().unwrap_or(0),
+        );
+        for (slice_index, (slice, keys)) in slices.iter().zip(&slice_keys).enumerate() {
+            let Some((first_frame, key, varying)) = keys.over_clip(clip.frames.first().copied(), span) else {
                 continue;
             };
-            let varying = clip.frames.iter().any(|&f| {
-                slice
-                    .keys
-                    .iter()
-                    .filter(|k| k.frame <= f)
-                    .max_by_key(|k| k.frame)
-                    .is_some_and(|k| {
-                        k.x != key.x || k.y != key.y || k.w != key.w || k.h != key.h || k.center != key.center
-                    })
-            });
             if varying {
                 warnings.push(format!(
                     "slice `{}` bounds vary inside clip `{}`; the frame {first_frame} key was used",
@@ -1257,38 +1246,122 @@ impl CappedWarnings {
 }
 
 /// Why a linked cel found no pixels.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkError {
-    /// The links chain in a loop (longer than the frame count).
+    /// The links chain in a loop.
     Loop,
     /// The linked frame has no cel on the layer.
     Missing(u16),
 }
 
-/// The pixels a cel draws: its own image, or the image a chain of linked cels on the same layer
-/// ends at. The link supplies pixels only; the caller keeps the cel's own position and opacity
-/// (file spec, cel chunk).
-fn resolve_cel_pixels<'a>(
-    cels: &'a [Vec<RawCel>],
-    cel: &'a RawCel,
-    frame_count: u32,
-) -> Result<(u16, u16, &'a [u8]), LinkError> {
-    let mut cel = cel;
-    let mut guard = 0u32;
-    loop {
-        match &cel.data {
-            CelData::Image { w, h, pixels } => return Ok((*w, *h, pixels)),
-            CelData::Linked { frame } => {
-                if guard >= frame_count {
-                    return Err(LinkError::Loop);
-                }
-                guard += 1;
-                cel = cels
-                    .get(usize::from(*frame))
-                    .and_then(|fs| fs.iter().find(|c| c.layer == cel.layer))
-                    .ok_or(LinkError::Missing(*frame))?;
+/// The pixels a cel draws: width, height and raw pixels, or why there are none.
+type CelPixels<'a> = Result<(u16, u16, &'a [u8]), LinkError>;
+
+/// The first cel of each frame and layer (the one a link names), and where the links from it end.
+/// Each link is followed once, whatever the number of cels that share it.
+struct CelLinks<'a> {
+    first: HashMap<(u16, u16), &'a RawCel>,
+    ends: HashMap<(u16, u16), CelPixels<'a>>,
+}
+
+impl<'a> CelLinks<'a> {
+    fn new(cels: &'a [Vec<RawCel>]) -> Self {
+        let mut first = HashMap::new();
+        // The frame count is a `u16` in the file.
+        for (frame, frame_cels) in (0u16..=u16::MAX).zip(cels) {
+            for cel in frame_cels {
+                first.entry((frame, cel.layer)).or_insert(cel);
             }
         }
+        Self {
+            first,
+            ends: HashMap::new(),
+        }
+    }
+
+    /// The pixels `cel` draws: its own image, or the image a chain of linked cels on the same layer
+    /// ends at. The link supplies pixels only; the caller keeps the cel's own position and opacity
+    /// (file spec, cel chunk).
+    fn pixels(&mut self, cel: &'a RawCel) -> CelPixels<'a> {
+        let mut at = match &cel.data {
+            CelData::Image { w, h, pixels } => return Ok((*w, *h, pixels)),
+            CelData::Linked { frame } => *frame,
+        };
+        let mut chain = Vec::new();
+        let end = loop {
+            let slot = (at, cel.layer);
+            if let Some(end) = self.ends.get(&slot) {
+                break *end;
+            }
+            match self.first.get(&slot).map(|cel| &cel.data) {
+                None => break Err(LinkError::Missing(at)),
+                Some(CelData::Image { w, h, pixels }) => break Ok((*w, *h, pixels.as_slice())),
+                Some(CelData::Linked { frame }) => {
+                    // Meeting this cel again before the chain ends is a loop.
+                    self.ends.insert(slot, Err(LinkError::Loop));
+                    chain.push(slot);
+                    at = *frame;
+                }
+            }
+        };
+        for slot in chain {
+            self.ends.insert(slot, end);
+        }
+        end
+    }
+}
+
+/// A slice's keys in frame order, one a frame (the last in the file wins).
+struct SliceTimeline<'a> {
+    keys: Vec<&'a SliceKey>,
+    /// Per key, the index of the next key with other bounds (`keys.len()` when there is none).
+    next_change: Vec<usize>,
+}
+
+impl<'a> SliceTimeline<'a> {
+    fn new(file_keys: &'a [SliceKey]) -> Self {
+        let mut sorted: Vec<&SliceKey> = file_keys.iter().collect();
+        sorted.sort_by_key(|key| key.frame);
+        let mut keys: Vec<&SliceKey> = Vec::with_capacity(sorted.len());
+        for key in sorted {
+            match keys.last_mut() {
+                Some(last) if last.frame == key.frame => *last = key,
+                _ => keys.push(key),
+            }
+        }
+        let bounds = |k: &SliceKey| (k.x, k.y, k.w, k.h, k.center);
+        let mut next_change = vec![keys.len(); keys.len()];
+        for i in (1..keys.len()).rev() {
+            next_change[i - 1] = if bounds(keys[i - 1]) == bounds(keys[i]) {
+                next_change[i]
+            } else {
+                i
+            };
+        }
+        Self { keys, next_change }
+    }
+
+    /// The index of the key active at `frame`.
+    fn active(&self, frame: u32) -> Option<usize> {
+        self.keys.partition_point(|key| key.frame <= frame).checked_sub(1)
+    }
+
+    /// For a clip that plays the frames `low..=high` starting at `start`: the first played frame
+    /// the slice covers, its key there, and whether the bounds change inside the clip. `None` when
+    /// the slice covers no frame of the clip.
+    fn over_clip(&self, start: Option<u32>, (low, high): (u32, u32)) -> Option<(u32, &'a SliceKey, bool)> {
+        let begins = self.keys.first()?.frame;
+        // A clip that does not start on a covered frame plays upwards until it reaches one (a clip
+        // that plays downwards starts at its highest frame).
+        let start = start?;
+        let first = if start >= begins { start } else { begins };
+        if first > high {
+            return None;
+        }
+        let key = self.keys[self.active(first)?];
+        let lowest = self.active(low.max(begins))?;
+        let highest = self.active(high)?;
+        Some((first, key, self.next_change[lowest] <= highest))
     }
 }
 
@@ -3129,5 +3202,133 @@ pub(crate) mod tests {
         });
         let imported = import_aseprite(&file, "six").expect("imports");
         assert_eq!(pixels(&imported.frames[0].image)[0], [255, 130, 0, 255]);
+    }
+
+    /// Cels that link to themselves draw nothing, so no pixel budget sees them; resolving each one
+    /// searched every cel of the frame on every hop of the loop.
+    #[test]
+    fn many_self_linked_cels_resolve_quickly() {
+        let layer = |name, visible| TestLayer {
+            name,
+            visible,
+            opacity: 255,
+            blend: 0,
+        };
+        let linked = TestCel::Linked { frame: 0 };
+        let mut first: Vec<(u16, TestCel)> = vec![(1, linked.clone()); 2000];
+        first.extend(vec![(0, linked); 2000]);
+        let mut cels = vec![Vec::new(); 1024];
+        cels[0] = first;
+        let file = build_file(&TestFile {
+            width: 1,
+            height: 1,
+            depth: 32,
+            transparent_index: 0,
+            speed_ms: 100,
+            layers: &[layer("shown", true), layer("hidden", false)],
+            cels: &cels,
+            durations: &[],
+            frame0_chunks: Vec::new(),
+            other_chunks: &[],
+            palette: None,
+        });
+        let start = std::time::Instant::now();
+        let imported = import_aseprite(&file, "loops").expect("imports");
+        let took = start.elapsed();
+        assert!(
+            imported.warnings.iter().any(|w| w.contains("loop")),
+            "{:?}",
+            imported.warnings
+        );
+        assert!(took.as_millis() < 1000, "{} bytes took {took:?}", file.len());
+    }
+
+    /// Every (clip, slice) pair searched all of the slice's keys for each frame of the clip.
+    #[test]
+    fn many_slice_keys_and_tags_match_quickly() {
+        let keys: Vec<SliceKeySpec> = (0..1024).map(|f| (f, 0, 0, 1, 1, None, None)).collect();
+        let tags: Vec<TestTag> = (0..64)
+            .map(|i| TestTag {
+                name: ["a", "b", "c", "d"][i % 4],
+                from: 0,
+                to: 1023,
+                direction: (i % 4) as u8,
+                repeat: 0,
+            })
+            .collect();
+        let mut chunks = vec![(0x2018, tags_chunk(&tags))];
+        for _ in 0..32 {
+            chunks.push((0x2022, slice_chunk("s", false, false, &keys)));
+        }
+        let file = build_file(&TestFile {
+            width: 1,
+            height: 1,
+            depth: 32,
+            transparent_index: 0,
+            speed_ms: 100,
+            layers: &one_layer(),
+            cels: &vec![Vec::new(); 1024],
+            durations: &[],
+            frame0_chunks: chunks,
+            other_chunks: &[],
+            palette: None,
+        });
+        let start = std::time::Instant::now();
+        import_aseprite(&file, "slices").expect("imports");
+        let took = start.elapsed();
+        assert!(took.as_millis() < 1000, "{} bytes took {took:?}", file.len());
+    }
+
+    /// The key a clip starts on and the "bounds vary" warning, for each direction, with keys out of
+    /// order, two keys on one frame (the later one counts) and a first key inside the tag.
+    #[test]
+    fn slice_keys_follow_playback_order_in_every_direction() {
+        let keys: [SliceKeySpec; 4] = [
+            (4, 0, 0, 4, 4, None, Some([3, 3])),
+            (2, 0, 0, 4, 4, None, Some([0, 0])),
+            (2, 0, 0, 4, 4, None, Some([1, 0])),
+            (5, 1, 0, 3, 4, None, Some([2, 0])),
+        ];
+        let import = |from: u16, to: u16, direction: u8| {
+            let tag = TestTag {
+                name: "t",
+                from,
+                to,
+                direction,
+                repeat: 0,
+            };
+            let file = build_file(&TestFile {
+                width: 4,
+                height: 4,
+                depth: 32,
+                transparent_index: 0,
+                speed_ms: 100,
+                layers: &one_layer(),
+                cels: &vec![Vec::new(); 6],
+                durations: &[],
+                frame0_chunks: vec![
+                    (0x2018, tags_chunk(&[tag])),
+                    (0x2022, slice_chunk("s", false, true, &keys)),
+                ],
+                other_chunks: &[],
+                palette: None,
+            });
+            let imported = import_aseprite(&file, "dirs").expect("imports");
+            let warning = |text: &str| imported.warnings.iter().any(|w| w.contains(text));
+            let start = (0..6).find(|f| warning(&format!("the frame {f} key was used")));
+            (imported.sprites[0].pivot, start, warning("covers no frame"))
+        };
+        let second = [0.25, 1.0];
+        let fourth = [0.75, 0.25];
+        let fifth = [0.75, 1.0];
+        // From frame 0: the first covered frame is 2, and the key at 5 has other bounds.
+        assert_eq!(import(0, 5, 0), (second, Some(2), false));
+        assert_eq!(import(0, 5, 2), (second, Some(2), false));
+        // Reversed: the clip starts on frame 5.
+        assert_eq!(import(0, 5, 1), (fifth, Some(5), false));
+        assert_eq!(import(0, 5, 3), (fifth, Some(5), false));
+        assert_eq!(import(0, 4, 1), (fourth, None, false));
+        assert_eq!(import(2, 3, 0), (second, None, false));
+        assert!(import(0, 1, 0).2, "no key at or before frame 1");
     }
 }

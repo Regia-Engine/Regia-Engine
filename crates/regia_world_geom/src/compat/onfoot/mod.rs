@@ -15,6 +15,7 @@
 pub mod mesh;
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use regia_detsim::float::{det_clamp, det_max, det_min};
 use regia_detsim::math;
@@ -74,6 +75,16 @@ pub struct Blocker {
 /// fold into each other long before the 10 m gap between a floor-level face and the roof closes. The
 /// cap is a watched limit: [`PilotGrid::span_cap_hits`] counts the merges.
 pub const MAX_WALL_SPANS: usize = 4;
+/// The most sample points one direct stamp, or one whole
+/// [`cook_support_grid`](crate::support_grid::cook_support_grid), visits.
+///
+/// Stamps sample every half cell, so this is a filled square of about 3 km at [`CELL_M`]. A stamp over
+/// the limit, or one whose sample coordinate stops moving because half a cell is lost to `f32` rounding,
+/// is refused whole.
+pub const MAX_STAMP_POINTS: u64 = 1 << 26;
+/// A query box over more cells than this, and over more than the grid holds, walks the occupied cells
+/// instead of every index in the box.
+const WIDE_QUERY_CELLS: i64 = 4096;
 /// Two wall spans that overlap or leave a gap this small are one span.
 pub const SPAN_JOIN_M: f32 = 0.10;
 
@@ -204,6 +215,35 @@ impl PilotCell {
         capped
     }
 
+    /// Reconstruct a cell from already-validated floor and sorted wall spans (for cooked grid loading).
+    /// Returns `None` if `spans.len() > MAX_WALL_SPANS` or any span is non-finite or inverted.
+    #[must_use]
+    pub fn from_validated(has_floor: bool, floor_y: f32, spans: &[WallSpan]) -> Option<Self> {
+        if spans.len() > MAX_WALL_SPANS || (has_floor && !floor_y.is_finite()) {
+            return None;
+        }
+        let mut arr = [WallSpan::default(); MAX_WALL_SPANS];
+        let mut prev_hi: Option<f32> = None;
+        for (i, &s) in spans.iter().enumerate() {
+            if !s.lo.is_finite() || !s.hi.is_finite() || s.hi < s.lo {
+                return None;
+            }
+            if let Some(p) = prev_hi
+                && s.lo < p
+            {
+                return None;
+            }
+            prev_hi = Some(s.hi);
+            arr[i] = s;
+        }
+        Some(Self {
+            floor_y: if has_floor { floor_y } else { 0.0 },
+            has_floor,
+            span_count: spans.len() as u8,
+            spans: arr,
+        })
+    }
+
     /// Drop every span that overlaps the open band `y0..y1` (a carved door mouth). Spans wholly above
     /// or below it stay: a lintel over the door is over the head, a footing under it is under the feet.
     pub fn clear_walls_overlapping(&mut self, y0: f32, y1: f32) {
@@ -315,7 +355,13 @@ pub trait OnFootSolids {
 
 /// Raise `support` to `top` when `top` is reachable from `feet_y` (a step up, or a short drop).
 pub fn accept_support(support: &mut f32, top: f32, feet_y: f32) {
-    if top <= feet_y + PILOT_STEP_M + 0.02 && top >= feet_y - PILOT_STEP_DOWN_M && top > *support {
+    accept_support_with(support, top, feet_y, PILOT_STEP_M, PILOT_STEP_DOWN_M);
+}
+
+/// Parameterized [`accept_support`]: raise `support` to `top` when `top` lies within
+/// `[feet_y - step_down_m, feet_y + step_up_m + 0.02]` and exceeds `*support`.
+pub fn accept_support_with(support: &mut f32, top: f32, feet_y: f32, step_up_m: f32, step_down_m: f32) {
+    if top <= feet_y + step_up_m + 0.02 && top >= feet_y - step_down_m && top > *support {
         *support = top;
     }
 }
@@ -330,25 +376,95 @@ pub fn building_key(stem: &str, variant: bool) -> String {
     }
 }
 
-/// The grid cell index of a world coordinate.
+/// The grid cell index of a world coordinate at [`CELL_M`].
 #[inline]
 pub fn cell_index(v: f32) -> i32 {
-    (v / CELL_M).floor() as i32
+    cell_index_with(v, CELL_M)
+}
+
+/// The grid cell index of a world coordinate at `cell_m`.
+#[inline]
+pub fn cell_index_with(v: f32, cell_m: f32) -> i32 {
+    (v / cell_m).floor() as i32
+}
+
+/// Most samples of one [`PilotGrid::wall_hit_along`] segment or one [`slide_move`]: 200 km of a move. A
+/// longer segment hits nothing and a longer move stays.
+pub const MAX_SEGMENT_SAMPLES: f32 = 1_048_576.0;
+
+/// How many samples the loop `v = min; while v <= max { v += step }` takes, or `None` when it takes more
+/// than `limit` or never ends. It walks the same additions, so the answer is exact.
+fn axis_points(min: f32, max: f32, step: f32, limit: u64) -> Option<u64> {
+    let mut points = 0u64;
+    let mut v = min;
+    while v <= max {
+        points += 1;
+        let next = v + step;
+        if points > limit || next <= v {
+            return None;
+        }
+        v = next;
+    }
+    Some(points)
+}
+
+/// Take the samples of an XZ box from `budget`. False, with the budget untouched, when they do not fit.
+fn take_box_points(x: [f32; 2], z: [f32; 2], step: f32, budget: &mut u64) -> bool {
+    let Some(nx) = axis_points(x[0], x[1], step, *budget) else {
+        return false;
+    };
+    if nx == 0 {
+        return true;
+    }
+    let Some(nz) = axis_points(z[0], z[1], step, *budget) else {
+        return false;
+    };
+    take_points(nx.saturating_mul(nz.max(1)), budget)
+}
+
+fn take_points(points: u64, budget: &mut u64) -> bool {
+    if points > *budget {
+        return false;
+    }
+    *budget -= points;
+    true
+}
+
+fn warn_refused_stamp(what: &'static str, cell_m: f32) {
+    tracing::warn!(
+        what,
+        cell_m,
+        limit = MAX_STAMP_POINTS,
+        "stamp over the sample limit was refused"
+    );
 }
 
 impl PilotGrid {
-    /// Raise the cell at `(x, z)` to the walkable top `y`.
+    /// Raise the cell at `(x, z)` to the walkable top `y` at [`CELL_M`].
     pub fn stamp_floor(&mut self, x: f32, z: f32, y: f32) {
-        let cell = self.cells.entry((cell_index(x), cell_index(z))).or_default();
+        self.stamp_floor_with(x, z, y, CELL_M);
+    }
+
+    /// Raise the cell at `(x, z)` to the walkable top `y` at cell size `cell_m`.
+    pub fn stamp_floor_with(&mut self, x: f32, z: f32, y: f32, cell_m: f32) {
+        let cell = self
+            .cells
+            .entry((cell_index_with(x, cell_m), cell_index_with(z, cell_m)))
+            .or_default();
         if !cell.has_floor || y > cell.floor_y {
             cell.floor_y = y;
             cell.has_floor = true;
         }
     }
 
-    /// Add the wall span `lo..=hi` to the cell at `(x, z)`, under [`Self::wall_span_cap`].
+    /// Add the wall span `lo..=hi` to the cell at `(x, z)`, under [`Self::wall_span_cap`], at [`CELL_M`].
     pub fn stamp_wall(&mut self, x: f32, z: f32, lo: f32, hi: f32) {
-        self.stamp_wall_capped(x, z, lo, hi, self.wall_span_cap);
+        self.stamp_wall_capped_with(x, z, lo, hi, self.wall_span_cap, CELL_M);
+    }
+
+    /// Add the wall span `lo..=hi` to the cell at `(x, z)`, under [`Self::wall_span_cap`], at cell size `cell_m`.
+    pub fn stamp_wall_with(&mut self, x: f32, z: f32, lo: f32, hi: f32, cell_m: f32) {
+        self.stamp_wall_capped_with(x, z, lo, hi, self.wall_span_cap, cell_m);
     }
 
     /// [`Self::stamp_wall`] with an explicit span cap (clamped to `1..=MAX_WALL_SPANS`).
@@ -356,12 +472,17 @@ impl PilotGrid {
     /// The grid's [`Self::wall_span_cap`] is unchanged. [`Self::span_cap_hits`] counts a merge.
     /// Shipping stamps use [`Self::stamp_wall`] and the default cap.
     pub fn stamp_wall_capped(&mut self, x: f32, z: f32, lo: f32, hi: f32, cap: usize) {
+        self.stamp_wall_capped_with(x, z, lo, hi, cap, CELL_M);
+    }
+
+    /// Parameterized [`Self::stamp_wall_capped`] at cell size `cell_m`.
+    pub fn stamp_wall_capped_with(&mut self, x: f32, z: f32, lo: f32, hi: f32, cap: usize, cell_m: f32) {
         if !(lo.is_finite() && hi.is_finite()) || hi < lo {
             return;
         }
         if self
             .cells
-            .entry((cell_index(x), cell_index(z)))
+            .entry((cell_index_with(x, cell_m), cell_index_with(z, cell_m)))
             .or_default()
             .add_wall_capped(lo, hi, cap)
         {
@@ -369,32 +490,83 @@ impl PilotGrid {
         }
     }
 
-    /// Flat rectangle at `y`. Tests and raised decks.
+    /// Flat rectangle at `y` at [`CELL_M`]. Tests and raised decks.
     pub fn stamp_floor_rect(&mut self, min_x: f32, max_x: f32, min_z: f32, max_z: f32, y: f32) {
+        self.stamp_floor_rect_with(min_x, max_x, min_z, max_z, y, CELL_M);
+    }
+
+    /// Flat rectangle at `y` at cell size `cell_m`. Over [`MAX_STAMP_POINTS`] nothing is stamped.
+    pub fn stamp_floor_rect_with(
+        &mut self,
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+        y: f32,
+        cell_m: f32,
+    ) {
+        if !self.stamp_floor_rect_within([min_x, max_x, min_z, max_z, y], cell_m, &mut { MAX_STAMP_POINTS }) {
+            warn_refused_stamp("floor rectangle", cell_m);
+        }
+    }
+
+    /// [`Self::stamp_floor_rect_with`] on a shared sample budget. False when it did not fit.
+    pub(crate) fn stamp_floor_rect_within(
+        &mut self,
+        [min_x, max_x, min_z, max_z, y]: [f32; 5],
+        cell_m: f32,
+        budget: &mut u64,
+    ) -> bool {
         let (min_x, max_x) = (det_min(min_x, max_x), det_max(min_x, max_x));
         let (min_z, max_z) = (det_min(min_z, max_z), det_max(min_z, max_z));
+        if !take_box_points([min_x, max_x], [min_z, max_z], cell_m * 0.5, budget) {
+            return false;
+        }
         let mut x = min_x;
         while x <= max_x {
             let mut z = min_z;
             while z <= max_z {
-                self.stamp_floor(x, z, y);
-                z += CELL_M * 0.5;
+                self.stamp_floor_with(x, z, y, cell_m);
+                z += cell_m * 0.5;
             }
-            x += CELL_M * 0.5;
+            x += cell_m * 0.5;
+        }
+        true
+    }
+
+    /// Vertical box at [`CELL_M`]. Cells in the XZ footprint become walls from `min[1]` to `max[1]`.
+    pub fn stamp_wall_box(&mut self, min: [f32; 3], max: [f32; 3]) {
+        self.stamp_wall_box_with(min, max, CELL_M);
+    }
+
+    /// Vertical box at cell size `cell_m`. Over [`MAX_STAMP_POINTS`] nothing is stamped.
+    pub fn stamp_wall_box_with(&mut self, min: [f32; 3], max: [f32; 3], cell_m: f32) {
+        if !self.stamp_wall_box_within(min, max, cell_m, &mut { MAX_STAMP_POINTS }) {
+            warn_refused_stamp("wall box", cell_m);
         }
     }
 
-    /// Vertical box. Cells in the XZ footprint become walls from `min[1]` to `max[1]`.
-    pub fn stamp_wall_box(&mut self, min: [f32; 3], max: [f32; 3]) {
+    /// [`Self::stamp_wall_box_with`] on a shared sample budget. False when it did not fit.
+    pub(crate) fn stamp_wall_box_within(
+        &mut self,
+        min: [f32; 3],
+        max: [f32; 3],
+        cell_m: f32,
+        budget: &mut u64,
+    ) -> bool {
+        if !take_box_points([min[0], max[0]], [min[2], max[2]], cell_m * 0.5, budget) {
+            return false;
+        }
         let mut x = min[0];
         while x <= max[0] {
             let mut z = min[2];
             while z <= max[2] {
-                self.stamp_wall(x, z, min[1], max[1]);
-                z += CELL_M * 0.5;
+                self.stamp_wall_with(x, z, min[1], max[1], cell_m);
+                z += cell_m * 0.5;
             }
-            x += CELL_M * 0.5;
+            x += cell_m * 0.5;
         }
+        true
     }
 
     /// One triangle. Upward faces are floors. Steep faces are walls. `sim_floor` answers the sim
@@ -408,6 +580,36 @@ impl PilotGrid {
         c: [f32; 3],
         sim_floor: Option<&dyn Fn(f32, f32, f32) -> f32>,
     ) {
+        self.stamp_triangle_with(a, b, c, sim_floor, CELL_M, FLOOR_MATCH_M);
+    }
+
+    /// Parameterized [`Self::stamp_triangle`] at cell size `cell_m` and floor-match tolerance `floor_match_m`.
+    /// Over [`MAX_STAMP_POINTS`] nothing is stamped.
+    pub fn stamp_triangle_with(
+        &mut self,
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+        sim_floor: Option<&dyn Fn(f32, f32, f32) -> f32>,
+        cell_m: f32,
+        floor_match_m: f32,
+    ) {
+        if !self.stamp_triangle_within([a, b, c], sim_floor, cell_m, floor_match_m, &mut {
+            MAX_STAMP_POINTS
+        }) {
+            warn_refused_stamp("triangle", cell_m);
+        }
+    }
+
+    /// [`Self::stamp_triangle_with`] on a shared sample budget. False when it did not fit.
+    pub(crate) fn stamp_triangle_within(
+        &mut self,
+        [a, b, c]: [[f32; 3]; 3],
+        sim_floor: Option<&dyn Fn(f32, f32, f32) -> f32>,
+        cell_m: f32,
+        floor_match_m: f32,
+        budget: &mut u64,
+    ) -> bool {
         let ux = b[0] - a[0];
         let uy = b[1] - a[1];
         let uz = b[2] - a[2];
@@ -419,7 +621,7 @@ impl PilotGrid {
         let nz = ux * vy - uy * vx;
         let len = math::sqrt(nx * nx + ny * ny + nz * nz);
         if len < 1e-8 {
-            return;
+            return true;
         }
         let ny = ny / len;
         let lo = det_min(det_min(a[1], b[1]), c[1]);
@@ -429,19 +631,26 @@ impl PilotGrid {
             let cz = (a[2] + b[2] + c[2]) / 3.0;
             let cy = (a[1] + b[1] + c[1]) / 3.0;
             if let Some(sample) = sim_floor
-                && (cy - sample(cx, cz, cy)).abs() <= FLOOR_MATCH_M
+                && (cy - sample(cx, cz, cy)).abs() <= floor_match_m
             {
-                return;
+                return true;
             }
-            self.stamp_floor_triangle(a, b, c);
-            return;
+            return self.stamp_floor_triangle_within(a, b, c, cell_m, budget);
         }
         if ny.abs() < 0.45 && hi - lo >= 0.05 {
-            self.stamp_wall_triangle(a, b, c, lo, hi);
+            return self.stamp_wall_triangle_within([a, b, c], lo, hi, cell_m, budget);
         }
+        true
     }
 
-    fn stamp_floor_triangle(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) {
+    fn stamp_floor_triangle_within(
+        &mut self,
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+        cell_m: f32,
+        budget: &mut u64,
+    ) -> bool {
         let min_x = det_min(det_min(a[0], b[0]), c[0]);
         let max_x = det_max(det_max(a[0], b[0]), c[0]);
         let min_z = det_min(det_min(a[2], b[2]), c[2]);
@@ -450,36 +659,58 @@ impl PilotGrid {
         // walker stands on are smaller than this. Stamping the whole map
         // into the grid would fight the ground sample.
         if max_x - min_x > 96.0 || max_z - min_z > 96.0 {
-            return;
+            return true;
+        }
+        if !take_box_points(
+            [min_x, max_x + cell_m * 0.25],
+            [min_z, max_z + cell_m * 0.25],
+            cell_m * 0.5,
+            budget,
+        ) {
+            return false;
         }
         let mut x = min_x;
-        while x <= max_x + CELL_M * 0.25 {
+        while x <= max_x + cell_m * 0.25 {
             let mut z = min_z;
-            while z <= max_z + CELL_M * 0.25 {
+            while z <= max_z + cell_m * 0.25 {
                 if let Some(y) = bary_y(x, z, a, b, c) {
-                    self.stamp_floor(x, z, y);
+                    self.stamp_floor_with(x, z, y, cell_m);
                 }
-                z += CELL_M * 0.5;
+                z += cell_m * 0.5;
             }
-            x += CELL_M * 0.5;
+            x += cell_m * 0.5;
         }
+        true
     }
 
-    fn stamp_wall_triangle(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], lo: f32, hi: f32) {
-        let pts = [a, b, c];
-        for i in 0..3 {
+    fn stamp_wall_triangle_within(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        lo: f32,
+        hi: f32,
+        cell_m: f32,
+        budget: &mut u64,
+    ) -> bool {
+        let edges = [0, 1, 2].map(|i| {
             let p = pts[i];
             let q = pts[(i + 1) % 3];
             let dx = q[0] - p[0];
             let dz = q[2] - p[2];
-            let len = det_max(math::sqrt(dx * dx + dz * dz), CELL_M * 0.5);
-            let steps = det_max((len / (CELL_M * 0.5)).ceil(), 1.0);
-            let n = steps as i32;
+            let len = det_max(math::sqrt(dx * dx + dz * dz), cell_m * 0.5);
+            let steps = det_max((len / (cell_m * 0.5)).ceil(), 1.0);
+            (p, dx, dz, steps as i32)
+        });
+        let points = edges.iter().map(|e| u64::from(e.3.unsigned_abs()) + 1).sum();
+        if !take_points(points, budget) {
+            return false;
+        }
+        for (p, dx, dz, n) in edges {
             for s in 0..=n {
                 let t = s as f32 / n as f32;
-                self.stamp_wall(p[0] + dx * t, p[2] + dz * t, lo, hi);
+                self.stamp_wall_with(p[0] + dx * t, p[2] + dz * t, lo, hi, cell_m);
             }
         }
+        true
     }
 
     /// The first drawn wall on the segment `from -> to`, as a parameter in `0..=1`, sampling every
@@ -488,6 +719,18 @@ impl PilotGrid {
     /// drawn tunnel lining and portal rock, which the sim's collision tube does not follow at the
     /// junctions. `None` when the segment is clear or the grid is empty.
     pub fn wall_hit_along(&self, from: [f32; 3], to: [f32; 3], step: f32, pad: f32) -> Option<f32> {
+        self.wall_hit_along_with(from, to, step, pad, CELL_M)
+    }
+
+    /// Parameterized [`Self::wall_hit_along`] at cell size `cell_m`.
+    pub fn wall_hit_along_with(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        step: f32,
+        pad: f32,
+        cell_m: f32,
+    ) -> Option<f32> {
         if self.cells.is_empty() {
             return None;
         }
@@ -496,15 +739,19 @@ impl PilotGrid {
         if len < 1e-4 {
             return None;
         }
-        let n = det_max((len / det_max(step, 0.05)).ceil(), 1.0) as u32;
+        let n = det_max((len / det_max(step, 0.05)).ceil(), 1.0);
+        if n > MAX_SEGMENT_SAMPLES {
+            return None;
+        }
+        let n = n as u32;
         for i in 1..=n {
             let t = i as f32 / n as f32;
             let p = [from[0] + d[0] * t, from[1] + d[1] * t, from[2] + d[2] * t];
             // The cell and its eight neighbours: a big lining shell is stamped with a triangle stride
             // (`mesh::STAMP_CAP`), which leaves one-cell gaps a thin ray would slip through.
-            let (cx, cz) = (cell_index(p[0]), cell_index(p[2]));
-            for iz in cz - 1..=cz + 1 {
-                for ix in cx - 1..=cx + 1 {
+            let (cx, cz) = (cell_index_with(p[0], cell_m), cell_index_with(p[2], cell_m));
+            for iz in cz.saturating_sub(1)..=cz.saturating_add(1) {
+                for ix in cx.saturating_sub(1)..=cx.saturating_add(1) {
                     if let Some(cell) = self.cells.get(&(ix, iz))
                         && cell
                             .spans()
@@ -519,22 +766,81 @@ impl PilotGrid {
         None
     }
 
-    /// Horizontal slide. Returns the corrected XZ.
+    /// Horizontal slide at [`CELL_M`], [`PILOT_SKIN_M`], [`PILOT_STEP_M`]. Returns the corrected XZ.
     pub fn slide(&self, params: &OnFootParams, x: f32, z: f32, feet_y: f32, radius: f32) -> [f32; 2] {
+        self.slide_with(
+            params.height_m,
+            CELL_M,
+            PILOT_SKIN_M,
+            PILOT_STEP_M,
+            x,
+            z,
+            feet_y,
+            radius,
+        )
+    }
+
+    /// Parameterized horizontal slide returning the corrected XZ.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit geometric parameters avoid hidden defaults"
+    )]
+    pub fn slide_with(
+        &self,
+        height_m: f32,
+        cell_m: f32,
+        skin_m: f32,
+        step_up_m: f32,
+        x: f32,
+        z: f32,
+        feet_y: f32,
+        radius: f32,
+    ) -> [f32; 2] {
+        let mut scratch = Vec::new();
+        self.slide_with_scratch(
+            height_m,
+            cell_m,
+            skin_m,
+            step_up_m,
+            x,
+            z,
+            feet_y,
+            radius,
+            &mut scratch,
+        )
+    }
+
+    /// Allocation-free horizontal slide using caller-provided `scratch`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper sharing the exact parameters of slide_with"
+    )]
+    pub(crate) fn slide_with_scratch(
+        &self,
+        height_m: f32,
+        cell_m: f32,
+        skin_m: f32,
+        step_up_m: f32,
+        x: f32,
+        z: f32,
+        feet_y: f32,
+        radius: f32,
+        scratch: &mut Vec<(i32, i32)>,
+    ) -> [f32; 2] {
         let mut x = x;
         let mut z = z;
-        let reach = radius + PILOT_SKIN_M;
+        let reach = radius + skin_m;
         for _ in 0..4 {
-            let hits = self.blocking(params, x, z, reach, feet_y);
-            if hits.is_empty() {
+            self.blocking_with_into(height_m, cell_m, step_up_m, x, z, reach, feet_y, scratch);
+            if scratch.is_empty() {
                 break;
             }
             let mut moved = false;
-            for (ix, iz) in hits {
-                let min_x = ix as f32 * CELL_M;
-                let max_x = min_x + CELL_M;
-                let min_z = iz as f32 * CELL_M;
-                let max_z = min_z + CELL_M;
+            for &(ix, iz) in scratch.iter() {
+                let min_x = ix as f32 * cell_m;
+                let max_x = min_x + cell_m;
+                let min_z = iz as f32 * cell_m;
+                let max_z = min_z + cell_m;
                 let (nx, nz, hit) = push_circle_out(x, z, min_x, max_x, min_z, max_z, reach);
                 if hit {
                     x = nx;
@@ -549,23 +855,92 @@ impl PilotGrid {
         [x, z]
     }
 
-    fn blocking(&self, params: &OnFootParams, x: f32, z: f32, radius: f32, feet_y: f32) -> Vec<(i32, i32)> {
-        let min_i = cell_index(x - radius);
-        let max_i = cell_index(x + radius);
-        let min_k = cell_index(z - radius);
-        let max_k = cell_index(z + radius);
-        let mut out = Vec::new();
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit geometric parameters avoid hidden defaults"
+    )]
+    fn blocking_with_into(
+        &self,
+        height_m: f32,
+        cell_m: f32,
+        step_up_m: f32,
+        x: f32,
+        z: f32,
+        radius: f32,
+        feet_y: f32,
+        out: &mut Vec<(i32, i32)>,
+    ) {
+        out.clear();
+        let _ = self.visit_cells_near(cell_m, x, z, radius, |key, cell| {
+            if wall_blocks_with(height_m, step_up_m, cell, feet_y) {
+                out.push(key);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Visit every occupied cell a circle's bounding box touches, by `iz` and then `ix`, until `visit`
+    /// breaks. A box over [`WIDE_QUERY_CELLS`] walks the occupied cells, in the same order, so a tiny
+    /// `cell_m` or a huge `radius` costs no more than the grid's own size.
+    #[inline]
+    fn visit_cells_near(
+        &self,
+        cell_m: f32,
+        x: f32,
+        z: f32,
+        radius: f32,
+        mut visit: impl FnMut((i32, i32), &PilotCell) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let min_i = cell_index_with(x - radius, cell_m);
+        let max_i = cell_index_with(x + radius, cell_m);
+        let min_k = cell_index_with(z - radius, cell_m);
+        let max_k = cell_index_with(z + radius, cell_m);
+        if min_i > max_i || min_k > max_k {
+            return ControlFlow::Continue(());
+        }
+        let box_cells =
+            (i64::from(max_i) - i64::from(min_i) + 1).saturating_mul(i64::from(max_k) - i64::from(min_k) + 1);
+        if box_cells > WIDE_QUERY_CELLS && box_cells > self.cells.len() as i64 {
+            let mut near: Vec<_> = self
+                .cells
+                .range((min_i, min_k)..=(max_i, max_k))
+                .filter(|((_, iz), _)| (min_k..=max_k).contains(iz))
+                .collect();
+            near.sort_unstable_by_key(|((ix, iz), _)| (*iz, *ix));
+            return near.into_iter().try_for_each(|(&key, cell)| visit(key, cell));
+        }
         for iz in min_k..=max_k {
             for ix in min_i..=max_i {
-                let Some(cell) = self.cells.get(&(ix, iz)) else {
-                    continue;
-                };
-                if wall_blocks(params, cell, feet_y) {
-                    out.push((ix, iz));
+                if let Some(cell) = self.cells.get(&(ix, iz)) {
+                    visit((ix, iz), cell)?;
                 }
             }
         }
-        out
+        ControlFlow::Continue(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit geometric parameters avoid hidden defaults"
+    )]
+    fn has_blocking_with(
+        &self,
+        height_m: f32,
+        cell_m: f32,
+        step_up_m: f32,
+        x: f32,
+        z: f32,
+        radius: f32,
+        feet_y: f32,
+    ) -> bool {
+        self.visit_cells_near(cell_m, x, z, radius, |_, cell| {
+            if wall_blocks_with(height_m, step_up_m, cell, feet_y) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
     }
 
     /// Open a door leaf. `min`/`max` is the slab. The thin axis is deepened
@@ -576,18 +951,30 @@ impl PilotGrid {
     /// into it, so two offset leaves cannot slit the corridor narrower than
     /// the capsule.
     pub fn clear_door_mouth(&mut self, params: &OnFootParams, min: [f32; 3], max: [f32; 3]) {
+        self.clear_door_mouth_with(params.capsule_radius_m, PILOT_SKIN_M, CELL_M, min, max);
+    }
+
+    /// Parameterized [`Self::clear_door_mouth`] using explicit `capsule_radius_m`, `skin_m` and `cell_m`.
+    pub fn clear_door_mouth_with(
+        &mut self,
+        capsule_radius_m: f32,
+        skin_m: f32,
+        cell_m: f32,
+        min: [f32; 3],
+        max: [f32; 3],
+    ) {
         let dx = max[0] - min[0];
         let dz = max[2] - min[2];
         // A leaf narrower than the capsule cannot be walked through; leave it
         // solid rather than cut a mouth the body only clips into.
-        let wide_margin = params.capsule_radius_m + PILOT_SKIN_M;
+        let wide_margin = capsule_radius_m + skin_m;
         if det_max(dx, dz) < 2.0 * wide_margin + 0.10 {
             return;
         }
         // The moving leaf is one panel. The static shell keeps a second
         // panel about a meter further in. Cut through that thickness, and
         // stop short of the next interior wall.
-        let depth = params.capsule_radius_m + PILOT_SKIN_M + 0.76;
+        let depth = capsule_radius_m + skin_m + 0.76;
         let mut cut = DoorCut {
             x_wide: dx > dz,
             leaf: if dx > dz {
@@ -626,49 +1013,56 @@ impl PilotGrid {
         } else {
             (cut.thin[0], cut.thin[1], cut.leaf[0], cut.leaf[1])
         };
-        let ix0 = cell_index(min_x);
-        let ix1 = cell_index(max_x);
-        let iz0 = cell_index(min_z);
-        let iz1 = cell_index(max_z);
-        for iz in iz0..=iz1 {
-            for ix in ix0..=ix1 {
-                let cmin_x = ix as f32 * CELL_M;
-                let cmin_z = iz as f32 * CELL_M;
-                let overlap_x = det_min(cmin_x + CELL_M, max_x) - det_max(cmin_x, min_x);
-                let overlap_z = det_min(cmin_z + CELL_M, max_z) - det_max(cmin_z, min_z);
-                if overlap_x < 0.05 || overlap_z < 0.05 {
-                    continue;
-                }
-                let Some(cell) = self.cells.get_mut(&(ix, iz)) else {
-                    continue;
-                };
-                cell.clear_walls_overlapping(cut.y[0], cut.y[1]);
+        let ix0 = cell_index_with(min_x, cell_m);
+        let ix1 = cell_index_with(max_x, cell_m);
+        let iz0 = cell_index_with(min_z, cell_m);
+        let iz1 = cell_index_with(max_z, cell_m);
+        if ix0 > ix1 || iz0 > iz1 {
+            return;
+        }
+        // Each cell is cut on its own, so only the occupied cells need a visit, in any order.
+        for (&(ix, iz), cell) in self.cells.range_mut((ix0, iz0)..=(ix1, iz1)) {
+            if !(iz0..=iz1).contains(&iz) {
+                continue;
             }
+            let cmin_x = ix as f32 * cell_m;
+            let cmin_z = iz as f32 * cell_m;
+            let overlap_x = det_min(cmin_x + cell_m, max_x) - det_max(cmin_x, min_x);
+            let overlap_z = det_min(cmin_z + cell_m, max_z) - det_max(cmin_z, min_z);
+            if overlap_x < 0.05 || overlap_z < 0.05 {
+                continue;
+            }
+            cell.clear_walls_overlapping(cut.y[0], cut.y[1]);
         }
     }
 
-    /// Walkable top under a capsule at `prev_y`, if one is in reach.
+    /// Walkable top under a capsule at `prev_y`, if one is in reach (at [`CELL_M`], [`PILOT_STEP_M`]).
     pub fn support(&self, x: f32, z: f32, prev_y: f32, radius: f32) -> Option<f32> {
-        let min_i = cell_index(x - radius);
-        let max_i = cell_index(x + radius);
-        let min_k = cell_index(z - radius);
-        let max_k = cell_index(z + radius);
+        self.support_with(CELL_M, PILOT_STEP_M, x, z, prev_y, radius)
+    }
+
+    /// Parameterized [`Self::support`] using `cell_m` and `step_up_m`.
+    pub fn support_with(
+        &self,
+        cell_m: f32,
+        step_up_m: f32,
+        x: f32,
+        z: f32,
+        prev_y: f32,
+        radius: f32,
+    ) -> Option<f32> {
         let mut best: Option<f32> = None;
-        for iz in min_k..=max_k {
-            for ix in min_i..=max_i {
-                let Some(cell) = self.cells.get(&(ix, iz)) else {
-                    continue;
-                };
-                if cell.has_floor {
-                    consider_support(&mut best, cell.floor_y, prev_y);
-                }
-                for span in cell.spans() {
-                    if span.hi - span.lo <= PILOT_STEP_M + 0.05 {
-                        consider_support(&mut best, span.hi, prev_y);
-                    }
+        let _ = self.visit_cells_near(cell_m, x, z, radius, |_, cell| {
+            if cell.has_floor {
+                consider_support_with(&mut best, cell.floor_y, prev_y, step_up_m);
+            }
+            for span in cell.spans() {
+                if span.hi - span.lo <= step_up_m + 0.05 {
+                    consider_support_with(&mut best, span.hi, prev_y, step_up_m);
                 }
             }
-        }
+            ControlFlow::Continue(())
+        });
         best
     }
 }
@@ -680,20 +1074,22 @@ pub const LIP_REACH_M: f32 = 0.35;
 
 /// A cell blocks when any one of its spans stands in the body band. Spans above the head or under
 /// the step never join into a wall between them.
-fn wall_blocks(params: &OnFootParams, cell: &PilotCell, feet_y: f32) -> bool {
-    cell.spans().iter().any(|span| span_blocks(params, *span, feet_y))
+fn wall_blocks_with(height_m: f32, step_up_m: f32, cell: &PilotCell, feet_y: f32) -> bool {
+    cell.spans()
+        .iter()
+        .any(|span| span_blocks_with(height_m, step_up_m, *span, feet_y))
 }
 
-fn span_blocks(params: &OnFootParams, span: WallSpan, feet_y: f32) -> bool {
-    if span.hi <= feet_y + PILOT_STEP_M {
+fn span_blocks_with(height_m: f32, step_up_m: f32, span: WallSpan, feet_y: f32) -> bool {
+    if span.hi <= feet_y + step_up_m {
         return false;
     }
     // A 0.17 m sliver of a set-piece mesh 0.57 m over a tunnel ramp held a walker 2 cm over the step
     // for good. A lip that low is walked over.
-    if span.hi - span.lo < LIP_THICK_M && span.hi <= feet_y + PILOT_STEP_M + LIP_REACH_M {
+    if span.hi - span.lo < LIP_THICK_M && span.hi <= feet_y + step_up_m + LIP_REACH_M {
         return false;
     }
-    if span.lo >= feet_y + params.height_m {
+    if span.lo >= feet_y + height_m {
         return false;
     }
     if span.hi <= feet_y {
@@ -702,14 +1098,14 @@ fn span_blocks(params: &OnFootParams, span: WallSpan, feet_y: f32) -> bool {
     true
 }
 
-fn consider_support(best: &mut Option<f32>, top: f32, prev_y: f32) {
-    if top <= prev_y + PILOT_STEP_M + 0.02 {
+fn consider_support_with(best: &mut Option<f32>, top: f32, prev_y: f32, step_up_m: f32) {
+    if top <= prev_y + step_up_m + 0.02 {
         *best = Some(best.map(|had| det_max(had, top)).unwrap_or(top));
     }
 }
 
 /// Push `(x, z)` out of an AABB when the circle of `radius` overlaps it.
-fn push_circle_out(
+pub fn push_circle_out(
     x: f32,
     z: f32,
     min_x: f32,
@@ -849,6 +1245,19 @@ pub fn push_out_of_hull_box(
     half: [f32; 2],
     radius: f32,
 ) -> [f32; 2] {
+    push_out_of_hull_box_with_skin(feet_xz, center, yaw, half, radius, PILOT_SKIN_M)
+}
+
+/// Parameterized [`push_out_of_hull_box`] with caller-supplied `skin_m` (must be finite and
+/// non-negative; otherwise refuses the push under the same contract as [`push_out_of_hull_box`]).
+pub fn push_out_of_hull_box_with_skin(
+    feet_xz: [f32; 2],
+    center: [f32; 3],
+    yaw: f32,
+    half: [f32; 2],
+    radius: f32,
+    skin_m: f32,
+) -> [f32; 2] {
     let refused = || {
         let or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
         [
@@ -858,6 +1267,8 @@ pub fn push_out_of_hull_box(
     };
     if !feet_xz[0].is_finite()
         || !feet_xz[1].is_finite()
+        || !skin_m.is_finite()
+        || skin_m < 0.0
         || validate_hull_box(center, yaw, half, radius).is_err()
     {
         return refused();
@@ -868,7 +1279,7 @@ pub fn push_out_of_hull_box(
         det_clamp(local[1], -half[1], half[1]),
     ];
     let (dx, dz) = (local[0] - clamped[0], local[1] - clamped[1]);
-    let reach = radius + PILOT_SKIN_M;
+    let reach = radius + skin_m;
     let dist_squared = dx * dx + dz * dz;
     let dist = math::sqrt(dist_squared);
     let out = if dist > 0.0 {
@@ -942,6 +1353,33 @@ pub fn push_out_of_wall_ring(
     wall: f32,
     radius: f32,
 ) -> [f32; 2] {
+    push_out_of_wall_ring_with(
+        params.door_width_m,
+        PILOT_SKIN_M,
+        feet_xz,
+        center_xz,
+        yaw,
+        door,
+        wall,
+        radius,
+    )
+}
+
+/// Parameterized [`push_out_of_wall_ring`] with caller-supplied `door_width_m` and `skin_m`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit geometric parameters keep the wall-ring push stateless"
+)]
+pub fn push_out_of_wall_ring_with(
+    door_width_m: f32,
+    skin_m: f32,
+    feet_xz: [f32; 2],
+    center_xz: [f32; 2],
+    yaw: f32,
+    door: [f32; 2],
+    wall: f32,
+    radius: f32,
+) -> [f32; 2] {
     let dx = feet_xz[0] - center_xz[0];
     let dz = feet_xz[1] - center_xz[1];
     let s = math::sin(yaw);
@@ -953,7 +1391,7 @@ pub fn push_out_of_wall_ring(
     let outer = door_r + wall * 0.5;
     let inner = det_max(door_r - wall * 0.5, 0.0);
     let blocked_inner = det_max(inner - radius, 0.0);
-    let blocked_outer = outer + radius + PILOT_SKIN_M;
+    let blocked_outer = outer + radius + skin_m;
     if dist >= blocked_outer || dist <= blocked_inner {
         return feet_xz;
     }
@@ -962,7 +1400,7 @@ pub fn push_out_of_wall_ring(
     let dir_z = door[1] / door_len;
     let along = local_x * dir_x + local_z * dir_z;
     let across = (local_x * dir_z - local_z * dir_x).abs();
-    let half = params.door_width_m * 0.5 + radius;
+    let half = door_width_m * 0.5 + radius;
     if across <= half && along >= inner - 1.5 && along <= outer + 2.0 {
         return feet_xz;
     }
@@ -985,17 +1423,30 @@ pub fn push_out_of_wall_ring(
     ]
 }
 
-fn box_blocks(params: &OnFootParams, box_: &Blocker, feet_y: f32) -> bool {
+fn box_blocks_with(height_m: f32, step_up_m: f32, box_: &Blocker, feet_y: f32) -> bool {
     if box_.force_block {
-        return box_.max[1] > feet_y - 0.05 && box_.min[1] < feet_y + params.height_m;
+        return box_.max[1] > feet_y - 0.05 && box_.min[1] < feet_y + height_m;
     }
-    box_.max[1] > feet_y + PILOT_STEP_M && box_.min[1] < feet_y + params.height_m
+    box_.max[1] > feet_y + step_up_m && box_.min[1] < feet_y + height_m
 }
 
-fn box_hits(params: &OnFootParams, x: f32, z: f32, feet_y: f32, boxes: &[Blocker], radius: f32) -> bool {
-    let grow = radius + PILOT_SKIN_M;
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit geometric parameters avoid hidden defaults"
+)]
+fn box_hits_with(
+    height_m: f32,
+    skin_m: f32,
+    step_up_m: f32,
+    x: f32,
+    z: f32,
+    feet_y: f32,
+    boxes: &[Blocker],
+    radius: f32,
+) -> bool {
+    let grow = radius + skin_m;
     boxes.iter().any(|box_| {
-        box_blocks(params, box_, feet_y)
+        box_blocks_with(height_m, step_up_m, box_, feet_y)
             && x >= box_.min[0] - grow
             && x <= box_.max[0] + grow
             && z >= box_.min[2] - grow
@@ -1020,18 +1471,93 @@ pub fn slide_move(
     feet_y: f32,
     radius: f32,
 ) -> [f32; 2] {
+    slide_move_with(
+        params.height_m,
+        CELL_M,
+        PILOT_SKIN_M,
+        PILOT_STEP_M,
+        grid,
+        boxes,
+        from_x,
+        from_z,
+        to_x,
+        to_z,
+        feet_y,
+        radius,
+    )
+}
+
+/// Parameterized [`slide_move`] using explicit `height_m`, `cell_m`, `skin_m` and `step_up_m`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit geometric parameters avoid hidden defaults"
+)]
+pub fn slide_move_with(
+    height_m: f32,
+    cell_m: f32,
+    skin_m: f32,
+    step_up_m: f32,
+    grid: &PilotGrid,
+    boxes: &[Blocker],
+    from_x: f32,
+    from_z: f32,
+    to_x: f32,
+    to_z: f32,
+    feet_y: f32,
+    radius: f32,
+) -> [f32; 2] {
+    let mut scratch = Vec::new();
+    slide_move_with_scratch(
+        height_m,
+        cell_m,
+        skin_m,
+        step_up_m,
+        grid,
+        boxes,
+        from_x,
+        from_z,
+        to_x,
+        to_z,
+        feet_y,
+        radius,
+        &mut scratch,
+    )
+}
+
+/// Allocation-free [`slide_move_with`] using caller-provided `scratch`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper sharing the exact parameters of slide_move_with"
+)]
+pub(crate) fn slide_move_with_scratch(
+    height_m: f32,
+    cell_m: f32,
+    skin_m: f32,
+    step_up_m: f32,
+    grid: &PilotGrid,
+    boxes: &[Blocker],
+    from_x: f32,
+    from_z: f32,
+    to_x: f32,
+    to_z: f32,
+    feet_y: f32,
+    radius: f32,
+    scratch: &mut Vec<(i32, i32)>,
+) -> [f32; 2] {
     let blocked = |x: f32, z: f32| {
-        !grid
-            .blocking(params, x, z, radius + PILOT_SKIN_M, feet_y)
-            .is_empty()
-            || box_hits(params, x, z, feet_y, boxes, radius)
+        grid.has_blocking_with(height_m, cell_m, step_up_m, x, z, radius + skin_m, feet_y)
+            || box_hits_with(height_m, skin_m, step_up_m, x, z, feet_y, boxes, radius)
     };
     let dx = to_x - from_x;
     let dz = to_z - from_z;
     let len = math::sqrt(dx * dx + dz * dz);
     // The end of a long step can sit past a short piece. Sample the segment.
     // (Two lines: the integer `max` on its own line so the det-scan float hint does not read it as `f32::max`.)
-    let steps = (len / 0.2).ceil() as i32;
+    let steps = (len / 0.2).ceil();
+    if steps > MAX_SEGMENT_SAMPLES {
+        return [from_x, from_z];
+    }
+    let steps = steps as i32;
     let steps = steps.max(1);
     let (mut x, mut z) = if len < 1e-5 {
         (to_x, to_z)
@@ -1063,14 +1589,15 @@ pub fn slide_move(
     // Still overlapping at the start of the move (spawned inside a piece):
     // push out. The sweep above cannot, because every sample is blocked.
     if blocked(x, z) {
-        let slid = grid.slide(params, x, z, feet_y, radius);
+        let slid =
+            grid.slide_with_scratch(height_m, cell_m, skin_m, step_up_m, x, z, feet_y, radius, scratch);
         x = slid[0];
         z = slid[1];
-        let grow = radius + PILOT_SKIN_M;
+        let grow = radius + skin_m;
         for _ in 0..4 {
             let mut moved = false;
             for box_ in boxes {
-                if !box_blocks(params, box_, feet_y) {
+                if !box_blocks_with(height_m, step_up_m, box_, feet_y) {
                     continue;
                 }
                 let (nx, nz, hit) = push_circle_out(
@@ -1096,7 +1623,14 @@ pub fn slide_move(
     [x, z]
 }
 
-fn box_support(boxes: &[Blocker], x: f32, z: f32, prev_y: f32, radius: f32) -> Option<f32> {
+pub(crate) fn box_support_with(
+    boxes: &[Blocker],
+    step_up_m: f32,
+    x: f32,
+    z: f32,
+    prev_y: f32,
+    radius: f32,
+) -> Option<f32> {
     let mut best: Option<f32> = None;
     let grow = radius;
     for box_ in boxes {
@@ -1110,7 +1644,7 @@ fn box_support(boxes: &[Blocker], x: f32, z: f32, prev_y: f32, radius: f32) -> O
         {
             continue;
         }
-        consider_support(&mut best, box_.max[1], prev_y);
+        consider_support_with(&mut best, box_.max[1], prev_y, step_up_m);
     }
     best
 }
@@ -1126,10 +1660,48 @@ pub fn resolve_feet(
     boxes: &[Blocker],
     stick: bool,
 ) -> [f32; 3] {
+    resolve_feet_with(
+        params.height_m,
+        CELL_M,
+        PILOT_SKIN_M,
+        PILOT_STEP_M,
+        PILOT_STEP_DOWN_M,
+        params.capsule_radius_m,
+        feet,
+        delta_xz,
+        floor,
+        grid,
+        boxes,
+        stick,
+    )
+}
+
+/// Parameterized [`resolve_feet`] using explicit `height_m`, `cell_m`, `skin_m`, `step_up_m`,
+/// `step_down_m` and `radius`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit geometric parameters avoid hidden defaults"
+)]
+pub fn resolve_feet_with(
+    height_m: f32,
+    cell_m: f32,
+    skin_m: f32,
+    step_up_m: f32,
+    step_down_m: f32,
+    radius: f32,
+    feet: [f32; 3],
+    delta_xz: [f32; 2],
+    floor: impl Fn(f32, f32) -> f32,
+    grid: &PilotGrid,
+    boxes: &[Blocker],
+    stick: bool,
+) -> [f32; 3] {
     let prev_y = feet[1];
-    let radius = params.capsule_radius_m;
-    let slid = slide_move(
-        params,
+    let slid = slide_move_with(
+        height_m,
+        cell_m,
+        skin_m,
+        step_up_m,
         grid,
         boxes,
         feet[0],
@@ -1145,35 +1717,66 @@ pub fn resolve_feet(
     if !stick {
         return [x, prev_y, z];
     }
+    let y = resolve_feet_vertical_with(
+        cell_m,
+        step_up_m,
+        step_down_m,
+        radius,
+        x,
+        z,
+        prev_y,
+        ground,
+        grid,
+        boxes,
+    );
+    [x, y, z]
+}
+
+/// Vertical floor-stick portion of [`resolve_feet_with`] after horizontal sliding to `(x, z)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper sharing the exact parameters of resolve_feet_with"
+)]
+pub(crate) fn resolve_feet_vertical_with(
+    cell_m: f32,
+    step_up_m: f32,
+    step_down_m: f32,
+    radius: f32,
+    x: f32,
+    z: f32,
+    prev_y: f32,
+    ground: f32,
+    grid: &PilotGrid,
+    boxes: &[Blocker],
+) -> f32 {
     let mut support = ground;
-    if let Some(top) = grid.support(x, z, prev_y, radius)
-        && top >= support - PILOT_STEP_DOWN_M
+    if let Some(top) = grid.support_with(cell_m, step_up_m, x, z, prev_y, radius)
+        && top >= support - step_down_m
     {
         support = det_max(support, top);
     }
-    if let Some(top) = box_support(boxes, x, z, prev_y, radius) {
+    if let Some(top) = box_support_with(boxes, step_up_m, x, z, prev_y, radius) {
         support = det_max(support, top);
     }
     // Do not drop the body through a surface it was standing on or above.
-    if support < prev_y - PILOT_STEP_DOWN_M {
+    if support < prev_y - step_down_m {
         // Still accept the heightfield when it is the thing under them and they have not crossed a
         // higher deck. `support` was already maxed with decks in reach; a big drop means there is no
         // deck, so fall only as far as the step. The host's hover spring owns the rest of a fall.
         support = prev_y;
     }
-    if support > prev_y + PILOT_STEP_M {
+    if support > prev_y + step_up_m {
         support = prev_y;
     }
     // A floor the capsule has entered from above: stand on it.
-    if ground > prev_y && ground <= prev_y + PILOT_STEP_M {
+    if ground > prev_y && ground <= prev_y + step_up_m {
         support = det_max(support, ground);
     }
-    let y = if (prev_y - support).abs() <= det_max(PILOT_STEP_M, PILOT_STEP_DOWN_M) || support >= prev_y {
+    if (prev_y - support).abs() <= det_max(step_up_m, step_down_m) || support >= prev_y {
         support
     } else {
         prev_y
-    };
-    [x, y, z]
+    }
 }
 
 /// [`FloorQuery`] combining a base ground floor (`base_override` or [`CompatFloorQuery`]) with

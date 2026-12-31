@@ -34,25 +34,21 @@
 
 use std::path::PathBuf;
 
-use rapier3d::dynamics::{
-    IntegrationParameters, RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle as RapierBody,
-};
-use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
-use regia_physics::convert::{to_rapier_pose, to_rapier_vec3};
 use regia_physics::vehicle::{Vehicle, VehicleConfig, VehicleInput};
-use regia_physics::{CharacterBody, PhysicsSettings, PhysicsWorld, move_character};
+use regia_physics::{
+    BodyDescriptor, BodyHandle, CharacterBody, ColliderDescriptor, JointDescriptor, PhysicsWorld,
+    move_character,
+};
 use regia_test_utils::det_golden::{
     self, DetReport, DetRun, DetScenario, GoldenMode, REPORT_PREFIX, StateHasher, TickRate,
 };
-
 /// Steps of every scenario.
 const STEPS: u32 = 1200;
 /// Fixed step (60 Hz).
 const DT: f32 = 1.0 / 60.0;
 /// The engine's default gravity.
 const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
-
 /// Whether this build has rapier's `enhanced-determinism`.
 const FEATURE_ON: bool = cfg!(feature = "physics-cross-platform-determinism");
 /// Golden subdirectory of builds with the feature.
@@ -64,23 +60,18 @@ const DEFAULT_DIR: &str = "crossarch_default";
 /// 0-22), so each target is checked against its own recorded hash only. With the feature the
 /// goldens are the cross-platform pin and every target must also equal the reference.
 const PER_TARGET_PIN: bool = !FEATURE_ON;
-
 /// Name (and golden file stem) of the ray-cast car scenario. The backends steer differently: the
 /// `phys_v2` build pre-rotates the wheel axle with the deterministic kernel (ADR-15671) and the
 /// rapier backend steers through rapier's own trigonometry, so each keeps its own golden.
-#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 const RAY_CAR: &str = "rapier_ray_car";
-/// Name (and golden file stem) of the ray-cast car scenario on the rapier backend.
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-const RAY_CAR: &str = "rapier_ray_car_rapier_backend";
-
+/// Name (and golden file stem) of the character-controller course (ADR-15738).
+const KCC_COURSE: &str = "rapier_kcc_course";
 /// Prefix of the feature comparison line `the_feature_changes_the_digest_or_not` prints.
 const FEATURE_PREFIX: &str = "regia-rapier-feature ";
 /// Prefix of the field dump a diverged check prints (the fields at the first diverging step).
 const FIELDS_PREFIX: &str = "regia-rapier-fields ";
 /// Environment variable naming `<scenario>:<tick>` for `dump_fields_at` (a reference dump).
 const FIELDS_AT_ENV: &str = "REGIA_RAPIER_FIELDS_AT";
-
 /// Sine and cosine of 10 degrees (half of the ramp's 20 degree tilt), as literals.
 const SIN_10: f32 = 0.173_648_18;
 const COS_10: f32 = 0.984_807_7;
@@ -91,7 +82,6 @@ const COS_12_5: f32 = 0.976_296;
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
-
 /// xorshift64: seeded inputs from integer arithmetic only.
 struct XorShift(u64);
 
@@ -106,72 +96,29 @@ impl XorShift {
         self.0 ^= self.0 << 17;
         self.0
     }
-
     /// Uniform in `[lo, hi)`, from the top 24 bits (an exact `f32`).
     fn range(&mut self, lo: f32, hi: f32) -> f32 {
         let unit = (self.next() >> 40) as f32 / (1u64 << 24) as f32;
         lo + (hi - lo) * unit
     }
-
     /// One of `0..n`.
     fn pick(&mut self, n: u64) -> u64 {
         (self.next() >> 33) % n
     }
 }
 
-/// Steps the rapier world once, the way `step_physics` does with the default settings.
+/// Steps the rapier pipeline once with default solver settings to pin legacy cross-arch goldens.
 fn step_world(physics: &mut PhysicsWorld) {
-    let settings = PhysicsSettings::default();
-    let integration = IntegrationParameters {
-        dt: DT,
-        num_solver_iterations: settings.solver_iterations,
-        max_ccd_substeps: settings.ccd_substeps,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(GRAVITY),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    // ADR-16908: crossarch_golden pins legacy rapier pipeline digests until PHYS-DROPDEPS.
+    #[allow(deprecated)]
+    physics.step_rapier_simulation(GRAVITY, DT);
 }
-
 /// Inserts a body with one collider.
-fn add_body(
-    physics: &mut PhysicsWorld,
-    body: rapier3d::dynamics::RigidBody,
-    collider: ColliderBuilder,
-) -> RapierBody {
-    let handle = physics.bodies.insert(body);
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = physics;
-    colliders.insert_with_parent(collider.build(), handle, bodies);
+fn add_body(physics: &mut PhysicsWorld, body: &BodyDescriptor, collider: &ColliderDescriptor) -> BodyHandle {
+    let handle = physics.spawn_body(body);
+    physics.spawn_collider(collider, Some(handle));
     handle
 }
-
 /// A fixed box with `half` extents centred at `centre`, rotated by `rotation`.
 fn fixed_box(
     physics: &mut PhysicsWorld,
@@ -179,16 +126,13 @@ fn fixed_box(
     centre: Vec3,
     rotation: Quat,
     friction: f32,
-) -> RapierBody {
+) -> BodyHandle {
     add_body(
         physics,
-        RigidBodyBuilder::fixed()
-            .pose(to_rapier_pose(centre, rotation))
-            .build(),
-        ColliderBuilder::cuboid(half.x, half.y, half.z).friction(friction),
+        &BodyDescriptor::static_body().with_pose(centre, rotation),
+        &ColliderDescriptor::cuboid(half.x, half.y, half.z).with_friction(friction),
     )
 }
-
 /// A ground slab whose top face is y = 0.
 fn ground(physics: &mut PhysicsWorld, half_xz: f32) {
     fixed_box(
@@ -199,18 +143,19 @@ fn ground(physics: &mut PhysicsWorld, half_xz: f32) {
         0.8,
     );
 }
-
 /// Hashes the world: its `state_digest`, then every body's pose, velocities and sleep flag in
-/// rapier handle order, with named fields so a divergence report names the body and the field.
+/// handle order, with named fields so a divergence report names the body and the field.
 fn hash_world(physics: &PhysicsWorld, h: &mut StateHasher) {
     h.u64("state_digest", physics.state_digest());
-    for (handle, body) in physics.bodies.iter() {
+    for handle in physics.body_handles() {
+        let Some(body) = physics.body_snapshot(handle) else {
+            continue;
+        };
         let (index, generation) = handle.into_raw_parts();
         h.item("body", index);
         h.u32("generation", generation);
-        let pose = body.position();
-        let (t, r) = (pose.translation, pose.rotation);
-        let (v, w) = (body.linvel(), body.angvel());
+        let (t, r) = (body.translation, body.rotation);
+        let (v, w) = (body.linear_velocity, body.angular_velocity);
         h.f32("pos_x", t.x);
         h.f32("pos_y", t.y);
         h.f32("pos_z", t.z);
@@ -224,14 +169,13 @@ fn hash_world(physics: &PhysicsWorld, h: &mut StateHasher) {
         h.f32("angvel_x", w.x);
         h.f32("angvel_y", w.y);
         h.f32("angvel_z", w.z);
-        h.bool("sleeping", body.is_sleeping());
+        h.bool("sleeping", body.sleeping);
     }
 }
 
 // ---------------------------------------------------------------------------
 // rapier_stack_50
 // ---------------------------------------------------------------------------
-
 /// 50 boxes (five columns of ten, seeded sub-centimetre offsets) settling on the ground.
 struct Stack50 {
     physics: PhysicsWorld,
@@ -267,12 +211,10 @@ impl DetScenario for Stack50 {
                 let y = half + f32::from(row) * (2.0 * half + 0.002);
                 add_body(
                     &mut physics,
-                    RigidBodyBuilder::dynamic()
-                        .translation(to_rapier_vec3(Vec3::new(x, y, z)))
-                        .build(),
-                    ColliderBuilder::cuboid(half, half, half)
-                        .friction(0.6)
-                        .density(1.0),
+                    &BodyDescriptor::dynamic().with_translation(Vec3::new(x, y, z)),
+                    &ColliderDescriptor::cuboid(half, half, half)
+                        .with_friction(0.6)
+                        .with_density(1.0),
                 );
             }
         }
@@ -289,7 +231,6 @@ impl DetScenario for Stack50 {
 // ---------------------------------------------------------------------------
 // rapier_ramp_slide
 // ---------------------------------------------------------------------------
-
 /// Six boxes and six capsules, each with its own friction, dropped on a 20 degree ramp that
 /// runs down towards +x onto the ground and a wall.
 struct RampSlide {
@@ -340,22 +281,18 @@ impl DetScenario for RampSlide {
             let x = -4.5 + rng.range(0.0, 0.5);
             add_body(
                 &mut physics,
-                RigidBodyBuilder::dynamic()
-                    .translation(to_rapier_vec3(Vec3::new(x, 5.6, lane)))
-                    .build(),
-                ColliderBuilder::cuboid(0.2, 0.15, 0.25)
-                    .friction(friction)
-                    .density(1.0),
+                &BodyDescriptor::dynamic().with_translation(Vec3::new(x, 5.6, lane)),
+                &ColliderDescriptor::cuboid(0.2, 0.15, 0.25)
+                    .with_friction(friction)
+                    .with_density(1.0),
             );
             let x = -2.5 + rng.range(0.0, 0.5);
             add_body(
                 &mut physics,
-                RigidBodyBuilder::dynamic()
-                    .translation(to_rapier_vec3(Vec3::new(x, 5.0, lane + 0.3)))
-                    .build(),
-                ColliderBuilder::capsule_y(0.2, 0.12)
-                    .friction(friction)
-                    .density(1.0),
+                &BodyDescriptor::dynamic().with_translation(Vec3::new(x, 5.0, lane + 0.3)),
+                &ColliderDescriptor::capsule_y(0.2, 0.12)
+                    .with_friction(friction)
+                    .with_density(1.0),
             );
         }
         self.physics = physics;
@@ -371,7 +308,6 @@ impl DetScenario for RampSlide {
 // ---------------------------------------------------------------------------
 // rapier_chain_joints
 // ---------------------------------------------------------------------------
-
 /// A 20-link chain on revolute joints (axis z) from a fixed anchor, starting horizontal, every
 /// odd joint limited to +-1 rad, swinging down against a fixed block.
 struct ChainJoints {
@@ -403,10 +339,8 @@ impl DetScenario for ChainJoints {
         let anchor_y = 12.0;
         let anchor = add_body(
             &mut physics,
-            RigidBodyBuilder::fixed()
-                .translation(to_rapier_vec3(Vec3::new(0.0, anchor_y, 0.0)))
-                .build(),
-            ColliderBuilder::cuboid(0.1, 0.1, 0.1),
+            &BodyDescriptor::static_body().with_translation(Vec3::new(0.0, anchor_y, 0.0)),
+            &ColliderDescriptor::cuboid(0.1, 0.1, 0.1),
         );
         // A block the chain swings into.
         fixed_box(
@@ -424,22 +358,21 @@ impl DetScenario for ChainJoints {
             let z = rng.range(-0.001, 0.001);
             let link = add_body(
                 &mut physics,
-                RigidBodyBuilder::dynamic()
-                    .translation(to_rapier_vec3(Vec3::new(x, anchor_y, z)))
-                    .angular_damping(0.05)
-                    .build(),
-                ColliderBuilder::cuboid(half_len, 0.06, 0.06)
-                    .friction(0.4)
-                    .density(2.0),
+                &BodyDescriptor::dynamic()
+                    .with_translation(Vec3::new(x, anchor_y, z))
+                    .with_damping(0.0, 0.05),
+                &ColliderDescriptor::cuboid(half_len, 0.06, 0.06)
+                    .with_friction(0.4)
+                    .with_density(2.0),
             );
-            let mut joint = RevoluteJointBuilder::new(to_rapier_vec3(Vec3::Z))
-                .local_anchor1(to_rapier_vec3(Vec3::new(previous_half, 0.0, 0.0)))
-                .local_anchor2(to_rapier_vec3(Vec3::new(-half_len, 0.0, 0.0)))
-                .contacts_enabled(false);
-            if i % 2 == 1 {
-                joint = joint.limits([-1.0, 1.0]);
+            let joint = if i % 2 == 1 {
+                JointDescriptor::revolute_limited(Vec3::Z, -1.0, 1.0)
+            } else {
+                JointDescriptor::revolute(Vec3::Z)
             }
-            physics.impulse_joints.insert(previous, link, joint, true);
+            .with_anchors(Vec3::new(previous_half, 0.0, 0.0), Vec3::new(-half_len, 0.0, 0.0))
+            .with_contacts_enabled(false);
+            physics.create_joint(previous, link, &joint);
             previous = link;
             previous_half = half_len;
         }
@@ -459,7 +392,6 @@ impl DetScenario for ChainJoints {
 
 const KCC_RADIUS: f32 = 0.3;
 const KCC_HALF_HEIGHT: f32 = 0.6;
-
 /// The rapier character controller (`regia_physics::move_character`) walking a course: up six
 /// 15 cm stairs, along a platform, off its edge (a fall and a landing), through three dynamic
 /// boxes it pushes, and up a 25 degree slope.
@@ -485,7 +417,6 @@ impl KccCourse {
             speed: 0.0,
         }
     }
-
     /// The walking direction of a tick: +x up the stairs and along the platform, then +z off
     /// its edge and through the boxes, then -x up the slope.
     fn heading(tick: u32) -> Vec3 {
@@ -499,7 +430,7 @@ impl KccCourse {
 
 impl DetScenario for KccCourse {
     fn name(&self) -> &str {
-        "rapier_kcc_course"
+        KCC_COURSE
     }
     fn planted(&self) -> bool {
         PER_TARGET_PIN
@@ -536,10 +467,10 @@ impl DetScenario for KccCourse {
             let z = 3.0 + 1.2 * f32::from(i);
             add_body(
                 &mut physics,
-                RigidBodyBuilder::dynamic()
-                    .translation(to_rapier_vec3(Vec3::new(6.4 + rng.range(-0.1, 0.1), 0.3, z)))
-                    .build(),
-                ColliderBuilder::cuboid(0.3, 0.3, 0.3).friction(0.5).density(1.0),
+                &BodyDescriptor::dynamic().with_translation(Vec3::new(6.4 + rng.range(-0.1, 0.1), 0.3, z)),
+                &ColliderDescriptor::cuboid(0.3, 0.3, 0.3)
+                    .with_friction(0.5)
+                    .with_density(1.0),
             );
         }
         // A 25 degree slope rising towards -x (rotation about z by -25 degrees).
@@ -602,7 +533,6 @@ impl DetScenario for KccCourse {
 // ---------------------------------------------------------------------------
 // rapier_ray_car
 // ---------------------------------------------------------------------------
-
 /// The engine's default ray-cast car at a fifth of full throttle over a 180 m strip of 6 cm bumps,
 /// with seeded small steering that changes every 90 steps, then braking to a stop.
 struct RayCar {
@@ -687,7 +617,6 @@ impl DetScenario for RayCar {
 // ---------------------------------------------------------------------------
 // The checks
 // ---------------------------------------------------------------------------
-
 /// The five scenarios, freshly constructed.
 fn scenarios() -> Vec<Box<dyn DetScenario>> {
     vec![
@@ -702,7 +631,6 @@ fn scenarios() -> Vec<Box<dyn DetScenario>> {
 fn scenario_named(name: &str) -> Option<Box<dyn DetScenario>> {
     scenarios().into_iter().find(|s| s.name() == name)
 }
-
 /// The directory holding both golden subdirectories.
 fn golden_root() -> PathBuf {
     match std::env::var_os(det_golden::GOLDEN_DIR_ENV) {
@@ -710,7 +638,6 @@ fn golden_root() -> PathBuf {
         _ => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("goldens"),
     }
 }
-
 /// This build's golden directory and the other configuration's.
 fn golden_dirs() -> (PathBuf, PathBuf) {
     let root = golden_root();
@@ -720,7 +647,6 @@ fn golden_dirs() -> (PathBuf, PathBuf) {
         (root.join(DEFAULT_DIR), root.join(FEATURE_DIR))
     }
 }
-
 /// Prints the logged fields of `scenario` after `tick` as one JSON line.
 fn print_fields(scenario: &mut dyn DetScenario, tick: u32) {
     let run = scenario.default_run();
@@ -739,7 +665,6 @@ fn print_fields(scenario: &mut dyn DetScenario, tick: u32) {
         body.join(",")
     );
 }
-
 /// Checks one scenario against this build's golden, printing the report line, and the fields at
 /// the first diverging step when it diverged.
 fn check(name: &str) -> DetReport {
@@ -759,32 +684,26 @@ fn assert_matches(name: &str) {
     let report = check(name);
     assert!(report.passed(), "{report:?}");
 }
-
 #[test]
 fn rapier_stack_50_matches_its_golden() {
     assert_matches("rapier_stack_50");
 }
-
 #[test]
 fn rapier_ramp_slide_matches_its_golden() {
     assert_matches("rapier_ramp_slide");
 }
-
 #[test]
 fn rapier_chain_joints_matches_its_golden() {
     assert_matches("rapier_chain_joints");
 }
-
 #[test]
 fn rapier_kcc_course_matches_its_golden() {
-    assert_matches("rapier_kcc_course");
+    assert_matches(KCC_COURSE);
 }
-
 #[test]
 fn rapier_ray_car_matches_its_golden() {
     assert_matches(RAY_CAR);
 }
-
 /// Records, without asserting, whether this build's bits differ from the other configuration's
 /// golden on this target: built without the feature it says what `enhanced-determinism` changes.
 #[test]
@@ -823,7 +742,6 @@ fn the_feature_changes_the_digest_or_not() {
         );
     }
 }
-
 /// Prints the fields of `<scenario>:<tick>` from `REGIA_RAPIER_FIELDS_AT` (the reference side of
 /// a cross-target field comparison). Ignored: run it by name.
 #[test]
@@ -840,7 +758,6 @@ fn dump_fields_at() {
     };
     print_fields(scenario.as_mut(), tick);
 }
-
 /// The setup is stable within one process: two records of every scenario agree (a scenario that
 /// read uninitialized or process-dependent state would fail here before any cross-target run).
 #[test]
@@ -853,7 +770,6 @@ fn every_scenario_repeats_within_a_process() {
         assert_eq!(a.tick_hashes, b.tick_hashes, "{}", scenario.name());
     }
 }
-
 /// Each scene does what its row says, so a stable hash cannot hide a degenerate scene: the stack
 /// comes to rest, ramp bodies slide off the ramp, the chain swings down, the character climbs the
 /// stairs and moves along the course, and the car spawns, drives and stops.
@@ -868,13 +784,11 @@ fn every_scenario_moves_as_described() {
     }
     fn dynamic_positions(physics: &PhysicsWorld) -> Vec<Vec3> {
         physics
-            .bodies
-            .iter()
-            .filter(|(_, b)| b.is_dynamic())
-            .map(|(_, b)| {
-                let t = b.position().translation;
-                Vec3::new(t.x, t.y, t.z)
-            })
+            .body_handles()
+            .into_iter()
+            .filter_map(|h| physics.body_snapshot(h))
+            .filter(|b| b.is_dynamic())
+            .map(|b| b.translation)
             .collect()
     }
 
@@ -884,9 +798,10 @@ fn every_scenario_moves_as_described() {
     assert_eq!(positions.len(), 50);
     let resting = stack
         .physics
-        .bodies
-        .iter()
-        .filter(|(_, b)| b.is_dynamic() && b.linvel().length() < 0.05)
+        .body_handles()
+        .into_iter()
+        .filter_map(|h| stack.physics.body_snapshot(h))
+        .filter(|b| b.is_dynamic() && b.linear_velocity.length() < 0.05)
         .count();
     assert!(resting >= 45, "the stack settles: {resting} of 50 at rest");
 
@@ -927,17 +842,17 @@ fn every_scenario_moves_as_described() {
     let Some(vehicle) = car.car.as_ref() else {
         panic!("the car spawned");
     };
-    let Some(chassis) = car.physics.bodies.get(vehicle.chassis().to_handle()) else {
+    let Some(chassis) = car.physics.body_snapshot(vehicle.chassis()) else {
         panic!("the chassis exists");
     };
-    let t = chassis.position().translation;
+    let t = chassis.translation;
     assert!(
         t.z < -20.0 && t.z > -186.0 && t.x.abs() < 40.0 && t.y > 0.0,
         "the car drives over the bumps: {t:?}"
     );
     assert!(
-        chassis.linvel().length() < 0.5,
+        chassis.linear_velocity.length() < 0.5,
         "the car has braked: {:?}",
-        chassis.linvel()
+        chassis.linear_velocity
     );
 }

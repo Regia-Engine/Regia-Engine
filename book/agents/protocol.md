@@ -22,6 +22,21 @@ Where the folder is, first match wins:
 3. With no project, the per-user data folder, beside the session logs (`agent/` next to `logs/`;
    on Linux `~/.local/share/RegiaEngine/<app>/agent/`).
 
+A second process that starts its agent server in that same folder, with `REGIA_AGENT_DIR` unset,
+logs a warning naming both process ids and that variable when `endpoint.json` already names a
+live process. `agent.hello` then includes `endpoint_conflict` (`{ "pid": <other>, "started_unix_ms": <time> }`). The field
+is absent when this process did not observe a collision. The new process still replaces
+`endpoint.json`. Set `REGIA_AGENT_DIR` so each process has its own folder. A session and
+`regia test fleet` do that for every process they start.
+
+The port is random. `REGIA_AGENT_PORT=PORT` names it (0 takes any free port), and the app then also prints
+its `url` and the path of `endpoint.json` in one stdout line
+([Agent transport limits](transport-limits.md#naming-the-port)).
+
+In a release build `agent.hello` also includes `snapshot_tag`, the tag the engine was released with, such as
+`"2026.12.24"` (ADR-16875). It names the exact release; `engine_version` only orders two builds. The field is absent
+in a build from source.
+
 Permissions (`.regia/agent.toml`) come from the project; with no project the defaults apply, also
 when `REGIA_AGENT_DIR` names the folder.
 
@@ -64,17 +79,19 @@ same table. Topic pages (also bundled as `agent.guide`): **[scene](scene.md)** �
 | Scene | `scene.query_entities` (`query_entities`), `scene.get_entity` (`get_entity`), `scene.set_property` (`set_property`), `scene.spawn` (`spawn`), `scene.spawn_primitive` (`spawn_primitive`), `scene.despawn` (`despawn`), `scene.duplicate` (`duplicate`), `scene.reparent` (`reparent`), `scene.add_component` (`add_component`), `scene.remove_component` (`remove_component`), `scene.apply_edits` (`apply_edits`), `scene.serialize` (`serialize_scene`) | Find, inspect and edit entities through reflection |
 | Assets | `assets.list` (`list_assets`), `assets.describe` (`describe_asset`), `assets.load` (`load_asset`), `assets.reload` (`reload_asset`), `assets.skin_check` (`skin_check`), `assets.status` (`asset_status`), `assets.load_progress` (`load_progress`), `assets.watch_status` (`asset_watch_status`), `assets.texture_memory` (`texture_memory`) | The running AssetServer's manifest and load state; load-set residency; live reload status; texture memory against the budget |
 | Seeing | `seeing.screenshot` (`screenshot`), `seeing.capture_sequence` (`capture_sequence`), `seeing.contact_sheet` (`contact_sheet`), `seeing.compare_images` (`compare_images`), `seeing.reference_trace` (`reference_trace`), `seeing.compare` (`compare`), `seeing.pick_entity` (`pick_entity`), `seeing.memory_report` (`memory_report`) | Screenshots, strips, orbit sheets, SSIM + diff, reference traces and FLIP scoring, GPU memory by category |
-| Render | `render.boot_timeline` (`boot_timeline`), `render.pipeline_warm` (`pipeline_warm`), `render.memory_budget` (`memory_budget`), `render.camera_cut` (`render_camera_cut`), `render.out_start` / `render.out_progress` / `render.out_cancel` (`render_out_start` / `render_out_progress` / `render_out_cancel`), `render.out_job` (`render_out_job`), `render.sequence` (`render_sequence`), `camera.set_path` (`camera_set_path`), `camera.raycast` (`camera_raycast`) | Boot timeline, pipeline warm-up per tier and the persistent cache, memory budget and preload admission, camera cuts ([camera cuts](camera-cuts.md)), offline fixed-dt render-out ([render-out](render-out.md)), render jobs from a shot list or sequence ([render jobs](render-jobs.md)), camera paths, shot sequences and screen raycasts ([camera paths](camera-paths.md)) |
+| Render | `render.boot_timeline` (`boot_timeline`), `render.pipeline_warm` (`pipeline_warm`), `render.memory_budget` (`memory_budget`), `render.camera_cut` (`render_camera_cut`), `render.out_start` / `render.out_progress` / `render.out_cancel` (`render_out_start` / `render_out_progress` / `render_out_cancel`), `render.out_job` (`render_out_job`), `render.scene` (`render_scene`), `render.sequence` (`render_sequence`), `camera.set_path` (`camera_set_path`), `camera.raycast` (`camera_raycast`) | Boot timeline, pipeline warm-up per tier and the persistent cache, memory budget and preload admission, camera cuts ([camera cuts](camera-cuts.md)), offline fixed-dt render-out ([render-out](render-out.md)), render jobs from a shot list or sequence ([render jobs](render-jobs.md)), a camera move through a scene ([scene render](scene-render.md)), camera paths, shot sequences and screen raycasts ([camera paths](camera-paths.md)) |
 | Play & test | `play.pause` / `play.resume` (`pause` / `resume`), `play.step` (`step`), `play.set_time_scale` (`set_time_scale`), `play.inject_input` (`inject_input`), `play.wait_until` (`wait_until`), `play.expect` (`expect`), `play.get_diagnostics` (`get_diagnostics`) | Deterministic play, input injection, predicates and assertions |
 | Logs & events | `logs.read` (`read_logs`), `events.list` (`list_events`), `events.read` (`read_events`), `diagnostics.crash_reports` (`crash_reports`), `feedback.capture` (`feedback_capture`), `feedback.list` (`feedback_list`), `telemetry.get_last_summary` (`telemetry_get_last_summary`), `telemetry.live` (`telemetry_live`) | Log ring and tapped engine messages, both with cursors, the local crash reports, feedback bundles, the last telemetry summary and the newest frame's live signals ([telemetry](telemetry.md)) |
 | Framework | `scripts.list`, `scripts.get`, `camera.get`, `camera.set_mode`, `settings.get`, `settings.set`, `level.get_look`, `level.set_look`, `sim.counters`, `sim.check_framerate_independence` | Presentation scripts, camera rigs, live settings, partner sim-bridge counters |
 | Gameplay | `players.list` (`players_list`), `players.get` (`players_get`), `scene.possess` (`possess`), `save.save` (`save_game`), `save.load` (`load_game`), `save.list_slots` (`list_save_slots`) | Who is playing, what they possess, save slots and round trips — see [gameplay](gameplay.md) |
 | Terrain | `terrain.scatter` (`terrain_scatter`), `terrain.set_scatter` (`terrain_set_scatter`), `terrain.stroke` (`terrain_stroke`) | Rock / prop scatter counts and toggles — see [terrain scatter](terrain-scatter.md); sculpt and paint brush strokes — see [terrain editing](terrain-editing.md) |
 | Renderer | `render.set_contact_shadows` (`render_set_contact_shadows`), `render.set_reflection_occlusion` (`render_set_reflection_occlusion`), `render.set_near_sun_shadow` (`render_set_near_sun_shadow`) | Screen-space contact shadows on/off — see [contact shadows](contact-shadows.md); reflection occlusion on/off — see [reflection occlusion](reflection-occlusion.md); near sun tile edge — see [near sun shadow](near-sun-shadow.md) |
+| Mesh blend | `render.set_mesh_blend` (`render_set_mesh_blend`) | Screen-space blend across mesh seams — see [mesh blend](mesh-blend.md). `F0002` when `enabled` is missing or not a boolean; `F0003` when the app has no `RenderSettings` |
 
 MCP resources (§ 3.8): `regia://project`, `regia://scene/current` (RON), `regia://types/{path}`,
 `regia://assets/{id}`, `regia://logs/recent`, `regia://guide/{topic}`,
-`regia://protocol/schema.json`. URIs with the scheme from before the rename still resolve, to the
+`regia://protocol/schema.json`, and `regia://documents/{id}` for each document open in the editor
+([Open documents](agent-resources.md)). URIs with the scheme from before the rename still resolve, to the
 same calls, for one release (see [Renaming to Regia Engine](../user-guide/rename-regia.md)).
 
 Entity ids are numbers; take them from `scene.query_entities`. Component and type names are the short
@@ -113,8 +130,9 @@ is not registered. `types.list` shows the full path that selects one type.
 
 ## Errors
 
-Errors are JSON-RPC errors with a stable Regia Engine code in `error.data.code` and a fix in
-`error.data.hint`; `errors.explain` returns the long form.
+Errors are JSON-RPC errors with a stable code in `error.data.error_code` and a fix in
+`error.data.hint`; `errors.explain` returns the long form. `error.data.code` holds the engine-wide code
+below or the method's own. [Error codes](error-codes.md) describes the fields and the table.
 
 | Code | JSON-RPC | Meaning |
 |---|---|---|
@@ -126,18 +144,19 @@ Errors are JSON-RPC errors with a stable Regia Engine code in `error.data.code` 
 | F0007 | -32003 | More mutating calls in a second than the project allows (default 50) |
 | F0008 | -32601 | Unknown method (the message lists the available ones) |
 | F0009 | -32600 | A `play.step` is already running |
-| F0010 / F0011 | -32004 | Screenshot target or renderer not available |
+| F0010 / F0011 | -32004 | Screenshot target or renderer not available (`F0010` is kept in the table; no call returns it) |
 | F0012 | -32005 | Permission denied — see [safety](safety.md) |
 | F0013 | -32004 | The engine feature the method needs is not present (the hint names it) |
 | F0014 | -32602 | A `wait_until`/`expect` condition is malformed |
 | F0015 | -32004 | A multi-frame capture produced no frames |
 | F0016 | -32001 | The asset server is not running or the asset is unknown |
-| F0017 | -32600 | A `play.hitch_report` is already running |
+| F0017 | -32600 | A `play.hitch_report` or `play.replay_budget` is already running, or the game is recording input |
 | F0018 | -32600 | A render-out is running (a second start, or a `play.*` clock control) |
 | F0019 | -32004 | The movie format needs `ffmpeg` and none is on `PATH` |
 | `too_many_pending` | -32600 | A deferred method's pending list is full (64 `play.wait_until`, 8 multi-frame captures, 2 running `seeing.reference_trace` jobs) |
 | `stage_changed` | -32600 | The stage changed while `play.step` was running; `data.frames_left` frames did not run, and the connection stays open (ADR-11635) |
 | `request_too_large` | -32600 | The request would take more than 128 MiB once parsed (32 bytes per JSON value plus every string's bytes); refused before it is built, with a null id |
+| `json_too_deep` | -32700 | The request opens more than 127 arrays and objects at once; refused before it is parsed, with a null id |
 
 The UI methods also answer lowercase codes (`unknown_entity`, `not_a_list`, `bad_ease`, ...); each is listed
 on its method's page and in `agent.schema`, and `errors.explain` knows every one. A mistyped method name answers
@@ -157,7 +176,9 @@ on its method's page and in `agent.schema`, and `errors.explain` knows every one
 ## Limits (ADR-340)
 
 At most 16 connections are open at once and requests queue in a bounded inbox; WebSocket messages over 32 MiB are
-refused. A connection has 10 s to finish the WebSocket handshake (a silent socket gives its slot back), and at most 8 of
+refused. A connection has 2 s and 1 MiB to finish the WebSocket handshake (a silent socket gives its slot back; see
+[When the app does not answer](liveness.md)), 60 s to send one request whole, 60 s to take a reply, and is closed after
+30 minutes without a request ([Agent transport limits](transport-limits.md), ADR-16022). At most 8 of
 its notifications (requests without `id`) wait for the engine at once; past that it reads the next frame once the oldest
 is handled. The audit log keeps at most 128 bytes of a method name and 256 bytes of the `agent.hello` `client` and
 `model` (ADR-1769). The mutating-call rate limit is a sliding one-second window. A sequence holds at most 256 shots and 4096

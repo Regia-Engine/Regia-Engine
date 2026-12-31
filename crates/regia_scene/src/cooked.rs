@@ -388,7 +388,16 @@ impl CookedScene {
                     Ok(spawned) => {
                         result.entities += spawned.entities_spawned;
                         result.warnings.extend(spawned.warnings);
-                        prefab_entities.extend(spawned.locals.values().copied());
+                        // Walked, not taken from `locals`: that map holds one entity per local id, so
+                        // it misses all but one copy of a prefab nested twice and the inside of added
+                        // children. The rows are not linked yet, so all below the row is the instance.
+                        let mut stack: Vec<Entity> = vec![*entity_id];
+                        while let Some(above) = stack.pop() {
+                            if let Some(children) = world.get::<Children>(above) {
+                                prefab_entities.extend(children.iter());
+                                stack.extend(children.iter());
+                            }
+                        }
                         prefab_locals.extend(
                             spawned
                                 .locals

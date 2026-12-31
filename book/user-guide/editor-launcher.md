@@ -12,9 +12,9 @@ $ regia editor install-launcher --uninstall  # remove it again
 
 It installs for your user only and never asks for administrator rights. The launcher starts the
 editor binary that `regia editor` would run: `--editor-bin FILE`, else `REGIA_EDITOR`, else
-`regia-editor` next to `regia`, else the first one on `PATH`. Build a release editor first
-(`cargo build --release -p regia_editor`) and point the launcher at it; run the command again
-after you move the binary. `regia doctor` lists the launcher (`editor_launcher_missing` when there
+`regia-editor` next to `regia`, else the first one on `PATH`. A [downloaded editor](../start/install.md#download-the-ready-made-programs) works as it is. From
+source, build a release editor first (`cargo build --release -p regia_editor`) and point the launcher at
+it. Run the command again after you move the binary. `regia doctor` lists the launcher (`editor_launcher_missing` when there
 is none).
 
 ## Linux
@@ -57,9 +57,9 @@ The command builds `~/Applications/Regia Editor.app`: an `Info.plist` (bundle id
 `com.piercingxx.regia.editor`, macOS 13 or later), the icon (`regia-editor.icns`) and a small start
 script that runs your editor binary. Launchpad, Spotlight and Finder show it with the icon.
 
-The app is not signed. The first time, open `~/Applications` in Finder, right-click **Regia
-Editor** and choose **Open**, then **Open** again in the dialog. After that it starts like any
-other app. `--uninstall` removes the bundle, and only a bundle this command made (one whose
+The app is not signed. The first time, open it from `~/Applications` and dismiss the warning, then
+open **System Settings ▸ Privacy & Security**, scroll down to the message about Regia Editor and select
+**Open Anyway**. After that it starts like any other app. `--uninstall` removes the bundle, and only a bundle this command made (one whose
 `Info.plist` names the bundle id above).
 
 ## Changing the icon

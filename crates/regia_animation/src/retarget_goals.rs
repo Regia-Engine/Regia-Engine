@@ -281,7 +281,7 @@ pub(crate) struct GoalFrames {
 }
 
 /// Reused buffers of the goal solve.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GoalScratch {
     globals: Vec<Mat4>,
 }
@@ -385,9 +385,37 @@ impl Retargeter {
         frames
     }
 
+    /// The goal of `chain` for one source pose, before any contact is held: the source end's
+    /// position, scaled. `joint_scale` as in [`Self::goal_frames`].
+    pub(crate) fn free_goal(
+        &self,
+        chain: &GoalChain,
+        source_globals: &[Mat4],
+        joint_scale: Option<(usize, f32)>,
+    ) -> Vec3 {
+        let at = |globals: &[Mat4], j: u32| {
+            let p = globals.get(j as usize).map_or(Vec3::ZERO, |m| position_of(*m));
+            if p.is_finite() { p } else { Vec3::ZERO }
+        };
+        let extra = joint_scale.map_or(Vec3::ZERO, |(joint, k)| {
+            let source = self.source_of.get(joint).copied().flatten();
+            source.map_or(Vec3::ZERO, |s| at(source_globals, s) - at(&self.source_bind, s))
+                * (k - self.scale())
+        });
+        let mut goal = self.facing * (at(source_globals, chain.source_end) * self.scale() + extra);
+        goal.y += chain.height_fix;
+        goal
+    }
+
     /// The planted label of source joint `joint` per frame: the clip's contact curve for it
     /// when it has one, else the contact labels of `track` (its object-space positions).
-    fn source_labels(&self, clip: &AnimationClip, times: &[f32], joint: u32, track: &[Vec3]) -> Vec<bool> {
+    pub(crate) fn source_labels(
+        &self,
+        clip: &AnimationClip,
+        times: &[f32],
+        joint: u32,
+        track: &[Vec3],
+    ) -> Vec<bool> {
         let name = self
             .source
             .joint_names
@@ -433,40 +461,53 @@ impl Retargeter {
                 continue;
             };
             let tip = chain.target.tip as usize;
-            if tip >= pose.len() {
+            if tip >= pose.len() || tip >= self.target.len() {
                 continue;
             }
-            self.target.globals_into(pose, None, &mut scratch.globals);
-            let Some(&tip_global) = scratch.globals.get(tip) else {
-                continue;
-            };
-            let end_rotation = rotation_of(tip_global);
-            solve_two_bone_into(
+            solve_keeping_end(
                 &self.target,
                 pose,
                 &chain.target,
                 target,
-                None,
                 chain.weight,
                 &mut scratch.globals,
             );
-            // Keep the end's object-space rotation. The solve turned its parents. The
-            // local equals that rotation only against the tip's real parent: a twist
-            // between the lower joint and the end is not the mid joint, and writing
-            // against the mid rolls the end by the twist again. The reach is the
-            // solved tip position; this write does not move it.
-            self.target.globals_into(pose, None, &mut scratch.globals);
-            let parent_rotation = match self.target.parent_of(tip) {
-                Some(parent) => scratch.globals.get(parent).copied().map(rotation_of),
-                None => Some(Quat::IDENTITY),
-            };
-            if let Some(parent_rotation) = parent_rotation {
-                let local = (parent_rotation.inverse() * end_rotation).normalize();
-                if local.is_finite() && end_rotation.is_finite() {
-                    pose.rotations[tip] = local;
-                }
-            }
             residuals[k] = (position_of(scratch.globals[tip]) - target).length();
+        }
+    }
+}
+
+/// Put the end of `chain` on `target` (object space) with the two-bone solver, keeping the bend
+/// plane and the end's object-space rotation. `globals` holds the solved pose's object-space
+/// transforms afterwards. A chain outside the pose is left alone.
+pub(crate) fn solve_keeping_end(
+    skeleton: &Skeleton,
+    pose: &mut Pose,
+    chain: &IkChain,
+    target: Vec3,
+    weight: f32,
+    globals: &mut Vec<Mat4>,
+) {
+    let tip = chain.tip as usize;
+    skeleton.globals_into(pose, None, globals);
+    let Some(&tip_global) = globals.get(tip).filter(|_| tip < pose.len()) else {
+        return;
+    };
+    let end_rotation = rotation_of(tip_global);
+    solve_two_bone_into(skeleton, pose, chain, target, None, weight, globals);
+    // The solve turned the end's parents. The local equals the kept rotation only against the
+    // tip's real parent: a twist between the lower joint and the end is not the mid joint, and
+    // writing against the mid rolls the end by the twist again. The reach is the solved tip
+    // position; this write does not move it.
+    skeleton.globals_into(pose, None, globals);
+    let parent_rotation = match skeleton.parent_of(tip) {
+        Some(parent) => globals.get(parent).copied().map(rotation_of),
+        None => Some(Quat::IDENTITY),
+    };
+    if let Some(parent_rotation) = parent_rotation {
+        let local = (parent_rotation.inverse() * end_rotation).normalize();
+        if local.is_finite() && end_rotation.is_finite() {
+            pose.rotations[tip] = local;
         }
     }
 }

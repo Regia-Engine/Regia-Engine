@@ -74,6 +74,9 @@ pub fn detail_px(mips: &[(u32, u32, Vec<u8>)]) -> u32 {
 /// writes them.
 pub fn set_key_value(ktx2_bytes: &[u8], key: &str, value: &[u8]) -> Result<Vec<u8>, Ktx2WriteError> {
     let malformed = |what: &str| Ktx2WriteError::Dfd(what.to_owned());
+    if let Some(reason) = regia_asset::hostile_ktx2_dfd(ktx2_bytes) {
+        return Err(malformed(reason));
+    }
     let reader = ktx2::Reader::new(ktx2_bytes).map_err(|e| Ktx2WriteError::Dfd(e.to_string()))?;
     let mut header = reader.header();
     if header.supercompression_scheme.is_some() || header.index.sgd_byte_length != 0 {
@@ -146,6 +149,9 @@ pub fn stamp_mip_stream(ktx2_bytes: &[u8], meta: &MipStreamMeta) -> Result<Vec<u
 /// The metadata a cooked texture carries.
 #[must_use]
 pub fn cooked_mip_stream(texture: &CookedTexture) -> Option<MipStreamMeta> {
+    if regia_asset::hostile_ktx2_dfd(&texture.ktx2[..]).is_some() {
+        return None;
+    }
     let reader = ktx2::Reader::new(&texture.ktx2[..]).ok()?;
     MipStreamMeta::from_reader(&reader)
 }
@@ -283,5 +289,22 @@ mod tests {
             assert_eq!(meta, MipStreamMeta::new(MIN_DETAIL_PX), "{platform}");
             cooked.validate().expect("the cooked file still validates");
         }
+    }
+
+    /// A descriptor that overflows the KTX2 parser is refused before the parser runs.
+    #[test]
+    fn a_hostile_descriptor_is_refused_not_a_panic() {
+        let mut ktx2_bytes = write_ktx2_bcn(4, 4, BcnFormat::Bc7Srgb, &[vec![0; 16]]).expect("ktx2");
+        let dfd = Header::LENGTH + LevelIndex::LENGTH;
+        ktx2_bytes[dfd + 4 + ktx2::dfd::BlockHeader::LENGTH + 4] = 0xFF;
+        let err = set_key_value(&ktx2_bytes, "k", b"v").expect_err("hostile");
+        assert!(err.to_string().contains("texel-block dimension"), "{err}");
+        let texture = CookedTexture {
+            width: 4,
+            height: 4,
+            usage: TextureCookUsage::ColorSrgb,
+            ktx2: ktx2_bytes.into(),
+        };
+        assert!(cooked_mip_stream(&texture).is_none());
     }
 }

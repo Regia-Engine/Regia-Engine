@@ -413,6 +413,13 @@ fn view_ticks_are_clamped_and_counted() {
 
 thread_local! {
     /// The ignore list of the last hook call on this test's thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static WALL_IGNORED: RefCell<Vec<Entity>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1607,6 +1614,13 @@ fn overlap_builds_one_ignore_list_for_every_hit() {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static JOINT_RESOLVES: Cell<u64> = const { Cell::new(0) };
 }
 

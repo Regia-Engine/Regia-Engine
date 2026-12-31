@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Test-quality pass: the top layer bit, query-mask intersection and the quaternion/axis-angle
-//! bridge for rotations past half a turn.
+//! Test-quality pass: the top layer bit and query-mask intersection.
+//! (The internal `convert` quaternion/axis-angle bridge unit tests live in `regia_physics::convert::tests`.)
 
-use regia_core::math::{Quat, Vec3};
-use regia_physics::convert::{from_rapier_pose, to_rapier_angvec, to_rapier_pose, to_rapier_rotation};
 use regia_physics::{CollisionLayer, LayerConfigError, LayerEntry, LayerFile, MAX_LAYERS, PhysicsLayers};
 
 fn names(n: usize) -> Vec<LayerEntry> {
@@ -119,42 +117,4 @@ fn layer_file_parse_rejects_unknown_and_missing_fields() {
             "{text:?}"
         );
     }
-}
-
-/// `-q` and `q` are the same rotation; the bridge must produce the same rapier rotation either
-/// way, and the scaled-axis vector must rotate vectors the same way (the angle may differ by a
-/// full turn).
-#[test]
-fn double_cover_quaternions_give_the_same_rapier_rotation() {
-    let q = Quat::from_axis_angle(Vec3::new(1.0, 2.0, -0.5).normalize(), 3.9); // past half a turn
-    let v = Vec3::new(0.3, -1.2, 2.0);
-    let expected = q * v;
-    for q in [q, -q] {
-        let r = to_rapier_rotation(q);
-        let rotated = r * rapier3d::math::Vector::new(v.x, v.y, v.z);
-        assert!(
-            (Vec3::new(rotated.x, rotated.y, rotated.z) - expected).length() < 1e-4,
-            "{q:?}"
-        );
-        let av = to_rapier_angvec(q);
-        let back = Quat::from_scaled_axis(Vec3::new(av.x, av.y, av.z));
-        assert!((back * v - expected).length() < 1e-4, "angvec of {q:?}");
-    }
-}
-
-#[test]
-fn identity_and_half_turn_angvecs_are_finite() {
-    let id = to_rapier_angvec(Quat::IDENTITY);
-    assert_eq!((id.x, id.y, id.z), (0.0, 0.0, 0.0));
-    let half = to_rapier_angvec(Quat::from_rotation_x(std::f32::consts::PI));
-    assert!(half.x.is_finite() && half.y.is_finite() && half.z.is_finite());
-    assert!((half.length() - std::f32::consts::PI).abs() < 1e-3);
-}
-
-#[test]
-fn pose_conversion_keeps_large_translations_exact() {
-    let t = Vec3::new(16_777_216.0, -3.5e6, 0.125);
-    let (t2, q2) = from_rapier_pose(&to_rapier_pose(t, Quat::IDENTITY));
-    assert_eq!(t2, t, "no arithmetic, so bit-exact");
-    assert_eq!(q2, Quat::IDENTITY);
 }

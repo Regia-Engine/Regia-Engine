@@ -16,8 +16,8 @@
 //! - Poses: a body at rest within [`POSE_MM`] millimeters and [`POSE_DEG`] degrees. Scenes
 //!   sample poses only where the motion is not chaotic (one body, or a settled rest state).
 //!
-//! The candidate backend is [`Backend::Rapier`] until a second backend exists; the run then
-//! checks the harness and the scenes against themselves.
+//! The candidate is [`Backend::PhysV2`], the same Regia solver as the reference. The rapier
+//! stepper is retired (ADR-15726). The run checks the harness and the scenes against themselves.
 
 #![allow(dead_code)]
 
@@ -30,8 +30,8 @@ use regia_ecs::ecs::message::{Message, MessageCursor, Messages};
 use regia_ecs::ecs::world::World;
 use regia_ecs::prelude::{Bundle, Entity};
 use regia_physics::{
-    ClosestPointResult, CollisionEnded, CollisionStarted, PhysicsPlugin, PhysicsWorld, RaycastHit,
-    ShapeCastHitInfo, TriggerEnter, TriggerExit, WorldQueries,
+    ClosestPointResult, CollisionEnded, CollisionStarted, PhysicsPlugin, PhysicsWorld, RayHit, ShapeHit,
+    TriggerEnter, TriggerExit, WorldQueries,
 };
 use regia_scene::Transform;
 
@@ -49,20 +49,20 @@ pub const POSE_DEG: f32 = 1.0;
 /// A physics backend the harness can build a scene on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
-    /// The rapier backend, the reference.
-    Rapier,
+    /// The Regia solver, reference and candidate.
+    PhysV2,
 }
 
 impl Backend {
     /// The reference backend.
-    pub const REFERENCE: Self = Self::Rapier;
+    pub const REFERENCE: Self = Self::PhysV2;
     /// The backend under test.
-    pub const CANDIDATE: Self = Self::Rapier;
+    pub const CANDIDATE: Self = Self::PhysV2;
 
     /// An app with the physics plugin on this backend, stepping once per `update` at 60 Hz.
     fn app(self) -> App {
         match self {
-            Self::Rapier => {
+            Self::PhysV2 => {
                 let mut app = App::new();
                 app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
                     1.0 / 60.0,
@@ -240,7 +240,7 @@ impl Scene {
     }
 
     /// Records a closest ray hit.
-    pub fn record_ray(&mut self, hit: Option<RaycastHit>) {
+    pub fn record_ray(&mut self, hit: Option<RayHit>) {
         let hit = hit.map(|h| Hit {
             label: self.label(h.entity),
             distance: h.distance,
@@ -250,7 +250,7 @@ impl Scene {
     }
 
     /// Records a `raycast_all` result, ordered by (distance, label).
-    pub fn record_ray_all(&mut self, hits: Vec<RaycastHit>) {
+    pub fn record_ray_all(&mut self, hits: Vec<RayHit>) {
         let mut hits: Vec<Hit> = hits
             .into_iter()
             .map(|h| Hit {
@@ -268,7 +268,7 @@ impl Scene {
     }
 
     /// Records a shape-cast hit.
-    pub fn record_cast(&mut self, hit: Option<ShapeCastHitInfo>) {
+    pub fn record_cast(&mut self, hit: Option<ShapeHit>) {
         let hit = hit.map(|h| Hit {
             label: self.label(h.entity),
             distance: h.time_of_impact,

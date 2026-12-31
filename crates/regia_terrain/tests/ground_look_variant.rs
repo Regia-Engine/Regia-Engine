@@ -37,7 +37,7 @@ const END: &str = "// @ground-look-end";
 static SERIAL_GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The look's names: none may survive `without_ground_look`.
-const LOOK_NAMES: [&str; 9] = [
+const LOOK_NAMES: [&str; 10] = [
     "material.ground",
     "material.winter",
     "ground_remix",
@@ -47,6 +47,7 @@ const LOOK_NAMES: [&str; 9] = [
     "GroundLook",
     "shade_facing",
     "winter2",
+    "cover_maps",
 ];
 
 /// The code lines (comments and blank lines dropped) of each marked region of `source`.
@@ -160,8 +161,8 @@ fn every_marked_branch_is_dead_at_zero_rows() {
     let regions = regions(TERRAIN_WGSL);
     assert_eq!(
         regions.len(),
-        7,
-        "struct rows, functions and five call-site regions: {regions:?}"
+        9,
+        "struct rows, cover binding, functions and six call-site regions: {regions:?}"
     );
     let mut branches = 0;
     for region in &regions {
@@ -180,7 +181,10 @@ fn every_marked_branch_is_dead_at_zero_rows() {
             }
         }
     }
-    assert_eq!(branches, 3, "remix, ground_look() and hoarfrost call sites");
+    assert_eq!(
+        branches, 4,
+        "remix, ground_look(), cover map and hoarfrost call sites"
+    );
     // The look's calls sit only inside those branches (and its own functions).
     let stripped = without_ground_look(TERRAIN_WGSL);
     for call in ["ground_remix(", "ground_look(", "hoarfrost("] {

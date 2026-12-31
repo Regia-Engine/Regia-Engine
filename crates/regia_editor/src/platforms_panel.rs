@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
@@ -23,7 +23,7 @@ pub struct PlatformCheck {
     pub section: String,
     /// Tool or SDK component.
     pub name: String,
-    /// `ok`, `warn`, `fail` or `info`.
+    /// `ok`, `warn`, `fail`, `incomplete` (the check could not run) or `info`.
     pub status: String,
     /// Doctor's stable diagnostic code.
     pub code: String,
@@ -31,6 +31,32 @@ pub struct PlatformCheck {
     pub detail: String,
     /// Suggested repair; displayed as text, never executed by the editor.
     pub fix: Option<String>,
+    /// `false` on an `incomplete` check that does not decide the report's `ok`.
+    #[serde(default = "required_by_default", skip_serializing_if = "is_true")]
+    pub required: bool,
+}
+
+fn required_by_default() -> bool {
+    true
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl PlatformCheck {
+    fn is_incomplete(&self) -> bool {
+        self.status == "incomplete"
+    }
+
+    /// Whether the check keeps the report from being `ok`.
+    fn blocks(&self) -> bool {
+        self.status == "fail" || (self.is_incomplete() && self.required)
+    }
 }
 
 /// The existing doctor wire document, validated before the panel accepts it.
@@ -61,12 +87,23 @@ impl PlatformReport {
         if report
             .checks
             .iter()
-            .any(|c| !matches!(c.status.as_str(), "ok" | "warn" | "fail" | "info"))
-            || report.ok == report.checks.iter().any(|c| c.status == "fail")
+            .any(|c| !matches!(c.status.as_str(), "ok" | "warn" | "fail" | "incomplete" | "info"))
+            || report.ok == report.checks.iter().any(PlatformCheck::blocks)
         {
             return Err("Doctor report has inconsistent check statuses".into());
         }
         Ok(report)
+    }
+
+    /// The panel's one-line verdict. A report with a check that could not run never reads as passed.
+    fn summary(&self) -> &'static str {
+        if self.checks.iter().any(|c| c.status == "fail") {
+            "Platform setup needs attention"
+        } else if self.checks.iter().any(PlatformCheck::is_incomplete) {
+            "Some platform checks could not run"
+        } else {
+            "Platform checks passed"
+        }
     }
 }
 
@@ -133,7 +170,7 @@ pub(crate) fn run_cli(
     args: &[String],
     context: &WorkerContext,
 ) -> Result<Value, String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = regia_core::program::command_at(program);
     cmd.args(args)
         .current_dir(root)
         .stdin(Stdio::null())
@@ -362,11 +399,7 @@ fn controls(ui: &mut egui::Ui, panel: &mut PlatformsPanel) -> egui::Response {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
     if let Some(report) = panel.reports.get(&panel.platform) {
-        ui.label(if report.ok {
-            "Platform checks passed"
-        } else {
-            "Platform setup needs attention"
-        });
+        ui.label(report.summary());
         egui::ScrollArea::vertical().show(ui, |ui| {
             for check in &report.checks {
                 ui.group(|ui| {
@@ -497,6 +530,28 @@ mod tests {
         let mut future = json!(report);
         future["schema"] = json!(2);
         assert!(PlatformReport::from_json(future).is_err());
+    }
+
+    #[test]
+    fn platforms_panel_keeps_a_check_that_could_not_run_apart_from_a_pass() {
+        let doc = |ok: bool, extra: Value| {
+            let mut row = json!({"section":"ios","name":"host","status":"incomplete","code":"ios_needs_macos","detail":"no Mac","fix":"run it on the Mac"});
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                row[key] = value.clone();
+            }
+            json!({"schema":1,"kind":"regia_doctor","host":"linux","ok":ok,"checks":[row]})
+        };
+        let report = PlatformReport::from_json(doc(false, json!({}))).expect("an incomplete report is valid");
+        assert_eq!(report.checks[0].status, "incomplete");
+        assert_eq!(report.summary(), "Some platform checks could not run");
+        assert!(
+            PlatformReport::from_json(doc(true, json!({}))).is_err(),
+            "a report that calls it a pass is refused"
+        );
+        // A courtesy check does not decide `ok`, and still does not read as passed.
+        let courtesy = PlatformReport::from_json(doc(true, json!({"required": false}))).expect("valid");
+        assert_eq!(courtesy.summary(), "Some platform checks could not run");
+        assert_eq!(json!(courtesy)["checks"][0]["required"], false);
     }
 
     #[test]

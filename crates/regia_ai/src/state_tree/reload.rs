@@ -122,8 +122,8 @@ impl StateTreeReloads {
 /// `include_missing`).
 #[must_use]
 pub fn read_state_tree_include(project_root: &Path, include: &str) -> Option<String> {
-    let path = regia_core::project_path::resolve_read(project_root, include).ok()?;
-    std::fs::read_to_string(path).ok()
+    let path = crate::content_file::locate(project_root, include).ok()?;
+    crate::content_file::read(&path).ok()
 }
 
 /// Reads and compiles one definition file.
@@ -175,7 +175,7 @@ impl<'a> RecordingLoader<'a> {
         if let Some(text) = self.read.borrow().get(&full) {
             return text.clone();
         }
-        let text = std::fs::read_to_string(&full).ok();
+        let text = crate::content_file::read(&full).ok();
         self.read.borrow_mut().insert(full, text.clone());
         text
     }
@@ -260,7 +260,7 @@ pub(crate) fn watch_state_tree_sources(
             .collect();
         for file in unknown {
             let loader = RecordingLoader::new(&root);
-            if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(text) = crate::content_file::read(&file) {
                 let _ = compile_text(&text, registry, &loader);
             }
             reloads.embed_scans += 1;
@@ -287,7 +287,7 @@ pub(crate) fn watch_state_tree_sources(
         let end = start + agents[start..].iter().take_while(|(_, f)| *f == file).count();
         let users = &agents[start..end];
         start = end;
-        let text = match std::fs::read_to_string(&file) {
+        let text = match crate::content_file::read(&file) {
             Ok(text) => text,
             Err(e) => {
                 let reason = format!("cannot read {}: {e}", file.display());
@@ -305,7 +305,7 @@ pub(crate) fn watch_state_tree_sources(
         let current = reloads.embeds.get(&file).map(|embedded| {
             let texts: Vec<(PathBuf, Option<String>)> = embedded
                 .iter()
-                .map(|path| (path.clone(), std::fs::read_to_string(path).ok()))
+                .map(|path| (path.clone(), crate::content_file::read(path).ok()))
                 .collect();
             embed_key(&text, texts.iter().map(|(p, t)| (p.as_path(), t.as_deref())))
         });

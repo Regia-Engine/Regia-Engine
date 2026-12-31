@@ -202,7 +202,15 @@ fn render(
     visibility: bool,
     weather: Option<SurfaceWeatherFrame>,
 ) -> (Vec<u8>, VisBufferStats) {
-    let lab = scene();
+    render_scene(device, &scene(), visibility, weather)
+}
+
+fn render_scene(
+    device: &RenderDevice,
+    lab: &LabScene,
+    visibility: bool,
+    weather: Option<SurfaceWeatherFrame>,
+) -> (Vec<u8>, VisBufferStats) {
     let scene = lab.as_frame_scene_with_quality(FrameQuality {
         visibility_buffer: visibility,
         ..FrameQuality::LAB
@@ -250,7 +258,7 @@ fn a_dry_visibility_frame_is_the_frame_without_the_feature() {
 }
 
 /// `wetness = 1` darkens the concrete on the visibility path by the forward path's amount (the same
-/// rule, through the same post), and moves the metal by less than 5 %.
+/// rule, through the same post). Metal keeps its albedo and takes the film (spec 99 § 6.3).
 #[test]
 fn wetness_darkens_the_visibility_frame_as_the_forward_frame() {
     let device = device();
@@ -259,13 +267,26 @@ fn wetness_darkens_the_visibility_frame_as_the_forward_frame() {
         stats.instances >= 3,
         "the visibility path drew the meshes: {stats:?}"
     );
-    let (soaked, _) = render(&device, true, Some(wet(1.0)));
+    let (soaked, stats) = render(&device, true, Some(wet(1.0)));
+    assert!(stats.instances >= 3, "wet visibility frame: {stats:?}");
     let (before, after) = (luminance(&dry, CONCRETE), luminance(&soaked, CONCRETE));
     let drop = 1.0 - after / before;
     assert!(drop > 0.1, "concrete fell {drop}: {before} to {after}");
-    let (before, after) = (luminance(&dry, METAL), luminance(&soaked, METAL));
-    let metal = (1.0 - after / before).abs();
-    assert!(metal < 0.05, "metal moved {metal}: {before} to {after}");
+    let mut glossy = scene();
+    glossy.materials[1].roughness = 0.5 + (0.08 - 0.5) * 0.9;
+    let (reference, stats) = render_scene(&device, &glossy, true, None);
+    assert!(stats.instances >= 3, "reference visibility frame: {stats:?}");
+    let film = luminance(&reference, METAL);
+    let bare = luminance(&dry, METAL);
+    let metal = luminance(&soaked, METAL);
+    assert!(
+        (bare - film).abs() > 0.01 * film,
+        "film indistinct: {bare} vs {film}"
+    );
+    assert!(
+        (metal - film).abs() < 0.01 * film,
+        "wet metal {metal} vs dry metal at the film's roughness {film}"
+    );
     let (forward_dry, _) = render(&device, false, None);
     let (forward_soaked, _) = render(&device, false, Some(wet(1.0)));
     let forward = 1.0 - luminance(&forward_soaked, CONCRETE) / luminance(&forward_dry, CONCRETE);

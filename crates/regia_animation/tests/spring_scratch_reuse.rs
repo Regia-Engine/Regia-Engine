@@ -47,6 +47,8 @@ fn update_reuses_scratch_across_frames() {
             hit_radius: 0.0,
             colliders: Vec::new(),
             enabled: true,
+            joint_limits: Vec::new(),
+            ..SpringChain::default()
         }],
         colliders: Vec::new(),
     };

@@ -267,7 +267,8 @@ pub fn create_variant(world: &mut World, path: &str, locale: &str) -> Result<Var
             format!("assets/{variant_rel} already exists"),
         ));
     }
-    let bytes = std::fs::read(&base_full).map_err(|e| err("io_failed", format!("assets/{rel}: {e}")))?;
+    let bytes = regia_agent::confined_fs::read(&base_full)
+        .map_err(|e| err("io_failed", format!("assets/{rel}: {e}")))?;
     let base_meta = confine(&format!("{rel}.meta"))?;
     let meta = fresh_meta(&base_meta)?;
     let mut step = VariantCreate {
@@ -301,7 +302,7 @@ pub fn create_variant(world: &mut World, path: &str, locale: &str) -> Result<Var
 /// The sidecar bytes of a new variant: the base's importer and settings under a new id (sub-assets
 /// are left for the import to list). `None` when the base has no sidecar.
 fn fresh_meta(base_meta: &Path) -> Result<Option<Vec<u8>>, PanelError> {
-    let bytes = match std::fs::read(base_meta) {
+    let bytes = match regia_agent::confined_fs::read(base_meta) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(err("io_failed", format!("{}: {e}", base_meta.display()))),
@@ -330,6 +331,8 @@ impl VariantCreate {
     /// Writes the sidecar, then the copy (so the asset watcher never sees a copy without one).
     fn write(&mut self) -> Result<(), String> {
         self.created_dirs.clear();
+        // Before the sidecar, so a refusal leaves neither file behind.
+        crate::atomic_write::guard_direct_write(&self.path)?;
         let mut probe = self.path.parent();
         while let Some(dir) = probe {
             if dir.symlink_metadata().is_ok() {
@@ -346,6 +349,11 @@ impl VariantCreate {
 
     /// Removes the copy, its sidecar and the folders the write created.
     fn remove(&self) {
+        // The copy and its `.meta` stay together when someone else locks the copy.
+        if let Err(e) = crate::atomic_write::guard_remove(&self.path) {
+            tracing::error!(target: "regia_editor", "undo variant: {e}");
+            return;
+        }
         for path in [self.path.clone(), regia_asset::meta_path_for(&self.path)] {
             if let Err(e) = std::fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound

@@ -25,6 +25,7 @@ fn descriptor(spacing: [f32; 2], row0: RowOrder, col0: ColOrder) -> RasterDescri
         origin_m: Some([10.0, -4.0]),
         nodata_counts: None,
         valid_mask: None,
+        missing_data: MissingDataPolicy::Refuse,
     }
 }
 
@@ -116,13 +117,21 @@ fn unequal_x_z_spacing_preserves_control_point_coordinates() {
         }
     }
     assert_eq!(source.sample_world(3, 2), [16.0, -3.0]);
-    // The cooked index holds one cell size: refused, never resampled.
+    // Single-cell CountMapping refuses unequal spacing; TerrainSource::terrain_map holds it
+    // via independent X/Z extents without resampling (ADR-16594).
     let err = source.count_mapping().expect_err("unequal spacing");
     assert!(err.0.starts_with("terrain_mapping_unrepresentable"), "{err}");
-    let err = source
+    let (map, hole) = source
         .terrain_map(MissingDataPolicy::Holes)
-        .expect_err("unequal spacing");
-    assert!(err.0.starts_with("terrain_mapping_unrepresentable"), "{err}");
+        .expect("unequal spacing runtime map");
+    assert!(hole.is_none());
+    assert_eq!(map.sample_spacing().to_bits(), 2.0f32.to_bits());
+    assert_eq!(map.sample_spacing_z().to_bits(), 0.5f32.to_bits());
+    for row in 0..3u32 {
+        for col in 0..4u32 {
+            assert_eq!(map.sample_to_world(col, row), source.sample_world(col, row));
+        }
+    }
     // The default first sample is the schema-2 expression on each axis.
     let mut d = descriptor([2.0, 0.5], RowOrder::South, ColOrder::West);
     d.origin_m = None;
@@ -272,9 +281,19 @@ fn rotated_sheared_and_future_descriptors_are_refused() {
     let json = br#"{"raster_descriptor":1,"spacing_m":[1,1],"registration":"center","skew_m":[0.1,0]}"#;
     let err = RasterDescriptor::from_json(json, ImportLimits::default()).expect_err("rotated");
     assert_eq!(err.code(), "terrain_raster_transform");
-    let json = br#"{"raster_descriptor":2,"spacing_m":[1,1],"registration":"center","later":true}"#;
+    let json = br#"{"raster_descriptor":3,"spacing_m":[1,1],"registration":"center","later":true}"#;
     let err = RasterDescriptor::from_json(json, ImportLimits::default()).expect_err("future");
     assert_eq!(err.code(), "terrain_raster_version");
+    // Version 1 refuses v2-only fields; version 2 accepts `missing_data`.
+    let v1_with_v2_field =
+        br#"{"raster_descriptor":1,"spacing_m":[1,1],"registration":"center","missing_data":"holes"}"#;
+    let err = RasterDescriptor::from_json(v1_with_v2_field, ImportLimits::default())
+        .expect_err("v1 rejects missing_data");
+    assert_eq!(err.code(), "height_io_decode");
+    let v2_holes =
+        br#"{"raster_descriptor":2,"spacing_m":[1,1],"registration":"center","missing_data":"holes"}"#;
+    let parsed = RasterDescriptor::from_json(v2_holes, ImportLimits::default()).expect("v2 holes");
+    assert_eq!(parsed.missing_data, MissingDataPolicy::Holes);
     for bad in [
         &br#"{"raster_descriptor":1,"spacing_m":[0,1],"registration":"center"}"#[..],
         br#"{"raster_descriptor":1,"spacing_m":[1,1],"registration":"center","unknown":1}"#,

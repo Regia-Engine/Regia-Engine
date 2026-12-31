@@ -23,40 +23,56 @@
 //! - **Gizmos.** The `cloth` group (off by default): body proxies, the target solver's world
 //!   snapshot shapes, and for selected vertices a `reach` sphere and a `standoff` plane.
 //!
+//! - **Garments.** A `.garment.ron` opens here too: its solver, `DAT`, trained model and layer
+//!   pickers, the maps of the active layer and a preview on the solver the file asks for, with a
+//!   telemetry line (the `garment` module).
+//!
 //! The editor holds no cloth data that is not in the file (or the instance component): every
 //! change is one entry on the shared [`UndoStack`]; a file nobody edited is never rewritten, and
 //! a file edited back to how it was opened gets its original bytes again.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use regia::physics::cloth::asset::{
-    ClothSource, MAP_NAMES, SelfCollisionSetting, SoftModelSource, SoftSource, WindSetting, vertex_normals,
+    ClothSource, MAP_NAMES, MapData, SelfCollisionSetting, SoftModelSource, SoftSource, WindSetting,
+    vertex_normals,
 };
-use regia::physics::cloth::maps::MapEdit;
+use regia::physics::cloth::garment::{GARMENT_MAP_NAMES, GarmentSolverChoice, GarmentSource, ModelRef};
+use regia::physics::cloth::maps::{MapEdit, edit_values};
 use regia::physics::cloth::presets::ClothPreset;
-use regia::physics::cloth::{ClothAsset, ClothParams, ClothSet, ClothSolver, PoseTarget, SnapshotKind};
+use regia::physics::cloth::{
+    ClothAsset, ClothParams, ClothSet, ClothSolver, FABRICS, FabricLayer, PoseTarget, SnapshotKind,
+    fabric_by_name,
+};
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_core::math::{Affine3A, Quat, Vec2, Vec3};
 use regia_ecs::prelude::*;
 use regia_ecs::reflect::PartialReflect;
+use regia_framework::cloth::garment::GarmentSimSource;
 use regia_framework::cloth::{ClothBodyProxy, ClothGlueState, ClothSimSource, ProxyShape, SoftSimSource};
 use regia_scene::prelude::GlobalTransform;
 use serde_json::{Value, json};
 
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::audio_gizmo::Segment;
 use crate::command::{EditorCommand, SetProperty, UndoStack};
-use crate::data_panels::{PanelError, confined, from_rpc, write_atomic};
+use crate::data_panels::{PanelError, confined, from_rpc};
 use crate::editor_jobs::WorkerJob;
 use crate::mesh_brush::{self, Brush, BrushRay, Dab, Falloff, Stroke, StrokeError};
 use crate::viewport_agent::Handler;
 use crate::views::{ViewCamera, ViewKind};
 
 pub use crate::mesh_brush::{MAX_STROKE_DABS, MAX_STROKE_POINTS};
+pub(crate) use garment::install_loader as install_garment_loader;
+pub use garment::{GARMENT_PARAMS, GarmentDoc, GarmentPreview, GarmentTelemetry, garment_param};
+
+mod garment;
 
 const HINT: &str = "see book/agents/cloth.md";
 const PREFIX: &str = "cloth_panel";
-const SUFFIXES: &[&str] = &[".cloth.ron", ".soft.ron"];
+const SUFFIXES: &[&str] = &[".cloth.ron", ".soft.ron", ".garment.ron"];
 /// Fixed step of the simulate preview (s).
 pub const PREVIEW_STEP: f32 = 1.0 / 60.0;
 /// Most preview steps one agent call may run.
@@ -78,18 +94,22 @@ pub const CLOTH_REACH: egui::Color32 = egui::Color32::from_rgb(110, 230, 140);
 pub const CLOTH_STANDOFF: egui::Color32 = egui::Color32::from_rgb(230, 110, 200);
 /// Preview mesh colour.
 pub const CLOTH_PREVIEW: egui::Color32 = egui::Color32::from_rgb(200, 200, 210);
+/// Triangles of a garment preview that cross each other.
+pub const CLOTH_INTERSECTION: egui::Color32 = egui::Color32::from_rgb(255, 60, 60);
 
 fn err(code: &str, message: impl Into<String>) -> PanelError {
     PanelError::new(&format!("{PREFIX}_{code}"), message)
 }
 
-/// The source being edited: a cloth or a soft body.
+/// The source being edited: a cloth, a soft body or a garment.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelSource {
     /// A `.cloth.ron` (boxed: it is much larger than a soft-body source).
     Cloth(Box<ClothSource>),
     /// A `.soft.ron`.
     Soft(SoftSource),
+    /// A `.garment.ron`.
+    Garment(Box<GarmentSource>),
 }
 
 impl PanelSource {
@@ -97,6 +117,7 @@ impl PanelSource {
         match self {
             Self::Cloth(s) => &s.name,
             Self::Soft(s) => &s.name,
+            Self::Garment(s) => &s.name,
         }
     }
 
@@ -104,15 +125,28 @@ impl PanelSource {
         match self {
             Self::Cloth(_) => "cloth",
             Self::Soft(_) => "soft",
+            Self::Garment(_) => "garment",
         }
     }
 
-    /// The canonical text (`ClothSource::to_ron_string`; pretty RON for a soft body).
+    /// The maps the brush can paint.
+    fn map_names(&self) -> &'static [&'static str] {
+        match self {
+            Self::Cloth(_) => &MAP_NAMES,
+            Self::Soft(_) => &[],
+            Self::Garment(_) => &GARMENT_MAP_NAMES,
+        }
+    }
+
+    /// The canonical text (`to_ron_string` of the source; pretty RON for a soft body).
     fn to_text(&self) -> Result<String, PanelError> {
         match self {
             Self::Cloth(s) => s
                 .to_ron_string()
                 .map_err(|e| err("serialize_failed", e.to_string())),
+            Self::Garment(s) => s
+                .to_ron_string()
+                .map_err(|e| err("serialize_failed", format!("{e} ({})", e.code()))),
             Self::Soft(s) => ron::ser::to_string_pretty(s, regia_core::ron_pretty())
                 .map_err(|e| err("serialize_failed", e.to_string())),
         }
@@ -124,7 +158,13 @@ impl PanelSource {
 /// # Errors
 /// `cloth_panel_parse_failed`.
 pub fn parse_source(path: &str, text: &str) -> Result<PanelSource, PanelError> {
-    let parsed = if path.to_ascii_lowercase().ends_with(".soft.ron") {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".garment.ron") {
+        return GarmentSource::from_ron_str(text)
+            .map(|g| PanelSource::Garment(Box::new(g)))
+            .map_err(|e| err("parse_failed", format!("{path}: {e} ({})", e.code())));
+    }
+    let parsed = if lower.ends_with(".soft.ron") {
         SoftSource::from_ron_str(text).map(PanelSource::Soft)
     } else {
         ClothSource::from_ron_str(text).map(|c| PanelSource::Cloth(Box::new(c)))
@@ -364,7 +404,7 @@ fn validate_soft(s: &SoftSource) -> Result<(), PanelError> {
 /// One change to the open file: what a widget or `editor.cloth_panel_edit` asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClothChange {
-    /// A numeric parameter by name ([`CLOTH_PARAMS`], [`SOFT_PARAMS`]).
+    /// A numeric parameter by name ([`CLOTH_PARAMS`], [`SOFT_PARAMS`], [`GARMENT_PARAMS`]).
     Param(String, f32),
     /// The tether scale (`None` = off; cloth only).
     Tether(Option<f32>),
@@ -374,6 +414,19 @@ pub enum ClothChange {
     SelfCollision(SelfCollisionSetting),
     /// The wind model (cloth only).
     WindModel(WindSetting),
+    /// The solver a garment asks for.
+    Solver(GarmentSolverChoice),
+    /// Divide-and-truncate limiting of a garment's learned solver.
+    Dat(bool),
+    /// A garment's trained model (`None` = none).
+    Model(Option<ModelRef>),
+    /// Fills vertex maps of one garment layer with the values of a fabric.
+    Fabric {
+        /// Index of the layer in the file.
+        layer: usize,
+        /// Map names and their values ([`FabricLayer::maps`]).
+        maps: [(&'static str, f32); 4],
+    },
 }
 
 impl ClothChange {
@@ -384,7 +437,7 @@ impl ClothChange {
             Self::Tether(_) => Some("tether".into()),
             Self::SelfCollision(_) => Some("self_collision".into()),
             Self::WindModel(_) => Some("wind_model".into()),
-            Self::Preset(_) => None,
+            Self::Preset(_) | Self::Solver(_) | Self::Dat(_) | Self::Model(_) | Self::Fabric { .. } => None,
         }
     }
 
@@ -395,6 +448,10 @@ impl ClothChange {
             Self::Preset(_) => "starting point".into(),
             Self::SelfCollision(_) => "self-collision".into(),
             Self::WindModel(_) => "wind model".into(),
+            Self::Solver(_) => "solver".into(),
+            Self::Dat(_) => "DAT".into(),
+            Self::Model(_) => "model".into(),
+            Self::Fabric { .. } => "fabric".into(),
         }
     }
 }
@@ -410,9 +467,9 @@ fn finite(v: f32, what: &str) -> Result<f32, PanelError> {
 fn cloth_only<'a>(source: &'a mut PanelSource, what: &str) -> Result<&'a mut ClothSource, PanelError> {
     match source {
         PanelSource::Cloth(c) => Ok(&mut **c),
-        PanelSource::Soft(_) => Err(err(
+        PanelSource::Soft(_) | PanelSource::Garment(_) => Err(err(
             "unknown_param",
-            format!("`{what}` is a cloth setting; a soft body does not have it"),
+            format!("`{what}` is a cloth setting; the open file does not have it"),
         )),
     }
 }
@@ -424,12 +481,19 @@ fn cloth_only<'a>(source: &'a mut PanelSource, what: &str) -> Result<&'a mut Clo
 /// `cloth_panel_bad_value`, `cloth_panel_unknown_param` or `cloth_panel_unknown_preset`; `source`
 /// may be half-changed on error (callers apply to a copy).
 pub fn apply_change(source: &mut PanelSource, change: &ClothChange) -> Result<(), PanelError> {
+    if let PanelSource::Garment(g) = source {
+        garment::apply(g, change)?;
+        return g
+            .validate()
+            .map_err(|e| err("bad_value", format!("{e} ({})", e.code())));
+    }
     match change {
         ClothChange::Param(name, v) => {
             let v = finite(*v, name)?;
             match source {
                 PanelSource::Cloth(c) => set_cloth_param(&mut c.params, name, v)?,
                 PanelSource::Soft(s) => set_soft_param(s, name, v)?,
+                PanelSource::Garment(_) => {}
             }
         }
         ClothChange::Tether(t) => {
@@ -450,6 +514,15 @@ pub fn apply_change(source: &mut PanelSource, change: &ClothChange) -> Result<()
             cloth_only(source, "self_collision")?.params.self_collision = *mode
         }
         ClothChange::WindModel(model) => cloth_only(source, "wind_model")?.params.wind_model = *model,
+        ClothChange::Solver(_) | ClothChange::Dat(_) | ClothChange::Model(_) | ClothChange::Fabric { .. } => {
+            return Err(err(
+                "unknown_param",
+                format!(
+                    "`{}` is a garment setting; the open file does not have it",
+                    change.label()
+                ),
+            ));
+        }
     }
     match source {
         PanelSource::Cloth(c) => c
@@ -457,13 +530,14 @@ pub fn apply_change(source: &mut PanelSource, change: &ClothChange) -> Result<()
             .validate()
             .map_err(|e| err("bad_value", format!("{e} ({})", e.code()))),
         PanelSource::Soft(s) => validate_soft(s),
+        PanelSource::Garment(_) => Ok(()),
     }
 }
 
 /// The paint brush (spec 55 § 3.4 `Sphere` edits along a stroke).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClothBrush {
-    /// The map painted (one of `MAP_NAMES`).
+    /// The map painted (one of `MAP_NAMES`, or of `GARMENT_MAP_NAMES` for a garment).
     pub map: String,
     /// The value painted toward (meters for `reach` and `standoff`).
     pub value: f32,
@@ -491,17 +565,18 @@ impl Default for ClothBrush {
     }
 }
 
+fn unknown_map(names: &[&str], map: &str) -> PanelError {
+    err(
+        "bad_value",
+        format!("`map` must be one of {}, got `{map}`", names.join(", ")),
+    )
+}
+
 impl ClothBrush {
     fn checked_brush(&self) -> Result<Brush, PanelError> {
-        if !MAP_NAMES.contains(&self.map.as_str()) {
-            return Err(err(
-                "bad_value",
-                format!(
-                    "`map` must be one of {}, got `{}`",
-                    MAP_NAMES.join(", "),
-                    self.map
-                ),
-            ));
+        let map = self.map.as_str();
+        if !MAP_NAMES.contains(&map) && !GARMENT_MAP_NAMES.contains(&map) {
+            return Err(unknown_map(&MAP_NAMES, map));
         }
         finite(self.value, "value")?;
         Brush::new(self.radius, self.falloff, self.spacing, self.strength).map_err(stroke_error)
@@ -584,8 +659,18 @@ pub struct ClothDoc {
     pub asset: Option<Arc<ClothAsset>>,
     /// Why there is no sim mesh.
     pub sim_error: Option<String>,
-    /// Where the sim mesh came from: `instance` (a `ClothSim` in the edit world) or `cooked`.
+    /// Where the sim mesh came from: `instance` (a `ClothSim` in the edit world), `cooked`, or
+    /// `garment` (the meshes the garment names).
     pub sim_from: &'static str,
+    garment: Option<GarmentDoc>,
+    /// The file's bytes as last read or written here: a save refuses to replace any others.
+    disk: DiskBase,
+}
+
+/// The sim mesh the brush, the selection and the color ramp work on.
+struct SimView<'a> {
+    positions: &'a [Vec3],
+    triangles: &'a [[u32; 3]],
 }
 
 impl ClothDoc {
@@ -605,6 +690,35 @@ impl ClothDoc {
             Ok(self.original.clone())
         } else {
             self.source.to_text()
+        }
+    }
+
+    fn sim(&self) -> Option<SimView<'_>> {
+        if let Some(garment) = &self.garment {
+            return garment::sim(garment);
+        }
+        let lod = self.asset.as_ref()?.lod0();
+        Some(SimView {
+            positions: &lod.rest_positions,
+            triangles: &lod.triangles,
+        })
+    }
+
+    /// The stored values of `map`, one per sim vertex; `None` when the file does not have the map.
+    fn stored_map(&self, map: &str) -> Option<Cow<'_, [f32]>> {
+        if self.garment.is_some() {
+            return garment::stored_map(self, map).map(Cow::Owned);
+        }
+        let values = self.asset.as_ref()?.lod0().maps.get(map)?;
+        Some(Cow::Borrowed(values.as_slice()))
+    }
+
+    /// The value of a vertex when the file does not have `map`.
+    fn map_default(&self, map: &str) -> f32 {
+        if self.garment.is_some() {
+            regia::physics::cloth::garment::build::map_default(map).unwrap_or(0.0)
+        } else {
+            regia::physics::cloth::asset::ClothMaps::default_of(map)
         }
     }
 }
@@ -639,6 +753,7 @@ pub struct ClothPanel {
     /// Simulate preview on.
     pub simulate: bool,
     preview: Option<ClothPreview>,
+    garment_preview: Option<GarmentPreview>,
     /// The last failed operation.
     pub error: Option<PanelError>,
     strokes: u64,
@@ -665,6 +780,7 @@ impl Default for ClothPanel {
             selected: Vec::new(),
             simulate: false,
             preview: None,
+            garment_preview: None,
             error: None,
             strokes: 0,
             ticked_frame: None,
@@ -695,6 +811,17 @@ impl ClothPanel {
     #[must_use]
     pub fn preview(&self) -> Option<&ClothPreview> {
         self.preview.as_ref()
+    }
+
+    /// The running preview of a garment.
+    #[must_use]
+    pub fn garment_preview(&self) -> Option<&GarmentPreview> {
+        self.garment_preview.as_ref()
+    }
+
+    fn clear_preview(&mut self) {
+        self.preview = None;
+        self.garment_preview = None;
     }
 }
 
@@ -740,11 +867,19 @@ pub fn open_file(world: &mut World, path: &str) -> Result<(), PanelError> {
     let text =
         std::fs::read_to_string(&full).map_err(|e| err("io_failed", format!("{}: {e}", full.display())))?;
     let source = parse_source(path, &text)?;
+    let mut garment = None;
     let (asset, sim_error, sim_from) = match &source {
         PanelSource::Cloth(c) => find_sim_mesh(world, &full, &c.name),
         PanelSource::Soft(_) => (None, None, "none"),
+        PanelSource::Garment(g) => {
+            let (doc, error) = garment::open(&full, g);
+            garment = Some(doc);
+            let from = if error.is_some() { "none" } else { "garment" };
+            (None, error, from)
+        }
     };
-    let target = find_target(world, path, source.name());
+    let maps = source.map_names();
+    let target = find_target(world, path, &source);
     let mut panel = panel_mut(world);
     panel.path_input = path.to_owned();
     if panel.target.is_none() {
@@ -752,6 +887,7 @@ pub fn open_file(world: &mut World, path: &str) -> Result<(), PanelError> {
     }
     panel.doc = Some(ClothDoc {
         path: path.to_owned(),
+        disk: DiskBase::new(&full, text.clone().into_bytes()),
         original: text,
         pristine: source.clone(),
         saved: source.clone(),
@@ -759,9 +895,13 @@ pub fn open_file(world: &mut World, path: &str) -> Result<(), PanelError> {
         asset,
         sim_error,
         sim_from,
+        garment,
     });
+    if !maps.is_empty() && !maps.contains(&panel.brush.map.as_str()) {
+        "reach".clone_into(&mut panel.brush.map);
+    }
     panel.selected.clear();
-    panel.preview = None;
+    panel.clear_preview();
     panel.simulate = false;
     panel.stroke = Stroke::default();
     panel.stroke_pane = None;
@@ -770,11 +910,11 @@ pub fn open_file(world: &mut World, path: &str) -> Result<(), PanelError> {
 }
 
 /// The instance the panel binds to when it opens `path`: the one
-/// entity whose `ClothSimSource`/`SoftSimSource` names that same file ([`same_project_file`]), else the
+/// entity whose `ClothSimSource`/`SoftSimSource`/`GarmentSimSource` names that same file ([`same_project_file`]), else the
 /// one `ClothSim` using the asset `name` on an entity without a source naming some other file. Two or
 /// more candidates bind nothing: edits that need an instance then answer `cloth_panel_no_target`
 /// until one is picked, instead of the panel silently editing an arbitrary one.
-fn find_target(world: &mut World, path: &str, name: &str) -> Option<Entity> {
+fn find_target(world: &mut World, path: &str, source: &PanelSource) -> Option<Entity> {
     let mut found: Vec<Entity> = Vec::new();
     let mut q = world.query::<(Entity, &ClothSimSource)>();
     found.extend(
@@ -788,10 +928,16 @@ fn find_target(world: &mut World, path: &str, name: &str) -> Option<Entity> {
             .filter(|(_, s)| same_project_file(&s.asset, path))
             .map(|(e, _)| e),
     );
-    if !found.is_empty() {
+    let mut q = world.query::<(Entity, &GarmentSimSource)>();
+    found.extend(
+        q.iter(world)
+            .filter(|(_, s)| same_project_file(&s.asset, path))
+            .map(|(e, _)| e),
+    );
+    if !found.is_empty() || matches!(source, PanelSource::Garment(_)) {
         return single(found);
     }
-    let users: Vec<Entity> = regia_agent::cloth::cloth_asset_users(world, name)
+    let users: Vec<Entity> = regia_agent::cloth::cloth_asset_users(world, source.name())
         .into_iter()
         .map(|(e, _)| e)
         .filter(|e| world.get::<ClothSimSource>(*e).is_none() && world.get::<SoftSimSource>(*e).is_none())
@@ -828,7 +974,7 @@ fn same_project_file(a: &str, b: &str) -> bool {
 ///
 /// # Errors
 /// `cloth_panel_no_doc`, `cloth_panel_no_project`, `cloth_panel_serialize_failed` or
-/// `cloth_panel_io_failed`.
+/// `cloth_panel_io_failed` (also when the file changed on disk since it was opened or saved here).
 pub fn save_file(world: &mut World) -> Result<usize, PanelError> {
     let root =
         crate::mesh_source::project_root(world).ok_or_else(|| err("no_project", "no project is open"))?;
@@ -842,8 +988,23 @@ pub fn save_file(world: &mut World) -> Result<usize, PanelError> {
     }
     let text = doc.save_text()?;
     let full = confined(&root, &doc.path, SUFFIXES, PREFIX)?;
-    write_atomic(&full, &text, PREFIX)?;
+    let written = save_checked(&full, Some(&doc.disk), Some(text.as_bytes()), false).map_err(|e| {
+        let message = match e {
+            CheckedSaveError::Conflict { path } => format!(
+                "{} changed on disk since it was opened or saved; nothing was written: open it again to take \
+                 the disk copy",
+                path.display()
+            ),
+            e => e.to_string(),
+        };
+        err("io_failed", message)
+    })?;
+    doc.disk = written.base;
     doc.saved = doc.source.clone();
+    let saved_garment = matches!(doc.source, PanelSource::Garment(_)).then(|| doc.path.clone());
+    if let Some(path) = saved_garment {
+        garment::reload_instances(world, &path);
+    }
     Ok(text.len())
 }
 
@@ -854,6 +1015,8 @@ struct Snapshot {
     path: String,
     source: PanelSource,
     asset: Option<Arc<ClothAsset>>,
+    /// The meshes and the layer paint starts from. An edit never puts them back.
+    garment: Option<GarmentDoc>,
 }
 
 /// One reversible change to the open file (and, for paint, its sim mesh): one undo step.
@@ -880,9 +1043,10 @@ impl ClothDocEdit {
             if snap.asset.is_some() {
                 doc.asset.clone_from(&snap.asset);
             }
+            doc.sync_model();
         }
         // The preview runs the old numbers or mesh: rebuild it on the next tick.
-        panel.preview = None;
+        panel.clear_preview();
     }
 }
 
@@ -920,6 +1084,7 @@ fn snapshot(world: &World) -> Result<Snapshot, PanelError> {
             path: d.path.clone(),
             source: d.source.clone(),
             asset: d.asset.clone(),
+            garment: d.garment.clone(),
         })
         .ok_or_else(|| err("no_doc", "no cloth file is open; pass `path`"))
 }
@@ -931,7 +1096,7 @@ fn push(world: &mut World, before: Snapshot, after: Snapshot, key: Option<String
         key,
         label,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -1035,7 +1200,7 @@ fn edit_instance_in_gesture(
     let mut command = SetProperty::capture(world, target, component, path, value)
         .map_err(|e| err("no_target", e.to_string()))?;
     command.coalesce = gesture.is_some();
-    command.apply(world);
+    command.apply_or_unwind(world);
     {
         let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
         if !joins {
@@ -1100,20 +1265,27 @@ struct PreparedPaint {
     changed: usize,
 }
 
-fn paint_base(world: &World) -> Result<Snapshot, PanelError> {
+fn paint_base(world: &World, map: &str) -> Result<Snapshot, PanelError> {
     let before = snapshot(world)?;
-    let PanelSource::Cloth(_) = &before.source else {
+    let maps = before.source.map_names();
+    if maps.is_empty() {
         return Err(err(
             "no_sim_mesh",
             "paint works on cloth; a soft body has no paintable maps here",
         ));
-    };
-    if before.asset.is_none() {
-        let why = world
-            .get_resource::<ClothPanel>()
-            .and_then(|p| p.doc.as_ref())
-            .and_then(|d| d.sim_error.clone())
-            .unwrap_or_default();
+    }
+    if !maps.contains(&map) {
+        return Err(unknown_map(maps, map));
+    }
+    let doc = world.get_resource::<ClothPanel>().and_then(|p| p.doc.as_ref());
+    if doc.and_then(ClothDoc::sim).is_none() {
+        let why = doc.and_then(|d| d.sim_error.clone()).unwrap_or_default();
+        if before.garment.is_some() {
+            return Err(err(
+                "no_sim_mesh",
+                format!("no sim mesh: the garment's meshes did not load ({why})"),
+            ));
+        }
         return Err(err(
             "no_sim_mesh",
             format!("no sim mesh: no ClothSim uses this asset and it did not cook ({why})"),
@@ -1127,14 +1299,27 @@ fn prepare_paint(
     stroke: &Stroke,
     brush: &ClothBrush,
     shape: Brush,
+    settings: crate::brush_stroke::StrokeSettings,
+    keep_going: impl FnMut(usize, usize) -> bool,
+) -> Result<Option<PreparedPaint>, PanelError> {
+    let _span = tracing::debug_span!("cloth_paint_stroke", points = stroke.len()).entered();
+    let dabs = stroke.dabs_with(shape, settings).map_err(stroke_error)?;
+    paint_dab_list(before, &dabs, brush, keep_going)
+}
+
+fn paint_dab_list(
+    before: Snapshot,
+    dabs: &[Dab],
+    brush: &ClothBrush,
     mut keep_going: impl FnMut(usize, usize) -> bool,
 ) -> Result<Option<PreparedPaint>, PanelError> {
+    if before.garment.is_some() {
+        return garment::paint_dab_list(before, dabs, brush, keep_going);
+    }
     let base = before
         .asset
         .as_deref()
         .ok_or_else(|| err("no_sim_mesh", "no sim mesh"))?;
-    let _span = tracing::debug_span!("cloth_paint_stroke", points = stroke.len()).entered();
-    let dabs = stroke.dabs(shape).map_err(stroke_error)?;
     let centers = dabs.iter().map(|dab| dab.position.to_array()).collect();
     if dabs.iter().all(|dab| dab.strength == 0.0) {
         return Ok(Some(PreparedPaint {
@@ -1224,10 +1409,24 @@ fn publish_paint(world: &mut World, map: &str, paint: PreparedPaint) -> StrokeRe
     }
 }
 
+/// Paints dabs that are already spaced. Does not run the stroke sampler again.
+///
+/// # Errors
+/// The same codes as [`paint_stroke`].
+pub fn paint_dabs(world: &mut World, dabs: &[Dab], brush: &ClothBrush) -> Result<StrokeResult, PanelError> {
+    let _ = brush.checked_brush()?;
+    let before = paint_base(world, &brush.map)?;
+    match paint_dab_list(before, dabs, brush, |_, _| true)? {
+        Some(paint) => Ok(publish_paint(world, &brush.map, paint)),
+        None => Err(err("paint_cancelled", "stroke computation was cancelled")),
+    }
+}
+
 fn paint_samples(world: &mut World, stroke: &Stroke, brush: &ClothBrush) -> Result<StrokeResult, PanelError> {
     let shape = brush.checked_brush()?;
-    let before = paint_base(world)?;
-    match prepare_paint(before, stroke, brush, shape, |_, _| true)? {
+    let before = paint_base(world, &brush.map)?;
+    let settings = crate::brush_stroke::settings_for(world, crate::brush_stroke::BRUSH_CLOTH);
+    match prepare_paint(before, stroke, brush, shape, settings, |_, _| true)? {
         Some(paint) => Ok(publish_paint(world, &brush.map, paint)),
         None => Err(err("paint_cancelled", "stroke computation was cancelled")),
     }
@@ -1244,13 +1443,14 @@ struct PaintJob {
 fn start_paint_job(world: &mut World, stroke: Stroke, brush: ClothBrush) -> Result<(), PanelError> {
     let _span = tracing::debug_span!("cloth_paint_start", points = stroke.len()).entered();
     let shape = brush.checked_brush()?;
-    let before = paint_base(world)?;
+    let before = paint_base(world, &brush.map)?;
     let users = before.asset.as_ref().map_or_else(Vec::new, |asset| {
         regia_agent::cloth::cloth_asset_users(world, &asset.name)
     });
     let label = tr!("ed-cloth-panel-computing-stroke", "Painting cloth stroke");
     let progress = label.clone();
     let map = brush.map.clone();
+    let settings = crate::brush_stroke::settings_for(world, crate::brush_stroke::BRUSH_CLOTH);
     let worker = WorkerJob::spawn(
         world,
         "cloth_paint",
@@ -1258,7 +1458,7 @@ fn start_paint_job(world: &mut World, stroke: Stroke, brush: ClothBrush) -> Resu
         label.clone(),
         "regia-cloth-paint",
         move |ctx| {
-            prepare_paint(before, &stroke, &brush, shape, |i, count| {
+            prepare_paint(before, &stroke, &brush, shape, settings, |i, count| {
                 if i.is_multiple_of(32) {
                     ctx.progress(Some(i as f64 / count as f64), &progress);
                 }
@@ -1277,6 +1477,16 @@ fn start_paint_job(world: &mut World, stroke: Stroke, brush: ClothBrush) -> Resu
 }
 
 fn paint_base_is_current(world: &mut World, before: &Snapshot, users: &[(Entity, Arc<ClothAsset>)]) -> bool {
+    if let Some(base) = &before.garment {
+        return world
+            .get_resource::<ClothPanel>()
+            .and_then(|p| p.doc.as_ref())
+            .is_some_and(|doc| {
+                doc.path == before.path
+                    && doc.garment.as_ref().is_some_and(|g| g.layer == base.layer)
+                    && doc.source == before.source
+            });
+    }
     let Some(base) = before.asset.as_ref() else {
         return false;
     };
@@ -1353,7 +1563,7 @@ fn target_world(world: &World, target: Option<Entity>) -> Affine3A {
 fn preview_params(source: &PanelSource) -> Option<ClothParams> {
     match source {
         PanelSource::Cloth(c) => c.with_preset_resolved().ok().map(|c| c.params),
-        PanelSource::Soft(_) => None,
+        PanelSource::Soft(_) | PanelSource::Garment(_) => None,
     }
 }
 
@@ -1403,6 +1613,20 @@ fn build_preview(world: &World) -> Result<ClothPreview, PanelError> {
 /// # Errors
 /// `cloth_panel_no_doc`, `cloth_panel_no_sim_mesh`, `cloth_panel_bad_value`.
 pub fn step_preview(world: &mut World, steps: u32) -> Result<u64, PanelError> {
+    let garment = world
+        .get_resource::<ClothPanel>()
+        .filter(|p| p.doc.as_ref().is_some_and(|d| d.garment.is_some()));
+    if let Some(needs) = garment.map(|p| p.garment_preview.is_none()) {
+        if needs {
+            let built = garment::build_preview(world)?;
+            panel_mut(world).garment_preview = Some(built);
+        }
+        let _span = tracing::debug_span!("cloth_panel_garment_preview", steps).entered();
+        return panel_mut(world)
+            .garment_preview
+            .as_mut()
+            .map_or(Ok(0), |preview| preview.step(steps));
+    }
     let needs = world
         .get_resource::<ClothPanel>()
         .is_none_or(|p| p.preview.is_none());
@@ -1434,6 +1658,10 @@ pub fn step_preview(world: &mut World, steps: u32) -> Result<u64, PanelError> {
 
 /// One editor frame of the panel: steps the preview once while simulate is on.
 pub fn cloth_panel_tick(world: &mut World) {
+    if let Some(doc) = panel_mut(world).doc.as_mut() {
+        // A restored autosave replaces the source without an edit.
+        doc.sync_model();
+    }
     if world
         .get_resource::<ClothPanel>()
         .is_some_and(|p| p.simulate && p.doc.is_some())
@@ -1609,27 +1837,33 @@ pub fn cloth_gizmo_shapes(world: &World) -> Vec<ClothGizmoShape> {
             });
         }
     }
-    if let Some(asset) = panel.doc.as_ref().and_then(|d| d.asset.as_ref())
+    if let Some(preview) = &panel.garment_preview
+        && !preview.crossings.is_empty()
+    {
+        out.push(preview.crossing_shape());
+    }
+    if let Some(doc) = panel.doc.as_ref()
+        && let Some(sim) = doc.sim()
         && !panel.selected.is_empty()
     {
-        let lod = asset.lod0();
         let place = target_world(world, panel.target);
         let mut normals = Vec::new();
-        vertex_normals(&lod.rest_positions, &lod.triangles, &mut normals);
-        let value = |map: &str, i: usize| {
-            lod.maps
-                .get(map)
+        vertex_normals(sim.positions, sim.triangles, &mut normals);
+        let (reaches, standoffs) = (doc.stored_map("reach"), doc.stored_map("standoff"));
+        let value = |map: &str, values: &Option<Cow<'_, [f32]>>, i: usize| {
+            values
+                .as_ref()
                 .and_then(|m| m.get(i).copied())
-                .unwrap_or_else(|| regia::physics::cloth::asset::ClothMaps::default_of(map))
+                .unwrap_or_else(|| doc.map_default(map))
         };
         for &v in panel.selected.iter().take(MAX_SELECTED) {
             let i = v as usize;
-            let (Some(rest), Some(n)) = (lod.rest_positions.get(i), normals.get(i)) else {
+            let (Some(rest), Some(n)) = (sim.positions.get(i), normals.get(i)) else {
                 continue;
             };
             let p = place.transform_point3(*rest);
             let n = place.transform_vector3(*n).normalize_or_zero();
-            let reach = value("reach", i).clamp(0.0, REACH_DRAW_MAX);
+            let reach = value("reach", &reaches, i).clamp(0.0, REACH_DRAW_MAX);
             out.push(ClothGizmoShape {
                 kind: "reach",
                 vertex: Some(v),
@@ -1639,7 +1873,7 @@ pub fn cloth_gizmo_shapes(world: &World) -> Vec<ClothGizmoShape> {
                 kind: "standoff",
                 vertex: Some(v),
                 segments: square(
-                    p - n * value("standoff", i),
+                    p - n * value("standoff", &standoffs, i),
                     n,
                     STANDOFF_PLANE_SIZE,
                     CLOTH_STANDOFF,
@@ -1683,18 +1917,16 @@ pub fn cloth_gizmo_segments(world: &World) -> Vec<Segment> {
     let Some(panel) = world.get_resource::<ClothPanel>() else {
         return out;
     };
-    let Some(asset) = panel.doc.as_ref().and_then(|d| d.asset.as_ref()) else {
+    let Some((doc, sim)) = panel.doc.as_ref().and_then(|d| Some((d, d.sim()?))) else {
         return out;
     };
-    let lod = asset.lod0();
     if panel.painting {
         let place = target_world(world, panel.target);
-        let values = lod.maps.get(&panel.brush.map);
+        let values = doc.stored_map(&panel.brush.map);
+        let default = doc.map_default(&panel.brush.map);
         let half = 0.01;
-        for (i, rest) in lod.rest_positions.iter().enumerate() {
-            let value = values
-                .and_then(|m| m.get(i).copied())
-                .unwrap_or_else(|| regia::physics::cloth::asset::ClothMaps::default_of(&panel.brush.map));
+        for (i, rest) in sim.positions.iter().enumerate() {
+            let value = values.as_ref().and_then(|m| m.get(i).copied()).unwrap_or(default);
             let color = ramp_color(value, panel.ramp);
             let p = place.transform_point3(*rest);
             out.push((p - Vec3::X * half, p + Vec3::X * half, color));
@@ -1703,11 +1935,14 @@ pub fn cloth_gizmo_segments(world: &World) -> Vec<Segment> {
     }
     if let Some(preview) = &panel.preview {
         let particles = preview.solver.particles();
-        for t in &lod.triangles {
+        for t in sim.triangles {
             let p = t.map(|i| particles.get(i as usize).map_or(Vec3::ZERO, |q| q.position));
             out.push((p[0], p[1], CLOTH_PREVIEW));
             out.push((p[1], p[2], CLOTH_PREVIEW));
         }
+    }
+    if let Some(preview) = &panel.garment_preview {
+        preview.segments(&mut out);
     }
     out
 }
@@ -1721,15 +1956,10 @@ pub fn pick_sim_vertex(world: &World, origin: Vec3, direction: Vec3) -> Option<(
 
 fn pick_sim_on_ray(world: &World, ray: BrushRay) -> Option<(u32, Vec3)> {
     let panel = world.get_resource::<ClothPanel>()?;
-    let asset = panel.doc.as_ref()?.asset.as_ref()?;
-    let lod = asset.lod0();
-    let hit = ray.pick_indexed(
-        target_world(world, panel.target),
-        &lod.rest_positions,
-        &lod.triangles,
-    )?;
+    let sim = panel.doc.as_ref()?.sim()?;
+    let hit = ray.pick_indexed(target_world(world, panel.target), sim.positions, sim.triangles)?;
     let nearest = hit.indices.into_iter().min_by(|a, b| {
-        let distance = |index: u32| lod.rest_positions[index as usize].distance_squared(hit.position);
+        let distance = |index: u32| sim.positions[index as usize].distance_squared(hit.position);
         distance(*a).total_cmp(&distance(*b))
     })?;
     Some((nearest, hit.position))
@@ -1889,7 +2119,9 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
     if let Some(selected) = world
         .get_resource::<crate::selection::Selection>()
         .and_then(crate::selection::Selection::primary)
-        && (world.get::<ClothSimSource>(selected).is_some() || world.get::<SoftSimSource>(selected).is_some())
+        && (world.get::<ClothSimSource>(selected).is_some()
+            || world.get::<SoftSimSource>(selected).is_some()
+            || world.get::<GarmentSimSource>(selected).is_some())
     {
         panel_mut(world).target = Some(selected);
     }
@@ -1898,9 +2130,10 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut change: Option<ClothChange> = None;
     let mut instance: Option<InstanceChange> = None;
     let mut do_save = false;
+    let mut garment_ask = garment::GarmentAsk::default();
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.path_input)
+            crate::controls::floor_singleline(ui, &mut panel.path_input)
                 .hint_text(tr!("ed-cloth-panel-cloth-cape-cloth-ron", "cloth/cape.cloth.ron")),
         );
         if ui.button(tr!("ed-cloth-panel-open", "Open")).clicked() {
@@ -1944,21 +2177,36 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
                 change = Some(ClothChange::Preset(preset));
             }
         }
+        if let (PanelSource::Garment(g), Some(garment)) = (&doc.source, &doc.garment) {
+            let telemetry = garment::telemetry(world, &panel);
+            garment_ask = garment::draw(ui, g, garment, telemetry.as_ref());
+            change = garment_ask.change.take();
+        }
         egui::Grid::new("cloth-params").num_columns(2).show(ui, |ui| {
             let names = match &doc.source {
                 PanelSource::Cloth(_) => CLOTH_PARAMS,
                 PanelSource::Soft(_) => SOFT_PARAMS,
+                PanelSource::Garment(_) => GARMENT_PARAMS,
             };
             for name in names {
                 let current = match &doc.source {
                     PanelSource::Cloth(c) => cloth_param(&c.params, name),
                     PanelSource::Soft(s) => soft_param(s, name),
+                    PanelSource::Garment(g) => garment_param(&g.learned_params, name),
                 };
                 let Some(mut v) = current else {
                     continue;
                 };
                 ui.label(*name);
-                let whole = matches!(*name, "substeps" | "iterations");
+                if garment::has_slider(&doc.source, name) {
+                    let slider = egui::Slider::new(&mut v, 1.0..=garment::MAX_ITERATIONS as f32).step_by(1.0);
+                    if ui.add(slider).changed() {
+                        change = Some(ClothChange::Param((*name).to_owned(), v));
+                    }
+                    ui.end_row();
+                    continue;
+                }
+                let whole = garment::is_count(name);
                 let drag = egui::DragValue::new(&mut v).speed(if whole { 0.1 } else { 0.001 });
                 let drag = if whole {
                     drag.range(1.0..=64.0).fixed_decimals(0)
@@ -2028,21 +2276,21 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
                     instance = Some(InstanceChange::LodDistances(d));
                 }
             });
-        } else {
+        } else if doc.garment.is_none() {
             ui.weak(tr!(
                 "ed-cloth-panel-select-an-entity-with-a",
                 "Select an entity with a ClothSimSource to edit its blend and LOD distances."
             ));
         }
         ui.separator();
-        if matches!(doc.source, PanelSource::Cloth(_)) {
+        if !doc.source.map_names().is_empty() {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut panel.painting, tr!("ed-cloth-panel-paint", "Paint"));
                 egui::ComboBox::from_id_salt("cloth-map")
                     .selected_text(tr!("ed-cloth-panel-map", "map: { $map }", map = panel.brush.map))
                     .show_ui(ui, |ui| {
-                        for m in MAP_NAMES {
-                            ui.selectable_value(&mut panel.brush.map, m.to_owned(), m);
+                        for m in doc.source.map_names() {
+                            ui.selectable_value(&mut panel.brush.map, (*m).to_owned(), *m);
                         }
                     });
                 ui.add(
@@ -2089,9 +2337,9 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
                 ui.checkbox(&mut panel.gizmos, tr!("ed-cloth-panel-gizmos", "Gizmos"))
                     .on_hover_text(tr!("ed-cloth-panel-gizmo-group-cloth", "Gizmo group `cloth`"));
             });
-            match &doc.asset {
-                Some(asset) => {
-                    ui.weak(tr!("ed-cloth-panel-sim-mesh-vertices-triangles-selected", "sim mesh ({ $sim_from }): { $len } vertices, { $len2 } triangles; { $len3 } selected (Ctrl-click in paint mode)", sim_from = doc.sim_from, len = asset.lod0().rest_positions.len(), len2 = asset.lod0().triangles.len(), len3 = panel.selected.len()));
+            match doc.sim() {
+                Some(sim) => {
+                    ui.weak(tr!("ed-cloth-panel-sim-mesh-vertices-triangles-selected", "sim mesh ({ $sim_from }): { $len } vertices, { $len2 } triangles; { $len3 } selected (Ctrl-click in paint mode)", sim_from = doc.sim_from, len = sim.positions.len(), len2 = sim.triangles.len(), len3 = panel.selected.len()));
                 }
                 None => {
                     ui.weak(tr!(
@@ -2101,22 +2349,27 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
                     ));
                 }
             }
-            if let Some(p) = &panel.preview {
+            let steps = panel
+                .preview
+                .as_ref()
+                .map(|p| p.steps)
+                .or_else(|| panel.garment_preview.as_ref().map(|p| p.steps));
+            if let Some(steps) = steps {
                 ui.weak(tr!(
                     "ed-cloth-panel-preview-steps",
                     "preview: { $steps } steps",
-                    steps = p.steps
+                    steps = steps
                 ));
             }
         }
     } else {
         ui.weak(tr!(
             "ed-cloth-panel-open-a-cloth-ron-or",
-            "Open a .cloth.ron or .soft.ron from the project to edit and paint it."
+            "Open a .cloth.ron, .soft.ron or .garment.ron from the project to edit and paint it."
         ));
     }
     if !panel.simulate {
-        panel.preview = None;
+        panel.clear_preview();
     }
     if let Some(e) = &panel.error {
         e.draw(ui);
@@ -2126,6 +2379,7 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
         panel.last_instance_gesture = None;
     }
     *panel_mut(world) = panel;
+    crate::brush_stroke::stroke_section(ui, world, crate::brush_stroke::BRUSH_CLOTH);
 
     let mut result: Result<(), PanelError> = Ok(());
     if let Some(path) = open {
@@ -2133,6 +2387,19 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
     }
     if let Some(change) = change {
         result = result.and_then(|()| edit_file(world, &change).map(|_| ()));
+    }
+    if let Some(path) = garment_ask.model {
+        result = result
+            .and_then(|()| garment::model_change(world, &path))
+            .and_then(|change| edit_file(world, &change).map(|_| ()));
+    }
+    if let Some(name) = garment_ask.fabric {
+        result = result
+            .and_then(|()| garment::fabric_change(world, name))
+            .and_then(|change| edit_file(world, &change).map(|_| ()));
+    }
+    if let Some(layer) = garment_ask.layer {
+        result = result.and_then(|()| garment::set_layer(world, &layer));
     }
     if let Some(change) = instance {
         result = result.and_then(|()| edit_instance_in_gesture(world, &change, gesture).map(|_| ()));
@@ -2156,8 +2423,9 @@ fn wind_json(w: WindSetting) -> Value {
     }
 }
 
-fn source_json(source: &PanelSource) -> Value {
+fn source_json(source: &PanelSource, garment: Option<&GarmentDoc>) -> Value {
     match source {
+        PanelSource::Garment(g) => garment::source_json(g, garment),
         PanelSource::Cloth(c) => {
             let params: serde_json::Map<String, Value> = CLOTH_PARAMS
                 .iter()
@@ -2218,12 +2486,12 @@ pub fn state_json(world: &World) -> Value {
         "open": doc.is_some(),
         "path": doc.map(|d| d.path.clone()),
         "dirty": doc.is_some_and(ClothDoc::dirty),
-        "source": doc.map(|d| source_json(&d.source)),
-        "sim_mesh": doc.and_then(|d| d.asset.as_ref()).map(|a| json!({
+        "source": doc.map(|d| source_json(&d.source, d.garment())),
+        "sim_mesh": doc.and_then(ClothDoc::sim).map(|sim| json!({
             "from": doc.map_or("none", |d| d.sim_from),
-            "vertices": a.lod0().rest_positions.len(),
-            "triangles": a.lod0().triangles.len(),
-            "dirty": a.dirty,
+            "vertices": sim.positions.len(),
+            "triangles": sim.triangles.len(),
+            "dirty": doc.is_some_and(|d| d.asset.as_ref().map_or_else(|| d.dirty(), |a| a.dirty)),
         })),
         "sim_error": doc.and_then(|d| d.sim_error.clone()),
         "instance": instance,
@@ -2242,7 +2510,8 @@ pub fn state_json(world: &World) -> Value {
             "steps": p.steps,
             "digest": format!("{:016x}", p.solver.state_digest()),
             "centroid": p.solver.centroid().to_array(),
-        })),
+        })).or_else(|| panel.garment_preview.as_ref().map(GarmentPreview::json)),
+        "telemetry": garment::telemetry(world, panel).map(|t| t.json()),
         "gizmos": panel.gizmos,
         "selected": panel.selected,
         "gizmo_shapes": {
@@ -2250,6 +2519,7 @@ pub fn state_json(world: &World) -> Value {
             "snapshot": count("snapshot"),
             "reach": count("reach"),
             "standoff": count("standoff"),
+            "intersection": count("intersection"),
         },
         "undo_depth": world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth),
         "redo_depth": world.get_resource::<UndoStack>().map_or(0, UndoStack::redo_depth),
@@ -2269,6 +2539,15 @@ fn open_and_target(world: &mut World, params: &Value) -> Result<(), RpcError> {
     }
     if let Some(path) = params.get("path").and_then(Value::as_str) {
         open_file(world, path).map_err(|e| e.rpc(HINT))?;
+    }
+    match params.get("layer") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(layer)) => garment::set_layer(world, layer).map_err(|e| e.rpc(HINT))?,
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "`layer` must be the name of a garment layer",
+            ));
+        }
     }
     Ok(())
 }
@@ -2385,7 +2664,8 @@ fn brush_of(base: &ClothBrush, params: &Value) -> Result<ClothBrush, RpcError> {
 
 fn cloth_panel_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     open_and_target(world, params)?;
-    let changes = changes_of(params)?;
+    let mut changes = garment::changes_of(world, params)?;
+    changes.extend(changes_of(params)?);
     if !changes.is_empty() {
         // All or nothing: validate every change on a copy first.
         let mut probe = snapshot(world).map_err(|e| e.rpc(HINT))?.source;
@@ -2426,8 +2706,8 @@ fn cloth_panel_edit(world: &mut World, params: &Value) -> Result<Value, RpcError
         let len = world
             .get_resource::<ClothPanel>()
             .and_then(|p| p.doc.as_ref())
-            .and_then(|d| d.asset.as_ref())
-            .map(|a| a.lod0().rest_positions.len());
+            .and_then(ClothDoc::sim)
+            .map(|sim| sim.positions.len());
         if let Some(len) = len
             && let Some(bad) = list.iter().find(|&&v| v as usize >= len)
         {
@@ -2466,7 +2746,7 @@ fn cloth_panel_edit(world: &mut World, params: &Value) -> Result<Value, RpcError
         let mut panel = panel_mut(world);
         panel.simulate = on;
         if !on {
-            panel.preview = None;
+            panel.clear_preview();
         }
     }
     if let Some(steps) = params.get("preview_steps").filter(|v| !v.is_null()) {
@@ -2527,7 +2807,7 @@ fn cloth_paint_stroke(world: &mut World, params: &Value) -> Result<Value, RpcErr
     let stroke = if pixels {
         let (view, size) = crate::handles::pane_view(world, params)?;
         let _span = tracing::debug_span!("cloth_paint_pick_path", pixels = pane.len()).entered();
-        let _ = paint_base(world).map_err(|e| e.rpc(HINT))?;
+        let _ = paint_base(world, &brush.map).map_err(|e| e.rpc(HINT))?;
         let mut stroke = Stroke::default();
         for (i, hit) in
             mesh_brush::pick_path(&view, size, &pane, |ray| pick_sim_on_ray(world, ray)).enumerate()
@@ -2565,8 +2845,7 @@ fn cloth_paint_stroke(world: &mut World, params: &Value) -> Result<Value, RpcErr
             world
                 .get_resource::<ClothPanel>()
                 .and_then(|p| p.doc.as_ref())
-                .and_then(|d| d.asset.as_ref())
-                .and_then(|a| a.lod0().maps.get(&brush.map).cloned())
+                .and_then(|d| d.stored_map(&brush.map))
         );
     }
     Ok(out)
@@ -2613,24 +2892,62 @@ const STATE_PARAMS: &[ParamSchema] = &[param(
     "Check that this entity exists (the state is the panel's).",
 )];
 
+const LAYER_PARAM: ParamSchema = param(
+    "layer",
+    "string",
+    false,
+    "Garment: the layer that paint, the selection and the color ramp work on, by name. It stays active.",
+);
+
 const EDIT_PARAMS: &[ParamSchema] = &[
+    LAYER_PARAM,
+    param(
+        "solver",
+        "string",
+        false,
+        "Garment: auto, learned_gpu, xpbd or skinned.",
+    ),
+    param(
+        "learned_iterations",
+        "number",
+        false,
+        "Garment: iterations per substep of the learned solver, 1 to 30.",
+    ),
+    param(
+        "dat",
+        "boolean",
+        false,
+        "Garment: divide-and-truncate limiting of the learned solver's steps.",
+    ),
+    param(
+        "model",
+        "string",
+        false,
+        "Garment: the trained .clothnet.bin, relative to the garment; its hash goes into the file. null removes it.",
+    ),
+    param(
+        "fabric",
+        "string",
+        false,
+        "Garment: a fabric name (physics.cloth_fabrics lists them); fills the density, tri_ke, tri_ka and edge_ke maps of the active layer for its mesh, one undo step. cloth_fabric_unknown when the name is wrong.",
+    ),
     param(
         "path",
         "string",
         false,
-        "Project-relative .cloth.ron or .soft.ron to open first.",
+        "Project-relative .cloth.ron, .soft.ron or .garment.ron to open first.",
     ),
     param(
         "entity",
         "number",
         false,
-        "The instance (ClothSimSource / SoftSimSource entity) to edit and draw on.",
+        "The instance (ClothSimSource / SoftSimSource / GarmentSimSource entity) to edit and draw on.",
     ),
     param(
         "params",
         "object",
         false,
-        "{ name: number } for the CLOTH_PARAMS / SOFT_PARAMS names (each one undo step).",
+        "{ name: number } for the CLOTH_PARAMS / SOFT_PARAMS / GARMENT_PARAMS names (each one undo step).",
     ),
     param(
         "preset",
@@ -2704,6 +3021,7 @@ const EDIT_PARAMS: &[ParamSchema] = &[
 ];
 
 const STROKE_PARAMS: &[ParamSchema] = &[
+    LAYER_PARAM,
     param(
         "points",
         "array",
@@ -2751,10 +3069,12 @@ const STROKE_PARAMS: &[ParamSchema] = &[
     ),
 ];
 
-const STATE_RESULT: &str = "{ open, path, dirty, source: { kind, name, preset?, params, tether?, self_collision?, wind_model?, maps }, \
+const STATE_RESULT: &str = "{ open, path, dirty, source: { kind, name, preset?, params, tether?, self_collision?, wind_model?, maps, solver?, dat?, \
+    model?: { path, blake3, precision, error }, models?, layer?, fabric?, layers?: [{ name, layer_index, vertices, maps }], lods? }, \
     sim_mesh: { from, vertices, triangles, dirty } | null, sim_error, instance: { entity, blend, lod_distances } | null, \
     paint: { on, map, value, radius, falloff, strength, spacing, ramp }, simulate, preview: { steps, digest, centroid } | null, \
-    gizmos, selected, gizmo_shapes: { proxy, snapshot, reach, standoff }, undo_depth, redo_depth, paint_job, error }";
+    telemetry: { from, fallback_level, fallback_reason, fallback_message, iterations, gpu_ms, residual, intersections, nan_faults } | null, \
+    gizmos, selected, gizmo_shapes: { proxy, snapshot, reach, standoff, intersection }, undo_depth, redo_depth, paint_job, error }";
 
 /// The cloth panel's agent surface.
 #[must_use]
@@ -2764,8 +3084,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.cloth_panel_state",
                 tool: "cloth_panel_state",
-                description: "The cloth inspector and paint mode (spec 55 § 6): the open .cloth.ron / .soft.ron, its \
-                    parameters, the target instance's blend and LOD distances, the brush, the preview and the `cloth` \
+                description: "The cloth inspector and paint mode (spec 55 § 6): the open .cloth.ron / .soft.ron / \
+                    .garment.ron, its parameters, the target instance's blend and LOD distances, the brush, the preview and the `cloth` \
                     gizmo counts.",
                 params: STATE_PARAMS,
                 result: STATE_RESULT,
@@ -2779,7 +3099,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.cloth_panel_edit",
                 tool: "cloth_panel_edit",
                 description: "Edit through the cloth panel: open a file, change parameters, the starting point, \
-                    self-collision, wind model, the instance's blend and LOD distances (each change one undo step), set \
+                    self-collision, wind model, a garment's solver, model and layer, the instance's blend and LOD distances (each change one undo step), set \
                     the brush, gizmos, selection and simulate preview, undo / redo, save atomically.",
                 params: EDIT_PARAMS,
                 result: "the editor.cloth_panel_state result plus { written }",

@@ -108,16 +108,36 @@ fn file_id(file: &std::fs::File) -> Option<FileId> {
     }
 }
 
-/// The id of the file `path` names right now (opened without following a final symlink, so a
-/// swapped-in link describes itself and compares unequal).
+/// The id of what `path` names right now, never through a final symlink: a swapped-in link gives its
+/// own id and compares unequal to the file an `open` through it reached.
 fn path_id(path: &Path) -> Option<FileId> {
-    file_id(&open_no_follow(path).ok()?)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // `lstat`: `open` follows links here.
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(FileId::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        file_id(&open_no_follow(path).ok()?)
+    }
+}
+
+/// Whether `file`, just opened from `path` with [`open_no_follow`], is a regular file that was not
+/// reached through a symlink put at `path` after its type was checked.
+pub(crate) fn opened_directly(path: &Path, file: &std::fs::File) -> bool {
+    // On Windows the handle describes the link itself, which is not a regular file.
+    file.metadata().is_ok_and(|meta| meta.is_file()) && (!cfg!(unix) || path_id(path) == file_id(file))
 }
 
 /// Opens `path` without following a final symlink or reparse point on Windows (the handle then
 /// describes the link itself, which is not a regular file and is refused); elsewhere `file_id`
 /// guards the swap.
-fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -495,11 +515,15 @@ impl CrashReporter {
 
 /// What leaves the machine of an uploaded report or match log: its text (invalid UTF-8 becomes
 /// U+FFFD; the upload is `text/plain`) through `regia_core::privacy::scrub_log`, the pipeline a
-/// report's fields are written through. The home folder becomes `~`, secrets and the game's
-/// registered secrets `[redacted]` and email addresses `[email]` (ADR-3285, ADR-14441). An upload
+/// report's fields are written through, after every private-key block in it was hidden whole. The
+/// home folder becomes `~`, secrets and the game's registered secrets `[redacted]` and email
+/// addresses `[email]` (ADR-3285, ADR-14441). An upload
 /// never runs inside a panic hook, so it waits for the secret registry rather than failing closed.
 pub fn scrub_upload(bytes: &[u8]) -> Vec<u8> {
-    regia_core::privacy::scrub_log(&String::from_utf8_lossy(bytes)).into_bytes()
+    let text = String::from_utf8_lossy(bytes);
+    // Registered secrets go first: one may cover part of a key block.
+    let text = regia_core::privacy::hide_registered_secrets(&text);
+    regia_core::privacy::scrub_log(&crate::outbox::redact_key_blocks(&text)).into_bytes()
 }
 
 /// The `Startup` system set holding the next-start upload. A game that loads its endpoint and
@@ -811,6 +835,23 @@ mod tests {
         assert_eq!((summary.uploaded, summary.failed), (0, 1));
         assert!(!removed.get());
         assert!(target.exists());
+    }
+
+    /// The check after `open` must tell a link from its target, or a link swapped in between the type check and
+    /// the open is read through.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_the_file_it_points_to() {
+        let d = dir("crash-link-id");
+        let target = d.join("target.txt");
+        std::fs::write(&target, "elsewhere").expect("write");
+        let link = d.join("crash-link.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let opened = open_no_follow(&link).expect("open follows the link");
+        let id = file_id(&opened).expect("id");
+        assert_eq!(path_id(&target), Some(id));
+        assert_ne!(path_id(&link), Some(id));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

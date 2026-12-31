@@ -25,15 +25,18 @@ fn key_json(key: &regia_render::pipeline_cache::PipelineCacheKey) -> Value {
 
 /// Fail-closed upload authorization: requires a non-read-only agent profile with `tools`
 /// permission AND a `CrashReporter` resource with explicit user consent and a valid endpoint
-/// (`CrashReporter::enabled()`).
-fn is_upload_authorized(world: &World) -> bool {
+/// (`CrashReporter::enabled()`), and a caller whose own scope, run grant or seat includes `tools`.
+fn is_upload_authorized(world: &mut World) -> bool {
     let agent_ok = world
         .get_resource::<crate::AgentPermissions>()
         .is_some_and(|perms| !perms.config.read_only && perms.allows(Permission::Tools));
     let host_ok = world
         .get_resource::<regia_crash::CrashReporter>()
         .is_some_and(regia_crash::CrashReporter::enabled);
-    agent_ok && host_ok
+    agent_ok
+        && host_ok
+        && crate::scope::check_caller_permission(world, "diagnostics.report_sources", Permission::Tools)
+            .is_ok()
 }
 
 fn is_safe_cache_name(name: &str) -> bool {
@@ -66,7 +69,7 @@ fn invalid_payload_error(message: impl Into<String>) -> RpcError {
 /// Lists the configured artifact inventory without accepting caller-supplied paths, validates
 /// pipeline-cache payloads, and enforces upload authorization before accepting cache keys
 /// (ADR-8058, ADR-11556).
-pub(crate) fn report_sources(world: &World, params: &Value) -> Result<Value, RpcError> {
+pub(crate) fn report_sources(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     crate::params::check_known_and_types("diagnostics.report_sources", params, &[])?;
     let authorize_upload = crate::params::opt_bool(params, "authorize_upload")?.unwrap_or(false);
     let cache_name = crate::params::opt_str(params, "cache_name")?;
@@ -275,5 +278,62 @@ mod tests {
         .expect("synchronous")
         .expect_err("no arbitrary paths");
         assert_eq!(error.code, crate::protocol::INVALID_PARAMS);
+    }
+
+    /// The profile holds `tools`, but the caller's tool scope, its seat or its run grant does not:
+    /// none of them may be told the pipeline cache is theirs to upload.
+    #[test]
+    fn upload_authorization_needs_the_callers_own_tools_permission() {
+        fn world() -> World {
+            let mut world = World::new();
+            world.insert_resource(crate::AgentPermissions {
+                config: crate::AgentConfig {
+                    permissions: ["read", "tools"].map(str::to_owned).into(),
+                    ..crate::AgentConfig::default()
+                },
+                source: None,
+            });
+            world.insert_resource(regia_crash::CrashReporter {
+                endpoint: "https://crash.example/upload".into(),
+                consent: true,
+                ..Default::default()
+            });
+            world
+        }
+        let ask = |world: &mut World| report_sources(world, &json!({ "authorize_upload": true }));
+        let refused = |world: &mut World, who: &str| {
+            let error = ask(world).expect_err(who);
+            assert_eq!(error.code, PERMISSION_DENIED, "{who}");
+        };
+        // The master agent gets past the permission check, to the cache this world does not have.
+        let master = ask(&mut world()).expect_err("no cache is configured");
+        assert_eq!(
+            master.data.expect("data")["code"],
+            "report_sources_invalid_payload"
+        );
+
+        let mut scoped = world();
+        scoped.insert_resource(crate::scope::AgentCaller(std::sync::Arc::new(
+            crate::scope::ToolScope::new("reader", [Permission::Read], vec!["diagnostics.*".into()]),
+        )));
+        refused(&mut scoped, "a scoped tool");
+
+        for (seat, name) in [("assist", "assist"), ("off", "off")] {
+            let dir = regia_test_utils::unique_temp_dir("report-sources-seat");
+            std::fs::write(dir.join("Regia.toml"), format!("[agent]\nseat = \"{seat}\"\n"))
+                .expect("manifest");
+            let mut assistant = world();
+            assistant.insert_resource(crate::AgentSettings {
+                project_dir: Some(dir),
+            });
+            assistant.insert_resource(crate::seat::AssistantContext { id: 1 });
+            refused(&mut assistant, name);
+        }
+
+        let mut granted = world();
+        let grants = crate::automation::AutomationTokens::new(std::path::PathBuf::new());
+        grants.issue_device_launch("run-grant".into());
+        granted.insert_resource(grants.lookup("run-grant").expect("grant"));
+        refused(&mut granted, "a run grant");
     }
 }

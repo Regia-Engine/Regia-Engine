@@ -1,0 +1,79 @@
+// One rule per consequent kind, one input per membership shape.
+(
+    format_version: 1,
+    name: "troop-rifleman",
+    description: "Advance, fire in bursts, fall back when morale is gone.",
+    seed: 77,
+    commitment_bonus: 0.05,
+    min_activation: 0.01,
+    default_action: "locomotion",
+    default_goal_mode: FollowFlowField,
+    vars: [
+        (name: "health_norm", default: 1.0),
+        (name: "morale", default: 0.85),
+        (name: "heat", default: 0.0, min: 0.0, max: 4.0),
+    ],
+    inputs: [
+        (
+            name: "threat",
+            channel: "threat_distance",
+            terms: [
+                (name: "close", shape: RampDown(8.0, 20.0)),
+                (name: "mid", shape: Triangular(12.0, 28.0, 45.0)),
+                (name: "far", shape: RampUp(35.0, 60.0)),
+            ],
+        ),
+        (
+            name: "morale",
+            channel: "var.morale",
+            terms: [
+                (name: "low", shape: Trapezoid(0.0, 0.0, 0.2, 0.45)),
+                (name: "steady", shape: RampUp(0.4, 0.7)),
+                (name: "average", shape: Gaussian(0.5, 0.1)),
+            ],
+        ),
+        (name: "firing", channel: "action.fire_burst", terms: [(name: "yes", shape: RampUp(0.0, 1.0))]),
+        (name: "holding", channel: "goal_mode.Hold", terms: [(name: "yes", shape: RampUp(0.0, 1.0))]),
+        (name: "always", channel: "crowd_density", terms: [(name: "on", shape: Constant(0.2))]),
+    ],
+    outputs: [
+        (name: "action", target: Action, defuzz: WinnerTakeAll),
+        (name: "goal", target: GoalMode, defuzz: WinnerTakeAll),
+        (name: "speed", target: DesiredSpeed, max: 5.5, default_value: 1.6),
+        (
+            name: "turn",
+            target: HeadingDelta,
+            defuzz: MamdaniCentroid16,
+            min: -0.5,
+            max: 0.5,
+            terms: [(name: "left", shape: RampDown(-0.5, 0.0)), (name: "right", shape: RampUp(0.0, 0.5))],
+        ),
+        (name: "aim", target: AdditiveWeight(0)),
+        (name: "heat", target: VarRate("heat"), min: -1.0, max: 1.0, default_value: -0.25),
+        (name: "morale", target: VarAssign("morale"), default_value: 0.85),
+    ],
+    rules: [
+        (
+            name: "advance_steady",
+            when: AndMin([Term("threat", "far"), Term("morale", "steady")]),
+            then: [Action("locomotion"), Scalar("speed", 2.8), GoalMode(FollowFlowField)],
+        ),
+        (
+            name: "engage_mid",
+            when: AndProd([Term("threat", "mid"), Not(Term("morale", "low"))]),
+            then: [Action("fire_burst"), Scalar("aim", 1.0), Scalar("heat", 1.0), GoalMode(Hold)],
+        ),
+        (
+            name: "leave_firing_when_far",
+            weight: 2.0,
+            when: AndMin([Term("firing", "yes"), Term("threat", "far")]),
+            then: [Action("locomotion")],
+        ),
+        (
+            name: "fall_back",
+            when: OrMax([Term("morale", "low"), Term("threat", "close")]),
+            then: [Scalar("speed", 5.0), GoalMode(FleeTarget), Term("turn", "left")],
+        ),
+        (when: OrProbSum([Term("always", "on"), Term("holding", "yes")]), then: [Scalar("morale", 0.9)]),
+    ],
+)

@@ -227,8 +227,11 @@ ray-cast car. None of them is a lockstep model. A lockstep game uses
   `VehicleInput`. Forward is the same axis as the car.
 - **Aircraft** (`regia_physics::aero`, `.aircraft.ron`). One dynamic body, lifting surfaces,
   engines, and landing-gear rays. Positive pitch raises the nose, positive roll lowers the right
-  wing, positive yaw turns the nose right. The model has no downwash, no ground effect, no
-  propeller wash, no compressibility, and no stall hysteresis. `trim` solves level flight offline.
+  wing, positive yaw turns the nose right. `trim` solves level flight offline. Wing downwash on
+  the tail, ground effect, propeller slipstream, torque and gyroscopic moment, compressibility, and
+  stall hysteresis are optional and off by default. Turn each on in `AircraftConfig::effects` or in an
+  engine's `propeller`. The model has no P-factor, no slipstream swirl, and no fuel burn. See
+  [Aircraft (agents)](../agents/aircraft.md).
 - **Tracks** (`regia_physics::vehicle_track`). Two track speeds on one rigid body in the XZ plane.
   This is a pure function, not the wheeled solver. Throttle is clamped to −1..=1. Coasting moves
   a track toward zero and does not reverse it. Yaw rate is the speed difference divided by the

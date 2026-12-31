@@ -8,6 +8,13 @@ use std::path::{Path, PathBuf};
 
 thread_local! {
     /// File bodies [`ModFiles::from_dir`] has read on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MOD_FILE_BODY_READS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -275,7 +282,9 @@ impl ModFiles {
     /// The Lua files (`luamod.ron` and `*.lua`) of mod `id` mounted at `mods://` (ADR-2418): the
     /// mod's own files, whether or not a later mod overrides them, read through the confined mount.
     /// Works the same on every platform, Android included. A read the mount refuses is
-    /// [`FilesError::Io`] with the `mods_*` code in the message.
+    /// [`FilesError::Io`] with the `mods_*` code in the message. Needs the `ecs` feature (the mount
+    /// lives in the asset crate, which links the ECS).
+    #[cfg(feature = "ecs")]
     pub fn from_mods_vfs(
         mods: &regia_asset::mods_vfs::ModsVfs,
         id: &str,
@@ -322,7 +331,7 @@ impl ModFiles {
         })
     }
 
-    /// Where the mod is mounted: `mods:<mount id>` for [`from_mods_vfs`](Self::from_mods_vfs)
+    /// Where the mod is mounted: `mods:<mount id>` for `from_mods_vfs` (feature `ecs`)
     /// (a Workshop item is `mods:workshop.<item id>`), `dir:<canonical-path hash>` for
     /// [`from_dir`](Self::from_dir), what [`with_mount`](Self::with_mount) set, and `None` for
     /// [`from_map`](Self::from_map). Mounts isolate simultaneous id claims. Frozen luastate v1
@@ -397,6 +406,7 @@ impl ModFiles {
 }
 
 /// The mount prefix of a mod read from `mods://`.
+#[cfg(feature = "ecs")]
 const MODS_MOUNT_PREFIX: &str = "mods:";
 
 /// A fixed-size identity of the canonical directory, including all parents. Hash native path
@@ -408,7 +418,7 @@ fn dir_mount(dir: &Path) -> Result<String, FilesError> {
     })?;
     Ok(format!(
         "dir:{}",
-        regia_asset::content_hash_hex(canonical.as_os_str().as_encoded_bytes())
+        blake3::hash(canonical.as_os_str().as_encoded_bytes()).to_hex()
     ))
 }
 
@@ -587,7 +597,7 @@ fn open_mod_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
         Ok(file) => file,
         // `O_NOFOLLOW` on a symbolic link.
         #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) if regia_core::project_path::is_nofollow_refusal(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
     Ok(file.metadata()?.file_type().is_file().then_some(file))

@@ -112,23 +112,86 @@ holds and `w > 1.5` selects the band. `end <= start` is treated as a step at `st
 (`LINEAR_FOG_MIN_BAND_M`); a negative `start` is clamped to 0. `linear_fog_amount_packed` is the CPU
 copy of the shaders' band.
 
+## Underwater medium
+
+`FogSettings::underwater` (`UnderwaterFog`, ADR-14253) applies a homogeneous water column with
+per-channel Beer–Lambert extinction and in-scattering when the view is submerged:
+
+```text
+T(d)  = exp(−extinction · d)                       per RGB channel, d = eye distance
+color = scene · T(d) + inscatter · (1 − T(d))
+```
+
+Red light absorbs faster than green and blue in natural water (default extinction
+`[0.45, 0.08, 0.04]` 1/m, in-scatter `[0.02, 0.14, 0.24]`). Every fogging pass evaluates `d` at
+its own fragment position — opaque, masked, alpha-blended, subsurface, additive (attenuated by
+`T(d)` without in-scatter), terrain, grass, scatter, impostors and water — so a blended quad or
+particle underwater is fogged by its own distance rather than the opaque depth behind it. Sky
+draws (`fs_sky` and `fs_sky_hdr`) attenuate at the far plane by `T(far)`.
+
+Activate it either per view with `FogSettings::underwater(extinction, color)` (or
+`settings.fog.underwater.enabled = true`), or spatially in the ECS runtime by spawning a
+`WaterVolume` component (`WaterVolume::new(center, half_extent, extinction, color)`). Any camera
+whose eye lies inside a `WaterVolume` automatically activates that volume's medium for its own
+view; an explicit `fog.underwater.enabled = true` overrides the volume.
+
+<!-- ignore-reason: fragment of a host's render setup: `settings` is the game's RenderSettings -->
+```rust,ignore
+use regia_render::{FogSettings, RenderSettings, WaterVolume};
+
+fn configure_underwater(settings: &mut RenderSettings) {
+    settings.fog = FogSettings::underwater([0.45, 0.08, 0.04], [0.02, 0.14, 0.24]);
+}
+```
+
+`params_vec4()` packs an active water column as `(σ_r, σ_g, σ_b, 4)` (`GPU_FOG_UNDERWATER_FLAG`),
+and `color_vec4()` packs `(r, g, b, 0)`. `underwater_transmittance_packed` is the CPU mirror of
+the shaders' `underwater_transmittance`.
+
+## Airless worlds
+
+`FogSettings::airless` (ADR-14253, default `false`) applies the fog band (`FogMode::Linear` or
+`FogMode::Exponential`) to scene geometry only and leaves sky pixels above the horizon unfogged,
+so black space, stars and planets remain visible while distant terrain and meshes fade into the
+fog band.
+
+<!-- ignore-reason: fragment of a host's render setup: `settings` is the game's RenderSettings -->
+```rust,ignore
+use regia_render::{FogSettings, RenderSettings};
+
+fn configure_airless(settings: &mut RenderSettings) {
+    settings.fog = FogSettings::linear_airless(50.0, 175.0, [0.18, 0.18, 0.20]);
+}
+```
+
+With `airless = true`, `FogMode::Linear` packs `w = 3` (`GPU_FOG_LINEAR_AIRLESS_FLAG`) so
+geometry passes evaluate the linear band as usual while `fs_sky` and `fs_sky_hdr` leave sky
+pixels unchanged. `FogSettings`, `FogMode`, `UnderwaterFog` and `WaterVolume` derive `serde`
+`Serialize` and `Deserialize` with `#[serde(default)]`, so existing serialized scenes and
+settings load with `underwater` disabled and `airless: false`.
+
 ### Agent methods
 
 | Method | Permission | What it does |
 |---|---|---|
-| `render.get_fog` | read | `{ enabled, mode, start, end, density, height_falloff, base_height, color, sky_inscatter, amounts }`. With `distances: [..]` (up to 64, metres) and `height`, `amounts` holds `[distance, amount]` pairs from the CPU copy of the shaders' formula. `start` and `end` are `null` for the exponential mode. |
-| `render.set_fog` | edit_scene | Any of `enabled`, `mode` (`"exponential"` or `"linear"`), `start`, `end`, `color` (`[r, g, b]`), `density`, `height_falloff`, `base_height`, `sky_inscatter`; omitted fields keep their values. Answers `{ before, after }`. Not saved. |
+| `render.get_fog` | read | `{ enabled, mode, start, end, density, height_falloff, base_height, color, sky_inscatter, airless, underwater, amounts }`. `underwater` is `{ enabled, extinction, color }`. With `distances: [..]` (up to 64, metres) and `height`, `amounts` holds `[distance, amount]` pairs from the CPU copy of the shaders' formula (luminance-weighted absorption when underwater). `start` and `end` are `null` for the exponential mode. |
+| `render.set_fog` | edit_scene | Any of `enabled`, `mode` (`"exponential"` or `"linear"`), `start`, `end`, `color` (`[r, g, b]`), `density`, `height_falloff`, `base_height`, `sky_inscatter`, `airless`, `underwater` (`{ enabled?, extinction?, color? }`); omitted fields keep their values. Answers `{ before, after }`. Not saved. |
 
 ```sh
-regia agent call render.set_fog '{"enabled": true, "mode": "linear", "start": 50, "end": 175, "color": [0.212, 0.06, 0.006]}' --project <project>
+regia agent call render.set_fog '{"enabled": true, "mode": "linear", "start": 50, "end": 175, "color": [0.212, 0.06, 0.006], "airless": true}' --project <project>
+regia agent call render.set_fog '{"underwater": {"enabled": true, "extinction": [0.45, 0.08, 0.04], "color": [0.02, 0.14, 0.24]}}' --project <project>
 regia agent call render.get_fog '{"distances": [25, 112.5, 400]}' --project <project>
 ```
 
 Errors: `F0003` without a `RenderSettings` resource; `F0002` for a linear mode without `start` and
-`end`, `end <= start`, a negative `start`, `start` / `end` on an exponential fog, an unknown mode, or a
-value of the wrong type (`data.param` names it). A refused call leaves the fog as it was.
+`end`, `end <= start`, a negative `start`, `start` / `end` on an exponential fog, an unknown mode,
+an unknown `underwater` field, negative or non-finite numbers, or a value of the wrong type
+(`data.param` names it). A refused call leaves the fog as it was.
 
 What a good linear frame looks like: a surface nearer than `start` keeps its colour exactly, one
 past `end` is the fog colour exactly, and the step between is linear in distance (no height
-dependence: a hill top and a valley at the same distance get the same amount).
+dependence: a hill top and a valley at the same distance get the same amount). With `airless`
+enabled, sky pixels above the horizon are bit-identical to fog-off while terrain is fogged.
+With `underwater` enabled, red attenuates faster than blue and a blended quad is fogged by its
+own distance rather than the depth behind it.
 

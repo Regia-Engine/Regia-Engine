@@ -15,11 +15,19 @@ use regia_audio::{
     PropagationContext, Spreading, audio_propagation_sync, db_to_gain, ground_arrival, propagate,
 };
 use regia_core::math::Vec3;
+use regia_ecs::ecs::schedule::SingleThreadedExecutor;
 use regia_ecs::prelude::*;
 
 struct Counting;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -187,6 +195,9 @@ fn propagation_sync_allocates_nothing_while_emitters_are_unchanged() {
             });
         }
         let mut schedule = Schedule::default();
+        // The counter is per thread. This executor runs the system on the counting thread and
+        // leaves out what the parallel executor allocates when it waits for a worker.
+        schedule.set_executor(SingleThreadedExecutor::new());
         schedule.add_systems(audio_propagation_sync);
         // First runs build the schedule state and the emitter map.
         schedule.run(&mut world);

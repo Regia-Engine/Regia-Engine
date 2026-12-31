@@ -149,6 +149,11 @@ impl VersionStamp {
         );
     }
 
+    /// Bytes [`VersionStamp::encode_tagged`] writes for this stamp, marker included.
+    pub fn encoded_len(&self) -> usize {
+        STAMP_MAGIC.len() + 4 + 4 + 8 + 1 + cut(&self.game_version, MAX_GAME_VERSION_BYTES).len()
+    }
+
     /// Reads a tagged stamp at the start of `bytes` (bytes after it, such as zero padding, are
     /// ignored). `Ok(None)` when no marker is there (a build that predates stamps: zero padding, or
     /// nothing); an error when the marker is there but the stamp is cut or malformed.

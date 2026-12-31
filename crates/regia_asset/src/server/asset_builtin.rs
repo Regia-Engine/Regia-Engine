@@ -63,6 +63,7 @@ impl AssetLoader for MeshLoader {
         mesh.positions = Vec::new();
         mesh.normals = Vec::new();
         mesh.uvs = Vec::new();
+        mesh.uv1 = Vec::new();
         mesh.tangents = Vec::new();
         mesh.indices = Vec::new();
         mesh.colors = Vec::new();
@@ -173,12 +174,13 @@ impl AssetLoader for MaterialLoader {
     }
 }
 
-/// Registers the four built-in loaders on a server that just opened.
+/// Registers the built-in loaders on a server that just opened.
 pub(super) fn register_builtin_loaders(server: &mut AssetServer) {
     server.register_loader(MeshLoader);
     server.register_loader(TextureLoader);
     server.register_loader(ImageLoader);
     server.register_loader(MaterialLoader);
+    server.register_loader(crate::gaussian_splats::SplatAssetLoader);
 }
 
 /// The [`LoadedKind`] a hot reload of a counted built-in value reports.

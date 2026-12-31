@@ -244,6 +244,61 @@ fn rules_check_cli_reports_errors_with_codes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ADR-16641: `regia crowd check` runs the loader of each file's format, prints a problem with its code and field
+/// path, and exits non-zero when a file has one.
+#[test]
+fn crowd_check_cli_reports_errors_with_codes() {
+    let dir = regia_test_utils::unique_temp_dir("crowd-check-cli");
+    let brain = include_str!("../../regia_agent/tests/fixtures/format-corpus/crowd-brain/v1.crowdbrain.ron");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("write");
+        path
+    };
+    let good = write("good.crowdbrain.ron", brain);
+    let version = write(
+        "version.crowdbrain.ron",
+        &brain.replacen("format_version: 1", "format_version: 9", 1),
+    );
+    let other = write("other.ron", brain);
+    let run = |args: &[&std::path::Path], json: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_regia"));
+        command.args(["crowd", "check"]).args(args);
+        if json {
+            command.arg("--json");
+        }
+        command.output().expect("run regia crowd check")
+    };
+    let out = run(&[&good], false);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("ok ") && text.contains("crowd-brain v1 \"troop-rifleman\""),
+        "{text}"
+    );
+
+    let out = run(&[&good, &version, &other], false);
+    assert!(!out.status.success(), "a bad file fails the command");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("crowd_brain_version at format_version"), "{text}");
+    assert!(text.contains("crowd_file_format"), "{text}");
+
+    let out = run(&[&good, &version, &other], true);
+    assert!(!out.status.success());
+    let reports: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let codes: Vec<Option<&str>> = reports
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|r| r["errors"][0]["code"].as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        [None, Some("crowd_brain_version"), Some("crowd_file_format")]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The viewer's offline application flags are part of the documented CLI surface.
 #[test]
 fn viewer_pack_documents_pwa_options() {

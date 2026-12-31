@@ -1008,14 +1008,28 @@ impl ObjectiveBoard {
             .collect()
     }
 
-    /// Undo the match end the objective rules recorded on this step from `events_from` on (a
-    /// round end with rounds on): the board plays on and the `MatchOver` event is dropped.
-    pub(super) fn reopen(&mut self, events_from: usize) {
+    /// The place of the next event, counted from the first event ever queued. Unlike an index it
+    /// stays right when the pending cap drops older events; [`Self::index_of_mark`] reads it.
+    pub(super) fn event_mark(&self) -> u64 {
+        let pending = u64::try_from(self.events.len()).unwrap_or(u64::MAX);
+        self.events_dropped.saturating_add(pending)
+    }
+
+    /// The index in `events` of the oldest pending event queued since `mark`.
+    pub(super) fn index_of_mark(&self, mark: u64) -> usize {
+        usize::try_from(mark.saturating_sub(self.events_dropped))
+            .unwrap_or(usize::MAX)
+            .min(self.events.len())
+    }
+
+    /// Undo the match end the objective rules recorded on this step since `mark`
+    /// ([`Self::event_mark`]; a round end with rounds on): the board plays on and the `MatchOver`
+    /// event is dropped.
+    pub(super) fn reopen(&mut self, mark: u64) {
         self.match_over = false;
         self.match_over_tick = None;
         self.end_reason = None;
-        let start = events_from.min(self.events.len());
-        let mut index = start;
+        let mut index = self.index_of_mark(mark);
         while index < self.events.len() {
             if matches!(self.events[index], RulesEvent::MatchOver { .. }) {
                 self.events.remove(index);

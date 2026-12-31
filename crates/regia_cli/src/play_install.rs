@@ -1189,13 +1189,13 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `path` names a file or folder below the folder it is unpacked to, by the update archives' rule
+/// ([`regia_update::archive::check_name`]), which is the same on every host.
 fn safe_rel(path: &str) -> bool {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
-        return false;
-    }
-    Path::new(path)
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
+    regia_update::archive::check_name(path).is_ok_and(|parts| !parts.is_empty())
+        && Path::new(path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
 }
 
 fn unpack_ustar(bytes: &[u8], dest: &Path) -> Result<(), String> {
@@ -1739,27 +1739,36 @@ mod tests {
 
     #[test]
     fn an_archive_path_that_escapes_is_refused() {
-        let mut header = [0u8; BLOCK];
-        let name = b"../outside";
-        header[..name.len()].copy_from_slice(name);
-        write_octal(&mut header[100..108], 0o644).expect("mode");
-        write_octal(&mut header[124..136], 1).expect("size");
-        header[156] = b'0';
-        header[257..263].copy_from_slice(b"ustar\0");
-        header[263..265].copy_from_slice(b"00");
-        let sum = header_sum(&header);
-        let text = format!("{sum:06o}");
-        header[148..154].copy_from_slice(text.as_bytes());
-        header[154] = 0;
-        header[155] = b' ';
-        let mut bytes = header.to_vec();
-        bytes.push(b'Z');
-        bytes.extend(std::iter::repeat_n(0u8, 511));
-        bytes.extend_from_slice(&[0u8; 1024]);
-        let dir = regia_test_utils::unique_temp_dir("play-gate-escape");
-        let err = unpack_ustar(&bytes, &dir).expect_err("escape");
-        assert!(err.contains("refusing"), "{err}");
-        assert!(!dir.join("outside").exists());
+        // Windows drops trailing dots and spaces, so `.. .` is `..` there, and `NUL` is a device.
+        for name in [
+            "../outside",
+            ".. ./outside",
+            "data/.. ./outside",
+            "NUL",
+            "data/con.txt",
+        ] {
+            let mut header = [0u8; BLOCK];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            write_octal(&mut header[100..108], 0o644).expect("mode");
+            write_octal(&mut header[124..136], 1).expect("size");
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let sum = header_sum(&header);
+            let text = format!("{sum:06o}");
+            header[148..154].copy_from_slice(text.as_bytes());
+            header[154] = 0;
+            header[155] = b' ';
+            let mut bytes = header.to_vec();
+            bytes.push(b'Z');
+            bytes.extend(std::iter::repeat_n(0u8, 511));
+            bytes.extend_from_slice(&[0u8; 1024]);
+            let dir = regia_test_utils::unique_temp_dir("play-gate-escape");
+            let err = unpack_ustar(&bytes, &dir).expect_err(name);
+            assert!(err.contains("refusing"), "{err}");
+            assert!(!dir.join("outside").exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     fn expect_step(step: &str, pattern: &str, after: Option<&str>) -> GateExpect {

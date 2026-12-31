@@ -63,7 +63,7 @@ fn export_file(args: &ExportArgs) -> Result<()> {
     }
     match &args.out {
         Some(path) => std::fs::write(path, &buf).with_context(|| format!("writing {}", path.display()))?,
-        None => std::io::stdout().write_all(&buf)?,
+        None => regia_cli::console::stdout().write_all(&buf)?,
     }
     Ok(())
 }

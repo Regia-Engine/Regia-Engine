@@ -39,7 +39,7 @@ failure is required, so the conflict also works when tests run with elevated fil
 happy and error calls can be exercised with:
 
 ```sh
-cargo test -p regia_agent --lib cook_cache::tests::stats_report_the_configuration_the_entries_and_the_last_cook
+cargo test -p regia_agent_content --lib cook_cache::tests::stats_report_the_configuration_the_entries_and_the_last_cook
 ```
 
 That handler test calls `cook.cache_stats` with normal configuration, a missing share, entries and a saved

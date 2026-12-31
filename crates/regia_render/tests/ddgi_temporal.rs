@@ -889,3 +889,107 @@ fn corridor_offset_follows_the_probe_slots() {
         }
     }
 }
+
+/// The corridor at x = 0 with a bright 1 m box on the floor at `box_x` (the camera's 8 m ahead holds it in view):
+/// the floor in the wall's shadow takes the box's sunlit bounce through the probes.
+fn corridor_with_box(box_x: f32) -> LabScene {
+    let mut lab = corridor(0.0);
+    lab.meshes.push(block([box_x, 0.5, 1.2], [0.5, 0.5, 0.5], 1));
+    lab
+}
+
+/// One caster run on `settings`: `settle` frames with the box at x = 3, the box slides 0.25 m a frame for 16 frames,
+/// then `held` frames with it at x = 7, measured against the last of them. Returns (slide, held).
+fn caster_run(
+    device: &RenderDevice,
+    settings: DdgiSettings,
+    settle: u32,
+    held: u32,
+) -> (TemporalStability, TemporalStability) {
+    let mut probes = FrameRenderer::new();
+    probes.set_ddgi_settings(settings);
+    probes.set_ddgi_enabled(Some(true));
+    for _ in 0..settle {
+        render(&mut probes, device, &corridor_with_box(3.0));
+    }
+    let slide: Vec<Vec<f32>> = (1..=16)
+        .map(|i| render(&mut probes, device, &corridor_with_box(3.0 + i as f32 * 0.25)))
+        .collect();
+    let held: Vec<Vec<f32>> = (0..held)
+        .map(|_| render(&mut probes, device, &corridor_with_box(7.0)))
+        .collect();
+    assert!(probes.ddgi_active(), "Desktop High runs the probes");
+    let reference = held.last().cloned().unwrap_or_default();
+    let slide = measure(&slide, Some(reference.as_slice()), 1.0).unwrap_or_else(|err| panic!("slide: {err}"));
+    let held = measure(&held, Some(reference.as_slice()), 1.0).unwrap_or_else(|err| panic!("held: {err}"));
+    (slide, held)
+}
+
+/// The moving-caster hold (ADR-16364, `DdgiSettings::moving_caster_frames`): a probe whose rays met a mesh whose
+/// matrix changed blends at `moving_caster_hysteresis` (0.6) instead of 0.97 for the hold's frames after the last
+/// such hit, so the bounce a moved box throws catches up with the box. The lag is the held frames after the box
+/// stops until every later frame is within 1 luma level of the converged view (`ghost.settle_frame`): it falls with
+/// the hold on. A still box stamps no probe, so the same scene without motion flickers no more with the hold on.
+#[test]
+fn the_moving_caster_hold_shortens_the_lag_after_a_box_stops() {
+    let Some(device) = device() else {
+        return;
+    };
+    let off = probe_settings();
+    let on = DdgiSettings {
+        moving_caster_frames: 24,
+        moving_caster_hysteresis: 0.6,
+        ..probe_settings()
+    };
+    let (slide_off, held_off) = caster_run(&device, off.clone(), 60, 240);
+    let (slide_on, held_on) = caster_run(&device, on.clone(), 60, 240);
+    report("caster hold off, slide", &slide_off);
+    report("caster hold off, held", &held_off);
+    report("caster hold on, slide", &slide_on);
+    report("caster hold on, held", &held_on);
+    let lag = |m: &TemporalStability| m.ghost.and_then(|g| g.settle_frame);
+    let (lag_off, lag_on) = (lag(&held_off), lag(&held_on));
+    eprintln!("moving caster: lag frames {lag_off:?} -> {lag_on:?}");
+
+    // The box never moves: 60 frames settle, 60 measured against the last.
+    let still = |settings: DdgiSettings| {
+        let mut probes = FrameRenderer::new();
+        probes.set_ddgi_settings(settings);
+        probes.set_ddgi_enabled(Some(true));
+        for _ in 0..60 {
+            render(&mut probes, &device, &corridor_with_box(3.0));
+        }
+        let frames: Vec<Vec<f32>> = (0..60)
+            .map(|_| render(&mut probes, &device, &corridor_with_box(3.0)))
+            .collect();
+        let reference = frames.last().cloned().unwrap_or_default();
+        measure(&frames, Some(reference.as_slice()), 1.0).unwrap_or_else(|err| panic!("still: {err}"))
+    };
+    let still_off = still(off);
+    let still_on = still(on);
+    report("still box, hold off", &still_off);
+    report("still box, hold on", &still_on);
+    eprintln!(
+        "still box: flicker {:.4} -> {:.4}",
+        still_off.flicker, still_on.flicker
+    );
+
+    let lag_off =
+        lag_off.unwrap_or_else(|| panic!("the box's light never settles with the hold off: {held_off:?}"));
+    let lag_on =
+        lag_on.unwrap_or_else(|| panic!("the box's light never settles with the hold on: {held_on:?}"));
+    assert!(
+        lag_off > 0,
+        "the moved box's bounce settles at once without the hold: the scene does not measure the lag"
+    );
+    assert!(
+        lag_on < lag_off,
+        "the hold does not shorten the lag after the box stops: {lag_off} -> {lag_on} frames"
+    );
+    assert!(
+        still_on.flicker <= still_off.flicker + 0.01,
+        "a still box flickers more with the hold on: {} -> {}",
+        still_off.flicker,
+        still_on.flicker
+    );
+}

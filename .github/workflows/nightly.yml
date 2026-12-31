@@ -173,6 +173,7 @@ jobs:
           path: |
             fuzz/corpus
             crates/regia_media/fuzz/corpus
+            crates/regia_mesh_bool/fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
       - run: cargo xtask fuzz run-all --seconds-per-target 60 --parallel 4
@@ -197,12 +198,31 @@ jobs:
           cd crates/regia_media/fuzz
           mkdir -p corpus/opus_packet
           cargo +nightly fuzz run opus_packet corpus/opus_packet seeds/opus_packet -- -max_total_time=600
+      - name: Mesh boolean adapter under ASan
+        if: always()
+        env:
+          RUSTFLAGS: --cfg sanitizer_compat
+        run: |
+          cp Cargo.lock crates/regia_mesh_bool/fuzz/Cargo.lock
+          cd crates/regia_mesh_bool/fuzz
+          mkdir -p corpus/adapter
+          cargo +nightly fuzz run adapter corpus/adapter seeds/adapter -- -max_len=24 -max_total_time=300
+      - name: Mesh boolean cutters under ASan
+        if: always()
+        env:
+          RUSTFLAGS: --cfg sanitizer_compat
+        run: |
+          cp Cargo.lock crates/regia_mesh_bool/fuzz/Cargo.lock
+          cd crates/regia_mesh_bool/fuzz
+          mkdir -p corpus/cutters
+          cargo +nightly fuzz run cutters corpus/cutters seeds/adapter -- -max_len=24 -max_total_time=300
       - uses: actions/cache/save@v4
         if: always()
         with:
           path: |
             fuzz/corpus
             crates/regia_media/fuzz/corpus
+            crates/regia_mesh_bool/fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -212,6 +232,7 @@ jobs:
             fuzz/findings
             fuzz/logs
             crates/regia_media/fuzz/artifacts
+            crates/regia_mesh_bool/fuzz/artifacts
 
   sanitizers:
     # ThreadSanitizer and AddressSanitizer over the subsets of docs/06 section 14 (docs/ci/nightly-jobs.toml `tsan-subset`

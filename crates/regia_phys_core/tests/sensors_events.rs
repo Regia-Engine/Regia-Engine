@@ -1364,3 +1364,22 @@ fn steady_scene_keeps_event_buffer_capacity_without_reallocating() {
         );
     }
 }
+
+#[test]
+fn a_sensor_role_never_reports_contact_or_hit_events() {
+    let mut by_role = box_def(BodyType::Dynamic, Vec3::ZERO, 0.5, 0.5, 0.5);
+    by_role.shape.role = regia_phys_core::body::ShapeRole::Sensor;
+    by_role.shape.enable_contact_events = true;
+    by_role.shape.enable_hit_events = true;
+    let mut by_flag = by_role.clone();
+    by_flag.shape.role = regia_phys_core::body::ShapeRole::Solid;
+    by_flag.shape.is_sensor = true;
+    let hash = |def: &BodyDef| {
+        let mut world = World::new(WorldDef::default());
+        world.create_body(def).unwrap();
+        let (_, copy): (_, World) = restore(&snapshot(&world, 0).unwrap()).expect("a live sensor restores");
+        assert_eq!(copy.state_hash(), world.state_hash());
+        world.state_hash()
+    };
+    assert_eq!(hash(&by_role), hash(&by_flag));
+}

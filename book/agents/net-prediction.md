@@ -114,8 +114,10 @@ deeper than that (an RTT spike) still writes S and re-runs to the client tick fr
 prediction stays on at 450 and 650 ms RTT. Only a rollback deeper than the 128-tick input history clears the history and
 snaps. Several states in one frame: only the newest S is used.
 
-With a transport (`NetLink`), the clock waits for the transport's first round-trip sample before it starts (at most
-120 fixed steps after the first server state), so the first lead is the measured round trip plus the margin target.
+On a `NetLink`, prediction can start immediately if the first server state arrives within one measured
+handshake round trip of connecting. A later state may be a retransmission. In that case the clock waits
+for the transport's first live round-trip sample, up to 120 fixed steps after the first server state.
+The initial lead uses the measured round trip plus the margin target (ADR-17466).
 
 ## Smoothing and teleports
 
@@ -160,14 +162,41 @@ becomes authoritative for that tick (velocity stays the server's). This hides ti
 of `m` that refills at `m` metres per second, so a client cannot gain `m` every tick). Leave it `None` unless you
 measured drift.
 
+## Input delay
+
+Client-server prediction can blend per-connection input delay with rollback (spec 120 addendum A1, ADR-16447). By
+default the policy is off (`min_ticks = 0`, `max_ticks = 0`, `max_predicted_ticks = None`) and behavior is unchanged.
+
+Set `prediction.input_delay` in `config/net.ron` (format v6) or call `net.set_input_delay` (dev builds) to configure
+`InputDelayPolicy { min_ticks, max_ticks, max_predicted_ticks }`:
+
+- **How it works.** Input stamping and wire packets are unchanged: the lead controller still stamps captured inputs for
+  `T = server_estimate + lead` and streams them to the server. With input delay `d` ticks in force, the client holds its
+  predicted present at `P = T - d`, running its own entities from the stored inputs up to `P` while the inputs for
+  `(P, T]` wait in the input history. Every reconcile re-runs `(S, P]` instead of `(S, T]`, cutting `d` simulation steps
+  off every rollback.
+- **Per-connection policy.** With `max_predicted_ticks: Some(cap)`, the target delay is
+  `clamp(need - cap, min_ticks, max_ticks)` where `need` is the ticks from the newest server state to `T` (about RTT
+  ticks plus the margin target). With `max_predicted_ticks: None`, the target is `min_ticks`. `d` always stays at most
+  `lead - 1` (and at most `MAX_INPUT_DELAY_TICKS`, 15), so `P` stays ahead of the server estimate.
+- **Latency trade.** Delaying local prediction by `d` ticks adds `d` ticks of local input latency (e.g., 50 ms for
+  `d = 3` at 60 Hz) in exchange for `d` fewer resimulation steps per reconcile on high-RTT links and smaller visible
+  corrections when interacting with proxies. The server, proxies and lag compensation see no difference.
+- **Smooth changes.** `d` steps one tick at a time: raises act immediately when the link needs them, while lowers wait
+  for a 5 s calm window (spec 120 § 9.2). The predicted present moves via the § 9.3 dilation (`1 ± max_dilation` ticks
+  per step), never by a jump, so every one-step press still applies exactly once on client and server.
+- **ECS-free path.** `PredictionDriver::set_input_delay_policy` / `update_input_delay` share the same
+  `InputDelayPolicy` and `InputDelayController`. A `RollbackLog` game-owned step passes `P` as its newest tick.
+
 ## Reading the stats
 
 | Method | Mode | Params | Returns |
 |---|---|---|---|
-| `net.prediction` | read (client) | — | `{ client_tick, lead, rtt_ms, jitter_ms, margin, corrections_per_s, max_error_m, resim_ticks_last, resets, rejected_spawns, corrections, resyncs, teleports, bound_spawns, deferred, dilated, dilation_lag, resim_depth, snaps, last_correction_m, max_correction_step_m, visual_offset_m }` (`max_correction_step_m`: the per-step cap of ADR-10900 in meters, null when off; `visual_offset_m`: the largest correction offset still drawn) |
+| `net.prediction` | read (client) | — | `{ state, reason, rules_mismatch, rules_mismatch_safe, local_rules_hash, remote_rules_hash, predict_on_rules_mismatch, predicted_ticks_total, client_tick, lead, rtt_ms, jitter_ms, margin, corrections_per_s, max_error_m, own_correction_snaps_over_25cm, own_correction_max_m, spawn_placements, resim_ticks_last, resets, rejected_spawns, corrections, resyncs, teleports, bound_spawns, deferred, dilated, dilation_lag, resim_depth, snaps, last_correction_m, max_correction_step_m, visual_offset_m, resim_ticks_max, resim_capped, input_delay_ticks, predicted_ticks, resim_ticks_saved, input_delay_policy, tiered_enabled, tiered_skipped_resims, tiered_mid_snaps, tiered_far_extrapolations, tiered_near_entities, tiered_mid_entities, tiered_far_entities }` (includes live prediction operational state/reason and rules-hash mismatch status, see [net play feel](net-play-feel.md); `max_correction_step_m`: the per-step cap of ADR-10900 in meters, null when off; `visual_offset_m`: the largest correction offset still drawn; `resim_ticks_max`: the deepest rollback re-run so far, the measured per-frame resimulation bound; `resim_capped`: rollbacks past `ClientPrediction::max_resim_per_frame` that moved to the server's state without re-running; `input_delay_ticks`: active delay `d`; `predicted_ticks`: `P` minus newest server tick; `resim_ticks_saved`: cumulative reconcile ticks saved by input delay; `input_delay_policy`: `{ min_ticks, max_ticks, max_predicted_ticks }`; `tiered_*`: opt-in distance-tiered prediction switch and counters from `prediction.tiered`, ADR-16727) |
 | `net.input_buffer` | read (server) | `{ peer }` | `{ players: [{ local, newest_tick, margin, missing, late, early, flood, trusted, buffered }] }` |
 | `net.prediction_history` | read (client) | `{ entity, ticks? }` | `{ ticks: [{ tick, values: { component: value }, confirmed }] }` |
 | `net.force_correction` | play (server, dev builds) | `{ entity, offset: [x, y, z] }` | `{ applied_tick }`: moves the server copy so the client must correct |
+| `net.set_input_delay` | play (client, dev builds) | `{ min_ticks, max_ticks, max_predicted_ticks? }` | `{ min_ticks, max_ticks, max_predicted_ticks }`: sets the per-connection input delay policy in force |
 
 A healthy client shows `corrections_per_s` near 0, `margin` near its target and `resyncs` that stop growing after the
 start. Corrections that track another player mean interactions with proxies (expected); steady corrections alone mean
@@ -189,14 +218,15 @@ Errors are `F0002` with `data.reason`:
 
 | Reason | When |
 |---|---|
-| `net_not_client` | `net.prediction` or `net.prediction_history` on a server or offline process |
+| `net_not_client` | `net.prediction`, `net.prediction_history` or `net.set_input_delay` on a server or offline process |
 | `net_not_server` | `net.input_buffer` or `net.force_correction` on a client |
-| `net_dev_only` | `net.force_correction` in a shipping build (dev builds only, like `net.set_owner`; ADR-5993) |
+| `net_dev_only` | `net.force_correction` or `net.set_input_delay` in a shipping build (dev builds only, like `net.set_owner`; ADR-5993) |
+| `input_delay_out_of_range` | `net.set_input_delay` with `max_ticks > 15`, `min_ticks > max_ticks` or `max_predicted_ticks == 0` |
 | `entity_not_predicted` | the entity is not a `NetRole::Predicted` copy (client) or has no `NetPredicted` and `Transform` (server) |
 | `peer_unknown` | no connected peer has that id |
 | `net_not_running` | no input type registered, or the client has not received server state yet |
 
-Log keys: `net.lead_resync`, `net.prediction_started`, `net.prediction_correction` (debug), `net.predicted_spawn_rejected`
+Log keys: `net.lead_resync`, `net.prediction_started`, `net.prediction_rules_mismatch`, `net.prediction_disabled`, `net.prediction_correction` (debug), `net.predicted_spawn_rejected`
 (debug), `net.predict_writes_unregistered`, `net.predict_nondeterministic`, `net.predict_not_replicated`,
 `net.input_already_registered`, `net.force_correction`.
 
@@ -225,4 +255,5 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 net.input_buffer {"peer": 1}
 net.prediction_history {"entity": 4294967310, "ticks": 8}
+net.set_input_delay {"min_ticks": 0, "max_ticks": 4, "max_predicted_ticks": 6}
 ```

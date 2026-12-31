@@ -446,7 +446,8 @@ pub(crate) fn controls_multi(ui: &mut egui::Ui, world: &mut World, entities: &[E
         return;
     };
     ui.push_id(("field-fill-down", sample.to_bits(), component), |ui| {
-        egui::CollapsingHeader::new(tr!("ed-inspector-fill-down-title", "Fill down numeric fields"))
+        let title = tr!("ed-inspector-fill-down-title", "Fill down numeric fields");
+        egui::CollapsingHeader::new(super::reflect_ui::fit_title(ui, &title))
             .id_salt("fill-down-controls")
             .show(ui, |ui| {
                 let _ = range_ui(ui, world, entities, component);
@@ -670,7 +671,16 @@ mod tests {
     use super::*;
     use regia_app::prelude::*;
 
-    thread_local! { static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
+        static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     #[derive(Component, Reflect, Default)]
     #[reflect(Component, Default, Clone)]

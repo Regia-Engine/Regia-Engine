@@ -61,6 +61,13 @@ struct CandidateScratch {
 
 thread_local! {
     /// One scratch per thread, kept between queries, so a warm indexed query allocates nothing.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CANDIDATE_SCRATCH: core::cell::RefCell<CandidateScratch> = const {
         core::cell::RefCell::new(CandidateScratch {
             near: Vec::new(),
@@ -165,8 +172,11 @@ impl Default for ColumnFloorParams {
 
 impl ColumnFloorParams {
     /// Fixture values: the sizes the compat ground in [`crate::compat`] was built with, under
-    /// which a [`ColumnFloor`] answers that ground's queries bit for bit. Test and fixture use
-    /// only; a host sets its own.
+    /// which a [`ColumnFloor`] answers that ground's column queries bit for bit. The moving floor
+    /// ([`ColumnFloor::move_floor_y`]) reads the raw heightfield ([`GroundRule::RawGrid`]), so on a
+    /// map with passages or decks it is the outdoor ground, not the floor level the body is on;
+    /// [`Self::compat_layered_fixture`] rides the level. Test and fixture use only; a host sets its
+    /// own.
     #[cfg(any(test, feature = "fixtures"))]
     #[must_use]
     pub fn compat_fixture() -> Self {
@@ -183,6 +193,19 @@ impl ColumnFloorParams {
             support_step_m: crate::compat::state::PILOT_STEP_M,
             support_slack_m: 0.02,
             ground_rule: GroundRule::RawGrid,
+        }
+    }
+
+    /// [`Self::compat_fixture`] with the layered moving floor: [`ColumnFloor::move_floor_y`] then
+    /// answers [`crate::compat::hover_ground::sample_move_floor`] bit for bit, the floor level the
+    /// body is on when passages are armed and the outdoor ground when there is no mesh. Test and
+    /// fixture use only; a host sets its own.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[must_use]
+    pub fn compat_layered_fixture() -> Self {
+        Self {
+            ground_rule: GroundRule::Layered,
+            ..Self::compat_fixture()
         }
     }
 
@@ -516,7 +539,7 @@ impl<'a> ColumnFloor<'a> {
     /// [`ColumnFloorParams::step_bound_mm`].
     #[must_use]
     pub fn step_ok(&self, prev_mm: i32, next_mm: i32) -> bool {
-        (next_mm - prev_mm).abs() <= self.params.step_bound_mm
+        i64::from(next_mm.abs_diff(prev_mm)) <= i64::from(self.params.step_bound_mm)
     }
 }
 
@@ -632,5 +655,19 @@ mod tests {
         let fixture = floor.with_params(ColumnFloorParams::compat_fixture());
         assert!(fixture.step_ok(0, 50));
         assert!(!fixture.step_ok(0, 300));
+    }
+
+    #[test]
+    fn a_step_between_the_ends_of_the_range_is_not_ok() {
+        let floor = ColumnFloor::new(None, None);
+        for (a, b) in [(i32::MIN, i32::MAX), (i32::MAX, i32::MIN), (0, i32::MIN)] {
+            assert!(!floor.step_ok(a, b));
+        }
+        assert!(floor.step_ok(i32::MIN, i32::MIN + 40));
+        let none = floor.with_params(ColumnFloorParams {
+            step_bound_mm: -1,
+            ..ColumnFloorParams::compat_fixture()
+        });
+        assert!(!none.step_ok(5, 5));
     }
 }

@@ -70,6 +70,7 @@ impl ResumeTarget {
 /// One answered `ResumeInit`, waiting for its key confirmation.
 #[derive(Debug)]
 pub(crate) struct PendingResume {
+    pub(crate) presentation_capable: bool,
     /// The flight's number (the first field of its hello).
     pub(crate) flight: u32,
     /// The first Noise message, so a byte-identical copy is told from a new flight.
@@ -130,6 +131,11 @@ pub(crate) struct ResumeRegister {
 }
 
 impl ResumeRegister {
+    /// Tickets with a row (answered resumes not yet confirmed or lapsed).
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     /// A register for a server with `max_peers` peers.
     pub(crate) fn new(max_peers: usize) -> Self {
         Self {
@@ -141,12 +147,13 @@ impl ResumeRegister {
         }
     }
 
-    /// Ticket rows held.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.rows.len()
+    /// Resizes the register for a server with `max_peers` peers. Rows past a smaller capacity
+    /// stay until they expire; only new rows see the new bound.
+    pub(crate) fn set_max_peers(&mut self, max_peers: usize) {
+        self.capacity = max_peers
+            .saturating_mul(TICKET_ROWS_PER_PEER)
+            .max(MIN_TICKET_ROWS);
     }
-
     /// True when no resume is pending (rows may remain).
     #[cfg(test)]
     pub(crate) fn no_pending(&self) -> bool {
@@ -353,6 +360,7 @@ mod tests {
         let join = responder.hello().clone().into_join_token(claims().resume_id);
         let (link, noise) = responder.reply(token).expect("reply");
         PendingResume {
+            presentation_capable: false,
             flight: number,
             noise: flight.message().to_vec(),
             reply: noise.to_vec(),

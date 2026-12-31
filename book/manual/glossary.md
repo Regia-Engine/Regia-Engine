@@ -11,8 +11,8 @@ feature is in this version. Nothing here ranks one approach above another.
 <!-- index: Project -->
 
 A project is the Cargo workspace `regia new` writes: the game crate, its launcher, and the
-asset and config files the cook reads. The engine checkout stays where it is; the project
-path-depends on it. See [Project structure](../user-guide/project-structure.md) and
+asset and config files the cook reads. The engine stays outside the project, which
+depends on it by folder path or by a release's git tag. See [Project structure](../user-guide/project-structure.md) and
 [Your first project](../getting-started.md).
 
 ## Level
@@ -189,6 +189,7 @@ window tied to that client's measured delay. It is server-side (`LagCompPlugin`)
 
 A relay is a small rendezvous server. A host registers and receives a join code; a client looks
 the code up and, when a direct path fails, can be forwarded. It is not a general game server.
+It runs inside a server or a lobby hub, or alone as `regia-relay`.
 [Finding each other](../user-guide/networking.md#finding-each-other).
 
 ## Join code

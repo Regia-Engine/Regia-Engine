@@ -4,7 +4,7 @@ The Bulk Edit panel (View ▸ Bulk Edit, or **Edit in grid** on an Outliner row 
 Content Browser) shows many objects as a spreadsheet: one row per entity (or per `.data.ron` asset of
 one type), one column per reflected field of a component (or of the asset type). Nested structs are
 flattened into dotted columns (`offset.x`, `aim.yaw`); a quaternion stays one cell. Agents drive the
-same grid with five methods (ADR-7787).
+same grid with the methods below (ADR-7787, ADR-16856).
 
 Rows are addressed in **view order**: after the filter and the sort. Columns are addressed by
 **path** or by their index in the shown order (pinned columns first). A cell's **text** is a string
@@ -16,6 +16,7 @@ Every write is **one undo step** on the editor's undo stack (`editor.undo` rever
 entity rows get the same `SetProperty` commands the Inspector pushes, grouped; asset rows get one
 asset edit and are written to disk by `editor.bulk_edit_save`. A write is checked cell by cell
 before anything changes: one value that does not fit its field refuses the whole call.
+`editor.bulk_edit_import` differs: the cells that fit are written and the others are reported.
 
 ## `editor.bulk_edit_open`
 
@@ -51,6 +52,52 @@ Exactly one of:
 
 Returns `{ set, changed, skipped, clipped, undo_depth }`: `set` cells written to, `changed` cells
 whose value differed (no undo entry when 0), `skipped` cells on rows without the component.
+
+## `editor.bulk_edit_export`
+
+Read-only. The rows in view, in view order, as tab-separated text to edit outside (a spreadsheet, a
+script) and give back to `editor.bulk_edit_import`. Params: `columns` (paths, in order; default the
+shown columns; any of `available`). Returns `{ tsv, rows }`.
+
+The first line is the header: `row:<component>`, `(row name)`, then one column path per field
+(`(value)` when the whole component is one cell). Every other line starts with the row's **key**:
+`guid:<guid>` for an entity whose GUID no other row of the grid shares, else `id:<entity id>` (valid
+in this editor session only), or the asset's path. The name column is for reading; an import ignores it.
+
+## `editor.bulk_edit_import`
+
+Params: `tsv` (the edited text, header line included). The grid the text came from must be open. Rows
+are matched by key and columns by header, so lines and columns may be sorted, moved or removed, and a
+row the filter hides is found too. Every cell is checked by itself, and the ones that fit are written
+as **one undo step**. An unchanged export writes nothing and adds no undo step.
+
+```json
+{ "method": "editor.bulk_edit_import",
+  "params": { "tsv": "row:regia_render::light::PointLight\tintensity\nid:4294967360\t1200.0\n" } }
+```
+
+Returns the report `{ cells, applied, unchanged, skipped, failed, undo_depth, changes, problems,
+changes_omitted, problems_omitted }`:
+
+- `cells` is the number of value cells in the text, and `applied + unchanged + skipped + failed` is
+  always equal to it.
+- `changes`: `[{ line, row, column, before, after }]`, one per applied cell.
+- `problems`: `[{ line, row, column, outcome, code, message, cells }]`. `outcome` is `skipped` or
+  `failed`, and `cells` says how many cells the entry covers: a whole line (`column` is `null`), a whole
+  column (`line` 1), or one cell.
+- `line` is the line number a spreadsheet shows; the header is 1.
+- Each list holds at most 200 entries; `*_omitted` counts the rest.
+
+| Cell code | Outcome | When |
+|---|---|---|
+| `bulk_edit_blank_cell` | skipped | The cell is blank or missing. A string field takes a blank cell as an empty string. |
+| `bulk_edit_no_component` | skipped | The entity lacks the component. |
+| `bulk_edit_unknown_column` | skipped | The type has no such field, or the cell is right of the header's last column. |
+| `bulk_edit_unknown_row` | failed | The key names no row of the grid. |
+| `bulk_edit_duplicate_row` | failed | An earlier line has the same row; that one counts. |
+| `bulk_edit_bad_value` | failed | The text does not fit the field, or the asset type refuses the value. |
+| `bulk_edit_feed_owned` | failed | The row is owned by the DCC feed. |
+| `bulk_edit_entity_gone` | failed | The entity no longer exists. |
 
 ## `editor.bulk_edit_state`
 
@@ -112,6 +159,8 @@ Refusals carry `data.reason`:
 | `bulk_edit_bad_value` | A value does not fit its field (nothing was written). |
 | `bulk_edit_feed_owned` | A row is owned by the DCC feed. |
 | `bulk_edit_unsaved` | Asset rows have unsaved edits (save, or pass `discard: true`). |
+| `bulk_edit_bad_header` | The imported text has no `row:<component>` column, no value column, or names a column twice (nothing was written). |
+| `bulk_edit_wrong_component` | The imported text holds rows of another component or asset type (nothing was written). |
 | `bulk_edit_not_assets` | `save` on an entity grid. |
 | `bulk_edit_no_project` | Asset rows with no project open. |
 | `bulk_edit_io` | The asset folder could not be listed. |
@@ -132,6 +181,7 @@ cursor's column; Escape leaves the grid.
 One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
 
 ```json
+editor.bulk_edit_export {"columns": ["intensity"]}
 editor.bulk_edit_save
 editor.bulk_edit_state {"limit": 100}
 editor.bulk_edit_view

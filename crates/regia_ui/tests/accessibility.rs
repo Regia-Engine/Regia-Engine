@@ -5,7 +5,9 @@
 use regia_app::prelude::*;
 use regia_ui::prelude::*;
 use regia_ui::style::{Align, FlexDirection, TextDir};
-use regia_ui::{UiAccessibility, UiDevicePolicy, UiScales};
+use regia_ui::{
+    ActiveTheme, EffectiveAccessibility, FollowOsAccessibility, UiAccessibility, UiDevicePolicy, UiScales,
+};
 
 fn ui_app() -> App {
     let mut app = App::new();
@@ -238,4 +240,73 @@ fn rtl_mirrors_start_padding_to_the_right() {
         (ra[0] + ra[2] - (window[0] - 40.0)).abs() < 0.5,
         "{ra:?} in {window:?}"
     );
+}
+
+/// What a player with every OS setting on sees reported.
+const LOUD: regia_platform::OsAccessibilitySettings = regia_platform::OsAccessibilitySettings {
+    high_contrast: Some(true),
+    text_scale: Some(1.5),
+    reduced_motion: Some(true),
+};
+
+#[test]
+fn an_os_change_updates_contrast_text_and_motion_in_the_same_frame() {
+    let mut app = ui_app();
+    app.update();
+    let r = root(app.world_mut(), FlexDirection::Column, TextDir::Ltr);
+    let hud = label(app.world_mut(), r, "Score 12345", 20.0);
+    settle(&mut app);
+    let base = app.world().get::<ShapedText>(hud).expect("shaped").size[1];
+    assert!(!app.world().resource::<ActiveTheme>().high_contrast);
+
+    assert!(regia_platform::report_os_accessibility(app.world_mut(), LOUD));
+    app.update();
+    let theme = app.world().resource::<ActiveTheme>();
+    assert!(theme.high_contrast);
+    assert!(theme.reduced_motion);
+    assert_eq!(app.world().resource::<TextSystem>().text_scale, 1.5);
+    let big = app.world().get::<ShapedText>(hud).expect("reshaped").size[1];
+    assert!((big / base - 1.5).abs() < 0.08, "{big} vs {base}");
+
+    regia_platform::report_os_accessibility(
+        app.world_mut(),
+        regia_platform::OsAccessibilitySettings::default(),
+    );
+    app.update();
+    let theme = app.world().resource::<ActiveTheme>();
+    assert!(!theme.high_contrast);
+    assert!(!theme.reduced_motion);
+    let again = app.world().get::<ShapedText>(hud).expect("reshaped").size[1];
+    assert_eq!(again, base);
+}
+
+#[test]
+fn the_players_choices_add_to_the_os_ones_and_not_following_leaves_them_alone() {
+    let mut app = ui_app();
+    app.update();
+    regia_platform::report_os_accessibility(app.world_mut(), LOUD);
+    app.world_mut().resource_mut::<UiAccessibility>().text_scale = 1.5;
+    app.update();
+    assert_eq!(app.world().resource::<TextSystem>().text_scale, 2.25);
+    app.world_mut().resource_mut::<UiAccessibility>().text_scale = 2.5;
+    app.update();
+    assert_eq!(
+        app.world().resource::<TextSystem>().text_scale,
+        UiAccessibility::MAX_TEXT_SCALE,
+        "the two sizes together stay within the accepted range"
+    );
+
+    app.insert_resource(FollowOsAccessibility(false));
+    app.update();
+    assert_eq!(app.world().resource::<TextSystem>().text_scale, 2.5);
+    let theme = app.world().resource::<ActiveTheme>();
+    assert!(!theme.high_contrast);
+    assert!(!theme.reduced_motion);
+    let effective = EffectiveAccessibility::of(app.world());
+    assert_eq!(effective.text_scale, 2.5);
+    assert!(!effective.high_contrast && !effective.reduced_motion);
+
+    app.insert_resource(FollowOsAccessibility(true));
+    app.update();
+    assert!(app.world().resource::<ActiveTheme>().high_contrast);
 }

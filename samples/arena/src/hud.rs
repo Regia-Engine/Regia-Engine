@@ -13,17 +13,23 @@
 //! activates them on touch. The virtual stick and fire button write axis and button values;
 //! a bridge copies those into [`regia_input::InputInjection`] so the same `Move` and `Fire`
 //! actions the keyboard and gamepad drive also move and shoot.
+//!
+//! Between them sits a one-line chat field (a `TextInput`): a tap focuses it, typed text goes in,
+//! and while it has focus `regia_ui` asks the platform for the on-screen keyboard. The stick, the
+//! field and the fire button carry the node names [`STICK_NODE`], [`CHAT_NODE`] and
+//! [`FIRE_NODE`], so an agent (`ui.query`, `ui.focus`, `ui.text_state`) finds them on any
+//! screen size.
 
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_framework::game_pause::{GamePause, GamePauseSet, RESUME_COMMAND};
 use regia_input::Gamepads;
 use regia_platform::{GamepadButton, KeyboardInput};
-use regia_ui::node::{Background, BackgroundKind, NodeStyle, UiNode, UiRoot};
+use regia_ui::node::{Background, BackgroundKind, NodeName, NodeStyle, UiNode, UiRoot};
 use regia_ui::style::{Align, Dimension, Display, Edges, FlexDirection, JustifyContent, Style};
 use regia_ui::text::{Text, TextSpan, TextStyle};
 use regia_ui::widgets::{VirtualButton, VirtualStick, spawn_button};
-use regia_ui::{Interactable, UiColor, UiEvent, UiEventKind, WrapMode};
+use regia_ui::{Focusable, Interactable, TextInput, UiColor, UiEvent, UiEventKind, WrapMode};
 
 use crate::match_flow::{ArenaState, Phase};
 
@@ -37,6 +43,15 @@ pub enum HudText {
     /// The phase line (warm-up / round / match over / paused).
     Phase,
 }
+
+/// Node name of the touch stick that drives `Move`.
+pub const STICK_NODE: &str = "move_stick";
+/// Node name of the one-line chat field.
+pub const CHAT_NODE: &str = "chat";
+/// Node name of the touch fire button.
+pub const FIRE_NODE: &str = "fire_button";
+/// Most characters the chat field takes.
+const CHAT_MAX_CHARS: usize = 64;
 
 /// The pause menu's root node (toggled visible/hidden).
 #[derive(Resource, Debug, Clone, Copy)]
@@ -165,9 +180,35 @@ fn spawn_hud(mut commands: Commands) {
                 kind: BackgroundKind::Color(UiColor::linear(0.12, 0.14, 0.18, 0.55)),
             },
             stick_widget,
+            NodeName(STICK_NODE.to_owned()),
         ))
         .id();
     commands.entity(controls).add_child(stick);
+    let chat = commands
+        .spawn((
+            UiNode,
+            NodeStyle::new(Style {
+                size: [Dimension::Points(240.0), Dimension::Points(40.0)],
+                padding: Edges::px(8.0),
+                justify_content: JustifyContent::Center,
+                align_items: Align::Center,
+                ..Default::default()
+            }),
+            Background {
+                kind: BackgroundKind::Color(UiColor::linear(0.05, 0.06, 0.08, 0.85)),
+            },
+            Interactable::default(),
+            Focusable::default(),
+            {
+                let mut input = TextInput::default();
+                input.placeholder = "Chat".to_owned();
+                input.max_chars = CHAT_MAX_CHARS;
+                input
+            },
+            NodeName(CHAT_NODE.to_owned()),
+        ))
+        .id();
+    commands.entity(controls).add_child(chat);
     let fire = commands
         .spawn((
             UiNode,
@@ -184,6 +225,7 @@ fn spawn_hud(mut commands: Commands) {
             VirtualButton {
                 action: "Fire".to_string(),
             },
+            NodeName(FIRE_NODE.to_owned()),
         ))
         .id();
     commands.entity(controls).add_child(fire);
@@ -653,5 +695,54 @@ mod tests {
             }
         }
         assert!(fired, "touch on the fire button presses Fire");
+    }
+
+    #[test]
+    fn hud_nodes_are_named_and_the_chat_field_takes_typed_text() {
+        let mut app = hud_app();
+        app.update();
+        app.update();
+
+        let named = |app: &mut App, name: &str| {
+            let world = app.world_mut();
+            let mut query = world.query::<(Entity, &NodeName)>();
+            query.iter(world).find(|(_, n)| n.0 == name).map(|(e, _)| e)
+        };
+        let stick = named(&mut app, STICK_NODE).expect("stick is named");
+        assert!(app.world().get::<VirtualStick>(stick).is_some());
+        let fire = named(&mut app, FIRE_NODE).expect("fire button is named");
+        assert!(app.world().get::<VirtualButton>(fire).is_some());
+        let chat = named(&mut app, CHAT_NODE).expect("chat field is named");
+        assert!(
+            !app.world()
+                .resource::<regia_ui::keyboard::KeyboardPolicy>()
+                .wanted,
+            "no keyboard before the chat field has focus"
+        );
+
+        regia_ui::focus_node(app.world_mut(), chat);
+        for key in ["h", "i"] {
+            app.world_mut().write_message(regia_platform::KeyboardInput {
+                window: Entity::PLACEHOLDER,
+                physical_key: format!("Key{}", key.to_uppercase()),
+                logical_key: key.to_owned(),
+                state: ButtonState::Pressed,
+                repeat: false,
+                timestamp: regia_platform::InputTimestamp::ZERO,
+            });
+        }
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().get::<TextInput>(chat).expect("chat input").text,
+            "hi",
+            "typed keys land in the focused chat field"
+        );
+        assert!(
+            app.world()
+                .resource::<regia_ui::keyboard::KeyboardPolicy>()
+                .wanted,
+            "a focused chat field asks for the on-screen keyboard"
+        );
     }
 }

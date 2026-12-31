@@ -6,10 +6,11 @@ use regia_app::prelude::*;
 /// Tonemap operator.
 ///
 /// Reflected so a post volume can override it (`crate::post_volumes`); the type path is pinned
-/// so saved levels keep naming it the same way.
+/// so saved levels keep naming it the same way. Non-exhaustive: match it with a wildcard arm.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[reflect(Default, Clone)]
 #[type_path = "regia_render::post"]
+#[non_exhaustive]
 pub enum TonemapOperator {
     /// AgX (default).
     #[default]
@@ -18,6 +19,40 @@ pub enum TonemapOperator {
     AcesFitted,
     /// Neutral curve.
     Neutral,
+    /// The identity tone curve. The exposure still applies (fixed or auto, with
+    /// [`PostSettings::exposure_compensation`]); the exposed linear color is then clamped to
+    /// `0..=1` and encoded for display, and nothing else: no highlight roll-off, and the
+    /// default look ([`PostSettings::contrast`], [`PostSettings::saturation`]) is skipped. At an
+    /// exposure multiplier of 1 a surface prints exactly its lit linear value. The grade, LUT,
+    /// vignette, film grain and dither still apply when set.
+    None,
+}
+
+impl TonemapOperator {
+    /// Every operator, in declaration order.
+    pub const ALL: [Self; 4] = [Self::AgX, Self::AcesFitted, Self::Neutral, Self::None];
+
+    /// The operator's snake-case name, as the agent protocol and settings files spell it:
+    /// `agx`, `aces_fitted`, `neutral` or `none`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AgX => "agx",
+            Self::AcesFitted => "aces_fitted",
+            Self::Neutral => "neutral",
+            Self::None => "none",
+        }
+    }
+
+    /// The operator named `name`: a [`Self::name`], or `aces` for [`Self::AcesFitted`]. Case
+    /// and `-` / `_` do not matter. `None` (the Rust option) for an unknown name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().replace('-', "_").as_str() {
+            "aces" => Some(Self::AcesFitted),
+            other => Self::ALL.into_iter().find(|op| op.name() == other),
+        }
+    }
 }
 
 /// Per-view post-processing (`specs/13` § 9).
@@ -92,6 +127,10 @@ pub struct PostSettings {
     /// `LensEffects` component replaces it, post volumes override its fields, and the quality
     /// preset must allow the pass ([`crate::RenderProfile::lens_effects`]).
     pub lens_effects: crate::LensEffects,
+    /// Multi-scale optical veiling glare ([`crate::LensGlare`], ADR-15937);
+    /// [`crate::LensGlare::OFF`] (the default) adds no glare and no GPU work. Gated alongside
+    /// [`Self::lens_effects`] by [`crate::RenderProfile::lens_effects`].
+    pub lens_glare: crate::LensGlare,
     /// The auto-exposure band ([`Self::auto_exposure_min_ev100`]..[`Self::auto_exposure_max_ev100`])
     /// bounds the final exposure (ADR-7969). Off (the default) keeps the photographer's order:
     /// the meter is clamped to the band, then [`Self::exposure_compensation`] and the meter's
@@ -108,6 +147,12 @@ pub struct PostSettings {
     /// [`crate::ClearMode::Color`] sets it for that camera's view (ADR-14510); a view that loads
     /// its target ([`crate::ClearMode::None`]) never clears.
     pub clear_color: Option<[f32; 3]>,
+    /// Rain and grit on the lens ([`crate::LensWeather`], ADR-16458). `None` (the default) records
+    /// nothing and leaves the frame byte-identical to one without the pass. A camera's
+    /// `LensWeather` component replaces it for that camera's view. The pass draws only where
+    /// [`crate::FrameRenderer::enable_lens_weather`] registered it (the runtime renderer does at
+    /// start).
+    pub lens_weather: Option<crate::LensWeather>,
 }
 
 /// Local exposure: an edge-aware tone adjustment of the exposed HDR image before bloom and the
@@ -178,6 +223,9 @@ pub struct ColorGrade {
     pub gamma: [f32; 3],
     /// Highlight scale per channel (1 is neutral).
     pub gain: [f32; 3],
+    /// Curves, mixer, wheels and local tone. The default leaves the image unchanged.
+    /// Global ops bake into the grading LUT; local ops are a separate pass.
+    pub photo: crate::grade::PhotographicGrade,
 }
 
 impl Default for ColorGrade {
@@ -188,6 +236,7 @@ impl Default for ColorGrade {
             lift: [0.0; 3],
             gamma: [1.0; 3],
             gain: [1.0; 3],
+            photo: crate::grade::PhotographicGrade::default(),
         }
     }
 }
@@ -379,6 +428,8 @@ pub fn apply_level_look(post: &mut PostSettings, look: &regia_scene::level::Leve
             lift: grade.lift,
             gamma: grade.gamma.map(|g| g.max(0.05)),
             gain: grade.gain.map(|g| g.max(0.0)),
+            // The level look has no photographic columns. Keep the view's grade.
+            photo: post.grade.photo,
         };
     }
     // `None` keeps the view's switch (a level that does not name it). `Some` sets it
@@ -428,8 +479,10 @@ impl Default for PostSettings {
             ao_intensity: 1.0,
             fog_tint: [1.0; 3],
             lens_effects: crate::LensEffects::OFF,
+            lens_glare: crate::LensGlare::OFF,
             band_bounds_final_exposure: false,
             clear_color: None,
+            lens_weather: None,
         }
     }
 }
@@ -518,8 +571,10 @@ impl PostSettings {
             ao_intensity: 1.0,
             fog_tint: [1.0; 3],
             lens_effects: crate::LensEffects::OFF,
+            lens_glare: crate::LensGlare::OFF,
             band_bounds_final_exposure: false,
             clear_color: None,
+            lens_weather: None,
         }
     }
 
@@ -643,6 +698,25 @@ impl PostSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn none_is_named_and_parsed() {
+        assert_eq!(TonemapOperator::None.name(), "none");
+        assert_eq!(TonemapOperator::from_name("None"), Some(TonemapOperator::None));
+        assert_eq!(
+            TonemapOperator::from_name("ACES"),
+            Some(TonemapOperator::AcesFitted)
+        );
+        assert_eq!(
+            TonemapOperator::from_name("aces-fitted"),
+            Some(TonemapOperator::AcesFitted)
+        );
+        assert_eq!(TonemapOperator::from_name("film"), None);
+        assert_eq!(TonemapOperator::ALL.len(), 4);
+        for op in TonemapOperator::ALL {
+            assert_eq!(TonemapOperator::from_name(op.name()), Some(op));
+        }
+    }
 
     #[test]
     fn bright_compensation_scales_with_coverage() {

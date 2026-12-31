@@ -804,7 +804,7 @@ pub fn split_layout(layout: &VolumeLayout, cap: u64) -> Result<Vec<LayoutPart>, 
         .ok_or_else(|| BakedGiError::Layout("a split needs a terrain layer or a brick with probes".into()))?;
     cols.check_size("column")?;
     let texels = u64::from(layout.moment_resolution).pow(2);
-    // The renderer's buffer: four SH records per probe (ADR-10494), as `runtime_buffer_bytes`.
+    // The renderer's buffer: five SH records per probe (`RUNTIME_SH_COMPONENTS`, ADR-15791).
     let per_probe = (META_RECORD_BYTES + crate::baked_gi::RUNTIME_SH_COMPONENTS * SH_RECORD_BYTES) as u64
         + texels * MOMENT_TEXEL_BYTES as u64;
     let weights = [0, 1].map(|a| axis_weights(layout, &cols, a, per_probe));

@@ -32,3 +32,10 @@ Billboard vertices (the crossed quads on the last LOD) write `_WIND = (0, 0, 1, 
 No exported tree from another tool was at hand when this page was written, so no comparison with other layouts is
 recorded. An importer that meets a different layout (no `regia_wind_layout` extra, or another value) converts it or
 drops the attributes; it never reads them as layout 1.
+
+## Crown color and shaped-card flutter
+
+Layout number stays 1. `COLOR_0` is written only when the export's crown light is on: alpha is the
+sky visibility (1 is open sky), leaf rgb is a green-biased occlusion and bark rgb is a scalar
+occlusion. A shaped card (`bough`, `frond` or `grass`) writes its local height as `_WIND.w` (0 at
+the base, 1 at the tip). A quad card still writes 1, and bark still writes 0.

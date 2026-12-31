@@ -16,6 +16,10 @@
 //! `regia net desync-bisect <seat logs...>` works without a bundle: it reads each seat's per-tick
 //! state-hash lines and names the first tick whose hashes differ, with each seat's log around it
 //! (ADR-14448). Exit codes: 0 no divergence, 1 a divergence, 2 bad input.
+//!
+//! `regia net telemetry-summary <folder>` reads the `.rgnt` playtest telemetry files under a
+//! folder (server, relay and client recorders) and prints the per-minute table with the worst
+//! minutes of each metric (ADR-16174). Exit codes: 0 summarized, 1 the folder did not read.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,6 +40,50 @@ pub enum NetCommand {
     /// Name the first tick whose logged state hash differs across seats' logs, with each seat's
     /// log lines around it; for a desync that left no bundle (ADR-14448).
     DesyncBisect(super::logs::multiseat::BisectArgs),
+    /// Summarize a folder of `.rgnt` playtest telemetry files: runs, worst minutes per metric,
+    /// disconnect reasons and the per-minute table (ADR-16174).
+    TelemetrySummary(TelemetrySummaryArgs),
+}
+
+/// Arguments of `regia net telemetry-summary`.
+#[derive(Debug, Args)]
+pub struct TelemetrySummaryArgs {
+    /// The folder of `.rgnt` files to read (searched four levels deep for `*.rgnt`).
+    pub folder: PathBuf,
+    /// Print the summary as one JSON object (`ok`, `summary` or `error: { code, message }`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `regia net telemetry-summary`: exit 0 when the folder read.
+pub fn telemetry_summary(args: &TelemetrySummaryArgs) -> ExitCode {
+    match regia_net::playtest::summarize_dir(&args.folder) {
+        Ok(summary) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "folder": args.folder.display().to_string(), "summary": summary })
+                );
+            } else {
+                print!("{}", summary.to_table());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "error": { "code": err.code(), "message": err.to_string() },
+                    })
+                );
+            } else {
+                eprintln!("error[{}]: {err}", err.code());
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Arguments of `regia net replay-audit`.
@@ -70,6 +118,7 @@ pub fn run(command: &NetCommand) -> ExitCode {
         NetCommand::DesyncReplay(args) => desync_replay(args, &ReplayRegistry::with_builtin()),
         NetCommand::ReplayAudit(args) => replay_audit(args, &ReplayRegistry::with_builtin()),
         NetCommand::DesyncBisect(args) => super::logs::multiseat::run_bisect(args),
+        NetCommand::TelemetrySummary(args) => telemetry_summary(args),
     }
 }
 

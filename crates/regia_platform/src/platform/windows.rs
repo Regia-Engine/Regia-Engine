@@ -150,44 +150,100 @@ fn hklm_dword(subkey: &str, value: &str) -> Option<u32> {
 }
 
 /// The local UTC offset in seconds (east positive) at `unix_secs`, from the time zone rules in the
-/// registry (`Bias`, `StandardBias`, `DaylightBias` and the `StandardStart`/`DaylightStart`
-/// transition rules, ADR-8586, KI-ED-070): an instant on either side of a daylight-saving change
-/// gets that period's offset. The rules are the ones in force for the current year, so a zone
-/// whose rules changed between years is off for instants in the years before the change. Falls
-/// back to the current bias (`ActiveTimeBias`) when the rule values cannot be read.
+/// registry (ADR-8586, KI-ED-070).
+///
+/// `Bias`, `StandardBias`, `DaylightBias` and the `StandardStart`/`DaylightStart` `TIME_FIELDS`
+/// are the current year's rule. When `DynamicDaylightTimeDisabled` is 1, every instant uses that
+/// rule's standard offset. Otherwise the `Dynamic DST` subkey of `TimeZoneKeyName` supplies one
+/// `REG_TZI_FORMAT` per year (`FirstEntry` through `LastEntry`); the instant's local year selects
+/// the rule. A missing year inside that span, a refused key name, or a span wider than
+/// `regia_core::windows_tz::MAX_YEAR_SPAN` rolls back to the current year's rule. Falls back to
+/// `ActiveTimeBias` when the current bias values cannot be read.
 pub(crate) fn local_utc_offset_seconds(unix_secs: i64) -> Option<i32> {
     const KEY: &str = r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
     // A REG_DWORD holds the signed bias as its two's-complement bits.
     let signed = |value: &str| hklm_dword(KEY, value).map(|v| i32::from_ne_bytes(v.to_ne_bytes()));
     let in_range = |minutes: i32| minutes.unsigned_abs() <= 24 * 60;
-    let rules = (|| {
-        let bias = signed("Bias")?;
-        let standard_bias = signed("StandardBias")?;
-        let daylight_bias = signed("DaylightBias")?;
-        if ![bias, standard_bias, daylight_bias].into_iter().all(in_range) {
+    let active = || -> Option<i32> {
+        let minutes = signed("ActiveTimeBias")?;
+        in_range(minutes).then_some(-minutes * 60)
+    };
+    let Some(bias) = signed("Bias") else {
+        return active();
+    };
+    let Some(standard_bias) = signed("StandardBias") else {
+        return active();
+    };
+    let Some(daylight_bias) = signed("DaylightBias") else {
+        return active();
+    };
+    if ![bias, standard_bias, daylight_bias].into_iter().all(in_range) {
+        return active();
+    }
+    let disabled = hklm_dword(KEY, "DynamicDaylightTimeDisabled") == Some(1);
+    let transition = |value: &str| -> Option<regia_core::windows_tz::WindowsDstTransition> {
+        if disabled {
             return None;
         }
-        // "Dynamic daylight time disabled" (a Settings toggle) keeps the standard offset.
-        let disabled = hklm_dword(KEY, "DynamicDaylightTimeDisabled") == Some(1);
-        let rule = |value: &str| {
-            if disabled {
-                return None;
-            }
-            super::tz_rules::Transition::from_time_fields(&hklm_binary(KEY, value)?)
-        };
-        Some(super::tz_rules::ZoneRules {
-            bias,
-            standard_bias,
-            daylight_bias,
-            standard: rule("StandardStart"),
-            daylight: rule("DaylightStart"),
-        })
-    })();
-    if let Some(rules) = rules {
-        return Some(rules.offset_seconds(unix_secs));
+        let bytes = hklm_binary(KEY, value)?;
+        let fields = super::tz_rules::Transition::from_time_fields(&bytes)?;
+        regia_core::windows_tz::WindowsDstTransition::nth_weekday(
+            fields.month,
+            fields.week,
+            fields.day_of_week,
+            fields.hour,
+            fields.minute,
+        )
+    };
+    let Some(current) = regia_core::windows_tz::WindowsZoneRules::try_new(
+        bias,
+        standard_bias,
+        daylight_bias,
+        transition("StandardStart"),
+        transition("DaylightStart"),
+    ) else {
+        return active();
+    };
+    if disabled {
+        return Some(current.standard_offset_seconds());
     }
-    let minutes = signed("ActiveTimeBias")?;
-    in_range(minutes).then_some(-minutes * 60)
+    Some(dynamic_history(KEY, current).offset_seconds(unix_secs))
+}
+
+/// The per-year `Dynamic DST` table, or a history that answers with `fallback` for every instant
+/// when the key name or the year span cannot be used.
+fn dynamic_history(
+    key: &str,
+    fallback: regia_core::windows_tz::WindowsZoneRules,
+) -> regia_core::windows_tz::WindowsZoneHistory {
+    use regia_core::windows_tz::{MAX_YEAR_SPAN, WindowsZoneHistory, WindowsZoneRules, zone_key_usable};
+    let Some(name) = hklm_string(key, "TimeZoneKeyName").filter(|name| zone_key_usable(name)) else {
+        return WindowsZoneHistory::from_years([], fallback);
+    };
+    let subkey = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\{name}\Dynamic DST");
+    let Some(first) = hklm_dword(&subkey, "FirstEntry").and_then(|year| i32::try_from(year).ok()) else {
+        return WindowsZoneHistory::from_years([], fallback);
+    };
+    let Some(last) = hklm_dword(&subkey, "LastEntry").and_then(|year| i32::try_from(year).ok()) else {
+        return WindowsZoneHistory::from_years([], fallback);
+    };
+    if !(1..=9999).contains(&first)
+        || !(1..=9999).contains(&last)
+        || last < first
+        || last.saturating_sub(first) > MAX_YEAR_SPAN
+    {
+        return WindowsZoneHistory::from_years([], fallback);
+    }
+    let mut pairs = Vec::new();
+    for year in first..=last {
+        let Some(bytes) = hklm_binary(&subkey, &year.to_string()) else {
+            continue;
+        };
+        if let Some(rule) = WindowsZoneRules::from_reg_tzi(&bytes) {
+            pairs.push((year, rule));
+        }
+    }
+    WindowsZoneHistory::from_year_span(first, last, pairs, fallback)
 }
 
 /// Reads a `REG_BINARY` value (at most 64 bytes) under `HKEY_LOCAL_MACHINE`.
@@ -331,10 +387,10 @@ pub(crate) mod accesskit_adapter {
     }
 }
 
-/// The volume serial and nonzero file index of an open Windows file, if available.
-///
-/// A failed handle query or a zero file index returns `None` (ADR-4821, ADR-4852).
-pub fn open_file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+/// `GetFileInformationByHandle` of an open file or directory.
+fn handle_information(
+    file: &std::fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
@@ -342,13 +398,50 @@ pub fn open_file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
     // remains open throughout the call.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), info.as_mut_ptr()) };
     if ok == 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: a nonzero return means the call initialized the complete structure.
-    let info = unsafe { info.assume_init() };
+    Ok(unsafe { info.assume_init() })
+}
+
+/// The volume serial and nonzero file index of an open Windows file, if available.
+///
+/// A failed handle query or a zero file index returns `None` (ADR-4821, ADR-4852).
+pub fn open_file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+    let info = handle_information(file).ok()?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     (index != 0).then_some((info.dwVolumeSerialNumber, index))
 }
+
+/// Volume serial, file index and link count of an open file; a zero index is an unknown identity.
+pub(crate) fn file_facts(file: &std::fs::File) -> std::io::Result<crate::file_facts::FileFacts> {
+    let info = handle_information(file)?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok(crate::file_facts::FileFacts {
+        identity: (index != 0).then_some(crate::file_facts::FileIdentity {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            index,
+        }),
+        links: Some(u64::from(info.nNumberOfLinks)),
+    })
+}
+
+/// [`file_facts`] of what `path` names, reparse points followed. The handle asks for no access to
+/// the contents, so a file another process holds exclusively still answers, and backup semantics
+/// let it name a directory.
+pub(crate) fn path_facts(path: &std::path::Path) -> std::io::Result<crate::file_facts::FileFacts> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    file_facts(&file)
+}
+
+/// No flag: `FILE_FLAG_OPEN_REPARSE_POINT` would open the placeholder of a cloud-synced file instead
+/// of its contents.
+pub(crate) fn refuse_final_link(_options: &mut std::fs::OpenOptions) {}
 
 /// Moves the file `from` to `to` only when `to` does not exist yet: `MoveFileExW` without
 /// `MOVEFILE_REPLACE_EXISTING`, so a taken `to` fails with [`std::io::ErrorKind::AlreadyExists`]
@@ -426,6 +519,17 @@ pub(crate) fn install_alt_menu(window: &winit::window::Window) -> std::io::Resul
 #[cfg(has_window)]
 #[path = "windows/alt_menu.rs"]
 mod alt_menu_native;
+
+#[cfg(has_window)]
+#[path = "windows/accessibility_watch.rs"]
+mod accessibility_watch;
+#[cfg(any(has_window, test))]
+#[path = "windows/exe_icon.rs"]
+mod exe_icon;
+#[cfg(has_window)]
+pub(crate) use accessibility_watch::AccessibilityWatch;
+#[cfg(has_window)]
+pub(crate) use exe_icon::apply_exe_icon;
 
 /// The display-settings request winit 0.30 makes for an exclusive video mode: resolution, color
 /// depth and refresh rate in whole hertz (winit reports `dmDisplayFrequency * 1000` millihertz).
@@ -507,6 +611,49 @@ mod exclusive_devmode_tests {
         assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), (2560, 1440));
         assert_eq!(mode.dmBitsPerPel, 32);
         assert_eq!(mode.dmDisplayFrequency, 143);
+    }
+
+    /// Millihertz values truncate to whole hertz across standard, fractional and sub-hertz inputs,
+    /// while `dmSize` and the four-field `dmFields` mask stay invariant across depths and sizes.
+    #[test]
+    fn kib_windows_network_cfg_exclusive_devmode_edge_cases() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            DEVMODEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+        };
+        let expected_fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        let cases = [
+            ((1920, 1080), 24u16, 59_940u32, 59u32),
+            ((3840, 2160), 32, 143_998, 143),
+            ((1280, 720), 16, 23_976, 23),
+            ((640, 480), 8, 999, 0),
+            ((0, 0), 0, 0, 0),
+        ];
+        for (size, bit_depth, refresh_mhz, expected_hz) in cases {
+            let mode = super::exclusive_devmode(size, bit_depth, refresh_mhz);
+            assert_eq!(usize::from(mode.dmSize), size_of::<DEVMODEW>());
+            assert_eq!(mode.dmFields, expected_fields);
+            assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), size);
+            assert_eq!(mode.dmBitsPerPel, u32::from(bit_depth));
+            assert_eq!(mode.dmDisplayFrequency, expected_hz);
+        }
+    }
+
+    /// Unspecified `DEVMODEW` header fields remain zeroed so `CDS_TEST` sees only the requested
+    /// resolution, color depth and refresh rate.
+    #[test]
+    fn kib_windows_network_cfg_exclusive_devmode_zeroes_unspecified_fields() {
+        let mode = super::exclusive_devmode((1920, 1080), 32, 60_000);
+        assert_eq!(mode.dmSpecVersion, 0);
+        assert_eq!(mode.dmDriverVersion, 0);
+        assert_eq!(mode.dmDriverExtra, 0);
+        // `dmDisplayFlags` sits in the `Anonymous2` union (bit-field shadows `dmNup` in later
+        // Windows SDK headers). `exclusive_devmode` zero-initializes the whole struct with
+        // `..DEVMODEW::default()`, so the `dmDisplayFlags` member reads initialized zero bytes.
+        // SAFETY: reading a union member is sound here because the union was default-initialized
+        // (all-zero bytes) by the builder, not left uninitialized.
+        let display_flags = unsafe { mode.Anonymous2.dmDisplayFlags };
+        assert_eq!(display_flags, 0);
+        assert!(mode.dmDeviceName.iter().all(|&unit| unit == 0));
     }
 }
 
@@ -623,7 +770,9 @@ pub(crate) fn instance_lock_dir() -> Option<(std::path::PathBuf, String)> {
 
 /// Whether process `pid` is alive: `OpenProcess` and `GetExitCodeProcess` (`STILL_ACTIVE`).
 pub(crate) fn process_alive(pid: u32) -> Option<bool> {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -632,7 +781,11 @@ pub(crate) fn process_alive(pid: u32) -> Option<bool> {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             // Another user's process refuses the query: it exists.
-            return Some(GetLastError() == ERROR_ACCESS_DENIED);
+            return match GetLastError() {
+                ERROR_ACCESS_DENIED => Some(true),
+                ERROR_INVALID_PARAMETER => Some(false),
+                _ => None,
+            };
         }
         let mut code = 0u32;
         let ok = GetExitCodeProcess(handle, &mut code);
@@ -770,4 +923,12 @@ pub(crate) fn process_memory_limit_bytes() -> Option<u64> {
     .filter_map(|(flag, limit)| (flags & flag != 0).then_some(limit as u64))
     .chain(commit)
     .min()
+}
+
+/// The one folder Windows installs color profiles in.
+pub(crate) fn icc_profile_dirs() -> Vec<std::path::PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| r"C:\Windows".into());
+    vec![std::path::Path::new(&root).join(r"System32\spool\drivers\color")]
 }

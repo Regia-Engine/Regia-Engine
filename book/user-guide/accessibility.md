@@ -155,6 +155,23 @@ A clean audit is not a screen-reader test: still run your menus with a real scre
   unexpected way, which ends a shipping (`panic = "abort"`) build. Test with your target desktops before you
   ship with it.
 
+## Following the OS settings
+
+A running game follows three settings of the player's system (ADR-16831): high contrast, text size and reduced
+motion. A change applies in the next frame. You do not write any code for it if your UI uses themes and the engine's
+text and tweens.
+
+- High contrast and reduced motion are on when the player's option or the OS asks for them.
+- The OS text size multiplies the player's `text_scale`, within 0.5 to 3.0. Leave room for text to grow.
+- `GameSettings.accessibility.follow_os` turns this off. Offer it in your options menu, so a player can have a
+  game look that differs from their desktop.
+
+To react in your own systems, read the `OsAccessibilityChanged` message, or call
+`regia::ui::EffectiveAccessibility::of(world)` for the settings in force.
+
+Not every OS reports all three; the table is on the [agent page](../agents/ui-os-accessibility.md), along with
+`ui.os_accessibility`, which simulates a change so you can check your screens without touching your own settings.
+
 ## Player assists: input, audio and color vision
 
 Four more settings in `GameSettings.accessibility` (ADR-2646). They persist with the other settings and apply

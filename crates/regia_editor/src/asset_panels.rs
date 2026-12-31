@@ -9,10 +9,10 @@
 //! Browser selection.
 
 use regia_asset_pipeline::asset_audit::{
-    AuditError, Column, Combine, GraphQuery, GraphResult, GroupBy, Side, SizeMap, SizeMapQuery,
-    graph_filter_accepts, graph_query, size_map,
+    AuditError, AuditIndex, AuditIndexCache, Column, Combine, GraphQuery, GraphResult, GroupBy, Side,
+    SizeMap, SizeMapQuery,
 };
-use regia_asset_pipeline::asset_graph::{AssetKind, AssetSet, DependencyGraph};
+use regia_asset_pipeline::asset_graph::{AssetKind, AssetSet};
 use regia_asset_pipeline::validation_rules::ValidationFile;
 use regia_asset_pipeline::validators::{
     RunSettings, Scope, Severity, Trigger, ValidationReport, ValidatorRegistry,
@@ -384,28 +384,52 @@ impl ReferenceGraphState {
         Ok(())
     }
 
-    /// `query`'s answer and its dimmed nodes. With [`Self::dim_filtered`] the graph is walked
-    /// without the type, path and tag filters, and the nodes those filters reject are returned
-    /// as dimmed.
-    fn answer(&self, set: &AssetSet, query: &GraphQuery) -> Result<(GraphResult, Vec<String>), AuditError> {
+    /// Runs `query` against a pre-built revision [`AuditIndex`] and records it in history.
+    pub fn show_indexed(&mut self, index: &AuditIndex, query: GraphQuery) -> Result<(), AuditError> {
+        let (result, dimmed) = self.answer_indexed(index, &query)?;
+        self.history.truncate((self.cursor + 1).min(self.history.len()));
+        if self.history.last() != Some(&query) {
+            self.history.push(query.clone());
+        }
+        self.cursor = self.history.len().saturating_sub(1);
+        self.query = query;
+        self.result = Some(result);
+        self.dimmed = dimmed;
+        Ok(())
+    }
+
+    /// `query`'s answer and its dimmed nodes using a pre-built revision [`AuditIndex`].
+    fn answer_indexed(
+        &self,
+        index: &AuditIndex,
+        query: &GraphQuery,
+    ) -> Result<(GraphResult, Vec<String>), AuditError> {
         if !self.dim_filtered {
-            return Ok((run_graph(set, query)?, Vec::new()));
+            return Ok((index.graph_query(query)?, Vec::new()));
         }
         let mut open = query.clone();
         open.kinds.clear();
         open.path_glob = None;
         open.tag_filters.clear();
-        let result = run_graph(set, &open)?;
+        let result = index.graph_query(&open)?;
         let mut dimmed: Vec<String> = result
             .columns
             .iter()
             .flat_map(|column| column.nodes.iter())
-            .filter(|path| !graph_filter_accepts(set, query, path))
+            .filter(|path| !index.filter_accepts(query, path))
             .cloned()
             .collect();
         dimmed.sort();
         dimmed.dedup();
         Ok((result, dimmed))
+    }
+
+    /// `query`'s answer and its dimmed nodes. With [`Self::dim_filtered`] the graph is walked
+    /// without the type, path and tag filters, and the nodes those filters reject are returned
+    /// as dimmed.
+    fn answer(&self, set: &AssetSet, query: &GraphQuery) -> Result<(GraphResult, Vec<String>), AuditError> {
+        let index = AuditIndex::build(set, 0);
+        self.answer_indexed(&index, query)
     }
 
     /// Turns dimming of filtered nodes on or off and re-answers the query on screen (a view
@@ -584,8 +608,30 @@ impl ReferenceGraphState {
     }
 }
 
-fn run_graph(set: &AssetSet, query: &GraphQuery) -> Result<GraphResult, AuditError> {
-    graph_query(set, &DependencyGraph::build(set), query)
+/// Per-revision cache of the indexed asset audit graph shared across the Reference graph panel,
+/// Size map panel and asset audit agent methods.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct AssetAuditIndexCache {
+    cache: AuditIndexCache,
+}
+
+impl AssetAuditIndexCache {
+    /// Returns the cached [`AuditIndex`] for `set`, rebuilding only when the set changes.
+    pub fn get_or_build(&mut self, set: &AssetSet) -> std::sync::Arc<AuditIndex> {
+        self.cache.get_or_build_for_set(set)
+    }
+
+    /// How many times this cache built an [`AuditIndex`].
+    #[must_use]
+    pub fn builds(&self) -> u64 {
+        self.cache.builds()
+    }
+}
+
+/// Fetches or builds the cached [`AuditIndex`] for `set` in `world`.
+pub fn cached_audit_index(world: &mut World, set: &AssetSet) -> std::sync::Arc<AuditIndex> {
+    let mut cache = world.get_resource_or_insert_with(AssetAuditIndexCache::default);
+    cache.get_or_build(set)
 }
 
 /// A graph path (with or without the `assets/` prefix, ADR-7725) as the project-relative path a
@@ -685,14 +731,20 @@ pub struct SizeHover {
 }
 
 impl SizeMapState {
-    /// Runs `query`. An error leaves the panel as it was.
-    pub fn show(&mut self, set: &AssetSet, query: SizeMapQuery) -> Result<(), AuditError> {
-        let result = size_map(set, &DependencyGraph::build(set), &query)?;
+    /// Runs `query` against a pre-built revision [`AuditIndex`]. An error leaves the panel as it was.
+    pub fn show_indexed(&mut self, index: &AuditIndex, query: SizeMapQuery) -> Result<(), AuditError> {
+        let result = index.size_map(&query)?;
         self.query = query;
         self.result = Some(result);
         self.cells.clear();
         self.area = (0.0, 0.0);
         Ok(())
+    }
+
+    /// Runs `query`. An error leaves the panel as it was.
+    pub fn show(&mut self, set: &AssetSet, query: SizeMapQuery) -> Result<(), AuditError> {
+        let index = AuditIndex::build(set, 0);
+        self.show_indexed(&index, query)
     }
 
     /// Lays the rows out in a `w` × `h` rectangle (a no-op when it already is).
@@ -827,7 +879,8 @@ pub fn project_rules(world: &World) -> Result<ValidationFile, String> {
     if !path.is_file() {
         return Ok(ValidationFile::default());
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text =
+        regia_agent::confined_fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     ValidationFile::from_ron(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -904,12 +957,13 @@ pub fn run_action(world: &mut World, action: AssetAction) -> String {
     };
     let root = crate::mesh_source::project_root(world);
     let extensions = crate::extension::validators::enabled(world);
+    let index = cached_audit_index(world, &set);
     let mut panels = world.get_resource_or_insert_with(AssetPanels::default);
     panels.source = PanelSource::Registry;
     panels.error = None;
     match action {
         AssetAction::Validate(path) => {
-            let scope = if set.get(&path).is_some() {
+            let scope = if index.contains_path(&path) {
                 Scope::Assets(vec![path])
             } else {
                 Scope::Folder {
@@ -937,7 +991,7 @@ pub fn run_action(world: &mut World, action: AssetAction) -> String {
                 pages: Vec::new(),
                 ..panels.graph.query.clone()
             };
-            match panels.graph.show(&set, query) {
+            match panels.graph.show_indexed(&index, query) {
                 Ok(()) => format!("reference graph of {path}"),
                 Err(err) => report_error(&mut panels, &err),
             }
@@ -947,19 +1001,18 @@ pub fn run_action(world: &mut World, action: AssetAction) -> String {
                 roots: roots_of(&set, &path).0,
                 ..panels.size_map.query.clone()
             };
-            match panels.size_map.show(&set, query) {
+            match panels.size_map.show_indexed(&index, query) {
                 Ok(()) => format!("size map of {path}"),
                 Err(err) => report_error(&mut panels, &err),
             }
         }
         AssetAction::AuditCsv(path) => {
-            let selection: Vec<String> = if set.get(&path).is_some() {
+            let selection: Vec<String> = if index.contains_path(&path) {
                 vec![path.clone()]
             } else {
                 folder_assets(&set, &path)
             };
-            let graph = DependencyGraph::build(&set);
-            let csv = regia_asset_pipeline::asset_audit::audit_csv(&set, &graph, &selection);
+            let csv = index.audit_csv(&selection);
             let toast = match root.as_deref().map(|root| write_audit(root, &path, &csv)) {
                 Some(Ok(file)) => format!("audit written to {}", file.display()),
                 Some(Err(err)) => format!("audit not written: {err}"),
@@ -992,8 +1045,8 @@ fn write_audit(root: &std::path::Path, path: &str, csv: &str) -> std::io::Result
         .collect();
     let file = dir.join(format!("{stem}.csv"));
     let tmp = file.with_extension("csv.tmp");
-    std::fs::write(&tmp, csv)?;
-    std::fs::rename(&tmp, &file)?;
+    regia_agent::confined_fs::write(&tmp, csv)?;
+    regia_agent::confined_fs::rename(&tmp, &file)?;
     Ok(file)
 }
 
@@ -1877,7 +1930,10 @@ fn graph_errors_section(ui: &mut egui::Ui, world: &mut World) {
             ui.label(egui::RichText::new(problem.line()).color(color));
             let name = format!("Open {} in {}", problem.target, problem.label);
             let button = crate::a11y_audit::name(
-                ui.small_button(tr!("ed-asset-panels-open", "Open")),
+                ui.add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-asset-panels-open", "Open"),
+                )),
                 egui::WidgetType::Button,
                 &name,
             );
@@ -2576,5 +2632,134 @@ mod tests {
                 .contains("naming_rules")
         );
         tab_to(&ctx, size, "Copy all", false, 40, |ui| draw(ui, &mut world));
+    }
+
+    /// KIM-021 consumer test: `AssetPanels` actions (`ReferenceGraph`, `SizeMap`, `AuditCsv`)
+    /// share one per-revision [`AssetAuditIndexCache`] without rebuilding until the registry
+    /// changes, and `dim_filtered` filters nodes through the indexed lookup.
+    #[test]
+    fn kib_editor_asset_budget_kim021_editor_panels_and_agent_reuse_revision_index() {
+        use regia_asset::AssetId;
+        use regia_asset::registry::{AssetRegistry, LoadedAssetRegistry, RegistryEntry};
+        use regia_core::id::Guid;
+
+        let id = |n: u128| AssetId(Guid::from_u128(n));
+        let mut entries = Vec::new();
+        let chain_len = 120u128;
+        entries.push(RegistryEntry {
+            id: id(1),
+            path: "assets/scenes/root.scene.ron".into(),
+            type_path: "regia_scene::Scene".into(),
+            dependencies: vec![id(2)],
+            tags: Default::default(),
+            size: 10,
+        });
+        for i in 2..=chain_len {
+            let deps = if i < chain_len {
+                vec![id(i + 1)]
+            } else {
+                vec![id(2)]
+            };
+            entries.push(RegistryEntry {
+                id: id(i),
+                path: format!("assets/meshes/m{i:03}.mesh"),
+                type_path: "regia_asset::CpuMesh".into(),
+                dependencies: deps,
+                tags: Default::default(),
+                size: 5,
+            });
+        }
+
+        let cache = regia_test_utils::unique_temp_dir("kib-editor-audit-cache");
+        std::fs::create_dir_all(&cache).expect("mkdir");
+        let reg_path = regia_asset::registry::cache_registry_path(&cache);
+        AssetRegistry::from_entries(entries.clone())
+            .write_to(&reg_path)
+            .expect("write registry");
+        let loaded = LoadedAssetRegistry::load(&cache, None)
+            .expect("load")
+            .expect("registry");
+
+        let mut world = World::new();
+        world.insert_resource(loaded);
+
+        let toast1 = run_action(
+            &mut world,
+            AssetAction::ReferenceGraph("assets/scenes/root.scene.ron".into()),
+        );
+        assert!(toast1.contains("reference graph"), "{toast1}");
+        assert_eq!(world.resource::<AssetAuditIndexCache>().builds(), 1);
+
+        let toast2 = run_action(
+            &mut world,
+            AssetAction::SizeMap("assets/scenes/root.scene.ron".into()),
+        );
+        assert!(toast2.contains("size map"), "{toast2}");
+        assert_eq!(
+            world.resource::<AssetAuditIndexCache>().builds(),
+            1,
+            "size map reuses the cached revision index"
+        );
+        let panels = world.resource::<AssetPanels>();
+        assert_eq!(
+            panels.size_map.result.as_ref().map(|m| m.closure_assets),
+            Some(chain_len as u64)
+        );
+
+        let _ = run_action(
+            &mut world,
+            AssetAction::AuditCsv("assets/scenes/root.scene.ron".into()),
+        );
+        assert_eq!(
+            world.resource::<AssetAuditIndexCache>().builds(),
+            1,
+            "audit CSV reuses the cached revision index"
+        );
+
+        // Mutating the registry produces a new fingerprint and rebuilds the index once.
+        entries.push(RegistryEntry {
+            id: id(999),
+            path: "assets/textures/extra.png".into(),
+            type_path: "regia_asset::CpuTexture".into(),
+            dependencies: Vec::new(),
+            tags: Default::default(),
+            size: 42,
+        });
+        entries[0].dependencies.push(id(999));
+        AssetRegistry::from_entries(entries)
+            .write_to(&reg_path)
+            .expect("write updated registry");
+        let loaded2 = LoadedAssetRegistry::load(&cache, None)
+            .expect("load updated")
+            .expect("registry updated");
+        world.insert_resource(loaded2);
+        let _ = run_action(
+            &mut world,
+            AssetAction::SizeMap("assets/scenes/root.scene.ron".into()),
+        );
+        assert_eq!(world.resource::<AssetAuditIndexCache>().builds(), 2);
+        let panels = world.resource::<AssetPanels>();
+        assert_eq!(
+            panels.size_map.result.as_ref().map(|m| m.closure_assets),
+            Some((chain_len + 1) as u64)
+        );
+
+        // Dim-filtered graph queries work through the indexed path.
+        let set = registry_set(&world).expect("set");
+        let mut graph = ReferenceGraphState::default();
+        let mut query = GraphQuery {
+            roots: vec!["assets/scenes/root.scene.ron".into()],
+            dependency_depth: 2,
+            kinds: vec![AssetKind::Texture],
+            ..GraphQuery::default()
+        };
+        graph.show(&set, query.clone()).expect("filtered");
+        graph.set_dim_filtered(&set, true).expect("dim on");
+        assert!(graph.is_dimmed("assets/meshes/m002.mesh"));
+        assert!(!graph.is_dimmed("assets/textures/extra.png"));
+        query.kinds.clear();
+        graph.show(&set, query).expect("unfiltered");
+        assert!(graph.dimmed.is_empty());
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

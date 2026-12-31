@@ -489,7 +489,7 @@ mod imp {
 
         /// The UDP socket QUIC owns carries don't-fragment (ADR-8893), read back through a clone
         /// of the descriptor after the endpoint took it.
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+        #[cfg(any(unix, windows))]
         #[test]
         fn the_quic_udp_socket_sets_dont_fragment() {
             let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind");

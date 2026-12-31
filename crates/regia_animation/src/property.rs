@@ -348,7 +348,21 @@ mod perf_work {
     use std::cell::Cell;
 
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static NAME_MAPS: Cell<u64> = const { Cell::new(0) };
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static PATH_CLONES: Cell<u64> = const { Cell::new(0) };
     }
 

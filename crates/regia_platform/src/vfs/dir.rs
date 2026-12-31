@@ -6,6 +6,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use regia_core::atomic_file::{self, HostFileOps, ReadOnlyTarget};
+
 use super::{VfsDirEntry, VfsMount, VfsReader};
 
 /// A mount backed by a directory on the host file system (desktop mounts, Android `user://` and
@@ -116,38 +118,6 @@ fn is_link(meta: &fs::Metadata) -> bool {
     }
 }
 
-/// Renames `from` over `to`, replacing an existing target. Atomic on Linux and Android. On Windows a
-/// virus scanner, indexer or another reader can hold the target open for a moment, which fails the
-/// replace with a sharing violation; those are retried a few times with a short backoff before the
-/// error is returned (the write is never torn either way).
-fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        const ATTEMPTS: u32 = 6;
-        let mut attempt = 0;
-        loop {
-            match fs::rename(from, to) {
-                Err(err) if attempt + 1 < ATTEMPTS && is_transient_sharing_error(&err) => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(5 << attempt));
-                }
-                other => return other,
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(from, to)
-    }
-}
-
-/// Whether `err` is a Windows access denied (5), sharing violation (32) or lock violation (33),
-/// which clear once the other holder closes the file.
-#[cfg(any(windows, test))]
-fn is_transient_sharing_error(err: &io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(5 | 32 | 33))
-}
-
 /// Distinguishes concurrent temporary files of one process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -240,11 +210,11 @@ impl VfsMount for DirMount {
             // `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call, ADR-11334).
             {
                 let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+                atomic_file::keep_mode(&HostFileOps, &file, &target)?;
                 file.write_all(data)?;
-                file.sync_all()?;
+                atomic_file::sync_file(&HostFileOps, &file, &target)?;
             }
-            // `rename_replace` replaces an existing target atomically on Linux/Android and Windows.
-            rename_replace(&temp, &target)?;
+            atomic_file::rename_replace(&HostFileOps, &temp, &target, ReadOnlyTarget::Refuse)?;
             // Make the new directory entry durable too (Unix; Windows cannot open a directory
             // as a file here, and its rename is already write-through for NTFS metadata).
             #[cfg(unix)]
@@ -303,26 +273,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sharing_violations_are_transient_and_other_errors_are_not() {
-        for code in [5, 32, 33] {
-            assert!(
-                is_transient_sharing_error(&io::Error::from_raw_os_error(code)),
-                "{code}"
-            );
-        }
-        assert!(!is_transient_sharing_error(&io::Error::from_raw_os_error(2)));
-        assert!(!is_transient_sharing_error(&io::Error::other("x")));
-    }
-
-    #[test]
-    fn rename_replace_overwrites_an_existing_file() {
+    fn a_write_replaces_an_existing_file_and_keeps_its_permission_bits() {
         let tmp = TempDir::new("dir-replace");
-        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
-        fs::write(&from, b"new").expect("write from");
-        fs::write(&to, b"old").expect("write to");
-        rename_replace(&from, &to).expect("replace");
-        assert_eq!(fs::read(&to).expect("read"), b"new");
-        assert!(!from.exists());
+        let mount = DirMount::writable(tmp.path());
+        mount.write_atomic("slot.sav", b"old").expect("first write");
+        let path = tmp.path().join("slot.sav");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        mount.write_atomic("slot.sav", b"new").expect("replace");
+        assert_eq!(fs::read(&path).expect("read"), b"new");
+        assert_eq!(fs::read_dir(tmp.path()).expect("list").count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

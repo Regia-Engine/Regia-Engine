@@ -1,5 +1,9 @@
 # Load every cooked model LOD
 
+To spawn a whole model as entities, call `scene.spawn_model`
+([Runtime gameplay](runtime-gameplay.md#spawning-a-model-at-runtime)). This page is for hosts that
+submit the parts themselves.
+
 `regia_render::cooked_model::load_cooked_models_all_lods(&mut server, &gltf_ids)` is the opt-in
 host API for authored LODs. Pass the glTF asset IDs, not their `model` sub-asset IDs. Results follow
 input order; parts follow the cooked manifest order. The existing `load_cooked_models` and
@@ -108,7 +112,7 @@ Regression commands (lavapipe or a healthy device):
 cargo test -p regia_render --test cooked_model_all_lods
 cargo test -p regia_render --test cooked_model_all_lods_cap
 cargo test -p regia_render --lib cooked_model::tests
-cargo test -p regia_agent --lib cooked_model_all_lods
+cargo test -p regia_agent -p regia_agent_content --lib cooked_model_all_lods
 ```
 
 The glTF regression cooks `Hull_LOD0` and `Hull_LOD1` with distinct materials, removes its source,
@@ -141,7 +145,16 @@ vertex array is still built once per mesh.
 `part.lab_mesh(level)` copies those vertices and leaves `LabMesh::joints` empty. The host adds
 `SkinJoints` (the joint palette), or sets `LabMesh::joints`, before submitting a part whose
 weights are not all zero. An empty palette with non-zero weights can skin from another draw.
-`load_cooked_models` is unchanged: it still draws every part rigid.
+`load_cooked_models` / `load_cooked_model` (LOD 0 only) unpack the same skin onto
+`CookedModelDraws::skins` and vertex influences (refusing skins over `MAX_JOINTS_PER_SKIN` with
+`CookedModelError::TooManyJoints`). A skinned LOD 0 `LabMesh` also carries one identity
+`JointMatrix` per joint. That is the bind pose: the forward shader skins any non-zero weight
+sum, and an empty palette would read another draw's joints. Replace `LabMesh::joints` with the
+animated palette to deform the mesh. `load_cooked_models_with` / `load_cooked_model_with` accept
+`CookedModelLodsOptions` to keep cooked `COLOR_0`, unpacked `CookedModelDraws::morph_targets`
+(with `CookedModelDraws::morph_set(part_index)`), and `node_local` transforms.
+`CookedModelDraws::vertex_spaces` is `Node` only for a rigid part whose node world was inverted;
+skinned parts, parts with no node, and singular worlds stay `Model` and unmoved.
 
 No new agent method and no new protocol error code. `agent.guide` topic `cooked-model-all-lods`
 covers this field.

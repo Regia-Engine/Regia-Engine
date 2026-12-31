@@ -1,0 +1,29 @@
+[package]
+name = "regia_eject_proof"
+description = "Test crate: ejected logic graphs, compiled as Rust, checked step by step against the interpreter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+regia_ai = { path = "../regia_ai", default-features = false }
+regia_kit = { workspace = true }
+regia_templates = { workspace = true, features = ["logic-eject"] }
+
+[build-dependencies]
+regia_ai = { path = "../regia_ai", default-features = false }
+regia_kit = { workspace = true }
+regia_templates = { workspace = true, features = ["logic-eject"] }
+
+[dev-dependencies]
+regia_app = { workspace = true }
+regia_core = { workspace = true }
+regia_ecs = { workspace = true }
+regia_scene = { workspace = true }
+regia_test_utils = { workspace = true }

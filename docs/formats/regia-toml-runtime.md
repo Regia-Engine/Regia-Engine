@@ -22,3 +22,19 @@ the defaults apply. The agent's `settings.get` reports the live values under `ru
 A packaged game has no loose `Regia.toml`: `regia package` copies the table as the `runtime` object of `build_info.json`
 (beside the executable; the APK assets root on Android), and `ProjectRuntimePlugin` reads it from there when no manifest
 is found, the way `[boot]` and `[game]` travel (ADR-7893, ADR-13677).
+
+# `Regia.toml` `[terrain]` table
+
+Settings of the terrain cook (spec 122 § 14.4, ADR-16872). Rust: `regia_asset_pipeline::terrain_mesh_layers::project_voxel_cap`.
+
+```toml
+[terrain]
+voxel_field_cap_mib = 1024
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `voxel_field_cap_mib` | `1024` | The most memory the voxel field of one map may take, MiB, a whole number from 1 to 1048576. A map over it does not cook (`voxel_over_budget`). |
+
+The nearest `Regia.toml` above the map's `.meshlayers.ron` counts, and only for a map with voxel volumes. A value that
+does not read stops that cook with `voxel_field_cap_invalid`.

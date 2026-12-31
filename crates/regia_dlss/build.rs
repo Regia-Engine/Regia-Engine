@@ -133,6 +133,13 @@ fn link() -> Result<String, String> {
     if !lib_dir.is_dir() {
         return Err(format!("{} has no NGX libraries for {platform}", sdk.display()));
     }
+    let version = sdk_version(&rel_dir).unwrap_or_else(|| "unknown".to_owned());
+    let library = if target_os == "windows" {
+        "nvsdk_ngx_d.lib"
+    } else {
+        "libnvsdk_ngx.a"
+    };
+    check_pinned_library(&version, &platform, &lib_dir.join(library));
     let include = sdk.join("include");
     let vulkan_include = match env::var("VULKAN_SDK") {
         Ok(vulkan) => PathBuf::from(vulkan).join(if target_os == "windows" {
@@ -196,7 +203,29 @@ fn link() -> Result<String, String> {
         println!("cargo::rustc-link-lib=dylib=dl");
     }
     println!("cargo::rustc-cfg=regia_dlss_linked");
-    Ok(sdk_version(&rel_dir).unwrap_or_else(|| "unknown".to_owned()))
+    Ok(version)
+}
+
+/// Checks the static library that gets linked against the pinned digest of its SDK version (ADR-16774). A
+/// file that differs from its pin, or a pin list whose signature does not verify, stops the build: falling
+/// back to the stub would hide it. An SDK version without a pin only gets a warning.
+#[cfg(feature = "sdk")]
+fn check_pinned_library(version: &str, platform: &str, library: &Path) {
+    println!("cargo::rerun-if-changed={}", library.display());
+    let pins = regia_pins::Pins::committed().unwrap_or_else(|error| panic!("regia_dlss: {error}"));
+    let file = library
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let name = format!("dlss/{version}/lib/{platform}/{file}");
+    match pins.list().check_file(&name, library) {
+        Ok(()) => {}
+        Err(error @ regia_pins::PinError::NotListed { .. }) => {
+            println!("cargo::warning=regia_dlss: {error}; the library is linked unchecked");
+        }
+        Err(error) => panic!("regia_dlss: {}: {error}", library.display()),
+    }
 }
 
 /// The check stub (ADR-2322): the hand-written declarations of the NGX items `src/ngx.rs` uses, in

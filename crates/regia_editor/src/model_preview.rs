@@ -226,11 +226,12 @@ pub(crate) struct Drawn {
 /// one for the same part.
 pub(crate) fn plan(view: &LoadedModelNodes, requests: &[Placement]) -> Result<Vec<Drawn>, RpcError> {
     let mut drawn: Vec<Drawn> = Vec::new();
+    let hull_only = view.triangles() == 0 && view.collision_triangles() > 0;
     // The loader lists nodes in bake order (last root first); object keys follow glTF node index instead.
     let mut nodes: Vec<_> = view.nodes.iter().collect();
     nodes.sort_by_key(|node| node.index);
     for node in nodes {
-        if node.kind == ModelNodeKind::Collision || node.filtered {
+        if (!hull_only && node.kind == ModelNodeKind::Collision) || node.filtered {
             continue;
         }
         for part in 0..node.parts.len() {
@@ -278,7 +279,7 @@ pub(crate) fn plan(view: &LoadedModelNodes, requests: &[Placement]) -> Result<Ve
             entry.over = request.over;
         }
         if !hit {
-            let drawable = node.kind != ModelNodeKind::Collision && !node.filtered;
+            let drawable = (hull_only || node.kind != ModelNodeKind::Collision) && !node.filtered;
             let (message, reason) = match request.part {
                 Some(part) if drawable && node.parts.get(part).is_none() && !node.parts.is_empty() => (
                     format!(
@@ -373,7 +374,7 @@ fn parse_debug_view(params: &Value) -> Result<(String, DebugViewMode), RpcError>
                 RpcError::invalid_params(format!(
                     "unsupported debug_view `{name}` (lit, uv_checker, texel_density, normals, \
                      material_id, wireframe, unlit, base_color, roughness, metallic, \
-                     ambient_occlusion, overdraw, mip_level)"
+                     ambient_occlusion, overdraw, mip_level, matcap)"
                 )),
                 REASON_DEBUG_VIEW_UNSUPPORTED,
             )
@@ -423,7 +424,9 @@ fn model_preview(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         &full,
         &Arc::new(CpuMaterial::default()),
         &keep,
-        GltfLoadOptions::default(),
+        GltfLoadOptions {
+            keep_collision_nodes: true,
+        },
     )
     .map_err(|err| {
         with_reason(

@@ -10,7 +10,7 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# `devices`: the desktop device backends (gilrs gamepads, SpaceMouse). Off in the `server` build, which keeps
+# `devices`: the desktop device backends (gilrs or evdev gamepads, SpaceMouse). Off in the `server` build, which keeps
 # the action layer only (spec 76 § 2, ADR-1886); the Android backend needs no feature.
 [features]
 default = ["devices"]
@@ -28,7 +28,8 @@ tracing = { workspace = true }
 # `#[derive(InputAction)]` (ADR-7070).
 regia_macros = { workspace = true }
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+# FreeBSD reads its pads through `regia_platform::evdev`: gilrs needs a Linux udev there (ADR-15360).
+[target.'cfg(not(any(target_os = "freebsd", target_os = "android")))'.dependencies]
 gilrs = { workspace = true, optional = true }
 
 # The iOS gamepad backend: Apple's GameController framework (spec 140 § 6.3, ADR-10925).

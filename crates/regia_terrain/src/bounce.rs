@@ -48,7 +48,11 @@ pub fn bounce_and_horizon(
     let texel = map.sample_spacing().max(1e-6);
     let top = mips.level_count().saturating_sub(1);
     let s0 = map.world_to_grid(world[0], world[2]);
-    let to_s = (map.width() - 1) as f32 / map.world_width();
+    // Samples per metre on each axis: they differ on a rectangular map.
+    let to_s = [
+        (map.width() - 1) as f32 / map.world_width(),
+        (map.height() - 1) as f32 / map.world_depth(),
+    ];
     let dirs: [[f32; 2]; 4] = std::array::from_fn(|a| {
         let ang = a as f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
         [ang.cos(), ang.sin()]
@@ -74,7 +78,7 @@ pub fn bounce_and_horizon(
             let h = point_load(
                 map,
                 mips,
-                [s0[0] + dir[0] * d * to_s, s0[1] + dir[1] * d * to_s],
+                [s0[0] + dir[0] * d * to_s[0], s0[1] + dir[1] * d * to_s[1]],
                 level,
             );
             let slope = (h - world[1]) / d;
@@ -118,7 +122,7 @@ pub fn bounce_and_horizon(
             let h = point_load(
                 map,
                 mips,
-                [s0[0] + dir[0] * d * to_s, s0[1] + dir[1] * d * to_s],
+                [s0[0] + dir[0] * d * to_s[0], s0[1] + dir[1] * d * to_s[1]],
                 level,
             );
             horizon[a] = horizon[a].max((h - world[1]) / d);
@@ -392,6 +396,39 @@ mod tests {
             }
         }
         TerrainMap::from_heights(n, n, heights, width, 24.0, -22.0).expect("map")
+    }
+
+    /// The horizon's steps are metres on both axes. 1000 x 500 m, a 20 m wall from z = 40: 90 m
+    /// out on a +Z diagonal is z = 64, on the wall. Stepping Z at the X rate stops at z = 32.
+    #[test]
+    fn the_horizon_steps_in_metres_on_a_rectangular_map() {
+        let n = 257u32;
+        let heights = (0..n * n)
+            .map(|i| {
+                let z = (i / n) as f32 / (n - 1) as f32 * 500.0 - 250.0;
+                if z >= 40.0 { 20.0 } else { 0.0 }
+            })
+            .collect();
+        let map = TerrainMap::from_heights(n, n, heights, 1000.0, 1.0, 0.0)
+            .expect("map")
+            .with_world_depth(500.0)
+            .expect("depth");
+        let mips = HeightMips::build(&map);
+        let (_, horizon) = bounce_and_horizon(&map, &mips, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        for sector in [0, 1] {
+            assert!(
+                (horizon[sector] - 20.0 / 90.0).abs() < 0.02,
+                "+Z sector {sector}: {horizon:?}"
+            );
+        }
+        for sector in [2, 3] {
+            assert_eq!(horizon[sector], 0.0, "-Z sector {sector}: {horizon:?}");
+        }
+        // The colour pass takes the same steps in its three horizon marches.
+        let shader = include_str!("gpu/terrain.wgsl");
+        let per_axis = "let to_s = terrain.sample_max / vec2<f32>(terrain.world_width, terrain.depth.y);";
+        assert_eq!(shader.matches(per_axis).count(), 3);
+        assert_eq!(shader.matches("let to_s = ").count(), 3);
     }
 
     #[test]

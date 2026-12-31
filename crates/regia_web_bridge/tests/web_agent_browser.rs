@@ -453,6 +453,105 @@ fn web_agent_wait_expect_capture_in_chrome() {
     drive_probe(&mut bridge, &origin, false, false);
 }
 
+/// Evaluates `expression` in the page over a devtools connection of its own, awaits its promise and returns
+/// the string it resolves to.
+fn evaluate(chrome: &Chrome, page_url: &str, expression: &str) -> String {
+    let targets = regia_web_bridge::devtools::http::request(
+        "GET",
+        &format!("{}/json/list", chrome.devtools),
+        None,
+        Duration::from_secs(30),
+    )
+    .expect("target list");
+    let targets: Vec<Value> = serde_json::from_str(&targets.body).expect("target list JSON");
+    let ws = targets
+        .iter()
+        .find(|t| t["url"] == json!(page_url))
+        .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+        .expect("page target");
+    let stream = TcpStream::connect(
+        ws.trim_start_matches("ws://")
+            .split('/')
+            .next()
+            .unwrap_or_default(),
+    )
+    .expect("devtools connection");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("read timeout");
+    let (mut socket, _) = tungstenite::client(ws, stream).expect("devtools websocket");
+    let call = json!({
+        "id": 1,
+        "method": "Runtime.evaluate",
+        "params": { "expression": expression, "awaitPromise": true, "returnByValue": true },
+    });
+    socket
+        .send(tungstenite::Message::text(call.to_string()))
+        .expect("send");
+    loop {
+        let message = socket.read().expect("evaluation answer");
+        let Ok(text) = message.to_text() else { continue };
+        let answer: Value = serde_json::from_str(text).unwrap_or_default();
+        if answer["id"] == json!(1) {
+            return answer["result"]["result"]["value"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{answer}"))
+                .to_string();
+        }
+    }
+}
+
+/// `timeout_frames: N` waits N page frames after the one that took the call: that one ran before the call
+/// arrived. `agent.hello` queued in the same page task reads the game frame the call was taken on.
+#[test]
+fn web_agent_wait_counts_frames_after_the_call_in_chrome() {
+    let port = serve(required("REGIA_WEB_AGENT_PROBE_DIST"), None);
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/index.html");
+    let chrome = launch(&url);
+    let policy = policy(&origin, FrameSelector::Top, &[BridgePermission::Read]);
+    let token = policy.token.expose().to_string();
+    let _bridge = WebBridge::attach(policy, connected(&chrome, &url, &FrameSelector::Top)).expect("attach");
+    let call = |seq: u64, method: &str, params: Value| {
+        serde_json::to_string(&ToPage::Call {
+            protocol: BRIDGE_PROTOCOL.into(),
+            token: Some(token.clone()),
+            seq,
+            origin: origin.clone(),
+            frame: "top".into(),
+            request: req(json!(seq), method, params),
+            lease_ms: None,
+        })
+        .expect("encode")
+    };
+    for (seq, frames) in [(1000, 1), (2000, 3)] {
+        let hello = call(seq, "agent.hello", json!({}));
+        let never = json!({ "resource": { "name": "Score", "op": "==", "value": 999_999_999u64 } });
+        let wait = call(
+            seq + 1,
+            "play.wait_until",
+            json!({ "condition": never, "timeout_frames": frames }),
+        );
+        let answers = evaluate(
+            &chrome,
+            &url,
+            &format!(
+                "Promise.all([regiaAgent.call({}), regiaAgent.call({})]).then((a) => '[' + a.join(',') + ']')",
+                json!(hello),
+                json!(wait)
+            ),
+        );
+        let answers: Value = serde_json::from_str(&answers).expect("answers");
+        let taken = answers[0]["response"]["result"]["game_frame"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{answers}"));
+        let done = &answers[1]["response"]["result"];
+        assert_eq!(done["satisfied"], json!(false), "{answers}");
+        assert_eq!(done["waited_frames"].as_u64(), Some(frames), "{answers}");
+        assert_eq!(done["frame"].as_u64(), Some(taken + frames), "{answers}");
+    }
+}
+
 #[test]
 fn web_agent_wait_expect_capture_isolated_in_chrome() {
     let port = serve_isolated(required("REGIA_WEB_AGENT_PROBE_DIST"));

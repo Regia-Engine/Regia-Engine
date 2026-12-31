@@ -7,6 +7,9 @@
 //!
 //! Fixture: a spherical hollow (a cave) under flat synthetic ground, breaking the surface in one
 //! round mouth. No partner data.
+//!
+//! ADR-13978: the same cave stored in a `.voxfield` file cooks with no host field, and a file the layer cannot use is
+//! refused with a code.
 
 // Test fixtures panic on a broken fixture.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -17,11 +20,16 @@ use std::path::{Path, PathBuf};
 use regia_asset::{AssetId, cooked_file_name, load_mesh_bytes};
 use regia_asset_pipeline::terrain_mesh_layers::{
     MaterialResolveError, MeshLayersCookError, MeshLayersCookOutcome, MeshLayersCookRequest, VolumeSource,
-    cook_mesh_layers, cook_mesh_layers_with_volumes,
+    cook_mesh_layers, cook_mesh_layers_with_volumes, provided_mesh_layers,
 };
 use regia_terrain::CdlodConfig;
 use regia_terrain::volume_mesh::SdfField;
+use regia_voxel_core::{
+    BRICK_EDGE, BRICK_VOXELS, BrickCoord, DIST_CLAMP, DIST_ONE, Material, VolumeId, VolumeSpec, Voxel,
+    VoxelField,
+};
 use regia_world_geom::cook::GroundInput;
+use regia_world_geom::cooked::split_file;
 use regia_world_geom::{SurfaceKind, WorldGeom};
 
 const WIDTH_M: f32 = 128.0;
@@ -307,5 +315,256 @@ fn volume_cook_is_deterministic() {
     }
     for c in [a, b] {
         let _ = std::fs::remove_dir_all(&c.dir);
+    }
+}
+
+/// The file name the `.voxfield` tests use as the layer's `sdf`.
+const VOXFIELD: &str = "maps/cave.voxfield";
+
+/// A volume of 4 x 4 x 4 bricks at 500 mm whose box runs from (`x_mm`, -8 m, -8 m) over 15.5 m.
+fn cave_volume(id: u16, x_mm: i32) -> VolumeSpec {
+    VolumeSpec {
+        id: VolumeId(id),
+        voxel_mm: 500,
+        origin_mm: [x_mm, -8000, -8000],
+        bricks: [4; 3],
+        rim: 4,
+        below: Material(1),
+        above: Material::AIR,
+    }
+}
+
+/// [`Cave`] stored in the first of `volumes`, in rock of material `rock`; the others are solid rock.
+fn cave_field(volumes: &[VolumeSpec], rock: Material) -> VoxelField {
+    let mut field = VoxelField::new(volumes, rock).expect("valid volumes");
+    let spec = volumes[0];
+    let edge = BRICK_EDGE as usize;
+    for (z, y, x) in (0..4_u8).flat_map(|z| (0..4_u8).flat_map(move |y| (0..4_u8).map(move |x| (z, y, x)))) {
+        let mut voxels = [Voxel::AIR; BRICK_VOXELS];
+        for (local, voxel) in voxels.iter_mut().enumerate() {
+            let at = [local % edge, local / edge % edge, local / (edge * edge)];
+            let p = [0, 1, 2].map(|a| {
+                let index = usize::from([x, y, z][a]) * edge + at[a];
+                spec.origin_mm[a] as f32 / 1000.0 + index as f32 * CELL_M
+            });
+            let clamp = f32::from(DIST_CLAMP);
+            let dist = (Cave.sample(p) / CELL_M * DIST_ONE as f32)
+                .round()
+                .clamp(-clamp, clamp) as i16;
+            *voxel = Voxel {
+                dist,
+                material: if dist < 0 { rock } else { Material::AIR },
+            };
+        }
+        let at = BrickCoord {
+            volume: spec.id,
+            x,
+            y,
+            z,
+        };
+        field.write_brick(at, &voxels).expect("canonical voxels");
+    }
+    field
+}
+
+/// The `.voxfield` bytes of the one-volume cave.
+fn cave_file(rock: Material) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    cave_field(&[cave_volume(0, -8000)], rock).encode(&mut bytes);
+    bytes
+}
+
+/// A one-layer document with a `Volume` source that fills `cave_mouth`.
+fn volume_document(sdf: &str, iso: f32, cell_m: f32) -> String {
+    format!(
+        "(version: 1, chunk_m: 64.0, layers: [(id: \"cave\", source: Volume(sdf: \"{sdf}\", iso: {iso:?}, cell_m: {cell_m:?}), fills: [\"cave_mouth\"])])"
+    )
+}
+
+/// Cooks `doc` with the project file [`VOXFIELD`] holding `file` (`None`: no such file) and the host's `volumes`.
+fn cook_with_file(
+    tag: &str,
+    doc: &str,
+    file: Option<&[u8]>,
+    volumes: &[VolumeSource<'_>],
+) -> Result<Cooked, MeshLayersCookError> {
+    let dir = regia_test_utils::unique_temp_dir(tag);
+    let ground = flat_ground();
+    let out = dir.join("assets/maps/cave.meshlayers");
+    let cooked = dir.join("cooked");
+    let read = |p: &str| match file {
+        Some(bytes) if p == VOXFIELD => Ok(bytes.to_vec()),
+        _ => Err(format!("{p}: no file")),
+    };
+    let result = cook_mesh_layers_with_volumes(
+        &MeshLayersCookRequest {
+            document: doc.as_bytes(),
+            ground: &ground,
+            terrain: None,
+            read_file: &read,
+            map_id: AssetId::sub_asset(AssetId::default(), "volume-cave"),
+            out_file: &out,
+            cooked_dir: &cooked,
+            cdlod: CdlodConfig::default(),
+            origin: [0.0, 0.0],
+            resolve_material: &|_| Err(MaterialResolveError::Missing),
+        },
+        volumes,
+    );
+    match result {
+        Ok(outcome) => {
+            let file = std::fs::read(&out).expect("cooked file");
+            Ok(Cooked { dir, outcome, file })
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e)
+        }
+    }
+}
+
+/// The height of the layer's floor under the mouth's center.
+fn cave_floor(cooked: &Cooked) -> f32 {
+    let geom = WorldGeom::from_cooked(&cooked.file).expect("loads");
+    let hit = geom.surface_at(&geom.new_state(), CENTER[0], CENTER[2], 0.5, 0.0);
+    let under = hit.under.expect("a floor under the mouth");
+    assert_eq!(under.kind, SurfaceKind::Floor, "{hit:?}");
+    under.y
+}
+
+/// ADR-13978: a canonical layer whose `sdf` names a `.voxfield` cooks from the file alone. Its triangles stay under
+/// the ground, the mouth opens onto the cave floor, and a change of the field moves the cook's input hash even when
+/// the surface is the same.
+#[test]
+fn voxfield_volume_cooks_to_canonical_triangles() {
+    let doc = volume_document(VOXFIELD, 0.0, CELL_M);
+    let file = cave_file(Material(1));
+    let cooked = cook_with_file("volume-voxfield", &doc, Some(&file), &[])
+        .unwrap_or_else(|e| panic!("voxfield cook: {e} ({})", e.code()));
+    assert_eq!(cooked.outcome.presentation.layers.len(), 1);
+    assert_eq!(cooked.outcome.presentation.layers[0].id, "cave");
+    assert!(!cooked.outcome.presentation.layers[0].chunks.is_empty());
+    let geom = WorldGeom::from_cooked(&cooked.file).expect("loads");
+    let mut triangles = 0;
+    for t in geom.triangles().iter().filter(|t| t.tri.layer == 0) {
+        triangles += 1;
+        assert!(t.v.iter().all(|p| p[1] <= 1e-4), "above the ground: {:?}", t.v);
+    }
+    assert!(triangles > 100, "{triangles} layer triangles");
+    let floor = cave_floor(&cooked);
+    assert!(
+        (floor - (CENTER[1] - RADIUS)).abs() <= 0.05,
+        "cave floor at {floor}"
+    );
+
+    // The canonical cook of `regia terrain cook` gets the same layer.
+    let provided =
+        provided_mesh_layers(doc.as_bytes(), &flat_ground(), &|_| Ok(file.clone())).expect("reads");
+    assert_eq!(provided.len(), 1);
+    assert_eq!(provided[0].id, "cave");
+    assert!(!provided[0].triangles.is_empty());
+    assert_eq!(provided[0].mouths.len(), 1);
+
+    let other = cook_with_file("volume-voxfield-rock", &doc, Some(&cave_file(Material(2))), &[])
+        .unwrap_or_else(|e| panic!("voxfield cook: {e}"));
+    let hash = |c: &Cooked| split_file(&c.file).expect("splits").header.input_hash;
+    assert_ne!(hash(&cooked), hash(&other), "the field is part of the input");
+    assert_eq!(
+        cave_floor(&other),
+        floor,
+        "the rock's material does not move the surface"
+    );
+    for c in [cooked, other] {
+        let _ = std::fs::remove_dir_all(&c.dir);
+    }
+}
+
+/// A host's field for a `.voxfield` name is the one meshed, and the file is not read.
+#[test]
+fn a_host_field_wins_over_the_voxfield_file() {
+    let field = Cave;
+    let host = [VolumeSource {
+        sdf: VOXFIELD,
+        field: &field,
+        bounds: [[-6.0, -8.0, -6.0], [6.0, 4.0, 6.0]],
+        fingerprint: b"sphere-cave-v1",
+    }];
+    let doc = volume_document(VOXFIELD, 0.0, CELL_M);
+    let cooked = cook_with_file("volume-voxfield-host", &doc, Some(b"not a field"), &host)
+        .unwrap_or_else(|e| panic!("host cook: {e}"));
+    assert!((cave_floor(&cooked) - (CENTER[1] - RADIUS)).abs() <= 0.05);
+    let _ = std::fs::remove_dir_all(&cooked.dir);
+}
+
+/// Every input the reader refuses, with its code: a name that is not a file, a missing file, a file the layer cannot
+/// use, and a damaged one.
+#[test]
+fn an_unusable_voxfield_source_is_refused_with_its_code() {
+    let good = cave_file(Material(1));
+    let mut two = Vec::new();
+    cave_field(&[cave_volume(0, -8000), cave_volume(1, 24_000)], Material(1)).encode(&mut two);
+    let mut none = Vec::new();
+    VoxelField::new(&[], Material(1))
+        .expect("an empty field")
+        .encode(&mut none);
+    let mut flipped = good.clone();
+    *flipped.last_mut().expect("bytes") ^= 2;
+    let mut newer = good.clone();
+    newer[4] = 2;
+    let named = volume_document(VOXFIELD, 0.0, CELL_M);
+    let cases: [(&str, String, Option<&[u8]>, &str); 12] = [
+        (
+            "bare name",
+            volume_document("cave", 0.0, CELL_M),
+            Some(&good),
+            "cook_not_built",
+        ),
+        (
+            "upper-case suffix",
+            volume_document("maps/cave.VOXFIELD", 0.0, CELL_M),
+            Some(&good),
+            "cook_not_built",
+        ),
+        ("missing file", named.clone(), None, "input_missing"),
+        ("two volumes", named.clone(), Some(&two), "meshlayers_volume_grid"),
+        ("no volume", named.clone(), Some(&none), "meshlayers_volume_grid"),
+        (
+            "iso",
+            volume_document(VOXFIELD, 0.25, CELL_M),
+            Some(&good),
+            "meshlayers_volume_grid",
+        ),
+        (
+            "cell",
+            volume_document(VOXFIELD, 0.0, 0.25),
+            Some(&good),
+            "meshlayers_volume_grid",
+        ),
+        (
+            "truncated",
+            named.clone(),
+            Some(&good[..good.len() / 2]),
+            "voxfield_corrupt",
+        ),
+        ("empty", named.clone(), Some(&[]), "voxfield_corrupt"),
+        ("newer", named.clone(), Some(&newer), "voxfield_newer_version"),
+        (
+            "other file",
+            named.clone(),
+            Some(b"not a voxel field"),
+            "voxfield_bad_magic",
+        ),
+        (
+            "flipped material",
+            named,
+            Some(&flipped),
+            "voxfield_hash_mismatch",
+        ),
+    ];
+    for (what, doc, file, code) in cases {
+        let error = cook_with_file("volume-voxfield-bad", &doc, file, &[])
+            .err()
+            .unwrap_or_else(|| panic!("{what}: cooked"));
+        assert_eq!(error.code(), code, "{what}: {error}");
     }
 }

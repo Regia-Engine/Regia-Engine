@@ -80,12 +80,14 @@ fn terrain_scale_bench() {
             peak = p;
         }
         elapsed.sort_unstable();
-        let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
-                .map(|kib| kib * 1024)
-        });
+        let rss = regia_test_utils::regia::platform::procfs::self_status()
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+                    .map(|kib| kib * 1024)
+            });
         let row = serde_json::json!({
             "workload": "terrain",
             "size": samples,

@@ -9,12 +9,20 @@
 //! the smoke where there is none). Any generated project that does not compile, or whose binary
 //! exits non-zero, fails the job. A template whose game plugin does not build, as happened when a
 //! plugin tuple grew past the bundle limit, is caught here and by nothing else.
+//!
+//! Before any build, every selected template's `template.ron` is read from
+//! `crates/regia_templates/templates/<id>/` and checked (`docs/specs/143` § 3.4): it parses, its id
+//! is the folder's, its smoke file exists, and its thumbnail exists (a gallery template without one
+//! fails; a "More" template without one is a warning). Then each gameplay variant the descriptor
+//! lists is generated, built and smoked in turn; [`same_smoke_across_variants`] is the place the
+//! Visual-and-Rust comparison of `docs/specs/143` § 4.5 runs.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
 use clap::Args as ClapArgs;
+use regia_templates::{Gameplay, TemplateDescriptor};
 
 /// Arguments of `cargo xtask templates-check`.
 #[derive(ClapArgs, Debug, Clone)]
@@ -38,6 +46,9 @@ pub struct Args {
 pub struct Plan {
     /// Template id.
     pub template: String,
+    /// The gameplay variant `regia new` is asked for: `None` creates the template's default and
+    /// passes no `--gameplay` (a template that lists one variant).
+    pub gameplay: Option<Gameplay>,
     /// The generated crate name (`regia new <name>` with the snake_case name below).
     pub crate_name: String,
     /// Arguments after `cargo`.
@@ -103,12 +114,159 @@ pub fn plan(template: &str) -> Plan {
     };
     Plan {
         template: template.to_owned(),
+        gameplay: None,
         crate_name,
         build_args,
         binary,
         smoke: template != "net_game",
         then,
     }
+}
+
+/// The plans of every gameplay variant `descriptor` lists, default first. A template with one
+/// variant gets one plan without `--gameplay`; with more, each plan names its variant.
+#[must_use]
+pub fn variant_plans(descriptor: &TemplateDescriptor) -> Vec<Plan> {
+    if descriptor.gameplay.len() <= 1 {
+        return vec![plan(&descriptor.id)];
+    }
+    descriptor
+        .gameplay
+        .iter()
+        .map(|variant| Plan {
+            gameplay: Some(*variant),
+            ..plan(&descriptor.id)
+        })
+        .collect()
+}
+
+/// The `regia new` arguments after `new` for `plan`, with the project created under `work`.
+#[must_use]
+pub fn new_args(plan: &Plan, work: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        PROJECT_NAME.into(),
+        "--template".into(),
+        plan.template.clone().into(),
+    ];
+    if let Some(variant) = plan.gameplay {
+        args.extend(["--gameplay".into(), variant.as_str().into()]);
+    }
+    args.extend(["--path".into(), work.as_os_str().to_owned()]);
+    args
+}
+
+/// How serious a descriptor finding is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// Fails the job.
+    Error,
+    /// Printed; the job still passes.
+    Warning,
+}
+
+/// One problem `cargo xtask templates-check` found in a template's descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// The template folder's id.
+    pub template: String,
+    /// Whether it fails the job.
+    pub severity: Severity,
+    /// What is wrong.
+    pub message: String,
+}
+
+/// The findings for one template's `template.ron`: `text` is the file (or why it could not be read)
+/// and `exists` answers whether a path relative to the template folder exists. A thumbnail is
+/// required of a gallery template and a warning for one listed under "More".
+#[must_use]
+pub fn descriptor_findings(
+    id: &str,
+    text: std::result::Result<&str, String>,
+    exists: impl Fn(&str) -> bool,
+) -> (Option<TemplateDescriptor>, Vec<Finding>) {
+    let finding = |severity, message: String| Finding {
+        template: id.to_owned(),
+        severity,
+        message,
+    };
+    let text = match text {
+        Ok(text) => text,
+        Err(why) => {
+            return (
+                None,
+                vec![finding(Severity::Error, format!("template.ron: {why}"))],
+            );
+        }
+    };
+    let descriptor = match regia_templates::parse_template_descriptor(text) {
+        Ok(descriptor) => descriptor,
+        Err(error) => return (None, vec![finding(Severity::Error, error.to_string())]),
+    };
+    let mut findings = Vec::new();
+    if descriptor.id != id {
+        findings.push(finding(
+            Severity::Error,
+            format!("template.ron names id `{}`, its folder is `{id}`", descriptor.id),
+        ));
+    }
+    if let Some(smoke) = &descriptor.smoke
+        && !exists(smoke)
+    {
+        findings.push(finding(
+            Severity::Error,
+            format!("smoke `{smoke}` does not exist"),
+        ));
+    }
+    if !exists(&descriptor.thumbnail) {
+        let severity = if descriptor.gallery {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        findings.push(finding(
+            severity,
+            format!("thumbnail `{}` does not exist", descriptor.thumbnail),
+        ));
+    }
+    (Some(descriptor), findings)
+}
+
+/// [`descriptor_findings`] for each of `ids`, read from `templates_dir/<id>/template.ron`.
+#[must_use]
+pub fn check_descriptors(templates_dir: &Path, ids: &[&str]) -> (Vec<TemplateDescriptor>, Vec<Finding>) {
+    let mut descriptors = Vec::new();
+    let mut findings = Vec::new();
+    for id in ids {
+        let folder = templates_dir.join(id);
+        let text = std::fs::read_to_string(folder.join("template.ron"))
+            .map_err(|e| format!("{}: {e}", folder.join("template.ron").display()));
+        let (descriptor, mut found) = descriptor_findings(id, text.as_deref().map_err(Clone::clone), |rel| {
+            folder.join(rel).is_file()
+        });
+        descriptors.extend(descriptor);
+        findings.append(&mut found);
+    }
+    (descriptors, findings)
+}
+
+/// The Visual-and-Rust comparison of `docs/specs/143` § 4.5: the variants of one template must pass
+/// the same smoke test. Each variant already ran the template's smoke in [`run`]; comparing their
+/// recorded results needs the functional-test runner of § 4.5, which records them. Until it lands this
+/// says so for a template with more than one variant and passes; a one-variant template has nothing to
+/// compare.
+///
+/// # Errors
+///
+/// None today; the comparison returns the variant whose smoke result differs.
+pub fn same_smoke_across_variants(descriptor: &TemplateDescriptor) -> Result<()> {
+    if descriptor.gameplay.len() > 1 {
+        println!(
+            "templates-check: {}: same-smoke comparison across {:?}: not run (needs the spec 143 § 4.5 runner)",
+            descriptor.id,
+            descriptor.gameplay.iter().map(|g| g.as_str()).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
 }
 
 /// The templates to check: `requested` (each validated), or all of them.
@@ -150,7 +308,10 @@ fn step(label: &str, command: &mut Command) -> Result<()> {
 
 /// Generates, builds and smokes one template under `work`.
 fn check_one(root: &Path, plan: &Plan, work: &Path, target_dir: &Path, no_run: bool) -> Result<PathBuf> {
-    let template = &plan.template;
+    let template = match plan.gameplay {
+        Some(variant) => format!("{} ({})", plan.template, variant.as_str()),
+        None => plan.template.clone(),
+    };
     step(
         &format!("{template}: regia new"),
         Command::new("cargo")
@@ -166,9 +327,7 @@ fn check_one(root: &Path, plan: &Plan, work: &Path, target_dir: &Path, no_run: b
                 "--",
                 "new",
             ])
-            .arg(PROJECT_NAME)
-            .args(["--template", template, "--path"])
-            .arg(work),
+            .args(new_args(plan, work)),
     )?;
     let project = work.join(&plan.crate_name);
     step(
@@ -205,6 +364,22 @@ fn check_one(root: &Path, plan: &Plan, work: &Path, target_dir: &Path, no_run: b
 /// Runs the job; exit code 1 lists every template that failed.
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let templates = selected(&args.templates)?;
+    let (descriptors, findings) =
+        check_descriptors(&root.join("crates/regia_templates/templates"), &templates);
+    let mut failed: Vec<&str> = Vec::new();
+    for finding in &findings {
+        let label = match finding.severity {
+            Severity::Error => "FAILED",
+            Severity::Warning => "warning",
+        };
+        eprintln!(
+            "templates-check: {}: descriptor {label}: {}",
+            finding.template, finding.message
+        );
+        if finding.severity == Severity::Error && !failed.contains(&finding.template.as_str()) {
+            failed.push(&finding.template);
+        }
+    }
     static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let base = std::env::temp_dir().join(format!(
         "regia-templates-check-{}-{}",
@@ -212,21 +387,39 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let target_dir = args.target_dir.clone().unwrap_or_else(|| base.join("target"));
-    let mut failed = Vec::new();
-    for template in templates {
-        let work = base.join(template);
-        std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
-        match check_one(root, &plan(template), &work, &target_dir, args.no_run) {
-            Ok(project) => {
-                println!("templates-check: {template}: ok ({})", project.display());
-                if !args.keep {
-                    let _ = std::fs::remove_dir_all(&work);
+    for descriptor in &descriptors {
+        let template = descriptor.id.as_str();
+        let mut variants_ok = true;
+        for plan in variant_plans(descriptor) {
+            let folder = match plan.gameplay {
+                Some(variant) => format!("{template}-{}", variant.as_str()),
+                None => template.to_owned(),
+            };
+            let work = base.join(&folder);
+            std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+            match check_one(root, &plan, &work, &target_dir, args.no_run) {
+                Ok(project) => {
+                    println!("templates-check: {folder}: ok ({})", project.display());
+                    if !args.keep {
+                        let _ = std::fs::remove_dir_all(&work);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("templates-check: {folder}: FAILED: {err:#}");
+                    variants_ok = false;
                 }
             }
-            Err(err) => {
-                eprintln!("templates-check: {template}: FAILED: {err:#}");
-                failed.push(template);
-            }
+        }
+        let ok = variants_ok
+            && match same_smoke_across_variants(descriptor) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("templates-check: {template}: FAILED: {err:#}");
+                    false
+                }
+            };
+        if !ok && !failed.contains(&template) {
+            failed.push(template);
         }
     }
     if !args.keep && args.target_dir.is_none() {
@@ -294,6 +487,111 @@ mod tests {
         assert_eq!(selected(&["quick".to_owned()]).expect("one"), ["quick"]);
         let err = selected(&["nope".to_owned()]).expect_err("unknown");
         assert!(err.to_string().contains("blank"), "{err}");
+    }
+
+    const GOOD: &str = r#"TemplateDescriptor(
+        format_version: 1,
+        id: "fixture",
+        title: "Fixture",
+        summary: "A fixture template.",
+        kind: Game,
+        dimension: "3d",
+        gameplay: [Rust],
+        gallery: true,
+        thumbnail: "assets/thumbnail.png",
+        platforms: ["linux"],
+        starter_default: None,
+        smoke: Some("game/tests/agent_smoke.rs"),
+        min_engine: "0.9.4",
+    )"#;
+
+    /// Spec 143 § 3.4: a descriptor that does not parse is an error finding and no build is planned.
+    #[test]
+    fn a_broken_descriptor_is_a_finding() {
+        let broken = GOOD.replace("dimension: \"3d\"", "dimension: \"4d\"");
+        let (descriptor, findings) = descriptor_findings("fixture", Ok(&broken), |_| true);
+        assert!(descriptor.is_none());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(findings[0].message.contains("does not parse"), "{findings:?}");
+        let (_, unreadable) = descriptor_findings("fixture", Err("missing".into()), |_| true);
+        assert_eq!(unreadable[0].severity, Severity::Error);
+        let (_, renamed) = descriptor_findings("other", Ok(GOOD), |_| true);
+        assert!(
+            renamed[0].message.contains("its folder is `other`"),
+            "{renamed:?}"
+        );
+        let (descriptor, clean) = descriptor_findings("fixture", Ok(GOOD), |_| true);
+        assert!(clean.is_empty(), "{clean:?}");
+        assert!(descriptor.is_some());
+    }
+
+    /// Spec 143 § 3.4: a missing thumbnail is a finding: an error for a gallery template, a warning
+    /// for one under "More". A missing smoke file is an error.
+    #[test]
+    fn a_missing_thumbnail_is_a_finding() {
+        let no_thumbnail = |rel: &str| rel != "assets/thumbnail.png";
+        let (_, findings) = descriptor_findings("fixture", Ok(GOOD), no_thumbnail);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(findings[0].message.contains("thumbnail"), "{findings:?}");
+        let more = GOOD.replace("gallery: true", "gallery: false");
+        let (_, findings) = descriptor_findings("fixture", Ok(&more), no_thumbnail);
+        assert_eq!(findings[0].severity, Severity::Warning, "{findings:?}");
+        let (_, findings) =
+            descriptor_findings("fixture", Ok(GOOD), |rel| rel != "game/tests/agent_smoke.rs");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(findings[0].message.contains("smoke"), "{findings:?}");
+    }
+
+    /// The shipped descriptors parse from their folders, ids match, smoke files exist. Thumbnails
+    /// are delivered separately, so their findings are not asserted here.
+    #[test]
+    fn the_shipped_descriptors_have_no_errors_but_thumbnails() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let (descriptors, findings) = check_descriptors(
+            &root.join("crates/regia_templates/templates"),
+            regia_templates::TEMPLATE_IDS,
+        );
+        assert_eq!(descriptors.len(), regia_templates::TEMPLATE_IDS.len());
+        for finding in &findings {
+            assert!(finding.message.starts_with("thumbnail"), "{finding:?}");
+        }
+        assert_eq!(descriptors.as_slice(), regia_templates::descriptors());
+    }
+
+    /// Each listed gameplay variant gets its own plan; a one-variant template passes no
+    /// `--gameplay`, so `regia new` makes its default.
+    #[test]
+    fn every_gameplay_variant_is_planned() {
+        let one = regia_templates::parse_template_descriptor(GOOD).expect("parse");
+        let plans = variant_plans(&one);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].gameplay, None);
+        let args = new_args(&plans[0], Path::new("w"));
+        assert!(!args.iter().any(|a| a == "--gameplay"), "{args:?}");
+        let two = regia_templates::parse_template_descriptor(
+            &GOOD.replace("gameplay: [Rust]", "gameplay: [Visual, Rust]"),
+        )
+        .expect("parse");
+        let plans = variant_plans(&two);
+        let variants: Vec<_> = plans.iter().map(|p| p.gameplay).collect();
+        assert_eq!(variants, [Some(Gameplay::Visual), Some(Gameplay::Rust)]);
+        let args = new_args(&plans[0], Path::new("w"));
+        let args: Vec<_> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            args,
+            [
+                "tpl_check",
+                "--template",
+                "fixture",
+                "--gameplay",
+                "visual",
+                "--path",
+                "w"
+            ]
+        );
+        assert!(same_smoke_across_variants(&two).is_ok());
     }
 
     #[test]

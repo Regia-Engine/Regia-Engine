@@ -10,7 +10,9 @@
 //! ```
 //! On Linux it reads the spacenavd socket when the daemon runs (the device shows up on the first
 //! motion), otherwise the hidraw node, which needs the udev rule from
-//! `book/user-guide/spacemouse.md`. The device name shows which source is active. Desktop only.
+//! `book/user-guide/spacemouse.md`. The device name shows which source is active.
+//! On macOS the terminal that runs it needs System Settings > Privacy & Security > Input
+//! Monitoring. Desktop only.
 
 #[cfg(target_os = "android")]
 fn main() {}

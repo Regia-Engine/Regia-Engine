@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hash::{hex_encode, sha256_file};
+use crate::hash::release_checksum;
 use crate::{ChunkError, FORMAT_VERSION};
 
 /// Registry name of this format (`docs/formats/release-chunks.md`).
@@ -179,7 +179,7 @@ pub fn canonical_example() -> ChunkManifest {
 ///
 /// `io_error`, `manifest_invalid` or `release_chunks_newer`.
 pub fn read_manifest(path: &Path) -> Result<ChunkManifest, ChunkError> {
-    let bytes = std::fs::read(path).map_err(|err| ChunkError::io(path, &err))?;
+    let bytes = regia_core::regular_file::read(path).map_err(|err| ChunkError::io(path, &err))?;
     parse_manifest(&bytes)
 }
 
@@ -228,8 +228,8 @@ pub fn write_manifest_files(dir: &Path, manifest: &ChunkManifest) -> Result<(), 
     let tsv_path = dir.join("release-chunks.tsv");
     write_atomic(&json_path, &json)?;
     write_atomic(&tsv_path, tsv.as_bytes())?;
-    let json_sha = hex_encode(&sha256_file(&json_path)?);
-    let tsv_sha = hex_encode(&sha256_file(&tsv_path)?);
+    let json_sha = release_checksum(&json_path)?;
+    let tsv_sha = release_checksum(&tsv_path)?;
     let sidecar = format!("{json_sha}  {CANONICAL_FILE}\n{tsv_sha}  release-chunks.tsv\n");
     write_atomic(&dir.join("release-chunks.json.sha256"), sidecar.as_bytes())?;
     if !manifest.platform.is_empty() {
@@ -260,7 +260,7 @@ fn check_token(field: &str, value: &str) -> Result<(), ChunkError> {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
     let tmp = path.with_extension("tmp");
     {
         let mut file = File::create(&tmp).map_err(|err| ChunkError::io(&tmp, &err))?;

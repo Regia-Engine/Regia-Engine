@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use glam::{Quat, Vec2, Vec3};
+use glam::{Vec2, Vec3};
 use regia::prelude::*;
 use regia_render::{Camera, spawn_lab_scene};
 use regia_scene::Transform;
@@ -206,7 +206,7 @@ fn orbit_control(
     if look.length_squared() < 1.0e-6 {
         return;
     }
-    let rotation = Quat::from_rotation_arc(-Vec3::Z, look);
+    let rotation = regia_render::view_math::level_look_rotation(look);
     for mut transform in &mut cameras {
         transform.translation = eye;
         transform.rotation = rotation;

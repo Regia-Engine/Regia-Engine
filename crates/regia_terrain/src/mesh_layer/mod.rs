@@ -468,7 +468,8 @@ impl TerrainMeshLayers {
         self.mouths.iter().find(|m| m.hole == hole)
     }
 
-    /// Rewrites LOD-0 Y of ring vertices and collar corners inside `dirty`.
+    /// Rewrites LOD-0 Y of ring vertices and collar corners inside `dirty`. The skirt bottom under
+    /// a ring vertex moves with it, so the skirt keeps its length.
     ///
     /// XZ stays bit for bit (an edit never moves a mouth-ring lattice vertex). The drawn ring
     /// for a later seam report comes from [`attach_ring`], which reads the heightfield.
@@ -482,10 +483,27 @@ impl TerrainMeshLayers {
                 && row >= i64::from(dirty.row_start)
                 && row < i64::from(dirty.row_end)
         };
+        let xz = |v: &BandVertex| (v.lod0[0].to_bits(), v.lod0[2].to_bits());
         for mouth in &mut self.mouths {
+            // Ring vertices that moved, by lattice XZ: their old and new height.
+            let mut moved = std::collections::BTreeMap::new();
             for v in &mut mouth.band.vertices {
                 if v.ring && inside(v.lod0[0], v.lod0[2]) {
                     let y = map.sample_bilinear(v.lod0[0], v.lod0[2]);
+                    moved.entry(xz(v)).or_insert((v.lod0[1], y));
+                    v.lod0[1] = y;
+                    v.position[1] = y;
+                }
+            }
+            // The zipper appends one skirt bottom per ring vertex after the strip's vertices.
+            let ring_total: usize = mouth.rings.iter().map(Vec::len).sum();
+            let skirt_from = mouth.band.vertices.len().saturating_sub(ring_total);
+            for v in &mut mouth.band.vertices[skirt_from..] {
+                if let Some(&(old, new)) = moved.get(&xz(v))
+                    && !v.ring
+                    && v.lod0[1] < old
+                {
+                    let y = new + (v.lod0[1] - old);
                     v.lod0[1] = y;
                     v.position[1] = y;
                 }

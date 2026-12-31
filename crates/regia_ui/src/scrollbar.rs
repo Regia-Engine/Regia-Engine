@@ -34,7 +34,8 @@ use crate::color::UiColor;
 use crate::interaction::{UiEvent, UiEventKind, UiPointer};
 use crate::layout::{LayoutDirty, ScrollDirty};
 use crate::node::{
-    Background, BackgroundKind, Border, Classes, ComputedNode, Interactable, NodeStyle, UiNode,
+    Background, BackgroundKind, Border, Classes, ComputedNode, Disabled, DisabledSubtree, Interactable,
+    NodeStyle, UiNode,
 };
 use crate::scroll::{ScrollOffset, ScrollVelocity, ScrollView};
 use crate::style::{Dimension, Display, Edges, PositionType, Style};
@@ -145,12 +146,32 @@ pub(crate) struct ScrollbarPaint {
     pub(crate) thumb_hover: Option<UiColor>,
     /// `color.scrollbar-thumb-active`.
     pub(crate) thumb_active: Option<UiColor>,
+    /// The `Scroll` type's background: the track.
+    pub(crate) type_track: Option<UiColor>,
+    /// The `Scroll.thumb` type's background: idle, hover, pressed.
+    pub(crate) type_thumb: [Option<UiColor>; 3],
+    /// The `Scroll` type's `min_width`: the bar thickness, idle and under the pointer.
+    pub(crate) type_thickness: [Option<f32>; 2],
 }
 
 impl ScrollbarPaint {
     /// The paint of a resolved theme.
     pub(crate) fn of(theme: &crate::theme_file::ResolvedTheme) -> Self {
+        let class = |name: &str| {
+            theme
+                .types
+                .get(name)
+                .map(|def| crate::theme_resolve::class_of(theme, def))
+        };
+        let bar = class("Scroll");
+        let thumb = class("Scroll.thumb");
+        let size = |px: Option<f32>| px.filter(|px| px.is_finite() && *px > 0.0);
         Self {
+            type_track: bar.as_ref().and_then(|c| c.base.background),
+            type_thumb: thumb.map_or([None; 3], |c| {
+                [c.base.background, c.hover.background, c.pressed.background]
+            }),
+            type_thickness: bar.map_or([None; 2], |c| [size(c.base.min_width), size(c.hover.min_width)]),
             text: theme.color("color.text"),
             track: theme.color("color.scrollbar-track"),
             thumb: theme.color("color.scrollbar-thumb"),
@@ -165,19 +186,40 @@ impl ScrollbarPaint {
             || self.thumb_hover.is_some()
             || self.thumb_active.is_some()
     }
+
+    /// Whether the theme has a `Scroll` or `Scroll.thumb` type that sets something.
+    fn any_type(&self) -> bool {
+        self.type_track.is_some()
+            || self.type_thumb.iter().any(Option::is_some)
+            || self.type_thickness.iter().any(Option::is_some)
+    }
 }
 
-/// Preset colors tinted with the theme's text color, then replaced by the theme's scrollbar
-/// slots where it sets them (ADR-7208; a track-less preset keeps no track). A custom config, or
-/// a frame with no theme color, is returned unchanged.
+/// Preset colors tinted with the theme's text color, then replaced by the theme's `Scroll` and
+/// `Scroll.thumb` types (the overlay and compact bars; the types' thickness only for the overlay bar,
+/// as the compact bar is a fixed smaller size), then by the theme's scrollbar slots where it sets them
+/// (ADR-7208; a track-less preset keeps no track). A custom config, or a frame with no theme color, is
+/// returned unchanged.
 fn colors_for_theme(config: &Scrollbars, paint: ScrollbarPaint) -> Scrollbars {
-    if paint.text.is_none() && !paint.any_slot() {
+    if paint.text.is_none() && !paint.any_slot() && !paint.any_type() {
         return config.clone();
     }
     let Some(style) = ScrollbarStyle::matching(config) else {
         return config.clone();
     };
     let mut out = Scrollbars::styled_with_text(style, paint.text.unwrap_or(UiColor::WHITE));
+    if matches!(style, ScrollbarStyle::Overlay | ScrollbarStyle::Compact) {
+        out.track_color = paint.type_track.or(out.track_color);
+        let [idle, hover, pressed] = paint.type_thumb;
+        out.thumb_color = idle.or(out.thumb_color);
+        out.thumb_hover_color = hover.or(out.thumb_hover_color);
+        out.thumb_active_color = pressed.or(out.thumb_active_color);
+    }
+    if style == ScrollbarStyle::Overlay {
+        let [idle, hover] = paint.type_thickness;
+        out.thickness = idle.unwrap_or(out.thickness);
+        out.hover_thickness = hover.or(out.hover_thickness);
+    }
     let has_track = out.track_color.is_some_and(|c| c.0[3] > 0.0);
     if has_track && let Some(track) = paint.track {
         out.track_color = Some(track);
@@ -552,6 +594,11 @@ fn spawn_bar(
     (track, thumb)
 }
 
+/// What [`scrollbars_update`] keeps between frames: the theme's bar paint and the resolver generation
+/// it was read at.
+#[derive(Debug, Default)]
+pub struct ScrollbarThemeCache(Option<(u64, ScrollbarPaint)>);
+
 /// `Update` (after `ui_scroll`): thumb drags and track clicks move the offset; the bars are spawned,
 /// positioned, sized from the content and shown or hidden.
 pub fn scrollbars_update(
@@ -576,11 +623,24 @@ pub fn scrollbars_update(
     mut dirty: ResMut<LayoutDirty>,
     mut scrolled: ResMut<ScrollDirty>,
     themes: Option<Res<crate::theme_resolve::ThemeResolver>>,
+    mut paint: Local<ScrollbarThemeCache>,
+    (disabled, subtrees): (Query<(), With<Disabled>>, Query<(), With<DisabledSubtree>>),
 ) {
-    let theme_paint = themes
-        .as_ref()
-        .and_then(|resolver| resolver.resolved_theme().map(ScrollbarPaint::of))
-        .unwrap_or_default();
+    // Read once per theme: a generation covers a theme, density and contrast change.
+    let theme_paint = match themes.as_ref() {
+        Some(resolver) => match paint.0 {
+            Some((generation, cached)) if generation == resolver.generation() => cached,
+            _ => {
+                let read = resolver
+                    .resolved_theme()
+                    .map(ScrollbarPaint::of)
+                    .unwrap_or_default();
+                paint.0 = Some((resolver.generation(), read));
+                read
+            }
+        },
+        None => ScrollbarPaint::default(),
+    };
     let _span = tracing::trace_span!("ui_scrollbars").entered();
     let dt = time.delta_secs();
     // Bars whose scroll view is gone or no longer asks for them.
@@ -746,7 +806,10 @@ pub fn scrollbars_update(
             state.idle += dt;
         }
         state.last_offset = offset.0;
-        let shown = config.auto_hide.is_none_or(|limit| state.idle <= limit);
+        // A disabled view shows no bars.
+        let off = disabled.contains(entity)
+            || (!subtrees.is_empty() && crate::node::subtree_disabled(entity, &parents, &subtrees));
+        let shown = !off && config.auto_hide.is_none_or(|limit| state.idle <= limit);
         let restyle = config_changed || state.bar_state != bar_state || state.paint != theme_paint;
         state.paint = theme_paint;
         state.bar_state = bar_state;
@@ -1077,6 +1140,7 @@ mod tests {
             thumb: Some(red),
             thumb_hover: None,
             thumb_active: Some(blue),
+            ..Default::default()
         };
         let classic = colors_for_theme(&Scrollbars::classic(), paint);
         assert_eq!(classic.track_color, Some(green));
@@ -1099,6 +1163,47 @@ mod tests {
             ..Scrollbars::overlay()
         };
         assert_eq!(colors_for_theme(&custom, paint), custom);
+    }
+
+    /// The `Scroll` types paint the overlay bar and set its thickness; a slot still wins, the
+    /// compact bar keeps its size, and the classic bar and a custom config ignore the types.
+    #[test]
+    fn scroll_types_paint_the_overlay_bar() {
+        let red = UiColor([1.0, 0.0, 0.0, 1.0]);
+        let blue = UiColor([0.0, 0.0, 1.0, 1.0]);
+        let types = ScrollbarPaint {
+            text: Some(UiColor::WHITE),
+            type_thumb: [Some(red), None, Some(blue)],
+            type_thickness: [Some(4.0), Some(8.0)],
+            ..Default::default()
+        };
+        let overlay = colors_for_theme(&Scrollbars::overlay(), types);
+        assert_eq!(overlay.thumb_color, Some(red));
+        assert_eq!(thumb_color_for(&overlay, BarState::Active), Some(blue));
+        assert_eq!(thickness_for(&overlay, BarState::Idle), 4.0);
+        assert_eq!(thickness_for(&overlay, BarState::Hover), 8.0);
+        let slot = ScrollbarPaint {
+            thumb: Some(blue),
+            ..types
+        };
+        assert_eq!(
+            colors_for_theme(&Scrollbars::overlay(), slot).thumb_color,
+            Some(blue)
+        );
+        let plain = Scrollbars::styled(ScrollbarStyle::Compact);
+        let compact = colors_for_theme(&plain, types);
+        assert_eq!(compact.thumb_color, Some(red));
+        assert_eq!(compact.thickness, plain.thickness);
+        let classic = colors_for_theme(&Scrollbars::classic(), types);
+        assert_eq!(
+            classic,
+            colors_for_theme(&Scrollbars::classic(), text_paint(UiColor::WHITE))
+        );
+        let custom = Scrollbars {
+            thickness: 11.0,
+            ..Scrollbars::overlay()
+        };
+        assert_eq!(colors_for_theme(&custom, types), custom);
     }
 
     #[test]

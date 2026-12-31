@@ -61,5 +61,29 @@
             origin: "handwritten for ADR-14432 (format batch 3)",
             exercises: "v9: declared system.parameters (Float, Color, Curve) and system.param_bindings",
         ),
+        (
+            version: 10,
+            file: "v10.vfx.ron",
+            origin: "handwritten for ADR-16083",
+            exercises: "v10: render.texture (filter, address, mipmaps), a grid flipbook with uv_rects, the Premultiplied blend, a Lit material with a normal map, and an Unlit material on a mesh particle",
+        ),
+        (
+            version: 10,
+            file: "v10-graph.vfx.ron",
+            origin: "handwritten for ADR-16099",
+            exercises: "v10: render.graph (a particle material graph by name) on an additive billboard and an alpha-blended stretched emitter",
+        ),
+        (
+            version: 10,
+            file: "v10-ground-ring.vfx.ron",
+            origin: "handwritten for ADR-16077",
+            exercises: "v10: the Ring spawn shape with Planar velocity, and update.ground_follow (reach, height) on a dust front",
+        ),
+        (
+            version: 10,
+            file: "v10-motion-vectors.vfx.ron",
+            origin: "handwritten for ADR-17557",
+            exercises: "v10: render.motion_vectors (texture, strength) on a cross-faded textured flipbook",
+        ),
     ],
 )

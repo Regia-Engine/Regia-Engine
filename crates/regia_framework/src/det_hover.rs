@@ -233,11 +233,20 @@ impl DetHoverInput {
     }
 }
 
+/// Places the generic hover hull in a reflected scene. Its required components hold the same
+/// tuning and initial state as spawning [`DetHoverHull::DEFAULT`]. Add a distinct [`DetHoverId`]
+/// on each hull for stepping with [`DetHoverPlugin`].
+#[derive(Component, Reflect, Debug, Clone, Copy, Default)]
+#[reflect(Component, Default)]
+#[require(DetHoverHull)]
+pub struct SceneHoverHull;
+
 /// A hull's sim id: hulls step in ascending id order. Give every hull its own id (the game's
 /// entity id, a slot, a det id from `regia_detsim::ids`). A hull without one is not stepped
 /// ([`DetHoverStats::unordered`]); hulls that share an id step in entity order, which is not
 /// repeatable across runs ([`DetHoverStats::duplicate_ids`]).
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[reflect(Component)]
 pub struct DetHoverId(pub u64);
 
 /// Marks a hull another system steps: [`step_det_hover_hulls`] and [`present_det_hover_hulls`]
@@ -517,7 +526,9 @@ pub struct DetHoverPlugin;
 
 impl Plugin for DetHoverPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DetHoverConfig>()
+        app.register_type::<SceneHoverHull>()
+            .register_type::<DetHoverId>()
+            .init_resource::<DetHoverConfig>()
             .init_resource::<DetHoverFloor>()
             .init_resource::<DetHoverStats>()
             .init_resource::<DetHoverContacts>();

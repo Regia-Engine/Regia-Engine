@@ -33,6 +33,8 @@ pub mod retarget_panel;
 pub mod skeleton_panel;
 pub mod sm_canvas;
 pub mod timeline;
+// Clips from a video of a person or a keypoint file: the import window and its job (ADR-17670).
+pub mod video_mocap;
 pub mod view2d;
 // Live parameter writes, the recorder and the clip preview's playback options (P-201, P-206, P-207).
 pub mod clip_preview;
@@ -127,7 +129,8 @@ impl PreviewRig {
     ///
     /// The file cannot be read or has no skin.
     pub fn from_gltf(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let bytes = regia_agent::confined_fs::read(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let settings = regia_asset_pipeline::gltf_anim::GltfAnimSettings::default();
         let imported = regia_asset_pipeline::gltf_anim::import_gltf_animation_with_base(
             &bytes,
@@ -194,6 +197,17 @@ impl PreviewRig {
 pub fn edited_clip(clip: &AnimationClip, edits: &AnimEditDocument) -> AnimationClip {
     let mut out = clip.clone();
     edits.apply_to_clip(&mut out);
+    out
+}
+
+/// [`edited_clip`] with the notifies in the order the edit document stores them, so an index into
+/// them names the same notify in the document. [`edited_clip`] sorts them by time, and the document
+/// keeps its order when a notify moves past another.
+pub(crate) fn clip_for_editing(clip: &AnimationClip, edits: &AnimEditDocument) -> AnimationClip {
+    let mut out = edited_clip(clip, edits);
+    if let Some(edits) = edits.clip(&clip.name) {
+        out.notifies.clone_from(&edits.notifies);
+    }
     out
 }
 
@@ -369,6 +383,11 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 }
 
 impl AnimEditor {
+    /// The open document's identity in the undo history ([`crate::command::HistoryScope`]).
+    pub(crate) fn history_session(&self) -> u64 {
+        self.graph_session
+    }
+
     /// Whether the graph differs from the file.
     #[must_use]
     pub fn graph_dirty(&self) -> bool {
@@ -408,11 +427,11 @@ impl AnimEditor {
     ///
     /// Read, parse or validation failure.
     pub fn open_graph(&mut self, path: &Path) -> Result<(), String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let graph =
             AnimGraph::from_ron_str(&text).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
-        let layout = std::fs::read_to_string(layout_path(path))
+        let layout = regia_agent::confined_fs::read_to_string(layout_path(path))
             .ok()
             .and_then(|t| ron::from_str::<GraphLayoutFile>(&t).ok())
             .map(|l| l.positions)
@@ -485,7 +504,7 @@ impl AnimEditor {
         });
         let doc = match &sidecar {
             Some(path) if path.is_file() => {
-                let text = std::fs::read_to_string(path)
+                let text = regia_agent::confined_fs::read_to_string(path)
                     .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
                 AnimEditDocument::from_ron_str(&text)
                     .map_err(|e| format!("cannot load {}: {e}", path.display()))?
@@ -579,6 +598,21 @@ impl AnimEdit {
 }
 
 impl EditorCommand for AnimEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        use crate::command::{HistoryScope, scope};
+        // The graph and the clip edits are two documents of one editor; an edit restores the ones
+        // it changed.
+        let mut scopes = Vec::new();
+        if self.before.graph != self.after.graph {
+            scopes.push(HistoryScope::session(scope::ANIM_GRAPH, self.session));
+        }
+        if self.before.edits != self.after.edits {
+            let path = self.edits_path.as_deref().unwrap_or(Path::new(""));
+            scopes.push(HistoryScope::path(scope::ANIM_CLIP, path.to_string_lossy()));
+        }
+        scopes
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::set(
             world,

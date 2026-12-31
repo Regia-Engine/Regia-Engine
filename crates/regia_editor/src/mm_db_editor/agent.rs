@@ -161,7 +161,8 @@ fn mm_db_save(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .map(|p| request_path(world, p))
         .transpose()?;
-    let saved = super::save(world, path.as_deref())?;
+    let overwrite = params.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let saved = super::save_with(world, path.as_deref(), overwrite)?;
     let mut out = state_json(world);
     if let Some(map) = out.as_object_mut() {
         map.insert("saved".into(), json!(saved.to_string_lossy()));
@@ -383,8 +384,19 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 "editor.mm_db_save",
                 "mm_db_save",
                 "Save the open motion database as canonical text (the runtime's writer; the file's comments are kept), to \
-                 where it was opened or to path.",
-                &const { [p("path", "string", false, "Save-as .motiondb.ron path.")] },
+                 where it was opened or to path. A file that changed on disk since it was opened or saved is \
+                 refused with reason disk_changed.",
+                &const {
+                    [
+                        p("path", "string", false, "Save-as .motiondb.ron path."),
+                        p(
+                            "overwrite",
+                            "boolean",
+                            false,
+                            "Keep mine: write even though the file changed on disk (default false).",
+                        ),
+                    ]
+                },
                 STATE,
                 true,
             ),

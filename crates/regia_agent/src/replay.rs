@@ -207,7 +207,7 @@ const REPLAY_ROOT_KINDS: &[&str] = &["project", "temp_dir", "output_roots", "rep
 /// under the project root, the system temp dir, an `output_roots` or `replay_roots`
 /// entry of `.regia/agent.toml`, or a host [`ReplayRoots`] entry; no `..`, no NUL, no symlink
 /// leading out of every one of them.
-fn confine_replay_path(world: &World, path: &str) -> Result<std::path::PathBuf, RpcError> {
+pub(crate) fn confine_replay_path(world: &World, path: &str) -> Result<std::path::PathBuf, RpcError> {
     let root = crate::req_path::project_root(world);
     let mut extra = Vec::new();
     if let Some(permissions) = world.get_resource::<crate::safety::AgentPermissions>() {
@@ -244,6 +244,7 @@ pub fn replay_load(world: &mut World, params: &Value) -> Result<Value, RpcError>
     // `replay_roots` or [`ReplayRoots`] (ADR-1965).
     let path_buf = confine_replay_path(world, path)?;
     let path_ref = path_buf.as_path();
+    crate::req_path::refuse_special(path, path_ref)?;
     // A version 2 full is read with the player's own codec when it knows the layout.
     let file = match world.get_resource::<ReplaySim>() {
         Some(sim) => ReplayFile::load_with(path_ref, sim.codec()),
@@ -1618,5 +1619,18 @@ mod tests {
         let at = replay_seek(&mut world, &json!({ "tick": 1 })).expect("seek");
         assert_eq!(at["snapshot"]["entities"][0]["id"], 4);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A pipe under an allowed root has no writer: opening it would never return.
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_a_pipe() {
+        let refused = crate::req_path::pipes::answers(|| {
+            let dir = regia_test_utils::unique_temp_dir("replay-pipe");
+            let pipe = dir.join("pipe.\u{64}o27replay");
+            crate::req_path::pipes::pipe(&pipe);
+            replay_load(&mut World::new(), &json!({ "path": pipe.to_string_lossy() })).is_err()
+        });
+        assert_eq!(refused, Some(true));
     }
 }

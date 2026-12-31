@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::ChunkError;
-use crate::hash::{hex_encode, sha256_file, sha256_hex};
+use crate::hash::{hex_encode, release_checksum, sha256_hex};
 use crate::verify::{VerifyOptions, VerifyProblem, list_manifests};
 
 /// Domain prefix for the signed message. The payload bytes follow it.
@@ -244,7 +244,7 @@ pub fn sign_release(
     let mut files = Vec::new();
     for manifest in &manifests {
         let name = file_name(manifest)?;
-        let bytes = fs::read(manifest).map_err(|err| ChunkError::io(manifest, &err))?;
+        let bytes = regia_core::regular_file::read(manifest).map_err(|err| ChunkError::io(manifest, &err))?;
         let digest = sha256_hex(&bytes);
         let payload = signature_payload(&name, &digest, date);
         let document = SignatureDocument {
@@ -449,8 +449,8 @@ fn check_one(
         ));
         return;
     }
-    let current = match sha256_file(manifest) {
-        Ok(digest) => hex_encode(&digest),
+    let current = match release_checksum(manifest) {
+        Ok(digest) => digest,
         Err(err) => {
             problems.push(problem("manifest_signature", err.message, name));
             return;
@@ -478,9 +478,7 @@ fn status_row(manifest: &Path, problems: &[VerifyProblem]) -> Option<ManifestSig
     let signed = signature_path(manifest).is_file();
     let verified = signed && !problems.iter().any(|problem| problem.manifest == name);
     let document = read_signature(&signature_path(manifest)).ok();
-    let manifest_sha256 = sha256_file(manifest)
-        .map(|digest| hex_encode(&digest))
-        .unwrap_or_default();
+    let manifest_sha256 = release_checksum(manifest).unwrap_or_default();
     Some(ManifestSignStatus {
         file: name,
         signed,
@@ -499,7 +497,7 @@ fn read_signature(path: &Path) -> Result<SignatureDocument, String> {
             path.display()
         ));
     }
-    let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let bytes = regia_core::regular_file::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
     serde_json::from_slice(&bytes)
         .map_err(|err| format!("{} is not a signature document: {err}", path.display()))
 }

@@ -118,7 +118,14 @@ fn bless_missing_current_fixtures() {
         "the v1 text of crates/regia_asset_pipeline/tests/fuzz.rs loaded and written by FractureSet at the current version",
     );
     let src = "frozen copy of the fixture text of crates/regia_asset_pipeline/tests/fuzz.rs";
-    format_corpus_support::bless_current("validation", 1, "ron", VALIDATION_RON.as_bytes(), src);
+    let validation = validation_load(VALIDATION_RON.as_bytes()).expect("the v1 validation migrates");
+    format_corpus_support::bless_current(
+        "validation",
+        regia_asset_pipeline::validation_rules::VALIDATION_FILE_FORMAT_VERSION,
+        "ron",
+        &validation,
+        "the v1 text of crates/regia_asset_pipeline/tests/fuzz.rs loaded and written by ValidationFile at the current version",
+    );
     format_corpus_support::bless_current("generator", 1, "toml", GENERATOR_TOML.as_bytes(), src);
     format_corpus_support::bless_current("provenance-policy", 1, "ron", PROVENANCE_RON.as_bytes(), src);
     let import_rules = import_rules_load(IMPORT_RULES_RON.as_bytes()).expect("the import rules load");
@@ -170,12 +177,16 @@ fn every_fracture_fixture_loads_round_trips_and_refuses_the_future() {
 
 #[test]
 fn launch_profiles_corpus_round_trips_and_refuses_the_future() {
-    let problems = format_corpus_support::check_format("launch-profiles", 1, &|bytes| {
-        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-        regia_asset_pipeline::launch_profiles::LaunchProfiles::from_ron(text)?
-            .to_ron()
-            .map(String::into_bytes)
-    });
+    let problems = format_corpus_support::check_format(
+        "launch-profiles",
+        regia_asset_pipeline::launch_profiles::FORMAT_VERSION,
+        &|bytes| {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            regia_asset_pipeline::launch_profiles::LaunchProfiles::from_ron(text)?
+                .to_ron()
+                .map(String::into_bytes)
+        },
+    );
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -210,5 +221,81 @@ fn modeling_document_corpus_round_trips_and_refuses_the_future() {
                 .map_err(|e| e.to_string())
         },
     );
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// `.meshbake.ron` (`meshbake` v1, ADR-15461): every fixture loads, writes the canonical
+/// text, and a copy whose version word is 2 is refused.
+#[test]
+fn meshbake_corpus_round_trips_and_refuses_the_future() {
+    use regia_asset_pipeline::mesh_map_bake::{MESHBAKE_FORMAT_VERSION, encode_link, parse_link_text};
+    let problems = format_corpus_support::check_format("meshbake", MESHBAKE_FORMAT_VERSION, &|bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let link = parse_link_text(text).map_err(|e| e.to_string())?;
+        Ok(encode_link(&link).into_bytes())
+    });
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// `MBK1` (`mbk1` v1, ADR-15461): every fixture loads and writes the same bytes. The file
+/// has no version word, so the future-version patch does not apply.
+#[test]
+fn mbk1_corpus_round_trips() {
+    use regia_asset_pipeline::mesh_map_bake::{MBK1_FORMAT_VERSION, encode_mbk, parse_mbk};
+    let problems = format_corpus_support::check_format("mbk1", MBK1_FORMAT_VERSION, &|bytes| {
+        let image = parse_mbk(bytes).map_err(|e| e.to_string())?;
+        encode_mbk(&image).map_err(|e| e.to_string())
+    });
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The mesh-map batch manifest (`meshbakebatch` v1, ADR-16813): every fixture loads, writes the
+/// same content, and a copy at version 2 is refused.
+#[test]
+fn meshbakebatch_corpus_round_trips_and_refuses_the_future() {
+    use regia_asset_pipeline::mesh_map_bake::{BATCH_FORMAT_VERSION, parse_batch_manifest};
+    let problems = format_corpus_support::check_format("meshbakebatch", BATCH_FORMAT_VERSION, &|bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let manifest = parse_batch_manifest(text).map_err(|e| e.to_string())?;
+        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())
+    });
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The three files of video motion capture (ADR-17670): the keypoint file and the lifter's weight file are read and
+/// written again; the weights manifest has no writer, so it is read only.
+#[test]
+fn mocap_files_load_round_trip_and_refuse_the_future() {
+    use regia_asset_pipeline::video_mocap::{
+        KeypointFile, LiftNet, WeightsManifest, keypoints_json::KEYPOINT_VERSION, lift_net::LIFT_NET_VERSION,
+        weights::WEIGHTS_VERSION,
+    };
+    fn utf8(bytes: &[u8]) -> Result<&str, String> {
+        std::str::from_utf8(bytes).map_err(|e| e.to_string())
+    }
+    let mut problems = format_corpus_support::check_format("mocap-keypoints", KEYPOINT_VERSION, &|bytes| {
+        KeypointFile::parse(utf8(bytes)?)
+            .and_then(|file| file.to_json())
+            .map(String::into_bytes)
+            .map_err(|e| e.to_string())
+    });
+    problems.extend(format_corpus_support::check_format(
+        "mocap-lifter",
+        LIFT_NET_VERSION,
+        &|bytes| {
+            LiftNet::from_bytes(bytes)
+                .map(|net| net.to_bytes())
+                .map_err(|e| e.to_string())
+        },
+    ));
+    problems.extend(format_corpus_support::check_load_only(
+        "mocap-weights",
+        WEIGHTS_VERSION,
+        &|bytes| {
+            WeightsManifest::parse(utf8(bytes)?)
+                .map(|_| Vec::new())
+                .map_err(|e| e.to_string())
+        },
+    ));
     assert!(problems.is_empty(), "{problems:#?}");
 }

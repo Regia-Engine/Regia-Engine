@@ -167,11 +167,11 @@ pub(crate) fn normalize_quat(q: Quat) -> Quat {
 
 /// The quaternion of `turn` radians about `turn`'s axis, identical on every platform (glam's
 /// `Quat::from_scaled_axis` calls `f32::sqrt` and `f32::sin_cos`). Returns the identity for a
-/// zero (or NaN) turn.
+/// zero turn, and for one that is NaN or whose squared length is past `f32`.
 #[must_use]
 pub(crate) fn quat_from_scaled_axis(turn: Vec3) -> Quat {
     let angle_sq = turn.length_squared();
-    if angle_sq <= 0.0 {
+    if !(angle_sq > 0.0 && angle_sq.is_finite()) {
         return Quat::IDENTITY;
     }
     let angle = sqrt_f32(angle_sq);
@@ -336,5 +336,18 @@ mod tests {
         }
         assert_eq!(quat_from_scaled_axis(Vec3::ZERO), Quat::IDENTITY);
         assert_eq!(quat_to_scaled_axis(Quat::IDENTITY), Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_turn_that_is_not_a_number_or_too_long_is_no_turn() {
+        for turn in [
+            Vec3::NAN,
+            Vec3::new(0.0, f32::NAN, 1.0),
+            Vec3::splat(1.0e20),
+            Vec3::X * f32::INFINITY,
+        ] {
+            assert_eq!(quat_from_scaled_axis(turn), Quat::IDENTITY, "{turn}");
+        }
+        assert_ne!(quat_from_scaled_axis(Vec3::X), Quat::IDENTITY);
     }
 }

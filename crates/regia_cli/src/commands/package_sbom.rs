@@ -2,7 +2,6 @@
 //! Deterministic dependency bill written into packages (ADR-3935).
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result as AnyResult, bail};
 use serde::Serialize;
@@ -147,7 +146,7 @@ pub(crate) fn frozen_needs_network(stderr: &str) -> bool {
 /// with the lockfile still pinned ([`online_metadata_args`]).
 pub(crate) fn write_sbom(staging: &Path, workspace: &Path, targets: &[String]) -> AnyResult<()> {
     let metadata = |args: Vec<String>| {
-        Command::new("cargo")
+        regia_core::program::command("cargo")
             .args(args)
             .current_dir(workspace)
             .output()

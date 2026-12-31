@@ -240,18 +240,22 @@ impl Hull {
     /// Builds the half-edge hull from an outward-wound closed triangle hull: `points` and
     /// counter-clockwise `triangles` (as the cook-time hull builder returns). Adjacent triangles
     /// whose planes agree to within `1e-5` in normal and `LINEAR_SLOP * 0.01` in offset are
-    /// merged into one polygon face. Points no triangle uses are dropped; the rest keep their input
-    /// order.
+    /// merged into one polygon face. A triangle too flat to have a plane is first folded into its
+    /// neighbor, and a point that only subdivides the ridge between two faces is dropped, as are
+    /// points no triangle uses; the rest keep their input order.
     ///
     /// # Errors
     ///
-    /// [`HullBuildError::BadTopology`] when an index is out of range, a triangle has no area, or an
-    /// edge is not shared by exactly two triangles; [`HullBuildError::TooLarge`] past the limits.
+    /// [`HullBuildError::BadTopology`] when an index is out of range, a triangle has no area and no
+    /// neighbor to fold into, or an edge is not shared by exactly two triangles;
+    /// [`HullBuildError::TooLarge`] past the limits.
     pub fn from_triangles(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<Self, HullBuildError> {
         let n = points.len();
         if triangles.len() < 4 {
             return Err(HullBuildError::BadTopology);
         }
+        let cleaned = flip_slivers(points, triangles);
+        let triangles = cleaned.as_deref().unwrap_or(triangles);
         // Triangle planes.
         let mut tri_normals = Vec::with_capacity(triangles.len());
         for t in triangles {
@@ -338,28 +342,6 @@ impl Hull {
                 }
             }
         }
-        // Vertex remap: used points in input order.
-        let mut used = vec![false; n];
-        for b in &boundary {
-            for &a in b.keys() {
-                used[a as usize] = true;
-            }
-        }
-        let mut remap = vec![u32::MAX; n];
-        let mut hull_points = Vec::new();
-        for (i, &u) in used.iter().enumerate() {
-            if u {
-                remap[i] = hull_points.len() as u32;
-                hull_points.push(points[i]);
-            }
-        }
-        if hull_points.len() > MAX_HULL_VERTICES || hull_points.len() < 4 {
-            return Err(if hull_points.len() < 4 {
-                HullBuildError::BadTopology
-            } else {
-                HullBuildError::TooLarge
-            });
-        }
         // Face loops.
         let mut loops: Vec<Vec<u32>> = Vec::with_capacity(face_count);
         for f in 0..face_count {
@@ -379,6 +361,27 @@ impl Hull {
                 return Err(HullBuildError::BadTopology);
             }
             loops.push(lp);
+        }
+        drop_ridge_points(points, &mut loops, offset_tol);
+        // Vertex remap: used points in input order.
+        let mut used = vec![false; n];
+        for &a in loops.iter().flatten() {
+            used[a as usize] = true;
+        }
+        let mut remap = vec![u32::MAX; n];
+        let mut hull_points = Vec::new();
+        for (i, &u) in used.iter().enumerate() {
+            if u {
+                remap[i] = hull_points.len() as u32;
+                hull_points.push(points[i]);
+            }
+        }
+        if hull_points.len() > MAX_HULL_VERTICES || hull_points.len() < 4 {
+            return Err(if hull_points.len() < 4 {
+                HullBuildError::BadTopology
+            } else {
+                HullBuildError::TooLarge
+            });
         }
         let half_edge_count: usize = loops.iter().map(Vec::len).sum();
         if half_edge_count > MAX_HULL_HALF_EDGES {
@@ -665,6 +668,107 @@ pub fn transform_aabb(t: Transform, aabb: Aabb) -> Aabb {
     }
 }
 
+/// Longest-edge fraction below which a triangle's height is rounding noise in `f32`: its computed
+/// normal is then zero or points anywhere.
+const SLIVER_HEIGHT: f32 = 1e-5;
+
+/// The longest edge of a sliver as `k` (edge `t[k]`, `t[(k + 1) % 3]`), or `None` when the triangle
+/// has a usable plane. Coincident corners are not a sliver: no flip gives them an area.
+fn sliver_edge(points: &[Vec3], t: &[u32; 3]) -> Option<usize> {
+    let p = t.map(|i| points[i as usize]);
+    let len_sq = |k: usize| {
+        let e = p[(k + 1) % 3] - p[k];
+        dot(e, e)
+    };
+    let longest = (1..3).fold(0, |best, k| if len_sq(k) > len_sq(best) { k } else { best });
+    if (0..3).any(|k| len_sq(k) <= 0.0) {
+        return None;
+    }
+    let n = cross(p[1] - p[0], p[2] - p[0]);
+    let base = len_sq(longest);
+    // |n| = base length * height, so this compares height / base length.
+    (dot(n, n) <= SLIVER_HEIGHT * SLIVER_HEIGHT * base * base).then_some(longest)
+}
+
+/// Replaces each sliver triangle and its neighbor across the sliver's longest edge by the other
+/// split of the same quadrilateral, so the sliver's middle corner lies on an edge of real
+/// triangles. Returns `None` when there is nothing to do.
+///
+/// A convex hull builder emits a sliver when a point lies on the ridge between two faces to within
+/// rounding: the point is a corner of the hull, but the triangle that joins it to the ridge has no
+/// area.
+fn flip_slivers(points: &[Vec3], triangles: &[[u32; 3]]) -> Option<Vec<[u32; 3]>> {
+    let valid = |t: &[u32; 3]| {
+        t.iter().all(|&i| (i as usize) < points.len()) && t[0] != t[1] && t[1] != t[2] && t[0] != t[2]
+    };
+    if !triangles.iter().all(valid) || !triangles.iter().any(|t| sliver_edge(points, t).is_some()) {
+        return None;
+    }
+    let mut out = triangles.to_vec();
+    // Each useful flip removes one sliver; the bound stops two slivers trading an edge forever.
+    for _ in 0..triangles.len() {
+        let mut flipped = false;
+        for ti in 0..out.len() {
+            let Some(k) = sliver_edge(points, &out[ti]) else {
+                continue;
+            };
+            let t = out[ti];
+            let (a, b, m) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+            let across = out.iter().enumerate().find_map(|(tj, u)| {
+                (0..3)
+                    .find(|&j| u[j] == b && u[(j + 1) % 3] == a)
+                    .map(|j| (tj, u[(j + 2) % 3]))
+            });
+            let Some((tj, d)) = across else {
+                continue;
+            };
+            if d == m {
+                continue;
+            }
+            out[ti] = [m, a, d];
+            out[tj] = [m, d, b];
+            flipped = true;
+            break;
+        }
+        if !flipped {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Removes points that only two faces share and that lie within `tolerance` of the line between
+/// their neighbors on both. Such a point subdivides a ridge: it adds nothing to the solid, and it
+/// would leave the solver a vertex with two half-edges and no corner.
+fn drop_ridge_points(points: &[Vec3], loops: &mut [Vec<u32>], tolerance: f32) {
+    let mut faces_at: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (f, lp) in loops.iter().enumerate() {
+        for &v in lp {
+            faces_at.entry(v).or_default().push(f);
+        }
+    }
+    for (&v, faces) in &faces_at {
+        let &[f, g] = faces.as_slice() else {
+            continue;
+        };
+        if loops[f].len() < 4 || loops[g].len() < 4 {
+            continue;
+        }
+        let lp = &loops[f];
+        let Some(at) = lp.iter().position(|&x| x == v) else {
+            continue;
+        };
+        let prev = points[lp[(at + lp.len() - 1) % lp.len()] as usize];
+        let next = points[lp[(at + 1) % lp.len()] as usize];
+        let (ridge, arm) = (next - prev, points[v as usize] - prev);
+        let n = cross(ridge, arm);
+        if dot(n, n) <= tolerance * tolerance * dot(ridge, ridge) {
+            loops[f].retain(|&x| x != v);
+            loops[g].retain(|&x| x != v);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,6 +826,27 @@ mod tests {
         assert_eq!(h.edge_count(), 24);
         assert!(abs_f(h.inner_radius - 0.5) < 1e-6);
         assert!(super::super::vec_math::length(h.center) < 1e-6);
+    }
+
+    /// A tetrahedron whose edge 0-1 carries an extra point, joined by the zero-area triangle a hull
+    /// builder leaves there.
+    #[test]
+    fn a_point_on_a_ridge_is_folded_away() {
+        let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(0.25, 0.0, 0.0)];
+        let plain = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        // The ridge is split on the base only; the sliver closes the gap to the side face.
+        let sliver = [[0, 2, 4], [4, 2, 1], [0, 4, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        // The ridge is split on both faces.
+        let split = [[0, 2, 4], [4, 2, 1], [0, 4, 3], [4, 1, 3], [1, 2, 3], [2, 0, 3]];
+        let want = Hull::from_triangles(&p, &plain).expect("tetrahedron");
+        for tris in [&sliver, &split] {
+            let h = Hull::from_triangles(&p, tris).expect("split ridge");
+            check_topology(&h);
+            assert_eq!(h.points, want.points);
+            assert_eq!(h.face_count(), 4);
+            assert_eq!(h.edge_count(), 12);
+            assert!(abs_f(h.volume - want.volume) < 1e-7);
+        }
     }
 
     #[test]

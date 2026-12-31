@@ -20,7 +20,9 @@ use std::time::Instant;
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
-use regia_audio::{Audio, ProgramLoudness, SoundInstanceId, VoiceInfo};
+use regia_audio::{
+    Audio, ProgramLoudness, SoundInstanceId, VoiceInfo, VoiceLifecycleEvent, VoiceLifecycleKind,
+};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
@@ -131,10 +133,13 @@ pub struct AudioDebugPanel {
     source: Source,
     events: VecDeque<AudioEvent>,
     events_total: u64,
+    events_dropped: u64,
     voices: Vec<VoiceInfo>,
     applied: BTreeSet<u64>,
     tap_on: bool,
+    event_log_on: bool,
     loudness_owned: bool,
+    event_scratch: Vec<VoiceLifecycleEvent>,
     scratch: Vec<f32>,
     scope: VecDeque<f32>,
     sample_rate: u32,
@@ -172,6 +177,12 @@ impl AudioDebugPanel {
     #[must_use]
     pub fn events(&self) -> &VecDeque<AudioEvent> {
         &self.events
+    }
+
+    /// Voice lifecycle events dropped by the bounded source ring when the editor fell behind.
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.events_dropped
     }
 
     /// The live voices of the last pump, by id, `debug_muted` as this section applied it.
@@ -221,6 +232,7 @@ impl AudioDebugPanel {
         self.origin = now;
         self.events.clear();
         self.events_total = 0;
+        self.events_dropped = 0;
         self.voices.clear();
         self.scope.clear();
         self.spectrum.clear();
@@ -238,10 +250,21 @@ impl AudioDebugPanel {
             audio.set_analysis_tap(false);
             self.tap_on = false;
         }
+        if self.event_log_on {
+            audio.set_voice_event_log(false);
+            self.event_log_on = false;
+        }
         if self.loudness_owned {
             audio.set_program_loudness_enabled(false);
             self.loudness_owned = false;
         }
+    }
+
+    fn push_event(&mut self, event: AudioEvent) {
+        if self.events.len() == EVENT_CAP {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
     }
 
     /// One frame of analysis of `world` at absolute session clock `now`.
@@ -251,6 +274,7 @@ impl AudioDebugPanel {
             self.voices.clear();
             self.applied.clear();
             self.tap_on = false;
+            self.event_log_on = false;
             self.loudness_owned = false;
             return;
         };
@@ -261,9 +285,12 @@ impl AudioDebugPanel {
         }
         // Consume the request on a new capture too, before the condition can short-circuit.
         let clear_requested = std::mem::take(&mut self.clear_requested);
-        if !self.recording || clear_requested {
+        let starting_session = !self.recording || clear_requested;
+        if starting_session {
             self.reset_session(now);
             self.recording = true;
+            audio.set_voice_event_log(true);
+            self.event_log_on = true;
         }
         self.source = source;
         let t = now - self.origin;
@@ -277,18 +304,56 @@ impl AudioDebugPanel {
             self.loudness_owned = true;
         }
 
-        // Event log.
-        let mut list = audio.voice_list();
-        list.sort_by_key(|v| v.id.0);
-        let mut fresh = Vec::new();
-        analysis::diff_voices(t, &self.voices, &list, &mut fresh);
-        self.events_total += fresh.len() as u64;
-        for e in fresh {
-            if self.events.len() == EVENT_CAP {
-                self.events.pop_front();
+        // Event log: drain source-captured lifecycle transitions so voices that start and end
+        // within one editor frame, exact causal order, and bounded overflow are all preserved.
+        let mut list = if starting_session {
+            let mut list = audio.voice_list();
+            list.sort_by_key(|v| v.id.0);
+            let mut fresh = Vec::new();
+            analysis::diff_voices(t, &[], &list, &mut fresh);
+            self.events_total += fresh.len() as u64;
+            for e in fresh {
+                self.push_event(e);
             }
-            self.events.push_back(e);
-        }
+            list
+        } else if self.event_log_on && audio.voice_event_log_enabled() {
+            self.event_scratch.clear();
+            let batch = audio.drain_voice_events(&mut self.event_scratch);
+            self.events_dropped += batch.dropped_events;
+            self.events_total += batch.dropped_events + self.event_scratch.len() as u64;
+            let mut drained = std::mem::take(&mut self.event_scratch);
+            for ev in drained.drain(..) {
+                let kind = match ev.kind {
+                    VoiceLifecycleKind::Start => EventKind::Start,
+                    VoiceLifecycleKind::Stop => EventKind::Stop,
+                };
+                self.push_event(AudioEvent {
+                    t,
+                    kind,
+                    voice: ev.id.0,
+                    voice_kind: ev.voice_kind,
+                    bus: ev.bus,
+                    cue: ev.cue,
+                    label: ev.label,
+                });
+            }
+            self.event_scratch = drained;
+            let mut list = audio.voice_list();
+            list.sort_by_key(|v| v.id.0);
+            list
+        } else {
+            audio.set_voice_event_log(true);
+            self.event_log_on = true;
+            let mut list = audio.voice_list();
+            list.sort_by_key(|v| v.id.0);
+            let mut fresh = Vec::new();
+            analysis::diff_voices(t, &self.voices, &list, &mut fresh);
+            self.events_total += fresh.len() as u64;
+            for e in fresh {
+                self.push_event(e);
+            }
+            list
+        };
 
         // Filter mute / solo: lift what no longer applies, then apply what is new.
         let wanted: BTreeSet<u64> = list
@@ -348,7 +413,12 @@ pub fn pump(edit: &mut World, play: Option<&mut World>) {
         let Some(mut panel) = edit.get_resource_mut::<AudioDebugPanel>() else {
             return;
         };
-        if !panel.capture && !panel.recording && panel.applied.is_empty() && !panel.tap_on {
+        if !panel.capture
+            && !panel.recording
+            && panel.applied.is_empty()
+            && !panel.tap_on
+            && !panel.event_log_on
+        {
             return;
         }
         let clock = *panel.clock.get_or_insert_with(Instant::now);
@@ -378,6 +448,7 @@ pub fn pump_at(edit: &mut World, play: Option<&mut World>, now: f64) {
         }
         panel.applied.clear();
         panel.tap_on = false;
+        panel.event_log_on = false;
         panel.loudness_owned = false;
         panel.recording = false;
     }
@@ -414,7 +485,10 @@ fn section_body(ui: &mut egui::Ui, panel: &mut AudioDebugPanel) {
                 "Record voice starts and stops and analyze the final mix (play world while playing)"
             ));
         if ui
-            .small_button(tr!("ed-audio-debug-panel-clear", "Clear"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-audio-debug-panel-clear", "Clear"),
+            ))
             .clicked()
         {
             panel.request_clear();
@@ -443,7 +517,7 @@ fn section_body(ui: &mut egui::Ui, panel: &mut AudioDebugPanel) {
         let label = ui.label(tr!("ed-audio-debug-panel-filter", "Filter"));
         let edit = ui
             .add(
-                egui::TextEdit::singleline(&mut panel.filter)
+                crate::controls::floor_singleline(ui, &mut panel.filter)
                     .desired_width(160.0)
                     .hint_text(tr!("ed-audio-debug-panel-filter-hint", "label, bus, cue or kind")),
             )
@@ -793,6 +867,7 @@ pub fn state_json(panel: &AudioDebugPanel, events: usize, at: Option<f64>) -> Va
         "voices": panel.voices.iter().map(|v| voice_json(v, &panel.filter)).collect::<Vec<_>>(),
         "muted_voices": panel.applied.iter().collect::<Vec<_>>(),
         "events_total": panel.events_total,
+        "dropped_events": panel.events_dropped,
         "events": panel.events.iter().skip(skip).map(event_json).collect::<Vec<_>>(),
         "alive_at": at.map(|t| json!({
             "t": t,
@@ -941,7 +1016,7 @@ const SET_PARAMS: &[ParamSchema] = &[
 
 const STATE: &str = "{ capture, source, now_secs, cursor_secs, filter, mode, sample_rate, dropped_samples, \
     voices: [{ id, kind, bus, cue, label, volume_db, real, age_secs, debug_muted, matches }], muted_voices, \
-    events_total, events: [{ t, kind, voice, voice_kind, bus, cue, label }], alive_at: { t, voices } | null, \
+    events_total, dropped_events, events: [{ t, kind, voice, voice_kind, bus, cue, label }], alive_at: { t, voices } | null, \
     scope: { samples, peak, rms }, spectrum: [{ hz, db }], loudness: { momentary_lufs, short_term_lufs, \
     integrated_lufs, true_peak_db, history: [[t, momentary, short_term]] } }";
 

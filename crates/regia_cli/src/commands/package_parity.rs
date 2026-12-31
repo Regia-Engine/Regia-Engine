@@ -47,7 +47,8 @@ Exit codes:
   0  the package accounts for every dev open and every still pair matches
   1  a dev open is missing from the package (drift does not fail unless --strict-drift),
      or a still pair differs (parity_pixel_mismatch)
-  2  usage error, parity_script_missing, parity_run_failed, or parity_still_unreadable
+  2  usage error, parity_script_missing, parity_run_failed, parity_still_unreadable, or a
+     --report-md or --report-json file that cannot be written
 
 CLI exits parity_script_missing, parity_run_failed, parity_pixel_mismatch and
 parity_still_unreadable are not agent error codes.
@@ -69,6 +70,54 @@ struct Args {
     package_stills: Vec<String>,
 }
 
+/// `package parity` for the completion scripts and the command reference. [`run`] reads its own
+/// arguments, so the parser of `regia` has no such command.
+pub fn reference() -> clap::Command {
+    let value = |name: &'static str| clap::Arg::new(name).long(name).value_name("VALUE");
+    let switch = |name: &'static str| clap::Arg::new(name).long(name).action(clap::ArgAction::SetTrue);
+    clap::Command::new("parity")
+        .about("Compare a dev run with an extracted package along one scripted path")
+        .args(REFERENCE_VALUES.map(value))
+        .args(REFERENCE_SWITCHES.map(switch))
+}
+
+const REFERENCE_VALUES: [&str; 25] = [
+    "capture-plan",
+    "dev-bin",
+    "dev-command",
+    "dev-root",
+    "dev-still",
+    "dev-stills",
+    "dev-trace",
+    "forbidden",
+    "height",
+    "manifest",
+    "out",
+    "package-command",
+    "package-root",
+    "package-still",
+    "package-stills",
+    "package-trace",
+    "player-bin",
+    "report-json",
+    "report-md",
+    "root",
+    "script",
+    "threshold",
+    "timeout-seconds",
+    "trace",
+    "width",
+];
+
+const REFERENCE_SWITCHES: [&str; 6] = [
+    "classify",
+    "json",
+    "markdown",
+    "pixels",
+    "strict-drift",
+    "system-trace",
+];
+
 /// Run `package parity`. `args` is everything after those two words.
 #[must_use]
 pub fn run(args: &[String]) -> ExitCode {
@@ -79,7 +128,11 @@ fn run_code(args: &[String]) -> i32 {
     if let Some(code) = super::package_parity_proof::run(args) {
         return code;
     }
-    run_with_io(args, &mut std::io::stdout(), &mut std::io::stderr())
+    run_with_io(
+        args,
+        &mut regia_cli::console::stdout(),
+        &mut regia_cli::console::stderr(),
+    )
 }
 
 fn run_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -131,8 +184,7 @@ fn run_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
         || args.dev_command.is_some()
         || args.package_command.is_some();
     if !traces && let Some(stills) = stills {
-        emit_stills_only(&args, &stills, out, err);
-        return stills.code;
+        return emit_stills_only(&args, &stills, out, err);
     }
     run_traces(&args, stills, out, err)
 }
@@ -205,8 +257,16 @@ fn run_traces(args: &Args, stills: Option<StillsResult>, out: &mut dyn Write, er
     } else {
         report.exit_code.max(stills_code)
     };
-    emit(args, &report, stills, exit_code, out, err);
-    exit_code
+    emit(args, &report, stills, exit_code, out, err)
+}
+
+/// Writes a report file. A failure is reported on `err` and answers exit code 2: a caller that
+/// asked for the file must not read an old one, or none, as a pass.
+fn write_report(kind: &str, path: &str, bytes: &[u8], err: &mut dyn Write) -> Result<(), i32> {
+    write_atomic(Path::new(path), bytes).map_err(|write_err| {
+        let _ = writeln!(err, "error: report {kind} {path}: {write_err}");
+        2
+    })
 }
 
 struct StillsResult {
@@ -294,17 +354,23 @@ fn compare_stills(dev: &[String], package: &[String], err: &mut dyn Write) -> Re
     Ok(StillsResult { code, rows })
 }
 
-fn emit_stills_only(args: &Args, stills: &StillsResult, out: &mut dyn Write, err: &mut dyn Write) {
-    let body = serde_json::json!({
-        "ok": stills.code == 0,
-        "exit_code": stills.code,
-        "stills": stills.rows,
-    });
-    let json = serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string());
+/// Prints and writes the report of a run with still pairs only. Answers the exit code.
+fn emit_stills_only(args: &Args, stills: &StillsResult, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let render = |code: i32| {
+        let body = serde_json::json!({
+            "ok": code == 0,
+            "exit_code": code,
+            "stills": stills.rows,
+        });
+        serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string())
+    };
+    let mut code = stills.code;
+    let mut json = render(code);
     if let Some(path) = &args.report_json
-        && let Err(write_err) = write_atomic(Path::new(path), format!("{json}\n").as_bytes())
+        && let Err(failed) = write_report("json", path, format!("{json}\n").as_bytes(), err)
     {
-        let _ = writeln!(err, "error: report json: {write_err}");
+        code = failed;
+        json = render(code);
     }
     if args.json {
         let _ = writeln!(out, "{json}");
@@ -315,6 +381,7 @@ fn emit_stills_only(args: &Args, stills: &StillsResult, out: &mut dyn Write, err
             stills.rows.len()
         );
     }
+    code
 }
 
 fn load_still(path: &str) -> Result<image::RgbaImage, String> {
@@ -323,34 +390,42 @@ fn load_still(path: &str) -> Result<image::RgbaImage, String> {
         .map_err(|err| format!("{path}: {err}"))
 }
 
+/// Prints and writes the report of a trace comparison. Answers the exit code: `exit_code`, or 2
+/// when a report file cannot be written.
 fn emit(
     args: &Args,
     report: &ParityReport,
     stills: Option<StillsResult>,
-    exit_code: i32,
+    mut exit_code: i32,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) {
+) -> i32 {
     if let Some(path) = &args.report_md
-        && let Err(write_err) = write_atomic(Path::new(path), report.markdown.as_bytes())
+        && let Err(failed) = write_report("markdown", path, report.markdown.as_bytes(), err)
     {
-        let _ = writeln!(err, "error: report markdown: {write_err}");
+        exit_code = failed;
     }
     let mut value = report.json_value();
     let stills_summary = stills.map(|stills| {
         let summary = (stills.code == 0, stills.rows.len());
         if let Some(obj) = value.as_object_mut() {
             obj.insert("stills".to_string(), serde_json::Value::Array(stills.rows));
-            obj.insert("exit_code".to_string(), serde_json::json!(exit_code));
-            obj.insert("ok".to_string(), serde_json::json!(exit_code == 0));
         }
         summary
     });
-    let json = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    let mut render = |code: i32| {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("exit_code".to_string(), serde_json::json!(code));
+            obj.insert("ok".to_string(), serde_json::json!(code == 0));
+        }
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+    };
+    let mut json = render(exit_code);
     if let Some(path) = &args.report_json
-        && let Err(write_err) = write_atomic(Path::new(path), format!("{json}\n").as_bytes())
+        && let Err(failed) = write_report("json", path, format!("{json}\n").as_bytes(), err)
     {
-        let _ = writeln!(err, "error: report json: {write_err}");
+        exit_code = failed;
+        json = render(exit_code);
     }
     if args.json {
         let _ = writeln!(out, "{json}");
@@ -363,6 +438,7 @@ fn emit(
         }
         let _ = write!(out, "{}", report.markdown);
     }
+    exit_code
 }
 
 fn run_side(
@@ -386,13 +462,13 @@ fn run_side(
         use std::os::windows::process::CommandExt;
         // `Command::arg` escapes inner quotes as `\"`, which cmd.exe does not parse. With
         // `/S /C "<command>"` cmd.exe removes only the outer pair and runs the rest as written.
-        let mut cmd = Command::new("cmd");
+        let mut cmd = Command::new(regia_core::program::system_program("cmd.exe"));
         cmd.raw_arg(format!("/S /C \"{command}\""));
         cmd
     };
     #[cfg(not(windows))]
     let mut child = {
-        let mut cmd = Command::new("sh");
+        let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(command);
         cmd
     };
@@ -473,8 +549,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    let written = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Run the offline proof through the same agent handler as package.parity.
@@ -652,6 +731,60 @@ mod tests {
         assert_eq!(code, 2);
         assert!(stdout.is_empty(), "exit 2 must emit no JSON on stdout: {stdout}");
         assert!(stderr.contains(STILL_UNREADABLE_CODE), "{stderr}");
+    }
+
+    /// A report the caller asked for and did not get is a failed run, not a pass, in every mode;
+    /// a failed write leaves no temporary file.
+    #[test]
+    fn a_report_that_cannot_be_written_exits_2() {
+        let tmp = regia_test_utils::TempDir::new("cli-parity-report");
+        let image = tmp.join("still.png");
+        write_png(&image, &still(None));
+        let trace = tmp.join("empty.trace");
+        std::fs::write(&trace, b"").unwrap_or_else(|err| panic!("{err}"));
+        // A folder at the report's name: the temporary file is written, the rename fails.
+        let target = tmp.join("report");
+        std::fs::create_dir_all(target.join("held")).unwrap_or_else(|err| panic!("{err}"));
+        let text = |path: &std::path::Path| path.display().to_string();
+        let traces: Vec<String> = [
+            ("--dev-trace", text(&trace)),
+            ("--dev-root", text(tmp.path())),
+            ("--package-trace", text(&trace)),
+            ("--package-root", text(tmp.path())),
+        ]
+        .into_iter()
+        .flat_map(|(flag, value)| [flag.to_string(), value])
+        .collect();
+        let stills = stills_args(&image, &image);
+        for (mode, flag) in [
+            (&stills, "--report-json"),
+            (&stills, "--report-md"),
+            (&traces, "--report-json"),
+            (&traces, "--report-md"),
+        ] {
+            let mut args = mode.clone();
+            args.push("--json".to_string());
+            assert_eq!(run_captured(&args).0, 0, "the comparison itself passes");
+            args.extend([flag.to_string(), text(&target)]);
+            let (code, stdout, stderr) = run_captured(&args);
+            if mode.len() == stills.len() && flag == "--report-md" {
+                // Stills alone have no markdown report to write.
+                continue;
+            }
+            assert_eq!(code, 2, "{flag}: {stderr}");
+            assert!(stderr.contains("report"), "{stderr}");
+            let body: serde_json::Value =
+                serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("{err}: {stdout}"));
+            assert_eq!(body["exit_code"], 2, "{body}");
+            assert_eq!(body["ok"], false, "{body}");
+        }
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap_or_else(|err| panic!("{err}"))
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with("-tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]

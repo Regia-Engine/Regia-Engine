@@ -3,8 +3,8 @@
 //! [`crate::upload_with_backend`] sends this plan to a filesystem backend or a test fake.
 //!
 //! Groups are chunks (`*.tar.zst`), then any other payload, then manifests. Manifests are
-//! `manifest-*` JSON and TSV, `release-chunks.json`, `release-chunks.tsv`, and `*.sha256`
-//! sidecars. Empty groups are omitted. The hosting CLI is driven from this plan.
+//! `manifest-*` JSON and TSV, `release-chunks.json`, `release-chunks.tsv`, and the
+//! `*.sha256` and `*.json.sig` sidecars. Empty groups are omitted. The hosting CLI is driven from this plan.
 //!
 //! Retry counts, the publish gate, and the stable-size check are pure. They do not sleep
 //! and they do not read a clock. A size change restarts the equal-sample counter.
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::ChunkError;
+use crate::glob::{self, Folders};
 
 /// JSON `schema` of [`UploadPlan`].
 pub const UPLOAD_PLAN_SCHEMA: u32 = 1;
@@ -166,7 +167,7 @@ pub fn is_manifest_name(name: &str) -> bool {
     if name == "release-chunks.json" || name == "release-chunks.tsv" || name == "release-chunks.json.sha256" {
         return true;
     }
-    if name.ends_with(".sha256") {
+    if name.ends_with(".sha256") || name.ends_with(crate::RELEASE_SIGNATURE_SUFFIX) {
         return true;
     }
     name.strip_prefix("manifest-")
@@ -180,7 +181,7 @@ pub fn publish_gate_ok(path: Option<&Path>) -> bool {
     let Some(path) = path else {
         return false;
     };
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = regia_core::regular_file::read_to_string(path) else {
         return false;
     };
     text.lines().any(|line| line.trim() == "OK")
@@ -193,7 +194,7 @@ pub fn publish_gate_ok(path: Option<&Path>) -> bool {
 ///
 /// `plan_invalid` when the file cannot be read, the JSON is malformed, or no asset is listed.
 pub fn load_manifest_assets(path: &Path) -> Result<Vec<String>, ChunkError> {
-    let text = fs::read_to_string(path).map_err(|err| {
+    let text = regia_core::regular_file::read_to_string(path).map_err(|err| {
         ChunkError::new(
             "plan_invalid",
             format!("cannot read manifest {}: {err}", path.display()),
@@ -537,8 +538,8 @@ fn parse_plan_group(raw: &toml::Value, index: usize) -> Result<PlanGroup, ChunkE
     })
 }
 
-/// Expand glob patterns under `base`. `*` does not cross `/`. `**` does. `?` is one
-/// non-slash character. Matches are files only, sorted within each pattern, and de-duplicated.
+/// Expand glob patterns under `base`. `*` does not cross `/`. `**` does, and `**/` is zero or
+/// more whole folders. `?` is one non-slash character. Matches are files only, sorted within each pattern, and de-duplicated.
 ///
 /// # Errors
 ///
@@ -567,7 +568,7 @@ pub fn expand_patterns(
             }
             let rel = entry.path().strip_prefix(base).unwrap_or(entry.path());
             let rel = rel.to_string_lossy().replace('\\', "/");
-            if glob_match(pattern, &rel) {
+            if glob::matches(pattern, &rel, Folders::Whole) {
                 matched.push(entry.path().to_path_buf());
             }
         }
@@ -589,57 +590,4 @@ pub fn expand_patterns(
         }
     }
     Ok(files)
-}
-
-fn glob_match(pattern: &str, path: &str) -> bool {
-    fn rec(pattern: &[u8], text: &[u8]) -> bool {
-        if pattern.is_empty() {
-            return text.is_empty();
-        }
-        if pattern.starts_with(b"**") {
-            let rest = if pattern.len() > 2 && pattern[2] == b'/' {
-                &pattern[3..]
-            } else {
-                &pattern[2..]
-            };
-            if rec(rest, text) {
-                return true;
-            }
-            for (index, _) in text.iter().enumerate() {
-                if rec(pattern, &text[index + 1..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if pattern[0] == b'*' {
-            let rest = &pattern[1..];
-            if rec(rest, text) {
-                return true;
-            }
-            for (index, byte) in text.iter().enumerate() {
-                if *byte == b'/' {
-                    break;
-                }
-                if rec(rest, &text[index + 1..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if text.is_empty() {
-            return false;
-        }
-        if pattern[0] == b'?' {
-            if text[0] == b'/' {
-                return false;
-            }
-            return rec(&pattern[1..], &text[1..]);
-        }
-        if pattern[0] == text[0] {
-            return rec(&pattern[1..], &text[1..]);
-        }
-        false
-    }
-    rec(pattern.as_bytes(), path.as_bytes())
 }

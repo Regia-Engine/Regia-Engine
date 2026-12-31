@@ -82,6 +82,93 @@ pub(crate) const NODES: &[BuiltinNode] = &[
         eval_ground_layer,
     ),
     BuiltinNode::in_place(
+        "density.aspect",
+        "density",
+        "Thins by the compass direction the terrain faces (downhill) at each point, by `mode`",
+        &[
+            num(
+                "min_deg",
+                T::Float,
+                "0.0",
+                0.0,
+                360.0,
+                "Range start, degrees (0 = +Z north)",
+            ),
+            num(
+                "max_deg",
+                T::Float,
+                "360.0",
+                0.0,
+                360.0,
+                "Range end, degrees (below `min_deg` wraps past 360)",
+            ),
+            num(
+                "fade_deg",
+                T::Float,
+                "10.0",
+                0.0,
+                360.0,
+                "Soft-edge width, degrees",
+            ),
+            set("invert", T::Bool, "false", "Select outside the range instead"),
+            set("mode", T::Enum(MODES), "mul", "Combine"),
+        ],
+        |_| {
+            crate::nodes::PinSpec::new(
+                vec![
+                    crate::nodes::pin_req("in", crate::nodes::POINTS),
+                    crate::nodes::pin_req("ground", crate::nodes::kind(crate::data::DataKind::Ground)),
+                ],
+                vec![crate::nodes::pin_out("out", crate::nodes::POINTS)],
+            )
+        },
+        eval_aspect,
+    ),
+    BuiltinNode::in_place(
+        "density.curvature",
+        "density",
+        "Thins by the terrain's ridge/hollow curvature at each point, by `mode`",
+        &[
+            num(
+                "radius_m",
+                T::Float,
+                "4.0",
+                0.1,
+                1000.0,
+                "Neighbourhood radius, metres",
+            ),
+            num(
+                "min",
+                T::Float,
+                "-1.0",
+                -1.0,
+                1.0,
+                "Curvature band start (-1 hollow .. 1 ridge)",
+            ),
+            num("max", T::Float, "1.0", -1.0, 1.0, "Curvature band end"),
+            num(
+                "fade",
+                T::Float,
+                "0.1",
+                0.0,
+                1.0,
+                "Soft-edge width, curvature units",
+            ),
+            set("invert", T::Bool, "false", "Select outside the band instead"),
+            set("mode", T::Enum(MODES), "mul", "Combine"),
+        ],
+        |_| {
+            crate::nodes::PinSpec::new(
+                vec![
+                    crate::nodes::pin_req("in", crate::nodes::POINTS),
+                    crate::nodes::pin_req("ground", crate::nodes::kind(crate::data::DataKind::Ground)),
+                ],
+                vec![crate::nodes::pin_out("out", crate::nodes::POINTS)],
+            )
+        },
+        eval_curvature,
+    ),
+    BuiltinNode::in_place(
         "density.facing",
         "density",
         "Thins by the angle between the point's up (or an attribute) and `dir`",
@@ -219,6 +306,79 @@ fn eval_ground_layer(
             let density = p.density.make_mut();
             for (d, q) in density.iter_mut().zip(p.position.iter()) {
                 let w = ground.layer_weight(name, q[0], q[2]).unwrap_or(0.0);
+                *d = mode.apply(*d, w);
+            }
+            item.last_written = Some("density".to_string());
+        }
+    }
+    Ok(vec![out])
+}
+
+fn eval_aspect(_: &mut NodeCtx<'_>, inputs: &mut [Bundle], s: &Settings) -> Result<Vec<Bundle>, NodeError> {
+    let (min_deg, max_deg, fade_deg) = (
+        s.f("min_deg") as f32,
+        s.f("max_deg") as f32,
+        s.f("fade_deg") as f32,
+    );
+    let invert = s.b("invert");
+    let mode = Combine::parse(s.text("mode"));
+    let ground = crate::nodes::input_items(inputs, 1)
+        .iter()
+        .find_map(|i| match &i.payload {
+            Payload::Ground(g) => Some(g.clone()),
+            _ => None,
+        });
+    let Some(ground) = ground else {
+        return Err(NodeError::new(
+            "ground_missing",
+            "`density.aspect` needs an `in.ground` input",
+        ));
+    };
+    let mut out = crate::nodes::take_input(inputs, 0);
+    for item in &mut out.0 {
+        if let Payload::Points(p) = &mut item.payload {
+            let density = p.density.make_mut();
+            for (d, q) in density.iter_mut().zip(p.position.iter()) {
+                let n = ground.normal(q[0], q[2]);
+                let slope = n[1].clamp(-1.0, 1.0).acos();
+                let aspect = regia_terrain::aspect_degrees(n[0], n[2]);
+                let w = regia_terrain::aspect_band_weight(aspect, slope, min_deg, max_deg, fade_deg, invert);
+                *d = mode.apply(*d, w);
+            }
+            item.last_written = Some("density".to_string());
+        }
+    }
+    Ok(vec![out])
+}
+
+fn eval_curvature(
+    _: &mut NodeCtx<'_>,
+    inputs: &mut [Bundle],
+    s: &Settings,
+) -> Result<Vec<Bundle>, NodeError> {
+    let radius_m = s.f("radius_m") as f32;
+    let (min, max, fade) = (s.f("min") as f32, s.f("max") as f32, s.f("fade") as f32);
+    let invert = s.b("invert");
+    let mode = Combine::parse(s.text("mode"));
+    let ground = crate::nodes::input_items(inputs, 1)
+        .iter()
+        .find_map(|i| match &i.payload {
+            Payload::Ground(g) => Some(g.clone()),
+            _ => None,
+        });
+    let Some(ground) = ground else {
+        return Err(NodeError::new(
+            "ground_missing",
+            "`density.curvature` needs an `in.ground` input",
+        ));
+    };
+    let mut out = crate::nodes::take_input(inputs, 0);
+    for item in &mut out.0 {
+        if let Payload::Points(p) = &mut item.payload {
+            let density = p.density.make_mut();
+            for (d, q) in density.iter_mut().zip(p.position.iter()) {
+                let c = ground.curvature_at(q[0], q[2], radius_m);
+                let w = regia_terrain::soft_range(c, min, max, fade, invert);
                 *d = mode.apply(*d, w);
             }
             item.last_written = Some("density".to_string());

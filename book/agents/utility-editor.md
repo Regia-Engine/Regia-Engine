@@ -86,7 +86,7 @@ different curves with different parameters (see [Choosing a navigation stack and
 | Method | Class | Params | Result |
 |---|---|---|---|
 | `editor.utility_open` | edit_scene | `path?`, `create?`, `kind?` | `{ path, kind, options, valid, issue, revision, discarded_unsaved, unknown_fields }` |
-| `editor.utility_state` | read | `samples?`, `preview?`, `ron?` | `{ path, kind, dirty, revision, valid, issue, selected, options, inputs?, selection?, seed?, description, curve_kinds, agents, live, pushed, disk_changed, disk_conflict, unknown_fields, preview?, ron? }` |
+| `editor.utility_state` | read | `samples?`, `preview?`, `ron?` | `{ path, kind, dirty, revision, valid, issue, selected, options, inputs?, selection?, seed?, description, curve_kinds, agents, live, catalogue_live, piecewise_controls, pushed, disk_changed, disk_conflict, unknown_fields, preview?, ron? }` |
 | `editor.utility_edit` | edit_scene | `ops?`, `select?`, `label?` | `{ revision, valid, issue, selected }` |
 | `editor.utility_save` | edit_scene | `path?`, `overwrite?`, `drop_unknown_fields?` | `{ path, kind, wrote }` |
 
@@ -120,7 +120,11 @@ panel draws 65). `preview` is an object of input name to raw value; the answer's
 `winner` and per option `score`, `eligible` and `considerations [{ input, raw, output }]`. `ron` adds the canonical
 text (`null` while the document is invalid). `live` is `null` until the game plays; then it is `{ entity, path,
 current_action, decisions, tick, now, matches_document, last_decision, explain }` where `last_decision` and `explain`
-are `DecisionReport`s as `ai.utility_explain` answers them.
+are `DecisionReport`s as `ai.utility_explain` answers them. `catalogue_live` is `null` for a `.utility.ron`.
+For a `.detutility.ron` it is `{ winner, options: [{ name, score, considerations: [{ input, raw, output }] }] }`,
+the catalogue explain of `preview` when that object was passed, otherwise of the panel's typed inputs (missing
+names are 0). `piecewise_controls` is `[{ option, consideration, points }]` for every `Piecewise` curve, and
+`[]` when the open file has none (including every `.detutility.ron`).
 
 ```json
 editor.utility_state {"samples": 3, "preview": {"health": 20, "threat": 90}}

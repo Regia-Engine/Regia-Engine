@@ -42,6 +42,7 @@ use regia_render::MeshSource;
 use regia_scene::prelude::Transform;
 use serde_json::{Value, json};
 
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::command::{AddComponent, CommandGroup, EditorCommand, SpawnEntities, resolve_entity};
 use crate::editor_jobs::WorkerJob;
 use crate::modeling::{ModelSelection, ModelingDocument, ModelingError, SelectMode, codes};
@@ -91,9 +92,9 @@ struct ExportState {
     pending: Option<Pending>,
     /// The scene entity the open document edits: (document identity, entity bits).
     link: Option<(u64, u64)>,
-    /// The files exports of each document created this session: (document identity, path). Autosave
-    /// writes only these.
-    created: Vec<(u64, String)>,
+    /// The files exports of each document created this session: (document identity, path, the file
+    /// as this session last wrote it). Autosave writes only these.
+    created: Vec<(u64, String, DiskBase)>,
 }
 
 fn refused(code: &str, message: impl Into<String>) -> RpcError {
@@ -497,6 +498,11 @@ fn publish(world: &mut World, pending: &Pending, triangles: usize) -> Result<Val
             (codes::INVALID_INPUT, format!("{}: {e}", pending.relative))
         }
     })?;
+    // What autosave compares the file with: the worker's bytes.
+    let written = DiskBase {
+        path: pending.out.clone(),
+        bytes: std::fs::read(&pending.temp).ok(),
+    };
     // Import-settings defaults with a new id; a `.meta` already next to the path is kept (its id
     // may be referenced). The importer creates the same sidecar when this write fails.
     if let Err(e) = regia_asset_pipeline::AssetDatabase::load_or_create_meta(&pending.out, EXPORT_IMPORTER) {
@@ -504,7 +510,7 @@ fn publish(world: &mut World, pending: &Pending, triangles: usize) -> Result<Val
     }
     let mut entity = Value::Null;
     if let Some((mut command, spawned)) = placement {
-        command.apply(world);
+        command.apply_or_unwind(world);
         crate::undo_agent::push_discrete(world, Box::new(command));
         let placed = match spawned {
             Some(guid) => crate::hierarchy_ops::guid_entity(world, guid),
@@ -523,7 +529,7 @@ fn publish(world: &mut World, pending: &Pending, triangles: usize) -> Result<Val
     world
         .get_resource_or_insert_with(ExportState::default)
         .created
-        .push((pending.document, pending.relative.clone()));
+        .push((pending.document, pending.relative.clone(), written));
     Ok(json!({
         "out": pending.relative,
         "entity": entity,
@@ -624,7 +630,8 @@ pub fn wait_for_worker(world: &mut World) {
 ///
 /// # Errors
 ///
-/// `model_invalid_input` when the mesh does not encode or the file cannot be written.
+/// `model_invalid_input` when the mesh does not encode, the file cannot be written, or it changed on
+/// disk since this session wrote it (it is left alone; an export writes a new file).
 pub fn autosave(world: &mut World) -> Result<Option<String>, RpcError> {
     let Some(doc) = world.get_resource::<ModelingDocument>() else {
         return Ok(None);
@@ -636,12 +643,18 @@ pub fn autosave(world: &mut World) -> Result<Option<String>, RpcError> {
         return Ok(None);
     };
     let identity = doc.identity();
-    let created = world
+    let created = |s: &ExportState| {
+        // The newest export of the path: an earlier one describes a file it replaced.
+        s.created
+            .iter()
+            .rposition(|(d, p, _)| *d == identity && *p == target)
+    };
+    let Some((index, base)) = world
         .get_resource::<ExportState>()
-        .is_some_and(|s| s.created.iter().any(|(d, p)| *d == identity && *p == target));
-    if !created {
+        .and_then(|s| created(s).map(|index| (index, s.created[index].2.clone())))
+    else {
         return Ok(None);
-    }
+    };
     let _span = tracing::info_span!("regia_editor::modeling_export::autosave").entered();
     let mesh = doc.mesh_arc();
     let uv_data = doc.uv_data_arc();
@@ -655,7 +668,20 @@ pub fn autosave(world: &mut World) -> Result<Option<String>, RpcError> {
         .to_owned();
     let bytes = model_glb_with_uv_channels(&name, &mesh, &uv_data.extra_channels)
         .map_err(|e| invalid(e.to_string()))?;
-    crate::atomic_write::write_atomic(&path, &bytes).map_err(|e| invalid(format!("{target}: {e}")))?;
+    let saved = save_checked(&path, Some(&base), Some(&bytes), false).map_err(|e| {
+        invalid(match e {
+            CheckedSaveError::Conflict { .. } => format!(
+                "{target} changed on disk since the last export; autosave left it alone (export the model again \
+                 to write a new file)"
+            ),
+            _ => format!("{target}: {e}"),
+        })
+    })?;
+    if let Some(mut state) = world.get_resource_mut::<ExportState>()
+        && let Some(entry) = state.created.get_mut(index)
+    {
+        entry.2 = saved.base;
+    }
     if let Some(mut doc) = world.get_resource_mut::<ModelingDocument>()
         && doc.identity() == identity
         && Arc::ptr_eq(&doc.mesh_arc(), &mesh)
@@ -2408,6 +2434,36 @@ mod tests {
         let st = status(world).expect("status");
         assert_eq!(st["entity"], Value::Null);
         assert_eq!(st["has_uvs"], false);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An exported file changed on disk since this session wrote it is not replaced by the
+    /// autosave; the document stays dirty.
+    #[test]
+    fn model_autosave_keeps_an_export_changed_on_disk() {
+        let root = regia_test_utils::unique_temp_dir("model_autosave_changed");
+        let mut app = app(&root);
+        let world = app.world_mut();
+        new_method(world, &json!({ "seed": "box" })).expect("model_new");
+        export_and_finish(world, json!({ "out": "assets/models/auto.glb" }));
+        let file = root.join("assets/models/auto.glb");
+        for _ in 0..2 {
+            delete_one_face(world);
+            assert!(
+                autosave(world)
+                    .expect("the file is as this session wrote it")
+                    .is_some()
+            );
+        }
+        delete_one_face(world);
+        std::fs::write(&file, b"another tool's model").expect("outside change");
+        let err = autosave(world).expect_err("the file changed on disk");
+        assert!(err.message.contains("changed on disk"), "{}", err.message);
+        assert_eq!(std::fs::read(&file).expect("file"), b"another tool's model");
+        assert_eq!(status(world).expect("status")["dirty"], true);
+        std::fs::remove_file(&file).expect("outside delete");
+        autosave(world).expect_err("the file is gone");
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

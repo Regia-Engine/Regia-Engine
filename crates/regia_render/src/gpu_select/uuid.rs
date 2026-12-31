@@ -85,7 +85,7 @@ pub(super) fn resolve_uuid(uuid: &str) -> Result<String, UuidError> {
 }
 
 fn query_nvidia_smi(uuid: &str) -> Result<String, UuidError> {
-    let mut command = std::process::Command::new("nvidia-smi");
+    let mut command = regia_core::program::command("nvidia-smi");
     command.args(["--query-gpu=uuid,pci.bus_id", "--format=csv,noheader"]);
     let output = command_output(&mut command, SMI_DEADLINE)?;
     resolve_csv(uuid, &output)

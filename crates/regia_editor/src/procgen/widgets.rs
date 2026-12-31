@@ -254,10 +254,32 @@ pub fn asset_choices(world: &World, search: &str) -> Vec<String> {
 pub(crate) struct WidgetDrafts {
     asset_search: std::collections::BTreeMap<(u32, String), String>,
     new_name: std::collections::BTreeMap<(u32, String), String>,
+    /// The text being typed into a field, by `(node, setting, entry)`.
+    text: std::collections::BTreeMap<(u32, String, usize), String>,
     /// The curve key being dragged: `(node, setting, index)`.
     dragging: Option<(u32, String, usize)>,
     /// The keyboard list of each curve setting's keys (KI-AU-012).
     curve_lists: std::collections::BTreeMap<(u32, String), crate::canvas_keys::ListKeys>,
+}
+
+/// A text field over `current`. What is typed is kept in `drafts` while the field has the focus and
+/// answered once when it is left (Enter or a click elsewhere); Escape drops it.
+fn text_field(
+    ui: &mut egui::Ui,
+    drafts: &mut std::collections::BTreeMap<(u32, String, usize), String>,
+    key: (u32, String, usize),
+    current: &str,
+    width: f32,
+) -> Option<String> {
+    let mut text = drafts.get(&key).cloned().unwrap_or_else(|| current.to_string());
+    let response = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(width));
+    if response.has_focus() {
+        drafts.insert(key, text);
+        return None;
+    }
+    drafts.remove(&key);
+    let done = response.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+    (done && text != current).then_some(text)
 }
 
 fn drag_numbers(ui: &mut egui::Ui, values: &mut [f64], lo: f64, hi: f64) -> bool {
@@ -545,22 +567,18 @@ pub(crate) fn setting_ui(
             curve_ui(ui, &keys, (node, desc.name), drafts).map(|k| curve_value(&k))
         }
         WidgetKind::Asset => {
-            let mut text = current.as_text().unwrap_or("").to_string();
+            let text = current.as_text().unwrap_or("");
             let mut out = None;
             ui.vertical(|ui| {
-                if ui
-                    .add(egui::TextEdit::singleline(&mut text).desired_width(160.0))
-                    .lost_focus()
-                    && Some(text.as_str()) != current.as_text()
-                {
-                    out = Some(SettingValue::Str(text.clone()));
-                }
+                let field = (node, desc.name.to_string(), 0);
+                out = text_field(ui, &mut drafts.text, field, text, 160.0).map(SettingValue::Str);
                 let search = drafts.asset_search.entry(key.clone()).or_default();
                 egui::ComboBox::from_id_salt(("procgen-asset", node, desc.name))
                     .selected_text(tr!("ed-procgen-pick", "Pick…"))
                     .show_ui(ui, |ui| {
                         ui.add(
-                            egui::TextEdit::singleline(search).hint_text(tr!("ed-procgen-search", "search")),
+                            crate::controls::floor_singleline(ui, search)
+                                .hint_text(tr!("ed-procgen-search", "search")),
                         );
                         // Listed only while the list is open (a project walk).
                         for path in asset_choices(world, search) {
@@ -573,9 +591,9 @@ pub(crate) fn setting_ui(
             out
         }
         WidgetKind::Name => {
-            let mut text = current.as_text().unwrap_or("").to_string();
-            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(140.0));
-            (r.lost_focus() && Some(text.as_str()) != current.as_text()).then_some(SettingValue::Str(text))
+            let text = current.as_text().unwrap_or("");
+            let field = (node, desc.name.to_string(), 0);
+            text_field(ui, &mut drafts.text, field, text, 140.0).map(SettingValue::Str)
         }
         WidgetKind::NameList => {
             let mut names = name_list(current).unwrap_or_default();
@@ -584,26 +602,32 @@ pub(crate) fn setting_ui(
                 let mut remove = None;
                 for (i, n) in names.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(n).desired_width(120.0))
-                            .lost_focus();
-                        if ui.small_button("×").clicked() {
+                        let field = (node, desc.name.to_string(), i);
+                        if let Some(text) = text_field(ui, &mut drafts.text, field, n, 120.0) {
+                            *n = text;
+                            changed = true;
+                        }
+                        if ui.add(crate::controls::floor_button(ui, "×")).clicked() {
                             remove = Some(i);
                         }
                     });
                 }
                 if let Some(i) = remove {
                     names.remove(i);
+                    // The entries after it move up: a kept text would land on another one.
+                    drafts
+                        .text
+                        .retain(|(n, setting, _), _| *n != node || setting != desc.name);
                     changed = true;
                 }
                 ui.horizontal(|ui| {
                     let draft = drafts.new_name.entry(key.clone()).or_default();
                     ui.add(
-                        egui::TextEdit::singleline(draft)
+                        crate::controls::floor_singleline(ui, draft)
                             .hint_text(tr!("ed-procgen-add-2", "add"))
                             .desired_width(120.0),
                     );
-                    if ui.small_button("+").clicked() && !draft.is_empty() {
+                    if ui.add(crate::controls::floor_button(ui, "+")).clicked() && !draft.is_empty() {
                         names.push(std::mem::take(draft));
                         changed = true;
                     }
@@ -620,7 +644,7 @@ pub(crate) fn setting_ui(
                 egui::Color32::from_rgb(230, 80, 70)
             };
             let r = crate::a11y_audit::name(
-                ui.add(egui::TextEdit::singleline(text_draft).text_color(color)),
+                ui.add(crate::controls::floor_singleline(ui, text_draft).text_color(color)),
                 egui::WidgetType::TextEdit,
                 desc.name,
             );
@@ -729,5 +753,74 @@ mod tests {
         );
         let next = next.expect("Right moved the key");
         assert!((next[1][0] - 0.51).abs() < 1e-9, "{next:?}");
+    }
+
+    /// Types `typed` over the first field of a `ty` setting holding `current`, one frame per event,
+    /// and returns every value the widget answered.
+    fn type_over(ty: SettingType, current: &SettingValue, typed: &str) -> Vec<SettingValue> {
+        use crate::canvas_keys::test_input::{frame, key, text};
+        use egui::{Key, Modifiers};
+        let desc = SettingDesc {
+            name: "field",
+            ty,
+            default: "None",
+            min: None,
+            max: None,
+            doc: "",
+        };
+        let world = World::new();
+        let ctx = egui::Context::default();
+        let mut drafts = WidgetDrafts::default();
+        let mut text_draft = String::new();
+        let mut out = Vec::new();
+        let mut steps = vec![
+            vec![],
+            vec![key(Key::Tab, Modifiers::NONE)],
+            vec![],
+            vec![key(Key::A, Modifiers::COMMAND)],
+        ];
+        steps.extend(typed.chars().map(|c| vec![text(&c.to_string())]));
+        steps.push(vec![]);
+        let before_enter = steps.len();
+        steps.extend([vec![key(Key::Enter, Modifiers::NONE)], vec![], vec![]]);
+        for (i, events) in steps.into_iter().enumerate() {
+            frame(&ctx, [400.0, 400.0], events, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    out.extend(setting_ui(
+                        ui,
+                        &world,
+                        7,
+                        &desc,
+                        current,
+                        &mut drafts,
+                        &mut text_draft,
+                    ));
+                });
+            });
+            if i < before_enter {
+                assert!(out.is_empty(), "nothing is written while typing: {out:?}");
+            }
+        }
+        out
+    }
+
+    /// The text fields of asset, name, selector and name list settings keep what is typed until
+    /// Enter and then answer it once.
+    #[test]
+    fn text_settings_keep_the_typed_text_and_commit_it_once() {
+        let old = SettingValue::Str("old".into());
+        for ty in [SettingType::Asset, SettingType::Name, SettingType::Selector] {
+            assert_eq!(
+                type_over(ty, &old, "rock"),
+                vec![SettingValue::Str("rock".into())],
+                "{ty:?}"
+            );
+            assert!(type_over(ty, &old, "old").is_empty(), "{ty:?}: unchanged text");
+        }
+        let names = name_list_value(&["one".to_string(), "two".to_string()]);
+        assert_eq!(
+            type_over(SettingType::NameList, &names, "six"),
+            vec![name_list_value(&["six".to_string(), "two".to_string()])]
+        );
     }
 }

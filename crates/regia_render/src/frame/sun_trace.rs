@@ -15,17 +15,20 @@ use crate::hwrt::casters::{
 };
 use crate::hwrt::sun_trace::{
     RAY_OFFSET_M, RAY_OFFSET_PER_M, SCREEN_STEPS, SUN_TRACE_FORMAT, SunTraceUniform, sun_ray_length,
-    sun_trace_groups, sun_trace_pipeline,
+    sun_trace_groups, sun_trace_mask_pipeline, sun_trace_pipeline,
 };
 use crate::hwrt::{
-    AccelBuildStats, AccelError, AccelInstance, AccelMesh, FrameTraceSupport, GpuAccel, GpuAccelMesh,
-    RtShadowRequest, ShadowBvh, ShadowFallbackScene, SunShadowSelection, SunShadowVariant,
+    AccelBuildStats, AccelError, AccelInstance, AccelMesh, BlasGeometry, CutoutMaskTier, FrameTraceSupport,
+    GpuAccel, GpuAccelMesh, GpuRtHitBuffers, GpuRtMeshSource, RtHitBindings, RtHitBufferLimits,
+    RtHitInstanceDesc, RtHitMeshDesc, RtShadowRequest, RtVertexFormat, ShadowBvh, ShadowFallbackScene,
+    SunShadowSelection, SunShadowVariant, build_hit_attribute_plan, cutout_mask_tier,
     frame_sun_shadow_selection,
 };
 use crate::hwrt::{SceneChange, SceneSignature, classify_scene_change};
 use crate::lab_frame::ALPHA_MASK;
 use crate::{RenderDevice, RenderError, TrackedDevice};
 
+mod mask;
 mod scene;
 
 /// What the last main-view frame did about the sun's shadows ([`FrameRenderer::sun_trace_report`],
@@ -88,6 +91,13 @@ struct TraceTarget {
     sampled: wgpu::TextureView,
 }
 
+/// The trace's bind groups. `masks` is the albedo array, and only the mask pipeline has one.
+#[derive(Clone)]
+struct TraceBinds {
+    scene: wgpu::BindGroup,
+    masks: Option<wgpu::BindGroup>,
+}
+
 /// The trace's state in the renderer.
 #[derive(Default)]
 pub(super) struct SunTraceState {
@@ -95,6 +105,8 @@ pub(super) struct SunTraceState {
     /// Whether the last main-view frame's variant writes the visibility texture.
     applied: bool,
     accel: Option<GpuAccel>,
+    hit_buffers: Option<GpuRtHitBuffers>,
+    material_sync: Vec<u32>,
     bvh: Option<ShadowFallbackScene>,
     /// The variant and casters the traced scene was built from.
     scene_hash: Option<(SunShadowVariant, SceneSignature)>,
@@ -117,7 +129,25 @@ pub(super) struct SunTraceState {
     target: Option<TraceTarget>,
     params: Option<wgpu::Buffer>,
     param_bytes: Vec<u8>,
-    bg_cache: crate::bind_cache::BindCache<(wgpu::TextureView, wgpu::TextureView, u64, SunShadowVariant)>,
+    /// Depth, visibility, scene epoch, variant, and the mask-table epoch (0 is the fixed shader).
+    bg_cache: crate::bind_cache::BindCache<
+        (wgpu::TextureView, wgpu::TextureView, u64, SunShadowVariant, u64),
+        TraceBinds,
+    >,
+    /// Mask table for the binding-array tier. Absent on the fixed coverage path.
+    mask: Option<mask::MaskScene>,
+    /// Compiled when the device can sample the mask array. Not the shared pipeline cache:
+    /// a failed compile must not poison the fixed shader.
+    mask_pipeline: Option<crate::hwrt::sun_trace::SunTracePipeline>,
+    /// `mask_pipeline` compiled. The split runs only after this is set.
+    mask_pipeline_ready: bool,
+    /// The mask shader failed validation on this device. Later frames stay on fixed coverage.
+    mask_shader_failed: bool,
+    /// Bumps when a new mask table is installed. 0 while the fixed shader is bound.
+    mask_epoch: u64,
+    /// Device backend from the frame that records the trace. Absent until that frame calls
+    /// `note_mask_backend`. The tier decision reads it; a refit does not.
+    mask_backend: Option<wgpu::Backend>,
 }
 
 /// Whether `draw` is in the traced scene. Skinned, morphed and vertex-animated draws have no
@@ -155,15 +185,21 @@ fn scene_signature(
     draws: &[Draw],
     meshes: &crate::key_hash::KeyMap<u64, MeshEntry>,
     extra: &scene::ExtraCasters,
+    fingerprints: Option<&std::collections::HashMap<u64, u64>>,
 ) -> SceneSignature {
     let mut builder = SignatureBuilder::new();
     // Ray queries and the software walk both any-hit a masked caster (ADR-4557).
+    // A non-zero albedo fingerprint in the flags makes a texture edit a rebuild, not a refit.
     let masked = variant.traces_rays();
     for draw in draws {
         let flags = if traced_caster(draw) {
             0
         } else if masked && masked_caster(draw) {
-            1
+            let fp = fingerprints
+                .and_then(|map| map.get(&draw.material))
+                .copied()
+                .unwrap_or(0);
+            if fp == 0 { 1 } else { 1u64 | (fp << 8) }
         } else {
             continue;
         };
@@ -181,36 +217,54 @@ fn accel_mesh_is_new(seen: &mut std::collections::HashSet<u64>, key: u64, compar
     seen.insert(key)
 }
 
+/// Whether a mesh can feed both a BLAS build and the global RT hit-attribute copies: its upload is
+/// static and both buffers allow BLAS input and copies out. The instances, the cutout mask table
+/// and the hit records all use this test, so they always agree on the instance order.
+pub(super) fn mesh_buildable(inputs: &SunTraceInputs<'_>, mesh: u64) -> bool {
+    let required = wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC;
+    inputs.meshes.get(&mesh).is_some_and(|entry| {
+        entry.static_bound && entry.vb.usage().contains(required) && entry.ib.usage().contains(required)
+    })
+}
+
 /// The ray-query scene's instances in signature order: the draws' casters whose mesh can feed a
 /// build (masked ones as the coverage proxy), then the extra casters; and the meshes drawn masked.
+///
+/// Each opaque instance (scene draw or extra caster) receives a dense 1-based `custom_data`
+/// indexing `RtHitRecord` (ADR-16043, ADR-16679). Masked instances keep `coverage_custom_data`.
 fn accel_instances(
     inputs: &SunTraceInputs<'_>,
     extra: &scene::ExtraCasters,
     instances: &mut Vec<AccelInstance>,
+    mut hit_instances: Option<&mut Vec<RtHitInstanceDesc>>,
 ) -> std::collections::HashSet<u64> {
-    // A mesh without the usage (a compute-skinning twin's buffer) cannot feed a build.
-    let buildable = |draw: &Draw| {
-        inputs.meshes.get(&draw.mesh).is_some_and(|entry| {
-            entry.static_bound
-                && entry.vb.usage().contains(wgpu::BufferUsages::BLAS_INPUT)
-                && entry.ib.usage().contains(wgpu::BufferUsages::BLAS_INPUT)
-        })
-    };
     instances.clear();
+    if let Some(hit) = hit_instances.as_deref_mut() {
+        hit.clear();
+    }
     let mut masked = std::collections::HashSet::new();
+    let mut next_custom_data: u32 = 1;
     for (draw_index, draw) in inputs.draws.iter().enumerate() {
         let opaque = traced_caster(draw);
-        if !(opaque || masked_caster(draw)) || !buildable(draw) {
+        if !(opaque || masked_caster(draw)) || !mesh_buildable(inputs, draw.mesh) {
             continue;
         }
         if opaque {
+            let custom_data = next_custom_data;
+            next_custom_data = next_custom_data.saturating_add(1);
             instances.push(AccelInstance {
                 mesh: draw.mesh,
                 transform: draw.model,
-                // ReSTIR GI reads this as the draw's material-table index + 1 (ADR-3349).
-                custom_data: (draw_index + 1) as u32,
+                custom_data,
                 mask: OPAQUE_INSTANCE_MASK,
             });
+            if let Some(hit) = hit_instances.as_deref_mut() {
+                hit.push(RtHitInstanceDesc {
+                    mesh_key: draw.mesh,
+                    material_index: (draw_index + 1) as u32,
+                    traceable: true,
+                });
+            }
         } else {
             masked.insert(draw.mesh);
             instances.push(AccelInstance {
@@ -221,8 +275,94 @@ fn accel_instances(
             });
         }
     }
-    extra.accel_instances(instances);
+    extra.accel_instances(&mut next_custom_data, instances, hit_instances);
     masked
+}
+
+/// Cloned handles for the mask bind group. Taken before the bind-group cache is borrowed.
+struct MaskBind {
+    views: Vec<wgpu::TextureView>,
+    records: wgpu::Buffer,
+    uvs: wgpu::Buffer,
+    primitive_map: wgpu::Buffer,
+}
+
+/// Geometries of one split masked mesh, borrowing the mask table's index buffers.
+struct SplitView<'a> {
+    key: u64,
+    generation_xor: u64,
+    index_count: u32,
+    geos: Vec<BlasGeometry<'a>>,
+}
+
+/// Opaque geometry first, then the mixed remainder. Empty classes are left out.
+fn split_views(scene: Option<&mask::MaskScene>) -> Vec<SplitView<'_>> {
+    let Some(scene) = scene else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for split in &scene.splits {
+        let mut geos = Vec::new();
+        if let Some(buffer) = &split.opaque_ib
+            && split.opaque_index_count > 0
+        {
+            geos.push(BlasGeometry {
+                index_buffer: buffer,
+                first_index: 0,
+                index_count: split.opaque_index_count,
+                opaque: true,
+            });
+        }
+        if let Some(buffer) = &split.mixed_ib
+            && split.mixed_index_count > 0
+        {
+            geos.push(BlasGeometry {
+                index_buffer: buffer,
+                first_index: 0,
+                index_count: split.mixed_index_count,
+                opaque: false,
+            });
+        }
+        if geos.is_empty() {
+            continue;
+        }
+        let index_count = geos
+            .iter()
+            .fold(0u32, |sum, geom| sum.saturating_add(geom.index_count));
+        out.push(SplitView {
+            key: split.key,
+            generation_xor: split.generation_xor,
+            index_count,
+            geos,
+        });
+    }
+    out
+}
+
+/// Shared vertex-source key for deduplicating counted LOD variants and dithered twins that share
+/// an identical vertex buffer range in the global RT vertex buffer.
+fn mesh_vertex_dedup_key(
+    meshes: &crate::key_hash::KeyMap<u64, MeshEntry>,
+    key: u64,
+    entry: &MeshEntry,
+) -> Option<u64> {
+    let same_vb = |other: &MeshEntry| {
+        other.vb == entry.vb
+            && other.base_vertex == entry.base_vertex
+            && other.vertex_bytes == entry.vertex_bytes
+    };
+    if let Some((base, _)) = crate::asset_upload::counted_base_key(key)
+        && meshes.get(&base).is_some_and(same_vb)
+    {
+        return Some(base);
+    }
+    if entry.dithered {
+        let base = key ^ super::LOD_DITHER_MESH_TAG;
+        if meshes.get(&base).is_some_and(same_vb) {
+            return Some(base);
+        }
+    }
+    Some(key)
 }
 
 /// The key the draw list gives the `index`th submitted mesh.
@@ -322,13 +462,27 @@ impl SunTraceState {
         encoder: &mut wgpu::CommandEncoder,
         inputs: &SunTraceInputs<'_>,
     ) -> bool {
-        let hash = scene_signature(inputs.variant, inputs.draws, inputs.meshes, &self.extra);
+        let mask_fingerprints = (inputs.variant == SunShadowVariant::RayQuery && self.mask_pipeline_ready)
+            .then(|| {
+                let _span = tracing::info_span!("cutout_mask_fingerprint").entered();
+                mask::fingerprints(inputs)
+            });
+        let hash = scene_signature(
+            inputs.variant,
+            inputs.draws,
+            inputs.meshes,
+            &self.extra,
+            mask_fingerprints.as_ref(),
+        );
         let previous = self
             .scene_hash
             .filter(|(variant, _)| *variant == inputs.variant)
             .map(|(_, signature)| signature);
         let change = classify_scene_change(previous, hash);
         if change == SceneChange::Unchanged {
+            if inputs.variant == SunShadowVariant::RayQuery {
+                self.sync_hit_material_indices(queue, inputs);
+            }
             return true;
         }
         let _span = tracing::info_span!(
@@ -343,12 +497,13 @@ impl SunTraceState {
             && let Some(accel) = self.accel.as_mut()
         {
             // The refit path reuses the kept list, so moving casters allocate nothing per frame.
-            accel_instances(inputs, &self.extra, &mut self.refit_instances);
+            accel_instances(inputs, &self.extra, &mut self.refit_instances, None);
             match accel.refit(encoder, &self.refit_instances) {
                 Ok(stats) => {
                     self.report.accel = stats;
                     self.report.tlas_refits += 1;
                     self.scene_hash = Some((inputs.variant, hash));
+                    self.sync_hit_material_indices(queue, inputs);
                     return true;
                 }
                 Err(crate::hwrt::AccelError::RefitShape) => {}
@@ -372,7 +527,9 @@ impl SunTraceState {
             self.report.skipped_masked = 0;
         }
         let built = match inputs.variant {
-            SunShadowVariant::RayQuery => self.build_accel(d, encoder, inputs),
+            SunShadowVariant::RayQuery => {
+                self.build_accel(d, queue, encoder, inputs, mask_fingerprints.as_ref())
+            }
             SunShadowVariant::ComputeFallback => self.build_bvh(d, queue, inputs),
             SunShadowVariant::ShadowMap | SunShadowVariant::ScreenTrace => Ok(()),
         };
@@ -400,40 +557,83 @@ impl SunTraceState {
         false
     }
 
+    /// Keeps `RtHitRecord::material_index` aligned with `inputs.draws` on steady/refit frames if
+    /// non-caster draws shifted draw indices. Writes nothing when unchanged.
+    fn sync_hit_material_indices(
+        &mut self,
+        queue: &crate::device::TrackedQueue,
+        inputs: &SunTraceInputs<'_>,
+    ) {
+        let Some(hit_buffers) = self.hit_buffers.as_mut() else {
+            return;
+        };
+        self.material_sync.clear();
+        for (draw_index, draw) in inputs.draws.iter().enumerate() {
+            if traced_caster(draw) && mesh_buildable(inputs, draw.mesh) {
+                self.material_sync.push((draw_index + 1) as u32);
+            }
+        }
+        let extra_count = self.extra.uploaded_instance_count();
+        self.material_sync
+            .resize(self.material_sync.len() + extra_count, 0);
+        hit_buffers.sync_material_indices_tracked(queue, &self.material_sync);
+    }
+
     fn build_accel(
         &mut self,
         d: &TrackedDevice,
+        queue: &crate::device::TrackedQueue,
         encoder: &mut wgpu::CommandEncoder,
         inputs: &SunTraceInputs<'_>,
+        fingerprints: Option<&std::collections::HashMap<u64, u64>>,
     ) -> Result<(), &'static str> {
-        let accel = match self.accel.as_mut() {
+        let mut accel = match self.accel.take() {
             Some(accel) => accel,
-            None => {
-                let accel = GpuAccel::new(d).map_err(|e: AccelError| e.code())?;
-                self.accel.insert(accel)
-            }
+            None => GpuAccel::new(d).map_err(|e: AccelError| e.code())?,
         };
         self.extra.upload(d);
         let mut instances = Vec::new();
-        let masked = accel_instances(inputs, &self.extra, &mut instances);
+        let mut hit_instances = Vec::new();
+        let masked = accel_instances(inputs, &self.extra, &mut instances, Some(&mut hit_instances));
+        let old_content = self.mask.as_ref().map(|scene| scene.content);
+        let (mask_scene, retired) = if self.mask_pipeline_ready {
+            let previous = self.mask.take();
+            let empty = std::collections::HashMap::new();
+            let fps = fingerprints.unwrap_or(&empty);
+            mask::prepare_swap(d, queue, inputs, &instances, fps, previous)
+        } else {
+            (None, self.mask.take())
+        };
+        let splits = split_views(mask_scene.as_ref());
         let mut meshes: Vec<AccelMesh> = Vec::new();
         let mut buffers: Vec<GpuAccelMesh<'_>> = Vec::new();
+        let mut hit_meshes: Vec<RtHitMeshDesc> = Vec::new();
+        let mut hit_sources: Vec<GpuRtMeshSource<'_>> = Vec::new();
         let mut seen_meshes = std::collections::HashSet::new();
         let mut mesh_compares = 0u64;
         for (key, entry) in inputs.meshes.iter().filter(|(_, entry)| entry.static_bound) {
+            let vertex_count = (entry.vertex_bytes / std::mem::size_of::<LabVertex>()) as u32;
             let mesh = AccelMesh {
                 key: *key,
                 generation: entry.generation,
-                vertex_count: (entry.vertex_bytes / std::mem::size_of::<LabVertex>()) as u32,
+                vertex_count,
                 index_count: entry.index_count,
             };
             meshes.push(mesh);
-            // The masked twin: the same buffers, built non-opaque (only when an instance uses it).
+            // The masked twin. A split replaces its index count and generation; otherwise the
+            // same buffers are built non-opaque.
             if masked.contains(key) {
-                meshes.push(AccelMesh {
-                    key: key ^ MASKED_CASTER_TAG,
-                    ..mesh
-                });
+                let twin = key ^ MASKED_CASTER_TAG;
+                if let Some(split) = splits.iter().find(|split| split.key == twin) {
+                    meshes.push(AccelMesh {
+                        key: twin,
+                        generation: entry.generation ^ split.generation_xor,
+                        vertex_count,
+                        index_count: split.index_count,
+                    });
+                } else {
+                    meshes.push(AccelMesh { key: twin, ..mesh });
+                }
             }
         }
         for instance in &instances {
@@ -447,22 +647,85 @@ impl SunTraceState {
                 continue;
             }
             if let Some(entry) = inputs.meshes.get(&draw_key) {
-                buffers.push(GpuAccelMesh {
-                    key: instance.mesh,
-                    vertex_buffer: &entry.vb,
-                    first_vertex: entry.base_vertex as u32,
-                    vertex_stride: std::mem::size_of::<LabVertex>() as u64,
-                    index_buffer: Some(&entry.ib),
-                    first_index: entry.first_index,
-                    opaque,
-                });
+                if let Some(split) = splits.iter().find(|split| split.key == instance.mesh) {
+                    buffers.push(GpuAccelMesh {
+                        key: instance.mesh,
+                        vertex_buffer: &entry.vb,
+                        first_vertex: entry.base_vertex as u32,
+                        vertex_stride: std::mem::size_of::<LabVertex>() as u64,
+                        index_buffer: split.geos.first().map(|geom| geom.index_buffer),
+                        first_index: 0,
+                        opaque: false,
+                        geometries: &split.geos,
+                    });
+                } else {
+                    buffers.push(GpuAccelMesh {
+                        key: instance.mesh,
+                        vertex_buffer: &entry.vb,
+                        first_vertex: entry.base_vertex as u32,
+                        vertex_stride: std::mem::size_of::<LabVertex>() as u64,
+                        index_buffer: Some(&entry.ib),
+                        first_index: entry.first_index,
+                        opaque,
+                        geometries: &[],
+                    });
+                }
+                if opaque
+                    && entry.vb.usage().contains(wgpu::BufferUsages::COPY_SRC)
+                    && entry.ib.usage().contains(wgpu::BufferUsages::COPY_SRC)
+                {
+                    hit_meshes.push(RtHitMeshDesc {
+                        key: instance.mesh,
+                        vertex_dedup_key: mesh_vertex_dedup_key(inputs.meshes, draw_key, entry),
+                        vertex_count: (entry.vertex_bytes / std::mem::size_of::<LabVertex>()) as u32,
+                        index_count: entry.index_count,
+                        vertex_stride_bytes: RtVertexFormat::LabVertex.default_stride_bytes(),
+                        format: RtVertexFormat::LabVertex,
+                    });
+                    hit_sources.push(GpuRtMeshSource {
+                        key: instance.mesh,
+                        vertex_buffer: &entry.vb,
+                        first_vertex: entry.base_vertex as u32,
+                        index_buffer: Some(&entry.ib),
+                        first_index: entry.first_index,
+                    });
+                }
             }
         }
         self.extra.accel_meshes(&mut meshes, &mut buffers);
-        let stats = accel
-            .build(d, encoder, &meshes, &buffers, &instances)
-            .map_err(|e| e.code())?;
-        if stats.tlas_recreated {
+        self.extra.hit_meshes(&mut hit_meshes, &mut hit_sources);
+        let hit_limits = RtHitBufferLimits::from_wgpu(&d.limits());
+        // Nothing is built when the hit plan is refused: the hit records and the structure must
+        // describe the same instances.
+        let built = build_hit_attribute_plan(&hit_meshes, &hit_instances, &hit_limits)
+            .map_err(|e| e.code())
+            .and_then(|hit_plan| {
+                let hit_buffers = self.hit_buffers.get_or_insert_with(|| GpuRtHitBuffers::new(d));
+                let hit_reallocated =
+                    hit_buffers.apply_plan_tracked(d, queue, encoder, &hit_plan, &hit_sources, &hit_limits);
+                accel
+                    .build(d, encoder, &meshes, &buffers, &instances)
+                    .map(|stats| (stats, hit_reallocated))
+                    .map_err(|e| e.code())
+            });
+        // `buffers` and `splits` borrow `mask_scene`, `hit_sources` borrows `self`. Drop them before
+        // the scene is stored or restored.
+        drop(buffers);
+        drop(hit_sources);
+        drop(splits);
+        drop(meshes);
+        self.accel = Some(accel);
+        let (stats, hit_reallocated) = match built {
+            Ok(built) => built,
+            Err(e) => {
+                // The previous structure was not replaced, so it still names the retired buffers.
+                self.mask = retired.or(mask_scene);
+                return Err(e);
+            }
+        };
+        self.install_mask(old_content, mask_scene);
+        drop(retired);
+        if stats.tlas_recreated || hit_reallocated {
             self.scene_epoch += 1;
         }
         self.report.casters = stats.instances as u32;
@@ -475,6 +738,19 @@ impl SunTraceState {
         self.report.shared_casters = self.extra.shared;
         self.report.set_casters = self.extra.sets;
         Ok(())
+    }
+
+    /// Stores `scene` and bumps `mask_epoch` when its content hash changed.
+    fn install_mask(&mut self, old_content: Option<u64>, scene: Option<mask::MaskScene>) {
+        let new_content = scene.as_ref().map(|installed| installed.content);
+        if new_content != old_content {
+            self.mask_epoch = if new_content.is_some() {
+                self.mask_epoch.wrapping_add(1).max(1)
+            } else {
+                0
+            };
+        }
+        self.mask = scene;
     }
 
     fn build_bvh(
@@ -537,6 +813,54 @@ impl SunTraceState {
         Ok(())
     }
 
+    /// Remembers the device backend so `record` can choose the mask tier.
+    pub(super) fn note_mask_backend(&mut self, backend: wgpu::Backend) {
+        self.mask_backend = Some(backend);
+    }
+
+    /// Compiles the mask pipeline once, when this device's tier can bind the array.
+    /// A refusal sticks: later frames keep the fixed coverage shader.
+    fn ensure_mask_pipeline(&mut self, d: &TrackedDevice, backend: wgpu::Backend) {
+        if self.mask_pipeline_ready || self.mask_shader_failed {
+            return;
+        }
+        if cutout_mask_tier(d.features(), &d.limits(), backend) != CutoutMaskTier::BindingArray {
+            return;
+        }
+        match sun_trace_mask_pipeline(d) {
+            Ok(pipe) => {
+                self.mask_pipeline = Some(pipe);
+                self.mask_pipeline_ready = true;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "regia_render",
+                    %err,
+                    "sun trace: the mask shader was refused; masked casters keep the coverage hash"
+                );
+                self.mask_shader_failed = true;
+            }
+        }
+    }
+
+    /// Storage buffers for a mask table that samples an albedo. The texture array is a second
+    /// bind group (ADR-16439). `None` keeps the fixed shader.
+    fn mask_bindings(&self) -> Option<MaskBind> {
+        let scene = self.mask.as_ref()?;
+        if !self.mask_pipeline_ready
+            || !scene.samples
+            || scene.views.len() != crate::hwrt::CUTOUT_MASK_CAPACITY as usize
+        {
+            return None;
+        }
+        Some(MaskBind {
+            views: scene.views.clone(),
+            records: scene.records.clone()?,
+            uvs: scene.uvs.clone()?,
+            primitive_map: scene.primitive_map.clone()?,
+        })
+    }
+
     /// Records the trace over the frame's depth: the scene when it changed, then the pass. A
     /// refused scene traces through the depth buffer this frame (a frame must fill the texture
     /// it binds) and hands over to the shadow map from the next.
@@ -551,12 +875,26 @@ impl SunTraceState {
     ) -> Result<(), RenderError> {
         let _span = tracing::info_span!("sun_shadow_trace", variant = inputs.variant.as_str()).entered();
         let _crumb = crate::breadcrumbs::frame_pass("sun_shadow_trace");
+        if inputs.variant == SunShadowVariant::RayQuery
+            && let Some(backend) = self.mask_backend
+        {
+            self.ensure_mask_pipeline(d, backend);
+        }
         let variant = if self.update_scene(d, queue, encoder, inputs) {
             inputs.variant
         } else {
             SunShadowVariant::ScreenTrace
         };
-        let pipe = sun_trace_pipeline(d, shared, variant)?;
+        let mask_bind = self.mask_bindings();
+        let (pipe, use_mask) = if variant == SunShadowVariant::RayQuery
+            && mask_bind.is_some()
+            && let Some(pipe) = self.mask_pipeline.clone()
+            && pipe.mask_layout.is_some()
+        {
+            (pipe, true)
+        } else {
+            (sun_trace_pipeline(d, shared, variant)?, false)
+        };
         let Some(target) = self.target.as_ref() else {
             return Err(RenderError::Shader("sun trace target missing".into()));
         };
@@ -596,12 +934,19 @@ impl SunTraceState {
         );
         let tlas = self.accel.as_ref().and_then(GpuAccel::tlas);
         let bvh = self.bvh.as_ref();
-        let bg = self.bg_cache.get_or_insert_with(
+        let mask_epoch = if use_mask { self.mask_epoch } else { 0 };
+        // `TextureViewArray` borrows a slice of references, not the owned views.
+        let mask_view_refs: Vec<&wgpu::TextureView> = match mask_bind.as_ref() {
+            Some(mask) if use_mask => mask.views.iter().collect(),
+            _ => Vec::new(),
+        };
+        let binds = self.bg_cache.get_or_insert_with(
             (
                 inputs.depth_view.clone(),
                 target.storage.clone(),
                 self.scene_epoch,
                 variant,
+                mask_epoch,
             ),
             || {
                 let mut entries = vec![
@@ -626,6 +971,20 @@ impl SunTraceState {
                                 resource: tlas.as_binding(),
                             });
                         }
+                        if use_mask && let Some(mask) = mask_bind.as_ref() {
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: mask.records.as_entire_binding(),
+                            });
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: mask.uvs.as_entire_binding(),
+                            });
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: mask.primitive_map.as_entire_binding(),
+                            });
+                        }
                     }
                     SunShadowVariant::ComputeFallback => {
                         if let Some((nodes, triangles)) = bvh.map(ShadowFallbackScene::buffers) {
@@ -641,11 +1000,26 @@ impl SunTraceState {
                     }
                     SunShadowVariant::ShadowMap | SunShadowVariant::ScreenTrace => {}
                 }
-                d.create_bind_group(&wgpu::BindGroupDescriptor {
+                let scene = d.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("sun trace"),
                     layout: &pipe.layout,
                     entries: &entries,
-                })
+                });
+                let masks = if use_mask {
+                    pipe.mask_layout.as_ref().map(|layout| {
+                        d.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("sun trace mask textures"),
+                            layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureViewArray(&mask_view_refs),
+                            }],
+                        })
+                    })
+                } else {
+                    None
+                };
+                TraceBinds { scene, masks }
             },
         );
         let (groups_x, groups_y) = sun_trace_groups(inputs.size.0.max(1), inputs.size.1.max(1));
@@ -654,29 +1028,32 @@ impl SunTraceState {
             timestamp_writes: None,
         });
         pass.set_pipeline(&pipe.pipeline);
-        pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(0, &binds.scene, &[]);
+        if let Some(masks) = binds.masks.as_ref() {
+            pass.set_bind_group(1, masks, &[]);
+        }
         pass.dispatch_workgroups(groups_x, groups_y, 1);
         drop(pass);
         self.report.traces += 1;
         Ok(())
     }
 
-    /// Builds or refits the same traced scene for ReSTIR GI without writing the sun's visibility
-    /// target or changing its variant selection. `None` means GI must keep the probe fallback.
+    /// Builds or refits the same traced scene and global RT hit-attribute buffers for ReSTIR GI
+    /// and RT reflections without writing the sun's visibility target or changing its variant
+    /// selection. `None` means the caller must keep its fallback.
     pub(super) fn restir_scene(
         &mut self,
         d: &TrackedDevice,
         queue: &crate::device::TrackedQueue,
         encoder: &mut wgpu::CommandEncoder,
         inputs: &SunTraceInputs<'_>,
-    ) -> Option<(&wgpu::Tlas, u64)> {
+    ) -> Option<(&wgpu::Tlas, RtHitBindings<'_>, u64)> {
         if !self.update_scene(d, queue, encoder, inputs) {
             return None;
         }
-        self.accel
-            .as_ref()
-            .and_then(GpuAccel::tlas)
-            .map(|tlas| (tlas, self.scene_epoch))
+        let tlas = self.accel.as_ref().and_then(GpuAccel::tlas)?;
+        let hit_buffers = self.hit_buffers.as_ref()?;
+        Some((tlas, hit_buffers.bindings(), self.scene_epoch))
     }
 }
 
@@ -694,10 +1071,8 @@ impl FrameRenderer {
             self.frame_forward_tier(scene.quality.forward_lite) == crate::forward_lite::ForwardLite::Off;
         let request = scene.quality.sun_shadow_trace;
         // The shared draw builds its trace casters while the sun or ReSTIR GI traces scene geometry.
-        let gi_wants = scene.quality.restir_gi
-            && d.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && d.features()
-                .contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN);
+        let gi_wants =
+            scene.quality.restir_gi && d.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         // Ray-traced reflections trace the same scene (ADR-10115).
         let gi_wants = gi_wants || self.rt_reflections.wants_tlas(d.features());
         let wants_casters = matches!(request, RtShadowRequest::On | RtShadowRequest::Compute) || gi_wants;
@@ -792,9 +1167,14 @@ impl FrameRenderer {
                 .shared_draw
                 .as_ref()
                 .is_some_and(|draw| !draw.takes_traced_sun()),
+            // Bent light is followed through the opaque maps, so glass caustics keep them drawn.
             missing_casters: draws.iter().any(|draw| {
                 draw.shadow.casts_sun()
-                    && (!draw.rigid || draw.joint_count > 0 || draw.morphed || draw.graph_vertex)
+                    && (!draw.rigid
+                        || draw.joint_count > 0
+                        || draw.morphed
+                        || draw.graph_vertex
+                        || (draw.caustic && super::glass_caustics::wanted(&scene.quality)))
             }),
             fog_cascade: outdoor.then(|| super::fog_cascade_index(csm, views) as u8),
         };
@@ -906,6 +1286,8 @@ impl FrameRenderer {
         asked += pipes.mask.warm_sun_twins(d, groups);
         asked += pipes.lightmap.warm_sun_twins(d, groups);
         asked += pipes.film.warm_sun_twins(d, groups);
+        asked += pipes.weathering.warm_sun_twins(d, groups);
+        asked += pipes.detail_uv1.warm_sun_twins(d, &pipes.forward_layout);
         if crate::gpu_driven::IndirectStrategy::select(&device.capabilities).uses_gpu_objects() {
             let keys: Vec<PipelineKey> = pipes.sets.keys().copied().collect();
             let frame_module = self.culler.forward_sun_rt();

@@ -23,7 +23,7 @@ use regia_world_geom::column_floor::{
 use regia_world_geom::compat::ground::{
     CompatFloorQuery, HULL_FIT_M, SampleFloorTunnels, sample_floor_with_tunnels,
 };
-use regia_world_geom::compat::hover_ground::{GroundDelta, sample_move_floor_with_rule};
+use regia_world_geom::compat::hover_ground::{GroundDelta, sample_move_floor, sample_move_floor_with_rule};
 use regia_world_geom::compat::layout::MouthHole;
 use regia_world_geom::compat::mesh::{
     TunnelCollisionMesh, TunnelFaceKind, TunnelTriangle, synthetic_building_decks, synthetic_four_decks,
@@ -764,6 +764,69 @@ fn column_floor_ground_rule_raw_grid_lands_on_the_surface_over_the_passage() {
         ColumnFloorParams::compat_fixture().ground_rule,
         GroundRule::RawGrid
     );
+}
+
+/// The layered compat preset rides the floor level [`sample_move_floor`] (the game's own moving
+/// floor) picks, with passages armed and off, on the seeded multi-level scenes. The raw-grid preset
+/// answers the outdoor ground on part of the same points, so the rule is what is under test.
+#[test]
+fn column_floor_layered_fixture_matches_the_moving_floor_on_every_level() {
+    let params = ColumnFloorParams::compat_layered_fixture();
+    assert_eq!(
+        params,
+        ColumnFloorParams {
+            ground_rule: GroundRule::Layered,
+            ..ColumnFloorParams::compat_fixture()
+        }
+    );
+    let (mut on_a_level, mut raw_differs) = (0u32, 0u32);
+    for seed in 0..SCENES {
+        let sc = scene(seed);
+        let t = Some(&sc.terrain);
+        let mesh = params.build_mesh(sc.triangles.clone(), t);
+        let game_mesh = TunnelCollisionMesh::new(sc.triangles.clone()).welded(t);
+        let armed: TunnelsState = TunnelsState::with_mesh(true, game_mesh.clone());
+        let disarmed: TunnelsState = TunnelsState::with_mesh(false, game_mesh);
+        let props = SkylightProps(&sc.terrain);
+        let floor = make(t, Some(&mesh), params, &props, &sc.craters);
+        let no_mesh = make(t, None, params, &props, &sc.craters);
+        let raw = make(
+            t,
+            Some(&mesh),
+            ColumnFloorParams::compat_fixture(),
+            &props,
+            &sc.craters,
+        );
+        let mut rng = Lcg(seed ^ 0x3C3C_C3C3);
+        for i in 0..1_000 {
+            let (x, z, y) = (
+                rng.range(-66.0, 66.0),
+                rng.range(-66.0, 66.0),
+                rng.range(-26.0, 16.0),
+            );
+            let want = sample_move_floor(t, &armed, &sc.craters, x, z, y);
+            let got = floor.move_floor_y([x, z], y);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "seed {seed} query {i} at ({x}, {y}, {z}): {got} for {want}"
+            );
+            let outdoor = sample_move_floor(t, &disarmed, &sc.craters, x, z, y);
+            assert_eq!(
+                no_mesh.move_floor_y([x, z], y).to_bits(),
+                outdoor.to_bits(),
+                "no mesh, seed {seed} query {i} at ({x}, {y}, {z})"
+            );
+            assert_eq!(raw.move_floor_y([x, z], y).to_bits(), outdoor.to_bits());
+            on_a_level += u32::from(want.to_bits() != outdoor.to_bits());
+            raw_differs += u32::from(raw.move_floor_y([x, z], y).to_bits() != want.to_bits());
+        }
+    }
+    assert!(
+        on_a_level > 500,
+        "only {on_a_level} points off the outdoor ground"
+    );
+    assert_eq!(raw_differs, on_a_level);
 }
 
 #[test]

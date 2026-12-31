@@ -21,9 +21,9 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::ecs::message::{MessageCursor, Messages};
 use regia_ecs::prelude::{ChildOf, Entity};
 use regia_physics::{
-    ActiveEvents, BodyKind, CharacterBody, Collider, ColliderShape, CollisionEnded, CollisionStarted,
-    ExternalImpulse, Joint, JointKind, JointMotorConfig, JointNoContacts, PhysicsPlugin, PhysicsSettings,
-    PhysicsWorld, RigidBody, RigidBodyHandle, Teleport, TriggerEnter, TriggerExit, Velocity,
+    ActiveEvents, BodyHandle, BodyKind, BodySnapshot, CharacterBody, Collider, ColliderShape, CollisionEnded,
+    CollisionStarted, ExternalImpulse, Joint, JointKind, JointMotorConfig, JointNoContacts, PhysicsPlugin,
+    PhysicsSettings, PhysicsWorld, RigidBody, Teleport, TriggerEnter, TriggerExit, Velocity,
 };
 use regia_scene::Transform;
 
@@ -102,22 +102,17 @@ fn rotation_of(app: &App, entity: Entity) -> Quat {
     app.world().get::<Transform>(entity).expect("transform").rotation
 }
 
-/// The rapier body behind an entity.
-fn rapier_body(app: &App, entity: Entity) -> &rapier3d::dynamics::RigidBody {
-    let handle = app
-        .world()
-        .get::<RigidBodyHandle>(entity)
-        .expect("body handle")
-        .to_handle();
+/// Snapshot of the physics body behind an entity.
+fn body_snapshot(app: &App, entity: Entity) -> BodySnapshot {
+    let handle = *app.world().get::<BodyHandle>(entity).expect("body handle");
     app.world()
         .resource::<PhysicsWorld>()
-        .bodies
-        .get(handle)
-        .expect("rapier body")
+        .body_snapshot(handle)
+        .expect("body")
 }
 
 fn is_sleeping(app: &App, entity: Entity) -> bool {
-    rapier_body(app, entity).is_sleeping()
+    body_snapshot(app, entity).sleeping
 }
 
 /// The world position of a local anchor on a root body.
@@ -230,10 +225,7 @@ fn ccd_turned_on_at_runtime_takes_effect() {
         world.get_mut::<Velocity>(shot).expect("velocity").linear = Vec3::new(BULLET_SPEED, 0.0, 0.0);
     }
     steps(&mut app, 30);
-    assert!(
-        rapier_body(&app, shot).is_ccd_enabled(),
-        "the flag reached rapier"
-    );
+    assert!(body_snapshot(&app, shot).ccd, "the flag reached rapier");
     let x = translation_of(&app, shot).x;
     assert!(x < 0.0, "the runtime CCD switch stops the bullet: x={x}");
 }
@@ -389,7 +381,7 @@ fn velocity_write_wakes_a_sleeping_box() {
     app.update();
     assert!(!is_sleeping(&app, crate_box), "the write woke it");
     // The stepped pose: the rendered `Transform` is interpolated and trails by one step.
-    let y = rapier_body(&app, crate_box).translation().y;
+    let y = body_snapshot(&app, crate_box).translation.y;
     assert!(y > 0.53, "and it moved up this step: y={y}");
 }
 
@@ -403,7 +395,7 @@ fn impulse_wakes_a_sleeping_box() {
     });
     app.update();
     assert!(!is_sleeping(&app, crate_box), "the impulse woke it");
-    let y = rapier_body(&app, crate_box).translation().y;
+    let y = body_snapshot(&app, crate_box).translation.y;
     assert!(y > 0.53, "and it moved up this step: y={y}");
 }
 
@@ -543,7 +535,7 @@ fn body_switched_to_kinematic_follows_its_transform_then_falls_when_dynamic_agai
         (t - Vec3::new(3.0, 2.0, 0.0)).length() < 1e-4,
         "the carried prop keeps its gameplay Transform: {t}"
     );
-    let body = rapier_body(&app, prop).translation();
+    let body = body_snapshot(&app, prop).translation;
     assert!(
         (body.x - 3.0).abs() < 1e-3 && (body.y - 2.0).abs() < 1e-3,
         "and the rapier body followed it: {body:?}"
@@ -577,7 +569,7 @@ fn teleported_kinematic_body_still_follows_its_transform() {
     steps(&mut app, 3);
     let t = translation_of(&app, mover);
     assert!((t.x - 6.0).abs() < 1e-4, "the Transform still drives it: {t}");
-    let body = rapier_body(&app, mover).translation();
+    let body = body_snapshot(&app, mover).translation;
     assert!((body.x - 6.0).abs() < 1e-3, "rapier followed: {body:?}");
 }
 
@@ -835,7 +827,7 @@ fn twenty_link_chain_swings_without_coming_apart() {
     // A link that came off would leave a gap of half a metre or more.
     assert!(worst < 0.1, "links stay pinned together: worst gap {worst} m");
     assert_eq!(
-        app.world().resource::<PhysicsWorld>().impulse_joints.len(),
+        app.world().resource::<PhysicsWorld>().joint_count(),
         20,
         "every joint is intact"
     );
@@ -1080,14 +1072,14 @@ fn despawning_a_middle_link_drops_its_joints_and_frees_the_tail() {
     let mut app = physics_app();
     let joints = hanging_chain(&mut app, Vec3::new(0.0, 5.0, 0.0), 3, |_| 1.0);
     steps(&mut app, 30);
-    assert_eq!(app.world().resource::<PhysicsWorld>().impulse_joints.len(), 3);
+    assert_eq!(app.world().resource::<PhysicsWorld>().joint_count(), 3);
     let middle = joints[1].0;
     let tail = joints[2].1;
     let tail_y = translation_of(&app, tail).y;
     app.world_mut().entity_mut(middle).despawn();
     steps(&mut app, 30);
     assert_eq!(
-        app.world().resource::<PhysicsWorld>().impulse_joints.len(),
+        app.world().resource::<PhysicsWorld>().joint_count(),
         1,
         "only the anchor → first link joint is left"
     );

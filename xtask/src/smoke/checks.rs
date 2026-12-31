@@ -7,9 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder, RigidBodyType};
-use rapier3d::geometry::ColliderBuilder;
-use rapier3d::math::Vector;
 use regia_animation::components::spawn_skeleton;
 use regia_animation::ik::{IkChain, solve_two_bone};
 use regia_animation::physics_blend::{PhysicsPoseBlend, blend_physics_pose};
@@ -1365,68 +1362,31 @@ fn input_app() -> App {
     app
 }
 
-fn driven_world(vx: f32) -> (PhysicsWorld, rapier3d::dynamics::RigidBodyHandle) {
+fn driven_world(vx: f32) -> (PhysicsWorld, regia_physics::BodyHandle) {
     let mut world = PhysicsWorld::default();
-    // A collider-less body has zero mass, so Rapier’s gravity force (`mass * g`) is zero
-    // and the translation never changes. The extra kilogram plus a ball matches the
-    // debris step, which does fall.
-    let body = RigidBodyBuilder::new(RigidBodyType::Dynamic)
-        .translation(Vector::new(0.0, 10.0, 0.0))
-        .linvel(Vector::new(vx, 0.0, 0.0))
-        .additional_mass(1.0)
-        .can_sleep(false)
-        .build();
-    let handle = world.bodies.insert(body);
-    let collider = ColliderBuilder::ball(0.25).build();
-    let PhysicsWorld {
-        ref mut bodies,
-        ref mut colliders,
-        ..
-    } = world;
-    colliders.insert_with_parent(collider, handle, bodies);
+    // A collider-less body has zero mass, so gravity force (`mass * g`) is zero and the
+    // translation never changes. The extra kilogram plus a ball matches the debris step, which
+    // does fall.
+    let handle = world.spawn_body(
+        &regia_physics::BodyDescriptor::dynamic()
+            .with_translation(Vec3::new(0.0, 10.0, 0.0))
+            .with_linear_velocity(Vec3::new(vx, 0.0, 0.0))
+            .with_additional_mass(1.0)
+            .with_can_sleep(false),
+    );
+    world.spawn_collider(&regia_physics::ColliderDescriptor::ball(0.25), Some(handle));
     (world, handle)
 }
 
-fn step_world(world: &mut (PhysicsWorld, rapier3d::dynamics::RigidBodyHandle)) {
-    let params = IntegrationParameters {
-        dt: 1.0 / 60.0,
-        ..IntegrationParameters::default()
-    };
-    let gravity = Vector::new(0.0, -3.71, 0.0);
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = &mut world.0;
+fn step_world(world: &mut (PhysicsWorld, regia_physics::BodyHandle)) {
+    let gravity = Vec3::new(0.0, -3.71, 0.0);
     for _ in 0..60 {
-        pipeline.step(
-            gravity,
-            &params,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
+        world.0.step_simulation(gravity, 1.0 / 60.0);
     }
 }
 
-fn translation(world: &(PhysicsWorld, rapier3d::dynamics::RigidBodyHandle)) -> (f32, f32, f32) {
-    let t = world.0.bodies[world.1].translation();
+fn translation(world: &(PhysicsWorld, regia_physics::BodyHandle)) -> (f32, f32, f32) {
+    let (t, _) = world.0.body_pose(world.1).expect("body");
     (t.x, t.y, t.z)
 }
 

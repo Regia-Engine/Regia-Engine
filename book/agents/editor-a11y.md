@@ -17,7 +17,7 @@ panels, windows, fields and the resting, pressed and open control fills (needs 4
 for text), Signal as link and active text, the inverted selection, every status color; and the
 control outline, the keyboard focus ring, the selection block and the play-session tints (needs
 3:1, the AA ratio for a control's boundary and graphical objects). The pair list is the PiercingXX
-UI kit's contrast check ported onto the editor tokens (ADR-8585, 83 rows; the first 18 are the
+UI kit's contrast check ported onto the editor tokens (ADR-8585, 86 rows; the first 18 are the
 November 2026 audit's rows, same names). Without `theme` it measures the active editor theme;
 `default` (Piercing Graphite), `amoled-night`, `paper`, `high-contrast`, `regia-dark` and
 `regia-light` (also written `ui:regia-dark`, ...) measure that theme whatever is active. Every
@@ -36,7 +36,7 @@ Answer:
 }
 ```
 
-(two of the 83 rows shown). `fg` is the stored color as `#rrggbbaa`, premultiplied as egui
+(two of the 86 rows shown). `fg` is the stored color as `#rrggbbaa`, premultiplied as egui
 keeps it; a translucent foreground is measured as drawn over `bg`. `pair` names the theme tokens
 (`text`, `muted`, `widgets.button_text`, `accents.error_text`, ...) of a `.theme` file or
 `editor.set_theme`'s `tokens` ([Editor theme](theme.md)), so a theme author can fix a failing

@@ -86,9 +86,11 @@ pub fn control_id(control: PromptControl) -> &'static str {
             GamepadButton::Start => "start",
             GamepadButton::Select => "select",
             GamepadButton::Mode => "mode",
+            GamepadButton::Raw(_) => "raw_button",
         },
         PromptControl::Stick(Stick::Left) => "left_stick",
         PromptControl::Stick(Stick::Right) => "right_stick",
+        PromptControl::Axis(GamepadAxis::Raw(_)) => "raw_axis",
         PromptControl::Axis(_) => "dpad",
     }
 }

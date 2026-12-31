@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 
 use serde::Deserialize;
 
+use crate::bt_bridge::{BT_PREFIX, BT_SUFFIX};
+use crate::state_tree::MAX_INCLUDES;
 use crate::state_tree::{
     Condition, Fallback, IncludeDef, Literal, MAX_CONDITION_DEPTH, MAX_INCLUDE_DEPTH, MAX_STATES,
     STATE_TREE_FORMAT_VERSION, STATE_TREE_MIN_FORMAT_VERSION, Selection, StateDef, StateTree, StateTreeDef,
@@ -41,10 +43,10 @@ pub enum StSeverity {
 /// with an empty name is `states/#<index>`.
 ///
 /// Error codes: `unsupported_version`, `empty_tree`, `too_many_states`, `empty_name`,
-/// `duplicate_name`, `missing_root`, `missing_child`, `missing_target`, `multiple_parents`,
+/// `duplicate_name`, `bad_behavior_tree`, `missing_root`, `missing_child`, `missing_target`, `multiple_parents`,
 /// `unreachable_state`, `empty_task`, `unknown_task`, `no_next_sibling`, `parent_of_root`,
 /// `hold_on_event`, `bad_value`, `condition_too_deep`, `bad_include`, `include_missing`,
-/// `include_invalid`, `include_cycle`, `include_depth`, and, for anything the compiler refuses
+/// `include_invalid`, `include_cycle`, `include_depth`, `include_limit`, and, for anything the compiler refuses
 /// that the checks above missed, the compiler's own reason. Warning codes: `empty_selection`
 /// (a `Utility` or `Weighted` state with no children).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -190,8 +192,10 @@ pub fn validate(def: &StateTreeDef, options: ValidateOptions<'_>) -> Vec<StIssue
     structure_issues(checked, options.registry, &unresolved_prefixes, &mut issues);
     ambient_issues(def, options.registry, &mut issues);
     // A last pass through the compiler catches anything the checks above do not know about; it
-    // needs the registry (otherwise every task would be unknown).
+    // needs the registry (otherwise every task would be unknown), and the loader when a task is a
+    // behavior tree file.
     if is_valid(&issues)
+        && (options.load.is_some() || !runs_behavior_tree(checked))
         && let Some(registry) = options.registry
     {
         let none = |_: &str| None::<String>;
@@ -207,6 +211,14 @@ pub fn validate(def: &StateTreeDef, options: ValidateOptions<'_>) -> Vec<StIssue
         }
     }
     issues
+}
+
+/// Whether a task of `def` is a behavior tree file.
+fn runs_behavior_tree(def: &StateTreeDef) -> bool {
+    def.ambient
+        .iter()
+        .chain(def.states.iter().flat_map(|s| &s.tasks))
+        .any(|task| task.starts_with(BT_PREFIX))
 }
 
 /// Include checks, following each include through the loader. Returns whether every include
@@ -241,23 +253,28 @@ fn include_issues(def: &StateTreeDef, options: ValidateOptions<'_>, issues: &mut
         return ok && def.includes.is_empty();
     };
     let mut stack: Vec<String> = options.self_path.map(str::to_string).into_iter().collect();
+    let mut followed = 0;
     for (i, include) in def.includes.iter().enumerate() {
         if include.path.is_empty() {
             continue;
         }
-        if let Err((code, message)) = follow_include(include, load, &mut stack, 1) {
+        if let Err((code, message)) = follow_include(include, load, &mut stack, &mut followed, 1) {
             issues.push(StIssue::error(code, format!("includes/{i}"), message));
             ok = false;
+            if code == "include_limit" {
+                break;
+            }
         }
     }
     ok
 }
 
-/// Follows one include and everything it includes. `depth` counts the include being followed.
+/// Follows one include and everything it includes. `followed` counts them for the whole definition.
 fn follow_include(
     include: &IncludeDef,
     load: &dyn Fn(&str) -> Option<String>,
     stack: &mut Vec<String>,
+    followed: &mut usize,
     depth: usize,
 ) -> Result<(), (&'static str, String)> {
     if stack.contains(&include.path) {
@@ -281,6 +298,13 @@ fn follow_include(
             ),
         ));
     }
+    if *followed >= MAX_INCLUDES {
+        return Err((
+            "include_limit",
+            format!("the includes expand to more than {MAX_INCLUDES} files"),
+        ));
+    }
+    *followed += 1;
     let text = load(&include.path).ok_or_else(|| {
         (
             "include_missing",
@@ -297,7 +321,7 @@ fn follow_include(
     let result = inner
         .includes
         .iter()
-        .try_for_each(|next| follow_include(next, load, stack, depth + 1));
+        .try_for_each(|next| follow_include(next, load, stack, followed, depth + 1));
     stack.pop();
     result
 }
@@ -331,6 +355,16 @@ fn condition_finite(c: &Condition) -> bool {
 fn task_issue(task: &str, path: String, registry: Option<&BtTaskRegistry>, issues: &mut Vec<StIssue>) {
     if task.is_empty() {
         issues.push(StIssue::error("empty_task", path, "a task path is empty".into()));
+    } else if let Some(asset) = task.strip_prefix(BT_PREFIX) {
+        // A behavior tree file, which the compile pass loads.
+        let asset = asset.trim();
+        if asset.is_empty() || !asset.ends_with(BT_SUFFIX) {
+            issues.push(StIssue::error(
+                "bad_behavior_tree",
+                path,
+                format!("the task {task:?} must be bt:<path>.bt.ron"),
+            ));
+        }
     } else if let Some(registry) = registry
         && registry.construct(task).is_none()
     {

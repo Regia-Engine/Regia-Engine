@@ -30,7 +30,7 @@ use regia_core::id::Guid;
 use regia_core::math::Vec3;
 use regia_ecs::reflect::{AppTypeRegistry, TypeRegistry};
 use regia_physics::PhysicsPlugin;
-use regia_physics::components::{ColliderHandle, RigidBodyHandle};
+use regia_physics::components::{BodyHandle, ColliderHandle};
 use regia_scene::ScenePlugin;
 use regia_scene::Transform;
 use regia_scene::components::{EntityGuid, GiMobility, LightmapSurface};
@@ -247,8 +247,8 @@ fn check_members(
     let mut guids: BTreeSet<u128> = BTreeSet::new();
     let mut bodies_now: HashMap<u128, [f64; 3]> = HashMap::new();
     let world = app.world_mut();
-    let mut members = world.query::<(&EntityGuid, &Transform, &CellMember, Option<&RigidBodyHandle>)>();
-    let mut handles: Vec<(u128, Vec3, RigidBodyHandle)> = Vec::new();
+    let mut members = world.query::<(&EntityGuid, &Transform, &CellMember, Option<&BodyHandle>)>();
+    let mut handles: Vec<(u128, Vec3, BodyHandle)> = Vec::new();
     for (guid, transform, member, body) in members.iter(world) {
         let id = guid.0.as_u128();
         assert!(guids.insert(id), "{at}: guid {} is in the world twice", guid.0);
@@ -307,21 +307,20 @@ fn check_members(
     }
     let physics = world.resource::<regia_physics::PhysicsWorld>();
     for (id, local, handle) in handles {
-        let Some(body) = physics.bodies.get(handle.to_handle()) else {
+        let Some((p, _)) = physics.body_pose(handle) else {
             continue;
         };
-        let p = body.translation();
         // The bodies drop 3.5 m onto the flat ground at y 0 and rest on it (radius 0.5).
         if p.y < 0.0 {
             let fixed: Vec<String> = physics
-                .colliders
-                .iter()
-                .filter(|(_, c)| {
-                    c.parent()
-                        .and_then(|b| physics.bodies.get(b))
-                        .is_none_or(|b| !b.is_dynamic())
+                .collider_handles()
+                .into_iter()
+                .filter(|&c| {
+                    physics
+                        .collider_parent(c)
+                        .is_none_or(|b| !physics.body_is_dynamic(b))
                 })
-                .map(|(_, c)| format!("{:?} {:?}", c.shape().shape_type(), c.compute_aabb()))
+                .filter_map(|c| physics.collider_aabb(c).map(|aabb| format!("{aabb:?}")))
                 .collect();
             panic!(
                 "{at}: body {id:032x} fell through the ground: physics ({}, {}, {}), world {:?}, origin cell \
@@ -331,10 +330,10 @@ fn check_members(
                 p.z,
                 origin.to_world([p.x, p.y, p.z]),
                 origin.0.cell(),
-                physics.colliders.len()
+                physics.collider_count()
             );
         }
-        let gap = Vec3::new(p.x, p.y, p.z).distance(local);
+        let gap = p.distance(local);
         assert!(
             gap < BODY_TOLERANCE_M,
             "{at}: body {id:032x}: Transform {local} vs physics ({}, {}, {}), {gap} m apart",
@@ -372,11 +371,11 @@ fn check_members(
     seen.ground_collider = fixed.iter().any(|(id, ..)| *id == ground);
     let physics = world.resource::<regia_physics::PhysicsWorld>();
     for (id, local, handle) in fixed {
-        let Some(collider) = physics.colliders.get(handle.to_handle()) else {
+        let Some(collider) = physics.collider_snapshot(handle) else {
             panic!("{at}: static collider {id:032x} has a handle but no physics collider");
         };
-        let p = collider.translation();
-        let gap = Vec3::new(p.x, p.y, p.z).distance(local);
+        let p = collider.translation;
+        let gap = p.distance(local);
         assert!(
             gap < 1.0e-3,
             "{at}: static collider {id:032x}: Transform {local} vs physics ({}, {}, {}), {gap} m apart",

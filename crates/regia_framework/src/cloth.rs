@@ -39,6 +39,8 @@
 //! loads the cooked asset ([`load_cloth_asset`], [`load_soft_asset`]) into a [`ClothSim`] /
 //! [`SoftSim`] and follows hot reloads.
 
+pub mod garment;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -587,6 +589,34 @@ pub struct ClothTear {
     pub step: u64,
 }
 
+/// A stress-guided remesh fracture split executed on a [`ClothSim`] or
+/// [`GarmentSim`](garment::GarmentSim) (spec 55 § 2.5, ADR-17299).
+#[derive(Message, Debug, Clone, Copy, PartialEq)]
+pub struct ClothRemeshTear {
+    /// The cloth or garment entity that tore.
+    pub entity: Entity,
+    /// The solver's fixed-step count when the split occurred.
+    pub step: u64,
+    /// Original particle index that was split.
+    pub vertex: usize,
+    /// Newly created duplicate particle placed on the negative side of the fracture plane.
+    pub duplicate_vertex: usize,
+    /// World-space position of the fracture vertex at the moment of splitting.
+    pub position: Vec3,
+    /// Unit crack propagation direction in world space (orthogonal to `stress_normal`).
+    pub direction: Vec3,
+    /// Unit maximum principal tensile stress direction (the fracture plane normal).
+    pub stress_normal: Vec3,
+    /// Peak principal stretch ratio among incident triangles that triggered the split.
+    pub principal_stretch: f32,
+    /// Number of triangles bisected across their interior by this split.
+    pub triangles_split: u32,
+    /// Total particles created by this split.
+    pub added_particles: u32,
+    /// Solver topology revision immediately after this split.
+    pub topology_version: u64,
+}
+
 /// Per-instance glue state (internal; never saved).
 #[derive(Component, Clone, Debug, Default)]
 pub struct ClothGlueState {
@@ -690,10 +720,12 @@ impl Plugin for ClothGluePlugin {
         regia_ecs::spawn_order::track_spawn_order::<ClothBodyProxy>(app.world_mut());
         regia_ecs::spawn_order::track_spawn_order::<Camera>(app.world_mut());
         register_cloth_types(app);
+        garment::build(app);
         app.init_resource::<ClothBudget>()
             .add_message::<ClothStateChanged>()
             .add_message::<ClothTeleported>()
             .add_message::<ClothTear>()
+            .add_message::<ClothRemeshTear>()
             .add_systems(Update, resolve_cloth_sources)
             .add_systems(
                 FixedUpdate,
@@ -712,7 +744,12 @@ impl Plugin for ClothGluePlugin {
             )
             .add_systems(
                 FixedUpdate,
-                (collect_cloth_output, emit_cloth_messages, apply_cloth_reaction)
+                (
+                    collect_cloth_output,
+                    emit_cloth_messages,
+                    emit_cloth_remesh_tears,
+                    apply_cloth_reaction,
+                )
                     .chain()
                     .after(regia_physics::cloth::soft::step_soft_set)
                     .after(regia_physics::cloth::step_cloth_set),
@@ -732,7 +769,9 @@ pub fn register_cloth_types(app: &mut App) {
     app.register_type::<ClothSimSource>()
         .register_type::<SoftSimSource>()
         .register_type::<ClothBodyProxy>()
-        .register_type::<ProxyShape>();
+        .register_type::<ProxyShape>()
+        .register_type::<garment::GarmentSimSource>()
+        .register_type::<garment::GarmentSolverSetting>();
 }
 
 /// `ClothBudget { max_particles_per_step }` (spec 55 § 2.9): 8,192 on every target. The budget
@@ -1402,6 +1441,13 @@ fn convex_hull_planes(points: &[Vec3]) -> Option<Vec<(Vec3, f32)>> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static HEIGHTFIELD_CELLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1779,6 +1825,109 @@ fn shape_cookie(shape: &ColliderShape) -> u64 {
     }
 }
 
+/// The snapshot of the rigid world around `bounds` grown by a margin, or [`SnapshotBuild::Reuse`] when
+/// nothing there changed since the last one of `state`.
+fn build_snapshot(
+    queries: &WorldQueries,
+    rigid: &SnapshotQueries,
+    (layer, margin): (&str, f32),
+    bounds: Option<(Vec3, Vec3)>,
+    state: &mut ClothGlueState,
+) -> Option<SnapshotBuild> {
+    let (colliders, bodies, parents, collider_order) = rigid;
+    let (lo, hi) = bounds?;
+    let _span = debug_span!("cloth_snapshot").entered();
+    let (lo, hi) = (lo - Vec3::splat(margin), hi + Vec3::splat(margin));
+    let center = (lo + hi) * 0.5;
+    let half = ((hi - lo) * 0.5).max(Vec3::splat(1e-3));
+    let mut filter = QueryFilter::new().exclude_sensors();
+    if let Some(index) = queries.layers.and_then(|l| l.index_of(layer)) {
+        filter = filter.from_layer(CollisionLayer::new(index));
+    }
+    let hits = queries.overlap_aabb(lo, hi, filter);
+    let mut stamps = Vec::with_capacity(hits.len());
+    let mut seen: Vec<(Entity, Option<Entity>)> = Vec::with_capacity(hits.len());
+    let mut changed = false;
+    for entity in hits {
+        let Ok((collider, transform)) = colliders.get(entity) else {
+            continue;
+        };
+        // The collider component, not the transform: propagation rewrites `GlobalTransform`
+        // every frame even when the pose is the same.
+        changed |= collider.is_changed();
+        let body = collider_body(entity, parents, bodies);
+        let (prev, cur) = collider_poses(iso_of(transform.0), body.and_then(|b| bodies.get(b).ok()));
+        stamps.push(SnapshotHitStamp {
+            entity: entity.to_bits(),
+            prev,
+            cur,
+            friction: collider.friction.max(0.0),
+            offset_translation: collider.offset.translation,
+            offset_rotation: collider.offset.rotation,
+            offset_scale: collider.offset.scale,
+            cookie: shape_cookie(&collider.shape),
+        });
+        seen.push((entity, body));
+    }
+    let same = !changed
+        && state
+            .snapshot_reuse
+            .as_ref()
+            .is_some_and(|previous| previous.lo == lo && previous.hi == hi && previous.hits == stamps);
+    if same {
+        return Some(SnapshotBuild::Reuse);
+    }
+
+    let mut shapes = Vec::new();
+    state.bodies.clear();
+    let mut kinds = Vec::new();
+    for ((entity, body), stamp) in seen.into_iter().zip(&stamps) {
+        let Ok((collider, _)) = colliders.get(entity) else {
+            continue;
+        };
+        let key = spawn_key(collider_order.as_deref(), entity);
+        let offset = Affine3A::from_scale_rotation_translation(
+            Vec3::ONE,
+            collider.offset.rotation,
+            collider.offset.translation,
+        );
+        kinds.clear();
+        let cur_frame = Affine3A::from_rotation_translation(stamp.cur.rotation, stamp.cur.translation);
+        let inv = cur_frame.inverse();
+        snapshot_kinds(
+            &collider.shape,
+            offset,
+            (inv.transform_point3(center), half.length()),
+            &mut kinds,
+        );
+        for (local, kind) in kinds.drain(..) {
+            let (_, r, t) = local.to_scale_rotation_translation();
+            let at = |body: Isometry| Isometry::new(body.rotation * r, body.translation + body.rotation * t);
+            shapes.push(SnapshotShape {
+                key,
+                kind,
+                prev: at(stamp.prev),
+                cur: at(stamp.cur),
+                friction: stamp.friction,
+            });
+        }
+        if let Some(body) = body {
+            state.bodies.insert(key, body);
+        }
+    }
+    WorldSnapshot::cap_triangles(&mut shapes, center);
+    let snapshot = match WorldSnapshot::new(shapes) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            warn!(target: "regia_framework", "cloth snapshot dropped: {err}");
+            state.snapshot_reuse = None;
+            return None;
+        }
+    };
+    state.snapshot_reuse = Some(SnapshotReuse { lo, hi, hits: stamps });
+    Some(SnapshotBuild::Fresh(snapshot))
+}
+
 /// Builds a world snapshot per cloth and soft body (spec 55 § 2.4): a bounding-box query around
 /// the particle bounds grown by the margin (the exact `overlap` misses heightfields, so terrain
 /// would not stop the cloth), filtered by the instance's layer and sensors excluded; shapes keyed
@@ -1796,115 +1945,22 @@ pub fn build_cloth_snapshots(
     let Some(world) = world else {
         return;
     };
-    let (colliders, bodies, parents, collider_order) = rigid;
     let queries = WorldQueries {
         world: &world,
         layers: layers.as_deref(),
-    };
-    let build = |layer: &str,
-                 margin: f32,
-                 bounds: Option<(Vec3, Vec3)>,
-                 state: &mut ClothGlueState|
-     -> Option<SnapshotBuild> {
-        let (lo, hi) = bounds?;
-        let _span = debug_span!("cloth_snapshot").entered();
-        let (lo, hi) = (lo - Vec3::splat(margin), hi + Vec3::splat(margin));
-        let center = (lo + hi) * 0.5;
-        let half = ((hi - lo) * 0.5).max(Vec3::splat(1e-3));
-        let mut filter = QueryFilter::new().exclude_sensors();
-        if let Some(index) = layers.as_deref().and_then(|l| l.index_of(layer)) {
-            filter = filter.from_layer(CollisionLayer::new(index));
-        }
-        let hits = queries.overlap_aabb(lo, hi, filter);
-        let mut stamps = Vec::with_capacity(hits.len());
-        let mut seen: Vec<(Entity, Option<Entity>)> = Vec::with_capacity(hits.len());
-        let mut changed = false;
-        for entity in hits {
-            let Ok((collider, transform)) = colliders.get(entity) else {
-                continue;
-            };
-            // The collider component, not the transform: propagation rewrites `GlobalTransform`
-            // every frame even when the pose is the same.
-            changed |= collider.is_changed();
-            let body = collider_body(entity, &parents, &bodies);
-            let (prev, cur) = collider_poses(iso_of(transform.0), body.and_then(|b| bodies.get(b).ok()));
-            stamps.push(SnapshotHitStamp {
-                entity: entity.to_bits(),
-                prev,
-                cur,
-                friction: collider.friction.max(0.0),
-                offset_translation: collider.offset.translation,
-                offset_rotation: collider.offset.rotation,
-                offset_scale: collider.offset.scale,
-                cookie: shape_cookie(&collider.shape),
-            });
-            seen.push((entity, body));
-        }
-        let same = !changed
-            && state
-                .snapshot_reuse
-                .as_ref()
-                .is_some_and(|previous| previous.lo == lo && previous.hi == hi && previous.hits == stamps);
-        if same {
-            return Some(SnapshotBuild::Reuse);
-        }
-
-        let mut shapes = Vec::new();
-        state.bodies.clear();
-        let mut kinds = Vec::new();
-        for ((entity, body), stamp) in seen.into_iter().zip(&stamps) {
-            let Ok((collider, _)) = colliders.get(entity) else {
-                continue;
-            };
-            let key = spawn_key(collider_order.as_deref(), entity);
-            let offset = Affine3A::from_scale_rotation_translation(
-                Vec3::ONE,
-                collider.offset.rotation,
-                collider.offset.translation,
-            );
-            kinds.clear();
-            let cur_frame = Affine3A::from_rotation_translation(stamp.cur.rotation, stamp.cur.translation);
-            let inv = cur_frame.inverse();
-            snapshot_kinds(
-                &collider.shape,
-                offset,
-                (inv.transform_point3(center), half.length()),
-                &mut kinds,
-            );
-            for (local, kind) in kinds.drain(..) {
-                let (_, r, t) = local.to_scale_rotation_translation();
-                let at =
-                    |body: Isometry| Isometry::new(body.rotation * r, body.translation + body.rotation * t);
-                shapes.push(SnapshotShape {
-                    key,
-                    kind,
-                    prev: at(stamp.prev),
-                    cur: at(stamp.cur),
-                    friction: stamp.friction,
-                });
-            }
-            if let Some(body) = body {
-                state.bodies.insert(key, body);
-            }
-        }
-        WorldSnapshot::cap_triangles(&mut shapes, center);
-        let snapshot = match WorldSnapshot::new(shapes) {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                warn!(target: "regia_framework", "cloth snapshot dropped: {err}");
-                state.snapshot_reuse = None;
-                return None;
-            }
-        };
-        state.snapshot_reuse = Some(SnapshotReuse { lo, hi, hits: stamps });
-        Some(SnapshotBuild::Fresh(snapshot))
     };
     for (sim, mut state) in &mut cloth_q {
         let Some(solver) = cloth_solver_mut(&mut cloths, &mut state) else {
             continue;
         };
         let bounds = particle_bounds(solver.particles().iter().map(|p| p.position));
-        match build(&sim.layer, sim.snapshot_margin, bounds, &mut state) {
+        match build_snapshot(
+            &queries,
+            &rigid,
+            (&sim.layer, sim.snapshot_margin),
+            bounds,
+            &mut state,
+        ) {
             Some(SnapshotBuild::Fresh(snapshot)) => solver.set_snapshot(snapshot),
             Some(SnapshotBuild::Reuse) => solver.reuse_snapshot(),
             None => {}
@@ -1915,7 +1971,13 @@ pub fn build_cloth_snapshots(
             continue;
         };
         let bounds = particle_bounds(solver.cloth().particles().iter().map(|p| p.position));
-        match build(&sim.layer, sim.snapshot_margin, bounds, &mut state) {
+        match build_snapshot(
+            &queries,
+            &rigid,
+            (&sim.layer, sim.snapshot_margin),
+            bounds,
+            &mut state,
+        ) {
             Some(SnapshotBuild::Fresh(snapshot)) => solver.cloth_mut().set_snapshot(snapshot),
             Some(SnapshotBuild::Reuse) => solver.cloth_mut().reuse_snapshot(),
             None => {}
@@ -2362,6 +2424,38 @@ pub fn emit_cloth_messages(
     }
 }
 
+/// Writes [`ClothRemeshTear`] messages for stress-guided remesh splits executed on [`ClothSim`]
+/// instances during the last fixed step (ADR-17299). Kept separate from [`emit_cloth_messages`]
+/// to preserve its public system signature.
+fn emit_cloth_remesh_tears(
+    mut cloths: ResMut<ClothSet>,
+    mut q: Query<(Entity, &mut ClothGlueState), With<ClothSim>>,
+    mut remesh_tears: MessageWriter<ClothRemeshTear>,
+    mut drained: Local<Vec<regia_physics::cloth::ClothRemeshTear>>,
+) {
+    for (entity, mut state) in &mut q {
+        drained.clear();
+        if let Some(solver) = cloth_solver_mut(&mut cloths, &mut state) {
+            solver.drain_remesh_tears(&mut drained);
+        }
+        for split in drained.iter() {
+            remesh_tears.write(ClothRemeshTear {
+                entity,
+                step: split.step,
+                vertex: split.vertex,
+                duplicate_vertex: split.duplicate_vertex,
+                position: split.position,
+                direction: split.direction,
+                stress_normal: split.stress_normal,
+                principal_stretch: split.principal_stretch,
+                triangles_split: split.triangles_split,
+                added_particles: split.added_particles,
+                topology_version: split.topology_version,
+            });
+        }
+    }
+}
+
 /// What `apply_cloth_reaction` reads of a body: its kind, pose, transform and mass.
 type ReactionBody = (
     &'static RigidBody,
@@ -2530,17 +2624,58 @@ fn publish_back_mesh(
     vertices: &mut Vec<LabVertex>,
     indices: &mut Vec<u32>,
 ) -> Option<(Arc<CpuMesh>, bool)> {
-    let empty = state.render_meshes.iter().all(|slot| slot.is_none());
-    let front = usize::from(state.render_front) & 1;
+    publish_mesh_pair(
+        &mut state.render_meshes,
+        &mut state.render_front,
+        vertices,
+        indices,
+    )
+}
+
+/// [`publish_back_mesh`] on a pair of meshes that belongs to one section.
+fn publish_mesh_pair(
+    meshes: &mut [Option<Arc<CpuMesh>>; 2],
+    render_front: &mut u8,
+    vertices: &mut Vec<LabVertex>,
+    indices: &mut Vec<u32>,
+) -> Option<(Arc<CpuMesh>, bool)> {
+    let empty = meshes.iter().all(|slot| slot.is_none());
+    let front = usize::from(*render_front) & 1;
     let slot = if empty { 0 } else { front ^ 1 };
     let alias_key = if empty {
         None
     } else {
-        state.render_meshes[front].as_ref().map(regia_render::mesh_key)
+        meshes[front].as_ref().map(regia_render::mesh_key)
     };
-    let published = install_render_mesh(&mut state.render_meshes[slot], alias_key, vertices, indices)?;
-    state.render_front = u8::try_from(slot).unwrap_or(0);
+    let published = install_render_mesh(&mut meshes[slot], alias_key, vertices, indices)?;
+    *render_front = u8::try_from(slot).unwrap_or(0);
     Some(published)
+}
+
+/// Computes area-weighted unit vertex normals over visible live triangles, reusing `out`.
+pub(super) fn live_visible_normals(
+    positions: &[Vec3],
+    triangles: &[[usize; 3]],
+    visible: impl Fn(usize) -> bool,
+    out: &mut Vec<Vec3>,
+) {
+    out.clear();
+    out.resize(positions.len(), Vec3::ZERO);
+    for (ti, &[a, b, c]) in triangles.iter().enumerate() {
+        if !visible(ti) {
+            continue;
+        }
+        let (Some(&pa), Some(&pb), Some(&pc)) = (positions.get(a), positions.get(b), positions.get(c)) else {
+            continue;
+        };
+        let n = (pb - pa).cross(pc - pa);
+        out[a] += n;
+        out[b] += n;
+        out[c] += n;
+    }
+    for n in out.iter_mut() {
+        *n = n.normalize_or_zero();
+    }
 }
 
 /// Publishes the render section of every cloth and soft body (spec 55 § 2.2): the output
@@ -2591,38 +2726,66 @@ pub fn publish_cloth_mesh(
         indices.clear();
         let mut hidden = 0usize;
         if let Some(sim) = cloth {
-            let lod = &sim.asset.lods[state.sim_lod];
-            if positions.len() != lod.rest_positions.len() {
-                // A sim LOD switch this step: the output catches up at the next fixed step.
-                continue;
-            }
-            vertex_normals(positions, &lod.triangles, sim_normals);
-            if state.mirrored {
-                sim_normals.iter_mut().for_each(|n| *n = -*n);
-            }
             let solver = cloth_solver(&cloths, &mut state);
-            vertices.reserve(lod.render.vertices.len());
-            for b in &lod.render.vertices {
-                let (p, n) = bind_point(b, &lod.triangles, positions, sim_normals);
-                vertices.push(LabVertex::from_pos_normal_uv(
-                    to_local.transform_point3(p).to_array(),
-                    to_local.transform_vector3(n).normalize_or_zero().to_array(),
-                    b.uv,
-                ));
-            }
-            for t in &lod.render.indices {
-                let torn = solver.is_some_and(|s| {
-                    t.iter().any(|&v| {
-                        lod.render
-                            .vertices
-                            .get(v as usize)
-                            .is_some_and(|b| !s.triangle_visible(b.triangle as usize))
-                    })
-                });
-                if torn {
-                    hidden += 1;
-                } else {
-                    indices.extend_from_slice(&drawn_triangle(*t, state.mirrored));
+            if let Some(s) = solver.filter(|s| s.topology_version() > 0) {
+                if positions.len() != s.particles().len() {
+                    continue;
+                }
+                live_visible_normals(positions, s.triangles(), |ti| s.triangle_visible(ti), sim_normals);
+                if state.mirrored {
+                    sim_normals.iter_mut().for_each(|n| *n = -*n);
+                }
+                let uvs = s.uvs();
+                vertices.reserve(positions.len());
+                for (i, (&p, &n)) in positions.iter().zip(sim_normals.iter()).enumerate() {
+                    let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+                    vertices.push(LabVertex::from_pos_normal_uv(
+                        to_local.transform_point3(p).to_array(),
+                        to_local.transform_vector3(n).normalize_or_zero().to_array(),
+                        uv,
+                    ));
+                }
+                for (ti, &t) in s.triangles().iter().enumerate() {
+                    if !s.triangle_visible(ti) {
+                        hidden += 1;
+                        continue;
+                    }
+                    let tri = [t[0] as u32, t[1] as u32, t[2] as u32];
+                    indices.extend_from_slice(&drawn_triangle(tri, state.mirrored));
+                }
+            } else {
+                let lod = &sim.asset.lods[state.sim_lod];
+                if positions.len() != lod.rest_positions.len() {
+                    // A sim LOD switch this step: the output catches up at the next fixed step.
+                    continue;
+                }
+                vertex_normals(positions, &lod.triangles, sim_normals);
+                if state.mirrored {
+                    sim_normals.iter_mut().for_each(|n| *n = -*n);
+                }
+                vertices.reserve(lod.render.vertices.len());
+                for b in &lod.render.vertices {
+                    let (p, n) = bind_point(b, &lod.triangles, positions, sim_normals);
+                    vertices.push(LabVertex::from_pos_normal_uv(
+                        to_local.transform_point3(p).to_array(),
+                        to_local.transform_vector3(n).normalize_or_zero().to_array(),
+                        b.uv,
+                    ));
+                }
+                for t in &lod.render.indices {
+                    let torn = solver.is_some_and(|s| {
+                        t.iter().any(|&v| {
+                            lod.render
+                                .vertices
+                                .get(v as usize)
+                                .is_some_and(|b| !s.triangle_visible(b.triangle as usize))
+                        })
+                    });
+                    if torn {
+                        hidden += 1;
+                    } else {
+                        indices.extend_from_slice(&drawn_triangle(*t, state.mirrored));
+                    }
                 }
             }
         } else if let Some(sim) = soft {

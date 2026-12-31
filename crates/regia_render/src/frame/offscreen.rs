@@ -17,6 +17,12 @@ impl FrameRenderer {
         self.read_offscreen(device, target)
     }
 
+    /// Id draws the last mesh-blend pass submitted. `0` when the pass did not run.
+    #[cfg(test)]
+    pub(crate) fn mesh_blend_id_draws(&self) -> u32 {
+        self.mesh_blend.last_id_draws()
+    }
+
     /// Renders a pixel window of a frozen, full-resolution scene (ADR-8200).
     ///
     /// `scene.width` and `scene.height` describe the complete image, even when larger than
@@ -53,9 +59,11 @@ impl FrameRenderer {
         } else {
             scene.fov_y
         };
+        let up = self.take_view_up();
         let camera = crate::ExtractedCamera {
             eye: scene.eye,
             target: scene.target,
+            up: camera_up_vector(up).to_array(),
             fov_y,
             near: scene.near,
             far: scene.far,
@@ -70,6 +78,8 @@ impl FrameRenderer {
         }
         // Sync before installing temporary state: shader replacement can rebuild the renderer.
         self.sync_shader_epoch();
+        // The layers of the tile's own frame read the roll too.
+        self.next_view_up = Some(up);
         let previous_complete = self.complete_frames();
         self.set_complete_frames(true);
         let previous_camera = self.stereo.camera.replace(camera);
@@ -107,6 +117,8 @@ impl FrameRenderer {
         quality.ssr = false;
         quality.screen_space_refraction = false;
         quality.subsurface_scattering = false;
+        quality.mesh_blend = false;
+        quality.glass_caustics = false;
         quality.smaa = false;
         quality.volumetric_fog = false;
         quality.volumetric_clouds = false;
@@ -983,6 +995,13 @@ impl FrameRenderer {
 mod test_enters {
     use std::cell::Cell;
     std::thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static COUNT: Cell<u32> = const { Cell::new(0) };
     }
 

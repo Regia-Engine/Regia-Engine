@@ -15,9 +15,9 @@ There are three kinds:
 The spline is the ordinary `Spline` component with per-point `f32` attributes `water_width`,
 `water_depth` and `water_speed` and the name attributes `water_kind` and `water_carve_blend`, plus
 the carve band attributes `water_carve_falloff` and `water_carve_edge`. The water body is the
-ordinary `WaterBody` component, rebuilt whenever the spline changes. The level format does not
-change: the spline and the body save as they always do, and a reload does not rebuild a body
-that already matches its spline.
+ordinary `WaterBody` component, rebuilt whenever the spline changes. The spline and the body save
+with the level, and a reload does not rebuild a body that already matches its spline. What the
+carves took from the terrain is saved beside it (see [Carving](#carving)).
 
 ## Create menu
 
@@ -62,9 +62,28 @@ water's edge. Blends:
 
 A carve owns only the samples it changed. Editing the spline gives them back first and carves
 again; deleting the spline (or undoing its creation) gives them back bit for bit. A sample
-sculpted after the carve keeps the sculpt. Carves are recomputed for the session, so after a
-reload the saved heights are what the carve left, and the next edit of the spline re-derives the
-carve record.
+sculpted after the carve keeps the sculpt. Where waters overlap, deleting one gives back only its
+own share: a lower carve hands its ground to the carve above it, which blends again from there.
+Undo and redo put back the exact earlier heights.
+
+**Carves are saved.** A level save writes `<map>.terrain.watercarves` beside the terrain
+(`docs/formats/terrain-watercarves.md`, ADR-16677): the ground below every carve, each carve named by
+its water's stable scene id. After a reload the water still owns its carve, so deleting it gives the
+ground back, keeps later sculpts and can be undone, as in the session that made it. Saved terrain
+heights have 16 bits, so ground given back after a reload is exact to that step (the map's height
+scale divided by 65535). Notes:
+
+- A level saved before the file existed has no record of the ground below its waters. The first open
+  takes the saved ground as it is and carves once more; the ground from before that is not known.
+- A file that is damaged, or written by a newer engine, is never overwritten. Its waters report
+  `carve.state` `refused` with `water_carve_file_invalid` or `water_carve_file_version`, and nothing
+  is carved or given back on that terrain. Restore the file, or delete it to carve from the ground
+  as it is, and open the level again.
+- The carve of a water that is not in the open level (its entity was removed outside the editor)
+  stays in the file and in the ground.
+- A terrain edit layer above a carve changes what the samples hold, so they count as sculpted and
+  stay when the water goes.
+- Only the terrain a level saves keeps its carves. Commit the file with the level.
 
 A carve is refused, with the water still built, when:
 
@@ -72,7 +91,9 @@ A carve is refused, with the water still built, when:
 - it would cover more than 1024 × 1024 samples (`water_carve_too_large`);
 - a `set` or `raise` carve overlaps samples another water carve owns (`water_carve_overlap`);
 - no terrain lies under the water (`water_carve_no_terrain`);
-- the terrain rejects the patch (`water_carve_failed`).
+- the terrain rejects the patch (`water_carve_failed`);
+- the terrain's saved carves are malformed (`water_carve_file_invalid`) or from a newer engine
+  (`water_carve_file_version`); the file is kept as it is.
 
 ## editor.water_spline
 

@@ -55,6 +55,13 @@ pub(crate) static SOLID_VISITS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 thread_local! {
     /// Grid cells [`PlatformerWorld::collide_solids`] looked up on this thread (test only).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SOLID_CELL_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -352,12 +359,21 @@ impl PlatformerWorld {
         }
     }
 
-    /// Removes a solid (its handle is never reused).
+    /// Removes a solid (its handle is never reused). An actor only it squished is free again.
     pub fn remove_solid(&mut self, solid: Solid) {
         if let Some((pos, w, h)) = self.solids.get(&solid.0).map(|b| (b.pos, b.width, b.height)) {
             self.unindex_solid(solid.0, pos, w, h);
         }
         self.solids.remove(&solid.0);
+        // A removed solid never moves again, so nothing later would clear its squish marks.
+        let mut still = false;
+        for actor in self.actors.values_mut() {
+            if actor.squishers.remove(&solid) && actor.squishers.is_empty() {
+                actor.squished = false;
+            }
+            still |= actor.squished;
+        }
+        self.any_squished = still;
     }
 
     fn index_solid(&mut self, handle: u32) {
@@ -1108,6 +1124,20 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// The solid that squished an actor is gone once removed, so the actor is free again: no
+    /// later move of that solid can clear the flag.
+    #[test]
+    fn removing_the_squishing_solid_frees_the_actor() {
+        let mut w = world();
+        let door = w.add_solid(IVec2::new(40, 8), 8, 16);
+        let a = w.add_actor(IVec2::new(50, 8), 6, 6);
+        w.solid_move(door, 26.0, 0.0);
+        assert!(w.squished(a));
+        w.remove_solid(door);
+        assert!(!w.squished(a), "nothing is left to squish it");
+        assert!(!w.any_squished);
+    }
 
     /// A 10×6 grid of 8-px tiles: a solid floor (row 0), a solid wall at column 9, and a one-way
     /// platform at row 3, columns 2..=5.

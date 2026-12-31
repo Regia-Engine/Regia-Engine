@@ -143,6 +143,8 @@ struct Link {
     frame_limit: usize,
     backlog: VecDeque<(Wire, NetFrame)>,
     backlog_bytes: usize,
+    /// The last part sent was not the end of its frame: the backlog starts with the rest of it.
+    mid_frame: bool,
     /// The last drain stopped on backpressure: unreliable frames would only go stale in the queue.
     held_back: bool,
     unreliable_shed: u64,
@@ -165,10 +167,24 @@ impl Link {
             frame_limit,
             backlog: VecDeque::new(),
             backlog_bytes: 0,
+            mid_frame: false,
             held_back: false,
             unreliable_shed: 0,
             overflowed: false,
         }
+    }
+
+    /// A new connection carries this link: the frames cut in two by the old one's end go, on both
+    /// sides, and a full backlog no longer holds the link shut. Whole frames queued before the
+    /// connection came up stay queued.
+    fn begin_connection(&mut self) {
+        self.assembling.clear();
+        while std::mem::take(&mut self.mid_frame) {
+            self.mid_frame = self.backlog.front().is_some_and(|(_, part)| !part.last);
+            self.forget_front();
+        }
+        self.held_back = false;
+        self.overflowed = false;
     }
 
     /// Adds a received part; returns a whole frame when `part` completes one. `Err` when the frame
@@ -222,6 +238,7 @@ impl Link {
         if self.backlog_bytes + len > MAX_BACKLOG_BYTES {
             self.backlog.clear();
             self.backlog_bytes = 0;
+            self.mid_frame = false;
             self.overflowed = true;
             return false;
         }
@@ -246,7 +263,10 @@ impl Link {
         }
         while let Some((wire, part)) = self.backlog.front() {
             match send(*wire, part) {
-                Ok(()) => self.forget_front(),
+                Ok(()) => {
+                    self.mid_frame = !part.last;
+                    self.forget_front();
+                }
                 Err(SendError::TooLarge { .. }) if *wire == Wire::Unreliable => {
                     if part.bytes.first() == Some(&crate::runtime::TAG_UMSG) {
                         if let Some((wire, _)) = self.backlog.front_mut() {
@@ -265,6 +285,7 @@ impl Link {
                 Err(SendError::NotConnected) | Err(SendError::UnknownStream(_)) => {
                     self.backlog.clear();
                     self.backlog_bytes = 0;
+                    self.mid_frame = false;
                     return false;
                 }
                 Err(error @ (SendError::TooLarge { .. } | SendError::Encode(_))) => {
@@ -399,6 +420,22 @@ impl ServerBridge {
         G: NetGame<Message = NetFrame>,
         S: DatagramSocket,
     {
+        let mut empty = Vec::new();
+        self.pump_in_with_buffered(world, server, &mut empty)
+    }
+
+    /// [`Self::pump_in`], draining any events already pulled from `server` by the frame-independent
+    /// I/O pump before polling new ones (ADR-17190).
+    pub(crate) fn pump_in_with_buffered<G, S>(
+        &mut self,
+        world: &mut World,
+        server: &mut NetServer<G, S>,
+        buffered: &mut Vec<ServerEvent<G>>,
+    ) -> Vec<ServerEvent<G>>
+    where
+        G: NetGame<Message = NetFrame>,
+        S: DatagramSocket,
+    {
         ensure_resources(world);
         self.read_runtime_rejections(world);
         let mut out: Vec<ServerEvent<G>> = self
@@ -411,7 +448,8 @@ impl ServerBridge {
             })
             .collect();
         let mut bad: Vec<PeerId> = Vec::new();
-        while let Some(event) = server.poll_event() {
+        let mut queued = buffered.drain(..).collect::<VecDeque<_>>();
+        while let Some(event) = queued.pop_front().or_else(|| server.poll_event()) {
             match event {
                 ServerEvent::PeerJoined { peer, .. } => {
                     server_add_peer(world, peer);
@@ -479,7 +517,8 @@ impl ServerBridge {
                 }
                 ServerEvent::Rejected { .. }
                 | ServerEvent::QualityChanged { .. }
-                | ServerEvent::PasswordRefused { .. } => out.push(event),
+                | ServerEvent::PasswordRefused { .. }
+                | ServerEvent::AbuseBanned { .. } => out.push(event),
             }
         }
         for peer in bad {
@@ -509,10 +548,17 @@ impl ServerBridge {
             }
         }
         // The ticks that follow size each connection's frames by the transport's allowance (spec
-        // 120 § 4.2 item 9).
+        // 120 § 4.2 item 9) and feed transport health into the slow-seat tracker (ADR-17190).
+        let base_rate = world.get_resource::<crate::settings::NetSettings>().map_or(
+            crate::settings::ReplicationSettings::default().client_rate_bytes,
+            |s| s.replication.client_rate_bytes,
+        );
         if let Some(mut rep) = world.get_resource_mut::<crate::replication::ServerReplication>() {
             for peer in self.links.keys() {
                 rep.set_send_allowance(*peer, server.send_allowance(*peer));
+                if let Some(sample) = server.seat_transport_sample(*peer, base_rate) {
+                    rep.update_seat_transport(*peer, sample);
+                }
             }
         }
         out
@@ -592,16 +638,85 @@ impl ServerBridge {
     }
 }
 
+/// Summary of one [`ClientBridge::pump_out_with_stats`] pass (ADR-17190).
+#[derive(Debug, Default)]
+pub(crate) struct ClientPumpOut {
+    /// Newest `TAG_INPUT` frame sent this pass (`(client_tick, wire_bytes)`), for bounded stall
+    /// resend on the frame-independent I/O pump.
+    pub(crate) last_input: Option<(u32, Vec<u8>)>,
+    /// Duplicate `TAG_ACK` frames coalesced in the outbox.
+    pub(crate) acks_coalesced: u64,
+}
+
 /// Connects a client world's net runtime to a `NetClient`.
 #[derive(Debug, Default)]
 pub struct ClientBridge {
     link: Link,
+    pending_ack_id: Option<u64>,
+    pending_input_id: Option<u64>,
+    /// The server sent a frame this side refuses. The stream lost a part, so this bridge ended the
+    /// connection and neither reads nor sends more on it.
+    refused: bool,
 }
 
 impl ClientBridge {
     /// A bridge for one client.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The client connected: nothing of an earlier connection reaches into this one, neither half
+    /// frames nor the ids of messages it had queued.
+    pub(crate) fn begin_connection(&mut self) {
+        self.link.begin_connection();
+        self.pending_ack_id = None;
+        self.pending_input_id = None;
+        self.refused = false;
+    }
+
+    /// Reassembles one inbound `NetFrame` part outside `&mut World` for the frame-independent I/O
+    /// pump (ADR-17190).
+    ///
+    /// `Err` when the frame is refused: the caller disconnects the client. Later parts of that
+    /// connection are ignored.
+    pub(crate) fn receive_part(&mut self, channel: Wire, message: NetFrame) -> Result<Option<Datagram>, ()> {
+        if self.refused {
+            return Ok(None);
+        }
+        let Ok(frame) = self.link.receive(channel, message) else {
+            self.refused = true;
+            return Err(());
+        };
+        Ok(frame.map(|bytes| Datagram {
+            peer: PeerId::SERVER,
+            channel: class_of(channel),
+            bytes,
+        }))
+    }
+
+    /// Sends a pumped `TAG_ACK` frame, replacing any earlier unsent `TAG_ACK` (ADR-17190).
+    pub(crate) fn send_pumped_ack<G, S>(&mut self, client: &mut NetClient<G, S>, bytes: Vec<u8>) -> bool
+    where
+        G: NetGame<Message = NetFrame>,
+        S: DatagramSocket,
+    {
+        let part = NetFrame { last: true, bytes };
+        client
+            .send_essential_message_replacing(&mut self.pending_ack_id, &part)
+            .is_ok()
+    }
+
+    /// Sends a pumped `TAG_INPUT` redundancy resend, replacing any earlier unsent input
+    /// (ADR-17190).
+    pub(crate) fn send_pumped_input<G, S>(&mut self, client: &mut NetClient<G, S>, bytes: Vec<u8>) -> bool
+    where
+        G: NetGame<Message = NetFrame>,
+        S: DatagramSocket,
+    {
+        let part = NetFrame { last: true, bytes };
+        client
+            .send_essential_message_replacing(&mut self.pending_input_id, &part)
+            .is_ok()
     }
 
     /// After `client.receive(now)`: handles the endpoint's events and fills the node's inbox. A
@@ -611,15 +726,41 @@ impl ClientBridge {
         G: NetGame<Message = NetFrame>,
         S: DatagramSocket,
     {
+        let mut empty = Vec::new();
+        self.pump_in_with_buffered(world, client, &mut empty)
+    }
+
+    /// [`Self::pump_in`], draining any events already buffered by the frame-independent I/O pump
+    /// before polling new ones (ADR-17190). The pump called [`Self::begin_connection`] for a connect
+    /// it buffered: parts it took since then are the new connection's.
+    pub(crate) fn pump_in_with_buffered<G, S>(
+        &mut self,
+        world: &mut World,
+        client: &mut NetClient<G, S>,
+        buffered: &mut Vec<ClientEvent<G>>,
+    ) -> Vec<ClientEvent<G>>
+    where
+        G: NetGame<Message = NetFrame>,
+        S: DatagramSocket,
+    {
         ensure_resources(world);
         let mut out = Vec::new();
-        while let Some(event) = client.poll_event() {
+        let mut queued = buffered.drain(..).collect::<VecDeque<_>>();
+        loop {
+            let buffered = queued.pop_front();
+            let pumped = buffered.is_some();
+            let Some(event) = buffered.or_else(|| client.poll_event()) else {
+                break;
+            };
             match event {
                 ClientEvent::PeerInterrupted
                 | ClientEvent::PeerRestored
                 | ClientEvent::InputsLate { .. }
                 | ClientEvent::QualityChanged { .. } => out.push(event),
                 ClientEvent::Connected { peer, .. } => {
+                    if !pumped {
+                        self.begin_connection();
+                    }
                     world.insert_resource(LocalPeer(Some(peer)));
                     // A resumed connection (spec 120 § 10.3) starts open again.
                     world.resource_mut::<NetNode>().closed = None;
@@ -632,7 +773,7 @@ impl ClientBridge {
                         _ => DisconnectReason::Left,
                     };
                     let mut node = world.resource_mut::<NetNode>();
-                    if self.link.overflowed {
+                    if self.link.overflowed || self.refused {
                         // This bridge ended the connection itself; keep that reason.
                         node.closed.get_or_insert(reason);
                     } else {
@@ -641,22 +782,20 @@ impl ClientBridge {
                     out.push(event);
                 }
                 ClientEvent::VersionMismatch { .. } => out.push(event),
+                ClientEvent::Message { .. } if self.refused => {}
                 ClientEvent::Message { channel, message } => {
                     if client.is_sealed()
                         && crate::link::migration::intercept(world, false, PeerId::SERVER, channel, &message)
                     {
                         continue;
                     }
-                    match self.link.receive(channel, message) {
-                        Ok(Some(bytes)) => world.resource_mut::<NetNode>().inbox.push(Datagram {
-                            peer: PeerId::SERVER,
-                            channel: class_of(channel),
-                            bytes,
-                        }),
+                    match self.receive_part(channel, message) {
+                        Ok(Some(datagram)) => world.resource_mut::<NetNode>().inbox.push(datagram),
                         Ok(None) => {}
                         Err(()) => {
-                            tracing::warn!(target: "net", "net bridge: the server sent a frame over the size limit or split on the unordered stream");
+                            tracing::warn!(target: "net", "net bridge: the server sent a frame over the size limit or split on the unordered stream; ending the connection");
                             world.resource_mut::<NetNode>().closed = Some(DisconnectReason::ProtocolError);
+                            client.disconnect();
                         }
                     }
                 }
@@ -677,37 +816,117 @@ impl ClientBridge {
         G: NetGame<Message = NetFrame>,
         S: DatagramSocket,
     {
+        let _ = self.pump_out_with_stats(world, client);
+    }
+
+    /// [`Self::pump_out`], returning the newest `TAG_INPUT` frame and coalesced-ACK count for the
+    /// frame-independent I/O pump (ADR-17190).
+    ///
+    /// Always sends the single newest `TAG_ACK` before inputs and replaces any earlier unsent
+    /// `TAG_ACK` in the transport queue so slow catch-up frames never starve state ACKs.
+    pub(crate) fn pump_out_with_stats<G, S>(
+        &mut self,
+        world: &mut World,
+        client: &mut NetClient<G, S>,
+    ) -> ClientPumpOut
+    where
+        G: NetGame<Message = NetFrame>,
+        S: DatagramSocket,
+    {
+        let mut summary = ClientPumpOut::default();
         let Some(mut node) = world.get_resource_mut::<NetNode>() else {
-            return;
+            return summary;
         };
         let outbox = std::mem::take(&mut node.outbox);
-        if self.link.overflowed {
-            return;
+        if self.link.overflowed || self.refused {
+            return summary;
         }
+        let mut latest_ack: Option<Datagram> = None;
+        let mut input_frames: Vec<Datagram> = Vec::new();
+        let mut other_essential: Vec<Datagram> = Vec::new();
+        let mut normal: Vec<Datagram> = Vec::new();
         for d in outbox {
-            // Inputs and feedback bypass both reliable backlogs.
             if essential(&d) {
-                let part = NetFrame {
-                    last: true,
-                    bytes: d.bytes,
-                };
-                if client.send_essential_message(&part).is_err() {
-                    self.link.unreliable_shed += 1;
+                match d.bytes.first().copied() {
+                    Some(crate::runtime::TAG_ACK) => {
+                        if latest_ack.replace(d).is_some() {
+                            summary.acks_coalesced += 1;
+                        }
+                    }
+                    Some(crate::predict::TAG_INPUT) => input_frames.push(d),
+                    _ => other_essential.push(d),
                 }
-                continue;
+            } else {
+                normal.push(d);
             }
+        }
+        // State ACK goes first and replaces any earlier unsent ACK in the transport queue.
+        if let Some(ack) = latest_ack {
+            let part = NetFrame {
+                last: true,
+                bytes: ack.bytes,
+            };
+            if client
+                .send_essential_message_replacing(&mut self.pending_ack_id, &part)
+                .is_err()
+            {
+                self.link.unreliable_shed += 1;
+            }
+        }
+        // Inputs follow: single frame replaces an earlier unsent input; split frames (when a long
+        // catch-up exceeded `MAX_INPUT_COPIES`) go in order so no captured ticks are skipped.
+        let single_input = input_frames.len() == 1;
+        for inp in input_frames {
+            if let Some(tick) = peek_input_tick(&inp.bytes) {
+                summary.last_input = Some((tick, inp.bytes.clone()));
+            }
+            let part = NetFrame {
+                last: true,
+                bytes: inp.bytes,
+            };
+            let res = if single_input {
+                client.send_essential_message_replacing(&mut self.pending_input_id, &part)
+            } else {
+                self.pending_input_id = None;
+                client.send_essential_message(&part)
+            };
+            if res.is_err() {
+                self.link.unreliable_shed += 1;
+            }
+        }
+        for d in other_essential {
+            let part = NetFrame {
+                last: true,
+                bytes: d.bytes,
+            };
+            if client.send_essential_message(&part).is_err() {
+                self.link.unreliable_shed += 1;
+            }
+        }
+        for d in normal {
             if !self.link.queue(d) {
                 tracing::warn!(target: "net", "net bridge: send backlog over its limit; ending the connection");
                 node.closed.get_or_insert(DisconnectReason::ReliableOverflow);
                 client.disconnect();
-                return;
+                return summary;
             }
         }
         if !client.is_connected() {
-            return;
+            return summary;
         }
         self.link.drain(|wire, part| client.send(wire, part));
+        summary
     }
+}
+
+/// Reads the client tick from an encoded `TAG_INPUT` datagram (`tag: 8 bits, tick: varint`).
+fn peek_input_tick(bytes: &[u8]) -> Option<u32> {
+    if bytes.first().copied() != Some(crate::predict::TAG_INPUT) {
+        return None;
+    }
+    let mut r = crate::bits::BitReader::new(bytes);
+    let _tag = r.read_bits(8).ok()?;
+    u32::try_from(r.read_varint().ok()?).ok()
 }
 
 #[cfg(test)]
@@ -781,6 +1000,69 @@ mod tests {
             "the state ack reaches the server despite both reliable backlogs"
         );
         assert!(bridge.link.held_back, "the reliable backlog is still present");
+    }
+
+    /// A bridge outlives its connection: the half frame and the unsent ids of the old one do not
+    /// reach into the next.
+    #[test]
+    fn a_new_connection_starts_with_an_empty_reassembly() {
+        struct Game;
+        impl NetGame for Game {
+            type Message = NetFrame;
+            type Input = u8;
+            type JoinData = ();
+            const GAME_ID: &'static str = "regia.bridge_reconnect_test";
+            const PROTOCOL_VERSION: u32 = 1;
+        }
+        let net = crate::LoopbackNet::new();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7778));
+        let mut server: NetServer<Game, _> = NetServer::with_secret(
+            net.bind(addr).expect("bind"),
+            crate::ServerConfig::default(),
+            [3; 32],
+        );
+        let mut world = World::new();
+        ensure_resources(&mut world);
+        // The state the old connection left behind: the head of a frame, and queued sends.
+        let mut bridge = ClientBridge::new();
+        bridge.pending_ack_id = Some(1);
+        bridge.pending_input_id = Some(2);
+        let head = NetFrame {
+            last: false,
+            bytes: vec![1, 2, 3],
+        };
+        assert_eq!(bridge.link.receive(BRIDGE_RELIABLE, head), Ok(None));
+        let mut client: NetClient<Game, _> = NetClient::connect(
+            net.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("bind"),
+            addr,
+            crate::ClientConfig::default(),
+            &(),
+        )
+        .expect("join");
+        let mut peer = None;
+        for now in 0..60 {
+            client.receive(now);
+            bridge.pump_in(&mut world, &mut client);
+            client.flush(now);
+            server.receive(now);
+            while let Some(event) = server.poll_event() {
+                if let ServerEvent::PeerJoined { peer: joined, .. } = event {
+                    peer = Some(joined);
+                    let whole = NetFrame {
+                        last: true,
+                        bytes: vec![9, 1, 0],
+                    };
+                    server.send(joined, BRIDGE_RELIABLE, &whole).expect("queued");
+                }
+            }
+            server.flush(now);
+        }
+        assert!(peer.is_some() && client.is_connected());
+        let inbox = &world.resource::<NetNode>().inbox;
+        let frames: Vec<&[u8]> = inbox.iter().map(|d| d.bytes.as_slice()).collect();
+        assert_eq!(frames, vec![&[9u8, 1, 0][..]], "whole, not behind the old head");
+        assert_eq!((bridge.pending_ack_id, bridge.pending_input_id), (None, None));
     }
 
     #[test]

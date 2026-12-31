@@ -410,6 +410,10 @@ impl MixerEdit {
 }
 
 impl EditorCommand for MixerEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::set(world, &self.bus, self.after);
     }
@@ -498,7 +502,7 @@ pub fn edit_bus(world: &mut World, bus: &str, req: EditRequest) -> Result<bool, 
         before,
         after,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -515,6 +519,8 @@ fn pump_world(panel: &mut AudioMixerPanel, world: &mut World, source: Source) {
         panel.source = Source::None;
         panel.live_db.clear();
         panel.active_snapshot = None;
+        // The next mixer is a new one and holds no layout yet, also for the same source.
+        panel.layout_sent = None;
         return;
     };
     // Chain, send and snapshot edits reach the mixer as a whole layout (ADR-8354); a rebuild
@@ -587,7 +593,9 @@ pub fn pump(world: &mut World, mut session: Option<&mut crate::pie::PieSession>)
     }
     // Session analysis runs whether or not the dock is open, so a capture an agent started keeps
     // recording (ADR-13425); it returns at once while capture is off.
-    crate::audio_debug_panel::pump(world, session.map(|s| s.app.world_mut()));
+    crate::audio_debug_panel::pump(world, session.as_deref_mut().map(|s| s.app.world_mut()));
+    // The voice-chat section reads whichever world runs, open or not, so an agent's answer is current.
+    crate::voice_chat_panel::pump(world, session.map(|s| s.app.world_mut()));
 }
 
 /// Names a slider for screen readers (the a11y audit's named-widget rule) and keeps its value.
@@ -676,7 +684,10 @@ fn program_rows(ui: &mut egui::Ui, program: &regia_audio::ProgramLoudness) -> bo
             .monospace(),
         );
         reset = ui
-            .small_button(tr!("ed-audio-mixer-panel-reset", "Reset"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-audio-mixer-panel-reset", "Reset"),
+            ))
             .clicked();
     });
     let floor = |x: f32| if x.is_finite() { x } else { METER_FLOOR_DB };
@@ -777,26 +788,30 @@ pub fn audio_mixer_panel(ui: &mut egui::Ui, world: &mut World) {
         }
     });
     if let Some(e) = last_error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            e,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
-    if program_rows(ui, &program) {
-        let mut panel = take_panel(world);
-        panel.request_program_reset();
-        world.insert_resource(panel);
-    }
-    crate::audio_acoustics_panel::acoustics_section(ui, world);
-    crate::audio_debug_panel::debug_section(ui, world);
     let mut requests: Vec<(String, EditRequest)> = Vec::new();
+    // The program, acoustics and debug sections scroll with the bus rows: in a short dock pane
+    // a separate rows area would be left only a sliver of height below them.
     egui::ScrollArea::vertical()
         .id_salt("audio-mixer-scroll")
         .show(ui, |ui| {
+            if program_rows(ui, &program) {
+                let mut panel = take_panel(world);
+                panel.request_program_reset();
+                world.insert_resource(panel);
+            }
+            crate::audio_acoustics_panel::acoustics_section(ui, world);
+            crate::audio_debug_panel::debug_section(ui, world);
+            crate::voice_chat_panel::voice_section(ui, world);
             for (depth, bus, effective_muted, meter) in &rows {
                 ui.horizontal(|ui| {
                     ui.add_space(14.0 * *depth as f32);

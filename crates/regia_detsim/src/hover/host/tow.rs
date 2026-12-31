@@ -636,6 +636,8 @@ impl StateHash for HoverTowCarry {
     }
 }
 
+/// `load` refuses cargo ids that are not unique, ascending and below the next id to hand out
+/// (`bad_value`): a detach finds a record by its id.
 impl DetState for HoverTowCarry {
     const STATE_TAG: [u8; 8] = *b"towcarry";
     const STATE_VERSION: u32 = 1;
@@ -711,6 +713,12 @@ impl DetState for HoverTowCarry {
                 velocity,
                 rotation,
             });
+        }
+        let ascending = cargo.windows(2).all(|pair| pair[0].id < pair[1].id);
+        if !ascending || cargo.last().is_some_and(|record| record.id >= next_cargo_id) {
+            return Err(DetStateError::bad_value(
+                "tow book cargo ids are not ascending below the next id",
+            ));
         }
         Ok(Self {
             tows,
@@ -801,4 +809,50 @@ fn write_body<S: FloorSampler + ?Sized>(body: &mut HoverBody, pose: &GrapplePose
 
 fn finite_vec(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    use crate::state::{DetReadLimits, from_bytes, to_bytes};
+
+    fn cargo(id: u32) -> CargoRecord {
+        CargoRecord {
+            id,
+            carrier: 0,
+            attached: true,
+            local_offset: Vec3::ZERO,
+            local_yaw: 0.0,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            velocity: Vec3::ZERO,
+            rotation: GrappleRotation::YawOnly,
+        }
+    }
+
+    /// Cargo ids are unique, ascending and below the next id to hand out. A book that breaks this
+    /// would give a second record an id already in use, which a detach could then not reach.
+    #[test]
+    fn a_book_with_a_reused_cargo_id_is_refused() {
+        for (ids, next_cargo_id, ok) in [
+            (&[][..], 0, true),
+            (&[0, 1, 5], 6, true),
+            (&[0], 0, false),
+            (&[3], 2, false),
+            (&[2, 2], 3, false),
+            (&[2, 1], 3, false),
+        ] {
+            let book = HoverTowCarry {
+                cargo: ids.iter().copied().map(cargo).collect(),
+                next_cargo_id,
+                ..HoverTowCarry::default()
+            };
+            let bytes = to_bytes(&book).expect("save");
+            let loaded = from_bytes::<HoverTowCarry>(&bytes, DetReadLimits::DEFAULT);
+            match loaded {
+                Ok(loaded) => assert!(ok && loaded == book, "{ids:?} next {next_cargo_id}"),
+                Err(err) => assert!(!ok && err.code() == "bad_value", "{ids:?}: {err}"),
+            }
+        }
+    }
 }

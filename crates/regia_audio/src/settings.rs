@@ -23,6 +23,14 @@ pub struct AudioSettings {
     pub virtual_threshold_db: f32,
     /// Sample rate the offline backend runs at.
     pub sample_rate: u32,
+    /// Rate to ask a device output for, Hz. `None` keeps the device's default configuration
+    /// (the rate [`crate::Audio::output_sample_rate`] already reports). A request the device's
+    /// advertised ranges do not contain is ignored, and the opened rate is still whatever the
+    /// device actually started.
+    pub output_sample_rate: Option<u32>,
+    /// Seed for [`crate::StealPolicy::Random`]. The same seed and the same play sequence
+    /// steal the same voices. Cue variation keeps its own generator.
+    pub world_seed: u64,
 }
 
 /// Lowest rate the offline backend runs at, Hz. kira sizes reverb and delay buffers from the
@@ -39,7 +47,54 @@ impl Default for AudioSettings {
             voice_limit: None,
             virtual_threshold_db: -48.0,
             sample_rate: 48_000,
+            output_sample_rate: None,
+            world_seed: 0,
         }
+    }
+}
+
+/// The device rate to open at, or `None` when `requested` sits in no advertised range.
+///
+/// An empty `ranges` list means the device did not advertise any (ask for `requested` and let
+/// the open fail over). Each pair is an inclusive `(min_hz, max_hz)` span. A reversed pair
+/// matches nothing.
+#[must_use]
+pub fn accepted_output_rate(requested: u32, ranges: &[(u32, u32)]) -> Option<u32> {
+    if ranges.is_empty() {
+        return Some(requested);
+    }
+    ranges
+        .iter()
+        .any(|&(min, max)| requested >= min && requested <= max)
+        .then_some(requested)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_inside_a_range_is_accepted() {
+        assert_eq!(accepted_output_rate(44_100, &[(8_000, 48_000)]), Some(44_100));
+    }
+
+    #[test]
+    fn a_request_outside_every_range_is_refused() {
+        assert_eq!(
+            accepted_output_rate(96_000, &[(8_000, 48_000), (44_100, 48_000)]),
+            None
+        );
+    }
+
+    #[test]
+    fn an_empty_range_list_asks_for_the_request() {
+        assert_eq!(accepted_output_rate(48_000, &[]), Some(48_000));
+    }
+
+    #[test]
+    fn the_default_settings_do_not_request_a_device_rate() {
+        assert_eq!(AudioSettings::default().output_sample_rate, None);
+        assert_eq!(AudioSettings::default().world_seed, 0);
     }
 }
 

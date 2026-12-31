@@ -228,6 +228,8 @@ lowest round trips wins. Call `seat.note_host_heard` when the transport hears
 the host, so delayed frames are not treated as a dead host. A player who
 dropped, including the old host, returns with `resume` and `catch_up` on the
 new host.
+There is no minimum seat count: when one seat is left, it becomes the host
+and the match keeps running (ADR-16110).
 
 Replication games use a different hand-off (a warm successor for a listen
 server). That path is

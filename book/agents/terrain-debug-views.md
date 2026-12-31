@@ -71,7 +71,9 @@ the difference of the medians.
 ## Reading the numbers
 
 On the HDR target, a value of 1 prints like a white Lambert surface in full sun (`E_sun / π`, the scale `dbg_k`). The
-frame's exposure is applied on top, but the HDR pre-exposure is not. Read values from a float dump, not the PNG:
+views are written with the HDR target's pre-exposure, as the lit terrain is, so the frame's exposure applies to them
+as it does to the lit frame: at a sunlit exposure (EV100 14.5) a weight of 1 prints near white, not clipped (ADR-14970).
+Read values from a float dump, not the PNG:
 `seeing.dump_resource { "label": "exposed", "format": "exr" }` after each view. Within one view, compare channels
 directly. Across views, divide by `dbg_k`, which is the B channel of view 15 (always 1 · `dbg_k`):
 
@@ -84,7 +86,7 @@ directly. Across views, divide by `dbg_k`, which is the B channel of view 15 (al
   B is the terrain-bounce estimate before irradiance probes replace it. The lit frame multiplies that bounce
   by `1 − probe coverage` (view 14 B). Where view 14 B is 1, skip view 9 B.
 - Where the two sun shadows are not both partial and probe coverage is 0, lit radiance is about
-  albedo × (`dbg_k` · R·G·B of view 8 / `dbg_k³` + view 9 R + view 9 B), up to the HDR pre-exposure. That
+  albedo × (`dbg_k` · R·G·B of view 8 / `dbg_k³` + view 9 R + view 9 B). That
   comparison is not a ±5 % match on ground where both shadows are partial, or where probes cover the point.
 
 To compare with the sky, normalise each frame by the median of its own sky pixels; that cancels each frame's auto
@@ -97,6 +99,30 @@ Look round 2 found the showcase ground about 4× darker than the sky (ADR-1447).
 albedo 0.196, cascade shadow 1, N·L 0.35 (sin 20.5°), cavity, macro AO, ORM AO and SSAO all 0.99–1.0, probe coverage 1,
 and sky light 0.20 of the sun. Every terrain term was as designed. The cause was upstream: the atmosphere's sun was
 0.81× its own sky table value (fixed in ADR-1447), plus a bright horizon band in the sky model.
+
+### A straight grass-to-rock line on a hillside
+
+A hillside that switches from grass to rock along one sharp, straight line, instead of a gradient, is usually a coverage
+gap in the layer rules, not a blend fault (ADR-14903). To find it:
+
+1. Place the camera on the line (`camera.set_path` with one held key and a `look_at` point) and capture
+   `layer_weights` (view 4), `slope` (view 5) and `albedo` (view 3) with `seeing.screenshot`.
+2. In `layer_weights`, a blend shows as a red-to-green gradient across a band of slopes. A gap shows as pure red
+   (layer 0) meeting pure green (layer 1) along a line of constant grey in the `slope` view.
+3. Check the rules: where no layer's slope and altitude bands cover the ground, the terrain gives layer 0 full weight.
+   Where the next layer's band starts, that layer takes all the weight, so the frame shows a line. In the showcase
+   scene, grass stopped at 70 m and snow started at 85 m, so steep ground between them flipped from grass to rock
+   at rock's 0.35 rad slope start.
+4. Fix the rules so the bands overlap, for example by letting grass reach the snow line. Height blend is not the cause.
+   It narrows a slope transition, so a high `height_blend` on both layers can make a wide ramp look like a line from a
+   distance. It leaves a layer without a step only while `hb_a/2 + hb_b/2 < 1 − mix(0.5, 0.12, max hb)` for every
+   pair of layers that meet.
+
+Altitude bands draw a contour line of their own. The ramp at each band edge is `clamp(blend_sharpness / span, 0.01,
+0.5)` of the band's span, so `blend_sharpness` acts as a width in metres and an 80–115 m band ramps over about 1 m.
+`samples/showcase/tests/example_slope.rs` captures these views on the showcase hillside at six distances and counts
+hard grass steps. `samples/showcase/tests/layer_blend.rs` checks the plain, triplanar and height-blended slope
+blends on a synthetic hillside.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

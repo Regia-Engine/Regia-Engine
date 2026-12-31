@@ -35,6 +35,26 @@ pub(crate) fn apply(socket: &UdpSocket, settings: &SocketBufferSettings) -> Sock
     }
 }
 
+/// Raises the send-buffer request to `bytes` and updates `report` with the request and the grant.
+///
+/// Linux and Windows clamp a request over the host's limit; the BSD family (macOS included) refuses
+/// it and keeps the old size, so a refused size is halved until one is taken or the next would be no
+/// larger than the last grant.
+pub(crate) fn raise_send(socket: &UdpSocket, report: &mut SocketBufferReport, bytes: usize) {
+    let mut attempt = bytes;
+    while attempt > report.requested_send && imp::set_buffer(socket, false, attempt).is_err() {
+        attempt /= 2;
+    }
+    report.requested_send = bytes;
+    match imp::get_buffer(socket, false) {
+        Some(send) => report.confirmed_send = send,
+        None => {
+            report.confirmed_send = 0;
+            report.read_back = false;
+        }
+    }
+}
+
 /// A buffer size the platform sockopt can carry. Windows and Unix take a signed 32-bit length.
 fn sock_int(bytes: usize) -> io::Result<i32> {
     i32::try_from(bytes).map_err(|_| {

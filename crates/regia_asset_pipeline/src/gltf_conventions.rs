@@ -6,34 +6,7 @@ use std::collections::BTreeMap;
 use regia_asset::{
     AssetId, LodGroup, LodLevel, MaterialVariant, MaterialVariantSet, PrefabSocket, PrefabSocketSet,
 };
-
-/// Parse `Name_LOD2` → `Some(("Name", 2))`.
-#[must_use]
-pub fn parse_lod_name(name: &str) -> Option<(&str, u32)> {
-    let lod_idx = name.rfind("_LOD")?;
-    let stem = &name[..lod_idx];
-    let suffix = &name[lod_idx + 4..];
-    if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let level: u32 = suffix.parse().ok()?;
-    if stem.is_empty() {
-        return None;
-    }
-    Some((stem, level))
-}
-
-/// Default screen-size threshold for authored LOD `level`: `2^-level` (ADR-7869).
-/// Every supported chain level has a strictly smaller threshold than its predecessor.
-/// Powers of two are exact through level 149, including subnormals; higher levels return zero.
-#[must_use]
-pub fn default_lod_screen_size(level: u32) -> f32 {
-    match level {
-        0..=126 => f32::from_bits((127 - level) << 23),
-        127..=149 => f32::from_bits(1 << (149 - level)),
-        _ => 0.0,
-    }
-}
+pub use regia_asset::{default_lod_screen_size, parse_lod_name};
 
 /// Build [`LodGroup`]s from `(node_name, mesh_id)` pairs that use `_LODn` suffixes, with the
 /// importer's default screen sizes ([`default_lod_screen_size`]).

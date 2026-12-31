@@ -145,21 +145,26 @@ impl PtDecal {
     }
 }
 
+/// The decals that will be packed, in application order (ascending priority, stable). The records
+/// and the grid both come from this, so a grid index names the same record in each.
+fn ordered(decals: &[PtDecal]) -> Vec<&PtDecal> {
+    let mut order: Vec<&PtDecal> = decals
+        .iter()
+        .filter(|d| d.is_well_formed() && decal_packed_finite(d))
+        .collect();
+    order.sort_by_key(|d| d.priority);
+    order
+}
+
 /// The packed words of `decals`, in application order (ascending priority, stable); the caller
 /// appends the trailer (`push_trailer`) with `words.len() / DECAL_WORDS` as the count.
 /// Decals that are not [`PtDecal::is_well_formed`] are left out. `textures` is the scene's
 /// texture count (an atlas index past it samples as a solid rectangle).
 pub(crate) fn pack_decals(decals: &[PtDecal], textures: usize) -> Vec<u32> {
-    let mut order: Vec<&PtDecal> = decals.iter().filter(|d| d.is_well_formed()).collect();
-    order.sort_by_key(|d| d.priority);
+    let order = ordered(decals);
     let mut words = Vec::with_capacity(order.len() * DECAL_WORDS);
     let f = |v: f32| v.to_bits();
     for d in order {
-        // A zero quaternion normalises to NaN axes (`abs(NaN) > 1` is false, so the box
-        // test would keep it). A non-finite centre, extent or colour does the same.
-        if !decal_packed_finite(d) {
-            continue;
-        }
         let (r, u, fw) = d.axes();
         let mask = if d.receiver_mask == u32::MAX {
             0
@@ -210,6 +215,15 @@ pub(crate) fn pack_decals(decals: &[PtDecal], textures: usize) -> Vec<u32> {
         ]);
     }
     words
+}
+
+/// The grid words (header, table, indices) for `decals`, appended right after the records at word
+/// offset `base` (the first word after `first + count * DECAL_WORDS`). See `decal_grid` for the
+/// layout; the shader reads the header at that offset and culls the linear walk to a cell.
+pub(crate) fn pack_decal_grid(decals: &[PtDecal], base: u32) -> Vec<u32> {
+    let order = ordered(decals);
+    let grid = crate::decal_grid::build_grid(&order);
+    crate::decal_grid::pack_grid(&grid, base)
 }
 
 /// False when the packed floats would be non-finite or the axes degenerate: a zero-length,
@@ -267,7 +281,10 @@ pub(crate) fn push_trailer(words: &mut Vec<u32>, first: u32, count: u32) {
 const FNS: &str = r"
 // ---- Projected decals (ADR-2951, `regia_pt::decal`) ----
 // The word buffer ends with the trailer [first decal word, decal count, magic, 0]; each decal
-// is 36 words (see `pack_decals`, `push_trailer`). Mirrors `regia_vfx`'s `fs_decal` on the hit's material inputs.
+// is 36 words (see `pack_decals`, `push_trailer`). Mirrors `regia_vfx`'s `fs_decal` on the hit's
+// material inputs. A hit finds its decals through a world-space grid (ADR-16295): the grid header,
+// table and index list follow the records, and `pt_apply_decals` reads one cell's short list plus
+// the large list instead of every decal.
 var<private> pt_decal_emissive: vec3<f32>;
 
 fn pt_decal_f(o: u32) -> f32 {
@@ -309,10 +326,135 @@ fn pt_decal_luma(index: u32, uv: vec2<f32>) -> f32 {
     return dot(pt_decal_tex(index, uv).rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// Applies every decal over `p` to the surface inputs `shade_vertex` keeps one variable per member
-// (`base`, `perceptual`, `n`; ADR-7879). `n_recv` is the receiver's interpolated normal (the
-// frame's receiver target holds the mesh or heightfield normal, not the mapped one); `layer` is
-// the receiver layer (0 terrain, 1 static mesh). Sets `pt_decal_emissive`.
+// ---- The decal grid (ADR-16295): a cell's hash and its key in the table. The CPU builder
+// (`decal_grid`) runs the same arithmetic, so the tests check the lookup the shader uses.
+
+fn pt_decal_hash(cx: i32, cy: i32, cz: i32) -> u32 {
+    return (u32(cx) * 73856093u) ^ (u32(cy) * 19349663u) ^ (u32(cz) * 83492791u);
+}
+
+fn pt_decal_key_xz(cx: i32, cz: i32) -> u32 {
+    return u32(cx + 32768) | (u32(cz + 32768) << 16u);
+}
+
+fn pt_decal_key_y(cy: i32) -> u32 {
+    return u32(cy + 32768);
+}
+
+fn pt_decal_in_range(cx: i32, cy: i32, cz: i32) -> bool {
+    return cx >= -32768 && cx < 32768 && cy >= -32768 && cy < 32768 && cz >= -32768 && cz < 32768;
+}
+
+// Applies one decal, whose record is at word offset `o`, over `p` to the surface inputs
+// `shade_vertex` keeps one variable per member (`base`, `perceptual`, `n`; ADR-7879). `n_recv` is
+// the receiver's interpolated normal (the frame's receiver target holds the mesh or heightfield
+// normal, not the mapped one); `layer` is the receiver layer (0 terrain, 1 static mesh). Adds to
+// `pt_decal_emissive`.
+fn pt_decal_apply_one(
+    o: u32,
+    in_base: ptr<function, vec3<f32>>,
+    in_perceptual: ptr<function, f32>,
+    in_n: ptr<function, vec3<f32>>,
+    p: vec3<f32>,
+    n_recv: vec3<f32>,
+    layer: u32,
+) {
+    let right = pt_decal_v3(o);
+    let up = pt_decal_v3(o + 4u);
+    let fwd = pt_decal_v3(o + 8u);
+    let center = pt_decal_v3(o + 12u);
+    let rel = p - center;
+    let x = dot(rel, right) / max(pt_decal_f(o + 3u), 1e-5);
+    let y = dot(rel, up) / max(pt_decal_f(o + 7u), 1e-5);
+    let z = dot(rel, fwd) / max(pt_decal_f(o + 11u), 1e-5);
+    if (!(abs(x) <= 1.0 && abs(y) <= 1.0 && abs(z) <= 1.0)) {
+        return;
+    }
+    let mask = textures[o + 32u];
+    if (mask != 0u && (mask & (1u << min(layer, 31u))) == 0u) {
+        return;
+    }
+    let channels = textures[o + 33u];
+    let atlas = textures[o + 34u];
+    let facing = abs(dot(n_recv, fwd));
+    let a0 = pt_decal_f(o + 28u);
+    let a1 = pt_decal_f(o + 29u);
+    var grazing = 1.0;
+    if (a1 > a0) {
+        grazing = pt_decal_smooth(a0, a1, facing);
+    }
+    let feather = (1.0 - pt_decal_smooth(0.7, 1.0, abs(x))) * (1.0 - pt_decal_smooth(0.7, 1.0, abs(y)));
+    let edge = mix(1.0, feather, clamp(pt_decal_f(o + 27u), 0.0, 1.0));
+    let dist = length(globals.cam_pos.xyz - center);
+    let d0 = pt_decal_f(o + 30u);
+    let d1 = pt_decal_f(o + 31u);
+    var dist_fade = 1.0;
+    if (d1 > d0) {
+        dist_fade = 1.0 - pt_decal_smooth(d0, d1, dist);
+    }
+    var tint = vec3<f32>(1.0);
+    var coverage = 1.0;
+    var auv = vec2<f32>(0.5);
+    if (atlas != NONE) {
+        auv = clamp(vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        let texel_c = pt_decal_tex(atlas, auv);
+        tint = texel_c.rgb;
+        coverage = texel_c.a;
+    }
+    let albedo = pt_decal_v3(o + 16u) * tint;
+    let w = pt_decal_f(o + 15u) * grazing * edge * dist_fade * coverage;
+    if (!(w > 1e-4)) {
+        return;
+    }
+    let strength = clamp(pt_decal_f(o + 23u), 0.0, 1.0);
+    if ((channels & 1u) != 0u) {
+        if (pt_decal_f(o + 19u) < 0.5) {
+            *in_base = *in_base * mix(vec3<f32>(1.0), albedo, w);
+        } else {
+            *in_base = mix(*in_base, albedo, w);
+        }
+    }
+    // The decal's normal: the atlas luma as a height along the decal's axes, then the
+    // authored tangent-space normal by whiteout (Barré-Brisebois & Hill 2012).
+    var n_base = n_recv;
+    if ((channels & 2u) != 0u && atlas != NONE) {
+        let eps = 1.0 / 64.0;
+        let h = dot(tint, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let hx = pt_decal_luma(atlas, clamp(auv + vec2<f32>(eps, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)));
+        let hy = pt_decal_luma(atlas, clamp(auv + vec2<f32>(0.0, eps), vec2<f32>(0.0), vec2<f32>(1.0)));
+        let du = (hx - h) / eps;
+        let dv = (hy - h) / eps;
+        let scale = strength * 0.95;
+        n_base = normalize(n_recv + right * (-du * scale) + up * (dv * scale));
+    }
+    var n_shade = n_base;
+    let nxy = vec2<f32>(pt_decal_f(o + 20u), pt_decal_f(o + 21u));
+    if (dot(nxy, nxy) > 1e-6) {
+        let nz = sqrt(max(0.0, 1.0 - dot(nxy, nxy)));
+        var t = right - n_base * dot(right, n_base);
+        if (dot(t, t) < 1e-6) {
+            t = up - n_base * dot(up, n_base);
+        }
+        t = normalize(t);
+        let b = cross(n_base, t);
+        let n_ts = normalize(vec3<f32>(nxy, nz));
+        n_shade = normalize(t * n_ts.x + b * n_ts.y + n_base * n_ts.z);
+    }
+    if ((channels & 2u) != 0u) {
+        let n_decal = normalize(mix(*in_n, n_shade, strength));
+        *in_n = normalize(mix(*in_n, n_decal, w));
+    }
+    if ((channels & 4u) != 0u) {
+        *in_perceptual = mix(*in_perceptual, clamp(pt_decal_f(o + 22u), 0.0, 1.0), w);
+    }
+    if ((channels & 8u) != 0u) {
+        pt_decal_emissive = pt_decal_emissive + pt_decal_v3(o + 24u) * w;
+    }
+}
+
+// Applies the decals whose boxes hold `p`, found through the grid (ADR-16295) instead of walking
+// every record: the large decals first, then the cell's, each in ascending draw order, so a decal
+// that is not large applies exactly as the linear walk did. Sets `pt_decal_emissive`.
 fn pt_apply_decals(
     in_base: ptr<function, vec3<f32>>,
     in_perceptual: ptr<function, f32>,
@@ -333,98 +475,45 @@ fn pt_apply_decals(
     }
     let first_word = textures[tail - 4u];
     let decal_count = textures[tail - 3u];
-    for (var k = 0u; k < decal_count; k = k + 1u) {
-        let o = first_word + k * 36u;
-        let right = pt_decal_v3(o);
-        let up = pt_decal_v3(o + 4u);
-        let fwd = pt_decal_v3(o + 8u);
-        let center = pt_decal_v3(o + 12u);
-        let rel = p - center;
-        let x = dot(rel, right) / max(pt_decal_f(o + 3u), 1e-5);
-        let y = dot(rel, up) / max(pt_decal_f(o + 7u), 1e-5);
-        let z = dot(rel, fwd) / max(pt_decal_f(o + 11u), 1e-5);
-        if (!(abs(x) <= 1.0 && abs(y) <= 1.0 && abs(z) <= 1.0)) {
-            continue;
+    // The grid header follows the records. Without one (a decal set packed before this lookup
+    // existed) fall back to the linear walk.
+    let gh = first_word + decal_count * 36u;
+    if (textures[gh + 6u] == 0u) {
+        for (var k = 0u; k < decal_count; k = k + 1u) {
+            pt_decal_apply_one(first_word + k * 36u, in_base, in_perceptual, in_n, p, n_recv, layer);
         }
-        let mask = textures[o + 32u];
-        if (mask != 0u && (mask & (1u << min(layer, 31u))) == 0u) {
-            continue;
-        }
-        let channels = textures[o + 33u];
-        let atlas = textures[o + 34u];
-        let facing = abs(dot(n_recv, fwd));
-        let a0 = pt_decal_f(o + 28u);
-        let a1 = pt_decal_f(o + 29u);
-        var grazing = 1.0;
-        if (a1 > a0) {
-            grazing = pt_decal_smooth(a0, a1, facing);
-        }
-        let feather = (1.0 - pt_decal_smooth(0.7, 1.0, abs(x))) * (1.0 - pt_decal_smooth(0.7, 1.0, abs(y)));
-        let edge = mix(1.0, feather, clamp(pt_decal_f(o + 27u), 0.0, 1.0));
-        let dist = length(globals.cam_pos.xyz - center);
-        let d0 = pt_decal_f(o + 30u);
-        let d1 = pt_decal_f(o + 31u);
-        var dist_fade = 1.0;
-        if (d1 > d0) {
-            dist_fade = 1.0 - pt_decal_smooth(d0, d1, dist);
-        }
-        var tint = vec3<f32>(1.0);
-        var coverage = 1.0;
-        var auv = vec2<f32>(0.5);
-        if (atlas != NONE) {
-            auv = clamp(vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-            let texel_c = pt_decal_tex(atlas, auv);
-            tint = texel_c.rgb;
-            coverage = texel_c.a;
-        }
-        let albedo = pt_decal_v3(o + 16u) * tint;
-        let w = pt_decal_f(o + 15u) * grazing * edge * dist_fade * coverage;
-        if (!(w > 1e-4)) {
-            continue;
-        }
-        let strength = clamp(pt_decal_f(o + 23u), 0.0, 1.0);
-        if ((channels & 1u) != 0u) {
-            if (pt_decal_f(o + 19u) < 0.5) {
-                *in_base = *in_base * mix(vec3<f32>(1.0), albedo, w);
-            } else {
-                *in_base = mix(*in_base, albedo, w);
+        return;
+    }
+    let table_off = textures[gh + 0u];
+    let table_mask = textures[gh + 1u];
+    let large_count = textures[gh + 2u];
+    let indices_off = textures[gh + 3u];
+    let cell_size = pt_decal_f(gh + 4u);
+    let max_probes = textures[gh + 5u];
+    // The large decals (a box over many cells) apply first, then the cell's short list.
+    for (var i = 0u; i < large_count; i = i + 1u) {
+        pt_decal_apply_one(first_word + textures[indices_off + i] * 36u, in_base, in_perceptual, in_n, p, n_recv, layer);
+    }
+    let cx = i32(floor(p.x / cell_size));
+    let cy = i32(floor(p.y / cell_size));
+    let cz = i32(floor(p.z / cell_size));
+    if (table_mask != 0u && pt_decal_in_range(cx, cy, cz)) {
+        let home = pt_decal_hash(cx, cy, cz) & table_mask;
+        for (var probe = 0u; probe < max_probes; probe = probe + 1u) {
+            let slot = (home + probe) & table_mask;
+            let s0 = textures[table_off + slot * 3u];
+            let s1 = textures[table_off + slot * 3u + 1u];
+            let count = s1 >> 16u;
+            if (count == 0u) {
+                break; // an empty slot: the cell is not in the table
             }
-        }
-        // The decal's normal: the atlas luma as a height along the decal's axes, then the
-        // authored tangent-space normal by whiteout (Barré-Brisebois & Hill 2012).
-        var n_base = n_recv;
-        if ((channels & 2u) != 0u && atlas != NONE) {
-            let eps = 1.0 / 64.0;
-            let h = dot(tint, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let hx = pt_decal_luma(atlas, clamp(auv + vec2<f32>(eps, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)));
-            let hy = pt_decal_luma(atlas, clamp(auv + vec2<f32>(0.0, eps), vec2<f32>(0.0), vec2<f32>(1.0)));
-            let du = (hx - h) / eps;
-            let dv = (hy - h) / eps;
-            let scale = strength * 0.95;
-            n_base = normalize(n_recv + right * (-du * scale) + up * (dv * scale));
-        }
-        var n_shade = n_base;
-        let nxy = vec2<f32>(pt_decal_f(o + 20u), pt_decal_f(o + 21u));
-        if (dot(nxy, nxy) > 1e-6) {
-            let nz = sqrt(max(0.0, 1.0 - dot(nxy, nxy)));
-            var t = right - n_base * dot(right, n_base);
-            if (dot(t, t) < 1e-6) {
-                t = up - n_base * dot(up, n_base);
+            if (s0 == pt_decal_key_xz(cx, cz) && (s1 & 0xFFFFu) == pt_decal_key_y(cy)) {
+                let start = textures[table_off + slot * 3u + 2u];
+                for (var i = 0u; i < count; i = i + 1u) {
+                    pt_decal_apply_one(first_word + textures[indices_off + start + i] * 36u, in_base, in_perceptual, in_n, p, n_recv, layer);
+                }
+                break;
             }
-            t = normalize(t);
-            let b = cross(n_base, t);
-            let n_ts = normalize(vec3<f32>(nxy, nz));
-            n_shade = normalize(t * n_ts.x + b * n_ts.y + n_base * n_ts.z);
-        }
-        if ((channels & 2u) != 0u) {
-            let n_decal = normalize(mix(*in_n, n_shade, strength));
-            *in_n = normalize(mix(*in_n, n_decal, w));
-        }
-        if ((channels & 4u) != 0u) {
-            *in_perceptual = mix(*in_perceptual, clamp(pt_decal_f(o + 22u), 0.0, 1.0), w);
-        }
-        if ((channels & 8u) != 0u) {
-            pt_decal_emissive = pt_decal_emissive + pt_decal_v3(o + 24u) * w;
         }
     }
 }
@@ -570,5 +659,9 @@ mod tests {
         assert!(composed.contains(&format!("{TRAILER_MAGIC:#x}u")));
         // The base kernel text calls nothing: a decal-free scene traces the same module.
         assert!(!base.contains("pt_apply_decals("));
+        // The composed decal region must parse and compose (naga), so a WGSL typo in the grid or
+        // the apply loop fails here rather than on the GPU.
+        regia_render::compose_source(&composed, "pt.wgsl+decals", std::collections::HashMap::new())
+            .unwrap_or_else(|e| panic!("composed decal source does not compose: {e}"));
     }
 }

@@ -186,9 +186,9 @@ pub enum HostStd {
 }
 
 /// Whether this process links Rust's dynamic `std`, on every platform. Linux asks the loader's
-/// own map (`/proc/self/maps`); Windows and macOS read the executable's file bytes with the
-/// bounds-checked object readers and look for `std-*.dll` or `libstd-*.dylib` among the libraries
-/// it asks for (ADR-2844).
+/// own map (`/proc/self/maps`); Windows, macOS and FreeBSD read the executable's file bytes with
+/// the bounds-checked object readers and look for `std-*.dll`, `libstd-*.dylib` or `libstd-*.so`
+/// among the libraries it asks for (ADR-2844).
 #[must_use]
 pub fn host_links_dynamic_std() -> HostStd {
     if cfg!(target_os = "linux") {

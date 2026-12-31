@@ -22,11 +22,8 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(test, feature = "media-encode"))]
 use std::ffi::{OsStr, OsString};
-#[cfg(any(test, feature = "media-encode"))]
 use std::path::{Path, PathBuf};
-#[cfg(any(test, feature = "media-encode"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "media-encode")]
@@ -385,7 +382,6 @@ pub struct EncodeReport {
 
 /// A same-directory name for moving `dest` aside. Unique across processes and threads so two
 /// encodes finishing together do not share a backup.
-#[cfg(any(test, feature = "media-encode"))]
 fn replace_backup(dest: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -405,7 +401,6 @@ fn replace_backup(dest: &Path) -> PathBuf {
 /// part still cannot take its place. The previous output is never deleted first: the caller's
 /// `Drop` still removes the part file. Anything else at `dest` (a directory, a link) is not an
 /// earlier take: it stays where it is and the first error is returned.
-#[cfg(any(test, feature = "media-encode"))]
 pub(crate) fn replace_finished_part(part: &Path, dest: &Path) -> std::io::Result<()> {
     match std::fs::rename(part, dest) {
         Ok(()) => Ok(()),

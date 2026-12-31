@@ -14,22 +14,37 @@
 //! gets them) and `surface` (a window surface that cannot be created: reason
 //! `surface_unavailable`, exit code [`regia_render::SURFACE_UNAVAILABLE_EXIT_CODE`]).
 //!
+//! Three more children cover the process-wide listeners (`gpu_health::on_device_lost`, ADR-16867):
+//! `listeners` (registration order, a removed and a dropped handle, a listener that panics; the
+//! file they write is there after the process has ended, and the one crash bundle is still the
+//! device-lost one), `listener_thread` (the loss is reported on another thread: the frame thread
+//! asks for no exit while a listener is still running) and `listener_overrun` (a listener that
+//! does not return: the exit watchdog ends the process with the device-lost code).
+//!
 //! `cargo test -p regia --test device_lost_exit`
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use regia::prelude::*;
 use regia_framework::feedback::{FeedbackConfig, FeedbackPlugin, list_bundles};
 use regia_platform::{LifecycleEvent, apply_transition};
-use regia_render::{PipelineWarmQueue, RenderDevice};
+use regia_render::{DeviceLostInfo, PipelineWarmQueue, RenderDevice, gpu_health};
 
 const CHILD_ENV: &str = "REGIA_DEVICE_LOST_CHILD";
 const VARIANT_ENV: &str = "REGIA_DEVICE_LOST_VARIANT";
 const SKIP_MARK: &str = "device_lost_exit: skipped";
 /// From the loss to the exit request.
 const EXIT_WITHIN: Duration = Duration::from_secs(2);
+/// The file the listener children write, in the bundle folder's parent.
+const SAVED_FILE: &str = "saved.txt";
+/// How long the overrunning listener blocks: far past the exit watchdog, and finite so that a
+/// build without the watchdog fails instead of hanging.
+const OVERRUN: Duration = Duration::from_secs(90);
+/// Frames the app runs while a listener on another thread is held.
+const FRAMES_WHILE_LISTENING: usize = 5;
 
 fn main() -> ExitCode {
     regia_framework::feedback::run_crash_monitor_if_requested();
@@ -50,11 +65,16 @@ fn parent() -> ExitCode {
     {
         return ExitCode::SUCCESS;
     }
+    // The overrun child sleeps until its watchdog fires, so it runs beside the others.
+    let overrun = std::thread::spawn(run_overrun);
     let mut failed = false;
-    for variant in ["telemetry", "render", "surface"] {
+    for variant in ["telemetry", "render", "surface", "listeners", "listener_thread"] {
         if !run_variant(variant) {
             failed = true;
         }
+    }
+    if !overrun.join().unwrap_or(false) {
+        failed = true;
     }
     if failed {
         return ExitCode::FAILURE;
@@ -131,6 +151,17 @@ fn run_variant(variant: &str) -> bool {
     if !stdout.contains("device_lost_exit: exit requested") {
         problems.push("the child never saw an exit request".to_owned());
     }
+    let want_saved = match variant {
+        "listeners" => Some("first: device_lost\nlast: device_lost\n"),
+        "listener_thread" => Some("saved after the wait\n"),
+        _ => None,
+    };
+    if let Some(want) = want_saved {
+        let saved = std::fs::read_to_string(root.join(SAVED_FILE)).ok();
+        if saved.as_deref() != Some(want) {
+            problems.push(format!("the listeners left {saved:?}, wanted {want:?}"));
+        }
+    }
     let written = list_bundles(&bundles);
     match written.first() {
         None => problems.push("no crash bundle written".to_owned()),
@@ -166,6 +197,45 @@ fn run_variant(variant: &str) -> bool {
     }
 }
 
+/// Runs the `listener_overrun` child; true when the exit watchdog ended it with the device-lost
+/// code while the listener was still blocked (or it skipped without a GPU).
+fn run_overrun() -> bool {
+    let out = std::env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .env(CHILD_ENV, std::env::temp_dir())
+            .env(VARIANT_ENV, "listener_overrun")
+            .stdin(Stdio::null())
+            .output()
+    });
+    let out = match out {
+        Ok(out) => out,
+        Err(err) => {
+            eprintln!("device_lost_exit[listener_overrun]: cannot run the child: {err}");
+            return false;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if stdout.contains(SKIP_MARK) {
+        println!("{}", stdout.trim());
+        return true;
+    }
+    let ok = out.status.code() == Some(i32::from(regia_render::DEVICE_LOST_EXIT_CODE))
+        && stdout.contains("device_lost_exit: listener blocked")
+        && !stdout.contains("device_lost_exit: listener returned");
+    if ok {
+        println!("device_lost_exit[listener_overrun]: ok (the watchdog ended the process)");
+    } else {
+        eprintln!(
+            "device_lost_exit[listener_overrun]: FAILED: exit {:?} (signal {:?})\n--- child stdout\n{stdout}\n\
+             --- child stderr\n{}",
+            out.status.code(),
+            signal_of(&out.status),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    ok
+}
+
 #[cfg(unix)]
 fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
@@ -177,6 +247,91 @@ fn signal_of(_: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
+/// The `listener_overrun` child: no app, only the device, its hooks and a listener that blocks.
+fn overrun_child(device: &RenderDevice) -> ExitCode {
+    gpu_health::install_device_hooks(&device.device);
+    let _listener = gpu_health::on_device_lost(|_| {
+        println!("device_lost_exit: listener blocked");
+        std::thread::sleep(OVERRUN);
+        println!("device_lost_exit: listener returned");
+    });
+    device.device.destroy();
+    let _ = device.wait_idle();
+    println!("device_lost_exit: FAILED: the process outlived the overrunning listener");
+    ExitCode::FAILURE
+}
+
+/// Appends `line` to the file `path`.
+fn append(path: &Path, line: &str) {
+    use std::io::Write;
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if let Err(err) = written {
+        println!("device_lost_exit: cannot write {}: {err}", path.display());
+    }
+}
+
+/// The `listeners` child's registrations. Returns the handles that stay registered.
+fn register_listeners(saved: &Path) -> Vec<gpu_health::ListenerHandle> {
+    let writes = |tag: &'static str| {
+        let saved = saved.to_owned();
+        move |info: &DeviceLostInfo| append(&saved, &format!("{tag}: {}", info.kind()))
+    };
+    let first = gpu_health::on_device_lost(writes("first"));
+    let removed = gpu_health::on_device_lost(writes("removed"));
+    let dropped = gpu_health::on_device_lost(writes("dropped"));
+    let panics = gpu_health::on_device_lost(|_| panic!("test: this listener panics"));
+    let last = gpu_health::on_device_lost(writes("last"));
+    removed.remove();
+    drop(dropped);
+    vec![first, panics, last]
+}
+
+/// Destroys `device` on another thread while a listener holds there, and runs `app` meanwhile.
+/// False when the app asked for the exit before the listener had returned.
+fn lose_on_another_thread(app: &mut App, device: &RenderDevice, saved: &Path) -> bool {
+    // True from the listener; false from the poller when no listener ran.
+    let (entered_tx, entered_rx) = mpsc::channel::<bool>();
+    let no_listener_tx = entered_tx.clone();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let saved = saved.to_owned();
+    let listener = gpu_health::on_device_lost(move |_| {
+        let _ = entered_tx.send(true);
+        if let Ok(release) = release_rx.lock() {
+            let _ = release.recv();
+        }
+        append(&saved, "saved after the wait");
+    });
+    let poller = std::thread::spawn({
+        let device = device.clone();
+        move || {
+            device.device.destroy();
+            let _ = device.wait_idle();
+            let _ = no_listener_tx.send(false);
+        }
+    });
+    let entered = entered_rx.recv() == Ok(true);
+    let mut early = false;
+    for _ in 0..FRAMES_WHILE_LISTENING {
+        app.update();
+        early |= app.should_exit().is_some();
+    }
+    let _ = release_tx.send(());
+    let joined = poller.join().is_ok();
+    drop(listener);
+    if !entered {
+        println!("device_lost_exit: FAILED: the listener did not run");
+    }
+    if early {
+        println!("device_lost_exit: FAILED: exit requested while a listener was running");
+    }
+    entered && joined && !early
+}
+
 fn child(bundles: &Path) -> ExitCode {
     let variant = regia_core::brand::env_var(VARIANT_ENV).unwrap_or_default();
     let device = match RenderDevice::headless() {
@@ -186,6 +341,10 @@ fn child(bundles: &Path) -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
+    if variant == "listener_overrun" {
+        return overrun_child(&device);
+    }
+    let saved = bundles.with_file_name(SAVED_FILE);
     if variant == "render" {
         // What the render plugin does for the device it creates for a window.
         regia_render::gpu_health::install_device_hooks(&device.device);
@@ -213,7 +372,12 @@ fn child(bundles: &Path) -> ExitCode {
         println!("device_lost_exit: FAILED: exit requested before the loss");
         return ExitCode::FAILURE;
     }
-    if variant == "surface" {
+    let _listeners = (variant == "listeners").then(|| register_listeners(&saved));
+    if variant == "listener_thread" {
+        if !lose_on_another_thread(&mut app, &device, &saved) {
+            return ExitCode::FAILURE;
+        }
+    } else if variant == "surface" {
         // What the surface path does when a window surface cannot be created after its retry
         // (no window on the build machines; `surface.rs` tests the retry itself).
         regia_render::gpu_health::mark_device_lost(

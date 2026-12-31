@@ -9,7 +9,7 @@
 
 use crate::codec::{PCM_FLOAT, RAW_VIDEO, RawVideoDecoder};
 use crate::container::{Marker, TrackKind, id};
-use crate::ebml::{uint_bytes, write_element};
+use crate::ebml::{uint_bytes, write_element, write_size};
 use std::io::{Seek, Write};
 
 /// A track to write.
@@ -916,6 +916,623 @@ fn webm_track_entry(t: &WebmTrack, index: u64) -> Vec<u8> {
     e
 }
 
+/// Video track tuple for [`MatroskaTrack`]: `(width, height, optional FourCC, optional colour)`.
+pub type MatroskaVideoParams = (u32, u32, Option<[u8; 4]>, Option<WebmColour>);
+
+/// A track of a live-capture Matroska stream ([`LiveMkvWriter`] / [`LiveMkvFileWriter`],
+/// ADR-15934). Supports uncompressed FourCC (`V_UNCOMPRESSED` with `I420`), audio `BitDepth`
+/// (`A_PCM/FLOAT/IEEE` 32-bit, `A_PCM/INT/LIT` 16/24-bit), and `WebmColour` metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatroskaTrack {
+    /// Track number, 1..=126.
+    pub number: u64,
+    /// Kind (video or audio).
+    pub kind: TrackKind,
+    /// Matroska codec id (`V_UNCOMPRESSED`, `V_AV1`, `A_PCM/FLOAT/IEEE`, `A_OPUS`, ...).
+    pub codec_id: String,
+    /// Optional CodecPrivate payload.
+    pub codec_private: Vec<u8>,
+    /// `CodecDelay` in nanoseconds; 0 writes none.
+    pub codec_delay_ns: u64,
+    /// `SeekPreRoll` in nanoseconds; 0 writes none.
+    pub seek_pre_roll_ns: u64,
+    /// Nominal frame duration in nanoseconds.
+    pub default_duration_ns: Option<u64>,
+    /// Language tag.
+    pub language: String,
+    /// Video parameters: `(width, height, optional FourCC, optional colour metadata)`.
+    pub video: Option<MatroskaVideoParams>,
+    /// Audio parameters: `(sample_rate_hz, channels, optional bit_depth)`.
+    pub audio: Option<(f64, u8, Option<u8>)>,
+}
+
+fn matroska_track_entry(t: &MatroskaTrack, index: u64) -> Vec<u8> {
+    let mut e = Vec::new();
+    uint_el(&mut e, id::TRACK_NUMBER, t.number);
+    uint_el(
+        &mut e,
+        wid::TRACK_UID,
+        0x5245_4749_1000_0000 | (index << 8) | t.number,
+    );
+    let kind = match t.kind {
+        TrackKind::Video => 1,
+        TrackKind::Audio => 2,
+        TrackKind::Text => 17,
+        TrackKind::Other => 3,
+    };
+    uint_el(&mut e, id::TRACK_TYPE, kind);
+    uint_el(&mut e, wid::FLAG_LACING, 0);
+    uint_el(&mut e, id::FLAG_DEFAULT, 1);
+    write_element(&mut e, id::LANGUAGE, t.language.as_bytes());
+    write_element(&mut e, id::CODEC_ID, t.codec_id.as_bytes());
+    if !t.codec_private.is_empty() {
+        write_element(&mut e, id::CODEC_PRIVATE, &t.codec_private);
+    }
+    if t.codec_delay_ns > 0 {
+        uint_el(&mut e, wid::CODEC_DELAY, t.codec_delay_ns);
+    }
+    if t.seek_pre_roll_ns > 0 {
+        uint_el(&mut e, wid::SEEK_PRE_ROLL, t.seek_pre_roll_ns);
+    }
+    if let Some(d) = t.default_duration_ns {
+        uint_el(&mut e, id::DEFAULT_DURATION, d);
+    }
+    if let Some((w, h, fourcc, colour)) = &t.video {
+        let mut v = Vec::new();
+        uint_el(&mut v, id::PIXEL_WIDTH, u64::from(*w));
+        uint_el(&mut v, id::PIXEL_HEIGHT, u64::from(*h));
+        if let Some(fcc) = fourcc {
+            write_element(&mut v, id::UNCOMPRESSED_FOURCC, fcc);
+        }
+        if let Some(c) = colour {
+            let mut col = Vec::new();
+            uint_el(&mut col, id::MATRIX, u64::from(c.matrix));
+            uint_el(&mut col, id::BITS_PER_CHANNEL, 8);
+            uint_el(&mut col, wid::CHROMA_SITING_HORZ, u64::from(c.chroma_siting.0));
+            uint_el(&mut col, wid::CHROMA_SITING_VERT, u64::from(c.chroma_siting.1));
+            uint_el(&mut col, id::RANGE, u64::from(c.range));
+            uint_el(&mut col, id::TRANSFER, u64::from(c.transfer));
+            uint_el(&mut col, id::PRIMARIES, u64::from(c.primaries));
+            write_element(&mut v, id::COLOUR, &col);
+        }
+        write_element(&mut e, id::VIDEO, &v);
+    }
+    if let Some((rate, channels, bit_depth)) = t.audio {
+        let mut a = Vec::new();
+        write_element(&mut a, id::SAMPLING_FREQUENCY, &rate.to_bits().to_be_bytes());
+        uint_el(&mut a, id::CHANNELS, u64::from(channels));
+        if let Some(bits) = bit_depth {
+            uint_el(&mut a, id::BIT_DEPTH, u64::from(bits));
+        }
+        write_element(&mut e, id::AUDIO, &a);
+    }
+    e
+}
+
+fn validate_matroska_tracks(tracks: &[MatroskaTrack]) -> std::io::Result<()> {
+    if tracks.is_empty() {
+        return Err(invalid_input("a Matroska stream needs at least one track"));
+    }
+    for (i, t) in tracks.iter().enumerate() {
+        if !(1..=126).contains(&t.number) || tracks[..i].iter().any(|o| o.number == t.number) {
+            return Err(invalid_input(format!(
+                "bad or duplicate track number {}",
+                t.number
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_ebml_header(doc_type: &str) -> Vec<u8> {
+    let mut header = Vec::new();
+    uint_el(&mut header, 0x4286, 1);
+    uint_el(&mut header, 0x42F7, 1);
+    uint_el(&mut header, 0x42F2, 4);
+    uint_el(&mut header, 0x42F3, 8);
+    write_element(&mut header, id::DOC_TYPE, doc_type.as_bytes());
+    uint_el(&mut header, 0x4287, 4);
+    uint_el(&mut header, 0x4285, 2);
+    let mut out = Vec::new();
+    write_element(&mut out, id::EBML, &header);
+    out
+}
+
+fn append_element_header(out: &mut Vec<u8>, eid: u32, body_len: u64) {
+    let id_bytes = eid.to_be_bytes();
+    let skip = id_bytes.iter().position(|b| *b != 0).unwrap_or(3);
+    out.extend_from_slice(&id_bytes[skip..]);
+    write_size(out, body_len);
+}
+
+/// Keyframe payloads at or above this size (256 KiB) stream directly as a single-block Cluster
+/// without copying into `self.cluster`, eliminating per-frame multi-megabyte copies at 1440p/4K.
+const DIRECT_CLUSTER_THRESHOLD: usize = 256 * 1024;
+
+fn write_direct_keyframe_cluster<W: Write>(
+    out: &mut W,
+    track: u64,
+    units: i64,
+    data: &[u8],
+    flush: bool,
+) -> std::io::Result<u64> {
+    let mut body_hdr = Vec::with_capacity(32);
+    uint_el(&mut body_hdr, id::TIMESTAMP, units as u64);
+    append_element_header(&mut body_hdr, id::SIMPLE_BLOCK, (data.len() + 4) as u64);
+    body_hdr.push(0x80 | (track as u8));
+    body_hdr.extend_from_slice(&0i16.to_be_bytes());
+    body_hdr.push(0x80);
+
+    let mut prefix = Vec::with_capacity(body_hdr.len() + 12);
+    append_element_header(&mut prefix, id::CLUSTER, (body_hdr.len() + data.len()) as u64);
+    prefix.extend_from_slice(&body_hdr);
+
+    out.write_all(&prefix)?;
+    out.write_all(data)?;
+    if flush {
+        out.flush()?;
+    }
+    Ok((prefix.len() + data.len()) as u64)
+}
+
+fn append_simple_block_borrowed(cluster: &mut Vec<u8>, track: u64, rel: i16, keyframe: bool, data: &[u8]) {
+    append_element_header(cluster, id::SIMPLE_BLOCK, (data.len() + 4) as u64);
+    cluster.push(0x80 | (track as u8));
+    cluster.extend_from_slice(&rel.to_be_bytes());
+    cluster.push(if keyframe { 0x80 } else { 0x00 });
+    cluster.extend_from_slice(data);
+}
+
+fn append_block_to_cluster(cluster: &mut Vec<u8>, block: &WebmBlock, rel: i16) {
+    if block.discard_padding_ns == 0 {
+        append_simple_block_borrowed(cluster, block.track, rel, block.keyframe, &block.data);
+        return;
+    }
+    let mut b = Vec::with_capacity(block.data.len() + 4);
+    b.push(0x80 | (block.track as u8));
+    b.extend_from_slice(&rel.to_be_bytes());
+    b.push(0x00);
+    b.extend_from_slice(&block.data);
+    let mut group = Vec::new();
+    write_element(&mut group, id::BLOCK, &b);
+    write_element(
+        &mut group,
+        wid::DISCARD_PADDING,
+        &block.discard_padding_ns.to_be_bytes(),
+    );
+    if !block.keyframe {
+        write_element(&mut group, id::REFERENCE_BLOCK, &[0xFF]);
+    }
+    write_element(cluster, id::BLOCK_GROUP, &group);
+}
+
+/// A live Matroska writer for any `Write` stream (no `Seek` required), used to feed interleaved
+/// video and audio over pipes with exact millisecond timestamps (ADR-15934).
+pub struct LiveMkvWriter<W: Write> {
+    out: W,
+    video: Option<u64>,
+    cluster: Vec<u8>,
+    cluster_ts: Option<i64>,
+    last_units: i64,
+    flush_each_cluster: bool,
+    stats: WebmStats,
+}
+
+impl<W: Write> LiveMkvWriter<W> {
+    /// Starts a live Matroska stream (`DocType = "matroska"`, unknown-size `Segment`).
+    ///
+    /// # Errors
+    /// Invalid track list or write failure.
+    pub fn new(
+        mut out: W,
+        app: &str,
+        tracks: &[MatroskaTrack],
+        flush_each_cluster: bool,
+    ) -> std::io::Result<Self> {
+        validate_matroska_tracks(tracks)?;
+        let mut head = build_ebml_header("matroska");
+        head.extend_from_slice(&id::SEGMENT.to_be_bytes());
+        head.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let mut info = Vec::new();
+        uint_el(&mut info, id::TIMESTAMP_SCALE, WEBM_TIMESTAMP_SCALE);
+        write_element(&mut info, wid::MUXING_APP, app.as_bytes());
+        write_element(&mut info, wid::WRITING_APP, app.as_bytes());
+        write_element(&mut head, id::INFO, &info);
+
+        let mut tr = Vec::new();
+        for (i, t) in tracks.iter().enumerate() {
+            write_element(&mut tr, id::TRACK_ENTRY, &matroska_track_entry(t, i as u64));
+        }
+        write_element(&mut head, id::TRACKS, &tr);
+        out.write_all(&head)?;
+        if flush_each_cluster {
+            out.flush()?;
+        }
+        let video = tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video)
+            .map(|t| t.number);
+        Ok(Self {
+            out,
+            video,
+            cluster: Vec::new(),
+            cluster_ts: None,
+            last_units: 0,
+            flush_each_cluster,
+            stats: WebmStats {
+                bytes: head.len() as u64,
+                ..WebmStats::default()
+            },
+        })
+    }
+
+    /// Writes one block in non-decreasing presentation timestamp order.
+    ///
+    /// # Errors
+    /// Negative or out-of-order timestamps, or an underlying write error.
+    pub fn write(&mut self, block: &WebmBlock) -> std::io::Result<()> {
+        if block.discard_padding_ns == 0 {
+            return self.write_borrowed(block.track, block.pts_ns, block.keyframe, &block.data);
+        }
+        let rel = self.prepare_cluster(block.track, block.pts_ns, block.keyframe)?;
+        append_block_to_cluster(&mut self.cluster, block, rel);
+        self.stats.blocks += 1;
+        Ok(())
+    }
+
+    /// Writes one `SimpleBlock` from a borrowed payload slice without copying into an intermediate
+    /// buffer, so the caller can recycle pooled frame memory immediately.
+    ///
+    /// # Errors
+    /// Negative or out-of-order timestamps, or an underlying write error.
+    pub fn write_borrowed(
+        &mut self,
+        track: u64,
+        pts_ns: i64,
+        keyframe: bool,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        if Some(track) == self.video && keyframe && data.len() >= DIRECT_CLUSTER_THRESHOLD {
+            if pts_ns < 0 {
+                return Err(invalid_input("negative block timestamp"));
+            }
+            let units = pts_ns / WEBM_TIMESTAMP_SCALE as i64;
+            if units < self.last_units {
+                return Err(invalid_input(format!(
+                    "block at {} ms after one at {} ms: blocks must be in time order",
+                    units, self.last_units
+                )));
+            }
+            self.last_units = units;
+            self.close_cluster()?;
+            let written =
+                write_direct_keyframe_cluster(&mut self.out, track, units, data, self.flush_each_cluster)?;
+            self.stats.bytes += written;
+            self.stats.clusters += 1;
+            self.stats.blocks += 1;
+            return Ok(());
+        }
+        let rel = self.prepare_cluster(track, pts_ns, keyframe)?;
+        append_simple_block_borrowed(&mut self.cluster, track, rel, keyframe, data);
+        self.stats.blocks += 1;
+        Ok(())
+    }
+
+    fn prepare_cluster(&mut self, track: u64, pts_ns: i64, keyframe: bool) -> std::io::Result<i16> {
+        if pts_ns < 0 {
+            return Err(invalid_input("negative block timestamp"));
+        }
+        let units = pts_ns / WEBM_TIMESTAMP_SCALE as i64;
+        if units < self.last_units {
+            return Err(invalid_input(format!(
+                "block at {} ms after one at {} ms: blocks must be in time order",
+                units, self.last_units
+            )));
+        }
+        self.last_units = units;
+        let video_key = Some(track) == self.video && keyframe;
+        let open = self.cluster_ts.is_some_and(|ts| {
+            let full = (video_key && !self.cluster.is_empty())
+                || units - ts > i64::from(i16::MAX)
+                || self.cluster.len() > MAX_CLUSTER_BYTES
+                || (self.video.is_none() && units - ts >= AUDIO_CLUSTER_UNITS);
+            !full
+        });
+        if !open {
+            self.close_cluster()?;
+            self.cluster_ts = Some(units);
+            uint_el(&mut self.cluster, id::TIMESTAMP, units as u64);
+        }
+        Ok((units - self.cluster_ts.unwrap_or(units)) as i16)
+    }
+
+    fn close_cluster(&mut self) -> std::io::Result<()> {
+        if self.cluster.is_empty() {
+            return Ok(());
+        }
+        let mut header = Vec::with_capacity(12);
+        append_element_header(&mut header, id::CLUSTER, self.cluster.len() as u64);
+        self.out.write_all(&header)?;
+        self.out.write_all(&self.cluster)?;
+        if self.flush_each_cluster {
+            self.out.flush()?;
+        }
+        self.stats.bytes += (header.len() + self.cluster.len()) as u64;
+        self.cluster.clear();
+        self.cluster_ts = None;
+        self.stats.clusters += 1;
+        Ok(())
+    }
+
+    /// Current stream statistics.
+    #[must_use]
+    pub fn stats(&self) -> WebmStats {
+        self.stats
+    }
+
+    /// Flushes the final cluster and returns the inner writer and statistics.
+    ///
+    /// # Errors
+    /// Write or flush failure.
+    pub fn finish(mut self) -> std::io::Result<(W, WebmStats)> {
+        self.close_cluster()?;
+        self.out.flush()?;
+        Ok((self.out, self.stats))
+    }
+}
+
+/// A seekable streaming Matroska file writer (ADR-15934): writes clusters as frames arrive,
+/// then appends `Cues` and patches `Duration`, `Segment` size, and `SeekHead` on [`Self::finish`].
+pub struct LiveMkvFileWriter<W: Write + Seek> {
+    out: W,
+    pos: u64,
+    segment_size_at: u64,
+    segment_data: u64,
+    duration_at: u64,
+    cues_seek_at: u64,
+    video: Option<u64>,
+    cluster: Vec<u8>,
+    cluster_ts: Option<i64>,
+    last_units: i64,
+    cues: Vec<(i64, u64, u64)>,
+    stats: WebmStats,
+}
+
+impl<W: Write + Seek> LiveMkvFileWriter<W> {
+    /// Creates a Matroska file writer (`doc_type = "matroska"` or `"webm"`).
+    ///
+    /// # Errors
+    /// Invalid track list or write/seek error.
+    pub fn new(mut out: W, doc_type: &str, app: &str, tracks: &[MatroskaTrack]) -> std::io::Result<Self> {
+        validate_matroska_tracks(tracks)?;
+        let start = out.stream_position()?;
+        let mut head = build_ebml_header(doc_type);
+        head.extend_from_slice(&id::SEGMENT.to_be_bytes());
+        let segment_size_at = start + head.len() as u64;
+        head.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let segment_data = start + head.len() as u64;
+
+        let mut info = Vec::new();
+        uint_el(&mut info, id::TIMESTAMP_SCALE, WEBM_TIMESTAMP_SCALE);
+        write_element(&mut info, wid::MUXING_APP, app.as_bytes());
+        write_element(&mut info, wid::WRITING_APP, app.as_bytes());
+        let duration_in_info = info.len() + 2 + 8;
+        write_element(&mut info, id::DURATION, &0f64.to_bits().to_be_bytes());
+        let mut info_el = Vec::new();
+        write_element(&mut info_el, id::INFO, &info);
+        let info_header = info_el.len() - info.len();
+
+        let mut tr = Vec::new();
+        for (i, t) in tracks.iter().enumerate() {
+            write_element(&mut tr, id::TRACK_ENTRY, &matroska_track_entry(t, i as u64));
+        }
+        let mut tracks_el = Vec::new();
+        write_element(&mut tracks_el, id::TRACKS, &tr);
+
+        let seek_len = {
+            let mut probe = Vec::new();
+            write_element(&mut probe, wid::SEEK_HEAD, &[0u8; 3 * 42]);
+            probe.len() as u64
+        };
+        let info_pos = seek_len;
+        let tracks_pos = info_pos + info_el.len() as u64;
+        let mut seeks = Vec::new();
+        seeks.extend(seek_entry(id::INFO, info_pos));
+        seeks.extend(seek_entry(id::TRACKS, tracks_pos));
+        let cues_entry_at = seeks.len();
+        seeks.extend(seek_entry(id::CUES, 0));
+        let mut seek_head = Vec::new();
+        write_element(&mut seek_head, wid::SEEK_HEAD, &seeks);
+        let seek_body = seek_head.len() - seeks.len();
+
+        let duration_at = segment_data + info_pos + (info_header + duration_in_info) as u64;
+        let cues_seek_at = segment_data + (seek_body + cues_entry_at) as u64;
+        head.extend_from_slice(&seek_head);
+        head.extend_from_slice(&info_el);
+        head.extend_from_slice(&tracks_el);
+        out.write_all(&head)?;
+        let video = tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video)
+            .map(|t| t.number);
+        Ok(Self {
+            out,
+            pos: start + head.len() as u64,
+            segment_size_at,
+            segment_data,
+            duration_at,
+            cues_seek_at,
+            video,
+            cluster: Vec::new(),
+            cluster_ts: None,
+            last_units: 0,
+            cues: Vec::new(),
+            stats: WebmStats {
+                bytes: head.len() as u64,
+                ..WebmStats::default()
+            },
+        })
+    }
+
+    /// Writes one block in non-decreasing presentation timestamp order.
+    ///
+    /// # Errors
+    /// Negative or out-of-order timestamps, or a write error.
+    pub fn write(&mut self, block: &WebmBlock) -> std::io::Result<()> {
+        if block.discard_padding_ns == 0 {
+            return self.write_borrowed(block.track, block.pts_ns, block.keyframe, &block.data);
+        }
+        let rel = self.prepare_cluster(block.track, block.pts_ns, block.keyframe)?;
+        append_block_to_cluster(&mut self.cluster, block, rel);
+        self.stats.blocks += 1;
+        Ok(())
+    }
+
+    /// Writes one `SimpleBlock` from a borrowed payload slice without copying into an intermediate
+    /// buffer, so the caller can recycle pooled frame memory immediately.
+    ///
+    /// # Errors
+    /// Negative or out-of-order timestamps, or a write error.
+    pub fn write_borrowed(
+        &mut self,
+        track: u64,
+        pts_ns: i64,
+        keyframe: bool,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        if Some(track) == self.video && keyframe && data.len() >= DIRECT_CLUSTER_THRESHOLD {
+            if pts_ns < 0 {
+                return Err(invalid_input("negative block timestamp"));
+            }
+            let units = pts_ns / WEBM_TIMESTAMP_SCALE as i64;
+            if units < self.last_units {
+                return Err(invalid_input(format!(
+                    "block at {} ms after one at {} ms: blocks must be in time order",
+                    units, self.last_units
+                )));
+            }
+            self.last_units = units;
+            self.close_cluster()?;
+            self.cues.push((units, self.pos - self.segment_data, track));
+            let written = write_direct_keyframe_cluster(&mut self.out, track, units, data, false)?;
+            self.pos += written;
+            self.stats.bytes = self.pos;
+            self.stats.clusters += 1;
+            self.stats.blocks += 1;
+            return Ok(());
+        }
+        let rel = self.prepare_cluster(track, pts_ns, keyframe)?;
+        append_simple_block_borrowed(&mut self.cluster, track, rel, keyframe, data);
+        self.stats.blocks += 1;
+        Ok(())
+    }
+
+    fn prepare_cluster(&mut self, track: u64, pts_ns: i64, keyframe: bool) -> std::io::Result<i16> {
+        if pts_ns < 0 {
+            return Err(invalid_input("negative block timestamp"));
+        }
+        let units = pts_ns / WEBM_TIMESTAMP_SCALE as i64;
+        if units < self.last_units {
+            return Err(invalid_input(format!(
+                "block at {} ms after one at {} ms: blocks must be in time order",
+                units, self.last_units
+            )));
+        }
+        self.last_units = units;
+        let video_key = Some(track) == self.video && keyframe;
+        let open = self.cluster_ts.is_some_and(|ts| {
+            let full = (video_key && !self.cluster.is_empty())
+                || units - ts > i64::from(i16::MAX)
+                || self.cluster.len() > MAX_CLUSTER_BYTES
+                || (self.video.is_none() && units - ts >= AUDIO_CLUSTER_UNITS);
+            !full
+        });
+        if !open {
+            self.close_cluster()?;
+            self.cluster_ts = Some(units);
+            uint_el(&mut self.cluster, id::TIMESTAMP, units as u64);
+            let cue_track = match self.video {
+                Some(v) if video_key => Some(v),
+                None => Some(track),
+                Some(_) => None,
+            };
+            if let Some(cue_t) = cue_track {
+                self.cues.push((units, self.pos - self.segment_data, cue_t));
+            }
+        }
+        Ok((units - self.cluster_ts.unwrap_or(units)) as i16)
+    }
+
+    fn close_cluster(&mut self) -> std::io::Result<()> {
+        if self.cluster.is_empty() {
+            return Ok(());
+        }
+        let mut header = Vec::with_capacity(12);
+        append_element_header(&mut header, id::CLUSTER, self.cluster.len() as u64);
+        self.out.write_all(&header)?;
+        self.out.write_all(&self.cluster)?;
+        self.pos += (header.len() + self.cluster.len()) as u64;
+        self.stats.bytes = self.pos;
+        self.cluster.clear();
+        self.cluster_ts = None;
+        self.stats.clusters += 1;
+        Ok(())
+    }
+
+    /// Current file statistics.
+    #[must_use]
+    pub fn stats(&self) -> WebmStats {
+        self.stats
+    }
+
+    /// Closes the last cluster, appends `Cues`, and patches `Duration`, `Segment` size, and `SeekHead`.
+    ///
+    /// # Errors
+    /// Write or seek error.
+    pub fn finish(mut self, duration_ns: u64) -> std::io::Result<(W, WebmStats)> {
+        self.close_cluster()?;
+        let cues_pos = self.pos - self.segment_data;
+        if !self.cues.is_empty() {
+            let mut c = Vec::new();
+            for (time, pos, track) in &self.cues {
+                let mut ctp = Vec::new();
+                uint_el(&mut ctp, id::CUE_TRACK, *track);
+                uint_el(&mut ctp, id::CUE_CLUSTER_POSITION, *pos);
+                let mut point = Vec::new();
+                uint_el(&mut point, id::CUE_TIME, *time as u64);
+                write_element(&mut point, id::CUE_TRACK_POSITIONS, &ctp);
+                write_element(&mut c, id::CUE_POINT, &point);
+            }
+            let mut el = Vec::new();
+            write_element(&mut el, id::CUES, &c);
+            self.out.write_all(&el)?;
+            self.pos += el.len() as u64;
+            self.stats.cues = self.cues.len() as u64;
+        }
+        let end = self.pos;
+        let duration_units = duration_ns as f64 / WEBM_TIMESTAMP_SCALE as f64;
+        self.out.seek(std::io::SeekFrom::Start(self.duration_at))?;
+        self.out.write_all(&duration_units.to_bits().to_be_bytes())?;
+        self.out.seek(std::io::SeekFrom::Start(self.segment_size_at))?;
+        let mut size = vec![0x01];
+        size.extend_from_slice(&(end - self.segment_data).to_be_bytes()[1..]);
+        self.out.write_all(&size)?;
+        self.out.seek(std::io::SeekFrom::Start(self.cues_seek_at))?;
+        if self.cues.is_empty() {
+            let mut void = Vec::new();
+            write_element(&mut void, wid::VOID, &[0u8; 42 - 9]);
+            self.out.write_all(&void)?;
+        } else {
+            self.out.write_all(&seek_entry(id::CUES, cues_pos))?;
+        }
+        self.out.seek(std::io::SeekFrom::Start(end))?;
+        self.out.flush()?;
+        self.stats.bytes = end;
+        Ok((self.out, self.stats))
+    }
+}
+
 #[cfg(test)]
 mod webm_writer_tests {
     use super::*;
@@ -1055,5 +1672,51 @@ mod webm_writer_tests {
             n += 1;
         }
         assert_eq!(n, 20);
+    }
+
+    #[test]
+    fn live_mkv_direct_large_keyframe_cluster_demuxes_cleanly() {
+        let tracks = vec![MatroskaTrack {
+            number: 1,
+            kind: TrackKind::Video,
+            codec_id: "V_UNCOMPRESSED".into(),
+            codec_private: Vec::new(),
+            codec_delay_ns: 0,
+            seek_pre_roll_ns: 0,
+            default_duration_ns: Some(16_666_667),
+            language: "und".into(),
+            video: Some((640, 360, Some(*b"I420"), Some(WebmColour::SRGB_BT709_LIMITED))),
+            audio: None,
+        }];
+        let payload = vec![0x5Au8; 345_600]; // >= DIRECT_CLUSTER_THRESHOLD (256 KiB)
+        let mut live = LiveMkvWriter::new(Vec::new(), "t", &tracks, false).expect("live");
+        live.write_borrowed(1, 0, true, &payload).expect("f0");
+        live.write_borrowed(1, 16_000_000, true, &payload).expect("f1");
+        let (stream_bytes, stream_stats) = live.finish().expect("finish");
+        assert_eq!((stream_stats.blocks, stream_stats.clusters), (2, 2));
+        let mut d = MkvDemuxer::open(Cursor::new(stream_bytes)).expect("demux stream");
+        let mut got = Vec::new();
+        while let Some(p) = d.next_packet().expect("pkt") {
+            assert_eq!(p.data.len(), payload.len());
+            got.push(p.pts_ns);
+        }
+        assert_eq!(got, vec![0, 16_000_000]);
+
+        let mut file_w =
+            LiveMkvFileWriter::new(Cursor::new(Vec::new()), "matroska", "t", &tracks).expect("file");
+        file_w.write_borrowed(1, 0, true, &payload).expect("f0");
+        file_w.write_borrowed(1, 16_000_000, true, &payload).expect("f1");
+        let (cursor, file_stats) = file_w.finish(33_000_000).expect("finish");
+        assert_eq!(
+            (file_stats.blocks, file_stats.clusters, file_stats.cues),
+            (2, 2, 2)
+        );
+        let mut fd = MkvDemuxer::open(Cursor::new(cursor.into_inner())).expect("demux file");
+        let mut fpts = Vec::new();
+        while let Some(p) = fd.next_packet().expect("pkt") {
+            assert_eq!(p.data.len(), payload.len());
+            fpts.push(p.pts_ns);
+        }
+        assert_eq!(fpts, vec![0, 16_000_000]);
     }
 }

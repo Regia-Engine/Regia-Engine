@@ -26,7 +26,7 @@
 //! A text box with a filtered drop-down list (the inspector's asset picker).
 
 use egui::text::{CCursor, CCursorRange};
-use egui::{Id, Popup, PopupCloseBehavior, Response, TextEdit, Ui, Widget, WidgetText};
+use egui::{Id, Popup, PopupCloseBehavior, Response, Ui, Widget, WidgetText};
 
 /// A single-line text edit that opens a list of choices filtered by what is typed. Clicking a
 /// choice writes it into the buffer and marks the response changed.
@@ -105,7 +105,7 @@ impl<F: FnMut(&mut Ui, &str) -> Response, V: AsRef<str>, I: Iterator<Item = V>> 
             desired_width,
         } = self;
 
-        let mut edit = TextEdit::singleline(buf).hint_text(hint_text);
+        let mut edit = crate::controls::floor_singleline(ui, buf).hint_text(hint_text);
         if let Some(width) = desired_width {
             edit = edit.desired_width(width);
         }

@@ -622,12 +622,8 @@ fn motion(app: &App) -> Vec<(Vec3, Vec3, f32)> {
     flying(app)
         .iter()
         .map(|a| {
-            let rb = physics.bodies.get(a.body).expect("body");
-            (
-                regia_physics::convert::from_rapier_vec3(rb.linvel()),
-                regia_physics::convert::from_rapier_vec3(rb.center_of_mass()),
-                rb.mass(),
-            )
+            let rb = physics.body_snapshot(a.body).expect("body");
+            (rb.linear_velocity, rb.center_of_mass, rb.mass)
         })
         .collect()
 }
@@ -670,12 +666,7 @@ fn a_second_blast_pushes_chunks_already_in_flight() {
 fn a_blast_wakes_a_sleeping_chunk() {
     let mut app = wall_with_debris();
     let body = flying(&app)[0].body;
-    app.world_mut()
-        .resource_mut::<PhysicsWorld>()
-        .bodies
-        .get_mut(body)
-        .expect("body")
-        .sleep();
+    app.world_mut().resource_mut::<PhysicsWorld>().sleep_body(body);
     detonate(
         &mut app,
         Explosion {
@@ -684,7 +675,7 @@ fn a_blast_wakes_a_sleeping_chunk() {
         },
     );
     let physics = app.world().resource::<PhysicsWorld>();
-    assert!(!physics.bodies.get(body).expect("body").is_sleeping());
+    assert_eq!(physics.body_is_sleeping(body), Some(false));
 }
 
 #[test]
@@ -908,7 +899,7 @@ fn a_body_with_a_child_collider_gets_the_blast() {
         let plain = ball(&mut app, Vec3::new(0.0, 0.0, 3.0));
         settle(&mut app);
         assert!(
-            app.world().get::<regia_physics::RigidBodyHandle>(body).is_some(),
+            app.world().get::<regia_physics::BodyHandle>(body).is_some(),
             "the parent owns the body"
         );
         detonate(

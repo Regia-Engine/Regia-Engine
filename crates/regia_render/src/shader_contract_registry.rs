@@ -21,6 +21,7 @@ pub fn render_contract_rows() -> Vec<ContractRow> {
     rows.extend(crate::fade_overlay::contract_rows());
     rows.extend(crate::dof::contract_rows());
     rows.extend(crate::motion_blur::contract_rows());
+    rows.extend(crate::object_motion_blur::contract_rows());
     rows.extend(crate::local_exposure::contract_rows());
     rows.extend(crate::highend::contract_rows());
     rows.extend(crate::radiance_cache::contract_rows());
@@ -28,11 +29,14 @@ pub fn render_contract_rows() -> Vec<ContractRow> {
     rows.extend(crate::display_stage::contract_rows());
     rows.extend(crate::hwrt::sun_trace::contract_rows());
     rows.extend(crate::hwrt::shadow::contract_rows());
+    rows.extend(crate::hwrt::hit_attr::contract_rows());
+    rows.extend(crate::restir_gi::contract_rows());
     rows.extend(crate::shadow_occlusion::contract_rows());
     rows.extend(crate::contact_shadows::contract_rows());
     rows.extend(crate::gpu_driven::contract_rows());
     rows.extend(crate::prepass_occlusion::contract_rows());
     rows.extend(crate::thin_film::contract_rows());
+    rows.extend(crate::weathering::contract_rows());
     rows.extend(crate::lightmap::contract_rows());
     rows.extend(crate::gi::contract_rows());
     rows.extend(crate::gizmos::render::contract_rows());
@@ -52,20 +56,38 @@ pub fn render_contract_rows() -> Vec<ContractRow> {
     rows.extend(crate::restir_di::depth_gbuffer::contract_rows());
     rows.extend(crate::sssr::contract_rows());
     rows.extend(crate::gi_denoise::gpu::contract_rows());
+    rows.extend(crate::gi_denoise::grid_gpu::contract_rows());
     rows.extend(crate::decal_receiver::contract_rows());
     rows.extend(crate::ssao::contract_rows());
     rows.extend(crate::video_convert::contract_rows());
     rows.extend(crate::outdoor::contract_rows());
     rows.extend(crate::mask_decals::contract_rows());
     rows.extend(crate::visbuffer::gpu::shadow::contract_rows());
+    rows.extend(crate::frame::planar_mirror_contract_rows());
+    rows.extend(crate::frame::glass_caustics_contract_rows());
     rows.extend(crate::frame::rt_reflections_contract_rows());
     rows.extend(crate::web_game::uniforms::contract_rows());
     rows.extend(crate::oit_moments::gpu::contract_rows());
+    rows.extend(crate::frame::strand_pass::contract_rows());
     rows.extend(crate::sparse_volumes::gpu::contract_rows());
     rows.extend(crate::foliage_dynamics::bounds_contract_rows());
     rows.extend(crate::foliage_dynamics::contact_contract_rows());
     rows.extend(crate::foliage_dynamics::modal_contract_rows());
     rows.extend(crate::foliage_dynamics::t0_contract_rows());
+    rows.extend(crate::local_tone::contract_rows());
+    rows.extend(crate::lens_weather::gpu::contract_rows());
+    rows.extend(crate::underwater_optics::contract_rows());
+    rows.extend(crate::underwater_lens::contract_rows());
+    rows.extend(crate::live_capture::contract_rows());
+    rows.extend(crate::underwater_medium::contract_rows());
+    rows.extend(crate::canopy_medium::gpu::contract_rows());
+    rows.extend(crate::mesh_blend::contract_rows());
+    rows.extend(crate::lava_haze::contract_rows());
+    rows.extend(crate::live_capture::contract_rows());
+    rows.extend(crate::pose_instanced::contract_rows());
+    rows.extend(crate::gaussian_splats::gpu::contract_rows());
+    rows.extend(crate::bcn_encode::contract_rows());
+    rows.extend(crate::aurora::contract_rows());
     rows
 }
 

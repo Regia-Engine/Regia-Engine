@@ -8,8 +8,10 @@
 //! headless `regia render --queue` command), so frame counts and frame hashes are identical across
 //! the panel, the CLI, and agents.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
 use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError};
@@ -39,6 +41,243 @@ pub const RENDER_QUEUE_SUFFIX: &str = ".render_queue.ron";
 const SNAPSHOT_DIR: &str = ".regia/render_queue";
 /// Row height in points for the virtualized queue list.
 const ROW_HEIGHT: f32 = 28.0;
+/// Maximum stdout or stderr lines retained per job row.
+pub const MAX_JOB_OUTPUT_LINES: usize = 64;
+/// Maximum total bytes of stdout or stderr retained per job row.
+pub const MAX_JOB_OUTPUT_BYTES: usize = 16 * 1024;
+/// Maximum length in bytes of a single streamed line before truncation at a char boundary.
+pub const MAX_JOB_LINE_BYTES: usize = 1024;
+/// Maximum stream chunks drained per `tick` while the child is still running.
+const MAX_CHUNKS_PER_TICK: usize = 256;
+
+/// Process launch specification for separate-process Render Queue runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessLaunchSpec {
+    /// Executable path or program name.
+    pub program: PathBuf,
+    /// Arguments passed to `program`.
+    pub args: Vec<String>,
+    /// Optional working directory for the child process.
+    pub cwd: Option<PathBuf>,
+    /// Extra environment variables passed to the child process.
+    pub env: Vec<(String, String)>,
+}
+
+/// Builder callback constructing a [`ProcessLaunchSpec`] for a separate-process queue run.
+pub type ProcessLaunchBuilder = dyn Fn(&Path, &str, &[String]) -> ProcessLaunchSpec + Send + Sync;
+
+/// Optional resource overriding how separate-process Render Queue runs spawn their child process
+/// (default: sibling `regia` executable or `"regia"` on `PATH` with `render --project <root>
+/// --queue <queue_path>`).
+#[derive(Resource, Clone)]
+pub struct RenderQueueLauncher {
+    /// Builds the [`ProcessLaunchSpec`] for a separate-process queue run given
+    /// `(project_root, queue_path, default_args)`.
+    pub build: Arc<ProcessLaunchBuilder>,
+}
+
+impl RenderQueueLauncher {
+    /// Creates a launcher from a builder closure.
+    #[must_use]
+    pub fn new(build: impl Fn(&Path, &str, &[String]) -> ProcessLaunchSpec + Send + Sync + 'static) -> Self {
+        Self {
+            build: Arc::new(build),
+        }
+    }
+}
+
+fn default_launch_spec(root: &Path, args: &[String]) -> ProcessLaunchSpec {
+    let exe_name = if cfg!(windows) { "regia.exe" } else { "regia" };
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(exe_name)))
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from(exe_name));
+    ProcessLaunchSpec {
+        program,
+        args: args.to_vec(),
+        cwd: Some(root.to_path_buf()),
+        env: Vec::new(),
+    }
+}
+
+enum StreamEvent {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    StdoutEof,
+    StderrEof,
+}
+
+struct ActiveChildProcess {
+    run_id: u64,
+    child: Child,
+    rx: crossbeam_channel::Receiver<StreamEvent>,
+    stdout_eof: bool,
+    stderr_eof: bool,
+    partial_stdout: Vec<u8>,
+    partial_stderr: Vec<u8>,
+    stdout_partial_truncated: bool,
+    stderr_partial_truncated: bool,
+    exit_status: Option<ExitStatus>,
+    stdout_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ActiveChildProcess {
+    fn spawn(run_id: u64, spec: &ProcessLaunchSpec) -> Result<Self, std::io::Error> {
+        let mut cmd = regia_core::program::command_at(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, rx) = crossbeam_channel::bounded(512);
+        let stdout_thread = stdout.map(|pipe| {
+            let tx_out = tx.clone();
+            std::thread::spawn(move || read_stream_pipe(pipe, tx_out, false))
+        });
+        let stderr_thread = stderr.map(|pipe| std::thread::spawn(move || read_stream_pipe(pipe, tx, true)));
+        let stdout_eof = stdout_thread.is_none();
+        let stderr_eof = stderr_thread.is_none();
+        Ok(Self {
+            run_id,
+            child,
+            rx,
+            stdout_eof,
+            stderr_eof,
+            partial_stdout: Vec::new(),
+            partial_stderr: Vec::new(),
+            stdout_partial_truncated: false,
+            stderr_partial_truncated: false,
+            exit_status: None,
+            stdout_thread,
+            stderr_thread,
+        })
+    }
+
+    fn terminate_and_join(&mut self) {
+        if self.exit_status.is_none() {
+            let _ = self.child.kill();
+            if let Ok(status) = self.child.wait() {
+                self.exit_status = Some(status);
+            }
+        }
+        // Drop the receiver before joining. `send` blocks when the bounded channel is full,
+        // so a reader stuck in that send would never exit while this thread waited on `join`.
+        let (_idle_tx, idle_rx) = crossbeam_channel::bounded(1);
+        drop(std::mem::replace(&mut self.rx, idle_rx));
+        drop(_idle_tx);
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        self.stdout_eof = true;
+        self.stderr_eof = true;
+    }
+}
+
+impl Drop for ActiveChildProcess {
+    fn drop(&mut self) {
+        self.terminate_and_join();
+    }
+}
+
+fn read_stream_pipe<R: std::io::Read>(
+    mut pipe: R,
+    tx: crossbeam_channel::Sender<StreamEvent>,
+    is_stderr: bool,
+) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                let _ = tx.send(if is_stderr {
+                    StreamEvent::StderrEof
+                } else {
+                    StreamEvent::StdoutEof
+                });
+                break;
+            }
+            Ok(n) => {
+                let event = if is_stderr {
+                    StreamEvent::Stderr(buf[..n].to_vec())
+                } else {
+                    StreamEvent::Stdout(buf[..n].to_vec())
+                };
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = tx.send(if is_stderr {
+                    StreamEvent::StderrEof
+                } else {
+                    StreamEvent::StdoutEof
+                });
+                break;
+            }
+        }
+    }
+}
+
+/// Holds the live child process for a separate-process Render Queue run outside [`RenderQueueRun`]
+/// so [`RenderQueueRun`] stays `Clone + Debug`.
+#[derive(Resource, Default)]
+struct SeparateProcessHost {
+    next_run_id: u64,
+    active: Option<ActiveChildProcess>,
+}
+
+fn push_bounded_line(
+    lines: &mut VecDeque<String>,
+    total_bytes: &mut usize,
+    truncated: &mut bool,
+    raw: &str,
+    already_truncated: bool,
+) {
+    let mut text = if raw.len() <= MAX_JOB_LINE_BYTES {
+        raw.to_string()
+    } else {
+        *truncated = true;
+        let mut end = MAX_JOB_LINE_BYTES;
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw[..end].to_string()
+    };
+    if already_truncated {
+        *truncated = true;
+    }
+    if text.len() > MAX_JOB_OUTPUT_BYTES {
+        *truncated = true;
+        let mut end = MAX_JOB_OUTPUT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    *total_bytes = total_bytes.saturating_add(text.len());
+    lines.push_back(text);
+    while lines.len() > MAX_JOB_OUTPUT_LINES || (*total_bytes > MAX_JOB_OUTPUT_BYTES && lines.len() > 1) {
+        if let Some(evicted) = lines.pop_front() {
+            *total_bytes = total_bytes.saturating_sub(evicted.len());
+            *truncated = true;
+        } else {
+            break;
+        }
+    }
+}
 
 /// Status of an individual job inside a [`RenderQueueRun`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +368,14 @@ pub struct QueueJobRecord {
     pub error: Option<String>,
     /// Underlying `render.out_job` job id while active or after completion.
     pub render_job_id: Option<u64>,
+    /// Bounded stdout lines streamed from a separate-process child for this job row.
+    pub stdout_lines: VecDeque<String>,
+    /// Bounded stderr lines streamed from a separate-process child for this job row.
+    pub stderr_lines: VecDeque<String>,
+    /// True when oldest lines or oversized line bytes were dropped to stay within row bounds.
+    pub output_truncated: bool,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
     /// Temporary snapshot path for unsaved sequence edits (deleted when job ends).
     snapshot: Option<String>,
     /// Start instant for informational elapsed/ETA display.
@@ -154,20 +401,45 @@ impl QueueJobRecord {
             "error_code": self.error_code,
             "error": self.error,
             "render_job_id": self.render_job_id,
+            "stdout": self.stdout_lines,
+            "stderr": self.stderr_lines,
+            "output_truncated": self.output_truncated,
         })
+    }
+
+    fn push_output(&mut self, is_stderr: bool, line: &str, line_truncated: bool) {
+        if is_stderr {
+            push_bounded_line(
+                &mut self.stderr_lines,
+                &mut self.stderr_bytes,
+                &mut self.output_truncated,
+                line,
+                line_truncated,
+            );
+        } else {
+            push_bounded_line(
+                &mut self.stdout_lines,
+                &mut self.stdout_bytes,
+                &mut self.output_truncated,
+                line,
+                line_truncated,
+            );
+        }
     }
 }
 
 /// Active or completed batch run state.
 #[derive(Clone, Debug)]
 pub struct RenderQueueRun {
+    /// Monotonic identifier isolating runs and their child process handles.
+    pub run_id: u64,
     /// Overall run state.
     pub state: QueueRunState,
     /// Snapshot of queue entries when the run started, so UI edits cannot corrupt indices mid-run.
     pub entries: Vec<RenderQueueEntry>,
     /// Per-entry execution records, aligned with `entries`.
     pub jobs: Vec<QueueJobRecord>,
-    /// Index into `jobs` of the job currently executing in `render_out_host`.
+    /// Index into `jobs` of the job currently executing in `render_out_host` or the child process.
     pub active_slot: Option<usize>,
     /// Whether `ShotPlayer` was playing when the queue started and should resume on finish.
     resume_shots: bool,
@@ -179,11 +451,38 @@ pub struct RenderQueueRun {
     pub separate_process: bool,
     /// Command line recorded when launched in separate-process mode.
     pub process_command: Option<Vec<String>>,
+    /// Bounded queue-level stdout lines emitted outside any owning job row.
+    pub process_stdout: VecDeque<String>,
+    /// Bounded queue-level stderr lines emitted outside any owning job row.
+    pub process_stderr: VecDeque<String>,
+    /// True when queue-level output lines or bytes were dropped to stay within bounds.
+    pub process_output_truncated: bool,
+    process_stdout_bytes: usize,
+    process_stderr_bytes: usize,
     /// Last reported `(slot, frame)` pair for `events.read` deduplication.
     reported: Option<(Option<usize>, u64)>,
 }
 
 impl RenderQueueRun {
+    fn push_process_output(&mut self, is_stderr: bool, line: &str, line_truncated: bool) {
+        if is_stderr {
+            push_bounded_line(
+                &mut self.process_stderr,
+                &mut self.process_stderr_bytes,
+                &mut self.process_output_truncated,
+                line,
+                line_truncated,
+            );
+        } else {
+            push_bounded_line(
+                &mut self.process_stdout,
+                &mut self.process_stdout_bytes,
+                &mut self.process_output_truncated,
+                line,
+                line_truncated,
+            );
+        }
+    }
     /// Whether the queue is still executing jobs.
     #[must_use]
     pub fn running(&self) -> bool {
@@ -487,7 +786,7 @@ pub fn commit_queue_edit(
         asset: path,
         coalesce_key,
     };
-    cmd.apply(world);
+    cmd.apply_or_unwind(world);
     let mut stack = world.remove_resource::<UndoStack>().unwrap_or_default();
     stack.push(Box::new(cmd));
     world.insert_resource(stack);
@@ -521,7 +820,7 @@ pub fn load_queue(world: &mut World, path: &str) -> Result<Value, QueuePanelErro
             format!("{trimmed}: must be inside the project: {e}"),
         )
     })?;
-    let text = std::fs::read_to_string(&file)
+    let text = regia_agent::confined_fs::read_to_string(&file)
         .map_err(|e| QueuePanelError::new("render_queue_io", format!("cannot read {trimmed}: {e}")))?;
     let loaded = RenderQueue::from_ron(&text).map_err(|e| QueuePanelError::new(e.code(), e.to_string()))?;
     commit_queue_edit(world, loaded.clone(), "Load render queue", None)?;
@@ -783,7 +1082,7 @@ pub fn unsaved_assets_for_separate_process(world: &World, state: &RenderQueueSta
         for entry in state.queue.entries.iter().filter(|e| e.enabled) {
             if let RenderQueueSource::Sequence(seq_path) = &entry.source
                 && let Ok(file) = regia_core::project_path::resolve_read(&root, seq_path.trim())
-                && let Ok(text) = std::fs::read_to_string(&file)
+                && let Ok(text) = regia_agent::confined_fs::read_to_string(&file)
                 && let Ok(saved) = Sequence::from_ron(&text)
                 && crate::render_out_job::live_unsaved(world, seq_path.trim(), &saved).is_some()
                 && !unsaved.iter().any(|u| u == seq_path.trim())
@@ -899,8 +1198,34 @@ pub fn start_queue(
                 "enabled_jobs": state.queue.enabled_count(),
             }));
         }
+        let spec = world
+            .get_resource::<RenderQueueLauncher>()
+            .map(|launcher| (launcher.build)(&root, &queue_path, &args))
+            .unwrap_or_else(|| default_launch_spec(&root, &args));
+        let run_id = {
+            let mut host = world.get_resource_or_insert_with(SeparateProcessHost::default);
+            // Isolate from any stale child process before allocating the new run id.
+            host.active = None;
+            host.next_run_id = host.next_run_id.saturating_add(1);
+            host.next_run_id
+        };
+        let active = ActiveChildProcess::spawn(run_id, &spec).map_err(|err| {
+            let msg = format!(
+                "failed to launch separate render process `{}`: {err}",
+                spec.program.display()
+            );
+            if let Some(mut st) = world.get_resource_mut::<RenderQueueState>() {
+                st.last_error = Some(msg.clone());
+            }
+            QueuePanelError::new("render_queue_spawn_failed", msg)
+        })?;
+        world
+            .get_resource_or_insert_with(SeparateProcessHost::default)
+            .active = Some(active);
+
         let jobs = initial_job_records(&state.queue);
         let run = RenderQueueRun {
+            run_id,
             state: QueueRunState::Running,
             entries: state.queue.entries.clone(),
             jobs,
@@ -910,16 +1235,26 @@ pub fn start_queue(
             cancel_sent: false,
             separate_process: true,
             process_command: Some(args.clone()),
+            process_stdout: VecDeque::new(),
+            process_stderr: VecDeque::new(),
+            process_output_truncated: false,
+            process_stdout_bytes: 0,
+            process_stderr_bytes: 0,
             reported: None,
         };
-        let mut st = world.get_resource_or_insert_with(RenderQueueState::default);
-        st.run = Some(run);
-        return Ok(json!({
+        publish_task_row(world, &run);
+        record_event(world, &run);
+        let answer = json!({
             "task": RENDER_QUEUE_TASK,
             "separate_process": true,
             "command": args,
-            "run_state": "running",
-        }));
+            "run_state": run.state.name(),
+            "jobs": run.jobs.iter().map(QueueJobRecord::to_json).collect::<Vec<_>>(),
+            "summary": run.summary_json(),
+        });
+        let mut st = world.get_resource_or_insert_with(RenderQueueState::default);
+        st.run = Some(run);
+        return Ok(answer);
     }
 
     if dry_run {
@@ -941,8 +1276,15 @@ pub fn start_queue(
         false
     };
 
+    let run_id = {
+        let mut host = world.get_resource_or_insert_with(SeparateProcessHost::default);
+        host.active = None;
+        host.next_run_id = host.next_run_id.saturating_add(1);
+        host.next_run_id
+    };
     let jobs = initial_job_records(&state.queue);
     let mut run = RenderQueueRun {
+        run_id,
         state: QueueRunState::Running,
         entries: state.queue.entries.clone(),
         jobs,
@@ -952,6 +1294,11 @@ pub fn start_queue(
         cancel_sent: false,
         separate_process: false,
         process_command: None,
+        process_stdout: VecDeque::new(),
+        process_stderr: VecDeque::new(),
+        process_output_truncated: false,
+        process_stdout_bytes: 0,
+        process_stderr_bytes: 0,
         reported: None,
     };
 
@@ -1001,6 +1348,11 @@ fn initial_job_records(queue: &RenderQueue) -> Vec<QueueJobRecord> {
                 error_code: None,
                 error: None,
                 render_job_id: None,
+                stdout_lines: VecDeque::new(),
+                stderr_lines: VecDeque::new(),
+                output_truncated: false,
+                stdout_bytes: 0,
+                stderr_bytes: 0,
                 snapshot: None,
                 started_at: None,
             }
@@ -1029,13 +1381,23 @@ pub fn cancel_queue(world: &mut World) -> bool {
 
 /// Advances the active Render Queue run by one editor frame (`crate::editor_jobs::tick`).
 pub fn tick(world: &mut World) {
+    // `editor_jobs::tick` runs every frame. Cloning a finished run would copy its retained
+    // stdout and stderr on frames that have nothing to advance.
+    let running = world
+        .get_resource::<RenderQueueState>()
+        .and_then(|state| state.run.as_ref())
+        .is_some_and(RenderQueueRun::running);
+    if !running {
+        return;
+    }
     let Some(mut run) = world
         .get_resource::<RenderQueueState>()
         .and_then(|s| s.run.clone())
     else {
         return;
     };
-    if !run.running() || run.separate_process {
+    if run.separate_process {
+        tick_separate_process(world, run);
         return;
     }
     let _span = tracing::info_span!(
@@ -1178,6 +1540,499 @@ fn mark_remaining_cancelled(run: &mut RenderQueueRun) {
     }
 }
 
+fn tick_separate_process(world: &mut World, mut run: RenderQueueRun) {
+    let _span = tracing::info_span!(
+        "editor_render_queue_process_tick",
+        run_id = run.run_id,
+        active_slot = ?run.active_slot
+    )
+    .entered();
+
+    let mut active = world
+        .get_resource_mut::<SeparateProcessHost>()
+        .and_then(|mut host| host.active.take());
+    if active.as_ref().is_some_and(|proc| proc.run_id != run.run_id) {
+        // Drop any stale process from an earlier run so its output cannot leak here.
+        active = None;
+    }
+
+    if run.cancel.is_cancelled() {
+        if let Some(mut proc) = active {
+            proc.terminate_and_join();
+        }
+        mark_remaining_cancelled(&mut run);
+        run.active_slot = None;
+        run.state = QueueRunState::Cancelled;
+        finalize_or_store(world, run);
+        return;
+    }
+
+    let Some(mut proc) = active else {
+        for job in &mut run.jobs {
+            if matches!(job.status, QueueJobStatus::Queued | QueueJobStatus::Running) {
+                job.status = QueueJobStatus::Failed;
+                job.error_code = Some("render_queue_process_lost".to_string());
+                job.error = Some("separate render process handle was lost".to_string());
+            }
+        }
+        run.active_slot = None;
+        run.state = QueueRunState::Finished;
+        finalize_or_store(world, run);
+        return;
+    };
+
+    if proc.exit_status.is_none() {
+        match proc.child.try_wait() {
+            Ok(Some(status)) => proc.exit_status = Some(status),
+            Ok(None) => {}
+            Err(err) => {
+                proc.terminate_and_join();
+                if let Some(slot) = run.active_slot
+                    && run.jobs[slot].status == QueueJobStatus::Running
+                {
+                    let job = &mut run.jobs[slot];
+                    job.status = QueueJobStatus::Failed;
+                    job.error_code = Some("render_queue_process_failed".to_string());
+                    job.error = Some(format!("failed waiting on render process: {err}"));
+                }
+                for job in &mut run.jobs {
+                    if job.status == QueueJobStatus::Queued {
+                        job.status = QueueJobStatus::Failed;
+                        job.error_code = Some("render_queue_process_failed".to_string());
+                        job.error = Some(format!("failed waiting on render process: {err}"));
+                    }
+                }
+                run.active_slot = None;
+                run.state = QueueRunState::Finished;
+                finalize_or_store(world, run);
+                return;
+            }
+        }
+    }
+
+    // Drain available chunks without blocking the UI thread.
+    let mut drained = 0usize;
+    let limit = if proc.exit_status.is_some() {
+        usize::MAX
+    } else {
+        MAX_CHUNKS_PER_TICK
+    };
+    while drained < limit {
+        match proc.rx.try_recv() {
+            Ok(StreamEvent::Stdout(bytes)) => {
+                drained += 1;
+                feed_stream_bytes(
+                    &mut run,
+                    &mut proc.partial_stdout,
+                    &mut proc.stdout_partial_truncated,
+                    false,
+                    &bytes,
+                );
+            }
+            Ok(StreamEvent::Stderr(bytes)) => {
+                drained += 1;
+                feed_stream_bytes(
+                    &mut run,
+                    &mut proc.partial_stderr,
+                    &mut proc.stderr_partial_truncated,
+                    true,
+                    &bytes,
+                );
+            }
+            Ok(StreamEvent::StdoutEof) => {
+                drained += 1;
+                proc.stdout_eof = true;
+                flush_partial_line(
+                    &mut run,
+                    &mut proc.partial_stdout,
+                    &mut proc.stdout_partial_truncated,
+                    false,
+                );
+            }
+            Ok(StreamEvent::StderrEof) => {
+                drained += 1;
+                proc.stderr_eof = true;
+                flush_partial_line(
+                    &mut run,
+                    &mut proc.partial_stderr,
+                    &mut proc.stderr_partial_truncated,
+                    true,
+                );
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => break,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                proc.stdout_eof = true;
+                proc.stderr_eof = true;
+                flush_partial_line(
+                    &mut run,
+                    &mut proc.partial_stdout,
+                    &mut proc.stdout_partial_truncated,
+                    false,
+                );
+                flush_partial_line(
+                    &mut run,
+                    &mut proc.partial_stderr,
+                    &mut proc.stderr_partial_truncated,
+                    true,
+                );
+                break;
+            }
+        }
+    }
+
+    // Refresh elapsed time on the active row while running.
+    if let Some(slot) = run.active_slot
+        && let Some(started) = run.jobs[slot].started_at
+    {
+        let job = &mut run.jobs[slot];
+        let elapsed = started.elapsed().as_secs_f64();
+        job.elapsed_s = elapsed;
+        job.eta_s = if job.frame > 0 && job.frames > job.frame {
+            Some(elapsed * (job.frames - job.frame) as f64 / job.frame as f64)
+        } else {
+            None
+        };
+    }
+
+    if let Some(status) = proc.exit_status
+        && proc.stdout_eof
+        && proc.stderr_eof
+    {
+        flush_partial_line(
+            &mut run,
+            &mut proc.partial_stdout,
+            &mut proc.stdout_partial_truncated,
+            false,
+        );
+        flush_partial_line(
+            &mut run,
+            &mut proc.partial_stderr,
+            &mut proc.stderr_partial_truncated,
+            true,
+        );
+        if let Some(handle) = proc.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = proc.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        finalize_separate_process_exit(&mut run, status);
+    } else {
+        world
+            .get_resource_or_insert_with(SeparateProcessHost::default)
+            .active = Some(proc);
+    }
+
+    finalize_or_store(world, run);
+}
+
+fn feed_stream_bytes(
+    run: &mut RenderQueueRun,
+    partial: &mut Vec<u8>,
+    partial_truncated: &mut bool,
+    is_stderr: bool,
+    bytes: &[u8],
+) {
+    for &b in bytes {
+        if b == b'\n' {
+            if partial.last() == Some(&b'\r') {
+                partial.pop();
+            }
+            let line = String::from_utf8_lossy(partial).into_owned();
+            let was_truncated = std::mem::take(partial_truncated);
+            partial.clear();
+            apply_process_line(run, is_stderr, &line, was_truncated);
+        } else if partial.len() < MAX_JOB_LINE_BYTES {
+            partial.push(b);
+        } else {
+            *partial_truncated = true;
+        }
+    }
+}
+
+fn flush_partial_line(
+    run: &mut RenderQueueRun,
+    partial: &mut Vec<u8>,
+    partial_truncated: &mut bool,
+    is_stderr: bool,
+) {
+    if partial.is_empty() {
+        *partial_truncated = false;
+        return;
+    }
+    if partial.last() == Some(&b'\r') {
+        partial.pop();
+    }
+    let line = String::from_utf8_lossy(partial).into_owned();
+    let was_truncated = std::mem::take(partial_truncated);
+    partial.clear();
+    apply_process_line(run, is_stderr, &line, was_truncated);
+}
+
+/// Parses `job <1-based-index> (<label>): <rest>` emitted by `regia render --queue`.
+fn parse_job_line(line: &str, job_count: usize) -> Option<(usize, &str)> {
+    let rest = line.strip_prefix("job ")?;
+    let space = rest.find(' ')?;
+    let num: usize = rest[..space].parse().ok()?;
+    let slot = num.checked_sub(1)?;
+    if slot >= job_count {
+        return None;
+    }
+    let after_num = &rest[space + 1..];
+    let colon = after_num.find("): ")?;
+    if !after_num.starts_with('(') {
+        return None;
+    }
+    Some((slot, &after_num[colon + 3..]))
+}
+
+/// Parses `<frame>/<frames>` progress text such as `2/10 frames` or `progress 2/10`.
+fn parse_frame_progress(text: &str) -> Option<(u64, u64)> {
+    let trimmed = text.trim();
+    let trimmed = trimmed
+        .strip_prefix("progress ")
+        .or_else(|| trimmed.strip_prefix("frame "))
+        .unwrap_or(trimmed);
+    let token = trimmed.split_whitespace().next()?;
+    let (cur, total) = token.split_once('/')?;
+    let cur: u64 = cur.parse().ok()?;
+    let total: u64 = total.parse().ok()?;
+    (total > 0).then_some((cur, total))
+}
+
+fn parse_done_tokens(rest: &str) -> (Option<String>, Option<u64>, Option<String>, Option<String>) {
+    let mut out = None;
+    let mut frames = None;
+    let mut first_hash = None;
+    let mut manifest = None;
+    for token in rest.split_whitespace() {
+        if let Some(v) = token.strip_prefix("out=") {
+            out = Some(v.to_string());
+        } else if let Some(v) = token.strip_prefix("frames=") {
+            frames = v.parse::<u64>().ok();
+        } else if let Some(v) = token.strip_prefix("first_hash=") {
+            if v != "-" {
+                first_hash = Some(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("manifest=")
+            && v != "-"
+        {
+            manifest = Some(v.to_string());
+        }
+    }
+    (out, frames, first_hash, manifest)
+}
+
+fn parse_failed_reason(rest: &str) -> (String, String) {
+    let inner = rest
+        .strip_prefix("failed ")
+        .unwrap_or(rest)
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(rest);
+    if let Some((code, msg)) = inner.split_once(": ") {
+        let code = code.trim();
+        let valid_code = !code.is_empty()
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if valid_code {
+            return (code.to_string(), msg.trim().to_string());
+        }
+    }
+    (
+        "render_queue_process_job_failed".to_string(),
+        inner.trim().to_string(),
+    )
+}
+
+fn apply_process_line(run: &mut RenderQueueRun, is_stderr: bool, line: &str, line_truncated: bool) {
+    if !is_stderr && line.starts_with("queue summary:") {
+        run.active_slot = None;
+        run.push_process_output(false, line, line_truncated);
+        return;
+    }
+
+    if let Some((slot, rest)) = parse_job_line(line, run.jobs.len()) {
+        if !is_stderr {
+            if rest == "disabled" {
+                run.jobs[slot].status = QueueJobStatus::Disabled;
+                if run.active_slot == Some(slot) {
+                    run.active_slot = None;
+                }
+                return;
+            }
+            if rest == "queued" {
+                let job = &mut run.jobs[slot];
+                job.status = QueueJobStatus::Running;
+                job.started_at = Some(Instant::now());
+                job.push_output(false, line, line_truncated);
+                run.active_slot = Some(slot);
+                return;
+            }
+            if let Some(after) = rest.strip_prefix("done")
+                && (after.is_empty() || after.starts_with(' '))
+            {
+                let (out, frames, first_hash, manifest) = parse_done_tokens(after);
+                let job = &mut run.jobs[slot];
+                job.status = QueueJobStatus::Done;
+                job.eta_s = Some(0.0);
+                if let Some(out) = out {
+                    job.out = out;
+                }
+                if let Some(frames) = frames {
+                    job.frames = frames;
+                    job.frame = frames;
+                }
+                if first_hash.is_some() {
+                    job.first_hash = first_hash;
+                }
+                if manifest.is_some() {
+                    job.manifest = manifest;
+                }
+                job.push_output(false, line, line_truncated);
+                if run.active_slot == Some(slot) {
+                    run.active_slot = None;
+                }
+                return;
+            }
+            if rest.starts_with("failed") {
+                let (code, message) = parse_failed_reason(rest);
+                let job = &mut run.jobs[slot];
+                job.status = QueueJobStatus::Failed;
+                job.eta_s = None;
+                job.error_code = Some(code);
+                job.error = Some(message);
+                job.push_output(false, line, line_truncated);
+                if run.active_slot == Some(slot) {
+                    run.active_slot = None;
+                }
+                return;
+            }
+            if let Some(after) = rest.strip_prefix("cancelled")
+                && (after.is_empty() || after.starts_with(' '))
+            {
+                let job = &mut run.jobs[slot];
+                if let Some(frames) = after
+                    .split_whitespace()
+                    .find_map(|tok| tok.strip_prefix("frames="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    job.frame = frames;
+                }
+                job.status = QueueJobStatus::Cancelled;
+                job.eta_s = None;
+                job.push_output(false, line, line_truncated);
+                if run.active_slot == Some(slot) {
+                    run.active_slot = None;
+                }
+                return;
+            }
+            if let Some((cur, total)) = parse_frame_progress(rest) {
+                let job = &mut run.jobs[slot];
+                if job.started_at.is_none() {
+                    job.started_at = Some(Instant::now());
+                }
+                job.status = QueueJobStatus::Running;
+                job.frame = cur;
+                job.frames = total;
+                job.push_output(false, line, line_truncated);
+                run.active_slot = Some(slot);
+                return;
+            }
+        }
+        // Any other job-tagged stdout/stderr line routes straight to that owning row.
+        run.jobs[slot].push_output(is_stderr, line, line_truncated);
+        return;
+    }
+
+    if let Some(slot) = run.active_slot {
+        if let Some((cur, total)) = parse_frame_progress(line) {
+            let job = &mut run.jobs[slot];
+            job.frame = cur;
+            job.frames = total;
+        }
+        run.jobs[slot].push_output(is_stderr, line, line_truncated);
+    } else {
+        run.push_process_output(is_stderr, line, line_truncated);
+    }
+}
+
+fn finalize_separate_process_exit(run: &mut RenderQueueRun, status: ExitStatus) {
+    let exit_desc = status.code().map_or_else(
+        || "terminated by signal".to_string(),
+        |c| format!("exit code {c}"),
+    );
+
+    if status.success() {
+        // Exit 0 without a done, failed or cancelled line is not a completed job. Leaving
+        // the row `Queued` or `Running` would show a finished run that never reported work.
+        for job in &mut run.jobs {
+            match job.status {
+                QueueJobStatus::Running => {
+                    job.status = QueueJobStatus::Failed;
+                    job.eta_s = None;
+                    job.error_code = Some("render_queue_process_job_failed".to_string());
+                    job.error = Some(
+                        "separate process exited successfully before the job reported a result".to_string(),
+                    );
+                }
+                QueueJobStatus::Queued => {
+                    job.status = QueueJobStatus::Failed;
+                    job.eta_s = None;
+                    job.error_code = Some("render_queue_process_failed".to_string());
+                    job.error = Some(format!(
+                        "separate process exited before job started ({exit_desc})"
+                    ));
+                }
+                QueueJobStatus::Disabled
+                | QueueJobStatus::Done
+                | QueueJobStatus::Failed
+                | QueueJobStatus::Cancelled => {}
+            }
+        }
+        run.active_slot = None;
+        run.state = QueueRunState::Finished;
+        return;
+    }
+
+    if let Some(slot) = run.active_slot
+        && run.jobs[slot].status == QueueJobStatus::Running
+    {
+        let job = &mut run.jobs[slot];
+        job.status = QueueJobStatus::Failed;
+        job.eta_s = None;
+        job.error_code = Some("render_queue_process_failed".to_string());
+        let detail = job
+            .stderr_lines
+            .back()
+            .cloned()
+            .or_else(|| run.process_stderr.back().cloned());
+        job.error = Some(match detail {
+            Some(line) if !line.is_empty() => format!("separate process failed ({exit_desc}): {line}"),
+            _ => format!("separate process failed ({exit_desc})"),
+        });
+    }
+    for job in &mut run.jobs {
+        if job.status == QueueJobStatus::Queued {
+            job.status = QueueJobStatus::Failed;
+            job.error_code = Some("render_queue_process_failed".to_string());
+            job.error = Some(format!(
+                "separate process exited before job started ({exit_desc})"
+            ));
+        }
+    }
+    run.active_slot = None;
+    let any_cancelled = run.jobs.iter().any(|j| j.status == QueueJobStatus::Cancelled);
+    let any_failed = run.jobs.iter().any(|j| j.status == QueueJobStatus::Failed);
+    run.state = if any_cancelled && !any_failed {
+        QueueRunState::Cancelled
+    } else {
+        QueueRunState::Finished
+    };
+}
+
 fn finalize_or_store(world: &mut World, mut run: RenderQueueRun) {
     if run.running() {
         publish_task_row(world, &run);
@@ -1293,7 +2148,7 @@ fn start_single_entry(
     if let RenderQueueSource::Sequence(seq_path) = &entry.source {
         let trimmed = seq_path.trim();
         if let Ok(file) = regia_core::project_path::resolve_read(root, trimmed)
-            && let Ok(text) = std::fs::read_to_string(&file)
+            && let Ok(text) = regia_agent::confined_fs::read_to_string(&file)
             && let Ok(saved) = Sequence::from_ron(&text)
         {
             if let Some(live) = crate::render_out_job::live_unsaved(world, trimmed, &saved) {
@@ -1515,15 +2370,20 @@ pub fn render_queue_panel(ui: &mut egui::Ui, world: &mut World) {
     ui.horizontal_wrapped(|ui| {
         ui.heading(crate::tr!("ed-render-queue-panel-title", "Render Queue"));
         if state.is_dirty() {
+            let kib_status_color_1 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW),
-                crate::tr!("ed-render-queue-panel-unsaved-badge", "(unsaved)"),
+                kib_status_color_1,
+                crate::controls::status_line(
+                    crate::theme::Tone::Warn,
+                    crate::tr!("ed-render-queue-panel-unsaved-badge", "(unsaved)"),
+                ),
             );
         }
         ui.separator();
         let path_edit = ui.add_enabled(
             !busy,
-            egui::TextEdit::singleline(&mut state.path_input)
+            crate::controls::floor_singleline(ui, &mut state.path_input)
                 .desired_width(180.0)
                 .hint_text(crate::tr!(
                     "ed-render-queue-panel-file-hint",
@@ -1594,7 +2454,7 @@ pub fn render_queue_panel(ui: &mut egui::Ui, world: &mut World) {
     ui.horizontal_wrapped(|ui| {
         let add_edit = ui.add_enabled(
             !busy,
-            egui::TextEdit::singleline(&mut state.add_path_input)
+            crate::controls::floor_singleline(ui, &mut state.add_path_input)
                 .desired_width(220.0)
                 .hint_text(crate::tr!(
                     "ed-render-queue-panel-add-hint",
@@ -1672,15 +2532,23 @@ pub fn render_queue_panel(ui: &mut egui::Ui, world: &mut World) {
         draw_override_editor(ui, &state.queue.entries[sel], sel, busy, &mut actions);
     }
 
-    // Run summary and error banners.
+    // Run summary, streamed child output for the selected/active row, and error banners.
     if let Some(run) = &state.run {
         ui.separator();
         draw_run_summary(ui, run);
+        let focus_slot = state.selected.or(run.active_slot);
+        if let Some(job) = focus_slot.and_then(|idx| run.jobs.get(idx))
+            && (!job.stdout_lines.is_empty() || !job.stderr_lines.is_empty())
+        {
+            draw_job_output(ui, job);
+        }
     }
     if let Some(error) = &state.last_error {
+        let kib_status_color_2 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            error,
+            kib_status_color_2,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
 
@@ -1879,7 +2747,7 @@ fn draw_override_editor(
             .num_columns(2)
             .show(ui, |ui| {
                 ui.label(crate::tr!("ed-render-queue-panel-job-name", "Name"));
-                let r = ui.text_edit_singleline(&mut name);
+                let r = ui.add(crate::controls::floor_text_line(ui, &mut name));
                 crate::a11y_audit::name(
                     r.clone(),
                     egui::WidgetType::TextEdit,
@@ -1889,7 +2757,7 @@ fn draw_override_editor(
                 ui.end_row();
 
                 ui.label(crate::tr!("ed-render-queue-panel-out-folder", "Output folder"));
-                let r = ui.text_edit_singleline(&mut out);
+                let r = ui.add(crate::controls::floor_text_line(ui, &mut out));
                 crate::a11y_audit::name(
                     r.clone(),
                     egui::WidgetType::TextEdit,
@@ -1899,7 +2767,8 @@ fn draw_override_editor(
                 ui.end_row();
 
                 ui.label(crate::tr!("ed-render-queue-panel-pattern", "File pattern"));
-                let r = ui.add(egui::TextEdit::singleline(&mut pattern).hint_text("{take}/{take}"));
+                let r =
+                    ui.add(crate::controls::floor_singleline(ui, &mut pattern).hint_text("{take}/{take}"));
                 crate::a11y_audit::name(
                     r.clone(),
                     egui::WidgetType::TextEdit,
@@ -1962,10 +2831,12 @@ fn draw_override_editor(
                 ui.end_row();
 
                 ui.label(crate::tr!("ed-render-queue-panel-level", "Level (optional)"));
-                let r = ui.add(egui::TextEdit::singleline(&mut level).hint_text(crate::tr!(
-                    "ed-render-queue-panel-level-hint",
-                    "assets/levels/main.level.ron"
-                )));
+                let r = ui.add(
+                    crate::controls::floor_singleline(ui, &mut level).hint_text(crate::tr!(
+                        "ed-render-queue-panel-level-hint",
+                        "assets/levels/main.level.ron"
+                    )),
+                );
                 crate::a11y_audit::name(
                     r.clone(),
                     egui::WidgetType::TextEdit,
@@ -2027,6 +2898,31 @@ fn draw_run_summary(ui: &mut egui::Ui, run: &RenderQueueRun) {
             cancelled = cancelled
         ),
     );
+}
+
+fn draw_job_output(ui: &mut egui::Ui, job: &QueueJobRecord) {
+    ui.add_space(4.0);
+    let header = if job.output_truncated {
+        format!("Job #{} output ({}) [bounded tail]", job.index + 1, job.name)
+    } else {
+        format!("Job #{} output ({})", job.index + 1, job.name)
+    };
+    ui.strong(header);
+    egui::ScrollArea::vertical()
+        .id_salt(("render_queue_job_output", job.index))
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for line in &job.stdout_lines {
+                ui.monospace(line);
+            }
+            if !job.stderr_lines.is_empty() {
+                let err_color =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
+                for line in &job.stderr_lines {
+                    ui.colored_label(err_color, egui::RichText::new(line).monospace());
+                }
+            }
+        });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2442,4 +3338,355 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             agent_render_queue_cancel,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    const FAKE_CHILD_ENV: &str = "REGIA_RQ_FAKE_MODE";
+
+    fn fake_launcher(mode: &'static str) -> RenderQueueLauncher {
+        RenderQueueLauncher::new(move |_root, _queue_path, _args| ProcessLaunchSpec {
+            program: std::env::current_exe().expect("test binary path"),
+            args: vec![
+                "--exact".to_string(),
+                "render_queue_panel::tests::render_queue_fake_child_helper".to_string(),
+                "--ignored".to_string(),
+                "--nocapture".to_string(),
+                "--test-threads=1".to_string(),
+            ],
+            cwd: None,
+            env: vec![(FAKE_CHILD_ENV.to_string(), mode.to_string())],
+        })
+    }
+
+    /// Self-reexec fake child helper used by the separate-process streaming tests on all OSes.
+    #[test]
+    #[ignore]
+    fn render_queue_fake_child_helper() {
+        let mode = std::env::var(FAKE_CHILD_ENV).unwrap_or_default();
+        let mut out = std::io::stdout();
+        let mut err = std::io::stderr();
+        // Terminate libtest's `test ... ` prefix line so subsequent job lines start at column 0.
+        let _ = writeln!(out);
+        let _ = out.flush();
+        match mode.as_str() {
+            "stream_and_fail" => {
+                // Split job 1 start and progress across partial writes without newlines.
+                let _ = write!(out, "job 1 (job_a): ");
+                let _ = out.flush();
+                let _ = writeln!(out, "queued");
+                let _ = out.flush();
+                let _ = write!(out, "  2/4 ");
+                let _ = out.flush();
+                let _ = writeln!(out, "frames");
+                let _ = out.flush();
+                // Emit more lines than MAX_JOB_OUTPUT_LINES to verify bounded per-row storage.
+                for i in 0..(MAX_JOB_OUTPUT_LINES + 20) {
+                    let _ = writeln!(out, "job1-log-{i}");
+                }
+                let _ = writeln!(err, "job 1 (job_a): job1-stderr-note");
+                let _ = err.flush();
+                let _ = writeln!(
+                    out,
+                    "job 1 (job_a): done out=renders/a frames=4 first_hash=abcd manifest=renders/a/manifest.json"
+                );
+                let _ = out.flush();
+
+                // Job 2 emits its own stderr then fails with a named reason code.
+                let _ = writeln!(out, "job 2 (job_b): queued");
+                let _ = out.flush();
+                let _ = writeln!(err, "job 2 (job_b): job2-stderr-only");
+                let _ = err.flush();
+                let _ = writeln!(
+                    out,
+                    "job 2 (job_b): failed (render_queue_bad_sequence: missing file)"
+                );
+                let _ = out.flush();
+
+                // Job 3 starts, writes an unterminated partial line, and exits with code 3.
+                let _ = writeln!(out, "job 3 (job_c): queued");
+                let _ = write!(out, "job3-unterminated-tail");
+                let _ = out.flush();
+                std::process::exit(3);
+            }
+            "crash_mid_job" => {
+                let _ = writeln!(out, "job 1 (job_a): queued");
+                let _ = out.flush();
+                let _ = writeln!(err, "fatal renderer boom");
+                let _ = err.flush();
+                std::process::exit(1);
+            }
+            "block_until_cancel" => {
+                let _ = writeln!(out, "job 1 (job_a): queued");
+                let _ = writeln!(out, "READY_FOR_CANCEL");
+                let _ = out.flush();
+                // Bounded safety wait so an interrupted test never leaves an orphan child alive.
+                for _ in 0..600 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                std::process::exit(0);
+            }
+            "silent_ok" => std::process::exit(0),
+            "clean_next_run" => {
+                let _ = writeln!(out, "job 1 (job_a): queued");
+                let _ = writeln!(out, "  1/2 frames");
+                let _ = writeln!(out, "  2/2 frames");
+                let _ = writeln!(out, "NEXT_RUN_ONLY");
+                let _ = writeln!(
+                    out,
+                    "job 1 (job_a): done out=renders/next frames=2 first_hash=1234 manifest=-"
+                );
+                let _ = writeln!(out, "queue summary: done=1 failed=0 cancelled=0 disabled=0");
+                let _ = out.flush();
+                std::process::exit(0);
+            }
+            _ => std::process::exit(0),
+        }
+    }
+
+    fn setup_saved_queue(tag: &str, count: usize) -> (PathBuf, World) {
+        let root = regia_test_utils::unique_temp_dir(tag);
+        let mut world = World::new();
+        world.init_resource::<UndoStack>();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        for i in 0..count {
+            let seq_rel = format!("assets/cine/shot_{i}.seq.ron");
+            let seq_abs = root.join(&seq_rel);
+            std::fs::create_dir_all(seq_abs.parent().expect("parent")).expect("dir");
+            std::fs::write(
+                &seq_abs,
+                format!("(version: 3, name: \"shot_{i}\", fps: 10.0, tracks: [])"),
+            )
+            .expect("seq");
+            let mut entry = RenderQueueEntry::from_sequence(&seq_rel);
+            entry.name = format!("job_{}", (b'a' + i as u8) as char);
+            entry.overrides.out = Some(format!("renders/out_{i}"));
+            add_entry(&mut world, entry).expect("add");
+        }
+        save_queue(&mut world, Some("assets/cine/q.render_queue.ron")).expect("save");
+        (root, world)
+    }
+
+    fn tick_until_done(world: &mut World) {
+        for _ in 0..10_000 {
+            tick(world);
+            let running = world
+                .resource::<RenderQueueState>()
+                .run
+                .as_ref()
+                .is_some_and(RenderQueueRun::running);
+            if !running {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("separate-process render queue did not complete within tick guard");
+    }
+
+    #[test]
+    fn kib_editor_notification_services_separate_process_streams_bounded_output_and_partial_lines() {
+        let (root, mut world) = setup_saved_queue("kib-rq-stream", 3);
+        world.insert_resource(fake_launcher("stream_and_fail"));
+
+        start_queue(&mut world, true, false).expect("start separate process");
+        assert!(
+            world
+                .get_resource::<BackgroundTasks>()
+                .is_some_and(|tasks| tasks.rows().iter().any(|r| r.id == RENDER_QUEUE_TASK)),
+            "separate-process run must publish a BackgroundTasks row"
+        );
+        tick_until_done(&mut world);
+
+        let run = world.resource::<RenderQueueState>().run.clone().expect("run");
+        assert_eq!(run.state, QueueRunState::Finished);
+        assert!(
+            world
+                .resource::<BackgroundTasks>()
+                .rows()
+                .iter()
+                .all(|r| r.id != RENDER_QUEUE_TASK),
+            "BackgroundTasks row must clear after exit"
+        );
+
+        // Row 0: bounded stdout/stderr, progress, manifest, hash, no bleed from job 2/3.
+        let j0 = &run.jobs[0];
+        assert_eq!(j0.status, QueueJobStatus::Done, "{j0:?}");
+        assert_eq!(j0.frame, 4);
+        assert_eq!(j0.frames, 4);
+        assert_eq!(j0.out, "renders/a");
+        assert_eq!(j0.first_hash.as_deref(), Some("abcd"));
+        assert_eq!(j0.manifest.as_deref(), Some("renders/a/manifest.json"));
+        assert!(
+            j0.output_truncated,
+            "overflowing job 1 output must mark output_truncated"
+        );
+        assert!(j0.stdout_lines.len() <= MAX_JOB_OUTPUT_LINES);
+        assert!(j0.stderr_lines.iter().any(|l| l.contains("job1-stderr-note")));
+        assert!(!j0.stderr_lines.iter().any(|l| l.contains("job2-stderr-only")));
+
+        // Row 1: isolated stderr and named failure code.
+        let j1 = &run.jobs[1];
+        assert_eq!(j1.status, QueueJobStatus::Failed, "{j1:?}");
+        assert_eq!(j1.error_code.as_deref(), Some("render_queue_bad_sequence"));
+        assert_eq!(j1.error.as_deref(), Some("missing file"));
+        assert!(j1.stderr_lines.iter().any(|l| l.contains("job2-stderr-only")));
+        assert!(!j1.stderr_lines.iter().any(|l| l.contains("job1-stderr-note")));
+        assert!(!j1.stdout_lines.iter().any(|l| l.contains("job1-log-")));
+
+        // Row 2: partial unterminated line flushed at EOF and non-zero exit marked Failed.
+        let j2 = &run.jobs[2];
+        assert_eq!(j2.status, QueueJobStatus::Failed, "{j2:?}");
+        assert_eq!(j2.error_code.as_deref(), Some("render_queue_process_failed"));
+        assert!(
+            j2.stdout_lines.iter().any(|l| l == "job3-unterminated-tail"),
+            "partial EOF line must flush into owning row: {:?}",
+            j2.stdout_lines
+        );
+
+        // Panel UI renders the selected row's output without panicking.
+        world.resource_mut::<RenderQueueState>().selected = Some(1);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| render_queue_panel(ui, &mut world));
+        out.textures_delta.clear();
+        let drawn: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            drawn.iter().any(|t| t.contains("job2-stderr-only")),
+            "panel UI must render owning row's streamed stderr: {drawn:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kib_editor_notification_services_separate_process_cancel_updates_run_and_task() {
+        let (root, mut world) = setup_saved_queue("kib-rq-sep-cancel", 2);
+
+        // 1. Mid-job crash marks active job Failed with stderr detail and fails unstarted queued rows.
+        world.insert_resource(fake_launcher("crash_mid_job"));
+        start_queue(&mut world, true, false).expect("start crash run");
+        tick_until_done(&mut world);
+        let crashed = world
+            .resource::<RenderQueueState>()
+            .run
+            .clone()
+            .expect("crashed run");
+        assert_eq!(crashed.state, QueueRunState::Finished);
+        assert_eq!(crashed.jobs[0].status, QueueJobStatus::Failed);
+        assert_eq!(
+            crashed.jobs[0].error_code.as_deref(),
+            Some("render_queue_process_failed")
+        );
+        assert!(
+            crashed.jobs[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("fatal renderer boom")),
+            "{:?}",
+            crashed.jobs[0].error
+        );
+        assert_eq!(crashed.jobs[1].status, QueueJobStatus::Failed);
+
+        // 2. Blocking child cancels cleanly and marks both active and queued rows Cancelled.
+        world.insert_resource(fake_launcher("block_until_cancel"));
+        start_queue(&mut world, true, false).expect("start blocking run");
+        assert!(
+            world
+                .get_resource::<BackgroundTasks>()
+                .is_some_and(|tasks| tasks.rows().iter().any(|r| r.id == RENDER_QUEUE_TASK)),
+            "separate-process render queue must publish a BackgroundTasks row"
+        );
+        let mut saw_ready = false;
+        for _ in 0..10_000 {
+            tick(&mut world);
+            let has_ready = world
+                .resource::<RenderQueueState>()
+                .run
+                .as_ref()
+                .is_some_and(|r| r.jobs[0].stdout_lines.iter().any(|l| l == "READY_FOR_CANCEL"));
+            if has_ready {
+                saw_ready = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(saw_ready, "fake child emitted READY_FOR_CANCEL");
+        assert!(cancel_queue(&mut world), "cancel_queue must report active run");
+        let cancelled = world
+            .resource::<RenderQueueState>()
+            .run
+            .clone()
+            .expect("cancelled run");
+        assert_eq!(cancelled.state, QueueRunState::Cancelled);
+        assert_eq!(cancelled.jobs[0].status, QueueJobStatus::Cancelled);
+        assert_eq!(cancelled.jobs[1].status, QueueJobStatus::Cancelled);
+        assert!(
+            world
+                .resource::<BackgroundTasks>()
+                .rows()
+                .iter()
+                .all(|r| r.id != RENDER_QUEUE_TASK),
+            "BackgroundTasks row must clear after cancel"
+        );
+
+        // 3. Next run starts cleanly with strict isolation from the cancelled and crashed runs.
+        world.insert_resource(fake_launcher("clean_next_run"));
+        start_queue(&mut world, true, false).expect("start next run");
+        tick_until_done(&mut world);
+        let next_run = world
+            .resource::<RenderQueueState>()
+            .run
+            .clone()
+            .expect("next run");
+        assert!(next_run.run_id > cancelled.run_id);
+        assert_eq!(next_run.state, QueueRunState::Finished);
+        assert_eq!(next_run.jobs[0].status, QueueJobStatus::Done);
+        assert_eq!(next_run.jobs[0].frame, 2);
+        assert_eq!(next_run.jobs[0].frames, 2);
+        assert!(next_run.jobs[0].stdout_lines.iter().any(|l| l == "NEXT_RUN_ONLY"));
+        assert!(
+            !next_run.jobs[0]
+                .stdout_lines
+                .iter()
+                .any(|l| l.contains("READY_FOR_CANCEL") || l.contains("fatal renderer boom")),
+            "next run must stay isolated from cancelled/crashed runs: {:?}",
+            next_run.jobs[0].stdout_lines
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn separate_process_exit_zero_without_job_results_fails_open_jobs() {
+        let (root, mut world) = setup_saved_queue("kib-rq-silent", 2);
+        world.insert_resource(fake_launcher("silent_ok"));
+        start_queue(&mut world, true, false).expect("start silent child");
+        tick_until_done(&mut world);
+        let run = world.resource::<RenderQueueState>().run.clone().expect("run");
+        assert_eq!(run.state, QueueRunState::Finished);
+        assert_eq!(run.jobs[0].status, QueueJobStatus::Failed, "{:?}", run.jobs[0]);
+        assert_eq!(
+            run.jobs[0].error_code.as_deref(),
+            Some("render_queue_process_failed")
+        );
+        assert_eq!(run.jobs[1].status, QueueJobStatus::Failed, "{:?}", run.jobs[1]);
+        assert!(
+            run.jobs.iter().all(|job| job.status != QueueJobStatus::Queued),
+            "a finished run must not keep jobs queued: {:?}",
+            run.jobs.iter().map(|job| job.status).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

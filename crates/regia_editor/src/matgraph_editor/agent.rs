@@ -182,9 +182,27 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             false,
                             "Render tier (MobileLow, MobileHigh, DesktopLow, DesktopHigh, DesktopUltra, Deck, Cinematic): switches without an override take that tier's value (.matgraph.ron v6).",
                         ),
+                        p(
+                            "level",
+                            "string",
+                            false,
+                            "Quality level (high, medium, low, lowest). Compiles the tier that level names in the saved quality scheme. Refused when `tier` names a different tier.",
+                        ),
+                        p(
+                            "preview",
+                            "boolean",
+                            false,
+                            "When true, also return preview_levels: each quality level, its tier and its pipeline key.",
+                        ),
+                        p(
+                            "quality",
+                            "object",
+                            false,
+                            "Replace fields of the saved quality scheme ({ selected?, high?, medium?, low?, lowest? }) only after the result validates. A refusal leaves the previous scheme.",
+                        ),
                     ]
                 },
-                "{ ok, key, graph_hash, params, textures, uses_time, uses_uv1, vertex_offset, permutations, policy, errors, wgsl? }",
+                "{ ok, key, graph_hash, params, textures, uses_time, uses_uv1, vertex_offset, permutations, policy, errors, wgsl?, preview_levels? }",
                 false,
             ),
             matgraph_compile as Handler,
@@ -916,6 +934,29 @@ fn matgraph_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     Ok(out)
 }
 
+/// Optional fields of a saved quality scheme. Absent fields stay as they are.
+fn quality_edit(value: &Value) -> Result<regia_matgraph::SchemeEdit<'_>, RpcError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("`quality` must be an object of level and tier names"))?;
+    let field = |name: &str| -> Result<Option<&str>, RpcError> {
+        match obj.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.as_str())),
+            Some(other) => Err(RpcError::invalid_params(format!(
+                "`quality.{name}` must be a string, got {other}"
+            ))),
+        }
+    };
+    Ok(regia_matgraph::SchemeEdit {
+        selected: field("selected")?,
+        high: field("high")?,
+        medium: field("medium")?,
+        low: field("low")?,
+        lowest: field("lowest")?,
+    })
+}
+
 /// `editor.matgraph_compile`.
 fn matgraph_compile(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let switches: BTreeMap<String, bool> = match params.get("switches") {
@@ -929,13 +970,65 @@ fn matgraph_compile(world: &mut World, params: &Value) -> Result<Value, RpcError
         .unwrap_or(false);
     let tier = match params.get("tier") {
         Some(Value::String(t)) if regia_matgraph::format::valid_switch_tier(t) => Some(t.clone()),
+        Some(Value::Null) | None => None,
         Some(other) => {
             return Err(RpcError::invalid_params(format!(
                 "`tier` must be one of {}, got {other}",
                 regia_matgraph::format::SWITCH_TIER_NAMES.join(", ")
             )));
         }
-        None => None,
+    };
+    let level = match params.get("level") {
+        Some(Value::String(level)) if regia_matgraph::is_quality_level(level) => Some(level.clone()),
+        Some(Value::Null) | None => None,
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "`level` must be one of {}, got {other}",
+                regia_matgraph::QUALITY_LEVEL_NAMES.join(", ")
+            )));
+        }
+    };
+    let preview = match params.get("preview") {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Null) | None => false,
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "`preview` must be a boolean, got {other}"
+            )));
+        }
+    };
+    if let Some(quality) = params.get("quality").filter(|value| !value.is_null()) {
+        let edit = quality_edit(quality)?;
+        if !world.contains_resource::<regia_matgraph::MaterialQualityScheme>() {
+            world.insert_resource(regia_matgraph::MaterialQualityScheme::default());
+        }
+        world
+            .resource_mut::<regia_matgraph::MaterialQualityScheme>()
+            .apply_edit(edit)
+            .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+    }
+    let scheme = world
+        .get_resource::<regia_matgraph::MaterialQualityScheme>()
+        .cloned()
+        .unwrap_or_default();
+    if let (Some(tier), Some(level)) = (tier.as_deref(), level.as_deref()) {
+        let expected = scheme
+            .tier_for_level(level)
+            .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+        if tier != expected {
+            return Err(RpcError::invalid_params(format!(
+                "`tier` `{tier}` disagrees with quality level `{level}` (`{expected}`)"
+            )));
+        }
+    }
+    let compile_tier = match level.as_deref() {
+        Some(level) => Some(
+            scheme
+                .tier_for_level(level)
+                .map_err(|err| RpcError::invalid_params(err.to_string()))?
+                .to_string(),
+        ),
+        None => tier.clone(),
     };
     let editor = open_editor(world)?;
     let permutations = editor.doc.permutations();
@@ -962,7 +1055,7 @@ fn matgraph_compile(world: &mut World, params: &Value) -> Result<Value, RpcError
         }
     };
     let _span = tracing::info_span!(target: "regia_editor", "matgraph_compile").entered();
-    match regia_matgraph::compile::compile_with_tier(&graph, &switches, tier.as_deref()) {
+    match regia_matgraph::compile::compile_with_tier(&graph, &switches, compile_tier.as_deref()) {
         Ok(c) => {
             let params: Vec<Value> = c
                 .params
@@ -1005,6 +1098,22 @@ fn matgraph_compile(world: &mut World, params: &Value) -> Result<Value, RpcError
             if include_wgsl {
                 out["wgsl"] = json!(&*c.wgsl);
                 out["vertex_wgsl"] = json!(c.vertex_wgsl.as_deref());
+            }
+            if preview {
+                let rows = scheme
+                    .preview_level_keys(&graph)
+                    .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+                out["preview_levels"] = json!(
+                    rows.iter()
+                        .map(|row| {
+                            json!({
+                                "level": row.level,
+                                "tier": row.tier,
+                                "key": format!("{:016x}", row.key),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                );
             }
             Ok(out)
         }
@@ -2309,6 +2418,100 @@ mod tests {
         let err = call(&mut world, "editor.matgraph_compile", json!({ "tier": "Potato" }))
             .expect_err("unknown tier");
         assert!(format!("{err:?}").contains("DesktopUltra"), "{err:?}");
+    }
+
+    /// A quality level compiles the scheme's tier. A disagreeing `tier` is refused before compile.
+    /// `preview` lists every level. A bad `quality` edit leaves the previous scheme.
+    #[test]
+    fn kib_material_quality_permutations() {
+        let mut world = world();
+        call(&mut world, "editor.matgraph_open", json!({ "create": true })).expect("open");
+        for (name, node) in [
+            ("red", "Vec3((1.0, 0.0, 0.0))"),
+            ("blue", "Vec3((0.0, 0.0, 1.0))"),
+            ("pick", "Switch(switch: \"detail\", on: \"red\", off: \"blue\")"),
+        ] {
+            call(
+                &mut world,
+                "editor.matgraph_edit",
+                json!({ "op": "add", "name": name, "node": node }),
+            )
+            .expect("add");
+        }
+        call(
+            &mut world,
+            "editor.matgraph_edit",
+            json!({ "op": "output", "slot": "base_color", "from": "pick" }),
+        )
+        .expect("out");
+        call(
+            &mut world,
+            "editor.matgraph_edit",
+            json!({
+                "op": "switches",
+                "switches": [{ "name": "detail", "default": false, "tiers": { "DesktopHigh": true, "DesktopUltra": true } }]
+            }),
+        )
+        .expect("switches");
+        let high = call(&mut world, "editor.matgraph_compile", json!({ "level": "high" })).expect("high");
+        assert_eq!(high["ok"], true, "{high}");
+        assert_eq!(high["switches"]["detail"], true, "{high}");
+        let low = call(&mut world, "editor.matgraph_compile", json!({ "level": "low" })).expect("low");
+        assert_eq!(low["switches"]["detail"], false, "{low}");
+        assert_ne!(high["key"], low["key"]);
+        let err = call(
+            &mut world,
+            "editor.matgraph_compile",
+            json!({ "tier": "DesktopUltra", "level": "low" }),
+        )
+        .expect_err("tier and level disagree");
+        assert!(format!("{err:?}").contains("disagrees"), "{err:?}");
+        let still =
+            call(&mut world, "editor.matgraph_compile", json!({ "level": "low" })).expect("still low");
+        assert_eq!(
+            still["key"], low["key"],
+            "the refusal did not compile a different tier"
+        );
+        let preview =
+            call(&mut world, "editor.matgraph_compile", json!({ "preview": true })).expect("preview");
+        assert_eq!(preview["ok"], true, "{preview}");
+        let rows = preview["preview_levels"].as_array().expect("rows");
+        assert_eq!(rows.len(), 4, "{preview}");
+        assert_eq!(rows[0]["level"], "high");
+        assert_eq!(rows[0]["tier"], "DesktopHigh");
+        assert_eq!(rows[1]["tier"], "DesktopHigh");
+        assert_eq!(rows[0]["key"], rows[1]["key"], "high and medium share a tier");
+        assert_eq!(rows[2]["level"], "low");
+        assert_eq!(rows[2]["tier"], "MobileLow");
+        assert_eq!(rows[2]["key"], rows[3]["key"], "low and lowest share a tier");
+        assert_ne!(rows[0]["key"], rows[2]["key"]);
+        let refused = call(
+            &mut world,
+            "editor.matgraph_compile",
+            json!({ "quality": { "low": "Potato" }, "level": "low" }),
+        )
+        .expect_err("unknown tier in the scheme");
+        assert!(format!("{refused:?}").contains("Potato"), "{refused:?}");
+        let kept = call(&mut world, "editor.matgraph_compile", json!({ "level": "low" })).expect("kept");
+        assert_eq!(
+            kept["key"], low["key"],
+            "a refused scheme edit leaves the previous scheme"
+        );
+        let edited = call(
+            &mut world,
+            "editor.matgraph_compile",
+            json!({ "quality": { "selected": "low", "low": "DesktopUltra" }, "level": "low" }),
+        )
+        .expect("edited scheme");
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(
+            edited["switches"]["detail"], true,
+            "low now compiles DesktopUltra"
+        );
+        assert_eq!(
+            world.resource::<regia_matgraph::MaterialQualityScheme>().selected,
+            "low"
+        );
     }
 
     /// Spec 80 § 4: the mutating methods (open, edit, save and the function and instance edits)

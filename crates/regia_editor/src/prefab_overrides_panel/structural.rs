@@ -24,7 +24,10 @@ use regia_scene::prefab_variant::PrefabVariantFile;
 use regia_scene::prelude::{EntityGuid, SpawnOptions};
 
 use super::{ApplyChoice, ApplyTarget, RowRef, edit_error, same_component, strip_dot};
-use crate::command::{AddComponent, DespawnEntities, EditorCommand, RemoveComponent, resolve_entity};
+use crate::command::{
+    AddComponent, DespawnEntities, EditorCommand, RemoveComponent, StepFailure, resolve_entity,
+};
+use crate::file_swap::FileSwap;
 use crate::inspector::EditError;
 
 /// Which structural difference a [`RowRef`] names. `None` is a field row.
@@ -37,6 +40,8 @@ pub(super) enum Kind {
         member: Entity,
         /// Prefab-local id.
         local: u128,
+        /// The component the row names.
+        component: String,
     },
     /// `removed_components` on `root` for `member`.
     RemovedComponent {
@@ -46,6 +51,8 @@ pub(super) enum Kind {
         member: Entity,
         /// Prefab-local id.
         local: u128,
+        /// The component the row names.
+        component: String,
     },
     /// A scene entity parented under the instance with no [`PrefabLink`].
     AddedChild {
@@ -93,6 +100,7 @@ pub(super) fn classify(world: &World, row: &RowRef) -> Option<Kind> {
                     root: at,
                     member: row.entity,
                     local,
+                    component: row.component.clone(),
                 });
             }
             if !field
@@ -105,6 +113,7 @@ pub(super) fn classify(world: &World, row: &RowRef) -> Option<Kind> {
                     root: at,
                     member: row.entity,
                     local,
+                    component: row.component.clone(),
                 });
             }
         }
@@ -276,12 +285,20 @@ struct Plan {
 }
 
 fn commit(world: &mut World, mut plan: Plan, label: &str) -> Result<(), EditError> {
-    for (done, step) in plan.steps.iter_mut().enumerate() {
-        if let Err(err) = step.apply_first(world) {
-            for step in plan.steps[..done].iter_mut().rev() {
-                step.revert(world);
-            }
-            return Err(err);
+    for done in 0..plan.steps.len() {
+        // A panic takes the earlier steps back too, then goes on to whoever reports it.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan.steps[done].apply_first(world)
+        }));
+        if matches!(outcome, Ok(Ok(()))) {
+            continue;
+        }
+        for step in plan.steps[..done].iter_mut().rev() {
+            step.revert(world);
+        }
+        match outcome {
+            Ok(result) => return result,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
     }
     let mut group = crate::command::CommandGroup::new(label);
@@ -310,28 +327,27 @@ impl Step {
         match self {
             Self::Write(step) => step.try_apply(world),
             Self::Lists(step) => {
-                step.apply(world);
+                step.apply_or_unwind(world);
                 Ok(())
             }
             Self::Stamp(step) => {
-                step.apply(world);
+                step.apply_or_unwind(world);
                 Ok(())
             }
             Self::Add(step) => {
-                step.apply(world);
+                step.apply_or_unwind(world);
                 Ok(())
             }
             Self::Remove(step) => {
-                step.apply(world);
+                step.apply_or_unwind(world);
                 Ok(())
             }
             Self::Spawn(step) => step.try_apply(world),
-            Self::Despawn(step) => {
-                step.apply(world);
-                Ok(())
-            }
+            Self::Despawn(step) => step
+                .try_apply(world)
+                .map_err(|err| edit_error("prefab_apply_failed", err.reason)),
             Self::Drop(step) => {
-                step.apply(world);
+                step.apply_or_unwind(world);
                 Ok(())
             }
         }
@@ -371,7 +387,7 @@ fn plan_apply(
     path: &std::path::Path,
     asset: Guid,
 ) -> Result<Plan, EditError> {
-    let old = std::fs::read_to_string(path).map_err(|err| {
+    let old = regia_agent::confined_fs::read_to_string(path).map_err(|err| {
         edit_error(
             "prefab_apply_failed",
             format!("cannot read {}: {err}", path.display()),
@@ -379,7 +395,9 @@ fn plan_apply(
     })?;
     let mut steps = Vec::new();
     match kind {
-        Kind::AddedComponent { root, member, local } => {
+        Kind::AddedComponent {
+            root, member, local, ..
+        } => {
             let full = full_path(world, &row.component)?;
             let text = component_ron(world, *member, &full)?;
             let new = patch_text(
@@ -395,12 +413,7 @@ fn plan_apply(
                     outer: super::authored_root(world, *member).unwrap_or(*root),
                 },
             )?;
-            steps.push(Step::Write(WriteDoc {
-                path: path.to_path_buf(),
-                asset,
-                old,
-                new,
-            }));
+            steps.push(Step::Write(WriteDoc::new(path, asset, old, new)));
             steps.push(Step::Lists(clear_component(*root, *local, &row.component, true)));
             steps.extend(follow_component(
                 world,
@@ -412,7 +425,9 @@ fn plan_apply(
                 Some(&text),
             )?);
         }
-        Kind::RemovedComponent { root, member, local } => {
+        Kind::RemovedComponent {
+            root, member, local, ..
+        } => {
             let full = full_path(world, &row.component)?;
             let new = patch_text(
                 world,
@@ -426,12 +441,7 @@ fn plan_apply(
                     outer: super::authored_root(world, *member).unwrap_or(*root),
                 },
             )?;
-            steps.push(Step::Write(WriteDoc {
-                path: path.to_path_buf(),
-                asset,
-                old,
-                new,
-            }));
+            steps.push(Step::Write(WriteDoc::new(path, asset, old, new)));
             steps.push(Step::Lists(clear_component(*root, *local, &row.component, false)));
             steps.extend(follow_component(world, asset, *root, *local, &full, false, None)?);
         }
@@ -449,12 +459,7 @@ fn plan_apply(
                     outer: super::authored_root(world, *child).unwrap_or(*root),
                 },
             )?;
-            steps.push(Step::Write(WriteDoc {
-                path: path.to_path_buf(),
-                asset,
-                old,
-                new,
-            }));
+            steps.push(Step::Write(WriteDoc::new(path, asset, old, new)));
             for record in &records {
                 let Some(live) = entity_with_guid(world, record.guid) else {
                     continue;
@@ -483,12 +488,7 @@ fn plan_apply(
                     outer: super::authored_root(world, *root).unwrap_or(*root),
                 },
             )?;
-            steps.push(Step::Write(WriteDoc {
-                path: path.to_path_buf(),
-                asset,
-                old,
-                new,
-            }));
+            steps.push(Step::Write(WriteDoc::new(path, asset, old, new)));
             steps.push(Step::Lists(clear_child(*root, *local)));
             let roots = follow_roots(world, asset, *root, *local);
             if !roots.is_empty() {
@@ -507,7 +507,12 @@ fn plan_apply(
 fn plan_revert(world: &mut World, kind: &Kind) -> Result<Plan, EditError> {
     let mut steps = Vec::new();
     match kind {
-        Kind::AddedComponent { root, member, local } => {
+        Kind::AddedComponent {
+            root,
+            member,
+            local,
+            component,
+        } => {
             let instance = world
                 .get::<PrefabInstance>(*root)
                 .cloned()
@@ -515,7 +520,7 @@ fn plan_revert(world: &mut World, kind: &Kind) -> Result<Plan, EditError> {
             let component = instance
                 .added_components
                 .iter()
-                .find(|entry| entry.target == *local)
+                .find(|entry| entry.target == *local && same_component(&entry.component, component))
                 .map(|entry| entry.component.clone())
                 .ok_or_else(|| {
                     edit_error("override_absent", "that added component is not on this instance")
@@ -527,7 +532,12 @@ fn plan_revert(world: &mut World, kind: &Kind) -> Result<Plan, EditError> {
             }
             steps.push(Step::Lists(clear_component(*root, *local, &component, true)));
         }
-        Kind::RemovedComponent { root, member, local } => {
+        Kind::RemovedComponent {
+            root,
+            member,
+            local,
+            component,
+        } => {
             let instance = world
                 .get::<PrefabInstance>(*root)
                 .cloned()
@@ -535,7 +545,7 @@ fn plan_revert(world: &mut World, kind: &Kind) -> Result<Plan, EditError> {
             let component = instance
                 .removed_components
                 .iter()
-                .find(|entry| entry.target == *local)
+                .find(|entry| entry.target == *local && same_component(&entry.component, component))
                 .map(|entry| entry.component.clone())
                 .ok_or_else(|| {
                     edit_error(
@@ -1261,7 +1271,7 @@ fn reflect_ron(world: &World, component: &str, text: &str) -> Result<Box<dyn Par
 fn template_component(world: &World, asset: Guid, local: u128, component: &str) -> Result<String, EditError> {
     let path = file_of(world, asset)
         .ok_or_else(|| edit_error("prefab_apply_failed", "the prefab has no file in the project"))?;
-    let text = std::fs::read_to_string(&path).map_err(|err| {
+    let text = regia_agent::confined_fs::read_to_string(&path).map_err(|err| {
         edit_error(
             "prefab_apply_failed",
             format!("cannot read {}: {err}", path.display()),
@@ -1299,11 +1309,13 @@ fn template_component(world: &World, asset: Guid, local: u128, component: &str) 
         })
 }
 
-/// The RON of `component` on the prefab-local entity `local` as instantiating `asset` resolves it:
-/// for a variant, its own edits over its base chain (ADR-12418). The variant file stores only the
-/// edits, so the value comes from instantiating the loaded templates into a scratch world; the
-/// live scene and the files are not touched.
-fn resolved_component(world: &World, asset: Guid, local: u128, component: &str) -> Result<String, EditError> {
+/// `asset` instantiated from the loaded templates into a scratch world, with the instance root and
+/// its live entities by prefab-local id: what a variant resolves to over its base chain. The live scene and the files are
+/// not touched.
+fn instantiated(
+    world: &World,
+    asset: Guid,
+) -> Result<(World, Entity, regia_scene::prefab::Instantiation), EditError> {
     let library = world
         .get_resource::<PrefabLibrary>()
         .cloned()
@@ -1330,6 +1342,14 @@ fn resolved_component(world: &World, asset: Guid, local: u128, component: &str) 
             format!("the variant does not resolve: {err}"),
         )
     })?;
+    Ok((scratch, root, made))
+}
+
+/// The RON of `component` on the prefab-local entity `local` as instantiating `asset` resolves it:
+/// for a variant, its own edits over its base chain (ADR-12418). The variant file stores only the
+/// edits, so the value comes from [`instantiated`].
+fn resolved_component(world: &World, asset: Guid, local: u128, component: &str) -> Result<String, EditError> {
+    let (scratch, _, made) = instantiated(world, asset)?;
     let member = made.locals.get(&Guid::from_u128(local)).copied().ok_or_else(|| {
         edit_error(
             "prefab_template_missing",
@@ -1344,6 +1364,54 @@ fn resolved_component(world: &World, asset: Guid, local: u128, component: &str) 
     })
 }
 
+/// The records of the variant `asset` as its base chain resolves it, keyed by prefab-local id like the
+/// records of a prefab file. An entity that nests another prefab is listed without that prefab's
+/// entities, as in a prefab file.
+fn resolved_records(world: &World, asset: Guid) -> Result<Vec<SceneEntity>, EditError> {
+    let (mut scratch, root, _) = instantiated(world, asset)?;
+    let children = |world: &World, entity: Entity| -> Vec<Entity> {
+        world
+            .get::<Children>(entity)
+            .map(|children| children.iter().collect())
+            .unwrap_or_default()
+    };
+    let mut members: Vec<(Entity, Guid, Option<Guid>)> = Vec::new();
+    let mut pending: Vec<(Entity, Option<Guid>)> = children(&scratch, root)
+        .into_iter()
+        .map(|entity| (entity, None))
+        .collect();
+    while let Some((entity, parent)) = pending.pop() {
+        let Some(id) = scratch.get::<PrefabLink>(entity).map(PrefabLink::guid) else {
+            continue;
+        };
+        members.push((entity, id, parent));
+        if scratch.get::<PrefabInstance>(entity).is_none() {
+            pending.extend(
+                children(&scratch, entity)
+                    .into_iter()
+                    .map(|child| (child, Some(id))),
+            );
+        }
+    }
+    // A snapshot leaves prefab-internal entities out, so the members become plain scene entities
+    // under their local ids.
+    for (entity, id, _) in &members {
+        scratch
+            .entity_mut(*entity)
+            .remove::<(PrefabLink, PrefabInstance)>()
+            .insert(EntityGuid(*id));
+    }
+    let bits: Vec<u64> = members.iter().map(|(entity, ..)| entity.to_bits()).collect();
+    let mut records = crate::command::subtree_snapshot(&mut scratch, &bits).entities;
+    for record in &mut records {
+        record.parent = members
+            .iter()
+            .find(|(_, id, _)| *id == record.guid)
+            .and_then(|(.., parent)| *parent);
+    }
+    Ok(records)
+}
+
 fn template_subtree(
     world: &World,
     asset: Guid,
@@ -1352,20 +1420,26 @@ fn template_subtree(
 ) -> Result<Vec<SceneEntity>, EditError> {
     let path = file_of(world, asset)
         .ok_or_else(|| edit_error("prefab_apply_failed", "the prefab has no file in the project"))?;
-    let text = std::fs::read_to_string(&path).map_err(|err| {
+    let text = regia_agent::confined_fs::read_to_string(&path).map_err(|err| {
         edit_error(
             "prefab_apply_failed",
             format!("cannot read {}: {err}", path.display()),
         )
     })?;
-    let file = SceneFile::from_ron_str(&text).map_err(|err| {
-        edit_error(
-            "prefab_apply_failed",
-            format!("cannot parse {}: {err}", path.display()),
-        )
-    })?;
+    let entities = if crate::prefab_variant_edit::is_variant_path(&path) {
+        resolved_records(world, asset)?
+    } else {
+        SceneFile::from_ron_str(&text)
+            .map_err(|err| {
+                edit_error(
+                    "prefab_apply_failed",
+                    format!("cannot parse {}: {err}", path.display()),
+                )
+            })?
+            .entities
+    };
     let root = Guid::from_u128(local);
-    if !file.entities.iter().any(|record| record.guid == root) {
+    if !entities.iter().any(|record| record.guid == root) {
         return Err(edit_error(
             "prefab_template_missing",
             format!("the prefab has no entity {root}"),
@@ -1381,7 +1455,7 @@ fn template_subtree(
     let mut grew = true;
     while grew {
         grew = false;
-        for record in &file.entities {
+        for record in &entities {
             if let Some(parent) = record.parent
                 && skip.contains(&parent)
                 && skip.insert(record.guid)
@@ -1390,9 +1464,8 @@ fn template_subtree(
             }
         }
     }
-    let keep = subtree_ids(&file.entities, root);
-    let records: Vec<SceneEntity> = file
-        .entities
+    let keep = subtree_ids(&entities, root);
+    let records: Vec<SceneEntity> = entities
         .into_iter()
         .filter(|record| keep.contains(&record.guid) && !skip.contains(&record.guid))
         .collect();
@@ -1450,46 +1523,51 @@ fn find_local(world: &World, root: Entity, local: u128) -> Option<Entity> {
     None
 }
 
-/// Writes a prefab or variant file and registers it again. Undo writes the previous bytes.
+/// Writes a prefab or variant file and registers it again. Undo writes the previous bytes. A step
+/// refuses when the file changed on disk since.
 struct WriteDoc {
-    path: PathBuf,
+    file: FileSwap,
     asset: Guid,
-    old: String,
-    new: String,
 }
 
 impl WriteDoc {
-    fn try_apply(&mut self, world: &mut World) -> Result<(), EditError> {
-        Self::write(world, &self.path, self.asset, &self.new, &self.old)
+    fn new(path: &std::path::Path, asset: Guid, old: String, new: String) -> Self {
+        Self {
+            file: FileSwap::new(path, Some(old.into_bytes()), Some(new.into_bytes())),
+            asset,
+        }
     }
 
-    /// Writes `text` after it bakes. `previous` is what the file held before this write: a
-    /// register failure puts those bytes back so the document and the library do not diverge.
-    fn write(
-        world: &mut World,
-        path: &std::path::Path,
-        asset: Guid,
-        text: &str,
-        previous: &str,
-    ) -> Result<(), EditError> {
-        bake_text(world, path, asset, text)?;
-        crate::atomic_write::write_atomic(path, text.as_bytes())
+    fn try_apply(&mut self, world: &mut World) -> Result<(), EditError> {
+        self.write(world, false)
+    }
+
+    /// Whether the text a step writes bakes, then the file part of the step.
+    fn prepare(&mut self, world: &World, undo: bool) -> Result<(), StepFailure> {
+        bake_text(world, self.file.path(), self.asset, self.file.text(undo))
+            .map_err(|err| StepFailure::new(err.to_string()))?;
+        self.file.prepare(undo)
+    }
+
+    /// Writes one side of the edit after it bakes. A register failure puts the other side back so
+    /// the document and the library do not diverge.
+    fn write(&mut self, world: &mut World, undo: bool) -> Result<(), EditError> {
+        bake_text(world, self.file.path(), self.asset, self.file.text(undo))?;
+        self.file
+            .step(undo)
             .map_err(|err| edit_error("prefab_apply_failed", err))?;
-        world
-            .get_resource_or_insert_with(crate::prefab_link::PrefabWriteEcho::default)
-            .note(path, text);
-        if let Err(err) = crate::prefab_variant_edit::register_prefab_file(world, path) {
-            let message = err.to_string();
-            match crate::atomic_write::write_atomic(path, previous.as_bytes()) {
+        self.note(world, undo);
+        if let Err(err) = crate::prefab_variant_edit::register_prefab_file(world, self.file.path()) {
+            match self.file.step(!undo) {
                 Ok(()) => {
-                    world
-                        .get_resource_or_insert_with(crate::prefab_link::PrefabWriteEcho::default)
-                        .note(path, previous);
-                    if let Err(restore) = crate::prefab_variant_edit::register_prefab_file(world, path) {
+                    self.note(world, !undo);
+                    if let Err(restore) =
+                        crate::prefab_variant_edit::register_prefab_file(world, self.file.path())
+                    {
                         tracing::error!(
                             target: "regia_editor",
                             "structural apply could not re-register {}: {restore}",
-                            path.display()
+                            self.file.path().display()
                         );
                     }
                 }
@@ -1497,26 +1575,44 @@ impl WriteDoc {
                     tracing::error!(
                         target: "regia_editor",
                         "structural apply could not restore {}: {restore}",
-                        path.display()
+                        self.file.path().display()
                     );
                 }
             }
-            return Err(edit_error("prefab_apply_failed", message));
+            return Err(edit_error("prefab_apply_failed", err.to_string()));
         }
         Ok(())
+    }
+
+    fn note(&self, world: &mut World, undo: bool) {
+        world
+            .get_resource_or_insert_with(crate::prefab_link::PrefabWriteEcho::default)
+            .note(self.file.path(), self.file.text(undo));
     }
 }
 
 impl EditorCommand for WriteDoc {
+    fn prepare_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        self.prepare(world, false)
+    }
+
+    fn prepare_revert(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        self.prepare(world, true)
+    }
+
+    fn unprepare(&mut self) {
+        self.file.cancel();
+    }
+
     fn apply(&mut self, world: &mut World) {
-        if let Err(err) = Self::write(world, &self.path, self.asset, &self.new, &self.old) {
-            tracing::error!(target: "regia_editor", "redo structural apply to {}: {err}", self.path.display());
+        if let Err(err) = self.write(world, false) {
+            tracing::error!(target: "regia_editor", "redo structural apply to {}: {err}", self.file.path().display());
         }
     }
 
     fn revert(&mut self, world: &mut World) {
-        if let Err(err) = Self::write(world, &self.path, self.asset, &self.old, &self.new) {
-            tracing::error!(target: "regia_editor", "undo structural apply to {}: {err}", self.path.display());
+        if let Err(err) = self.write(world, true) {
+            tracing::error!(target: "regia_editor", "undo structural apply to {}: {err}", self.file.path().display());
         }
     }
 
@@ -1529,7 +1625,7 @@ impl EditorCommand for WriteDoc {
     }
 
     fn description(&self) -> String {
-        format!("Write {}", self.path.display())
+        format!("Write {}", self.file.path().display())
     }
 }
 

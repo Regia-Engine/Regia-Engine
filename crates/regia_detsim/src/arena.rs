@@ -179,8 +179,11 @@ impl DetScenario for ArenaScenario {
                 });
             }
         }
+        self.movement.clear();
         self.movement.resize(self.units.len(), [0.0; 2]);
+        self.damage.clear();
         self.damage.resize(self.units.len(), 0);
+        self.fired.clear();
         self.fired.resize(self.units.len(), false);
     }
 
@@ -477,5 +480,23 @@ mod tests {
         assert_eq!(arena.stats().attacks, 6);
         assert_eq!(arena.stats().alive, [2, 2]);
         assert_eq!(arena.stats().health, [2 * u64::from(u32::MAX); 2]);
+    }
+
+    /// A reused scenario starts from the same words as a new one, the per-tick scratch included.
+    #[test]
+    fn reset_clears_the_last_runs_scratch() {
+        let mut fresh = ArenaScenario::new(ArenaSettings::default()).expect("settings");
+        let run = fresh.default_run();
+        fresh.reset(&run);
+        let mut reused = fresh.clone();
+        for tick in 0..200 {
+            DetScenario::step(&mut reused, tick);
+        }
+        reused.reset(&run);
+        assert_eq!(reused.system_hashes(), fresh.system_hashes());
+        assert_eq!(
+            crate::state::to_bytes(&reused).expect("save"),
+            crate::state::to_bytes(&fresh).expect("save")
+        );
     }
 }

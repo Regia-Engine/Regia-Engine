@@ -53,6 +53,11 @@ The steps below are the procedure for the day you need a new version.
   A run that is killed mid-way can leave a staging directory (`.<name>.<pid>.stage`); the
   upgrade plan and the cook never read it as a second copy of the level, the next dry run lists it
   ("--write would remove it") and the next `--write` removes it with a printed note (ADR-8861).
+  `--write` (and the editor's project upgrade) holds an exclusive per-project lock
+  (`.regia-upgrade.lock`, backed by OS file locking and released automatically on completion,
+  rollback, or process crash, ADR-16585): a second concurrent `--write` on the same project is
+  refused fail-closed with `upgrade_in_progress` without touching active staging directories,
+  backups, or project files.
 - **`cargo xtask check-formats`** hashes each format's serde field list — the root struct *and every
   nested struct* (its `schema_fingerprint()`) — and compares it to
   `docs/formats/format-hashes.ron`. A changed hash with an unchanged version is a build failure, and
@@ -127,9 +132,17 @@ Keep the version's frozen corpus fixture byte for byte, add a second fixture of 
 write the final shape, and say "folded into v<N>" in your ADR. A change that cannot be additive waits for the next
 release.
 
-`cargo xtask check-formats` enforces this against the last release's table, `docs/formats/format-hashes-v0.8.1.ron`:
+`cargo xtask check-formats` enforces this against the last release's table, `docs/formats/format-hashes-v0.9.1.ron`:
 it fails when a released format changed its shape without a bump, moved two or more steps, went back, or left the
 registry, even after `--update`. `cargo xtask check-formats --since-tag <tag-or-file>` checks against another release
-(a git tag or a table file). At each minor release tag, commit that tag's `docs/formats/format-hashes.ron` as
-`docs/formats/format-hashes-v<tag>.ron` and point `RELEASE_BASELINE` in `xtask/src/check_formats.rs` at it. A patch
-release that moves a format (v0.7.1 shipped `hub-toml` v2) moves the baseline too (ADR-11115).
+(a git tag or a table file).
+
+Each release records its table. In the commit that moves the workspace version past a release tag, run
+`git show <tag>:docs/formats/format-hashes.ron > docs/formats/format-hashes-<tag>.ron` (a byte-identical copy),
+point `RELEASE_BASELINE` in `xtask/src/check_formats.rs` at it, and keep the previous table as a named constant with
+its own test. This holds for minor, patch and dated releases alike: a patch release that moves a format (v0.7.1
+shipped `hub-toml` v2) moves the baseline too (ADR-11115). A release that changes no format ships the baseline's
+table and needs no new file (ADR-13630). The plain check enforces the step (ADR-16090): when git tags are available it
+finds the newest release tag merged into `HEAD` below the workspace version (`v<a>.<b>.<c>` or a dated
+`<yyyy>.<mm>.<dd>` with or without the `v`; a dated tag counts as newer than every `0.x` tag) and fails unless that
+tag's table equals the baseline's. In a tree without git history the step is skipped with a note.

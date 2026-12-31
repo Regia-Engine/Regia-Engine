@@ -48,7 +48,7 @@ fn build_scene() -> (HeightGrid, StaticTriSet, DisplacementField) {
         origin: [-160.0, -160.0],
         spacing: 5.0,
         mirror_x: true,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     let grid = HeightGrid::new(frame, HeightInterp::Bilinear, cols, rows, samples).expect("golden terrain");

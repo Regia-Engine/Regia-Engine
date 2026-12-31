@@ -525,6 +525,9 @@ pub fn project_shapes(
 /// Playback shapes for the shared viewport/capture overlay builder.
 #[must_use]
 pub fn overlays(world: &World, view: &ViewCamera, size: Vec2) -> Vec<OverlayShape> {
+    if crate::clean_capture::is_on(world) {
+        return Vec::new();
+    }
     let Some(overlay) = world.get_resource::<VisualLogOverlay>() else {
         return Vec::new();
     };

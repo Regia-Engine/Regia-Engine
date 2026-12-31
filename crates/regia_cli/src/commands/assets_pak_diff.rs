@@ -3,7 +3,7 @@
 //! build's paks over the old one's costs a player (spec 22 T2.14, ADR-3322).
 //!
 //! Each side is a `.fpak` file or a packaged build directory (paks are found recursively, paired
-//! by relative path). The report lists, per pak and summed: per-asset changes by [`AssetId`]
+//! by relative path). The report lists, per pak and summed: per-asset changes by `AssetId`
 //! (added, removed, changed, unchanged, moved), the fixed-size chunk comparison, and an estimated
 //! patch download under SteamPipe's public fixed-chunk model (default 1 MiB chunks — an estimate,
 //! not a measurement of a real Steam build).

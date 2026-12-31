@@ -86,7 +86,9 @@ pub struct FbxLimits {
     pub max_node_depth: u32,
     /// Most scene nodes (default 65,536).
     pub max_nodes: usize,
-    /// Most output vertices over all meshes (default 16 Mi).
+    /// Most output vertices over all meshes (default 16 Mi). Morph targets hold one offset per vertex
+    /// each; their offsets over all meshes are limited to eight times this (default 128 Mi, 3 GiB
+    /// of position and normal offsets).
     pub max_vertices: usize,
     /// Most output triangle indices over all meshes (default 48 Mi).
     pub max_indices: usize,

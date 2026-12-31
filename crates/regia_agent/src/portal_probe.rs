@@ -12,7 +12,8 @@ use regia_render::viscells::{OutdoorPortals, VisCellStats, VisCells, cull_unreac
 
 /// What the probe saw at each prepare: whether the list last handed over restricts the frame's
 /// eye, and its frusta.
-pub(crate) type Seen = Arc<Mutex<Vec<(bool, usize)>>>;
+#[doc(hidden)]
+pub type Seen = Arc<Mutex<Vec<(bool, usize)>>>;
 
 /// A shared draw that draws nothing and records the outdoor portal list at each prepare.
 struct Probe {
@@ -44,7 +45,8 @@ impl regia_render::SharedPassDraw for Probe {
 /// along -Z from z 0 to z -20, looking at the sealed far end, with a triangle ahead to draw; its
 /// render device, and a runtime renderer whose shared draw is the probe. The frame's portal walk
 /// seals the view (restricted, no frusta), which the fixture asserts. `None` without an adapter.
-pub(crate) fn sealed_tube_app() -> Option<(App, Seen)> {
+#[doc(hidden)]
+pub fn sealed_tube_app() -> Option<(App, Seen)> {
     let Ok(device) = crate::seeing::headless_render_device() else {
         eprintln!("skipping: no GPU adapter (lavapipe) available");
         return None;
@@ -115,7 +117,8 @@ pub(crate) fn sealed_tube_app() -> Option<(App, Seen)> {
 }
 
 /// Asserts the probe was prepared and every prepare held the frame's sealed list.
-pub(crate) fn assert_sealed_list_held(seen: &Seen) {
+#[doc(hidden)]
+pub fn assert_sealed_list_held(seen: &Seen) {
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     assert!(!seen.is_empty(), "the draw prepared the shared draw");
     assert!(

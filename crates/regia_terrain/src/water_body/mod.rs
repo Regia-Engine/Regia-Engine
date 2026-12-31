@@ -26,12 +26,14 @@
 //!   draws it.
 //! - [`plugin`]: [`WaterPlugin`], the ECS bridge (clock, body upload, layer install, tier) and the
 //!   runtime body of each terrain's shoreline plane ([`TerrainWater`], ADR-1620).
-//! - [`swell`]: trochoidal waves on a plane ([`Swell`], ADR-1620), the exact CPU surface the shader
+//! - [`swell`]: trochoidal waves on a plane or outline lake ([`Swell`], ADR-1620), the exact CPU surface the shader
 //!   mirrors, and the camera-centered ring grid a swell plane is drawn on.
 //! - [`shore`]: the shore bake ([`ShoreField`], spec 87, ADR-1828), a signed shoreline distance
 //!   and depth over a plane's bed, and the shoaling, breaking and shore foam it drives.
 //! - [`float`]: floating bodies ([`Floater`]): buoyancy and drag from the water surface; the
 //!   physics bridge is `regia_framework::buoyancy::BuoyancyPlugin`.
+//! - [`hull_float`]: the exact option beside it ([`ExactHullFloater`], ADR-16720): buoyancy from the
+//!   submerged volume of a convex hull.
 //! - [`query`]: the world surface query over every body kind ([`WaterQuery`], [`surface_at`]).
 //! - [`ocean`]: the FFT ocean of a plane ([`FftOcean`], ADR-1969): a wind sea from a directional
 //!   spectrum, the compute pass's CPU mirror, and the blend into the swell near a shore.
@@ -69,7 +71,21 @@ use std::cell::RefCell;
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SPEED_BUILDS: Cell<u32> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RIBBON_SCANS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -84,6 +100,13 @@ struct SpeedSlot {
 const SPEED_CACHE_SLOTS: usize = 4;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SPEED_CACHE: RefCell<Vec<SpeedSlot>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -227,12 +250,16 @@ pub(crate) fn shaft_contract_rows() -> Vec<regia_render::ContractRow> {
 pub mod clock;
 pub mod cull;
 pub mod float;
+pub mod glitter;
 pub mod gpu;
+pub mod hull_float;
 pub mod lava;
 pub mod mesh;
 pub mod normal_map;
 pub mod ocean;
+pub mod ocean_filter;
 pub mod ocean_foam;
+pub mod ocean_foam_look;
 mod ocean_gpu;
 pub mod outline;
 pub mod plugin;
@@ -240,19 +267,52 @@ pub mod query;
 pub mod sea_state;
 pub mod shore;
 pub mod swell;
+pub mod wake;
 // ADR-10495: the extra directional lights and their shadows on the water.
 pub mod receive;
 // ADR-14610: water shaped by an imported triangle mesh.
 pub mod mesh_shape;
+// Shore foam readings a host copies into the surf synthesizer (ADR-16501).
+pub mod surf_feed;
+// ADR-16505: shallow-water swash run-up solver and surf pass (look system).
+pub mod swash;
+pub mod swash_gpu;
+// ADR-16500: convex-hull water forces, and mass/density beside a collision set.
+pub mod hull_water;
+pub mod tincal_physics;
+// ADR-16548: render-only contact ripples. Not read by buoyancy.
+pub mod contact_ripples;
+// ADR-15932: off-screen water reflection policy integration and reflection-plane derivation.
+pub mod reflection;
 
 pub use caustics::WaterCaustics;
 pub use caustics_gpu::{
     CausticStats, SHAFT_HISTORY_FRAMES, SHAFT_SHADOW_BIAS, WaterSunShadow, shaft_jitter_offset,
 };
 pub use clock::{WaterClock, flow_phases};
-pub use float::{FloatForces, FloatPoint, FloatPose, Floater, FloaterState, float_forces};
+pub use contact_ripples::{
+    CONTACT_HALF_M, CONTACT_MAP_SIZE, CONTACT_RIPPLE_CAPACITY, ContactRippleField, HULL_CONTACT_SPACING,
+    HULL_SPEED_MIN, RIPPLE_GROWTH_PER_SEC, RIPPLE_LIFETIME_SECS, RippleParamError, SPLASH_SPEED_MIN,
+    WADING_SPACING, Wading, WaterSplash, apply_contact_slope, blend_normal, hull_contact_emit,
+    put_water_ripple, splash_emit, sprite_slope, tick_contact_ripples, wading_emit,
+};
+pub use float::{
+    FloatForces, FloatPoint, FloatPose, Floater, FloaterState, SEA_WATER_DENSITY, float_forces,
+    with_world_displacement,
+};
+pub use glitter::{
+    SPARK_CHANGES, SPARK_DENSITY, SPARK_FACET, SUN_DISC_RADIUS, catching_share, cox_munk_total,
+    glitter_share, slope_covariance, slope_covariance_isotropic, spark_ratio, unresolved_variance,
+};
 pub use gpu::{WaterDebug, WaterFrameStats, WaterRenderer, WaterSky};
+pub use hull_float::{HullFloater as ExactHullFloater, MAX_HULL_TRIANGLES, MAX_HULL_VERTICES, hull_forces};
+pub use hull_water::{
+    HullFloatBody, HullFloatState, HullFloater, HullFloaterState, HullMesh, HullMeshError, HullPose,
+    HullWaterForces, HullWaterPlane, box_equilibrium_y, hull_float_step, hull_float_steps,
+    hull_force_cost_ns, hull_state_hash, hull_water_forces, solid_box_inv_inertia,
+};
 pub use lava::{LAVA_CYCLE_SECS, LavaLook, LavaPhases, lava_phases};
+pub use lava::{LavaCrustLight, LavaHooks};
 pub use mesh::{WaterMesh, WaterVertex, build_mesh};
 pub use mesh_shape::{MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MeshSample, WaterMeshVertex, validate_mesh};
 pub use ocean::{FftOcean, OceanFrame, OceanSpectrum, OceanTables, WaveMode};
@@ -266,14 +326,41 @@ pub use plugin::{
     TerrainWater, WaterPlugin, WaterRendererWarm, WaterSettings, WaterState, terrain_plane_body,
 };
 pub use query::{
-    BodyRef, DrawnWaterCache, WaterDrawnOceans, WaterQuery, cache_drawn_water, drawn_cache_rebuilds,
-    raycast_all, surface_at,
+    BodyRef, DrawnWaterCache, VisualWaterQuery, WaterDrawnOceans, WaterQuery, cache_drawn_water,
+    drawn_cache_rebuilds, raycast_all, surface_at,
+};
+pub use query::{lava_raycast_all, lava_surface_at};
+pub use reflection::{
+    MIN_REFLECTION_PLANE_NORMAL_Y, WaterOffscreenReflection, WaterReflector, water_reflection_plane,
+    water_reflection_request, water_shape_name,
 };
 pub use sea_state::{
     MIN_FETCH, SEA_TABLE, SeaRow, SeaState, SeaWind, WeatherSea, apply_weather_sea, quantize_wind,
 };
-pub use shore::{ShoreBakeDesc, ShoreError, ShoreField, ShoreSample, ShoreStats, WaterShore};
+pub use shore::{
+    ShoreBakeDesc, ShoreError, ShoreField, ShoreRefraction, ShoreSample, ShoreStats, ShoreTravel, WaterShore,
+};
+pub use swash::{
+    AnalyticBed, DeformedBed, HommaSolution, RIM_EDGE_ALL, RIM_EDGE_NEG_X, RIM_EDGE_NEG_Z, RIM_EDGE_POS_X,
+    RIM_EDGE_POS_Z, SWASH_BED_GRID_MAX_SIDE, SWASH_DEFAULT_BED_SLOPE, SWASH_DEFAULT_CALM,
+    SWASH_DEFAULT_FOAM_GAIN, SWASH_DEFAULT_FOAM_LIFE, SWASH_DEFAULT_MANNING, SWASH_DEFAULT_RIM,
+    SWASH_DRIFT_PERIOD, SWASH_DRY, SWASH_MAX_CELL_SIZE, SWASH_MAX_GRID_SIDE, SWASH_MAX_SUBSTEPS,
+    SWASH_MIN_CELL_SIZE, SWASH_WETNESS_DRY_SECONDS, SWASH_WETNESS_THRESHOLD, SwashBed, SwashBedFunction,
+    SwashBedGrid, SwashBedSource, SwashConfig, SwashError, SwashSettings, SwashSim, SwashStats,
+    SwashWetnessMask, SwashWetnessSample, swash_strip_overlaps,
+};
+pub use swash_gpu::{
+    SWASH_DRAW_SHADER, SWASH_PASS_NAME, SWASH_SHADER, SwashCost, SwashDrawUniform, SwashGpu, SwashReadback,
+};
 pub use swell::{Swell, SwellWave};
+pub use tincal_physics::{
+    ImportWarning, ImportedBody, ImportedHull, ImportedPhysics, MASS_DENSITY_GAP, TincalError,
+    WARN_MASS_DENSITY, floats_in_sea, import_str, import_value,
+};
+pub use wake::{
+    MAX_WAKE_PATCHES, WAKE_AMPLITUDE, WAKE_DECAY_SECS, WAKE_MAX_AGE_SECS, WAKE_MAX_SPEED, WAKE_REF_SPEED,
+    WAKE_SPACING, WakeField, WakePatch, WakeSample, WakeTrail, should_inject,
+};
 
 use regia_app::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -504,6 +591,14 @@ pub struct WaterLook {
     pub foam: f32,
     /// Scale on the sun glint (1 is physical).
     pub glint: f32,
+    /// Sub-pixel sun glitter (ADR-16306, ADR-16318, ADR-16468): the Cox–Munk slope distribution
+    /// spreads the sun's reflection into the long glitter path, and Poisson sparks over
+    /// world-space cells add the discrete shimmer. 0 draws none. [`Self::ocean`] and
+    /// [`Self::lake`] start at 0.25; [`Self::clear_stream`] and [`Default`] stay at 0 (a stream
+    /// or a river). A strength scales the glitter's share, added to the GGX glint on the High
+    /// and Ultra tiers only (the Low tier skips it entirely). An explicit value, including 0,
+    /// is what is stored and drawn.
+    pub glitter: f32,
     /// Caustics on what lies below the surface and sun shafts under it (ADR-2432). Off by
     /// default and left out of a save while it is.
     #[serde(skip_serializing_if = "WaterCaustics::is_default")]
@@ -526,6 +621,41 @@ impl Default for WaterLook {
 }
 
 impl WaterLook {
+    /// Applies fitted spectral absorption and scattering (`regia_render::WaterOptics`) onto this
+    /// look so surface rendering, refraction, underside and underwater medium share the same water
+    /// color. Existing defaults (`WaterLook::default()`) are untouched unless this is called.
+    pub fn apply_optics(&mut self, optics: regia_render::WaterOptics) {
+        self.absorption = optics.absorption;
+        let peak = optics.scattering[0]
+            .max(optics.scattering[1])
+            .max(optics.scattering[2]);
+        self.scattering = peak.clamp(0.0, 4.0);
+        if peak > 1e-5 {
+            self.scatter_color = [
+                (optics.scattering[0] / peak).clamp(0.0, 1.0),
+                (optics.scattering[1] / peak).clamp(0.0, 1.0),
+                (optics.scattering[2] / peak).clamp(0.0, 1.0),
+            ];
+        } else {
+            self.scatter_color = [0.0; 3];
+        }
+    }
+
+    /// Builds a look from fitted spectral optics (Swash D2, ADR-16507), keeping surface roughness,
+    /// ripples and refraction at clean open-water defaults.
+    #[must_use]
+    pub fn from_optics(optics: regia_render::WaterOptics) -> Self {
+        let mut look = Self::clear_stream();
+        look.apply_optics(optics);
+        look
+    }
+
+    /// Builds a look from a fitted [`regia_render::WaterOpticsPreset`] and clarity (`0.0..=1.0`).
+    #[must_use]
+    pub fn from_optics_preset(preset: regia_render::WaterOpticsPreset, clarity: f32) -> Self {
+        Self::from_optics(regia_render::water_optics(preset, clarity))
+    }
+
     /// A clear mountain stream over pebbles: little scattering, a faint brown-green tint.
     #[must_use]
     pub fn clear_stream() -> Self {
@@ -544,13 +674,14 @@ impl WaterLook {
             wet_darkening: 0.45,
             foam: 1.0,
             glint: 1.0,
+            glitter: 0.0,
             low_refraction: false,
             caustics: WaterCaustics::default(),
             lava: None,
         }
     }
 
-    /// A lake: deeper green-blue body, broader ripples.
+    /// A lake: deeper green-blue body, broader ripples. Sun glitter starts at 0.25 (ADR-16468).
     #[must_use]
     pub fn lake() -> Self {
         Self {
@@ -566,13 +697,91 @@ impl WaterLook {
             wet_darkening: 0.4,
             foam: 0.5,
             glint: 1.0,
+            glitter: 0.25,
             low_refraction: false,
             caustics: WaterCaustics::default(),
             lava: None,
         }
     }
 
-    /// Open sea: blue body, longer ripples.
+    /// A sheltered sandy cove: turquoise over shallow sand, deep blue past the reef.
+    ///
+    /// The colour is the Beer–Lambert of [`Self::absorption`] and [`Self::scattering`], not a
+    /// painted tint. A thin column (centimetres deep) keeps the bed nearly unchanged; a path of
+    /// half a metre adds a light turquoise tint over sand; depths of 5 m and beyond swallow red
+    /// and reach deep cove blue. `wet_width` is kept narrow (`0.8` m) so shoreline foam stays near
+    /// the waterline instead of blanketing shallow flats. [`Self::clear_stream`], [`Self::lake`]
+    /// and [`Self::ocean`] are unchanged.
+    #[must_use]
+    pub fn cove() -> Self {
+        Self {
+            absorption: [0.45, 0.06, 0.02],
+            scattering: 0.04,
+            scatter_color: [0.05, 0.38, 0.45],
+            roughness: 0.05,
+            ripple_scale: 12.0,
+            wet_width: 0.8,
+            foam: 0.7,
+            ..Self::ocean()
+        }
+    }
+
+    /// Two-way optical path (m) through a water column `depth_m` deep viewed at surface cosine
+    /// `cos_view`, mirroring `water_body.wgsl` (`path = depth / max(cos_t, 0.2) + depth`, capped
+    /// at `1e4`, zero at non-positive depth).
+    #[must_use]
+    pub fn optical_path(&self, depth_m: f32, cos_view: f32) -> f32 {
+        let d = if depth_m.is_finite() {
+            depth_m.max(0.0)
+        } else {
+            0.0
+        };
+        if d <= 0.0 {
+            return 0.0;
+        }
+        let cos_v = if cos_view.is_finite() {
+            cos_view.clamp(1.0e-3, 1.0)
+        } else {
+            1.0
+        };
+        let ior = crate::water::WATER_IOR;
+        let cos_t = (1.0 - (1.0 - cos_v * cos_v) / (ior * ior)).max(0.0).sqrt();
+        (d / cos_t.max(0.2) + d).min(1.0e4)
+    }
+
+    /// Per-channel Beer–Lambert transmittance `exp(-(absorption + scattering) * path)` through a
+    /// water column `depth_m` deep viewed at cosine `cos_view`, mirroring `water_body.wgsl`.
+    #[must_use]
+    pub fn transmittance(&self, depth_m: f32, cos_view: f32) -> [f32; 3] {
+        let path = self.optical_path(depth_m, cos_view);
+        let s = self.scattering.max(0.0);
+        [0, 1, 2].map(|c| (-((self.absorption[c].max(0.0) + s) * path)).exp())
+    }
+
+    /// Homogeneous single-scattering reflectance of the water column (`scatter_color * (sigma_s /
+    /// sigma_t) * (1 - transmittance)`), scaling with optical thickness so zero depth adds zero
+    /// veil (ADR-16552).
+    #[must_use]
+    pub fn column_inscatter(&self, depth_m: f32, cos_view: f32) -> [f32; 3] {
+        let trans = self.transmittance(depth_m, cos_view);
+        let s = self.scattering.max(0.0);
+        [0, 1, 2].map(|c| {
+            let sigma_t = (self.absorption[c].max(0.0) + s).max(1.0e-4);
+            self.scatter_color[c] * (s / sigma_t) * (1.0 - trans[c])
+        })
+    }
+
+    /// Transmitted bed colour plus column in-scatter (`bed_albedo * transmittance + inscatter`)
+    /// for unit surface irradiance, matching the `(1 - f)` underwater term of `water_body.wgsl`
+    /// without sediment tint (ADR-16552).
+    #[must_use]
+    pub fn transmitted_bed(&self, bed_albedo: [f32; 3], depth_m: f32, cos_view: f32) -> [f32; 3] {
+        let trans = self.transmittance(depth_m, cos_view);
+        let inscatter = self.column_inscatter(depth_m, cos_view);
+        [0, 1, 2].map(|c| bed_albedo[c] * trans[c] + inscatter[c])
+    }
+
+    /// Open sea: blue body, longer ripples. Sun glitter starts at 0.25 (ADR-16468).
     #[must_use]
     pub fn ocean() -> Self {
         Self {
@@ -588,6 +797,7 @@ impl WaterLook {
             wet_darkening: 0.4,
             foam: 0.5,
             glint: 1.0,
+            glitter: 0.25,
             low_refraction: false,
             caustics: WaterCaustics::default(),
             lava: None,
@@ -634,6 +844,7 @@ impl WaterLook {
         range("look.wet_darkening", self.wet_darkening, 0.0, 1.0)?;
         range("look.foam", self.foam, 0.0, 4.0)?;
         range("look.glint", self.glint, 0.0, 8.0)?;
+        range("look.glitter", self.glitter, 0.0, 8.0)?;
         self.caustics.validate()?;
         if let Some(lava) = &self.lava {
             lava.validate()?;
@@ -722,15 +933,15 @@ pub struct WaterBody {
     /// natural stream, 0.05 for a weedy or bouldery one).
     #[serde(default = "default_manning")]
     pub manning_n: f32,
-    /// Trochoidal swell of a plane (ADR-1620); `None` is a level surface.
+    /// Trochoidal swell of a plane or outline lake (ADR-1620, ADR-17351).
     #[serde(default)]
     pub swell: Option<Swell>,
-    /// FFT ocean of a plane (ADR-1969): drawn on High and Ultra, always answered by queries, and
+    /// FFT ocean of a plane or outline lake (ADR-1969, ADR-17351), drawn on High and Ultra and
     /// blended into the swell near a shore.
     #[serde(default)]
     pub ocean: Option<FftOcean>,
-    /// The ocean set aside by [`Self::set_wave_mode`] while the plane runs its swell: not drawn,
-    /// not asked by queries, brought back by [`WaveMode::Fft`] (ADR-2126).
+    /// The ocean set aside by [`Self::set_wave_mode`] while the body runs its swell.
+    /// The spectrum becomes active again with [`WaveMode::Fft`] (ADR-2126).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_ocean: Option<FftOcean>,
     /// Pins this body's tier (ADR-14609): `None` (the default) follows the renderer's tier, a tier
@@ -759,7 +970,46 @@ thread_local! {
     /// purpose: the harness runs the binary's tests in parallel, and a process-wide counter also
     /// counted the calls of every test beside the one that reads it (it read 11 for 1 once in a
     /// loaded run).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static SURFACE_ON_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn mesh_bed(field: &ShoreField, x: f32, y: f32, z: f32) -> Option<ShoreSample> {
+    let mut bed = field.sample(x, z)?;
+    bed.depth += y - field.level;
+    Some(bed)
+}
+
+/// The rest domain shared by plane and outline waves. A polygon's shoreline is fixed.
+#[derive(Clone, Copy)]
+struct WavePlane {
+    center: [f32; 3],
+    half_extent: [f32; 2],
+    flow: [f32; 2],
+    fixed_edge: bool,
+}
+
+impl WavePlane {
+    fn rest(
+        self,
+        x: f32,
+        z: f32,
+        sample: impl Fn([f32; 2]) -> swell::SwellSample,
+    ) -> Option<([f32; 2], f32)> {
+        if self.fixed_edge {
+            return Some(([x, z], 0.0));
+        }
+        let (rest, miss) = swell::rest_point_by(x, z, sample);
+        ((rest[0] - self.center[0]).abs() <= self.half_extent[0]
+            && (rest[1] - self.center[2]).abs() <= self.half_extent[1])
+            .then_some((rest, miss))
+    }
 }
 
 impl WaterBody {
@@ -782,6 +1032,26 @@ impl WaterBody {
     #[must_use]
     pub fn reads_scene_at(&self, tier: WaterTier) -> bool {
         self.drawn_tier(tier).composites() || self.low_refraction_at(tier)
+    }
+
+    /// Derives a planar reflection plane for this water body (plane, outline, level or gently
+    /// sloped ribbon stream, or triangle mesh) as viewed from `eye`. Returns `None` for lava or
+    /// surfaces steeper than 60 degrees (ADR-15932).
+    #[must_use]
+    pub fn reflection_plane_for(&self, eye: [f32; 3]) -> Option<regia_render::ReflectionPlane> {
+        reflection::water_reflection_plane(self, eye, [0.0; 3])
+    }
+
+    /// Derives a [`regia_render::PlanarReflectionRequest`] for this water body as viewed from
+    /// `eye`, using `settings` (ADR-15932).
+    #[must_use]
+    pub fn reflection_request_for(
+        &self,
+        id: u64,
+        eye: [f32; 3],
+        settings: regia_render::PlanarReflectionSettings,
+    ) -> Option<regia_render::PlanarReflectionRequest> {
+        reflection::water_reflection_request(self, id, eye, [0.0; 3], settings)
     }
 
     /// A still lake or the sea: a level rectangle.
@@ -910,12 +1180,26 @@ impl WaterBody {
         Ok(())
     }
 
-    /// Checks the shape, the look, the obstacles and the ice.
+    /// Checks the shape, the look, the obstacles and the ice under the original plane-only
+    /// wave contract. Use [`Self::validate_for_surface`] for the current renderer and queries.
     ///
     /// # Errors
     ///
     /// The first problem found.
     pub fn validate(&self) -> Result<(), WaterBodyError> {
+        self.validate_shape(false)
+    }
+
+    /// Checks a body for the surface query and renderer, including waves on outline lakes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first invalid shape, appearance or wave parameter.
+    pub fn validate_for_surface(&self) -> Result<(), WaterBodyError> {
+        self.validate_shape(true)
+    }
+
+    fn validate_shape(&self, outline_waves: bool) -> Result<(), WaterBodyError> {
         match &self.shape {
             WaterShape::Plane {
                 center,
@@ -983,14 +1267,16 @@ impl WaterBody {
         if let Some(ice) = &self.ice {
             ice.validate()?;
         }
+        let waves = matches!(self.shape, WaterShape::Plane { .. })
+            || (outline_waves && matches!(self.shape, WaterShape::Outline { .. }));
         if let Some(swell) = &self.swell {
-            if !matches!(self.shape, WaterShape::Plane { .. }) {
+            if !waves {
                 return Err(WaterBodyError::SwellNeedsPlane);
             }
             swell.validate()?;
         }
         if let Some(ocean) = &self.ocean {
-            if !matches!(self.shape, WaterShape::Plane { .. }) {
+            if !waves {
                 return Err(WaterBodyError::OceanNeedsPlane);
             }
             ocean.validate()?;
@@ -998,11 +1284,42 @@ impl WaterBody {
         range("manning_n", self.manning_n, 0.005, 0.5)
     }
 
-    /// The swell this body draws and answers queries with: a plane's non-empty [`Swell`].
+    fn wave_plane(&self) -> Option<WavePlane> {
+        match &self.shape {
+            WaterShape::Plane {
+                center,
+                half_extent,
+                flow,
+            } => Some(WavePlane {
+                center: *center,
+                half_extent: *half_extent,
+                flow: *flow,
+                fixed_edge: false,
+            }),
+            WaterShape::Outline {
+                level, outline, flow, ..
+            } => {
+                let [x, z, u, v] = outline::outline_bounds_xz(outline)?;
+                Some(WavePlane {
+                    center: [0.5 * (x + u), *level, 0.5 * (z + v)],
+                    half_extent: [0.5 * (u - x), 0.5 * (v - z)],
+                    flow: *flow,
+                    fixed_edge: true,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The non-empty [`Swell`] on a plane or outline lake.
     #[must_use]
     pub fn active_swell(&self) -> Option<&Swell> {
         match (&self.shape, &self.swell) {
-            (WaterShape::Plane { .. }, Some(swell)) if !swell.waves.is_empty() => Some(swell),
+            (WaterShape::Plane { .. } | WaterShape::Outline { .. }, Some(swell))
+                if !swell.waves.is_empty() =>
+            {
+                Some(swell)
+            }
             _ => None,
         }
     }
@@ -1022,9 +1339,8 @@ impl WaterBody {
     /// [`Self::surface`] over a baked bed (spec 87 § 3): with `shore`, a plane's swell is shoaled
     /// and capped by the depth at each rest point, a point whose bed is above the level misses
     /// (dry land), and the answer carries the depth, the shoreline distance, the breaker foam
-    /// and the shore foam. A ribbon ignores `shore` (its banks are its width), and so does a mesh
-    /// (its triangles are its banks; its depth is the per-vertex depth and its shoreline distance
-    /// is `None`).
+    /// and the shore foam. A ribbon uses its banks. A mesh uses the bed under its actual
+    /// triangle height, falling back to vertex depth outside the field.
     #[must_use]
     pub fn surface_on(
         &self,
@@ -1033,6 +1349,17 @@ impl WaterBody {
         clock: &WaterClock,
         shore: Option<&ShoreField>,
     ) -> Option<WaterSurface> {
+        self.surface_bed(x, z, clock, query::ShoreMode::Shoal.bed(shore))
+    }
+
+    fn surface_bed(
+        &self,
+        x: f32,
+        z: f32,
+        clock: &WaterClock,
+        query: query::BedQuery<'_>,
+    ) -> Option<WaterSurface> {
+        let shore = query.field;
         #[cfg(test)]
         SURFACE_ON_CALLS.with(|calls| calls.set(calls.get() + 1));
         let plane_shore = if matches!(self.shape, WaterShape::Plane { .. } | WaterShape::Outline { .. }) {
@@ -1040,19 +1367,23 @@ impl WaterBody {
         } else {
             None
         };
-        if let Some(ocean) = self.active_ocean() {
-            return self.ocean_surface(ocean, x, z, clock, plane_shore);
+        if let WaterShape::Outline { outline, holes, .. } = &self.shape
+            && (self.active_ocean().is_some() || self.active_swell().is_some())
+            && !outline::contains(outline, holes, x, z)
+        {
+            return None;
         }
-        let bed = |r: [f32; 2]| plane_shore.and_then(|f| f.sample(r[0], r[1]));
-        if let (
-            Some(swell),
-            WaterShape::Plane {
+        if let Some(ocean) = self.active_ocean() {
+            return self.ocean_surface(ocean, x, z, clock, query);
+        }
+        if let Some(swell) = self.active_swell() {
+            let plane = self.wave_plane()?;
+            let WavePlane {
                 center,
                 half_extent,
                 flow,
-            },
-        ) = (self.active_swell(), &self.shape)
-        {
+                ..
+            } = plane;
             let grow = if plane_shore.is_some() {
                 shore::SHOAL_MAX
             } else {
@@ -1067,17 +1398,10 @@ impl WaterBody {
                 return None;
             }
             let instant = swell.instant(clock.seconds(), [f64::from(x), f64::from(z)], usize::MAX);
-            let (rest, miss) = instant.rest_point_on(x, z, |r| bed(r).map(|b| b.depth));
-            let inside = (rest[0] - center[0]).abs() <= half_extent[0]
-                && (rest[1] - center[2]).abs() <= half_extent[1];
-            if !inside {
-                return None;
-            }
-            let under = bed(rest);
-            if under.is_some_and(|b| b.depth <= 0.0) {
-                return None;
-            }
-            let (sample, ratio) = instant.sample_on(rest, under.map(|b| b.depth));
+            let (rest, miss) = plane.rest(x, z, |r| instant.sample_bed(r, query.at(r)).0)?;
+            let (sample, ratio) = instant.sample_bed(rest, query.at(rest));
+            let sample = sample.on_plane(plane.fixed_edge);
+            let under = self.wet_bed(query, rest, [x, z], sample.offset[1])?;
             let v = sample.velocity;
             return Some(WaterSurface {
                 height: center[1] + sample.offset[1],
@@ -1087,7 +1411,7 @@ impl WaterBody {
                 rest,
                 miss,
                 depth: under.map(|b| b.depth),
-                shore_distance: under.map(|b| b.distance.max(0.0)),
+                shore_distance: self.shore_distance(under, x, z),
                 breaking: if under.is_some() {
                     shore::breaker_foam(ratio)
                 } else {
@@ -1117,6 +1441,10 @@ impl WaterBody {
         }
         if let WaterShape::Mesh { vertices, indices } = &self.shape {
             let m = mesh_shape::sample(vertices, indices, x, z)?;
+            let bed = shore.and_then(|field| mesh_bed(field, x, m.height + query.lift, z));
+            if bed.is_some_and(|b| b.depth <= 0.0) {
+                return None;
+            }
             return Some(WaterSurface {
                 height: m.height,
                 normal: m.normal,
@@ -1124,31 +1452,21 @@ impl WaterBody {
                 crest_foam: 0.0,
                 rest: [x, z],
                 miss: 0.0,
-                depth: m.depth,
-                shore_distance: None,
+                depth: bed.map(|b| b.depth).or(m.depth),
+                shore_distance: bed.map(|b| b.distance.max(0.0)),
                 breaking: 0.0,
-                shore_foam: 0.0,
+                shore_foam: bed.map_or(0.0, |b| {
+                    shore::shore_foam(b.distance.max(0.0), self.look.wet_width)
+                }),
             });
         }
-        let p = self.probe(x, z)?;
-        let under = bed([x, z]);
+        let p = self.column_at(x, z)?;
+        let under = plane_shore.and_then(|_| query.under(x, z));
         if under.is_some_and(|b| b.depth <= 0.0) {
             return None;
         }
-        let outline_dist = match &self.shape {
-            WaterShape::Outline { outline, holes, .. } => {
-                Some(outline::distance_to_boundary(outline, holes, x, z))
-            }
-            _ => None,
-        };
-        let (depth, shore_distance) = match under {
-            // Wet here, so at least 0 (depth and distance cross zero up to half a texel apart).
-            Some(b) => {
-                let d = b.distance.max(0.0);
-                (Some(b.depth), Some(outline_dist.map_or(d, |od| d.min(od))))
-            }
-            None => (None, outline_dist),
-        };
+        let depth = under.map(|b| b.depth);
+        let shore_distance = self.shore_distance(under, x, z);
         Some(WaterSurface {
             height: p.surface_height,
             normal: [0.0, 1.0, 0.0],
@@ -1186,6 +1504,38 @@ impl WaterBody {
         self.raycast_on(origin, direction, max_distance, clock, None)
     }
 
+    fn shore_distance(&self, under: Option<ShoreSample>, x: f32, z: f32) -> Option<f32> {
+        let baked = under.map(|b| b.distance.max(0.0));
+        if let WaterShape::Outline { outline, holes, .. } = &self.shape {
+            let d = outline::distance_to_boundary(outline, holes, x, z);
+            Some(baked.map_or(d, |b| b.min(d)))
+        } else {
+            baked
+        }
+    }
+
+    /// A turned crest can wet sand or leave it bare. Compare the surface to the bed
+    /// directly below its displaced position. Shoaling alone uses the rest depth.
+    fn wet_bed(
+        &self,
+        query: query::BedQuery<'_>,
+        rest: [f32; 2],
+        world: [f32; 2],
+        rise: f32,
+    ) -> Option<Option<ShoreSample>> {
+        let [x, z] = if query.turn { world } else { rest };
+        let mut under = query.under(x, z);
+        if let Some(b) = &mut under {
+            if query.turn {
+                b.depth += rise;
+            }
+            if b.depth <= 0.0 {
+                return None;
+            }
+        }
+        Some(under)
+    }
+
     /// [`Self::raycast`] against the surface [`Self::surface_on`] answers over `shore` (shoaled
     /// waves; no hit over dry land).
     #[must_use]
@@ -1197,6 +1547,24 @@ impl WaterBody {
         clock: &WaterClock,
         shore: Option<&ShoreField>,
     ) -> Option<WaterHit> {
+        self.raycast_bed(
+            origin,
+            direction,
+            max_distance,
+            clock,
+            query::ShoreMode::Shoal.bed(shore),
+        )
+    }
+
+    fn raycast_bed(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        max_distance: f32,
+        clock: &WaterClock,
+        query: query::BedQuery<'_>,
+    ) -> Option<WaterHit> {
+        let shore = query.field;
         let len = (direction[0].powi(2) + direction[1].powi(2) + direction[2].powi(2)).sqrt();
         if !(len.is_finite() && len > 1.0e-9) || !origin.iter().all(|c| c.is_finite()) {
             return None;
@@ -1210,13 +1578,18 @@ impl WaterBody {
         // A mesh is piecewise planar: intersect its triangles exactly instead of marching, which
         // would scan every triangle per sample and report a step between two pieces as a hit.
         if let WaterShape::Mesh { vertices, indices } = &self.shape {
-            let (t, from_below) = mesh_shape::raycast(vertices, indices, origin, dir, max_distance)?;
+            let (t, from_below) =
+                mesh_shape::raycast_wet(vertices, indices, origin, dir, max_distance, |p| {
+                    shore
+                        .and_then(|field| mesh_bed(field, p.x, p.y, p.z))
+                        .is_none_or(|b| b.depth > 0.0)
+                })?;
             let point = [
                 origin[0] + dir[0] * t,
                 origin[1] + dir[1] * t,
                 origin[2] + dir[2] * t,
             ];
-            return self.hit_at(point, t, from_below, 0.0, clock, shore);
+            return self.hit_at(point, t, from_below, 0.0, clock, query);
         }
         let (lo, hi) = self.bounds_at(shore.is_some(), clock);
         // Slab clip against the box.
@@ -1246,7 +1619,8 @@ impl WaterBody {
         };
         let above = |t: f32| {
             let p = at(t);
-            self.surface_on(p[0], p[2], clock, shore).map(|s| p[1] - s.height)
+            self.surface_bed(p[0], p[2], clock, query)
+                .map(|s| p[1] - s.height)
         };
         let step = (t1 - t0) / swell::RAY_MARCH_STEPS as f32;
         let mut prev: Option<(f32, f32)> = above(t0).map(|f| (t0, f));
@@ -1265,7 +1639,7 @@ impl WaterBody {
                     }
                 }
                 let t = 0.5 * (a + b);
-                return self.hit_at(at(t), t, fa <= 0.0, step, clock, shore);
+                return self.hit_at(at(t), t, fa <= 0.0, step, clock, query);
             }
             prev = cur;
         }
@@ -1279,9 +1653,9 @@ impl WaterBody {
         from_below: bool,
         step: f32,
         clock: &WaterClock,
-        shore: Option<&ShoreField>,
+        query: query::BedQuery<'_>,
     ) -> Option<WaterHit> {
-        let surface = self.surface_on(point[0], point[2], clock, shore)?;
+        let surface = self.surface_bed(point[0], point[2], clock, query)?;
         Some(WaterHit {
             distance,
             point: [point[0], surface.height, point[2]],
@@ -1410,10 +1784,14 @@ impl WaterBody {
             }
             WaterShape::Outline { level, outline, .. } => {
                 let pad = 1.0e-3;
+                let rise = self
+                    .fallback_swell()
+                    .map_or(0.0, |s| grow * s.max_rise())
+                    .max(ocean.map_or(0.0, |o| o.0));
                 match outline::outline_bounds_xz(outline) {
                     Some([lo_x, lo_z, hi_x, hi_z]) => (
-                        [lo_x - pad, *level - pad, lo_z - pad],
-                        [hi_x + pad, *level + pad, hi_z + pad],
+                        [lo_x - pad, *level - rise - pad, lo_z - pad],
+                        [hi_x + pad, *level + rise + pad, hi_z + pad],
                     ),
                     None => ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
                 }
@@ -1454,9 +1832,27 @@ impl WaterBody {
             .sum()
     }
 
-    /// What the water is at `(x, z)`: `None` when the point is outside this body.
+    /// What the water is at `(x, z)`: `None` when the point is outside this body, and `None` when
+    /// the body is lava ([`Self::lava_probe`] answers lava).
     #[must_use]
     pub fn probe(&self, x: f32, z: f32) -> Option<WaterPoint> {
+        if self.look.is_lava() {
+            return None;
+        }
+        self.column_at(x, z)
+    }
+
+    /// What the lava is at `(x, z)`: `None` when this body is water or the point is outside it.
+    #[must_use]
+    pub fn lava_probe(&self, x: f32, z: f32) -> Option<WaterPoint> {
+        if !self.look.is_lava() {
+            return None;
+        }
+        self.column_at(x, z)
+    }
+
+    /// The geometric column at `(x, z)`, including a lava body. Water queries use [`Self::probe`].
+    fn column_at(&self, x: f32, z: f32) -> Option<WaterPoint> {
         match &self.shape {
             WaterShape::Plane {
                 center,
@@ -1828,6 +2224,40 @@ mod tests {
             })
             .collect();
         WaterBody::ribbon(points, WaterLook::clear_stream())
+    }
+
+    /// An ocean and a lake start at sun glitter 0.25. A stream (and [`WaterLook::default`],
+    /// which is the stream, also the look a river is built with) stays at 0. An explicit 0
+    /// on an ocean or a lake is stored and reloads as 0 (ADR-16468).
+    #[test]
+    fn ocean_and_lake_start_at_glitter_025_and_a_stream_stays_off() {
+        assert_eq!(WaterLook::ocean().glitter, 0.25);
+        assert_eq!(WaterLook::lake().glitter, 0.25);
+        assert_eq!(WaterLook::clear_stream().glitter, 0.0);
+        assert_eq!(WaterLook::default().glitter, 0.0);
+        let stream = WaterBody::ribbon(stream_points(), WaterLook::clear_stream());
+        assert_eq!(stream.look.glitter, 0.0);
+        // A shoreline plane spreads `..ocean()`, so it takes the ocean strength.
+        assert_eq!(
+            crate::water_body::plugin::look_from_plane(&crate::WaterPlane::default()).glitter,
+            0.25
+        );
+        for make in [WaterLook::ocean, WaterLook::lake] {
+            let mut look = make();
+            look.glitter = 0.0;
+            let text = ron::to_string(&look).expect("serialize");
+            assert!(text.contains("glitter:"), "{text}");
+            let back: WaterLook = ron::from_str(&text).expect("parse");
+            assert_eq!(back.glitter, 0.0);
+            let body = WaterBody::plane([0.0, 1.0, 0.0], [10.0, 10.0], look);
+            let saved = ron::to_string(&body).expect("serialize body");
+            let loaded: WaterBody = ron::from_str(&saved).expect("parse body");
+            assert_eq!(loaded.look.glitter, 0.0);
+        }
+        // A saved look that omits the field keeps the serde default, which is the stream's 0.
+        let omitted: WaterLook = ron::from_str("(roughness: 0.2)").expect("parse");
+        assert_eq!(omitted.glitter, 0.0);
+        assert!((omitted.roughness - 0.2).abs() < 1.0e-6);
     }
 
     /// The showcase stream (1.4 m wide, 12 cm deep, 2.5 % fall) runs at under 1 m/s: a riffle,
@@ -2203,5 +2633,124 @@ mod tests {
         assert_eq!(back.drawn_tier(WaterTier::Low), WaterTier::Ultra);
         assert!(!back.low_refraction_at(WaterTier::Low));
         assert!(back.reads_scene_at(WaterTier::Low));
+    }
+
+    #[test]
+    fn shore_swell_mesh_honors_baked_shore_field() {
+        let vertices = [
+            [0.0, 0.0, -5.0],
+            [20.0, 0.0, -5.0],
+            [20.0, 0.0, 5.0],
+            [0.0, 0.0, 5.0],
+        ]
+        .map(WaterMeshVertex::at)
+        .to_vec();
+        let body = WaterBody::mesh(
+            vertices,
+            vec![0, 1, 2, 0, 2, 3],
+            regia_core::glam::Mat4::IDENTITY,
+            WaterLook::lake(),
+        )
+        .expect("mesh body");
+        // Wet for x < 10, dry for x >= 10.
+        let field = shore::ShoreField::bake(
+            &shore::ShoreBakeDesc {
+                level: 0.0,
+                min: [-2.0, -6.0],
+                max: [22.0, 6.0],
+                cell: 0.5,
+                period: 8.0,
+            },
+            |x, _| (x - 10.0) * 0.2,
+        )
+        .expect("bake mesh shore");
+        let clock = WaterClock::default();
+        let wet = body
+            .surface_on(5.0, 0.0, &clock, Some(&field))
+            .expect("wet half of mesh");
+        assert!(
+            wet.depth.is_some_and(|d| (d - 1.0).abs() < 0.05),
+            "mesh depth from shore field: {wet:?}"
+        );
+        assert!(
+            wet.shore_distance.is_some_and(|d| (d - 5.0).abs() < 0.6),
+            "mesh shore distance from shore field: {wet:?}"
+        );
+        let near_shore = body
+            .surface_on(9.7, 0.0, &clock, Some(&field))
+            .expect("near shore");
+        assert!(
+            near_shore.shore_foam > 0.0,
+            "mesh near baked shoreline must produce shore foam: {near_shore:?}"
+        );
+        assert!(
+            body.surface_on(15.0, 0.0, &clock, Some(&field)).is_none(),
+            "dry bank under mesh must return None"
+        );
+        assert!(
+            body.raycast_on([15.0, 5.0, 0.0], [0.0, -1.0, 0.0], 20.0, &clock, Some(&field))
+                .is_none(),
+            "raycast onto dry bank of mesh must miss"
+        );
+    }
+
+    #[test]
+    fn shore_swell_floater_samples_sphere_footprint() {
+        let floater = Floater::sphere(1.0);
+        let pose = float::FloatPose {
+            position: regia_core::glam::Vec3::ZERO,
+            rotation: regia_core::glam::Quat::IDENTITY,
+            center_of_mass: regia_core::glam::Vec3::ZERO,
+            linear_velocity: regia_core::glam::Vec3::ZERO,
+            angular_velocity: regia_core::glam::Vec3::ZERO,
+        };
+        let make_surface = |height: f32| WaterSurface {
+            height,
+            normal: [0.0, 1.0, 0.0],
+            velocity: [0.0; 3],
+            crest_foam: 0.0,
+            rest: [0.0, 0.0],
+            miss: 0.0,
+            depth: Some(5.0),
+            shore_distance: None,
+            breaking: 0.0,
+            shore_foam: 0.0,
+        };
+        // 1. Sharp local spike at center: multipoint must see lower flanks, not treat entire sphere at +0.5.
+        let uniform_high = float::float_forces(&floater, &pose, |_, _| Some(make_surface(0.5)), GRAVITY);
+        let sharp_crest = float::float_forces(
+            &floater,
+            &pose,
+            |x, z| {
+                let r2 = x * x + z * z;
+                Some(make_surface(if r2 < 0.1 { 0.5 } else { -0.2 }))
+            },
+            GRAVITY,
+        );
+        assert!(
+            sharp_crest.submerged_fraction < uniform_high.submerged_fraction - 0.1,
+            "multipoint sampling must reflect flanks on a sharp crest: sharp={}, uniform={}",
+            sharp_crest.submerged_fraction,
+            uniform_high.submerged_fraction
+        );
+        // 2. Sloped water surface y = 0.4 * x: deeper on +x produces positive Z torque on a single sphere.
+        let sloped = float::float_forces(&floater, &pose, |x, _| Some(make_surface(0.4 * x)), GRAVITY);
+        assert!(
+            sloped.torque[2] > 1.0,
+            "sloped water across sphere footprint must generate wave-slope torque: {:?}",
+            sloped.torque
+        );
+        // 3. Shoreline edge: center at x=0 is dry, +x flank (x >= 0.3) is wet.
+        let edge = float::float_forces(
+            &floater,
+            &pose,
+            |x, _| (x >= 0.3).then(|| make_surface(0.0)),
+            GRAVITY,
+        );
+        assert_eq!(edge.wet_points, 1, "wet flank counts sphere as wet");
+        assert!(
+            edge.force[1] > 0.0 && edge.submerged_fraction > 0.0 && edge.submerged_fraction < 0.5,
+            "sphere straddling shoreline must receive partial buoyancy: {edge:?}"
+        );
     }
 }

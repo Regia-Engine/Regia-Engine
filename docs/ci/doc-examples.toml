@@ -9,7 +9,7 @@ format_version = 1
 [crates.regia]
 crate_compiled = 1
 crate_ignored_max = 0
-item_compiled = 3
+item_compiled = 0
 item_ignored_max = 0
 
 [crates.regia_2d]
@@ -209,3 +209,10 @@ crate_ignored_max = 0
 item_compiled = 0
 item_ignored_max = 0
 waiver = "work item 884 owns the crate-level example"
+
+[[lowered]]
+krate = "regia"
+field = "item_compiled"
+from = 3
+to = 0
+reason = "the three item examples moved with their items to regia_internal, which regia re-exports (ADR-15801)"

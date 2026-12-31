@@ -8,7 +8,7 @@
 //! (`startActivity`, `Vibrator.vibrate`).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use jni::errors::Error as JniError;
 use jni::objects::{JObject, JObjectArray, JString};
@@ -228,6 +228,56 @@ pub(super) fn request_microphone_permission() -> Result<(), ServiceError> {
     with_activity("request_microphone_permission", |env, activity| {
         env.call_method(activity, jni_str!("regiaRequestMic"), jni_sig!("()V"), &[])?;
         Ok(())
+    })
+}
+
+/// `RegiaActivity.regiaPickDocument(mimes)`: the generated activity shows the system document
+/// picker on the UI thread and records the answer in `onActivityResult`.
+pub(super) fn start_document_pick(mimes: &str) -> Result<(), ServiceError> {
+    with_activity("pick_document", |env, activity| {
+        let jmimes = env.new_string(mimes)?;
+        env.call_method(
+            activity,
+            jni_str!("regiaPickDocument"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&jmimes)],
+        )?;
+        Ok(())
+    })
+}
+
+fn string_method(env: &mut Env<'_>, obj: &JObject<'_>, name: &JNIStr) -> Result<String, JniError> {
+    let value = env
+        .call_method(obj, name, jni_sig!("()Ljava/lang/String;"), &[])?
+        .l()?;
+    to_string(env, value)
+}
+
+/// `regiaPickState()` and, when it reports a failure, `regiaPickError()`.
+pub(super) fn document_pick_state() -> Result<(i32, String), ServiceError> {
+    with_activity("pick_document", |env, activity| {
+        let state = int_method(env, activity, jni_str!("regiaPickState"))?;
+        let error = if state == 4 {
+            string_method(env, activity, jni_str!("regiaPickError"))?
+        } else {
+            String::new()
+        };
+        Ok((state, error))
+    })
+}
+
+/// Takes the picked document: its display name and the read-only descriptor the caller now owns,
+/// or -1 and the activity's error text. The activity's picker returns to idle.
+pub(super) fn take_picked_document() -> Result<(String, i32, String), ServiceError> {
+    with_activity("pick_document", |env, activity| {
+        let name = string_method(env, activity, jni_str!("regiaPickName"))?;
+        let fd = int_method(env, activity, jni_str!("regiaPickTakeFd"))?;
+        let error = if fd < 0 {
+            string_method(env, activity, jni_str!("regiaPickError"))?
+        } else {
+            String::new()
+        };
+        Ok((name, fd, error))
     })
 }
 
@@ -460,6 +510,48 @@ pub(super) fn gamepad_devices() -> Result<Vec<GamepadDevice>, ServiceError> {
     })
 }
 
+/// Whether the activity lacks `regiaPadAxes()`; set on the first failed lookup so an old shim
+/// costs one JNI exception per process, not one per frame.
+static PAD_AXES_ABSENT: AtomicBool = AtomicBool::new(false);
+
+/// `regiaPadAxes()` on the generated activity: its flat controller-axis snapshot
+/// (`NativePadAxes::STRIDE` floats per device). `Ok(None)` when the activity has no such method.
+pub(super) fn pad_axes() -> Result<Option<Vec<f32>>, ServiceError> {
+    if PAD_AXES_ABSENT.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    with_activity("pad_axes", |env, activity| {
+        let found = env.call_method(activity, jni_str!("regiaPadAxes"), jni_sig!("()[F"), &[]);
+        let snapshot = match found {
+            Ok(value) => value.l()?,
+            Err(JniError::MethodNotFound { .. }) => {
+                env.exception_clear();
+                PAD_AXES_ABSENT.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    target: "regia_platform",
+                    "activity has no regiaPadAxes(): controller sticks and triggers use the touch fallback \
+                     until the Android project is regenerated"
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                env.exception_clear();
+                return Err(err);
+            }
+        };
+        if snapshot.is_null() {
+            return Ok(Some(Vec::new()));
+        }
+        let snapshot = env.cast_local::<jni::objects::JFloatArray>(snapshot)?;
+        let len = snapshot.len(env)?;
+        let mut buf = vec![0f32; len];
+        if !buf.is_empty() {
+            snapshot.get_region(env, 0, &mut buf)?;
+        }
+        Ok(Some(buf))
+    })
+}
+
 /// Rumble one input device: `InputDevice.getVibrator().vibrate(VibrationEffect.createOneShot(...))`
 /// (API 19+ / 26+; the project's `min_sdk` is 29). Devices without a vibrator report `false`.
 pub(super) fn gamepad_rumble(device_id: i32, duration_ms: i64, amplitude: i32) -> Result<bool, ServiceError> {
@@ -658,6 +750,33 @@ pub(super) fn font_scale() -> Result<f32, ServiceError> {
             )?
             .l()?;
         env.get_field(&config, jni_str!("fontScale"), jni_sig!("F"))?.f()
+    })
+}
+
+/// `Settings.Global.getFloat(getContentResolver(), "animator_duration_scale", 1)`: how long
+/// animations last, 0 when the user removed them.
+pub(super) fn animator_duration_scale() -> Result<f32, ServiceError> {
+    with_activity("system_animator_scale", |env, activity| {
+        let resolver = env
+            .call_method(
+                activity,
+                jni_str!("getContentResolver"),
+                jni_sig!("()Landroid/content/ContentResolver;"),
+                &[],
+            )?
+            .l()?;
+        let name = env.new_string("animator_duration_scale")?;
+        env.call_static_method(
+            jni_str!("android/provider/Settings$Global"),
+            jni_str!("getFloat"),
+            jni_sig!("(Landroid/content/ContentResolver;Ljava/lang/String;F)F"),
+            &[
+                JValue::Object(&resolver),
+                JValue::Object(&name),
+                JValue::Float(1.0),
+            ],
+        )?
+        .f()
     })
 }
 
@@ -975,3 +1094,177 @@ pub(super) fn intent_string_extra(key: &str) -> Result<Option<String>, ServiceEr
 // The keymap reader uses the JNI helpers above (ADR-14602).
 #[path = "keymap.rs"]
 pub(super) mod keymap;
+
+/// `RegiaActivity.regiaHandoffStartScan()`: launches Google Code Scanner without `CAMERA` permission.
+pub(super) fn handoff_start_scan() -> Result<(), ServiceError> {
+    with_activity("handoff_start_scan", |env, activity| {
+        env.call_method(activity, jni_str!("regiaHandoffStartScan"), jni_sig!("()V"), &[])?;
+        Ok(())
+    })
+}
+
+/// `RegiaActivity.regiaHandoffScanState()`: integer scanner state code (`0..=4`).
+pub(super) fn handoff_scan_state() -> Result<i32, ServiceError> {
+    with_activity("handoff_scan_state", |env, activity| {
+        int_method(env, activity, jni_str!("regiaHandoffScanState"))
+    })
+}
+
+/// `RegiaActivity.regiaHandoffTakeScanResult()`: completed QR payload string, or `None`.
+pub(super) fn handoff_take_scan_result() -> Result<Option<String>, ServiceError> {
+    with_activity("handoff_take_scan_result", |env, activity| {
+        let value = env
+            .call_method(
+                activity,
+                jni_str!("regiaHandoffTakeScanResult"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        to_string(env, value).map(Some)
+    })
+}
+
+/// `RegiaActivity.regiaHandoffScanError()`: last scanner failure text, or `None`.
+pub(super) fn handoff_scan_error() -> Result<Option<String>, ServiceError> {
+    with_activity("handoff_scan_error", |env, activity| {
+        let value = env
+            .call_method(
+                activity,
+                jni_str!("regiaHandoffScanError"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        to_string(env, value).map(Some)
+    })
+}
+
+/// `RegiaActivity.regiaHandoffResetScan()`: resets terminal scanner state to idle.
+pub(super) fn handoff_reset_scan() -> Result<(), ServiceError> {
+    with_activity("handoff_reset_scan", |env, activity| {
+        env.call_method(activity, jni_str!("regiaHandoffResetScan"), jni_sig!("()V"), &[])?;
+        Ok(())
+    })
+}
+
+/// `RegiaActivity.regiaHandoffTakeImportIntent()`: dequeues `[uri, manifestOrNull]` for `IMPORT_BUNDLE`.
+pub(super) fn handoff_take_import_intent() -> Result<Option<crate::handoff::PendingImportIntent>, ServiceError>
+{
+    with_activity("handoff_take_import_intent", |env, activity| {
+        let value = env
+            .call_method(
+                activity,
+                jni_str!("regiaHandoffTakeImportIntent"),
+                jni_sig!("()[Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let array = env.cast_local::<JObjectArray>(value)?;
+        let len = array.len(env)?;
+        if len < 2 {
+            return Ok(None);
+        }
+        let uri_obj = array.get_element(env, 0)?;
+        let uri = to_string(env, uri_obj)?;
+        let manifest_obj = array.get_element(env, 1)?;
+        let manifest_json = if manifest_obj.is_null() {
+            None
+        } else {
+            Some(to_string(env, manifest_obj)?)
+        };
+        Ok(Some(crate::handoff::PendingImportIntent { uri, manifest_json }))
+    })
+}
+
+/// `RegiaActivity.regiaHandoffOpenContentFd(uri)`: opens a granted `content://` URI read-only and
+/// takes ownership of the detached POSIX file descriptor as a [`std::fs::File`].
+pub(super) fn handoff_open_content_uri(uri: &str) -> Result<std::fs::File, ServiceError> {
+    let fd = with_activity("handoff_open_content_uri", |env, activity| {
+        let juri = env.new_string(uri)?;
+        env.call_method(
+            activity,
+            jni_str!("regiaHandoffOpenContentFd"),
+            jni_sig!("(Ljava/lang/String;)I"),
+            &[JValue::Object(&juri)],
+        )?
+        .i()
+    })?;
+    if fd < 0 {
+        return Err(os_error(
+            "handoff_open_content_uri",
+            "failed to open granted content URI",
+        ));
+    }
+    // SAFETY: `RegiaActivity.regiaHandoffOpenContentFd` calls `ParcelFileDescriptor.detachFd()`,
+    // transferring sole ownership of a valid open file descriptor to native code.
+    Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+}
+
+/// `RegiaActivity.regiaHandoffSendBundle(targetPackage, filePath, manifestJson)`: hands a staged
+/// bundle to `targetPackage` with an explicit `IMPORT_BUNDLE` intent, a `FileProvider` URI, and a
+/// read grant.
+pub(super) fn handoff_send_bundle(
+    target_package: &str,
+    file_path: &str,
+    manifest_json: &str,
+) -> Result<(), ServiceError> {
+    with_activity("handoff_send_bundle", |env, activity| {
+        let jpkg = env.new_string(target_package)?;
+        let jpath = env.new_string(file_path)?;
+        let jmanifest = env.new_string(manifest_json)?;
+        env.call_method(
+            activity,
+            jni_str!("regiaHandoffSendBundle"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+            &[
+                JValue::Object(&jpkg),
+                JValue::Object(&jpath),
+                JValue::Object(&jmanifest),
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// `RegiaActivity.regiaHandoffSendState()`: integer outbound-send state code (`0..=4`).
+pub(super) fn handoff_send_state() -> Result<i32, ServiceError> {
+    with_activity("handoff_send_state", |env, activity| {
+        int_method(env, activity, jni_str!("regiaHandoffSendState"))
+    })
+}
+
+/// `RegiaActivity.regiaHandoffSendError()`: last outbound-send failure reason, or `None`.
+pub(super) fn handoff_send_error() -> Result<Option<String>, ServiceError> {
+    with_activity("handoff_send_error", |env, activity| {
+        let value = env
+            .call_method(
+                activity,
+                jni_str!("regiaHandoffSendError"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        to_string(env, value).map(Some)
+    })
+}
+
+/// `RegiaActivity.regiaHandoffResetSend()`: resets outbound-send state back to idle.
+pub(super) fn handoff_reset_send() -> Result<(), ServiceError> {
+    with_activity("handoff_reset_send", |env, activity| {
+        env.call_method(activity, jni_str!("regiaHandoffResetSend"), jni_sig!("()V"), &[])?;
+        Ok(())
+    })
+}

@@ -29,8 +29,12 @@ CPU tracer:
   map or a cloud field is refused with a message (bake those on the GPU);
 - refuses a heightfield whose sample count, spacing or origin the GPU packer would refuse, with the
   same message, instead of baking a scene with no ground;
-- lights vertices with the sun and with each sky body as a direction. Emitters light the volume when bounce rays
-  hit them;
+- integrates layered participating media (`PtMedia`, ADR-16573): up to 8 active exponential or
+  homogeneous height layers (Rayleigh and Henyey–Greenstein phase functions, analytic absorption,
+  one-sample spectral MIS free-flight sampling, aerial vs non-aerial segment rules, and
+  `escape_distance`), validated with the GPU packer's rules and error messages;
+- lights vertices with the sun and with each sky body as a direction (attenuated by escaping medium
+  transmittance). Emitters light the volume when bounce rays hit them;
 - does not apply `clamp_direct`, `clamp_indirect`, `sample_groups` or `firefly_threshold` (ADR-1096 is the GPU
   kernels). The summary still prints those fields from the file. The volume is the uncapped trace, and each
   probe's `clamped`, `clamp_loss`, `suppressed_groups`, `firefly_loss` and `noise` stay at their defaults;

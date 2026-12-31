@@ -1644,9 +1644,12 @@ mod shader_tests {
             (forward, "lab_forward.wgsl", &["GPU_DRIVEN", "ALPHA_TEST"]),
             (forward, "lab_forward.wgsl", &["GLASS", "ALPHA_TEST"]),
             (forward, "lab_forward.wgsl", &["MASK_DECALS", "ALPHA_TEST"]),
+            (forward, "lab_forward.wgsl", &["WEATHERING", "ALPHA_TEST"]),
             (resolve, "vis_resolve.wgsl", &["VISBUFFER"]),
             (caster, "translucent_shadow.wgsl", &[]),
             (caster, "translucent_shadow.wgsl", &["GLASS"]),
+            (caster, "translucent_shadow.wgsl", &["CAUSTIC_SURFACE"]),
+            (caster, "translucent_shadow.wgsl", &["GLASS", "CAUSTIC_SURFACE"]),
             (
                 include_str!("../shaders/lab_shadow.wgsl"),
                 "lab_shadow.wgsl",

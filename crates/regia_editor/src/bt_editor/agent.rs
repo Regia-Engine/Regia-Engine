@@ -620,6 +620,18 @@ fn bt_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             "see book/agents/behavior-tree-editor.md",
         ));
     }
+    if let Some(node) = select.and_then(|s| usize::try_from(s).ok()) {
+        // Checked against the tree the ops make, before any of them applies. Ops that do not fit
+        // are left for the edit below to report.
+        let mut after = world.resource::<BtEditor>().doc.clone();
+        if bt_edit::apply_ops(&mut after, &ops).is_ok() && node >= after.nodes.len() {
+            return Err(refused(
+                "bad_node",
+                format!("node {node} does not exist"),
+                "nothing was changed; see editor.bt_state nodes",
+            ));
+        }
+    }
     let label = params
         .get("label")
         .and_then(Value::as_str)
@@ -641,19 +653,8 @@ fn bt_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         editor.selected = Some(*node);
     }
     if let Some(s) = select {
-        let count = editor.doc.nodes.len();
         editor.ui.clipboard_selection.clear();
-        editor.selected = match usize::try_from(s) {
-            Ok(n) if n < count => Some(n),
-            Ok(_) => {
-                return Err(refused(
-                    "bad_node",
-                    format!("node {s} does not exist"),
-                    "see editor.bt_state nodes",
-                ));
-            }
-            Err(_) => None,
-        };
+        editor.selected = usize::try_from(s).ok();
     }
     let revision = editor.revision;
     let selected = editor.selected;
@@ -863,5 +864,21 @@ mod tests {
         call(&mut world, "editor.bt_open", json!({ "create": true })).expect("open");
         let state = call(&mut world, "editor.bt_state", json!({ "palette": true })).expect("state");
         assert_eq!(state["palette"]["tasks"], json!([regia_ai::MOVE_TO_TASK]));
+    }
+
+    #[test]
+    fn an_edit_with_a_bad_selection_changes_nothing() {
+        let mut world = world();
+        world.init_resource::<crate::command::UndoStack>();
+        call(&mut world, "editor.bt_open", json!({ "create": true })).expect("open");
+        let add =
+            |select: i64| json!({ "ops": [{ "op": "add_node", "kind": "selector" }], "select": select });
+        let err = call(&mut world, "editor.bt_edit", add(99)).expect_err("bad node");
+        assert_eq!(reason(&err), "bad_node");
+        assert!(world.resource::<BtEditor>().doc.nodes.is_empty());
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 0);
+        // A node the edit makes can be selected.
+        call(&mut world, "editor.bt_edit", add(0)).expect("the new node");
+        assert_eq!(world.resource::<BtEditor>().selected, Some(0));
     }
 }

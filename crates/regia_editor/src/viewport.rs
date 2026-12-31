@@ -396,7 +396,7 @@ impl GizmoMode {
 }
 
 /// The tool's name in the viewport's Tools menu.
-fn tool_label(mode: GizmoMode) -> String {
+pub(crate) fn tool_label(mode: GizmoMode) -> String {
     match mode {
         GizmoMode::Select => tr!("ed-viewport-tool-select", "Select"),
         GizmoMode::Translate => tr!("ed-viewport-tool-translate", "Move"),
@@ -942,6 +942,13 @@ pub fn pick_hit_in_view<I: crate::picking::IdLookup + ?Sized>(
 thread_local! {
     /// Id-buffer requests the viewport panes drawn on this thread made (one per pane frame that
     /// wanted ids; the hover pre-highlight never adds one, ADR-7769). A test probe.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PANE_ID_REQUESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1277,6 +1284,7 @@ pub fn viewport_panel(
     world.insert_resource(view.layout);
     if view.camera != camera {
         world.insert_resource(view.camera);
+        crate::agent_presence::note_user_camera(world);
     }
 }
 
@@ -1370,6 +1378,8 @@ fn panel_body(
     panel: PanelKind,
 ) -> Vec<InstancePane> {
     world.get_resource_or_insert_with::<Selection>(Selection::default);
+    // Load project snap steps before the gizmo runs, even when its controls are folded.
+    crate::viewport_ops::ensure_snap_steps(world);
     if view.layout.any_visible_pane_show(|show| show.stats) {
         let lines = stats.lines();
         let stats_id = ui.id().with("viewport-stats-lines");
@@ -1392,6 +1402,7 @@ fn panel_body(
         let before = camera.clone();
         let ease_key = pane_ease_key(panel, active_kind, view.id, active);
         crate::kit_paint::toolbar(ui, world);
+        crate::grow_select::ui::toolbar(ui, world);
         viewport_toolbar(
             ui,
             world,
@@ -1463,7 +1474,7 @@ fn panel_body(
         .since(counters_before)
         .pipelines;
     stats.record(dt, created);
-    if view.settings.realtime {
+    if view.settings.realtime && !crate::window_visibility::panes_paused(ui.ctx(), world) {
         ui.ctx().request_repaint();
     }
     drawn
@@ -1634,7 +1645,10 @@ fn viewport_toolbar(
                     );
                     resolution_preview_toolbar(ui, world, instance);
                     // The active pane's view mode, exposure and screen percentage (ADR-7770).
-                    pane_display_menus(ui, layout);
+                    pane_display_menus(ui, layout, world);
+                    world.insert_resource(regia_terrain::ScatterLodDebug {
+                        enabled: layout.display(active_pane).view_mode == crate::views::ViewMode::ScatterLod,
+                    });
                     // Theme, language and text picker for the viewed world's runtime UI (ADR-13377).
                     crate::ui_theme_preview::ui_preview_menu(ui, world);
                     ui.menu_button(tr!("ed-viewport-show", "Show"), |ui| {
@@ -1747,6 +1761,31 @@ fn viewport_toolbar(
             }
             // Rebuild while editing (ADR-13247): the `nav.auto_rebuild` preference and its state.
             crate::nav_auto_rebuild::show_menu_items(ui, world);
+            ui.separator();
+            // Agent changes outline (spec 146 § 7): not a ShowFlags bit.
+            let mut agent_changes = crate::agent_presence::highlight_menu_on(world);
+            if crate::agent_parity::action_toggle(
+                ui,
+                &crate::agent_parity::VIEW_SHOW_AGENT_CHANGES,
+                &mut agent_changes,
+            )
+            .changed()
+            {
+                crate::agent_presence::set_highlight_menu(world, agent_changes);
+            }
+            if crate::agent_presence::has_focus(world)
+                && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::VIEW_FOLLOW).clicked()
+            {
+                let _ = crate::agent_presence::follow_agent(world);
+                ui.close();
+            }
+            if crate::agent_presence::is_following(world)
+                && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::VIEW_STOP_FOLLOWING)
+                    .clicked()
+            {
+                crate::agent_presence::stop_following(world);
+                ui.close();
+            }
         });
                 }
                 Group::Tools => {
@@ -1780,6 +1819,8 @@ fn viewport_toolbar(
                 .on_hover_text(tr!("ed-viewport-while-translating-the-selection-slides", "While translating, the selection slides on the surface under the pointer"));
             crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SURFACE_ALIGN, &mut surface.align)
                 .on_hover_text(tr!("ed-viewport-surface-snap-also-turns-the", "Surface snap also turns the selection's up onto the surface normal"));
+            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SURFACE_REST, &mut surface.rest)
+                .on_hover_text(tr!("ed-viewport-surface-rest-hint", "Surface snap keeps the height and turn the selection has on the surface below it, instead of aligning it"));
             ui.horizontal(|ui| {
                 let label = ui.label(tr!("ed-viewport-offset-along-the-normal", "Offset along the normal"));
                 let response = ui
@@ -1795,6 +1836,20 @@ fn viewport_toolbar(
                 .on_hover_text(tr!("ed-viewport-slide-to-contact-hint", "Move the selection along the last move, or the view, until its collision shape touches a surface (one undo step)"));
             if slide.clicked() {
                 let status = crate::surface_tools::slide_selection(world);
+                tracing::info!(target: "regia_editor", "{status}");
+            }
+            let settle = ui
+                .button(tr!("ed-viewport-settle", "Settle"))
+                .on_hover_text(tr!("ed-viewport-settle-hint", "Drop the selection and let it come to rest on collision shapes, terrain and itself (one undo step)"));
+            if settle.clicked() {
+                let status = crate::placement_settle::settle_selection(world);
+                tracing::info!(target: "regia_editor", "{status}");
+            }
+            let separate = ui
+                .button(tr!("ed-viewport-separate", "Separate overlaps"))
+                .on_hover_text(tr!("ed-viewport-separate-hint", "Push overlapping selected props apart by the shortest way out, without turning them (one undo step)"));
+            if separate.clicked() {
+                let status = crate::placement_settle::separate_selection(world);
                 tracing::info!(target: "regia_editor", "{status}");
             }
             let mut tool =
@@ -2203,8 +2258,8 @@ struct IsolateKeyFrame(u64);
 
 /// The View mode, Exposure, Scale and Audio menus of the active pane (ADR-7770, ADR-12904); every
 /// choice is also `editor.set_viewport { pane, view_mode, exposure, exposure_ev, screen_percentage,
-/// level_audio, level_doppler }`.
-fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
+/// level_audio, level_doppler }` and `editor.set_matcap` (ADR-15975).
+fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout, world: &mut World) {
     let pane = layout.active.min(3);
     let display = layout.display_mut(pane);
     ui.menu_button(
@@ -2226,6 +2281,111 @@ fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
                     ),
                 );
             }
+            ui.selectable_value(
+                &mut display.view_mode,
+                crate::views::ViewMode::ScatterLod,
+                tr!("ed-viewport-scatter-lod", "Scatter LOD"),
+            );
+            if display.view_mode == crate::views::ViewMode::ScatterLod {
+                ui.label(tr!(
+                    "ed-viewport-scatter-lod-legend",
+                    "Green mesh LOD 0, yellow LOD 1, orange LOD 2, red LOD 3+, magenta fading, cyan impostor"
+                ));
+            }
+            ui.selectable_value(
+                &mut display.view_mode,
+                crate::views::ViewMode::Matcap,
+                tr!("ed-viewport-matcap", "Matcap"),
+            );
+            ui.menu_button(tr!("ed-viewport-matcap-image", "Matcap image"), |ui| {
+                let current_source = world
+                    .get_resource::<regia_render::MatcapSettings>()
+                    .map(|m| m.source.clone())
+                    .unwrap_or_default();
+                for preset in regia_render::MatcapPreset::ALL {
+                    let selected = current_source.preset() == Some(preset);
+                    if ui.selectable_label(selected, preset.label()).clicked() {
+                        world
+                            .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+                            .source = regia_render::MatcapSource::Builtin(preset);
+                        if let Some(mut prefs) =
+                            world.get_resource_mut::<crate::editor_prefs::EditorPreferences>()
+                        {
+                            let _ = prefs.set(
+                                "viewport.matcap",
+                                &crate::editor_prefs::PrefValue::Text(preset.name().to_owned()),
+                            );
+                        }
+                        display.view_mode = crate::views::ViewMode::Matcap;
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if current_source.preset().is_none() {
+                    let _ = ui.selectable_label(
+                        true,
+                        tr!(
+                            "ed-viewport-matcap-custom-active",
+                            "Custom: { $label }",
+                            label = current_source.label()
+                        ),
+                    );
+                }
+                if ui
+                    .button(tr!("ed-viewport-matcap-load-custom", "Load custom image..."))
+                    .clicked()
+                {
+                    if let Some(path) = crate::file_dialog::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tga"])
+                        .pick_file()
+                    {
+                        match std::fs::read(&path)
+                            .map_err(|err| err.to_string())
+                            .and_then(|bytes| crate::viewport_agent::decode_matcap_bytes(&bytes))
+                        {
+                            Ok(image) => {
+                                let label = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("custom")
+                                    .to_owned();
+                                world
+                                    .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+                                    .source =
+                                    regia_render::MatcapSource::custom(label, std::sync::Arc::new(image));
+                                display.view_mode = crate::views::ViewMode::Matcap;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "regia_editor",
+                                    path = %path.display(),
+                                    "failed to load custom matcap image: {err}"
+                                );
+                            }
+                        }
+                    }
+                    ui.close();
+                }
+                if ui
+                    .button(tr!("ed-viewport-matcap-reset", "Reset to Clay"))
+                    .clicked()
+                {
+                    world
+                        .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+                        .source = regia_render::MatcapSource::default();
+                    if let Some(mut prefs) =
+                        world.get_resource_mut::<crate::editor_prefs::EditorPreferences>()
+                    {
+                        let _ = prefs.set(
+                            "viewport.matcap",
+                            &crate::editor_prefs::PrefValue::Text(
+                                regia_render::MatcapPreset::Clay.name().to_owned(),
+                            ),
+                        );
+                    }
+                    ui.close();
+                }
+            });
             ui.menu_button(tr!("ed-viewport-buffer-views", "Buffer views"), |ui| {
                 for (name, label) in crate::views::BUFFER_VIEWS {
                     if let Some(mode) = crate::views::ViewMode::from_name(name) {
@@ -2629,6 +2789,28 @@ fn apply_view_ops(
     }
 }
 
+/// Makes [`main_viewport_warming`] answer `true` without a render device.
+#[cfg(test)]
+#[derive(Resource)]
+struct ForceViewportWarming;
+
+/// Whether the edit viewport's pipelines are still compiling on the background thread, so a main
+/// pane shows its placeholder: no picture and no id buffer. `false` without a device, for an
+/// instance panel and while the pane shows a play world.
+fn main_viewport_warming(
+    world: &mut World,
+    device: Option<&regia_render::RenderDevice>,
+    panel: PanelKind,
+) -> bool {
+    #[cfg(test)]
+    if world.contains_resource::<ForceViewportWarming>() {
+        return true;
+    }
+    matches!(panel, PanelKind::Main)
+        && !world.contains_resource::<crate::render::PlayWorld>()
+        && device.is_some_and(|device| !crate::play_warm::prepare_main_viewport(world, device))
+}
+
 /// One pane of `instance`: render, overlays, input. Returns what it drew.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one pane's draw + input in order
 fn viewport_pane(
@@ -2677,7 +2859,8 @@ fn viewport_pane(
     };
     crate::loc_panel::text_pick::pane_hover(world, &response, rect, picked_world);
     crate::ortho_panes::ensure_cache(world);
-    let layout = instance.layout.clone();
+    let mut layout = instance.layout.clone();
+    crate::clean_capture::mask(world, &mut layout);
     let settings = instance.settings.clone();
     let (kind, mut camera) = instance.pane_camera(index);
     let camera_before = camera.clone();
@@ -2716,17 +2899,22 @@ fn viewport_pane(
     if focused {
         crate::viewport_pilot::note_focus(world, pane_key);
     }
+    let paused = crate::window_visibility::panes_paused(ui.ctx(), world);
+    // A main pane on its placeholder has no id buffer: nothing on it can be picked or boxed.
+    let viewport_warming = main_viewport_warming(world, device.filter(|_| !paused), panel);
+    if viewport_warming {
+        ui.ctx().request_repaint();
+    }
     // The keyboard box select's keys are read before the id buffer is requested, so the frame
     // that confirms it draws the ids it selects from.
     let keyboard_box = {
         let has_keys = panel_has_keys(ui, panel, instance.id);
         let keys_free = !ui.ctx().egui_wants_keyboard_input() || response.has_focus();
-        crate::region_select::keyboard_box_keys(
-            ui,
-            world,
-            &response,
-            instance.layout.active == index && has_keys && keys_free && !gizmo_modal,
-        )
+        let active = instance.layout.active == index && has_keys && keys_free && !gizmo_modal;
+        if viewport_warming && active && crate::region_select::keyboard_box_in(world, id) {
+            crate::region_select::hold_keyboard_box_confirm(ui);
+        }
+        crate::region_select::keyboard_box_keys(ui, world, &response, active)
     };
 
     // Render at the pane's physical pixels (clamped to egui's texture limit, aspect kept);
@@ -2767,34 +2955,58 @@ fn viewport_pane(
         .get_resource::<crate::pane_texture::PaneTextures>()
         .filter(|t| t.gpu_enabled() && reference.is_none())
         .cloned();
-    let drawn = device.and_then(|device| {
-        let request = crate::render::PaneRequest {
-            pane: index,
-            kind,
-            camera: camera.clone(),
-            width: render_size.x as u32,
-            height: render_size.y as u32,
-            ids: wants_ids,
-            warm_frames: 0,
-            // The pane's View mode (ADR-7770): the same field `editor.capture_viewport` sets.
-            debug_view: layout.display(index).view_mode.debug_view(),
-            reference,
-        };
-        match (panel, textures.is_some()) {
-            (PanelKind::Main, false) => {
-                crate::render::render_pane(device, world, &request).map(PaneDrawn::Cpu)
+    // Nobody sees the panes of a hidden main window: no render, and the last picture stays
+    // registered for the moment the window comes back (ADR-16811).
+    let texture_key = crate::pane_texture::PaneKey {
+        instance: match panel {
+            PanelKind::Main => None,
+            PanelKind::Instance => Some(instance.id),
+        },
+        pane: index,
+    };
+    if paused && let Some(textures) = &textures {
+        textures.hold(texture_key);
+    }
+    let drawn = device
+        .filter(|_| !paused && !viewport_warming)
+        .and_then(|device| {
+            let request = crate::render::PaneRequest {
+                pane: index,
+                kind,
+                camera: camera.clone(),
+                width: render_size.x as u32,
+                height: render_size.y as u32,
+                ids: wants_ids,
+                warm_frames: 0,
+                // The pane's View mode (ADR-7770): the same field `editor.capture_viewport` sets.
+                debug_view: layout.display(index).view_mode.debug_view(),
+                reference,
+            };
+            match (panel, textures.is_some()) {
+                (PanelKind::Main, false) => {
+                    crate::render::render_pane(device, world, &request).map(PaneDrawn::Cpu)
+                }
+                (PanelKind::Main, true) => {
+                    crate::render::render_pane_gpu(device, world, &request).map(PaneDrawn::Gpu)
+                }
+                (PanelKind::Instance, false) => {
+                    crate::render::render_instance_pane(device, world, instance, &request).map(PaneDrawn::Cpu)
+                }
+                (PanelKind::Instance, true) => {
+                    crate::render::render_instance_pane_gpu(device, world, instance, &request)
+                        .map(PaneDrawn::Gpu)
+                }
             }
-            (PanelKind::Main, true) => {
-                crate::render::render_pane_gpu(device, world, &request).map(PaneDrawn::Gpu)
-            }
-            (PanelKind::Instance, false) => {
-                crate::render::render_instance_pane(device, world, instance, &request).map(PaneDrawn::Cpu)
-            }
-            (PanelKind::Instance, true) => {
-                crate::render::render_instance_pane_gpu(device, world, instance, &request).map(PaneDrawn::Gpu)
-            }
-        }
-    });
+        });
+    if viewport_warming {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Preparing viewport…",
+            egui::FontId::proportional(13.0),
+            ui.visuals().weak_text_color(),
+        );
+    }
     // The main viewport's Lit perspective picture is the project thumbnail's source: the handle
     // only, no copy (ADR-8886).
     if matches!(panel, PanelKind::Main)
@@ -2829,7 +3041,13 @@ fn viewport_pane(
         // What a release does with the held modifiers (ADR-14938).
         crate::content_place::hint_ui(ui, world, rect);
     }
-    let drawn_size = drawn.as_ref().map_or([0, 0], PaneDrawn::size);
+    // A paused pane keeps its size, so pointer and agent coordinates stay valid.
+    let unpainted_size = if paused && device.is_some() {
+        buffer
+    } else {
+        [0, 0]
+    };
+    let drawn_size = drawn.as_ref().map_or(unpainted_size, PaneDrawn::size);
     let drawn_pane = InstancePane {
         index,
         kind,
@@ -2845,7 +3063,8 @@ fn viewport_pane(
         && state.drag.is_none()
         && !ui.input(|i| i.pointer.any_down())
         && !egui::DragAndDrop::has_any_payload(ui.ctx())
-        && !crate::measure_tool::MeasureTool::is_active(world))
+        && !crate::measure_tool::MeasureTool::is_active(world)
+        && !crate::grow_select::ui::GrowTool::is_active(world))
     .then(|| response.hover_pos())
     .flatten()
     .and_then(|pointer| {
@@ -2935,14 +3154,10 @@ fn viewport_pane(
                 crate::last_viewport_frame::note_presentation(ui.ctx());
             }
             PaneDrawn::Gpu(frame) => {
-                let key = crate::pane_texture::PaneKey {
-                    instance: match panel {
-                        PanelKind::Main => None,
-                        PanelKind::Instance => Some(instance.id),
-                    },
-                    pane: index,
-                };
-                match textures.as_ref().and_then(|t| t.submit(key, &frame.target)) {
+                match textures
+                    .as_ref()
+                    .and_then(|t| t.submit(texture_key, &frame.target))
+                {
                     Some(id) => {
                         ui.painter().image(id, rect, full_uv, egui::Color32::WHITE);
                         crate::last_viewport_frame::note_presentation(ui.ctx());
@@ -3038,6 +3253,11 @@ fn viewport_pane(
                 shapes.extend(crate::volume_overlay::post_volume_shapes(world, &view, size_vec));
             }
         }
+        if !layout.game_view {
+            shapes.extend(crate::volume_overlay::weather_volume_shapes(
+                world, &view, size_vec,
+            ));
+        }
         if settings.labels && !layout.game_view {
             for entity in selection.entities() {
                 if let Some(position) = world_position(world, *entity)
@@ -3093,7 +3313,7 @@ fn viewport_pane(
     let actions = crate::viewport_badges::draw_badges(
         ui,
         rect,
-        &instance.layout,
+        &layout,
         instance.settings.realtime,
         index,
         warn,
@@ -3172,9 +3392,19 @@ fn viewport_pane(
     if kit_painting {
         crate::kit_paint::paint_overlay(ui, world, &camera, response.rect);
     }
+    // The grow select tool takes the primary button the same way.
+    let growing = kind == crate::views::ViewKind::Perspective
+        && !possessed
+        && !kit_painting
+        && crate::grow_select::ui::viewport_input(ui, world, &response, &camera, size_vec);
+    if growing {
+        crate::grow_select::ui::paint_overlay(ui, world, &camera, response.rect);
+    }
+    let kit_painting = kit_painting || growing;
     // Terrain tool (perspective panes): brush outline + status, then its input. While it is
     // on, the left button sculpts instead of box-selecting or picking.
     if kind == crate::views::ViewKind::Perspective && !possessed && !kit_painting {
+        crate::terrain_corridor::paint_overlay(ui, world, &camera, response.rect);
         crate::terrain_tool::paint_overlay(ui, world, &camera, response.rect);
         crate::terrain_tool::viewport_input(ui, world, &response, &camera, size_vec);
         // The cloth panel's paint mode (spec 55 § 6): left-drag paints the sim mesh.
@@ -3194,13 +3424,25 @@ fn viewport_pane(
         // The zoom readout (ADR-12771) changes this pane's camera, stored at the end of the frame.
         crate::zoom2d::pane_readout(ui, world, &mut camera, response.rect, index);
     }
+    // Interactive 3D UV projection gizmo handles (ADR-16593): while active, draws the oriented
+    // planar/box/cylinder cage and handles over the 3D pane and claims handle drags before
+    // polygon-modeling selection or entity picking.
+    let uv_projection_gizmo = kind == crate::views::ViewKind::Perspective
+        && !possessed
+        && !kit_painting
+        && crate::uv_editor::is_projection_gizmo_live(world)
+        && {
+            crate::uv_editor::paint_projection_gizmo_overlay(ui, world, &camera, response.rect);
+            crate::uv_editor::viewport_projection_gizmo_input(ui, world, &response, &camera, size_vec)
+        };
     // Polygon modeling (spec 127 § 8, ADR-10879): wireframe and selection overlay, then its keys
     // and pointer. While it owns the pointer, box select and entity picking stand aside.
     let modeling = kind == crate::views::ViewKind::Perspective && !possessed && !kit_painting && {
         crate::modeling::paint_overlay(ui, world, &camera, response.rect);
-        crate::modeling::viewport_input(ui, world, &response, &camera, size_vec)
+        !uv_projection_gizmo && crate::modeling::viewport_input(ui, world, &response, &camera, size_vec)
     };
     let sculpting = kit_painting
+        || uv_projection_gizmo
         || modeling
         || world
             .get_resource::<crate::terrain_tool::TerrainTool>()
@@ -3472,7 +3714,7 @@ fn viewport_pane(
             } else {
                 None
             };
-            let chosen = shape.map(|shape| {
+            let chosen = shape.filter(|_| !viewport_warming).map(|shape| {
                 crate::region_select::select_in_shape(world, ids, &view, buffer, &shape, (None, None)).0
             });
             if let Some(chosen) = chosen {
@@ -3743,12 +3985,14 @@ fn viewport_pane(
             i.modifiers.shift,
         )
     });
-    let stack_request = instance.layout.active == index
+    let stack_request = !viewport_warming
+        && instance.layout.active == index
         && has_keys
         && world
             .remove_resource::<crate::pick_stack::PickStackRequest>()
             .is_some();
-    if (pointer_clicked || stack_request) && !gizmo_active && !possessed && !tool_active {
+    if (pointer_clicked || stack_request) && !viewport_warming && !gizmo_active && !possessed && !tool_active
+    {
         let pointer = if pointer_clicked {
             response.interact_pointer_pos().unwrap_or(rect.center())
         } else {
@@ -3838,8 +4082,10 @@ fn viewport_pane(
             && !secondary_down
             && ui.input(|i| i.key_pressed(egui::Key::M));
         let measuring_now = crate::measure_tool::MeasureTool::is_active(world);
-        let leave =
-            measuring_now && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let follow_stopped = crate::agent_presence::take_escape(ui, world);
+        let leave = !follow_stopped
+            && measuring_now
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut stamps = world.get_resource::<StepKeyFrame>().copied().unwrap_or_default();
         if (toggle || leave) && first_in_frame(&mut stamps.measure, ui.ctx().cumulative_frame_nr()) {
             world.insert_resource(stamps);
@@ -4195,6 +4441,14 @@ fn viewport_pane(
     // preview in the focused pane (ADR-7768, ADR-14929).
     if !possessed {
         let perspective = instance.layout.panes[index.min(3)].kind == crate::views::ViewKind::Perspective;
+        let noted = match panel {
+            PanelKind::Main => None,
+            PanelKind::Instance => Some(instance.id),
+        };
+        crate::screenshot::note_addressed_pane_size(world, noted, index, buffer);
+        if focused {
+            crate::screenshot::note_focused_pane(world, noted, index);
+        }
         if panel == PanelKind::Main && index == 0 && perspective {
             crate::screenshot::note_pane_size(world, buffer);
         }
@@ -5776,7 +6030,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     if let Some(text) = text.as_mut() {
-                        ui.add(egui::TextEdit::singleline(text).id(*text_id));
+                        ui.add(crate::controls::floor_singleline(ui, text).id(*text_id));
                     }
                     let full = ui.available_rect_before_wrap();
                     let half = egui::vec2(full.width() * 0.5, full.height()) - egui::vec2(2.0, 2.0);
@@ -7621,6 +7875,65 @@ mod tests {
         (world, selected, target)
     }
 
+    /// While the main viewport shows its placeholder nothing on it can be aimed at: a box drag and a
+    /// click leave the selection alone, and a keyboard box keeps its corners until the picture is
+    /// there to confirm it on.
+    #[test]
+    fn a_warming_viewport_keeps_the_selection() {
+        use crate::region_select::KeyboardBox;
+        let (world, selected, _) = picking_world();
+        let mut rig = FocusRig::new(world, false);
+        rig.world.insert_resource(ForceViewportWarming);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let center = rig.rects[0].center();
+        let corner = center - egui::vec2(40.0, 30.0);
+
+        rig.frame(vec![egui::Event::PointerMoved(corner), button(corner, true)]);
+        for step in [0.3, 0.7, 1.0] {
+            rig.frame(vec![egui::Event::PointerMoved(corner.lerp(center, step))]);
+        }
+        rig.frame(vec![button(center, false)]);
+        assert_eq!(rig.selected(), [selected], "a box drag on the placeholder");
+        assert!(
+            rig.state.drag.is_none() && rig.state.lasso.is_empty(),
+            "the drag ended"
+        );
+
+        for _ in 0..40 {
+            rig.frame(Vec::new());
+        }
+        rig.click(center);
+        assert_eq!(rig.selected(), [selected], "a click on the placeholder");
+
+        let pane = rig.pane_id(0);
+        rig.ctx.memory_mut(|m| m.request_focus(pane));
+        rig.frame(Vec::new());
+        assert!(crate::command_palette::run(&mut rig.world, "selection.keyboard_box").is_some());
+        rig.frame(Vec::new());
+        rig.type_key(egui::Key::Space, None);
+        rig.frame(vec![focus_key(egui::Key::ArrowRight)]);
+        let held = *rig.world.resource::<KeyboardBox>();
+        assert!(held.anchor.is_some(), "the box still follows its other keys");
+        rig.type_key(egui::Key::Enter, None);
+        assert_eq!(rig.selected(), [selected], "Enter on the placeholder");
+        assert_eq!(
+            rig.world.get_resource::<KeyboardBox>().copied(),
+            Some(held),
+            "the box waits for the picture"
+        );
+        rig.world.remove_resource::<ForceViewportWarming>();
+        rig.type_key(egui::Key::Enter, None);
+        assert!(
+            !rig.world.contains_resource::<KeyboardBox>(),
+            "Enter confirms once the picture is there"
+        );
+    }
+
     /// ADR-8870: with a pane focused, egui turns
     /// Enter and Space into a fake primary click; they must not run click picking (which would
     /// replace the selection with whatever is under the pane center). A real pointer click on an
@@ -8545,5 +8858,30 @@ mod tests {
             crate::viewport_badges::fov_badge(crate::views::ViewKind::Top, 45.0),
             None
         );
+    }
+
+    /// A recording leaves the statistics chip and the information overlay out of the pane, and
+    /// the user's own show flags bring both back when it stops (ADR-16768).
+    #[test]
+    fn clean_capture_hides_the_stats_and_info_overlays() {
+        let mut rig = FocusRig::new(World::new(), false);
+        rig.frame(Vec::new());
+        let plain = rig.texts.clone();
+        let show = &mut rig.instance.layout.display_mut(0).show;
+        show.stats = true;
+        show.info = true;
+        rig.frame(Vec::new());
+        let with_overlays = rig.texts.clone();
+        assert_ne!(with_overlays, plain, "the overlays draw text");
+
+        let clean = crate::clean_capture::CleanCapture::default();
+        rig.world.insert_resource(clean.clone());
+        clean.0.store(true, std::sync::atomic::Ordering::Release);
+        rig.frame(Vec::new());
+        assert_eq!(rig.texts, plain, "a clean frame has neither");
+
+        clean.0.store(false, std::sync::atomic::Ordering::Release);
+        rig.frame(Vec::new());
+        assert_eq!(rig.texts, with_overlays, "both are back");
     }
 }

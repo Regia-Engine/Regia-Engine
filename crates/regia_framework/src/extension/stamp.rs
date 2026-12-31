@@ -407,9 +407,10 @@ pub fn abi_hash_for(rustc_version: &str, target: &str, profile: &str) -> u64 {
     hash
 }
 
-/// Hash of the engine dylib in `target_dir/<profile>/` and its `deps/` (`specs/20` § 1), the value
-/// of [`ExtensionStamp::engine_fingerprint`]. `profile` is `debug` or `release`. Falls back to the
-/// engine rlibs when no `regia_dylib` was built, and to 0 when there are neither. The hash reads
+/// Hash of the engine dylibs (`regia_dylib` and the `regia_dylib_platform` it links) in
+/// `target_dir/<profile>/` and its `deps/` (`specs/20` § 1), the value of
+/// [`ExtensionStamp::engine_fingerprint`]. `profile` is `debug` or `release`. Falls back to the
+/// engine rlibs when neither dylib was built, and to 0 when there are no rlibs either. The hash reads
 /// bytes, not mtimes: a relink that reproduces the same bytes is not an engine change.
 #[must_use]
 pub fn engine_fingerprint(target_dir: &Path, profile: &str) -> u64 {
@@ -490,11 +491,13 @@ fn is_engine_dylib(path: &Path) -> bool {
     let Some(stem) = name.strip_suffix(&ext) else {
         return false;
     };
-    // Linux/macOS: libregia_dylib-<hash>.so. Windows: regia_dylib-<hash>.dll.
-    stem == "libregia_dylib"
-        || stem == "regia_dylib"
-        || stem.starts_with("libregia_dylib-")
-        || stem.starts_with("regia_dylib-")
+    // Linux/macOS: libregia_dylib-<hash>.so. Windows: regia_dylib-<hash>.dll. The hash is absent
+    // for a path dependency.
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    ["regia_dylib", "regia_dylib_platform"].iter().any(|krate| {
+        stem.strip_prefix(krate)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    })
 }
 
 fn is_engine_rlib(path: &Path) -> bool {
@@ -623,6 +626,25 @@ mod tests {
         assert_ne!(first, engine_fingerprint(&dir, "debug"));
         std::fs::write(&dylib, b"one").expect("write");
         assert_eq!(first, engine_fingerprint(&dir, "debug"), "same bytes, same print");
+        // The platform dylib is part of the mapped engine: a game built after it relinked must not load.
+        let platform = deps.join(format!("libregia_dylib_platform.{}", dylib_extension()));
+        std::fs::write(&platform, b"one").expect("write");
+        let both = engine_fingerprint(&dir, "debug");
+        assert_ne!(first, both, "the platform dylib counts");
+        std::fs::write(&platform, b"two").expect("write");
+        assert_ne!(
+            both,
+            engine_fingerprint(&dir, "debug"),
+            "a relinked platform dylib counts"
+        );
+        let other = deps.join(format!("libregia_dylib_other.{}", dylib_extension()));
+        let before = engine_fingerprint(&dir, "debug");
+        std::fs::write(&other, b"game").expect("write");
+        assert_eq!(
+            before,
+            engine_fingerprint(&dir, "debug"),
+            "a game's own library does not count"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

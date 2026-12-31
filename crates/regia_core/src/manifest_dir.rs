@@ -570,6 +570,32 @@ fn shipped() {
         );
     }
 
+    /// dash drops inherited variables whose names are not shell identifiers, and integration tests
+    /// read `CARGO_BIN_EXE_<name>` with the hyphens of the binary's name.
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_passes_binary_paths_with_a_hyphen_on() {
+        let output = std::process::Command::new(workspace_root().join(".cargo/remap-rustc"))
+            .env("HOME", "/")
+            .env_remove("USERPROFILE")
+            .env_remove("REGIA_REMAP_RUSTC_DRY_RUN")
+            .env("CARGO_BIN_EXE_some-tool", "/target dir/some-tool")
+            .arg("env")
+            .output();
+        let Ok(output) = output else {
+            panic!("the compiler wrapper starts: {output:?}");
+        };
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            printed
+                .lines()
+                .any(|line| line == "CARGO_BIN_EXE_some-tool=/target dir/some-tool"),
+            "the wrapper lost the variable (status {}):\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn workspace_root() -> PathBuf {
         let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
             panic!("cargo sets CARGO_MANIFEST_DIR for tests");

@@ -103,6 +103,9 @@ pub struct CookedModelLodPart {
     /// [`Self::vertices`]. Empty unless the load set [`CookedModelLodsOptions::morph_targets`],
     /// and empty for a mesh without targets. [`Self::morph_set`] packs them for drawing.
     pub morph_targets: Vec<regia_asset::CpuMorphTarget>,
+    /// Authored second UV set (`TEXCOORD_1`) from the compact mesh or GPU-ready v4 trailing block
+    /// (empty when absent, ADR-16579).
+    pub uv1: Vec<[f32; 2]>,
 }
 
 impl CookedModelLodPart {
@@ -146,6 +149,30 @@ impl CookedModelLodPart {
             return Ok(None);
         }
         crate::MorphTargets::new(&self.vertices, &self.morph_targets).map(|set| Some(Arc::new(set)))
+    }
+
+    /// Build a [`crate::MeshLodChain`] from [`Self::index_lods`] when the part carries two or
+    /// more valid generated levels. Returns `None` for a single-level mesh or an invalid edited
+    /// range.
+    #[must_use]
+    pub fn lod_chain(&self) -> Option<crate::MeshLodChain> {
+        if self.index_lods.len() < 2 {
+            return None;
+        }
+        let mut levels = Vec::with_capacity(self.index_lods.len());
+        for (index, lod) in self.index_lods.iter().enumerate() {
+            let indices = self.lod_indices(index)?;
+            levels.push(crate::MeshLodLevel {
+                indices: Arc::new(indices.to_vec()),
+                screen_size: lod.screen_relative_size,
+            });
+        }
+        let (bounds_center, bounds_radius) = crate::mesh_lod::bounding_sphere_of_vertices(&self.vertices);
+        Some(crate::MeshLodChain {
+            levels,
+            bounds_center,
+            bounds_radius,
+        })
     }
 }
 
@@ -204,6 +231,14 @@ pub enum CookedModelLodsError {
         joints: usize,
         /// [`crate::MAX_JOINTS_PER_SKIN`].
         max: usize,
+    },
+    /// A part's morph targets do not pack for drawing.
+    #[error("mesh {id} morph targets: {source}")]
+    Morphs {
+        /// The cooked mesh.
+        id: AssetId,
+        /// What is wrong with them.
+        source: crate::MorphTargetsError,
     },
 }
 
@@ -278,7 +313,7 @@ pub fn load_cooked_models_all_lods_with(
         if model.parts.is_empty() {
             return Err(CookedModelLodsError::Empty(id));
         }
-        models.push((model.parts, model.nodes));
+        models.push((id, model.parts, model.nodes));
     }
     let mut materials = HashMap::new();
     let mut material_order = Vec::new();
@@ -286,7 +321,7 @@ pub fn load_cooked_models_all_lods_with(
     let mut seen_textures = HashSet::new();
     for mid in models
         .iter()
-        .flat_map(|(parts, _)| parts)
+        .flat_map(|(_, parts, _)| parts)
         .filter_map(|part| part.material)
     {
         if materials.contains_key(&mid) {
@@ -310,17 +345,99 @@ pub fn load_cooked_models_all_lods_with(
         material_order.push(mid);
         materials.insert(mid, cooked);
     }
+    let reader = server.payload_reader();
+    let mut loaded = Vec::new();
+    let output = assemble(
+        &reader,
+        models,
+        &materials,
+        material_order,
+        &texture_ids,
+        options,
+        &mut loaded,
+    );
+    for (id, source) in loaded {
+        server.note_external_load(id, source);
+    }
+    output
+}
+
+/// Loads one cooked glTF like [`load_cooked_models_all_lods_with`], through a reader alone: no
+/// [`AssetServer`] is borrowed, so it runs on any thread. The model manifest and the materials are
+/// read from `reader` too.
+///
+/// Every payload that was read is appended to `loaded` with its source, on success and on error;
+/// pass them to [`AssetServer::note_external_load`] on the thread that owns the server.
+///
+/// # Errors
+///
+/// As [`load_cooked_models_all_lods_with`].
+#[tracing::instrument(skip_all, fields(%gltf))]
+pub fn load_cooked_model_all_lods_from(
+    reader: &PayloadReader,
+    gltf: AssetId,
+    options: CookedModelLodsOptions,
+    loaded: &mut Vec<(AssetId, AssetSource)>,
+) -> Result<CookedModelLods, CookedModelLodsError> {
+    let id = model_id(gltf);
+    let err = |what: &'static str, id: AssetId| {
+        move |source: AssetLoadError| CookedModelError::Asset { what, id, source }
+    };
+    let (bytes, source) = reader.read(id).map_err(err("model", id))?;
+    let (_, model) = regia_asset::load_model_bytes(&bytes).map_err(err("model", id))?;
+    loaded.push((id, source));
+    if model.parts.is_empty() {
+        return Err(CookedModelLodsError::Empty(id));
+    }
+    let mut materials = HashMap::new();
+    let mut material_order = Vec::new();
+    let mut texture_ids = Vec::new();
+    let mut seen_textures = HashSet::new();
+    for mid in model.parts.iter().filter_map(|part| part.material) {
+        if materials.contains_key(&mid) {
+            continue;
+        }
+        let (bytes, source) = reader.read(mid).map_err(err("material", mid))?;
+        let (_, cooked) = regia_asset::load_material_bytes(&bytes).map_err(err("material", mid))?;
+        loaded.push((mid, source));
+        texture_ids.extend(texture_slot_ids(&cooked.authored).filter(|tid| seen_textures.insert(*tid)));
+        material_order.push(mid);
+        materials.insert(mid, Some(cooked));
+    }
+    let mut models = assemble(
+        reader,
+        vec![(id, model.parts, model.nodes)],
+        &materials,
+        material_order,
+        &texture_ids,
+        options,
+        loaded,
+    )?;
+    models.pop().ok_or(CookedModelLodsError::Empty(id))
+}
+
+/// Decodes the meshes and textures of resolved `models` as one batch and builds their parts and
+/// material tables. Needs only the reader, so the server's caller and a background load share it.
+/// Each decoded payload is appended to `loaded`, also when a later mesh fails.
+fn assemble(
+    reader: &PayloadReader,
+    models: Vec<(AssetId, Vec<CookedModelPart>, Vec<regia_asset::CookedModelNode>)>,
+    materials: &HashMap<AssetId, Option<CookedStandardMaterial>>,
+    material_order: Vec<AssetId>,
+    texture_ids: &[AssetId],
+    options: CookedModelLodsOptions,
+    loaded: &mut Vec<(AssetId, AssetSource)>,
+) -> Result<Vec<CookedModelLods>, CookedModelLodsError> {
     let mesh_ids: Vec<_> = models
         .iter()
-        .flat_map(|(parts, _)| parts)
+        .flat_map(|(_, parts, _)| parts)
         .map(|part| part.mesh)
         .collect();
-    let reader = server.payload_reader();
-    let (meshes, textures) = decode_all_lods_batch(&reader, &mesh_ids, &texture_ids, options);
+    let (meshes, textures) = decode_all_lods_batch(reader, &mesh_ids, texture_ids, options);
     let mut slots = HashMap::new();
-    for (id, (slot, source)) in texture_ids.into_iter().zip(textures) {
+    for (&id, (slot, source)) in texture_ids.iter().zip(textures) {
         if let Some(source) = source {
-            server.note_external_load(id, source);
+            loaded.push((id, source));
         }
         slots.insert(id, slot);
     }
@@ -337,7 +454,7 @@ pub fn load_cooked_models_all_lods_with(
     }
     let mut meshes = meshes.into_iter();
     let mut output = Vec::with_capacity(models.len());
-    for (parts, nodes) in models {
+    for (model_asset_id, parts, nodes) in models {
         let mut model = CookedModelLods {
             nodes: nodes
                 .into_iter()
@@ -387,7 +504,8 @@ pub fn load_cooked_models_all_lods_with(
                     part.vertex_space = CookedVertexSpace::Node;
                 }
             }
-            server.note_external_load(mesh, source);
+            loaded.push((mesh, source));
+            crate::upload_attribution::link_vertices_upload(&part.vertices, model_asset_id);
             model.parts.push(part);
         }
         output.push(model);
@@ -411,6 +529,17 @@ type DecodedLods = Result<(CookedModelLodPart, AssetSource), CookedModelLodsErro
 /// normal (the cook divided by the authored normal's length under its normal matrix); tangent
 /// deltas by the inverse linear part, keeping their length.
 fn to_node_space(part: &mut CookedModelLodPart, world: Mat4) -> bool {
+    transform_to_node_space(&mut part.vertices, &mut part.morph_targets, world)
+}
+
+/// Moves model-space `vertices` and `morph_targets` into the space of a node whose world transform
+/// is `world`, undoing the cook's bake. `false` (inputs untouched) when `world` has no usable
+/// inverse.
+pub(super) fn transform_to_node_space(
+    vertices: &mut [LabVertex],
+    morph_targets: &mut [regia_asset::CpuMorphTarget],
+    world: Mat4,
+) -> bool {
     let det = world.determinant();
     if !det.is_finite() || det.abs() < 1e-12 {
         return false;
@@ -421,13 +550,12 @@ fn to_node_space(part: &mut CookedModelLodPart, world: Mat4) -> bool {
     }
     let linear_inverse = Mat3::from_mat4(inverse);
     let transpose = Mat3::from_mat4(world).transpose();
-    for target in &mut part.morph_targets {
+    for target in morph_targets {
         for d in &mut target.position_deltas {
             *d = (linear_inverse * Vec3::from(*d)).into();
         }
         for (d, &v) in target.normal_deltas.iter_mut().zip(&target.vertex_indices) {
-            let base = part
-                .vertices
+            let base = vertices
                 .get(v as usize)
                 .map(|vertex| (transpose * Vec3::from(vertex.normal)).length())
                 .filter(|l| *l > 1e-12)
@@ -445,7 +573,7 @@ fn to_node_space(part: &mut CookedModelLodPart, world: Mat4) -> bool {
             };
         }
     }
-    for vertex in &mut part.vertices {
+    for vertex in vertices {
         vertex.position = inverse.transform_point3(Vec3::from(vertex.position)).into();
         let normal = (transpose * Vec3::from(vertex.normal)).normalize_or_zero();
         if normal != Vec3::ZERO {
@@ -462,7 +590,9 @@ fn to_node_space(part: &mut CookedModelLodPart, world: Mat4) -> bool {
 
 /// The compact mesh's skin, unpacked as `CookedMesh::to_cpu_mesh` unpacks it
 /// (`eight_influences` from `skin_influences`).
-fn skin_from_compact(mesh: &CookedMesh) -> Result<Option<regia_asset::CpuSkin>, CookedMeshValidationError> {
+pub(super) fn skin_from_compact(
+    mesh: &CookedMesh,
+) -> Result<Option<regia_asset::CpuSkin>, CookedMeshValidationError> {
     let mut skin = mesh
         .skin
         .as_ref()
@@ -475,7 +605,7 @@ fn skin_from_compact(mesh: &CookedMesh) -> Result<Option<regia_asset::CpuSkin>, 
 }
 
 /// The GPU-ready v3 trailing block's skin, unpacked as `GpuMeshView::to_cpu_mesh` unpacks it.
-fn skin_from_gpu(view: &GpuMeshView<'_>) -> Result<Option<regia_asset::CpuSkin>, GpuMeshError> {
+pub(super) fn skin_from_gpu(view: &GpuMeshView<'_>) -> Result<Option<regia_asset::CpuSkin>, GpuMeshError> {
     let Some(extras) = &view.extras else {
         return Ok(None);
     };
@@ -535,7 +665,9 @@ fn decode_all_lods_batch(
 
 /// The GPU-ready v3 trailing block's morph targets, unpacked as `GpuMeshView::to_cpu_mesh`
 /// unpacks them.
-fn morphs_from_gpu(view: &GpuMeshView<'_>) -> Result<Vec<regia_asset::CpuMorphTarget>, GpuMeshError> {
+pub(super) fn morphs_from_gpu(
+    view: &GpuMeshView<'_>,
+) -> Result<Vec<regia_asset::CpuMorphTarget>, GpuMeshError> {
     let Some(extras) = &view.extras else {
         return Ok(Vec::new());
     };
@@ -548,7 +680,7 @@ fn morphs_from_gpu(view: &GpuMeshView<'_>) -> Result<Vec<regia_asset::CpuMorphTa
 }
 
 /// The compact mesh's morph targets, unpacked as `CookedMesh::to_cpu_mesh` unpacks them.
-fn morphs_from_compact(
+pub(super) fn morphs_from_compact(
     mesh: &CookedMesh,
 ) -> Result<Vec<regia_asset::CpuMorphTarget>, CookedMeshValidationError> {
     mesh.morph_targets
@@ -567,7 +699,7 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
     let (bytes, source) = reader.read(id).map_err(err)?;
     let (header, payload) = regia_asset::decode_cooked_file(&bytes).map_err(|e| err(e.into()))?;
     let gpu_ready = header.type_tag == AssetTypeTag::gpu_mesh().0;
-    let (vertices, indices, mut lods, skin, morph_targets) = if gpu_ready {
+    let (vertices, indices, mut lods, skin, morph_targets, uv1) = if gpu_ready {
         let view = GpuMeshView::parse(payload).map_err(|e| err(e.into()))?;
         // Skin from the v3 trailing block, the same unpack `CpuMesh::from_cooked` reads.
         // Vertex joint slots in the payload stay zero; influences are written below.
@@ -577,6 +709,11 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
         } else {
             Vec::new()
         };
+        let uv1 = view
+            .extras
+            .as_ref()
+            .map(|e| regia_asset::unpack_uv1_f32(&e.stream_uv1))
+            .unwrap_or_default();
         let indices: Vec<u32> = view
             .indices
             .as_chunks::<4>()
@@ -585,7 +722,7 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect();
         let vertices: Vec<LabVertex> = bytemuck::pod_collect_to_vec(view.vertices);
-        (vertices, indices, view.info.lods.clone(), skin, morphs)
+        (vertices, indices, view.info.lods.clone(), skin, morphs, uv1)
     } else if header.type_tag == AssetTypeTag::mesh().0 {
         // The legacy decode, once: MikkTSpace over LOD 0 for the one vertex array every
         // generated LOD shares, and the compact mesh's own LOD table. The skin is the
@@ -597,15 +734,17 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
         } else {
             Vec::new()
         };
+        let uv1 = regia_asset::unpack_uv1_f32(&mesh.stream_uv1);
         // `gpu_mesh_from_cooked` writes `COLOR_0` (or white) into the color slot, as the
         // GPU-ready form stores it.
         let (info, vertices, indices) = gpu_mesh_from_cooked(&mesh).map_err(|e| err(e.into()))?;
-        (vertices, indices, info.lods, skin, morphs)
+        (vertices, indices, info.lods, skin, morphs, uv1)
     } else {
         // A legacy `CpuMesh` entry has no LOD table; anything else is the legacy type error.
         // That postcard form does not carry a skin (`CpuMesh::from_postcard` leaves it empty).
         let loaded = regia_asset::load_mesh_bytes(&bytes).map_err(err)?;
         let skin = loaded.mesh.skin.clone();
+        let uv1 = loaded.mesh.uv1.clone();
         let mut mesh = lab_mesh(&loaded.mesh, 0);
         // `load_mesh_bytes` validated the stream: one color per vertex, or none.
         for (v, c) in mesh.vertices.iter_mut().zip(&loaded.mesh.colors) {
@@ -616,7 +755,7 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
         } else {
             Vec::new()
         };
-        (mesh.vertices, mesh.indices, Vec::new(), skin, morphs)
+        (mesh.vertices, mesh.indices, Vec::new(), skin, morphs, uv1)
     };
     // Every form carries `COLOR_0` (or white) in the color slot (ADR-7919). The default
     // cooked draw writes white like `lab_mesh_from_gpu` and the legacy loader (`specs/13` § 8),
@@ -667,6 +806,7 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
         index_lods: lods,
         skin,
         morph_targets,
+        uv1,
     };
     if let Some(form) = regia_asset::cooked_pack::MeshForm::of(header.type_tag) {
         reader.note_mesh_form(form, &source);

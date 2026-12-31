@@ -49,6 +49,8 @@ Actions::axis1d_action	pub fn axis1d_action<A: InputAction>(&self, _: A) -> f32
 Actions::axis2d	pub fn axis2d(&self, _: &str) -> regia_core::math::Vec2
 Actions::axis2d_action	pub fn axis2d_action<A: InputAction>(&self, _: A) -> regia_core::math::Vec2
 Actions::elapsed	pub fn elapsed(&self, _: &str) -> f32
+Actions::fixed_press_frames	pub fn fixed_press_frames(&self, _: &str) -> &[u64]
+Actions::fixed_press_frames_for	pub fn fixed_press_frames_for(&self, _: u8, _: &str) -> &[u64]
 Actions::just_pressed	pub fn just_pressed(&self, _: &str) -> bool
 Actions::just_pressed_action	pub fn just_pressed_action<A: InputAction>(&self, _: A) -> bool
 Actions::just_pressed_this_frame	pub fn just_pressed_this_frame(&self, _: &str) -> bool
@@ -135,6 +137,9 @@ ConflictChoice impl Debug	derive(Debug)
 ConflictChoice impl Eq	derive(Eq)
 ConflictChoice impl PartialEq	derive(PartialEq)
 DEFAULT_DEAD_ZONE	pub const DEFAULT_DEAD_ZONE: f32
+DEFAULT_QUERY_LIMIT	pub const DEFAULT_QUERY_LIMIT: usize
+DEFAULT_WHY_FRAMES	pub const DEFAULT_WHY_FRAMES: u64
+DEFAULT_WINDOW	pub const DEFAULT_WINDOW: u64
 DOUBLE_TAP_GAP_SECS	pub const DOUBLE_TAP_GAP_SECS: f32
 DOUBLE_TAP_SLOP_PX	pub const DOUBLE_TAP_SLOP_PX: f32
 DeadZone	pub struct DeadZone { pub mode: DeadZoneMode, pub lo: f32, pub hi: f32 }
@@ -211,6 +216,13 @@ GameTouches::gesture_is_mine	impl<'a> GameTouches<'a>: pub fn gesture_is_mine(&s
 GameTouches::get	impl<'a> GameTouches<'a>: pub fn get(&self, _: u64) -> Option<&'a TouchPoint>
 GameTouches::iter	impl<'a> GameTouches<'a>: pub fn iter(&self) -> impl Iterator<Item = &'a TouchPoint> + 'a
 GameTouches::new	impl<'a> GameTouches<'a>: pub fn new(_: &'a Touches, _: Option<&'a PointerClaims>) -> Self
+GamepadBackendState	pub enum GamepadBackendState { None, Gilrs, GilrsUnavailable, EnvOff, GilrsCarried, Evdev, EvdevUnavailable, EvdevCarried, Android, Ios, Web }
+GamepadBackendState impl Clone	derive(Clone)
+GamepadBackendState impl Copy	derive(Copy)
+GamepadBackendState impl Debug	derive(Debug)
+GamepadBackendState impl Eq	derive(Eq)
+GamepadBackendState impl PartialEq	derive(PartialEq)
+GamepadBackendState::as_str	pub fn as_str(self) -> &'static str
 GamepadSnapshot	pub struct GamepadSnapshot { pub key: u64, pub name: String, pub extended: Option<ExtendedGamepadState> }
 GamepadSnapshot impl Clone	derive(Clone)
 GamepadSnapshot impl Debug	derive(Debug)
@@ -229,6 +241,7 @@ Gamepads impl Resource	derive(Resource)
 Gamepads::axis	pub fn axis(&self, _: u64, _: GamepadAxis) -> f32
 Gamepads::connect_pad	pub fn connect_pad(&mut self, _: u64, _: impl Into<String>)
 Gamepads::connected	pub fn connected(&self) -> usize
+Gamepads::describe_pad	pub fn describe_pad(&mut self, _: u64, _: PadInfo)
 Gamepads::first	pub fn first(&self) -> Option<u64>
 Gamepads::just_pressed	pub fn just_pressed(&self, _: GamepadButton) -> Option<u64>
 Gamepads::just_released	pub fn just_released(&self, _: GamepadButton) -> Option<u64>
@@ -237,8 +250,10 @@ Gamepads::pad	pub fn pad(&self, _: u64) -> Option<&Pad>
 Gamepads::pads	pub fn pads(&self) -> impl Iterator<Item = (u64, &Pad)>
 Gamepads::pressed	pub fn pressed(&self, _: u64, _: GamepadButton) -> bool
 Gamepads::queued_rumbles	pub fn queued_rumbles(&self) -> &[(u64, f32, Duration)]
+Gamepads::raw_for_mapped	pub fn raw_for_mapped(&self) -> bool
 Gamepads::rumble	pub fn rumble(&mut self, _: u64, _: f32, _: Duration)
 Gamepads::rumble_scale	pub fn rumble_scale(&self) -> f32
+Gamepads::set_raw_for_mapped	pub fn set_raw_for_mapped(&mut self, _: bool)
 Gamepads::set_rumble_scale	pub fn set_rumble_scale(&mut self, _: f32)
 GestureBinding	pub struct GestureBinding { pub gesture: GestureKind, pub action: String, pub rect: Option<TouchRect>, pub frames: u64 }
 GestureBinding impl Clone	derive(Clone)
@@ -350,6 +365,13 @@ InputDevice impl Copy	derive(Copy)
 InputDevice impl Debug	derive(Debug)
 InputDevice impl Eq	derive(Eq)
 InputDevice impl PartialEq	derive(PartialEq)
+InputDeviceStatus	pub struct InputDeviceStatus { pub devices: bool, pub gamepad_backend: GamepadBackendState, pub spacemouse: bool }
+InputDeviceStatus impl Clone	derive(Clone)
+InputDeviceStatus impl Copy	derive(Copy)
+InputDeviceStatus impl Debug	derive(Debug)
+InputDeviceStatus impl Eq	derive(Eq)
+InputDeviceStatus impl PartialEq	derive(PartialEq)
+InputDeviceStatus impl Resource	derive(Resource)
 InputInjection	pub struct InputInjection { .. }
 InputInjection impl Debug	derive(Debug)
 InputInjection impl Default	derive(Default)
@@ -382,7 +404,10 @@ InputOverrides::try_to_ron	pub fn try_to_ron(&self) -> Result<String, ron::Error
 InputPlugin	pub struct InputPlugin { .. }
 InputPlugin impl Default	impl Default for InputPlugin
 InputPlugin impl Plugin	impl Plugin for InputPlugin
+InputPlugin::devices	pub fn devices(&self) -> bool
 InputPlugin::new	pub fn new(_: InputConfig) -> Self
+InputPlugin::with_devices	pub fn with_devices(mut self, _: bool) -> Self
+InputPlugin::without_devices	pub fn without_devices(_: InputConfig) -> Self
 InputPlugin::without_os_keymap	pub fn without_os_keymap(mut self) -> Self
 InputRebinder	pub struct InputRebinder { .. }
 InputRebinder impl Debug	derive(Debug)
@@ -416,7 +441,7 @@ InputSet impl Eq	derive(Eq)
 InputSet impl Hash	derive(Hash)
 InputSet impl PartialEq	derive(PartialEq)
 InputSet impl SystemSet	derive(SystemSet)
-InputSource	pub enum InputSource { Key(KeyCode), Keys2D { up: KeyCode, down: KeyCode, left: KeyCode, right: KeyCode }, MouseDelta, MouseButton(MouseButton), GamepadButton(regia_platform::GamepadButton), GamepadStick(Stick), GamepadAxis(regia_platform::GamepadAxis), GamepadGyro { space: GyroSpace } }
+InputSource	pub enum InputSource { Key(KeyCode), Keys2D { up: KeyCode, down: KeyCode, left: KeyCode, right: KeyCode }, MouseDelta, MouseButton(MouseButton), GamepadButton(regia_platform::GamepadButton), GamepadStick(Stick), GamepadAxis(regia_platform::GamepadAxis), GamepadGyro { space: GyroSpace }, MouseWheel { axis: WheelAxis, direction: WheelDirection }, MouseWheelAxis(WheelAxis) }
 InputSource impl Clone	derive(Clone)
 InputSource impl Debug	derive(Debug)
 InputSource impl Deserialize	derive(Deserialize)
@@ -432,7 +457,11 @@ InputSource::gamepad_stick	pub fn gamepad_stick(_: Stick) -> Self
 InputSource::key	pub fn key(_: impl Into<KeyCode>) -> Self
 InputSource::keys2d	pub fn keys2d(_: impl Into<KeyCode>, _: impl Into<KeyCode>, _: impl Into<KeyCode>, _: impl Into<KeyCode>) -> Self
 InputSource::mouse_button	pub fn mouse_button(_: MouseButton) -> Self
+InputSource::mouse_wheel	pub fn mouse_wheel(_: WheelAxis, _: WheelDirection) -> Self
+InputSource::mouse_wheel_axis	pub fn mouse_wheel_axis(_: WheelAxis) -> Self
 InputSource::raw	pub fn raw(&self, _: ActionKind, _: &Devices) -> Vec3
+InputSource::wheel_down	pub fn wheel_down() -> Self
+InputSource::wheel_up	pub fn wheel_up() -> Self
 KeyCode	pub struct KeyCode(_);
 KeyCode impl Borrow	impl Borrow<str> for KeyCode
 KeyCode impl Clone	derive(Clone)
@@ -467,9 +496,13 @@ Keyboard impl Clone	derive(Clone)
 Keyboard impl Debug	derive(Debug)
 Keyboard impl Default	derive(Default)
 Keyboard impl Resource	derive(Resource)
+Keyboard::any_just_pressed	pub fn any_just_pressed(&self) -> bool
 Keyboard::clear_keymap	pub fn clear_keymap(&mut self) -> bool
+Keyboard::held_before_focus	pub fn held_before_focus(&self, _: &str) -> bool
 Keyboard::just_pressed	pub fn just_pressed(&self, _: &str) -> bool
+Keyboard::just_pressed_names	pub fn just_pressed_names(&self) -> Vec<String>
 Keyboard::just_released	pub fn just_released(&self, _: &str) -> bool
+Keyboard::just_released_names	pub fn just_released_names(&self) -> Vec<String>
 Keyboard::keymap	pub fn keymap(&self) -> Option<&OsKeymap>
 Keyboard::label_of	pub fn label_of(&self, _: &KeyCode) -> Option<String>
 Keyboard::layout_generation	pub fn layout_generation(&self) -> u64
@@ -479,6 +512,7 @@ Keyboard::logical_key	pub fn logical_key(&self, _: &KeyCode) -> Option<&str>
 Keyboard::physical_keys	pub fn physical_keys(&self, _: &str) -> Vec<KeyCode>
 Keyboard::preset	pub fn preset(&self) -> KeyboardLayout
 Keyboard::pressed	pub fn pressed(&self, _: &str) -> bool
+Keyboard::reported_keys	pub fn reported_keys(&self) -> Vec<String>
 Keyboard::set_keymap	pub fn set_keymap(&mut self, _: OsKeymap) -> bool
 Keyboard::set_preset	pub fn set_preset(&mut self, _: KeyboardLayout) -> bool
 KeyboardLayout	pub enum KeyboardLayout { Qwerty, Colemak, Azerty, ColemakDh, AzertyBelgian, AzertyAfnor }
@@ -537,7 +571,11 @@ LookSettings::sanitized	pub fn sanitized(self) -> Self
 MAX_BAD_OVERRIDE_COPIES	pub const MAX_BAD_OVERRIDE_COPIES: u32
 MAX_DEAD_ZONE	pub const MAX_DEAD_ZONE: f32
 MAX_GYRO_RATE	pub const MAX_GYRO_RATE: f32
+MAX_PENDING_WHEEL_NOTCHES	pub const MAX_PENDING_WHEEL_NOTCHES: u32
+MAX_QUERY_LIMIT	pub const MAX_QUERY_LIMIT: usize
 MAX_QUEUED_RUMBLE	pub const MAX_QUEUED_RUMBLE: usize
+MAX_RECORDS	pub const MAX_RECORDS: usize
+MAX_WINDOW	pub const MAX_WINDOW: u64
 MENU_BUTTON_ACTIONS	pub const MENU_BUTTON_ACTIONS: [&str; 8]
 MENU_CANCEL	pub const MENU_CANCEL: &str
 MENU_CONTEXT	pub const MENU_CONTEXT: &str
@@ -570,16 +608,19 @@ Mouse impl Resource	derive(Resource)
 Mouse::delta	pub fn delta(&self) -> Vec2
 Mouse::just_pressed	pub fn just_pressed(&self, _: MouseButton) -> bool
 Mouse::just_released	pub fn just_released(&self, _: MouseButton) -> bool
+Mouse::pending_wheel_notches	pub fn pending_wheel_notches(&self, _: WheelAxis, _: WheelDirection) -> u32
 Mouse::position	pub fn position(&self) -> Vec2
 Mouse::pressed	pub fn pressed(&self, _: MouseButton) -> bool
 Mouse::wheel	pub fn wheel(&self) -> Vec2
+Mouse::wheel_notches	pub fn wheel_notches(&self, _: WheelAxis, _: WheelDirection) -> u32
+Mouse::wheel_pulse	pub fn wheel_pulse(&self, _: WheelAxis, _: WheelDirection) -> bool
 OVERRIDES_PATH	pub const OVERRIDES_PATH: &str
 OVERRIDES_VERSION	pub const OVERRIDES_VERSION: u32
 PAN_MIN_DELTA_PX	pub const PAN_MIN_DELTA_PX: f32
 PINCH_MIN_CHANGE	pub const PINCH_MIN_CHANGE: f32
 PIXELS_PER_WHEEL_LINE	pub const PIXELS_PER_WHEEL_LINE: f32
 PROFILES_DIR	pub const PROFILES_DIR: &str
-Pad	pub struct Pad { pub name: String, pub buttons: BTreeMap<GamepadButton, PadButton>, pub axes: BTreeMap<GamepadAxis, f32>, pub gyro: Option<PadGyro> }
+Pad	pub struct Pad { pub name: String, pub buttons: BTreeMap<GamepadButton, PadButton>, pub axes: BTreeMap<GamepadAxis, f32>, pub gyro: Option<PadGyro>, pub info: PadInfo }
 Pad impl Clone	derive(Clone)
 Pad impl Debug	derive(Debug)
 Pad impl Default	derive(Default)
@@ -589,6 +630,8 @@ Pad::is_connected	pub fn is_connected(&self) -> bool
 Pad::just_pressed	pub fn just_pressed(&self, _: GamepadButton) -> bool
 Pad::just_released	pub fn just_released(&self, _: GamepadButton) -> bool
 Pad::pressed	pub fn pressed(&self, _: GamepadButton) -> bool
+Pad::raw_axes	pub fn raw_axes(&self) -> impl Iterator<Item = (u32, f32)> + '_
+Pad::raw_buttons	pub fn raw_buttons(&self) -> impl Iterator<Item = (u32, PadButton)> + '_
 PadButton	pub struct PadButton { pub value: f32, pub just_pressed: bool, pub just_released: bool }
 PadButton impl Clone	derive(Clone)
 PadButton impl Copy	derive(Copy)
@@ -606,18 +649,53 @@ PadGyro impl Debug	derive(Debug)
 PadGyro impl Default	derive(Default)
 PadGyro impl PartialEq	derive(PartialEq)
 PadGyro::world_yaw	pub fn world_yaw(&self) -> f32
-PadReader	#[cfg(all(feature = "devices", not(target_os = "android")))] pub struct PadReader { .. }
-PadReader impl Debug	#[cfg(all(feature = "devices", not(target_os = "android")))] impl Debug for PadReader
-PadReader impl Default	#[cfg(all(feature = "devices", not(target_os = "android")))] impl Default for PadReader
-PadReader::available	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn available(&self) -> bool
-PadReader::new	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn new() -> Self
-PadReader::read	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn read(&mut self) -> Vec<PadEvent>
+PadInfo	#[non_exhaustive] pub struct PadInfo { .. }
+PadInfo impl Clone	derive(Clone)
+PadInfo impl Debug	derive(Debug)
+PadInfo impl Default	derive(Default)
+PadInfo impl PartialEq	derive(PartialEq)
+PadInfo.axis_codes	pub axis_codes: BTreeMap<GamepadAxis, u32>
+PadInfo.button_codes	pub button_codes: BTreeMap<GamepadButton, u32>
+PadInfo.mapping	pub mapping: PadMapping
+PadInfo.os_name	pub os_name: Option<String>
+PadInfo.product_id	pub product_id: Option<u16>
+PadInfo.vendor_id	pub vendor_id: Option<u16>
+PadInfo::new	pub fn new(_: PadMapping) -> Self
+PadMapping	pub enum PadMapping { Unreported, Database, Driver, Unmapped }
+PadMapping impl Clone	derive(Clone)
+PadMapping impl Copy	derive(Copy)
+PadMapping impl Debug	derive(Debug)
+PadMapping impl Default	derive(Default)
+PadMapping impl Eq	derive(Eq)
+PadMapping impl Hash	derive(Hash)
+PadMapping impl PartialEq	derive(PartialEq)
+PadMapping::as_str	pub fn as_str(self) -> &'static str
+PadReader	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))] pub struct PadReader { .. }
+PadReader	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", target_os = "freebsd"))] #[cfg(any(all(feature = "devices", target_os = "freebsd"), test))] pub struct PadReader { .. }
+PadReader impl Debug	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))] impl Debug for PadReader
+PadReader impl Debug	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", target_os = "freebsd"))] #[cfg(any(all(feature = "devices", target_os = "freebsd"), test))] derive(Debug)
+PadReader impl Default	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))] impl Default for PadReader
+PadReader impl Default	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", target_os = "freebsd"))] #[cfg(any(all(feature = "devices", target_os = "freebsd"), test))] impl Default for PadReader
+PadReader::available	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))] pub fn available(&self) -> bool
+PadReader::available	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", target_os = "freebsd"))] #[cfg(any(all(feature = "devices", target_os = "freebsd"), test))] pub fn available(&self) -> bool
+PadReader::new	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))] pub fn new() -> Self
+PadReader::new	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", target_os = "freebsd"))] #[cfg(any(all(feature = "devices", target_os = "freebsd"), test))] pub fn new() -> Self
+PadReader::read	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))] pub fn read(&mut self) -> Vec<PadEvent>
+PadReader::read	#[cfg(all(feature = "devices", not(target_os = "android")))] #[cfg(all(feature = "devices", target_os = "freebsd"))] #[cfg(any(all(feature = "devices", target_os = "freebsd"), test))] pub fn read(&mut self) -> Vec<PadEvent>
 PageGesture	pub enum PageGesture { Wheel, TouchMove, Key(KeyRoute) }
 PageGesture impl Clone	derive(Clone)
 PageGesture impl Copy	derive(Copy)
 PageGesture impl Debug	derive(Debug)
 PageGesture impl Eq	derive(Eq)
 PageGesture impl PartialEq	derive(PartialEq)
+PanelInputGate	pub struct PanelInputGate { pub active: bool, pub buttons: Vec<GamepadButton>, pub keys: Vec<String>, pub hide_sticks: bool, pub hide_mouse_buttons: bool, pub hide_mouse_delta: bool }
+PanelInputGate impl Clone	derive(Clone)
+PanelInputGate impl Debug	derive(Debug)
+PanelInputGate impl Default	derive(Default)
+PanelInputGate impl Eq	derive(Eq)
+PanelInputGate impl PartialEq	derive(PartialEq)
+PanelInputGate impl Resource	derive(Resource)
+PanelInputGate::hides	pub fn hides(&self, _: &str, _: &InputSource) -> bool
 PhoneVibration	pub struct PhoneVibration { .. }
 PhoneVibration impl Clone	derive(Clone)
 PhoneVibration impl Copy	derive(Copy)
@@ -781,6 +859,40 @@ ResponseCurve impl Deserialize	derive(Deserialize)
 ResponseCurve impl PartialEq	derive(PartialEq)
 ResponseCurve impl Serialize	derive(Serialize)
 ResponseCurve::apply	pub fn apply(self, _: f32) -> f32
+RouteConsumer	pub struct RouteConsumer { pub stage: String, pub name: String, pub widget: Option<u64> }
+RouteConsumer impl Clone	derive(Clone)
+RouteConsumer impl Debug	derive(Debug)
+RouteConsumer impl PartialEq	derive(PartialEq)
+RouteHop	pub struct RouteHop { pub stage: String, pub name: String, pub result: String, pub priority: Option<i32>, pub mode: Option<String>, pub widget: Option<u64> }
+RouteHop impl Clone	derive(Clone)
+RouteHop impl Debug	derive(Debug)
+RouteHop impl PartialEq	derive(PartialEq)
+RouteQuery	pub struct RouteQuery { pub since_frame: Option<u64>, pub until_frame: Option<u64>, pub action: Option<String>, pub physical: Option<String>, pub limit: usize }
+RouteQuery impl Clone	derive(Clone)
+RouteQuery impl Debug	derive(Debug)
+RouteQuery impl PartialEq	derive(PartialEq)
+RouteRecord	pub struct RouteRecord { pub frame: u64, pub step: u32, pub device: String, pub physical: String, pub edge: String, pub route: Vec<RouteHop>, pub action: Option<String>, pub consumer: Option<RouteConsumer> }
+RouteRecord impl Clone	derive(Clone)
+RouteRecord impl Debug	derive(Debug)
+RouteRecord impl PartialEq	derive(PartialEq)
+RouteTrace	pub struct RouteTrace { .. }
+RouteTrace impl Clone	derive(Clone)
+RouteTrace impl Debug	derive(Debug)
+RouteTrace impl Default	impl Default for RouteTrace
+RouteTrace impl Resource	derive(Resource)
+RouteTrace::annotate_ui	pub fn annotate_ui(&mut self, _: u64, _: &UiFrameNote)
+RouteTrace::axis_tracked	pub fn axis_tracked(&self) -> usize
+RouteTrace::devices	pub fn devices(&self) -> Vec<&'static str>
+RouteTrace::disable	pub fn disable(&mut self)
+RouteTrace::enable	pub fn enable(&mut self, _: u64, _: Option<&[TraceDevice]>)
+RouteTrace::enabled	pub fn enabled(&self) -> bool
+RouteTrace::latest_for_action	pub fn latest_for_action(&self, _: &str, _: u64, _: u64) -> Option<&RouteRecord>
+RouteTrace::query	pub fn query(&self, _: &RouteQuery, _: &InputConfig) -> Vec<RouteRecord>
+RouteTrace::record_capacity	pub fn record_capacity(&self) -> usize
+RouteTrace::records	pub fn records(&self) -> &[RouteRecord]
+RouteTrace::window	pub fn window(&self) -> u64
+RouteTraceParams	pub struct RouteTraceParams<'w> { pub trace: Option<ResMut<'w, RouteTrace>>, pub touches: Option<Res<'w, Touches>>, pub panel: Option<Res<'w, crate::PanelInputGate>> }
+RouteTraceParams impl SystemParam	derive(SystemParam)
 SKIP_VIDEO_ACTION	pub const SKIP_VIDEO_ACTION: &str
 STANDARD_BUTTONS	pub const STANDARD_BUTTONS: [GamepadButton; 17]
 SWIPE_MAX_SECS	pub const SWIPE_MAX_SECS: f32
@@ -899,12 +1011,24 @@ Touches::gameplay	pub fn gameplay(&self) -> impl Iterator<Item = &TouchPoint>
 Touches::get	pub fn get(&self, _: u64) -> Option<&TouchPoint>
 Touches::iter	pub fn iter(&self) -> impl Iterator<Item = &TouchPoint>
 Touches::ui_owned	pub fn ui_owned(&self, _: u64) -> bool
+TraceDevice	pub enum TraceDevice { Keyboard, Gamepad, Pointer, Touch }
+TraceDevice impl Clone	derive(Clone)
+TraceDevice impl Copy	derive(Copy)
+TraceDevice impl Debug	derive(Debug)
+TraceDevice impl Eq	derive(Eq)
+TraceDevice impl PartialEq	derive(PartialEq)
+TraceDevice::name	pub fn name(self) -> &'static str
+TraceDevice::parse	pub fn parse(_: &str) -> Option<Self>
 Trigger	pub enum Trigger { Down, Pressed, Released, Hold(f32), Tap(f32), Pulse(f32), Chord(String) }
 Trigger impl Clone	derive(Clone)
 Trigger impl Debug	derive(Debug)
 Trigger impl Deserialize	derive(Deserialize)
 Trigger impl PartialEq	derive(PartialEq)
 Trigger impl Serialize	derive(Serialize)
+UiFrameNote	pub struct UiFrameNote { pub layer_name: String, pub mode: String, pub focus_name: String, pub widget: Option<u64>, pub focus_physicals: Vec<String> }
+UiFrameNote impl Clone	derive(Clone)
+UiFrameNote impl Debug	derive(Debug)
+UiFrameNote impl PartialEq	derive(PartialEq)
 UiPointerGate	pub struct UiPointerGate { pub ui_consumed: bool, pub exempt_contexts: Vec<String>, pub ui_touches: Vec<u64> }
 UiPointerGate impl Clone	derive(Clone)
 UiPointerGate impl Debug	derive(Debug)
@@ -972,6 +1096,28 @@ WebSignal impl Copy	derive(Copy)
 WebSignal impl Debug	derive(Debug)
 WebSignal impl Eq	derive(Eq)
 WebSignal impl PartialEq	derive(PartialEq)
+WheelAxis	pub enum WheelAxis { X, Y }
+WheelAxis impl Clone	derive(Clone)
+WheelAxis impl Copy	derive(Copy)
+WheelAxis impl Debug	derive(Debug)
+WheelAxis impl Deserialize	derive(Deserialize)
+WheelAxis impl Eq	derive(Eq)
+WheelAxis impl Hash	derive(Hash)
+WheelAxis impl Ord	derive(Ord)
+WheelAxis impl PartialEq	derive(PartialEq)
+WheelAxis impl PartialOrd	derive(PartialOrd)
+WheelAxis impl Serialize	derive(Serialize)
+WheelDirection	pub enum WheelDirection { Positive, Negative }
+WheelDirection impl Clone	derive(Clone)
+WheelDirection impl Copy	derive(Copy)
+WheelDirection impl Debug	derive(Debug)
+WheelDirection impl Deserialize	derive(Deserialize)
+WheelDirection impl Eq	derive(Eq)
+WheelDirection impl Hash	derive(Hash)
+WheelDirection impl Ord	derive(Ord)
+WheelDirection impl PartialEq	derive(PartialEq)
+WheelDirection impl PartialOrd	derive(PartialOrd)
+WheelDirection impl Serialize	derive(Serialize)
 android_keycode	#[cfg(target_os = "android")] #[cfg(any(target_os = "android", test))] pub fn android_keycode(_: &str) -> Option<u32>
 announce_keyboard_layout	pub fn announce_keyboard_layout(_: Res<Keyboard>, _: Local<u64>, _: MessageWriter<KeyboardLayoutChanged>)
 apply_modifiers	pub fn apply_modifiers(_: &[Modifier], _: Vec3, _: &mut ModifierFrame<'_>) -> Vec3
@@ -982,15 +1128,19 @@ axis_tuning	pub fn axis_tuning(_: &InputConfig, _: &str, _: &str, _: RebindSlot)
 binding_conflicts	pub fn binding_conflicts(_: &InputConfig, _: &str, _: &str) -> Vec<String>
 binding_label	pub fn binding_label(_: &InputConfig, _: &str, _: &str) -> Option<String>
 binding_label_in	pub fn binding_label_in(_: &InputConfig, _: &str, _: &str, _: RebindSlot) -> Option<String>
+bound_physicals	pub fn bound_physicals(_: &InputConfig, _: &str) -> Vec<String>
 button_from_akeycode	#[cfg(target_os = "android")] #[cfg(any(target_os = "android", test))] pub fn button_from_akeycode(_: u32) -> Option<GamepadButton>
 cancel_rebind	pub fn cancel_rebind(_: &mut World) -> Result<(), RebindError>
 chord_helper	pub fn chord_helper(_: &str) -> String
 chord_helper_in	pub fn chord_helper_in(_: &str, _: RebindSlot) -> String
 clear_frame_edges	pub fn clear_frame_edges(_: ResMut<Actions>)
 clear_mouse_delta	pub fn clear_mouse_delta(_: ResMut<Mouse>)
+concerns_action	pub fn concerns_action(_: &RouteRecord, _: &str, _: &InputConfig) -> bool
 context_clashes	pub fn context_clashes(_: &InputConfig, _: &str, _: &BindPolicy) -> Result<Vec<BindingClash>, BindPlanError>
-evaluate_actions	pub fn evaluate_actions(_: Res<InputConfig>, _: Res<InputContexts>, _: Res<PlayerInputs>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: ResMut<crate::InputInjection>, _: Res<Time>, _: ResMut<Actions>, _: Local<BTreeSet<String>>, _: Option<Res<crate::InputAssists>>, _: Option<Res<crate::config::LookSettings>>, _: Option<Res<crate::UiPointerGate>>, _: Option<Res<crate::PointerClaims>>)
-evaluate_actions_unless_stepped	pub fn evaluate_actions_unless_stepped(_: Res<InputConfig>, _: Res<InputContexts>, _: Res<PlayerInputs>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: ResMut<crate::InputInjection>, _: Res<Time>, _: Option<Res<FixedTime>>, _: ResMut<Actions>, _: Local<BTreeSet<String>>, _: Option<Res<crate::InputAssists>>, _: Option<Res<crate::config::LookSettings>>, _: Option<Res<crate::UiPointerGate>>, _: Option<Res<crate::PointerClaims>>)
+evaluate_actions	pub fn evaluate_actions(_: Res<InputConfig>, _: Res<InputContexts>, _: Res<PlayerInputs>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: ResMut<crate::InputInjection>, _: Res<Time>, _: ResMut<Actions>, _: Local<BTreeSet<String>>, _: Option<Res<crate::InputAssists>>, _: Option<Res<crate::config::LookSettings>>, _: Option<Res<crate::UiPointerGate>>, _: Option<Res<crate::PointerClaims>>, _: crate::route_trace::RouteTraceParams)
+evaluate_actions_unless_stepped	pub fn evaluate_actions_unless_stepped(_: Res<InputConfig>, _: Res<InputContexts>, _: Res<PlayerInputs>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: ResMut<crate::InputInjection>, _: Res<Time>, _: Option<Res<FixedTime>>, _: ResMut<Actions>, _: Local<BTreeSet<String>>, _: Option<Res<crate::InputAssists>>, _: Option<Res<crate::config::LookSettings>>, _: Option<Res<crate::UiPointerGate>>, _: Option<Res<crate::PointerClaims>>, _: crate::route_trace::RouteTraceParams)
+gamepad_axis_label	pub fn gamepad_axis_label(_: GamepadAxis) -> &'static str
+gamepad_button_label	pub fn gamepad_button_label(_: GamepadButton) -> &'static str
 gamepads_off	pub fn gamepads_off(_: Option<&str>) -> bool
 has_dead_zone_axis	pub fn has_dead_zone_axis(_: &InputConfig, _: &str, _: &str, _: RebindSlot) -> bool
 home_row_shift_clashes	pub fn home_row_shift_clashes(_: &InputConfig, _: &str, _: &[String], _: bool) -> Result<Vec<ShiftClash>, BindPlanError>
@@ -1001,8 +1151,10 @@ joystick_from_touch	#[cfg(target_os = "android")] #[cfg(any(target_os = "android
 list_profiles	pub fn list_profiles(_: &World) -> Vec<String>
 load_profile	pub fn load_profile(_: &mut World, _: Option<&str>) -> Result<usize, RebindError>
 mouse_button_name	pub fn mouse_button_name(_: MouseButton) -> String
+os_gamepad_backend_opens	pub fn os_gamepad_backend_opens() -> u64
+pad_axes_from_native	#[cfg(target_os = "android")] #[cfg(any(target_os = "android", test))] pub fn pad_axes_from_native(_: &NativePadAxes) -> Vec<(GamepadAxis, f32)>
 plan_bind	pub fn plan_bind(_: &InputConfig, _: &str, _: &str, _: RebindSlot, _: Vec<Binding>, _: &BindPolicy) -> Result<BindPlan, BindPlanError>
-poll_android_gamepads	#[cfg(target_os = "android")] pub fn poll_android_gamepads(_: ResMut<Gamepads>, _: Res<Time>, _: MessageReader<KeyboardInput>, _: MessageReader<TouchInput>, _: Res<crate::Touches>, _: MessageWriter<GamepadConnected>, _: MessageWriter<GamepadDisconnected>, _: MessageWriter<GamepadButtonChanged>, _: MessageWriter<GamepadAxisChanged>, _: Local<super::AndroidPendingSamples>, _: Local<super::GamepadScanGate>)
+poll_android_gamepads	#[cfg(target_os = "android")] pub fn poll_android_gamepads(_: ResMut<Gamepads>, _: Res<Time>, _: MessageReader<NativeKeyInput>, _: MessageReader<KeyboardInput>, _: MessageReader<TouchInput>, _: Res<crate::Touches>, _: MessageWriter<GamepadConnected>, _: MessageWriter<GamepadDisconnected>, _: MessageWriter<GamepadButtonChanged>, _: MessageWriter<GamepadAxisChanged>, _: Local<super::AndroidPendingSamples>, _: Local<super::AndroidAxisState>, _: Local<super::GamepadScanGate>)
 prelude	pub mod prelude
 prelude::ActionAssist	pub use ActionAssist
 prelude::ActionKind	pub use ActionKind
@@ -1037,6 +1189,9 @@ prelude::Modifier	pub use Modifier
 prelude::Mouse	pub use Mouse
 prelude::MouseButton	pub use regia_platform::MouseButton
 prelude::Pad	pub use Pad
+prelude::PadInfo	pub use PadInfo
+prelude::PadMapping	pub use PadMapping
+prelude::PanelInputGate	pub use PanelInputGate
 prelude::PhoneVibration	pub use PhoneVibration
 prelude::PlayerInputs	pub use PlayerInputs
 prelude::PressMode	pub use PressMode
@@ -1046,6 +1201,8 @@ prelude::Stick	pub use Stick
 prelude::Touches	pub use Touches
 prelude::Trigger	pub use Trigger
 prelude::UiPointerGate	pub use UiPointerGate
+prelude::WheelAxis	pub use WheelAxis
+prelude::WheelDirection	pub use WheelDirection
 profile_path	pub fn profile_path(_: Option<&str>) -> Result<VfsPath, RebindError>
 refresh_os_keymap	pub fn refresh_os_keymap(_: NonSendMarker, _: ResMut<Keyboard>, _: MessageReader<WindowFocused>, _: Local<bool>)
 reset_action	pub fn reset_action(_: &mut World, _: &str, _: &str) -> Result<bool, RebindError>
@@ -1071,6 +1228,7 @@ spacemouse::FakeSpaceMouse impl Default	#[cfg(all(feature = "devices", not(targe
 spacemouse::FakeSpaceMouse::backend	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn backend(&self) -> Box<dyn SpaceMouseBackend>
 spacemouse::FakeSpaceMouse::connect	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn connect(&self, _: u64, _: &str)
 spacemouse::FakeSpaceMouse::disconnect	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn disconnect(&self, _: u64)
+spacemouse::FakeSpaceMouse::open_failed	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn open_failed(&self, _: &str, _: &HidError)
 spacemouse::FakeSpaceMouse::sample	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn sample(&self, _: u64, _: SpaceMouseState)
 spacemouse::FakeSpaceMouse::unavailable	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn unavailable(&self, _: &str, _: &str, _: bool)
 spacemouse::GesturePhase	#[cfg(all(feature = "devices", not(target_os = "android")))] pub enum GesturePhase { Idle, Began, Moving, Ended }
@@ -1154,6 +1312,7 @@ spacemouse::SpaceMouseAction impl Eq	#[cfg(all(feature = "devices", not(target_o
 spacemouse::SpaceMouseAction impl Message	#[cfg(all(feature = "devices", not(target_os = "android")))] derive(Message)
 spacemouse::SpaceMouseAction impl PartialEq	#[cfg(all(feature = "devices", not(target_os = "android")))] derive(PartialEq)
 spacemouse::SpaceMouseBackend	#[cfg(all(feature = "devices", not(target_os = "android")))] pub trait SpaceMouseBackend: Send + 'static { fn name(&self) -> &'static str; fn poll(&mut self, _: &mut Vec<BackendEvent>); .. }
+spacemouse::SpaceMouseBackend::unavailable_code	#[cfg(all(feature = "devices", not(target_os = "android")))] fn unavailable_code(&self, _: &str) -> Option<&'static str> { .. }
 spacemouse::SpaceMouseBackendSlot	#[cfg(all(feature = "devices", not(target_os = "android")))] pub struct SpaceMouseBackendSlot { .. }
 spacemouse::SpaceMouseBackendSlot impl Resource	#[cfg(all(feature = "devices", not(target_os = "android")))] derive(Resource)
 spacemouse::SpaceMouseBackendSlot::hid	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn hid() -> Self
@@ -1201,6 +1360,7 @@ spacemouse::SpaceMouseDevices impl Resource	#[cfg(all(feature = "devices", not(t
 spacemouse::SpaceMouseDevices.backend	#[cfg(all(feature = "devices", not(target_os = "android")))] pub backend: Option<&'static str>
 spacemouse::SpaceMouseDevices.devices	#[cfg(all(feature = "devices", not(target_os = "android")))] pub devices: Vec<SpaceMouseDevice>
 spacemouse::SpaceMouseDevices::connected	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn connected(&self) -> usize
+spacemouse::SpaceMouseDevices::unavailable_code	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn unavailable_code(&self, _: &SpaceMouseDevice) -> Option<&'static str>
 spacemouse::SpaceMouseDisconnected	#[cfg(all(feature = "devices", not(target_os = "android")))] pub struct SpaceMouseDisconnected { pub id: u64 }
 spacemouse::SpaceMouseDisconnected impl Clone	#[cfg(all(feature = "devices", not(target_os = "android")))] derive(Clone)
 spacemouse::SpaceMouseDisconnected impl Copy	#[cfg(all(feature = "devices", not(target_os = "android")))] derive(Copy)

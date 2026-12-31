@@ -35,7 +35,8 @@ enable wgpu_binding_array;
 #import regia::shadows
 #import regia::fog
 #import regia::aerial
-#import regia::forward::util::{cube_face, override_emissive, override_tint, yaw_rotate}
+#import regia::forward::ltc::{safe_unit, ltc_edge, ltc_sphere}
+#import regia::forward::util::{cube_face, override_emissive, override_tint, override_wetness, yaw_rotate}
 #ifdef LITE_SURFACE_WEATHER
 #import regia::forward::surface_weather
 #endif
@@ -165,6 +166,7 @@ struct LabMaterial {
     hair_c: vec4<f32>,
     hair_d: vec4<f32>,
     hair_e: vec4<f32>,
+    uv_tile: vec4<f32>,
 #ifdef TEXTURE_TABLE
     texture_indices: vec4<u32>,
 #endif
@@ -231,6 +233,9 @@ struct ShadowTile {
 @group(0) @binding(9) var shadow_atlas: texture_depth_2d;
 @group(0) @binding(10) var<storage, read> shadow_tiles: array<ShadowTile>;
 #endif
+// GGX LTC table (`lab_forward.wgsl` binding 32, `ltc.rs`): a `LightSourceLtc` sphere reads it with
+// `textureLoad`. The frame's view group already binds it on every tier.
+@group(0) @binding(32) var ltc_mat: texture_2d<f32>;
 // The emitter probe atlas (`lab_forward.wgsl` binding 33): only its IES profile bands at the bottom are read here
 // (`LightProfile`, ADR-2592; on the lite tiers since ADR-3247). The frame writes them on every tier.
 @group(0) @binding(33) var emitter_probes: texture_2d<f32>;
@@ -340,11 +345,26 @@ fn env_brdf_approx(perceptual: f32, no_v: f32) -> vec2<f32> {
     return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
 }
 
+// Share of diffuse the analytic split-sum leaves at one cosine: 1 − clamp(F0·scale + bias, 0, 1).
+fn lite_directional_leave(f0: vec3<f32>, perceptual: f32, mu: f32) -> vec3<f32> {
+    let ab = env_brdf_approx(perceptual, clamp(mu, 0.0, 1.0));
+    return vec3<f32>(1.0) - clamp(f0 * ab.x + vec3<f32>(ab.y), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Direct compensated diffuse weight (ADR-15816): the minimum of the view leave and the light leave.
+// Equal to the view leave when the cosines match, so a head-on fragment keeps one partition.
+fn lite_reciprocal_diffuse_weight(f0: vec3<f32>, perceptual: f32, mu_o: f32, mu_i: f32) -> vec3<f32> {
+    let w = min(lite_directional_leave(f0, perceptual, mu_o), lite_directional_leave(f0, perceptual, mu_i));
+    // F0 of 1 is a perfect mirror. The analytic fit does not reach 1, so that channel keeps no diffuse.
+    return select(w, vec3<f32>(0.0), f0 >= vec3<f32>(1.0));
+}
+
 // One light's diffuse plus specular, before colour and the cosine. GGX with Walter et al. 2007's D,
 // correlated Smith visibility (Heitz 2014), Schlick Fresnel and the material's optional energy
 // compensation, as the full shader (ADR-4930). DFG is fetched once per fragment, not per light.
-// Under `BRDF_ENERGY_COMPENSATED` the caller's `diffuse_color` already carries the fragment's one
-// energy partition (1 − E_s at n·v, ADR-2632), so the diffuse takes no second weight here (ADR-5622).
+// Under `BRDF_ENERGY_COMPENSATED` the caller's `diffuse_color` already carries the view leave.
+// This function rescales that colour by min(leave(n·l), leave(n·v)) / leave(n·v), which is 1 when
+// the cosines match (ADR-5622) and reciprocal in the two directions (ADR-15816).
 fn lite_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, perceptual: f32, dfg: vec4<f32>) -> vec3<f32> {
     return lite_brdf_colored(n, v, l, diffuse_color, f0, perceptual, dfg, vec3<f32>(1.0), vec3<f32>(1.0));
 }
@@ -358,7 +378,8 @@ fn lite_brdf_colored(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: ve
         * regia::pbr::lighting::v_smith_ggx_correlated(nv, nl, rough);
     let multi = material.response.y > 0.5;
 #ifdef BRDF_ENERGY_COMPENSATED
-    let diffuse_weight = vec3<f32>(1.0);
+    let leave_o = lite_directional_leave(f0, perceptual, nv);
+    let diffuse_weight = lite_reciprocal_diffuse_weight(f0, perceptual, nv, nl) / max(leave_o, vec3<f32>(1e-4));
 #else
     let es = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
     let diffuse_weight = select(vec3<f32>(1.0) - f, vec3<f32>(1.0) - es, multi);
@@ -531,6 +552,100 @@ fn lite_extra_dir_shadow(code: f32, world: vec3<f32>, n: vec3<f32>, no_l: f32, v
 #endif
 #endif
 
+// M⁻¹ for `perceptual` roughness and n·v, bilinear between the LTC table's texels. The lite copy of
+// `lab_forward.wgsl` `ltc_inverse` (the table is `LTC_SIZE` = 64 on a side).
+const LTC_LAST: f32 = 63.0;
+// Under this tangent of the angular radius a marked sphere leaves the tables for the representative
+// point. Mirrors `ltc::LTC_SPHERE_MIN_TAN`.
+const LTC_SPHERE_MIN_TAN: f32 = 0.02;
+
+fn lite_ltc_inverse(perceptual: f32, no_v: f32) -> mat3x3<f32> {
+    let x = sqrt(1.0 - regia::utils::saturate(no_v)) * LTC_LAST;
+    let y = regia::utils::saturate(perceptual) * LTC_LAST;
+    let x0 = min(floor(x), LTC_LAST - 1.0);
+    let y0 = min(floor(y), LTC_LAST - 1.0);
+    let fx = x - x0;
+    let fy = y - y0;
+    let ix = i32(x0);
+    let iy = i32(y0);
+    let c00 = textureLoad(ltc_mat, vec2<i32>(ix, iy), 0);
+    let c10 = textureLoad(ltc_mat, vec2<i32>(ix + 1, iy), 0);
+    let c01 = textureLoad(ltc_mat, vec2<i32>(ix, iy + 1), 0);
+    let c11 = textureLoad(ltc_mat, vec2<i32>(ix + 1, iy + 1), 0);
+    let e = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+    return mat3x3<f32>(vec3<f32>(e.x, 0.0, e.z), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(e.y, 0.0, e.w));
+}
+
+// A marked sphere (`LightSourceLtc`) through the LTC tables, per unit radiance: the lite form of
+// `lab_forward.wgsl` `sphere_ltc_light`. Diffuse is the clamped-cosine form factor; specular is the
+// GGX form factor. The caller multiplies by I / (π r²).
+fn lite_sphere_ltc(
+    to_c: vec3<f32>,
+    radius: f32,
+    n: vec3<f32>,
+    v_dir: vec3<f32>,
+    no_v: f32,
+    diffuse_color: vec3<f32>,
+    f0: vec3<f32>,
+    perceptual: f32,
+    dfg: vec4<f32>,
+    diffuse_rgb: vec3<f32>,
+    specular_rgb: vec3<f32>,
+) -> vec3<f32> {
+    let t_raw = v_dir - n * dot(n, v_dir);
+    var t1 = safe_unit(t_raw);
+    if (dot(t_raw, t_raw) < 1e-10) {
+        t1 = safe_unit(select(cross(n, vec3<f32>(0.0, 1.0, 0.0)), cross(n, vec3<f32>(1.0, 0.0, 0.0)), abs(n.y) > 0.9));
+    }
+    let t2 = cross(n, t1);
+    let local = transpose(mat3x3<f32>(t1, t2, n)) * to_c;
+    let identity = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    let ff_d = ltc_sphere(identity, local, radius);
+    let ff_s = ltc_sphere(lite_ltc_inverse(perceptual, no_v), local, radius);
+    let spec_mag = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
+    let multi = material.response.y > 0.5;
+    let ms = select(vec3<f32>(1.0), regia::pbr::lighting::energy_compensation(f0, dfg.z, dfg.w), multi);
+#ifdef BRDF_ENERGY_COMPENSATED
+    // `diffuse_color` already carries 1 − E_s (ADR-2632), so the diffuse takes no second weight.
+    let diffuse = diffuse_color * ff_d;
+#else
+    let diffuse = diffuse_color * (vec3<f32>(1.0) - spec_mag) * ff_d;
+#endif
+    let specular = spec_mag * ms * ff_s;
+    if (all(diffuse_rgb == specular_rgb)) {
+        return (diffuse + specular) * diffuse_rgb;
+    }
+    return diffuse * diffuse_rgb + specular * specular_rgb;
+}
+
+// A small marked sphere: diffuse at the centre (`l_center`), specular at the representative point
+// (`l_spec`), with `spec_gain` on the specular lobe only (`sphere_light_gain`, which already
+// carries that point's cosine over the centre's). The caller multiplies by the centre's n·l.
+// Only a marked sphere under `LTC_SPHERE_MIN_TAN` calls it.
+fn lite_brdf_sphere_point(n: vec3<f32>, v: vec3<f32>, l_spec: vec3<f32>, l_center: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, perceptual: f32, dfg: vec4<f32>, diffuse_rgb: vec3<f32>, specular_rgb: vec3<f32>, spec_gain: f32) -> vec3<f32> {
+    let h = normalize(l_spec + v);
+    let hc = normalize(l_center + v);
+    let nv = max(dot(n, v), 1e-5);
+    let nl_spec = max(dot(n, l_spec), 1e-5);
+    let f = regia::pbr::lighting::f_schlick(max(dot(l_spec, h), 0.0), f0);
+    let f_center = regia::pbr::lighting::f_schlick(max(dot(l_center, hc), 0.0), f0);
+    let rough = perceptual * perceptual;
+    let spec = f * regia::pbr::lighting::d_ggx(max(dot(n, h), 0.0), rough)
+        * regia::pbr::lighting::v_smith_ggx_correlated(nv, nl_spec, rough);
+    let multi = material.response.y > 0.5;
+#ifdef BRDF_ENERGY_COMPENSATED
+    let diffuse_weight = vec3<f32>(1.0);
+#else
+    let es = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
+    let diffuse_weight = select(vec3<f32>(1.0) - f_center, vec3<f32>(1.0) - es, multi);
+#endif
+    let compensation = select(vec3<f32>(1.0), regia::pbr::lighting::energy_compensation(f0, dfg.z, dfg.w), multi);
+    let diffuse_lobe = diffuse_color * diffuse_weight / regia::pbr::lighting::PI;
+    let specular_lobe = spec * compensation * spec_gain;
+    if (all(diffuse_rgb == specular_rgb)) { return (diffuse_lobe + specular_lobe) * diffuse_rgb; }
+    return diffuse_lobe * diffuse_rgb + specular_lobe * specular_rgb;
+}
+
 // The clustered light loop, stopped at `MAX_LIGHTS`. Fitted emitters (kind 4) never reach a Mobile
 // frame (`emissive_lights` is 0 there) and are skipped if a host turned them on.
 fn local_lights(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, pix: vec2<f32>, view_z: f32, diffuse_color: vec3<f32>, f0: vec3<f32>, perceptual: f32, dfg: vec4<f32>) -> vec3<f32> {
@@ -565,6 +680,60 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, pix: vec2<f32>, vi
         // the nadir. Whole kinds (every light without one) skip it, so those frames do not move.
         if (att > 0.0 && fract(lights[li].position_kind.w) > 0.0) {
             att *= regia::pbr::lighting::light_profile_relative(emitter_probes, regia::pbr::lighting::light_profile_code(lights[li].position_kind.w), lights[li].direction_radius.xyz, -ldir);
+        }
+        if (att <= 0.0) {
+            continue;
+        }
+        // A sphere through the LTC tables (`LightSourceLtc`, ADR-2592): a negative `cone_shadow.w` is
+        // the radius with its sign flipped. The falloff is the tracer's physical one, not the punctual
+        // 1 m knee. Under `LTC_SPHERE_MIN_TAN` the 12-gon is f32 noise, so the representative point
+        // shades it with that same falloff. A custom polynomial (`polynomial.w > 0`) keeps the punctual
+        // path below, as the desktop forward does.
+        if (lights[li].cone_shadow.w < 0.0 && lights[li].polynomial.w <= 0.0) {
+            let sphere_r = -lights[li].cone_shadow.w;
+            let unsoftened = att * (dist * dist + max(1.0, sphere_r * sphere_r));
+            var sphere_shadow = 1.0;
+#ifdef FORWARD_LITE_HIGH
+            let sphere_tile_f = lights[li].cone_shadow.z;
+            if (sphere_tile_f >= 0.0) {
+                var sphere_tile = u32(sphere_tile_f + 0.5);
+                if (kind == 1u) {
+                    sphere_tile = sphere_tile + cube_face(world - lp);
+                }
+                sphere_shadow = atlas_visibility(sphere_tile, world, n, ldir);
+                if (sphere_shadow <= 0.0) {
+                    continue;
+                }
+            }
+#endif
+            let no_v = max(dot(n, v), 1e-5);
+            // Wide enough for the 12-gon: the whole sphere below the horizon contributes nothing.
+            // A smaller sphere keeps the punctual gate (centre n·l) on the representative point.
+            if (sphere_r >= LTC_SPHERE_MIN_TAN * dist) {
+                if (dot(n, to_light) <= -sphere_r) {
+                    continue;
+                }
+                let scale = lights[li].color_intensity.w * unsoftened * sphere_shadow
+                    / (regia::pbr::lighting::PI * sphere_r * sphere_r);
+                sum += lite_sphere_ltc(to_light, sphere_r, n, v, no_v, diffuse_color, f0, perceptual, dfg, lights[li].color_intensity.rgb, lights[li].specular_cone.rgb) * scale;
+                continue;
+            }
+            let nol_c = dot(n, ldir);
+            if (nol_c <= 0.0) {
+                continue;
+            }
+            let rough = max(perceptual * perceptual, regia::pbr::lighting::MIN_ALPHA);
+            let refl = reflect(-v, n);
+            let l_spec = regia::pbr::lighting::sphere_light_dir(to_light, refl, sphere_r, rough);
+            let nol_s = max(dot(n, l_spec), 0.0);
+            let h = normalize(l_spec + v);
+            let hc = normalize(ldir + v);
+            let spec_cos = nol_s / max(nol_c, 1e-4);
+            let gain = regia::pbr::lighting::sphere_light_gain(rough, sphere_r, to_light, refl, max(dot(n, h), 0.0), max(dot(n, hc), 0.0), spec_cos);
+            let phys = unsoftened / max(dist * dist, 1e-8);
+            sum += lite_brdf_sphere_point(n, v, l_spec, ldir, diffuse_color, f0, perceptual, dfg, lights[li].color_intensity.rgb, lights[li].specular_cone.rgb, gain)
+                * (lights[li].color_intensity.w * phys * sphere_shadow * nol_c);
+            continue;
         }
         let nol = dot(n, ldir);
         if (att <= 0.0 || nol <= 0.0) {
@@ -652,6 +821,30 @@ fn lite_weather_inscatter(view_dir: vec3<f32>) -> vec3<f32> {
 #endif
 
 // A blue → cyan → green → yellow → red ramp over t in [0, 1]: `lab_forward.wgsl`'s
+// Exact IEC 61966-2-1 linear-to-sRGB transfer for direct-LDR matcap output (ADR-15975).
+fn lite_matcap_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = clamped * 12.92;
+    let hi = 1.055 * pow(max(clamped, vec3<f32>(1e-10)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return clamp(select(hi, lo, clamped <= vec3<f32>(0.0031308)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Material-capture shading on the lite forward path (Sloan et al. 2001, ADR-15975).
+fn lite_matcap_display_color(world_n: vec3<f32>) -> vec3<f32> {
+    let view_n = normalize((frame.view * vec4<f32>(world_n, 0.0)).xyz);
+    let uv = clamp(
+        vec2<f32>(view_n.x * 0.5 + 0.5, -view_n.y * 0.5 + 0.5),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let sample_lin = textureSampleLevel(irradiance_tex, ibl_samp, uv, 0.0).rgb;
+#ifdef skip_srgb_encode
+    return sample_lin;
+#else
+    return lite_matcap_linear_to_srgb(sample_lin);
+#endif
+}
+
 // `debug_view_heat` (ADR-7211).
 fn lite_view_heat(t_in: f32) -> vec3<f32> {
     let t = clamp(t_in, 0.0, 1.0);
@@ -757,12 +950,17 @@ fn lite_media(scene_color_in: vec3<f32>, world_position: vec3<f32>) -> vec3<f32>
     }
     let extinction_only = u32(material.alpha.x + 0.5) == 4u;
     if (extinction_only) {
-        var transmittance = 1.0 - regia::fog::fog_factor(length(world_position - frame.camera_pos.xyz), world_position.y, frame.fog_params);
-        if (frame.fog_color.a > 0.5 && frame.fog_params.w > 0.5) {
-            // `fog_transmittance` honors the linear band (ADR-11644).
-            transmittance = regia::aerial::fog_transmittance(frame.camera_pos.xyz, world_position, frame.fog_params);
+        let dist = length(world_position - frame.camera_pos.xyz);
+        if (regia::fog::fog_is_underwater(frame.fog_params)) {
+            scene_color *= regia::fog::underwater_transmittance(dist, frame.fog_params);
+        } else {
+            var transmittance = 1.0 - regia::fog::fog_factor(dist, world_position.y, frame.fog_params);
+            if (frame.fog_color.a > 0.5 && frame.fog_params.w > 0.5) {
+                // `fog_transmittance` honors the linear band (ADR-11644).
+                transmittance = regia::aerial::fog_transmittance(frame.camera_pos.xyz, world_position, frame.fog_params);
+            }
+            scene_color *= transmittance;
         }
-        scene_color *= transmittance;
     } else if (frame.fog_color.a > 0.5) {
         let fog_tint = frame.fog_color.rgb / max(regia::utils::luminance(frame.fog_color.rgb), 1e-3);
         scene_color = regia::aerial::apply_aerial(
@@ -788,6 +986,31 @@ fn lite_media(scene_color_in: vec3<f32>, world_position: vec3<f32>) -> vec3<f32>
 #ifdef LITE_SURFACE_WEATHER
     // The falling rain or snow's own constant extinction (spec 99 § 3.2), with the fog's color.
     if (frame.weather2.w > 0.0) {
+        scene_color = regia::forward::surface_weather::weather_extinction(
+            scene_color,
+            length(world_position - frame.camera_pos.xyz),
+            frame.weather2.w,
+            select(lite_weather_inscatter(normalize(world_position - frame.camera_pos.xyz)), vec3<f32>(0.0), extinction_only),
+        );
+    }
+#endif
+    return scene_color;
+}
+
+// Lit callers. fog_color.a < 0 is authored fog the outdoor composite applies, so this
+// skips aerial and flat fog. Weather extinction still runs. UnlitFog calls lite_media.
+fn lite_lit_color(scene_color_in: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
+    if (frame.fog_color.a >= 0.0) {
+        return lite_media(scene_color_in, world_position);
+    }
+    var scene_color = scene_color_in;
+    let media_on = (u32(material.alpha.z + 0.5) & MATERIAL_NO_FOG) == 0u;
+    if (!media_on) {
+        return scene_color;
+    }
+#ifdef LITE_SURFACE_WEATHER
+    if (frame.weather2.w > 0.0) {
+        let extinction_only = u32(material.alpha.x + 0.5) == 4u;
         scene_color = regia::forward::surface_weather::weather_extinction(
             scene_color,
             length(world_position - frame.camera_pos.xyz),
@@ -1030,22 +1253,74 @@ fn lite_shadow_view_color(code: u32, world: vec3<f32>, pix: vec2<f32>, view_z: f
 }
 #endif
 
+fn mobile_multi_tile_fallback(slot: u32) -> vec4<f32> {
+    if (slot == 1u) {
+        return vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
+
+fn mobile_is_multi_tile(slot: u32) -> bool {
+    let cols = material.uv_tile.x;
+    let rows = material.uv_tile.y;
+    let mask = u32(material.uv_tile.z + 0.5);
+    return cols > 0.0 && rows > 0.0 && ((mask >> slot) & 1u) != 0u;
+}
+
+// Maps `uv` into a packed multi-tile atlas of `tex_size` texels (ADR-16593): the atlas UV in `xy`,
+// and `z` 1 inside the grid, 0 outside. The caller samples, because an element of `texture_table`
+// passed to a function stays a SPIR-V image parameter, which drivers fail to compile.
+fn mobile_multi_tile_uv(tex_size: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let grid = max(material.uv_tile.xy, vec2<f32>(1.0));
+    let tile = floor(uv);
+    let in_bounds = tile.x >= 0.0 && tile.x < grid.x && tile.y >= 0.0 && tile.y < grid.y;
+    let cell_px = max(tex_size / grid, vec2<f32>(1.0));
+    let inset = vec2<f32>(0.5) / cell_px;
+    let clamped_local = clamp(uv - tile, inset, vec2<f32>(1.0) - inset);
+    let safe_tile = clamp(tile, vec2<f32>(0.0), grid - vec2<f32>(1.0));
+    return vec3<f32>((safe_tile + clamped_local) / grid, select(0.0, 1.0, in_bounds));
+}
+
+#ifdef TEXTURE_TABLE
+fn mobile_sample_slot(slot: u32, uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> vec4<f32> {
+    if (mobile_is_multi_tile(slot)) {
+        let grid = max(material.uv_tile.xy, vec2<f32>(1.0));
+        let at = mobile_multi_tile_uv(vec2<f32>(textureDimensions(texture_table[table_index(slot)], 0)), uv);
+        let sampled = textureSampleGrad(texture_table[table_index(slot)], tex_samp, at.xy, uv_dx / grid, uv_dy / grid);
+        return select(mobile_multi_tile_fallback(slot), sampled, at.z > 0.5);
+    }
+    return table_sample(slot, uv);
+}
+#else
+fn mobile_sample_slot_tex(t: texture_2d<f32>, slot: u32, uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> vec4<f32> {
+    if (mobile_is_multi_tile(slot)) {
+        let grid = max(material.uv_tile.xy, vec2<f32>(1.0));
+        let at = mobile_multi_tile_uv(vec2<f32>(textureDimensions(t, 0)), uv);
+        let sampled = textureSampleGrad(t, tex_samp, at.xy, uv_dx / grid, uv_dy / grid);
+        return select(mobile_multi_tile_fallback(slot), sampled, at.z > 0.5);
+    }
+    return textureSample(t, tex_samp, uv);
+}
+#endif
+
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // Every implicit derivative (the material samples) comes before the `discard` (ADR-265).
+    let uv_dx = dpdx(in.uv);
+    let uv_dy = dpdy(in.uv);
 #ifdef TEXTURE_TABLE
-    let alb = table_sample(0u, in.uv);
-    let orm = table_sample(2u, in.uv);
+    let alb = mobile_sample_slot(0u, in.uv, uv_dx, uv_dy);
+    let orm = mobile_sample_slot(2u, in.uv, uv_dx, uv_dy);
 #else
-    let alb = textureSample(albedo_tex, tex_samp, in.uv);
-    let orm = textureSample(occlusion_tex, tex_samp, in.uv);
+    let alb = mobile_sample_slot_tex(albedo_tex, 0u, in.uv, uv_dx, uv_dy);
+    let orm = mobile_sample_slot_tex(occlusion_tex, 2u, in.uv, uv_dx, uv_dy);
 #endif
     var emissive = vec3<f32>(0.0);
     if (material.emissive.w > 0.0) {
 #ifdef TEXTURE_TABLE
-        let e = table_sample(3u, in.uv).rgb;
+        let e = mobile_sample_slot(3u, in.uv, uv_dx, uv_dy).rgb;
 #else
-        let e = textureSample(emissive_tex, tex_samp, in.uv).rgb;
+        let e = mobile_sample_slot_tex(emissive_tex, 3u, in.uv, uv_dx, uv_dy).rgb;
 #endif
         emissive = material.emissive.rgb * material.emissive.w * e;
     }
@@ -1059,9 +1334,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let normal_scale = material.factors.z;
     if (normal_scale > 0.0) {
 #ifdef TEXTURE_TABLE
-        let ts = decode_normal_sample(table_sample(1u, in.uv));
+        let ts = decode_normal_sample(mobile_sample_slot(1u, in.uv, uv_dx, uv_dy));
 #else
-        let ts = decode_normal_sample(textureSample(normal_tex, tex_samp, in.uv));
+        let ts = decode_normal_sample(mobile_sample_slot_tex(normal_tex, 1u, in.uv, uv_dx, uv_dy));
 #endif
         let t_front = normalize(in.world_tangent.xyz);
         let b = cross(n, t_front) * in.world_tangent.w;
@@ -1076,6 +1351,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
     let tint = override_tint(in.overrides);
     var base = alb.rgb * material.base_color.rgb * in.color.rgb * tint.rgb;
+    // Same rank-one map as lab_forward.wgsl. This shader has no hair_on(); hair_b.w > 0.5 is hair.
+    if (material.hair_c.w > 0.5 && material.hair_b.w <= 0.5) {
+        let season_w = dot(material.hair_e.xyz, base);
+        base = material.hair_d.w * max(base + material.hair_d.xyz * season_w, vec3<f32>(0.0));
+    }
     // Per-vertex occlusion (`alpha.w` bit 1, ADR-1512): the vertex alpha is a factor on the
     // indirect light, not an opacity.
     let alpha_flags = u32(material.alpha.w + 0.5);
@@ -1087,6 +1367,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         discard;
     }
 #endif
+    // Material-capture viewport mode (code 16, ADR-15975): shade directly from view-space normal
+    // (including normal maps) and bypass unlit, emission, weather, lighting, fog and tonemap.
+    if (u32(frame.view_mode.x + 0.5) == 16u) {
+        return vec4<f32>(lite_matcap_display_color(n), 1.0);
+    }
     // Unlit (`alpha.z` bit 0, or a render override): display-referred, as the lab shader.
     if (((u32(material.alpha.z + 0.5) & 1u) != 0u) || (in.overrides.y & 3u) == 3u) {
         // `UnlitFog` fogs the unlit color (`lite_media` leaves a fog-off material as it is).
@@ -1105,7 +1390,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // exposed like a lit surface's colour. Debug views continue to their shared override below.
     // The branch is uniform per draw.
     if ((u32(material.shading.x + 0.5) == MODEL_EMISSIVE) & (u32(frame.view_mode.x + 0.5) == 0u)) {
-        return lite_output(lite_media(emissive + lite_override_glow(in.overrides), in.world_position), 1.0);
+        return lite_output(lite_lit_color(emissive + lite_override_glow(in.overrides), in.world_position), 1.0);
     }
     // A packed ORM (`alpha.w` bit 0): G and B scale the glTF roughness and metallic factors.
     let mr_scale = select(vec2<f32>(1.0), orm.gb, (alpha_flags & 1u) != 0u);
@@ -1114,16 +1399,27 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     var perceptual = max(regia::utils::saturate(material.factors.y * mr_scale.x), 0.045);
 #ifdef LITE_SURFACE_WEATHER
     // Surface weather (spec 99 § 6.5), the lab shader's rule after the surface and before
-    // lighting. Still behind the lab's uniform branch: an extinction-only frame skips it.
-    if (frame.weather.x + frame.weather.y + frame.weather.z > 0.0) {
+    // lighting. Still behind the lab's branch: an extinction-only frame skips it.
+    // An object still wet from the water it was in (spec 99 § 18.6) runs it too, with the larger
+    // of its own wetness and the weather's; a roof does not dry it, so the exposure is folded
+    // into the weather's terms here.
+    let object_wet = override_wetness(in.overrides);
+    if (frame.weather.x + frame.weather.y + frame.weather.z > 0.0 || object_wet > 0.0) {
+        var weather = frame.weather;
+        var exposure = lite_precip_exposure(in.world_position, n_geo);
+        if (object_wet > 0.0) {
+            weather = vec4<f32>(max(weather.x * exposure, object_wet), weather.yz * exposure, weather.w);
+            exposure = 1.0;
+        }
         let weathered = regia::forward::surface_weather::weather_apply(
             regia::forward::surface_weather::WeatherSurface(base, perceptual, metallic, n),
             n_geo,
+            n.y,
             in.world_position,
-            frame.weather,
+            weather,
             frame.weather2.x,
             lite_weather_response(perceptual, metallic),
-            lite_precip_exposure(in.world_position, n_geo),
+            exposure,
             0.0,
         );
         base = weathered.albedo;
@@ -1151,9 +1447,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let no_v = clamp(dot(n, v), 1e-5, 1.0);
     let dfg = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0);
 #ifdef BRDF_ENERGY_COMPENSATED
-    // `BrdfEnergy::Compensated` (ADR-2632), the lite form: every diffuse term takes the share the
-    // specular layer leaves toward the eye, 1 − (F0·scale + bias) from the analytic split-sum fit
-    // (no table fetch, no per-light cost). Not reciprocal, unlike the lab shader's coupling.
+    // `BrdfEnergy::Compensated` (ADR-2632), the lite form. Image lights stay weighted by the view
+    // leave, 1 − (F0·scale + bias) from the analytic split-sum fit. A direct light evaluates that
+    // fit at both cosines and keeps the minimum, which equals the view leave when the cosines
+    // match (ADR-15816). The floor, the flat ambient and an interior lightmap keep the whole diffuse.
     let f0 = mix(vec3<f32>(select(0.04, material.pom.w, material.pom.w > 0.0)), base, vec3<f32>(metallic));
     let lite_es = env_brdf_approx(perceptual, no_v);
     let diffuse_color = base * (1.0 - metallic)
@@ -1312,7 +1609,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
 #endif
 
-    var scene_color = lite_media(lit + emissive + lite_override_glow(in.overrides), in.world_position);
+    var scene_color = lite_lit_color(lit + emissive + lite_override_glow(in.overrides), in.world_position);
     // Debug view modes (ADR-7254): the lab shader's display-referred colour over the exposure the
     // frame applies, so it reads the same in any scene. Lit frames (code 0) skip it.
     let view_code = u32(frame.view_mode.x + 0.5);

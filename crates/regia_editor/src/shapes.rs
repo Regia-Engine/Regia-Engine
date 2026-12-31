@@ -71,7 +71,7 @@ pub fn create_shape_at(world: &mut World, kind: &str, at: Option<Vec3>) -> Resul
     )
     .and_then(|command| command.with_component(world, &Primitive::new(shape)))
     .map_err(|e| e.to_string())?;
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -782,7 +782,7 @@ fn spawn_and_select(
     guid: Guid,
     kind: &str,
 ) -> Result<Entity, String> {
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
     let entity = world
         .query::<(Entity, &EntityGuid)>()

@@ -104,9 +104,11 @@ pub struct ServerArgs {
     /// Also start this many offscreen clients that join on loopback.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=64))]
     pub clients: u32,
-    /// Start the agent protocol server in the server process (dev builds only).
-    #[arg(long, default_value_t = false)]
-    pub agent: bool,
+    /// Start the agent protocol server in the server process (dev builds only). With `=PORT` it
+    /// listens on that loopback port (0 takes any free one) and prints one
+    /// `regia-agent-listening {…}` line on stdout.
+    #[arg(long, value_name = "PORT", require_equals = true)]
+    pub agent: Option<Option<u16>>,
     /// A server tool instead of the dev loop (`regia server results`).
     #[command(subcommand)]
     pub action: Option<crate::commands::server_results::ServerAction>,
@@ -174,7 +176,7 @@ fn forward_server_stdout(out: impl std::io::Read, join: &std::sync::mpsc::Sender
         if !sent && let Some(found) = parse_join_line(&line) {
             sent = join.send(found).is_ok();
         }
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = regia_cli::console::stdout();
         let _ = writeln!(stdout, "{line}");
         let _ = stdout.flush();
     }
@@ -194,7 +196,7 @@ fn client_build_args(package: &str, engine: &str) -> Vec<String> {
 /// The server's own arguments: always a relay inside the dev server, so it prints a join code.
 #[cfg(test)]
 fn server_process_args(args: &ServerArgs, level: Option<&str>) -> Vec<String> {
-    dev_server::server_args(level, args.port, args.agent)
+    dev_server::server_args(level, args.port, args.agent.is_some())
 }
 
 /// A client process: offscreen, audio off, joined to `addr` (or by `join`: the code and the relay),
@@ -207,20 +209,25 @@ fn client_command(
     index: u32,
     manifest: &Path,
 ) -> Command {
-    dev_server::client_command(&ClientSpec {
+    let mut client = dev_server::client_command(&ClientSpec {
         binary,
         project,
         addr,
         join,
         index,
         manifest,
-    })
+    });
+    // A port named in this environment is the server's.
+    client.env_remove(regia_agent::transport::AGENT_PORT_ENV);
+    client
 }
 
 /// Runs `cargo` with `args` in `workspace`.
 fn cargo(workspace: &Path, args: &[String]) -> Result<()> {
     crate::process::run(
-        Command::new("cargo").args(args).current_dir(workspace),
+        regia_core::program::command("cargo")
+            .args(args)
+            .current_dir(workspace),
         "install Rust with cargo (https://rustup.rs) and run `regia doctor`",
     )
 }
@@ -303,7 +310,7 @@ fn wait_forwarding(server: &mut Child) -> Result<ExitStatus> {
             return Ok(status);
         }
         if stop.swap(false, Ordering::SeqCst) {
-            let _ = Command::new("kill")
+            let _ = regia_core::program::command("kill")
                 .args(["-TERM", &server.id().to_string()])
                 .status();
         }
@@ -385,8 +392,8 @@ pub fn run(args: &ServerArgs) -> Result<()> {
     let workspace = cargo_workspace_root(&project)?;
     let engine = crate::commands::run::engine_dependency_key_of(&project);
     let server_build = match &split {
-        Some(_) => split_build_args(&target.package, &engine, args.agent),
-        None => server_build_args(&target.package, &engine, args.agent),
+        Some(_) => split_build_args(&target.package, &engine, args.agent.is_some()),
+        None => server_build_args(&target.package, &engine, args.agent.is_some()),
     };
     cargo(&workspace, &server_build)?;
     // Not next to `content/`: a binary beside that directory reads paks, and this one the dev cache.
@@ -421,8 +428,11 @@ pub fn run(args: &ServerArgs) -> Result<()> {
         server_dir: &dir,
         level: level.as_deref(),
         port: args.port,
-        agent: args.agent,
+        agent: args.agent.is_some(),
     });
+    if let Some(Some(port)) = args.agent {
+        server.env(regia_agent::transport::AGENT_PORT_ENV, port.to_string());
+    }
     eprintln!(
         "regia server: running {} (server directory {})",
         server_bin.display(),
@@ -436,9 +446,13 @@ pub fn run(args: &ServerArgs) -> Result<()> {
     // The server's stdout passes through; its join code line is also handed to the clients.
     let (join_tx, join_rx) = std::sync::mpsc::channel();
     if let Some(out) = server.stdout.take() {
+        let console = regia_cli::console::current();
         let forward = std::thread::Builder::new()
             .name("server-stdout".into())
-            .spawn(move || forward_server_stdout(out, &join_tx));
+            .spawn(move || {
+                let _console = console.enter();
+                forward_server_stdout(out, &join_tx);
+            });
         if let Err(err) = forward {
             eprintln!("regia server: cannot read the server's output: {err}");
         }
@@ -524,7 +538,7 @@ mod tests {
             level: level.map(Into::into),
             port,
             clients: 0,
-            agent,
+            agent: agent.then_some(None),
             action: None,
         }
     }
@@ -544,6 +558,28 @@ mod tests {
     fn the_client_build_keeps_the_game_defaults_and_adds_net() {
         let line = client_build_args("demo", "engine").join(" ");
         assert_eq!(line, "build -p demo --features engine/net");
+    }
+
+    /// `--agent=PORT` names the port; the argument after a bare `--agent` is not taken for one.
+    #[test]
+    fn the_agent_flag_takes_a_port_only_after_an_equals_sign() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            server: ServerArgs,
+        }
+        let agent = |args: &[&str]| {
+            let args = ["regia"].iter().chain(args);
+            <Cli as clap::Parser>::try_parse_from(args).map(|cli| cli.server.agent)
+        };
+        assert_eq!(agent(&[]).expect("no flag"), None);
+        assert_eq!(agent(&["--agent"]).expect("bare"), Some(None));
+        assert_eq!(agent(&["--agent", "--clients", "2"]).expect("bare"), Some(None));
+        assert_eq!(agent(&["--agent=0"]).expect("any"), Some(Some(0)));
+        assert_eq!(agent(&["--agent=7001"]).expect("named"), Some(Some(7001)));
+        for bad in [&["--agent=70000"][..], &["--agent=x"], &["--agent", "7001"]] {
+            assert!(agent(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

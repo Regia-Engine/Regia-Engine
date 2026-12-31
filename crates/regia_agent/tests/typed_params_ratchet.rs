@@ -5,7 +5,7 @@
 //! silently used the default. Handlers read optional parameters through `crate::params`
 //! (`opt_str`, `opt_bool`, `opt_u64`, `opt_i64`, `opt_f64`, `opt_array`, `opt_object`), which answer
 //! `invalid_params` with `data.param` and `data.expected`. This test scans the non-test code of
-//! `src/**/*.rs` for the chain and fails on any site that is not in [`ALLOWED`]. The count per file
+//! `src/**/*.rs` here and in the `regia_agent_*` crates for the chain and fails on any site that is not in [`ALLOWED`]. The count per file
 //! must match exactly, so a fixed site also has to leave the list.
 //!
 //! A chain followed directly by `.ok_or`/`.ok_or_else` is a required read (absent and wrong-typed
@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// `(file under src/, number of sites, why the chain is correct there)`.
+/// `(file under one of the src/ folders, number of sites, why the chain is correct there)`.
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "build_game.rs",
@@ -23,8 +23,43 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "safety.rs",
+        4,
+        "`audit_targets` summarizes any call's `entity`, `entities` and path parameters for its audit row (KI-ED-119): a wrong-typed field names no target there, and the method's own handler validates it (ADR-11459); the fourth copies `ignore_check: true` into that row, and `editor.play` refuses a non-boolean",
+    ),
+    (
+        "audit_gate.rs",
+        1,
+        "compares `action` with `staged_preview` to drop the audit row of a preview: a wrong type is not a preview, so the row is written, and the method's own handler validates it",
+    ),
+    (
+        "diag_push.rs",
+        7,
+        "reads the log and diagnostics documents this process composed and the child's `accepts` line, whose wrong types classify as not accepted or invalid; none is a request parameter",
+    ),
+    (
+        "foliage_blowdown.rs",
         3,
-        "`audit_targets` summarizes any call's `entity`, `entities` and path parameters for its audit row (KI-ED-119): a wrong-typed field names no target there, and the method's own handler validates it (ADR-11459)",
+        "`kind`, `id` and the ranged numbers of `req_f32_range` are required: a miss or a wrong type is refused with `bad`",
+    ),
+    (
+        "hull_water.rs",
+        1,
+        "`hulls` is required: a miss or a wrong type is refused through the `let .. else` with `bad_mesh`",
+    ),
+    (
+        "profiler_advise.rs",
+        9,
+        "reads the advise report and the causes this module built (`cause_lines`, pass evidence, the suggested change's `method`), not request parameters",
+    ),
+    (
+        "write_check.rs",
+        26,
+        "reads the parameters and the answer of a write whose handler already returned `Ok`, to find the entities it touched: a value of the wrong type names none, and the check never fails the write",
+    ),
+    (
+        "presenter.rs",
+        2,
+        "`corner.at` is required: a miss or a wrong type is refused through `ok_or_else(bad_params)`; `reason_of` reads the caption's `reason` of any held call, and the dispatcher refuses a wrong type when the call runs",
     ),
     (
         "runtime.rs",
@@ -43,8 +78,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "dispatch.rs",
-        12,
-        "the edit-gate flags `dry_run` / `applied` (the method handlers validate `dry_run` themselves) and the audit summary text of each authored change, which only describes the call",
+        16,
+        "the edit-gate flags `dry_run` / `applied` (the method handlers validate `dry_run` themselves), the audit summary text of each authored change, which only describes the call, and the `verify` route of `profiler.advise`, whose handler refuses a non-boolean on the other route, and the `staged` flag of the reply this process composed, which names the audit outcome",
     ),
     (
         "loading.rs",
@@ -162,6 +197,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "`tiles[i].sockets` is refused through `ok_or_else(bad)` unless it is four strings; `tiles_have_sockets` only picks the model kind and the tile reader refuses a wrong-typed `tiles`",
     ),
     (
+        "mcp_content.rs",
+        9,
+        "reads the answer of an image tool that already returned `Ok` (the base64 keys, sizes and scores of its caption), not request parameters",
+    ),
+    (
         "ragdoll_active.rs",
         1,
         "`impulse` is required: a miss, a wrong type or a bad length is refused through `ok_or_else(invalid)`",
@@ -261,7 +301,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
 /// Files under `src/` that read every parameter, required ones too, through `crate::params`, so a
 /// wrong-typed value is refused naming `data.param` and `data.expected` (ADR-2622, ADR-10129). Any
 /// `.get(k).and_then(Value::as_*)` chain in them fails, the `.ok_or` form included.
-const STRICT: &[&str] = &["locomotion.rs"];
+const STRICT: &[&str] = &["../../regia_agent_sim/src/locomotion.rs"];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(read) = std::fs::read_dir(dir) else { return };
@@ -360,8 +400,15 @@ fn scan(text: &str, required_too: bool) -> Vec<usize> {
 #[test]
 fn optional_parameters_are_read_through_typed_helpers() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let siblings = ["content", "core", "play", "render", "sim", "world"]
+        .map(|area| Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../regia_agent_{area}/src")));
     let mut files = Vec::new();
     rs_files(&src, &mut files);
+    for sibling in &siblings {
+        let before = files.len();
+        rs_files(sibling, &mut files);
+        assert!(files.len() > before, "no source file under {}", sibling.display());
+    }
     assert!(
         files.len() > 100,
         "found only {} source files under {}",
@@ -373,6 +420,8 @@ fn optional_parameters_are_read_through_typed_helpers() {
     for file in files {
         let rel = file
             .strip_prefix(&src)
+            .ok()
+            .or_else(|| siblings.iter().find_map(|dir| file.strip_prefix(dir).ok()))
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");

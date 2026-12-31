@@ -84,10 +84,7 @@ pub fn conversation_panel(ui: &mut egui::Ui, world: &mut World) {
     if !world.contains_resource::<ConvEditor>() {
         world.init_resource::<ConvEditor>();
     }
-    let (undo, redo) = world
-        .get_resource::<crate::command::UndoStack>()
-        .map(|s| (s.next_undo(), s.next_redo()))
-        .unwrap_or_default();
+    let (undo, redo) = crate::command::next_in_panel(world, crate::shell::Panel::Conversation);
     let mut actions = Vec::new();
     world.resource_scope(|_world, mut editor: Mut<ConvEditor>| {
         draw(ui, &mut editor, (undo, redo), &mut actions);
@@ -114,11 +111,19 @@ fn perform(world: &mut World, action: Action) {
         }
         Action::Save => world.resource_mut::<ConvEditor>().save(None).map(|_| ()),
         Action::Undo => {
-            crate::command::undo_world(world);
+            crate::command::step_panel(
+                world,
+                crate::shell::Panel::Conversation,
+                crate::command::HistoryDirection::Undo,
+            );
             Ok(())
         }
         Action::Redo => {
-            crate::command::redo_world(world);
+            crate::command::step_panel(
+                world,
+                crate::shell::Panel::Conversation,
+                crate::command::HistoryDirection::Redo,
+            );
             Ok(())
         }
         Action::Edit(label, ops) => edit(world, &label, None, &ops).map_err(|e| e.to_string()),
@@ -164,7 +169,7 @@ fn draw(
     // Wraps in a narrow dock instead of cutting Redo off (ADR-8586).
     ui.horizontal_wrapped(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.path_field)
+            crate::controls::floor_singleline(ui, &mut editor.ui.path_field)
                 .hint_text(tr!(
                     "ed-conversation-panel-assets-conversations-conv-ron",
                     "assets/conversations/….conv.ron"
@@ -207,7 +212,7 @@ fn draw(
         }
         ui.separator();
         ui.label(tr!("ed-conversation-panel-search", "Search"));
-        ui.add(egui::TextEdit::singleline(&mut editor.search).desired_width(140.0));
+        ui.add(crate::controls::floor_singleline(ui, &mut editor.search).desired_width(140.0));
         let hits = editor.search(&editor.search);
         if !editor.search.trim().is_empty() {
             ui.weak(tr!(
@@ -216,7 +221,7 @@ fn draw(
                 len = hits.len()
             ));
             if let Some(&first) = hits.first()
-                && ui.small_button(tr!("ed-conversation-panel-go", "Go")).clicked()
+                && ui.add(crate::controls::floor_button(ui, tr!("ed-conversation-panel-go", "Go"))).clicked()
             {
                 editor.ui.focus = Some(first);
                 actions.push(Action::Select(
@@ -834,7 +839,7 @@ fn field(ui: &mut egui::Ui, state: &mut PanelState, key: &str, current: &str, wi
         .fields
         .entry(key.to_string())
         .or_insert_with(|| current.to_string());
-    let response = ui.add(egui::TextEdit::singleline(buf).desired_width(width));
+    let response = ui.add(crate::controls::floor_singleline(ui, buf).desired_width(width));
     if response.lost_focus() && *buf != current {
         Some(buf.clone())
     } else {
@@ -883,9 +888,9 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
     ui.horizontal(|ui| {
         ui.strong(&node.id);
         if ui
-            .small_button(tr!(
-                "ed-conversation-panel-preview-from-here",
-                "Preview from here"
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-conversation-panel-preview-from-here", "Preview from here"),
             ))
             .clicked()
         {
@@ -893,7 +898,10 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
         }
         if editor.layout.pinned.get(index).copied().unwrap_or(false)
             && ui
-                .small_button(tr!("ed-conversation-panel-auto-place", "Auto place"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-conversation-panel-auto-place", "Auto place"),
+                ))
                 .clicked()
         {
             actions.push(Action::Move(node.id.clone(), None));
@@ -906,7 +914,14 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.weak(format!("#{s}"));
-                if s > 0 && ui.small_button(tr!("ed-conversation-panel-up", "Up")).clicked() {
+                if s > 0
+                    && ui
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-conversation-panel-up", "Up"),
+                        ))
+                        .clicked()
+                {
                     actions.push(Action::Edit(
                         "move step".into(),
                         vec![ConvOp::MoveStep { from: s, to: s - 1 }],
@@ -914,7 +929,10 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
                 }
                 if s + 1 < steps
                     && ui
-                        .small_button(tr!("ed-conversation-panel-down", "Down"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-conversation-panel-down", "Down"),
+                        ))
                         .clicked()
                 {
                     actions.push(Action::Edit(
@@ -923,7 +941,10 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
                     ));
                 }
                 if ui
-                    .small_button(tr!("ed-conversation-panel-delete", "Delete"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-conversation-panel-delete", "Delete"),
+                    ))
                     .clicked()
                 {
                     actions.push(Action::Edit(
@@ -935,12 +956,17 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
             match &step {
                 Step::Line(id) => {
                     let Some(line) = asset.line(id) else {
+                        let kib_status_color_1 =
+                            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, Color32::LIGHT_RED);
                         ui.colored_label(
-                            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, Color32::LIGHT_RED),
-                            tr!(
-                                "ed-conversation-panel-line-does-not-exist",
-                                "line `{ $id }` does not exist",
-                                id = id
+                            kib_status_color_1,
+                            crate::controls::status_line(
+                                crate::theme::Tone::Error,
+                                tr!(
+                                    "ed-conversation-panel-line-does-not-exist",
+                                    "line `{ $id }` does not exist",
+                                    id = id
+                                ),
                             ),
                         );
                         return;
@@ -1069,11 +1095,16 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
                         }
                     });
                     if options.is_empty() {
+                        let kib_status_color_2 =
+                            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, Color32::LIGHT_RED);
                         ui.colored_label(
-                            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, Color32::LIGHT_RED),
-                            tr!(
-                                "ed-conversation-panel-no-options-the-run-ends",
-                                "no options: the run ends here"
+                            kib_status_color_2,
+                            crate::controls::status_line(
+                                crate::theme::Tone::Error,
+                                tr!(
+                                    "ed-conversation-panel-no-options-the-run-ends",
+                                    "no options: the run ends here"
+                                ),
                             ),
                         );
                     }
@@ -1116,7 +1147,14 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
                                     }],
                                 ));
                             }
-                            if k > 0 && ui.small_button(tr!("ed-conversation-panel-up", "Up")).clicked() {
+                            if k > 0
+                                && ui
+                                    .add(crate::controls::floor_button(
+                                        ui,
+                                        tr!("ed-conversation-panel-up", "Up"),
+                                    ))
+                                    .clicked()
+                            {
                                 actions.push(Action::Edit(
                                     "move option".into(),
                                     vec![ConvOp::MoveOption {
@@ -1127,7 +1165,10 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
                                 ));
                             }
                             if ui
-                                .small_button(tr!("ed-conversation-panel-x", "x"))
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-conversation-panel-x", "x"),
+                                ))
                                 .on_hover_text(tr!(
                                     "ed-conversation-panel-delete-the-option",
                                     "Delete the option"
@@ -1142,7 +1183,10 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
                         });
                     }
                     if ui
-                        .small_button(tr!("ed-conversation-panel-add-option", "Add option"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-conversation-panel-add-option", "Add option"),
+                        ))
                         .clicked()
                     {
                         let goto = labels.first().cloned().unwrap_or_else(|| "end".into());
@@ -1182,22 +1226,25 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
     ));
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut st.new_line.0)
+            crate::controls::floor_singleline(ui, &mut st.new_line.0)
                 .hint_text(tr!("ed-conversation-panel-line-id", "line id"))
                 .desired_width(70.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut st.new_line.1)
+            crate::controls::floor_singleline(ui, &mut st.new_line.1)
                 .hint_text(tr!("ed-conversation-panel-speaker-2", "speaker"))
                 .desired_width(60.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut st.new_line.2)
+            crate::controls::floor_singleline(ui, &mut st.new_line.2)
                 .hint_text(tr!("ed-conversation-panel-text-key-2", "text key"))
                 .desired_width(90.0),
         );
         if ui
-            .small_button(tr!("ed-conversation-panel-line", "Line"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-conversation-panel-line", "Line"),
+            ))
             .clicked()
         {
             let (id, speaker, text) = std::mem::take(&mut st.new_line);
@@ -1214,7 +1261,7 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
     });
     ui.horizontal_wrapped(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut st.new_name)
+            crate::controls::floor_singleline(ui, &mut st.new_name)
                 .hint_text(tr!(
                     "ed-conversation-panel-label-event-condition",
                     "label / event / condition"
@@ -1224,7 +1271,7 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Ac
         let name = st.new_name.trim().to_string();
         let first_label = labels.first().cloned().unwrap_or_default();
         let mut add = |ui: &mut egui::Ui, title: &str, step: NewStep| {
-            if ui.small_button(title).clicked() {
+            if ui.add(crate::controls::floor_button(ui, title)).clicked() {
                 actions.push(Action::Edit(
                     format!("add {title}"),
                     vec![ConvOp::AddStep { step, at }],
@@ -1340,11 +1387,16 @@ fn preview_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Acti
     });
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.new_cond)
+            crate::controls::floor_singleline(ui, &mut editor.ui.new_cond)
                 .hint_text(tr!("ed-conversation-panel-condition", "condition"))
                 .desired_width(110.0),
         );
-        if ui.small_button(tr!("ed-conversation-panel-add", "Add")).clicked()
+        if ui
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-conversation-panel-add", "Add"),
+            ))
+            .clicked()
             && !editor.ui.new_cond.trim().is_empty()
         {
             let name = std::mem::take(&mut editor.ui.new_cond).trim().to_string();
@@ -1435,7 +1487,10 @@ fn preview_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Acti
     }
     if let Some(node) = preview.state.step().and_then(|s| editor.graph.node_of_step(s))
         && ui
-            .small_button(tr!("ed-conversation-panel-show-node", "Show node"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-conversation-panel-show-node", "Show node"),
+            ))
             .clicked()
     {
         editor.ui.focus = Some(node);

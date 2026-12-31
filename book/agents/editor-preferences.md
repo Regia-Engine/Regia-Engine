@@ -12,11 +12,20 @@ The editor keeps four kinds of settings, each with a panel and an agent surface:
 | Dock layout | `<project>/.regia/editor_layout.ron`, and the user's default in `<user config>/regia/editor_layout.ron` | View ▸ Save layout to project / Save layout as my default / Reset layout | `editor.layout_get`, `editor.layout_save`, `editor.layout_apply`, `editor.layout_reset` |
 | Project settings | `Regia.toml` (unknown keys kept), `config/input.ron` | Edit ▸ Project settings… | `editor.project_settings_get`, `editor.project_settings_set`, `editor.project_input_edit` |
 
-`<user config>` is `$REGIA_EDITOR_CONFIG_DIR` when set (the files live directly in it). On Windows it is `%APPDATA%`, then `%USERPROFILE%`, then the temp
-directory (`XDG_CONFIG_HOME`/`HOME` set by Git Bash/MSYS are ignored there). Elsewhere it is
-`$XDG_CONFIG_HOME`, then `$HOME/.config`, then `$APPDATA`, then `%USERPROFILE%`, then the temp directory. The editor
-appends `regia` to the base (so a temp fallback lands in `<temp>/regia`), and the table's `<user config>/regia/<file>`
-composes with either reading. The editor binary reads the files on its first frame and writes them when they change
+`<user config>` is `$REGIA_EDITOR_CONFIG_DIR` when set (the files live directly in it). On Windows it is `%APPDATA%`, then
+`%USERPROFILE%` (`XDG_CONFIG_HOME`/`HOME` set by Git Bash/MSYS are ignored there). Elsewhere it is
+`$XDG_CONFIG_HOME`, then `$HOME/.config`, then `$APPDATA`, then `%USERPROFILE%`. The editor appends `regia` to the base.
+
+When there is no such folder, nothing is written anywhere else: preferences, keymap, recent projects and favorites
+last for the session (ADR-16830). `read_only` in `editor.prefs_get` and `editor.keymap_get` then starts with one of
+two codes:
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `config_dir_unresolved` | None of the variables holds a full path | Set `REGIA_EDITOR_CONFIG_DIR` to a folder and start the editor again |
+| `config_dir_remote` | The variable that decides (the message names it) holds a network share, a device or a verbatim `\\?\` path | Set `REGIA_EDITOR_CONFIG_DIR` to a folder on this computer |
+
+The editor binary reads the files on its first frame and writes them when they change
 (atomic write: temp file, then rename). A world without
 `editor_prefs::EditorConfigPaths` keeps everything for the session, which is how tests stay hermetic.
 
@@ -24,12 +33,12 @@ composes with either reading. The editor binary reads the files on its first fra
 
 | Key | Kind | Default | Does |
 |---|---|---|---|
-| `appearance.theme` | choice `default`, `regia-dark`, `regia-light`, `high-contrast` | `default` | the editor's colors (same as `editor.set_theme { ui_theme }`; `high-contrast` is the editor's own AAA theme, [Editor theme](theme.md#high-contrast)) |
+| `appearance.theme` | choice `default`, `regia-dark`, `regia-light`, `high-contrast` | `default` | the editor's colors (same as `editor.set_theme { ui_theme }`; `high-contrast` is the editor's own AAA theme, [Editor theme](theme.md#high-contrast)). Unset, the OS high contrast setting picks `high-contrast` |
 | `appearance.ui_scale` | float 0.5 to 3.0 | 1.0 | zoom of the whole interface, on top of the display scale (pixels per point = display scale x this, ADR-8589) |
-| `appearance.text_scale` | float 0.8 to 2.0 | 1.0 | size of the editor's text, separate from the UI scale (egui text styles; spacing and icons keep their size) |
+| `appearance.text_scale` | float 0.8 to 2.0 | 1.0 | size of the editor's text, separate from the UI scale (egui text styles; spacing and icons keep their size). Unset, it follows the OS text size |
 | `appearance.language` | text (`system` or a language tag) | `system` | the editor's interface language; the Preferences panel shows it as a drop-down of the loaded languages; a change switches it live, and `--editor-language` and `REGIA_EDITOR_LANGUAGE` win over it at start-up ([Editor interface language](editor-language.md)) |
 | `appearance.language_test_locales` | bool | false | list the test locales `en-XA`, `en-XD` and `ar-XB` in the language picker ([Editor interface language](editor-language.md)) |
-| `appearance.reduced_motion` | bool | false | no overlay fades; the braille spinner is a static `…` and the progress block is parked ([Motion and density](#motion-and-density), ADR-8705) |
+| `appearance.reduced_motion` | bool | false | no overlay fades; the braille spinner is a static `…` and the progress block is parked ([Motion and density](#motion-and-density), ADR-8705). Unset, it follows the OS |
 | `appearance.density` | choice `compact`, `comfortable` | `compact` | control height: `compact` 24 points (the desktop default), `comfortable` 44 points ([Motion and density](#motion-and-density)) |
 | `appearance.tooltip_delay` | choice `short`, `normal`, `long`, `off` | `normal` | how long the pointer rests on a control before its tooltip shows: 0.25 s, 0.5 s, 1.5 s, or never; applies in the next frame ([Motion and density](#motion-and-density)) |
 | `appearance.overlay_blur` | bool | false | windows, menus, popups and tooltips show the editor behind them blurred through a translucent fill; off under `appearance.reduced_motion` ([Editor motion: backdrop blur](editor-motion.md#backdrop-blur), ADR-12879) |
@@ -103,24 +112,37 @@ composes with either reading. The editor binary reads the files on its first fra
 | `ui.floating_windows` | choice `os`, `in_window` | `os` on Linux and Windows, `in_window` elsewhere | where a floated panel goes: its own OS window, or a window inside the main editor window (single-window mode; [Floated panels and OS windows](editor-os-windows.md), ADR-7821) |
 | `vcs.lock_on_edit` | choice `ask`, `always`, `never` | `ask` | what the first edit of a lockable file (git LFS) does: ask whether to lock it, lock it, or nothing ([Revision control](revision-control.md#file-locks-git-lfs)) |
 | `vcs.lockable_read_only` | bool | false | show lockable files you do not lock with a read-only badge in the Content Browser |
+| `play.window_placement` | choice `remembered`, `centered`, `system` | `remembered` | where the play window opens: where it was last closed (centered when that spot is on no monitor now), centered on `play.window_monitor`, or wherever the window system puts it ([Window placement and always on top](pie-modes.md#window-placement-and-always-on-top)) |
+| `play.window_monitor` | int -1 to 31 | -1 | monitor a centered play window opens on, from 0; -1 (or a number past the last monitor) uses the editor window's |
+| `play.window_on_top` | bool | false | keep the play window above other windows while it is open; also applies to an open window |
+| `play.tab_on_play` | choice `none`, `viewport`, `output_log`, `outliner`, `inspector`, `content`, `net`, `problems` | `none` | dock tab brought forward when a play session starts ([The dock on play and stop](pie-modes.md#the-dock-on-play-and-stop)) |
+| `play.tab_on_stop` | choice as `play.tab_on_play` | `none` | dock tab brought forward when a play session ends |
+| `play.clear_log_on_play` | bool | false | empty the Output Log when a play session starts (the engine's log ring and file are untouched) |
 | `search.meaning.enabled` | bool | false | rank assets by a description in words: universal search's meaning group (`d:`) and `editor.meaning_search` ([Meaning search](meaning-search.md), ADR-13135); the local provider sends nothing anywhere |
 | `search.meaning.provider` | choice `local`, `command` | `local` | what turns descriptions and asset names into meaning: `local` runs on this machine; `command` runs the program in `search.meaning.command` ([The command provider](meaning-search.md#the-command-provider), ADR-13623). The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` |
 | `search.meaning.command` | text | empty | the program the `command` provider runs, with its arguments; it reads a JSON request of texts and writes one vector per text. The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` |
+| `graphics.backend` | choice `auto`, `vulkan`, `dx12`, `metal` | `auto` | the graphics API the editor window starts on, at the next start. A picked backend is never replaced on its own: when it fails, the editor names it, offers the next safer choice and stops; `regia-editor --graphics-backend <name>` wins for one launch ([Start-up report](startup.md#a-backend-the-user-picked), ADR-16870) |
 
-The defaults are the editor's behavior before preferences existed: without a file nothing changes. The first frame
+The theme, the text scale and reduced motion follow the OS accessibility settings until they are set, also while the
+editor runs. A set value wins, even when it is the default; a reset returns to the OS value
+([OS accessibility settings](ui-os-accessibility.md), ADR-16831).
+
+The other defaults are the editor's behavior before preferences existed: without a file nothing changes. The first frame
 applies only the settings that are not at their default; later frames apply the ones whose value changed. The
 Preferences window searches labels, keys and descriptions, shows a Reset button beside every changed row and a "Reset all
 to defaults" button.
 
-`editor.prefs_get { query? }` returns `{ query, count, prefs: [{ key, category, label, description, kind, value, default,
-is_default, changed, min, max, choices }], path, format_version, generation, saved, read_only, diagnostics, unknown_keys }`.
-Read-only.
+`editor.prefs_get { query? }` returns `{ query, count, prefs: [{ key, category, label, description, kind, value, effective,
+source, default, is_default, changed, min, max, choices }], path, format_version, generation, saved, read_only,
+diagnostics, unknown_keys }`. `value` is the stored value or the default, `effective` the value in force, and `source` where
+that comes from: `user`, `os` or `default`. Read-only.
 
 `editor.prefs_set { values }` sets several keys at once, all or nothing: if one value is refused, none changes. An integer
 is accepted for a float setting. Returns the `prefs_get` result plus `changed` (the keys whose value changed). Mutating;
 permission `edit_scene`.
 
-`editor.prefs_reset { keys? }` returns the named keys (or every key) to the default and adds `reset`. Mutating;
+`editor.prefs_reset { keys? }` returns the named keys (or every key) to the default (the OS value for the three keys
+that follow it) and adds `reset`. Mutating;
 permission `edit_scene`.
 
 `editor.prefs_panel { tab?, query? }` opens the Preferences tab on the next frame and sets which tab it shows
@@ -140,7 +162,7 @@ keys the search matches). Mutating; permission `edit_scene`.
 )
 ```
 
-Only values that differ from the defaults are stored. Reading: a file without `format_version` reads as version 1; a
+Only values that differ from the defaults are stored, and any value set for the three keys that follow the OS. Reading: a file without `format_version` reads as version 1; a
 newer version is refused and the file is left untouched (the editor then does not write it this session, `read_only`
 says why); keys this build does not know are kept and written back, so a newer editor's settings survive a save by an
 older one; a value of the wrong kind or out of range is dropped with a diagnostic and the default applies. Version 1 is
@@ -163,10 +185,10 @@ in `conflicts`: the user shortcut wins while it is bound, and the list says what
 be bound at all. Binding a chord that another command's user shortcut holds moves it (reported as `moved` /
 `moved_from`).
 
-`editor.keymap_get` returns `{ commands: [{ id, category, title, shortcut, default_shortcut, user }], conflicts: [{ keys,
+`editor.keymap_get` returns `{ commands: [{ id, category, title, shortcut, default_shortcut, user, mouse, mouse_scope }], conflicts: [{ keys,
 command, shadows }], path, format_version, saved, read_only, problems, unknown_commands }`. Read-only.
 
-`editor.keymap_bind { bindings: { id: "Ctrl+Shift+G" | null } }` sets or clears user shortcuts, all or nothing, and adds
+`editor.keymap_bind { bindings?: { id: "Ctrl+Shift+G" | null }, mouse?: { id: "Ctrl+MouseBack" | null } }` sets or clears user shortcuts, all or nothing, and adds
 `moved: [{ keys, from, to }]`. Mutating; permission `edit_scene`.
 
 `editor.keymap_import { path | text, mode?, dry_run? }` reads a keymap file (relative to the project, or an absolute
@@ -189,15 +211,17 @@ name must end in `keymap.ron` (`my.keymap.ron`), else `bad_path`, so an export n
 
 ```ron
 (
-    format_version: 1,
+    format_version: 2,
     bindings: { "view.toggle_grid": "Ctrl+G", "window.preferences": "Ctrl+Comma" },
+    mouse: { "view.frame_selection": "MouseMiddle" },
 )
 ```
 
 Chords are written `Ctrl+Alt+Shift+Key` (`Ctrl` is Cmd on macOS; key names are egui's: `K`, `F5`, `Space`, `Comma`).
 Reading keeps bindings of unknown command ids (`unknown_command` problem, written back), drops chords that do not parse
 (`bad_chord`) and Ctrl+Shift+P (`reserved`), and when two commands claim one chord keeps the first in id order
-(`duplicate`). Versioning is as for preferences.
+(`duplicate`). Mouse entries follow the same rules (`bad_mouse`, `held_command`). Version 1 has no `mouse` map and loads
+as is; the next save writes version 2 (`editor_keymap::keymap_migration_sources`).
 
 ## Layout
 
@@ -217,13 +241,22 @@ splits or more than 512 tabs is refused (`layout_invalid`).
 definition id (`starter/rename_with_prefix`). Restoring loads the definition into the tab where the file put it; a
 definition the project no longer has is dropped and listed in `dropped` (`editor.layout_get`), with a warning in the log.
 
+**Layout version 5** (ADR-15815). The same file also keeps, across a restart, the slot of each manually closed tab
+(`closed_tabs`; reopening puts the tab back in that leaf), the perspective grid plane and major interval (`grid`;
+absent restores XZ and 10), the motion-database editor window (`motion_db`, also the tab `utility:motion_db` beside
+Motion Matching while the window is open) and each pinned Inspector's rectangle, OS-window flag and open flag
+(`pinned_inspectors`). A rectangle that sat on a monitor this session does not have is moved onto the main window's
+monitor. A version 1 to 4 file still reads: no closed tabs, the built-in grid, the database window closed, and no
+pinned places. `regia upgrade-project` rewrites only `format_version`. A newer file is refused (`layout_newer`) and
+left untouched.
+
 **Floating windows** (ADR-2771). Windows torn off the dock are saved and restored: each is saved as one flat tab group
 (a window holding a split keeps all its panels as tabs) with its rectangle once it has been drawn (`rect`: x, y, width,
 height in points). Restoring applies the same normalization as the main surface (a panel is in one place only; a window
 left with no panel is dropped; at most 32 windows). A window that no longer fits the screen (a smaller monitor) is moved
 back on it and shrunk to fit, never below 160 by 100 points. `editor.layout_get` lists them under `layout.floating`.
 
-`editor.layout_get` returns `{ layout: { format_version, root, known_panels } | null, panels, source, dropped, added,
+`editor.layout_get` returns `{ layout: { format_version, root, known_panels, floating, instances, closed_tabs, grid, motion_db, pinned_inspectors } | null, panels, source, dropped, added,
 pending_requests, format_version, panel_regions, pixels_per_point, focused_widget }`; `source` is `default`, `project`, `user` or `session`; `layout` is `null` before the
 editor window drew its first frame. Read-only.
 
@@ -655,6 +688,10 @@ is not saved and is not on the undo stack.
 
 ## Shortcuts by key position
 
+This section covers `keymap.physical_keys`, which moves every shortcut and is off by default. Letter shortcuts without
+Ctrl or Cmd go by position on their own (`keymap.letter_positions`, on by default): see
+[Keyboard layouts, mouse shortcuts and object jump](keyboard-and-palette.md).
+
 ADR-13317. Code: `regia_editor::editor_keymap` (`PHYSICAL_KEYS_PREF`, `press_key`, `recorded_chord`, `press_fires`,
 `take_key_press`, `consume_chord`), `command_palette` (the dispatcher and F2 capture), `prefs_panel` (Set… and Press a
 key…).
@@ -669,22 +706,23 @@ With `keymap.physical_keys` on, a key press stands for the key at the same posit
 system reports that position from the key's scan code. Recording a shortcut (Set…, F2 in the palette, Press a key…)
 stores the position's key, and every keymap shortcut fires when the key at that position is pressed, so a binding made
 on an AZERTY keyboard (the key printed A, at the position of a US Q) is stored as `Q` and fires on the same key on a
-QWERTY keyboard. The keymap file keeps its shape. With the setting off (the default) shortcuts follow the characters
-the layout prints, as before. When the windowing system reports no position for a key, the printed key is used.
+QWERTY keyboard. The keymap file keeps its shape. With the setting off (the default) Ctrl and Cmd shortcuts follow the
+characters the layout prints, and plain letters follow `keymap.letter_positions`. When the windowing system reports no position for a key, the printed key is used.
 
 The primary modifier follows the platform without a setting: a chord's `Ctrl` is Ctrl on Linux and Windows and Cmd on
 macOS, and the file spells it `Ctrl` on every platform, so a keymap made on one platform fires on the same keys on the
 other.
 
-Panel-local keys that are not keymap commands (a text field's own editing keys, a canvas's built-in keys) follow the
-characters the layout prints.
+Panel-local keys that are not keymap commands (a text field's own editing keys, a canvas's built-in keys) are not
+moved by this setting; their plain letters follow `keymap.letter_positions`.
 
-`editor.keymap_match { press, position?, physical?, os? }` answers what a key press records and runs without a
+`editor.keymap_match { press, position?, physical?, letter_positions?, os? }` answers what a key press records and runs without a
 keyboard: `press` is the chord the layout produced (`"Ctrl+Shift+A"`), `position` the key at the same position on a US
 layout (`"Q"`), `physical` the setting to use (default: `keymap.physical_keys`) and `os` `"macos"` or `"other"`
 (`"linux"` and `"windows"` read as `"other"`; default: this machine), which decides whether the chord's `Ctrl` is held
-as Cmd or Ctrl. It returns `{ physical_keys, recorded, fires: [{ id, scope, user }] }`: the chord the shortcut editor
-would store, and every command the press runs in any scope. Read-only.
+as Cmd or Ctrl. It returns `{ physical_keys, letter_positions, recorded, label, fires: [{ id, scope, user }] }`: the
+chord the shortcut editor would store, the same chord with the key the user's layout prints, and every command the
+press runs in any scope. Read-only.
 
 ```json
 {"method": "editor.keymap_match", "params": {"press": "Ctrl+Shift+A", "position": "Q", "physical": true, "os": "macos"}}

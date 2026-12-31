@@ -14,32 +14,14 @@ const PENDING_GRAPH_TWIN_TAG: u64 = 0x7A1E_6D2B_0C94_53F1;
 pub(super) struct DrawListInputs<'a> {
     /// The frame's scene (meshes, eye, quality).
     pub(super) scene: &'a FrameScene<'a>,
+    /// The frame's modes and matrices.
+    pub(super) modes: &'a steps::modes::FrameModes,
     /// The frame renders into a texture view (`view_pass`), not the main view.
     pub(super) view_pass: bool,
-    /// The frame renders linear HDR (post or TAAU on).
-    pub(super) linear_hdr: bool,
-    /// The target is not sRGB: the forward pass encodes.
-    pub(super) encode_target: bool,
     /// The color format the passes render into.
     pub(super) color_format: wgpu::TextureFormat,
-    /// Instanced (storage-object) draws are on.
-    pub(super) gpu_objects: bool,
-    /// MSAA sample count before the per-frame fallbacks.
-    pub(super) samples_early: u32,
-    /// A shadow diagnostic frame.
-    pub(super) shadow_debug: bool,
-    /// Temporal AA/upscale is on.
-    pub(super) taau_on: bool,
     /// Output height in pixels.
     pub(super) height: u32,
-    /// Vertical field of view (radians).
-    pub(super) fov_y: f32,
-    /// The unjittered view frustum.
-    pub(super) frustum: &'a Frustum,
-    /// The view matrix.
-    pub(super) view: regia_core::glam::Mat4,
-    /// The unjittered view-projection (the masked occlusion cull's matrix, ADR-10072).
-    pub(super) unjittered_vp: regia_core::glam::Mat4,
     /// Per non-empty mesh: joint base, model, a folded one-joint rigid skin. Returned to the
     /// scratch lists here.
     pub(super) spans: Vec<scratch::SkinSpan>,
@@ -80,6 +62,7 @@ pub(super) struct DrawList {
 impl FrameRenderer {
     /// Builds the frame's draw list: graph pipeline sets, entries, draws, object uploads and
     /// the index lists. Also records the frame's draw stats and texture problems.
+    #[tracing::instrument(skip_all)]
     pub(super) fn build_draw_list(
         &mut self,
         device: &RenderDevice,
@@ -87,30 +70,36 @@ impl FrameRenderer {
         q: &crate::device::TrackedQueue,
         inputs: DrawListInputs<'_>,
     ) -> Result<DrawList, RenderError> {
+        let prepare = tracing::debug_span!("prepare_draws").entered();
         let DrawListInputs {
             scene,
+            modes,
             view_pass,
-            linear_hdr,
-            encode_target,
             color_format,
-            gpu_objects,
-            samples_early,
-            shadow_debug,
-            taau_on,
             height,
-            fov_y,
-            frustum,
-            view,
-            unjittered_vp,
             spans,
             rigid_skin_folded,
             now,
             sun_rt,
         } = inputs;
+        let &steps::modes::FrameModes {
+            linear_hdr,
+            encode_target,
+            gpu_objects,
+            samples_early,
+            taau_on,
+            fov_y,
+            view,
+            unjittered_vp,
+            ..
+        } = modes;
+        let shadow_debug = modes.direct_ldr();
+        let frustum = &modes.frustum;
         // ---- Material-graph pipeline sets for this target (`graph_pipelines`) ----
         self.graph_cache.poll();
         // The load budget's upload plan (ADR-7884): which missing meshes this frame uploads.
         self.plan_mesh_uploads(scene);
+        self.visit_memo.begin_frame();
         self.ensure_graph_layouts(d)?;
         let graph_target = crate::graph_pipelines::GraphTarget {
             format: color_format,
@@ -180,6 +169,9 @@ impl FrameRenderer {
         if (!view_pass && self.visbuffer.take_sets_changed()) || vis_shadow_state != self.vis_shadow_last {
             self.csm_valid = false;
             self.atlas_valid = false;
+            // The precipitation view keeps its depth on unpaged frames too, and no caster in
+            // its key stands for a set: drop the key.
+            self.weather.cached_key = None;
         }
         self.vis_shadow_last = vis_shadow_state;
         // Persistent `ShadowCast::Local` instances pick their cascades on the GPU from an eye
@@ -193,9 +185,7 @@ impl FrameRenderer {
             self.csm_valid = false;
         }
         self.vis_set_eye = Some(vis_set_eye.to_array());
-        // The previous frame's buffer, emptied. `reserve` grows it once; a steady scene fits.
-        let mut draws = self.scratch.draws.take();
-        draws.reserve(scene.meshes.len());
+        let settled = self.settle_visits(d, scene, now);
         // The texture table path (ADR-863): the mask-decal and glass variants are standard
         // pipelines over the record-only material layout, which a graph material's own group does
         // not fit, so graph draws go without them there. (Glass instances apply to standard
@@ -221,9 +211,39 @@ impl FrameRenderer {
         self.lightmap_forward
             .begin_frame(scene.quality.lightmap_tier, lightmap_lite);
         let any_lightmapped = self.lightmap_forward.active();
+        let any_scalar_overlays = !self.scalar_overlays.is_empty();
+        let any_overrides = !self.render_overrides.is_empty();
+        let any_unlit_fog = !self.unlit_fog.is_empty();
+        let any_wet_object = !self.object_wetness.is_empty();
+        let forward_trim = crate::shader_workarounds::sun_shadow_pcf_only();
+        let any_object_blur = self.object_blur_on(scene.post, taau_on, samples_early);
+        // Plain rigid draws patch last frame's `Draw` in place inside `scratch.draws`. A texture
+        // view does not reset the main view's upload counters or reuse report (ADR-16440).
+        let persist_frame_ok = !view_pass && !any_masked && !any_lightmapped && !any_scalar_overlays;
+        let persist_epoch =
+            u64::from(scene.double_sided) | (u64::from(gpu_objects) << 1) | (u64::from(vis_frame) << 2);
+        let (can_patch_in_place, can_reuse_lists) = self.persist.begin(
+            persist_epoch,
+            view_pass,
+            persist_frame_ok,
+            self.scratch.draws.held_len(),
+        );
+        let mut draws = if can_patch_in_place {
+            self.scratch.draws.take_kept()
+        } else {
+            self.scratch.draws.take()
+        };
+        let prev_draws_len = draws.len();
+        draws.reserve(scene.meshes.len().saturating_sub(prev_draws_len));
+        let mut out_idx = 0usize;
+        let mut lists_unchanged = can_reuse_lists && !self.masked_cull.enabled();
+        self.settle.refresh_revisions();
+        let has_revisions = self.settle.has_revisions();
         // Thin film materials (`thin_film_gpu`, ADR-1977); draws the variant cannot shade are
         // counted.
         self.thin_film.begin_frame();
+        // Weathered materials (`weathering_gpu`, ADR-16670), counted the same way.
+        self.weathering.begin_frame();
         self.subsurface.begin_frame();
         let mut mask_unsupported = 0usize;
         let mut zero_key_moving = 0usize;
@@ -238,18 +258,24 @@ impl FrameRenderer {
             let Some(&(joint_base, model, folded)) = frame_spans.next() else {
                 break;
             };
-            // Key 0 is ephemeral: a slot of its own for this mesh, uploaded afresh (several
-            // zero-key meshes in one frame must not share one cache entry).
-            let ephemeral = |key: u64| {
-                if key == 0 {
-                    EPHEMERAL_KEY | index as u64
-                } else {
-                    key
-                }
+            // Key 0 is ephemeral: a slot named by a list index, uploaded afresh every frame. Rigid
+            // draws that borrow the same mesh, and draws that borrow the same material, share the
+            // slot of the first of them; an object's slot is its own.
+            let ephemeral = |index: usize| EPHEMERAL_KEY | index as u64;
+            let mesh_key = match submitted.mesh_key {
+                0 => ephemeral(self.visit_memo.unkeyed_mesh(index, submitted)),
+                key => key,
+            };
+            let material_key = match submitted.material_key {
+                0 => ephemeral(self.visit_memo.unkeyed_material(index, submitted.material)),
+                key => key,
+            };
+            let object_key = match submitted.object_key {
+                0 => ephemeral(index),
+                key => key,
             };
             // A dithered draw (LOD cross-fade) uses its own mesh key: same vertices, its own
             // batch, the alpha-test pipeline.
-            let mesh_key = ephemeral(submitted.mesh_key);
             let mesh_key = if submitted.lod_dither == LOD_DITHER_NONE {
                 mesh_key
             } else {
@@ -257,8 +283,8 @@ impl FrameRenderer {
             };
             let keyed = FrameMesh {
                 mesh_key,
-                material_key: ephemeral(submitted.material_key),
-                object_key: ephemeral(submitted.object_key),
+                material_key,
+                object_key,
                 ..*submitted
             };
             // Past the load budget's upload cap (ADR-7884): drawn once a later frame uploads it.
@@ -294,27 +320,185 @@ impl FrameRenderer {
             // is a moving (or shifted) mesh whose velocity may be wrong.
             if submitted.object_key == 0
                 && self.have_prev_vp
-                && self.prev_models.get(&keyed.object_key) != Some(&model)
+                && self.prev_models.get(keyed.object_key) != Some(&model)
             {
                 zero_key_moving += 1;
-            }
-            if submitted.mesh_key == 0 {
-                self.meshes.remove(&keyed.mesh_key);
-            }
-            if submitted.material_key == 0 {
-                self.forget_material(keyed.material_key);
             }
             let mesh = &keyed;
             // Render override: per-instance lanes; a ghost or x-ray instance draws
             // through the blend pass whatever its material's alpha mode.
-            let render_override = self
-                .render_overrides
-                .get(&mesh.object_key)
-                .copied()
-                .unwrap_or_default();
-            let mut over = render_override.pack();
-            if !self.unlit_fog.is_empty() && self.unlit_fog.contains(&mesh.object_key) {
-                over = crate::render_override::with_unlit_fog(over);
+            let (render_override, over) = if !any_overrides && !any_unlit_fog {
+                (crate::render_override::RenderOverride::default(), [0, 0])
+            } else {
+                let render_override = if any_overrides {
+                    self.render_overrides
+                        .get(&mesh.object_key)
+                        .copied()
+                        .unwrap_or_default()
+                } else {
+                    crate::render_override::RenderOverride::default()
+                };
+                let mut over = if any_overrides {
+                    render_override.pack()
+                } else {
+                    [0, 0]
+                };
+                if any_unlit_fog && self.unlit_fog.contains(&mesh.object_key) {
+                    over = crate::render_override::with_unlit_fog(over);
+                }
+                (render_override, over)
+            };
+            // The packed coverage is the value the blend shader sees. A plain
+            // straight-alpha ghost at zero contributes neither color, depth nor
+            // shadow. Premultiplied and additive surfaces can still emit light,
+            // and transmission replaces coverage with Fresnel opacity.
+            if over[1] & crate::render_override::OVERRIDE_BLEND != 0
+                && over[0] >> 24 == 0
+                && mesh.material.alpha_mode <= ALPHA_BLEND
+                && mesh.material.transmission == 0.0
+                && mesh.material.surface_graph.is_none()
+                && !mesh.material.sky_layer
+                && !mesh.material.hair.enabled
+                && !mesh.material.thin_film.is_on()
+                && !mesh.material.subsurface.is_on()
+                && mesh.joints.is_empty()
+                && morph_key.is_none()
+                && !(any_masked && self.mask_decals.has(mesh.object_key))
+                && !(any_scalar_overlays && self.scalar_overlays.contains_key(&mesh.object_key))
+            {
+                continue;
+            }
+            let over = if any_wet_object && let Some(&wet) = self.object_wetness.get(&mesh.object_key) {
+                crate::object_wetness::with_wetness(over, wet, forward_trim)
+            } else {
+                over
+            };
+            if any_scalar_overlays
+                && !is_shadow_lod_key(submitted.mesh_key)
+                && let Some(overlay) = self.scalar_overlays.get(&mesh.object_key)
+            {
+                self.scalar_pass
+                    .prepare(&crate::device::TrackedDevice::observe(d), q, mesh, overlay);
+            }
+            // Instances of one mesh or material visit its cache entry once a frame (`visit_memo`).
+            // A key-0 slot still holds an earlier frame's data at its first visit.
+            // A settled draw's visit would change nothing (`settled`).
+            let settled_row = settled.get(index).copied().unwrap_or_default();
+            let mesh_settled = settled_row.mesh(mesh.mesh_key);
+            let cached_mesh_bounds = if mesh_settled {
+                settled_row.bounds()
+            } else {
+                match self.visit_memo.visit_mesh_cached(mesh) {
+                    super::visit_memo::MeshVisitState::Seen(bounds) => bounds,
+                    super::visit_memo::MeshVisitState::NeedsVisit => {
+                        if submitted.mesh_key == 0 {
+                            self.meshes.remove(&mesh.mesh_key);
+                        }
+                        self.ensure_mesh(d, q, mesh, now, true)?;
+                        let bounds = self.meshes.get(&mesh.mesh_key).and_then(|entry| entry.bounds);
+                        self.visit_memo.record_mesh_bounds(mesh.mesh_key, bounds);
+                        bounds
+                    }
+                }
+            };
+            let mat_flags = if settled_row.material(mesh.material_key) {
+                settled_row.plain_flags()
+            } else {
+                let (needs_visit, flags) = self
+                    .visit_memo
+                    .visit_material_cached(mesh.material_key, mesh.material);
+                if needs_visit {
+                    if submitted.material_key == 0 {
+                        self.forget_material(mesh.material_key);
+                    }
+                    self.ensure_material(d, q, mesh.material_key, mesh.material, now)?;
+                }
+                flags
+            };
+            #[cfg(debug_assertions)]
+            {
+                self.note_pin_drawn(submitted.mesh_key);
+                self.note_pin_drawn(mesh.mesh_key);
+                self.note_pin_drawn(submitted.material_key);
+            }
+            // The visibility buffer writes camera motion without a tag: an object that limits
+            // its motion blur draws forward and writes its own.
+            let blur_limited = any_object_blur && self.object_blur.code(mesh.object_key) != 0;
+            let plain_eligible = persist_frame_ok
+                && over == [0, 0]
+                && !blur_limited
+                && render_override.sort_bias == 0
+                && morph_key.is_none()
+                && mesh.joints.is_empty()
+                && mesh.lod_dither == LOD_DITHER_NONE
+                && !is_shadow_lod_key(submitted.mesh_key)
+                && super::persist::stable_key(mesh.object_key)
+                && super::persist::stable_key(mesh.mesh_key)
+                && super::persist::stable_key(mesh.material_key);
+            let content_rev = if plain_eligible && has_revisions {
+                self.settle.content_revision_cached(mesh.mesh_key)
+            } else {
+                0
+            };
+            if plain_eligible
+                && mat_flags & super::settled::MAT_PLAIN_OPAQUE != 0
+                && !super::settled::may_draw_silhouette(mat_flags, scene.quality.silhouette_pom)
+                && let Some(bounds) = cached_mesh_bounds
+                && let Some(prev_shadow) = draws.get(out_idx).map(|draw| draw.shadow)
+                && self
+                    .persist
+                    .slot_matches(out_idx, mesh, content_rev, mat_flags, prev_shadow)
+            {
+                let visible = super::persist::sphere_visible(model, bounds, frustum);
+                if !visible {
+                    culled += 1;
+                }
+                if visible && self.stream_frame.policy.enabled && self.may_stream {
+                    self.note_stream_need(mesh, scene.eye, scene.near, stream_ppr, now);
+                }
+                let vis_instance = if vis_frame && self.ensure_vis_clusters(mesh) {
+                    let prev_model = self
+                        .prev_models
+                        .get_at(out_idx, mesh.object_key)
+                        .copied()
+                        .unwrap_or(model);
+                    let instance = self.visbuffer.push_instance(
+                        mesh.mesh_key,
+                        mesh.material_key,
+                        model,
+                        prev_model,
+                        mesh.shadow,
+                        mesh.material.double_sided,
+                    );
+                    if let Some(instance) = instance {
+                        self.visbuffer.set_lod_identity(instance, mesh.object_key);
+                    }
+                    instance
+                } else {
+                    None
+                };
+                let cpu_uniform = !gpu_objects;
+                if cpu_uniform {
+                    self.ensure_object(
+                        d,
+                        super::scratch::object_uniform_key(mesh.object_key, mesh.lod_dither.to_bits()),
+                        now,
+                    );
+                }
+                let draw = &mut draws[out_idx];
+                let new_vis = vis_instance.is_some();
+                lists_unchanged &= draw.visible == visible && draw.vis == new_vis && draw.src == index;
+                draw.model = model;
+                draw.joint_base = joint_base;
+                draw.visible = visible;
+                draw.indirect = None;
+                draw.cpu_uniform = cpu_uniform;
+                draw.vis = new_vis;
+                draw.vis_instance = vis_instance;
+                draw.src = index;
+                self.persist.note_kept();
+                out_idx += 1;
+                continue;
             }
             let over_blend = over[1] & crate::render_override::OVERRIDE_BLEND != 0;
             let material_alpha_mode = crate::hair::effective_alpha_mode(mesh.material);
@@ -323,21 +507,6 @@ impl FrameRenderer {
             } else {
                 material_alpha_mode
             };
-            if !self.scalar_overlays.is_empty()
-                && !is_shadow_lod_key(submitted.mesh_key)
-                && let Some(overlay) = self.scalar_overlays.get(&mesh.object_key)
-            {
-                self.scalar_pass
-                    .prepare(&crate::device::TrackedDevice::observe(d), q, mesh, overlay);
-            }
-            let _index_count = self.ensure_mesh(d, q, mesh, now, true)?;
-            self.ensure_material(d, q, mesh.material_key, mesh.material, now)?;
-            #[cfg(debug_assertions)]
-            {
-                self.note_pin_drawn(submitted.mesh_key);
-                self.note_pin_drawn(mesh.mesh_key);
-                self.note_pin_drawn(submitted.material_key);
-            }
             // A graph draws with its pipeline set once it is built. Async mode draws it with
             // the standard surface meanwhile, or leaves it out when the material's
             // `graph_fallback` skips (blended draws by default, ADR-13210); a set that cannot be
@@ -359,6 +528,7 @@ impl FrameRenderer {
                 } else {
                     graph_target
                 };
+                let passes = graph_passes_for_frame(alpha_mode, mesh.material, surface, scene.depth_prepass);
                 let ready = match graph_sets.entry((surface.key, material_ds)) {
                     std::collections::hash_map::Entry::Occupied(_) => true,
                     std::collections::hash_map::Entry::Vacant(slot) => {
@@ -384,6 +554,7 @@ impl FrameRenderer {
                             layouts,
                             target,
                             surface.key,
+                            passes,
                             (defer, inline_allowed),
                         );
                         let built_here = crate::frame_stats::thread_pipeline_creates().saturating_sub(before);
@@ -427,8 +598,6 @@ impl FrameRenderer {
                 // thread may wait) and the mesh draws the standard surface meanwhile, or is left
                 // out under a skipping fallback policy, as for a set that is still building.
                 let ready = ready && {
-                    let passes =
-                        graph_passes_for_frame(alpha_mode, mesh.material, surface, scene.depth_prepass);
                     let built = graph_sets
                         .get(&(surface.key, material_ds))
                         .is_some_and(|set| set.ready_for(passes));
@@ -569,6 +738,36 @@ impl FrameRenderer {
                 }
                 supported && self.prepare_thin_film(d, q, mesh.material_key, mesh.material, now)
             };
+            // Silhouette POM (ADR-16683) wins over the weathering and `DETAIL_UV1` variants: the
+            // prepass writes the displaced depth of every POM material, so the color draw has to
+            // displace too, and `DETAIL_UV1` also uses vertex slot 1. The detail maps of such a draw
+            // read UV0.
+            let silhouette_pom = super::gpu_types::silhouette_pipelines_link()
+                && graph.is_none()
+                && !mesh.material.hair.enabled
+                && material_alpha_mode < crate::ALPHA_BLEND
+                && mesh.material.transmission <= 0.0
+                && mesh.material.hard_surface.pom_scale > 1.0e-5
+                && (scene.quality.silhouette_pom || mesh.material.hard_surface.pom_opt_in);
+            // Runtime weathering or a material bent normal: the same surfaces as a film, without a
+            // film. A surface that scatters this frame keeps its scattering. Anything else draws the
+            // plain surface (counted as unsupported).
+            let weathering = mesh.material.has_weathering() && !is_shadow_lod_key(submitted.mesh_key) && {
+                let supported = mesh.material.surface_graph.is_none()
+                    && mesh.material.transmission <= 0.0
+                    && !mask
+                    && lightmap.is_none()
+                    && !film
+                    && !silhouette_pom
+                    && !(scene.quality.subsurface_scattering && mesh.material.subsurface.is_on())
+                    && !(lite_frame && alpha_mode < ALPHA_BLEND)
+                    && over[1] & crate::render_override::OVERRIDE_XRAY == 0;
+                if !supported {
+                    self.weathering.note_unsupported();
+                }
+                supported
+                    && self.prepare_weathering(d, q, mesh.material_key, mesh.material, mesh.object_key, now)
+            };
             // Subsurface scattering: an opaque or masked standard surface of a profile that asks,
             // drawn from its own pass. Anything else draws without it (counted as unsupported). The
             // eye keeps its model's block and a skin keeps its falloff.
@@ -590,13 +789,58 @@ impl FrameRenderer {
                             thin_film: film,
                             lightmap: lightmap.is_some(),
                             forward_lite: lite_frame,
-                            render_override: over != [0, 0],
+                            // Wetness alone is part of the surface, not an override.
+                            render_override: over[1] & crate::render_override::OVERRIDE_ACTIVE != 0,
                         },
                     );
                     if let Some(reason) = reason {
                         self.subsurface.note_unsupported(reason);
                     }
                     reason.is_none()
+                };
+            // Detail maps on the mesh's second UV set (`DetailUv::MeshUv1`): an opaque or masked
+            // rigid standard surface whole, that binds nothing else in its own variant and is not
+            // x-rayed, outside the Mobile lite tiers. Its UV1 stream rides in vertex slot 1; a mesh
+            // without UV1 for every vertex keeps the standard pipeline, whose detail maps read UV0
+            // (warned once).
+            let detail_uv1 = matches!(mesh.material.hard_surface.detail_uv, crate::DetailUv::MeshUv1)
+                && (mesh.material.hard_surface.detail_albedo_strength > 0.0
+                    || mesh.material.hard_surface.detail_normal_strength > 0.0
+                    || mesh.material.hard_surface.detail_roughness_strength > 0.0)
+                && !is_shadow_lod_key(submitted.mesh_key)
+                && mesh.material.surface_graph.is_none()
+                && mesh.material.transmission <= 0.0
+                && alpha_mode < ALPHA_BLEND
+                && !mask
+                && lightmap.is_none()
+                && !film
+                && !silhouette_pom
+                && !weathering
+                && !subsurface
+                && !lite_frame
+                && mesh.joints.is_empty()
+                && morph_key.is_none()
+                && over[1] & crate::render_override::OVERRIDE_XRAY == 0
+                && {
+                    let fits = if Self::is_asset_draw(mesh) {
+                        self.asset_uv1_fits(mesh)
+                    } else {
+                        !mesh.vertices.is_empty() && mesh.uv1.len() == mesh.vertices.len()
+                    };
+                    if !fits {
+                        super::detail_uv1::warn_missing_uv1(
+                            mesh.object_key,
+                            mesh.vertices.len(),
+                            mesh.uv1.len(),
+                        );
+                    }
+                    fits
+                }
+                && if Self::is_asset_draw(mesh) {
+                    self.ensure_asset_uv1(d, q, mesh)
+                } else {
+                    self.ensure_mesh_uv1(d, q, mesh);
+                    true
                 };
             // A morphed copy's vertices move up to this far from the base bound.
             if morph_key.is_some() {
@@ -607,7 +851,7 @@ impl FrameRenderer {
             // The rest pose is a cull bound only while the draw is static. A skinned mesh keeps
             // the same sphere on the cache entry and must not join the rigid batches with it.
             let rest_bounds = if mesh.joints.is_empty() {
-                self.meshes.get(&mesh.mesh_key).and_then(|entry| entry.bounds)
+                cached_mesh_bounds
             } else {
                 None
             };
@@ -676,7 +920,7 @@ impl FrameRenderer {
                 }
                 skin_visible
             };
-            if visible && self.stream_frame.policy.enabled {
+            if visible && self.stream_frame.policy.enabled && self.may_stream {
                 self.note_stream_need(mesh, scene.eye, scene.near, stream_ppr, now);
             }
             // Centroid depth (CPU vertex walk) is only needed to sort blended
@@ -719,10 +963,14 @@ impl FrameRenderer {
                 && mesh.material.transmission <= 0.0
                 && mesh.lod_dither == LOD_DITHER_NONE
                 && over == [0, 0]
+                && !blur_limited
                 && (graph.is_none() || sway_plan.is_some())
                 && !mask
                 && !film
+                && !weathering
                 && !subsurface
+                && !silhouette_pom
+                && !detail_uv1
                 && (lightmap.is_none() || crate::visbuffer::VisBufferPass::lightmap_supported(d))
                 && morph_key.is_none()
                 && has_bounds
@@ -733,7 +981,7 @@ impl FrameRenderer {
                 // A double-sided material's clusters draw with the cull-none rasters.
                 let prev_model = self
                     .prev_models
-                    .get(&mesh.object_key)
+                    .get(mesh.object_key)
                     .copied()
                     .unwrap_or(mesh.model);
                 let vis_material_key = sway_plan.as_ref().map_or(mesh.material_key, |plan| plan.twin_key);
@@ -825,7 +1073,10 @@ impl FrameRenderer {
                     && draw_mesh == mesh.mesh_key
                     && !mask
                     && !film
+                    && !weathering
                     && !subsurface
+                    && !silhouette_pom
+                    && !detail_uv1
             });
             // Transmissive surfaces keep a uniform: the refraction pass and the translucent shadow
             // casters draw them per object even when the opaque passes instance them (double-sided
@@ -835,11 +1086,27 @@ impl FrameRenderer {
                 && ((mesh.joints.is_empty() && has_bounds) || skin_sphere.is_some())
                 && alpha_mode < ALPHA_BLEND
                 && mesh.material.transmission <= 0.0);
-            // A masked instance or a thin film binds its own group 3, and a scattering draw has its
-            // own pass, so they draw from the CPU colour loop; so does a lightmap receiver on a Mobile
-            // lite tier (ADR-2107: elsewhere it joins the batches, or the visibility buffer).
+            // A masked instance, a thin film or a weathered surface binds its own group 3, and a
+            // scattering draw has its own pass, so they draw from the CPU colour loop; so does a
+            // lightmap receiver on a Mobile lite tier (ADR-2107: elsewhere it joins the batches, or
+            // the visibility buffer).
+            // Silhouette-POM draws also stay on the per-object loop so they bind the cached flat
+            // or curved `SILHOUETTE_POM` pipelines and optional slot-1 curvature buffer.
             let lite_receiver = lightmap.is_some() && lightmap_lite != crate::forward_lite::ForwardLite::Off;
-            let cpu_uniform = cpu_uniform || mask || lite_receiver || film || subsurface;
+            // UnlitFog is redrawn after the outdoor composite, which binds this object's group.
+            let unlit_fog_draw = over[1] & crate::render_override::OVERRIDE_UNLIT_FOG != 0;
+            let cpu_uniform = cpu_uniform
+                || mask
+                || lite_receiver
+                || film
+                || weathering
+                || subsurface
+                || silhouette_pom
+                || detail_uv1
+                || unlit_fog_draw;
+            if silhouette_pom {
+                self.ensure_curvature_buffer(d, q, draw_mesh, mesh.vertices);
+            }
             if cpu_uniform {
                 self.ensure_object(
                     d,
@@ -847,7 +1114,7 @@ impl FrameRenderer {
                     now,
                 );
             }
-            draws.push(Draw {
+            let built_draw = Draw {
                 morphed: morph_key.is_some(),
                 mesh: draw_mesh,
                 material: mesh.material_key,
@@ -875,6 +1142,12 @@ impl FrameRenderer {
                                 || crate::rough_transmission::is_on(mesh.material)
                         }
                     },
+                // Rough glass scatters what it passes: it keeps the straight tint.
+                caustic: mesh.material.transmission > 0.0
+                    && mesh.material.transmission_thickness > 0.0
+                    && mesh.joints.is_empty()
+                    && !crate::rough_transmission::is_on(mesh.material)
+                    && glass_draw.is_none_or(|index| !self.glass[index].inside),
                 model,
                 joint_base,
                 joint_count: mesh.joints.len().min(MAX_JOINTS_PER_SKIN) as u32,
@@ -905,11 +1178,34 @@ impl FrameRenderer {
                 hair: mesh.material.hair.enabled,
                 lightmap,
                 film,
+                weathering,
                 subsurface,
+                silhouette_pom,
+                detail_uv1,
                 canopy_outside,
                 src: index,
-            });
+            };
+            if out_idx < draws.len() {
+                draws[out_idx] = built_draw;
+            } else {
+                draws.push(built_draw);
+            }
+            if persist_frame_ok {
+                self.persist.store_slot(
+                    out_idx,
+                    mesh,
+                    content_rev,
+                    mat_flags,
+                    plain_eligible && has_bounds && !silhouette_pom,
+                );
+            }
+            lists_unchanged = false;
+            out_idx += 1;
         }
+        if out_idx != prev_draws_len {
+            lists_unchanged = false;
+        }
+        draws.truncate(out_idx);
         if !view_pass {
             self.canopy_draws = canopy_draws;
         }
@@ -917,6 +1213,8 @@ impl FrameRenderer {
         // lists below; the shadow list keeps them, as it keeps frustum-culled draws. Counted in
         // `masked_occlusion_report`, not in `DrawStats::culled` (the frustum's count).
         self.masked_cull_draws(scene, &mut draws, view_pass, unjittered_vp, fov_y);
+        self.settle.note_visits(now, self.visit_memo.visits());
+        self.scratch.settled.give(settled);
         self.scratch.spans.give(spans);
         self.scratch.glass_index.give(glass_index);
         self.last_draw_stats = DrawStats {
@@ -944,7 +1242,7 @@ impl FrameRenderer {
         if !view_pass {
             self.residency_feedback_frame(d, q, now);
         }
-        if self.stream_frame.policy.enabled || self.may_stream {
+        if !view_pass && (self.stream_frame.policy.enabled || self.may_stream) {
             self.stream_materials(d, q, scene, now);
         }
         if !view_pass {
@@ -952,6 +1250,8 @@ impl FrameRenderer {
         }
         // Every per-object draw finds its object entry for the rest of the frame (rebuilt on
         // demand; `lifecycle`, W2.2).
+        drop(prepare);
+        let upload = tracing::debug_span!("upload_object_uniforms").entered();
         self.repair_objects(
             d,
             draws
@@ -960,6 +1260,8 @@ impl FrameRenderer {
                 .map(|draw| draw.uniform_key()),
             now,
         );
+        let uniform_started = std::time::Instant::now();
+        let mut uniform_bytes = 0u64;
         let mut object_uploads = self.scratch.object_uploads.take();
         for draw in &draws {
             if !draw.cpu_uniform {
@@ -969,6 +1271,7 @@ impl FrameRenderer {
                 let object = draw.object_data();
                 if entry.uploaded != Some(object) {
                     object_uploads.push((entry.buf.clone(), object));
+                    uniform_bytes += std::mem::size_of_val(&object) as u64;
                     entry.uploaded = Some(object);
                 }
                 entry.last_used = now;
@@ -977,37 +1280,50 @@ impl FrameRenderer {
         for (buf, object) in object_uploads.drain(..) {
             self.belt.defer(d, &buf, 0, bytemuck::bytes_of(&object));
         }
+        self.persist
+            .note_uniform(uniform_bytes, uniform_started.elapsed());
         self.scratch.object_uploads.give(object_uploads);
-        let mut opaque_ix = self.scratch.opaque_ix.take();
-        let mut blend_ix = self.scratch.blend_ix.take();
+        drop(upload);
+        let _queue = tracing::debug_span!("queue_sort_draws").entered();
         // Shadow passes draw every opaque mesh, culled ones included: an
         // off-screen mesh can still cast a visible shadow.
-        let mut shadow_ix = self.scratch.shadow_ix.take();
         // The sky layer (ADR-10908): counted here, drawn by the forward pass from `Draw::sky_layer`.
         let (mut sky_drawn, mut sky_ignored) = (0, 0);
-        for (index, draw) in draws.iter().enumerate() {
-            if draw.visible && !draw.sky_layer {
-                let sky = scene
-                    .meshes
-                    .get(draw.src)
-                    .is_some_and(|mesh| mesh.material.sky_layer);
-                sky_ignored += usize::from(sky);
-            }
-            if draw.visible {
-                if draw.sky_layer {
-                    sky_drawn += 1;
-                } else if draw.alpha_mode >= ALPHA_BLEND {
-                    blend_ix.push(index);
-                } else if !draw.vis {
-                    opaque_ix.push(index);
+        let (opaque_ix, mut blend_ix, shadow_ix) = if lists_unchanged {
+            (
+                self.scratch.opaque_ix.take_kept(),
+                self.scratch.blend_ix.take_kept(),
+                self.scratch.shadow_ix.take_kept(),
+            )
+        } else {
+            let mut opaque_ix = self.scratch.opaque_ix.take();
+            let mut blend_ix = self.scratch.blend_ix.take();
+            let mut shadow_ix = self.scratch.shadow_ix.take();
+            for (index, draw) in draws.iter().enumerate() {
+                if draw.visible && !draw.sky_layer {
+                    let sky = scene
+                        .meshes
+                        .get(draw.src)
+                        .is_some_and(|mesh| mesh.material.sky_layer);
+                    sky_ignored += usize::from(sky);
                 }
-                if draw.alpha_mode < ALPHA_BLEND && draw.shadow != ShadowCast::Off && !draw.hair {
+                if draw.visible {
+                    if draw.sky_layer {
+                        sky_drawn += 1;
+                    } else if draw.alpha_mode >= ALPHA_BLEND {
+                        blend_ix.push(index);
+                    } else if !draw.vis {
+                        opaque_ix.push(index);
+                    }
+                    if draw.alpha_mode < ALPHA_BLEND && draw.shadow != ShadowCast::Off && !draw.hair {
+                        shadow_ix.push(index);
+                    }
+                } else if draw.alpha_mode < ALPHA_BLEND && draw.shadow != ShadowCast::Off && !draw.hair {
                     shadow_ix.push(index);
                 }
-            } else if draw.alpha_mode < ALPHA_BLEND && draw.shadow != ShadowCast::Off && !draw.hair {
-                shadow_ix.push(index);
             }
-        }
+            (opaque_ix, blend_ix, shadow_ix)
+        };
         self.last_shadow_casters = shadow_ix.len();
         if !view_pass {
             self.sky_layer_stats = crate::SkyLayerStats {
@@ -1029,12 +1345,22 @@ impl FrameRenderer {
             }
             None => None,
         };
-        blend_ix.sort_by(|a, b| {
-            draws[*a]
-                .sort_bias
-                .cmp(&draws[*b].sort_bias)
-                .then_with(|| draws[*b].sort_depth.total_cmp(&draws[*a].sort_depth))
-        });
+        if !lists_unchanged && blend_ix.len() > 1 {
+            blend_ix.sort_by(|a, b| {
+                draws[*a]
+                    .sort_bias
+                    .cmp(&draws[*b].sort_bias)
+                    .then_with(|| draws[*b].sort_depth.total_cmp(&draws[*a].sort_depth))
+            });
+        }
+        if !view_pass {
+            self.persist.finish_build(
+                draws.len(),
+                persist_frame_ok,
+                lists_unchanged,
+                blend_ix.is_empty() && sky_drawn == 0 && sky_ignored == 0,
+            );
+        }
         Ok(DrawList {
             graph_sets,
             vis_frame,
@@ -1173,7 +1499,9 @@ mod load_budget_tests {
     /// the cap the frame built every set of the frame inline on its first frame.
     #[test]
     fn defer_builds_at_most_one_graph_set_per_frame_when_the_workers_cannot_take_it() {
-        const GRAPHS: usize = 6;
+        // More graphs than the cap has pipelines: a set is one pipeline while the process has a
+        // background warm worker (only the passes drawn are built) and the whole set without one.
+        const GRAPHS: usize = 10;
         let device = crate::device::test_device();
         let lab = lab();
         let base = lab.as_frame_scene();
@@ -1197,7 +1525,7 @@ mod load_budget_tests {
                 [1.0, 0.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
-                [i as f32 * 0.25 - 0.6, 0.3, 0.0, 1.0],
+                [i as f32 * 0.15 - 0.6, 0.3, 0.0, 1.0],
             ],
             ..template
         }));

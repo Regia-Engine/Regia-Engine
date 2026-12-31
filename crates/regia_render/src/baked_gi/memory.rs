@@ -124,8 +124,8 @@ impl BakedGiMemoryReport {
     }
 }
 
-/// Bytes per probe of `layout` in the renderer's buffer (four SH records, the extra suns folded
-/// into the sun bounce: `RUNTIME_SH_COMPONENTS`, ADR-10494).
+/// Bytes per probe of `layout` in the renderer's buffer (five SH records, keeping extra suns
+/// separate from the sun bounce: `RUNTIME_SH_COMPONENTS`, ADR-10494, ADR-15791).
 fn per_probe(layout: &VolumeLayout) -> u64 {
     let texels = u64::from(layout.moment_resolution) * u64::from(layout.moment_resolution);
     (META_RECORD_BYTES + RUNTIME_SH_COMPONENTS * SH_RECORD_BYTES) as u64 + texels * MOMENT_TEXEL_BYTES as u64
@@ -420,7 +420,7 @@ mod tests {
     /// the binding, so nothing is over; the parts together are more than the whole (the overlap).
     #[test]
     fn a_layout_a_split_fits_is_within_the_binding() {
-        let layout = terrain(600, 5);
+        let layout = terrain(560, 5);
         let whole = layout.runtime_buffer_bytes();
         assert!(whole > PORTABLE_VOLUME_BYTES && whole < 2 * PORTABLE_VOLUME_BYTES);
         let report = layout_report(&layout, &label);
@@ -428,7 +428,7 @@ mod tests {
         assert!(report.parts.iter().all(|p| *p <= PORTABLE_VOLUME_BYTES));
         assert!(report.bytes > whole);
         // Every tier whose share holds the parts fits; the integrated-GPU floor's 192 MiB share
-        // (ADR-8878) is below this layout's ~233 MiB, so only its budget is over, never the binding.
+        // (ADR-8878) is below this layout's ~229 MiB, so only its budget is over, never the binding.
         for tier in &report.tiers {
             assert_eq!(tier.fits, tier.bytes <= tier.budget, "{tier:?}");
             assert!(tier.over.iter().all(|o| o.code != CODE_OVER_BINDING), "{tier:?}");
@@ -443,7 +443,7 @@ mod tests {
     /// on the largest contributor; applying that fix for real lands where the report said.
     #[test]
     fn a_volume_over_a_tier_names_the_limit_and_the_spacing_that_fixes_it() {
-        // 5 levels × 800² columns × 136 B = 415 MiB: past the Deck's 384, within the minimum's 832,
+        // 5 levels × 800² columns × 152 B = 466 MiB: past the Deck's 384, within the minimum's 832,
         // and within four parts of one binding.
         let layout = terrain(800, 5);
         let report = layout_report(&layout, &label);

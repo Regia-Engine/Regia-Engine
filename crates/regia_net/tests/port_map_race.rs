@@ -7,14 +7,16 @@
 //! Ordering is forced with channels, never with sleeps: a responder that must answer late waits
 //! until the race has returned. Every wait is bounded by a socket timeout.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use regia_net::port_map::{
     BoxedPortMapper, LeaseEvent, MapProtocol, NAT_PMP_OP_MAP_UDP, NatPmpClient, PCP_MAP_BYTES, PcpClient,
-    PcpMapResponse, nat_pmp_encode_address, nat_pmp_encode_map, race_port_mappers,
+    PcpMapResponse, PortMapError, PortMapper, PortMapping, nat_pmp_encode_address, nat_pmp_encode_map,
+    race_port_mappers,
 };
 use regia_net::upnp::{IGD_SEARCH_TARGET, UpnpClient};
 
@@ -299,4 +301,104 @@ fn a_race_nobody_wins_names_every_racer() {
     assert_eq!(err.code(), "port_map_refused");
     pcp_thread.join().expect("pcp gateway");
     pmp_thread.join().expect("nat-pmp gateway");
+}
+
+/// The forwarding rules of one router by external port, each with the internal port it leads to.
+type Rules = Arc<Mutex<BTreeMap<u16, u16>>>;
+
+/// One protocol of a router that serves several from the same rules. It answers its map request
+/// once `gate` lets it (`None`: at once), and tells `gone` when the race is done with it.
+struct SharedRouter {
+    rules: Rules,
+    protocol: MapProtocol,
+    external_port: u16,
+    gate: Option<mpsc::Receiver<()>>,
+    gone: Option<mpsc::Sender<()>>,
+}
+
+impl PortMapper for SharedRouter {
+    fn map(&mut self, internal_port: u16, lifetime_secs: u32) -> Result<PortMapping, PortMapError> {
+        if let Some(gate) = self.gate.take() {
+            let _ = gate.recv_timeout(Duration::from_secs(10));
+        }
+        self.rules
+            .lock()
+            .expect("rules")
+            .insert(self.external_port, internal_port);
+        Ok(PortMapping {
+            external: SocketAddr::from((PUBLIC, self.external_port)),
+            internal_port,
+            lifetime_secs,
+            protocol: self.protocol,
+        })
+    }
+
+    fn release(&mut self, mapping: &PortMapping) -> Result<(), PortMapError> {
+        let mut rules = self.rules.lock().expect("rules");
+        match self.protocol {
+            // RFC 6886 § 3.4: a delete names the internal port.
+            MapProtocol::NatPmp => rules.retain(|_, internal| *internal != mapping.internal_port),
+            // UPnP `DeletePortMapping` names the external port.
+            _ => drop(rules.remove(&mapping.external.port())),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SharedRouter {
+    fn drop(&mut self) {
+        if let Some(gone) = self.gone.take() {
+            let _ = gone.send(());
+        }
+    }
+}
+
+/// The external ports still forwarded after `winner` was granted port 7777 first and `loser` was
+/// granted `loser_port` by the same router later.
+fn rules_after_a_late_grant(winner: MapProtocol, loser: MapProtocol, loser_port: u16) -> Vec<u16> {
+    let rules = Rules::default();
+    let (go, gate) = mpsc::channel();
+    let (gone, done) = mpsc::channel();
+    let mappers: Vec<BoxedPortMapper> = vec![
+        Box::new(SharedRouter {
+            rules: Arc::clone(&rules),
+            protocol: winner,
+            external_port: 7777,
+            gate: None,
+            gone: None,
+        }),
+        Box::new(SharedRouter {
+            rules: Arc::clone(&rules),
+            protocol: loser,
+            external_port: loser_port,
+            gate: Some(gate),
+            gone: Some(gone),
+        }),
+    ];
+    let lease = race_port_mappers(mappers, 7777, 600, 0).expect("the first one grants");
+    assert_eq!(lease.mapping().protocol, winner);
+    let _ = go.send(());
+    done.recv_timeout(Duration::from_secs(10))
+        .expect("the late racer ends");
+    let left = rules.lock().expect("rules").keys().copied().collect();
+    drop(lease);
+    left
+}
+
+/// A router that speaks two protocols over one rule table grants the late racer the rule the winner
+/// already has. Deleting that grant would close the winner's port, so it stays.
+#[test]
+fn a_late_grant_of_the_winners_own_rule_is_not_deleted() {
+    use MapProtocol::{NatPmp, Pcp, Upnp};
+    for (winner, loser) in [(NatPmp, Upnp), (Pcp, Upnp), (Upnp, NatPmp), (Pcp, NatPmp)] {
+        assert_eq!(
+            rules_after_a_late_grant(winner, loser, 7777),
+            vec![7777],
+            "{winner:?} won, {loser:?} came late"
+        );
+    }
+    // A NAT-PMP delete names the internal port, so it reaches the winner's rule from another port.
+    assert!(rules_after_a_late_grant(Upnp, NatPmp, 7778).contains(&7777));
+    // A UPnP grant on another external port is its own rule and goes.
+    assert_eq!(rules_after_a_late_grant(NatPmp, Upnp, 7778), vec![7777]);
 }

@@ -85,6 +85,7 @@ pub mod stream_gate;
 pub mod tile_cache;
 // Plan row S-03 (ADR-8405): the agent-protocol view of a host's deterministic agents.
 pub mod det_view;
+pub mod flight;
 
 pub use agent::{DEFAULT_PATH_EXTENTS, NavAgent, NavAgentState, NavPlugin, NavStep};
 pub use agent::{NavAgentStuck, NavAgentStuckConfig, NavStuckProgress};
@@ -162,6 +163,24 @@ pub use tile_cache::{NavGridGrowth, NavTileLinks};
 mod property_tests;
 
 pub mod walk;
+pub use det_view::{DetFlightQuery, DetFlightQueryError, DetFlightView};
+pub use flight::{
+    FlightAgent, FlightAgentId, FlightAgentParams, FlightAgentState, FlightCrowd, FlightCrowdConfig,
+    FlightCrowdError, FlightCrowdStats, FlightHandoffEvent, FlightHandoffGenParams, FlightHandoffKind,
+    FlightHandoffLink, FlightHandoffPhase, FlightNavParams, FlightNavPlugin, FlightNavStep,
+    FlightNoFlyVolume, FlightQueryConstraints, FlightQueryId, FlightQueryOutcome, FlightQueryQueue,
+    FlightRoute, FlightTileCache, MAX_FLIGHT_CROWD_AGENTS, MAX_FLIGHT_HANDOFF_LINKS, MAX_FLIGHT_NEIGHBOURS,
+    Orca3dPlane, Orca3dScratch, ResolvedHandoffLink, generate_flight_handoffs, mm_to_vec3, orca_velocity_3d,
+    orca_velocity_3d_with_scratch, resolve_handoff_links, vec3_to_mm,
+};
 pub use walk::{
     CapsuleWalkSettings, StairDirection, StairFlag, StairProbe, StairVerdict, WalkCheckError, check_stair,
 };
+
+// Navigation, crowd, and steering dials (ADR-16506).
+pub mod dials;
+
+/// Short name for the agent report published through [`det_view::DetAgentsView`].
+pub type DetAgentsView = det_view::DetAgentsView;
+/// Short name for the flow grid published through [`det_view::DetFlowView`].
+pub type DetFlowView = det_view::DetFlowView;

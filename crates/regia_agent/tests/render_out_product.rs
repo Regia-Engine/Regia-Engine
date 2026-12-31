@@ -12,7 +12,7 @@ use regia_agent::client::Client;
 use regia_agent::endpoint;
 use regia_agent::protocol::RpcError;
 use regia_agent::run_product_job;
-use regia_test_utils::unique_temp_dir;
+use regia_test_utils::unique_drive_project;
 use regia_viewer::BakedEnv;
 use regia_viewer_pack::cook::{self, CookOptions};
 use regia_viewer_pack::standin;
@@ -29,7 +29,7 @@ const SHOTS: &str = r#"(version: 2, fps: 10.0, shots: [
 
 /// A project with the stand-in marquise as `products/a` and its first build as `capture/a.build.json`.
 fn project(tag: &str) -> PathBuf {
-    let root = unique_temp_dir(&format!("render-out-product-{tag}"));
+    let root = unique_drive_project(&format!("render-out-product-{tag}"));
     let set = standin::write(&root.join("in")).expect("stand-ins");
     let (recipe, graph) = set
         .recipes

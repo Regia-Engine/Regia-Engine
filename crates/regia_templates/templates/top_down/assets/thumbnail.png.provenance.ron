@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "top_down/assets/thumbnail.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 1003,
+        params_hash: "b3:5ecfb61fa01c4ef7a1f5f5348d2b19d048cf737445033e9e4a5817a86d590fe9",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:d5d85ffc404fad16a944756301e6152a8ce6911e95752848481a935d397cd4d3",
+)

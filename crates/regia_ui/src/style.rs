@@ -459,6 +459,8 @@ pub struct Style {
 
 /// Up to 16 grid tracks (keeps [`Style`] `Copy`).
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
+// The deserializer reads a plain sequence; RON writes a newtype struct with parentheses around it.
+#[serde(transparent)]
 pub struct SmallTracks(pub Vec<TrackSizing>);
 
 impl<'de> Deserialize<'de> for SmallTracks {
@@ -942,5 +944,16 @@ mod tests {
     fn unknown_fields_rejected() {
         let bad = ron::from_str::<Style>("(colur: 1)").unwrap_err();
         assert!(bad.to_string().contains("colur"));
+    }
+
+    #[test]
+    fn a_style_reads_back_from_its_own_ron() {
+        let style = Style {
+            grid_rows: SmallTracks(vec![TrackSizing::Fr(1.0), TrackSizing::Px(40.0)]),
+            ..Default::default()
+        };
+        let text = ron::to_string(&style).expect("written");
+        let back: Style = ron::from_str(&text).expect("read back");
+        assert_eq!(back, style);
     }
 }

@@ -371,6 +371,15 @@ impl RenderProfilePreset {
             .into_iter()
             .find(|p| p.name().to_lowercase() == key)
     }
+
+    /// Whether the local tone pass (highlights, shadows, clarity) runs for this preset.
+    ///
+    /// Off for `MobileLow`, `MobileHigh` and `Deck`. On for the desktop presets and
+    /// `Cinematic`. `gate_local_tone` applies this unless the grade forces the pass on or off.
+    #[must_use]
+    pub const fn allows_local_tone(self) -> bool {
+        !matches!(self, Self::MobileLow | Self::MobileHigh | Self::Deck)
+    }
 }
 
 /// Whether `device_model` (`regia_platform::OsInfo::device_model`: the DMI vendor and product
@@ -540,6 +549,11 @@ pub struct RenderProfile {
     pub reflection_probes: bool,
     /// Parallax occlusion mapping. Desktop High and Ultra only; the material scale must also be set.
     pub parallax_occlusion: bool,
+    /// Silhouette-clipped parallax occlusion (ADR-16683). On for Desktop High and Ultra,
+    /// so Medium (a High row at a lower scale) and Cinematic (an Ultra row) inherit it.
+    /// Mobile, Deck and Desktop Low stay off; a material opts in there. A runtime change
+    /// of this field moves the profile off its preset.
+    pub silhouette_pom: bool,
     /// Cheaper terrain shading for mid-range GPUs. Off in every preset (it changes pixels
     /// beyond the distances it names; ADR-041 rule); a game opts in.
     pub terrain_budget: TerrainBudget,
@@ -572,11 +586,29 @@ pub struct RenderProfile {
     /// CPU pipelining of the frame (ADR-2074, `book/agents/frame-pipelining.md`). Off in every
     /// preset; the frames are the same either way.
     pub frame_pipelining: crate::FramePipelining,
+    /// Record each shadow kind (sun cascade or local-light atlas) on its own command encoder on
+    /// the compute pool when the frame's shadow casters are many enough (ADR-16074,
+    /// `book/agents/parallel-encode.md`). The frames are the same either way. Off in every preset:
+    /// with GPU-driven instancing each kind records in microseconds, so waiting for the tasks costs
+    /// the frame thread more than recording in parallel saves. `RenderSettings::preset` ignores it,
+    /// so switching it does not change the preset.
+    pub parallel_encode: bool,
     /// Screen-space subsurface scattering for materials that ask for it ([`crate::subsurface`],
     /// ADR-2049). Off in every preset: the materials draw without the blur, and a frame costs
     /// nothing for it. On, a frame adds three pooled targets and two blur passes only while a
     /// scattering material is visible.
     pub subsurface_scattering: bool,
+    /// Screen-space blend where a mesh meets sand, terrain or another mesh (ADR-16524).
+    /// Off in every preset: the frame is unchanged and allocates nothing. On, a single-sample
+    /// frame blends a few pixels across edges whose material width is above 0.
+    /// `RenderSettings::preset` ignores it, so switching it does not change the preset.
+    pub mesh_blend: bool,
+    /// Sun caustics of thick glass (`frame/glass_caustics.rs`): a
+    /// refracting caster with a volume thickness bends the sun, and the light lands only where the
+    /// shadow maps say it reaches. Off in every preset: the glass casts its straight tint. On, a
+    /// frame adds passes only while such a caster is in the translucent sun cascades.
+    /// `RenderSettings::preset` ignores it, so switching it does not change the preset.
+    pub glass_caustics: bool,
     /// Spatiotemporal blue noise (N5, ADR-2075, [`crate::blue_noise`]) for the frame's stochastic
     /// passes: stochastic SSR's ray directions and the spiral rotation of SSGI and SSAO, in place
     /// of interleaved gradient noise. Off in every preset. Off, a frame is unchanged and creates
@@ -712,6 +744,15 @@ pub struct RenderProfile {
     /// the LUT sky are unchanged. Off in every preset; a
     /// host turns it on at runtime, which [`crate::RenderSettings::preset`] ignores.
     pub aerial_from_tables: bool,
+    /// How often the physical sky's tables follow a moving sun or camera height, in updates per
+    /// second (at most [`crate::MAX_SKY_UPDATE_HZ`]). Each update is integrated in strips over
+    /// one period and blended in over the next, so no frame pays for a whole set of tables; a
+    /// change too large to blend still rebuilds them at once. 0 rebuilds them whole on every
+    /// change. Counts as 0 unless the renderer builds its sky on a worker
+    /// ([`crate::FrameRenderer::set_async_sky`]) or is given its frame steps
+    /// ([`crate::FrameRenderer::set_sky_dt`]). 8 in the interactive presets, 0 for offline
+    /// frames; [`crate::RenderSettings::preset`] ignores it.
+    pub sky_update_hz: u32,
     /// Horizon-based ambient occlusion (ADR-3202, `book/agents/contact-calibration.md`): the GTAO
     /// rows of [`Self::ssao`] run the horizon-slice kernel (Jimenez et al. 2016) with a falloff
     /// on each depth sample's column, instead of the point obscurance kernel. A box's foot then
@@ -813,6 +854,17 @@ pub struct RenderProfile {
     /// turns it on ([`crate::quality::QualityTier::very_low_columns`]), and a host may turn it on
     /// with any row ([`crate::RenderSettings::preset`] ignores it).
     pub lod_at_render_height: bool,
+    /// How many planar reflection views this profile may draw (`0` draws none). Mobile and Deck
+    /// presets are 0, Desktop Low is 1, and Desktop High, Ultra and Cinematic are 2.
+    /// [`crate::RenderSettings::preset`] ignores it, so a host may turn the views on for a tier
+    /// that ships them off. A [`crate::PlanarReflectionBudget`] resource replaces this cap and
+    /// the texel budget together.
+    pub max_planar_reflectors: u32,
+    /// Strength of the lava heat-haze distortion (ADR-16606), 0..=4. `0` records no pass.
+    /// Mobile, Desktop Low and Deck are `0`. Desktop High and Ultra are `1`; Cinematic copies
+    /// Ultra. [`crate::RenderSettings::preset`] ignores it, so `render.set_lava_heat_haze` keeps
+    /// the preset. The pass reads this value from the profile when the water sync publishes it.
+    pub lava_heat_haze: f32,
 }
 
 /// Opt-in terrain shading cuts, each beyond a distance from the eye (measured on a partner game's maps at 1440p on an
@@ -859,6 +911,16 @@ pub struct TerrainBudget {
     /// every preset); a host building its [`FrameQuality`] itself sets both. Not a cut:
     /// [`Self::is_off`] does not look at it.
     pub foliage_subsurface: bool,
+    /// Store the terrain virtual-texture surface atlas with BC3 pages (ADR-16665) when the
+    /// device can sample BC. Off in every preset. [`crate::RenderSettings::preset`] ignores it,
+    /// and [`Self::is_off`] does not look at it. A device without `TEXTURE_COMPRESSION_BC`, a
+    /// split cache, or a page slot that is not a multiple of 4 keeps the RGBA16F atlas.
+    pub vt_block_compress: bool,
+    /// The ground under the terrain's grass darkens by the canopy the grass mask puts over it, on
+    /// the grass tier that casts no grass shadows (Low: Desktop Low and Deck, ADR-16718). The other
+    /// tiers draw the same frame either way. Off in every preset. Not a cut: [`Self::is_off`] does
+    /// not look at it.
+    pub grass_grounding: bool,
 }
 
 impl TerrainBudget {
@@ -874,6 +936,8 @@ impl TerrainBudget {
         vt_late_depth: false,
         anisotropy: Self::MAX_ANISOTROPY,
         foliage_subsurface: false,
+        vt_block_compress: false,
+        grass_grounding: false,
     };
 
     /// The measured mid-range tier: hardware-filtered normals, two layers past 150 m, the
@@ -886,6 +950,8 @@ impl TerrainBudget {
         vt_late_depth: false,
         anisotropy: 8,
         foliage_subsurface: false,
+        vt_block_compress: false,
+        grass_grounding: false,
     };
 
     /// No cuts, with anisotropic filtering at `level` (0 or 1 = off).
@@ -965,6 +1031,23 @@ impl RenderProfile {
         ((output_height as f32 * scale).round() as u32).max(1)
     }
 
+    /// Whether this profile runs the local tone pass.
+    ///
+    /// Matches [`RenderProfilePreset::allows_local_tone`] for every row
+    /// [`Self::from_preset`] builds. A Deck row is `frame_cap_fps` of
+    /// [`RenderProfilePreset::DECK_FRAME_CAP_FPS`] with `horizontal_plus`. A mobile row has
+    /// lens effects, motion blur and depth of field off and a render scale other than the
+    /// desktop-low `0.75`. Desktop Low stays on.
+    #[must_use]
+    pub fn allows_local_tone(&self) -> bool {
+        if self.frame_cap_fps == Some(RenderProfilePreset::DECK_FRAME_CAP_FPS) && self.horizontal_plus {
+            return false;
+        }
+        let mobile =
+            !self.lens_effects && !self.motion_blur && !self.depth_of_field && self.render_scale != 0.75;
+        !mobile
+    }
+
     /// Returns the table row for `preset`.
     #[must_use]
     pub fn from_preset(preset: RenderProfilePreset) -> Self {
@@ -1020,7 +1103,10 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
+                glass_caustics: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1043,6 +1129,7 @@ impl RenderProfile {
                 shadow_occlusion: false,
                 many_light_sampling: false,
                 aerial_from_tables: false,
+                sky_update_hz: 8,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
                 stochastic_shadows: StochasticShadows::OFF,
@@ -1057,6 +1144,9 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 0,
+                lava_heat_haze: 0.0,
+                silhouette_pom: false,
             },
             RenderProfilePreset::MobileHigh => Self {
                 hdr_target: HdrTarget::Rg11B10,
@@ -1115,7 +1205,10 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
+                glass_caustics: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1138,6 +1231,7 @@ impl RenderProfile {
                 shadow_occlusion: false,
                 many_light_sampling: false,
                 aerial_from_tables: false,
+                sky_update_hz: 8,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
                 stochastic_shadows: StochasticShadows::OFF,
@@ -1152,6 +1246,9 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 0,
+                lava_heat_haze: 0.0,
+                silhouette_pom: false,
             },
             RenderProfilePreset::DesktopLow => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1208,7 +1305,10 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
+                glass_caustics: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1231,6 +1331,7 @@ impl RenderProfile {
                 shadow_occlusion: false,
                 many_light_sampling: false,
                 aerial_from_tables: false,
+                sky_update_hz: 8,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
                 stochastic_shadows: StochasticShadows::OFF,
@@ -1245,6 +1346,9 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 1,
+                lava_heat_haze: 0.0,
+                silhouette_pom: false,
             },
             RenderProfilePreset::DesktopHigh => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1302,7 +1406,10 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
+                glass_caustics: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1325,6 +1432,7 @@ impl RenderProfile {
                 shadow_occlusion: false,
                 many_light_sampling: false,
                 aerial_from_tables: false,
+                sky_update_hz: 8,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
                 stochastic_shadows: StochasticShadows::OFF,
@@ -1339,6 +1447,9 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 2,
+                lava_heat_haze: 1.0,
+                silhouette_pom: true,
             },
             RenderProfilePreset::DesktopUltra => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1391,7 +1502,10 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: ULTRA_SUN_SHADOW_TRACE,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
+                glass_caustics: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1414,6 +1528,7 @@ impl RenderProfile {
                 shadow_occlusion: false,
                 many_light_sampling: false,
                 aerial_from_tables: false,
+                sky_update_hz: 8,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
                 stochastic_shadows: StochasticShadows::OFF,
@@ -1428,6 +1543,9 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 2,
+                lava_heat_haze: 1.0,
+                silhouette_pom: true,
             },
             RenderProfilePreset::Deck => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1484,7 +1602,10 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
+                glass_caustics: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1507,6 +1628,7 @@ impl RenderProfile {
                 shadow_occlusion: false,
                 many_light_sampling: false,
                 aerial_from_tables: false,
+                sky_update_hz: 8,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
                 stochastic_shadows: StochasticShadows::OFF,
@@ -1521,6 +1643,9 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 0,
+                lava_heat_haze: 0.0,
+                silhouette_pom: false,
             },
             RenderProfilePreset::Cinematic => crate::cinematic::cinematic_profile(),
         }
@@ -1541,14 +1666,19 @@ impl RenderProfile {
 
     /// Internal render width/height from the output size and
     /// [`render_scale`](Self::render_scale), or the exact size of
-    /// [`upscale_quality`](Self::upscale_quality) when one is set.
+    /// [`upscale_quality`](Self::upscale_quality) when one is set. A non-finite scale reads as 1.
     #[must_use]
     pub fn scaled_extent(&self, output_width: u32, output_height: u32) -> (u32, u32) {
         if let Some(mode) = self.upscale_quality {
             return mode.render_size((output_width, output_height));
         }
-        let w = ((output_width as f32) * self.render_scale).round().max(1.0) as u32;
-        let h = ((output_height as f32) * self.render_scale).round().max(1.0) as u32;
+        let scale = if self.render_scale.is_finite() {
+            self.render_scale
+        } else {
+            1.0
+        };
+        let w = ((output_width as f32) * scale).round().max(1.0) as u32;
+        let h = ((output_height as f32) * scale).round().max(1.0) as u32;
         (w, h)
     }
 }
@@ -1707,6 +1837,10 @@ pub struct FrameQuality {
     ///
     /// Packed in `LabFrame::pcss.z`. `quality.w` is the PCSS noise index.
     pub parallax_occlusion: bool,
+    /// Silhouette-clipped parallax occlusion (ADR-16683). Off on the lab and editor
+    /// baselines, so existing goldens stay put. Packed in `LabFrame::interior_half.w`
+    /// bit 9 (512). Bit 8 stays the hashed-hair temporal flag.
+    pub silhouette_pom: bool,
     /// Opt-in terrain shading cuts handed to the shared draw ([`TerrainBudget`]).
     pub terrain_budget: TerrainBudget,
     /// Screen-space refraction for transmissive materials
@@ -1724,8 +1858,14 @@ pub struct FrameQuality {
     pub sun_shadow_trace: crate::hwrt::RtShadowRequest,
     /// See [`RenderProfile::frame_pipelining`]. Off on every baseline.
     pub frame_pipelining: crate::FramePipelining,
+    /// See [`RenderProfile::parallel_encode`]. Off on every baseline.
+    pub parallel_encode: bool,
     /// See [`RenderProfile::subsurface_scattering`]. Off on every baseline.
     pub subsurface_scattering: bool,
+    /// See [`RenderProfile::mesh_blend`]. Off on every baseline.
+    pub mesh_blend: bool,
+    /// See [`RenderProfile::glass_caustics`]. Off on every baseline.
+    pub glass_caustics: bool,
     /// See [`RenderProfile::blue_noise`]. Off on every baseline.
     pub blue_noise: bool,
     /// See [`RenderProfile::order_independent_transparency`]. Off on every baseline.
@@ -1760,6 +1900,8 @@ pub struct FrameQuality {
     pub many_light_sampling: bool,
     /// See [`RenderProfile::aerial_from_tables`]. Off on every baseline.
     pub aerial_from_tables: bool,
+    /// See [`RenderProfile::sky_update_hz`]. 0 on every baseline.
+    pub sky_update_hz: u32,
     /// See [`RenderProfile::horizon_ao`]. Off on every baseline.
     pub horizon_ao: bool,
     /// See [`RenderProfile::angular_sun_penumbra`]. Off on every baseline.
@@ -1826,7 +1968,10 @@ impl FrameQuality {
         visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
         sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
         frame_pipelining: crate::FramePipelining::OFF,
+        parallel_encode: false,
         subsurface_scattering: false,
+        mesh_blend: false,
+        glass_caustics: false,
         blue_noise: false,
         order_independent_transparency: false,
         oit_mode: crate::OitMode::Weighted,
@@ -1840,6 +1985,7 @@ impl FrameQuality {
         lightmap_tier: crate::lightmap::LightmapTier::Full,
         many_light_sampling: false,
         aerial_from_tables: false,
+        sky_update_hz: 0,
         horizon_ao: false,
         angular_sun_penumbra: false,
         stochastic_shadows: StochasticShadows::OFF,
@@ -1847,6 +1993,7 @@ impl FrameQuality {
         subsurface_kernel: crate::subsurface::SubsurfaceKernel::Screen,
 
         cluster_residency: crate::visbuffer::ClusterResidency::OFF,
+        silhouette_pom: false,
     };
 
     /// Editor viewport, material preview and prefab edit (`specs/13` § 12).
@@ -1906,7 +2053,10 @@ impl FrameQuality {
         visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
         sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
         frame_pipelining: crate::FramePipelining::OFF,
+        parallel_encode: false,
         subsurface_scattering: false,
+        mesh_blend: false,
+        glass_caustics: false,
         blue_noise: false,
         order_independent_transparency: false,
         oit_mode: crate::OitMode::Weighted,
@@ -1920,6 +2070,7 @@ impl FrameQuality {
         lightmap_tier: crate::lightmap::LightmapTier::Full,
         many_light_sampling: false,
         aerial_from_tables: false,
+        sky_update_hz: 0,
         horizon_ao: false,
         angular_sun_penumbra: false,
         stochastic_shadows: StochasticShadows::OFF,
@@ -1927,6 +2078,7 @@ impl FrameQuality {
         subsurface_kernel: crate::subsurface::SubsurfaceKernel::Screen,
 
         cluster_residency: crate::visbuffer::ClusterResidency::OFF,
+        silhouette_pom: false,
     };
 
     /// The quality the render profile prescribes.
@@ -1943,6 +2095,8 @@ impl FrameQuality {
             },
             render_scale_permille: match profile.upscale_quality {
                 Some(mode) => mode.permille() as u16,
+                // The cast would make 0 of a NaN: a frame of one pixel.
+                None if profile.render_scale.is_nan() => 1000,
                 None => (profile.render_scale.clamp(0.05, 1.0) * 1000.0).round() as u16,
             },
             hdr_target: profile.hdr_target,
@@ -1997,7 +2151,10 @@ impl FrameQuality {
             visibility_path: profile.visibility_path,
             sun_shadow_trace: profile.sun_shadow_trace,
             frame_pipelining: profile.frame_pipelining,
+            parallel_encode: profile.parallel_encode,
             subsurface_scattering: profile.subsurface_scattering,
+            mesh_blend: profile.mesh_blend,
+            glass_caustics: profile.glass_caustics,
             blue_noise: profile.blue_noise,
             order_independent_transparency: profile.order_independent_transparency,
             oit_mode: profile.oit_mode,
@@ -2013,6 +2170,7 @@ impl FrameQuality {
             lightmap_tier: profile.lightmap_tier,
             many_light_sampling: profile.many_light_sampling,
             aerial_from_tables: profile.aerial_from_tables,
+            sky_update_hz: profile.sky_update_hz,
             horizon_ao: profile.horizon_ao,
             angular_sun_penumbra: profile.angular_sun_penumbra,
             stochastic_shadows: profile.stochastic_shadows,
@@ -2020,6 +2178,7 @@ impl FrameQuality {
             subsurface_kernel: profile.subsurface_kernel,
 
             cluster_residency: profile.cluster_residency,
+            silhouette_pom: profile.silhouette_pom,
         }
     }
 
@@ -2254,6 +2413,12 @@ impl FrameQuality {
     }
 }
 
+/// Fewest shadow casters, summed over a frame's shadow jobs, for which
+/// [`RenderProfile::parallel_encode`] records the shadow kinds on the compute pool (ADR-16074).
+/// Below it the fan-out's fixed cost (a scope, an encoder and a command buffer per kind) is
+/// larger than what recording in parallel saves, and the kinds record on the frame thread.
+pub const PARALLEL_ENCODE_MIN_CASTERS: usize = 256;
+
 /// Largest `max_lights_per_cluster` in the profile table. The cluster index buffer
 /// is allocated for this so a preset change does not rebuild it.
 pub const MAX_LIGHTS_PER_CLUSTER: u32 = 256;
@@ -2342,6 +2507,32 @@ impl RtReflectionsPlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-16074: parallel shadow recording is off in every preset, and `FrameQuality` carries
+    /// the profile's choice either way.
+    #[test]
+    fn parallel_encode_per_preset() {
+        for preset in RenderProfilePreset::WITH_OFFLINE {
+            let profile = RenderProfile::from_preset(preset);
+            let want = false;
+            assert_eq!(profile.parallel_encode, want, "{preset:?}");
+            assert_eq!(
+                FrameQuality::from_profile(&profile).parallel_encode,
+                want,
+                "{preset:?}"
+            );
+            let mut flipped = profile.clone();
+            flipped.parallel_encode = !want;
+            assert_eq!(
+                FrameQuality::from_profile(&flipped).parallel_encode,
+                !want,
+                "{preset:?}"
+            );
+        }
+        for (name, quality) in [("LAB", FrameQuality::LAB), ("EDITOR", FrameQuality::EDITOR)] {
+            assert!(!quality.parallel_encode, "{name}");
+        }
+    }
 
     #[test]
     fn terrain_anisotropy_per_preset() {
@@ -2451,8 +2642,10 @@ mod tests {
         assert_eq!(q.probe_budget(8), 4);
         assert!(p.paged_sun_shadows && p.ssr && p.screen_space_gi && p.reflection_probes);
         assert!(p.parallax_occlusion && q.parallax_occlusion);
+        assert!(p.silhouette_pom && q.silhouette_pom);
         const {
             assert!(!FrameQuality::LAB.parallax_occlusion);
+            assert!(!FrameQuality::LAB.silhouette_pom);
         };
         assert_eq!(p.gi, GiMode::Probes);
         assert_eq!(q.gi, GiMode::Probes);
@@ -2465,6 +2658,21 @@ mod tests {
         assert_eq!(ultra_q.pcss_taps(), (12, 16));
         assert!(ultra_q.full_res_reflections());
         assert!(ultra_q.reuse_static_screen());
+    }
+
+    /// A scale that is not a number renders at the output size, as [`RenderProfile::lod_height`]
+    /// reads it, not into a single pixel.
+    #[test]
+    fn a_render_scale_that_is_not_a_number_is_native() {
+        let profile = RenderProfile {
+            render_scale: f32::NAN,
+            upscale_quality: None,
+            ..RenderProfile::default()
+        };
+        let quality = FrameQuality::from_profile(&profile);
+        assert_eq!(quality.render_scale_permille, 1000);
+        assert_eq!(quality.scaled_extent(1920, 1080), (1920, 1080));
+        assert_eq!(profile.scaled_extent(1920, 1080), (1920, 1080));
     }
 
     #[test]
@@ -2537,15 +2745,47 @@ mod tests {
         assert!(!p.ssr && !p.screen_space_gi && p.gi == GiMode::Ambient);
         let high = RenderProfile::from_preset(RenderProfilePreset::DesktopHigh);
         assert!(high.parallax_occlusion);
+        assert!(high.silhouette_pom);
         assert!(FrameQuality::from_profile(&high).parallax_occlusion);
+        assert!(FrameQuality::from_profile(&high).silhouette_pom);
         const {
             assert!(!FrameQuality::EDITOR.parallax_occlusion);
+            assert!(!FrameQuality::EDITOR.silhouette_pom);
         };
         let low = RenderProfile::from_preset(RenderProfilePreset::DesktopLow);
         assert_eq!(low.gi, GiMode::Ambient);
         assert!(!low.ssr && !low.reflection_probes);
         assert!(low.gpu_driven && low.paged_sun_shadows);
         assert!(!p.parallax_occlusion && !mobile.parallax_occlusion && !low.parallax_occlusion);
+        assert!(!p.silhouette_pom && !mobile.silhouette_pom && !low.silhouette_pom);
+    }
+
+    /// ADR-16683: Desktop Medium and up run silhouette POM. Medium copies the High row,
+    /// Cinematic copies Ultra. A runtime flip is not masked, so `preset()` returns none.
+    #[test]
+    fn silhouette_pom_follows_desktop_medium_and_up() {
+        use crate::quality::QualityTier;
+        for tier in [QualityTier::Medium, QualityTier::High, QualityTier::Ultra] {
+            assert!(tier.profile().silhouette_pom, "{tier:?}");
+            assert!(
+                FrameQuality::from_profile(&tier.profile()).silhouette_pom,
+                "{tier:?}"
+            );
+        }
+        assert!(RenderProfile::from_preset(RenderProfilePreset::Cinematic).silhouette_pom);
+        for tier in [
+            QualityTier::VeryLow,
+            QualityTier::Low,
+            QualityTier::MobileLow,
+            QualityTier::MobileHigh,
+            QualityTier::Deck,
+        ] {
+            assert!(!tier.profile().silhouette_pom, "{tier:?}");
+        }
+        let mut settings = crate::RenderSettings::from_profile(RenderProfilePreset::DesktopHigh);
+        assert_eq!(settings.preset(), Some(RenderProfilePreset::DesktopHigh));
+        settings.profile.silhouette_pom = false;
+        assert_eq!(settings.preset(), None);
     }
 
     #[test]
@@ -2682,6 +2922,52 @@ mod tests {
             ..RenderProfile::default()
         };
         assert!(FrameQuality::from_profile(&opted).subsurface_scattering);
+    }
+
+    /// Mesh blend is off on every preset and baseline, and a profile that turns it on keeps
+    /// its preset (ADR-16524).
+    #[test]
+    fn mesh_blend_is_off_on_every_preset_and_baseline() {
+        for preset in RenderProfilePreset::ALL {
+            let profile = RenderProfile::from_preset(preset);
+            assert!(!profile.mesh_blend, "{preset:?}");
+            assert!(!FrameQuality::from_profile(&profile).mesh_blend, "{preset:?}");
+        }
+        assert!(!RenderProfile::default().mesh_blend);
+        for baseline in [FrameQuality::LAB, FrameQuality::EDITOR] {
+            assert!(!baseline.mesh_blend);
+        }
+        let opted = RenderProfile {
+            mesh_blend: true,
+            ..RenderProfile::default()
+        };
+        assert!(FrameQuality::from_profile(&opted).mesh_blend);
+        let mut settings = crate::RenderSettings::from_profile(RenderProfilePreset::DesktopHigh);
+        settings.profile.mesh_blend = true;
+        assert_eq!(settings.preset(), Some(RenderProfilePreset::DesktopHigh));
+    }
+
+    /// Glass caustics are off on every preset and baseline, and a profile that turns them on keeps
+    /// its preset.
+    #[test]
+    fn glass_caustics_are_off_on_every_preset_and_baseline() {
+        for preset in RenderProfilePreset::ALL {
+            let profile = RenderProfile::from_preset(preset);
+            assert!(!profile.glass_caustics, "{preset:?}");
+            assert!(!FrameQuality::from_profile(&profile).glass_caustics, "{preset:?}");
+        }
+        assert!(!RenderProfile::default().glass_caustics);
+        for baseline in [FrameQuality::LAB, FrameQuality::EDITOR] {
+            assert!(!baseline.glass_caustics);
+        }
+        let opted = RenderProfile {
+            glass_caustics: true,
+            ..RenderProfile::default()
+        };
+        assert!(FrameQuality::from_profile(&opted).glass_caustics);
+        let mut settings = crate::RenderSettings::from_profile(RenderProfilePreset::DesktopHigh);
+        settings.profile.glass_caustics = true;
+        assert_eq!(settings.preset(), Some(RenderProfilePreset::DesktopHigh));
     }
 
     /// Every preset and baseline runs weighted blended when it runs OIT (ADR-10993); a profile's
@@ -3187,6 +3473,30 @@ mod tests {
         );
     }
 
+    /// ADR-16718: the grass grounding is off in every preset and baseline; opting in keeps the
+    /// preset other systems take their tier from, and changes no terrain tier by itself.
+    #[test]
+    fn grass_grounding_is_opt_in() {
+        for preset in RenderProfilePreset::ALL {
+            let profile = RenderProfile::from_preset(preset);
+            assert!(!profile.terrain_budget.grass_grounding, "{preset:?}");
+            let mut settings = crate::RenderSettings::from_profile(preset);
+            settings.profile.terrain_budget.grass_grounding = true;
+            assert_eq!(settings.preset(), Some(preset), "{preset:?} keeps its preset");
+            assert!(settings.quality().terrain_budget.grass_grounding, "{preset:?}");
+        }
+        for baseline in [FrameQuality::LAB, FrameQuality::EDITOR] {
+            assert!(!baseline.terrain_budget.grass_grounding);
+        }
+        assert!(
+            TerrainBudget {
+                grass_grounding: true,
+                ..TerrainBudget::OFF
+            }
+            .is_off()
+        );
+    }
+
     /// ADR-3170 (MSAA stays a fallback of the subsurface pass): no preset renders multisampled, so
     /// the `msaa` reason is reached only by a host's own choice, and the reason is a stable code.
     #[test]
@@ -3378,5 +3688,23 @@ mod tests {
         assert!(P::ALL.iter().all(|p| *p == P::Default || !p.row_default()));
         assert_eq!(P::Default.row_default(), RT_REFLECTIONS_PRESET_DEFAULT);
         assert!(!RenderProfile::default().rt_reflections);
+    }
+
+    #[test]
+    fn local_tone_matches_every_preset() {
+        for preset in crate::RenderProfilePreset::WITH_OFFLINE {
+            let profile = crate::RenderProfile::from_preset(preset);
+            assert_eq!(
+                profile.allows_local_tone(),
+                preset.allows_local_tone(),
+                "{}",
+                preset.name()
+            );
+        }
+        assert!(!crate::RenderProfilePreset::Deck.allows_local_tone());
+        assert!(!crate::RenderProfilePreset::MobileLow.allows_local_tone());
+        assert!(!crate::RenderProfilePreset::MobileHigh.allows_local_tone());
+        assert!(crate::RenderProfilePreset::DesktopLow.allows_local_tone());
+        assert!(crate::RenderProfilePreset::Cinematic.allows_local_tone());
     }
 }

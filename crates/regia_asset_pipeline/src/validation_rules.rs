@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `config/validation.ron` (v1) and the rule validators `path_style`, `size_budget` and
-//! `dependency_rules` (spec 32 § 4.4, ADR-1668).
+//! `config/validation.ron` (v2) and the rule validators `path_style`, `size_budget` and
+//! `dependency_rules` (spec 32 § 4.4, § 14; ADR-1668, ADR-16449).
 //!
-//! The file carries the run options (`validate_on_save`, `cook`, `exclude`, `roots`), the existing
-//! [`ValidationConfig`] limits and a list of [`Rule`]s. Loading is strict: an unknown field or variant is
-//! a [`ValidationFileError`] (`invalid_config`) with the line and column in the message. The validators
-//! read only the [`AssetSet`](crate::asset_graph::AssetSet) and its graph, never the disk.
+//! The file carries the run options (`validate_on_save`, `cook`, `exclude`, `roots`, `write_check`),
+//! the existing [`ValidationConfig`] limits and a list of [`Rule`]s. Loading is strict: an unknown
+//! field or variant is a [`ValidationFileError`] (`invalid_config`) with the line and column in the
+//! message. Version 1 files load unchanged with default [`WriteCheckConfig`] and upgrade in memory
+//! to version 2. The validators read only the [`AssetSet`](crate::asset_graph::AssetSet) and its
+//! graph, never the disk.
 
 use std::collections::BTreeSet;
 
@@ -20,7 +22,50 @@ use crate::validators::{
 };
 
 /// The `format_version` of `config/validation.ron`.
-pub const VALIDATION_FILE_FORMAT_VERSION: u32 = 1;
+pub const VALIDATION_FILE_FORMAT_VERSION: u32 = 2;
+
+/// What happens after an agent write and when Play is requested with open findings (spec 32 § 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WriteCheckMode {
+    /// No automatic check on agent writes; `scene.check` still runs on demand.
+    Off,
+    /// Attach findings in the write's `check` result key and publish to the Problems panel.
+    #[default]
+    Report,
+    /// As `Report`, and hold Play while any open finding meets or exceeds `block_play_on`.
+    Block,
+}
+
+/// Minimum finding severity that holds Play when [`WriteCheckConfig::mode`] is [`WriteCheckMode::Block`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BlockPlayOn {
+    /// Hold Play on any `Error` or `Warning` finding.
+    Warning,
+    /// Hold Play only on `Error` findings (default).
+    #[default]
+    Error,
+}
+
+impl BlockPlayOn {
+    /// Whether a finding of `severity` meets or exceeds this threshold.
+    #[must_use]
+    pub const fn blocks(self, severity: Severity) -> bool {
+        match self {
+            Self::Error => matches!(severity, Severity::Error),
+            Self::Warning => matches!(severity, Severity::Error | Severity::Warning),
+        }
+    }
+}
+
+/// Policy for automatic checks after agent writes and Play holds (spec 32 § 14, v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WriteCheckConfig {
+    /// Whether agent writes run checks and whether open findings hold Play.
+    pub mode: WriteCheckMode,
+    /// Minimum finding severity that holds Play under [`WriteCheckMode::Block`].
+    pub block_play_on: BlockPlayOn,
+}
 
 /// What the cook does with validation findings (spec 32 § 4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -270,19 +315,23 @@ pub fn validation_file_schema_fingerprint() -> String {
         variants::<NameStyle>(),
         variants::<NameTarget>(),
         variants::<crate::validators::Severity>(),
+        serde_field_names::<WriteCheckConfig>(),
+        variants::<WriteCheckMode>(),
+        variants::<BlockPlayOn>(),
     ])
 }
 
-/// `config/validation.ron` is at its first version: no migration steps.
+/// `config/validation.ron` v1 differs only by the absent `write_check` field, so `upgrade-project`
+/// rewrites v1 files to v2.
 #[must_use]
 pub fn validation_file_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
 }
 
-/// `config/validation.ron` v1.
+/// `config/validation.ron` v2 (spec 32 §§ 4.4, 14; v1 files load with default `write_check`).
 ///
 /// Source-lint thresholds are not stored here. They live in `config/source_lint.ron`
-/// (`source_lint`, ADR-8248). This frozen file is unchanged.
+/// (`source_lint`, ADR-8248).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidationFile {
@@ -308,6 +357,9 @@ pub struct ValidationFile {
     /// The rules.
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Policy for automatic checks after agent writes and Play holds (v2, spec 32 § 14).
+    #[serde(default)]
+    pub write_check: WriteCheckConfig,
 }
 
 impl Default for ValidationFile {
@@ -320,25 +372,29 @@ impl Default for ValidationFile {
             roots: Vec::new(),
             limits: ValidationConfig::default(),
             rules: Vec::new(),
+            write_check: WriteCheckConfig::default(),
         }
     }
 }
 
 impl ValidationFile {
-    /// Parse and check `config/validation.ron`.
+    /// Parse and check `config/validation.ron`. Version 1 files load unchanged with default
+    /// [`WriteCheckConfig`] and upgrade in memory to [`VALIDATION_FILE_FORMAT_VERSION`].
     ///
     /// # Errors
     ///
-    /// [`ValidationFileError`] for bad RON (unknown fields included), a newer version, a repeated rule
-    /// id or a malformed rule.
+    /// [`ValidationFileError`] for bad RON (unknown fields included), a newer or zero version, a
+    /// repeated rule id or a malformed rule.
     pub fn from_ron(text: &str) -> Result<Self, ValidationFileError> {
-        let file: Self = ron::from_str(text).map_err(|e| ValidationFileError::Parse(e.to_string()))?;
-        if file.format_version > VALIDATION_FILE_FORMAT_VERSION {
+        let mut file: Self = ron::from_str(text).map_err(|e| ValidationFileError::Parse(e.to_string()))?;
+        if file.format_version == 0 || file.format_version > VALIDATION_FILE_FORMAT_VERSION {
             return Err(ValidationFileError::Version {
                 found: file.format_version,
                 supported: VALIDATION_FILE_FORMAT_VERSION,
             });
         }
+        // v1 -> v2 adds only the optional `write_check` field, so a v1 file upgrades in place.
+        file.format_version = VALIDATION_FILE_FORMAT_VERSION;
         let mut seen = BTreeSet::new();
         for rule in &file.rules {
             let id = rule.id();
@@ -1071,5 +1127,34 @@ mod tests {
                 .len(),
             6
         );
+    }
+
+    #[test]
+    fn v1_loads_with_write_check_defaults_and_v2_parses_modes() {
+        let v1 = file("(format_version: 1, cook: Warn)");
+        assert_eq!(v1.format_version, VALIDATION_FILE_FORMAT_VERSION);
+        assert_eq!(v1.write_check.mode, WriteCheckMode::Report);
+        assert_eq!(v1.write_check.block_play_on, BlockPlayOn::Error);
+
+        let v2 = file("(format_version: 2, write_check: (mode: Block, block_play_on: Warning))");
+        assert_eq!(v2.write_check.mode, WriteCheckMode::Block);
+        assert_eq!(v2.write_check.block_play_on, BlockPlayOn::Warning);
+        assert!(v2.write_check.block_play_on.blocks(Severity::Error));
+        assert!(v2.write_check.block_play_on.blocks(Severity::Warning));
+        assert!(!v2.write_check.block_play_on.blocks(Severity::Info));
+
+        assert!(BlockPlayOn::Error.blocks(Severity::Error));
+        assert!(!BlockPlayOn::Error.blocks(Severity::Warning));
+
+        let off = file("(format_version: 2, write_check: (mode: Off))");
+        assert_eq!(off.write_check.mode, WriteCheckMode::Off);
+        assert_eq!(off.write_check.block_play_on, BlockPlayOn::Error);
+
+        let err = ValidationFile::from_ron("(format_version: 2, write_check: (bogus: true))")
+            .expect_err("unknown field in write_check");
+        assert_eq!(err.code(), "invalid_config");
+
+        let zero = ValidationFile::from_ron("(format_version: 0)").expect_err("zero version");
+        assert!(matches!(zero, ValidationFileError::Version { found: 0, .. }));
     }
 }

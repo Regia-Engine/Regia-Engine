@@ -50,7 +50,15 @@ pub fn locale_from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
 }
 
 /// Normalises a BCP-47 tag reported by the OS (`en_US` → `en-US`); `und` and empty give `None`.
-#[cfg_attr(all(unix, not(target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos",
+        target_os = "ios"
+    ),
+    allow(dead_code)
+)]
 pub(crate) fn normalise_language_tag(tag: &str) -> Option<String> {
     let tag = tag.trim();
     if tag.is_empty() || tag == "und" {
@@ -71,10 +79,7 @@ pub(crate) fn first_apple_language(output: &str) -> Option<String> {
 }
 
 /// `MemTotal` from `/proc/meminfo`, in bytes.
-#[cfg_attr(
-    any(windows, target_os = "macos", target_os = "ios", target_arch = "wasm32"),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(crate) fn meminfo_total_bytes(meminfo: &str) -> Option<u64> {
     let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
     let mut fields = line["MemTotal:".len()..].split_whitespace();
@@ -91,10 +96,7 @@ pub(crate) fn meminfo_total_bytes(meminfo: &str) -> Option<u64> {
 
 /// A value from an `os-release` file (`KEY=value`, `KEY="quoted value"`), with shell-style quotes
 /// and backslash escapes removed.
-#[cfg_attr(
-    not(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios")))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
 pub(crate) fn os_release_value(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
         let line = line.trim();

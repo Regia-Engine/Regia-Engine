@@ -22,6 +22,14 @@ use crate::outliner::{HierarchyNode, display_name, hierarchy_tree};
 use crate::selection::{SelectMode, Selection};
 use crate::viewport_agent::Handler;
 
+/// Levels below the roots `editor.hierarchy` lists when `max_depth` is absent.
+pub const DEFAULT_TREE_DEPTH: u64 = 16;
+
+/// Most levels below the roots one `editor.hierarchy` call lists. A level is an object inside an
+/// array, two levels of JSON nesting, and common JSON readers stop at 128: this many leave room for
+/// the envelope around the tree.
+pub const MAX_TREE_DEPTH: u64 = 48;
+
 const P_ENTITIES: ParamSchema = ParamSchema {
     name: "entities",
     kind: "array",
@@ -151,7 +159,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "max_depth",
                         kind: "number",
                         required: false,
-                        description: "Levels below the roots to include (0 = roots only); absent = all.",
+                        description: "Levels below the roots to include (0 = roots only; default 16, more than 48 reads 48). An \
+                            entity whose children the limit leaves out says `truncated`: read on with it as `root`.",
                     },
                     ParamSchema {
                         name: "filter",
@@ -164,7 +173,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     },
                     crate::pie_worlds::P_CLIENT,
                 ],
-                result: "{ roots: [{ entity, name, guid, parent, selected, kind, role, unclassified, category, children: [..], child_count }], count, client? }",
+                result: "{ roots: [{ entity, name, guid, parent, selected, kind, role, unclassified, category, children: [..], child_count, truncated? }], count, max_depth, truncated, client? }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -223,17 +232,28 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     ]
 }
 
-/// One tree node as JSON, cut at `depth_left` levels below.
-fn node_json(world: &World, selection: &Selection, node: &HierarchyNode, depth_left: Option<u64>) -> Value {
-    let children: Vec<Value> = match depth_left {
-        Some(0) => Vec::new(),
-        _ => node
+/// One tree node as JSON, cut at `depth_left` levels below. A node whose children the cut leaves
+/// out carries `truncated: true`, and `cut` is set.
+fn node_json(
+    world: &World,
+    selection: &Selection,
+    node: &HierarchyNode,
+    depth_left: u64,
+    cut: &mut bool,
+) -> Value {
+    let mut truncated = false;
+    let children: Vec<Value> = match depth_left.checked_sub(1) {
+        None => {
+            truncated = !node.children.is_empty();
+            Vec::new()
+        }
+        Some(left) => node
             .children
             .iter()
-            .map(|child| node_json(world, selection, child, depth_left.map(|d| d - 1)))
+            .map(|child| node_json(world, selection, child, left, cut))
             .collect(),
     };
-    json!({
+    let mut out = json!({
         "entity": node.entity.to_bits(),
         "name": node.label,
         "guid": world
@@ -248,7 +268,12 @@ fn node_json(world: &World, selection: &Selection, node: &HierarchyNode, depth_l
         "category": node.icon.category,
         "child_count": node.children.len(),
         "children": children,
-    })
+    });
+    if truncated {
+        out["truncated"] = json!(true);
+        *cut = true;
+    }
+    out
 }
 
 fn count_nodes(node: &HierarchyNode) -> usize {
@@ -273,7 +298,13 @@ fn hierarchy(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         return result;
     }
     let root = optional_entity(params, "root")?;
-    let max_depth = params.get("max_depth").and_then(Value::as_u64);
+    let max_depth = match params.get("max_depth") {
+        None | Some(Value::Null) => DEFAULT_TREE_DEPTH,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| RpcError::wrong_type("max_depth", "a number of levels, 0 or more"))?
+            .min(MAX_TREE_DEPTH),
+    };
     let filter = params.get("filter").and_then(Value::as_str).unwrap_or("");
     // The Outliner's query language (ADR-7757): a malformed filter is an error with its code and
     // column, not an unfiltered tree.
@@ -311,9 +342,16 @@ fn hierarchy(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         })?],
         None => tree.iter().collect(),
     };
+    let mut truncated = false;
+    let listed: Vec<Value> = roots
+        .iter()
+        .map(|node| node_json(world, &selection, node, max_depth, &mut truncated))
+        .collect();
     Ok(json!({
-        "roots": roots.iter().map(|node| node_json(world, &selection, node, max_depth)).collect::<Vec<_>>(),
+        "roots": listed,
         "count": roots.iter().map(|node| count_nodes(node)).sum::<usize>(),
+        "max_depth": max_depth,
+        "truncated": truncated,
     }))
 }
 

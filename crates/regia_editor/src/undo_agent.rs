@@ -117,12 +117,12 @@ struct TransactionOwner(Option<regia_agent::server::ConnectionLease>);
 pub(crate) fn request_idle(world: &mut World) {
     // The last request's (or this frame's) panel edits join the shared history first (P-322).
     crate::shared_panel_history::flush(world);
-    if world
-        .get_resource::<UndoStack>()
-        .is_some_and(UndoStack::agent_request)
-        && let Some(mut stack) = world.get_resource_mut::<UndoStack>()
-    {
-        stack.set_agent_request(false);
+    crate::agent_turns::note_request_entry(world);
+    if let Some(mut stack) = world.get_resource_mut::<UndoStack>() {
+        if stack.agent_request() {
+            stack.set_agent_request(false);
+        }
+        stack.set_active_author(None);
     }
     commit_abandoned(world);
 }
@@ -153,20 +153,97 @@ pub(crate) fn commit_abandoned(world: &mut World) {
     }
 }
 
+/// Methods that change what the editor shows or what the game does, never the project.
+const VIEW_FAMILIES: &[&str] = &[
+    "agent.job_",
+    "display.",
+    "editor.a11y_",
+    "editor.layout_",
+    "editor.notifications_",
+    "editor.panel_",
+    "editor.pie_",
+    "editor.play",
+    "editor.search",
+    "editor.select",
+    "editor.viewport_",
+    "input.",
+    "matchmaking.",
+    "net.",
+    "play.",
+    "render.set_debug_view",
+    "render.view_",
+    "replay.",
+    "server.",
+    "session.",
+    "tune.panel_",
+    "viewer.",
+    "window.",
+];
+
+/// Whether the mutating call `method` is refused up front while the project is read-only. Calls
+/// that open, select, show, play or cancel something write nothing; `editor.command` and
+/// `editor.menu_invoke` check the command they name. A call missing here that still pushes an edit
+/// is rolled back by [`run_request`].
+pub(crate) fn needs_writable_project(method: &str, params: &Value) -> bool {
+    let view = matches!(
+        method,
+        "editor.command"
+            | "editor.menu_invoke"
+            | "editor.maximize_panel"
+            | "editor.radial_menu"
+            | "level.open"
+            | "macro.record_stop"
+            | "perf_overlay.toggle"
+    ) || method.starts_with("editor.open_")
+        || VIEW_FAMILIES.iter().any(|family| method.starts_with(family))
+        || ["_open", "_select", "_cancel", ".cancel", "_preview"]
+            .iter()
+            .any(|end| method.ends_with(end));
+    !(view
+        || method == "agent.shutdown" && params["save"] != true
+        || method == "editor.save_all" && ["list", "dialog", "cancel"].iter().any(|k| params[*k] == true))
+}
+
+/// The dispatcher's hook around a handler (`RequestLifecycle::around`): a panic answers with
+/// `command_panicked`, and the undoable edits of a call that panicked or failed are rolled back.
+pub(crate) fn run_request(
+    world: &mut World,
+    method: &str,
+    _mutating: bool,
+    call: &mut dyn FnMut(&mut World) -> bool,
+) -> Result<(), RpcError> {
+    crate::command::guarded_write(world, method, |world| if call(world) { Ok(()) } else { Err(()) })
+        .map(|_answered| ())
+        .map_err(|refused| refused.rpc())
+}
+
 pub(crate) fn transaction_guard(
     world: &mut World,
     method: &str,
     params: &Value,
     mutating: bool,
 ) -> Result<(), RpcError> {
+    if mutating && needs_writable_project(method, params) {
+        crate::command::write_check(world).map_err(|refused| refused.rpc())?;
+    }
+    // Text still being typed in a field is a step of its own, before this request's.
+    if mutating {
+        crate::command::pending_text::flush(world);
+    }
+    // An open macro recording captures each mutating editor command as a step (ADR-15264).
+    crate::macros::record_request(world, method, params, mutating);
     commit_abandoned(world);
     // Panel edits recorded since the last boundary join the shared history before this request
     // reads or steps it; a panel's own undo route runs here (P-322, `shared_panel_history`).
     crate::shared_panel_history::before_request(world, method, params)?;
-    // An agent request runs until the next drain boundary: its pushes join an agent transaction.
-    if let Some(mut stack) = world.get_resource_mut::<UndoStack>() {
+    // An agent request runs until the next drain boundary: its pushes join an agent transaction
+    // and carry the resolved agent/tool author (spec 146 § 2.4).
+    let author = crate::agent_turns::resolve_request_author(world);
+    {
+        let mut stack = world.get_resource_or_insert_with(UndoStack::new);
         stack.clear_audit_entry();
         stack.set_agent_request(true);
+        stack.set_active_author(Some(author));
     }
     if !world
         .get_resource::<UndoStack>()
@@ -184,8 +261,11 @@ pub(crate) fn transaction_guard(
             .get("path")
             .and_then(Value::as_str)
             .is_some_and(|path| path.starts_with("File/Recent/"));
+    let marker_restores_world =
+        method == "editor.history_markers" && params.get("action").and_then(Value::as_str) == Some("restore");
     if command_replaces_world
         || menu_replaces_world
+        || marker_restores_world
         || matches!(
             method,
             "editor.undo"
@@ -318,7 +398,7 @@ fn editor_spawn(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let guid = Guid::new_random();
     let mut spawn = SpawnEntities::new_entity(world, guid, &name, transform)
         .map_err(|err| RpcError::internal(format!("spawn: {err}")))?;
-    spawn.apply(world);
+    spawn.apply_or_unwind(world);
     let Some(entity) = entity_with_guid(world, guid) else {
         return Err(RpcError::internal("the spawned entity did not appear"));
     };
@@ -326,9 +406,8 @@ fn editor_spawn(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         Some(parent) => {
             let mut group = CommandGroup::new(format!("Create {name}"));
             group.push(Box::new(spawn));
-            let mut reparent = Reparent::capture(world, entity, Some(parent));
-            reparent.apply(world);
-            group.push(Box::new(reparent));
+            let reparent = Reparent::capture(world, entity, Some(parent));
+            crate::command::apply_next(world, &mut group.commands, Box::new(reparent));
             push_discrete(world, Box::new(group))
         }
         None => push_discrete(world, Box::new(spawn)),
@@ -340,6 +419,12 @@ fn editor_spawn(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "parent": parent.map(Entity::to_bits),
         "undoable": undoable,
     }))
+}
+
+/// The delete of `entities`, refused while nothing has changed when undo could not restore them.
+fn prepare_delete(world: &mut World, entities: Vec<u64>) -> Result<DespawnEntities, RpcError> {
+    DespawnEntities::prepared(world, entities)
+        .map_err(|err| crate::hierarchy_agent::hierarchy_rpc_error(&HierarchyError::Scene(err.reason)))
 }
 
 /// `editor.delete`. `entities` absent = the selection (the Outliner's Delete key, ADR-1354).
@@ -393,23 +478,18 @@ fn editor_delete(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .map(|referrer| crate::delete_refs::referrer_json(world, referrer))
         .collect();
     let deleted = json!(entities);
-    let mut despawn = DespawnEntities {
-        entities,
-        snapshot: None,
-    };
+    let mut despawn = prepare_delete(world, entities)?;
     let (command, cleared): (Box<dyn EditorCommand>, usize) = if clear && !referrers.is_empty() {
-        let mut clear_refs = crate::delete_refs::ClearEntityRefs::new(&referrers);
+        let clear_refs = crate::delete_refs::ClearEntityRefs::new(&referrers);
         let cleared = clear_refs.len();
-        clear_refs.apply(world);
-        despawn.apply(world);
         let label = format!("Delete {} entities and clear {cleared} references", roots.len());
-        let batch = crate::hierarchy_ops::CommandBatch {
-            label,
-            commands: vec![Box::new(clear_refs), Box::new(despawn)],
-        };
+        let mut commands: Vec<Box<dyn EditorCommand>> = Vec::with_capacity(2);
+        crate::command::apply_next(world, &mut commands, Box::new(clear_refs));
+        crate::command::apply_next(world, &mut commands, Box::new(despawn));
+        let batch = crate::hierarchy_ops::CommandBatch { label, commands };
         (Box::new(batch), cleared)
     } else {
-        despawn.apply(world);
+        despawn.apply_or_unwind(world);
         (Box::new(despawn), 0)
     };
     let undoable = push_discrete(world, command);
@@ -504,7 +584,7 @@ fn editor_add_component(world: &mut World, params: &Value) -> Result<Value, RpcE
     drop(registry);
     let mut command = AddComponent::capture(world, entity, &short, value)
         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-    command.apply(world);
+    command.apply_or_unwind(world);
     if crate::command::read_property(world, entity, &short, "").is_err() {
         return Err(RpcError::internal(format!("{short} could not be inserted")));
     }
@@ -519,7 +599,7 @@ fn editor_remove_component(world: &mut World, params: &Value) -> Result<Value, R
     let mut command = RemoveComponent::capture(world, entity, &component).map_err(|err| {
         RpcError::not_found(err.to_string(), "scene.get_entity lists the entity's components")
     })?;
-    command.apply(world);
+    command.apply_or_unwind(world);
     let undoable = push_discrete(world, Box::new(command));
     Ok(json!({ "entity": entity.to_bits(), "component": component, "undoable": undoable }))
 }
@@ -638,14 +718,13 @@ pub(crate) fn scene_edit(
     };
     let mut reparent = entity.map(|entity| Reparent::capture(world, entity, None));
     let mut buried = Vec::new();
-    let snapshot = if method == "scene.despawn" {
-        entity.map(|entity| {
-            let snapshot = crate::command::subtree_snapshot(world, &[entity.to_bits()]);
+    let deletion = match entity {
+        Some(entity) if method == "scene.despawn" => {
+            let command = prepare_delete(world, vec![entity.to_bits()])?;
             buried = crate::command::bury_records(world, &[entity]);
-            snapshot
-        })
-    } else {
-        None
+            Some(command)
+        }
+        _ => None,
     };
     let result = match native(world, params) {
         Ok(result) => result,
@@ -655,7 +734,11 @@ pub(crate) fn scene_edit(
         }
     };
     let command: Option<Box<dyn EditorCommand>> = match method {
-        "scene.spawn" | "scene.duplicate" | "scene.spawn_primitive" | "scene.spawn_prefab" => {
+        "scene.spawn"
+        | "scene.duplicate"
+        | "scene.spawn_primitive"
+        | "scene.spawn_prefab"
+        | "scene.spawn_model" => {
             if let Some(entity) = result
                 .get("entity")
                 .and_then(Value::as_u64)
@@ -695,18 +778,13 @@ pub(crate) fn scene_edit(
                     entities: vec![entity.to_bits()],
                     snapshot: None,
                 };
-                command.apply(world);
+                command.apply_or_unwind(world);
                 Some(Box::new(command))
             } else {
                 None
             }
         }
-        "scene.despawn" => entity.zip(snapshot).map(|(entity, snapshot)| {
-            Box::new(DespawnEntities {
-                entities: vec![entity.to_bits()],
-                snapshot: Some(snapshot),
-            }) as Box<dyn EditorCommand>
-        }),
+        "scene.despawn" => deletion.map(|command| Box::new(command) as Box<dyn EditorCommand>),
         "scene.reparent" => {
             if let Some(command) = &mut reparent {
                 command.new_parent = entity
@@ -737,12 +815,16 @@ pub(crate) fn scene_edit(
         "scene.add_component" => {
             if let Some(entity) = entity {
                 match crate::command::read_property(world, entity, component, "") {
-                    Ok(value) => Some(Box::new(AddComponent {
-                        entity: entity.to_bits(),
-                        component: component.into(),
-                        value,
-                        previous: old,
-                    })),
+                    Ok(value) => {
+                        let mut add = AddComponent {
+                            entity: entity.to_bits(),
+                            component: component.into(),
+                            value,
+                            previous: old,
+                        };
+                        add.take_preserved(world, entity);
+                        Some(Box::new(add))
+                    }
                     Err(error) => {
                         revert_unrecorded(world, method, entity, component, "", old);
                         return Err(unrecorded_error(&error));
@@ -823,6 +905,10 @@ struct SeasonEdit {
 }
 
 impl EditorCommand for SeasonEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         world.insert_resource(self.after);
     }
@@ -885,6 +971,10 @@ impl PossessionEdit {
 }
 
 impl EditorCommand for PossessionEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         self.write(world, self.after);
     }
@@ -1006,7 +1096,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     and whether the level has unsaved edits.",
                 params: &[],
                 result: "{ undo: [description], redo: [description], undo_depth, redo_depth, dirty, cap, \
-                    remapped, entries: [{ index, description, applied, documents, touched }], index, transaction }",
+                    remapped, entries: [{ entry, index, description, applied, documents, touched, author, utc_unix_ms }], index, transaction }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1196,6 +1286,27 @@ mod tests {
         app
     }
 
+    #[test]
+    fn both_delete_requests_refuse_an_entity_that_undo_cannot_restore() {
+        let mut app = app_with_marker();
+        let world = app.world_mut();
+        world.insert_resource(UndoStack::new());
+        let target = world
+            .spawn((
+                EntityGuid::new_random(),
+                regia_scene::spawn::UnregisteredComponents([("example::Tide".into(), "(".into())].into()),
+            ))
+            .id();
+        let params = json!({"entities": [target.to_bits()], "entity": target.to_bits()});
+        assert!(editor_delete(world, &params).is_err());
+        let result = scene_edit(world, "scene.despawn", &params, |_, _| {
+            panic!("native deletion must not start without a snapshot")
+        });
+        assert!(result.is_err());
+        assert!(world.get_entity(target).is_ok());
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    }
+
     /// When the new value cannot be read for the undo entry, the
     /// native write is put back (a property gets its old value; an added component goes, or the
     /// replaced one comes back), so no applied edit is left without an undo entry.
@@ -1226,5 +1337,63 @@ mod tests {
             0,
             "nothing recorded"
         );
+    }
+
+    /// Only calls that write the project are refused up front on a read-only one.
+    #[test]
+    fn a_read_only_project_still_shows_plays_and_selects() {
+        for method in [
+            "editor.set_property",
+            "editor.spawn",
+            "editor.delete",
+            "editor.undo",
+            "editor.paste_attributes",
+            "scene.set_property",
+            "editor.save_all",
+            "macro.run",
+        ] {
+            assert!(needs_writable_project(method, &json!({})), "{method} writes");
+        }
+        for method in [
+            "editor.select",
+            "editor.open_project",
+            "editor.open_level",
+            "editor.play",
+            "play.start",
+            "render.set_debug_view",
+            "editor.command",
+            "editor.menu_invoke",
+        ] {
+            assert!(!needs_writable_project(method, &json!({})), "{method} only shows");
+        }
+        for (method, params, writes) in [
+            ("editor.save_all", json!({ "list": true }), false),
+            ("agent.shutdown", json!({}), false),
+            ("agent.shutdown", json!({ "save": true }), true),
+        ] {
+            assert_eq!(
+                needs_writable_project(method, &params),
+                writes,
+                "{method} {params}"
+            );
+        }
+    }
+
+    /// A changing request stores the text being typed before it runs; a query leaves it alone.
+    #[test]
+    fn a_changing_request_stores_pending_text_first() {
+        #[derive(Resource, Default)]
+        struct Stored(u32);
+        let mut app = app_with_marker();
+        let world = app.world_mut();
+        world.init_resource::<Stored>();
+        crate::command::pending_text::note(world, egui::Id::new("field"), |world| {
+            world.resource_mut::<Stored>().0 += 1;
+        });
+        transaction_guard(world, "scene.query_entities", &json!({}), false).unwrap();
+        assert_eq!(world.resource::<Stored>().0, 0);
+        transaction_guard(world, "editor.spawn", &json!({}), true).unwrap();
+        transaction_guard(world, "editor.spawn", &json!({}), true).unwrap();
+        assert_eq!(world.resource::<Stored>().0, 1, "stored once");
     }
 }

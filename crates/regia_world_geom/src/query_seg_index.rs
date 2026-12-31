@@ -31,6 +31,7 @@ pub(crate) const SEG_PAD_M: f32 = 0.25;
 pub(crate) type QBox = [u16; 6];
 
 /// A box or point in quanta, wide enough for values off the table: `[min, max]` per axis x, y, z.
+#[cfg(any(feature = "stage_b", test))]
 pub(crate) type QWindow = [[i32; 3]; 2];
 
 /// The quantization of the box table: a coordinate of `mm` world millimetres on `axis` is quantum
@@ -41,8 +42,22 @@ pub(crate) struct Quant {
     origin_mm: [i64; 3],
     shift: u32,
     /// Quanta per metre.
+    #[cfg_attr(
+        not(any(feature = "stage_b", test)),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     scale: f64,
     /// The origin in quanta, per axis.
+    #[cfg_attr(
+        not(any(feature = "stage_b", test)),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     offset: [f64; 3],
 }
 
@@ -66,6 +81,7 @@ impl Quant {
     /// quantum for any map coordinate), which truncates toward zero (no call into a rounding
     /// routine on the walk). The cast saturates, so a huge or infinite coordinate stays in range
     /// and NaN maps to 0 (a NaN window was refused before the walk).
+    #[cfg(any(feature = "stage_b", test))]
     #[inline]
     fn of_m(&self, axis: usize, m: f32) -> i32 {
         let quantum = (f64::from(m) * self.scale - self.offset[axis]) as i32;
@@ -75,16 +91,19 @@ impl Quant {
     /// A lower bound, in quanta, of the `f32` metre coordinate `m` on `axis`: three quanta under
     /// the truncated quantum (one for the truncation, two for the rounding between a vertex's
     /// millimetres and its `f32` metres and of the conversion).
+    #[cfg(any(feature = "stage_b", test))]
     #[inline]
     pub(crate) fn below(&self, axis: usize, m: f32) -> i32 {
         self.of_m(axis, m) - 3
     }
     /// The matching upper bound: two quanta over.
+    #[cfg(any(feature = "stage_b", test))]
     #[inline]
     pub(crate) fn above(&self, axis: usize, m: f32) -> i32 {
         self.of_m(axis, m) + 2
     }
     /// The quanta `[min, max]` per axis that cover the metre box `[min, max]` per axis.
+    #[cfg(any(feature = "stage_b", test))]
     #[inline]
     pub(crate) fn window(&self, lo: [f32; 3], hi: [f32; 3]) -> QWindow {
         [
@@ -93,11 +112,13 @@ impl Quant {
         ]
     }
     /// The quantum, metres.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn quantum_m(&self) -> f32 {
         (1u32 << self.shift) as f32 / 1000.0
     }
     /// A length in metres as a count of quanta, rounded up, plus one.
+    #[cfg(any(feature = "stage_b", test))]
     #[inline]
     pub(crate) fn span(&self, m: f32) -> i32 {
         let quanta = (f64::from(m) * self.scale) as i32;
@@ -107,6 +128,7 @@ impl Quant {
 
 /// Whether box `b` misses window `w` on any axis. All six comparisons, no short circuit: one
 /// predictable branch a candidate.
+#[cfg(any(feature = "stage_b", test))]
 #[inline]
 pub(crate) fn misses(b: &QBox, w: &QWindow) -> bool {
     (i32::from(b[0]) > w[1][0])
@@ -144,8 +166,18 @@ pub(crate) const PLUMB_REACH: [f32; 2] = [1.002, 0.001];
 
 /// One entry of a cell's list.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Entry(u32);
+pub(crate) struct Entry(
+    #[cfg_attr(
+        not(feature = "stage_b"),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
+    u32,
+);
 
+#[cfg(feature = "stage_b")]
 impl Entry {
     /// The triangle's slot in the box table.
     #[inline]
@@ -181,6 +213,7 @@ enum Directory {
 }
 
 impl Directory {
+    #[cfg(feature = "stage_b")]
     #[inline]
     fn get(&self, slot: usize) -> Option<usize> {
         match self {
@@ -202,14 +235,35 @@ impl Directory {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SegIndex {
+    #[cfg_attr(
+        not(feature = "stage_b"),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     quant: Quant,
     /// Quantized bounds per slot (cooked tile order: `tile_start[tile] + local`).
     boxes: Vec<QBox>,
     /// The first slot of every cooked tile, and the slot count last.
     tile_start: Vec<u32>,
     /// Cell size, metres (`GeomSettings::index_cell_m`).
+    #[cfg_attr(
+        not(feature = "stage_b"),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     pub(crate) cell: f32,
     /// Inclusive cell bounds `[[min x, min z], [max x, max z]]`; `None` without triangles.
+    #[cfg_attr(
+        not(feature = "stage_b"),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     pub(crate) bounds: Option<[[i32; 2]; 2]>,
     /// Dense directory over `bounds`, row-major in z.
     directory: Directory,
@@ -219,17 +273,38 @@ pub(crate) struct SegIndex {
     /// `(slot, [k1, k2])` of every wall that is neither plumb nor never applied, ascending slot.
     skew: Vec<(u32, [f32; 2])>,
     /// The largest reach factors `[k1, k2]` of any wall or plug face that can push
-    /// (`query_walls::near_factors`); infinite when one is.
+    /// (`plane_math::wall_near_factors`); infinite when one is.
+    #[cfg_attr(
+        not(feature = "stage_b"),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     wall_reach: [f32; 2],
     /// `vertex_m(lattice, i)` for every lattice vertex index along one axis.
     axis: Vec<f32>,
     /// The lattice pitch, metres (the width over the cell count): a cell estimate only.
+    #[cfg_attr(
+        not(feature = "stage_b"),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     pitch_m: f32,
     /// One bit per ground tile: see [`SegIndex::tile_is_plain`].
     plain: Vec<u64>,
     /// Every roof triangle is within 60 degrees of level, so the height at which one crosses a
     /// vertical line stays inside its vertices' height range to well under a centimetre of
     /// rounding (`WorldGeom::clear_of_lids`).
+    #[cfg_attr(
+        not(feature = "stage_b"),
+        expect(
+            dead_code,
+            reason = "queried when stage_b is enabled; kept in struct layout for consistent memory accounting"
+        )
+    )]
     gentle_roofs: bool,
 }
 
@@ -317,7 +392,7 @@ impl SegIndex {
             } else {
                 0
             };
-            let [k1, k2] = crate::query_walls::near_factors(tri.v);
+            let [k1, k2] = crate::plane_math::wall_near_factors(tri.v);
             if k1 == f32::NEG_INFINITY {
                 flag |= FLAG_NEVER;
             } else if k1 <= PLUMB_REACH[0] && k2 <= PLUMB_REACH[1] {
@@ -471,16 +546,19 @@ impl SegIndex {
     }
 
     /// The quantization of the boxes.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn quant(&self) -> &Quant {
         &self.quant
     }
     /// The quantized bounds of the triangle at `slot`.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn tri_box(&self, slot: u32) -> &QBox {
         &self.boxes[slot as usize]
     }
     /// The packed id (`tile << 16 | local`) of the triangle at `slot`.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn id(&self, slot: u32) -> u32 {
         // A handful of 1024 m tiles: the tile is the last one starting at or before the slot.
@@ -491,7 +569,8 @@ impl SegIndex {
         ((tile as u32) << 16) | (slot - self.tile_start[tile])
     }
     /// The reach factors `[k1, k2]` of the wall or plug face of entry `e` when it is not plumb
-    /// (`query_walls::near_factors`); `None` for a plumb wall, whose factors are [`PLUMB_REACH`].
+    /// (`plane_math::wall_near_factors`); `None` for a plumb wall, whose factors are [`PLUMB_REACH`].
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn skew_reach(&self, e: Entry) -> Option<[f32; 2]> {
         if e.0 & FLAG_SKEW == 0 {
@@ -504,6 +583,7 @@ impl SegIndex {
         )
     }
     /// The walls and plug faces filed in cell `key`.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn walls_at(&self, key: [i32; 2]) -> &[Entry] {
         self.cell(key).map_or(&[], |cell| {
@@ -513,6 +593,7 @@ impl SegIndex {
     /// The parts of cell `key` (walls and plug faces, floors, roofs): each its entries and the
     /// lowest and highest quantum of their heights (`[max, 0]` for an empty part). `None` for an
     /// empty cell.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn cell_parts(&self, key: [i32; 2]) -> Option<[(&[Entry], [u16; 2]); PARTS]> {
         let cell = self.cell(key)?;
@@ -524,10 +605,12 @@ impl SegIndex {
         }))
     }
     /// The largest reach factors `[k1, k2]` of the map's walls and plug faces.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn wall_reach(&self) -> [f32; 2] {
         self.wall_reach
     }
+    #[cfg(feature = "stage_b")]
     #[inline]
     fn cell(&self, key: [i32; 2]) -> Option<&SegCell> {
         let b = self.bounds?;
@@ -539,16 +622,19 @@ impl SegIndex {
         self.cells.get(self.directory.get(slot)?)
     }
     /// `vertex_m(lattice, i)` from the table (the same bits), or `None` past the last vertex.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn axis_m(&self, i: u32) -> Option<f32> {
         self.axis.get(i as usize).copied()
     }
     /// The lattice pitch, metres: for a cell estimate, corrected against the axis table.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn pitch_m(&self) -> f32 {
         self.pitch_m
     }
     /// The whole axis table.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn axis(&self) -> &[f32] {
         &self.axis
@@ -557,6 +643,7 @@ impl SegIndex {
     /// compact full-pitch blocks: the tile and its east, north and north-east neighbors are at
     /// level 0 with owned-layout blocks, no ring pin or hanging vertex touches it, no mouth cut
     /// lies in it and the height step is positive. A D1 edit is the caller's to rule out.
+    #[cfg(feature = "stage_b")]
     #[inline]
     pub(crate) fn tile_is_plain(&self, tile: u32) -> bool {
         self.plain
@@ -565,7 +652,7 @@ impl SegIndex {
     }
     /// Table sizes for diagnostics, bytes: boxes, directory, cells, entries, skew walls, axis,
     /// plain bits, tile starts.
-    #[cfg(any(test, feature = "stats"))]
+    #[cfg(all(feature = "stage_b", any(test, feature = "stats")))]
     pub(crate) fn part_bytes(&self) -> [usize; 8] {
         use std::mem::size_of;
         [
@@ -595,6 +682,7 @@ impl SegIndex {
 /// The count of lattice vertex `(vi, vj)` read from its owner tile's compact full-pitch block:
 /// what `GroundLattice::count_in_tile` returns for a cell of a plain tile
 /// ([`SegIndex::tile_is_plain`]). `shift` is `log2(ground_tile_cells)`, `per` the tiles per side.
+#[cfg(feature = "stage_b")]
 #[inline]
 pub(crate) fn plain_count(c: &WorldGeomCooked, shift: u32, per: u32, vi: u32, vj: u32) -> Option<u16> {
     let a = (vi >> shift).min(per - 1);
@@ -609,8 +697,10 @@ pub(crate) fn plain_count(c: &WorldGeomCooked, shift: u32, per: u32, vi: u32, vj
 
 /// Height slack of [`crate::WorldGeom::clear_of_lids`], metres, on top of the quanta the window
 /// conversion adds.
+#[cfg(feature = "stage_b")]
 const LID_MARGIN_M: f32 = 0.05;
 
+#[cfg(feature = "stage_b")]
 impl crate::WorldGeom {
     /// The segment and disc-push tables built at load.
     #[inline]
@@ -635,7 +725,7 @@ impl crate::WorldGeom {
         hi: f32,
     ) -> bool {
         let seg = &self.seg_index;
-        if !seg.gentle_roofs || state.any_blocker_active() {
+        if !seg.gentle_roofs || state.any_blocker_active() || self.domains.holds(x, z) {
             return false;
         }
         let key = [(x / seg.cell).floor() as i32, (z / seg.cell).floor() as i32];

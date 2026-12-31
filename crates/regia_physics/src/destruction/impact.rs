@@ -31,7 +31,6 @@
 
 use std::collections::BTreeSet;
 
-use rapier3d::geometry::ColliderHandle;
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use serde::{Deserialize, Serialize};
@@ -39,9 +38,8 @@ use serde::{Deserialize, Serialize};
 use super::bridge::DestructionPhysics;
 use super::plugin::Destruction;
 use super::sim::{Authority, Damage, DamageKind, DestructibleId, DestructionWorld};
-use crate::convert::from_rapier_pose;
+use crate::components::ColliderHandle;
 use crate::world::PhysicsWorld;
-
 /// Largest [`ImpactSettings::max_hits_per_tick`] accepted.
 pub const MAX_IMPACT_HITS_PER_TICK: u32 = 4096;
 /// Largest [`ImpactSettings::cooldown_ticks`] accepted (10 minutes at 60 Hz).
@@ -51,7 +49,6 @@ pub const MAX_IMPACT_COOLDOWN_TICKS: u32 = 36_000;
 /// those pairs may hit again early; without the limit the list could hold `max_hits_per_tick ×
 /// cooldown_ticks` pairs (147 million at the setting limits) and every contact searched it.
 pub const MAX_IMPACT_COOLDOWNS: usize = 16_384;
-
 /// How contacts turn into hits (one set for every enabled structure of a world).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -114,7 +111,6 @@ impl ImpactSettings {
         Ok(())
     }
 }
-
 /// Errors of the impact-damage API. [`ImpactError::code`] is the agent-protocol error code.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ImpactError {
@@ -136,7 +132,6 @@ impl ImpactError {
         }
     }
 }
-
 /// One hit queued from a contact.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImpactHit {
@@ -160,7 +155,6 @@ pub struct ImpactHit {
     /// The hit's damage queue number ([`DestructionWorld::damage`]).
     pub queue: u64,
 }
-
 /// What the last [`DestructionImpact::convert`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImpactReport {
@@ -185,7 +179,6 @@ pub struct ImpactReport {
     /// Nothing was converted because this world is a replica (its server converts).
     pub replica: bool,
 }
-
 /// Running totals of [`DestructionImpact`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImpactTotals {
@@ -206,14 +199,12 @@ pub struct ImpactTotals {
     /// Debris or structure contacts skipped.
     pub debris_skipped: u64,
 }
-
 /// A pair's cooldown: `(structure collider bits, other collider bits)` cannot hit through `until`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Cooldown {
     key: (u64, u64),
     until: u64,
 }
-
 /// One measured pair of one chunk collider.
 #[derive(Clone, Copy, Debug)]
 struct PairMeasure {
@@ -224,7 +215,6 @@ struct PairMeasure {
     direction: Vec3,
     debris: bool,
 }
-
 /// A pair that passed the gates, before the cap.
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
@@ -235,7 +225,6 @@ struct Candidate {
     scaled: f32,
     pair: PairMeasure,
 }
-
 /// Impact damage of one destruction world: the settings, the opted-in structures and the buffers
 /// kept between ticks. [`super::DestructionPlugin`] inserts it and runs [`convert_impacts`] after
 /// the physics step.
@@ -250,60 +239,36 @@ pub struct DestructionImpact {
     report: ImpactReport,
     totals: ImpactTotals,
 }
-
 /// A collider handle as one sortable number (generation high, index low).
 fn handle_bits(h: ColliderHandle) -> u64 {
     let (index, generation) = h.into_raw_parts();
     (u64::from(generation) << 32) | u64::from(index)
 }
-
 /// Inverse linear mass of a collider's body: 0 for fixed, kinematic or parentless colliders.
 fn inverse_mass(physics: &PhysicsWorld, collider: ColliderHandle) -> f32 {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     {
-        let parent = physics
-            .colliders
-            .with_untracked(|c| c.get(collider).and_then(|co| co.parent()));
-        let Some(body) = parent else {
+        let v2 = physics.backend.v2.read();
+        let Some(body) = v2.store.collider(collider.to_handle()).and_then(|co| co.parent) else {
             return 0.0;
         };
-        if !physics.bodies.has_pending_change_for(body) {
-            let v2 = physics.backend.v2.read();
-            if let Some(inv) = v2.body_inv_mass(body) {
-                return inv;
-            }
+        if physics.bodies.has_pending_change_for(body)
+            && let Some(inv) = physics.bodies.with_existing_compat(|store| {
+                let Some(rb) = store.set.get(body) else {
+                    return 0.0;
+                };
+                let mass = rb.mass();
+                if rb.is_dynamic() && mass.is_finite() && mass > 0.0 {
+                    1.0 / mass
+                } else {
+                    0.0
+                }
+            })
+        {
+            return inv;
         }
-        physics.bodies.with_untracked(|store| {
-            let Some(rb) = store.set.get(body) else {
-                return 0.0;
-            };
-            let mass = rb.mass();
-            if rb.is_dynamic() && mass.is_finite() && mass > 0.0 {
-                1.0 / mass
-            } else {
-                0.0
-            }
-        })
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let Some(body) = physics
-            .colliders
-            .get(collider)
-            .and_then(|c| c.parent())
-            .and_then(|b| physics.bodies.get(b))
-        else {
-            return 0.0;
-        };
-        let mass = body.mass();
-        if body.is_dynamic() && mass.is_finite() && mass > 0.0 {
-            1.0 / mass
-        } else {
-            0.0
-        }
+        v2.body_inv_mass(body).unwrap_or(0.0)
     }
 }
-
 /// Reads the contact pairs of one intact chunk collider into `out` (read only, the narrow phase of
 /// the last step): one [`PairMeasure`] per touching pair with an impulse, sorted by the other
 /// collider's handle bits.
@@ -315,28 +280,16 @@ fn measure_pairs(
     out: &mut Vec<PairMeasure>,
 ) {
     out.clear();
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
     let (t, r) = {
         let v2 = physics.backend.v2.read();
-        let Some(pose) = physics.colliders.with_untracked(|colliders| {
-            let own = colliders.get(collider)?;
-            Some(crate::backend::phys_v2_query::collider_world_pose(
-                physics, &v2, own,
-            ))
-        }) else {
+        let Some(pose) = v2.collider_world_pose_own(physics, collider.to_handle()) else {
             return;
         };
-        from_rapier_pose(&pose)
-    };
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    let (t, r) = {
-        let Some(own) = physics.colliders.get(collider) else {
-            return;
-        };
-        from_rapier_pose(own.position())
+        pose
     };
     let own_inverse = inverse_mass(physics, collider);
-    for pair in physics.contact_pairs_with(collider) {
+    for pair in physics.contact_pairs_with(collider.to_handle()) {
         if !pair.active {
             continue;
         }
@@ -344,12 +297,12 @@ fn measure_pairs(
         if !(impulse.is_finite() && impulse > 0.0) {
             continue;
         }
-        let ours_first = pair.collider1 == collider;
-        let other = if ours_first {
+        let ours_first = pair.collider1 == collider.to_handle();
+        let other = ColliderHandle::from_rapier(if ours_first {
             pair.collider2
         } else {
             pair.collider1
-        };
+        });
         // The contact point: impulse-weighted mean of the points on our side; the plain mean when
         // the solver kept the impulses in contact clusters.
         let mut weighted = Vec3::ZERO;
@@ -414,13 +367,11 @@ impl DestructionImpact {
             ..Self::default()
         })
     }
-
     /// The settings.
     #[must_use]
     pub fn settings(&self) -> &ImpactSettings {
         &self.settings
     }
-
     /// Replaces the settings (nothing changes on an error). Cooldowns already running keep their
     /// end tick.
     ///
@@ -431,7 +382,6 @@ impl DestructionImpact {
         self.settings = settings;
         Ok(())
     }
-
     /// Opts structure `id` in: its contacts become hits from the next conversion. Returns whether it
     /// was off before.
     ///
@@ -443,61 +393,51 @@ impl DestructionImpact {
         }
         Ok(self.enabled.insert(id))
     }
-
     /// Opts structure `id` out (its running cooldowns run out on their own). Returns whether it
     /// was on.
     pub fn disable(&mut self, id: DestructibleId) -> bool {
         self.enabled.remove(&id)
     }
-
     /// Whether structure `id` is opted in.
     #[must_use]
     pub fn is_enabled(&self, id: DestructibleId) -> bool {
         self.enabled.contains(&id)
     }
-
     /// The opted-in structures in id order.
     pub fn enabled(&self) -> impl Iterator<Item = DestructibleId> + '_ {
         self.enabled.iter().copied()
     }
-
     /// What the last conversion did.
     #[must_use]
     pub fn last_report(&self) -> &ImpactReport {
         &self.report
     }
-
     /// The hits the last conversion queued, strongest first.
     #[must_use]
     pub fn last_hits(&self) -> &[ImpactHit] {
         &self.hits
     }
-
     /// Running totals.
     #[must_use]
     pub fn totals(&self) -> &ImpactTotals {
         &self.totals
     }
-
     /// Pairs cooling down now, at most [`MAX_IMPACT_COOLDOWNS`].
     #[must_use]
     pub fn cooling_pairs(&self) -> usize {
         self.cooldowns.len()
     }
-
     /// Drops the cooldowns that ran out before `tick` and sorts the rest by pair, for
     /// [`Self::is_cooling`]. Allocation-free.
     fn expire_cooldowns(&mut self, tick: u64) {
         self.cooldowns.retain(|c| c.until >= tick);
         self.cooldowns.sort_unstable_by_key(|c| c.key);
     }
-
     /// Whether `key` is cooling down: a binary search over the list [`Self::expire_cooldowns`]
     /// sorted this tick (the hits of this tick are appended after every lookup).
     fn is_cooling(&self, key: (u64, u64)) -> bool {
         self.cooldowns.binary_search_by_key(&key, |c| c.key).is_ok()
     }
-
     /// Keeps at most [`MAX_IMPACT_COOLDOWNS`]: drops the ones that end soonest (ties in pair
     /// order), once per tick after its hits.
     fn bound_cooldowns(&mut self) {
@@ -507,7 +447,6 @@ impl DestructionImpact {
             self.cooldowns.drain(..excess);
         }
     }
-
     /// Turns the last physics step's contacts on enabled structures into hits queued on `world`
     /// (see the module docs for the rules). Call it after the physics step and before the next
     /// [`DestructionWorld::step`]; `dt` is the physics step in seconds. A replica world converts
@@ -636,7 +575,6 @@ impl DestructionImpact {
         &self.report
     }
 }
-
 /// Runs [`DestructionImpact::convert`] on the app's [`Destruction`] after the physics step
 /// (`FixedUpdate`, after `PhysicsStep`); the hits apply at the next `step_destruction`. Returns at
 /// once when no structure is enabled.
@@ -656,11 +594,9 @@ pub fn convert_impacts(
     let d = &mut *destruction;
     impact.convert(&physics, &d.physics, &mut d.world, dt);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn settings_are_validated_and_codes_are_protocol_safe() {
         assert_eq!(ImpactSettings::default().validate(), Ok(()));
@@ -700,7 +636,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn enabling_needs_a_known_instance_and_a_replica_converts_nothing() {
         let mut world = DestructionWorld::new(Authority::Replica);
@@ -740,7 +675,6 @@ mod tests {
         impact.convert(&physics, &bridge, &mut world, 1.0 / 60.0);
         assert_eq!(impact.enabled().count(), 0);
     }
-
     /// ADR-7431 (5): the cooldown list has a limit. Saturated ticks (the most hits a tick, the
     /// longest cooldown) keep it at `MAX_IMPACT_COOLDOWNS`, dropping the cooldowns that end
     /// soonest; a pair still listed is found by the sorted lookup, a dropped one is not.

@@ -290,3 +290,125 @@ fn the_fingerprint_names_every_field_and_variant() {
         assert!(f.contains(name), "{name} missing from {f}");
     }
 }
+
+fn cooked_edge(type_path: &str, payload: &[u8]) -> (u32, u32) {
+    match type_path {
+        "regia_asset::CookedTexture" => {
+            let tex = regia_asset::CookedTexture::from_postcard(payload).expect("texture");
+            (tex.width, tex.height)
+        }
+        "regia_asset::CookedImage" => {
+            let image = regia_asset::CookedImage::from_postcard(payload).expect("image");
+            (image.width, image.height)
+        }
+        other => panic!("unexpected cooked type {other}"),
+    }
+}
+
+/// A channel-pack cook under a diet cap ships at most that edge, and the cap is in the settings hash.
+#[test]
+fn kib_asset_cook_cache_texpack_cap_shrinks_and_changes_the_settings_hash() {
+    let dir = regia_test_utils::unique_temp_dir("kib-texpack-cap");
+    let text = "(format_version: 1, size: Some((64, 64)))";
+    let source = dir.join("pack.texpack.ron");
+    std::fs::write(&source, text).expect("recipe");
+    let capped =
+        crate::cook_diet::with_texture_cap(Some(16), || cook_texpack(&source, text.as_bytes(), "linux"))
+            .expect("capped");
+    let (w, h) = cooked_edge(&capped.type_path, &capped.payload);
+    assert!(w <= 16 && h <= 16, "diet cap 16 cooked {w}x{h}");
+    let open = crate::cook_diet::with_texture_cap(None, || cook_texpack(&source, text.as_bytes(), "linux"))
+        .expect("open");
+    assert_ne!(
+        capped.settings_hash, open.settings_hash,
+        "the diet cap is part of the channel-pack settings hash"
+    );
+}
+
+/// Five levels of four recipes, each of which reads all four of the next level: 20 recipes and one
+/// image, reached along 4^5 paths. Every file is read once and named once.
+#[test]
+fn recipes_shared_by_many_recipes_are_read_once() {
+    let dir = regia_test_utils::unique_temp_dir("texpack-shared");
+    png(&dir, "base.png", 4, 4, [10, 20, 30, 40]);
+    let names = ["w", "x", "y", "z"];
+    for level in 0..5 {
+        let sources: Vec<String> = names
+            .iter()
+            .map(|n| {
+                if level == 4 {
+                    format!("\"{n}\": \"base.png\"")
+                } else {
+                    format!("\"{n}\": \"l{}{n}.texpack.ron\"", level + 1)
+                }
+            })
+            .collect();
+        for n in names {
+            recipe(
+                &dir,
+                &format!("l{level}{n}.texpack.ron"),
+                &format!(
+                    "(format_version: 1, sources: {{{}}}, r: Source(source: \"w\", channel: \"r\"))",
+                    sources.join(", ")
+                ),
+            );
+        }
+    }
+    let top = dir.join("l0w.texpack.ron");
+    let plan = plan_pack(&top).expect("plan");
+    let packed = pack_rgba8(&top).expect("pack");
+    assert!(
+        packed
+            .rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [10, 0, 0, 255])
+    );
+    assert_eq!(plan.inputs, packed.inputs);
+    let mut unique = plan.inputs.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 17, "16 nested recipes and the image");
+    assert_eq!(plan.inputs.len(), 17, "each input is named once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The depth limit holds for a recipe that was already read along a shorter path.
+#[test]
+fn a_recipe_read_before_still_counts_toward_the_depth_limit() {
+    let dir = regia_test_utils::unique_temp_dir("texpack-depth");
+    png(&dir, "base.png", 4, 4, [10, 20, 30, 40]);
+    let chain = |name: &str, next: &str| {
+        recipe(
+            &dir,
+            name,
+            &format!(
+                "(format_version: 1, sources: {{\"s\": \"{next}\"}}, r: Source(source: \"s\", channel: \"r\"))"
+            ),
+        )
+    };
+    chain("c1.texpack.ron", "base.png");
+    for i in 2..=6 {
+        chain(&format!("c{i}.texpack.ron"), &format!("c{}.texpack.ron", i - 1));
+    }
+    chain("m.texpack.ron", "c6.texpack.ron");
+    // `a` reaches c6 at depth 2 (six more fit), `b` through `m` at depth 3 (eight in all fit).
+    let two = |name: &str, second: &str| {
+        recipe(
+            &dir,
+            name,
+            &format!(
+                "(format_version: 1, sources: {{\"a\": \"c6.texpack.ron\", \"b\": \"{second}\"}}, r: Source(source: \"b\", channel: \"r\"))"
+            ),
+        )
+    };
+    let fits = two("fits.texpack.ron", "m.texpack.ron");
+    assert!(plan_pack(&fits).is_ok());
+    assert!(pack_rgba8(&fits).is_ok());
+    chain("n.texpack.ron", "m.texpack.ron");
+    let deep = two("deep.texpack.ron", "n.texpack.ron");
+    assert_eq!(code(plan_pack(&deep)), codes::CYCLE);
+    assert_eq!(code(pack_rgba8(&deep)), codes::CYCLE);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -358,6 +358,9 @@ pub fn reason_text(reason: &str) -> &'static str {
 /// Projects the snapshot through the same camera used for the viewport and capture.
 #[must_use]
 pub fn overlays(world: &World, view: &ViewCamera, size: Vec2) -> Vec<OverlayShape> {
+    if crate::clean_capture::is_on(world) {
+        return Vec::new();
+    }
     let Some(state) = world.get_resource::<DebugOverlaySelected>().filter(|s| s.on) else {
         return Vec::new();
     };

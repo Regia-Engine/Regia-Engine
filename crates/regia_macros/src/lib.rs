@@ -15,6 +15,10 @@
 //!
 //! `#[derive(Asset)]` implements `regia_asset::data_asset::Asset` for a custom data asset type
 //! (`.data.ron`, spec 10 § 2.4, ADR-7232).
+//!
+//! `#[derive(Tunable)]` implements `regia_tune::Tunable` for a param struct (ADR-16389).
+
+mod tune;
 
 use proc_macro::TokenStream;
 use proc_macro2::{TokenStream as TokenStream2, TokenTree};
@@ -120,12 +124,12 @@ fn script_order(attrs: &[syn::Attribute]) -> syn::Result<i32> {
     Ok(found.unwrap_or(0))
 }
 
-/// Rejects `#[script(..)]` on fields or enum variants: the execution order belongs to the type,
-/// so a field-level attribute would otherwise compile and be silently ignored.
-fn reject_member_script_attrs(data: &Data) -> syn::Result<()> {
-    let misplaced = "`#[script]` applies to the struct, not to its fields or variants";
+/// Rejects the type-level helper attribute `name` on fields or enum variants, with the message
+/// `misplaced` at the attribute: rustc accepts a helper attribute anywhere in the type, so one on a
+/// member would otherwise compile and be silently ignored.
+fn reject_member_attrs(data: &Data, name: &str, misplaced: &str) -> syn::Result<()> {
     let check = |attrs: &[syn::Attribute]| -> syn::Result<()> {
-        match attrs.iter().find(|a| a.path().is_ident("script")) {
+        match attrs.iter().find(|a| a.path().is_ident(name)) {
             Some(attr) => Err(syn::Error::new_spanned(attr, misplaced)),
             None => Ok(()),
         }
@@ -149,7 +153,11 @@ fn expand_script(input: &DeriveInput) -> syn::Result<TokenStream2> {
             "Script cannot be derived for a union",
         ));
     }
-    reject_member_script_attrs(&input.data)?;
+    reject_member_attrs(
+        &input.data,
+        "script",
+        "`#[script]` applies to the struct, not to its fields or variants",
+    )?;
     let order = script_order(&input.attrs)?;
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
@@ -885,6 +893,12 @@ fn net_attrs(attrs: &[syn::Attribute]) -> syn::Result<NetAttrs> {
                     if lit.base10_digits().len() > MAX_ORDER_LITERAL_LEN {
                         return Err(syn::Error::new(lit.span(), "`version` is too long"));
                     }
+                    if !matches!(lit.suffix(), "" | "u32") {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            "`version` must be a u32 literal (suffix `u32` or none)",
+                        ));
+                    }
                     let v: u64 = lit.base10_parse()?;
                     if v == 0 || v > MAX_NET_VERSION {
                         return Err(syn::Error::new(lit.span(), "`version` is a u32 of at least 1"));
@@ -931,6 +945,11 @@ fn expand_net_message(input: &DeriveInput) -> syn::Result<TokenStream2> {
             "`#[derive(NetMessage)]` supports structs and enums",
         ));
     }
+    reject_member_attrs(
+        &input.data,
+        "net",
+        "`#[net]` applies to the type, not to its fields or variants",
+    )?;
     let attrs = net_attrs(&input.attrs)?;
     let Some((direction, marker)) = attrs.direction else {
         return Err(syn::Error::new_spanned(
@@ -1117,6 +1136,13 @@ fn expand_input_action(input: &DeriveInput) -> syn::Result<TokenStream2> {
             "InputAction can only be derived for a fieldless enum",
         ));
     };
+    // rustc accepts a helper attribute on the enum too, where it would do nothing.
+    if let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("action")) {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`#[action]` applies to a variant, not to the enum",
+        ));
+    }
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
             &input.generics,
@@ -1335,6 +1361,14 @@ fn expand_asset_tokens(tokens: TokenStream2) -> syn::Result<TokenStream2> {
     expand_asset(&parse_input(tokens)?)
 }
 
+/// `#[derive(Tunable)]`: `regia_tune::Tunable` for a struct whose tuned fields carry `#[tune]`.
+#[proc_macro_derive(Tunable, attributes(tune))]
+pub fn derive_tunable(input: TokenStream) -> TokenStream {
+    tune::expand(input.into())
+        .unwrap_or_else(|err| err.to_compile_error())
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1359,6 +1393,53 @@ mod tests {
         );
         let err = expand_asset_tokens(quote!(union U { a: u32 })).map(|t| t.to_string());
         assert!(err.is_err_and(|e| e.to_string().contains("union")));
+    }
+
+    #[test]
+    fn tunable_emits_a_prefixed_register_and_apply() {
+        let out = tune::expand(quote! {
+            #[tune(group = "GUN", prefix = "weapon.sidearm")]
+            struct Sidearm {
+                #[tune(label = "Bullet speed", min = 50.0, max = 1500.0, step = 10.0, unit = "m/s")]
+                speed: f32,
+                #[tune(kind = "multiplier", min = 0.1, max = 4.0)]
+                kick: f32,
+            }
+        })
+        .map(|tokens| tokens.to_string())
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert!(out.contains("weapon.sidearm.speed"), "{out}");
+        assert!(out.contains("register_f32"), "{out}");
+        assert!(out.contains("register_multiplier"), "{out}");
+        assert!(out.contains("fn apply"), "{out}");
+        let missing = tune::expand(quote! {
+            struct Bare {
+                #[tune(label = "x")]
+                speed: f32,
+            }
+        });
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn tunable_takes_a_bare_field_attribute_and_names_raw_fields_without_the_prefix() {
+        let out = tune::expand(quote! {
+            #[tune(group = "GUN", prefix = "weapon")]
+            struct Opts {
+                #[tune]
+                enabled: bool,
+                #[tune(label = "Kind")]
+                r#type: i32,
+                plain: String,
+            }
+        })
+        .map(|tokens| tokens.to_string())
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert!(out.contains("\"weapon.enabled\""), "{out}");
+        assert!(out.contains("\"weapon.type\""), "{out}");
+        assert!(!out.contains("weapon.r#type"), "{out}");
+        assert!(out.contains("self . r#type"), "{out}");
+        assert!(!out.contains("plain"), "{out}");
     }
 
     fn replicate(input: DeriveInput) -> Result<String, String> {
@@ -1829,6 +1910,27 @@ mod tests {
         let src = format!("#[net(direction = \"to_server\", id = \"{long}\")] struct A;");
         let input: DeriveInput = syn::parse_str(&src).expect("parses");
         assert!(expand_net_message(&input).is_err());
+    }
+
+    #[test]
+    fn net_message_rejects_net_on_fields_and_variants() {
+        for bad in [
+            net_message(parse_quote! {
+                #[net(direction = "to_server")]
+                struct A { #[net(deliver_while_paused)] x: u8 }
+            }),
+            net_message(parse_quote! {
+                #[net(direction = "to_server", codec = "manual")]
+                enum E { #[net(rate = "1/60")] Ping }
+            }),
+            net_message(parse_quote! {
+                #[net(direction = "to_server")]
+                enum E { Fire { #[net] power: u8 } }
+            }),
+        ] {
+            let err = bad.expect_err("a member attribute is rejected");
+            assert!(err.contains("`#[net]` applies to the type"), "{err}");
+        }
     }
 
     #[test]

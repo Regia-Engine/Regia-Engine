@@ -17,7 +17,9 @@
 //! it could touch is covered by occluder surface nearer than the box's nearest point, so a
 //! culled draw would have failed the depth test everywhere. The frame is the same with the cull
 //! on or off. It runs on the thread that builds the draw list (the render thread), on the main
-//! view only: a render-to-texture view and a stereo eye skip it.
+//! view and on a planar reflection view (that view's own frustum). Any other render-to-texture
+//! view, and a stereo eye, skip it. A planar view restores the main view's pacer and report
+//! when it returns, so its idle frames do not back the main view off.
 
 use super::*;
 use crate::masked_occlusion::{Backface, DepthMode, MaskedOcclusionCuller, Visibility};
@@ -248,7 +250,8 @@ impl FrameRenderer {
 
     /// Culls the frame's visible opaque rigid draws hidden behind its largest opaque meshes
     /// (module docs). Returns how many draws it marked not visible. A texture view returns 0
-    /// and leaves the report alone.
+    /// and leaves the report alone, except a planar reflection, which culls against the
+    /// mirrored frustum and then puts the main view's pacer and report back.
     pub(super) fn masked_cull_draws(
         &mut self,
         scene: &FrameScene<'_>,
@@ -257,9 +260,27 @@ impl FrameRenderer {
         unjittered_vp: Mat4,
         fov_y: f32,
     ) -> usize {
-        if view_pass {
+        let planar = crate::planar_reflection::is_planar_reflection_view(self.view_pass);
+        if view_pass && !planar {
             return 0;
         }
+        let saved = planar.then_some((self.masked_cull.pacer, self.masked_cull.report));
+        let culled = self.masked_cull_body(scene, draws, planar, unjittered_vp, fov_y);
+        if let Some((pacer, report)) = saved {
+            self.masked_cull.pacer = pacer;
+            self.masked_cull.report = report;
+        }
+        culled
+    }
+
+    fn masked_cull_body(
+        &mut self,
+        scene: &FrameScene<'_>,
+        draws: &mut [Draw],
+        planar: bool,
+        unjittered_vp: Mat4,
+        fov_y: f32,
+    ) -> usize {
         let state = &mut self.masked_cull;
         let frames = state.report.frames;
         state.report = MaskedCullReport {
@@ -271,7 +292,9 @@ impl FrameRenderer {
             state.report.skipped = Some(MaskedCullSkip::Off);
             return 0;
         }
-        if self.stereo.camera.is_some() {
+        // A planar reflection sets the eye override, and it still culls: the override is its
+        // own mirrored frustum. Any other stereo eye skips.
+        if self.stereo.camera.is_some() && !planar {
             state.report.skipped = Some(MaskedCullSkip::Stereo);
             return 0;
         }
@@ -543,6 +566,7 @@ mod tests {
             alpha_mode: crate::ALPHA_MASK,
             transmissive: false,
             refracts: false,
+            caustic: false,
             model: [
                 [1.0, 0.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0, 0.0],
@@ -579,8 +603,11 @@ mod tests {
             hair: false,
             lightmap: None,
             film: false,
+            weathering: false,
             subsurface: false,
+            detail_uv1: false,
             canopy_outside: false,
+            silhouette_pom: false,
             src,
         }
     }

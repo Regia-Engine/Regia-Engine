@@ -28,13 +28,30 @@ fixed step, then delivers queued events. The game sends events with `LuaMods::fi
 mods sent with `LuaMods::drain_emitted()`. On Android, read the files through the game's own asset reads and
 pass `ModFiles::from_map`.
 
+Order game systems against the mods with `LuaModsSet`: `LuaModsSet::Tick` holds the fixed-step `on_tick` (in
+`FixedUpdate`), `LuaModsSet::Update` holds `on_update` (in `Update`), and `LuaModsSet::DrainEmitted` runs after the
+tick in `FixedUpdate` and is where a game drains `LuaMods::drain_emitted()`. A system in `DrainEmitted` sees the
+events of the same fixed step under the single-threaded, multi-threaded and deterministic-parallel executors; one
+with no order against `Tick` may see them a step late on one executor and on time on another. The engine's logic-graph
+route (`route_lua_events`) runs in `DrainEmitted`.
+
+<!-- ignore-reason: the book snippet crate builds regia without the `lua` feature, so `LuaMods` is not in scope -->
+```rust,ignore
+fn route_mod_events(mut mods: ResMut<LuaMods>) {
+    for event in mods.drain_emitted() {
+        // ...
+    }
+}
+app.add_systems(FixedUpdate, route_mod_events.in_set(LuaModsSet::DrainEmitted));
+```
+
 ## A mod
 
 A directory with `luamod.ron` and `.lua` files:
 
 ```ron
 (
-    format_version: 1,
+    format_version: 2,
     id: "example.lights",
     name: "Blinking lights",
     version: "1.0.0",
@@ -42,6 +59,7 @@ A directory with `luamod.ron` and `.lua` files:
     api_version: 1,
     instruction_budget: None,
     memory_limit_bytes: None,
+    parallel_tick: false,
 )
 ```
 
@@ -59,10 +77,11 @@ function on_tick(dt)
 end
 ```
 
-`luamod.ron` is format `luamod`, version 1. Unknown fields are refused, as are a newer `format_version`, an
+`luamod.ron` is format `luamod`, version 2. Unknown fields are refused, as are a newer `format_version`, an
 `api_version` other than 1, an id outside `[a-z0-9_.-]` (1 to 64 characters) and an entry outside the mod or not
-ending in `.lua`. Version 1
-is the first version, so there is no migrator yet.
+ending in `.lua`. Version 2
+added the optional `parallel_tick` ([Parallel mods](lua-parallel-mods.md)). A version 1 file still loads, with
+`parallel_tick` off; `regia upgrade-project` rewrites it as version 2.
 
 ## What a mod can call
 
@@ -76,12 +95,18 @@ is the first version, so there is no migrator yet.
 | `regia.spawn(name, pos)` | Spawn a named entity (at most 64 per call); the mod owns it. |
 | `e:alive()`, `e:name()`, `e:position()`, `e:set_position(v)`, `e:despawn()`, `e:id()` | Entity handle methods. `e:id()` is `"{index}v{generation}"` (the low 32 bits, `v`, the high 32 bits) and is not a liveness test (use `e:alive()`). Lua 5.1 numbers cannot hold every entity's bits, so the decimal bits stay the agent `entity` integer. A handle to a despawned entity, or to a slot a new entity reuses, answers `false`/`nil`. `despawn` works only on the mod's own entities. |
 | `e:metadata(key)`, `e:metadata_keys()` | The entity's metadata (the Inspector's **Metadata** section, saved with the level; ADR-13349). `e:metadata(key)` gives the entry's value: a boolean, a number (`int` and `float` entries are both Lua numbers; an `int` past 2^53 loses precision), a string, or a `vec3` value; `nil` when the entity has no such key. `e:metadata_keys()` lists the keys in order (an empty list without metadata). Read-only: scripts do not change metadata. |
+| `regia.emit_vec3(name, x, y, z, target?)` | The same event as `regia.emit(name, regia.vec3(x, y, z), target)`, under the same caps, with no vec3 value built: a loop that sends one position per unit leaves nothing for the garbage collector. |
 | `regia.vec3(x, y, z)` | A vector: `.x .y .z`, `+ - * /` (a number on either side of `*`), unary `-`, `==`, `:length()`, `:dot(v)`, `:cross(v)`, `:normalized()`. |
 | `math.random`, `math.randomseed`, `regia.random` | Deterministic random numbers (below). |
 | `require(name)` | A module from the mod's own files: `require("lib.util")` loads `lib/util.lua`. |
 | `regia.state`, `regia.state_version` | The mod's saved state and the version of its shape (below). |
 | `on_save()`, `on_load(info)`, `on_migrate(old, from, to)` | Optional globals for saves and hot reload (below). |
 | `regia.authority`, `regia.command(name, value?)`, `regia.snapshot()`, `on_snapshot(s)` | The side the mod runs on (`"host"` or `"presentation"`), a request for the game (host only; `true` or `false, reason`), and the state the game published ([below](#host-and-presentation-runtimes-adr-8466)). |
+| `regia.rules()` | The active gameplay rules as a plain-data table, the same on the host and on every client, or nil before rules are set. Built once per rules change ([rules transfer](pie-net.md)). |
+
+Four calls handle many entities at once: `regia.positions`, `regia.set_positions`, `regia.get_props` and
+`regia.set_props` ([Parallel mods](lua-parallel-mods.md#batch-calls)). `regia.positions` is deprecated: read positions
+the host publishes through `regia.shared_index()` ([The shared index](lua-query-batch.md#the-shared-index)).
 
 Event values are plain data: `nil`, booleans, numbers, strings, `vec3`s, entity handles, and tables of them,
 at most 16 levels deep, 4,096 items and 64 KiB per string. A function or coroutine in a value fails with
@@ -122,10 +147,18 @@ at most 16 levels deep, 4,096 items and 64 KiB per string. A function or corouti
 ## Determinism
 
 `math.random` is the engine's PCG32, seeded from the host seed (`with_seed`) with the mod id as the stream:
-same seed, same mods, same events, same numbers on every platform. There is no clock. Mods run in id order;
-event handlers in subscription order. Not deterministic: `tostring` of tables and functions (addresses),
-`pairs` over tables keyed by tables, functions or userdata, and the last digit of `tostring(number)` across
-C libraries. Gameplay that must replay belongs in `on_tick`.
+same seed, same mods, same events, same numbers on every platform. Every transcendental on the `math` table
+(`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log10`, `pow`),
+together with `math.sqrt` and `math.fmod`, is routed through the engine's pinned pure-Rust `libm`
+(`regia_phys_core::math` / `regia_detsim::math`, ADR-16466) with canonical NaN folding, so the same script
+computes identical 64-bit IEEE results on Linux x86-64, macOS Apple Silicon, Windows and Android — including
+chunks evaluated through `lua.run`. Lua 5.1's `^` bytecode (`OP_POW`) calls the C runtime's `pow` directly
+without consulting `math.pow`, so scripts that require cross-target bit equality should call `math.pow(x, y)`
+instead of `x ^ y`. There is no clock. Mods run in id order,
+and the writes of mods that [tick in parallel](lua-parallel-mods.md) are applied in id order;
+event handlers run in subscription order. Not deterministic: `tostring` of tables and functions (addresses),
+`pairs` over tables keyed by tables, functions or userdata, the `^` operator across C libraries, and the last
+digit of `tostring(number)` across C libraries. Gameplay that must replay belongs in `on_tick`.
 
 ## State in save games
 
@@ -266,7 +299,7 @@ and `lua.errors` (call `reload`). To see what a save would hold, use `lua.state`
 
 | Method | Params | Result |
 |---|---|---|
-| `lua.list` | — | `{ plugin, seed, limits, watch_every_frames, emitted_held, emitted_dropped, last_save?, last_restore?, kept_state, contested_ids, held_state, mods: [{ id, name, version, status, code?, message?, calls, last_instructions, peak_instructions, memory_bytes, peak_memory_bytes, instruction_budget, memory_limit_bytes, subscriptions, reloads, failed_reloads, entity_cap, entity_cap_refused, mount?, save_key, last_reload? }] }` |
+| `lua.list` | — | `{ plugin, seed, limits, parallel: { enabled, workers, last_tick: { wall_ms, mods_ms, apply_ms, parallel_groups, parallel_mods, workers } }, watch_every_frames, emitted_held, emitted_dropped, last_save?, last_restore?, kept_state, contested_ids, held_state, mods: [{ id, name, version, status, code?, message?, calls, last_instructions, peak_instructions, memory_bytes, peak_memory_bytes, instruction_budget, memory_limit_bytes, parallel_tick, tick_ms, subscriptions, reloads, failed_reloads, entity_cap, entity_cap_refused, mount?, save_key, last_reload? }] }` |
 | `lua.run` | `chunk`, `mod`? | `{ plugin, ok, results, error?: { code, message }, instructions, memory_bytes, log }` |
 | `lua.globals` | `mod`, `path`? | `{ plugin, mod, path, entries: [{ key, type, value?, len? }] }` |
 | `lua.errors` | `mod`? | `{ plugin, errors: [{ mod, call, code, message }] }` |
@@ -416,3 +449,6 @@ lua.run {"chunk": "<chunk>"}
 lua.state {"mod": "<mod>"}
 lua.watch
 ```
+
+The dialect, the binding type-check and `lua.run`'s optional `dialect` parameter are on
+[Lua dialect](lua-dialect.md) (`lua.dialect`, `lua.typecheck`, ADR-15578).

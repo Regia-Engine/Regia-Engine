@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 const CELL_LIMIT: i32 = 1_000_000;
 const STEP_MIN: f32 = 1e-5;
 const STEP_MAX: f32 = 10_000.0;
-const GROUP_CAP: usize = 128;
+pub(crate) const GROUP_CAP: usize = 128;
 const HINT: &str = "See book/agents/grid-block.md";
 
 /// One step along a grid axis: `i` and `j` lie on the plane, `k` follows its normal.
@@ -111,11 +111,11 @@ struct GridUiLatch {
     frame: Option<u64>,
 }
 
-struct Placed {
-    entity: Entity,
-    brush: BlockoutBrush,
-    translation: Vec3,
-    identity: bool,
+pub(crate) struct Placed {
+    pub(crate) entity: Entity,
+    pub(crate) brush: BlockoutBrush,
+    pub(crate) translation: Vec3,
+    pub(crate) identity: bool,
 }
 
 struct Overlay {
@@ -253,7 +253,7 @@ fn near_identity(affine: Affine3A) -> bool {
         .all(|(column, axis)| (column - axis).abs().max_element() <= 1e-3)
 }
 
-fn placed(world: &mut World) -> Vec<Placed> {
+pub(crate) fn placed(world: &mut World) -> Vec<Placed> {
     let rows: Vec<(Entity, BlockoutBrush)> = world
         .query::<(Entity, &BlockoutBrush)>()
         .iter(world)
@@ -272,7 +272,7 @@ fn placed(world: &mut World) -> Vec<Placed> {
         .collect()
 }
 
-fn is_cell(placed: &Placed, group: &str, step: f32, center: Vec3) -> bool {
+pub(crate) fn is_cell(placed: &Placed, group: &str, step: f32, center: Vec3) -> bool {
     let eps = step * 1e-3 + 1e-4;
     placed.brush.shape == BrushShape::Box
         && placed.brush.op == BrushOp::Add
@@ -324,7 +324,7 @@ fn floor_index(coord: f32) -> Option<i32> {
 
 /// Slab test. Returns the entry distance and the outward normal of the entered face.
 /// A ray that starts inside the box (entry at or behind `1e-4`) is not a hit.
-fn ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<(f32, Vec3)> {
+pub(crate) fn ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<(f32, Vec3)> {
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let mut t_enter = f32::NEG_INFINITY;
     let mut t_exit = f32::INFINITY;
@@ -764,7 +764,7 @@ fn push_cells(world: &mut World, over: Overlay) -> Result<Value, RpcError> {
     }
     let mut applied: Vec<SpawnEntities> = Vec::with_capacity(built.len());
     for mut command in built {
-        command.apply(world);
+        command.apply_or_unwind(world);
         if command.spawned_entities.last().is_none() {
             command.revert(world);
             for mut done in applied.into_iter().rev() {
@@ -817,11 +817,9 @@ fn pull_cells(world: &mut World, over: Overlay) -> Result<Value, RpcError> {
             }
         }
     }
-    let mut command = DespawnEntities {
-        entities: bits.clone(),
-        snapshot: None,
-    };
-    command.apply(world);
+    let mut command = DespawnEntities::prepared(world, bits.clone())
+        .map_err(|err| refused("hierarchy_scene", err.reason))?;
+    command.apply_or_unwind(world);
     let mut group = CommandGroup::new("Pull grid blocks");
     group.push(Box::new(command));
     let depth = crate::undo_agent::push_discrete(world, Box::new(group));

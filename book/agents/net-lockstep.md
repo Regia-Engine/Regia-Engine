@@ -79,6 +79,31 @@ A seat reports `role: "seat"`, `tick` (the next tick it steps), `delay_ticks`, `
 | `frames_repaired`, `repair_ticks_max` | Frames it got from a later datagram, and the longest such repair in ticks. |
 | `member`, `catching_up`, `catchups`, `match_end_tick` | Whether the seat is listed in the frames, is still stepping a catch-up, how many catch-ups it took, and the last frame of the match. |
 | `single_losses`, `single_loss_repair_ticks_max` | Times exactly one datagram was missing while the seat had every frame before it, and the worst stall that cost, in ticks. It is 1 on a healthy match: the next datagram carries the lost frame. A loss the next datagram did not repair is counted when its frame arrives, with the whole stall. |
+| `frame_bytes`, `frame_budget_bytes`, `frame_budget_refusals` | Bytes the seat's frames hold (the frames waiting to step and the stepped frames it keeps for catch-ups), the budget they may not pass, and frames payloads refused for passing it (below). |
+
+### Frame budget
+
+Frames are delta-coded: one bit says a seat sent the same input as the tick before, so a few hundred bytes on the wire
+can stand for megabytes of inputs. A seat caps the bytes its frames hold (ADR-16198). Before it decodes each frame of a
+payload it adds the frame's worst case to the bytes held; past `LockstepConfig::frame_budget_bytes()` it refuses the
+whole payload with `lockstep_frame_budget` (a malformation, like a payload that does not decode) and applies none of
+it. Each frame counts 16 bytes per listed seat, membership change and control record, plus the input and control
+bytes it holds.
+
+The budget is `frame_budget_seats × (max_input_bytes + 16) × (2 × frame_log_ticks + 512)` bytes. The defaults, 64
+seats, 1,024-byte inputs and a 600-tick log, give 113,950,720 bytes (108.7 MiB). An honest match at those limits
+holds at most 1,455 frames (600 stepped frames kept and 855 waiting), 96.8 MB; the other 257 frames' worth is room
+for the worst case a frame is checked against before it decodes. `LockstepServerSettings::lockstep_config` raises
+`frame_budget_seats` to the server's `max_seats`. A game that lists more seats than 64 sets it to its seat count.
+
+```text
+expect net.lockstep {"endpoint":"seat0"}: endpoints[0].frame_budget_refusals == 0
+```
+
+A rising `frame_budget_refusals` with an honest host means the seat's config is smaller than the match: raise
+`frame_budget_seats` or `max_input_bytes` to the match's. Tests: `cargo test -p regia_net --lib
+lockstep::tests::frame_budget` (`a_repeat_bit_flood_materializes_no_more_than_the_budget`,
+`a_payload_past_the_frame_budget_is_refused_whole`, `the_honest_maximum_fits_the_default_frame_budget`).
 
 ## Late stamping
 
@@ -140,8 +165,11 @@ to the re-hosted match with `LockstepHost::resume` and `catch_up`.
 | `matrix_version`, `roster` | The newest round-trip matrix this seat holds, and whether a roster arrived (no roster: no migration). |
 
 Readout for the game: `MigrationEvent::HostLost`, `Electing { winner, rank }`, `Resuming { tick, in_ticks }`. The
-countdown is `resume_lead_ms`, 1,000 ms by default. `NoCandidate` means every survivor was tried, or a winner got no
-hello at all; a seat never resumes the match alone while others may still be in it.
+countdown is `resume_lead_ms`, 1,000 ms by default. There is no minimum seat count (ADR-16110): a lone survivor wins
+and resumes the match on its own, after `hello_wait_ms` when it expected others and none said hello. `NoCandidate` means
+this seat is not one the matrix and roster list, so it can neither lead nor follow. On the resumed host, a seat that
+said no hello stays in `seats[]` as a silent, lagging member until the timeout policy removes it (start grace, then
+`timeout_ms`).
 
 How to verify (the tests are in `crates/regia_net/src/lockstep/migration_tests.rs`, seeded virtual time):
 
@@ -154,6 +182,11 @@ How to verify (the tests are in `crates/regia_net/src/lockstep/migration_tests.r
   `an_impostor_on_the_next_port_is_skipped_by_the_pinned_key`.
 - `the_old_host_rejoins_the_migrated_match_as_a_player`, `the_migration_completes_under_reorder_and_loss`,
   `two_migrations_in_a_row`, `a_non_member_can_neither_win_nor_join_the_election`.
+- `the_host_of_two_drops_and_the_lone_survivor_hosts_and_keeps_stepping` (and the variants where the other survivor or
+  the ranked winner dies with the host): the last seat hosts, resumes at its next tick, steps its own inputs, and its
+  state equals a solo replay of its input log. `an_election_over_one_remaining_seat_elects_that_seat`.
+- `the_lone_survivor_of_two_resumes_without_a_listener_when_every_port_is_taken`,
+  `a_winner_that_cannot_listen_resumes_alone_once_the_other_survivor_is_given_up`: a lone winner needs no listener.
 
 ## Error codes
 
@@ -166,7 +199,8 @@ How to verify (the tests are in `crates/regia_net/src/lockstep/migration_tests.r
 `lockstep_not_started`, `lockstep_no_local_seat`, `lockstep_capture_closed`, `lockstep_catchup_gap` (a catch-up from a
 state older than the frame log, or from a tick not built yet: take a newer state), `lockstep_resume_refused` (the token
 names no seat that may come back: forged, the seat left, or past `resume_window_ms`), `lockstep_match_ended` (an input
-after the last frame). A match that ends on a tie it cannot decide ends with `desync_unresolved`. `HostEvent::SeatRemoved`
+after the last frame), `lockstep_frame_budget` (a frames payload that would make the seat's frames hold more than
+its frame budget; above). A match that ends on a tie it cannot decide ends with `desync_unresolved`. `HostEvent::SeatRemoved`
 carries the reason: `desync` (after `max_resyncs`), `timeout` (silent past `timeout.timeout_ms`, or past the start
 grace for a seat never heard), `left` (the seat asked). A game whose host simulation is outvoted past `max_resyncs`
 (`HostEvent::HostFault`) ends the match with `host_desync` until host migration lands

@@ -957,6 +957,9 @@ pub struct PreviewScenes {
     pub pending: Vec<(String, Value)>,
     /// The open level's sun (refreshed by [`sync`]), so the panels can resolve the `level` preset.
     pub level: Option<LevelLighting>,
+    /// `matgraph` was patched while no material graph editor existed: the editor takes these
+    /// settings when it appears.
+    matgraph_waiting: bool,
 }
 
 impl PreviewScenes {
@@ -1009,14 +1012,23 @@ pub fn sync(
         .get_resource::<crate::matgraph_editor::MatGraphEditor>()
         .map(|e| e.preview_scene);
     let mut scenes = world.get_resource_or_init::<PreviewScenes>();
+    if let Some(scene) = matgraph.as_mut()
+        && std::mem::take(&mut scenes.matgraph_waiting)
+    {
+        scene.settings = scenes.matgraph;
+    }
     for (editor, patch) in std::mem::take(&mut scenes.pending) {
         let target = match editor.as_str() {
             "material" => &mut *material,
             "mesh" => &mut *mesh,
             "matgraph" => match matgraph.as_mut() {
                 Some(scene) => scene,
-                // No editor yet: the published settings already carry the patch.
-                None => continue,
+                // No editor yet: the published settings already carry the patch, and the editor
+                // takes them when it appears.
+                None => {
+                    scenes.matgraph_waiting = true;
+                    continue;
+                }
             },
             _ => &mut *texture,
         };
@@ -1659,5 +1671,36 @@ mod tests {
             hazy_grad.zenith[0] > 0.15 * SKY_IBL_SCALE,
             "Haze should lift zenith red/warmth above clear Earth: {hazy_grad:?}"
         );
+    }
+
+    /// Settings an agent gives the material graph editor before it was ever opened are taken by
+    /// the editor when it opens, not reset to its defaults; later changes work as before.
+    #[test]
+    fn a_matgraph_patch_made_before_the_editor_opens_reaches_it() {
+        use crate::matgraph_editor::MatGraphEditor;
+        let mut world = World::new();
+        let (mut a, mut b, mut c) = Default::default();
+        for patch in [
+            json!({ "editor": "matgraph", "preset": "studio" }),
+            json!({ "editor": "matgraph", "floor": true }),
+        ] {
+            preview_scene(&mut world, &patch).expect("patch");
+            sync(&mut world, &mut a, &mut b, &mut c);
+        }
+        world.insert_resource(MatGraphEditor::default());
+        sync(&mut world, &mut a, &mut b, &mut c);
+        let scene = world.resource::<MatGraphEditor>().preview_scene.settings;
+        assert_eq!(scene.lighting, PreviewLighting::Studio);
+        assert!(scene.floor);
+        assert_eq!(world.resource::<PreviewScenes>().matgraph, scene);
+        // The hand-over happens once: a change in the open editor is the one published.
+        world
+            .resource_mut::<MatGraphEditor>()
+            .preview_scene
+            .settings
+            .floor = false;
+        sync(&mut world, &mut a, &mut b, &mut c);
+        assert!(!world.resource::<MatGraphEditor>().preview_scene.settings.floor);
+        assert!(!world.resource::<PreviewScenes>().matgraph.floor);
     }
 }

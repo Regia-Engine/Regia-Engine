@@ -107,7 +107,7 @@ fn collider_handles(app: &App, entities: &[Entity]) -> Vec<(Entity, (u32, u32))>
         .iter()
         .map(|&e| {
             let handle = app.world().get::<ColliderHandle>(e).expect("collider handle");
-            (e, handle.to_handle().into_raw_parts())
+            (e, handle.into_raw_parts())
         })
         .collect()
 }

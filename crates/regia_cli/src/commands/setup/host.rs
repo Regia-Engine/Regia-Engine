@@ -147,7 +147,11 @@ pub trait Host {
     /// The absolute path of the running `regia`.
     fn regia_exe(&self) -> PathBuf;
     /// The folder `regia setup` keeps `setup-state.json` in (the editor's config folder).
-    fn config_dir(&self) -> PathBuf;
+    ///
+    /// # Errors
+    ///
+    /// `config_dir_unresolved` or `config_dir_remote`: there is none, and no other folder takes its place.
+    fn config_dir(&self) -> Result<PathBuf, SetupError>;
     /// Starts a child process. Only [`Host::spawn`] calls this.
     ///
     /// # Errors
@@ -422,7 +426,7 @@ fn stop_tree(mut bg: Background) {
 #[cfg(unix)]
 fn signal_group(signal: &str, pgid: u32) -> bool {
     pgid > 1
-        && Command::new("kill")
+        && regia_core::program::command("kill")
             .args([signal, "--", &format!("-{pgid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -490,12 +494,12 @@ impl Host for System {
             .unwrap_or_else(|| PathBuf::from("regia"))
     }
 
-    fn config_dir(&self) -> PathBuf {
-        regia_core::user_config::user_config_dir()
+    fn config_dir(&self) -> Result<PathBuf, SetupError> {
+        Ok(regia_core::user_config::resolve_user_config_dir()?)
     }
 
     fn exec(&self, cmd: &CommandSpec) -> std::io::Result<ExecOutput> {
-        let mut command = Command::new(&cmd.program);
+        let mut command = regia_core::program::command_at(&cmd.program);
         command.args(&cmd.args).stdin(Stdio::null());
         if let Some(dir) = &cmd.cwd {
             command.current_dir(dir);
@@ -512,10 +516,7 @@ impl Host for System {
         }
         if cmd.purpose == Purpose::Action && !cmd.capture {
             // Actions show their own progress (cargo, rustup) on stderr.
-            let status = command
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()?;
+            let status = crate::process::status(command.stdout(Stdio::inherit()).stderr(Stdio::inherit()))?;
             return Ok(ExecOutput {
                 success: status.success(),
                 ..ExecOutput::default()
@@ -573,18 +574,14 @@ impl Drop for System {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod tests {
     use super::*;
 
-    /// Whether process `pid` is gone (no `/proc` entry, or a zombie waiting for its reaper).
+    /// Whether process `pid` is gone (or a zombie waiting for its reaper).
     fn gone(pid: &str) -> bool {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(_) => true,
-            Ok(stat) => stat
-                .rsplit_once(") ")
-                .is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X')),
-        }
+        !regia_test_utils::process::process_running(pid.parse().expect("a pid"))
     }
 
     /// v08-po-setup-verify-orphans (cards-1 PO-380): `verify` starts `xvfb-run -a regia run`, which

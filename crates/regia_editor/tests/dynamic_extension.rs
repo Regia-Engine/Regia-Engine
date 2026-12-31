@@ -222,8 +222,10 @@ fn stamp_refusal_load_and_reload() {
     // unpinned (`build_host`), so this holds only while no engine crate reads the pin
     // (`regia_framework::abi_hash`), under `cargo test` and in a directly run test binary alike.
     assert!(
-        !rebuilt.iter().any(|name| name == "regia_dylib"),
-        "the fixture builds relinked regia_dylib; rebuilt: {rebuilt:?}"
+        !rebuilt
+            .iter()
+            .any(|name| name == "regia_dylib" || name == "regia_dylib_platform"),
+        "the fixture builds relinked an engine dylib; rebuilt: {rebuilt:?}"
     );
     assert_eq!(
         host_env(&target),

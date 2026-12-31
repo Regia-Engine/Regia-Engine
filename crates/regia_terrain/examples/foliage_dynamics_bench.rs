@@ -27,7 +27,7 @@
 //! Tiers: `desktop-high`, `desktop-low`, `macos`, `deck`, `ios`, `android`, `all` (default: `all`).
 //! Knobs (environment): `FOLIAGE_BATCH` (dispatches per timed pass, divided out; default 16, 1 on
 //! a CPU adapter: some drivers stamp a small pass as nearly free), `FOLIAGE_REPS` (timed frames,
-//! median printed; default 32), `FOLIAGE_TOPOLOGY` (`tree`, the default: a binary branching
+//! median printed, 99th percentile in the row line; default 32), `FOLIAGE_TOPOLOGY` (`tree`, the default: a binary branching
 //! skeleton, depth 4 at 16 bones; `chain`: one stem, depth `B − 1`, the bone pass's worst case,
 //! since it composes each bone's chain to the root). Adapter: `REGIA_GPU_INDEX` / `REGIA_GPU_NAME`. One
 //! `FOLIAGE_BENCH_ROW` line per tier is the machine-readable result. A missing or invalid
@@ -556,6 +556,20 @@ fn median(mut v: Vec<f64>) -> f64 {
     v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
+/// The nearest-rank `q` quantile (`0 < q <= 1`) after dropping the same two warm-up samples as
+/// [`median`]: the smallest sample with at least `q` of the samples at or below it.
+fn percentile(mut v: Vec<f64>, q: f64) -> f64 {
+    v.drain(..2.min(v.len().saturating_sub(1)));
+    v.sort_by(f64::total_cmp);
+    let rank = (q * v.len() as f64).ceil() as usize;
+    v.get(rank.saturating_sub(1)).copied().unwrap_or(f64::NAN)
+}
+
+/// The median and the 99th percentile of one pass's timed frames.
+fn p50_p99(v: Vec<f64>) -> (f64, f64) {
+    (median(v.clone()), percentile(v, 0.99))
+}
+
 /// The trample pass harness: the production shader, its bind layout and buffers (the Rust layout
 /// mirrors `regia_terrain`'s 64-byte `TrampleParamsGpu` and `TrampleStampGpu`, checked against the
 /// WGSL by that crate's `trample_structs_match_the_wgsl_sizes`).
@@ -756,6 +770,9 @@ struct Row {
     bounds: f64,
     trample: f64,
     mirror_cpu: f64,
+    /// 99th-percentile frame of each GPU pass, in the order of [`Row::total`]'s terms: wind tick,
+    /// coarse tick, modal, bones, bounds, trample.
+    p99: [f64; 6],
 }
 
 impl Row {
@@ -769,11 +786,18 @@ impl Row {
             bounds: f64::NAN,
             trample: f64::NAN,
             mirror_cpu: f64::NAN,
+            p99: [f64::NAN; 6],
         }
     }
 
     fn total(&self) -> f64 {
         self.wind_tick + self.coarse_tick + self.modal + self.bones + self.bounds + self.trample
+    }
+
+    /// The sum of the passes' 99th percentiles. The passes are timed in separate loops, so no
+    /// frame holds all six samples; the sum bounds a frame's 99th percentile from above.
+    fn total_p99(&self) -> f64 {
+        self.p99.iter().sum()
     }
 }
 
@@ -843,8 +867,11 @@ fn run_tier(
                 });
                 times.extend(ms);
             }
-            row.wind_refresh = median(times);
-            row.wind_tick = row.wind_refresh / f64::from(tier.volume.refresh_ticks.max(1));
+            let (p50, p99) = p50_p99(times);
+            let every = f64::from(tier.volume.refresh_ticks.max(1));
+            row.wind_refresh = p50;
+            row.wind_tick = p50 / every;
+            row.p99[0] = p99 / every;
         }
         Err(err) => eprintln!("{}: wind volume did not build: {err}", tier.name),
     }
@@ -875,7 +902,10 @@ fn run_tier(
             });
             times.extend(ms);
         }
-        row.coarse_tick = median(times) / f64::from(WindVolumeConfig::COARSE.refresh_ticks);
+        let (p50, p99) = p50_p99(times);
+        let every = f64::from(WindVolumeConfig::COARSE.refresh_ticks);
+        row.coarse_tick = p50 / every;
+        row.p99[1] = p99 / every;
     }
 
     // 2-3. Modal step and bone rebuild.
@@ -919,8 +949,8 @@ fn run_tier(
             bone_ms.push(b);
         }
     }
-    row.modal = median(modal_ms);
-    row.bones = median(bone_ms);
+    (row.modal, row.p99[2]) = p50_p99(modal_ms);
+    (row.bones, row.p99[3]) = p50_p99(bone_ms);
 
     // 4. Bounds: 8 cluster groups per plant (bone b in group b * 8 / B).
     let tables: Vec<ClusterMotionTable> = models
@@ -967,7 +997,7 @@ fn run_tier(
                     });
                     times.extend(ms);
                 }
-                row.bounds = median(times);
+                (row.bounds, row.p99[4]) = p50_p99(times);
                 if verify {
                     match bounds.read_radii(device) {
                         Ok(r) => {
@@ -995,7 +1025,7 @@ fn run_tier(
         let ms = markers.time(device, batch, |enc| trample.record(enc, batch));
         times.extend(ms);
     }
-    row.trample = median(times);
+    (row.trample, row.p99[5]) = p50_p99(times);
 
     // CPU wind mirror: 16 gameplay samples per tick over 600 ticks (context, not in the GPU total).
     let start = Instant::now();
@@ -1047,7 +1077,7 @@ fn main() {
         _ => Topology::Tree,
     };
     println!(
-        "adapter: {} ({:?}, {:?}), batch {batch}, median of {reps}, topology {}",
+        "adapter: {} ({:?}, {:?}), batch {batch}, median of {reps} (p99 in the row line), topology {}",
         info.name,
         info.backend,
         info.device_type,
@@ -1064,6 +1094,7 @@ fn main() {
     for tier in tiers {
         let row = run_tier(&device, &markers, tier, batch, reps, verify, topology);
         let total = row.total();
+        let verdict_p99 = verdict(row.total_p99(), tier.budget_ms);
         let verdict = verdict(total, tier.budget_ms);
         println!(
             "{:<13} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.2} {:>6}  {:>7.4}ms",
@@ -1083,7 +1114,9 @@ fn main() {
             "FOLIAGE_BENCH_ROW tier={} adapter=\"{}\" backend={:?} plants={} modes={} bones={} t2_cpu={} pushers={} \
              blades_vertex={} trample={}x{}@{}m volume={}x{}x{}@{}m refresh={} wind_refresh_ms={:.4} wind_tick_ms={:.4} \
              coarse_tick_ms={:.4} modal_ms={:.4} bones_ms={:.4} bounds_ms={:.4} trample_ms={:.4} total_ms={:.4} \
-             bar_ms={:.2} verdict={verdict} mirror_cpu_ms_per_tick={:.4} batch={batch} reps={reps} topology={}",
+             bar_ms={:.2} verdict={verdict} wind_tick_p99_ms={:.4} coarse_tick_p99_ms={:.4} modal_p99_ms={:.4} \
+             bones_p99_ms={:.4} bounds_p99_ms={:.4} trample_p99_ms={:.4} total_p99_ms={:.4} verdict_p99={} \
+             mirror_cpu_ms_per_tick={:.4} batch={batch} reps={reps} topology={}",
             tier.name,
             info.name,
             info.backend,
@@ -1110,6 +1143,14 @@ fn main() {
             row.trample,
             total,
             tier.budget_ms,
+            row.p99[0],
+            row.p99[1],
+            row.p99[2],
+            row.p99[3],
+            row.p99[4],
+            row.p99[5],
+            row.total_p99(),
+            verdict_p99,
             row.mirror_cpu,
             topology.name(),
         );
@@ -1124,7 +1165,7 @@ mod tests {
 
     use super::{
         GROUPS, Row, TIERS, Topology, VERTS_PER_BONE, bench_plant, cluster_group_vertices, median,
-        timestamp_ms, verdict,
+        percentile, timestamp_ms, verdict,
     };
 
     #[test]
@@ -1142,6 +1183,19 @@ mod tests {
     #[test]
     fn missing_passes_cannot_produce_a_passing_total() {
         assert!(Row::unmeasured().total().is_nan());
+    }
+
+    #[test]
+    fn the_p99_takes_the_tail_after_the_warm_up_frames() {
+        // Two warm-up frames (dropped), then 1..=100 ms: nearest rank 99 is 99 ms, one 100 ms
+        // spike sits above it, and the median is the middle sample.
+        let mut v = vec![1000.0, 1000.0];
+        v.extend((1..=100).map(f64::from));
+        assert_eq!(percentile(v.clone(), 0.99), 99.0);
+        assert_eq!(percentile(v.clone(), 1.0), 100.0);
+        assert_eq!(median(v), 51.0);
+        assert!(percentile(Vec::new(), 0.99).is_nan());
+        assert!(Row::unmeasured().total_p99().is_nan());
     }
 
     #[test]

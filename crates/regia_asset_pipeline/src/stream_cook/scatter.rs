@@ -97,7 +97,7 @@ pub struct ScatterCoverage {
 }
 
 impl ScatterCoverage {
-    fn view(&self) -> VoxelCoverage<'_> {
+    pub(crate) fn view(&self) -> VoxelCoverage<'_> {
         VoxelCoverage {
             width: self.width,
             height: self.height,
@@ -131,13 +131,48 @@ impl WorldSoup {
     }
 }
 
-/// One cell's scatter: its instanced triangles and their vertical range.
+/// One placed bound as an ellipsoid in world meters (ADR-16415). Radii contain the vertices of one
+/// part of the mesh (the crown, or the trunk below the crown cut) after the instance scale. `axes`
+/// are the instance's local axes in world space (unit length), so a local point is
+/// `dot(world - center, axis)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CrownEllipsoid {
+    /// World center, meters.
+    pub center: [f64; 3],
+    /// Half-extents along `axes`, meters. Each is at least `1e-3`.
+    pub radii: [f32; 3],
+    /// Local X, Y, Z in world space.
+    pub axes: [[f32; 3]; 3],
+}
+
+/// One posed instance: which mesh stands where (ADR-16649).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScatterTree {
+    /// Index into [`ScatterCells::meshes`].
+    pub mesh: usize,
+    /// World position of the mesh's origin, meters.
+    pub position: [f64; 3],
+    pub rotation: Quat,
+    /// Uniform scale.
+    pub scale: f32,
+    /// Linear color factor.
+    pub tint: [f32; 3],
+}
+
+/// One cell's scatter: its instanced triangles, their vertical range, the crown and trunk ellipsoids
+/// of each instance that posed, and that instance's ground point.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ScatterCell {
     pub(crate) soup: WorldSoup,
     pub(crate) instances: u32,
     pub(crate) min_y: f64,
     pub(crate) max_y: f64,
+    /// Crown and trunk ellipsoids of the instances gathered into this cell, in placement order.
+    pub(crate) crowns: Vec<CrownEllipsoid>,
+    /// Ground XZ of those instances, world meters (the placement point, not the crown center).
+    pub(crate) grounds: Vec<[f64; 2]>,
+    /// The instances themselves, in placement order.
+    pub(crate) trees: Vec<ScatterTree>,
 }
 
 /// Every cell's scatter, plus the alpha test (the first scatter's that has one).
@@ -146,6 +181,8 @@ pub(crate) struct ScatterCells {
     pub(crate) cells: BTreeMap<CellCoord, ScatterCell>,
     pub(crate) coverage: Option<ScatterCoverage>,
     pub(crate) resolution: u32,
+    /// The meshes the instances draw, in the order they were first placed.
+    pub(crate) meshes: Vec<Arc<MeshSoup>>,
     pub(crate) warnings: Vec<super::StreamWarning>,
 }
 
@@ -161,6 +198,31 @@ impl ScatterCells {
             }
         }
         (out, instances)
+    }
+
+    /// Crowns and ground points of `cells`, in cell order then instance order.
+    pub(crate) fn field_of<'a>(
+        &self,
+        cells: impl IntoIterator<Item = &'a CellCoord>,
+    ) -> (Vec<CrownEllipsoid>, Vec<[f64; 2]>) {
+        let mut crowns = Vec::new();
+        let mut grounds = Vec::new();
+        for cell in cells {
+            if let Some(c) = self.cells.get(cell) {
+                crowns.extend_from_slice(&c.crowns);
+                grounds.extend_from_slice(&c.grounds);
+            }
+        }
+        (crowns, grounds)
+    }
+
+    /// The instances of `cells`, in cell order then placement order.
+    pub(crate) fn trees_of<'a>(&self, cells: impl IntoIterator<Item = &'a CellCoord>) -> Vec<ScatterTree> {
+        cells
+            .into_iter()
+            .filter_map(|cell| self.cells.get(cell))
+            .flat_map(|c| c.trees.iter().copied())
+            .collect()
     }
 }
 
@@ -208,6 +270,89 @@ fn instance_model(p: &PlacedInstance, sink_share: f32, shape: Shape) -> Mat4 {
     Mat4::from_scale_rotation_translation(Vec3::splat(p.scale), rotation, pivot)
 }
 
+/// Share of the mesh height below which vertices are trunk, not crown. A trunk-and-crown mesh
+/// (the cook's oak) keeps the sphere and drops the box.
+const CROWN_CUT: f32 = 0.38;
+
+/// Crown and trunk ellipsoids of one posed instance. The crown is the vertices at or above the trunk
+/// cut; the trunk is the vertices below it. Radii are the AABB half-extents (the inscribed ellipsoid).
+/// Growing them out to the box corners covers the same pixels and pushes the dense skin past the
+/// triangle budget.
+fn instance_ellipsoids(mesh: &MeshSoup, model: Mat4, origin: [f64; 3]) -> Vec<CrownEllipsoid> {
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for p in &mesh.positions {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    if !min_y.is_finite() {
+        return Vec::new();
+    }
+    let height = (max_y - min_y).max(1e-3);
+    let cut = min_y + CROWN_CUT * height;
+    let mut crown = Vec::new();
+    let mut trunk = Vec::new();
+    for p in &mesh.positions {
+        if p[1] < cut {
+            trunk.push(*p);
+        } else {
+            crown.push(*p);
+        }
+    }
+    let mut out = Vec::with_capacity(2);
+    if let Some(bound) = ellipsoid_containing(&crown, model, origin) {
+        out.push(bound);
+    }
+    if let Some(bound) = ellipsoid_containing(&trunk, model, origin) {
+        out.push(bound);
+    }
+    out
+}
+
+/// An ellipsoid in world meters whose radii are the AABB half-extents of `points` (local mesh space).
+///
+/// That ellipsoid is inscribed in the box: face centers lie on it and box corners lie outside.
+/// Scaling the radii out to those corners (at most √3) covered the dense readback and put the skin
+/// over the triangle budget, so the radii stay the half-extents.
+fn ellipsoid_containing(points: &[[f32; 3]], model: Mat4, origin: [f64; 3]) -> Option<CrownEllipsoid> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in points {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(p[axis]);
+            hi[axis] = hi[axis].max(p[axis]);
+        }
+    }
+    let local = [
+        (lo[0] + hi[0]) * 0.5,
+        (lo[1] + hi[1]) * 0.5,
+        (lo[2] + hi[2]) * 0.5,
+    ];
+    let basis = regia_core::glam::Mat3::from_mat4(model);
+    let scale = basis.x_axis.length().max(1.0e-3);
+    let radii = [
+        ((hi[0] - lo[0]) * 0.5 * scale).max(1.0e-3),
+        ((hi[1] - lo[1]) * 0.5 * scale).max(1.0e-3),
+        ((hi[2] - lo[2]) * 0.5 * scale).max(1.0e-3),
+    ];
+    let world = model.transform_point3(Vec3::from_array(local));
+    Some(CrownEllipsoid {
+        center: [
+            origin[0] + f64::from(world.x),
+            origin[1] + f64::from(world.y),
+            origin[2] + f64::from(world.z),
+        ],
+        radii,
+        axes: [
+            basis.x_axis.normalize_or(Vec3::X).to_array(),
+            basis.y_axis.normalize_or(Vec3::Y).to_array(),
+            basis.z_axis.normalize_or(Vec3::Z).to_array(),
+        ],
+    })
+}
+
 /// Places every scatter of `scatter`, poses the instances, and gathers their triangles by the
 /// streaming cell their ground point falls in. A mesh the cook cannot read is skipped with a
 /// `stream_hlod_scatter_mesh` warning; a set that does not place, or whose instances stand outside
@@ -224,7 +369,7 @@ pub(crate) fn gather(
         ..ScatterCells::default()
     };
     // Meshes by path, read once; `None` when the cook cannot read one.
-    let mut meshes: BTreeMap<String, Option<Arc<(MeshSoup, Shape)>>> = BTreeMap::new();
+    let mut meshes: BTreeMap<String, Option<(Arc<MeshSoup>, Shape, usize)>> = BTreeMap::new();
     for source in scatter {
         if out.coverage.is_none() {
             out.coverage.clone_from(&source.coverage);
@@ -257,12 +402,13 @@ pub(crate) fn gather(
             let entry = meshes.entry(mesh_ref.mesh.clone()).or_insert_with(|| {
                 let soup = mesh_of(&mesh_ref.mesh).filter(|m| !m.is_empty())?;
                 let shape = shape_of(&soup);
-                Some(Arc::new((soup, shape)))
+                let soup = Arc::new(soup);
+                out.meshes.push(Arc::clone(&soup));
+                Some((soup, shape, out.meshes.len() - 1))
             });
-            let Some(mesh) = entry.clone() else {
+            let Some((soup, shape, mesh_index)) = entry.clone() else {
                 continue;
             };
-            let (soup, shape) = (&mesh.0, mesh.1);
             let model = instance_model(p, class.sink, shape);
             let ground = [
                 source.origin[0] + f64::from(p.position[0]),
@@ -278,7 +424,19 @@ pub(crate) fn gather(
                 ..ScatterCell::default()
             });
             target.instances += 1;
+            target
+                .crowns
+                .extend(instance_ellipsoids(&soup, model, source.origin));
+            target.grounds.push(ground);
             let tint: [f32; 3] = std::array::from_fn(|k| class.tint[k] * p.shade);
+            let (scale, rotation, pivot) = model.to_scale_rotation_translation();
+            target.trees.push(ScatterTree {
+                mesh: mesh_index,
+                position: std::array::from_fn(|a| source.origin[a] + f64::from(pivot[a])),
+                rotation,
+                scale: scale.x,
+                tint,
+            });
             let normal_matrix = regia_core::glam::Mat3::from_mat4(model).inverse().transpose();
             let base = target.soup.positions.len() as u32;
             for (i, position) in soup.positions.iter().enumerate() {
@@ -361,14 +519,26 @@ pub(crate) fn cooked_voxel_file(
     id: regia_asset::AssetId,
     proxy: &regia_render::visbuffer::VoxelFarProxy,
 ) -> Result<Vec<u8>, String> {
-    let payload = proxy.to_bytes();
+    cooked_proxy_file(
+        id,
+        regia_render::visbuffer::VOXEL_FAR_TYPE_PATH,
+        &proxy.to_bytes(),
+    )
+}
+
+/// `payload` behind the standard cooked header with the type tag of `type_path`.
+pub(crate) fn cooked_proxy_file(
+    id: regia_asset::AssetId,
+    type_path: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
     let header = regia_asset::CookedHeader {
         format_version: regia_asset::COOKED_FORMAT_VERSION,
-        type_tag: regia_core::id::TypePathHash::of(regia_render::visbuffer::VOXEL_FAR_TYPE_PATH),
+        type_tag: regia_core::id::TypePathHash::of(type_path),
         asset_id: id,
         importer_version: regia_asset::pack_importer_version(1, 0, 0),
         dependencies: Vec::new(),
         payload_len: payload.len() as u64,
     };
-    regia_asset::encode_cooked_file(&header, &payload).map_err(|e| e.to_string())
+    regia_asset::encode_cooked_file(&header, payload).map_err(|e| e.to_string())
 }

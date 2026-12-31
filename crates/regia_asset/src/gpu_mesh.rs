@@ -8,12 +8,12 @@
 //! decompress (or a view of the mapped pak) and one copy into the mesh. Android paks keep the
 //! compact form (4× smaller vertices; the bandwidth matters more than the decode there).
 //!
-//! # Payload layout, version 3 (little-endian)
+//! # Payload layout, version 4 (little-endian)
 //!
 //! | Offset | Field |
 //! |---|---|
 //! | 0 | magic `b"FGPM"` |
-//! | 4 | `version: u32` = [`GPU_MESH_VERSION`] (version 1 payloads, which have no submesh fields, and version 2 payloads, which have no trailing block, still read) |
+//! | 4 | `version: u32` = [`GPU_MESH_VERSION`] (version 1 payloads, which have no submesh fields, version 2 payloads, which have no trailing block, and version 3 payloads, whose trailing block has no second UV set and no deform weights, still read) |
 //! | 8 | `vertex_stride: u32` = [`GPU_VERTEX_STRIDE`] |
 //! | 12 | `vertex_count: u32` |
 //! | 16 | `index_count: u32` (every LOD) |
@@ -25,12 +25,14 @@
 //! | after the LODs | `submesh_count` × (`first_index: u32`, `index_count: u32`, `material_slot: u32`) (version 2 on) |
 //! | `vertex_offset` | `vertex_count` × [`GPU_VERTEX_STRIDE`] bytes ([`gpu_vertex`] offsets) |
 //! | after the vertices | `index_count` × `u32` |
-//! | after the indices | optional (version 3): magic `b"FGPX"`, `extras_len: u32`, then `extras_len` bytes of postcard [`GpuMeshExtras`] (the skin and the morph targets) |
+//! | after the indices | optional (version 3 on): magic `b"FGPX"`, `extras_len: u32`, then `extras_len` bytes of postcard [`GpuMeshExtras`] (the skin, the morph targets and, version 4, the second UV set and the deform weights) |
 //!
-//! Up to the indices, a version 3 payload is a version 2 payload with another version number: a
-//! rigid mesh without morph targets has no trailing block. A version 1 or 2 payload must end
-//! after the indices; a version 3 payload ends there or after exactly one trailing block
-//! (ADR-10080).
+//! Up to the indices, a version 3 or 4 payload is a version 2 payload with another version
+//! number: a rigid mesh without morph targets, a second UV set or deform weights has no trailing
+//! block. A version 1 or 2 payload must end after the indices; a version 3 or 4 payload ends
+//! there or after exactly one trailing block (ADR-10080). A version 3 block is the version 4
+//! block without its last two fields, `stream_uv1` (ADR-16579) and then `deform_weights`
+//! (ADR-15400); version 4 added both at once (ADR-16983).
 //!
 //! The writer ([`encode_gpu_mesh_file`]) pads `vertex_offset` so the vertices start 16-byte
 //! aligned within the cooked file (and so within the 4096-aligned pak entry).
@@ -51,6 +53,14 @@
 //! its bind pose, as it draws the compact form, and a skinned draw builds its influences from the
 //! skin.
 //!
+//! A mesh with an authored second UV set (`TEXCOORD_1`) keeps it in the trailing block as the
+//! compact mesh stores it (little-endian `f32x2` per vertex; ADR-16579), and
+//! [`GpuMeshView::to_cpu_mesh`] gives it back.
+//!
+//! A mesh with a `_DEFORM` channel keeps it in the trailing block as the compact mesh stores it
+//! (one unorm8 per vertex, 0 rigid to 255 free; ADR-15400), so a desktop pak entry gives the same
+//! weights as the loose cooked file ([`GpuMeshView::deform_weights`]).
+//!
 //! A payload of an unknown version is an error ([`GpuMeshError::UnsupportedVersion`]); the pak
 //! writer converts compact meshes with the renderer's own migrator, and a runtime that meets an
 //! old compact pak decodes it the slow way, so either form loads on every runtime that knows v1.
@@ -70,13 +80,14 @@ pub const GPU_MESH_TYPE_PATH: &str = "regia_asset::GpuMesh";
 pub const GPU_MESH_MAGIC: [u8; 4] = *b"FGPM";
 
 /// Current GPU-ready mesh layout version (3: the optional skin and morph block after the
-/// indices, ADR-10080).
-pub const GPU_MESH_VERSION: u32 = 3;
+/// indices, ADR-10080; 4: the block also carries the second UV set and the deform weights,
+/// ADR-16579, ADR-15400, ADR-16983).
+pub const GPU_MESH_VERSION: u32 = 4;
 
 /// The oldest layout version the reader still accepts (no submesh table).
 pub const GPU_MESH_MIN_VERSION: u32 = 1;
 
-/// Bytes per vertex in layout versions 1 to 3 (the renderer's `LabVertex`).
+/// Bytes per vertex in layout versions 1 to 4 (the renderer's `LabVertex`).
 pub const GPU_VERTEX_STRIDE: u32 = 96;
 
 /// Fixed header bytes before the LOD table, layout version 1.
@@ -93,6 +104,8 @@ pub const GPU_MESH_EXTRAS_MAGIC: [u8; 4] = *b"FGPX";
 const EXTRAS_HEADER: usize = 8;
 /// The first layout version with the trailing block.
 const EXTRAS_VERSION: u32 = 3;
+/// The first layout version whose trailing block ends with `stream_uv1` and the deform weights.
+const EXTRAS_V4_VERSION: u32 = 4;
 
 /// Attribute byte offsets within one vertex of layout version 1.
 pub mod gpu_vertex {
@@ -148,8 +161,9 @@ pub struct GpuMeshInfo {
     pub lods: Vec<GpuMeshLod>,
 }
 
-/// The optional trailing block of a version 3 payload: what a skinned or morphing compact mesh
-/// carries beyond its vertex streams, in the compact mesh's packed forms (ADR-10080).
+/// The optional trailing block of a version 3 or 4 payload: what a skinned, morphing,
+/// UV2-authored or dent-weighted compact mesh carries beyond its vertex streams, in the compact
+/// mesh's packed forms (ADR-10080, ADR-16579, ADR-15400).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GpuMeshExtras {
     /// The packed skin: joint names, influence set 0 and, for an eight-influence skin, set 1.
@@ -159,6 +173,21 @@ pub struct GpuMeshExtras {
     pub skin_influences: u8,
     /// Sparse morph targets, in source order.
     pub morph_targets: Vec<CookedMorphTarget>,
+    /// Authored second UV set (`TEXCOORD_1`) as little-endian `f32x2` per vertex, empty when the
+    /// source has none (version 4, ADR-16579). Version 3 payloads load empty.
+    pub stream_uv1: Vec<u8>,
+    /// The compact mesh's `deform_weights`: one unorm8 per vertex (0 rigid, 255 free), or empty
+    /// when the mesh has no `_DEFORM` channel (layout version 4; a version 3 block reads empty).
+    pub deform_weights: Vec<u8>,
+}
+
+/// The trailing block as layout version 3 wrote it (ADR-10080): no `stream_uv1` and no deform
+/// weights.
+#[derive(Deserialize)]
+struct GpuMeshExtrasV3 {
+    skin: Option<CookedSkin>,
+    skin_influences: u8,
+    morph_targets: Vec<CookedMorphTarget>,
 }
 
 impl Default for GpuMeshExtras {
@@ -167,19 +196,25 @@ impl Default for GpuMeshExtras {
             skin: None,
             skin_influences: crate::cooked::DEFAULT_SKIN_INFLUENCES,
             morph_targets: Vec::new(),
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
         }
     }
 }
 
 impl GpuMeshExtras {
-    /// No skin and no morph targets: the writer writes no trailing block for it.
+    /// No skin, no morph targets, no UV1 stream and no deform weights: the writer writes no
+    /// trailing block for it.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.skin.is_none() && self.morph_targets.is_empty()
+        self.skin.is_none()
+            && self.morph_targets.is_empty()
+            && self.stream_uv1.is_empty()
+            && self.deform_weights.is_empty()
     }
 
-    /// Checks the skin and every morph target against `vertex_count`, and `skin_influences`
-    /// (4, or 8 with a skin that has a second influence set).
+    /// Checks the skin, every morph target, `stream_uv1` and the deform weights against
+    /// `vertex_count`, and `skin_influences` (4, or 8 with a skin that has a second influence set).
     ///
     /// # Errors
     ///
@@ -191,6 +226,25 @@ impl GpuMeshExtras {
         }
         for target in &self.morph_targets {
             target.validate(vertex_count).map_err(|e| bad(e.to_string()))?;
+        }
+        if !self.stream_uv1.is_empty() {
+            if self.stream_uv1.len() != vertex_count.saturating_mul(8) {
+                return Err(bad(format!(
+                    "stream_uv1 has {} bytes for {vertex_count} vertices",
+                    self.stream_uv1.len()
+                )));
+            }
+            for chunk in self.stream_uv1.as_chunks::<4>().0 {
+                if !f32::from_le_bytes(*chunk).is_finite() {
+                    return Err(bad("stream_uv1 contains a non-finite coordinate".to_owned()));
+                }
+            }
+        }
+        if !self.deform_weights.is_empty() && self.deform_weights.len() != vertex_count {
+            return Err(bad(format!(
+                "{} deform weights for {vertex_count} vertices",
+                self.deform_weights.len()
+            )));
         }
         match self.skin_influences {
             crate::cooked::DEFAULT_SKIN_INFLUENCES => Ok(()),
@@ -219,8 +273,9 @@ impl GpuMeshExtras {
         Ok(out)
     }
 
-    /// Parses and validates the trailing block `bytes` (everything after the indices).
-    fn parse(bytes: &[u8], vertex_count: usize) -> Result<Self, GpuMeshError> {
+    /// Parses and validates the trailing block `bytes` (everything after the indices) of a
+    /// payload of layout `version`.
+    fn parse(bytes: &[u8], vertex_count: usize, version: u32) -> Result<Self, GpuMeshError> {
         let bad = |what: &str| GpuMeshError::Malformed(format!("trailing block: {what}"));
         if bytes.len() < EXTRAS_HEADER || bytes[..4] != GPU_MESH_EXTRAS_MAGIC {
             return Err(bad("bad magic or truncated header"));
@@ -232,8 +287,21 @@ impl GpuMeshExtras {
                 bytes.len() - EXTRAS_HEADER
             )));
         }
-        let (extras, rest): (Self, &[u8]) =
-            postcard::take_from_bytes(&bytes[EXTRAS_HEADER..]).map_err(|e| bad(&e.to_string()))?;
+        let body = &bytes[EXTRAS_HEADER..];
+        let (extras, rest): (Self, &[u8]) = if version >= EXTRAS_V4_VERSION {
+            postcard::take_from_bytes(body).map_err(|e| bad(&e.to_string()))?
+        } else {
+            let (v3, rest): (GpuMeshExtrasV3, &[u8]) =
+                postcard::take_from_bytes(body).map_err(|e| bad(&e.to_string()))?;
+            let extras = Self {
+                skin: v3.skin,
+                skin_influences: v3.skin_influences,
+                morph_targets: v3.morph_targets,
+                stream_uv1: Vec::new(),
+                deform_weights: Vec::new(),
+            };
+            (extras, rest)
+        };
         if !rest.is_empty() {
             return Err(bad("bytes left after the block"));
         }
@@ -292,8 +360,9 @@ pub enum GpuMeshError {
 }
 
 /// The `from` versions the reader still accepts (`cargo xtask check-formats`, format `gpu-mesh`):
-/// [`GpuMeshView::parse`] reads a version 1 payload (no submesh table) and a version 2 payload (no
-/// trailing block) in memory, and cooking writes [`GPU_MESH_VERSION`]. A cache, so nothing rewrites old files: the pak is cooked again.
+/// [`GpuMeshView::parse`] reads a version 1 payload (no submesh table), a version 2 payload (no
+/// trailing block) and a version 3 payload (no UV1 or deform weights in the block) in memory, and cooking
+/// writes [`GPU_MESH_VERSION`]. A cache, so nothing rewrites old files: the pak is cooked again.
 #[must_use]
 pub fn gpu_mesh_migration_sources() -> Vec<u32> {
     (GPU_MESH_MIN_VERSION..GPU_MESH_VERSION).collect()
@@ -331,9 +400,9 @@ pub struct GpuMeshView<'a> {
     pub indices: &'a [u8],
     /// Submesh ranges over the index buffer; empty for a version 1 payload or a mesh without any.
     pub submeshes: Vec<GpuMeshSubmesh>,
-    /// The trailing block (skin and morph targets, version 3), validated against the vertex
-    /// count; `None` for a payload without one (every version 1 and 2 payload, and a rigid
-    /// version 3 mesh without morph targets).
+    /// The trailing block (skin, morph targets and, version 4, UV1 and deform weights), validated against
+    /// the vertex count; `None` for a payload without one (every version 1 and 2 payload, and a
+    /// rigid mesh without morph targets or deform weights).
     pub extras: Option<GpuMeshExtras>,
 }
 
@@ -418,7 +487,11 @@ impl<'a> GpuMeshView<'a> {
         let extras = if end == payload.len() {
             None
         } else if version >= EXTRAS_VERSION && end < payload.len() {
-            Some(GpuMeshExtras::parse(&payload[end..], vertex_count as usize)?)
+            Some(GpuMeshExtras::parse(
+                &payload[end..],
+                vertex_count as usize,
+                version,
+            )?)
         } else {
             return Err(GpuMeshError::Malformed(format!(
                 "header describes {end} bytes, the payload has {}",
@@ -474,6 +547,28 @@ impl<'a> GpuMeshView<'a> {
             submeshes,
             extras,
         })
+    }
+
+    /// The per-vertex dent weights (one unorm8 per vertex, 0 rigid to 255 free; ADR-15400), or
+    /// `None` when the mesh has no `_DEFORM` channel, which the runtime reads as free everywhere.
+    /// Every LOD indexes the same vertices, so one array serves them all, as
+    /// `CookedMesh::deform_weights` does.
+    #[must_use]
+    pub fn deform_weights(&self) -> Option<&[u8]> {
+        self.extras
+            .as_ref()
+            .map(|e| e.deform_weights.as_slice())
+            .filter(|w| !w.is_empty())
+    }
+
+    /// Counts of rigid, partial and free vertices referenced by LOD `lod`'s triangles, as
+    /// `CookedMesh::deform_weight_counts` reports them; `None` when the mesh has no deform channel
+    /// or the LOD does not decode.
+    #[must_use]
+    pub fn deform_weight_counts(&self, lod: usize) -> Option<crate::cooked::DeformWeightCounts> {
+        let weights = self.deform_weights()?;
+        let indices = self.lod_indices(lod).ok()?;
+        Some(crate::cooked::DeformWeightCounts::of_indices(weights, indices))
     }
 
     /// The indices of LOD `lod` (all indices when the mesh lists no LOD), each checked against
@@ -587,6 +682,7 @@ impl<'a> GpuMeshView<'a> {
                 .map(|t| t.unpack(n))
                 .collect::<Result<_, _>>()
                 .map_err(bad)?;
+            mesh.uv1 = crate::mesh_skin::unpack_uv1_f32(&extras.stream_uv1);
         }
         Ok(mesh)
     }
@@ -1158,11 +1254,12 @@ mod tests {
             GpuMeshView::parse(&good[..10]),
             Err(GpuMeshError::BadMagic)
         ));
-        let mut v4 = good.clone();
-        v4[4] = 4;
+        let mut future = good.clone();
+        let newer = GPU_MESH_VERSION + 1;
+        future[4..8].copy_from_slice(&newer.to_le_bytes());
         assert!(matches!(
-            GpuMeshView::parse(&v4),
-            Err(GpuMeshError::UnsupportedVersion { found: 4, .. })
+            GpuMeshView::parse(&future),
+            Err(GpuMeshError::UnsupportedVersion { found, .. }) if found == newer
         ));
         let mut v0 = good.clone();
         v0[4] = 0;
@@ -1288,6 +1385,8 @@ mod tests {
                     .pack(4)
                     .expect("morph packs"),
             ],
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
         }
     }
 
@@ -1362,6 +1461,8 @@ mod tests {
             skin: None,
             skin_influences: crate::cooked::DEFAULT_SKIN_INFLUENCES,
             morph_targets: full.morph_targets.clone(),
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
         };
         let bytes = parts(Some(&morph_only)).expect("encode");
         let cpu = GpuMeshView::parse(&bytes)
@@ -1382,6 +1483,8 @@ mod tests {
             skin: Some(four.pack(4).expect("pack")),
             skin_influences: crate::cooked::DEFAULT_SKIN_INFLUENCES,
             morph_targets: Vec::new(),
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
         };
         let bytes = parts(Some(&four_block)).expect("encode");
         let cpu = GpuMeshView::parse(&bytes)
@@ -1531,5 +1634,173 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn kib_asset_cooked_lightmap_gpu_mesh_v3_reads_and_v4_retains_uv1() {
+        let v3: &[u8] = include_bytes!("../../regia_agent/tests/fixtures/format-corpus/gpu-mesh/v3.bin");
+        assert_eq!(u32_at(v3, 4), 3);
+        let view = GpuMeshView::parse(v3).expect("v3 reads");
+        let cpu = view.to_cpu_mesh().expect("v3 cpu");
+        assert!(cpu.uv1.is_empty());
+
+        let (info, vertices, indices) = quad();
+        let uv1 = vec![[0.1f32, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]];
+        let extras = GpuMeshExtras {
+            stream_uv1: crate::pack_uv1_f32(&uv1),
+            ..GpuMeshExtras::default()
+        };
+        let bytes = encode_gpu_mesh_parts(
+            &GpuMeshParts {
+                info: &info,
+                submeshes: &[],
+                vertices: &vertices,
+                indices: &indices,
+                extras: Some(&extras),
+            },
+            0,
+        )
+        .expect("encode v4");
+        assert_eq!(u32_at(&bytes, 4), GPU_MESH_VERSION);
+        let parsed = GpuMeshView::parse(&bytes).expect("parse v4");
+        let cpu_v4 = parsed.to_cpu_mesh().expect("to_cpu_mesh");
+        assert_eq!(cpu_v4.uv1, uv1);
+    }
+
+    /// ADR-15400: a rigid mesh whose only extra is a `_DEFORM` channel writes a trailing block
+    /// holding just the weights, and they read back through [`GpuMeshView::deform_weights`]; a
+    /// mesh without one reports `None`; a weight list of the wrong length is refused by the writer
+    /// and by the reader.
+    #[test]
+    fn deform_weights_round_trip_in_the_trailing_block() {
+        let (info, vertices, indices) = quad();
+        let weighted = GpuMeshExtras {
+            deform_weights: vec![0, 128, 255, 7],
+            ..GpuMeshExtras::default()
+        };
+        assert!(!weighted.is_empty());
+        let parts = |extras: Option<&GpuMeshExtras>| {
+            encode_gpu_mesh_parts(
+                &GpuMeshParts {
+                    info: &info,
+                    submeshes: &[],
+                    vertices: &vertices,
+                    indices: &indices,
+                    extras,
+                },
+                0,
+            )
+        };
+        let bytes = parts(Some(&weighted)).expect("encode");
+        assert_eq!(u32_at(&bytes, 4), GPU_MESH_VERSION);
+        let view = GpuMeshView::parse(&bytes).expect("parse");
+        assert_eq!(view.deform_weights(), Some(&[0u8, 128, 255, 7][..]));
+        assert_eq!(
+            view.deform_weight_counts(0),
+            Some(crate::cooked::DeformWeightCounts {
+                rigid: 1,
+                partial: 2,
+                free: 1
+            })
+        );
+        assert_eq!(
+            view.deform_weight_counts(1),
+            Some(crate::cooked::DeformWeightCounts {
+                rigid: 1,
+                partial: 1,
+                free: 1
+            }),
+            "LOD 1 references vertices 0 to 2 only"
+        );
+        assert_eq!(view.extras.as_ref(), Some(&weighted));
+
+        let plain = parts(None).expect("encode");
+        assert_eq!(GpuMeshView::parse(&plain).expect("parse").deform_weights(), None);
+
+        let mut both = skin_and_morphs();
+        both.deform_weights = vec![255, 255, 0, 0];
+        let view_bytes = parts(Some(&both)).expect("encode");
+        let view = GpuMeshView::parse(&view_bytes).expect("parse");
+        assert_eq!(
+            view.extras.as_ref(),
+            Some(&both),
+            "skin, morphs and weights together"
+        );
+
+        let short = GpuMeshExtras {
+            deform_weights: vec![1, 2, 3],
+            ..GpuMeshExtras::default()
+        };
+        assert!(matches!(parts(Some(&short)), Err(GpuMeshError::Malformed(_))));
+        let mut forged = encode_gpu_mesh(&info, &vertices, &indices, 0).expect("encode");
+        forged.extend_from_slice(&short.encode().expect("block"));
+        assert!(matches!(
+            GpuMeshView::parse(&forged),
+            Err(GpuMeshError::Malformed(_))
+        ));
+    }
+
+    /// One version 4 trailing block carries the second UV set and the deform weights together
+    /// (ADR-16983), with or without a skin and morph targets.
+    #[test]
+    fn uv1_and_deform_weights_round_trip_together_in_the_trailing_block() {
+        let (info, vertices, indices) = quad();
+        let uv1 = vec![[0.1f32, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]];
+        let plain = GpuMeshExtras {
+            stream_uv1: crate::pack_uv1_f32(&uv1),
+            deform_weights: vec![0, 128, 255, 7],
+            ..GpuMeshExtras::default()
+        };
+        let mut skinned = skin_and_morphs();
+        skinned.stream_uv1 = plain.stream_uv1.clone();
+        skinned.deform_weights = plain.deform_weights.clone();
+        for extras in [plain, skinned] {
+            let bytes = encode_gpu_mesh_parts(
+                &GpuMeshParts {
+                    info: &info,
+                    submeshes: &[],
+                    vertices: &vertices,
+                    indices: &indices,
+                    extras: Some(&extras),
+                },
+                0,
+            )
+            .expect("encode");
+            assert_eq!(u32_at(&bytes, 4), GPU_MESH_VERSION);
+            let view = GpuMeshView::parse(&bytes).expect("parse");
+            assert_eq!(view.extras.as_ref(), Some(&extras));
+            assert_eq!(view.deform_weights(), Some(&[0u8, 128, 255, 7][..]));
+            assert_eq!(view.to_cpu_mesh().expect("cpu mesh").uv1, uv1);
+        }
+    }
+
+    /// A version 3 trailing block (skin and morphs, no deform field) still reads, with no weights.
+    #[test]
+    fn a_version_3_trailing_block_reads_without_deform_weights() {
+        #[derive(Serialize)]
+        struct V3<'a> {
+            skin: &'a Option<CookedSkin>,
+            skin_influences: u8,
+            morph_targets: &'a [CookedMorphTarget],
+        }
+        let (info, vertices, indices) = quad();
+        let extras = skin_and_morphs();
+        let body = postcard::to_allocvec(&V3 {
+            skin: &extras.skin,
+            skin_influences: extras.skin_influences,
+            morph_targets: &extras.morph_targets,
+        })
+        .expect("postcard");
+        let mut v3 = encode_gpu_mesh(&info, &vertices, &indices, 0).expect("encode");
+        v3[4..8].copy_from_slice(&3u32.to_le_bytes());
+        v3.extend_from_slice(&GPU_MESH_EXTRAS_MAGIC);
+        v3.extend_from_slice(&u32::try_from(body.len()).expect("len").to_le_bytes());
+        v3.extend_from_slice(&body);
+        let view = GpuMeshView::parse(&v3).expect("v3 reads");
+        assert_eq!(view.extras.as_ref(), Some(&extras));
+        assert_eq!(view.deform_weights(), None);
+        // The same block under the version 4 word is short its last two fields.
+        v3[4..8].copy_from_slice(&GPU_MESH_VERSION.to_le_bytes());
+        assert!(matches!(GpuMeshView::parse(&v3), Err(GpuMeshError::Malformed(_))));
     }
 }

@@ -1127,9 +1127,7 @@ impl AuditScene {
             world: shared,
             tree: tree.nodes.iter().map(|n| (n.id, n)).collect(),
             scope: options.root,
-            live_text_scale: shared
-                .get_resource::<UiAccessibility>()
-                .map_or(1.0, UiAccessibility::effective_text_scale),
+            live_text_scale: crate::scale::EffectiveAccessibility::of(shared).text_scale,
             scene: AuditScene {
                 nav,
                 theme: shared

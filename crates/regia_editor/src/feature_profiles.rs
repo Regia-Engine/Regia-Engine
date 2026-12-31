@@ -129,6 +129,7 @@ pub fn panel_area(panel: Panel) -> Option<FeatureArea> {
         | Panel::Bake
         | Panel::BakeRunner
         | Panel::Lightmaps
+        | Panel::MeshMaps
         | Panel::LookDev
         | Panel::Fracture
         | Panel::Cloth
@@ -241,10 +242,10 @@ impl FeatureProfile {
         self.hidden_areas.is_empty() && self.hidden_panels.is_empty() && self.hidden_kinds.is_empty()
     }
 
-    /// Whether `panel` is hidden (extension panels never are).
+    /// Whether `panel` is hidden (extension and tool-view panels never are).
     #[must_use]
     pub fn hides_panel(&self, panel: Panel) -> bool {
-        if matches!(panel, Panel::ExtensionPanel(..)) {
+        if matches!(panel, Panel::ExtensionPanel(..) | Panel::ToolView(..)) {
             return false;
         }
         self.hidden_panels.iter().any(|id| id == panel.id())
@@ -542,7 +543,7 @@ pub fn activate(world: &mut World, profile: FeatureProfile) -> Result<(), Profil
         })?;
     let path = project_profile_path(&root);
     if profile.is_full() {
-        match std::fs::remove_file(&path) {
+        match crate::atomic_write::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {

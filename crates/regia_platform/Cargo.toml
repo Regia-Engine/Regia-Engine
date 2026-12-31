@@ -15,7 +15,7 @@ workspace = true
 # Android always has it (`winit` is unconditional there, see `build.rs`).
 [features]
 default = ["window"]
-window = ["dep:winit", "dep:arboard", "dep:smithay-client-toolkit", "dep:wayland-client"]
+window = ["dep:winit", "dep:arboard", "dep:smithay-client-toolkit", "dep:wayland-client", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:block2"]
 # The screen-reader OS bridge (ADR-1998, Android TalkBack ADR-3454): `accessibility::AccessKitBridge`
 # and one AccessKit adapter per OS (AT-SPI, UI Automation, NSAccessibility, TalkBack).
 # The adapters attach to the winit window, so it needs `window`. On top of `accesskit-adapters`, it hooks the
@@ -50,6 +50,12 @@ libc = { workspace = true }
 smithay-client-toolkit = { workspace = true, optional = true }
 wayland-client = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "freebsd")'.dependencies]
+# `sysctl`, `procctl` and `kenv` (`platform/freebsd.rs`), and the POSIX calls of the desktop module FreeBSD
+# shares with Linux (`platform/linux.rs`), ADR-15360. Also `getrlimit`/`setrlimit` for the open-files limit
+# (`platform/unix/open_files.rs`, ADR-16006).
+libc = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The NSAccessibility adapter of the screen-reader bridge (`accesskit` feature, ADR-1998).
 accesskit_macos = { workspace = true, optional = true }
@@ -57,6 +63,15 @@ accesskit_macos = { workspace = true, optional = true }
 libc = { workspace = true }
 # Native crash records: the Mach exception handler (`native_crash`, ADR-10151).
 crash-handler = { workspace = true }
+# The accessibility display options and their change notification (`OsAccessibilityWatcher`, ADR-16831);
+# the versions winit and arboard already link. `window` feature only.
+objc2 = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"], optional = true }
+block2 = { workspace = true, optional = true }
+# Raw HID (`hid/macos.rs`, ADR-16880): the IOKit HID manager and the Core Foundation types it passes.
+objc2-core-foundation = { workspace = true }
+objc2-io-kit = { workspace = true }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 # `_exit`, `kill` and `sysctlbyname` for the iOS bring-up seam (`platform/ios.rs`, ADR-10443).
@@ -81,7 +96,9 @@ arboard = { workspace = true, optional = true }
 # The UI Automation adapter of the screen-reader bridge (`accesskit` feature, ADR-1998).
 accesskit_windows = { workspace = true, optional = true }
 # `Win32_UI_Input_KeyboardAndMouse`: the keymap reader (`ToUnicodeEx`, `MapVirtualKeyExW`, ADR-14602).
-windows-sys = { workspace = true, features = ["Win32_Media", "Win32_UI_Input_KeyboardAndMouse"] }
+# `Win32_System_LibraryLoader`: the exe icon resource (`GetModuleHandleW`).
+# `Win32_UI_Accessibility`: the high-contrast flag (`HIGHCONTRASTW`, ADR-16831).
+windows-sys = { workspace = true, features = ["Win32_Media", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader"] }
 # Native crash capture on Windows: the exception filter (`native_crash`, ADR-158).
 crash-handler = { workspace = true }
 
@@ -90,6 +107,6 @@ regia_test_utils = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
-web-sys = { workspace = true, features = ["Window", "Navigator", "HtmlCanvasElement", "HtmlElement", "CssStyleDeclaration", "Event", "EventTarget", "Url", "Location", "Response", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "RequestRedirect", "Document", "VisibilityState", "PageTransitionEvent"] }
+web-sys = { workspace = true, features = ["Window", "Navigator", "HtmlCanvasElement", "HtmlElement", "CssStyleDeclaration", "Event", "EventTarget", "Url", "Location", "Response", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "RequestRedirect", "RequestCache", "Headers", "AbortController", "AbortSignal", "Cache", "CacheStorage", "Document", "VisibilityState", "PageTransitionEvent"] }
 wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }

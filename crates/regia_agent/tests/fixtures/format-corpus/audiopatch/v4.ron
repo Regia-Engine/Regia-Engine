@@ -1,0 +1,8 @@
+(
+    version: 4, name: "rate",
+    parameters: [
+        (name: "command", min: 0.0, max: 1.0),
+        (name: "slew", min: -20.0, max: 20.0, derivative: Some("command"), smoothing_secs: 0.05),
+    ],
+    layers: [(name: "surge", one_shot: Some((sounds: ["surge.wav"], trigger: Rising(parameter: "slew", threshold: 4.0))))],
+)

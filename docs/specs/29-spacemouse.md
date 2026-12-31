@@ -6,7 +6,7 @@ editor, Tincal, Red-Rouge and any other Regia Engine UI app. Lane: `v020b-spacem
 ## 1. Scope
 - Navigation **while in a UI**: 3D viewports (orbit, pan, zoom, fly, turntable), 2D panes (pan/zoom views, timelines, list stepping), fit, home.
   Gameplay use is out of scope for the defaults; a game may read the raw device ([§ 3](#3-api)).
-- Desktop only (Linux, Windows; macOS when it enters the platform matrix). Android and consoles: no backend, the module compiles to nothing.
+- Desktop only (Linux, Windows, macOS). Android and consoles: no backend, the module compiles to nothing.
 - Devices: 3Dconnexion SpaceMouse family (vendor id `0x256F`; legacy Logitech-branded units `0x046D` with the known 3Dconnexion product ids).
   Any number of devices; all feed one merged state.
 
@@ -86,9 +86,11 @@ Apps implement `view.fit_selection` and `view.home` once (they already have fit 
 
 ### 2.6 Hot-plug, devices, errors
 - Devices may appear and disappear while the app runs; the app never fails because a device is missing, unreadable or in use by another
-  driver. A missing permission (Linux hidraw udev rule) is a single `warn` with the rule to install, then silence.
+  driver. A missing permission (Linux hidraw udev rule, macOS Input Monitoring) is a single `warn` with the rule to
+  install or the setting to change, then silence.
 - The device LED/beep and 3Dconnexion's own driver are never touched. If the vendor driver already owns the device and the backend cannot
-  open it, the module reports `Unavailable(reason)` and the app shows nothing.
+  open it, the module reports `Unavailable(reason)` and the app shows nothing. `SpaceMouseDevices::unavailable_code` gives the stable
+  code behind the reason (`hid_permission_denied`, `hid_device_busy`, `hid_disconnected`, `hid_unsupported`, `hid_io_error`).
 
 ### 2.7 What a user may override (and nothing else)
 Per app, in the app's input settings (RON `spacemouse` section, `regia_input::config`): `enabled: bool` (default true), `sensitivity: f32`
@@ -108,7 +110,8 @@ turns off; ADR-1886):
 - `nav::step` (§ 2.4), pure and deterministic.
 - Linux backends, tried in this order: (1) the **spacenavd** socket (`/run/spnav.sock`, also `/var/run/spnav.sock`), which needs no permissions
   and shares the device with other apps (Blender): a client written from the public protocol notes, no libspnav code; (2) direct HID. spacenavd
-  reports already-scaled motion events and button events; the backend normalises them to the § 2.1 frame. Windows: HID. macOS later.
+  reports already-scaled motion events and button events; the backend normalises them to the § 2.1 frame. Windows and macOS: HID
+  (macOS through IOKit's HID manager, ADR-16880).
   `SpaceMouseDevices` names which source is active: each device's `info.source` is `spacenavd`, `hid` or `fake`
   (`SpaceMouseDevices::backend` names the backend object, `hid` for the OS backend whichever source it reads).
 - Backend (private, HID): HID reports read through the OS HID layer on a reader thread (no vendor SDK, no vendor driver headers). Report layout

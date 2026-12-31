@@ -82,10 +82,11 @@ fn destination_folder(root: &Path, level: Option<&Path>, asset_rel: &str) -> Str
 /// Copies `from` to `to` through a temporary file in the same folder, then a rename, so a reader
 /// never sees half a file.
 fn copy_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
-    let bytes = std::fs::read(from)?;
+    crate::atomic_write::guard_direct_write_io(to)?;
+    let bytes = regia_agent::confined_fs::read(from)?;
     let tmp = to.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, to).inspect_err(|_| {
+    regia_agent::confined_fs::write(&tmp, bytes)?;
+    regia_agent::confined_fs::rename(&tmp, to).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -230,7 +231,7 @@ pub fn make_unique_embedded(
             format!("{from} is not a standard material (.material.ron); only those embed"),
         ));
     }
-    let text = std::fs::read_to_string(&source)
+    let text = regia_agent::confined_fs::read_to_string(&source)
         .map_err(|e| PanelError::new("make_unique_unreadable", format!("read {from}: {e}")))?;
     let mut embedded = world.get::<EmbeddedAssets>(entity).cloned().unwrap_or_default();
     let name = embedded.free_name(&from);
@@ -248,7 +249,7 @@ pub fn make_unique_embedded(
         .map_err(|e| PanelError::new("make_unique_embed_unsupported", e.to_string()))?;
     super::multi::edit_value(world, &[entity], component, path, Box::new(written.clone()))
         .map_err(|e| PanelError::new(e.code, e.message))?;
-    crate::command::EditorCommand::apply(&mut add, world);
+    crate::command::EditorCommand::apply_or_unwind(&mut add, world);
     let undoable = {
         let mut stack = world.get_resource_or_insert_with(crate::command::UndoStack::new);
         stack.join_top(Box::new(add));

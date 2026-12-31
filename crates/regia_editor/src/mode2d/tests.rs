@@ -37,6 +37,7 @@ pub(super) fn map() -> TileMapAsset {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         }],
         layers: vec![
             MapLayer::Objects(ObjectLayer {
@@ -1586,5 +1587,41 @@ fn a_failed_tile_map_write_keeps_the_level_dirty() {
     let note = save_dirty_tilemap_and_mark_saved(&mut world);
     assert!(note.contains("level.tilemap.ron"), "{note}");
     assert!(!world.resource::<crate::command::UndoStack>().is_dirty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A map file changed on disk since it was opened is not overwritten by a save: not by the map's
+/// own save, not by the level save's. The document keeps its stroke. A save to another path and a
+/// save after the file is back as it was still work.
+#[test]
+fn a_map_save_never_overwrites_a_file_changed_on_disk() {
+    let dir = project();
+    let path = dir.join("level.tilemap.ron");
+    let opened = std::fs::read(&path).expect("read");
+    let mut mode = Mode2d::default();
+    mode.load_map(&path, false).expect("loads");
+    mode.brush = Brush2d::Tile(7);
+    mode.paint_now(&[(3, 2)], false).expect("paints");
+    let mut other = map();
+    other.background = Some("#010203".to_string());
+    let other = other.to_ron().expect("serializes");
+    std::fs::write(&path, &other).expect("outside change");
+
+    let error = save_tilemap(&mut mode, None).expect_err("the file changed on disk");
+    assert!(error.to_string().contains("changed on disk"), "{error}");
+    let mut world = world_with_project(&dir);
+    world.insert_resource(mode);
+    assert!(save_dirty_tilemap(&mut world).is_err());
+    assert!(stage_dirty_tilemap(&world).is_err());
+    assert_eq!(std::fs::read_to_string(&path).expect("file"), other);
+    let mut mode = world.remove_resource::<Mode2d>().expect("mode");
+    assert!(mode.doc.as_ref().is_some_and(|d| d.dirty), "the stroke is kept");
+    assert_eq!(ground(&mode)[2 * 6 + 3], 7);
+
+    save_tilemap(&mut mode, Some(&dir.join("copy.tilemap.ron"))).expect("save as");
+    std::fs::write(&path, opened).expect("back as it was");
+    save_tilemap(&mut mode, None).expect("saves");
+    mode.paint_now(&[(0, 0)], false).expect("paints");
+    save_tilemap(&mut mode, None).expect("the file is as it was last saved");
     let _ = std::fs::remove_dir_all(dir);
 }

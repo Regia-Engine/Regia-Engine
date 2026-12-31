@@ -85,7 +85,11 @@ const PARKED: &[(&str, &[&[&str]])] = &[
         ],
     ),
     (
-        "L-08: full-body IK retarget, finger curl, vertex-animation textures, motion-matching node, GPU cloth, hair, tearing",
+        // Hair/groom left the L-08 parked list under ADR-15803 (`.groom.ron` v1, format batch 4);
+        // L-08 re-meshed cloth tearing was un-parked on CPU XPBD by ADR-17299 (with no new format
+        // family; `.cloth.ron` and `.garment.ron` remain unchanged).
+        // The remaining L-08 additions stay guarded.
+        "L-08: full-body IK retarget, finger curl, vertex-animation textures, motion-matching node, GPU cloth",
         &[
             &["fullbody"],
             &["full", "body"],
@@ -94,10 +98,6 @@ const PARKED: &[(&str, &[&[&str]])] = &[
             &["vertex", "animation"],
             &["motion", "matching", "node"],
             &["gpu", "cloth"],
-            &["hair"],
-            &["groom"],
-            &["tearing"],
-            &["tear"],
         ],
     ),
     (
@@ -272,4 +272,19 @@ fn adr_10868_records_o_specout_with_the_owner_line() {
     ] {
         assert!(body.contains(needle), "ADR-10868 names {needle:?}");
     }
+}
+
+#[test]
+fn l08_groom_is_unparked_by_adr_15803_while_remaining_l08_tokens_stay_guarded() {
+    let decisions = read("docs/decisions.md");
+    assert!(
+        decisions.contains("## ADR-15803:"),
+        "un-parking L-08 hair/groom requires ADR-15803 in docs/decisions.md"
+    );
+    let live = hash_rows(&read("docs/formats/format-hashes.ron"));
+    assert_eq!(
+        live.iter().find(|(n, _)| n == "groom").map(|(_, v)| *v),
+        Some(1),
+        "groom v1 is registered in docs/formats/format-hashes.ron (ADR-15803)"
+    );
 }

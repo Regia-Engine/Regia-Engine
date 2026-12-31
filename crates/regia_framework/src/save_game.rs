@@ -4,7 +4,8 @@
 //!
 //! [`SaveGame`] writes save files with a header (magic, version, timestamp), postcard-encoded
 //! [`SaveFileRaw`] payload, and a CRC-32 footer. Writes are atomic (temp file + rename). An
-//! autosave hook runs once on the `Suspended` edge (host and Android).
+//! autosave hook runs once on the `Suspended` edge (host and Android; a clean exit suspends the
+//! app first) while a level is played ([`AutosaveWhen`]).
 //!
 //! # What gets saved
 //!
@@ -25,13 +26,14 @@
 //! # Loading
 //!
 //! Loading despawns the current [`Saveable`] entities, spawns the saved ones, and replaces each
-//! registered saveable resource. A load removes only what a save records (ADR-7601): a
+//! registered saveable resource. A load removes only what a save records (ADR-7601, ADR-16582): a
 //! non-`Saveable` child of a `Saveable` entity (an emitter, a camera rig) is detached before its
 //! parent goes and re-parented, with its local transform, to the respawned entity of the same
-//! stable id (`EntityGuid` and `LevelMember` level, the key of `SaveEntityId::Level`); a child of
-//! a runtime parent (no `EntityGuid`) or of a parent the save does not hold stays alive at the
-//! root, at the world pose it had. Component payloads missing fields take defaults and unknown
-//! fields are skipped, per the engine-wide binary loading rules (`regia_ecs::serialize`).
+//! stable id — either `(LevelMember level or 0, EntityGuid)` (`SaveEntityId::Level`) or its
+//! monotonic [`RuntimeSaveId`] (`SaveEntityId::Runtime`); a child of a parent the save does not
+//! hold stays alive at the root, at the world pose it had. Component payloads missing fields take
+//! defaults and unknown fields are skipped, per the engine-wide binary loading rules
+//! (`regia_ecs::serialize`).
 //!
 //! `Entity`-typed *fields inside* components (a pawn's target, a carried item, a seat) are written
 //! as stable save ids and remapped on load ([`crate::save_entity_refs`], ADR-3239): such a
@@ -66,7 +68,11 @@ pub const SAVE_MAGIC: &[u8; 4] = b"FRTS";
 
 /// Current save-file format version. Increment when the on-disk layout changes incompatibly.
 /// Version 2 adds [`SaveFileRaw::entity_ids`] (stable entity references, ADR-3239).
-pub const SAVE_FORMAT_VERSION: u32 = 2;
+/// Version 3 adds [`SaveFileRaw::next_runtime_id`] (monotonic stable ids for runtime-spawned
+/// [`Saveable`] parents, ADR-16582).
+pub const SAVE_FORMAT_VERSION: u32 = 3;
+
+pub use crate::save_entity_refs::{RuntimeSaveId, RuntimeSaveIds};
 
 /// The largest save file the engine reads (1 GiB). A larger file is refused before any of it is
 /// read, so one oversized `.save` in the saves folder cannot exhaust memory while slots are listed.
@@ -391,6 +397,11 @@ pub struct SaveFileRaw {
     /// references were never converted (format 1); the loader converts them.
     #[serde(default)]
     pub entity_ids: Vec<crate::save_entity_refs::SaveEntityId>,
+    /// Next unallocated [`RuntimeSaveId`] (format 3, ADR-16582). Strictly greater than every
+    /// `SaveEntityId::Runtime` id written in this save or in earlier saves of the same world, so a
+    /// despawned runtime parent's id is never reused across saves or restarts.
+    #[serde(default)]
+    pub next_runtime_id: u32,
 }
 
 /// The serde field-list fingerprint of the save-file payload (hashed by `cargo xtask check-formats`).
@@ -405,10 +416,10 @@ pub fn save_schema_fingerprint() -> String {
 }
 
 /// The built-in migration sources reported to `cargo xtask check-formats`: the engine converts
-/// format 1 itself (entity references, ADR-3239). Game data migrations are registered by the game
-/// at runtime ([`SaveMigrations`]).
+/// format 1 (entity references, ADR-3239) and format 2 (`next_runtime_id`, ADR-16582) itself.
+/// Game data migrations are registered by the game at runtime ([`SaveMigrations`]).
 pub fn save_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
 impl SaveFileRaw {
@@ -1095,9 +1106,12 @@ fn serialize_world(
     // Sections first: one may still change the world the entities below are read from.
     let sections = write_sections(world, spec)?;
 
-    // Entities in save-id order, `Entity` fields as save ids (ADR-3239).
-    let crate::save_entity_refs::SavedEntities { entities, entity_ids } =
-        crate::save_entity_refs::serialize_entities(world, registry, spec);
+    // Entities in save-id order, `Entity` fields as save ids (ADR-3239, ADR-16582).
+    let crate::save_entity_refs::SavedEntities {
+        entities,
+        entity_ids,
+        next_runtime_id,
+    } = crate::save_entity_refs::serialize_entities(world, registry, spec)?;
 
     // Resources: every registered saveable type present in the world, filtered by the spec.
     let mut resources: Vec<SavedResource> = Vec::new();
@@ -1144,6 +1158,7 @@ fn serialize_world(
         entities,
         resources,
         entity_ids,
+        next_runtime_id,
     })
 }
 
@@ -1284,14 +1299,66 @@ fn deserialize_world(
         }
     }
     // All saved entities exist before any reference is remapped or any component inserted.
-    let spawned: Vec<Entity> = staged.iter().map(|_| world.spawn(Saveable).id()).collect();
+    // Restore each runtime entity's stable `RuntimeSaveId` from the id table (ADR-16582) and
+    // advance the world's monotonic allocator so despawned ids are never reused.
+    let restore_runtime_ids = raw.version >= crate::save_entity_refs::ENTITY_IDS_SINCE;
+    let spawned: Vec<Entity> = (0..staged.len())
+        .map(|i| {
+            let mut entity = world.spawn(Saveable);
+            if restore_runtime_ids
+                && let Some(crate::save_entity_refs::SaveEntityId::Runtime(id)) = raw.entity_ids.get(i)
+            {
+                entity.insert(RuntimeSaveId(*id));
+            }
+            entity.id()
+        })
+        .collect();
+    {
+        let mut alloc = world.get_resource_or_insert_with::<RuntimeSaveIds>(Default::default);
+        alloc.advance_to(raw.next_runtime_id);
+        if restore_runtime_ids {
+            for id in raw.entity_ids.iter().take(spawned.len()) {
+                if let crate::save_entity_refs::SaveEntityId::Runtime(runtime_id) = id {
+                    alloc.observe(*runtime_id);
+                }
+            }
+        }
+    }
     refs.remap(world, &spawned, &mut staged, registry);
-    for (entity, components) in spawned.iter().copied().zip(staged) {
-        let Ok(mut entity_cmd) = world.get_entity_mut(entity) else {
-            continue;
-        };
-        for (reflect_component, value) in components {
+    for (save_id, (entity, components)) in spawned.iter().copied().zip(staged).enumerate() {
+        for (reflect_component, mut value) in components {
+            if let Some(parent) = crate::save_entity_refs::child_of_target(value.as_mut())
+                && regia_scene::hierarchy::would_create_cycle(world, entity, parent)
+            {
+                tracing::warn!(
+                    target: "regia_framework",
+                    "{}: saved entity {save_id} ({entity:?}) skipped ChildOf({parent:?}) that would close a loop",
+                    crate::save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE
+                );
+                if let Some(mut report) =
+                    world.get_resource_mut::<crate::save_entity_refs::SaveEntityRefReport>()
+                {
+                    report.notes.push(crate::save_entity_refs::SaveEntityRefNote {
+                        code: crate::save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE,
+                        entity: u32::try_from(save_id).unwrap_or(u32::MAX),
+                        component: "ChildOf".into(),
+                        field: "0".into(),
+                    });
+                }
+                continue;
+            }
+            let Ok(mut entity_cmd) = world.get_entity_mut(entity) else {
+                break;
+            };
             reflect_component.insert(&mut entity_cmd, value.as_partial_reflect(), registry);
+        }
+        // A hand-crafted save carrying an `EntityGuid` alongside a `Runtime` table entry uses
+        // its `EntityGuid` as its authoritative stable identity.
+        if world.get::<regia_scene::components::EntityGuid>(entity).is_some()
+            && world.get::<RuntimeSaveId>(entity).is_some()
+            && let Ok(mut entity_cmd) = world.get_entity_mut(entity)
+        {
+            entity_cmd.remove::<RuntimeSaveId>();
         }
     }
     reattach_unsaved_children(world, &spawned, survivors);
@@ -1311,21 +1378,35 @@ fn deserialize_world(
     Ok(())
 }
 
-/// The stable id a load matches a parent by: `(LevelMember level or 0, EntityGuid)`, the key of
-/// `SaveEntityId::Level`. Runtime entities (no `EntityGuid`) have none.
-fn stable_key(world: &World, entity: Entity) -> Option<(u128, u128)> {
-    let guid = world.get::<regia_scene::components::EntityGuid>(entity)?;
-    let level = world
-        .get::<regia_scene::level::LevelMember>(entity)
-        .map_or(0, |member| member.0);
-    Some((level, guid.0.as_u128()))
+/// Stable parent key matched across save/load: authored level entities match by
+/// `(LevelMember level or 0, EntityGuid)`, and runtime-spawned `Saveable` entities match by their
+/// monotonic [`RuntimeSaveId`] (ADR-7601, ADR-16582).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ParentKey {
+    Level(u128, u128),
+    Runtime(u32),
 }
 
-/// A non-`Saveable` child a load detached from a `Saveable` parent (ADR-7601).
+/// The stable id a load matches a parent by: `(LevelMember level or 0, EntityGuid)` for authored
+/// level entities (`SaveEntityId::Level`), or [`RuntimeSaveId`] for runtime-spawned `Saveable`
+/// entities (`SaveEntityId::Runtime`).
+fn stable_key(world: &World, entity: Entity) -> Option<ParentKey> {
+    if let Some(guid) = world.get::<regia_scene::components::EntityGuid>(entity) {
+        let level = world
+            .get::<regia_scene::level::LevelMember>(entity)
+            .map_or(0, |member| member.0);
+        return Some(ParentKey::Level(level, guid.0.as_u128()));
+    }
+    world
+        .get::<RuntimeSaveId>(entity)
+        .map(|id| ParentKey::Runtime(id.id()))
+}
+
+/// A non-`Saveable` child a load detached from a `Saveable` parent (ADR-7601, ADR-16582).
 struct UnsavedChild {
     entity: Entity,
     /// The old parent's stable id, if it had one.
-    parent_key: Option<(u128, u128)>,
+    parent_key: Option<ParentKey>,
     /// The child's local `Transform` under the old parent, restored when it is re-parented.
     local: Option<regia_scene::transform::Transform>,
 }
@@ -1375,14 +1456,15 @@ fn reattach_unsaved_children(world: &mut World, spawned: &[Entity], survivors: V
     if survivors.is_empty() {
         return;
     }
-    let mut by_key: std::collections::HashMap<(u128, u128), Entity> = std::collections::HashMap::new();
-    for entity in spawned {
-        if let Some(key) = stable_key(world, *entity) {
-            by_key.entry(key).or_insert(*entity);
+    let mut by_key: std::collections::HashMap<ParentKey, (usize, Entity)> = std::collections::HashMap::new();
+    for (save_id, entity) in spawned.iter().copied().enumerate() {
+        if let Some(key) = stable_key(world, entity) {
+            by_key.entry(key).or_insert((save_id, entity));
         }
     }
     for child in survivors {
-        let Some(parent) = child.parent_key.and_then(|key| by_key.get(&key).copied()) else {
+        let Some((parent_save_id, parent)) = child.parent_key.and_then(|key| by_key.get(&key).copied())
+        else {
             continue;
         };
         if world.get_entity(child.entity).is_err() {
@@ -1391,9 +1473,19 @@ fn reattach_unsaved_children(world: &mut World, spawned: &[Entity], survivors: V
         if regia_scene::hierarchy::would_create_cycle(world, child.entity, parent) {
             tracing::warn!(
                 target: "regia_framework",
-                "load: {:?} stays a root; re-parenting it under {parent:?} would close a loop",
+                "{}: {:?} stays a root; re-parenting it under {parent:?} would close a loop",
+                crate::save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE,
                 child.entity
             );
+            if let Some(mut report) = world.get_resource_mut::<crate::save_entity_refs::SaveEntityRefReport>()
+            {
+                report.notes.push(crate::save_entity_refs::SaveEntityRefNote {
+                    code: crate::save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE,
+                    entity: u32::try_from(parent_save_id).unwrap_or(u32::MAX),
+                    component: "ChildOf".into(),
+                    field: "reattach".into(),
+                });
+            }
             continue;
         }
         let Ok(mut entity_mut) = world.get_entity_mut(child.entity) else {
@@ -1775,7 +1867,8 @@ pub enum SaveError {
 // ---------------------------------------------------------------------------
 
 /// Hooks save-game lifecycle into the app: initialises the save directory and the saveable
-/// resource list, and autosaves once when the app enters `Suspended`.
+/// resource list, and autosaves once when the app enters `Suspended` while a level is played
+/// ([`AutosaveWhen`]).
 pub struct SavePlugin {
     /// The active save slot for autosave (default: `"Auto"`).
     pub autosave_slot: String,
@@ -1807,7 +1900,9 @@ impl Plugin for SavePlugin {
             .init_resource::<SaveableResources>()
             .init_resource::<SaveSections>()
             .init_resource::<SaveMigrations>()
+            .init_resource::<RuntimeSaveIds>()
             .init_resource::<AutosaveLatch>()
+            .init_resource::<AutosaveWhen>()
             .register_type::<Saveable>()
             .insert_resource(AutosaveSlot(self.autosave_slot.clone()))
             .add_message::<CodeReloaded>()
@@ -1828,6 +1923,57 @@ fn emit_code_reloaded(last: Option<Res<LastSaveLoad>>, mut reloaded: MessageWrit
     }
 }
 
+/// When the autosave of [`SavePlugin`] writes its slot, on a suspend and on a clean exit.
+/// [`SavePlugin`] adds the default unless the game inserted one.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutosaveWhen {
+    /// Only while a level is played, so a menu, an empty or a half loaded world never replaces the
+    /// player's save. What is loaded decides:
+    ///
+    /// - while a level that replaces the current one (or the first level) waits for its data,
+    ///   nothing is written;
+    /// - with a [`GameFlow`](crate::flow::GameFlow), it writes in `Playing` and `Paused` only;
+    /// - without one, a [`LevelManager`](regia_scene::level::LevelManager) needs a current level;
+    /// - a game with neither always writes.
+    #[default]
+    Playing,
+    /// On every suspend and clean exit, whatever is loaded: for a game that builds its world in
+    /// code, without a level or a `GameFlow`.
+    Always,
+}
+
+/// Why the world is not a played level, so the autosave must leave the player's save alone;
+/// `None` when it may write.
+fn autosave_refused(world: &World) -> Option<&'static str> {
+    use regia_scene::level::{LevelManager, LevelState};
+    if world.get_resource::<AutosaveWhen>() == Some(&AutosaveWhen::Always) {
+        return None;
+    }
+    // The manager sees the replacement only after the background read lands.
+    if world
+        .get_resource::<crate::level_switch::LevelSwitch>()
+        .is_some_and(|switch| switch.loading().is_some())
+    {
+        return Some("a level switch is still loading");
+    }
+    let levels = world.get_resource::<LevelManager>();
+    let has_level = levels.is_some_and(|levels| levels.current().is_some());
+    // An additive load beside a current level is a region streaming in: the level is played.
+    let loading = levels.is_some_and(|levels| {
+        levels.replace_pending()
+            || (!has_level && levels.levels().any(|(_, state)| state == LevelState::Loading))
+    });
+    if loading {
+        return Some("a level is still loading");
+    }
+    match world.get_resource::<State<crate::flow::GameFlow>>() {
+        Some(flow) if flow.get().is_in_game() => None,
+        Some(_) => Some("the game flow is not in play"),
+        None if levels.is_some() && !has_level => Some("no level is loaded"),
+        None => None,
+    }
+}
+
 /// The slot [`autosave_on_suspend`] writes. Installed by [`SavePlugin`].
 #[derive(Resource, Debug, Clone)]
 struct AutosaveSlot(String);
@@ -1840,6 +1986,9 @@ struct AutosaveSlot(String);
 /// `Resumed`. The hook therefore lives here, not in `Update` and not behind `cfg(android)`,
 /// so a host test can drive the same edge. A later `Suspended` without a `Resumed` does not
 /// write again; `Resumed` (state back to running) arms the next edge.
+///
+/// A world that is no played level ([`AutosaveWhen`]) is not written: the slot keeps the player's
+/// save.
 #[tracing::instrument(skip_all, target = "regia_framework", name = "autosave_on_suspend")]
 fn autosave_on_suspend(world: &mut World) {
     let Some(lifecycle) = world.get_resource::<regia_platform::AppLifecycle>().cloned() else {
@@ -1861,6 +2010,10 @@ fn autosave_on_suspend(world: &mut World) {
         .get_resource::<AutosaveLatch>()
         .is_some_and(|latch| latch.written)
     {
+        return;
+    }
+    if let Some(why) = autosave_refused(world) {
+        tracing::info!(target: "regia_framework", "no autosave: {why}");
         return;
     }
     let slot_name = world
@@ -2118,6 +2271,7 @@ mod tests {
             }],
             resources: vec![],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let mut bytes = Vec::new();
         bytes.extend_from_slice(SAVE_MAGIC);
@@ -2181,6 +2335,7 @@ mod tests {
             }],
             resources: vec![],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let slot = SaveSlot {
             name: "Old".into(),
@@ -2245,6 +2400,7 @@ mod tests {
             entities: vec![],
             resources: vec![],
             entity_ids,
+            next_runtime_id: 0,
         };
         let ids = vec![crate::save_entity_refs::SaveEntityId::Lost];
         match frame_save_file(&raw(ids)) {
@@ -2282,6 +2438,7 @@ mod tests {
                 data,
             }],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let bytes = frame_save_file(&raw).expect("frame");
         app.insert_resource(Score(0));
@@ -2397,6 +2554,7 @@ mod tests {
             entities: vec![],
             resources: vec![],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let bytes = frame_save_file(&empty).expect("frame");
         SaveGame::decode(app.world_mut(), &bytes, &SaveSpec::default()).expect("decode");
@@ -2470,6 +2628,7 @@ mod tests {
                 data: vec![42, 0, 0, 0],
             }],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
 
         let saved = SaveGame::save_raw(&slot, &raw).expect("save works");
@@ -2542,6 +2701,7 @@ mod tests {
                 entities: vec![],
                 resources: vec![],
                 entity_ids: Vec::new(),
+                next_runtime_id: 0,
             };
             let mut bytes = Vec::new();
             bytes.extend_from_slice(SAVE_MAGIC);
@@ -2627,6 +2787,7 @@ mod tests {
             entities,
             resources,
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         }
     }
 
@@ -2882,6 +3043,7 @@ mod tests {
             entities: vec![],
             resources: vec![],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let mut bytes = Vec::new();
         bytes.extend_from_slice(SAVE_MAGIC);
@@ -2961,6 +3123,191 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// An app with a platform lifecycle whose `Auto` slot already holds `Score(99)`, the player's
+    /// progress, and whose world holds `Score(0)`.
+    fn app_with_progress(dir: &std::path::Path) -> App {
+        let mut app = app();
+        app.init_resource::<regia_platform::AppLifecycle>()
+            .add_message::<regia_platform::LifecycleEvent>()
+            .insert_resource(SaveDirectory(dir.to_path_buf()))
+            .insert_resource(Score(99));
+        let slot = SaveGame::slot(&SaveDirectory(dir.to_path_buf()), "Auto");
+        SaveGame::save(&slot, app.world_mut(), &SaveSpec::default()).expect("the player's save");
+        app.insert_resource(Score(0));
+        app
+    }
+
+    /// The score the `Auto` slot holds, read into an app of its own.
+    fn auto_score(dir: &std::path::Path) -> u32 {
+        let mut reader = app();
+        reader.insert_resource(Score(0));
+        let slot = SaveGame::slot(&SaveDirectory(dir.to_path_buf()), "Auto");
+        SaveGame::load(&slot, reader.world_mut(), &SaveSpec::default()).expect("load Auto");
+        reader.world().resource::<Score>().0
+    }
+
+    /// Puts the app in the background and brings it back; the score `Auto` holds after.
+    fn suspend_and_read(app: &mut App, dir: &std::path::Path) -> u32 {
+        regia_platform::apply_transition(app, regia_platform::LifecycleEvent::Suspended);
+        regia_platform::apply_transition(app, regia_platform::LifecycleEvent::Resumed);
+        auto_score(dir)
+    }
+
+    fn empty_level(id: u128) -> regia_scene::level::Level {
+        regia_scene::level::Level::from_scene_file(
+            regia_scene::level::LevelId(regia_core::id::Guid::from_u128(id)),
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn autosave_waits_for_the_background_level_switch() {
+        use crate::level_switch::{LevelSwitch, LevelSwitchPlugin};
+        use regia_platform::{LifecycleEvent, apply_transition};
+        use regia_scene::level::{LevelLibrary, LoadMode, open_level};
+
+        let dir = regia_test_utils::unique_temp_dir("autosave-switch");
+        let mut app = app_with_progress(&dir);
+        app.add_plugins((regia_scene::ScenePlugin, LevelSwitchPlugin));
+        let first = empty_level(1);
+        let id = first.id;
+        app.world_mut().resource_mut::<LevelLibrary>().insert(first);
+        open_level(app.world_mut(), id, LoadMode::Replace).expect("open first");
+        app.update();
+
+        // Suspend before the first poll, even if the worker has already finished.
+        app.world_mut()
+            .resource_mut::<LevelSwitch>()
+            .request(dir.join("next.level.ron"));
+        apply_transition(&mut app, LifecycleEvent::Suspended);
+        assert_eq!(auto_score(&dir), 99);
+        assert!(app.world_mut().resource_mut::<LevelSwitch>().cancel());
+        apply_transition(&mut app, LifecycleEvent::Resumed);
+        app.insert_resource(Score(7));
+        assert_eq!(suspend_and_read(&mut app, &dir), 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a game flow the level manager says whether a level is played: no level, a level
+    /// that waits for its data and an unloaded level keep the player's save.
+    #[test]
+    fn the_autosave_needs_a_loaded_level() {
+        use regia_scene::level::{LevelLibrary, LoadMode, open_level, unload_level};
+        let dir = regia_test_utils::unique_temp_dir("autosave-levels");
+        let mut app = app_with_progress(&dir);
+        app.add_plugins(regia_scene::ScenePlugin);
+        app.update();
+        assert_eq!(suspend_and_read(&mut app, &dir), 99, "no level: a menu");
+
+        let (first, second, region) = (empty_level(1), empty_level(2), empty_level(3));
+        let world = app.world_mut();
+        open_level(world, region.id, LoadMode::Additive).expect("open");
+        assert_eq!(
+            suspend_and_read(&mut app, &dir),
+            99,
+            "the first level still loads"
+        );
+        unload_level(app.world_mut(), region.id).expect("cancel");
+
+        open_level(app.world_mut(), first.id, LoadMode::Replace).expect("open");
+        assert_eq!(suspend_and_read(&mut app, &dir), 99, "half loaded");
+        app.world_mut()
+            .resource_mut::<LevelLibrary>()
+            .insert(first.clone());
+        app.update();
+        app.insert_resource(Score(1));
+        assert_eq!(suspend_and_read(&mut app, &dir), 1, "a level is played");
+
+        // A streamed region that loads beside the played level does not stop the autosave.
+        open_level(app.world_mut(), region.id, LoadMode::Additive).expect("open region");
+        app.insert_resource(Score(2));
+        assert_eq!(suspend_and_read(&mut app, &dir), 2, "a region streams in");
+
+        // Travel: the next level waits for its data.
+        open_level(app.world_mut(), second.id, LoadMode::Replace).expect("travel");
+        app.insert_resource(Score(0));
+        assert_eq!(suspend_and_read(&mut app, &dir), 2, "traveling");
+        app.world_mut()
+            .resource_mut::<LevelLibrary>()
+            .insert(second.clone());
+        app.update();
+        app.insert_resource(Score(3));
+        assert_eq!(suspend_and_read(&mut app, &dir), 3, "arrived");
+
+        // Back to a menu.
+        unload_level(app.world_mut(), region.id).expect("unload");
+        unload_level(app.world_mut(), second.id).expect("unload");
+        app.insert_resource(Score(0));
+        assert_eq!(suspend_and_read(&mut app, &dir), 3, "back in the menu");
+
+        // A game that builds its world in code says so.
+        app.insert_resource(AutosaveWhen::Always);
+        app.insert_resource(Score(4));
+        assert_eq!(suspend_and_read(&mut app, &dir), 4, "Always");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a game flow the autosave writes while the flow is in play, paused included; a level
+    /// that still loads keeps the player's save whatever the flow says.
+    #[test]
+    fn the_autosave_follows_the_game_flow() {
+        use crate::flow::{GameFlow, GameFlowPlugin};
+        let dir = regia_test_utils::unique_temp_dir("autosave-flow");
+        let mut app = app_with_progress(&dir);
+        app.add_plugins((regia_scene::ScenePlugin, GameFlowPlugin));
+        for flow in [GameFlow::Boot, GameFlow::MainMenu, GameFlow::Loading] {
+            app.insert_resource(State::new(flow));
+            assert_eq!(suspend_and_read(&mut app, &dir), 99, "{flow:?}");
+        }
+        // No level: the game built its world in code and its flow says it is played.
+        for (score, flow) in [(1, GameFlow::Playing), (2, GameFlow::Paused)] {
+            app.insert_resource(State::new(flow));
+            app.insert_resource(Score(score));
+            assert_eq!(suspend_and_read(&mut app, &dir), score, "{flow:?}");
+        }
+        let level = empty_level(7);
+        regia_scene::level::open_level(app.world_mut(), level.id, regia_scene::level::LoadMode::Replace)
+            .expect("open");
+        app.insert_resource(Score(0));
+        assert_eq!(suspend_and_read(&mut app, &dir), 2, "the level still loads");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closing the window is a clean exit, which suspends the app first: from a menu it keeps the
+    /// player's save, in the middle of a level it writes.
+    #[test]
+    fn a_clean_exit_saves_the_played_level_and_never_the_menu() {
+        for playing in [false, true] {
+            let dir = regia_test_utils::unique_temp_dir("autosave-exit");
+            let mut app = app_with_progress(&dir);
+            app.add_plugins(regia_scene::ScenePlugin);
+            app.update();
+            if playing {
+                let level = empty_level(9);
+                let id = level.id;
+                app.world_mut()
+                    .resource_mut::<regia_scene::level::LevelLibrary>()
+                    .insert(level);
+                regia_scene::level::open_level(app.world_mut(), id, regia_scene::level::LoadMode::Replace)
+                    .expect("open");
+                app.insert_resource(Score(5));
+            }
+            regia_platform::run_clean_exit(
+                &mut app,
+                &[
+                    regia_platform::LifecycleEvent::Suspended,
+                    regia_platform::LifecycleEvent::WillTerminate,
+                ],
+            );
+            assert_eq!(
+                auto_score(&dir),
+                if playing { 5 } else { 99 },
+                "playing: {playing}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// ADR-3285 item 18: the streamed header of a slot list agrees with
     /// `SaveHeader::from_bytes` on valid saves (with and without a thumbnail, a payload longer than
     /// the CRC chunk) and refuses what it refuses (bad magic, a flipped payload byte, a short file).
@@ -2990,6 +3337,7 @@ mod tests {
                 entities,
                 resources: vec![],
                 entity_ids: Vec::new(),
+                next_runtime_id: 0,
             };
             let bytes = frame_save_file(&raw).expect("frame");
             let path = dir.join(format!("s{n}.save"));

@@ -80,13 +80,17 @@ pub struct FieldView<'a> {
     pub drop_filter: Option<&'a str>,
 }
 
-/// Value range shown on each axis: the samples' bounds plus margin (at least `0..1`).
+/// How close to a sample, in points, the pointer picks it.
+const HIT_RADIUS: f32 = 8.0;
+
+/// Value range shown on each axis: the samples' bounds plus margin (at least `0..1`). A value
+/// that is not finite is left out, so it does not hide the other samples.
 #[must_use]
 pub fn field_range(points: &[[f32; 2]], input: [f32; 2]) -> ([f32; 2], [f32; 2]) {
     let mut lo = [0.0f32, 0.0];
     let mut hi = [1.0f32, 1.0];
     for p in points.iter().chain(std::iter::once(&input)) {
-        for axis in 0..2 {
+        for axis in (0..2).filter(|axis| p[*axis].is_finite()) {
             lo[axis] = lo[axis].min(p[axis]);
             hi[axis] = hi[axis].max(p[axis]);
         }
@@ -260,7 +264,7 @@ pub fn blend_field_with(ui: &mut egui::Ui, id: egui::Id, view: &FieldView<'_>) -
     for (i, p) in points.iter().enumerate() {
         let s = map(*p);
         let weight = weights.iter().find(|w| w.0 == i).map_or(0.0, |w| w.1);
-        let near = pointer.is_some_and(|q| q.distance(s) < 8.0);
+        let near = pointer.is_some_and(|q| q.distance(s) < HIT_RADIUS);
         if near {
             hovered = Some(i);
         }
@@ -378,8 +382,12 @@ pub fn blend_field_with(ui: &mut egui::Ui, id: egui::Id, view: &FieldView<'_>) -
     if let Some(action) = dropped.or(keyed) {
         return Some(action);
     }
+    let mut dragging = dragging;
     if response.drag_started() {
-        ui.data_mut(|d| d.insert_temp(dragging_id, hovered));
+        // The pointer has moved by the time a drag counts as one: the sample is the one pressed.
+        let origin = ui.input(|i| i.pointer.press_origin());
+        dragging = origin.and_then(|q| points.iter().rposition(|p| map(*p).distance(q) < HIT_RADIUS));
+        ui.data_mut(|d| d.insert_temp(dragging_id, dragging));
     }
     if response.drag_stopped() {
         ui.data_mut(|d| d.remove::<Option<usize>>(dragging_id));
@@ -645,5 +653,58 @@ mod tests {
             all.contains(&"Sample 1: Idle at 0.00, 0.00".to_string()),
             "{all:?}"
         );
+    }
+
+    #[test]
+    fn a_sample_outside_the_finite_numbers_does_not_hide_the_others() {
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let (lo, hi) = field_range(&[[-2.0, 0.0], [bad, 3.0]], [0.5, bad]);
+            assert!(
+                lo.iter().chain(&hi).all(|v| v.is_finite()),
+                "{bad}: {lo:?}..{hi:?}"
+            );
+            assert!(lo[0] < -2.0 && hi[1] > 3.0, "{bad}: {lo:?}..{hi:?}");
+        }
+    }
+
+    /// The frame a drag starts on already moves the sample under the press, never the preview
+    /// input.
+    #[test]
+    fn the_first_frame_of_a_sample_drag_moves_the_sample() {
+        use crate::canvas_keys::test_input::frame;
+        use egui::{Event, Modifiers, PointerButton};
+        let size = [400.0, 500.0];
+        let points = [[0.0, 0.0], [1.0, 1.0]];
+        for step in [egui::vec2(-7.0, 0.0), egui::vec2(-60.0, 0.0)] {
+            let ctx = egui::Context::default();
+            let mut rect = egui::Rect::NOTHING;
+            let mut run = |events: Vec<Event>| {
+                let mut got = None;
+                frame(&ctx, size, events, |ui| {
+                    let top = ui.cursor().min;
+                    rect = egui::Rect::from_min_size(
+                        top,
+                        egui::vec2(ui.available_width(), ui.available_width().min(260.0)),
+                    );
+                    let labels = ["Idle".to_string(), "Run".to_string()];
+                    let id = egui::Id::new("bs-drag");
+                    got = blend_field(ui, id, false, &points, &labels, &[], &[], [0.5, 0.5], 0.0);
+                });
+                (got, rect)
+            };
+            let (_, rect) = run(vec![]);
+            let (lo, hi) = field_range(&points, [0.5, 0.5]);
+            let from = blend_to_local(points[1], lo, hi, rect);
+            run(vec![Event::PointerMoved(from)]);
+            let press = Event::PointerButton {
+                pos: from,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            };
+            run(vec![press]);
+            let (got, _) = run(vec![Event::PointerMoved(from + step)]);
+            assert!(matches!(got, Some(FieldAction::Move(1, _))), "{step}: {got:?}");
+        }
     }
 }

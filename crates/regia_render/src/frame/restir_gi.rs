@@ -39,6 +39,8 @@ impl Default for HitMaterialGpu {
 /// What one frame's ReSTIR GI record reads.
 pub(super) struct RestirGiRecord<'a> {
     pub(super) scene: &'a FrameScene<'a>,
+    /// The frame's timestamps, on a timed frame.
+    pub(super) timer: Option<&'a super::FrameStamps>,
     pub(super) view_pass: bool,
     pub(super) linear_hdr: bool,
     pub(super) depth_view: &'a wgpu::TextureView,
@@ -228,7 +230,7 @@ impl RestirGiState {
             self.fallback(reason);
             return Ok(());
         }
-        let Some((tlas, scene_epoch)) = sun_trace.restir_scene(
+        let Some((tlas, hit_bindings, scene_epoch)) = sun_trace.restir_scene(
             d,
             q,
             encoder,
@@ -323,6 +325,9 @@ impl RestirGiState {
                 ddgi_data: inputs.ddgi_data,
                 materials,
                 material_count: self.material_records.len() as u32,
+                hit_records: hit_bindings.records,
+                hit_indices: hit_bindings.indices,
+                hit_vertices: hit_bindings.vertices,
                 eye: inputs.scene.eye,
                 far: inputs.scene.far,
             },
@@ -337,8 +342,19 @@ impl RestirGiState {
         q.write_buffer(buffer, 0, bytes);
         let (buffer, bytes) = sampler.denoise_params_upload();
         q.write_buffer(buffer, 0, bytes);
+        if let Some((buffer, bytes)) = sampler.confidence_params_upload() {
+            q.write_buffer(buffer, 0, bytes);
+        }
         gbuffer.encode(encoder);
-        sampler.encode(encoder);
+        let timer = inputs
+            .timer
+            .filter(|_| features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));
+        sampler.encode_stamped(encoder, |pass, offset| {
+            if let Some(timer) = timer {
+                let index = super::timing::GI_CONFIDENCE_QUERY_BASE + offset;
+                pass.write_timestamp(timer.lend(index, 1), index);
+            }
+        });
         self.report.active = true;
         self.report.fallback = None;
         self.report.frames = u64::from(sampler.frames());
@@ -362,7 +378,7 @@ fn hit_material_base_color(scene: &FrameScene<'_>, draw: &Draw) -> [f32; 4] {
     let Some(mesh) = scene.meshes.get(draw.src) else {
         return [0.8, 0.8, 0.8, 1.0];
     };
-    let base = mesh.material.base_color;
+    let base = mesh.material.base_color.map(crate::forward::finite_or_zero);
     let tex = mesh
         .material
         .albedo
@@ -466,17 +482,27 @@ mod tests {
             .expect("prepare the G-buffer");
     }
 
+    /// The ray-query device these tests share: a unit test's device lives until the process ends and
+    /// counts against `TEST_DEVICE_BUDGET` (ADR-11536).
+    fn ray_query_device() -> crate::RenderDevice {
+        static DEVICE: std::sync::OnceLock<crate::RenderDevice> = std::sync::OnceLock::new();
+        DEVICE
+            .get_or_init(|| {
+                crate::RenderDevice::headless_with_ray_queries().expect("lavapipe device required")
+            })
+            .clone()
+    }
+
     /// KI-RN-029 (ADR-10164): the report lists every buffer and texture ReSTIR GI creates. The
     /// device wrapper counts each `create_buffer` / `create_texture` and its bytes on this
     /// thread; the report's counts and byte sums must equal those counters, after the first
     /// build, after a resize and after the hit-material table grows.
     #[test]
     fn restir_gi_buffer_report_matches_allocations() {
-        let device = crate::RenderDevice::headless_with_ray_queries().expect("lavapipe device required");
+        let device = ray_query_device();
         let d = device.tracked();
         let features = d.features();
         let ray_queries = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
             && features.contains(wgpu::Features::SHADER_F16);
         let (small, large) = ((48, 32), (80, 48));
         // Test-owned inputs are created before the first snapshot.
@@ -521,7 +547,7 @@ mod tests {
             "the report's textures differ from the device's texture counters: {first:#?}"
         );
         assert_eq!(first.total_bytes(), created.buffer_bytes + created.texture_bytes);
-        let expected_buffers = if ray_queries { 4 + 11 + 1 + 1 } else { 1 + 1 };
+        let expected_buffers = if ray_queries { 2 + 6 + 1 + 1 } else { 1 + 1 };
         assert_eq!(first.buffers(), expected_buffers);
         assert_eq!(first.textures(), 4);
         let mut labels: Vec<_> = first.allocations.iter().map(|a| a.label).collect();
@@ -581,5 +607,251 @@ mod tests {
             third.buffer_bytes(),
             second.buffer_bytes() - materials(&second).expect("materials row") + grown.buffer_bytes
         );
+    }
+
+    /// ADR-10164: full ReSTIR GI frame memory (sampler + DepthGBuffer) stays within
+    /// 240 bytes per internal pixel, invalid settings are refused without mutating state or
+    /// forcing a history reset, and valid settings changes reset history cleanly.
+    #[test]
+    fn kib_render_gi_memory_restir_gi_frame_budget_and_refusal() {
+        let device = ray_query_device();
+        let d = device.tracked();
+        let features = d.features();
+        let ray_queries = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
+            && features.contains(wgpu::Features::SHADER_F16);
+        let size = (80u32, 48u32);
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        let depth = depth_view(&d, size);
+        let mut state = RestirGiState::default();
+
+        // Refusal/rollback: invalid settings fail cleanly without changing settings or setting reset_pending.
+        let original = state.settings().clone();
+        let bad = RestirGiSettings {
+            spatial_taps: RestirGiSettings::MAX_SPATIAL_TAPS + 1,
+            ..original.clone()
+        };
+        let err = state.set_settings(bad).expect_err("invalid spatial_taps refused");
+        assert_eq!(err.code(), "restir_gi_invalid_setting");
+        assert_eq!(state.settings(), &original);
+        assert!(!state.reset_pending);
+
+        let before = counters();
+        state.gbuffer = Some(DepthGBuffer::new(&d));
+        if ray_queries {
+            let mut sampler =
+                RestirGiGpu::new(&d, state.settings.clone(), SEED).expect("ReSTIR GI pipelines");
+            assert!(sampler.ensure_size(&d, size));
+            state.sampler = Some(sampler);
+        }
+        prepare_gbuffer(&mut state, &d, &depth, size);
+        state.ensure_material_capacity(&d, 4);
+        let created = counters().since(before);
+        let memory = state.memory();
+        assert_eq!(
+            (memory.buffers(), memory.buffer_bytes()),
+            (created.buffers, created.buffer_bytes)
+        );
+        assert_eq!(
+            (memory.textures(), memory.texture_bytes()),
+            (created.textures, created.texture_bytes)
+        );
+        if ray_queries {
+            assert!(
+                memory.per_size_bytes() <= pixels * 240 + 104,
+                "live ReSTIR GI per-size memory {} B ({:.1} B/px) exceeds 240 B/px cap: {memory:#?}",
+                memory.per_size_bytes(),
+                memory.per_size_bytes() as f64 / pixels as f64,
+            );
+        }
+
+        // Valid settings change resets history without rebuilding per-size buffers.
+        let mut updated = original.clone();
+        updated.spatial_taps = 2;
+        state
+            .set_settings(updated.clone())
+            .expect("valid settings accepted");
+        assert_eq!(state.settings(), &updated);
+        assert!(state.reset_pending);
+        if let Some(sampler) = state.sampler.as_ref() {
+            assert!(!sampler.has_history());
+            assert_eq!(sampler.work(), None);
+        }
+    }
+
+    /// Producer-to-consumer ReSTIR GI execution through `FrameRenderer`: proves the 2-pass
+    /// lifetime-aliased pipeline (60 B reservoirs, 24 B denoiser history, `temporal` aliased to
+    /// Phase-2 denoiser scratch) executes cleanly on ray-query Vulkan across steady frames,
+    /// resize, explicit history reset, invalid-setting refusal, and both even (`0`) and odd (`3`)
+    /// à-trous iteration counts while staying under 240 B/px.
+    #[test]
+    fn kib_render_gi_memory_restir_gi_live_pipeline_and_history_reset() {
+        let device = ray_query_device();
+        let features = device.device.features();
+        if !(features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
+            && features.contains(wgpu::Features::SHADER_F16))
+        {
+            eprintln!("skipping live ReSTIR GI test: adapter lacks ray query + f16 features");
+            return;
+        }
+        let mut renderer = FrameRenderer::new();
+        renderer.set_ddgi_settings(crate::DdgiSettings {
+            cascades: 2,
+            dims: [6, 4, 6],
+            spacing: 1.5,
+            sdf_pool_bytes: 1 << 20,
+            screen_max: [64, 48],
+            ..crate::DdgiSettings::default()
+        });
+        renderer.set_ddgi_enabled(Some(true));
+
+        let (floor_v, floor_i) = crate::box_mesh([6.0, 0.2, 6.0]);
+        let (wall_v, wall_i) = crate::box_mesh([6.0, 3.0, 0.2]);
+        let floor_mat = crate::LabMaterial {
+            base_color: [0.65, 0.62, 0.58, 1.0],
+            roughness: 0.9,
+            ..crate::LabMaterial::default()
+        };
+        let wall_mat = crate::LabMaterial {
+            base_color: [0.8, 0.25, 0.2, 1.0],
+            roughness: 0.9,
+            ..crate::LabMaterial::default()
+        };
+        let floor_model = Mat4::from_translation(Vec3::new(0.0, -0.2, 0.0)).to_cols_array_2d();
+        let wall_model = Mat4::from_translation(Vec3::new(0.0, 2.8, -4.0)).to_cols_array_2d();
+
+        let mut quality = crate::FrameQuality::from_profile(&crate::RenderProfile::from_preset(
+            crate::RenderProfilePreset::DesktopHigh,
+        ));
+        quality.msaa_samples = 1;
+        quality.gi = crate::GiMode::Probes;
+        quality.gi_probes = true;
+        quality.baked_gi = false;
+        quality.taau = false;
+        quality.render_scale_permille = 1000;
+        quality.restir_gi = true;
+
+        let mut post = crate::PostSettings::golden_deterministic();
+        post.exposure_ev = 14.5;
+        let directional = crate::DirectionalLightUniform::new([0.3, -0.8, 0.5], [1.0; 3], 100_000.0);
+
+        let make_scene = |width: u32, height: u32| crate::LabScene {
+            width,
+            height,
+            eye: [0.0, 1.5, 2.5],
+            target: [0.0, 1.2, -4.0],
+            fov_y: 1.0,
+            near: 0.05,
+            far: 200.0,
+            depth_prepass: true,
+            directional_shadows: false,
+            ibl: false,
+            exposure_ev: 14.5,
+            ambient_lux: 12_000.0,
+            double_sided: false,
+            post: Some(post.clone()),
+            directional,
+            local_lights: Vec::new(),
+            materials: vec![floor_mat.clone(), wall_mat.clone()],
+            meshes: vec![
+                crate::LabMesh {
+                    vertices: floor_v.clone(),
+                    indices: floor_i.clone(),
+                    material: 0,
+                    model: floor_model,
+                    ..crate::LabMesh::unskinned()
+                },
+                crate::LabMesh {
+                    vertices: wall_v.clone(),
+                    indices: wall_i.clone(),
+                    material: 1,
+                    model: wall_model,
+                    ..crate::LabMesh::unskinned()
+                },
+            ],
+        };
+
+        // Five frames complete the async stats readback pipeline (copy -> map -> read -> copy -> map -> read)
+        // so Frame 1's traced rays are observed in `total_work`.
+        let small_lab = make_scene(48, 32);
+        let small = small_lab.as_frame_scene_with_quality(quality);
+        for _ in 0..5 {
+            let out = renderer
+                .render_offscreen(&device, &small)
+                .expect("ReSTIR GI frame renders");
+            assert_eq!(out.pixels.len(), 48 * 32 * 4);
+        }
+        let report_small = renderer.restir_gi_report();
+        let mem_small = renderer.restir_gi_memory();
+        assert!(report_small.active, "{report_small:?}");
+        assert_eq!(report_small.frames, 5);
+        assert!(report_small.history_valid);
+        assert!(
+            report_small.total_work.rays > 0,
+            "async stats readback must observe real traced rays: {report_small:?}"
+        );
+        assert_eq!((mem_small.buffers(), mem_small.textures()), (10, 4));
+        assert!(
+            mem_small.per_size_bytes() <= 48 * 32 * 240 + 104,
+            "live 48x32 per-size memory {} B exceeds 240 B/px cap: {mem_small:#?}",
+            mem_small.per_size_bytes()
+        );
+        let builds_before_steady = report_small.resource_builds;
+        renderer
+            .render_offscreen(&device, &small)
+            .expect("steady frame renders");
+        assert_eq!(
+            renderer.restir_gi_report().resource_builds,
+            builds_before_steady,
+            "steady-size frame must not rebuild resources"
+        );
+
+        // Resize to 64x32: rebuilds per-size buffers and keeps per-pixel cap <= 240 B/px.
+        let resized_lab = make_scene(64, 32);
+        let resized = resized_lab.as_frame_scene_with_quality(quality);
+        renderer
+            .render_offscreen(&device, &resized)
+            .expect("resized frame renders");
+        let report_resized = renderer.restir_gi_report();
+        let mem_resized = renderer.restir_gi_memory();
+        assert!(report_resized.active);
+        assert!(report_resized.resource_builds > builds_before_steady);
+        assert_eq!((mem_resized.buffers(), mem_resized.textures()), (10, 4));
+        assert!(
+            mem_resized.per_size_bytes() <= 64 * 32 * 240 + 104,
+            "live 64x32 per-size memory {} B exceeds 240 B/px cap",
+            mem_resized.per_size_bytes()
+        );
+
+        // Explicit history reset increments reset count on the next frame; invalid settings fail cleanly.
+        let resets_before = report_resized.resets;
+        renderer.reset_restir_gi_history();
+        renderer
+            .render_offscreen(&device, &resized)
+            .expect("post-reset frame renders");
+        assert_eq!(renderer.restir_gi_report().resets, resets_before + 1);
+
+        let before_invalid = renderer.restir_gi_settings();
+        let mut bad = before_invalid.clone();
+        bad.history_cap = 0.0;
+        assert!(renderer.set_restir_gi_settings(bad).is_err());
+        assert_eq!(renderer.restir_gi_settings(), before_invalid);
+
+        // Exercise both even (0, !store_first) and odd (3, store_first) à-trous iteration counts.
+        for iterations in [0u32, 3u32] {
+            let mut tuned = before_invalid.clone();
+            tuned.denoise.atrous_iterations = iterations;
+            renderer
+                .set_restir_gi_settings(tuned)
+                .expect("valid à-trous count");
+            let out = renderer
+                .render_offscreen(&device, &resized)
+                .expect("tuned à-trous frame renders");
+            assert!(
+                out.pixels.iter().any(|&b| b != 0),
+                "iterations={iterations} produced non-black output"
+            );
+        }
     }
 }

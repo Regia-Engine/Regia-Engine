@@ -13,7 +13,7 @@ struct Harness {
     cam_pos: vec4<f32>,        // xyz eye
     sun_dir: vec4<f32>,        // xyz unit vector scene -> sun
     sun_color: vec4<f32>,      // rgb sunlight colour * strength, w ambient strength
-    params: vec4<f32>,         // x fog density, y checker scale (m), z bloom, w unused
+    params: vec4<f32>,         // x fog density, y checker scale (m), z bloom, w 1 = shade the ground by its slope
     point: vec4<f32>,          // xyz world position, w radius (0 = off)
     point_color: vec4<f32>,    // linear rgb * intensity
 };
@@ -70,7 +70,11 @@ fn vs_ground(v: GroundVertex) -> GroundOut {
 
 @fragment
 fn fs_ground(in: GroundOut) -> @location(0) vec4<f32> {
-    let n = vec3<f32>(0.0, 1.0, 0.0);
+    var n = vec3<f32>(0.0, 1.0, 0.0);
+    if (h.params.w > 0.5) {
+        let face = normalize(cross(dpdx(in.world), dpdy(in.world)));
+        n = select(face, -face, face.y < 0.0);
+    }
     let cell = floor(in.world.xz / max(h.params.y, 1.0));
     let checker = (cell.x + cell.y) % 2.0;
     // Linear albedos; display roughly 0.35 (dark) / 0.45 (light) grass tones.

@@ -49,6 +49,7 @@ const GATE_ONLY: &[(&str, &str)] = &[
     ),
     ("quality.detect", "enumerates GPU adapters"),
     ("play.hitch_report", "measures wall-clock frame times"),
+    ("play.replay_budget", "measures wall-clock frame times"),
     // Fixed-cost CPU scenarios: the work does not depend on the parameters, and one call costs 20 ms to 5 s in a
     // debug build, so running it per mutated input would only slow the target down (ADR-2084).
     (
@@ -65,6 +66,10 @@ const GATE_ONLY: &[(&str, &str)] = &[
     ),
     ("render.grey_card", "renders a fixed grey-card scene on the CPU"),
     ("vfx.crash_fireball", "simulates a fixed effect"),
+    (
+        "scatter.impostor_check",
+        "a mutated grid and cell bake a full impostor atlas",
+    ),
 ];
 
 /// One method group.

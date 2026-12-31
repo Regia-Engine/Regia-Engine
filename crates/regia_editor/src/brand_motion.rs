@@ -49,6 +49,7 @@ use std::hash::Hash;
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, Permission};
 use regia_ecs::prelude::*;
+use regia_style::metrics::ThemeMetrics;
 
 use crate::editor_prefs::EditorPreferences;
 
@@ -93,9 +94,9 @@ pub const PROGRESS_STEPS: u64 = 4;
 /// The progress block's width as a fraction of the track.
 pub const PROGRESS_BLOCK: f32 = 0.25;
 /// The progress track's height, points (square ends).
-pub const PROGRESS_HEIGHT: f32 = 4.0;
+pub const PROGRESS_HEIGHT: f32 = ThemeMetrics::brand_default().progress_height;
 /// The smallest text size at text scale 1, points (BRAND-GUIDE 8.5 "minimum anywhere").
-pub const MIN_TEXT_POINTS: f32 = 12.0;
+pub const MIN_TEXT_POINTS: f32 = ThemeMetrics::brand_default().min_text_points;
 /// The smallest control height, points: the editor's floor for every click target (WCAG 2.2
 /// target size minimum).
 pub const MIN_TARGET_POINTS: f32 = 24.0;
@@ -104,7 +105,7 @@ pub const MIN_TARGET_POINTS: f32 = 24.0;
 pub const MAX_FADE_OUT_SHAPES: usize = 4096;
 /// The blur radius (Gaussian sigma) behind an overlay, points, reported with each
 /// [`BackdropRegion`] and drawn when the backdrop blur is on.
-pub const BACKDROP_BLUR_POINTS: f32 = 8.0;
+pub const BACKDROP_BLUR_POINTS: f32 = ThemeMetrics::brand_default().backdrop_blur_points;
 /// Below this opacity a fading-out copy is invisible (under half of one 8-bit alpha step) and is
 /// dropped.
 const INVISIBLE_OPACITY: f32 = 0.5 / 255.0;
@@ -241,12 +242,19 @@ impl Default for MotionSettings {
 }
 
 impl MotionSettings {
-    /// The settings `prefs` hold.
+    /// The settings `prefs` hold, on an OS that reports nothing.
     #[must_use]
     pub fn from_prefs(prefs: &EditorPreferences) -> Self {
-        let scale = prefs.float(crate::editor_prefs::TEXT_SCALE_PREF) as f32;
+        Self::resolve(prefs, &regia_platform::OsAccessibilitySettings::default())
+    }
+
+    /// The settings in force: `prefs`, with the OS reduced motion and text size in place of the
+    /// unset ones ([`crate::os_accessibility`]).
+    #[must_use]
+    pub fn resolve(prefs: &EditorPreferences, os: &regia_platform::OsAccessibilitySettings) -> Self {
+        let scale = crate::os_accessibility::text_scale(prefs, os) as f32;
         Self {
-            reduced_motion: prefs.bool(REDUCED_MOTION_PREF),
+            reduced_motion: crate::os_accessibility::reduced_motion(prefs, os),
             density: Density::from_key(&prefs.text(DENSITY_PREF)).unwrap_or_default(),
             text_scale: if scale.is_finite() && scale > 0.0 {
                 scale
@@ -279,11 +287,15 @@ pub fn settings(ctx: &egui::Context) -> MotionSettings {
     ctx.data(|d| d.get_temp(settings_key())).unwrap_or_default()
 }
 
-/// Whether `style` already follows `settings`.
-fn style_follows(style: &egui::Style, settings: &MotionSettings) -> bool {
-    let min_text = settings.min_text_points();
+/// Whether `style` already follows `settings` and the active theme's metric tokens.
+fn style_follows(style: &egui::Style, settings: &MotionSettings, metrics: &ThemeMetrics) -> bool {
+    let min_text = metrics.min_text_points * settings.text_scale.clamp(0.5, 4.0);
+    let target = match settings.density {
+        Density::Compact => metrics.target_compact,
+        Density::Comfortable => metrics.target_comfortable,
+    };
     style.animation_time == 0.0
-        && style.spacing.interact_size.y == settings.density.target_points()
+        && style.spacing.interact_size.y == target
         && style.interaction.tooltip_delay == settings.tooltip_delay.secs()
         && style.interaction.tooltip_grace_time == settings.tooltip_delay.grace_secs()
         && style
@@ -293,12 +305,16 @@ fn style_follows(style: &egui::Style, settings: &MotionSettings) -> bool {
 }
 
 /// Gives every egui style of `ctx` the motion and density rules: no state-change animation
-/// (`animation_time` 0), controls [`Density::target_points`] tall, every text style at least
-/// [`MotionSettings::min_text_points`], the preferred tooltip delay with the kit's warm-up, and no scroll
-/// animation under reduced motion. Stores `settings` for [`settings`].
+/// (`animation_time` 0), controls sized by the theme's density target tokens, every text style at
+/// least the theme's minimum text token times text scale, the preferred tooltip delay with the
+/// kit's warm-up, and no scroll animation under reduced motion. Stores `settings` for [`settings`].
 pub fn apply_style(ctx: &egui::Context, settings: MotionSettings) {
-    let min_text = settings.min_text_points();
-    let target = settings.density.target_points();
+    let metrics = crate::theme::ui_tokens(ctx).metrics;
+    let min_text = metrics.min_text_points * settings.text_scale.clamp(0.5, 4.0);
+    let target = match settings.density {
+        Density::Compact => metrics.target_compact,
+        Density::Comfortable => metrics.target_comfortable,
+    };
     ctx.all_styles_mut(|style| {
         style.animation_time = 0.0;
         style.spacing.interact_size.y = target;
@@ -318,15 +334,17 @@ pub fn apply_style(ctx: &egui::Context, settings: MotionSettings) {
     ctx.data_mut(|d| d.insert_temp(settings_key(), settings));
 }
 
-/// Applies the world's preferences to `ctx` when they changed or the style drifted from them (a
+/// Applies the world's preferences and OS settings to `ctx` when they changed or the style drifted from them (a
 /// text-scale change, a theme switch), and mirrors them in the [`MotionSettings`] resource.
 pub fn sync(ctx: &egui::Context, world: &mut World) {
-    let wanted = world
-        .get_resource::<EditorPreferences>()
-        .map(MotionSettings::from_prefs)
-        .unwrap_or_default();
+    let os = crate::os_accessibility::current(world);
+    let wanted = match world.get_resource::<EditorPreferences>() {
+        Some(prefs) => MotionSettings::resolve(prefs, &os),
+        None => MotionSettings::resolve(&EditorPreferences::default(), &os),
+    };
+    let metrics = crate::theme::tokens(world).metrics;
     let stored: Option<MotionSettings> = ctx.data(|d| d.get_temp(settings_key()));
-    if stored != Some(wanted) || !style_follows(&ctx.global_style(), &wanted) {
+    if stored != Some(wanted) || !style_follows(&ctx.global_style(), &wanted, &metrics) {
         apply_style(ctx, wanted);
     }
     if world.get_resource::<MotionSettings>() != Some(&wanted) {
@@ -691,7 +709,9 @@ pub fn fade_overlays(ctx: &egui::Context) {
             )
         };
         blur_radii = (window_radius, menu_radius);
-        let frosted = crate::theme::frosted_overlay_fill(window_fill);
+        let token_metrics = crate::theme::ui_tokens(ctx).metrics;
+        let [r, g, b, _] = window_fill.to_srgba_unmultiplied();
+        let frosted = egui::Color32::from_rgba_unmultiplied(r, g, b, token_metrics.frosted_alpha);
         // An overlay without a known area (no rect to blur) keeps its opaque fill.
         blurred.extend(
             drawn
@@ -730,15 +750,18 @@ pub fn fade_overlays(ctx: &egui::Context) {
             });
         }
     }
+    let blur_points = crate::theme::ui_tokens(ctx).metrics.backdrop_blur_points;
     let marker = |layer: egui::LayerId, opacity: f32| {
-        let radius = if layer.order == egui::Order::Middle {
-            blur_radii.0
-        } else {
-            blur_radii.1
-        };
+        // Pane toolbars share the windows' order but draw the menu frame.
+        let radius =
+            if layer.order == egui::Order::Middle && !crate::viewport_overlays::is_pane_layer(ctx, layer) {
+                blur_radii.0
+            } else {
+                blur_radii.1
+            };
         crate::overlay_backdrop::BackdropMarker {
             opacity,
-            blur_points: BACKDROP_BLUR_POINTS,
+            blur_points,
             corner_radius: [radius.nw, radius.ne, radius.se, radius.sw].map(f32::from),
         }
     };
@@ -801,7 +824,8 @@ pub fn fade_overlays(ctx: &egui::Context) {
                 .filter_map(|(layer, copy)| copy.rect.map(|rect| (*layer, rect))),
         )
         .collect();
-    let mut status = OverlayMotionStatus::from_fades(&fades, now, settings.reduced_motion, &rects);
+    let mut status =
+        OverlayMotionStatus::from_fades(&fades, now, settings.reduced_motion, blur_points, &rects);
     status.backdrop_blur = blur;
     status.backdrops_drawn = crate::overlay_backdrop::drawn(ctx);
     ctx.data_mut(|d| {
@@ -850,7 +874,7 @@ pub struct BackdropRegion {
     pub rect: [f32; 4],
     /// The overlay's opacity this pass (its blur fades with it).
     pub opacity: f32,
-    /// The blur radius, points: [`BACKDROP_BLUR_POINTS`], 0 under reduced motion.
+    /// The blur radius, points: the theme's `backdrop_blur_points`, 0 under reduced motion.
     pub blur_points: f32,
 }
 
@@ -893,6 +917,7 @@ impl OverlayMotionStatus {
         fades: &OverlayFades,
         now: f64,
         reduced_motion: bool,
+        theme_blur_points: f32,
         rects: &HashMap<egui::LayerId, egui::Rect>,
     ) -> Self {
         let state = |(layer, opacity): (egui::LayerId, f32), fading: bool| OverlayState {
@@ -903,7 +928,7 @@ impl OverlayMotionStatus {
         };
         let open_list = fades.open_opacities(now);
         let closing_list = fades.closing_opacities(now);
-        let blur_points = if reduced_motion { 0.0 } else { BACKDROP_BLUR_POINTS };
+        let blur_points = if reduced_motion { 0.0 } else { theme_blur_points };
         let backdrops = open_list
             .iter()
             .chain(closing_list.iter())

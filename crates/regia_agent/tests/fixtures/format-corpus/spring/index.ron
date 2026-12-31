@@ -7,5 +7,17 @@
             origin: "frozen copy of the fuzz-target registry fixture",
             exercises: "the current version: what the loader writes today must stay readable",
         ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+        (
+            version: 2,
+            file: "v2-extras.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "v2 with the per-chain tuning, stretch and root_travel (ADR-16722)",
+        ),
     ],
 )

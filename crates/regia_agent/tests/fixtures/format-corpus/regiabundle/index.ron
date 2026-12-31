@@ -1,0 +1,11 @@
+(
+    format: "regiabundle",
+    entries: [
+        (
+            version: 1,
+            file: "v1.bin",
+            origin: "built by hand from the layout table of docs/formats/regiabundle.md (ADR-16560), not by the writer",
+            exercises: "the current version: header, a manifest with every package id set, and a 27-byte payload",
+        ),
+    ],
+)

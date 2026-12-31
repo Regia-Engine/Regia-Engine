@@ -759,7 +759,7 @@ where
     let mut command =
         SetProperty::capture(world, entity, T::type_path(), "", new).map_err(|e| e.to_string())?;
     command.coalesce = false;
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
     Ok(true)
 }
@@ -1405,7 +1405,7 @@ pub fn gait_rig_section(ui: &mut egui::Ui, world: &mut World, entity: Entity) {
                         }));
                     }
                     if ui
-                        .small_button("✕")
+                        .add(crate::controls::floor_button(ui, "✕"))
                         .on_hover_text(tr!("ed-anim-remove-this-leg", "Remove this leg"))
                         .clicked()
                     {
@@ -1433,7 +1433,7 @@ pub fn gait_rig_section(ui: &mut egui::Ui, world: &mut World, entity: Entity) {
                 GaitPatternSpec::Wave(_) => "Wave".to_owned(),
                 other => format!("{other:?}"),
             };
-            if ui.small_button(name).clicked() {
+            if ui.add(crate::controls::floor_button(ui, name)).clicked() {
                 edits.push(Box::new(move |w: &mut World| {
                     apply_pattern_preset(w, entity, &preset)
                 }));
@@ -1445,7 +1445,7 @@ pub fn gait_rig_section(ui: &mut egui::Ui, world: &mut World, entity: Entity) {
     ui.horizontal(|ui| {
         ui.label(tr!("ed-anim-gait-asset", "Gait asset"));
         ui.add(
-            egui::TextEdit::singleline(&mut path)
+            crate::controls::floor_singleline(ui, &mut path)
                 .hint_text(tr!(
                     "ed-anim-assets-units-walker-gait-ron",
                     "assets/units/walker.gait.ron"

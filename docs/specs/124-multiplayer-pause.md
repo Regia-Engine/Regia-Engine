@@ -404,6 +404,12 @@ The authority applies control inputs between ticks, never inside one. On a pause
    nothing is re-stamped, and the client's predictions past `T` stay valid, because the server will step those ticks
    with those inputs.
 
+**Send alignment (ADRs 11572, 17190 and 17466).** The server implementation gathers world state before the
+freeze. If the last scheduled gather skipped a degraded seat, the authority keeps controls queued. The next
+gather uses the ordinary cadence and detail budget for all seats. This gives the authority a common send tick
+even when different seats normally skip different ticks. The frozen pump can then rely on the transport for
+delivery without stepping the simulation.
+
 ### 7.3 The paused pump (server and client)
 
 `Time::paused` stops `FixedUpdate`, and with it `NetSet::Apply`, `Predict` and `Send` (`regia_net::plugin`). Game
@@ -811,6 +817,11 @@ pause, 2-15 reserved, at most 16 a frame, 128 bytes each); the catch-up head cou
 (`LockstepHost::catch_up_with_sections`, `LockstepSeat::take_engine_sections`; the quorum repair's transfer is a
 catch-up). The journal control record is kind 0x46 (`migration::encode_journal_control`, `JournalSuccessor::control`).
 The fuzz target is `net.pause_frames`.
+
+**Built (the journal's control record, host side, ADR-16229).** `JournalHost::record_control(ctl_tick, ledger)` keeps
+the newest record and sends it to each successor once, and again with every full state it starts (the first one, a
+reseed and the periodic ones), since a full state clears the successor's copy. It travels after the appointment and
+the full state's start, inside the successor's budget.
 
 ## 18. Formats (format batch 3)
 

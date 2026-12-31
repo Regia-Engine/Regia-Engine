@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `regia run` — desktop dev run of the project's launcher (`docs/specs/21-tooling-and-packaging.md`
-//! § 1), and with `--dev` the live asset loop of `docs/specs/12-assets.md` § 8.
+//! `regia run` — desktop dev run of the project's launcher, or of a net game's client
+//! (`docs/specs/21-tooling-and-packaging.md` § 1), and with `--dev` the live asset loop of
+//! `docs/specs/12-assets.md` § 8.
 //!
 //! Before the game starts the project is cooked (incrementally). With `--dev` this process then
 //! hosts the asset database: a [`LiveCooker`] re-cooks every saved source into the cooked cache
@@ -30,7 +31,7 @@ use regia_asset_pipeline::{CookOptions, LiveCooker, LiveCookerConfig, cook_proje
 /// Build and run the project's desktop launcher.
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Project directory (contains `Regia.toml` and `launcher/`).
+    /// Project directory (contains `Regia.toml` and `launcher/`, or a net game's `server/` and `client/`).
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
     /// Build with the release profile.
@@ -60,37 +61,40 @@ fn package_name(path: &Path) -> Option<String> {
 
 /// What to run instead when `regia run` (or, for a quick app, `regia editor`) cannot run `dir`
 /// (ADR-10616): a `quick` app (a Cargo package that depends on `regia`, with no `Regia.toml`)
-/// builds and runs with `cargo`, and a `net_game` project (a `Regia.toml`, no `launcher/`, a
-/// `server/` and a `client/` crate) runs its server and client crates. `None` for anything else.
+/// builds and runs with `cargo`. `None` for anything else.
 pub(crate) fn not_runnable_hint(dir: &Path) -> Option<String> {
-    if !regia_core::brand::is_project_root(dir) {
-        let text = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
-        let value: toml::Value = toml::from_str(&text).ok()?;
-        let depends_on_regia = value
-            .get("dependencies")
-            .and_then(|deps| deps.get("regia"))
-            .is_some();
-        return (value.get("package").is_some() && depends_on_regia).then(|| {
-            "it looks like a `quick` app (one Cargo crate, no Regia.toml): build and run it with \
-             `cargo build` and `cargo run` in that folder. `regia run` and `regia editor` need a project \
-             from the blank, first_person, third_person, top_down or net_game template"
-                .to_string()
-        });
-    }
-    if dir.join("launcher/Cargo.toml").is_file() {
+    if regia_core::brand::is_project_root(dir) {
         return None;
     }
-    let server = package_name(&dir.join("server/Cargo.toml"))?;
-    let client = package_name(&dir.join("client/Cargo.toml"))?;
-    Some(format!(
-        "it is a `net_game` project, which has no launcher crate: build it with `cargo build`, then \
-         run `cargo run -p {server}` and `cargo run -p {client}` as its README.md says"
-    ))
+    let text = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    let value: toml::Value = toml::from_str(&text).ok()?;
+    let depends_on_regia = value
+        .get("dependencies")
+        .and_then(|deps| deps.get("regia"))
+        .is_some();
+    (value.get("package").is_some() && depends_on_regia).then(|| {
+        "it looks like a `quick` app (one Cargo crate, no Regia.toml): build and run it with \
+         `cargo build` and `cargo run` in that folder. `regia run` and `regia editor` need a project \
+         from the blank, first_person, third_person, top_down or net_game template"
+            .to_string()
+    })
 }
 
-/// The launcher's package name from `launcher/Cargo.toml`.
+/// The manifest of the crate that starts the game window: `launcher/Cargo.toml`, or the client
+/// crate of a net game (the `net_game` template has a `server/` and a `client/` crate and no
+/// `launcher/`). A project with neither gets the `launcher/` path, so errors name that file.
+fn launcher_manifest(project: &Path) -> PathBuf {
+    let launcher = project.join("launcher").join("Cargo.toml");
+    let client = project.join("client").join("Cargo.toml");
+    let net_game = !launcher.is_file()
+        && package_name(&client).is_some()
+        && package_name(&project.join("server").join("Cargo.toml")).is_some();
+    if net_game { client } else { launcher }
+}
+
+/// The launcher's package name, from [`launcher_manifest`].
 pub(crate) fn launcher_package(project: &Path) -> Result<String> {
-    let manifest = project.join("launcher").join("Cargo.toml");
+    let manifest = launcher_manifest(project);
     let text = std::fs::read_to_string(&manifest).with_context(|| {
         format!(
             "{} not found: is this a Regia Engine project?",
@@ -107,13 +111,12 @@ pub(crate) fn launcher_package(project: &Path) -> Result<String> {
         .with_context(|| format!("{} has no [package] name", manifest.display()))
 }
 
-/// The key under which `launcher/Cargo.toml` depends on the engine's umbrella crate, for the
+/// The key under which the launcher ([`launcher_manifest`]) depends on the engine's umbrella crate, for the
 /// `<key>/dev-assets` feature: `regia`, or the key of a renamed dependency
 /// (`<old name> = { package = "regia", ... }`, the smallest change the rename page suggests for a
 /// project from before the rename, ADR-1429). `regia` when the manifest cannot be read.
 fn engine_dependency_key(project: &Path) -> String {
-    let manifest = project.join("launcher").join("Cargo.toml");
-    std::fs::read_to_string(manifest)
+    std::fs::read_to_string(launcher_manifest(project))
         .ok()
         .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
         .and_then(|value| {
@@ -195,11 +198,11 @@ pub(crate) fn launcher_build_args(project: &Path, package: &str, release: bool, 
     args
 }
 
-/// The name of the binary `cargo run -p <launcher>` runs: the first `[[bin]]` of
-/// `launcher/Cargo.toml` (the templates name it after the game), else the package name.
+/// The name of the binary `cargo run -p <launcher>` runs: the first `[[bin]]` of the launcher's
+/// manifest (the templates name it after the game), else the package name.
 pub(crate) fn launcher_bin_name(project: &Path) -> Result<String> {
     let package = launcher_package(project)?;
-    let bin = std::fs::read_to_string(project.join("launcher").join("Cargo.toml"))
+    let bin = std::fs::read_to_string(launcher_manifest(project))
         .ok()
         .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
         .and_then(|value| {
@@ -231,7 +234,7 @@ pub(crate) fn cargo_target_dir(env: &dyn Fn(&str) -> Option<String>, base: &Path
 
 /// The `cargo run` invocation for the launcher. `level` is the resolved `--level`.
 fn cargo_command(project: &Path, package: &str, args: &RunArgs, level: Option<&Path>) -> Command {
-    let mut cmd = Command::new("cargo");
+    let mut cmd = regia_core::program::command("cargo");
     cmd.arg("run")
         .args(launcher_build_args(project, package, args.release, args.dev));
     if args.dev {
@@ -353,9 +356,11 @@ fn prepare(args: &RunArgs) -> Result<Prepared> {
         // The game watches the sources it reads itself; this process only cooks.
         config.forward_sources = false;
         let cooker = LiveCooker::spawn(config, tx).context("start the live cooker")?;
+        let console = regia_cli::console::current();
         std::thread::Builder::new()
             .name("regia-run-status".into())
             .spawn(move || {
+                let _console = console.enter();
                 for message in rx {
                     if let ReloadMessage::Status(entry) = message {
                         match entry.outcome {
@@ -384,6 +389,7 @@ fn prepare(args: &RunArgs) -> Result<Prepared> {
         eprintln!("regia run: starting in {}", level.display());
     }
     let mut cmd = cargo_command(&project, &package, args, level.as_deref());
+    regia_platform::build_jobs::limit(&mut cmd, &project);
     with_dev_net_manifest(&mut cmd, net_manifest.as_deref());
     Ok(Prepared {
         project,
@@ -417,7 +423,7 @@ pub fn run_json(args: &RunArgs) -> Result<serde_json::Value> {
     let line = crate::process::command_line(&prepared.cmd);
     tracing::info!("running: {line}");
     prepared.cmd.stdout(crate::json_out::child_stdout());
-    let status = prepared.cmd.status().map_err(|e| {
+    let status = crate::process::status(&mut prepared.cmd).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             anyhow::anyhow!("`cargo` was not found. {CARGO_FIX}")
         } else {
@@ -484,12 +490,11 @@ pub(crate) fn json_result(run: &RunSummary<'_>, exit_code: Option<i32>) -> serde
 mod tests {
     use super::*;
 
-    /// ADR-10616 (a public tester's `regia run` in a quick app said only "no Regia.toml"): a quick
-    /// app and a net_game project are told what to run instead; the launcher templates and plain
-    /// folders get no hint. Every template is generated, so a template change that breaks the rule
-    /// fails here.
+    /// ADR-10616: a quick app is told what to run instead of `regia run`; the other templates and
+    /// plain folders get no hint. Every template is generated, so a template change that breaks the
+    /// rule fails here.
     #[test]
-    fn quick_and_net_game_projects_are_told_what_to_run_instead() {
+    fn a_quick_app_is_told_what_to_run_instead() {
         let parent = regia_test_utils::unique_temp_dir("run-hint");
         for &template in regia_templates::TEMPLATE_IDS {
             let created = regia_cli::new_project::create_with_engine(
@@ -497,6 +502,7 @@ mod tests {
                     name: format!("Hint {template}"),
                     template: template.into(),
                     parent: parent.clone(),
+                    ..Default::default()
                 },
                 "/engine",
             )
@@ -507,18 +513,9 @@ mod tests {
                     let hint = hint.expect("quick hint");
                     assert!(hint.contains("`cargo run`") && hint.contains("quick"), "{hint}");
                 }
-                "net_game" => {
-                    let hint = hint.expect("net_game hint");
-                    let crate_name = &created.crate_name;
-                    assert!(
-                        hint.contains(&format!("cargo run -p {crate_name}_server"))
-                            && hint.contains(&format!("cargo run -p {crate_name}_client")),
-                        "{hint}"
-                    );
-                }
                 _ => assert_eq!(hint, None, "{template}"),
             }
-            if template == "quick" || template == "net_game" {
+            if template == "quick" {
                 let run_args = RunArgs {
                     project: created.root.clone(),
                     ..args(false, false)
@@ -536,6 +533,46 @@ mod tests {
             None,
             "a crate without regia is not a quick app"
         );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// KIF-1300: a net-game project has no `launcher/`; its client crate is what `regia run`,
+    /// `regia setup`'s warm build and its verify run. A quick app (no `Regia.toml`) stays refused, and
+    /// a project with only one of the two crates still reports the missing launcher.
+    #[test]
+    fn kib_project_generated_build_the_net_game_client_is_its_launcher() {
+        let parent = regia_test_utils::unique_temp_dir("run-net-client");
+        let create = |name: &str, template: &str| {
+            regia_cli::new_project::create_with_engine(
+                &regia_cli::new_project::NewProjectRequest {
+                    name: name.into(),
+                    template: template.into(),
+                    parent: parent.clone(),
+                    ..Default::default()
+                },
+                "/engine",
+            )
+            .expect("create")
+        };
+        let net = create("Net Arena", "net_game");
+        let client = format!("{}_client", net.crate_name);
+        assert_eq!(not_runnable_hint(&net.root), None, "`regia run` can run it");
+        assert_eq!(launcher_package(&net.root).expect("package"), client);
+        assert_eq!(launcher_bin_name(&net.root).expect("binary"), client);
+        let line = launcher_build_args(&net.root, &client, false, true);
+        assert_eq!(
+            line[2..],
+            ["-p", client.as_str(), "--features", "regia/dev-assets"],
+            "{line:?}"
+        );
+
+        let quick = create("Quick One", "quick");
+        assert!(not_runnable_hint(&quick.root).is_some());
+        assert!(launcher_package(&quick.root).is_err());
+
+        std::fs::remove_dir_all(net.root.join("server")).expect("remove the server");
+        let error = launcher_package(&net.root).expect_err("a client alone is no net game");
+        assert!(format!("{error:#}").contains("launcher"), "{error:#}");
         let _ = std::fs::remove_dir_all(&parent);
     }
 

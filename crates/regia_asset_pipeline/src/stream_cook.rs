@@ -92,6 +92,22 @@ pub struct AssetCost {
     pub bounds: Option<[[f32; 3]; 2]>,
 }
 
+/// Which proxy a scatter HLOD node cooks (ADR-16415, ADR-16649). Boxes is the default; the others are
+/// opt-in until the owner signs the look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScatterProxyShape {
+    /// Sub-voxel boxes of the cooked `VoxelFarProxy`.
+    #[default]
+    Boxes,
+    /// A smooth triangle skin packed as an ordinary cooked mesh. A node whose skin is empty or
+    /// over the triangle budget stays [`Self::Boxes`].
+    Skin,
+    /// One simplified hull per tree (`regia_render::canopy_crowns::CanopyCrowns`). A node whose
+    /// trees would draw more triangles than its boxes, or make a larger file, stays
+    /// [`Self::Boxes`]; the cook warns `stream_hlod_crowns_over_budget` once for the leaves that do.
+    Crowns,
+}
+
 /// The cook's view of the project's assets. Every guid in a component value that this knows is a
 /// dependency of the cell.
 pub trait StreamAssets {
@@ -131,6 +147,18 @@ pub trait StreamAssets {
         None
     }
 
+    /// BLAKE3 of the file `path` names in the project, when this host can read it. The HLOD mesh
+    /// cache mixes it into an embedded material's key so a same-size texture edit misses.
+    /// Default: unknown, and the key uses the material text only.
+    fn file_digest(&self, _path: &str) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// The image file `path` names, decoded for an embedded material's bake. Default: none.
+    fn bake_image_at(&self, _path: &str) -> Option<Arc<BakeImage>> {
+        None
+    }
+
     /// The platform tag the HLOD atlas textures are compressed for (`android` writes ASTC, other
     /// tags BCn; ADR-2483). Default: the host's.
     fn platform(&self) -> &str {
@@ -149,6 +177,13 @@ pub trait StreamAssets {
     /// to a power of two). Default [`HLOD_SCATTER_VOXEL_RESOLUTION`].
     fn scatter_voxel_resolution(&self) -> u32 {
         HLOD_SCATTER_VOXEL_RESOLUTION
+    }
+
+    /// The scatter proxy to cook. Default [`ScatterProxyShape::Boxes`]. A host that wants the
+    /// canopy skin returns [`ScatterProxyShape::Skin`], and one that wants a hull per tree
+    /// [`ScatterProxyShape::Crowns`]; the cook still falls back per node.
+    fn scatter_proxy_shape(&self) -> ScatterProxyShape {
+        ScatterProxyShape::Boxes
     }
 }
 
@@ -170,6 +205,14 @@ impl StreamAssets for WithScatter<'_> {
 
     fn bake_material(&self, path: &str) -> Option<Arc<BakeMaterial>> {
         self.assets.bake_material(path)
+    }
+
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        self.assets.file_digest(path)
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        self.assets.bake_image_at(path)
     }
 
     fn platform(&self) -> &str {
@@ -199,6 +242,10 @@ impl StreamAssets for WithScatter<'_> {
     fn scatter_voxel_resolution(&self) -> u32 {
         self.resolution
     }
+
+    fn scatter_proxy_shape(&self) -> ScatterProxyShape {
+        self.assets.scatter_proxy_shape()
+    }
 }
 
 /// Another [`StreamAssets`] plus the level's net relevance reach
@@ -217,6 +264,14 @@ impl StreamAssets for WithNetRelevance<'_> {
 
     fn bake_material(&self, path: &str) -> Option<Arc<BakeMaterial>> {
         self.assets.bake_material(path)
+    }
+
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        self.assets.file_digest(path)
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        self.assets.bake_image_at(path)
     }
 
     fn platform(&self) -> &str {
@@ -245,6 +300,10 @@ impl StreamAssets for WithNetRelevance<'_> {
 
     fn scatter_voxel_resolution(&self) -> u32 {
         self.assets.scatter_voxel_resolution()
+    }
+
+    fn scatter_proxy_shape(&self) -> ScatterProxyShape {
+        self.assets.scatter_proxy_shape()
     }
 }
 
@@ -304,6 +363,14 @@ impl StreamAssets for WithNavTerrain<'_> {
         self.assets.bake_material(path)
     }
 
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        self.assets.file_digest(path)
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        self.assets.bake_image_at(path)
+    }
+
     fn platform(&self) -> &str {
         self.assets.platform()
     }
@@ -330,6 +397,10 @@ impl StreamAssets for WithNavTerrain<'_> {
 
     fn scatter_voxel_resolution(&self) -> u32 {
         self.assets.scatter_voxel_resolution()
+    }
+
+    fn scatter_proxy_shape(&self) -> ScatterProxyShape {
+        self.assets.scatter_proxy_shape()
     }
 }
 
@@ -444,9 +515,11 @@ impl CacheAssets {
         }
         #[cfg(test)]
         let _ = self.metadata_calls.fetch_add(1, Ordering::Relaxed);
-        let len = std::fs::metadata(self.cache_dir.join(cooked_file_name(id)))
-            .ok()
-            .map(|meta| meta.len());
+        let len = std::fs::metadata(regia_asset::cook_set::resolve(
+            &self.cache_dir.join(cooked_file_name(id)),
+        ))
+        .ok()
+        .map(|meta| meta.len());
         known.insert(id, len);
         len
     }
@@ -490,9 +563,28 @@ impl CacheAssets {
         image
     }
 
+    /// A project file named by a material path: `path` under the project root, else under
+    /// `assets/`. A path with an empty, `.` or `..` segment is refused.
+    fn project_file(&self, path: &str) -> Option<PathBuf> {
+        if path.is_empty()
+            || path
+                .split(['/', '\\'])
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        let root = self.project_root.as_ref()?;
+        let direct = root.join(path);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let under_assets = root.join("assets").join(path);
+        under_assets.is_file().then_some(under_assets)
+    }
+
     /// Reads and decodes one cooked texture. Callers remember the result, including `None`.
     fn decode_bake_image(&self, id: AssetId) -> Option<Arc<BakeImage>> {
-        let bytes = std::fs::read(self.cache_dir.join(cooked_file_name(id))).ok()?;
+        let bytes = regia_asset::cook_set::read(&self.cache_dir.join(cooked_file_name(id))).ok()?;
         let (_, texture) = regia_asset::load_texture_bytes(&bytes).ok()?;
         let decoded = regia_render::CompressedTexture::from_cooked(&texture)
             .ok()?
@@ -541,7 +633,7 @@ impl StreamAssets for CacheAssets {
             let root = self.project_root.as_deref()?;
             return crate::hlod_atlas::read_graph_bake_material(root, path).map(Arc::new);
         };
-        let bytes = std::fs::read(self.cache_dir.join(cooked_file_name(entry.id))).ok()?;
+        let bytes = regia_asset::cook_set::read(&self.cache_dir.join(cooked_file_name(entry.id))).ok()?;
         let (_, cooked) = regia_asset::load_material_bytes(&bytes).ok()?;
         let base = &cooked.authored.base;
         let state = &cooked.authored.render_state;
@@ -562,6 +654,17 @@ impl StreamAssets for CacheAssets {
         }))
     }
 
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        let bytes = std::fs::read(self.project_file(path)?).ok()?;
+        Some(*blake3::hash(&bytes).as_bytes())
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        let bytes = std::fs::read(self.project_file(path)?).ok()?;
+        let image = image::load_from_memory(&bytes).ok()?.into_rgba8();
+        BakeImage::new(image.width(), image.height(), image.into_raw()).map(Arc::new)
+    }
+
     fn platform(&self) -> &str {
         &self.platform
     }
@@ -580,7 +683,7 @@ impl StreamAssets for CacheAssets {
                 continue;
             }
             // A listed submesh whose file is missing fails the whole soup, as the linear scan did.
-            let file = std::fs::read(self.cache_dir.join(cooked_file_name(entry.id))).ok()?;
+            let file = regia_asset::cook_set::read(&self.cache_dir.join(cooked_file_name(entry.id))).ok()?;
             if let Ok(loaded) = regia_asset::load_mesh_bytes(&file) {
                 out.append(&MeshSoup::from_cpu(&loaded.mesh), &Affine3A::IDENTITY);
             }
@@ -872,22 +975,138 @@ fn entity_mesh(
         return soup;
     }
     let raw = entity.components.get(MeshSource::type_path())?;
-    if let Some(found) = cache.meshes.get(raw.get_ron()) {
+    let source = decode::<MeshSource>(codec, registry, raw.get_ron()).ok();
+    let document = source
+        .as_ref()
+        .and_then(|source| embedded_material_document(entity, &source.material));
+    let key = mesh_cache_key(
+        raw.get_ron(),
+        source.as_ref(),
+        document.as_deref(),
+        cache.bake,
+        assets,
+    );
+    if let Some(found) = cache.meshes.get(&key) {
         return found.clone();
     }
     let bake = cache.bake;
-    let soup = decode::<MeshSource>(codec, registry, raw.get_ron())
-        .ok()
+    let soup = source
         .and_then(|source| {
             let soup = MeshSoup::builtin(&source.mesh).or_else(|| assets.mesh(&source.mesh))?;
-            let material = (bake && !source.material.is_empty())
-                .then(|| assets.bake_material(&source.material))
-                .flatten();
+            let material = if !bake || source.material.is_empty() {
+                None
+            } else if regia_scene::entity_data::is_embedded(&source.material) {
+                document
+                    .as_deref()
+                    .and_then(|text| bake_embedded_material(text, assets))
+            } else {
+                assets.bake_material(&source.material)
+            };
             Some(soup.with_material(material))
         })
         .map(Arc::new);
-    cache.meshes.insert(raw.get_ron().to_owned(), soup.clone());
+    cache.meshes.insert(key, soup.clone());
     soup
+}
+
+/// The asset documents stored on an entity (`regia_scene::entity_data::EmbeddedAssets`).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct EmbeddedAssetsRon {
+    assets: Vec<EmbeddedAssetRon>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct EmbeddedAssetRon {
+    name: String,
+    text: String,
+}
+
+/// The `.material.ron` text an `embedded:<name>` material names on this entity.
+fn embedded_material_document(entity: &SceneEntity, material: &str) -> Option<String> {
+    let name = regia_scene::entity_data::embedded_name(material)?;
+    if !name.ends_with(".material.ron") {
+        return None;
+    }
+    let raw = entity
+        .components
+        .get("regia_scene::entity_data::EmbeddedAssets")?;
+    let parsed: EmbeddedAssetsRon = ron::from_str(raw.get_ron()).ok()?;
+    parsed
+        .assets
+        .into_iter()
+        .find(|asset| asset.name == name)
+        .map(|asset| asset.text)
+}
+
+/// Cache key for one mesh component. An embedded material includes its document and the digest
+/// of each texture path, so a same-size color or texture edit does not reuse another entity's soup.
+fn mesh_cache_key(
+    mesh_ron: &str,
+    source: Option<&MeshSource>,
+    document: Option<&str>,
+    bake: bool,
+    assets: &dyn StreamAssets,
+) -> String {
+    let Some(source) = source else {
+        return mesh_ron.to_owned();
+    };
+    if !bake || !regia_scene::entity_data::is_embedded(&source.material) {
+        return mesh_ron.to_owned();
+    }
+    let mut key = String::from(mesh_ron);
+    key.push('\n');
+    let Some(text) = document else {
+        key.push_str("missing");
+        return key;
+    };
+    key.push_str(text);
+    if let Ok(material) = regia_asset::MaterialAssetRon::from_ron(text.as_bytes()) {
+        let mut paths = Vec::new();
+        for slot in [
+            &material.base.base_color_map,
+            &material.base.normal_map,
+            &material.base.orm_map,
+            &material.base.emissive_map,
+        ] {
+            if let Some(regia_asset::TextureSlot::Path(path)) = slot {
+                paths.push(path.as_str());
+            }
+        }
+        paths.sort_unstable();
+        for path in paths {
+            key.push('\n');
+            key.push_str(path);
+            key.push(' ');
+            if let Some(digest) = assets.file_digest(path) {
+                key.push_str(blake3::Hash::from(digest).to_hex().as_str());
+            }
+        }
+    }
+    key
+}
+
+/// A `BakeMaterial` read from an embedded `.material.ron` document.
+fn bake_embedded_material(text: &str, assets: &dyn StreamAssets) -> Option<Arc<BakeMaterial>> {
+    let material = regia_asset::MaterialAssetRon::from_ron(text.as_bytes()).ok()?;
+    let base = &material.base;
+    let state = &material.render_state;
+    let image = |slot: &Option<regia_asset::TextureSlot>| match slot {
+        Some(regia_asset::TextureSlot::Path(path)) => assets.bake_image_at(path),
+        _ => None,
+    };
+    Some(Arc::new(BakeMaterial {
+        base_color: base.base_color,
+        metallic: base.metallic,
+        roughness: base.roughness,
+        base_color_map: image(&base.base_color_map),
+        normal_map: image(&base.normal_map),
+        orm_map: image(&base.orm_map),
+        orm_packed: base.orm_packed,
+        alpha_cutoff: (state.alpha_mode == regia_asset::AlphaMode::Mask).then_some(state.alpha_cutoff),
+        vertex_color: true,
+    }))
 }
 
 fn entity_info(
@@ -1310,6 +1529,13 @@ fn cell_scene(scene: &SceneFile, entities: Vec<SceneEntity>) -> SceneFile {
 thread_local! {
     /// The world index the running [`cook_partition`] on this thread removes before it writes its
     /// first changed file (ADR-8812). `None` once removed, or outside a cook.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static STALE_INDEX: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1347,7 +1573,7 @@ fn remove_stale_index(writing: &Path) -> Result<(), StreamCookError> {
         let Some(index) = slot.take() else {
             return Ok(());
         };
-        match std::fs::remove_file(&index) {
+        match regia_asset::cook_set::remove(&index) {
             Ok(()) => {
                 tracing::debug!(target: "regia_asset_pipeline", index = %index.display(), "old world index removed before the first changed blob");
                 Ok(())
@@ -1373,7 +1599,7 @@ pub(crate) fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, Stream
         path: path.to_owned(),
         source,
     };
-    if std::fs::read(path).is_ok_and(|old| old == bytes) {
+    if regia_asset::cook_set::read(path).is_ok_and(|old| old == bytes) {
         return Ok(false);
     }
     remove_stale_index(path)?;
@@ -1394,13 +1620,13 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<bool, StreamCookError> {
         path: path.to_owned(),
         source,
     };
-    match std::fs::symlink_metadata(path) {
+    match std::fs::symlink_metadata(regia_asset::cook_set::resolve(path)) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(io(e)),
     }
     remove_stale_index(path)?;
-    match std::fs::remove_file(path) {
+    match regia_asset::cook_set::remove(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(io(e)),
@@ -1419,7 +1645,21 @@ pub(crate) mod test_hooks {
     use std::cell::Cell;
 
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static WRITES: Cell<u64> = const { Cell::new(0) };
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static STOP_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     }
 
@@ -1487,6 +1727,156 @@ struct HlodOutput<'a> {
     platform: &'a str,
     /// The level's scatter by cell (ADR-3253); empty without scatter.
     scatter: &'a scatter::ScatterCells,
+    /// Boxes, or a proxy that falls back to boxes per node (ADR-16415, ADR-16649).
+    proxy_shape: ScatterProxyShape,
+}
+
+/// Inputs for one node's box file and the optional canopy skin or crowns.
+struct ScatterShip<'a> {
+    index: usize,
+    /// Whether the node is a leaf, the level the full trees switch to.
+    leaf: bool,
+    want: ScatterProxyShape,
+    proxy: &'a regia_render::visbuffer::VoxelFarProxy,
+    crowns: &'a [scatter::CrownEllipsoid],
+    grounds: &'a [[f64; 2]],
+    trees: &'a [scatter::ScatterTree],
+    offset: [f64; 3],
+    boxes_id: AssetId,
+    boxes_file: Vec<u8>,
+    level: LevelId,
+    /// Seconds the voxel step took, so the extract can be compared with the 1.5× budget.
+    voxelize_s: f64,
+}
+
+/// The file a scatter node ships: the box proxy, one hull per tree when those draw and weigh no more
+/// than the boxes, or a canopy skin when that skin is inside the triangle budget. A skin larger than
+/// the box file is logged and still shipped; an empty or oversized skin keeps the boxes. A leaf that
+/// keeps boxes in place of crowns adds its reason to `leaves_kept`.
+fn ship_scatter_proxy(
+    job: ScatterShip<'_>,
+    kinds: &mut canopy_crowns::CrownKinds<'_>,
+    leaves_kept: &mut Vec<String>,
+    warnings: &mut Vec<StreamWarning>,
+) -> (AssetId, Vec<u8>, u8, String, &'static str) {
+    use regia_world::hlod_voxels::{
+        HLOD_SCATTER_SHAPE_BOXES, HLOD_SCATTER_SHAPE_CROWNS, HLOD_SCATTER_SHAPE_SKIN,
+        HLOD_VOXEL_PROXY_TYPE_PATH, hlod_crowns_proxy_id, hlod_skin_proxy_id,
+    };
+    let boxes = (
+        job.boxes_id,
+        job.boxes_file,
+        HLOD_SCATTER_SHAPE_BOXES,
+        HLOD_VOXEL_PROXY_TYPE_PATH.to_owned(),
+        "voxels",
+    );
+    match job.want {
+        ScatterProxyShape::Boxes => return boxes,
+        ScatterProxyShape::Skin => {}
+        ScatterProxyShape::Crowns => {
+            let budget = canopy_crowns::CrownBudget {
+                triangles: regia_render::hlod_voxel_mesh(job.proxy).map_or(0, |m| m.indices.len() as u64 / 3),
+                bytes: boxes.1.len(),
+            };
+            let id = hlod_crowns_proxy_id(job.level, job.index as u32);
+            return match kinds
+                .cook(job.trees, job.offset, budget)
+                .and_then(|crowns| canopy_crowns::cooked_crowns_file(id, &crowns))
+            {
+                Ok(bytes) => (
+                    id,
+                    bytes,
+                    HLOD_SCATTER_SHAPE_CROWNS,
+                    regia_render::canopy_crowns::CANOPY_CROWNS_TYPE_PATH.to_owned(),
+                    "crowns",
+                ),
+                Err(reason) => {
+                    // Boxes are what a parent of many trees is expected to keep; a leaf that keeps
+                    // them shows at the switch, so only leaves reach the warning.
+                    tracing::info!(
+                        target: "regia_asset_pipeline",
+                        node = job.index,
+                        leaf = job.leaf,
+                        %reason,
+                        "hlod node keeps its scatter boxes in place of crowns"
+                    );
+                    if job.leaf {
+                        leaves_kept.push(format!("hlod node {}: {reason}", job.index));
+                    }
+                    boxes
+                }
+            };
+        }
+    }
+    let started = std::time::Instant::now();
+    let skin = canopy_skin::extract(job.proxy, job.crowns, job.grounds, job.offset);
+    let extract_s = started.elapsed().as_secs_f64();
+    // Design budget: the extract stays within 1.5× the voxel step. A miss is logged; the node
+    // still ships when the triangle budget holds. Tests do not assert the wall time.
+    let over_time = job.voxelize_s > 0.0 && extract_s > job.voxelize_s * 1.5;
+    tracing::info!(
+        target: "regia_asset_pipeline",
+        node = job.index,
+        voxelize_s = job.voxelize_s,
+        extract_s,
+        over_time,
+        "hlod canopy skin extract"
+    );
+    if over_time {
+        tracing::warn!(
+            target: "regia_asset_pipeline",
+            node = job.index,
+            voxelize_s = job.voxelize_s,
+            extract_s,
+            "hlod canopy skin extract exceeded 1.5 times the voxel step"
+        );
+    }
+    let boxes_len = boxes.1.len();
+    if !skin.within_budget() {
+        warnings.push(StreamWarning {
+            code: "stream_hlod_skin_over_budget",
+            message: format!(
+                "hlod node {}: skin has {} triangles against {} exposed faces (limit {}); keeping boxes",
+                job.index,
+                skin.triangles(),
+                skin.exposed_faces,
+                skin.exposed_faces
+                    .saturating_mul(canopy_skin::SKIN_TRIANGLE_FACTOR)
+            ),
+        });
+        return boxes;
+    }
+    let skin_id = hlod_skin_proxy_id(job.level, job.index as u32);
+    match canopy_skin::cooked_mesh_file(skin_id, &skin) {
+        Ok(bytes) => {
+            if bytes.len() > boxes_len {
+                tracing::warn!(
+                    target: "regia_asset_pipeline",
+                    node = job.index,
+                    skin_bytes = bytes.len(),
+                    boxes_bytes = boxes_len,
+                    "hlod canopy skin is larger than the box proxy it replaces"
+                );
+            }
+            (
+                skin_id,
+                bytes,
+                HLOD_SCATTER_SHAPE_SKIN,
+                "regia_asset::CookedMesh".to_owned(),
+                "skin",
+            )
+        }
+        Err(error) => {
+            warnings.push(StreamWarning {
+                code: "stream_hlod_voxel_failed",
+                message: format!(
+                    "hlod node {}: skin encode failed ({error}); keeping boxes",
+                    job.index
+                ),
+            });
+            boxes
+        }
+    }
 }
 
 /// The HLOD tree of the cells with its proxy meshes (spec 78 § 11.1), the threshold derived from the
@@ -1504,6 +1894,7 @@ fn hlod_index(
         rel_path,
         platform,
         scatter,
+        proxy_shape,
     } = out;
     let Some(hlod) = &partition.settings.hlod else {
         return Ok(None);
@@ -1516,7 +1907,7 @@ fn hlod_index(
     let mut estimated: BTreeMap<CellCoord, u64> = BTreeMap::new();
     // Each scatter leaf's voxel proxy (ADR-3253), cooked before the tree so its bytes go into it,
     // anchored at its cell's center: (proxy, anchor, instances).
-    let mut leaf_voxels: BTreeMap<CellCoord, (regia_render::visbuffer::VoxelFarProxy, [i64; 3], u32)> =
+    let mut leaf_voxels: BTreeMap<CellCoord, (regia_render::visbuffer::VoxelFarProxy, [i64; 3], u32, f64)> =
         BTreeMap::new();
     let space = LargeSpace::new(partition.settings.origin.cell_size_m)
         .map_err(|e| StreamCookError::Settings(format!("origin.cell_size_m: {e}")))?;
@@ -1562,6 +1953,7 @@ fn hlod_index(
                 .map_err(|e| StreamCookError::Scene(format!("cell {coord}: {e}")))?
                 .cell;
             let offset: [f64; 3] = std::array::from_fn(|a| anchor[a] as f64 * space.cell_size());
+            let voxel_started = std::time::Instant::now();
             match scatter::voxelize(
                 &format!("{rel_path}#hlod/cell/{}", coord.label()),
                 &trees.soup,
@@ -1570,8 +1962,9 @@ fn hlod_index(
                 scatter.resolution,
             ) {
                 Ok(proxy) => {
+                    let voxelize_s = voxel_started.elapsed().as_secs_f64();
                     voxel_bytes = proxy.byte_size() as u64;
-                    leaf_voxels.insert(*coord, (proxy, anchor, trees.instances));
+                    leaf_voxels.insert(*coord, (proxy, anchor, trees.instances, voxelize_s));
                 }
                 Err(error) => warnings.push(StreamWarning {
                     code: "stream_hlod_voxel_failed",
@@ -1624,6 +2017,8 @@ fn hlod_index(
         built: 0,
         voxels: None,
     };
+    let mut crowns_kept: Vec<String> = Vec::new();
+    let mut crown_kinds = canopy_crowns::CrownKinds::new(&scatter.meshes, scatter.coverage.as_ref());
     let mut voxel_nodes: Vec<Option<regia_world::hlod_voxels::HlodVoxelNode>> =
         vec![None; tree.nodes().len()];
     // The atlas bake's source surfaces, one per cell, built on first use (ADR-2483).
@@ -1739,10 +2134,21 @@ fn hlod_index(
         // parent voxelizes its leaves' instanced triangles at the same resolution over its own,
         // larger box, so its voxels grow as its mesh proxy coarsens.
         let voxel = match node.cell {
-            Some(cell) => leaf_voxels.remove(&cell),
+            Some(cell) => {
+                let field = scatter
+                    .cells
+                    .get(&cell)
+                    .map(|c| (c.crowns.clone(), c.grounds.clone()));
+                leaf_voxels
+                    .remove(&cell)
+                    .map(|(proxy, anchor, instances, voxelize_s)| {
+                        (proxy, anchor, instances, field.unwrap_or_default(), voxelize_s)
+                    })
+            }
             None => {
                 let under = tree.leaves_under(index as u32);
                 let (soup, instances) = scatter.merged(under.iter());
+                let field = scatter.field_of(under.iter());
                 if instances == 0 {
                     None
                 } else {
@@ -1756,6 +2162,7 @@ fn hlod_index(
                         .map_err(|e| StreamCookError::Scene(format!("hlod node {index}: {e}")))?
                         .cell;
                     let offset: [f64; 3] = std::array::from_fn(|a| anchor[a] as f64 * space.cell_size());
+                    let voxel_started = std::time::Instant::now();
                     match scatter::voxelize(
                         &format!("{rel_path}#hlod/{index}/voxels"),
                         &soup,
@@ -1763,7 +2170,13 @@ fn hlod_index(
                         scatter.coverage.as_ref(),
                         scatter.resolution,
                     ) {
-                        Ok(proxy) => Some((proxy, anchor, instances)),
+                        Ok(proxy) => Some((
+                            proxy,
+                            anchor,
+                            instances,
+                            field,
+                            voxel_started.elapsed().as_secs_f64(),
+                        )),
                         Err(error) => {
                             warnings.push(StreamWarning {
                                 code: "stream_hlod_voxel_failed",
@@ -1777,10 +2190,35 @@ fn hlod_index(
                 }
             }
         };
-        if let Some((proxy, anchor, instances)) = voxel {
-            let id = regia_world::hlod_voxels::hlod_voxel_proxy_id(level, index as u32);
-            let bytes = scatter::cooked_voxel_file(id, &proxy)
+        if let Some((proxy, anchor, instances, field, voxelize_s)) = voxel {
+            let offset: [f64; 3] = std::array::from_fn(|a| anchor[a] as f64 * space.cell_size());
+            let trees = match (proxy_shape, node.cell) {
+                (ScatterProxyShape::Crowns, Some(cell)) => scatter.trees_of([&cell]),
+                (ScatterProxyShape::Crowns, None) => scatter.trees_of(tree.leaves_under(index as u32).iter()),
+                _ => Vec::new(),
+            };
+            let boxes_id = regia_world::hlod_voxels::hlod_voxel_proxy_id(level, index as u32);
+            let boxes_file = scatter::cooked_voxel_file(boxes_id, &proxy)
                 .map_err(|e| StreamCookError::Scene(format!("hlod node {index}: {e}")))?;
+            let (id, bytes, shape, type_path, path_suffix) = ship_scatter_proxy(
+                ScatterShip {
+                    index,
+                    leaf: node.cell.is_some(),
+                    want: proxy_shape,
+                    proxy: &proxy,
+                    crowns: &field.0,
+                    grounds: &field.1,
+                    trees: &trees,
+                    offset,
+                    boxes_id,
+                    boxes_file,
+                    level,
+                    voxelize_s,
+                },
+                &mut crown_kinds,
+                &mut crowns_kept,
+                warnings,
+            );
             if let Some(dir) = cache_dir {
                 write_if_changed(&dir.join(cooked_file_name(id)), &bytes)?;
             }
@@ -1793,14 +2231,24 @@ fn hlod_index(
                 voxels: proxy.voxel_count(0) as u32,
                 voxel_size_m: proxy.levels.first().map_or(1.0, |l| l.voxel_size),
                 bytes: bytes.len() as u64,
+                shape,
             });
             built.manifest.push(ManifestEntry {
-                path: format!("{rel_path}#hlod/{index}/voxels"),
+                path: format!("{rel_path}#hlod/{index}/{path_suffix}"),
                 id,
-                type_path: regia_world::hlod_voxels::HLOD_VOXEL_PROXY_TYPE_PATH.to_owned(),
+                type_path,
             });
         }
         soups.push(soup);
+    }
+    if let Some(first) = crowns_kept.first() {
+        warnings.push(StreamWarning {
+            code: "stream_hlod_crowns_over_budget",
+            message: format!(
+                "{} leaf hlod node(s) keep their scatter boxes in place of crowns; first {first}",
+                crowns_kept.len()
+            ),
+        });
     }
     if voxel_nodes.iter().any(Option::is_some) {
         built.voxels = Some(regia_world::hlod_voxels::HlodVoxels {
@@ -2346,6 +2794,7 @@ pub fn cook_partition(
             rel_path,
             platform: assets.platform(),
             scatter: &scatter_cells,
+            proxy_shape: assets.scatter_proxy_shape(),
         },
         &mut warnings,
     )?;
@@ -2562,6 +3011,8 @@ pub(crate) fn cook_project_levels(
 
 #[cfg(test)]
 mod atlas_tests;
+mod canopy_crowns;
+mod canopy_skin;
 pub mod scatter;
 #[cfg(test)]
 mod scatter_tests;

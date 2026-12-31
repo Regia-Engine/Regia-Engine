@@ -5,6 +5,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use regia_core::user_config;
+
 /// Overrides the user config base (the folder that holds `log-sharing.txt`).
 pub const CONFIG_DIR_ENV: &str = "REGIA_CONFIG_DIR";
 
@@ -19,25 +21,44 @@ pub const LOG_DIRS_ENV: &str = "REGIA_LOG_SHARING_DIRS";
 
 /// The user's Regia config folder: `REGIA_CONFIG_DIR`, then `REGIA_EDITOR_CONFIG_DIR`, then
 /// `%APPDATA%\regia` on Windows and `$XDG_CONFIG_HOME/regia` or `~/.config/regia` elsewhere (the
-/// editor's `user_config_dir`). `None` when none of those is known: sharing then stays off.
+/// editor's `user_config_dir`). `None` when none of those is known, or when the one that counts names a
+/// network or device path (ADR-16830): sharing then stays off, and nothing is written. A cargo
+/// test process with neither override set uses its own temporary folder
+/// ([`regia_core::user_config::test_harness_config_dir`]), never the user's.
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
-    config_dir_from(|key| std::env::var_os(key), cfg!(windows))
+    let env = |key: &str| std::env::var_os(key);
+    let overridden = [CONFIG_DIR_ENV, EDITOR_CONFIG_DIR_ENV]
+        .iter()
+        .any(|key| env(key).is_some_and(|value| !value.is_empty()));
+    match regia_core::user_config::test_harness_config_dir() {
+        Some(dir) if !overridden => Some(dir),
+        _ => config_dir_from(env, cfg!(windows)),
+    }
 }
 
 /// [`config_dir`] over an explicit environment lookup (tests). A set but empty variable counts as unset.
 #[must_use]
 pub fn config_dir_from(env: impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
-    let env = |key: &str| env(key).filter(|value| !value.is_empty()).map(PathBuf::from);
-    if let Some(dir) = env(CONFIG_DIR_ENV).or_else(|| env(EDITOR_CONFIG_DIR_ENV)) {
-        return Some(dir);
-    }
-    let base = if windows {
-        env("APPDATA").or_else(|| env("USERPROFILE"))
-    } else {
-        env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|home| home.join(".config")))
+    // The first variable that is set decides. A refused one ends the search: the consent in another
+    // folder may be another answer.
+    let first = |keys: &[&'static str]| {
+        keys.iter()
+            .find_map(|key| Some((*key, env(key).filter(|value| !value.is_empty())?)))
     };
-    base.map(|base| base.join("regia"))
+    if let Some((key, dir)) = first(&[CONFIG_DIR_ENV, EDITOR_CONFIG_DIR_ENV]) {
+        return user_config::local(key, dir).ok();
+    }
+    let (key, base) = first(if windows {
+        &["APPDATA", "USERPROFILE"]
+    } else {
+        &["XDG_CONFIG_HOME", "HOME"]
+    })?;
+    let base = user_config::local(key, base).ok()?;
+    Some(match key {
+        "HOME" => base.join(".config").join("regia"),
+        _ => base.join("regia"),
+    })
 }
 
 /// The folder that holds the outbox and `sent.txt`: `REGIA_LOG_RELAY_DIR`, else

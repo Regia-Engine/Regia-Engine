@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "ui/frame_win.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 811,
+        params_hash: "b3:80719257bfc4de7ca9a1390634c8f7e6399504bb656b68044e5267eb2538acd6",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:68f6795049bc885437b507eb735b0c0d0f919e664a6067661acb1a69176d44d7",
+)

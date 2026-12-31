@@ -178,7 +178,7 @@ pub fn ensure_pins_loaded(world: &mut World) {
         ..Default::default()
     };
     if let Some(path) = pins_path(world) {
-        match std::fs::read_to_string(&path) {
+        match regia_agent::confined_fs::read_to_string(&path) {
             Ok(text) => match parse_pins(&text) {
                 Ok(file) => pins.pins = file.pins,
                 Err(err) => {
@@ -412,7 +412,8 @@ struct PinnedWindowPlace {
 
 /// Where each pinned Inspector's OS window is, by entity: remembered while the window is closed
 /// or inside the editor window, so it reopens where it was, at the size it had. View state: not
-/// on the undo stack, not saved with the layout.
+/// on the undo stack. The editor layout (version 5) saves the rectangle, the OS-window flag and
+/// whether the window is open.
 #[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct PinnedWindowPlaces {
     places: BTreeMap<u64, PinnedWindowPlace>,
@@ -543,6 +544,63 @@ impl PinnedWindowPlaces {
         place
     }
 
+    /// Layout records for the remembered rectangles, in entity-id order, at most
+    /// [`REMEMBERED_PLACES`] written records.
+    ///
+    /// A place with no finite positive rectangle is skipped, and the walk stops once that many
+    /// records are written, so a higher entity id can be left out. Forgetting drops the least
+    /// recently used closed place while the map is over the cap, and leaves the map alone when
+    /// every remaining place is still open.
+    ///
+    /// A place with no finite positive rectangle is skipped. The id is `guid:<32 hex>` when the
+    /// entity has a guid, otherwise `bits:<u64>`. `open` is true only while that entity's pinned
+    /// window is open, so remembering a rectangle does not reopen a closed window.
+    pub(crate) fn saved_layout(&self, world: &World) -> Vec<crate::editor_layout::SavedPinnedInspector> {
+        let (open_bits, os_bits) = world
+            .get_resource::<PinnedInspectors>()
+            .map(|pinned| {
+                (
+                    pinned
+                        .windows
+                        .iter()
+                        .map(|entity| entity.to_bits())
+                        .collect::<Vec<_>>(),
+                    pinned
+                        .os_windows(true)
+                        .into_iter()
+                        .map(Entity::to_bits)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (bits, place) in &self.places {
+            let Some(rect) = place.rect else {
+                continue;
+            };
+            if !rect.iter().copied().all(f32::is_finite) || rect[2] <= 0.0 || rect[3] <= 0.0 {
+                continue;
+            }
+            let id = label_for_bits(world, *bits);
+            let is_open = open_bits.contains(bits);
+            let is_os = if is_open {
+                os_bits.contains(bits)
+            } else {
+                place.announced.is_some()
+            };
+            out.push(crate::editor_layout::SavedPinnedInspector {
+                id,
+                rect,
+                os_window: is_os,
+                open: is_open,
+            });
+            if out.len() == REMEMBERED_PLACES {
+                break;
+            }
+        }
+        out
+    }
+
     /// Forgets the least recently used closed places past [`REMEMBERED_PLACES`].
     fn forget_oldest(&mut self) {
         while self.places.len() > REMEMBERED_PLACES {
@@ -558,6 +616,89 @@ impl PinnedWindowPlaces {
             self.places.remove(&bits);
         }
     }
+}
+
+/// Replaces remembered places with `records`, keeping the main window rectangle.
+///
+/// Non-finite or non-positive rectangles are skipped. `open` reopens a live entity of that id.
+/// An id of `bits:<u64>` is stored even when no entity has those bits.
+pub(crate) fn apply_saved_places(world: &mut World, records: &[crate::editor_layout::SavedPinnedInspector]) {
+    let main_inner = world
+        .get_resource::<PinnedWindowPlaces>()
+        .and_then(|places| places.main_inner);
+    let mut places = PinnedWindowPlaces {
+        main_inner,
+        ..PinnedWindowPlaces::default()
+    };
+    let mut reopen = Vec::new();
+    for record in records.iter().take(REMEMBERED_PLACES) {
+        if !record.rect.iter().copied().all(f32::is_finite) || record.rect[2] <= 0.0 || record.rect[3] <= 0.0
+        {
+            continue;
+        }
+        let Some(bits) = bits_of_saved_id(world, &record.id) else {
+            continue;
+        };
+        let used = places.tick();
+        places.places.insert(
+            bits,
+            PinnedWindowPlace {
+                rect: Some(sized(record.rect)),
+                announced: None,
+                seen: None,
+                used,
+            },
+        );
+        if record.open {
+            reopen.push((bits, record.os_window));
+        }
+    }
+    world.insert_resource(places);
+    for (bits, os_window) in reopen {
+        let Some(entity) = entity_for_bits(world, bits) else {
+            continue;
+        };
+        open_pinned(world, entity);
+        let _ = set_os_window(world, entity, os_window);
+    }
+}
+
+fn label_for_bits(world: &World, bits: u64) -> String {
+    let entities: Vec<Entity> = world.iter_entities().map(|entity| entity.id()).collect();
+    for entity in entities {
+        if entity.to_bits() != bits {
+            continue;
+        }
+        if let Some(text) = crate::panel_instances::locked_text(world, entity) {
+            return text;
+        }
+        break;
+    }
+    format!("bits:{bits}")
+}
+
+fn entity_for_bits(world: &World, bits: u64) -> Option<Entity> {
+    world
+        .iter_entities()
+        .map(|entity| entity.id())
+        .find(|entity| entity.to_bits() == bits)
+}
+
+fn bits_of_saved_id(world: &World, id: &str) -> Option<u64> {
+    if let Some(rest) = id.strip_prefix("bits:") {
+        return rest.parse().ok();
+    }
+    let hex = id.strip_prefix("guid:")?;
+    let guid: regia_core::id::Guid = hex.parse().ok()?;
+    let entities: Vec<Entity> = world.iter_entities().map(|entity| entity.id()).collect();
+    entities
+        .into_iter()
+        .find(|entity| {
+            world
+                .get::<regia_scene::prelude::EntityGuid>(*entity)
+                .is_some_and(|id| id.0 == guid)
+        })
+        .map(Entity::to_bits)
 }
 
 /// `rect` with its size raised to [`OS_WINDOW_MIN_SIZE`].
@@ -721,6 +862,7 @@ pub fn announce_os_windows(ctx: &egui::Context, world: &mut World) {
         if let Some(icon) = crate::app_icon::egui_icon() {
             builder = builder.with_icon(icon);
         }
+        let builder = crate::os_windows::tool_window(builder);
         ctx.show_viewport_deferred(viewport_id(entity), builder, |_, _| {});
     }
 }
@@ -1413,9 +1555,7 @@ mod tests {
             let dir = regia_test_utils::unique_temp_dir("inspector-pins-unreadable");
             std::fs::write(dir.join(PINS_FILE), text).expect("write");
             let mut world = World::new();
-            world.insert_resource(EditorConfigPaths {
-                dir: Some(dir.clone()),
-            });
+            world.insert_resource(EditorConfigPaths::at(dir.clone()));
             let err = set_pin(&mut world, "a::Lamp", "intensity", true).expect_err("refused");
             assert!(err.contains("left untouched"), "{err}");
             assert!(world.resource::<InspectorPins>().unreadable.is_some());
@@ -1612,6 +1752,97 @@ mod tests {
         assert_eq!(places.rect(many[4]), None);
         assert!(places.rect(many[5]).is_some());
         assert!(places.rect(*many.last().expect("many")).is_some());
+    }
+
+    /// KIF-1982: a remembered rectangle that sat on a monitor this session does not have is
+    /// pulled onto the main window's monitor, not replaced by the cascade.
+    #[test]
+    fn kib_editor_layout_state_pinned_inspector_missing_monitor_uses_the_saved_rect() {
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        let mut places = PinnedWindowPlaces {
+            main_inner: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        places.set_rect(entity, [5000.0, 5000.0, 400.0, 300.0]);
+        let records = places.saved_layout(&world);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].id.starts_with("bits:"), "{}", records[0].id);
+        world.insert_resource(PinnedWindowPlaces::default());
+        apply_saved_places(&mut world, &records);
+        world
+            .get_resource_mut::<PinnedWindowPlaces>()
+            .expect("places")
+            .main_inner = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(800.0, 600.0),
+        ));
+        let announced = world
+            .get_resource_mut::<PinnedWindowPlaces>()
+            .expect("places")
+            .place(entity, 0, 1.0, &[[0, 0, 800, 600]]);
+        assert_eq!(announced, Some([400.0, 300.0, 400.0, 300.0]));
+        assert_ne!(
+            announced,
+            Some([96.0, 28.0, 360.0, 520.0]),
+            "a saved rectangle must not fall back to the cascade"
+        );
+    }
+
+    /// KIF-1982, KIF-1983, KIF-1984: open OS windows, open in-editor windows and closed remembered
+    /// places round-trip through saved layout records without reopening closed windows.
+    #[test]
+    fn kib_editor_layout_state_pinned_inspector_round_trips_open_and_inside_state() {
+        let mut world = World::new();
+        let os_ent = world
+            .spawn(regia_scene::prelude::EntityGuid(regia_core::id::Guid::from_u128(
+                0x11,
+            )))
+            .id();
+        let inside_ent = world
+            .spawn(regia_scene::prelude::EntityGuid(regia_core::id::Guid::from_u128(
+                0x22,
+            )))
+            .id();
+        let closed_ent = world
+            .spawn(regia_scene::prelude::EntityGuid(regia_core::id::Guid::from_u128(
+                0x33,
+            )))
+            .id();
+
+        open_pinned(&mut world, os_ent);
+        open_pinned(&mut world, inside_ent);
+        assert!(set_os_window(&mut world, inside_ent, false));
+
+        let mut places = PinnedWindowPlaces::default();
+        places.set_rect(os_ent, [10.0, 20.0, 380.0, 420.0]);
+        places.set_rect(inside_ent, [50.0, 60.0, 320.0, 280.0]);
+        places.set_rect(closed_ent, [90.0, 100.0, 300.0, 260.0]);
+        let records = places.saved_layout(&world);
+        assert_eq!(records.len(), 3);
+
+        // Fresh session with the same entities (by guid) and no open pinned windows.
+        world.insert_resource(PinnedInspectors::default());
+        world.insert_resource(PinnedWindowPlaces::default());
+        apply_saved_places(&mut world, &records);
+
+        let pinned = world.resource::<PinnedInspectors>();
+        assert!(pinned.is_os_window(os_ent, true), "OS window stays an OS window");
+        assert!(
+            pinned.windows.contains(&inside_ent) && !pinned.is_os_window(inside_ent, true),
+            "in-editor pinned window reopens inside the editor window"
+        );
+        assert!(
+            !pinned.windows.contains(&closed_ent),
+            "open: false remembers the rectangle without reopening the window"
+        );
+        let restored = world.resource::<PinnedWindowPlaces>();
+        assert_eq!(restored.rect(os_ent), Some([10.0, 20.0, 380.0, 420.0]));
+        assert_eq!(restored.rect(inside_ent), Some([50.0, 60.0, 320.0, 280.0]));
+        assert_eq!(restored.rect(closed_ent), Some([90.0, 100.0, 300.0, 260.0]));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! [`WindowOverlay::insert_shared`]. Layers draw in ascending order; the UI is order
 //! [`WindowOverlay::UI_ORDER`].
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use regia_app::prelude::*;
@@ -96,6 +97,65 @@ pub trait OverlayDraw: Send {
         let _ = (is_primary, target);
         self.draw_for_window(window, device, encoder, view, format, width, height);
     }
+
+    /// When true, this layer always receives the window view. The default is false: if a virtual
+    /// target redirect is set, the layer draws into that target instead, at the redirect's size.
+    /// The sprite pass and its letterbox blit return true so the window blit is not redirected
+    /// into itself.
+    fn draws_on_window(&self) -> bool {
+        false
+    }
+}
+
+/// A color target later overlay layers should draw into, instead of the window.
+///
+/// The 2D pass sets this when UI is drawn into the virtual pixel target. The recorder clones it
+/// and drops the cell before `draw`, because that draw may replace the redirect.
+#[derive(Clone)]
+pub struct OverlayRedirect {
+    /// The virtual color view.
+    pub view: Arc<wgpu::TextureView>,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// The view's format. A mismatch with the window keeps the window view.
+    pub format: wgpu::TextureFormat,
+}
+
+thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    static OVERLAY_REDIRECT: RefCell<Option<OverlayRedirect>> = const { RefCell::new(None) };
+}
+
+/// Points later overlay layers at `redirect` until [`clear_overlay_redirect`].
+pub fn set_overlay_redirect(redirect: OverlayRedirect) {
+    OVERLAY_REDIRECT.with(|cell| *cell.borrow_mut() = Some(redirect));
+}
+
+/// Drops the virtual-target redirect. Later layers draw into the window.
+pub fn clear_overlay_redirect() {
+    OVERLAY_REDIRECT.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn cloned_redirect() -> Option<OverlayRedirect> {
+    OVERLAY_REDIRECT.with(|cell| cell.borrow().clone())
+}
+
+/// Pixel size UI layout should use when the 2D pass draws UI into the virtual target.
+///
+/// `size` of `None` keeps the window size. Layout reads this in `PreUpdate`; the overlay redirect
+/// is only known later, at draw time.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct VirtualUiPixels {
+    /// Virtual width and height, or `None` to follow the window.
+    pub size: Option<[u32; 2]>,
 }
 
 /// A shared overlay pass.
@@ -267,6 +327,22 @@ fn record_overlay_filtered_for_window(
             tracing::warn!(target: "regia_render", "overlay {} lock poisoned; skipping it", layer.name);
             continue;
         };
+        // Clone the redirect and drop the cell before `draw`: the sprite pass sets the redirect
+        // from inside its own draw, and a borrowed cell would deadlock that write.
+        let redirected = if draw.draws_on_window() {
+            None
+        } else {
+            cloned_redirect().filter(|redirect| redirect.format == format)
+        };
+        let (width, height) = match redirected.as_ref() {
+            Some(redirect) => (redirect.width, redirect.height),
+            None => (width, height),
+        };
+        let redirected_view = redirected.as_ref().map(|redirect| redirect.view.as_ref());
+        let view = redirected_view.unwrap_or(view);
+        // `target` is always the texture behind `view`: the window's has another size, and the
+        // virtual image is not in it yet.
+        let target = redirected_view.map(wgpu::TextureView::texture).or(target);
         match window {
             Some((window_id, is_primary)) => draw.draw_for_window_with_target(
                 window_id, is_primary, device, encoder, view, target, format, width, height,
@@ -486,6 +562,128 @@ mod tests {
                 Call::DrawForWindowWithTarget(win_b, false, false),
                 Call::Draw,
             ]
+        );
+    }
+
+    /// A layer that draws into the virtual target reads the frame so far from that target. The
+    /// window's texture has another size and does not hold the virtual image yet.
+    #[test]
+    fn a_redirected_layer_reads_the_target_it_draws_into() {
+        use crate::draw2d_windows::Draw2dWindowId;
+
+        /// The size of the texture a layer may read, and of the target it draws into.
+        type Sizes = ([u32; 2], [u32; 2]);
+        /// Notes the [`Sizes`] of each draw; the flag keeps the layer on the window.
+        struct Reader(Arc<Mutex<Vec<Sizes>>>, bool);
+        impl OverlayDraw for Reader {
+            fn draw(
+                &mut self,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                _: wgpu::TextureFormat,
+                _: u32,
+                _: u32,
+            ) {
+                panic!("the texture behind the view is known");
+            }
+
+            fn draw_with_target(
+                &mut self,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                view: &wgpu::TextureView,
+                target: &wgpu::Texture,
+                _: wgpu::TextureFormat,
+                width: u32,
+                height: u32,
+            ) {
+                assert_eq!(view.texture(), target, "the texture behind the view");
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(([target.width(), target.height()], [width, height]));
+            }
+
+            fn draw_for_window_with_target(
+                &mut self,
+                _: Draw2dWindowId,
+                _: bool,
+                device: &RenderDevice,
+                encoder: &mut wgpu::CommandEncoder,
+                view: &wgpu::TextureView,
+                target: Option<&wgpu::Texture>,
+                format: wgpu::TextureFormat,
+                width: u32,
+                height: u32,
+            ) {
+                let target = target.expect("the texture behind the view is known");
+                self.draw_with_target(device, encoder, view, target, format, width, height);
+            }
+
+            fn draws_on_window(&self) -> bool {
+                self.1
+            }
+        }
+
+        let device = crate::test_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let texture = |width, height| {
+            device.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("overlay redirect test"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let (window, screen) = (texture(64, 32), texture(16, 8));
+        let window_view = window.create_view(&wgpu::TextureViewDescriptor::default());
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let mut overlay = WindowOverlay::default();
+        overlay.insert(-10, "sprites", Box::new(Reader(sizes.clone(), true)));
+        overlay.set(Box::new(Reader(sizes.clone(), false)));
+        set_overlay_redirect(OverlayRedirect {
+            view: Arc::new(screen.create_view(&wgpu::TextureViewDescriptor::default())),
+            width: 16,
+            height: 8,
+            format,
+        });
+        let mut encoder = device.device.create_command_encoder(&Default::default());
+        record_overlay_for_window(
+            &overlay,
+            Draw2dWindowId::from_raw(7),
+            true,
+            &device,
+            &mut encoder,
+            Some(&window),
+            &window_view,
+            format,
+            64,
+            32,
+        );
+        record_overlay_on(
+            &overlay,
+            &device,
+            &mut encoder,
+            Some(&window),
+            &window_view,
+            format,
+            64,
+            32,
+        );
+        clear_overlay_redirect();
+        let (on_window, on_screen) = (([64, 32], [64, 32]), ([16, 8], [16, 8]));
+        assert_eq!(
+            *sizes.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            [on_window, on_screen, on_window, on_screen]
         );
     }
 }

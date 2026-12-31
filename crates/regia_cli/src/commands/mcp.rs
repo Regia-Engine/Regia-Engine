@@ -12,6 +12,11 @@
 //! The tool list is generated from the protocol's own schema table (`regia_agent::schema`),
 //! so `agent.hello`, `agent.schema` and MCP can never drift apart. MCP resources (§ 3.8)
 //! forward to the matching protocol methods.
+//!
+//! The listing is short by default (ADR-16775): a one-line summary, the names and types of the
+//! parameters and the MCP `readOnlyHint`. `agent.describe_tool` answers one full entry, and
+//! `--full-schemas` lists them all. An old name of a method can be called and is not listed. A
+//! reply longer than `--max-reply-bytes` is cut into parts that `reply_page` reads (`mcp_reply`).
 
 use std::future::Future;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -24,18 +29,21 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use regia_agent::client::{Client, ClientError};
-use regia_agent::schema;
+use regia_agent::protocol::RpcError;
+use regia_agent::{schema, tool_list};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
         ListResourcesResult, ListToolsResult, ReadResourceRequestParams, ReadResourceResponse, Resource,
-        ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, Tool,
+        ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::{MaybeSendFuture, RequestContext},
 };
 use serde_json::{Value, json};
 use tokio::task;
+
+use super::mcp_reply::{Cap, PageError, ReplyStore};
 
 /// The default of `--editor-timeout`: a cold editor on a loaded machine opens a device and its asset
 /// database first.
@@ -100,6 +108,14 @@ pub struct McpArgs {
     /// call_tool and the always-on essentials.
     #[arg(long)]
     pub compact: bool,
+    /// List every tool with its full description and parameter schema. The default entry is a
+    /// one-line summary and the parameters' names and types; describe_tool answers the full one.
+    #[arg(long)]
+    pub full_schemas: bool,
+    /// Most bytes of text in one tool reply (default 65536, at least 4096). A longer reply says
+    /// that it was capped, and reply_page reads the rest.
+    #[arg(long, value_name = "BYTES")]
+    pub max_reply_bytes: Option<usize>,
 }
 
 /// The helpers of `regia mcp`.
@@ -121,6 +137,34 @@ pub struct McpTokenArgs {
     pub url: bool,
 }
 
+/// Arguments of `regia agent --stdio`: the same stdio server as `regia mcp`, with no HTTP
+/// listener and no editor (`headless` stays false, so this alias opens no window).
+///
+/// Every field of [`McpArgs`] is set here. A new field fails to compile until this function
+/// names it, so the alias cannot grow a listener or a window by default.
+pub fn stdio_alias_args() -> McpArgs {
+    McpArgs {
+        command: None,
+        project: PathBuf::from("."),
+        attach: false,
+        headless: false,
+        no_gpu: false,
+        editor_bin: None,
+        editor_timeout: DEFAULT_EDITOR_TIMEOUT_SECS,
+        http: None,
+        allow_remote: false,
+        allow_origins: Vec::new(),
+        http_max_body: regia_agent::mcp_http::DEFAULT_MAX_BODY_BYTES,
+        token_file: None,
+        toolsets: None,
+        tool_prefix: None,
+        max_protocol_version: None,
+        compact: false,
+        full_schemas: false,
+        max_reply_bytes: None,
+    }
+}
+
 /// Runs `regia mcp` as an async fn, returning after the MCP server loop ends.
 pub async fn run(args: &McpArgs) -> Result<()> {
     if let Some(McpCommand::Token(token)) = &args.command {
@@ -136,15 +180,24 @@ pub async fn run(args: &McpArgs) -> Result<()> {
     let editor = if args.headless && !args.attach {
         let args = args.clone();
         let project = project_dir.clone();
-        task::spawn_blocking(move || ManagedEditor::ensure(&args, &project))
-            .await
-            .map_err(|e| anyhow::anyhow!("task join error: {e}"))??
+        let console = regia_cli::console::current();
+        task::spawn_blocking(move || {
+            let _console = console.enter();
+            ManagedEditor::ensure(&args, &project)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("task join error: {e}"))??
     } else {
         None
     };
     let result = serve(args, project_dir).await;
     if let Some(editor) = editor {
-        let _ = task::spawn_blocking(move || drop(editor)).await;
+        let console = regia_cli::console::current();
+        let _ = task::spawn_blocking(move || {
+            let _console = console.enter();
+            drop(editor);
+        })
+        .await;
     }
     result
 }
@@ -163,6 +216,12 @@ async fn serve(args: &McpArgs, project_dir: PathBuf) -> Result<()> {
     }
     if args.compact {
         settings.compact = true;
+    }
+    if args.full_schemas {
+        settings.full_schemas = true;
+    }
+    if args.max_reply_bytes.is_some() {
+        settings.max_reply_bytes = args.max_reply_bytes;
     }
     validate_settings(&settings)?;
     if let Some(bind) = args.http {
@@ -194,7 +253,7 @@ async fn serve(args: &McpArgs, project_dir: PathBuf) -> Result<()> {
 
 /// Writes one line to stderr. Never panics: the client that reads it may be gone.
 fn note(text: &str) {
-    let _ = writeln!(std::io::stderr(), "regia mcp: {text}");
+    let _ = writeln!(regia_cli::console::stderr(), "regia mcp: {text}");
 }
 
 /// A running editor this adapter started. Dropping it ends the editor.
@@ -209,7 +268,9 @@ struct ManagedEditor {
 impl ManagedEditor {
     /// Attaches when an app of `project` answers (`Ok(None)`), else starts a headless editor.
     fn ensure(args: &McpArgs, project: &Path) -> Result<Option<Self>> {
-        if Client::connect_project(project).is_ok() {
+        regia_agent::endpoint::read_assistant_token(&regia_agent::endpoint::agent_dir(project))
+            .context("No assistant credential; run regia setup connect before starting MCP")?;
+        if Client::connect_assistant(project).is_ok() {
             note("a running app answers; attaching to it");
             return Ok(None);
         }
@@ -229,6 +290,12 @@ impl ManagedEditor {
             no_gpu: args.no_gpu,
             game: None,
             exit_after_frames: None,
+            play_on_start: false,
+            exit_after_play_frames: None,
+            timing_stamp: None,
+            timing_cold: false,
+            render_job: None,
+            level: None,
             editor_bin: None,
         };
         let mut argv = super::editor::editor_argv(&editor_args, project);
@@ -388,8 +455,21 @@ fn tools() -> Vec<Tool> {
                 unreachable!("schema params are always an object");
             };
             Tool::new(method.tool, method.description, map.clone())
+                .with_annotations(ToolAnnotations::new().read_only(method.read_only()))
         })
         .collect()
+}
+
+/// `tool` with a one-line summary and the names, types and enum values of its parameters. The
+/// tools a client needs to read a full entry keep theirs.
+fn short_tool(mut tool: Tool) -> Tool {
+    if !tool_list::FULL_ENTRY_TOOLS.contains(&tool.name.as_ref()) {
+        tool.description = tool
+            .description
+            .map(|text| tool_list::short_summary(&text).into());
+        tool.input_schema = Arc::new(tool_list::short_schema(&tool.input_schema));
+    }
+    tool
 }
 
 /// The attached app's own methods (the editor's `editor.*`, ADR-5628) as MCP tools, read from
@@ -423,20 +503,41 @@ fn host_tools(schema_table: &Value) -> Vec<(Tool, String)> {
                     map
                 }
             };
+            // An app older than the mark states the two facts the mark is made of.
+            let read_only = entry["read_only"]
+                .as_bool()
+                .unwrap_or(entry["mutating"] == json!(false) && entry["permission"] == json!("read"));
             Some((
-                Tool::new(tool.to_string(), description.to_string(), params),
+                Tool::new(tool.to_string(), description.to_string(), params)
+                    .with_annotations(ToolAnnotations::new().read_only(read_only)),
                 name.to_string(),
             ))
         })
         .collect()
 }
 
-/// Asks the attached app for its `agent.schema` table and returns its host tools; no app, or an
-/// app that refuses the call, has none (the built-in tools still work without an app).
-fn fetch_host_tools(conn: &Mutex<AppConnection>) -> Option<Vec<(Tool, String)>> {
+/// The old names in the attached app's schema table, each with the JSON-RPC method it calls. A
+/// built-in tool's name is never an old name.
+fn host_aliases(schema_table: &Value) -> Vec<(String, String)> {
+    let entries = schema_table["methods"].as_array().into_iter().flatten();
+    entries
+        .filter_map(|entry| Some((entry["name"].as_str()?, entry["aliases"].as_array()?)))
+        .flat_map(|(name, aliases)| {
+            aliases
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|alias| schema::method_by_tool(alias).is_none())
+                .map(move |alias| (alias.to_string(), name.to_string()))
+        })
+        .collect()
+}
+
+/// Asks the attached app for its `agent.schema` table; no app, or an app that refuses the call,
+/// has none (the built-in tools still work without an app).
+fn fetch_host_table(conn: &Mutex<AppConnection>) -> Option<Value> {
     let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
     match guard.call("agent.schema", &json!({})) {
-        Ok(table) => Some(host_tools(&table)),
+        Ok(table) => Some(table),
         Err(failure) => {
             tracing::debug!(target: "regia_mcp", "no host tools: {}", failure.message());
             None
@@ -444,13 +545,76 @@ fn fetch_host_tools(conn: &Mutex<AppConnection>) -> Option<Vec<(Tool, String)>> 
     }
 }
 
-/// Tools whose result carries a PNG under this key answer with an image content block.
-fn png_key_of_tool(tool: &str) -> Option<&'static str> {
-    match tool {
-        "screenshot" | "capture_sequence" | "contact_sheet" => Some("png_base64"),
-        "compare_images" => Some("diff_png_base64"),
-        _ => None,
+/// The MCP content for a successful tool call. Image tools, and `call_tool` of an image tool,
+/// become an image block plus a caption. A retired or unknown image target is an error. Any other
+/// result is JSON text within `cap`, whose rest stays in `replies` for `reply_page`.
+fn tool_success_blocks(
+    tool_name: &str,
+    arguments: &Value,
+    call_result: &Value,
+    replies: &mut ReplyStore,
+    cap: &Cap,
+) -> Result<Vec<ContentBlock>, String> {
+    match regia_agent::mcp_content::image_content_blocks(tool_name, Some(arguments), call_result) {
+        regia_agent::mcp_content::ImageContent::NotImage => {
+            Ok(text_content(replies.json_blocks(call_result, cap)))
+        }
+        regia_agent::mcp_content::ImageContent::Blocks(blocks) => content_blocks_from_json(&blocks),
+        regia_agent::mcp_content::ImageContent::Refused { code, message } => {
+            Err(format!("{code}: {message}"))
+        }
     }
+}
+
+/// The images inside a `steps` result, in step order, and the result with each image's base64
+/// replaced by `"<image N>"` (its index among the image blocks) so the text block stays small.
+/// A step result carries an image under `jpeg_base64`, `png_base64` or `diff_png_base64`.
+fn split_step_images(result: &Value) -> (Vec<(String, &'static str)>, Value) {
+    let mut images = Vec::new();
+    let mut text = result.clone();
+    let Some(steps) = text.get_mut("results").and_then(Value::as_array_mut) else {
+        return (images, text);
+    };
+    for step in steps {
+        let Some(inner) = step.get_mut("result").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (key, mime) in [
+            ("jpeg_base64", "image/jpeg"),
+            ("png_base64", "image/png"),
+            ("diff_png_base64", "image/png"),
+        ] {
+            if let Some(Value::String(b64)) = inner.get_mut(key) {
+                let label = format!("<image {}>", images.len());
+                images.push((std::mem::replace(b64, label), mime));
+            }
+        }
+    }
+    (images, text)
+}
+
+fn content_blocks_from_json(blocks: &[Value]) -> Result<Vec<ContentBlock>, String> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("image") => {
+                let Some(data) = block.get("data").and_then(Value::as_str) else {
+                    return Err("image block has no data".to_string());
+                };
+                let mime = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                out.push(ContentBlock::image(data, mime));
+            }
+            Some("text") => {
+                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                out.push(ContentBlock::text(text));
+            }
+            _ => return Err("image proxy returned an unknown content block".to_string()),
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +648,15 @@ const RESOURCES: &[StaticResource] = &[
         method: "project.info",
         params: Value::Null,
         field: None,
+    },
+    StaticResource {
+        uri: "regia://project/brief",
+        name: "project/brief",
+        description: "The project brief.md text. Empty when the file is missing.",
+        mime_type: "text/markdown",
+        method: "project.brief",
+        params: Value::Null,
+        field: Some("text"),
     },
     StaticResource {
         uri: "regia://scene/current",
@@ -528,6 +701,8 @@ struct TemplatedResource {
     method: &'static str,
     /// Which parameter of that method the path suffix fills.
     param: &'static str,
+    /// Which result field to serve as the text (the whole result when `None`).
+    field: Option<&'static str>,
 }
 
 /// The templated resources of `regia://` (specs/23 § 3.8).
@@ -539,6 +714,7 @@ const TEMPLATES: &[TemplatedResource] = &[
         description: "JSON Schema, docs and an example of one reflected type.",
         method: "types.describe",
         param: "type",
+        field: None,
     },
     TemplatedResource {
         template: "regia://assets/{id}",
@@ -547,6 +723,7 @@ const TEMPLATES: &[TemplatedResource] = &[
         description: "Manifest entry and load state of one asset (path or id).",
         method: "assets.describe",
         param: "asset",
+        field: None,
     },
     TemplatedResource {
         template: "regia://guide/{topic}",
@@ -555,22 +732,63 @@ const TEMPLATES: &[TemplatedResource] = &[
         description: "One bundled agent-guide topic.",
         method: "agent.guide",
         param: "topic",
+        field: None,
+    },
+    TemplatedResource {
+        template: "regia://documents/{id}",
+        prefix: "documents",
+        name: "documents",
+        description: "The text of one document open in the editor, unsaved edits included. resources/list has \
+            the open ones; an id stays with its document until the editor closes.",
+        method: "editor.document_read",
+        param: "id",
+        field: Some("text"),
     },
 ];
+
+/// The open documents as resources, from an `editor.documents` result. A row without an id is left
+/// out.
+fn document_resources(result: &Value) -> Vec<Resource> {
+    let text = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+    result
+        .get("documents")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = text(row, "id")?;
+            let kind = text(row, "kind").unwrap_or_else(|| "document".to_owned());
+            let label = text(row, "label").unwrap_or_else(|| id.clone());
+            let mut description = format!("Open in the editor: {kind}");
+            if let Some(path) = text(row, "path") {
+                description.push_str(", ");
+                description.push_str(&path);
+            }
+            if row.get("dirty").and_then(Value::as_bool) == Some(true) {
+                description.push_str(", with unsaved edits");
+            }
+            Some(
+                Resource::new(format!("regia://documents/{id}"), label)
+                    .with_description(description)
+                    .with_mime_type("text/plain"),
+            )
+        })
+        .collect()
+}
 
 // ---------------------------------------------------------------------------
 // Shared state: lazy connection to the running app
 // ---------------------------------------------------------------------------
 
 /// Holds the lazily connected client and the project directory.
-struct AppConnection {
+pub(crate) struct AppConnection {
     project_dir: PathBuf,
     /// `None` until a tool call connects, and again after a connection failure.
     client: Option<Client>,
 }
 
 /// Why a tool call failed. Every variant becomes a tool error the calling model can read.
-enum CallFailure {
+pub(crate) enum CallFailure {
     /// No app advertised an endpoint, or connecting failed.
     NoApp(String),
     /// The app answered with a protocol error (bad parameters, unknown entity, …).
@@ -603,10 +821,10 @@ impl AppConnection {
 
     /// Calls `method`. A broken connection is re-established once per call (the app may have been
     /// restarted); protocol errors are returned as they are, without retrying.
-    fn call(&mut self, method: &str, params: &Value) -> Result<Value, CallFailure> {
+    pub(crate) fn call(&mut self, method: &str, params: &Value) -> Result<Value, CallFailure> {
         for attempt in 0..2 {
             if self.client.is_none() {
-                match Client::connect_project(&self.project_dir) {
+                match Client::connect_assistant(&self.project_dir) {
                     Ok(c) => self.client = Some(c),
                     Err(e) => return Err(CallFailure::NoApp(e.to_string())),
                 }
@@ -659,6 +877,10 @@ pub struct McpServer {
     conn: Arc<Mutex<AppConnection>>,
     /// The attached app's host tools (tool name → JSON-RPC method) from its last `agent.schema`.
     host: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    /// The long replies of this session that `reply_page` reads.
+    replies: Arc<Mutex<ReplyStore>>,
+    /// Log and diagnostics subscriptions (specs/23 § 3.7).
+    diag: Arc<super::mcp_diag::DiagHub>,
 }
 
 impl McpServer {
@@ -674,23 +896,90 @@ impl McpServer {
             settings,
             conn: Arc::new(Mutex::new(AppConnection::new(project_dir))),
             host: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            replies: Arc::new(Mutex::new(ReplyStore::default())),
+            diag: Arc::new(super::mcp_diag::DiagHub::new()),
         }
     }
 }
 
+impl McpServer {
+    /// The reply cap of this session, with the words that name its paging tool.
+    fn cap(&self) -> Cap {
+        let prefix = &self.settings.tool_prefix;
+        let how = if self.settings.compact {
+            format!("{prefix}call_tool with name \"reply_page\" and params {{reply, offset: next_offset}}")
+        } else {
+            format!("{prefix}reply_page with this reply and offset = next_offset")
+        };
+        Cap {
+            max_bytes: self
+                .settings
+                .max_reply_bytes
+                .unwrap_or(regia_agent::toolsets::DEFAULT_MAX_REPLY_BYTES),
+            next: format!("call {how} for the next part; the method does not run again"),
+        }
+    }
+}
+
+/// The tool a call really runs: `call_tool` answers as its target does, so a screenshot stays an
+/// image. Answers the target's tool name and parameters.
+fn carried<'a>(tool: &'a str, params: &'a Value) -> (&'a str, &'a Value) {
+    let target = (tool == "call_tool")
+        .then(|| params["name"].as_str())
+        .flatten()
+        .and_then(|name| schema::method_by_tool(name).or_else(|| schema::method(name)));
+    target.map_or((tool, params), |method| (method.tool, &params["params"]))
+}
+
+/// `reply_page { reply, offset? }`, answered from this session's kept replies.
+fn reply_page(params: &Value, replies: &ReplyStore, cap: &Cap) -> Result<CallToolResult, McpError> {
+    let refused = |error: RpcError| McpError::invalid_params(error.message, error.data);
+    if let Some(method) = schema::method("agent.reply_page") {
+        method.check_keys(params).map_err(refused)?;
+    }
+    let reply = params["reply"]
+        .as_str()
+        .ok_or_else(|| refused(RpcError::invalid_params("reply must be the id of a capped reply")))?;
+    let bad_offset = || {
+        refused(RpcError::invalid_params(
+            "offset must be the next_offset of a part of this reply",
+        ))
+    };
+    let offset = match &params["offset"] {
+        Value::Null => 0,
+        value => value.as_u64().ok_or_else(bad_offset)?,
+    };
+    match replies.page(reply, offset, cap) {
+        Ok(blocks) => Ok(CallToolResult::success(text_content(blocks))),
+        Err(PageError::BadOffset) => Err(bad_offset()),
+        Err(PageError::UnknownReply) => Ok(CallToolResult::error(vec![ContentBlock::text(
+            "no kept reply has this id [F0003] — only the last few long replies are kept; call the method again",
+        )])),
+    }
+}
+
+fn text_content(blocks: Vec<String>) -> Vec<ContentBlock> {
+    blocks.into_iter().map(ContentBlock::text).collect()
+}
+
 /// Re-reads the attached app's host tools into `host` and returns them; `None` (and `host`
-/// unchanged) when no app answers.
+/// unchanged) when no app answers. The old names of its methods go into `host` alone, so they can
+/// be called and are not listed.
 fn refresh_host_tools(
     conn: &Mutex<AppConnection>,
     host: &Mutex<std::collections::BTreeMap<String, String>>,
 ) -> Option<Vec<Tool>> {
-    let found = fetch_host_tools(conn)?;
+    let table = fetch_host_table(conn)?;
+    let found = host_tools(&table);
     let mut map = host.lock().unwrap_or_else(PoisonError::into_inner);
     map.clear();
     let mut tools = Vec::with_capacity(found.len());
     for (tool, method) in found {
         map.insert(tool.name.to_string(), method);
         tools.push(tool);
+    }
+    for (alias, method) in host_aliases(&table) {
+        map.entry(alias).or_insert(method);
     }
     Some(tools)
 }
@@ -702,6 +991,11 @@ fn validate_settings(settings: &regia_agent::toolsets::McpSettings) -> Result<()
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
         "tool prefix must use ASCII letters, digits, _, - or ."
+    );
+    let min = regia_agent::toolsets::MIN_MAX_REPLY_BYTES;
+    anyhow::ensure!(
+        settings.max_reply_bytes.is_none_or(|bytes| bytes >= min),
+        "max reply bytes must be at least {min}"
     );
     if let Some(version) = &settings.max_protocol_version {
         anyhow::ensure!(
@@ -736,6 +1030,7 @@ impl ServerHandler for McpServer {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<rmcp::model::InitializeResult, McpError>> + MaybeSendFuture + '_ {
         context.peer.set_peer_info(request.clone());
+        self.diag.note_peer(context.peer.clone());
         let result = if self
             .settings
             .max_protocol_version
@@ -755,11 +1050,22 @@ impl ServerHandler for McpServer {
     }
 
     fn get_info(&self) -> ServerConfig {
+        let prefix = &self.settings.tool_prefix;
+        let entries = if self.settings.full_schemas || self.settings.compact {
+            String::new()
+        } else {
+            format!(
+                "tools/list gives a summary and the parameter names of each tool: {prefix}describe_tool answers one \
+                 tool's full description, parameters, errors and limits, and {prefix}find_tool searches by text, \
+                 toolset, tag and read_only (`--full-schemas` lists everything in full). "
+            )
+        };
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
                 .enable_resources()
+                .enable_resources_subscribe()
                 .build(),
         )
         .with_instructions(format!(
@@ -767,8 +1073,10 @@ impl ServerHandler for McpServer {
              (`regia mcp --headless` starts a headless editor when none answers). Call agent.hello (tool: {prefix}hello) to \
              see protocol version and capabilities; agent.schema/guide describe every method. \
              Long operations answer a job id ({prefix}job_status polls it); {prefix}review_propose stages file \
-             changes for the owner's review.",
+             changes for the owner's review. {entries}A reply longer than {max_bytes} bytes is capped: its \
+             first text block says so and how to read the rest.",
             prefix = self.settings.tool_prefix,
+            max_bytes = self.cap().max_bytes,
         ))
         .with_server_info(Implementation::new("regia-mcp", env!("CARGO_PKG_VERSION")))
     }
@@ -834,6 +1142,8 @@ impl ServerHandler for McpServer {
             if self.settings.compact {
                 // Compact mode (ADR-15305): keep only the three tools plus the always-on essentials.
                 tools.retain(|tool| regia_agent::toolsets::compact_keeps(&tool.name));
+            } else if !self.settings.full_schemas {
+                tools = tools.into_iter().map(short_tool).collect();
             }
             for tool in &mut tools {
                 tool.name = format!("{prefix}{}", tool.name).into();
@@ -853,7 +1163,7 @@ impl ServerHandler for McpServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListResourcesResult, McpError>> + MaybeSendFuture + '_ {
-        let resources: Vec<Resource> = RESOURCES
+        let mut resources: Vec<Resource> = RESOURCES
             .iter()
             .map(|r| {
                 Resource::new(r.uri, r.name)
@@ -861,7 +1171,27 @@ impl ServerHandler for McpServer {
                     .with_mime_type(r.mime_type)
             })
             .collect();
-        async move { Ok(ListResourcesResult::with_all_items(resources)) }
+        resources.push(
+            Resource::new(regia_agent::diag_push::DIAGNOSTICS_LATEST_URI, "diagnostics/latest")
+                .with_description(
+                    "Latest editor, Lua and build diagnostics. Subscribe for a notification when an error changes.",
+                )
+                .with_mime_type("application/json"),
+        );
+        let conn = self.conn.clone();
+        async move {
+            // A game without the editor has no `editor.documents`, and there may be no app at all:
+            // the fixed resources are listed either way.
+            let open = task::spawn_blocking(move || {
+                let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.call("editor.documents", &json!({}))
+            })
+            .await;
+            if let Ok(Ok(result)) = open {
+                resources.extend(document_resources(&result));
+            }
+            Ok(ListResourcesResult::with_all_items(resources))
+        }
     }
 
     fn list_resource_templates(
@@ -889,6 +1219,26 @@ impl ServerHandler for McpServer {
         let conn = self.conn.clone();
         let uri = request.uri.clone();
         async move {
+            if regia_agent::diag_push::parse_push_resource(&uri)
+                == Some(regia_agent::diag_push::PushResource::Diagnostics)
+            {
+                let conn_fetch = conn.clone();
+                let joined = task::spawn_blocking(move || fetch_push_bodies(&conn_fetch)).await;
+                let diagnostics = match joined {
+                    Ok((_, diagnostics)) => diagnostics,
+                    Err(join_err) => {
+                        return Err(McpError::internal_error(
+                            format!("task join error: {join_err}"),
+                            None,
+                        ));
+                    }
+                };
+                let text =
+                    serde_json::to_string_pretty(&diagnostics).unwrap_or_else(|_| format!("{diagnostics:?}"));
+                return Ok(ReadResourceResponse::Complete(
+                    rmcp::model::ReadResourceResult::new(vec![ResourceContents::text(text, uri)]),
+                ));
+            }
             let Some((method, params, field)) = resource_call_for(&uri) else {
                 return Err(McpError::resource_not_found(
                     format!("no regia:// resource {uri} (see resources/list)"),
@@ -931,6 +1281,88 @@ impl ServerHandler for McpServer {
         }
     }
 
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        let mut filter = rmcp::model::SubscriptionFilter::default();
+        filter.resource_subscriptions = Some(vec![
+            regia_agent::diag_push::LOGS_RECENT_URI.to_string(),
+            regia_agent::diag_push::DIAGNOSTICS_LATEST_URI.to_string(),
+        ]);
+        Some(filter)
+    }
+
+    fn listen(
+        &self,
+        context: rmcp::service::SubscriptionContext,
+    ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_ {
+        let diag = self.diag.clone();
+        let conn = self.conn.clone();
+        let uris = context
+            .accepted()
+            .resource_subscriptions
+            .clone()
+            .unwrap_or_default();
+        for uri in &uris {
+            let _ = diag.subscribe(uri);
+        }
+        let sink = context.sink().clone();
+        let sink_key = format!("{:?}", sink.id());
+        diag.add_sink(sink_key.clone(), sink);
+        ensure_diag_poller(diag.clone(), conn);
+        async move {
+            context.cancelled().await;
+            diag.remove_sink(&sink_key);
+            for uri in &uris {
+                let _ = diag.unsubscribe(uri);
+            }
+            Ok(())
+        }
+    }
+
+    // specs/23 § 3.7 names resources/subscribe. rmcp 3.9 deprecates the trait method in favor of
+    // subscriptions/listen; both are implemented (ADR-16399).
+    #[allow(deprecated)]
+    fn subscribe(
+        &self,
+        request: rmcp::model::SubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_ {
+        let diag = self.diag.clone();
+        let conn = self.conn.clone();
+        async move {
+            diag.subscribe(&request.uri).map_err(|_| {
+                McpError::resource_not_found(
+                    format!(
+                        "cannot subscribe to {} (subscribable: {} and {})",
+                        request.uri,
+                        regia_agent::diag_push::LOGS_RECENT_URI,
+                        regia_agent::diag_push::DIAGNOSTICS_LATEST_URI
+                    ),
+                    None,
+                )
+            })?;
+            ensure_diag_poller(diag, conn);
+            Ok(())
+        }
+    }
+
+    #[allow(deprecated)]
+    fn unsubscribe(
+        &self,
+        request: rmcp::model::UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_ {
+        let diag = self.diag.clone();
+        async move {
+            diag.unsubscribe(&request.uri).map_err(|_| {
+                McpError::resource_not_found(format!("cannot unsubscribe from {}", request.uri), None)
+            })?;
+            Ok(())
+        }
+    }
+
     fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -943,14 +1375,33 @@ impl ServerHandler for McpServer {
             .strip_prefix(&self.settings.tool_prefix)
             .map(str::to_string);
         let selection = self.selection.clone();
+        let replies = self.replies.clone();
+        let cap = self.cap();
         let arguments = request.arguments.clone();
         async move {
             let Some(tool_name) = tool_name else {
                 return Err(McpError::method_not_found::<rmcp::model::CallToolRequestMethod>());
             };
             let params: Value = arguments.map(Value::Object).unwrap_or(Value::Null);
+            let image_arguments = params.clone();
             let lookup = tool_name.clone();
+            // `call_tool` checks its own envelope in the app, so only a well-formed one is a page.
+            let (shape, shape_params) = carried(&tool_name, &params);
+            if shape == "reply_page" {
+                let replies = replies.lock().unwrap_or_else(PoisonError::into_inner);
+                return reply_page(shape_params, &replies, &cap).map(CallToolResponse::Complete);
+            }
+            let shape = shape.to_string();
+            let texts = |text: String| {
+                let mut replies = replies.lock().unwrap_or_else(PoisonError::into_inner);
+                text_content(replies.text_blocks(text, &cap))
+            };
             if lookup == "toolsets" || lookup == "find_methods" {
+                if let Some(method) = schema::method_by_tool(&lookup) {
+                    method
+                        .check_keys(&params)
+                        .map_err(|e| McpError::invalid_params(e.message, e.data))?;
+                }
                 let conn = conn.clone();
                 let table = task::spawn_blocking(move || {
                     let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
@@ -974,9 +1425,9 @@ impl ServerHandler for McpServer {
                 let table = match table {
                     Ok(table) => table,
                     Err(failure) => {
-                        return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                            ContentBlock::text(failure.message()),
-                        ])));
+                        return Ok(CallToolResponse::Complete(CallToolResult::error(texts(
+                            failure.message(),
+                        ))));
                     }
                 };
                 let result = if lookup == "toolsets" {
@@ -1016,16 +1467,19 @@ impl ServerHandler for McpServer {
                     };
                     json!({"methods": regia_agent::toolsets::find_methods(&table, query, limit)})
                 };
-                return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                    ContentBlock::text(result.to_string()),
-                ])));
+                return Ok(CallToolResponse::Complete(CallToolResult::success(texts(
+                    result.to_string(),
+                ))));
             }
             // The protocol client is blocking: run it off the async runtime.
             let joined = task::spawn_blocking(move || {
                 // A built-in tool, else one of the attached app's host tools (read again once
                 // when the name is not known yet: a client may call without listing first).
-                let method = match schema::method_by_tool(&lookup) {
-                    Some(m) => m.name.to_string(),
+                let built_in = schema::method_by_tool(&lookup)
+                    .map(|method| method.name)
+                    .or_else(|| schema::alias_target(&lookup));
+                let method = match built_in {
+                    Some(name) => name.to_string(),
                     None => {
                         let known = host
                             .lock()
@@ -1074,9 +1528,9 @@ impl ServerHandler for McpServer {
             let call_result = match joined {
                 Ok(Ok(value)) => value,
                 Ok(Err(failure)) => {
-                    return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                        ContentBlock::text(failure.message()),
-                    ])));
+                    return Ok(CallToolResponse::Complete(CallToolResult::error(texts(
+                        failure.message(),
+                    ))));
                 }
                 Err(join_err) => {
                     return Err(McpError::internal_error(
@@ -1086,44 +1540,81 @@ impl ServerHandler for McpServer {
                 }
             };
 
-            // Image tools answer with an image content block plus a short caption.
-            if let Some(key) = png_key_of_tool(&tool_name)
-                && let Some(b64) = call_result.get(key).and_then(Value::as_str)
-            {
-                let width = call_result.get("width").and_then(Value::as_u64).unwrap_or(0);
-                let height = call_result.get("height").and_then(Value::as_u64).unwrap_or(0);
-                let mut blocks = vec![ContentBlock::image(b64, "image/png")];
-                let caption = match tool_name.as_str() {
-                    "screenshot" => format!("Screenshot: {width}x{height}"),
-                    "capture_sequence" => format!(
-                        "Sequence strip: {} frames, {width}x{height}",
-                        call_result.get("frames").and_then(Value::as_u64).unwrap_or(0)
-                    ),
-                    "contact_sheet" => format!(
-                        "Contact sheet: {} views, {width}x{height}",
-                        call_result.get("angles").and_then(Value::as_u64).unwrap_or(0)
-                    ),
-                    "compare_images" => format!(
-                        "SSIM {}, max channel diff {} (difference image; {width}x{height})",
-                        call_result.get("ssim").and_then(Value::as_f64).unwrap_or(1.0),
-                        call_result
-                            .get("max_channel_diff")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                    ),
-                    other => other.to_string(),
+            // A step list answers with each step's image, then the list result as text; a list
+            // that stopped at a failing step is a tool error.
+            if shape == "steps" {
+                let (images, stripped) = split_step_images(&call_result);
+                let mut blocks: Vec<ContentBlock> = images
+                    .into_iter()
+                    .map(|(b64, mime)| ContentBlock::image(b64, mime))
+                    .collect();
+                let mut replies = replies.lock().unwrap_or_else(PoisonError::into_inner);
+                blocks.extend(text_content(replies.json_blocks(&stripped, &cap)));
+                let failed = call_result.get("ok").and_then(Value::as_bool) == Some(false);
+                let result = if failed {
+                    CallToolResult::error(blocks)
+                } else {
+                    CallToolResult::success(blocks)
                 };
-                blocks.push(ContentBlock::text(caption));
-                return Ok(CallToolResponse::Complete(CallToolResult::success(blocks)));
+                return Ok(CallToolResponse::Complete(result));
             }
 
-            let text =
-                serde_json::to_string_pretty(&call_result).unwrap_or_else(|_| format!("{call_result:?}"));
-            Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                ContentBlock::text(text),
-            ])))
+            let mut replies = replies.lock().unwrap_or_else(PoisonError::into_inner);
+            match tool_success_blocks(&tool_name, &image_arguments, &call_result, &mut replies, &cap) {
+                Ok(blocks) => Ok(CallToolResponse::Complete(CallToolResult::success(blocks))),
+                Err(message) => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(message),
+                ]))),
+            }
         }
     }
+}
+
+/// Logs and the composed diagnostics document. A method the app does not serve becomes a null
+/// section, so polling still returns a document.
+pub(crate) fn fetch_push_bodies(conn: &Mutex<AppConnection>) -> (Value, Value) {
+    let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+    let logs = guard.call("logs.read", &Value::Null).unwrap_or(Value::Null);
+    let editor = guard.call("editor.diagnostics", &json!({})).ok();
+    let lua = guard.call("lua.errors", &json!({})).ok();
+    let code = guard.call("editor.code_status", &json!({})).ok();
+    let build = code.as_ref().map(|value| {
+        json!({
+            "diagnostics": value.get("diagnostics").cloned().unwrap_or_else(|| json!([]))
+        })
+    });
+    let diagnostics =
+        regia_agent::diag_push::compose_diagnostics(editor.as_ref(), lua.as_ref(), build.as_ref());
+    (logs, diagnostics)
+}
+
+/// One background poll per hub. The quiet window is the hub clock, so tests of the watch do not
+/// sleep. The task holds neither the hub nor the connection between polls, so it ends with its
+/// session, and it asks the app for nothing while no client is subscribed.
+fn ensure_diag_poller(diag: Arc<super::mcp_diag::DiagHub>, conn: Arc<Mutex<AppConnection>>) {
+    if !diag.start_poller() {
+        return;
+    }
+    let (diag, conn) = (Arc::downgrade(&diag), Arc::downgrade(&conn));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let (Some(diag), Some(conn)) = (diag.upgrade(), conn.upgrade()) else {
+                return;
+            };
+            if !diag.has_subscribers() {
+                continue;
+            }
+            let Ok((logs, diagnostics)) = task::spawn_blocking(move || fetch_push_bodies(&conn)).await else {
+                continue;
+            };
+            let now_ms = diag.now_ms();
+            let uris = diag.observe_bodies(&logs, &diagnostics, now_ms);
+            if !uris.is_empty() {
+                diag.fanout(&uris).await;
+            }
+        }
+    });
 }
 
 /// The resource URI scheme from before the rename (ADR-1388, ADR-1421): read for one release,
@@ -1159,7 +1650,7 @@ fn resource_call_for(uri: &str) -> Option<(String, Value, Option<&'static str>)>
         if template.prefix == prefix {
             let mut params = json!({});
             params[template.param] = json!(argument);
-            return Some((template.method.to_string(), params, None));
+            return Some((template.method.to_string(), params, template.field));
         }
     }
     None
@@ -1168,8 +1659,11 @@ fn resource_call_for(uri: &str) -> Option<(String, Value, Option<&'static str>)>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regia_agent::protocol::{Endpoint, Response, RpcError};
+    use regia_agent::protocol::{Endpoint, Response};
     use regia_agent::schema::MethodSchema;
+
+    /// The editor's methods, which are registered by the editor and not in [`schema::METHODS`].
+    const EDITOR_METHODS: &str = include_str!("../../../../docs/api-snapshots/editor-agent-methods.txt");
 
     /// A protocol error reaches the model as a readable message, without a reconnect or retry.
     #[test]
@@ -1186,6 +1680,8 @@ mod tests {
             app: "test".into(),
         };
         regia_agent::endpoint::write(&agent_dir, &endpoint, &token).expect("endpoint");
+        regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+            .expect("assistant fixture credential");
         let inbox = server.inbox.clone();
         let answered = std::thread::spawn(move || {
             let mut n = 0;
@@ -1208,6 +1704,77 @@ mod tests {
         );
         drop(conn);
         assert_eq!(answered.join().unwrap_or(0), 1, "exactly one request, no retry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The poller belongs to its server: when the session's hub and connection are dropped it ends,
+    /// and with nobody subscribed it leaves the app alone.
+    #[test]
+    fn the_diagnostics_poller_ends_with_its_session_and_polls_only_for_subscribers() {
+        let token = "t0ken".to_string();
+        let server = regia_agent::server::start(token.clone()).expect("server");
+        let dir = regia_test_utils::unique_temp_dir("mcp-poller");
+        let agent_dir = regia_agent::endpoint::agent_dir(&dir);
+        let endpoint = Endpoint {
+            url: format!("ws://{}", server.addr),
+            pid: 1,
+            protocol: "0.2".into(),
+            token_file: agent_dir.join("token").display().to_string(),
+            app: "test".into(),
+        };
+        regia_agent::endpoint::write(&agent_dir, &endpoint, &token).expect("endpoint");
+        regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+            .expect("assistant fixture credential");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inbox = server.inbox.clone();
+        let counted = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            while let Ok(inbound) = inbox.recv_timeout(Duration::from_secs(10)) {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let id = inbound.request.id.clone().unwrap_or(Value::Null);
+                let _ = inbound
+                    .reply
+                    .send(Response::err(id, RpcError::not_found("none", "none")));
+            }
+        });
+        let served = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let hub = Arc::new(super::super::mcp_diag::DiagHub::new());
+            let conn = Arc::new(Mutex::new(AppConnection::new(dir.clone())));
+            let uri = regia_agent::diag_push::LOGS_RECENT_URI;
+            hub.subscribe(uri).expect("subscribe");
+            ensure_diag_poller(Arc::clone(&hub), Arc::clone(&conn));
+            let wait = async |done: &dyn Fn() -> bool| {
+                for _ in 0..200 {
+                    if done() {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                false
+            };
+            assert!(wait(&|| served() > 0).await, "a subscriber is polled for");
+
+            hub.unsubscribe(uri).expect("unsubscribe");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let idle = served();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(served(), idle, "nobody is subscribed");
+            hub.subscribe(uri).expect("subscribe again");
+            assert!(wait(&|| served() > idle).await, "polling goes on");
+
+            let (weak_hub, weak_conn) = (Arc::downgrade(&hub), Arc::downgrade(&conn));
+            drop((hub, conn));
+            assert!(
+                wait(&|| weak_hub.strong_count() == 0 && weak_conn.strong_count() == 0).await,
+                "the poller lets the session go"
+            );
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1325,10 +1892,134 @@ mod tests {
 
     #[test]
     fn image_tools_carry_a_png_key() {
+        use regia_agent::mcp_content::png_key_of_tool;
         assert_eq!(png_key_of_tool("screenshot"), Some("png_base64"));
         assert_eq!(png_key_of_tool("compare_images"), Some("diff_png_base64"));
         assert_eq!(png_key_of_tool("hello"), None);
         assert_eq!(png_key_of_tool("telemetry_screenshot_mark"), None);
+        assert_eq!(png_key_of_tool("call_tool"), None);
+    }
+
+    /// `call_tool` of an image tool is an image content block. An unknown target that carries a
+    /// PNG field is refused, and a known non-image tool stays JSON text.
+    #[test]
+    fn kib_agent_discovery_contracts_call_tool_image_wire() {
+        let wire = |tool: &str, arguments: &Value, result: &Value| {
+            let cap = Cap {
+                max_bytes: regia_agent::toolsets::DEFAULT_MAX_REPLY_BYTES,
+                next: String::new(),
+            };
+            tool_success_blocks(tool, arguments, result, &mut ReplyStore::default(), &cap)
+        };
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let result = json!({"png_base64": png, "width": 1, "height": 1});
+        let blocks = wire("call_tool", &json!({"name": "screenshot"}), &result).expect("image wire");
+        assert!(
+            blocks.iter().any(|block| matches!(block, ContentBlock::Image(_))),
+            "call_tool screenshot is an image block: {blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text(text) if text.text.contains("Screenshot"))),
+            "caption names the screenshot: {blocks:?}"
+        );
+        let refused = wire("call_tool", &json!({"name": "no_such_tool"}), &result);
+        let message = refused.expect_err("unknown image target");
+        assert!(message.contains("unknown_method"), "{message}");
+        let retired = wire("call_tool", &json!({"name": "agent.lifecycle_retired"}), &result);
+        let message = retired.expect_err("retired image target");
+        assert!(message.contains("retired_method"), "{message}");
+        let hello = wire("call_tool", &json!({"name": "hello"}), &json!({"ok": true})).expect("text");
+        assert!(
+            hello.iter().all(|block| matches!(block, ContentBlock::Text(_))),
+            "a known non-image tool stays text: {hello:?}"
+        );
+        let saved =
+            wire("call_tool", &json!({"name": "save_level"}), &json!({"ok": true})).expect("editor json");
+        assert!(
+            saved.iter().all(|block| matches!(block, ContentBlock::Text(_))),
+            "an editor host tool stays text: {saved:?}"
+        );
+    }
+
+    #[test]
+    fn a_jpeg_screenshot_answers_an_image_jpeg_block() {
+        use regia_agent::mcp_content::{image_of_result, screenshot_caption};
+        let png = json!({ "width": 4, "height": 2, "mime": "image/png", "png_base64": "iVBO" });
+        assert_eq!(image_of_result("screenshot", &png), Some(("iVBO", "image/png")));
+        assert_eq!(screenshot_caption(&png, 4, 2), "Screenshot: 4x2");
+        let jpeg = json!({
+            "width": 1024, "height": 576, "mime": "image/jpeg", "jpeg_base64": "/9j/",
+            "scaled_from": [1920, 1080],
+        });
+        assert_eq!(image_of_result("screenshot", &jpeg), Some(("/9j/", "image/jpeg")));
+        assert_eq!(
+            screenshot_caption(&jpeg, 1024, 576),
+            "Screenshot: 1024x576 JPEG (scaled from 1920x1080)"
+        );
+        // Only image tools answer image blocks.
+        assert_eq!(image_of_result("hello", &jpeg), None);
+        assert_eq!(image_of_result("screenshot", &json!({ "width": 1 })), None);
+    }
+
+    #[test]
+    fn call_tool_answers_in_the_shape_of_its_target() {
+        use regia_agent::mcp_content::image_of_result;
+        let direct = json!({ "name": "screenshot", "params": { "width": 4 } });
+        assert_eq!(
+            carried("call_tool", &direct),
+            ("screenshot", &json!({ "width": 4 }))
+        );
+        // A target may be named by its method name too.
+        let by_method = json!({ "name": "agent.steps", "params": { "steps": [] } });
+        assert_eq!(
+            carried("call_tool", &by_method),
+            ("steps", &json!({ "steps": [] }))
+        );
+        let png = json!({ "width": 4, "height": 2, "mime": "image/png", "png_base64": "iVBO" });
+        let (shape, _) = carried("call_tool", &direct);
+        assert_eq!(image_of_result(shape, &png), Some(("iVBO", "image/png")));
+        // A name no built-in method has, and any other tool, answers as it is.
+        let unknown = json!({ "name": "no_such_tool", "params": {} });
+        assert_eq!(carried("call_tool", &unknown), ("call_tool", &unknown));
+        assert_eq!(carried("hello", &direct), ("hello", &direct));
+    }
+
+    #[test]
+    fn a_step_list_answers_its_images_and_a_small_text_block() {
+        let result = json!({
+            "ok": true, "completed": 3, "failed_step": null, "permission": "play",
+            "results": [
+                { "step": 0, "method": "play.pause", "result": { "paused": true, "frame": 7 } },
+                { "step": 1, "method": "seeing.screenshot",
+                  "result": { "width": 64, "height": 48, "mime": "image/jpeg", "jpeg_base64": "/9j/" } },
+                { "step": 2, "method": "seeing.screenshot",
+                  "result": { "width": 64, "height": 48, "mime": "image/png", "png_base64": "iVBO" } },
+            ],
+        });
+        let (images, text) = split_step_images(&result);
+        assert_eq!(
+            images,
+            [
+                ("/9j/".to_string(), "image/jpeg"),
+                ("iVBO".to_string(), "image/png")
+            ]
+        );
+        assert_eq!(text["results"][1]["result"]["jpeg_base64"], "<image 0>");
+        assert_eq!(text["results"][2]["result"]["png_base64"], "<image 1>");
+        assert_eq!(text["results"][0], result["results"][0]);
+        // A failed step carries an error, not a result, and adds no image.
+        let failed = json!({
+            "ok": false, "completed": 1, "failed_step": 1,
+            "results": [
+                { "step": 0, "method": "play.pause", "result": { "paused": true } },
+                { "step": 1, "method": "seeing.screenshot", "error": { "code": -32602 } },
+            ],
+        });
+        let (images, text) = split_step_images(&failed);
+        assert!(images.is_empty());
+        assert_eq!(text, failed);
     }
 
     #[test]
@@ -1336,6 +2027,10 @@ mod tests {
         let (method, _params, field) = resource_call_for("regia://scene/current").expect("scene resource");
         assert_eq!(method, "scene.serialize");
         assert_eq!(field, Some("ron"));
+
+        let (method, _params, field) = resource_call_for("regia://project/brief").expect("brief resource");
+        assert_eq!(method, "project.brief");
+        assert_eq!(field, Some("text"));
 
         let (method, params, field) =
             resource_call_for("regia://types/regia_scene::Transform").expect("type resource");
@@ -1352,9 +2047,47 @@ mod tests {
         assert_eq!(method, "agent.guide");
         assert_eq!(params["topic"], "testing");
 
+        let (method, params, field) = resource_call_for("regia://documents/d2").expect("document");
+        assert_eq!(method, "editor.document_read");
+        assert_eq!(params["id"], "d2");
+        assert_eq!(field, Some("text"), "the document's text, not its JSON");
+
         assert!(resource_call_for("regia://nope").is_none());
         assert!(resource_call_for("http://example.com").is_none());
         assert!(resource_call_for("regia://types/").is_none(), "empty argument");
+    }
+
+    /// Every open document is listed at the URI that reads it.
+    #[test]
+    fn open_documents_are_listed_as_resources_that_read_them() {
+        let resources = document_resources(&json!({ "count": 3, "documents": [
+            { "id": "d1", "kind": "level", "label": "start.level.ron", "path": "assets/start.level.ron", "dirty": true },
+            { "id": "d2", "kind": "matgraph", "label": "untitled material graph 1", "path": null, "dirty": false },
+            { "kind": "level" },
+        ] }));
+        let rows: Vec<Value> = resources
+            .iter()
+            .map(|resource| serde_json::to_value(resource).expect("json"))
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["uri"], "regia://documents/d1");
+        assert_eq!(rows[0]["name"], "start.level.ron");
+        assert_eq!(
+            rows[0]["description"],
+            "Open in the editor: level, assets/start.level.ron, with unsaved edits"
+        );
+        assert_eq!(rows[1]["uri"], "regia://documents/d2");
+        assert_eq!(rows[1]["description"], "Open in the editor: matgraph");
+        for row in &rows {
+            let uri = row["uri"].as_str().expect("uri");
+            let (method, params, _) = resource_call_for(uri).expect("maps");
+            assert_eq!(method, "editor.document_read");
+            assert_eq!(
+                format!("regia://documents/{}", params["id"].as_str().expect("id")),
+                uri
+            );
+        }
+        assert!(document_resources(&json!({})).is_empty());
     }
 
     /// URIs with the scheme from before the rename still map, to the same calls (ADR-1421).
@@ -1391,8 +2124,11 @@ mod tests {
                 let mutated = regia_core::fuzz::mutate_text(&uri, &mut rng);
                 if let Some((method, _, _)) = resource_call_for(&mutated) {
                     mapped += 1;
+                    let editor_method = EDITOR_METHODS
+                        .lines()
+                        .any(|line| line.split('(').next() == Some(method.as_str()));
                     assert!(
-                        schema::method(&method).is_some(),
+                        schema::method(&method).is_some() || editor_method,
                         "{mutated:?} maps to {method}, which is no method"
                     );
                 }

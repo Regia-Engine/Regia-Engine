@@ -403,8 +403,58 @@ pub fn check(root: &Path) -> std::io::Result<Report> {
     })
 }
 
-/// Print row counts and diagnostics; fail if a provenance record is incomplete.
+/// The CC0-only rule for starter content (spec 143 § 7.2): every asset of a pack in
+/// `starter::CC0_ONLY_PACKS` and every media file under a template's `assets/` folder must be
+/// recorded as CC0-1.0. Returns one `path: [code] detail` line per problem; a pack or template
+/// folder that is absent from `root` is skipped.
+pub fn starter_cc0_findings(root: &Path) -> Vec<String> {
+    use regia_templates::starter;
+    let mut out = Vec::new();
+    for id in starter::CC0_ONLY_PACKS {
+        if !starter::pack_dir(root, id).is_dir() {
+            continue;
+        }
+        match starter::open_pack(root, id) {
+            Ok(pack) => {
+                for p in starter::verify(&pack).problems {
+                    if p.code == "starter_license_rejected" {
+                        out.push(format!(
+                            "starter-content/{id}/{}: [{}] {}",
+                            p.asset, p.code, p.detail
+                        ));
+                    }
+                }
+            }
+            Err(e) => out.push(format!("starter-content/{id}: [{}] {e}", e.code())),
+        }
+    }
+    let templates = root.join(starter::TEMPLATES_DIR);
+    if templates.is_dir() {
+        match starter::check_template_licenses(&templates) {
+            Ok(problems) => {
+                for p in problems {
+                    out.push(format!(
+                        "{}/{}: [{}] {}",
+                        starter::TEMPLATES_DIR,
+                        p.asset,
+                        p.code,
+                        p.detail
+                    ));
+                }
+            }
+            Err(e) => out.push(format!("{}: [{}] {e}", starter::TEMPLATES_DIR, e.code())),
+        }
+    }
+    out
+}
+
+/// Print row counts and diagnostics; fail if a provenance record is incomplete or starter
+/// content holds a non-CC0 asset.
 pub fn run(root: &Path) -> std::io::Result<ExitCode> {
+    let cc0 = starter_cc0_findings(root);
+    for finding in &cc0 {
+        eprintln!("{finding}");
+    }
     let report = check(root)?;
     println!("check-provenance: {} rows", report.rows);
     for (class, count) in report.classes {
@@ -416,7 +466,7 @@ pub fn run(root: &Path) -> std::io::Result<ExitCode> {
             finding.line, finding.code, finding.message
         );
     }
-    Ok(if report.findings.is_empty() {
+    Ok(if report.findings.is_empty() && cc0.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -749,6 +799,44 @@ mod tests {
     fn diagnostics_identify_the_exact_markdown_line() {
         let report = check_text(&log("Unclassified source", ""));
         assert_eq!(report.findings[0].line, 5);
+    }
+
+    /// A CC-BY asset in a CC0-only pack fails `check-provenance`; the checked-in tree passes.
+    #[test]
+    fn provenance_rejects_non_cc0_in_v094_packs() {
+        use regia_templates::starter::{self, CORE_2D_PACK_ID, PROVENANCE_SUFFIX, Provenance};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert_eq!(starter_cc0_findings(&repo), Vec::<String>::new());
+        let root = regia_test_utils::unique_temp_dir("xtask-provenance-cc0");
+        let src = starter::pack_dir(&repo, CORE_2D_PACK_ID);
+        let dst = starter::pack_dir(&root, CORE_2D_PACK_ID);
+        copy_tree(&src, &dst);
+        let asset = "fonts/regia_pixel.ttf";
+        let sidecar = dst.join(format!("{asset}{PROVENANCE_SUFFIX}"));
+        let text = std::fs::read_to_string(&sidecar).expect("read the sidecar");
+        let mut record: Provenance = starter::from_ron(asset, &text).expect("the sidecar parses");
+        record.license = "CC-BY-4.0".into();
+        std::fs::write(&sidecar, starter::to_ron(&record).expect("write")).expect("write");
+        let findings = starter_cc0_findings(&root);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(asset) && f.contains("starter_license_rejected")),
+            "{findings:#?}"
+        );
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("create the copy folder");
+        for entry in std::fs::read_dir(from).expect("read the folder") {
+            let entry = entry.expect("read a folder entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).expect("copy a file");
+            }
+        }
     }
 
     #[test]

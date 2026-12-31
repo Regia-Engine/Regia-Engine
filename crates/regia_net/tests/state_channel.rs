@@ -165,6 +165,152 @@ fn frame_tick(d: &Datagram) -> u32 {
     r.read_varint().expect("tick") as u32
 }
 
+/// The loopback harness normally changes both the cadence and the channel. Restore
+/// the shipping settings on both peers and negotiate the default wire (ADR-17312).
+fn default_replication(world: &mut World) {
+    world.insert_resource(NetSettings::default());
+    register_replicated::<Hp>(world, ReplicateOptions::default());
+}
+
+// The protocol 5 client accepted this exact sequence of (arrival step, channel,
+// payload). Keep both directions independent of the current encoder.
+const ALPHA60_DOWNLINK: &[(u64, Channel, &[u8])] = &[
+    (2, Channel::ReliableOrdered, &[1, 0, 0, 0, 0, 0, 0, 0]),
+    (
+        4,
+        Channel::Unreliable,
+        &[7, 2, 0, 1, 1, 52, 20, 128, 2, 0, 128, 64, 6],
+    ),
+    (6, Channel::Unreliable, &[7, 4, 1, 0]),
+    (
+        8,
+        Channel::Unreliable,
+        &[7, 6, 2, 1, 1, 48, 170, 16, 0, 160, 132, 80],
+    ),
+    (10, Channel::Unreliable, &[7, 8, 3, 0]),
+    (12, Channel::Unreliable, &[7, 10, 4, 0]),
+    (12, Channel::ReliableOrdered, &[1, 10, 0, 0, 0, 1, 1, 0, 0, 0]),
+    (14, Channel::Unreliable, &[7, 12, 5, 0]),
+];
+
+// Each state acknowledgement repeats on the following step until another arrives.
+const ALPHA60_ACKS: &[&[u8]] = &[
+    &[4, 0, 5, 0, 0],
+    &[4, 2, 5, 1, 0],
+    &[4, 4, 5, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+    &[4, 6, 5, 3, 1, 3, 0, 0, 0, 0, 0, 0, 0],
+    &[4, 8, 5, 4, 1, 7, 0, 0, 0, 0, 0, 0, 0],
+    &[4, 10, 5, 5, 1, 15, 0, 0, 0, 0, 0, 0, 0],
+    &[4, 12, 5, 6, 1, 31, 0, 0, 0, 0, 0, 0, 0],
+];
+
+#[test]
+fn default_host_matches_alpha60_client_wire() {
+    let mut hub = hub(default_replication, 17);
+    hub.negotiate = true;
+    let client = hub.add_client();
+    let peer = peer_of(&hub, client);
+    let actor = hub
+        .server
+        .world
+        .spawn((Replicated::default(), Hp { hp: 100 }))
+        .id();
+
+    // Suppress the local client's uplink. The original client acknowledged the
+    // last applied state on each of the two ticks between successive sends.
+    hub.up_drop = Some(Box::new(|_, _, _| true));
+    let advance = |hub: &mut LoopbackHub, ack: &[u8]| {
+        for _ in 0..2 {
+            hub.server.world.resource_mut::<NetNode>().inbox.push(Datagram {
+                peer,
+                channel: Channel::Unreliable,
+                bytes: ack.to_vec(),
+            });
+            hub.step();
+        }
+    };
+    hub.run(2);
+    advance(&mut hub, ALPHA60_ACKS[0]);
+    advance(&mut hub, ALPHA60_ACKS[1]);
+    assert_eq!(wire(&hub, client), ConnWire::Acked);
+    let id = net_id(&hub, actor);
+    let replica = copy_of(&hub, client, id).expect("initial spawn");
+    assert_eq!(
+        hub.clients[client].world.get::<Hp>(replica),
+        Some(&Hp { hp: 100 })
+    );
+
+    hub.server.world.get_mut::<Hp>(actor).expect("server HP").hp = 80;
+    advance(&mut hub, ALPHA60_ACKS[2]);
+    advance(&mut hub, ALPHA60_ACKS[3]);
+    assert_eq!(hub.clients[client].world.get::<Hp>(replica), Some(&Hp { hp: 80 }));
+
+    hub.server.world.despawn(actor);
+    advance(&mut hub, ALPHA60_ACKS[4]);
+    advance(&mut hub, ALPHA60_ACKS[5]);
+    assert_eq!(copy_of(&hub, client, id), None);
+    let counts = client_state(&hub, client);
+    assert_eq!((counts.record_errors, counts.baseline_missing), (0, 0));
+    let received: Vec<_> = hub.client_logs[client]
+        .iter()
+        .map(|(at, d)| (*at, d.channel, d.bytes.as_slice()))
+        .collect();
+    assert_eq!(received, ALPHA60_DOWNLINK);
+}
+
+// Run the same fixture against either revision of the receiver. Only the client
+// ticks here, so a matching change to the host cannot hide a decoding error.
+#[test]
+fn alpha60_client_decodes_default_host_wire() {
+    let mut hub = hub(default_replication, 17);
+    hub.negotiate = true;
+    let index = hub.add_client();
+    let client = &mut hub.clients[index];
+    let mut packets = ALPHA60_DOWNLINK.iter().peekable();
+    for step in 1..=14 {
+        while let Some(&(_, channel, bytes)) = packets.next_if(|p| p.0 == step) {
+            client.world.resource_mut::<NetNode>().inbox.push(Datagram {
+                peer: client.peer,
+                channel,
+                bytes: bytes.to_vec(),
+            });
+        }
+        client.tick();
+        let mut node = client.world.resource_mut::<NetNode>();
+        assert!(node.closed.is_none(), "client disconnected at step {step}");
+        if step == 1 {
+            assert!(node.outbox.is_empty());
+            continue;
+        }
+        assert_eq!(node.outbox.len(), 1, "acknowledgements at step {step}");
+        let ack = node.outbox.pop().expect("one acknowledgement");
+        assert_eq!(ack.channel, Channel::Unreliable);
+        // Byte 2 is the newest protocol the client speaks: 6 since ADR-17438, 5 when the
+        // acknowledgements were recorded. Every other byte still has to match.
+        let mut expected = ALPHA60_ACKS[(step / 2 - 1) as usize].to_vec();
+        assert_eq!(expected[2], 5);
+        expected[2] = 6;
+        assert_eq!(ack.bytes, expected, "step {step}");
+
+        if matches!(step, 6 | 10 | 14) {
+            let health: Vec<_> = client
+                .world
+                .query::<&Hp>()
+                .iter(&client.world)
+                .map(|hp| hp.hp)
+                .collect();
+            match step {
+                6 => assert_eq!(health, [100]),
+                10 => assert_eq!(health, [80]),
+                _ => assert!(health.is_empty()),
+            }
+        }
+    }
+    assert!(packets.next().is_none());
+    let counts = client_state(&hub, index);
+    assert_eq!((counts.record_errors, counts.baseline_missing), (0, 0));
+}
+
 /// Spec 72 § 4, ADR-1950: a client that speaks protocol 2 gets the state channel: spawns and
 /// deltas come on the unreliable channel, and tick frames stop when they have nothing to say.
 #[test]
@@ -1447,6 +1593,13 @@ fn despawn_drops_bandwidth_by_entity() {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PRED_CALLS: Cell<u64> = const { Cell::new(0) };
 }
 

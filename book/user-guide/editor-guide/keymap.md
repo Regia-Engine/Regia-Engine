@@ -12,10 +12,18 @@ Open **Edit ▸ Preferences…**, then **Keymap**. An agent opens that tab with 
 
 1. Find the command in the Keymap list, or press Ctrl+Shift+P, highlight the command and press F2.
 2. Press the new chord (**Set…** in the list). The label spells modifiers as `Ctrl`, `Shift` and `Alt`. On macOS, Ctrl in a label is the Command key.
-3. The binding is saved at once in the user config file `regia/editor_keymap.ron` (format version 1). A project does not carry this file. Copy it if you want the same chords on another machine.
+3. The binding is saved at once in the user config file `regia/editor_keymap.ron` (format version 2; a version 1 file still loads). A project does not carry this file. Copy it if you want the same chords on another machine.
 4. **Default** on a row clears your chord and restores the built-in one. **Reset all shortcuts** clears every user binding. **Import…** and **Export…** read and write the same file shape. A file from a newer editor (`keymap_newer`) is left untouched.
 
 A user chord replaces the built-in chord of that command. If two commands claim one chord, the Keymap tab lists the conflict. The user binding wins while it is set. Bindings for command ids this editor does not know stay in the file and are written back, so a newer editor's chords are not dropped.
+
+## Mouse buttons
+
+A command can also have a mouse shortcut: the middle, back or forward button, with Ctrl, Alt or Shift if you like. Press **Set…** (or F2 in the palette) and click the button instead of pressing a key. The command keeps its key as well. The left and right buttons cannot be used, and neither can a command you hold, such as the fly keys.
+
+## Keyboards other than US
+
+Letter shortcuts without Ctrl or Command stay in the same place on every keyboard. On AZERTY you fly with the keys printed Z, Q, S and D, and the menus show those letters. Shortcuts with Ctrl or Command follow the letter printed on the key. To make plain letters follow the printed letter too, turn off `keymap.letter_positions` in **Preferences ▸ Settings** with **Show advanced** on. Details: [Keyboard layouts, mouse shortcuts and object jump](../../agents/keyboard-and-palette.md).
 
 ## Chords you cannot move
 

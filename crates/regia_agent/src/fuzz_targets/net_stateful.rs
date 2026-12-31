@@ -1195,13 +1195,19 @@ enum Dest {
     Both,
 }
 
-/// A model of the routing tables: an address claimed by a half, an address a half challenged, a token a half
-/// sends sealed records under.
+/// A model of the routing tables: an address claimed by a half, an address a half challenged, the half that
+/// challenged a request nonce (`None` when both did), a token a half sends sealed records under.
 #[derive(Default)]
 struct PortModel {
     routes: HashMap<SocketAddr, Dest>,
     pending: HashMap<SocketAddr, Dest>,
+    nonces: HashMap<[u8; 8], Option<Dest>>,
     tokens: HashMap<u32, Dest>,
+}
+
+/// The request nonce that a challenge and both handshake replies carry right after the kind byte.
+fn request_nonce(d: &[u8]) -> Option<[u8; 8]> {
+    d.get(5..13)?.try_into().ok()
 }
 
 impl PortModel {
@@ -1229,7 +1235,12 @@ impl PortModel {
                 Ok(req) if req.protocol_id == LINK_PROTOCOL => Dest::Link,
                 _ => Dest::Session,
             },
-            K::KeyInit | K::ChallengeResponse => self.pending.get(&from).copied().unwrap_or(Dest::Both),
+            K::KeyInit | K::ChallengeResponse => self
+                .pending
+                .get(&from)
+                .copied()
+                .or_else(|| *self.nonces.get(&request_nonce(d)?)?)
+                .unwrap_or(Dest::Both),
             _ => {
                 if kind == K::Sealed
                     && let Some(h) = regia_net::crypto::SealedHeader::parse(&d[5..])
@@ -1254,9 +1265,18 @@ impl PortModel {
         match K::from_u8(d[4]) {
             Some(K::Challenge) => {
                 self.pending.insert(to, half);
+                if let Some(nonce) = request_nonce(d) {
+                    self.nonces
+                        .entry(nonce)
+                        .and_modify(|by| *by = by.filter(|by| *by == half))
+                        .or_insert(Some(half));
+                }
             }
             Some(kind @ (K::Accept | K::KeyReply | K::Payload | K::Sealed)) => {
-                self.pending.remove(&to);
+                // A lost `KeyReply` is asked for again, so the handshake is not over with it.
+                if kind != K::KeyReply && self.pending.get(&to) == Some(&half) {
+                    self.pending.remove(&to);
+                }
                 self.routes.insert(to, half);
                 if kind == K::Sealed
                     && let Some(h) = regia_net::crypto::SealedHeader::parse(&d[5..])
@@ -1393,6 +1413,9 @@ fn shared_port_fixture() -> Vec<u8> {
         op(0, 5, 8, 0, 65_000), // an oversized datagram
         op(0, 6, 10, 3, 32),    // a key init with no challenge row
         op(0, 0, 8, 0, 100),    // payload from client 0
+        op(0, 7, 6, 2, 30),     // client 1's challenge response from a new port: its nonce names the session
+        op(1, 5, 5, 1, 0),      // the session half challenges client 0's nonce too
+        op(0, 7, 6, 1, 30),     // now that nonce names neither half
     ])
 }
 

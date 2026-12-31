@@ -209,6 +209,8 @@ fn set_snap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         },
     };
     let power_of_two = flag("power_of_two")?;
+    // The 2D snaps (spec 86 § 17.5); every field is checked before any changes.
+    crate::mode2d::scene_view::apply_snap_params(world, params)?;
     if let Some(enabled) = flag("enabled")? {
         gizmo.snap = enabled;
     }
@@ -241,7 +243,8 @@ fn set_snap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         saved = crate::viewport_ops::step_grid(world, up).map_err(io_error)?.1;
     }
     let gizmo = world.get_resource_or_insert_with(GizmoState::default).clone();
-    Ok(json!({
+    let snap2d = crate::mode2d::scene_view::snap_json(world);
+    let mut out = json!({
         "enabled": gizmo.snap,
         "distance": gizmo.snap_distance,
         "angle_deg": gizmo.snap_angle_deg,
@@ -251,7 +254,11 @@ fn set_snap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "scale_snap": gizmo.scale_snap,
         "power_of_two": gizmo.grid_power_of_two,
         "saved": saved.map(|p| p.display().to_string()),
-    }))
+    });
+    if let Some(map) = out.as_object_mut() {
+        map.extend(snap2d);
+    }
+    Ok(out)
 }
 
 /// `editor.set_tool`: the viewport tool (Q select, W translate, E rotate, R scale, the unbound
@@ -309,6 +316,23 @@ fn rotate_step_call(world: &mut World, params: &Value) -> Result<Value, RpcError
 
 /// `editor.gizmo_drag`.
 fn gizmo_drag_call(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    // The 2D scene view drags in X/Y and about Z (spec 86 § 17.4); its own fields need that view.
+    let two_d = crate::mode2d::scene_view::is_active(world);
+    if !two_d
+        && ["axis", "shift", "invert_grid"]
+            .iter()
+            .any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return Err(crate::mode2d::scene_view::not_2d_view(
+            "editor.gizmo_drag with axis, shift or invert_grid",
+        ));
+    }
+    if two_d {
+        crate::mode2d::scene_view::parse_drag_2d(params)?;
+        let entities = crate::hierarchy_agent::entities_param(world, params)?;
+        let active = entity_param(world, params, "active")?;
+        return crate::mode2d::scene_view::gizmo_drag_2d(world, params, &entities, active);
+    }
     let entities = crate::hierarchy_agent::entities_param(world, params)?;
     let active = entity_param(world, params, "active")?;
     let translation = vec3_param(params, "translate")?.unwrap_or(Vec3::ZERO);
@@ -388,7 +412,8 @@ fn gizmo_drag_call(world: &mut World, params: &Value) -> Result<Value, RpcError>
     }))
 }
 
-fn drag_poses(world: &World, entities: &[Entity]) -> Vec<Value> {
+/// Each entity's local pose after a drag (`moved` in `editor.gizmo_drag`'s result).
+pub(crate) fn drag_poses(world: &World, entities: &[Entity]) -> Vec<Value> {
     entities
         .iter()
         .map(|e| {
@@ -750,6 +775,7 @@ fn menu_rpc_error(err: &MenuError) -> RpcError {
             "F0001",
             "see logs.read for details",
         ),
+        MenuError::Refused(refused) => return refused.rpc(),
     };
     let mut error = RpcError::new(code, regia_code, err.to_string(), hint);
     if let Some(data) = error.data.as_mut() {
@@ -984,8 +1010,28 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "double or halve: the grid step one rung up or down its ladder (saved like a step).",
                     },
+                    ParamSchema {
+                        name: "pixel",
+                        kind: "boolean",
+                        required: false,
+                        description: "2D view: translation drags land on whole virtual pixels (1 / pixels_per_unit); \
+                            default on in pixel-art projects.",
+                    },
+                    ParamSchema {
+                        name: "grid2d",
+                        kind: "boolean",
+                        required: false,
+                        description: "2D view: translation drags land on the [game2d] grid instead (Ctrl inverts it for one drag).",
+                    },
+                    ParamSchema {
+                        name: "rotation2d_deg",
+                        kind: "number",
+                        required: false,
+                        description: "2D view: rotation snap step in degrees, (0, 360]; default 15, Shift snaps to 90.",
+                    },
                 ],
-                result: "{ enabled, distance, angle_deg, scale, grid_snap, angle_snap, scale_snap, power_of_two, saved }",
+                result: "{ enabled, distance, angle_deg, scale, grid_snap, angle_snap, scale_snap, power_of_two, saved, \
+                    pixel, pixel_step, grid2d, grid2d_step, rotation2d_deg }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1035,8 +1081,29 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Duplicate first and move the copies (Alt+drag).",
                     },
+                    ParamSchema {
+                        name: "axis",
+                        kind: "string",
+                        required: false,
+                        description: "2D view: x, y or free (default): the part of `translate` kept. In the 2D view \
+                            translate and scale are [x, y], rotate_deg is degrees about Z, and a Z component is \
+                            mode2d_axis_locked.",
+                    },
+                    ParamSchema {
+                        name: "shift",
+                        kind: "boolean",
+                        required: false,
+                        description: "2D view: rotation snaps to 90 degrees.",
+                    },
+                    ParamSchema {
+                        name: "invert_grid",
+                        kind: "boolean",
+                        required: false,
+                        description: "2D view: Ctrl held, grid snap inverted for this drag.",
+                    },
                 ],
-                result: "{ moved: [{ entity, translation, rotation, scale }], copies, pivot, pivot_mode }",
+                result: "{ moved: [{ entity, translation, rotation, scale }], copies, pivot, pivot_mode }; in the 2D view \
+                    { moved, copies, pivot, view, translate, rotate_deg, snapped }",
                 mutating: true,
                 permission: Permission::EditScene,
             },

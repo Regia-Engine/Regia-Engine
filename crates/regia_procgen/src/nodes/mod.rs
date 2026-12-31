@@ -34,6 +34,7 @@ pub(crate) mod roads;
 pub(crate) mod sample;
 pub(crate) mod spawn;
 pub(crate) mod spline;
+pub(crate) mod terrain_erosion;
 pub(crate) mod terrain_ops;
 pub(crate) mod terrain_ops_b;
 pub(crate) mod tiles;
@@ -699,6 +700,7 @@ impl ProcNodeRegistry {
             wfc::NODES,
             terrain_ops::NODES,
             terrain_ops_b::NODES,
+            terrain_erosion::NODES,
         ] {
             for node in family {
                 r.kinds.insert(node.id.to_string(), Arc::new(*node));

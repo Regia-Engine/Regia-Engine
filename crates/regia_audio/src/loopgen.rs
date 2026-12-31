@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use kira::sound::static_sound::{StaticSoundData, StaticSoundSettings};
 use regia_core::math::Rng;
@@ -1094,11 +1094,27 @@ type CacheMap = HashMap<(u64, usize), Arc<RenderedLoop>>;
 /// There is no disk cache in v1 (ADR-299): rendering a few seconds of audio takes milliseconds,
 /// the result is a pure function of the file (so a stale entry cannot exist), and a disk cache
 /// would add an invalidation and cleanup problem for no measurable gain.
-#[derive(Default)]
 pub struct LoopGenCache {
     entries: Mutex<CacheMap>,
+    /// The last loop `render_text` stored, returned when the cache lock is busy.
+    last_good: Mutex<Option<Arc<RenderedLoop>>>,
     hits: AtomicU64,
     misses: AtomicU64,
+}
+
+impl Default for LoopGenCache {
+    fn default() -> Self {
+        let entries = Mutex::new(CacheMap::new());
+        let last_good = Mutex::new(None);
+        drop(entries.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(last_good.lock().unwrap_or_else(PoisonError::into_inner));
+        Self {
+            entries,
+            last_good,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
 }
 
 impl LoopGenCache {
@@ -1110,15 +1126,50 @@ impl LoopGenCache {
     /// Renders `text` (a `.loopgen.ron`), or returns the cached loop for identical text.
     pub fn render_text(&self, text: &str) -> Result<Arc<RenderedLoop>, LoopGenError> {
         let key = (Self::content_hash(text), text.len());
-        if let Some(found) = self.lock().get(&key) {
+        let cached = {
+            let guard = self.lock();
+            guard.get(&key).map(Arc::clone)
+        };
+        if let Some(found) = cached {
+            self.store_last(&found);
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(found));
+            return Ok(found);
         }
         let _span = tracing::info_span!("loopgen_render").entered();
         let rendered = Arc::new(LoopGenDef::parse(text)?.render()?);
         self.misses.fetch_add(1, Ordering::Relaxed);
         self.lock().insert(key, Arc::clone(&rendered));
+        self.store_last(&rendered);
         Ok(rendered)
+    }
+
+    /// The cached loop for `text`, or the last rendered loop when the cache lock is busy.
+    ///
+    /// Never waits. A busy lock counts a miss and a fade and returns the last good loop so a
+    /// caller can keep playing it instead of cutting to silence.
+    pub fn try_lookup(&self, text: &str) -> Option<Arc<RenderedLoop>> {
+        let key = (Self::content_hash(text), text.len());
+        match self.entries.try_lock() {
+            Ok(guard) => guard.get(&key).map(Arc::clone),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().get(&key).map(Arc::clone),
+            Err(TryLockError::WouldBlock) => {
+                crate::rt_handoff::note_miss();
+                crate::rt_handoff::note_fade();
+                self.load_last()
+            }
+        }
+    }
+
+    fn store_last(&self, rendered: &Arc<RenderedLoop>) {
+        *self.last_good.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(rendered));
+    }
+
+    fn load_last(&self) -> Option<Arc<RenderedLoop>> {
+        match self.last_good.try_lock() {
+            Ok(guard) => guard.clone(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Renders `text` and wraps the loop as a [`SoundAsset`].
@@ -1173,6 +1224,7 @@ impl LoopGenCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn def(nodes: Vec<LoopNodeDef>, output: &str) -> LoopGenDef {
         LoopGenDef {
@@ -1735,5 +1787,48 @@ mod tests {
         let left: Vec<u32> = stereo.samples.iter().step_by(2).map(|v| v.to_bits()).collect();
         let mono_bits: Vec<u32> = mono.samples.iter().map(|v| v.to_bits()).collect();
         assert_eq!(left, mono_bits);
+    }
+
+    #[test]
+    fn try_lookup_returns_the_last_loop_while_the_cache_is_held() {
+        let text = r#"(version: 1, name: "a", length_secs: 0.5, nodes: [(id: "n", node: Noise(color: White))], output: "n")"#;
+        let cache = LoopGenCache::default();
+        let rendered = cache.render_text(text).expect("renders");
+        let guard = cache.lock();
+        let before = crate::rt_handoff::rt_stats();
+        let found = cache.try_lookup(text).expect("last good loop");
+        assert!(Arc::ptr_eq(&rendered, &found));
+        let after = crate::rt_handoff::rt_stats();
+        assert!(after.misses > before.misses);
+        assert!(after.fades > before.fades);
+        drop(guard);
+        assert!(Arc::ptr_eq(&rendered, &cache.try_lookup(text).expect("cached")));
+    }
+
+    #[test]
+    fn try_lookup_returns_while_another_thread_holds_the_cache() {
+        let text = r#"(version: 1, name: "a", length_secs: 0.5, nodes: [(id: "n", node: Noise(color: White))], output: "n")"#;
+        let cache = Arc::new(LoopGenCache::default());
+        let rendered = cache.render_text(text).expect("renders");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cache_holder = Arc::clone(&cache);
+        let entered_holder = Arc::clone(&entered);
+        let release_holder = Arc::clone(&release);
+        let holder = std::thread::spawn(move || {
+            let guard = cache_holder.lock();
+            entered_holder.store(true, Ordering::Release);
+            while !release_holder.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            drop(guard);
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        let found = cache.try_lookup(text).expect("last good loop");
+        assert!(Arc::ptr_eq(&rendered, &found));
+        release.store(true, Ordering::Release);
+        holder.join().expect("holder thread");
     }
 }

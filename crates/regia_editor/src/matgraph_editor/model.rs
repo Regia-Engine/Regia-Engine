@@ -482,7 +482,7 @@ impl MatGraphDoc {
         Ok(count)
     }
 
-    /// Renames node `from` to `to`; every input and output that read `from` follows.
+    /// Renames node `from` to `to`; every input, output and layer mask that read `from` follows.
     ///
     /// # Errors
     ///
@@ -513,6 +513,11 @@ impl MatGraphDoc {
             });
         }
         self.graph.output.rename(from, Some(to));
+        for layer in &mut self.graph.layers {
+            if layer.mask_node.as_deref() == Some(from) {
+                layer.mask_node = Some(to.to_string());
+            }
+        }
         if let DocMode::Function(meta) = &mut self.mode {
             for node in meta.outputs.values_mut().filter(|n| *n == from) {
                 *node = to.to_string();
@@ -1925,5 +1930,17 @@ mod tests {
         h.set_output("o", Some("k")).expect("function output");
         assert!(h.check_mode_change(&f).is_ok());
         assert!(h.set_output("base_color", Some("k")).is_err(), "no surface slots");
+    }
+
+    /// A layer's mask node follows a rename of the node.
+    #[test]
+    fn renaming_a_node_updates_layer_masks() {
+        let mut d = doc();
+        d.add_node(Some("mask_a"), Node::Float(0.5), None).expect("add");
+        let mut slot = regia_matgraph::MaterialLayerSlot::new("top", "assets/top.matlayer.ron");
+        slot.mask_node = Some("mask_a".into());
+        d.graph.layers.push(slot);
+        d.rename_node("mask_a", "mask_b").expect("rename");
+        assert_eq!(d.graph.layers[0].mask_node.as_deref(), Some("mask_b"));
     }
 }

@@ -7,33 +7,20 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
 use clap::Parser;
 use regia_cli::lobby_hub_args::LobbyHubArgs as Args;
+use regia_cli::relay_loop::{ServeEvent, ServerStop as Stop, config_errors, open_relay, serve};
 use regia_net::UdpTransport;
 use regia_net::crypto::ServerIdentity;
 use regia_net::lobby::hub::{HubDocument, HubProcess, load_ban_keys, validate_key_path};
-use regia_net::relay::{RelayConfig, RelayServer};
 use regia_net::server_host::health::HealthServer;
 use regia_net::server_host::signals::HostSignals;
-
-enum Stop {
-    Config(String),
-    Bind(String),
-}
 
 fn main() -> ExitCode {
     match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Stop::Config(msg)) => {
-            eprintln!("{msg}");
-            ExitCode::from(2)
-        }
-        Err(Stop::Bind(msg)) => {
-            eprintln!("{msg}");
-            ExitCode::from(3)
-        }
+        Err(stop) => stop.report(),
     }
 }
 
@@ -82,9 +69,7 @@ fn run(args: Args) -> Result<(), Stop> {
         .set_operator_bans(&bans)
         .map_err(|e| Stop::Config(format!("bans.path: expected at most 4096 player keys ({e})")))?;
     if let Some(addr) = relay_addr {
-        let mut relay = open_relay(addr, &doc)?;
-        relay.set_source_rate(doc.relay.per_address_per_sec);
-        process.attach_relay(relay);
+        process.attach_relay(open_relay(addr, &doc.relay, doc.file.port)?);
     }
     let signals = HostSignals::new();
     if let Err(err) = signals.install_os_handlers() {
@@ -100,7 +85,15 @@ fn run(args: Args) -> Result<(), Stop> {
         bans.len()
     );
     log.note(&format!("listening on {listen}{relay_note}, bans {}", bans.len()));
-    serve(&mut process, health, &signals, &log);
+    serve(&mut process, &signals, |process, event| match event {
+        ServeEvent::Tick(_) => {
+            if let Some(endpoint) = &health {
+                endpoint.publish(process.health_snapshot());
+            }
+        }
+        ServeEvent::Draining => log.note("draining"),
+        ServeEvent::Stopped => log.note("stopped"),
+    });
     Ok(())
 }
 
@@ -108,23 +101,11 @@ fn load_document(path: &std::path::Path) -> Result<HubDocument, Stop> {
     if !path.is_file() {
         eprintln!("{} is missing; using the built-in hub.toml", path.display());
         return HubDocument::from_toml(regia_net::lobby::hub::DEFAULT_HUB_TOML)
-            .map_err(|errors| Stop::Config(join_errors(&errors)));
+            .map_err(|errors| config_errors(&errors));
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| Stop::Config(format!("hub.toml: expected a readable file ({e})")))?;
-    HubDocument::from_toml(&text).map_err(|errors| Stop::Config(join_errors(&errors)))
-}
-
-fn open_relay(addr: SocketAddr, doc: &HubDocument) -> Result<RelayServer<UdpTransport>, Stop> {
-    let config = RelayConfig {
-        allocation_ports: doc.relay.allocation_cap,
-        ..RelayConfig::default()
-    };
-    let mut seed_bytes = [0u8; 8];
-    // The seed only starts the join-code counter. The codes themselves come from the relay secret.
-    seed_bytes[..2].copy_from_slice(&doc.file.port.to_le_bytes());
-    RelayServer::bind(addr, config, u64::from_le_bytes(seed_bytes))
-        .map_err(|e| Stop::Bind(format!("relay.bind: expected a free UDP port ({e})")))
+    HubDocument::from_toml(&text).map_err(|errors| config_errors(&errors))
 }
 
 /// A best-effort append log. Creating the directory is a configuration error. A later write
@@ -154,45 +135,7 @@ impl HubLog {
     }
 }
 
-fn join_errors(errors: &[regia_net::lobby::hub::HubFieldError]) -> String {
-    errors
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn start_health(addr: SocketAddr) -> Result<HealthServer, Stop> {
     HealthServer::start(addr)
         .map_err(|e| Stop::Bind(format!("status.bind: expected a free TCP port for /health ({e})")))
-}
-
-fn serve(
-    process: &mut HubProcess<UdpTransport>,
-    health: Option<HealthServer>,
-    signals: &HostSignals,
-    log: &HubLog,
-) {
-    let start = Instant::now();
-    loop {
-        if signals.take_shutdown() {
-            if process.note_shutdown() {
-                break;
-            }
-            signals.mark_draining();
-            log.note("draining");
-        }
-        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        process.update(now_ms);
-        if let Some(endpoint) = &health {
-            endpoint.publish(process.health_snapshot());
-        }
-        if process.finished_draining() {
-            break;
-        }
-        let _ = signals.take_reload();
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    log.note("stopped");
-    signals.mark_stopped();
 }

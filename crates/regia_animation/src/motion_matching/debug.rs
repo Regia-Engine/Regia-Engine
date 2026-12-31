@@ -111,16 +111,29 @@ impl MotionMatcher {
                 .is_some_and(|m| m.flags & super::FLAG_UNINDEXED != 0)
         };
         let bias = |row: usize| database.meta.get(row).map_or(0.0, |m| m.bias);
-        let (nearest, _) = database.tree.nearest_k_biased(
-            query,
-            unindexed,
-            bias,
-            database.min_bias.min(0.0),
-            k.clamp(1, 32),
-        );
+        let candidate_frames: Vec<usize> = match &self.last_custom_scales {
+            None => {
+                let (nearest, _) = database.tree.nearest_k_biased(
+                    query,
+                    unindexed,
+                    bias,
+                    database.min_bias.min(0.0),
+                    k.clamp(1, 32),
+                );
+                nearest.into_iter().map(|n| n.row).collect()
+            }
+            Some(scales) => database
+                .search_top_k_with_custom_scales(query, scales, unindexed, k.clamp(1, 32))
+                .into_iter()
+                .map(|h| h.frame)
+                .collect(),
+        };
         let row_for = |frame: usize, continuing: bool| -> Option<CandidateRow> {
             let at = database.frame(frame)?;
-            let parts = database.cost_parts(query, frame)?;
+            let parts = match &self.last_custom_scales {
+                None => database.cost_parts(query, frame)?,
+                Some(scales) => database.cost_parts_with_custom_scales(query, scales, frame)?,
+            };
             let looping = database.clips().get(at.clip).is_some_and(|c| c.looping);
             let meta = database.frame_meta(frame).unwrap_or_default();
             let (total, transition, extra_bias) = if continuing {
@@ -160,7 +173,10 @@ impl MotionMatcher {
                 status,
             })
         };
-        let rows = nearest.iter().filter_map(|n| row_for(n.row, false)).collect();
+        let rows = candidate_frames
+            .into_iter()
+            .filter_map(|frame| row_for(frame, false))
+            .collect();
         let continuation = report
             .continuation_cost
             .and(playing)
@@ -170,5 +186,24 @@ impl MotionMatcher {
             continuation,
             method_used: Some(report.method_used),
         })
+    }
+
+    /// Per-custom-channel squared normalized costs for `frame` against the matcher's latest search
+    /// query, honoring the query-time custom weights used in that search. `None` before the first
+    /// search or when `database` changed shape.
+    pub fn custom_channel_costs(
+        &self,
+        database: &MotionDatabase,
+        frame: usize,
+    ) -> Option<Vec<(String, f32)>> {
+        self.last?;
+        let query = &self.last_query;
+        if query.len() != database.dimensions() {
+            return None;
+        }
+        match &self.last_custom_scales {
+            None => database.custom_channel_costs(query, frame),
+            Some(scales) => database.custom_channel_costs_with_scales(query, scales, frame),
+        }
     }
 }

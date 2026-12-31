@@ -28,9 +28,8 @@ mod score;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 pub use asset::{
     Anchor, ArcSpec, CastShape, Clamp, Combine, CustomValue, DEFAULT_MAX_TESTS, Direction, DistanceMode,
@@ -51,6 +50,7 @@ pub use score::{ScoreCurve, apply_shape, combine};
 
 use exec::{Env, Run, RunSpec, Step};
 use regia_app::prelude::*;
+use regia_core::file_stamp::FileStamp;
 use regia_core::math::Vec3;
 #[cfg(feature = "debug_draw")]
 use regia_render::gizmos::AppGizmoBuilder;
@@ -275,7 +275,7 @@ pub struct LoadedTemplate {
     pub asset: Arc<SpatialQueryAsset>,
     /// The file it came from (`None` for a template registered from Rust).
     pub path: Option<String>,
-    modified: Option<SystemTime>,
+    stamp: FileStamp,
 }
 
 /// Why a template lookup failed.
@@ -407,7 +407,7 @@ impl SpatialQueryManager {
             LoadedTemplate {
                 asset: Arc::new(asset),
                 path: None,
-                modified: None,
+                stamp: FileStamp::default(),
             },
         );
         name
@@ -427,13 +427,15 @@ impl SpatialQueryManager {
     ///
     /// # Errors
     ///
-    /// The file is missing ([`TemplateError::Unknown`]) or does not load.
+    /// The path is not a file of the project of at most 1 MiB ([`TemplateError::Unknown`]), or the
+    /// file does not load.
     pub fn load_template(&mut self, path: &str) -> Result<String, TemplateError> {
-        let full = self.full_path(path);
-        // Stat before reading: a save between the read and a later stat would pair the old text
-        // with the new mtime and the template would never reload (ADR-2396).
-        let modified = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
-        let text = std::fs::read_to_string(&full).map_err(|_| TemplateError::Unknown(path.to_string()))?;
+        let unknown = || TemplateError::Unknown(path.to_string());
+        let full = self.full_path(path).ok_or_else(unknown)?;
+        // Stamp before reading: a save between the read and a later stamp would pair the old text
+        // with the new stamp and the template would never reload (ADR-2396).
+        let stamp = FileStamp::of(&full);
+        let text = crate::content_file::read(&full).map_err(|_| unknown())?;
         let asset = SpatialQueryAsset::parse_with_limit(&text, self.config.max_tests).map_err(|error| {
             TemplateError::Load {
                 path: path.to_string(),
@@ -446,20 +448,17 @@ impl SpatialQueryManager {
             LoadedTemplate {
                 asset: Arc::new(asset),
                 path: Some(path.to_string()),
-                modified,
+                stamp,
             },
         );
         self.paths.insert(path.to_string(), name.clone());
         Ok(name)
     }
 
-    fn full_path(&self, path: &str) -> PathBuf {
-        let p = Path::new(path);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            self.asset_root.join(p)
-        }
+    /// The file `path` names under [`Self::asset_root`], or `None` when it is not there or leads out
+    /// of it.
+    fn full_path(&self, path: &str) -> Option<PathBuf> {
+        crate::content_file::locate(&self.asset_root, path).ok()
     }
 
     /// Resolves a template: a loaded name, then a loaded path, then a file. A file-backed template
@@ -479,10 +478,9 @@ impl SpatialQueryManager {
             && let Some(loaded) = self.templates.get(&name)
         {
             let stale = loaded.path.as_ref().is_some_and(|path| {
-                let now = std::fs::metadata(self.full_path(path))
-                    .and_then(|m| m.modified())
-                    .ok();
-                now.is_some() && now != loaded.modified
+                // A file that is gone keeps the loaded template.
+                self.full_path(path)
+                    .is_some_and(|full| full.is_file() && !loaded.stamp.is_current(&full))
             });
             if !stale {
                 return Ok(Arc::clone(&loaded.asset));

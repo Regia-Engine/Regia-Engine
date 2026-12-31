@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The blast front's one clock (ADR-1497): where the front is, when it reaches a point, and the
-//! wind it drags behind it.
+//! The blast front's one clock (ADR-1497, ADR-17526): where the front is, when it reaches a point,
+//! and the wind it drags behind it.
 //!
 //! Everything that marks the front reads the same three functions, so nothing in a crash can
 //! disagree about where the front is:
 //!
-//! - [`blast_front_radius`]: the front is `SHOCK_FRONT_SPEED × t` from the crash point `t`
-//!   seconds after the detonation (343 m/s, sound at 20 °C, beyond the near field).
+//! - [`blast_front_radius`]: how far the front of a crash of one scale is from the crash point
+//!   `t` seconds after the detonation. It starts fast and slows to [`SHOCK_FRONT_SPEED`]
+//!   ([`CrashScale::front`], the clock of `regia_core::blast_front`).
 //! - [`blast_arrival_seconds`] / [`blast_front_reached`] / [`blast_arrival_step`]: when it reaches
 //!   a point `distance` metres away. [`super::CrashSequence`] sends `BlastArrived` (and the
 //!   camera shake) with [`blast_front_reached`], the gust puffs fire with it, the dust wall's
-//!   rings spawn on it, and `regia_framework`'s shock shake uses the same speed constant.
+//!   rings spawn on it, and `regia_framework`'s shock shake reads the same core clock.
 //! - [`CrashScale::blast_wind`] / [`blast_gust`]: the wind behind the front, for vegetation
 //!   (grass bends, branches shed their snow) past the dust wall.
 //!
@@ -26,16 +27,14 @@
 //!   swings slightly negative (the suction phase) after `t₊`.
 
 use regia_app::prelude::*;
+use regia_core::blast_front::BlastFront;
+pub use regia_core::blast_front::SURFACE_BURST_FACTOR;
 use regia_core::math::Vec3;
 
 use super::{CrashScale, SHOCK_FRONT_SPEED};
 
 /// Ambient pressure, Pa (sea level).
 pub const AMBIENT_PRESSURE_PA: f32 = 101_325.0;
-/// How many times larger a free-air charge a surface burst acts as: the ground reflects the
-/// hemisphere of the blast that would have gone down (2 for a rigid surface, about 1.8 on soil
-/// and snow, which absorb some of it).
-pub const SURFACE_BURST_FACTOR: f32 = 1.8;
 /// Ratio of specific heats of air.
 const GAMMA: f32 = 1.4;
 /// Friedlander decay coefficient of the far-field positive phase.
@@ -43,52 +42,38 @@ const FRIEDLANDER_B: f32 = 1.0;
 /// How long after the front the wind is still evaluated, in positive phases (the suction phase
 /// is spent by then).
 const GUST_TAIL_PHASES: f32 = 4.0;
-/// Clock slack when testing whether the front has reached a point, seconds: it absorbs the
-/// rounding of a fixed step summed in `f64` (a 60 Hz step stored as `f32` is 5e-8 relative off)
-/// and keeps an exact multiple (343 m at 60 Hz = 60 steps) on its step, as
-/// [`blast_arrival_step`] does.
-const ARRIVAL_SLACK_S: f64 = 1.0e-6;
 
-/// Radius of the blast front `elapsed` seconds after the detonation, metres (0 before it or
-/// for a non-finite time).
+/// Radius of the blast front of a crash of `scale` `elapsed` seconds after the detonation, metres
+/// (0 before it or for a non-finite time).
 #[must_use]
-pub fn blast_front_radius(elapsed: f32) -> f32 {
-    if elapsed.is_finite() {
-        elapsed.max(0.0) * SHOCK_FRONT_SPEED
-    } else {
-        0.0
-    }
+pub fn blast_front_radius(scale: CrashScale, elapsed: f32) -> f32 {
+    scale.front().radius(f64::from(elapsed)) as f32
 }
 
-/// Seconds the front takes to run `distance` metres (0 for a non-positive or NaN distance).
+/// Seconds the front of a crash of `scale` takes to run `distance` metres (0 for a non-positive
+/// or NaN distance).
 #[must_use]
-pub fn blast_arrival_seconds(distance: f32) -> f64 {
-    if distance.is_nan() || distance <= 0.0 {
-        return 0.0;
-    }
-    f64::from(distance) / f64::from(SHOCK_FRONT_SPEED)
+pub fn blast_arrival_seconds(scale: CrashScale, distance: f32) -> f64 {
+    scale.front().arrival_seconds(f64::from(distance))
 }
 
-/// Whether a front `elapsed` seconds old has reached a point `distance` metres from the crash.
-/// This is the one test every front marker uses: the `BlastArrived` event and its shake, the
-/// gust puffs, and the grass gust.
+/// Whether the front of a crash of `scale`, `elapsed` seconds old, has reached a point `distance`
+/// metres from the crash (within `regia_core::blast_front::ARRIVAL_SLACK_S`). This is the one
+/// test every front marker uses: the `BlastArrived` event and its shake, the gust puffs, and the
+/// grass gust.
 #[must_use]
-pub fn blast_front_reached(elapsed: f64, distance: f32) -> bool {
-    elapsed.is_finite() && elapsed + ARRIVAL_SLACK_S >= blast_arrival_seconds(distance)
+pub fn blast_front_reached(scale: CrashScale, elapsed: f64, distance: f32) -> bool {
+    scale.front().reached(elapsed, f64::from(distance))
 }
 
-/// The fixed step (counted from the detonation's step) on which the front reaches `distance`
-/// at `fixed_hz`, rounded up so it never arrives early. The same rule as
+/// The fixed step (counted from the detonation's step) on which the front of a crash of `scale`
+/// reaches `distance` at `fixed_hz`, rounded up so it never arrives early. The same rule as
 /// `regia_framework::shock_shake::ShockShake::arrival_frame`, so a host that schedules its
 /// camera shake there shakes on the frame [`super::CrashSequence`] reports the arrival. A
 /// non-positive or non-finite rate gives 0.
 #[must_use]
-pub fn blast_arrival_step(distance: f32, fixed_hz: f32) -> u64 {
-    if !(fixed_hz.is_finite() && fixed_hz > 0.0) {
-        return 0;
-    }
-    let steps = blast_arrival_seconds(distance) * f64::from(fixed_hz);
-    (steps - 1.0e-9).ceil().max(0.0) as u64
+pub fn blast_arrival_step(scale: CrashScale, distance: f32, fixed_hz: f32) -> u64 {
+    scale.front().arrival_step(f64::from(distance), fixed_hz)
 }
 
 /// The air behind the blast front at one distance ([`CrashScale::blast_wind`]).
@@ -136,6 +121,13 @@ fn kinney_graham_duration(z: f32) -> f32 {
 }
 
 impl CrashScale {
+    /// The blast front of a surface burst of this scale: the one clock of everything that marks
+    /// it.
+    #[must_use]
+    pub fn front(self) -> BlastFront {
+        BlastFront::surface_burst(self.tonnes() * 1_000.0)
+    }
+
     /// The wind behind the blast front `distance` metres from a surface burst of this scale
     /// (see the module docs). At 250 t: about 60 m/s at 500 m and 8 m/s at shot 4's 3.3 km,
     /// for about a quarter of a second.
@@ -165,10 +157,10 @@ pub fn blast_gust(origin: Vec3, normal: Vec3, scale: CrashScale, elapsed: f64, p
     let rel = point - origin;
     let flat = rel - n * rel.dot(n);
     let distance = rel.length();
-    if !blast_front_reached(elapsed, distance) {
+    if !blast_front_reached(scale, elapsed, distance) {
         return Vec3::ZERO;
     }
-    let since = (elapsed - blast_arrival_seconds(distance)).max(0.0) as f32;
+    let since = (elapsed - blast_arrival_seconds(scale, distance)).max(0.0) as f32;
     let speed = scale.blast_wind(distance).speed_at(since);
     flat.normalize_or_zero() * speed
 }
@@ -194,13 +186,13 @@ impl ActiveFront {
     /// Front radius now, metres ([`blast_front_radius`]).
     #[must_use]
     pub fn radius(&self) -> f32 {
-        blast_front_radius(self.elapsed as f32)
+        self.scale.front().radius(self.elapsed) as f32
     }
 
     /// Front radius one frame before, metres.
     #[must_use]
     pub fn prev_radius(&self) -> f32 {
-        blast_front_radius(self.prev_elapsed as f32)
+        self.scale.front().radius(self.prev_elapsed) as f32
     }
 
     /// The blast wind of this front at `point`, m/s ([`blast_gust`]).
@@ -284,25 +276,30 @@ mod tests {
     const SHOW: CrashScale = CrashScale::SHOWCASE;
 
     #[test]
-    fn the_clock_is_one_speed() {
-        assert_eq!(blast_front_radius(1.0), SHOCK_FRONT_SPEED);
-        assert_eq!(blast_front_radius(-1.0), 0.0);
-        assert_eq!(blast_front_radius(f32::NAN), 0.0);
-        assert!((blast_arrival_seconds(3308.9) - f64::from(3308.9f32) / 343.0).abs() < 1e-9);
-        assert_eq!(blast_arrival_seconds(-5.0), 0.0);
+    fn the_clock_starts_fast_and_slows_to_sound() {
+        // One second in, the front of 250 t is well past where sound would be; far out it gains
+        // almost nothing more.
+        assert!(blast_front_radius(SHOW, 1.0) > 1.4 * SHOCK_FRONT_SPEED);
+        let far = blast_front_radius(SHOW, 31.0) - blast_front_radius(SHOW, 30.0);
+        assert!((far / SHOCK_FRONT_SPEED - 1.0).abs() < 5e-3, "{far}");
+        assert_eq!(blast_front_radius(SHOW, -1.0), 0.0);
+        assert_eq!(blast_front_radius(SHOW, f32::NAN), 0.0);
+        assert!((blast_arrival_seconds(SHOW, 3308.9) - 9.0173).abs() < 1e-3);
+        assert_eq!(blast_arrival_seconds(SHOW, -5.0), 0.0);
         // An exact multiple stays on its step; anything past it rounds up.
-        assert_eq!(blast_arrival_step(343.0, 60.0), 60);
-        assert_eq!(blast_arrival_step(343.1, 60.0), 61);
-        assert_eq!(blast_arrival_step(3308.9, 60.0), 579);
-        assert_eq!(blast_arrival_step(100.0, 0.0), 0);
+        let on_step = SHOW.front().radius(1.0) as f32;
+        assert_eq!(blast_arrival_step(SHOW, on_step - 0.01, 60.0), 60);
+        assert_eq!(blast_arrival_step(SHOW, on_step + 0.1, 60.0), 61);
+        assert_eq!(blast_arrival_step(SHOW, 3308.9, 60.0), 542);
+        assert_eq!(blast_arrival_step(SHOW, 100.0, 0.0), 0);
         // `blast_front_reached` on a summed f32 step agrees with the step rule.
         let dt = 1.0f32 / 60.0;
         for d in [150.0, 343.0, 500.0, 686.0, 1_000.0, 3_308.9, 3_430.0, 7_777.7] {
-            let step = blast_arrival_step(d, 60.0);
+            let step = blast_arrival_step(SHOW, d, 60.0);
             let mut elapsed = 0.0f64;
             let mut got = None;
             for n in 0..10_000u64 {
-                if blast_front_reached(elapsed, d) {
+                if blast_front_reached(SHOW, elapsed, d) {
                     got = Some(n);
                     break;
                 }
@@ -344,7 +341,7 @@ mod tests {
         let origin = Vec3::new(700.0, 105.7, 5.0);
         let point = origin + Vec3::new(-2_000.0, 30.0, -2_000.0);
         let d = origin.distance(point);
-        let arrive = blast_arrival_seconds(d);
+        let arrive = blast_arrival_seconds(SHOW, d);
         assert_eq!(
             blast_gust(origin, Vec3::Y, SHOW, arrive - 0.02, point),
             Vec3::ZERO

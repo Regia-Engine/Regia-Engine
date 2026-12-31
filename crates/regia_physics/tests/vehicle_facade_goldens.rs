@@ -1,35 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Drive, turn, brake and suspension-travel goldens for the facade ray-cast vehicle.
 //!
-//! One scripted run on a flat plane, on whichever backend this build steps: 300 settle steps,
-//! 120 full-throttle steps, 90 steered steps at part throttle, then 180 brake steps. Behavior
-//! is checked on both backends. Bit pins are selected by cfg. The rapier pins are linux x86_64
-//! without `physics-cross-platform-determinism`. The `phys_v2` pins are every architecture on
-//! the Strict path, without that feature (ADR-15624). Two runs of the same script match.
-
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
-use rapier3d::dynamics::RigidBodyBuilder;
-use rapier3d::geometry::ColliderBuilder;
+//! One scripted run on a flat plane: 300 settle steps, 120 full-throttle steps, 90 steered
+//! steps at part throttle, then 180 brake steps. The facade steps the Regia solver. Bit pins
+//! are the Strict `phys_v2` digests (ADR-15624). The rapier stepper pins were retired with that
+//! stepper (ADR-15726). Two runs of the same script match.
 use regia_core::math::{Quat, Vec3};
-use regia_physics::PhysicsWorld;
-use regia_physics::convert::to_rapier_vec3;
 use regia_physics::vehicle::{Vehicle, VehicleConfig, VehicleInput};
+use regia_physics::{BodyDescriptor, ColliderDescriptor, PhysicsWorld};
 
 /// The fixed step every test runs at.
 const DT: f32 = 1.0 / 60.0;
-
 /// Gravity used by the bare-world helper (the engine default).
 const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
-
-/// Rapier digest pins: settle, drive, turn, brake. Linux x86_64, not the enhanced build.
-const RAPIER_PINS: [u64; 4] = [
-    0x0663_208e_acdf_5bd8,
-    0xb8b4_0f6f_d892_5313,
-    0x4834_01bb_46ad_2ed7,
-    0xd5d8_d204_054d_f575,
-];
-
 /// phys_v2 Strict digest pins: settle, drive, turn, brake. Identical on every architecture
 /// with `physics-cross-platform-determinism` (`glam/scalar-math`), and on x86_64 SSE2
 /// (ADR-15624, ADR-15669, ADR-15671).
@@ -39,7 +22,6 @@ const PHYS_V2_PINS: [u64; 4] = [
     0xc49e_8944_88a1_0627,
     0xdef2_a09a_9556_44df,
 ];
-
 /// phys_v2 Strict digest pins on aarch64 with `glam` NEON SIMD active (without
 /// `physics-cross-platform-determinism`): `settle` and `drive` match `PHYS_V2_PINS`, while
 /// `turn` and `brake` differ in the last bits from NEON `vfmsq_f32` in `glam::Vec3A::cross`
@@ -50,63 +32,15 @@ const PHYS_V2_AARCH64_SIMD_PINS: [u64; 4] = [
     0xacce_4b9a_790f_6074,
     0x8a80_b498_ed48_6f6e,
 ];
-
 /// Steps the selected backend once.
 fn step(physics: &mut PhysicsWorld) {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-    {
-        physics.step_simulation(GRAVITY, DT);
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt: DT,
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(GRAVITY),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
+    physics.step_simulation(GRAVITY, DT);
 }
-
 /// Adds a fixed box whose top face is at y = 0.
 fn ground_box(physics: &mut PhysicsWorld, half_x: f32, half_z: f32) {
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -0.5, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = physics;
-    colliders.insert_with_parent(ColliderBuilder::cuboid(half_x, 0.5, half_z).build(), body, bodies);
+    let body = physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -0.5, 0.0)));
+    physics.spawn_collider(&ColliderDescriptor::cuboid(half_x, 0.5, half_z), Some(body));
 }
-
 /// Height the default car's chassis centre rests at.
 fn rest_height(config: &VehicleConfig) -> f32 {
     let wheel = &config.wheels[0];
@@ -114,7 +48,6 @@ fn rest_height(config: &VehicleConfig) -> f32 {
     let compression = GRAVITY.length() / (wheels * wheel.suspension_stiffness);
     -wheel.position.y + (wheel.suspension_rest_length - compression) + wheel.radius
 }
-
 /// Drives `vehicle` for `steps` fixed steps with a constant input.
 fn drive(physics: &mut PhysicsWorld, vehicle: &mut Vehicle, input: VehicleInput, steps: usize) {
     for _ in 0..steps {
@@ -122,7 +55,6 @@ fn drive(physics: &mut PhysicsWorld, vehicle: &mut Vehicle, input: VehicleInput,
         step(physics);
     }
 }
-
 /// FNV-1a over the world digest, the vehicle digest and each wheel's suspension length and
 /// compression. The world digest covers the chassis pose; the wheel words are the suspension travel.
 fn checkpoint(physics: &PhysicsWorld, vehicle: &Vehicle) -> u64 {
@@ -145,43 +77,27 @@ fn checkpoint(physics: &PhysicsWorld, vehicle: &Vehicle) -> u64 {
     }
     hash
 }
-
 /// Yaw of the chassis' forward axis (−Z) around +Y.
 fn heading_yaw(physics: &PhysicsWorld, vehicle: &Vehicle) -> f32 {
     let forward = vehicle.state(physics).expect("state").forward;
     (-forward.x).atan2(-forward.z)
 }
-
 /// The pins this build compares, or none when the build is not a pinned configuration.
 fn expected_pins() -> Option<[u64; 4]> {
-    if cfg!(all(
-        feature = "phys_v2",
-        not(feature = "rapier"),
-        any(
-            feature = "physics-cross-platform-determinism",
-            target_arch = "x86_64"
-        )
+    if cfg!(any(
+        feature = "physics-cross-platform-determinism",
+        target_arch = "x86_64"
     )) {
         Some(PHYS_V2_PINS)
     } else if cfg!(all(
-        feature = "phys_v2",
-        not(feature = "rapier"),
         target_arch = "aarch64",
-        not(feature = "physics-cross-platform-determinism"),
+        not(feature = "physics-cross-platform-determinism")
     )) {
         Some(PHYS_V2_AARCH64_SIMD_PINS)
-    } else if cfg!(all(
-        any(not(feature = "phys_v2"), feature = "rapier"),
-        target_os = "linux",
-        target_arch = "x86_64",
-        not(feature = "physics-cross-platform-determinism"),
-    )) {
-        Some(RAPIER_PINS)
     } else {
         None
     }
 }
-
 /// Settle, drive, turn and brake. Returns the four checkpoint hashes.
 fn scripted_run() -> [u64; 4] {
     let mut physics = PhysicsWorld::default();
@@ -273,7 +189,6 @@ fn scripted_run() -> [u64; 4] {
     let after_brake = checkpoint(&physics, &vehicle);
     [settled, after_drive, after_turn, after_brake]
 }
-
 #[test]
 fn drive_turn_brake_and_suspension_travel_match_the_golden() {
     let info = {
@@ -281,7 +196,7 @@ fn drive_turn_brake_and_suspension_travel_match_the_golden() {
         ground_box(&mut physics, 1.0, 1.0);
         physics.backend_info()
     };
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
     {
         assert_eq!(info.name, "phys_v2");
         assert_eq!(info.mode, "Strict");
@@ -289,10 +204,6 @@ fn drive_turn_brake_and_suspension_travel_match_the_golden() {
             !info.unsupported.contains(&"vehicles"),
             "vehicles is routed: {info:?}"
         );
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        assert_eq!(info.name, "rapier");
     }
 
     let first = scripted_run();

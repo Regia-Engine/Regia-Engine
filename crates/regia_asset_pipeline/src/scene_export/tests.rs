@@ -726,6 +726,76 @@ fn material_factors_and_the_texture_round_trip() {
     assert_eq!(data.pixels, expected.into_raw(), "pixels survive PNG embedding");
 }
 
+/// The weathering block and the bent normal survive the export, from a source glTF and from a
+/// `.material.ron`, and the written extras are the ones the importer reads.
+#[test]
+fn weathering_and_the_bent_normal_round_trip() {
+    let values = GltfWeathering {
+        wear: 0.75,
+        age: 0.25,
+        dirt: 0.5,
+        worn: regia_asset::WornSurfaceParams {
+            metal_color: [0.5, 0.25, 0.125],
+            worn_roughness: 0.375,
+            ..regia_asset::WornSurfaceParams::default()
+        },
+    };
+    let root = temp_project("scene_export_weathering");
+    let (png, _) = test_png();
+    std::fs::write(root.join("assets/wear.png"), &png).expect("mask");
+    let slot = || Some(TextureSlot::Path("assets/wear.png".into()));
+    let mut ron = MaterialAssetRon::default_standard();
+    ron.weathering = Some(regia_asset::WeatheringParams {
+        wear: values.wear,
+        age: values.age,
+        dirt: values.dirt,
+        mask: slot(),
+        worn: values.worn,
+    });
+    ron.bent_normal_map = slot();
+    let write = |material: &MaterialAssetRon| {
+        std::fs::write(
+            root.join("assets/worn.material.ron"),
+            material.to_ron_string().expect("ron"),
+        )
+        .expect("material");
+    };
+    write(&ron);
+    let scene_with = |mesh: &str, material: &str| {
+        let text = format!(
+            r#"SceneFile(format_version: 1, entities: [(guid: "{}", name: "Prop", components: {{
+                "regia_render::runtime::MeshSource": (mesh: "{mesh}", material: "{material}"),
+            }})])"#,
+            guid(1)
+        );
+        let scene = SceneFile::from_ron_str(&text).expect("scene");
+        export_scene(&scene, &root, &ExportOptions::default())
+            .expect("export")
+            .0
+    };
+    let check = |glb: &[u8]| {
+        check_structure(glb).expect("structure");
+        let table = crate::gltf_extensions::GltfExtensionTable::from_bytes(
+            glb,
+            &mut crate::gltf_extensions::GltfExtensionRegistry::new(),
+        );
+        let ext = table.material(0).expect("material");
+        assert_eq!(ext.weathering, Some(values));
+        assert!(ext.textures.contains_key("weathering_mask"));
+        assert!(ext.textures.contains_key("bent_normal"));
+    };
+    let first = scene_with("builtin:cube", "assets/worn.material.ron");
+    check(&first);
+    // The exported file as the source of a second export.
+    std::fs::write(root.join("assets/meshes/worn.glb"), &first).expect("glb");
+    check(&scene_with("assets/meshes/worn.glb", ""));
+    // Without the blocks nothing is written.
+    write(&MaterialAssetRon::default_standard());
+    let plain = scene_with("builtin:cube", "assets/worn.material.ron");
+    let json = gltf::Glb::from_slice(&plain).expect("glb").json.into_owned();
+    assert!(!String::from_utf8_lossy(&json).contains("regia_weathering"));
+}
+
 #[test]
 fn an_exported_file_imports_its_own_lights() {
     let (_root, glb, _) = export_fixture(&ExportOptions::default());

@@ -154,10 +154,10 @@ mod tests {
 
     #[test]
     fn the_camera_is_still_until_the_shock_arrives_then_shakes_then_settles() {
-        // 343 m: one second, 60 steps. The shake lasts 3.5 s (210 steps).
+        // 343 m on the crash's decaying front: 0.573 s, 35 steps. The shake lasts 3.5 s (210 steps).
         let offsets = trace(343.0, 330);
         assert!(
-            offsets[..58].iter().all(|o| *o == Vec3::ZERO),
+            offsets[..33].iter().all(|o| *o == Vec3::ZERO),
             "still before the front"
         );
         let shaken = offsets.iter().filter(|o| o.length() > 0.0).count();
@@ -177,11 +177,11 @@ mod tests {
     }
 
     #[test]
-    fn the_shot_range_arrives_at_the_speed_of_sound() {
-        // 3.3 km: 9.62 s, 578 steps.
+    fn the_shot_range_arrives_with_the_decaying_front() {
+        // 3.3 km: 8.99 s, 540 steps (a sound wave takes 578; ADR-17526).
         let offsets = trace(3300.0, 640);
         let first = offsets.iter().position(|o| o.length() > 0.0).expect("shakes");
-        assert!((577..=583).contains(&first), "first moved on frame {first}");
+        assert!((539..=545).contains(&first), "first moved on frame {first}");
     }
 
     #[test]
@@ -252,14 +252,14 @@ mod tests {
 
     #[test]
     fn the_default_seismic_phase_is_near_invisible_and_the_airblast_one_short_jolt() {
-        // 3.3 km on the showcase's shot-4 lens (20 degrees, 4K): seismic at step 36, airblast at 578.
+        // 3.3 km on the showcase's shot-4 lens (20 degrees, 4K): seismic at step 36, airblast at 536.
         let tilt = tilt_trace(3300.0, 900);
         assert!(tilt[..35].iter().all(|a| *a == 0.0), "still before the P wave");
         let vfov = 20.0f32.to_radians();
         let seismic = tilt[36..500].iter().copied().fold(0.0f32, f32::max);
         let seismic_px = angle_to_pixels(seismic, vfov, 2160.0);
         assert!((0.1..=1.0).contains(&seismic_px), "seismic {seismic_px} px at 4K");
-        let air = tilt[578..].iter().copied().fold(0.0f32, f32::max);
+        let air = tilt[536..].iter().copied().fold(0.0f32, f32::max);
         let air_px = angle_to_pixels(air, vfov, 2160.0);
         // The view direction mixes pitch and yaw (0.8 of it), so a 3 to 4 px pitch reads up to 1.3x.
         assert!((2.5..=5.5).contains(&air_px), "airblast jolt {air_px} px at 4K");
@@ -269,16 +269,16 @@ mod tests {
         );
         // One jolt: the tilt peaks within a few frames of the arrival and has only decayed
         // since, so there is no ringing (a monotone tail after the peak, up to rotation mixing).
-        let peak = tilt[578..].iter().copied().fold(0.0f32, f32::max);
-        let at = 578 + tilt[578..].iter().position(|a| *a == peak).expect("peak");
-        assert!(at < 578 + 12, "peak {} frames after the arrival", at - 578);
+        let peak = tilt[536..].iter().copied().fold(0.0f32, f32::max);
+        let at = 536 + tilt[536..].iter().position(|a| *a == peak).expect("peak");
+        assert!(at < 536 + 12, "peak {} frames after the arrival", at - 536);
         assert!(tilt[at + 60] < 0.5 * peak, "decayed within a second");
         assert!(
             tilt[at..].windows(2).all(|w| w[1] <= w[0] + 1.0e-6),
             "only decays"
         );
         assert!(
-            tilt[578 + 150..].iter().all(|a| *a < 0.02 * peak),
+            tilt[536 + 150..].iter().all(|a| *a < 0.02 * peak),
             "over in 2.5 s"
         );
     }

@@ -69,6 +69,12 @@ pub fn hash_hex(hash: u64) -> String {
     format!("{hash:016x}")
 }
 
+/// Most loops [`modulation_loops`] reports. One is enough to refuse the document.
+const MAX_LOOP_ISSUES: usize = 64;
+
+/// Most steps the search of [`modulation_loops`] takes (a few milliseconds).
+const MAX_LOOP_STEPS: usize = 1 << 17;
+
 /// Loops of enabled modulations through patch parameters (spec 130 § 9 as refined by ADR-10788).
 ///
 /// The dependency graph has one node per modulator. A modulator `a` reaches `b` when an enabled
@@ -76,7 +82,9 @@ pub fn hash_hex(hash: u64) -> String {
 /// reading `(p, x)`. Only `patch_param` modulators have incoming edges, so a loop is a loop of
 /// parameters driving themselves with no measurement in between; a `bus_meter` loop (a meter that
 /// follows audio a target shapes) stays legal and is not reported. One issue per distinct loop,
-/// naming its members in order from the first-declared one.
+/// naming its members in order from the first-declared one. The number of loops grows with the
+/// factorial of a dense graph's size, so at most 64 are reported and the search stops after a
+/// fixed number of steps; a graph with a loop always gets at least one issue.
 #[must_use]
 pub fn modulation_loops(def: &AudioGraphDef) -> Vec<DspGraphIssue> {
     let n = def.modulators.len();
@@ -110,7 +118,8 @@ pub fn modulation_loops(def: &AudioGraphDef) -> Vec<DspGraphIssue> {
         }
     }
     let mut on_path = vec![false; n];
-    for start in 0..n {
+    let mut steps = 0;
+    'search: for start in 0..n {
         // Only explore nodes that can return to this root without a smaller member.
         // This avoids enumerating exponentially many dead-end paths in an acyclic graph.
         let mut returns = vec![false; n];
@@ -127,6 +136,16 @@ pub fn modulation_loops(def: &AudioGraphDef) -> Vec<DspGraphIssue> {
         let mut path = vec![(start, 0)];
         on_path[start] = true;
         while let Some(&(node, edge)) = path.last() {
+            steps += 1;
+            if steps > MAX_LOOP_STEPS {
+                // Only a root that lies on a loop has paths to search.
+                if issues.is_empty()
+                    && let Some(members) = shortest_loop(start, &next, &returns)
+                {
+                    issues.push(loop_issue(def, &members, &next));
+                }
+                break 'search;
+            }
             if let Some(&(to, _)) = next[node].get(edge) {
                 if let Some(top) = path.last_mut() {
                     top.1 += 1;
@@ -134,6 +153,9 @@ pub fn modulation_loops(def: &AudioGraphDef) -> Vec<DspGraphIssue> {
                 if to == start {
                     let members: Vec<_> = path.iter().map(|(m, _)| *m).collect();
                     issues.push(loop_issue(def, &members, &next));
+                    if issues.len() == MAX_LOOP_ISSUES {
+                        break 'search;
+                    }
                 } else if to > start && returns[to] && !on_path[to] {
                     on_path[to] = true;
                     path.push((to, 0));
@@ -145,6 +167,32 @@ pub fn modulation_loops(def: &AudioGraphDef) -> Vec<DspGraphIssue> {
         }
     }
     issues
+}
+
+/// The members of a shortest loop through `start` over the nodes marked in `returns`, in edge
+/// order (breadth-first search).
+fn shortest_loop(start: usize, next: &[Vec<(usize, &DspTarget)>], returns: &[bool]) -> Option<Vec<usize>> {
+    let mut from = vec![None; next.len()];
+    let mut queue = std::collections::VecDeque::from([start]);
+    while let Some(node) = queue.pop_front() {
+        for &(to, _) in &next[node] {
+            if to == start {
+                let mut members = vec![node];
+                let mut at = node;
+                while let Some(before) = from[at] {
+                    members.push(before);
+                    at = before;
+                }
+                members.reverse();
+                return Some(members);
+            }
+            if to > start && returns[to] && from[to].is_none() {
+                from[to] = Some(node);
+                queue.push_back(to);
+            }
+        }
+    }
+    None
 }
 
 /// The issue for the loop `members` (modulator indices in edge order).
@@ -466,5 +514,56 @@ mod tests {
             }
         }
         assert!(modulation_loops(&def).is_empty());
+    }
+
+    /// The number of loops in a dense graph grows with the factorial of its size: the search
+    /// stops at its limits and still says that there is a loop.
+    #[test]
+    fn a_dense_cyclic_graph_reports_a_bounded_number_of_loops() {
+        let mut def = AudioGraphDef::default();
+        for from in 0..14 {
+            def.modulators
+                .push(param(&format!("p{from}"), "rover", &format!("x{from}")));
+            for to in (0..14).filter(|&to| to != from) {
+                def.modulations
+                    .push(drive(&format!("p{from}"), "rover", &format!("x{to}")));
+            }
+        }
+        assert!(def.validate().is_empty(), "within the document's limits");
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(modulation_loops(&def).len()));
+        let found = result
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the search ends");
+        assert_eq!(found, 64);
+    }
+
+    /// A single long loop is found behind the many paths of a dense graph that end nowhere.
+    #[test]
+    fn a_loop_is_reported_whatever_the_search_limit() {
+        // p0 enters a dense cluster p1..p14 whose only way out to p15, and so back to p0, is p2: a
+        // depth-first search spends its steps inside the cluster first.
+        let mut def = AudioGraphDef::default();
+        for from in 0..16 {
+            def.modulators
+                .push(param(&format!("p{from}"), "rover", &format!("x{from}")));
+        }
+        for from in 1..15 {
+            for to in (1..15).filter(|&to| to != from) {
+                def.modulations
+                    .push(drive(&format!("p{from}"), "rover", &format!("x{to}")));
+            }
+        }
+        for (from, to) in [(0, 1), (2, 15), (15, 0)] {
+            def.modulations
+                .push(drive(&format!("p{from}"), "rover", &format!("x{to}")));
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(modulation_loops(&def)));
+        let found = result
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the search ends");
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|issue| issue.code == compile_codes::GRAPH_CYCLE));
     }
 }

@@ -17,7 +17,7 @@ use regia_animation::AnimationClip;
 use regia_animation::motion_matching::MotionDatabaseSource;
 use regia_animation::motion_synthesis::{SynthSource, encode_clip_file, synthesize};
 use regia_animation::skeleton::Skeleton;
-use regia_asset::{AssetId, cooked_cache_dir};
+use regia_asset::AssetId;
 use regia_asset_pipeline::host_platform;
 use regia_asset_pipeline::motiondb_cook::{MotionDbInputs, ProjectInputs, cook_motiondb_source};
 
@@ -99,7 +99,7 @@ fn synth(args: &SynthArgs) -> Result<()> {
     let text = std::fs::read_to_string(&db_file).with_context(|| format!("read {}", db_file.display()))?;
     let source = MotionDatabaseSource::from_ron_str(&text)
         .map_err(|e| anyhow!("anim synth: {}: {e}", args.database))?;
-    let cache = cooked_cache_dir(project, host_platform());
+    let cache = super::settled_cache_dir(project, host_platform());
     let mut capture = Capture {
         inner: ProjectInputs::new(project, &cache),
         skeleton: None,

@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -637,6 +637,10 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     result
 }
 
+/// Most bytes of the last session's partial summary that the next summary keeps (`previous_exit.last_partial`);
+/// a real one is a few KiB. A larger file is left out.
+pub(crate) const MAX_LAST_PARTIAL_BYTES: u64 = 1024 * 1024;
+
 /// How the newest earlier session in `paths`' folder (or, for a folder-per-session layout with
 /// files named `summary.json`, in a sibling folder) ended: `None` when there is none.
 /// Unclean = a partial without a final, a partial newer than the final, or a final whose
@@ -686,11 +690,7 @@ pub fn detect_previous_exit(paths: &SummaryPaths) -> Option<PreviousExit> {
         .filter(|g| g.newest().is_some())
         .max_by_key(Group::newest)?;
     if newest.unclean() || newest.final_says_unclean() {
-        let last_partial = newest
-            .partial_path
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map(|text| serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)));
+        let last_partial = newest.partial_path.as_ref().and_then(|p| read_last_partial(p));
         Some(PreviousExit {
             clean: Some(false),
             last_partial,
@@ -701,6 +701,27 @@ pub fn detect_previous_exit(paths: &SummaryPaths) -> Option<PreviousExit> {
             last_partial: None,
         })
     }
+}
+
+/// The partial summary at `path` without its own `previous_exit`: a session keeps the record of the one before
+/// it, or the record of a game that crashes at every start would hold the whole chain. `None` when it does not
+/// read or is over [`MAX_LAST_PARTIAL_BYTES`].
+fn read_last_partial(path: &Path) -> Option<Value> {
+    let mut text = String::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(MAX_LAST_PARTIAL_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_LAST_PARTIAL_BYTES {
+        return None;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+        return Some(Value::String(text));
+    };
+    if let Some(record) = value.as_object_mut() {
+        record.remove("previous_exit");
+    }
+    Some(value)
 }
 
 /// The summary files of one earlier session.

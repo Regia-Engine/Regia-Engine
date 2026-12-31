@@ -160,6 +160,8 @@ pub fn cinematic_profile() -> RenderProfile {
         cloud_march: CloudMarch::CINEMATIC,
         terrain_budget: crate::TerrainBudget::with_anisotropy(crate::TerrainBudget::MAX_ANISOTROPY),
         upscale_quality: None,
+        // Every frame shows the tables of its own sun.
+        sky_update_hz: 0,
         mesh_lod_bias: 2.0,
         mesh_lod_distance_scale: 8.0,
         mesh_lod_shadow_scale: 1.0,

@@ -7,8 +7,6 @@
 //! The edits go through the ECS facade systems (`sync_added_bodies`, `sync_removed`,
 //! `sync_body_properties`, `sync_collider_changes`, `sync_velocity_and_forces`), so they exercise
 //! the same mirror/rebuild/mass/write-back paths the facade's `sync_bodies` walks every step.
-
-#![cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Duration;
@@ -61,7 +59,6 @@ fn run(app: &mut App, steps: u32) {
         app.update();
     }
 }
-
 /// The core state hash and the facade digest of the world.
 fn hashes(app: &App) -> (u64, u64) {
     let physics = app.world().resource::<PhysicsWorld>();
@@ -70,7 +67,6 @@ fn hashes(app: &App) -> (u64, u64) {
         .expect("phys_v2 reports a core state hash");
     (core, physics.state_digest())
 }
-
 /// Builds the scene and steps it with the mid-run edits applied, returning the final hashes.
 fn edited_scene(apply_edits: bool) -> (u64, u64) {
     let mut app = app();
@@ -146,14 +142,12 @@ fn edited_scene(apply_edits: bool) -> (u64, u64) {
     run(&mut app, TAIL);
     hashes(&app)
 }
-
 #[test]
 fn phys_v2_mid_run_edits_stay_deterministic() {
     let a = edited_scene(true);
     let b = edited_scene(true);
     assert_eq!(a, b, "two runs of the edited scene diverged");
 }
-
 #[test]
 fn phys_v2_mid_run_edits_move_the_scene() {
     let edited = edited_scene(true);
@@ -171,7 +165,6 @@ const EDIT_ADD: u32 = 8;
 const EDIT_REMOVE: u32 = 16;
 const EDIT_WAKE: u32 = 32;
 const EDIT_ALL: u32 = EDIT_TELEPORT | EDIT_MASS | EDIT_SHAPE | EDIT_ADD | EDIT_REMOVE | EDIT_WAKE;
-
 /// One edit per surviving body, spaced so the bodies do not touch each other. Mass is applied to
 /// a body that stays in the world: the combined scene's mass edit is on a body that is later
 /// removed, so that hash alone cannot show a dropped mass write.
@@ -247,7 +240,6 @@ fn one_edit_scene(mask: u32) -> (u64, u64) {
     run(&mut app, TAIL);
     hashes(&app)
 }
-
 #[test]
 fn phys_v2_each_mid_run_edit_moves_the_hash() {
     let all = one_edit_scene(EDIT_ALL);
@@ -278,7 +270,6 @@ fn read_new<M: regia_ecs::ecs::message::Message + Clone>(app: &App, cursor: &mut
 fn involves(event_a: Entity, event_b: Entity, entity: Entity) -> bool {
     event_a == entity || event_b == entity
 }
-
 /// A body removed and a new body created in the same step may reuse the core slot. Contacts from
 /// the removed body must not be reported on the new body, and the new body's pose must stay its
 /// own.

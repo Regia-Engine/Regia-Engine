@@ -2,7 +2,6 @@
 //! SHA-256 of a downloaded archive (`ring::digest`), compared with the [`Artifact`] the signed
 //! manifest names before the archive is unpacked.
 
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -45,7 +44,7 @@ pub fn sha256_reader(mut reader: impl Read) -> io::Result<([u8; 32], u64)> {
 /// # Errors
 /// The file could not be opened or read.
 pub fn matches_file(path: &Path, artifact: &Artifact) -> io::Result<bool> {
-    let file = File::open(path)?;
+    let file = regia_core::regular_file::open(path)?;
     let (sum, size) = sha256_reader(file.take(artifact.size.saturating_add(1)))?;
     Ok(size == artifact.size && sum == artifact.sha256)
 }

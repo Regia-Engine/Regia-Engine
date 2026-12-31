@@ -6,7 +6,8 @@
 //! `deck`, `macos`, `ios`, `android`, `gpu`), what was found, a status, a stable snake_case `code` and, for a
 //! warning or a failure, the command that fixes it. `--json` prints the checks as one JSON
 //! document (schema 1, `book/agents/doctor.md`) instead of the text report. A failed check makes
-//! the command exit non-zero, so `regia doctor && regia package` stops.
+//! the command exit 1 and a check that could not run ([`CheckStatus::Incomplete`]) exit 3, so
+//! `regia doctor && regia package` stops on both.
 //!
 //! The checks that run commands go through a probe (the real system, or a fake in the tests), so
 //! each platform's checks are tested on any host.
@@ -89,18 +90,22 @@ pub enum CheckStatus {
     Warn,
     /// Missing: the workflows of this platform cannot run.
     Fail,
-    /// A fact, never a problem (the GPU ray-tracing probe, the macOS row off the Mac).
+    /// The check could not run (no device, no network, a missing tool, another host): what it checks
+    /// is not known, so it is neither a pass nor a failure.
+    Incomplete,
+    /// A fact, never a problem (the GPU ray-tracing probe's lines, the log-sharing setting).
     Info,
 }
 
 impl CheckStatus {
-    /// `ok`, `warn`, `fail` or `info`.
+    /// `ok`, `warn`, `fail`, `incomplete` or `info`.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Warn => "warn",
             Self::Fail => "fail",
+            Self::Incomplete => "incomplete",
             Self::Info => "info",
         }
     }
@@ -120,8 +125,12 @@ pub struct Check {
     pub code: &'static str,
     /// What was found (a version line, a path), or what is missing.
     pub detail: String,
-    /// The command or step that fixes a warning or failure.
+    /// The command or step that fixes a warning or failure, or lets an incomplete check run.
     pub fix: Option<String>,
+    /// Whether an [`Incomplete`](CheckStatus::Incomplete) outcome decides the run. `false` for a
+    /// platform checked as a courtesy ([`soften_android`]) and for an optional tool whose question
+    /// another check answers ([`Check::optional`]).
+    pub required: bool,
 }
 
 impl Check {
@@ -133,6 +142,7 @@ impl Check {
             code: "ok",
             detail: detail.into(),
             fix: None,
+            required: true,
         }
     }
 
@@ -144,6 +154,7 @@ impl Check {
             code,
             detail: detail.into(),
             fix: None,
+            required: true,
         }
     }
 
@@ -162,20 +173,48 @@ impl Check {
             code,
             detail: detail.into(),
             fix: Some(fix.into()),
+            required: true,
         }
     }
 
-    /// The check as a JSON object (`book/agents/doctor.md`).
+    /// A check that could not run: `detail` says what did not answer, `fix` what lets it run.
+    fn incomplete(
+        section: &'static str,
+        name: &str,
+        code: &'static str,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self::problem(section, name, CheckStatus::Incomplete, code, detail, fix)
+    }
+
+    /// The check without a say in the outcome while it is incomplete.
+    fn optional(mut self) -> Self {
+        self.required = false;
+        self
+    }
+
+    /// Whether the check could not run and the run was asked to check it.
+    fn blocks_as_incomplete(&self) -> bool {
+        self.status == CheckStatus::Incomplete && self.required
+    }
+
+    /// The check as a JSON object (`book/agents/doctor.md`). `required: false` is written only on an
+    /// incomplete check that does not decide the outcome.
     #[must_use]
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut row = json!({
             "section": self.section,
             "name": self.name,
             "status": self.status.label(),
             "code": self.code,
             "detail": self.detail,
             "fix": self.fix,
-        })
+        });
+        if self.status == CheckStatus::Incomplete && !self.required {
+            row["required"] = json!(false);
+        }
+        row
     }
 }
 
@@ -218,7 +257,7 @@ struct System {
 
 impl Probe for System {
     fn output(&self, program: &str, args: &[&str]) -> Option<String> {
-        let mut command = Command::new(program);
+        let mut command = regia_core::program::command_at(program);
         command.args(args);
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
@@ -295,15 +334,20 @@ impl Probe for System {
         let info = regia::platform::OsInfo::detect();
         let (physical_cores, ram_available) = match self.host_os() {
             "linux" | "android" => (
-                std::fs::read_to_string("/proc/cpuinfo")
+                regia::platform::procfs::cpu_info()
                     .ok()
                     .and_then(|t| cpuinfo_physical_cores(&t)),
-                std::fs::read_to_string("/proc/meminfo")
+                regia::platform::procfs::memory_info()
                     .ok()
                     .and_then(|t| meminfo_available_bytes(&t)),
             ),
             "macos" => (
                 self.output("sysctl", &["-n", "hw.physicalcpu"])
+                    .and_then(|t| t.trim().parse().ok()),
+                None,
+            ),
+            "freebsd" => (
+                self.output("sysctl", &["-n", "kern.smp.cores"])
                     .and_then(|t| t.trim().parse().ok()),
                 None,
             ),
@@ -581,9 +625,29 @@ fn macos_major(version: &str) -> Option<u32> {
     number.split('.').next()?.parse().ok()
 }
 
-/// The `os` row: Linux and Windows on x86_64 or aarch64, and macOS on Apple Silicon at macOS 13
-/// or later (ADR-8821), are supported hosts. An Intel Mac is `os_arch_unsupported`, an older
-/// macOS `os_too_old`, anything else `os_unsupported`. An unknown macOS version is not flagged.
+/// The oldest FreeBSD major release Regia Engine supports (ADR-15360).
+const FREEBSD_MIN_MAJOR: u32 = 14;
+
+/// The major release in a FreeBSD `os_version` string (`FreeBSD 14.4-RELEASE (kernel 14.4-RELEASE-p2)` gives
+/// 14): the lower of the userland's and the running kernel's when the string names both, since a program needs
+/// both at the supported release. `None` when the string holds neither number.
+fn freebsd_major(version: &str) -> Option<u32> {
+    let major_after = |marker: &str| -> Option<u32> {
+        let rest = version.split_once(marker)?.1;
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    };
+    match (major_after("FreeBSD "), major_after("(kernel ")) {
+        (Some(userland), Some(kernel)) => Some(userland.min(kernel)),
+        (userland, kernel) => userland.or(kernel),
+    }
+}
+
+/// The `os` row: Linux and Windows on x86_64 or aarch64, FreeBSD 14 or later on x86_64 (ADR-15360), and
+/// macOS on Apple Silicon at macOS 13 or later (ADR-8821), are supported hosts. An Intel Mac and FreeBSD on
+/// aarch64 are `os_arch_unsupported`, an older macOS or FreeBSD `os_too_old`, anything else `os_unsupported`.
+/// With an unknown macOS version the minimum cannot be checked: `os_version_unknown`. An unknown FreeBSD version
+/// is not flagged.
 fn check_os(os: &str, facts: &HostFacts) -> Check {
     let s = "host";
     let what = if facts.os_version.is_empty() {
@@ -609,7 +673,16 @@ fn check_os(os: &str, facts: &HostFacts) -> Check {
                     "update macOS to {MACOS_MIN_MAJOR} Ventura or later (System Settings > General > Software Update)"
                 ),
             ),
-            _ => Check::ok(s, "os", detail),
+            Some(_) => Check::ok(s, "os", detail),
+            None => Check::incomplete(
+                s,
+                "os",
+                "os_version_unknown",
+                format!(
+                    "{detail}: the macOS version could not be read, so the macOS {MACOS_MIN_MAJOR} minimum was not checked"
+                ),
+                format!("run `sw_vers -productVersion`; it must be {MACOS_MIN_MAJOR} or later"),
+            ),
         },
         ("macos", "x86_64") => Check::problem(
             s,
@@ -622,15 +695,37 @@ fn check_os(os: &str, facts: &HostFacts) -> Check {
             "use an Apple Silicon Mac (M1 or later) with the aarch64-apple-darwin build of the tools; under Rosetta, \
              install the native aarch64 Rust toolchain and rebuild",
         ),
+        ("freebsd", "x86_64") => match freebsd_major(&facts.os_version) {
+            Some(major) if major < FREEBSD_MIN_MAJOR => Check::problem(
+                s,
+                "os",
+                CheckStatus::Fail,
+                "os_too_old",
+                format!("{detail}: Regia Engine supports FreeBSD {FREEBSD_MIN_MAJOR} or later"),
+                format!("upgrade the system and its kernel to FreeBSD {FREEBSD_MIN_MAJOR} or later"),
+            ),
+            _ => Check::ok(s, "os", detail),
+        },
+        ("freebsd", "aarch64") => Check::problem(
+            s,
+            "os",
+            CheckStatus::Fail,
+            "os_arch_unsupported",
+            format!(
+                "{detail}: on FreeBSD, Regia Engine supports x86_64 (amd64) only; there is no aarch64 build"
+            ),
+            "use an x86_64 (amd64) FreeBSD machine with the x86_64-unknown-freebsd build of the tools",
+        ),
         _ => Check::problem(
             s,
             "os",
             CheckStatus::Fail,
             "os_unsupported",
             format!(
-                "{detail}: Regia Engine's tools run on Linux and Windows (x86_64 or aarch64) and macOS (Apple Silicon)"
+                "{detail}: Regia Engine's tools run on Linux and Windows (x86_64 or aarch64), FreeBSD (x86_64) and \
+                 macOS (Apple Silicon)"
             ),
-            "use a Linux or Windows machine on x86_64 or aarch64, or an Apple Silicon Mac",
+            "use a Linux or Windows machine on x86_64 or aarch64, a FreeBSD machine on x86_64, or an Apple Silicon Mac",
         ),
     }
 }
@@ -663,7 +758,13 @@ fn check_cpu(facts: &HostFacts) -> Check {
 fn check_memory(facts: &HostFacts) -> Check {
     let s = "host";
     let Some(total) = facts.ram_total else {
-        return Check::info(s, "memory", "ok", "total RAM could not be read on this host");
+        return Check::incomplete(
+            s,
+            "memory",
+            "ram_unreadable",
+            "total RAM could not be read on this host",
+            "compare the machine's RAM with the 8 GiB minimum (16 GiB recommended) by hand",
+        );
     };
     let detail = match facts.ram_available {
         Some(avail) => format!("{} total, {} available", gib_label(total), gib_label(avail)),
@@ -707,6 +808,12 @@ fn discrete_gpu_fix(os: &str) -> &'static str {
     }
 }
 
+/// How to install the hardware Vulkan driver on a FreeBSD host: the kernel half is a package of its own there.
+const FREEBSD_GPU_DRIVER: &str = "install your GPU's Vulkan driver (AMD and Intel: `pkg install mesa-dri drm-kmod`, then load the kernel module as drm-kmod's message says; NVIDIA: `pkg install nvidia-driver`)";
+
+/// How to install any Vulkan driver on a FreeBSD host, the software one included (`mesa-dri` ships lavapipe).
+const FREEBSD_ANY_VULKAN: &str = "install your GPU's Vulkan driver (AMD and Intel: `pkg install mesa-dri drm-kmod`, then load the kernel module as drm-kmod's message says; NVIDIA: `pkg install nvidia-driver`); `pkg install mesa-dri` alone gives Mesa's lavapipe for software rendering";
+
 /// One `gpu` row per adapter, or a `gpu_none` failure.
 fn check_gpus(os: &str, adapters: &HostAdapters) -> Vec<Check> {
     let s = "host";
@@ -718,10 +825,12 @@ fn check_gpus(os: &str, adapters: &HostAdapters) -> Vec<Check> {
             CheckStatus::Fail,
             "gpu_none",
             "no GPU adapter on Regia Engine's backends (Vulkan, Direct3D 12, Metal)",
-            if os == "linux" {
-                "install your GPU's Vulkan driver (Mesa: vulkan-radeon / vulkan-intel; NVIDIA: the proprietary driver), or Mesa's lavapipe (vulkan-swrast) for software rendering"
-            } else {
-                "install or update your GPU's driver"
+            match os {
+                "linux" => {
+                    "install your GPU's Vulkan driver (Mesa: vulkan-radeon / vulkan-intel; NVIDIA: the proprietary driver), or Mesa's lavapipe (vulkan-swrast) for software rendering"
+                }
+                "freebsd" => FREEBSD_ANY_VULKAN,
+                _ => "install or update your GPU's driver",
             },
         )];
     }
@@ -754,10 +863,12 @@ fn check_gpus(os: &str, adapters: &HostAdapters) -> Vec<Check> {
                     CheckStatus::Warn,
                     "gpu_software_only",
                     format!("{detail}: only a software rasterizer; everything works, slowly"),
-                    if os == "linux" {
-                        "install your GPU's Vulkan driver (Mesa: vulkan-radeon / vulkan-intel; NVIDIA: the proprietary driver)"
-                    } else {
-                        "install or update your GPU's driver"
+                    match os {
+                        "linux" => {
+                            "install your GPU's Vulkan driver (Mesa: vulkan-radeon / vulkan-intel; NVIDIA: the proprietary driver)"
+                        }
+                        "freebsd" => FREEBSD_GPU_DRIVER,
+                        _ => "install or update your GPU's driver",
                     },
                 )
             } else if adapters.engine_pick == Some(i) && a.class == DeviceClass::Integrated && discrete {
@@ -815,7 +926,11 @@ fn check_graphics_api(os: &str, adapters: &[AdapterProfile]) -> Check {
             CheckStatus::Fail,
             "vulkan_missing",
             format!("{detail}: Regia Engine renders through Vulkan here"),
-            "install your GPU's Vulkan driver (Mesa: vulkan-radeon / vulkan-intel; NVIDIA: the proprietary driver), or Mesa's lavapipe (vulkan-swrast)",
+            if os == "freebsd" {
+                FREEBSD_ANY_VULKAN
+            } else {
+                "install your GPU's Vulkan driver (Mesa: vulkan-radeon / vulkan-intel; NVIDIA: the proprietary driver), or Mesa's lavapipe (vulkan-swrast)"
+            },
         ),
         _ => Check::ok(s, "graphics_api", detail),
     }
@@ -947,11 +1062,12 @@ const MIN_NDK_MAJOR: u32 = 27;
 fn check_disk(probe: &dyn Probe, section: &'static str, dir: &Path) -> Check {
     let gib = |b: u64| format!("{:.1} GiB", b as f64 / f64::from(1u32 << 30));
     match probe.free_bytes(dir) {
-        None => Check::info(
+        None => Check::incomplete(
             section,
             "disk",
-            "ok",
+            "disk_unreadable",
             format!("free space of {} could not be read on this host", dir.display()),
+            "check that --project is an existing directory, or compare its free space with 15 GiB by hand",
         ),
         Some(b) if b < DISK_FAIL_BYTES => Check::problem(
             section,
@@ -1048,10 +1164,13 @@ impl Section {
         }
     }
 
-    fn title(self) -> &'static str {
+    /// The heading in the text report. The `linux` section holds the Vulkan desktop checks FreeBSD hosts
+    /// run too, so its heading names the host.
+    fn title(self, host_os: &str) -> &'static str {
         match self {
             Self::Host => "This machine",
             Self::Rust => "Rust",
+            Self::Linux if host_os == "freebsd" => "FreeBSD desktop (Vulkan)",
             Self::Linux => "Linux desktop (Vulkan)",
             Self::Windows => "Windows",
             Self::Deck => "Steam Deck bundle",
@@ -1111,7 +1230,8 @@ fn sections_for(platform: Option<&str>, host_os: &str) -> Result<Vec<Section>> {
 /// Run `regia doctor`.
 ///
 /// # Errors
-/// An unknown `--platform`, or any failed check (after the report is printed).
+/// An unknown `--platform`, any failed check, or [`DoctorIncomplete`] (the last two after the report
+/// is printed).
 pub fn run(args: &DoctorArgs) -> Result<()> {
     let probe = System {
         cwd: Some(args.project.clone()).filter(|p| p.is_dir()),
@@ -1144,7 +1264,10 @@ fn run_with(args: &DoctorArgs, probe: &dyn Probe, gpu_checks: fn() -> Vec<Check>
             ))?
         );
     } else {
-        print!("{}", report_text(&checks, &sections, recommended.as_ref()));
+        print!(
+            "{}",
+            report_text(&checks, probe.host_os(), &sections, recommended.as_ref())
+        );
     }
     finish(&checks)
 }
@@ -1294,20 +1417,30 @@ pub(crate) fn redacted_report_text() -> String {
     let mut checks = collect_checks(&args, &probe, Vec::new, &sections, &host);
     let mut recommended = Recommended::of(&host.facts, &host.adapters);
     redact_all(&Redactor::of(&probe), &mut checks, recommended.as_mut());
-    report_text(&checks, &sections, recommended.as_ref())
+    report_text(&checks, probe.host_os(), &sections, recommended.as_ref())
 }
 
 /// With no `--platform`, Android is checked as a courtesy, not a gate: its failures become
 /// warnings (codes and fixes unchanged) so `regia doctor && regia package` still works for a
 /// desktop game on a machine without the Android SDK. `--platform android` or `all` keeps them
-/// as failures.
+/// as failures. A check that could not run stays incomplete in the report, but does not decide the
+/// outcome.
 fn soften_android(checks: &mut [Check]) {
-    for c in checks
-        .iter_mut()
-        .filter(|c| c.section == "android" && c.status == CheckStatus::Fail)
-    {
-        c.status = CheckStatus::Warn;
+    for c in checks.iter_mut().filter(|c| c.section == "android") {
+        if c.status == CheckStatus::Fail {
+            c.status = CheckStatus::Warn;
+        }
+        c.required = false;
     }
+}
+
+/// The codes of the checks with `status`, in report order.
+fn codes_with(checks: &[Check], status: CheckStatus) -> Vec<&'static str> {
+    checks
+        .iter()
+        .filter(|c| c.status == status)
+        .map(|c| c.code)
+        .collect()
 }
 
 /// The `--json` document. `recommended` is `null` with no adapter.
@@ -1317,18 +1450,15 @@ fn report_json(
     sections: &[Section],
     recommended: Option<&Recommended>,
 ) -> Value {
-    let failed: Vec<&str> = checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::Fail)
-        .map(|c| c.code)
-        .collect();
+    let failed = codes_with(checks, CheckStatus::Fail);
     json!({
         "schema": DOCTOR_SCHEMA,
         "kind": "regia_doctor",
         "host": host_os,
-        "ok": failed.is_empty(),
+        "ok": failed.is_empty() && !checks.iter().any(Check::blocks_as_incomplete),
         "sections": sections.iter().map(|s| s.name()).collect::<Vec<_>>(),
         "failed": failed,
+        "incomplete": codes_with(checks, CheckStatus::Incomplete),
         "warnings": checks.iter().filter(|c| c.status == CheckStatus::Warn).count(),
         "checks": checks.iter().map(Check::to_json).collect::<Vec<_>>(),
         "recommended": recommended.map(Recommended::to_json),
@@ -1337,15 +1467,21 @@ fn report_json(
 
 /// The text report: one block per section, one line per check, the fix under each problem, the
 /// summary, then the `recommended` block last.
-fn report_text(checks: &[Check], sections: &[Section], recommended: Option<&Recommended>) -> String {
+fn report_text(
+    checks: &[Check],
+    host_os: &str,
+    sections: &[Section],
+    recommended: Option<&Recommended>,
+) -> String {
     let mut out = String::from("Regia Engine Doctor\n==============\n");
     for section in sections {
-        out.push_str(&format!("\n[{}]\n", section.title()));
+        out.push_str(&format!("\n[{}]\n", section.title(host_os)));
         for c in checks.iter().filter(|c| c.section == section.name()) {
             let tag = match c.status {
                 CheckStatus::Ok => "ok  ",
                 CheckStatus::Warn => "WARN",
                 CheckStatus::Fail => "FAIL",
+                CheckStatus::Incomplete => "????",
                 CheckStatus::Info => "    ",
             };
             out.push_str(&format!("  {tag} {}: {}\n", c.name, c.detail));
@@ -1357,13 +1493,21 @@ fn report_text(checks: &[Check], sections: &[Section], recommended: Option<&Reco
     out.push('\n');
     let failed = checks.iter().filter(|c| c.status == CheckStatus::Fail).count();
     let warned = checks.iter().filter(|c| c.status == CheckStatus::Warn).count();
-    if failed == 0 {
-        out.push_str(&format!("All checks passed ({warned} warning(s)).\n"));
-    } else {
-        out.push_str(&format!(
+    let incomplete = codes_with(checks, CheckStatus::Incomplete).len();
+    out.push_str(&match (failed, incomplete) {
+        (0, 0) => format!("All checks passed ({warned} warning(s)).\n"),
+        (0, _) => format!(
+            "No check failed, but {incomplete} check(s) could not run (????), {warned} warning(s). \
+             What they check is not known: see the `fix:` lines above, then run `regia doctor` again.\n"
+        ),
+        (_, 0) => format!(
             "{failed} check(s) failed, {warned} warning(s). Run the `fix:` commands above, then `regia doctor` again.\n"
-        ));
-    }
+        ),
+        _ => format!(
+            "{failed} check(s) failed, {incomplete} could not run, {warned} warning(s). Run the `fix:` commands above, \
+             then `regia doctor` again.\n"
+        ),
+    });
     if sections.contains(&Section::Host) {
         match recommended {
             Some(r) => out.push_str(&r.text()),
@@ -1373,17 +1517,48 @@ fn report_text(checks: &[Check], sections: &[Section], recommended: Option<&Reco
     out
 }
 
+/// No check failed, but at least one that was asked for could not run: `regia` exits with
+/// [`DoctorIncomplete::EXIT_CODE`], not with a failure's 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorIncomplete {
+    /// The codes of the checks that could not run, in report order.
+    pub codes: Vec<&'static str>,
+}
+
+impl DoctorIncomplete {
+    /// The exit code of a run without failures whose checks did not all run (`book/agents/doctor.md`).
+    pub const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for DoctorIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} doctor check(s) could not run: {}",
+            self.codes.len(),
+            self.codes.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for DoctorIncomplete {}
+
 /// A failed check is an error so `regia doctor && regia package` stops; the error names the codes.
+/// Without a failure, a required check that could not run is [`DoctorIncomplete`].
 fn finish(checks: &[Check]) -> Result<()> {
-    let failed: Vec<&str> = checks
+    let failed = codes_with(checks, CheckStatus::Fail);
+    if !failed.is_empty() {
+        bail!("{} doctor check(s) failed: {}", failed.len(), failed.join(", "));
+    }
+    let codes: Vec<&'static str> = checks
         .iter()
-        .filter(|c| c.status == CheckStatus::Fail)
+        .filter(|c| c.blocks_as_incomplete())
         .map(|c| c.code)
         .collect();
-    if failed.is_empty() {
+    if codes.is_empty() {
         Ok(())
     } else {
-        bail!("{} doctor check(s) failed: {}", failed.len(), failed.join(", "))
+        Err(DoctorIncomplete { codes }.into())
     }
 }
 
@@ -1565,17 +1740,34 @@ fn check_spirv_val(section: &'static str, probe: &dyn Probe) -> Check {
             CheckStatus::Warn,
             "spirv_val_missing",
             "not found; the SPIR-V validation tests (regia_matgraph, shader_check) fail without it",
-            if section == "macos" {
-                "brew install spirv-tools"
-            } else {
-                "install spirv-tools (Arch: spirv-tools, Debian/Ubuntu: spirv-tools)"
+            match (section, probe.host_os()) {
+                ("macos", _) => "brew install spirv-tools",
+                (_, "freebsd") => "pkg install spirv-tools",
+                _ => "install spirv-tools (Arch: spirv-tools, Debian/Ubuntu: spirv-tools)",
             },
         ),
     }
 }
 
+/// The directories Vulkan driver manifests are installed in: the system prefixes, and before them the
+/// package prefix on FreeBSD, where drivers come from packages under `/usr/local` (ADR-15360).
+fn vulkan_icd_dirs(host_os: &str) -> &'static [&'static str] {
+    if host_os == "freebsd" {
+        &[
+            "/usr/local/share/vulkan/icd.d",
+            "/usr/local/etc/vulkan/icd.d",
+            "/usr/share/vulkan/icd.d",
+            "/etc/vulkan/icd.d",
+        ]
+    } else {
+        &["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"]
+    }
+}
+
+/// The Vulkan desktop checks of a Linux or FreeBSD host.
 fn check_linux(probe: &dyn Probe) -> Vec<Check> {
     let s = "linux";
+    let freebsd = probe.host_os() == "freebsd";
     let vulkan = match probe.output("vulkaninfo", &["--summary"]) {
         Some(out) => {
             let devices: Vec<String> = out
@@ -1590,33 +1782,45 @@ fn check_linux(probe: &dyn Probe) -> Vec<Check> {
                     CheckStatus::Fail,
                     "vulkan_no_device",
                     "vulkaninfo ran but lists no device",
-                    "install your GPU's Vulkan driver (Mesa: vulkan-radeon / vulkan-intel; NVIDIA: the proprietary driver); for tests, mesa's lavapipe (vulkan-swrast) also works",
+                    if freebsd {
+                        FREEBSD_ANY_VULKAN
+                    } else {
+                        "install your GPU's Vulkan driver (Mesa: vulkan-radeon / vulkan-intel; NVIDIA: the proprietary driver); for tests, mesa's lavapipe (vulkan-swrast) also works"
+                    },
                 )
             } else {
                 Check::ok(s, "vulkan", devices.join(", "))
             }
         }
         None => {
-            let icd = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"]
-                .into_iter()
-                .any(|d| probe.non_empty_dir(Path::new(d)));
+            let dirs = vulkan_icd_dirs(probe.host_os());
+            let icd = dirs.iter().any(|d| probe.non_empty_dir(Path::new(d)));
             if icd {
-                Check::problem(
+                // Not required: the `gpu` rows of the host section ask the driver for its adapters.
+                Check::incomplete(
                     s,
                     "vulkan",
-                    CheckStatus::Warn,
                     "vulkaninfo_missing",
                     "a Vulkan driver manifest is installed, but vulkaninfo is not, so the device cannot be listed",
-                    "install vulkan-tools to see the devices",
+                    if freebsd {
+                        "`pkg install vulkan-tools` to see the devices"
+                    } else {
+                        "install vulkan-tools to see the devices"
+                    },
                 )
+                .optional()
             } else {
                 Check::problem(
                     s,
                     "vulkan",
                     CheckStatus::Fail,
                     "vulkan_missing",
-                    "no vulkaninfo and no driver manifest in /usr/share/vulkan/icd.d or /etc/vulkan/icd.d",
-                    "install your GPU's Vulkan driver and vulkan-tools",
+                    format!("no vulkaninfo and no driver manifest in {}", dirs.join(" or ")),
+                    if freebsd {
+                        "`pkg install mesa-dri vulkan-tools` (and drm-kmod for an AMD or Intel GPU; nvidia-driver for NVIDIA)"
+                    } else {
+                        "install your GPU's Vulkan driver and vulkan-tools"
+                    },
                 )
             }
         }
@@ -1793,10 +1997,9 @@ fn rustup_target(section: &'static str, probe: &dyn Probe, triple: &str, code: &
             "rustup target not installed",
             format!("rustup target add {triple}"),
         ),
-        None => Check::problem(
+        None => Check::incomplete(
             section,
             triple,
-            CheckStatus::Fail,
             "rustup_missing",
             "cannot check the target without rustup",
             format!("install rustup from https://rustup.rs, then `rustup target add {triple}`"),
@@ -1871,15 +2074,16 @@ fn project_notarizes(project: &Path) -> bool {
 }
 
 /// The macOS section (ADR-8821 item 3b, ADR-8827): what `regia package --platform macos` needs on
-/// the Mac. Off the Mac it is one informational row: the Apple SDK build runs on a Mac only.
+/// the Mac. Off the Mac it is one incomplete row: the Apple SDK build runs on a Mac only.
 fn check_macos(probe: &dyn Probe, notarize: bool) -> Vec<Check> {
     let s = "macos";
     if probe.host_os() != "macos" {
-        return vec![Check::info(
+        return vec![Check::incomplete(
             s,
             "host",
             "macos_needs_mac",
-            "macOS packages build on a Mac (Apple Silicon, ADR-8821): run `regia doctor --platform macos` there",
+            "macOS packages build on a Mac (Apple Silicon, ADR-8821); this host cannot check one",
+            "run `regia doctor --platform macos` on the Mac",
         )];
     }
     let mut out = Vec::new();
@@ -2221,10 +2425,28 @@ fn check_ray_tracing() -> Vec<Check> {
             if_requested: a.decide(HwrtRequest::On).reason,
         })
         .collect();
-    ray_tracing_lines(&rows)
+    ray_tracing_checks(&rows)
+}
+
+/// One row per [`ray_tracing_lines`] line; without an adapter the probe line is incomplete.
+fn ray_tracing_checks(rows: &[RtAdapterRow]) -> Vec<Check> {
+    const NAME: &str = "ray tracing";
+    let mut lines = ray_tracing_lines(rows);
+    let not_probed = if rows.is_empty() { lines.pop() } else { None };
+    let mut checks: Vec<Check> = lines
         .into_iter()
-        .map(|line| Check::info("gpu", "ray tracing", "ok", line))
-        .collect()
+        .map(|line| Check::info("gpu", NAME, "ok", line))
+        .collect();
+    checks.extend(not_probed.map(|line| {
+        Check::incomplete(
+            "gpu",
+            NAME,
+            "ray_tracing_no_adapter",
+            line,
+            "install the GPU's driver, then run `regia doctor --platform gpu` again",
+        )
+    }));
+    checks
 }
 
 /// The `[GPU ray tracing]` section for `rows`.
@@ -2356,7 +2578,16 @@ mod tests {
                 key.push(' ');
                 key.push_str(a);
             }
-            self.tools.get(&key).cloned()
+            if let Some(hit) = self.tools.get(&key) {
+                return Some(hit.clone());
+            }
+            // Path arguments constructed via `Path::join` use `\` on Windows while fake
+            // macOS/Linux fixtures key command lines with `/`. Match after normalizing separators.
+            let norm = key.replace('\\', "/");
+            self.tools
+                .iter()
+                .find(|(k, _)| k.replace('\\', "/") == norm)
+                .map(|(_, v)| v.clone())
         }
         fn host_os(&self) -> &str {
             self.os
@@ -2389,6 +2620,28 @@ mod tests {
                 .join(" ");
             self.file_outputs.get(&key).cloned()
         }
+    }
+
+    mod incomplete;
+
+    /// `regia` maps the typed error to its own exit code; a failure keeps the plain one.
+    #[test]
+    fn an_incomplete_run_is_a_typed_error_and_a_failure_is_not() {
+        let gap = Check::incomplete("host", "memory", "ram_unreadable", "x", "y");
+        let failed = Check::problem("rust", "rustc", CheckStatus::Fail, "rustc_missing", "x", "y");
+        let error = finish(std::slice::from_ref(&gap)).expect_err("incomplete");
+        assert_eq!(
+            error.downcast_ref::<DoctorIncomplete>(),
+            Some(&DoctorIncomplete {
+                codes: vec!["ram_unreadable"]
+            })
+        );
+        assert!(
+            finish(&[gap, failed])
+                .expect_err("failed")
+                .downcast_ref::<DoctorIncomplete>()
+                .is_none()
+        );
     }
 
     fn codes(checks: &[Check]) -> Vec<&'static str> {
@@ -2458,6 +2711,7 @@ mod tests {
             code: "x_missing",
             detail: String::new(),
             fix: None,
+            required: true,
         };
         let mut checks = vec![
             mk("android", CheckStatus::Fail),
@@ -2592,10 +2846,10 @@ mod tests {
     }
 
     #[test]
-    fn macos_is_informational_off_the_mac_and_checks_the_toolchain_on_it() {
+    fn macos_is_incomplete_off_the_mac_and_checks_the_toolchain_on_it() {
         let linux = check_macos(&Fake::new("linux", &[]), false);
         assert_eq!(codes(&linux), ["macos_needs_mac"]);
-        assert_eq!(linux[0].status, CheckStatus::Info);
+        assert_eq!(linux[0].status, CheckStatus::Incomplete);
         assert!(!linux[0].detail.contains("testing"), "{}", linux[0].detail);
         // A bare Mac: no command-line tools, no rustup, no codesign or hdiutil.
         let mac = check_macos(&Fake::new("macos", &[]), false);
@@ -2777,11 +3031,11 @@ mod tests {
     }
 
     #[test]
-    fn ios_is_informational_off_the_mac() {
+    fn ios_is_incomplete_off_the_mac() {
         for os in ["linux", "windows"] {
             let checks = ios::check_ios(&Fake::new(os, &[]), Some(&game_project()), NOV_25);
             assert_eq!(codes(&checks), ["ios_needs_macos"]);
-            assert_eq!(checks[0].status, CheckStatus::Info);
+            assert_eq!(checks[0].status, CheckStatus::Incomplete);
         }
     }
 
@@ -2808,8 +3062,8 @@ mod tests {
         assert_eq!(checks[0].status, CheckStatus::Fail, "no Xcode: nothing builds");
         assert_eq!(
             checks[1].status,
-            CheckStatus::Warn,
-            "device builds need no runtime"
+            CheckStatus::Incomplete,
+            "simctl did not run, so the runtimes are not known"
         );
         assert!(
             checks[4]
@@ -2870,7 +3124,7 @@ mod tests {
             Some("ios_device_not_ready")
         );
         // Nothing personal reaches either report.
-        let text = report_text(&checks, &[Section::Ios], None);
+        let text = report_text(&checks, "macos", &[Section::Ios], None);
         let json = serde_json::to_string(&report_json(&checks, "macos", &[Section::Ios], None))?;
         for secret in [
             "Jane",
@@ -3091,8 +3345,76 @@ mod tests {
         let mut driver_only = Fake::new("linux", &[]);
         driver_only.dirs.push(PathBuf::from("/usr/share/vulkan/icd.d"));
         assert_eq!(check_linux(&driver_only)[0].code, "vulkaninfo_missing");
-        assert_eq!(check_linux(&Fake::new("linux", &[]))[0].code, "vulkan_missing");
-        assert_eq!(check_linux(&Fake::new("linux", &[]))[1].code, "spirv_val_missing");
+        let none = check_linux(&Fake::new("linux", &[]));
+        assert_eq!(none[0].code, "vulkan_missing");
+        assert_eq!(
+            none[0].detail,
+            "no vulkaninfo and no driver manifest in /usr/share/vulkan/icd.d or /etc/vulkan/icd.d"
+        );
+        assert_eq!(none[1].code, "spirv_val_missing");
+    }
+
+    #[test]
+    fn freebsd_vulkan_manifests_are_found_under_the_package_prefix() {
+        // A driver package installs its manifest under /usr/local on FreeBSD (ADR-15360).
+        let mut packaged = Fake::new("freebsd", &[]);
+        packaged.dirs.push(PathBuf::from("/usr/local/share/vulkan/icd.d"));
+        assert_eq!(check_linux(&packaged)[0].code, "vulkaninfo_missing");
+        // The same directory is not searched on Linux.
+        let mut linux = Fake::new("linux", &[]);
+        linux.dirs.push(PathBuf::from("/usr/local/share/vulkan/icd.d"));
+        assert_eq!(check_linux(&linux)[0].code, "vulkan_missing");
+        let none = check_linux(&Fake::new("freebsd", &[]));
+        assert_eq!(none[0].code, "vulkan_missing");
+        assert!(
+            none[0].detail.contains("/usr/local/share/vulkan/icd.d"),
+            "{:?}",
+            none[0]
+        );
+    }
+
+    #[test]
+    fn freebsd_rows_name_freebsd_packages_and_no_linux_distribution() {
+        let no_driver = Fake::new("freebsd", &[]).with_gpus(Vec::new(), None);
+        let no_device = Fake::new("freebsd", &[("vulkaninfo --summary", "no devices here")]);
+        let mut driver_only = Fake::new("freebsd", &[]);
+        driver_only
+            .dirs
+            .push(PathBuf::from("/usr/local/share/vulkan/icd.d"));
+        let scan = HostAdapters {
+            adapters: vec![lavapipe()],
+            engine_pick: None,
+        };
+        let mut rows = check_linux(&no_driver);
+        rows.extend(check_linux(&no_device));
+        rows.extend(check_linux(&driver_only));
+        rows.extend(check_gpus("freebsd", &no_driver.adapters()));
+        rows.extend(check_gpus("freebsd", &scan));
+        rows.push(check_graphics_api("freebsd", &[]));
+        for code in [
+            "vulkan_missing",
+            "vulkan_no_device",
+            "vulkaninfo_missing",
+            "spirv_val_missing",
+            "gpu_none",
+            "gpu_software_only",
+        ] {
+            assert!(rows.iter().any(|c| c.code == code), "{code}: {rows:?}");
+        }
+        for row in rows.iter().filter(|c| c.fix.is_some()) {
+            let fix = row.fix.as_deref().unwrap_or_default();
+            assert!(fix.contains("pkg install"), "{row:?}");
+            for linux_only in ["vulkan-radeon", "vulkan-swrast", "Arch", "Debian"] {
+                assert!(!fix.contains(linux_only), "{linux_only}: {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_vulkan_desktop_heading_names_the_host() {
+        let heading = |os: &str| report_text(&[], os, &[Section::Linux], None);
+        assert!(heading("linux").contains("[Linux desktop (Vulkan)]"));
+        assert!(heading("freebsd").contains("[FreeBSD desktop (Vulkan)]"));
     }
 
     #[test]
@@ -3246,7 +3568,10 @@ mod tests {
                     );
                     assert_eq!(c.section, section.name());
                     // Every problem says how to fix it.
-                    if matches!(c.status, CheckStatus::Warn | CheckStatus::Fail) {
+                    if matches!(
+                        c.status,
+                        CheckStatus::Warn | CheckStatus::Fail | CheckStatus::Incomplete
+                    ) {
                         assert!(c.fix.is_some(), "{c:?}");
                     }
                 }
@@ -3277,7 +3602,7 @@ mod tests {
         assert_eq!(report["sections"], json!(["rust", "windows"]));
         assert_eq!(report["checks"][1]["status"], "fail");
         assert_eq!(report["checks"][0]["fix"], Value::Null);
-        let text = report_text(&checks, &[Section::Rust, Section::Windows], None);
+        let text = report_text(&checks, "linux", &[Section::Rust, Section::Windows], None);
         assert!(
             text.contains("[Windows]\n  FAIL cargo-xwin: x\n       fix: y"),
             "{text}"
@@ -3383,7 +3708,7 @@ mod tests {
         assert_eq!((c.status, c.code), (CheckStatus::Ok, "ok"));
         assert!(c.detail.contains("100.0 GiB"), "{}", c.detail);
         fake.free = None;
-        assert_eq!(check_disk(&fake, "rust", dir).status, CheckStatus::Info);
+        assert_eq!(check_disk(&fake, "rust", dir).status, CheckStatus::Incomplete);
     }
 
     #[test]
@@ -3651,7 +3976,7 @@ mod tests {
             redact_all(&Redactor::of(fake), &mut checks, rec.as_mut());
         }
         let json = report_json(&checks, fake.host_os(), &sections, rec.as_ref());
-        let text = report_text(&checks, &sections, rec.as_ref());
+        let text = report_text(&checks, fake.host_os(), &sections, rec.as_ref());
         (checks, json, text)
     }
 
@@ -3760,7 +4085,10 @@ mod tests {
         fake.facts.ram_total = Some(15 * GIB + GIB / 2);
         assert_eq!(host_code(&fake, "memory"), ("ok", CheckStatus::Ok));
         fake.facts.ram_total = None;
-        assert_eq!(host_code(&fake, "memory"), ("ok", CheckStatus::Info));
+        assert_eq!(
+            host_code(&fake, "memory"),
+            ("ram_unreadable", CheckStatus::Incomplete)
+        );
     }
 
     #[test]
@@ -3889,6 +4217,7 @@ mod tests {
                 "checks",
                 "failed",
                 "host",
+                "incomplete",
                 "kind",
                 "ok",
                 "recommended",
@@ -4008,17 +4337,16 @@ mod tests {
                 "{row:?}"
             );
         }
-        // A version that is not a number is not read as old.
-        assert_eq!(os_row("macos", "aarch64", "macOS beta").code, "ok");
-        // `sw_vers` did not answer: the version is unknown, so nothing is claimed about it.
-        let unknown = os_row("macos", "aarch64", "macOS");
-        assert_eq!(
-            (unknown.code, unknown.status),
-            ("ok", CheckStatus::Ok),
-            "{unknown:?}"
-        );
-        let empty = os_row("macos", "aarch64", "");
-        assert_eq!((empty.code, empty.status), ("ok", CheckStatus::Ok), "{empty:?}");
+        // A version that is not a number is not read as old, and `sw_vers` may not answer: the
+        // minimum is not checked, and the row says so.
+        for version in ["macOS beta", "macOS", ""] {
+            let row = os_row("macos", "aarch64", version);
+            assert_eq!(
+                (row.code, row.status),
+                ("os_version_unknown", CheckStatus::Incomplete),
+                "{version}: {row:?}"
+            );
+        }
         // Another architecture on macOS is still not a Regia host at all.
         assert_eq!(os_row("macos", "riscv64", "macOS 26.6").code, "os_unsupported");
     }
@@ -4037,19 +4365,103 @@ mod tests {
         }
         let riscv = os_row("linux", "riscv64", "Test Linux");
         assert_eq!((riscv.code, riscv.status), ("os_unsupported", CheckStatus::Fail));
-        let bsd = os_row("freebsd", "x86_64", "");
-        assert_eq!((bsd.code, bsd.status), ("os_unsupported", CheckStatus::Fail));
+        // An OS outside the supported list is refused, and the sentence names every supported host.
+        let other = os_row("netbsd", "x86_64", "");
+        assert_eq!((other.code, other.status), ("os_unsupported", CheckStatus::Fail));
         assert_eq!(
-            bsd.detail,
-            "freebsd, x86_64 (freebsd): Regia Engine's tools run on Linux and Windows (x86_64 or aarch64) and macOS (Apple Silicon)"
+            other.detail,
+            "netbsd, x86_64 (netbsd): Regia Engine's tools run on Linux and Windows (x86_64 or aarch64), FreeBSD (x86_64) and macOS (Apple Silicon)"
+        );
+        assert_eq!(
+            other.fix.as_deref(),
+            Some(
+                "use a Linux or Windows machine on x86_64 or aarch64, a FreeBSD machine on x86_64, or an Apple Silicon Mac"
+            )
         );
     }
 
     #[test]
+    fn freebsd_hosts_follow_adr_15360() {
+        // FreeBSD 14 or later on x86_64 is a supported host, no warning.
+        for version in [
+            "FreeBSD 14.4-RELEASE (kernel 14.4-RELEASE)",
+            "FreeBSD 14.5-RELEASE-p1 (kernel 14.5-RELEASE-p1)",
+            "FreeBSD 15.2-RELEASE (kernel 15.2-RELEASE)",
+            "FreeBSD 16.0-CURRENT (kernel 16.0-CURRENT)",
+        ] {
+            let row = os_row("freebsd", "x86_64", version);
+            assert_eq!(
+                (row.code, row.status),
+                ("ok", CheckStatus::Ok),
+                "{version}: {row:?}"
+            );
+            assert!(row.fix.is_none(), "{row:?}");
+            assert_eq!(row.detail, format!("{version}, x86_64 (freebsd)"));
+        }
+        // Under FreeBSD 14: the lower of the userland and kernel releases decides.
+        for version in [
+            "FreeBSD 13.5-RELEASE (kernel 13.5-RELEASE)",
+            "FreeBSD 14.4-RELEASE (kernel 13.5-RELEASE)",
+            "FreeBSD 13.5-RELEASE (kernel 14.4-RELEASE)",
+            "FreeBSD (kernel 12.4-RELEASE)",
+        ] {
+            let row = os_row("freebsd", "x86_64", version);
+            assert_eq!(
+                (row.code, row.status),
+                ("os_too_old", CheckStatus::Fail),
+                "{version}: {row:?}"
+            );
+            assert!(row.detail.contains("FreeBSD 14"), "{row:?}");
+            assert!(row.fix.as_deref().is_some_and(|f| f.contains("14")), "{row:?}");
+        }
+        // A system built on FreeBSD names its own release; the kernel's is the FreeBSD one.
+        assert_eq!(
+            os_row("freebsd", "x86_64", "GhostBSD 25.01 (kernel 14.2-STABLE)").code,
+            "ok"
+        );
+        // A version without a number is not read as old.
+        for version in ["", "FreeBSD", "FreeBSD (kernel unknown)"] {
+            assert_eq!(os_row("freebsd", "x86_64", version).code, "ok", "{version}");
+        }
+        // There is no aarch64 build (ADR-15360).
+        let arm = os_row("freebsd", "aarch64", "FreeBSD 15.2-RELEASE (kernel 15.2-RELEASE)");
+        assert_eq!(
+            (arm.code, arm.status),
+            ("os_arch_unsupported", CheckStatus::Fail),
+            "{arm:?}"
+        );
+        assert!(arm.detail.contains("x86_64 (amd64) only"), "{arm:?}");
+        assert!(
+            arm.fix
+                .as_deref()
+                .is_some_and(|f| f.contains("x86_64-unknown-freebsd")),
+            "{arm:?}"
+        );
+        // Another architecture on FreeBSD is not a Regia host at all.
+        assert_eq!(
+            os_row("freebsd", "riscv64", "FreeBSD 15.2-RELEASE").code,
+            "os_unsupported"
+        );
+        assert_eq!(
+            freebsd_major("FreeBSD 14.4-RELEASE (kernel 15.0-RELEASE)"),
+            Some(14)
+        );
+        assert_eq!(freebsd_major("FreeBSD 15.0-RELEASE"), Some(15));
+        assert_eq!(freebsd_major("Test Linux (kernel 7.0.0)"), Some(7));
+        assert_eq!(freebsd_major("FreeBSD"), None);
+    }
+
+    #[test]
     fn os_graphics_api_and_display_codes() {
-        let mut odd = Fake::new("freebsd", &[]);
+        let mut odd = Fake::new("netbsd", &[]);
         odd.facts.arch = "x86_64".into();
         assert_eq!(host_code(&odd, "os"), ("os_unsupported", CheckStatus::Fail));
+        // FreeBSD on x86_64 is a supported host (ADR-15360).
+        let mut bsd = Fake::new("freebsd", &[]);
+        bsd.facts.os_version = "FreeBSD 14.4-RELEASE (kernel 14.4-RELEASE)".into();
+        assert_eq!(host_code(&bsd, "os"), ("ok", CheckStatus::Ok));
+        bsd.facts.os_version = "FreeBSD 13.5-RELEASE (kernel 13.5-RELEASE)".into();
+        assert_eq!(host_code(&bsd, "os"), ("os_too_old", CheckStatus::Fail));
         let mut riscv = Fake::new("linux", &[]);
         riscv.facts.arch = "riscv64".into();
         assert_eq!(host_code(&riscv, "os").0, "os_unsupported");
@@ -4115,7 +4527,10 @@ mod tests {
                         .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'),
                     "{c:?}"
                 );
-                if matches!(c.status, CheckStatus::Warn | CheckStatus::Fail) {
+                if matches!(
+                    c.status,
+                    CheckStatus::Warn | CheckStatus::Fail | CheckStatus::Incomplete
+                ) {
                     assert!(c.fix.is_some(), "{c:?}");
                 }
             }
@@ -4262,14 +4677,17 @@ mod tests {
             let game = dir.join("partner-game-git");
             let url = "https://example.invalid/regia.git";
             put(&game, "Regia.toml", "[project]\nname = \"partner-game\"\n");
+            let patches: String = regia_project_upgrade::distribution::ENGINE_PATCHES
+                .iter()
+                .map(|krate| format!("{krate} = {{ git = \"{url}\", {patch_ref} }}\n"))
+                .collect();
             put(
                 &game,
                 "Cargo.toml",
                 &format!(
                     "[package]\nname = \"partner-game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
                      [dependencies]\nregia = {{ git = \"{url}\", tag = \"v0.9.0\" }}\n\n\
-                     [patch.crates-io]\nnaga = {{ git = \"{url}\", {patch_ref} }}\n\
-                     wgpu-hal = {{ git = \"{url}\", {patch_ref} }}\n"
+                     [patch.crates-io]\n{patches}"
                 ),
             );
             put(&game, "src/main.rs", "fn main() {}\n");
@@ -4506,6 +4924,22 @@ mod tests {
         assert_eq!(project_rows(&fake, &game)["feature_sdks"].0, "ok");
     }
 
+    /// The facade's `steamworks` feature turns the same backend on, so it needs the same SDK.
+    #[test]
+    fn the_facade_steamworks_feature_needs_the_sdk() {
+        let dir = partner_game::root("doctor-project-steam-facade");
+        let game = partner_game::bare(
+            &dir,
+            "regia = { path = \"../engine/crates/regia\", features = [\"steamworks\"] }\n",
+        );
+        let rows = project_rows(&project_fake(), &game);
+        assert_eq!(
+            (rows["feature_sdks"].0, rows["feature_sdks"].1),
+            ("fail", "feature_sdk_missing"),
+            "{rows:?}"
+        );
+    }
+
     #[test]
     fn feature_sdks_read_dependency_and_own_feature_lists() {
         let dir = partner_game::root("doctor-project-features");
@@ -4583,7 +5017,10 @@ mod tests {
                     c.code.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'),
                     "{c:?}"
                 );
-                if matches!(c.status, CheckStatus::Warn | CheckStatus::Fail) {
+                if matches!(
+                    c.status,
+                    CheckStatus::Warn | CheckStatus::Fail | CheckStatus::Incomplete
+                ) {
                     assert!(c.fix.is_some(), "{c:?}");
                 }
             }

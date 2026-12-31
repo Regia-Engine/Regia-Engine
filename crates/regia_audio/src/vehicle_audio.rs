@@ -3,10 +3,11 @@
 //!
 //! Three parts, all in this file:
 //!
-//! - **The format**, `.vehicleaudio.ron` v1 ([`VehicleAudioDef`], `docs/formats/vehicle-audio.md`):
+//! - **The format**, `.vehicleaudio.ron` v2 ([`VehicleAudioDef`], `docs/formats/vehicle-audio.md`):
 //!   engine loops each recorded at an rpm, in an on-load and an off-load set, an optional whine
 //!   layer, tire squeal, rolling noise per ground surface, suspension bumps, wind and the shift
-//!   one-shot.
+//!   one-shot; since v2 also a turbo layer that follows boost, crackle and a blow-off at a throttle
+//!   lift, and one-shots on a fast-rising input, all off by default.
 //! - **The model** ([`VehicleAudioModel`]): a pure, fixed-step function of the drivetrain and wheel
 //!   readout ([`VehicleAudioInputs`]) to per-voice amplitudes and pitches ([`VehicleVoiceOut`]) and
 //!   one-shot triggers ([`VehicleOneShot`]). The two engine layers nearest the smoothed rpm crossfade
@@ -36,12 +37,20 @@ use crate::bus::MUTE_DB;
 use crate::clip::SoundClip;
 use crate::error::AudioError;
 use crate::loopgen::{FilterMode, LoopGenDef, LoopMixInput, LoopNode, LoopNodeDef, NoiseColor, OscShape};
+use crate::rate_trigger::RateTrigger;
 use crate::sound::{PlaybackParams, SoundAsset};
 use crate::spatial::{AudioEmitter, db_to_gain, gain_to_db, polyline};
+use crate::vehicle_transients::{
+    BlowOffSoundDef, BoostDef, Crackle, CrackleSoundDef, LiftDetector, MAX_CRACKLE_SOUNDS, MAX_RATE_TRIGGERS,
+    RateTriggerDef, ThrottleLiftDef, TurboSoundDef, VEHICLE_RATE_INPUTS, default_blow_off_cooldown,
+    default_blow_off_full, default_blow_off_min, default_crackle_fade, default_crackle_rate,
+    default_crackle_rpm, default_crackle_spread, default_engine_side, default_rate_cooldown,
+    default_rate_window, default_turbo_pitch, hit_level,
+};
 use crate::voices::SoundInstanceId;
 
 /// The `.vehicleaudio.ron` format version this engine reads.
-pub const VEHICLE_AUDIO_VERSION: u32 = 1;
+pub const VEHICLE_AUDIO_VERSION: u32 = 2;
 
 /// The file suffix of a vehicle audio definition.
 pub const VEHICLE_AUDIO_SUFFIX: &str = ".vehicleaudio.ron";
@@ -52,7 +61,7 @@ pub const MAX_ENGINE_LAYERS: usize = 8;
 /// Most wheels the model hears; further wheels are ignored.
 pub const MAX_AUDIO_WHEELS: usize = 8;
 
-/// Most one-shots one step can queue (shifts and bumps); more are dropped and counted.
+/// Most one-shots one step can queue (every [`VehicleOneShotKind`]); more are dropped and counted.
 pub const ONE_SHOT_CAPACITY: usize = 16;
 
 /// Sound names with this prefix are generated in code by [`placeholder_sound`].
@@ -234,7 +243,8 @@ fn engine_slot() -> VehicleEmitterSlot {
     VehicleEmitterSlot::Engine
 }
 
-/// A whine or turbo layer: one loop whose level follows rpm.
+/// A whine layer: one loop whose level follows rpm. A layer that follows boost is a
+/// [`TurboSoundDef`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WhineSoundDef {
     /// The loop sound.
@@ -438,7 +448,7 @@ fn default_exhaust_pos() -> [f32; 3] {
     [0.4, -0.25, 2.1]
 }
 
-/// The RON form of a vehicle's sound (`.vehicleaudio.ron`), version 1.
+/// The RON form of a vehicle's sound (`.vehicleaudio.ron`), version 2.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VehicleAudioDef {
     /// Format version; must be [`VEHICLE_AUDIO_VERSION`].
@@ -450,7 +460,7 @@ pub struct VehicleAudioDef {
     pub bus: Option<String>,
     /// The engine.
     pub engine: EngineSoundDef,
-    /// A whine or turbo layer.
+    /// A whine layer that follows rpm.
     #[serde(default)]
     pub whine: Option<WhineSoundDef>,
     /// The tires.
@@ -465,6 +475,24 @@ pub struct VehicleAudioDef {
     /// Emitter placement.
     #[serde(default)]
     pub emitters: EmitterPlacementDef,
+    /// How boost spools (v2).
+    #[serde(default)]
+    pub boost: BoostDef,
+    /// A turbo layer that follows boost (v2).
+    #[serde(default)]
+    pub turbo: Option<TurboSoundDef>,
+    /// What counts as a throttle lift, for `crackle` and `blow_off` (v2).
+    #[serde(default)]
+    pub lift: ThrottleLiftDef,
+    /// Pops after a throttle lift (v2).
+    #[serde(default)]
+    pub crackle: Option<CrackleSoundDef>,
+    /// A one-shot at a throttle lift under boost (v2).
+    #[serde(default)]
+    pub blow_off: Option<BlowOffSoundDef>,
+    /// One-shots on an input that rises fast, at most [`MAX_RATE_TRIGGERS`] (v2).
+    #[serde(default)]
+    pub rate_triggers: Vec<RateTriggerDef>,
 }
 
 /// Why a `.vehicleaudio.ron` did not load.
@@ -539,8 +567,11 @@ impl VehicleAudioDef {
             .map_err(|e| VehicleAudioError::Parse(e.to_string()))
     }
 
-    /// Runs the migrator chain up to [`VEHICLE_AUDIO_VERSION`] (none at v1; `docs/specs/12-assets.md`
-    /// § 4a). Returns the version reached.
+    /// Runs the migrator chain up to [`VEHICLE_AUDIO_VERSION`] (`docs/specs/12-assets.md` § 4a).
+    /// Returns the version reached.
+    ///
+    /// v1 → v2 turns every v2 feature off. A v1 reader ignored keys it did not know, so a v1 file
+    /// that happens to hold a key of a v2 field still sounds as it did.
     ///
     /// # Errors
     /// [`VehicleAudioError::Version`] for a newer or zero version.
@@ -551,7 +582,15 @@ impl VehicleAudioDef {
                 expected: VEHICLE_AUDIO_VERSION,
             });
         }
-        // v1 is the first version: nothing older exists to migrate from.
+        if self.format_version == 1 {
+            self.boost = BoostDef::default();
+            self.turbo = None;
+            self.lift = ThrottleLiftDef::default();
+            self.crackle = None;
+            self.blow_off = None;
+            self.rate_triggers = Vec::new();
+            self.format_version = 2;
+        }
         Ok(self.format_version)
     }
 
@@ -698,6 +737,99 @@ impl VehicleAudioDef {
                 return Err(bad(field, "the engine plays at Engine or Exhaust"));
             }
         }
+        self.validate_transients()
+    }
+
+    /// The v2 part of [`Self::validate`].
+    fn validate_transients(&self) -> Result<(), VehicleAudioError> {
+        let within = |field: &str, v: f32, lo: f32, hi: f32| {
+            if (lo..=hi).contains(&v) {
+                Ok(())
+            } else {
+                Err(bad(field, format!("{v} is outside {lo}..={hi}")))
+            }
+        };
+        let body_slot = |field: &str, slot: VehicleEmitterSlot| {
+            if matches!(slot, VehicleEmitterSlot::Wheel(_)) {
+                Err(bad(field, "plays at Engine or Exhaust"))
+            } else {
+                Ok(())
+            }
+        };
+        let boost = &self.boost;
+        within("boost.spool_up_secs", boost.spool_up_secs, 0.0, 10.0)?;
+        within("boost.spool_down_secs", boost.spool_down_secs, 0.0, 10.0)?;
+        within("boost.from_rpm", boost.from_rpm, 0.0, 100_000.0)?;
+        if !(boost.full_rpm.is_finite() && boost.full_rpm > boost.from_rpm) {
+            return Err(bad("boost.full_rpm", "must be finite and above `from_rpm`"));
+        }
+        if let Some(turbo) = &self.turbo {
+            check_sound("turbo.sound", &turbo.sound)?;
+            check_curve("turbo.gain_curve", &turbo.gain_curve)?;
+            check_curve("turbo.pitch_curve", &turbo.pitch_curve)?;
+            for (i, &(_, ratio)) in turbo.pitch_curve.iter().enumerate() {
+                within(&format!("turbo.pitch_curve[{i}]"), ratio, 0.05, 8.0)?;
+            }
+            body_slot("turbo.slot", turbo.slot)?;
+        }
+        let lift = &self.lift;
+        within("lift.from", lift.from, 0.0, 1.0)?;
+        within("lift.to", lift.to, 0.0, 1.0)?;
+        if lift.to >= lift.from {
+            return Err(bad("lift.to", "must be below `from`"));
+        }
+        within("lift.within_secs", lift.within_secs, 0.0, 10.0)?;
+        if let Some(crackle) = &self.crackle {
+            if crackle.sounds.is_empty() || crackle.sounds.len() > MAX_CRACKLE_SOUNDS {
+                return Err(bad(
+                    "crackle.sounds",
+                    format!("needs 1 to {MAX_CRACKLE_SOUNDS} sounds"),
+                ));
+            }
+            for (i, sound) in crackle.sounds.iter().enumerate() {
+                check_sound(&format!("crackle.sounds[{i}]"), sound)?;
+            }
+            within("crackle.gain_db", crackle.gain_db, -100.0, 24.0)?;
+            within("crackle.level_spread_db", crackle.level_spread_db, 0.0, 60.0)?;
+            within("crackle.rate_hz", crackle.rate_hz, 0.0, 200.0)?;
+            if !(crackle.fade_secs > 0.0 && crackle.fade_secs <= 30.0) {
+                return Err(bad("crackle.fade_secs", "must be above 0 and at most 30"));
+            }
+            within("crackle.min_rpm", crackle.min_rpm, 0.0, 100_000.0)?;
+            body_slot("crackle.slot", crackle.slot)?;
+        }
+        if let Some(blow_off) = &self.blow_off {
+            check_sound("blow_off.sound", &blow_off.sound)?;
+            within("blow_off.gain_db", blow_off.gain_db, -100.0, 24.0)?;
+            within("blow_off.min_boost", blow_off.min_boost, 0.0, 1.0)?;
+            if !(blow_off.full_boost.is_finite() && blow_off.full_boost > blow_off.min_boost) {
+                return Err(bad("blow_off.full_boost", "must be finite and above `min_boost`"));
+            }
+            within("blow_off.cooldown_secs", blow_off.cooldown_secs, 0.0, 60.0)?;
+            body_slot("blow_off.slot", blow_off.slot)?;
+        }
+        if self.rate_triggers.len() > MAX_RATE_TRIGGERS {
+            return Err(bad(
+                "rate_triggers",
+                format!("at most {MAX_RATE_TRIGGERS} triggers"),
+            ));
+        }
+        for (i, trigger) in self.rate_triggers.iter().enumerate() {
+            let field = |name: &str| format!("rate_triggers[{i}].{name}");
+            if !VEHICLE_RATE_INPUTS.contains(&trigger.input.as_str()) {
+                return Err(bad(
+                    field("input"),
+                    format!("`{}` is not one of {VEHICLE_RATE_INPUTS:?}", trigger.input),
+                ));
+            }
+            check_sound(&field("sound"), &trigger.sound)?;
+            within(&field("gain_db"), trigger.gain_db, -100.0, 24.0)?;
+            trigger
+                .settings()
+                .check()
+                .map_err(|(name, message)| bad(field(name), message))?;
+            body_slot(&field("slot"), trigger.slot)?;
+        }
         Ok(())
     }
 
@@ -781,7 +913,67 @@ impl VehicleAudioDef {
             }),
             smoothing: SmoothingDef::default(),
             emitters: EmitterPlacementDef::default(),
+            boost: BoostDef::default(),
+            turbo: None,
+            lift: ThrottleLiftDef::default(),
+            crackle: None,
+            blow_off: None,
+            rate_triggers: Vec::new(),
         }
+    }
+
+    /// The placeholder car with every v2 feature on: the turbo layer, crackle, the blow-off and a
+    /// throttle-punch one-shot. Its sounds are generated in code like those of
+    /// [`Self::placeholder`].
+    #[must_use]
+    pub fn placeholder_turbo() -> Self {
+        let sound = |name: &str| format!("{PLACEHOLDER_PREFIX}{name}");
+        Self {
+            name: "placeholder_turbo_car".into(),
+            turbo: Some(TurboSoundDef {
+                sound: sound("turbo"),
+                gain_curve: vec![(0.0, -100.0), (0.1, -44.0), (0.5, -26.0), (1.0, -16.0)],
+                pitch_curve: default_turbo_pitch(),
+                slot: default_engine_side(),
+            }),
+            crackle: Some(CrackleSoundDef {
+                sounds: vec![sound("crackle_1"), sound("crackle_2"), sound("crackle_3")],
+                gain_db: -4.0,
+                level_spread_db: default_crackle_spread(),
+                rate_hz: default_crackle_rate(),
+                fade_secs: default_crackle_fade(),
+                min_rpm: default_crackle_rpm(),
+                seed: 1,
+                slot: VehicleEmitterSlot::Exhaust,
+            }),
+            blow_off: Some(BlowOffSoundDef {
+                sound: sound("blow_off"),
+                gain_db: -8.0,
+                min_boost: default_blow_off_min(),
+                full_boost: default_blow_off_full(),
+                cooldown_secs: default_blow_off_cooldown(),
+                slot: default_engine_side(),
+            }),
+            rate_triggers: vec![RateTriggerDef {
+                input: "throttle".into(),
+                sound: sound("punch"),
+                gain_db: -8.0,
+                rate_per_sec: 4.0,
+                full_rate_per_sec: 0.0,
+                window_secs: default_rate_window(),
+                cooldown_secs: default_rate_cooldown(),
+                slot: default_engine_side(),
+            }],
+            ..Self::placeholder()
+        }
+    }
+
+    /// The definition uses a v2 feature.
+    fn has_transients(&self) -> bool {
+        self.turbo.is_some()
+            || self.crackle.is_some()
+            || self.blow_off.is_some()
+            || !self.rate_triggers.is_empty()
     }
 }
 
@@ -838,10 +1030,10 @@ fn check_layers(field: &str, layers: &[EngineLayerDef], may_be_empty: bool) -> R
     Ok(())
 }
 
-/// Versions a migrator accepts below the current one (none at v1), for `cargo xtask check-formats`.
+/// Versions a migrator accepts below the current one, for `cargo xtask check-formats`.
 #[must_use]
 pub fn vehicle_audio_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
 }
 
 /// The serde field-list fingerprint of `.vehicleaudio.ron` (hashed by `cargo xtask check-formats`):
@@ -863,6 +1055,12 @@ pub fn vehicle_audio_schema_fingerprint() -> String {
         serde_field_names::<WindSoundDef>(),
         serde_field_names::<SmoothingDef>(),
         serde_field_names::<EmitterPlacementDef>(),
+        serde_field_names::<BoostDef>(),
+        serde_field_names::<TurboSoundDef>(),
+        serde_field_names::<ThrottleLiftDef>(),
+        serde_field_names::<CrackleSoundDef>(),
+        serde_field_names::<BlowOffSoundDef>(),
+        serde_field_names::<RateTriggerDef>(),
         serde_variant_names::<VehicleEmitterSlot>(),
     ])
 }
@@ -994,6 +1192,9 @@ pub struct VehicleAudioInputs {
     pub wheels: [WheelAudioInput; MAX_AUDIO_WHEELS],
     /// How many entries of `wheels` are real.
     pub wheel_count: usize,
+    /// The boost the engine is heading for, 0..1, when the game simulates one. `None`: the model
+    /// derives it from load and engine speed ([`BoostDef`]).
+    pub boost: Option<f32>,
 }
 
 /// What a voice of the model is.
@@ -1011,6 +1212,8 @@ pub enum VehicleVoiceRole {
     Squeal(u8),
     /// Rolling noise of a wheel.
     Rolling(u8),
+    /// The turbo layer.
+    Turbo,
 }
 
 impl VehicleVoiceRole {
@@ -1024,6 +1227,7 @@ impl VehicleVoiceRole {
             Self::Wind => "wind".into(),
             Self::Squeal(i) => format!("squeal_{i}"),
             Self::Rolling(i) => format!("rolling_{i}"),
+            Self::Turbo => "turbo".into(),
         }
     }
 
@@ -1041,6 +1245,7 @@ impl VehicleVoiceRole {
             Self::Wind => 0x300,
             Self::Squeal(i) => 0x400 | u32::from(i),
             Self::Rolling(i) => 0x500 | u32::from(i),
+            Self::Turbo => 0x600,
         }
     }
 }
@@ -1069,12 +1274,18 @@ pub enum VehicleOneShotKind {
     Shift,
     /// A suspension bump.
     Bump,
+    /// A pop after a throttle lift.
+    Crackle,
+    /// The blow-off at a throttle lift under boost.
+    BlowOff,
+    /// An input that rose fast (`rate_triggers`).
+    Rate,
 }
 
 /// A one-shot the model asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VehicleOneShot {
-    /// Shift or bump.
+    /// What fired it.
     pub kind: VehicleOneShotKind,
     /// Where it plays.
     pub slot: VehicleEmitterSlot,
@@ -1097,6 +1308,8 @@ pub struct VehicleAudioParams {
     pub dip: f32,
     /// The rev limiter is cutting this step.
     pub limiter_cutting: bool,
+    /// Smoothed boost 0..1.
+    pub boost: f32,
 }
 
 /// The fixed-step vehicle sound model (see the module docs). Build it once per vehicle with
@@ -1126,6 +1339,48 @@ pub struct VehicleAudioModel {
     bumps_fired: u64,
     cached_dt: f32,
     coefficients: [f32; 5],
+    /// Boost's coefficients at `cached_dt`: building, falling.
+    boost_coefficients: [f32; 2],
+    lift: LiftDetector,
+    /// Boost at the last step with the throttle at `lift.from` or more: what a lift vents.
+    boost_held: f32,
+    lifts: u64,
+    crackle: Crackle,
+    crackle_sounds: Vec<u16>,
+    crackles_fired: u64,
+    blow_off_sound: Option<u16>,
+    blow_off_cooldown: f32,
+    blow_offs_fired: u64,
+    rate_triggers: Vec<(RateInput, u16, RateTrigger)>,
+    rate_triggers_fired: u64,
+}
+
+/// A [`VEHICLE_RATE_INPUTS`] name, resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RateInput {
+    Throttle,
+    Rpm,
+    EngineTorque,
+    Speed,
+    Boost,
+}
+
+impl RateInput {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "throttle" => Self::Throttle,
+            "rpm" => Self::Rpm,
+            "engine_torque" => Self::EngineTorque,
+            "speed" => Self::Speed,
+            "boost" => Self::Boost,
+            _ => return None,
+        })
+    }
+
+    /// A gear change cuts this input and gives it back, which is not the driver's doing.
+    fn cut_by_shifts(self) -> bool {
+        matches!(self, Self::Throttle | Self::EngineTorque)
+    }
 }
 
 impl VehicleAudioModel {
@@ -1202,6 +1457,25 @@ impl VehicleAudioModel {
         }
         let shift_sound = engine.shift.as_ref().map(|s| intern(&s.sound));
         let bump_sound = def.tires.bump.as_ref().map(|b| intern(&b.sound));
+        // The v2 sounds and voices come last: the indices of a v1 definition never move.
+        if let Some(turbo) = &def.turbo {
+            voices.push(voice(VehicleVoiceRole::Turbo, turbo.slot, intern(&turbo.sound)));
+        }
+        let crackle_sounds = def
+            .crackle
+            .iter()
+            .flat_map(|c| &c.sounds)
+            .map(|s| intern(s))
+            .collect();
+        let blow_off_sound = def.blow_off.as_ref().map(|b| intern(&b.sound));
+        let rate_triggers = def
+            .rate_triggers
+            .iter()
+            .filter_map(|t| {
+                let input = RateInput::from_name(&t.input)?;
+                Some((input, intern(&t.sound), RateTrigger::new(t.settings())))
+            })
+            .collect();
         let on_rpms = engine.on_load.iter().map(|l| l.rpm).collect();
         let off_rpms = engine.off_load.iter().map(|l| l.rpm).collect();
         Ok(Self {
@@ -1232,6 +1506,18 @@ impl VehicleAudioModel {
             bumps_fired: 0,
             cached_dt: f32::NAN,
             coefficients: [1.0; 5],
+            boost_coefficients: [1.0; 2],
+            lift: LiftDetector::default(),
+            boost_held: 0.0,
+            lifts: 0,
+            crackle: Crackle::default(),
+            crackle_sounds,
+            crackles_fired: 0,
+            blow_off_sound,
+            blow_off_cooldown: 0.0,
+            blow_offs_fired: 0,
+            rate_triggers,
+            rate_triggers_fired: 0,
         })
     }
 
@@ -1275,6 +1561,30 @@ impl VehicleAudioModel {
     #[must_use]
     pub fn bumps_fired(&self) -> u64 {
         self.bumps_fired
+    }
+
+    /// Throttle lifts so far (counted whether or not the definition has a crackle or a blow-off).
+    #[must_use]
+    pub fn lifts(&self) -> u64 {
+        self.lifts
+    }
+
+    /// Crackle pops fired so far.
+    #[must_use]
+    pub fn crackles_fired(&self) -> u64 {
+        self.crackles_fired
+    }
+
+    /// Blow-offs fired so far.
+    #[must_use]
+    pub fn blow_offs_fired(&self) -> u64 {
+        self.blow_offs_fired
+    }
+
+    /// Rate-of-change one-shots fired so far, over all `rate_triggers`.
+    #[must_use]
+    pub fn rate_triggers_fired(&self) -> u64 {
+        self.rate_triggers_fired
     }
 
     /// One-shots dropped because a step queued more than [`ONE_SHOT_CAPACITY`] before a drain.
@@ -1326,6 +1636,11 @@ impl VehicleAudioModel {
             one_pole_coefficient(s.tire_secs, dt),
             one_pole_coefficient(LIMITER_SMOOTHING_SECS, dt),
         ];
+        let boost = &self.def.boost;
+        self.boost_coefficients = [
+            one_pole_coefficient(boost.spool_up_secs, dt),
+            one_pole_coefficient(boost.spool_down_secs, dt),
+        ];
         self.cached_dt = dt;
     }
 
@@ -1375,6 +1690,23 @@ impl VehicleAudioModel {
             load_target(engine, inputs.throttle, inputs.engine_torque)
         };
         self.params.load = smooth(self.params.load, load, c_load).clamp(0.0, 1.0);
+
+        // Boost: the game's own, or derived. It builds and falls with its own time constants.
+        let boost_target = match inputs.boost {
+            Some(boost) if boost.is_finite() => boost.clamp(0.0, 1.0),
+            Some(_) => self.params.boost,
+            None => {
+                let load = load_target(engine, inputs.throttle, inputs.engine_torque);
+                self.def.boost.derived_target(load, rpm_target)
+            }
+        };
+        let [c_up, c_down] = if first { [1.0; 2] } else { self.boost_coefficients };
+        let c_boost = if boost_target > self.params.boost {
+            c_up
+        } else {
+            c_down
+        };
+        self.params.boost = smooth(self.params.boost, boost_target, c_boost).clamp(0.0, 1.0);
 
         // Rev limiter: a fixed rhythm counted in steps, never a clock. The fastest rhythm a step
         // can show is one cut every other step (half the step rate); a faster `rate_hz` would
@@ -1477,9 +1809,23 @@ impl VehicleAudioModel {
                 (1.0 + speed * wind.pitch_per_mps).clamp(0.5, 2.0),
             )
         });
+        let boost = self.params.boost;
+        let turbo_level = self.def.turbo.as_ref().map(|turbo| {
+            (
+                db_to_gain(polyline(&turbo.gain_curve, boost)),
+                polyline(&turbo.pitch_curve, boost),
+            )
+        });
         let wheel_count = inputs.wheel_count.min(MAX_AUDIO_WHEELS);
         for voice in &mut self.voices {
             match voice.role {
+                VehicleVoiceRole::Turbo => {
+                    if let Some((amplitude, pitch)) = turbo_level {
+                        voice.weight = 1.0;
+                        voice.amplitude = smooth(voice.amplitude, amplitude, c_gain);
+                        voice.pitch = smooth(voice.pitch, pitch, c_gain);
+                    }
+                }
                 VehicleVoiceRole::EngineOn(i) => {
                     let i = usize::from(i);
                     voice.weight = weight_of(&on, i);
@@ -1600,14 +1946,131 @@ impl VehicleAudioModel {
             }
         }
 
+        if first {
+            self.restart_transients(inputs, throttle);
+        } else if dt > 0.0 {
+            self.step_lift(inputs, throttle, dt);
+            self.step_rate_triggers(inputs, throttle, dt);
+        }
+
         if !snap {
             self.started = true;
             self.steps += 1;
         }
     }
 
+    /// The value a rate trigger watches (`throttle` is the finite throttle of this step).
+    fn rate_input(&self, input: RateInput, inputs: &VehicleAudioInputs, throttle: f32) -> f32 {
+        match input {
+            RateInput::Throttle => throttle,
+            RateInput::Rpm => inputs.rpm,
+            RateInput::EngineTorque => inputs.engine_torque,
+            RateInput::Speed => inputs.speed.abs(),
+            RateInput::Boost => self.params.boost,
+        }
+    }
+
+    /// Takes this step's inputs as the starting point of the lift, the crackle and the rate
+    /// triggers, without firing any.
+    fn restart_transients(&mut self, inputs: &VehicleAudioInputs, throttle: f32) {
+        self.crackle.stop();
+        self.lift.reset();
+        self.lift.step(&self.def.lift, throttle, 0.0);
+        self.boost_held = self.params.boost;
+        for i in 0..self.rate_triggers.len() {
+            let value = self.rate_input(self.rate_triggers[i].0, inputs, throttle);
+            self.rate_triggers[i].2.restart_at(value);
+        }
+    }
+
+    /// The throttle lift, and the crackle and blow-off that follow it.
+    fn step_lift(&mut self, inputs: &VehicleAudioInputs, throttle: f32, dt: f32) {
+        self.blow_off_cooldown = (self.blow_off_cooldown - dt).max(0.0);
+        // During a gear change the throttle that reaches the engine is cut. Unless the definition
+        // asks for it that is no lift, so the detector keeps its state until the gear is in.
+        let cut_by_shift = inputs.shifting && !self.def.lift.on_shift;
+        if !cut_by_shift {
+            if throttle >= self.def.lift.from {
+                self.boost_held = self.params.boost;
+            }
+            if throttle > self.def.lift.to {
+                self.crackle.stop();
+            }
+            if self.lift.step(&self.def.lift, throttle, dt) {
+                self.lifts += 1;
+                if let Some(crackle) = &self.def.crackle {
+                    self.crackle.start(crackle, self.lifts);
+                }
+                self.fire_blow_off();
+            }
+        }
+        let Some(crackle) = &self.def.crackle else { return };
+        let Some(pop) = self.crackle.step(crackle, self.params.rpm, dt) else {
+            return;
+        };
+        let Some(&sound) = self.crackle_sounds.get(pop.sound) else {
+            return;
+        };
+        let (slot, amplitude) = (crackle.slot, db_to_gain(crackle.gain_db + pop.level_db));
+        self.crackles_fired += 1;
+        self.push_one_shot(VehicleOneShot {
+            kind: VehicleOneShotKind::Crackle,
+            slot,
+            sound,
+            amplitude,
+        });
+    }
+
+    /// The blow-off of a lift that starts now, if the engine held enough boost.
+    fn fire_blow_off(&mut self) {
+        let (Some(blow_off), Some(sound)) = (&self.def.blow_off, self.blow_off_sound) else {
+            return;
+        };
+        if self.boost_held <= blow_off.min_boost || self.blow_off_cooldown > 0.0 {
+            return;
+        }
+        let strength = (self.boost_held - blow_off.min_boost) / (blow_off.full_boost - blow_off.min_boost);
+        let (slot, amplitude) = (blow_off.slot, db_to_gain(blow_off.gain_db) * hit_level(strength));
+        self.blow_off_cooldown = blow_off.cooldown_secs;
+        self.blow_offs_fired += 1;
+        self.push_one_shot(VehicleOneShot {
+            kind: VehicleOneShotKind::BlowOff,
+            slot,
+            sound,
+            amplitude,
+        });
+    }
+
+    fn step_rate_triggers(&mut self, inputs: &VehicleAudioInputs, throttle: f32, dt: f32) {
+        for i in 0..self.rate_triggers.len() {
+            let (input, sound, _) = self.rate_triggers[i];
+            let value = self.rate_input(input, inputs, throttle);
+            let trigger = &mut self.rate_triggers[i].2;
+            if inputs.shifting && input.cut_by_shifts() {
+                trigger.hold(dt);
+                continue;
+            }
+            let Some(strength) = trigger.step(value, dt) else {
+                continue;
+            };
+            let Some(def) = self.def.rate_triggers.get(i) else {
+                continue;
+            };
+            let (slot, amplitude) = (def.slot, db_to_gain(def.gain_db) * hit_level(strength));
+            self.rate_triggers_fired += 1;
+            self.push_one_shot(VehicleOneShot {
+                kind: VehicleOneShotKind::Rate,
+                slot,
+                sound,
+                amplitude,
+            });
+        }
+    }
+
     /// FNV-1a over every smoothed parameter, voice (role, sound, amplitude and pitch bits) and
-    /// queued one-shot: equal inputs stepped equally give equal digests.
+    /// queued one-shot: equal inputs stepped equally give equal digests. Boost, the lift count, the
+    /// crackle's age and the triggers' measured rates are part of it only for a definition that uses
+    /// a v2 feature, so the digests of a v1 definition are those of a v1 build.
     #[must_use]
     pub fn parameter_digest(&self) -> u64 {
         let mut h = 0xCBF2_9CE4_8422_2325_u64;
@@ -1632,6 +2095,14 @@ impl VehicleAudioModel {
             eat(shot.kind as u32);
             eat(u32::from(shot.sound));
             eat(shot.amplitude.to_bits());
+        }
+        if self.def.has_transients() {
+            eat(p.boost.to_bits());
+            eat(self.lifts as u32);
+            eat(self.crackle.age().unwrap_or(-1.0).to_bits());
+            for (_, _, trigger) in &self.rate_triggers {
+                eat(trigger.rate().to_bits());
+            }
         }
         h
     }
@@ -1904,7 +2375,8 @@ impl Audio {
 /// Generates a placeholder sound named `name` (`placeholder:engine_on_<rpm>`,
 /// `placeholder:engine_off_<rpm>`, `placeholder:whine_<rpm>`, `placeholder:squeal`,
 /// `placeholder:roll_asphalt`, `placeholder:roll_gravel`, `placeholder:wind`, `placeholder:shift`,
-/// `placeholder:bump`). Returns `None` for any other name. These are generated test signals, not
+/// `placeholder:bump`, `placeholder:turbo`, `placeholder:crackle_1` to `_3`, `placeholder:blow_off`,
+/// `placeholder:punch`). Returns `None` for any other name. These are generated test signals, not
 /// recordings: an engine loop is a harmonic stack at the firing frequency of a four-cylinder
 /// four-stroke (`rpm / 60 × 4 / 2`) with a half-order rumble, rendered by `loopgen` (seamless,
 /// deterministic); the others are filtered noise, and the one-shots are decaying noise bursts.
@@ -2046,6 +2518,45 @@ pub fn placeholder_sound(name: &str) -> Option<Result<SoundAsset, AudioError>> {
             ),
             "shift" => return Some(burst(0x5_41F7, 0.09, 0.025, 0.5, 0.6)),
             "bump" => return Some(burst(0xB0_4B, 0.18, 0.05, 0.08, 0.8)),
+            // A whistle over an airy hiss, recorded at pitch 1 = 3 kHz.
+            "turbo" => loop_def(
+                key,
+                1.0,
+                vec![
+                    node(
+                        "w",
+                        LoopNode::Osc {
+                            shape: OscShape::Sine,
+                            hz: 3000.0,
+                            detune_cents: 0.0,
+                            gain: 0.35,
+                            phase: 0.0,
+                        },
+                    ),
+                    node(
+                        "n",
+                        LoopNode::Noise {
+                            color: NoiseColor::White,
+                            gain: 0.6,
+                        },
+                    ),
+                    node(
+                        "bp",
+                        LoopNode::Filter {
+                            input: "n".into(),
+                            mode: FilterMode::BandPass,
+                            cutoff_hz: 3000.0,
+                            q: 1.5,
+                        },
+                    ),
+                    mix("out", &[("w", 1.0), ("bp", 1.0)]),
+                ],
+            ),
+            "crackle_1" => return Some(burst(0xC4AC_0001, 0.06, 0.03, 0.7, 0.9)),
+            "crackle_2" => return Some(burst(0xC4AC_0002, 0.09, 0.05, 0.35, 0.9)),
+            "crackle_3" => return Some(burst(0xC4AC_0003, 0.12, 0.08, 0.2, 0.95)),
+            "blow_off" => return Some(burst(0xB10F, 0.45, 0.4, 0.6, 0.7)),
+            "punch" => return Some(burst(0x9A4C, 0.3, 0.22, 0.12, 0.9)),
             _ => return None,
         }
     };
@@ -2628,7 +3139,8 @@ mod tests {
         let def = VehicleAudioDef::placeholder();
         let text = def.to_ron().expect("writes");
         assert_eq!(VehicleAudioDef::from_ron(&text).expect("reads back"), def);
-        let newer = text.replacen("format_version: 1", "format_version: 2", 1);
+        let newer = text.replacen("format_version: 2", "format_version: 3", 1);
+        assert_ne!(newer, text);
         assert_eq!(
             VehicleAudioDef::from_ron(&newer).expect_err("newer").code(),
             "vehicle_audio_version"
@@ -2663,15 +3175,22 @@ mod tests {
             "slip_angle_peak_deg",
             "rolling",
             "Exhaust",
+            "spool_up_secs",
+            "pitch_curve",
+            "within_secs",
+            "level_spread_db",
+            "min_boost",
+            "full_rate_per_sec",
         ] {
             assert!(f.contains(field), "{field} missing from {f}");
         }
-        assert!(vehicle_audio_migration_sources().is_empty());
+        assert_eq!(vehicle_audio_migration_sources(), [1]);
     }
 
     #[test]
     fn every_placeholder_sound_is_generated() {
-        let m = model();
+        let m = VehicleAudioModel::new(VehicleAudioDef::placeholder_turbo(), 4).expect("valid");
+        assert!(m.sounds().len() >= model().sounds().len() + 6);
         for name in m.sounds() {
             let asset = placeholder_sound(name)
                 .expect("a placeholder name")

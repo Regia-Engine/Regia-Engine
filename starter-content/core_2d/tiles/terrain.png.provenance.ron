@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "tiles/terrain.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 500,
+        params_hash: "b3:8bb05711560d7be9894d0c97f3ed3c6da20910795b85ac316dcf9c5e297ccf43",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:25aec675873cfba43323969559dc9678c131654bd6bbeca84e3392019607e1ca",
+)

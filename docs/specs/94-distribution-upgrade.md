@@ -86,6 +86,11 @@ As built (ADR-5821): `EngineTooOld` carries the required version for the message
 `Current`, `UpgradeNeeded` and `Unpinned`, `stamp()` is the line `--write` writes (`UpgradeNeeded`, `Unpinned`),
 and `EngineVersion::parse` also accepts a leading `v` (a tag name).
 
+Release tags (ADR-16875): `SNAPSHOT_TAG: Option<&str>` is the tag the build was released with (`REGIA_SNAPSHOT_TAG` at
+compile time, checked by the crate's build script), `VERSION_TEXT` is the version with that tag in parentheses,
+`release_tag()` is the tag a new project outside a checkout pins (`SNAPSHOT_TAG`, else `v<version>`), and
+`version_of_tag(tag)` is the version a tag names, `None` for a date. `regia_core::release_tag` has the forms of a tag.
+
 ### 3.2 `regia_cli::distribution` (desktop tool library)
 
 - `EngineSource`: `Path(PathBuf)` (absolute: an engine checkout or an installed release; relative: a copy inside the
@@ -134,7 +139,8 @@ tracked files of the tag), otherwise from a walk that skips `target/` and `.git*
 (`release_manifest_invalid`, ADR-7871). It writes
 `<out>/regia-engine-<version>/` and refuses an existing destination (`release_exists`) and a git checkout with
 uncommitted changes to tracked files (`release_dirty`; `--allow-dirty` packages it and writes `commit` as
-`<sha>-dirty`). A game developer then builds the
+`<sha>-dirty`). Before it copies anything it runs `cargo metadata --locked` in the engine and refuses a `Cargo.lock`
+that does not match the manifests (`release_lock_stale`). A game developer then builds the
 CLI from the release (`cargo install --path regia-engine-<version>/crates/regia_cli`) and creates projects with
 `regia new NAME --engine-source path:<release dir>`, or copies the release into the project and pins
 `path:vendor/regia-engine-<version>`.
@@ -144,11 +150,26 @@ path:<dir>` the directory's version (its release manifest, else its `Cargo.toml 
 equal the running engine's version (`engine_source_version_mismatch`; a directory with neither is
 `engine_source_missing`). A git tag that names another version (`v0.2.5`, `0.2.5`) is the same
 `engine_source_version_mismatch` error, so a tag cannot downgrade a project (ADR-1957 § 5); a tag that names no version
-is a warning (`engine_tag_unverified`): the command cannot fetch it. Without `--engine`
-the pin is left as it is and reported; a pin naming another version is a warning (`engine_pin_stale`: a git tag
-or registry version that parses as one, or a path whose release manifest or workspace names one; ADR-5821), as are
-engine crates from more than one source (`engine_sources_mixed`) and `--engine` on a project with no engine
-dependency (`engine_pin_empty`).
+is a warning (`engine_tag_unverified`): the command cannot fetch it.
+
+A date tag (`YYYY.MM.DD`, or `YYYY.MM.DD.N` for a rebuild on the same day) names a weekly release, not a version, and
+compares only with the date tag the running `regia` was built under (`REGIA_SNAPSHOT_TAG`; ADR-17287). `--engine` with
+another date tag, older or newer, is `engine_source_version_mismatch`; when the running `regia` has no date tag it is
+`engine_tag_unverified`. A tag that starts with a four-digit year and a dot but is not a valid date tag is
+`engine_tag_invalid`: an error for `--engine`, a warning for a tag the project already pins. A pinned date tag is
+`engine_pin_stale` only when it is older than the running date tag.
+
+Without `--engine` the lines of a project that pins the engine by git move too, because content, `Regia.toml` and the
+Cargo files must name one engine after an upgrade (ADR-17811). An older release tag of the public repository moves to
+the tag this `regia` was released with, with the root patch lines of that release. A tag that is this engine stays.
+Every other git pin that is not this engine is the error `engine_pin_unmovable` and nothing is written: another
+repository, a branch, a commit, a tag that names no release, a newer engine, or a `regia` built from source, which has
+no release tag. The message holds the command to run.
+
+A path or registry pin is left as it is and reported; a pin naming another version is a warning
+(`engine_pin_stale`: a git tag or registry version that parses as one, or a path whose release manifest or workspace
+names one; ADR-5821), as are engine crates from more than one source (`engine_sources_mixed`) and `--engine` on a
+project with no engine dependency (`engine_pin_empty`).
 
 ## 4. Files and formats
 

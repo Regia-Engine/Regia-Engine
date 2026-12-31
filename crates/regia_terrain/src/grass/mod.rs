@@ -13,6 +13,8 @@
 //!   mirror of the GPU placement, unit-tested).
 //! - [`quality`]: [`GrassQuality`] tiers and their [`GrassBudget`], the cheap fallback for
 //!   Low, Deck and Mobile included.
+//! - [`far`]: the field's colour and cover for the ground past the blades (ADR-16655, off by
+//!   default).
 //! - [`control`]: [`TerrainGrassHandle`], the agent-protocol handle (`terrain.grass`,
 //!   `terrain.set_grass`).
 //!
@@ -32,7 +34,9 @@ use thiserror::Error;
 
 use crate::ScatterExclusion;
 
+pub mod canopy;
 pub mod control;
+pub mod far;
 pub mod mask;
 pub mod quality;
 pub mod select;
@@ -42,7 +46,8 @@ pub mod blade_response;
 pub mod trample;
 pub mod trample_run;
 
-pub use control::{GrassGust, GrassReport, GrassRequest, TerrainGrassHandle};
+pub use canopy::GrassCanopy;
+pub use control::{GrassGust, GrassReport, GrassRequest, GrassSetLoad, TerrainGrassHandle};
 pub use mask::{GrassMask, GrassMaskInputs, GrassMultipliers, MultiplierImage};
 pub use quality::{GrassBudget, GrassQuality};
 pub use select::{
@@ -295,44 +300,47 @@ impl GrassClass {
     ///
     /// [`GrassError::BadParameter`] or [`GrassError::Invalid`] naming the field.
     pub fn validate(&self, layer_count: Option<usize>) -> Result<(), GrassError> {
+        first_problem(|out| self.collect_problems(layer_count, out))
+    }
+
+    /// Appends every rule the class breaks to `out`, in field order.
+    fn collect_problems(&self, layer_count: Option<usize>, out: &mut Vec<GrassError>) {
         let bad = |field: &'static str, value: f32| GrassError::BadParameter {
             class: self.name.clone(),
             field,
             value,
         };
-        let check = |field: &'static str, value: f32, lo: f32, hi: f32| {
-            if value.is_finite() && (lo..=hi).contains(&value) {
-                Ok(())
-            } else {
-                Err(bad(field, value))
+        let check = |out: &mut Vec<GrassError>, field: &'static str, value: f32, lo: f32, hi: f32| {
+            if !(value.is_finite() && (lo..=hi).contains(&value)) {
+                out.push(bad(field, value));
             }
         };
         if self.name.trim().is_empty() {
-            return Err(GrassError::Invalid("a class has an empty name".into()));
+            out.push(GrassError::Invalid("a class has an empty name".into()));
         }
-        check("density", self.density, 0.0, 64.0)?;
-        check("noise_scale", self.noise_scale, 0.1, 10_000.0)?;
-        check("noise_amount", self.noise_amount, 0.0, 1.0)?;
-        check("slope_min", self.slope_min, 0.0, 1.6)?;
-        check("slope_max", self.slope_max, 0.0, 1.6)?;
+        check(out, "density", self.density, 0.0, 64.0);
+        check(out, "noise_scale", self.noise_scale, 0.1, 10_000.0);
+        check(out, "noise_amount", self.noise_amount, 0.0, 1.0);
+        check(out, "slope_min", self.slope_min, 0.0, 1.6);
+        check(out, "slope_max", self.slope_max, 0.0, 1.6);
         if self.slope_max < self.slope_min {
-            return Err(bad("slope_max", self.slope_max));
+            out.push(bad("slope_max", self.slope_max));
         }
         if !self.height_min.is_finite() || !self.height_max.is_finite() || self.height_max < self.height_min {
-            return Err(bad("height_max", self.height_max));
+            out.push(bad("height_max", self.height_max));
         }
         if !(1..=MAX_BLADES).contains(&self.blades) {
-            return Err(bad("blades", self.blades as f32));
+            out.push(bad("blades", self.blades as f32));
         }
-        check("blade_height[0]", self.blade_height[0], 0.01, 4.0)?;
-        check("blade_height[1]", self.blade_height[1], 0.01, 4.0)?;
+        check(out, "blade_height[0]", self.blade_height[0], 0.01, 4.0);
+        check(out, "blade_height[1]", self.blade_height[1], 0.01, 4.0);
         if self.blade_height[1] < self.blade_height[0] {
-            return Err(bad("blade_height[1]", self.blade_height[1]));
+            out.push(bad("blade_height[1]", self.blade_height[1]));
         }
-        check("blade_width", self.blade_width, 0.0005, 0.2)?;
-        check("clump_radius", self.clump_radius, 0.0, 2.0)?;
-        check("lean", self.lean, 0.0, 1.4)?;
-        check("bend", self.bend, 0.0, 1.0)?;
+        check(out, "blade_width", self.blade_width, 0.0005, 0.2);
+        check(out, "clump_radius", self.clump_radius, 0.0, 2.0);
+        check(out, "lean", self.lean, 0.0, 1.4);
+        check(out, "bend", self.bend, 0.0, 1.0);
         for (field, c) in [
             ("base_color", self.base_color),
             ("tip_color", self.tip_color),
@@ -340,45 +348,43 @@ impl GrassClass {
             ("green_tip_color", self.green_tip_color),
         ] {
             for v in c {
-                check(field, v, 0.0, 1.0)?;
+                check(out, field, v, 0.0, 1.0);
             }
         }
-        check("green_fraction", self.green_fraction, 0.0, 1.0)?;
-        check("green_height", self.green_height, 0.1, 2.0)?;
-        check("color_jitter", self.color_jitter, 0.0, 0.5)?;
-        check("roughness", self.roughness, 0.04, 1.0)?;
-        check("translucency", self.translucency, 0.0, 1.0)?;
-        check("base_occlusion", self.base_occlusion, 0.0, 1.0)?;
-        check("range", self.range, 1.0, 5_000.0)?;
-        check("sway", self.sway, 0.0, 0.5)?;
-        check("sway_speed", self.sway_speed, 0.0, 10.0)?;
+        check(out, "green_fraction", self.green_fraction, 0.0, 1.0);
+        check(out, "green_height", self.green_height, 0.1, 2.0);
+        check(out, "color_jitter", self.color_jitter, 0.0, 0.5);
+        check(out, "roughness", self.roughness, 0.04, 1.0);
+        check(out, "translucency", self.translucency, 0.0, 1.0);
+        check(out, "base_occlusion", self.base_occlusion, 0.0, 1.0);
+        check(out, "range", self.range, 1.0, 5_000.0);
+        check(out, "sway", self.sway, 0.0, 0.5);
+        check(out, "sway_speed", self.sway_speed, 0.0, 10.0);
         for rule in &self.layers {
             if let Some(count) = layer_count
                 && usize::from(rule.layer) >= count
             {
-                return Err(GrassError::Invalid(format!(
+                out.push(GrassError::Invalid(format!(
                     "class '{}': layer {} exceeds the {count}-layer stack",
                     self.name, rule.layer
                 )));
-            }
-            if usize::from(rule.layer) >= crate::MAX_LAYERS {
-                return Err(GrassError::Invalid(format!(
+            } else if usize::from(rule.layer) >= crate::MAX_LAYERS {
+                out.push(GrassError::Invalid(format!(
                     "class '{}': layer {} exceeds {} layers",
                     self.name,
                     rule.layer,
                     crate::MAX_LAYERS
                 )));
             }
-            check("layers.density", rule.density, 0.0, 1.0)?;
-            check("layers.green", rule.green, 0.0, 1.0)?;
-            check("layers.height", rule.height, 0.0, 2.0)?;
+            check(out, "layers.density", rule.density, 0.0, 1.0);
+            check(out, "layers.green", rule.green, 0.0, 1.0);
+            check(out, "layers.height", rule.height, 0.0, 2.0);
         }
         for zone in &self.exclusions {
             if !zone.radius.is_finite() || zone.radius < 0.0 {
-                return Err(bad("exclusions.radius", zone.radius));
+                out.push(bad("exclusions.radius", zone.radius));
             }
         }
-        Ok(())
     }
 
     /// The class's own random stream seed: the set seed mixed with the FNV-1a hash of the name.
@@ -395,6 +401,13 @@ impl GrassClass {
         z ^= z >> 31;
         (z ^ (z >> 32)) as u32
     }
+}
+
+/// The first problem `collect` appends, as a result.
+fn first_problem(collect: impl FnOnce(&mut Vec<GrassError>)) -> Result<(), GrassError> {
+    let mut out = Vec::new();
+    collect(&mut out);
+    out.into_iter().next().map_or(Ok(()), Err)
 }
 
 impl GrassSet {
@@ -422,28 +435,61 @@ impl GrassSet {
     ///
     /// See [`GrassError`].
     pub fn validate(&self, layer_count: Option<usize>) -> Result<(), GrassError> {
+        first_problem(|out| self.collect_problems(layer_count, out))
+    }
+
+    /// Every rule the set breaks, in the order [`Self::validate`] checks them (its error is the
+    /// first entry); empty when the set is valid. A set of another format version reports only
+    /// [`GrassError::BadVersion`]: this version's rules do not describe its fields.
+    #[must_use]
+    pub fn problems(&self, layer_count: Option<usize>) -> Vec<GrassError> {
+        let mut out = Vec::new();
+        self.collect_problems(layer_count, &mut out);
+        out
+    }
+
+    fn collect_problems(&self, layer_count: Option<usize>, out: &mut Vec<GrassError>) {
         if self.version != GRASS_FORMAT_VERSION {
-            return Err(GrassError::BadVersion {
+            out.push(GrassError::BadVersion {
                 found: self.version,
                 expected: GRASS_FORMAT_VERSION,
             });
+            return;
         }
         if self.classes.len() > MAX_GRASS_CLASSES {
-            return Err(GrassError::Invalid(format!(
+            out.push(GrassError::Invalid(format!(
                 "{} classes, at most {MAX_GRASS_CLASSES}",
                 self.classes.len()
             )));
         }
-        for (i, class) in self.classes.iter().enumerate() {
-            class.validate(layer_count)?;
+        // Classes past the cap are not checked: the count is their error, and the duplicate
+        // search stays bounded for a document of any length.
+        for (i, class) in self.classes.iter().take(MAX_GRASS_CLASSES).enumerate() {
+            class.collect_problems(layer_count, out);
             if self.classes[..i].iter().any(|c| c.name == class.name) {
-                return Err(GrassError::Invalid(format!(
+                out.push(GrassError::Invalid(format!(
                     "duplicate class name '{}'",
                     class.name
                 )));
             }
         }
-        Ok(())
+    }
+
+    /// Parses a `.grass.ron` document as [`Self::from_ron`] does, and reports every rule it breaks
+    /// instead of the first.
+    ///
+    /// # Errors
+    ///
+    /// One [`GrassError::Ron`] for malformed RON (the parser stops there), else
+    /// [`Self::problems`].
+    pub fn from_ron_all(text: &str, layer_count: Option<usize>) -> Result<Self, Vec<GrassError>> {
+        let set: Self = ron::from_str(text).map_err(|e| vec![GrassError::Ron(e.to_string())])?;
+        let problems = set.problems(layer_count);
+        if problems.is_empty() {
+            Ok(set)
+        } else {
+            Err(problems)
+        }
     }
 
     /// Parses and validates a `.grass.ron` document. `layers` (when known) checks the layer
@@ -566,5 +612,61 @@ mod tests {
         for field in ["density", "blade_height", "green_fraction", "sway"] {
             assert!(f.contains(field), "{field} missing from {f}");
         }
+    }
+
+    #[test]
+    fn every_problem_is_listed_and_the_first_is_what_validate_reports() {
+        let mut set = GrassSet::winter();
+        set.classes[0].density = 900.0;
+        set.classes[0].blades = 0;
+        set.classes[0].tip_color = [2.0, 0.5, -1.0];
+        set.classes[0].layers = vec![GrassLayerRule {
+            layer: 9,
+            density: 3.0,
+            green: 0.0,
+            height: 1.0,
+        }];
+        set.classes.push(GrassClass::winter_dead());
+        let problems = set.problems(Some(4));
+        let fields: Vec<&str> = problems
+            .iter()
+            .filter_map(|p| match p {
+                GrassError::BadParameter { field, .. } => Some(*field),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            ["density", "blades", "tip_color", "tip_color", "layers.density"]
+        );
+        let text: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        assert_eq!(problems.len(), 7, "{text:?}");
+        assert!(
+            text.iter()
+                .any(|t| t.contains("layer 9 exceeds the 4-layer stack")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("duplicate class name")),
+            "{text:?}"
+        );
+        assert_eq!(set.validate(Some(4)).expect_err("invalid").to_string(), text[0]);
+
+        let ron = set.to_ron().expect("ron");
+        let all = GrassSet::from_ron_all(&ron, Some(4)).expect_err("invalid");
+        assert_eq!(all.len(), 7);
+        assert!(GrassSet::winter().problems(None).is_empty());
+    }
+
+    #[test]
+    fn malformed_ron_and_another_version_are_one_error_each() {
+        let all = GrassSet::from_ron_all("GrassSet(version: 1, classes: [", None).expect_err("truncated");
+        assert!(matches!(all.as_slice(), [GrassError::Ron(_)]), "{all:?}");
+        let all = GrassSet::from_ron_all("GrassSet(version: 9, classes: [GrassClass(density: -1.0)])", None)
+            .expect_err("version");
+        assert!(
+            matches!(all.as_slice(), [GrassError::BadVersion { found: 9, .. }]),
+            "{all:?}"
+        );
     }
 }

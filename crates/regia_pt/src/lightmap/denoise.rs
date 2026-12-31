@@ -53,9 +53,37 @@ use std::cell::Cell;
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNT_RESULT_VECS: Cell<bool> = const { Cell::new(false) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RESULT_VECS: Cell<u32> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNT_ACROSS_VISITS: Cell<bool> = const { Cell::new(false) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ACROSS_VISITS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -144,6 +172,13 @@ fn across_clear(g: &DenoiseGuides<'_>, i: usize, j: usize, ts: f32) -> bool {
 #[cfg(test)]
 thread_local! {
     /// Texels `WorldGrid::across` has examined on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ACROSS_CANDIDATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

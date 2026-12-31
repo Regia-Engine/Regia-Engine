@@ -55,20 +55,27 @@ A chunk that the policy names but the build does not have is listed in `unknown_
 
 - `disk`: the pak's length. The paks must belong to the current build: the pak directory's content manifest must
   be the target's, its build id must end in the current cook's hash (BLAKE3 of the cooked cache's
-  `asset_manifest.bin`; with no `asset_manifest.bin` there is no current cook, so every pak is `stale`,
-  `build_id`), and the pak must have the manifest's length and BLAKE3. A pak that fails any of these is
-  `stale` (`content_size_stale`, with `evidence_detail` `no_manifest`, `target`, `build_id`, `not_in_manifest`,
-  `size` or `hash`). A chunk with no pak is `missing` (`content_size_unmeasured`); it is never counted as zero. An
-  unreadable manifest or pak is `unknown` (`content_size_unknown`). Each of these fails the check, whether or not
-  the chunk has a limit.
+  `asset_manifest.bin`; with no `asset_manifest.bin` (or one over 256 MiB) there is no current cook, so every pak is `stale`,
+  `build_id`), and the pak must have the manifest's length and BLAKE3. A pak that fails any of these
+  is `stale` (`content_size_stale`, with `evidence_detail` `no_manifest`, `target`, `build_id`, `not_in_manifest`,
+  `size` or `hash`). When `[content] trusted_keys` is configured, the editor's Content Chunks refresh also
+  verifies the detached Ed25519 manifest signature (`content-manifest.ron.sig`) before it trusts the manifest.
+  A missing or bad signature is `content_signature_missing` or `content_signature_invalid`, not `stale`.
+  `regia assets chunks --budget`, the cook and the package bind paks by length, build id, target and BLAKE3;
+  they do not verify that signature. A chunk with no pak is `missing` (`content_size_unmeasured`); it is never
+  counted as zero. An
+  unreadable manifest or pak is `unknown` (`content_size_unknown`). Non-fresh disk measurements never publish
+  untrusted byte sizes (`bytes` is `null` and excluded from `total.bytes`). Each of these fails the check, whether
+  or not the chunk has a limit.
 - `cooked`: the decompressed cooked bytes of every asset the chunk's pak stores: each asset's cooked file length in
   the cooked cache (the bytes the pack writes), or the registry's recorded size when the file is not there. With
   `shared = "base"` a shared dependency counts once, in `base`; with `shared = "duplicate"` it counts once in each
   chunk that stores a copy. This is a data size. It is not a resident-memory (RSS) or VRAM estimate, and no report
   labels it as one.
 
-`regia assets chunks --budget` and the package hash every pak. The cook skips the second BLAKE3 pass for paks it
-has just written (lengths, target and build still bind them); so does the editor's refresh.
+`regia assets chunks --budget`, the package and the editor's Content Chunks refresh all hash every pak with BLAKE3
+(and the editor refresh verifies detached Ed25519 manifest signatures when `[content] trusted_keys` is configured).
+Only the cook skips the second BLAKE3 pass for paks it has just written (lengths, target and build still bind them).
 
 The total, and each chunk's cooked sum, are summed with overflow detection: a sum past 64 bits saturates (a chunk
 reads `18446744073709551615`) and fails with `content_size_overflow`; it never aborts the CLI or the editor.
@@ -132,7 +139,7 @@ measure of the budget, and every problem. The size bars show disk or cooked byte
 | Method | Params | Result |
 |---|---|---|
 | `editor.content_chunks_set_budget` | `target?`, `chunk?`, `max_size?`, `max_total?`, `measure?`, `platform?` | `{ saved, target, chunk, budget, budget_error, error }` |
-| `editor.content_chunks_state` | (as before) | adds `budget` (the JSON above, without `size_map`), `budget_error`, `show_measure` (`disk` or `cooked`) |
+| `editor.content_chunks_state` | (as before) | adds `budget` (the JSON above, without `size_map`), `budget_error`, `show_measure` (`disk` or `cooked`), `refresh_status` (`idle`, `running`, `valid`, `canceled`, `failed`) |
 
 `editor.content_chunks_set_budget` writes one key per param (an empty string or `null` removes it), validates,
 saves as one undo entry, recomputes the panel and returns its budget. `show` of `editor.content_chunks_state` takes
@@ -145,6 +152,8 @@ saves as one undo entry, recomputes the panel and returns its budget. `show` of 
 | `content_size_budget` | A chunk or the total is over its limit. Shrink the chunk (the contributor diff names what grew) or raise the budget. |
 | `content_size_unmeasured` | Disk measure and a chunk has no pak. Cook or package first, or measure `cooked`. |
 | `content_size_stale` | A pak exists but is not the current build's (`evidence_detail` says why). Cook or package again. |
+| `content_signature_missing` | `[content] trusted_keys` requires signed manifests and `content-manifest.ron.sig` is absent. Sign the manifest with `regia assets sign`. |
+| `content_signature_invalid` | `content-manifest.ron.sig` is malformed, signed by an untrusted key, or does not match `content-manifest.ron`. Re-sign with a trusted key. |
 | `content_size_unknown` | The content manifest or a pak could not be read. Check the file and its permissions. |
 | `content_size_overflow` | The sum of the chunks overflowed 64 bits. |
 | `content_budget_policy` | `[content.budgets]` is malformed: an unknown key, a size or measure that does not parse, `max_total` or `measure` on a chunk, a target that is not a cook platform, or a size past `u64::MAX` bytes. |

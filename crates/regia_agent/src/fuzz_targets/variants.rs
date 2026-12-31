@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Fuzz targets for the formats of spec 83 (ADR-2323): prefab variants (`.variant.ron`,
-//! `prefab-variant`), the reflected physical camera and lens effects inside scene files (`physical-camera`,
-//! `lens-effects`, ADR-3196) and
+//! `prefab-variant`), the reflected physical camera, lens effects and vertex paint inside scene files
+//! (`physical-camera`, `lens-effects`, ADR-3196; `mesh-paint`, ADR-16676) and
 //! profile captures (`.rprof.json`, `profile-capture`), and level variants (`.levelvariant.ron`,
 //! `level-variant`, ADR-7823). Fixtures are values the formats' own code builds.
 
@@ -9,7 +9,7 @@ use std::fmt::Display;
 
 use regia_core::id::Guid;
 use regia_ecs::prelude::TypeRegistry;
-use regia_render::{LensEffects, PhysicalCamera};
+use regia_render::{LensEffects, MeshPaint, MeshPaintPart, PhysicalCamera};
 use regia_scene::prefab_variant::PrefabVariantFile;
 use regia_telemetry::profile_capture::{
     CaptureNode, CaptureSpan, CaptureThread, CaptureTimelineFrame, GpuPassTime, ProfileCapture,
@@ -127,6 +127,35 @@ fn lens_effects_load(s: &str) -> Result<String, String> {
     })
 }
 
+fn mesh_paint_register(registry: &mut TypeRegistry) {
+    regia_render::mesh_paint::register_mesh_paint_types(registry);
+}
+
+/// A triangle painted with three colors, its samples, and an unpainted second part.
+fn mesh_paint_fixture() -> String {
+    let vertex =
+        |x: f32, y: f32| regia_render::LabVertex::from_pos_normal_uv([x, y, 0.0], [0.0, 0.0, 1.0], [x, y]);
+    let mesh = regia_render::CpuMesh {
+        vertices: vec![vertex(-0.5, 0.0), vertex(0.5, 0.0), vertex(0.0, 1.0)],
+        indices: vec![0, 1, 2],
+    };
+    let colors = vec![0xFF00_00FF, 0xFF00_FF00, 0x80FF_0000];
+    reflected_fixture(
+        mesh_paint_register,
+        &MeshPaint::new(vec![
+            MeshPaintPart::painted(&mesh, colors),
+            MeshPaintPart::default(),
+        ]),
+    )
+}
+
+fn mesh_paint_load(s: &str) -> Result<String, String> {
+    reflected_load::<MeshPaint>(s, mesh_paint_register, |paint| {
+        *paint = paint.clone().migrate().map_err(e)?;
+        Ok(())
+    })
+}
+
 /// A two-level call tree with a GPU pass list, the folded stacks and a one-frame timeline.
 fn profile_capture_fixture() -> String {
     let leaf = |name: &str, ms: f64| CaptureNode {
@@ -220,6 +249,14 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             true,
             lens_effects_fixture,
             lens_effects_load,
+        ),
+        text(
+            "mesh-paint",
+            Some("mesh-paint"),
+            regia_render::mesh_paint::MESH_PAINT_FORMAT_VERSION,
+            true,
+            mesh_paint_fixture,
+            mesh_paint_load,
         ),
         text(
             "profile-capture",

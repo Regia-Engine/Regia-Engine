@@ -3,22 +3,28 @@
 //! as four tables (textures, meshes, lights, entities), each row with its cost and each table with
 //! its totals in the header. A row click selects the row's entities.
 //!
-//! Costs come from what the editor already measures without decoding anything:
+//! Costs come from what the editor measures without decoding uncompressed pixels:
 //!
 //! - meshes: triangles drawn at once (LOD 0) per model file, times its instances, from the model
 //!   reports [`crate::budget::ReportCache`] keeps;
-//! - textures: each model file's used images, estimated as RGBA8 with a full mip chain (the
-//!   budget's estimate), counted once per model file however many instances use it;
+//! - textures: resolved runtime materials (`ResolvedMesh`, `MeshRenderer`, `ResolvedPrimitive`),
+//!   scene-assigned material overrides (`.material.ron`, `.matgraph.ron`, `.matinst.ron`,
+//!   `embedded:`) and non-overridden model files, sized from each texture's actual GPU format and
+//!   mip level count (block-compressed chains, partial mips, 1-mip dynamic textures and RGBA8
+//!   chains) and deduplicated so shared images, compressed chains, overrides and model maps count
+//!   once (ADR-16629);
 //! - lights: the shadow views a light renders each frame (cascades for a directional light, six
 //!   cube faces for a point light, one for a spot or rect light), 0 without shadows;
 //! - entities: components, children, triangles of the entity's own mesh.
 //!
 //! [`SceneStats`] is recomputed only when its key changes (scope, entity count, undo history,
-//! selection, current level), so drawing the window costs a cached read; every list is virtual.
-//! Nothing here is a document edit: the scope and the selection are view state.
+//! selection, current level, resolved/override material state), so drawing the window costs a
+//! cached read; every list is virtual. Nothing here is a document edit: the scope and the
+//! selection are view state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -29,8 +35,11 @@ use regia_scene::level::{LevelManager, LevelMember};
 use serde_json::{Value, json};
 
 use crate::budget::{Measure, ReportCache};
+use crate::model_report::ModelReport;
 use crate::selection::{SelectMode, Selection};
 use crate::viewport_agent::Handler;
+
+mod textures;
 
 /// Entity ids a row answers at most in `editor.scene_stats` (the row's count is exact).
 pub const ROW_ENTITIES_MAX: usize = 64;
@@ -125,12 +134,12 @@ impl StatsTable {
     }
 }
 
-/// One image of a model file.
+/// One texture used by a model file, scene-assigned material override or resolved material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextureRow {
-    /// The model file as the scene names it.
+    /// The model file, texture path or material label as the scene names it.
     pub model: String,
-    /// The image's index in the model.
+    /// The image's index in the model (or material slot index for resolved runtime materials).
     pub image: usize,
     /// The material slots that read it (`material/slot`).
     pub slots: Vec<String>,
@@ -138,9 +147,14 @@ pub struct TextureRow {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Estimated GPU bytes with mips (the cost).
+    /// GPU texture format (`wgpu::TextureFormat` name, e.g. `Bc7RgbaUnormSrgb`, `Rgba8UnormSrgb`).
+    pub format: String,
+    /// Mip levels counted in [`Self::bytes`] (actual chain length, including partial chains and
+    /// 1-mip dynamic textures).
+    pub mips: u32,
+    /// Estimated GPU bytes for [`Self::format`] and [`Self::mips`] (the cost).
     pub bytes: u64,
-    /// The entities that draw the model.
+    /// The entities that draw with this texture.
     pub entities: Vec<Entity>,
 }
 
@@ -370,6 +384,7 @@ pub fn measure(
         ..SceneStats::default()
     };
     let mut entity_triangles: BTreeMap<Entity, u64> = BTreeMap::new();
+    let mut model_reports: BTreeMap<PathBuf, (String, Arc<ModelReport>)> = BTreeMap::new();
     for (path, (mesh, users)) in by_file {
         let instances = users.len() as u64;
         let mut row = MeshRow {
@@ -392,32 +407,13 @@ pub fn measure(
                 for &e in &users {
                     entity_triangles.insert(e, one.triangles);
                 }
-                let mut images: BTreeMap<usize, ((u32, u32), BTreeSet<String>)> = BTreeMap::new();
-                for map in report.maps.iter().filter(|m| m.used) {
-                    if let (Some(image), Some(size)) = (map.image, map.size) {
-                        images
-                            .entry(image)
-                            .or_insert_with(|| (size, BTreeSet::new()))
-                            .1
-                            .insert(format!("{}/{}", map.material, map.slot.name()));
-                    }
-                }
-                for (image, ((width, height), slots)) in images {
-                    stats.textures.push(TextureRow {
-                        model: mesh.clone(),
-                        image,
-                        slots: slots.into_iter().collect(),
-                        width,
-                        height,
-                        bytes: crate::model_report::mip_chain_bytes(width, height),
-                        entities: users.clone(),
-                    });
-                }
+                model_reports.insert(path, (mesh, report));
             }
             Err(e) => row.error = Some(e),
         }
         stats.meshes.push(row);
     }
+    stats.textures = textures::collect_textures(world, &entities, root, cache, &model_reports);
     for &e in &entities {
         let light = light_row(world, e);
         let components = world.inspect_entity(e).map_or(0, Iterator::count);
@@ -436,7 +432,7 @@ pub fn measure(
     stats.textures.sort_by(|a, b| {
         b.bytes
             .cmp(&a.bytes)
-            .then_with(|| (&a.model, a.image).cmp(&(&b.model, b.image)))
+            .then_with(|| (&a.model, a.image, &a.slots).cmp(&(&b.model, b.image, &b.slots)))
     });
     stats.meshes.sort_by(|a, b| {
         b.triangles_total
@@ -471,7 +467,7 @@ pub fn measure(
 
 // ---- cached view -------------------------------------------------------------------------------
 
-type StatsKey = (StatsScope, usize, u64, u64, Vec<Entity>, Option<u128>);
+type StatsKey = (StatsScope, usize, u64, u64, Vec<Entity>, Option<u128>, u64);
 
 /// The statistics window's state: open, scope, table, and the last measurement with its key.
 #[derive(Resource, Debug, Default)]
@@ -504,7 +500,17 @@ fn key_of(world: &World, scope: StatsScope) -> StatsKey {
         .get_resource::<LevelManager>()
         .and_then(LevelManager::current)
         .map(|l| l.0.as_u128());
-    (scope, scene_entities(world).count(), rev, state, selection, level)
+    let entities = scope_entities(world, scope);
+    let materials_hash = textures::material_state_hash(world, &entities);
+    (
+        scope,
+        scene_entities(world).count(),
+        rev,
+        state,
+        selection,
+        level,
+        materials_hash,
+    )
 }
 
 /// The statistics of `scope`, measured again only when the key changes or `force`.
@@ -594,7 +600,7 @@ fn row_text(stats: &SceneStats, table: StatsTable, i: usize) -> Option<String> {
     Some(match table {
         StatsTable::Textures => {
             let r = stats.textures.get(i)?;
-            tr!(
+            let base = tr!(
                 "ed-scene-stats-row-texture",
                 "{ $bytes }  { $w }×{ $h }  { $model } image { $image }  ({ $slots })",
                 bytes = human_bytes(r.bytes),
@@ -603,7 +609,8 @@ fn row_text(stats: &SceneStats, table: StatsTable, i: usize) -> Option<String> {
                 model = r.model,
                 image = r.image,
                 slots = r.slots.join(", ")
-            )
+            );
+            format!("{base}  [{} · {} mips]", r.format, r.mips)
         }
         StatsTable::Meshes => {
             let r = stats.meshes.get(i)?;
@@ -763,7 +770,8 @@ fn table_json(stats: &SceneStats, table: StatsTable, limit: usize) -> Value {
             .take(limit)
             .map(|r| {
                 json!({ "model": r.model, "image": r.image, "slots": r.slots, "width": r.width,
-                        "height": r.height, "bytes": r.bytes, "instances": r.entities.len(), "entities": ids(&r.entities) })
+                        "height": r.height, "format": r.format, "mips": r.mips, "bytes": r.bytes,
+                        "instances": r.entities.len(), "entities": ids(&r.entities) })
             })
             .collect(),
         StatsTable::Meshes => stats
@@ -947,7 +955,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Open (true) or close (false) the window on this scope and table.",
                     },
                 ],
-                result: "{ scope, open, totals: { textures, texture_bytes, meshes, instances, triangles, lights, shadowed_lights, shadow_views, entities, components }, textures?: [{ model, image, slots, width, height, bytes, instances, entities }], meshes?: [{ mesh, instances, triangles, vertices, materials, triangles_total, error, entities }], lights?: [{ entity, name, kind, shadows, shadow_views, intensity, reach }], entities?: [{ entity, name, components, children, triangles, light }] }",
+                result: "{ scope, open, totals: { textures, texture_bytes, meshes, instances, triangles, lights, shadowed_lights, shadow_views, entities, components }, textures?: [{ model, image, slots, width, height, format, mips, bytes, instances, entities }], meshes?: [{ mesh, instances, triangles, vertices, materials, triangles_total, error, entities }], lights?: [{ entity, name, kind, shadows, shadow_views, intensity, reach }], entities?: [{ entity, name, components, children, triangles, light }] }",
                 mutating: false,
                 permission: Permission::Read,
             },

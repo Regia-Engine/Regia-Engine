@@ -2,8 +2,7 @@
 
 A **functional test** is an entity with a `FunctionalTest` component placed in a level. Playing the level can run it; `regia test` runs
 every test of a level and exits with a code CI understands, so a team tests gameplay with the level data the game ships, without an
-outside script holding the connection. The desktop game still opens its window: `regia test` sets `REGIA_SESSION_RENDER=0`, and that
-variable does not choose a renderer (spec 41 § 2.8). Everything is counted in fixed-step frames: no limit, wait or order depends on a clock.
+outside script holding the connection. `regia test` sets `REGIA_SESSION_RENDER=0`. A game that starts through `regia::run_with` then runs with no window, no surface and no GPU device; the simulation and the agent server still run. Unset, the same game opens its window (spec 41 § 2.8). Everything is counted in fixed-step frames: no limit, wait or order depends on a clock.
 
 Without `regia_framework::functional::FunctionalTestPlugin` (dev and test builds only) every `functest.*` method answers `F0002` with
 `data.reason: "no_runner"`. Formats: `FunctionalTest` (`docs/formats/functional-test.md`), `.functest.ron` (`docs/formats/functest-ron.md`),
@@ -87,12 +86,12 @@ regia test [PROJECT] --level L [--filter G]... [--tag T]... [--seed N] [--param 
 regia test [PROJECT] --level L --preset NAME [--report FILE] [--junit FILE] [--seed N] [--param k=v]... [--update-expected] [--isolated] [--exe PATH]
 regia test [PROJECT] --platform android [--address attached|127.0.0.1:PORT] [--filter G]... [--tag T]... [--seed N] [--param k=v]... [--report FILE] [--junit FILE] [--preset NAME] [--isolated]
 regia test session FILE [--recover] [--keep-artifacts] [--param k=v]... [--exe PATH]
+regia test fleet --copies N [--level L] [--driver D] [--detect KINDS] [--frames F] [--json FILE] [--exe PATH] [--arg ARG]...
 ```
 
-Exit codes of both: **0** all passed, **1** at least one `Failed`, **2** at least one `Aborted` or `Undecided` (or a session aborted),
+Exit codes of `regia test` and `regia test session`: **0** all passed, **1** at least one `Failed`, **2** at least one `Aborted` or `Undecided` (or a session aborted),
 **3** no tests ran (an empty run is not a pass), **4** harness or launch failure. `regia test` starts the project's game on the level
-(`REGIA_START_LEVEL`) with `REGIA_SESSION_RENDER=0`. A desktop build still opens its window: the variable does not select a renderer
-(spec 41 § 2.8). The command runs the tests through `functest.*` and writes the JSON report and JUnit XML.
+(`REGIA_START_LEVEL`) with `REGIA_SESSION_RENDER=0`. A game that starts through `regia::run_with` then opens no window (spec 41 § 2.8). The command runs the tests through `functest.*` and writes the JSON report and JUnit XML.
 
 `--preset NAME` runs a saved preset from the project's `config/test_presets.ron`, or a built-in (`All`, `Failed last run`, `Smoke`), instead of `--filter`, `--tag` and `--loop` (those three conflict with it). The tests the preset names that the level has run in the level's order; the ones it names that the level lacks are listed and not run. The preset's repeat count, stop-on-failure and reload setting are used. `Failed last run` reads the previous `--report` file and exits 3 when that report has no failure. `--isolated` reloads the level before every test; a preset with `isolated_reload` sends the same request.
 
@@ -125,7 +124,7 @@ died and skips tests recorded as complete; after `max_restarts` the session ends
 
 **`keep.screenshots_on_failure`** (ADR-2755). When true, each failed step of a rendering role (`render: true`) saves a screenshot through `seeing.screenshot` while the process still runs: a test whose verdict is not `Passed` (`test:<name>`) or a failed `script` call (`script:<method>`). The PNG is `<artifacts>/<session>/<role>-<n>/failure-<k>.png` next to the logs, and the outcome (`session-failure.json`, the `processes[].screenshots` list) names it: `{ step, file, reason }`. A role that does not render, no display, or a failed screenshot call saves nothing and records the `reason`; it never fails the run by itself (the session's `reasons` stay the test's own). `false` (the default) asks for no screenshot. A passing session takes none.
 
-**The arena smoke session** (spec 41 test 19, ADR-2755): `samples/arena/smoke.session.ron` starts `arena --smoke --bots 3 --seed 7` (the binary installs the functional-test runner and one placed test, `arena_smoke`, tagged `smoke`: the match is in warm-up or the round, its clock advances and pawns exist after 90 frames). `render` is unset, so the harness sets `REGIA_SESSION_RENDER=0`, and the arena binary still opens a window (`regia::run_with`). The in-process test `samples/arena/tests/smoke_test.rs` uses `MinimalPlugins` and opens none:
+**The arena smoke session** (spec 41 test 19, ADR-2755): `samples/arena/smoke.session.ron` starts `arena --smoke --bots 3 --seed 7` (the binary installs the functional-test runner and one placed test, `arena_smoke`, tagged `smoke`: the match is in warm-up or the round, its clock advances and pawns exist after 90 frames). `render` is unset, so the harness sets `REGIA_SESSION_RENDER=0`. The arena binary calls `regia::run_with`, so that value runs it with no window. The in-process test `samples/arena/tests/smoke_test.rs` uses `MinimalPlugins` and opens none:
 
 ```sh
 regia test session samples/arena/smoke.session.ron        # Linux (lavapipe or no GPU) and Windows alike
@@ -135,6 +134,44 @@ The device half is spec 41 test 20 (`regia test --platform android`, above).
 
 A game picks up its driver from `REGIA_SESSION_DRIVER` (`regia_framework::functional::SessionDriverPlugin`; hooks `on_launch`, `before_level_load`,
 `after_level_load`, `on_step`, `finish(code)`).
+
+### A server and its clients
+
+A networked game runs the same way (spec 41 test 21, ADR-16840). List the server first: the harness waits for its agent, runs its script
+calls and its tests, and only then those of the clients. All roles are started before the first script call. This session waits until both clients have joined, lets the server's own test change a replicated
+component, and then checks the value on each client:
+
+```ron
+(
+    format_version: 2,
+    build: Cargo(package: "my_game"),
+    roles: [
+        (name: "server", kind: Server, args: ["--listen", "127.0.0.1:{port}"], tests: ["raise_counter"]),
+        (name: "client", kind: Client, count: 2, args: ["--connect", "{server}"], tests: ["counter_arrived"]),
+    ],
+    script: [
+        (role: "server", call: "play.wait_until", params: Some({
+            "timeout_ms": 90000,
+            "condition": {"entity": {"name": "net-probe"}, "component": "NetProbe", "path": "peers", "op": "eq", "value": 2},
+        })),
+        (role: "client", call: "play.wait_until", params: Some({
+            "timeout_ms": 90000,
+            "condition": {"entity": {"component": "NetCounter"}, "component": "NetCounter", "path": "value", "op": "eq", "value": 41},
+        })),
+    ],
+)
+```
+
+`--listen` and `--connect` stand for your game's own arguments, and `NetProbe` and `NetCounter` for its own components: the harness only fills in
+`{port}` and `{server}`. A call to `client` goes to every client instance. Keep these rules in mind:
+
+- **Ports.** Never write a fixed port. `{port}` was free for both UDP and TCP on 127.0.0.1 when the harness picked it, and no two instances of a session get the same one.
+- **Listen before you are ready.** Open the server's socket before the agent plugin publishes its endpoint, so a ready server is a listening one.
+- **Conditions.** A `play.wait_until` that runs out of time and a `play.expect` with a failed assertion fail the session, and the reason names the time-out or the assertion. Wait for a condition; do not sleep.
+- **A dead role.** A process that exits is reported as `client-1 exited with Some(3)` followed by the last lines of its log. One that never publishes an endpoint is reported with the time waited.
+- **Poor networks.** Set the link's conditioner in the game (`LinkOptions::conditioner`, for example `ConditionerConfig::from_profile("wan_stress")`) and run the same session.
+
+The working program is `crates/regia_cli/tests/session_harness/net_child.rs`, and its sessions are in `crates/regia_cli/tests/session_harness.rs`.
 
 ## The viewpoint
 
@@ -316,3 +353,30 @@ functest.abort
 functest.bless {"test": "door_opens"}
 functest.list
 ```
+
+## Many copies
+
+`regia test fleet --copies N` starts N copies of one game (1 to 64; a larger set stays a `.session.ron`). Each copy is a `Game` role with `REGIA_SESSION_RENDER=0` and its own agent directory under `<artifacts>/fleet/game-N/agent`. The command prints one line per copy and a total line: verdict, finding counts for `dead_control`, `soft_lock`, `script_error` and `silent_audio`, peak RSS and CPU seconds. `--json FILE` writes the same report (format version 1) and still prints the lines. Exit 0 when every copy passed, 1 when any failed, 4 when the harness could not start a copy or a copy never became ready.
+
+`REGIA_SESSION_RENDER=0` runs a game that starts through `regia::run`, `regia::run_with`, `regia::run_stages`, `regia::run_android` or `regia::run_android_stages` with no window, no surface and no GPU device. The simulation and the agent server still run. `run_stages` and `run_android_stages` run the first stage only; later stage requests are ignored. `REGIA_SESSION_RENDER=offscreen` also opens no window, but on desktop the game gets a GPU device, so `render.headless_draw` can draw its views and [`play.replay_budget`](replay-budget.md) can time them. Unset, empty, or any other value keeps the window. A `server`-feature build has no window either way.
+
+`--detect KINDS` is a comma-separated list of `dead_control`, `soft_lock`, `script_error` and `silent_audio`. The harness calls `playtest.detect` and then `playtest.findings`. Ready is a successful `agent.hello`, so a game without the functional-test runner can still arm detectors. An unknown kind exits 4 before any copy starts (`detect_unknown_kind`). `--driver D` sets `REGIA_SESSION_DRIVER`. `--frames F` sets `REGIA_SESSION_LIMIT_FRAMES` and, when F is above 0, opens the `agent.hello` link even when `--detect` is empty, then watches F frames of advancement from the first hello in that watch, until the process exits, or until the poll budget ends (at least 60 seconds, or F/30 seconds). The absolute frame can already be past F, because every copy is started before the watch. `playtest.detect` and `playtest.findings` run only when kinds were requested. The budget is not a verdict. A stop at the end of the budget is not itself a failure. `--arg ARG` repeats extra arguments, so a template flag can be passed without a session file.
+
+Nothing new runs inside a copy. Detectors and the frame limit are the calls and the environment variable that already exist.
+
+On Linux and Android the report reads peak RSS from `VmHWM` in `/proc/<pid>/status` and CPU seconds from `utime` + `stime` in `/proc/<pid>/stat` (divided by `USER_HZ`, 100), sampled before the copy is stopped. The text line prints `peak_rss_bytes=n/a` when those files are missing. The JSON keeps 0 and `usage_sampled: false`. While a link is up and `--frames` is set, the same stat fields and `agent.hello`'s `frame` produce `max_step_cpu_seconds` (CPU time divided by the frames advanced in that sample). That field is JSON only. The agent poll sits inside the sample, so the figure is a little high. Targets without those files omit it.
+
+Headless copy count on one host, an AMD Ryzen 9 9950X3D (16 cores, 32 threads). The command was `regia test fleet --copies N --frames 600` on `third_person`, with `REGIA_AUDIO=off`. The template starts through `regia::run_with` and inserts window settings; `REGIA_SESSION_RENDER=0` still opens no window. `max_step_cpu_seconds` is the largest sample across that run's copies. Peak RSS is `VmHWM` per copy, shown as the minimum and the maximum when more than one copy ran. The fleet process ran at nice 19 while the host's one-minute load average sat between about 42 and 61. It is a measurement, not a pass or fail bar for `regia test fleet`.
+
+| Copies | max_step_cpu_seconds | Peak RSS per copy (bytes) | Result |
+|---:|---:|---|---|
+| 1 | 0.004615 | 217116672 | passed |
+| 2 | 0.004615 | 212807680 – 213860352 | passed |
+| 4 | 0.006 | 214581248 – 216043520 | passed |
+| 8 | 0.004286 | 196288512 – 213823488 | passed |
+| 16 | 0.006 | 217407488 – 220024832 | passed |
+| 32 |  |  | failed to start |
+
+At 32 copies, `game-24` did not publish an agent endpoint within the ready wait (1200 attempts, 50 ms apart). The harness stopped the copies already started and exited 4, so that row has no step sample and no RSS.
+
+When a process starts its agent server and `endpoint.json` already names a live process in the same directory, and `REGIA_AGENT_DIR` is unset, the process logs a warning that names both pids and that variable. `agent.hello` then includes `endpoint_conflict` as `{ "pid": <other>, "started_unix_ms": <time> }`. The field is absent when there was no collision. The new process still replaces `endpoint.json`. `regia test fleet` sets `REGIA_AGENT_DIR` for each copy, so the copies do not share a directory.

@@ -386,6 +386,10 @@ fn run_bake(root: &Path, plan: &BakePlan, lods: Option<u32>) -> WorkerResult {
 }
 
 fn bake_files(root: &Path, plan: &BakePlan, lods: Option<u32>, written: &mut Vec<PathBuf>) -> WorkerResult {
+    // Every target is checked before the first write, so a refusal leaves nothing behind.
+    for file in &plan.files {
+        crate::atomic_write::guard_direct_write(&root.join(&file.path)).map_err(BakeError::Io)?;
+    }
     for file in &plan.files {
         let target = root.join(&file.path);
         if let Some(dir) = target.parent() {
@@ -394,7 +398,8 @@ fn bake_files(root: &Path, plan: &BakePlan, lods: Option<u32>, written: &mut Vec
         let mut bytes = Vec::new();
         write_glb(file, &mut bytes)?;
         let tmp = target.with_extension("glb.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| BakeError::Io(format!("{}: {e}", tmp.display())))?;
+        regia_agent::confined_fs::write(&tmp, &bytes)
+            .map_err(|e| BakeError::Io(format!("{}: {e}", tmp.display())))?;
         let published = publish_no_replace(&tmp, &target);
         let _ = std::fs::remove_file(&tmp);
         match published {
@@ -433,7 +438,7 @@ fn bake_files(root: &Path, plan: &BakePlan, lods: Option<u32>, written: &mut Vec
             ..regia_asset::Provenance::default()
         };
         crate::content::stamp_provenance(target, &provenance).map_err(BakeError::Io)?;
-        if let Ok(bytes) = std::fs::read(regia_asset::meta_path_for(target))
+        if let Ok(bytes) = regia_agent::confined_fs::read(regia_asset::meta_path_for(target))
             && let Ok(meta) = regia_asset::MetaSidecar::from_ron(&bytes)
         {
             assets.push(meta.id.to_string());
@@ -452,7 +457,7 @@ fn publish_no_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
                 .write(true)
                 .create_new(true)
                 .open(target)?;
-            let mut from = std::fs::File::open(tmp)?;
+            let mut from = regia_agent::confined_fs::open(tmp)?;
             if let Err(error) = std::io::copy(&mut from, &mut out).and_then(|_| out.sync_all()) {
                 drop(out);
                 let _ = std::fs::remove_file(target);
@@ -469,7 +474,9 @@ fn write_lod_settings(target: &Path, count: u32) -> Result<(), BakeError> {
     let mut meta = regia_asset::MetaSidecar::new("gltf", regia_asset::AssetId::new_random());
     meta.settings = Some(format!("(generate_lods: Some((count: {count})))"));
     let text = meta.to_ron_string().map_err(|e| BakeError::Io(e.to_string()))?;
-    std::fs::write(regia_asset::meta_path_for(target), text).map_err(|e| BakeError::Io(e.to_string()))
+    let meta_path = regia_asset::meta_path_for(target);
+    crate::atomic_write::guard_direct_write(&meta_path).map_err(BakeError::Io)?;
+    regia_agent::confined_fs::write(meta_path, text).map_err(|e| BakeError::Io(e.to_string()))
 }
 
 /// Finishes a done worker on the main thread: the entities become ordinary content.
@@ -743,15 +750,20 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
         ui.horizontal(|ui| {
             ui.weak(listener.transport);
             let mut address = listener.address.clone();
-            ui.add(egui::TextEdit::singleline(&mut address).desired_width(f32::INFINITY));
+            ui.add(crate::controls::floor_singleline(ui, &mut address).desired_width(f32::INFINITY));
         });
     }
     if settings.allow_remote {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW),
-            tr!(
-                "ed-dcc-feed-allow-remote-is-on-the",
-                "⚠ allow_remote is on: the protocol has no TLS. Use an SSH tunnel or a VPN."
+            kib_status_color_1,
+            crate::controls::status_line(
+                crate::theme::Tone::Warn,
+                tr!(
+                    "ed-dcc-feed-allow-remote-is-on-the",
+                    "⚠ allow_remote is on: the protocol has no TLS. Use an SSH tunnel or a VPN."
+                ),
             ),
         );
     }
@@ -770,7 +782,7 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
     let core = lock(server.core());
     if jobs.reveal_token {
         let mut token = core.token().to_owned();
-        ui.add(egui::TextEdit::singleline(&mut token).desired_width(f32::INFINITY));
+        ui.add(crate::controls::floor_singleline(ui, &mut token).desired_width(f32::INFINITY));
     }
     ui.separator();
     ui.strong(tr!("ed-dcc-feed-sessions", "Sessions"));
@@ -807,7 +819,7 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
     ui.horizontal(|ui| {
         ui.strong(tr!("ed-dcc-feed-items", "Items"));
         ui.add(
-            egui::TextEdit::singleline(&mut jobs.folder)
+            crate::controls::floor_singleline(ui, &mut jobs.folder)
                 .hint_text(tr!("ed-dcc-feed-folder-under-assets", "folder under assets/")),
         );
         let can_bake = !jobs.folder.is_empty() && jobs.running.is_none();
@@ -864,7 +876,7 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
     ui.separator();
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut jobs.record_path)
+            crate::controls::floor_singleline(ui, &mut jobs.record_path)
                 .hint_text(tr!("ed-dcc-feed-take-rfdrec", "take.rfdrec")),
         );
         if recording {
@@ -885,7 +897,7 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
     });
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut jobs.replay_path)
+            crate::controls::floor_singleline(ui, &mut jobs.replay_path)
                 .hint_text(tr!("ed-dcc-feed-take-rfdrec", "take.rfdrec")),
         );
         if ui

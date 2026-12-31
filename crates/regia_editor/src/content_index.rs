@@ -87,15 +87,15 @@ pub struct WorldStates {
 /// The facts of every asset for one (generation, world revision, references read) key.
 type FactsView = ((u64, u64, bool), Arc<[AssetFacts]>);
 
-/// The modification times of the tag rules, the provenance policy and the cooked cache folder.
-type FactsInputs = [Option<SystemTime>; 3];
+/// The file identities of the tag rules, the provenance policy and the cooked cache folder.
+type FactsInputs = [Option<regia_core::file_stamp::FileIdentity>; 3];
 
 fn facts_inputs(root: &Path) -> FactsInputs {
-    let time = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let identity = |path: &Path| regia_core::file_stamp::FileIdentity::of(path);
     [
-        time(&root.join(regia_asset::registry::TAG_RULES_PATH)),
-        time(&root.join(regia_asset_pipeline::provenance_policy::PROVENANCE_POLICY_PATH)),
-        time(&regia_asset::cooked_cache_dir(
+        identity(&root.join(regia_asset::registry::TAG_RULES_PATH)),
+        identity(&root.join(regia_asset_pipeline::provenance_policy::PROVENANCE_POLICY_PATH)),
+        identity(&regia_asset::cooked_cache_dir(
             root,
             regia_asset_pipeline::host_platform(),
         )),
@@ -475,7 +475,8 @@ fn disk_facts(
                 && (made || policy.is_some_and(|policy| policy.needs_review(Some(p))));
         }
         if let Some(cache_dir) = cache_dir {
-            let cooked = cache_dir.join(regia_asset::cooked_file_name(meta.id));
+            let cooked =
+                regia_asset::cook_set::resolve(&cache_dir.join(regia_asset::cooked_file_name(meta.id)));
             let time = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
             if let Some(cooked) = time(&cooked) {
                 stale = [time(&source), time(&meta_path)]
@@ -2773,7 +2774,10 @@ pub fn engine_chip_row(ui: &mut egui::Ui, world: &mut World) {
     let mut off = false;
     ui.horizontal_wrapped(|ui| {
         ui.weak(tr!("ed-content-index-sources-2", "Sources:"));
-        let response = ui.small_button(format!("{ENGINE_CHIP_LABEL} \u{1f5d9}"));
+        let response = ui.add(crate::controls::floor_button(
+            ui,
+            format!("{ENGINE_CHIP_LABEL} \u{1f5d9}"),
+        ));
         let response = crate::a11y_audit::name(
             response,
             egui::WidgetType::Button,

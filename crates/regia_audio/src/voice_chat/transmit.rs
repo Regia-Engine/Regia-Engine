@@ -134,13 +134,20 @@ impl TransmitMachine {
     }
 
     /// Consent was granted and the device open attempt finished with `result`. Only `Off` (and
-    /// `Error`, on an explicit retry) leaves for `Idle`/`Error`.
+    /// `Error`, on an explicit retry) leaves, for `Idle`, for `Muted` when the player muted
+    /// themselves before the device opened, or for `Error`.
     pub fn device_opened(&mut self, result: Result<(), VoiceChatError>) {
         if !matches!(self.state, TxState::Off | TxState::Error(_)) {
             return;
         }
         match result {
-            Ok(()) => self.state = TxState::Idle,
+            Ok(()) => {
+                self.state = if self.return_muted {
+                    TxState::Muted
+                } else {
+                    TxState::Idle
+                };
+            }
             Err(e) => self.state = TxState::Error(e.code()),
         }
     }
@@ -158,21 +165,32 @@ impl TransmitMachine {
         owed
     }
 
-    /// The microphone was closed on purpose (consent withdrawn, app paused). Returns whether an
-    /// `end_of_talk` packet is owed.
+    /// The device was away when it was opened again: [`Self::retry`] returns to `Idle` once it is
+    /// back, or to `Muted` if the player was muted, as after [`Self::device_removed`].
+    pub(crate) fn device_awaited(&mut self) {
+        self.was_live = true;
+        self.state = TxState::Error("no_input_device");
+        self.retry_left = RETRY_FRAMES;
+    }
+
+    /// The microphone was closed on purpose (consent withdrawn, app paused). A self mute is
+    /// kept for the next open. Returns whether an `end_of_talk` packet is owed.
     pub fn device_closed(&mut self) -> bool {
         let owed = matches!(self.state, TxState::Transmitting | TxState::Hangover);
+        self.return_muted |= self.state == TxState::Muted;
         self.state = TxState::Off;
         self.was_live = false;
         owed
     }
 
-    /// Self mute on or off. Returns whether an `end_of_talk` packet is owed.
+    /// Self mute on or off. A mute set while no device is open holds when one opens. Returns whether an `end_of_talk` packet is owed.
     pub fn set_muted(&mut self, muted: bool) -> bool {
         if muted {
             let owed = matches!(self.state, TxState::Transmitting | TxState::Hangover);
             if self.live() {
                 self.state = TxState::Muted;
+            } else if self.state != TxState::Muted {
+                self.return_muted = true;
             }
             owed
         } else {
@@ -184,8 +202,8 @@ impl TransmitMachine {
         }
     }
 
-    /// Counts a frame while in `Error(no_input_device)`; returns to `Idle` once the retry delay
-    /// elapsed and a device is present.
+    /// Counts a frame while in `Error(no_input_device)`; returns to `Idle`, or to `Muted` if the
+    /// player was muted, once the retry delay elapsed and a device is present.
     pub fn retry(&mut self, device_present: bool) {
         if self.state != TxState::Error("no_input_device") || !self.was_live {
             return;

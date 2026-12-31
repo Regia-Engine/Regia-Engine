@@ -58,6 +58,7 @@
 //! All code here is original.
 
 use glam::{DMat3, DVec3};
+use regia_core::math::det::{quat_mul, quat_normalize, quat_rotate};
 use regia_core::math::{Isometry, Quat, Vec3, det_acos, det_quat_from_scaled_axis};
 
 use crate::components::{ColliderShape, ShapeAxis};
@@ -230,7 +231,7 @@ impl ConvexInput {
     /// deterministically (lowest hull index, fixed sign choices), so repeated calls are
     /// bit-identical.
     pub fn support_point(&self, xf: Isometry, dir: Vec3) -> Vec3 {
-        let local_dir = xf.rotation.inverse() * dir;
+        let local_dir = quat_rotate(xf.rotation.inverse(), dir);
         xf.transform_point(self.support_local(local_dir))
     }
 
@@ -529,7 +530,19 @@ fn validate_pose(xf: Isometry) -> Result<Isometry, ToiFailure> {
     if !len.is_finite() || len < 1e-12 {
         return Err(ToiFailure::InvalidPose);
     }
-    Ok(Isometry::new(xf.rotation.normalize(), xf.translation))
+    Ok(Isometry::new(unit_rotation(xf.rotation), xf.translation))
+}
+
+/// `q` scaled to unit length with the same bits on every target. glam's SIMD `normalize` sums
+/// the squares in a different order on NEON than on SSE2, so a default build uses the SSE2
+/// order from `regia_core::math::det`; glam's scalar path (the cross-platform feature) is
+/// already the same everywhere and is kept as it is.
+pub(crate) fn unit_rotation(q: Quat) -> Quat {
+    if cfg!(feature = "physics-cross-platform-determinism") {
+        q.normalize()
+    } else {
+        quat_normalize(q)
+    }
 }
 
 /// The (smallest, `<= pi`) angle between two unit quaternions, in radians. The deterministic
@@ -577,8 +590,9 @@ struct SimplexClosest {
     dist_sq: f64,
     /// Indices into the input simplex of the kept vertices.
     indices: [usize; 4],
-    /// Barycentric weights of the kept vertices (non-negative, sum to 1).
-    weights: [f32; 4],
+    /// Barycentric weights of the kept vertices (non-negative, sum to 1), kept in `f64` so
+    /// witness points accumulate without `f32` cancellation error near contact.
+    weights: [f64; 4],
     /// Number of kept vertices (1 to 4).
     count: usize,
 }
@@ -710,11 +724,9 @@ fn closest_on_subsimplex(simplex: &[SupportPoint], idx: &[usize]) -> Option<Simp
     }
     let mut point = DVec3::ZERO;
     let mut indices = [0usize; 4];
-    let mut weights_f32 = [0.0_f32; 4];
     for (k, &i) in idx.iter().enumerate() {
         point += simplex[i].w.as_dvec3() * weights[k];
         indices[k] = i;
-        weights_f32[k] = weights[k] as f32;
     }
     if !point.is_finite() {
         return None;
@@ -723,7 +735,7 @@ fn closest_on_subsimplex(simplex: &[SupportPoint], idx: &[usize]) -> Option<Simp
         point: point.as_vec3(),
         dist_sq: point.length_squared(),
         indices,
-        weights: weights_f32,
+        weights,
         count: idx.len(),
     })
 }
@@ -827,15 +839,22 @@ fn gjk_distance(
     if !converged {
         return Err(ToiFailure::NumericalFailure);
     }
-    let mut point_a = Vec3::ZERO;
-    let mut point_b = Vec3::ZERO;
-    let mut min_weight = f32::INFINITY;
+    // Accumulate witness points in `f64` using the `f64` barycentric weights before rounding
+    // once to `f32`. Summing truncated `f32` terms at `~0.5 m` coordinates loses several ULPs
+    // when the gap is `~5e-5 m`, tilting `(point_b - point_a).normalize()` away from the exact
+    // separating normal `d.normal` (ADR-16466).
+    let mut point_a_d = DVec3::ZERO;
+    let mut point_b_d = DVec3::ZERO;
+    let mut min_weight = f64::INFINITY;
     for k in 0..closest.count {
         let s = simplex[closest.indices[k]];
-        point_a += s.pa * closest.weights[k];
-        point_b += s.pb * closest.weights[k];
-        min_weight = min_weight.min(closest.weights[k]);
+        let w = closest.weights[k];
+        point_a_d += s.pa.as_dvec3() * w;
+        point_b_d += s.pb.as_dvec3() * w;
+        min_weight = min_weight.min(w);
     }
+    let point_a = point_a_d.as_vec3();
+    let point_b = point_b_d.as_vec3();
     let v = closest.point;
     let v_len = v.length();
     // The origin strictly inside the kept subsimplex (which lies in the Minkowski
@@ -843,7 +862,7 @@ fn gjk_distance(
     let scale = simplex[..simplex_len]
         .iter()
         .fold(0.0_f32, |m, s| m.max(s.w.length()));
-    let overlapped = v_len <= 1e-6 * scale.max(1e-12) && closest.count >= 2 && min_weight > 1e-4;
+    let overlapped = v_len <= 1e-6 * scale.max(1e-12) && closest.count >= 2 && min_weight > 1e-4_f64;
     // `|v|` is an upper bound on the distance. When the loop stopped with the duality
     // gap still open, report the proven lower bound instead (clamped at 0): conservative
     // advancement steps by this distance, and an overestimate could step past contact.
@@ -1375,9 +1394,9 @@ impl RigidMotion {
     pub fn pose_at(&self, t: f32) -> Isometry {
         let center0 = self.start.transform_point(self.local_center);
         let turn = det_quat_from_scaled_axis(self.angular * t);
-        let rotation = (turn * self.start.rotation).normalize();
+        let rotation = unit_rotation(quat_mul(turn, self.start.rotation));
         let center = center0 + self.linear * t;
-        Isometry::new(rotation, center - rotation * self.local_center)
+        Isometry::new(rotation, center - quat_rotate(rotation, self.local_center))
     }
 
     /// Checks every number and normalizes the start rotation.
@@ -1592,12 +1611,15 @@ mod tests {
     const POSE_AT_TRANSLATION_BITS: [u32; 3] = [1_046_696_082, 0, 1_022_005_479];
     const ANGLE_BETWEEN_BITS: u32 = 1_065_686_846;
     const SLERP_QUAT_BITS: [u32; 4] = [1_033_679_770, 3_189_552_026, 1_054_079_642, 1_063_575_564];
-    /// `(t, normal.xyz, point.xyz)` of the three-turn spinning bar below, pinned (ADR-4773).
+    /// `(t, normal.xyz, point.xyz)` of the three-turn spinning bar below, pinned (ADR-4773,
+    /// updated in ADR-16466 when `gjk_distance` switched to `f64` barycentric witness summation:
+    /// `t` and `point` are unchanged, while `normal.z` moved from `f32` cancellation noise
+    /// `976_196_860` (`+6.7e-4`) on this XY-plane spin to exact `0`).
     const SPIN_BAR_HIT_BITS: [u32; 7] = [
         1_020_642_573,
-        3_123_680_508,
-        1_065_353_208,
-        976_196_860,
+        3_123_680_510,
+        1_065_353_211,
+        0,
         1_063_205_762,
         1_056_626_078,
         0,
@@ -1633,6 +1655,116 @@ mod tests {
         assert_eq!(
             translation, POSE_AT_TRANSLATION_BITS,
             "translation is rotation * -local_center plus the linear advance"
+        );
+    }
+
+    /// The digest of [`pose_at_digest`] in a default build (glam's SIMD path), on every target.
+    const POSE_AT_DIGEST: u64 = 0xbd3a_f8c1_bed1_7fbe;
+    /// The digest with `physics-cross-platform-determinism` (glam's scalar path), on every target.
+    const POSE_AT_DIGEST_SCALAR_PATH: u64 = 0x78fe_6672_4539_a474;
+
+    /// FNV-1a over the rotation and translation bits of `pose_at` at three times for 512 motions
+    /// with turned start rotations, off-axis centres and tilted angular velocities. The start
+    /// rotation is not the identity, so the turn is composed with a full product: a fused
+    /// multiply-add or a different sum order there (glam's NEON kernels) changes the bits.
+    fn pose_at_digest() -> u64 {
+        let mut state = 0x243f_6a88_85a3_08d3_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+        for _ in 0..512 {
+            let raw = Quat::from_xyzw(next(), next(), next(), next() + 1.5);
+            let start = Isometry::new(quat_normalize(raw), Vec3::new(next(), next(), next()) * 20.0);
+            let motion = RigidMotion {
+                start,
+                local_center: Vec3::new(next(), next(), next()),
+                linear: Vec3::new(next(), next(), next()) * 8.0,
+                angular: Vec3::new(next(), next(), next()) * 6.0,
+            };
+            for t in [0.25, 0.6, 1.0] {
+                let pose = motion.pose_at(t);
+                for value in pose
+                    .rotation
+                    .to_array()
+                    .into_iter()
+                    .chain(pose.translation.to_array())
+                {
+                    for byte in value.to_bits().to_le_bytes() {
+                        digest ^= u64::from(byte);
+                        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        digest
+    }
+
+    /// `pose_at` gives one set of bits on every target, so a swept pose (and every impact time
+    /// built on it) does not depend on the machine.
+    #[test]
+    fn pose_at_bits_are_pinned_on_every_target() {
+        let digest = pose_at_digest();
+        let pinned = if cfg!(feature = "physics-cross-platform-determinism") {
+            POSE_AT_DIGEST_SCALAR_PATH
+        } else {
+            POSE_AT_DIGEST
+        };
+        eprintln!("pose_at digest 0x{digest:016x}");
+        assert_eq!(
+            digest, pinned,
+            "pose_at digest 0x{digest:016x}, pinned 0x{pinned:016x}"
+        );
+    }
+
+    /// Near-contact capsule-vs-cylinder sweep where `f32` barycentric witness summation previously
+    /// lost ~3 ULPs on `~0.65 m` coordinates across a `~5e-5 m` gap, tilting `(point_b - point_a)`
+    /// by `~0.1°` and producing a false `-1.39 mm` separating slab (ADR-16466). With `f64` witness
+    /// summation, `d.normal` certifies positive separation and `(point_b - point_a)` stays well
+    /// inside the `-1e-3` slab bound (around `-4.6e-4`).
+    #[test]
+    fn near_contact_witness_points_preserve_separating_slab() {
+        let a = ConvexInput::Capsule {
+            half_height: 0.593_044_9,
+            radius: 0.267_746_98,
+            axis: ShapeAxis::Y,
+        };
+        let b = ConvexInput::Cylinder {
+            half_height: 0.501_652_54,
+            radius: 0.462_153_7,
+            axis: ShapeAxis::Y,
+        };
+        let rot_a = Quat::from_xyzw(-0.381_687_64, -0.754_506_6, 0.082_569_286, 0.527_462_5);
+        let xa0 = Isometry::new(rot_a, Vec3::new(-2.199_524_6, 0.550_718_6, -2.616_011_4));
+        let xa1 = Isometry::new(rot_a, Vec3::new(1.154_600_6, -0.528_693_3, 1.417_082_3));
+        let xb = Isometry::new(
+            Quat::from_xyzw(-0.128_734_83, -0.059_345_793, 0.125_707_57, 0.981_887_46),
+            Vec3::ZERO,
+        );
+        let hit = time_of_impact(&a, xa0, xa1, &b, xb, xb, 0.0, 1e-4, 256);
+        let ToiResult::Hit { t, .. } = hit else {
+            panic!("expected Hit, got {hit:?}");
+        };
+        let xat = xa0.interpolate(&xa1, t);
+        let d = convex_distance(&a, xat, &b, xb).expect("distance");
+        assert!(!d.overlapped && d.distance > 0.0 && d.distance <= 1e-4);
+
+        let exact_slab =
+            b.support_point(xb, -d.normal).dot(d.normal) - a.support_point(xat, d.normal).dot(d.normal);
+        assert!(
+            exact_slab > 0.0,
+            "d.normal must certify separation: exact_slab = {exact_slab}"
+        );
+
+        let witness_dir = (d.point_b - d.point_a).normalize();
+        let witness_slab = b.support_point(xb, -witness_dir).dot(witness_dir)
+            - a.support_point(xat, witness_dir).dot(witness_dir);
+        assert!(
+            witness_slab > -1e-3,
+            "witness direction must stay inside the separating slab bound: witness_slab = {witness_slab}"
         );
     }
 

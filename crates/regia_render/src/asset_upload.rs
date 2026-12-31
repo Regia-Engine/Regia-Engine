@@ -107,6 +107,9 @@ pub(crate) struct ResidentAssetMesh {
     /// Object-space box of every uploaded vertex (`[min, max]`): what the probes' size test reads
     /// without CPU vertices (ADR-7721).
     pub(crate) extent: [[f32; 3]; 2],
+    /// Authored second UV set (`TEXCOORD_1`) retained for counted draws after CPU streams are
+    /// released (`None` when the cooked mesh had none, ADR-16579).
+    pub(crate) uv1: Option<Arc<Vec<[f32; 2]>>>,
 }
 
 /// The shape of an uploaded counted mesh, kept after its CPU streams go (ADR-7330): what a
@@ -158,15 +161,21 @@ struct Table {
     gi_readbacks: u64,
 }
 
+struct MeshDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    /// `STORAGE` where the device has the visibility-buffer path (ADR-7462), else empty.
+    vis_storage: wgpu::BufferUsages,
+    /// Optional renderer scope to attribute worker-thread uploads to.
+    worker_uploads: Option<crate::encode_counters::WorkerUploadScope>,
+}
+
 /// Uploads counted [`CpuMesh`] assets and frees them when they unload. Cheap to clone: clones
 /// share the device, queue and buffer table.
 #[derive(Clone)]
 pub struct AssetMeshUploads {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    gpu: Arc<Mutex<MeshDevice>>,
     table: Arc<Mutex<Table>>,
-    /// `STORAGE` where the device has the visibility-buffer path (ADR-7462), else empty.
-    vis_storage: wgpu::BufferUsages,
 }
 
 impl std::fmt::Debug for AssetMeshUploads {
@@ -187,16 +196,60 @@ impl AssetMeshUploads {
             wgpu::BufferUsages::empty()
         };
         Self {
-            device: device.device.clone(),
-            queue: device.queue.clone(),
+            gpu: Arc::new(Mutex::new(MeshDevice {
+                device: device.device.clone(),
+                queue: device.queue.clone(),
+                vis_storage,
+                worker_uploads: None,
+            })),
             table: Arc::default(),
-            vis_storage,
         }
+    }
+
+    fn gpu(&self) -> std::sync::MutexGuard<'_, MeshDevice> {
+        self.gpu.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn table(&self) -> std::sync::MutexGuard<'_, Table> {
         // A poisoned lock means a panic elsewhere while holding it; the table itself stays valid.
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Attaches a [`crate::WorkerUploadScope`] so counted mesh uploads performed on asset worker
+    /// threads are reported once into the owning renderer's [`crate::EncodeCounters`].
+    pub(crate) fn set_worker_upload_scope(&self, scope: Option<crate::encode_counters::WorkerUploadScope>) {
+        self.gpu().worker_uploads = scope;
+    }
+
+    /// Drops every GPU buffer held for the lost device and returns the sorted list of
+    /// previously-resident mesh asset ids so device recovery can restore them onto the new device.
+    pub(crate) fn drop_gpu_for_recovery(&self) -> Vec<AssetId> {
+        let mut table = self.table();
+        let mut ids: Vec<AssetId> = table.resident.keys().copied().collect();
+        ids.sort_unstable();
+        table.resident.clear();
+        table.by_key.clear();
+        ids
+    }
+
+    /// Points this uploader (and all its clones, including `AssetServer`'s registered preparer)
+    /// at the recreated `device`.
+    pub(crate) fn rebind_device(&self, device: &crate::RenderDevice) {
+        let vis_storage = if crate::visbuffer::gpu::VisBufferPass::supported(&device.device) {
+            wgpu::BufferUsages::STORAGE
+        } else {
+            wgpu::BufferUsages::empty()
+        };
+        let mut gpu = self.gpu();
+        gpu.device = device.device.clone();
+        gpu.queue = device.queue.clone();
+        gpu.vis_storage = vis_storage;
+    }
+
+    /// Whether mesh `id` currently has resident GPU buffers.
+    #[must_use]
+    pub fn is_resident(&self, id: AssetId) -> bool {
+        self.table().resident.contains_key(&id)
     }
 
     /// The GPU buffers of mesh `id`, while it is loaded.
@@ -222,6 +275,14 @@ impl AssetMeshUploads {
     #[must_use]
     pub fn morph_targets(&self, id: AssetId) -> Option<Arc<crate::MorphTargets>> {
         self.table().resident.get(&id).and_then(|r| r.morph.clone())
+    }
+
+    /// The authored second UV set (`TEXCOORD_1`) retained for resident mesh `id` (ADR-16579),
+    /// available even after CPU vertex streams are released. `None` when the mesh is not resident
+    /// or was cooked without `TEXCOORD_1`.
+    #[must_use]
+    pub fn uv1(&self, id: AssetId) -> Option<Arc<Vec<[f32; 2]>>> {
+        self.table().resident.get(&id).and_then(|r| r.uv1.clone())
     }
 
     /// GPU readbacks of uploaded vertices made so far for the probes' signed-distance bricks
@@ -271,7 +332,8 @@ impl AssetMeshUploads {
 
     /// Hands the GPU work queued by uploads to the device (tests; a frame submits it anyway).
     pub fn flush(&self) {
-        self.queue.submit(std::iter::empty());
+        let queue = self.gpu().queue.clone();
+        queue.submit(std::iter::empty());
     }
 }
 
@@ -325,8 +387,12 @@ impl PrepareAsset for AssetMeshUploads {
         // The frame's mesh arenas' usages: a vertex or index stream, and a BLAS input where the
         // device builds acceleration structures. The vertices are a storage input too where the
         // device has the visibility-buffer path: its clusters repack them (ADR-7462).
-        let blas = crate::mesh_storage::blas_input_usage(self.device.features());
-        let vertex = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let (device, vis_storage, worker_uploads) = {
+            let gpu = self.gpu();
+            (gpu.device.clone(), gpu.vis_storage, gpu.worker_uploads.clone())
+        };
+        let blas = crate::mesh_storage::blas_input_usage(device.features());
+        let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("asset_mesh_vertex"),
             contents: bytemuck::cast_slice(&vertices),
             // `COPY_SRC`: a morphed instance's copy, a compute-skinning source and the probes'
@@ -335,9 +401,9 @@ impl PrepareAsset for AssetMeshUploads {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC
                 | blas
-                | self.vis_storage,
+                | vis_storage,
         });
-        let index = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("asset_mesh_index"),
             contents: bytemuck::cast_slice(&mesh.indices),
             usage: wgpu::BufferUsages::INDEX
@@ -354,6 +420,13 @@ impl PrepareAsset for AssetMeshUploads {
             index_count,
         };
         let bytes = buffers.bytes();
+        {
+            let _scope = worker_uploads
+                .as_ref()
+                .map(crate::encode_counters::WorkerUploadScope::enter);
+            crate::frame_stats::note_upload(bytes);
+            crate::frame_stats::note_mesh_upload(bytes, 2);
+        }
         let bounds = crate::frame::mesh_bounds(&vertices);
         let uv_span = crate::texture_stream::uv_span(&vertices, &mesh.indices);
         let layout = AssetMeshLayout {
@@ -370,6 +443,7 @@ impl PrepareAsset for AssetMeshUploads {
         {
             tracing::warn!(target: "regia_render", %id, %other, "two counted meshes share a frame key; the newer one draws");
         }
+        let uv1 = (mesh.uv1.len() == vertices.len()).then(|| Arc::new(mesh.uv1.clone()));
         // A reload replaces the old copy. Its buffers are dropped, not destroyed: a frame that
         // adopted them may still be recording; they are freed when its entry goes too.
         table.resident.insert(
@@ -383,6 +457,7 @@ impl PrepareAsset for AssetMeshUploads {
                 skin,
                 morph,
                 extent,
+                uv1,
             },
         );
         Ok(bytes)
@@ -488,23 +563,24 @@ impl CountedGiSource {
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = reads.entry(key) {
             let _span = tracing::info_span!("counted_gi_readback").entered();
+            let (device, queue) = {
+                let gpu = self.uploads.gpu();
+                (gpu.device.clone(), gpu.queue.clone())
+            };
             let vertex = &resident.buffers.vertex;
             let index = &resident.buffers.index;
-            let staging = self.uploads.device.create_buffer(&wgpu::BufferDescriptor {
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("counted gi readback"),
                 size: vertex.size() + index.size(),
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let mut encoder = self
-                .uploads
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("counted gi readback"),
-                });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("counted gi readback"),
+            });
             encoder.copy_buffer_to_buffer(vertex, 0, &staging, 0, vertex.size());
             encoder.copy_buffer_to_buffer(index, 0, &staging, vertex.size(), index.size());
-            self.uploads.queue.submit([encoder.finish()]);
+            queue.submit([encoder.finish()]);
             let done: Arc<Mutex<Option<bool>>> = Arc::default();
             let flag = Arc::clone(&done);
             staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
@@ -520,7 +596,8 @@ impl CountedGiSource {
         }
         if wait {
             // Blocks the caller only: synchronous bakes already wait for their bricks.
-            let _ = self.uploads.device.poll(wgpu::PollType::wait_indefinitely());
+            let device = self.uploads.gpu().device.clone();
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         }
         let landed = reads
             .get(&key)

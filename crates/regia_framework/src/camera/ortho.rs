@@ -182,15 +182,23 @@ pub fn follow_camera2d(
 
 /// `PostUpdate`: copies the first active [`Camera2d`] (lowest entity) into `regia_2d::View2d`.
 #[tracing::instrument(skip_all)]
-pub fn write_view2d(cameras: Query<(Entity, &Camera2d, &Transform)>, view: Option<ResMut<regia_2d::View2d>>) {
-    let Some(mut view) = view else { return };
-    let Some((_, camera, transform)) = cameras
+pub fn write_view2d(
+    cameras: Query<(Entity, &Camera2d, &Transform)>,
+    view: Option<ResMut<regia_2d::View2d>>,
+    light_camera: Option<ResMut<regia_2d::light::Light2dCamera>>,
+) {
+    let Some((entity, camera, transform)) = cameras
         .iter()
         .filter(|(_, c, _)| c.active)
         .min_by_key(|(e, _, _)| *e)
     else {
+        // No active camera: keep the stored entity.
         return;
     };
+    if let Some(mut light_camera) = light_camera {
+        light_camera.0 = Some(entity);
+    }
+    let Some(mut view) = view else { return };
     let next = regia_2d::View2d {
         camera: camera.ortho(transform),
         pixel_perfect: camera.pixel_perfect_mode(),

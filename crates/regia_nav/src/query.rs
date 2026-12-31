@@ -9,6 +9,13 @@ use regia_core::math::Vec3;
 
 thread_local! {
     /// When `Some`, every polygon `astar` expands is pushed here (tests).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ASTAR_EXPANDED: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
     /// Reused heap, scores and the neighbour list. `astar` does not call itself, and
     /// `find_path` calls it once, so the buffers are not re-entered.

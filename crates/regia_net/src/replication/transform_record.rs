@@ -55,7 +55,7 @@
 use glam::{Quat, Vec3};
 
 use super::{NetTransform, TransformReplication};
-use crate::bits::{BitReader, BitWriter, DecodeError};
+use crate::bits::{BitCount, BitReader, BitSink, BitWriter, DecodeError};
 use crate::codec::Rotation;
 use crate::profile::PositionQuantizer;
 
@@ -267,7 +267,7 @@ impl QTransform {
     }
 
     /// The absolute form (the mode is written by the caller).
-    pub(crate) fn write_abs(&self, w: &mut BitWriter) {
+    pub(crate) fn write_abs<S: BitSink>(&self, w: &mut S) {
         write_pos(&self.pos, w);
         if has_rotation(self.mode) {
             write_rot(self.rot.unwrap_or(IDENTITY_ROT), w);
@@ -305,9 +305,23 @@ impl QTransform {
         self.mode == base.mode
     }
 
+    /// Bits [`Self::write_abs`] writes.
+    pub(crate) fn abs_bits(&self) -> usize {
+        let mut c = BitCount::default();
+        self.write_abs(&mut c);
+        c.0
+    }
+
+    /// Bits [`Self::write_delta`] writes for the same arguments.
+    pub(crate) fn delta_bits(&self, base: &Self, ticks: u32) -> usize {
+        let mut c = BitCount::default();
+        self.write_delta(base, ticks, &mut c);
+        c.0
+    }
+
     /// The delta form against `base` (same mode, see [`Self::can_delta`]); `ticks` is how many
     /// server ticks this record is newer than `base` (the position predictor's time).
-    pub(crate) fn write_delta(&self, base: &Self, ticks: u32, w: &mut BitWriter) {
+    pub(crate) fn write_delta<S: BitSink>(&self, base: &Self, ticks: u32, w: &mut S) {
         // Position.
         w.write_bool(self.pos != base.pos);
         if self.pos != base.pos {
@@ -646,7 +660,7 @@ const IDENTITY_ROT: QRot = QRot {
     kept: [512, 512, 512],
 };
 
-fn write_pos(pos: &QPos, w: &mut BitWriter) {
+fn write_pos<S: BitSink>(pos: &QPos, w: &mut S) {
     match *pos {
         QPos::Grid { step, n } => {
             w.write_bool(true);
@@ -699,7 +713,7 @@ fn read_pos(r: &mut BitReader) -> Result<QPos, DecodeError> {
     Ok(QPos::Grid { step, n })
 }
 
-fn write_rot(rot: QRot, w: &mut BitWriter) {
+fn write_rot<S: BitSink>(rot: QRot, w: &mut S) {
     w.write_bits(u64::from(rot.largest), 2);
     for k in rot.kept {
         w.write_bits(u64::from(k), ROTATION_BITS);
@@ -715,7 +729,7 @@ fn read_rot(r: &mut BitReader) -> Result<QRot, DecodeError> {
     Ok(QRot { largest, kept })
 }
 
-fn write_vel(vel: Option<QVel>, w: &mut BitWriter) {
+fn write_vel<S: BitSink>(vel: Option<QVel>, w: &mut S) {
     w.write_bool(vel.is_some());
     match vel {
         Some(QVel::Grid(g)) => {
@@ -758,7 +772,7 @@ fn read_vel(r: &mut BitReader) -> Result<Option<QVel>, DecodeError> {
     ])))
 }
 
-fn write_scale(scale: Option<[u32; 3]>, w: &mut BitWriter) {
+fn write_scale<S: BitSink>(scale: Option<[u32; 3]>, w: &mut S) {
     w.write_bool(scale.is_some());
     if let Some(b) = scale {
         for x in b {
@@ -793,7 +807,7 @@ fn component_bits(d: i64) -> usize {
 }
 
 /// One component's change bit and, when it changed, its residual.
-fn write_component(w: &mut BitWriter, d: i64) {
+fn write_component<S: BitSink>(w: &mut S, d: i64) {
     w.write_bool(d != 0);
     if d == 0 {
         return;
@@ -965,6 +979,58 @@ mod tests {
         assert_eq!(delta_round_trip(&base, &raw).0, base);
         let coarse = QTransform::from_net(TransformReplication::Full, &base_t, PositionQuantizer::new(0.25));
         assert_eq!(delta_round_trip(&coarse, &base).0, coarse);
+    }
+
+    /// A spawn template reference (ADR-16196): the server writes the delta against the template's
+    /// transform as it holds it, the client reads it against the template it decoded from the
+    /// full record. Every mode, near and far pairs, grid and raw positions, with and without a
+    /// velocity: the client gets the exact integers, and the counted sizes are the written ones.
+    #[test]
+    fn a_reference_delta_against_a_decoded_template_is_exact() {
+        let modes = [
+            TransformReplication::PositionOnly,
+            TransformReplication::Movement,
+            TransformReplication::Full,
+        ];
+        let grids = [mm(), None, PositionQuantizer::new(0.25)];
+        let mut seed = 0x1_6196u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64 / (1u64 << 53) as f64) as f32
+        };
+        for i in 0..3000usize {
+            let mode = modes[i % 3];
+            let mut make = |center: Vec3, spread: f32| NetTransform {
+                translation: center + Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * spread,
+                rotation: if i % 4 == 0 {
+                    Quat::IDENTITY
+                } else {
+                    Quat::from_euler(glam::EulerRot::YXZ, next() * 6.0, next() - 0.5, next() - 0.5)
+                },
+                scale: if i % 9 == 0 { Vec3::splat(1.5) } else { Vec3::ONE },
+                velocity: (i % 5 != 0).then(|| Vec3::new(next() - 0.5, 0.0, next() - 0.5) * 8.0),
+            };
+            let center = Vec3::new(2000.0, 20.0, -1500.0) * (i % 7) as f32 / 7.0;
+            let base_t = make(center, 4.0);
+            // Near (a heap of scrap), or anywhere in the map.
+            let spread = if i % 2 == 0 { 2.0 } else { 3000.0 };
+            let q_t = make(center, spread);
+            let base = QTransform::from_net(mode, &base_t, grids[i % 3]);
+            let q = QTransform::from_net(mode, &q_t, grids[(i / 3) % 3]);
+            let decoded_base = abs_round_trip(&base);
+            let mut w = BitWriter::new();
+            q.write_delta(&base, 0, &mut w);
+            assert_eq!(w.bit_len(), q.delta_bits(&base, 0), "case {i}: counted delta");
+            let bytes = w.finish();
+            let mut r = BitReader::new(&bytes);
+            let back = QTransform::read_delta(&decoded_base, 0, &mut r).expect("decode");
+            assert_eq!(back, abs_round_trip(&q), "case {i}: {q:?} against {base:?}");
+            let mut w = BitWriter::new();
+            q.write_abs(&mut w);
+            assert_eq!(w.bit_len(), q.abs_bits(), "case {i}: counted absolute");
+        }
     }
 
     #[test]

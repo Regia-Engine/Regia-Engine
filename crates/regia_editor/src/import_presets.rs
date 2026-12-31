@@ -36,8 +36,9 @@ use crate::asset_ops_agent::reasoned;
 use crate::import_settings_panel::{ImportSettingsPanel, ImporterKind, validate_settings};
 use crate::viewport_agent::Handler;
 
-/// The settings key a preset never stores or replaces: per-file clip options (ADR-7904).
-pub const PER_FILE_KEYS: &[&str] = &["clips"];
+/// The settings keys a preset never stores or replaces: per-file clip options (ADR-7904) and
+/// per-mesh static attachment points (ADR-16599).
+pub const PER_FILE_KEYS: &[&str] = &["clips", "attach_points"];
 
 /// The project's presets, or the default (empty) file when there is none yet.
 ///
@@ -46,7 +47,7 @@ pub const PER_FILE_KEYS: &[&str] = &["clips"];
 /// `import_presets_unreadable` when the file exists and does not read or parse.
 pub fn load(root: &Path) -> Result<ImportPresetsFile, RpcError> {
     let path = root.join(IMPORT_PRESETS_PATH);
-    match std::fs::read_to_string(&path) {
+    match regia_agent::confined_fs::read_to_string(&path) {
         Ok(text) => ImportPresetsFile::from_ron(&text).map_err(|e| {
             reasoned(
                 "import_presets_unreadable",
@@ -303,7 +304,7 @@ pub fn presets_ui(ui: &mut egui::Ui, panel: &mut ImportSettingsPanel) {
     ui.horizontal_wrapped(|ui| {
         let label = ui.label(tr!("ed-import-presets-save-as", "Save as"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.preset_name)
+            crate::controls::floor_singleline(ui, &mut panel.preset_name)
                 .hint_text(tr!("ed-import-presets-preset-name", "preset name"))
                 .desired_width(160.0),
         )
@@ -758,5 +759,39 @@ mod tests {
             "Enter on Save as preset saves it"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kib_static_attachment_import_presets_and_validation() {
+        let form = SettingsObject::parse(
+            "(meshlets: true, attach_points: [(name: \"grip\", position: (0.0, 0.5, 0.0), rotation: (0.0, 0.0, 0.0, 1.0))])",
+        )
+        .expect("parse form");
+        let shared = shareable(&form);
+        assert!(
+            shared.get("attach_points").is_none(),
+            "shareable preset must strip per-file attach_points: {}",
+            shared.to_ron()
+        );
+        let preset = ImportPreset {
+            name: "MeshPreset".into(),
+            importer: "gltf".into(),
+            settings: "(meshlets: false, scale: 2.0)".into(),
+        };
+        let next = applied(&form, &preset).expect("apply preset");
+        assert!(
+            next.get("attach_points").is_some(),
+            "applying a preset must preserve per-file attach_points: {}",
+            next.to_ron()
+        );
+        assert_eq!(next.get("scale").map(str::trim), Some("2.0"));
+        assert!(
+            validate_settings(
+                "assets/prop.glb",
+                "(attach_points: [(name: \"\", position: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0))])"
+            )
+            .is_err(),
+            "empty attach_point name must be refused by validate_settings"
+        );
     }
 }

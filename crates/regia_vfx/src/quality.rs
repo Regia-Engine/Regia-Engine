@@ -51,6 +51,17 @@ pub fn soft_particle_fade(scene_view_depth: f32, particle_view_depth: f32, softn
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Camera fade in `0..=1` of a puff of `radius` metres whose center is `view_depth` in front of the
+/// camera's plane (negative behind it): 1 from `radii` puff radii on, 0 at the plane, 1 everywhere
+/// for `radii` 0. Mirrors the billboard vertex shader ([`crate::sim::VfxInstance::set_camera_fade`]).
+pub fn camera_fade(view_depth: f32, radius: f32, radii: f32) -> f32 {
+    if radii <= 0.0 {
+        return 1.0;
+    }
+    let x = (view_depth / (radii * radius).max(1e-4)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
 /// Spherical-billboard fade in `0..=1` (1 = fully visible): the camera-facing puff is a
 /// sphere of `radius` metres centred `particle_view_depth` in front of the eye, and this
 /// pixel (`local` in `-1..=1` across the quad) sees the chord `2 · radius · √(1 − |local|²)`.
@@ -185,6 +196,30 @@ pub fn flipbook_cursor(
             blend: 0.0,
         }
     }
+}
+
+/// The motion a motion-vector texel stores (`render.motion_vectors`): 128 is no motion and 255 or
+/// 1 full scale, so stillness is exact in 8 bits. In units of the emitter's `strength`.
+#[must_use]
+pub fn decode_motion_vector(texel: [u8; 2]) -> [f32; 2] {
+    texel.map(|b| ((f32::from(b) - 128.0) / 127.0).max(-1.0))
+}
+
+/// Where a motion-blended flipbook samples its two frames for the image point `uv` (frame UV, `v`
+/// down): the current frame back along its own motion by `blend`, the next frame ahead along its
+/// own by `1 - blend`. The two samples are then mixed by `blend`. `motion` and `motion_next` are the
+/// decoded vectors both frames hold at `uv`; the shader clamps the results inside each frame.
+#[must_use]
+pub fn motion_blend_uvs(
+    uv: [f32; 2],
+    motion: [f32; 2],
+    motion_next: [f32; 2],
+    strength: f32,
+    blend: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let f = blend.clamp(0.0, 1.0);
+    let step = |m: [f32; 2], by: f32| [uv[0] + m[0] * strength * by, uv[1] + m[1] * strength * by];
+    (step(motion, -f), step(motion_next, 1.0 - f))
 }
 
 /// Projected size of a world-space quad in pixels (vertical FOV).
@@ -493,6 +528,27 @@ pub fn significance_caps(tier: regia_render::QualityTier) -> crate::significance
     }
 }
 
+/// The caps that protect a crowded scene by default
+/// ([`crate::significance::VfxSignificance::set_crowd_caps`]), sized to the particle pool of
+/// `profile`. They engage past `full_instances` active effects: that many of the most significant
+/// keep their authored rate, twice as many spawn at all, and one update spawns at most about a
+/// twelfth of the pool. Off-screen effects keep playing, so an effect that comes into view looks as it
+/// would have without the caps. Design values, not measurements.
+#[must_use]
+pub fn crowd_caps(profile: &crate::gpu::VfxProfile) -> crate::significance::SignificanceCaps {
+    let (full, spawns) = match profile.particle_capacity {
+        50_000.. => (128, 8_192),
+        20_000.. => (64, 2_048),
+        _ => (24, 1_024),
+    };
+    crate::significance::SignificanceCaps {
+        max_instances: Some(full * 2),
+        full_instances: Some(full),
+        max_spawns_per_frame: Some(spawns),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -582,6 +638,36 @@ mod tests {
         let before = alpha_sort_key(10.00, 1);
         let after = alpha_sort_key(10.03, 1);
         assert!(before > after, "moving away lowers the key");
+    }
+
+    #[test]
+    fn motion_texels_decode_with_an_exact_zero() {
+        assert_eq!(decode_motion_vector([128, 128]), [0.0, 0.0]);
+        assert_eq!(decode_motion_vector([255, 1]), [1.0, -1.0]);
+        assert_eq!(
+            decode_motion_vector([0, 128]),
+            [-1.0, 0.0],
+            "0 clamps to full scale"
+        );
+    }
+
+    /// A feature moving steadily from `p` to `p + v` is met by both samples at the same in-between
+    /// point, for every blend; each frame's own sample is unmoved where it is the whole image.
+    #[test]
+    fn both_frames_meet_at_the_in_between_place() {
+        let (p, v) = ([0.3f32, 0.6f32], [0.25f32, -0.125f32]);
+        let strength = 0.5;
+        let m = v.map(|c| c / strength);
+        for blend in [0.0, 0.25, 0.5, 0.9, 1.0] {
+            let at = [p[0] + v[0] * blend, p[1] + v[1] * blend];
+            let (a, b) = motion_blend_uvs(at, m, m, strength, blend);
+            for c in 0..2 {
+                assert!((a[c] - p[c]).abs() < 1e-6, "{blend}: frame a {a:?}");
+                assert!((b[c] - (p[c] + v[c])).abs() < 1e-6, "{blend}: frame b {b:?}");
+            }
+        }
+        assert_eq!(motion_blend_uvs(p, m, m, strength, 0.0).0, p);
+        assert_eq!(motion_blend_uvs(p, m, m, strength, 1.0).1, p);
     }
 
     #[test]

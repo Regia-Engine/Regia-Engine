@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Crash and impact effects that scale from a vehicle crash to a large surface explosion
 //! (ADR-1398, rescaled by ADR-1414): a fireball with a flash that lights the land, an optional
-//! condensation shell, a blast ring that runs out at the speed of sound and lifts the ground
+//! condensation shell, a blast ring that runs out with the shock front and lifts the ground
 //! cover, a base surge, an ejecta fountain, a mushroom column (cap and stem), ground fires, and
 //! a small dust puff at first ground contact.
 //!
@@ -22,8 +22,8 @@
 //!   `τ = √(R/g)` and the speed scale `√(gR)` for the fireball radius `R`, so the ball peaks at
 //!   about `0.37 τ` (1.2 s at 250 t) and rises at about `0.7 √(gR)` (24 m/s); the fireball
 //!   itself lives in its own module (ADR-1498, [`crash_fireball`]).
-//! - **The speed of sound** for the blast front: 343 m/s at 20 °C at every scale, never faster
-//!   than the front for anything the blast lifts.
+//! - **A shock that decays to sound** for the blast front (ADR-17526): it starts fast and slows
+//!   to 343 m/s at 20 °C, sooner for a small crash; nothing the blast lifts is faster than it.
 //! - **Ballistic flight** for the ejecta: thrown at `1.2–2.6 √(gR)`, 45 to 90 degrees up, they
 //!   reach `v² / 2g` and land at `v² sin 2θ / g` (300 m up and 500–750 m out at 250 t).
 //! - **A buoyant thermal in a stable atmosphere** for the cap: it rises to a height that grows
@@ -68,6 +68,8 @@ use crate::shake::CameraShakeRequest;
 
 mod front;
 pub use front::*;
+mod ground_dust;
+pub use ground_dust::*;
 
 /// Base name of the fireball effect (`crash_fireball@<scale>`).
 pub const CRASH_FIREBALL: &str = "crash_fireball";
@@ -75,8 +77,8 @@ pub const CRASH_FIREBALL: &str = "crash_fireball";
 pub const CRASH_SHELL: &str = "crash_shell";
 /// Base name of the mushroom-column effect (`crash_column@<scale>`).
 pub const CRASH_COLUMN: &str = "crash_column";
-/// Speed of the blast front far from the burst, m/s (sound at 20 °C). One constant shared with
-/// the ground-shock airblast: re-exported from `regia_core::SPEED_OF_SOUND_M_S` (ADR-1497) so a
+/// Speed the blast front slows to far from the burst, m/s (sound at 20 °C; near it the front is
+/// faster, [`CrashScale::front`]). One constant shared with the ground-shock airblast: re-exported from `regia_core::SPEED_OF_SOUND_M_S` (ADR-1497) so a
 /// server build without this crate still sees the same value.
 pub use regia_core::SPEED_OF_SOUND_M_S as SHOCK_FRONT_SPEED;
 /// Name prefix of the dust wall's ring emitters in `crash_dust_<ground>@<scale>`
@@ -96,6 +98,9 @@ pub const FLASH_INTENSITY_250T: f32 = 4.0e5;
 const G: f32 = 9.81;
 /// The dust wall's first ring, metres per `W^(1/3)`.
 const WALL_INNER: f32 = 2.2;
+/// Where the front's skirt starts, metres per `W^(1/3)` (252 m at 250 t): inside it the dust wall
+/// marks the front, and from here one straight run stays within about 4 % of the slowing front.
+const SKIRT_INNER: f32 = 4.0;
 /// [`WALL_RING_RATIO`] on Lite.
 const WALL_RING_RATIO_LITE: f32 = 1.15;
 /// Drag of a dust-wall puff, 1/s. A puff leaves the crash point at `WALL_DRAG × r` and the
@@ -266,6 +271,11 @@ impl GroundClass {
             Self::Mud | Self::Grass => -0.3,
         }
     }
+}
+
+/// The dust color of `ground` (sRGB hex).
+fn colors_of(ground: GroundClass) -> &'static str {
+    ground.colors().0
 }
 
 /// The size of a crash: the TNT-equivalent mass of its energy release, in tonnes (cube-root
@@ -780,15 +790,14 @@ pub use fireball::{
 #[must_use]
 pub fn crash_shell(scale: CrashScale, tier: CrashTier) -> VfxSystemDef {
     let rc = scale.shell_radius();
-    let pass = rc / SHOCK_FRONT_SPEED;
-    let life = 0.6 * pass + 0.06;
+    let life = 0.6 * rc / SHOCK_FRONT_SPEED + 0.06;
     system(
         shell_effect(scale),
         256,
         lod(scale, 1_500.0, 4_000.0),
         vec![EmitterDef {
             name: "shell".into(),
-            delay: 0.5 * pass,
+            delay: blast_arrival_seconds(scale, rc) as f32,
             duration: None,
             spawn: burst(tier.pick(110, 48), (0.85 * life, life)),
             init: init(
@@ -812,8 +821,8 @@ pub fn crash_shell(scale: CrashScale, tier: CrashTier) -> VfxSystemDef {
 
 /// The blast ring and base surge for `ground` (`crash_dust_<ground>@<scale>`):
 ///
-/// - `blast_front`: a thin skirt of snow and dust kicked up at the front, running at
-///   [`SHOCK_FRONT_SPEED`] out to [`CrashScale::blast_reach`], thick to the lift reach and
+/// - `blast_front`: a thin skirt of snow and dust kicked up at the front, running with it from
+///   inside the dust wall out to [`CrashScale::blast_reach`], thick to the lift reach and
 ///   fading as the overpressure falls. Alpha cards in the sorted list (a refraction ring drawn
 ///   from the unsorted haze list would blend in a different order on every run); nothing is a
 ///   camera-facing ring sprite.
@@ -836,24 +845,28 @@ pub fn crash_dust(
     let tau = scale.time_scale();
     let u = scale.speed_scale();
     let reach = scale.blast_reach();
-    let ring_life = reach / SHOCK_FRONT_SPEED;
+    let (ring_from, ring_delay, ring_speed) = skirt_run(scale);
+    let ring_life = (reach - ring_from) / ring_speed;
     let lift_reach = scale.lift_reach();
     let lift_drag = 0.96 * SHOCK_FRONT_SPEED / (1.05 * lift_reach);
     let surge_drag = 0.4 / tau;
     let mut emitters = vec![EmitterDef {
         // The front itself: a thin skirt of snow and dust kicked up right where the front is,
-        // running out at the speed of sound. Thick to the lift reach, then fainter as the
+        // running out with it. A puff keeps one speed and the front slows, so the skirt runs the
+        // chord of the front's path: on it at both ends and just behind it between. Thick to the lift reach, then fainter as the
         // overpressure falls, gone near the ring's reach. Alpha cards (the sorted list), so
         // two runs blend them in the same order; never a camera-facing ring sprite.
         name: "blast_front".into(),
-        delay: 0.0,
+        delay: ring_delay,
         duration: None,
         spawn: burst(tier.pick(720, 240), (0.97 * ring_life, ring_life)),
         init: init(
-            disc(84.0, (0.5, 0.6)),
+            ShapeDef::Ring {
+                radius: r(0.85 * ring_from, ring_from),
+            },
             // The dust a front raises trails just behind it: a band from 85 % of the front
             // speed to the front itself, so it reads as a low ripple, not a drawn line.
-            planar((0.85 * SHOCK_FRONT_SPEED, SHOCK_FRONT_SPEED + 3.0), (0.0, 4.0)),
+            planar((0.85 * ring_speed, ring_speed), (0.0, 4.0)),
             tier.pick((0.02 * reach, 0.025 * reach), (0.03 * reach, 0.035 * reach)),
             dust,
         ),
@@ -995,12 +1008,25 @@ pub fn crash_dust(
     )
 }
 
+/// The straight run of the `blast_front` skirt: `(start radius, start time, speed)`, the chord of
+/// the front's path from [`SKIRT_INNER`] to [`CrashScale::blast_reach`]. The front only
+/// slows, so its path bends down and the chord is never ahead of it.
+fn skirt_run(scale: CrashScale) -> (f32, f32, f32) {
+    let from = SKIRT_INNER * scale.cbrt_kg();
+    let reach = scale.blast_reach();
+    let start = blast_arrival_seconds(scale, from);
+    let run = blast_arrival_seconds(scale, reach) - start;
+    (from, start as f32, (f64::from(reach - from) / run) as f32)
+}
+
 /// The latest a wall ring may leave the crash point before the front reaches the bottom of its
 /// band `r_low`, seconds, and still never lead the front: a puff launched at `k r` reaches
-/// `r (1 − e^(−kt))`, and the front `343 (t − L)` stays ahead of it while
-/// `L ≤ (ln(k r / 343) + 1) / k` (0.8 of that, at most 30 ms).
-fn wall_lead(r_low: f32) -> f32 {
-    let x = WALL_DRAG * r_low / SHOCK_FRONT_SPEED;
+/// `r (1 − e^(−kt))`, and a front running in at `c` stays ahead of it while
+/// `L ≤ (ln(k r / c) + 1) / k` (0.8 of that, at most 30 ms). `c` is the front's speed at 0.8 of
+/// `r_low`, at least what it runs at over the lead.
+fn wall_lead(scale: CrashScale, r_low: f32) -> f32 {
+    let speed = scale.front().speed_at(0.8 * f64::from(r_low)) as f32;
+    let x = WALL_DRAG * r_low / speed;
     if x <= 1.0 {
         return 0.0;
     }
@@ -1010,8 +1036,8 @@ fn wall_lead(r_low: f32) -> f32 {
 /// The dust wall (`front_wall_<k>`, ADR-1497): the snow and dust the front kicks up along its
 /// path, a ring of puffs per [`CrashScale::wall_rings`] radius. Ring `k` leaves the crash point
 /// [`wall_lead`] before the front reaches it, comes to rest between it and the ring inside it
-/// within two frames (`WALL_DRAG`) and rises from there, so the wall grows outward at the speed
-/// of sound (its edge one ring ratio behind the front at most, never ahead) out to
+/// within two frames (`WALL_DRAG`) and rises from there, so the wall grows outward with the
+/// front (its edge one ring ratio behind the front at most, never ahead) out to
 /// [`CrashScale::wall_reach`], thinner and lower with distance as the overpressure falls.
 fn dust_wall(ground: GroundClass, scale: CrashScale, tier: CrashTier, medium: &VfxMedium) -> Vec<EmitterDef> {
     let (dust, _, _) = ground.colors();
@@ -1036,7 +1062,7 @@ fn dust_wall(ground: GroundClass, scale: CrashScale, tier: CrashTier, medium: &V
             let rise = 0.15 * u * fade;
             EmitterDef {
                 name: format!("{WALL_EMITTER_PREFIX}{k}"),
-                delay: (rk / SHOCK_FRONT_SPEED - wall_lead(r_low)).max(0.0),
+                delay: (blast_arrival_seconds(scale, rk) as f32 - wall_lead(scale, r_low)).max(0.0),
                 duration: None,
                 spawn: burst(((per_metre * rk).round() as u32).max(6), (1.5 * tau, 2.4 * tau)),
                 init: init(
@@ -1699,6 +1725,8 @@ pub fn crash_effect(name: &str, tier: CrashTier, medium: &VfxMedium) -> Option<V
             Some(crash_dust(ground, scale, tier, medium))
         } else if name == ground.ejecta_effect(scale) {
             Some(crash_ejecta(ground, scale, tier, medium))
+        } else if name == ground_dust_effect(ground, scale) {
+            Some(crash_ground_dust(ground, scale, tier, medium))
         } else {
             None
         }
@@ -1980,11 +2008,11 @@ pub fn contact_forward(crash: &CrashBurst) -> Vec3 {
     (normal * tilt.cos() + flat.normalize() * tilt.sin()).normalize_or(normal)
 }
 
-/// Seconds the blast front takes from `origin` to `listener` ([`SHOCK_FRONT_SPEED`],
-/// [`blast_arrival_seconds`]): when a camera there may shake and hear it.
+/// Seconds the blast front of a crash of `scale` takes from `origin` to `listener`
+/// ([`blast_arrival_seconds`]): when a camera there may shake and hear it.
 #[must_use]
-pub fn blast_arrival_time(origin: Vec3, listener: Vec3) -> f32 {
-    blast_arrival_seconds(origin.distance(listener)) as f32
+pub fn blast_arrival_time(scale: CrashScale, origin: Vec3, listener: Vec3) -> f32 {
+    blast_arrival_seconds(scale, origin.distance(listener)) as f32
 }
 
 /// What happened in a [`CrashSequence`] this frame.
@@ -2039,6 +2067,18 @@ pub struct CrashSequence {
     /// [`Self::MAX_GUST_PUFFS`] to the listener at most. Empty by default (a host fills it from
     /// its vegetation, or with [`crash_gust_sites`]).
     pub gust_sites: Vec<Vec3>,
+    /// Draw the blast dust along the terrain ([`GroundDust`], ADR-17543) in place of the flat
+    /// `crash_dust` layers (needs [`CrashBurst::dust`]). `None`, the default, keeps the flat ones.
+    #[reflect(ignore)]
+    pub ground_dust: Option<GroundDustLook>,
+    /// The terrain under this crash; `None` uses [`BlastGround`], and without one the crash's own
+    /// ground plane.
+    #[reflect(ignore)]
+    pub ground: Option<GroundHeight>,
+    /// Wind the ground dust drifts with, m/s; `None` takes the scene medium's.
+    pub ground_dust_wind: Option<Vec3>,
+    #[reflect(ignore)]
+    ground_run: Option<GroundDustRun>,
     /// Seconds since the first frame (runtime state).
     #[reflect(ignore)]
     clock: f64,
@@ -2083,6 +2123,10 @@ impl CrashSequence {
             },
             fire_lights: true,
             gust_sites: Vec::new(),
+            ground_dust: None,
+            ground: None,
+            ground_dust_wind: None,
+            ground_run: None,
             clock: 0.0,
             detonated_at: None,
             frame_elapsed: None,
@@ -2128,7 +2172,14 @@ impl CrashSequence {
     #[must_use]
     pub fn front_radius(&self) -> f32 {
         self.since_detonation()
-            .map_or(0.0, |t| blast_front_radius(t as f32))
+            .map_or(0.0, |t| self.crash.scale.front().radius(t) as f32)
+    }
+
+    /// The running ground dust ([`Self::ground_dust`]): its inputs, puffs and parcels. `None`
+    /// before the detonation or without it.
+    #[must_use]
+    pub fn ground_dust_state(&self) -> Option<&GroundDust> {
+        self.ground_run.as_ref().map(GroundDustRun::dust)
     }
 
     /// How many gust puffs fired so far.
@@ -2201,13 +2252,34 @@ pub fn advance_crash_sequence(
         if needs(scene) {
             ensure_crash_effects(scene, crash.scale, tier, None);
         }
-        seq.instances.extend(spawn_crash(scene, &crash));
+        match seq.ground_dust.clone().filter(|_| crash.dust) {
+            None => seq.instances.extend(spawn_crash(scene, &crash)),
+            Some(look) => {
+                let rest = CrashBurst { dust: false, ..crash };
+                seq.instances.extend(spawn_crash(scene, &rest));
+                let started = GroundDustRun::start(
+                    scene,
+                    &crash,
+                    tier,
+                    seq.ground_dust_wind,
+                    &look,
+                    seq.ground.as_ref(),
+                );
+                if let Some((name, id, run)) = started {
+                    seq.instances.push((name, id));
+                    seq.ground_run = Some(run);
+                }
+            }
+        }
         events.push(CrashEventKind::Detonation);
         events.push(CrashEventKind::Crater(crash.scale.crater()));
         seq.gust_pending = pick_gust_sites(&seq.gust_sites, crash.position, listener);
     }
     if let Some(elapsed) = seq.since_detonation() {
         seq.frame_elapsed = Some(elapsed);
+        if let Some(run) = &mut seq.ground_run {
+            run.step(scene, &crash, elapsed, seq.ground.as_ref());
+        }
         if crash.gust {
             fire_gust_puffs(scene, seq, elapsed);
         }
@@ -2215,7 +2287,7 @@ pub fn advance_crash_sequence(
             && let Some(listener) = listener
         {
             let distance = crash.position.distance(listener);
-            if blast_front_reached(elapsed, distance) {
+            if blast_front_reached(crash.scale, elapsed, distance) {
                 seq.arrived = true;
                 events.push(CrashEventKind::BlastArrived { distance });
             }
@@ -2256,7 +2328,7 @@ fn fire_gust_puffs(scene: &mut VfxScene, seq: &mut CrashSequence, elapsed: f64) 
         let Some(&site) = seq.gust_sites.get(i) else {
             break;
         };
-        if !*pending || !blast_front_reached(elapsed, crash.position.distance(site)) {
+        if !*pending || !blast_front_reached(crash.scale, elapsed, crash.position.distance(site)) {
             continue;
         }
         *pending = false;
@@ -2276,8 +2348,8 @@ fn fire_gust_puffs(scene: &mut VfxScene, seq: &mut CrashSequence, elapsed: f64) 
 /// the listener at the [`crate::VfxView`] camera): sends a [`CrashEvent`] for each step
 /// and a [`CameraShakeRequest`] when the blast front reaches the camera
 /// ([`CrashScale::blast_shake`]). With the detonation it adds the fire lights of a sequence
-/// that asks for them (`CrashSequence::fire_lights`, ADR-1448). The two message writers are one
-/// tuple parameter, which keeps the system within clippy's argument limit.
+/// that asks for them (`CrashSequence::fire_lights`, ADR-1448). The two message writers and the
+/// terrain are one tuple parameter, which keeps the system within clippy's argument limit.
 #[tracing::instrument(skip_all)]
 pub fn drive_crash_sequences(
     time: Res<Time>,
@@ -2286,7 +2358,11 @@ pub fn drive_crash_sequences(
     scene: Option<ResMut<VfxScene>>,
     mut fire_lights: Option<ResMut<crate::fire_light::FireLights>>,
     mut sequences: Query<(Entity, &mut CrashSequence, Has<regia_scene::layers::LayerParked>)>,
-    (mut events, mut shakes): (MessageWriter<CrashEvent>, MessageWriter<CameraShakeRequest>),
+    (mut events, mut shakes, ground): (
+        MessageWriter<CrashEvent>,
+        MessageWriter<CameraShakeRequest>,
+        Option<Res<BlastGround>>,
+    ),
 ) {
     let _span = tracing::debug_span!("drive_crash_sequences").entered();
     let Some(mut scene) = scene else { return };
@@ -2308,6 +2384,12 @@ pub fn drive_crash_sequences(
         }
         let crash = seq.crash;
         let lights_wanted = seq.fire_lights;
+        if seq.ground_dust.is_some()
+            && seq.ground.is_none()
+            && let Some(height) = ground.as_deref().and_then(|g| g.height.as_ref())
+        {
+            seq.ground = Some(height.clone());
+        }
         for kind in advance_crash_sequence(&mut scene, &mut seq, dt, tier, listener) {
             if kind == CrashEventKind::Detonation
                 && lights_wanted
@@ -2346,7 +2428,7 @@ pub fn grass_gust_bend(wind: f32) -> f32 {
     0.7 * (wind / 15.0).min(1.0).sqrt()
 }
 
-/// Publishes every running blast front into [`BlastGusts`] (after [`drive_crash_sequences`],
+/// Publishes every running blast front into [`BlastGusts`], but none of a parked layer (after [`drive_crash_sequences`],
 /// on the frame clock the sequences just stepped, so the wind reaches the camera on the frame
 /// its `BlastArrived` shake does). The grass follows it through
 /// `regia_framework::blast_gust` (ADR-1497).
@@ -2354,7 +2436,7 @@ pub fn grass_gust_bend(wind: f32) -> f32 {
 pub fn publish_blast_gusts(
     time: Res<Time>,
     mut gusts: ResMut<BlastGusts>,
-    sequences: Query<(Entity, &CrashSequence)>,
+    sequences: Query<(Entity, &CrashSequence), Without<regia_scene::layers::LayerParked>>,
 ) {
     let dt = time.delta_secs();
     let mut fronts: Vec<ActiveFront> = sequences
@@ -2393,7 +2475,7 @@ pub fn grass_gust_for(fronts: &[ActiveFront], eye: Vec3) -> Option<VegetationGus
     let front = set.strongest_near(eye)?;
     let distance = front.origin.distance(eye);
     let wind = front.scale.blast_wind(distance);
-    let length = wind.positive_phase * SHOCK_FRONT_SPEED;
+    let length = wind.positive_phase * front.scale.front().speed_at(f64::from(distance)) as f32;
     // Grass draws within a few hundred metres of the camera: done once the tail is past that.
     if front.radius() > distance + 1_000.0 + 4.0 * length {
         return None;
@@ -2437,9 +2519,10 @@ pub struct CrashMeasure {
     pub shell_radius: Option<f32>,
     /// When the last shell puff is invisible, seconds (within 1 s).
     pub shell_gone_at: Option<f32>,
-    /// Blast-front speed (p90 radius slope over the ring's middle half), m/s (343 ± 10 %).
+    /// Blast-front speed (p90 radius slope over the ring's middle half), m/s (sound and up to 10 % over).
     pub front_speed: Option<f32>,
-    /// Largest relative error of the front radius against `343 t` where `343 t > 150 m`.
+    /// Largest relative error of the front radius against the clock's
+    /// ([`blast_front_radius`]) past 150 m.
     pub front_error: Option<f32>,
     /// Furthest the front runs, metres (2 km at 250 t).
     pub front_reach: Option<f32>,
@@ -2451,7 +2534,7 @@ pub struct CrashMeasure {
     /// ADR-1497).
     pub wall_reach: Option<f32>,
     /// Largest lag of the dust wall's edge (the outermost visible ring's p90) behind the front,
-    /// as a fraction of `343 t`, while `343 t` is between 150 m and the wall's last ring.
+    /// as a fraction of the front's radius, while that is between 150 m and the wall's last ring.
     pub wall_lag: Option<f32>,
     /// Whether any wall puff ever led the front by more than 2 m (must be false).
     pub wall_leads_front: Option<bool>,
@@ -2531,7 +2614,7 @@ pub fn measure_crash_effect(def: &VfxSystemDef) -> CrashMeasure {
             .map(|s| s.time + 0.02);
     }
     if has("blast_front") {
-        let ring_life = scale.blast_reach() / SHOCK_FRONT_SPEED;
+        let ring_life = blast_arrival_seconds(scale, scale.blast_reach()) as f32;
         let snaps = run(&steps(ring_life / 40.0, ring_life));
         let fronts: Vec<(f32, f32)> = snaps
             .iter()
@@ -2552,8 +2635,9 @@ pub fn measure_crash_effect(def: &VfxSystemDef) -> CrashMeasure {
         }
         out.front_error = fronts
             .iter()
-            .filter(|(t, _)| SHOCK_FRONT_SPEED * t > 150.0)
-            .map(|(t, r)| (r - SHOCK_FRONT_SPEED * t).abs() / (SHOCK_FRONT_SPEED * t))
+            .map(|(t, r)| (blast_front_radius(scale, *t), r))
+            .filter(|(front, _)| *front > 150.0)
+            .map(|(front, r)| (r - front).abs() / front)
             .reduce(f32::max);
         out.front_reach = fronts.iter().map(|(_, r)| *r).reduce(f32::max);
     }
@@ -2561,7 +2645,7 @@ pub fn measure_crash_effect(def: &VfxSystemDef) -> CrashMeasure {
         let snaps = run(&steps(0.05, 3.0));
         out.lift_leads_front = Some(snaps.iter().any(|s| {
             s.emitter("lifted")
-                .is_some_and(|e| e.live > 0 && e.front_p90 > SHOCK_FRONT_SPEED * s.time + 5.0)
+                .is_some_and(|e| e.live > 0 && e.front_p90 > blast_front_radius(scale, s.time) + 5.0)
         }));
         out.lift_reach = run(&[2.5 * tau])
             .first()
@@ -2581,12 +2665,12 @@ pub fn measure_crash_effect(def: &VfxSystemDef) -> CrashMeasure {
         .collect();
     if let Some(outer) = wall.iter().map(|w| w.1).reduce(f32::max) {
         let dt = ProbeSettings::default().dt;
-        let snaps = run(&steps(dt, outer / SHOCK_FRONT_SPEED + 2.5 * tau));
+        let snaps = run(&steps(dt, blast_arrival_seconds(scale, outer) as f32 + 2.5 * tau));
         let mut lag = 0.0f32;
         let mut leads = false;
         let mut height = 0.0f32;
         for snap in &snaps {
-            let front = blast_front_radius(snap.time);
+            let front = blast_front_radius(scale, snap.time);
             let mut edge = 0.0f32;
             for (name, _) in &wall {
                 let Some(e) = snap.emitter(name) else { continue };

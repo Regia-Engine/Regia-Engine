@@ -154,3 +154,45 @@ fn an_added_asset_only_changes_its_own_chunk_pak() {
     assert_eq!(m1.chunk("forest").expect("f").assets, 2);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A chunk pak lists only the assets it holds, in the single-base form (whose table is the whole
+/// cache's) as well as in the split one.
+#[test]
+fn a_chunk_pak_lists_only_the_assets_it_holds() {
+    let assets = [
+        (1u128, "levels/arena/a.level.ron"),
+        (2, "levels/forest/f.level.ron"),
+        (4, "ui/menu.png"),
+        (5, "ui/map.png"),
+    ];
+    let registry =
+        || AssetRegistry::from_entries(assets.iter().map(|(n, p)| rec(*n, p, &[])).collect::<Vec<_>>());
+    for rules in [ChunkRules::from_manifest_toml("").expect("no rules"), rules()] {
+        let root = regia_test_utils::unique_temp_dir("testgaps-toc");
+        let cache = cache(&root, &assets);
+        let assignment = assign(&registry(), &rules, &[]).expect("assign");
+        let rows = |out: &str| -> Vec<AssetId> {
+            let (_, report) =
+                write_chunks(&cache, &root.join(out), &assignment, &rules, &opts()).expect("write");
+            let mut rows = Vec::new();
+            for pak in &report.paks {
+                let reader = regia_asset::PakReader::open(pak).expect("open");
+                for row in reader.manifest() {
+                    assert!(
+                        reader.contains(row.id),
+                        "{} lists {} without holding it",
+                        pak.display(),
+                        row.path
+                    );
+                    rows.push(row.id);
+                }
+            }
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(rows("full"), [id(1), id(2), id(4), id(5)], "control: every row");
+        std::fs::remove_file(cache.join(cooked_file_name(id(4)))).expect("remove");
+        assert_eq!(rows("partial"), [id(1), id(2), id(5)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

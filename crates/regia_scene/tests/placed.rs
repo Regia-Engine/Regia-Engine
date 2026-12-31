@@ -755,3 +755,131 @@ fn a_snapshot_of_a_streamed_level_keeps_its_own_entities() {
     let guids: Vec<Guid> = host.scene.entities.iter().map(|record| record.guid).collect();
     assert_eq!(guids, [I1], "the host holds only the instance");
 }
+
+/// A host that streams `PROP` at its instance `I1`.
+fn streaming_host() -> String {
+    scene(
+        &[entity(
+            I1,
+            None,
+            &format!("{} {}", transform(5.0, 0.0), placed(PROP, "Streamed", "")),
+        )],
+        "",
+    )
+}
+
+/// The game walks into a region a host streamed and makes it the open level: the host's instance
+/// is gone, and with it the host's claim on the level.
+#[test]
+fn a_streamed_level_opened_in_place_of_its_host_stays() {
+    let mut app = app_with(&[(PROP, prop_level()), (HOST, streaming_host())]);
+    open(&mut app, HOST);
+    app.update();
+    assert!(
+        app.world().resource::<LevelManager>().state(PROP).is_some(),
+        "the host streams it"
+    );
+    open_level(app.world_mut(), PROP, LoadMode::Replace).expect("swap");
+    for _ in 0..2 {
+        app.update();
+        assert_eq!(app.world().resource::<LevelManager>().current(), Some(PROP));
+        assert!(by_guid(&mut app, R).is_some(), "its entities are alive");
+    }
+    let root = by_guid(&mut app, R).expect("root");
+    assert_eq!(app.world().get::<Transform>(root).expect("t").translation.x, 1.0);
+}
+
+/// The same swap while the level's data is not in the library yet: the open waits for the data,
+/// and the dead instance must not cancel it.
+#[test]
+fn a_pending_open_of_a_formerly_streamed_level_is_not_cancelled() {
+    let mut app = app_with(&[(PROP, prop_level()), (HOST, streaming_host())]);
+    open(&mut app, HOST);
+    app.update();
+    let world = app.world_mut();
+    let data = world
+        .resource_mut::<LevelLibrary>()
+        .remove(PROP)
+        .expect("in the library");
+    regia_scene::level::unload_level(world, HOST).expect("unload the host");
+    open_level(world, PROP, LoadMode::Replace).expect("waits for its data");
+    app.update();
+    assert!(app.world().resource::<LevelManager>().state(PROP).is_some());
+    app.world_mut()
+        .resource_mut::<LevelLibrary>()
+        .insert(std::sync::Arc::unwrap_or_clone(data));
+    app.update();
+    app.update();
+    assert_eq!(app.world().resource::<LevelManager>().current(), Some(PROP));
+    assert!(by_guid(&mut app, R).is_some());
+}
+
+/// A reload of the streamed level in place keeps the instance's claim: it still goes with it.
+#[test]
+fn a_streamed_level_reloaded_in_place_still_unloads_with_its_instance() {
+    let mut app = app_with(&[(PROP, prop_level()), (HOST, streaming_host())]);
+    open(&mut app, HOST);
+    app.update();
+    open_level(app.world_mut(), PROP, LoadMode::Additive).expect("reload");
+    let instance = by_guid(&mut app, I1).expect("instance");
+    app.world_mut().entity_mut(instance).despawn();
+    app.update();
+    assert_eq!(app.world().resource::<LevelManager>().state(PROP), None);
+    assert!(by_guid(&mut app, R).is_none());
+}
+
+/// Added children of a prefab instance inside a placed level parent each other, and a record of
+/// the level may hang under one: the derived ids keep both links.
+#[test]
+fn inline_members_keep_parent_links_to_added_children() {
+    use regia_scene::prefab::{PrefabLibrary, PrefabTemplate, TemplateEntity};
+
+    let prefab = Guid::from_u128(0xf0);
+    let [a, b, below, stray] = [0x31, 0x32, 0x33, 0x34].map(Guid::from_u128);
+    let prop = scene(
+        &[
+            format!(
+                "(guid: \"{R}\", components: {{ {} }}, prefab_instance: Some((prefab: \"asset:{prefab}\", added_children: [{}{}]))),",
+                transform(1.0, 0.0),
+                entity(a, None, &transform(2.0, 0.0)),
+                entity(b, Some(a), &transform(3.0, 0.0)),
+            ),
+            entity(below, Some(a), &transform(4.0, 0.0)),
+            entity(stray, Some(below), &transform(5.0, 0.0)),
+        ],
+        "",
+    );
+    let host = scene(
+        &[entity(
+            I1,
+            None,
+            &format!("{} {}", transform(10.0, 0.0), placed(PROP, "Inline", "")),
+        )],
+        "",
+    );
+    let mut app = app_with(&[(PROP, prop), (HOST, host)]);
+    app.world_mut()
+        .resource_mut::<PrefabLibrary>()
+        .insert(PrefabTemplate {
+            asset: prefab,
+            entities: vec![TemplateEntity {
+                local_id: Guid::from_u128(0xf1),
+                name: None,
+                parent: None,
+                components: Vec::new(),
+                nested: None,
+            }],
+            warnings: Vec::new(),
+        });
+    open(&mut app, HOST);
+    app.update();
+    for (child, parent) in [(b, a), (below, a), (stray, below)] {
+        let child_entity = by_guid(&mut app, derive_guid(I1, child)).expect("spawned");
+        let parent_entity = by_guid(&mut app, derive_guid(I1, parent)).expect("spawned");
+        assert_eq!(
+            app.world().get::<ChildOf>(child_entity).map(ChildOf::parent),
+            Some(parent_entity),
+            "{child} under {parent}"
+        );
+    }
+}

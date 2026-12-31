@@ -104,10 +104,12 @@ pub use scene::PtLightProfile;
 pub mod graph;
 pub use graph::{PtGraphRefusal, PtGraphStats};
 pub use scene::{PtSubsurface, PtSurfaceGraph};
-pub use tracer::{MAX_PATH_VERTICES, PathTracer, PtSession, PtSettings};
+pub use tracer::{MAX_PATH_VERTICES, PathTracer, PickLight, PtSession, PtSettings};
 // Projected decals in the reference trace (ADR-2951).
 pub mod decal;
 pub use decal::PtDecal;
+// The world-space grid a hit finds its decals through (ADR-16295).
+mod decal_grid;
 
 /// Path tracer errors.
 #[derive(Debug, thiserror::Error)]
@@ -148,3 +150,6 @@ pub fn shader_contract_rows() -> Vec<regia_render::ContractRow> {
 
 /// GPU ratio-tracking reference for sparse density fields (ADR-11222).
 pub mod sparse_volumes;
+
+#[cfg(test)]
+mod light_tree_check;

@@ -1,0 +1,7 @@
+# Level-load wall recordings (ADR-16417). `desktop_max_ms` and `android_max_ms` apply only
+# after three recordings. No rows are invented here.
+
+format_version = 1
+enforce_after = 3
+desktop_max_ms = 1500
+android_max_ms = 4000

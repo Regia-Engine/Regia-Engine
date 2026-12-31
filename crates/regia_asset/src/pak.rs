@@ -370,7 +370,8 @@ pub enum PakError {
         reason: String,
     },
 
-    /// The header's TOC range does not fit in the file (truncated or still being written).
+    /// The header's TOC range does not fit in the file (truncated or still being written), or starts
+    /// inside the header.
     #[error("pak TOC [{toc_offset}..+{toc_len}) lies outside the {file_len}-byte file (truncated?)")]
     TocOutOfBounds {
         /// TOC offset from the header.
@@ -449,6 +450,15 @@ impl PakHeader {
         let toc_len = u64::from_le_bytes([
             bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27],
         ]);
+        // Every reader comes through here, so a table that would overlap the header is refused in
+        // this one place: the code behind it takes the header and the table as separate ranges.
+        if toc_offset < 60 {
+            return Err(PakError::TocOutOfBounds {
+                toc_offset,
+                toc_len,
+                file_len: bytes.len() as u64,
+            });
+        }
         let content_hash = bytes[28..60].try_into().expect("slice is exactly 32 bytes"); // invariant: fixed-width slice
         Ok(Self {
             flags,
@@ -745,6 +755,11 @@ impl PakReader {
     }
 
     fn is_verified(&self, slot: usize) -> bool {
+        // Once the file has been seen changing in place on disk, never trust a cached bit: every
+        // subsequent read must re-hash the bytes read from the file handle (ADR-16585).
+        if self.changed.load(Ordering::Acquire) {
+            return false;
+        }
         self.verified
             .get(slot / 64)
             .is_some_and(|word| word.load(Ordering::Acquire) & (1 << (slot % 64)) != 0)
@@ -758,7 +773,9 @@ impl PakReader {
 
     /// Checks `stored` (the bytes of the entry at `slot`) against its recorded hash on the entry's
     /// first read, and records a match in the bitset so later reads skip the hash (ADR-10539).
-    /// An entry without a recorded hash (every v1 entry) is not checked.
+    /// An entry without a recorded hash (every v1 entry) is not checked. Once the backing file has
+    /// been observed changing in place (`changed`), the bitset is never trusted or updated so
+    /// repeated in-place edits remain checked on every read (ADR-16585).
     fn check_entry(&self, slot: usize, entry: &PakEntry, stored: &[u8]) -> Result<(), PakError> {
         if entry.hash == 0 || self.is_verified(slot) {
             return Ok(());
@@ -778,7 +795,9 @@ impl PakReader {
                 ),
             });
         }
-        if let Some(word) = self.verified.get(slot / 64) {
+        if !self.changed.load(Ordering::Acquire)
+            && let Some(word) = self.verified.get(slot / 64)
+        {
             word.fetch_or(1 << (slot % 64), Ordering::AcqRel);
         }
         Ok(())
@@ -1506,6 +1525,28 @@ mod tests {
         ] {
             let err = PakHeader::from_bytes(&header(bad)).expect_err("an unread flag is refused");
             assert!(err.to_string().contains("flags"), "{bad:#x}: {err}");
+        }
+    }
+
+    /// A table of contents inside the 60-byte header is refused by every reader. The upgrade of a v1
+    /// pak wrote its header over the start of such a table, or past the end of the output.
+    #[test]
+    fn a_table_of_contents_inside_the_header_is_refused() {
+        for toc_offset in [0, 28, 58, 59] {
+            for version in [FPAK_MIN_VERSION, FPAK_VERSION] {
+                // Zeros decode as an empty table.
+                let mut bytes = encode_pak_header(version, 0, toc_offset, 3, &[0u8; 32]).to_vec();
+                bytes.resize(64, 0);
+                let refused = |result: Result<(), PakError>| {
+                    assert!(
+                        matches!(result, Err(PakError::TocOutOfBounds { toc_offset: at, .. }) if at == toc_offset),
+                        "v{version} at {toc_offset}: {result:?}"
+                    );
+                };
+                refused(PakReader::from_bytes(bytes.clone(), "overlap.fpak", 64).map(|_| ()));
+                refused(PakHeader::from_bytes(&bytes).map(|_| ()));
+                refused(upgrade_pak_bytes(&bytes).map(|_| ()));
+            }
         }
     }
 
@@ -3196,6 +3237,145 @@ mod tests {
         let len = sealed.len() as u64;
         let reader = PakReader::from_bytes(sealed, "base.fpak", len).expect("from_bytes");
         assert_eq!(reader.read_decompressed(id).expect("entry"), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mapped v2 pak rewritten in place a second time after an earlier rewrite already tripped
+    /// the changed-file guard must still catch same-length corruption on the next read rather than
+    /// trusting a verified bit cached between the two rewrites.
+    #[cfg(unix)]
+    #[test]
+    fn kib_stream_upgrade_concurrency_repeated_in_place_rewrite_retains_first_read_integrity() {
+        use std::os::unix::fs::FileExt as _;
+        let a = AssetId::new_random();
+        let b = AssetId::new_random();
+        let payload_a = randomish_bytes(5000);
+        let payload_b = randomish_bytes(6000);
+        let bytes = make_hashed_test_pak(vec![(a, payload_a.clone()), (b, payload_b.clone())], false);
+        let dir = regia_test_utils::unique_temp_dir("kib-pak-repeated-rewrite");
+        let path = dir.join("mutated.fpak");
+        std::fs::write(&path, &bytes).expect("write pak");
+
+        let reader = PakReader::open(&path).expect("open");
+        assert_eq!(reader.read_decompressed(a).expect("first read a"), payload_a);
+        assert!(reader.entry_verified(a));
+
+        // Rewrite #1: corrupt entry A in place and bump mtime so the reader switches off zero-copy.
+        let off_a = reader.entry(a).expect("a").offset;
+        let off_b = reader.entry(b).expect("b").offset;
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open rw1");
+            file.write_all_at(&[payload_a[5] ^ 0x01], off_a + 5)
+                .expect("flip a");
+            let stamped = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .expect("mtime")
+                + std::time::Duration::from_secs(5);
+            file.set_modified(stamped).expect("stamp 1");
+        }
+        assert!(is_entry_corrupt(&reader.read_decompressed(a)));
+        assert_eq!(
+            reader
+                .read_decompressed(b)
+                .expect("entry b still intact after rewrite 1"),
+            payload_b
+        );
+
+        // Rewrite #2: now corrupt entry B in place at the same length.
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open rw2");
+            file.write_all_at(&[payload_b[7] ^ 0x80], off_b + 7)
+                .expect("flip b");
+            let stamped = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .expect("mtime")
+                + std::time::Duration::from_secs(10);
+            file.set_modified(stamped).expect("stamp 2");
+        }
+        assert!(
+            is_entry_corrupt(&reader.read_decompressed(b)),
+            "a second in-place rewrite after `changed` was already set must still fail with pak_entry_corrupt"
+        );
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two concurrent threads reading an unverified v2 pak (intact and corrupt entries) plus
+    /// concurrent atomic publication (tmp + rename) over the pak path retain first-read integrity.
+    #[test]
+    fn kib_stream_upgrade_concurrency_two_concurrent_loads_and_atomic_publication() {
+        let ok_id = AssetId::new_random();
+        let bad_id = AssetId::new_random();
+        let ok_payload = randomish_bytes(9000);
+        let bad_payload = randomish_bytes(8000);
+        let clean = make_hashed_test_pak(
+            vec![(ok_id, ok_payload.clone()), (bad_id, bad_payload.clone())],
+            false,
+        );
+        let bad_off = PakReader::from_bytes(clean.clone(), "clean.fpak", clean.len() as u64)
+            .expect("clean")
+            .entry(bad_id)
+            .expect("bad")
+            .offset as usize;
+        let mut damaged = clean.clone();
+        damaged[bad_off + 11] ^= 0x04;
+
+        let shared =
+            Arc::new(PakReader::from_bytes(damaged, "shared.fpak", clean.len() as u64).expect("damaged"));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let reader = Arc::clone(&shared);
+            let gate = Arc::clone(&barrier);
+            let expected_ok = ok_payload.clone();
+            handles.push(std::thread::spawn(move || {
+                gate.wait();
+                let bad_res = reader.read_decompressed(bad_id);
+                assert!(is_entry_corrupt(&bad_res), "concurrent corrupt read: {bad_res:?}");
+                let ok_res = reader.read_shared(ok_id).expect("concurrent intact read");
+                assert_eq!(&*ok_res, expected_ok.as_slice());
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker");
+        }
+        assert!(shared.entry_verified(ok_id));
+        assert!(!shared.entry_verified(bad_id));
+
+        // Atomic publication: upgrade v1 -> v2 via tmp + rename while an earlier reader stays open.
+        let dir = regia_test_utils::unique_temp_dir("kib-pak-atomic-publish");
+        let path = dir.join("content.fpak");
+        let v1 = as_v1(&clean);
+        std::fs::write(&path, &v1).expect("write v1");
+        let old_reader = PakReader::open(&path).expect("open v1");
+        let upgraded = upgrade_pak_bytes(&v1).expect("upgrade");
+        let tmp = dir.join("content.fpak.tmp");
+        std::fs::write(&tmp, &upgraded).expect("write tmp");
+        std::fs::rename(&tmp, &path).expect("atomic rename");
+
+        assert_eq!(
+            old_reader.read_decompressed(ok_id).expect("old reader"),
+            ok_payload
+        );
+        let new_reader = PakReader::open(&path).expect("open published v2");
+        assert_eq!(new_reader.version(), FPAK_VERSION);
+        assert_eq!(
+            new_reader.read_decompressed(ok_id).expect("new reader ok"),
+            ok_payload
+        );
+        assert_eq!(
+            new_reader.read_decompressed(bad_id).expect("new reader bad"),
+            bad_payload
+        );
+        assert_eq!(new_reader.entry_hashes_computed(), 2);
+        drop(new_reader);
+        drop(old_reader);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

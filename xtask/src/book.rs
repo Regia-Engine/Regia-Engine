@@ -38,6 +38,9 @@ pub const COVERAGE: &str = "COVERAGE.md";
 pub const SUMMARY: &str = "SUMMARY.md";
 
 /// Collects every `.md` file under `book/`, as a path relative to `book/`.
+///
+/// The rendered mdBook output directory (`book/build/`) is skipped so generated page Markdown
+/// written by `cargo xtask book-md` is not scanned as book source.
 pub(crate) fn book_markdown(book: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     walk(book, book, &mut files)?;
@@ -50,6 +53,9 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
+            if dir == root && entry.file_name() == "build" {
+                continue;
+            }
             walk(root, &path, out)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
             out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
@@ -909,9 +915,14 @@ fn snippet_manifest(root: &Path) -> String {
         "regia_world_geom",
         // det-navmesh.md's host example names the deterministic navigation crate (ADR-8877).
         "regia_nav_det",
+        // agents/alembic.md writes and reads archives with the Alembic crate (ADR-17180).
+        "regia_alembic",
         // agents/feel.md records and compares runs with the feel-regression crate (ADR-14443).
         "regia_feel",
+        // agents/style-crate.md reads tokens, sizes, icons and fonts as an app does (ADR-16640).
+        "regia_style",
         "serde",
+        "regia_mesh_bool",
     ] {
         if name == "serde" {
             manifest.push_str("serde = { version = \"1\", features = [\"derive\"] }\n");
@@ -1274,6 +1285,23 @@ pub fn run(root: &Path) -> Result<std::process::ExitCode> {
                 Err(err) => errors.push(format!("editor-agent-coverage: {err:#}")),
             }
         }
+        // Spec 143 § 4.3: every logic::, kit:: and rules:: task has a TaskDoc and a guide mention.
+        match crate::task_docs::errors(root) {
+            Ok(found) => errors.extend(found.into_iter().map(|e| format!("task-docs: {e}"))),
+            Err(err) => errors.push(format!("task-docs: {err:#}")),
+        }
+        // Spec 143 § 5.5: agent → UI and UI → agent parity with the gap ratchet.
+        if crate::seat_parity::present(root) {
+            match crate::seat_parity::check(root) {
+                Ok(report) => errors.extend(report.findings.into_iter().map(|finding| {
+                    format!(
+                        "seat-parity: [{} {}] {}",
+                        finding.direction, finding.code, finding.message
+                    )
+                })),
+                Err(err) => errors.push(format!("seat-parity: {err:#}")),
+            }
+        }
         // Spec 96: host extension methods, Cargo features and CLI subcommands.
         match crate::book_coverage::check(root) {
             Ok(report) => errors.extend(
@@ -1409,6 +1437,21 @@ mod tests {
             summary_errors("# Summary\n- [A](a.md)\n"),
             vec!["b.md is not linked from SUMMARY.md".to_string()]
         );
+    }
+
+    #[test]
+    fn book_markdown_skips_rendered_build_directory() {
+        let root = fixture_book(&[
+            ("SUMMARY.md", "# Summary\n- [A](a.md)\n"),
+            ("a.md", "# A\n"),
+            ("build/a.md", "# A (rendered sibling)\n"),
+            ("build/agents/onboarding.md", "# Onboarding (rendered sibling)\n"),
+        ]);
+        let files = book_markdown(&root).expect("list fixture pages");
+        let errors = summary_gaps(&root, &files).expect("summary check");
+        std::fs::remove_dir_all(root).expect("remove fixture root");
+        assert_eq!(files, vec![PathBuf::from("SUMMARY.md"), PathBuf::from("a.md")]);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

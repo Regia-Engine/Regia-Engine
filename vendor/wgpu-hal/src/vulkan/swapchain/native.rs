@@ -301,6 +301,8 @@ impl Surface for NativeSurface {
             config: config.clone(),
             acquire_semaphores,
             next_acquire_index: 0,
+            #[cfg(target_os = "linux")]
+            poll_next_acquire: false,
             present_semaphores,
             next_present_time: None,
             regia_present_wait,
@@ -323,6 +325,9 @@ pub(crate) struct NativeSwapchain {
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
+    /// Consume one compositor-readiness poll without changing subsequent acquires.
+    #[cfg(target_os = "linux")]
+    pub(in crate::vulkan) poll_next_acquire: bool,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
     config: crate::SurfaceConfiguration,
@@ -455,6 +460,13 @@ impl Swapchain for NativeSwapchain {
             timeout_ns = u64::MAX;
         }
 
+        #[cfg(target_os = "linux")]
+        let polling = core::mem::take(&mut self.poll_next_acquire);
+        #[cfg(target_os = "linux")]
+        if polling {
+            timeout_ns = 0;
+        }
+
         let acquire_semaphore_arc = self.get_acquire_semaphore();
         // Nothing should be using this, so we don't block, but panic if we fail to lock.
         let acquire_semaphore_guard = acquire_semaphore_arc
@@ -504,6 +516,8 @@ impl Swapchain for NativeSwapchain {
             Err(error) => {
                 return match error {
                     vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
+                    #[cfg(target_os = "linux")]
+                    vk::Result::NOT_READY if polling => Err(crate::SurfaceError::Timeout),
                     vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
                         Err(crate::SurfaceError::Outdated)
                     }

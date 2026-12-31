@@ -3,12 +3,20 @@
 //!
 //! Milliseconds from the load request to the interactive frame of the new level, counted in fixed
 //! steps of [`crate::STEP_HZ`]. The JSON object has one number field, `level_load_ms`. A test drives
-//! the steps. Nothing here reads a wall clock.
+//! the steps. Nothing in the scripted stamp reads a wall clock. The optional `level_load_wall_ms`
+//! file is a measuring output: the fixed-step clock and [`stamp_json`] do not read it.
 
 use std::path::Path;
 
+// The derive emits `bevy_ecs::...` paths. The prelude re-exports that crate for samples
+// that do not depend on it directly.
+use regia::prelude::{App, Last, Res, ResMut, Resource, bevy_ecs};
+
 /// JSON field the stamp writes and `cargo xtask level-load` reads.
 pub const LEVEL_LOAD_MS_FIELD: &str = "level_load_ms";
+
+/// Optional measuring field. Not part of [`stamp_json`].
+pub const LEVEL_LOAD_WALL_MS_FIELD: &str = "level_load_wall_ms";
 
 /// Most fixed steps a scripted load will advance: one day at [`crate::STEP_HZ`].
 ///
@@ -113,6 +121,75 @@ pub fn write_stamp(path: &Path, steps: u64) -> Result<(), String> {
     crate::write_atomic(path, json.as_bytes())
 }
 
+/// [`stamp_json`] plus `level_load_wall_ms` when `wall` is `Some`. `None` is [`stamp_json`].
+#[must_use]
+pub fn stamp_json_with_wall(ms: f64, wall: Option<u64>) -> String {
+    let Some(wall) = wall else {
+        return stamp_json(ms);
+    };
+    let mut text = serde_json::json!({
+        LEVEL_LOAD_MS_FIELD: ms,
+        LEVEL_LOAD_WALL_MS_FIELD: wall,
+    })
+    .to_string();
+    text.push('\n');
+    text
+}
+
+/// JSON object with only `level_load_wall_ms`, plus a trailing newline.
+///
+/// This does not invent `level_load_ms`.
+#[must_use]
+pub fn wall_stamp_json(ms: u64) -> String {
+    let mut text = serde_json::json!({ LEVEL_LOAD_WALL_MS_FIELD: ms }).to_string();
+    text.push('\n');
+    text
+}
+
+/// State for one measuring run. `streams` waits until the streamed scatter field is resident.
+#[derive(Resource)]
+pub struct LevelLoadWall {
+    started: std::time::Instant,
+    out: std::path::PathBuf,
+    streams: bool,
+    wrote: bool,
+}
+
+/// Record `level_load_wall_ms` on the first `Last` frame that meets the residency rule.
+///
+/// `streams` is true when the scene builds a streamed scatter field. The system then waits until
+/// that field is resident, or until the build records an error. A scene that does not stream
+/// records the first `Last` frame. The value is milliseconds from `started`.
+pub fn install_level_load_wall(
+    app: &mut App,
+    started: std::time::Instant,
+    out: std::path::PathBuf,
+    streams: bool,
+) {
+    app.insert_resource(LevelLoadWall {
+        started,
+        out,
+        streams,
+        wrote: false,
+    });
+    app.add_systems(Last, record_level_load_wall);
+}
+
+fn record_level_load_wall(mut wall: ResMut<LevelLoadWall>, stats: Res<crate::app::ShowcaseStats>) {
+    if wall.wrote {
+        return;
+    }
+    if wall.streams && !stats.scatter_streamed && stats.scatter_error.is_none() {
+        return;
+    }
+    let ms = u64::try_from(wall.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let json = wall_stamp_json(ms);
+    if let Err(err) = crate::write_atomic(&wall.out, json.as_bytes()) {
+        tracing::warn!(target: "showcase", "level_load_wall_ms was not written: {err}");
+    }
+    wall.wrote = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +250,17 @@ mod tests {
             Err(err) => assert!(err.starts_with("level_load_steps"), "{err}"),
             Ok(_) => panic!("an over-long script should fail"),
         }
+    }
+
+    #[test]
+    fn the_scripted_stamp_omits_the_wall_field() {
+        let scripted = stamp_json(1500.0);
+        assert!(!scripted.contains(LEVEL_LOAD_WALL_MS_FIELD), "{scripted}");
+        assert_eq!(stamp_json_with_wall(1500.0, None), scripted);
+        let with_wall = stamp_json_with_wall(1500.0, Some(40));
+        assert!(with_wall.contains(LEVEL_LOAD_WALL_MS_FIELD));
+        let wall_only = wall_stamp_json(40);
+        assert!(wall_only.contains(LEVEL_LOAD_WALL_MS_FIELD));
+        assert!(!wall_only.contains(LEVEL_LOAD_MS_FIELD));
     }
 }

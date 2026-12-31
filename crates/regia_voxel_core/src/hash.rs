@@ -30,11 +30,11 @@ pub(crate) const fn term(volume: VolumeId, index: u64, value: Voxel) -> u64 {
 }
 
 /// Bytes of one volume-table row.
-const VOLUME_ROW_BYTES: usize = 32;
+pub(crate) const VOLUME_ROW_BYTES: usize = 32;
 /// Slot-table tags.
-const TAG_AIR: u8 = 0;
-const TAG_SOLID: u8 = 1;
-const TAG_DENSE: u8 = 2;
+pub(crate) const TAG_AIR: u8 = 0;
+pub(crate) const TAG_SOLID: u8 = 1;
+pub(crate) const TAG_DENSE: u8 = 2;
 
 impl VoxelField {
     /// Feeds the `.voxfield` v1 body (spec 122 § 13.2) to `sink` in order: the volume table, every volume's slot

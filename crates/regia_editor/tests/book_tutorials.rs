@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The editor tutorials of the book as doc tests (ADR-9810, AGENTS.md rule 8): each test reads a
 //! `book/tutorials/*.md` page at run time, takes the steps of its `sh` fences
-//! (`regia_test_utils::tutorial`) and runs them, in page order, against the real
+//! (`regia_agent::tutorial`) and runs them, in page order, against the real
 //! `regia-editor --headless --no-gpu` process through `regia_agent`'s client. A step the editor
 //! refuses, a `# expect` that does not hold or an `# until` that never holds fails the test with
 //! the page line, so the page cannot drift from the editor.
@@ -19,10 +19,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use regia_agent::client::Client;
+use regia_agent::tutorial::{AgentStep, TutorialStep, agent_steps, refuse_mutating_until, tutorial_steps};
 use regia_test_utils::process::{Running, wait_within};
-use regia_test_utils::tutorial::{
-    AgentStep, TutorialStep, agent_steps, read_page, refuse_mutating_until, tutorial_steps,
-};
+use regia_test_utils::tutorial::read_page;
 use regia_test_utils::unique_temp_dir;
 use serde_json::{Value, json};
 
@@ -42,7 +41,7 @@ impl Workspace {
         std::fs::create_dir_all(boot.join(".regia")).expect("bootstrap .regia");
         std::fs::write(
             boot.join("Regia.toml"),
-            "[project]\nname = \"Bootstrap\"\nid = \"com.example.bootstrap\"\n",
+            "[project]\nname = \"Bootstrap\"\nid = \"com.example.bootstrap\"\n[agent]\nseat = \"drive\"\n",
         )
         .expect("manifest");
         std::fs::write(
@@ -225,10 +224,15 @@ fn run_page(page: &str, tag: &str) -> (Workspace, PathBuf, Vec<Answered>) {
                     &ws,
                     *line,
                     "editor.new_project",
-                    json!({ "name": name, "template": template, "path": ws.0.display().to_string() }),
+                    json!({ "name": name, "template": template, "path": ws.0.display().to_string(), "seat": "drive" }),
                 );
                 root = PathBuf::from(made["root"].as_str().unwrap_or_default());
                 assert!(root.join("Regia.toml").is_file(), "{page}:{line}: {made}");
+                editor.client = Client::connect_project(&ws.boot()).expect("new project connection");
+                editor
+                    .client
+                    .set_read_timeout(Some(HANG_BOUND))
+                    .expect("read timeout");
             }
             // `regia package` and the other CLI steps run in regia_cli's book_tutorials test.
             TutorialStep::Cli { .. } | TutorialStep::Cd { .. } => {}

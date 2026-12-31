@@ -186,7 +186,7 @@ fn wired(src: &Path) -> bool {
     crate::matgraph_editor::usages::project_files(src, &[".rs"])
         .iter()
         .any(|p| {
-            std::fs::read_to_string(p).is_ok_and(|t| {
+            regia_agent::confined_fs::read_to_string(p).is_ok_and(|t| {
                 t.lines()
                     .any(|l| !l.trim_start().starts_with("//") && l.contains(&call))
             })
@@ -245,7 +245,7 @@ pub fn new_handler(world: &mut World, request: &HandlerRequest) -> Result<Handle
             )
         })?;
     let path = src.join(format!("{HANDLERS_MODULE}.rs"));
-    let existing = match std::fs::read_to_string(&path) {
+    let existing = match regia_agent::confined_fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(("write_failed", format!("cannot read {}: {e}", path.display()))),
@@ -259,7 +259,7 @@ pub fn new_handler(world: &mut World, request: &HandlerRequest) -> Result<Handle
         return Err(("handler_exists", format!("the task `{task}` is already declared")));
     }
     let (text, line) = handler_file_text(existing.as_deref(), &game.name, name)?;
-    let root_text = std::fs::read_to_string(&crate_root).map_err(|e| {
+    let root_text = regia_agent::confined_fs::read_to_string(&crate_root).map_err(|e| {
         (
             "write_failed",
             format!("cannot read {}: {e}", crate_root.display()),

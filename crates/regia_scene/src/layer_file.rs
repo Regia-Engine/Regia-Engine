@@ -133,6 +133,51 @@ pub fn parse_layer_file(path: &Path, text: &str) -> Result<LayerFile, LevelDirEr
     Ok(file)
 }
 
+/// The versions of `.layer.ron` text without its records: `(format_version, scene_format_version)`.
+/// A newer file, whose body [`parse_layer_file`] refuses, still gives them.
+///
+/// # Errors
+/// When the text is not RON or lacks one of the two numbers.
+pub fn layer_file_versions(text: &str) -> Result<(u32, u32), String> {
+    // The name is part of the text (`LayerFile(`), and RON compares it.
+    #[derive(Deserialize)]
+    #[serde(rename = "LayerFile")]
+    struct Versions {
+        format_version: u32,
+        scene_format_version: u32,
+    }
+    if let Ok(file) = ron::from_str::<LayerFile>(text) {
+        return Ok((file.format_version, file.scene_format_version));
+    }
+    let versions: Versions = ron::from_str(text).map_err(|err| err.to_string())?;
+    Ok((versions.format_version, versions.scene_format_version))
+}
+
+/// Rewrites a layer file at the current versions. Its records are not validated: they may name
+/// parents in the level, so the caller checks the assembled level ([`merge_layer_files`]).
+///
+/// # Errors
+/// As [`parse_layer_file`], and when a record's migration fails.
+pub fn migrate_layer_file(path: &Path, text: &str) -> Result<LayerFile, LevelDirError> {
+    let mut file = parse_layer_file(path, text)?;
+    let mut part = SceneFile {
+        format_version: file.scene_format_version,
+        entities: file
+            .entities
+            .iter_mut()
+            .map(|r| std::mem::take(&mut r.entity))
+            .collect(),
+        resources: BTreeMap::new(),
+    };
+    part.normalize_and_migrate()?;
+    for (record, entity) in file.entities.iter_mut().zip(part.entities) {
+        record.entity = entity;
+    }
+    file.format_version = LAYER_FILE_FORMAT_VERSION;
+    file.scene_format_version = SCENE_FORMAT_VERSION;
+    Ok(file)
+}
+
 /// The stem every layer file of the level at `level` (either spelling) starts with: the level
 /// path without `.level.ron` / `.level.d`.
 fn level_stem(level: &Path) -> PathBuf {
@@ -332,12 +377,17 @@ pub struct LayerFilesWritten {
 }
 
 /// Writes `text` to `path` unless the file already holds exactly these bytes.
-fn write_if_changed(path: &Path, text: &str, out: &mut LayerFilesWritten) -> Result<(), LevelDirError> {
+fn write_if_changed(
+    path: &Path,
+    text: &str,
+    out: &mut LayerFilesWritten,
+    change: &mut impl FnMut(&Path, Option<&[u8]>) -> std::io::Result<()>,
+) -> Result<(), LevelDirError> {
     if std::fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes()) {
         out.unchanged.push(path.to_path_buf());
         return Ok(());
     }
-    crate::level_dir::write_atomic(path, text.as_bytes()).map_err(|e| LevelDirError::Io {
+    change(path, Some(text.as_bytes())).map_err(|e| LevelDirError::Io {
         path: path.to_path_buf(),
         source: e,
         written: out.written.clone(),
@@ -372,28 +422,53 @@ pub fn write_split_level(
     target: &SplitTarget,
     prune: bool,
 ) -> Result<LayerFilesWritten, LevelDirError> {
+    write_split_level_using(
+        path,
+        level_text,
+        separated,
+        target,
+        prune,
+        crate::level_dir::change_file,
+    )
+}
+
+/// Writes the level and layer selection through a caller's file transaction.
+/// `None` asks the transaction to remove a layer that was merged back into the level.
+pub fn write_split_level_using(
+    path: &Path,
+    level_text: &str,
+    separated: &BTreeSet<String>,
+    target: &SplitTarget,
+    prune: bool,
+    mut change: impl FnMut(&Path, Option<&[u8]>) -> std::io::Result<()>,
+) -> Result<LayerFilesWritten, LevelDirError> {
     let _span = tracing::info_span!("layer_files_write", level = %path.display()).entered();
     let mut out = LayerFilesWritten::default();
     if separated.is_empty() {
         if matches!(target, SplitTarget::All | SplitTarget::Level) {
-            write_if_changed(path, level_text, &mut out)?;
+            write_if_changed(path, level_text, &mut out, &mut change)?;
         }
     } else {
         let whole = SceneFile::from_ron_str(level_text)?;
         let (rest, files) = split_layers(&whole, separated);
         for (layer, file) in &files {
             if matches!(target, SplitTarget::All) || matches!(target, SplitTarget::Layer(l) if l == layer) {
-                write_if_changed(&layer_file_path(path, layer), &file.to_ron_string()?, &mut out)?;
+                write_if_changed(
+                    &layer_file_path(path, layer),
+                    &file.to_ron_string()?,
+                    &mut out,
+                    &mut change,
+                )?;
             }
         }
         if matches!(target, SplitTarget::All | SplitTarget::Level) {
-            write_if_changed(path, &rest.to_ron_string()?, &mut out)?;
+            write_if_changed(path, &rest.to_ron_string()?, &mut out, &mut change)?;
         }
     }
     if prune {
         for (layer, file) in list_layer_files(path)? {
             if !separated.contains(&layer) {
-                std::fs::remove_file(&file).map_err(|e| LevelDirError::Io {
+                change(&file, None).map_err(|e| LevelDirError::Io {
                     path: file.clone(),
                     source: e,
                     written: out.written.clone(),
@@ -435,6 +510,20 @@ mod tests {
             "(guid: \"{}\", name: \"e{n}\", components: {{ {membership} \"regia_scene::transform::Transform\": () }}),",
             Guid::from_u128(0x7792_0000_0000_4000_8000_0000_0000_0000 | n)
         )
+    }
+
+    #[test]
+    fn versions_are_read_from_the_written_text_and_from_a_newer_body() {
+        let text = LayerFile::new("props").to_ron_string().expect("text");
+        assert!(text.starts_with("LayerFile("), "{text}");
+        assert_eq!(
+            layer_file_versions(&text),
+            Ok((LAYER_FILE_FORMAT_VERSION, SCENE_FORMAT_VERSION))
+        );
+        let newer =
+            "LayerFile(format_version: 7, scene_format_version: 90, layers: {\"props\": Moved(at: 1)})";
+        assert_eq!(layer_file_versions(newer), Ok((7, 90)));
+        assert!(layer_file_versions("LayerFile(layer: \"props\")").is_err());
     }
 
     /// A level whose records are deliberately not in guid order.

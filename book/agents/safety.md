@@ -74,7 +74,7 @@ File paths in requests are confined (ADR-1816). No method, under any rule, reach
 - **Allowed roots** (the `render.out_start` rule): a relative path joins the project root and keeps the lexical rules
   above (no drive or UNC prefix, no `:`, no `..`, no NUL, no device name); an absolute one must lie under the project
   root, the system temp dir or an `output_roots` entry, with no `..` and no NUL; the deepest existing
-  parent is checked with symlinks resolved. Used by `render.out_start` `out`, `render.out_job`'s paths, `abilities.validate`,
+  parent is checked with symlinks resolved. Used by `render.out_start` `out`, `render.out_job`'s paths, `render.scene` `out`, `abilities.validate`,
   `abilities.add_attributes`, `content.set_source`, every `out_dir`, `editor.save_level`, `editor.set_reference`,
   `editor.view_asset`, `editor.thumbnails`, `editor.spawn_gltf_hierarchy`, `editor.collision_layer`,
   `editor.play_sound`, `editor.model_report`, `editor.model_extensions`, `editor.model_nodes`, `editor.model_pick`, `editor.model_preview`, `editor.theme_panel_open`/`_save`, the animation editor's paths,
@@ -89,16 +89,22 @@ File paths in requests are confined (ADR-1816). No method, under any rule, reach
   `editor.conversation_open` (`path`, `project`)/`_save`, `editor.mode2d_set` `map`/`rules`, `editor.tilemap_save`,
   `editor.bt_*`, `editor.statetree_*`, `editor.matgraph_*` (and an instance's `parent`), `editor.theme_panel_open`/`_save`,
   the animation editor's paths, the mesh-source paths, `editor.lightmap_*` `source`, and the read-only inspectors
-  `editor.usd_inspect`, `ply_inspect`, `stl_inspect`, `psd_inspect`, `fbx_inspect`, `obj_inspect`, `bvh_inspect` and
+  `editor.usd_inspect`, `ply_inspect`, `stl_inspect`, `psd_inspect`, `splat_inspect`, `fbx_inspect`, `obj_inspect`,
+  `bvh_inspect` and
   `svg_report`, and `net.sim_clients` `recording`. Saves also check the document's suffix (`.ui.ron`, `.uianim.ron`, `.conv.ron`, `.tilemap.ron`, ...). A
   refusal lists `allowed_roots: ["project", "temp_dir"]`. Paths a level or UI document holds (a `TileMap` map, a UI
   component's `use`) follow the project-relative rule.
 
+A path that names a pipe, a socket or a device is refused as not a regular file, since opening one could hold the main
+thread for ever. A project text file a method reads whole (`ai.bt_edit`, `ai.statetree_edit`, `ai.formation_set`,
+`anim.montage_edit`, the `vfx` files, corridor profiles, `scene.check` logic graphs) or an image or cooked file it reads
+whole (`render.set_matcap`, `geometry.body_probe`, HLOD materials, a `.meta` sidecar) may hold at most 256 MiB.
+
 A refused path answers `F0002` with `data.reason = "path_outside_project"` and `data.path_reason` naming the rule:
 `path_absolute`, `path_prefix`, `path_parent`, `path_nul`, `path_device`, `path_trailing` (a segment ends in a dot
 or a space, which Windows can drop when it opens the file), `path_remote` (a network or device form outside every root, refused before the
-filesystem is touched), `path_empty`, `path_escapes` (outside every root, or through a symlink) or `path_io` (the root
-cannot be resolved). An allowed-roots refusal also lists
+filesystem is touched), `path_empty`, `path_escapes` (outside every root, or through a symlink), `path_swapped`,
+`path_hard_link` (both below) or `path_io` (the root cannot be resolved). An allowed-roots refusal also lists
 the kinds of root the parameter may lie under in `data.allowed_roots` (`project`, `temp_dir`,
 `output_roots`, and `replay_roots` for `replay.load`); it never names a host path. Methods with their own reason code
 keep it (`procgen_bad_path`). `editor.import` `sources`, `editor.new_project` and `editor.open_project` take paths
@@ -108,6 +114,25 @@ ADR-7388: a `Read` method no longer reaches outside the project and the temp dir
 flag-like `-...` is refused), and `configurator.open_product` `root` (a content directory, never a network or device form; every path below it is checked lexically, see
 [the configurator page](configurator.md)). `replay.load` and `demo.*` are not among them: since ADR-1769 (v0.2.8) they read only
 under the allowed roots above (before, they took a path from anywhere).
+
+The path is checked again when the file is opened (ADR-16773), and the open file is compared with the checked one by
+its identity in the file system:
+
+- `path_swapped`: another program replaced the file, or a folder on its path, while the call was opening it. Nothing was
+  read or written through the replaced path. Call again when no other program is changing the folder.
+- `path_hard_link`: the call would write a file that has more than one hard link. Its other names can lie outside the
+  project, so a write could change a file there. Reading such a file works. To write it, replace it with a copy of
+  itself first (`cp file file.new && mv file.new file`), which leaves the other names as they are. Files an overlay
+  or a backup program linked into the project are the usual case.
+
+### Special files
+
+A named pipe, a socket, a device node and a folder are not files a method reads or writes (ADR-16830). A path that names
+one is refused at once with the method's own read or write error, and the call never waits for another program to open
+the other end. On Windows the same holds for device names (`NUL`, `\\.\...`) and pipe names.
+
+These checks hold for a file a handler opens, creates or renames during its own call. Work that runs on after the call
+answers (a render, a bake job) and files that a loader of another crate opens have the path check of the request only.
 
 ## Audit log
 
@@ -122,10 +147,11 @@ Every call — success, error or deferred — appends one JSON line to
 
 A row also carries `"entities": [..]` and `"assets": [..]` when the call's parameters name entity ids (`entity`, `entities`; at
 most 256, sorted) or project files under `assets/` (`asset`, `path`, `source`, `destination`; KI-ED-119, ADR-10216); a call
-that names none writes the row above. Nothing else of the parameters is stored.
+that names none writes the row above. Nothing else of the parameters is stored. A call made through `agent.call_tool` writes
+the row a direct call to the named method writes; the row says `agent.call_tool` only when no such method exists.
 
 The params hash is FNV-1a over the params (compact — params can be huge). Where the log lives is in
-`project.info` → `audit_log`. `outcome` is `ok`, `error`, `deferred`, `expired` (the caller already got `F0006`,
+`project.info` → `audit_log`. `outcome` is `ok`, `staged` (a proposal awaiting approval), `error`, `deferred`, `expired` (the caller already got `F0006`,
 so the call was not run) or `board` (a `render.out_progress` the connection answered from the render-out
 progress board while the app thread was inside a render-out step, so the app did not run it; ADR-2582).
 

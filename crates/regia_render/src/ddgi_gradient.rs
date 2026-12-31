@@ -354,4 +354,95 @@ mod tests {
         }
         assert_eq!(crate::ddgi::RAYS_PER_PROBE, 64);
     }
+
+    /// KIF-0717: when a probe's crease stops being estimated (`crease.w <= 0.0`) while its wall
+    /// persists in `ddgi_surface_word`, `blend_crease_sums` must zero the stored gradient sums
+    /// rather than decaying both numerator and denominator by hysteresis (which preserves the stale
+    /// ratio and leaks stale direction into any subsequent estimate).
+    #[test]
+    fn kib_render_gi_probe_updates_vanished_crease_gradient_resets_sums() {
+        let blend = include_str!("../shaders/ddgi_blend.wgsl");
+        let start = blend
+            .find("fn blend_crease_sums(")
+            .expect("blend_crease_sums exists");
+        let end = blend[start..]
+            .find("\n@compute")
+            .map(|o| start + o)
+            .expect("blend_crease_sums ends before next entry point");
+        let body = &blend[start..end];
+        assert!(
+            body.contains("if (crease.w <= 0.0)"),
+            "blend_crease_sums must explicitly reset when crease estimation vanishes:\n{body}"
+        );
+        assert!(
+            body.contains("ddgi_data[w] = 0u;"),
+            "blend_crease_sums must zero stored gradient words on vanished/blocked crease:\n{body}"
+        );
+
+        // Mirror `blend_crease_sums` + `ddgi_crease_lateral` state machine:
+        // active (+along bright, -along dark) -> vanished while wall persists -> zeroed -> neutral ->
+        // new estimate with flipped direction (+along dark, -along bright) cannot inherit old direction.
+        type CreaseEstimate = ([f32; 4], Option<[f32; 4]>, Option<[f32; 4]>);
+        let step_sums = |old: [[f32; 4]; 3], fresh: Option<CreaseEstimate>, h: f32| -> [[f32; 4]; 3] {
+            let Some((c, p, m)) = fresh else {
+                return [[0.0; 4]; 3];
+            };
+            let mix4 = |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| a[i] * (1.0 - h) + b[i] * h);
+            [
+                mix4(c, old[0]),
+                p.map_or([0.0; 4], |v| mix4(v, old[1])),
+                m.map_or([0.0; 4], |v| mix4(v, old[2])),
+            ]
+        };
+        let lookup = |sums: [[f32; 4]; 3], u: f32| -> [f32; 3] {
+            let c = sums[0];
+            let l = if u < 0.0 { sums[2] } else { sums[1] };
+            if c[3] <= 0.0 || l[3] <= 0.0 {
+                return [1.0; 3];
+            }
+            let cm = [c[0] / c[3], c[1] / c[3], c[2] / c[3]];
+            let lm = [l[0] / l[3], l[1] / l[3], l[2] / l[3]];
+            crease_falloff(lateral_ratio(lm, cm), u, 1.0, 1.0)
+        };
+        let h = 0.97f32;
+        let mut sums = [[0.0; 4]; 3];
+        // Active crease: center=10, +along=10 (bright), -along=2 (dark).
+        for _ in 0..40 {
+            sums = step_sums(
+                sums,
+                Some((
+                    [10.0, 10.0, 10.0, 1.0],
+                    Some([10.0, 10.0, 10.0, 1.0]),
+                    Some([2.0, 2.0, 2.0, 1.0]),
+                )),
+                h,
+            );
+        }
+        assert!(lookup(sums, -GRAD_STEP)[0] < 0.3);
+        assert!((lookup(sums, GRAD_STEP)[0] - 1.0).abs() < 1e-5);
+        // Crease disappears while wall stays listed: sums reset to 0, lookup immediately neutral.
+        sums = step_sums(sums, None, h);
+        assert_eq!(sums, [[0.0; 4]; 3]);
+        assert_eq!(lookup(sums, -GRAD_STEP), [1.0; 3]);
+        assert_eq!(lookup(sums, GRAD_STEP), [1.0; 3]);
+        // New crease estimate with flipped direction (+along=2 dark, -along=10 bright):
+        // single update reflects ONLY new direction with zero stale inheritance.
+        sums = step_sums(
+            sums,
+            Some((
+                [10.0, 10.0, 10.0, 1.0],
+                Some([2.0, 2.0, 2.0, 1.0]),
+                Some([10.0, 10.0, 10.0, 1.0]),
+            )),
+            h,
+        );
+        assert!(
+            lookup(sums, GRAD_STEP)[0] < 0.3,
+            "new +along dark falloff immediate"
+        );
+        assert!(
+            (lookup(sums, -GRAD_STEP)[0] - 1.0).abs() < 1e-5,
+            "old -along dark falloff must not survive reset"
+        );
+    }
 }

@@ -75,7 +75,7 @@ struct Planner<'a> {
 
 impl Planner<'_> {
     fn command(&mut self, command: &dyn EditorCommand, depth: usize) -> Option<()> {
-        if downcast_to::<AuthoredEntry>(command).is_some() {
+        if command.collab_origin().is_some() || downcast_to::<AuthoredEntry>(command).is_some() {
             return None;
         }
         if let Some(group) = downcast_to::<CommandGroup>(command) {
@@ -290,7 +290,7 @@ impl Planner<'_> {
         let entity = resolve_entity(self.world, add.entity)?;
         let guid = self.guid(entity)?;
         let (_, short) = self.component(&add.component)?;
-        if add.previous.is_some() {
+        if add.previous_live().is_some() {
             return self.property(entity, guid, &short, "");
         }
         let value = read_property(self.world, entity, &short, "").ok()?;

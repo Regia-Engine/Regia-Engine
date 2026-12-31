@@ -652,7 +652,7 @@ fn a_version_1_file_loads_and_is_written_back_as_version_2() {
     )
     .expect("set");
     let written = std::fs::read_to_string(dir.join("input_overrides.ron")).expect("read");
-    assert!(written.contains("format_version: 3"), "{written}");
+    assert!(written.contains("format_version: 4"), "{written}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -862,4 +862,36 @@ fn profiles_without_a_vfs_report_it() {
         "rebind_profile_missing"
     );
     assert!(list_profiles(app.world()).is_empty());
+}
+
+/// A system that rebuilds key hints when the bindings change must not run every frame.
+#[test]
+fn a_frame_without_a_rebind_leaves_the_bindings_unmarked() {
+    #[derive(Resource, Default)]
+    struct Marks(Vec<&'static str>);
+    fn watch(
+        rebinder: Res<InputRebinder>,
+        overrides: Res<InputOverrides>,
+        config: Res<InputConfig>,
+        mut marks: ResMut<Marks>,
+    ) {
+        for (changed, name) in [
+            (rebinder.is_changed(), "rebinder"),
+            (overrides.is_changed(), "overrides"),
+            (config.is_changed(), "config"),
+        ] {
+            if changed {
+                marks.0.push(name);
+            }
+        }
+    }
+    let mut app = app_with(config());
+    app.init_resource::<Marks>().add_systems(Last, watch);
+    // The first pass sees everything as new.
+    app.update();
+    app.world_mut().resource_mut::<Marks>().0.clear();
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(app.world().resource::<Marks>().0, Vec::<&str>::new());
 }

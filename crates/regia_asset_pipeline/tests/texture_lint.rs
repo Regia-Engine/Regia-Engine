@@ -19,7 +19,7 @@ use regia_asset_pipeline::texture_lint::{
     self, RULE_BUDGET_UNKNOWN, RULE_IMPOSSIBLE_DIMENSIONS, RULE_MISSING_MIP, RULE_USAGE_MISMATCH,
     RULE_WRONG_COMPRESSION, TextureLintOutcome, TextureLintRequest,
 };
-use regia_asset_pipeline::{TextureImporterSettings, TexturePolicy};
+use regia_asset_pipeline::{TextureImporterSettings, TexturePolicy, TextureUsageSetting};
 use regia_test_utils::unique_temp_dir;
 
 const DECODE_BUDGET: u64 = 512 * 1024 * 1024;
@@ -564,4 +564,69 @@ fn gltf_two_roles(uri: &str, second_slot: &str) -> String {
     format!(
         r#"{{"asset":{{"version":"2.0"}},"images":[{{"uri":"{uri}"}}],"textures":[{{"source":0}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}},"{second_slot}":{{"index":0}}}}]}}"#
     )
+}
+
+/// ASTC blocks larger than 4x4 hold more texels in the same 16 bytes, so a cooked mobile texture of
+/// 6x6 or 8x8 blocks is complete at its smaller size.
+#[test]
+fn cooked_astc_of_every_block_size_is_complete() {
+    use regia_asset_pipeline::{TextureCookQuality, cook_texture_rgba8};
+    for (size, usage, footprint) in [
+        (96, TextureCookUsage::ColorSrgb, "ASTC_6x6"),
+        (64, TextureCookUsage::ColorSrgb, "ASTC_8x8"),
+        (64, TextureCookUsage::NormalMap, "ASTC_4x4"),
+    ] {
+        let rgba: Vec<u8> = (0..size * size * 4)
+            .map(|i: u32| if i % 4 == 3 { 255 } else { (i * 7) as u8 })
+            .collect();
+        let cooked =
+            cook_texture_rgba8(size, size, &rgba, usage, "android", TextureCookQuality::Low).expect("cook");
+        let format = ktx2::Reader::new(&cooked.ktx2[..]).expect("ktx2").header().format;
+        assert!(
+            format!("{format:?}").contains(footprint),
+            "{footprint}: got {format:?}"
+        );
+        let lint = |bytes: &[u8]| {
+            assess_at(
+                "assets/a.ktx2",
+                bytes,
+                "android",
+                TextureImporterSettings {
+                    usage: (usage == TextureCookUsage::NormalMap).then_some(TextureUsageSetting::Normal),
+                    ..TextureImporterSettings::default()
+                },
+                &[],
+            )
+        };
+        let outcome = lint(&cooked.ktx2);
+        assert!(!outcome.incomplete, "{footprint}: {:?}", outcome.findings);
+        assert_eq!(outcome.width, Some(size), "{footprint}");
+        assert!(outcome.findings.is_empty(), "{footprint}: {:?}", outcome.findings);
+        let short = lint(&cooked.ktx2[..cooked.ktx2.len() / 2]);
+        assert!(short.incomplete, "{footprint}: half a file is still short");
+    }
+}
+
+/// A negative BMP height is a top-down image of that many rows.
+#[test]
+fn a_top_down_bmp_has_its_absolute_height() {
+    let mut bmp = vec![0_u8; 54];
+    bmp[..2].copy_from_slice(b"BM");
+    put_u32(&mut bmp, 14, 40);
+    put_u32(&mut bmp, 18, 32);
+    bmp[22..26].copy_from_slice(&(-16_i32).to_le_bytes());
+    let lint = |bytes: &[u8]| {
+        assess_at(
+            "assets/a.bmp",
+            bytes,
+            "linux",
+            TextureImporterSettings::default(),
+            &[],
+        )
+    };
+    let outcome = lint(&bmp);
+    assert_eq!(rule_ids(&outcome), Vec::<&str>::new());
+    assert_eq!((outcome.width, outcome.height), (Some(32), Some(16)));
+    bmp[22..26].copy_from_slice(&i32::MIN.to_le_bytes());
+    assert_eq!(rule_ids(&lint(&bmp)), [RULE_IMPOSSIBLE_DIMENSIONS]);
 }

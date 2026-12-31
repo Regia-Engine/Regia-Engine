@@ -153,8 +153,14 @@ impl Updates {
         self.checks
     }
 
-    /// Starts a check and returns at once; `false` (and nothing new) when one is already running.
+    /// Starts a check and returns at once; `false` (and nothing new) when one is already running,
+    /// or when update checks are off for this run (`--no-update-check`,
+    /// [`regia_core::update_check::disabled`], ADR-16006): then no request leaves the process.
     pub fn start_check(&mut self) -> bool {
+        if regia_core::update_check::disabled() {
+            tracing::info!(target: "regia_update", "update check skipped: update checks are off for this run (--no-update-check)");
+            return false;
+        }
         let pending = self.pending.get_mut().unwrap_or_else(PoisonError::into_inner);
         if pending.is_some() {
             return false;

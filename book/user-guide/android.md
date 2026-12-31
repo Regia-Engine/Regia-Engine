@@ -100,7 +100,9 @@ template's controls screen does this on Android (`ControlsLayout::Touch`), with 
 **Controls** button. While that screen is open, Back closes it instead of the game. The `touch` profile
 of `ui.a11y_audit` measures targets in dp, so it catches this on the device. Android's font size setting
 (`Configuration.fontScale`) multiplies the game's own `text_scale` (`regia_platform::SystemTextScale`, read at
-start, on resume and on every configuration change), within the 0.5 to 3.0 text scale range.
+start, on resume and on every configuration change), within the 0.5 to 3.0 text scale range. Android's
+"remove animations" setting turns reduced motion on
+([Following the OS settings](accessibility.md#following-the-os-settings)).
 
 `ui.a11y_platform_tree` and `ui.a11y_platform_connect` include `android`: `os`, `registered`,
 `attached`, `status` (`pending`, `attached`, `disabled`, or `not_android` on a desktop build) and
@@ -223,9 +225,20 @@ It rewrites `budgets.json` and `budgets.tsv` in that folder and exits 1 when a r
 ## Gamepads
 
 Pads connect through `InputManager` (polled every 30 frames). Buttons arrive as key events: the
-`BUTTON_*` family maps to the pad buttons; the D-pad arrives as arrow keys. The left
-stick works; the right stick, hat axes and analog triggers are not reachable through winit 0.30 and
-need the Java-shim observer hook (not built). Device check: a physical pad's D-pad on the Pixel.
+`BUTTON_*` family (A, B, X, Y, L1, R1, L2, R2, Select, Start, Mode, thumb clicks) maps to the pad
+buttons by its numeric keycode; the D-pad arrives as arrow keys. Sticks, analog triggers and the hat
+come from the generated `RegiaActivity`, which records controller motion and hands it to the engine
+each frame: the left stick is `AXIS_X`/`AXIS_Y`, the right stick `AXIS_Z`/`AXIS_RZ` (or
+`AXIS_RX`/`AXIS_RY`), the triggers `AXIS_LTRIGGER`/`AXIS_RTRIGGER` (or `AXIS_BRAKE`/`AXIS_GAS`), and
+the hat the `DPadX`/`DPadY` axes. Readings inside the controller's own dead zone (its reported flat)
+are zero; your bindings' dead zones apply on top, as on desktop.
+
+A project generated before this change keeps button support but has no right stick or analog
+triggers until its `build/android/` project is regenerated (`regia package --platform android`
+rewrites it from the template).
+
+The activity also turns off Android's default focus highlight, which otherwise draws a grey box
+over the game when the last input before launch was a key or D-pad press.
 
 ## Known limits
 
@@ -366,3 +379,33 @@ adb -s <serial> push device_compression-<hash> /data/local/tmp/regia-test/device
 adb -s <serial> shell 'cd /data/local/tmp/regia-test && ./device_compression --test-threads 1'
 adb -s <serial> shell rm -rf /data/local/tmp/regia-test
 ```
+
+## Memory
+
+A phone whose total RAM is 4 GiB or less is detected as Mobile Low, including when the GPU table
+would pick Mobile High. `quality.get_detected` reports `ram_mib` (total RAM in MiB, or null when
+the OS did not say) and `ceiling` (`ram_ceiling` when this cap applied, `ios_class` or
+`ios_simulator` for those iOS bands, or null). The cap changes the detected default. A game can
+still select another tier.
+
+iOS uses the same pass. The Simulator stays on Mobile Low. A14 and A15 with less than 6 GiB, and
+A19 with less than 8 GiB, detect as Mobile Low. A GPU below A14 detects as Mobile Low and the
+detection rule is `ios_gpu_unsupported`.
+
+`Regia.toml` can opt in to a mid-run step down:
+
+```toml
+[render]
+low_memory_step_down = true
+```
+
+The key defaults to false. With it on, three `LowMemory` events within 60 seconds lower the
+render profile one tier for the rest of that run and log once. An app that has not stored render
+settings still steps: the window is already drawing the runtime default, and the step stores that
+default one tier lower. The new tier is not saved, because
+a tier change compiles pipelines. `memory.report` lists `low_memory_events` with `count` and
+`last_unix_ms` whether or not the setting is on.
+
+On Android the process working directory is not a project directory. A `Regia.toml` in the app's
+internal files directory is the manifest the step-down reads, the same directory the asset server
+uses as the project root. With no manifest there, the flag stays off.

@@ -187,7 +187,7 @@ A scan that stops the step is one object. `report.error.code` is `content_lint_f
 ```
 
 ```json,ignore
-{"jsonrpc":"2.0","id":4,"method":"play.wait_until","params":{"assertions":[{"name":"running","condition":{"resource":"Time","path":"paused","op":"eq","value":false}}]}}
+{"jsonrpc":"2.0","id":4,"method":"play.wait_until","params":{"condition":{"resource":"Time","path":"paused","op":"eq","value":false}}}
 ```
 
 Cook and package pass `fix: false`. They do not repair sources. `cook: Fail` and package

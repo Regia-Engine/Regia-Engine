@@ -1157,6 +1157,17 @@ impl Compiled {
 const EMAIL_PATTERN: &str = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}";
 const KEY_FILE_PATTERN: &str = r"(?:^|/)(?:dev\.key|id_(?:rsa|dsa|ecdsa|ed25519))$";
 
+impl Compiled {
+    /// Whether a forbidden string, pattern or deny term matches `name`: such a path must not be
+    /// repeated in a report.
+    pub fn matches_name(&self, name: &str) -> bool {
+        self.raw
+            .iter()
+            .chain(&self.terms)
+            .any(|rule| rule.regex.is_match(name.as_bytes()))
+    }
+}
+
 struct CompiledRule {
     matcher: Matcher,
     term: bool,

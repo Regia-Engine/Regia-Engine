@@ -45,9 +45,11 @@ impl ProbeConfig {
     pub const MIN_WARMUP_FRAMES: u32 = 30;
 
     /// A probe of `seconds` in all, a quarter of it warm-up (and at least
-    /// [`Self::MIN_WARMUP_FRAMES`] warm-up frames).
+    /// [`Self::MIN_WARMUP_FRAMES`] warm-up frames). `seconds` is held in 0.5 to 30; a value that
+    /// is not a number is the default length, 3 s.
     #[must_use]
     pub fn with_seconds(seconds: f32) -> Self {
+        let seconds = if seconds.is_nan() { 3.0 } else { seconds };
         let total = Duration::from_secs_f32(seconds.clamp(0.5, 30.0));
         Self {
             warmup: total / 4,

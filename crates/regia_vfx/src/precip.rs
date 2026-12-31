@@ -9,8 +9,13 @@
 //! streak is the exposure-time model of Garg and Nayar 2006; subpixel streaks keep their coverage
 //! as in Persson 2012. The code is Regia's own.
 //!
-//! [`rain_drop`], [`snow_flake`] and [`splash`] are the CPU mirror of the vertex stage, for the
-//! tests and the agent checks. [`PrecipitationGpu`] is the draw, owned by the
+//! Dust, ash and the game's own particulates ([`crate::weather::PrecipitationKind::is_particulate`])
+//! draw as motes in the same box, through the flake pipeline after the flakes: their own fall,
+//! size, tint and opacity ([`crate::weather::ParticulateLook`]), the same sway, the same occlusion
+//! view.
+//!
+//! [`rain_drop`], [`snow_flake`], [`particulate_mote`] and [`splash`] are the CPU mirror of the
+//! vertex stage, for the tests and the agent checks. [`PrecipitationGpu`] is the draw, owned by the
 //! [`crate::runtime::VfxRuntimePlugin`] layer. The agent reads [`PrecipitationReport`].
 
 mod gpu;
@@ -202,6 +207,8 @@ pub struct PrecipCounts {
     pub snow: f32,
     /// Splashes.
     pub splashes: f32,
+    /// Dust, ash or custom motes (from the snow budget).
+    pub particulate: f32,
 }
 
 impl PrecipCounts {
@@ -224,7 +231,13 @@ impl PrecipCounts {
         } else {
             0.0
         };
-        Self { rain, snow, splashes }
+        let particulate = cap(budget.snow) * rates.particulate.clamp(0.0, 1.0) * scale;
+        Self {
+            rain,
+            snow,
+            splashes,
+            particulate,
+        }
     }
 
     /// Instances of a real count: the fade's last drop rounds up.
@@ -259,6 +272,8 @@ pub struct PrecipFrame {
     pub snow_offsets_m: [f32; SNOW_CLASSES],
     /// Integrated wind drift on X and Z, wrapped to the box (m).
     pub drift_m: [f32; 2],
+    /// Integrated settling of the particulate motes, wrapped to the box (m).
+    pub particulate_offset_m: f32,
     /// `eye mod B`, computed in `f64` so precision holds far from the origin (m).
     pub eye_mod_m: [f32; 3],
     /// The drawn counts.
@@ -275,7 +290,13 @@ impl PrecipFrame {
     /// A frame with nothing to draw.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.counts.rain <= 0.0 && self.counts.snow <= 0.0
+        self.counts.rain <= 0.0 && self.counts.snow <= 0.0 && self.counts.particulate <= 0.0
+    }
+
+    /// The instance index of the first mote in the flake draw: the flakes come first.
+    #[must_use]
+    pub fn first_mote(&self) -> u32 {
+        PrecipCounts::instances(self.counts.snow)
     }
 
     /// The box center relative to the eye (m).
@@ -293,6 +314,8 @@ impl PrecipFrame {
 pub struct PrecipIntegrator {
     rain_fall_m: [f64; RAIN_CLASSES],
     snow_fall_m: [f64; SNOW_CLASSES],
+    particulate_fall_m: f64,
+    last_particulate_speed: f32,
     drift_m: [f64; 2],
     last_rain_speed: [f32; RAIN_CLASSES],
     last_wind: [f32; 2],
@@ -331,6 +354,10 @@ impl PrecipIntegrator {
         for (k, fall) in self.snow_fall_m.iter_mut().enumerate() {
             *fall = (*fall + f64::from(SNOW_FALL_SPEEDS_M_PER_S[k]) * dt).rem_euclid(wrap_y);
         }
+        let settle = rates.particulate_look.fall_m_per_s;
+        let mean = 0.5 * (f64::from(self.last_particulate_speed) + f64::from(settle));
+        self.particulate_fall_m = (self.particulate_fall_m + mean * dt).rem_euclid(wrap_y);
+        self.last_particulate_speed = settle;
         for (axis, (drift, wind)) in self.drift_m.iter_mut().zip(wind_m_per_s).enumerate() {
             let mean = 0.5 * (f64::from(self.last_wind[axis]) + f64::from(wind));
             *drift = (*drift + mean * dt).rem_euclid(self.box_size_m[axis * 2]);
@@ -371,6 +398,7 @@ impl PrecipIntegrator {
             rain_speeds_m_per_s: rain_diameters_mm.map(rain_fall_speed_m_per_s),
             rain_diameters_mm,
             snow_offsets_m: self.snow_fall_m.map(|v| v.rem_euclid(box_size[1]) as f32),
+            particulate_offset_m: self.particulate_fall_m.rem_euclid(box_size[1]) as f32,
             drift_m: [
                 self.drift_m[0].rem_euclid(box_size[0]) as f32,
                 self.drift_m[1].rem_euclid(box_size[2]) as f32,
@@ -397,6 +425,8 @@ pub struct PrecipitationReport {
     pub rain_drawn: u32,
     /// Flakes drawn.
     pub snow_drawn: u32,
+    /// Dust, ash or custom motes drawn.
+    pub particulates_drawn: u32,
     /// Splashes drawn.
     pub splashes: u32,
     /// The tier's budget.
@@ -540,6 +570,30 @@ pub fn snow_flake(index: u32, frame: &PrecipFrame) -> DropSample {
         velocity_m_per_s: [wind[0], wind[1] - SNOW_FALL_SPEEDS_M_PER_S[k], wind[2]],
         diameter_mm: 3.0 + 7.0 * seed[3],
         alpha: fade * count_fade(index, frame.counts.snow) * 0.9,
+    }
+}
+
+/// Salts a mote's index, so the motes do not take the flakes' places.
+const MOTE_SALT: u32 = 0x68e3_1da4;
+
+/// CPU mirror of the mote branch of the flake vertex stage: mote `index` of this frame (counted
+/// from the first mote, [`PrecipFrame::first_mote`]). Its color is the look's tint, lit like a
+/// flake.
+#[must_use]
+pub fn particulate_mote(index: u32, frame: &PrecipFrame) -> DropSample {
+    let look = &frame.rates.particulate_look;
+    let seed = hash4(index ^ MOTE_SALT);
+    let offset = [frame.drift_m[0], -frame.particulate_offset_m, frame.drift_m[1]];
+    let (mut position_m, fade) = wrapped(seed, offset, frame);
+    let sway = snow_sway(seed, frame.clock_s);
+    position_m[0] += sway[0];
+    position_m[2] += sway[1];
+    let wind = frame.wind_m_per_s;
+    DropSample {
+        position_m,
+        velocity_m_per_s: [wind[0], wind[1] - look.fall_m_per_s, wind[2]],
+        diameter_mm: look.size_mm * (0.6 + 0.8 * seed[3]),
+        alpha: fade * count_fade(index, frame.counts.particulate) * look.opacity,
     }
 }
 

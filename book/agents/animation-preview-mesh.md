@@ -18,8 +18,8 @@ mesh** to restore the default. A rig without drawable geometry shows its bones.
 as the controls. Use `agent.guide { topic: "animation-preview-mesh" }` in a live
 session.
 
-- `view` is `graph`, `clip`, `blend_space`, `montage`, `retarget_source`, or
-  `retarget_target`.
+- `view` is `graph`, `clip`, `blend_space`, `montage`, `retarget_source`,
+  `retarget_target`, or `video_capture`.
 - `path` queues a compatible skinned asset under the project's assets directory.
   An empty string restores the rig mesh. Omitting it reads the current choice.
 - `bones` sets the overlay for the specified viewport. Omit it to keep the

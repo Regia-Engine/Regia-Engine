@@ -1089,7 +1089,7 @@ pub fn gaussian_elimination(n: usize, a: &mut [f32], b: &mut [f32]) -> bool {
                 pivot_row = r;
             }
         }
-        if pivot_abs <= 1.0e-12 {
+        if pivot_abs.is_nan() || pivot_abs <= 1.0e-12 {
             return false;
         }
         if pivot_row != i {

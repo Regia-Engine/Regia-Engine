@@ -1,0 +1,32 @@
+// A `.vfx.ron` v10 effect (ADR-16077): a ground shockwave. A dust front spawned on a flat ring
+// that moves outward and rides the visible surface with update.ground_follow, and a grit burst
+// from a ring that keeps its own ballistic motion.
+(
+    version: 10,
+    name: "ground_ring_min",
+    system: (budget: 512),
+    emitters: [
+        (
+            name: "front",
+            spawn: (mode: Burst(64), lifetime: (min: 0.6, max: 0.9)),
+            init: (
+                shape: Ring(radius: (min: 0.8, max: 1.2)),
+                velocity: (mode: Planar(speed: (min: 16.0, max: 20.0))),
+                size: (min: 0.8, max: 1.4),
+            ),
+            update: (drag: 1.6, ground_follow: Some((reach: 0.75, height: 0.35))),
+            render: (mode: Billboard, sprite: Puff, blend: Alpha),
+        ),
+        (
+            name: "grit",
+            spawn: (mode: Burst(24), lifetime: (min: 0.4, max: 0.7)),
+            init: (
+                shape: Ring(radius: (min: 0.2, max: 0.5)),
+                velocity: (mode: Planar(speed: (min: 6.0, max: 9.0))),
+                size: (min: 0.05, max: 0.1),
+            ),
+            update: (gravity: (0.0, -9.81, 0.0)),
+            render: (mode: Billboard, sprite: Shard, blend: Alpha),
+        ),
+    ],
+)

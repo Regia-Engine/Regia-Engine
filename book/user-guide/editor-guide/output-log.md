@@ -47,6 +47,11 @@ fewer); only the rows on screen are laid out, so a long log does not slow the ed
 
 The tab handles no keys of its own. The filter boxes and the level drop-down take Tab focus.
 
+## The launch bar
+
+The bar above the log starts the game as its own program, on this computer or on a device. See
+[Launch the game from the editor](launch.md).
+
 ## Known limits
 
 - Agents cannot choose the code editor program: it comes from your preference, the project's agent
@@ -54,4 +59,4 @@ The tab handles no keys of its own. The filter boxes and the level drop-down tak
 - A link opened by an agent stays inside the project; a click in the tab may open any existing file.
 - The tab has no clear button; it shows the engine's log, not a copy you can empty.
 
-See also: [Profiler](profiler.md), [Editor guide](index.md).
+See also: [Launch the game from the editor](launch.md), [Profiler](profiler.md), [Editor guide](index.md).

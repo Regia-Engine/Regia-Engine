@@ -36,6 +36,37 @@ Refusals are `F0002` with a `data.reason`: `bad_guid` (a guid parameter does not
 `spawn_refused` (a nil or duplicate `root_guid`, or a template that fails validation). Without
 the scene plugin (`regia_scene::ScenePlugin`) the call answers `F0003`.
 
+## Spawning a model at runtime
+
+`scene.spawn_model` spawns a whole cooked glTF: its node hierarchy, materials, LODs, skins, morph
+targets and clips ([what each part becomes](../user-guide/gltf-hierarchy.md#spawn-a-model-in-the-game)).
+
+```json
+scene.spawn_model { "path": "models/tank.glb",
+                    "transform": { "translation": [3.0, 0.0, 5.0] } }
+→ { "entity": 4294967311, "path": "models/tank.glb", "state": "loading" }
+```
+
+- `path` (required): the source file's asset path, with or without `assets/`.
+- `transform` (optional): `{translation?, rotation?, scale?}` of the root, as above.
+
+The root exists when the call returns and the children follow when the file has been read. Read the
+root's `ModelStatus` component with `scene.get_entity`: it goes from `Loading` to `Ready`, or to
+`Failed` with a `code` and a `reason`. Then `scene.query_entities { "name": "socket_muzzle" }` finds a
+node by its glTF name. Despawning the root removes the whole model, also while it loads.
+
+A refused call spawns nothing. `data.reason` is one of:
+
+| reason | when |
+|---|---|
+| `model_not_found` | no cooked model has this path. `assets.list` names the cooked assets. |
+| `chunk_not_mounted` | the model is in a content chunk that is not mounted. |
+| `asset_server_missing` | the app has no asset server. |
+| `model_spawner_missing` | the app does not have `ModelSpawnPlugin`. |
+
+A file that is there but cannot be read is not refused here: the root turns `Failed` with the code
+`model_load_failed`.
+
 ## Opening and unloading levels
 
 `level.open` drives the world's `LevelManager` (spec 14 § A4):

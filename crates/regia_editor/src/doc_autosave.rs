@@ -205,6 +205,42 @@ impl std::fmt::Debug for RetainedProvider {
     }
 }
 
+/// One open document of an editor, clean or dirty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenDoc {
+    /// Which document: the key its autosave uses.
+    pub key: DocKey,
+    /// The editor's own number for the document (a tab), where it has one: it stays when a save
+    /// gives the document another file, which the key does not.
+    pub session: Option<u64>,
+}
+
+/// Lists the open documents of one editor.
+pub type OpenFn = fn(&World) -> Vec<OpenDoc>;
+/// The text a save writes, from a snapshot's text, for an editor whose snapshot carries more than
+/// the file ([`OpenProvider::file_text`]).
+pub type FileTextFn = fn(&str) -> Result<String, String>;
+
+/// One editor's list of open documents ([`DocAutosaveRegistry::register_open`]). [`DocProvider`]
+/// lists only those with unsaved edits.
+#[derive(Clone, Copy)]
+pub struct OpenProvider {
+    /// The kind of the [`DocProvider`] these documents belong to.
+    pub kind: &'static str,
+    /// The open documents.
+    pub open: OpenFn,
+    /// Takes the file's text out of a snapshot; `None` when the snapshot is that text.
+    pub file_text: Option<FileTextFn>,
+}
+
+impl std::fmt::Debug for OpenProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenProvider")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The asset editors that take part in document autosave.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct DocAutosaveRegistry {
@@ -212,6 +248,7 @@ pub struct DocAutosaveRegistry {
     prepares: Vec<(&'static str, PrepareFn)>,
     saves: Vec<DocSaveHook>,
     retained: Vec<RetainedProvider>,
+    opens: Vec<OpenProvider>,
 }
 
 impl DocAutosaveRegistry {
@@ -231,6 +268,18 @@ impl DocAutosaveRegistry {
     pub fn register_retained(&mut self, retained: RetainedProvider) {
         self.retained.retain(|p| p.kind != retained.kind);
         self.retained.push(retained);
+    }
+
+    /// Adds (or replaces, by kind) one editor's list of open documents ([`OpenProvider`]).
+    pub fn register_open(&mut self, open: OpenProvider) {
+        self.opens.retain(|p| p.kind != open.kind);
+        self.opens.push(open);
+    }
+
+    /// The open-document list of `kind`.
+    #[must_use]
+    pub fn open_provider(&self, kind: &str) -> Option<OpenProvider> {
+        self.opens.iter().find(|p| p.kind == kind).copied()
     }
 
     /// The registered retained-document hooks.
@@ -310,6 +359,28 @@ pub fn dirty_documents(world: &World) -> Vec<DocKey> {
     keys
 }
 
+/// Every open document: those the editors list ([`OpenProvider`]), then any dirty one they did not
+/// (a retained table or vehicle, and an editor without an open list). Each key once.
+#[must_use]
+pub fn open_documents(world: &World) -> Vec<OpenDoc> {
+    let Some(registry) = world.get_resource::<DocAutosaveRegistry>() else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut docs: Vec<OpenDoc> = registry
+        .opens
+        .iter()
+        .flat_map(|p| (p.open)(world))
+        .filter(|doc| seen.insert(doc.key.id()))
+        .collect();
+    for key in dirty_documents(world) {
+        if seen.insert(key.id()) {
+            docs.push(OpenDoc { key, session: None });
+        }
+    }
+    docs
+}
+
 /// Runs every registered preparation hook (main thread, before [`take_snapshots`]).
 pub fn prepare_snapshots(world: &mut World) {
     let prepares = world
@@ -319,6 +390,28 @@ pub fn prepare_snapshots(world: &mut World) {
     for (_, prepare) in prepares {
         prepare(world);
     }
+}
+
+/// The snapshot of the one dirty document `key`, asking only its own editor (main thread).
+pub fn snapshot_document(world: &mut World, key: &DocKey) -> Option<DocSnapshot> {
+    let registry = world.get_resource::<DocAutosaveRegistry>()?.clone();
+    for (_, prepare) in registry.prepares.iter().filter(|(kind, _)| *kind == key.kind) {
+        prepare(world);
+    }
+    let id = key.id();
+    let open = registry
+        .providers
+        .iter()
+        .filter(|p| p.kind == key.kind)
+        .map(|p| p.snapshot);
+    let retained = registry
+        .retained
+        .iter()
+        .filter(|p| p.kind == key.kind)
+        .map(|p| p.snapshot);
+    open.chain(retained)
+        .flat_map(|snapshot| snapshot(world))
+        .find(|snapshot| snapshot.key.id() == id)
 }
 
 /// The snapshots of every registered editor's dirty documents (main thread), the retained ones
@@ -436,7 +529,7 @@ pub fn index_text(index: &DocIndex) -> Result<String, String> {
 #[must_use]
 pub fn read_index(project_root: &Path) -> DocIndex {
     let path = docs_dir(project_root).join(INDEX_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = regia_agent::confined_fs::read_to_string(&path) else {
         return DocIndex::default();
     };
     match parse_index(&text) {
@@ -819,8 +912,8 @@ pub fn restore_doc(world: &mut World, doc: &DocRecovery) -> Result<(), String> {
         .get_resource::<DocAutosaveRegistry>()
         .and_then(|r| r.provider(&doc.entry.kind))
         .ok_or_else(|| format!("no editor restores `{}` documents", doc.entry.kind))?;
-    let bytes =
-        std::fs::read(&doc.autosave).map_err(|e| format!("cannot read {}: {e}", doc.autosave.display()))?;
+    let bytes = regia_agent::confined_fs::read(&doc.autosave)
+        .map_err(|e| format!("cannot read {}: {e}", doc.autosave.display()))?;
     (provider.restore)(world, &doc.key(), &bytes)?;
     // This session owns the autosave now: a save of the document clears it.
     if let Some(mut state) = world.get_resource_mut::<AutosaveState>() {

@@ -51,7 +51,7 @@ impl Debounce {
 
 /// `notify` watcher for `src/**/*.rs`.
 pub struct SourceWatch {
-    _watcher: notify::RecommendedWatcher,
+    _watcher: regia_asset::hot_reload::ProjectWatcher,
     rx: std::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
 }
 
@@ -63,7 +63,7 @@ impl SourceWatch {
     /// Returns the watcher error. Callers log it and keep explicit reloads working.
     pub fn open(dir: &Path) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher = notify::RecommendedWatcher::new(tx, notify::Config::default())
+        let mut watcher = regia_asset::hot_reload::ProjectWatcher::new(tx, notify::Config::default())
             .map_err(|error| error.to_string())?;
         watcher
             .watch(dir, notify::RecursiveMode::Recursive)

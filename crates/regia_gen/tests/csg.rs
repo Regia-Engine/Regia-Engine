@@ -5,8 +5,9 @@
 //! non-manifold edge), positive volume equal to the analytic or inclusion-exclusion value.
 
 use regia_gen::{
-    CpuMesh, ExtrudeOptions, GenError, LatheOptions, Op, Plane, Profile, Recipe, RecipeLimits, Shape,
-    build_recipe, clip, difference, extrude, intersection, lathe, mesh_hash, mesh_stats, translate, union,
+    Bevel, CpuMesh, ExtrudeOptions, GenError, LatheOptions, MAX_RING_POINTS, Op, Plane, Profile, Recipe,
+    RecipeLimits, Shape, build_recipe, clip, difference, extrude, intersection, lathe, mesh_hash, mesh_stats,
+    translate, triangulate, union,
 };
 
 fn ngon(n: u32, r: f32) -> Vec<[f32; 2]> {
@@ -222,6 +223,11 @@ fn open_inverted_empty_and_oversized_operands_are_refused() {
         let err = difference(&bad, &a).expect_err(what);
         assert_eq!(err.code(), "gen_invalid_input", "{what}: {err}");
     }
+    for trailing in [1, 2] {
+        let mut incomplete = a.clone();
+        incomplete.indices.extend(vec![0; trailing]);
+        assert!(matches!(union(&a, &incomplete), Err(GenError::InvalidInput(_))));
+    }
     let mut inside_out = a.clone();
     for t in inside_out.indices.as_chunks_mut::<3>().0 {
         t.swap(1, 2);
@@ -353,4 +359,163 @@ fn csg_point_membership_matches_the_boxes_on_a_grid() {
         };
         assert_eq!(inside, 64 * cubes, "{name}: grid count");
     }
+}
+
+#[test]
+fn kib_procgen_robust_csg_coplanar_identical_and_partial_touch() {
+    let a = cuboid(2.0, 2.0, 2.0);
+    // Identical operands: union and intersection equal A; difference is empty.
+    assert_solid("identical union", &union(&a, &a).expect("union"), 8.0, 1e-4);
+    assert_solid(
+        "identical intersection",
+        &intersection(&a, &a).expect("intersection"),
+        8.0,
+        1e-4,
+    );
+    let empty_diff = difference(&a, &a).expect("identical difference");
+    assert_eq!(mesh_stats(&empty_diff).triangles, 0);
+
+    // Partial face touch at x = 2 (overlapping on y in [1,2], z in [1,2]).
+    let partial = translate(&cuboid(2.0, 2.0, 2.0), [2.0, 1.0, 1.0]);
+    assert_solid(
+        "partial touch union",
+        &union(&a, &partial).expect("partial union"),
+        16.0,
+        1e-4,
+    );
+    assert_solid(
+        "partial touch difference",
+        &difference(&a, &partial).expect("partial diff"),
+        8.0,
+        1e-4,
+    );
+
+    // Flush interior notch sharing two faces (x = 2, y = 2) with A.
+    let corner_notch = translate(&cuboid(1.0, 1.0, 2.0), [1.0, 1.0, 0.0]);
+    assert_solid(
+        "flush notch union",
+        &union(&a, &corner_notch).expect("flush union"),
+        8.0,
+        1e-4,
+    );
+    assert_solid(
+        "flush notch difference",
+        &difference(&a, &corner_notch).expect("flush diff"),
+        6.0,
+        1e-4,
+    );
+    assert_solid(
+        "flush notch intersection",
+        &intersection(&a, &corner_notch).expect("flush inter"),
+        2.0,
+        1e-4,
+    );
+}
+
+#[test]
+fn kib_procgen_robust_csg_crossing_spheres_and_color_preservation() {
+    // Two equal-radius spheres crossing along X (shared equatorial plane & meridians).
+    let s1 = sphere(1.0, 10, 20);
+    let s2 = translate(&sphere(1.0, 10, 20), [0.5, 0.0, 0.0]);
+    let su = union(&s1, &s2).expect("spheres union");
+    let si = intersection(&s1, &s2).expect("spheres intersection");
+    let sd = difference(&s1, &s2).expect("spheres difference");
+    for (name, m) in [("spheres u", &su), ("spheres i", &si), ("spheres d", &sd)] {
+        let st = mesh_stats(m);
+        assert!(st.watertight, "{name} not watertight: {st:?}");
+        m.validate().expect(name);
+    }
+    let v1 = mesh_stats(&s1).volume;
+    let v2 = mesh_stats(&s2).volume;
+    let vu = mesh_stats(&su).volume;
+    let vi = mesh_stats(&si).volume;
+    let vd = mesh_stats(&sd).volume;
+    assert!((vu + vi - v1 - v2).abs() < 2e-3, "{vu} + {vi} vs {v1} + {v2}");
+    assert!((vd + vi - v1).abs() < 2e-3, "{vd} + {vi} vs {v1}");
+    // Determinism across repeated runs on curved singular crossing.
+    assert_eq!(mesh_hash(&su), mesh_hash(&union(&s1, &s2).expect("repeat")));
+
+    // Vertex color preservation through CSG.
+    let mut colored = cuboid(2.0, 2.0, 2.0);
+    colored.colors = vec![[0.25, 0.5, 0.75, 1.0]; colored.positions.len()];
+    let cutter = translate(&cuboid(2.0, 2.0, 2.0), [1.0, 1.0, 1.0]);
+    let diff = difference(&colored, &cutter).expect("colored difference");
+    assert_solid("colored diff", &diff, 7.0, 1e-4);
+    assert_eq!(diff.colors.len(), diff.positions.len());
+    assert!(diff.colors.iter().any(|c| (c[0] - 0.25).abs() < 1e-5));
+}
+
+#[test]
+fn kib_procgen_robust_csg_bevel_half_depth_split_and_max_ring() {
+    // Dumbbell bevel at exact half-depth (depth = 0.5, width = 0.25 -> no straight wall + waist split).
+    let dumbbell = Profile::new(vec![
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 0.85],
+        [3.0, 0.85],
+        [3.0, 0.0],
+        [5.0, 0.0],
+        [5.0, 2.0],
+        [3.0, 2.0],
+        [3.0, 1.15],
+        [2.0, 1.15],
+        [2.0, 2.0],
+        [0.0, 2.0],
+    ]);
+    let half = extrude(
+        &dumbbell,
+        &ExtrudeOptions {
+            depth: 0.5,
+            bevel: Some(Bevel {
+                width: 0.25,
+                segments: 3,
+            }),
+        },
+    )
+    .expect("half-depth split bevel");
+    half.validate().expect("valid half-depth split");
+    let st = mesh_stats(&half);
+    assert!(st.watertight, "half-depth split not watertight: {st:?}");
+    assert!(st.volume > 2.0 && st.volume < 4.5, "volume {}", st.volume);
+    // Determinism across repeated runs.
+    let half2 = extrude(
+        &dumbbell,
+        &ExtrudeOptions {
+            depth: 0.5,
+            bevel: Some(Bevel {
+                width: 0.25,
+                segments: 3,
+            }),
+        },
+    )
+    .expect("repeat half-depth split");
+    assert_eq!(mesh_hash(&half), mesh_hash(&half2));
+
+    // Exact MAX_RING_POINTS (65 536) triangulation succeeds via O(n log n) monotone sweep.
+    let max_ring = ngon(MAX_RING_POINTS as u32, 100.0);
+    let tris = triangulate(&max_ring, &[]).expect("MAX_RING_POINTS triangulate");
+    assert_eq!(tris.len(), MAX_RING_POINTS - 2);
+
+    // Exact default RecipeLimits::ring_points (16 384) succeeds through build_recipe.
+    let recipe = Recipe {
+        shape: Shape::Extrude {
+            profile: ngon(RecipeLimits::default().ring_points as u32, 20.0),
+            holes: vec![],
+            depth: 1.0,
+            bevel: None,
+        },
+        ops: vec![],
+    };
+    let built = build_recipe(&recipe, &RecipeLimits::default()).expect("default ring_points recipe");
+    assert!(mesh_stats(&built).watertight);
+
+    // Near-collinear large-coordinate ring exercises exact orient2d predicate.
+    let near_collinear = vec![
+        [10_000.0f32, 10_000.0],
+        [10_001.0, 10_001.0],
+        [10_002.0, 10_002.0 + 1e-3],
+        [10_000.0, 10_003.0],
+    ];
+    let tris = triangulate(&near_collinear, &[]).expect("near-collinear ring");
+    assert_eq!(tris.len(), 2);
 }

@@ -9,6 +9,8 @@ Regia Engine reads these glTF material extensions on import and keeps the rest.
 | `KHR_materials_emissive_strength`, `_ior`, `_transmission`, `_volume` | render; `transmissionTexture` is not read and warns |
 | A transmissive material's `extras.regia_transmission_roughness` | frosted transmission, opt-in: `true` takes the material's `roughnessFactor`, a number is that roughness (0..=1); see [Rough transmission](../agents/rough-transmission.md) |
 | `KHR_materials_iridescence` | becomes the material's thin film (factor, IOR, thickness range, both maps) and renders; see [Thin film](../agents/thin-film.md) |
+| The material's `extras.regia_weathering` | becomes the material's weathering (wear, age and dirt, a mask and the look of the worn layers) and renders; see [Weathering](../agents/weathering.md) |
+| The material's `extras.regia_bent_normal` | becomes the material's bent-normal map and shapes specular occlusion; see [Weathering](../agents/weathering.md#bent-normals) |
 | `KHR_materials_sheen`, `KHR_materials_specular`, `KHR_texture_transform` | stored in the import's extension table; the renderer does not apply them yet |
 | anything else | kept as raw JSON in the table; the import logs one warning per file |
 

@@ -47,6 +47,11 @@
 //! the raw copy ([`stage_fonts`]), derived again from the current source and locales: a package skips its cook when the
 //! paks are fresh, and neither a font nor an `.ftl` makes a pak stale. The subset is deterministic, so what ships is what
 //! the cook reported.
+//!
+//! **On demand** (ADR-16755): [`parse_codepoints`] reads a list such as `U+4E00-4E10,3042` and [`plan_codepoints`] plans
+//! a font for exactly those characters, with no locale, ASCII, punctuation or pseudo-locale text added;
+//! `regia assets font-subset --codepoints` and `editor.font_subset` are its front ends. The closure is the same one, so
+//! what the listed characters need (ligatures between them, composite parts, composed forms) comes with them.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -54,6 +59,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use cosmic_text as ct;
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use regia_asset::{AssetId, MetaSidecar, meta_path_for};
 use regia_ui::loc_bundle::locales_to_ship;
 use regia_ui::loc_config::{LOCALIZATION_CONFIG_PATH, LocalizationConfig};
@@ -87,6 +93,13 @@ pub const UNREADABLE_KEPT: &str = "font_subset_unreadable_kept";
 pub const BAD_SETTINGS: &str = "font_subset_bad_settings";
 /// The cook error of `subset: locales([...])` naming a locale the project does not have.
 pub const UNKNOWN_LOCALE: &str = "font_subset_unknown_locale";
+/// The error of a code point list that does not parse ([`parse_codepoints`]).
+pub const BAD_CODEPOINTS: &str = "font_subset_bad_codepoints";
+/// Characters a code point list can hold: a font has at most 65,535 glyphs, so a longer list asks for no subset.
+pub const MAX_CODEPOINTS: usize = 65_536;
+/// [`FontPlan::mode`] of a plan made for a code point list, and the key of its characters in
+/// [`FontSubsetSummary::missing`].
+pub const CODEPOINTS_MODE: &str = "codepoints";
 
 /// Part of the cook key: bump when the same input cooks to different bytes.
 const SUBSET_REVISION: &str = "font-subset-1";
@@ -132,6 +145,9 @@ pub enum FontSubsetError {
     /// A requested locale the project does not have.
     #[error("{UNKNOWN_LOCALE}: no locale `{0}` under {LOCALIZATION_DIR}")]
     UnknownLocale(String),
+    /// A code point list that does not parse, holds no character or holds too many.
+    #[error("{BAD_CODEPOINTS}: {0}")]
+    BadCodepoints(String),
 }
 
 impl FontSubsetError {
@@ -145,6 +161,7 @@ impl FontSubsetError {
             Self::TooComplex => "font_subset_too_complex",
             Self::BadSettings(_) => BAD_SETTINGS,
             Self::UnknownLocale(_) => UNKNOWN_LOCALE,
+            Self::BadCodepoints(_) => BAD_CODEPOINTS,
         }
     }
 }
@@ -1108,7 +1125,7 @@ pub fn read_project_charsets(project: &Path) -> Result<Option<LocaleCharsets>, S
 /// What a font's settings and its project's locales ask for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontPlan {
-    /// `auto`, `off` or `locales`.
+    /// `auto`, `off`, `locales` or `codepoints` ([`CODEPOINTS_MODE`]).
     pub mode: &'static str,
     /// The characters to keep; `None` keeps the font whole.
     pub chars: Option<BTreeSet<char>>,
@@ -1118,7 +1135,7 @@ pub struct FontPlan {
     pub locales: Vec<String>,
     /// Why there is no character set, when a warning is due ([`NO_LOCALES_KEPT`]).
     pub note: Option<String>,
-    /// Every project locale's visible characters: what [`FontPlan::missing`] checks.
+    /// Every project locale's visible characters, or the listed ones: what [`FontPlan::missing`] checks.
     visible: BTreeMap<String, BTreeSet<char>>,
     /// The cook key's part from this plan.
     pub fingerprint: [u8; 32],
@@ -1140,15 +1157,7 @@ pub fn plan_font(
         FontSubsetMode::Locales(_) => "locales",
     };
     let read = charsets.as_ref().ok().and_then(Option::as_ref);
-    let mut plan = FontPlan {
-        mode,
-        chars: None,
-        glyphs: BTreeSet::new(),
-        locales: Vec::new(),
-        note: None,
-        visible: BTreeMap::new(),
-        fingerprint: [0; 32],
-    };
+    let mut plan = FontPlan::empty(mode);
     if let Some(found) = read {
         plan.visible = found
             .locales
@@ -1195,20 +1204,156 @@ pub fn plan_font(
             }
         }
     }
-    let mut key = blake3::Hasher::new();
-    key.update(SUBSET_REVISION.as_bytes());
-    key.update(mode.as_bytes());
-    if let Some(chars) = &plan.chars {
-        for c in chars {
-            key.update(&u32::from(*c).to_le_bytes());
-        }
-        key.update(b"glyphs");
-        for glyph in &plan.glyphs {
-            key.update(&glyph.to_le_bytes());
+    plan.fingerprint = plan.key();
+    Ok(plan)
+}
+
+impl FontPlan {
+    /// A plan that keeps the font whole until its character set is filled in.
+    fn empty(mode: &'static str) -> Self {
+        Self {
+            mode,
+            chars: None,
+            glyphs: BTreeSet::new(),
+            locales: Vec::new(),
+            note: None,
+            visible: BTreeMap::new(),
+            fingerprint: [0; 32],
         }
     }
-    plan.fingerprint = *key.finalize().as_bytes();
-    Ok(plan)
+
+    /// The hash of everything in the plan that changes the bytes [`run_plan`] makes.
+    fn key(&self) -> [u8; 32] {
+        let mut key = blake3::Hasher::new();
+        key.update(SUBSET_REVISION.as_bytes());
+        key.update(self.mode.as_bytes());
+        if let Some(chars) = &self.chars {
+            for c in chars {
+                key.update(&u32::from(*c).to_le_bytes());
+            }
+            key.update(b"glyphs");
+            for glyph in &self.glyphs {
+                key.update(&glyph.to_le_bytes());
+            }
+        }
+        *key.finalize().as_bytes()
+    }
+}
+
+/// Reads a code point list: hexadecimal code points (`4E00`, `U+4E00`, `0x4E00`) and inclusive ranges (`U+4E00-4E10`),
+/// separated by commas or white space. Repeats and empty items are ignored, and a range that crosses the surrogate
+/// block (U+D800 to U+DFFF, which holds no characters) skips it.
+///
+/// # Errors
+///
+/// [`FontSubsetError::BadCodepoints`], naming the item: not hexadecimal, a reversed range, no character at that code
+/// point, an empty list, or more than [`MAX_CODEPOINTS`] characters.
+pub fn parse_codepoints(list: &str) -> Result<BTreeSet<char>, FontSubsetError> {
+    let bad = |item: &str, why: &str| FontSubsetError::BadCodepoints(format!("`{item}` {why}"));
+    let value = |item: &str, text: &str| {
+        let digits = ["U+", "u+", "0x", "0X"]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix))
+            .unwrap_or(text);
+        // `from_str_radix` alone also takes a sign.
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad(item, "is not a hexadecimal code point or range"));
+        }
+        u32::from_str_radix(digits, 16)
+            .ok()
+            .filter(|v| *v <= u32::from(char::MAX))
+            .ok_or_else(|| bad(item, "is past U+10FFFF"))
+    };
+    let mut chars = BTreeSet::new();
+    for item in list.split(|c: char| c == ',' || c.is_whitespace()) {
+        if item.is_empty() {
+            continue;
+        }
+        let (first, last) = match item.split_once('-') {
+            Some((first, last)) => (value(item, first)?, value(item, last)?),
+            None => {
+                let only = value(item, item)?;
+                (only, only)
+            }
+        };
+        if first > last {
+            return Err(bad(item, "ends before it starts"));
+        }
+        // Counted before the range is expanded.
+        if (last - first) as usize >= MAX_CODEPOINTS {
+            return Err(bad(item, &format!("holds more than {MAX_CODEPOINTS} characters")));
+        }
+        let mut any = false;
+        for c in (first..=last).filter_map(char::from_u32) {
+            any = true;
+            chars.insert(c);
+        }
+        if !any {
+            return Err(bad(item, "is in the surrogate block, which holds no characters"));
+        }
+        if chars.len() > MAX_CODEPOINTS {
+            return Err(bad(
+                item,
+                &format!("takes the list past {MAX_CODEPOINTS} characters"),
+            ));
+        }
+    }
+    if chars.is_empty() {
+        return Err(FontSubsetError::BadCodepoints("the list is empty".to_owned()));
+    }
+    Ok(chars)
+}
+
+/// Plans the font `data` for exactly `chars` ([`parse_codepoints`]). What the characters need comes with them: the
+/// closure of the module docs, and the glyphs the shaper picks for each character by itself and for the canonical
+/// sequences the list can spell. A listed character the font does not map is in the summary's `missing`.
+#[must_use]
+pub fn plan_codepoints(chars: &BTreeSet<char>, data: &[u8]) -> FontPlan {
+    let _span = tracing::info_span!("font_subset_codepoints", chars = chars.len()).entered();
+    let mut plan = FontPlan::empty(CODEPOINTS_MODE);
+    let visible: BTreeSet<char> = chars.iter().copied().filter(|c| !is_invisible(*c)).collect();
+    plan.visible.insert(CODEPOINTS_MODE.to_owned(), visible);
+    if Directory::parse(data).is_ok_and(|d| whole_kind(&d).is_none()) {
+        let mut wanted = LocaleChars::default();
+        let mut buffer = [0; 4];
+        for c in chars {
+            wanted.add(c.encode_utf8(&mut buffer));
+        }
+        wanted.runs.extend(canonical_runs(chars, data));
+        plan.glyphs = shaped_glyph_ids(data, &wanted.shaped_runs().collect());
+    }
+    plan.chars = Some(chars.clone());
+    plan.fingerprint = plan.key();
+    plan
+}
+
+/// Every character with a canonical decomposition is in this range (Unicode's `Decomposition_Mapping`).
+const DECOMPOSABLE: std::ops::RangeInclusive<char> = '\u{C0}'..='\u{2FA1D}';
+
+/// The canonical sequences `chars` can spell whose composed character `data` maps (`e` and U+0301 for U+00E9), and the
+/// decomposition of each listed character it does not map. A shaper composes the first kind and takes the second
+/// apart, so the glyphs either needs belong to no single listed character.
+fn canonical_runs(chars: &BTreeSet<char>, data: &[u8]) -> BTreeSet<String> {
+    let mut runs = BTreeSet::new();
+    let Ok(font) = FontRef::new(data) else {
+        return runs;
+    };
+    let charmap = font.charmap();
+    let decomposer = DecomposingNormalizerBorrowed::new_nfd();
+    let mut buffer = [0; 4];
+    for composed in DECOMPOSABLE {
+        let text = composed.encode_utf8(&mut buffer);
+        // Borrowed: the character has no decomposition.
+        let Cow::Owned(parts) = decomposer.normalize(text) else {
+            continue;
+        };
+        let mapped = charmap.map(composed).is_some();
+        let spelled = mapped && parts.chars().all(|c| chars.contains(&c));
+        if spelled || (!mapped && chars.contains(&composed)) {
+            runs.insert(parts);
+        }
+    }
+    runs
 }
 
 /// ASCII, punctuation, pseudo-locale and `extra_chars`, by the settings. The last two are text a shaper sees whole.
@@ -1252,7 +1397,7 @@ pub fn missing_by_locale(plan: &FontPlan, data: &[u8]) -> BTreeMap<String, Strin
 pub struct FontSubsetSummary {
     /// The source's project-relative path.
     pub path: String,
-    /// `auto`, `off` or `locales`.
+    /// `auto`, `off`, `locales` or `codepoints` ([`CODEPOINTS_MODE`]; never in a cook report).
     pub mode: String,
     /// Whether the shipped bytes are smaller than the source.
     pub subset: bool,
@@ -1268,7 +1413,8 @@ pub struct FontSubsetSummary {
     pub bytes_after: u64,
     /// The locales the character set comes from.
     pub locales: Vec<String>,
-    /// Per locale, the characters its text uses that this font does not map.
+    /// Per locale, the characters its text uses that this font does not map. A plan for a code point list has one
+    /// entry, [`CODEPOINTS_MODE`], with the listed characters.
     pub missing: BTreeMap<String, String>,
 }
 
@@ -1361,6 +1507,13 @@ pub fn is_font_extension(ext: &str) -> bool {
 
 thread_local! {
     /// The summaries of the fonts cooked on this thread since [`take_summaries`], latest per path.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PENDING: RefCell<BTreeMap<String, FontSubsetSummary>> = const { RefCell::new(BTreeMap::new()) };
 }
 
@@ -1432,7 +1585,7 @@ pub fn report_rows(
         if entry.importer != FONT_IMPORTER || entry.cooked_rel.is_empty() || rows.contains_key(rel_path) {
             continue;
         }
-        let Ok(file) = std::fs::read(cache_dir.join(&entry.cooked_rel)) else {
+        let Ok(file) = regia_asset::cook_set::read(&cache_dir.join(&entry.cooked_rel)) else {
             continue;
         };
         let Ok((_, payload)) = regia_asset::decode_cooked_file(&file) else {
@@ -1458,7 +1611,7 @@ pub fn write_report(cache_dir: &Path, fonts: &[FontSubsetSummary]) -> std::io::R
     };
     let text = serde_json::to_vec_pretty(&report).map_err(std::io::Error::other)?;
     let path = cache_dir.join(FONT_SUBSETS_FILE);
-    if std::fs::read(&path).is_ok_and(|old| old == text) {
+    if regia_asset::cook_set::read(&path).is_ok_and(|old| old == text) {
         return Ok(());
     }
     crate::cook_ledger::write_atomic(&path, &text)
@@ -1481,7 +1634,11 @@ pub fn summary_line(font: &FontSubsetSummary) -> String {
             font.bytes_after,
             font.glyphs_kept,
             font.glyphs_total,
-            font.locales.join(", ")
+            if font.mode == CODEPOINTS_MODE {
+                "code point list".to_owned()
+            } else {
+                font.locales.join(", ")
+            }
         ),
     }
 }

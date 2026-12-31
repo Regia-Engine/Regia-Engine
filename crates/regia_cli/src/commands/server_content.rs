@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use regia_asset::{cooked_cache_dir, cooked_file_name};
+use regia_asset::cooked_file_name;
 use regia_net::session::manifest::{ContentManifest, ManifestAsset, is_hashed_kind};
 use regia_net::settings::NET_PROTOCOL_VERSION;
 
@@ -608,7 +608,7 @@ fn source_hash(project_dir: &Path, cooked_dir: &Path, asset: &ClosureAsset) -> R
 pub fn manifest_assets(project_dir: &Path, platform: &str) -> Result<Vec<ManifestAsset>> {
     let closure = build_profile::compute_closure(project_dir, platform, None)?;
     let uses = asset_use(project_dir, &closure)?;
-    let cooked_dir = cooked_cache_dir(project_dir, platform);
+    let cooked_dir = super::settled_cache_dir(project_dir, platform);
     let mut out = Vec::new();
     for asset in &closure.assets {
         let kind = cooked_use_kind(asset, &uses);
@@ -726,7 +726,7 @@ pub fn check_staged_content(content: &ServerContent, root: &Path) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regia_asset::AssetId;
+    use regia_asset::{AssetId, cooked_cache_dir};
 
     #[test]
     fn audit_server_filter_refuses_an_unreadable_level() {
@@ -1341,6 +1341,7 @@ mod tests {
             pipeline_cache_references: Vec::new(),
             prepare_scenes: Vec::new(),
             server: true,
+            with_relay: false,
             json: false,
             audit_dir: None,
             audit_artifact: None,
@@ -1354,6 +1355,7 @@ mod tests {
             device: None,
             sign: false,
             skip_wasm_opt: false,
+            texture_tier: None,
         };
         let report = build_profile::dry_run(&p.0, &server_profile(), &args).expect("report");
         assert!(report.contains("levels/main.level.ron"), "{report}");

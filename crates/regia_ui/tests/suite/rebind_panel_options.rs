@@ -221,6 +221,8 @@ fn without_options_the_panel_has_one_capture_button_and_no_controls() {
 #[test]
 fn a_panel_with_per_device_buttons_captures_one_device_at_a_time() {
     let mut app = app_with(full(), None);
+    assert_eq!(label(&mut app, "rebind.Gameplay.Jump.alt"), "Chord");
+    assert_eq!(label(&mut app, "rebind.Gameplay.Jump.gamepad_alt"), "Pad chord");
     assert!(!exists(&mut app, "rebind.Gameplay.Jump.bind"));
     assert_eq!(label(&mut app, "rebind.Gameplay.Jump.keyboard_mouse"), "Space");
     assert_eq!(label(&mut app, "rebind.Gameplay.Jump.gamepad"), "South");

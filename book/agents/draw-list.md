@@ -138,3 +138,12 @@ returns
 - `present` is false (and every count 0) when the app has no `DrawList`.
 
 A bad `limit` is the universal invalid-params error `F0002`. The method is read only.
+
+## Per-instance override
+
+`KeyedDraw::with_override` stores a `DrawInstanceOverride` on the item. The mesh and material stay
+shared, so the instance stays in the shared batch. Tint and an emissive scale above 1 change the
+picture: the scale adds light on top of the material and does not dim it. Roughness and metallic
+are stored and are not shaded. `overrides` in this method's result counts items whose override is
+set (a scale of 1 with no tint and no roughness or metallic is unset). Prepared records and upload
+counters are in [Persistent draws](render-persist.md).

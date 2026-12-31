@@ -30,6 +30,11 @@ pub struct AudioPlugin;
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
+        // Before any stream opens, so the device callback enters the real-time scope.
+        kira::backend::install_rt_hook(
+            crate::rt_handoff::enter_callback,
+            crate::rt_handoff::leave_callback,
+        );
         app.init_resource::<AudioSettings>()
             .init_resource::<AudioThrottle>()
             .init_resource::<AudioFocusPolicy>()
@@ -62,11 +67,17 @@ impl Plugin for AudioPlugin {
             .init_resource::<AudioRockField>()
             .init_resource::<AudioListenerFollow>()
             .init_resource::<AudioActiveCamera>()
+            .init_resource::<crate::AudioListener2d>()
+            .register_type::<crate::AudioListener2d>()
             .register_type::<AudioListenerFollow>()
             .add_message::<regia_asset::SourceAssetChanged>()
-            .add_systems(Update, crate::sounds::reload_sound_files)
+            .add_systems(
+                Update,
+                crate::sounds::reload_sound_files.in_set(regia_app::UpdateAnchor::ReloadSoundFiles),
+            )
             .register_type::<AudioListener>()
             .register_type::<AudioEmitter>()
+            .register_type::<crate::impacts::ImpactSetRef>()
             .register_type::<crate::voice::VoiceStreamAnchor>()
             .register_type::<AudioReverbZone>()
             .register_type::<ReverbZoneShape>()
@@ -76,56 +87,87 @@ impl Plugin for AudioPlugin {
             .register_type::<crate::coupling::ListenerCoupling>()
             .register_type::<crate::coupling::AudioPropagation>()
             .register_type::<crate::coupling::AudioInteriorVolume>()
+            .register_type::<crate::supersonic::AudioSupersonic>()
+            .register_type::<crate::supersonic::MachConeState>()
+            .register_type::<crate::supersonic::AtmosphereConditions>()
             .add_message::<regia_scene::streaming::OriginShifted>()
             .add_message::<crate::music::MusicBeat>()
-            .add_systems(Update, drain_one_shots)
+            .add_message::<crate::supersonic::SonicBoomEvent>()
+            .add_systems(
+                Update,
+                drain_one_shots.in_set(regia_app::UpdateAnchor::DrainOneShots),
+            )
             // Video players' PCM feeds onto their buses (ADR-1670).
             .init_resource::<crate::media_feed::MediaAudioRegistry>()
-            .add_systems(Update, crate::media_feed::attach_media_feeds)
+            .add_systems(
+                Update,
+                crate::media_feed::attach_media_feeds.in_set(regia_app::UpdateAnchor::AttachMediaFeeds),
+            )
             .add_systems(
                 PostUpdate,
                 (
-                    audio_sync.in_set(PostUpdateSet::AudioSync),
+                    audio_sync
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioSync),
                     // Interruptions first, so the gate sees this frame's pause (spec 140 § 6.4).
                     crate::audio_session_update
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioSession)
                         .before(audio_output_gate),
-                    audio_output_gate.in_set(PostUpdateSet::AudioSync),
+                    audio_output_gate
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioOutputGate),
                     // A live output whose clock stopped is reopened (ADR-8830); after the gate,
                     // so a pause the gate makes this frame is seen as a suspend.
                     crate::stall::audio_stall_watchdog
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioStall)
                         .after(audio_output_gate)
                         .after(audio_sync),
                     audio_resume_retry
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioResume)
                         .after(audio_output_gate),
                     crate::propagation_sync::audio_propagation_sync
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioPropagation)
                         .before(audio_sync),
+                    crate::supersonic::audio_supersonic_sync
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioSupersonic)
+                        .after(crate::propagation_sync::audio_propagation_sync)
+                        .before(audio_sync),
+                    crate::supersonic::send_sonic_booms
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::SendSonicBooms)
+                        .after(audio_sync),
                     crate::propagation_sync::ground_haptics
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::GroundHaptics)
                         .after(audio_sync),
                     crate::audio::send_music_beats
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::SendMusicBeats)
+                        .after(audio_sync),
+                    publish_audio_rt_stats
                         .in_set(PostUpdateSet::AudioSync)
                         .after(audio_sync),
                 ),
             )
             .add_systems(Lifecycle, audio_lifecycle)
-            // Ambience that follows the weather, point spots and their calls (ADR-2442); each
-            // system runs only while its resource or a spot exists.
+            // Ambience that follows the weather, point spots and their calls (ADR-2442). Each
+            // system returns before writing when its resource or spot is absent, so `PostUpdate`
+            // has no run condition from this group.
             .init_resource::<crate::ambience::AmbienceSpotState>()
             .add_systems(
                 PostUpdate,
                 (
-                    crate::ambience::ambience_bed_sync
-                        .run_if(resource_exists::<crate::ambience::AmbienceBed>),
-                    crate::ambience::ambience_bed_cleanup.after(crate::ambience::ambience_bed_sync),
-                    crate::ambience::ambient_spot_sync.run_if(
-                        any_with_component::<crate::ambience::AmbientSpot>
-                            .or_else(any_with_component::<crate::ambience::AmbientCall>),
-                    ),
-                    crate::ambience::ambience_file_sync,
+                    crate::ambience::ambience_bed_sync.in_set(regia_app::PostAnchor::AmbienceBed),
+                    crate::ambience::ambience_bed_cleanup
+                        .after(crate::ambience::ambience_bed_sync)
+                        .in_set(regia_app::PostAnchor::AmbienceCleanup),
+                    crate::ambience::ambient_spot_sync.in_set(regia_app::PostAnchor::AmbientSpot),
+                    crate::ambience::ambience_file_sync.in_set(regia_app::PostAnchor::AmbienceFile),
                 )
                     .before(PostUpdateSet::AudioSync),
             )
@@ -134,10 +176,58 @@ impl Plugin for AudioPlugin {
             .add_systems(
                 PostUpdate,
                 crate::patch_binding::patch_binding_sync
-                    .run_if(any_with_component::<crate::patch_binding::AudioPatchSource>)
-                    .before(PostUpdateSet::AudioSync),
+                    .before(PostUpdateSet::AudioSync)
+                    .in_set(regia_app::PostAnchor::PatchBinding),
             );
+        order_mixer_access(app);
     }
+}
+
+fn order_mixer_access(app: &mut App) {
+    use regia_app::{PostAnchor, UpdateAnchor};
+
+    // The mixer is shared even when no device is open. Keep its conflicting accesses
+    // ordered in a standalone app as well as in hosts that chain these same anchors.
+    app.configure_sets(
+        Update,
+        (UpdateAnchor::AttachMediaFeeds, UpdateAnchor::DrainOneShots).chain_weak(),
+    )
+    .configure_sets(
+        PostUpdate,
+        (
+            PostAnchor::AmbientSpot,
+            PostAnchor::AmbienceBed,
+            PostAnchor::PatchBinding,
+            PostAnchor::AmbienceFile,
+            PostAnchor::AmbienceCleanup,
+            PostAnchor::AudioSession,
+            PostAnchor::AudioPropagation,
+            PostAnchor::AudioSupersonic,
+            PostAnchor::AudioSync,
+            PostAnchor::SendSonicBooms,
+            PostAnchor::SendMusicBeats,
+            PostAnchor::AudioOutputGate,
+            PostAnchor::AudioStall,
+            PostAnchor::AudioResume,
+            PostAnchor::GroundHaptics,
+        )
+            .chain_weak(),
+    );
+}
+
+/// Publishes the real-time callback counters on the game thread, as a debug span named
+/// `audio.rt_stats`. The callback itself does not trace.
+fn publish_audio_rt_stats() {
+    let stats = crate::rt_handoff::rt_stats();
+    let _span = tracing::debug_span!(
+        target: "regia_audio",
+        "audio.rt_stats",
+        misses = stats.misses,
+        fades = stats.fades,
+        callback_allocs = stats.callback_allocs,
+        callbacks = stats.callbacks,
+    )
+    .entered();
 }
 
 /// `Update` system: drains the queued one-shots into the audio backend. Inert when the `Audio`
@@ -214,6 +304,7 @@ pub fn placed_zones(world: &mut World) -> Vec<(Entity, PlacedZone)> {
 #[derive(Default)]
 pub struct AudioSyncState {
     listeners: MotionTracker,
+    exterior: bool,
     emitters: MotionTracker,
     /// Whether the voice-anchor query matched last frame (the stream resets to the flat center
     /// on the frame the last anchor disappears, so a despawned or parked anchor past
@@ -303,6 +394,7 @@ pub fn audio_sync(
     follow: Option<Res<AudioListenerFollow>>,
     camera: Option<Res<AudioActiveCamera>>,
     voice_anchors: VoiceAnchorQuery,
+    listener2d: Option<Res<crate::AudioListener2d>>,
 ) {
     let _span = tracing::debug_span!("audio_sync").entered();
     let dt = time.delta_secs();
@@ -314,24 +406,43 @@ pub fn audio_sync(
 
     // Listeners, sorted by entity so player 0 (the first) is stable. With none in the world the
     // ears follow the active camera, or stay at the origin facing −Z.
+    let range2d = listener2d.as_deref().and_then(|mode| mode.0);
+    let mut camera2d = None;
     let mut frames = std::mem::take(&mut state.listener_frames);
     frames.clear();
-    frames.extend(listeners.iter().map(|(entity, listener, global, local)| {
-        let (position, rotation) = pose(global, local);
-        let mut frame = ListenerFrame::from_rotation(position, rotation);
-        frame.velocity = state.listeners.update(entity, position, dt);
-        frame.hrtf = listener.hrtf;
-        (Some(entity), frame)
-    }));
-    // Entity ids are unique, so unstable sorting keeps the same order without sort scratch.
-    frames.sort_unstable_by_key(|(entity, _)| *entity);
+    let follow = follow.as_deref().copied().unwrap_or_default();
+    let camera = camera.as_deref().and_then(|c| c.0);
+    if state.exterior != audio.exterior_listener() {
+        // Changing the camera offset is a cut. Start velocity estimation from the new position.
+        state.listeners.reset();
+        state.exterior = audio.exterior_listener();
+    }
+    if !audio.exterior_listener() && (follow != AudioListenerFollow::ExteriorCamera || camera.is_none()) {
+        frames.extend(listeners.iter().map(|(entity, listener, global, local)| {
+            let (position, rotation) = pose(global, local);
+            let mut frame = ListenerFrame::from_rotation(position, rotation);
+            frame.velocity = state.listeners.update(entity, position, dt);
+            frame.hrtf = listener.hrtf;
+            (Some(entity), frame)
+        }));
+        // Entity ids are unique, so unstable sorting keeps the same order without sort scratch.
+        frames.sort_unstable_by_key(|(entity, _)| *entity);
+    }
     if frames.is_empty()
-        && follow.as_deref().copied().unwrap_or_default() == AudioListenerFollow::ActiveCamera
-        && let Some(pose) = camera.as_deref().and_then(|camera| camera.0)
+        && follow != AudioListenerFollow::Off
+        && let Some(pose) = camera
     {
-        let mut frame = ListenerFrame::from_rotation(pose.position, pose.rotation);
-        frame.velocity = state.listeners.update(pose.entity, pose.position, dt);
-        frames.push((Some(pose.entity), frame));
+        if let Some(range) = range2d {
+            // The 2D mode (spec 86 § 15.4): at the camera's XY, facing into the screen, at rest.
+            state.listeners.update(pose.entity, pose.position, dt);
+            let frame = crate::camera2d_listener(pose.position);
+            camera2d = Some((frame, range));
+            frames.push((Some(pose.entity), frame));
+        } else {
+            let mut frame = ListenerFrame::from_rotation(pose.position, pose.rotation);
+            frame.velocity = state.listeners.update(pose.entity, pose.position, dt);
+            frames.push((Some(pose.entity), frame));
+        }
     }
     state.listeners.retain_seen();
     audio.set_listeners(&frames);
@@ -340,20 +451,23 @@ pub fn audio_sync(
     // Emitters.
     let mut updates = std::mem::take(&mut state.emitter_frames);
     updates.clear();
-    updates.extend(emitters.iter().map(|(entity, _, global, local)| {
+    updates.extend(emitters.iter().map(|(entity, emitter, global, local)| {
         let (position, rotation) = pose(global, local);
         // An extended source plays at its nearest point (ADR-11235); its velocity stays the
         // entity's, so walking along a creek does not Doppler-shift it.
         let velocity = state.emitters.update(entity, position, dt);
         let position = audio.extended_override(entity).map_or(position, |o| o.position);
-        (
-            entity,
-            EmitterFrame {
+        let frame = match &camera2d {
+            // The 2D mode places the emitter for the mixer so the 3D spatializer gives the 2D
+            // pan and gain (see `listener2d`).
+            Some((listener, range)) => crate::camera2d_emitter(listener, position, emitter, *range),
+            None => EmitterFrame {
                 position,
                 velocity,
                 forward: rotation * Vec3::NEG_Z,
             },
-        )
+        };
+        (entity, frame)
     }));
     updates.sort_unstable_by_key(|(entity, _)| *entity);
     state.emitters.retain_seen();
@@ -960,8 +1074,28 @@ impl AudioResumeRetry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regia_app::{App, TimeUpdateStrategy};
+    use regia_app::{App, PostUpdate, TimeUpdateStrategy};
+    use regia_ecs::ecs::schedule::Schedules;
     use std::time::Duration;
+
+    /// The ambience and patch systems guard themselves. A run condition on any of them would
+    /// force every `PostUpdate` system onto one thread.
+    #[test]
+    fn ambience_and_patch_systems_have_no_run_condition() {
+        let mut app = App::new();
+        app.add_plugins(AudioPlugin);
+        let schedules = app.world().resource::<Schedules>();
+        let schedule = schedules.get(PostUpdate).expect("PostUpdate");
+        let mut found = 0;
+        for (_, system, conditions) in schedule.graph().systems.iter() {
+            let name = system.name().shortname().to_string();
+            if name == "ambience_bed_sync" || name == "ambient_spot_sync" || name == "patch_binding_sync" {
+                assert!(conditions.is_empty(), "{name} still has a run condition");
+                found += 1;
+            }
+        }
+        assert_eq!(found, 3);
+    }
 
     #[test]
     fn output_action_covers_all_transitions() {

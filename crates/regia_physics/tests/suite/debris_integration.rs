@@ -14,8 +14,8 @@ use regia_app::{App, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
 use regia_physics::{
-    BodyBudget, BodyKind, BodyMarker, ChunkDesc, ColliderShape, DebrisTag, PhysicsPlugin, PhysicsSettings,
-    PhysicsWorld,
+    BodyBudget, BodyDescriptor, BodyHandle, BodyKind, ChunkDesc, ColliderDescriptor, ColliderHandle,
+    ColliderShape, DebrisTag, PhysicsPlugin, PhysicsSettings, PhysicsWorld,
 };
 use regia_scene::Transform;
 
@@ -38,76 +38,22 @@ fn make_flat_heightfield() -> ColliderShape {
 
 /// Inserts a static body with the given shape into the physics world.
 fn insert_static_body(pw: &mut PhysicsWorld, shape: &ColliderShape) {
-    use rapier3d::dynamics::{RigidBodyBuilder, RigidBodyType};
-    use rapier3d::geometry::ColliderBuilder;
-    use regia_physics::convert::{to_rapier_angvec, to_rapier_vec3};
-
-    let body = RigidBodyBuilder::new(RigidBodyType::Fixed)
-        .translation(to_rapier_vec3(Vec3::new(0.0, -5.0, 0.0)))
-        .rotation(to_rapier_angvec(Quat::IDENTITY))
-        .build();
-    let body_handle = pw.bodies.insert(body);
-
-    let shared =
-        regia_physics::step::shape_to_shared_shape(shape).expect("heightfield shape should be valid");
-    let collider = ColliderBuilder::new(shared).build();
-    let PhysicsWorld {
-        ref mut bodies,
-        ref mut colliders,
-        ..
-    } = *pw;
-    colliders.insert_with_parent(collider, body_handle, bodies);
+    let body_handle =
+        pw.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -5.0, 0.0)));
+    pw.spawn_collider(&ColliderDescriptor::new(shape.clone()), Some(body_handle))
+        .expect("heightfield shape should be valid");
 }
 
 /// Steps the physics simulation by `dt_secs` at the given fixed rate.
 fn step(pw: &mut PhysicsWorld, dt_secs: f64, fixed_hz: f64, gravity: Vec3) {
-    use rapier3d::dynamics::IntegrationParameters;
-
     pw.accumulator += dt_secs;
     let step_dt = 1.0 / fixed_hz.max(1.0);
-
-    let integration_params = IntegrationParameters {
-        dt: step_dt as f32,
-        ..Default::default()
-    };
-
-    let gravity_vec: rapier3d::math::Vector = rapier3d::math::Vector::new(gravity.x, gravity.y, gravity.z);
 
     let max_steps = 20u32;
     let mut stepped = 0u32;
     while pw.accumulator >= step_dt && stepped < max_steps {
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            accumulator,
-            ..
-        } = &mut *pw;
-
-        pipeline.step(
-            gravity_vec,
-            &integration_params,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-
-        *accumulator -= step_dt;
+        pw.step_simulation(gravity, step_dt as f32);
+        pw.accumulator -= step_dt;
         stepped += 1;
     }
     pw.accumulator = pw.accumulator.min(step_dt * max_steps as f64);
@@ -137,15 +83,7 @@ fn spawn_chunks(
     origin: Vec3,
     impulse_strength: f32,
     lifetime_secs: f64,
-) -> Vec<(
-    rapier3d::dynamics::RigidBodyHandle,
-    rapier3d::geometry::ColliderHandle,
-    f64,
-)> {
-    use rapier3d::dynamics::{RigidBodyBuilder, RigidBodyType};
-    use rapier3d::geometry::ColliderBuilder;
-    use regia_physics::convert::to_rapier_vec3;
-
+) -> Vec<(BodyHandle, ColliderHandle, f64)> {
     let mut handles = Vec::new();
 
     for chunk in chunks {
@@ -157,25 +95,17 @@ fn spawn_chunks(
         let speed = impulse_strength + (mass.max(0.1)).recip().min(impulse_strength);
         let impulse = dir * speed;
 
-        let angvec = regia_physics::convert::to_rapier_angvec(world_rot);
-        let body = RigidBodyBuilder::new(RigidBodyType::Dynamic)
-            .translation(to_rapier_vec3(world_pos))
-            .rotation(angvec)
-            .linvel(to_rapier_vec3(impulse))
-            .can_sleep(true)
-            .sleeping(false)
-            .additional_mass(mass)
-            .build();
-        let body_handle = pw.bodies.insert(body);
-
-        let shared = regia_physics::step::shape_to_shared_shape(&chunk.shape).expect("valid box shape");
-        let collider = ColliderBuilder::new(shared).build();
-        let PhysicsWorld {
-            ref mut bodies,
-            ref mut colliders,
-            ..
-        } = *pw;
-        let collider_handle = colliders.insert_with_parent(collider, body_handle, bodies);
+        let body_handle = pw.spawn_body(
+            &BodyDescriptor::dynamic()
+                .with_pose(world_pos, world_rot)
+                .with_linear_velocity(impulse)
+                .with_can_sleep(true)
+                .with_start_asleep(false)
+                .with_additional_mass(mass),
+        );
+        let collider_handle = pw
+            .spawn_collider(&ColliderDescriptor::new(chunk.shape.clone()), Some(body_handle))
+            .expect("valid box shape");
 
         handles.push((body_handle, collider_handle, lifetime_secs));
     }
@@ -184,42 +114,36 @@ fn spawn_chunks(
 }
 
 /// Returns the Y position of a body. None if the body doesn't exist.
-fn body_y(pw: &PhysicsWorld, handle: rapier3d::dynamics::RigidBodyHandle) -> Option<f32> {
-    pw.bodies.get(handle).map(|b| b.position().translation.y)
+fn body_y(pw: &PhysicsWorld, handle: BodyHandle) -> Option<f32> {
+    pw.body_pose(handle).map(|(t, _)| t.y)
 }
 
 /// Returns true if a body is sleeping.
-fn body_is_sleeping(pw: &PhysicsWorld, handle: rapier3d::dynamics::RigidBodyHandle) -> Option<bool> {
-    pw.bodies.get(handle).map(|b| b.is_sleeping())
+fn body_is_sleeping(pw: &PhysicsWorld, handle: BodyHandle) -> Option<bool> {
+    pw.body_snapshot(handle).map(|b| b.sleeping)
 }
 
 // ---------------------------------------------------------------------------
 // Helpers for App-level (ECS-aware) tests
 // ---------------------------------------------------------------------------
 
-/// Phase 1: insert a rapier dynamic body at `translation`, return raw handle bits.
-fn insert_dynamic_body(app: &mut App, translation: Vec3) -> u32 {
-    use rapier3d::dynamics::{RigidBodyBuilder, RigidBodyType};
-    use regia_physics::convert::to_rapier_vec3;
-
+/// Phase 1: insert a dynamic body at `translation`, return its handle.
+fn insert_dynamic_body(app: &mut App, translation: Vec3) -> BodyHandle {
     let mut pw = app.world_mut().resource_mut::<PhysicsWorld>();
-    let body = RigidBodyBuilder::new(RigidBodyType::Dynamic)
-        .translation(to_rapier_vec3(translation))
-        .build();
-    pw.bodies.insert(body).into_raw_parts().0
+    pw.spawn_body(&BodyDescriptor::dynamic().with_translation(translation))
 }
 
-/// Phase 2: spawn an ECS debris entity with the given rapier body handle and components.
+/// Phase 2: spawn an ECS debris entity with the given body handle and components.
 fn spawn_ecs_debris(
     app: &mut App,
-    body_raw: u32,
+    body_handle: BodyHandle,
     translation: Vec3,
     lifetime_secs: f64,
     spawn_time_secs: Option<f64>,
 ) -> Entity {
     app.world_mut()
         .spawn((
-            BodyMarker::from_raw(body_raw),
+            body_handle,
             Transform {
                 translation,
                 ..Default::default()
@@ -243,12 +167,7 @@ fn spawn_ecs_debris(
 #[test]
 fn heightfield_shape_round_trip() {
     let hf = make_flat_heightfield();
-    let shared = regia_physics::step::shape_to_shared_shape(&hf);
-    assert!(shared.is_some(), "heightfield should convert");
-    assert!(matches!(
-        shared.expect("heightfield should convert").as_typed_shape(),
-        rapier3d::geometry::TypedShape::HeightField(_)
-    ));
+    assert!(regia_physics::validate_shape(&hf), "heightfield should convert");
 }
 
 #[test]
@@ -260,7 +179,7 @@ fn heightfield_rejects_invalid_dimensions() {
         heights: vec![0.0; 3],
         scale: Vec3::ONE,
     };
-    assert!(regia_physics::step::shape_to_shared_shape(&hf).is_none());
+    assert!(!regia_physics::validate_shape(&hf));
 
     // Wrong data length
     let hf = ColliderShape::HeightField {
@@ -269,7 +188,7 @@ fn heightfield_rejects_invalid_dimensions() {
         heights: vec![0.0; 5], // 3*3 = 9, but only 5 elements
         scale: Vec3::ONE,
     };
-    assert!(regia_physics::step::shape_to_shared_shape(&hf).is_none());
+    assert!(!regia_physics::validate_shape(&hf));
 }
 
 #[test]
@@ -283,7 +202,7 @@ fn chunks_fall_and_come_to_rest_on_heightfield() {
     let handles = spawn_chunks(&mut pw, &chunks, origin, 2.0, 10.0);
 
     assert_eq!(handles.len(), 8, "all 8 chunks should be spawned");
-    assert_eq!(pw.bodies.len(), 9, "8 dynamic + 1 static body");
+    assert_eq!(pw.body_count(), 9, "8 dynamic + 1 static body");
 
     for &(bh, _, _) in &handles {
         let y = body_y(&pw, bh).expect("body should exist");
@@ -364,12 +283,10 @@ fn heightfield_with_varying_heights() {
         scale: Vec3::new(2.0, 1.0, 2.0),
     };
 
-    let shared = regia_physics::step::shape_to_shared_shape(&hf);
-    assert!(shared.is_some(), "non-uniform heightfield should convert");
-    assert!(matches!(
-        shared.expect("heightfield should convert").as_typed_shape(),
-        rapier3d::geometry::TypedShape::HeightField(_)
-    ));
+    assert!(
+        regia_physics::validate_shape(&hf),
+        "non-uniform heightfield should convert"
+    );
 
     insert_static_body(&mut pw, &hf);
 
@@ -453,7 +370,7 @@ fn debris_budget_enforced_during_spawn() {
     // Rapier bodies should also be cleaned up.
     let pw = world.resource::<PhysicsWorld>();
     assert_eq!(
-        pw.bodies.len(),
+        pw.body_count(),
         MAX as usize,
         "only {MAX} rapier bodies should remain"
     );
@@ -487,7 +404,7 @@ fn debris_despawns_after_lifetime() {
     }
 
     assert_eq!(entity_ids.len(), 4);
-    assert_eq!(app.world().resource::<PhysicsWorld>().bodies.len(), 4);
+    assert_eq!(app.world().resource::<PhysicsWorld>().body_count(), 4);
 
     // Advance to just before lifetime expiry (61 updates → not expired).
     for _ in 0..61 {
@@ -513,7 +430,7 @@ fn debris_despawns_after_lifetime() {
         );
     }
     assert_eq!(
-        app.world().resource::<PhysicsWorld>().bodies.len(),
+        app.world().resource::<PhysicsWorld>().body_count(),
         4,
         "rapier bodies should still exist just before lifetime"
     );
@@ -536,7 +453,7 @@ fn debris_despawns_after_lifetime() {
         );
     }
     assert_eq!(
-        app.world().resource::<PhysicsWorld>().bodies.len(),
+        app.world().resource::<PhysicsWorld>().body_count(),
         0,
         "rapier bodies should be removed after lifetime"
     );
@@ -561,7 +478,7 @@ fn debris_expiry_step(frame: Duration) -> u64 {
     for _ in 0..10_000 {
         app.update();
         let pw = app.world().resource::<PhysicsWorld>();
-        if pw.bodies.is_empty() {
+        if pw.body_count() == 0 {
             return pw.stats().steps;
         }
     }
@@ -592,5 +509,5 @@ fn no_feedback_path_to_any_simulation() {
     assert_eq!(tag.lifetime_secs, 5.0);
 
     let pw = PhysicsWorld::default();
-    assert_eq!(pw.bodies.len(), 0);
+    assert_eq!(pw.body_count(), 0);
 }

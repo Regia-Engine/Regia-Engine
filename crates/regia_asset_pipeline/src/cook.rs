@@ -15,6 +15,7 @@ use tracing::{info, instrument};
 
 use crate::cook_inputs::{CookInputs, SourceInputs};
 use crate::cook_ledger::{CookLedger, write_atomic};
+use crate::cook_publish::CookSet;
 use crate::db::{AssetDatabase, DbEntry};
 use crate::platform::host_platform;
 use regia_animation::compress::CompressionSettings;
@@ -122,6 +123,30 @@ impl CookOptions {
     }
 }
 
+/// A table error returns before overlay fill. Remove a previous summary so it cannot describe a
+/// fill this cook did not do. Clearing is a warning, the same way a failed summary write is: the
+/// table error is still the cook result.
+fn finish_bad_table(
+    mut report: CookReport,
+    set: CookSet,
+    cache_dir: &Path,
+    started: Instant,
+    source: &str,
+    err: String,
+) -> Result<CookReport, CookError> {
+    report.errors.push((source.to_string(), err));
+    if let Err(clear_err) =
+        crate::overlay_roots::sync_summary(cache_dir, &crate::overlay_roots::OverlayFillSummary::default())
+    {
+        report
+            .warnings
+            .push(format!("overlay fill summary was not cleared: {clear_err}"));
+    }
+    set.publish()?;
+    report.elapsed_ms = started.elapsed().as_millis();
+    Ok(report)
+}
+
 /// Cook every asset under `assets/`, with the project's shared cook cache (`Regia.toml`
 /// `[cook.shared_cache]`, off by default; ADR-2612).
 pub fn cook_project(options: CookOptions) -> Result<CookReport, CookError> {
@@ -144,11 +169,30 @@ pub fn cook_project_with_shared_cache(
 /// database and the manifest) and answers a report with [`CookReport::cancelled`] set. The
 /// terrain, streamed-level and derived-data passes are skipped, so a cancelled cook's cache is a
 /// valid partial one that the next incremental cook completes.
-#[instrument(skip_all, fields(project = %options.project_root.display(), platform = %options.platform))]
 pub fn cook_project_cancellable(
+    options: CookOptions,
+    shared: &crate::cook_cache::SharedCacheChoice,
+    cancel: &AtomicBool,
+) -> Result<CookReport, CookError> {
+    cook_project_from(options, shared, cancel, MissingPayloads::FromOverlayRoots)
+}
+
+/// What a cook does about the buffers and images a glTF names and `assets/` lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissingPayloads {
+    /// Copies them from the overlay roots of the project or of the machine (ADR-8155).
+    FromOverlayRoots,
+    /// Leaves them missing: neither the table nor the environment variable is read.
+    Refuse,
+}
+
+/// [`cook_project_cancellable`] with what to do about missing glTF payloads.
+#[instrument(skip_all, fields(project = %options.project_root.display(), platform = %options.platform))]
+pub(crate) fn cook_project_from(
     mut options: CookOptions,
     shared: &crate::cook_cache::SharedCacheChoice,
     cancel: &AtomicBool,
+    missing: MissingPayloads,
 ) -> Result<CookReport, CookError> {
     let started = Instant::now();
     // The platform tag picks the cache directory and the Android/desktop code paths by exact
@@ -162,7 +206,9 @@ pub fn cook_project_cancellable(
     std::fs::create_dir_all(&cache_dir)?;
 
     // Held until the cook returns: another cook of this project waits instead of losing rows.
-    let _cook_lock = crate::db::CookLock::acquire(&options.project_root);
+    let cook_lock = crate::db::CookLock::acquire(&options.project_root);
+    // Every change to the cache from here on is staged and published together at the end.
+    let set = CookSet::begin(&cache_dir, &cook_lock)?;
     let mut db = AssetDatabase::open(&options.project_root)?;
     // Orphaned `.meta` files go back next to their moved sources before anything would give a
     // moved source a new id (ADR-2428).
@@ -171,48 +217,49 @@ pub fn cook_project_cancellable(
     let mut report = CookReport::default();
     report.warnings.extend(repaired.warning_lines());
     let mut manifest_map = read_manifest_map(&cache_dir, &mut report.warnings);
+    let manifest_lost = read_known_manifest(&cache_dir, &BTreeSet::new()).is_err();
     let mut inputs = CookInputs::open(&options.project_root, &options.platform);
     // A bad `[cook.textures]` table fails the cook before anything is cooked with the wrong
     // formats (ADR-2063).
     if let Some(err) = inputs.texture_policy_error() {
-        report.errors.push(("Regia.toml".to_string(), err.to_string()));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        return finish_bad_table(report, set, &cache_dir, started, "Regia.toml", err.to_string());
     }
     // A bad `[cook] texture_quality` fails the cook the same way (ADR-7217).
     if let Some(err) = inputs.texture_quality_error() {
-        report.errors.push(("Regia.toml".to_string(), err.to_string()));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        return finish_bad_table(report, set, &cache_dir, started, "Regia.toml", err.to_string());
     }
     // A bad `[content.diet]` fails the cook the same way (ADR-8461): no texture may cook without
     // the cap the project asked for.
     if let Some(err) = inputs.diet_error() {
-        report.errors.push(("Regia.toml".to_string(), err.to_string()));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        return finish_bad_table(report, set, &cache_dir, started, "Regia.toml", err.to_string());
     }
     // A bad `config/import_rules.ron` fails the cook the same way (ADR-3321): no source may cook
     // with settings its rules could not contribute.
     if let Some(err) = inputs.import_rules_error() {
-        report.errors.push((
-            regia_asset::import_rules::IMPORT_RULES_FILE.to_string(),
+        return finish_bad_table(
+            report,
+            set,
+            &cache_dir,
+            started,
+            regia_asset::import_rules::IMPORT_RULES_FILE,
             err.to_string(),
-        ));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        );
     }
     // A bad `[cook.shared_cache]` table fails the cook the same way; an unreachable cache is a
     // warning (ADR-2612).
     if let Err(err) = crate::cook_cache::attach(&mut inputs, shared, &mut report.warnings) {
-        report.errors.push(("Regia.toml".to_string(), err));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        return finish_bad_table(report, set, &cache_dir, started, "Regia.toml", err);
     }
     // Missing glTF buffers and images are filled from `[cook.overlay_roots]` before discovery,
     // so the cook sees one tree. A bad table fails the cook the same way as the shared cache
     // (ADR-8155). The live cooker fills its targets the same way (ADR-8845).
-    match crate::overlay_roots::fill_for_project(&options.project_root, &assets_root) {
+    let filled = match missing {
+        MissingPayloads::FromOverlayRoots => {
+            crate::overlay_roots::fill_for_project(&options.project_root, &assets_root)
+        }
+        MissingPayloads::Refuse => Ok(crate::overlay_roots::OverlayFillSummary::default()),
+    };
+    match filled {
         Ok(fill) => {
             if fill.configured {
                 for missing in &fill.missing {
@@ -232,9 +279,7 @@ pub fn cook_project_cancellable(
             report.overlay_fill = fill;
         }
         Err(err) => {
-            report.errors.push(("Regia.toml".to_string(), err));
-            report.elapsed_ms = started.elapsed().as_millis();
-            return Ok(report);
+            return finish_bad_table(report, set, &cache_dir, started, "Regia.toml", err);
         }
     }
     // The LOD class table's own problems, once per cook (each glTF re-reads it).
@@ -245,7 +290,8 @@ pub fn cook_project_cancellable(
     let sources = AssetDatabase::discover_sources(&assets_root);
     let sidecars = gltf_inputs(&sources);
     let _shared_textures =
-        crate::gltf_texture_share::Scope::enter(&options.project_root, &cache_dir, &sidecars)?;
+        crate::gltf_texture_share::Scope::enter(&options.project_root, &cache_dir, &sources, &sidecars)?;
+    let _material_heights = MaterialHeightScope::enter(&sources);
     // Montage slots against the project's slot tables (spec 34 M1, ADR-7216): an unknown slot is
     // a load warning but a cook error. Montages still ship raw; this only checks them.
     report
@@ -374,8 +420,14 @@ pub fn cook_project_cancellable(
                 } else {
                     report.cooked += 1;
                 }
-                drop_unproduced_sub_assets(&mut manifest_map, &cache_dir, &rel_path, &outcome);
-                record_outcome(&mut db, &mut ledger, &mut manifest_map, &rel_path, outcome);
+                report.warnings.extend(record_outcome(
+                    &mut db,
+                    &mut ledger,
+                    &mut manifest_map,
+                    &cache_dir,
+                    &rel_path,
+                    outcome,
+                ));
             }
             // A typed data table ships raw as well (ADR-2132): one that does not cook stays out of the pak
             // and its load in the game reports the same issues, so the cook goes on with a warning.
@@ -419,32 +471,21 @@ pub fn cook_project_cancellable(
             incremental,
         ) {
             Ok(outcome) => {
-                if outcome.empty {
-                    // A layer file with no heightfield or layer texture is not a terrain: drop any
-                    // stale entries for it and leave it uncooked.
-                    manifest_map.retain(|k, _| k != &rel_path && !k.starts_with(&format!("{rel_path}#")));
-                    if let Some(entry) = db.entries.remove(&rel_path) {
-                        remove_cached(&cache_dir, &entry.cooked_rel);
-                    }
-                    ledger.forget(&rel_path);
-                    report.warnings.push(format!(
-                        "terrain {rel_path}: no resolvable heightfield or layer texture; not cooked"
-                    ));
-                    continue;
-                }
-                if outcome.skipped {
-                    report.skipped += 1;
-                } else {
-                    report.cooked += 1;
+                // A layer file with nothing to cook is not a terrain: neither cooked nor skipped.
+                match (outcome.empty, outcome.skipped) {
+                    (true, _) => {}
+                    (false, true) => report.skipped += 1,
+                    (false, false) => report.cooked += 1,
                 }
                 report.warnings.extend(outcome.warnings.iter().cloned());
-                record_outcome(
+                report.warnings.extend(record_outcome(
                     &mut db,
                     &mut ledger,
                     &mut manifest_map,
+                    &cache_dir,
                     &rel_path,
                     CookOutcome::from(outcome),
-                );
+                ));
             }
             Err(e) => report.errors.push((rel_path, e.to_string())),
         }
@@ -453,11 +494,18 @@ pub fn cook_project_cancellable(
     // A stopped cook keeps what it cooked and skips the long passes after the sources (KI-ED-009).
     if report.cancelled || cancel.load(Ordering::Relaxed) {
         report.cancelled = true;
+        // Over a lost manifest there is nothing to add the cooked sources to: a manifest of only
+        // them would hide the others from every later cook of some sources. The set is dropped.
+        if manifest_lost {
+            report.elapsed_ms = started.elapsed().as_millis();
+            return Ok(report);
+        }
         ledger.save()?;
-        db.save(&options.project_root)?;
         AssetManifest::from_map(manifest_map)
             .write_to_cache(&cache_dir)
             .map_err(CookError::Manifest)?;
+        set.publish()?;
+        db.save(&options.project_root)?;
         report.elapsed_ms = started.elapsed().as_millis();
         return Ok(report);
     }
@@ -508,11 +556,8 @@ pub fn cook_project_cancellable(
             .push(format!("font subset report not written: {e}"));
     }
 
-    // The ledger before the database and the manifest: a cook killed in between leaves a
-    // ledger that only names outputs this cache holds, and the legacy adoption in
-    // `CookLedger::open` never sees a missing ledger again.
+    // The ledger and the manifest are published with the outputs they describe.
     ledger.save()?;
-    db.save(&options.project_root)?;
     AssetManifest::from_map(manifest_map)
         .write_to_cache(&cache_dir)
         .map_err(CookError::Manifest)?;
@@ -573,6 +618,10 @@ pub fn cook_project_cancellable(
             .push(format!("permutation manifest not written: {e}"));
     }
 
+    set.publish()?;
+    // The database lies outside the cache and follows the set: a cook killed in between leaves rows
+    // the next cook brings up to date from the published ledger and the sources.
+    db.save(&options.project_root)?;
     report.elapsed_ms = started.elapsed().as_millis();
     Ok(report)
 }
@@ -591,7 +640,10 @@ pub(crate) fn name_ends_with(name: &str, suffix: &str) -> bool {
 pub(crate) fn remove_cached(cache_dir: &Path, cooked_rel: &str) {
     match regia_core::project_path::resolve_write(cache_dir, cooked_rel) {
         Ok(path) => {
-            let _ = std::fs::remove_file(path);
+            // A plain name keeps the spelling of `cache_dir`, which is how a staged cook knows it.
+            let plain = Path::new(cooked_rel).components().count() == 1;
+            let path = if plain { cache_dir.join(cooked_rel) } else { path };
+            let _ = regia_asset::cook_set::remove(&path);
         }
         Err(e) => tracing::warn!(
             target: "regia_asset_pipeline",
@@ -643,7 +695,7 @@ fn content_bound(dir: &Path) -> Option<PathBuf> {
 
 /// `path` with its `.` and `..` segments folded by text, as Win32 opens it: a `..` after a folder that
 /// does not exist would otherwise hide from a check that walks to the deepest existing ancestor.
-fn lexically_clean(path: &Path) -> PathBuf {
+pub(crate) fn lexically_clean(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in path.components() {
@@ -745,14 +797,15 @@ pub(crate) fn inside_dir(dir: &Path, name: &str) -> Option<String> {
 /// (a cook killed mid-write before writes were atomic): it is reported as a warning and rebuilt
 /// by this cook, which records every source again, instead of failing every cook after it.
 /// The distinct forward define sets of every cooked material graph in `db` (instances carry
-/// their parent's compiled code, so they count by what they compiled to). A graph whose cooked
-/// file cannot be read adds a warning and is left out.
+/// their parent's compiled code, so they count by what they compiled to; a version 2 payload
+/// counts by the permutation it draws). A graph whose cooked file cannot be read adds a warning
+/// and is left out.
 fn cooked_graph_permutations(
     db: &AssetDatabase,
     cache_dir: &Path,
     warnings: &mut Vec<String>,
 ) -> Vec<Vec<String>> {
-    let mut sets = std::collections::BTreeSet::new();
+    let mut graphs = Vec::new();
     for (path, entry) in &db.entries {
         if !(name_ends_with(path, ".matgraph.ron")
             || name_ends_with(path, ".matinst.ron")
@@ -760,25 +813,74 @@ fn cooked_graph_permutations(
         {
             continue;
         }
-        let graph = std::fs::read(cache_dir.join(&entry.cooked_rel))
+        let graph = regia_asset::cook_set::read(&cache_dir.join(&entry.cooked_rel))
             .map_err(|e| e.to_string())
             .and_then(|bytes| {
                 let (_, payload) = regia_asset::decode_cooked_file(&bytes).map_err(|e| e.to_string())?;
                 regia_matgraph::CookedMaterialGraph::from_postcard(payload).map_err(|e| e.to_string())
             });
         match graph {
-            Ok(g) => {
-                sets.insert(regia_render::graph_permutation_defines(
-                    g.vertex_wgsl.is_some(),
-                    g.uses_uv1,
-                ));
-            }
+            Ok(graph) => graphs.push(graph),
             Err(e) => warnings.push(format!(
                 "{path}: permutation count skipped, cooked graph unreadable: {e}"
             )),
         }
     }
+    graph_define_sets(&graphs)
+}
+
+/// The distinct forward define sets of the cooked `graphs`: what each one draws. A version 2
+/// payload is drawn as its selected level's permutation, so that permutation's vertex stage and
+/// second UV read count, not the top-level compile's.
+fn graph_define_sets(graphs: &[regia_matgraph::CookedMaterialGraph]) -> Vec<Vec<String>> {
+    let mut sets = BTreeSet::new();
+    for graph in graphs {
+        let code = graph.active_code();
+        sets.insert(regia_render::graph_permutation_defines(
+            code.vertex.is_some(),
+            code.uv1,
+        ));
+    }
     sets.into_iter().collect()
+}
+
+/// The manifest rows for a cook of some sources only, which writes back what it read plus its own.
+/// Over an unreadable manifest, or a missing one while the cache holds a cook (cooked files or a
+/// ledger), that would publish a manifest listing next to nothing: an error that names the full
+/// cook. A cache with neither is a project that was never cooked. `own` are the ids of files the
+/// caller wrote itself.
+pub(crate) fn read_known_manifest(
+    cache_dir: &Path,
+    own: &BTreeSet<AssetId>,
+) -> Result<BTreeMap<String, ManifestEntry>, CookError> {
+    let lost = |why: String| {
+        CookError::Manifest(regia_asset::ManifestError::Io(std::io::Error::other(format!(
+            "cache manifest {} {why}; run a full cook (`regia cook`) to rebuild it",
+            cache_dir.join("asset_manifest.bin").display()
+        ))))
+    };
+    match AssetManifest::read_from_cache(cache_dir) {
+        Ok(Some(manifest)) => Ok(manifest
+            .entries
+            .into_iter()
+            .map(|e| (e.path.clone(), e))
+            .collect()),
+        Err(error) => Err(lost(format!("is damaged ({error})"))),
+        Ok(None) => {
+            let own: BTreeSet<_> = own
+                .iter()
+                .map(|id| std::ffi::OsString::from(cooked_file_name(*id)))
+                .collect();
+            let cooked = regia_asset::cook_set::names(cache_dir)?.into_iter().any(|name| {
+                name == crate::cook_ledger::LEDGER_FILE
+                    || Path::new(&name).extension().is_some_and(|ext| ext == "fckd") && !own.contains(&name)
+            });
+            if cooked {
+                return Err(lost("is missing beside cooked files".into()));
+            }
+            Ok(BTreeMap::new())
+        }
+    }
 }
 
 pub(crate) fn read_manifest_map(
@@ -937,25 +1039,55 @@ fn glb_json_chunk(path: &Path) -> Option<Vec<u8>> {
 /// The files a `.gltf` or `.glb` references by relative URI (external buffers and images; empty
 /// for anything else or an unreadable file).
 fn gltf_uri_inputs_of(gltf_path: &Path, images_only: bool) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    {
-        let ext = gltf_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let is_glb = ext.eq_ignore_ascii_case("glb");
-        if !is_glb && !ext.eq_ignore_ascii_case("gltf") {
-            return out;
-        }
-        let Some(dir) = gltf_path.parent() else { return out };
-        let read = if is_glb {
-            glb_json_chunk(gltf_path)
-        } else {
-            std::fs::read(gltf_path).ok()
-        };
-        let Some(bytes) = read else {
-            return out;
-        };
-        out.extend(gltf_uri_inputs_from_bytes(&bytes, Some(dir), images_only));
+    gltf_json(gltf_path).map_or_else(Vec::new, |bytes| {
+        gltf_uri_inputs_from_bytes(&bytes, gltf_path.parent(), images_only)
+    })
+}
+
+/// The JSON of a `.gltf` or `.glb` file, without a `.glb`'s binary chunk; `None` for anything else
+/// or an unreadable file.
+fn gltf_json(gltf_path: &Path) -> Option<Vec<u8>> {
+    let ext = gltf_path.extension().and_then(|e| e.to_str())?;
+    if ext.eq_ignore_ascii_case("glb") {
+        glb_json_chunk(gltf_path)
+    } else if ext.eq_ignore_ascii_case("gltf") {
+        std::fs::read(gltf_path).ok()
+    } else {
+        None
     }
-    out
+}
+
+/// The external images a `.gltf` or `.glb` uses as the base color of `MASK` materials, each with
+/// the cutoff its import derives (ADR-17182).
+pub(crate) fn gltf_mask_images_of(gltf_path: &Path) -> Vec<(PathBuf, f32)> {
+    let Some(dir) = gltf_path.parent() else {
+        return Vec::new();
+    };
+    // Most models have no such material: look for the enum value before parsing the document again.
+    let Some(bytes) = gltf_json(gltf_path).filter(|b| b.windows(6).any(|w| w == b"\"MASK\"")) else {
+        return Vec::new();
+    };
+    if crate::gltf_import::reject_hostile_glb_header(&bytes).is_err() {
+        return Vec::new();
+    }
+    let Ok((document, _)) = crate::gltf_import::checked_parse(&bytes) else {
+        return Vec::new();
+    };
+    let cutoffs = crate::gltf_import::mask_cutoffs_for_document(&document);
+    document
+        .images()
+        .filter_map(|image| {
+            let cutoff = cutoffs.get(&image.index())?.cutoff;
+            let gltf::image::Source::Uri { uri, .. } = image.source() else {
+                return None;
+            };
+            if uri.contains(':') {
+                return None;
+            }
+            let decoded = crate::gltf_import::decode_gltf_uri(uri).unwrap_or_else(|| uri.to_string());
+            Some((join_portable(dir, &decoded).ok()?, cutoff))
+        })
+        .collect()
 }
 
 /// The files a `.gltf` JSON or `.glb` binary references by relative URI (external buffers and
@@ -970,7 +1102,14 @@ fn gltf_uri_inputs_from_bytes(bytes: &[u8], dir: Option<&Path>, images_only: boo
     if crate::gltf_import::reject_hostile_glb_header(bytes).is_err() {
         return out;
     }
-    let Ok((doc, raw)) = crate::gltf_import::checked_parse(bytes) else {
+    let stripped;
+    let parse_bytes = if let Some(plain) = crate::splat_import::strip_splat_primitives(bytes) {
+        stripped = plain;
+        stripped.as_slice()
+    } else {
+        bytes
+    };
+    let Ok((doc, raw)) = crate::gltf_import::checked_parse(parse_bytes) else {
         return out;
     };
     // A fallback buffer's file is never read (`EXT_meshopt_compression`), so it is no input.
@@ -1024,6 +1163,9 @@ pub(crate) struct CookOutcome {
     pub(crate) cache_key: [u8; 32],
     pub(crate) cooked_rel: String,
     pub(crate) skipped: bool,
+    /// The source holds nothing to cook (a terrain layer file without a heightfield or a layer
+    /// texture): what an earlier cook made of it leaves the cooked set.
+    pub(crate) empty: bool,
     pub(crate) sub_manifest: Vec<ManifestEntry>,
 }
 
@@ -1039,6 +1181,7 @@ impl From<crate::terrain_cook::TerrainCookOutcome> for CookOutcome {
             cache_key: t.cache_key,
             cooked_rel: t.cooked_rel,
             skipped: t.skipped,
+            empty: t.empty,
             sub_manifest: t.sub_manifest,
         }
     }
@@ -1056,7 +1199,7 @@ fn drop_unproduced_sub_assets(
     rel_path: &str,
     outcome: &CookOutcome,
 ) {
-    if !SUB_ASSET_IMPORTERS.contains(&outcome.importer.as_str()) {
+    if !outcome.empty && !SUB_ASSET_IMPORTERS.contains(&outcome.importer.as_str()) {
         return;
     }
     let prefix = format!("{rel_path}#");
@@ -1079,7 +1222,7 @@ fn drop_unproduced_sub_assets(
 
 /// Whether the last cook's `rel_path#…` manifest rows all have their cooked file in the cache
 /// (`false` when there are none: nothing proves the outputs are there).
-fn sub_files_present(
+pub(crate) fn sub_files_present(
     manifest_map: &BTreeMap<String, ManifestEntry>,
     cache_dir: &Path,
     rel_path: &str,
@@ -1089,7 +1232,8 @@ fn sub_files_present(
         .range(prefix.clone()..)
         .take_while(|(key, _)| key.starts_with(&prefix))
         .peekable();
-    rows.peek().is_some() && rows.all(|(_, entry)| cache_dir.join(cooked_file_name(entry.id)).is_file())
+    rows.peek().is_some()
+        && rows.all(|(_, entry)| regia_asset::cook_set::is_file(&cache_dir.join(cooked_file_name(entry.id))))
 }
 
 /// Drops every database row and manifest row (primary and `#` sub rows) whose `assets/` source no
@@ -1159,14 +1303,30 @@ fn drop_deleted_sources(
 }
 
 /// Writes one cooked source's database row, its key in this platform's ledger and its manifest
-/// entries (primary plus sub-assets).
+/// entries (primary plus sub-assets). What the source no longer produces leaves the manifest and
+/// the cache: the sub-assets missing from the outcome, and everything of an empty one. Every cook
+/// (full, live, extension) records through here, so they agree on it.
+///
+/// Returns the warning of an empty outcome.
 pub(crate) fn record_outcome(
     db: &mut AssetDatabase,
     ledger: &mut CookLedger,
     manifest_map: &mut BTreeMap<String, ManifestEntry>,
+    cache_dir: &Path,
     rel_path: &str,
     outcome: CookOutcome,
-) {
+) -> Option<String> {
+    drop_unproduced_sub_assets(manifest_map, cache_dir, rel_path, &outcome);
+    if outcome.empty {
+        manifest_map.remove(rel_path);
+        if let Some(entry) = db.entries.remove(rel_path) {
+            remove_cached(cache_dir, &entry.cooked_rel);
+        }
+        ledger.forget(rel_path);
+        return Some(format!(
+            "terrain {rel_path}: no resolvable heightfield or layer texture; not cooked"
+        ));
+    }
     ledger.record(rel_path, outcome.cache_key);
     // A font ships as a raw file (`font_subset::stage_fonts`): its cooked bytes stay out of every pak.
     let in_manifest = outcome.importer != crate::font_subset::FONT_IMPORTER;
@@ -1186,7 +1346,7 @@ pub(crate) fn record_outcome(
     );
     if !in_manifest {
         manifest_map.remove(rel_path);
-        return;
+        return None;
     }
     // An opaque blob is listed only at its declared path (its one sub-manifest entry), never at the
     // descriptor's own path; a declared path the descriptor no longer names leaves with it.
@@ -1197,7 +1357,7 @@ pub(crate) fn record_outcome(
         for entry in outcome.sub_manifest {
             manifest_map.insert(entry.path.clone(), entry);
         }
-        return;
+        return None;
     }
     manifest_map.insert(
         rel_path.to_string(),
@@ -1229,6 +1389,7 @@ pub(crate) fn record_outcome(
     for sub in outcome.sub_manifest {
         manifest_map.insert(sub.path.clone(), sub);
     }
+    None
 }
 
 /// Packed importer version. glTF and `.material.ron` are at least 1.2.0 because their
@@ -1254,6 +1415,14 @@ pub(crate) fn record_outcome(
 const ANDROID_ASTC_REVISION: &str = "astc-2";
 
 /// glTF importer version packed into cooked cache keys and the source-lint decode cache.
+/// 1.20.0: `extras.regia_weathering` and `extras.regia_bent_normal` reach the cooked material
+/// (ADR-16670).
+/// 1.19.0: cooked mesh v4 with the optional `stream_curvature` block at its end (ADR-16822), and
+/// a `MASK` material's cutoff gives its base color image coverage-preserving mips (ADR-17182).
+/// 1.18.0: cooked mesh v4 with the `stream_uv1` block (ADR-16579) and then the `_DEFORM` weight
+/// block (ADR-15400) in one layout (ADR-16983); numbered past 1.17.0 so a cache that holds a v4
+/// mesh with only one of the two blocks recooks.
+/// 1.17.0: `extras.real_size_mm` reaches `MaterialAssetRon::real_size_mm` (ADR-15974).
 /// 1.16.0: every glTF writes the read-only `prefab/model` sub-asset (ADR-12509 (5)); numbered past
 /// 1.15.0 so either cache recooks.
 /// 1.15.0: the `model` sub-asset is cooked model version 2, with the node table (ADR-13214).
@@ -1262,7 +1431,7 @@ const ANDROID_ASTC_REVISION: &str = "astc-2";
 /// 1.14.1 heightfield opt-in (ADR-8143) in one importer (ADR-8574); older notes below.
 #[must_use]
 pub fn gltf_importer_version() -> u32 {
-    pack_importer_version(1, 16, 0)
+    pack_importer_version(1, 20, 0)
 }
 
 pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
@@ -1272,6 +1441,13 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
             .and_then(|n| n.to_str())
             .is_some_and(|n| crate::cook::name_ends_with(n, ".material.ron"));
     if matches!(ext, "glb" | "gltf") {
+        // 1.20.0: `extras.regia_weathering` and `extras.regia_bent_normal` reach the cooked material
+        //   (ADR-16670).
+        // 1.19.0: the `stream_curvature` block of cooked mesh v4 (ADR-16822), and coverage-preserving
+        //   mips from a `MASK` material's cutoff (ADR-17182).
+        // 1.18.0: cooked mesh v4, the `stream_uv1` block (ADR-16579) and then the `_DEFORM` weight
+        //   block (ADR-15400), one layout (ADR-16983).
+        // 1.17.0: `extras.real_size_mm` (ADR-15974).
         // 1.16.0: the read-only `prefab/model` sub-asset beside `model` (ADR-12509 (5)).
         // 1.15.0: the `model` sub-asset carries the node table (cooked model v2, ADR-13214).
         // 1.14.3: float/integer texture-transform baking into UV0 (ADR-8056; numbered past 1.14.2
@@ -1296,7 +1472,10 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
         // tangents (look-r2) on top of 1.4.0's `model` sub-asset (cooked-runtime) and 1.3.0's
         // Toksvig ORM mips (spec-aa).
         gltf_importer_version()
-    } else if matches!(ext, "fbx" | "obj" | "ply" | "stl") {
+    } else if ext == "ply" {
+        // Plain 3DGS properties select the typed splat payload.
+        pack_importer_version(1, 5, 0)
+    } else if matches!(ext, "fbx" | "obj" | "stl") {
         // The FBX (ADR-1602) and OBJ importers convert to glTF and run the glTF importer, so
         // their outputs follow glTF 1.11.0's; bump them when either side changes. 1.10.0 and 1.13.0
         // read extensions neither converter writes, and so did 1.12.0's extras; 1.1.0 is the
@@ -1306,9 +1485,13 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
         // 1.2.1: follow glTF's corrected authored LOD defaults (ADR-7869).
         // 1.3.0: the `model` sub-asset carries the node table (cooked model v2, ADR-13214).
         // 1.4.0: the read-only `prefab/model` sub-asset (glTF 1.16.0, ADR-12509 (5)).
-        pack_importer_version(1, 4, 0)
+        // 1.5.0: a `MASK` material's coverage-preserving mips (glTF 1.17.0, ADR-17182).
+        pack_importer_version(1, 5, 0)
     } else if ext == "psd" {
         // ADR-3244: the PSD importer's first version.
+        pack_importer_version(1, 0, 0)
+    } else if ext == "spz" {
+        // ADR-16762: the SPZ splat importer's first version.
         pack_importer_version(1, 0, 0)
     } else if ext == "bvh" {
         // Recompute BVH rotation keys using the relative quaternion angle.
@@ -1319,7 +1502,8 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
         // 1.0.1: follow glTF's corrected authored LOD defaults (ADR-7869).
         // 1.1.0: the `model` sub-asset carries the node table (cooked model v2, ADR-13214).
         // 1.2.0: the read-only `prefab/model` sub-asset (glTF 1.16.0, ADR-12509 (5)).
-        pack_importer_version(1, 2, 0)
+        // 1.3.0: a `MASK` material's coverage-preserving mips (glTF 1.17.0, ADR-17182).
+        pack_importer_version(1, 3, 0)
     } else if material_ron {
         // 1.5.0: the cooked header lists the asset ids the material's texture slots name
         // (texture-set materials, ADR-3320), so a pak's chunking pulls the maps in. 1.4.0:
@@ -1342,6 +1526,11 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
     {
         // 1.1.0: cooked tilemap payload v2 writes every tile def's `scene` (ADR-12509); an LDtk
         // cache keys only its source files, so this version makes it re-cook.
+        // 1.2.0: cooked tilemap payload v3 writes the tileset properties; the loader refuses v2.
+        pack_importer_version(1, 2, 0)
+    } else if ext == "ron" && crate::motiondb_cook::is_motiondb(source) {
+        // 1.1.0: the cook reads the per-clip custom features (`motiondb-cooked` v5, ADR-15976); a
+        // cached database was cooked without them.
         pack_importer_version(1, 1, 0)
     } else if ext == "dds" || crate::audio_cook::is_audio_extension(ext) {
         // ADR-1855: DDS pass-through/decode and loudness at import, first versions; TGA and BMP
@@ -1364,8 +1553,23 @@ pub(crate) fn cook_one(
     incremental: bool,
     inputs: &mut CookInputs,
 ) -> Result<CookOutcome, CookError> {
-    // The full cook stops before its loop on a bad rules file; the live and extension cooks
-    // reach every source through here, and `resolve_for_cook` reads a bad file as "no rules".
+    // The full cook stops before its loop on a bad table or rules file; the live and extension cooks
+    // reach every source through here, and what does not parse would read as "not set" below.
+    if let Some(err) = inputs
+        .texture_policy_error()
+        .or_else(|| inputs.texture_quality_error())
+        .or_else(|| inputs.diet_error())
+    {
+        let at = if err.contains("Regia.toml") {
+            ""
+        } else {
+            "Regia.toml: "
+        };
+        return Err(CookError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{at}{err}"),
+        )));
+    }
     if let Some(err) = inputs.import_rules_error() {
         return Err(CookError::ImportRules(format!(
             "{}: {err}",
@@ -1416,8 +1620,23 @@ pub(crate) fn cook_one(
         revision: &revision,
     };
     // The source's hash: from its stamp when the file is unchanged (no read), else read once.
-    let (source_hash, read) = inputs.hash_file(source)?;
-    let skippable = crate::cook_inputs::skippable(&ext);
+    let (mut source_hash, mut read) = inputs.hash_file(source)?;
+    // Plain captures read only their source and metadata; mesh PLY conversion also uses model inputs.
+    let splat_source = if ext == "ply" {
+        if read.is_none() {
+            let (hash, bytes) = inputs.hash_file_fresh(source)?;
+            source_hash = hash;
+            read = Some(bytes);
+        }
+        match read.as_deref() {
+            Some(bytes) => crate::ply_import::gaussian::is_gaussian_ply(bytes)
+                .map_err(|e| CookError::Import(ImportError::Ply(e)))?,
+            None => false,
+        }
+    } else {
+        false
+    };
+    let skippable = crate::cook_inputs::skippable(&ext) || splat_source;
     if incremental && skippable {
         let sidecars = inputs.recorded_sidecars(rel_path);
         if let Some(key) = inputs.input_key(&src, &source_hash, &sidecars)
@@ -1466,11 +1685,8 @@ pub(crate) fn cook_one(
         Vec::new()
     };
     let before = inputs.side_inputs(&project_root, &ext, &sidecars);
-    // A PNG's own `.meta` is read by its import; a glTF rewrites its own on every import.
-    let own_meta = (skippable && !matches!(ext.as_str(), "gltf" | "glb")).then(|| meta_path_for(source));
-    let meta_before = own_meta
-        .as_ref()
-        .and_then(|meta| inputs.hash_file(meta).ok().map(|(hash, _)| hash));
+    // The source's own `.meta` is read by its import too.
+    let meta_before = skippable.then(|| own_meta_state(source, &ext, inputs)).flatten();
     // The import re-reads the rules file; the key hashes the snapshot taken when the cook opened.
     let rules_before = skippable && inputs.import_rules_unchanged();
     let outcome = match crate::import_rules::with_cook_project(&project_root, || {
@@ -1492,15 +1708,22 @@ pub(crate) fn cook_one(
             return Err(e);
         }
     };
+    #[cfg(test)]
+    if let Some(edit) = EDIT_DURING_IMPORT.take() {
+        edit();
+    }
     if skippable {
         // Keyed on the state the cook left (it may have written the `.meta`).
         // Not recorded (imported next time): an input edited while the import ran, or a glTF
         // URI the sidecar list cannot follow.
-        let meta_after = own_meta
-            .as_ref()
-            .and_then(|meta| inputs.hash_file(meta).ok().map(|(hash, _)| hash));
+        let meta_unchanged = match (&meta_before, own_meta_state(source, &ext, inputs)) {
+            (Some(before), after) => after.as_ref() == Some(before),
+            // The import created the glTF's `.meta`, without settings: any there now are an edit.
+            (None, Some(OwnMeta::Gltf(after))) => *after == MetaSidecar::new(&after.importer, after.id),
+            (None, _) => true,
+        };
         let unchanged = inputs.side_inputs(&project_root, &ext, &sidecars) == before
-            && (meta_before.is_none() || meta_after == meta_before)
+            && meta_unchanged
             && rules_before
             && inputs.import_rules_unchanged();
         let key = if unchanged && gltf_uris_covered(source, &ext) {
@@ -1512,6 +1735,34 @@ pub(crate) fn cook_one(
         crate::cook_cache::publish_for(inputs, &src, &source_hash, &outcome, cache_dir, false);
     }
     Ok(outcome)
+}
+
+/// What a source's own `.meta` says to its import ([`own_meta_state`]).
+#[derive(PartialEq)]
+enum OwnMeta {
+    /// The hash of the file.
+    File([u8; 32]),
+    /// A glTF's, without its sub-asset list: its import writes that into the file itself.
+    Gltf(Box<MetaSidecar>),
+}
+
+/// The state of `source`'s own `.meta`, compared before and after its import to find an edit made
+/// while it ran. `None` when there is no readable one.
+fn own_meta_state(source: &Path, ext: &str, inputs: &mut CookInputs) -> Option<OwnMeta> {
+    let path = meta_path_for(source);
+    if matches!(ext, "gltf" | "glb") {
+        let mut meta = MetaSidecar::from_ron(&std::fs::read(path).ok()?).ok()?;
+        meta.sub_assets.clear();
+        return Some(OwnMeta::Gltf(Box::new(meta)));
+    }
+    inputs.hash_file(&path).ok().map(|(hash, _)| OwnMeta::File(hash))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once at the end of the next import on this thread, before its inputs are hashed again:
+    /// an edit that lands while the import runs.
+    static EDIT_DURING_IMPORT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether every file a glTF reads by URI is in its sidecar list ([`gltf_sidecars_of`]), so
@@ -1529,7 +1780,14 @@ pub(crate) fn gltf_uris_covered(source: &Path, ext: &str) -> bool {
     if crate::gltf_import::reject_hostile_glb_header(&bytes).is_err() {
         return false;
     }
-    let Ok((doc, raw)) = crate::gltf_import::checked_parse(&bytes) else {
+    let stripped;
+    let parse_bytes = if let Some(plain) = crate::splat_import::strip_splat_primitives(&bytes) {
+        stripped = plain;
+        stripped.as_slice()
+    } else {
+        &bytes
+    };
+    let Ok((doc, raw)) = crate::gltf_import::checked_parse(parse_bytes) else {
         return false;
     };
     let Some(dir) = source.parent() else {
@@ -1585,6 +1843,7 @@ fn cook_imported(
         "ron" if regia_asset::opaque_blob::is_opaque_blob(source) => {
             cook_opaque_blob(source, bytes, project_root)?
         }
+        "ron" if regia_asset::groom::is_groom_file(source) => cook_groom(source, bytes)?,
         "ron" | "csv" if crate::data_cook::is_data_table(source) => {
             let cooked = crate::data_cook::cook_table(source, bytes, project_root)?;
             dependencies = cooked.dependencies;
@@ -1648,6 +1907,7 @@ fn cook_imported(
             platform,
         )?,
         "psd" => cook_psd(source, bytes, platform)?,
+        "spz" => cook_spz(source, bytes)?,
         #[cfg(feature = "usd_import")]
         "usd" | "usda" | "usdc" | "usdz" => cook_usd(
             source,
@@ -1912,6 +2172,18 @@ fn cook_imported(
                 vec![],
             )
         }
+        // Spring-bone setups (`.spring.ron` v1/v2, ADR-15980): validated and cooked as canonical v2 RON.
+        "ron" if crate::spring_cook::is_spring_ron(source) => {
+            let (id, settings_hash, payload) = crate::spring_cook::cook_spring_ron(source, bytes)?;
+            (
+                crate::spring_cook::SPRING_IMPORTER.to_string(),
+                settings_hash,
+                id,
+                crate::spring_cook::SPRING_TYPE_PATH.to_string(),
+                payload,
+                vec![],
+            )
+        }
         other => {
             return Err(CookError::UnsupportedExtension(other.to_string()));
         }
@@ -1933,7 +2205,10 @@ fn cook_imported(
     let cooked_rel = cooked_file_name(primary_id);
     // This platform's ledger, not the shared database row: another platform may have cooked
     // these bytes since this cache was written (ADR-875).
-    if incremental && ledger.is_current(rel_path, &cache_key) && cache_dir.join(&cooked_rel).is_file() {
+    if incremental
+        && ledger.is_current(rel_path, &cache_key)
+        && regia_asset::cook_set::is_file(&cache_dir.join(&cooked_rel))
+    {
         let embeds_material = matches!(
             importer.as_str(),
             "gltf" | "fbx" | "obj" | "ply" | "stl" | "usd" | "material_ron"
@@ -1949,6 +2224,7 @@ fn cook_imported(
                 cache_key,
                 cooked_rel,
                 skipped: true,
+                empty: false,
                 sub_manifest,
             });
         }
@@ -1992,6 +2268,7 @@ fn cook_imported(
         cache_key,
         cooked_rel,
         skipped: false,
+        empty: false,
         sub_manifest,
     })
 }
@@ -2053,8 +2330,7 @@ fn material_outputs_current(source: &Path, cache_dir: &Path, primary_id: AssetId
 }
 
 fn cooked_material_is_current(cache_dir: &Path, id: AssetId) -> bool {
-    let path = cache_dir.join(cooked_file_name(id));
-    match std::fs::read(&path) {
+    match regia_asset::cook_set::read(&cache_dir.join(cooked_file_name(id))) {
         Ok(bytes) => load_material_bytes(&bytes).is_ok(),
         Err(_) => false,
     }
@@ -2117,6 +2393,23 @@ fn cook_gltf_once(
     }
     let source_bytes = std::fs::read(source)?;
     let resolved = resolved_meta_settings(&meta, project_root, rel_path, "gltf");
+    if crate::splat_import::is_gaussian_gltf(&source_bytes) {
+        let import =
+            crate::splat_import::import_gaussian_gltf(&source_bytes, source.parent(), resolved.as_deref())
+                .map_err(CookError::Import)?;
+        // The buffers beside a `.gltf` and the settings change the splats, not the source hash.
+        let settings_hash = gltf_inputs_digest(source, resolved.as_deref())
+            .unwrap_or_else(|| *blake3::hash(b"gltf;splats").as_bytes());
+        let payload = splat_payload(rel_path, &import)?;
+        return Ok((
+            "gltf".into(),
+            settings_hash,
+            meta.id,
+            regia_asset::gaussian_splats::SPLAT_TYPE_PATH.into(),
+            payload,
+            vec![],
+        ));
+    }
     // Authored LOD screen sizes: the `_LODn` nodes' extras, then the project's class table
     // (`lod_classes.toml`, ADR-260). `cook_project` reports the table's own problems once.
     let (lod_table, _) = crate::lod_classes::LodClassTable::load(project_root);
@@ -2277,7 +2570,7 @@ fn cook_gltf_once(
     }
 
     // -- Mesh and animation sub-assets, prepared above ---
-    write_gltf_sub_assets(cache_dir, importer_version, &imported)?;
+    write_gltf_sub_assets(cache_dir, rel_path, importer_version, &imported)?;
     let anim_sub = anim.write(cache_dir)?;
     sub_manifest.extend(anim_sub.manifest);
     meta_entries.extend(anim_sub.meta);
@@ -2477,6 +2770,33 @@ fn cook_ply(
     let meta = load_converted_meta(source, "ply")?;
     let settings = crate::ply_import::PlyImportSettings::try_from_meta_string(meta.settings.as_deref())
         .map_err(|e| CookError::Import(ImportError::Ply(e)))?;
+    if crate::ply_import::gaussian::is_gaussian_ply(bytes)
+        .map_err(|e| CookError::Import(ImportError::Ply(e)))?
+    {
+        if settings.scale != 1.0 || settings.up_axis != crate::mesh_convert::UpAxis::Y {
+            return Err(CookError::Import(ImportError::Ply(
+                crate::ply_import::PlyError::Settings(
+                    "3DGS PLY requires source world axes and scale 1; transform the capture before import"
+                        .into(),
+                ),
+            )));
+        }
+        let asset = crate::ply_import::gaussian::import_gaussian_ply(bytes)
+            .map_err(|e| CookError::Import(ImportError::Ply(e)))?;
+        let payload = asset.encode().map_err(|e| {
+            CookError::Import(ImportError::Ply(crate::ply_import::PlyError::Parse(
+                e.to_string(),
+            )))
+        })?;
+        return Ok((
+            "ply".into(),
+            *blake3::hash(bytes).as_bytes(),
+            meta.id,
+            regia_asset::gaussian_splats::SPLAT_TYPE_PATH.into(),
+            payload,
+            vec![],
+        ));
+    }
     let conversion = crate::ply_import::convert_ply_to_glb(bytes, &settings)
         .map_err(|e| CookError::Import(ImportError::Ply(e)))?;
     let mut hasher = blake3::Hasher::new();
@@ -2530,6 +2850,36 @@ fn cook_stl(
         &meta,
         &conversion.glb,
     )
+}
+
+/// Cooks an `.spz` splat capture into the payload a 3DGS PLY cooks to.
+fn cook_spz(source: &Path, bytes: &[u8]) -> ImportedCook {
+    let meta = load_converted_meta(source, "spz")?;
+    let import = crate::splat_import::check_no_settings(meta.settings.as_deref())
+        .and_then(|()| crate::splat_import::import_spz(bytes))
+        .map_err(|e| CookError::Import(ImportError::Splat(e)))?;
+    let payload = splat_payload(&source.to_string_lossy(), &import)?;
+    Ok((
+        "spz".into(),
+        *blake3::hash(bytes).as_bytes(),
+        meta.id,
+        regia_asset::gaussian_splats::SPLAT_TYPE_PATH.into(),
+        payload,
+        vec![],
+    ))
+}
+
+/// The cooked bytes of an imported capture; logs what the importer left out.
+fn splat_payload(name: &str, import: &crate::splat_import::SplatImport) -> Result<Vec<u8>, CookError> {
+    for warning in &import.info.warnings {
+        tracing::warn!(target: "regia_asset_pipeline", source = name, "{warning}");
+    }
+    import.asset.encode().map_err(|e| {
+        CookError::Import(ImportError::Splat(crate::splat_import::SplatSourceError {
+            code: "splat_limit",
+            message: e.to_string(),
+        }))
+    })
 }
 
 /// Cooks a `.psd` (pure Rust, `psd_import`) as a `.png` is cooked: decode to RGBA8, then the
@@ -2624,7 +2974,8 @@ fn cook_usd(
 
 /// Cooks a `.bvh` motion-capture file (ADR-2532): its skeleton is the primary output, its clip is the
 /// `clip/<name>` sub-asset, and with a `retarget` setting the clip retargeted to the named project
-/// skeleton is `retarget/<name>` (that skeleton's copy: `retarget/skeleton/<joint>`).
+/// skeleton is `retarget/<name>` (that skeleton's copy: `retarget/skeleton/<joint>`), under the saved
+/// `.retarget.ron` setup when the setting names one.
 fn cook_bvh(
     source: &Path,
     bytes: &[u8],
@@ -2658,43 +3009,27 @@ fn cook_bvh(
     // The retarget target is read at cook time, so its bytes are an input.
     let mut retargeted = None;
     if let Some(retarget) = &settings.retarget {
-        // The target is a project file (ADR-5869): an absolute path or a `..` out of the project
-        // read any host glTF into the cook.
-        let target_path =
-            join_bounded(project_root, &retarget.target, Some(project_root)).map_err(|why| {
-                bvh_err(crate::bvh_import::BvhError::Retarget(format!(
-                    "target {:?}: {why}",
-                    retarget.target
-                )))
-            })?;
-        let target_bytes = std::fs::read(&target_path).map_err(|e| {
-            bvh_err(crate::bvh_import::BvhError::Retarget(format!(
-                "cannot read target {:?}: {e}",
-                retarget.target
-            )))
-        })?;
+        let (target_skeleton, target_hash) =
+            crate::bvh_import::read_target(project_root, retarget).map_err(bvh_err)?;
         hasher.update(b";target=");
-        hasher.update(blake3::hash(&target_bytes).as_bytes());
-        let anim = import_gltf_animation_with_base(
-            &target_bytes,
-            target_path.parent(),
-            &GltfAnimSettings::default(),
-        )
-        .map_err(|e| {
-            bvh_err(crate::bvh_import::BvhError::Retarget(format!(
-                "target {:?}: {e}",
-                retarget.target
-            )))
-        })?;
-        let skin = anim.skins.into_iter().nth(retarget.skin).ok_or_else(|| {
-            bvh_err(crate::bvh_import::BvhError::Retarget(format!(
-                "target {:?} has no skin {}",
-                retarget.target, retarget.skin
-            )))
-        })?;
-        let clip = crate::bvh_import::retarget_import(&import, &skin.skeleton, &retarget.bone_map)
-            .map_err(bvh_err)?;
-        retargeted = Some((skin.skeleton, clip));
+        hasher.update(&target_hash);
+        let clip = match &retarget.setup {
+            // The setup is read at cook time too: its bytes are an input, its path is in the settings.
+            Some(path) => {
+                let setup = crate::bvh_import::SetupFile::read(project_root, path).map_err(bvh_err)?;
+                hasher.update(b";setup=");
+                hasher.update(&setup.hash);
+                crate::bvh_import::retarget_import_with_setup(
+                    &import,
+                    &target_skeleton,
+                    &setup,
+                    &retarget.bone_map,
+                )
+            }
+            None => crate::bvh_import::retarget_import(&import, &target_skeleton, &retarget.bone_map),
+        }
+        .map_err(bvh_err)?;
+        retargeted = Some((target_skeleton, clip));
     }
     let settings_hash = *hasher.finalize().as_bytes();
 
@@ -2853,13 +3188,16 @@ fn cook_converted_glb(src: ConvertedSource<'_>, meta: &MetaSidecar, glb: &[u8]) 
     let clip_options = ClipCookOptions::from_settings(
         &crate::gltf_settings::GltfImporterSettings::from_meta_string(resolved.as_deref()),
     );
-    let settings_hash = with_contact_curves_term(
-        with_lossless_clips_term(
-            *hasher.finalize().as_bytes(),
-            clip_options.lossless,
-            &clip_options.names,
+    let settings_hash = with_bone_naming_term(
+        with_contact_curves_term(
+            with_lossless_clips_term(
+                *hasher.finalize().as_bytes(),
+                clip_options.lossless,
+                &clip_options.names,
+            ),
+            clip_options.contact_curves.as_ref(),
         ),
-        clip_options.contact_curves.as_ref(),
+        &clip_options.bone_naming,
     );
     let imported = crate::gltf_import::import_gltf_converted(
         glb,
@@ -2974,7 +3312,7 @@ fn cook_converted_glb(src: ConvertedSource<'_>, meta: &MetaSidecar, glb: &[u8]) 
         }
     }
 
-    write_gltf_sub_assets(cache_dir, importer_version, &imported)?;
+    write_gltf_sub_assets(cache_dir, rel_path, importer_version, &imported)?;
     let anim_sub = anim.write(cache_dir)?;
     sub_manifest.extend(anim_sub.manifest);
     meta_entries.extend(anim_sub.meta);
@@ -3015,6 +3353,8 @@ struct ClipCookOptions {
     names: Vec<String>,
     /// `contact_curves` (ADR-8308).
     contact_curves: Option<regia_animation::foot_ik::contact::ContactCurveSettings>,
+    /// `bone_naming` (ADR-16886).
+    bone_naming: String,
 }
 
 impl ClipCookOptions {
@@ -3023,8 +3363,29 @@ impl ClipCookOptions {
             lossless: settings.lossless_clips,
             names: settings.lossless_clip_names.clone(),
             contact_curves: settings.contact_curves.clone(),
+            bone_naming: settings.bone_naming.clone(),
         }
     }
+}
+
+/// The feet a named convention finds, for `contact_curves` that name none (ADR-16886). Feet named in
+/// the settings, `auto` and a skeleton without both feet leave the settings as they are: the
+/// labeler then looks for the feet by the name rules.
+fn contact_curves_with_named_feet(
+    settings: &regia_animation::foot_ik::contact::ContactCurveSettings,
+    skeleton: &regia_animation::Skeleton,
+    naming: regia_animation::bone_naming::NamingChoice,
+) -> regia_animation::foot_ik::contact::ContactCurveSettings {
+    use regia_animation::retarget::HumanoidBone;
+    let mut settings = settings.clone();
+    if settings.feet.is_empty() && naming != regia_animation::bone_naming::NamingChoice::Auto {
+        let map = regia_animation::bone_naming::map_skeleton(skeleton, naming);
+        let foot = |bone: HumanoidBone| map.profile.roles.get(bone.name()).cloned();
+        if let (Some(left), Some(right)) = (foot(HumanoidBone::LeftFoot), foot(HumanoidBone::RightFoot)) {
+            settings.feet = vec![left, right];
+        }
+    }
+    settings
 }
 
 /// True when `clip_name` cooks lossless: the source-wide switch, or a name in the list.
@@ -3065,6 +3426,19 @@ fn with_contact_curves_term(
     hasher.update(&settings_hash);
     hasher.update(b";clips=contact_curves:");
     hasher.update(format!("{settings:?}").as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// `settings_hash` with the `bone_naming` term (ADR-16886) mixed in when a convention is named, for
+/// the same sources: a source on `auto` keeps its cache key.
+fn with_bone_naming_term(settings_hash: [u8; 32], bone_naming: &str) -> [u8; 32] {
+    if bone_naming.is_empty() || bone_naming == regia_animation::bone_naming::BONE_NAMING_AUTO {
+        return settings_hash;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&settings_hash);
+    hasher.update(b";clips=bone_naming:");
+    hasher.update(bone_naming.as_bytes());
     *hasher.finalize().as_bytes()
 }
 
@@ -3187,9 +3561,10 @@ fn gltf_sub_asset_manifest(rel_path: &str, imported: &GltfImportResult) -> Vec<M
 
 /// Writes the glTF import's mesh, material and texture sub-assets ([`gltf_sub_asset_manifest`]
 /// lists them). Called once every check of the cook has passed, so a refused recook leaves the
-/// files of the previous cook as they were.
+/// files of the previous cook as they were. The import's own warnings reach the cook report here.
 fn write_gltf_sub_assets(
     cache_dir: &Path,
+    rel_path: &str,
     importer_version: u32,
     imported: &GltfImportResult,
 ) -> Result<(), CookError> {
@@ -3209,6 +3584,7 @@ fn write_gltf_sub_assets(
         write_atomic(&cache_dir.join(cooked_file_name(sub.id)), &file)?;
         crate::gltf_texture_share::written(sub.id);
     }
+    crate::subasset_remap::push_warnings(imported.warnings.iter().map(|w| format!("{rel_path}: {w}")));
     Ok(())
 }
 
@@ -3245,7 +3621,8 @@ struct AnimSubResult {
 ///
 /// `clips` carries the `.meta` clip settings: `lossless_clips` (ADR-7819) stores every clip as a
 /// lossless `Raw` body instead of the compressed one; `contact_curves` (ADR-8308) labels the feet
-/// of every skinned clip and stores the labels as `contact.<foot>` curves first.
+/// of every skinned clip and stores the labels as `contact.<foot>` curves first. An unknown
+/// `bone_naming` refuses the source (ADR-16886).
 fn prepare_gltf_animation(
     rel_path: &str,
     importer_version: u32,
@@ -3257,6 +3634,8 @@ fn prepare_gltf_animation(
 ) -> Result<PreparedAnim, CookError> {
     let lossless_clips = clips.lossless;
     let lossless_names = &clips.names;
+    let naming = regia_animation::bone_naming::NamingChoice::parse(&clips.bone_naming)
+        .map_err(|e| CookError::Animation(format!("{}: {e}", e.code())))?;
     let mut files = Vec::new();
     let mut manifest = Vec::new();
     let mut meta: Vec<SubAssetEntry> = Vec::new();
@@ -3320,9 +3699,13 @@ fn prepare_gltf_animation(
         });
 
         // AnimationClip sub-assets
+        let contacts = clips
+            .contact_curves
+            .as_ref()
+            .map(|settings| contact_curves_with_named_feet(settings, &skeleton, naming));
         for mut clip in skin.clips {
             crate::motiondb_cook::scan_clip_finite(&clip).map_err(|e| CookError::Animation(e.to_string()))?;
-            if let Some(contacts) = &clips.contact_curves {
+            if let Some(contacts) = &contacts {
                 cook_contact_curves(rel_path, &mut clip, &skeleton, contacts);
             }
             let clip_name = if clip.name.is_empty() {
@@ -3410,6 +3793,115 @@ fn prepare_gltf_animation(
     })
 }
 
+/// Material `hard_surface.parallax.height_map` targets discovered for the current cook pass
+/// (ADR-15974). When a 16-bit image is referenced as a material height map (and does not opt into
+/// a standalone `Heightfield` with `heightfield: Some(true)`), `cook_png` cooks it to a lossless
+/// `R16_UNORM` `CookedTexture` instead of squeezing to 8 bits or producing a terrain `Heightfield`.
+#[derive(Default)]
+struct MaterialHeightTargets {
+    ids: BTreeSet<AssetId>,
+    paths: BTreeSet<String>,
+}
+
+std::thread_local! {
+    static MATERIAL_HEIGHTS: std::cell::RefCell<Option<MaterialHeightTargets>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII scope installing [`MaterialHeightTargets`] for the active cook pass.
+pub(crate) struct MaterialHeightScope(Option<MaterialHeightTargets>);
+
+impl MaterialHeightScope {
+    /// Collect all `hard_surface.parallax.height_map` asset ids and normalized paths from every
+    /// `.material.ron` source in `sources`.
+    pub(crate) fn enter(sources: &[PathBuf]) -> Self {
+        let mut targets = MaterialHeightTargets::default();
+        for source in sources {
+            let is_mat = source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| name_ends_with(n, ".material.ron"));
+            if !is_mat {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(source) else {
+                continue;
+            };
+            let Ok(mat) = MaterialAssetRon::from_ron(&bytes) else {
+                continue;
+            };
+            let Some(slot) = mat
+                .hard_surface
+                .as_ref()
+                .and_then(|hs| hs.parallax.as_ref())
+                .and_then(|pom| pom.height_map.as_ref())
+            else {
+                continue;
+            };
+            match slot {
+                regia_asset::TextureSlot::Asset(id) => {
+                    targets.ids.insert(*id);
+                }
+                regia_asset::TextureSlot::Path(path) => {
+                    let norm = path.replace('\\', "/");
+                    let trimmed = norm.trim_start_matches("./");
+                    targets.paths.insert(trimmed.to_string());
+                    if !trimmed.starts_with("assets/") {
+                        targets.paths.insert(format!("assets/{trimmed}"));
+                    }
+                }
+            }
+        }
+        Self(MATERIAL_HEIGHTS.with(|cell| cell.borrow_mut().replace(targets)))
+    }
+}
+
+impl Drop for MaterialHeightScope {
+    fn drop(&mut self) {
+        MATERIAL_HEIGHTS.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+/// Whether `id` or `rel_path` is referenced as a material `hard_surface.parallax.height_map` in
+/// the active cook pass.
+pub(crate) fn is_material_height_map(id: AssetId, rel_path: &str) -> bool {
+    MATERIAL_HEIGHTS.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(targets) = borrow.as_ref() else {
+            return false;
+        };
+        if targets.ids.contains(&id) {
+            return true;
+        }
+        let norm = rel_path.replace('\\', "/");
+        let stripped = norm.strip_prefix("assets/").unwrap_or(&norm);
+        targets.paths.contains(&norm) || targets.paths.contains(stripped)
+    })
+}
+
+/// Whether `source` (whose `.meta` may already hold its `AssetId`) is referenced as a material
+/// `height_map` in the active cook pass, for `CookInputs` cache-key invalidation.
+pub(crate) fn is_material_height_map_for_source(source: &Path, rel_path: &str) -> bool {
+    let meta_id = std::fs::read(regia_asset::meta_path_for(source))
+        .ok()
+        .and_then(|bytes| regia_asset::MetaSidecar::from_ron(&bytes).ok())
+        .map(|meta| meta.id);
+    if let Some(id) = meta_id
+        && is_material_height_map(id, rel_path)
+    {
+        return true;
+    }
+    MATERIAL_HEIGHTS.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(targets) = borrow.as_ref() else {
+            return false;
+        };
+        let norm = rel_path.replace('\\', "/");
+        let stripped = norm.strip_prefix("assets/").unwrap_or(&norm);
+        targets.paths.contains(&norm) || targets.paths.contains(stripped)
+    })
+}
+
 /// Cooks a standalone raster image (PNG; JPEG, TGA and BMP through the same path, ADR-1855):
 /// block-compressed with full mips by default, its usage from the file name
 /// ([`usage_from_file_name`]: a `_normal` map cooks BC5, an `_orm` map linear BC7), every choice
@@ -3427,8 +3919,13 @@ fn cook_png(
     let resolved = resolved_meta_settings(&meta, project_root, rel_path, ext);
     let settings = TextureImporterSettings::from_meta_string(resolved.as_deref());
     let usage = settings.usage_or(usage_from_file_name(source));
-    let settings_hash =
-        *blake3::hash(format!("{};auto={usage:?}", settings.fingerprint()).as_bytes()).as_bytes();
+    let is_mat_height = is_material_height_map(meta.id, rel_path);
+    let hash_input = if is_mat_height {
+        format!("{};auto={usage:?};mat_height16=true", settings.fingerprint())
+    } else {
+        format!("{};auto={usage:?}", settings.fingerprint())
+    };
+    let settings_hash = *blake3::hash(hash_input.as_bytes()).as_bytes();
     // Heightfields use 16-bit grayscale PNG; everything else is RGBA8. TGA and BMP have no magic
     // number the decoder can guess from, so they are decoded by extension.
     let raster = match ext {
@@ -3436,7 +3933,25 @@ fn cook_png(
         "bmp" => Some(image::ImageFormat::Bmp),
         _ => None,
     };
-    let (type_path, payload) = if raster.is_none()
+    // 16-bit material height maps cook to a lossless R16_UNORM CookedTexture instead of being
+    // squeezed through 8-bit RGBA8/BC4 or treated as a terrain Heightfield (ADR-15974).
+    let wants_height16_tex = raster.is_none()
+        && ((is_mat_height && settings.heightfield != Some(true))
+            || (settings.heightfield == Some(false)
+                && crate::texture_settings::texture_set_slot_from_file_name(source)
+                    == Some(crate::texture_settings::TextureSetSlot::Height)));
+    let (type_path, payload) = if wants_height16_tex && let Ok(hf) = crate::import_height16_source(bytes) {
+        let (w, h, samples) = settings.fit_r16(hf.width, hf.height, hf.samples);
+        let tex = crate::texture_compress::cook_texture_height16(w, h, &samples)
+            .map_err(|e| CookError::Import(ImportError::Image(e.to_string())))?;
+        let tex = settings
+            .apply_stream(tex)
+            .map_err(|e| CookError::Import(ImportError::Image(e.to_string())))?;
+        (
+            "regia_asset::CookedTexture".to_string(),
+            tex.to_postcard().map_err(CookError::Postcard)?,
+        )
+    } else if raster.is_none()
         && settings.heightfield != Some(false)
         && (settings.heightfield == Some(true) || import_png_height(bytes).is_ok())
     {
@@ -3512,16 +4027,23 @@ pub(crate) fn cook_rgba8_payload(
     let (width, height, rgba8) = settings.fit(img.width, img.height, img.rgba8);
     let img = regia_asset::CookedImage { width, height, rgba8 };
     // `compress: false` (or an image too small for a block) stays RGBA8.
+    let rdo_lambda = if settings.bc7_rdo() {
+        crate::bc7_rdo::BC7_RDO_DEFAULT_LAMBDA
+    } else {
+        0.0
+    };
     let cooked = settings.compress().then(|| {
-        crate::texture_compress::cook_texture_rgba8_coverage(
-            img.width,
-            img.height,
-            &img.rgba8,
-            usage,
-            platform,
-            settings.quality_or(crate::project_texture_quality::default_texture_quality()),
-            settings.coverage_cutoff(usage),
-        )
+        crate::bc7_rdo::with_bc7_rdo(rdo_lambda, || {
+            crate::texture_compress::cook_texture_rgba8_coverage(
+                img.width,
+                img.height,
+                &img.rgba8,
+                usage,
+                platform,
+                settings.quality_or(crate::project_texture_quality::default_texture_quality()),
+                settings.coverage_cutoff(usage),
+            )
+        })
     });
     match cooked {
         Some(Ok(tex)) => {
@@ -3583,6 +4105,8 @@ fn material_texture_deps(mat: &MaterialAssetRon) -> Vec<AssetId> {
     }
     push_slot(&mat.thin_film.as_ref().and_then(|f| f.factor_map.clone()));
     push_slot(&mat.thin_film.as_ref().and_then(|f| f.thickness_map.clone()));
+    push_slot(&mat.weathering.as_ref().and_then(|w| w.mask.clone()));
+    push_slot(&mat.bent_normal_map);
     // After `push_slot`: that closure holds `deps`, so these pushes stay outside it.
     for layer in &mat.layers {
         if let regia_asset::TextureSlot::Asset(id) = &layer.mask {
@@ -3779,6 +4303,26 @@ fn cook_opaque_blob(source: &Path, bytes: &[u8], project_root: &Path) -> Importe
     ))
 }
 
+/// `.groom.ron` (`docs/formats/groom.md`, ADR-15803): validated against the v1 schema and stored
+/// as canonical RON bytes so packaged builds read the groom from the cooked cache or pak and
+/// derive runtime GPU/simulation buffers at load.
+fn cook_groom(source: &Path, bytes: &[u8]) -> ImportedCook {
+    use regia_asset::groom::{GROOM_IMPORTER, GROOM_TYPE_PATH, GroomAsset};
+    let groom = GroomAsset::from_ron_bytes(bytes).map_err(|e| CookError::Groom(e.to_string()))?;
+    let canonical = groom.to_ron().map_err(|e| CookError::Groom(e.to_string()))?;
+    let meta = AssetDatabase::load_or_create_meta(source, GROOM_IMPORTER).map_err(CookError::Db)?;
+    let payload = canonical.into_bytes();
+    let settings_hash = *blake3::hash(&payload).as_bytes();
+    Ok((
+        GROOM_IMPORTER.to_string(),
+        settings_hash,
+        meta.id,
+        GROOM_TYPE_PATH.to_string(),
+        payload,
+        vec![],
+    ))
+}
+
 /// The reflect path of the baked GI volume a cooked `.fgiv` carries.
 pub const BAKED_GI_TYPE_PATH: &str = "regia_asset::baked_gi::BakedGiVolume";
 
@@ -3852,23 +4396,77 @@ pub(crate) fn input_files_hash(own: &[u8], files: impl IntoIterator<Item = std::
 /// The image files of an atlas source, resolved exactly as the packer resolves them
 /// (`join_portable`, so a Windows-authored `a\\b.png` names the same file the cook reads).
 fn atlas_image_paths(source: &regia_2d::AtlasSource, dir: &Path) -> Vec<PathBuf> {
-    source
-        .sprites
-        .iter()
-        .filter_map(|sp| join_portable(dir, &sp.image).ok())
-        .collect()
+    let mut out = Vec::new();
+    for sprite in &source.sprites {
+        if let Ok(path) = join_portable(dir, &sprite.image) {
+            out.push(path);
+        }
+        let normal = sprite
+            .normal
+            .clone()
+            .unwrap_or_else(|| crate::atlas_cook::companion_normal_rel(&sprite.image));
+        if let Ok(path) = join_portable(dir, &normal) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// `hero.atlas.ron` → `hero.normal.atlas.ron` beside it. The `.atlas.ron` suffix is stripped
+/// whole so a dotted stem is kept.
+fn normal_atlas_sidecar(source: &Path) -> PathBuf {
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("atlas.atlas.ron");
+    let stem = name.strip_suffix(".atlas.ron").unwrap_or(name);
+    source.with_file_name(format!("{stem}.normal.atlas.ron"))
+}
+
+/// Writes `bytes` via a temp file in the same directory, then renames.
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sidecar");
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        err.to_string()
+    })
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 /// `.atlas.ron`: packed into a cooked [`regia_2d::SpriteAtlas`] (`texture_packer`).
+///
+/// A companion normal atlas, when any sprite has one, is written beside the source as
+/// postcard of the same cooked shape. No normals deletes a stale sidecar.
 fn cook_atlas_ron(source: &Path, bytes: &[u8]) -> ImportedCook {
     let meta = AssetDatabase::load_or_create_meta(source, "atlas_ron").map_err(CookError::Db)?;
     let text = std::str::from_utf8(bytes).map_err(|e| CookError::Sprite2d(format!("not UTF-8: {e}")))?;
     let dir = source.parent().unwrap_or(Path::new(""));
-    let atlas = crate::atlas_cook::cook_atlas(text, dir).map_err(|e| CookError::Sprite2d(e.to_string()))?;
+    let page_cap = regia_2d::atlas::atlas_page_cap_for(crate::platform::host_platform());
+    let detail = crate::atlas_cook::cook_atlas_capped(text, dir, page_cap)
+        .map_err(|e| CookError::Sprite2d(e.to_string()))?;
+    let sidecar = normal_atlas_sidecar(source);
+    if let Some(normal) = &detail.normal {
+        let normal_bytes = normal
+            .to_postcard()
+            .map_err(|e| CookError::Sprite2d(e.to_string()))?;
+        write_bytes_atomic(&sidecar, &normal_bytes).map_err(CookError::Sprite2d)?;
+    } else {
+        remove_if_present(&sidecar).map_err(CookError::Sprite2d)?;
+    }
     let images = regia_2d::AtlasSource::from_ron(text)
         .map(|s| atlas_image_paths(&s, dir))
         .unwrap_or_default();
-    let payload = atlas
+    let payload = detail
+        .atlas
         .to_postcard()
         .map_err(|e| CookError::Sprite2d(e.to_string()))?;
     Ok((
@@ -4171,6 +4769,11 @@ pub enum CookError {
     #[error("cloth error: {0}")]
     Cloth(String),
 
+    /// A `.groom.ron` does not validate against the v1 schema (the message starts with its
+    /// `groom_*` code; ADR-15803).
+    #[error("groom error: {0}")]
+    Groom(String),
+
     /// A `.motiondb.ron` does not cook, or a glTF clip has a NaN or infinite value (the message
     /// starts with its code: `clip_non_finite`, `motiondb_*`; ADR-2409).
     #[error("animation error: {0}")]
@@ -4305,6 +4908,108 @@ fn unique_sub_path(used: &mut BTreeSet<String>, base: String) -> String {
 #[cfg(test)]
 mod tests {
 
+    /// A version 2 cooked graph is drawn as its selected level's permutation, so the forward
+    /// define set a project needs follows that permutation's vertex stage and second UV read,
+    /// not the top-level no-tier compile.
+    #[test]
+    fn kib_material_quality_permutations_define_sets_follow_the_drawn_permutation() {
+        let graph = regia_matgraph::MaterialGraph::from_ron(
+            r#"(
+                format_version: 6,
+                name: "quality",
+                switches: [(
+                    name: "detail",
+                    default: false,
+                    tiers: { "DesktopHigh": true, "DesktopUltra": true }
+                )],
+                nodes: {
+                    "hi": Vec3((1.0, 0.0, 0.0)),
+                    "lo": Vec3((0.0, 0.0, 1.0)),
+                    "pick": Switch(switch: "detail", on: "hi", off: "lo"),
+                },
+                output: (base_color: Some("pick")),
+            )"#,
+        )
+        .expect("graph");
+        let mut cooked =
+            regia_matgraph::CookedMaterialGraph::cook(&graph, None, &mut |_| None).expect("cook");
+        assert!(!cooked.uses_uv1 && cooked.vertex_wgsl.is_none());
+        assert_eq!(
+            super::graph_define_sets(&[cooked.clone()]),
+            vec![vec!["MATERIAL_GRAPH".to_string()]]
+        );
+        let drawn = cooked.active_code().key();
+        let index = cooked
+            .permutations
+            .iter()
+            .position(|perm| perm.code().key() == drawn)
+            .expect("the drawn permutation is in the table");
+        // The high tier alone reads the second UV set.
+        cooked.permutations[index].uses_uv1 = true;
+        assert!(
+            !cooked.uses_uv1,
+            "the top-level compile is the no-tier one and still does not"
+        );
+        assert_eq!(
+            super::graph_define_sets(&[cooked.clone()]),
+            vec![vec![
+                "MATERIAL_GRAPH".to_string(),
+                "MATERIAL_GRAPH_UV1".to_string()
+            ]],
+            "the drawn permutation's UV read needs its forward define set"
+        );
+        cooked.permutations[index].vertex_wgsl = Some("fn material_vertex_offset() {}".to_string());
+        assert_eq!(
+            super::graph_define_sets(&[cooked]),
+            vec![vec![
+                "MATERIAL_GRAPH".to_string(),
+                "MATERIAL_GRAPH_UV1".to_string(),
+                "MATERIAL_GRAPH_VERTEX".to_string()
+            ]]
+        );
+    }
+
+    /// A named convention finds the feet of `contact_curves` that name none; feet in the settings
+    /// and `auto` are left alone, and only a named convention moves the cache key.
+    #[test]
+    fn a_named_bone_naming_finds_the_contact_feet() {
+        use super::{contact_curves_with_named_feet, with_bone_naming_term};
+        use regia_animation::bone_naming::NamingChoice;
+        use regia_animation::foot_ik::contact::ContactCurveSettings;
+        // Two display props named like feet sit above the real ones.
+        let names = ["root", "Left Foot", "Right Foot", "pelvis", "foot_l", "foot_r"];
+        let skeleton = regia_animation::Skeleton::from_local_bind(
+            names.map(String::from).to_vec(),
+            vec![None, Some(0), Some(0), Some(0), Some(3), Some(3)],
+            vec![regia_animation::skeleton::LocalBind::default(); names.len()],
+        )
+        .expect("skeleton");
+        let named = NamingChoice::parse("snake_side_suffix").expect("id");
+        let open = ContactCurveSettings::default();
+        let feet = |settings: &ContactCurveSettings, naming| {
+            contact_curves_with_named_feet(settings, &skeleton, naming).feet
+        };
+        assert_eq!(feet(&open, named), ["foot_l", "foot_r"]);
+        assert!(
+            feet(&open, NamingChoice::Auto).is_empty(),
+            "the labeler looks for them"
+        );
+        let picked = ContactCurveSettings {
+            feet: vec!["Left Foot".to_string()],
+            ..ContactCurveSettings::default()
+        };
+        assert_eq!(feet(&picked, named), ["Left Foot"]);
+
+        let hash = [7u8; 32];
+        assert_eq!(with_bone_naming_term(hash, "auto"), hash);
+        assert_eq!(with_bone_naming_term(hash, ""), hash);
+        assert_ne!(with_bone_naming_term(hash, "snake_side_suffix"), hash);
+        assert_ne!(
+            with_bone_naming_term(hash, "snake_side_suffix"),
+            with_bone_naming_term(hash, "side_prefix_snake"),
+        );
+    }
+
     /// `ios` is a cook platform (the mobile cook, spec 140 § 5); unknown tags stay refused.
     #[test]
     fn ios_is_a_cook_platform() {
@@ -4404,6 +5109,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A glTF writes its sub-asset list into its own `.meta`, so that file changes during every
+    /// import. A settings edit in the same window is still an edit: the output was cooked with the
+    /// settings before it and must not be recorded as the output of the settings after it.
+    #[test]
+    fn a_gltf_settings_edit_during_its_import_is_not_recorded_as_cooked() {
+        let root = regia_test_utils::unique_temp_dir("cook-gltf-meta-mid-import");
+        std::fs::create_dir_all(root.join("assets")).expect("assets");
+        let source = root.join("assets/m.gltf");
+        crate::live::write_gltf_meshes(&source, &["Body"]);
+        let cache_dir = regia_asset::cooked_cache_dir(&root, "linux");
+        std::fs::create_dir_all(&cache_dir).expect("cache");
+        let db = super::AssetDatabase::open(&root).expect("db");
+        let ledger = super::CookLedger::open(&cache_dir, Some(&root), &db);
+        let mut inputs = super::CookInputs::open(&root, "linux");
+        let rel = "assets/m.gltf";
+        let mut cook = || {
+            super::cook_one(&source, rel, &cache_dir, &db, &ledger, true, &mut inputs).expect("cooks");
+            inputs.has_record(rel)
+        };
+        let settings = |text: &'static str| {
+            let path = meta_path_for(&source);
+            move || {
+                let mut meta = MetaSidecar::from_ron(&std::fs::read(&path).expect("meta")).expect("ron");
+                meta.settings = Some(text.to_string());
+                std::fs::write(&path, meta.to_ron_string().expect("ron")).expect("edit meta");
+            }
+        };
+        super::EDIT_DURING_IMPORT.set(Some(Box::new(settings("(scale: 2.0)"))));
+        assert!(!cook(), "first import: recorded under settings it did not read");
+        assert!(cook(), "control: an unedited import is recorded");
+        super::EDIT_DURING_IMPORT.set(Some(Box::new(settings("(scale: 3.0)"))));
+        assert!(!cook(), "a later import: recorded under settings it did not read");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// An import rule that matches an image an FBX/OBJ conversion references reaches the cook
     /// (`import_rules::referenced_settings`, ADR-3321), so the converted key must hash it:
     /// editing the rule must recook the converted source, not skip onto the stale output.
@@ -4452,7 +5192,7 @@ mod tests {
             // whose source has no database row) and saves both.
             let mut manifest_map = std::collections::BTreeMap::new();
             let skipped = outcome.skipped;
-            super::record_outcome(&mut db, &mut ledger, &mut manifest_map, rel, outcome);
+            let _ = super::record_outcome(&mut db, &mut ledger, &mut manifest_map, &cache_dir, rel, outcome);
             db.save(&root).expect("db saved");
             ledger.save().expect("ledger saved");
             skipped

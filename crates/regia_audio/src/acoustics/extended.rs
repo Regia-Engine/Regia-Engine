@@ -83,6 +83,28 @@ pub struct ExtendedSource {
 }
 
 impl ExtendedSource {
+    /// Whether this is `other` with `taps` in place of its own tap count.
+    pub(crate) fn same_with_taps(&self, other: &Self, taps: usize) -> bool {
+        let Self {
+            shape,
+            reference_m,
+            max_gain_db,
+            variation_db,
+            variation_pitch,
+            variation_cell_m,
+            seed,
+            taps: _,
+        } = other;
+        self.taps == taps
+            && self.shape == *shape
+            && self.reference_m == *reference_m
+            && self.max_gain_db == *max_gain_db
+            && self.variation_db == *variation_db
+            && self.variation_pitch == *variation_pitch
+            && self.variation_cell_m == *variation_cell_m
+            && self.seed == *seed
+    }
+
     /// A line source along `points` with the default tuning.
     pub fn line(points: impl IntoIterator<Item = Vec3>) -> Self {
         Self::with_shape(ExtendedShape::Line {

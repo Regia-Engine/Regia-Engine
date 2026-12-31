@@ -100,6 +100,8 @@ SceneFile(
   session-only Apply. Break link removes `PrefabInstance` /
   `PrefabLink` and keeps the entities with their values, one undo step (`editor.prefab_break_link`, ADR-7203).
 - Agent: `scene.spawn_prefab` spawns an instance at runtime (book/agents/runtime-gameplay.md).
+- A cooked glTF is spawned with `spawn_model(path, transform)` (`regia_framework::model_spawn`, ADR-16845); agent
+  `scene.spawn_model`.
 - Runtime cost: prefab instantiation = clone of a pre-baked `PrefabTemplate` (component values stored
   reflected → `ReflectComponent::insert`); target 1,000 instantiations of a 20-entity prefab < 16 ms (not
   measured yet).
@@ -124,7 +126,8 @@ SceneFile(
   one also marked `Persistent` is kept, and adopted when its level is reopened).
 - Events: `LevelLoading`, `LevelLoaded`, `LevelUnloading` (before the level's entities despawn). Startup level
   from `Regia.toml`: the editor opens it; at runtime `StartLevelPlugin` opens `[project] startup_level` when the
-  game's own `Startup` opened no level, and `regia run --level` overrides both (ADR-7203).
+  game's own `Startup` opened no level, and `regia run --level` overrides both (ADR-7203). A packaged game reads it,
+  and `loading_screen`, from `build_info.json` (ADR-17809).
 - Streaming volumes / world streaming: Tier 2 (`specs/22` T2.11).
 - Agent: `level.open` / `level.unload` drive the LevelManager at runtime (book/agents/runtime-gameplay.md).
 

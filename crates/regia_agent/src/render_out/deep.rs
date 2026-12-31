@@ -15,7 +15,7 @@ fn nothing_to_render() -> RpcError {
         protocol::UNSUPPORTED,
         "F0011",
         "nothing to capture offscreen",
-        "spawn a Camera and a MeshRenderer; offscreen capture renders the extracted frame",
+        "spawn a Camera, and a MeshRenderer or a Terrain; offscreen capture renders the extracted frame",
     )
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn offscreen_pixels_deep(
         let device = world.resource::<regia_render::RenderDevice>();
         let extracted = world
             .get_resource::<ExtractedFrame>()
-            .filter(|frame| frame.is_renderable())
+            .filter(|frame| frame.is_renderable_by(&runtime.0))
             .ok_or_else(nothing_to_render)?;
         let view_index = extracted
             .window_views()
@@ -77,6 +77,7 @@ pub(crate) fn offscreen_pixels_deep(
             Some(existing) if existing.fits(scene.width, scene.height) => existing,
             _ => DeepTarget::new(device, scene.width, scene.height),
         };
+        runtime.0.set_next_view_up(extracted.view_up(view_index));
         let frame = runtime.0.render_offscreen_deep(device, &scene, &deep);
         *target = Some(deep);
         frame

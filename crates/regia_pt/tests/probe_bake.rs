@@ -161,6 +161,7 @@ fn pixel_irradiance(base: &PtScene, p: [f32; 3], n: [f32; 3], bounces: u32) -> f
                 rr_start: 64,
                 jitter: false,
                 samples_per_submit: 128,
+                pick_light: Default::default(),
             },
         )
         .expect("render");

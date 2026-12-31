@@ -423,6 +423,9 @@ pub struct LayerTable {
     last_effective: BTreeMap<String, LayerState>,
     /// Member records currently despawned because a layer is `Absent`.
     absent: BTreeMap<LevelId, BTreeSet<Guid>>,
+    /// In an editing world the file can be older than the subtree being unloaded.
+    /// Only absent records of the matching load generation survive a switch.
+    retained: BTreeMap<LevelId, (u64, SceneFile)>,
     dirty: bool,
     /// Problems found while building (layer_ambiguous, unknown entries, missing definitions).
     warnings: Vec<String>,
@@ -791,6 +794,53 @@ fn built_key(
         .collect()
 }
 
+/// Save, recovery and play share the same authored records. A replace can finish before the
+/// layer switch runs again, so never merge a previous load of the same level.
+pub(crate) fn include_unloaded(world: &World, level: Option<LevelId>, scene: &mut SceneFile) {
+    let (Some(table), Some(manager)) = (
+        world.get_resource::<LayerTable>(),
+        world.get_resource::<LevelManager>(),
+    ) else {
+        return;
+    };
+    let before = scene.entities.len();
+    for (&id, (generation, retained)) in &table.retained {
+        if level.is_some_and(|wanted| wanted != id)
+            || manager.state(id) != Some(LevelState::Active)
+            || manager.load_generation(id) != *generation
+            || (level.is_none() && crate::placed::streamed_by(world, id).is_some())
+        {
+            continue;
+        }
+        scene.entities.extend(retained.entities.iter().cloned());
+    }
+    if scene.entities.len() != before {
+        // The caller validates the combined scene, including duplicate ids and missing parents.
+        scene.entities.sort_by_key(|record| record.guid);
+    }
+}
+
+/// How an unloading layer reads its level while an editor preview holds temporary values: a
+/// [`crate::level::snapshot_level`] with those values taken out. Present only during a preview.
+#[doc(hidden)]
+#[derive(Resource)]
+pub struct LayerPreviewCapture(
+    pub fn(&mut World, LevelId) -> Result<crate::level::Level, crate::spawn::SceneSpawnError>,
+);
+
+fn editing(world: &World) -> bool {
+    matches!(
+        world.get_resource::<crate::spawn::UnknownTypePolicyOption>(),
+        Some(crate::spawn::UnknownTypePolicyOption::Preserve)
+    )
+}
+
+/// On an entity that a save leaves out, such as an editor helper. The marker cannot be captured, so
+/// in an editing world a layer member with one in its subtree is parked instead of despawned.
+#[doc(hidden)]
+#[derive(Component, Default)]
+pub struct KeepLayerResident;
+
 /// Applies requested layer states to the world (registered in the [`LayerSwitch`] set by
 /// [`crate::ScenePlugin`]). Does nothing unless the table is dirty or the set of active levels
 /// changed. An idle frame compares the active levels to the key already stored on the table and
@@ -820,6 +870,9 @@ pub fn apply_layer_switches(world: &mut World) {
         table
             .absent
             .retain(|level, _| built.iter().any(|(id, _)| id == level) && !reloaded.contains(level));
+        table
+            .retained
+            .retain(|id, (generation, _)| built.contains(&(*id, *generation)));
         table.built_for = built;
     }
     if table.dirty {
@@ -872,8 +925,8 @@ fn apply_states(
         record.members = 0;
     }
     let mut indexes = Vec::with_capacity(levels.len());
-    for (_, level) in levels {
-        let index = index_level(level);
+    for (id, level) in levels {
+        let index = index_level(level, table.retained.get(id).map(|(_, scene)| scene));
         for membership in index.membership.values() {
             for name in &membership.layers {
                 if let Some(layer) = table.layers.get_mut(name) {
@@ -904,7 +957,11 @@ fn apply_states(
         }
         let wanted = with_following_children(&index.children, &index.membership, &absent, wanted);
         // A failed respawn keeps the guids absent so a later switch tries again.
-        if respawn_members(world, *level_id, &level.scene, &wanted)
+        let scene = table
+            .retained
+            .get(level_id)
+            .map_or(&level.scene, |(_, scene)| scene);
+        if respawn_members(world, *level_id, scene, &wanted)
             && let Some(set) = table.absent.get_mut(level_id)
         {
             set.retain(|g| !wanted.contains(g));
@@ -938,6 +995,44 @@ fn apply_states(
         .iter()
         .map(|(id, level)| (*id, level.scene.entities.iter().map(|r| r.guid).collect()))
         .collect();
+    // Snapshot once per affected editing level before the first despawn. The table is out of
+    // the world here, so the snapshot contains only live records, including newly added children.
+    let mut captured = BTreeMap::<LevelId, BTreeSet<Guid>>::new();
+    let preserve = editing(world);
+    if preserve {
+        let unloading: BTreeSet<_> = members
+            .iter()
+            .filter_map(|(guid, _, state, _, level)| {
+                let id = (*level)?;
+                (*state == LayerState::Absent && templates.get(&id)?.contains(&(*guid)?)).then_some(id)
+            })
+            .collect();
+        let capture = world.get_resource::<LayerPreviewCapture>().map_or(
+            crate::level::snapshot_level as fn(&mut World, LevelId) -> _,
+            |hook| hook.0,
+        );
+        for id in unloading {
+            match capture(world, id) {
+                Ok(mut snapshot) => {
+                    let generation = world.resource::<LevelManager>().load_generation(id);
+                    let retained = &mut table
+                        .retained
+                        .entry(id)
+                        .or_insert_with(|| (generation, SceneFile::new()))
+                        .1;
+                    if let Some(absent) = table.absent.get(&id) {
+                        retained.entities.retain(|r| absent.contains(&r.guid));
+                    }
+                    captured.insert(id, snapshot.scene.entities.iter().map(|r| r.guid).collect());
+                    retained.entities.append(&mut snapshot.scene.entities);
+                }
+                Err(err) => {
+                    // Without a safe copy keep the entities parked in memory.
+                    tracing::warn!(target: "regia_scene", "cannot unload layer in {id}, keeping members parked: {err}");
+                }
+            }
+        }
+    }
     // Members whose marker changed: their descendants follow below.
     let mut toggled: Vec<(Entity, bool)> = Vec::new();
     for (guid, entity, presence, parked, level) in members {
@@ -951,11 +1046,21 @@ fn apply_states(
             }
             continue;
         }
-        match (presence, level) {
-            (LayerState::Absent, Some(level)) if has_template => {
-                // The despawn takes the subtree, so whatever has a template record is remembered
-                // now, with or without a membership and whatever its guid order.
-                let gone = template_subtree(world, entity, template);
+        let available = if preserve {
+            level.and_then(|id| captured.get(&id))
+        } else {
+            template
+        };
+        let gone = if presence == LayerState::Absent
+            && has_template
+            && guid.is_some_and(|id| available.is_some_and(|records| records.contains(&id)))
+        {
+            template_subtree(world, entity, available)
+        } else {
+            None
+        };
+        match (presence, level, gone) {
+            (LayerState::Absent, Some(level), Some(gone)) => {
                 table.absent.entry(level).or_default().extend(gone);
                 if let Ok(entity_mut) = world.get_entity_mut(entity) {
                     entity_mut.despawn();
@@ -965,7 +1070,7 @@ fn apply_states(
                     table.absent.entry(level).or_default().insert(guid);
                 }
             }
-            (LayerState::Absent | LayerState::Parked, _) => {
+            (LayerState::Absent | LayerState::Parked, _, _) => {
                 if parked.is_none()
                     && let Ok(mut entity_mut) = world.get_entity_mut(entity)
                 {
@@ -980,7 +1085,7 @@ fn apply_states(
                     toggled.push((entity, true));
                 }
             }
-            (LayerState::Live, _) => {
+            (LayerState::Live, _, _) => {
                 if let Some(parked) = parked
                     && let Ok(mut entity_mut) = world.get_entity_mut(entity)
                 {
@@ -991,6 +1096,13 @@ fn apply_states(
             }
         }
     }
+    table.retained.retain(|id, (_, scene)| {
+        let Some(absent) = table.absent.get(id) else {
+            return false;
+        };
+        scene.entities.retain(|r| absent.contains(&r.guid));
+        !scene.entities.is_empty()
+    });
     for (entity, parked) in toggled {
         mark_descendants(world, entity, parked);
     }
@@ -1028,9 +1140,16 @@ pub fn apply_member_presence(world: &mut World, entity: Entity) -> bool {
         Some(level.scene.entities.iter().map(|r| r.guid).collect())
     });
     let has_template = guid.is_some_and(|g| template.as_ref().is_some_and(|t| t.contains(&g)));
+    // In an editing world defer the despawn to the switch that captures the whole subtree.
+    let defer = presence == LayerState::Absent && has_template && editing(world);
+    if defer && let Some(mut table) = world.get_resource_mut::<LayerTable>() {
+        table.mark_dirty();
+    }
     match (presence, level, guid) {
-        (LayerState::Absent, Some(level), Some(guid)) if has_template => {
-            let mut gone = template_subtree(world, entity, template.as_ref());
+        (LayerState::Absent, Some(level), Some(guid)) if has_template && !defer => {
+            let Some(mut gone) = template_subtree(world, entity, template.as_ref()) else {
+                return true;
+            };
             gone.push(guid);
             if let Ok(entity_mut) = world.get_entity_mut(entity) {
                 entity_mut.despawn();
@@ -1102,10 +1221,16 @@ pub fn set_parked(world: &mut World, entity: Entity, parked: bool) -> bool {
 
 /// The guids under `root` that have a record in `template`. Only live entities count, so what
 /// gameplay removed earlier does not come back with its layer.
-fn template_subtree(world: &World, root: Entity, template: Option<&BTreeSet<Guid>>) -> Vec<Guid> {
+/// An editing subtree with a child outside the snapshot must stay resident. In particular,
+/// a newly placed child can still be waiting for its level and guid at the next save.
+fn template_subtree(world: &World, root: Entity, template: Option<&BTreeSet<Guid>>) -> Option<Vec<Guid>> {
+    let preserve = editing(world);
     let mut found = Vec::new();
     let mut stack = vec![root];
     while let Some(entity) = stack.pop() {
+        if preserve && world.get::<KeepLayerResident>(entity).is_some() {
+            return None;
+        }
         if let Some(children) = world.get::<Children>(entity) {
             for child in children.iter() {
                 stack.push(child);
@@ -1113,11 +1238,13 @@ fn template_subtree(world: &World, root: Entity, template: Option<&BTreeSet<Guid
                     && template.is_some_and(|guids| guids.contains(&guid))
                 {
                     found.push(guid);
+                } else if preserve && world.get::<crate::prefab::PrefabLink>(child).is_none() {
+                    return None;
                 }
             }
         }
     }
-    found
+    Some(found)
 }
 
 /// Membership parsed once, and each parent's children in file order.
@@ -1127,10 +1254,18 @@ struct LevelIndex {
 }
 
 /// One pass over `level`: parse each membership and record direct children.
-fn index_level(level: &crate::level::Level) -> LevelIndex {
+fn index_level(level: &crate::level::Level, retained: Option<&SceneFile>) -> LevelIndex {
     let mut membership = HashMap::new();
     let mut children: HashMap<Guid, Vec<Guid>> = HashMap::new();
-    for record in &level.scene.entities {
+    let edits = retained.map_or(&[][..], |scene| scene.entities.as_slice());
+    let replaced: BTreeSet<_> = edits.iter().map(|r| r.guid).collect();
+    for record in level
+        .scene
+        .entities
+        .iter()
+        .filter(|r| !replaced.contains(&r.guid))
+        .chain(edits)
+    {
         note_record_scan();
         if let Some(found) = LayerMembership::from_record(record) {
             membership.insert(record.guid, found);
@@ -1219,6 +1354,17 @@ pub fn follow_parked_parents(
     state: &mut SystemState<FollowParkedParams<'static, 'static>>,
 ) {
     let _span = tracing::debug_span!("follow_parked_parents").entered();
+    // Nothing is parked, so there is no parent to follow and nothing to write. Return before
+    // `state` is read: that read would mark `Changed<ChildOf>` as seen, and a parent parked on
+    // a later frame would miss the reparent. A run condition would put every `PostUpdate`
+    // system on one thread.
+    let parked_now = {
+        let mut parked = world.query::<&LayerParked>();
+        parked.iter(world).next().is_some()
+    };
+    if !parked_now {
+        return;
+    }
     let Ok((changed, mut orphaned, parked)) = state.get_mut(world) else {
         return;
     };
@@ -1298,7 +1444,7 @@ fn respawn_members(world: &mut World, level: LevelId, scene: &SceneFile, wanted:
     subset.entities.sort_by_key(|e| e.guid);
     let opts = crate::spawn::SpawnOptions {
         level: Some(level),
-        ..Default::default()
+        ..crate::spawn::SpawnOptions::default().in_world(world)
     };
     let old_children = crate::level::children_of_adopted(world, &adopt);
     match crate::spawn::spawn_scene_adopting(world, &subset, &opts, &adopt) {

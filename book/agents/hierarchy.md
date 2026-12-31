@@ -18,11 +18,14 @@ an undo (ADR-1354). Ids come from `editor.hierarchy` or `scene.query_entities`. 
 
 The tree as the Outliner draws it: roots and children sorted by name.
 
-Params: `root` (only this entity's subtree), `max_depth` (levels below the roots; `0` = roots only), `filter`
+Params: `root` (only this entity's subtree), `max_depth` (levels below the roots; `0` = roots only; 16 when
+absent, at most 48, and a larger number reads 48; a value that is not a whole number is `wrong_param_type`), `filter`
 (keep entities whose name contains this text, case-insensitive, and the ancestors that lead to them, like the
 panel's search box).
 
-Returns `roots[]` of `{ entity, name, guid, parent, selected, child_count, children[] }` and `count`.
+Returns `roots[]` of `{ entity, name, guid, parent, selected, child_count, children[] }`, `count`, `max_depth` (the
+limit used) and `truncated` (`true` when any children were left out). A node whose children were left out has
+`truncated: true` itself: call again with its `entity` as `root` to read on (ADR-16904).
 `count` is the number of nodes in the filtered tree, including descendants that `max_depth` leaves out of
 `children`. `max_depth: 0` returns the roots with `children: []` and a `count` that still includes every
 descendant. `child_count` is the full number of children even when `max_depth` cuts `children` off. Each node also

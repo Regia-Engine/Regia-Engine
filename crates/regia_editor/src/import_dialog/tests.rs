@@ -125,6 +125,7 @@ fn the_scene_tree_lists_meshes_materials_and_takes() {
             key: "body".into(),
             import: true,
             preserved_ids: Vec::new(),
+            compute_curvature: false,
         }]
     );
     assert_eq!(scene.materials.len(), 1);
@@ -951,6 +952,25 @@ fn mesh_and_material_rows_work_from_the_keyboard() {
     let _ = std::fs::remove_dir_all(&incoming);
 }
 
+/// ADR-16822: a mesh saved with `compute_curvature` keeps it through a re-import's scene tree.
+#[test]
+fn a_reimport_keeps_the_saved_curvature_option() {
+    let mut file = DialogFile {
+        scene: read_scene(&two_take_glb()).expect("scene"),
+        ..DialogFile::default()
+    };
+    file.form.form =
+        SettingsObject::parse("(meshes: [(mesh: \"body\", compute_curvature: true)])").expect("settings");
+    merge_saved_parts(&mut file.scene, &file.form.form);
+    let text = file.settings_text().expect("an option to write");
+    let parsed = regia_asset_pipeline::GltfImporterSettings::from_meta_string(Some(&text));
+    assert_eq!(parsed.meshes.len(), 1, "{text}");
+    assert!(
+        parsed.meshes[0].compute_curvature && !parsed.meshes[0].skip,
+        "{text}"
+    );
+}
+
 /// ADR-8376: mesh and material options write compact RON the importer reads back.
 #[test]
 fn part_settings_text_parses_back() {
@@ -959,6 +979,7 @@ fn part_settings_text_parses_back() {
         mesh: "body \"1\"".into(),
         skip: true,
         ids: Vec::new(),
+        compute_curvature: false,
     }];
     let materials = vec![
         MaterialImportSettings {

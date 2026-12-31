@@ -62,6 +62,7 @@ impl FrameRenderer {
         // The fog and cloud histories reproject from the previous eye and drift; they start over,
         // a one-frame cost on the rebase frame like a camera cut's (ADR-2022).
         self.outdoor.reset_history();
+        self.canopy_medium.shift_origin(shift.map(|axis| -axis));
     }
 }
 

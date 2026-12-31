@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Swell on a plane water body (ADR-1620): a list of trochoidal waves whose surface is a pure
 //! function of the water clock, evaluated here on the CPU and mirrored term for term by
-//! `water_body.wgsl` (`swell_offset`, `swell_frame`).
+//! `water_body.wgsl` (`swell_at`).
 //!
 //! # The surface
 //!
@@ -41,11 +41,26 @@ use std::cell::Cell;
 use regia_app::prelude::{Reflect, bevy_reflect};
 use serde::{Deserialize, Serialize};
 
+use super::shore::{ShoreRefraction, WaveBed, smoothstep, wave_number};
 use super::{GRAVITY, WaterBodyError, range};
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static INSTANT_ALLOCS: Cell<u32> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static INSTANT_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -199,8 +214,9 @@ impl Swell {
     /// A deterministic open-sea swell: `count` waves (at most [`MAX_SWELL_WAVES`]) around
     /// `wavelength` (from 0.55 to 1.6 times it, geometric) and `direction` (spread ±35°,
     /// alternating sides), whose heights fall with the wavelength and whose root-sum-square height
-    /// is `height`. Steepness is shared so the fold sum is 0.6 (or 1 when the waves are too gentle
-    /// for that); phases follow the golden angle.
+    /// is `height`. One wave sits on `direction` at the geometric-mean wavelength; the fan needs
+    /// two or more waves. Steepness is shared so the fold sum is 0.6 (or 1 when the waves are too
+    /// gentle for that); phases follow the golden angle.
     #[must_use]
     pub fn open_sea(direction: [f32; 2], height: f32, wavelength: f32, count: usize) -> Self {
         let count = count.clamp(1, MAX_SWELL_WAVES);
@@ -220,14 +236,23 @@ impl Swell {
                 } else {
                     i as f32 / (count - 1) as f32
                 };
-                // Longest first.
+                // Longest first. `t` walks the wavelength band. One wave is the mean of
+                // the fan, so it keeps `base` itself: rebuilding the heading with cos/sin
+                // makes cos(π/2) a non-zero x component, and an axis-aligned wave would
+                // not travel on that axis. Two or more waves still run ±35° as `t` goes
+                // from 0 to 1, through the heading.
                 let lambda = wavelength.max(0.25) * 1.6 * (0.55f32 / 1.6).powf(t);
                 let side = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
                 let angle = heading + side * 35f32.to_radians() * t;
+                let direction = if count == 1 {
+                    base
+                } else {
+                    [angle.cos(), angle.sin()]
+                };
                 SwellWave {
                     wavelength: lambda.clamp(0.25, 2000.0),
                     height: lambda,
-                    direction: [angle.cos(), angle.sin()],
+                    direction,
                     steepness: 0.0,
                     phase: (i as f32 * 2.399_963).rem_euclid(std::f32::consts::TAU),
                 }
@@ -253,6 +278,14 @@ impl Swell {
     #[must_use]
     pub fn fold_sum(&self) -> f32 {
         self.waves.iter().map(SwellWave::fold).sum()
+    }
+
+    /// The dominant wave's period (s): the first (largest) wave's [`SwellWave::period`]. The shore
+    /// travel-time field is baked for one period (ADR-16308), and the largest wave dominates the
+    /// swell, so its period is the one the bake uses. `None` with no waves.
+    #[must_use]
+    pub fn dominant_period(&self) -> Option<f32> {
+        self.waves.first().map(SwellWave::period)
     }
 
     /// The largest rise (or fall) of the surface from the still level, `Σ A` (m).
@@ -310,16 +343,21 @@ impl Swell {
         INSTANT_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         let t = if seconds.is_finite() { seconds } else { 0.0 };
         let mut terms = [WaveTerm::default(); MAX_SWELL_WAVES];
+        let mut time_phase = [0.0; MAX_SWELL_WAVES];
         let mut count = 0u8;
         for w in self.waves.iter().take(limit.min(MAX_SWELL_WAVES)) {
             let k = w.wave_number();
             let d = w.unit_direction();
-            let omega = w.angular_frequency();
+            let omega = (GRAVITY * k).sqrt();
             let a = w.amplitude();
             let phase = (f64::from(k) * (f64::from(d[0]) * origin[0] + f64::from(d[1]) * origin[1])
                 - f64::from(omega) * t
                 + f64::from(w.phase))
             .rem_euclid(TAU64);
+            // The shore phase has no snapped spatial term. Keep the incident phase's
+            // operation order above for the unturned wave.
+            time_phase[usize::from(count)] =
+                (-f64::from(omega) * t + f64::from(w.phase)).rem_euclid(TAU64) as f32;
             terms[usize::from(count)] = WaveTerm {
                 k: [k * d[0], k * d[1]],
                 amplitude: a,
@@ -332,6 +370,7 @@ impl Swell {
         SwellInstant {
             origin,
             terms,
+            time_phase,
             count,
             foam: self.crest_foam,
             onset: self.foam_onset,
@@ -364,6 +403,8 @@ pub struct SwellInstant {
     pub origin: [f64; 2],
     /// Evaluated waves, then zeros. Not part of the public shape; use [`Self::terms`].
     terms: [WaveTerm; MAX_SWELL_WAVES],
+    /// Phases at the fixed shore datum, in the same order as the live terms.
+    pub(super) time_phase: [f32; MAX_SWELL_WAVES],
     /// How many entries of `terms` are live.
     count: u8,
     /// Crest foam strength ([`Swell::crest_foam`]).
@@ -389,6 +430,17 @@ pub struct SwellSample {
 }
 
 impl SwellSample {
+    /// Project a lake displacement onto the vertical axis to keep island edges fixed.
+    pub(super) fn on_plane(mut self, fixed_edge: bool) -> Self {
+        if fixed_edge {
+            self.offset = [0.0, self.offset[1], 0.0];
+            self.dpdx = [1.0, self.dpdx[1], 0.0];
+            self.dpdz = [0.0, self.dpdz[1], 1.0];
+            self.jacobian = 1.0;
+        }
+        self
+    }
+
     /// The unit surface normal, `normalize(∂P/∂z × ∂P/∂x)` (pointing up).
     #[must_use]
     pub fn normal(&self) -> [f32; 3] {
@@ -416,6 +468,16 @@ pub fn crest_foam(jacobian: f32, strength: f32, onset: f32) -> f32 {
     (strength * x * x * (3.0 - 2.0 * x)).clamp(0.0, 1.0)
 }
 
+/// Blends a wave's unit direction toward `target` by `weight` and renormalizes (mirrors
+/// `water_body.wgsl` `normalize(mix(dir, td, weight))`); `weight = 0` returns `dir` unchanged.
+#[must_use]
+fn blend_dir(dir: [f32; 2], target: [f32; 2], weight: f32) -> [f32; 2] {
+    let dx = dir[0] + (target[0] - dir[0]) * weight;
+    let dz = dir[1] + (target[1] - dir[1]) * weight;
+    let len = (dx * dx + dz * dz).sqrt();
+    if len > 1.0e-6 { [dx / len, dz / len] } else { dir }
+}
+
 impl SwellInstant {
     /// The waves evaluated, in order.
     #[must_use]
@@ -426,7 +488,7 @@ impl SwellInstant {
     /// The surface at the rest point `rest` (world x and z), every wave at full strength.
     #[must_use]
     pub fn sample(&self, rest: [f32; 2]) -> SwellSample {
-        self.sample_on(rest, None).0
+        self.sample_on(rest, None, None).0
     }
 
     /// [`Self::sample`] over water `depth` meters deep (spec 87 § 3): each wave shoaled and
@@ -434,44 +496,98 @@ impl SwellInstant {
     /// strength). The scale is held constant in the derivatives (a slowly varying bed). Also
     /// returns the largest shoaled-amplitude-over-breaking-cap ratio of the waves (0 in deep
     /// water).
+    ///
+    /// `refract` blends each wave's phase and direction toward the shore travel-time field
+    /// (ADR-16308 § 4), held constant in the derivatives like the shoaling scale; `None` draws the
+    /// unrefracted swell.
     #[must_use]
-    pub fn sample_on(&self, rest: [f32; 2], depth: Option<f32>) -> (SwellSample, f32) {
+    pub fn sample_on(
+        &self,
+        rest: [f32; 2],
+        depth: Option<f32>,
+        refract: Option<ShoreRefraction>,
+    ) -> (SwellSample, f32) {
+        self.sample_bed(
+            rest,
+            WaveBed {
+                depth,
+                refract,
+                ..WaveBed::default()
+            },
+        )
+    }
+
+    pub(super) fn sample_bed(&self, rest: [f32; 2], bed: WaveBed) -> (SwellSample, f32) {
         let local = [
             (f64::from(rest[0]) - self.origin[0]) as f32,
             (f64::from(rest[1]) - self.origin[1]) as f32,
         ];
+        self.evaluate(local, 0.0, bed)
+    }
+
+    /// One evaluation for the displaced grid, the inverse, orbital velocity and crest frame.
+    /// Hold the slow envelopes fixed while differentiating both traveling phases.
+    pub(super) fn evaluate(&self, local: [f32; 2], cell: f32, bed: WaveBed) -> (SwellSample, f32) {
         let mut offset = [0.0f32; 3];
         let mut dpdx = [1.0f32, 0.0, 0.0];
         let mut dpdz = [0.0f32, 0.0, 1.0];
         let mut velocity = [0.0f32; 3];
         let mut breaking = 0.0f32;
-        for w in self.terms() {
+        for (i, w) in self.terms().iter().enumerate() {
             let k = (w.k[0] * w.k[0] + w.k[1] * w.k[1]).sqrt().max(1.0e-6);
-            let d = [w.k[0] / k, w.k[1] / k];
-            let (amplitude, horizontal) = match depth {
-                None => (w.amplitude, w.horizontal),
-                Some(h) => {
-                    let (scale, ratio) = super::shore::shoal_scale(k, w.amplitude, h);
-                    breaking = breaking.max(ratio);
-                    (w.amplitude * scale, w.horizontal * scale)
-                }
-            };
+            let fade = crate::water::vertex_wave_fade(cell, k);
+            let mut dir = [w.k[0] / k, w.k[1] / k];
             let theta = w.k[0] * local[0] + w.k[1] * local[1] + w.phase;
-            let (s, c) = theta.sin_cos();
-            offset[0] += horizontal * d[0] * c;
+            let (mut s, mut c) = theta.sin_cos();
+            let mut ds = w.k.map(|v| v * c);
+            let mut dc = w.k.map(|v| -v * s);
+            let (scale, ratio) = bed
+                .depth
+                .map_or((1.0, 0.0), |h| super::shore::shoal_scale(k, w.amplitude, h));
+            breaking = breaking.max(ratio);
+            let mut amplitude = fade * scale * w.amplitude;
+            let mut horizontal = fade * scale * w.horizontal;
+            if let Some(r) = bed.refract.filter(|r| r.weight > 0.0) {
+                let weight = r.weight;
+                let (st, ct) = (self.time_phase[i] - w.omega * r.time).sin_cos();
+                s = (1.0 - weight) * s + weight * st;
+                c = (1.0 - weight) * c + weight * ct;
+                for axis in 0..2 {
+                    let grad = -w.omega * bed.time_gradient[axis];
+                    ds[axis] = (1.0 - weight) * ds[axis] + weight * grad * ct;
+                    dc[axis] = (1.0 - weight) * dc[axis] - weight * grad * st;
+                }
+                if let Some(h) = bed.depth {
+                    // Snell ray spacing and a shorter orbit in slower water. Only the
+                    // baked travel time sets phase, so slowing is counted once.
+                    let ci = (dir[0] * r.dir[0] + dir[1] * r.dir[1]).clamp(0.0, 1.0);
+                    let speed = (k / wave_number(w.omega, h)).min(1.0);
+                    let ct = (1.0 - (1.0 - ci * ci) * speed * speed).max(0.0).sqrt();
+                    let approaching = weight * smoothstep(0.0, 0.25, ci);
+                    let focus = 1.0 + approaching * ((ci.max(0.05) / ct.max(0.05)).sqrt() - 1.0);
+                    horizontal *= focus * (1.0 + weight * (speed - 1.0));
+                    // Hunt run-up R = tan(beta) sqrt(H L). Fade to the breaker on the
+                    // water side and to the bed above R. The sand sheet is vertical only.
+                    let beach = smoothstep(0.005, 0.03, bed.slope) * (1.0 - smoothstep(0.5, 1.0, bed.slope));
+                    let rise =
+                        (bed.slope * (2.0 * w.amplitude * std::f32::consts::TAU / k).sqrt()).min(w.amplitude);
+                    let strip = 1.0 - smoothstep(0.0, rise.max(1.0e-6), (-h).max(0.5 * h));
+                    amplitude = (amplitude * focus).max(fade * approaching * beach * rise * strip);
+                }
+                dir = blend_dir(dir, r.dir, weight);
+            }
+            offset[0] += horizontal * dir[0] * c;
             offset[1] += amplitude * s;
-            offset[2] += horizontal * d[1] * c;
-            // ∂/∂x and ∂/∂z of the offset: θ grows by k_x and k_z.
+            offset[2] += horizontal * dir[1] * c;
             for (axis, deriv) in [(0usize, &mut dpdx), (1usize, &mut dpdz)] {
-                let kk = w.k[axis];
-                deriv[0] -= horizontal * d[0] * kk * s;
-                deriv[1] += amplitude * kk * c;
-                deriv[2] -= horizontal * d[1] * kk * s;
+                deriv[0] += horizontal * dir[0] * dc[axis];
+                deriv[1] += amplitude * ds[axis];
+                deriv[2] += horizontal * dir[1] * dc[axis];
             }
             // θ falls by ω per second.
-            velocity[0] += horizontal * d[0] * w.omega * s;
+            velocity[0] += horizontal * dir[0] * w.omega * s;
             velocity[1] -= amplitude * w.omega * c;
-            velocity[2] += horizontal * d[1] * w.omega * s;
+            velocity[2] += horizontal * dir[1] * w.omega * s;
         }
         (
             SwellSample {
@@ -487,7 +603,7 @@ impl SwellInstant {
 
     /// The displacement the drawn grid gives the rest point `rest` on cells of `cell` meters:
     /// each wave faded by [`crate::water::vertex_wave_fade`] (mirrors `water_body.wgsl`
-    /// `swell_offset`). `cell = 0` keeps every wave.
+    /// `swell_at`). `cell = 0` keeps every wave.
     #[must_use]
     pub fn grid_offset(&self, rest: [f32; 2], cell: f32) -> [f32; 3] {
         let local = [
@@ -497,47 +613,57 @@ impl SwellInstant {
         self.grid_offset_local(local, cell)
     }
 
-    /// [`Self::grid_offset`] of the rest point `local` meters from the origin (the form the
+    /// [`Self::grid_offset_local`] of the rest point `local` meters from the origin (the form the
     /// shader evaluates).
     #[must_use]
     pub fn grid_offset_local(&self, local: [f32; 2], cell: f32) -> [f32; 3] {
-        self.grid_offset_local_on(local, cell, None)
+        self.grid_offset_local_on(local, cell, None, None)
     }
 
     /// [`Self::grid_offset_local`] over water `depth` meters deep: each wave also shoaled and
-    /// capped ([`super::shore::shoal_scale`]; `None` is deep water). Mirrors `water_body.wgsl`
-    /// `swell_offset` with a shore field.
+    /// capped ([`super::shore::shoal_scale`]; `None` is deep water). `refract` blends the phase
+    /// and direction toward the travel-time field (ADR-16308 § 4). Mirrors `water_body.wgsl`
+    /// `swell_at` with a shore field.
     #[must_use]
-    pub fn grid_offset_local_on(&self, local: [f32; 2], cell: f32, depth: Option<f32>) -> [f32; 3] {
-        let mut offset = [0.0f32; 3];
-        for w in self.terms() {
-            let k = (w.k[0] * w.k[0] + w.k[1] * w.k[1]).sqrt().max(1.0e-6);
-            let fade = crate::water::vertex_wave_fade(cell, k);
-            let fade = match depth {
-                None => fade,
-                Some(h) => fade * super::shore::shoal_scale(k, w.amplitude, h).0,
-            };
-            let theta = w.k[0] * local[0] + w.k[1] * local[1] + w.phase;
-            let (s, c) = theta.sin_cos();
-            offset[0] += fade * w.horizontal * (w.k[0] / k) * c;
-            offset[1] += fade * w.amplitude * s;
-            offset[2] += fade * w.horizontal * (w.k[1] / k) * c;
-        }
-        offset
+    pub fn grid_offset_local_on(
+        &self,
+        local: [f32; 2],
+        cell: f32,
+        depth: Option<f32>,
+        refract: Option<ShoreRefraction>,
+    ) -> [f32; 3] {
+        self.evaluate(
+            local,
+            cell,
+            WaveBed {
+                depth,
+                refract,
+                ..WaveBed::default()
+            },
+        )
+        .0
+        .offset
     }
 
     /// The rest point whose displaced position lies over world `(x, z)`, and the horizontal miss
     /// (m) left after [`INVERSE_ITERATIONS`] steps.
     #[must_use]
     pub fn rest_point(&self, x: f32, z: f32) -> ([f32; 2], f32) {
-        self.rest_point_on(x, z, |_| None)
+        self.rest_point_on(x, z, |_| None, |_| None)
     }
 
     /// [`Self::rest_point`] over a bed: `depth(rest)` is the water depth at a rest point (`None`
-    /// deep), so the inverse lands on the shoaled surface ([`Self::sample_on`]).
+    /// deep), so the inverse lands on the shoaled surface ([`Self::sample_on`]); `refract(rest)` is
+    /// the travel-time refraction blend there (ADR-16308 § 4), `None` unrefracted.
     #[must_use]
-    pub fn rest_point_on(&self, x: f32, z: f32, depth: impl Fn([f32; 2]) -> Option<f32>) -> ([f32; 2], f32) {
-        rest_point_by(x, z, |r| self.sample_on(r, depth(r)).0)
+    pub fn rest_point_on(
+        &self,
+        x: f32,
+        z: f32,
+        depth: impl Fn([f32; 2]) -> Option<f32>,
+        refract: impl Fn([f32; 2]) -> Option<ShoreRefraction>,
+    ) -> ([f32; 2], f32) {
+        rest_point_by(x, z, |r| self.sample_on(r, depth(r), refract(r)).0)
     }
 
     /// Crest foam at a sample ([`crest_foam`] with this swell's settings).
@@ -1347,5 +1473,44 @@ mod tests {
         assert_eq!(g.inner_half_size(), 3.0);
         assert_eq!(g.rings, 7);
         assert!(g.outer_half_size() >= 100.0 && g.outer_half_size() < 200.0);
+    }
+
+    /// The refraction blend turns a wave's horizontal displacement toward the travel-time
+    /// direction and makes its phase depend on the travel time, not the position (ADR-16308 § 4);
+    /// with no refraction the wave is unchanged.
+    #[test]
+    fn refraction_blends_direction_and_phase() {
+        // One wave traveling +z (direction [0, 1]).
+        let swell = Swell::open_sea([0.0, 1.0], 1.0, 40.0, 1);
+        let inst = swell.instant(0.0, [0.0, 0.0], 1);
+        assert!(
+            inst.terms()[0].k[1] > 0.0 && inst.terms()[0].k[0] == 0.0,
+            "wave travels +z"
+        );
+        let local = [5.0f32, 0.0];
+        let plain = inst.grid_offset_local_on(local, 0.0, None, None);
+        // Full refraction toward +x with travel time 3 s.
+        let r = ShoreRefraction {
+            weight: 1.0,
+            time: 3.0,
+            dir: [1.0, 0.0],
+        };
+        let refracted = inst.grid_offset_local_on(local, 0.0, None, Some(r));
+        assert_ne!(plain, refracted, "the blend changes the surface");
+        // With weight 0 the result is exactly the unrefracted one.
+        let zero = inst.grid_offset_local_on(
+            local,
+            0.0,
+            None,
+            Some(ShoreRefraction {
+                weight: 0.0,
+                time: 3.0,
+                dir: [1.0, 0.0],
+            }),
+        );
+        assert_eq!(zero, plain);
+        // At full weight the phase is -omega * T + phase, independent of the rest point.
+        let away = inst.grid_offset_local_on([-5.0f32, 0.0], 0.0, None, Some(r));
+        assert_eq!(away, refracted, "phase no longer depends on position");
     }
 }

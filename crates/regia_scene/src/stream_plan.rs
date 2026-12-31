@@ -33,8 +33,22 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 thread_local! {
     /// Registered cells the last [`StreamPlanner::plan`] or [`StreamPlanner::plan_views`] on this
     /// thread considered while looking for loads.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PLAN_CELLS_VISITED: Cell<u64> = const { Cell::new(0) };
     /// Times that plan summed the evictable ring. One plan sums it once.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PLAN_RING_SUMS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -577,7 +591,12 @@ impl StreamPlanner {
                 z: v.pos[2],
                 scale,
                 priority: v.priority,
-                bias: f64::from(v.view_bias.clamp(0.0, 1.0)),
+                // A NaN passes `clamp` and would make every ordering distance infinite.
+                bias: if v.view_bias.is_nan() {
+                    0.0
+                } else {
+                    f64::from(v.view_bias.clamp(0.0, 1.0))
+                },
                 dir: v
                     .dir
                     .and_then(|d| flat_direction([f64::from(d[0]), f64::from(d[2])])),
@@ -695,7 +714,13 @@ impl StreamPlanner {
                 .cells_within(viewer.x, viewer.z, radius, PLAN_WINDOW_MAX_CELLS)
             {
                 Ok(cells) => window.extend(cells),
-                Err(StreamError::TooManyCells { .. }) => {
+                // The window reaches past the end of the grid, or its radius overflowed: the
+                // registered cells are still fine to walk.
+                Err(
+                    StreamError::TooManyCells { .. }
+                    | StreamError::OutOfRange(_)
+                    | StreamError::BadRadius { .. },
+                ) => {
                     full_scan = true;
                     break;
                 }
@@ -1669,5 +1694,39 @@ mod tests {
         );
         assert!(plan.loads.is_empty(), "{plan:?}");
         assert!(plan.unloads.is_empty(), "{plan:?}");
+    }
+
+    /// The window is only a shortcut past the registered cells: a radius that reaches past the end
+    /// of the grid, or overflows, scans them all instead of refusing a valid viewer.
+    #[test]
+    fn a_window_past_the_end_of_the_grid_scans_the_registered_cells() {
+        let p = row(3, 10, cfg(150.0, 1.0e25, 1000));
+        assert_eq!(cells_of(&p.plan(&[[50.0, 50.0]]).expect("plan")), vec![0, 1, 2]);
+        let p = row(3, 10, cfg(150.0, f64::MAX, 1000));
+        let wide = SourceView {
+            radius_scale: 4.0,
+            ..view(50.0, 50.0)
+        };
+        assert_eq!(cells_of(&p.plan_views(&[wide]).expect("plan")), vec![0, 1, 2]);
+        // A viewer off the grid is still an error of the viewer.
+        assert!(matches!(
+            p.plan_views(&[view(1.0e30, 0.0)]),
+            Err(StreamError::OutOfRange(_))
+        ));
+    }
+
+    #[test]
+    fn a_nan_view_bias_orders_by_distance() {
+        // Registered far to near along X, so the coordinate tie break is not the distance order.
+        let p = row(10, 10, cfg(2000.0, 2500.0, 1000));
+        let bad = SourceView {
+            view_bias: f32::NAN,
+            dir: Some([1.0, 0.0, 0.0]),
+            ..view(950.0, 50.0)
+        };
+        let plain = view(950.0, 50.0);
+        let want = cells_of(&p.plan_views(&[plain]).expect("plan"));
+        assert_eq!(want, vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(cells_of(&p.plan_views(&[bad]).expect("plan")), want);
     }
 }

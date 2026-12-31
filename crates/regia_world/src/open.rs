@@ -206,19 +206,19 @@ fn open_always_loaded_only(
     found: u32,
     supported: u32,
 ) -> Result<usize, StreamOpenError> {
-    let empty = Level::from_scene_file(level, SceneFile::default());
-    world.get_resource_or_insert_with(LevelLibrary::new).insert(empty);
-    open_level(world, level, mode)?;
-    let spawned = always.spawn(
-        world,
-        &SpawnOptions {
-            level: Some(level),
-            ..SpawnOptions::default()
-        },
-    )?;
-    for warning in &spawned.warnings {
-        tracing::warn!(target: "regia_world", "level {level}: {warning}");
-    }
+    with_level_record(world, level, mode, |world| {
+        let spawned = always.spawn(
+            world,
+            &SpawnOptions {
+                level: Some(level),
+                ..SpawnOptions::default()
+            },
+        )?;
+        for warning in &spawned.warnings {
+            tracing::warn!(target: "regia_world", "level {level}: {warning}");
+        }
+        Ok(spawned.entities)
+    })?;
     tracing::warn!(
         target: "regia_world",
         "stream_format_newer: world index format version {found} is newer than {supported}; \
@@ -277,60 +277,111 @@ pub fn open_streamed_from(
     let origin = WorldOrigin::at_cell(&index.settings.origin, cell)
         .map_err(|e| StreamRuntimeError::BadIndex(format!("origin: {e}")))?;
 
-    // The manager's record: an empty level whose content arrives from the cooked data below.
-    let empty = Level::from_scene_file(level, SceneFile::default());
-    world.get_resource_or_insert_with(LevelLibrary::new).insert(empty);
-    open_level(world, level, mode)?;
-    let spawned = always.spawn(
-        world,
-        &SpawnOptions {
-            level: Some(level),
-            ..SpawnOptions::default()
-        },
-    )?;
-    for warning in &spawned.warnings {
-        tracing::warn!(target: "regia_world", "level {level}: {warning}");
-    }
-    // The set is cooked in world coordinates; local space may have moved since the first open.
-    if cell != [0; 3] {
-        for root in &spawned.roots {
-            if let Some(mut transform) = world.get_mut::<Transform>(*root) {
-                let at = transform.translation;
-                let local = origin
-                    .from_world([f64::from(at.x), f64::from(at.y), f64::from(at.z)])
-                    .map_err(|e| StreamRuntimeError::BadIndex(format!("origin: {e}")))?;
-                transform.translation = Vec3::from_array(local);
+    with_level_record(world, level, mode, |world| {
+        let spawned = always.spawn(
+            world,
+            &SpawnOptions {
+                level: Some(level),
+                ..SpawnOptions::default()
+            },
+        )?;
+        for warning in &spawned.warnings {
+            tracing::warn!(target: "regia_world", "level {level}: {warning}");
+        }
+        // The set is cooked in world coordinates; local space may have moved since the first open.
+        if cell != [0; 3] {
+            move_into_local_space(world, &origin, &spawned.roots)?;
+        }
+        let settings = index.settings.clone();
+        let nav = index.nav;
+        let has_terrain = index.cells.iter().any(|c| c.has_terrain_collision);
+        // A net client keeps binds for these until their cells spawn (spec 78 § 14, spec 71 § 4.5).
+        let replicated: Vec<(u128, regia_scene::stream_grid::CellCoord)> = index
+            .replicated
+            .iter()
+            .map(|(guid, cell)| (guid.as_u128(), *cell))
+            .collect();
+        world
+            .resource_mut::<WorldStreaming>()
+            .open_level(level, index, source)?;
+        // Nothing below fails: a level that does not open leaves the resources of the open one.
+        // A level with terrain waits for its collider; other levels never see this gate.
+        if has_terrain {
+            let mut gates = world.get_resource_or_init::<StreamGates>();
+            let gate = gates.register_for_claimed_levels(TERRAIN_COLLISION_GATE, Readiness::SimReady);
+            gates.claim_level(gate, level);
+        }
+        world.insert_resource(settings);
+        world.insert_resource(origin);
+        // The nav hook builds its streamed tile cache from this.
+        if let Some(layout) = nav {
+            world.insert_resource(layout);
+        }
+        world
+            .get_resource_or_init::<StreamedReplicated>()
+            .insert_level(level, replicated);
+        if let Some(mut active) = world.get_resource_mut::<regia_scene::streaming::StreamingActive>() {
+            active.set_if_neq(regia_scene::streaming::StreamingActive(true));
+        }
+        Ok(spawned.entities)
+    })
+}
+
+/// Opens `level` as an empty record of the level manager and runs `fill`, which puts the cooked
+/// content into it. When `fill` fails the record goes again with whatever it spawned, and the
+/// library gets back what it held: an empty level left there would open as if it were the real one.
+fn with_level_record(
+    world: &mut World,
+    level: LevelId,
+    mode: LoadMode,
+    fill: impl FnOnce(&mut World) -> Result<usize, StreamOpenError>,
+) -> Result<usize, StreamOpenError> {
+    let mut library = world.get_resource_or_insert_with(LevelLibrary::new);
+    let held = library.get(level).cloned();
+    library.insert(Level::from_scene_file(level, SceneFile::default()));
+    let result = match open_level(world, level, mode) {
+        // The manager takes back what its own failed open changed.
+        Err(error) => Err(error.into()),
+        Ok(()) => fill(world).inspect_err(|_| {
+            if let Err(error) = regia_scene::level::unload_level(world, level) {
+                tracing::warn!(target: "regia_world", "level {level}: taking back a failed open: {error}");
+            }
+        }),
+    };
+    if result.is_err()
+        && let Some(mut library) = world.get_resource_mut::<LevelLibrary>()
+    {
+        match held {
+            Some(held) => library.insert(Arc::unwrap_or_clone(held)),
+            None => {
+                library.remove(level);
             }
         }
     }
-    // A level with terrain waits for its collider; other levels never see this gate.
-    if index.cells.iter().any(|c| c.has_terrain_collision) {
-        let mut gates = world.get_resource_or_init::<StreamGates>();
-        let gate = gates.register_for_claimed_levels(TERRAIN_COLLISION_GATE, Readiness::SimReady);
-        gates.claim_level(gate, level);
+    result
+}
+
+/// Takes what spawned from world coordinates into the local space of `origin`. A root without a
+/// `Transform` passes no frame down, so its nearest transformed descendants hold world coordinates
+/// and move in its place, as in a plain level's open.
+fn move_into_local_space(
+    world: &mut World,
+    origin: &WorldOrigin,
+    roots: &[Entity],
+) -> Result<(), StreamOpenError> {
+    let mut stack: Vec<Entity> = roots.to_vec();
+    while let Some(entity) = stack.pop() {
+        if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+            let at = transform.translation;
+            let local = origin
+                .from_world([f64::from(at.x), f64::from(at.y), f64::from(at.z)])
+                .map_err(|e| StreamRuntimeError::BadIndex(format!("origin: {e}")))?;
+            transform.translation = Vec3::from_array(local);
+        } else if let Some(children) = world.get::<Children>(entity) {
+            stack.extend(children.iter());
+        }
     }
-    world.insert_resource(index.settings.clone());
-    world.insert_resource(origin);
-    // The nav hook builds its streamed tile cache from this.
-    if let Some(layout) = index.nav {
-        world.insert_resource(layout);
-    }
-    // A net client keeps binds for these until their cells spawn (spec 78 § 14, spec 71 § 4.5).
-    let replicated: Vec<(u128, regia_scene::stream_grid::CellCoord)> = index
-        .replicated
-        .iter()
-        .map(|(guid, cell)| (guid.as_u128(), *cell))
-        .collect();
-    world
-        .resource_mut::<WorldStreaming>()
-        .open_level(level, index, source)?;
-    world
-        .get_resource_or_init::<StreamedReplicated>()
-        .insert_level(level, replicated);
-    if let Some(mut active) = world.get_resource_mut::<regia_scene::streaming::StreamingActive>() {
-        active.set_if_neq(regia_scene::streaming::StreamingActive(true));
-    }
-    Ok(spawned.entities)
+    Ok(())
 }
 
 /// `OnLevelUnloading`: forgets the replicated-entity table of every streamed level that unloads, so

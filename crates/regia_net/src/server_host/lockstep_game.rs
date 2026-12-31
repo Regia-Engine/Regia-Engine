@@ -73,10 +73,38 @@ pub struct LockstepHostGame<G: NetGame> {
     /// still send is refused unread (the host keeps a leaving seat until its leave frame).
     removed: std::collections::BTreeSet<SeatId>,
     started: bool,
+    /// Match events copied for the playtest recorder while its tap is on (ADR-16174).
+    playtest: Option<Vec<crate::playtest::EventKind>>,
+    /// Match events the playtest tap dropped because it was full.
+    playtest_lost: u64,
 }
 
 /// Host events a [`LockstepHostGame`] keeps for the game.
 const MAX_KEPT_EVENTS: usize = 256;
+
+/// The playtest event of a lockstep host event: desyncs, resyncs and host faults. Seat ids go
+/// in the peer field; `u32::MAX` names the whole match (a desync verdict, a host resync).
+fn playtest_event(event: &HostEvent) -> Option<crate::playtest::EventKind> {
+    use crate::playtest::EventKind;
+    match event {
+        HostEvent::Desync(verdict) => Some(EventKind::Desync {
+            peer: u32::MAX,
+            tick: verdict.tick,
+        }),
+        HostEvent::ResyncSeat { seat, tick, .. } => Some(EventKind::Resync {
+            peer: u32::from(seat.0),
+            tick: *tick,
+        }),
+        HostEvent::ResyncHost { tick, .. } => Some(EventKind::Resync {
+            peer: u32::MAX,
+            tick: *tick,
+        }),
+        HostEvent::HostFault { tick, .. } => Some(EventKind::Mark {
+            text: format!("lockstep_host_fault at tick {tick}"),
+        }),
+        _ => None,
+    }
+}
 
 impl<G: NetGame> std::fmt::Debug for LockstepHostGame<G> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -108,6 +136,8 @@ impl<G: NetGame> LockstepHostGame<G> {
             scores: SeatScores::default(),
             removed: std::collections::BTreeSet::new(),
             started: false,
+            playtest: None,
+            playtest_lost: 0,
         })
     }
 
@@ -180,6 +210,15 @@ impl<G: NetGame> HostGame for LockstepHostGame<G> {
             }
         }
         while let Some(event) = self.server.poll_event() {
+            if let Some(tapped) = &mut self.playtest
+                && let Some(kind) = playtest_event(&event)
+            {
+                if tapped.len() >= crate::playtest::tap::MAX_TAPPED_EVENTS {
+                    self.playtest_lost += 1;
+                } else {
+                    tapped.push(kind);
+                }
+            }
             if self.events.len() >= MAX_KEPT_EVENTS {
                 self.events.pop_front();
             }
@@ -193,6 +232,22 @@ impl<G: NetGame> HostGame for LockstepHostGame<G> {
 
     fn lockstep_status(&mut self) -> Option<LockstepServerStatus> {
         Some(self.status())
+    }
+
+    fn set_playtest_tap(&mut self, on: bool) {
+        self.session.set_playtest_tap(on);
+        if on != self.playtest.is_some() {
+            self.playtest = on.then(Vec::new);
+            self.playtest_lost = 0;
+        }
+    }
+
+    fn take_playtest_events(&mut self, out: &mut Vec<crate::playtest::EventKind>) -> u64 {
+        let lost = self.session.take_playtest_events(out);
+        if let Some(tapped) = &mut self.playtest {
+            out.append(tapped);
+        }
+        lost + self.playtest_lost
     }
 
     fn console_command(&mut self, cmd: &str, _rest: &str) -> Option<Vec<String>> {

@@ -144,22 +144,36 @@ fn sample_raw(version: u32) -> SaveFileRaw {
             data: vec![4],
         }],
         entity_ids: vec![SaveEntityId::Runtime(0)],
+        next_runtime_id: 1,
     }
 }
 
 #[test]
-fn format_1_layout_has_no_table_and_reads_back() {
+fn format_1_and_2_layouts_round_trip_and_v3_persists_next_runtime_id() {
     let v1 = encode_payload(&sample_raw(1)).expect("encode v1");
     let v2 = encode_payload(&sample_raw(2)).expect("encode v2");
+    let mut raw_v3 = sample_raw(3);
+    raw_v3.next_runtime_id = 5;
+    let v3 = encode_payload(&raw_v3).expect("encode v3");
     assert!(v2.len() > v1.len(), "format 2 appends the table");
+    assert!(v3.len() > v2.len(), "format 3 appends next_runtime_id");
     let back = decode_payload(1, &v1).expect("decode v1");
     assert!(back.entity_ids.is_empty());
+    assert_eq!(back.next_runtime_id, 0);
     assert_eq!(back.entities[0].components["Health"], vec![1, 2, 3]);
     let back = decode_payload(2, &v2).expect("decode v2");
     assert_eq!(back.entity_ids, vec![SaveEntityId::Runtime(0)]);
+    assert_eq!(back.next_runtime_id, 1, "inferred from Runtime(0)");
+    let back = decode_payload(3, &v3).expect("decode v3");
+    assert_eq!(back.entity_ids, vec![SaveEntityId::Runtime(0)]);
+    assert_eq!(back.next_runtime_id, 5, "format 3 keeps high-water mark");
     assert!(decode_payload(2, &v1).is_err(), "format 1 bytes lack the table");
-    // Both layouts share the header prefix.
-    for payload in [&v1, &v2] {
+    assert!(
+        decode_payload(3, &v2).is_err(),
+        "format 2 bytes lack next_runtime_id"
+    );
+    // All three layouts share the header prefix.
+    for payload in [&v1, &v2, &v3] {
         let (game, engine, ts, thumb) = decode_header_fields(payload).expect("header");
         assert_eq!(
             (game.as_str(), engine.as_str(), ts, thumb),
@@ -169,25 +183,40 @@ fn format_1_layout_has_no_table_and_reads_back() {
 }
 
 #[test]
-fn upgrade_rewrites_format_1_bytes_with_an_empty_table() {
+fn upgrade_rewrites_format_1_and_2_bytes_to_format_3() {
     let payload = encode_payload(&sample_raw(1)).expect("encode v1");
     let mut bytes = SAVE_MAGIC.to_vec();
     bytes.extend_from_slice(&1u32.to_le_bytes());
     bytes.extend_from_slice(&payload);
     bytes.extend_from_slice(&crate::save_game::crc32(&payload).to_le_bytes());
-    let upgraded = upgrade_save_bytes(&bytes).expect("upgrade");
-    assert_eq!(&upgraded[4..8], &2u32.to_le_bytes());
-    let raw = decode_payload(2, &upgraded[8..upgraded.len() - 4]).expect("format 2 payload");
-    assert_eq!(raw.version, 2);
+    let upgraded = upgrade_save_bytes(&bytes).expect("upgrade v1");
+    assert_eq!(&upgraded[4..8], &3u32.to_le_bytes());
+    let raw = decode_payload(3, &upgraded[8..upgraded.len() - 4]).expect("format 3 payload");
+    assert_eq!(raw.version, 3);
     assert!(
         raw.entity_ids.is_empty(),
         "references are converted by the game's next load"
     );
+    assert_eq!(raw.next_runtime_id, 0);
     assert_eq!(
         upgrade_save_bytes(&upgraded).expect("current"),
         upgraded,
         "current bytes stay"
     );
+
+    // Format 2 upgrades to format 3 keeping its entity id table and inferring next_runtime_id.
+    let v2_payload = encode_payload(&sample_raw(2)).expect("encode v2");
+    let mut v2_bytes = SAVE_MAGIC.to_vec();
+    v2_bytes.extend_from_slice(&2u32.to_le_bytes());
+    v2_bytes.extend_from_slice(&v2_payload);
+    v2_bytes.extend_from_slice(&crate::save_game::crc32(&v2_payload).to_le_bytes());
+    let upgraded_v2 = upgrade_save_bytes(&v2_bytes).expect("upgrade v2");
+    assert_eq!(&upgraded_v2[4..8], &3u32.to_le_bytes());
+    let raw_v2 = decode_payload(3, &upgraded_v2[8..upgraded_v2.len() - 4]).expect("format 3 payload");
+    assert_eq!(raw_v2.version, 3);
+    assert_eq!(raw_v2.entity_ids, vec![SaveEntityId::Runtime(0)]);
+    assert_eq!(raw_v2.next_runtime_id, 1);
+
     let mut damaged = bytes.clone();
     damaged[10] ^= 0xff;
     assert!(matches!(upgrade_save_bytes(&damaged), Err(SaveError::Corrupt(_))));

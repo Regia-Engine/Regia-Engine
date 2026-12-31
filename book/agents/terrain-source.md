@@ -246,13 +246,15 @@ Every inspection now also reports:
 |---|---|
 | `world_min`, `world_max` | World X/Z of the first and the last sample (the registration and the far corner) |
 | `mapping` | `{ cols, rows, meters_per_count, zero_counts, cell_m, sample0_m, world_min, world_max }`, the values a cook persists |
-| `runtime_map` | `{ loadable: true, grid_origin, world_width }` when a level loads the source exactly, else `{ loadable: false, reason }` |
+| `runtime_map` | `{ loadable: true, grid_origin, world_width, world_depth }` when a level loads the source exactly, else `{ loadable: false, reason }` |
 
-The runtime map is square in world space with one grid origin on X and Z, so a
-rectangular grid, or one whose center differs on X and Z, is not loadable. It still cooks
-and round-trips exactly; `terrain.load_level_terrain` refuses it with
-`level_terrain_mapping` and never resamples it. `terrain.load_level_terrain` reports the
-loaded `source_mapping` (null for a legacy terrain).
+The runtime map supports rectangular grids, independent 2D grid origins `[ox, oz]`,
+unequal X/Z spacing (`spacing_m`), and masked rasters under `missing_data: "holes"`
+(ADR-16594). Only an inexact round-trip (moved sample coordinates or exported counts) or
+missing samples under `missing_data: "refuse"` is refused with `level_terrain_mapping`,
+and nothing is ever resampled implicitly. `terrain.load_level_terrain` reports both
+`source_mapping` and `source_grid` (`{ spacing_m, missing_samples }`, or `null` for a
+legacy terrain).
 
 Native: `CountMapping::from_heightfield_json`, `TerrainSource::{mapping, from_counts,
 sample_world}`, `CountMapping::terrain_map` and `TerrainIndex::source_mapping`.
@@ -275,7 +277,7 @@ one service, so their previews agree on bounds, datum and units.
 ```
 
 answers `{ "job": "terrain_source:3", "state": "running" }`. The parameters are those of
-`terrain.inspect_source` (`path`, `png`, `mapping`, `limits`) plus `entity` (the
+`terrain.inspect_source` (`path`, `png`, `mapping`, `raster`, `limits`) plus `entity` (the
 destination terrain; default the selected terrain, else the lowest id) and `conversion`
 (see below). A worker job (`agent.job_status` lists it; `editor.cancel_job` and
 `editor.terrain_source_cancel` stop it) reads and decodes the source, encodes it in the
@@ -321,9 +323,12 @@ answers `{ job, state: "applied", changed, undoable, backup }`. The guards, in o
   the preview: the preview's `mapping.grid_match` is `false`, `mapping.resampled_from` is the
   source's `[columns, rows]`, and the changed-sample counts are of the resampled heights. It
   must be chosen on start (an apply cannot add it); a source of the terrain's own grid is
-  unchanged by it. The registration check then compares the fitted cell size (the source's
-  extent over the terrain's cells), so a coarser source of the same extent needs no
-  `"registration"`. A source whose cell size
+  unchanged by it. Resampling across missing samples is refused (`terrain_raster_missing_data`).
+  The registration check then compares the fitted cell size (the source's
+  extent over the terrain's cells on X and Z), so a coarser source of the same extent needs no
+  `"registration"`. An exact-grid masked source with raster policy `missing_data: "holes"`
+  cuts `SOURCE_VALID_MASK_HOLE_ID` onto the terrain's `HolesMask` on apply without fabricating
+  heights; missing samples under `missing_data: "refuse"` are refused. A source whose cell size
   or first sample differ from the terrain's by more than 1 mm needs the conversion
   `"registration"` (sample `(c, r)` goes onto the terrain's sample `(c, r)`); heights
   outside the terrain's height range need `"clamp_heights"`. Without them apply answers
@@ -390,12 +395,15 @@ A source refusal keeps its own code (`height_io_read`, `height_io_decode`,
 
 ### CLI
 
-`regia terrain source-inspect <path> [--project DIR] [--mapping M] [--png JSON] [--limits JSON]`
+`regia terrain source-inspect <path> [--project DIR] [--mapping M] [--png JSON] [--raster R] [--limits JSON]`
 prints the same preview as `terrain.inspect_source`. `regia terrain source-import <path>
---dest <dir>/heightfield.png` publishes a source as a terrain's cook input: the counts go
+--dest <dir>/heightfield.png [--raster R]` publishes a source as a terrain's cook input: the counts go
 verbatim into the 16-bit `heightfield.png` and the source's schema-2 mapping into the
-`heightfield.json` beside it, each written atomically (the PNG first). A destination of
-another grid size is refused (`terrain_source_grid_mismatch`); a destination
+`heightfield.json` beside it, each written atomically (the PNG first). When the source has
+unequal X/Z spacing or accepted missing samples (`missing_data: "holes"`), a canonical v2
+`heightfield.raster.json` is written alongside them (and an obsolete one is removed when adopting
+an equal-spacing unmasked source; missing samples under `missing_data: "refuse"` are refused
+before anything is written). A destination of another grid size is refused (`terrain_source_grid_mismatch`); a destination
 `heightfield.json` that maps counts differently, or a legacy extents file, is refused
 (`terrain_source_mapping_mismatch`) unless `--adopt-source`. `--dry-run` prints the
 preview and writes nothing. Native: `regia_agent::{read_project_source, source_summary,
@@ -421,18 +429,22 @@ wall-clock waits.
 
 A raster that is north-up, has different X and Z spacing, is registered at the outer
 cell edge or has missing samples is described with an engine-owned **raster
-descriptor** (`docs/formats/terrain.md` § 14, JSON schema
+descriptor** (v2 since ADR-16594, `docs/formats/terrain.md` § 14, JSON schema
 `docs/formats/terrain-raster-descriptor.schema.json`). Pass it as `raster`, a
-project-relative path or an inline object, to either method:
+project-relative path or an inline object, to `terrain.inspect_source`,
+`terrain.bake_overview` or `editor.terrain_source_start`:
 
 ```json
 {"method":"terrain.inspect_source","params":{
   "path":"terrain/north.json",
-  "raster":{"raster_descriptor":1,"spacing_m":[2.0,0.5],"row0":"north",
-            "registration":"edge","origin_m":[10.0,-4.0],"nodata_counts":65535}
+  "raster":{"raster_descriptor":2,"spacing_m":[2.0,0.5],"row0":"north",
+            "registration":"edge","origin_m":[10.0,-4.0],"nodata_counts":65535,
+            "missing_data":"holes"}
 }}
 ```
 
+Version 1 descriptors (`"raster_descriptor": 1`) still load and default to
+`"missing_data": "refuse"`; `regia upgrade-project --write` rewrites them to version 2.
 The descriptor replaces the source's cell size and first sample; its counts, datum
 and scale stay. `registration` is required (`center`: `origin_m` is the corner
 sample; `edge`: it is the corner cell's outer edge, so samples sit half a spacing
@@ -451,33 +463,39 @@ The report adds:
 | `raster.canonical` | Always `south` / `west`; `x_axis` is +X by column, `z_axis` +Z by row |
 | `raster.registration` | `center` or `edge` |
 | `raster.sample0_m` | Resolved first sample (after the edge offset) |
+| `raster.missing_data` | `"refuse"` or `"holes"` (v2 cook/runtime missing-data policy) |
 | `raster.missing_cells` | Up to 64 canonical `[col, row]` missing samples; `missing_cells_truncated` when there are more |
-| `runtime_map.with_holes` | With missing samples: whether the runtime map loads under the explicit hole policy |
+| `runtime_map.with_holes` | With missing samples under `"refuse"`: whether the runtime map loads if the policy is switched to `"holes"` |
 
 `min_m`, `max_m` and `corners_m` skip missing samples (`null` for a missing corner);
-a nodata sentinel is never reported as a height. `mapping` is `null` when no cooked
-count mapping can describe the source (unequal spacing or missing samples), and
-`runtime_map` refuses missing samples with `terrain_raster_missing_data` (the runtime
-map has no implicit fill). A bake paints pixels with no valid sample magenta and
+a nodata sentinel is never reported as a height. `mapping` is `null` only when unequal
+spacing or missing samples exceed what a plain schema-2 `heightfield.json` carries on its
+own (the cook stores `source_spacing_z_m` and `source_valid_mask` in `TerrainIndex` v3).
+`runtime_map` evaluates the descriptor's `missing_data` policy: `"holes"` loads directly
+with a `HoleShape::Raster` cut, while `"refuse"` refuses missing samples with
+`terrain_raster_missing_data` (the runtime map has no implicit fill) and reports
+`with_holes`. A bake paints pixels with no valid sample magenta and
 reports `missing_pixels` and `missing_rgb` (`[255, 0, 255]`); slopes use each axis's
 own spacing.
 
 | Code | Meaning |
 |---|---|
-| `terrain_raster_version` | `raster_descriptor` is not 1 |
+| `terrain_raster_version` | `raster_descriptor` is not 1 or 2 |
 | `terrain_raster_transform` | `skew_m` is not `[0, 0]`: rotated or sheared rasters are refused, never resampled |
 | `terrain_raster_mask` | `valid_mask` is not the raster's size, or an entry is not 0/1 |
-| `terrain_raster_missing_data` | No sample holds data (or, natively, the map refused missing samples) |
+| `terrain_raster_missing_data` | No sample holds data (or the map/cook refused missing samples under `missing_data: "refuse"`) |
 
 Other descriptor mistakes (nonpositive spacing, an unknown field or enum value, a
 missing `registration`) are `height_io_decode`. Each code has an `errors.explain`
 entry.
 
 Native: `RasterDescriptor::{from_json, legacy, geometry}`, `TerrainSource::{from_raster,
-with_raster, spacing_m, layout, valid_mask, missing_samples, sample_height_m,
-count_mapping, terrain_map}`, `MissingDataPolicy::{Refuse, Holes}` (the hole policy
-returns a `HoleShape::Raster` over the missing samples beside the map), `ValidMask`,
-`overview::MISSING_RGB` and `OverviewImage::missing_pixels`.
+with_raster, spacing_m, layout, valid_mask, missing_samples, missing_data_policy,
+validate_for_cook, canonical_raster_descriptor, sample_height_m, count_mapping,
+terrain_map}`, `CountMapping::terrain_map_with_source_grid`, `MissingDataPolicy::{Refuse,
+Holes}` (the hole policy returns a `HoleShape::Raster` over the missing samples beside the
+map, installed on level load under `SOURCE_VALID_MASK_HOLE_ID`), `ValidMask`,
+`migrate_raster_descriptor_json`, `overview::MISSING_RGB` and `OverviewImage::missing_pixels`.
 
 The `terrain_source` dispatcher test
 `raster_descriptor_previews_axes_registration_and_missing_cells` queues
@@ -486,8 +504,10 @@ with a nodata sample, bakes it, checks the mask and transform refusals, advances
 frame and checks with `play.expect` that the scene did not change.
 `regia cook` reads the same descriptor as `heightfield.raster.json` beside
 `heightfield.png` (with the schema-2 `heightfield.json` for datum and scale): it
-reorders the counts exactly and stores the registered mapping, and refuses unequal
-spacing and missing samples (`cargo test -p regia_asset_pipeline --test
+reorders the counts exactly, stores the registered mapping plus `source_spacing_z_m`
+(when X and Z spacing differ) and `source_valid_mask` (when missing samples are accepted
+under `missing_data: "holes"`) in `TerrainIndex` v3, and refuses missing samples under
+`missing_data: "refuse"` or v1 (`cargo test -p regia_asset_pipeline --test
 terrain_raster_cook`).
 `cargo test -p regia_terrain --test terrain_raster_metadata` covers orientation,
 spacing, registration, nodata, masks, the x86-64/aarch64 coordinate bits, the legacy
@@ -662,8 +682,12 @@ or failed with `error`) or `agent.job_status { id }`. `editor.cancel_job { id }`
 cancels: the worker checks at every bake step and once more before publication, and a
 cancelled job writes no PNG, descriptor or temporary file and leaves an earlier pair
 byte for byte. The Terrain panel's **Overview** section (output, Keep aspect ratio,
-size, Bake overview / Cancel overview) builds the same request from the Import source
-fields and shows the job's state, mapping scale and scale bar.
+size, **Layer** Shaded or Slope, **Hatch impassable slopes** with its **Maximum
+passable slope, degrees**, Bake overview / Cancel overview) builds the same request
+from the Import source fields and shows the job's state, mapping scale and scale bar.
+The panel sends `overview.layer` only for Slope and `overview.passable_max_slope_deg`
+only while the hatch is on, and offers slopes from 0.1 to 89.9 degrees; the hatch
+applies to either layer.
 
 **CLI.** `regia terrain source-overview <source> --output <png> [--fit
 preserve_aspect] [--size 512x256] [--settings '{"contour_step_m":8}'] [--marker
@@ -678,8 +702,7 @@ Errors: the reader's codes, `height_io_bad_format`, `height_io_write`,
 **Tolerance.** Two bakes of one source and settings may differ across architectures
 by at most one 8-bit step on at most 0.1 % of the pixels (`OVERVIEW_TOLERANCE`,
 recorded in the descriptor). Tests compare numbers and that tolerance; no overview
-golden image is blessed. Slope and passability layers will reach overviews only
-through the C-19 adapter.
+golden image is blessed.
 
 `cargo test -p regia_terrain --test overview_registered` covers the four corners and
 center under both fits, the image agreeing with its mapping, no data versus zero

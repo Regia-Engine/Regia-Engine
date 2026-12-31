@@ -248,6 +248,22 @@ pub fn crash_dir() -> Option<PathBuf> {
         .clone()
 }
 
+/// Where a panic report goes when no `logs://` folder was configured ([`configure`]): the settings
+/// folder's `logs` (`regia_platform::paths::default_log_dir`: `<user dir>/logs`, or `<root>/logs`
+/// under a data root). Always absolute, never the working directory; `None` where the OS names no
+/// user folder (and on Android, where the folder needs the activity: `PlatformPlugin` configures it).
+#[must_use]
+pub fn default_crash_dir() -> Option<PathBuf> {
+    #[cfg(not(target_os = "android"))]
+    {
+        crate::paths::default_log_dir().filter(|dir| dir.is_absolute())
+    }
+    #[cfg(target_os = "android")]
+    {
+        None
+    }
+}
+
 /// Installs the crash-report panic hook, chaining to any previously installed hook. Idempotent.
 pub fn install_panic_hook() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
@@ -273,7 +289,9 @@ pub fn write_crash_report(info: &std::panic::PanicHookInfo<'_>) -> Option<PathBu
     let backtrace = regia_core::memory::capturing_backtrace(std::backtrace::Backtrace::force_capture);
 
     let (logs_dir, build, os, gpu, frame, level) = snapshot();
-    let logs_dir = logs_dir?;
+    // A tool or test that never configured `logs://` still logs its panic in the settings
+    // folder, never the working directory (ADR-16006).
+    let logs_dir = logs_dir.or_else(default_crash_dir)?;
 
     let recent = regia_core::log::ring::recent(&regia_core::log::ring::LogQuery {
         limit: Some(CRASH_LOG_LINES),
@@ -309,7 +327,7 @@ pub fn write_crash_report(info: &std::panic::PanicHookInfo<'_>) -> Option<PathBu
 /// Best-effort and panic-free; `None` when no directory is configured or the write fails.
 pub fn write_device_lost_report(kind: &str, reason: &str, message: &str, exit_code: u8) -> Option<PathBuf> {
     let (logs_dir, build, os, gpu, frame, level) = snapshot();
-    let logs_dir = logs_dir?;
+    let logs_dir = logs_dir.or_else(default_crash_dir)?;
     let recent = regia_core::log::ring::recent(&regia_core::log::ring::LogQuery {
         limit: Some(CRASH_LOG_LINES),
         ..Default::default()
@@ -768,7 +786,10 @@ const MAX_CRASH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Deletes the oldest crash-report files (`crash-*.txt` and quarantined `crash-*.txt.rejected`)
 /// until at most `max_files` files and `max_bytes` bytes remain. `keep` (the report just written)
-/// is never deleted. Never panics.
+/// is never deleted. Only names the engine writes (`written_stamp`) are counted or deleted, so
+/// another `crash-*.txt` file in the folder stays. Names dated more than a day in the future go
+/// first: a wrong clock wrote them, and they must not push out the real latest reports. Never
+/// panics.
 fn prune_dir(dir: &Path, keep: &Path, max_files: usize, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -778,15 +799,17 @@ fn prune_dir(dir: &Path, keep: &Path, max_files: usize, max_bytes: u64) {
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_owned();
             let stem = name.strip_suffix(".rejected").unwrap_or(&name);
-            if !is_crash_file_name(stem) {
-                return None;
-            }
+            written_stamp(stem)?;
             let meta = e.metadata().ok()?;
             meta.is_file().then(|| (name, e.path(), meta.len()))
         })
         .collect();
-    // The timestamped names sort oldest first.
-    files.sort_by_cached_key(|f| order_key(&f.0));
+    let future = future_stamp();
+    // The timestamped names sort oldest first, after the future-dated ones.
+    files.sort_by_cached_key(|f| {
+        let plausible = written_stamp(&f.0).is_some_and(|stamp| stamp <= future.as_str());
+        (plausible, order_key(&f.0))
+    });
     let mut count = files.len();
     let mut total: u64 = files.iter().map(|f| f.2).sum();
     for (_, path, len) in &files {
@@ -801,6 +824,38 @@ fn prune_dir(dir: &Path, keep: &Path, max_files: usize, max_bytes: u64) {
             total = total.saturating_sub(*len);
         }
     }
+}
+
+/// The newest `YYYY-MM-DD_HH-MM-SS` stamp that still counts as written by a correct clock: one
+/// day from now, so a small clock correction does not reorder recent files.
+pub(crate) fn future_stamp() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (y, mo, d, h, mi, s) = civil_date_time(now.saturating_add(86_400));
+    format!("{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}")
+}
+
+/// The `YYYY-MM-DD_HH-MM-SS` part of a report name the engine writes: `crash-<stamp>[_<n>].txt`
+/// or `crash-<stamp>[_<n>]-native.txt`, with or without `.rejected`. `None` for any other name.
+fn written_stamp(name: &str) -> Option<&str> {
+    const STAMP: &[u8; 19] = b"dddd-dd-dd_dd-dd-dd";
+    let name = name.strip_suffix(".rejected").unwrap_or(name);
+    let stem = name.strip_prefix(CRASH_PREFIX)?.strip_suffix(CRASH_SUFFIX)?;
+    let (stamp, rest) = stem.split_at_checked(STAMP.len())?;
+    let stamp_ok = stamp.bytes().zip(STAMP).all(|(b, &want)| {
+        if want == b'd' {
+            b.is_ascii_digit()
+        } else {
+            b == want
+        }
+    });
+    let rest = rest.strip_suffix("-native").unwrap_or(rest);
+    let rest_ok = rest.is_empty()
+        || rest
+            .strip_prefix('_')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (stamp_ok && rest_ok).then_some(stamp)
 }
 
 /// Lists pending crash reports in the crash directory, oldest first.
@@ -908,7 +963,7 @@ fn modified_unix_ms(modified: SystemTime) -> Option<u64> {
 /// the panic hook. `None` means no configured logs directory or a write failure.
 pub fn write_hang_report(reason: &str, stacks: &str) -> Option<PathBuf> {
     let (logs_dir, build, os, gpu, frame, level) = snapshot();
-    let logs_dir = logs_dir?;
+    let logs_dir = logs_dir.or_else(default_crash_dir)?;
     let recent = regia_core::log::ring::recent(&regia_core::log::ring::LogQuery {
         limit: Some(CRASH_LOG_LINES),
         ..Default::default()
@@ -1395,6 +1450,37 @@ mod tests {
         assert!(newest.exists());
         assert!(!dir.join("crash-2026-10-06_00-00-03.txt").exists());
         assert!(dir.join("notes.txt").exists(), "non-crash files are never pruned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_dir_drops_future_dates_first_and_leaves_other_files() {
+        let dir = tmp("prune_future");
+        for name in [
+            "crash-9998-01-01_00-00-00.txt",
+            "crash-9998-01-01_00-00-00_1-native.txt",
+            "crash-9998-01-02_00-00-00.txt.rejected",
+            "crash-2020-01-01_00-00-00.txt",
+            "crash-2020-01-02_00-00-00.txt",
+            "crash-photos.txt",
+        ] {
+            std::fs::write(dir.join(name), "x").expect("seed");
+        }
+        let newest = dir.join("crash-2020-01-02_00-00-00.txt");
+        prune_dir(&dir, &newest, 2, u64::MAX);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "crash-2020-01-01_00-00-00.txt",
+                "crash-2020-01-02_00-00-00.txt",
+                "crash-photos.txt"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

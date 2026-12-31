@@ -1,0 +1,24 @@
+// Terrain rules for tiles/terrain.png (docs/formats/autotile-ron.md v2). Tile ids are
+// positions in the tileset, 16 per row from the top left.
+(
+    version: 2,
+    tileset: "terrain",
+    seed: 7,
+    border: Same,
+    terrains: [
+        (
+            // Grass over dirt: tile i is drawn for the i-th reduced neighbour mask.
+            name: "grass",
+            layout: Blob47([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46]),
+            // The fully surrounded tile sometimes shows flowers or pebbles.
+            variants: {
+                46: [(tile: 46, weight: 8), (tile: 47, weight: 1), (tile: 48, weight: 1)],
+            },
+        ),
+        (
+            // Stone floor-and-wall: index = N 1 + E 2 + S 4 + W 8.
+            name: "stone",
+            layout: Edge16([64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]),
+        ),
+    ],
+)

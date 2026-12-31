@@ -8,14 +8,14 @@ for the history panel, touched details, jump-to navigation and transaction metho
 
 | Method | What it does |
 |---|---|
-| `editor.history {}` | `{ undo, redo, undo_depth, redo_depth, dirty, cap, remapped }`: `undo` and `redo` list what each step would do, next first ("Transform gizmo", "Set PointLight.intensity", "Delete 2 entities"); `dirty` is whether the level differs from its last save; `cap` is the history limit (500); `remapped` counts entity ids that an undo or redo changed. Read only. |
+| `editor.history {}` | `{ undo, redo, undo_depth, redo_depth, dirty, cap, remapped, entries, index, transaction }`: `undo` and `redo` list what each step would do, next first ("Transform gizmo", "Set PointLight.intensity", "Delete 2 entities"); `entries` carries `{ entry, index, description, applied, documents, touched, author, utc_unix_ms }` where `author` is `{ kind: "user" \| "agent" \| "collaborator" \| "tool", client?, session?, turn?, participant? }`; `dirty` is whether the level differs from its last save; `cap` is the history limit (500); `remapped` counts entity ids that an undo or redo changed. Read only. |
 | `editor.spawn { name?, translation?, rotation?, scale?, parent? }` | Creates an entity in the open level (default name "New entity", at the origin, a root). With `parent`, the create and the parenting are one entry. Returns `{ entity, guid, name, parent, undoable }`. |
 | `editor.delete { entities?, clear_references? }` | Deletes entities with their subtrees as one entry (`entities` absent = the selection). The result lists `referrers` (entity fields elsewhere that pointed at them) and `cleared`; `clear_references: true` clears those fields in the same entry. Undo brings them back with the same guids, components, level, parent and place among their siblings. Deleted entities leave the selection. An empty list is `F0002` with `data.hierarchy_error` `hierarchy_no_entities`. |
 | `editor.reparent { entity, parent? }` | Moves an entity under `parent`, or to the root when `parent` is absent or `null`, as one entry. It is the outliner's move ([hierarchy drag and drop](editor-hierarchy.md)): `entities` moves several at once and the world pose is kept unless `keep_world: false`. A cycle or the current parent is an `invalid_params` error (`data.reparent_error`), with no entry. |
 | `editor.duplicate { entity }` | Copies the subtree with fresh guids, 1 m along +x, under the same parent. Returns the copy's root as `entity`. `entities` (or the selection) and `offset` duplicate several at once ([Outliner hierarchy edits](hierarchy.md)); the copies become the selection. |
 | `editor.add_component { entity, component, value? }` | Adds a reflected component: its default, or `value` in the JSON form `scene.get_entity` returns, with every field. If the entity already has it, the call is an error: use `editor.set_property`. |
 | `editor.remove_component { entity, component }` | Removes a component; undo restores its value. |
-| `editor.undo {}` / `editor.redo {}` | Step the stack: `{ undone \| redone, remaining, description, dirty, refused, error }`. `description` is what was undone or redone. `refused` is `null`, `"pointer_held"` when the step was refused because a mouse button is held in the editor window (see below), or `"step_failed"` when the entry's step could not run (today: a cross-map tile remap whose external map files cannot be read or replaced); then `undone` / `redone` is false and the stack is unchanged, and `error` carries the reason for `"step_failed"` (else `null`). |
+| `editor.undo { scope? }` / `editor.redo { scope? }` | Step the stack (`scope` `"all"`, the default: the newest entry; `"focused"`: what Ctrl+Z steps, see [Command safety](command-safety.md)): `{ undone \| redone, remaining, description, dirty, refused, error }`. `description` is what was undone or redone. `refused` is `null`, `"pointer_held"` when the step was refused because a mouse button is held in the editor window (see below), or `"step_failed"` when the entry's step could not run (today: a cross-map tile remap whose external map files cannot be read or replaced); then `undone` / `redone` is false and the stack is unchanged, and `error` carries the reason for `"step_failed"` (else `null`). |
 
 `editor.set_transform` and `editor.set_property` (on the [editor surface](editor.md) page) are
 one entry per call too.
@@ -28,6 +28,21 @@ every `editor.*` call that takes an entity, and the undo entries recorded before
 reaching the entity. Results always report the current id. Hosted scene-edit calls also follow
 this map in the edit world. Scene read calls and runtime/play worlds use current ids: after an
 undo, look the entity up again with `scene.query_entities` before making those calls.
+
+## Authored history entries
+
+Every retained entry on `editor.history` carries:
+
+- `author`: `{ kind, client?, session?, turn?, participant? }`, where `kind` is `"user"` for local
+  editor UI edits, `"agent"` for hosted sessions (with `client`, `session`, and `turn` while a turn
+  is open) or external agent clients, `"collaborator"` (with `participant`) for remote co-editing
+  edits, and `"tool"` (with `client`) for out-of-process scoped tools.
+- `utc_unix_ms`: creation time in UTC Unix milliseconds.
+
+The Undo History panel shows an author column ("You", the agent's configured name, a collaborator's
+display name, or tool name) and UTC timestamp beside every row. Because the undo stack lives in
+memory, entries do not persist across editor restarts; for durable multi-document checkpoints, use
+[History markers](history-markers.md).
 
 ## Dirty and saved
 
@@ -57,8 +72,10 @@ $ regia agent call editor.set_transform "{\"entity\":$ROCK,\"translation\":[2,0,
 
 ## In the editor
 
-Ctrl+Z undoes, and Ctrl+Shift+Z or Ctrl+Y redoes (Cmd on macOS). These shortcuts do nothing while
-a text field has focus, since the field has its own undo, or while the game is playing. The Edit
+Ctrl+Z undoes, and Ctrl+Shift+Z or Ctrl+Y redoes (Cmd on macOS). In a document editor
+(a graph, a sequence, a camera asset) they step the newest edit of the open document, also when
+other edits were made after it; in every other panel they step the newest edit. While a text field
+has focus they step the field's own typing, and while the game is playing they do nothing. The Edit
 menu shows the next step's description. A gizmo drag, a slider scrub or a node drag is one entry.
 The entry ends when the mouse button is released, so two drags are two entries.
 
@@ -85,9 +102,9 @@ toast naming the reason ("Undo failed: …"); the entry can be stepped again onc
 The asset panels' edits are entries on the same stack (P-322, ADR-8365): curve, chooser and data
 tables, the car, trailer and aircraft in Vehicle Tuning, the Theme panel's draft, the UI Animation
 editor's library and the UI designer's documents. `editor.undo` and Ctrl+Z step them like scene
-edits. Each panel's own Undo button or method steps the same stack, but only when the next step is
-an edit of the document that panel has open (otherwise it answers its nothing-to-undo error, as
-before; the editor's Undo steps everything):
+edits. Each panel's own Undo button steps the newest edit of the document that panel has open, also
+when other edits were made after it. The panel's method steps the same stack, but only when the
+next step is an edit of that document (otherwise it answers its nothing-to-undo error):
 `editor.theme_panel_set { history: "undo" }`, `editor.ui_anim_edit { op: "undo" }`,
 `editor.ui_designer_edit { op: "undo" }` and `editor.vehicle_tuning_undo { asset: "trailer" }`
 (or `"aircraft"`); each answers with the state after the step, and while a transaction is open

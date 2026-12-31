@@ -31,6 +31,8 @@ mod world;
 mod agent_gaps;
 // The entropy-coded state frame (spec 72 § 18, ADR-3315).
 mod net_entropy;
+// The compressed game payload (ADR-16964).
+mod net_payload;
 // Prefab variants, the physical camera and profile captures (spec 83, ADR-2323).
 mod variants;
 // IES LM-63 photometric profiles, text and cooked (ADR-2592).
@@ -45,6 +47,8 @@ mod terrain_level;
 mod viewer_env;
 // Cooked voxel far proxies (ADR-2445, ADR-2655).
 mod voxel_far;
+// A node's cooked canopy crowns (ADR-16649).
+mod canopy_crowns;
 // The cooked payload of a `.webm` / `.mkv` source (ADR-2410).
 mod cooked_video;
 // The product viewer contracts Regia owns (ADR-2535).
@@ -62,6 +66,7 @@ mod bake_checkpoint;
 mod cues;
 // The contact-sound bank (`.impactbank.ron`, ADR-3270).
 mod impactbank;
+mod project_save;
 // The meshlayers formats (spec 121 § 9, ADR-8112).
 mod world_geom;
 // A hover hull and ticks (`regia_detsim::hover`).
@@ -84,6 +89,8 @@ mod match_rules;
 mod ruleset;
 // `anim.gait_simulate` and `anim.foot_plant_simulate` parameters (ADR-8708).
 mod locomotion;
+// The parameters of a live retarget session: `anim.retarget_live_start`, `_push` and `_stop`.
+mod retarget_live;
 // The match-save container (`.matchsave` v1, ADR-10372).
 mod match_save;
 // Foliage dynamics: `.plantdyn.ron` and `.plantdyn.bin` v1 (spec 141 § 11.2, ADR-10974).
@@ -109,6 +116,21 @@ mod ragdoll_v2;
 mod state_container;
 // Physics capture files: `.physrec` v1 (ADR-15324).
 mod physrec;
+// Lockstep session scripts and the small peer records no other net target decodes (ADR-16183).
+mod net_wire_fuzz;
+// Live dial overlay: `.tune.ron` v1 (ADR-16389).
+mod tune;
+// Host hand-off announcements and rosters with a relay route (ADR-16153).
+mod handoff_route;
+// Crowd agents: `.crowdbrain.ron`, `.motiontree.ron`, `.crowdplace.ron`, `.crowdarchetype.ron` and
+// `.crowdbake.bin` v1 (spec 146, ADR-15606, ADR-16641).
+mod crowd;
+// Socket tile sets: `.wfctiles.ron` v1 (ADR-15572).
+mod wfc_tileset;
+// Cooked web virtual-geometry pack: `.vgpack` v1 (ADR-15788, spec 147 § 3).
+mod webvg_pack;
+// The voxel core's readers: `.voxfield` v1 and the `VXOL` v1 op log (ADR-16833).
+mod voxel_core;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -196,6 +218,7 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(net_entropy::targets());
         all.extend(variants::targets());
         all.extend(voxel_far::targets());
+        all.extend(canopy_crowns::targets());
         all.extend(light_profiles::targets());
         all.extend(fluid::targets());
         all.extend(net_trust::targets());
@@ -212,6 +235,7 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(bake_checkpoint::targets());
         all.extend(cues::targets());
         all.extend(impactbank::targets());
+        all.extend(project_save::targets());
         all.extend(world_geom::targets());
         all.extend(hover::targets());
         all.extend(det_state::targets());
@@ -222,6 +246,7 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(match_rules::targets());
         all.extend(ruleset::targets());
         all.extend(locomotion::targets());
+        all.extend(retarget_live::targets());
         all.extend(match_save::targets());
         all.extend(plantdyn::targets());
         all.extend(net_hub_policy::targets());
@@ -235,6 +260,26 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(state_container::targets());
         all.extend(ragdoll_v2::targets());
         all.extend(physrec::targets());
+        all.extend(net_wire_fuzz::targets());
+        all.extend(tune::targets());
+        all.extend(net_payload::targets());
+        all.extend(handoff_route::targets());
+        all.push(FuzzTarget {
+            name: "collision_decompose_mesh",
+            format: None,
+            format_version: 0,
+            round_trip: true,
+            input: FuzzInput::Text {
+                fixture: crate::collision_decompose::fuzz_fixture,
+                load: crate::collision_decompose::fuzz_load,
+            },
+        });
+        all.push(geometry_graph::target());
+        all.extend(gaussian_splats::targets());
+        all.extend(crowd::targets());
+        all.extend(wfc_tileset::targets());
+        all.extend(webvg_pack::targets());
+        all.extend(voxel_core::targets());
         all
     })
 }
@@ -578,3 +623,7 @@ mod tests {
         assert!(!report.is_clean());
     }
 }
+
+mod geometry_graph;
+
+mod gaussian_splats;

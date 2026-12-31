@@ -95,14 +95,24 @@ fn boundary_files(root: &Path) -> Vec<PathBuf> {
         "crates/regia_fluid/src/cache.rs",
     ];
     let mut files: Vec<PathBuf> = exact.iter().map(|p| root.join(p)).collect();
-    // The agent crate in full, subdirectories included (`render_out/` parses `params` too): its
+    // The agent crates in full, subdirectories included (`render_out/` parses `params` too): the
     // server reads the socket and every handler reads `params`.
-    let agent_dir = root.join("crates/regia_agent/src");
-    if agent_dir.is_dir() {
-        collect_rs(&agent_dir, &mut files);
-    } else {
-        // `run` reports a listed path that does not exist as a stale boundary list.
-        files.push(agent_dir);
+    for krate in [
+        "regia_agent",
+        "regia_agent_content",
+        "regia_agent_core",
+        "regia_agent_play",
+        "regia_agent_render",
+        "regia_agent_sim",
+        "regia_agent_world",
+    ] {
+        let agent_dir = root.join("crates").join(krate).join("src");
+        if agent_dir.is_dir() {
+            collect_rs(&agent_dir, &mut files);
+        } else {
+            // `run` reports a listed path that does not exist as a stale boundary list.
+            files.push(agent_dir);
+        }
     }
     files.sort();
     files.dedup();

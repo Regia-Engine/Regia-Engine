@@ -16,7 +16,7 @@
 use super::aec::{AEC_MAX_DELAY_MS, AecStats, EchoCanceller};
 use super::agc::{AgcStats, AutoGain};
 use super::capture::HighPass;
-use super::denoise::{NoiseSuppressor, NoiseSuppressorStats};
+use super::denoise::{ActiveSuppressor, NoiseSuppressorStats, strong_available};
 use super::settings::{NoiseSuppression, ProcessingSettings};
 use regia_core::clock::Instant;
 use std::collections::VecDeque;
@@ -34,8 +34,12 @@ pub const REFERENCE_MAX_FRAMES: usize = 2;
 const BUS_TAP_MAX_FRAMES: usize = (AEC_MAX_DELAY_MS as usize / 20) + 6;
 
 /// Stage names, as `voice_chat.status` `effective_processing` and `voice_chat.processing` report
-/// them, in chain order.
+/// them, in chain order. The noise suppression stage is [`STRONG_STAGE_NAME`] while the recurrent
+/// network runs ([`ProcessingChain::stage_names`] has the names in effect).
 pub const STAGE_NAMES: [&str; 4] = ["high_pass", "echo_cancel", "noise_suppression_light", "agc"];
+
+/// Name of the noise suppression stage while the recurrent network runs.
+pub const STRONG_STAGE_NAME: &str = "noise_suppression_strong";
 
 /// Where the echo canceller's far-end reference comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,7 +123,7 @@ pub struct ProcessingChain {
     frame_samples: usize,
     high_pass: HighPass,
     aec: Option<Box<EchoCanceller>>,
-    noise: Option<Box<NoiseSuppressor>>,
+    noise: Option<ActiveSuppressor>,
     agc: Option<AutoGain>,
     reference_source: EchoReference,
     reference: VecDeque<f32>,
@@ -170,9 +174,9 @@ impl ProcessingChain {
             self.reference.clear();
             self.warned_no_reference = false;
         }
-        let ns_on = settings.noise_suppression != NoiseSuppression::Off;
-        if ns_on != self.noise.is_some() {
-            self.noise = ns_on.then(|| Box::new(NoiseSuppressor::new(self.rate)));
+        let level = ActiveSuppressor::resolve(settings.noise_suppression, self.rate);
+        if level != self.active_noise_suppression() {
+            self.noise = ActiveSuppressor::new(level, self.rate);
         }
         if settings.agc != self.agc.is_some() {
             self.agc = settings.agc.then(AutoGain::new);
@@ -184,6 +188,45 @@ impl ProcessingChain {
     #[must_use]
     pub fn settings(&self) -> ProcessingSettings {
         self.settings
+    }
+
+    /// The noise suppression level that runs. Differs from the requested level when `Strong` is
+    /// requested and [`Self::strong_available`] is false: `Light` runs then.
+    #[must_use]
+    pub fn active_noise_suppression(&self) -> NoiseSuppression {
+        self.noise
+            .as_ref()
+            .map_or(NoiseSuppression::Off, ActiveSuppressor::level)
+    }
+
+    /// Delay the active noise suppression adds to the capture, in samples at the chain's rate (0
+    /// when it is off).
+    #[must_use]
+    pub fn noise_suppression_latency_samples(&self) -> usize {
+        self.noise.as_ref().map_or(0, ActiveSuppressor::latency_samples)
+    }
+
+    /// Delay the active noise suppression adds to the capture, in milliseconds.
+    #[must_use]
+    pub fn noise_suppression_latency_ms(&self) -> f32 {
+        self.noise_suppression_latency_samples() as f32 * 1000.0 / self.rate.max(1) as f32
+    }
+
+    /// Whether [`NoiseSuppression::Strong`] runs its recurrent network here: the feature
+    /// `voice-denoise-rnn` is built and the chain is at a voice profile rate (16, 24 or 48 kHz).
+    #[must_use]
+    pub fn strong_available(&self) -> bool {
+        strong_available(self.rate)
+    }
+
+    /// The stage names in chain order, with the active noise suppressor's own name.
+    #[must_use]
+    pub fn stage_names(&self) -> [&'static str; 4] {
+        let mut names = STAGE_NAMES;
+        if self.active_noise_suppression() == NoiseSuppression::Strong {
+            names[2] = STRONG_STAGE_NAME;
+        }
+        names
     }
 
     /// The sample rate the chain runs at.
@@ -286,18 +329,19 @@ impl ProcessingChain {
     /// only run when named).
     #[must_use]
     pub fn effective(&self, deterministic: bool) -> Vec<&'static str> {
+        let names = self.stage_names();
         let mut out = Vec::new();
         if !deterministic {
-            out.push(STAGE_NAMES[0]);
+            out.push(names[0]);
         }
         if self.echo_cancel_effective() {
-            out.push(STAGE_NAMES[1]);
+            out.push(names[1]);
         }
         if self.noise.is_some() {
-            out.push(STAGE_NAMES[2]);
+            out.push(names[2]);
         }
         if self.agc.is_some() {
-            out.push(STAGE_NAMES[3]);
+            out.push(names[3]);
         }
         out
     }
@@ -413,7 +457,7 @@ impl ProcessingChain {
                 );
             }
         }
-        if let Some(ns) = self.noise.as_deref_mut() {
+        if let Some(ns) = self.noise.as_mut() {
             let _span = tracing::trace_span!("voice_chat_denoise").entered();
             self.backup.copy_from_slice(frame);
             let start = Instant::now();
@@ -422,7 +466,9 @@ impl ProcessingChain {
             if frame.iter().any(|s| !s.is_finite()) {
                 frame.copy_from_slice(&self.backup);
                 self.stats.stages[2].bypassed += 1;
-                *ns = NoiseSuppressor::new(self.rate);
+                if let Some(fresh) = ActiveSuppressor::new(ns.level(), self.rate) {
+                    *ns = fresh;
+                }
             }
         }
         if let Some(agc) = self.agc.as_mut() {
@@ -715,20 +761,93 @@ mod tests {
         assert_eq!(s.reference_underruns, 1);
     }
 
-    /// `strong` runs the light suppressor (the network is not built) and reports it as light.
-    #[test]
-    fn strong_reports_as_light() {
-        let chain = ProcessingChain::new(
+    fn chain_with(noise_suppression: NoiseSuppression, rate: u32) -> ProcessingChain {
+        ProcessingChain::new(
             ProcessingSettings {
-                noise_suppression: NoiseSuppression::Strong,
+                noise_suppression,
                 ..ProcessingSettings::default()
             },
-            24_000,
-        );
+            rate,
+        )
+    }
+
+    /// Without the network built, `strong` runs the light suppressor and reports it as light.
+    #[cfg(not(feature = "voice-denoise-rnn"))]
+    #[test]
+    fn strong_reports_as_light() {
+        let chain = chain_with(NoiseSuppression::Strong, 24_000);
         assert_eq!(
             chain.effective(false),
             vec!["high_pass", "noise_suppression_light"]
         );
+        assert_eq!(chain.active_noise_suppression(), NoiseSuppression::Light);
+        assert_eq!(chain.settings().noise_suppression, NoiseSuppression::Strong);
+        assert!(!chain.strong_available());
+    }
+
+    /// With the network built, `strong` runs it at every profile rate and says so; the counters
+    /// come from the network.
+    #[cfg(feature = "voice-denoise-rnn")]
+    #[test]
+    fn strong_reports_strong_when_built() {
+        for rate in [16_000u32, 24_000, 48_000] {
+            let mut chain = chain_with(NoiseSuppression::Strong, rate);
+            assert_eq!(
+                chain.effective(false),
+                vec!["high_pass", "noise_suppression_strong"]
+            );
+            assert_eq!(chain.active_noise_suppression(), NoiseSuppression::Strong);
+            assert!(chain.strong_available());
+            let mut frame = white_noise((rate / 50) as usize, 1, -30.0);
+            chain.process(&mut frame);
+            let s = chain.stats();
+            assert_eq!((s.stages[2].frames, s.stages[2].bypassed), (1, 0));
+            assert_eq!((s.noise.hops, s.noise.ffts), (2, 6));
+        }
+        // A rate no profile uses falls back to light and reports it.
+        let chain = chain_with(NoiseSuppression::Strong, 32_000);
+        assert_eq!(chain.active_noise_suppression(), NoiseSuppression::Light);
+        assert!(!chain.strong_available());
+    }
+
+    /// The chain reports the delay of the suppressor that runs: 10 ms for light and for strong at
+    /// 48 kHz, 13 ms for strong with rate conversion, nothing when off.
+    #[cfg(feature = "voice-denoise-rnn")]
+    #[test]
+    fn strong_latency_is_reported() {
+        for (rate, samples, ms) in [
+            (16_000u32, 208usize, 13.0f32),
+            (24_000, 312, 13.0),
+            (48_000, 480, 10.0),
+        ] {
+            let chain = chain_with(NoiseSuppression::Strong, rate);
+            assert_eq!(chain.noise_suppression_latency_samples(), samples, "{rate}");
+            assert!((chain.noise_suppression_latency_ms() - ms).abs() < 1e-3, "{rate}");
+            let light = chain_with(NoiseSuppression::Light, rate);
+            assert_eq!(light.noise_suppression_latency_samples(), rate as usize / 100);
+        }
+        let off = chain_with(NoiseSuppression::Off, 16_000);
+        assert_eq!(off.noise_suppression_latency_samples(), 0);
+    }
+
+    /// Changing between light and strong starts the new suppressor; setting the same level again
+    /// keeps what it learned.
+    #[cfg(feature = "voice-denoise-rnn")]
+    #[test]
+    fn switching_levels_rebuilds_the_suppressor() {
+        let mut chain = chain_with(NoiseSuppression::Light, 16_000);
+        let mut frame = white_noise(320, 1, -30.0);
+        chain.process(&mut frame);
+        let strong = ProcessingSettings {
+            noise_suppression: NoiseSuppression::Strong,
+            ..ProcessingSettings::default()
+        };
+        chain.configure(strong);
+        assert_eq!(chain.active_noise_suppression(), NoiseSuppression::Strong);
+        assert_eq!(chain.stats().noise.hops, 0);
+        chain.process(&mut frame);
+        chain.configure(ProcessingSettings { agc: true, ..strong });
+        assert_eq!(chain.stats().noise.hops, 2);
     }
 
     /// The whole chain in order on a far-end echo plus near-end noise: the echo is removed

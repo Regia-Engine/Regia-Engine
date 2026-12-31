@@ -507,9 +507,11 @@ pub(crate) fn section_strip(
         }
     }
     if let Some(error) = &panel.error {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            error,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
     world.insert_resource(strip);
@@ -908,7 +910,7 @@ fn properties(
             .data(|d| d.get_temp::<String>(id))
             .unwrap_or_else(|| fields.name.clone());
         let response = ui
-            .add(egui::TextEdit::singleline(&mut text).desired_width(160.0))
+            .add(crate::controls::floor_singleline(ui, &mut text).desired_width(160.0))
             .labelled_by(label.id);
         if response.changed() {
             ui.data_mut(|d| d.insert_temp(id, text.clone()));
@@ -1108,7 +1110,7 @@ fn video_target_row(
             .data(|d| d.get_temp::<String>(id))
             .unwrap_or_else(|| binding.clone());
         let response = ui
-            .add(egui::TextEdit::singleline(&mut text).desired_width(100.0))
+            .add(crate::controls::floor_singleline(ui, &mut text).desired_width(100.0))
             .labelled_by(label.id);
         if response.changed() {
             ui.data_mut(|d| d.insert_temp(id, text.clone()));
@@ -1151,7 +1153,10 @@ fn sub_binding_row(ui: &mut egui::Ui, panel: &SeqCurvePanel, channel: &Channel) 
         for (from, to) in &section.bindings {
             ui.label(format!("{from} → {to}"));
             let remove = crate::a11y_audit::name(
-                ui.small_button(tr!("ed-seq-sections-remove", "remove { $from }", from = from)),
+                ui.add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-seq-sections-remove", "remove { $from }", from = from),
+                )),
                 egui::WidgetType::Button,
                 &tr!(
                     "ed-seq-sections-remove-the-binding-of",
@@ -1174,7 +1179,7 @@ fn sub_binding_row(ui: &mut egui::Ui, panel: &SeqCurvePanel, channel: &Channel) 
         let mut to = ui.data(|d| d.get_temp::<String>(id_to)).unwrap_or_default();
         let target = crate::a11y_audit::name(
             ui.add(
-                egui::TextEdit::singleline(&mut from)
+                crate::controls::floor_singleline(ui, &mut from)
                     .desired_width(90.0)
                     .hint_text(tr!("ed-seq-sections-target", "target")),
             ),
@@ -1186,7 +1191,7 @@ fn sub_binding_row(ui: &mut egui::Ui, panel: &SeqCurvePanel, channel: &Channel) 
         );
         let binds = crate::a11y_audit::name(
             ui.add(
-                egui::TextEdit::singleline(&mut to)
+                crate::controls::floor_singleline(ui, &mut to)
                     .desired_width(90.0)
                     .hint_text(tr!("ed-seq-sections-binds-as", "binds as")),
             ),
@@ -1250,7 +1255,7 @@ fn binding_row(ui: &mut egui::Ui, world: &World, entity: Entity) -> Option<Strip
         let id = ui.id().with(("seq_binding_to", entity));
         let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
         let response = crate::a11y_audit::name(
-            ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0)),
+            ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(120.0)),
             egui::WidgetType::TextEdit,
             &tr!("ed-seq-sections-new-binding-name", "New binding name"),
         );
@@ -1355,17 +1360,33 @@ fn spawn_row(ui: &mut egui::Ui, world: &World, entity: Entity) -> Option<StripAc
         );
         ui.data_mut(|d| d.insert_temp(pick, binding.clone()));
         let current = sequence.spawnables.iter().find(|s| s.binding == binding).cloned();
-        let mut spawned = current.is_some();
+        // A spawnable needs a prefab, so a new one stays a draft of this row until one is picked.
+        let draft_id = ui.id().with(("seq_kind_draft", entity, binding.as_str()));
+        if current.is_some() {
+            ui.data_mut(|d| d.remove::<Spawnable>(draft_id));
+        }
+        let draft = ui.data(|d| d.get_temp::<Spawnable>(draft_id));
+        let was_spawned = current.is_some() || draft.is_some();
+        let mut spawned = was_spawned;
         ui.radio_value(&mut spawned, false, tr!("ed-seq-sections-bound", "Bound"));
         ui.radio_value(&mut spawned, true, tr!("ed-seq-sections-spawnable", "Spawnable"));
-        if spawned != current.is_some() {
-            out = Some(StripAction::BindingKind {
-                binding: binding.clone(),
-                spawn: spawned.then(|| Spawnable::new(binding.clone(), "", 0.0)),
-            });
+        if spawned != was_spawned {
+            if spawned {
+                let new = Spawnable::new(binding.clone(), "", 0.0);
+                ui.data_mut(|d| d.insert_temp(draft_id, new));
+                ui.ctx().request_repaint();
+            } else if current.is_some() {
+                out = Some(StripAction::BindingKind {
+                    binding: binding.clone(),
+                    spawn: None,
+                });
+            } else {
+                ui.data_mut(|d| d.remove::<Spawnable>(draft_id));
+            }
             return;
         }
-        let Some(spawn) = current else {
+        let is_draft = current.is_none();
+        let Some(spawn) = current.or(draft) else {
             return;
         };
         let mut edited = spawn.clone();
@@ -1425,10 +1446,15 @@ fn spawn_row(ui: &mut egui::Ui, world: &World, entity: Entity) -> Option<StripAc
             tr!("ed-seq-sections-keep-on-stop", "keep on stop"),
         );
         if edited != spawn {
-            out = Some(StripAction::BindingKind {
-                binding: binding.clone(),
-                spawn: Some(edited),
-            });
+            if is_draft {
+                ui.data_mut(|d| d.insert_temp(draft_id, edited.clone()));
+            }
+            if !is_draft || !edited.prefab.is_empty() {
+                out = Some(StripAction::BindingKind {
+                    binding: binding.clone(),
+                    spawn: Some(edited),
+                });
+            }
         }
     });
     out
@@ -1480,6 +1506,12 @@ struct BindingKindEdit {
 }
 
 impl EditorCommand for BindingKindEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::entity(
+            crate::command::scope::SEQUENCE,
+            self.player.to_bits(),
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         if let Some(mut player) = world.get_mut::<SequencePlayer>(self.player) {
             player.replace_sequence(self.after.clone());
@@ -3815,5 +3847,89 @@ mod tests {
             vec![(0, "bell".to_string(), Some("boss".to_string()))],
             "focus loss sets the pair once"
         );
+    }
+
+    /// The **Binding kind** row by pointer alone: Spawnable shows the prefab picker without
+    /// touching the sequence, a picked prefab makes the spawnable as one undo entry, and Bound
+    /// takes an unfinished choice back.
+    #[test]
+    fn a_binding_becomes_a_spawnable_from_the_row() {
+        struct Row {
+            ctx: egui::Context,
+            tree: Option<egui::accesskit::TreeUpdate>,
+        }
+        impl Row {
+            fn frame(&mut self, world: &mut World, entity: Entity, events: Vec<egui::Event>) {
+                let mut action = None;
+                let tree = crate::canvas_keys::test_input::frame(&self.ctx, [900.0, 400.0], events, |ui| {
+                    if let Some(a) = spawn_row(ui, world, entity) {
+                        action = Some(a);
+                    }
+                });
+                self.tree = Some(tree);
+                if let Some(StripAction::BindingKind { binding, spawn }) = action {
+                    set_binding_kind(world, entity, &binding, spawn).expect("a complete choice");
+                }
+            }
+            fn find(&self, name: &str) -> Option<egui::Pos2> {
+                let tree = self.tree.as_ref().expect("a frame ran");
+                tree.nodes
+                    .iter()
+                    .filter(|(_, n)| n.label() == Some(name))
+                    .find_map(|(_, n)| n.bounds())
+                    .map(|r| egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32))
+            }
+            fn click(&mut self, world: &mut World, entity: Entity, name: &str) {
+                let pos = self.find(name).unwrap_or_else(|| panic!("no `{name}`"));
+                self.frame(world, entity, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let event = egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    self.frame(world, entity, vec![event]);
+                }
+                self.frame(world, entity, vec![]);
+                self.frame(world, entity, vec![]);
+            }
+        }
+        let root = regia_test_utils::unique_temp_dir("seq-kind-row");
+        std::fs::create_dir_all(root.join("actors")).expect("dirs");
+        std::fs::write(root.join("actors/hero.prefab.ron"), "").expect("file");
+        let (mut world, player) = world_with_player();
+        world.init_resource::<UndoStack>();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        let spawnables = |world: &World| {
+            let p = world.get::<SequencePlayer>(player).expect("player");
+            p.sequence().spawnables.clone()
+        };
+        let mut row = Row {
+            ctx: egui::Context::default(),
+            tree: None,
+        };
+        row.frame(&mut world, player, vec![]);
+        row.frame(&mut world, player, vec![]);
+        assert!(row.find("Prefab").is_none());
+        row.click(&mut world, player, "Spawnable");
+        assert!(row.find("Prefab").is_some(), "the picker shows");
+        assert!(spawnables(&world).is_empty(), "nothing is written yet");
+        row.click(&mut world, player, "Bound");
+        assert!(row.find("Prefab").is_none(), "Bound takes it back");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+        row.click(&mut world, player, "Spawnable");
+        row.click(&mut world, player, "Prefab");
+        row.click(&mut world, player, "actors/hero.prefab.ron");
+        let made = spawnables(&world);
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].prefab, "actors/hero.prefab.ron");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+        row.click(&mut world, player, "Bound");
+        assert!(spawnables(&world).is_empty());
+        assert!(row.find("Prefab").is_none(), "no unfinished choice is left over");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

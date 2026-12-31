@@ -52,6 +52,9 @@ pub struct PanelState {
     issues: Option<(u64, std::sync::Arc<Vec<LogicIssue>>)>,
     /// Each wired node's rule and action index, for the revision they were computed for.
     owners: Option<(u64, std::sync::Arc<NodeOwners>)>,
+    /// The palette's task docs and each rule's sentence, for the document and catalog revisions
+    /// they were read at.
+    docs: Option<((u64, u64), std::sync::Arc<PanelDocs>)>,
     /// The palette's search text.
     search: String,
     /// The search text of a dropped wire's menu.
@@ -636,6 +639,22 @@ pub fn add_wired_ops(
     ops
 }
 
+/// The ops that splice palette entry `op` into the wire `from → to` at `at` (one undo step).
+///
+/// The new node takes `from`'s wire on its input and drives `to` from its output. `from`'s old
+/// wire is removed in the same batch. The new node's id is the document's `next_id`, the same
+/// id [`add_wired_ops`] captures.
+#[must_use]
+pub fn splice_ops(doc: &LogicGraphDoc, op: &LogicOp, at: [f32; 2], from: NodeId, to: NodeId) -> Vec<LogicOp> {
+    let id = doc.next_id;
+    vec![
+        LogicOp::Disconnect { from, to },
+        placed(doc, op, at),
+        LogicOp::Connect { from, to: id },
+        LogicOp::Connect { from: id, to },
+    ]
+}
+
 /// A palette op placed at `at`; a new event gets a free rule name.
 fn placed(doc: &LogicGraphDoc, op: &LogicOp, at: [f32; 2]) -> LogicOp {
     let mut op = op.clone();
@@ -654,9 +673,18 @@ fn placed(doc: &LogicGraphDoc, op: &LogicOp, at: [f32; 2]) -> LogicOp {
     op
 }
 
+/// What the panel reads from task docs (spec 143 § 4.3): each palette task's doc and each rule
+/// head's sentence.
+#[derive(Default)]
+struct PanelDocs {
+    tasks: BTreeMap<String, regia_ai::TaskDoc>,
+    sentences: BTreeMap<NodeId, String>,
+}
+
 struct Viewer<'a> {
     doc: &'a LogicGraphDoc,
     tasks: &'a [String],
+    sentences: &'a BTreeMap<NodeId, String>,
     errors: &'a BTreeMap<NodeId, String>,
     live: Option<&'a LiveView>,
     owners: &'a NodeOwners,
@@ -716,21 +744,6 @@ pub struct PinGeometry {
 /// How far from a wire (canvas points at zoom 1) the pointer still hovers it.
 pub const WIRE_HOVER_DISTANCE: f32 = 6.0;
 
-/// The horizontal run a wire takes out of an out pin and into an in pin before it turns.
-const WIRE_RUN: f32 = 18.0;
-
-/// The distance from `p` to the segment `a`-`b`.
-fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
-    let ab = b - a;
-    let len2 = ab.length_sq();
-    let t = if len2 > 0.0 {
-        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (a + ab * t - p).length()
-}
-
 impl PinGeometry {
     /// Starts a canvas pass.
     fn begin(&mut self) {
@@ -763,8 +776,8 @@ impl PinGeometry {
     }
 
     /// The wire under the pointer: `(from, to)` of `wires`, nearest first, within
-    /// [`WIRE_HOVER_DISTANCE`] (scaled with the zoom) of the path the wire takes: a run out of the
-    /// out pin, a straight span, a run into the in pin. `None` while the pointer is over a node.
+    /// [`WIRE_HOVER_DISTANCE`] (scaled with the zoom) of the Bézier the canvas draws.
+    /// `None` while the pointer is over a node.
     #[must_use]
     pub fn hovered_wire(&self, wires: &BTreeMap<NodeId, NodeId>) -> Option<(NodeId, NodeId)> {
         let pointer = self.pointer?;
@@ -787,22 +800,40 @@ impl PinGeometry {
             };
             let start = egui::pos2(a.right(), *ya);
             let end = egui::pos2(b.left(), *yb);
-            let path = [
-                start,
-                start + egui::vec2(WIRE_RUN, 0.0),
-                end - egui::vec2(WIRE_RUN, 0.0),
-                end,
-            ];
-            let d = path
-                .windows(2)
-                .map(|w| segment_distance(pointer, w[0], w[1]))
-                .fold(f32::INFINITY, f32::min);
+            let d = crate::graph_kit::bezier5::distance(pointer, start, end);
             if d <= reach && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, (from, to)));
             }
         }
         best.map(|(_, wire)| wire)
     }
+}
+
+/// The document wire under `at` (graph space), using the pins the canvas recorded this frame.
+fn logic_wire_under(
+    doc: &LogicGraphDoc,
+    pins: &crate::graph_kit::overlay::SharedPins,
+    snarl: &Snarl<NodeId>,
+    at: egui::Pos2,
+) -> Option<(NodeId, NodeId)> {
+    use crate::graph_kit::overlay::PinKey;
+    let recorded = crate::graph_kit::overlay::lock(pins).pins();
+    let sids: BTreeMap<NodeId, egui_snarl::NodeId> =
+        snarl.nodes_pos_ids().map(|(sid, _, id)| (*id, sid)).collect();
+    let wires = doc.wires.iter().filter_map(|(&from, &to)| {
+        let out = PinKey::Out(OutPinId {
+            node: *sids.get(&from)?,
+            output: 0,
+        });
+        let inp = PinKey::In(InPinId {
+            node: *sids.get(&to)?,
+            input: 0,
+        });
+        let a = crate::graph_kit::interaction::recorded_pos(&recorded, out)?;
+        let b = crate::graph_kit::interaction::recorded_pos(&recorded, inp)?;
+        Some(((from, to), a, b))
+    });
+    crate::graph_kit::interaction::wire_under(at, wires)
 }
 
 /// The live connect feedback over the canvas just drawn and the pin modifiers (LOG-08, LOG-09):
@@ -846,6 +877,44 @@ fn wire_feedback(
         (Some(&a), Some(&b)) => super::wires::connect_verdict(doc, a, b),
         _ => Ok(()),
     };
+    if let Some(stroke) = crate::graph_kit::interaction::take_released_stroke(
+        ctx,
+        egui::Id::new("logic-wire-cut"),
+        &read,
+        to_global,
+        &pins,
+        remotes,
+    ) {
+        let ends = doc.wires.iter().filter_map(|(&from, &to)| {
+            let out = out_pin(from)?;
+            let inp = in_pin(to)?;
+            let a = crate::graph_kit::interaction::recorded_pos(&pins, out)?;
+            let b = crate::graph_kit::interaction::recorded_pos(&pins, inp)?;
+            Some(((from, to), a, b))
+        });
+        let cut = crate::graph_kit::interaction::plan_cut(&stroke, ends);
+        if !cut.is_empty() {
+            let ops = cut
+                .into_iter()
+                .map(|(from, to)| LogicOp::Disconnect { from, to })
+                .collect();
+            edits.push(PanelEdit::Ops("cut wires".into(), None, ops));
+        }
+    }
+    let mut relinked = false;
+    if let Some(relink) =
+        crate::graph_kit::interaction::take_released_relink(ctx, egui::Id::new("logic-wire-cut"), &read)
+        && let Some((_old, (out, inp))) = crate::graph_kit::interaction::relink_pair(&relink)
+        && let (Some(&from), Some(&to)) = (ids.get(&out.node), ids.get(&inp.node))
+    {
+        // Snarl's connect is its own undo. A relink replaces it with one disconnect-and-connect.
+        edits.retain(|edit| !matches!(edit, PanelEdit::Ops(label, ..) if label == "connect"));
+        let ops = connect_ops(doc, from, to);
+        if !ops.is_empty() {
+            edits.push(PanelEdit::Ops("relink wire".into(), None, ops));
+            relinked = true;
+        }
+    }
     state
         .feedback
         .update(&read, to_global, revision, &pins, remotes, verdict);
@@ -861,6 +930,9 @@ fn wire_feedback(
                 edits.push(PanelEdit::Ops("break wires".into(), None, ops));
             }
         }
+    }
+    if relinked {
+        return true;
     }
     let Some((yank, _)) = state.feedback.take_yank_release(&read, to_global, &pins) else {
         return false;
@@ -1144,6 +1216,11 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
             self.selected == Some(id) || self.picked.contains(&id),
             format!("{title}  #{id}"),
         );
+        // A rule head reads as its sentence (spec 143 § 4.3).
+        let header = match self.sentences.get(&id) {
+            Some(sentence) => header.on_hover_text(sentence.replace("**", "").replace('`', "")),
+            None => header,
+        };
         // A condition's live value while hovered (read from the paused or Live snapshot).
         let header = match (self.snapshot, self.kind(id)) {
             (Some(snapshot), Some(LogicNodeKind::Condition { .. })) => {
@@ -1353,8 +1430,9 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         true
     }
 
-    fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut egui::Ui, _snarl: &mut Snarl<NodeId>) {
+    fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut egui::Ui, snarl: &mut Snarl<NodeId>) {
         ui.label(tr!("ed-logic-graph-editor-add-node", "Add node"));
+        let under = logic_wire_under(self.doc, self.pins, snarl, pos);
         let mut by_group: BTreeMap<&str, Vec<(String, LogicOp)>> = BTreeMap::new();
         for (group, label, op) in palette(self.tasks) {
             by_group.entry(group).or_default().push((label, op));
@@ -1363,8 +1441,15 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
             ui.menu_button(group, |ui| {
                 for (label, op) in items {
                     if ui.button(label).clicked() {
-                        let op = placed(self.doc, &op, [pos.x, pos.y]);
-                        self.edits.push(PanelEdit::Ops("add node".into(), None, vec![op]));
+                        if group != "Events"
+                            && let Some((from, to)) = under
+                        {
+                            let ops = splice_ops(self.doc, &op, [pos.x, pos.y], from, to);
+                            self.edits.push(PanelEdit::Ops("splice node".into(), None, ops));
+                        } else {
+                            let op = placed(self.doc, &op, [pos.x, pos.y]);
+                            self.edits.push(PanelEdit::Ops("add node".into(), None, vec![op]));
+                        }
                         ui.close();
                     }
                 }
@@ -1827,6 +1912,22 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
             owners
         }
     };
+    let docs = match &state.docs {
+        Some((revs, docs)) if *revs == (revision, catalog_revision) => docs.clone(),
+        _ => {
+            let docs = std::sync::Arc::new(PanelDocs {
+                tasks: super::palette_docs(world, &tasks),
+                sentences: editor
+                    .doc
+                    .chains()
+                    .iter()
+                    .filter_map(|c| Some((c.event, super::rule_sentence(world, &editor.doc, c.event)?)))
+                    .collect(),
+            });
+            state.docs = Some(((revision, catalog_revision), docs.clone()));
+            docs
+        }
+    };
     let view = match &state.bindings {
         Some((revs, view)) if *revs == (revision, catalog_revision) => view.clone(),
         _ => {
@@ -1871,7 +1972,7 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
             .resizable(true)
             .default_size(170.0)
             .show(ui, |ui| {
-                palette_ui(ui, &editor.doc, &tasks, &mut state, &mut edits)
+                palette_ui(ui, &editor.doc, &tasks, &docs.tasks, &mut state, &mut edits)
             });
         egui::Panel::left("logic-nodes")
             .resizable(true)
@@ -1886,7 +1987,7 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
             .resizable(true)
             .default_size(280.0)
             .show(ui, |ui| {
-                inspector_ui(ui, &editor, &tasks, &view, &mut state, &mut edits)
+                inspector_ui(ui, &editor, &tasks, &docs, &view, &mut state, &mut edits)
             });
         egui::Panel::bottom("logic-bottom")
             .resizable(true)
@@ -1967,6 +2068,7 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
                     let mut viewer = Viewer {
                         doc: &canvas_doc,
                         tasks: &tasks,
+                        sentences: &docs.sentences,
                         errors: &errors,
                         live: editor.live.as_ref(),
                         owners: &owners,
@@ -2277,7 +2379,7 @@ fn toolbar(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edit
     ui.horizontal(|ui| {
         ui.menu_button(tr!("ed-logic-graph-editor-new", "New…"), |ui| {
             ui.label(tr!("ed-logic-graph-editor-path-logic-ron", "Path (.logic.ron)"));
-            ui.text_edit_singleline(&mut state.new_path);
+            ui.add(crate::controls::floor_text_line(ui, &mut state.new_path));
             if ui.button(tr!("ed-logic-graph-editor-create", "Create")).clicked() {
                 edits.push(PanelEdit::New(state.new_path.clone()));
                 ui.close();
@@ -2285,7 +2387,7 @@ fn toolbar(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edit
         });
         ui.menu_button(tr!("ed-logic-graph-editor-open", "Open…"), |ui| {
             ui.label(tr!("ed-logic-graph-editor-path-logic-ron", "Path (.logic.ron)"));
-            ui.text_edit_singleline(&mut state.open_path);
+            ui.add(crate::controls::floor_text_line(ui, &mut state.open_path));
             if ui.button(tr!("ed-logic-graph-editor-open-2", "Open")).clicked() && !state.open_path.is_empty()
             {
                 edits.push(PanelEdit::Open(state.open_path.clone()));
@@ -2310,12 +2412,13 @@ fn palette_ui(
     ui: &mut egui::Ui,
     doc: &LogicGraphDoc,
     tasks: &[String],
+    docs: &BTreeMap<String, regia_ai::TaskDoc>,
     state: &mut PanelState,
     edits: &mut Vec<PanelEdit>,
 ) {
     ui.strong(tr!("ed-logic-graph-editor-palette", "Palette"));
     let field = ui.add(
-        egui::TextEdit::singleline(&mut state.search)
+        crate::controls::floor_singleline(ui, &mut state.search)
             .id_salt("logic-palette-search")
             .hint_text(tr!("ed-logic-graph-editor-search", "Search")),
     );
@@ -2353,9 +2456,14 @@ fn palette_ui(
         ));
         state.search.clear();
     }
+    let searching = !state.search.trim().is_empty();
     egui::ScrollArea::vertical().show(ui, |ui| {
         let mut group_shown = "";
         for (group, label, op) in entries {
+            // Without a search the actions are drawn below by category, with their labels.
+            if !searching && group == "Actions" {
+                continue;
+            }
             if group != group_shown {
                 ui.separator();
                 ui.label(group);
@@ -2378,7 +2486,61 @@ fn palette_ui(
                 ));
             }
         }
+        if !searching {
+            action_groups_ui(ui, doc, tasks, docs, edits);
+        }
     });
+}
+
+/// The palette's actions by task-doc category (undocumented tasks under "Other"), each button
+/// showing the doc's label with the summary and path as its tooltip.
+fn action_groups_ui(
+    ui: &mut egui::Ui,
+    doc: &LogicGraphDoc,
+    tasks: &[String],
+    docs: &BTreeMap<String, regia_ai::TaskDoc>,
+    edits: &mut Vec<PanelEdit>,
+) {
+    for (category, entries) in super::palette_groups(tasks, docs) {
+        ui.separator();
+        ui.label(&category);
+        for (task, label) in entries {
+            let tip = match docs.get(&task) {
+                Some(d) if !d.summary.is_empty() => format!("{}\n{task}", d.summary),
+                _ => task.clone(),
+            };
+            if ui.button(&label).on_hover_text(tip).clicked() {
+                let at = [
+                    2.0 * regia_ai::logic_edit::COLUMN_WIDTH,
+                    doc.rules.len() as f32 * regia_ai::logic_edit::ROW_HEIGHT,
+                ];
+                let op = new_action_op(&task, docs.get(&task));
+                edits.push(PanelEdit::Ops(
+                    format!("add {label}"),
+                    None,
+                    vec![placed(doc, &op, at)],
+                ));
+            }
+        }
+    }
+}
+
+/// An `AddAction` for `task` whose parameters start at the doc's defaults.
+fn new_action_op(task: &str, doc: Option<&regia_ai::TaskDoc>) -> LogicOp {
+    let set = doc
+        .map(|d| {
+            d.params
+                .iter()
+                .filter_map(|p| Some((p.key.clone(), Binding::Literal(p.default.clone()?))))
+                .collect()
+        })
+        .unwrap_or_default();
+    LogicOp::AddAction {
+        task: task.to_string(),
+        set,
+        id: None,
+        at: None,
+    }
 }
 
 /// A RON text field: edits a draft and returns the parsed value when Enter is pressed.
@@ -2394,7 +2556,7 @@ fn ron_field<T: serde::Serialize + serde::de::DeserializeOwned>(
         .drafts
         .entry(key.clone())
         .or_insert_with(|| ron::to_string(value).unwrap_or_default());
-    let response = ui.text_edit_singleline(draft);
+    let response = ui.add(crate::controls::floor_text_line(ui, draft));
     let response = crate::a11y_audit::name(
         response,
         egui::WidgetType::TextEdit,
@@ -2402,13 +2564,17 @@ fn ron_field<T: serde::Serialize + serde::de::DeserializeOwned>(
     );
     let parsed = ron::from_str::<T>(draft);
     if parsed.is_err() {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 80, 70),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 80, 70),
+                tr!("ed-logic-graph-editor-not-valid-ron", "not valid RON"),
             ),
-            tr!("ed-logic-graph-editor-not-valid-ron", "not valid RON"),
         );
     }
     if response.lost_focus() {
@@ -2419,10 +2585,86 @@ fn ron_field<T: serde::Serialize + serde::de::DeserializeOwned>(
     None
 }
 
+/// Whether a documented parameter of `kind` is edited by [`typed_param_ui`].
+fn typed_kind(kind: regia_ai::ParamKind) -> bool {
+    use regia_ai::ParamKind as K;
+    matches!(kind, K::Int | K::Number | K::Bool | K::Text)
+}
+
+/// The binding editor's kind for a documented parameter the scanned code does not know.
+fn doc_param_kind(doc: Option<&regia_ai::TaskDoc>, key: &str) -> super::bindings::ParamKind {
+    use super::bindings::ParamKind as B;
+    use regia_ai::ParamKind as K;
+    match doc.and_then(|d| d.param_doc(key)).map(|p| p.kind) {
+        Some(K::Entity) => B::Entity,
+        Some(K::Asset) => B::Asset,
+        Some(K::Key) => B::Key,
+        _ => B::Any,
+    }
+}
+
+/// A typed field for a documented number, text or on/off parameter showing `current` (its
+/// literal, or the doc default when unset); returns the new literal when it changes.
+fn typed_param_ui(ui: &mut egui::Ui, p: &regia_ai::ParamDoc, current: Option<&Literal>) -> Option<Literal> {
+    use regia_ai::ParamKind as K;
+    if !typed_kind(p.kind) {
+        return None;
+    }
+    ui.horizontal(|ui| {
+        ui.label(&p.key).on_hover_text(&p.help);
+        match p.kind {
+            K::Int => {
+                let mut v = match current {
+                    Some(Literal::Int(v)) => *v,
+                    Some(Literal::Float(v)) => *v as i64,
+                    _ => 0,
+                };
+                let r = ui.add(egui::DragValue::new(&mut v));
+                crate::a11y_audit::named_drag_value(r, &p.key, v as f64)
+                    .on_hover_text(&p.help)
+                    .changed()
+                    .then_some(Literal::Int(v))
+            }
+            K::Number => {
+                let mut v = match current {
+                    Some(Literal::Float(v)) => *v,
+                    Some(Literal::Int(v)) => *v as f32,
+                    _ => 0.0,
+                };
+                let r = ui.add(egui::DragValue::new(&mut v).speed(0.1));
+                crate::a11y_audit::named_drag_value(r, &p.key, f64::from(v))
+                    .on_hover_text(&p.help)
+                    .changed()
+                    .then_some(Literal::Float(v))
+            }
+            K::Bool => {
+                let mut v = matches!(current, Some(Literal::Bool(true)));
+                ui.checkbox(&mut v, "")
+                    .on_hover_text(&p.help)
+                    .changed()
+                    .then_some(Literal::Bool(v))
+            }
+            _ => {
+                let mut v = match current {
+                    Some(Literal::String(v)) => v.clone(),
+                    _ => String::new(),
+                };
+                let r = ui.add(crate::controls::floor_text_line(ui, &mut v));
+                crate::a11y_audit::name(r, egui::WidgetType::TextEdit, &p.key)
+                    .on_hover_text(&p.help)
+                    .changed()
+                    .then_some(Literal::String(v))
+            }
+        }
+    })
+    .inner
+}
+
 fn inspector_ui(
     ui: &mut egui::Ui,
     editor: &LogicEditor,
     tasks: &[String],
+    docs: &PanelDocs,
     view: &binding_ui::BindingView,
     state: &mut PanelState,
     edits: &mut Vec<PanelEdit>,
@@ -2447,9 +2689,12 @@ fn inspector_ui(
             priority,
             cooldown_ticks,
         } => {
+            if let Some(sentence) = docs.sentences.get(&id) {
+                ui.label(sentence.replace("**", "").replace('`', ""));
+            }
             ui.label(tr!("ed-logic-graph-editor-rule-name", "Rule name"));
             let mut name = rule.clone();
-            let field = ui.text_edit_singleline(&mut name);
+            let field = ui.add(crate::controls::floor_text_line(ui, &mut name));
             if crate::a11y_audit::name(
                 field,
                 egui::WidgetType::TextEdit,
@@ -2607,7 +2852,7 @@ fn inspector_ui(
                     edits.push(PanelEdit::RescanBindings);
                 }
                 if view.handlers {
-                    let field = ui.text_edit_singleline(&mut state.handler_name);
+                    let field = ui.add(crate::controls::floor_text_line(ui, &mut state.handler_name));
                     crate::a11y_audit::name(
                         field,
                         egui::WidgetType::TextEdit,
@@ -2627,6 +2872,10 @@ fn inspector_ui(
                 }
             });
             let params = super::bindings::task_params(task);
+            let task_doc = docs.tasks.get(task);
+            if let Some(d) = task_doc.filter(|d| !d.summary.is_empty()) {
+                ui.weak(&d.summary);
+            }
             let set_binding = |key: &str, b: Binding| {
                 PanelEdit::Ops(
                     "set parameter".into(),
@@ -2639,7 +2888,25 @@ fn inspector_ui(
                 )
             };
             ui.label(tr!("ed-logic-graph-editor-binding-parameters", "Parameters"));
+            // Documented number, text and on/off parameters get a typed field (spec 143 § 4.3).
+            let mut typed = BTreeSet::new();
+            for p in task_doc.map_or(&[][..], |d| d.params.as_slice()) {
+                let current = match set.get(&p.key) {
+                    Some(Binding::Literal(l)) => Some(l),
+                    None => p.default.as_ref(),
+                    Some(_) => continue,
+                };
+                if let Some(value) = typed_param_ui(ui, p, current) {
+                    edits.push(set_binding(&p.key, Binding::Literal(value)));
+                }
+                if typed_kind(p.kind) {
+                    typed.insert(p.key.as_str());
+                }
+            }
             for (key, binding) in set {
+                if typed.contains(key.as_str()) {
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.label(key);
                     if ui
@@ -2655,11 +2922,11 @@ fn inspector_ui(
                     let kind = params
                         .iter()
                         .find(|p| p.name == key)
-                        .map_or(super::bindings::ParamKind::Any, |p| p.kind);
+                        .map_or_else(|| doc_param_kind(task_doc, key), |p| p.kind);
                     if let Some(b) = binding_ui::binding_editor(ui, state, id, key, binding, kind, view) {
                         edits.push(set_binding(key, b));
                     }
-                    if ui.small_button("\u{1f5d9}").clicked() {
+                    if ui.add(crate::controls::floor_button(ui, "\u{1f5d9}")).clicked() {
                         edits.push(PanelEdit::Ops(
                             "remove parameter".into(),
                             None,
@@ -2673,6 +2940,40 @@ fn inspector_ui(
                 });
             }
             let missing: Vec<_> = params.iter().filter(|p| !set.contains_key(p.name)).collect();
+            // Documented entity, asset and key parameters the scanned code does not know.
+            let doc_missing: Vec<_> = task_doc
+                .map_or(&[][..], |d| d.params.as_slice())
+                .iter()
+                .filter(|p| {
+                    !typed_kind(p.kind)
+                        && !set.contains_key(&p.key)
+                        && !params.iter().any(|q| q.name == p.key)
+                })
+                .collect();
+            for p in doc_missing {
+                let label = tr!(
+                    "ed-logic-graph-editor-add-documented-param",
+                    "+ { $name } ({ $kind })",
+                    name = p.key.as_str(),
+                    kind = p.kind.name()
+                );
+                if ui
+                    .add(crate::controls::floor_button(ui, label))
+                    .on_hover_text(&p.help)
+                    .clicked()
+                {
+                    let kind = doc_param_kind(task_doc, &p.key);
+                    edits.push(PanelEdit::Ops(
+                        "add parameter".into(),
+                        None,
+                        vec![LogicOp::SetBinding {
+                            node: id,
+                            key: p.key.clone(),
+                            value: Some(binding_ui::default_binding(kind, &view.variables)),
+                        }],
+                    ));
+                }
+            }
             if !missing.is_empty() {
                 let combo = egui::ComboBox::from_id_salt(("logic-add-param", id))
                     .selected_text(tr!(
@@ -2734,7 +3035,7 @@ fn inspector_ui(
                 }
             });
             ui.horizontal(|ui| {
-                let field = ui.text_edit_singleline(&mut state.new_key);
+                let field = ui.add(crate::controls::floor_text_line(ui, &mut state.new_key));
                 crate::a11y_audit::name(
                     field,
                     egui::WidgetType::TextEdit,
@@ -3009,7 +3310,7 @@ fn evaluate_ui(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, 
     }
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut state.eval_draft)
+            crate::controls::floor_singleline(ui, &mut state.eval_draft)
                 .id_salt("logic-evaluate")
                 .hint_text(tr!(
                     "ed-logic-graph-editor-compare-key-local-n-op",
@@ -3117,7 +3418,7 @@ fn var_field(
         .entry(key.to_string())
         .or_insert_with(|| initial.to_string());
     let field = ui.add(
-        egui::TextEdit::singleline(draft)
+        crate::controls::floor_singleline(ui, draft)
             .id_salt(("logic-var", key))
             .desired_width(90.0),
     );
@@ -3446,7 +3747,7 @@ fn watch_ui(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edi
     });
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut state.watch_draft)
+            crate::controls::floor_singleline(ui, &mut state.watch_draft)
                 .id_salt("logic-watch-add")
                 .hint_text(tr!("ed-logic-graph-editor-local-n", "local/n")),
         );
@@ -3764,6 +4065,48 @@ mod authoring_tests {
                 .doc
                 .nodes
                 .contains_key(&NodeId::MAX)
+        );
+    }
+}
+
+#[cfg(test)]
+mod kib_editor_graph_interaction_hover {
+    use super::*;
+
+    /// Output at (200, 100), input at (0, 100). The drawn quintic folds off that row
+    /// to about (108, 120). The old run of 18 stays on y = 100, so the fold is a miss
+    /// and the pin row is a false hit.
+    #[test]
+    fn kib_editor_graph_interaction_curved_wire_hover_hits_the_bulge() {
+        let mut geometry = PinGeometry::default();
+        geometry.nodes.insert(
+            1,
+            egui::Rect::from_min_max(egui::pos2(160.0, 90.0), egui::pos2(200.0, 110.0)),
+        );
+        geometry.nodes.insert(
+            2,
+            egui::Rect::from_min_max(egui::pos2(0.0, 90.0), egui::pos2(40.0, 110.0)),
+        );
+        geometry.outputs.insert(1, 100.0);
+        geometry.inputs.insert(2, 100.0);
+        let wires = BTreeMap::from([(1, 2)]);
+        geometry.pointer = Some(egui::pos2(108.0, 120.0));
+        assert_eq!(
+            geometry.hovered_wire(&wires),
+            Some((1, 2)),
+            "the pointer sits on the curve the canvas draws"
+        );
+        geometry.pointer = Some(egui::pos2(100.0, 100.0));
+        assert_eq!(
+            geometry.hovered_wire(&wires),
+            None,
+            "the pin row is not the drawn wire"
+        );
+        geometry.pointer = Some(egui::pos2(-80.0, 100.0));
+        assert_eq!(
+            geometry.hovered_wire(&wires),
+            None,
+            "a point several points off the curve is not a hit"
         );
     }
 }

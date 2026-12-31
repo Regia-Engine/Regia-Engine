@@ -168,6 +168,7 @@ fn real_vendor() -> Option<VendorUpscaler> {
     match std::env::var("REGIA_VENDOR_CONFORMANCE").as_deref() {
         Ok("dlss") => Some(VendorUpscaler::Dlss),
         Ok("xess") => Some(VendorUpscaler::Xess),
+        Ok("metalfx") => Some(VendorUpscaler::MetalFx),
         _ => None,
     }
 }
@@ -289,12 +290,12 @@ fn the_frame_hands_every_vendor_slot_the_same_inputs() {
         let _factory = scripted(&log, ScriptConfig::ready);
         runs.push(run_the_script(&device, vendor, &log));
     }
-    let [dlss, xess] = &runs[..] else {
-        panic!("two vendors"); // invariant: test-only; VendorUpscaler::ALL has two
-    };
-    assert_eq!(dlss.len(), xess.len());
-    for (a, b) in dlss.iter().zip(xess) {
-        assert_eq!(inputs_of(a), inputs_of(b));
+    assert!(runs.len() >= 3, "every vendor ran");
+    for pair in runs.windows(2) {
+        assert_eq!(pair[0].len(), pair[1].len());
+        for (a, b) in pair[0].iter().zip(&pair[1]) {
+            assert_eq!(inputs_of(a), inputs_of(b));
+        }
     }
 }
 
@@ -303,6 +304,9 @@ fn real_binding(vendor: VendorUpscaler, device: &wgpu::Device) -> Box<dyn GpuBin
     match vendor {
         VendorUpscaler::Dlss => Box::new(DlssNgx::for_device(device)),
         VendorUpscaler::Xess => Box::new(regia_render::upscaler::vendor::xess::Xess::for_device(device)),
+        VendorUpscaler::MetalFx => Box::new(regia_render::upscaler::vendor::metalfx::MetalFx::for_device(
+            device,
+        )),
         _ => panic!("this vendor has no conformance binding"),
     }
 }

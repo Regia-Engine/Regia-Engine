@@ -275,7 +275,7 @@ impl IdPass {
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: regia_render::pipeline_cache::cache_for(gpu).as_deref(),
         });
         Self {
             device_id: device.device_id(),
@@ -480,6 +480,20 @@ impl IdBuffer {
             distance,
             entities: self.entities.clone(),
         }
+    }
+}
+
+/// Builds the editor ID-pass pipeline on the calling thread (intended for background warm
+/// workers) so the first viewport pick or grid frame creates no pipeline on the UI thread.
+pub fn prewarm(device: &RenderDevice) {
+    let mut slot = id_pass()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_none_or(|pass| pass.device_id != device.device_id())
+    {
+        *slot = Some(IdPass::new(device));
     }
 }
 

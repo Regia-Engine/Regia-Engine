@@ -109,10 +109,32 @@ pub enum HdrBlockError {
 }
 
 /// Bytes of the blocks of a `width × height` image (partial blocks at the right and bottom
-/// edges count whole).
+/// edges count whole); `usize::MAX` for a size whose blocks no address space holds.
 #[must_use]
 pub fn hdr_block_bytes(width: u32, height: u32) -> usize {
-    width.div_ceil(4) as usize * height.div_ceil(4) as usize * HDR_BLOCK_BYTES
+    (width.div_ceil(4) as usize)
+        .saturating_mul(height.div_ceil(4) as usize)
+        .saturating_mul(HDR_BLOCK_BYTES)
+}
+
+/// [`HdrBlockError::Size`] when `blocks` is not one block per tile of a `width × height` image.
+fn check_block_count(
+    format: HdrBlockFormat,
+    width: u32,
+    height: u32,
+    blocks: &[u8],
+) -> Result<(), HdrBlockError> {
+    let expected = hdr_block_bytes(width, height);
+    if blocks.len() != expected {
+        return Err(HdrBlockError::Size {
+            format: format.name(),
+            width,
+            height,
+            found: blocks.len(),
+            expected,
+        });
+    }
+    Ok(())
 }
 
 /// Encodes `width × height` linear RGB texels (row-major) into 4×4 blocks of `format`, row-major.
@@ -188,6 +210,8 @@ pub fn decode_hdr_blocks(
     height: u32,
     blocks: &[u8],
 ) -> Result<Vec<[f32; 3]>, HdrBlockError> {
+    // Before the texels are allocated: the size is only a claim until the blocks are there.
+    check_block_count(format, width, height, blocks)?;
     let mut out = vec![[0.0f32; 3]; width as usize * height as usize];
     visit_hdr_blocks(format, width, height, blocks, |index, px| out[index] = px)?;
     Ok(out)
@@ -208,16 +232,7 @@ pub(crate) fn visit_hdr_blocks(
     mut visit: impl FnMut(usize, [f32; 3]),
 ) -> Result<(), HdrBlockError> {
     let _span = tracing::info_span!("decode_hdr_blocks", format = format.name(), width, height).entered();
-    let expected = hdr_block_bytes(width, height);
-    if blocks.len() != expected {
-        return Err(HdrBlockError::Size {
-            format: format.name(),
-            width,
-            height,
-            found: blocks.len(),
-            expected,
-        });
-    }
+    check_block_count(format, width, height, blocks)?;
     let (w, h) = (width as usize, height as usize);
     let bw = w.div_ceil(4);
     for (index, block) in blocks.as_chunks::<HDR_BLOCK_BYTES>().0.iter().enumerate() {
@@ -757,6 +772,17 @@ mod tests {
                     "{format:?} {p:?}"
                 );
             }
+        }
+    }
+
+    /// The size is checked before the image is allocated.
+    #[test]
+    fn a_huge_size_without_blocks_is_an_error_before_any_allocation() {
+        for edge in [1_000_000, u32::MAX] {
+            assert!(matches!(
+                decode_hdr_blocks(HdrBlockFormat::Bc6h, edge, edge, &[]),
+                Err(HdrBlockError::Size { found: 0, .. })
+            ));
         }
     }
 }

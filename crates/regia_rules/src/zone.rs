@@ -415,7 +415,8 @@ fn lerp(from: ZoneCircle, to: ZoneCircle, elapsed: u64, total: u64) -> ZoneCircl
 /// center).
 pub fn pick_next(rng: &mut DetRng, current: ZoneCircle, end_radius: f32) -> ZoneCircle {
     let end = if end_radius.is_finite() {
-        to_cm(end_radius).clamp(0, current.radius_cm)
+        // A restored circle may have a negative radius, which reads as 0.
+        to_cm(end_radius).clamp(0, current.radius_cm.max(0))
     } else {
         current.radius_cm
     };
@@ -574,5 +575,28 @@ mod tests {
         assert!(!circle.contains([10.01, 0.0, 0.0]));
         assert!(!circle.contains([f32::NAN, 0.0, 0.0]));
         assert!(!circle.contains([0.0, 0.0, f32::INFINITY]));
+    }
+
+    /// A restored state may hold a negative radius (it reads as 0, as in `contains`): the zone
+    /// steps on from it to a closed circle of radius 0.
+    #[test]
+    fn a_restored_negative_radius_reads_as_zero() {
+        let s = schedule(1);
+        let mut state = ZoneState {
+            started_at: Some(0),
+            stage: ZoneStage::Shrinking,
+            to: ZoneCircle {
+                center_cm: [100, 200],
+                radius_cm: -1,
+            },
+            ..ZoneState::default()
+        };
+        let mut events = Vec::new();
+        for tick in 0..100 {
+            state.tick(&s, tick, &[], &mut events);
+        }
+        assert_eq!(state.stage, ZoneStage::Closed);
+        assert_eq!(state.current.center_cm, [100, 200]);
+        assert_eq!(state.current.radius_cm, 0);
     }
 }

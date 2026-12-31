@@ -18,9 +18,9 @@ use regia_ecs::prelude::{Resource, World, bevy_ecs};
 
 use super::{
     CliOverrides, ExitCode, GamePort, HealthServer, HealthSnapshot, HostClock, HostError, HostSignals,
-    HostState, HostedLink, JoinTicket, LocalRelay, PlayerLayer, RelayControlPort, RelayRegistrar, RelaySpec,
-    ServerSettings, SharedPort, TestClock, ban_link_peer, enforce_link_bans, link_hosts_game_port,
-    player_layer, relay_split, resolve_config, unban_link_entry,
+    HostState, HostedLink, PlayerLayer, RelayControlPort, ServerSettings, SharedPort, TestClock,
+    ban_link_peer, enforce_link_bans, link_hosts_game_port, player_layer, relay_split, resolve_config,
+    unban_link_entry,
 };
 use crate::crypto::{ServerIdentity, ServerKey};
 use crate::model::{NetPlayerId, PeerId};
@@ -104,12 +104,17 @@ pub struct HostGameHooks {
     events: Vec<HostEventHook>,
     commands: Vec<(&'static str, &'static str, HostConsoleFn)>,
     rule_sets: Option<HostRuleSetsFn>,
+    serialize_rules: Option<HostSerializeRulesFn>,
     manifest_rules: bool,
 }
 
 /// Where an [`AppHostGame`] reads the game's rule sets from ([`HostGameHooks::set_rule_sets`],
 /// ADR-8881): `None` when the world has none.
 pub type HostRuleSetsFn = fn(&World) -> Option<regia_rules::ruleset::RuleSetLibrary>;
+
+/// Where an [`AppHostGame`] serializes the host's active resolved gameplay rules for
+/// host-to-client rules transfer ([`HostGameHooks::set_serialize_rules`], ADR-17231).
+pub type HostSerializeRulesFn = fn(&World) -> Option<crate::session::rules_transfer::RulesPayload>;
 
 impl HostGameHooks {
     /// Adds a host-event hook (run in install order).
@@ -153,6 +158,17 @@ impl HostGameHooks {
     /// The rule-set source, if one was set.
     pub fn rule_sets(&self) -> Option<HostRuleSetsFn> {
         self.rule_sets
+    }
+
+    /// Sets where the host serializes the active resolved gameplay rules payload transferred to
+    /// clients on join and on mid-match rule changes (ADR-17231). The last call wins.
+    pub fn set_serialize_rules(&mut self, source: HostSerializeRulesFn) {
+        self.serialize_rules = Some(source);
+    }
+
+    /// The host rules serializer hook, if one was set.
+    pub fn serialize_rules(&self) -> Option<HostSerializeRulesFn> {
+        self.serialize_rules
     }
 
     /// Puts the playlist's rules hash in the session manifest (ADR-8881; default off). Turn it on
@@ -253,6 +269,11 @@ pub trait HostGame {
     fn install_link(&mut self, link: ServerHostLink) {
         let _ = link;
     }
+    /// Receives the host's playtest recorder switch (ADR-16174); an app game inserts it as a
+    /// resource so the agent's `net.telemetry_*` methods reach it. The default drops it.
+    fn install_playtest(&mut self, control: crate::playtest::PlaytestControl) {
+        let _ = control;
+    }
     /// Binds the game port with the game's own transport (a [`HostedLink`], ADR-2440). `None`
     /// (the default): the game has none, and the session binds the port. `Some(Ok(addr))`: bound;
     /// the session then runs local. `Some(Err((code, message)))`: the bind failed.
@@ -351,6 +372,13 @@ pub trait HostGame {
     fn rules_in_manifest(&mut self) -> bool {
         false
     }
+    /// Serializes the host's resolved gameplay rules payload for host-to-client rules transfer on
+    /// join and on mid-match rule changes (ADR-17231). Return `None` (the default) to fall back
+    /// to [`regia_rules::ruleset::RuleSetLibrary`] resolution when [`Self::rules_in_manifest`] is
+    /// enabled.
+    fn serialize_rules(&mut self) -> Option<crate::session::rules_transfer::RulesPayload> {
+        None
+    }
     /// A console command the host does not know (`cmd`, then the rest of the line): `None` (the
     /// default) when the game has none by that name.
     fn console_command(&mut self, cmd: &str, rest: &str) -> Option<Vec<String>> {
@@ -371,6 +399,17 @@ pub trait HostGame {
     /// [`AppHostGame`] reports `FixedTime::max_substeps` instead.
     fn max_substeps(&mut self) -> u32 {
         MAX_SUBSTEPS
+    }
+    /// Turns the playtest event tap on or off (ADR-16174). The default taps the session's server
+    /// events ([`NetSession::set_playtest_tap`]); a game with its own match events (lockstep
+    /// desyncs and resyncs) adds them in [`Self::take_playtest_events`].
+    fn set_playtest_tap(&mut self, on: bool) {
+        self.session().set_playtest_tap(on);
+    }
+    /// Moves the tapped playtest events into `out`; returns how many the tap dropped because it
+    /// was full.
+    fn take_playtest_events(&mut self, out: &mut Vec<crate::playtest::EventKind>) -> u64 {
+        self.session().take_playtest_events(out)
     }
 }
 
@@ -660,6 +699,10 @@ impl HostGame for AppHostGame {
         self.app.insert_resource(link);
     }
 
+    fn install_playtest(&mut self, control: crate::playtest::PlaytestControl) {
+        self.app.insert_resource(control);
+    }
+
     fn publish_relay(&mut self, report: &crate::relay::RelayReport) {
         let world = self.app.world_mut();
         if !world.contains_resource::<crate::NetAgentState>() {
@@ -825,6 +868,19 @@ impl HostGame for AppHostGame {
             .is_some_and(HostGameHooks::manifest_rules)
     }
 
+    fn serialize_rules(&mut self) -> Option<crate::session::rules_transfer::RulesPayload> {
+        let world = self.app.world();
+        if let Some(source) = world
+            .get_resource::<HostGameHooks>()
+            .and_then(HostGameHooks::serialize_rules)
+            && let Some(payload) = source(world)
+        {
+            return Some(payload);
+        }
+        let rules = self.rules()?;
+        lock(&rules).serialize_rules(world)
+    }
+
     fn host_event(&mut self, event: &HostEvent<'_>) -> Result<(), String> {
         let hooks: Vec<HostEventHook> = self
             .app
@@ -937,15 +993,15 @@ pub enum HostTransport {
 
 /// Whether the host maps its game port for a registration with `relay`: `Ok` to map, or the code
 /// the host check reports instead: `port_map_off` for a relay on this machine (no NAT between),
-/// `port_map_disabled` for `--no-port-map` (N-19, ADR-10069).
-fn port_map_choice(relay: SocketAddr, cli: &CliOverrides) -> Result<(), &'static str> {
-    if relay.ip().is_loopback() {
-        Err("port_map_off")
-    } else if cli.no_port_map {
-        Err("port_map_disabled")
-    } else {
-        Ok(())
-    }
+/// `port_map_disabled` for `--no-port-map` (N-19, ADR-10069) or `[net] port_mapping = false` in
+/// `server.toml` (ADR-15967).
+#[cfg(test)]
+fn port_map_choice(
+    relay: SocketAddr,
+    settings: &ServerSettings,
+    cli: &CliOverrides,
+) -> Result<(), &'static str> {
+    super::host_relay::port_map_choice(relay, cli.no_port_map || !settings.port_mapping)
 }
 
 /// Default drain grace, seconds.
@@ -956,6 +1012,18 @@ pub const MAX_SUBSTEPS: u32 = 5;
 /// datagrams are spread over a handful of releases, and the cap bounds a game that keeps
 /// answering "now".
 pub const MAX_SPREAD_WAKES_PER_TICK: u32 = 8;
+
+/// The host's playtest recorder switch and its reused buffers.
+#[derive(Debug)]
+struct PlaytestState {
+    control: crate::playtest::PlaytestControl,
+    samples: Vec<crate::playtest::ClientSample>,
+    events: Vec<crate::playtest::EventKind>,
+    /// The tap's dropped-event count already written as a mark.
+    lost: u64,
+    /// Whether the game's event tap is on.
+    tap_on: bool,
+}
 
 /// The dedicated-server host.
 pub struct ServerHost {
@@ -978,6 +1046,9 @@ pub struct ServerHost {
     /// The `regia_net::stats` operator rows, on for a dedicated server (spec 120 § 13.2,
     /// ADR-8182).
     net_stats: crate::stats::StatsReporter,
+    /// The opt-in playtest recorder (ADR-16174), off until started. It reads counters the host
+    /// already keeps, so the sim and the wire are the same with it on or off.
+    playtest: PlaytestState,
     rotation_index: usize,
     /// Live rows. `index` is the next row [`Self::next_level`] takes.
     playlist: regia_rules::playlist::Playlist,
@@ -1013,13 +1084,8 @@ pub struct ServerHost {
     game_owns_port: bool,
     /// The game port shared by the link and the session (`--shared-port`, ADR-2665 (6)).
     shared_port: Option<SharedPort>,
-    registrar: Option<RelayRegistrar>,
-    /// The game socket's port mapping (spec 120 § 10.7), raced and renewed on its own thread.
-    port_map: Option<crate::port_map::PortMapWorker>,
-    /// The host check's result was logged.
-    host_check_logged: bool,
-    local_relay: Option<LocalRelay>,
-    next_relay_report_ms: u64,
+    /// `--relay`: the local relay, the registrar, the port mapping and the relay report.
+    relay: super::host_relay::HostRelay,
     /// The store's join ticket hook [`Self::start`] hands the game's session (KI-NT-047).
     ticket_check: Option<std::sync::Arc<dyn crate::ticket::JoinTicketCheck>>,
 }
@@ -1143,9 +1209,10 @@ fn read_admin_token_file(path: &Path) -> Option<String> {
 
 /// Bans a player's platform id (when the authenticator gave one, else its address block) for
 /// `duration_s` (permanent when `None`) and kicks the peer. An IPv6 address is written with an
-/// explicit `/64`: the ban is a block ban, and the explicit spelling keeps it one in `bans.ron`
-/// (ADR-4936). The expiry is `duration_s` on the session clock ([`NetSession::now_unix_s`]), the
-/// clock the session's join check reads, never the system clock (ADR-5973).
+/// explicit prefix (`/64`, or `/128` for a platform peer's made-up address): the ban is a block
+/// ban, and the explicit spelling keeps it one in `bans.ron` (ADR-4936). The expiry is `duration_s`
+/// on the session clock ([`NetSession::now_unix_s`]), the clock the session's join check reads,
+/// never the system clock (ADR-5973).
 pub fn ban_player(
     session: &mut NetSession,
     player: &str,
@@ -1162,7 +1229,9 @@ pub fn ban_player(
             let ip = server.peer_addr(peer).map(|a| a.ip().to_canonical());
             let value = match ip {
                 Some(std::net::IpAddr::V4(v4)) => v4.to_string(),
-                Some(std::net::IpAddr::V6(v6)) => format!("{v6}/64"),
+                Some(ip @ std::net::IpAddr::V6(v6)) => {
+                    format!("{v6}/{}", crate::addr_block::AddrBlock::of(ip).prefix_len())
+                }
                 None => String::new(),
             };
             (BanKind::Address, value)
@@ -1459,6 +1528,13 @@ impl ServerHost {
             started: now,
             stats: TickStats::default(),
             net_stats: crate::stats::StatsReporter::new(crate::stats::StatsConfig::dedicated_server()),
+            playtest: PlaytestState {
+                control: crate::playtest::PlaytestControl::new(crate::playtest::Role::Server),
+                samples: Vec::new(),
+                events: Vec::new(),
+                lost: 0,
+                tap_on: false,
+            },
             rotation_index,
             playlist,
             last_failure: None,
@@ -1481,11 +1557,7 @@ impl ServerHost {
             game_port: None,
             game_owns_port: false,
             shared_port: None,
-            registrar: None,
-            port_map: None,
-            host_check_logged: false,
-            local_relay: None,
-            next_relay_report_ms: 0,
+            relay: super::host_relay::HostRelay::new(),
             ticket_check: None,
         })
     }
@@ -1553,36 +1625,30 @@ impl ServerHost {
 
     /// The join code, once the relay gave one (`--relay`).
     pub fn join_code(&self) -> Option<&str> {
-        self.registrar.as_ref().and_then(RelayRegistrar::join_code)
+        self.relay.join_code()
     }
 
     /// Withdraws the join code on the relay (N-19, ADR-10069; console `revokecode`): see
-    /// [`RelayRegistrar::revoke_code`]. False without `--relay`. Players already joined stay; a
+    /// [`crate::server_host::RelayRegistrar::revoke_code`]. False without `--relay`. Players already joined stay; a
     /// later join by the code is refused once the relay confirmed ([`Self::join_code_revoked`]).
     pub fn revoke_join_code(&mut self) -> bool {
         let now_ms = self.clock.now().as_millis() as u64;
-        match self.registrar.as_mut() {
-            Some(registrar) => {
-                registrar.revoke_code(now_ms);
-                true
-            }
-            None => false,
-        }
+        self.relay.revoke_join_code(now_ms)
     }
 
     /// True once the relay confirmed [`Self::revoke_join_code`].
     pub fn join_code_revoked(&self) -> bool {
-        self.registrar.as_ref().is_some_and(RelayRegistrar::code_revoked)
+        self.relay.join_code_revoked()
     }
 
     /// The local relay's state (`--relay local`); `None` for a remote relay or none.
     pub fn relay_status(&self) -> Option<crate::relay::RelayStatus> {
-        self.local_relay.as_ref().map(LocalRelay::status)
+        self.relay.relay_status()
     }
 
     /// The relay the host registers with (`--relay`), the local one's address included.
     pub fn relay_addr(&self) -> Option<SocketAddr> {
-        self.registrar.as_ref().map(RelayRegistrar::relay)
+        self.relay.relay_addr()
     }
 
     /// The health endpoint's bound address.
@@ -1694,6 +1760,7 @@ impl ServerHost {
     /// `Starting` → `Loading` → `Running`: logs, manifest, bans, port, first level, health.
     pub fn start(&mut self, game: &mut dyn HostGame, transport: HostTransport) -> Result<(), HostError> {
         tracing::info!(phase = "startup", name = %self.settings.name, "server host: starting");
+        super::crash::record_host_started();
         if let Some(check) = &self.ticket_check {
             game.session().set_join_ticket_check(Some(check.clone()));
         }
@@ -1747,6 +1814,7 @@ impl ServerHost {
             }
         }
         self.refresh_rules_hash(game);
+        self.sync_rules_payload(game, false);
         self.level = start_row.map_id.clone();
         let token = self.read_admin_token(transport);
         self.remote_admin = token.is_some();
@@ -1910,6 +1978,7 @@ impl ServerHost {
         self.last_minute_log = now;
         tracing::info!(phase = "running", "server host: running");
         game.install_link(self.link.clone());
+        game.install_playtest(self.playtest.control.clone());
         self.publish_health(game, true);
         Ok(())
     }
@@ -1919,23 +1988,15 @@ impl ServerHost {
         let Some(text) = self.cli.relay.clone() else {
             return Ok(None);
         };
-        let spec =
-            RelaySpec::parse(&text).map_err(|e| HostError::new(ExitCode::Config, format!("--relay: {e}")))?;
-        Ok(Some(match spec {
-            RelaySpec::Local(port) => {
-                let secret = crate::handshake::fresh_secret();
-                let mut seed = [0u8; 8];
-                seed.copy_from_slice(&secret[..8]);
-                let local = LocalRelay::bind(port, u64::from_le_bytes(seed))
-                    .map_err(|e| HostError::new(ExitCode::Bind, format!("--relay: {e}")))?;
-                let at = local.addr();
-                tracing::info!(relay = %at, "server host: local relay running");
-                self.console_out.push(format!("relay {at}"));
-                self.local_relay = Some(local);
-                at
-            }
-            RelaySpec::Remote(at) => at,
-        }))
+        let at = self.relay.prepare(&text).map_err(|e| {
+            let code = match e {
+                super::host_relay::HostRelayError::Spec(_) => ExitCode::Config,
+                super::host_relay::HostRelayError::Bind(_) => ExitCode::Bind,
+            };
+            HostError::new(code, format!("--relay: {e}"))
+        })?;
+        self.console_out.extend(self.relay.drain_console());
+        Ok(Some(at))
     }
 
     /// `--relay`: the registrar of the game port's ticket. With the control half of the game
@@ -1954,149 +2015,31 @@ impl ServerHost {
             tracing::warn!("server host: --relay ignored: no network game port (local transport)");
             return Ok(());
         };
-        let on_game_socket = control.is_some();
-        let registrar = match control {
-            Some(control) => RelayRegistrar::new(Box::new(control), relay, &JoinTicket::from_game_socket(key)),
-            None => {
-                tracing::warn!(
-                    "server host: the game binds its own port: the relay registration uses its own socket, so a host behind a NAT is reachable only directly"
-                );
-                RelayRegistrar::udp(
-                    relay,
-                    &JoinTicket {
-                        addr,
-                        server_key: key,
-                    },
-                )
-            }
-        }
-        .map_err(|e| HostError::new(ExitCode::Bind, format!("--relay: {e}")))?;
-        let mut registrar = registrar;
-        let hide = self.cli.relay_only;
-        if hide {
-            registrar = registrar.relay_only();
-        }
-        if on_game_socket && !hide {
-            // The hosting flow (spec 120 § 10.7): map the game port, check that a stranger reaches
-            // it, and measure the uplink. A relay on this machine has no NAT between it and the
-            // host: nothing to map or measure.
-            let now_ms = self.clock.now().as_millis() as u64;
-            let remote = !relay.ip().is_loopback();
-            let mapping = port_map_choice(relay, &self.cli);
-            registrar.start_host_check(
-                crate::host_check::HostCheckConfig {
-                    measure_uplink: remote,
-                    ..crate::host_check::HostCheckConfig::default()
-                },
-                now_ms,
-            );
-            if let Err(code) = mapping {
-                registrar.clear_port_mapping(code, now_ms);
-            } else {
-                let client_ip = crate::nat::host_candidate_addrs(addr, relay)
-                    .into_iter()
-                    .find_map(|a| match a.ip() {
-                        std::net::IpAddr::V4(ip) => Some(ip),
-                        std::net::IpAddr::V6(_) => None,
-                    });
-                self.port_map = Some(match client_ip {
-                    Some(ip) => crate::port_map::PortMapWorker::start(addr.port(), ip),
-                    None => crate::port_map::PortMapWorker::failed("port_map_unavailable"),
-                });
-            }
-        }
-        self.registrar = Some(registrar);
-        Ok(())
+        let options = super::host_relay::HostRelayOptions {
+            relay_only: self.cli.relay_only,
+            no_port_map: self.cli.no_port_map || !self.settings.port_mapping,
+        };
+        let now_ms = self.clock.now().as_millis() as u64;
+        self.relay
+            .start(relay, addr, key, control, options, now_ms)
+            .map_err(|e| HostError::new(ExitCode::Bind, format!("--relay: {e}")))
     }
 
     /// Runs the local relay and the registrar for one tick, and once a second publishes their
     /// report for `net.relay_status` (ADR-8183).
     fn pump_relay(&mut self, game: &mut dyn HostGame) {
         let now_ms = self.clock.now().as_millis() as u64;
-        if let Some(relay) = &mut self.local_relay {
-            relay.update(now_ms);
-        }
-        if let (Some(worker), Some(registrar)) = (&self.port_map, &mut self.registrar) {
-            for event in worker.poll() {
-                match event {
-                    crate::port_map::PortMapEvent::Mapped {
-                        mapper,
-                        mapping,
-                        renewals,
-                    } => {
-                        if renewals == 0 {
-                            tracing::info!(mapper, external = %mapping.external, "server host: port mapped");
-                            self.console_out
-                                .push(format!("port mapped {} ({mapper})", mapping.external));
-                        }
-                        registrar.set_port_mapping(mapper, &mapping, renewals, now_ms);
-                    }
-                    crate::port_map::PortMapEvent::Failed(code) => registrar.clear_port_mapping(code, now_ms),
-                    crate::port_map::PortMapEvent::Lapsed => {
-                        tracing::warn!("server host: the port mapping lapsed");
-                        registrar.clear_port_mapping("port_map_lapsed", now_ms);
-                    }
-                }
-            }
-        }
-        let learned = self.registrar.as_mut().is_some_and(|r| r.update(now_ms));
-        if let Some(relay) = &mut self.local_relay {
-            relay.update(now_ms);
-        }
-        if !self.host_check_logged
-            && let Some(check) = self.registrar.as_ref().and_then(RelayRegistrar::host_check)
-            && check.done
-        {
-            self.host_check_logged = true;
-            let clients = check
-                .estimated_clients
-                .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-            tracing::info!(
-                reachable = %check.reachable,
-                mapping = ?check.mapping.as_ref().map(|m| &m.external),
-                uplink_bytes_per_second = ?check.uplink_bytes_per_second,
-                estimated_clients = %clients,
-                "server host: host check"
-            );
-            self.console_out.push(format!(
-                "host check reachable {} clients {clients}",
-                check.reachable
-            ));
-        }
-        if learned && let Some(registrar) = &self.registrar {
-            let code = registrar.join_code().unwrap_or_default().to_owned();
-            tracing::info!(join_code = %code, relay = %registrar.relay(), "server host: join code");
-            self.console_out
-                .push(format!("join code {code} relay {}", registrar.relay()));
-        }
-        if (self.registrar.is_some() || self.local_relay.is_some()) && now_ms >= self.next_relay_report_ms {
-            self.next_relay_report_ms = now_ms.saturating_add(1000);
-            game.publish_relay(&self.relay_report());
+        let due = self.relay.pump(now_ms);
+        self.console_out.extend(self.relay.drain_console());
+        if due {
+            game.publish_relay(&self.relay.report());
         }
     }
 
     /// The host's relay view (`net.relay_status`): its registration, and the local relay's
     /// counters, caps and allocations with `--relay local`.
     pub fn relay_report(&self) -> crate::relay::RelayReport {
-        let mut report = self
-            .registrar
-            .as_ref()
-            .map(RelayRegistrar::report)
-            .unwrap_or_default();
-        if let Some(local) = &self.local_relay {
-            let relay = local.report();
-            report.role = if self.registrar.is_some() {
-                "host+relay"
-            } else {
-                "relay"
-            }
-            .to_owned();
-            report.relay = relay.relay;
-            report.status = relay.status;
-            report.config = relay.config;
-            report.allocations = relay.allocations;
-        }
-        report
+        self.relay.report()
     }
 
     /// Players on the game port: the link's peers when the game owns the port (with the session's
@@ -2171,6 +2114,13 @@ impl ServerHost {
             self.stats
                 .record(self.clock.now(), dt.as_secs_f64() * 1000.0, dt > period);
             self.net_stats.record_loop(dt.as_secs_f64() * 1000.0);
+            if self.playtest.control.is_running() {
+                let ms = dt.as_secs_f64() * 1000.0;
+                let now_ms = u64::try_from(self.clock.now().as_millis()).unwrap_or(u64::MAX);
+                self.playtest
+                    .control
+                    .with_server(now_ms, |r| r.record_tick(ms as f32, dt > period));
+            }
             if let Some(code) = self.exit {
                 return Some(code);
             }
@@ -2214,9 +2164,7 @@ impl ServerHost {
             tracing::error!(error = %e, "server host: a stop hook failed");
         }
         // Delete the port mapping at the gateway (spec 120 § 10.7).
-        if let Some(mut worker) = self.port_map.take() {
-            worker.stop();
-        }
+        self.relay.stop();
         self.state = HostState::Stopped;
         tracing::info!(
             phase = "stopped",
@@ -2272,6 +2220,8 @@ impl ServerHost {
             game.enforce_game_port_bans();
         }
         self.tick += 1;
+        game.session().advance_sim_tick(self.tick);
+        super::crash::record_tick(self.tick);
         if let Err(e) = game.host_event(&HostEvent::Ticked { tick: self.tick }) {
             tracing::warn!(error = %e, "server host: a tick hook failed");
         }
@@ -2365,7 +2315,76 @@ impl ServerHost {
             let samples = game.session().peer_stats_samples();
             self.net_stats.poll(now_ms, &samples);
         }
+        self.playtest_second(game, now_ms);
         self.publish_health(game, false);
+    }
+
+    /// Writes the playtest recorder's row when one is due: the tapped events first, then the
+    /// second's tick spread and per-client counters. Turns the game's event tap on and off with
+    /// the recorder.
+    fn playtest_second(&mut self, game: &mut dyn HostGame, now_ms: u64) {
+        let p = &mut self.playtest;
+        let running = p.control.is_running();
+        if running != p.tap_on {
+            game.set_playtest_tap(running);
+            p.tap_on = running;
+            if running {
+                // Events queued before the start belong to no row.
+                p.events.clear();
+                p.lost = game.take_playtest_events(&mut p.events);
+                p.events.clear();
+            }
+        }
+        if !running || p.control.with_server(now_ms, |r| r.due(now_ms)) != Some(true) {
+            return;
+        }
+        let _span = tracing::trace_span!("playtest_second").entered();
+        p.samples.clear();
+        p.samples.extend(
+            game.session()
+                .peer_stats_samples()
+                .iter()
+                .map(crate::playtest::ClientSample::from),
+        );
+        p.events.clear();
+        let lost = game.take_playtest_events(&mut p.events);
+        let newly_lost = lost.saturating_sub(p.lost);
+        p.lost = lost;
+        let PlaytestState {
+            control,
+            samples,
+            events,
+            ..
+        } = p;
+        control.with_server(now_ms, |r| {
+            if newly_lost > 0 {
+                r.record_event(
+                    now_ms,
+                    crate::playtest::EventKind::Mark {
+                        text: format!("tap_full: {newly_lost} events dropped"),
+                    },
+                );
+            }
+            for kind in events.drain(..) {
+                match kind {
+                    crate::playtest::EventKind::Connect { peer, .. } => {
+                        let addr = samples
+                            .iter()
+                            .find(|c| c.peer == peer)
+                            .map_or("", |c| c.addr.as_str());
+                        r.record_connect(now_ms, peer, addr);
+                    }
+                    other => r.record_event(now_ms, other),
+                }
+            }
+            r.record_second(now_ms, samples);
+        });
+    }
+
+    /// The host's playtest recorder switch (ADR-16174): start, stop, flush and mark through it.
+    /// The recorder writes local files only.
+    pub fn playtest(&self) -> &crate::playtest::PlaytestControl {
+        &self.playtest.control
     }
 
     /// The operator stats reporter (spec 120 § 13.2, ADR-8182).
@@ -2463,14 +2482,18 @@ impl ServerHost {
                 break;
             };
             self.emit_rotation_row(game, &row);
+            let prev_index = self.rotation_index;
+            self.rotation_index = idx as usize;
+            self.sync_rules_payload(game, false);
             match self.change_level(game, &row.map_id) {
                 Ok(travel) => {
-                    self.rotation_index = idx as usize;
                     self.match_end_at = None;
                     self.publish_rotation();
                     return Ok(travel);
                 }
                 Err(error) => {
+                    self.rotation_index = prev_index;
+                    self.sync_rules_payload(game, false);
                     last_err = error;
                     // Put the repeat guard back as it was before this take: the row never loaded,
                     // and an older row the note pushed out of a full guard comes back.
@@ -2501,6 +2524,40 @@ impl ServerHost {
         self.rules_hash = rules.hash;
         if self.rules_in_manifest {
             game.session().set_rules_hash(rules.hash);
+        }
+    }
+
+    /// Resolves and installs (or broadcasts mid-match) the host's rules transfer payload
+    /// (ADR-17231). Prefers [`HostGame::serialize_rules`], falling back to the active rotation
+    /// row's [`regia_rules::ruleset::ResolvedRules`] canonical bytes when `rules_in_manifest` is
+    /// enabled.
+    fn sync_rules_payload(&mut self, game: &mut dyn HostGame, broadcast: bool) {
+        let payload = game.serialize_rules().or_else(|| {
+            if !self.rules_in_manifest {
+                return None;
+            }
+            let library = self.rule_sets.as_ref()?;
+            let row = self.playlist.entries.get(self.rotation_index)?;
+            let resolved = library.resolve_hosted_row(row)?.ok()?;
+            crate::session::rules_transfer::RulesPayload::from_resolved_rules(&resolved).ok()
+        });
+        let Some(payload) = payload else {
+            return;
+        };
+        let unchanged = game
+            .session()
+            .rules_payload()
+            .is_some_and(|cur| cur.rules_hash == payload.rules_hash && cur.bytes == payload.bytes);
+        if unchanged {
+            return;
+        }
+        if broadcast && game.session().server().is_some() {
+            let apply_tick = self.tick.saturating_add(1);
+            if let Err(error) = game.session().broadcast_rules(payload, apply_tick) {
+                tracing::warn!(error = %error, "server host: mid-match rules broadcast rejected");
+            }
+        } else if let Err(error) = game.session().set_rules_payload(Some(payload)) {
+            tracing::warn!(error = %error, "server host: rules payload rejected");
         }
     }
 
@@ -2596,6 +2653,7 @@ impl ServerHost {
                     loaded.start_at(u32::try_from(self.rotation_index).unwrap_or(u32::MAX));
                     self.playlist = loaded;
                     self.refresh_rules_hash(game);
+                    self.sync_rules_payload(game, true);
                     self.publish_rotation();
                 }
                 Err(error) => {
@@ -2640,6 +2698,7 @@ impl ServerHost {
             return;
         }
         self.last_health = Some(now);
+        super::crash::record_live_connections(self.players(game));
         let json = self.health_json(game);
         {
             let mut shared = lock(&self.link.shared);
@@ -4100,8 +4159,9 @@ mod platform_seam_tests {
 mod port_map_switch_tests {
     use super::*;
 
-    /// N-19 (ADR-10069): `--no-port-map` turns the router mapping off for a remote relay; the host
-    /// check names why. A relay on this machine never maps.
+    /// N-19 (ADR-10069, ADR-15967): `--no-port-map` and `[net] port_mapping = false` turn the
+    /// router mapping off for a remote relay; the host check names why. A relay on this machine
+    /// never maps.
     #[test]
     fn no_port_map_turns_the_mapping_off_for_a_remote_relay() {
         let remote: SocketAddr = "203.0.113.9:7800".parse().expect("addr");
@@ -4109,11 +4169,24 @@ mod port_map_switch_tests {
         let on = CliOverrides::parse(&["--relay".into(), remote.to_string()]).expect("cli");
         let off = CliOverrides::parse(&["--relay".into(), remote.to_string(), "--no-port-map".into()])
             .expect("cli");
+        let settings_on = ServerSettings::default();
+        let settings_off = ServerSettings {
+            port_mapping: false,
+            ..ServerSettings::default()
+        };
         assert!(off.no_port_map && !on.no_port_map);
-        assert_eq!(port_map_choice(remote, &on), Ok(()));
-        assert_eq!(port_map_choice(remote, &off), Err("port_map_disabled"));
-        assert_eq!(port_map_choice(local, &on), Err("port_map_off"));
-        assert_eq!(port_map_choice(local, &off), Err("port_map_off"));
+        assert_eq!(port_map_choice(remote, &settings_on, &on), Ok(()));
+        assert_eq!(
+            port_map_choice(remote, &settings_off, &on),
+            Err("port_map_disabled")
+        );
+        assert_eq!(
+            port_map_choice(remote, &settings_on, &off),
+            Err("port_map_disabled")
+        );
+        assert_eq!(port_map_choice(local, &settings_on, &on), Err("port_map_off"));
+        assert_eq!(port_map_choice(local, &settings_off, &on), Err("port_map_off"));
+        assert_eq!(port_map_choice(local, &settings_on, &off), Err("port_map_off"));
     }
 
     /// ADR-10399: `--relay-only` is a flag. The default registrar still publishes its address.
@@ -4124,5 +4197,94 @@ mod port_map_switch_tests {
         let off = CliOverrides::parse(&["--relay".into(), "127.0.0.1:7800".into()]).expect("cli");
         assert!(!off.relay_only);
         assert!(!CliOverrides::default().relay_only);
+    }
+
+    #[test]
+    fn kib_net_nat_config_server_toml_port_mapping_disabled_and_reload_never_starts_discovery() {
+        let dir = regia_test_utils::unique_temp_dir("kib-net-nat-config-port-map");
+        let disabled_toml = "\
+format_version = 5
+[server]
+name = \"PortMapTest\"
+[levels]
+rotation = [\"levels/a.level.ron\"]
+[net]
+port_mapping = false
+";
+        regia_test_utils::write_atomic(&dir.join("server.toml"), disabled_toml.as_bytes())
+            .expect("write server.toml");
+        let resolved =
+            resolve_config(&dir, &CliOverrides::default(), &|_| None).expect("v5 server.toml resolves");
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+        assert_eq!(resolved.settings.format_version, 5);
+        assert!(!resolved.settings.port_mapping);
+
+        let remote: SocketAddr = "203.0.113.9:7800".parse().expect("addr");
+        assert_eq!(
+            port_map_choice(remote, &resolved.settings, &CliOverrides::default()),
+            Err("port_map_disabled")
+        );
+
+        let enabled_toml = disabled_toml.replace("port_mapping = false", "port_mapping = true");
+        let after = ServerSettings::from_toml(&enabled_toml).expect("v5 enabled parses");
+        assert!(after.port_mapping);
+        assert!(
+            resolved
+                .settings
+                .restart_only_changes(&after)
+                .contains(&"net.port_mapping"),
+            "toggling net.port_mapping must require a restart"
+        );
+        assert!(
+            !resolved
+                .settings
+                .hot_changes(&after)
+                .contains(&"net.port_mapping"),
+            "net.port_mapping must never hot-reload"
+        );
+
+        // Start a real ServerHost with `port_mapping = false` and reload after flipping the file
+        // to `port_mapping = true`: reload must report needs_restart and never spawn a
+        // PortMapWorker (unwanted gateway discovery).
+        let mut app = regia_app::App::new();
+        app.add_plugins(regia_app::MinimalPlugins)
+            .init_resource::<HostGameHooks>();
+        let mut game = AppHostGame::new(app);
+        game.level_exists = Some(Box::new(|_, _| true));
+        game.load_level = Some(Box::new(|_, _| Ok(())));
+        let mut host = ServerHost::new(
+            &dir,
+            CliOverrides::default(),
+            Box::new(|_| None),
+            Box::new(TestClock::new()),
+        )
+        .expect("host config");
+        host.start(&mut game, HostTransport::Local).expect("start");
+        assert!(!host.settings.port_mapping);
+        assert!(
+            !host.relay.has_port_map(),
+            "disabled config starts no port-map worker"
+        );
+
+        regia_test_utils::write_atomic(&dir.join("server.toml"), enabled_toml.as_bytes())
+            .expect("rewrite server.toml");
+        let report = host.reload(&mut game);
+        assert!(
+            report.needs_restart.iter().any(|k| k == "net.port_mapping"),
+            "reload must flag net.port_mapping as restart-only: {report:?}"
+        );
+        assert!(
+            !report.applied.iter().any(|k| k == "net.port_mapping"),
+            "reload must not hot-apply net.port_mapping: {report:?}"
+        );
+        assert!(
+            !host.settings.port_mapping,
+            "running host keeps port_mapping = false"
+        );
+        assert!(
+            !host.relay.has_port_map(),
+            "reload must never start unwanted port-mapping discovery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

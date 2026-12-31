@@ -15,28 +15,30 @@
 //! hooks of the vehicle and destruction systems) are listed in spec 15 "Backends" with the
 //! capability names a second backend reports as unsupported.
 
-#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) mod phys_v2;
-#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+pub(crate) mod phys_v2_character;
+pub(crate) mod phys_v2_contacts;
 pub(crate) mod phys_v2_query;
+pub(crate) mod phys_v2_store;
 pub(crate) mod rapier;
 pub(crate) mod rapier_joints;
+
+#[cfg(test)]
+mod multibody_tests;
+#[cfg(test)]
+mod query_index_fast_path_tests;
 
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
 
 use crate::components::{BodyKind, Collider, ColliderShape, CollisionLayer, Joint, Mass, RigidBody};
 use crate::layers::PhysicsLayers;
-
-/// A body in the backend: the `RigidBodyHandle` component's index and generation.
-pub(crate) type BodyId = crate::components::RigidBodyHandle;
-
+/// A body in the backend: the `BodyHandle` component's index and generation.
+pub(crate) type BodyId = crate::components::BodyHandle;
 /// A collider in the backend: the `ColliderHandle` component's index and generation.
 pub(crate) type ColliderId = crate::components::ColliderHandle;
-
 /// A joint in the backend: the `JointHandle` component's index and generation.
 pub(crate) type JointId = crate::components::JointHandle;
-
 /// The time-step numbers of one step.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StepParams {
@@ -47,7 +49,6 @@ pub(crate) struct StepParams {
     /// CCD substeps, already clamped to `1..=MAX_CCD_SUBSTEPS`.
     pub ccd_substeps: usize,
 }
-
 /// What one step reports back.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StepOutcome {
@@ -55,8 +56,9 @@ pub(crate) struct StepOutcome {
     pub elapsed_secs: f64,
     /// Contact prediction distance of the step, meters (the swept-CCD clamp uses it).
     pub prediction_distance: f32,
+    /// Where the step spent its time; the write-back is the caller's to fill.
+    pub times: crate::execution::PhysicsStepTimes,
 }
-
 /// World stepping.
 pub(crate) trait WorldBackend {
     /// Wakes every sleeping dynamic body (a gravity change does not wake them by itself).
@@ -79,7 +81,6 @@ pub(crate) trait WorldBackend {
     #[cfg(feature = "capture")]
     fn capture_after_step(&mut self, step: u64, dt: f32);
 }
-
 /// What a body is built from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BodyDesc<'a> {
@@ -93,7 +94,6 @@ pub(crate) enum BodyDesc<'a> {
     /// A legacy `BodyKind` alone: default material, may sleep, starts awake.
     Legacy(BodyKind),
 }
-
 /// A body's simulated state.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BodyState {
@@ -110,7 +110,6 @@ pub(crate) struct BodyState {
     /// Angular velocity, rad/s.
     pub angular: Vec3,
 }
-
 /// What applying an impulse did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImpulseOutcome {
@@ -121,7 +120,6 @@ pub(crate) enum ImpulseOutcome {
     /// Applied.
     Applied,
 }
-
 /// Rigid bodies.
 pub(crate) trait BodyOps {
     /// Inserts a body for `entity` at `pose` and records the entity maps. The second value
@@ -142,7 +140,6 @@ pub(crate) trait BodyOps {
     /// Applies a linear and an angular impulse to a dynamic body.
     fn apply_body_impulse(&mut self, body: BodyId, impulse: Vec3, torque_impulse: Vec3) -> ImpulseOutcome;
 }
-
 /// Colliders and shapes.
 pub(crate) trait ShapeOps {
     /// Builds and inserts `collider` (its offset already composed) against `body` for `entity`.
@@ -166,7 +163,6 @@ pub(crate) trait ShapeOps {
     /// The body a collider is attached to.
     fn collider_parent(&self, collider: ColliderId) -> Option<BodyId>;
 }
-
 /// A query's collider filter, in Regia terms.
 pub(crate) struct QueryScope<'a> {
     /// The layer table; `None` lets every layer through.
@@ -182,7 +178,6 @@ pub(crate) struct QueryScope<'a> {
     /// Whether a collider's entity may be hit. A collider without an entity never is.
     pub allow: &'a dyn Fn(Entity) -> bool,
 }
-
 /// A ray hit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RayHitRecord {
@@ -195,7 +190,6 @@ pub(crate) struct RayHitRecord {
     /// World normal, turned outward along the ray when the ray leaves the shape.
     pub normal: Vec3,
 }
-
 /// A shape-cast hit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShapeHitRecord {
@@ -208,7 +202,6 @@ pub(crate) struct ShapeHitRecord {
     /// Time of impact (meters: the direction is normalized).
     pub toi: f32,
 }
-
 /// A closest-point result.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PointHitRecord {
@@ -223,7 +216,6 @@ pub(crate) struct PointHitRecord {
     /// Signed surface distance.
     pub distance: f32,
 }
-
 /// A query that may be refused for an unbuildable shape.
 pub(crate) enum ShapeQuery<T> {
     /// The query shape could not be built.
@@ -231,12 +223,16 @@ pub(crate) enum ShapeQuery<T> {
     /// The answer.
     Done(T),
 }
-
 /// Spatial queries. Inputs are validated by the caller (finite origins and poses, a unit
 /// direction, a non-negative distance).
 pub(crate) trait QueryOps {
     /// The nearest ray hit; a ray starting inside a shape reports where it leaves it.
     fn ray_closest(&self, scope: &QueryScope<'_>, origin: Vec3, dir: Vec3, max: f32) -> Option<RayHitRecord>;
+    /// Whether any allowed collider hits the ray within `max`, matching
+    /// `self.ray_closest(scope, origin, dir, max).is_some()` bit for bit (ADR-17294).
+    fn ray_any(&self, scope: &QueryScope<'_>, origin: Vec3, dir: Vec3, max: f32) -> bool {
+        self.ray_closest(scope, origin, dir, max).is_some()
+    }
     /// Every ray hit with a finite distance, normal and point, unsorted.
     fn ray_all(&self, scope: &QueryScope<'_>, origin: Vec3, dir: Vec3, max: f32) -> Vec<RayHitRecord>;
     /// The first hit of `shape` swept from `pose` along unit `dir`.
@@ -261,6 +257,19 @@ pub(crate) trait QueryOps {
     fn closest_point(&self, scope: &QueryScope<'_>, point: Vec3, max: f32) -> Option<PointHitRecord>;
 }
 
+/// Runs `f` with queries that many threads may call at the same time, passing the batch's
+/// interaction groups so the index only refreshes moving colliders when the batch's layers can
+/// hit them (ADR-17294).
+///
+/// `f` holds no lock a query takes, so it may wait for a task pool.
+pub(crate) fn with_shared_queries_masked<R>(
+    world: &crate::world::PhysicsWorld,
+    groups: rapier3d::geometry::InteractionGroups,
+    f: impl FnOnce(&(dyn QueryOps + Sync)) -> R,
+) -> R {
+    f(&phys_v2_query::SharedIndex::new_for_groups(world, groups))
+}
+
 /// Step events, read after a step.
 pub(crate) trait EventSource {
     /// Takes the buffered events.
@@ -270,6 +279,74 @@ pub(crate) trait EventSource {
     fn pair_participant(&self, collider: ColliderId) -> Option<(Entity, bool)>;
     /// A live collider's entity.
     fn collider_entity(&self, collider: ColliderId) -> Option<Entity>;
+}
+
+/// Core-only joint description for joint kinds that rapier's `GenericJoint` cannot encode
+/// (`Gear`, `RackAndPinion`, `Pulley`, `Path`). Stored beside the placeholder handle in
+/// [`PhysicsWorld`](crate::PhysicsWorld) and materialized directly onto `regia_phys_core::World`
+/// under the `phys_v2` backend.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ExtendedJointSpec {
+    /// Gear joint (`w_a · axis_a + ratio * (w_b · axis_b) = 0`).
+    Gear {
+        /// Normalized hinge axis on body A (local space).
+        axis_a: Vec3,
+        /// Normalized hinge axis on body B (local space).
+        axis_b: Vec3,
+        /// Non-zero gear ratio.
+        ratio: f32,
+    },
+    /// Rack-and-pinion joint (`w_a · hinge_axis - ratio * (v_b · slider_axis) = 0`).
+    RackAndPinion {
+        /// Normalized pinion hinge axis on body A (local space).
+        hinge_axis: Vec3,
+        /// Normalized rack slider axis on body B (local space).
+        slider_axis: Vec3,
+        /// Non-zero ratio (rad/m).
+        ratio: f32,
+    },
+    /// Pulley joint over two fixed world-space points.
+    Pulley {
+        /// Local anchor on body A.
+        anchor_a: Vec3,
+        /// Local anchor on body B.
+        anchor_b: Vec3,
+        /// Fixed world-space pulley point on side A.
+        fixed_point_a: Vec3,
+        /// Fixed world-space pulley point on side B.
+        fixed_point_b: Vec3,
+        /// Positive mechanical advantage ratio (`L = len_a + ratio * len_b`).
+        ratio: f32,
+        /// Minimum effective length (`< 0` auto-measured).
+        min_length: f32,
+        /// Maximum effective length (`< 0` auto-measured).
+        max_length: f32,
+    },
+    /// Hermite spline path joint attached to body A.
+    Path {
+        /// Local origin of the path frame on body A.
+        anchor_a: Vec3,
+        /// Local follower anchor on body B.
+        anchor_b: Vec3,
+        /// Validated Hermite control points (`>= 2`).
+        points: Vec<crate::components::PathControlPoint>,
+        /// Whether the spline closes into a loop.
+        looped: bool,
+        /// Orientation constraint mode along the path.
+        rotation_mode: crate::components::PathRotationMode,
+        /// Motor operating mode along the path tangent.
+        motor_mode: crate::components::PathMotorMode,
+        /// Target velocity (m/s) or target path fraction.
+        motor_target: f32,
+        /// Position motor spring frequency (Hz).
+        motor_stiffness: f32,
+        /// Position motor damping ratio.
+        motor_damping: f32,
+        /// Maximum motor force (N; `0` = unlimited).
+        max_force: f32,
+        /// Passive friction force when motor is `Off` (N).
+        max_friction: f32,
+    },
 }
 
 /// Core joints between two bodies (spec 15 § 2 `Joint`). The backend keeps the joint of each
@@ -301,16 +378,13 @@ pub(crate) trait JointOps {
     /// A key that orders joints by insertion (index, generation), or `None` without a record.
     fn joint_order(&self, entity: Entity) -> Option<(u32, u32)>;
 }
-
 /// Shared handle to the authoritative `phys_v2` core state, allowing the tracked compatibility
 /// sets to materialize on demand from committed core state without eager per-step copies.
-#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 #[derive(Clone)]
 pub(crate) struct V2Handle {
     inner: std::sync::Arc<std::sync::RwLock<phys_v2::V2State>>,
 }
 
-#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 impl Default for V2Handle {
     fn default() -> Self {
         Self {
@@ -319,32 +393,27 @@ impl Default for V2Handle {
     }
 }
 
-#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 impl V2Handle {
     /// Shared read lock on the authoritative core state.
     #[inline]
     pub(crate) fn read(&self) -> std::sync::RwLockReadGuard<'_, phys_v2::V2State> {
         self.inner.read().unwrap_or_else(|e| e.into_inner())
     }
-
     /// Exclusive write lock on the authoritative core state.
     #[inline]
     pub(crate) fn write(&self) -> std::sync::RwLockWriteGuard<'_, phys_v2::V2State> {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
-
     /// Drive torque (N·m) of the joint `key` after the last step.
     pub(crate) fn drive_torque(&self, key: (u32, u32)) -> f32 {
         self.read().drive_torque(key)
     }
 }
-
-/// The selected backend's own state inside [`PhysicsWorld`](crate::PhysicsWorld): empty for
-/// rapier; the authoritative core state handle under the `phys_v2` feature (ADR-15468).
+/// The Regia solver's state inside [`PhysicsWorld`](crate::PhysicsWorld): the authoritative
+/// core state handle (ADR-15468, ADR-15726).
 #[derive(Default)]
 pub(crate) struct BackendState {
     /// The authoritative phys_v2 core world, bindings and ordered mutation queue.
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     pub(crate) v2: V2Handle,
 }
 
@@ -355,20 +424,12 @@ impl std::fmt::Debug for BackendState {
             .finish()
     }
 }
-
 /// The name of the backend this build steps with.
-#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) const BACKEND_NAME: &str = "phys_v2";
-/// The name of the backend this build steps with.
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-pub(crate) const BACKEND_NAME: &str = "rapier";
 
 impl BackendState {
-    /// The (force N, torque N·m) a joint carried on the last step, when the backend measures
-    /// joint loads itself (phys_v2); `None` means the caller reads rapier's joint impulses.
-    #[cfg_attr(any(not(feature = "phys_v2"), feature = "rapier"), allow(clippy::unused_self))]
+    /// The (force N, torque N·m) a joint carried on the last step, from the core solver.
     pub(crate) fn joint_load(&self, handle: rapier3d::dynamics::ImpulseJointHandle) -> Option<(f32, f32)> {
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             self.v2
                 .read()
@@ -376,35 +437,16 @@ impl BackendState {
                 .get(&phys_v2::joint_key(handle))
                 .copied()
         }
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        {
-            let _ = handle;
-            None
-        }
     }
-
-    /// The world-space (linear N·s, angular N·m·s) impulses a joint applied on the last substep,
-    /// when the backend solves joints itself (phys_v2); `None` means the caller reads rapier's
-    /// joint impulses.
-    #[cfg_attr(any(not(feature = "phys_v2"), feature = "rapier"), allow(clippy::unused_self))]
+    /// The world-space (linear N·s, angular N·m·s) impulses a joint applied on the last substep.
     pub(crate) fn joint_impulses(
         &self,
         handle: rapier3d::dynamics::ImpulseJointHandle,
     ) -> Option<(Vec3, Vec3)> {
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        {
-            phys_v2::joint_impulses(&self.v2.read(), handle)
-        }
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        {
-            let _ = handle;
-            None
-        }
+        phys_v2::joint_impulses(&self.v2.read(), handle)
     }
-
     /// What the agent method `physics.backend` and [`PhysicsWorld::backend_info`](crate::PhysicsWorld::backend_info) report.
     pub(crate) fn info(&self) -> BackendInfo {
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             let v2 = self.v2.read();
             BackendInfo {
@@ -415,25 +457,14 @@ impl BackendState {
                 unsupported_hits: v2.gaps.iter().map(|(name, count)| (*name, *count)).collect(),
             }
         }
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        {
-            BackendInfo {
-                name: BACKEND_NAME,
-                mode: "rapier",
-                core_version: env!("CARGO_PKG_VERSION"),
-                unsupported: Vec::new(),
-                unsupported_hits: Vec::new(),
-            }
-        }
     }
 }
-
 /// Which physics backend steps the world, and what it cannot do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendInfo {
-    /// `"phys_v2"` (the default, ADR-15623) or `"rapier"` (`--no-default-features --features rapier`).
+    /// `"phys_v2"` (ADR-15623, ADR-15726). The rapier stepping feature is gone.
     pub name: &'static str,
-    /// The determinism mode: `"Strict"` or `"Fast"` on phys_v2, `"rapier"` on rapier.
+    /// The determinism mode: `"Strict"` or `"Fast"`.
     pub mode: &'static str,
     /// The `regia_phys_core` version (the workspace version).
     pub core_version: &'static str,
@@ -443,20 +474,18 @@ pub struct BackendInfo {
     /// Unsupported capabilities hit so far, with their counts.
     pub unsupported_hits: Vec<(&'static str, u64)>,
 }
-
 /// A saved backend state for [`PhysicsWorld::save_backend_state`](crate::PhysicsWorld::save_backend_state).
 #[derive(Debug, Clone)]
 pub struct BackendSnapshot {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     inner: phys_v2::V2Snapshot,
     /// Keeps the type unconstructible outside the crate.
     _sealed: (),
 }
-
 /// Why a backend snapshot could not be taken or restored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendSnapshotError {
-    /// The backend has no snapshot of its own (rapier: not supported by this backend).
+    /// Kept so existing matches still compile. The Regia solver does not return this variant
+    /// (ADR-15726).
     Unsupported,
     /// The backend refused the bytes or could not serialize its state.
     Failed(String),
@@ -478,28 +507,18 @@ impl crate::PhysicsWorld {
     pub fn backend_info(&self) -> BackendInfo {
         self.backend.info()
     }
-
-    /// The backend's own state hash: the core world's `StateHash` on phys_v2, `None` on rapier
-    /// (use [`state_digest`](crate::PhysicsWorld::state_digest) there).
+    /// The backend's own state hash: the core world's `StateHash`.
     pub fn backend_state_hash(&self) -> Option<u64> {
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        {
-            Some(self.backend.v2.read().state_hash())
-        }
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        {
-            None
-        }
+        Some(self.backend.v2.read().state_hash())
     }
-
     /// Saves the backend's simulation state (bodies, contacts, joints, warm-start data) for
     /// [`restore_backend_state`](crate::PhysicsWorld::restore_backend_state). The facade's
     /// own sets are not part of it: restore into the same world with the same bodies.
     ///
     /// # Errors
-    /// [`BackendSnapshotError::Unsupported`] on rapier; `Failed` when the core cannot serialize.
+    /// `Failed` when the core cannot serialize. The Regia solver does not return
+    /// [`BackendSnapshotError::Unsupported`]; that variant stays so existing matches compile.
     pub fn save_backend_state(&self) -> Result<BackendSnapshot, BackendSnapshotError> {
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             self.backend
                 .v2
@@ -508,37 +527,23 @@ impl crate::PhysicsWorld {
                 .map(|inner| BackendSnapshot { inner, _sealed: () })
                 .map_err(BackendSnapshotError::Failed)
         }
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        {
-            Err(BackendSnapshotError::Unsupported)
-        }
     }
-
     /// Restores a state saved by [`save_backend_state`](crate::PhysicsWorld::save_backend_state)
     /// and writes the restored poses and velocities back into the facade's bodies.
     ///
     /// # Errors
-    /// [`BackendSnapshotError::Unsupported`] on rapier; `Failed` when the core refuses the bytes.
+    /// `Failed` when the core refuses the bytes. The Regia solver does not return
+    /// [`BackendSnapshotError::Unsupported`]; that variant stays so existing matches compile.
     pub fn restore_backend_state(&mut self, snapshot: &BackendSnapshot) -> Result<(), BackendSnapshotError> {
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        {
-            phys_v2::restore(self, &snapshot.inner).map_err(BackendSnapshotError::Failed)
-        }
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        {
-            let _ = snapshot;
-            Err(BackendSnapshotError::Unsupported)
-        }
+        phys_v2::restore(self, &snapshot.inner).map_err(BackendSnapshotError::Failed)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use crate::world::PhysicsWorld;
     use crate::{Collider, RigidBody};
-
-    /// A kinematic body switched to rapier's velocity-based type moves at the velocity set on it,
-    /// step after step, on either backend.
+    /// A kinematic body switched to the velocity-based type moves at the velocity set on it,
+    /// step after step.
     #[test]
     fn a_velocity_based_kinematic_body_keeps_its_velocity() {
         let mut app = regia_app::App::new();
@@ -583,20 +588,13 @@ mod tests {
             body.linvel()
         );
     }
-
     #[test]
     fn backend_info_matches_compiled_feature() {
         let info = PhysicsWorld::default().backend_info();
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
         {
             assert_eq!(info.name, "phys_v2");
             assert!(matches!(info.mode, "Strict" | "Fast"), "{info:?}");
-        }
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        {
-            assert_eq!(info.name, "rapier");
-            assert_eq!(info.mode, "rapier");
-            assert!(info.unsupported.is_empty(), "{info:?}");
         }
     }
 }

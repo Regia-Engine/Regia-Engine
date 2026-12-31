@@ -128,18 +128,8 @@ const PARKED: &[Parked] = &[
         spec: "docs/specs/55-cloth-and-soft-body.md",
         line: "GPU solving",
     },
-    Parked {
-        row: "L-08",
-        item: "hair",
-        spec: "docs/specs/55-cloth-and-soft-body.md",
-        line: "hair strands",
-    },
-    Parked {
-        row: "L-08",
-        item: "tearing",
-        spec: "docs/specs/55-cloth-and-soft-body.md",
-        line: "re-meshed tearing",
-    },
+    // L-08 Hair (strands and groom) left the parked list under ADR-15803; checked positively below.
+    // L-08 tearing left it under ADR-17299; checked positively below too.
     Parked {
         row: "W-25",
         item: "road bridges and tunnels",
@@ -303,10 +293,6 @@ const PARKED_BRIEF_WORDS: &[&str] = &[
     "vat-texture",
     "matching-node",
     "gpu-cloth",
-    "hair-sim",
-    "hair-strand",
-    "hair-physics",
-    "groom",
     "tear-remesh",
     "remesh-tear",
     "road-bridge",
@@ -722,4 +708,74 @@ fn every_spec_still_lists_its_parked_item_out_of_scope() {
             "spec 99 § 16 now lists {word:?}; the appendix's cloud row must name that line"
         );
     }
+}
+
+#[test]
+fn l08_hair_was_unparked_by_adr_15803() {
+    let decisions = read(DECISIONS);
+    assert!(
+        decisions.contains("## ADR-15803:"),
+        "ADR-15803 must record the un-park of L-08 Hair"
+    );
+    let appendix = appendix();
+    let kept_table = appendix
+        .split("### Kept rows")
+        .nth(1)
+        .and_then(|t| t.split("### Parked rows").next())
+        .expect("Kept rows table");
+    let parked_table = appendix
+        .split("### Parked rows")
+        .nth(1)
+        .expect("Parked rows table");
+    let kept_row = parked_row(kept_table, "L-08", "hair")
+        .expect("Kept rows table must list the un-parked L-08 Hair row");
+    assert!(
+        kept_row.contains("ADR-15803") && kept_row.contains("v098-hair-groom-format-import"),
+        "Kept L-08 Hair row must cite ADR-15803 and v098-hair-groom-format-import: {kept_row}"
+    );
+    assert!(
+        parked_row(parked_table, "L-08", "hair").is_none(),
+        "Parked rows table must no longer list L-08 Hair after ADR-15803"
+    );
+    let spec55 = read("docs/specs/55-cloth-and-soft-body.md");
+    let scope = section(&spec55, "## 13. Out of scope").expect("spec 55 § 13");
+    assert!(
+        scope.contains("ADR-15803") && scope.contains("docs/formats/groom.md"),
+        "spec 55 § 13 must record the un-parked groom format and ADR-15803"
+    );
+}
+
+#[test]
+fn l08_tearing_was_unparked_by_adr_17299() {
+    let decisions = read(DECISIONS);
+    assert!(
+        decisions.contains("## ADR-17299:"),
+        "ADR-17299 must record the un-park of L-08 tearing"
+    );
+    let appendix = appendix();
+    let kept_table = appendix
+        .split("### Kept rows")
+        .nth(1)
+        .and_then(|t| t.split("### Parked rows").next())
+        .expect("Kept rows table");
+    let parked_table = appendix
+        .split("### Parked rows")
+        .nth(1)
+        .expect("Parked rows table");
+    let kept_row = parked_row(kept_table, "L-08", "tearing")
+        .expect("Kept rows table must list the un-parked L-08 tearing row");
+    assert!(
+        kept_row.contains("ADR-17299"),
+        "Kept L-08 tearing row must cite ADR-17299: {kept_row}"
+    );
+    assert!(
+        parked_row(parked_table, "L-08", "tearing").is_none(),
+        "Parked rows table must no longer list L-08 tearing after ADR-17299"
+    );
+    let spec55 = read("docs/specs/55-cloth-and-soft-body.md");
+    let scope = section(&spec55, "## 13. Out of scope").expect("spec 55 § 13");
+    assert!(
+        scope.contains("ADR-17299"),
+        "spec 55 § 13 must record the un-parked tearing and ADR-17299"
+    );
 }

@@ -15,7 +15,7 @@
 //! - [`UpscaleQuality`]: the vendor-style quality modes with their per-axis ratios
 //!   (1.0, 1.5, 1.7, 2.0, 3.0) and Regia Engine's integer rounding rule
 //!   ([`UpscaleQuality::render_size`]).
-//! - [`VendorUpscaler`]: DLSS and XeSS, kept out of [`TemporalUpscaler`] so a host's
+//! - [`VendorUpscaler`]: DLSS, XeSS and MetalFX, kept out of [`TemporalUpscaler`] so a host's
 //!   exhaustive match on it keeps compiling. No vendor SDK is in the tree; the vendor
 //!   integration plan is ADR-325.
 //! - [`available`]: a pure availability probe that says, per backend, whether it can run on an
@@ -26,7 +26,7 @@
 //! - [`reference`](mod@reference): a software reference upscaler (bilinear or an edge-adaptive spatial filter,
 //!   temporal accumulation driven by jitter, motion vectors and the reactive mask) that runs
 //!   through that boundary on the CPU.
-//! - [`vendor`]: the vendor integration seam (ADR-1150): the DLSS and XeSS stub bindings, the
+//! - [`vendor`]: the vendor integration seam (ADR-1150): the DLSS, XeSS and MetalFX bindings, the
 //!   feature lifecycle around a vendor runtime ([`vendor::VendorBackend`]), runtime library
 //!   discovery, the Vulkan extension check and the ratio-scaled jitter sequence
 //!   ([`vendor::JitterSequence`]).
@@ -206,18 +206,21 @@ pub enum VendorUpscaler {
     Dlss,
     /// Intel XeSS Super Resolution (XeSS runtime; Vulkan or DX12).
     Xess,
+    /// Apple MetalFX temporal scaler (part of macOS; Metal devices whose GPU supports it; ADR-16909).
+    MetalFx,
 }
 
 impl VendorUpscaler {
     /// Every vendor upscaler, in the order [`available`] reports them.
-    pub const ALL: [Self; 2] = [Self::Dlss, Self::Xess];
+    pub const ALL: [Self; 3] = [Self::Dlss, Self::Xess, Self::MetalFx];
 
-    /// Stable snake_case name: `dlss`, `xess`.
+    /// Stable snake_case name: `dlss`, `xess`, `metalfx`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Dlss => "dlss",
             Self::Xess => "xess",
+            Self::MetalFx => "metalfx",
         }
     }
 }
@@ -235,15 +238,16 @@ pub enum UpscalerKind {
 
 impl UpscalerKind {
     /// Every kind, in the order [`available`] reports them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Builtin(TemporalUpscaler::Taau),
         Self::Builtin(TemporalUpscaler::Tsr),
         Self::Builtin(TemporalUpscaler::Fsr3),
         Self::Vendor(VendorUpscaler::Dlss),
         Self::Vendor(VendorUpscaler::Xess),
+        Self::Vendor(VendorUpscaler::MetalFx),
     ];
 
-    /// Stable snake_case name: `taau`, `tsr`, `fsr3`, `dlss`, `xess`.
+    /// Stable snake_case name: `taau`, `tsr`, `fsr3`, `dlss`, `xess`, `metalfx`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -300,6 +304,8 @@ pub mod reason {
     /// The device runs on DX12 and this build's DLSS binding has no D3D12 path (ADR-7695): the
     /// binding drives NGX on D3D12 only in an NGX-linked Windows build (ADR-10168).
     pub const DLSS_NEEDS_VULKAN: &str = "dlss_needs_vulkan";
+    /// MetalFX runs on Metal devices only; the device runs on another backend (ADR-16909).
+    pub const NEEDS_METAL: &str = "needs_metal";
 }
 
 /// PCI vendor ids the probe looks at.
@@ -373,12 +379,13 @@ impl UpscalerStatus {
             reason::NEEDS_HARDWARE_ADAPTER,
             reason::NEEDS_DESKTOP_GPU,
         ];
-        const DEVICE: [&str; 5] = [
+        const DEVICE: [&str; 6] = [
             reason::NEEDS_DX12_OR_VULKAN,
             reason::NEEDS_DX12_OR_VULKAN_EXTENSION,
             reason::NO_RENDER_DEVICE,
             reason::XESS_NEEDS_VULKAN,
             reason::DLSS_NEEDS_VULKAN,
+            reason::NEEDS_METAL,
         ];
         let first = |wanted: &dyn Fn(&str) -> bool| self.blockers.iter().copied().find(|b| wanted(b));
         first(&|b| HARDWARE.contains(&b))
@@ -387,12 +394,12 @@ impl UpscalerStatus {
     }
 }
 
-/// Availability of every upscaler on an adapter: TAAU, TSR, FSR 3.1, DLSS, XeSS, in that order.
+/// Availability of every upscaler on an adapter: TAAU, TSR, FSR 3.1, DLSS, XeSS, MetalFX, in that order.
 ///
 /// Pure: it reads only its arguments. `backend` is the backend the device runs on (normally
 /// `adapter_info.backend`); `features` is what the caller measured for that device
 /// ([`UpscalerFeatures::default`] means the vendor extensions were not reported). TAAU, TSR and FSR 3.1 run wherever
-/// Regia Engine compiles, so they are always available. DLSS and XeSS list every blocker:
+/// Regia Engine compiles, so they are always available. DLSS, XeSS and MetalFX list every blocker:
 ///
 /// - DLSS: [`reason::NEEDS_NVIDIA_ADAPTER`], [`reason::DLSS_NEEDS_VULKAN`] (DX12),
 ///   [`reason::NEEDS_DX12_OR_VULKAN`] (GL, Metal, WebGPU),
@@ -401,9 +408,11 @@ impl UpscalerStatus {
 /// - XeSS: [`reason::NEEDS_HARDWARE_ADAPTER`], [`reason::NEEDS_DESKTOP_GPU`],
 ///   [`reason::XESS_NEEDS_VULKAN`], [`reason::NEEDS_DX12_OR_VULKAN_EXTENSION`],
 ///   [`reason::SDK_NOT_BUNDLED`].
+/// - MetalFX: [`reason::NEEDS_HARDWARE_ADAPTER`], [`reason::NEEDS_METAL`], and
+///   [`reason::SDK_NOT_BUNDLED`] in a build without the `metalfx` feature or for another system.
 ///
 /// Each backend's rules live in its probe ([`plugin::DlssProbe`], [`plugin::XessProbe`],
-/// [`plugin::BuiltinProbe`]); this is [`plugin::available_with`] with
+/// [`plugin::MetalFxProbe`], [`plugin::BuiltinProbe`]); this is [`plugin::available_with`] with
 /// [`plugin::VendorRuntimes::current`] (the process's vendor runtimes, ADR-510, ADR-2002).
 #[must_use]
 pub fn available(
@@ -779,7 +788,11 @@ mod tests {
             UpscalerKind::from_name("DLSS"),
             Some(UpscalerKind::Vendor(VendorUpscaler::Dlss))
         );
-        assert_eq!(UpscalerKind::from_name("metalfx"), None);
+        assert_eq!(
+            UpscalerKind::from_name("MetalFX"),
+            Some(UpscalerKind::Vendor(VendorUpscaler::MetalFx))
+        );
+        assert_eq!(UpscalerKind::from_name("nis"), None);
         // Agent error codes and reasons are lowercase ascii, digits and `_`.
         for code in [
             reason::SDK_NOT_BUNDLED,
@@ -792,6 +805,7 @@ mod tests {
             reason::RUNTIME_INIT_FAILED,
             reason::XESS_NEEDS_VULKAN,
             reason::DLSS_NEEDS_VULKAN,
+            reason::NEEDS_METAL,
         ]
         .into_iter()
         .chain(UpscalerKind::ALL.iter().map(|kind| kind.name()))
@@ -825,6 +839,7 @@ mod tests {
         let linked = match vendor {
             VendorUpscaler::Dlss => vendor::dlss::dlss_status().binding_built,
             VendorUpscaler::Xess => vendor::xess::BINDING_BUILT,
+            VendorUpscaler::MetalFx => vendor::metalfx::BINDING_BUILT,
         };
         if linked {
             assert_ne!(runtime, plugin::VendorRuntime::NotBundled, "{vendor:?} is linked");
@@ -851,9 +866,9 @@ mod tests {
     }
 
     fn builtins_available(list: &[UpscalerStatus]) {
-        assert_eq!(list.len(), 5);
+        assert_eq!(list.len(), 6);
         let names: Vec<&str> = list.iter().map(|s| s.kind.name()).collect();
-        assert_eq!(names, vec!["taau", "tsr", "fsr3", "dlss", "xess"]);
+        assert_eq!(names, vec!["taau", "tsr", "fsr3", "dlss", "xess", "metalfx"]);
         for name in ["taau", "tsr", "fsr3"] {
             let s = status(list, name);
             assert!(
@@ -1050,11 +1065,56 @@ mod tests {
     fn without_a_device_vendor_kinds_say_so() {
         let list = available_without_device();
         builtins_available(&list);
-        for (name, vendor) in [("dlss", VendorUpscaler::Dlss), ("xess", VendorUpscaler::Xess)] {
+        for vendor in VendorUpscaler::ALL {
+            let name = vendor.name();
             let s = status(&list, name);
             assert!(!s.available);
             assert_eq!(s.blockers, with_runtime(vendor, &[reason::NO_RENDER_DEVICE]));
         }
+    }
+
+    /// MetalFX asks for a hardware Metal device (ADR-16909); every other backend says so, and the
+    /// row keeps this build's own runtime state behind the device's blockers.
+    #[test]
+    fn metalfx_runs_on_hardware_metal_devices_only() {
+        let none = UpscalerFeatures::default();
+        let m5 = adapter(
+            0,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Metal,
+            "Apple M5",
+        );
+        let list = available(&m5, wgpu::Backend::Metal, &none);
+        builtins_available(&list);
+        assert_eq!(
+            status(&list, "metalfx").blockers,
+            runtime_tail(VendorUpscaler::MetalFx)
+        );
+        for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Dx12, wgpu::Backend::Gl] {
+            let info = adapter(
+                0x10DE,
+                wgpu::DeviceType::DiscreteGpu,
+                backend,
+                "NVIDIA GeForce RTX 5090",
+            );
+            let metalfx = status(&available(&info, backend, &none), "metalfx");
+            assert_eq!(
+                metalfx.blockers,
+                with_runtime(VendorUpscaler::MetalFx, &[reason::NEEDS_METAL]),
+                "{backend:?}"
+            );
+        }
+        let software = adapter(0, wgpu::DeviceType::Cpu, wgpu::Backend::Metal, "software");
+        assert_eq!(
+            status(&available(&software, wgpu::Backend::Metal, &none), "metalfx").reason,
+            Some(reason::NEEDS_HARDWARE_ADAPTER)
+        );
+        // The device's blocker is not the news while the build has no binding.
+        let not_metal = UpscalerStatus::from_blockers(
+            UpscalerKind::Vendor(VendorUpscaler::MetalFx),
+            vec![reason::NEEDS_METAL, reason::SDK_NOT_BUNDLED],
+        );
+        assert_eq!(not_metal.unavailable_code(), Some(reason::SDK_NOT_BUNDLED));
     }
 
     #[test]

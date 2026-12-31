@@ -80,6 +80,7 @@ impl FrameRenderer {
             baked_volume: baked_lit && self.baked_gi.shading_buffers().is_some(),
             pane_trace,
         })
+        .with(ForwardExtras::CARD_MAPS, self.forward_card_maps)
     }
 
     /// The blocks the renderer's current state uses (`baked_lit`: the baked volume lights the
@@ -100,9 +101,25 @@ impl FrameRenderer {
         }
     }
 
-    /// The frame's pick (recorded for [`Self::forward_variants_report`]); `pane_trace`: the frame
-    /// has reflection occlusion on (its panes trace their reflection).
-    pub(super) fn select_forward_extras(&mut self, baked_lit: bool, pane_trace: bool) -> ForwardExtras {
+    /// The frame's pick (recorded for [`Self::forward_variants_report`]), including mapped cards
+    /// and either temporal resolve's stochastic hair coverage.
+    #[tracing::instrument(skip_all)]
+    pub(super) fn select_forward_extras(
+        &mut self,
+        baked_lit: bool,
+        scene: &FrameScene<'_>,
+        taau: bool,
+    ) -> ForwardExtras {
+        let card_temporal = crate::hair::cards::temporal_frame(taau, scene.post, scene.quality.shadow_debug);
+        self.forward_card_maps = scene.meshes.iter().any(|mesh| {
+            mesh.material.hair.enabled && (mesh.material.card_maps.flags() != 0 || card_temporal)
+        });
+        self.select_forward_extras_with(baked_lit, scene.quality.reflection_occlusion)
+    }
+
+    /// The pick from the current card-map state; `pane_trace`: the frame has reflection occlusion
+    /// on (its panes trace their reflection).
+    fn select_forward_extras_with(&mut self, baked_lit: bool, pane_trace: bool) -> ForwardExtras {
         self.forward_pane_trace = Some(pane_trace);
         let used = self.forward_extras_used_with(baked_lit, pane_trace);
         let composed = self.keyed_forward_extras(used);
@@ -207,7 +224,7 @@ mod probe_capture_selection {
             "before the first frame, prewarm covers both reflection_occlusion states"
         );
 
-        let drawn = renderer.select_forward_extras(false, true);
+        let drawn = renderer.select_forward_extras_with(false, true);
         assert_eq!(drawn, ForwardExtras::PANE_TRACE);
         assert_eq!(
             renderer.prewarm_forward_extras(),
@@ -215,7 +232,7 @@ mod probe_capture_selection {
             "after a frame with reflection_occlusion on, prewarm narrows to its state"
         );
 
-        let drawn = renderer.select_forward_extras(false, false);
+        let drawn = renderer.select_forward_extras_with(false, false);
         assert_eq!(drawn, ForwardExtras::NONE);
         assert_eq!(
             renderer.prewarm_forward_extras(),
@@ -230,5 +247,21 @@ mod probe_capture_selection {
             vec![ForwardExtras::ALL],
             "full mode deduplicates both pane-trace states to ALL"
         );
+    }
+}
+
+#[cfg(test)]
+mod card_map_variants {
+    use super::*;
+
+    #[test]
+    fn card_math_is_an_explicit_block_in_small_forward_variants() {
+        let mut renderer = FrameRenderer::new();
+        renderer.set_forward_variant_mode(Some(ForwardVariantMode::PerFrame));
+        assert!(!renderer.forward_extras_next().contains(ForwardExtras::CARD_MAPS));
+        renderer.forward_card_maps = true;
+        assert!(renderer.forward_extras_next().contains(ForwardExtras::CARD_MAPS));
+        renderer.forward_card_maps = false;
+        assert!(!renderer.forward_extras_next().contains(ForwardExtras::CARD_MAPS));
     }
 }

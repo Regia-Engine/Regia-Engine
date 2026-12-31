@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT-0
 //! The lab's physics without a renderer (ADR-3374): the asset is the reference trainer, two autopilot
-//! flights give the same digests, the plane lifts off inside the stated range and levels off. No GPU,
-//! window or wall clock.
+//! flights give the same digests, the plane lifts off inside the stated range and levels off; the box
+//! glider flies on its shape alone (ADR-16987). No GPU, window or wall clock.
 
-use flight_lab::{LEVEL_ALTITUDE, PLANE_TEXT, run_headless};
+use flight_lab::{GLIDER_TEXT, LEVEL_ALTITUDE, PLANE_TEXT, glide_headless, run_headless};
 use regia_physics::aero::asset::{AIRCRAFT_FORMAT_VERSION, AircraftAsset};
-use regia_physics::aero::trainer;
+use regia_physics::aero::{shell_body::LoadSource, trainer};
 
 #[test]
 fn the_asset_is_the_reference_trainer() {
@@ -64,6 +64,22 @@ fn the_autopilot_takes_off_climbs_and_levels_off_the_same_way_twice() {
         "overshot to {} m",
         first.max_altitude
     );
+}
+
+#[test]
+fn the_box_glider_glides_on_its_shape_alone() {
+    let asset = AircraftAsset::from_ron(GLIDER_TEXT).expect("loads");
+    assert_eq!(asset.format_version, AIRCRAFT_FORMAT_VERSION);
+    assert_eq!(asset.config.shell.source, LoadSource::Shell);
+    assert!(asset.config.surfaces.is_empty() && asset.config.engines.is_empty());
+
+    let first = glide_headless(3600).expect("glide");
+    println!("{first:?}");
+    assert_eq!(first, glide_headless(3600).expect("again"), "two runs differ");
+    assert!(first.sink > 0.0, "climbed without an engine: {first:?}");
+    assert!(first.distance > 5.0 * first.sink, "{first:?}");
+    assert!((12.0..60.0).contains(&first.airspeed), "{first:?}");
+    assert!(first.max_bank < 0.35 && first.pitch.abs() < 0.5, "{first:?}");
 }
 
 /// Prints the autopilot's flight every half second (hand-run: `--ignored --nocapture`).

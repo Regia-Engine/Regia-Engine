@@ -76,6 +76,7 @@ pub fn render_ui_offscreen(
         // the preview thread (ADR-8584), so the picture holds them as before.
         if frame > 0 {
             crate::preview_worker::wait_idle();
+            crate::play_warm::wait_idle();
         }
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(

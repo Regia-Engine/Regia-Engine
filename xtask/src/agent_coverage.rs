@@ -194,7 +194,8 @@ pub fn run(root: &Path) -> Result<std::process::ExitCode> {
     }
 }
 
-/// `"area.name"` arms of `fn route`'s `match method`, in source order.
+/// `"area.name"` arms of `fn route`'s `match method`, in source order; an arm may name several
+/// methods (`"a.x" | "a.y" =>`).
 fn routed_methods(source: &str) -> Result<Vec<String>, String> {
     let fn_at = source
         .find("fn route(")
@@ -213,6 +214,8 @@ fn routed_methods(source: &str) -> Result<Vec<String>, String> {
 
     let mut methods = Vec::new();
     let mut seen = BTreeSet::new();
+    // The names read so far of a pattern whose `=>` is still to come.
+    let mut pattern = Vec::new();
     let mut i = 0;
     while i < body.len() {
         if let Some(end) = skip_comment(body, i) {
@@ -221,14 +224,21 @@ fn routed_methods(source: &str) -> Result<Vec<String>, String> {
         }
         if let Some((end, literal)) = take_string(body, i) {
             let after = skip_ws_and_comments(body, end);
-            if body[after..].starts_with("=>") {
-                if !is_method_name(&literal) {
-                    return Err(format!("dispatch.rs: arm `{literal}` is not an area.name method"));
+            if body[after..].starts_with('|') {
+                pattern.push(literal);
+            } else if body[after..].starts_with("=>") {
+                pattern.push(literal);
+                for literal in pattern.drain(..) {
+                    if !is_method_name(&literal) {
+                        return Err(format!("dispatch.rs: arm `{literal}` is not an area.name method"));
+                    }
+                    if !seen.insert(literal.clone()) {
+                        return Err(format!("dispatch.rs: duplicate arm `{literal}`"));
+                    }
+                    methods.push(literal);
                 }
-                if !seen.insert(literal.clone()) {
-                    return Err(format!("dispatch.rs: duplicate arm `{literal}`"));
-                }
-                methods.push(literal);
+            } else {
+                pattern.clear();
             }
             i = end;
             continue;
@@ -432,8 +442,8 @@ pub(crate) fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if path.is_dir() {
-            // Dot directories hold no workspace code, and the main checkout's `.claude/worktrees/`
-            // holds other worktrees' whole trees: their tests must not count for this one.
+            // Dot directories hold no workspace code, and they may
+            // hold other worktrees' whole trees: their tests must not count for this one.
             if name == "target" || name.starts_with('.') {
                 continue;
             }
@@ -973,6 +983,30 @@ mod tests {
     }
 
     #[test]
+    fn an_arm_may_name_several_methods() {
+        let src = r#"
+            fn route() {
+                match method {
+                    "agent.hello"
+                    | "agent.guide" // both
+                    | "scene.spawn" => done("a b", |x| x),
+                    "scene.list" => done(),
+                }
+            }
+        "#;
+        assert_eq!(
+            routed_methods(src).expect("parse"),
+            ["agent.hello", "agent.guide", "scene.spawn", "scene.list"]
+        );
+        let twice = src.replace("scene.list", "agent.guide");
+        assert!(
+            routed_methods(&twice)
+                .expect_err("duplicate")
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
     fn duplicate_arms_are_an_error() {
         let src = r#"
             fn route() {
@@ -1179,7 +1213,7 @@ mod tests {
         std::fs::write(src.join("other.rs"), "const ONLY: &str = \"assets.list\";\n").expect("write");
 
         // Another worktree inside this checkout: its tests are not this tree's tests.
-        let sibling = dir.join(".claude/worktrees/other-lane/tests");
+        let sibling = dir.join(".trees/other-lane/tests");
         std::fs::create_dir_all(&sibling).expect("mkdir");
         std::fs::write(
             sibling.join("call.rs"),

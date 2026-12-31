@@ -24,6 +24,7 @@ impl FrameRenderer {
     /// Starts the frame: resets the last submission and screen report, steps the frame clock
     /// (the main view only), starts the transient pool, breadcrumbs, material arena and scratch
     /// lists, measures the adapter once, and polls the device for finished timings.
+    #[tracing::instrument(skip_all)]
     pub(in crate::frame) fn open_frame(
         &mut self,
         device: &RenderDevice,
@@ -31,6 +32,7 @@ impl FrameRenderer {
         scene: &FrameScene<'_>,
         target: &FrameTarget<'_>,
     ) -> FrameOpen {
+        let open_span = tracing::info_span!("frame_open").entered();
         self.last_submission = None;
         self.screen_report = ScreenPassReport::default();
         self.screen_reuse_report = ScreenReuseReport::default();
@@ -86,11 +88,13 @@ impl FrameRenderer {
             arena.reclaim(now);
         }
         self.scratch.begin_frame(self.culler.scratch_growths());
+        self.culler.share_pipelines(device.shared_pipelines());
         self.cache_streaming_adapter(device);
         // Jitter and noise phase count from the last camera cut (a cut restarts them).
         let temporal_index = self.frame_index.wrapping_sub(self.cut.origin);
         let frame_started = std::time::Instant::now();
         let mut readback_ms = 0.0f32;
+        drop(open_span);
         {
             let _begin = tracing::info_span!("frame_begin").entered();
             let pump = std::time::Instant::now();
@@ -98,6 +102,7 @@ impl FrameRenderer {
                 tracing::warn!(target: "regia_render", "non-blocking device poll failed");
             }
             self.collect_timings(device, crate::readback::READBACK_LATENCY);
+            self.ensure_water_query_capacity(&device.device);
             readback_ms += pump.elapsed().as_secs_f32() * 1000.0;
         }
         FrameOpen {
@@ -124,6 +129,7 @@ impl FrameRenderer {
         if self.culler.reserved() > 0 {
             self.belt.warm_ring(d, belt_reserve_bytes(self.culler.reserved()));
         }
+        self.belt.grow_ring(d);
         self.mesh_belt_bytes = 0;
         let policy = self.resolve_streaming_policy(scene.quality.texture_streaming);
         // A texture view shares the host frame and its backoff clock.

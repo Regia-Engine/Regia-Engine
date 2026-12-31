@@ -13,9 +13,82 @@ use regia_ecs::prelude::*;
 use tracing::{debug_span, instrument};
 
 use crate::backend::JointOps;
-use crate::components::{Joint, JointBreakTorque, JointHandle, JointNoContacts, RigidBodyHandle};
+use crate::components::{
+    BodyHandle, Joint, JointBreakTorque, JointHandle, JointNoContacts, PathControlPoint,
+};
 use crate::events::RawEvent;
 use crate::world::PhysicsWorld;
+use regia_core::math::Vec3;
+
+/// Sampled frame on a cubic Hermite spline path (`JointKind::Path`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathSample {
+    /// Position in the path owner's local joint frame (meters).
+    pub position: Vec3,
+    /// Unit tangent along increasing path fraction.
+    pub tangent: Vec3,
+    /// Unit normal perpendicular to `tangent`.
+    pub normal: Vec3,
+    /// Unit binormal `tangent × normal`.
+    pub binormal: Vec3,
+    /// Parametric derivative magnitude `|dP/dt|` (meters per unit fraction).
+    pub speed: f32,
+}
+
+fn core_hermite_path(
+    points: &[PathControlPoint],
+    looped: bool,
+) -> Option<regia_phys_core::joint::HermitePath> {
+    let core_pts: Vec<regia_phys_core::joint::PathPoint> = points
+        .iter()
+        .map(|pt| regia_phys_core::joint::PathPoint {
+            position: regia_phys_core::Vec3::new(pt.position.x, pt.position.y, pt.position.z),
+            tangent: regia_phys_core::Vec3::new(pt.tangent.x, pt.tangent.y, pt.tangent.z),
+            normal: regia_phys_core::Vec3::new(pt.normal.x, pt.normal.y, pt.normal.z),
+        })
+        .collect();
+    regia_phys_core::joint::HermitePath::new(core_pts, looped).ok()
+}
+
+/// Evaluates a cubic Hermite path at `fraction`, returning `None` when fewer than 2 finite control
+/// points are provided.
+#[must_use]
+pub fn evaluate_path(points: &[PathControlPoint], looped: bool, fraction: f32) -> Option<PathSample> {
+    let path = core_hermite_path(points, looped)?;
+    let s = path.evaluate(fraction);
+    Some(PathSample {
+        position: Vec3::new(s.position.x, s.position.y, s.position.z),
+        tangent: Vec3::new(s.tangent.x, s.tangent.y, s.tangent.z),
+        normal: Vec3::new(s.normal.x, s.normal.y, s.normal.z),
+        binormal: Vec3::new(s.binormal.x, s.binormal.y, s.binormal.z),
+        speed: s.speed,
+    })
+}
+
+/// Finds `(fraction, closest_local_position)` on a cubic Hermite path for `local_point`, seeded by
+/// `hint`. Returns `None` when the path is invalid or `local_point` is non-finite.
+#[must_use]
+pub fn closest_point_on_path(
+    points: &[PathControlPoint],
+    looped: bool,
+    local_point: Vec3,
+    hint: f32,
+) -> Option<(f32, Vec3)> {
+    if !local_point.is_finite() {
+        return None;
+    }
+    let path = core_hermite_path(points, looped)?;
+    let core_pt = regia_phys_core::Vec3::new(local_point.x, local_point.y, local_point.z);
+    let frac = path.closest_point(core_pt, hint);
+    let s = path.evaluate(frac);
+    Some((frac, Vec3::new(s.position.x, s.position.y, s.position.z)))
+}
+
+/// Approximate arc length (meters) of a cubic Hermite path sampled at `samples_per_segment`.
+#[must_use]
+pub fn approx_path_length(points: &[PathControlPoint], looped: bool, samples_per_segment: usize) -> f32 {
+    core_hermite_path(points, looped).map_or(0.0, |p| p.approx_length(samples_per_segment))
+}
 
 /// Query for every joint (`sync_joints` re-creates missing joints, not only changed ones).
 type JointsQuery<'w, 's> = Query<
@@ -24,7 +97,7 @@ type JointsQuery<'w, 's> = Query<
     (
         Entity,
         Ref<'static, Joint>,
-        Option<&'static RigidBodyHandle>,
+        Option<&'static BodyHandle>,
         Option<&'static JointHandle>,
         Has<JointNoContacts>,
     ),
@@ -51,7 +124,7 @@ fn substep_dt(step_dt: f32, solver_iterations: usize) -> f32 {
 pub fn sync_joints(
     mut physics: ResMut<PhysicsWorld>,
     joints: JointsQuery,
-    handles: Query<&'static RigidBodyHandle>,
+    handles: Query<&'static BodyHandle>,
     marker_added: Query<&'static JointHandle, Added<JointNoContacts>>,
     order: Option<Res<regia_ecs::spawn_order::SpawnOrder<Joint>>>,
     live_joints: Query<(&'static JointHandle, Has<JointNoContacts>)>,
@@ -174,6 +247,36 @@ pub fn check_joint_breaks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pair written high-then-low spans the same range as the ordered pair: the solver reads
+    /// `[low, high]`, and an inverted range has no position that satisfies it.
+    #[test]
+    fn swapped_limit_pairs_are_ordered() {
+        use rapier3d::dynamics::JointAxis;
+        let limits = |kind: JointKind, axis: JointAxis| {
+            let joint = Joint {
+                kind,
+                ..Joint::default()
+            };
+            let (data, non_finite) = build_joint_data(&joint, None);
+            assert_eq!(non_finite, 0);
+            data.limits(axis).map(|l| (l.min, l.max))
+        };
+        let distance = JointKind::Distance { min: 3.0, max: 1.0 };
+        assert_eq!(limits(distance, JointAxis::LinX), Some((1.0, 3.0)));
+        let hinge = JointKind::Revolute {
+            axis: Vec3::X,
+            limits: Some((1.0, -1.0)),
+            motor: None,
+        };
+        assert_eq!(limits(hinge, JointAxis::AngX), Some((-1.0, 1.0)));
+        let slider = JointKind::Prismatic {
+            axis: Vec3::X,
+            limits: Some((2.0, -2.0)),
+            motor: None,
+        };
+        assert_eq!(limits(slider, JointAxis::LinX), Some((-2.0, 2.0)));
+    }
     use crate::backend::rapier_joints::{build_joint_data, joint_linear_force, swing_twist_basis, unit_axis};
     use crate::components::{JointKind, JointMotorConfig};
     use rapier3d::dynamics::{FixedJoint, RigidBodyBuilder};

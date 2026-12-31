@@ -133,8 +133,8 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .unwrap_or_else(|| std::ffi::OsString::from("capture"));
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
-    std::fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|err| {
+    regia_agent::confined_fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
+    regia_agent::confined_fs::rename(&tmp, path).map_err(|err| {
         let _ = std::fs::remove_file(&tmp);
         err.to_string()
     })
@@ -461,7 +461,7 @@ impl EditorCommand for CaptureRename {
         if self.applied {
             return;
         }
-        if std::fs::rename(&self.from, &self.to).is_ok() {
+        if regia_agent::confined_fs::rename(&self.from, &self.to).is_ok() {
             self.applied = true;
         }
     }
@@ -470,7 +470,7 @@ impl EditorCommand for CaptureRename {
         if !self.applied {
             return;
         }
-        if std::fs::rename(&self.to, &self.from).is_ok() {
+        if regia_agent::confined_fs::rename(&self.to, &self.from).is_ok() {
             self.applied = false;
         }
     }
@@ -548,7 +548,8 @@ fn rename_capture(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             "a capture already exists at that path",
         ));
     }
-    std::fs::rename(&from, &to).map_err(|err| refused("profiler_write_failed", err.to_string()))?;
+    regia_agent::confined_fs::rename(&from, &to)
+        .map_err(|err| refused("profiler_write_failed", err.to_string()))?;
     crate::content_actions::push_undo(
         world,
         CaptureRename {
@@ -568,7 +569,8 @@ fn delete_capture(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     let root = project_root(world)?;
     let path = regia_core::project_path::resolve_read(&root, &rel)
         .map_err(|_| refused("profiler_bad_path", "the capture cannot be read"))?;
-    let bytes = std::fs::read(&path).map_err(|err| refused("profiler_write_failed", err.to_string()))?;
+    let bytes = regia_agent::confined_fs::read(&path)
+        .map_err(|err| refused("profiler_write_failed", err.to_string()))?;
     std::fs::remove_file(&path).map_err(|err| refused("profiler_write_failed", err.to_string()))?;
     crate::content_actions::push_undo(
         world,

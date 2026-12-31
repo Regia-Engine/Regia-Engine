@@ -283,10 +283,9 @@ enum Drag {
         index: usize,
     },
     Marker(usize),
-    RangeStart,
-    RangeEnd,
-    /// Range being drawn from this anchor time.
-    RangeNew(f32),
+    /// Range from this anchor time, the end that stays put, to the pointer. A new range starts at
+    /// the press; a dragged end keeps the other end as its anchor, also past it.
+    Range(f32),
 }
 
 /// The timeline: its data, its view (zoom and scroll) and the drag in progress.
@@ -564,10 +563,14 @@ impl Timeline {
                         self.looping = !self.looping;
                         out.push(TimelineEvent::LoopChanged(self.looping));
                     }
-                    (Button::Primary, Hit::RangeStart) => self.drag = Some(Drag::RangeStart),
-                    (Button::Primary, Hit::RangeEnd) => self.drag = Some(Drag::RangeEnd),
+                    (Button::Primary, Hit::RangeStart) => {
+                        self.drag = Some(Drag::Range(self.range.map_or(time, |r| r.1)));
+                    }
+                    (Button::Primary, Hit::RangeEnd) => {
+                        self.drag = Some(Drag::Range(self.range.map_or(time, |r| r.0)));
+                    }
                     (Button::Primary, Hit::Ruler) if shift => {
-                        self.drag = Some(Drag::RangeNew(time));
+                        self.drag = Some(Drag::Range(time));
                         self.set_range(time, time, false, &mut out);
                     }
                     (Button::Primary, Hit::Ruler) => {
@@ -608,15 +611,7 @@ impl Timeline {
                     }
                     Some(Drag::Key { track, index }) => self.move_key(track, index, time, false, &mut out),
                     Some(Drag::Marker(index)) => self.move_marker(index, time, false, &mut out),
-                    Some(Drag::RangeStart) => {
-                        let end = self.range.map_or(time, |r| r.1);
-                        self.set_range(time, end, false, &mut out);
-                    }
-                    Some(Drag::RangeEnd) => {
-                        let start = self.range.map_or(time, |r| r.0);
-                        self.set_range(start, time, false, &mut out);
-                    }
-                    Some(Drag::RangeNew(anchor)) => self.set_range(anchor, time, false, &mut out),
+                    Some(Drag::Range(anchor)) => self.set_range(anchor, time, false, &mut out),
                     None => {}
                 }
             }
@@ -625,7 +620,7 @@ impl Timeline {
                 match self.drag.take() {
                     Some(Drag::Key { track, index }) => self.move_key(track, index, time, true, &mut out),
                     Some(Drag::Marker(index)) => self.move_marker(index, time, true, &mut out),
-                    Some(Drag::RangeStart | Drag::RangeEnd | Drag::RangeNew(_)) => {
+                    Some(Drag::Range(_)) => {
                         let (a, b) = self.range.unwrap_or((time, time));
                         self.set_range(a, b, true, &mut out);
                     }
@@ -1609,5 +1604,28 @@ mod tests {
         assert_eq!(timeline.tracks, mouse.tracks, "same keys");
         assert_eq!(timeline.markers, mouse.markers, "same markers");
         assert_eq!(timeline.selection, mouse.selection, "same selection");
+    }
+
+    /// Dragging a range end past the other one keeps the other one where it was.
+    #[test]
+    fn a_range_end_dragged_past_the_other_keeps_the_other_in_place() {
+        for (from, other, path) in [(0.5, 1.5, [1.6, 1.8, 1.9]), (1.5, 0.5, [0.4, 0.2, 0.1])] {
+            let (mut t, l) = fixture();
+            t.range = Some((0.5, 1.5));
+            t.pointer(&l, press(at(&t, &l, from, ruler_y())));
+            for time in path {
+                let pos = at(&t, &l, time, ruler_y());
+                t.pointer(&l, Pointer::Drag { pos });
+            }
+            let pos = at(&t, &l, path[2], ruler_y());
+            t.pointer(&l, Pointer::Release { pos, double: false });
+            let (a, b) = t.range.expect("range");
+            let (want_a, want_b) = (path[2].min(other), path[2].max(other));
+            assert!(
+                (a - want_a).abs() < 1e-4 && (b - want_b).abs() < 1e-4,
+                "{a}..{b} after dragging {from} to {}",
+                path[2]
+            );
+        }
     }
 }

@@ -1,8 +1,9 @@
-// A render job (`.render_job.ron` v3, ADR-1616, ADR-1880, ADR-3369): three takes of a trailer's shot list, one
+// A render job (`.render_job.ron` v5, ADR-1616, ADR-1880, ADR-3369, ADR-17263): three takes of a trailer's shot list, one
 // folder per take under renders/trailer/<date>/, the shot boundaries plus one explicit cut, a pre-roll
-// cap, and a binding table so the job plays the trailer's sequence on its own player.
+// cap, a binding table so the job plays the trailer's sequence on its own player, and the camera, exposure and
+// setup call the frames are drawn with.
 (
-    version: 3,
+    version: 5,
     name: "trailer",
     shots: Some("cinematics/trailer.shots.ron"),
     sequence: Some("cinematics/trailer.seq.ron"),
@@ -10,6 +11,9 @@
         "hero": Name("Hero"),
         "lamp": Guid("00000000-0000-0000-0000-00000000002a"),
     },
+    camera: Some(Name("TrailerCam")),
+    exposure_ev: Some(12.5),
+    setup: [(method: "level.set_look", params: {"look": {"exposure_bias_ev": 0.0}})],
     out: "renders/trailer",
     path: "{date}/{take}/{job}_{take}",
     output: (

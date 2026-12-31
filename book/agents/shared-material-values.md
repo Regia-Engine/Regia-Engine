@@ -194,7 +194,7 @@ Returns `{ set, entry, count, references: [{ graph, path, node, set_alias, entry
 | `shared_value_type_mismatch` | The supplied value type does not match the entry's declared scalar/vector/color type. |
 | `shared_value_non_finite` | A value component was `NaN` or infinite. |
 | `shared_values_edit_refused` | An editor set edit failed validation (bad name, duplicate, full set, out-of-range default, or unknown entry). |
-| `shared_values_save_failed` | Atomic write of `.matparams.ron` failed. |
+| `shared_values_save_failed` | Atomic write of `.matparams.ron` failed, or the file changed on disk since it was opened or saved (nothing is written; save to another `path` to keep the edits). |
 | `shared_values_not_open` | No `.matparams.ron` asset is open in `SharedValuesEditor`. |
 
 ## Editor panel

@@ -11,15 +11,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::policy::{Compiled, compile_globs};
+use super::scan::display_name;
 use super::{AuditError, Finding, PathScrub, Policy, Report, StageRules};
 
 const DEV_MARKERS: &[&[u8]] = &[b"regia-dev-feature", b"regia-cheat-hook"];
+/// Bytes of an executable held at once while it is searched for [`DEV_MARKERS`].
+const MARKER_WINDOW: usize = 1024 * 1024;
 const UNIX_ROOTS: &[(&[u8], bool)] = &[
     (b"/home/", true),
     (b"/srv/", true),
     (b"/media/", true),
     (b"/tmp/", false),
 ];
+
+/// The policy's matchers, and the default policy's for what a report may show: redaction does not
+/// depend on which rules the project enabled.
+struct Rules {
+    policy: Compiled,
+    privacy: Compiled,
+}
+
+impl Rules {
+    fn new(policy: &Policy) -> Result<Self, AuditError> {
+        Ok(Self {
+            policy: Compiled::new(policy)?,
+            privacy: Compiled::new(&Policy::default())?,
+        })
+    }
+
+    /// `path` as a report shows it.
+    fn display(&self, path: &str) -> String {
+        display_name(&self.policy, &self.privacy, path)
+    }
+
+    /// `error` with its file shown as a finding shows it.
+    fn redact(&self, mut error: AuditError) -> AuditError {
+        error.location = self.display(&error.location);
+        error
+    }
+}
 
 pub(super) fn prepare(root: &Path, policy: &Policy, stage: &StageRules) -> Result<Report, AuditError> {
     let mut report = Report::default();
@@ -42,9 +72,10 @@ pub(super) fn review_hosts(
     scanner: &super::host_strings::Scanner,
     report: &mut Report,
 ) -> Result<(), AuditError> {
-    for file in collect(root, policy, None)? {
+    let rules = Rules::new(policy)?;
+    for file in collect(root, policy, None).map_err(|error| rules.redact(error))? {
         if super::host_strings::is_executable_file(&file.abs)? {
-            let data = read_file(&file.abs, &file.rel, policy)?;
+            let data = read_file(&file.abs, &file.rel, policy).map_err(|error| rules.redact(error))?;
             scanner.scan(&data, &file.rel, &file.id, policy, report)?;
         }
     }
@@ -80,33 +111,54 @@ fn apply(
     mutate: bool,
     report: &mut Report,
 ) -> Result<(), AuditError> {
-    let rules = Compiled::new(policy)?;
+    let rules = Rules::new(policy)?;
     let allow_globs = match &stage.stage_allow {
         Some(globs) => Some(compile_globs(globs, "stage_allow")?),
         None => None,
     };
     let legal = compile_globs(&stage.legal_notices, "legal_notices")?;
+    apply_files(
+        root,
+        policy,
+        &rules,
+        &legal,
+        allow_globs.as_deref(),
+        mutate,
+        report,
+    )
+    .map_err(|error| rules.redact(error))?;
+    if !mutate {
+        report.findings.sort();
+    }
+    Ok(())
+}
+
+fn apply_files(
+    root: &Path,
+    policy: &Policy,
+    rules: &Rules,
+    legal: &[regex::bytes::Regex],
+    allow_globs: Option<&[regex::bytes::Regex]>,
+    mutate: bool,
+    report: &mut Report,
+) -> Result<(), AuditError> {
     let files = if mutate {
         collect(root, policy, Some(report))?
     } else {
         collect(root, policy, None)?
     };
     for file in &files {
-        if drop_note(file, &legal, &rules, mutate, policy, report)? {
+        if drop_note(file, legal, rules, mutate, policy, report)? {
             continue;
         }
-        let data = read_file(&file.abs, &file.rel, policy)?;
-        scrub_file(file, &data, policy, &rules, mutate, report)?;
-        if let Some(globs) = &allow_globs
+        scrub_file(file, policy, rules, mutate, report)?;
+        if let Some(globs) = allow_globs
             && !globs.iter().any(|glob| glob.is_match(file.rel.as_bytes()))
-            && !waived(&rules, &file.rel, "stage_allow", report)
+            && !waived(rules, &file.rel, "stage_allow", report)
         {
-            push_finding(report, policy, finding(file, "stage_allow", "name", 0))?;
+            push_finding(report, policy, finding(rules, file, "stage_allow", "name", 0))?;
         }
-        check_dev(file, &data, &rules, mutate, policy, report)?;
-    }
-    if !mutate {
-        report.findings.sort();
+        check_dev(file, rules, mutate, policy, report)?;
     }
     Ok(())
 }
@@ -123,7 +175,7 @@ struct StagedFile {
 fn drop_note(
     file: &StagedFile,
     legal: &[regex::bytes::Regex],
-    rules: &Compiled,
+    rules: &Rules,
     mutate: bool,
     policy: &Policy,
     report: &mut Report,
@@ -136,25 +188,34 @@ fn drop_note(
     }
     if mutate {
         std::fs::remove_file(&file.abs).map_err(|_| io(&file.rel))?;
-        report.actions.push(finding(file, "internal_notes", "drop", 0));
+        report
+            .actions
+            .push(finding(rules, file, "internal_notes", "drop", 0));
     } else {
-        push_finding(report, policy, finding(file, "internal_notes", "content", 0))?;
+        push_finding(
+            report,
+            policy,
+            finding(rules, file, "internal_notes", "content", 0),
+        )?;
     }
     Ok(true)
 }
 
 fn scrub_file(
     file: &StagedFile,
-    data: &[u8],
     policy: &Policy,
-    rules: &Compiled,
+    rules: &Rules,
     mutate: bool,
     report: &mut Report,
 ) -> Result<(), AuditError> {
-    if policy.path_scrub == PathScrub::Off || !is_text_asset(&file.rel) || data.contains(&0) {
+    if policy.path_scrub == PathScrub::Off || !is_text_asset(&file.rel) {
         return Ok(());
     }
-    let Ok(text) = std::str::from_utf8(data) else {
+    let data = read_file(&file.abs, &file.rel, policy)?;
+    if data.contains(&0) {
+        return Ok(());
+    }
+    let Ok(text) = std::str::from_utf8(&data) else {
         return Ok(());
     };
     let reject_only = !mutate || policy.path_scrub == PathScrub::Reject;
@@ -167,38 +228,51 @@ fn scrub_file(
             replace_file(&file.abs, &file.rel, text.as_bytes())?;
             report
                 .actions
-                .push(finding(file, "build_path", "rewrite", offset));
+                .push(finding(rules, file, "build_path", "rewrite", offset));
             Ok(())
         }
         Scrub::Rewritten { offset, .. } | Scrub::Hit { offset } => {
             if waived(rules, &file.rel, "build_path", report) {
                 return Ok(());
             }
-            push_finding(report, policy, finding(file, "build_path", "content", offset))
+            push_finding(
+                report,
+                policy,
+                finding(rules, file, "build_path", "content", offset),
+            )
         }
     }
 }
 
 fn check_dev(
     file: &StagedFile,
-    data: &[u8],
-    rules: &Compiled,
+    rules: &Rules,
     spawn: bool,
     policy: &Policy,
     report: &mut Report,
 ) -> Result<(), AuditError> {
-    if !is_probe_candidate(data) {
+    let mut open = std::fs::File::open(&file.abs).map_err(|_| io(&file.rel))?;
+    let mut head = Vec::new();
+    open.by_ref()
+        .take(4)
+        .read_to_end(&mut head)
+        .map_err(|_| io(&file.rel))?;
+    if !is_probe_candidate(&head) {
         return Ok(());
     }
-    if let Some(offset) = marker_offset(data) {
+    if let Some(offset) = marker_offset(head.chain(open)).map_err(|_| io(&file.rel))? {
         if !waived(rules, &file.rel, "dev_flag", report) {
-            push_finding(report, policy, finding(file, "dev_flag", "content", offset))?;
+            push_finding(
+                report,
+                policy,
+                finding(rules, file, "dev_flag", "content", offset),
+            )?;
         }
         return Ok(());
     }
     if spawn && file.executable && probe_accepts(&file.abs)? && !waived(rules, &file.rel, "dev_flag", report)
     {
-        push_finding(report, policy, finding(file, "dev_flag", "probe", 0))?;
+        push_finding(report, policy, finding(rules, file, "dev_flag", "probe", 0))?;
     }
     Ok(())
 }
@@ -349,14 +423,31 @@ fn is_text_asset(rel: &str) -> bool {
 }
 
 fn is_probe_candidate(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ") || bytes.starts_with(b"#!")
+    bytes.starts_with(b"#!") || super::host_strings::executable(bytes)
 }
 
-fn marker_offset(bytes: &[u8]) -> Option<usize> {
-    DEV_MARKERS
-        .iter()
-        .filter_map(|needle| find_bytes(bytes, needle))
-        .min()
+/// Offset of the first dev marker in `input`, read [`MARKER_WINDOW`] bytes at a time. Each window
+/// keeps the end of the one before, so a marker across the edge is found.
+fn marker_offset(mut input: impl Read) -> std::io::Result<Option<usize>> {
+    let keep = DEV_MARKERS.iter().map(|marker| marker.len()).max().unwrap_or(1) - 1;
+    let mut window = Vec::new();
+    let mut start = 0;
+    loop {
+        let read = input
+            .by_ref()
+            .take(MARKER_WINDOW as u64)
+            .read_to_end(&mut window)?;
+        let found = DEV_MARKERS
+            .iter()
+            .filter_map(|needle| find_bytes(&window, needle))
+            .min();
+        if found.is_some() || read == 0 {
+            return Ok(found.map(|offset| start + offset));
+        }
+        let drop = window.len().saturating_sub(keep);
+        window.drain(..drop);
+        start += drop;
+    }
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -632,11 +723,10 @@ fn wait_bounded(child: &mut std::process::Child) -> Option<i32> {
     }
 }
 
-/// A stage finding carries the privacy-scrubbed display path (home paths, keyed secrets and
-/// emails replaced, like the content scan's) and the file's opaque `stage-N` identity.
-fn finding(file: &StagedFile, rule: &str, source: &str, offset: usize) -> Finding {
+/// A stage finding carries the display path of the content scan ([`display_name`]) and the file's opaque `stage-N` identity.
+fn finding(rules: &Rules, file: &StagedFile, rule: &str, source: &str, offset: usize) -> Finding {
     Finding {
-        path: regia_core::privacy::scrub_report(&file.rel),
+        path: rules.display(&file.rel),
         location_id: file.id.clone(),
         rule: rule.to_owned(),
         source: source.to_owned(),
@@ -644,8 +734,8 @@ fn finding(file: &StagedFile, rule: &str, source: &str, offset: usize) -> Findin
     }
 }
 
-fn waived(rules: &Compiled, path: &str, rule: &str, report: &mut Report) -> bool {
-    if rules.allowed(path, rule) {
+fn waived(rules: &Rules, path: &str, rule: &str, report: &mut Report) -> bool {
+    if rules.policy.allowed(path, rule) {
         report.allowed_findings = report.allowed_findings.saturating_add(1);
         true
     } else {

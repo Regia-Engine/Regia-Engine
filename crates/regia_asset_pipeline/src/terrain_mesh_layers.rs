@@ -32,9 +32,11 @@
 //! ([`regia_terrain::mesh_layer::volume`]); the clipped LOD-0 mesh is the layer's canonical
 //! (query) triangles ([`regia_world_geom::cook::cook_with_layers`]), and each clip loop the layer
 //! fills is that hole's footprint, so the lattice cut, collar and zipper join it to the ring as
-//! for any layer. Steps 2 to 4 then cut, simplify and write its chunks like any layer's. There is
-//! no volume file format yet (`<map>.voxfield` is proposed, spec 122): a canonical `Volume` layer
-//! without a [`VolumeSource`](crate::terrain_mesh_layers::VolumeSource) is still `cook_not_built`.
+//! for any layer. Steps 2 to 4 then cut, simplify and write its chunks like any layer's.
+//! A canonical layer with no [`VolumeSource`](crate::terrain_mesh_layers::VolumeSource) whose `sdf`
+//! ends in `.voxfield` is read from that file (`voxel-field` v1, ADR-13978): one volume, `iso` 0 and
+//! `cell_m` equal to its voxel edge, else `meshlayers_volume_grid`; a file that does not decode is
+//! refused with the decoder's code. Any other `sdf` with no source is `cook_not_built`.
 //! A `render_only` `Volume` layer reads its `sdf` as a shell file first, so a missing path is
 //! `input_missing` and a present one is `cook_not_built` (the shell is not glTF).
 //!
@@ -44,6 +46,11 @@
 //! canonical triangles (kinds by normal, as for a volume), a blocker's `passage` names the glTF
 //! node of its plug, and a boundary loop of the mesh lying on the ground is a mouth the layer can
 //! fill. A `Collision` source cooks with zero `detail` only (displaced detail is W-16's).
+//!
+//! **Voxel volumes (spec 122 § 11.2, ADR-16872).** The canonical cook moves the triangles inside a volume into its
+//! field, so no chunk draws them. The field is `<map>.voxfield` beside the cooked file, written before it, and only
+//! for a document with volumes. A document whose volumes were removed leaves the old file: the run time reads the
+//! canonical table, which names none. The up-to-date check decodes the field and compares it with that table.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -67,6 +74,10 @@ use regia_world_geom::mm_to_m;
 use crate::mesh_cook::pack_cooked_mesh;
 
 mod mesh_source;
+mod voxel_output;
+mod voxfield_source;
+
+pub use voxel_output::{project_voxel_cap, voxfield_output, voxfield_path};
 
 /// Importer version of the chunk LOD meshes (bump when their bytes change for the same input).
 /// 1.1.0: normals shared across chunk borders and LODs (ADR-8451 decision 6).
@@ -230,6 +241,17 @@ pub enum MeshLayersCookError {
         /// The mesher's error.
         error: regia_terrain::mesh_layer::volume::VolumeLayerError,
     },
+    /// (`voxfield_bad_magic`, `voxfield_newer_version`, `voxfield_corrupt`, `voxfield_hash_mismatch`) the
+    /// `.voxfield` a `Volume` layer names did not decode (ADR-13978).
+    #[error("layer `{layer}`: `{path}`: {error} ({})", .error.code())]
+    Voxfield {
+        /// The layer id.
+        layer: String,
+        /// The file, as the layer's `sdf` names it.
+        path: String,
+        /// The decoder's error.
+        error: regia_voxel_core::VoxfieldError,
+    },
     /// (`meshlayers_volume_mouths`) a `Volume` layer's clip loops cannot be its filled holes: a
     /// count that differs from `fills`, a chain that does not close, or a loop that is not
     /// star-shaped from its mean point.
@@ -260,6 +282,14 @@ pub enum MeshLayersCookError {
         /// What did not match.
         detail: String,
     },
+    /// (`voxel_field_cap_invalid`) the project's `[terrain] voxel_field_cap_mib` does not read.
+    #[error("{path}: {reason} (voxel_field_cap_invalid)")]
+    VoxelCap {
+        /// The `Regia.toml`.
+        path: PathBuf,
+        /// What is wrong.
+        reason: String,
+    },
     /// (`meshlayers_material_type`) a layer's `material` names an asset that is not a material.
     #[error(
         "layer `{layer}`: material `{path}` is a {type_path}, not a CookedStandardMaterial (meshlayers_material_type)"
@@ -285,9 +315,11 @@ impl MeshLayersCookError {
             Self::MaterialMissing { .. } => "meshlayers_material_missing",
             Self::MaterialType { .. } => "meshlayers_material_type",
             Self::Volume { error, .. } => error.code(),
+            Self::Voxfield { error, .. } => error.code(),
             Self::VolumeMouths { .. } => "meshlayers_volume_mouths",
             Self::MeshSource { .. } => "meshlayers_mesh_source",
             Self::MeshMouths { .. } => "meshlayers_mesh_mouths",
+            Self::VoxelCap { .. } => "voxel_field_cap_invalid",
         }
     }
 }
@@ -301,7 +333,7 @@ fn io_err(path: &Path, e: impl std::fmt::Display) -> MeshLayersCookError {
 
 /// Writes `bytes` to `path` atomically unless the file already holds them. Returns whether it wrote.
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, MeshLayersCookError> {
-    if std::fs::read(path).is_ok_and(|old| old == bytes) {
+    if regia_asset::cook_set::read(path).is_ok_and(|old| old == bytes) {
         return Ok(false);
     }
     if let Some(dir) = path.parent() {
@@ -327,7 +359,7 @@ pub fn chunk_grid(
 }
 
 /// The files the document names, read in the canonical cook's order (for the input hash): each
-/// layer's source, then a render-only layer's cover.
+/// layer's source, then a render-only layer's cover; then each voxel volume's op log.
 fn named_files(
     doc: &MeshLayersDocument,
     read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
@@ -347,6 +379,9 @@ fn named_files(
         {
             out.push((cover.path.clone(), read(&cover.path).ok()?));
         }
+    }
+    for ops in doc.voxel_volumes.iter().filter_map(|v| v.ops.as_ref()) {
+        out.push((ops.clone(), read(ops).ok()?));
     }
     Some(out)
 }
@@ -406,12 +441,14 @@ fn add_shell_triangles(
 }
 
 /// Whether `out_file` already holds this input's cook (same canonical input hash, file and
-/// presentation versions, chunk grid and map id) with every chunk LOD file present.
+/// presentation versions, chunk grid and map id) with every chunk LOD file and the voxel field `voxfield` present.
 fn up_to_date(
     req: &MeshLayersCookRequest<'_>,
     doc: &MeshLayersDocument,
     grid: &LayerChunkGrid,
     materials: &[Option<AssetId>],
+    voxfield: Option<&Path>,
+    voxel_cap_bytes: u64,
 ) -> Option<TerrainMeshLayersCooked> {
     let bytes = std::fs::read(req.out_file).ok()?;
     let parts = split_file(&bytes).ok()?;
@@ -438,12 +475,17 @@ fn up_to_date(
         for c in &cooked.chunks {
             for (i, lod) in c.lods.iter().enumerate() {
                 if lod.mesh != chunk_lod_asset_id(req.map_id, &layer.id, c.x, c.z, i as u8)
-                    || !req.cooked_dir.join(cooked_file_name(lod.mesh)).is_file()
+                    || !regia_asset::cook_set::is_file(&req.cooked_dir.join(cooked_file_name(lod.mesh)))
                 {
                     return None;
                 }
             }
         }
+    }
+    if let Some(path) = voxfield
+        && !voxel_output::field_matches(path, &parts.canonical, voxel_cap_bytes)
+    {
+        return None;
     }
     Some(presentation)
 }
@@ -651,9 +693,11 @@ fn lattice_ground(
 }
 
 /// The canonical triangles and mouth footprints of the document's `Volume` layers that have a
-/// [`VolumeSource`] (module docs, ADR-10071).
+/// [`VolumeSource`] or name a `.voxfield` file (module docs, ADR-10071, ADR-13978). A source wins over
+/// the file. A render-only layer has no canonical triangle, so its file is not read here.
 fn volume_layers(
-    req: &MeshLayersCookRequest<'_>,
+    ground_input: &GroundInput,
+    read_file: &dyn Fn(&str) -> Result<Vec<u8>, String>,
     doc: &MeshLayersDocument,
     volumes: &[VolumeSource<'_>],
 ) -> Result<Vec<regia_world_geom::cook::ProvidedLayer>, MeshLayersCookError> {
@@ -664,17 +708,32 @@ fn volume_layers(
         let LayerSource::Volume { sdf, iso, cell_m } = &layer.source else {
             continue;
         };
-        let Some(source) = volumes.iter().find(|v| v.sdf == sdf) else {
-            continue;
+        let host = volumes.iter().find(|v| v.sdf == sdf);
+        let file = if host.is_none() && !layer.render_only && voxfield_source::names_voxfield(sdf) {
+            Some(voxfield_source::VoxfieldVolume::read(
+                &layer.id, sdf, *iso, *cell_m, read_file,
+            )?)
+        } else {
+            None
+        };
+        let source = match (host, &file) {
+            (Some(host), _) => VolumeSource { ..*host },
+            (None, Some(file)) => VolumeSource {
+                sdf,
+                field: file,
+                bounds: file.bounds,
+                fingerprint: &file.fingerprint,
+            },
+            (None, None) => continue,
         };
         let _span = tracing::info_span!("meshlayers_volume_layer", layer = %layer.id).entered();
         if lattice.is_none() {
-            lattice = Some(req.ground.lattice(doc.ground_tile_cells)?);
+            lattice = Some(ground_input.lattice(doc.ground_tile_cells)?);
         }
         let Some(lat) = lattice.as_ref() else {
             continue;
         };
-        let counts = &req.ground.counts;
+        let counts = &ground_input.counts;
         let ground = |x: f64, z: f64| lattice_ground(lat, counts, x, z);
         let block_cells = (doc.chunk_m / cell_m).floor().clamp(1.0, 4096.0) as u32;
         let mesh = mesh_volume_layer(&VolumeLayerInputs {
@@ -740,8 +799,9 @@ fn volume_layers(
     Ok(out)
 }
 
-/// The canonical triangles, plugs and mouth footprints of the `Gltf` and `Collision` layers of
-/// the `<map>.meshlayers.ron` bytes `document` (module docs, ADR-10738), for
+/// The canonical triangles, plugs and mouth footprints of the `Gltf` and `Collision` layers, and of
+/// the `Volume` layers that name a `.voxfield` file (ADR-13978), of the `<map>.meshlayers.ron`
+/// bytes `document` (module docs, ADR-10738), for
 /// [`regia_world_geom::cook::cook_with_layers`]: what [`cook_mesh_layers`] hands the canonical
 /// cook, for a caller that writes the canonical file alone (`regia terrain cook`). `read_file`
 /// reads a path the document names; `ground` is the sim ground (mouth loops lie on it).
@@ -749,7 +809,9 @@ fn volume_layers(
 /// # Errors
 ///
 /// The document does not parse (its code), a file is missing (`input_missing`),
-/// [`MeshLayersCookError::MeshSource`] and [`MeshLayersCookError::MeshMouths`].
+/// [`MeshLayersCookError::MeshSource`] and [`MeshLayersCookError::MeshMouths`]; for a `Volume` layer
+/// [`MeshLayersCookError::Voxfield`], [`MeshLayersCookError::Volume`] and
+/// [`MeshLayersCookError::VolumeMouths`].
 pub fn provided_mesh_layers(
     document: &[u8],
     ground: &GroundInput,
@@ -761,11 +823,13 @@ pub fn provided_mesh_layers(
         )))
     })?;
     let doc = MeshLayersDocument::from_ron(text).map_err(CookError::Document)?;
-    mesh_source_layers(ground, read_file, &doc)
+    let mut provided = volume_layers(ground, read_file, &doc, &[])?;
+    provided.extend(mesh_source_layers(ground, read_file, &doc)?);
+    Ok(provided)
 }
 
-/// [`provided_mesh_layers`] of a parsed document. Render-only layers are not read here (they have
-/// no canonical triangle).
+/// The `Gltf` and `Collision` part of [`provided_mesh_layers`], of a parsed document. Render-only
+/// layers are not read here (they have no canonical triangle).
 fn mesh_source_layers(
     ground: &GroundInput,
     read_file: &dyn Fn(&str) -> Result<Vec<u8>, String>,
@@ -861,9 +925,9 @@ fn mesh_source_layers(
     Ok(out)
 }
 
-/// Cooks `<map>.meshlayers` and its chunk LOD meshes (module docs). A `Volume` layer is
-/// `cook_not_built` here: [`cook_mesh_layers_with_volumes`] takes its field. `Gltf` and
-/// `Collision` layers are read from their files (ADR-10738).
+/// Cooks `<map>.meshlayers` and its chunk LOD meshes (module docs). `Gltf` and `Collision` layers
+/// (ADR-10738) and `Volume` layers that name a `.voxfield` (ADR-13978) are read from their files. Any
+/// other `Volume` layer is `cook_not_built` here: [`cook_mesh_layers_with_volumes`] takes its field.
 ///
 /// # Errors
 ///
@@ -879,11 +943,25 @@ pub fn cook_mesh_layers(
 ///
 /// # Errors
 ///
-/// [`MeshLayersCookError`]; [`MeshLayersCookError::Volume`] and
-/// [`MeshLayersCookError::VolumeMouths`] for a volume layer.
+/// [`MeshLayersCookError`]; [`MeshLayersCookError::Volume`], [`MeshLayersCookError::VolumeMouths`] and
+/// [`MeshLayersCookError::Voxfield`] for a volume layer.
 pub fn cook_mesh_layers_with_volumes(
     req: &MeshLayersCookRequest<'_>,
     volumes: &[VolumeSource<'_>],
+) -> Result<MeshLayersCookOutcome, MeshLayersCookError> {
+    cook_mesh_layers_with_voxel_cap(req, volumes, regia_voxel_core::DEFAULT_FIELD_CAP_BYTES)
+}
+
+/// [`cook_mesh_layers_with_volumes`] with the project's voxel field cap in bytes ([`project_voxel_cap`]) in place of
+/// the engine's default. A map without voxel volumes cooks the same with any cap.
+///
+/// # Errors
+///
+/// As [`cook_mesh_layers_with_volumes`]; `voxel_over_budget` in the bake report for a field over the cap.
+pub fn cook_mesh_layers_with_voxel_cap(
+    req: &MeshLayersCookRequest<'_>,
+    volumes: &[VolumeSource<'_>],
+    voxel_cap_bytes: u64,
 ) -> Result<MeshLayersCookOutcome, MeshLayersCookError> {
     let _span = tracing::info_span!("meshlayers_stream_cook").entered();
     let text = std::str::from_utf8(req.document).map_err(|e| {
@@ -892,6 +970,7 @@ pub fn cook_mesh_layers_with_volumes(
         )))
     })?;
     let doc = MeshLayersDocument::from_ron(text).map_err(CookError::Document)?;
+    let voxfield = voxel_output::output_of(&doc, req.out_file)?;
     let grid = chunk_grid(req.ground, &req.cdlod, req.origin, doc.chunk_m);
     // Materials first: a missing one fails the cook before anything is written (ADR-8451).
     let materials = doc
@@ -899,7 +978,8 @@ pub fn cook_mesh_layers_with_volumes(
         .iter()
         .map(|layer| layer_material(req, &layer.id, &layer.material))
         .collect::<Result<Vec<_>, _>>()?;
-    if let Some(presentation) = up_to_date(req, &doc, &grid, &materials) {
+    if let Some(presentation) = up_to_date(req, &doc, &grid, &materials, voxfield.as_deref(), voxel_cap_bytes)
+    {
         return Ok(MeshLayersCookOutcome {
             cooked: false,
             written: Vec::new(),
@@ -908,9 +988,9 @@ pub fn cook_mesh_layers_with_volumes(
         });
     }
     // 1. The canonical half: W-06's writer, with the volume layers' meshed triangles (ADR-10071).
-    let mut provided = volume_layers(req, &doc, volumes)?;
+    let mut provided = volume_layers(req.ground, req.read_file, &doc, volumes)?;
     provided.extend(mesh_source_layers(req.ground, req.read_file, &doc)?);
-    let out = regia_world_geom::cook::cook_with_layers(
+    let out = regia_world_geom::cook::cook_with_voxel_cap(
         &CookInputs {
             document: req.document,
             ground: req.ground,
@@ -918,6 +998,7 @@ pub fn cook_mesh_layers_with_volumes(
             read_file: req.read_file,
         },
         &provided,
+        voxel_cap_bytes,
     )?;
     let canonical = &out.file.canonical;
     let lattice = canonical.lattice;
@@ -1076,6 +1157,12 @@ pub fn cook_mesh_layers_with_volumes(
     let bytes = file
         .encode()
         .map_err(|e| MeshLayersCookError::Mesh(e.to_string()))?;
+    // The field first: a cooked file whose field is missing or older is cooked again.
+    if let (Some(path), Some(field)) = (voxfield, &out.voxfield)
+        && write_if_changed(&path, field)?
+    {
+        written.push(path);
+    }
     if write_if_changed(req.out_file, &bytes)? {
         written.push(req.out_file.to_path_buf());
     }

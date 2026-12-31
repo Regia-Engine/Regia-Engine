@@ -248,16 +248,21 @@ fn ground_frame_is_orthonormal_for_every_normal_and_y_up_for_degenerate_ones() {
 }
 
 #[test]
-fn blast_arrival_time_is_distance_over_the_front_speed_and_symmetric() {
+fn blast_arrival_time_inverts_the_front_radius_and_is_symmetric() {
+    let s = CrashScale::SHOWCASE;
     let a = Vec3::new(10.0, 0.0, -5.0);
     let b = Vec3::new(-300.0, 40.0, 1_000.0);
     assert!(approx(
-        blast_arrival_time(a, b) * SHOCK_FRONT_SPEED,
+        s.front().radius(f64::from(blast_arrival_time(s, a, b))) as f32,
         a.distance(b),
         1e-5
     ));
-    assert_eq!(blast_arrival_time(a, b), blast_arrival_time(b, a));
-    assert_eq!(blast_arrival_time(a, a), 0.0);
+    assert!(
+        blast_arrival_time(s, a, b) * SHOCK_FRONT_SPEED < a.distance(b),
+        "faster than sound"
+    );
+    assert_eq!(blast_arrival_time(s, a, b), blast_arrival_time(s, b, a));
+    assert_eq!(blast_arrival_time(s, a, a), 0.0);
 }
 
 #[test]
@@ -268,8 +273,8 @@ fn crash_sequence_flags_follow_the_clock_and_the_front_reaches_the_listener_on_t
     };
     let mut scene = VfxScene::new(VfxLibrary::new());
     let mut seq = CrashSequence::new(crash, 1.0);
-    let listener = Vec3::new(0.0, 0.0, 1.5 * SHOCK_FRONT_SPEED);
-    let arrive_at = 1.0 + blast_arrival_time(crash.position, listener);
+    let listener = Vec3::new(0.0, 0.0, crash.scale.front().radius(1.5) as f32);
+    let arrive_at = 1.0 + blast_arrival_time(crash.scale, crash.position, listener);
     let dt = 0.25_f32;
     let mut contact_at = None;
     let mut detonated_at = None;
@@ -309,7 +314,11 @@ fn crash_sequence_flags_follow_the_clock_and_the_front_reaches_the_listener_on_t
     assert!(!seq.instances().is_empty());
     // Ten steps after the detonation (4 s at 0.25 s), less the stepped-over frame.
     assert!(
-        approx(seq.front_radius(), (5.0 - 1.0) * SHOCK_FRONT_SPEED, 1e-4),
+        approx(
+            seq.front_radius(),
+            crash.scale.front().radius(5.0 - 1.0) as f32,
+            1e-4
+        ),
         "{}",
         seq.front_radius()
     );

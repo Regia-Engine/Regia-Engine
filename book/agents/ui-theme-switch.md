@@ -23,8 +23,10 @@ on screen, how to shape the fade, the change messages and the `ui.theme_mode` me
   the host selects themes directly.
 - **OS appearance.** The platform writes `SystemThemeChanged { window, dark }` and `system_scheme` follows it: on
   Windows and macOS when the window opens and whenever the OS appearance changes (winit); on Android from the
-  activity's night mode when the window opens, on every resume and on every configuration change. Linux reports none
-  yet: there the host writes `system_scheme` itself, or an agent passes `system_scheme`.
+  activity's night mode when the window opens, on every resume and on every configuration change; on Linux from the
+  XDG Desktop Portal Settings interface (`org.freedesktop.appearance` `color-scheme` over the session D-Bus, using
+  `ReadOne` with v1 `Read` fallback and live `SettingChanged` signals). When a Linux environment has no portal or
+  reports no preference (`0`), no message is written and the host or an agent may still supply `system_scheme`.
 - **Settings menu.** A game stores the player's choice in `GameSettings` `accessibility.color_scheme` (`Dark`,
   `Light`, `System`, or `None` to leave it to the game); the settings plugin copies it into `ThemeMode::follow` and
   persists it with the other settings.
@@ -69,7 +71,7 @@ A game switches its own non-UI colors (clear color, post-process tint) on these,
 | `follow` | `dark`, `light`, `system` or `off`. |
 | `system_scheme` | `dark`, `light` or `unknown` (reads as dark): stands in for the OS setting. |
 | `dark`, `light` | The themes the two schemes select. |
-| `high_contrast`, `reduced_motion` | The live theme flags (`ui.accessibility` changes the player's settings instead). |
+| `high_contrast`, `reduced_motion` | The live theme flags (`ui.accessibility` changes the player's settings instead, `ui.os_accessibility` simulates the [OS settings](ui-os-accessibility.md)). |
 | `transition` | `{ duration_ms?, ease?, space? }` for the next swap. `duration_ms`: 0 to 10000, or `null` for the theme's `motion.base`. `ease`: `"theme"` (the theme's `ease.standard`), `"linear"`, `"cubic-bezier(x1, y1, x2, y2)"` or `[x1, y1, x2, y2]` (x values in 0..1). `space`: `"oklab"` or `"linear"`. Fields left out are kept. |
 
 Result: `{ active, requested, previous, generation, applies_at_generation, animating, fade_seconds, transition,
@@ -117,8 +119,6 @@ It is broken (`bad_flag`) when `is` is not a boolean and (`ui_not_installed`) wi
 
 ## Known limits
 
-- The OS light/dark setting reaches the engine on Windows, macOS and Android; on Linux the host feeds
-  `ThemeMode::system_scheme`.
 - Geometry (radius, border width, and a theme's `height`, `padding_x` and `gap`, which reach layout since ADR-9340)
   changes at the first frame of a swap; only colors fade.
 - Images, icons with baked colors, and explicit `Background` components do not cross-fade.

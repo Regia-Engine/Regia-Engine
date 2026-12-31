@@ -62,6 +62,7 @@ fn edit_app() -> App {
 fn call(app: &mut App, name: &str, params: &Value) -> Value {
     let handler = methods()
         .into_iter()
+        .chain(regia_editor::viewport_overlays::methods())
         .find(|(schema, _)| schema.name == name)
         .expect("method")
         .1;
@@ -123,6 +124,15 @@ fn painted_tiles_show_in_the_front_pane_of_the_editor_window() {
     call(&mut app, "editor.mode2d_set", &json!({ "brush": { "tile": 2 } }));
     let right: Vec<[u32; 2]> = (4..8).flat_map(|x| (0..6).map(move |y| [x, y])).collect();
     call(&mut app, "editor.tile_stroke", &json!({ "cells": right }));
+    // The toolbars float over the pane. Folded at its left edge they cover no tile, so the pixel
+    // counts below compare the tiles and not what the toolbars hide.
+    for group in ["view_show", "transform", "snap", "camera", "tools", "select"] {
+        call(
+            &mut app,
+            "editor.viewport_overlays",
+            &json!({ "action": "set", "pane": "front", "group": group, "dock": "left", "collapsed": true }),
+        );
+    }
     app.world_mut()
         .insert_resource(regia_editor::views::ViewportLayout::default());
     app.update();

@@ -191,6 +191,21 @@ fn blast_duration_ms(z_in: f32) -> f32 {
     return 980.0 * (1.0 + a10) / ((1.0 + b * b * b) * (1.0 + c2 * c2 * c2) * sqrt(1.0 + d * d));
 }
 
+// 1 / M of a blast front at distance r (Rankine-Hugoniot).
+fn blast_front_slowness(r: f32, cbrt: f32) -> f32 {
+    return 1.0 / sqrt(1.0 + 2.4 * blast_overpressure_ratio(r / cbrt) / 2.8);
+}
+
+// Seconds a decaying front took from dist to radius: the CPU mirror's three-point Gauss-Legendre.
+fn decaying_front_seconds(dist: f32, radius: f32, cbrt: f32) -> f32 {
+    let mid = 0.5 * (dist + radius);
+    let half = 0.5 * (radius - dist);
+    let offset = 0.7745967 * half;
+    let sum = 5.0 * blast_front_slowness(mid - offset, cbrt) + 8.0 * blast_front_slowness(mid, cbrt)
+        + 5.0 * blast_front_slowness(mid + offset, cbrt);
+    return half * sum / 9.0 / SOUND_SPEED;
+}
+
 fn soft_inside(d: f32, edge: f32, soft: f32) -> f32 {
     if (d <= edge - soft) {
         return 1.0;
@@ -221,8 +236,12 @@ fn source_velocity(b: u32, p: vec3<f32>, ground: f32) -> vec3<f32> {
             }
             let scaled = dist / a2;
             let peak = blast_peak_wind(scaled);
-            let t_plus = max(blast_duration_ms(scaled) * a2 * 1.0e-3 * a3, 1.0e-4);
-            let x = behind / a1 / t_plus;
+            // a4 is the shortest positive phase of a decaying front, 0 for a constant speed.
+            let t_plus = max(max(blast_duration_ms(scaled) * a2 * 1.0e-3 * a3, 1.0e-4), a4);
+            var x = behind / a1 / t_plus;
+            if (a4 > 0.0 && behind / a1 <= 32.0 * t_plus) {
+                x = decaying_front_seconds(dist, a0, a2) / t_plus;
+            }
             if (x > BLAST_TAIL_PHASES) {
                 return vec3<f32>(0.0);
             }

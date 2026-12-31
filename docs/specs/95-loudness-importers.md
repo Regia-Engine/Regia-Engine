@@ -316,6 +316,25 @@ triangle counts; STL triangle count against the file length; PSD pixels from the
 width, ZIP output against its expected size), every read is bounds-checked, and every failure is a typed error with a
 lowercase code. The unit tests truncate each fixture at every length and feed counts of four billion.
 
+**Truncated files (ADR-16008).** A mesh file that ends early still imports the part that was read whole, for the three
+formats where a partial mesh is useful (OBJ, PLY, STL). The report's `truncated` flag is set and `warnings` holds
+exactly one entry for the cut. A cut that leaves nothing whole fails with the format's `*_truncated` code
+(`obj_truncated`, `ply_truncated`, `stl_truncated`).
+
+- OBJ: the last line has no line break and its `v`, `vt`, `vn` or `f` statement does not parse. That line is dropped.
+  A malformed line elsewhere is still `obj_parse`.
+- PLY: the body ends inside the face element, so the whole faces before the cut are kept. If it ends in an element
+  after the faces, the mesh is complete and is kept. A cut inside the vertex element, or a header error, is still an
+  error.
+- STL binary: the whole 50-byte triangles after the header are kept (`floor((len - 84) / 50)`). A file longer than its
+  declared count is still `stl_parse`. STL ASCII: a cut-off last line, a cut inside a facet, or a missing `endsolid`
+  keeps the complete facets before it.
+
+A cut that leaves a file that still parses (an OBJ cut exactly at a line break, an ASCII PLY cut between faces in an
+element after the faces) cannot be told apart from a complete file and imports without a warning. glTF/GLB, FBX, USD,
+PSD, the texture formats and audio fail on a truncated file as before: their containers declare lengths or offsets that
+a cut breaks, and a partial image or clip is not a useful asset.
+
 **Out of scope here.** PLY point clouds, PSB, CMYK/indexed/Lab/32-bit PSD, layer effects, masks and blend modes, PSD
 smart-object linking, STL colors (the VisCAM/Materialise attribute extensions), the `regia import` CLI command for
 these formats and the texture size report for `.psd`.

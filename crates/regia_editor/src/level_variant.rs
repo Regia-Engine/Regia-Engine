@@ -715,7 +715,7 @@ pub fn revert(
     }
     let mut group = CommandGroup::new("Revert to base");
     for mut command in commands {
-        command.apply(world);
+        command.apply_or_unwind(world);
         group.push(command);
     }
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
@@ -780,7 +780,7 @@ pub fn describe(world: &mut World) -> Result<Value, LevelVariantEditError> {
             })
         })
         .collect();
-    let saved = std::fs::read_to_string(&path).ok();
+    let saved = regia_agent::confined_fs::read_to_string(&path).ok();
     let dirty = file.to_ron_string().ok() != saved;
     Ok(json!({
         "open": true,

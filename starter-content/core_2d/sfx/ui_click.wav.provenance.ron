@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sfx/ui_click.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 910,
+        params_hash: "b3:6595d863875739690a8ec42e91908d5d8c235a4faa4e575ac251fc10346bbe5f",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:5eb68f77d5dfca30ea0a3e1a8c19910dcd6291001436f3ce27fc5f3c2f7db92f",
+)

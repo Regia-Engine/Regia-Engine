@@ -313,7 +313,7 @@ fn write_pose(
             before,
             Arc::new(after),
         );
-        command.apply(world);
+        command.apply_or_unwind(world);
         world
             .get_resource_or_insert_with(UndoStack::new)
             .push(Box::new(command));

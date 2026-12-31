@@ -32,6 +32,8 @@ pub mod attack_tokens;
 pub mod blackboard;
 pub mod bt_debug;
 pub mod bt_edit;
+mod content_file;
+pub mod crowd_brain;
 pub mod formation;
 pub mod formation_asset;
 pub mod goap;
@@ -65,6 +67,8 @@ pub mod debug_gizmos;
 pub mod path_provider;
 // GOAP as data: `.goap.ron` (format `ai-goap` v1), its compiler and hot reload (gap BA-1).
 pub mod goap_asset;
+// Perception, budget, and cadence dials (ADR-16506).
+pub mod dials;
 
 pub use abilities::{Abilities, Ability, AbilityDef, AbilityError, tick_abilities};
 pub use attack_tokens::{
@@ -95,8 +99,8 @@ pub use perception_hysteresis::{
     hysteresis_accepted, sight_holds,
 };
 pub use perception_system::{
-    Attitude, AttitudeFilter, Attitudes, DamageEvent, DetectionSample, LostReason, Perceivable, Perceived,
-    PerceptionGained, PerceptionLost, PerceptionPlugin, PerceptionSenses, PerceptionSettings,
+    Attitude, AttitudeFilter, Attitudes, DamageEvent, DetectionSample, GrassSight, LostReason, Perceivable,
+    Perceived, PerceptionGained, PerceptionLost, PerceptionPlugin, PerceptionSenses, PerceptionSettings,
     PerceptionStats, PerceptionStep, Sense, SenseListed, SenseRegisterError, SharedStimulus, SightSamples,
     Stimulus, TeamKnowledge, Visibility,
 };
@@ -122,7 +126,8 @@ pub use squad::{
 #[cfg(debug_assertions)]
 pub use state_tree::StateTreeDebug;
 pub use state_tree::{StateTree, StateTreeDef, StateTreeInbox, StateTreeRunStatus, StateTreeStatus};
-pub use task::{BtContext, BtStatus, BtTask, BtTaskRegistration};
+pub use task::{BtContext, BtStatus, BtTask, BtTaskRegistration, ParamDoc, ParamKind, TaskDoc};
+pub use task::{EjectArg, EjectCall, EjectResult, TaskEject};
 pub use tick_budget::{AiImportance, AiTickAgentInfo, AiTickBudget, AiTickStats, AiTickTier};
 pub use tree::{
     BehaviorTree, BehaviorTreeBuilder, BehaviorTreeDef, BehaviorTreeStatus, BtCompileError, BtTaskRegistry,
@@ -203,6 +208,8 @@ impl Plugin for AiPlugin {
             .register_type::<logic::LogicLocalStatus>()
             .register_type::<logic::LogicWorldBlackboards>()
             .register_type::<LogicInbox>()
+            .register_type::<logic::LogicEventPayload>()
+            .register_type::<Vec<(usize, logic::LogicEventPayload)>>()
             // Logic authored on prefab and level entities (P-165, ADR-8566).
             .register_type::<logic::LogicGraphRef>()
             .register_type::<logic::LogicLocalOverride>()

@@ -422,6 +422,11 @@ fn end(
             runtime.0.remove_local_capture(*id);
         }
     }
+    // The baked set the viewport drew used the same ids: it is placed again on its next sync.
+    if let Some(mut shown) = world.get_resource_mut::<ViewportCaptures>() {
+        shown.placed.clear();
+        shown.drawn.clear();
+    }
 }
 
 /// Ends a running bake `cancelled` with `bake_level_changed`: what [`tick`] does when the open
@@ -1194,6 +1199,7 @@ mod tests {
     fn capture_bake_bytes_equal_the_cli_path() {
         use regia_app::prelude::{Last, MinimalPlugins};
         let (mut game, game_root) = project_app("capture_bake_cli_game");
+        std::fs::write(game_root.join("Regia.toml"), "[agent]\nseat='drive'\n").expect("Drive fixture");
         game.add_plugins(MinimalPlugins);
         regia_render::register_render_types(&mut game);
         game.insert_resource(regia_agent::AgentSettings {
@@ -2281,5 +2287,25 @@ mod tests {
             );
             std::fs::remove_dir_all(&root).ok();
         }
+    }
+
+    /// A run that ends before its first step gives the renderer the baked set back.
+    #[test]
+    fn capture_bake_cancelled_before_a_step_draws_the_baked_set_again() {
+        let (mut app, root) = project_world("capture_bake_unstepped");
+        let world = app.world_mut();
+        world.init_resource::<regia_scene::level::LevelSettings>();
+        start(world, Some("maps/hall.fcap")).expect("start");
+        for _ in 0..3 {
+            tick(world);
+        }
+        let drawn = placements(world);
+        assert_eq!(drawn.len(), 2);
+        start(world, Some("maps/hall.fcap")).expect("again");
+        cancel_for_level_change(world);
+        tick(world);
+        assert_eq!(placements(world), drawn);
+        assert_eq!(world.resource::<ViewportCaptures>().drawn, [3, 7]);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -17,7 +17,9 @@
 //! A panel's own Undo button or method (`editor.theme_panel_set { history }`,
 //! `editor.ui_anim_edit { op: undo }`, `editor.ui_designer_edit { op: undo }`,
 //! `editor.vehicle_tuning_undo { asset: trailer }`) is the shared undo, as for tables and the
-//! car ([`before_request`] runs it before the handler, so the answer shows the result).
+//! car ([`before_request`] runs it before the handler, so the answer shows the result). A method
+//! steps only when the next step of the whole history is its document's; the button and the
+//! panel's Ctrl+Z step the document's own newest edit (ADR-16776).
 
 use std::marker::PhantomData;
 
@@ -25,7 +27,10 @@ use regia_agent::protocol::RpcError;
 use regia_ecs::prelude::*;
 use serde_json::Value;
 
-use crate::command::{CommandTouch, EditorCommand, HistoryError, UNDO_CAP, UndoStack};
+use crate::command::{
+    CommandTouch, EditorCommand, FocusedHistory, HistoryDirection, HistoryError, HistoryScope, UNDO_CAP,
+    UndoStack,
+};
 
 /// How an edit joins the history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +140,8 @@ impl<S: Clone> SharedHistory<S> {
     }
 
     /// The shared undo (`redo == false`) or redo for the model's own button or method: `true` when
-    /// it ran or will run at the next flush (it runs only when the next step is this document's),
+    /// it ran or will run at the next flush (the panel's button steps this document's newest edit;
+    /// the agent route runs only when the next step of the whole history is this document's),
     /// `false` when there is nothing to step.
     pub(crate) fn navigate(&mut self, redo: bool) -> bool {
         if let Some((decided, ran)) = self.verdict.take()
@@ -183,7 +189,28 @@ pub(crate) struct PanelEdit<D: SharedDoc> {
     _doc: PhantomData<fn() -> D>,
 }
 
+/// The history of document `doc` (at `path`) of `D`'s panel.
+fn scope_of<D: SharedDoc>(doc: u64, path: &str) -> HistoryScope {
+    if doc == 0 {
+        HistoryScope::path(D::PANEL, path)
+    } else {
+        HistoryScope::session(D::PANEL, doc)
+    }
+}
+
+/// The history of the document open in `D`'s panel.
+pub(crate) fn focused<D: SharedDoc>(world: &World) -> Option<FocusedHistory> {
+    let (doc, path) = D::open_doc(world)?;
+    Some(FocusedHistory {
+        scopes: vec![scope_of::<D>(doc, &path)],
+        path: Some(path),
+    })
+}
+
 impl<D: SharedDoc> EditorCommand for PanelEdit<D> {
+    fn scopes(&self) -> Vec<HistoryScope> {
+        vec![scope_of::<D>(self.step.doc, &self.step.path)]
+    }
     fn apply(&mut self, world: &mut World) {
         D::restore(world, self.step.doc, &self.step.path, &self.step.after);
     }
@@ -254,13 +281,14 @@ fn flush_doc<D: SharedDoc>(world: &mut World) {
     }
     prune_closed::<D>(world);
     if let Some(redo) = request
-        && next_is_own::<D>(world, redo)
+        && let Some(focus) = focused::<D>(world)
     {
-        if redo {
-            crate::command::redo_world(world);
+        let direction = if redo {
+            HistoryDirection::Redo
         } else {
-            crate::command::undo_world(world);
-        }
+            HistoryDirection::Undo
+        };
+        crate::command::step_in_with_feedback(world, direction, Some(&focus));
     }
     refresh::<D>(world);
 }

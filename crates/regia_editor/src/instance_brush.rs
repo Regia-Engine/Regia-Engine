@@ -46,7 +46,7 @@ use regia_render::{MeshRenderer, MeshSource};
 use regia_scene::prelude::{EntityGuid, Transform};
 use serde_json::{Value, json};
 
-use crate::command::{CommandGroup, DespawnEntities, EditorCommand, SetTransform, SpawnEntities};
+use crate::command::{CommandGroup, DespawnEntities, SetTransform, SpawnEntities};
 use crate::mesh_brush::{self, BrushRay, MAX_STROKE_DABS};
 use crate::selection::Selection;
 use crate::surface_tools::{SurfacePoint, refresh_world_state, surface_on_ray};
@@ -413,7 +413,7 @@ pub fn run_stroke(world: &mut World, input: StrokeInput<'_>) -> Result<StrokeRep
     let mut report = match mode {
         BrushMode::Paint => paint(world, &palette, &hits, &ignored, &mut rng),
         BrushMode::Place => place(world, &palette, &hits, place_entry.unwrap_or(0)),
-        BrushMode::Erase => erase(world, &palette, &hits),
+        BrushMode::Erase => erase(world, &palette, &hits)?,
         BrushMode::Select => select(world, &palette, &hits),
         BrushMode::Reapply => reapply(world, &palette, &hits, points.is_empty(), &ignored),
         BrushMode::Fill => match target {
@@ -465,6 +465,105 @@ fn dabs_along(hits: &[Option<SurfacePoint>], radius: f32) -> Vec<(Vec3, Vec3)> {
     dabs
 }
 
+/// `dabs_along` when stroke settings are at their defaults. Otherwise the shared sampler, with
+/// one radius as the absolute spacing. A dab cap falls back to `dabs_along`.
+fn dabs_for(world: &World, hits: &[Option<SurfacePoint>], radius: f32) -> Vec<(Vec3, Vec3)> {
+    let settings = crate::brush_stroke::settings_for(world, crate::brush_stroke::BRUSH_FOLIAGE);
+    if settings.is_passthrough() {
+        return dabs_along(hits, radius);
+    }
+    match dabs_quality(hits, radius, settings) {
+        Some(dabs) => dabs,
+        None => {
+            tracing::warn!(
+                target: "regia_editor",
+                "foliage stroke exceeded the dab cap; using the unresampled path"
+            );
+            dabs_along(hits, radius)
+        }
+    }
+}
+
+fn dabs_quality(
+    hits: &[Option<SurfacePoint>],
+    radius: f32,
+    settings: crate::brush_stroke::StrokeSettings,
+) -> Option<Vec<(Vec3, Vec3)>> {
+    let mut out = Vec::new();
+    let mut run: Vec<SurfacePoint> = Vec::new();
+    for hit in hits {
+        match hit {
+            Some(hit) => run.push(*hit),
+            None => {
+                push_quality_run(&mut run, &mut out, radius, settings)?;
+            }
+        }
+    }
+    push_quality_run(&mut run, &mut out, radius, settings)?;
+    Some(out)
+}
+
+fn push_quality_run(
+    run: &mut Vec<SurfacePoint>,
+    out: &mut Vec<(Vec3, Vec3)>,
+    radius: f32,
+    settings: crate::brush_stroke::StrokeSettings,
+) -> Option<()> {
+    if run.is_empty() {
+        return Some(());
+    }
+    let points: Vec<crate::brush_stroke::InputPoint> = run
+        .iter()
+        .map(|hit| crate::brush_stroke::InputPoint {
+            position: hit.position,
+            pressure: 1.0,
+            starts_segment: false,
+        })
+        .collect();
+    let dabs =
+        crate::brush_stroke::expand_dabs(&points, radius, 1.0, radius, settings, MAX_STROKE_DABS).ok()?;
+    for dab in dabs {
+        if out.len() >= MAX_STROKE_DABS {
+            return None;
+        }
+        out.push((dab.position, normal_along(run, dab.position)));
+    }
+    run.clear();
+    Some(())
+}
+
+fn normal_along(run: &[SurfacePoint], position: Vec3) -> Vec3 {
+    let Some(first) = run.first() else {
+        return Vec3::Y;
+    };
+    if run.len() == 1 {
+        return first.normal;
+    }
+    let mut best_dist = f32::MAX;
+    let mut best = first.normal;
+    for pair in run.windows(2) {
+        let a = pair[0].position;
+        let b = pair[1].position;
+        let ab = b - a;
+        let len2 = ab.length_squared();
+        let t = if len2 > 1.0e-12 {
+            ((position - a).dot(ab) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest = a.lerp(b, t);
+        let dist = closest.distance_squared(position);
+        if dist < best_dist {
+            best_dist = dist;
+            best = pair[0]
+                .normal
+                .lerp(pair[1].normal, t)
+                .normalize_or(pair[1].normal);
+        }
+    }
+    best
+}
+
 /// Two unit vectors that span the plane perpendicular to the unit `normal`.
 fn tangent_basis(normal: Vec3) -> (Vec3, Vec3) {
     let helper = if normal.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
@@ -485,7 +584,7 @@ fn paint(
     let existing = placed_instances(world, palette);
     let mut pending: Vec<(usize, Guid, Transform)> = Vec::new();
     let area = std::f32::consts::PI * radius * radius;
-    'dabs: for (center, normal) in dabs_along(hits, radius) {
+    'dabs: for (center, normal) in dabs_for(world, hits, radius) {
         let (tangent, bitangent) = tangent_basis(normal);
         for (index, entry) in palette.entries.iter().enumerate().filter(|(_, e)| e.enabled) {
             let goal = density_count(entry.density * area, rng);
@@ -650,7 +749,7 @@ fn instances_in_stroke(
     palette: &InstancePalette,
     hits: &[Option<SurfacePoint>],
 ) -> Vec<Placed> {
-    let dabs = dabs_along(hits, palette.radius);
+    let dabs = dabs_for(world, hits, palette.radius);
     placed_instances(world, palette)
         .into_iter()
         .filter(|p| {
@@ -661,21 +760,25 @@ fn instances_in_stroke(
 }
 
 /// Erase mode.
-fn erase(world: &mut World, palette: &InstancePalette, hits: &[Option<SurfacePoint>]) -> StrokeReport {
+fn erase(
+    world: &mut World,
+    palette: &InstancePalette,
+    hits: &[Option<SurfacePoint>],
+) -> Result<StrokeReport, BrushError> {
     let mut report = StrokeReport::default();
     let doomed = instances_in_stroke(world, palette, hits);
     if doomed.is_empty() {
-        return report;
+        return Ok(report);
     }
     report.entities = doomed.iter().map(|p| p.entity).collect();
     let mut group = CommandGroup::new(format!("Erase {} instances", doomed.len()));
-    group.push(Box::new(DespawnEntities {
-        entities: doomed.iter().map(|p| p.entity.to_bits()).collect(),
-        snapshot: None,
-    }));
+    let bits = doomed.iter().map(|p| p.entity.to_bits()).collect();
+    let delete = DespawnEntities::prepared(world, bits)
+        .map_err(|err| BrushError::new("hierarchy_scene", err.reason))?;
+    group.push(Box::new(delete));
     mesh_brush::commit_stroke(world, group);
     report.undoable = true;
-    report
+    Ok(report)
 }
 
 /// Select mode.
@@ -731,9 +834,8 @@ fn reapply(
         };
         let after = entry.instance_transform(placed.guid, position, normal);
         if after != placed.transform {
-            let mut command = SetTransform::capture(world, placed.entity, after);
-            command.apply(world);
-            group.push(Box::new(command));
+            let command = SetTransform::capture(world, placed.entity, after);
+            crate::command::apply_next(world, &mut group.commands, Box::new(command));
             report.entities.push(placed.entity);
         }
     }

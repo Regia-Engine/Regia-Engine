@@ -603,15 +603,16 @@ impl LayerState {
     }
 }
 
-/// Meters to millimeters, rounded half away from zero, IEEE `* -` only.
+/// Meters to millimeters, rounded half away from zero, IEEE `* -` only. A value outside the `i32`
+/// range gives the nearest end of it.
 pub fn mm(v: f32) -> i32 {
     let s = v * 1000.0;
     let t = s as i32;
     let r = s - t as f32;
     if r >= 0.5 {
-        t + 1
+        t.saturating_add(1)
     } else if r <= -0.5 {
-        t - 1
+        t.saturating_sub(1)
     } else {
         t
     }
@@ -1886,5 +1887,14 @@ mod tests {
             Err(LayerPlanError::Unreachable)
         );
         assert_eq!(LayerPlanError::Unreachable.code(), "plan_unreachable");
+    }
+
+    #[test]
+    fn meters_past_the_integer_range_give_its_nearest_end() {
+        for v in [f32::MAX, 1.0e19, f32::INFINITY] {
+            assert_eq!((mm(v), mm(-v)), (i32::MAX, i32::MIN));
+        }
+        assert_eq!((mm(0.0015), mm(-0.0015)), (2, -2));
+        assert_eq!(mm(f32::NAN), 0);
     }
 }

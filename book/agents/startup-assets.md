@@ -6,7 +6,7 @@ What a dev start costs before the first frame, and how to check it. Design: ADR-
 ## The cook before a dev run
 
 `regia run`, `regia preview`, the editor's content panel and the live cooker cook the project
-incrementally first. A glTF/GLB, image (PNG, JPEG, TGA, BMP, DDS, EXR, HDR, SVG, PSD), channel-pack recipe (`.texpack.ron`) or audio (WAV, OGG, FLAC, MP3) source is skipped **without running its importer** when
+incrementally first. A glTF/GLB, image (PNG, JPEG, TGA, BMP, DDS, EXR, HDR, SVG, PSD), channel-pack recipe (`.texpack.ron`) SPZ splat capture or audio (WAV, OGG, FLAC, MP3) source is skipped **without running its importer** when
 none of the files that importer reads changed since its last cook:
 
 - the source and its `.meta`;

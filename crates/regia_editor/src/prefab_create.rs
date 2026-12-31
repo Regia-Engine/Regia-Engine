@@ -442,7 +442,7 @@ pub fn create_prefab(
         entities: top.iter().map(|e| e.to_bits()).collect(),
         snapshot: None,
     };
-    despawn.apply(world);
+    despawn.apply_or_unwind(world);
     let instance = match world.spawn_prefab(asset, Some(plan.transform), &opts, Guid::new_random()) {
         Ok(instance) => instance,
         Err(err) => {
@@ -460,7 +460,7 @@ pub fn create_prefab(
         entities: vec![instance.to_bits()],
         snapshot: None,
     };
-    spawned.apply(world);
+    spawned.apply_or_unwind(world);
     let retargeted = ids.retarget_to_instance(world, instance, &members);
     let instance_guid = world.get::<EntityGuid>(instance).map(|g| g.0);
     let mut step = CreatePrefabStep {

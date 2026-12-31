@@ -157,6 +157,10 @@ impl Rig {
 
 /// A server and one client A on a gated socket (`opener`: reconnect on fresh sockets).
 fn gated_rig(port: u16, opener: bool) -> (Rig, Arc<AtomicBool>, Arc<AtomicU32>) {
+    gated_rig_with(port, opener, &options())
+}
+
+fn gated_rig_with(port: u16, opener: bool, opts: &LinkOptions) -> (Rig, Arc<AtomicBool>, Arc<AtomicU32>) {
     let net = LoopbackNet::new();
     let mut server = app(NetMode::DedicatedServer);
     server
@@ -178,7 +182,7 @@ fn gated_rig(port: u16, opener: bool) -> (Rig, Arc<AtomicBool>, Arc<AtomicU32>) 
                     down: down.clone(),
                 }))
             });
-            link.connect_via::<ReconnectGame>(open, addr(port), &options())
+            link.connect_via::<ReconnectGame>(open, addr(port), opts)
                 .expect("connect");
         } else {
             link.connect::<ReconnectGame>(
@@ -187,7 +191,7 @@ fn gated_rig(port: u16, opener: bool) -> (Rig, Arc<AtomicBool>, Arc<AtomicU32>) 
                     down: down.clone(),
                 }),
                 addr(port),
-                &options(),
+                opts,
             )
             .expect("connect");
         }
@@ -345,6 +349,45 @@ fn the_window_end_gives_up_once() {
         rig.server.world().resource::<NetNode>().peers().is_empty(),
         "the grace ended"
     );
+}
+
+/// The window's end is final whatever the last attempt was doing: a link that comes back around
+/// that moment never connects a client whose game was told `Ended`, and nothing stays connecting.
+#[test]
+fn nothing_connects_after_the_window_ended() {
+    let opts = LinkOptions {
+        reconnect: ReconnectPolicy {
+            window_ms: 3_000,
+            ..ReconnectPolicy::default()
+        },
+        ..options()
+    };
+    let ended = |events: &[LinkEvent]| events.iter().position(|e| matches!(e, LinkEvent::Ended { .. }));
+    let (mut rig, down, _) = gated_rig_with(7_951, true, &opts);
+    let start = rig.a_events.len();
+    down.store(true, Ordering::Relaxed);
+    let mut end_frame = 0u64;
+    while ended(&rig.a_events[start..]).is_none() {
+        rig.step();
+        end_frame += 1;
+        assert!(end_frame < 60 * FRAMES_PER_S, "the window never ended");
+    }
+    for early in 0..12u64 {
+        let (mut rig, down, _) = gated_rig_with(7_952 + early as u16, true, &opts);
+        let start = rig.a_events.len();
+        down.store(true, Ordering::Relaxed);
+        rig.run(end_frame - early);
+        down.store(false, Ordering::Relaxed);
+        rig.run(4 * FRAMES_PER_S);
+        let events = &rig.a_events[start..];
+        if let Some(at) = ended(events) {
+            assert_eq!(&events[at + 1..], &[], "{early} frames early: {events:?}");
+            assert!(
+                !rig.a.world().resource::<NetLink>().is_connected(),
+                "{early} frames early"
+            );
+        }
+    }
 }
 
 /// `ReconnectPolicy::off()` keeps the old behavior: the timeout ends the client.

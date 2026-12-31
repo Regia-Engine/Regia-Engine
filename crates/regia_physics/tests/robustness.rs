@@ -18,10 +18,10 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::ecs::message::{MessageCursor, Messages};
 use regia_ecs::prelude::Entity;
 use regia_physics::{
-    ActiveEvents, BodyKind, Collider, ColliderHandle, ColliderShape, CollisionEnded, CollisionStarted,
-    ExternalForce, ExternalImpulse, Joint, JointBroken, JointHandle, JointKind, JointMotorConfig,
-    JointNoContacts, Mass, PhysicsPlugin, PhysicsPose, PhysicsSettings, PhysicsStats, PhysicsWorld,
-    RigidBody, RigidBodyHandle, Teleport, TriggerEnter, TriggerExit, Velocity,
+    ActiveEvents, BodyHandle, BodyKind, Collider, ColliderHandle, ColliderShape, CollisionEnded,
+    CollisionStarted, ExternalForce, ExternalImpulse, Joint, JointBroken, JointHandle, JointKind,
+    JointMotorConfig, JointNoContacts, Mass, PhysicsPlugin, PhysicsPose, PhysicsSettings, PhysicsStats,
+    PhysicsWorld, RigidBody, Teleport, TriggerEnter, TriggerExit, Velocity,
 };
 use regia_scene::Transform;
 
@@ -129,16 +129,8 @@ fn stats(app: &App) -> PhysicsStats {
 
 /// Whether the rapier body of `entity` is asleep.
 fn is_sleeping(app: &App, entity: Entity) -> bool {
-    let handle = app
-        .world()
-        .get::<RigidBodyHandle>(entity)
-        .expect("body handle")
-        .to_handle();
-    physics(app)
-        .bodies
-        .get(handle)
-        .expect("rapier body")
-        .is_sleeping()
+    let handle = *app.world().get::<BodyHandle>(entity).expect("body handle");
+    physics(app).body_is_sleeping(handle).expect("body")
 }
 
 /// Updates until a frame that ran at least one fixed step (bounded).
@@ -207,8 +199,8 @@ fn spawn_with_a_zero_rotation_parks_at_identity_and_counts() {
     ));
     app.update();
     let world = app.world().resource::<PhysicsWorld>();
-    let (_, rb) = world.bodies.iter().next().expect("the spawned body");
-    let r = rb.position().rotation;
+    let handle = *world.body_handles().first().expect("the spawned body");
+    let (_, r) = world.body_pose(handle).expect("the spawned body");
     let stored = [r.x.to_bits(), r.y.to_bits(), r.z.to_bits(), r.w.to_bits()];
     let identity = Quat::IDENTITY;
     assert_eq!(
@@ -519,7 +511,7 @@ fn spherical_chain_of_ten_links_stays_connected() {
             worst = worst.max(anchor_gap(&app, j));
         }
     }
-    assert_eq!(physics(&app).impulse_joints.len(), 10);
+    assert_eq!(physics(&app).joint_count(), 10);
     assert!(worst < 0.1, "a joint opened by {worst} m");
     let tail = position(&app, last);
     assert!(tail.y < 9.0, "the chain hangs: tail {tail:?}");
@@ -673,8 +665,8 @@ fn edited_joint_still_breaks_and_stays_broken_until_edited_again() {
         .get::<JointHandle>(anchor)
         .expect("rebuilt joint handle");
     assert!(
-        physics(&app).impulse_joints.get(handle.to_handle()).is_some(),
-        "the JointHandle component names the live rapier joint: {handle:?}"
+        physics(&app).contains_joint(handle),
+        "the JointHandle component names the live joint: {handle:?}"
     );
 
     // Load the plank with 100 kg: ≈ 990 N hanging from an 80 N joint. (A dropped weight
@@ -696,11 +688,7 @@ fn edited_joint_still_breaks_and_stays_broken_until_edited_again() {
 
     // No resurrection while nothing changes.
     steps(&mut app, 60);
-    assert_eq!(
-        physics(&app).impulse_joints.len(),
-        0,
-        "a broken joint stays broken"
-    );
+    assert_eq!(physics(&app).joint_count(), 0, "a broken joint stays broken");
     assert!(app.world().get::<JointHandle>(anchor).is_none());
 
     // Editing the joint lifts the break.
@@ -709,11 +697,7 @@ fn edited_joint_still_breaks_and_stays_broken_until_edited_again() {
         .expect("joint")
         .break_force = 0.0;
     steps(&mut app, 1);
-    assert_eq!(
-        physics(&app).impulse_joints.len(),
-        1,
-        "the edit re-creates the joint"
-    );
+    assert_eq!(physics(&app).joint_count(), 1, "the edit re-creates the joint");
 }
 
 /// A joint whose connected body is removed comes back when the body returns, and the
@@ -731,17 +715,13 @@ fn joint_and_collider_return_with_a_re_added_body() {
         break_force: 0.0,
     });
     steps(&mut app, 5);
-    assert_eq!(physics(&app).impulse_joints.len(), 1);
-    assert_eq!(physics(&app).colliders.len(), 2);
+    assert_eq!(physics(&app).joint_count(), 1);
+    assert_eq!(physics(&app).collider_count(), 2);
 
     app.world_mut().entity_mut(link).remove::<RigidBody>();
     steps(&mut app, 2);
-    assert_eq!(
-        physics(&app).impulse_joints.len(),
-        0,
-        "the joint went with the body"
-    );
-    assert_eq!(physics(&app).bodies.len(), 1, "only the anchor is left");
+    assert_eq!(physics(&app).joint_count(), 0, "the joint went with the body");
+    assert_eq!(physics(&app).body_count(), 1, "only the anchor is left");
     assert!(
         app.world().get::<JointHandle>(anchor).is_none(),
         "no stale joint handle"
@@ -753,8 +733,8 @@ fn joint_and_collider_return_with_a_re_added_body() {
 
     app.world_mut().entity_mut(link).insert(RigidBody::dynamic());
     steps(&mut app, 2);
-    assert_eq!(physics(&app).impulse_joints.len(), 1, "the joint came back");
-    assert_eq!(physics(&app).colliders.len(), 2, "the link's collider came back");
+    assert_eq!(physics(&app).joint_count(), 1, "the joint came back");
+    assert_eq!(physics(&app).collider_count(), 2, "the link's collider came back");
 
     steps(&mut app, 60);
     assert!(anchor_gap(&app, anchor) < 0.05, "the returned joint holds");
@@ -777,7 +757,7 @@ fn joint_waits_for_a_connected_body_added_later() {
         break_force: 0.0,
     });
     steps(&mut app, 3);
-    assert_eq!(physics(&app).impulse_joints.len(), 0, "nothing to connect yet");
+    assert_eq!(physics(&app).joint_count(), 0, "nothing to connect yet");
 
     app.world_mut().entity_mut(later).insert((
         RigidBody::dynamic(),
@@ -785,15 +765,11 @@ fn joint_waits_for_a_connected_body_added_later() {
         Velocity::default(),
     ));
     steps(&mut app, 1);
-    assert_eq!(
-        physics(&app).impulse_joints.len(),
-        1,
-        "created once the body exists"
-    );
+    assert_eq!(physics(&app).joint_count(), 1, "created once the body exists");
     assert!(app.world().get::<JointHandle>(anchor).is_some());
 }
 
-/// A joint connecting a body to itself is skipped instead of reaching rapier.
+/// A joint connecting a body to itself is skipped instead of reaching the solver.
 #[test]
 fn joint_to_its_own_body_is_skipped() {
     let mut app = physics_app();
@@ -803,7 +779,7 @@ fn joint_to_its_own_body_is_skipped() {
         ..Joint::default()
     });
     steps(&mut app, 3);
-    assert_eq!(physics(&app).impulse_joints.len(), 0);
+    assert_eq!(physics(&app).joint_count(), 0);
     assert!(app.world().get::<JointHandle>(e).is_none());
 }
 
@@ -977,7 +953,7 @@ fn despawn_between_fixed_steps_leaves_no_ghost_body() {
     for _ in 0..3 {
         update_until_a_step_ran(&mut app);
     }
-    assert_eq!(physics(&app).bodies.len(), 3);
+    assert_eq!(physics(&app).body_count(), 3);
 
     app.world_mut().despawn(doomed);
     let before = stats(&app).steps;
@@ -989,16 +965,11 @@ fn despawn_between_fixed_steps_leaves_no_ghost_body() {
     }
     assert!(frames >= 4, "frames ran without a fixed step: {frames}");
     let world = physics(&app);
-    assert_eq!(world.bodies.len(), 2, "the despawned body left the rapier world");
-    assert_eq!(world.colliders.len(), 2);
+    assert_eq!(world.body_count(), 2, "the despawned body left the physics world");
+    assert_eq!(world.collider_count(), 2);
     assert!(
         world
-            .entity_of_body(
-                app.world()
-                    .get::<RigidBodyHandle>(survivor)
-                    .expect("h")
-                    .to_handle()
-            )
+            .entity_of_body(*app.world().get::<BodyHandle>(survivor).expect("h"))
             .is_some()
     );
 }
@@ -1018,9 +989,9 @@ fn body_removed_and_re_added_in_one_frame_is_rebuilt() {
     }
     steps(&mut app, 3);
     let world = physics(&app);
-    assert_eq!(world.bodies.len(), 2, "floor + the rebuilt body");
-    assert_eq!(world.colliders.len(), 2, "the collider was rebuilt with it");
-    let handle = app.world().get::<RigidBodyHandle>(e).expect("handle").to_handle();
+    assert_eq!(world.body_count(), 2, "floor + the rebuilt body");
+    assert_eq!(world.collider_count(), 2, "the collider was rebuilt with it");
+    let handle = *app.world().get::<BodyHandle>(e).expect("handle");
     assert_eq!(world.entity_of_body(handle), Some(e));
     steps(&mut app, 120);
     let y = position(&app, e).y;
@@ -1138,14 +1109,8 @@ fn switching_to_kinematic_hands_the_transform_to_gameplay() {
         (end.y - start.y).abs() < 1e-4,
         "no gravity on a kinematic body: {start:?} → {end:?}"
     );
-    let handle = app.world().get::<RigidBodyHandle>(e).expect("handle").to_handle();
-    let rapier_x = physics(&app)
-        .bodies
-        .get(handle)
-        .expect("body")
-        .position()
-        .translation
-        .x;
+    let handle = *app.world().get::<BodyHandle>(e).expect("handle");
+    let rapier_x = physics(&app).body_pose(handle).expect("body").0.x;
     assert!(
         (rapier_x - end.x).abs() < 0.01,
         "rapier follows: {rapier_x} vs {}",
@@ -1209,7 +1174,7 @@ fn removing_rigid_body_leaves_the_transform_to_gameplay() {
         target
     );
     assert!(app.world().get::<PhysicsPose>(e).is_none());
-    assert_eq!(physics(&app).bodies.len(), 0);
+    assert_eq!(physics(&app).body_count(), 0);
 }
 
 // ---------------------------------------------------------------------------

@@ -11,12 +11,12 @@ use regia_ecs::ecs::message::Messages;
 use regia_ecs::prelude::*;
 use regia_framework::conversation::net::{
     Audience, ChoicePolicy, ChoiceRules, ConversationPick, NetConversationClient, NetConversationStart,
-    NetConversations, NetRunId, PickRefusal, PresentedLine, TieRule, install_net_conversations,
-    net_conversation_client, net_conversation_present, net_conversation_server,
+    NetConversations, NetRunId, NetVoiceSeekOutcome, PickRefusal, PresentedLine, TieRule,
+    install_net_conversations, net_conversation_client, net_conversation_present, net_conversation_server,
 };
 use regia_framework::conversation::{
     ChoiceOption, ConversationAsset, ConversationLibrary, ConversationLine, ConversationVoice,
-    DurationSource, Speaker, Step, VoicePlayer, VoiceSpec, VoiceStart,
+    DurationSource, FrameVoicePlayer, Speaker, Step, VoicePlayer, VoiceSeekResult, VoiceSpec, VoiceStart,
 };
 use regia_net::model::{NetMode, PeerId};
 use regia_net::runtime::{ensure_resources, protocol_hash, server_remove_peer};
@@ -138,11 +138,62 @@ const VOICE_US: u64 = 2_000_000;
 /// One started clip: its path and the length it was told.
 type Played = (String, Option<u64>);
 
-/// Records every clip started.
+/// One started clip with its seek offset: `(path, remaining_us, offset_us)`.
+type PlayedOffset = (String, Option<u64>, u64);
+
+/// Records every clip started (including seek offsets) through the seek capability contract.
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<Played>>>);
+struct Recorder(Arc<Mutex<Vec<PlayedOffset>>>);
 
 impl VoicePlayer for Recorder {
+    fn play(&mut self, clip: &str, duration_us: Option<u64>) -> Option<VoiceStart> {
+        match self.play_from(clip, duration_us, 0) {
+            VoiceSeekResult::Started(start) => Some(start),
+            _ => None,
+        }
+    }
+    fn supports_seek(&self) -> bool {
+        true
+    }
+    fn play_from(&mut self, clip: &str, duration_us: Option<u64>, offset_us: u64) -> VoiceSeekResult {
+        if offset_us > 0 && duration_us.is_some_and(|dur| offset_us >= dur) {
+            return VoiceSeekResult::PastEnd;
+        }
+        let remaining = duration_us.map(|dur| dur.saturating_sub(offset_us));
+        let Ok(mut played) = self.0.lock() else {
+            return VoiceSeekResult::Failed;
+        };
+        played.push((clip.to_string(), remaining, offset_us));
+        VoiceSeekResult::Started(VoiceStart {
+            handle: played.len() as u64,
+            start_us: 0,
+            duration_us: remaining,
+        })
+    }
+    fn playing(&self, _handle: u64) -> bool {
+        true
+    }
+    fn stop(&mut self, _handle: u64, _fade_ms: u32) {}
+}
+
+impl Recorder {
+    fn played(&self) -> Vec<Played> {
+        self.0
+            .lock()
+            .map(|p| p.iter().map(|(c, d, _)| (c.clone(), *d)).collect())
+            .unwrap_or_default()
+    }
+
+    fn played_with_offsets(&self) -> Vec<PlayedOffset> {
+        self.0.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+}
+
+/// Custom override player that does NOT support seeking (uses default `supports_seek() == false`).
+#[derive(Clone, Default)]
+struct NonSeekingRecorder(Arc<Mutex<Vec<Played>>>);
+
+impl VoicePlayer for NonSeekingRecorder {
     fn play(&mut self, clip: &str, duration_us: Option<u64>) -> Option<VoiceStart> {
         let mut played = self.0.lock().ok()?;
         played.push((clip.to_string(), duration_us));
@@ -158,7 +209,7 @@ impl VoicePlayer for Recorder {
     fn stop(&mut self, _handle: u64, _fade_ms: u32) {}
 }
 
-impl Recorder {
+impl NonSeekingRecorder {
     fn played(&self) -> Vec<Played> {
         self.0.lock().map(|p| p.clone()).unwrap_or_default()
     }
@@ -915,4 +966,136 @@ fn a_server_stall_does_not_skip_the_next_line() {
         "shown at its start tick on the corrected clock"
     );
     assert_eq!(client(&hub.clients[0]).stats().lines_missed, 0);
+}
+
+/// KIF-2334: a custom ConversationVoice override that does not support seeking must not silently
+/// restart a late joiner's clip from offset 0, and must report a precise unsupported outcome while
+/// still playing offset-0 lines normally.
+#[test]
+fn kib_media_voice_lifecycle_non_seeking_override_does_not_restart_late_clip() {
+    let mut hub = hub(1);
+    let early = NonSeekingRecorder::default();
+    hub.clients[0]
+        .world
+        .insert_resource(ConversationVoice(Some(Box::new(early.clone()))));
+    hub.run(2);
+    let run = start(&mut hub, NetConversationStart::new("voiced"));
+    hub.run(LEAD as usize + 30);
+
+    // On-time client (offset 0) still plays normally even on a non-seeking override.
+    assert_eq!(early.played(), [("vo/v1.ogg".to_string(), Some(VOICE_US))]);
+    let early_seek = client(&hub.clients[0]).last_voice_seek().expect("recorded seek");
+    assert_eq!(early_seek.offset_us, 0);
+    assert_eq!(early_seek.outcome, NetVoiceSeekOutcome::Started);
+    assert_eq!(client(&hub.clients[0]).voice_seek_unsupported(), 0);
+
+    let late = join(&mut hub);
+    let non_seeking = NonSeekingRecorder::default();
+    hub.clients[late]
+        .world
+        .insert_resource(ConversationVoice(Some(Box::new(non_seeking.clone()))));
+    hub.run(3);
+
+    let joined = history(&hub.clients[late]);
+    assert_eq!(joined.len(), 1);
+    let offset = joined[0].offset_us;
+    assert!(offset > 0, "late joiner has non-zero offset");
+    assert!(
+        non_seeking.played().is_empty(),
+        "a non-seeking override must not restart the clip from offset 0: {:?}",
+        non_seeking.played()
+    );
+    let late_client = client(&hub.clients[late]);
+    assert_eq!(late_client.voice_seek_unsupported(), 1);
+    let seek = late_client.last_voice_seek().expect("recorded unsupported seek");
+    assert_eq!(seek.clip, "vo/v1.ogg");
+    assert_eq!(seek.offset_us, offset);
+    assert_eq!(seek.outcome, NetVoiceSeekOutcome::Unsupported);
+    until_done(&mut hub, run, 300);
+}
+
+/// KIF-2334: a seek-capable ConversationVoice override receives the exact late-join offset and
+/// remaining duration, and skips playback cleanly with `PastEnd` when the offset meets or exceeds
+/// the clip length (without restarting).
+#[test]
+fn kib_media_voice_lifecycle_seeking_override_seeks_offset_and_clips_past_end() {
+    let mut hub = hub(1);
+    let early = Recorder::default();
+    hub.clients[0]
+        .world
+        .insert_resource(ConversationVoice(Some(Box::new(early.clone()))));
+    hub.run(2);
+    let run = start(&mut hub, NetConversationStart::new("voiced"));
+    hub.run(LEAD as usize + 30);
+
+    // Late joiner 1: seek-capable override with matching 2 s clip seeks to exact non-zero offset.
+    let late_seek = join(&mut hub);
+    let rec = Recorder::default();
+    hub.clients[late_seek]
+        .world
+        .insert_resource(ConversationVoice(Some(Box::new(rec.clone()))));
+
+    // Late joiner 2: local clip is shorter (200 ms) than the late offset (~500 ms) => PastEnd.
+    let late_past_end = join(&mut hub);
+    let past_rec = Recorder::default();
+    hub.clients[late_past_end]
+        .world
+        .resource_mut::<ConversationLibrary>()
+        .clips
+        .insert("vo/v1.ogg".into(), Some(200_000));
+    hub.clients[late_past_end]
+        .world
+        .insert_resource(ConversationVoice(Some(Box::new(past_rec.clone()))));
+
+    hub.run(3);
+
+    let offset_1 = history(&hub.clients[late_seek])[0].offset_us;
+    assert!(offset_1 > 0);
+    assert_eq!(
+        rec.played_with_offsets(),
+        [("vo/v1.ogg".to_string(), Some(VOICE_US - offset_1), offset_1)],
+        "seek-capable override receives exact offset and remaining duration"
+    );
+    assert_eq!(
+        client(&hub.clients[late_seek])
+            .last_voice_seek()
+            .map(|r| (r.offset_us, r.outcome)),
+        Some((offset_1, NetVoiceSeekOutcome::Started))
+    );
+
+    let offset_2 = history(&hub.clients[late_past_end])[0].offset_us;
+    assert!(offset_2 >= 200_000);
+    assert!(
+        past_rec.played_with_offsets().is_empty(),
+        "offset past local clip end must not start or restart the clip"
+    );
+    let past_client = client(&hub.clients[late_past_end]);
+    assert_eq!(past_client.voice_seek_past_end(), 1);
+    assert_eq!(
+        past_client.last_voice_seek().map(|r| (r.offset_us, r.outcome)),
+        Some((offset_2, NetVoiceSeekOutcome::PastEnd))
+    );
+
+    // FrameVoicePlayer capability contract directly: offset 0, mid-clip seek, and past-end clip.
+    let mut fp = FrameVoicePlayer::new(48_000);
+    assert!(fp.supports_seek());
+    let VoiceSeekResult::Started(s0) = fp.play_from("vo/a.ogg", Some(1_000_000), 250_000) else {
+        panic!("expected mid-clip start");
+    };
+    assert_eq!(s0.duration_us, Some(750_000));
+    assert_eq!(fp.offsets, vec![(s0.handle, 250_000)]);
+    assert!(fp.playing(s0.handle));
+    fp.frames += 36_000; // 750 ms at 48 kHz
+    assert!(!fp.playing(s0.handle), "seeked voice ends after remaining length");
+    assert_eq!(
+        fp.play_from("vo/b.ogg", Some(500_000), 500_000),
+        VoiceSeekResult::PastEnd
+    );
+    assert_eq!(
+        fp.play_from("vo/c.ogg", Some(500_000), 750_000),
+        VoiceSeekResult::PastEnd
+    );
+    assert_eq!(fp.played.len(), 1, "PastEnd never starts a handle");
+
+    until_done(&mut hub, run, 300);
 }

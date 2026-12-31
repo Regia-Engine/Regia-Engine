@@ -1,0 +1,33 @@
+{
+  "version": 0,
+  "nodes": {
+    "1": {
+      "op": {
+        "kind": "cube",
+        "size": [
+          1,
+          1,
+          1
+        ]
+      },
+      "inputs": {},
+      "position": [
+        0,
+        0
+      ]
+    },
+    "2": {
+      "op": {
+        "kind": "output"
+      },
+      "inputs": {
+        "mesh": 1
+      },
+      "position": [
+        240,
+        0
+      ]
+    }
+  },
+  "output": 2
+}

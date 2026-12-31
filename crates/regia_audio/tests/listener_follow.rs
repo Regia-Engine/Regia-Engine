@@ -125,3 +125,34 @@ fn an_emitter_is_heard_from_the_camera() {
     assert!(level_with(AudioListenerFollow::ActiveCamera) > 0.05);
     assert!(level_with(AudioListenerFollow::Off) < 1e-3, "5 km from the ears");
 }
+
+#[test]
+fn exterior_camera_leaves_the_seat_and_restores_it_on_return() {
+    use regia_audio::{ListenerContact, ListenerCoupling};
+    let mut app = app();
+    let camera = pose(&mut app, Vec3::Z * 10.0);
+    let craft = app.world_mut().spawn_empty().id();
+    let seat = ListenerCoupling {
+        contact: ListenerContact::Vehicle,
+        vehicle: Some(craft),
+        ..Default::default()
+    };
+    let ears = app
+        .world_mut()
+        .spawn((AudioListener::default(), seat.clone(), Transform::default()))
+        .id();
+    app.update();
+    assert_eq!(app.world().resource::<Audio>().listener_coupling(), &seat);
+    app.insert_resource(AudioListenerFollow::ExteriorCamera);
+    app.update();
+    assert_eq!(first_listener(&app), Some((Some(camera), Vec3::Z * 10.0)));
+    let coupling = app.world().resource::<Audio>().listener_coupling();
+    assert_eq!(
+        (coupling.vehicle, coupling.contact),
+        (None, ListenerContact::None)
+    );
+    app.insert_resource(AudioListenerFollow::ActiveCamera);
+    app.update();
+    assert_eq!(first_listener(&app), Some((Some(ears), Vec3::ZERO)));
+    assert_eq!(app.world().resource::<Audio>().listener_coupling(), &seat);
+}

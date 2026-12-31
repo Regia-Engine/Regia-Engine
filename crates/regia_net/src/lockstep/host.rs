@@ -842,6 +842,12 @@ impl<G: NetGame> LockstepHost<G> {
         self.matrix_dirty = true;
     }
 
+    /// The pause events the ledger at the frame log's base holds.
+    #[cfg(test)]
+    pub(crate) fn pause_base_events(&self) -> usize {
+        self.pause_base.clone().map_or(0, |mut p| p.drain_events().len())
+    }
+
     /// The migration roster this host shares, when it shares one.
     pub fn migration_roster(&self) -> Option<&MigrationRoster> {
         self.roster.as_ref()
@@ -1088,15 +1094,17 @@ impl<G: NetGame> LockstepHost<G> {
                 .any(|c| c.seat == seat && c.kind == MembershipKind::Join);
         let next_tick = self.next_tick;
         // A seat id the game did not resume and that is not a member goes to a new player.
-        if !member && !self.resumed.contains(&seat) {
+        let new_player = !member && !self.resumed.contains(&seat);
+        if new_player {
+            self.hand_over(seat);
             self.new_occupant(seat);
         }
         self.resumed.remove(&seat);
         // Per-connection state starts again (the seat may be a new process whose datagram
-        // sequence starts at 0); the counters of the seat carry over.
+        // sequence starts at 0); the counters of the seat carry over, unless a new player takes it.
         let mut hs = HostSeat::new(next_tick, self.tick_us);
         hs.joining = !member;
-        if let Some(old) = self.seats.remove(&seat) {
+        if let Some(old) = self.seats.remove(&seat).filter(|_| !new_player) {
             hs.out_seq = old.out_seq;
             hs.missing = old.missing;
             hs.too_far = old.too_far;
@@ -1323,6 +1331,18 @@ impl<G: NetGame> LockstepHost<G> {
             leave_tick,
             payloads,
         });
+    }
+
+    /// Whether `seat` is a player of the match: listed, or listed from the next frame on, with no
+    /// leave agreed or waiting.
+    pub(crate) fn is_player(&self, seat: SeatId) -> bool {
+        self.rejoin.contains(&seat)
+            || self
+                .pending
+                .iter()
+                .rev()
+                .find(|c| c.seat == seat)
+                .map_or(self.members.contains(&seat), |c| c.kind == MembershipKind::Join)
     }
 
     /// Stops listing `seat` from the next frame built on; every seat sees the leave on that tick.
@@ -1648,7 +1668,8 @@ impl<G: NetGame> LockstepHost<G> {
 
     /// A seat's pause record (spec 124 § 8.1): a control input is queued for the next frame with
     /// the issuer taken from the seat's link, never from the record; a policy hash that is not the
-    /// host's refuses the seat (`pause_policy_mismatch`).
+    /// host's refuses the seat (`pause_policy_mismatch`). An input only a host may issue is refused
+    /// here (`pause_no_right`) and never reaches a frame.
     fn on_pause_record(&mut self, seat: SeatId, record: &ControlRecord) {
         let Ok(decoded) = lpause::decode_record(record) else {
             self.rejected += 1;
@@ -1658,6 +1679,12 @@ impl<G: NetGame> LockstepHost<G> {
             PauseRecord::Ctl(issued) => {
                 if self.pause.is_none() {
                     self.refuse_pause(seat, issued.sequence, "pause_policy_off");
+                    return;
+                }
+                if !lpause::rate_charged(&issued.ctl) {
+                    // A host-only table: the ledger refuses it from a seat, and outside the token
+                    // bucket it would take a frame slot from a real input every time.
+                    self.refuse_pause(seat, issued.sequence, "pause_no_right");
                     return;
                 }
                 let issued = IssuedCtl::seat(seat.0, issued.sequence, issued.ctl);
@@ -2308,6 +2335,8 @@ impl<G: NetGame> LockstepHost<G> {
                 }
                 if let Some(pause) = &mut self.pause_base {
                     pause.on_frame(old.tick, &old.frame.membership, &old.frame.control);
+                    // The host's live ledger raised these already.
+                    pause.drain_events();
                 }
             }
         }
@@ -3116,7 +3145,7 @@ pub(crate) fn held_input<I: NetCodec>(
 }
 
 /// The frame a decoded body steps, as a seat hands it out: `state` is the delta base after it.
-fn frame_of<G: NetGame>(
+pub(super) fn frame_of<G: NetGame>(
     raw: &RawFrame,
     state: &FrameState,
     config: &LockstepConfig,

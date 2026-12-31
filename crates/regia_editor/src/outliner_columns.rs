@@ -241,7 +241,7 @@ impl OutlinerViewState {
     /// set: [`save`](Self::save) then leaves the file alone.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        let mut state = match std::fs::read_to_string(path) {
+        let mut state = match regia_agent::confined_fs::read_to_string(path) {
             Ok(text) => ron::from_str::<Self>(&text).unwrap_or_else(|err| {
                 tracing::warn!(
                     target: "regia_editor",
@@ -682,7 +682,7 @@ pub fn tag_entities(
         };
         match command {
             Ok(mut command) => {
-                command.apply(world);
+                command.apply_or_unwind(world);
                 group.push(command);
                 changed.push(*entity);
             }
@@ -906,7 +906,7 @@ fn find_declaration(dir: &Path, decl: &str, budget: &mut usize) -> Option<Script
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > SCRIPT_SEARCH_BYTES) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = regia_agent::confined_fs::read_to_string(&path) else {
             continue;
         };
         let quoted = [format!("\"{decl}\""), format!("'{decl}'")];
@@ -973,7 +973,7 @@ pub fn script_declaration(world: &World, entity: Entity) -> Result<ScriptSource,
         .unwrap_or_default();
     dirs.sort();
     for dir in dirs {
-        let id = std::fs::read_to_string(dir.join(regia_script_lua::LUAMOD_FILE))
+        let id = regia_agent::confined_fs::read_to_string(dir.join(regia_script_lua::LUAMOD_FILE))
             .ok()
             .and_then(|text| regia_script_lua::LuaModManifest::parse(&text).ok())
             .map(|manifest| manifest.id);
@@ -1163,7 +1163,7 @@ pub fn set_unique_name(world: &mut World, entity: Entity, unique: bool) -> Resul
                 .map_err(|_| "unique_name_unregistered")?,
         )
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(command);
@@ -1286,8 +1286,7 @@ pub fn enforce_unique_names(world: &mut World) -> Vec<(Entity, String)> {
             match SetProperty::capture(world, *entity, "Name", "", Box::new(Name::new(fresh.clone()))) {
                 Ok(mut command) => {
                     command.coalesce = false;
-                    crate::command::EditorCommand::apply(&mut command, world);
-                    group.push(Box::new(command));
+                    crate::command::apply_next(world, &mut group.commands, Box::new(command));
                 }
                 Err(err) => tracing::warn!(target: "regia_editor", "unique name: {err}"),
             }
@@ -1321,7 +1320,7 @@ pub fn header(ui: &mut egui::Ui, world: &mut World) {
     let columns = state.columns(tree);
     let has_pins = !state.pinned.is_empty();
     let mut next = columns.clone();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.menu_button(tr!("ed-outliner-columns-columns", "Columns"), |ui| {
             for column in Column::ALL {
                 let mut shown = next.shows(column);
@@ -1601,7 +1600,18 @@ pub fn sort_tree_by_creation(world: &World, nodes: &mut [crate::outliner::Hierar
     }
 }
 
-/// Guids of `level` members that have no [`CreationOrdinal`] yet.
+/// Whether `entity` was loaded with a [`CreationOrdinal`] that could not be read and is kept as text.
+fn has_unreadable_ordinal(world: &World, entity: Entity) -> bool {
+    world
+        .get::<regia_scene::spawn::UnregisteredComponents>(entity)
+        .is_some_and(|kept| {
+            kept.0.keys().any(|key| {
+                regia_core::brand::current_type_path(key) == std::any::type_name::<CreationOrdinal>()
+            })
+        })
+}
+
+/// Guids of `level` members that need a new [`CreationOrdinal`].
 ///
 /// [`stamp_creation_ordinals`] inserts one on each of these. A tracked directory save
 /// captures its dirty set before that stamp, so the caller adds these guids or the new
@@ -1612,9 +1622,14 @@ pub(crate) fn guids_missing_creation_ordinal(
 ) -> BTreeSet<regia_core::id::Guid> {
     let member = LevelMember::from_level(level);
     let mut guids = BTreeSet::new();
-    let mut query = world.query::<(&LevelMember, Option<&CreationOrdinal>, Option<&EntityGuid>)>();
-    for (of, ordinal, guid) in query.iter(world) {
-        if *of != member || ordinal.is_some() {
+    let mut query = world.query::<(
+        Entity,
+        &LevelMember,
+        Option<&CreationOrdinal>,
+        Option<&EntityGuid>,
+    )>();
+    for (entity, of, ordinal, guid) in query.iter(world) {
+        if *of != member || ordinal.is_some() || has_unreadable_ordinal(world, entity) {
             continue;
         }
         if let Some(guid) = guid {
@@ -1626,7 +1641,7 @@ pub(crate) fn guids_missing_creation_ordinal(
 
 /// Gives every entity of `level` that has no [`CreationOrdinal`] the next one after the level's
 /// highest, in [`creation_key`] order, so a save keeps the creation-order sort. Entities that
-/// already have one keep it. Returns how many were stamped.
+/// already have one, or one kept as unreadable text, keep it. Returns how many were stamped.
 pub fn stamp_creation_ordinals(world: &mut World, level: LevelId) -> usize {
     let member = LevelMember::from_level(level);
     let mut next = 0u64;
@@ -1638,6 +1653,7 @@ pub fn stamp_creation_ordinals(world: &mut World, level: LevelId) -> usize {
         }
         match ordinal {
             Some(ordinal) => next = next.max(ordinal.0.saturating_add(1)),
+            None if has_unreadable_ordinal(world, entity) => {}
             None => unstamped.push(entity),
         }
     }
@@ -1683,8 +1699,10 @@ pub fn row_menu(ui: &mut egui::Ui, world: &World, entity: Entity, targets: &[Ent
             "Add tag to selection…"
         ),
         |ui| {
-            let field = ui
-                .add(egui::TextEdit::singleline(&mut draft).hint_text(tr!("ed-outliner-columns-tag", "tag")));
+            let field = ui.add(
+                crate::controls::floor_singleline(ui, &mut draft)
+                    .hint_text(tr!("ed-outliner-columns-tag", "tag")),
+            );
             let field = crate::a11y_audit::name(
                 field,
                 egui::WidgetType::TextEdit,
@@ -3439,5 +3457,42 @@ mod tests {
             0,
             "a second save stamps nothing"
         );
+    }
+
+    /// `editor.outliner_rename` keeps the unique-name rule the inline rename keeps.
+    #[test]
+    fn the_agent_rename_refuses_a_taken_unique_name() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let door = world.spawn(regia_scene::prelude::Name::new("Door")).id();
+        let gate = world.spawn(regia_scene::prelude::Name::new("Gate")).id();
+        crate::agent_ext::install(&mut world);
+        world.entity_mut(door).insert(UniqueName);
+        world.entity_mut(gate).insert(UniqueName);
+        let (_, handler) = world
+            .resource::<regia_agent::extension::AgentExtension>()
+            .method("editor.outliner_rename")
+            .expect("registered");
+        let rename = |world: &mut World, name: &str| {
+            handler(
+                world,
+                &serde_json::json!({ "entity": gate.to_bits(), "name": name }),
+            )
+        };
+        let name = |world: &World| {
+            world
+                .get::<regia_scene::prelude::Name>(gate)
+                .expect("name")
+                .as_str()
+                .to_owned()
+        };
+        let error = rename(&mut world, "Door").expect_err("another marked entity has it");
+        assert_eq!(
+            error.data.as_ref().and_then(|d| d["outliner_error"].as_str()),
+            Some("unique_name_taken"),
+            "{error:?}"
+        );
+        assert_eq!(name(&world), "Gate");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
     }
 }

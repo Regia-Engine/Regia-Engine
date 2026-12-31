@@ -17,7 +17,19 @@
             version: 3,
             file: "v3.ron",
             origin: "handwritten from crates/regia_input/src/rebind.rs at the v3 bump (InputOverrides::to_ron shape)",
-            exercises: "the current version: a gamepad-slot override bound to the gyro source (GamepadGyro(space: Local)) with a Scale sensitivity and a Chord gate",
+            exercises: "v3: a gamepad-slot override bound to the gyro source (GamepadGyro(space: Local)) with a Scale sensitivity and a Chord gate",
+        ),
+        (
+            version: 4,
+            file: "v4.ron",
+            origin: "handwritten from InputOverrides at the v4 bump (MouseWheel binding)",
+            exercises: "the current version: a button binding on MouseWheel(axis: Y, direction: Positive)",
+        ),
+        (
+            version: 4,
+            file: "v4-raw.ron",
+            origin: "handwritten from InputOverrides, folded into the unreleased v4 (GamepadAxis Raw binding)",
+            exercises: "the raw joystick elements of v4: an axis binding on GamepadAxis(Raw(35))",
         ),
     ],
 )

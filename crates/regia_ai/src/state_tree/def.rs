@@ -25,6 +25,10 @@ pub const STATE_TREE_MIN_FORMAT_VERSION: u32 = 1;
 /// How deep `includes` may nest (a tree including a tree including a tree...).
 pub const MAX_INCLUDE_DEPTH: usize = 4;
 
+/// The most includes one definition expands, counted at every level: an include that fans out is
+/// read once per use, so the depth alone would let a few files expand to millions.
+pub(crate) const MAX_INCLUDES: usize = 1024;
+
 /// A literal a state writes to the blackboard when it becomes active (`StateDef::enter_set`).
 /// Vector and entity values are not authorable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,7 +60,9 @@ impl Literal {
 pub enum ContextBinding {
     /// Copy the current value of another blackboard key.
     Blackboard(String),
-    /// Read a reflected field on the owner entity (component type name and field path).
+    /// Read a reflected field on the owner entity (component type name and field path): a boolean,
+    /// a number, a string, a `Vec3` or an entity. A binding that finds no such value leaves its key
+    /// alone.
     OwnerField {
         /// Component type name or path on the owner entity.
         component: String,
@@ -724,16 +730,18 @@ impl StateTreeDef {
     /// `includes` list emptied. `load` maps a project-relative path to RON text. The included
     /// tree's own `seed`, `state_key`, `ambient` and `description` are ignored; its `format_version`
     /// must be 1 or 2. Fails with `IncludeMissing`, `IncludeCycle` or `IncludeDepth`
-    /// ([`MAX_INCLUDE_DEPTH`]).
+    /// ([`MAX_INCLUDE_DEPTH`]), and more than 1,024 includes in all are refused as
+    /// [`StateTreeError::Parse`].
     pub fn expand_includes(&self, load: &dyn Fn(&str) -> Option<String>) -> Result<Self, StateTreeError> {
         let mut stack = Vec::new();
-        self.expand_inner(load, &mut stack)
+        self.expand_inner(load, &mut stack, &mut 0)
     }
 
     fn expand_inner(
         &self,
         load: &dyn Fn(&str) -> Option<String>,
         stack: &mut Vec<String>,
+        expanded: &mut usize,
     ) -> Result<Self, StateTreeError> {
         let mut out = self.clone();
         out.includes.clear();
@@ -744,13 +752,19 @@ impl StateTreeDef {
             if stack.len() >= MAX_INCLUDE_DEPTH {
                 return Err(StateTreeError::IncludeDepth);
             }
+            if *expanded >= MAX_INCLUDES {
+                return Err(StateTreeError::Parse(format!(
+                    "the includes expand to more than {MAX_INCLUDES} files"
+                )));
+            }
+            *expanded += 1;
             let text =
                 load(&include.path).ok_or_else(|| StateTreeError::IncludeMissing(include.path.clone()))?;
             let inner = Self::from_ron(&text)?;
             stack.push(include.path.clone());
-            let expanded = inner.expand_inner(load, stack);
+            let merged = inner.expand_inner(load, stack, expanded);
             stack.pop();
-            out.states.extend(prefixed(expanded?, &include.prefix).states);
+            out.states.extend(prefixed(merged?, &include.prefix).states);
             if out.states.len() > MAX_STATES {
                 return Err(StateTreeError::TooManyStates(out.states.len()));
             }

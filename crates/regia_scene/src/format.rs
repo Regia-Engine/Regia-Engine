@@ -300,6 +300,15 @@ impl SceneFile {
     /// record is parsed on its own (see `text_split` for why one whole-document `ron` parse is
     /// quadratic). Error positions refer to the whole text either way.
     pub fn from_ron_str(text: &str) -> Result<Self, SceneFormatError> {
+        let file = Self::from_ron_str_unvalidated(text)?;
+        file.validate()?;
+        Ok(file)
+    }
+
+    /// [`Self::from_ron_str`] without the final validation, for a level whose other records sit in
+    /// layer files: a parent link may lead into one, so only the assembled level can be checked. The
+    /// caller validates it.
+    pub fn from_ron_str_unvalidated(text: &str) -> Result<Self, SceneFormatError> {
         let _span = tracing::info_span!("scene_from_ron_str", bytes = text.len()).entered();
         let split = {
             let _span = tracing::info_span!("scene_text_split").entered();
@@ -328,7 +337,7 @@ impl SceneFile {
                 ron::from_str(text)?
             }
         };
-        file.finish_load()?;
+        file.normalize_and_migrate()?;
         Ok(file)
     }
 
@@ -441,6 +450,19 @@ impl SceneFile {
             }
             parents.insert(entity.guid, entity.parent);
         }
+        // Added children first, all of them: a record may hang under one, wherever in the file the
+        // record of its instance is.
+        for entity in &self.entities {
+            if let Some(instance) = &entity.prefab_instance {
+                validate_instance_targets(instance, entity.guid)?;
+                validate_added_children(&instance.added_children, &mut by_guid, 0)?;
+            }
+        }
+        for entity in &self.entities {
+            if let Some(instance) = &entity.prefab_instance {
+                note_added_parents(&instance.added_children, entity.guid, &by_guid, &mut parents);
+            }
+        }
         // Entities whose ancestor chain is known to end at a root (each is walked once).
         let mut acyclic: HashSet<Guid> = HashSet::with_capacity(self.entities.len());
 
@@ -476,10 +498,6 @@ impl SceneFile {
                     cursor = next;
                 }
                 acyclic.extend(chain);
-            }
-            if let Some(instance) = &entity.prefab_instance {
-                validate_instance_targets(instance, entity.guid)?;
-                validate_added_children(&instance.added_children, &mut by_guid, 0)?;
             }
         }
         Ok(())
@@ -531,6 +549,25 @@ pub(crate) fn validate_added_children(
         }
     }
     Ok(())
+}
+
+/// Records what each added child hangs under, for the cycle check. A child whose parent is not a
+/// record of this file sits in the prefab of the instance, so its chain goes on at that instance.
+///
+/// Call after [`validate_added_children`] accepted the children: it bounds the depth.
+fn note_added_parents(
+    children: &[SceneEntity],
+    owner: Guid,
+    by_guid: &BTreeSet<Guid>,
+    parents: &mut HashMap<Guid, Option<Guid>>,
+) {
+    for child in children {
+        let parent = child.parent.filter(|parent| by_guid.contains(parent));
+        parents.insert(child.guid, Some(parent.unwrap_or(owner)));
+        if let Some(instance) = &child.prefab_instance {
+            note_added_parents(&instance.added_children, child.guid, by_guid, parents);
+        }
+    }
 }
 
 /// Checks that override/add/remove targets in an instance record are non-nil and distinct-ish
@@ -684,6 +721,13 @@ pub(crate) mod bounded_children {
 
     thread_local! {
         /// `added_children` lists being read on this thread right now (outermost = 1).
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static DEPTH: Cell<u32> = const { Cell::new(0) };
     }
 
@@ -1918,6 +1962,49 @@ SceneFile(
             });
         }
         assert!(lasso.validate().is_err(), "2 -> 3 -> 4 -> 2");
+    }
+
+    /// An added child hangs under its instance, so an instance below its own added child is a
+    /// cycle, also through the prefab and across two instances.
+    #[test]
+    fn validate_finds_a_cycle_through_added_children() {
+        let id = |n: u128| Guid::from_u128(n);
+        let record = |guid: u128, parent: Option<u128>, child: Option<(u128, Option<u128>)>| {
+            let instance = child.map(|(guid, parent)| {
+                let mut instance = PrefabInstanceData::plain(SceneAssetRef(Guid::new_random()));
+                instance.added_children = vec![SceneEntity {
+                    guid: id(guid),
+                    parent: parent.map(id),
+                    ..SceneEntity::default()
+                }];
+                instance
+            });
+            SceneEntity {
+                guid: id(guid),
+                parent: parent.map(id),
+                prefab_instance: instance,
+                ..SceneEntity::default()
+            }
+        };
+        let validate = |entities: Vec<SceneEntity>| {
+            let mut file = SceneFile::new();
+            file.entities = entities;
+            file.validate()
+        };
+        let own = validate(vec![record(1, Some(2), Some((2, None)))]);
+        assert!(own.is_err(), "1 under its own added child 2");
+        let local = validate(vec![record(1, Some(2), Some((2, Some(99))))]);
+        assert!(local.is_err(), "2 under an entity of the prefab of 1");
+        let crossed = validate(vec![
+            record(1, Some(4), Some((2, None))),
+            record(3, Some(2), Some((4, None))),
+        ]);
+        assert!(crossed.is_err(), "1 -> 4 -> 3 -> 2 -> 1");
+        validate(vec![
+            record(1, None, Some((2, None))),
+            record(3, Some(2), Some((4, None))),
+        ])
+        .expect("an instance under the added child of another one");
     }
 
     /// ADR-2411: a v11 level migrates to v12 naming no terrain, so it re-saves byte for byte as

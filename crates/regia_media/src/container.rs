@@ -91,6 +91,9 @@ const MAX_LACED: usize = 256;
 /// (ADR-7563).
 pub const MIN_DECLARED_DURATION_NS: u64 = 1_000_000;
 
+/// Highest audio sample rate accepted, from a track header or a codec's own header.
+pub(crate) const MAX_AUDIO_SAMPLE_RATE: u32 = 768_000;
+
 /// Container family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -955,6 +958,10 @@ fn read_laced(c: &mut Cursor<'_>, lacing: u8) -> Result<Vec<Vec<u8>>, MediaError
     if count > MAX_LACED {
         return Err(MediaError::invalid("too many laced frames"));
     }
+    if count == 1 {
+        // The last frame's size is never written, so a lace of one frame has none (RFC 9559 § 10.3).
+        return Ok(vec![c.take(c.remaining())?.to_vec()]);
+    }
     let mut sizes = Vec::with_capacity(count);
     match lacing {
         1 => {
@@ -1148,7 +1155,10 @@ fn parse_audio(data: &[u8]) -> Result<AudioParams, MediaError> {
             _ => {}
         }
     }
-    if !(a.sample_rate.is_finite() && a.sample_rate > 0.0 && a.sample_rate <= 768_000.0) {
+    if !(a.sample_rate.is_finite()
+        && a.sample_rate > 0.0
+        && a.sample_rate <= f64::from(MAX_AUDIO_SAMPLE_RATE))
+    {
         return Err(MediaError::invalid("audio sample rate out of range"));
     }
     if a.channels == 0 || a.channels > MAX_AUDIO_CHANNELS {

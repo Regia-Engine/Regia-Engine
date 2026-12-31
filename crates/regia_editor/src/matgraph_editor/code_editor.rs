@@ -546,7 +546,7 @@ fn declaration_ui(
     let mut remove_input = None;
     for (i, input) in new_inputs.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            let field = ui.add(egui::TextEdit::singleline(&mut input.name).desired_width(90.0));
+            let field = ui.add(crate::controls::floor_singleline(ui, &mut input.name).desired_width(90.0));
             crate::a11y_audit::name(
                 field.clone(),
                 egui::WidgetType::TextEdit,
@@ -822,7 +822,7 @@ pub fn code_editor_ui(
     if st.find_open {
         ui.horizontal(|ui| {
             let field = ui.add(
-                egui::TextEdit::singleline(&mut st.find)
+                crate::controls::floor_singleline(ui, &mut st.find)
                     .id(find_id)
                     .hint_text(tr!("ed-matgraph-editor-find", "Find"))
                     .desired_width(140.0),
@@ -952,7 +952,7 @@ pub fn code_editor_ui(
                 ui.weak(crate::os_input::host_text("Complete (Ctrl+Space):"));
                 for word in &list {
                     if ui
-                        .small_button(word)
+                        .add(crate::controls::floor_button(ui, word))
                         .on_hover_text(tr!(
                             "ed-matgraph-editor-insert",
                             "Insert `{ $word }`",

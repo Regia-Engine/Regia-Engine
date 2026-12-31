@@ -659,3 +659,51 @@ fn policy_rejects_bad_identity_and_a_missing_file_is_the_engine_default() {
     assert_eq!(resolved.geometry.max_triangles, 2_000_000);
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
+
+/// A project `.gltf` is linted beside the buffer file it names; without the project, or when the
+/// caller's bytes are not the file's, only the bytes are read.
+#[test]
+fn a_gltf_with_an_external_buffer_is_read_from_its_project() {
+    let root = regia_test_utils::unique_temp_dir("source-lint-external-buffer");
+    std::fs::create_dir_all(root.join("assets")).expect("assets");
+    let positions: Vec<u8> = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let gltf = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"box","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],"buffers":[{"uri":"box.bin","byteLength":36}]}"#;
+    std::fs::write(root.join("assets/box.gltf"), gltf).expect("gltf");
+    std::fs::write(root.join("assets/box.bin"), positions).expect("bin");
+    let support = |project: Option<&std::path::Path>, text: &str| {
+        let report = regia_asset_pipeline::source_lint::produce_in(
+            project,
+            &[regia_asset_pipeline::source_lint::SourceDocument {
+                path: "assets/box.gltf",
+                bytes: text.as_bytes(),
+            }],
+            &regia_asset_pipeline::source_lint::SourceLintPolicy::engine_defaults(),
+            "default",
+            &regia_asset_pipeline::source_lint::ProduceLimits::default(),
+            &|| false,
+        )
+        .expect("produce");
+        (
+            report.sources[0].support,
+            report.metric("assets/box.gltf", "triangles"),
+        )
+    };
+    use regia_asset_pipeline::source_lint::SupportStatus;
+    let (status, triangles) = support(Some(&root), gltf);
+    assert_eq!(status, SupportStatus::Supported);
+    assert_eq!(triangles.value, Some(1));
+    assert_eq!(support(None, gltf).0, SupportStatus::Unsupported);
+    assert_eq!(
+        support(Some(&root), &format!("{gltf} ")).0,
+        SupportStatus::Unsupported,
+        "other bytes than the file's are not linted as the file"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

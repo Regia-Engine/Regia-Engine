@@ -2,7 +2,7 @@
 
 //! The baked tunnel file (`partner-tunnels/1`), its loader and the mouth checks against a map package.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::compat::layout::{MouthHole, SampledLayout, TunnelLayout};
@@ -582,11 +582,10 @@ fn flag_duplicate_ids<'a>(
     ids: impl Iterator<Item = &'a str>,
     issues: &mut Vec<MapIssue>,
 ) {
-    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for id in ids {
         *seen.entry(id).or_insert(0) += 1;
     }
-    // det-scan: allow(hash_iteration): validation issues only, never sim state; the issue order follows the map (ADR-8050)
     for (id, count) in seen {
         if count > 1 {
             issues.push(MapIssue::new(
@@ -692,5 +691,165 @@ pub fn load_tunnels<T>(
     match (load_tunnels_file(root, map_id), terrain) {
         (Some(file), Some(terrain)) => Some(from_baked(&file, terrain)),
         _ => for_map(map_id, terrain),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compat::layout::{
+        Junction, LAYOUT_VERSION, Opening, Passage, PassageKind, SAMPLE_STEP_M, TunnelLayout,
+    };
+    use crate::compat::sampler::HeightGrid;
+
+    fn sample_passage(id: &str, z: f32) -> Passage {
+        Passage {
+            id: id.into(),
+            kind: PassageKind::Tube,
+            width_m: 10.0,
+            ceiling_m: 6.0,
+            points: vec![[-10.0, -8.0, z], [10.0, -8.0, z]],
+        }
+    }
+
+    fn map_with_duplicates(
+        passage_ids: &[&str],
+        opening_ids: &[&str],
+        junction_ids: &[&str],
+    ) -> MouthCheckMap {
+        let terrain =
+            TerrainSampler::new(HeightGrid::square(4, vec![0; 16]).expect("grid"), 128.0).with_zero_counts(0);
+        let passages: Vec<Passage> = passage_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| sample_passage(id, i as f32 * 2.0))
+            .collect();
+        let openings: Vec<Opening> = opening_ids
+            .iter()
+            .map(|id| Opening {
+                id: (*id).into(),
+                kind: "portal".into(),
+                ramp: "zeta".into(),
+                top: [0.0, 0.0, 0.0],
+            })
+            .collect();
+        let junctions: Vec<Junction> = junction_ids
+            .iter()
+            .map(|id| Junction {
+                id: (*id).into(),
+                at: [0.0, -8.0, 0.0],
+                passages: vec!["zeta".into(), "alpha".into()],
+            })
+            .collect();
+        let layout = TunnelLayout {
+            map_id: "dup_test".into(),
+            version: LAYOUT_VERSION,
+            sample_step_m: SAMPLE_STEP_M,
+            passages,
+            openings,
+            junctions,
+            crawlways: Vec::new(),
+        };
+        let sampled = layout.sample(Some(&terrain));
+        MouthCheckMap {
+            map_id: "dup_test".into(),
+            layout: MouthCheckLayout::default(),
+            terrain,
+            tunnels: Some(TunnelsFile {
+                layout,
+                sampled,
+                holes: None,
+                triangle_count: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn kib_nav_request_layers_duplicate_ids_are_ordered_deterministically() {
+        let map_a = map_with_duplicates(
+            &["zeta", "alpha", "mid", "zeta", "alpha", "mid", "unique"],
+            &["op_z", "op_a", "op_z", "op_a"],
+            &["j_c", "j_b", "j_a", "j_c", "j_a", "j_b"],
+        );
+        let map_b = map_with_duplicates(
+            &["unique", "mid", "zeta", "alpha", "mid", "alpha", "zeta"],
+            &["op_a", "op_z", "op_a", "op_z"],
+            &["j_a", "j_c", "j_b", "j_b", "j_a", "j_c"],
+        );
+        let unique_ids = |map: &MouthCheckMap| -> Vec<String> {
+            tunnel_mouth_issues(map)
+                .into_iter()
+                .filter(|issue| issue.check == "unique_id")
+                .map(|issue| issue.object_id)
+                .collect()
+        };
+        let want = vec![
+            "alpha".to_string(),
+            "mid".to_string(),
+            "zeta".to_string(),
+            "op_a".to_string(),
+            "op_z".to_string(),
+            "j_a".to_string(),
+            "j_b".to_string(),
+            "j_c".to_string(),
+        ];
+        assert_eq!(unique_ids(&map_a), want);
+        assert_eq!(unique_ids(&map_b), want);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR-16508: test thread verifies deterministic unique_id issue ordering across threads"
+    )]
+    fn kib_nav_request_layers_duplicate_ids_match_across_threads() {
+        let map = map_with_duplicates(
+            &[
+                "delta", "beta", "gamma", "alpha", "delta", "beta", "gamma", "alpha",
+            ],
+            &["m2", "m1", "m2", "m1"],
+            &["j2", "j1", "j2", "j1"],
+        );
+        let here = tunnel_mouth_issues(&map);
+        let there = std::thread::spawn(move || tunnel_mouth_issues(&map))
+            .join()
+            .expect("join");
+        assert_eq!(here, there);
+    }
+
+    /// Issue order follows the ids, not the input order, across every id group at once: passages,
+    /// then openings, then junctions, each ascending.
+    #[test]
+    fn kib_nav_request_layers_tunnel_mouth_issues_are_ordered_deterministically() {
+        let ids =
+            |prefix: &str, n: usize| -> Vec<String> { (0..n).map(|i| format!("{prefix}_{i:02}")).collect() };
+        let (passages, openings, junctions) = (ids("passage", 16), ids("opening", 10), ids("junction", 10));
+        let issues = |reverse: bool| -> Vec<MapIssue> {
+            let twice = |ids: &[String]| -> Vec<String> {
+                let mut out: Vec<String> = ids.iter().flat_map(|id| [id.clone(), id.clone()]).collect();
+                if reverse {
+                    out.reverse();
+                }
+                out
+            };
+            let (p, o, j) = (twice(&passages), twice(&openings), twice(&junctions));
+            let p: Vec<&str> = p.iter().map(String::as_str).collect();
+            let o: Vec<&str> = o.iter().map(String::as_str).collect();
+            let j: Vec<&str> = j.iter().map(String::as_str).collect();
+            tunnel_mouth_issues(&map_with_duplicates(&p, &o, &j))
+                .into_iter()
+                .filter(|issue| issue.check == "unique_id")
+                .collect()
+        };
+        let forward = issues(false);
+        assert_eq!(forward, issues(true), "issue order must not follow input order");
+        let got: Vec<&str> = forward.iter().map(|issue| issue.object_id.as_str()).collect();
+        let want: Vec<&str> = passages
+            .iter()
+            .chain(&openings)
+            .chain(&junctions)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(got, want);
     }
 }

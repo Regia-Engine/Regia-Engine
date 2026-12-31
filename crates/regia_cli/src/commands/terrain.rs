@@ -20,6 +20,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+use regia_asset_pipeline::terrain_mesh_layers::{project_voxel_cap, voxfield_output};
 use regia_world_geom::GroundMode;
 use regia_world_geom::TerrainBakeReport;
 use regia_world_geom::compat::sampler::{HeightGrid, TerrainSampler};
@@ -383,6 +384,12 @@ pub struct CookSummary {
     pub vis_portals: Vec<regia_world_geom::cook::VisPortalReport>,
     /// Every spec 121 § 10 check (`terrain.bake_report`).
     pub bake_report: TerrainBakeReport,
+    /// `<map>.voxfield` written beside the cooked file; absent on a map without voxel volumes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voxfield: Option<PathBuf>,
+    /// The voxel volumes, in document order; absent on a map without one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub voxel_volumes: Vec<regia_world_geom::voxel_cook::VoxelVolumeReport>,
 }
 
 /// `regia terrain overview-bake`.
@@ -574,6 +581,12 @@ pub fn run(command: &TerrainCommand) -> Result<()> {
                         l.id, l.triangles, l.render_triangles, l.sections
                     );
                 }
+                for v in &summary.voxel_volumes {
+                    println!(
+                        "voxel volume {}: {}x{}x{} bricks of {} mm voxels, ring step {} um",
+                        v.id, v.bricks[0], v.bricks[1], v.bricks[2], v.voxel_mm, v.ring_step_um
+                    );
+                }
                 println!(
                     "{} sections, {} portals",
                     summary.sections.len(),
@@ -691,6 +704,15 @@ fn digest_file(path: &Path) -> Result<String, regia_world_geom::overview::Overvi
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
+/// Whether `id`, which a downloaded description may choose, names one file in a folder on every
+/// platform: no separator, drive or stream colon, control character or dot folder.
+fn is_file_stem(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && !id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
 /// `import`: reads, converts and writes; returns what it wrote.
 ///
 /// # Errors
@@ -713,8 +735,12 @@ pub fn import(args: &ImportArgs) -> Result<ImportSummary> {
     let out = match &args.out {
         Some(out) => out.clone(),
         None => {
+            let map_id = &doc.layout.map_id;
+            if !is_file_stem(map_id) {
+                bail!("the map id {map_id:?} is no file name; name the output with --out");
+            }
             let dir = args.file.parent().unwrap_or_else(|| Path::new("."));
-            dir.join(format!("{}.passages.ron", doc.layout.map_id))
+            dir.join(format!("{map_id}.passages.ron"))
         }
     };
     let ron = match doc.to_ron() {
@@ -965,7 +991,23 @@ pub fn cook_layers(args: &TerrainCookArgs) -> Result<CookSummary> {
             Ok(provided) => provided,
             Err(e) => bail!("{}: {e} ({})", args.document.display(), e.code()),
         };
-    let mut out = match regia_world_geom::cook::cook_with_layers(
+    let path = match &args.out {
+        Some(p) => p.clone(),
+        None => {
+            let name = args.document.to_string_lossy();
+            PathBuf::from(
+                name.strip_suffix(".ron")
+                    .map_or_else(|| format!("{name}.cooked"), str::to_string),
+            )
+        }
+    };
+    let (cap, voxfield) = match project_voxel_cap(&document, &args.document)
+        .and_then(|cap| Ok((cap, voxfield_output(&document, &path)?)))
+    {
+        Ok(found) => found,
+        Err(e) => bail!("{}: {e} ({})", args.document.display(), e.code()),
+    };
+    let mut out = match regia_world_geom::cook::cook_with_voxel_cap(
         &CookInputs {
             document: &document,
             ground: &ground,
@@ -973,6 +1015,7 @@ pub fn cook_layers(args: &TerrainCookArgs) -> Result<CookSummary> {
             read_file: &read,
         },
         &provided,
+        cap,
     ) {
         Ok(out) => out,
         Err(e) => bail!("{}: {e} ({})", args.document.display(), e.code()),
@@ -985,16 +1028,9 @@ pub fn cook_layers(args: &TerrainCookArgs) -> Result<CookSummary> {
         Ok(hash) => hash,
         Err(e) => bail!("{e} ({})", e.code()),
     };
-    let path = match &args.out {
-        Some(p) => p.clone(),
-        None => {
-            let name = args.document.to_string_lossy();
-            PathBuf::from(
-                name.strip_suffix(".ron")
-                    .map_or_else(|| format!("{name}.cooked"), str::to_string),
-            )
-        }
-    };
+    if let (Some(path), Some(field)) = (&voxfield, &out.voxfield) {
+        write_atomic_bytes(path, field)?;
+    }
     write_atomic_bytes(&path, &bytes)?;
     let viscells = regia_render::viscells::viscells_ron_path(&args.document);
     write_atomic(&viscells, &out.viscells_ron)?;
@@ -1002,8 +1038,11 @@ pub fn cook_layers(args: &TerrainCookArgs) -> Result<CookSummary> {
     let portals = std::mem::take(&mut out.report.portals);
     let vis_cells = std::mem::take(&mut out.report.vis_cells);
     let vis_portals = std::mem::take(&mut out.report.vis_portals);
+    let voxel_volumes = std::mem::take(&mut out.report.voxels.volumes);
     let bake_report = out.bake_report;
     Ok(CookSummary {
+        voxfield,
+        voxel_volumes,
         out: path,
         sections,
         portals,
@@ -1060,7 +1099,11 @@ pub fn check_layers(args: &CheckLayersArgs) -> Result<()> {
             Ok(provided) => provided,
             Err(e) => bail!("{e} ({})", e.code()),
         };
-    match regia_world_geom::cook::cook_with_layers(
+    let cap = match project_voxel_cap(&document, &ron) {
+        Ok(cap) => cap,
+        Err(e) => bail!("{e} ({})", e.code()),
+    };
+    match regia_world_geom::cook::cook_with_voxel_cap(
         &CookInputs {
             document: &document,
             ground: &ground,
@@ -1068,6 +1111,7 @@ pub fn check_layers(args: &CheckLayersArgs) -> Result<()> {
             read_file: &read,
         },
         &provided,
+        cap,
     ) {
         Ok(out) => print_bake_report(args.json, &out.bake_report),
         Err(CookError::Checks(report)) => {
@@ -1264,7 +1308,8 @@ mod tests {
         })
         .expect_err("refused");
         assert!(err.to_string().contains("ground_invalid"), "{err}");
-        // A `Volume` layer needs the host's field, which the CLI has no way to take (ADR-10071).
+        // A `Volume` layer whose `sdf` is not a `.voxfield` path needs the host's field, which the CLI has no way to
+        // take (ADR-10071, ADR-13978).
         std::fs::write(
             &doc,
             "(version: 1, layers: [(id: \"a\", source: Volume(sdf: \"a\", iso: 0.0, cell_m: 0.5))])",
@@ -1378,6 +1423,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `regia terrain cook` writes `<map>.voxfield` beside the cooked file of a map with a voxel volume, and
+    /// `check-layers` ends with the code of a failed volume check.
+    #[test]
+    fn a_voxel_volume_cooks_a_field_and_its_checks_name_their_code() {
+        let dir = regia_test_utils::temp::unique_temp_dir("terrain-cook-voxels");
+        std::fs::write(
+            dir.join("demo.passages.ron"),
+            PassagesDocument::from_layout(layout()).to_ron().expect("to ron"),
+        )
+        .expect("write fixture");
+        let doc = dir.join("demo.meshlayers.ron");
+        // Ground at 40 m on 1 m cells; the volume lies beside the tube.
+        let write = |top_mm: i32| {
+            let text = format!(
+                "(version: 1, ground_tile_cells: 16, layers: [(id: \"tubes\", source: Passages(path: \"demo.passages.ron\"))], \
+                 voxel_volumes: [(id: \"quarry\", min_mm: (-12000, 24000, 16000), max_mm: (12000, {top_mm}, 48000))])"
+            );
+            std::fs::write(&doc, text).expect("write fixture");
+        };
+        let png = dir.join("demo.heightfield.png");
+        image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_fn(129, 129, |_, _| image::Luma([40 * 32]))
+            .save(&png)
+            .expect("write heightfield");
+        let relief = HeightfieldGroundArgs {
+            heightfield: Some(png),
+            height_scale_m: 65535.0 / 32.0,
+            height_offset_m: 0.0,
+        };
+        let check = || {
+            run(&TerrainCommand::CheckLayers(CheckLayersArgs {
+                map: doc.clone(),
+                ground_y: 0.0,
+                width_m: 128.0,
+                relief: relief.clone(),
+                json: false,
+            }))
+        };
+        write(44_000);
+        check().expect("the volume passes its checks");
+        let summary = cook_layers(&TerrainCookArgs {
+            document: doc.clone(),
+            ground_y: 0.0,
+            width_m: 128.0,
+            relief: relief.clone(),
+            out: None,
+            json: true,
+        })
+        .expect("cook with a volume");
+        assert_eq!(summary.voxfield, Some(dir.join("demo.voxfield")));
+        assert_eq!(summary.voxel_volumes.len(), 1);
+        assert_eq!(summary.voxel_volumes[0].id, "quarry");
+        assert!(dir.join("demo.voxfield").is_file());
+        // The box now ends under the ground.
+        write(36_000);
+        let err = check().expect_err("refused");
+        assert!(err.to_string().contains("voxel_ground_outside_box"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_v2_description_imports_as_a_regia_authored_file() {
         let dir = regia_test_utils::temp::unique_temp_dir("terrain-passages-v2");
@@ -1419,6 +1523,41 @@ mod tests {
         })
         .expect_err("refused");
         assert!(err.to_string().contains("tunnel_description_invalid"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `--out` the map id becomes a file name beside the input, so it must be one; with
+    /// `--out` it is only a label.
+    #[test]
+    fn a_map_id_that_is_a_path_never_names_the_output() {
+        let dir = regia_test_utils::temp::unique_temp_dir("terrain-passages-id");
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).expect("folder");
+        let input = inner.join("bore.json");
+        let desc = r#"{"passages": [{"id": "main", "kind": "shaft", "width_m": 22.0, "ceiling_m": 12.0,
+            "points": [[-60.0, -40.0, 0.0], [60.0, -38.0, 0.0]]}], "looks": {"floor_roughness": 0.7}}"#;
+        std::fs::write(&input, desc).expect("write fixture");
+        let args = |id: &str, out: Option<PathBuf>| ImportArgs {
+            file: input.clone(),
+            out,
+            map_id: Some(id.into()),
+            json: false,
+            meshlayers: None,
+            heightfield: None,
+            world_width_m: None,
+            height_scale_m: 2048.0,
+            height_offset_m: 0.0,
+        };
+        for id in ["../up", "a/b", "a\\b", "C:x", "..", ".", ""] {
+            let err = import(&args(id, None)).map(|s| s.out).expect_err(id);
+            assert!(err.to_string().contains("--out"), "{id:?}: {err}");
+        }
+        assert!(!dir.join("up.passages.ron").exists());
+        let out = dir.join("named.passages.ron");
+        import(&args("../up", Some(out.clone()))).expect("the output is named");
+        assert!(out.is_file());
+        import(&args("bore.v2 north", None)).expect("a plain name");
+        assert!(inner.join("bore.v2 north.passages.ron").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

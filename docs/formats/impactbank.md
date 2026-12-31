@@ -44,6 +44,8 @@ the voice budget. Every field except `format_version` is optional and takes the 
 | `bus` | Bus the sounds play on, not empty. Default `"World"`. |
 | `max_distance_m` | Range of the emitter, metres, > 0. Default 40. |
 
+The prefab component `regia_audio::impacts::ImpactSetRef` can name a key in `materials` independently of a collider's physics material. For per-kind resolution and a prefab example, see `book/agents/physics-audio.md` (ADR-15953).
+
 A set (`ImpactSet`): `impacts` (one-shot variants, at most 64, names not empty: `impactbank_sounds`), `scrape` and
 `roll` (`Some("sound")` or `None`), `breaks` (one-shots for destruction; empty uses `impacts`), `volume_db`
 (−60..=12, default 0), `pitch` (0.25..=4, default 1), `pitch_jitter` (0..=0.5, default 0.05) and `volume_jitter_db`

@@ -389,3 +389,55 @@ fn the_built_in_effects_validate_and_register() {
     }
     assert!(vehicle_effect("explosion").is_none());
 }
+
+/// A wheel that turns up far away between two steps (a respawn, a teleport) starts a new mark there; no mark runs
+/// across the map, and no distance makes the step endless.
+#[test]
+fn a_teleported_wheel_starts_a_new_mark() {
+    for jump in [1_000.0, 1.0e7, 1.0e30] {
+        let mut fx = VehicleFx::new(config(QualityTier::High));
+        let mut out = Vec::new();
+        let mut step = |fx: &mut VehicleFx, x: f32| {
+            let s = sample(1, Vec3::new(x, 0.0, 0.0), Vec3::X, 20.0, WheelSurface::Dirt);
+            fx.step(DT, &[s], &mut out);
+            out[0].new_stamps
+        };
+        step(&mut fx, 0.0);
+        assert_eq!(step(&mut fx, 1.0), 1, "the mark begins");
+        // A fast wheel on a slow frame still draws one unbroken mark.
+        assert!(step(&mut fx, 11.0) > 5);
+        assert_eq!(step(&mut fx, 11.0 + jump), 1, "{jump} m");
+        assert_eq!(fx.new_stamps()[0].decal.position.x, 11.0 + jump);
+    }
+}
+
+/// The wheel cap counts the wheels in use: a vehicle that comes after many that are gone gets its effects, and more
+/// wheels than the cap in one step still leave the first ones alone.
+#[test]
+fn a_new_wheel_takes_the_place_of_one_no_longer_sampled() {
+    let dirt = |key: u64, x: f32| sample(key, Vec3::new(x, 0.0, 0.0), Vec3::X, 20.0, WheelSurface::Dirt);
+    let max = MAX_FX_WHEELS as u64;
+    let mut fx = VehicleFx::new(config(QualityTier::High));
+    let mut out = Vec::new();
+    let old: Vec<WheelSample> = (0..max).map(|key| dirt(key, 0.0)).collect();
+    fx.step(DT, &old, &mut out);
+    for x in [0.0, 1.0, 2.0] {
+        fx.step(DT, &[dirt(max + 7, x)], &mut out);
+    }
+    assert!(out[0].dust > 0.0 && out[0].new_stamps > 0, "{:?}", out[0]);
+    assert_eq!(fx.outputs().count(), MAX_FX_WHEELS);
+
+    let mut fx = VehicleFx::new(config(QualityTier::High));
+    for x in [0.0, 1.0, 2.0, 3.0] {
+        // The wheel past the cap comes first, before the tracked ones are seen again.
+        let mut crowd: Vec<WheelSample> = (0..=max).map(|key| dirt(key, x)).collect();
+        if x > 0.0 {
+            crowd.rotate_right(1);
+        }
+        fx.step(DT, &crowd, &mut out);
+        if x > 1.0 {
+            assert_eq!(out[0].dust, 0.0, "past the cap");
+            assert!(out[1..].iter().all(|o| o.dust > 0.0 && o.new_stamps > 0));
+        }
+    }
+}

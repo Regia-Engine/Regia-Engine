@@ -35,6 +35,7 @@ pub mod egui_utils;
 pub mod expr;
 mod field_doc;
 pub mod flags;
+pub mod grade;
 pub mod header_agent;
 pub mod impls;
 pub mod inline_asset;
@@ -43,6 +44,7 @@ pub mod metadata;
 pub mod multi;
 pub mod number_steps;
 pub mod options;
+pub mod paste_attributes;
 pub mod picker_agent;
 pub mod picker_links;
 pub mod pinned;
@@ -402,7 +404,7 @@ fn history_dock(ui: &mut egui::Ui, world: &mut World) {
 
 /// The header row with nothing (or several entities) selected: the title and the history controls.
 fn history_header(ui: &mut egui::Ui, world: &mut World) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.strong(tr!("ed-inspector-inspector", "Inspector"));
         history_controls(ui, world);
     });
@@ -438,7 +440,7 @@ fn asset_card(ui: &mut egui::Ui, world: &mut World, path: &str) {
         )),
         None => ui.weak(tr!("ed-inspector-asset-missing", "The file is not on disk")),
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let open = crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_ASSET_OPEN);
         if crate::a11y_audit::name(
             open,
@@ -471,8 +473,11 @@ fn asset_card(ui: &mut egui::Ui, world: &mut World, path: &str) {
 }
 
 /// The header: title, lock, Open pinned inspector, the property search and Modified only.
+///
+/// The button rows wrap: egui widens a panel's layout to the widest row drawn so far, so one row
+/// wider than the pane would stretch every field row below it past the pane's edge.
 fn inspector_header(ui: &mut egui::Ui, world: &mut World, entity: Entity, locked: bool) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.strong(tr!("ed-inspector-inspector", "Inspector"));
         history_controls(ui, world);
         let mut lock = locked;
@@ -592,10 +597,10 @@ fn search_controls(ui: &mut egui::Ui, world: &mut World) {
     {
         ui.memory_mut(|m| m.request_focus(search_id));
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let response = ui.add(
-            egui::TextEdit::singleline(&mut search.query)
+            crate::controls::floor_singleline(ui, &mut search.query)
                 .id(search_id)
                 .hint_text(tr!(
                     "ed-inspector-search-properties-ctrl-f",
@@ -679,6 +684,13 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
         ui.separator();
         ui.disable();
     }
+    // Another participant's co-editing lease makes the fields read-only until it ends
+    // (specs/127 § 10); the notice names the holder for screen readers too.
+    if let Some(notice) = crate::collab::inspector_lock_notice(world, entity) {
+        ui.label(notice);
+        ui.separator();
+        ui.disable();
+    }
 
     // Shared, not copied: a project of 50 000 assets would otherwise copy the list every frame.
     let assets = world
@@ -705,7 +717,7 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
     let shown_count = components.iter().filter(|(_, full)| !is_structural(full)).count();
     if !window && shown_count > COMPONENT_FILTER_MIN {
         let response = ui.add(
-            egui::TextEdit::singleline(&mut search.component_filter)
+            crate::controls::floor_singleline(ui, &mut search.component_filter)
                 .hint_text(tr!("ed-inspector-filter-components", "Filter components"))
                 .desired_width(f32::INFINITY),
         );
@@ -738,17 +750,17 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
             // Structural; edited through the outliner / level flows. The raw view shows it
             // read-only (P-120).
             if raw && !window {
-                egui::CollapsingHeader::new(tr!(
-                    "ed-inspector-structural-read-only",
-                    "{ $short } (structural, read-only)",
-                    short = short
-                ))
-                .id_salt(("raw", full))
-                .show(ui, |ui| {
-                    ui.add_enabled_ui(false, |ui| {
-                        component_ui_with(ui, world, entity, full, std::sync::Arc::clone(&assets), None);
+                // Fit the title to the clip. An unwrapped structural name is wider than the
+                // narrowest dock pane and widens this panel, so later rows draw past the clip.
+                // The id salt stays on the type path, so the fitted text does not change which
+                // header state is stored.
+                egui::CollapsingHeader::new(reflect_ui::fit_title(ui, &structural_title(short)))
+                    .id_salt(("raw", full))
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(false, |ui| {
+                            component_ui_with(ui, world, entity, full, std::sync::Arc::clone(&assets), None);
+                        });
                     });
-                });
             }
             continue;
         }
@@ -766,7 +778,10 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
         drawn += 1;
         let removable = component_removable(short, full);
         // Salted by the full path: two components may share a short name.
-        let header = egui::CollapsingHeader::new(short.clone()).id_salt(full);
+        // The title is shortened to the clip, then indented for the component icon.
+        let header = egui::CollapsingHeader::new(reflect_ui::section_header_text(ui, short))
+            .id_salt(full)
+            .icon(crate::section_chrome::paint_chevron);
         // A search or Modified only expands every component with a matching row; otherwise the
         // header follows the user's stored state for the component kind (inspector::sections).
         let open = world
@@ -774,17 +789,24 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
             .component_open(full);
         let header = header.open(Some(filter.is_some() || open));
         let filtered = filter.is_some();
+        let band = crate::section_chrome::reserve_header_band(ui);
         let shown = header.show(ui, |ui| {
             if let Some(status) = statuses.get(full) {
                 status::status_banner(ui, *status, short);
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 clipboard::component_tools_row(ui, world, entity, full, short);
                 if status::manual_button(ui, short) {
                     crate::about::open_component_manual(world, full);
                 }
                 if removable && remove_component_button(ui, short) {
                     remove = Some(full.clone());
+                }
+                // Components that raise entity events offer a rule on them (spec 143 § 4.3).
+                if let Some((text, error)) =
+                    crate::logic_graph_editor::attach::rule_button(ui, world, entity, full)
+                {
+                    clipboard::notify(world, text, error);
                 }
             });
             // Overrides whose field row drew a marker (with its menu) get no second row
@@ -804,6 +826,11 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
                 ui.separator();
                 crate::fracture_tools::inspector_section(ui, world, entity);
             }
+            // Mechanical summary and authoring helpers for physics joints (ADR-16716).
+            if *full == <regia_physics::Joint as regia_ecs::reflect::TypePath>::type_path() {
+                ui.separator();
+                crate::joint_inspector::joint_section(ui, world, entity);
+            }
             // Gait and foot placement authoring: ranges, leg pickers, presets, .gait.ron (ADR-8806).
             if *full == <regia_animation::gait_rig::GaitRig as regia_ecs::reflect::TypePath>::type_path() {
                 ui.separator();
@@ -814,7 +841,20 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
                 ui.separator();
                 crate::anim::locomotion_panel::foot_placement_section(ui, world, entity);
             }
+            if *full == <regia_render::MeshSource as regia_ecs::reflect::TypePath>::type_path() {
+                crate::mesh_attach_points::mesh_source_inspector_section(ui, world, entity);
+            }
+            if *full == <regia_scene::prelude::Transform as regia_ecs::reflect::TypePath>::type_path() {
+                crate::mesh_attach_points::attach_target_inspector_section(ui, world, entity);
+            }
+            crate::mesh_attach_points::component_attach_target_inspector_section(ui, world, entity, full);
         });
+        crate::section_chrome::paint_header_band(ui, band, &shown.header_response);
+        crate::section_chrome::paint_header_icon(
+            ui,
+            &shown.header_response,
+            crate::section_chrome::component_icon(short),
+        );
         // A header click flips the stored state (idempotent across egui's passes of one frame).
         if !filtered && shown.header_response.clicked() {
             sections::apply_ui_toggles(ui, world, &[(full.clone(), !open)]);
@@ -939,15 +979,12 @@ fn component_removable(short: &str, full: &str) -> bool {
 /// The Remove button at the top of a component's body (`Remove <short>`, ADR-7472).
 fn remove_component_button(ui: &mut egui::Ui, short: &str) -> bool {
     let spoken = format!("Remove {short}");
-    ui.horizontal(|ui| {
-        let response = crate::agent_parity::action_button_text(
-            ui,
-            &crate::agent_parity::INSPECTOR_REMOVE_COMPONENT,
-            tr!("ed-inspector-remove-3", "🗙 Remove"),
-        );
-        crate::a11y_audit::name(response, egui::WidgetType::Button, &spoken).clicked()
-    })
-    .inner
+    let response = crate::agent_parity::action_button_text(
+        ui,
+        &crate::agent_parity::INSPECTOR_REMOVE_COMPONENT,
+        tr!("ed-inspector-remove-3", "🗙 Remove"),
+    );
+    crate::a11y_audit::name(response, egui::WidgetType::Button, &spoken).clicked()
 }
 
 /// The Remove item of a component header's context menu (`Remove <short>`, ADR-7472).
@@ -968,7 +1005,7 @@ fn remove_single_component(world: &mut World, entity: Entity, full: &str) {
     // short name: two components may share a short name.
     match RemoveComponent::capture(world, entity, full) {
         Ok(mut command) => {
-            command.apply(world);
+            command.apply_or_unwind(world);
             let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
             stack.seal();
             stack.push(Box::new(command));
@@ -985,7 +1022,7 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
     let entities: Vec<Entity> = selection.entities().to_vec();
     let primary = selection.primary();
     let selected = entities.len();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.strong(tr!("ed-inspector-inspector", "Inspector"));
         ui.weak(tr!(
             "ed-inspector-selected",
@@ -1029,6 +1066,11 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
         .map(|(full, (short, count))| (short.clone(), full.clone(), *count))
         .collect();
     rows.sort();
+    // Type-level @EditorStatus, read once per draw for the listed components.
+    let statuses: std::collections::HashMap<String, regia_ecs::attrs::EditorStatus> = rows
+        .iter()
+        .filter_map(|(_, full, _)| status::component_status(&registry, full).map(|s| (full.clone(), s)))
+        .collect();
     drop(registry);
 
     let mut drawn = 0usize;
@@ -1048,8 +1090,9 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
             Some(suffix) => format!("{short} {suffix}"),
             None => short.clone(),
         };
-        let header = egui::CollapsingHeader::new(title)
+        let header = egui::CollapsingHeader::new(reflect_ui::section_header_text(ui, &title))
             .id_salt(full)
+            .icon(crate::section_chrome::paint_chevron)
             .default_open(full == "regia_scene::transform::Transform");
         // A search or Modified only expands every component with a matching row.
         let header = if filter.is_some() {
@@ -1057,7 +1100,11 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
         } else {
             header
         };
-        header.show(ui, |ui| {
+        let band = crate::section_chrome::reserve_header_band(ui);
+        let shown = header.show(ui, |ui| {
+            if let Some(status) = statuses.get(full) {
+                status::status_banner(ui, *status, short);
+            }
             multi::component_ui_multi_filtered(
                 ui,
                 world,
@@ -1077,6 +1124,12 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
                 }
             }
         });
+        crate::section_chrome::paint_header_band(ui, band, &shown.header_response);
+        crate::section_chrome::paint_header_icon(
+            ui,
+            &shown.header_response,
+            crate::section_chrome::component_icon(short),
+        );
     }
 
     if drawn == 0 && search.filtering() {
@@ -1087,7 +1140,7 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
     categories::add_component_picker(ui, world, &entities);
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.menu_button(tr!("ed-inspector-remove-component", "Remove component"), |ui| {
                 for (short, full, _) in &rows {
                     if matches!(
@@ -1119,7 +1172,7 @@ pub(super) fn component_names(
         return Vec::new();
     };
     let mut out: Vec<(String, String)> = infos
-        .map(|(_, info)| info.name().to_string())
+        .map(|(_, info)| regia_ecs::describe::component_type_path(registry, info))
         .map(|full| {
             let short = registry
                 .get_with_type_path(&full)
@@ -1152,7 +1205,7 @@ fn add_default_component(world: &mut World, entity: Entity, type_path: &str) {
     drop(registry);
     match AddComponent::capture(world, entity, &short, default) {
         Ok(mut command) => {
-            command.apply(world);
+            command.apply_or_unwind(world);
             world
                 .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
                 .push(Box::new(command));
@@ -1458,6 +1511,11 @@ fn component_ui_with(
             }
             changes = context.take_changes();
             pin_requests = context.take_pin_requests();
+            let live_tune = context.take_live_tune_requests();
+            drop(context);
+            if !ui.ctx().will_discard() {
+                crate::tune_pins::pin_inspector_fields(world, entity, component, &live_tune);
+            }
         }
         drop(registry);
         // A pin pick is an input event (one pass only) and setting a pin is idempotent.
@@ -1483,7 +1541,8 @@ fn component_ui_with(
     // reflection: typed widgets need the declaring mod's schema (ADR-3356).
     if component == crate::lua_inspector::TYPE_PATH {
         drop(registry);
-        let changes = crate::lua_inspector::component_ui(ui, world, value.as_mut(), &assets, filter.as_ref());
+        let changes =
+            crate::lua_inspector::component_ui(ui, world, entity, value.as_mut(), &assets, filter.as_ref());
         apply_changes(world, entity, component, value.as_ref(), &changes);
         keep(world, value, &changes);
         return (changes, unmarked());
@@ -1554,6 +1613,10 @@ fn component_ui_with(
         if let Err(err) = pinned::set_pin(world, full, &path, on) {
             tracing::warn!(target: "regia_editor", "pin field: {err}");
         }
+    }
+    let live_tune = context.take_live_tune_requests();
+    if !ui.ctx().will_discard() {
+        crate::tune_pins::pin_inspector_fields(world, entity, component, &live_tune);
     }
     if let Some(thumbs) = context.take_thumbnails() {
         world.insert_resource(thumbs);
@@ -1630,6 +1693,9 @@ fn component_ui_with(
         && changes.is_empty()
     {
         InspectorValueCache::keep_tools(world, key, tools_key, tools);
+    }
+    if !discard && full.ends_with("PostVolume") {
+        grade::section(ui, world, entity, component);
     }
     keep(world, value, &changes);
     (changes, context.take_marked_overrides())
@@ -2313,3 +2379,12 @@ mod values_tests;
 
 /// Atomic numeric field fill-down controls and protocol.
 pub mod fill_down;
+
+/// The read-only structural header before it is fitted to the dock clip.
+fn structural_title(short: &str) -> String {
+    tr!(
+        "ed-inspector-structural-read-only",
+        "{ $short } (structural, read-only)",
+        short = short
+    )
+}

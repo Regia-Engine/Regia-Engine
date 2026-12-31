@@ -17,6 +17,11 @@ use super::super::{Region, Sweep, code_regions, image_containing, registered_reg
 /// Remote iovecs per `process_vm_readv` (`IOV_MAX`).
 const BATCH: usize = 1024;
 
+/// This process's mappings as text; `None` when procfs is not readable.
+fn self_maps() -> Option<String> {
+    std::fs::read_to_string("/proc/self/maps").ok()
+}
+
 /// Lists and reads this process's code mappings.
 pub(in crate::residency) struct Sweeper {
     pid: libc::pid_t,
@@ -36,7 +41,7 @@ unsafe impl Send for Sweeper {}
 impl Sweeper {
     /// `None` without a readable `/proc/self/maps` or a sane page size.
     pub(in crate::residency) fn new() -> Option<Self> {
-        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        let maps = self_maps()?;
         let anchor = code_regions as fn(&str, Option<&str>) -> Vec<Region> as usize;
         // SAFETY: `sysconf` and `getpid` only read process state.
         let (page, pid) = unsafe { (libc::sysconf(libc::_SC_PAGESIZE), libc::getpid()) };
@@ -65,7 +70,7 @@ impl Sweeper {
             sweep.pages += self.read(&region, stop)?;
         }
         if code {
-            let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+            let maps = self_maps()?;
             for region in code_regions(&maps, self.own_image.as_deref()) {
                 sweep.code_bytes += region.len as u64;
                 sweep.restored += self.missing(&region);

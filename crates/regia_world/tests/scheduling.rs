@@ -838,6 +838,14 @@ fn a_replay_of_an_async_run_matches_it() {
         move_to(&mut app, source, 50.0 + step as f32 * 5.0, 150.0);
         app.update();
     }
+    // On a busy machine the walk can end before a worker finished a read, and an empty world would
+    // compare nothing: stay at the last position until a cell is in, with the steps as the bound.
+    let mut ran = 200;
+    while count_members(&mut app) == 0 && ran < 10_000 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        app.update();
+        ran += 1;
+    }
     let trace = streaming(&mut app).snapshot_trace();
     let (original_hash, original_members) = (stats(&app).world_hash, count_members(&mut app));
     assert!(original_members > 0);
@@ -854,7 +862,7 @@ fn a_replay_of_an_async_run_matches_it() {
         .resource_mut::<WorldStreaming>()
         .set_timing(StreamTiming::Replay(trace));
     // The replay's sources do not matter: every decision comes from the trace.
-    steps(&mut replay, 200);
+    steps(&mut replay, ran);
     assert_eq!(stats(&replay).world_hash, original_hash);
     assert_eq!(count_members(&mut replay), original_members);
     assert_eq!(stats(&replay).lockstep_stalls, 0);
@@ -1951,6 +1959,103 @@ fn closing_one_level_drops_only_its_queued_teleports() {
     assert!((bx - 650.0).abs() < 1e-3, "B's teleport still fires: x = {bx}");
 }
 
+/// ADR-16585 (KI-WD-049): end-to-end overlapping open levels own a queued teleport symmetrically.
+/// Closing the lower level id leaves the move alive so it fires once the surviving higher level's
+/// cells reach `SimReady`, while an explicit `queue_move_for_level` bound to the closed level drops
+/// immediately and never moves its pawn.
+#[test]
+fn kib_stream_upgrade_concurrency_overlapping_levels_fire_in_surviving_level() {
+    let mut app = app();
+    let low_world = build(&app, 3, 1, 2, 1, settings(250.0, 300.0));
+    let high_world = build(&app, 3, 1, 2, 1, settings(250.0, 300.0));
+    let low_id = level();
+    let high_id = regia_scene::level::LevelId(regia_core::id::Guid::from_u128(0xff0d));
+    assert!(low_id < high_id);
+
+    open(&mut app, &low_world, 1);
+    regia_world::open_streamed_from(
+        app.world_mut(),
+        high_id,
+        regia_scene::level::LoadMode::Additive,
+        high_world.index.clone(),
+        &empty_scene(),
+        std::sync::Arc::new(high_world.source.clone()),
+    )
+    .expect("open overlapping high level");
+    steps(&mut app, 2);
+
+    let shared_pawn = spawn_source(&mut app, 50.0, 50.0);
+    let low_only_pawn = spawn_source(&mut app, 50.0, 50.0);
+    let shared_pin = streaming(&mut app)
+        .pin("tp-shared", [150.0, 0.0, 50.0], 1.0, 1000, None)
+        .expect("shared pin");
+    let low_only_pin = streaming(&mut app)
+        .pin("tp-low-only", [150.0, 0.0, 50.0], 1.0, 1000, None)
+        .expect("low-only pin");
+    streaming(&mut app).queue_move(
+        shared_pin,
+        shared_pawn,
+        [150.0, 0.0, 50.0],
+        Readiness::SimReady,
+        10.0,
+    );
+    streaming(&mut app)
+        .queue_move_for_level(
+            low_only_pin,
+            low_id,
+            low_only_pawn,
+            [150.0, 0.0, 50.0],
+            Readiness::SimReady,
+            10.0,
+        )
+        .expect("explicit low binding");
+
+    assert_eq!(
+        streaming(&mut app).queued_move_levels(shared_pin),
+        Some(&[low_id, high_id][..])
+    );
+    assert_eq!(
+        streaming(&mut app).queued_move_levels(low_only_pin),
+        Some(&[low_id][..])
+    );
+
+    // Close the lower level id before any move fires.
+    assert!(streaming(&mut app).close_level(low_id));
+    regia_scene::level::unload_level(app.world_mut(), low_id).expect("unload low");
+    assert_eq!(
+        streaming(&mut app).queued_move_levels(shared_pin),
+        Some(&[high_id][..]),
+        "shared overlap move survives under the higher level"
+    );
+    assert_eq!(
+        streaming(&mut app).queued_move_levels(low_only_pin),
+        None,
+        "explicit low-bound move drops when low closes"
+    );
+
+    steps(&mut app, 12);
+    let shared_x = app
+        .world()
+        .get::<Transform>(shared_pawn)
+        .expect("shared pawn")
+        .translation
+        .x;
+    assert!(
+        (shared_x - 150.0).abs() < 1e-3,
+        "shared overlap teleport must fire in surviving high level: x = {shared_x}"
+    );
+    let low_only_x = app
+        .world()
+        .get::<Transform>(low_only_pawn)
+        .expect("low-only pawn")
+        .translation
+        .x;
+    assert!(
+        (low_only_x - 50.0).abs() < 1e-3,
+        "explicit low-bound move must never fire after low closed: x = {low_only_x}"
+    );
+}
+
 /// One source with a NaN transform does not stall streaming around the good source.
 #[test]
 fn a_non_finite_source_does_not_freeze_streaming() {
@@ -2765,4 +2870,379 @@ fn a_wait_set_before_any_level_is_checked_when_one_opens() {
     // Removing the wait, or the pin, clears the listing.
     streaming(&mut app).set_pin_wait(far, None).expect("clear");
     assert!(streaming(&mut app).refused_pin_waits().is_empty());
+}
+
+/// A prefab whose instance nests the prefab itself: its spawn is an error.
+const CYCLIC_PREFAB: regia_core::id::Guid = regia_core::id::Guid::from_u128(0xfab_c1c1);
+
+fn insert_prefab_that_nests_itself(app: &mut regia_app::App) {
+    use regia_core::id::Guid;
+    use regia_scene::format::{PrefabInstanceData, SceneAssetRef};
+    use regia_scene::prefab::{NestedPrefab, PrefabLibrary, PrefabTemplate, TemplateEntity};
+    let entity = |id: u128, parent: Option<u32>, nested: Option<NestedPrefab>| TemplateEntity {
+        local_id: Guid::from_u128(id),
+        name: None,
+        parent,
+        components: Vec::new(),
+        nested,
+    };
+    app.world_mut()
+        .get_resource_or_init::<PrefabLibrary>()
+        .insert(PrefabTemplate {
+            asset: CYCLIC_PREFAB,
+            entities: vec![
+                entity(0xc1, None, None),
+                entity(
+                    0xc2,
+                    Some(0),
+                    Some(NestedPrefab {
+                        asset: CYCLIC_PREFAB,
+                        instance: PrefabInstanceData::plain(SceneAssetRef::new(CYCLIC_PREFAB)),
+                    }),
+                ),
+            ],
+            warnings: Vec::new(),
+        });
+}
+
+/// Two hierarchies: a plain entity, then an instance of [`CYCLIC_PREFAB`].
+fn cook_with_bad_prefab(app: &regia_app::App, first: u128) -> regia_scene::cooked::CookedScene {
+    use regia_core::id::Guid;
+    let text = format!(
+        r#"SceneFile(format_version: {v}, entities: [
+            (guid: "{}", components: {{ "regia_scene::transform::Transform": () }}),
+            (guid: "{}", components: {{ "regia_scene::transform::Transform": () }},
+             prefab_instance: Some((prefab: "asset:{CYCLIC_PREFAB}"))),
+        ], resources: {{}})"#,
+        Guid::from_u128(first),
+        Guid::from_u128(first + 1),
+        v = regia_scene::format::SCENE_FORMAT_VERSION,
+    );
+    let file = regia_scene::format::SceneFile::from_ron_str(&text).expect("scene");
+    let (cooked, warnings) = regia_scene::cooked::cook_scene(app.world(), &file).expect("cook");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    cooked
+}
+
+fn try_open(
+    app: &mut regia_app::App,
+    world: &World,
+    always: &regia_scene::cooked::CookedScene,
+) -> Result<usize, Box<regia_world::StreamOpenError>> {
+    regia_world::open_streamed_from(
+        app.world_mut(),
+        level(),
+        regia_scene::level::LoadMode::Replace,
+        world.index.clone(),
+        always,
+        std::sync::Arc::new(world.source.clone()),
+    )
+    .map_err(Box::new)
+}
+
+/// Nothing of a level that failed to open is left: no record, no entity, no resource of its own.
+fn assert_not_open(app: &mut regia_app::App) {
+    use regia_scene::level::{LevelLibrary, LevelManager, LevelMember};
+    let members = app.world_mut().query::<&LevelMember>().iter(app.world()).count();
+    assert_eq!(members, 0, "no entity stays");
+    let world = app.world();
+    assert_eq!(world.resource::<LevelManager>().state(level()), None);
+    assert!(world.resource::<LevelLibrary>().get(level()).is_none());
+    assert!(!world.resource::<WorldStreaming>().is_active());
+    assert!(!world.contains_resource::<regia_scene::streaming::LevelStreaming>());
+}
+
+/// The HLOD tree is part of the index: a bad one refuses the open before anything changed, so the
+/// level that was open stays open.
+#[test]
+fn a_bad_hlod_tree_refuses_the_open_before_it_touches_the_world() {
+    use regia_scene::hlod::{CellProxy, HlodConfig};
+    let mut app = app();
+    let mut world = build(&app, 2, 1, 1, 1, settings(40.0, 60.0));
+    let proxy = CellProxy {
+        cell: c(0, 0),
+        min_y: 0.0,
+        max_y: 1.0,
+        bytes: 10,
+    };
+    world.index.hlod = Some(regia_world::format::HlodIndex {
+        config: HlodConfig::default(),
+        proxies: vec![proxy, proxy],
+        node_proxies: Vec::new(),
+        node_anchors: Vec::new(),
+        node_colors: Vec::new(),
+        node_atlases: Vec::new(),
+    });
+    let always = cook_cell(&app, c(0, 0), 2, 1);
+    let error = try_open(&mut app, &world, &always).expect_err("refused");
+    assert_not_open(&mut app);
+    assert_eq!(error.reason(), "stream_index_corrupt");
+
+    let other = regia_scene::level::LevelId(regia_core::id::Guid::from_u128(0x77));
+    let mut open_now = build_empty_level(other, 1, 1, settings(40.0, 60.0));
+    open_now.index.level = other.0;
+    open_additive(&mut app, other, &open_now);
+    try_open(&mut app, &world, &always).expect_err("refused");
+    let manager = app.world().resource::<regia_scene::level::LevelManager>();
+    assert!(manager.state(other).is_some(), "the open level was not replaced");
+    assert!(streaming(&mut app).is_active());
+}
+
+/// An always-loaded set that does not spawn takes the half-open level back out.
+#[test]
+fn a_failed_always_loaded_spawn_leaves_no_level_behind() {
+    let mut app = app();
+    insert_prefab_that_nests_itself(&mut app);
+    let world = build(&app, 2, 1, 1, 1, settings(40.0, 60.0));
+    let always = cook_with_bad_prefab(&app, 0x9000);
+    try_open(&mut app, &world, &always).expect_err("the prefab cannot spawn");
+    assert_not_open(&mut app);
+    // The same level opens once its data is good.
+    try_open(&mut app, &world, &empty_scene()).expect("opens");
+    assert!(streaming(&mut app).is_active());
+}
+
+/// A group without a `Transform` passes no frame down, so its children carry world meters: they
+/// move with the origin like roots do, when the level opens and on every rebase.
+#[test]
+fn children_of_a_transform_less_group_follow_the_origin() {
+    use regia_core::id::Guid;
+    use regia_ecs::prelude::{ChildOf, World as EcsWorld};
+    use regia_scene::components::EntityGuid;
+    let mut app = app();
+    let world = build(&app, 1, 1, 1, 1, settings(40.0, 60.0));
+    app.world_mut()
+        .resource_mut::<regia_world::WorldOrigin>()
+        .0
+        .rebase_to([1, 0, 0]);
+    let [group, inner, child, below] = [0x71, 0x72, 0x73, 0x74].map(Guid::from_u128);
+    let transform =
+        |x: f32| format!("\"regia_scene::transform::Transform\": (translation: ({x:?}, 0.0, 0.0))");
+    let text = format!(
+        r#"SceneFile(format_version: {v}, entities: [
+            (guid: "{group}", components: {{}}),
+            (guid: "{inner}", parent: Some("{group}"), components: {{}}),
+            (guid: "{child}", parent: Some("{inner}"), components: {{ {} }}),
+            (guid: "{below}", parent: Some("{child}"), components: {{ {} }}),
+        ], resources: {{}})"#,
+        transform(7.0),
+        transform(1.0),
+        v = regia_scene::format::SCENE_FORMAT_VERSION,
+    );
+    let file = regia_scene::format::SceneFile::from_ron_str(&text).expect("scene");
+    let (always, _) = regia_scene::cooked::cook_scene(app.world(), &file).expect("cook");
+    regia_world::open_streamed_from(
+        app.world_mut(),
+        level(),
+        regia_scene::level::LoadMode::Replace,
+        world.index.clone(),
+        &always,
+        std::sync::Arc::new(world.source.clone()),
+    )
+    .expect("open");
+    let x_of = |world: &mut EcsWorld, id: Guid| {
+        world
+            .query::<(&EntityGuid, &Transform)>()
+            .iter(world)
+            .find(|(guid, _)| guid.0 == id)
+            .map(|(_, t)| t.translation.x)
+            .expect("alive")
+    };
+    let w = app.world_mut();
+    assert_eq!(x_of(w, child), 7.0 - 1024.0, "opened in local space");
+    assert_eq!(x_of(w, below), 1.0, "relative to its parent");
+
+    // A group a script made, and a child that has a transformed parent further up.
+    let script_group = w.spawn_empty().id();
+    let loose = w
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(script_group)))
+        .id();
+    let root = w.spawn(Transform::default()).id();
+    let link = w.spawn(ChildOf(root)).id();
+    let carried = w
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(link)))
+        .id();
+    spawn_source(&mut app, -974.0, 50.0);
+    steps(&mut app, 1);
+    streaming(&mut app).request_rebase([3, 0, 0]);
+    steps(&mut app, 1);
+    let x = |app: &regia_app::App, e| app.world().get::<Transform>(e).expect("alive").translation.x;
+    assert_eq!(x_of(app.world_mut(), child), 7.0 - 3.0 * 1024.0);
+    assert_eq!(x_of(app.world_mut(), below), 1.0);
+    assert_eq!(x(&app, loose), 1.0 - 2048.0);
+    assert_eq!(x(&app, root), -2048.0);
+    assert_eq!(
+        x(&app, carried),
+        1.0,
+        "its frame comes from the root above the bare link"
+    );
+    let global = app
+        .world()
+        .get::<regia_scene::GlobalTransform>(carried)
+        .expect("global");
+    assert_eq!(global.0.translation.x, -2047.0);
+
+    // The trip home after the level closes takes them back.
+    regia_scene::level::unload_level(app.world_mut(), level()).expect("unload");
+    steps(&mut app, 2);
+    assert_eq!(x(&app, loose), 1.0 + 1024.0);
+}
+
+/// With the last streamed level closed nothing is resident: the gauges read zero, in the runtime
+/// and in the resource the overlay and the agent read.
+#[test]
+fn closing_the_last_level_zeroes_the_gauges() {
+    use regia_world::StreamStats;
+    for direct in [false, true] {
+        let mut app = app();
+        let mut s = settings(150.0, 200.0);
+        if let Some(budgets) = s.budgets.as_mut() {
+            budgets.vram_budget_bytes = 1;
+        }
+        let mut world = build(&app, 4, 1, 2, 1, s);
+        for cell in &mut world.index.cells {
+            cell.vram_bytes = 1;
+        }
+        open(&mut app, &world, 1);
+        spawn_source(&mut app, 50.0, 50.0);
+        let pin = streaming(&mut app)
+            .prepare_teleport([350.0, 0.0, 50.0])
+            .expect("pin");
+        steps(&mut app, 3);
+        assert!(app.world().resource::<StreamStats>().resident_cells > 0);
+        assert!(streaming(&mut app).unpin(pin));
+        steps(&mut app, 1);
+        let issued = stats(&app).loads_issued;
+        if direct {
+            assert!(streaming(&mut app).close_level(level()));
+        } else {
+            regia_scene::level::unload_level(app.world_mut(), level()).expect("unload");
+        }
+        let check = |stats: &StreamStats, which: &str| {
+            let label = format!("direct {direct}, {which}: {stats:?}");
+            assert_eq!(stats.resident_cells, 0, "{label}");
+            assert_eq!(stats.resident_bytes_estimate, 0, "{label}");
+            assert_eq!(stats.resident_bytes_measured, 0, "{label}");
+            assert_eq!(stats.resident_vram_estimate, 0, "{label}");
+            assert!(!stats.vram_over_budget, "{label}");
+            assert_eq!(stats.inflight, 0, "{label}");
+            assert_eq!(stats.pending_bytes, 0, "{label}");
+            assert_eq!(stats.pending_waits, 0, "{label}");
+            assert_eq!(stats.loads_issued, issued, "a counter keeps its count: {label}");
+        };
+        check(&stats(&app), "runtime");
+        steps(&mut app, 2);
+        check(app.world().resource::<StreamStats>(), "resource");
+    }
+}
+
+/// A hierarchy of the cell that cannot spawn fails the whole cell: the hierarchies before it go in
+/// the same step, the cell stays failed until its retry, and a retry starts from nothing.
+#[test]
+fn a_cell_that_fails_half_way_leaves_no_entity_and_waits_for_its_retry() {
+    let mut app = app();
+    insert_prefab_that_nests_itself(&mut app);
+    let world = build(&app, 1, 1, 1, 1, settings(250.0, 300.0));
+    let cell = c(0, 0);
+    let record = &world.index.cells[0];
+    let blob = regia_world::format::CellBlob {
+        format_version: regia_world::format::CELL_BLOB_FORMAT_VERSION,
+        coord: cell,
+        scene: cook_with_bad_prefab(&app, 0x9000),
+        anchor: [0; 3],
+        nav: None,
+    };
+    let bytes = blob.to_bytes(record.blob, Vec::new()).expect("encode");
+    let mut index = world.index.clone();
+    index.cells[0].blob_hash = *blake3::hash(&bytes).as_bytes();
+    index.cells[0].own_bytes = bytes.len() as u64;
+    index.cells[0].entity_count = 2;
+    index.content_hash = regia_world::format::WorldIndex::hash_cells(&index.cells);
+    world.source.insert(record.blob, bytes);
+    let world = World {
+        index,
+        source: world.source.clone(),
+    };
+    open(&mut app, &world, 1);
+    spawn_source(&mut app, 50.0, 50.0);
+    let failed = |app: &regia_app::App| matches!(state(app, cell), Some(CellState::Failed(_)));
+    let mut waited = 0;
+    while !failed(&app) {
+        app.update();
+        waited += 1;
+        assert!(waited < 20, "the cell never failed: {:?}", state(&app, cell));
+    }
+    assert_eq!(
+        count_members(&mut app),
+        0,
+        "the part that spawned went with the failure"
+    );
+    // `retry_after_steps` is 10: until then the cell is failed, not unloaded or loading again.
+    for step in 1..9 {
+        app.update();
+        assert!(failed(&app), "step {step}: {:?}", state(&app, cell));
+        assert_eq!(stats(&app).failures, 1);
+    }
+    // Every retry fails the same way and the last one gives up, with nothing left behind.
+    steps(&mut app, 80);
+    assert_eq!(stats(&app).failures, 4, "the first read and three retries");
+    assert!(failed(&app));
+    assert_eq!(count_members(&mut app), 0);
+}
+
+/// A wait over ground with no cell record rests on gates alone, so no cell changes state with it. It
+/// is looked at again when a gate takes a mark back and when a level opens over it.
+#[test]
+fn a_met_pin_wait_is_pending_again_when_its_area_is_not_ready_any_more() {
+    use regia_scene::level::LevelId;
+    let mut app = app();
+    let gate = app
+        .world_mut()
+        .resource_mut::<StreamGates>()
+        .register_covering_empty("test_gate", Readiness::SimReady);
+    let mut s = settings(40.0, 60.0);
+    s.tuning.wait_on_open = false;
+    // One cell with a record; the bounds reach over empty ground, where the pin waits.
+    let bounds = [c(0, -3), c(20, 3)];
+    let mut world = build(&app, 1, 1, 1, 1, s.clone());
+    world.index.bounds = bounds;
+    open(&mut app, &world, 1);
+    let mark = |app: &mut regia_app::App, id: LevelId, ready: bool| {
+        let mut gates = app.world_mut().resource_mut::<StreamGates>();
+        for x in 13..=17 {
+            for z in -2..=2 {
+                if ready {
+                    gates.set_ready(gate, id, c(x, z));
+                } else {
+                    gates.clear(gate, id, c(x, z));
+                }
+            }
+        }
+    };
+    let waits = |app: &regia_app::App| app.world().resource::<regia_world::StreamStats>().pending_waits;
+    streaming(&mut app)
+        .prepare_teleport([1550.0, 0.0, 50.0])
+        .expect("pin");
+    steps(&mut app, 3);
+    assert_eq!(waits(&app), 1);
+    mark(&mut app, level(), true);
+    steps(&mut app, 2);
+    assert_eq!(waits(&app), 0, "met");
+
+    mark(&mut app, level(), false);
+    app.update();
+    assert_eq!(waits(&app), 1, "the gate took its marks back");
+    mark(&mut app, level(), true);
+    app.update();
+    assert_eq!(waits(&app), 0);
+
+    let other = LevelId(regia_core::id::Guid::from_u128(1));
+    let mut second = build_empty_level(other, 1, 1, s);
+    second.index.bounds = bounds;
+    open_additive(&mut app, other, &second);
+    app.update();
+    assert_eq!(waits(&app), 1, "nothing is marked in the second level");
+    mark(&mut app, other, true);
+    app.update();
+    assert_eq!(waits(&app), 0);
 }

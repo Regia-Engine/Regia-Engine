@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::codec::{self, ChunkCodec};
-use crate::hash::{bucket_index, content_hash, hex_encode, sha256_file};
+use crate::hash::{bucket_index, content_hash, release_checksum};
 use crate::manifest::{
     AuditSettings, CANONICAL_FILE, ChunkLink, ChunkManifest, ChunkRecord, DirPrint, write_manifest_files,
 };
@@ -256,7 +256,8 @@ pub fn cut_tree(request: &CutRequest, codec: &dyn ChunkCodec) -> Result<ChunkMan
 ///
 /// # Errors
 ///
-/// The cut errors, plus `not_regular`, `tier_chunk_differs`, `reuse_mismatch` and `manifest_invalid`.
+/// The cut errors, plus `not_regular`, `tier_chunk_differs`, `reuse_mismatch`, `manifest_invalid` and
+/// `unsafe_path` when the previous manifest names a chunk file that is not a plain file name.
 pub fn pack_release(request: &PackRequest, codec: &dyn ChunkCodec) -> Result<ChunkManifest, ChunkError> {
     run(
         &request.source,
@@ -280,7 +281,8 @@ pub fn pack_release(request: &PackRequest, codec: &dyn ChunkCodec) -> Result<Chu
 ///
 /// # Errors
 ///
-/// `chunk_cap_invalid`, `sha256_mismatch`, `size_mismatch`, `content_key_mismatch`,
+/// `chunk_cap_invalid`, `unsafe_path` for a chunk name or asset that is not a plain file name,
+/// `sha256_mismatch`, `size_mismatch`, `content_key_mismatch`,
 /// `member_mismatch`, `link_mismatch`, `chunk_over_cap`, `verify_failed`, `manifest_invalid`,
 /// `io_error`, `zstd_missing` or `zstd_failed`.
 pub fn verify_tree(dir: &Path, cap: u64) -> Result<VerifyReport, ChunkError> {
@@ -302,6 +304,8 @@ pub fn verify_tree(dir: &Path, cap: u64) -> Result<VerifyReport, ChunkError> {
                 ),
             ));
         }
+        crate::names::check_name("chunk name", &chunk.name)?;
+        crate::names::check_name("chunk asset", &chunk.asset)?;
         let asset = dir.join(&chunk.asset);
         let size = codec::file_len(&asset)?;
         if size != chunk.size {
@@ -313,7 +317,7 @@ pub fn verify_tree(dir: &Path, cap: u64) -> Result<VerifyReport, ChunkError> {
                 ),
             ));
         }
-        let digest = hex_encode(&sha256_file(&asset)?);
+        let digest = release_checksum(&asset)?;
         if digest != chunk.sha256 {
             return Err(ChunkError::new(
                 "sha256_mismatch",
@@ -326,7 +330,7 @@ pub fn verify_tree(dir: &Path, cap: u64) -> Result<VerifyReport, ChunkError> {
         let tar_path = dir.join(format!(".verify-{}.tar", chunk.name));
         let remove = Remove(&tar_path);
         codec_for(&chunk.asset)?.decompress_file(&asset, &tar_path)?;
-        let key = hex_encode(&sha256_file(&tar_path)?);
+        let key = release_checksum(&tar_path)?;
         if key != chunk.content_key {
             return Err(ChunkError::new(
                 "content_key_mismatch",
@@ -654,7 +658,7 @@ fn prepare_piece(
     let tar_path = job.output.join(format!(".work-{name}.tar"));
     let stored = units_for_tar(units, job.pack);
     tar::write_units(&tar_path, &stored)?;
-    let content_key = hex_encode(&sha256_file(&tar_path)?);
+    let content_key = release_checksum(&tar_path)?;
     let files = file_list(units, job.pack);
     let links = link_list(units, name);
     let unpacked = units.iter().map(Unit::unpacked).sum();
@@ -685,6 +689,7 @@ fn finish_piece(
                 "a reused chunk has no previous directory",
             ));
         };
+        crate::names::check_name("previous chunk asset", &previous.asset)?;
         let src = dir.join(&previous.asset);
         if !src.is_file() {
             let _ = fs::remove_file(&partial);
@@ -694,6 +699,22 @@ fn finish_piece(
             ));
         }
         codec::copy_file(&src, &partial)?;
+        // The copy goes out under a new manifest, so it must be the file the old manifest describes. The copy is
+        // checked, not the source: what is checked is then what is published.
+        let same = codec::file_len(&partial)
+            .and_then(|size| Ok(size == previous.size && release_checksum(&partial)? == previous.sha256));
+        if !matches!(same, Ok(true)) {
+            let _ = fs::remove_file(&partial);
+            same?;
+            return Err(ChunkError::new(
+                "reuse_mismatch",
+                format!(
+                    "previous chunk {} at {} is not the file its manifest lists",
+                    previous.name,
+                    src.display()
+                ),
+            ));
+        }
     } else {
         job.codec.compress_file(&piece.tar_path, &partial)?;
     }
@@ -708,7 +729,7 @@ fn finish_piece(
             ),
         ));
     }
-    let sha256 = hex_encode(&sha256_file(&partial)?);
+    let sha256 = release_checksum(&partial)?;
     fs::rename(&partial, &final_path).map_err(|err| ChunkError::io(&final_path, &err))?;
     written.push(final_path);
     Ok(ChunkRecord {
@@ -961,7 +982,7 @@ fn slash_rel(root: &Path, path: &Path) -> Result<String, ChunkError> {
 
 fn starts_with_magic(path: &Path, magic: &[u8]) -> Result<bool, ChunkError> {
     use std::io::Read;
-    let mut file = fs::File::open(path).map_err(|err| ChunkError::io(path, &err))?;
+    let mut file = regia_core::regular_file::open(path).map_err(|err| ChunkError::io(path, &err))?;
     let mut buf = vec![0u8; magic.len()];
     let n = file.read(&mut buf).map_err(|err| ChunkError::io(path, &err))?;
     Ok(n == magic.len() && buf == magic)

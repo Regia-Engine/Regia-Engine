@@ -131,7 +131,9 @@ pub struct VirtualTextureSettings {
     /// Payload texels per page side (the atlas slot adds a one-texel border).
     pub page_texels: u32,
     /// Atlas slots per side (`slots²` resident pages). The atlas is `slots · (page_texels + 2)`
-    /// texels per side, 32 bytes per texel (40 in the whole-surface mode, with map E).
+    /// texels per side, 32 bytes per texel (40 in the whole-surface mode, with map E). With
+    /// [`Self::block_compress`] on a surface cache the four colour maps are BC3 (1 byte per
+    /// texel) and map E stays 8, so the atlas is 12 bytes per texel.
     pub atlas_slots: u32,
     /// Texels per pixel footprint (1 = a texel per pixel; 2 = four texels per pixel, closer to
     /// the per-pixel surface and four times the bake and atlas).
@@ -168,6 +170,10 @@ pub struct VirtualTextureSettings {
     /// a device keeps the setting and shades the terrain in full, as before. Ignored where
     /// forced early depth tests exist.
     pub late_depth_fallback: bool,
+    /// Store whole-surface pages A–D as BC3 after the page bake (ADR-16665). Map E stays
+    /// RGBA16F. Off by default. A device without `TEXTURE_COMPRESSION_BC`, a lighting or
+    /// relief cache, or a slot that is not a multiple of 4 keeps the RGBA16F atlas.
+    pub block_compress: bool,
 }
 
 /// How the terrain colour pass with the virtual texture tests depth on a device (ADR-2122).
@@ -299,6 +305,7 @@ impl Default for VirtualTextureSettings {
             cache: VtCache::Surface,
             stochastic_lod: true,
             late_depth_fallback: false,
+            block_compress: false,
         }
     }
 }
@@ -330,11 +337,19 @@ impl VirtualTextureSettings {
     }
 
     /// Atlas bytes: four RGBA16F maps (32 bytes per texel), plus the horizon slopes' map E
-    /// in the whole-surface mode (40 bytes per texel).
+    /// in the whole-surface mode (40 bytes per texel). [`Self::block_compress`] on a surface
+    /// cache stores A–D as BC3 and keeps E as RGBA16F (12 bytes per texel). The scratch
+    /// the bake writes before the encode is not included.
     #[must_use]
     pub fn atlas_bytes(&self) -> u64 {
         let side = u64::from(self.atlas_slots) * u64::from(self.page_texels + 2);
-        let per_texel = if self.cache == VtCache::Surface { 40 } else { 32 };
+        let per_texel = if self.block_compress && self.cache == VtCache::Surface {
+            12
+        } else if self.cache == VtCache::Surface {
+            40
+        } else {
+            32
+        };
         side * side * per_texel
     }
 
@@ -397,6 +412,11 @@ pub struct VtStats {
     pub bake_ms: f32,
     /// GPU time of the feedback reduction, ms (0 without timestamps).
     pub reduce_ms: f32,
+    /// GPU time of the BC encode compute, ms (0 when block compression is off or the device
+    /// has no timestamps).
+    pub encode_ms: f32,
+    /// The atlas pages A–D are BC3 this frame.
+    pub block_compress: bool,
     /// The whole cache was dropped this frame (sun, material, heights or settings changed).
     pub flushed: bool,
 }
@@ -416,9 +436,12 @@ pub struct VtLayout {
     pub texel0_m: f32,
     /// Payload texels per page side.
     pub page_texels: u32,
-    /// The map-extent lane: the texture's origin is `(-half_width, -half_width)`. Half the map
-    /// width, less the map's grid origin ([`Self::with_grid_origin`], ADR-8179).
+    /// The X map-extent lane: the texture's origin is `(-half_width, -half_depth)`. Half the map
+    /// width, less the map's X grid origin ([`Self::with_grid_origin`], ADR-8179, ADR-16594).
     pub half_width: f32,
+    /// The Z map-extent lane: half the map quadtree width less the map's Z grid origin (equals
+    /// `half_width` when the origin is equal on X and Z).
+    pub half_depth: f32,
 }
 
 impl VtLayout {
@@ -456,14 +479,16 @@ impl VtLayout {
             texel0_m: settings.lod0_texel_m,
             page_texels: settings.page_texels,
             half_width: world_width * 0.5,
+            half_depth: world_width * 0.5,
         })
     }
 
-    /// The layout over a map centred on world XZ `origin` ([`crate::TerrainMap::grid_origin`],
-    /// equal on X and Z): the texture's origin moves with the map (ADR-8179).
+    /// The layout over a map centred on world XZ `origin` ([`crate::TerrainMap::grid_origin`]):
+    /// the texture's origin moves with the map on both X and Z (ADR-8179, ADR-16594).
     #[must_use]
     pub fn with_grid_origin(mut self, origin: [f32; 2]) -> Self {
         self.half_width -= origin[0];
+        self.half_depth -= origin[1];
         self
     }
 
@@ -491,7 +516,7 @@ impl VtLayout {
         let size = self.texel_m(lod) * self.page_texels as f32;
         (
             -self.half_width + x as f32 * size,
-            -self.half_width + y as f32 * size,
+            -self.half_depth + y as f32 * size,
             size,
         )
     }
@@ -1178,6 +1203,13 @@ struct ReadSlot {
     frame: u64,
 }
 
+/// The node map's cell side, and how far its grid starts before the page grid's corner on each
+/// axis, metres. Nodes tile `span`, the pages `width`; both squares share a centre, and the pad is
+/// 0 where they are the same.
+fn node_map_cells(width: f32, span: f32, cells: u32) -> (f32, f32) {
+    (span / cells as f32, 0.5 * (span - width))
+}
+
 /// CPU mirror of the virtual-texture node map (one `u32` per cell of the root grid).
 struct NodeMapCpu {
     cells: u32,
@@ -1263,6 +1295,19 @@ impl NodeMapCpu {
     }
 }
 
+/// Scratch, encoder and block buffer for BC3 atlas pages (ADR-16665).
+struct VtCompress {
+    device: wgpu::Device,
+    encoder: regia_render::bcn_encode::BcnGpuEncoder,
+    scratch_sample: [wgpu::TextureView; 4],
+    block_buf: wgpu::Buffer,
+    /// Aligned bytes of one map's strip in `block_buf` (four maps, back to back).
+    region_bytes: u64,
+    batch: u32,
+    slot: u32,
+    queries: Option<(wgpu::QuerySet, wgpu::Buffer)>,
+}
+
 /// GPU state of the virtual texture: atlas, tables, feedback, pipelines and readback ring.
 pub(crate) struct VtGpu {
     settings: VirtualTextureSettings,
@@ -1320,6 +1365,10 @@ pub(crate) struct VtGpu {
     deferred: Vec<[u32; 2]>,
     stats: VtStats,
     handle: TerrainVtHandle,
+    /// BC3 encode of the scratch strip. `None` keeps the RGBA16F atlas.
+    compress: Option<VtCompress>,
+    /// Atlas slot id (`job.w`) of each page encoded this frame.
+    compress_slots: Vec<u32>,
 }
 
 fn storage_entry(
@@ -1384,6 +1433,9 @@ pub(crate) struct VtGpuInit<'a> {
     pub queue: &'a wgpu::Queue,
     pub settings: VirtualTextureSettings,
     pub world_width: f32,
+    /// Side of the square the draw places nodes in ([`crate::cdlod::quadtree_span`]): the node
+    /// map's cells divide it. `world_width`, or wider on a padded quadtree.
+    pub quadtree_span: f32,
     /// The map's grid origin ([`crate::TerrainMap::grid_origin`], ADR-8179).
     pub grid_origin: [f32; 2],
     pub root_level: u32,
@@ -1408,15 +1460,54 @@ struct BakePipelines {
     horizon_pipeline: Option<wgpu::ComputePipeline>,
 }
 
+fn block_compress_active(settings: &VirtualTextureSettings, device: &wgpu::Device) -> bool {
+    settings.block_compress
+        && settings.cache == VtCache::Surface
+        && (settings.page_texels + 2).is_multiple_of(4)
+        && device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+}
+
+fn log_block_compress_skip(settings: &VirtualTextureSettings, device: &wgpu::Device) {
+    if !settings.block_compress || block_compress_active(settings, device) {
+        return;
+    }
+    if settings.cache != VtCache::Surface {
+        tracing::info!(
+            target: "regia_terrain",
+            "terrain vt block compression stays off: only the whole-surface cache stores BC pages"
+        );
+    } else if !(settings.page_texels + 2).is_multiple_of(4) {
+        tracing::info!(
+            target: "regia_terrain",
+            "terrain vt block compression stays off: the page slot is not a multiple of 4"
+        );
+    } else {
+        tracing::info!(
+            target: "regia_terrain",
+            "terrain vt block compression stays off: this device lacks TEXTURE_COMPRESSION_BC"
+        );
+    }
+}
+
 fn bake_pipelines(init: &VtGpuInit<'_>) -> BakePipelines {
     let whole = init.settings.cache == VtCache::Surface;
     let bake_e = whole && init.device.limits().max_storage_textures_per_shader_stage >= 5;
-    let key = regia_render::device_pipelines::pipeline_key(&(
-        "regia_terrain vt bake",
-        init.shader_source,
-        whole,
-        bake_e,
-    ));
+    let compress = block_compress_active(&init.settings, init.device);
+    let key = if compress {
+        regia_render::device_pipelines::pipeline_key(&(
+            "regia_terrain vt bake bcn",
+            init.shader_source,
+            whole,
+            bake_e,
+        ))
+    } else {
+        regia_render::device_pipelines::pipeline_key(&(
+            "regia_terrain vt bake",
+            init.shader_source,
+            whole,
+            bake_e,
+        ))
+    };
     init.shared_pipelines.get_or_create(key, || {
         let d = regia_render::TrackedDevice::observe(init.device);
         // Bake: group 2 = nodes, params, jobs, atlas (storage), node map; map E too where the
@@ -1453,7 +1544,12 @@ fn bake_pipelines(init: &VtGpuInit<'_>) -> BakePipelines {
             label: Some("terrain vt bake"),
             layout: Some(&bake_pipeline_layout),
             module: init.shader,
-            entry_point: Some(if bake_e { "cs_vt_bake_e" } else { "cs_vt_bake" }),
+            entry_point: Some(match (compress, bake_e) {
+                (true, true) => "cs_vt_bake_bcn_e",
+                (true, false) => "cs_vt_bake_bcn",
+                (false, true) => "cs_vt_bake_e",
+                (false, false) => "cs_vt_bake",
+            }),
             compilation_options: Default::default(),
             cache: regia_render::pipeline_cache::cache_for(&d).as_deref(),
         });
@@ -1516,7 +1612,7 @@ impl VtGpu {
         let d = init.device;
         let _span = tracing::info_span!("terrain_vt_create").entered();
         let layout = VtLayout::new(init.world_width, &init.settings)?.with_grid_origin(init.grid_origin);
-        let s = init.settings;
+        let mut s = init.settings;
         let slot = s.page_texels + 2;
         let atlas_side = s.atlas_slots * slot;
         let max_side = d.limits().max_texture_dimension_2d;
@@ -1525,6 +1621,16 @@ impl VtGpu {
                 "atlas {atlas_side}² exceeds the device's {max_side}"
             )));
         }
+        log_block_compress_skip(&s, d);
+        let compress_on = block_compress_active(&s, d);
+        if compress_on {
+            // The scratch strip holds one page per slot height. The planner maps every page it
+            // plans, so its budget must not exceed what the strip can bake in one frame.
+            let fit = (max_side / slot).max(1);
+            s.rebakes_per_frame = s.rebakes_per_frame.min(fit / 2);
+            s.bakes_per_frame = s.bakes_per_frame.min(fit - s.rebakes_per_frame);
+        }
+        let compress_batch = s.bakes_per_frame.saturating_add(s.rebakes_per_frame).max(1);
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let params_buffer = buffer(
             d,
@@ -1574,6 +1680,20 @@ impl VtGpu {
             u64::from(node_cells) * u64::from(node_cells) * 4,
             storage,
         );
+        let atlas_format = if compress_on {
+            wgpu::TextureFormat::Bc3RgbaUnorm
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+        let atlas_usage = if compress_on {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+        };
         let atlas: [wgpu::Texture; 4] = std::array::from_fn(|i| {
             let texture = d.create_texture(&wgpu::TextureDescriptor {
                 label: Some("terrain vt atlas"),
@@ -1585,17 +1705,50 @@ impl VtGpu {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: ATLAS_FORMATS[i],
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                format: atlas_format,
+                usage: atlas_usage,
                 view_formats: &[],
             });
             regia_render::resource_inspector::track(&format!("terrain vt atlas {i}"), &texture);
             texture
         });
-        let atlas_storage: [wgpu::TextureView; 4] =
-            std::array::from_fn(|i| atlas[i].create_view(&wgpu::TextureViewDescriptor::default()));
+        let (atlas_storage, scratch_sample) = if compress_on {
+            let scratch_h = slot.saturating_mul(compress_batch);
+            let scratch: [wgpu::Texture; 4] = std::array::from_fn(|i| {
+                let texture = d.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("terrain vt bcn scratch"),
+                    size: wgpu::Extent3d {
+                        width: slot,
+                        height: scratch_h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                regia_render::resource_inspector::track(&format!("terrain vt bcn scratch {i}"), &texture);
+                texture
+            });
+            let storage =
+                std::array::from_fn(|i| scratch[i].create_view(&wgpu::TextureViewDescriptor::default()));
+            let sample = std::array::from_fn(|i| {
+                scratch[i].create_view(&wgpu::TextureViewDescriptor {
+                    usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+                    ..Default::default()
+                })
+            });
+            (storage, Some(sample))
+        } else {
+            (
+                std::array::from_fn(|i| atlas[i].create_view(&wgpu::TextureViewDescriptor::default())),
+                None,
+            )
+        };
         // Map E only where the colour pass reads it (the split modes keep the slopes in B).
         let whole = s.cache == VtCache::Surface;
         let e_side = if whole { atlas_side } else { 1 };
@@ -1804,7 +1957,48 @@ impl VtGpu {
                 ),
             )
         });
-        let slot_bytes = alloc_bytes + u64::from(STAMPS) * 8;
+        let compress = scratch_sample.map(|sample| {
+            let strip_h = slot.saturating_mul(compress_batch);
+            let need = regia_render::bcn_encode::padded_bytes(
+                regia_render::bcn_encode::BcnFormat::Bc3,
+                slot,
+                strip_h,
+            );
+            let align = u64::from(d.limits().min_storage_buffer_offset_alignment).max(256);
+            let region = need.div_ceil(align) * align;
+            let encode_queries = stamps.then(|| {
+                (
+                    d.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some("terrain vt bcn timestamps"),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 2,
+                    }),
+                    buffer(
+                        d,
+                        "terrain vt bcn timestamp resolve",
+                        16,
+                        wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    ),
+                )
+            });
+            VtCompress {
+                device: d.clone(),
+                encoder: regia_render::bcn_encode::BcnGpuEncoder::new(d),
+                scratch_sample: sample,
+                block_buf: buffer(
+                    d,
+                    "terrain vt bcn blocks",
+                    region.saturating_mul(4),
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                ),
+                region_bytes: region,
+                batch: compress_batch,
+                slot,
+                queries: encode_queries,
+            }
+        });
+        let encode_stamp_bytes = u64::from(compress.as_ref().is_some_and(|c| c.queries.is_some())) * 16;
+        let slot_bytes = alloc_bytes + u64::from(STAMPS) * 8 + encode_stamp_bytes;
         let ring = (0..READBACK_SLOTS)
             .map(|_| ReadSlot {
                 buffer: buffer(
@@ -1820,22 +2014,24 @@ impl VtGpu {
 
         let mut lod_offset = [0u32; 16];
         lod_offset.copy_from_slice(&layout.offsets);
+        let (cell_m, node_pad) = node_map_cells(init.world_width, init.quadtree_span, node_cells);
         let params = VtParamsUniform {
             dims: [s.lod0_texel_m, s.page_texels as f32, 1.0, slot as f32],
             info: [layout.lods as f32, layout.side0 as f32, atlas_side as f32, 1.0],
             view: [s.oversample, s.near_m, s.min_normal_y, 0.0],
-            atlas: [
-                s.atlas_slots as f32,
-                node_cells as f32,
-                init.world_width / node_cells as f32,
-                s.cache.code(),
+            atlas: [s.atlas_slots as f32, node_cells as f32, cell_m, s.cache.code()],
+            extra: [
+                if s.stochastic_lod { 1.0 } else { 0.0 },
+                if compress_on { 1.0 } else { 0.0 },
+                node_pad,
+                0.0,
             ],
-            extra: [if s.stochastic_lod { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             lod_offset,
         };
         let manager = VtPageManager::new(layout, s);
         let mut stats = manager.stats();
         stats.capacity = s.atlas_slots * s.atlas_slots;
+        stats.block_compress = compress_on;
         Ok(Self {
             settings: s,
             manager,
@@ -1886,6 +2082,8 @@ impl VtGpu {
             deferred: Vec::new(),
             stats,
             handle: init.handle.clone(),
+            compress,
+            compress_slots: Vec::new(),
         })
     }
 
@@ -2011,6 +2209,11 @@ impl VtGpu {
         if table.len() > self.updates_capacity as usize {
             self.deferred = table.split_off(self.updates_capacity as usize);
         }
+        if let Some(compress) = &self.compress {
+            debug_assert!(plan.jobs.len() <= compress.batch as usize);
+            self.compress_slots.clear();
+            self.compress_slots.extend(plan.jobs.iter().map(|job| job[3]));
+        }
         self.jobs_now = plan.jobs.len() as u32;
         self.updates_now = table.len() as u32;
         if !plan.jobs.is_empty() {
@@ -2120,9 +2323,13 @@ impl VtGpu {
         }
         let bake_ms = self.stats.bake_ms;
         let reduce_ms = self.stats.reduce_ms;
+        let encode_ms = self.stats.encode_ms;
+        let block_compress = self.compress.is_some();
         self.stats = self.manager.stats();
         self.stats.bake_ms = bake_ms;
         self.stats.reduce_ms = reduce_ms;
+        self.stats.encode_ms = encode_ms;
+        self.stats.block_compress = block_compress;
         self.stats.flushed = flushed;
         let publish_slots = self.manager.slots_need_republish(flushed);
         if publish_slots {
@@ -2169,6 +2376,14 @@ impl VtGpu {
                         let ms = |a: u64, b: u64| b.saturating_sub(a) as f32 * self.timestamp_period * 1e-6;
                         self.stats.bake_ms = ms(t(0), t(1));
                         self.stats.reduce_ms = ms(t(2), t(3));
+                    }
+                    let enc_at = stamp_at + 2 * STAMPS as usize;
+                    if self.compress.as_ref().is_some_and(|c| c.queries.is_some())
+                        && let Some(stamps) = words.get(enc_at..enc_at + 4)
+                    {
+                        let t0 = u64::from(stamps[0]) | (u64::from(stamps[1]) << 32);
+                        let t1 = u64::from(stamps[2]) | (u64::from(stamps[3]) << 32);
+                        self.stats.encode_ms = t1.saturating_sub(t0) as f32 * self.timestamp_period * 1e-6;
                     }
                 }
             }
@@ -2223,7 +2438,94 @@ impl VtGpu {
                 }
             }
         }
+        self.encode_compressed_pages(encoder);
         encoder.clear_buffer(&self.feedback_buffer, 0, None);
+    }
+
+    /// Encodes this frame's scratch strips to BC3 and copies each page into the atlas.
+    fn encode_compressed_pages(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(compress) = &self.compress else {
+            return;
+        };
+        let timestamp_writes = compress
+            .queries
+            .as_ref()
+            .map(|(qs, _)| wgpu::ComputePassTimestampWrites {
+                query_set: qs,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            });
+        if self.jobs_now == 0 {
+            if timestamp_writes.is_some() {
+                let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("terrain vt bcn encode"),
+                    timestamp_writes,
+                });
+            }
+            return;
+        }
+        let _span = tracing::trace_span!("terrain_vt_bcn").entered();
+        let slot = compress.slot;
+        let height = slot.saturating_mul(self.jobs_now);
+        let format = regia_render::bcn_encode::BcnFormat::Bc3;
+        let mut prepared = Vec::with_capacity(4);
+        for map in 0..4usize {
+            match compress.encoder.prepare(
+                &compress.device,
+                &compress.scratch_sample[map],
+                &compress.block_buf,
+                compress.region_bytes * map as u64,
+                compress.region_bytes,
+                slot,
+                height,
+                format,
+                false,
+            ) {
+                Ok(item) => prepared.push(item),
+                Err(err) => {
+                    tracing::warn!(target: "regia_terrain", "terrain vt block compression skipped this frame: {err}");
+                    if timestamp_writes.is_some() {
+                        let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("terrain vt bcn encode"),
+                            timestamp_writes,
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+        let stride = prepared[0].stride;
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("terrain vt bcn encode"),
+                timestamp_writes,
+            });
+            for item in &prepared {
+                compress.encoder.dispatch(&mut pass, item);
+            }
+        }
+        let page_rows = slot / 4;
+        for (job, atlas_slot) in self.compress_slots.iter().enumerate() {
+            let origin = wgpu::Origin3d {
+                x: (atlas_slot % self.settings.atlas_slots) * slot,
+                y: (atlas_slot / self.settings.atlas_slots) * slot,
+                z: 0,
+            };
+            let page_off = u64::try_from(job).unwrap_or(0) * u64::from(page_rows) * u64::from(stride);
+            for map in 0..4 {
+                regia_render::bcn_encode::BcnGpuEncoder::copy_blocks(
+                    encoder,
+                    &compress.block_buf,
+                    compress.region_bytes * map as u64 + page_off,
+                    stride,
+                    page_rows,
+                    &self.atlas[map],
+                    origin,
+                    slot,
+                    slot,
+                );
+            }
+        }
     }
 
     /// Feedback reduction and the copy out for the CPU, after the colour pass.
@@ -2259,12 +2561,23 @@ impl VtGpu {
         if let Some((qs, resolve)) = &self.queries {
             encoder.resolve_query_set(qs, 0..STAMPS, resolve, 0);
         }
+        if let Some(compress) = &self.compress
+            && let Some((qs, resolve)) = &compress.queries
+        {
+            encoder.resolve_query_set(qs, 0..2, resolve, 0);
+        }
         if let Some(i) = self.copy_slot
             && let Some(slot) = self.ring.get(i)
         {
             encoder.copy_buffer_to_buffer(&self.alloc_buffer, 0, &slot.buffer, 0, alloc_bytes);
             if let Some((_, resolve)) = &self.queries {
                 encoder.copy_buffer_to_buffer(resolve, 0, &slot.buffer, alloc_bytes, u64::from(STAMPS) * 8);
+            }
+            if let Some(compress) = &self.compress
+                && let Some((_, resolve)) = &compress.queries
+            {
+                let at = alloc_bytes + u64::from(STAMPS) * 8;
+                encoder.copy_buffer_to_buffer(resolve, 0, &slot.buffer, at, 16);
             }
             self.copied.store(true, Ordering::Release);
         }
@@ -2483,7 +2796,9 @@ impl TerrainVtHandle {
     }
 }
 
-/// Blocking readback of atlas slot `slot` from each of `atlas` (RGBA16F or RGBA8 maps).
+/// Blocking readback of atlas slot `slot` from each of `atlas` (RGBA16F, RGBA8, or BC3 maps).
+///
+/// A BC3 map at index 1 is map B: RGB was stored biased into 0..1, and this undoes that.
 fn read_slot(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2499,7 +2814,88 @@ fn read_slot(
         z: 0,
     };
     let mut out = Vec::with_capacity(atlas.len());
-    for texture in atlas {
+    for (map_i, texture) in atlas.iter().enumerate() {
+        if texture.format() == wgpu::TextureFormat::Bc3RgbaUnorm {
+            let blocks_x = side.div_ceil(4);
+            let blocks_y = side.div_ceil(4);
+            let stride = (blocks_x * 16).div_ceil(256) * 256;
+            let staging = buffer(
+                device,
+                "terrain vt page readback",
+                u64::from(stride) * u64::from(blocks_y),
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            );
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("terrain vt page readback"),
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: Some(blocks_y),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = staging.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| TerrainError::VirtualTexture(format!("readback poll: {e}")))?;
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                _ => return Err(TerrainError::VirtualTexture("readback map failed".into())),
+            }
+            let view = slice
+                .get_mapped_range()
+                .map_err(|e| TerrainError::VirtualTexture(format!("readback range: {e}")))?;
+            let mut tight = Vec::with_capacity((blocks_x * blocks_y * 16) as usize);
+            for row in 0..blocks_y {
+                let start = (row * stride) as usize;
+                let end = start + (blocks_x * 16) as usize;
+                if end > view.len() {
+                    break;
+                }
+                tight.extend_from_slice(&view[start..end]);
+            }
+            drop(view);
+            staging.unmap();
+            let rgba = regia_asset::bcn_decode::decode_bcn(
+                regia_asset::bcn_decode::BcnKind::Bc3,
+                side,
+                side,
+                &tight,
+            )
+            .map_err(|e| TerrainError::VirtualTexture(format!("bc3 readback: {e}")))?;
+            let mut texels = Vec::with_capacity((side * side) as usize);
+            for px in rgba.as_chunks::<4>().0 {
+                let mut t = px.map(|v| f32::from(v) / 255.0);
+                if map_i == 1 {
+                    t[0] = t[0] * 2.0 - 1.0;
+                    t[1] = t[1] * 2.0 - 1.0;
+                    t[2] = t[2] * 2.0 - 1.0;
+                }
+                texels.push(t);
+            }
+            out.push(texels);
+            continue;
+        }
         let bpp: u32 = if texture.format() == wgpu::TextureFormat::Rgba16Float {
             8
         } else {
@@ -3241,6 +3637,26 @@ mod tests {
         assert_eq!(profile.atlas_bytes(), 671_088_640);
     }
 
+    /// ADR-16665: whole-surface BC3 is 12 bytes per texel (A–D at 1, map E at 8). A relief
+    /// cache stays 32 bytes per texel even with the flag set. The default stays 40.
+    #[test]
+    fn block_compress_cuts_the_surface_atlas_to_twelve_bytes() {
+        let off = VirtualTextureSettings::default();
+        assert!(!off.block_compress);
+        assert_eq!(off.atlas_bytes(), 4096 * 4096 * 40);
+        let on = VirtualTextureSettings {
+            block_compress: true,
+            ..off
+        };
+        assert_eq!(on.atlas_bytes(), 201_326_592);
+        let relief = VirtualTextureSettings {
+            cache: VtCache::Relief,
+            block_compress: true,
+            ..off
+        };
+        assert_eq!(relief.atlas_bytes(), 4096 * 4096 * 32);
+    }
+
     /// The colour shader's 24 m floor is the whole-surface cache only (`atlas.w == 0`).
     /// `select(max(near, 24), near, atlas.w > 0.5)` keeps `near` for lighting and relief.
     #[test]
@@ -3284,6 +3700,73 @@ mod tests {
             "a different coverage did not upload"
         );
         assert_eq!(map.rebuilds, 3);
+    }
+
+    /// `vt_geo` finds the node a baked texel lies in from the node map's cell: the cell's node must
+    /// be the one whose drawn rectangle holds the point, on a padded quadtree and an off-origin
+    /// map too.
+    #[test]
+    fn the_node_map_cell_names_the_node_drawn_over_the_point() {
+        // 160 intervals under a 256-cell root is padded; 256 intervals is not.
+        for (n, origin, depth) in [
+            (257u32, [0.0f32, 0.0], None),
+            (161, [0.0, 0.0], None),
+            (161, [500.0, -300.0], None),
+            (161, [0.0, 0.0], Some(80.0f32)),
+        ] {
+            let width = (n - 1) as f32;
+            let mut map = crate::TerrainMap::from_heights(n, n, vec![0.0; (n * n) as usize], width, 1.0, 0.0)
+                .expect("map")
+                .with_grid_origin(origin)
+                .expect("origin");
+            if let Some(depth) = depth {
+                map = map.with_world_depth(depth).expect("depth");
+            }
+            let (root, grid) = (4, 16);
+            let frame = crate::cdlod::QuadtreeFrame::draw(&map, root, grid);
+            let cells = 1u32 << root;
+            let nodes: Vec<_> = (0..cells * cells)
+                .map(|i| crate::cdlod::QuadNode {
+                    level: 0,
+                    x: i % cells,
+                    z: i / cells,
+                })
+                .collect();
+            let mut node_map = NodeMapCpu::new(cells);
+            node_map.rebuild(1, 0, nodes.iter().copied().zip(0u32..));
+            let (cell_m, pad) = node_map_cells(map.quadtree_width(), frame.span(), cells);
+            if n == 257 {
+                assert_eq!(
+                    (cell_m, pad),
+                    (width / cells as f32, 0.0),
+                    "an unpadded map keeps its cells"
+                );
+            }
+            // `vt_quad_half`: the negated minimum corner of the page square.
+            let corner = origin.map(|o| 0.5 * map.quadtree_width() - o);
+            for step in 0..200 {
+                let t = (step as f32 + 0.5) / 200.0 - 0.5;
+                let xz = [
+                    origin[0] + t * map.world_width(),
+                    origin[1] - t * map.world_depth(),
+                ];
+                let cell = [0, 1].map(|a| ((xz[a] + corner[a] + pad) / cell_m).floor() as u32);
+                let slot = node_map.cpu[(cell[1] * cells + cell[0]) as usize];
+                assert_ne!(slot, 0);
+                let (x, z, size) = frame.node_rect(nodes[slot as usize - 1]);
+                let eps = 1.0e-3;
+                assert!(
+                    xz[0] >= x - eps
+                        && xz[0] <= x + size + eps
+                        && xz[1] >= z - eps
+                        && xz[1] <= z + size + eps,
+                    "{n} samples, origin {origin:?}: {xz:?} is not in node ({x}, {z}) + {size}"
+                );
+            }
+        }
+        let shader = include_str!("terrain.wgsl");
+        assert!(shader.contains("let cell_xz = xz + vt_quad_half() + vec2<f32>(vt_bake.extra.z);"));
+        assert!(shader.contains("floor(cell_xz / vt_bake.atlas.z)"));
     }
 
     /// The node map stores node-buffer slots. A held camera selection whose base slot moves

@@ -91,8 +91,13 @@ ship). A value the game set in code stays. A bad file logs the warning `ui_setti
 | Method | Params | Does |
 |---|---|---|
 | `ui.set_group` | `node` / `name` / `text`, `group_opacity?` (0..1, `null` removes), `clip?` (`none`, `rect`, `rounded`), `mask?` (`{image, fit?}` or `{asset, fit?}`, `null` removes) | Sets a node's group, clip and mask; returns `{before, after, changed, warning?}` |
-| `ui.layer_stats` | none | `{nodes: {groups, rounded_clips, masks}, plan: {layers, skipped_opaque, skipped_single, skipped_empty, over_budget, bytes}, draw: {drawn, max_depth, mask_passes, pool_slots, pool_bytes, created_total, freed_total, backdrops_in_layers}, budget_bytes}` |
+| `ui.layer_stats` | none | `{nodes: {groups, rounded_clips, masks}, plan: {layers, skipped_opaque, skipped_single, skipped_empty, over_budget, bytes}, draw: {drawn, max_depth, mask_passes, pool_slots, pool_bytes, created_total, freed_total, backdrops_in_layers, reduced}, budget_bytes}` |
 | `ui.set_scale_mode` | `root?`, `mode?` (`constant_pixel`, `constant_physical`, `scale_with_screen`, `integer`), `reference?` `[w, h]`, `match_width?`, `dpi_curve?` (`[[dpi, scale], ...]`, `null` removes) | Sets one root's (or every root's) scale mode and the DPI curve; returns `{roots: [{root, mode, scale, letterbox}], dpi_curve}` |
+
+A group whose layer would be larger than the device's `max_texture_dimension_2d` is drawn into a smaller layer and
+scaled back when it is composited: softer, but with the same size, clip and mask, and no validation error. Offsets and
+radii inside it shrink by the same factor. `draw.reduced` counts those layers; 0 on a device whose textures cover the window.
+`UiRenderer::set_max_effect_side` lowers the limit, to look at the result on any device.
 
 Error reasons (`data.reason`): `ui_group_opacity_out_of_range`, `ui_clip_unknown`, `ui_mask_image_required`,
 `ui_mask_fit_unknown`, `ui_mask_asset_not_found`, `ui_mask_asset_failed`, `ui_reference_invalid`, `ui_reference_required`, `ui_scale_mode_unknown`,

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "ui/frame_lose.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 812,
+        params_hash: "b3:291426bfdad6b1eb54791b9a639ce772ce1d3db05e9e4773c9d6972fa8798af2",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:d1bbc715bc344da4b007d855a0725257bc1a08d0afcd27312459666e64058358",
+)

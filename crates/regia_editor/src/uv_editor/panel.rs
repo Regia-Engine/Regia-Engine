@@ -189,6 +189,7 @@ enum UiAction {
     CancelAsyncUnwrap,
     UnwrapIslands,
     Project,
+    ToggleProjectionGizmo,
     Pack,
     Align(UvAlign),
     Distribute(UvDistribute),
@@ -351,7 +352,7 @@ pub fn uv_editor_panel(ui: &mut egui::Ui, world: &mut World) {
     ui.horizontal_wrapped(|ui| {
         let save_lbl = ui.label(tr!("ed-uv-editor-save-path-label", "Model path:"));
         ui.add(
-            egui::TextEdit::singleline(&mut ui_state.save_path)
+            crate::controls::floor_singleline(ui, &mut ui_state.save_path)
                 .desired_width(ui.spacing().text_edit_width * 0.9),
         )
         .labelled_by(save_lbl.id);
@@ -524,7 +525,14 @@ pub fn uv_editor_panel(ui: &mut egui::Ui, world: &mut World) {
                     .id_salt("uv_editor_tools_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        draw_tools_column(ui, &mut ui_state, editable, doc_tri_count, &mut actions);
+                        draw_tools_column(
+                            ui,
+                            &mut ui_state,
+                            editable,
+                            state.projection_gizmo.active,
+                            doc_tri_count,
+                            &mut actions,
+                        );
                     });
             },
         );
@@ -589,6 +597,7 @@ fn draw_tools_column(
     ui: &mut egui::Ui,
     ui_state: &mut UvPanelUiState,
     editable: bool,
+    proj_gizmo_active: bool,
     doc_tri_count: usize,
     actions: &mut Vec<UiAction>,
 ) {
@@ -662,11 +671,13 @@ fn draw_tools_column(
     ui.horizontal_wrapped(|ui| {
         for method in [
             UnwrapMethod::Fast,
+            UnwrapMethod::Foil,
             UnwrapMethod::AngleBased,
             UnwrapMethod::Conformal,
         ] {
             let label = match method {
                 UnwrapMethod::Fast => tr!("ed-uv-editor-unwrap-fast", "Fast"),
+                UnwrapMethod::Foil => tr!("ed-uv-editor-unwrap-foil", "Foil"),
                 UnwrapMethod::AngleBased => tr!("ed-uv-editor-unwrap-angle", "Angle"),
                 UnwrapMethod::Conformal => tr!("ed-uv-editor-unwrap-conformal", "Conformal"),
             };
@@ -744,6 +755,15 @@ fn draw_tools_column(
         .clicked()
         {
             actions.push(UiAction::Project);
+        }
+        let gizmo_lbl = tr!("ed-uv-editor-proj-gizmo", "3D Gizmo");
+        let gizmo_shown = if proj_gizmo_active {
+            format!("[{gizmo_lbl}]")
+        } else {
+            gizmo_lbl
+        };
+        if action_button_text(ui, &UV_VIEW_TOGGLE, &gizmo_shown).clicked() {
+            actions.push(UiAction::ToggleProjectionGizmo);
         }
     });
 
@@ -1437,6 +1457,23 @@ fn run_panel_action(world: &mut World, action: UiAction) {
         UiAction::Project => {
             let r = super::project(world, None, None, ui_state.project_mode, ui_state.project_fit);
             record_result(world, r);
+        }
+        UiAction::ToggleProjectionGizmo => {
+            let active = world
+                .get_resource::<UvEditorState>()
+                .is_some_and(|s| s.projection_gizmo.active);
+            if active {
+                super::close_projection_gizmo(world);
+            } else {
+                let r = super::open_projection_gizmo(
+                    world,
+                    ui_state.project_mode,
+                    None,
+                    None,
+                    ui_state.project_fit,
+                );
+                record_result(world, r);
+            }
         }
         UiAction::Pack => {
             let r = super::pack_extended(

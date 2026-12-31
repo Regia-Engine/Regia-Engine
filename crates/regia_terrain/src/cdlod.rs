@@ -519,9 +519,14 @@ impl MinMaxPyramid {
         }
         let (w, h) = (map.width(), map.height());
         let leaf_dim = 1u32 << self.root_level;
-        // Leaf nodes covering the dirty samples, one node of margin for the shared edges.
-        let [x0, z0] = map.sample_to_world(dirty.col_start, dirty.row_start);
-        let [x1, z1] = map.sample_to_world(dirty.col_end.saturating_sub(1), dirty.row_end.saturating_sub(1));
+        // Leaf nodes whose samples can include a dirty one, one node of margin for the shared edges.
+        // A node's range takes in the sample past each of its edges, which on leaves smaller than
+        // the sample spacing is more than one node away: go one sample out on every side.
+        let [x0, z0] = map.sample_to_world(
+            dirty.col_start.saturating_sub(1),
+            dirty.row_start.saturating_sub(1),
+        );
+        let [x1, z1] = map.sample_to_world(dirty.col_end.min(w - 1), dirty.row_end.min(h - 1));
         // Leaf nodes are counted from the corner of the frame the pyramid was built in.
         let frame = self.frame(map);
         let leaf_size = frame.node_size(0);
@@ -1564,6 +1569,39 @@ mod tests {
                         eval_node_vertex_filtered(&map, &mips, &config, coarse, root_level, cgx, cgz, 0.0);
                     assert!((vf[1] - vc[1]).abs() < 1e-4, "level {l}: {vf:?} vs {vc:?}");
                 }
+            }
+        }
+    }
+
+    /// A leaf range takes in the samples just outside the leaf, so an edit one sample past a leaf
+    /// smaller than the sample spacing still reaches it.
+    #[test]
+    fn a_region_update_equals_a_fresh_build_with_leaves_below_the_sample_spacing() {
+        for (cols, rows, depth, root_level) in [
+            (33u32, 33u32, 128.0f32, 7u32),
+            (9, 65, 128.0, 6),
+            (17, 33, 64.0, 6),
+        ] {
+            let flat = vec![0.0; (cols * rows) as usize];
+            let mut map = TerrainMap::from_heights(cols, rows, flat, 128.0, 10.0, 0.0)
+                .expect("map")
+                .with_world_depth(depth)
+                .expect("depth");
+            for (col, row) in [(cols / 2, rows / 2), (3, 5), (cols - 2, 1)] {
+                let mut pyramid = MinMaxPyramid::build(&map, root_level).expect("build");
+                map.set_height((row * cols + col) as usize, 7.0 + col as f32 * 0.1);
+                let dirty = DirtyRect {
+                    col_start: col,
+                    col_end: col + 1,
+                    row_start: row,
+                    row_end: row + 1,
+                };
+                pyramid.update_region(&map, &dirty);
+                let fresh = MinMaxPyramid::build(&map, root_level).expect("build");
+                assert_eq!(
+                    pyramid.levels, fresh.levels,
+                    "{cols}x{rows}, sample ({col}, {row})"
+                );
             }
         }
     }

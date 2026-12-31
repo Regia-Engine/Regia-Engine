@@ -402,7 +402,7 @@ impl UiAnimDoc {
 
     /// Reads and parses `path`.
     pub fn open(path: &Path) -> Result<Self, UiAnimError> {
-        let text = std::fs::read_to_string(path)
+        let text = regia_agent::confined_fs::read_to_string(path)
             .map_err(|e| UiAnimError::new("io", format!("{}: {e}", path.display())))?;
         Self::open_text(&text, Some(path.to_path_buf()))
     }
@@ -594,6 +594,7 @@ impl UiAnimDoc {
             ));
         }
         let io = |e: std::io::Error| UiAnimError::new("io", format!("{}: {e}", path.display()));
+        crate::atomic_write::guard_direct_write_io(&path).map_err(io)?;
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
         {
@@ -604,8 +605,8 @@ impl UiAnimDoc {
             .and_then(|n| n.to_str())
             .unwrap_or("lib.uianim.ron");
         let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, &text).map_err(io)?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
+        regia_agent::confined_fs::write(&tmp, &text).map_err(io)?;
+        regia_agent::confined_fs::rename(&tmp, &path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             io(e)
         })?;

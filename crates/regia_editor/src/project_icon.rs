@@ -112,7 +112,7 @@ pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 pub fn current_icon(root: &Path) -> Option<IconInfo> {
     use std::io::Read as _;
     let path = root.join(ICON_REL);
-    let file = std::fs::File::open(&path).ok()?;
+    let file = regia_agent::confined_fs::open(&path).ok()?;
     let meta = file.metadata().ok().filter(std::fs::Metadata::is_file)?;
     let mut header = Vec::with_capacity(24);
     file.take(24).read_to_end(&mut header).ok()?;
@@ -130,7 +130,7 @@ pub fn current_icon(root: &Path) -> Option<IconInfo> {
 /// `icon_source_missing`, `icon_not_png` (the bytes do not start with a PNG header) or
 /// `icon_write_failed`.
 pub fn set_project_icon(root: &Path, source: &Path) -> Result<IconInfo, IconError> {
-    let bytes = std::fs::read(source).map_err(|e| {
+    let bytes = regia_agent::confined_fs::read(source).map_err(|e| {
         IconError::new(
             "icon_source_missing",
             format!("cannot read {}: {e}", source.display()),

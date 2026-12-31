@@ -321,9 +321,9 @@ pub struct FoliageConfig {
     pub resistance: ResistanceSettings,
     /// Rustle audio.
     pub rustle: RustleSettings,
-    /// Reserved for `FoliageSway` to read the wind field's mean at the instance instead of the
-    /// global wind (default off for existing projects, spec 141 § 11.1; not yet wired in
-    /// `FoliageSway`).
+    /// `FoliageSway` materials read the wind field's mean at the view instead of the scene wind
+    /// (spec 141 § 11.1, ADR-14802; `foliage_dynamics::field_sway`). Default off, so existing
+    /// projects draw as before.
     pub field_drives_sway: bool,
 }
 

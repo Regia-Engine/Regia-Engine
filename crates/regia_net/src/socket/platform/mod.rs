@@ -4,14 +4,16 @@
 //! the same functions; one without the calls reports `Unsupported`, and the transport carries on
 //! with the defaults.
 
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(unix)]
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(super) use unix::recv_batch;
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub(crate) use unix::ReadySet;
+#[cfg(unix)]
 pub(super) use unix::{
     is_size_refusal, read_buffer, read_dont_fragment, set_buffer, set_dont_fragment, set_dscp,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) use unix::{recv_batch, send_batch};
 
 #[cfg(windows)]
 mod windows;
@@ -20,9 +22,9 @@ pub(super) use windows::{
     is_size_refusal, read_buffer, read_dont_fragment, set_buffer, set_dont_fragment, set_dscp,
 };
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+#[cfg(not(any(unix, windows)))]
 mod other;
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+#[cfg(not(any(unix, windows)))]
 pub(super) use other::{
     is_size_refusal, read_buffer, read_dont_fragment, set_buffer, set_dont_fragment, set_dscp,
 };

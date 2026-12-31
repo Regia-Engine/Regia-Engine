@@ -31,6 +31,13 @@ pub struct GrassRequest {
     /// 3 fade (the rank-band shrink), 4 the foliage profile's transmission through each blade
     /// toward the sun, raw linear RGB (ADR-3170).
     pub debug_view: u32,
+    /// The ground past the blades takes the field's colour and cover from the grass set and its
+    /// mask (ADR-16655); `None` follows the tier ([`super::GrassBudget::far_tint`], off in all).
+    pub far_tint: Option<bool>,
+    /// Darken the ground under the grass from the grass mask on the Low tier (ADR-16718);
+    /// `None` follows the frame's render profile (`TerrainBudget::grass_grounding`, off in every
+    /// preset). Other tiers ignore it.
+    pub grounding: Option<bool>,
 }
 
 impl Default for GrassRequest {
@@ -43,6 +50,8 @@ impl Default for GrassRequest {
             shadows: true,
             sway_scale: 1.0,
             debug_view: 0,
+            far_tint: None,
+            grounding: None,
         }
     }
 }
@@ -159,6 +168,10 @@ pub struct GrassReport {
     /// The blades took the foliage profile's transmission this frame: the render profile's
     /// subsurface switch is on (`TerrainBudget::foliage_subsurface`, ADR-3170).
     pub subsurface: bool,
+    /// The terrain darkened the ground under the grass from the grass mask this frame
+    /// (`TerrainBudget::grass_grounding` or [`GrassRequest::grounding`], Low tier only, ADR-16718).
+    /// Always false on a device with fewer than 48 sampled textures per shader stage.
+    pub grounding: bool,
     /// The blast gust the grass bent to this frame ([`TerrainGrassHandle::set_gust`]).
     pub gust: Option<GrassGust>,
     /// The blades read the trample field this frame (spec 141 § 7.2, ADR-11174): a
@@ -168,6 +181,12 @@ pub struct GrassReport {
     pub trample_stamps: u32,
     /// Gust fronts the blades responded to this frame (spec 141 § 7.1).
     pub gust_fronts: u32,
+    /// The ground carries the field past the blades this frame (ADR-16655): asked for, grass
+    /// enabled in a tier that draws, and the device has room for the mask
+    /// ([`Self::far_tint_supported`]).
+    pub far_tint: bool,
+    /// The device can bind the far tint's mask next to the terrain's own textures.
+    pub far_tint_supported: bool,
 }
 
 #[derive(Default)]
@@ -188,12 +207,40 @@ struct HandleState {
     masks_refused: u64,
     /// Masks the layer took since the handle was made.
     masks_replaced: u64,
+    /// The set the layer draws, published by the layer (`None` on a handle without one).
+    set: Option<Arc<super::GrassSet>>,
+    /// The set in effect came from [`TerrainGrassHandle::load_set`], not from the host.
+    set_loaded: bool,
+    /// Material layers of the drawn terrain, from the layer's last frame.
+    terrain_layers: Option<usize>,
+    /// A set the layer bakes and takes on its next frame.
+    pending_set: Option<GrassSetLoad>,
+    /// Loaded sets the layer took.
+    sets_loaded: u64,
+    /// Loaded sets the layer refused.
+    sets_refused: u64,
+    /// Why the layer refused the last loaded set; cleared by one it takes.
+    set_error: Option<String>,
     gust: Option<GrassGust>,
+    /// Luminance-preserving grass colour (ADR-16411). `None` leaves the authored blade colours.
+    season_remap: Option<regia_render::SeasonRemap>,
     /// The trample field's frame for the layer (spec 141 § 7.2, ADR-11174).
     trample: Option<super::trample_run::GrassTrampleUpload>,
     /// The layer (re)allocated its texel buffer: the field re-sends every texel.
     trample_resync: bool,
     report: GrassReport,
+}
+
+/// A grass set to draw instead of the one in effect ([`TerrainGrassHandle::load_set`]), with the
+/// bake inputs the drawn terrain does not hold itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GrassSetLoad {
+    /// The set to draw.
+    pub set: super::GrassSet,
+    /// The density maps the set's classes name, by asset path.
+    pub density_maps: crate::DensityMaps,
+    /// The per-class density multipliers in effect (biomes, density paint).
+    pub multipliers: Option<super::GrassMultipliers>,
 }
 
 /// Shared grass state (see the module docs). Cloning shares it.
@@ -316,6 +363,18 @@ impl TerrainGrassHandle {
         self.lock().gust
     }
 
+    /// Sets the luminance-preserving colour for every grass class that has no per-class map
+    /// (ADR-16411). An identity or absent map clears it, so the blades stay as authored.
+    pub fn set_season_remap(&self, remap: Option<regia_render::SeasonRemap>) {
+        self.lock().season_remap = remap.filter(|remap| remap.is_active());
+    }
+
+    /// The grass colour map in effect.
+    #[must_use]
+    pub fn season_remap(&self) -> Option<regia_render::SeasonRemap> {
+        self.lock().season_remap
+    }
+
     /// Takes the queued edits (the layer applies them).
     pub(crate) fn take_edits(&self) -> Vec<[f32; 4]> {
         std::mem::take(&mut self.lock().edits)
@@ -361,6 +420,99 @@ impl TerrainGrassHandle {
     #[must_use]
     pub fn masks_refused(&self) -> u64 {
         self.lock().masks_refused
+    }
+
+    /// Queues `load` in place of the set in effect. On its next frame the layer bakes the set's
+    /// mask from the terrain it draws (heights, material layers, painted weights, holes) at the
+    /// drawn mask's side, then draws it; the request (tier, density, range) stays. A set the bake
+    /// refuses leaves the drawn one as it was ([`Self::set_error`]).
+    ///
+    /// Drops a mask queued by [`Self::replace_mask`]: it was baked for the set being replaced.
+    /// Edits applied to the old mask ([`Self::scale_density`]) do not carry over; edits still
+    /// queued apply to the new one. A later call replaces a set not yet taken.
+    pub fn load_set(&self, load: GrassSetLoad) {
+        let mut state = self.lock();
+        state.pending_mask = None;
+        state.pending_set = Some(load);
+    }
+
+    /// The set the layer draws; `None` on a handle no [`crate::GrassLayer`] made.
+    #[must_use]
+    pub fn set(&self) -> Option<Arc<super::GrassSet>> {
+        self.lock().set.clone()
+    }
+
+    /// The set queued by [`Self::load_set`] and not yet taken.
+    #[must_use]
+    pub fn pending_set(&self) -> Option<super::GrassSet> {
+        self.lock().pending_set.as_ref().map(|load| load.set.clone())
+    }
+
+    /// The runtime-loaded set a mask must be baked from: the queued one, else the drawn one when
+    /// it was loaded; `None` while the host's own set is in effect.
+    #[must_use]
+    pub fn loaded_set(&self) -> Option<super::GrassSet> {
+        let state = self.lock();
+        match &state.pending_set {
+            Some(load) => Some(load.set.clone()),
+            None if state.set_loaded => state.set.as_deref().cloned(),
+            None => None,
+        }
+    }
+
+    /// Material layers of the terrain the grass grows on; `None` until the layer's first frame.
+    #[must_use]
+    pub fn terrain_layers(&self) -> Option<usize> {
+        self.lock().terrain_layers
+    }
+
+    /// Loaded sets the layer took.
+    #[must_use]
+    pub fn sets_loaded(&self) -> u64 {
+        self.lock().sets_loaded
+    }
+
+    /// Loaded sets the layer refused.
+    #[must_use]
+    pub fn sets_refused(&self) -> u64 {
+        self.lock().sets_refused
+    }
+
+    /// Why the layer refused the last loaded set; `None` once it takes one.
+    #[must_use]
+    pub fn set_error(&self) -> Option<String> {
+        self.lock().set_error.clone()
+    }
+
+    /// Publishes the set the layer was made with.
+    pub(crate) fn publish_set(&self, set: &super::GrassSet) {
+        self.lock().set = Some(Arc::new(set.clone()));
+    }
+
+    /// Records the drawn terrain's material layer count and takes the queued set (the layer, once
+    /// per frame).
+    pub(crate) fn take_set(&self, terrain_layers: usize) -> Option<GrassSetLoad> {
+        let mut state = self.lock();
+        state.terrain_layers = Some(terrain_layers);
+        state.pending_set.take()
+    }
+
+    /// Records that the layer draws the loaded `set`.
+    pub(crate) fn note_set_taken(&self, set: &super::GrassSet) {
+        let mut state = self.lock();
+        state.set = Some(Arc::new(set.clone()));
+        state.set_loaded = true;
+        state.sets_loaded += 1;
+        state.set_error = None;
+    }
+
+    /// Records that the layer kept its set because the queued one failed to bake. A mask queued
+    /// since was baked from the refused set ([`Self::loaded_set`]) and goes with it.
+    pub(crate) fn note_set_refused(&self, error: String) {
+        let mut state = self.lock();
+        state.pending_mask = None;
+        state.sets_refused += 1;
+        state.set_error = Some(error);
     }
 
     /// Hands the layer the trample field's frame (`update_grass_trample`); a frame the layer has
@@ -511,5 +663,50 @@ mod tests {
 
     fn serde_json_like(r: &GrassRequest) -> String {
         ron::to_string(r).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_loaded_set_queues_until_taken_and_drops_the_old_sets_mask() {
+        use crate::grass::{GrassMask, GrassMaskInputs, GrassSet};
+        let handle = TerrainGrassHandle::linked();
+        assert!(handle.set().is_none() && handle.loaded_set().is_none());
+        handle.publish_set(&GrassSet::winter());
+        assert!(
+            handle.loaded_set().is_none(),
+            "the host's set is not a loaded one"
+        );
+
+        let field = regia_asset::Heightfield {
+            width: 9,
+            height: 9,
+            samples: vec![0; 81],
+        };
+        let map = crate::TerrainMap::new(&field, 16.0, 1.0, 0.0).expect("map");
+        let mask = GrassMask::build(&GrassSet::winter(), &GrassMaskInputs::new(&map)).expect("mask");
+        handle.replace_mask(mask);
+        handle.load_set(GrassSetLoad {
+            set: GrassSet::summer(),
+            ..GrassSetLoad::default()
+        });
+        assert!(
+            handle.pending_mask().is_none(),
+            "the queued mask was the old set's"
+        );
+        assert_eq!(handle.pending_set(), Some(GrassSet::summer()));
+        assert_eq!(handle.loaded_set(), Some(GrassSet::summer()));
+        assert_eq!(handle.set().as_deref(), Some(&GrassSet::winter()), "still drawn");
+
+        let load = handle.take_set(3).expect("queued");
+        assert_eq!(handle.terrain_layers(), Some(3));
+        handle.note_set_refused("no".into());
+        assert_eq!((handle.sets_loaded(), handle.sets_refused()), (0, 1));
+        assert_eq!(handle.set_error().as_deref(), Some("no"));
+        assert!(handle.loaded_set().is_none());
+
+        handle.note_set_taken(&load.set);
+        assert_eq!((handle.sets_loaded(), handle.sets_refused()), (1, 1));
+        assert!(handle.set_error().is_none());
+        assert_eq!(handle.loaded_set(), Some(GrassSet::summer()));
+        assert!(handle.take_set(3).is_none());
     }
 }

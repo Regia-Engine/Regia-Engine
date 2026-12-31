@@ -12,6 +12,8 @@
 //!   last frame are counted.
 //! - **Traversal course** ([`course`]): a character swims a pool, vaults a wall, mantles a block and
 //!   climbs a ladder.
+//! - **Crew clothing** ([`crew`]): a walking crew in simulated jackets and trousers, one of them falling as a
+//!   ragdoll, with a particle budget and a distance limit that move garments to a cheaper level.
 //!
 //! [`build_app`] makes the headless app (agent tests attach the agent plugin to it); [`run`] steps it a
 //! fixed number of 60 Hz steps and returns a [`LabReport`] whose `digest` covers the physics state: equal
@@ -21,6 +23,8 @@ use std::fmt;
 use std::time::Duration;
 
 pub mod course;
+pub mod crew;
+pub mod mechanisms;
 
 use regia_animation::demo_rig::{DemoRig, demo_humanoid};
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
@@ -377,4 +381,54 @@ pub fn run(config: &LabConfig) -> Result<LabReport, LabError> {
         debug_collections: app.world().resource::<PhysicsDebugDraw>().stats().collections,
         digest: app.world().resource::<PhysicsWorld>().state_digest() ^ drop.digest.rotate_left(17),
     })
+}
+
+#[cfg(test)]
+mod det_thread_hash {
+    use super::*;
+    use regia_app::{ScheduleExecutor, ScheduleExecutorSetting};
+
+    const TICKS: u32 = 48;
+
+    fn digests(threads: Option<usize>) -> (Vec<u64>, String) {
+        let config = LabConfig {
+            stack_height: 4,
+            steps: TICKS,
+            ragdoll_steps: 0,
+            ..LabConfig::default()
+        };
+        let (mut app, _) = build_app_with(&config, |app| match threads {
+            None => {
+                app.set_schedule_executor(ScheduleExecutor::SingleThreaded);
+            }
+            Some(n) => {
+                app.set_schedule_executor(ScheduleExecutor::DeterministicParallel);
+                app.world_mut()
+                    .resource_mut::<ScheduleExecutorSetting>()
+                    .deterministic_threads = n;
+            }
+        });
+        let mut out = Vec::with_capacity(usize::try_from(TICKS).unwrap_or(48));
+        for _ in 0..TICKS {
+            app.update();
+            out.push(app.world().resource::<PhysicsWorld>().state_digest());
+        }
+        let rejected = app
+            .world()
+            .resource::<ScheduleExecutorSetting>()
+            .deterministic_rejections();
+        (out, format!("{rejected:?}"))
+    }
+
+    #[test]
+    fn sim_hash_matches_at_thread_counts() {
+        let (reference, _) = digests(None);
+        for threads in [1usize, 2, 4, 8] {
+            let (hashes, rejected) = digests(Some(threads));
+            assert_eq!(
+                hashes, reference,
+                "physics_lab at {threads} threads diverged; rejections: {rejected}"
+            );
+        }
+    }
 }

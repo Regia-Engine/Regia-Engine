@@ -24,10 +24,11 @@ repeat count, an optional progress value and optional action buttons.
 
 Panels post through the center: the material, rig, conversation, state tree, behavior tree, utility,
 procedural generation, motion-matching database, animation, logic, prefab and GOAP editors, the Content
-Browser, Project Settings, the status bar's own messages, agent-session notices (as warnings) and
-asset-watch reload errors (as errors). A panel message without a level gets one from its words: text naming
-an error, a failure or something that cannot be done is an error, text naming a warning is a warning, and
-anything else is info.
+Browser, Project Settings (including XR settings and the physics layer matrix), the Screenshot dialog,
+in-editor and launched-game hot-reload reports, the status bar's own messages, agent-session notices
+(as warnings) and asset-watch reload errors (as errors). A panel message without a level gets one from
+its words: text naming an error, a failure or something that cannot be done is an error, text naming a
+warning is a warning, and anything else is info.
 
 ## Methods
 
@@ -88,3 +89,17 @@ editor.notifications_action {"id": 1.0, "action": "<action>"}
 editor.notifications_dismiss
 editor.notifications_silence
 ```
+
+## Assistant suggestions
+
+`editor.notifications_post` accepts an optional `show_me` object. Give it a panel id (`panel`),
+an `entity` id, an `asset` path, or a `file` path with an optional `line`. The target opens after
+the maker selects **Show me**. Unknown panel ids and ambiguous targets return `F0002`.
+
+```json
+{"method":"editor.notifications_post","params":{"text":"Inspect the selection","show_me":{"panel":"inspector"}}}
+```
+
+The project's [Agent seat](agent-seat.md) controls suggestion visibility. Off-seat connection
+notices have maker-controlled Disconnect and Allow for this session actions; assistant attempts
+to activate those actions return `seat_owner_only`.

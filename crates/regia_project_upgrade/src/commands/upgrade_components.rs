@@ -2,7 +2,8 @@
 //! Reflected components inside scene files that carry a frozen format of their own (ADR-2323):
 //! `post-volume` (v3, `regia_render::post_volumes::PostVolume`), `physical-camera` (v1,
 //! `regia_render::lens::PhysicalCamera`), `lens-effects` (v1, `regia_render::lens_effects::LensEffects`,
-//! ADR-3196) and `procgen-painted-points` (v2, `regia_procgen::painted::PaintedPoints`, ADR-7215).
+//! ADR-3196), `mesh-paint` (v1, `regia_render::mesh_paint::MeshPaint`, ADR-16676) and
+//! `procgen-painted-points` (v2, `regia_procgen::painted::PaintedPoints`, ADR-7215).
 //!
 //! Each owning crate migrates them at load time, so an old component always reads; `regia
 //! upgrade-project` also lists them per scene file (`.level.ron`, `.prefab.ron`) and per level
@@ -45,6 +46,8 @@ pub(crate) const PAINTED_POINTS_TYPE_PATH: &str = "regia_procgen::painted::Paint
 
 /// The type path a [`regia_render::LensEffects`] is stored under.
 pub(crate) const LENS_EFFECTS_TYPE_PATH: &str = "regia_render::lens_effects::LensEffects";
+/// The type path a [`regia_render::MeshPaint`] is stored under.
+pub(crate) const MESH_PAINT_TYPE_PATH: &str = "regia_render::mesh_paint::MeshPaint";
 
 fn typed<T: regia_ecs::reflect::Reflect + regia_ecs::reflect::TypePath>(
     raw: &str,
@@ -89,6 +92,13 @@ fn migrate_lens_effects(raw: &str, registry: &TypeRegistry) -> Result<String, St
     encode(&effects, registry)
 }
 
+fn migrate_mesh_paint(raw: &str, registry: &TypeRegistry) -> Result<String, String> {
+    let paint = typed::<regia_render::MeshPaint>(raw, registry)?
+        .migrate()
+        .map_err(|e| e.to_string())?;
+    encode(&paint, registry)
+}
+
 fn migrate_painted_points(raw: &str, registry: &TypeRegistry) -> Result<String, String> {
     let mut painted = typed::<regia_procgen::painted::PaintedPoints>(raw, registry)?;
     painted.migrate()?;
@@ -96,7 +106,7 @@ fn migrate_painted_points(raw: &str, registry: &TypeRegistry) -> Result<String, 
 }
 
 /// Every embedded component format.
-pub(crate) fn embedded_formats() -> [EmbeddedFormat; 4] {
+pub(crate) fn embedded_formats() -> [EmbeddedFormat; 5] {
     [
         EmbeddedFormat {
             name: "post-volume",
@@ -118,6 +128,13 @@ pub(crate) fn embedded_formats() -> [EmbeddedFormat; 4] {
             current: regia_render::LENS_EFFECTS_FORMAT_VERSION,
             register: regia_render::register_lens_effects_types,
             migrate_value: migrate_lens_effects,
+        },
+        EmbeddedFormat {
+            name: "mesh-paint",
+            type_path: MESH_PAINT_TYPE_PATH,
+            current: regia_render::mesh_paint::MESH_PAINT_FORMAT_VERSION,
+            register: regia_render::mesh_paint::register_mesh_paint_types,
+            migrate_value: migrate_mesh_paint,
         },
         EmbeddedFormat {
             name: "procgen-painted-points",
@@ -165,6 +182,59 @@ pub(crate) fn embedded_versions(bytes: &[u8]) -> Result<Vec<(&'static str, u32, 
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let file = SceneFile::from_ron_str(text).map_err(|e| e.to_string())?;
     Ok(entity_versions(&file.entities.iter().collect::<Vec<_>>()))
+}
+
+/// The records of one part of a level that has layer files: the level file itself, or a layer file.
+/// They are not validated, because a parent link may lead into another part.
+pub(crate) enum LevelPart {
+    /// `.level.ron`.
+    Level(SceneFile),
+    /// `.layer.ron`.
+    Layer(regia_scene::layer_file::LayerFile),
+}
+
+impl LevelPart {
+    /// Reads the part stored at `path` and brings its records to the current scene version.
+    pub(crate) fn read(path: &Path, bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.ends_with(regia_scene::layer_file::LAYER_FILE_SUFFIX) {
+            regia_scene::layer_file::migrate_layer_file(path, text)
+                .map(Self::Layer)
+                .map_err(|e| e.to_string())
+        } else {
+            SceneFile::from_ron_str_unvalidated(text)
+                .map(Self::Level)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// As [`embedded_versions`].
+    pub(crate) fn embedded_versions(&self) -> Vec<(&'static str, u32, u32)> {
+        entity_versions(&match self {
+            Self::Level(scene) => scene.entities.iter().collect::<Vec<_>>(),
+            Self::Layer(file) => file.entities.iter().map(|record| &record.entity).collect(),
+        })
+    }
+
+    /// Rewrites every component of `format` at its current version.
+    pub(crate) fn migrate_embedded(&mut self, format: &EmbeddedFormat) -> Result<(), String> {
+        match self {
+            Self::Level(scene) => migrate_entities(format, scene.entities.iter_mut()),
+            Self::Layer(file) => {
+                migrate_entities(format, file.entities.iter_mut().map(|record| &mut record.entity))
+            }
+        }
+    }
+
+    /// The part's file text at the current versions.
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let text = match self {
+            Self::Level(scene) => scene.to_ron_string(),
+            Self::Layer(file) => file.to_ron_string(),
+        };
+        text.map(String::into_bytes).map_err(|e| e.to_string())
+    }
 }
 
 /// [`embedded_versions`] for a level directory (`<name>.level.d/`, spec 37 § 3.5): every entity
@@ -222,7 +292,9 @@ pub(crate) fn migrate_embedded(format: &EmbeddedFormat, bytes: &[u8]) -> Result<
 /// components and writes the directory back, which rewrites only the entity files whose bytes
 /// changed. Returns the number of files written.
 pub(crate) fn migrate_level_dir_components(format: &EmbeddedFormat, root: &Path) -> Result<usize, String> {
-    let (mut scene, _) = regia_scene::level_dir::read_level_dir(root).map_err(|e| e.to_string())?;
+    let (mut scene, _) =
+        regia_scene::level_dir::read_level_dir_unvalidated(root).map_err(|e| e.to_string())?;
+    regia_scene::level_dir::validate_with_layers(root, &scene).map_err(|e| e.to_string())?;
     migrate_entities(format, scene.entities.iter_mut())?;
     let report = regia_scene::level_dir::write_level_dir(root, &scene).map_err(|e| e.to_string())?;
     Ok(report.written.len())
@@ -404,5 +476,66 @@ mod tests {
         assert_eq!(painted.points[0].layer, 2);
         assert_eq!(painted.points[0].yaw, 0.0);
         assert_eq!(painted.layer_names, vec!["rocks".to_string()]);
+    }
+
+    /// A level with one painted mesh; `version` is the component's own version field.
+    fn painted_level(version: &str) -> String {
+        format!(
+            r#"(
+    format_version: {scene},
+    entities: [
+        (
+            guid: "7c1d0a2e-8b64-4a35-9d20-6f1e2b3c4d5c",
+            components: {{
+                "regia_render::mesh_paint::MeshPaint": ({version}parts: [(vertex_count: 3, colors: [4278190335, 4278255360, 4294901760]), (vertex_count: 0, colors: [])]),
+            }},
+        ),
+    ],
+)"#,
+            scene = regia_scene::format::SCENE_FORMAT_VERSION,
+        )
+    }
+
+    #[test]
+    fn kib_vertex_paint_persistence_unversioned_paint_upgrades_with_its_colors() {
+        let level = painted_level("");
+        let found = embedded_versions(level.as_bytes()).expect("loads");
+        let &[("mesh-paint", 0, current)] = found.as_slice() else {
+            panic!("a painted level lists the mesh-paint format: {found:?}")
+        };
+        let format = embedded_format("mesh-paint").expect("registered");
+        let out = migrate_embedded(&format, level.as_bytes()).expect("migrates");
+        assert_eq!(
+            embedded_versions(&out).expect("loads"),
+            vec![("mesh-paint", current, current)]
+        );
+        let file = SceneFile::from_ron_str(std::str::from_utf8(&out).expect("utf8")).expect("loads");
+        let mut registry = TypeRegistry::default();
+        (format.register)(&mut registry);
+        let raw = file.entities[0].components["regia_render::mesh_paint::MeshPaint"].get_ron();
+        let paint: regia_render::MeshPaint = typed(raw, &registry).expect("decodes");
+        assert_eq!(
+            paint.parts.len(),
+            2,
+            "part order is the layer order, empty layers included"
+        );
+        assert_eq!(paint.parts[0].colors, vec![0xFF00_00FF, 0xFF00_FF00, 0xFFFF_0000]);
+        assert_eq!(paint.parts[0].vertex_count, 3);
+        assert!(paint.parts[1].colors.is_empty());
+        assert_eq!(
+            migrate_embedded(&format, &out).expect("current paint re-saves"),
+            out,
+            "a current file is unchanged"
+        );
+    }
+
+    #[test]
+    fn kib_vertex_paint_persistence_newer_paint_is_refused() {
+        let level = painted_level("format_version: 99, ");
+        let found = embedded_versions(level.as_bytes()).expect("loads");
+        assert_eq!(found.first().map(|row| (row.0, row.1)), Some(("mesh-paint", 99)));
+        let format = embedded_format("mesh-paint").expect("registered");
+        let error = migrate_embedded(&format, level.as_bytes()).expect_err("a newer paint is not rewritten");
+        assert!(error.contains("99"), "{error}");
     }
 }

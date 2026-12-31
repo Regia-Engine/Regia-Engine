@@ -20,8 +20,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::WorldFormatError;
 
-/// The current `.wvoxels` format version.
-pub const HLOD_VOXELS_FORMAT_VERSION: u32 = 1;
+/// The current `.wvoxels` format version. Version 2 adds [`HlodVoxelNode::shape`] (ADR-16415).
+pub const HLOD_VOXELS_FORMAT_VERSION: u32 = 2;
+/// [`HlodVoxelNode::shape`] for a box voxel proxy.
+pub const HLOD_SCATTER_SHAPE_BOXES: u8 = 0;
+/// [`HlodVoxelNode::shape`] for a cooked canopy-skin mesh.
+pub const HLOD_SCATTER_SHAPE_SKIN: u8 = 1;
+/// [`HlodVoxelNode::shape`] for cooked canopy crowns, one hull per tree (ADR-16649).
+pub const HLOD_SCATTER_SHAPE_CROWNS: u8 = 2;
 /// The cooked header's type path of an HLOD voxel table.
 pub const HLOD_VOXELS_TYPE_PATH: &str = "regia_world::hlod_voxels::HlodVoxels";
 /// The cooked header's type path of one voxel proxy (the `voxel-far` format).
@@ -47,7 +53,8 @@ pub struct HlodVoxels {
 /// One node's voxel proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HlodVoxelNode {
-    /// The cooked `VoxelFarProxy` ([`hlod_voxel_proxy_id`]).
+    /// The cooked file of the node's [`Self::shape`]: a `VoxelFarProxy` ([`hlod_voxel_proxy_id`]), a
+    /// mesh ([`hlod_skin_proxy_id`]) or `CanopyCrowns` ([`hlod_crowns_proxy_id`]).
     pub proxy: AssetId,
     /// Its position in the origin space: the proxy's coordinates are relative to this cell's center.
     pub anchor: [i64; 3],
@@ -59,6 +66,9 @@ pub struct HlodVoxelNode {
     pub voxel_size_m: f32,
     /// Bytes of the cooked proxy file.
     pub bytes: u64,
+    /// Which proxy the node draws: [`HLOD_SCATTER_SHAPE_BOXES`], [`HLOD_SCATTER_SHAPE_SKIN`] or
+    /// [`HLOD_SCATTER_SHAPE_CROWNS`]. Any other value is [`WorldFormatError::Corrupt`].
+    pub shape: u8,
 }
 
 impl HlodVoxels {
@@ -152,12 +162,41 @@ impl HlodVoxels {
                 supported: HLOD_VOXELS_FORMAT_VERSION,
             });
         }
-        let table: Self = postcard::from_bytes(body).map_err(|e| WorldFormatError::Decode(e.to_string()))?;
+        // Version 1 has no shape byte. Postcard is not self-describing, so it decodes as the frozen
+        // struct and becomes version 2 with every node Boxes.
+        let mut table = if found < HLOD_VOXELS_FORMAT_VERSION {
+            let old: v1::HlodVoxelsV1 =
+                postcard::from_bytes(body).map_err(|e| WorldFormatError::Decode(e.to_string()))?;
+            old.into_current()
+        } else {
+            postcard::from_bytes(body).map_err(|e| WorldFormatError::Decode(e.to_string()))?
+        };
+        table.format_version = HLOD_VOXELS_FORMAT_VERSION;
         table.validate()?;
         Ok(table)
     }
 
-    /// Checks what the runtime relies on: a bounded node list and finite, positive voxel sizes.
+    /// This table as a version 1 file (no shape byte): what a cook before ADR-16415 wrote.
+    ///
+    /// # Errors
+    ///
+    /// The table does not encode.
+    pub fn to_v1_bytes(&self) -> Result<Vec<u8>, WorldFormatError> {
+        let old = v1::HlodVoxelsV1::of(self);
+        let payload = postcard::to_allocvec(&old).map_err(|e| WorldFormatError::Decode(e.to_string()))?;
+        let header = CookedHeader {
+            format_version: COOKED_FORMAT_VERSION,
+            type_tag: TypePathHash::of(HLOD_VOXELS_TYPE_PATH),
+            asset_id: hlod_voxels_id(LevelId(self.level)),
+            importer_version: pack_importer_version(1, 0, 0),
+            dependencies: self.nodes.iter().flatten().map(|n| n.proxy).collect(),
+            payload_len: payload.len() as u64,
+        };
+        Ok(encode_cooked_file(&header, &payload)?)
+    }
+
+    /// Checks what the runtime relies on: a bounded node list, finite positive voxel sizes, and a
+    /// known shape byte.
     ///
     /// # Errors
     ///
@@ -170,17 +209,120 @@ impl HlodVoxels {
             )));
         }
         for (index, node) in self.nodes.iter().enumerate() {
-            if let Some(node) = node
-                && !(node.voxel_size_m.is_finite() && node.voxel_size_m > 0.0)
-            {
+            let Some(node) = node else {
+                continue;
+            };
+            if !(node.voxel_size_m.is_finite() && node.voxel_size_m > 0.0) {
                 return Err(WorldFormatError::Corrupt(format!(
                     "node {index}: voxel size {} is not a positive length",
                     node.voxel_size_m
                 )));
             }
+            if node.shape > HLOD_SCATTER_SHAPE_CROWNS {
+                return Err(WorldFormatError::Corrupt(format!(
+                    "node {index}: shape {} is not boxes ({HLOD_SCATTER_SHAPE_BOXES}), skin ({HLOD_SCATTER_SHAPE_SKIN}) or \
+                     crowns ({HLOD_SCATTER_SHAPE_CROWNS})",
+                    node.shape
+                )));
+            }
         }
         Ok(())
     }
+}
+
+/// A version 1 `.wvoxels` payload: the same fields as version 2 without [`HlodVoxelNode::shape`].
+mod v1 {
+    use super::{HLOD_SCATTER_SHAPE_BOXES, HlodVoxelNode, HlodVoxels};
+    use regia_asset::AssetId;
+    use regia_core::id::Guid;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub(super) struct HlodVoxelsV1 {
+        pub format_version: u32,
+        pub level: Guid,
+        pub resolution: u32,
+        pub nodes: Vec<Option<HlodVoxelNodeV1>>,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub(super) struct HlodVoxelNodeV1 {
+        pub proxy: AssetId,
+        pub anchor: [i64; 3],
+        pub instances: u32,
+        pub voxels: u32,
+        pub voxel_size_m: f32,
+        pub bytes: u64,
+    }
+
+    impl HlodVoxelsV1 {
+        pub(super) fn of(table: &HlodVoxels) -> Self {
+            Self {
+                format_version: 1,
+                level: table.level,
+                resolution: table.resolution,
+                nodes: table
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        node.map(|node| HlodVoxelNodeV1 {
+                            proxy: node.proxy,
+                            anchor: node.anchor,
+                            instances: node.instances,
+                            voxels: node.voxels,
+                            voxel_size_m: node.voxel_size_m,
+                            bytes: node.bytes,
+                        })
+                    })
+                    .collect(),
+            }
+        }
+
+        pub(super) fn into_current(self) -> HlodVoxels {
+            HlodVoxels {
+                format_version: super::HLOD_VOXELS_FORMAT_VERSION,
+                level: self.level,
+                resolution: self.resolution,
+                nodes: self
+                    .nodes
+                    .into_iter()
+                    .map(|node| {
+                        node.map(|node| HlodVoxelNode {
+                            proxy: node.proxy,
+                            anchor: node.anchor,
+                            instances: node.instances,
+                            voxels: node.voxels,
+                            voxel_size_m: node.voxel_size_m,
+                            bytes: node.bytes,
+                            shape: HLOD_SCATTER_SHAPE_BOXES,
+                        })
+                    })
+                    .collect(),
+            }
+        }
+    }
+}
+
+/// Rewrites a cooked `.wvoxels` of an older version at [`HLOD_VOXELS_FORMAT_VERSION`]. `Ok(None)`
+/// when the file is current or not a voxel table.
+///
+/// # Errors
+///
+/// The file is corrupt, newer than this build, or does not decode.
+pub fn migrate_hlod_voxels_file(bytes: &[u8]) -> Result<Option<Vec<u8>>, WorldFormatError> {
+    let Some(version) = hlod_voxels_file_version(bytes)? else {
+        return Ok(None);
+    };
+    if version >= HLOD_VOXELS_FORMAT_VERSION {
+        if version > HLOD_VOXELS_FORMAT_VERSION {
+            return Err(WorldFormatError::Newer {
+                found: version,
+                supported: HLOD_VOXELS_FORMAT_VERSION,
+            });
+        }
+        return Ok(None);
+    }
+    HlodVoxels::decode_any(bytes)?.to_bytes().map(Some)
 }
 
 /// The asset id of a level's HLOD voxel table.
@@ -193,6 +335,29 @@ pub fn hlod_voxels_id(level: LevelId) -> AssetId {
 #[must_use]
 pub fn hlod_voxel_proxy_id(level: LevelId, node: u32) -> AssetId {
     AssetId::sub_asset(AssetId(level.0), &format!("hlod/{node}/voxels"))
+}
+
+/// The asset id of node `node`'s canopy skin mesh (`hlod/<node>/skin`).
+#[must_use]
+pub fn hlod_skin_proxy_id(level: LevelId, node: u32) -> AssetId {
+    AssetId::sub_asset(AssetId(level.0), &format!("hlod/{node}/skin"))
+}
+
+/// The asset id of node `node`'s canopy crowns (`hlod/<node>/crowns`).
+#[must_use]
+pub fn hlod_crowns_proxy_id(level: LevelId, node: u32) -> AssetId {
+    AssetId::sub_asset(AssetId(level.0), &format!("hlod/{node}/crowns"))
+}
+
+/// `"boxes"`, `"skin"`, `"crowns"`, or `"unknown"` for a shape byte the table refused.
+#[must_use]
+pub fn hlod_scatter_shape_name(shape: u8) -> &'static str {
+    match shape {
+        HLOD_SCATTER_SHAPE_BOXES => "boxes",
+        HLOD_SCATTER_SHAPE_SKIN => "skin",
+        HLOD_SCATTER_SHAPE_CROWNS => "crowns",
+        _ => "unknown",
+    }
 }
 
 /// The `format_version` of a cooked HLOD voxel table, or `Ok(None)` when the file is a cooked file
@@ -223,11 +388,11 @@ pub fn hlod_voxels_schema_fingerprint() -> String {
     ])
 }
 
-/// The `from` versions of `.wvoxels`'s migration steps, for `check-formats`: none yet (version 1 is
-/// the first).
+/// The `from` versions of `.wvoxels`'s migration steps, for `check-formats`: version 1 gains the
+/// shape byte (ADR-16415).
 #[must_use]
 pub fn hlod_voxels_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
 }
 
 #[cfg(test)]
@@ -252,6 +417,7 @@ mod tests {
                     voxels: 900,
                     voxel_size_m: 2.0,
                     bytes: 12_345,
+                    shape: HLOD_SCATTER_SHAPE_BOXES,
                 }),
             ],
         }
@@ -264,7 +430,7 @@ mod tests {
         assert_eq!(HlodVoxels::decode_any(&bytes).expect("any"), table());
         let (header, _) = decode_cooked_file(&bytes).expect("header");
         assert_eq!(header.dependencies, vec![hlod_voxel_proxy_id(level(), 1)]);
-        assert_eq!(hlod_voxels_file_version(&bytes).expect("probe"), Some(1));
+        assert_eq!(hlod_voxels_file_version(&bytes).expect("probe"), Some(2));
         assert_eq!(table().count(), 1);
         assert!(table().node(0).is_none() && table().node(5).is_none());
     }
@@ -320,5 +486,38 @@ mod tests {
             Err(WorldFormatError::Corrupt(_))
         ));
         assert!(HlodVoxels::decode_any(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_version_1_table_migrates_to_boxes() {
+        let bytes = table().to_v1_bytes().expect("v1");
+        assert_eq!(hlod_voxels_file_version(&bytes).expect("probe"), Some(1));
+        let decoded = HlodVoxels::from_bytes(&bytes, level()).expect("migrate");
+        assert_eq!(decoded.format_version, HLOD_VOXELS_FORMAT_VERSION);
+        assert_eq!(decoded.nodes[1].expect("node").shape, HLOD_SCATTER_SHAPE_BOXES);
+        assert_eq!(decoded, table());
+        let rewritten = migrate_hlod_voxels_file(&bytes)
+            .expect("migrator")
+            .expect("rewritten");
+        assert_eq!(HlodVoxels::from_bytes(&rewritten, level()).expect("v2"), table());
+        assert!(
+            migrate_hlod_voxels_file(&table().to_bytes().expect("v2"))
+                .expect("current")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_unknown_shape_byte_is_corrupt() {
+        let mut bad = table();
+        bad.nodes[1].as_mut().expect("node").shape = 9;
+        let bytes = bad.to_bytes().expect("encode");
+        assert!(matches!(
+            HlodVoxels::from_bytes(&bytes, level()),
+            Err(WorldFormatError::Corrupt(_))
+        ));
+        assert_eq!(hlod_scatter_shape_name(9), "unknown");
+        assert_eq!(hlod_scatter_shape_name(HLOD_SCATTER_SHAPE_SKIN), "skin");
+        assert_eq!(hlod_scatter_shape_name(HLOD_SCATTER_SHAPE_CROWNS), "crowns");
     }
 }

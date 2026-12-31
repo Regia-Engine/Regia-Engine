@@ -20,7 +20,7 @@ are the map of terms.
 - **A programmer linking the crates.** The crate table under
   [What Regia Engine is](#what-regia-engine-is), then
   [App, plugins and schedules](fundamentals/app-and-plugins.md) and
-  [The ECS](fundamentals/ecs.md). A game is a Rust crate that path-depends on this checkout.
+  [The ECS](fundamentals/ecs.md). A game is a Rust crate that depends on the engine.
 - **An agent driving a project.** The [agent quickstart](start/quickstart-agent.md) (stdio MCP,
   the HTTP option, and one worked call), then
   [Agent protocol and MCP](user-guide/agent-protocol.md) and the

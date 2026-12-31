@@ -20,6 +20,13 @@ use std::cell::Cell;
 // linear in the candidate length, which the per-column rescan of every earlier column is not.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SCORED_CELLS: Cell<u64> = const { Cell::new(0) };
 }
 

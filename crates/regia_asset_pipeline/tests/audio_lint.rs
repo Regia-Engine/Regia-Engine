@@ -475,3 +475,36 @@ fn only_flagged_settings_preview_a_rewrite() {
     assert!(!malformed.preview.settings_ron.is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The evidence key names everything the report depends on: the class limits in `loudness.toml`,
+/// and whether the file was accepted at all.
+#[test]
+fn class_limits_and_a_broken_policy_change_the_evidence_key() {
+    let root = project("audio-lint-evidence-class");
+    let mut meter = MeterEvidence::default();
+    let bytes = wav(&sine(1.0, 0.1), 1);
+    let mut keys = Vec::new();
+    for policy in [
+        "",
+        "[classes.sfx]\nmax_duration_secs = 10.0\n",
+        "[classes.sfx]\nmax_duration_secs = 0.5\n",
+        "[classes.sfx]\nmin_sample_rate = 96000\n",
+        "[classes.sfx]\nmax_sample_rate = 96000\n",
+        "[classes.sfx]\nmax_channels = 1\n",
+        "[classes.sfx]\nmax_decoded_bytes = 65536\n",
+        "[classes.sfx]\nnormalize = false\n",
+        "unknown_key = 1\n",
+    ] {
+        write_policy(&root, policy);
+        keys.push(lint(&bytes, Some("(class: Some(sfx))"), &root, false, &mut meter).evidence_key);
+    }
+    let mut unique = keys.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), keys.len(), "{keys:?}");
+    // Another class's limits are not this sound's.
+    write_policy(&root, "[classes.music]\nmax_duration_secs = 1.0\n");
+    let other = lint(&bytes, Some("(class: Some(sfx))"), &root, false, &mut meter);
+    assert_eq!(other.evidence_key, keys[0]);
+    let _ = std::fs::remove_dir_all(&root);
+}

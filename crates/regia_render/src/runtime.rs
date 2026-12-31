@@ -126,6 +126,18 @@ impl std::hash::Hasher for AddrHasher {
 /// A map keyed by an `Arc` address ([`AddrHasher`]).
 type AddrMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherDefault<AddrHasher>>;
 
+/// Hash table sweeps visit empty buckets too. Keep headroom for normal churn and
+/// compact after a large drop so the cost of a burst does not persist.
+pub(crate) fn trim_identity_table<K, V, S>(table: &mut std::collections::HashMap<K, V, S>)
+where
+    K: Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    if table.capacity() > table.len().saturating_mul(4).max(256) {
+        table.shrink_to(table.len().saturating_mul(2));
+    }
+}
+
 /// Process-wide mesh identity: one generation id per live `Arc<CpuMesh>`, keyed by the `Arc`
 /// address. Each entry holds a `Weak`, which keeps the `Arc`'s allocation (not its vertex
 /// data) alive, so no other `Arc` can be allocated at that address while the entry exists:
@@ -224,7 +236,11 @@ impl MeshRegistry {
 
     fn retire(&mut self, id: u64) {
         let key = MESH_ID_KEY_TAG | (id << 3);
-        content_revs().remove(&key);
+        let mut revs = content_revs();
+        if revs.remove(&key).is_some() {
+            note_revisions_changed(&revs);
+        }
+        drop(revs);
         if self.released.len() >= RELEASED_KEYS_CAP {
             self.released.drain(..RELEASED_KEYS_CAP / 2);
         }
@@ -237,26 +253,40 @@ impl MeshRegistry {
             .by_addr
             .values()
             .any(|(other, weak)| *other == id && weak.strong_count() > 0);
-        if !live {
+        if !live && !self.parked.values().any(|&other| other == id) {
             self.retire(id);
         }
     }
 
     /// Drops the entries whose last `Arc` is gone and queues their keys.
     fn sweep(&mut self) {
-        let mut dead = Vec::new();
+        let _span = tracing::debug_span!("sweep_mesh_identities").entered();
+        let mut dead = crate::key_hash::KeySet::default();
         self.by_addr.retain(|_, (id, weak)| {
             let live = weak.strong_count() > 0;
             if !live {
-                dead.push(*id);
+                dead.insert(*id);
             }
             live
         });
-        dead.sort_unstable();
-        dead.dedup();
-        for id in dead {
-            self.retire_if_unaliased(id);
+        if !dead.is_empty() {
+            // One pass over surviving aliases, including IDs temporarily parked for
+            // an in-place edit. A per-retirement search costs dead × live lookups.
+            for id in self
+                .by_addr
+                .values()
+                .map(|(id, _)| id)
+                .chain(self.parked.values())
+            {
+                dead.remove(id);
+            }
+            let mut retired: Vec<_> = dead.into_iter().collect();
+            retired.sort_unstable();
+            for id in retired {
+                self.retire(id);
+            }
         }
+        trim_identity_table(&mut self.by_addr);
         self.swept_len = self.by_addr.len();
         self.sweep_counted();
     }
@@ -292,6 +322,8 @@ impl MeshRegistry {
             self.released.push(stand_in.key);
             self.dead_handles.push(stand_in.handle);
         }
+        trim_identity_table(&mut self.counted);
+        trim_identity_table(&mut self.counted_ids);
     }
 
     /// The live stand-in of counted mesh `handle`, made now when there is none.
@@ -363,8 +395,8 @@ const MATERIAL_ID_MAX: u64 = (1 << 56) - 1;
 /// renderer keeps a material's textures by its key, so an address key let a new material
 /// allocated where a dropped one lived draw with the old one's maps. Each entry's `Weak` pins the
 /// allocation, so no other material can take the address while the entry exists, and ids are
-/// never reused. A material's GPU entry is freed by the renderer's idle eviction, so no released
-/// keys are queued.
+/// never reused. GPU entries with a proven owner also check it at eviction sweeps,
+/// so no released keys are queued.
 #[derive(Default)]
 struct MaterialRegistry {
     by_addr: AddrMap<(u64, std::sync::Weak<CpuMaterial>)>,
@@ -391,7 +423,9 @@ impl MaterialRegistry {
     }
 
     fn sweep(&mut self) {
+        let _span = tracing::debug_span!("sweep_material_identities").entered();
         self.by_addr.retain(|_, (_, weak)| weak.strong_count() > 0);
+        trim_identity_table(&mut self.by_addr);
         self.swept_len = self.by_addr.len();
     }
 }
@@ -509,6 +543,79 @@ pub fn note_mesh_content_changed(mesh: &std::sync::Arc<CpuMesh>) {
     let mut revs = content_revs();
     let rev = revs.entry(key).or_insert(0);
     *rev = rev.saturating_add(1);
+    note_revisions_changed(&revs);
+    vertex_only_promises().remove(&key);
+}
+
+/// Records that `mesh`'s vertices changed and its index list did not.
+///
+/// This bumps the content revision, the same as [`note_mesh_content_changed`], and promises
+/// that the index list and an already-uploaded second UV set are unchanged. A resident mesh
+/// whose stored index fingerprint still matches rewrites the vertex buffer only: the index
+/// buffer, its range, and that second UV set stay. Positions still move, so the mesh
+/// generation advances and cluster and skin state derived from the old triangles is dropped.
+///
+/// The promise is checked. A different index list, or a different vertex or index count,
+/// writes both buffers and drops the second UV set, which is also what
+/// [`note_mesh_content_changed`] does for every same-sized rewrite. A host that changed the
+/// second UV set uses [`note_mesh_content_changed`] so the next draw uploads it again
+/// (ADR-16440).
+pub fn note_mesh_vertices_changed(mesh: &std::sync::Arc<CpuMesh>) {
+    note_mesh_content_changed(mesh);
+    vertex_only_promises().insert(mesh_key(mesh));
+}
+
+/// 64-bit fingerprint of an index list (ADR-16440).
+///
+/// Equal lists hash equal. The empty list hashes to a non-zero value. A stored fingerprint
+/// of zero means the index list was not recorded, so the next rewrite writes the index
+/// buffer too.
+#[must_use]
+pub fn index_list_fingerprint(indices: &[u32]) -> u64 {
+    crate::asset_upload::index_list_hash(indices)
+}
+
+/// True when a same-sized rewrite can leave the index buffer in place.
+///
+/// `stored` is the fingerprint recorded with the resident index buffer. Zero means it was
+/// not recorded. The caller also requires [`note_mesh_vertices_changed`] for this mesh:
+/// [`note_mesh_content_changed`] writes the index buffer even when this returns true, and
+/// drops the second UV set.
+#[must_use]
+pub fn vertex_only_rewrite(stored: u64, indices: &[u32]) -> bool {
+    stored != 0 && stored == index_list_fingerprint(indices)
+}
+
+fn vertex_only_promises() -> std::sync::MutexGuard<'static, std::collections::HashSet<u64>> {
+    static PROMISES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    PROMISES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The vertex-only promise from [`note_mesh_vertices_changed`], including a LOD or dither key
+/// of that mesh. False after [`note_mesh_content_changed`] for the same mesh.
+pub(crate) fn vertex_only_promised(key: u64) -> bool {
+    vertex_only_promises().contains(&content_base_key(key))
+}
+
+#[cfg(test)]
+mod vertex_only_tests {
+    use super::{index_list_fingerprint, vertex_only_rewrite};
+
+    #[test]
+    fn a_matching_index_list_is_vertex_only_and_an_unrecorded_list_is_not() {
+        let indices = [0u32, 1, 2];
+        let hash = index_list_fingerprint(&indices);
+        assert_ne!(hash, 0);
+        assert_eq!(hash, index_list_fingerprint(&indices));
+        assert!(vertex_only_rewrite(hash, &indices));
+        assert!(!vertex_only_rewrite(0, &indices));
+        assert!(!vertex_only_rewrite(hash, &[0, 2, 1]));
+        assert_ne!(index_list_fingerprint(&[]), 0);
+    }
 }
 
 /// Edits `mesh` in place when this task holds the only strong [`Arc`].
@@ -560,6 +667,49 @@ pub fn with_unique_mesh_mut<R>(mesh: &mut Arc<CpuMesh>, edit: impl FnOnce(&mut C
 #[must_use]
 pub fn mesh_content_revision(key: u64) -> u64 {
     content_revs().get(&content_base_key(key)).copied().unwrap_or(0)
+}
+
+/// Changes of the revision table so far ([`MeshRevisions::refresh`]).
+static REVISION_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a change of the revision table. Takes the table as proof that its lock is held.
+fn note_revisions_changed(_held: &std::collections::HashMap<u64, u64>) {
+    REVISION_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// A copy of the content revisions that many threads read without the table's lock.
+#[derive(Default)]
+pub(crate) struct MeshRevisions {
+    /// The change count of the copied table; `None` before the first copy.
+    copied: Option<u64>,
+    revs: crate::key_hash::KeyMap<u64, u64>,
+}
+
+impl MeshRevisions {
+    /// Copies the table if it changed since the last copy.
+    pub(crate) fn refresh(&mut self) {
+        let changes = || REVISION_CHANGES.load(std::sync::atomic::Ordering::Acquire);
+        if self.copied == Some(changes()) {
+            return;
+        }
+        let table = content_revs();
+        self.copied = Some(changes());
+        self.revs.clear();
+        self.revs.extend(table.iter().map(|(&key, &rev)| (key, rev)));
+    }
+
+    /// [`mesh_content_revision`] as of the last [`Self::refresh`].
+    pub(crate) fn of(&self, key: u64) -> u64 {
+        if self.revs.is_empty() {
+            return 0;
+        }
+        self.revs.get(&content_base_key(key)).copied().unwrap_or(0)
+    }
+
+    /// True when no mesh has a recorded content revision as of the last [`Self::refresh`].
+    pub(crate) fn is_empty(&self) -> bool {
+        self.revs.is_empty()
+    }
 }
 
 /// The mesh key a variant key was derived from. A dithered copy xors
@@ -698,6 +848,51 @@ impl MeshRenderer {
 #[derive(Component, Debug, Clone, Copy, Default)]
 pub struct NotShadowCaster;
 
+/// Marks a [`MeshRenderer`] entity as the sky (ADR-16538): a host's sky dome or backdrop shell.
+/// Extraction draws it with [`CpuMaterial::as_sky_mesh`] of its material: first in the sky layer,
+/// right after the sky background and before every other sky-layer draw (stars, a moon, clouds
+/// draw over it), only where no opaque surface was drawn (terrain in front covers it, near or
+/// far), with no depth write, no fog, no shadow and no motion vectors. An opaque material draws
+/// through the blend pipeline at its base color alpha. The mesh must lie inside the camera's
+/// near and far planes; keep it camera-relative. The derived material is built once per source
+/// material `Arc` and kept while an entity uses it. Without it a mesh draws as before.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use regia_render::{CpuMaterial, CpuMesh, MeshRenderer, SkyMesh};
+///
+/// let dome = Arc::new(CpuMesh { vertices: vec![], indices: vec![] });
+/// let material = Arc::new(CpuMaterial::default());
+/// let bundle = (MeshRenderer::new(dome, material), SkyMesh);
+/// # let _ = bundle;
+/// ```
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct SkyMesh;
+
+/// The derived sky materials of [`SkyMesh`] entities, keyed by the source material's address:
+/// `(source, derived, used this frame)`. Each entry holds the source `Arc`, so its address cannot
+/// be reused while the entry lives, and the derived `Arc`, whose identity keeps the renderer's
+/// material cache entry across frames.
+type SkyMeshMaterials = std::collections::HashMap<usize, (Arc<CpuMaterial>, Arc<CpuMaterial>, bool)>;
+
+/// The sky material for `source`, built on first use.
+fn sky_mesh_material(cache: &mut SkyMeshMaterials, source: &Arc<CpuMaterial>) -> Arc<CpuMaterial> {
+    let entry = cache
+        .entry(Arc::as_ptr(source) as usize)
+        .or_insert_with(|| (Arc::clone(source), Arc::new(source.as_sky_mesh()), false));
+    entry.2 = true;
+    Arc::clone(&entry.1)
+}
+
+/// Drops the sky materials no entity used since the last call.
+fn end_sky_mesh_frame(cache: &mut SkyMeshMaterials) {
+    if !cache.is_empty() {
+        cache.retain(|_, (_, _, used)| std::mem::take(used));
+    }
+}
+
 /// Which shadow views a [`MeshRenderer`] entity is drawn into, when it is not the default
 /// [`crate::ShadowCast::All`] (ADR-3253): HLOD proxies cast with [`crate::ShadowCast::Local`] so they
 /// reach only the far sun cascades their distance picks. [`NotShadowCaster`] wins over it, and an
@@ -738,6 +933,18 @@ pub struct MeshLodFade(pub f32);
 /// read `TexCoord1` sample it; without it they get the first set.
 #[derive(Component, Clone, Debug)]
 pub struct MeshUv1(pub Arc<Vec<[f32; 2]>>);
+
+/// Optional per-vertex directional curvature (`CURVATURE`, ADR-16822) of the entity's
+/// [`MeshRenderer`] mesh, one `[k_t, k_b]` pair per vertex in inverse metres (`1/m`, object
+/// space; positive = convex). When present and silhouette POM is active, the shader marches
+/// against the local quadric `z(u, v) = -0.5 * (k_t u^2 + k_b v^2)` instead of the tangent
+/// plane. When absent, the mesh executes the exact flat Part A path.
+///
+/// The stream needs one entry per vertex of the mesh's CPU copy. These draws march the flat path:
+/// a mesh uploaded without a CPU copy, a LOD during its cross-fade, and a morphed or
+/// compute-skinned mesh.
+#[derive(Component, Clone, Debug)]
+pub struct MeshCurvature(pub Arc<Vec<[f32; 2]>>);
 
 /// A level-serializable mesh reference: what a `.level.ron` / `.prefab.ron` stores for a
 /// placed mesh (`specs/14` A2). [`MeshRenderer`] holds the loaded data and is never saved;
@@ -800,6 +1007,7 @@ pub fn register_render_types(app: &mut App) {
         // Lightmap receivers are level content (ADR-2313, scene format v11).
         .register_type::<crate::lightmap::LightmapReceiver>()
         .register_type::<crate::Camera>()
+        .register_type::<crate::CameraFullOrientation>()
         .register_type::<crate::RenderTarget>()
         .register_type::<crate::ClearMode>()
         .register_type::<DirectionalLight>()
@@ -808,6 +1016,7 @@ pub fn register_render_types(app: &mut App) {
         .register_type::<PointLight>()
         .register_type::<SpotLight>()
         .register_type::<crate::LightSourceSize>()
+        .register_type::<crate::Weathering>()
         // Light layer masks are level content (ADR-12507, scene format v16).
         .register_type::<crate::LightLayers>()
         .register_type::<crate::FogVolumeComponent>()
@@ -831,11 +1040,20 @@ pub fn register_render_types(app: &mut App) {
         .register_type::<crate::PhysicalCamera>()
         .register_type::<crate::CameraExposureMode>()
         .register_type::<crate::DepthOfFieldMode>()
-        // Lens effects in scene files (ADR-3196).
+        .register_type::<crate::MotionBlurSettings>()
+        // Lens effects in scene files (ADR-3196) and optical veiling glare (ADR-15937).
         .register_type::<crate::LensEffects>()
+        .register_type::<crate::LensGlare>()
+        // Vertex paint of placed meshes is level content (book/agents/mesh-paint.md).
+        .register_type::<crate::MeshPaint>()
         // Local reflection captures are level content (ADR-2860); their bake is the level's `.fcap`.
         .register_type::<crate::LocalCapture>()
-        .register_type::<[f32; 3]>();
+        .register_type::<[f32; 3]>()
+        // View-model membership on an entity (ADR-16445). `scene.get_entity` lists it.
+        .register_type::<crate::view_model::ViewModel>()
+        // Per-object motion blur limit (ADR-16999): scene content, keyable by path.
+        .register_type::<crate::ObjectMotionBlur>()
+        .register_type::<crate::MotionBlurScope>();
 }
 
 /// Joint palette of a skinned mesh in world space, written each frame by the
@@ -1141,7 +1359,8 @@ impl RenderSettings {
     /// The preset whose table row the active profile is, or `None` for a customised profile.
     /// The quality detector's terrain virtual texture lever
     /// ([`crate::quality::QualityTier::apply_for_gpu`]) does not make a profile customised, and
-    /// neither does [`RenderProfile::frame_pipelining`], which leaves the frames as they are, or a
+    /// neither does [`RenderProfile::frame_pipelining`] or [`RenderProfile::parallel_encode`],
+    /// which leave the frames as they are, or a
     /// feature no preset turns on (subsurface scattering, blue noise, order-independent
     /// transparency, the radiance cache, the visibility path selection, ADR-2106; the visibility
     /// buffer switch and the sun's shadow trace; the subsurface kernel and the grass's
@@ -1170,8 +1389,13 @@ impl RenderSettings {
     ) -> Option<RenderProfilePreset> {
         let mut profile = self.profile.clone();
         profile.terrain_budget.virtual_texture = false;
+        // Frame pipelining leaves the frames as they are; masked so a switched flag keeps the preset.
         profile.frame_pipelining = crate::FramePipelining::OFF;
+        // Changes no pixel (ADR-16074); masked on both sides, as rows differ.
+        profile.parallel_encode = false;
         profile.subsurface_scattering = false;
+        profile.mesh_blend = false;
+        profile.glass_caustics = false;
         profile.blue_noise = false;
         profile.order_independent_transparency = false;
         // Set at runtime by `render.set_oit { mode }` (ADR-10993).
@@ -1196,6 +1420,10 @@ impl RenderSettings {
         profile.rt_reflections = false;
         profile.subsurface_kernel = crate::subsurface::SubsurfaceKernel::Screen;
         profile.terrain_budget.foliage_subsurface = false;
+        // Opt-in BC atlas pages (ADR-16665). Off in every preset.
+        profile.terrain_budget.vt_block_compress = false;
+        // The Low tier's grass grounding is a host's opt-in (ADR-16718).
+        profile.terrain_budget.grass_grounding = false;
 
         // Set at runtime by a host or `render.set_visbuffer_residency` (ADR-3118).
         profile.cluster_residency = crate::visbuffer::ClusterResidency::OFF;
@@ -1228,9 +1456,18 @@ impl RenderSettings {
             // each row is compared with the profile's own value.
             candidate.capsule_occlusion = profile.capsule_occlusion;
             candidate.sun_shadow_trace = profile.sun_shadow_trace;
+            candidate.parallel_encode = profile.parallel_encode;
             // Level of detail by the internal height changes triangle counts, not the tier other
             // systems pick by (ADR-10126): a host may set it with any row.
             candidate.lod_at_render_height = profile.lod_at_render_height;
+            // The planar-reflection view cap is a cost switch (ADR-15274): turning it on for
+            // Mobile or the Deck, or off for a desktop row, keeps the preset.
+            candidate.max_planar_reflectors = profile.max_planar_reflectors;
+            // Set at runtime by `render.set_lava_heat_haze` (ADR-16606). Rows differ (0 or 1),
+            // so both sides take the profile's value and a runtime strength keeps the preset.
+            candidate.lava_heat_haze = profile.lava_heat_haze;
+            // How often the sky tables follow the sun moves no tier (`render.set_weather`).
+            candidate.sky_update_hz = profile.sky_update_hz;
             candidate == profile
         };
         RenderProfilePreset::WITH_OFFLINE
@@ -1359,6 +1596,8 @@ impl Default for RuntimeRenderer {
         renderer.reserve_instances(RUNTIME_INSTANCE_RESERVE);
         // The lens effects pass (ADR-1863) records only on views whose post settings ask for it.
         renderer.enable_lens_effects();
+        // The lens weather pass (ADR-16458) records only on views with rain or grit.
+        renderer.enable_lens_weather();
         Self(renderer)
     }
 }
@@ -1442,6 +1681,10 @@ pub struct ExtractedCamera {
     /// `normalize(target − eye)` gives the forward direction to `f32` precision anywhere in the
     /// world (ADR-1488). It is not one unit ahead: normalize `target − eye` for the direction.
     pub target: [f32; 3],
+    /// World-space direction the picture's up axis follows: exactly +Y for a camera without roll or
+    /// whose roll is not drawn ([`crate::camera_draws_roll`]), else the camera's own unit up axis
+    /// ([`crate::view_math::camera_view_up`]).
+    pub up: [f32; 3],
     /// Vertical field of view in radians.
     pub fov_y: f32,
     /// Near plane.
@@ -1524,6 +1767,8 @@ pub struct ExtractedMesh {
 /// from the ECS by [`extract_frame`].
 #[derive(Default, Resource, Clone)]
 pub struct ExtractedFrame {
+    /// Resident world-space splats and runtime quality settings.
+    pub splat_scene: crate::gaussian_splats::SplatScene,
     /// Sparse world-aligned fields, empty when no volume entities exist (ADR-11222).
     pub sparse_volumes: Vec<crate::sparse_volumes::SparseVolumeInstance>,
     /// Integration and coarse sun-shadow quality for the sparse fields.
@@ -1540,6 +1785,8 @@ pub struct ExtractedFrame {
     /// view (`specs/13` § 6, § 10, § 11; ADR-7211). The render systems hand it to
     /// [`crate::FrameRenderer::set_lights_views`].
     pub lights_views: crate::LightsViews,
+    /// Active matcap source for [`crate::DebugViewMode::Matcap`] (ADR-15975).
+    pub matcap_source: crate::matcap::MatcapSource,
     /// Point and spot lights.
     pub local_lights: Vec<LabLocalLight>,
     /// The entity of each point and spot light [`extract_frame`] put in [`Self::local_lights`],
@@ -1583,6 +1830,8 @@ pub struct ExtractedFrame {
     pub valley_mist: Option<crate::ValleyMist>,
     /// Interior volumes. A camera eye inside one drops sky IBL for that view.
     pub interiors: Vec<InteriorVolume>,
+    /// Water volumes (ADR-14253). A camera eye inside one activates underwater fog for that view.
+    pub water_volumes: Vec<crate::WaterVolume>,
     /// Shell tested with [`crate::detect_enclosure`] when no volume contains the eye.
     pub enclosure: Option<SdfScene>,
     /// Cardinal reach for [`Self::enclosure`], metres. Non-positive disables the test.
@@ -1616,11 +1865,20 @@ pub struct ExtractedFrame {
     /// Masked instances ([`crate::mask_decals::extract_mask_decals`]; empty without
     /// [`crate::MaskDecals`] components). Pass them to [`crate::FrameRenderer::set_mask_decals`].
     pub mask_decals: Vec<crate::MaskDecalInstance>,
+    /// Entities with their own weathering ([`crate::weathering::extract_weathering`]; empty without
+    /// [`crate::Weathering`] components). Pass them to [`crate::FrameRenderer::set_weathering`].
+    pub weathering: Vec<crate::WeatheringInstance>,
     /// The camera entity of each of [`Self::views`], index for index, as [`extract_frame`] found
     /// them (ADR-7217: the agent's `camera` screenshot target renders one named camera). A host
     /// that pushes views of its own leaves this shorter than `views`; [`Self::view_index_of`]
     /// then answers `None`.
     pub view_entities: Vec<Entity>,
+    /// World-space up vector for each entry in [`Self::views`], index for index (ADR-15937).
+    /// `[0.0; 3]` means the default world `+Y`; cameras whose roll is drawn
+    /// ([`crate::camera_draws_roll`]) store their view's up axis so roll, horizon lock, and inverted
+    /// flight render accurately. A host may overwrite an entry. Read via [`Self::camera_up_for`], or
+    /// [`Self::view_up`] for the resolved direction.
+    pub view_ups: Vec<[f32; 3]>,
     /// The outdoors the window views see from inside a cell (plan row W-22, ADR-8413): the union
     /// of [`Self::outdoor_portal_views`] (ADR-8843), restricted only when every window view is,
     /// with the first window view's eye. Filled by [`crate::viscells::cull_unreachable_cells`];
@@ -1638,9 +1896,51 @@ pub struct ExtractedFrame {
     /// [`crate::UnlitFog`], in mesh order. The render systems hand them to
     /// [`crate::FrameRenderer::set_unlit_fog`]; a host that renders this frame itself does too.
     pub unlit_fog_keys: Vec<u64>,
+    /// Per-mesh `CURVATURE` streams extracted from [`MeshCurvature`] components, keyed by
+    /// [`mesh_key`] (ADR-16822). Synced via [`crate::FrameRenderer::sync_mesh_curvatures`].
+    pub mesh_curvatures: Vec<(u64, Arc<Vec<[f32; 2]>>)>,
+    /// The meshes of the entities still wet from the water they were in
+    /// ([`crate::extract_object_wetness`]). The render systems hand it to
+    /// [`crate::FrameRenderer::set_object_wetness`]; a host that renders this frame itself does too.
+    pub object_wetness: crate::ExtractedObjectWetness,
+    /// The meshes that limit their motion blur ([`crate::ObjectMotionBlur`]), filled by
+    /// [`crate::extract_object_motion_blur`]. The render systems hand its keys to
+    /// [`crate::FrameRenderer::set_object_motion_blur`]; a host that renders this frame itself
+    /// does too.
+    pub object_blur: crate::ExtractedObjectBlur,
+    /// Why the internal scale was chosen (ADR-16436). Native until the resolution policy runs.
+    pub resolution_reason: crate::resolution_policy::ResolutionReason,
+    /// Settled probes traced per frame (ADR-16455). `None` is the Apple-GPU hint.
+    pub probe_updates_per_frame: Option<u32>,
 }
 
 impl ExtractedFrame {
+    /// Registers [`Self::mesh_curvatures`] under the mesh key of every coarser LOD drawn this frame.
+    ///
+    /// A LOD draw keeps the vertices of its base mesh and changes only the indices, so the stream
+    /// is valid for it; its key differs ([`Self::frame_scene`]) and a lookup by that key would miss.
+    /// Shadow-only draws are left out: they do not march.
+    pub(crate) fn add_lod_curvatures(&mut self) {
+        if self.mesh_curvatures.is_empty() {
+            return;
+        }
+        let mut base: Option<crate::key_hash::KeyMap<u64, Arc<Vec<[f32; 2]>>>> = None;
+        let mut added = crate::key_hash::KeySet::default();
+        for mesh in &self.meshes {
+            if mesh.lod_key == 0 || crate::frame::is_shadow_lod_key(mesh.lod_key) {
+                continue;
+            }
+            let base = base.get_or_insert_with(|| self.mesh_curvatures.iter().cloned().collect());
+            let key = mesh_key(&mesh.mesh);
+            let variant = crate::mesh_lod::lod_variant_key(key, mesh.lod_key);
+            if let Some(stream) = base.get(&key)
+                && added.insert(variant)
+            {
+                self.mesh_curvatures.push((variant, Arc::clone(stream)));
+            }
+        }
+    }
+
     /// Mesh keys ([`crate::FrameMesh::mesh_key`], [`mesh_key`] of the mesh) whose
     /// [`ExtractedMesh::gi_proxy`] is false.
     ///
@@ -1670,6 +1970,253 @@ impl ExtractedFrame {
             .iter()
             .filter(|mesh| mesh.joints.is_empty() && crate::emissive_lights::material_emits(&mesh.material))
             .map(|mesh| &mesh.mesh)
+    }
+
+    /// The up direction of the view at `view_index`: its entry in [`Self::view_ups`] when that is
+    /// set, else its [`ExtractedCamera::up`]. +Y without that view.
+    ///
+    /// [`FrameScene`] carries no roll: hand this to [`FrameRenderer::set_next_view_up`] right before
+    /// rendering a [`Self::frame_scene`] of the same view, or a rolled camera draws level.
+    #[must_use]
+    pub fn view_up(&self, view_index: usize) -> [f32; 3] {
+        let set = self.camera_up_for(view_index);
+        if set != [0.0; 3] {
+            return set;
+        }
+        self.views
+            .get(view_index)
+            .map_or([0.0, 1.0, 0.0], |view| view.camera.up)
+    }
+
+    /// Builds a lightweight copy of this frame that preserves every pipeline-determining switch
+    /// while stripping bulk map meshes and CPU pixel textures (ADR-17327).
+    ///
+    /// Collapses `self.meshes` to at most one zero-area 3-vertex stand-in per unique material
+    /// and geometry pipeline signature, so shared-memory integrated GPUs can pre-compile all
+    /// match pipelines on a warm worker during loading without uploading hundreds of megabytes
+    /// of map geometry and textures.
+    #[must_use]
+    pub fn pipeline_warm_proxy(&self) -> Self {
+        let mut proxy = Self {
+            splat_scene: self.splat_scene.clone(),
+            sparse_volumes: self.sparse_volumes.clone(),
+            volume_quality: self.volume_quality,
+            views: self.views.clone(),
+            meshes: Vec::new(),
+            directional: self.directional,
+            directional_shadows: self.directional_shadows,
+            lights_views: self.lights_views.clone(),
+            matcap_source: self.matcap_source.clone(),
+            local_lights: self.local_lights.clone(),
+            local_light_entities: Vec::new(),
+            light_extras: self.light_extras.clone(),
+            environment: self.environment.clone(),
+            depth_prepass: self.depth_prepass,
+            fog: self.fog,
+            quality: self.quality,
+            dynamic_gi_tier: self.dynamic_gi_tier,
+            radiance_cache: self.radiance_cache,
+            two_phase_occlusion: self.two_phase_occlusion,
+            shadow_occlusion: self.shadow_occlusion,
+            masked_occlusion: self.masked_occlusion,
+            rt_reflections: self.rt_reflections,
+            outdoor: self.outdoor.clone(),
+            valley_mist: self.valley_mist.clone(),
+            interiors: self.interiors.clone(),
+            water_volumes: self.water_volumes.clone(),
+            enclosure: self.enclosure.clone(),
+            enclosure_reach: self.enclosure_reach,
+            temporal_upscaler: self.temporal_upscaler,
+            gizmos: Arc::clone(&self.gizmos),
+            glass: self.glass.clone(),
+            mesh_occluders: self.mesh_occluders.clone(),
+            occlusion_characters: self.occlusion_characters.clone(),
+            capsule_occlusion: self.capsule_occlusion,
+            morphs: self.morphs.clone(),
+            texture_view_settings: self.texture_view_settings.clone(),
+            released_mesh_keys: Vec::new(),
+            mask_decals: self.mask_decals.clone(),
+            view_entities: Vec::new(),
+            view_ups: self.view_ups.clone(),
+            outdoor_portals: self.outdoor_portals.clone(),
+            outdoor_portal_views: self.outdoor_portal_views.clone(),
+            foliage_shadows: self.foliage_shadows.clone(),
+            unlit_fog_keys: Vec::new(),
+            // Keyed by the real meshes, which the stand-ins replace.
+            mesh_curvatures: Vec::new(),
+            // The keys name real objects; `receivers` alone asks for the wet pipelines.
+            object_wetness: crate::ExtractedObjectWetness {
+                keys: Vec::new(),
+                receivers: self.object_wetness.receivers,
+            },
+            // Its keys name the real meshes too, which the stand-ins replace.
+            object_blur: crate::ExtractedObjectBlur::default(),
+            // Keyed by the real draws; the scalars never pick a pipeline.
+            weathering: Vec::new(),
+            resolution_reason: self.resolution_reason,
+            probe_updates_per_frame: self.probe_updates_per_frame,
+        };
+        if self.meshes.is_empty() {
+            return proxy;
+        }
+        let target_at = self
+            .views
+            .iter()
+            .find(|v| matches!(v.target, ExtractedTarget::Window))
+            .or_else(|| self.views.first())
+            .map_or([0.0; 3], |v| v.camera.target);
+        let mut model = regia_core::glam::Mat4::IDENTITY.to_cols_array_2d();
+        model[3][0] = target_at[0];
+        model[3][1] = target_at[1];
+        model[3][2] = target_at[2];
+        let dummy_mesh = Arc::new(CpuMesh {
+            vertices: crate::FrameRenderer::warm_stand_in_vertices().to_vec(),
+            indices: vec![0, 1, 2],
+        });
+        let dummy_uv1 = Arc::new(vec![[0.0f32; 2]; 3]);
+        #[derive(PartialEq, Eq, Hash)]
+        struct WarmProxySig {
+            alpha_mode: u32,
+            double_sided: bool,
+            transmissive: bool,
+            thin_film: bool,
+            subsurface: bool,
+            hair: bool,
+            strands: bool,
+            silhouette_pom: bool,
+            weathered: bool,
+            graph_key: Option<u64>,
+            skinned: bool,
+            has_uv1: bool,
+            casts_shadow: bool,
+            has_decal_layer: bool,
+            is_static: bool,
+            dithered: bool,
+            unlit: bool,
+            vertex_ao: bool,
+            fog: bool,
+            sky_layer: bool,
+            sky_mesh: bool,
+            mesh_blend: bool,
+            layer: u32,
+        }
+        let mut seen = std::collections::HashSet::<WarmProxySig>::new();
+        for mesh in &self.meshes {
+            let m = &mesh.material;
+            let sig = WarmProxySig {
+                alpha_mode: m.alpha_mode,
+                double_sided: m.double_sided,
+                transmissive: m.transmission > 0.0,
+                thin_film: m.thin_film.is_on(),
+                subsurface: m.subsurface.is_on(),
+                hair: m.hair.enabled,
+                strands: m.strands.is_some(),
+                silhouette_pom: m.hard_surface.pom_scale > 1.0e-5
+                    && (self.quality.silhouette_pom || m.hard_surface.pom_opt_in),
+                weathered: m.has_weathering(),
+                graph_key: m.surface_graph.as_ref().map(|g| g.key),
+                skinned: !mesh.joints.is_empty(),
+                has_uv1: mesh.uv1.is_some(),
+                casts_shadow: !matches!(mesh.shadow, crate::ShadowCast::Off),
+                has_decal_layer: mesh.decal_layer != 0,
+                is_static: mesh.is_static,
+                dithered: mesh.lod_dither != 0.0,
+                unlit: m.unlit,
+                vertex_ao: m.vertex_ao,
+                fog: m.fog,
+                sky_layer: m.sky_layer,
+                sky_mesh: m.sky_mesh,
+                mesh_blend: m.mesh_blend_px > 0,
+                layer: mesh.layer,
+            };
+            if !seen.insert(sig) {
+                continue;
+            }
+            let light_mat = Arc::new(CpuMaterial {
+                weather: m.weather,
+                base_color: m.base_color,
+                metallic: m.metallic,
+                roughness: m.roughness,
+                normal_scale: m.normal_scale,
+                occlusion_strength: m.occlusion_strength,
+                emissive: m.emissive,
+                emissive_intensity: m.emissive_intensity,
+                alpha_mode: m.alpha_mode,
+                alpha_cutoff: m.alpha_cutoff,
+                unlit: m.unlit,
+                albedo: None,
+                normal_map: None,
+                occlusion_map: None,
+                emissive_map: None,
+                hard_surface: m.hard_surface,
+                detail_albedo: None,
+                detail_normal: None,
+                detail_roughness: None,
+                detail_mask: None,
+                height_map: None,
+                height_map_16: None,
+                curvature_map: None,
+                surface_graph: m.surface_graph.clone(),
+                graph_fallback: m.graph_fallback,
+                orm_packed: m.orm_packed,
+                transmission: m.transmission,
+                ior: m.ior,
+                transmission_tint: m.transmission_tint,
+                transmission_thickness: m.transmission_thickness,
+                double_sided: m.double_sided,
+                compressed: None,
+                images: crate::MaterialImages::default(),
+                hair: m.hair,
+                card_maps: crate::hair::cards::CardMaps::EMPTY,
+                // The fiber pass exists only while a drawn material has a groom.
+                strands: m.strands.clone(),
+                vertex_ao: m.vertex_ao,
+                thin_film: m.thin_film,
+                thin_film_map: None,
+                weathering: m.weathering,
+                // A map in either slot is what picks the weathering pipelines, so one texel stands in.
+                weathering_mask: m.has_weathering().then(|| crate::LabTexture {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0; 4],
+                }),
+                bent_normal_map: None,
+                specular: m.specular,
+                sheen: m.sheen,
+                samplers: m.samplers,
+                subsurface: m.subsurface,
+                transmission_roughness: m.transmission_roughness,
+                fog: m.fog,
+                sky_layer: m.sky_layer,
+                season_remap: m.season_remap,
+                sky_mesh: m.sky_mesh,
+                mesh_blend_px: m.mesh_blend_px,
+                uv_tile_grid: crate::uv_tiles::UvTileGrid::OFF,
+                real_size_mm: m.real_size_mm,
+            });
+            proxy.meshes.push(ExtractedMesh {
+                entity: Entity::PLACEHOLDER,
+                mesh: Arc::clone(&dummy_mesh),
+                material: light_mat,
+                layer: mesh.layer,
+                model,
+                joints: if mesh.joints.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![JointMatrix::identity()]
+                },
+                decal_layer: mesh.decal_layer,
+                uv1: mesh.uv1.as_ref().map(|_| Arc::clone(&dummy_uv1)),
+                shadow: mesh.shadow,
+                draw_indices: None,
+                lod_key: 0,
+                object_key_xor: 0,
+                gi_proxy: mesh.gi_proxy,
+                lod_dither: mesh.lod_dither,
+                is_static: mesh.is_static,
+            });
+        }
+        proxy
     }
 
     /// Builds the renderer's frame input for the view at `view_index`,
@@ -1771,7 +2318,19 @@ impl ExtractedFrame {
             double_sided: self.environment.double_sided,
             post: view.map(|v| &v.post),
             // A post volume's fog tint is per view (ADR-1464); the neutral tint is bit-identical.
-            fog: view.map_or(self.fog, |v| v.post.tinted_fog(self.fog)),
+            // A camera eye inside a water volume activates its underwater medium per view (ADR-14253).
+            fog: {
+                let mut fog = view.map_or(self.fog, |v| v.post.tinted_fog(self.fog));
+                if !fog.underwater.enabled
+                    && let Some(volume) = self.water_volumes.iter().find(|v| v.contains(eye))
+                {
+                    fog.underwater = crate::UnderwaterFog {
+                        enabled: true,
+                        ..volume.medium
+                    };
+                }
+                fog
+            },
             directional: self.directional.unwrap_or(crate::DirectionalLightUniform {
                 direction: [0.0, -1.0, 0.0],
                 _pad_dir: 0,
@@ -1858,20 +2417,35 @@ impl ExtractedFrame {
             .cloned()
     }
 
+    /// World-space up vector for view `view` (`[0.0; 3]` when unset, meaning world `+Y`).
+    #[must_use]
+    pub fn camera_up_for(&self, view: usize) -> [f32; 3] {
+        self.view_ups.get(view).copied().unwrap_or([0.0; 3])
+    }
+
     /// Removes the window views: a host that drew the frame elsewhere (XR eyes) leaves the window
     /// to its overlay layers.
     pub fn drop_window_views(&mut self) {
-        if self.view_entities.len() == self.views.len() {
+        let has_entities = self.view_entities.len() == self.views.len();
+        let has_ups = self.view_ups.len() == self.views.len();
+        if has_entities || has_ups {
             let views = std::mem::take(&mut self.views);
             let entities = std::mem::take(&mut self.view_entities);
-            for (view, entity) in views.into_iter().zip(entities) {
+            let ups = std::mem::take(&mut self.view_ups);
+            for (idx, view) in views.into_iter().enumerate() {
                 if !matches!(view.target, ExtractedTarget::Window) {
                     self.views.push(view);
-                    self.view_entities.push(entity);
+                    if has_entities {
+                        self.view_entities.push(entities[idx]);
+                    }
+                    if has_ups {
+                        self.view_ups.push(ups[idx]);
+                    }
                 }
             }
         } else {
             self.view_entities.clear();
+            self.view_ups.clear();
             self.views
                 .retain(|view| !matches!(view.target, ExtractedTarget::Window));
         }
@@ -1888,10 +2462,25 @@ impl ExtractedFrame {
         self.view_entities.iter().position(|entity| *entity == camera)
     }
 
-    /// True when extraction found at least one view and mesh.
+    /// True when extraction found a view and either a mesh or a nonempty splat capture.
     #[must_use]
     pub fn is_renderable(&self) -> bool {
-        !self.views.is_empty() && !self.meshes.is_empty()
+        !self.views.is_empty()
+            && (!self.meshes.is_empty()
+                || self
+                    .splat_scene
+                    .asset
+                    .as_ref()
+                    .is_some_and(|asset| !asset.splats().is_empty()))
+    }
+
+    /// True when `renderer` has something to draw this frame with: [`Self::is_renderable`], or a view
+    /// and the shared draw (native terrain) the renderer holds, which is no extracted mesh. An
+    /// offscreen capture of a level that is only terrain, light and sky passes this and not
+    /// [`Self::is_renderable`].
+    #[must_use]
+    pub fn is_renderable_by(&self, renderer: &FrameRenderer) -> bool {
+        self.is_renderable() || (!self.views.is_empty() && renderer.has_shared_draw())
     }
 }
 
@@ -1913,9 +2502,11 @@ fn warn_unrendered_camera_fields(camera: &Camera) {
 
 /// Converts a camera entity's `Camera` + `GlobalTransform` into an
 /// [`ExtractedView`] (None when the transform has no forward direction).
+/// `draws_roll` is [`crate::camera_draws_roll`] of the entity.
 pub(crate) fn extract_view(
     camera: &Camera,
     transform: &GlobalTransform,
+    draws_roll: bool,
     target: ExtractedTarget,
     mut post: PostSettings,
 ) -> Option<ExtractedView> {
@@ -1945,6 +2536,12 @@ pub(crate) fn extract_view(
             // Not `eye + forward`: one unit ahead of an eye far from the origin, the target's f32
             // rounding quantized the direction every pass rebuilds from it (ADR-1488).
             target: crate::view_math::look_target(eye, forward).to_array(),
+            up: if draws_roll {
+                let up = transform.0.transform_vector3(regia_core::math::Vec3::Y);
+                crate::view_math::camera_view_up(forward, up).to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            },
             fov_y: camera.fov_y,
             near: camera.near,
             far: camera.far,
@@ -1968,6 +2565,7 @@ type ExtractedMeshData = (
     &'static GlobalTransform,
     Option<&'static SkinJoints>,
     Option<&'static MeshUv1>,
+    Option<&'static MeshCurvature>,
     Option<&'static NotShadowCaster>,
     Option<&'static MeshLodFade>,
     Option<&'static MeshShadowCast>,
@@ -1975,6 +2573,7 @@ type ExtractedMeshData = (
     crate::visibility::DrawVisibility,
     Option<&'static crate::foliage_dynamics::shadow_drift::FoliageShadowTrack>,
     Has<crate::UnlitFog>,
+    Has<SkyMesh>,
 );
 
 /// The draws [`extract_frame`] reads: the mesh entities, then the host's [`crate::DrawList`]
@@ -1993,6 +2592,8 @@ type ExtractedMeshSources<'w, 's> = (
     // Last frame's skin palettes (ADR-10803): the next frame copies its `SkinJoints` into them
     // instead of cloning each palette into a new `Vec`.
     Local<'s, Vec<Vec<JointMatrix>>>,
+    // The derived materials of `SkyMesh` entities (ADR-16538), kept while an entity uses them.
+    Local<'s, SkyMeshMaterials>,
 );
 
 /// The directional lights and ambient volumes [`extract_frame`] reads (ADR-7211). Both read
@@ -2088,6 +2689,13 @@ type ExtractedAreaLights<'w, 's> = (
     >,
 );
 
+/// The space volumes [`extract_frame`] reads: interior lighting boxes and underwater fog boxes
+/// (ADR-14253). Grouped into one parameter because the system is at the 16-parameter limit.
+type ExtractedSpaceVolumes<'w, 's> = (
+    Query<'w, 's, &'static InteriorVolume, Without<LayerParked>>,
+    Query<'w, 's, (Entity, &'static crate::WaterVolume), Without<LayerParked>>,
+);
+
 /// The fog volumes [`extract_frame`] reads: the code-added [`crate::FogVolumes`] and every
 /// entity's [`crate::FogVolumeComponent`] at its world transform (ADR-12507).
 type ExtractedFogVolumes<'w, 's> = (
@@ -2106,9 +2714,17 @@ type ExtractedLookInputs<'w, 's> = (
     Option<ResMut<'w, crate::post_volume_luts::PostVolumeLuts>>,
 );
 
+/// Optional high-speed camera components read alongside each camera during extraction.
+type ExtractedCameraExtras = (
+    (Has<crate::CameraFullOrientation>, Has<crate::CameraRollDriven>),
+    Option<&'static crate::MotionBlurSettings>,
+    Option<&'static crate::LensGlare>,
+);
+
 /// What [`extract_frame`] reads per camera: the camera, its placement, its lens, its texture-view
-/// settings and its lens effects (ADR-1863). `Entity` is part of the read so equal-`order`
-/// cameras tie-break by entity id, never by query (archetype) order.
+/// settings, its lens effects (ADR-1863), its lens weather (ADR-16458) and its high-speed camera
+/// extensions (ADR-15937). `Entity` is part of the read so equal-`order` cameras tie-break by entity
+/// id, never by query (archetype) order.
 type ExtractedCameras<'w, 's> = Query<
     'w,
     's,
@@ -2119,6 +2735,8 @@ type ExtractedCameras<'w, 's> = Query<
         Option<&'static crate::PhysicalCamera>,
         Option<&'static crate::TextureViewSettings>,
         Option<&'static crate::LensEffects>,
+        Option<&'static crate::LensWeather>,
+        ExtractedCameraExtras,
     ),
 >;
 
@@ -2131,6 +2749,8 @@ type ExtractedAirInputs<'w> = (
     Option<Res<'w, regia_scene::weather::SurfaceWeather>>,
     Option<Res<'w, regia_scene::weather::WeatherAir>>,
     Option<Res<'w, crate::fog::FogSunShadowProbe>>,
+    Option<Res<'w, crate::foliage_dynamics::FoliageFieldSway>>,
+    Option<Res<'w, regia_scene::weather::SkyFlash>>,
 );
 
 type ExtractedVolumeInputs<'w, 's> = (
@@ -2146,6 +2766,7 @@ type ExtractedVolumeInputs<'w, 's> = (
         Without<LayerParked>,
     >,
     Option<Res<'w, crate::sparse_volumes::VolumeQuality>>,
+    Option<Res<'w, crate::gaussian_splats::SplatScene>>,
 );
 
 /// Records the profile of the light about to be pushed onto `extracted.local_lights` (ADR-2592). `lumens` is a
@@ -2219,10 +2840,10 @@ pub(crate) fn publish_extracted_streaming_policy(
 pub fn extract_frame(
     mut extracted: ResMut<ExtractedFrame>,
     cameras: ExtractedCameras<'_, '_>,
-    (meshes, draw_list, mut joint_pool): ExtractedMeshSources<'_, '_>,
+    (meshes, draw_list, mut joint_pool, mut sky_materials): ExtractedMeshSources<'_, '_>,
     (directional, ambient_volumes): ExtractedDirectionalAndAmbient<'_, '_>,
     (points, spots, fog_pick, area_inputs): ExtractedLocalLights<'_, '_>,
-    interiors: Query<&InteriorVolume, Without<LayerParked>>,
+    (interiors, water_volumes): ExtractedSpaceVolumes<'_, '_>,
     enclosure: Option<Res<EnclosureScene>>,
     environment: Option<Res<Environment>>,
     settings: Option<Res<RenderSettings>>,
@@ -2230,13 +2851,14 @@ pub fn extract_frame(
     volumetric_fog: Option<Res<crate::VolumetricFogSettings>>,
     (fog_volumes, fog_components): ExtractedFogVolumes<'_, '_>,
     valley_mist: Option<Res<crate::ValleyMist>>,
-    (clouds, sparse_volumes, volume_quality): ExtractedVolumeInputs<'_, '_>,
-    (level, aerosol, scene_wind, surface_weather, weather_air, fog_probe): ExtractedAirInputs<'_>,
+    (clouds, sparse_volumes, volume_quality, splat_scene): ExtractedVolumeInputs<'_, '_>,
+    (level, aerosol, scene_wind, surface_weather, weather_air, fog_probe, field_sway, sky_flash): ExtractedAirInputs<'_>,
     (level_lut, post_volumes, mut volume_scratch, mut volume_luts): ExtractedLookInputs<'_, '_>,
 ) {
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::EXTRACT);
     extracted.views.clear();
     extracted.view_entities.clear();
+    extracted.view_ups.clear();
     extracted.texture_view_settings.clear();
     // Drop active foliage shadow leases before recycling/dropping last frame's joint buffers.
     extracted.foliage_shadows.clear();
@@ -2249,6 +2871,9 @@ pub fn extract_frame(
     }
     extracted.meshes.clear();
     extracted.unlit_fog_keys.clear();
+    extracted.mesh_curvatures.clear();
+    extracted.object_wetness.keys.clear();
+    extracted.object_blur.keys.clear();
     extracted.morphs.clear();
     extracted.local_lights.clear();
     extracted.local_light_entities.clear();
@@ -2257,6 +2882,7 @@ pub fn extract_frame(
     // In place, so the vecs keep their capacity (ADR-10803); the result is `Default`.
     extracted.light_extras.reset();
     extracted.interiors.clear();
+    extracted.water_volumes.clear();
     // `enclosure` is replaced below only when the resource's shell differs from it.
     extracted.enclosure_reach = 0.0;
     extracted.directional = None;
@@ -2281,8 +2907,18 @@ pub fn extract_frame(
     // the renderer's persistent textures. Views are pushed in entity order so
     // equal-`order` tie-breaks (the primary view, split-screen draw order) never
     // depend on query (archetype) order.
-    let mut extracted_views: Vec<(Entity, ExtractedView)> = Vec::new();
-    for (entity, camera, transform, lens, texture_view, lens_effects) in &cameras {
+    let mut extracted_views: Vec<(Entity, ExtractedView, [f32; 3])> = Vec::new();
+    for (
+        entity,
+        camera,
+        transform,
+        lens,
+        texture_view,
+        lens_effects,
+        lens_weather,
+        ((full_orientation, roll_driven), motion_blur_settings, lens_glare),
+    ) in &cameras
+    {
         // A lens from a newer engine is ignored, not misread (ADR-2323).
         let lens = lens.filter(|lens| {
             let supported = lens.is_supported();
@@ -2312,6 +2948,9 @@ pub fn extract_frame(
                 crate::lens_effects::warn_newer_lens_effects_once(effects.format_version);
             }
         }
+        if let Some(glare) = lens_glare {
+            glare.apply_camera(&mut view_post);
+        }
         // Post volumes at this camera's eye (ADR-1464); none leaves the post untouched.
         if !post_volumes.is_empty() {
             let _span = tracing::info_span!("post_volumes").entered();
@@ -2334,9 +2973,20 @@ pub fn extract_frame(
         if let Some(lens) = lens {
             lens.apply(&mut view_post, &settings.profile);
         }
-        // Lens effects only where the preset allows them, whatever the volumes asked for.
+        if let Some(mb_settings) = motion_blur_settings
+            && let Some(ref mut mb) = view_post.motion_blur
+        {
+            mb.max_blur_fraction = mb_settings.sanitized_max_blur_fraction();
+        }
+        // Lens effects and glare only where the preset allows them, whatever the volumes asked for.
         crate::gate_lens_effects(&mut view_post, &settings.profile);
-        if let Some(mut view) = extract_view(camera, transform, target, view_post) {
+        crate::gate_local_tone(&mut view_post, &settings.profile);
+        // A camera's rain and grit replace the project's for its view (ADR-16458).
+        if let Some(weather) = lens_weather {
+            weather.apply_camera(&mut view_post);
+        }
+        let draws_roll = full_orientation || roll_driven;
+        if let Some(mut view) = extract_view(camera, transform, draws_roll, target, view_post) {
             // The lens's exposure mode and focal length come after the camera's EV pin, so a
             // manual or physical lens wins over it (ADR-1464).
             if let Some(lens) = lens {
@@ -2345,18 +2995,70 @@ pub fn extract_frame(
                     view.camera.fov_y = fov_y;
                 }
             }
-            extracted_views.push((entity, view));
+            let up = if draws_roll { view.camera.up } else { [0.0; 3] };
+            extracted_views.push((entity, view, up));
         }
     }
     // Spawn index, not `Entity::to_bits`. bevy_ecs stores the index xored with `u32::MAX`
     // (`NonMaxU32`), so `to_bits` reverses spawn order. The stream origin uses `index_u32`
     // (`pick_primary_view`); sorting views the other way drew the other equal-order camera.
-    extracted_views.sort_by_key(|(entity, _)| entity.index_u32());
-    for (entity, view) in extracted_views {
+    extracted_views.sort_by_key(|(entity, _, _)| entity.index_u32());
+    // `ExtractedView` carries the whole post stack. Vec growth keeps four slots once an
+    // element is at most 1024 bytes, so a one-camera frame would retain three unused copies
+    // for the rest of the idle run. Capacity stays at the camera count instead.
+    extracted.views.reserve_exact(extracted_views.len());
+    for (entity, view, up) in extracted_views {
         extracted.views.push(view);
         extracted.view_entities.push(entity);
+        extracted.view_ups.push(up);
     }
 
+    // Test the contiguous visibility column before fetching transforms, materials,
+    // palettes and other optional columns. Mixed tables keep their original row
+    // order. A custom sparse component filter needs the ordinary archetype iterator.
+    let tables = meshes.contiguous_iter().ok();
+    let sparse = tables.is_none().then(|| meshes.iter()).into_iter().flatten();
+    let dense = tables.into_iter().flatten().flat_map(
+        |(
+            ids,
+            renderers,
+            transforms,
+            joints,
+            uv1,
+            curvature,
+            no_shadow,
+            fade,
+            cast,
+            statics,
+            visibility,
+            foliage,
+            fog,
+            sky,
+        )| {
+            (0..ids.len()).filter_map(move |i| {
+                let inherited = visibility.map(|flags| &flags[i]);
+                if !crate::visibility::is_drawn(inherited) {
+                    return None;
+                }
+                Some((
+                    ids[i],
+                    &renderers[i],
+                    &transforms[i],
+                    joints.map(|column| &column[i]),
+                    uv1.map(|column| &column[i]),
+                    curvature.map(|column| &column[i]),
+                    no_shadow.map(|column| &column[i]),
+                    fade.map(|column| &column[i]),
+                    cast.map(|column| &column[i]),
+                    statics.map(|column| &column[i]),
+                    inherited,
+                    foliage.map(|column| &column[i]),
+                    fog,
+                    sky,
+                ))
+            })
+        },
+    );
     // Meshes: world matrix from the transform; palette from SkinJoints.
     for (
         entity,
@@ -2364,6 +3066,7 @@ pub fn extract_frame(
         transform,
         joints,
         uv1,
+        curvature,
         not_shadow_caster,
         lod_fade,
         shadow_cast,
@@ -2371,8 +3074,14 @@ pub fn extract_frame(
         inherited,
         foliage_track,
         unlit_fog,
-    ) in &meshes
+        sky_mesh,
+    ) in dense.chain(sparse)
     {
+        #[cfg(test)]
+        crate::visibility::VISIBILITY_WORK.with(|work| {
+            let (rows, probes) = work.get();
+            work.set((rows + 1, probes));
+        });
         // A hidden entity (its own or an ancestor's `Visibility::Hidden`) draws nothing: no colour,
         // shadow, cluster or decal draw follows it (ADR-7200).
         if !crate::visibility::is_drawn(inherited) {
@@ -2401,7 +3110,11 @@ pub fn extract_frame(
         extracted.meshes.push(ExtractedMesh {
             entity,
             mesh: Arc::clone(&mesh.mesh),
-            material: Arc::clone(&mesh.material),
+            material: if sky_mesh {
+                sky_mesh_material(&mut sky_materials, &mesh.material)
+            } else {
+                Arc::clone(&mesh.material)
+            },
             layer: mesh.layer,
             model: model.to_cols_array_2d(),
             joints: joints.map_or_else(Vec::new, |j| {
@@ -2424,9 +3137,17 @@ pub fn extract_frame(
         if unlit_fog {
             extracted.unlit_fog_keys.push(entity.to_bits());
         }
+        if let Some(curvature) = curvature
+            && curvature.0.len() == mesh.mesh.vertices.len()
+        {
+            extracted
+                .mesh_curvatures
+                .push((mesh_key(&mesh.mesh), Arc::clone(&curvature.0)));
+        }
     }
     // Palettes this frame did not need (fewer skins) are freed, not kept.
     joint_pool.clear();
+    end_sky_mesh_frame(&mut sky_materials);
     // Keyed draws without entities, after the entity meshes, in key order (ADR-8087).
     if let Some(draw_list) = draw_list.as_deref() {
         draw_list.extend_extracted(&mut extracted.meshes);
@@ -2622,6 +3343,14 @@ pub fn extract_frame(
     for volume in &interiors {
         extracted.interiors.push(*volume);
     }
+    let mut water_rows: Vec<(Entity, crate::WaterVolume)> = water_volumes
+        .iter()
+        .map(|(entity, volume)| (entity, *volume))
+        .collect();
+    water_rows.sort_by_key(|(entity, _)| entity.index_u32());
+    for (_, volume) in water_rows {
+        extracted.water_volumes.push(volume);
+    }
     // The shell is copied only when it differs from last frame's copy (ADR-10803): a `MeshSdf`
     // shell is a whole voxel grid, and the equal case left the same value behind anyway.
     match enclosure.as_deref() {
@@ -2684,6 +3413,7 @@ pub fn extract_frame(
         .sparse_volumes
         .extend(drawn_volumes.into_iter().map(|(_, instance)| instance.clone()));
     extracted.volume_quality = volume_quality.as_deref().copied().unwrap_or_default();
+    extracted.splat_scene = splat_scene.as_deref().cloned().unwrap_or_default();
     if let Some(level) = level.as_deref() {
         extracted.outdoor.apply_level(&level.atmosphere, clouds.is_some());
     }
@@ -2700,6 +3430,11 @@ pub fn extract_frame(
     extracted.outdoor.scene_wind = scene_wind
         .as_deref()
         .map(|wind| if airless { None } else { wind.active() });
+    // `foliage.field_drives_sway` (spec 141 § 11.1, ADR-14802): the field's mean at the view
+    // replaces the scene wind the sway reads. Off (the default), the frame is unchanged.
+    if let Some(wind) = field_sway.as_deref().and_then(|f| f.wind_m_per_s) {
+        extracted.outdoor.scene_wind = Some((!airless).then_some(wind));
+    }
     extracted.outdoor.surface_weather =
         surface_weather
             .as_deref()
@@ -2712,6 +3447,11 @@ pub fn extract_frame(
             });
     extracted.outdoor.precip_extinction_per_m =
         weather_air.as_deref().map_or(0.0, |air| air.extinction_per_m);
+    // A lightning flash lights the sky only where there is air to light.
+    extracted.outdoor.sky_flash = match sky_flash.as_deref() {
+        Some(flash) if !airless => *flash,
+        _ => regia_scene::weather::SkyFlash::NONE,
+    };
 }
 
 /// The fog candidate for the local light just pushed, keyed by its entity.
@@ -2888,6 +3628,9 @@ pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame
     renderer.set_ambient_color(extracted.environment.ambient_color);
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
     renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
+    renderer.sync_mesh_curvatures(&extracted.mesh_curvatures);
+    renderer.set_object_wetness(&extracted.object_wetness);
+    renderer.set_object_motion_blur(extracted.object_blur.keys.iter().copied());
     renderer.release_meshes(&extracted.released_mesh_keys);
     renderer.set_render_overrides(tables.overrides.iter().flat_map(|o| o.keys.iter().copied()));
     renderer.set_material_shading(tables.shading.iter().flat_map(|s| s.entries()));
@@ -2897,6 +3640,7 @@ pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame
     }
     renderer.hold_mesh_identities(extracted.emissive_meshes());
     renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
+    renderer.set_gaussian_splats(extracted.splat_scene.clone());
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
@@ -2908,6 +3652,7 @@ pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame
             .flat_map(|o| o.entries.iter().cloned()),
     );
     renderer.set_mask_decals(&extracted.mask_decals);
+    renderer.set_weathering(&extracted.weathering);
     renderer.set_mesh_occluders(extracted.mesh_occluders.clone());
     renderer.set_capsule_occlusion_enabled(extracted.capsule_occlusion);
     renderer.set_occlusion_characters(&extracted.occlusion_characters);
@@ -2917,6 +3662,11 @@ pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame
     // IES profiles, LTC spheres and rect/tube lights: a view must not shade with the previous
     // window frame's (or, on a host that draws only texture views, none).
     renderer.set_light_extras(extracted.light_extras.clone());
+    // Extra directional lights, ambient volumes and the shader debug view. The live window
+    // frame uploads these (`render_extracted_into`); a texture view and a warm that only
+    // synced the side tables must upload the same rows or the forward set is the previous
+    // frame's (ADR-16432).
+    renderer.set_lights_views(&extracted.lights_views);
 }
 
 /// `Render`: renders the frame's `RenderTarget::Texture` views into the renderer's persistent
@@ -2929,12 +3679,16 @@ pub fn render_texture_views(
     device: Option<Res<RenderDevice>>,
     extracted: Option<Res<ExtractedFrame>>,
     mut runtime: ResMut<RuntimeRenderer>,
-    mut game_warm: Option<ResMut<crate::GameFrameWarm>>,
-    warm: Option<Res<crate::PipelineWarmQueue>>,
+    (mut game_warm, warm): (
+        Option<ResMut<crate::GameFrameWarm>>,
+        Option<Res<crate::PipelineWarmQueue>>,
+    ),
     mut clock: Local<TextureViewClock>,
     // Per-instance side tables: render overrides (F5), scalar overlays (F10), material
     // shading models (skin, eye, sheen) and compute skinning options (B2).
     (overrides, scalar_overlays, shading, skinning): ViewSideTables<'_>,
+    // Views with their own material level (`TextureViewSettings::material_level`).
+    (schemes, render_settings): (Query<&'static crate::MaterialScheme>, Option<Res<RenderSettings>>),
 ) {
     let _span = tracing::debug_span!("render_texture_views").entered();
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::FRAME);
@@ -3003,7 +3757,22 @@ pub fn render_texture_views(
             continue;
         }
         let (width, height) = settings.extent();
-        let frame = extracted.frame_scene(view_index, width, height);
+        let mut frame = extracted.frame_scene(view_index, width, height);
+        if !schemes.is_empty()
+            && let Some(level) = crate::material_quality::view_level(
+                settings,
+                &runtime.0,
+                render_settings.as_deref().map(|s| &s.profile),
+            )
+        {
+            stats.material_swaps += crate::material_quality::swap_view_materials(
+                &mut frame.meshes,
+                &extracted,
+                |entity| schemes.get(entity).ok(),
+                level,
+            );
+        }
+        runtime.0.set_next_view_up(extracted.view_up(view_index));
         match runtime.0.render_texture_view(&device, asset_id, frame, settings) {
             Ok(timing) => {
                 if let Some(queue) = warm.as_deref() {
@@ -3038,11 +3807,13 @@ pub fn render_extracted_into(
     target: FrameTarget<'_>,
 ) -> Result<(), RenderError> {
     renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
+    renderer.set_gaussian_splats(extracted.splat_scene.clone());
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
     renderer.set_glass(extracted.glass.clone());
     renderer.set_mask_decals(&extracted.mask_decals);
+    renderer.set_weathering(&extracted.weathering);
     renderer.set_mesh_occluders(extracted.mesh_occluders.clone());
     renderer.sync_interior_scene(extracted.enclosure.as_ref());
     renderer.set_light_extras(extracted.light_extras.clone());
@@ -3050,7 +3821,12 @@ pub fn render_extracted_into(
     renderer.set_gizmos(Some(extracted.gizmos.clone()));
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
     renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
+    renderer.sync_mesh_curvatures(&extracted.mesh_curvatures);
+    renderer.set_object_wetness(&extracted.object_wetness);
+    renderer.set_object_motion_blur(extracted.object_blur.keys.iter().copied());
     renderer.set_dynamic_gi_tier(extracted.dynamic_gi_tier);
+    renderer.set_resolution_reason(extracted.resolution_reason);
+    renderer.set_probe_updates_per_frame(extracted.probe_updates_per_frame);
     renderer.set_radiance_cache(extracted.radiance_cache);
     renderer.set_two_phase_occlusion(extracted.two_phase_occlusion);
     renderer.set_shadow_occlusion(extracted.shadow_occlusion);
@@ -3059,12 +3835,14 @@ pub fn render_extracted_into(
     renderer.set_occlusion_characters(&extracted.occlusion_characters);
     renderer.sync_profile_rt_reflections(extracted.rt_reflections);
     renderer.set_lights_views(&extracted.lights_views);
+    renderer.set_matcap_source_deferred(&extracted.matcap_source);
     renderer.release_meshes(&extracted.released_mesh_keys);
     renderer.hold_mesh_identities(extracted.emissive_meshes());
     let frame = extracted.frame_scene(0, target.width, target.height);
     renderer.bake_pending_local_captures(device, &frame)?;
     renderer.retain_occlusion_views(extracted.views.len().max(1));
     renderer.set_occlusion_view(0);
+    renderer.set_next_view_up(extracted.view_up(0));
     renderer.render_into(device, &frame, target)
 }
 
@@ -3115,7 +3893,7 @@ pub fn spawn_lab_scene(world: &mut World, scene: &crate::LabScene) -> Entity {
     let eye = Vec3::from_array(scene.eye);
     let target = Vec3::from_array(scene.target);
     let forward = (target - eye).normalize_or_zero();
-    let rotation = Quat::from_rotation_arc(-Vec3::Z, forward);
+    let rotation = crate::view_math::level_look_rotation(forward);
     let transform = Transform {
         translation: eye,
         rotation,
@@ -3438,6 +4216,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hidden_tail_bounds_wide_mesh_fetches_and_visibility_probes() {
+        use crate::visibility::VISIBILITY_WORK;
+        use regia_core::math::Vec3;
+        use regia_scene::components::{InheritedVisibility, ViewVisibility};
+
+        let mut world = World::new();
+        world.init_resource::<ExtractedFrame>();
+        world.init_resource::<crate::ViewVisibilityStats>();
+        world.spawn((Camera::default(), GlobalTransform::IDENTITY));
+        let mesh = MeshRenderer::new(Arc::new(tri()), Arc::default());
+        let at = GlobalTransform(Transform::from_translation(Vec3::NEG_Z * 4.0).compute_affine());
+        let first = world.spawn((mesh.clone(), at)).id();
+        let last = world.spawn((mesh.clone(), at, InheritedVisibility(false))).id();
+        for _ in 0..4096 {
+            world.spawn((mesh.clone(), at, InheritedVisibility(false)));
+        }
+        let run = |world: &mut World, visible, writes| {
+            VISIBILITY_WORK.set((0, 0));
+            world.run_system_cached(extract_frame).expect("extract");
+            world
+                .run_system_cached(crate::update_view_visibility)
+                .expect("visibility");
+            let stats = world.resource::<crate::ViewVisibilityStats>();
+            assert_eq!((stats.entities, stats.visible, stats.writes), (4098, 1, writes));
+            assert!(world.get::<ViewVisibility>(visible).expect("flag").0);
+            let (rows, probes) = VISIBILITY_WORK.get();
+            assert!(rows <= 1 && probes <= 2, "{rows} wide reads, {probes} searches");
+        };
+        run(&mut world, first, 1);
+        run(&mut world, first, 0);
+        world.entity_mut(first).insert(InheritedVisibility(false));
+        world.entity_mut(last).insert(InheritedVisibility(true));
+        run(&mut world, last, 2);
+        assert!(!world.get::<ViewVisibility>(first).expect("old flag").0);
+        // An out-of-band true bit must still be reset on an otherwise hidden entity.
+        world.entity_mut(first).insert(ViewVisibility(true));
+        run(&mut world, last, 1);
+    }
+
+    #[test]
+    fn burst_retirement_releases_identity_map_capacity_and_respects_aliases() {
+        // A private registry must not retire a concurrent test's global revisions.
+        let mut meshes = MeshRegistry {
+            next_id: MESH_ID_MAX / 2,
+            ..MeshRegistry::default()
+        };
+        let mut materials = MaterialRegistry::default();
+        let keep = Arc::new(tri());
+        let alias = Arc::new(tri());
+        let key = meshes.key(&keep);
+        assert!(meshes.alias(&alias, key));
+        let material = Arc::new(CpuMaterial::default());
+        let mat_key = materials.key(&material);
+        let burst: Vec<_> = (0..4096)
+            .map(|_| {
+                let mesh = Arc::new(tri());
+                let mat = Arc::new(CpuMaterial::default());
+                meshes.key(&mesh);
+                materials.key(&mat);
+                (mesh, mat)
+            })
+            .collect();
+        drop(burst);
+        drop(keep);
+        meshes.sweep();
+        materials.sweep();
+        assert_eq!(meshes.key(&alias), key);
+        assert!(!meshes.released.contains(&key));
+        assert_eq!(materials.key(&material), mat_key);
+        assert_eq!((meshes.by_addr.len(), materials.by_addr.len()), (1, 1));
+        assert!(
+            meshes.by_addr.capacity() <= 256,
+            "mesh sweep still visits burst-sized storage"
+        );
+        assert!(
+            materials.by_addr.capacity() <= 256,
+            "material sweep retained burst-sized storage"
+        );
+        drop(alias);
+        meshes.sweep();
+        assert_eq!(meshes.released.iter().filter(|&&k| k == key).count(), 1);
+    }
+
+    #[test]
+    fn sweeping_an_alias_while_its_peer_is_parked_does_not_release_the_key() {
+        let mut registry = MeshRegistry {
+            next_id: MESH_ID_MAX / 3,
+            ..MeshRegistry::default()
+        };
+        let editing = Arc::new(tri());
+        let other = Arc::new(tri());
+        let key = registry.key(&editing);
+        assert!(registry.alias(&other, key));
+        let addr = Arc::as_ptr(&editing) as usize;
+        let (id, weak) = registry.by_addr.remove(&addr).expect("editing");
+        registry.parked.insert(addr, id);
+        drop(other);
+        registry.sweep();
+        assert!(registry.released.is_empty());
+        registry.parked.remove(&addr);
+        registry.by_addr.insert(addr, (id, weak));
+        drop(editing);
+        registry.sweep();
+        assert_eq!(registry.released, [key]);
     }
 
     #[test]
@@ -4125,6 +5010,92 @@ mod tests {
     }
 
     #[test]
+    fn sky_mesh_draws_a_stable_derived_sky_material_and_leaves_others_alone() {
+        let mut app = App::new();
+        app.init_resource::<ExtractedFrame>();
+        let mesh = Arc::new(CpuMesh {
+            vertices: vec![LabVertex::from_pos_normal_uv(
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0],
+            )],
+            indices: vec![0, 0, 0],
+        });
+        let material = Arc::new(CpuMaterial::default());
+        let plain = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                MeshRenderer::new(Arc::clone(&mesh), Arc::clone(&material)),
+            ))
+            .id();
+        let dome = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                MeshRenderer::new(Arc::clone(&mesh), Arc::clone(&material)),
+                SkyMesh,
+            ))
+            .id();
+        app.world_mut().spawn((Transform::default(), Camera::default()));
+        app.add_systems(Render, extract_frame);
+        let drawn = |app: &App, entity: Entity| {
+            app.world()
+                .resource::<ExtractedFrame>()
+                .meshes
+                .iter()
+                .find(|mesh| mesh.entity == entity)
+                .map(|mesh| Arc::clone(&mesh.material))
+        };
+        app.update();
+        let Some(first) = drawn(&app, dome) else {
+            panic!("the sky mesh is extracted");
+        };
+        assert!(first.sky_mesh && first.sky_layer && !first.fog);
+        assert_eq!(
+            first.alpha_mode,
+            crate::ALPHA_BLEND,
+            "an opaque dome draws blended"
+        );
+        assert_eq!(
+            material.alpha_mode,
+            crate::ALPHA_OPAQUE,
+            "the source is not edited"
+        );
+        assert!(
+            drawn(&app, plain).is_some_and(|m| Arc::ptr_eq(&m, &material)),
+            "an unmarked mesh keeps its own material"
+        );
+        app.update();
+        assert!(
+            drawn(&app, dome).is_some_and(|m| Arc::ptr_eq(&m, &first)),
+            "the derived material keeps its identity across frames (one cache entry)"
+        );
+        let replacement = Arc::new(CpuMaterial {
+            base_color: [0.2, 0.3, 0.4, 1.0],
+            ..Default::default()
+        });
+        app.world_mut()
+            .get_mut::<MeshRenderer>(dome)
+            .expect("dome")
+            .material = Arc::clone(&replacement);
+        app.update();
+        let changed = drawn(&app, dome).expect("changed sky material");
+        assert!(!Arc::ptr_eq(&changed, &first));
+        assert_eq!(changed.base_color, replacement.base_color);
+        assert_eq!(Arc::strong_count(&first), 1, "replaced source is evicted");
+        // The marker removed: the source draws again and the derived material is released.
+        app.world_mut().entity_mut(dome).remove::<SkyMesh>();
+        app.update();
+        assert!(drawn(&app, dome).is_some_and(|m| Arc::ptr_eq(&m, &replacement)));
+        assert_eq!(
+            Arc::strong_count(&changed),
+            1,
+            "only this test holds the old sky material"
+        );
+    }
+
+    #[test]
     fn gi_proxy_false_keeps_the_shadow_and_opts_the_mesh_out() {
         let mut app = App::new();
         app.init_resource::<ExtractedFrame>();
@@ -4582,6 +5553,16 @@ mod tests {
         app.update();
     }
 
+    /// ADR-16074: switching parallel shadow recording keeps every preset's name.
+    #[test]
+    fn parallel_encode_keeps_the_preset() {
+        for preset in RenderProfilePreset::ALL {
+            let mut settings = RenderSettings::from_profile(preset);
+            settings.profile.parallel_encode = !settings.profile.parallel_encode;
+            assert_eq!(settings.preset(), Some(preset), "{preset:?}");
+        }
+    }
+
     /// ADR-3118: a profile with cluster residency on still reads as its preset.
     #[test]
     fn cluster_residency_keeps_the_preset() {
@@ -4854,5 +5835,51 @@ mod tests {
                 assert_eq!(settings.preset(), Some(preset), "{preset:?} {enabled}");
             }
         }
+    }
+
+    #[test]
+    fn water_volume_activates_underwater_fog_per_view() {
+        use regia_ecs::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<ExtractedFrame>();
+        world.insert_resource(RenderSettings::from_profile(RenderProfilePreset::DesktopLow));
+        let vol = crate::WaterVolume::new(
+            [0.0, -5.0, 0.0],
+            [10.0, 5.0, 10.0],
+            [0.5, 0.1, 0.04],
+            [0.01, 0.15, 0.25],
+        );
+        world.spawn(vol);
+        // Camera 0 inside the water volume; camera 1 above it.
+        world.spawn((
+            Camera::default(),
+            GlobalTransform(
+                Transform::from_translation(regia_core::math::Vec3::new(0.0, -2.0, 0.0)).compute_affine(),
+            ),
+        ));
+        world.spawn((
+            Camera::default(),
+            GlobalTransform(
+                Transform::from_translation(regia_core::math::Vec3::new(0.0, 5.0, 0.0)).compute_affine(),
+            ),
+        ));
+        world.run_system_once(extract_frame).expect("extract");
+        let extracted = world.resource::<ExtractedFrame>();
+        assert_eq!(extracted.views.len(), 2);
+        assert_eq!(extracted.water_volumes.len(), 1);
+        let sub = extracted.frame_scene(0, 64, 64);
+        assert!(sub.fog.underwater.enabled);
+        assert_eq!(sub.fog.underwater.extinction, [0.5, 0.1, 0.04]);
+        assert_eq!(sub.fog.underwater.color, [0.01, 0.15, 0.25]);
+        let dry = extracted.frame_scene(1, 64, 64);
+        assert!(!dry.fog.underwater.enabled);
+
+        // Explicit per-view underwater flag takes precedence over a volume.
+        world.resource_mut::<RenderSettings>().fog.underwater =
+            crate::UnderwaterFog::new([0.9, 0.2, 0.1], [0.05, 0.05, 0.1]);
+        world.run_system_once(extract_frame).expect("extract");
+        let extracted = world.resource::<ExtractedFrame>();
+        let forced = extracted.frame_scene(0, 64, 64);
+        assert_eq!(forced.fog.underwater.extinction, [0.9, 0.2, 0.1]);
     }
 }

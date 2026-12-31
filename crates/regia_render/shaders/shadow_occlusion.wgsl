@@ -133,7 +133,9 @@ fn visible(e: Entry, job: Job, vp: mat4x4<f32>) -> bool {
         b = b >> vec2<u32>(1u);
         level = level + 1u;
     }
-    let dims = textureDimensions(pyramid, level);
+    // Casters in a workgroup can choose different mips. Query a uniform level so the driver
+    // cannot reuse a neighbor's mip extent when clamping this caster's footprint.
+    let dims = max(textureDimensions(pyramid, 0) >> vec2<u32>(level), vec2<u32>(1u));
     let bx = min(b.x, dims.x - 1u);
     let by = min(b.y, dims.y - 1u);
     var farthest = 0.0;

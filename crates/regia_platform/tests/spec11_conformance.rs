@@ -61,6 +61,7 @@ fn window_fields_are_the_spec_list() {
         app_id,
         physical_size,
         scale_factor,
+        cursor_image,
     } = w;
     assert!(!title.is_empty());
     assert!(logical_size.0 > 0.0 && logical_size.1 > 0.0);
@@ -77,6 +78,7 @@ fn window_fields_are_the_spec_list() {
         "read back from the OS on create, not chosen"
     );
     assert_eq!(scale_factor, 1.0);
+    assert_eq!(cursor_image, None, "the system's default arrow");
 }
 
 /// § 2: `LifecycleEvent` is exactly `Started`, `Suspended`, `Resumed`, `WillTerminate`, `LowMemory`.

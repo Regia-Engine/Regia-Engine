@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use regia_agent::contract::is_error_code;
+use regia_agent::error_codes::lookup;
 use regia_agent::protocol::{Request, Response};
 use regia_agent::schema::{METHODS, MethodSchema};
 use regia_agent::server::Inbound;
@@ -62,12 +63,18 @@ const SKIP: &[(&str, &str)] = &[
     ("seeing.compare", "path traces and writes `map_png`"),
     ("quality.detect", "enumerates GPU adapters"),
     ("play.hitch_report", "measures wall-clock frame times"),
+    ("play.replay_budget", "measures wall-clock frame times"),
     (
         "seeing.gi_denoise_check",
         "runs fixed GI denoise scenarios on the CPU per accepted call (about 1 s in a test \
          build): three quarters of this binary's time, past the pregate's 600 s on a loaded \
          host. The fuzz_targets skip it too (ADR-2084); gi_denoise::tests::errors_carry_their_codes \
          covers its bad parameters",
+    ),
+    (
+        "scatter.impostor_check",
+        "an empty params object bakes three full impostor cards; terrain_impostor_check::tests \
+         covers the parameter codes",
     ),
 ];
 
@@ -195,6 +202,14 @@ impl Harness {
                         problems.push(format!(
                             "{context}: error without a protocol error code: {error:?}"
                         ));
+                    }
+                    let stable = error
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("error_code"))
+                        .and_then(Value::as_str);
+                    if stable.and_then(lookup).is_none_or(|row| Some(row.code) != stable) {
+                        problems.push(format!("{context}: error without a code of the table: {error:?}"));
                     }
                 }
                 _ => problems.push(format!("{context}: malformed response {response:?}")),

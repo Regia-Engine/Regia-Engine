@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command},
 };
 pub(crate) fn shell(command: &str) -> Command {
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", &format!("exec {command}")]);
     cmd
 }
@@ -16,7 +16,7 @@ pub(crate) fn kill_tree(child: &mut Child) {
     // Only the group created for this child, never a process-name pattern.
     // Use sh's builtin, as the existing package harness does: minimal hosts may
     // have no standalone kill executable. The PID is a positional argument.
-    let _ = Command::new("sh")
+    let _ = Command::new("/bin/sh")
         .args([
             "-c",
             r#"kill -s KILL -- "-$1" 2>/dev/null || kill -s KILL "-$1""#,

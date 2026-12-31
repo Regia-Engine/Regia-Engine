@@ -173,6 +173,32 @@ fn map_name(map: &str) -> Result<&'static str, ClothError> {
         .ok_or(ClothError::BadParam { what: "map" })
 }
 
+/// Applies `edit` to `values`, one per vertex of a mesh with the rest positions `rest`, and returns the new
+/// values. This is the edit [`ClothAsset`] maps take, for values that live elsewhere, such as the maps of a
+/// garment layer. The result is not clamped to a map's range.
+///
+/// # Errors
+/// [`ClothError::BadParam`] when `rest` has another length than `values` or a parameter of the edit is out of
+/// range, [`ClothError::NonFinite`], [`ClothError::ParticleOutOfRange`] for an unknown vertex, and
+/// [`ClothError::BadParam`] for [`MapEdit::FromVertexColor`], which needs a render mesh.
+pub fn edit_values(
+    values: &[f32],
+    rest: &[Vec3],
+    triangles: &[[u32; 3]],
+    edit: &MapEdit,
+) -> Result<Vec<f32>, ClothError> {
+    if rest.len() != values.len() {
+        return Err(bad("values"));
+    }
+    if let Some(index) = triangles.iter().flatten().find(|i| **i as usize >= values.len()) {
+        return Err(ClothError::ParticleOutOfRange {
+            index: *index as usize,
+            len: values.len(),
+        });
+    }
+    edited(values, rest, triangles, &[], edit)
+}
+
 fn edited(
     values: &[f32],
     rest: &[Vec3],

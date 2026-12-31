@@ -3814,6 +3814,57 @@ fn a_surface_snap_drag_over_a_slope_ends_on_it_and_align_matches_the_normal() {
     assert_eq!(t.rotation, start.rotation);
 }
 
+/// Surface snap with the resting offset: a crate lying on a level table keeps its height above the
+/// surface and its turn against the normal when it is dragged onto a slope, in one undo step.
+#[test]
+fn a_surface_snap_drag_keeps_the_rest_offset_from_the_table_to_the_slope() {
+    let mut app = edit_app();
+    let world = app.world_mut();
+    let normal = slope_scene(world);
+    spawn_mesh(world, [1.0, 0.1, 1.0], at(-3.0, 0.5, 0.0));
+    // Lying on its side and turned, with the pivot 0.2 above the table top at y = 0.6.
+    let start = Transform {
+        rotation: Quat::from_rotation_y(0.5) * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        ..at(-3.0, 0.8, 0.0)
+    };
+    let cube = spawn_mesh(world, [0.2, 0.2, 0.2], start);
+    regia_scene::propagate::propagate_transforms(world);
+    select(world, &[cube]);
+    let out = call(
+        world,
+        "editor.placement_options",
+        json!({ "surface_snap": true, "surface_rest": true }),
+    )
+    .expect("options");
+    assert_eq!(out["surface_rest"], true, "{out}");
+    let (mut panel, mut state) = gizmo_panel(world);
+    world.resource_mut::<UndoStack>().seal();
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let aim = Vec3::new(2.0, (0.25 + 2.0 * (-normal.x)) / normal.y, 0.0);
+    let to = on_screen(world, panel.rect, aim);
+    let x = egui::vec2(1.0, 0.0);
+    assert!(
+        drag_gizmo_along(&mut panel, world, &mut state, cube, x, to),
+        "the drag reached the gizmo"
+    );
+    let t = *world.get::<Transform>(cube).expect("t");
+    assert!(
+        (t.translation.dot(normal) - 0.45).abs() < 1.0e-3,
+        "0.2 above the slope: {}",
+        t.translation.dot(normal) - 0.25
+    );
+    let up = start.rotation.inverse() * Vec3::Y;
+    assert!(
+        (t.rotation * up - normal).length() < 1.0e-3,
+        "the side that was up is along the normal: {} vs {normal}",
+        t.rotation * up
+    );
+    world.resource_mut::<UndoStack>().seal();
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    assert!(undo_world(world));
+    assert_eq!(world.get::<Transform>(cube), Some(&start));
+}
+
 /// The keyboard path to the step menus: Tab reaches the Grid menu, Enter opens it, Tab moves into
 /// its presets and Enter picks one, with no pointer event.
 #[test]

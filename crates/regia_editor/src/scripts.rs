@@ -29,7 +29,8 @@ pub fn create_script_from(
 ) -> Result<PathBuf, String> {
     let name = crate::scaffold::crate_name_for(name).map_err(|err| err.to_string())?;
     let lib_path = project_root.join("game/src/lib.rs");
-    let mut lib = std::fs::read_to_string(&lib_path)
+    crate::atomic_write::guard_direct_write(&lib_path)?;
+    let mut lib = regia_agent::confined_fs::read_to_string(&lib_path)
         .map_err(|err| format!("cannot read {}: {err}", lib_path.display()))?;
     // Projects created before the rename carry the legacy marker (ADR-1388).
     let marker = [
@@ -57,9 +58,11 @@ pub fn create_script_from(
         return Err(format!("{} already exists", script.display()));
     }
     let body = template.body(&name);
-    std::fs::write(&script, body).map_err(|err| format!("cannot write {}: {err}", script.display()))?;
+    regia_agent::confined_fs::write(&script, body)
+        .map_err(|err| format!("cannot write {}: {err}", script.display()))?;
     lib = lib.replacen(marker, &format!("{registration}{marker}"), 1);
-    std::fs::write(&lib_path, lib).map_err(|err| format!("cannot write {}: {err}", lib_path.display()))?;
+    regia_agent::confined_fs::write(&lib_path, lib)
+        .map_err(|err| format!("cannot write {}: {err}", lib_path.display()))?;
     tracing::info!(target: "regia_editor", "created script {}", script.display());
     Ok(script)
 }

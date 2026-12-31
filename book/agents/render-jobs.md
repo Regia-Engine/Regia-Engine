@@ -102,7 +102,8 @@ and holds it at 0 through arming, warm-up and settle frames. From frame 0 on it 
 every app frame to the render clock's time, so shutter subframes move the camera (motion blur). A
 frame's subframes are clamped into that frame's shot, so a shutter never straddles a cut. The
 player's own cut is dropped, because the job cuts at the boundary itself. When the job ends, the
-player gets back the sequence, time, loop and play state it had.
+player gets back the sequence, time, loop and play state it had. The camera's roll (`roll`, rotation keys)
+turns the picture with it.
 
 A `.seq.ron` named in `sequence` resolves `Markers` ranges and `Marker` cuts. Its tracks are played
 by [sequence players](sequence-player.md) on the **external clock**: at the start the job restarts
@@ -113,6 +114,39 @@ render. Set those players up (bindings included) before the job, for example wit
 `sequence.player { action: "load", clock: "external", ... }`. Give the shot list to the job or to a
 sequence player, not to both. The plan reports `sequence_players`. When there are none, the warning
 `sequence_tracks_not_applied` says the tracks will not move.
+
+## The camera, the exposure and setup calls (v5, ADR-17263)
+
+A job file can say what its frames are drawn with, so a render needs no other call before it:
+
+```ron
+(
+    version: 5,
+    camera: Some(Name("PosterCam")),
+    exposure_ev: Some(12.5),
+    setup: [(method: "level.set_look", params: {"look": {"exposure_bias_ev": 0.0}})],
+    out: "renders/poster",
+    takes: [(name: "still", range: Frames(start: 0, end: 1))],
+)
+```
+
+- `camera`: the level camera to render from, by `Name("...")` or `Guid("...")`. With `shots` it is also the
+  camera the shot list drives. Without it the job renders the window camera with the lowest `order`. The job
+  changes that camera's `order` for the run and puts it back. A camera rolled by its own `Transform` draws level
+  unless it has `CameraFullOrientation`; one that `shots` drives draws the roll of the shot.
+- `exposure_ev`: a fixed exposure in EV100, from -20 to 30. The frames are those of `render.out_start` after
+  `render.set_exposure_settings { "auto_exposure": false, "use_physical_camera": false, "exposure_ev": 12.5 }`;
+  the settings come back when the job ends. A camera with an `exposure_ev` of its own keeps it, and the plan
+  warns `camera_pins_exposure`.
+- `setup`: up to 64 protocol calls, made in order before the job looks up its camera and bindings. They go
+  through the checks of your own calls: permissions, scope, rate limits, audit. What they did stays after
+  the job, and stays when the job is refused. A call that fails, or one that answers on a later frame, is
+  `render_job_setup_failed`: `data.setup_call` is its index and `data.cause` its error code. `render.out_*`
+  methods are refused.
+
+`dry_run` makes no setup call, so a camera that only a setup call creates is `render_job_unbound` in a dry
+run. The plan reports `camera` (the entity id), `exposure_ev` and `setup_calls`. A product job takes none of
+the three.
 
 ## A product instead of the world
 
@@ -159,6 +193,10 @@ Audio is one WAV of the whole timeline (`<job>_audio.wav`), and each take names 
 in it.
 
 ## `regia render --job`
+
+> Internal: this is a client of an app that already runs, not a host to build on, and its output and exit codes may
+> change. To render a camera path over a level from another program, use the [path-shot host](path-shot-host.md),
+> which opens the level, runs the job and exits.
 
 ```sh
 regia render --job cinematics/trailer.render_job.ron --project . [--date 2026-10-28] [--dry-run] [--job-timeout-s 0]
@@ -214,8 +252,8 @@ source picture is decoded, with no drops, and the source's own sound joins the t
 |---|---|
 | `render_job_parse` | The text is not valid `.render_job.ron`. |
 | `render_job_version` | The file's version is newer than this engine reads. |
-| `render_job_invalid` | No takes, a duplicate or invalid take name, an empty or reversed range, or more than 1 000 000 frames. |
-| `render_job_unreadable` | The job file, its `.shots.ron` or its `.seq.ron` cannot be read. |
+| `render_job_invalid` | No takes, a duplicate or invalid take name, an empty or reversed range, more than 1 000 000 frames, an `exposure_ev` out of range, or a `render.out_*` setup call. |
+| `render_job_unreadable` | The job file, its `.shots.ron` or its `.seq.ron` cannot be read, is not a regular file or is over 256 MiB. |
 | `render_job_bad_source` | That `.shots.ron` or `.seq.ron` does not parse or validate. |
 | `render_job_no_source` | A `Whole`, `Shots` or `Markers` range, or a marker cut, needs a file the job does not name. |
 | `render_job_unknown_marker` | The sequence has no marker with that name. |
@@ -224,7 +262,9 @@ source picture is decoded, with no drops, and the source's own sound joins the t
 | `render_job_path_clash` | Two takes expand to the same folder and stem. |
 | `render_job_no_date` | A path uses `{date}` and no `date` was given. |
 | `render_job_preroll_cap` | More frames would be rendered unwritten than `max_preroll_frames`. |
-| `render_job_unbound` | A `bindings` entry names no entity: no entity has that `Name`, or none has that guid. |
+| `render_job_unbound` | A `bindings` entry or `camera` names no entity: no entity has that `Name`, or none has that guid. |
+| `render_job_no_camera` | `camera` names an entity without a `Camera`, or a camera that draws into a texture. |
+| `render_job_setup_failed` | A `setup` call was refused, or answers on a later frame. The calls before it stay done. |
 | `render_job_bad_package` | A product job's package folder cannot be read, fails verification or does not open. |
 | `render_job_build_refused` | A product job's build is not valid JSON, is another product's, or is no longer sold. |
 | `render_job_pick_refused` | A product job's timed pick would be refused by the player on its frame. |
@@ -239,4 +279,5 @@ and `aov_format_unsupported` (`png`/`png16` with an AOV that needs exact values)
 
 - No cheaper, inexact pre-roll: every earlier frame is rendered at full size.
 - No per-take WAV files: one timeline WAV, with each take's sample range.
-- `regia render --job` attaches to a running app; it does not launch one.
+- `regia render --job` attaches to a running app; it does not launch one. A scene and a camera move
+  render without an app: see [Headless scene render](scene-render.md).

@@ -184,7 +184,20 @@ pub struct McpSettings {
     /// `find_tool`/`describe_tool`/`call_tool`.
     #[serde(default)]
     pub compact: bool,
+    /// `tools/list` answers every tool's full description and parameter schema, where the default
+    /// is a one-line summary and the parameters' names and types (ADR-16775).
+    #[serde(default)]
+    pub full_schemas: bool,
+    /// Most bytes of text one tool reply carries; a longer reply is capped and says so. Absent:
+    /// [`DEFAULT_MAX_REPLY_BYTES`].
+    pub max_reply_bytes: Option<usize>,
 }
+
+/// Most bytes of text one MCP tool reply carries when the settings name no cap.
+pub const DEFAULT_MAX_REPLY_BYTES: usize = 64 * 1024;
+
+/// The smallest cap the settings take: room for a capped reply's notice and a useful part.
+pub const MIN_MAX_REPLY_BYTES: usize = 4096;
 
 /// The always-on essentials kept visible in compact mode (ADR-15305), by MCP tool name. The
 /// brief's "status" is `agent.hello` (the connection status handshake).

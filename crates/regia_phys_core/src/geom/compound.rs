@@ -206,7 +206,7 @@ impl Compound {
 
         while top > 0 {
             top -= 1;
-            let node = self.nodes[stack[top]];
+            let node = &self.nodes[stack[top]];
             if !test_bounds_overlap(
                 node.bounds.lower,
                 node.bounds.upper,
@@ -234,12 +234,18 @@ impl Compound {
     /// Returns all overlapping child indices in ascending order.
     pub fn overlapping_children(&self, local_aabb: Aabb) -> Vec<usize> {
         let mut out = Vec::new();
+        self.overlapping_children_into(local_aabb, &mut out);
+        out
+    }
+
+    /// [`Compound::overlapping_children`] into a reused buffer, replacing its contents.
+    pub(crate) fn overlapping_children_into(&self, local_aabb: Aabb, out: &mut Vec<usize>) {
+        out.clear();
         self.visit_overlaps(local_aabb, &mut |idx| {
             out.push(idx);
             true
         });
         out.sort_unstable();
-        out
     }
 
     /// World AABB at `xf` (`b3ComputeCompoundAABB`).
@@ -294,7 +300,17 @@ impl Compound {
             };
         }
 
-        let center = weighted_center.scale(1.0 / total_mass);
+        let inv_mass = 1.0 / total_mass;
+        let center = if inv_mass.is_finite() {
+            weighted_center.scale(inv_mass)
+        } else {
+            // The inverse of a subnormal mass overflows; the quotients do not.
+            Vec3::new(
+                weighted_center.x / total_mass,
+                weighted_center.y / total_mass,
+                weighted_center.z / total_mass,
+            )
+        };
         let mut inertia = Mat3::ZERO;
         for (md, child_c, q) in child_masses {
             if md.mass <= 0.0 {
@@ -522,5 +538,24 @@ mod tests {
             upper: Vec3::new(1.4, 0.4, 0.4),
         });
         assert_eq!(hits, vec![1]);
+    }
+}
+
+#[cfg(test)]
+mod tiny_mass_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn compound_mass_data_handles_subnormal_total_mass() {
+        let compound = Compound::new(vec![CompoundChild::new(
+            Shape::sphere(Vec3::ZERO, 1.0),
+            Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+        )])
+        .unwrap();
+        let md = compound.mass_data(1.0e-40);
+        assert!(md.center.is_finite(), "got {:?}", md.center);
+        assert!((md.center.x - 1.0).abs() < 1e-5);
+        assert!(md.inertia.cx.is_finite());
     }
 }

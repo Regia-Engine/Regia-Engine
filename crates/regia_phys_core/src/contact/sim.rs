@@ -39,20 +39,21 @@
 //! [`crate::Snapshot`]. [`ContactSim::collide`] is the per-step entry point; it runs the same scalar
 //! code in [`crate::Mode::Strict`] and [`crate::Mode::Fast`].
 
+use core::cell::RefCell;
+
 use crate::body::Material;
 use crate::geom::shape::{Shape, ShapeKind};
-use crate::geom::tri_source::TriangleSource;
 use crate::hash::{Mix, StateHash};
 use crate::narrow::distance::SimplexCache;
 use crate::narrow::manifold::{LocalManifold, SatCache, make_feature_id};
-use crate::narrow::mesh_contact::{MeshContactCache, MeshMaterialMix, compute_mesh_manifolds};
+use crate::narrow::mesh_contact::{MeshContactCache, MeshMaterialMix, compute_mesh_manifolds_direct};
 use crate::narrow::vec_math::{
-    CONTACT_RECYCLE_ANGULAR_DISTANCE, CONTACT_RECYCLE_DISTANCE, MAX_MANIFOLD_POINTS, MAX_MANIFOLDS,
-    Quaternion, SPECULATIVE_DISTANCE, Transform, Vec3, abs_v, conjugate, distance_squared, dot, dot_quat,
-    inv_mul_quat, inv_mul_transforms, length_squared, make_matrix_from_quat, max_f, max_v, min_f, mul_mv,
-    mul_quat, mul_transforms, rotate_vector, sqrt_f,
+    Aabb, CONTACT_RECYCLE_ANGULAR_DISTANCE, CONTACT_RECYCLE_DISTANCE, MAX_MANIFOLD_POINTS, MAX_MANIFOLDS,
+    Matrix3, Quaternion, SPECULATIVE_DISTANCE, Transform, Vec3, abs_v, conjugate, distance_squared, dot,
+    dot_quat, inv_mul_quat, inv_mul_transforms, length_squared, make_matrix_from_quat, max_f, max_v, min_f,
+    mul_mv, mul_quat, mul_transforms, rotate_vector, sqrt_f,
 };
-use crate::narrow::{convex, half_space};
+use crate::narrow::{convex, half_space, planar};
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 
 /// Contact flag: the solid shapes touch (`b3_simTouchingFlag`).
@@ -124,6 +125,143 @@ static COLLIDE_TABLE: [[Option<PairEntry>; ShapeKind::COUNT]; ShapeKind::COUNT] 
     t[ShapeKind::HeightField as usize][ShapeKind::Hull as usize] = Some(PairEntry::TriangleSource);
     t
 };
+
+/// Planar (2D XY) pair dispatch table for worlds with [`crate::WorldDef::planar`] enabled
+/// (ADR-15433, Design 2). Every convex and half-space pair emits at most 2 points with exact
+/// `normal.z == 0.0` and `point.z == 0.0`.
+static PLANAR_COLLIDE_TABLE: [[Option<PairEntry>; ShapeKind::COUNT]; ShapeKind::COUNT] = {
+    let mut t: [[Option<PairEntry>; ShapeKind::COUNT]; ShapeKind::COUNT] =
+        [[None; ShapeKind::COUNT]; ShapeKind::COUNT];
+    t[ShapeKind::Sphere as usize][ShapeKind::Sphere as usize] =
+        Some(PairEntry::Convex(collide_planar_sphere_sphere));
+    t[ShapeKind::Capsule as usize][ShapeKind::Sphere as usize] =
+        Some(PairEntry::Convex(collide_planar_capsule_sphere));
+    t[ShapeKind::Capsule as usize][ShapeKind::Capsule as usize] =
+        Some(PairEntry::Convex(collide_planar_capsule_capsule));
+    t[ShapeKind::Hull as usize][ShapeKind::Sphere as usize] =
+        Some(PairEntry::Convex(collide_planar_hull_sphere));
+    t[ShapeKind::Hull as usize][ShapeKind::Capsule as usize] =
+        Some(PairEntry::Convex(collide_planar_hull_capsule));
+    t[ShapeKind::Hull as usize][ShapeKind::Hull as usize] = Some(PairEntry::Convex(collide_planar_hull_hull));
+    t[ShapeKind::HalfSpace as usize][ShapeKind::Sphere as usize] =
+        Some(PairEntry::Convex(collide_planar_half_space_sphere));
+    t[ShapeKind::HalfSpace as usize][ShapeKind::Capsule as usize] =
+        Some(PairEntry::Convex(collide_planar_half_space_capsule));
+    t[ShapeKind::HalfSpace as usize][ShapeKind::Hull as usize] =
+        Some(PairEntry::Convex(collide_planar_half_space_hull));
+    t[ShapeKind::Mesh as usize][ShapeKind::Sphere as usize] = Some(PairEntry::TriangleSource);
+    t[ShapeKind::Mesh as usize][ShapeKind::Capsule as usize] = Some(PairEntry::TriangleSource);
+    t[ShapeKind::Mesh as usize][ShapeKind::Hull as usize] = Some(PairEntry::TriangleSource);
+    t
+};
+
+fn collide_planar_sphere_sphere(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Sphere(a), Shape::Sphere(b)) = (a, b) {
+        planar::collide_planar_circles(m, a, b, xf);
+    }
+}
+
+fn collide_planar_capsule_sphere(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Capsule(a), Shape::Sphere(b)) = (a, b) {
+        planar::collide_planar_capsule_and_circle(m, a, b, xf);
+    }
+}
+
+fn collide_planar_capsule_capsule(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Capsule(a), Shape::Capsule(b)) = (a, b) {
+        planar::collide_planar_capsules(m, a, b, xf);
+    }
+}
+
+fn collide_planar_hull_sphere(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Hull(a), Shape::Sphere(b)) = (a, b) {
+        planar::collide_planar_polygon_and_circle(m, a, b, xf);
+    }
+}
+
+fn collide_planar_hull_capsule(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Hull(a), Shape::Capsule(b)) = (a, b) {
+        planar::collide_planar_polygon_and_capsule(m, a, b, xf);
+    }
+}
+
+fn collide_planar_hull_hull(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Hull(a), Shape::Hull(b)) = (a, b) {
+        planar::collide_planar_polygons(m, a, b, xf);
+    }
+}
+
+fn collide_planar_half_space_sphere(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::HalfSpace(a), Shape::Sphere(b)) = (a, b) {
+        planar::collide_planar_half_space_and_circle(m, a, b, xf);
+    }
+}
+
+fn collide_planar_half_space_capsule(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::HalfSpace(a), Shape::Capsule(b)) = (a, b) {
+        planar::collide_planar_half_space_and_capsule(m, a, b, xf);
+    }
+}
+
+fn collide_planar_half_space_hull(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::HalfSpace(a), Shape::Hull(b)) = (a, b) {
+        planar::collide_planar_half_space_and_polygon(m, a, b, xf);
+    }
+}
 
 /// Returns true when the pair table has a narrowphase function for `(kind_a, kind_b)` in either
 /// order.
@@ -327,6 +465,83 @@ impl Default for CollideSettings {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MultiManifolds(pub(crate) Vec<Manifold>);
 
+/// Most boxes of each kind a thread keeps for reuse. It bounds the memory held after a burst of
+/// ended contacts.
+const SPARE_LIMIT: usize = 256;
+
+/// Boxed storage of ended triangle-source contacts, emptied and kept for the next contact that
+/// needs it. Only capacity carries over, so what a box held before never reaches a result.
+#[expect(
+    clippy::vec_box,
+    reason = "contacts hold these as boxes; keeping the boxes reuses their allocations too"
+)]
+struct SpareStorage {
+    mesh_caches: Vec<Box<MeshContactCache>>,
+    lists: Vec<Box<MultiManifolds>>,
+}
+
+thread_local! {
+    /// A body that hops off a height field ends its contact and starts a new one on landing. The
+    /// new contact takes the old one's boxes from here instead of allocating them again. Contacts
+    /// end on the stepping thread, so a serial step finds them on the thread that collides.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    static SPARE_STORAGE: RefCell<SpareStorage> = const {
+        RefCell::new(SpareStorage {
+            mesh_caches: Vec::new(),
+            lists: Vec::new(),
+        })
+    };
+
+    /// Reusable local manifold scratch for convex narrowphase so every convex pair does not zero
+    /// 2 KiB of stack storage for `LocalManifold::default()`.
+    static CONVEX_MANIFOLD: RefCell<LocalManifold> = RefCell::default();
+}
+
+/// A reset triangle cache from this thread's spare storage, or a new one.
+fn take_spare_mesh_cache() -> Box<MeshContactCache> {
+    SPARE_STORAGE
+        .try_with(|spare| spare.borrow_mut().mesh_caches.pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// An empty manifold list from this thread's spare storage, if one is kept.
+fn take_spare_list() -> Option<Box<MultiManifolds>> {
+    SPARE_STORAGE
+        .try_with(|spare| spare.borrow_mut().lists.pop())
+        .ok()
+        .flatten()
+}
+
+/// Empties `list` and keeps it on this thread while there is room; otherwise it is dropped.
+fn keep_spare_list(mut list: Box<MultiManifolds>) {
+    list.0.clear();
+    let _ = SPARE_STORAGE.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.lists.len() < SPARE_LIMIT {
+            spare.lists.push(list);
+        }
+    });
+}
+
+/// Resets `cache` and keeps it on this thread while there is room; otherwise it is dropped.
+fn keep_spare_mesh_cache(mut cache: Box<MeshContactCache>) {
+    cache.reset_keeping_capacity();
+    let _ = SPARE_STORAGE.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.mesh_caches.len() < SPARE_LIMIT {
+            spare.mesh_caches.push(cache);
+        }
+    });
+}
+
 /// The persistent interaction between two shapes (`b3Contact`, the narrowphase part).
 ///
 /// Ordered hot-first for `prepare_layout`, `prepare_group`, and `store_group`; cold triangle-source
@@ -383,6 +598,18 @@ fn modified_cross(a: Vec3, b: Vec3) -> Vec3 {
     )
 }
 
+/// Resolved contact shapes and optional precomputed world transforms/bounds passed into
+/// [`ContactSim::collide_deferred_shapes`].
+pub(crate) struct DeferredShapes<'a, 'b> {
+    pub(crate) a: ContactShape<'a>,
+    pub(crate) local_xf_a: Option<Transform>,
+    pub(crate) world_xf_a: Option<Transform>,
+    pub(crate) b: ContactShape<'b>,
+    pub(crate) local_xf_b: Option<Transform>,
+    pub(crate) world_xf_b: Option<Transform>,
+    pub(crate) world_bounds_b: Option<Aabb>,
+}
+
 impl ContactSim {
     /// A new, not touching contact. `speculative` and `recycle` set the creation flags: recycling
     /// needs speculative points and both bodies allowing it (`b3CreateContact`).
@@ -399,6 +626,17 @@ impl ContactSim {
             cached_rotation_a: Quaternion::IDENTITY,
             cached_rotation_b: Quaternion::IDENTITY,
             ..Self::default()
+        }
+    }
+
+    /// Hands the boxed triangle cache and manifold list of a contact that ends to this thread's
+    /// spare storage, leaving both `None`. A contact that starts later on this thread reuses them.
+    pub(crate) fn release_storage(&mut self) {
+        if let Some(cache) = self.mesh_cache.take() {
+            keep_spare_mesh_cache(cache);
+        }
+        if let Some(list) = self.multi_manifolds.take() {
+            keep_spare_list(list);
         }
     }
 
@@ -464,10 +702,18 @@ impl ContactSim {
     /// Updates the separations of a recycled contact from the current poses, keeping the anchors
     /// (`b3UpdateRecycledManifolds`).
     pub fn update_recycled_manifolds(&mut self, body_a: &ContactBody, body_b: &ContactBody) {
-        let dq_a = mul_quat(body_a.transform.q, conjugate(self.cached_rotation_a));
-        let dq_b = mul_quat(body_b.transform.q, conjugate(self.cached_rotation_b));
-        let matrix_a = make_matrix_from_quat(dq_a);
-        let matrix_b = make_matrix_from_quat(dq_b);
+        let matrix_a = if body_a.transform.q == self.cached_rotation_a {
+            Matrix3::IDENTITY
+        } else {
+            let dq_a = mul_quat(body_a.transform.q, conjugate(self.cached_rotation_a));
+            make_matrix_from_quat(dq_a)
+        };
+        let matrix_b = if body_b.transform.q == self.cached_rotation_b {
+            Matrix3::IDENTITY
+        } else {
+            let dq_b = mul_quat(body_b.transform.q, conjugate(self.cached_rotation_b));
+            make_matrix_from_quat(dq_b)
+        };
 
         let dc = body_b.center - body_a.center;
 
@@ -515,9 +761,13 @@ impl ContactSim {
         shape_b: &Shape,
         xf_b: Transform,
     ) -> bool {
-        self.compute_convex_manifold_inner(shape_a, xf_a, shape_b, xf_b, None, false)
+        self.compute_convex_manifold_inner(shape_a, xf_a, shape_b, xf_b, None, false, false)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ADR-16934: the shape pair, its poses and the three path switches of one private hot call"
+    )]
     fn compute_convex_manifold_inner(
         &mut self,
         shape_a: &Shape,
@@ -526,80 +776,107 @@ impl ContactSim {
         xf_b: Transform,
         precomputed_b_to_a: Option<Transform>,
         use_wide_sat: bool,
+        planar: bool,
     ) -> bool {
-        let mut geom = LocalManifold::default();
-        let transform_b_to_a = precomputed_b_to_a.unwrap_or_else(|| inv_mul_transforms(xf_a, xf_b));
+        CONVEX_MANIFOLD.with_borrow_mut(|geom| {
+            geom.normal = Vec3::ZERO;
+            geom.triangle_normal = Vec3::ZERO;
+            geom.point_count = 0;
+            geom.triangle_index = 0;
+            geom.feature = 0;
+            let transform_b_to_a = precomputed_b_to_a.unwrap_or_else(|| inv_mul_transforms(xf_a, xf_b));
 
-        if use_wide_sat && let (Shape::Hull(a), Shape::Hull(b)) = (shape_a, shape_b) {
-            crate::narrow::wide::collide_hulls_wide(&mut geom, a, b, transform_b_to_a, &mut self.cache.sat);
-        } else {
-            match COLLIDE_TABLE[shape_a.kind().index()][shape_b.kind().index()] {
-                Some(PairEntry::Convex(collide)) => {
-                    collide(&mut geom, shape_a, shape_b, transform_b_to_a, &mut self.cache)
+            if planar {
+                match PLANAR_COLLIDE_TABLE[shape_a.kind().index()][shape_b.kind().index()] {
+                    Some(PairEntry::Convex(collide)) => {
+                        collide(geom, shape_a, shape_b, transform_b_to_a, &mut self.cache)
+                    }
+                    _ => {
+                        debug_assert!(
+                            false,
+                            "planar contact shapes out of order or without a convex manifold"
+                        );
+                        geom.point_count = 0;
+                    }
                 }
-                // Non-primary order or a pair with no convex manifold.
-                _ => {
-                    debug_assert!(false, "contact shapes out of order or without a convex manifold");
-                    geom.point_count = 0;
-                }
-            }
-        }
-
-        if geom.point_count == 0 {
-            if self.manifold_count > 0 {
-                self.resize_manifolds(0);
-            }
-            return false;
-        }
-
-        let mut old_points = [ManifoldPoint::default(); MAX_MANIFOLD_POINTS];
-        let mut old_count = 0;
-        if self.manifold_count == 0 {
-            self.resize_manifolds(1);
-        } else {
-            old_count = self.manifold.point_count;
-            old_points[..old_count].copy_from_slice(&self.manifold.points[..old_count]);
-        }
-
-        debug_assert!(geom.point_count <= MAX_MANIFOLD_POINTS);
-        let manifold = &mut self.manifold;
-        manifold.point_count = geom.point_count;
-
-        let matrix_a = make_matrix_from_quat(xf_a.q);
-        manifold.normal = mul_mv(matrix_a, geom.normal);
-
-        let offset_ab = xf_a.p - xf_b.p;
-        for (source, target) in geom.points().iter().zip(manifold.points.iter_mut()) {
-            // Points are computed in frame A.
-            target.anchor_a = mul_mv(matrix_a, source.point);
-            target.anchor_b = target.anchor_a + offset_ab;
-            target.separation = source.separation;
-            target.feature_id = make_feature_id(source.pair);
-            target.triangle_index = -1;
-            target.triangle_feature = 0;
-            target.mesh_flags = 0;
-            target.normal_velocity = 0.0;
-        }
-
-        // Carry impulses from the old points; each old point is claimed at most once.
-        for pt2 in manifold.points.iter_mut().take(geom.point_count) {
-            pt2.total_normal_impulse = 0.0;
-            pt2.persisted = false;
-            for pt1 in old_points.iter_mut().take(old_count) {
-                if pt2.feature_id == pt1.feature_id {
-                    pt2.normal_impulse = pt1.normal_impulse;
-                    pt2.support_impulse = pt1.support_impulse;
-                    pt2.persisted = true;
-                    pt1.feature_id = u32::MAX;
-                    break;
+            } else if use_wide_sat && let (Shape::Hull(a), Shape::Hull(b)) = (shape_a, shape_b) {
+                crate::narrow::wide::collide_hulls_wide(geom, a, b, transform_b_to_a, &mut self.cache.sat);
+            } else {
+                match COLLIDE_TABLE[shape_a.kind().index()][shape_b.kind().index()] {
+                    Some(PairEntry::Convex(collide)) => {
+                        collide(geom, shape_a, shape_b, transform_b_to_a, &mut self.cache)
+                    }
+                    // Non-primary order or a pair with no convex manifold.
+                    _ => {
+                        debug_assert!(false, "contact shapes out of order or without a convex manifold");
+                        geom.point_count = 0;
+                    }
                 }
             }
-            if !pt2.persisted {
-                pt2.normal_impulse = 0.0;
-                pt2.support_impulse = 0.0;
+
+            if geom.point_count == 0 {
+                if self.manifold_count > 0 {
+                    self.resize_manifolds(0);
+                }
+                return false;
             }
-        }
-        true
+
+            let mut old_points = [ManifoldPoint::default(); MAX_MANIFOLD_POINTS];
+            let mut old_count = 0;
+            if self.manifold_count == 0 {
+                self.resize_manifolds(1);
+            } else {
+                old_count = self.manifold.point_count;
+                old_points[..old_count].copy_from_slice(&self.manifold.points[..old_count]);
+            }
+
+            debug_assert!(geom.point_count <= MAX_MANIFOLD_POINTS);
+            let manifold = &mut self.manifold;
+            manifold.point_count = geom.point_count;
+
+            let matrix_a = make_matrix_from_quat(xf_a.q);
+            manifold.normal = mul_mv(matrix_a, geom.normal);
+            if planar {
+                manifold.normal.z = 0.0;
+            }
+
+            let offset_ab = xf_a.p - xf_b.p;
+            for (source, target) in geom.points().iter().zip(manifold.points.iter_mut()) {
+                // Points are computed in frame A.
+                target.anchor_a = mul_mv(matrix_a, source.point);
+                target.anchor_b = target.anchor_a + offset_ab;
+                if planar {
+                    target.anchor_a.z = 0.0;
+                    target.anchor_b.z = 0.0;
+                }
+                target.separation = source.separation;
+                target.feature_id = make_feature_id(source.pair);
+                target.triangle_index = -1;
+                target.triangle_feature = 0;
+                target.mesh_flags = 0;
+                target.normal_velocity = 0.0;
+            }
+
+            // Carry impulses from the old points; each old point is claimed at most once.
+            for pt2 in manifold.points.iter_mut().take(geom.point_count) {
+                pt2.total_normal_impulse = 0.0;
+                pt2.persisted = false;
+                for pt1 in old_points.iter_mut().take(old_count) {
+                    if pt2.feature_id == pt1.feature_id {
+                        pt2.normal_impulse = pt1.normal_impulse;
+                        pt2.support_impulse = pt1.support_impulse;
+                        pt2.persisted = true;
+                        pt1.feature_id = u32::MAX;
+                        break;
+                    }
+                }
+                if !pt2.persisted {
+                    pt2.normal_impulse = 0.0;
+                    pt2.support_impulse = 0.0;
+                }
+            }
+            true
+        })
     }
 
     /// Updates the manifold and the mixed material (`b3UpdateConvexContact`). With `flip`, A and
@@ -613,7 +890,7 @@ impl ContactSim {
         xf_b: Transform,
         flip: bool,
     ) -> bool {
-        self.update_convex_contact_inner(a, xf_a, b, xf_b, None, flip, false)
+        self.update_convex_contact_inner(a, xf_a, b, xf_b, None, flip, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -626,6 +903,7 @@ impl ContactSim {
         precomputed_b_to_a: Option<Transform>,
         flip: bool,
         use_wide_sat: bool,
+        planar: bool,
     ) -> bool {
         let touching = self.compute_convex_manifold_inner(
             a.shape,
@@ -634,6 +912,7 @@ impl ContactSim {
             xf_b,
             precomputed_b_to_a,
             use_wide_sat,
+            planar,
         );
         if !touching {
             debug_assert_eq!(self.manifold_count, 0);
@@ -644,6 +923,9 @@ impl ContactSim {
             // The feature ids are not flipped: they only need to match from step to step.
             let manifold = &mut self.manifold;
             manifold.normal = -manifold.normal;
+            if planar {
+                manifold.normal.z = 0.0;
+            }
             for mp in manifold.points.iter_mut().take(manifold.point_count) {
                 core::mem::swap(&mut mp.anchor_a, &mut mp.anchor_b);
             }
@@ -665,6 +947,9 @@ impl ContactSim {
         let tangent_velocity_a = rotate_vector(xf_a.q, material_a.tangent_velocity);
         let tangent_velocity_b = rotate_vector(xf_b.q, material_b.tangent_velocity);
         self.tangent_velocity = tangent_velocity_a - tangent_velocity_b;
+        if planar {
+            self.tangent_velocity.z = 0.0;
+        }
 
         if a.enable_hit_events || b.enable_hit_events {
             self.flags |= SIM_ENABLE_HIT_EVENT;
@@ -697,7 +982,88 @@ impl ContactSim {
         body_b: &ContactBody,
         local_xf_b: Option<Transform>,
     ) -> bool {
-        self.update_inner(a, body_a, local_xf_a, b, body_b, local_xf_b, None, false)
+        self.update_inner(
+            a, body_a, local_xf_a, None, b, body_b, local_xf_b, None, None, None, false, false,
+        )
+    }
+
+    /// Mesh contact of the planar (2D XY) narrowphase: rebuilds the manifolds in the contact's own list or a spare one.
+    fn update_planar_mesh(
+        &mut self,
+        a: ContactShape<'_>,
+        xf_a: Transform,
+        b: ContactShape<'_>,
+        xf_b: Transform,
+        world_bounds_b: Aabb,
+    ) -> bool {
+        let mut spare = None;
+        let mut list = match self.multi_manifolds.as_deref_mut() {
+            Some(multi) => core::mem::take(&mut multi.0),
+            None => {
+                spare = take_spare_list();
+                spare
+                    .as_deref_mut()
+                    .map(|spare| core::mem::take(&mut spare.0))
+                    .unwrap_or_default()
+            }
+        };
+        let carried_one = self.manifold_count == 1;
+        if self.manifold_count <= 1 {
+            list.clear();
+            if self.manifold_count == 1 {
+                list.push(self.manifold);
+            }
+        }
+        let mut mix = MeshMaterialMix::default();
+        let hit = match a.shape {
+            Shape::Mesh(m) => planar::compute_planar_mesh_manifolds(
+                m,
+                a.material,
+                xf_a,
+                b.shape,
+                b.material,
+                xf_b,
+                world_bounds_b,
+                &mut list,
+                &mut mix,
+            ),
+            _ => false,
+        };
+        if hit {
+            self.manifold_count = list.len();
+            self.manifold = list[0];
+            if list.len() == 1 {
+                list.clear();
+            }
+            self.friction = mix.friction;
+            self.restitution = mix.restitution;
+            self.rolling_resistance = mix.rolling_resistance;
+            self.tangent_velocity = mix.tangent_velocity;
+            if a.enable_hit_events || b.enable_hit_events {
+                self.flags |= SIM_ENABLE_HIT_EVENT;
+            } else {
+                self.flags &= !SIM_ENABLE_HIT_EVENT;
+            }
+        } else if self.manifold_count > 0 {
+            self.resize_manifolds(0);
+        }
+        // The list goes back even when one manifold is enough, so its capacity is kept. A list that never held a
+        // manifold is not attached, so the contact's storage is the same whether the list was new or spare.
+        match self.multi_manifolds.as_deref_mut() {
+            Some(multi) => multi.0 = list,
+            None if hit || carried_one => {
+                let mut boxed = spare.unwrap_or_default();
+                boxed.0 = list;
+                self.multi_manifolds = Some(boxed);
+            }
+            None => {
+                if let Some(mut boxed) = spare {
+                    boxed.0 = list;
+                    keep_spare_list(boxed);
+                }
+            }
+        }
+        hit
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -706,19 +1072,25 @@ impl ContactSim {
         a: ContactShape<'_>,
         body_a: &ContactBody,
         local_xf_a: Option<Transform>,
+        precomputed_xf_a: Option<Transform>,
         b: ContactShape<'_>,
         body_b: &ContactBody,
         local_xf_b: Option<Transform>,
+        precomputed_xf_b: Option<Transform>,
+        precomputed_world_bounds_b: Option<Aabb>,
         precomputed_body_rel: Option<Transform>,
         use_wide_sat: bool,
+        planar: bool,
     ) -> bool {
-        let xf_a = match local_xf_a {
-            Some(t) => mul_transforms(body_a.transform, t),
-            None => body_a.transform,
+        let xf_a = match (precomputed_xf_a, local_xf_a) {
+            (Some(xf), _) => xf,
+            (None, Some(t)) => mul_transforms(body_a.transform, t),
+            (None, None) => body_a.transform,
         };
-        let xf_b = match local_xf_b {
-            Some(t) => mul_transforms(body_b.transform, t),
-            None => body_b.transform,
+        let xf_b = match (precomputed_xf_b, local_xf_b) {
+            (Some(xf), _) => xf,
+            (None, Some(t)) => mul_transforms(body_b.transform, t),
+            (None, None) => body_b.transform,
         };
         let precomputed_b_to_a = if local_xf_a.is_none() && local_xf_b.is_none() {
             precomputed_body_rel
@@ -726,54 +1098,74 @@ impl ContactSim {
             None
         };
 
-        let touching = match COLLIDE_TABLE[a.shape.kind().index()][b.shape.kind().index()] {
-            Some(PairEntry::Convex(_)) => {
-                self.update_convex_contact_inner(a, xf_a, b, xf_b, precomputed_b_to_a, false, use_wide_sat)
+        let table = if planar {
+            &PLANAR_COLLIDE_TABLE
+        } else {
+            &COLLIDE_TABLE
+        };
+        let touching = match table[a.shape.kind().index()][b.shape.kind().index()] {
+            Some(PairEntry::Convex(_)) => self.update_convex_contact_inner(
+                a,
+                xf_a,
+                b,
+                xf_b,
+                precomputed_b_to_a,
+                false,
+                use_wide_sat,
+                planar,
+            ),
+            Some(PairEntry::TriangleSource) if planar => {
+                let world_bounds_b = precomputed_world_bounds_b
+                    .unwrap_or_else(|| b.shape.compute_aabb(xf_b).inflate(SPECULATIVE_DISTANCE));
+                self.update_planar_mesh(a, xf_a, b, xf_b, world_bounds_b)
             }
             Some(PairEntry::TriangleSource) => {
-                let source_a: &dyn TriangleSource = match a.shape {
-                    Shape::Mesh(m) => m,
-                    Shape::HeightField(hf) => hf,
+                let world_bounds_b = precomputed_world_bounds_b
+                    .unwrap_or_else(|| b.shape.compute_aabb(xf_b).inflate(SPECULATIVE_DISTANCE));
+                let is_fast = body_a.is_fast || body_b.is_fast;
+                let mesh_cache = self.mesh_cache.get_or_insert_with(take_spare_mesh_cache);
+                let mut mix = MeshMaterialMix::default();
+                let hit = match a.shape {
+                    Shape::Mesh(m) => compute_mesh_manifolds_direct(
+                        m,
+                        a.material,
+                        xf_a,
+                        b.shape,
+                        b.material,
+                        xf_b,
+                        world_bounds_b,
+                        self.flags,
+                        is_fast,
+                        mesh_cache,
+                        &mut self.manifold,
+                        &mut self.manifold_count,
+                        &mut self.multi_manifolds,
+                        take_spare_list,
+                        &mut mix,
+                    ),
+                    Shape::HeightField(hf) => compute_mesh_manifolds_direct(
+                        hf,
+                        a.material,
+                        xf_a,
+                        b.shape,
+                        b.material,
+                        xf_b,
+                        world_bounds_b,
+                        self.flags,
+                        is_fast,
+                        mesh_cache,
+                        &mut self.manifold,
+                        &mut self.manifold_count,
+                        &mut self.multi_manifolds,
+                        take_spare_list,
+                        &mut mix,
+                    ),
                     _ => {
                         debug_assert!(false, "expected triangle source shape A");
                         return false;
                     }
                 };
-                let world_bounds_b = b.shape.compute_aabb(xf_b).inflate(SPECULATIVE_DISTANCE);
-                let is_fast = body_a.is_fast || body_b.is_fast;
-                let mut prev = self.manifolds().to_vec();
-                let mesh_cache = self
-                    .mesh_cache
-                    .get_or_insert_with(|| Box::new(MeshContactCache::default()));
-                let mut mix = MeshMaterialMix::default();
-                let hit = compute_mesh_manifolds(
-                    source_a,
-                    a.material,
-                    xf_a,
-                    b.shape,
-                    b.material,
-                    xf_b,
-                    world_bounds_b,
-                    self.flags,
-                    is_fast,
-                    mesh_cache,
-                    &mut prev,
-                    &mut mix,
-                );
                 if hit {
-                    self.manifold_count = prev.len();
-                    if prev.len() > 1 {
-                        self.manifold = prev[0];
-                        match self.multi_manifolds.as_deref_mut() {
-                            Some(multi) => multi.0 = prev,
-                            None => self.multi_manifolds = Some(Box::new(MultiManifolds(prev))),
-                        }
-                    } else {
-                        self.manifold = prev[0];
-                        if let Some(multi) = self.multi_manifolds.as_deref_mut() {
-                            multi.0.clear();
-                        }
-                    }
                     self.friction = mix.friction;
                     self.restitution = mix.restitution;
                     self.rolling_resistance = mix.rolling_resistance;
@@ -783,8 +1175,6 @@ impl ContactSim {
                     } else {
                         self.flags &= !SIM_ENABLE_HIT_EVENT;
                     }
-                } else if self.manifold_count > 0 {
-                    self.resize_manifolds(0);
                 }
                 hit
             }
@@ -809,6 +1199,10 @@ impl ContactSim {
                 for mp in manifold.points.iter_mut().take(manifold.point_count) {
                     mp.anchor_a -= center_a;
                     mp.anchor_b -= center_b;
+                    if planar {
+                        mp.anchor_a.z = 0.0;
+                        mp.anchor_b.z = 0.0;
+                    }
                 }
             }
             if self.manifold_count > 1
@@ -866,13 +1260,14 @@ impl ContactSim {
             bounds_overlap,
             settings,
             false,
+            false,
         )
     }
 
-    /// Like [`ContactSim::collide_with_local_transforms`], using the runtime-dispatched wide SIMD
-    /// SAT kernel for hull-hull pairs (bit-identical to the scalar SAT path).
+    /// Like [`ContactSim::collide_with_local_transforms`], dispatching to the planar (2D XY)
+    /// narrowphase table and planar static-outline manifold generator (ADR-15433).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn collide_with_local_transforms_wide_sat(
+    pub(crate) fn collide_with_local_transforms_planar(
         &mut self,
         a: ContactShape<'_>,
         body_a: &ContactBody,
@@ -892,6 +1287,7 @@ impl ContactSim {
             local_xf_b,
             bounds_overlap,
             settings,
+            false,
             true,
         )
     }
@@ -899,6 +1295,10 @@ impl ContactSim {
     /// Narrowphase step that defers reading `ContactShape` (material, geometry, hit flags) until
     /// bounds overlap and recycling misses, avoiding cold shape cache-line reads on recycled pairs.
     #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ADR-16934: the arguments of `collide` plus the deferred shape closure"
+    )]
     pub(crate) fn collide_deferred_shapes<'a, 'b>(
         &mut self,
         body_a: &ContactBody,
@@ -906,12 +1306,8 @@ impl ContactSim {
         bounds_overlap: bool,
         settings: &CollideSettings,
         use_wide_sat: bool,
-        make_shapes: impl FnOnce() -> (
-            ContactShape<'a>,
-            Option<Transform>,
-            ContactShape<'b>,
-            Option<Transform>,
-        ),
+        planar: bool,
+        make_shapes: impl FnOnce() -> DeferredShapes<'a, 'b>,
     ) -> bool {
         if !bounds_overlap {
             self.flags |= SIM_DISJOINT;
@@ -991,16 +1387,28 @@ impl ContactSim {
         self.cached_relative_pose = rel_xf;
         self.flags |= RELATIVE_TRANSFORM_VALID;
 
-        let (a, local_xf_a, b, local_xf_b) = make_shapes();
+        let DeferredShapes {
+            a,
+            local_xf_a,
+            world_xf_a: precomputed_xf_a,
+            b,
+            local_xf_b,
+            world_xf_b: precomputed_xf_b,
+            world_bounds_b: precomputed_bounds_b,
+        } = make_shapes();
         let touching = self.update_inner(
             a,
             body_a,
             local_xf_a,
+            precomputed_xf_a,
             b,
             body_b,
             local_xf_b,
+            precomputed_xf_b,
+            precomputed_bounds_b,
             Some(rel_xf),
             use_wide_sat,
+            planar,
         );
 
         let mut changed = false;
@@ -1046,10 +1454,25 @@ impl ContactSim {
         bounds_overlap: bool,
         settings: &CollideSettings,
         use_wide_sat: bool,
+        planar: bool,
     ) -> bool {
-        self.collide_deferred_shapes(body_a, body_b, bounds_overlap, settings, use_wide_sat, || {
-            (a, local_xf_a, b, local_xf_b)
-        })
+        self.collide_deferred_shapes(
+            body_a,
+            body_b,
+            bounds_overlap,
+            settings,
+            use_wide_sat,
+            planar,
+            || DeferredShapes {
+                a,
+                local_xf_a,
+                world_xf_a: None,
+                b,
+                local_xf_b,
+                world_xf_b: None,
+                world_bounds_b: None,
+            },
+        )
     }
 }
 
@@ -1771,5 +2194,40 @@ mod tests {
                 + core::mem::offset_of!(Manifold, point_count)
                 < 64
         );
+    }
+
+    #[test]
+    fn unchanged_rotation_recycled_matrix_is_bit_exact_identity() {
+        let cases = [
+            Quaternion::IDENTITY,
+            Quaternion::new(Vec3::new(-0.0, -0.0, -0.0), 1.0),
+            Quaternion::new(Vec3::new(-0.0, 0.0, -0.0), -1.0),
+            Quaternion::new(Vec3::new(0.5, 0.5, 0.5), 0.5),
+            Quaternion::new(Vec3::new(-0.5, 0.5, -0.5), -0.5),
+            Quaternion::new(Vec3::new(0.123, -0.456, 0.789), 0.394).normalize(),
+            Quaternion::new(Vec3::new(-0.8, 0.1, -0.2), -0.55).normalize(),
+        ];
+        for q1 in cases {
+            for q2 in cases {
+                if q1 != q2 {
+                    continue;
+                }
+                let m = make_matrix_from_quat(mul_quat(q1, conjugate(q2)));
+                let id = Matrix3::IDENTITY;
+                for (a, b) in [
+                    (m.cx.x, id.cx.x),
+                    (m.cx.y, id.cx.y),
+                    (m.cx.z, id.cx.z),
+                    (m.cy.x, id.cy.x),
+                    (m.cy.y, id.cy.y),
+                    (m.cy.z, id.cy.z),
+                    (m.cz.x, id.cz.x),
+                    (m.cz.y, id.cz.y),
+                    (m.cz.z, id.cz.z),
+                ] {
+                    assert_eq!(a.to_bits(), b.to_bits(), "q1={q1:?} q2={q2:?}");
+                }
+            }
+        }
     }
 }

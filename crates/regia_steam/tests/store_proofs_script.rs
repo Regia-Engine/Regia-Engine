@@ -289,6 +289,16 @@ mod execution {
 
     use super::{SCRIPT, repo_root};
 
+    /// Whether these checks skip: the script is an operator's bash script, and a host (a stock FreeBSD
+    /// install) may have no bash.
+    fn bash_missing() -> bool {
+        let missing = !regia_test_utils::process::installed("bash");
+        if missing {
+            eprintln!("skipped: {SCRIPT} is a bash script and bash is not installed");
+        }
+        missing
+    }
+
     // Run only the script under test. Cargo is a failing stub, so these failure-path checks
     // cannot build anything, contact a store or inherit a real upload login.
     fn run(args: &[&str], rounds: Option<&str>) -> (TempDir, Output) {
@@ -331,6 +341,9 @@ mod execution {
 
     #[test]
     fn gog_hook_failure_is_a_failed_check_with_an_explicit_status() {
+        if bash_missing() {
+            return;
+        }
         let (dir, output) = run(&["gog"], None);
         let status = std::fs::read_to_string(dir.join("gog.txt")).expect("read GOG status");
         assert!(status.contains("NOT RUN (o_gog_absent)"));
@@ -343,6 +356,9 @@ mod execution {
 
     #[test]
     fn relay_verdict_rejects_invalid_round_counts_and_missing_evidence() {
+        if bash_missing() {
+            return;
+        }
         for rounds in ["0", "-1", "abc", "01"] {
             let (dir, output) = run(&["relay-soak", "verdict"], Some(rounds));
             assert!(!output.status.success(), "invalid rounds: {rounds}");
@@ -359,6 +375,9 @@ mod execution {
 
     #[test]
     fn upload_send_without_a_terminal_never_reaches_cargo() {
+        if bash_missing() {
+            return;
+        }
         let (dir, output) = run(&["upload-send"], None);
         assert!(!output.status.success());
         let status = std::fs::read_to_string(dir.join("upload.txt")).expect("read upload status");
@@ -524,6 +543,9 @@ exit 128
 
     #[test]
     fn relay_soak_explicit_rounds_overwrite_and_judge_requested_window() {
+        if bash_missing() {
+            return;
+        }
         use regia_steam::real_run::RealRunVerdict;
         use regia_steam::real_run_net::verify_leg;
 
@@ -656,6 +678,9 @@ exit 128
 
     #[test]
     fn relay_soak_verdict_rejects_echo_leg_logs() {
+        if bash_missing() {
+            return;
+        }
         use regia_steam::real_run::RealRunVerdict;
         use regia_steam::real_run_net::verify_leg;
 
@@ -697,6 +722,9 @@ exit 128
 
     #[test]
     fn relay_soak_dies_when_git_commit_is_unavailable() {
+        if bash_missing() {
+            return;
+        }
         let dir = TempDir::new("store-proof-no-git");
         let bin = dir.join("bin");
         let session = dir.join("session");

@@ -314,7 +314,9 @@ pub fn system_radius(def: &VfxSystemDef) -> f32 {
         .map(|e| {
             let shape = match &e.init.shape {
                 ShapeDef::Point => 0.0,
-                ShapeDef::Sphere { radius, .. } => radius.max.abs().max(radius.min.abs()),
+                ShapeDef::Sphere { radius, .. } | ShapeDef::Ring { radius } => {
+                    radius.max.abs().max(radius.min.abs())
+                }
                 ShapeDef::Box { half_extents, .. } => {
                     Vec3::new(half_extents.0, half_extents.1, half_extents.2).length()
                 }
@@ -541,6 +543,10 @@ pub struct VfxSignificance {
     radii: Vec<f32>,
     stats: SignificanceStats,
     rejected_since: u32,
+    /// Caps that apply only while the scene is crowded ([`Self::set_crowd_caps`]).
+    crowd: Option<SignificanceCaps>,
+    /// The crowd caps rank this frame.
+    crowd_engaged: bool,
 }
 
 /// A clamped priority; `None` for a value that is not a finite number `>= 0`.
@@ -559,7 +565,74 @@ impl VfxSignificance {
     /// off: the next update schedules exactly as without this module.
     pub fn set_caps(&mut self, caps: SignificanceCaps) {
         self.caps = caps.sanitized();
-        if !self.caps.is_active() {
+        if self.caps.is_active() {
+            self.crowd_engaged = false;
+        } else {
+            self.stats.enabled = self.crowd_engaged;
+        }
+    }
+
+    /// The caps a crowded scene falls back to ([`Self::set_crowd_caps`]).
+    #[must_use]
+    pub fn crowd_caps(&self) -> Option<&SignificanceCaps> {
+        self.crowd.as_ref()
+    }
+
+    /// Sets the caps that protect a crowded scene when the host set none of its own (`None`, or
+    /// caps without `full_instances`: no protection, the default of a bare scene).
+    ///
+    /// They engage in the update that finds more than `full_instances` active instances and let go
+    /// at three quarters of it. While they are not engaged the scene schedules exactly as
+    /// without them. Any active cap in [`Self::caps`] replaces them. Per-system caps of `caps` are
+    /// ignored: a spawn is refused only by a cap the host set.
+    pub fn set_crowd_caps(&mut self, caps: Option<SignificanceCaps>) {
+        self.crowd = caps
+            .map(|caps| {
+                SignificanceCaps {
+                    per_system: Vec::new(),
+                    ..caps
+                }
+                .sanitized()
+            })
+            .filter(|caps| caps.full_instances.is_some());
+        if self.crowd.is_none() && self.crowd_engaged {
+            self.crowd_engaged = false;
+            self.stats.enabled = false;
+        }
+    }
+
+    /// Whether the crowd caps ranked the last update.
+    #[must_use]
+    pub fn crowd_engaged(&self) -> bool {
+        self.crowd_engaged
+    }
+
+    /// Puts back whether the crowd caps were ranking ([`crate::scene::VfxScene::restore_instances`]).
+    pub(crate) fn restore_crowd(&mut self, engaged: bool) {
+        self.crowd_engaged = engaged && self.crowd.is_some() && !self.caps.is_active();
+    }
+
+    /// The caps in force: the host's, the crowd caps while they are engaged, else the host's
+    /// inactive ones.
+    #[must_use]
+    pub fn active_caps(&self) -> &SignificanceCaps {
+        match &self.crowd {
+            Some(crowd) if self.crowd_engaged => crowd,
+            _ => &self.caps,
+        }
+    }
+
+    /// Engages or releases the crowd caps for a scene of `occupied` instances, of which `active`
+    /// counts the active ones (called only when the answer can depend on it).
+    pub(crate) fn settle_crowd(&mut self, occupied: usize, active: impl FnOnce() -> usize) {
+        let full = match &self.crowd {
+            Some(crowd) if !self.caps.is_active() => crowd.full_instances.unwrap_or(u32::MAX) as usize,
+            _ => return,
+        };
+        // The release point is lower, so a count at the edge does not switch every frame.
+        let limit = if self.crowd_engaged { full - full / 4 } else { full };
+        self.crowd_engaged = occupied > limit && active() > limit;
+        if !self.crowd_engaged {
             self.stats.enabled = false;
         }
     }
@@ -715,7 +788,10 @@ impl VfxSignificance {
         dt: f32,
     ) {
         let _span = tracing::info_span!("vfx_significance").entered();
-        let caps = &self.caps;
+        let caps = match &self.crowd {
+            Some(crowd) if self.crowd_engaged => crowd,
+            _ => &self.caps,
+        };
         self.stats.enabled = true;
         self.stats.rejected_spawns = self.rejected_since;
         self.rejected_since = 0;
@@ -935,7 +1011,7 @@ impl VfxSignificance {
 
     /// How `slot` spawns this frame; takes its pending warm-up.
     pub(crate) fn plan(&mut self, slot: usize) -> SpawnPlan {
-        let reduced_rate = self.caps.reduced_rate;
+        let reduced_rate = self.active_caps().reduced_rate;
         let Some(s) = self.slots.get_mut(slot).filter(|s| s.live && !s.fresh) else {
             return SpawnPlan::Normal;
         };
@@ -957,7 +1033,7 @@ impl VfxSignificance {
     /// Whether `slot` holds instance `id` in a non-spawning state with nothing left to draw
     /// (its GPU emitter run can go back, ADR-3275 (7)).
     pub(crate) fn idle(&self, slot: usize, id: u64) -> bool {
-        self.caps.is_active()
+        self.active_caps().is_active()
             && self
                 .slots
                 .get(slot)

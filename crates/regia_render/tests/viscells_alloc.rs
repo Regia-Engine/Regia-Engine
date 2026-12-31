@@ -25,6 +25,13 @@ struct Counting;
 
 thread_local! {
     /// The calling thread's allocations (other test threads and the harness do not count).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static THREAD_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

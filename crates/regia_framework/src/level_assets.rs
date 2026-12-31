@@ -22,6 +22,7 @@ use regia_app::prelude::*;
 use regia_asset::{MetaSidecar, SourceAssetChanged, SourceKind};
 use regia_core::id::Guid;
 use regia_ecs::ecs::message::{MessageCursor, Messages};
+use regia_platform::{MountPoint, Vfs, VfsError, VfsPath};
 use regia_scene::format::SceneFile;
 use regia_scene::layers::{
     LEVEL_LAYERS_PATH, LayerDefs, LayerDefsLibrary, LayerKind, LayerProblem, LayerTable, LevelLayers,
@@ -165,7 +166,16 @@ impl LevelSourceIndex {
 
 /// The asset id in a `.meta` sidecar.
 fn read_meta_id(meta: &Path) -> Option<Guid> {
-    let bytes = std::fs::read(meta).ok()?;
+    let bytes = match std::fs::read(meta) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            // Most callers ask without knowing whether there is a sidecar.
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(target: "regia_framework", path = %meta.display(), "unreadable sidecar: {err}");
+            }
+            return None;
+        }
+    };
     match MetaSidecar::from_ron(&bytes) {
         Ok(sidecar) => Some(sidecar.id.0),
         Err(err) => {
@@ -225,7 +235,11 @@ pub fn level_id_of(path: &Path) -> LevelId {
             return LevelId(id);
         }
     }
-    let hash = blake3::hash(level_id_path_key(&file).as_bytes());
+    path_level_id(&file)
+}
+
+fn path_level_id(file: &Path) -> LevelId {
+    let hash = blake3::hash(level_id_path_key(file).as_bytes());
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&hash.as_bytes()[..16]);
     LevelId(Guid::from_u128(u128::from_le_bytes(bytes)))
@@ -316,7 +330,7 @@ pub struct LoadedLevelSources {
 /// placements already in their libraries are not read again. It opens nothing; call
 /// [`open_level`] with the id.
 pub fn load_level_source(world: &mut World, path: &Path) -> Result<LevelLoadReport, LevelAssetError> {
-    load_level_source_inner(world, path, None)
+    load_level_source_inner(world, path, None, None)
 }
 
 /// [`load_level_source`] for a level whose own source was already read and parsed elsewhere (the
@@ -328,20 +342,106 @@ pub fn load_level_source_parsed(
     path: &Path,
     level: Level,
 ) -> Result<LevelLoadReport, LevelAssetError> {
-    load_level_source_inner(world, path, Some(level))
+    load_level_source_inner(world, path, Some(level), None)
+}
+
+/// A mounted package ships assembled scenes. Read them directly, so neither an old
+/// sidecar nor an old scene in the writable cache can participate in this load.
+pub(crate) struct MountedLevel {
+    vfs: Vfs,
+    path: PathBuf,
+    pub(crate) id: LevelId,
+}
+
+impl MountedLevel {
+    pub(crate) fn new(vfs: &Vfs, path: &Path) -> Result<Self, String> {
+        let meta = regia_asset::meta_path_for(path);
+        let key = VfsPath::new(MountPoint::Assets, &meta.to_string_lossy().replace('\\', "/"))
+            .map_err(|err| err.to_string())?;
+        let id = match vfs.read_sync(&key) {
+            Ok(bytes) => LevelId(
+                MetaSidecar::from_ron(&bytes)
+                    .map_err(|err| format!("{key}: {err}"))?
+                    .id
+                    .0,
+            ),
+            Err(VfsError::NotFound { .. }) => path_level_id(&level_paths(&Path::new("assets").join(path)).0),
+            Err(err) => return Err(err.to_string()),
+        };
+        Ok(Self {
+            vfs: vfs.clone(),
+            path: path.to_owned(),
+            id,
+        })
+    }
+
+    fn read_scene(&self, path: &Path) -> Result<SceneFile, LevelDirError> {
+        let error = |message| LevelDirError::Parse {
+            path: path.to_owned(),
+            message,
+        };
+        let key = VfsPath::new(MountPoint::Assets, &path.to_string_lossy().replace('\\', "/"))
+            .map_err(|err| error(err.to_string()))?;
+        let bytes = self.vfs.read_sync(&key).map_err(|err| error(err.to_string()))?;
+        let text = std::str::from_utf8(&bytes).map_err(|err| error(err.to_string()))?;
+        SceneFile::from_ron_str(text).map_err(LevelDirError::Invalid)
+    }
+}
+
+mod start_prefabs;
+
+fn packaged_sources(vfs: &Vfs) -> Result<regia_asset::AssetManifest, String> {
+    let key = VfsPath::new(MountPoint::Assets, "level_sources.bin").map_err(|err| err.to_string())?;
+    match vfs.read_sync(&key) {
+        Ok(bytes) => regia_asset::AssetManifest::from_postcard(&bytes).map_err(|err| format!("{key}: {err}")),
+        Err(VfsError::NotFound { .. }) => Ok(Default::default()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Load the start level and the templates its instances need before opening it.
+pub(crate) fn load_start_source(
+    world: &mut World,
+    path: &Path,
+    mounted: Option<&MountedLevel>,
+) -> Result<LevelLoadReport, String> {
+    let (report, sources) = if let Some(mount) = mounted {
+        let sources = packaged_sources(&mount.vfs)?;
+        let mut index = LevelSourceIndex::default();
+        for entry in &sources.entries {
+            if entry.type_path == "regia_scene::level::Level" {
+                index
+                    .levels
+                    .entry(entry.id.0)
+                    .or_insert_with(|| PathBuf::from(&entry.path));
+            }
+        }
+        let report = load_level_source_inner(world, &mount.path, None, Some((mount, index)))
+            .map_err(|err| err.to_string())?;
+        (report, Some((&mount.vfs, sources)))
+    } else {
+        (
+            load_level_source(world, path).map_err(|err| err.to_string())?,
+            None,
+        )
+    };
+    start_prefabs::preload(world, &report.levels, path, sources)?;
+    Ok(report)
 }
 
 fn load_level_source_inner(
     world: &mut World,
     path: &Path,
     mut parsed: Option<Level>,
+    mounted: Option<(&MountedLevel, LevelSourceIndex)>,
 ) -> Result<LevelLoadReport, LevelAssetError> {
     let _span = tracing::info_span!("level_source_load", path = %path.display()).entered();
     let mut report = LevelLoadReport::default();
-    let id = parsed
-        .as_ref()
-        .map_or_else(|| level_id_of(path), |level| level.id);
-    let mut index: Option<LevelSourceIndex> = None;
+    let (mounted, mut index) = mounted.unzip();
+    let id = mounted
+        .map(|mount| mount.id)
+        .or_else(|| parsed.as_ref().map(|level| level.id))
+        .unwrap_or_else(|| level_id_of(path));
     let root = assets_root_of(path);
     let mut pending: Vec<(LevelId, PathBuf)> = vec![(id, path.to_path_buf())];
     let mut seen: BTreeSet<LevelId> = BTreeSet::new();
@@ -354,7 +454,9 @@ fn load_level_source_inner(
             // The first entry is the level asked for.
             Some(level) => level,
             None => {
-                let scene = if regia_scene::level_variant::is_level_variant_path(&source) {
+                let scene = if let Some(mount) = mounted {
+                    mount.read_scene(&source)?
+                } else if regia_scene::level_variant::is_level_variant_path(&source) {
                     // A variant resolves through its chain into a level (ADR-7823); its bases are found by
                     // id in the project index.
                     let index = index.get_or_insert_with(|| LevelSourceIndex::scan(&root));
@@ -414,6 +516,13 @@ fn load_level_source_inner(
             let index = index.get_or_insert_with(|| LevelSourceIndex::scan(&root));
             match index.levels.get(&reference.0) {
                 Some(file) => pending.push((reference, file.clone())),
+                None if mounted.is_some() => {
+                    return Err(LevelDirError::Parse {
+                        path: source,
+                        message: format!("placed level {} is missing from the package index", reference.0),
+                    }
+                    .into());
+                }
                 None => report.missing.push(format!("level {}", reference.0)),
             }
         }

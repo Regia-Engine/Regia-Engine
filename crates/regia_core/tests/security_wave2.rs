@@ -173,3 +173,59 @@ fn the_report_scrubber_removes_a_home_a_token_and_an_email_together() {
     }
     assert!(scrubbed.contains("~/game/src/main.rs:3"), "{scrubbed}");
 }
+
+/// An address with letters that are not ASCII, in either part, leaves whole.
+#[test]
+fn email_addresses_in_any_script_are_redacted_whole() {
+    for address in [
+        "zoë@example.com",
+        "anzoë@example.com",
+        "zoe\u{308}@example.com",
+        "ann@bücher.example",
+        "ann@bu\u{308}cher.example",
+        "jörg.müller+x@bücher.example",
+        "иван@пример.рф",
+        "अनिल@उदाहरण.भारत",
+        "ann@example.xn--p1ai",
+        "zo%C3%AB%40b%C3%BCcher.example",
+        "ann@%D0%BF%D1%80.%D1%80%D1%84",
+        "sean.o'neil@example.com",
+        "ann.lee+tag@mail.example.co.uk",
+    ] {
+        for (before, after) in [("to ", " now"), ("«", "»"), ("'", "'"), ("ü ", ". Ü"), ("", "")] {
+            assert_eq!(
+                redact_emails(&format!("{before}{address}{after}")),
+                format!("{before}[email]{after}"),
+                "{address}"
+            );
+        }
+    }
+    assert_eq!(redact_emails("ann@example.com谢谢"), "[email]谢谢");
+    assert_eq!(redact_emails("zoë@a.example,jörg@b.example"), "[email],[email]");
+}
+
+/// Text with an at sign that is no address stays, and every start offset is safe.
+#[test]
+fn an_at_sign_without_an_address_stays() {
+    for line in [
+        "user@localhost",
+        "crate@1.2.3",
+        "zoë@home",
+        "größe @ 3.5 über",
+        "@zoë.example",
+        "é@é",
+        "ü@.example",
+        "a@b.ü",
+        "x%40y",
+        "@",
+        "ë%4",
+        "[email]",
+    ] {
+        assert!(matches!(redact_emails(line), Cow::Borrowed(_)), "{line}");
+    }
+    let line = "é zoë@bücher.example 日本@例え.テスト 🦀@🦀.com %40%C3 ß";
+    for (i, _) in line.char_indices() {
+        let _ = redact_emails(&line[i..]);
+        let _ = redact_emails(&line[..i]);
+    }
+}

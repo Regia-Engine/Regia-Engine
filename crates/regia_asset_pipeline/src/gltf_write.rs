@@ -14,6 +14,11 @@ use serde_json::{Map, Value, json};
 
 /// glTF component type `FLOAT`.
 const FLOAT: u32 = 5126;
+/// glTF component type `UNSIGNED_BYTE`.
+///
+/// Only the test-fixture scalar writer uses it. A non-test build has no caller.
+#[cfg(test)]
+const UNSIGNED_BYTE: u32 = 5121;
 /// glTF component type `UNSIGNED_SHORT`.
 const UNSIGNED_SHORT: u32 = 5123;
 /// glTF component type `UNSIGNED_INT`.
@@ -108,6 +113,36 @@ pub(crate) struct GlbPrimitive {
     pub custom_vec3: Vec<(String, Vec<[f32; 3]>)>,
     /// Application-specific `VEC4` float attributes.
     pub custom_vec4: Vec<(String, Vec<[f32; 4]>)>,
+    /// Application-specific `SCALAR` attributes (`_DEFORM`, ADR-15400).
+    ///
+    /// Test fixtures are the only writers. A non-test build never fills the field, so it is
+    /// absent there: the variants would otherwise be constructed nowhere.
+    #[cfg(test)]
+    pub custom_scalar: Vec<(String, GlbScalar)>,
+}
+
+/// The values of a `SCALAR` vertex attribute and how they are stored.
+///
+/// Test fixtures construct it. `GlbBin::scalar` writes the accessor.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) enum GlbScalar {
+    /// `FLOAT`.
+    F32(Vec<f32>),
+    /// `UNSIGNED_BYTE`, `normalized` as given.
+    U8 {
+        /// One per vertex.
+        values: Vec<u8>,
+        /// The accessor's `normalized` flag.
+        normalized: bool,
+    },
+    /// `UNSIGNED_SHORT`, `normalized` as given.
+    U16 {
+        /// One per vertex.
+        values: Vec<u16>,
+        /// The accessor's `normalized` flag.
+        normalized: bool,
+    },
 }
 
 /// One morph target of a primitive: per-vertex deltas.
@@ -312,6 +347,10 @@ pub(crate) struct GlbExtras {
     pub normal_scale: BTreeMap<usize, f32>,
     /// `alphaMode: MASK` with this cutoff, by material (wins over `alpha_blend`).
     pub alpha_mask: BTreeMap<usize, f32>,
+    /// `extras.regia_weathering` by material: the scalars and look, and the mask texture.
+    pub weathering: BTreeMap<usize, (crate::gltf_extensions::GltfWeathering, GlbTextureRef)>,
+    /// `extras.regia_bent_normal` by material.
+    pub bent_normal: BTreeMap<usize, GlbTextureRef>,
 }
 
 /// The binary chunk being built: views and accessors over it.
@@ -375,6 +414,51 @@ impl BinBuilder {
             }
             accessor["min"] = json!(min.to_vec());
             accessor["max"] = json!(max.to_vec());
+        }
+        self.accessors.push(accessor);
+        Ok(self.accessors.len() - 1)
+    }
+
+    /// A `SCALAR` vertex attribute. Integer elements are padded to 4 bytes with a `byteStride`
+    /// of 4: glTF 2.0 § 3.6.2.4 aligns every vertex attribute element to 4 bytes.
+    #[cfg(test)]
+    fn scalar(&mut self, data: &GlbScalar) -> Result<usize, GlbWriteError> {
+        let (bytes, component, count, normalized) = match data {
+            GlbScalar::F32(values) => {
+                let rows: Vec<[f32; 1]> = values.iter().map(|v| [*v]).collect();
+                return self.floats(&rows, "SCALAR", Some(ARRAY_BUFFER), false);
+            }
+            GlbScalar::U8 { values, normalized } => (
+                values.iter().flat_map(|v| [*v, 0, 0, 0]).collect::<Vec<u8>>(),
+                UNSIGNED_BYTE,
+                values.len(),
+                *normalized,
+            ),
+            GlbScalar::U16 { values, normalized } => (
+                values
+                    .iter()
+                    .flat_map(|v| {
+                        let [a, b] = v.to_le_bytes();
+                        [a, b, 0, 0]
+                    })
+                    .collect::<Vec<u8>>(),
+                UNSIGNED_SHORT,
+                values.len(),
+                *normalized,
+            ),
+        };
+        let view = self.view(&bytes, Some(ARRAY_BUFFER));
+        if let Some(view) = self.views.get_mut(view) {
+            view["byteStride"] = json!(4);
+        }
+        let mut accessor = json!({
+            "bufferView": view,
+            "componentType": component,
+            "count": count,
+            "type": "SCALAR",
+        });
+        if normalized {
+            accessor["normalized"] = json!(true);
         }
         self.accessors.push(accessor);
         Ok(self.accessors.len() - 1)
@@ -551,6 +635,10 @@ impl GlbScene {
                     let values = bin.floats(values, "VEC4", Some(ARRAY_BUFFER), false)?;
                     attributes.insert(name.clone(), json!(values));
                 }
+                #[cfg(test)]
+                for (name, values) in &primitive.custom_scalar {
+                    attributes.insert(name.clone(), json!(bin.scalar(values)?));
+                }
                 let mut out = json!({
                     "attributes": attributes,
                     "indices": bin.indices(&primitive.indices),
@@ -660,6 +748,21 @@ impl GlbScene {
                 }
                 if material.double_sided {
                     out["doubleSided"] = json!(true);
+                }
+                if let Some((weathering, mask)) = extras.weathering.get(&m) {
+                    out["extras"]["regia_weathering"] = json!({
+                        "version": crate::gltf_extensions::WEATHERING_EXTRAS_VERSION,
+                        "wear": weathering.wear,
+                        "age": weathering.age,
+                        "dirt": weathering.dirt,
+                        "mask": texture_info(mask),
+                        "worn": weathering.worn,
+                    });
+                }
+                if let Some(slot) = extras.bent_normal.get(&m) {
+                    let mut info = texture_info(slot);
+                    info["version"] = json!(crate::gltf_extensions::WEATHERING_EXTRAS_VERSION);
+                    out["extras"]["regia_bent_normal"] = info;
                 }
                 out
             })
@@ -879,7 +982,7 @@ pub(crate) fn encode_uri_path(path: &str) -> String {
 }
 
 #[cfg(test)]
-mod pin_scene;
+pub(crate) mod pin_scene;
 
 #[cfg(test)]
 mod tests {

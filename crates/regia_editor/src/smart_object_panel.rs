@@ -23,7 +23,7 @@ use regia_scene::prelude::{EntityGuid, Transform};
 use serde_json::{Value, json};
 
 use crate::audio_gizmo::Segment;
-use crate::command::{EditorCommand as _, SpawnEntities, UndoStack};
+use crate::command::{EditorCommand, SpawnEntities, UndoStack};
 use crate::gameplay_panel::{
     CallRecord, LiveSource, PanelCall, entity_param, header, play_running, reason_error,
 };
@@ -516,11 +516,11 @@ fn spawn_slot(world: &mut World, add: &AddSlot) -> Result<Entity, RpcError> {
     let mut spawn = SpawnEntities::new_entity(world, guid, &name, transform)
         .and_then(|command| command.with_component(world, slot.as_partial_reflect()))
         .map_err(|e| reason_error("spawn_failed", e.to_string()))?;
-    spawn.apply(world);
+    spawn.apply_or_unwind(world);
     let spawned = crate::hierarchy_ops::guid_entity(world, guid)
         .ok_or_else(|| reason_error("spawn_failed", "the slot was not spawned"))?;
     // The offset is local to the object: a plain reparent keeps the authored local transform.
-    let mut place = ReparentEntities {
+    let place = ReparentEntities {
         moves: vec![ReparentMove {
             entity: EntityKey::capture(world, spawned),
             old_parent: None,
@@ -530,12 +530,13 @@ fn spawn_slot(world: &mut World, add: &AddSlot) -> Result<Entity, RpcError> {
         }],
         cleared_folders: Vec::new(),
     };
-    place.apply(world);
+    let mut commands: Vec<Box<dyn EditorCommand>> = vec![Box::new(spawn)];
+    crate::command::apply_next(world, &mut commands, Box::new(place));
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(CommandBatch {
             label: format!("Add slot ({})", add.role),
-            commands: vec![Box::new(spawn), Box::new(place)],
+            commands,
         }));
     world
         .get_resource_or_insert_with::<Selection>(Selection::default)
@@ -712,7 +713,10 @@ fn object_block(
             ui.weak(definition);
             if definition.ends_with(crate::smart_object_def_panel::SUFFIX)
                 && ui
-                    .small_button(tr!("ed-smart-object-panel-open-definition", "Open definition"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-smart-object-panel-open-definition", "Open definition"),
+                    ))
                     .clicked()
             {
                 let path = if definition.starts_with("assets/") {
@@ -726,7 +730,10 @@ fn object_block(
         if object.entity.is_some()
             && source == LiveSource::Edit
             && ui
-                .small_button(tr!("ed-smart-object-panel-add-slot", "Add slot"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-smart-object-panel-add-slot", "Add slot"),
+                ))
                 .on_hover_text(tr!(
                     "ed-smart-object-panel-a-new-slot-one-metre",
                     "A new slot one metre in front, selected for the move gizmo (one undo step)"
@@ -737,13 +744,14 @@ fn object_block(
         }
     });
     if let Some(error) = &object.definition_error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            error,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
     for slot in &object.slots {
@@ -777,7 +785,10 @@ fn object_block(
                     priority = slot.priority
                 ));
                 if ui
-                    .small_button(tr!("ed-smart-object-panel-release", "Release"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-smart-object-panel-release", "Release"),
+                    ))
                     .clicked()
                 {
                     calls.push(release_call(slot.entity, holder));
@@ -1386,6 +1397,13 @@ mod tests {
 
     thread_local! {
         /// The object blocks the last draw laid out, with their name label's rect.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static DRAWN: std::cell::RefCell<Vec<(Option<Entity>, egui::Rect)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }

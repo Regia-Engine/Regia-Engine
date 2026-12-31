@@ -36,7 +36,7 @@ pub(crate) fn open_url(url: &str) -> Result<(), ServiceError> {
 
 /// Runs a system tool and returns its trimmed, non-empty stdout.
 fn tool_output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
+    let out = regia_core::program::command_at(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -194,4 +194,14 @@ pub(crate) fn apply_cursor_grab(
         requested,
         crate::cursor_grab::CursorGrabBackend::MacOs,
     )
+}
+
+/// The ColorSync profile folders: system, machine and user.
+pub(crate) fn icc_profile_dirs() -> Vec<std::path::PathBuf> {
+    const PROFILES: &str = "Library/ColorSync/Profiles";
+    [Some("/System".into()), Some("/".into()), dirs::home_dir()]
+        .into_iter()
+        .flatten()
+        .map(|root: std::path::PathBuf| root.join(PROFILES))
+        .collect()
 }

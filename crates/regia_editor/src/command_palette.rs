@@ -24,6 +24,7 @@ use regia_ecs::prelude::*;
 use regia_ui::fuzzy::fuzzy_match;
 use serde_json::{Value, json};
 
+use crate::command::CommandRefused;
 use crate::selection::Selection;
 use crate::viewport::{EditorCamera, ViewportSettings};
 
@@ -241,6 +242,18 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         shortcut: "",
     },
     CommandDef {
+        id: "selection.settle",
+        category: "Selection",
+        title: "Settle (drop and come to rest)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "selection.separate",
+        category: "Selection",
+        title: "Separate overlaps",
+        shortcut: "",
+    },
+    CommandDef {
         id: "placement.toggle_align_normal",
         category: "Selection",
         title: "Toggle align to surface normal",
@@ -324,6 +337,12 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         id: "outliner.rename_many",
         category: "Outliner",
         title: "Rename the selection (search and replace, counter, case)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "outliner.auto_name",
+        category: "Outliner",
+        title: "Name the selection after its mesh, material or component",
         shortcut: "",
     },
     CommandDef {
@@ -611,6 +630,12 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         id: "placement.toggle_surface_align",
         category: "Selection",
         title: "Toggle align to surface while snapping",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "placement.toggle_surface_rest",
+        category: "Selection",
+        title: "Toggle keeping the resting offset while snapping",
         shortcut: "",
     },
     CommandDef {
@@ -1337,6 +1362,27 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         title: "Reset scale",
         shortcut: "",
     },
+    // Record a typed macro of the following editor commands; run it again to stop and save
+    // (ADR-15264).
+    CommandDef {
+        id: "macro.toggle_record",
+        category: "Macro",
+        title: "Record macro (run again to stop and save)",
+        shortcut: "",
+    },
+    // The recorder's options (ADR-16754).
+    CommandDef {
+        id: "macro.discard_recording",
+        category: "Macro",
+        title: "Discard macro recording",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "macro.toggle_record_deletes",
+        category: "Macro",
+        title: "Record Delete commands in macros (on/off)",
+        shortcut: "",
+    },
 ];
 
 /// Commands whose built-in shortcut [`show`] runs itself (the other built-in shortcuts are read
@@ -1513,6 +1559,10 @@ pub struct CommandKeymap {
     pub recording: Option<&'static str>,
     /// The scope of each user binding that is not global (ADR-7767); a missing id is global.
     pub scopes: std::collections::BTreeMap<&'static str, crate::editor_keymap::ShortcutScope>,
+    /// Command id → mouse shortcut, beside the command's key (ADR-16754).
+    pub mouse: std::collections::BTreeMap<&'static str, crate::mouse_shortcuts::MouseBinding>,
+    /// The command whose mouse shortcut the next mouse button sets, if any.
+    pub recording_mouse: Option<&'static str>,
 }
 
 /// Why a binding was refused.
@@ -1525,6 +1575,9 @@ pub enum BindError {
     /// A safety key (stop play, save, undo, redo) bound in a non-global scope
     /// (`crate::editor_keymap::SAFETY_KEYS`; code `shortcut_safety_key`).
     SafetyKey,
+    /// A mouse shortcut for a command whose shortcut is held, not pressed ([`HOLD_COMMANDS`]; code
+    /// `shortcut_held_command`).
+    HeldCommand,
 }
 
 impl CommandKeymap {
@@ -1718,7 +1771,11 @@ impl CommandPalette {
 
     /// Moves the highlight by `delta` rows, wrapping.
     pub fn step(&mut self, delta: isize) {
-        let n = self.ranked().len();
+        self.step_rows(self.ranked().len(), delta);
+    }
+
+    /// Moves the highlight by `delta` in a list of `n` rows, wrapping.
+    fn step_rows(&mut self, n: usize, delta: isize) {
         if n == 0 {
             self.selected = 0;
             return;
@@ -1836,11 +1893,94 @@ pub fn run(world: &mut World, id: &str) -> Option<String> {
     run_with_status(world, id, true)
 }
 
+/// Built-in commands that change the project. A read-only project refuses them before they run;
+/// any other command that turns out to push an edit is rolled back (`crate::command::guarded_write`).
+const WRITE_COMMANDS: &[&str] = &[
+    "edit.undo",
+    "edit.redo",
+    "gizmo.pivot_offset",
+    "gizmo.rotate_step",
+    "gizmo.rotate_step_back",
+    "material.redo",
+    "material.undo",
+    "outliner.auto_name",
+    "outliner.delete",
+    "outliner.duplicate",
+    "outliner.group",
+    "outliner.rename_many",
+    "prefab.apply_all",
+    "prefab.break_link",
+    "prefab.create",
+    "prefab.create_variant",
+    "prefab.revert_all",
+    "recovery.restore",
+    "selection.drop_to_floor",
+    "selection.slide_to_contact",
+    "selection.toggle_root",
+    "view.selection_to_camera",
+];
+
+/// Whether command `id` changes the project.
+fn writes(id: &str) -> bool {
+    if let Some(path) = id.strip_prefix(MENU_ENTRY_PREFIX) {
+        return crate::menus::menu_tree()
+            .iter()
+            .find(|item| item.path() == path)
+            .is_some_and(menu_item_writes);
+    }
+    WRITE_COMMANDS.contains(&id)
+        || id.starts_with("create.")
+        || crate::transform_reset::COMMAND_IDS.contains(&id)
+}
+
+/// Whether the agent call behind a menu item changes the project.
+fn menu_item_writes(item: &crate::menus::MenuItem) -> bool {
+    let text = |key: &str| item.params.get(key).and_then(Value::as_str).unwrap_or_default();
+    match item.method {
+        "editor.command" => writes(text("run")),
+        "editor.menu_invoke" => crate::viewport_ops::menu_writes(text("path")),
+        method => {
+            crate::undo_agent::needs_writable_project(method, &item.params)
+                && crate::agent_ext::all_methods().iter().any(|(schema, _)| {
+                    schema.name == method
+                        && schema.mutating
+                        && matches!(schema.permission, Permission::EditScene | Permission::Assets)
+                })
+        }
+    }
+}
+
 // Agent replies keep source-language status even when dispatched on the drawing thread.
 fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<String> {
+    run_checked(world, id, localized).map(|ran| ran.unwrap_or_else(|refused| refused.to_string()))
+}
+
+/// Runs command `id` all or nothing: text still being typed is stored first as its own undo step,
+/// a write to a read-only project is refused, and a panic rolls the command's edits back.
+fn run_checked(world: &mut World, id: &str, localized: bool) -> Option<Result<String, CommandRefused>> {
+    crate::command::pending_text::flush(world);
+    if writes(id)
+        && let Err(refused) = crate::command::write_check(world)
+    {
+        return Some(Err(refused));
+    }
+    match crate::command::guarded_write(world, id, |world| dispatch(world, id, localized).ok_or(())) {
+        Ok(Ok(status)) => Some(Ok(status)),
+        Ok(Err(())) => None,
+        Err(refused) => Some(Err(refused)),
+    }
+}
+
+fn dispatch(world: &mut World, id: &str, localized: bool) -> Option<String> {
     if id == "window.nav_bake" {
         crate::nav_bake_panel::open(world);
         return Some("Navigation bake".to_owned());
+    }
+    match id {
+        "macro.toggle_record" => return Some(crate::macros::toggle_record_with(world, localized)),
+        "macro.discard_recording" => return Some(crate::macros::discard_recording(world)),
+        "macro.toggle_record_deletes" => return Some(crate::macros::toggle_record_deletes(world)),
+        _ => {}
     }
     let Some(def) = find(id) else {
         // A user workspace's command (`workspace.user:<name>`, KI-ED-065): rows built from the
@@ -1930,8 +2070,14 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             } else {
                 crate::command::HistoryDirection::Redo
             };
-            let outcome = crate::command::step_world(world, direction);
-            crate::command::history_status(direction, &outcome, localized)
+            // Of the focused document editor when there is one: the scene is left alone then.
+            let focus = crate::command::focused_history(world);
+            let outcome = crate::command::step_in(world, direction, focus.as_ref());
+            if focus.is_some() && outcome == crate::command::HistoryOutcome::Nothing {
+                crate::command::nothing_in_document(direction, localized)
+            } else {
+                crate::command::history_status(direction, &outcome, localized)
+            }
         }
         "view.frame_selection" => {
             frame_selection(world);
@@ -2041,6 +2187,8 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             )
         }
         "selection.slide_to_contact" => crate::surface_tools::slide_selection(world),
+        "selection.settle" => crate::placement_settle::settle_selection(world),
+        "selection.separate" => crate::placement_settle::separate_selection(world),
         // ADR-7756: the select tool, the reference space, fixed-step rotate, surface snap.
         "gizmo.select" => {
             world
@@ -2133,12 +2281,14 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
                 Err(_) => "Nothing selected to rotate".to_owned(),
             }
         }
-        "placement.toggle_surface_snap" | "placement.toggle_surface_align" => {
+        "placement.toggle_surface_snap"
+        | "placement.toggle_surface_align"
+        | "placement.toggle_surface_rest" => {
             let mut snap = world.get_resource_or_insert_with(crate::surface_tools::SurfaceSnap::default);
-            let (name, flag) = if def.id == "placement.toggle_surface_snap" {
-                ("Surface snap", &mut snap.enabled)
-            } else {
-                ("Align to surface while snapping", &mut snap.align)
+            let (name, flag) = match def.id {
+                "placement.toggle_surface_snap" => ("Surface snap", &mut snap.enabled),
+                "placement.toggle_surface_align" => ("Align to surface while snapping", &mut snap.align),
+                _ => ("Keep the resting offset while snapping", &mut snap.rest),
             };
             *flag = !*flag;
             format!("{name} {}", if *flag { "on" } else { "off" })
@@ -2173,6 +2323,7 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
         | "inspector.collapse_all"
         | "inspector.open_modified" => inspector_command(world, def.id),
         "outliner.rename_many" => crate::rename_many::open_on_selection(world),
+        "outliner.auto_name" => crate::auto_name::run_on_selection(world),
         "logic.toggle_breakpoint" => crate::logic_graph_editor::panel::toggle_selected_rule_breakpoint(world),
         // The shell's menus as commands (ADR-7307): File → New level, Create → Shape, View → windows.
         "file.new_level" | "file.new_level_discard" => {
@@ -2480,9 +2631,26 @@ fn ime_composing(ctx: &egui::Context) -> bool {
     composing
 }
 
+/// Combines profile filtering with the project seat's Agent-panel visibility.
+fn seat_hidden_commands(world: &mut World) -> Vec<&'static str> {
+    let mut hidden = crate::feature_profiles::hidden_command_ids(world);
+    if regia_agent::seat::current(world) == regia_agent::seat::Seat::Off {
+        hidden.extend(
+            entries()
+                .iter()
+                .filter(|entry| {
+                    entry.id.ends_with("/Agent") || matches!(entry.id, "window.open_agent" | "window.agent")
+                })
+                .map(|entry| entry.id),
+        );
+    }
+    hidden
+}
+
 /// Draws the palette window when open, and handles Ctrl/Cmd+Shift+P. Returns a status line when a
 /// command ran this frame. Not shown during play (`playing`), where the shortcut is ignored.
 pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<String> {
+    crate::letter_keys::sync(ctx, world);
     crate::editor_keymap::observe_physical_keys(ctx);
     let mut keymap = world
         .get_resource_or_insert_with::<CommandKeymap>(CommandKeymap::default)
@@ -2524,9 +2692,32 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
             world.insert_resource(keymap.clone());
         }
     }
+    // Recording a mouse shortcut (the Keymap tab's "Set mouse…"): the next middle, back or forward
+    // button with its modifiers; Escape removes the mouse shortcut.
+    if !recorded
+        && let Some(id) = keymap.recording_mouse
+        && let Some(taken) = crate::mouse_shortcuts::take_recorded(ctx)
+    {
+        keymap.recording_mouse = None;
+        recorded = true;
+        match taken {
+            crate::mouse_shortcuts::Recorded::Clear => {
+                keymap.unbind_mouse(id);
+            }
+            crate::mouse_shortcuts::Recorded::Cancel => {}
+            crate::mouse_shortcuts::Recorded::Chord(chord) => {
+                let scope = keymap.mouse_scope_of(id);
+                if keymap.bind_mouse(id, chord, scope) == Err(BindError::HeldCommand) {
+                    status = Some(held_command_text(id));
+                }
+            }
+        }
+        world.insert_resource(keymap.clone());
+    }
     // User shortcuts run their command (not during play): the focused panel's scope first, then
     // global; while typing only text-scope bindings (and F1) run (ADR-7767).
-    if !recorded && !capturing && keymap.recording.is_none() && !playing {
+    let recording = keymap.recording.is_some() || keymap.recording_mouse.is_some();
+    if !recorded && !capturing && !recording && !playing {
         let scope = crate::editor_keymap::active_scope(world, ctx.text_edit_focused());
         let hit = crate::editor_keymap::dispatch_order(&keymap, scope)
             .into_iter()
@@ -2560,7 +2751,8 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                         })
                 })
         };
-        if let Some(id) = hit.or_else(builtin) {
+        let mouse = || crate::mouse_shortcuts::dispatch(ctx, &keymap, scope);
+        if let Some(id) = hit.or_else(builtin).or_else(mouse) {
             status = run(world, id);
         }
         // Extension command shortcuts (ADR-7791); built-in chords were consumed first.
@@ -2583,7 +2775,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
     let mut palette = world
         .get_resource_or_insert_with::<CommandPalette>(CommandPalette::default)
         .clone();
-    palette.hidden = crate::feature_profiles::hidden_command_ids(world);
+    palette.hidden = seat_hidden_commands(world);
     if palette.open || toggle {
         refresh_dynamic_rows(&mut palette, world, toggle);
     }
@@ -2607,12 +2799,19 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
             i.consume_key(egui::Modifiers::NONE, egui::Key::F2),
         )
     });
+    // The object the query refers to is the first row, above the commands (ADR-16754).
+    let mut object = crate::object_jump::row_for(world, &palette.query);
+    let mut above = object_rows(object.as_ref());
     // F2 rebinds built-in and extension commands (KI-ED-115); menu rows have no shortcut to set.
     if rebind
-        && let Some(row) = palette.ranked().get(palette.selected)
+        && let Some(row) = palette
+            .selected
+            .checked_sub(above)
+            .and_then(|at| palette.ranked().into_iter().nth(at))
         && (find(row.def.id).is_some() || crate::extension::actions::is_action(world, row.def.id))
     {
         keymap.recording = Some(row.def.id);
+        keymap.recording_mouse = None;
         world.insert_resource(keymap.clone());
     }
     // F4 pins the highlighted row to the favorites (or unpins it).
@@ -2620,7 +2819,12 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
     let mut favorites = world
         .get_resource_or_insert_with(PaletteFavorites::default)
         .clone();
-    if pin && let Some(row) = palette.ranked().get(palette.selected) {
+    if pin
+        && let Some(row) = palette
+            .selected
+            .checked_sub(above)
+            .and_then(|at| palette.ranked().into_iter().nth(at))
+    {
         let pinned = !favorites.contains(row.def.id);
         let _ = favorites.set(row.def.id, pinned);
         world.insert_resource(favorites.clone());
@@ -2628,13 +2832,12 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
     if escape {
         palette.open = false;
     }
-    if down {
-        palette.step(1);
-    }
-    if up {
-        palette.step(-1);
+    if down || up {
+        let rows = above + palette.ranked().len();
+        palette.step_rows(rows, if down { 1 } else { -1 });
     }
     let mut chosen: Option<&'static str> = None;
+    let mut jump = false;
     if palette.open {
         egui::Window::new(tr!("ed-command-palette-command-palette", "Command palette"))
             .title_bar(false)
@@ -2643,46 +2846,76 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
             .show(ctx, |ui| {
                 let edit = ui.add(
-                    egui::TextEdit::singleline(&mut palette.query)
+                    crate::controls::floor_singleline(ui, &mut palette.query)
                         .hint_text(tr!("ed-command-palette-type-a-command", "Type a command"))
                         .desired_width(380.0),
                 );
                 edit.request_focus();
                 if edit.changed() {
                     palette.selected = 0;
+                    object = crate::object_jump::row_for(world, &palette.query);
+                    above = object_rows(object.as_ref());
                 }
                 let rows = palette.ranked();
-                palette.selected = palette.selected.min(rows.len().saturating_sub(1));
+                palette.selected = palette.selected.min((above + rows.len()).saturating_sub(1));
+                match &object {
+                    Some(crate::object_jump::ObjectRow::Found { name, .. }) => {
+                        let label = tr!(
+                            "ed-command-palette-go-to-object",
+                            "Go to { $name }",
+                            name = name.as_str()
+                        );
+                        jump |= ui.selectable_label(palette.selected == 0, label).clicked();
+                    }
+                    Some(crate::object_jump::ObjectRow::Missing) => {
+                        ui.weak(tr!(
+                            "ed-command-palette-no-object-has-that-id",
+                            "No object has that id"
+                        ));
+                    }
+                    None => {}
+                }
                 for (i, row) in rows.iter().take(WINDOW_ROWS).enumerate() {
                     let shortcut = if keymap.recording == Some(row.def.id) {
                         "press a key (Esc clears)".to_owned()
                     } else {
-                        // Mac glyphs on macOS (ADR-10152); the protocol keeps `Ctrl+…`.
-                        crate::os_input::host_shortcut(&keymap.shortcut_of(&row.def))
+                        // Mac glyphs on macOS (ADR-10152) and the layout's key (ADR-16754); the
+                        // protocol keeps `Ctrl+…` and US key names.
+                        crate::letter_keys::command_shortcut(&keymap, &row.def)
                     };
                     let label = row_label(&row.def, &shortcut, favorites.contains(row.def.id));
                     let tip = crate::tooltips::RichTooltip::for_command(&row.def, &keymap);
                     if ui
-                        .selectable_label(i == palette.selected, label)
+                        .selectable_label(i + above == palette.selected, label)
                         .on_hover_ui(|ui| tip.show(ui))
                         .clicked()
                     {
                         chosen = Some(row.def.id);
                     }
                 }
-                if rows.is_empty() {
+                if rows.is_empty() && object.is_none() {
                     ui.weak(tr!("ed-command-palette-no-command-matches", "No command matches"));
                 }
                 ui.weak(tr!(
                     "ed-command-palette-f2-change-the-highlighted-command",
                     "F2: change the highlighted command's shortcut   F4: pin to or unpin from favorites"
                 ));
-                if enter && let Some(row) = rows.get(palette.selected) {
-                    chosen = Some(row.def.id);
+                if enter {
+                    match palette.selected.checked_sub(above) {
+                        Some(at) => chosen = rows.get(at).map(|row| row.def.id),
+                        None => jump = true,
+                    }
                 }
             });
     }
-    if let Some(id) = chosen {
+    if !palette.open || jump || chosen.is_some() {
+        crate::object_jump::forget_row(world);
+    }
+    if let Some(row) = object.filter(|_| jump) {
+        palette.open = false;
+        world.insert_resource(palette);
+        status = crate::object_jump::run_row(world, &row);
+    } else if let Some(id) = chosen {
         palette.open = false;
         world.insert_resource(palette);
         status = run(world, id);
@@ -2690,6 +2923,14 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
         world.insert_resource(palette);
     }
     status
+}
+
+/// How many palette rows the query's object takes: one when it was found.
+fn object_rows(object: Option<&crate::object_jump::ObjectRow>) -> usize {
+    usize::from(matches!(
+        object,
+        Some(crate::object_jump::ObjectRow::Found { .. })
+    ))
 }
 
 /// Takes the next key press for the Keymap tab's "Press a key…" search while
@@ -2726,6 +2967,15 @@ fn capture_chord(ctx: &egui::Context, world: &mut World) -> bool {
     true
 }
 
+/// The line shown when a held command is given a mouse shortcut.
+pub(crate) fn held_command_text(id: &str) -> String {
+    tr!(
+        "ed-command-palette-held-command",
+        "{ $id } works while its key is held and takes no mouse shortcut",
+        id = id
+    )
+}
+
 type Handler = fn(&mut World, &Value) -> Result<Value, RpcError>;
 
 fn ranked_json(rows: &[Ranked], limit: usize, keymap: &CommandKeymap) -> Vec<Value> {
@@ -2738,12 +2988,59 @@ fn ranked_json(rows: &[Ranked], limit: usize, keymap: &CommandKeymap) -> Vec<Val
                 "title": r.def.title,
                 "shortcut": keymap.shortcut_of(&r.def),
                 "default_shortcut": r.def.shortcut,
+                "mouse": keymap.mouse.get(r.def.id).map(|b| b.chord.label()),
                 "menu_path": menu_path(r.def.id),
                 "score": r.score,
                 "positions": r.positions,
             })
         })
         .collect()
+}
+
+/// The refusal of a mouse shortcut for a held command.
+fn held_command_error(id: &str) -> RpcError {
+    RpcError::new(
+        INVALID_PARAMS,
+        "shortcut_held_command",
+        format!("{id} works while its key is held and takes no mouse shortcut"),
+        "bind its key instead",
+    )
+}
+
+/// Applies an agent's mouse shortcut (`"Ctrl+MouseBack"`, or null to remove it) to `id` in `scope`;
+/// answers the command it was taken from.
+pub(crate) fn bind_mouse_json(
+    keymap: &mut CommandKeymap,
+    id: &str,
+    mouse: &Value,
+    scope: crate::editor_keymap::ShortcutScope,
+) -> Result<Option<&'static str>, RpcError> {
+    let bad = |code: &str, message: String, hint: &str| RpcError::new(INVALID_PARAMS, code, message, hint);
+    if find(id).is_none() {
+        return Err(bad(
+            "unknown_command",
+            format!("no command has the id {id:?}"),
+            "see editor.keymap_get",
+        ));
+    }
+    if mouse.is_null() {
+        keymap.unbind_mouse(id);
+        return Ok(None);
+    }
+    let chord = mouse
+        .as_str()
+        .and_then(crate::mouse_shortcuts::MouseChord::parse)
+        .ok_or_else(|| {
+            bad(
+                "bad_binding",
+                format!("{mouse} is not a mouse shortcut"),
+                "modifiers Ctrl (Cmd), Alt, Shift, then MouseMiddle, MouseBack or MouseForward",
+            )
+        })?;
+    // The id is known, so the only refusal left is a held command.
+    keymap
+        .bind_mouse(id, chord, scope)
+        .map_err(|_| held_command_error(id))
 }
 
 /// `editor.command { query?, limit?, run? }`.
@@ -2774,7 +3071,8 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                 )
             })?,
     };
-    // `bind: { id, keys }` sets a user shortcut (`keys: null` removes it), before any `run`.
+    // `bind: { id, keys?, mouse? }` sets a user shortcut (`null` removes it), before any `run`.
+    // With only `mouse` given the key stays.
     let mut rebound = Value::Null;
     if let Some(b) = params.get("bind").filter(|v| !v.is_null()) {
         let id = b.get("id").and_then(Value::as_str).ok_or_else(|| {
@@ -2785,7 +3083,8 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             )
         })?;
         let mut keymap = world.get_resource::<CommandKeymap>().cloned().unwrap_or_default();
-        let taken_from = match b.get("keys") {
+        let mut taken_from = match b.get("keys") {
+            None if b.get("mouse").is_some() => None,
             None | Some(Value::Null) => {
                 if find(id).is_none() {
                     return Err(bad(
@@ -2821,12 +3120,18 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                         "stop play, save, undo and redo stay global",
                         "bind it in the global scope, or pick another chord",
                     ),
+                    BindError::HeldCommand => held_command_error(id),
                 })?
             }
         };
+        if let Some(mouse) = b.get("mouse") {
+            let scope = keymap.mouse_scope_of(id);
+            taken_from = bind_mouse_json(&mut keymap, id, mouse, scope)?.or(taken_from);
+        }
         rebound = json!({
             "id": id,
             "keys": keymap.bindings.get(id).map(KeyChord::label),
+            "mouse": keymap.mouse.get(id).map(|b| b.chord.label()),
             "taken_from": taken_from,
         });
         world.insert_resource(keymap);
@@ -2904,13 +3209,15 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                 }
             }
         } else {
-            run_with_status(world, id, false).ok_or_else(|| {
-                bad(
-                    "unknown_command",
-                    "no command has that id",
-                    "list the ids with {query: \"\"}",
-                )
-            })?
+            run_checked(world, id, false)
+                .ok_or_else(|| {
+                    bad(
+                        "unknown_command",
+                        "no command has that id",
+                        "list the ids with {query: \"\"}",
+                    )
+                })?
+                .map_err(|refused| refused.rpc())?
         };
         ran = json!({ "id": id, "message": message });
     }
@@ -2918,7 +3225,7 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         .get_resource::<CommandPalette>()
         .cloned()
         .unwrap_or_default();
-    palette.hidden = crate::feature_profiles::hidden_command_ids(world);
+    palette.hidden = seat_hidden_commands(world);
     refresh_dynamic_rows(&mut palette, world, true);
     let rows = palette.rank(query);
     let keymap = world.get_resource::<CommandKeymap>().cloned().unwrap_or_default();
@@ -2926,6 +3233,7 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         "query": query,
         "ran": ran,
         "bound": rebound,
+        "object": crate::object_jump::object_json(world, query),
         "count": rows.len(),
         "commands": ranked_json(&rows, limit, &keymap),
         "recent": palette.recent,
@@ -2947,7 +3255,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "query",
                     kind: "string",
                     required: false,
-                    description: "Fuzzy query over \"Category: Title\"; empty lists everything.",
+                    description: "Fuzzy query over \"Category: Title\"; empty lists everything. An object's guid, link, Outliner path or entity id fills object in the reply; editor.goto_object jumps to it.",
                 },
                 ParamSchema {
                     name: "limit",
@@ -2965,7 +3273,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "bind",
                     kind: "object",
                     required: false,
-                    description: "{ id, keys }: give a command a user shortcut such as \"Ctrl+Shift+G\" (taken off any other command); keys null removes it. Applied before run.",
+                    description: "{ id, keys?, mouse? }: give a command a user shortcut such as \"Ctrl+Shift+G\", or a mouse shortcut such as \"Ctrl+MouseBack\" (taken off any other command); null removes it, and with only mouse given the key stays. Applied before run.",
                 },
                 ParamSchema {
                     name: "pin",
@@ -2974,7 +3282,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "{ id, pinned? }: pin an entry to the favorites popup (Ctrl+Shift+F), or unpin it with pinned false (F4 in the palette). Applied before run.",
                 },
             ],
-            result: "{ query, ran: { id, message } | null, bound: { id, keys, taken_from } | null, count, commands: [{ id, category, title, shortcut, default_shortcut, menu_path, score, positions }], recent, open, pinned: { id, pinned } | null, favorites }",
+            result: "{ query, ran: { id, message } | null, bound: { id, keys, mouse, taken_from } | null, object: { entity, name } | null, count, commands: [{ id, category, title, shortcut, default_shortcut, mouse, menu_path, score, positions }], recent, open, pinned: { id, pinned } | null, favorites }",
             mutating: true,
             permission: Permission::EditScene,
         },
@@ -3271,11 +3579,7 @@ pub fn favorites_popup(ctx: &egui::Context, world: &mut World) -> Option<String>
                 let Some(def) = find(id) else {
                     continue;
                 };
-                let label = row_label(
-                    &def,
-                    &crate::os_input::host_shortcut(&keymap.shortcut_of(&def)),
-                    false,
-                );
+                let label = row_label(&def, &crate::letter_keys::command_shortcut(&keymap, &def), false);
                 if ui.selectable_label(i == favorites.selected, label).clicked() {
                     chosen = Some(def.id);
                 }
@@ -3303,7 +3607,7 @@ fn shell_windows(
 ) -> Option<String> {
     let mut status = None;
     let physical = crate::editor_keymap::physical_keys(world);
-    if !playing && keymap.recording.is_none() {
+    if !playing && keymap.recording.is_none() && keymap.recording_mouse.is_none() {
         for id in ["search.everything", "view.favorites"] {
             let Some(chord) = find(id).and_then(|d| KeyChord::parse(d.shortcut)) else {
                 continue;
@@ -3433,12 +3737,18 @@ mod tests {
             .count();
         assert_eq!(game_view, 1, "{variants:?}");
         // `UtilityPanel` opens by utility panel id (`editor.utility_panels { op: "open" }`,
-        // ADR-8189) and is never saved in a layout either.
+        // ADR-8189).
         let utility = variants
             .iter()
             .filter(|v| v.trim_start().starts_with("UtilityPanel("))
             .count();
         assert_eq!(utility, 1, "{variants:?}");
+        // `ToolView` opens by tool id (`editor.tool_view_open`, ADR-15350), not a built-in id.
+        let tool_view = variants
+            .iter()
+            .filter(|v| v.trim_start().starts_with("ToolView("))
+            .count();
+        assert_eq!(tool_view, 1, "{variants:?}");
         // `Instance` opens by `editor.panel_new_instance` (ADR-8145). Tabs are
         // `outliner#2`, not one built-in id, so they are not in BUILT_IN_PANELS.
         let instance = variants
@@ -3448,7 +3758,7 @@ mod tests {
         assert_eq!(instance, 1, "{variants:?}");
         assert_eq!(
             crate::editor_layout::BUILT_IN_PANELS.len(),
-            variants.len() - extension - game_view - utility - instance,
+            variants.len() - extension - game_view - utility - tool_view - instance,
             "a Panel variant is missing from BUILT_IN_PANELS (editor_layout.rs): add it there"
         );
         let mut world = World::new();
@@ -4006,7 +4316,7 @@ mod tests {
             let frame = |world: &mut World, field: &mut String, events: Vec<egui::Event>| {
                 let mut out = ctx.run_ui(raw([1200.0, 800.0], events), |ui| {
                     let mut draw_field = |ui: &mut egui::Ui| {
-                        ui.add(egui::TextEdit::singleline(field).id(id));
+                        ui.add(crate::controls::floor_singleline(ui, field).id(id));
                     };
                     if before {
                         draw_field(ui);

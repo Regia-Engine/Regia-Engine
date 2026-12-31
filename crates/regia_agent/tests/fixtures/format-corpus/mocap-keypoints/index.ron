@@ -1,0 +1,11 @@
+(
+    format: "mocap-keypoints",
+    entries: [
+        (
+            version: 1,
+            file: "v1.json",
+            origin: "written by hand after docs/formats/mocap-keypoints.md: invented points of a standing figure",
+            exercises: "two people with ids, points as rows and as one flat list, a frame with nobody, a stated focal length",
+        ),
+    ],
+)

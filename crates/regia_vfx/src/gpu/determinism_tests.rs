@@ -224,6 +224,7 @@ fn tagged_jobs(first_tag: u32, n: u32) -> Vec<SpawnJob> {
             spin: 0.0,
             color: [1.0; 4],
             phase: 0.0,
+            initial_age: 0.0,
         })
         .collect()
 }
@@ -347,6 +348,11 @@ pub(crate) fn scene_library() -> VfxLibrary {
             heat_haze: 0.0,
             ribbon: Default::default(),
             mesh: None,
+            texture: None,
+            uv_rects: Vec::new(),
+            material: None,
+            graph: None,
+            motion_vectors: None,
         },
     };
     let mut debris = emitter("debris", BlendMode::Alpha, 100.0, (1.0, 1.0));
@@ -906,6 +912,7 @@ fn rest_job_at(position: [f32; 3]) -> SpawnJob {
         spin: 0.0,
         color: [1.0; 4],
         phase: 0.0,
+        initial_age: 0.0,
     }
 }
 

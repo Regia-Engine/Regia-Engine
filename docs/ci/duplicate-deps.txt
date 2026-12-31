@@ -9,10 +9,13 @@
 # format: name | versions (comma-separated) | reason
 accesskit_consumer | v0.35.0, v0.36.0, v0.38.0 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k). v0.38.0: accesskit_android 0.7 (regia_platform `accesskit` on Android) — the desktop adapters stay on 0.35/0.36 (integ-v048b)
 base64 | v0.13.1, v0.22.1, v0.23.1 | gltf 1.4 caps 0.13 (pipeline); the workspace and tiled use 0.22; pem and rmcp cap 0.23 — unifies when gltf and rmcp move
+bit-set | v0.10.0, v0.11.1 | naga, wgpu-core and wgpu-hal 30 cap 0.10; tract-core 0.23 (regia_asset_pipeline `mocap_detector`, off by default, ADR-17670) uses 0.11 — with the wgpu bump
+bit-vec | v0.10.2, v0.9.1 | follows bit-set: 0.9 under bit-set 0.10, wgpu-core and yasna; 0.10 under bit-set 0.11 (tract-core, ADR-17670)
 bitflags | v1.3.2, v2.13.2 | Retained v0.2.20 baseline: png 0.17/core-graphics require 1.x; bevy_ecs/egui and current platform stacks use 2.x. Unify after those upstream stacks update.
 calloop | v0.13.0, v0.14.5 | winit 0.30.13 pins calloop 0.13; cosmic-text and smithay-clipboard use 0.14 — coupled to the winit move (docs/03 § 2)
 calloop-wayland-source | v0.3.0, v0.4.1 | follows the calloop split: smithay-client-toolkit 0.19 (winit) vs 0.20 (smithay-clipboard) — with the winit move
 codespan-reporting | v0.12.0, v0.13.1 | naga_oil 0.23 pins 0.12; naga 30 uses 0.13 — with naga_oil (GPU/UI group, docs/03 § 2)
+constant_time_eq | v0.4.2, v0.6.2 | blake3 1.8 caps 0.4; zip 9 (openusd 0.9, the desktop USD pipeline) uses 0.6. Unifies when blake3 moves
 darling | v0.21.3, v0.24.1 | enumset_derive caps 0.21; rmcp-macros caps 0.24 — with upstream releases
 darling_core | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-macros 0.24
 darling_macro | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-macros 0.24
@@ -54,6 +57,7 @@ syn | v2.0.119, v3.0.6 | bevy and the older derive crates cap 2.x; newer derive 
 synstructure | v0.13.2, v0.14.0 | asn1-rs-derive (wtransport) caps 0.13 while yoke-derive/zerofrom-derive (icu) use 0.14 — with upstream releases
 thiserror | v1.0.69, v2.0.21 | calloop, ndk and smithay-client-toolkit (winit stack) cap 1.x; the workspace uses 2 — with the winit move
 thiserror-impl | v1.0.69, v2.0.21 | follows thiserror: winit stack 1.x vs workspace 2.x
+walkdir | v2.5.0, v3.1.1 | notify, jni and the workspace use 2.5; tract-linalg and tract-nnef 0.23 (regia_asset_pipeline `mocap_detector`, off by default, ADR-17670) use 3 — with notify and jni
 webpki-roots | v0.26.11, v1.0.10 | ureq 2.12 keeps the 0.26 shim next to rustls's 1.x line — with ureq
 windows-sys | v0.52.0, v0.60.2, v0.61.2 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k)
 windows-targets | v0.52.6, v0.53.5 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k)

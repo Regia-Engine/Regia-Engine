@@ -6,7 +6,6 @@
 //! `accept` is interactive only (a person types `I accept` in their own terminal), and
 //! `export-record` writes a record a CI machine can point `REGIA_LICENCE_RECORD` at.
 
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -127,7 +126,7 @@ fn engine_candidates(host: &dyn Host, engine: Option<PathBuf>) -> Vec<PathBuf> {
     if let Some(engine) = running_engine(&host.regia_exe()) {
         out.push(engine);
     }
-    if let Ok(state) = SetupState::load(&host.config_dir())
+    if let Ok(state) = host.config_dir().and_then(|dir| SetupState::load(&dir))
         && let Some(dir) = state.answers.get("engine_dir").and_then(Value::as_str)
     {
         out.push(PathBuf::from(dir));
@@ -213,7 +212,7 @@ impl LicenceRecord {
 
 /// The recorded acceptance already in the state file, if any.
 fn recorded(host: &dyn Host) -> Option<LicenceRecord> {
-    let state = SetupState::load(&host.config_dir()).ok()?;
+    let state = SetupState::load(&host.config_dir().ok()?).ok()?;
     state.licence.and_then(|v| serde_json::from_value(v).ok())
 }
 
@@ -284,14 +283,13 @@ pub struct ExportArgs {
 pub fn run(args: &LicenceArgs) -> ExitCode {
     let host = System::new();
     let engine = running_engine(&host.regia_exe());
-    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     ExitCode::from(run_with(
         args,
         &host,
         engine,
-        &mut std::io::stdout(),
+        &mut regia_cli::console::stdout(),
         &mut std::io::stdin(),
-        terminal,
+        regia_cli::console::interactive(),
     ))
 }
 
@@ -667,11 +665,13 @@ fn export_record(
 ///
 /// # Errors
 ///
-/// `setup_state_unreadable` or `setup_state_write_failed` from the state file.
+/// `setup_state_unreadable` or `setup_state_write_failed` from the state file; `config_dir_unresolved`
+/// or `config_dir_remote` when there is no folder for it.
 pub fn save_record(host: &dyn Host, record: &LicenceRecord) -> Result<(), SetupError> {
-    let mut state = SetupState::load(&host.config_dir())?;
+    let config = host.config_dir()?;
+    let mut state = SetupState::load(&config)?;
     state.licence = Some(record.to_value());
-    state.save(&host.config_dir())
+    state.save(&config)
 }
 
 /// A short random-looking id printed after a terminal acceptance (not a security token).
@@ -781,6 +781,10 @@ mod tests {
     }
 
     impl Fake {
+        fn config_dir(&self) -> PathBuf {
+            self.root.join("config/regia")
+        }
+
         fn new(label: &str) -> Self {
             let root = regia_test_utils::unique_temp_dir(&format!("licence_{label}"));
             std::fs::create_dir_all(&root).expect("root");
@@ -848,8 +852,8 @@ mod tests {
         fn regia_exe(&self) -> PathBuf {
             self.root.join("bin/regia")
         }
-        fn config_dir(&self) -> PathBuf {
-            self.root.join("config/regia")
+        fn config_dir(&self) -> Result<PathBuf, SetupError> {
+            Ok(Fake::config_dir(self))
         }
         fn pause(&self, _seconds: u64) {}
         fn wait_background(&self, _timeout_s: u64) {}
@@ -1392,5 +1396,38 @@ mod tests {
             row.contains("`LICENSE`"),
             "the fix must name LICENSE, the MPL text: {row}"
         );
+    }
+
+    #[test]
+    fn kib_setup_install_automation_licence_summary_and_package_gate() {
+        // 1. Repository root licence.ron has an approved non-placeholder MPL-2.0 summary matching
+        // LICENSE SHA-256 and passes the packaging release gate.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let text = std::fs::read_to_string(root.join(LICENCE_FILE)).expect("read root licence.ron");
+        let descriptor = LicenceFile::parse(&text).expect("root licence.ron parses");
+        assert!(!descriptor.requires_acceptance);
+        assert!(
+            !is_placeholder_summary(&descriptor.summary),
+            "engine licence.ron must not carry the placeholder summary: {:?}",
+            descriptor.summary
+        );
+        let license_sha = regia_pt::sha256_file_hex(&root.join("LICENSE")).expect("LICENSE sha256");
+        assert_eq!(
+            descriptor.sha256.to_ascii_lowercase(),
+            license_sha.to_ascii_lowercase(),
+            "licence.ron sha256 must match LICENSE"
+        );
+        refuse_placeholder_engine_licence(&root)
+            .expect("approved root licence.ron must pass the package gate");
+
+        // 2. Sandboxed placeholder licence.ron is refused by both the package gate and licence accept.
+        let fake = Fake::new("kib_licence_placeholder");
+        let engine_dir = engine_with_summary(&fake, false, &format!("[\"{SUMMARY_PLACEHOLDER}\"]"));
+        let err = refuse_placeholder_engine_licence(&engine_dir)
+            .expect_err("placeholder summary must be refused by package gate");
+        assert_eq!(err.code, "licence_placeholder_unapproved", "{err}");
+        let (code, out) = run(&fake, &accept_args(true), "", false);
+        assert_eq!(code, EXIT_FAILED, "{out}");
+        assert!(out.contains("licence_placeholder_unapproved"), "{out}");
     }
 }

@@ -203,27 +203,30 @@ impl<T: Send + 'static> AsyncPreview<T> {
             slot.queued = Some((key, Box::new(job)));
             return;
         }
+        // Claimed under this lock, so a request made before the job is queued waits behind it.
+        slot.running = Some(key);
+        slot.started += 1;
         drop(slot);
         self.start(key, Box::new(job));
     }
 
+    /// Queues `job` on the preview thread. The caller has set `running` to `key`.
     fn start(&self, key: u64, job: Box<dyn FnOnce() -> T + Send + 'static>) {
-        {
-            let mut slot = self.lock();
-            slot.running = Some(key);
-            slot.started += 1;
-        }
         let this = self.clone();
         run(Box::new(move || {
             let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             let (next, ctx) = {
                 let mut slot = this.lock();
-                slot.running = None;
                 match output {
                     Ok(output) => slot.done = Some((key, output)),
                     Err(_) => tracing::error!(target: "regia_editor", "a preview render panicked"),
                 }
-                (slot.queued.take(), slot.ctx.clone())
+                // The waiting job is claimed in the lock that ends this one: a request in between
+                // would otherwise start beside it and could be overwritten by its older output.
+                let next = slot.queued.take();
+                slot.running = next.as_ref().map(|(key, _)| *key);
+                slot.started += u64::from(next.is_some());
+                (next, slot.ctx.clone())
             };
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -265,10 +268,77 @@ impl<T: Send + 'static> AsyncPreview<T> {
     }
 }
 
+/// A failed preview's row (ADR-16010): the error in `color` and a **Retry** button beside it.
+/// Returns `true` on the frame Retry is clicked; the caller forgets the failed request
+/// ([`AsyncPreview::forget`]) and asks for the preview again.
+pub fn failure_row(ui: &mut egui::Ui, error: &str, color: egui::Color32) -> bool {
+    let mut retry = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(color, error);
+        retry = ui
+            .button(crate::tr!("ed-preview-worker-retry", "Retry"))
+            .on_hover_text(crate::tr!(
+                "ed-preview-worker-retry-hint",
+                "Render the preview again"
+            ))
+            .clicked();
+    });
+    retry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A failed preview (DG53) shows its error and a Retry button; the click is reported once.
+    #[test]
+    fn a_failed_preview_shows_retry_and_reports_the_click() {
+        let ctx = egui::Context::default();
+        let mut clicks = 0;
+        let frame = |events: Vec<egui::Event>, clicks: &mut u32| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                if failure_row(ui, "the preview mesh cannot load", egui::Color32::YELLOW) {
+                    *clicks += 1;
+                }
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let out = frame(Vec::new(), &mut clicks);
+        let mut retry = None;
+        let mut error = false;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                match text.galley.text() {
+                    "Retry" => retry = Some(text.galley.rect.translate(text.pos.to_vec2()).center()),
+                    "the preview mesh cannot load" => error = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(error, "the error shows");
+        let pos = retry.expect("a Retry button");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos)], &mut clicks);
+        frame(vec![button(true)], &mut clicks);
+        frame(vec![button(false)], &mut clicks);
+        frame(Vec::new(), &mut clicks);
+        assert_eq!(clicks, 1, "Retry reports one click");
+    }
 
     #[test]
     fn a_job_runs_off_the_calling_thread_and_its_output_is_taken_once() {
@@ -327,5 +397,27 @@ mod tests {
         preview.request(3, None, || 33);
         wait_idle();
         assert_eq!(preview.take(), Some((3, 33)), "a forgotten key renders again");
+    }
+
+    /// The waiting job is claimed in the same step that ends the running one: a request made in
+    /// between (here from the repaint the ended job asks for) waits behind it and ends last.
+    #[test]
+    fn a_request_during_the_hand_over_is_not_overwritten_by_the_waiting_job() {
+        let preview = AsyncPreview::<u64>::default();
+        let ctx = egui::Context::default();
+        let late = preview.clone();
+        ctx.set_request_repaint_callback(move |_| late.request(3, None, || 3));
+        let (open, held) = mpsc::channel::<()>();
+        preview.request(1, Some(&ctx), move || {
+            let _ = held.recv();
+            1
+        });
+        preview.request(2, None, || 2);
+        open.send(()).expect("the first job waits");
+        wait_idle();
+        assert_eq!(preview.requested(), Some(3));
+        assert_eq!(preview.take(), Some((3, 3)), "the newest request's output stays");
+        assert_eq!(preview.jobs_started(), 3);
+        assert!(!preview.is_busy());
     }
 }

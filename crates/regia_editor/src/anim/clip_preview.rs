@@ -20,6 +20,8 @@ pub const MIN_SPEED: f32 = 0.1;
 pub const MAX_SPEED: f32 = 4.0;
 /// Most ghost poses on each side of the playhead.
 pub const MAX_GHOSTS: u8 = 8;
+/// Most integration steps of [`root_at`]: 18 minutes of a clip at 1/60 s each.
+pub const MAX_ROOT_STEPS: usize = 65_536;
 
 /// What the preview does at the end of its range.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,17 +125,17 @@ impl Default for ClipPreviewOptions {
 
 impl ClipPreviewOptions {
     /// The range played for a clip of `duration` seconds: the trimmed range clamped into the
-    /// clip, or the whole clip.
+    /// clip, or the whole clip. A stored range that is not finite counts as none.
     #[must_use]
     pub fn range_of(&self, duration: f32) -> (f32, f32) {
         let duration = duration.max(0.0);
         match self.range {
-            Some([a, b]) => {
+            Some([a, b]) if a.is_finite() && b.is_finite() => {
                 let a = a.clamp(0.0, duration);
                 let b = b.clamp(a, duration);
                 (a, b)
             }
-            None => (0.0, duration),
+            _ => (0.0, duration),
         }
     }
 
@@ -153,7 +155,11 @@ impl ClipPreviewOptions {
     }
 
     /// Moves the end of the preview range (the timeline's end handle), kept a frame past the start.
+    /// An `end` that is not finite changes nothing.
     pub fn drag_end(&mut self, end: f32, duration: f32) {
+        if !end.is_finite() || !duration.is_finite() {
+            return;
+        }
         let (a, _) = self.range_of(duration);
         let end = end.clamp(a + 1.0 / 120.0, duration.max(a + 1.0 / 120.0));
         self.range = if (end - duration).abs() < 1e-4 && a == 0.0 {
@@ -335,16 +341,22 @@ impl ClipListOptions {
     }
 }
 
-/// The root's position and yaw at `time`, integrated from `start` (object space).
+/// The root's position and yaw at `time`, integrated from `start` (object space). Times past the
+/// clip give its end; a time that is not a number gives the origin. At most [`MAX_ROOT_STEPS`]
+/// steps, so a longer span is integrated in longer ones.
 #[must_use]
 pub fn root_at(clip: &AnimationClip, start: f32, time: f32) -> (Vec3, Quat) {
     let mut position = Vec3::ZERO;
     let mut yaw = Quat::IDENTITY;
+    if time.is_nan() || !start.is_finite() || !clip.duration.is_finite() {
+        return (position, yaw);
+    }
+    let time = time.min(clip.duration);
     if time <= start {
         return (position, yaw);
     }
     // Small steps so a turning clip's path follows the turn.
-    let steps = ((time - start) * 60.0).ceil().max(1.0) as usize;
+    let steps = (((time - start) * 60.0).ceil().max(1.0) as usize).min(MAX_ROOT_STEPS);
     for i in 0..steps {
         let t0 = start + (time - start) * i as f32 / steps as f32;
         let t1 = start + (time - start) * (i + 1) as f32 / steps as f32;
@@ -774,5 +786,37 @@ mod tests {
         assert_eq!(list.list(&rig).first(), Some(&last));
         assert_eq!(ClipSort::from_name("length"), Some(ClipSort::Length));
         assert_eq!(ClipLoop::from_name("ping_pong"), Some(ClipLoop::PingPong));
+    }
+
+    #[test]
+    fn the_root_position_of_an_endless_clip_is_bounded_work() {
+        let clips = super::super::demo_rig::clips();
+        let mut walk = clips
+            .iter()
+            .find(|c| c.name == "Walk")
+            .map(|c| (**c).clone())
+            .expect("walk");
+        let end = root_at(&walk, 0.0, walk.duration);
+        for time in [1e9, f32::INFINITY] {
+            let (position, yaw) = root_at(&walk, 0.0, time);
+            assert!(position.is_finite() && yaw.is_finite(), "{time}");
+            assert!((position - end.0).length() < 1e-3, "{position} against {}", end.0);
+        }
+        walk.duration = 1e9;
+        let (position, yaw) = root_at(&walk, 0.0, 1e9);
+        assert!(position.is_finite() && yaw.is_finite());
+        assert_eq!(root_at(&walk, 0.0, f32::NAN).0, Vec3::ZERO);
+        assert_eq!(root_at(&walk, f32::NAN, 1.0).0, Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_range_end_that_is_not_a_number_changes_nothing() {
+        let mut o = ClipPreviewOptions::default();
+        o.drag_end(f32::NAN, 1.0);
+        assert_eq!(o.range, None);
+        let mut playing = true;
+        assert!(o.advance(0.0, 0.1, 1.0, &mut playing).is_finite());
+        o.range = Some([f32::NAN, 0.5]);
+        assert_eq!(o.range_of(1.0), (0.0, 1.0));
     }
 }

@@ -118,11 +118,19 @@ pub fn entity_rig(world: &World, entity: Entity) -> Option<PreviewRig> {
 pub fn perform(world: &mut World, action: PanelAction) {
     let result: Result<(), String> = match action {
         PanelAction::Undo => {
-            crate::command::undo_world(world);
+            crate::command::step_panel(
+                world,
+                crate::shell::Panel::AnimGraph,
+                crate::command::HistoryDirection::Undo,
+            );
             Ok(())
         }
         PanelAction::Redo => {
-            crate::command::redo_world(world);
+            crate::command::step_panel(
+                world,
+                crate::shell::Panel::AnimGraph,
+                crate::command::HistoryDirection::Redo,
+            );
             Ok(())
         }
         PanelAction::New => {
@@ -619,7 +627,10 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
             ui.weak(node_summary(kind));
             if matches!(kind, NodeKind::StateMachine(_))
                 && ui
-                    .small_button(tr!("ed-anim-open-states", "Open states ›"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-anim-open-states", "Open states ›"),
+                    ))
                     .clicked()
             {
                 *self.open_machine = Some(id);
@@ -716,7 +727,10 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
         true
     }
 
-    fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut egui::Ui, _snarl: &mut Snarl<CanvasNode>) {
+    fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut egui::Ui, snarl: &mut Snarl<CanvasNode>) {
+        // `pos` is graph space. A kind with an input, placed on a drawn wire, is spliced into it.
+        // A clip, blend space or state machine has no input, so it is added beside the wire.
+        let under = anim_wire_under(self.model, &self.scope, &self.pins, snarl, pos);
         ui.label(tr!("ed-anim-add-node", "Add node"));
         let hint = tr!("ed-anim-search-nodes", "Search nodes");
         let empty = tr!("ed-anim-no-matching-nodes", "No matching nodes");
@@ -730,14 +744,22 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
         };
         if let Some(label) = list.show(ui, self.menu_query, menu_hits, |l| kind_title(l).to_string()) {
             let scope = self.scope.clone();
-            self.pending.push(PendingEdit::new(
-                format!("add {}", kind_title(label)),
-                None,
-                move |d| {
-                    let kind = NodeKind::default_of(label).ok_or_else(|| format!("unknown kind {label}"))?;
-                    d.graph.add_node(kind, scope, [pos.x, pos.y]).map(|_| ())
-                },
-            ));
+            let can_splice = NodeKind::default_of(label).is_some_and(|kind| !kind.input_names().is_empty());
+            if let Some((child, consumer, slot)) = under.filter(|_| can_splice) {
+                self.pending.push(PendingEdit::new("splice node", None, move |d| {
+                    splice_kind(&mut d.graph, label, scope, [pos.x, pos.y], child, consumer, slot).map(|_| ())
+                }));
+            } else {
+                self.pending.push(PendingEdit::new(
+                    format!("add {}", kind_title(label)),
+                    None,
+                    move |d| {
+                        let kind =
+                            NodeKind::default_of(label).ok_or_else(|| format!("unknown kind {label}"))?;
+                        d.graph.add_node(kind, scope, [pos.x, pos.y]).map(|_| ())
+                    },
+                ));
+            }
             ui.close();
         }
     }
@@ -871,10 +893,7 @@ pub fn anim_graph_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&Re
     }
     let tab_action = tabs::toolbar::<AnimEditor>(ui, world);
     let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
-    let (undo, redo) = world
-        .get_resource::<crate::command::UndoStack>()
-        .map(|s| (s.next_undo(), s.next_redo()))
-        .unwrap_or_default();
+    let (undo, redo) = crate::command::next_in_panel(world, crate::shell::Panel::AnimGraph);
     let find_param = world.resource_mut::<AnimEditor>().ui.find_param.take();
     if let Some(name) = &find_param {
         crate::graph_usages::find_term(world, crate::graph_usages::GraphKind::Anim, "param", name);
@@ -958,7 +977,13 @@ fn draw(
     egui::Panel::right("anim-graph-preview")
         .resizable(true)
         .default_size(300.0)
-        .show(ui, |ui| preview_ui(ui, world, editor, rig, device, dt));
+        .show(ui, |ui| {
+            // The controls above the viewport wrap into more lines in a narrow column or a long
+            // language; in a short pane they scroll instead of running past its bottom edge.
+            egui::ScrollArea::vertical()
+                .id_salt("anim-graph-preview-scroll")
+                .show(ui, |ui| preview_ui(ui, world, editor, rig, device, dt));
+        });
     egui::Panel::left("anim-graph-nodes")
         .resizable(true)
         .default_size(200.0)
@@ -1001,7 +1026,7 @@ fn toolbar(
         let path_id = egui::Id::new("anim-graph-path");
         let mut path: String = ui.data(|d| d.get_temp(path_id)).unwrap_or_default();
         ui.add(
-            egui::TextEdit::singleline(&mut path)
+            crate::controls::floor_singleline(ui, &mut path)
                 .hint_text(tr!("ed-anim-graphs-x-animgraph-ron", "graphs/x.animgraph.ron"))
                 .desired_width(170.0),
         );
@@ -1054,7 +1079,7 @@ fn toolbar(
         let gltf_id = egui::Id::new("anim-rig-gltf");
         let mut gltf: String = ui.data(|d| d.get_temp(gltf_id)).unwrap_or_default();
         ui.add(
-            egui::TextEdit::singleline(&mut gltf)
+            crate::controls::floor_singleline(ui, &mut gltf)
                 .hint_text(tr!("ed-anim-characters-x-glb", "characters/x.glb"))
                 .desired_width(130.0),
         );
@@ -1130,7 +1155,7 @@ fn value_field(ui: &mut egui::Ui, name: &str, value: ParamValue) -> Option<Param
             changed.then_some(ParamValue::Vec3(v))
         }
         ParamValue::Trigger => ui
-            .small_button(tr!("ed-anim-fire", "fire"))
+            .add(crate::controls::floor_button(ui, tr!("ed-anim-fire", "fire")))
             .clicked()
             .then_some(ParamValue::Trigger),
     }
@@ -1193,7 +1218,10 @@ fn parameters_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, pending: &mut Vec<P
                     }
                 }
                 let find = crate::a11y_audit::name(
-                    ui.small_button(tr!("ed-anim-param-uses", "Uses")),
+                    ui.add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-anim-param-uses", "Uses"),
+                    )),
                     egui::WidgetType::Button,
                     &tr!(
                         "ed-anim-param-uses-name",
@@ -1205,7 +1233,7 @@ fn parameters_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, pending: &mut Vec<P
                     editor.ui.find_param = Some(name.clone());
                 }
                 if ui
-                    .small_button("×")
+                    .add(crate::controls::floor_button(ui, "×"))
                     .on_hover_text(tr!("ed-anim-remove-declaration", "Remove declaration"))
                     .clicked()
                 {
@@ -1233,7 +1261,7 @@ fn parameters_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, pending: &mut Vec<P
             .data(|d| d.get_temp(kind_id))
             .unwrap_or_else(|| "float".to_string());
         let field = ui.add(
-            egui::TextEdit::singleline(&mut name)
+            crate::controls::floor_singleline(ui, &mut name)
                 .hint_text(tr!("ed-anim-name-2", "name"))
                 .desired_width(90.0),
         );
@@ -1452,6 +1480,15 @@ fn canvas_ui(
             editor.ui.snarl_key = None;
         }
         frame_title_field(ui, editor, &scope, to_global);
+        if let Some(payload) = response.dnd_release_payload::<crate::dnd::ContentDrag>()
+            && crate::inspector::impls::asset_drop_verdict("*.cooked", &payload.path, payload.kind).is_ok()
+        {
+            let path = payload.path.clone();
+            let dropped_scope = scope.clone();
+            pending.push(PendingEdit::new("drop clip", None, move |d| {
+                drop_graph_clip(&mut d.graph, &dropped_scope, &path)
+            }));
+        }
         if let Some(at) = clip::cursor(&response, to_global) {
             editor.ui.clipboard_at = at;
         }
@@ -1502,6 +1539,94 @@ fn canvas_ui(
         editor.ui.selected_node = Some(machine);
     }
     clipboard
+}
+
+/// Adds a clip node in `scope` named from the cooked file's stem. One caller, one undo step.
+///
+/// # Errors
+///
+/// The scope does not exist.
+fn drop_graph_clip(graph: &mut GraphModel, scope: &Scope, path: &str) -> Result<(), String> {
+    let mut kind = NodeKind::default_of("clip").ok_or_else(|| "unknown kind clip".to_string())?;
+    if let NodeKind::Clip(node) = &mut kind {
+        node.clip = clip_stem(path);
+    }
+    graph.add_node(kind, scope.clone(), [0.0, 0.0])?;
+    Ok(())
+}
+
+fn clip_stem(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix(".cooked") {
+        // ASCII lowercase keeps every byte offset, so the stripped length cuts `name` in place.
+        name[..stripped.len()].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Inserts `label` into the wire from `child` into `consumer`'s `slot` (`Output` is the scope sink).
+///
+/// The new node takes `child` on its first input and drives the old consumer. Kinds with no input
+/// are refused.
+///
+/// # Errors
+///
+/// Unknown kind, a kind with no input, or a wire the model refuses.
+fn splice_kind(
+    graph: &mut GraphModel,
+    label: &str,
+    scope: Scope,
+    pos: [f32; 2],
+    child: NodeId,
+    consumer: CanvasNode,
+    slot: usize,
+) -> Result<NodeId, String> {
+    let kind = NodeKind::default_of(label).ok_or_else(|| format!("unknown kind {label}"))?;
+    let input = kind
+        .input_names()
+        .first()
+        .cloned()
+        .ok_or_else(|| format!("a {label} node has no input to take the wire"))?;
+    let id = graph.add_node(kind, scope.clone(), pos)?;
+    graph.connect(child, id, &input)?;
+    match consumer {
+        CanvasNode::Node(parent) => graph.connect(id, parent, &slot.to_string())?,
+        CanvasNode::Output => graph.set_output(&scope, Some(id))?,
+    }
+    Ok(id)
+}
+
+/// The model wire under `at` (graph space), including wires drawn through reroute points.
+fn anim_wire_under(
+    model: &GraphModel,
+    scope: &Scope,
+    pins: &SharedPins,
+    snarl: &Snarl<CanvasNode>,
+    at: egui::Pos2,
+) -> Option<ModelWire> {
+    let recorded = overlay::lock(pins).pins();
+    let wires = model_wires(model, scope, &BTreeSet::new());
+    let sid = |node: CanvasNode| snarl.node_ids().find(|(_, n)| **n == node).map(|(id, _)| id);
+    let rows = wires.into_iter().filter_map(|wire| {
+        let (child, consumer, slot) = wire;
+        let out = sid(CanvasNode::Node(child))?;
+        let inp = sid(consumer)?;
+        let a = crate::graph_kit::interaction::recorded_pos(
+            &recorded,
+            PinKey::Out(OutPinId { node: out, output: 0 }),
+        )?;
+        let b = crate::graph_kit::interaction::recorded_pos(
+            &recorded,
+            PinKey::In(InPinId {
+                node: inp,
+                input: slot,
+            }),
+        )?;
+        Some((wire, a, b))
+    });
+    crate::graph_kit::interaction::wire_under(at, rows)
 }
 
 /// A wire of the model on the canvas: `(child, consumer, input slot)`; the consumer is a node or
@@ -1639,6 +1764,42 @@ fn wire_feedback(
     let model = &editor.docs.graph;
     let wires = model_wires(model, &scope, &editor.ui.snarl_rerouted);
     let feedback = &mut editor.ui.feedback;
+    if let Some(stroke) = crate::graph_kit::interaction::take_released_stroke(
+        ctx,
+        egui::Id::new("anim-graph-wire-cut"),
+        &read,
+        to_global,
+        &pins,
+        |pin| remotes_of(snarl, &wires, pin),
+    ) {
+        let sid = |node: CanvasNode| {
+            snarl
+                .nodes_ids_data()
+                .find(|(_, info)| info.value == node)
+                .map(|(id, _)| id)
+        };
+        let ends = wires.iter().filter_map(|wire| {
+            let (child, consumer, slot) = *wire;
+            let out = sid(CanvasNode::Node(child))?;
+            let inp = sid(consumer)?;
+            let a = crate::graph_kit::interaction::recorded_pos(
+                &pins,
+                PinKey::Out(OutPinId { node: out, output: 0 }),
+            )?;
+            let b = crate::graph_kit::interaction::recorded_pos(
+                &pins,
+                PinKey::In(InPinId {
+                    node: inp,
+                    input: slot,
+                }),
+            )?;
+            Some((*wire, a, b))
+        });
+        let cut = crate::graph_kit::interaction::plan_cut(&stroke, ends);
+        if !cut.is_empty() {
+            pending.push(unwire_edit("cut wires", &scope, cut));
+        }
+    }
     feedback.update(
         &read,
         to_global,
@@ -1653,6 +1814,28 @@ fn wire_feedback(
         if !on_pin.is_empty() {
             pending.push(unwire_edit("break wires", &scope, on_pin));
         }
+    }
+    if let Some(relink) =
+        crate::graph_kit::interaction::take_released_relink(ctx, egui::Id::new("anim-graph-wire-cut"), &read)
+        && let Some((_old, (out, inp))) = crate::graph_kit::interaction::relink_pair(&relink)
+        && let Some(CanvasNode::Node(child)) = snarl.get_node(out.node).copied()
+        && let Some(consumer) = snarl.get_node(inp.node).copied()
+    {
+        // Snarl's connect (or "set output") is its own undo. A relink replaces it with one
+        // connect, which detaches the child from the wire it left. A release off a pin leaves
+        // the existing yank.
+        let tail = pending.split_off(canvas_edits);
+        pending.extend(
+            tail.into_iter()
+                .filter(|edit| edit.label != "connect" && edit.label != "set output"),
+        );
+        let scope = scope.clone();
+        let slot = inp.input;
+        pending.push(PendingEdit::new("relink wire", None, move |d| match consumer {
+            CanvasNode::Node(parent) => d.graph.connect(child, parent, &slot.to_string()),
+            CanvasNode::Output => d.graph.set_output(&scope, Some(child)),
+        }));
+        return true;
     }
     let Some((yank, _)) = feedback.take_yank_release(&read, to_global, &pins) else {
         return false;
@@ -1793,7 +1976,7 @@ fn frame_title_field(
         .fixed_pos(at)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(200.0));
+            let field = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(200.0));
             let field = crate::a11y_audit::name(field, egui::WidgetType::TextEdit, &spoken);
             if search::opened_this_frame(ui.ctx(), field.id) {
                 field.request_focus();
@@ -1878,7 +2061,8 @@ fn frames_ui(ui: &mut egui::Ui, editor: &mut AnimEditor) {
                 ui.push_id(id, |ui| {
                     ui.horizontal(|ui| {
                         let mut next = frame.clone();
-                        let field = ui.add(egui::TextEdit::singleline(&mut next.title).desired_width(90.0));
+                        let field = ui
+                            .add(crate::controls::floor_singleline(ui, &mut next.title).desired_width(90.0));
                         let field = crate::a11y_audit::name(
                             field,
                             egui::WidgetType::TextEdit,
@@ -2233,16 +2417,20 @@ fn preview_ui(
         tr!("ed-anim-apply-root-motion", "Apply root motion"),
     );
     if let Some(pie) = &editor.pie_debug {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(255, 160, 60),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(255, 160, 60),
-            ),
-            tr!(
-                "ed-anim-pie-debugging",
-                "PIE: debugging { $n }",
-                n = pie.name.clone().unwrap_or_else(|| format!("{:x}", pie.entity))
+                tr!(
+                    "ed-anim-pie-debugging",
+                    "PIE: debugging { $n }",
+                    n = pie.name.clone().unwrap_or_else(|| format!("{:x}", pie.entity))
+                ),
             ),
         );
     }
@@ -3057,5 +3245,106 @@ mod tests {
             world.resource::<crate::command::UndoStack>().undo_depth(),
             depth + 1
         );
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_anim_splice_is_one_undo() {
+        let (mut world, [clip, b1, b2], _) = wired_world();
+        let depth = world.resource::<crate::command::UndoStack>().undo_depth();
+        apply_pending(
+            &mut world,
+            vec![PendingEdit::new("splice node", None, move |d| {
+                splice_kind(
+                    &mut d.graph,
+                    "blend",
+                    Scope::Root,
+                    [100.0, 40.0],
+                    clip,
+                    CanvasNode::Node(b1),
+                    0,
+                )
+                .map(|_| ())
+            })],
+        );
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
+        );
+        let graph = &world.resource::<AnimEditor>().docs.graph;
+        let spliced = graph
+            .nodes
+            .iter()
+            .find(|(id, node)| node.kind.label() == "blend" && **id != b1 && **id != b2)
+            .map(|(id, _)| *id)
+            .expect("spliced blend");
+        assert_eq!(graph.nodes[&spliced].inputs[0], Some(clip));
+        assert_eq!(graph.nodes[&b1].inputs[0], Some(spliced));
+        assert!(crate::command::undo_world(&mut world));
+        let graph = &world.resource::<AnimEditor>().docs.graph;
+        assert_eq!(graph.nodes[&b1].inputs[0], Some(clip));
+        assert!(!graph.nodes.contains_key(&spliced));
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_anim_relink_is_one_undo() {
+        let (mut world, [clip, b1, b2], _) = wired_world();
+        let depth = world.resource::<crate::command::UndoStack>().undo_depth();
+        apply_pending(
+            &mut world,
+            vec![PendingEdit::new("relink wire", None, move |d| {
+                d.graph.connect(clip, b2, "1")
+            })],
+        );
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
+        );
+        let graph = &world.resource::<AnimEditor>().docs.graph;
+        assert_eq!(graph.nodes[&b1].inputs[0], None);
+        assert_eq!(graph.nodes[&b2].inputs[1], Some(clip));
+        assert_eq!(graph.nodes[&b2].inputs[0], Some(b1));
+        assert!(crate::command::undo_world(&mut world));
+        let graph = &world.resource::<AnimEditor>().docs.graph;
+        assert_eq!(graph.nodes[&b1].inputs[0], Some(clip));
+        assert_eq!(graph.nodes[&b2].inputs[1], None);
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_anim_drop_is_one_undo() {
+        let (mut world, ids) = graph_world(&[("blend", [0.0, 0.0])]);
+        let depth = world.resource::<crate::command::UndoStack>().undo_depth();
+        let before = world.resource::<AnimEditor>().docs.graph.nodes.len();
+        apply_pending(
+            &mut world,
+            vec![PendingEdit::new("drop clip", None, |d| {
+                drop_graph_clip(&mut d.graph, &Scope::Root, "assets/anim/Walk.cooked")
+            })],
+        );
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
+        );
+        let graph = &world.resource::<AnimEditor>().docs.graph;
+        assert_eq!(graph.nodes.len(), before + 1);
+        let clip = graph
+            .nodes
+            .values()
+            .find_map(|node| match &node.kind {
+                NodeKind::Clip(clip) => Some(clip.clip.as_str()),
+                _ => None,
+            })
+            .expect("clip node");
+        assert_eq!(clip, "Walk");
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(world.resource::<AnimEditor>().docs.graph.nodes.len(), before);
+        assert!(!ids.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_clip_keeps_a_name_outside_ascii() {
+        assert_eq!(clip_stem("assets/anim/歩行.cooked"), "歩行");
+        assert_eq!(clip_stem("assets/anim/café.COOKED"), "café");
+        assert_eq!(clip_stem("assets/anim/Walk.cooked"), "Walk");
+        assert_eq!(clip_stem("assets/anim/café"), "café");
     }
 }

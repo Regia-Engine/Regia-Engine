@@ -23,9 +23,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use regia_asset::{MaterialAssetRon, TextureSlot};
+use regia_core::file_stamp::FileIdentity;
 use regia_core::math::{Mat4, Vec3};
 use regia_ecs::ecs::entity::Entity;
 use regia_ecs::prelude::*;
@@ -123,20 +123,115 @@ const EMBEDDED_CACHE_MAX: usize = 512;
 
 /// One cache slot: the file stamp it was loaded at and the outcome.
 struct Cached<T> {
-    stamp: Option<FileStamp>,
+    stamp: Option<FileIdentity>,
     value: Result<Arc<T>, String>,
+}
+
+/// A cached loaded model paired with per-part generated LOD chains.
+#[derive(Clone)]
+struct CachedModel {
+    model: Arc<LoadedModel>,
+    lod_chains: Vec<Option<regia_render::MeshLodChain>>,
+}
+
+/// Builds a [`regia_render::MeshLodChain`] for one triangle mesh using meshoptimizer simplification
+/// (matching [`crate::asset_viewer::LOD_RATIOS`] and the cook's screen-size error thresholds).
+/// Returns `None` when the mesh has fewer than two distinct levels.
+#[must_use]
+pub fn build_mesh_lod_chain(mesh: &CpuMesh) -> Option<regia_render::MeshLodChain> {
+    if mesh.vertices.is_empty() || mesh.indices.len() < 6 {
+        return None;
+    }
+    let mut min = Vec3::splat(f32::MAX);
+    let mut max = Vec3::splat(f32::MIN);
+    for vertex in &mesh.vertices {
+        let p = Vec3::from_array(vertex.position);
+        if p.is_finite() {
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    if min.x > max.x {
+        return None;
+    }
+    let center = (min + max) * 0.5;
+    let mut radius_sq = 0.0f32;
+    for vertex in &mesh.vertices {
+        let p = Vec3::from_array(vertex.position);
+        if p.is_finite() {
+            radius_sq = radius_sq.max(p.distance_squared(center));
+        }
+    }
+    let radius = radius_sq.sqrt();
+    let diameter = radius * 2.0;
+    let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| v.position).collect();
+    let scale = meshopt::simplify_scale_decoder(&positions);
+    let mut lod_indices = vec![mesh.indices.clone()];
+    let mut errors_abs = Vec::new();
+    let mut prev = mesh.indices.clone();
+    for ratio in crate::asset_viewer::LOD_RATIOS.iter().skip(1) {
+        let target = ((mesh.indices.len() as f32 * ratio) as usize / 3 * 3).max(3);
+        let mut relative_error = 0.0f32;
+        let simplified = meshopt::simplify_decoder(
+            &prev,
+            &positions,
+            target,
+            0.01,
+            meshopt::SimplifyOptions::LockBorder,
+            Some(&mut relative_error),
+        );
+        if simplified.len() < prev.len() && simplified.len() >= 3 && simplified.len().is_multiple_of(3) {
+            let abs = if scale.is_finite() && scale > 0.0 && relative_error.is_finite() {
+                relative_error * scale
+            } else {
+                0.0
+            };
+            prev = simplified;
+            lod_indices.push(prev.clone());
+            errors_abs.push(abs);
+        } else {
+            break;
+        }
+    }
+    if lod_indices.len() < 2 {
+        return None;
+    }
+    let screens = regia_asset::thresholds_from_errors(&errors_abs, diameter);
+    let levels = lod_indices
+        .into_iter()
+        .zip(screens)
+        .map(|(indices, screen_size)| regia_render::MeshLodLevel {
+            indices: Arc::new(indices),
+            screen_size,
+        })
+        .collect();
+    Some(regia_render::MeshLodChain {
+        levels,
+        bounds_center: center.to_array(),
+        bounds_radius: radius,
+    })
+}
+
+fn lod_chains_for_model(model: &LoadedModel) -> Vec<Option<regia_render::MeshLodChain>> {
+    model
+        .parts
+        .iter()
+        .map(|part| build_mesh_lod_chain(&part.mesh))
+        .collect()
 }
 
 #[derive(Default)]
 struct LibraryInner {
-    models: HashMap<PathBuf, Cached<LoadedModel>>,
+    models: HashMap<PathBuf, Cached<CachedModel>>,
+    /// Models loaded with `keep_collision_nodes: true` (asset viewer, hull-only inspection).
+    collision_models: HashMap<PathBuf, Cached<LoadedModel>>,
     /// Models loaded in the cook's part order ([`load_gltf_model_cooked_order`]).
     cooked_order_models: HashMap<PathBuf, Cached<LoadedModel>>,
     materials: HashMap<PathBuf, Cached<CpuMaterial>>,
     /// Embedded material documents, keyed by a hash of their project root, name and text:
     /// an unchanged document returns the same `Arc`, so the resolver sees no change.
     embedded: HashMap<u64, Result<Arc<CpuMaterial>, String>>,
-    builtins: HashMap<String, Arc<LoadedModel>>,
+    builtins: HashMap<String, CachedModel>,
     default_material: Option<Arc<CpuMaterial>>,
 }
 
@@ -153,20 +248,29 @@ impl std::fmt::Debug for MeshLibrary {
     }
 }
 
-/// A file's modification time and length: a rewrite inside one timestamp quantum that changes
-/// the size still invalidates the cache.
-type FileStamp = (SystemTime, u64);
-
-fn stamp_of(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
-}
-
 impl MeshLibrary {
     fn lock(&self) -> std::sync::MutexGuard<'_, LibraryInner> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forgets the models loaded from the file at `path`, so the next resolve reads it again even
+    /// when a rewrite kept its length and landed inside one modification-time step.
+    pub(crate) fn forget_model(&self, path: &Path) {
+        let mut inner = self.lock();
+        inner.models.remove(path);
+        inner.cooked_order_models.remove(path);
+    }
+
+    /// Forgets everything loaded from files (built-ins stay). An image can be used by any model or
+    /// material, so a rewritten image drops them all.
+    pub(crate) fn forget_files(&self) {
+        let mut inner = self.lock();
+        inner.models.clear();
+        inner.cooked_order_models.clear();
+        inner.materials.clear();
+        inner.embedded.clear();
     }
 
     /// The default material (built-ins and glTF primitives without a material).
@@ -196,7 +300,7 @@ impl MeshLibrary {
         if mesh.starts_with("builtin:") || !gltf {
             return self.model(root, mesh);
         }
-        let stamp = stamp_of(&path);
+        let stamp = FileIdentity::of(&path);
         {
             let inner = self.lock();
             if let Some(cached) = inner.cooked_order_models.get(&path)
@@ -231,21 +335,31 @@ impl MeshLibrary {
     ///
     /// The file is missing, not a readable glTF, or has no triangles; or an unknown built-in.
     pub fn model(&self, root: Option<&Path>, mesh: &str) -> Result<Arc<LoadedModel>, String> {
-        if let Some(name) = mesh.strip_prefix("builtin:") {
-            let material = self.default_material();
-            let mut inner = self.lock();
-            if let Some(model) = inner.builtins.get(name) {
-                return Ok(Arc::clone(model));
-            }
-            let model = Arc::new(builtin_model(name, material)?);
-            inner.builtins.insert(name.to_string(), Arc::clone(&model));
-            return Ok(model);
+        self.model_with_lods(root, mesh).map(|(model, _)| model)
+    }
+
+    /// Loads (or returns the cached) model with [`GltfLoadOptions`]. With
+    /// `keep_collision_nodes: true`, hull-only glTF files load with empty visible `parts`,
+    /// retained `collision_parts`, and hull-derived bounds.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::model`], except retained collision hulls satisfy the triangle requirement when
+    /// `options.keep_collision_nodes` is enabled.
+    pub fn model_with_options(
+        &self,
+        root: Option<&Path>,
+        mesh: &str,
+        options: GltfLoadOptions,
+    ) -> Result<Arc<LoadedModel>, String> {
+        if !options.keep_collision_nodes || mesh.starts_with("builtin:") {
+            return self.model(root, mesh);
         }
         let path = resolve_asset_path(root, mesh);
-        let stamp = stamp_of(&path);
+        let stamp = FileIdentity::of(&path);
         {
             let inner = self.lock();
-            if let Some(cached) = inner.models.get(&path)
+            if let Some(cached) = inner.collision_models.get(&path)
                 && cached.stamp == stamp
             {
                 return cached.value.clone();
@@ -255,7 +369,65 @@ impl MeshLibrary {
         let value = if stamp.is_none() {
             Err(format!("mesh file not found: {}", path.display()))
         } else {
-            load_gltf_model(&path, &default_material).map(Arc::new)
+            load_gltf_model_with_options(&path, &default_material, &|_| true, options).map(Arc::new)
+        };
+        if let Err(err) = &value {
+            tracing::warn!(target: "regia_editor", "mesh {mesh} (collision-aware): {err}");
+        }
+        self.lock().collision_models.insert(
+            path,
+            Cached {
+                stamp,
+                value: value.clone(),
+            },
+        );
+        value
+    }
+
+    /// Loads (or returns the cached) model together with per-part generated LOD chains.
+    pub(crate) fn model_with_lods(
+        &self,
+        root: Option<&Path>,
+        mesh: &str,
+    ) -> Result<(Arc<LoadedModel>, Vec<Option<regia_render::MeshLodChain>>), String> {
+        if let Some(name) = mesh.strip_prefix("builtin:") {
+            let material = self.default_material();
+            let mut inner = self.lock();
+            if let Some(entry) = inner.builtins.get(name) {
+                return Ok((Arc::clone(&entry.model), entry.lod_chains.clone()));
+            }
+            let model = Arc::new(builtin_model(name, material)?);
+            let lod_chains = lod_chains_for_model(&model);
+            let entry = CachedModel {
+                model: Arc::clone(&model),
+                lod_chains: lod_chains.clone(),
+            };
+            inner.builtins.insert(name.to_string(), entry);
+            return Ok((model, lod_chains));
+        }
+        let path = resolve_asset_path(root, mesh);
+        let stamp = FileIdentity::of(&path);
+        {
+            let inner = self.lock();
+            if let Some(cached) = inner.models.get(&path)
+                && cached.stamp == stamp
+            {
+                return cached
+                    .value
+                    .as_ref()
+                    .map(|entry| (Arc::clone(&entry.model), entry.lod_chains.clone()))
+                    .map_err(Clone::clone);
+            }
+        }
+        let default_material = self.default_material();
+        let value = if stamp.is_none() {
+            Err(format!("mesh file not found: {}", path.display()))
+        } else {
+            load_gltf_model(&path, &default_material).map(|loaded| {
+                let model = Arc::new(loaded);
+                let lod_chains = lod_chains_for_model(&model);
+                Arc::new(CachedModel { model, lod_chains })
+            })
         };
         if let Err(err) = &value {
             tracing::warn!(target: "regia_editor", "mesh {mesh}: {err}");
@@ -267,7 +439,7 @@ impl MeshLibrary {
                 value: value.clone(),
             },
         );
-        value
+        value.map(|entry| (Arc::clone(&entry.model), entry.lod_chains.clone()))
     }
 
     /// Loads (or returns the cached) material for an embedded document (see
@@ -312,7 +484,7 @@ impl MeshLibrary {
     /// The file is missing, does not parse, or (graphs) does not compile.
     pub fn material(&self, root: Option<&Path>, material: &str) -> Result<Arc<CpuMaterial>, String> {
         let path = resolve_asset_path(root, material);
-        let stamp = stamp_of(&path);
+        let stamp = FileIdentity::of(&path);
         {
             let inner = self.lock();
             if let Some(cached) = inner.materials.get(&path)
@@ -505,6 +677,7 @@ pub fn register_level_types(world: &mut World) {
     registry.register::<regia_render::RenderTarget>();
     registry.register::<regia_render::ClearMode>();
     registry.register::<regia_render::DirectionalLight>();
+    registry.register::<regia_terrain::WaterBody>();
     registry.register::<regia_render::PointLight>();
     registry.register::<regia_render::SpotLight>();
     registry.register::<regia_render::LightSourceSize>();
@@ -515,13 +688,19 @@ pub fn register_level_types(world: &mut World) {
     registry.register::<regia_render::TubeLight>();
     // A baked level keeps its lightmap receivers (ADR-2313).
     registry.register::<regia_render::lightmap::LightmapReceiver>();
+    // How weathered a placed mesh is (ADR-16670).
+    registry.register::<regia_render::Weathering>();
     // Local reflection captures are level content (ADR-2860).
     registry.register::<regia_render::LocalCapture>();
+    // A level keeps its objects' motion blur limits (ADR-16999).
+    registry.register::<regia_render::ObjectMotionBlur>();
+    registry.register::<regia_render::MotionBlurScope>();
     registry.register::<regia_vfx::StaticDecal>();
     registry.register::<regia_audio::AudioEmitter>();
     registry.register::<regia_framework::cloth::ClothSimSource>();
     registry.register::<regia_framework::cloth::SoftSimSource>();
     registry.register::<regia_framework::cloth::ClothBodyProxy>();
+    registry.register::<regia_framework::cloth::garment::GarmentSimSource>();
     registry.register::<regia_framework::functional::FunctionalTest>();
     registry.register::<regia_framework::functional::TestBodyRef>();
     registry.register::<regia_framework::functional::Verdict>();
@@ -609,10 +788,20 @@ pub fn resolve_mesh_sources(world: &mut World) -> usize {
             && world
                 .get::<regia_scene::prelude::EntityGuid>(*entity)
                 .is_some_and(|guid| keyed.contains(&guid.0));
-        let model = if cooked_order {
-            library.model_cooked_order(root.as_deref(), &source.mesh)
+        let is_lightmap_receiver = cooked_order
+            || world
+                .get::<regia_render::lightmap::LightmapReceiver>(*entity)
+                .is_some();
+        let (model, lod_chains) = if cooked_order {
+            (
+                library.model_cooked_order(root.as_deref(), &source.mesh),
+                Vec::new(),
+            )
         } else {
-            library.model(root.as_deref(), &source.mesh)
+            match library.model_with_lods(root.as_deref(), &source.mesh) {
+                Ok((loaded, chains)) => (Ok(loaded), chains),
+                Err(err) => (Err(err), Vec::new()),
+            }
         };
         let material = if source.material.is_empty() {
             None
@@ -689,6 +878,9 @@ pub fn resolve_mesh_sources(world: &mut World) -> usize {
                         part.material_name.clone()
                     }),
                 ));
+                if !is_lightmap_receiver && let Some(Some(chain)) = lod_chains.get(index) {
+                    spawned.insert(chain.clone());
+                }
                 if let Some(global) = global {
                     spawned.insert(global);
                 }
@@ -1327,6 +1519,85 @@ impl GltfSource {
     }
 }
 
+/// Where one baked copy of a glTF primitive sits in a merged part's vertices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrimitiveCopy {
+    /// Index of the glTF mesh.
+    pub(crate) mesh: usize,
+    /// Index of the primitive in that mesh.
+    pub(crate) primitive: usize,
+    /// First vertex of the copy in the part.
+    pub(crate) start: usize,
+    /// The primitive's vertex count.
+    pub(crate) count: usize,
+}
+
+/// The primitives merged into one part of [`load_gltf_model`]'s result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartLayout {
+    /// The part's glTF material index.
+    pub(crate) material: Option<usize>,
+    /// Its primitive copies in vertex order.
+    pub(crate) copies: Vec<PrimitiveCopy>,
+}
+
+impl PartLayout {
+    /// How many vertices the part has.
+    pub(crate) fn vertex_count(&self) -> usize {
+        self.copies.last().map_or(0, |copy| copy.start + copy.count)
+    }
+}
+
+impl GltfSource {
+    /// Which primitive every vertex of [`load_gltf_model`]'s parts comes from: the same walk, the
+    /// same material grouping and the same skipped primitives, without baking the vertices.
+    pub(crate) fn part_layouts(&self) -> Result<Vec<PartLayout>, String> {
+        let mut groups: BTreeMap<Option<usize>, Vec<PrimitiveCopy>> = BTreeMap::new();
+        self.walk(&|_| true, GltfLoadOptions::default(), |visit| {
+            let Some(mesh) = visit.node.mesh().filter(|_| visit.kept) else {
+                return;
+            };
+            let (copies, _) = self
+                .opened
+                .load_data
+                .baked_worlds(visit.node.index(), visit.world);
+            for primitive in mesh.primitives() {
+                if primitive.mode() != gltf::mesh::Mode::Triangles {
+                    continue;
+                }
+                let Some(data) = read_primitive(&primitive, &self.opened.buffers, false) else {
+                    continue;
+                };
+                let count = data.positions.len();
+                let drawable = data
+                    .indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .any(|tri| tri.iter().all(|&i| (i as usize) < count));
+                if !drawable {
+                    continue;
+                }
+                let group = groups.entry(primitive.material().index()).or_default();
+                for _ in &copies {
+                    let start = group.last().map_or(0, |copy| copy.start + copy.count);
+                    group.push(PrimitiveCopy {
+                        mesh: mesh.index(),
+                        primitive: primitive.index(),
+                        start,
+                        count,
+                    });
+                }
+            }
+        })?;
+        Ok(groups
+            .into_iter()
+            .filter(|(_, copies)| !copies.is_empty())
+            .map(|(material, copies)| PartLayout { material, copies })
+            .collect())
+    }
+}
+
 /// Appends one primitive baked at `world` to a vertex/index buffer: positions and tangents through
 /// `world`, normals through its inverse transpose, and a mirroring transform (negative determinant)
 /// flips the winding back. Triangles with an index past the primitive's vertex count are skipped;
@@ -1642,6 +1913,8 @@ pub(crate) fn gltf_lab_material(
     let maps = AuthoredSurfaceMaps {
         thin_film_coverage: film.and_then(|f| image(&f.factor_map)),
         thin_film_thickness: film.and_then(|f| image(&f.thickness_map)),
+        weathering_mask: asset.weathering.as_ref().and_then(|w| image(&w.mask)),
+        bent_normal: image(&asset.bent_normal_map),
         ..AuthoredSurfaceMaps::default()
     };
     LabMaterial::from_authored_resolved(name, &asset, base, maps)
@@ -1683,7 +1956,7 @@ pub(crate) fn gltf_image_rgba(data: &gltf::image::Data) -> Option<LabTexture> {
 ///
 /// The file cannot be read or decoded.
 pub fn load_texture_file(path: &Path) -> Result<LabTexture, String> {
-    let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let bytes = regia_agent::confined_fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
     let decoded = image::load_from_memory(&bytes)
         .map_err(|err| format!("{}: {err}", path.display()))?
         .to_rgba8();
@@ -1716,7 +1989,7 @@ pub fn load_material_file(root: Option<&Path>, path: &Path) -> Result<CpuMateria
     // Dispatch on the lowered name: a file saved as `rock.MATERIAL.RON` opens fine on a
     // case-insensitive filesystem and is still a material.
     let lower = name.to_ascii_lowercase();
-    let bytes = std::fs::read(path).map_err(|err| format!("{name}: {err}"))?;
+    let bytes = regia_agent::confined_fs::read(path).map_err(|err| format!("{name}: {err}"))?;
     if lower.ends_with(".material.ron") {
         return standard_material(root, &name, &bytes);
     }
@@ -1729,7 +2002,7 @@ pub fn load_material_file(root: Option<&Path>, path: &Path) -> Result<CpuMateria
         let instance =
             regia_matgraph::MaterialInstance::from_ron(&text).map_err(|err| format!("{name}: {err}"))?;
         let parent_path = resolve_relative(root, path, &instance.parent);
-        let parent_text = std::fs::read_to_string(&parent_path)
+        let parent_text = regia_agent::confined_fs::read_to_string(&parent_path)
             .map_err(|err| format!("{}: {err}", parent_path.display()))?;
         let graph = regia_matgraph::MaterialGraph::from_ron(&parent_text)
             .map_err(|err| format!("{}: {err}", parent_path.display()))?;
@@ -1738,6 +2011,86 @@ pub fn load_material_file(root: Option<&Path>, path: &Path) -> Result<CpuMateria
     Err(format!(
         "{name}: not a material (.material.ron, .matgraph.ron, .matinst.ron)"
     ))
+}
+
+/// Loads a material height slot from disk, keeping 16-bit sources in [`regia_render::LabHeight16`]
+/// and 8-bit sources in [`LabTexture`] (ADR-15974).
+fn slot_height_map(
+    root: Option<&Path>,
+    slot: &Option<TextureSlot>,
+) -> (Option<LabTexture>, Option<regia_render::LabHeight16>) {
+    let Some(TextureSlot::Path(path)) = slot else {
+        return (None, None);
+    };
+    let full = resolve_asset_path(root, path);
+    let Ok(bytes) = std::fs::read(&full) else {
+        tracing::warn!(target: "regia_editor", "texture {path}: unreadable");
+        return (None, None);
+    };
+    let Ok(decoded) = image::load_from_memory(&bytes) else {
+        tracing::warn!(target: "regia_editor", "texture {path}: decode failed");
+        return (None, None);
+    };
+    match decoded {
+        image::DynamicImage::ImageLuma16(buf) => {
+            let (width, height) = buf.dimensions();
+            (
+                None,
+                Some(regia_render::LabHeight16 {
+                    width,
+                    height,
+                    samples: buf.into_raw(),
+                }),
+            )
+        }
+        image::DynamicImage::ImageLumaA16(buf) => {
+            let (width, height) = buf.dimensions();
+            let samples = buf.pixels().map(|p| p.0[0]).collect();
+            (
+                None,
+                Some(regia_render::LabHeight16 {
+                    width,
+                    height,
+                    samples,
+                }),
+            )
+        }
+        image::DynamicImage::ImageRgb16(buf) => {
+            let (width, height) = buf.dimensions();
+            let samples = buf.pixels().map(|p| p.0[0]).collect();
+            (
+                None,
+                Some(regia_render::LabHeight16 {
+                    width,
+                    height,
+                    samples,
+                }),
+            )
+        }
+        image::DynamicImage::ImageRgba16(buf) => {
+            let (width, height) = buf.dimensions();
+            let samples = buf.pixels().map(|p| p.0[0]).collect();
+            (
+                None,
+                Some(regia_render::LabHeight16 {
+                    width,
+                    height,
+                    samples,
+                }),
+            )
+        }
+        other => {
+            let rgba = other.to_rgba8();
+            (
+                Some(LabTexture {
+                    width: rgba.width(),
+                    height: rgba.height(),
+                    rgba: rgba.into_raw(),
+                }),
+                None,
+            )
+        }
+    }
 }
 
 /// A standard PBR material from `.material.ron` bytes; its texture slots resolve against the
@@ -1751,9 +2104,27 @@ fn standard_material(root: Option<&Path>, name: &str, bytes: &[u8]) -> Result<Cp
         emissive: slot_texture(root, &asset.base.emissive_map),
     };
     let film = asset.thin_film.as_ref();
+    let (height_map, height_map_16) = asset
+        .hard_surface
+        .as_ref()
+        .and_then(|hs| hs.parallax.as_ref())
+        .map_or((None, None), |pom| slot_height_map(root, &pom.height_map));
+    let curvature_map = asset
+        .hard_surface
+        .as_ref()
+        .and_then(|hs| hs.edge_wear.as_ref())
+        .and_then(|wear| slot_texture(root, &wear.curvature_map));
     let maps = AuthoredSurfaceMaps {
+        height_map,
+        height_map_16,
+        curvature_map,
         thin_film_coverage: film.and_then(|f| slot_texture(root, &f.factor_map)),
         thin_film_thickness: film.and_then(|f| slot_texture(root, &f.thickness_map)),
+        weathering_mask: asset
+            .weathering
+            .as_ref()
+            .and_then(|w| slot_texture(root, &w.mask)),
+        bent_normal: slot_texture(root, &asset.bent_normal_map),
         ..AuthoredSurfaceMaps::default()
     };
     Ok(LabMaterial::from_authored_resolved(name, &asset, base, maps))
@@ -1879,6 +2250,7 @@ mod tests {
             "regia_framework::cloth::SoftSimSource",
             "regia_framework::cloth::ClothBodyProxy",
             "regia_framework::cloth::ProxyShape",
+            "regia_framework::cloth::garment::GarmentSimSource",
         ] {
             assert!(registry.get_with_type_path(path).is_some(), "{path}");
         }
@@ -2109,13 +2481,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("regia-stamp-{n}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("m.gltf");
-        assert_eq!(stamp_of(&path), None, "a missing file has no stamp");
+        assert_eq!(FileIdentity::of(&path), None, "a missing file has no stamp");
         std::fs::write(&path, "{}").expect("write");
-        let before = stamp_of(&path).expect("stamp");
+        let before = FileIdentity::of(&path).expect("stamp");
         std::fs::write(&path, "{ }").expect("rewrite");
-        let after = stamp_of(&path).expect("stamp");
+        let after = FileIdentity::of(&path).expect("stamp");
         assert_ne!(before, after, "a longer rewrite never compares equal");
-        assert_eq!(after.1, 3);
+        assert_eq!(after.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

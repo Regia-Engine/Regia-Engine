@@ -75,6 +75,7 @@ mod exr_file;
 mod plan;
 // A job's product: frames from the product viewer's raster renderer (ADR-2757).
 mod product;
+#[cfg(test)]
 mod shape;
 mod shutter;
 mod sink;
@@ -93,17 +94,18 @@ use crate::protocol::{self, RpcError};
 use accumulate::{Accumulator, Depth};
 pub use audio::{RenderOutFileSync, SyncFile};
 pub use board::{BOARD_ANSWER_AFTER, RenderOutBoard};
-pub(crate) use plan::resolve_under_roots;
-use plan::{Request, downsample, fnv1a, fold_hash, warmup_size};
-pub(crate) use shape::param_shape;
+pub(crate) use plan::{MAX_FRAMES, Request, confine_out_dir, resolve_under_roots};
+use plan::{downsample, fnv1a, fold_hash, warmup_size};
 use sink::Sink;
-pub(crate) use takes::{drive_job_sequences, drive_job_shots, out_job};
+pub(crate) use takes::{
+    Rate, drive_job_sequences, drive_job_shots, frame_at, out_job, out_job_with, output_params,
+};
 use writer::FrameData;
 
 /// The directory a relative `out` is joined to: the asset server's project root; in an app without
 /// one (a headless host such as the showcase, a test app), the project directory the agent was
 /// given (`AgentSettings::project_dir`); else the working directory (ADR-1561).
-fn out_root(world: &World) -> Option<std::path::PathBuf> {
+pub(crate) fn out_root(world: &World) -> Option<std::path::PathBuf> {
     world
         .get_resource::<regia_asset::AssetServer>()
         .map(|s| s.project_root().to_path_buf())
@@ -218,6 +220,8 @@ struct Job {
     sim_ns: u64,
     /// The tick an armed replay started from on frame 0 (`replay.play { start: "render_out" }`).
     replay_from: Option<u32>,
+    /// The job started an armed input recording (`demo.play { start: "render_out" }`), so its end stops it.
+    demo_started: bool,
     /// The product the job renders instead of the world (ADR-2757).
     product: Option<product::ProductRun>,
     /// The WAV mixdown and stems (`audio`, ADR-1520).
@@ -487,6 +491,8 @@ pub(crate) struct PendingTakes {
     shots: Option<regia_framework::shots::ShotSequence>,
     /// The sequence player the job's binding table creates (ADR-1880).
     player: Option<takes::JobPlayer>,
+    /// The camera and the exposure the job holds for its run (ADR-17263).
+    view: takes::JobView,
     /// The product the job renders instead of the world, and its player (ADR-2757).
     product: Option<(product::ProductRun, product::ProductRig)>,
 }
@@ -700,19 +706,21 @@ fn start_request(
     saved.effects_start = Some(effects_start);
     camera_state::restart_idle_seeds(world);
     // The take outputs live under the confined `out`; the shot player plays the job's list.
-    let (mut take_run, job_player, product) = match pending {
+    let (mut take_run, job_player, job_view, product) = match pending {
         Some(pending) => (
             Some(takes::TakeRun::new(pending.plan, &request, pending.shots)),
             pending.player,
+            pending.view,
             pending.product,
         ),
-        None => (None, None, None),
+        None => (None, None, takes::JobView::default(), None),
     };
     let product = product.map(|(run, rig)| {
         world.insert_non_send(rig);
         run
     });
     if let Some(run) = take_run.as_mut() {
+        takes::begin_view(world, run, job_view);
         takes::begin_shots(world, run);
         takes::spawn_job_player(world, run, job_player);
         // A product job leaves the world's sequence players alone.
@@ -757,6 +765,7 @@ fn start_request(
         deep_target: None,
         sim_ns: 0,
         replay_from: None,
+        demo_started: false,
         audio: audio_out,
         aov: aov_pass::AovState::default(),
         hdr_sum: None,
@@ -1105,7 +1114,10 @@ fn publish_step(world: &World, job: &Job) -> board::BusyGuard {
         .map_or_else(
             || crate::safety::AgentPermissions::default().allows(read),
             |p| p.allows(read),
-        );
+        )
+        && world
+            .get_resource::<crate::seat::ProjectSeat>()
+            .is_none_or(|project| project.seat != crate::seat::Seat::Off);
     board.enter(job.id, running_answer(world, job), &job.hashes, read_allowed);
     board::BusyGuard(Some(board))
 }
@@ -1274,6 +1286,7 @@ fn enter_rendering(world: &mut World, job: &mut Job) {
         }
     }
     job.replay_from = crate::replay::start_armed_replay(world, std::time::Duration::from_nanos(pre));
+    job.demo_started = crate::demo::start_armed_demo(world).is_some();
     if let Some(out) = job.audio.as_ref() {
         out.release_ambience(world);
     }
@@ -1761,8 +1774,12 @@ fn begin_close(world: &mut World, mut job: Job, status: Status) {
     let mut take_run = job.takes.take();
     if let Some(run) = take_run.as_mut() {
         takes::end_shots(world, run);
+        takes::end_view(world, run);
         takes::end_job_player(world, run);
         takes::release_sequence_audio(world);
+    }
+    if job.demo_started {
+        crate::demo::stop_armed_demo(world);
     }
     world.insert_resource(job.saved.strategy);
     {
@@ -2295,7 +2312,25 @@ mod tests {
         assert_eq!(done["status"], json!("failed"), "{done}");
         assert!(done["error"].as_str().is_some_and(|e| e.contains("disk gone")));
         assert!(!wav.exists(), "an unsynced file never takes its final name");
-        assert!(dir.join("take_audio.wav.part").exists());
+        let parts: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "part"))
+            .collect();
+        assert_eq!(parts.len(), 2, "both the mix and Master stem stay unpublished");
+        for prefix in ["take_audio.wav.", "take_audio_Master.wav."] {
+            let part = parts
+                .iter()
+                .find(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+                })
+                .expect("owned WAV temporary");
+            let bytes = std::fs::read(part).expect("unsynced WAV");
+            assert!(bytes.len() > 44);
+            assert_eq!(&bytes[..4], b"RIFF");
+            assert_eq!(&bytes[8..12], b"WAVE");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2469,6 +2504,7 @@ mod tests {
             deep_target: None,
             sim_ns: 0,
             replay_from: None,
+            demo_started: false,
             audio: None,
             aov: aov_pass::AovState::default(),
             hdr_sum: None,

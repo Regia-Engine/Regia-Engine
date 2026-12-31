@@ -16,6 +16,8 @@ pub mod gi_error;
 pub mod gi_scenes;
 pub mod golden;
 pub mod hwrt;
+// The shared table of path escapes for confinement tests (ADR-16773).
+pub mod path_escapes;
 pub mod process;
 pub mod replay_soak;
 pub mod repro;
@@ -33,12 +35,14 @@ pub mod device_pools;
 // One test at a time on the process's one headless device (ADR-7483).
 pub mod serial_gpu;
 
-pub use temp::{TempDir, unique_temp_dir, write_atomic};
+pub use temp::{TempDir, drive_seat, unique_drive_project, unique_temp_dir, write_atomic};
 // Book tutorial pages as doc tests: their `sh` fence steps, read at run time (ADR-9810).
 pub mod tutorial;
 // The deterministic golden harness, re-exported from the lockstep kit (ADR-8046, plan row F-02).
 pub mod det_golden;
 // Internal records the public export leaves out: read them, or skip in a public export (ADR-11157).
 pub mod internal_files;
+// Leak check for shared output: this machine's paths and names, and anything path-shaped (ADR-16768).
+pub mod no_path_canary;
 pub mod replay_fixtures;
 pub use replay_fixtures::replay_fixture_path;

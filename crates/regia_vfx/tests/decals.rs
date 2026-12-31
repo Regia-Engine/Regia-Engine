@@ -726,6 +726,7 @@ fn frame_hook_masks_characters_fades_grazing_and_roughness() {
     let camera = VfxCamera {
         eye: Vec3::from_array(eye),
         target: Vec3::from_array(look),
+        up: Vec3::Y,
         fov_y: fov,
         near: 0.1,
         far: 40.0,
@@ -864,6 +865,7 @@ fn frame_hook_masks_characters_fades_grazing_and_roughness() {
     let spec_camera = VfxCamera {
         eye: Vec3::from_array(spec_eye),
         target: Vec3::ZERO,
+        up: Vec3::Y,
         fov_y: 0.7,
         near: 0.1,
         far: 40.0,
@@ -1561,6 +1563,7 @@ impl PieceRig {
             VfxCamera {
                 eye: Vec3::from_array(self.piece.eye),
                 target: Vec3::from_array(self.piece.look),
+                up: Vec3::Y,
                 fov_y: 0.8,
                 near: 0.08,
                 far: 180.0,
@@ -2001,6 +2004,7 @@ fn frame_hook_terrain_slope_writes_receiver_normal() {
     let camera = VfxCamera {
         eye: Vec3::from_array(eye),
         target: Vec3::from_array(look),
+        up: Vec3::Y,
         fov_y: fov,
         near: 0.1,
         far: 80.0,
@@ -2087,6 +2091,7 @@ fn decal_glint_follows_the_frame_sun() {
     let camera = VfxCamera {
         eye: Vec3::from_array(eye),
         target: Vec3::ZERO,
+        up: Vec3::Y,
         fov_y: fov,
         near: 0.1,
         far: 40.0,

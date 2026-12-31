@@ -13,23 +13,60 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const SHADERS: [(&str, &str); 5] = [
+const SHADERS: [(&str, &str); 13] = [
     ("terrain.wgsl", include_str!("../src/gpu/terrain.wgsl")),
     ("vt.wgsl", include_str!("../src/gpu/vt.wgsl")),
     ("scatter.wgsl", include_str!("../src/gpu/scatter.wgsl")),
     ("water.wgsl", include_str!("../src/gpu/water.wgsl")),
     ("sky.wgsl", include_str!("../src/gpu/sky.wgsl")),
+    ("horizon_draw.wgsl", include_str!("../src/gpu/horizon_draw.wgsl")),
+    ("horizon_bake.wgsl", include_str!("../src/gpu/horizon_bake.wgsl")),
+    ("sand_wet.wgsl", include_str!("../src/gpu/sand_wet.wgsl")),
+    ("wave_wet.wgsl", include_str!("../src/gpu/wave_wet.wgsl")),
+    ("sand_slump.wgsl", include_str!("../src/gpu/sand_slump.wgsl")),
+    (
+        "shallow_water.wgsl",
+        include_str!("../src/shallow_water/shallow_water.wgsl"),
+    ),
+    (
+        "shallow_map.wgsl",
+        include_str!("../src/shallow_water/shallow_map.wgsl"),
+    ),
+    (
+        "sediment.wgsl",
+        include_str!("../src/shallow_water/sediment.wgsl"),
+    ),
 ];
+
+/// The water bodies' shader with the shallow-water window's drawing composed in.
+fn flowing_modules() -> Vec<(&'static str, String)> {
+    let source = regia_terrain::shallow_water::flowing_source(regia_terrain::water_body::gpu::SHADER);
+    match source {
+        Ok(source) => vec![("water_body.wgsl (flowing)", source)],
+        Err(missing) => panic!("{missing}"),
+    }
+}
 
 /// The composed impostor modules (cull; draw over both terrain variants).
 fn impostor_modules() -> Vec<(&'static str, String)> {
-    use regia_terrain::gpu::impostor::{cull_source, draw_source};
+    use regia_terrain::gpu::impostor::{cull_source, draw_source, weather_draw_source};
     vec![
         ("impostor_cull.wgsl", cull_source()),
         ("impostor.wgsl", draw_source(SHADERS[0].1)),
         (
             "impostor.wgsl (hw height)",
             draw_source(&regia_terrain::gpu::hw_height_source()),
+        ),
+        // What a dry frame compiles (spec 99 § 6.4): the terrain's weather stripped too.
+        (
+            "impostor.wgsl (dry)",
+            draw_source(&regia_terrain::gpu::without_surface_weather(SHADERS[0].1)),
+        ),
+        // The surface-weather variant of a wet, snowy or rainy frame.
+        ("impostor.wgsl (weather)", weather_draw_source(SHADERS[0].1)),
+        (
+            "impostor.wgsl (weather, hw height)",
+            weather_draw_source(&regia_terrain::gpu::hw_height_source()),
         ),
     ]
 }
@@ -78,7 +115,7 @@ fn lights_modules() -> Vec<(&'static str, String)> {
 /// (`regia_render::ddgi_shading_wgsl`) has struct function locals and a dynamic vector index
 /// (`ddgi_cube_dir`) the ADR-026 / Mali rules below would flag; it is the engine's code.
 fn shared_modules() -> Vec<(&'static str, String)> {
-    use regia_terrain::gpu::{shared_source, without_cost_views, without_ground_look};
+    use regia_terrain::gpu::{shared_source, without_cost_views, without_grass_far, without_ground_look};
     vec![
         ("terrain.wgsl (shared)", shared_source(false, true)),
         ("terrain.wgsl (shared, hw height)", shared_source(true, true)),
@@ -99,6 +136,13 @@ fn shared_modules() -> Vec<(&'static str, String)> {
         (
             "terrain.wgsl (shared, hw height, no ground look, no cost views)",
             without_cost_views(&without_ground_look(&shared_source(true, true))),
+        ),
+        // ... and with no far field tint on the ground (ADR-16655).
+        (
+            "terrain.wgsl (shared, no ground look, no cost views, no far field)",
+            without_grass_far(&without_cost_views(&without_ground_look(&shared_source(
+                false, true,
+            )))),
         ),
     ]
 }
@@ -271,7 +315,7 @@ fn terrain_shaders_have_no_aggregate_function_locals() {
     let mut problems = Vec::new();
     let hw = regia_terrain::gpu::hw_height_source();
     let impostors: Vec<_> = impostor_modules().into_iter().chain(grass_modules()).collect();
-    let shared = lights_modules();
+    let shared: Vec<_> = lights_modules().into_iter().chain(flowing_modules()).collect();
     for (name, source) in SHADERS
         .into_iter()
         .chain([("terrain.wgsl (hw height)", hw.as_str())])
@@ -302,7 +346,11 @@ fn terrain_shaders_pass_spirv_val() {
         .into_iter()
         .chain(grass_modules().into_iter().take(1))
         .collect();
-    let shared: Vec<_> = lights_modules().into_iter().chain(shared_modules()).collect();
+    let shared: Vec<_> = lights_modules()
+        .into_iter()
+        .chain(shared_modules())
+        .chain(flowing_modules())
+        .collect();
     for (name, source) in SHADERS
         .into_iter()
         .chain([("terrain.wgsl (hw height)", hw.as_str())])

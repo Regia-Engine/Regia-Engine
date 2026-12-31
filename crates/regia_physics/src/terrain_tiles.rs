@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rapier3d::geometry::ColliderHandle as RapierColliderHandle;
 use regia_core::math::Vec3;
+use regia_core::math::det::quat_rotate;
 use regia_ecs::prelude::*;
 use regia_scene::level::{LevelId, LevelMember};
 use regia_scene::stream_grid::CellCoord;
@@ -40,7 +41,7 @@ use regia_scene::streaming::{
 };
 use tracing::instrument;
 
-use crate::components::{Collider, ColliderShape, RigidBodyHandle};
+use crate::components::{BodyHandle, Collider, ColliderShape};
 use crate::convert::from_rapier_vec3;
 use crate::layers::PhysicsLayers;
 use crate::world::PhysicsWorld;
@@ -291,7 +292,7 @@ type TiledTerrain = (
     Entity,
     Ref<'static, Collider>,
     &'static TerrainTileCollision,
-    Option<&'static RigidBodyHandle>,
+    Option<&'static BodyHandle>,
     Option<&'static LevelMember>,
     Option<Ref<'static, TerrainLayerColliders>>,
 );
@@ -300,7 +301,7 @@ type TiledTerrain = (
 type UntiledTerrain = (
     Entity,
     Ref<'static, Collider>,
-    Option<&'static RigidBodyHandle>,
+    Option<&'static BodyHandle>,
     Ref<'static, TerrainLayerColliders>,
 );
 
@@ -374,7 +375,7 @@ fn tile_watch_holds(
         if rt.settings != *settings {
             return false;
         }
-        let Some(handle) = body.map(RigidBodyHandle::to_handle) else {
+        let Some(handle) = body.map(|handle| handle.to_handle()) else {
             return false;
         };
         let Some(rb) = physics.bodies.get(handle) else {
@@ -505,7 +506,7 @@ pub(crate) fn step_terrain_tiles(
         else {
             continue;
         };
-        let Some(body) = body.map(RigidBodyHandle::to_handle) else {
+        let Some(body) = body.map(|handle| handle.to_handle()) else {
             continue;
         };
         let Some(tiling) = Tiling::new(*nx, *nz, scale.to_array(), settings.tile_m) else {
@@ -865,7 +866,7 @@ fn build_tile(
     let tile = Collider {
         shape,
         offset: Transform {
-            translation: collider.offset.translation + collider.offset.rotation * center,
+            translation: collider.offset.translation + quat_rotate(collider.offset.rotation, center),
             ..collider.offset
         },
         sensor: collider.sensor,
@@ -895,7 +896,7 @@ fn build_tile(
     // A hit on a tile is a hit on the terrain.
     collider_entities.insert(handle, entity);
     if tile.effective_role() == Some(crate::components::ColliderRole::QueryOnly) {
-        let category = layers.interaction_groups(&tile.layer).memberships.bits();
+        let category = layers.interaction_groups(&tile.layer).memberships;
         query_only.insert(handle, category);
     }
     Some(handle)
@@ -998,7 +999,7 @@ fn step_untiled_pieces(
                  (entity, collider, body, pieces): &(
         Entity,
         Ref<'_, Collider>,
-        Option<&RigidBodyHandle>,
+        Option<&BodyHandle>,
         Ref<'_, TerrainLayerColliders>,
     )| {
         match (state.get(entity), body.map(|b| b.to_handle())) {
@@ -1014,7 +1015,7 @@ fn step_untiled_pieces(
     let mut rows: Vec<_> = untiled.iter().filter(|row| fresh(state, row)).collect();
     rows.sort_unstable_by_key(|row| row.0);
     for (entity, collider, body, pieces) in rows {
-        let body = body.map(RigidBodyHandle::to_handle);
+        let body = body.map(|handle| handle.to_handle());
         if let Some(rt) = state.remove(&entity) {
             for handle in rt.handles {
                 remove_tile(physics, handle);
@@ -1077,7 +1078,7 @@ fn build_piece(
     let handle = colliders.insert_with_parent(builder.build(), body, bodies);
     collider_entities.insert(handle, entity);
     if piece.effective_role() == Some(crate::components::ColliderRole::QueryOnly) {
-        let category = layers.interaction_groups(&piece.layer).memberships.bits();
+        let category = layers.interaction_groups(&piece.layer).memberships;
         query_only.insert(handle, category);
     }
     Some(handle)
@@ -1712,11 +1713,7 @@ mod tests {
             )
         };
         let body_colliders = |app: &App| {
-            let handle = app
-                .world()
-                .get::<RigidBodyHandle>(terrain)
-                .expect("body")
-                .to_handle();
+            let handle = app.world().get::<BodyHandle>(terrain).expect("body").to_handle();
             let world = app.world().resource::<PhysicsWorld>();
             world.bodies.get(handle).expect("rapier body").colliders().len()
         };

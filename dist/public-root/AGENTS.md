@@ -100,9 +100,9 @@ Create the projects folder if it does not exist, then the project:
   point the user at `book/user-guide/quick-start.md`.
 - `net-game`: warm the build **(Consent · warm_build)**, saying it compiles the game crates first:
   plain `cargo build` in the project (its default members are the game and the client; it has no
-  launcher crate, so `regia run` does not apply). Start the server and a client with the
-  `cargo run -p <snake_case name>_server` and `_client` lines of its `README.md`, then open the
-  editor with `regia editor`.
+  launcher crate, and `regia run` starts the client). Start the server with the
+  `cargo run -p <snake_case name>_server` line of its `README.md`, then a client with `regia run`,
+  then open the editor with `regia editor`.
 - `blank`, `first_person`, `third_person`, `top_down` (the templates with a launcher crate): warm
   the build **(Consent · warm_build)**, saying it compiles the game crates first:
   `cargo build -p <snake_case name>_launcher` in the project. Run it once with `regia run`, then
@@ -132,6 +132,8 @@ Switch by adding or removing the project's `regia` MCP entry; the project's `.re
 decide what the protocol may change.
 
 ## Everyday commands
+
+Read `project.brief` before changing a project.
 
 | Command | Does |
 |---|---|

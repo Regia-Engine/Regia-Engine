@@ -448,6 +448,9 @@ impl RagdollProfile {
             if !(bone.mass.is_finite() && bone.mass > 0.0) {
                 return Err(bad("mass must be a positive number"));
             }
+            if bone.length.is_some_and(|l| !l.is_finite()) {
+                return Err(bad("length must be a finite number"));
+            }
             let shape = match bone.shape {
                 RagdollShapeFile::Capsule => RagdollShape::Capsule,
                 RagdollShapeFile::Sphere => RagdollShape::Sphere,
@@ -1180,5 +1183,24 @@ mod tests {
             ],
             ["capsule", "sphere", "box"]
         );
+    }
+
+    /// An infinite length would reach the collider's size and offset. Zero and negative ones load as
+    /// before: the body shapes floor them.
+    #[test]
+    fn a_bone_length_that_is_not_finite_is_refused() {
+        let load = |length: &str| {
+            RagdollProfile::from_ron(&format!(
+                "(format_version: 2, forward: (0.0, 0.0, -1.0), \
+                 bones: [(joint: \"hips\", radius: 0.1, mass: 1.0, length: {length}, limits: None)])"
+            ))
+        };
+        for length in ["Some(inf)", "Some(-inf)", "Some(NaN)"] {
+            let error = load(length).expect_err(length);
+            assert_eq!(error.code(), "ragdoll_bad_bone", "{length}");
+        }
+        for length in ["None", "Some(0.35)", "Some(0.0)"] {
+            assert!(load(length).is_ok(), "{length}");
+        }
     }
 }

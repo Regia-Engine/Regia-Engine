@@ -150,8 +150,9 @@ of those lights; a shorter list is what a Deck profile will warn about. See
 The terrain is a single surface drawn with its back faces culled, so a camera below it (in a
 cave under a mouth) sees through it to the sky. `TerrainSharedDraw::set_underside(Some(&mask))`
 draws the underside of the cells the mask covers: the same CDLOD nodes again, front faces culled,
-in the terrain's material, into the depth, color and velocity passes. Call it after
-`update_heights` with a `HolesMask` of the cave's roof cells (any shape kind):
+in the terrain's material, into the depth, color, velocity, decal-receiver, and local-light shadow
+passes. Call it after `update_heights` with a `HolesMask` of the cave's roof cells (any shape
+kind):
 
 ```rust,wrap
 # use regia_terrain::{HoleShape, HolesMask, TerrainSharedDraw};
@@ -180,12 +181,20 @@ request.
 - **Lighting:** the normal is flipped. The sun, the sky ambient, the sky body's planet-shine and
   the sun's specular are zero (no sunlight from below); local lights, extra lights and the GI
   probes light it. A roof with no lights under it is black.
-- **Shadows:** the terrain casts its sun shadow as before. The underside adds no shadow
-  caster, so it does not shadow the local lights below the roof.
-- **Not drawn on the underside:** decals (no receiver pass) and scatter.
+- **Shadows:** the terrain casts its sun and extra-directional shadows as before. The underside
+  also casts into local-light shadow atlas tiles (ADR-16567), so local lights positioned below the
+  roof are blocked by solid ceiling rock while shining through holes. Changing the underside mask
+  invalidates overlapping cached local-light tiles.
+- **Decals and scatter on the underside (ADR-16567):** the underside writes the decal receiver
+  pass with its inverted normal so projected decals land on cave roofs without affecting top-side
+  receivers. For hanging cave-roof scatter (stalactites, moss, fixtures), use
+  `place_underside_set` / `place_underside_class_cell` (or `ScatterField::new_underside` /
+  `ScatterField::set_underside` with `ScatterSurface::Underside` and legacy `place_underside`),
+  which places downward-oriented instances strictly inside the underside mask and outside holes.
 - **Cost:** `set_underside(None)` (the default) builds no pipeline and records no draw.
-  `TerrainSharedDraw::stats().underside_draws()` counts the underside draw calls and
-  `underside_nodes()` the nodes the last frame drew; both are 0 when the switch is off.
+  `TerrainSharedDraw::stats().underside_draws()` counts the underside camera/receiver draw calls,
+  `underside_shadow_draws()` counts underside local-light shadow draws, and `underside_nodes()`
+  counts the nodes the last frame drew; all are 0 when the switch is off.
 
 ## Rays
 

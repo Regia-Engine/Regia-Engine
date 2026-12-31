@@ -152,6 +152,9 @@ pub enum StlError {
     /// The file has no triangles (or all collapsed).
     #[error("STL file has no triangles")]
     NoMesh,
+    /// The file ends early (it was cut short) before any whole triangle could be read.
+    #[error("STL: {0}")]
+    Truncated(String),
 }
 
 impl StlError {
@@ -164,6 +167,7 @@ impl StlError {
             StlError::Limit(_) => "stl_limit",
             StlError::Settings(_) => "stl_bad_settings",
             StlError::NoMesh => "stl_no_mesh",
+            StlError::Truncated(_) => "stl_truncated",
         }
     }
 }
@@ -189,6 +193,9 @@ pub struct StlImportReport {
     pub normals_recomputed: usize,
     /// Problems that did not stop the import.
     pub warnings: Vec<String>,
+    /// The file ends early: the triangles read whole before the cut were imported, the cut-off
+    /// one was dropped, and `warnings` holds one entry for it.
+    pub truncated: bool,
 }
 
 /// An STL file converted to an in-memory glTF 2.0 binary.
@@ -234,100 +241,117 @@ fn read_binary(bytes: &[u8], count: usize) -> Result<Vec<Facet>, StlError> {
     Ok(facets)
 }
 
-fn read_ascii(bytes: &[u8], limits: &StlLimits) -> Result<Vec<Facet>, StlError> {
+/// The facets of a text STL, and where the text ended early when it was cut short. A cut drops
+/// only the facet it lands in.
+fn read_ascii(bytes: &[u8], limits: &StlLimits) -> Result<(Vec<Facet>, Option<String>), StlError> {
     let text = String::from_utf8_lossy(bytes);
     let mut facets: Vec<Facet> = Vec::new();
     let mut normal: Option<[f32; 3]> = None;
     let mut corners: Vec<[f32; 3]> = Vec::new();
     let mut in_facet = false;
     let mut open_solid = false;
+    // A file cut short ends without a line break; its last line is the only one a cut can leave
+    // half-written, so a parse error there is the cut, not bad data.
+    let cut_line = (!text.is_empty() && !text.ends_with('\n')).then(|| text.lines().count());
+    let mut cut_mid_line: Option<usize> = None;
     for (n, raw) in text.lines().enumerate() {
         let line = n + 1;
         let mut words = raw.split_whitespace();
         let Some(keyword) = words.next() else { continue };
-        let mut numbers = |what: &str| -> Result<[f32; 3], StlError> {
-            let mut out = [0.0f32; 3];
-            for slot in &mut out {
-                let token = words
-                    .next()
-                    .ok_or_else(|| StlError::Parse(format!("line {line}: {what} needs three numbers")))?;
-                *slot = token
-                    .parse()
-                    .map_err(|_| StlError::Parse(format!("line {line}: {token:?} is not a number")))?;
-            }
-            Ok(out)
-        };
-        match keyword {
-            "solid" => open_solid = true,
-            "endsolid" => open_solid = false,
-            "facet" => {
-                if in_facet {
-                    return Err(StlError::Parse(format!("line {line}: facet inside a facet")));
-                }
-                in_facet = true;
-                corners.clear();
-                // `facet normal nx ny nz`: skip the word `normal`.
-                let mut words_rest = raw.split_whitespace().skip(1);
-                if words_rest.next() != Some("normal") {
-                    return Err(StlError::Parse(format!("line {line}: expected `facet normal`")));
-                }
+        let mut statement = || -> Result<(), StlError> {
+            let mut numbers = |what: &str| -> Result<[f32; 3], StlError> {
                 let mut out = [0.0f32; 3];
                 for slot in &mut out {
-                    let token = words_rest.next().ok_or_else(|| {
-                        StlError::Parse(format!("line {line}: a normal needs three numbers"))
-                    })?;
+                    let token = words
+                        .next()
+                        .ok_or_else(|| StlError::Parse(format!("line {line}: {what} needs three numbers")))?;
                     *slot = token
                         .parse()
                         .map_err(|_| StlError::Parse(format!("line {line}: {token:?} is not a number")))?;
                 }
-                normal = Some(out);
+                Ok(out)
+            };
+            match keyword {
+                "solid" => open_solid = true,
+                "endsolid" => open_solid = false,
+                "facet" => {
+                    if in_facet {
+                        return Err(StlError::Parse(format!("line {line}: facet inside a facet")));
+                    }
+                    in_facet = true;
+                    corners.clear();
+                    // `facet normal nx ny nz`: skip the word `normal`.
+                    let mut words_rest = raw.split_whitespace().skip(1);
+                    if words_rest.next() != Some("normal") {
+                        return Err(StlError::Parse(format!("line {line}: expected `facet normal`")));
+                    }
+                    let mut out = [0.0f32; 3];
+                    for slot in &mut out {
+                        let token = words_rest.next().ok_or_else(|| {
+                            StlError::Parse(format!("line {line}: a normal needs three numbers"))
+                        })?;
+                        *slot = token.parse().map_err(|_| {
+                            StlError::Parse(format!("line {line}: {token:?} is not a number"))
+                        })?;
+                    }
+                    normal = Some(out);
+                }
+                "vertex" => {
+                    if !in_facet {
+                        return Err(StlError::Parse(format!("line {line}: vertex outside a facet")));
+                    }
+                    let p = numbers("a vertex")?;
+                    if !finite3(p) {
+                        return Err(StlError::Parse(format!("line {line}: non-finite coordinate")));
+                    }
+                    if corners.len() >= 3 {
+                        return Err(StlError::Parse(format!(
+                            "line {line}: more than three vertices in a facet"
+                        )));
+                    }
+                    corners.push(p);
+                }
+                "endfacet" => {
+                    if !in_facet || corners.len() != 3 {
+                        return Err(StlError::Parse(format!(
+                            "line {line}: a facet needs exactly three vertices (has {})",
+                            corners.len()
+                        )));
+                    }
+                    if facets.len() >= limits.max_triangles {
+                        return Err(StlError::Limit(format!(
+                            "more than {} triangles",
+                            limits.max_triangles
+                        )));
+                    }
+                    facets.push(Facet {
+                        normal: normal.take().unwrap_or([0.0; 3]),
+                        v: [corners[0], corners[1], corners[2]],
+                    });
+                    in_facet = false;
+                }
+                _ => {}
             }
-            "vertex" => {
-                if !in_facet {
-                    return Err(StlError::Parse(format!("line {line}: vertex outside a facet")));
-                }
-                let p = numbers("a vertex")?;
-                if !finite3(p) {
-                    return Err(StlError::Parse(format!("line {line}: non-finite coordinate")));
-                }
-                if corners.len() >= 3 {
-                    return Err(StlError::Parse(format!(
-                        "line {line}: more than three vertices in a facet"
-                    )));
-                }
-                corners.push(p);
+            Ok(())
+        };
+        if let Err(err) = statement() {
+            if Some(line) == cut_line && matches!(err, StlError::Parse(_)) {
+                cut_mid_line = Some(line);
+                break;
             }
-            "endfacet" => {
-                if !in_facet || corners.len() != 3 {
-                    return Err(StlError::Parse(format!(
-                        "line {line}: a facet needs exactly three vertices (has {})",
-                        corners.len()
-                    )));
-                }
-                if facets.len() >= limits.max_triangles {
-                    return Err(StlError::Limit(format!(
-                        "more than {} triangles",
-                        limits.max_triangles
-                    )));
-                }
-                facets.push(Facet {
-                    normal: normal.take().unwrap_or([0.0; 3]),
-                    v: [corners[0], corners[1], corners[2]],
-                });
-                in_facet = false;
-            }
-            _ => {}
+            return Err(err);
         }
     }
-    if in_facet {
-        return Err(StlError::Parse("the file ends inside a facet".into()));
-    }
-    if open_solid {
-        return Err(StlError::Parse(
-            "the file ends before `endsolid` (truncated?)".into(),
-        ));
-    }
-    Ok(facets)
+    let cut = if let Some(line) = cut_mid_line {
+        Some(format!("the file ends mid-line at line {line}"))
+    } else if in_facet {
+        Some("the file ends inside a facet".to_string())
+    } else if open_solid {
+        Some("the file ends before `endsolid`".to_string())
+    } else {
+        None
+    };
+    Ok((facets, cut))
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -393,35 +417,56 @@ pub fn convert_stl_to_glb(bytes: &[u8], settings: &StlImportSettings) -> Result<
             limit: limits.max_file_bytes,
         });
     }
-    let binary_count = (bytes.len() >= 84)
-        .then(|| {
-            let mut raw = [0u8; 4];
-            raw.copy_from_slice(&bytes[80..84]);
-            u32::from_le_bytes(raw) as usize
-        })
-        .filter(|&n| n.checked_mul(50).and_then(|b| b.checked_add(84)) == Some(bytes.len()));
-    let (encoding, facets) = if let Some(count) = binary_count {
+    let header_count = (bytes.len() >= 84).then(|| {
+        let mut raw = [0u8; 4];
+        raw.copy_from_slice(&bytes[80..84]);
+        u32::from_le_bytes(raw) as usize
+    });
+    let binary_count =
+        header_count.filter(|&n| n.checked_mul(50).and_then(|b| b.checked_add(84)) == Some(bytes.len()));
+    let starts_solid = bytes.trim_ascii_start().starts_with(b"solid");
+    // Many binary writers start the 80-byte header with `solid` too. Text STL has no NUL byte and
+    // binary STL almost always does (the attribute words, small integers, zero coordinates), so
+    // a file of the wrong length that holds one is read as a cut-short binary file.
+    let text_like = starts_solid && (header_count.is_none() || !bytes.contains(&0));
+    let (encoding, facets, cut) = if let Some(count) = binary_count {
         if count > limits.max_triangles {
             return Err(StlError::Limit(format!(
                 "{count} triangles (limit {})",
                 limits.max_triangles
             )));
         }
-        ("binary", read_binary(bytes, count)?)
-    } else if bytes.trim_ascii_start().starts_with(b"solid") {
-        ("ascii", read_ascii(bytes, limits)?)
-    } else if bytes.len() >= 84 {
-        return Err(StlError::Parse(
-            "the length does not match the triangle count in the header (truncated or padded binary file)"
-                .into(),
-        ));
+        ("binary", read_binary(bytes, count)?, None)
+    } else if text_like {
+        let (facets, cut) = read_ascii(bytes, limits)?;
+        ("ascii", facets, cut)
+    } else if let Some(count) = header_count {
+        let whole = (bytes.len() - 84) / 50;
+        if count <= whole {
+            return Err(StlError::Parse(
+                "the file is longer than the triangle count in its header says (padded binary file)".into(),
+            ));
+        }
+        if whole > limits.max_triangles {
+            return Err(StlError::Limit(format!(
+                "{whole} triangles (limit {})",
+                limits.max_triangles
+            )));
+        }
+        let cut = format!("the header promises {count} triangles but the file holds {whole} whole ones");
+        ("binary", read_binary(bytes, whole)?, Some(cut))
     } else {
         return Err(StlError::Parse(
             "not an STL file (too short for binary, no `solid`)".into(),
         ));
     };
     if facets.is_empty() {
-        return Err(StlError::NoMesh);
+        return Err(match cut {
+            Some(cut) => {
+                StlError::Truncated(format!("{cut} (truncated) and no whole triangle came before it"))
+            }
+            None => StlError::NoMesh,
+        });
     }
 
     let meters = settings.unit.meters() * sane_scale(settings.scale);
@@ -442,7 +487,15 @@ pub fn convert_stl_to_glb(bytes: &[u8], settings: &StlImportSettings) -> Result<
         degenerate_removed: 0,
         normals_recomputed: 0,
         warnings: Vec::new(),
+        truncated: false,
     };
+    if let Some(cut) = &cut {
+        report.truncated = true;
+        report.warnings.push(format!(
+            "{cut} (truncated?); the {} whole triangle(s) before the cut were imported",
+            facets.len()
+        ));
+    }
 
     // Weld: one id per distinct grid cell (or per corner when welding is off).
     let mut welded: Vec<[f32; 3]> = Vec::new();
@@ -670,6 +723,7 @@ mod tests {
             StlError::Limit(String::new()),
             StlError::Settings(String::new()),
             StlError::NoMesh,
+            StlError::Truncated(String::new()),
         ];
         for error in errors {
             let code = error.code();

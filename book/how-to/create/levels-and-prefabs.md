@@ -77,8 +77,8 @@ files still load. The loader migrates them in memory.
    `export glb` also accepts `--prefab assets/props/crate.prefab.ron`. By default it
    converts axes to glTF's +Z forward. `--keep-axes` leaves Regia's axes and adds no root
    axis node. `--entities` limits the export to those guids and their descendants.
-   `export usda` writes triangles, points, normals, and the first UV set. It does not write
-   materials or animation. See [Import a model](import-a-model.md).
+   `export usda` writes the meshes, materials, textures, skins, first animation, cameras, and
+   lights of that `.glb`. See [Import a model](import-a-model.md).
 
 ## Finished check
 

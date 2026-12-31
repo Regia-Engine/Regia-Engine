@@ -1,7 +1,6 @@
 # Audio patch format — `.audiopatch.ron` v3
 
-Published with ADR-10469 (KI-AU-023, ADR-10275 decision 5, `specs/16` § 3a). Version 3 is the
-current version: loaders write it. Version 1 files ([`audio-patch-v1.md`](audio-patch-v1.md),
+Published with ADR-10469 (KI-AU-023, ADR-10275 decision 5, `specs/16` § 3a). The current loader upgrades this shape to [version 4](audio-patch-v4.md). Version 1 files ([`audio-patch-v1.md`](audio-patch-v1.md),
 frozen) and version 2 files ([`audio-patch-v2.md`](audio-patch-v2.md)) load through the
 `v1 → v2 → v3` migrator. `regia upgrade-project` rewrites the version number in place (comments
 and layout kept) after the loader has accepted the file.

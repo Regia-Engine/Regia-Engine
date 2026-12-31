@@ -70,18 +70,46 @@ below a threshold before switching a project to ETC2 or to the `low` profile.
 
 - `native`: the device samples the format; the blocks are uploaded as cooked.
 - `cpu_decode`: it cannot, and a decoder exists. The cooked chain is decoded to RGBA8 on the CPU
-  (BC1, BC3, BC4 unorm, BC5 unorm, BC7, ASTC LDR, unsigned ETC2 / EAC), every level, so the shader
+  (BC1, BC2, BC3, BC4 unorm, BC5 unorm, BC7, ASTC LDR, unsigned ETC2 / EAC), every level, so the shader
   samples the cook's own mips. Material maps and terrain arrays both take this path. This costs at
   least 4 times the GPU memory (about 9 times for ASTC 6×6, 16 times for ASTC 8×8, 36 times for
   ASTC 12×12; BC and ETC2 4×4 stay in 4 to 8 times) and slower loads. Each such texture is counted
   in `render.problems` under `textures_cooked_for_other_platform` (and
   `assets.texture_memory.wrong_platform`).
-- `unbound`: no decoder exists (BC2, signed BC4, signed BC5, BC6H, HDR ASTC, signed EAC); the slot
+- `unbound`: no decoder exists (signed BC4, signed BC5, BC6H, HDR ASTC, signed EAC); the slot
   stays unbound.
 
 A phone with ASTC reports `astc: native`. An ETC2-only phone reports `astc: cpu_decode`: cook that
 project with `format = "etc2"` to upload natively. A desktop GPU reports `bc: native` and decodes an
 Android pak on the CPU.
+
+## Host textures: BC2 and explicit RGBA8 mip chains
+
+The cook writes the families above. A host can also hand the engine its own KTX2 files through
+`regia_render::CompressedTexture::from_ktx2` (material maps) or a terrain layer array (ADR-16490):
+
+- **BC2** (`BC2_UNORM_BLOCK`, `BC2_SRGB_BLOCK`; DXT3: explicit 4-bit alpha and a four-color BC1
+  block) samples natively on a device with BC and is decoded on the CPU (`cpu_decode`) elsewhere,
+  like BC3. `regia_asset::bcn_decode::BcnKind::Bc2` decodes it directly. The cook does not write BC2.
+- **RGBA8 with its own mips** (`R8G8B8A8_UNORM`, `R8G8B8A8_SRGB`): every level in the file is
+  uploaded as that mip, on every device, so a texture whose mips differ on purpose keeps them
+  instead of getting generated ones. In code, build the same thing from `LabTexture` levels:
+
+<!-- ignore-reason: my_levels() stands for the host's own texture data -->
+```rust,ignore
+use regia_render::{CompressedTexture, LabTexture};
+
+// Level i is max(1, width >> i) by max(1, height >> i); a chain may stop before 1x1.
+let levels: Vec<LabTexture> = my_levels();
+let map = CompressedTexture::from_rgba8_levels(&levels, true)?; // sRGB color map
+```
+
+Put the result in a material's `CompressedMaps` slot like any cooked map. An RGBA8 chain is always
+`native` (it needs no feature) and is not counted as a texture cooked for another platform.
+`regia_render::compressed_texture::decode_blocks_rgba8` and `CompressedTexture::decode_level_rgba8`
+return its texels as they are, for hosts with their own upload path.
+
+`BcnKind` is `#[non_exhaustive]`: a `match` on it outside the engine needs a wildcard arm.
 
 ## Checks an agent can run
 

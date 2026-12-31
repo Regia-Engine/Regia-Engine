@@ -90,7 +90,9 @@ fn the_plan_runs_every_green_doc_check_in_every_scope() {
                 positions.windows(2).all(|w| w[0] < w[1]),
                 "the doc checks are out of plan order: {positions:?}"
             );
-            // Beside `book-check`, the other documentation check: after it, before `llms-txt`.
+            // Beside `book-check`, the other documentation check: after it, before `llms-txt`. A
+            // package run reads the ADR index before it compiles instead (ADR-17339): after the
+            // book fences, before clippy.
             let book = names
                 .iter()
                 .position(|n| *n == "book-check")
@@ -99,8 +101,19 @@ fn the_plan_runs_every_green_doc_check_in_every_scope() {
                 .iter()
                 .position(|n| *n == "llms-txt")
                 .expect("llms-txt step");
+            let mut beside_book = positions.clone();
+            if matches!(scope, Scope::Packages(names) if !names.is_empty()) {
+                let index = beside_book.remove(0);
+                let at = |step: &str| names.iter().position(|n| *n == step);
+                let (fences, clippy) = (at("book fences"), at("clippy"));
+                assert!(
+                    fences.is_some_and(|at| at < index) && clippy.is_some_and(|at| index < at),
+                    "a package run checks the ADR index between the book fences and clippy: \
+                     fences {fences:?}, adr-index {index}, clippy {clippy:?}"
+                );
+            }
             assert!(
-                book < positions[0] && positions[DOC_CHECKS.len() - 1] < llms,
+                beside_book.iter().all(|at| book < *at && *at < llms),
                 "the doc checks run between `book-check` and `llms-txt`: book-check {book}, \
                  doc checks {positions:?}, llms-txt {llms}"
             );

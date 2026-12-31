@@ -15,20 +15,27 @@
 //!   `view.toggle_revision_control`, the status bar's revision slot).
 //! - [`agent`]: `editor.vcs_status`, `editor.vcs_stage`, `editor.vcs_unstage`, `editor.vcs_discard`,
 //!   `editor.vcs_commit`, `editor.vcs_diff`, `editor.vcs_log`, `editor.vcs_branch`,
-//!   `editor.vcs_setup`, `editor.vcs_amend`, `editor.vcs_stash`
+//!   `editor.vcs_setup`, `editor.vcs_amend`, `editor.vcs_stash`, `editor.vcs_fetch`,
+//!   `editor.vcs_pull`, `editor.vcs_push`
 //!   (`book/agents/revision-control.md`).
 //! - [`setup`]: sets up revision control for a project that has none (repository, ignore and LFS
 //!   attribute files, first commit).
+//! - [`remote`]: fetch, pull and push as cancellable jobs. The window's buttons and the three
+//!   agent methods share one worker (`vcs-remote`).
 //!
 //! - [`locks`]: git LFS file locks (lock on edit, lock badges, the save guard, unlock after commit;
-//!   `editor.vcs_locks`, `editor.vcs_lock`, `editor.vcs_unlock`; ADR-7864).
+//!   `editor.vcs_locks`, `editor.vcs_lock`, `editor.vcs_unlock`; ADR-7864). `git lfs lock` and
+//!   `unlock` run on `vcs-lock-op`, not on the caller. The agent methods wait for that worker.
 //!
 //! A project that is not in a git work tree shows "No revision control" and every badge is off.
 
 pub mod agent;
 pub mod git;
+#[cfg(test)]
+mod jobs_tests;
 pub mod locks;
 pub mod panel;
+pub mod remote;
 pub mod setup;
 #[cfg(test)]
 mod tests;
@@ -752,6 +759,8 @@ pub fn tick_vcs_status_system(world: &mut World) {
     tick(world);
     // File locks: a background read when the project changes, the lock-on-edit watcher (ADR-7864).
     locks::tick(world);
+    // Fetch, pull and push: a finished job is applied with the window closed too.
+    remote::poll(world);
 }
 
 fn tick_with(world: &mut World, block: bool) {
@@ -1097,7 +1106,7 @@ pub fn outliner_level_row(ui: &mut egui::Ui, world: &World) {
         return;
     }
     let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.weak(tr!("ed-vcs-level", "Level: { $name }", name = name));
         match level_state(world) {
             Some(state) => {
@@ -1127,7 +1136,7 @@ pub fn status_bar_slot(ui: &mut egui::Ui, world: &mut World) {
         VcsState::Ready(_) => format!("\u{b7} \u{2387} {label}"),
         _ => format!("\u{b7} {label}"),
     };
-    let slot = ui.small_button(text);
+    let slot = ui.add(crate::controls::floor_button(ui, text));
     if slot
         .on_hover_text(tr!(
             "ed-vcs-revision-control-view-revision-control",

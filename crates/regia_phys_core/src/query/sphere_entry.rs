@@ -184,6 +184,9 @@ pub fn swept_sphere_misses_bound(
         return false;
     }
     let along = translation.length_squared();
+    if !along.is_finite() {
+        return false;
+    }
     let rel = centre - origin;
     let u = if along > 0.0 {
         let raw = rel.dot(translation) / along;

@@ -31,11 +31,11 @@ depth of field already uses (`dof.rs`). The blending rules below are Regia's own
 
 ## 2. Data
 
-### 2.1 `PostVolume` (component, reflected, scene format `post-volume`, v3 since ADR-2323; v1 when introduced)
+### 2.1 `PostVolume` (component, reflected, scene format `post-volume`, v4 since ADR-15276; v3 since ADR-2323; v1 when introduced)
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `format_version` | `u32` | `3` | `POST_VOLUME_FORMAT_VERSION` when written by this engine (§ 6; 2 since ADR-1863 added the optional lens overrides, 3 since ADR-2323 added the convex hull and `lut` (§ 10); older versions read unchanged). |
+| `format_version` | `u32` | `4` | `POST_VOLUME_FORMAT_VERSION` when written by this engine (§ 6; 2 since ADR-1863 added the optional lens overrides, 3 since ADR-2323 added the convex hull and `lut` (§ 10), 4 since ADR-15276 added the photographic overrides (§ 10.5) and ADR-16927 the tone curve `None`; older versions read unchanged). |
 | `enabled` | `bool` | `true` | A disabled volume contributes nothing. |
 | `shape` | `PostVolumeShape` | `Box { half_extents: [1, 1, 1] }` | `Box { half_extents }`, `Sphere { radius }`, `ConvexHull { planes }` (§ 10.1) or `Unbound`. Local space; the entity's `GlobalTransform` places and scales it. |
 | `priority` | `i32` | `0` | Higher tiers are applied after lower ones (§ 3). |
@@ -186,7 +186,7 @@ image height, `f² / (sensor_height · N) · |d − s| / (d · (s − f))` for d
 
 `PostVolume` lives in scene files (`.level.ron`, `.prefab.ron`) as the reflected component
 `"regia_render::post_volumes::PostVolume"` (a pinned type path). It is a frozen content format from v0.1.28:
-`post-volume` in `cargo xtask check-formats` (v1 then, v3 now) (`post_volume_schema_fingerprint`: every reflected field and type of
+`post-volume` in `cargo xtask check-formats` (v1 then, v4 now) (`post_volume_schema_fingerprint`: every reflected field and type of
 `PostVolume`, `PostVolumeShape`, `PostOverrides` and `EyeRange`, plus the variant names of `TonemapOperator`). Rules:
 
 - A component without `format_version` (hand-written) loads as v1 (`PostVolume::migrate` maps 0 to 1).
@@ -240,7 +240,8 @@ Error reasons (`data.reason`) are listed in `book/agents/post-volumes.md`.
 Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Post materials and arbitrary user passes in volumes. (Per-volume LUT blending arrived with ADR-2323, § 10.2.)
-- Overrides of the lens effects (motion blur, depth of field) by volumes: they belong to the camera.
+- Overrides of the lens effects (motion blur, depth of field) by volumes: they belong to the camera. One object
+  limits its own motion blur with the `ObjectMotionBlur` component (ADR-16999, `13-renderer.md` § 9).
 - A bloom threshold (Regia's bloom has none). Chromatic aberration, lens flares and dirt were out of scope here;
   they arrived with ADR-1863 (§ 9), with volume overrides in format v2.
 - Volume shapes other than box, sphere, convex hull (§ 10.1) and unbound; a hull built from a mesh is an
@@ -379,3 +380,18 @@ segments of the shape and of the outer edge of its blend band, and whether the o
 
 Agents read it with `render.post_volume_gizmos { entity? }`; a drawing overlay can feed the segments to
 the gizmo buffer.
+
+### 10.5 Photographic grade (format version 4, ADR-15276)
+
+Format version 4 adds the photographic fields on `PostOverrides` (parametric amounts and
+splits, four point curves, the 8-band mixer, vibrance, three wheels, whites, blacks, local
+highlights, shadows, clarity, and the `local_tone` switch). Versions 0, 1, 2 and 3 load and
+are stamped as the current version; unset fields stay unset, which is the identity grade.
+Blending follows § 3.2: scalars lerp, curve rows lerp and are then projected so they do not
+decrease, mixer rows lerp without that projection, wheels lerp hue unclamped and clamp
+saturation and luminance, and `local_tone` switches at half weight like the tonemap.
+`render.get_curve` samples one curve without an entity (`unknown_curve`, `invalid_sample`).
+The local pass is gated after the lens-effects gate (spec 13).
+
+The same version 4 also holds the `tonemap` value `None` (ADR-16927), the identity tone curve. In RON it is
+`tonemap: Some(None)`; `tonemap: None` still leaves the view's tone curve alone.

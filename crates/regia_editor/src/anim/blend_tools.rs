@@ -93,8 +93,10 @@ impl Default for SmoothedPoint {
 
 impl SmoothedPoint {
     /// Follows `node` whose parameters currently read `params`: another node, or parameters that
-    /// something else moved, put both the point and the target on `params`.
+    /// something else moved, put both the point and the target on `params`. A parameter that is not
+    /// finite reads as 0, so the point stays a place on the field.
     pub fn sync(&mut self, node: NodeId, params: [f32; 2]) {
+        let params = params.map(|v| if v.is_finite() { v } else { 0.0 });
         let moved =
             (params[0] - self.point[0]).abs() > EXTERNAL || (params[1] - self.point[1]).abs() > EXTERNAL;
         if self.node != Some(node) || moved {
@@ -733,7 +735,10 @@ pub(crate) fn sample_aids_ui(
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let mut out = None;
     let pressed = ui
-        .small_button(tr!("ed-anim-bs-auto-place", "Auto-place"))
+        .add(crate::controls::floor_button(
+            ui,
+            tr!("ed-anim-bs-auto-place", "Auto-place"),
+        ))
         .on_hover_text(tr!(
             "ed-anim-bs-auto-place-hint",
             "Place sample { $n } where its clip's measured root motion puts it",
@@ -954,5 +959,15 @@ mod tests {
             PlaceAxes::parse(PlaceAxes::DirectionSpeed.name()),
             Some(PlaceAxes::DirectionSpeed)
         );
+    }
+
+    #[test]
+    fn a_smoothed_point_recovers_from_a_parameter_that_is_not_a_number() {
+        let mut p = SmoothedPoint::default();
+        p.sync(7, [f32::NAN, 0.5]);
+        assert!(p.point.iter().all(|v| v.is_finite()), "{:?}", p.point);
+        assert!(p.settled(), "no endless repaint");
+        p.sync(7, [1.0, 0.0]);
+        assert_eq!(p.point, [1.0, 0.0]);
     }
 }

@@ -12,7 +12,7 @@
 /// as `(name, source)`: the `check-shaders` Vulkan list (terrain, UI, VFX, lookdev portal) plus
 /// the terrain impostor, grass, water and shared-pass variants, the UI world panels, the VFX
 /// present and soft-particle composite, the 2D sprite shader, the XR passes, the path tracer's
-/// denoiser and the particle liquid.
+/// denoiser, the particle liquid and the GPU physics passes.
 #[must_use]
 pub fn plain_sources() -> Vec<(String, String)> {
     use regia_terrain::gpu::{hw_height_source, impostor, shared_source};
@@ -71,6 +71,10 @@ pub fn plain_sources() -> Vec<(String, String)> {
             include_str!("../../crates/regia_vfx/src/gpu/soft_half_res.wgsl"),
         ),
         (
+            "cpu_sprites.wgsl",
+            include_str!("../../crates/regia_vfx/src/cpu_sprites.wgsl"),
+        ),
+        (
             "sprite2d.wgsl",
             include_str!("../../crates/regia_2d/shaders/sprite2d.wgsl"),
         ),
@@ -126,6 +130,174 @@ pub fn plain_sources() -> Vec<(String, String)> {
             "grass_trample.wgsl",
             include_str!("../../crates/regia_terrain/src/gpu/grass_trample.wgsl"),
         ),
+        (
+            "sand_wet.wgsl",
+            include_str!("../../crates/regia_terrain/src/gpu/sand_wet.wgsl"),
+        ),
+        (
+            "wave_wet.wgsl",
+            include_str!("../../crates/regia_terrain/src/gpu/wave_wet.wgsl"),
+        ),
+        (
+            "water_swash.wgsl",
+            include_str!("../../crates/regia_terrain/src/water_body/water_swash.wgsl"),
+        ),
+        (
+            "water_swash_draw.wgsl",
+            include_str!("../../crates/regia_terrain/src/water_body/water_swash_draw.wgsl"),
+        ),
+        // The 2D light accumulation and its polar shadow rows.
+        (
+            "sprite2d_light.wgsl",
+            include_str!("../../crates/regia_2d/shaders/sprite2d_light.wgsl"),
+        ),
+        (
+            "sprite2d_shadow.wgsl",
+            include_str!("../../crates/regia_2d/shaders/sprite2d_shadow.wgsl"),
+        ),
+        // The mesh map baker.
+        (
+            "mesh_map_bake bake.wgsl",
+            include_str!("../../crates/regia_asset_pipeline/src/mesh_map_bake/bake.wgsl"),
+        ),
+        // Tier-1 GPU physics (the pipelines behind regia_phys_gpu's `experimental_gpu_physics`, ADR-15690).
+        (
+            "broadphase_morton.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/broadphase/broadphase_morton.wgsl"),
+        ),
+        (
+            "broadphase_sort.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/broadphase/broadphase_sort.wgsl"),
+        ),
+        (
+            "broadphase_static.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/broadphase/broadphase_static.wgsl"),
+        ),
+        (
+            "broadphase_traverse.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/broadphase/broadphase_traverse.wgsl"),
+        ),
+        (
+            "broadphase_tree.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/broadphase/broadphase_tree.wgsl"),
+        ),
+        (
+            "color_ctrl.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/color_ctrl.wgsl"),
+        ),
+        (
+            "color_work.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/color_work.wgsl"),
+        ),
+        (
+            "coupling_upload.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/coupling_upload.wgsl"),
+        ),
+        (
+            "emit_impulses.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/emit_impulses.wgsl"),
+        ),
+        (
+            "init_manifolds.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/init_manifolds.wgsl"),
+        ),
+        (
+            "integrate.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/integrate.wgsl"),
+        ),
+        (
+            "narrow_convex.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/narrow_convex.wgsl"),
+        ),
+        (
+            "narrow_dyn.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/narrow_dyn.wgsl"),
+        ),
+        (
+            "narrow_filter_static_convex.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/narrow_filter_static_convex.wgsl"),
+        ),
+        (
+            "narrow_prepare.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/narrow_prepare.wgsl"),
+        ),
+        (
+            "narrow_static.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/narrow_static.wgsl"),
+        ),
+        (
+            "narrow_static_convex.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/narrow_static_convex.wgsl"),
+        ),
+        (
+            "pack_bodies.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/queries/pack_bodies.wgsl"),
+        ),
+        (
+            "post_solve.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/post_solve.wgsl"),
+        ),
+        (
+            "query_overlap.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/queries/query_overlap.wgsl"),
+        ),
+        (
+            "query_rays.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/queries/query_rays.wgsl"),
+        ),
+        (
+            "query_rays_static.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/queries/query_rays_static.wgsl"),
+        ),
+        (
+            "query_shape_cast.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/queries/query_shape_cast.wgsl"),
+        ),
+        (
+            "query_shape_cast_static.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/queries/query_shape_cast_static.wgsl"),
+        ),
+        (
+            "sleep.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/sleep.wgsl"),
+        ),
+        (
+            "snapshot_vel.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/snapshot_vel.wgsl"),
+        ),
+        (
+            "solve_color.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/solve_color.wgsl"),
+        ),
+        (
+            "solve_jacobi.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/solve_jacobi.wgsl"),
+        ),
+        (
+            "solve_jacobi_apply.wgsl",
+            include_str!("../../crates/regia_phys_gpu/src/narrow_solve/solve_jacobi_apply.wgsl"),
+        ),
+        // The asset pipeline's channel packs and texture effects (ADR-16020).
+        (
+            "texture-effect.wgsl",
+            include_str!("../../crates/regia_asset_pipeline/src/texture_gpu/texture-effect.wgsl"),
+        ),
+        (
+            "texture-pack.wgsl",
+            include_str!("../../crates/regia_asset_pipeline/src/texture_gpu/texture-pack.wgsl"),
+        ),
+        (
+            "shallow_water.wgsl",
+            include_str!("../../crates/regia_terrain/src/shallow_water/shallow_water.wgsl"),
+        ),
+        (
+            "shallow_map.wgsl",
+            include_str!("../../crates/regia_terrain/src/shallow_water/shallow_map.wgsl"),
+        ),
+        (
+            "sediment.wgsl",
+            include_str!("../../crates/regia_terrain/src/shallow_water/sediment.wgsl"),
+        ),
     ] {
         out.push((name.to_string(), source.to_string()));
     }
@@ -138,6 +310,13 @@ pub fn plain_sources() -> Vec<(String, String)> {
             regia_terrain::water_body::gpu::SHADER,
             regia_terrain::water_body::gpu::PROBE_ENTRY
         ),
+    ));
+    // Built at runtime: the water shader with the shallow-water window's drawing composed in. Text that no longer
+    // composes stays in the list as an empty module and fails the terrain crate's own test.
+    out.push((
+        "water_body.wgsl + shallow_water_draw".to_string(),
+        regia_terrain::shallow_water::flowing_source(regia_terrain::water_body::gpu::SHADER)
+            .unwrap_or_default(),
     ));
     // ADR-5802: entry shaders added after this list was written. The product viewer's family
     // shaders (prelude, hook, entry points) and its contact shadow, built as `regia_viewer`'s
@@ -171,6 +350,28 @@ pub fn plain_sources() -> Vec<(String, String)> {
         "xess motion.wgsl".to_string(),
         include_str!("../../crates/regia_xess/src/motion.wgsl").to_string(),
     ));
+    // Learned GPU cloth incremental-potential energy shaders (`regia_physics` `cloth-gpu` feature,
+    // spec 55 §§ 11.3, 11.4, 11.9, ADR-15607).
+    for &(name, source) in regia_physics::cloth::learned::ENERGY_SHADERS {
+        out.push((name.to_string(), source.to_string()));
+    }
+    // Learned GPU cloth contact: the linear bounding volume hierarchy, pair extraction, contact and
+    // friction gradients, and step truncation (spec 55 §§ 11.3, 11.5).
+    {
+        use regia_physics::cloth::learned::{contact, dat, lbvh};
+        let contact_modules = (lbvh::LBVH_SHADERS.iter())
+            .chain(contact::CONTACT_SHADERS)
+            .chain(dat::DAT_SHADERS);
+        for &(name, source) in contact_modules {
+            out.push((name.to_string(), source.to_string()));
+        }
+    }
+    // Learned GPU cloth network forward pass and solver loop (spec 55 §§ 11.2, 11.4, 11.6,
+    // ADR-16980). The half-precision variants are derived from these sources at pipeline creation
+    // and only on devices that report `SHADER_F16`.
+    for &(name, source) in regia_physics::cloth::learned::net::NET_SHADERS {
+        out.push((name.to_string(), source.to_string()));
+    }
     out
 }
 
@@ -348,6 +549,17 @@ mod tests {
             "water_body.wgsl + PROBE_ENTRY",
             "atrous.wgsl",
             "grass_trample.wgsl",
+            "integrate.wgsl",
+            "query_rays.wgsl",
+            "net-rms.wgsl",
+            "net-encode.wgsl",
+            "net-block.wgsl",
+            "net-scale.wgsl",
+            "net-begin.wgsl",
+            "net-step.wgsl",
+            "net-accept.wgsl",
+            "net-finish.wgsl",
+            "sediment.wgsl",
         ] {
             assert!(
                 names.iter().any(|name| name == want),

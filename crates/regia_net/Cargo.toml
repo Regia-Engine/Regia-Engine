@@ -62,6 +62,9 @@ blake3 = { workspace = true }
 # `.netdemo` v2 compressed chunks (SP-43, ADR-10748): the lz4 block codec the pak already uses. Already a workspace
 # dependency (Cargo.lock unchanged).
 lz4_flex = { workspace = true }
+# Raw deflate of a joining client's full snapshot packets (ADR-16369): transport only, never the sim. Same package
+# and version as regia_templates' direct edge (already in the lock through flate2), so no new resolved package.
+miniz_oxide = "=0.9.1"
 # `SO_REUSEADDR` before `bind` for `LanSocket` (ADR-7989). Already a workspace dependency.
 libc = { workspace = true }
 # `risky-raw-split` exposes the two transport keys of a finished handshake, which the record layer
@@ -91,12 +94,12 @@ tokio = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
 
-# Browser entropy for snow's Noise handshake on wasm32-unknown-unknown (spec 141 § 7, ADR-11331): getrandom 0.3's
-# `wasm_js` backend reads `crypto.getRandomValues` and returns an error (no fallback) when the page denies it. Same
-# crate and version snow already locks (0.3.4); the feature adds only js-sys/wasm-bindgen edges, both already in the
-# workspace graph. No native target links it.
+# Browser entropy for snow's Noise handshake on wasm32-unknown-unknown (spec 141 § 7, ADR-11331): getrandom 0.4's
+# `wasm_js` backend reads `crypto.getRandomValues` and returns an error (no fallback) when the page denies it. The
+# version must be the one snow links (0.4 since snow 0.10.3): a feature on another version leaves snow's copy without
+# a backend, which is a compile error. bevy_ecs reaches the same copy through rand 0.10. No native target links it.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 # The browser WebSocket binding (`regia_net::web::BrowserWebSocket`, ADR-11331): stable web-sys APIs only. Workspace
 # versions the web player already links; no new crate.
 wasm-bindgen = { workspace = true }
@@ -131,6 +134,16 @@ ring = { workspace = true }
 
 [[bench]]
 name = "entropy"
+harness = false
+
+# A HybridSocket's cost on the remote receive path against the bare UDP transport (ADR-16182).
+[[bench]]
+name = "hybrid_socket"
+harness = false
+
+# Per-client visibility filter cost of the external replication (ADR-16135; recorded, not asserted).
+[[bench]]
+name = "external_visibility"
 harness = false
 
 # These targets exercise the ECS adapters. Core transport tests and net_bench remain
@@ -268,6 +281,10 @@ name = "server_host_e2e"
 required-features = ["ecs"]
 
 [[test]]
+name = "server_host_longrun"
+required-features = ["ecs"]
+
+[[test]]
 name = "session"
 required-features = ["ecs"]
 
@@ -358,4 +375,56 @@ required-features = ["ecs"]
 
 [[example]]
 name = "net_state_bench"
+required-features = ["ecs"]
+
+# The ECS-free prediction driver (ADR-16136): reconcile + re-run cost at 8 and 30 ticks.
+[[bench]]
+name = "predict_driver"
+harness = false
+
+# Measures a game-owned simulation's replication bytes from a recorded state trace (`regia-trace 1`).
+[[example]]
+name = "encode_trace"
+required-features = ["ecs"]
+
+[[test]]
+name = "encode_trace"
+required-features = ["ecs"]
+
+# Client receive + apply + interpolate allocations on a steady tick (ADR-16184): its own binary (a counting allocator).
+[[test]]
+name = "client_apply_alloc"
+required-features = ["ecs"]
+
+# Client allocations of a spawn burst after a removal burst (ADR-16267): its own binary (a counting allocator).
+[[test]]
+name = "client_burst_alloc"
+required-features = ["ecs"]
+
+# Player-felt netcode harness (ADR-17195): listen host + 2 clients over LinkConditioner with full plugin schedule.
+[[test]]
+name = "play_feel"
+required-features = ["ecs"]
+
+# Slow/uneven-FPS client reproduction and decoupling harness (ADR-17190).
+[[test]]
+name = "slow_client"
+required-features = ["ecs"]
+
+# Cross-feature interactions: tiered prediction, play-feel policy, and slow-seat pump (ADR-17220).
+[[test]]
+name = "net_combo_interactions"
+required-features = ["ecs"]
+
+# Host-to-client gameplay rules transfer and mid-match prediction arming (ADR-17231).
+[[test]]
+name = "rules_transfer"
+required-features = ["ecs"]
+[[example]]
+name = "net_client_apply_bench"
+required-features = ["ecs"]
+
+# Headless motion soak through the complete fixed-step and presentation schedules.
+[[test]]
+name = "soak_jank"
 required-features = ["ecs"]

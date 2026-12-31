@@ -62,10 +62,14 @@ their icon.
   therefore gets a new picture, and an old picture is never shown as current. When the folder holds
   more than 256 MiB, the oldest pictures are removed until it holds three quarters of that. The folder
   is a cache: deleting it is always safe.
-- **Off the frame.** A background thread reads stored pictures, makes texture pictures, and evaluates
-  procedural plant graphs (`.pgraph.ron`). Model, material, and plant graph pictures are rendered on
-  the GPU, one per frame. A tile that scrolls out of view before
-  its request is handled drops the request.
+- **Off the frame.** A background thread reads stored pictures, makes texture pictures, reads model and
+  material files, and evaluates procedural plant graphs (`.pgraph.ron`). The thread that draws the
+  editor decodes no file (`ui_decodes` stays 0). It only renders model, material, and plant graph
+  pictures on the GPU, one per frame, once their files are loaded.
+- **Cancelling.** A tile in view renews its request every frame. Two frames after it scrolled away the
+  request is cancelled: taken off the queue (`dropped`), or skipped by the background thread when it
+  has not started on it (`cancelled`). A picture the thread has started on is finished and kept. A tile
+  that comes back in time takes its request up again.
 - **Changes.** The live asset watcher tells the cache which files changed. With the watcher off
   (`REGIA_ASSET_WATCH=0`), an edited texture keeps its old picture until the editor restarts.
 
@@ -77,7 +81,8 @@ Params:
 
 - `paths` (required): 1 to 256 paths under `assets/`, such as `assets/textures/rock.png`.
 - `wait` (default true): finish the requests before replying. Models and materials render only when
-  the editor has a GPU device. With `false`, the requests are only queued.
+  the editor has a GPU device. With `false`, the requests are only queued; they belong to no tile, so
+  scrolling does not cancel them.
 - `clear_memory` (default false): drop the in-memory pictures first, so the next answers come from
   disk.
 
@@ -95,7 +100,9 @@ Returns:
   - `unsupported`: no picture for this kind of file.
 - `stats`: `px`, `memory_entries`, `capacity`, `queued`, `in_flight`, `gpu_waiting`, and the counters
   `requests`, `memory_hits`, `file_stats`, `dispatched`, `disk_hits`, `made`, `rendered`, `failed`,
-  `evicted`, `dropped`, `stale_results`, `pruned_files`.
+  `evicted`, `dropped` (scrolled away before the background thread had the request), `cancelled`
+  (scrolled away after), `ui_decodes` (files decoded on the thread that draws the editor; 0),
+  `stale_results`, `pruned_files`.
 - `cache_dir`: the disk cache folder.
 
 The counters are how an agent checks the cache without a clock. A second call for the same paths adds
@@ -131,6 +138,8 @@ A wrong type or a tile outside 48..192 is an `invalid_params` error with
   grows by one (the folder), and `scans` is unchanged.
 - `editor.asset_thumbnails` twice on the same textures: the first reply has `origin: "made"` (or
   `"disk"` when the cache already had them), and the second adds only `memory_hits`.
+- `editor.content_view { grid: true }` on a folder of thousands of textures: `requests` grows by the tiles
+  on screen, not by the folder, and `ui_decodes` is 0.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

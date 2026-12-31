@@ -9,14 +9,14 @@
 //! Provenance: rapier3d public API (Apache-2.0) — `JointAxesMask` dof order
 //! (`LIN_X..LIN_Z` then `ANG_X..ANG_Z`), `ImpulseJoint::impulses`, typed joint builders.
 
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Mat3, Quat, Vec3};
 use regia_ecs::prelude::Entity;
 
-use super::{BodyId, JointId, JointOps};
-use crate::components::{Joint, JointKind, JointMotorConfig};
+use super::{BodyId, ExtendedJointSpec, JointId, JointOps};
+use crate::components::{Joint, JointKind, JointMotorConfig, PathControlPoint};
 use crate::convert::{from_rapier_rotation, to_rapier_rotation, to_rapier_vec3};
 use crate::world::PhysicsWorld;
-
 /// Normalizes a joint axis; rapier needs a unit axis (glam asserts on it in debug builds).
 /// A zero or non-finite axis falls back to +X with a warning.
 pub(crate) fn unit_axis(axis: Vec3) -> Vec3 {
@@ -28,7 +28,6 @@ pub(crate) fn unit_axis(axis: Vec3) -> Vec3 {
         }
     }
 }
-
 /// The joint frame of a [`JointKind::SwingTwist`]: X along the twist axis, Y along the bend
 /// axis made perpendicular to it, Z = X × Y. A bend axis parallel to the twist axis (or zero)
 /// falls back to any perpendicular.
@@ -40,14 +39,13 @@ pub(crate) fn swing_twist_basis(twist_axis: Vec3, bend_axis: Vec3) -> Quat {
     let z = x.cross(y);
     Quat::from_mat3(&Mat3::from_cols(x, y, z)).normalize()
 }
-
 /// Builds the rapier joint data for a [`JointKind`] with anchors applied. `relative` is the
 /// bodies' current relative rotation (`connected⁻¹ · this`), when both exist.
 /// `q` scaled to unit length, or `None` when its length is zero or not finite (glam 0.33's `Quat`
 /// has no `try_normalize`). It is `Quat::normalize` itself, checked afterwards: `Vec4::try_normalize`
 /// multiplies by the reciprocal length and rounds differently, which moved the determinism pins.
 fn unit_quat(q: Quat) -> Option<Quat> {
-    let unit = q.normalize();
+    let unit = crate::ccd::unit_rotation(q);
     unit.is_finite().then_some(unit)
 }
 
@@ -151,7 +149,10 @@ pub(crate) fn build_joint_data(
                 .unwrap_or(Quat::IDENTITY);
             // The clamped anchors: a non-finite one was counted above and sits at the origin.
             data.set_local_frame1(anchored_pose(anchor1, basis));
-            data.set_local_frame2(anchored_pose(anchor2, unit_quat(rest * basis).unwrap_or(basis)));
+            data.set_local_frame2(anchored_pose(
+                anchor2,
+                unit_quat(quat_mul(rest, basis)).unwrap_or(basis),
+            ));
             // Rapier measures frame 1 → frame 2, the inverse of this body's rotation relative
             // to the connected one, so a range [min, max] becomes [-max, -min]. A non-finite
             // bound is dropped (the axis stays free) and counted.
@@ -164,7 +165,6 @@ pub(crate) fn build_joint_data(
                     non_finite += 1;
                     continue;
                 };
-                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
                 data.set_limits(axis, [-hi, -lo]);
             }
             data
@@ -184,8 +184,233 @@ pub(crate) fn build_joint_data(
             }
             data
         }
+        JointKind::Gear { .. }
+        | JointKind::RackAndPinion { .. }
+        | JointKind::Pulley { .. }
+        | JointKind::Path { .. } => {
+            // Core-only constraint kinds: keep a disabled rapier placeholder carrying the anchors
+            // and contacts flag so handle bookkeeping and `JointOps` stay uniform while `phys_v2`
+            // creates the real constraint from `extended_joints`.
+            let mut data =
+                rapier3d::dynamics::GenericJointBuilder::new(rapier3d::dynamics::JointAxesMask::empty())
+                    .build();
+            data.set_local_anchor1(anchor1);
+            data.set_local_anchor2(anchor2);
+            data.set_enabled(false);
+            data
+        }
     };
     (data, non_finite)
+}
+
+/// Builds the validated core-only [`ExtendedJointSpec`] for `Gear`, `RackAndPinion`, `Pulley`
+/// and `Path` joints, returning `(Option<spec>, non_finite_count)`.
+pub(crate) fn build_extended_joint_spec(joint: &Joint) -> (Option<ExtendedJointSpec>, u64) {
+    let mut non_finite = 0u64;
+    let anchor_a = if joint.anchor.is_finite() {
+        joint.anchor
+    } else {
+        Vec3::ZERO
+    };
+    let anchor_b = if joint.connected_anchor.is_finite() {
+        joint.connected_anchor
+    } else {
+        Vec3::ZERO
+    };
+    let spec = match &joint.kind {
+        JointKind::Gear {
+            axis_a,
+            axis_b,
+            ratio,
+        } => {
+            if !axis_a.is_finite() {
+                non_finite += 1;
+            }
+            if !axis_b.is_finite() {
+                non_finite += 1;
+            }
+            let ratio = if ratio.is_finite() && ratio.abs() > 1.0e-6 {
+                *ratio
+            } else {
+                if !ratio.is_finite() {
+                    non_finite += 1;
+                }
+                1.0
+            };
+            Some(ExtendedJointSpec::Gear {
+                axis_a: unit_axis(*axis_a),
+                axis_b: unit_axis(*axis_b),
+                ratio,
+            })
+        }
+        JointKind::RackAndPinion {
+            hinge_axis,
+            slider_axis,
+            ratio,
+        } => {
+            if !hinge_axis.is_finite() {
+                non_finite += 1;
+            }
+            if !slider_axis.is_finite() {
+                non_finite += 1;
+            }
+            let ratio = if ratio.is_finite() && ratio.abs() > 1.0e-6 {
+                *ratio
+            } else {
+                if !ratio.is_finite() {
+                    non_finite += 1;
+                }
+                1.0
+            };
+            Some(ExtendedJointSpec::RackAndPinion {
+                hinge_axis: unit_axis(*hinge_axis),
+                slider_axis: unit_axis(*slider_axis),
+                ratio,
+            })
+        }
+        JointKind::Pulley {
+            fixed_point_a,
+            fixed_point_b,
+            ratio,
+            min_length,
+            max_length,
+        } => {
+            let fixed_point_a = if fixed_point_a.is_finite() {
+                *fixed_point_a
+            } else {
+                non_finite += 1;
+                Vec3::ZERO
+            };
+            let fixed_point_b = if fixed_point_b.is_finite() {
+                *fixed_point_b
+            } else {
+                non_finite += 1;
+                Vec3::ZERO
+            };
+            let ratio = if ratio.is_finite() && *ratio > 1.0e-6 {
+                *ratio
+            } else {
+                if !ratio.is_finite() {
+                    non_finite += 1;
+                }
+                1.0
+            };
+            let min_length = if min_length.is_finite() {
+                *min_length
+            } else {
+                non_finite += 1;
+                0.0
+            };
+            let max_length = if max_length.is_finite() {
+                *max_length
+            } else {
+                non_finite += 1;
+                -1.0
+            };
+            let (min_length, max_length) =
+                if min_length >= 0.0 && max_length >= 0.0 && min_length > max_length {
+                    (max_length, min_length)
+                } else {
+                    (min_length, max_length)
+                };
+            Some(ExtendedJointSpec::Pulley {
+                anchor_a,
+                anchor_b,
+                fixed_point_a,
+                fixed_point_b,
+                ratio,
+                min_length,
+                max_length,
+            })
+        }
+        JointKind::Path {
+            points,
+            looped,
+            rotation_mode,
+            motor_mode,
+            motor_target,
+            motor_stiffness,
+            motor_damping,
+            max_force,
+            max_friction,
+        } => {
+            let mut clean_points: Vec<PathControlPoint> = Vec::with_capacity(points.len());
+            for pt in points {
+                if pt.position.is_finite() && pt.tangent.is_finite() && pt.normal.is_finite() {
+                    clean_points.push(*pt);
+                } else {
+                    non_finite += 1;
+                }
+            }
+            if clean_points.len() < 2 {
+                clean_points = vec![
+                    PathControlPoint {
+                        position: Vec3::ZERO,
+                        tangent: Vec3::X,
+                        normal: Vec3::Y,
+                    },
+                    PathControlPoint {
+                        position: Vec3::X,
+                        tangent: Vec3::X,
+                        normal: Vec3::Y,
+                    },
+                ];
+            }
+            let motor_target = if motor_target.is_finite() {
+                *motor_target
+            } else {
+                non_finite += 1;
+                0.0
+            };
+            let motor_stiffness = if motor_stiffness.is_finite() && *motor_stiffness >= 0.0 {
+                *motor_stiffness
+            } else {
+                if !motor_stiffness.is_finite() {
+                    non_finite += 1;
+                }
+                0.0
+            };
+            let motor_damping = if motor_damping.is_finite() && *motor_damping >= 0.0 {
+                *motor_damping
+            } else {
+                if !motor_damping.is_finite() {
+                    non_finite += 1;
+                }
+                0.0
+            };
+            let max_force = if max_force.is_finite() && *max_force >= 0.0 {
+                *max_force
+            } else {
+                if !max_force.is_finite() {
+                    non_finite += 1;
+                }
+                0.0
+            };
+            let max_friction = if max_friction.is_finite() && *max_friction >= 0.0 {
+                *max_friction
+            } else {
+                if !max_friction.is_finite() {
+                    non_finite += 1;
+                }
+                0.0
+            };
+            Some(ExtendedJointSpec::Path {
+                anchor_a,
+                anchor_b,
+                points: clean_points,
+                looped: *looped,
+                rotation_mode: *rotation_mode,
+                motor_mode: *motor_mode,
+                motor_target,
+                motor_stiffness,
+                motor_damping,
+                max_force,
+                max_friction,
+            })
+        }
+        _ => None,
+    };
+    (spec, non_finite)
 }
 
 /// A motor config whose five fields are all finite; a NaN stiffness or damping would otherwise
@@ -199,12 +424,12 @@ impl JointMotorConfig {
             && self.max_force.is_finite()
     }
 }
-
-/// Returns the limits when both bounds are finite, else `None` (the axis stays free).
+/// Returns the limits in ascending order when both bounds are finite, else `None` (the axis stays
+/// free). A pair written high-then-low is the same range; an inverted one has no solution.
 fn finite_limits(limits: Option<(f32, f32)>) -> Option<(f32, f32)> {
-    limits.filter(|(min, max)| min.is_finite() && max.is_finite())
+    let (min, max) = limits.filter(|(min, max)| min.is_finite() && max.is_finite())?;
+    Some(if min <= max { (min, max) } else { (max, min) })
 }
-
 /// A finite anchor, else the origin (clamped before reaching rapier).
 fn finite_anchor(a: Vec3) -> rapier3d::math::Vector {
     if a.is_finite() {
@@ -213,12 +438,10 @@ fn finite_anchor(a: Vec3) -> rapier3d::math::Vector {
         rapier3d::math::Vector::ZERO
     }
 }
-
 /// A joint frame at an anchor already passed through `finite_anchor`.
 fn anchored_pose(anchor: rapier3d::math::Vector, rotation: Quat) -> rapier3d::math::Pose {
     rapier3d::math::Pose::from_parts(anchor, to_rapier_rotation(rotation))
 }
-
 /// Applies a motor config to a revolute/prismatic joint.
 fn apply_motor(joint: &mut impl Motorized, motor: &JointMotorConfig) {
     joint.set_motor(
@@ -231,7 +454,6 @@ fn apply_motor(joint: &mut impl Motorized, motor: &JointMotorConfig) {
         joint.set_motor_max_force(motor.max_force);
     }
 }
-
 /// The motor surface shared by rapier's revolute and prismatic joints.
 trait Motorized {
     /// Spring-damper motor towards a position/velocity.
@@ -257,7 +479,6 @@ impl Motorized for rapier3d::dynamics::PrismaticJoint {
         rapier3d::dynamics::PrismaticJoint::set_motor_max_force(self, max_force);
     }
 }
-
 /// The total linear constraint force a joint applied on the last substep (newtons).
 /// `dt` must be the substep duration (`substep_dt`), matching rapier's writeback of the
 /// last substep's impulses.
@@ -275,7 +496,6 @@ pub(crate) fn joint_linear_force(joint: &rapier3d::dynamics::ImpulseJoint, dt: f
     }
     force / dt
 }
-
 /// The torque (N·m) a joint carries, estimated from the last substep's impulses: the locked
 /// angular rows (3..6 in rapier's `JointAxesMask` order, in the joint frame), plus the angular
 /// limit impulses, plus the moment of the linear reaction about the joint point
@@ -294,16 +514,21 @@ fn joint_torque(physics: &PhysicsWorld, joint: &rapier3d::dynamics::ImpulseJoint
             torque += joint.data.limits[axis as usize].impulse.abs();
         }
     }
-    if let (Some(first), Some(second)) = (
-        physics.bodies.get(joint.body1()),
-        physics.bodies.get(joint.body2()),
-    ) {
+    if (impulses[0] != 0.0 || impulses[1] != 0.0 || impulses[2] != 0.0)
+        && let (Some(first), Some(second)) = (
+            physics.bodies.get(joint.body1()),
+            physics.bodies.get(joint.body2()),
+        )
+    {
         let (_, r1) = crate::convert::from_rapier_pose(first.position());
         let (t2, r2) = crate::convert::from_rapier_pose(second.position());
         let (_, frame) = crate::convert::from_rapier_pose(&joint.data.local_frame1);
         // The linear rows lie along the first body's joint frame (world axes = body · frame).
-        let force = (r1 * frame) * Vec3::new(impulses[0], impulses[1], impulses[2]);
-        let anchor = t2 + r2 * crate::convert::from_rapier_vec3(joint.data.local_anchor2());
+        let force = quat_rotate(
+            quat_mul(r1, frame),
+            Vec3::new(impulses[0], impulses[1], impulses[2]),
+        );
+        let anchor = t2 + quat_rotate(r2, crate::convert::from_rapier_vec3(joint.data.local_anchor2()));
         let com = crate::convert::from_rapier_vec3(second.center_of_mass());
         torque += (com - anchor).cross(force).length();
     }
@@ -320,35 +545,26 @@ impl JointOps for PhysicsWorld {
         no_contacts: bool,
     ) -> Option<(JointId, u64)> {
         let (handle_a, handle_b) = (a.to_handle(), b.to_handle());
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
         let (exists, relative) = {
             let v2 = self.backend.v2.read();
-            let exists = self
-                .bodies
-                .with_untracked(|store| store.set.contains(handle_a) && store.set.contains(handle_b));
+            let exists = v2.store.bodies.contains(handle_a.into_raw_parts())
+                && v2.store.bodies.contains(handle_b.into_raw_parts());
             let rot_of = |h: rapier3d::dynamics::RigidBodyHandle| -> Option<Quat> {
-                if !self.bodies.has_pending_change_for(h)
-                    && let Some(pose) = v2.authoritative_body_pose(h)
+                if self.bodies.has_pending_change_for(h)
+                    && let Some(rot) = self
+                        .bodies
+                        .with_existing_compat(|store| {
+                            store.set.get(h).map(|b| from_rapier_rotation(*b.rotation()))
+                        })
+                        .flatten()
                 {
-                    return Some(from_rapier_rotation(pose.rotation));
+                    return Some(rot);
                 }
-                self.bodies
-                    .with_untracked(|store| store.set.get(h).map(|b| from_rapier_rotation(*b.rotation())))
+                v2.body_pose_own(h).map(|(_, r)| r)
             };
             let rel = match (rot_of(handle_a), rot_of(handle_b)) {
-                (Some(ra), Some(rb)) => Some((rb.inverse() * ra).normalize()),
-                _ => None,
-            };
-            (exists, rel)
-        };
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        let (exists, relative) = {
-            let exists = self.bodies.contains(handle_a) && self.bodies.contains(handle_b);
-            let rotation_of = |h: rapier3d::dynamics::RigidBodyHandle| {
-                self.bodies.get(h).map(|b| from_rapier_rotation(*b.rotation()))
-            };
-            let rel = match (rotation_of(handle_a), rotation_of(handle_b)) {
-                (Some(ra), Some(rb)) => Some((rb.inverse() * ra).normalize()),
+                (Some(ra), Some(rb)) => Some(crate::ccd::unit_rotation(quat_mul(rb.inverse(), ra))),
                 _ => None,
             };
             (exists, rel)
@@ -356,7 +572,9 @@ impl JointOps for PhysicsWorld {
         if !exists {
             return None;
         }
-        let (mut data, non_finite) = build_joint_data(joint, relative);
+        let (mut data, mut non_finite) = build_joint_data(joint, relative);
+        let (extended, ext_non_finite) = build_extended_joint_spec(joint);
+        non_finite += ext_non_finite;
         if matches!(joint.kind, JointKind::Fixed)
             && let Some(relative) = relative
         {
@@ -368,8 +586,11 @@ impl JointOps for PhysicsWorld {
             data.set_contacts_enabled(false);
         }
         let jh = self.impulse_joints.insert(handle_a, handle_b, data, true);
+        if let Some(spec) = extended {
+            self.extended_joints.insert(jh, spec);
+        }
         self.joint_handles.insert(entity, jh);
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
         super::phys_v2::enqueue_insert_joint(self, jh);
         Some((JointId::from_rapier(jh), non_finite))
     }
@@ -388,7 +609,7 @@ impl JointOps for PhysicsWorld {
         if let Some(j) = self.impulse_joints.get_mut(joint.to_handle(), true) {
             j.data.set_contacts_enabled(enabled);
         }
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
         super::phys_v2::enqueue_set_joint_contacts(self, joint.to_handle(), enabled);
     }
 

@@ -1733,8 +1733,8 @@ fn a11_backspace_and_delete_while_composing_leave_the_committed_text() {
     assert_eq!(field(&app, mid).text, "acd");
 }
 
-/// UID-10 (ADR-9340 follow-up): an ellipsized single-line RTL label with a line break keeps its
-/// leading number on the first line instead of dropping it through cosmic-text's no-wrap ellipsis.
+/// UID-10 (ADR-9340 follow-up): an ellipsized RTL label with a line break keeps every paragraph
+/// and the leading number of each, instead of dropping the number or every paragraph after the first.
 #[test]
 fn rtl_ellipsis_preserves_leading_number_with_line_break() {
     use regia_ui::text::{TextOverflow, WrapMode};
@@ -1749,21 +1749,31 @@ fn rtl_ellipsis_preserves_leading_number_with_line_break() {
         .with_overflow(TextOverflow::Ellipsis);
     let box_w = first_only.size[0] * 0.6;
     let cut = fonts.shape(&label, 1.0, Some(box_w), &loc);
-    assert_eq!(cut.lines.len(), 1, "one ellipsized line: {:?}", cut.lines);
-    assert!(cut.truncated && cut.lines[0].ellipsized, "{:?}", cut.lines);
-    assert!(cut.lines[0].rtl, "first paragraph is RTL: {:?}", cut.lines);
+    assert_eq!(
+        cut.lines.len(),
+        2,
+        "both paragraphs stay; only the wide line ellipsizes: {:?}",
+        cut.lines
+    );
+    assert!(cut.lines[0].ellipsized, "{:?}", cut.lines);
+    assert!(cut.lines[0].rtl && cut.lines[1].rtl, "{:?}", cut.lines);
     assert_eq!(
         cut.lines[0].range[0], 0,
         "leading number is preserved when a line break follows: {:?}",
         cut.lines
     );
+    assert_eq!(
+        cut.lines[1].range[0], 0,
+        "the next paragraph keeps its leading number: {:?}",
+        cut.lines
+    );
     assert!(cut.size[0] <= box_w + 0.5, "{} vs {box_w}", cut.size[0]);
 
-    // Case 2: first paragraph fits box_w, but a second paragraph exists -> ellipsizes to 1 line
-    // and keeps the leading number.
+    // Case 2: both paragraphs fit box_w. Neither collapses into a one-line ellipsis.
     let short_multi = "123 مرحبا\n456 سطر ثاني";
     let short_first = fonts.shape(&Text::new("123 مرحبا"), 1.0, None, &loc);
-    let wide_w = short_first.size[0] + 60.0;
+    let short_second = fonts.shape(&Text::new("456 سطر ثاني"), 1.0, None, &loc);
+    let wide_w = short_first.size[0].max(short_second.size[0]) + 8.0;
     let short_cut = fonts.shape(
         &Text::new(short_multi)
             .with_wrap(WrapMode::None)
@@ -1772,14 +1782,14 @@ fn rtl_ellipsis_preserves_leading_number_with_line_break() {
         Some(wide_w),
         &loc,
     );
-    assert_eq!(short_cut.lines.len(), 1, "{:?}", short_cut.lines);
+    assert_eq!(short_cut.lines.len(), 2, "{:?}", short_cut.lines);
     assert!(
-        short_cut.truncated && short_cut.lines[0].ellipsized,
-        "multi-paragraph no-wrap ellipsis truncates after line 0: {:?}",
+        short_cut.lines.iter().all(|line| !line.ellipsized && line.rtl),
+        "paragraphs that fit stay whole and RTL: {:?}",
         short_cut.lines
     );
-    assert!(short_cut.lines[0].rtl, "{:?}", short_cut.lines);
     assert_eq!(short_cut.lines[0].range[0], 0, "{:?}", short_cut.lines);
+    assert_eq!(short_cut.lines[1].range[0], 0, "{:?}", short_cut.lines);
 }
 
 /// UID-10 (ADR-9340 follow-up): when a narrow box truncates an RTL paragraph that opens with a
@@ -1943,4 +1953,92 @@ fn ui_input_filters_registry_resolves_and_filters_named_rules() {
     let state2 =
         regia_ui::agent_bridge::call(app.world_mut(), "ui.state", &serde_json::json!({})).expect("ui.state");
     assert_eq!(state2["input_filters"], serde_json::json!(["hex"]));
+}
+
+/// The player's text scale enlarges the drawn text; the caret stays at the end of it.
+#[test]
+fn the_caret_follows_the_accessibility_text_scale() {
+    let clip = MemoryClipboard::default();
+    let mut app = app(&clip);
+    let parent = row(&mut app);
+    let e = input(&mut app, parent, 400.0, "abcdef", false);
+    app.world_mut().resource_mut::<FocusState>().focused = Some(e);
+    settle(&mut app);
+    let caret_at =
+        |app: &App| field(app, e).visual_caret().expect("a caret")[0] - rect(app, label(app, e))[0];
+    let normal = caret_at(&app);
+    app.world_mut()
+        .resource_mut::<regia_ui::UiAccessibility>()
+        .text_scale = 2.0;
+    settle(&mut app);
+    let label = label(&app, e);
+    let drawn = app
+        .world()
+        .get::<regia_ui::ShapedText>(label)
+        .expect("shaped")
+        .size[0];
+    assert!(drawn > normal * 1.8, "the text grew: {normal} to {drawn}");
+    let caret = caret_at(&app);
+    assert!(
+        (caret - drawn).abs() <= 1.5,
+        "caret at {caret}, text ends at {drawn}"
+    );
+}
+
+/// Under a split-screen camera the node rects start at the viewport: a click lands where the text
+/// is drawn, and the caret and IME rects are reported in window px.
+#[test]
+fn a_field_in_a_camera_viewport_maps_the_pointer_and_the_ime_rect() {
+    let clip = MemoryClipboard::default();
+    let mut app = app(&clip);
+    let parent = row(&mut app);
+    let e = input(&mut app, parent, 300.0, "hello world", false);
+    let world = app.world_mut();
+    let camera = world
+        .spawn(regia_render::Camera {
+            viewport: [0.5, 0.0, 0.5, 1.0],
+            ..Default::default()
+        })
+        .id();
+    let root = world.get::<ChildOf>(parent).unwrap().parent();
+    world.get_mut::<UiRoot>(root).unwrap().target = regia_ui::UiTarget::Camera(camera);
+    settle(&mut app);
+    let origin = app
+        .world()
+        .get::<regia_ui::UiTargetNode>(e)
+        .and_then(|t| t.window_origin)
+        .expect("a window camera's node");
+    assert_eq!(origin, [640.0, 0.0]);
+    let map = map_of(&mut app, e);
+    let [x, y, _, h] = rect(&app, label(&app, e));
+    let at = [origin[0] + x + map.caret(5)[0], origin[1] + y + h * 0.5];
+    pointer(&mut app, at);
+    button(&mut app, ButtonState::Pressed);
+    button(&mut app, ButtonState::Released);
+    settle(&mut app);
+    let f = field(&app, e);
+    assert_eq!(f.selection(), (5, 5), "the click is between the words");
+    let caret = f.visual_caret().expect("focused");
+    let ime = f.ime_rect().expect("focused");
+    assert!((caret[0] - at[0]).abs() <= 1.5, "caret {caret:?}, clicked {at:?}");
+    assert!((ime[0] - at[0]).abs() <= 1.5, "IME {ime:?}, clicked {at:?}");
+}
+
+/// A read-only field takes focus for selection and copy; a composition must not show in it.
+#[test]
+fn a_read_only_field_shows_no_composition() {
+    let clip = MemoryClipboard::default();
+    let mut app = app(&clip);
+    let parent = row(&mut app);
+    let e = input(&mut app, parent, 300.0, "ab", false);
+    app.world_mut().get_mut::<TextInput>(e).unwrap().read_only = true;
+    settle(&mut app);
+    app.world_mut().resource_mut::<FocusState>().focused = Some(e);
+    app.world_mut()
+        .write_message(ImeEvent::Preedit(Entity::PLACEHOLDER, "xyz".into()));
+    app.world_mut()
+        .write_message(ImeEvent::PreeditCursor(Entity::PLACEHOLDER, Some((1, 1))));
+    settle(&mut app);
+    let f = field(&app, e);
+    assert_eq!((f.preedit.as_str(), f.preedit_cursor), ("", None));
 }

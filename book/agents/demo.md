@@ -706,3 +706,9 @@ spectator.step {"frames": 60, "dt": 0.016, "movement": [0.0, 0.0, 1.0]}
 5. `demo.seek` to a tick, `demo.pause`, and `spectator.set` / `spectator.step` to move the spectator camera while the replay is paused. `spectator.bind` writes that pose onto a camera entity.
 
 <!-- /depth-2:method-reference -->
+
+## demo.screenshot_at
+
+On a playing demo, seek to `tick` and save one framebuffer PNG. Play permission, like `demo.seek`, because the seek changes the world. The parameters and the result, including `seek_ms`, `keyframe_tick` and `steps_to_replay`, are on the [playtest detectors](playtest-detectors.md) page. `width`, `height` and `camera` are checked and echoed. The picture is the primary window framebuffer.
+
+`demo_tick_out_of_range` means `tick` is past the recording. `demo_no_keyframe` means no snapshot keyframe sits at or before that tick. `demo_not_installed`, `demo_no_demo` and `demo_busy` match the other live demo methods. `F0011` means the tick is in range and this app has no renderer. The PNG stores the tick in a `tEXt` chunk named `tick`.

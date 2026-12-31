@@ -140,6 +140,46 @@ impl FoliageSway {
         graph.max_vertex_offset = graph.max_vertex_offset.max(s.max_offset());
     }
 
+    /// A palm in a steady trade wind: a tall crown, a 12 s gust and a flutter that does not
+    /// stop while the mean wind is non-zero. [`Self::default`] is unchanged.
+    #[must_use]
+    pub fn trade_palm() -> Self {
+        Self {
+            stiffness: 0.04,
+            height_m: 8.0,
+            flutter_m: 0.06,
+            gust_period_s: 12.0,
+            max_wind_m_per_s: 20.0,
+            style: WindStyle::Classic,
+        }
+    }
+
+    /// A broad-leaf shrub in the same trade: shorter than [`Self::trade_palm`], still moving
+    /// on every gust sample.
+    #[must_use]
+    pub fn trade_shrub() -> Self {
+        Self {
+            stiffness: 0.035,
+            height_m: 2.5,
+            flutter_m: 0.05,
+            gust_period_s: 12.0,
+            max_wind_m_per_s: 20.0,
+            style: WindStyle::Classic,
+        }
+    }
+
+    /// [`Self::apply`], then stores a card puff and a two-sided leaf-light strength in slot 14.
+    ///
+    /// Slot 14 stays `[max_wind, style, puff, leaf_light]`. The vertex stage reads only the
+    /// first two, so this does not move the shadow-pass vertices. A non-finite value is stored
+    /// as 0. [`Self::apply`] still writes zeros in those two lanes.
+    pub fn apply_leaf_light(&self, graph: &mut SurfaceGraph, puff: f32, leaf_light: f32) {
+        self.apply(graph);
+        let store = |v: f32| if v.is_finite() { v.clamp(0.0, 4.0) } else { 0.0 };
+        graph.params[FOLIAGE_SWAY_LIMIT_SLOT][2] = store(puff);
+        graph.params[FOLIAGE_SWAY_LIMIT_SLOT][3] = store(leaf_light);
+    }
+
     /// Non-finite or negative fields as zero, the gust period at least 0.1 s, the wind limit
     /// within [`FOLIAGE_WIND_MAX_M_PER_S`].
     #[must_use]
@@ -190,8 +230,9 @@ impl FoliageSway {
         let ngust = intensity * (0.55 + 0.45 * (nw + phase).sin());
         let amp = (s.stiffness * speed * ngust).min(0.5 * s.height_m);
         let h = ((world[1] - origin[1]) / s.height_m).clamp(0.0, 1.0);
-        let bend = amp * h * h;
-        let drop = amp * amp * h * h * h / (2.0 * s.height_m);
+        let h2 = h * h;
+        let bend = amp * h2;
+        let drop = (bend * amp) * (h / (2.0 * s.height_m));
         let band = wind_natural::flutter_band(s.species_seed());
         let detail = world[0] * 1.7 + world[1] * 0.9 + world[2] * 2.3;
         let flutter = s.flutter_m
@@ -241,8 +282,9 @@ impl FoliageSway {
         let gust = 0.7 + 0.2 * (w + phase).sin() + 0.1 * (3.0 * w + 1.7 * phase).sin();
         let amp = (s.stiffness * speed * gust).min(0.5 * s.height_m);
         let h = ((world[1] - origin[1]) / s.height_m).clamp(0.0, 1.0);
-        let bend = amp * h * h;
-        let drop = amp * amp * h * h * h / (2.0 * s.height_m);
+        let h2 = h * h;
+        let bend = amp * h2;
+        let drop = (bend * amp) * (h / (2.0 * s.height_m));
         let detail = world[0] * 1.7 + world[1] * 0.9 + world[2] * 2.3;
         let flutter = s.flutter_m * red.clamp(0.0, 1.0) * (speed / (speed + 5.0)) * (7.0 * w + detail).sin();
         [
@@ -749,5 +791,43 @@ mod tests {
         assert_eq!(on.cascade_count(), 4);
         assert_eq!(DynamicCasterPolicy::cascades(0, false).cascade_count(), 0);
         assert!(!DynamicCasterPolicy::OFF.refreshes());
+    }
+
+    #[test]
+    fn trade_presets_keep_moving_and_do_not_change_the_default() {
+        let bare = FoliageSway::default();
+        assert_eq!(bare.stiffness, 0.03);
+        assert_eq!(bare.height_m, 2.0);
+        assert_eq!(bare.flutter_m, 0.02);
+        assert_eq!(bare.gust_period_s, 4.0);
+        let palm = FoliageSway::trade_palm();
+        let mut graph = palm.graph("fn material_surface() {}");
+        assert_eq!(graph.params[FOLIAGE_SWAY_LIMIT_SLOT][2], 0.0);
+        assert_eq!(graph.params[FOLIAGE_SWAY_LIMIT_SLOT][3], 0.0);
+        palm.apply_leaf_light(&mut graph, 0.45, 1.0);
+        assert!((graph.params[FOLIAGE_SWAY_LIMIT_SLOT][2] - 0.45).abs() < 1.0e-6);
+        assert!((graph.params[FOLIAGE_SWAY_LIMIT_SLOT][3] - 1.0).abs() < 1.0e-6);
+        palm.apply_leaf_light(&mut graph, f32::NAN, f32::INFINITY);
+        assert_eq!(graph.params[FOLIAGE_SWAY_LIMIT_SLOT][2], 0.0);
+        assert_eq!(graph.params[FOLIAGE_SWAY_LIMIT_SLOT][3], 0.0);
+        palm.apply(&mut graph);
+        assert_eq!(graph.params[FOLIAGE_SWAY_LIMIT_SLOT][2], 0.0);
+        assert_eq!(graph.params[FOLIAGE_SWAY_LIMIT_SLOT][3], 0.0);
+        for t in (0..3600).step_by(12) {
+            let o = palm.offset(
+                [0.0, 8.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.0,
+                [0.0; 3],
+                t as f32,
+                [6.0, 0.0],
+            );
+            let horiz = (o[0] * o[0] + o[2] * o[2]).sqrt();
+            assert!(horiz > 0.05, "palm at t {t} moved {horiz}");
+        }
+        let shrub = FoliageSway::trade_shrub();
+        let o = shrub.offset([0.0, 2.5, 0.0], [0.0, 1.0, 0.0], 1.0, [0.0; 3], 6.0, [6.0, 0.0]);
+        let horiz = (o[0] * o[0] + o[2] * o[2]).sqrt();
+        assert!(horiz > 0.05, "shrub moved {horiz}");
     }
 }

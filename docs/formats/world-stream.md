@@ -14,6 +14,7 @@ Asset ids derive from the level id, so a recook gives the same ids:
 | Cell blob | `AssetId::sub_asset(level, "cells/<x>_<z>")` | `regia_world::format::CellBlob` |
 | HLOD proxy | `AssetId::sub_asset(level, "hlod/<node>")` | cooked mesh |
 | HLOD voxel proxy (ADR-3253) | `AssetId::sub_asset(level, "hlod/<node>/voxels")` | `regia_render::VoxelFarProxy` (`voxel-far`) |
+| HLOD canopy crowns (ADR-16649) | `AssetId::sub_asset(level, "hlod/<node>/crowns")` | `regia_render::CanopyCrowns` (`canopy-crowns`) |
 | HLOD voxel table (ADR-3253) | `AssetId::sub_asset(level, "hlod_voxels")` | `regia_world::hlod_voxels::HlodVoxels` |
 
 The manifest rows are `<level path>#wstream`, `#always`, `#cells/<x>_<z>` and `#hlod/<node>`.
@@ -54,7 +55,7 @@ its file. The runtime converts each root with `FloatingOrigin::to_local` when it
 A blob is read in this order: `blob_hash` against the file; header and type; `format_version`; the
 payload. A hash or header failure is `cell_corrupt`, a payload failure after a good hash `cell_decode`.
 
-## HLOD voxel table (`.wvoxels`, `format_version` 1, ADR-3253)
+## HLOD voxel table (`.wvoxels`, `format_version` 2, ADR-3253, ADR-16415)
 
 Written beside the world index only when the cook placed terrain scatter under some HLOD node (spec 78 § 11.6); a level
 without scatter has none and cooks the same bytes as before. Postcard in the standard cooked header; the header's
@@ -62,14 +63,20 @@ dependencies are the voxel proxies it names.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `format_version` | `u32` | 1. A newer version is refused (`Newer`); the runtime then opens the level without voxel proxies. |
+| `format_version` | `u32` | 2. A v1 table migrates to 2 with `shape` 0. A newer version is refused (`Newer`); the runtime then opens the level without voxel proxies. |
 | `level` | guid | The level; must match the cooked header's asset id. |
 | `resolution` | `u32` | Voxels along the longest axis of a node's scatter at its finest level, as cooked. |
 | `nodes` | `[Option<HlodVoxelNode>]` | One per tree node, in tree order (at most 4 194 304, never more than the tree has); `None` for a node with no scatter under it. |
 
-`HlodVoxelNode`: `proxy` (asset id of the cooked `VoxelFarProxy`), `anchor` (`[i64; 3]` origin-space cell its
-coordinates are relative to), `instances` (`u32`), `voxels` (`u32`, occupied voxels at the finest level), `voxel_size_m`
-(`f32`, finite and positive, else `Corrupt`), `bytes` (`u64`, the cooked proxy file).
+`HlodVoxelNode`: `proxy` (asset id of the cooked `VoxelFarProxy`, or of the cooked mesh when the node ships a skin, or of the
+cooked `CanopyCrowns` when it ships crowns),
+`anchor` (`[i64; 3]` origin-space cell its coordinates are relative to), `instances` (`u32`), `voxels` (`u32`, occupied
+voxels at the finest level), `voxel_size_m` (`f32`, finite and positive, else `Corrupt`), `bytes` (`u64`, the cooked
+proxy file), `shape` (`u8`, format v2, ADR-16415 and ADR-16649: `0` boxes, `1` skin, `2` crowns; any other value is
+`Corrupt`).
+
+A v1 table has no `shape` field. The loader migrates it to v2 with `shape` 0, and `regia upgrade-project` writes that
+v2 file. The current writer stamps `format_version` 2.
 
 ## Determinism
 

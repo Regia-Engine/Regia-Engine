@@ -89,7 +89,7 @@ Agent `data.code` is `F0002`, or `F0003` when the code ends in `_not_found`. The
 | `audio_patch_bad_op` | `upgrade` is not a boolean, `ops` is not an array, an op is unknown or missing a field, more than 32 ops were sent, or a present field has the wrong JSON type. |
 | `audio_patch_bad_index` | `index` is not an integer in range, including a negative index. |
 | `audio_patch_bad_value` | A number is not a finite f32, or a layer name is empty. |
-| `audio_patch_io_failed` | The file could not be written. No undo entry is pushed. |
+| `audio_patch_io_failed` | The file could not be written, or it changed on disk since it was opened or saved. No undo entry is pushed. After a change on disk the DSP Graph panel asks which copy to keep. |
 
 A body that has a version and does not deserialize is not `audio_patch_parse`: the open succeeds and
 `body_error` is set. Shape errors (`audio_patch_bad_op`) are reported before the open check.

@@ -294,6 +294,16 @@ pub struct InterestEntity {
     pub parent: Option<NetId>,
 }
 
+/// Takes `slot` off `owner`'s list, and the owner out of the map with its last slot.
+fn disown(owned_by: &mut HashMap<PeerId, Vec<u32>>, owner: PeerId, slot: u32) {
+    if let Some(list) = owned_by.get_mut(&owner) {
+        list.retain(|s| *s != slot);
+        if list.is_empty() {
+            owned_by.remove(&owner);
+        }
+    }
+}
+
 /// The cold per-entity inputs.
 #[derive(Debug, Clone)]
 struct EntityInfo {
@@ -1289,9 +1299,8 @@ impl NetInterest {
         }
         if let Some(h) = self.hot.get(index)
             && h.owner != PeerId::SERVER
-            && let Some(list) = self.owned_by.get_mut(&h.owner)
         {
-            list.retain(|s| *s != slot);
+            disown(&mut self.owned_by, h.owner, slot);
         }
         if let Some(i) = self.info.get_mut(index) {
             *i = None;
@@ -1435,11 +1444,8 @@ impl NetInterest {
             hot.id = ie.id;
             if !every && (fresh || hot.owner != ie.owner) {
                 // A full update rebuilds `owned_by`; a partial one moves the slot between lists.
-                if !fresh
-                    && hot.owner != PeerId::SERVER
-                    && let Some(list) = self.owned_by.get_mut(&hot.owner)
-                {
-                    list.retain(|s| *s != ie.slot);
+                if !fresh && hot.owner != PeerId::SERVER {
+                    disown(&mut self.owned_by, hot.owner, ie.slot);
                 }
                 if ie.owner != PeerId::SERVER {
                     self.owned_by.entry(ie.owner).or_default().push(ie.slot);
@@ -2125,5 +2131,32 @@ mod tests {
         assert_eq!(out, list(&[5]));
         merge_sorted(&list(&[5]), &[], &mut out);
         assert_eq!(out, list(&[5]));
+    }
+
+    /// Owners come and go while entities do not all change at once (partial updates). An owner
+    /// without entities leaves no entry.
+    #[test]
+    fn partial_updates_forget_owners_without_entities() {
+        let mut world = World::new();
+        let e = world.spawn(Transform::default()).id();
+        let mut interest = NetInterest::default();
+        let entity = |owner: u32| InterestEntity {
+            id: NetId(1),
+            slot: 0,
+            entity: e,
+            owner: PeerId(owner),
+            depth: 0,
+            dirty: true,
+            structure: true,
+            predicted: false,
+            parent: None,
+        };
+        for owner in 1..=50 {
+            let tick = NetTick(owner);
+            interest.update_from(&mut world, &[entity(owner)], false, &[], &[], tick);
+            assert_eq!(interest.owned_by.len(), 1, "a new owner replaces the old one");
+        }
+        interest.update_from(&mut world, &[], false, &[0], &[], NetTick(51));
+        assert!(interest.owned_by.is_empty(), "the entity is gone");
     }
 }

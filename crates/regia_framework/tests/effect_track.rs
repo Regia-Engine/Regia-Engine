@@ -412,3 +412,108 @@ fn seq07_effect_track_kind_and_deterministic_scrub() {
     let seq_player = SequencePlayer::new(sequence);
     assert!(seq_player.has_effect_sections());
 }
+
+/// An app that syncs effect sections, with `seq_sparks` in the scene's library.
+fn effect_app() -> App {
+    let mut library = VfxLibrary::new();
+    library.add(sample_effect_def()).expect("valid effect");
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        regia_scene::ScenePlugin,
+        regia_framework::sequencer::SequencerPlugin,
+    ))
+    .insert_resource(VfxScene::new(library));
+    app
+}
+
+/// Effect sections follow the player's own library, as its other tracks do. The global resource can
+/// hold other content at the same revision.
+#[test]
+fn effects_in_a_sub_sequence_play_from_the_players_library() {
+    use regia_framework::sequencer::{SequenceLibrary, SubSection};
+    let track = |name: &str, keys: Channel| Track {
+        name: name.into(),
+        target: String::new(),
+        property: String::new(),
+        keys,
+        enabled: true,
+        locked: false,
+        folder: None,
+        pre_extrap: CurveExtrap::Hold,
+        post_extrap: CurveExtrap::Hold,
+    };
+    let sequence = |track: Track| Sequence {
+        tracks: vec![track],
+        ..Sequence::default()
+    };
+    let effect = Channel::Effect(vec![EffectSection::new("seq_sparks", 0.0, 2.0)]);
+    let mut own = SequenceLibrary::default();
+    own.insert("fx", sequence(track("sparks", effect)));
+    let mut app = effect_app();
+    app.world_mut()
+        .resource_mut::<SequenceLibrary>()
+        .insert("other", Sequence::default());
+    let sub = Channel::Sub(vec![SubSection::new("fx", 0.0, 2.0)]);
+    let mut player = SequencePlayer::new(sequence(track("sub", sub)));
+    player.set_library(&own);
+    player.play();
+    let player = app.world_mut().spawn(player).id();
+    app.update();
+    let now = app.world().get::<SequencePlayer>(player).expect("player");
+    assert!(now.library().is_some_and(|l| l.get("fx").is_some()));
+    let sections = app.world().resource::<SequenceEffects>().sections(player);
+    assert_eq!(sections.len(), 1, "{sections:?}");
+}
+
+/// An effect on a bound entity sits where that entity is on this frame, so the sync reads the world
+/// transforms after they are propagated.
+#[test]
+fn a_bound_effect_reads_this_frames_world_transform() {
+    use regia_framework::sequencer::{Binding, SequenceBindings};
+    use regia_scene::{GlobalTransform, Transform};
+    let mut app = effect_app();
+    let at = Vec3::new(10.0, 0.0, 0.0);
+    let hand = app
+        .world_mut()
+        .spawn((Transform::from_translation(at), GlobalTransform::IDENTITY))
+        .id();
+    let mut player = SequencePlayer::new(Sequence {
+        tracks: vec![Track {
+            name: "sparks".into(),
+            target: "hand".into(),
+            property: String::new(),
+            keys: Channel::Effect(vec![EffectSection::new("seq_sparks", 0.0, 2.0)]),
+            enabled: true,
+            locked: false,
+            folder: None,
+            pre_extrap: CurveExtrap::Hold,
+            post_extrap: CurveExtrap::Hold,
+        }],
+        ..Sequence::default()
+    });
+    player.play();
+    app.world_mut().spawn((
+        player,
+        SequenceBindings::default().with("hand", Binding::Entity(hand)),
+    ));
+    app.update();
+    let origins: Vec<Vec3> = app
+        .world()
+        .resource::<VfxScene>()
+        .instances()
+        .map(regia_vfx::sim::VfxInstance::origin)
+        .collect();
+    assert_eq!(origins, [at]);
+    // The run above can land on the right order by luck: the schedule has to fix it.
+    let report = app.ambiguity_report();
+    let unordered: Vec<_> = report
+        .ranked()
+        .into_iter()
+        .filter(|(_, pair)| {
+            let has = |name: &str| pair.a.contains(name) || pair.b.contains(name);
+            has("sync_effects") && has("propagate_transforms")
+        })
+        .collect();
+    assert!(unordered.is_empty(), "{unordered:?}");
+}

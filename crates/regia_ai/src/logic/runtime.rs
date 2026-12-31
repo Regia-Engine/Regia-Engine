@@ -20,11 +20,19 @@ use super::def::{
     Binding, LOGIC_FORMAT_VERSION, LogicEvent, LogicGraphDef, LogicGraphError, MAX_ACTIONS_PER_RULE,
     MAX_LOCALS, MAX_RULES, MAX_SET_ENTRIES, MAX_WORLD_BOARDS,
 };
-use super::{LogicAuthority, LogicInbox, LogicWorldBlackboards};
+use super::{LogicAuthority, LogicEventPayload, LogicInbox, LogicWorldBlackboards};
 use crate::blackboard::{BbValue, Blackboard, assign_value};
 use crate::state_tree::{Condition, Literal, MAX_CONDITION_DEPTH};
 use crate::task::{BtContext, BtStatus, BtTask};
 use crate::tree::BtTaskRegistry;
+
+#[cfg(feature = "logic-eject")]
+pub mod compiled;
+mod program;
+
+pub use program::{
+    LogicKey, LogicProgram, LogicProgramDef, LogicScopes, LogicStep, LogicTasks, StepResult, status, text_is,
+};
 
 /// The most inbox events one tick takes; older ones beyond it are dropped with an `inbox_overflow`
 /// trace line.
@@ -55,13 +63,24 @@ pub enum LogicReloadOutcome {
     Restarted,
 }
 
+/// The blackboard a key of a graph names (spec 102 § 5). Ejected graphs (spec 143 § 4.5) name
+/// scopes with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Scope {
+pub enum LogicScope {
+    /// The graph's own locals (`local/<key>`).
     Local,
+    /// The blackboard of the entity that holds the graph (a bare key).
     Entity,
     /// A declared world blackboard, by its index in the graph's `world:` list (phase 3).
     World(usize),
+    /// The read-only payload of the event the rule fired on (`event/other`, `event/amount`,
+    /// `event/name`, `event/value`), copied into the rule when its chain starts.
+    Event,
 }
+use LogicScope as Scope;
+
+/// The keys of the `event/` scope.
+pub const EVENT_KEYS: [&str; 4] = ["other", "amount", "name", "value"];
 
 /// The three scopes a graph reads, for one evaluation (spec 102 § 5).
 struct Scopes<'a> {
@@ -70,6 +89,8 @@ struct Scopes<'a> {
     boards: Option<&'a LogicWorldBlackboards>,
     /// The graph's declared world boards (`Scope::World` indexes it).
     names: &'a [String],
+    /// The `event/` board of the firing being evaluated (empty outside one).
+    event: &'a Blackboard,
     empty: &'a Blackboard,
 }
 
@@ -79,6 +100,7 @@ impl<'a> Scopes<'a> {
         world: &'a World,
         entity: Entity,
         names: &'a [String],
+        event: &'a Blackboard,
         empty: &'a Blackboard,
     ) -> Self {
         Self {
@@ -86,6 +108,7 @@ impl<'a> Scopes<'a> {
             entity: world.get::<Blackboard>(entity).unwrap_or(empty),
             boards: world.get_resource::<LogicWorldBlackboards>(),
             names,
+            event,
             empty,
         }
     }
@@ -99,6 +122,7 @@ impl<'a> Scopes<'a> {
                 .get(i)
                 .and_then(|name| self.boards?.boards.get(name))
                 .unwrap_or(self.empty),
+            Scope::Event => self.event,
         }
     }
 }
@@ -110,6 +134,7 @@ fn scoped_label(scope: Scope, key: &str, names: &[String]) -> String {
         Scope::Local => format!("local/{key}"),
         Scope::Entity => key.to_string(),
         Scope::World(i) => format!("world/{}/{key}", names.get(i).map_or("?", String::as_str)),
+        Scope::Event => format!("event/{key}"),
     }
 }
 
@@ -120,9 +145,15 @@ enum KeyError {
 
 /// Splits a scoped key: `local/x`, `entity/x`, `world/<board>/x` (the board must be one of `world`,
 /// the graph's declared boards) or a bare key (entity scope). Any other prefix, or an undeclared
-/// board, is an unknown scope.
+/// board, is an unknown scope. `event/<k>` names the firing's payload; `k` must be one of
+/// [`EVENT_KEYS`].
 fn parse_key<'k>(key: &'k str, world: &[String]) -> Result<(Scope, &'k str), KeyError> {
-    let (scope, rest) = if let Some(rest) = key.strip_prefix("local/") {
+    let (scope, rest) = if let Some(rest) = key.strip_prefix("event/") {
+        if !rest.is_empty() && !EVENT_KEYS.contains(&rest) {
+            return Err(KeyError::Unknown);
+        }
+        (Scope::Event, rest)
+    } else if let Some(rest) = key.strip_prefix("local/") {
         (Scope::Local, rest)
     } else if let Some(rest) = key.strip_prefix("entity/") {
         (Scope::Entity, rest)
@@ -254,12 +285,17 @@ impl CBinding {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SetOp {
+/// What a `logic::SetBlackboard` action does to its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicSetOp {
+    /// Writes the value.
     Set,
+    /// Adds a number to the key (1 without a value); an unset key takes the delta.
     Increment,
+    /// Appends text to a string key; an unset key takes the text.
     Append,
 }
+use LogicSetOp as SetOp;
 
 enum CAction {
     Set {
@@ -283,6 +319,11 @@ enum CAction {
         set: Vec<(String, CBinding)>,
         /// The resolved `set` values handed to the task, kept between runs so a steady run
         /// overwrites them in place.
+        params: Vec<(String, BbValue)>,
+    },
+    /// A step of the graph's program (an ejected graph, spec 143 § 4.5): the program runs it.
+    Ejected {
+        /// The step's task parameters, kept between runs like those of `Task`.
         params: Vec<(String, BbValue)>,
     },
 }
@@ -317,6 +358,9 @@ struct CRule {
     chain: Option<usize>,
     /// The chain's current action has started (its `reset` ran and `action_started` was traced).
     chain_started: bool,
+    /// The `event/` board the running chain reads: the firing's payload, copied when the chain
+    /// started, so a suspended action keeps reading the event that started it.
+    event_copy: Blackboard,
 }
 
 struct CTimer {
@@ -487,11 +531,19 @@ pub struct LogicGraph {
     paused: bool,
     /// Events handed over by [`LogicGraph::send_event`] (or the inbox), delivered on the next tick.
     incoming: Vec<String>,
+    /// The payloads of `incoming` events that carry one, by index into `incoming`.
+    incoming_payloads: Vec<(usize, LogicEventPayload)>,
     /// Buffers of inbox event names this graph consumed, reused by its `logic::EmitEvent` actions
     /// (at most [`MAX_PENDING_EVENTS`]), so a graph that emits what it, or a peer that emits back,
     /// consumes allocates no event names (ADR-7282).
     spare_names: Vec<String>,
     queue: Vec<QEvent>,
+    /// The payloads of this tick's `queue` events that carry one, by index into `queue`.
+    queue_payloads: Vec<(usize, LogicEventPayload)>,
+    /// Some rule reads the `event/` scope: only then is the event board filled per firing.
+    uses_event: bool,
+    /// The `event/` board of the firing being delivered.
+    event_board: Blackboard,
     trace: TraceRing,
     /// Identifies this trace (kept across a reload, which moves the trace over), so a status that
     /// mirrors it can tell a continuation from another graph's trace.
@@ -505,6 +557,9 @@ pub struct LogicGraph {
     step_pending: bool,
     /// A breakpoint triggered during this tick: the graph pauses at its end.
     break_hit: bool,
+    /// The conditions and action steps of an ejected graph (spec 143 § 4.5); `None` for a graph
+    /// compiled from a definition, whose rules are interpreted.
+    program: Option<Box<dyn LogicProgram>>,
 }
 
 /// The breakpoint and disabled-rule lists a graph applies (phase 4).
@@ -696,6 +751,12 @@ fn compile_builtin(
                     return Err(bad(rule, "logic::SetBlackboard: key must be a string"));
                 };
                 let (scope, bare) = parse_key(k, world).map_err(|e| key_error(e, rule, k))?;
+                if scope == Scope::Event {
+                    return Err(bad(
+                        rule,
+                        format!("logic::SetBlackboard: {k:?} is read-only (the event/ scope)"),
+                    ));
+                }
                 fixed = Some((scope, bare.to_string()));
             }
             let op = match set.get("op") {
@@ -772,9 +833,16 @@ fn check_event(event: &LogicEvent, rule: &str, world: &[String]) -> Result<(), L
                 Ok(())
             }
         }
-        LogicEvent::BlackboardChanged { key } => parse_key(key, world)
-            .map(|_| ())
-            .map_err(|e| key_error(e, rule, key)),
+        LogicEvent::BlackboardChanged { key } => match parse_key(key, world) {
+            Ok((Scope::Event, _)) => Err(bad(
+                rule,
+                format!(
+                    "BlackboardChanged cannot watch {key:?}: the event/ scope holds no state between firings"
+                ),
+            )),
+            Ok(_) => Ok(()),
+            Err(e) => Err(key_error(e, rule, key)),
+        },
         LogicEvent::EntityEvent(name) => {
             if name.is_empty() {
                 Err(bad(rule, "the EntityEvent name is empty"))
@@ -797,6 +865,18 @@ impl LogicGraph {
     /// the `world:` list (board names), rule and local counts, local names and values, then each
     /// rule (name, event arm, condition depth and keys, action count, each action's task and `set`).
     pub fn compile(def: &LogicGraphDef, registry: &BtTaskRegistry) -> Result<Self, LogicGraphError> {
+        Self::compile_inner(def, registry, None)
+    }
+
+    /// [`LogicGraph::compile`], or with `program` the graph of an ejected module: the same checks and
+    /// the same schedule (events, timers, watches, priorities, cooldowns), but every condition and
+    /// action step is the program's, so no condition is compiled and no task is constructed here.
+    /// The flag beside the program says whether it reads the `event/` scope.
+    fn compile_inner(
+        def: &LogicGraphDef,
+        registry: &BtTaskRegistry,
+        program: Option<(Box<dyn LogicProgram>, bool)>,
+    ) -> Result<Self, LogicGraphError> {
         // A v1 definition built in code is a valid v2 one (v2 only adds the declaration lists).
         if def.format_version != LOGIC_FORMAT_VERSION
             && !super::logic_migration_sources().contains(&def.format_version)
@@ -873,7 +953,10 @@ impl LogicGraph {
             if !r.condition.is_finite() {
                 return Err(bad(&r.name, "a Compare constant is not finite"));
             }
-            let cond = CCond::compile(&r.condition, &r.name, world)?;
+            let cond = match program {
+                Some(_) => CCond::Leaf(Scope::Entity, Condition::Always),
+                None => CCond::compile(&r.condition, &r.name, world)?,
+            };
             if r.actions.len() > MAX_ACTIONS_PER_RULE {
                 return Err(LogicGraphError::TooManyActions(r.name.clone()));
             }
@@ -889,7 +972,9 @@ impl LogicGraph {
                         ),
                     ));
                 }
-                let action = if BUILTIN_TASKS.contains(&a.task.as_str()) {
+                let action = if program.is_some() {
+                    CAction::Ejected { params: Vec::new() }
+                } else if BUILTIN_TASKS.contains(&a.task.as_str()) {
                     check_declared_write(def, &a.task, &a.set, &r.name)?;
                     compile_builtin(&a.task, &a.set, &r.name, world)?
                 } else {
@@ -962,6 +1047,7 @@ impl LogicGraph {
                 cooldown_until: 0,
                 chain: None,
                 chain_started: false,
+                event_copy: Blackboard::new(),
             });
         }
         // Watches in key order; rules on a `BlackboardChanged` arm point at their watch.
@@ -985,6 +1071,10 @@ impl LogicGraph {
         }
         let mut order: Vec<usize> = (0..rules.len()).collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(rules[i].priority), i));
+        let (program, uses_event) = match program {
+            Some((program, reads_event)) => (Some(program), reads_event),
+            None => (None, def_reads_event(def)),
+        };
         Ok(Self {
             locals: locals_from(def),
             def: def.clone(),
@@ -997,8 +1087,12 @@ impl LogicGraph {
             started: false,
             paused: false,
             incoming: Vec::new(),
+            incoming_payloads: Vec::new(),
             spare_names: Vec::new(),
             queue: Vec::new(),
+            queue_payloads: Vec::new(),
+            uses_event,
+            event_board: Blackboard::new(),
             trace: TraceRing::default(),
             trace_id: NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed),
             evaluations: 0,
@@ -1006,10 +1100,22 @@ impl LogicGraph {
             debug: DebugLists::default(),
             step_pending: false,
             break_hit: false,
+            program,
         })
     }
 
+    /// Whether the graph runs an ejected program ([`LogicProgramDef::build`]) instead of
+    /// interpreting compiled rules.
+    pub fn is_ejected(&self) -> bool {
+        self.program.is_some()
+    }
+
     /// The definition this graph was compiled from.
+    ///
+    /// For an ejected program this describes only its schedule: declarations, events, priorities,
+    /// cooldowns and action paths. Conditions and action bindings live in the program instead.
+    /// Check [`Self::is_ejected`] before offering this definition for authoring or serialization;
+    /// it cannot reconstruct a graph from the generated Rust.
     pub fn def(&self) -> &LogicGraphDef {
         &self.def
     }
@@ -1250,6 +1356,13 @@ impl LogicGraph {
         self.incoming.push(name.into());
     }
 
+    /// Queues an event with a payload for the next tick; the rules it fires read the payload
+    /// through the `event/` scope.
+    pub fn send_event_with(&mut self, name: impl Into<String>, payload: LogicEventPayload) {
+        self.incoming_payloads.push((self.incoming.len(), payload));
+        self.incoming.push(name.into());
+    }
+
     /// Fixed steps until the next timer is due, when the graph has one and has started; the AI
     /// tick budget wakes a deferred graph on that step.
     pub fn steps_until_timer(&self) -> Option<u64> {
@@ -1304,7 +1417,14 @@ impl LogicGraph {
 
     /// The graph's scopes on `entity` in `world` (the world boards from [`LogicWorldBlackboards`]).
     fn scopes<'a>(&'a self, world: &'a World, entity: Entity) -> Scopes<'a> {
-        Scopes::of(&self.locals, world, entity, &self.def.world, &self.empty)
+        Scopes::of(
+            &self.locals,
+            world,
+            entity,
+            &self.def.world,
+            &self.empty,
+            &self.empty,
+        )
     }
 
     fn watch_state(watch: &CWatch, scopes: &Scopes<'_>) -> (u64, bool) {
@@ -1421,18 +1541,31 @@ impl LogicGraph {
         self.ticks = 0;
         self.started = false;
         self.incoming.clear();
+        self.incoming_payloads.clear();
+    }
+
+    fn task_instance(&mut self, rule: usize, action: usize) -> Option<&mut Box<dyn BtTask>> {
+        match &mut self.rules.get_mut(rule)?.actions.get_mut(action)?.action {
+            CAction::Task { task, .. } => Some(task),
+            CAction::Ejected { .. } => self.program.as_mut()?.task_instance(rule, action),
+            _ => None,
+        }
     }
 
     fn abort_chains(&mut self, ctx: &mut BtContext<'_>) {
-        for r in &mut self.rules {
+        for (ri, r) in self.rules.iter_mut().enumerate() {
             if let Some(ai) = r.chain.take()
                 && r.chain_started
-                && let Some(CActionSlot {
-                    action: CAction::Task { task, .. },
-                    ..
-                }) = r.actions.get_mut(ai)
             {
-                task.reset(ctx);
+                match r.actions.get_mut(ai).map(|slot| &mut slot.action) {
+                    Some(CAction::Task { task, .. }) => task.reset(ctx),
+                    Some(CAction::Ejected { .. }) => {
+                        if let Some(program) = &mut self.program {
+                            program.reset(ri, ai, ctx);
+                        }
+                    }
+                    _ => {}
+                }
             }
             r.chain_started = false;
         }
@@ -1485,6 +1618,7 @@ impl LogicGraph {
             }
         }
         next.incoming = std::mem::take(&mut self.incoming);
+        next.incoming_payloads = std::mem::take(&mut self.incoming_payloads);
         self.freeze_trace();
         next.trace = std::mem::take(&mut self.trace);
         next.trace_id = self.trace_id;
@@ -1509,13 +1643,14 @@ impl LogicGraph {
                 next.rules[ni].cooldown_until = self.rules[oi].cooldown_until;
                 if let Some(ai) = self.rules[oi].chain.take() {
                     // Same task paths (checked above): the running tasks move over with their state.
-                    for (n, o) in next.rules[ni].actions.iter_mut().zip(&mut self.rules[oi].actions) {
-                        if let (CAction::Task { task: nt, .. }, CAction::Task { task: ot, .. }) =
-                            (&mut n.action, &mut o.action)
+                    for action in 0..next.rules[ni].actions.len() {
+                        if let (Some(nt), Some(ot)) =
+                            (next.task_instance(ni, action), self.task_instance(oi, action))
                         {
                             std::mem::swap(nt, ot);
                         }
                     }
+                    next.rules[ni].event_copy = std::mem::take(&mut self.rules[oi].event_copy);
                     next.rules[ni].chain = Some(ai);
                     next.rules[ni].chain_started = self.rules[oi].chain_started;
                 }
@@ -1584,6 +1719,7 @@ impl LogicGraph {
                 self.spare_names.push(name);
             }
         }
+        self.queue_payloads.clear();
         if self.started {
             self.ticks = self.ticks.saturating_add(steps.max(1));
         } else {
@@ -1610,7 +1746,14 @@ impl LogicGraph {
         }
         // Watched keys written since the last tick, in key order.
         {
-            let scopes = Scopes::of(&self.locals, ctx.world, ctx.entity, &self.def.world, &self.empty);
+            let scopes = Scopes::of(
+                &self.locals,
+                ctx.world,
+                ctx.entity,
+                &self.def.world,
+                &self.empty,
+                &self.empty,
+            );
             for (i, w) in self.watches.iter_mut().enumerate() {
                 let (count, same) = Self::watch_state(w, &scopes);
                 if count == w.count && same {
@@ -1629,12 +1772,18 @@ impl LogicGraph {
         let mut incoming = std::mem::take(&mut self.incoming);
         // Traced at the end of the tick, so the lines of the events kept cannot push them out of the
         // bounded trace.
-        let overflow: Vec<String> = if incoming.len() > MAX_PENDING_EVENTS {
-            let excess = incoming.len() - MAX_PENDING_EVENTS;
+        let excess = incoming.len().saturating_sub(MAX_PENDING_EVENTS);
+        let overflow: Vec<String> = if excess > 0 {
             incoming.drain(..excess).collect()
         } else {
             Vec::new()
         };
+        let base = self.queue.len();
+        for (i, payload) in self.incoming_payloads.drain(..) {
+            if i >= excess && i - excess < incoming.len() {
+                self.queue_payloads.push((base + i - excess, payload));
+            }
+        }
         self.queue.extend(incoming.drain(..).map(QEvent::Named));
         self.incoming = incoming;
 
@@ -1651,8 +1800,8 @@ impl LogicGraph {
         self.order = order;
 
         let queue = std::mem::take(&mut self.queue);
-        for event in &queue {
-            self.deliver(event, ctx, authoritative);
+        for (index, event) in queue.iter().enumerate() {
+            self.deliver(event, index, ctx, authoritative);
         }
         self.queue = queue;
         for dropped in overflow {
@@ -1677,7 +1826,7 @@ impl LogicGraph {
         }
     }
 
-    fn deliver(&mut self, event: &QEvent, ctx: &mut BtContext<'_>, authoritative: bool) {
+    fn deliver(&mut self, event: &QEvent, index: usize, ctx: &mut BtContext<'_>, authoritative: bool) {
         // The label is typed: a timer or watch by index, an inbox name copied into the record's
         // reused text (ADR-7282), so delivering allocates nothing.
         let (label, name) = TraceEvent::of(event);
@@ -1701,6 +1850,14 @@ impl LogicGraph {
         if !armed {
             return;
         }
+        if self.uses_event {
+            let payload = self
+                .queue_payloads
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map(|(_, p)| p);
+            fill_event_board(&mut self.event_board, event, payload, &self.watches);
+        }
         // Neither the rules nor `run_chain` read the order, so it is lent out for the loop.
         let order = std::mem::take(&mut self.order);
         for &ri in &order {
@@ -1712,7 +1869,20 @@ impl LogicGraph {
                 continue;
             }
             self.evaluations = self.evaluations.saturating_add(1);
-            let holds = self.rules[ri].cond.eval(&self.scopes(ctx.world, ctx.entity));
+            let holds = {
+                let scopes = Scopes::of(
+                    &self.locals,
+                    ctx.world,
+                    ctx.entity,
+                    &self.def.world,
+                    &self.event_board,
+                    &self.empty,
+                );
+                match &self.program {
+                    Some(program) => program.condition(ri, &LogicScopes(scopes)),
+                    None => self.rules[ri].cond.eval(&scopes),
+                }
+            };
             if !holds {
                 self.record(
                     TraceKind::RuleRejected {
@@ -1754,6 +1924,10 @@ impl LogicGraph {
             }
             rule.chain = Some(0);
             rule.chain_started = false;
+            if self.uses_event {
+                // Bindings read the event as it was when the chain started.
+                rule.event_copy.clone_from(&self.event_board);
+            }
             self.run_chain(ri, ctx, authoritative);
         }
         self.order = order;
@@ -1773,8 +1947,14 @@ impl LogicGraph {
             if !self.rules[ri].chain_started {
                 self.rules[ri].chain_started = true;
                 self.record(TraceKind::ActionStarted { rule: ri, action: ai }, "");
-                if let CAction::Task { task, .. } = &mut self.rules[ri].actions[ai].action {
-                    task.reset(ctx);
+                match &mut self.rules[ri].actions[ai].action {
+                    CAction::Task { task, .. } => task.reset(ctx),
+                    CAction::Ejected { .. } => {
+                        if let Some(program) = &mut self.program {
+                            program.reset(ri, ai, ctx);
+                        }
+                    }
+                    _ => {}
                 }
             }
             let result = if authoritative || self.rules[ri].actions[ai].presentation {
@@ -1784,16 +1964,30 @@ impl LogicGraph {
                     empty,
                     def,
                     spare_names,
+                    program,
                     ..
                 } = self;
-                execute(
-                    &mut rules[ri].actions[ai].action,
-                    locals,
-                    empty,
-                    &def.world,
-                    spare_names,
-                    ctx,
-                )
+                let CRule {
+                    actions, event_copy, ..
+                } = &mut rules[ri];
+                match (&mut actions[ai].action, program) {
+                    (CAction::Ejected { params }, Some(program)) => {
+                        let mut step = LogicStep {
+                            world: &mut *ctx.world,
+                            entity: ctx.entity,
+                            dt: ctx.dt,
+                            locals,
+                            empty,
+                            event: &*event_copy,
+                            names: &def.world,
+                            spare_names,
+                            params,
+                            filled: 0,
+                        };
+                        program.step(ri, ai, &mut step)
+                    }
+                    (action, _) => execute(action, locals, empty, event_copy, &def.world, spare_names, ctx),
+                }
             } else {
                 // A peer without authority skips sim actions (spec 102 § 8): every built-in action
                 // and every registered task not marked presentation (`BtTaskRegistry::mark_presentation`).
@@ -1820,14 +2014,224 @@ impl LogicGraph {
     }
 }
 
-/// The live entity `value` names; `binding` labels the failure (only built on that path).
-fn entity_of(value: Option<BbValue>, world: &World, binding: &CBinding) -> Result<Entity, String> {
+/// Fills the `event/` board for one firing: `name` is the inbox name (a watched key's label for a
+/// `BlackboardChanged` firing, whose `value` is the key's new value), the rest comes from the
+/// payload. Keys the firing does not carry are removed, so a rule never reads an older event's
+/// value.
+fn fill_event_board(
+    board: &mut Blackboard,
+    event: &QEvent,
+    payload: Option<&LogicEventPayload>,
+    watches: &[CWatch],
+) {
+    let mut put = |key: &str, value: Option<&BbValue>| match value {
+        Some(v) => board.assign(key, v),
+        None => {
+            board.remove(key);
+        }
+    };
+    match event {
+        QEvent::Named(name) => {
+            put("name", Some(&BbValue::String(name.clone())));
+            let other = payload
+                .and_then(|p| p.other)
+                .map(|e| BbValue::Entity(e.to_bits()));
+            put("other", other.as_ref());
+            put("amount", payload.and_then(|p| p.amount.as_ref()));
+            put("value", payload.and_then(|p| p.value.as_ref()));
+        }
+        QEvent::Changed(w) => {
+            let watch = watches.get(*w);
+            put("name", watch.map(|w| BbValue::String(w.label.clone())).as_ref());
+            put("other", None);
+            put("amount", None);
+            put("value", watch.and_then(|w| w.value.as_ref()));
+        }
+        QEvent::Start | QEvent::Timer(_) => {
+            for key in EVENT_KEYS {
+                put(key, None);
+            }
+        }
+    }
+}
+
+/// Whether any key `def` reads names the `event/` scope (only such graphs fill an event board).
+fn def_reads_event(def: &LogicGraphDef) -> bool {
+    fn cond_reads(c: &Condition) -> bool {
+        match c {
+            Condition::Always => false,
+            Condition::Key(k) | Condition::Has(k) => k.starts_with("event/"),
+            Condition::Compare { key, .. } | Condition::Text { key, .. } => key.starts_with("event/"),
+            Condition::Not(inner) => cond_reads(inner),
+            Condition::All(items) | Condition::Any(items) => items.iter().any(cond_reads),
+        }
+    }
+    def.rules.iter().any(|r| {
+        cond_reads(&r.condition)
+            || r.actions.iter().any(|a| {
+                a.set
+                    .values()
+                    .any(|b| matches!(b, Binding::BbRef(k) if k.starts_with("event/")))
+            })
+    })
+}
+
+/// The live entity `value` names; `label` names the binding in the failure (only called on that
+/// path).
+fn entity_of(value: Option<BbValue>, world: &World, label: impl Fn() -> String) -> Result<Entity, String> {
     match value {
         Some(BbValue::Entity(bits)) => Entity::try_from_bits(bits)
             .filter(|e| world.get_entity(*e).is_ok())
-            .ok_or_else(|| format!("target {} is not a live entity", binding.label())),
-        Some(_) => Err(format!("target {} is not an entity value", binding.label())),
-        None => Err(format!("target {} is not set", binding.label())),
+            .ok_or_else(|| format!("target {} is not a live entity", label())),
+        Some(_) => Err(format!("target {} is not an entity value", label())),
+        None => Err(format!("target {} is not set", label())),
+    }
+}
+
+/// The key a `logic::SetBlackboard` step writes: its scope, the bare key, and the key as written
+/// (`path`, for failure text).
+#[derive(Clone, Copy)]
+struct WriteKey<'k> {
+    scope: Scope,
+    key: &'k str,
+    path: &'k str,
+}
+
+/// The failure of a write to the `event/` scope.
+fn read_only_key(path: &str) -> String {
+    format!("key {path:?} is read-only (the event/ scope)")
+}
+
+/// The longest string `append` makes, in bytes. An action that would pass it fails and the key keeps
+/// its value.
+const MAX_APPENDED_BYTES: usize = 64 * 1024;
+
+/// The write of a `logic::SetBlackboard` step: applies `op` with `value` to the key `to` of the
+/// graph on `entity`. The entity blackboard and a declared world board are added when missing.
+fn write_key(
+    locals: &mut Blackboard,
+    names: &[String],
+    world: &mut World,
+    entity: Entity,
+    to: WriteKey<'_>,
+    op: SetOp,
+    value: Option<&BbValue>,
+) -> Result<(), String> {
+    let WriteKey { scope, key: k, path } = to;
+    if scope == Scope::Entity && world.get::<Blackboard>(entity).is_none() {
+        let Ok(mut e) = world.get_entity_mut(entity) else {
+            return Err("the graph entity is gone".to_string());
+        };
+        e.insert(Blackboard::new());
+    }
+    let mut entity_bb;
+    let mut boards;
+    let bb: &mut Blackboard = match scope {
+        Scope::Local => locals,
+        Scope::Entity => {
+            entity_bb = world
+                .get_mut::<Blackboard>(entity)
+                .ok_or_else(|| "the graph entity has no blackboard".to_string())?;
+            &mut entity_bb
+        }
+        Scope::Event => return Err(read_only_key(path)),
+        Scope::World(i) => {
+            let name = names
+                .get(i)
+                .ok_or_else(|| format!("key {path:?} names no declared world board"))?;
+            boards = world.get_resource_or_insert_with(LogicWorldBlackboards::default);
+            // Looked up by reference first: `entry` would copy the name on every write.
+            if !boards.boards.contains_key(name) {
+                boards.boards.insert(name.clone(), Blackboard::new());
+            }
+            boards
+                .boards
+                .get_mut(name)
+                .ok_or_else(|| format!("key {path:?} names no declared world board"))?
+        }
+    };
+    match op {
+        SetOp::Set => bb.assign(k, value.ok_or_else(|| "no value".to_string())?),
+        SetOp::Increment => {
+            let delta = value.unwrap_or(&BbValue::Int(1));
+            let new = match (bb.get(k), delta) {
+                (None, d @ (BbValue::Int(_) | BbValue::Float(_))) => d.clone(),
+                (Some(BbValue::Int(a)), BbValue::Int(b)) => BbValue::Int(a.saturating_add(*b)),
+                (Some(BbValue::Int(a)), BbValue::Float(b)) => BbValue::Float(*a as f32 + b),
+                (Some(BbValue::Float(a)), BbValue::Int(b)) => BbValue::Float(a + *b as f32),
+                (Some(BbValue::Float(a)), BbValue::Float(b)) => BbValue::Float(a + b),
+                _ => return Err(format!("{path} cannot be incremented")),
+            };
+            bb.assign(k, &new);
+        }
+        SetOp::Append => match (bb.get(k), value) {
+            (None, Some(s @ BbValue::String(_))) => bb.assign(k, s),
+            (Some(BbValue::String(have)), Some(BbValue::String(s))) => {
+                if have.len().saturating_add(s.len()) > MAX_APPENDED_BYTES {
+                    return Err(format!(
+                        "{path} cannot be appended to: the text would pass {MAX_APPENDED_BYTES} bytes"
+                    ));
+                }
+                bb.append_str(k, s);
+            }
+            _ => return Err(format!("{path} cannot be appended to")),
+        },
+    }
+    Ok(())
+}
+
+/// The delivery of a `logic::EmitEvent` step: queues the event `text` in the inbox of `target`.
+/// The name is written into a spare buffer from an event the graph consumed, so emitting allocates
+/// no name.
+fn emit_named(
+    spare_names: &mut Vec<String>,
+    world: &mut World,
+    text: &str,
+    target: Entity,
+) -> Result<(), String> {
+    let mut name = spare_names.pop().unwrap_or_default();
+    name.clear();
+    name.push_str(text);
+    let Ok(mut e) = world.get_entity_mut(target) else {
+        return Err("the target entity is gone".to_string());
+    };
+    match e.get_mut::<LogicInbox>() {
+        Some(mut inbox) => inbox.events.push(name),
+        None => {
+            e.insert(LogicInbox {
+                events: vec![name],
+                ..LogicInbox::default()
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The effect of `logic::EnableEntity` and `logic::DisableEntity` on `target`.
+fn toggle_entity(world: &mut World, target: Entity, enable: bool) -> Result<(), String> {
+    let Ok(mut e) = world.get_entity_mut(target) else {
+        return Err("the target entity is gone".to_string());
+    };
+    if enable {
+        e.remove::<Disabled>();
+    } else {
+        e.insert(Disabled);
+    }
+    Ok(())
+}
+
+/// Copies a task's resolved parameters onto the blackboard of the graph entity, adding the
+/// blackboard when the entity has none.
+fn publish_params(world: &mut World, entity: Entity, params: &[(String, BbValue)]) {
+    if world.get::<Blackboard>(entity).is_none()
+        && let Ok(mut e) = world.get_entity_mut(entity)
+    {
+        e.insert(Blackboard::new());
+    }
+    if let Some(mut bb) = world.get_mut::<Blackboard>(entity) {
+        for (k, v) in params {
+            bb.assign(k, v);
+        }
     }
 }
 
@@ -1836,6 +2240,7 @@ fn execute(
     action: &mut CAction,
     locals: &mut Blackboard,
     empty: &Blackboard,
+    event_bb: &Blackboard,
     names: &[String],
     spare_names: &mut Vec<String>,
     ctx: &mut BtContext<'_>,
@@ -1853,7 +2258,8 @@ fn execute(
             let (path, scope, k): (&str, Scope, &str) = match (fixed.as_ref(), &*key) {
                 (Some((scope, k)), CBinding::Literal(BbValue::String(path))) => (path, *scope, k),
                 _ => {
-                    let resolved = key.resolve(&Scopes::of(locals, ctx.world, entity, names, empty));
+                    let resolved =
+                        key.resolve(&Scopes::of(locals, ctx.world, entity, names, event_bb, empty));
                     let Some(BbValue::String(p)) = resolved else {
                         return Err(format!("key {} is not a string", key.label()));
                     };
@@ -1863,6 +2269,9 @@ fn execute(
                     (dynamic_path.as_str(), scope, k)
                 }
             };
+            if scope == Scope::Event {
+                return Err(read_only_key(path));
+            }
             // A literal value is borrowed; a `BbRef` is read now (a copy: the write below needs the
             // world mutably).
             let referenced;
@@ -1870,72 +2279,18 @@ fn execute(
                 None => None,
                 Some(CBinding::Literal(v)) => Some(v),
                 Some(b) => {
-                    let s = Scopes::of(locals, ctx.world, entity, names, empty);
+                    let s = Scopes::of(locals, ctx.world, entity, names, event_bb, empty);
                     referenced = b.resolve(&s).ok_or_else(|| format!("{} is not set", b.label()))?;
                     Some(&referenced)
                 }
             };
-            if scope == Scope::Entity && ctx.world.get::<Blackboard>(entity).is_none() {
-                let Ok(mut e) = ctx.world.get_entity_mut(entity) else {
-                    return Err("the graph entity is gone".to_string());
-                };
-                e.insert(Blackboard::new());
-            }
-            let mut entity_bb;
-            let mut boards;
-            let bb: &mut Blackboard = match scope {
-                Scope::Local => locals,
-                Scope::Entity => {
-                    entity_bb = ctx
-                        .world
-                        .get_mut::<Blackboard>(entity)
-                        .ok_or_else(|| "the graph entity has no blackboard".to_string())?;
-                    &mut entity_bb
-                }
-                Scope::World(i) => {
-                    let name = names
-                        .get(i)
-                        .ok_or_else(|| format!("key {path:?} names no declared world board"))?;
-                    boards = ctx
-                        .world
-                        .get_resource_or_insert_with(LogicWorldBlackboards::default);
-                    // Looked up by reference first: `entry` would copy the name on every write.
-                    if !boards.boards.contains_key(name) {
-                        boards.boards.insert(name.clone(), Blackboard::new());
-                    }
-                    boards
-                        .boards
-                        .get_mut(name)
-                        .ok_or_else(|| format!("key {path:?} names no declared world board"))?
-                }
-            };
-            match op {
-                SetOp::Set => bb.assign(k, value.ok_or_else(|| "no value".to_string())?),
-                SetOp::Increment => {
-                    let delta = value.unwrap_or(&BbValue::Int(1));
-                    let new = match (bb.get(k), delta) {
-                        (None, d @ (BbValue::Int(_) | BbValue::Float(_))) => d.clone(),
-                        (Some(BbValue::Int(a)), BbValue::Int(b)) => BbValue::Int(a.saturating_add(*b)),
-                        (Some(BbValue::Int(a)), BbValue::Float(b)) => BbValue::Float(*a as f32 + b),
-                        (Some(BbValue::Float(a)), BbValue::Int(b)) => BbValue::Float(a + *b as f32),
-                        (Some(BbValue::Float(a)), BbValue::Float(b)) => BbValue::Float(a + b),
-                        _ => return Err(format!("{path} cannot be incremented")),
-                    };
-                    bb.assign(k, &new);
-                }
-                SetOp::Append => match (bb.get(k), value) {
-                    (None, Some(s @ BbValue::String(_))) => bb.assign(k, s),
-                    (Some(BbValue::String(_)), Some(BbValue::String(s))) => {
-                        bb.append_str(k, s);
-                    }
-                    _ => return Err(format!("{path} cannot be appended to")),
-                },
-            }
+            let to = WriteKey { scope, key: k, path };
+            write_key(locals, names, ctx.world, entity, to, *op, value)?;
             Ok(BtStatus::Success)
         }
         CAction::Emit { event, target } => {
             let (referenced, target_value) = {
-                let s = Scopes::of(locals, ctx.world, entity, names, empty);
+                let s = Scopes::of(locals, ctx.world, entity, names, event_bb, empty);
                 (
                     match &*event {
                         CBinding::Literal(_) => None,
@@ -1955,21 +2310,9 @@ fn execute(
             }
             let target = match target_value {
                 None => entity,
-                Some((v, binding)) => entity_of(v, ctx.world, binding)?,
+                Some((v, binding)) => entity_of(v, ctx.world, || binding.label())?,
             };
-            // A spare buffer from an event this graph consumed: emitting allocates no name.
-            let mut name = spare_names.pop().unwrap_or_default();
-            name.clear();
-            name.push_str(text);
-            let Ok(mut e) = ctx.world.get_entity_mut(target) else {
-                return Err("the target entity is gone".to_string());
-            };
-            match e.get_mut::<LogicInbox>() {
-                Some(mut inbox) => inbox.events.push(name),
-                None => {
-                    e.insert(LogicInbox { events: vec![name] });
-                }
-            }
+            emit_named(spare_names, ctx.world, text, target)?;
             Ok(BtStatus::Success)
         }
         CAction::Toggle { enable, target } => {
@@ -1977,26 +2320,19 @@ fn execute(
                 None => entity,
                 Some(t) => {
                     let v = {
-                        let s = Scopes::of(locals, ctx.world, entity, names, empty);
+                        let s = Scopes::of(locals, ctx.world, entity, names, event_bb, empty);
                         t.resolve(&s)
                     };
-                    entity_of(v, ctx.world, t)?
+                    entity_of(v, ctx.world, || t.label())?
                 }
             };
-            let Ok(mut e) = ctx.world.get_entity_mut(target) else {
-                return Err("the target entity is gone".to_string());
-            };
-            if *enable {
-                e.remove::<Disabled>();
-            } else {
-                e.insert(Disabled);
-            }
+            toggle_entity(ctx.world, target, *enable)?;
             Ok(BtStatus::Success)
         }
         CAction::Task { task, set, params } => {
             if !set.is_empty() {
                 {
-                    let s = Scopes::of(locals, ctx.world, entity, names, empty);
+                    let s = Scopes::of(locals, ctx.world, entity, names, event_bb, empty);
                     if params.len() != set.len() {
                         params.clear();
                         params.extend(set.iter().map(|(k, _)| (k.clone(), BbValue::Bool(false))));
@@ -2016,19 +2352,11 @@ fn execute(
                     }
                 }
                 task.logic_params(params);
-                if ctx.world.get::<Blackboard>(entity).is_none()
-                    && let Ok(mut e) = ctx.world.get_entity_mut(entity)
-                {
-                    e.insert(Blackboard::new());
-                }
-                if let Some(mut bb) = ctx.world.get_mut::<Blackboard>(entity) {
-                    for (k, v) in params.iter() {
-                        bb.assign(k, v);
-                    }
-                }
+                publish_params(ctx.world, entity, params);
             }
             Ok(task.tick(ctx))
         }
+        CAction::Ejected { .. } => Err("the graph has no program for this action".to_string()),
     }
 }
 
@@ -2057,6 +2385,7 @@ impl<'a> LogicScopeView<'a> {
             entity: self.entity,
             boards: self.boards,
             names: self.world,
+            event: &EMPTY,
             empty: &EMPTY,
         }
     }

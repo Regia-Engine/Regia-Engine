@@ -35,9 +35,10 @@
 //! come from a seed (a 4 to 9 Hz mode, the other two axes within 15 percent of it), so the same
 //! blast and the same seed play back identically.
 
+use regia_core::blast_front::{overpressure_ratio, travel_seconds};
 use regia_core::math::{EulerRot, Quat, Rng, Vec3};
 
-/// Speed of sound used for the airblast (m/s): the crash effects' blast-front speed, one constant
+/// Speed of sound the airblast slows to (m/s): the crash effects' far blast-front speed, one constant
 /// for the shake, the visible front and the vegetation gust (ADR-1497). Defined in
 /// `regia_core::SPEED_OF_SOUND_M_S` so a server build (without the `client` feature and its
 /// `regia_vfx`) sees it too; `regia_vfx::crash::SHOCK_FRONT_SPEED` re-exports the same constant.
@@ -76,7 +77,9 @@ pub struct GroundShock {
     pub coupling: f32,
     /// Seismic P-wave speed (m/s).
     pub p_speed_m_s: f32,
-    /// Airblast speed (m/s).
+    /// Airblast speed (m/s). A positive value is a constant speed; `0` (the default, and what any
+    /// non-positive or non-finite value reads as) follows the decaying front of the yield
+    /// (`regia_core::blast_front`, ADR-17526), the clock of the crash effects.
     pub air_speed_m_s: f32,
     /// Effective lever of the tripod, from the ground to the camera's optical centre (metres).
     pub lever_m: f32,
@@ -165,7 +168,7 @@ impl Default for GroundShock {
             yield_kt: 0.35,
             coupling: 0.05,
             p_speed_m_s: P_WAVE_SPEED_M_S,
-            air_speed_m_s: AIR_SPEED_M_S,
+            air_speed_m_s: 0.0,
             lever_m: 1.0,
             mount_q: 0.8,
             area_m2: 0.01,
@@ -182,12 +185,13 @@ impl Default for GroundShock {
 }
 
 impl GroundShock {
-    /// The strengths of ADR-1457: a lightly damped mount (`Q` 10), the airblast ringing for
+    /// The strengths of ADR-1457, the airblast at the constant speed of sound: a lightly damped mount (`Q` 10), the airblast ringing for
     /// seconds at the mount's modes, and no perceptual bounds. At 3.3 km, 0.35 kt this tilts the
     /// camera 0.093 degrees for the seismic wave (10 px at 4K on a 20 degree lens).
     pub fn legacy() -> Self {
         Self {
             mount_q: 10.0,
+            air_speed_m_s: AIR_SPEED_M_S,
             stiffness_n_m: 12_000.0,
             air_decay_s: 0.9,
             air_shape: ShakeShape::Oscillation,
@@ -270,15 +274,12 @@ impl GroundShock {
         if !distance_m.is_finite() {
             return 0.0;
         }
-        let w_kg = f64::from(self.yield_kt.max(0.0)) * KG_PER_KT * Self::finite_or(self.surface_factor, 1.8);
+        let w_kg = self.blast_charge_kg();
         if w_kg <= 0.0 {
             return 0.0;
         }
         let z = (f64::from(distance_m.max(0.0)) / w_kg.cbrt()).max(MIN_Z);
-        let num = 808.0 * (1.0 + (z / 4.5).powi(2));
-        let den =
-            ((1.0 + (z / 0.048).powi(2)) * (1.0 + (z / 0.32).powi(2)) * (1.0 + (z / 1.35).powi(2))).sqrt();
-        (AMBIENT_PA * num / den) as f32
+        (AMBIENT_PA * overpressure_ratio(z)) as f32
     }
 
     /// Peak camera rotation from the airblast at `distance_m`, radians (`dynamic · p · A / k / L`,
@@ -307,7 +308,12 @@ impl GroundShock {
 
     /// [`air_delay_s`](Self::air_delay_s) in double precision, for exact step counts.
     pub fn air_delay_f64(&self, distance_m: f32) -> f64 {
-        delay(distance_m, self.air_speed_m_s, AIR_SPEED_M_S)
+        travel_seconds(self.air_speed_m_s, self.blast_charge_kg() as f32, distance_m)
+    }
+
+    /// The effective free-air charge of the airblast, kg: the yield times the surface factor.
+    fn blast_charge_kg(&self) -> f64 {
+        f64::from(self.yield_kt.max(0.0)) * KG_PER_KT * Self::finite_or(self.surface_factor, 1.8)
     }
 
     /// Everything the blast does at `distance_m`.
@@ -624,7 +630,9 @@ mod tests {
             "{}",
             g.seismic_delay_s(d)
         );
-        assert!((g.air_delay_s(d) - 9.62).abs() < 0.01);
+        // The decaying front of 0.35 kt, ahead of the 9.62 s of sound (ADR-17526).
+        assert!((g.air_delay_s(d) - 8.927).abs() < 0.01);
+        assert!((GroundShock::legacy().air_delay_s(d) - 9.62).abs() < 0.01);
         assert!(g.seismic_delay_s(d) < g.air_delay_s(d));
         assert_eq!(g.seismic_delay_s(f32::NAN), 0.0);
         let bad = GroundShock {

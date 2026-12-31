@@ -3,21 +3,23 @@
 // The 2D draw list (`regia_quick::draw2d`): one instanced quad per instance, coverage per pixel.
 // Coordinates are physical pixels, origin top-left, +Y down. Colours are premultiplied linear;
 // `u.encode` = 1 writes sRGB-encoded premultiplied values for an 8-bit unorm target.
+// `u.display` = 1 (display-space blending, always with `u.encode` = 1): image and colour-glyph
+// texels hold display values premultiplied in display space and are written as stored, times the
+// tint's display value.
 
 struct U {
     size: vec2<f32>,
     encode: f32,
-    pad: f32,
+    display: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var mono_pages: texture_2d_array<f32>;
 @group(0) @binding(3) var color_pages: texture_2d_array<f32>;
-@group(0) @binding(4) var img0: texture_2d<f32>;
-@group(0) @binding(5) var img1: texture_2d<f32>;
-@group(0) @binding(6) var img2: texture_2d<f32>;
-@group(0) @binding(7) var img3: texture_2d<f32>;
+// The image slot of the current draw: the layer binds one slot's texture per run of instances,
+// so `params.w` (the slot) needs no branch here.
+@group(1) @binding(0) var img: texture_2d<f32>;
 
 const KIND_BOX: f32 = 0.0;
 const KIND_SEGMENT: f32 = 1.0;
@@ -26,6 +28,17 @@ const KIND_COLOR_GLYPH: f32 = 3.0;
 const KIND_IMAGE: f32 = 4.0;
 const KIND_OUTLINE: f32 = 5.0;
 const KIND_TRIANGLE: f32 = 6.0;
+
+// A segment no longer than this many pixels is a point: a disc with round caps, else nothing.
+const SEGMENT_POINT: f32 = 1.0e-6;
+
+// The unit direction of `e` (length `len`). A point has none; its disc is the same in every one.
+fn segment_direction(e: vec2<f32>, len: f32) -> vec2<f32> {
+    if (len <= SEGMENT_POINT) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    return e / len;
+}
 
 struct In {
     @location(0) geo: vec4<f32>,
@@ -58,8 +71,8 @@ fn vs(@builtin(vertex_index) vi: u32, i: In) -> Out {
         // An oriented quad: half width plus one pixel of anti-aliasing margin.
         let a = i.geo.xy;
         let b = i.geo.zw;
-        let len = max(length(b - a), 0.0001);
-        let d = (b - a) / len;
+        let len = length(b - a);
+        let d = segment_direction(b - a, len);
         let n = vec2<f32>(-d.y, d.x);
         let hw = i.params.y + 1.0;
         let ext = select(1.0, i.params.y + 1.0, i.params.z > 0.5);
@@ -133,6 +146,21 @@ fn to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+fn from_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+// Display space: a texel of an sRGB texture (sampling decoded it; `to_srgb` gives the stored
+// display values back) times a premultiplied linear tint, as display values premultiplied in
+// display space.
+fn display_texel(t: vec4<f32>, tint: vec4<f32>) -> vec4<f32> {
+    let a = tint.a;
+    let shade = to_srgb(clamp(tint.rgb / max(a, 1.0e-6), vec3<f32>(0.0), vec3<f32>(1.0)));
+    return vec4<f32>(to_srgb(clamp(t.rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * shade * a, t.a * a);
+}
+
 // Premultiplied linear in, the target's encoding out.
 fn finish(c: vec4<f32>) -> vec4<f32> {
     if (u.encode < 0.5 || c.a <= 0.0) {
@@ -170,14 +198,16 @@ fn fs(o: Out) -> @location(0) vec4<f32> {
     } else if (kind == KIND_SEGMENT) {
         let a = o.geo.xy;
         let b = o.geo.zw;
-        let len = max(length(b - a), 0.0001);
-        let dir = (b - a) / len;
+        let len = length(b - a);
+        let dir = segment_direction(b - a, len);
         let along = dot(px - a, dir);
         let across = dot(px - a, vec2<f32>(-dir.y, dir.x));
         let hw = o.params.y;
         if (o.params.z > 0.5) {
             let t = clamp(along, 0.0, len);
             cov = clamp(hw - length(vec2<f32>(along - t, across)) + 0.5, 0.0, 1.0);
+        } else if (len <= SEGMENT_POINT) {
+            cov = 0.0;
         } else {
             let side = clamp(hw - abs(across) + 0.5, 0.0, 1.0);
             let ends = clamp(along + 0.5, 0.0, 1.0) * clamp(len - along + 0.5, 0.0, 1.0);
@@ -188,17 +218,15 @@ fn fs(o: Out) -> @location(0) vec4<f32> {
     } else if (kind == KIND_GLYPH) {
         cov = textureSampleLevel(mono_pages, samp, o.uv, i32(o.params.z), 0.0).r;
     } else if (kind == KIND_COLOR_GLYPH) {
-        return finish(textureSampleLevel(color_pages, samp, o.uv, i32(o.params.z), 0.0) * o.color.a);
+        let t = textureSampleLevel(color_pages, samp, o.uv, i32(o.params.z), 0.0);
+        if (u.display > 0.5) {
+            return display_texel(t, vec4<f32>(o.color.a));
+        }
+        return finish(t * o.color.a);
     } else if (kind == KIND_IMAGE) {
-        var t: vec4<f32>;
-        if (o.params.w < 0.5) {
-            t = textureSampleLevel(img0, samp, o.uv, 0.0);
-        } else if (o.params.w < 1.5) {
-            t = textureSampleLevel(img1, samp, o.uv, 0.0);
-        } else if (o.params.w < 2.5) {
-            t = textureSampleLevel(img2, samp, o.uv, 0.0);
-        } else {
-            t = textureSampleLevel(img3, samp, o.uv, 0.0);
+        let t = textureSampleLevel(img, samp, o.uv, 0.0);
+        if (u.display > 0.5) {
+            return display_texel(t, o.color);
         }
         return finish(t * o.color);
     }
@@ -210,8 +238,15 @@ fn fs(o: Out) -> @location(0) vec4<f32> {
 // 8-bit storage), one scissored run of dirty tiles at a time. `fs_clear` empties a run before its
 // instances redraw; `fs_composite` blends the UI target over the frame (premultiplied over), and
 // `fs_composite_encode` writes sRGB-encoded values for an 8-bit unorm frame.
+//
+// Display space: the UI target holds display values (8-bit unorm, premultiplied in display
+// space). Over an 8-bit unorm frame `fs_composite` blends them as stored. Over an sRGB or float
+// frame `fs_composite_display` reads the copy of the frame under the painted tiles (`backdrop`),
+// blends the display values in the shader and writes linear light for the target to encode;
+// `fs_composite_decode` is the fallback without a copy (a linear-light blend).
 
 @group(0) @binding(8) var ui_layer: texture_2d<f32>;
+@group(0) @binding(9) var backdrop: texture_2d<f32>;
 
 @vertex
 fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -239,4 +274,27 @@ fn fs_composite_encode(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f
     }
     let straight = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(to_srgb(straight) * c.a, c.a);
+}
+
+@fragment
+fn fs_composite_display(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let c = textureLoad(ui_layer, p, 0);
+    if (c.a <= 0.0) {
+        // Nothing painted here: the frame stays exactly as it was.
+        discard;
+    }
+    let under = textureLoad(backdrop, p, 0);
+    let shown = c.rgb + to_srgb(clamp(under.rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * (1.0 - c.a);
+    return vec4<f32>(from_srgb(clamp(shown, vec3<f32>(0.0), vec3<f32>(1.0))), c.a + under.a * (1.0 - c.a));
+}
+
+@fragment
+fn fs_composite_decode(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(ui_layer, vec2<i32>(pos.xy), 0);
+    if (c.a <= 0.0) {
+        return c;
+    }
+    let straight = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(from_srgb(straight) * c.a, c.a);
 }

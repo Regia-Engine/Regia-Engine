@@ -6,7 +6,7 @@ use regia_animation::motion_matching::MotionDatabaseSource;
 use regia_ecs::prelude::*;
 
 use super::MmDbEditor;
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "motion_db";
@@ -21,6 +21,25 @@ pub(crate) const PROVIDER: DocProvider = DocProvider {
 
 fn unsaved(world: &World) -> Option<&MmDbEditor> {
     world.get_resource::<MmDbEditor>().filter(|e| e.is_dirty())
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    world
+        .get_resource::<MmDbEditor>()
+        .filter(|doc| doc.is_open())
+        .map(|doc| OpenDoc {
+            key: DocKey::new(KIND, doc.path.as_deref()),
+            session: Some(doc.session()),
+        })
+        .into_iter()
+        .collect()
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {

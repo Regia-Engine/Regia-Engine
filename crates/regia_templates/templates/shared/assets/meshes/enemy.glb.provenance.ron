@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/meshes/enemy.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen",
+        seed: 0,
+        params_hash: "b3:1d42b00a4f1ab13c119f377dc4ce9e23a466c39bb7babf9f633cab4e2676a8e3",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:069e34b43299f37b229e864d4d5177d1317a6d2fabea21b4c50f182daf08ff2e",
+)

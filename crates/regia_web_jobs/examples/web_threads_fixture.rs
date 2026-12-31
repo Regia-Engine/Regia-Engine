@@ -58,11 +58,26 @@ mod web {
         run: echo_job,
     };
 
+    #[cfg(target_feature = "atomics")]
+    fn spin_job(_: &[u8], _: &Cancel) -> Result<Vec<u8>, JobError> {
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[cfg(target_feature = "atomics")]
+    const SPIN: JobKind = JobKind {
+        name: "spin",
+        run: spin_job,
+    };
+
     struct App {
         startup: Startup,
         exec: Exec,
         game: Option<FixtureGame>,
         fault: Option<FaultProbe>,
+        #[cfg(target_feature = "atomics")]
+        fill: Option<JobQueue>,
         #[cfg(target_feature = "atomics")]
         shutdown_started: bool,
         failure: Option<String>,
@@ -139,6 +154,8 @@ mod web {
                 exec,
                 game: None,
                 fault: None,
+                #[cfg(target_feature = "atomics")]
+                fill: None,
                 #[cfg(target_feature = "atomics")]
                 shutdown_started: false,
                 failure,
@@ -256,6 +273,83 @@ mod web {
             app.fault = Some(probe);
             ok
         })
+    }
+
+    /// Start the same probe with `echoes` plain jobs and no faulting one.
+    #[wasm_bindgen]
+    pub fn fixture_echo_start(echoes: u32) -> bool {
+        APP.with_borrow_mut(|a| {
+            let Some(app) = a.as_mut() else { return false };
+            if app.fault.is_some() || !matches!(app.startup.phase(), Phase::Committed(_)) {
+                return false;
+            }
+            let mut probe = FaultProbe {
+                queue: JobQueue::new(Limits::default()),
+                installed: Vec::new(),
+                frames: 0,
+            };
+            let exec = app.exec.as_dyn();
+            let mut ok = true;
+            for i in 0..echoes {
+                ok &= probe.queue.submit(exec, ECHO, i.to_le_bytes().to_vec()).is_ok();
+            }
+            app.fault = Some(probe);
+            ok
+        })
+    }
+
+    /// Keep every worker busy and every job cell taken, with jobs that end only when their worker does. Call
+    /// once per frame until it is true. Always false on the single artifact.
+    #[wasm_bindgen]
+    pub fn fixture_fill_cells() -> bool {
+        #[cfg(target_feature = "atomics")]
+        return APP.with_borrow_mut(|a| {
+            let Some(app) = a.as_mut() else { return false };
+            let Exec::Workers(pool) = &mut app.exec else {
+                return false;
+            };
+            // One job runs on each worker, which gives its cell back; the rest stay parked.
+            let jobs = regia_web_jobs::browser::CELLS + pool.counters().spawned as usize;
+            if app.fill.is_none() {
+                let queue = app.fill.insert(JobQueue::new(Limits {
+                    max_in_flight: jobs,
+                    ..Limits::default()
+                }));
+                for _ in 0..jobs {
+                    let _ = queue.submit(&mut *pool, SPIN, Vec::new());
+                }
+            }
+            pool.pump();
+            pool.counters().posted == jobs as u64
+        });
+        #[cfg(not(target_feature = "atomics"))]
+        false
+    }
+
+    /// Terminate the pool as it is and put a second pool of `workers` workers in its place. False when that
+    /// pool did not start, and on the single artifact.
+    #[wasm_bindgen]
+    pub fn fixture_respawn(worker_url: &str, workers: u32) -> bool {
+        #[cfg(target_feature = "atomics")]
+        return APP.with_borrow_mut(|a| {
+            let Some(app) = a.as_mut() else { return false };
+            let Exec::Workers(pool) = &mut app.exec else {
+                return false;
+            };
+            pool.terminate();
+            match regia_web_jobs::browser::WorkerExecutor::spawn(worker_url, workers) {
+                Ok(second) => {
+                    *pool = second;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        #[cfg(not(target_feature = "atomics"))]
+        {
+            let _ = (worker_url, workers);
+            false
+        }
     }
 
     /// One frame of the fault probe. True once every probe job installed.

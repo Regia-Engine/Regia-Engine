@@ -2,7 +2,8 @@
 //! Agent-protocol surface (`book/agents/lua-mods.md`, `book/agents/lua-component-props.md`):
 //! `lua.list`, `lua.run`, `lua.globals`, `lua.errors`, `lua.restart`, `lua.reload`, `lua.state`,
 //! `lua.watch`, `lua.entity_cap`, `lua.components`, `lua.props.get`, `lua.props.set`,
-//! `lua.props.list` and `lua.authority`, registered on the world's
+//! `lua.props.list`, `lua.authority`, `lua.query_stats` (`book/agents/lua-query-batch.md`),
+//! `lua.dialect` and `lua.typecheck`, registered on the world's
 //! [`AgentExtension`](regia_agent::extension::AgentExtension) by
 //! [`LuaModsPlugin`](crate::LuaModsPlugin). Script failures come back inside the result with a
 //! lowercase code; bad params use `F0002` and an unknown mod `F0003`.
@@ -14,10 +15,11 @@ use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_app::prelude::*;
 
+use crate::dialect::{self, DIALECT};
 use crate::ecs::EcsModWorld;
 use crate::error::{LuaErrorCode, ModError};
 use crate::files::ModFiles;
-use crate::host::{LuaMod, LuaMods, MAX_CHUNK_BYTES, ModStatus, ReloadOutcome};
+use crate::host::{LuaMod, LuaMods, MAX_CHUNK_BYTES, MAX_INDEX_ROWS, ModStatus, ReloadOutcome};
 use crate::state::StateCarry;
 use crate::value::ScriptValue;
 use crate::world::ModWorld;
@@ -170,9 +172,9 @@ fn list_schema() -> MethodSchema {
     MethodSchema {
         name: "lua.list",
         tool: "lua_list",
-        description: "Loaded Lua mods: status, error code, call and instruction counters, memory, budgets, subscribed events, reload counters, where each is mounted and the key its saved state goes under; ids a second mount claimed; the last state save and restore.",
+        description: "Loaded Lua mods: status, error code, call and instruction counters, memory, budgets, the last `on_tick`'s milliseconds and whether the mod may tick in parallel, subscribed events, reload counters, where each is mounted and the key its saved state goes under; ids a second mount claimed; the last state save and restore.",
         params: &[],
-        result: "{ plugin, seed, limits, watch_every_frames, emitted_held, emitted_dropped, last_save?, last_restore?, kept_state, contested_ids, held_state, mods: [{ id, name, version, status, code?, message?, calls, last_instructions, peak_instructions, memory_bytes, peak_memory_bytes, instruction_budget, memory_limit_bytes, subscriptions, reloads, failed_reloads, entity_cap, entity_cap_refused, mount?, save_key, last_reload? }] }",
+        result: "{ plugin, seed, limits, parallel: { enabled, workers, last_tick: { wall_ms, mods_ms, apply_ms, parallel_groups, parallel_mods, workers } }, watch_every_frames, emitted_held, emitted_dropped, last_save?, last_restore?, kept_state, contested_ids, held_state, mods: [{ id, name, version, status, code?, message?, calls, last_instructions, peak_instructions, memory_bytes, peak_memory_bytes, instruction_budget, memory_limit_bytes, parallel_tick, tick_ms, subscriptions, reloads, failed_reloads, entity_cap, entity_cap_refused, mount?, save_key, last_reload? }] }",
         mutating: false,
         permission: Permission::Read,
     }
@@ -196,8 +198,14 @@ fn run_schema() -> MethodSchema {
                 required: false,
                 description: "run inside this mod's state (an error disables it; a refused call against a disabled mod reports 0); default a fresh sandbox dropped after the call, spawns and all",
             },
+            ParamSchema {
+                name: "dialect",
+                kind: "string",
+                required: false,
+                description: "lua51 or luau; omit to run on the dialect this build speaks. A different dialect is refused with lua_dialect and the chunk is not run",
+            },
         ],
-        result: "{ plugin, ok, results, error?: { code, message }, instructions, memory_bytes, log }",
+        result: "{ plugin, ok, dialect, results, error?: { code, message }, instructions, memory_bytes, log } when the chunk is considered; { plugin: false } when the plugin is absent and dialect is omitted or matches this build",
         mutating: true,
         permission: Permission::EditScene,
     }
@@ -390,6 +398,79 @@ fn lua_entity_cap(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     }))
 }
 
+fn query_stats_schema() -> MethodSchema {
+    MethodSchema {
+        name: "lua.query_stats",
+        tool: "lua_query_stats",
+        description: "Reads what each mod's batched spatial queries did (regia.spatial_index and regia.query_batch; ADR-16097): index builds and rows, batch calls, queries, hits, the workers a call may use and the host milliseconds spent; and the host's shared snapshot (regia.shared_index; ADR-16193): rows published, rows placed, builds and their milliseconds. `workers` sets the cap on query workers for every mod (0: the compute pool's threads plus the caller); the answers do not depend on it.",
+        params: &[
+            ParamSchema {
+                name: "mod",
+                kind: "string",
+                required: false,
+                description: "only this mod; default every mod",
+            },
+            ParamSchema {
+                name: "workers",
+                kind: "integer",
+                required: false,
+                description: "the new cap on query workers per batch call (0: pool threads plus the caller); omit to read",
+            },
+        ],
+        result: "{ plugin, workers, max_index_rows, shared: { rows, placed, builds, last_ms, host_ms }, mods: [{ id, builds, rows, calls, queries, hits, workers, host_ms }] }",
+        mutating: true,
+        permission: Permission::EditScene,
+    }
+}
+
+fn lua_query_stats(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let only = mod_param(params, false)?.map(str::to_owned);
+    let workers = match params.get("workers") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid_params("`workers` is a whole number from 0"))?,
+        ),
+    };
+    let Some(mut mods) = world.get_resource_mut::<LuaMods>() else {
+        return Ok(json!({ "plugin": false }));
+    };
+    if let Some(id) = &only
+        && mods.get(id).is_none()
+    {
+        return Err(no_mod(id));
+    }
+    if let Some(workers) = workers {
+        mods.set_query_workers(workers);
+    }
+    let rows: Vec<Value> = mods
+        .iter()
+        .filter(|m| only.as_deref().is_none_or(|id| m.id() == id))
+        .map(|m| {
+            let c = m.query_counters();
+            json!({
+                "id": m.id(),
+                "builds": c.builds,
+                "rows": c.rows,
+                "calls": c.calls,
+                "queries": c.queries,
+                "hits": c.hits,
+                "workers": c.workers,
+                "host_ms": c.host_ms,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "plugin": true,
+        "workers": mods.query_workers(),
+        "max_index_rows": MAX_INDEX_ROWS,
+        "shared": mods.shared_stats(),
+        "mods": rows,
+    }))
+}
+
 fn error_json(error: &ModError) -> Value {
     json!({ "code": error.code.code(), "message": error.message })
 }
@@ -472,6 +553,8 @@ fn lua_list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
                 "peak_memory_bytes": c.peak_memory_bytes,
                 "instruction_budget": limits.instruction_budget,
                 "memory_limit_bytes": limits.memory_limit_bytes,
+                "parallel_tick": m.parallel_tick(),
+                "tick_ms": m.last_tick_ms(),
                 "subscriptions": m.subscriptions(),
                 "reloads": c.reloads,
                 "failed_reloads": c.failed_reloads,
@@ -496,6 +579,11 @@ fn lua_list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         "plugin": true,
         "seed": mods.seed(),
         "limits": serde_json::to_value(mods.limits()).unwrap_or(Value::Null),
+        "parallel": {
+            "enabled": mods.parallel_ticks(),
+            "workers": mods.tick_workers(),
+            "last_tick": serde_json::to_value(mods.tick_times()).unwrap_or(Value::Null),
+        },
         "watch_every_frames": mods.watch_every(),
         "emitted_held": mods.emitted_held(),
         "emitted_dropped": mods.emitted_dropped(),
@@ -513,6 +601,47 @@ fn lua_list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     Ok(out)
 }
 
+fn dialect_schema() -> MethodSchema {
+    MethodSchema {
+        name: "lua.dialect",
+        tool: "lua_dialect",
+        description: "The script dialect this build speaks (lua51 or luau), whether Luau native code generation is on, and how the sandbox freezes libraries.",
+        params: &[],
+        result: "{ plugin, dialect, native_codegen, sandbox }",
+        mutating: false,
+        permission: Permission::Read,
+    }
+}
+
+fn typecheck_schema() -> MethodSchema {
+    MethodSchema {
+        name: "lua.typecheck",
+        tool: "lua_typecheck",
+        description: "Compiles a chunk without running it and checks regia.NAME(...) calls against the generated binding stub. The analyzer is bindings on both dialects.",
+        params: &[ParamSchema {
+            name: "chunk",
+            kind: "string",
+            required: true,
+            description: "script source (text only, at most 64 KiB)",
+        }],
+        result: "{ plugin, ok, dialect, checked, analyzer, definitions, errors: [{ code, message, line }] }",
+        mutating: false,
+        permission: Permission::Read,
+    }
+}
+
+fn requested_dialect(params: &Value) -> Result<Option<&str>, RpcError> {
+    let Some(value) = params.get("dialect") else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        Some("lua51" | "luau") => Ok(value.as_str()),
+        _ => Err(RpcError::invalid_params(
+            "`dialect` must be \"lua51\" or \"luau\"",
+        )),
+    }
+}
+
 fn lua_run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let chunk = params
         .get("chunk")
@@ -522,6 +651,20 @@ fn lua_run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         return Err(RpcError::invalid_params(format!(
             "`chunk` is at most {MAX_CHUNK_BYTES} bytes"
         )));
+    }
+    if let Some(name) = requested_dialect(params)?
+        && name != DIALECT
+    {
+        return Ok(json!({
+            "plugin": world.contains_resource::<LuaMods>(),
+            "ok": false,
+            "dialect": DIALECT,
+            "results": [],
+            "error": {
+                "code": LuaErrorCode::Dialect.code(),
+                "message": format!("this build speaks {DIALECT}; a {name} chunk was not run"),
+            }
+        }));
     }
     let id = mod_param(params, false)?.map(str::to_owned);
     if !world.contains_resource::<LuaMods>() {
@@ -535,6 +678,7 @@ fn lua_run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             let mut out = json!({
                 "plugin": true,
                 "ok": o.ok,
+                "dialect": DIALECT,
                 "results": o.results.iter().map(crate::ScriptValue::to_json).collect::<Vec<_>>(),
                 "instructions": o.instructions,
                 "memory_bytes": o.memory_bytes,
@@ -546,8 +690,45 @@ fn lua_run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             Ok(out)
         }
         Err(error) if error.code == LuaErrorCode::UnknownMod => Err(no_mod(id.as_deref().unwrap_or(""))),
-        Err(error) => Ok(json!({ "plugin": true, "ok": false, "results": [], "error": error_json(&error) })),
+        Err(error) => Ok(json!({
+            "plugin": true,
+            "ok": false,
+            "dialect": DIALECT,
+            "results": [],
+            "error": error_json(&error),
+        })),
     }
+}
+
+fn lua_dialect(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    Ok(json!({
+        "plugin": world.contains_resource::<LuaMods>(),
+        "dialect": DIALECT,
+        "native_codegen": dialect::LUAU_NATIVE_CODEGEN,
+        "sandbox": dialect::SANDBOX_MODE,
+    }))
+}
+
+fn lua_typecheck(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let chunk = params
+        .get("chunk")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("`chunk` (script source text) is required"))?;
+    let report = dialect::type_check(chunk);
+    let errors: Vec<Value> = report
+        .errors
+        .iter()
+        .map(|error| json!({ "code": error.code, "message": error.message, "line": error.line }))
+        .collect();
+    Ok(json!({
+        "plugin": world.contains_resource::<LuaMods>(),
+        "ok": report.checked && report.errors.is_empty(),
+        "dialect": report.dialect,
+        "checked": report.checked,
+        "analyzer": report.analyzer,
+        "definitions": report.definitions,
+        "errors": errors,
+    }))
 }
 
 fn lua_globals(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -1013,9 +1194,13 @@ pub(crate) fn install(world: &mut World) {
     extension.register(props_list_schema(), lua_props_list);
     // Host and presentation runtimes, the host command queue, the snapshot (ADR-8466).
     extension.register(authority_schema(), lua_authority);
+    // Batched spatial queries (ADR-16097).
+    extension.register(query_stats_schema(), lua_query_stats);
+    extension.register(dialect_schema(), lua_dialect);
+    extension.register(typecheck_schema(), lua_typecheck);
     extension.add_capability(
         CAPABILITY,
-        "Lua 5.1 mods (regia_script_lua): lua.list, lua.run, lua.globals, lua.errors, lua.restart, lua.reload, lua.state, lua.watch, lua.entity_cap, lua.components, lua.props.get, lua.props.set, lua.props.list, lua.authority",
+        "Script mods (regia_script_lua), Lua 5.1 or Luau as selected at build time: lua.list, lua.run, lua.globals, lua.errors, lua.restart, lua.reload, lua.state, lua.watch, lua.entity_cap, lua.components, lua.props.get, lua.props.set, lua.props.list, lua.authority, lua.query_stats, lua.dialect, lua.typecheck",
     );
     world.insert_resource(extension);
 }
@@ -1025,7 +1210,7 @@ mod tests {
     use super::*;
 
     /// The method names the book page documents.
-    const METHODS: [&str; 14] = [
+    const METHODS: [&str; 17] = [
         "lua.list",
         "lua.run",
         "lua.globals",
@@ -1040,6 +1225,9 @@ mod tests {
         "lua.props.set",
         "lua.props.list",
         "lua.authority",
+        "lua.query_stats",
+        "lua.dialect",
+        "lua.typecheck",
     ];
 
     #[test]
@@ -1121,6 +1309,57 @@ mod tests {
         }
         assert!(out.get("last_save").is_some(), "{out}");
         assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn query_stats_counts_the_batches_and_sets_the_worker_cap() {
+        use crate::sandbox::LuaLimits;
+        use crate::world::NoWorld;
+        let source = r#"
+            local index = regia.spatial_index()
+            index:build(3, {0, 0, 0, 4, 0, 0, 9, 0, 0})
+            local out = regia.query_batch(index, {kind = "nearest", from = {1, 2, 3}, radius = 100})
+            assert(out[1] == 2 and out[2] == 1 and out[3] == 2)"#;
+        let files = ModFiles::from_map([
+            (
+                "luamod.ron".to_owned(),
+                r#"(format_version: 1, id: "q", name: "q", version: "1", entry: "main.lua", api_version: 1)"#
+                    .to_owned(),
+            ),
+            ("main.lua".to_owned(), source.to_owned()),
+        ]);
+        let mut mods = LuaMods::new(7, LuaLimits::default());
+        mods.load(files, &mut NoWorld).expect("loads");
+        let mut world = World::new();
+        world.insert_resource(mods);
+        let out = lua_query_stats(&mut world, &json!({ "workers": 2 })).expect("reads");
+        assert_eq!(out["workers"], 2);
+        assert_eq!(out["max_index_rows"], MAX_INDEX_ROWS);
+        assert_eq!(out["shared"]["rows"], 0, "nothing is published: {out}");
+        assert_eq!(out["shared"]["builds"], 0, "{out}");
+        let row = &out["mods"][0];
+        assert_eq!(row["id"], "q");
+        assert_eq!(
+            (
+                &row["builds"],
+                &row["rows"],
+                &row["calls"],
+                &row["queries"],
+                &row["hits"]
+            ),
+            (&json!(1), &json!(3), &json!(1), &json!(3), &json!(3)),
+            "{out}"
+        );
+        assert_eq!(world.resource::<LuaMods>().query_workers(), 2);
+        assert!(lua_query_stats(&mut world, &json!({ "mod": "nope" })).is_err());
+        assert!(lua_query_stats(&mut world, &json!({ "workers": -1 })).is_err());
+        let schema = query_stats_schema().result;
+        for key in out.as_object().expect("an object").keys() {
+            assert!(schema.contains(key.as_str()), "`{key}` is not in {schema}");
+        }
+        for key in row.as_object().expect("a row").keys() {
+            assert!(schema.contains(key.as_str()), "`{key}` is not in {schema}");
+        }
     }
 
     #[test]
@@ -1210,5 +1449,39 @@ mod tests {
         assert!(mod_param(&json!({ "mod": 3 }), false).is_err());
         assert_eq!(mod_param(&json!({}), false).ok(), Some(None));
         assert_eq!(mod_param(&json!({ "mod": "a" }), true).ok(), Some(Some("a")));
+    }
+
+    #[test]
+    fn dialect_and_typecheck_report_the_build_and_refuse_the_other_dialect() {
+        let mut world = World::new();
+        world.insert_resource(LuaMods::new(1, crate::sandbox::LuaLimits::default()));
+        install(&mut world);
+        let extension = world.resource::<AgentExtension>().clone();
+        let (_, dialect_fn) = extension.method("lua.dialect").expect("lua.dialect");
+        let out = dialect_fn(&mut world, &json!({})).expect("dialect");
+        assert_eq!(out["plugin"], true);
+        assert_eq!(out["dialect"], DIALECT);
+        assert_eq!(out["native_codegen"], false);
+        let other = if DIALECT == "lua51" { "luau" } else { "lua51" };
+        let (_, run_fn) = extension.method("lua.run").expect("lua.run");
+        let refused = run_fn(&mut world, &json!({ "chunk": "return 1", "dialect": other })).expect("refused");
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"]["code"], "lua_dialect");
+        assert_eq!(refused["dialect"], DIALECT);
+        let ran = run_fn(&mut world, &json!({ "chunk": "return 6", "dialect": DIALECT })).expect("ran");
+        assert_eq!(ran["ok"], true);
+        assert_eq!(ran["dialect"], DIALECT);
+        assert_eq!(ran["results"], json!([6.0]));
+        let (_, type_fn) = extension.method("lua.typecheck").expect("lua.typecheck");
+        let report = type_fn(&mut world, &json!({ "chunk": "return regia.nope(1)" })).expect("typecheck");
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["analyzer"], "bindings");
+        assert!(report["definitions"].as_str().unwrap_or("").contains("find:"));
+        assert!(
+            report["errors"]
+                .as_array()
+                .is_some_and(|errors| errors.iter().any(|e| e["code"] == "lua_unknown_binding")),
+            "{report}"
+        );
     }
 }

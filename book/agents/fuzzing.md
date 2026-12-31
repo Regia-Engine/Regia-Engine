@@ -58,6 +58,7 @@ Besides one target per frozen format, the registry has:
 | `net.server_announce`, `net.pcp_map_response`, `net.nat_pmp_address`, `net.nat_pmp_map` | LAN discovery and port mapping replies. |
 | `net.frame_to_client`, `net.frame_to_server` | Replication and message frames (spawns, component state with numbers, strings and lists, a to-server message, acks, and since wire 6 a `RUMSG` frame of `ReliableUnordered` messages each way, ADR-10052) read by a fresh client or server through its whole receive, apply and tick. A frame it cannot read closes the link or kicks the peer: that is a rejection, not a finding. |
 | `net.state_frame_apply` | A recorded `STATE` frame applied, after the frames before it, to a scratch client world with a small registry: the client's state-frame apply path (ADR-8761). A frame the client cannot apply is a rejection. |
+| `net.state_frame_template` | The same apply path on a spawn burst whose spawn records refer to the frame's spawn template (protocol 5, ADR-16196): the recorded burst frame applied after the frames before it. A frame the client cannot apply is a rejection. |
 | `net.destruction_message` | Destruction stream and snapshot messages (every op: define, short and full breaks, sequence skip, a relevance gain in two pieces, check, remove; a snapshot part), each decoded and encoded again. The input is a list of `u16`-length-prefixed messages (ADR-2305). |
 | `net.anim_state` | A replicated `NetAnimState` (ADR-2551): decoded, its playback-state words restored into the demo net character's animator and its pose evaluated, then encoded again. A state that does not fit the graph is refused. |
 | `extension.stamp`, `extension.objfile.elf`, `extension.objfile.pe`, `extension.objfile.macho` | A dynamic extension's stamp record, and synthetic ELF64, PE32+ and Mach-O 64 libraries exporting it: the bounds-checked object readers find the exported `REGIA_EXTENSION_STAMP` symbol and list the needed libraries. A symbol whose bytes lie outside the input is a `bug` (ADR-2844). |
@@ -73,15 +74,20 @@ Besides one target per frozen format, the registry has:
 | `ui-designer` | The `.ui.ron` v11 designer fixture (ADR-7751: `theme` and `animation` bindings, `repeat` `row_height: template`, image `fit: tile`), through the loader. Every binding builds its runtime form and samples its animation at hostile clocks (NaN, infinite, huge, negative), every image tiles a small and a huge rect: a non-finite sample, a non-positive template height or more than `MAX_IMAGE_TILES` copies is a `bug`. |
 | `matgraph-wind` | A second `matgraph` target seeded with a v3 foliage graph (the `Wind` node, object position and time driving a vertex offset), compiled like the `matgraph` target, so mutations reach the v3 node and the vertex stage. |
 | `matgraph-params` | A third `matgraph` target seeded with a v5 graph carrying parameter metadata (categories, tooltips, ranges with and without a step; ADR-8105 (b)), compiled like the `matgraph` target, so mutations reach the loader's range checks. |
+| `matgraph-particle` | A fourth `matgraph` target seeded with a v8 particle-domain graph (ADR-16099): top-level particle `Input` nodes, a parameter, `base_color` and `alpha`, compiled like the `matgraph` target, so mutations reach the particle domain checks and `particle_material` emission. |
 | `vfx-bounds` | A second `vfx` target seeded with a v8 effect that has authored fixed bounds (`system.bounds`, P-225): the loader's box checks (finite, `min <= max`), then the culling volume and the measured bounds of the result; a non-finite box from an accepted definition is a `bug`. |
+| `vfx-graph` | A third `vfx` target seeded with a v10 effect whose billboards draw with particle material graphs (`render.graph`, ADR-16099): the loader's graph checks (a graph emitter is a Billboard or Stretched without a texture, material, heat haze or the Premultiplied blend), then a save and reload; an accepted graph emitter with a texture or material, or a graph the round trip drops, is a `bug`. |
+| `vfx-ground-ring` | A fourth `vfx` target seeded with a v10 ground shockwave (`Ring` spawn shapes and `update.ground_follow`, ADR-16077): the loader's ring checks (finite radius, `0 <= min <= max`) and follow checks (finite height, `reach > 0`, not with `depth_collision`, not on a `Ribbon`), then a save and reload; an accepted ring or follow that breaks one of them, or one the round trip changes, is a `bug`. |
 | `net.sealed_body` | Plaintext records (a kind byte and the body) sealed under fixed fixture keys, opened by the other side and parsed the way that endpoint parses them after the tag verified: a payload packet through `Connection::receive`, a join token, an accept, a deny, a goodbye's reason byte. A record the layer gives back changed is a `bug` (ADR-3283). |
 | `net.client_datagram` | A fixed-secret server's challenge, accept, payload and goodbye, replayed into a `NetClient` with a fixed request nonce: every datagram kind through the client's handler. A client still connecting at the end is a rejection (ADR-3283). |
 | `net.bridge_frame` | Frame parts (a channel byte and a `NetFrame`) through the bridges' own reassembly (`bridge::FrameAssembler`) with the client's and the server's limits; a reassembled frame that is not its parts is a `bug` (ADR-3283). Channel byte 2 is a part on the unordered RPC stream (wire 6, ADR-10052): it must come out whole as its one part, a split one is refused, and a stream-7 part that touches the ordered reassembly is a `bug`. |
 | `net.lobby_query` | A lobby list query in its JSON form (`LobbyQuery`): validated, evaluated against fixed lobbies (each result must match, at most `max_results`), written again (ADR-3283). |
 | `jewelry.part_kit`, `jewelry.material_library`, `jewelry.build`, `jewelry.product_package` | The product viewer contracts Regia owns, through the same check as `configurator.contract_check`. |
 | `net.snapshot_delta` | Standalone snapshot delta packets (`SnapshotDecoder::decode`): a full packet and a delta against it, split by their `total_len` words and fed to one decoder, once as given and once with each packet's CRC-32 made right so mutations reach the body. |
+| `net.snapshot_delta_deflated` | Deflated snapshot packets (version 3, ADR-16369): a deflated full packet of 48 entities and a raw delta against it through one decoder, as given and with each outer CRC-32 made right, so mutations reach the bounded inflate (at most 1 MiB, the declared inflated length exactly) and the inflated body's CRC-32. |
 | `net.ssdp_answer`, `net.upnp_description` | The UPnP IGD discovery parsers over what any LAN device can send: an SSDP `200` answer (`parse_ssdp_answer`, then the description URL), and a gateway's device description (`xml_text` over the document, then `find_wan_service` and its control URL). |
 | `net.state_frame_apply` | A recorded `STATE` frame of the unreliable state channel (ADR-8761), mutated and applied after the recorded frames before it to a scratch client world with a small replication registry and `entity_cap` 4 (ADR-8850): the cap refusal path and the "maps <= cap" bound are reachable, and a panic or a map past the cap is a finding. |
+| `net.state_frame_template` | A second recording of the state channel (ADR-16196): one entity, so the client's acknowledgment negotiates protocol 5, then three spawns in one tick (a full spawn record and two template references, one with the template's component entries and one with its own). Its burst frame is mutated and applied after the frames before it to the same scratch client world (`entity_cap` 4); a panic or a map past the cap is a finding. |
 | `animgraph-ik` | A second `animgraph` target seeded with the v4 IK example (`docs/formats/chain_ik.animgraph.ron`: a `ChainIK` node with a pole and per-joint cone and hinge limits under a `BodyAim` node with shares and a uniform limit; ADR-8475), loaded and re-saved like `animgraph`, so mutations reach the v4 node bodies and their validation. |
 | `animgraph-warp` | A third `animgraph` target seeded with the v4 locomotion warp example (`docs/formats/locomotion_warp.animgraph.ron`: a `Pose` `StrideWarp` with full settings, legs and pelvis under an `OrientationWarp` with spine shares; ADR-8540), loaded and re-saved like `animgraph`, so mutations reach the warp node bodies and their validation. |
 | `animgraph-fbik` | A fourth `animgraph` target seeded with the v5 IK example (`docs/formats/full_body_ik.animgraph.ron`: a three-effector `FullBodyIk` with an effector pole and weight, passes and a per-joint limit under a `HandGrip` with an attach joint, offset, rotation and pole; ADR-10498), loaded and re-saved like `animgraph`, so mutations reach the v5 node bodies and their validation. |
@@ -95,6 +101,7 @@ Besides one target per frozen format, the registry has:
 | `net.lobby_hub_msg` | The self-hosted lobby hub's requests and events (`lobby::hub::HubMessage`, one of every kind): decoded with the hub's bounded decoder (a count or length over its cap is refused before anything is read, trailing bytes are an error), re-encoded, and decoded again; a message that does not round-trip is a `bug` (ADR-8559). |
 | `net.pause_frames` | Every wire 7 reservation (spec 124 § 17, ADR-10449) as a run of chunks, `selector u8 \| length u16 \| bytes`: 0 the replication runtime's pause frame (`TAG_PAUSE`, records `State`, `Ctl`, `Refused`, `Policy`, `Roles` and the reserved kinds), 1 a lockstep frame body with its control section, 2 a `KIND_PAUSE_CTL` payload, 3 a catch-up head and its engine sections, 4 a journal control record, 5 an accept with the spectator connection class, 6 lockstep pause control records and the ledger section (`regia_net::lockstep`, `count u8` and that many `length u16 \| bytes` items), 7 a pause record body of the server-run pause (`regia_net::pause`: the `State`, `Ctl`, `Refused`, `Policy` and `Roles` decoders, every count checked against its cap before anything is allocated, ADR-11572). Each chunk is decoded and encoded again; what decodes must round-trip. |
 | `net.lobby_hub_policy` | Hostile request sequences against a lobby hub core holding a request policy (`GameProtocolPolicy`: game `partner-game`, protocol `17`, a display-text check): framed records of a session byte and a hub request, applied in order with the directory flushed and drained after each. A listed lobby or a flushed card that fails the policy, or a refusal by the policy that changed the directory generation or a room, is a `bug` (partner request R75, ADR-11065). |
+| `net.reliable_handoff` | The reliable layer across a host hand-off (`regia_net::handoff::reliable`, ADR-16229) as a run of chunks, `selector u8 \| length u16 \| bytes`: 0 one payload of wire kinds 0x4B to 0x4E (message, acknowledgment, resume, verdict), 1 the delivery ledger the successor journal carries. Each chunk is decoded (every number, count and length checked against its cap first) and encoded again; what decodes must round-trip. |
 
 Crates above the agent add their own targets (`source: "extension"`): with the Lua host installed, `lua.luamod` (the
 mod manifest) and `lua.luastate` (the save loader: the mod state a save holds is decoded, checked, restored into a
@@ -110,7 +117,8 @@ tiled into 4- and 256-sample tiles with min and max), `import.atlas_ron` (an `.a
 `import.fbx` (ASCII FBX through the pre-scan, the `ufbx` scene copy, the GLB writer and the glTF import). The file-backed loaders
 write the input into a private scratch directory (`regia-fuzz-*` under the temp directory, removed after each call). `ufbx` is
 C: these runs fuzz Regia's wrapper, and an AddressSanitizer run (`cargo xtask fuzz run --target import.fbx`) covers the parser
-itself. A host can add more through the
+itself. `import.gltf_splat` and `import.spz` (ADR-16762) run the two Gaussian-splat readers: glTF with
+`KHR_gaussian_splatting`, and SPZ versions 1 to 4. A host can add more through the
 `regia_agent::fuzz_targets::FuzzTargetExtensions` resource.
 
 A few frozen formats live in crates the agent crate cannot reach, so their own crates fuzz them with the same
@@ -122,7 +130,10 @@ empty task registry, so the graph checks run on every input) and `terrain.weight
 seed: 3, iterations: 200 }` runs one of them. `cooked-video` is the cooked payload of a small WebM: its header and clip
 report, then the media bytes through the same validation an import runs. `ecology` is a shipped `.ecology.ron` profile
 (parsed, migrated, checked for plausibility, rewritten); `voxel-far` is a two-level cooked voxel far proxy blob read
-the way the runtime loader reads it, levels, bricks and samples validated.
+the way the runtime loader reads it, levels, bricks and samples validated. `voxfield_decode` is a `.voxfield` with one
+volume and one dense brick, and `oplog_decode` is a 100-op `VXOL` log; both decode and encode again, and an accepted
+input must give back its own bytes. `canopy-crowns` is a node's crowns (two kinds,
+three trees), validated and expanded into the mesh the renderer draws.
 
 ## `fuzz.run`
 
@@ -239,7 +250,7 @@ comes from the registry's own mutators, so value mutations that keep RON and JSO
 
 **Extra targets.** Beyond the registry: `lua.luamod`, `lua.luastate`, `import.gltf`, `import.obj`, and the loaders whose
 fixtures the registry leaves to per-crate tests, `pak.read`, `cooked.mesh`, `cooked.clip`, `save.payload` (the input is the
-save payload, framed with a valid CRC before the decoder sees it). `editor.prefs`, `editor.keymap` and `editor.layout` are not
+save payload, framed with a valid CRC before the decoder sees it). `alembic.read` reads an Alembic archive and its samples. `editor.prefs`, `editor.keymap` and `editor.layout` are not
 included: `regia_editor` is not in `xtask`'s crate graph. `fuzz.run` and the editor's tests cover them.
 
 **Findings.** `run` tries each input libFuzzer left again. One that fails again is minimized into
@@ -307,7 +318,7 @@ each through the loader the editor reads the file with:
 |---|---|---|
 | `editor.view_state` | `.regia/editor_view.ron` (cameras, bookmarks, locks per level); re-encoded | `view_state_parse: <why>` or `view_state_newer: <why>`; the editor keeps its default view |
 | `editor.autosave_index` | `.regia/autosave/docs/index.ron` (the document autosave index); re-encoded | `not an autosave index: <why>` or `index version N is not 1`; nothing is offered for recovery. A row whose `id` or `file` names a path outside the docs folder is dropped |
-| `editor.tool_manifest` | `<id>.tool.toml` (an editor tool's manifest); no writer, so no round trip | `TOML parse error: <why>`, `` `format = 1` is missing ``, `format N is newer than this editor reads (1)`, `invalid manifest: <why>`; the tool is listed with the error and never starts |
+| `editor.tool_manifest` | `<id>.tool.toml` (an editor tool's manifest); no writer, so no round trip | `TOML parse error: <why>`, `` `format = 2` is missing ``, `format N is newer than this editor reads (2)`, `invalid manifest: <why>`; the tool is listed with the error and never starts |
 
 ```json
 { "method": "fuzz.run", "params": { "target": "editor.autosave_index", "iterations": 200 } }
@@ -393,6 +404,7 @@ A night is green when the `fuzz` and `sanitizers` jobs both pass. A failed `fuzz
 |---|---|
 | `phys_world_snapshot` | Raw `phyworld` v4 payload, up to 1 MiB and 4096 elements per collection. Decodes without an integrity barrier, validates all body contact lists including unreachable cycles and counter ceilings, steps a clone once, and re-encodes the original for canonical round-trip. |
 | `phys_world_snapshot_frame` | Integrity-framed World v2. Checks the envelope before the same world validation and one-step consumer. |
+| `phys_world_snapshot_articulation` | The raw payload of a world with two articulations in contact, which carries the optional `ARTC` section (ADR-16988). Same limits, validation, one-step consumer and canonical re-encoding as `phys_world_snapshot`; the loader checks each link's body, graph joint, link order, unit rotations and finite state before the world is used. |
 | `phys_world_command_log` | Raw `phycmdlg` v1 body under the same limits. Checks ordered entries and next-sequence validity and re-encodes. |
 | `phys_world_capture` | Raw `phycapt` v1 body under the same limits. Decodes its nested command log and checkpoints and re-encodes; it does not replay arbitrary commands. |
 
@@ -421,3 +433,42 @@ part shapes, masses, limits, skeleton references and atomic creation validation 
 Use `fuzz.run { "target": "ragdoll-v2", "seed": 1, "iterations": 100 }` and inspect `fuzz.targets` for
 the registry descriptor. Its frozen format-corpus fixture is generated with the initial format hash
 at integration; no existing corpus fixture changes.
+
+## Host handoff route
+
+`net.handoff_route` fuzzes the `handoff-route` payload, the ordered peer roster that a host sends before it
+hands a session over. Its fixture is the frozen version 2 roster. The target round-trips: whatever loads is
+written back at the current version and must load again. A payload cut exactly where its route tail starts is
+still valid, because that is the older direct-only roster, so a truncated input may load.
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "fuzz.run",
+  "params": { "target": "net.handoff_route", "seed": 1, "iterations": 200 } }
+```
+
+## Lockstep sessions and peer records (ADR-16183)
+
+| Target | Input and checks |
+|---|---|
+| `net.lockstep_session` | A script of payloads replayed into one lockstep host and three seats: a `u16` record count (at most 1024), then records of `route u8 \| dt u16 \| len u16 \| payload`. Route bits 0-1 pick the seat (modulo three), bit 2 sends the payload to the host instead, and bit 3 uses the stream lane. `dt` advances the clock, capped at 2000 ms; a cut record ends the script. The fixture is a recorded match with a late join whose catch-up streams frames, an RTT share, and a diverged hash from tick 85 that the seats revote and the host probes. Mutations therefore reach the frames, inputs, orders, stream frames, catch-up, state chunk, roster, RTT, revote, probe-row and subsystem-row decoders behind valid framing; `net.pause_frames` covers the pause control record. Host and seat ticks must rise strictly and each frame must list its seats in ascending order. |
+| `net.web_hello` | The browser-transport hello record. Round-trips. |
+| `net.join_ticket` | The dedicated-server join ticket. Round-trips. |
+| `net.resume_hello` | The session-resume hello. Round-trips. |
+| `net.hub_binding` | The lobby hub's session binding record. Round-trips. |
+| `net.join_record` | The travel join record a client presents after a map change. Round-trips. |
+| `net.link_feedback` | The 46-byte link feedback record (loss, jitter, input buffer, margins). Round-trips. |
+| `net.external_ack` | The external-replication acknowledgement. Round-trips. |
+
+All eight are `format: null`: they are wire records, not stored content, so they have no format-hash
+row or migrator. `net.lockstep_session` re-encodes nothing, so it has no round trip; a returned
+`bug: ...` string names the broken invariant.
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "fuzz.run",
+  "params": { "target": "net.lockstep_session", "seed": 16183, "iterations": 200 } }
+```
+
+The lockstep codecs also have seeded round-trip properties in `regia_net`
+(`cargo test -p regia_net --lib lockstep::wire_props`). A random frame chain keeps the encoder's and
+decoder's delta bases equal, and any mutated payload a decoder accepts re-encodes to bytes that decode
+to the same value.

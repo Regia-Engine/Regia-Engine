@@ -168,6 +168,14 @@ const PLANTED: [&str; 24] = [
 ];
 
 #[test]
+fn a_webhook_address_right_after_a_letter_outside_ascii_is_hidden() {
+    for before in ["é", "日本", "ß", "🎮"] {
+        let text = format!("log {before}https://discord.com/api/webhooks/123/AbCd end");
+        assert_eq!(scrubber().scrub(&text), format!("log {before}<token> end"));
+    }
+}
+
+#[test]
 fn a_fixture_log_full_of_secrets_paths_and_addresses_comes_out_clean() {
     let (_root, sharing) = sharing("relay-scrub-fixture");
     std::fs::write(sharing.log_dirs[0].join("2026-11-23_20-00-00.log"), SECRET_LOG).expect("log");
@@ -677,6 +685,32 @@ fn config_dir_follows_the_editor_rules() {
     assert_eq!(dir(&[("HOME", "")], false), None);
 }
 
+/// A network, device or verbatim path is no settings folder, whichever variable names it, and the
+/// next variable does not stand in for it: sharing stays off.
+#[test]
+fn a_remote_or_device_config_dir_keeps_sharing_off() {
+    use regia_test_utils::path_escapes::CONFIG_PATH_ESCAPES;
+    for case in CONFIG_PATH_ESCAPES {
+        for (variable, windows) in [
+            ("REGIA_CONFIG_DIR", false),
+            ("REGIA_EDITOR_CONFIG_DIR", false),
+            ("XDG_CONFIG_HOME", false),
+            ("HOME", false),
+            ("APPDATA", true),
+            ("USERPROFILE", true),
+        ] {
+            // Every later variable names a folder that would be accepted.
+            let env = |key: &str| match key {
+                _ if key == variable => Some(case.path.into()),
+                "HOME" | "USERPROFILE" => Some("/h".into()),
+                _ => None,
+            };
+            let dir = super::paths::config_dir_from(env, windows);
+            assert_eq!(dir, None, "{} in {variable}", case.name);
+        }
+    }
+}
+
 /// Spec 28 § 10.4: only 202 means the relay took the report. 200, 201 and 204 are
 /// "anything else" and must be dropped and logged. Counting them as sent deletes the only outbox copy.
 #[test]
@@ -1073,4 +1107,49 @@ fn overlapping_and_multi_line_secrets_hide_whole_and_debug_never_prints_one() {
     for fact in ["relay-tok-abcd", "agentsecret-7f3a91c2d4", "alice", "workbox"] {
         assert!(!debug.contains(fact), "{debug}");
     }
+}
+
+/// The body lines of a private key say nothing of what they are, so the block goes as one, also
+/// after a key name that takes the BEGIN marker for its value.
+#[test]
+fn a_multi_line_private_key_never_reaches_a_report() {
+    let body = "MIIEvQIBADANBgkqSECRETSECRETSECRET\n".repeat(4);
+    for lead in ["", "private_key=", "2026-11-17 INFO tls: private_key: "] {
+        let log =
+            format!("before\n{lead}-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\nafter\n");
+        let out = Scrubber::default().scrub(&log);
+        assert!(!out.contains("SECRET"), "{lead}: {out}");
+        assert!(!out.contains("PRIVATE KEY"), "{lead}: {out}");
+        assert!(out.contains("[redacted]"), "{lead}: {out}");
+        assert!(
+            out.starts_with("before\n") && out.ends_with("\nafter\n"),
+            "{lead}: {out}"
+        );
+        assert_eq!(Scrubber::default().scrub(&out), out, "{lead}: idempotent");
+    }
+    // A public certificate is not a secret.
+    let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    assert!(Scrubber::default().scrub(cert).contains("MIIB"));
+}
+
+/// A long log is read from its newest end, which can start inside a key block: the lines up to its
+/// END marker are key lines.
+#[test]
+fn a_log_tail_that_starts_inside_a_private_key_drops_the_key_lines() {
+    let dir = temp("key-tail");
+    std::fs::create_dir_all(&dir).expect("logs");
+    let path = dir.join("2026-11-17_10-00-00.log");
+    let key = "MIIEvQIBADANBgkqSECRETSECRETSECRET\n".repeat(6);
+    let log = format!("before\n-----BEGIN PRIVATE KEY-----\n{key}-----END PRIVATE KEY-----\nafter the key\n");
+    std::fs::write(&path, &log).expect("log");
+    let whole = log.len() as u64;
+    for cap in 1..=whole {
+        let text = Scrubber::default().scrub(&bundle::read_tail(&path, cap).expect("tail"));
+        assert!(!text.contains("SECRET"), "cap {cap}: {text}");
+        assert!(cap < 40 || text.ends_with("after the key\n"), "cap {cap}: {text}");
+    }
+    // Without a key block a tail loses only its cut first line.
+    std::fs::write(&path, "one\ntwo\nthree\n").expect("log");
+    assert_eq!(bundle::read_tail(&path, 11).as_deref(), Some("two\nthree\n"));
+    assert_eq!(bundle::read_tail(&path, 9).as_deref(), Some("three\n"));
 }

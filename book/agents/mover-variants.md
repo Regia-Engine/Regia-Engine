@@ -52,6 +52,15 @@ documented in the `wall_push` module docs with its place in the step order:
 `fits_passage(radius, PassageRule)` answers whether a hull may enter a passage. `MoverVariant`, every params struct
 and `WallPushBody` implement `DetState` and `StateHash`.
 
+## Height-only floor probe
+
+The wall-slide bisection asks for the floor height at many trial positions but uses the tilt at
+only a few. `SlideGround::floor_height_after_motion(from, to)` answers the height alone. Its default
+is `floor_after_motion(..).0`, so a custom ground keeps working unchanged. The hover ground view
+overrides it with `HoverGround::hover_height_after_motion`, which skips the 4x4 footprint gradient
+read. The heights are bit-identical to the full probe, so no determinism hash moves.
+`floor_and_tilt_after_motion` still serves the tilt samples.
+
 ## Agent surface
 
 The mover is host-owned and has no protocol method. A host reports the variant it runs from its own settings and the

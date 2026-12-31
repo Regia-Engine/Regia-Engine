@@ -132,6 +132,60 @@ pub struct LabTexture {
     pub rgba: Vec<u8>,
 }
 
+/// Single-channel 16-bit unsigned normalized height map owned by a [`LabMaterial`] (ADR-15974).
+///
+/// `0` is maximum depth and `65535` is the geometric surface (no parallax offset), matching the
+/// 8-bit [`LabMaterial::height_map`] convention with 16-bit precision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabHeight16 {
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Row-major 16-bit samples (`width * height`).
+    pub samples: Vec<u16>,
+}
+
+impl LabHeight16 {
+    /// Whether the dimensions are non-zero and `samples` holds at least `width * height` entries.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let Some(need) = (self.width as usize).checked_mul(self.height as usize) else {
+            return false;
+        };
+        self.width > 0 && self.height > 0 && self.samples.len() >= need
+    }
+
+    /// Normalized height (`0.0..=1.0`) at integer texel `(x, y)`, clamped to the image bounds.
+    #[must_use]
+    pub fn sample_unorm(&self, x: u32, y: u32) -> f32 {
+        if self.width == 0 || self.height == 0 || self.samples.is_empty() {
+            return 1.0;
+        }
+        let cx = x.min(self.width - 1) as usize;
+        let cy = y.min(self.height - 1) as usize;
+        let idx = cy * (self.width as usize) + cx;
+        let sample = self.samples.get(idx).copied().unwrap_or(u16::MAX);
+        f32::from(sample) / f32::from(u16::MAX)
+    }
+
+    /// Lossy 8-bit RGBA view of this height map (rounded to 0..=255 in R, G, B; alpha 255), for
+    /// fallback paths that require an 8-bit [`LabTexture`].
+    #[must_use]
+    pub fn to_rgba8(&self) -> LabTexture {
+        let mut rgba = Vec::with_capacity(self.samples.len().saturating_mul(4));
+        for &s in &self.samples {
+            let v = ((u32::from(s) * 255 + 32_768) >> 16) as u8;
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+        LabTexture {
+            width: self.width,
+            height: self.height,
+            rgba,
+        }
+    }
+}
+
 /// Hard-surface factors packed into the material uniform.
 ///
 /// Every strength defaults to off in [`HardSurfaceFactors::OFF`], so a lab material
@@ -172,6 +226,15 @@ pub struct HardSurfaceFactors {
     pub pom_min_steps: f32,
     /// Parallax steps at grazing angles, before the shader cap of 16.
     pub pom_max_steps: f32,
+    /// Distance in metres where silhouette POM is still fully on. `0` with
+    /// [`pom_fade_end`](Self::pom_fade_end) of `0` selects 12 m and 24 m while the feature runs.
+    pub pom_fade_start: f32,
+    /// Distance in metres where silhouette POM is off. Negative skips the distance fade.
+    pub pom_fade_end: f32,
+    /// Per-material opt-in for tiers whose profile leaves silhouette POM off (mobile and web).
+    pub pom_opt_in: bool,
+    /// Reject a marched sample whose height-map green channel is below one half.
+    pub pom_clip_mask: bool,
     /// Edge-wear strength. `0` skips the mask.
     pub edge_intensity: f32,
     /// Added to roughness where the wear mask is 1.
@@ -191,10 +254,31 @@ pub struct HardSurfaceFactors {
     /// world XZ ([`DetailUv::WorldXz`]) with its own tangent frame, while the albedo and
     /// normal map stay on UV0.
     pub detail_uv: DetailUv,
+    /// UV scale of the second detail set, a world-XZ projection of the same maps.
+    /// Both components `0` (the default) leave that set unsampled.
+    pub detail_uv_scale_b: [f32; 2],
+    /// Slope from horizontal, radians, where the second set's slope weight is still 0.
+    /// `0` together with [`detail_slope_width`](Self::detail_slope_width) `0` leaves that axis at 1.
+    pub detail_slope_start: f32,
+    /// Radians over which the slope weight rises from 0 to 1 (Hermite smoothstep).
+    pub detail_slope_width: f32,
+    /// World height, metres, where the second set's height weight is still 0.
+    /// `0` together with [`detail_height_width`](Self::detail_height_width) `0` leaves that axis at 1.
+    pub detail_height_start: f32,
+    /// Metres over which the height weight rises from 0 to 1 (Hermite smoothstep).
+    pub detail_height_width: f32,
+    /// Slope from horizontal, radians, above which a world-projected detail sample blends
+    /// to triplanar. [`std::f32::consts::FRAC_PI_2`] (the default) never blends.
+    pub detail_triplanar_slope: f32,
+    /// Radians over which the planar sample blends to triplanar. `0` is a hard step at
+    /// [`detail_triplanar_slope`](Self::detail_triplanar_slope).
+    pub detail_triplanar_width: f32,
 }
 
-/// Where a material's detail maps are addressed ([`HardSurfaceFactors::detail_uv`], ADR-11442).
+/// Where a material's detail maps are addressed ([`HardSurfaceFactors::detail_uv`], ADR-11442,
+/// ADR-16444). Non-exhaustive: match it with a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub enum DetailUv {
     /// The base UV (after parallax) times `detail_uv_scale`, blended in the base UV's tangent
     /// frame. What every material did before.
@@ -206,18 +290,39 @@ pub enum DetailUv {
     /// (up the image, the glTF convention, `v` growing along +Z). On a heightfield mesh whose
     /// second UV is `(column / (width − 1), row / (depth − 1))` this is that UV exactly, with no
     /// second vertex stream: a heightfield detail normal on the near levels, whose
-    /// atlas UV rotates per tile. The detail distance fade (`detail_fade_start` / `_end`) does
-    /// not apply in this mode (its uniform lanes carry the origin). The mobile forward shader has
-    /// no detail maps in either mode; the path tracer reads detail maps on UV0 only.
+    /// atlas UV rotates per tile. The detail distance fade (`detail_fade_start` / `_end`) applies
+    /// as in [`Uv0Scaled`](Self::Uv0Scaled): the origin is packed beside the hair parameters when
+    /// the material is not hair, and the fade lanes stay the fade distances (ADR-16444). A hair
+    /// material keeps its tip color and reads this projection as UV0. The mip gradient is the
+    /// screen derivative of the projected UV, so the map filters before the fade reaches 0.
+    /// Above [`HardSurfaceFactors::detail_triplanar_slope`] the same maps blend to a triplanar
+    /// sample. The mobile forward shader has no detail maps; the path tracer reads them on UV0 only.
     WorldXz {
         /// World XZ (metres) of the image's `(0, 0)` corner.
         origin: [f32; 2],
     },
+    /// The mesh's second UV set (`FrameMesh::uv1`, the scene's `MeshUv1`) times
+    /// `detail_uv_scale`, blended in that UV's own tangent frame while the albedo and normal map
+    /// stay on UV0. The frame is derived per pixel from the screen-space derivatives of the
+    /// world position and of UV1 (ADR-16444), so it follows the second UV's orientation however
+    /// UV0 turns: red along +U, green up the image (toward smaller V, the glTF convention). The
+    /// distance fade applies as in [`Uv0Scaled`](Self::Uv0Scaled). A mesh without a second UV
+    /// set (or with a different vertex count) falls back to UV0 and warns once. Drawn by the
+    /// desktop forward path's per-draw loop; draws that take another dedicated forward variant
+    /// (lightmap receivers, mask decals, thin film, subsurface, material graphs, skinned or
+    /// morphed meshes, the lite tiers, blended surfaces) and the path tracer read the detail maps
+    /// on UV0; the mobile forward shader has no detail maps.
+    MeshUv1,
 }
 
 /// Bit of the packed `alpha.w` material constant that selects [`DetailUv::WorldXz`] (bits 0-1
 /// are the ORM and vertex-AO flags, 2-18 the weather response).
 pub const DETAIL_WORLD_XZ_FLAG: u32 = 1 << 19;
+
+/// Bit of the packed `alpha.w` material constant that selects [`DetailUv::MeshUv1`]. Only the
+/// forward variant that binds the second UV stream reads it; elsewhere the detail maps stay on
+/// UV0.
+pub const DETAIL_MESH_UV1_FLAG: u32 = 1 << 20;
 
 impl HardSurfaceFactors {
     /// Every feature off. Detail scale is 1 so a later strength does not collapse the UV.
@@ -237,6 +342,10 @@ impl HardSurfaceFactors {
         pom_scale: 0.0,
         pom_min_steps: 4.0,
         pom_max_steps: 12.0,
+        pom_fade_start: 0.0,
+        pom_fade_end: 0.0,
+        pom_opt_in: false,
+        pom_clip_mask: false,
         edge_intensity: 0.0,
         edge_roughness_bias: 0.0,
         edge_metallic_bias: 0.0,
@@ -245,6 +354,13 @@ impl HardSurfaceFactors {
         edge_bias: 0.5,
         edge_contrast: 4.0,
         detail_uv: DetailUv::Uv0Scaled,
+        detail_uv_scale_b: [0.0, 0.0],
+        detail_slope_start: 0.0,
+        detail_slope_width: 0.0,
+        detail_height_start: 0.0,
+        detail_height_width: 0.0,
+        detail_triplanar_slope: std::f32::consts::FRAC_PI_2,
+        detail_triplanar_width: 0.0,
     };
 }
 
@@ -299,6 +415,10 @@ pub struct LabMaterial {
     pub detail_mask: Option<LabTexture>,
     /// Parallax height in R. 255 is the geometric surface (no offset).
     pub height_map: Option<LabTexture>,
+    /// High-precision 16-bit single-channel parallax height map (ADR-15974). When present, the
+    /// renderer uploads the aux slot as `Rg16Unorm` (or `Rg16Float` when 16-bit normalized
+    /// textures are unavailable) instead of quantizing through 8-bit [`Self::height_map`].
+    pub height_map_16: Option<LabHeight16>,
     /// Curvature in R. 128 is flat; brighter is convex.
     pub curvature_map: Option<LabTexture>,
     /// Material-graph surface function ([`crate::surface_graph`]). When set it replaces the
@@ -355,6 +475,10 @@ pub struct LabMaterial {
     /// Hair card shading (B5, [`crate::hair`]). [`crate::hair::HairFactors::OFF`] by default: the material
     /// shades as it did without the feature.
     pub hair: crate::HairFactors,
+    /// Optional baked card strand/flow maps and their factors (ADR-15545).
+    pub card_maps: crate::hair::cards::CardMaps,
+    /// Desktop guide-driven fibers. The mesh supplies the distant and mobile card representation.
+    pub strands: Option<std::sync::Arc<crate::hair::strands::StrandGroom>>,
     /// Per-vertex ambient occlusion (ADR-1512, [`crate::vertex_ao`]). When true on an opaque
     /// material, [`LabVertex::color`]`[3]` is a 0..1 factor on the indirect light (sky, probes,
     /// baked GI and the reflections that read them), not an opacity; direct sun and local lights
@@ -368,6 +492,16 @@ pub struct LabMaterial {
     /// The film's coverage (R) and thickness (G), linear bytes
     /// ([`crate::pack_thin_film_map`]). `None` is full coverage at the maximum thickness.
     pub thin_film_map: Option<LabTexture>,
+    /// Runtime weathering: the default scalars and the worn layers ([`crate::weathering`]). Drawn
+    /// only with a [`Self::weathering_mask`]; [`crate::WeatheringFactors::OFF`] by default.
+    pub weathering: crate::WeatheringFactors,
+    /// Where each layer lies, linear bytes: edge wear (R), cavity dirt (G), dust (B). `None`: the
+    /// material cannot weather.
+    pub weathering_mask: Option<LabTexture>,
+    /// Mean unoccluded direction in tangent space (+Y, linear, like [`Self::normal_map`]): the
+    /// occlusion map blocks the specular light outside the cone around it. `None` keeps the
+    /// occlusion map's own specular term.
+    pub bent_normal_map: Option<LabTexture>,
     /// Authored dielectric specular strength and tint (`KHR_materials_specular`,
     /// [`crate::dielectric_response`]). [`crate::SpecularFactors::DEFAULT`] by default: the
     /// plain IOR-derived dielectric, bit for bit as without the feature.
@@ -394,7 +528,10 @@ pub struct LabMaterial {
     /// every surface before this field existed. `false` keeps its colour whatever the fog, still
     /// exposed and tonemapped like any surface (unlike [`Self::unlit`], which also skips the
     /// exposure): the sky sprites of an airless world, a sun disc, a HUD-like marker in the world.
-    /// The froxel volumetric fog, composited over the frame by depth, is not part of this switch.
+    /// A sky-layer draw with fog off is issued after the froxel composite when that pass runs,
+    /// and an airless planet does not run it. A sky mesh ([`Self::sky_mesh`]) does not wait: it
+    /// stays under every other sky-layer and blended draw. An opaque [`crate::UnlitFog`] card is redrawn after the composite
+    /// so it keeps the forward result. Other lit surfaces still take the outdoor haze.
     pub fog: bool,
     /// Draw in the sky layer (ADR-10908): right after the frame's sky background and before
     /// every other blended draw, with its depth pinned to the far plane, so it shows only where
@@ -406,6 +543,29 @@ pub struct LabMaterial {
     /// [`crate::SkyLayerStats::ignored`]. The mesh must still lie inside the camera's near and far
     /// planes. `false` (the default) draws as before.
     pub sky_layer: bool,
+    /// Luminance-preserving season map (ADR-16411). `None` leaves the authored color.
+    /// Ignored when [`Self::hair`] is enabled: the map uses hair uniform lanes that a
+    /// hair material already owns. A scalar, so it does not move the material's texture key.
+    pub season_remap: Option<crate::season_remap::SeasonRemap>,
+    /// A sky mesh (ADR-16538): a sky-layer draw that goes ahead of every other sky-layer draw,
+    /// whatever the submission order, so a host's sky dome lies under its stars, moon and clouds.
+    /// It takes effect only on a draw that joins the sky layer ([`Self::sky_layer`] on a blended
+    /// material); [`Self::as_sky_mesh`] makes such a material from any opaque or masked one.
+    /// Several sky meshes keep their submission order among themselves. `false` (the default)
+    /// draws as before.
+    pub sky_mesh: bool,
+    /// Screen-space blend width in pixels where this surface meets another (ADR-16524).
+    /// `0` (the default) does not blend. `1..=16` is the width; a larger value is clamped.
+    /// The frame blends only when [`crate::RenderProfile::mesh_blend`] is on.
+    pub mesh_blend_px: u32,
+    /// Multi-tile (1001-based UDIM) texture grid descriptor ([`crate::uv_tiles`], ADR-16593).
+    /// [`crate::UvTileGrid::OFF`] by default: standard single-tile sampling unchanged.
+    /// The full forward pass trimmed for Adreno ignores it and samples the packed atlas as one
+    /// texture; the mobile forward pass reads it on every device.
+    pub uv_tile_grid: crate::uv_tiles::UvTileGrid,
+    /// Physical real-world dimensions of one UV tile in millimetres `[width_mm, height_mm]`
+    /// (ADR-15797, ADR-15974). `None` leaves every runtime path unchanged.
+    pub real_size_mm: Option<[f32; 2]>,
 }
 
 /// What the last main-view frame did with sky-layer materials ([`LabMaterial::sky_layer`],
@@ -498,6 +658,7 @@ impl LabMaterial {
         detail_roughness: None,
         detail_mask: None,
         height_map: None,
+        height_map_16: None,
         curvature_map: None,
         surface_graph: None,
         graph_fallback: crate::GraphFallback::Auto,
@@ -510,9 +671,14 @@ impl LabMaterial {
         compressed: None,
         images: crate::texture_residency::MaterialImages::EMPTY,
         hair: crate::HairFactors::OFF,
+        card_maps: crate::hair::cards::CardMaps::EMPTY,
+        strands: None,
         vertex_ao: false,
         thin_film: crate::ThinFilmFactors::OFF,
         thin_film_map: None,
+        weathering: crate::WeatheringFactors::OFF,
+        weathering_mask: None,
+        bent_normal_map: None,
         specular: crate::SpecularFactors::DEFAULT,
         sheen: crate::SheenFactors::OFF,
         samplers: crate::texture_table::MaterialSamplers::DEFAULT,
@@ -520,7 +686,44 @@ impl LabMaterial {
         transmission_roughness: 0.0,
         fog: true,
         sky_layer: false,
+        season_remap: None,
+        sky_mesh: false,
+        mesh_blend_px: 0,
+        uv_tile_grid: crate::uv_tiles::UvTileGrid::OFF,
+        real_size_mm: None,
     };
+
+    /// This material as a sky mesh (ADR-16538): drawn first in the sky layer, after the sky
+    /// background and before every other sky-layer and blended draw, only where no opaque surface
+    /// was drawn, without writing depth and without fog ([`Self::sky_layer`], [`Self::sky_mesh`],
+    /// `fog: false`). An opaque or masked material becomes [`ALPHA_BLEND`], since the sky layer
+    /// draws through the blend pipelines: its base color alpha (times the albedo map's alpha) is
+    /// its coverage, so keep it at 1 for a solid dome. A blended material keeps its alpha mode.
+    /// Refraction and hair-specific alpha testing are disabled so the draw can join the sky
+    /// layer. The source material stays unchanged. The [`crate::SkyMesh`] component applies
+    /// this to a [`crate::MeshRenderer`]'s material.
+    #[must_use]
+    pub fn as_sky_mesh(&self) -> Self {
+        let mut sky = self.clone();
+        if sky.alpha_mode < ALPHA_BLEND {
+            sky.alpha_mode = ALPHA_BLEND;
+        }
+        sky.transmission = 0.0;
+        sky.hair.enabled = false;
+        sky.sky_layer = true;
+        sky.sky_mesh = true;
+        sky.fog = false;
+        sky
+    }
+
+    /// World-space UV scale in tiles per metre derived from [`Self::real_size_mm`]
+    /// (`[1000 / width_mm, 1000 / height_mm]`), for world-aligned (`DetailUv::WorldXz`) or
+    /// triplanar mapping (ADR-15974). Returns `None` when [`Self::real_size_mm`] is absent or
+    /// invalid.
+    #[must_use]
+    pub fn world_uv_scale(&self) -> Option<[f32; 2]> {
+        self.real_size_mm.and_then(regia_asset::real_size_mm_to_uv_scale)
+    }
 }
 
 impl Default for LabMaterial {
@@ -720,13 +923,34 @@ struct MeshMemo {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TEXTURE_MEMOS: std::cell::RefCell<Vec<PayloadMemo>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MESH_MEMOS: std::cell::RefCell<Vec<MeshMemo>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TEXTURE_PAYLOAD_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -786,17 +1010,19 @@ pub(crate) fn mix_bytes_wide(hash: &mut u64, bytes: &[u8]) {
 
 fn mix_texture(hash: &mut u64, texture: &Option<LabTexture>) {
     match texture {
-        Some(texture) => {
-            mix_bytes(hash, &texture.width.to_le_bytes());
-            mix_bytes(hash, &texture.height.to_le_bytes());
-            if texture.rgba.len() > PAYLOAD_MEMO_MIN {
-                let payload = memoized_texture_hash(texture);
-                mix_bytes(hash, &payload.to_le_bytes());
-            } else {
-                mix_bytes(hash, &texture.rgba);
-            }
-        }
+        Some(texture) => mix_texture_image(hash, texture),
         None => mix_bytes(hash, &[0]),
+    }
+}
+
+fn mix_texture_image(hash: &mut u64, texture: &LabTexture) {
+    mix_bytes(hash, &texture.width.to_le_bytes());
+    mix_bytes(hash, &texture.height.to_le_bytes());
+    if texture.rgba.len() > PAYLOAD_MEMO_MIN {
+        let payload = memoized_texture_hash(texture);
+        mix_bytes(hash, &payload.to_le_bytes());
+    } else {
+        mix_bytes(hash, &texture.rgba);
     }
 }
 
@@ -959,10 +1185,24 @@ fn material_texture_key(slot: usize, material: &LabMaterial) -> u64 {
     mix_texture(&mut hash, &material.detail_roughness);
     mix_texture(&mut hash, &material.detail_mask);
     mix_texture(&mut hash, &material.height_map);
+    if let Some(h16) = &material.height_map_16 {
+        mix_bytes(&mut hash, &h16.width.to_le_bytes());
+        mix_bytes(&mut hash, &h16.height.to_le_bytes());
+        mix_bytes(&mut hash, bytemuck::cast_slice(&h16.samples));
+    }
     mix_texture(&mut hash, &material.curvature_map);
     // Only a set map changes the key, so every material without one keeps its bind group.
     if material.thin_film_map.is_some() {
         mix_texture(&mut hash, &material.thin_film_map);
+    }
+    for (tag, map) in [
+        (b"weathering", &material.weathering_mask),
+        (b"bentnormal", &material.bent_normal_map),
+    ] {
+        if map.is_some() {
+            mix_bytes(&mut hash, tag);
+            mix_texture(&mut hash, map);
+        }
     }
     if let Some(maps) = &material.compressed {
         mix_bytes(
@@ -980,8 +1220,23 @@ fn material_texture_key(slot: usize, material: &LabMaterial) -> u64 {
     mix_material_image(&mut hash, &material.images.detail);
     mix_material_image(&mut hash, &material.images.detail_normal);
     mix_material_image(&mut hash, &material.images.aux);
-    if let Some(graph) = &material.surface_graph {
-        for slot in &graph.textures {
+    {
+        let graph_slots = material
+            .surface_graph
+            .as_ref()
+            .into_iter()
+            .flat_map(|g| g.textures.iter());
+        if material.card_maps.strand.is_some() || material.card_maps.flow.is_some() {
+            // Enabling a card slot changes which view occupies its binding even with the same pixels.
+            mix_bytes(
+                &mut hash,
+                &[u8::from(material.hair.enabled), material.card_maps.flags()],
+            );
+        }
+        for (slot, card) in graph_slots.map(|slot| (slot, false)).chain([
+            (&material.card_maps.strand, true),
+            (&material.card_maps.flow, true),
+        ]) {
             let Some(tex) = slot else { continue };
             if let Some(shared) = &tex.shared {
                 mix_image_identity(&mut hash, shared.identity(), shared.generation());
@@ -1003,9 +1258,13 @@ fn material_texture_key(slot: usize, material: &LabMaterial) -> u64 {
             // slot, and it uses `srgb` for that upload and for a compressed fallback. A pixel
             // or encoding change must miss the bind group. Shared and dynamic slots keep an
             // empty `image`, so mixing those bytes stays stable across in-place writes.
-            mix_bytes(&mut hash, &tex.image.width.to_le_bytes());
-            mix_bytes(&mut hash, &tex.image.height.to_le_bytes());
-            mix_bytes(&mut hash, &tex.image.rgba);
+            if card {
+                mix_texture_image(&mut hash, &tex.image);
+            } else {
+                mix_bytes(&mut hash, &tex.image.width.to_le_bytes());
+                mix_bytes(&mut hash, &tex.image.height.to_le_bytes());
+                mix_bytes(&mut hash, &tex.image.rgba);
+            }
             mix_bytes(&mut hash, &[u8::from(tex.srgb)]);
         }
     }
@@ -1145,6 +1404,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sky_mesh_material_is_eligible_for_the_sky_bucket_from_glass_or_hair() {
+        let source = LabMaterial {
+            transmission: 0.8,
+            hair: crate::HairFactors::strands(),
+            ..Default::default()
+        };
+        let sky = source.as_sky_mesh();
+        assert!(sky.sky_layer && sky.sky_mesh && !sky.fog);
+        assert_eq!(crate::hair::effective_alpha_mode(&sky), ALPHA_BLEND);
+        assert_eq!(sky.transmission, 0.0, "sky draws never join the glass run");
+        assert!(source.hair.enabled && source.transmission > 0.0);
+        assert!(!source.sky_mesh && !source.sky_layer && source.fog);
+    }
+
+    #[test]
     fn tinted_replaces_authored_factors_including_alpha() {
         let source = crate::CpuMaterial {
             base_color: [0.25, 0.5, 0.75, 0.125],
@@ -1206,6 +1480,8 @@ mod tests {
             height_map: texture(),
             curvature_map: texture(),
             thin_film_map: texture(),
+            weathering_mask: texture(),
+            bent_normal_map: texture(),
             surface_graph: Some(Arc::new(graph)),
             compressed: Some(Arc::new(compressed)),
             images: crate::MaterialImages {
@@ -1232,6 +1508,8 @@ mod tests {
                 m.height_map.as_ref(),
                 m.curvature_map.as_ref(),
                 m.thin_film_map.as_ref(),
+                m.weathering_mask.as_ref(),
+                m.bent_normal_map.as_ref(),
             ]
             .map(|t| t.expect("texture").rgba.as_ptr())
         };
@@ -1650,5 +1928,51 @@ mod tests {
         }
         // Trailing zero bytes are not absorbed by the zero-padded tail: the length is mixed.
         assert_ne!(hash_of(&[1, 2, 3]), hash_of(&[1, 2, 3, 0]));
+    }
+}
+
+#[cfg(test)]
+mod card_map_cache_keys {
+    use super::*;
+
+    #[test]
+    fn card_slot_activation_rebuilds_bindings_but_factor_edits_do_not_walk_pixels() {
+        let mut material = LabMaterial::EMPTY;
+        material.card_maps.strand = Some(crate::GraphTexture::rgba(
+            LabTexture {
+                width: 64,
+                height: 64,
+                rgba: vec![128; 64 * 64 * 4],
+            },
+            false,
+        ));
+        let off = material_texture_key(0, &material);
+        material.hair = crate::HairFactors::strands();
+        let active = material_texture_key(0, &material);
+        assert_ne!(active, off, "enabling hair replaces the detail-slot view");
+        material.card_maps.channels = 0;
+        let inactive = material_texture_key(0, &material);
+        assert_ne!(active, inactive, "channel activation changes the bound view");
+        let walks = texture_payload_walks();
+        for _ in 0..32 {
+            assert_eq!(material_texture_key(0, &material), inactive);
+        }
+        assert_eq!(
+            texture_payload_walks(),
+            walks,
+            "large held maps use the existing payload memo"
+        );
+        material.card_maps.depth_scale = 3.0;
+        assert_eq!(
+            material_texture_key(0, &material),
+            inactive,
+            "a factor only rewrites constants"
+        );
+        material.card_maps.strand.as_mut().expect("strand").image.rgba[0] ^= 1;
+        assert_ne!(
+            material_texture_key(0, &material),
+            inactive,
+            "changed pixels invalidate the view"
+        );
     }
 }

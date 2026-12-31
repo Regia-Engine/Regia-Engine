@@ -169,8 +169,7 @@ impl HttpBackend {
             }
             Some(v) => Some(AuthHeader(v)),
         };
-        let loopback = matches!(host, "localhost" | "[::1]") || host.starts_with("127.");
-        if auth.is_some() && !tls && !loopback {
+        if auth.is_some() && !tls && !is_this_machine(host) {
             return Err(format!(
                 "shared cook cache {url}: {SHARED_CACHE_AUTH_ENV} is set, and credentials are never sent over plain http:// to another machine; use https://"
             ));
@@ -475,6 +474,19 @@ impl CookCacheBackend for HttpBackend {
     }
 }
 
+/// Whether the URL host `host` (an IPv6 literal in brackets) is this machine: `localhost`, or an IP
+/// address that is loopback. A name that only starts like one (`127.example.com`) is another machine.
+fn is_this_machine(host: &str) -> bool {
+    let address = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +567,37 @@ mod tests {
                 .request_head("PUT", "/c", Some(3))
                 .contains("Content-Length: 3\r\n")
         );
+    }
+
+    /// Only `localhost` and an IP address that is loopback are this machine. A host name that starts
+    /// like one belongs to whoever owns its domain, so credentials never go to it in the clear.
+    #[test]
+    fn credentials_go_over_plain_http_to_this_machine_only() {
+        let build = |url: &str| HttpBackend::build(url, None, Some("Bearer s3cr3t-token".into()));
+        for remote in [
+            "http://127.example.com/c",
+            "http://127.0.0.1.example.com/c",
+            "http://localhost.example.com/c",
+            "http://127.1/c",
+            "http://10.0.0.7/c",
+            "http://[2001:db8::1]:9/c",
+            "http://[::]/c",
+            "http://127.0.0.1@cache.lan/c",
+            "http://localhost:80@cache.lan/c",
+        ] {
+            let err = build(remote).expect_err(remote);
+            assert!(!err.contains("s3cr3t"), "{err}");
+        }
+        for local in [
+            "http://localhost/c",
+            "http://LocalHost:8080/c",
+            "http://127.0.0.1:9/c",
+            "http://127.8.9.10/c",
+            "http://[::1]:9/c",
+            "http://[0:0:0:0:0:0:0:1]/c",
+        ] {
+            assert!(build(local).is_ok_and(|b| b.has_auth()), "{local}");
+        }
     }
 
     #[test]

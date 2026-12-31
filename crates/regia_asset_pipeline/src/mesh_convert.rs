@@ -138,7 +138,7 @@ mod tests {
         use crate::{fbx_import, obj_import, ply_import, psd_import, stl_import, usd_import};
         let dir = regia_test_utils::unique_temp_dir("mesh-convert-fifo");
         let mut codes = Vec::new();
-        for ext in ["ply", "stl", "psd", "fbx", "obj", "usda"] {
+        for ext in ["ply", "stl", "psd", "fbx", "obj", "spz", "usda"] {
             let fifo = dir.join(format!("pipe.{ext}"));
             let made = std::process::Command::new("mkfifo").arg(&fifo).status();
             if !made.is_ok_and(|s| s.success()) {
@@ -161,6 +161,9 @@ mod tests {
                 "obj" => obj_import::read_obj_file(&fifo, &Default::default())
                     .map(drop)
                     .map_err(|e| e.code()),
+                "spz" => crate::splat_import::import_splat_file(&fifo, None)
+                    .map(drop)
+                    .map_err(|e| e.code().unwrap_or_default()),
                 _ => usd_import::convert_usd_to_glb(
                     usd_import::UsdSource::File(&fifo),
                     &usd_import::UsdImportSettings::default(),
@@ -178,6 +181,7 @@ mod tests {
                 ("psd", Err("psd_io")),
                 ("fbx", Err("fbx_io")),
                 ("obj", Err("obj_io")),
+                ("spz", Err("splat_io")),
                 ("usda", Err("usd_io")),
             ]
         );

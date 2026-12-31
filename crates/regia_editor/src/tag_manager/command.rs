@@ -26,7 +26,7 @@ pub fn bump_revision() {
 fn write_text(change: &FileChange, text: Option<&String>) -> Result<(), String> {
     match text {
         Some(text) => crate::atomic_write::write_atomic(&change.path, text.as_bytes()),
-        None => match std::fs::remove_file(&change.path) {
+        None => match crate::atomic_write::remove_file(&change.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("cannot remove {}: {e}", change.path.display())),
@@ -171,6 +171,10 @@ pub fn held_names(world: &World, entity: Entity) -> Option<Vec<String>> {
 }
 
 impl EditorCommand for SetEntityTags {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         self.write(world, self.after.as_ref());
     }

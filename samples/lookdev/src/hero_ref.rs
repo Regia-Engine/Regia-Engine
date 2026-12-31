@@ -536,6 +536,7 @@ pub fn trace_studio_image_bounces(
         rr_start: 3,
         jitter: true,
         samples_per_submit: 4,
+        pick_light: Default::default(),
     };
     let mut session = tracer
         .begin(&pt_scene, &settings)

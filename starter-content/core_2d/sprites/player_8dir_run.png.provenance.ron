@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_8dir_run.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 201,
+        params_hash: "b3:464cf918ec011dee1e5f54b5eccf0effd0f8988615780d86ead6d309dbfeae3c",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:7b383b63f69416a692dede72e4a3072bacf17321cbb6e58dc0fee4dd21ba7f72",
+)

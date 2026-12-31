@@ -697,7 +697,7 @@ Nothing is written: `plant.export` jobs come back with `status: "not_written"`. 
 
 `procgen.plant_build { graph, out, seed?, variants?, params? }` (assets, heavy) writes those jobs: one
 `<name>_<k>.glb` per variant (seeds `seed + k`) and a `<name>.plants.ron` index under the project-relative directory
-`out`, and answers `{ graph, files: [{ path, seed, triangles_per_lod, bounds }], index, graph_hash }`. It needs a host
+`out`, and answers `{ graph, files: [{ path, seed, triangles_per_lod, bounds, impostor }], index, graph_hash }`. It needs a host
 that links the asset pipeline: the editor installs `PlantExportHook`; anywhere else, use `regia procgen plant`, which
 writes the same files. The bytes repeat for the same graph, parameters and seed.
 
@@ -707,9 +707,36 @@ seeds?, seed?, node? }` ([Procedural graph editor: Plant preview](procgen-editor
 
 Each file has the LODs of `plant.export`'s `lods`, the `_WIND` and `_WIND_PIVOT` attributes on every vertex, capsules
 with `collision: "capsules"`, and with `billboard: true` an impostor on the last LOD: LOD 0 baked into an atlas of 8 × 8
-captures of 64 pixels, two crossed quads reading the side captures, and `regia_impostor` extras on that LOD's node (`grid`, `cell`,
-`centre_y`, `radius`, `albedo_image`, `normal_depth_image`). The bake has no bark or leaf sheets, so its colors are a
-neutral tint per slot kind.
+captures of 64 pixels (12 × 12 when the plant misses the [switch check](impostor-switch-check.md) at 8 × 8), two crossed quads reading the side captures, and `regia_impostor` extras on that LOD's node (`grid`, `cell`,
+`centre_y`, `radius`, `albedo_image`, `normal_depth_image`, `switch_distance_m`; fields in
+`docs/formats/gltf-extensions.md`). The captures use the base color sheet, coverage and normal map of each slot's
+material file, looked up in the project that holds `out`. A slot without a material file gets a neutral tint.
+
+`impostor` in the answer describes that atlas, and is null without a billboard:
+
+```json
+{ "grid": 8, "cell": 64, "atlas_px": 512, "switch_distance_m": 106.0, "textured_slots": 2, "tinted_slots": 0,
+  "channels": { "albedo": "rgb color, a coverage", "normal": "rgb normal, a depth" } }
+```
+
+If `tinted_slots` is not 0, the project has no material file for that many slots and their far view is a flat color.
+Add the files the graph names and build again.
+
+From export to scene:
+
+1. `procgen.plant_build { "graph": "starter/plant_broadleaf.pgraph.ron", "out": "generated/plants" }`.
+2. `scatter.impostor_check { "plant": "generated/plants/plant_broadleaf_0.glb" }`: `within_bound` says whether the far view
+   passes for the mesh at the file's switch distance ([Impostor switch check](impostor-switch-check.md)).
+3. In the game, read the file with `ImportedImpostor::from_glb` and pass it to `ScatterField::set_imported_impostors`
+   under the mesh path the scatter set uses. The scatter layer then draws the captures nearest the view, blended.
+   Nothing does this for the game. A single plant works the same way, painted into the field; placed as an ordinary
+   model it shows the two crossed quads at its last level of detail.
+4. Set the scatter class's fade band to end at `switch_distance_m`.
+
+Plants with different `grid` values can share a scatter field. Its atlas then has the largest grid, so one 12 × 12 plant
+raises the memory of every far view in that field by 2.25 times.
+
+The two crossed quads stay in the file for programs that do not read the extras.
 
 The `envelope` pins of `plant.grow` and `plant.grow_envelope` take shapes and closed meshes; a point inside any of them
 is inside. `plant.envelope_mesh { asset }` is the mesh source: the host's mesh library, else the glTF file through
@@ -777,6 +804,10 @@ All errors are `F0002` with `data.reason`:
 | `wfc_invalid_model` | The model is malformed: no tiles, a weight that is NaN, infinite or not > 0, a rule or constraint naming a missing tile, a constraint outside the grid or with an empty list, `n` of 0 or larger than the sample, a 2D sample on a 3D size, or a support table over 2^28 entries |
 | `wfc_contradiction` | No grid satisfies the model and constraints (the search was exhausted) |
 | `wfc_backtrack_limit` | The `max_backtracks` budget ran out before a grid was found or ruled out; raise it or relax the model |
+| `wfc_unsatisfiable` | Constrained solve (`border`/`count`/`path`) proven contradictory: no valid grid satisfies all constraints |
+| `wfc_gave_up` | Constrained solve exhausted its bounded `max_backtracks` and `max_restarts` budget without finding a grid |
+
+For `border`, `count`, `path`, `tile_tags`, `max_restarts` and `block_repair_attempts` solve-request parameters, see [WFC global constraints](wfc-constraints.md).
 
 ## Parallel evaluation, prefab overrides and the WFC node (ADR-2724)
 
@@ -829,6 +860,8 @@ search; a new `procgen.run` on the generator cancels an old one.
 | `wfc_invalid_model` | run | No tiles or sample, a bad weight, `n` larger than the sample, `border` naming no tile |
 | `wfc_contradiction` | run | No grid fits the tiles (and `border`) |
 | `wfc_backtrack_limit` | run | `max_backtracks` ran out; raise it or relax the tiles |
+| `wfc_unsatisfiable` | run | Global `border_constraints`, `count_constraints` or `path_constraints` are unsatisfiable |
+| `wfc_gave_up` | run | Global constraint search exhausted its backtrack/restart budget |
 
 ## Copy-on-write points, masks, ground layers and road pieces (ADR-2731)
 
@@ -845,6 +878,14 @@ sRGB decoding (16-bit files keep 16-bit precision). A file that is missing, does
 them, and warns `layer_missing` for a name the terrain lacks. `density.ground_layer { layer, mode }` combines a layer's
 weight under each point into density (pins `in`, `ground`); a layer the ground item does not carry fails with
 `layer_missing`. Follow it with `filter.range` to filter by layer.
+
+`density.aspect { min_deg, max_deg, fade_deg, invert, mode }` (pins `in`, `ground`) thins density by the compass
+direction the terrain faces downhill at each point, degrees clockwise from +Z (north). The range wraps past 360
+(`min_deg: 350, max_deg: 10` selects north faces and drops south faces); `fade_deg` is the soft edge outside the range
+and `invert` takes the complement arc. Flat ground faces no direction, so an aspect selection releases as the slope
+flattens. `density.curvature { radius_m, min, max, fade, invert, mode }` (pins `in`, `ground`) thins by ridge/hollow
+curvature over `radius_m` metres (`+1` ridge, `-1` hollow, `0` on a plane or constant slope), a soft-edged band in
+`[-1, 1]` with `invert`. Both need an `in.ground` input and fail with `ground_missing` without one.
 
 `road.pieces { profile?, smooth_rows, forward_axis, segments_per_m, material, collision }` (pins `splines`, `ground`,
 `out`) places the road profile's `pieces` rows: each mesh repeats along the whole road, `round(length / mesh length)`
@@ -1036,7 +1077,8 @@ on the handle, and the grass layer takes it on its next frame. A re-baked mask o
 `GrassRebake::density_maps` under the path the `.grass.ron` gives (the same `DensityMap` the layer's first bake used,
 ADR-7262). A map missing there fails the re-bake (`GrassRebake::last_error`, warning `procgen_grass_rebake_failed`), and
 the mask keeps its old bake. `terrain.grass` reports
-the uploaded `mask_generation`, which moves on each re-bake the layer takes.
+the uploaded `mask_generation`, which moves on each re-bake the layer takes. When the app has a `GrassCoverMap` resource
+([Terrain grass](terrain-grass.md#the-grass-at-a-point)), the re-bake rebuilds it from the new mask.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

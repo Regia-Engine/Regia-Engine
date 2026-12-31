@@ -29,10 +29,8 @@ While a session runs, the runtime `play.*` methods (`play.wait_until`, `play.exp
 
 ## Keyboard and accessibility notes
 
-Play, Stop and possession have keys; Pause, Resume and Step are focusable toolbar buttons. Before
-this guide's review the toolbar had no resume: while paused, **⏸ Pause** stayed enabled and did
-nothing and **▶ Play** started a new session. The toolbar now shows **▶ Resume** while paused
-([Editor accessibility](accessibility.md), finding E-1).
+Play, Stop and possession have keys; Pause, Resume and Step are focusable toolbar buttons. While
+paused the toolbar shows **▶ Resume**.
 
 The separate play window is [Play window](play-window.md). Several clients are [Net](net.md).
 

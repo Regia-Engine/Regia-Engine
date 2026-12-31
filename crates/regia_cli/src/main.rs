@@ -4,28 +4,46 @@
 //! Specification: `docs/specs/21-tooling-and-packaging.md`. `regia package` builds Linux, Windows
 //! and Android (APK / AAB, release signing) packages; `regia install-android` installs and
 //! launches the Android build.
+//!
+//! [`dispatch`] is the whole command after its arguments: it prints through [`regia_cli::console`] and returns
+//! the exit code (spec 21 § 11, ADR-16920), so the tests run every command in-process.
+
+// `println!` and its siblings write to the current console.
+#[macro_use]
+extern crate regia_project_upgrade;
 
 // Before `commands`: its `outln!`/`out!` macros print for the `--json` mode (ADR-7217).
 #[macro_use]
 mod json_out;
 mod android;
+mod cloth_train;
 mod commands;
-mod manifest;
+use regia_cli::manifest;
+#[cfg(test)]
+mod conventions_tests;
 #[cfg(all(windows, test))]
 mod owner_only;
 mod process;
 
+use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand};
+#[cfg(test)]
+use regia_cli::console;
+use regia_cli::exit_code;
+
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 /// Regia engine command-line tool.
 #[derive(Debug, Parser)]
-#[command(name = "regia", version, about)]
+#[command(name = "regia", version = regia_core::engine_version::VERSION_TEXT, about)]
 struct Cli {
     #[command(subcommand)]
     command: CliCommand,
+    /// Make no network update check in this run (ADR-16006); the same as `REGIA_NO_UPDATE_CHECK=1`.
+    #[arg(long, global = true)]
+    no_update_check: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -37,11 +55,28 @@ enum AgentCommand {
     WebBridge(commands::agent::AgentWebBridgeArgs),
 }
 
+/// `regia agent`: `--stdio` is the MCP stdio server, otherwise a subcommand (`call`, `web-bridge`).
+///
+/// The flag is not a subcommand. Client configs pass args `["agent", "--stdio"]`, which clap
+/// accepts here and rejects as `regia agent stdio`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+struct AgentArgs {
+    /// Serve the MCP stdio server (the same server as `regia mcp` without `--http` or `--headless`).
+    #[arg(long)]
+    stdio: bool,
+    /// `call` or `web-bridge`.
+    #[command(subcommand)]
+    command: Option<AgentCommand>,
+}
+
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Talk to a running Regia Engine app through the agent protocol (specs/23).
+    /// Configure the project.
     #[command(subcommand)]
-    Agent(AgentCommand),
+    Project(commands::project::ProjectCommand),
+    /// Talk to a running Regia Engine app through the agent protocol (specs/23).
+    Agent(AgentArgs),
     /// Build a distributable package (Linux tar.gz, Windows zip, Android APK/AAB with release signing);
     /// `--server` builds the dedicated server (spec 76).
     Package(commands::package::PackageArgs),
@@ -82,7 +117,8 @@ enum CliCommand {
     Server(commands::server::ServerArgs),
     /// One image of a running app's view: the real-time frame, or `--reference` traced by the
     /// reference path tracer (specs/27 § 5).
-    Render(commands::render::RenderArgs),
+    // Boxed: its arguments are large (clippy `large_enum_variant`).
+    Render(Box<commands::render::RenderArgs>),
     /// Bake a diffuse GI probe volume (`.fgiv`) with the reference path tracer: a built-in
     /// scene (`cornell`, `furnace`, `rolling-hills`) or a bake description (`.ron`). Boxed: its
     /// arguments are several times any other command's (clippy `large_enum_variant`).
@@ -95,9 +131,10 @@ enum CliCommand {
     Clean(commands::clean::CleanArgs),
     /// Check toolchains and print fixes.
     Doctor(commands::doctor::DoctorArgs),
-    /// Plan and run the steps that install Regia Engine on this machine (spec 125 § 6.3): `regia setup
-    /// [--plan] [--json]`, `setup run [--steps a,b] [--yes] [--json]`, `setup status`, `setup answers
-    /// set|get`. Exit 0 done, 1 a step failed, 2 usage, 3 a step needs the user.
+    /// Plan and run the steps that install Regia Engine on this machine (spec 125 §§ 6.3, 10): `regia
+    /// setup [--plan] [--json]`, `setup run [--steps a,b] [--yes] [--json]`, `setup status`, `setup
+    /// answers set|get`, `setup connect`, `setup uninstall`. Exit 0 done, 1 a step failed, 2 usage,
+    /// 3 a step needs the user.
     Setup(commands::setup::SetupArgs),
     /// Read and record the release licence (spec 125 § 8): `licence show [--summary] [--json]`,
     /// `licence status [--json]`, `licence accept` (terminal only, type `I accept`), `licence
@@ -111,6 +148,9 @@ enum CliCommand {
     /// (`cornell`, `furnace`, `rolling-hills`) or a bake description (`.ron`); `--inspect` reads
     /// an existing `.flmap`.
     BakeLightmaps(commands::bake_lightmaps::BakeLightmapsArgs),
+    /// Bake the mesh maps (normal, height, occlusion and more) of a batch manifest, high mesh onto
+    /// low mesh, up to 8192 texels; `--report` writes the JSON report, `--json` prints it.
+    BakeMeshMaps(commands::bake_mesh_maps::BakeMeshMapsArgs),
     /// What a built APK or AAB is made of: sizes per native ABI, paks, assets, dex, resources;
     /// `--json` for tools, `--budget-mb` to fail over a size.
     ApkSize(commands::apk_size::ApkSizeArgs),
@@ -122,6 +162,10 @@ enum CliCommand {
     /// resolves each file and prints every error with its code and field path.
     #[command(subcommand)]
     Rules(commands::rules::RulesCommand),
+    /// Crowd files: `crowd check <file>...` runs the engine's loaders over brains, motion trees, placements,
+    /// archetypes and bakes, and prints every problem with its code and field path.
+    #[command(subcommand)]
+    Crowd(commands::crowd::CrowdCommand),
     /// Vehicle feel: `feel compare BEFORE.feelrec AFTER.feelrec --tol T.feeltol.ron` checks a run
     /// against a baseline (exit 1 when a metric moved); `feel record --scenario <name> --out FILE`
     /// runs a built-in feel scenario (ADR-14792).
@@ -145,9 +189,10 @@ enum CliCommand {
     #[command(subcommand)]
     Assets(commands::assets_query::AssetsCommand),
     /// Signed self-update manifests: `update keygen` makes a signing key, `update manifest` writes and signs a
-    /// release's manifest, `update verify` checks one against the game's public keys.
-    #[command(subcommand)]
-    Update(commands::update_sign::UpdateCommand),
+    /// release's manifest, `update verify` checks one against the game's public keys. Without a subcommand,
+    /// `update --from DIR [--verify-only]` checks a release's signed SHA256SUMS and swaps the engine's binaries,
+    /// `update --rollback` puts the kept version back (ADR-15344).
+    Update(commands::update_sign::UpdateArgs),
     /// Content chunks: cook a DLC or patch chunk against a frozen base (specs/40).
     #[command(subcommand)]
     Content(commands::content::ContentCommand),
@@ -183,6 +228,10 @@ enum CliCommand {
     /// auto-rig <mesh>` prints the skeleton it finds (spec 141, ADR-10995).
     #[command(subcommand)]
     Foliage(commands::foliage::FoliageCommand),
+    /// The learned cloth model: `cloth train` trains it on generated bodies, garments and motions, and
+    /// `cloth evaluate <model>` measures it on a garment the training never sees (spec 55 § 11.10).
+    #[command(subcommand)]
+    Cloth(cloth_train::ClothCommand),
     /// The project's extensions: `plugin list`, `info`, `check`, `enable`, `disable`, `sync`,
     /// `build`, `new` (specs/57). Extension code is trusted native code, not sandboxed.
     #[command(subcommand)]
@@ -195,9 +244,11 @@ enum CliCommand {
     /// public Trace Event Format.
     #[command(subcommand)]
     Trace(commands::trace::TraceCommand),
-    /// Run the functional tests placed in a level (`regia test --level L`), or launch a
-    /// multi-process playthrough (`regia test session FILE`). The desktop game still opens its
-    /// window (`REGIA_SESSION_RENDER=0` is advisory, spec 41 § 2.8). Exit 0 passed, 1 failed, 2
+    /// Run the functional tests placed in a level (`regia test --level L`), launch a
+    /// multi-process playthrough (`regia test session FILE`), or start N copies
+    /// (`regia test fleet --copies N`). `REGIA_SESSION_RENDER=0` runs a `regia::run_with` game
+    /// with no window, no surface and no GPU device (spec 41 § 2.8, ADR-16423). A `server`-feature
+    /// build has no window either way. Exit 0 passed, 1 failed, 2
     /// aborted or undecided, 3 no tests ran, 4 harness or launch failure (specs/41).
     Test(commands::test::TestArgs),
     /// Engine releases and the version policy (spec 94): `engine info` (this engine, a project's
@@ -264,6 +315,9 @@ Exit codes:
     /// Inspect, check, or rewrite one multiplayer match save (spec 123, ADR-10372).
     #[command(subcommand)]
     Match(commands::match_save::MatchCommand),
+    /// Hash a voxel field file, or replay an op log on it (spec 122, ADR-16833).
+    #[command(subcommand)]
+    Voxel(commands::voxel::VoxelCommand),
     /// Bake a streamed level navigation mesh, or check it against the cooked cache.
     #[command(subcommand)]
     Nav(commands::nav::NavCommand),
@@ -280,16 +334,11 @@ Exit codes:
     /// Measure audio files: `audio levels` (ADR-14449).
     #[command(subcommand)]
     Audio(commands::audio_levels::AudioCommand),
-}
-
-/// True for `regia package --server --platform macos`. macOS is no package platform (ADR-264), so
-/// clap would refuse the value with its own text; a server package gets the stable code of spec 76
-/// § 3 instead.
-fn server_package_on_macos(args: &[String]) -> bool {
-    let has = |text: &str| args.iter().any(|a| a == text);
-    args.get(1).is_some_and(|c| c == "package")
-        && has("--server")
-        && (has("--platform=macos") || args.windows(2).any(|w| w[0] == "--platform" && w[1] == "macos"))
+    /// Run published tutorials again against an installed release and name each outdated step (ADR-16989).
+    Walkthrough(commands::walkthrough::WalkthroughArgs),
+    /// Print the completion script of a shell on stdout: `completions bash`, `zsh`, `fish`,
+    /// `powershell` or `elvish` (ADR-16920).
+    Completions(commands::completions::CompletionsArgs),
 }
 
 fn main() -> ExitCode {
@@ -305,38 +354,67 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .with_target(false)
         .init();
+    // A panic report goes to the settings folder's `logs` (ADR-16006), never the working directory.
+    regia::platform::crash::install_panic_hook();
+    dispatch(&std::env::args_os().collect::<Vec<_>>())
+}
 
-    if server_package_on_macos(&std::env::args().collect::<Vec<_>>()) {
-        eprintln!("error: {}", commands::package::ServerPlatformUnsupported("macos"));
-        return ExitCode::from(2);
-    }
-    // `package` is a flat command that requires `--platform`. `package parity`
-    // is intercepted here so that flag is not demanded (ADR-8428).
-    let parity_argv: Vec<String> = std::env::args().skip(1).collect();
-    if parity_argv.first().is_some_and(|word| word == "package")
-        && parity_argv.get(1).is_some_and(|word| word == "parity")
-    {
-        return commands::package_parity::run(&parity_argv[2..]);
-    }
-    // `export usda` is attached here, not on `ExportCommand`, so `commands/export.rs`
-    // can change beside this file (ADR-4604). Help for every command, including
-    // `export`, comes from this command. Anything other than `usda` is parsed again
-    // by the derived parser.
+/// [`dispatch`] with what the command prints written to `out` and `err`. `args` starts with the
+/// program's name.
+#[cfg(test)]
+fn run<A: Into<OsString>>(
+    args: impl IntoIterator<Item = A>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> ExitCode {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    console::capture(out, err, || dispatch(&args)).expect("the test's writers take the text")
+}
+
+/// The command line `regia` accepts: the derived one plus `export usda`, which is attached here, not
+/// on `ExportCommand`, so `commands/export.rs` can change beside this file (ADR-4604).
+fn command_line() -> clap::Command {
     let mut command = Cli::command();
     commands::export_usda::attach(&mut command);
-    let matches = command.try_get_matches().unwrap_or_else(|err| {
-        if err.kind() == clap::error::ErrorKind::MissingRequiredArgument
-            && parity_argv.first().is_some_and(|word| word == "gen")
-            && parity_argv.get(1).is_some_and(|word| word == "run")
-        {
-            eprintln!("error: gen_run_missing_name: provide a generator name or --all");
+    command
+}
+
+/// Runs the command line `args`, whose first item is the program's name, and returns its exit code.
+fn dispatch(args: &[OsString]) -> ExitCode {
+    let words: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let starts = |first: &str, second: &str| {
+        args.get(1).is_some_and(|word| word == OsStr::new(first))
+            && args.get(2).is_some_and(|word| word == OsStr::new(second))
+    };
+    // `package` is a flat command that requires `--platform`. `package parity`
+    // is intercepted here so that flag is not demanded (ADR-8428).
+    if starts("package", "parity") {
+        return commands::package_parity::run(&words[3..]);
+    }
+    // Help for every command, including `export`, comes from this command. Anything other than
+    // `export usda` is parsed again by the derived parser.
+    let matches = match command_line().try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(err) => {
+            if err.kind() == clap::error::ErrorKind::MissingRequiredArgument && starts("gen", "run") {
+                eprintln!("error: gen_run_missing_name: provide a generator name or --all");
+            }
+            return commands::usage_error(&err);
         }
-        err.exit()
-    });
+    };
     if let Some(code) = commands::export_usda::try_run(&matches) {
         return code;
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => return commands::usage_error(&err),
+    };
+    if cli.no_update_check {
+        regia_core::update_check::disable();
+    }
     // `prepare` returns 0 (ready), 2 (`--check` and a prepare is still needed) or 1.
     if let CliCommand::Prepare(args) = &cli.command {
         return commands::prepare::run(args);
@@ -352,11 +430,21 @@ fn main() -> ExitCode {
     if let CliCommand::Audio(command) = &cli.command {
         return commands::audio_levels::run(command);
     }
+    // `walkthrough` returns 0 (all pass), 1 (broken), 2 (usage) or 3 (a picture changed).
+    if let CliCommand::Walkthrough(args) = &cli.command {
+        return commands::walkthrough::run(args);
+    }
     // `bake-gi --from-scene --check` returns 0 (current), 2 (stale) or 1.
     if let CliCommand::BakeGi(args) = &cli.command
         && args.from_scene.check
     {
         return commands::bake_gi::from_scene::check(args);
+    }
+    // `render --camera`, `render --request` and `render --serve` return the same statuses (ADR-16819).
+    if let CliCommand::Render(args) = &cli.command
+        && args.scene_render.is_asked()
+    {
+        return commands::render_scene::run(args);
     }
     // `render --job`, `render --queue` and `render --sequence` return 0 (done), 2 (refused),
     // 3 (failed), 4 (cancelled) or 1 (ADR-1616, ADR-14896).
@@ -412,8 +500,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    // The `mcp` command needs an async runtime; everything else is sync.
-    if matches!(&cli.command, CliCommand::Mcp(_)) {
+    // `mcp` and `agent --stdio` need an async runtime. `--stdio` does not pass `--headless`,
+    // so it does not open an editor window. Everything else is sync.
+    let agent_stdio = matches!(&cli.command, CliCommand::Agent(args) if args.stdio);
+    if matches!(&cli.command, CliCommand::Mcp(_)) || agent_stdio {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -421,6 +511,10 @@ fn main() -> ExitCode {
         return match rt.block_on(async {
             match &cli.command {
                 CliCommand::Mcp(args) => commands::mcp::run(args).await,
+                CliCommand::Agent(args) if args.stdio => {
+                    let mcp = commands::mcp::stdio_alias_args();
+                    commands::mcp::run(&mcp).await
+                }
                 _ => unreachable!(),
             }
         }) {
@@ -433,8 +527,13 @@ fn main() -> ExitCode {
     }
     let result = match &cli.command {
         CliCommand::Logs(command) => return commands::logs::run(command),
-        CliCommand::Agent(AgentCommand::Call(args)) => commands::agent::call(args).map(drop),
-        CliCommand::Agent(AgentCommand::WebBridge(args)) => commands::agent::web_bridge(args),
+        CliCommand::Agent(args) => match &args.command {
+            Some(AgentCommand::Call(call)) => commands::agent::call(call).map(drop),
+            Some(AgentCommand::WebBridge(bridge)) => commands::agent::web_bridge(bridge),
+            None => Err(anyhow::anyhow!(
+                "`regia agent` needs `--stdio` or a subcommand (`call`, `web-bridge`)"
+            )),
+        },
         CliCommand::Package(args) => commands::package::run(args).map(drop),
         CliCommand::BuildEnv(args) => commands::package::build_env::run(args),
         CliCommand::RuntimeFiles(args) => commands::package::runtime_files::run(args),
@@ -443,12 +542,15 @@ fn main() -> ExitCode {
         CliCommand::Steam(commands::steam::SteamCommand::Upload(args)) => {
             // Credentials live in the environment only (specs/24 § 3): never in Regia.toml,
             // never on disk, never in logs. A dry run sends nothing and needs none (ADR-11314).
-            let credentials = if args.dry_run {
-                Ok(commands::steam::SteamCredentials::from_env_or_unset())
-            } else {
-                commands::steam::SteamCredentials::from_env()
-            };
-            credentials.and_then(|credentials| commands::steam::upload(args, &credentials).map(drop))
+            // An illegal `--retries` is refused before that read.
+            commands::steam::check_retry_bound(args.retries).and_then(|_| {
+                let credentials = if args.dry_run {
+                    Ok(commands::steam::SteamCredentials::from_env_or_unset())
+                } else {
+                    commands::steam::SteamCredentials::from_env()
+                };
+                credentials.and_then(|credentials| commands::steam::upload(args, &credentials).map(drop))
+            })
         }
         CliCommand::Steam(commands::steam::SteamCommand::InputManifest(args)) => {
             commands::steam::input_manifest(args).map(|out| {
@@ -459,6 +561,7 @@ fn main() -> ExitCode {
         }
         CliCommand::Steam(commands::steam::SteamCommand::Layout(args)) => commands::steam::layout(args),
         CliCommand::Cook(args) => commands::cook::run(args).map(drop),
+        CliCommand::Project(args) => commands::project::run(args),
         CliCommand::UpgradeProject(args) => commands::upgrade_project::run(args).map(drop),
         CliCommand::Preview(args) => commands::preview::run(args).map(drop),
         CliCommand::Run(args) => commands::run::run(args),
@@ -469,9 +572,11 @@ fn main() -> ExitCode {
         CliCommand::Clean(args) => commands::clean::run(args),
         CliCommand::New(args) => commands::new_project::run(args).map(drop),
         CliCommand::BakeLightmaps(args) => commands::bake_lightmaps::run(args),
+        CliCommand::BakeMeshMaps(args) => commands::bake_mesh_maps::run(args),
         CliCommand::ApkSize(args) => commands::apk_size::run(args),
         CliCommand::Table(command) => commands::table::run(command),
         CliCommand::Rules(command) => commands::rules::run(command),
+        CliCommand::Crowd(command) => commands::crowd::run(command),
         CliCommand::Feel(command) => commands::feel::run(command),
         CliCommand::Terrain(_) => unreachable!(),
         CliCommand::DccFeed(command) => commands::dcc_feed::run(command),
@@ -493,6 +598,7 @@ fn main() -> ExitCode {
         CliCommand::Import(args) => commands::import::run(args),
         CliCommand::Fracture(args) => commands::fracture::run(args),
         CliCommand::Foliage(command) => commands::foliage::run(command),
+        CliCommand::Cloth(command) => cloth_train::run(command),
         CliCommand::Export(command) => commands::export::run(command),
         CliCommand::Plugin(command) => commands::plugin::run(command).and_then(|ok| {
             if ok {
@@ -531,8 +637,11 @@ fn main() -> ExitCode {
         CliCommand::Test(_) => unreachable!(),
         CliCommand::ContactSheet(_) => unreachable!(),
         CliCommand::Match(command) => commands::match_save::run(command),
+        CliCommand::Voxel(command) => commands::voxel::run(command),
         CliCommand::Input(_) => unreachable!(),
         CliCommand::Audio(_) => unreachable!(),
+        CliCommand::Walkthrough(_) => unreachable!(),
+        CliCommand::Completions(args) => commands::completions::run(args, command_line()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -543,7 +652,9 @@ fn main() -> ExitCode {
                 || err.is::<commands::package::ServerPlatformUnsupported>()
                 || err.is::<commands::play_gate::PlayGateUsage>()
             {
-                ExitCode::from(2)
+                ExitCode::from(exit_code::USAGE)
+            } else if err.is::<commands::doctor::DoctorIncomplete>() {
+                ExitCode::from(commands::doctor::DoctorIncomplete::EXIT_CODE)
             } else {
                 ExitCode::FAILURE
             }
@@ -647,7 +758,7 @@ fn run_json_command(command: &CliCommand) -> Option<ExitCode> {
                 json_out::emit(&json_out::failure(code, &err));
             }
             if server {
-                ExitCode::from(2)
+                ExitCode::from(exit_code::USAGE)
             } else {
                 ExitCode::FAILURE
             }
@@ -663,6 +774,29 @@ mod tests {
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    /// `regia agent --stdio` is a flag of `agent`, not a subcommand, and it does not start an editor.
+    #[test]
+    fn agent_stdio_is_a_flag_alias() {
+        let cli = Cli::try_parse_from(["regia", "agent", "--stdio"]).expect("stdio");
+        let CliCommand::Agent(args) = cli.command else {
+            panic!("expected agent");
+        };
+        assert!(args.stdio);
+        assert!(args.command.is_none());
+        let alias = commands::mcp::stdio_alias_args();
+        assert!(!alias.headless);
+        assert!(alias.http.is_none());
+        assert!(!alias.attach);
+        assert_eq!(alias.project, std::path::PathBuf::from("."));
+
+        let cli = Cli::try_parse_from(["regia", "agent", "call", "agent.hello"]).expect("call");
+        let CliCommand::Agent(args) = cli.command else {
+            panic!("expected agent call");
+        };
+        assert!(!args.stdio);
+        assert!(matches!(args.command, Some(AgentCommand::Call(_))));
     }
 
     #[test]
@@ -779,40 +913,14 @@ mod tests {
         assert!(
             Cli::try_parse_from(["regia", "new", "My Game", "--template", "blank", "--path", "/tmp"]).is_ok()
         );
-        assert!(
-            Cli::try_parse_from(["regia", "new"]).is_err(),
-            "a name is required"
-        );
+        // The name is asked on a terminal, so the parser takes the bare form; `new_project` refuses
+        // it without a terminal (spec 143 § 3.6).
+        assert!(Cli::try_parse_from(["regia", "new"]).is_ok());
         assert!(Cli::try_parse_from(["regia", "doctor", "--platform", "android"]).is_ok());
         assert!(Cli::try_parse_from(["regia", "package", "--platform", "linux", "--steam"]).is_ok());
         assert!(Cli::try_parse_from(["regia", "package", "--server", "--platform", "windows"]).is_ok());
-        let argv = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert!(server_package_on_macos(&argv(&[
-            "regia",
-            "package",
-            "--server",
-            "--platform",
-            "macos"
-        ])));
-        assert!(server_package_on_macos(&argv(&[
-            "regia",
-            "package",
-            "--platform=macos",
-            "--server"
-        ])));
-        assert!(!server_package_on_macos(&argv(&[
-            "regia",
-            "package",
-            "--platform",
-            "macos"
-        ])));
-        assert!(!server_package_on_macos(&argv(&[
-            "regia",
-            "package",
-            "--server",
-            "--platform",
-            "linux"
-        ])));
+        // `run` refuses a macOS server with its stable code, so the parser takes the platform.
+        assert!(Cli::try_parse_from(["regia", "package", "--server", "--platform", "macos"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "regia",
@@ -937,6 +1045,16 @@ mod tests {
             Cli::try_parse_from(["regia", "editor", "a", "--project", "b"]).is_err(),
             "one project"
         );
+        assert!(Cli::try_parse_from(["regia", "agent", "--stdio"]).is_ok());
+        assert!(Cli::try_parse_from(["regia", "agent", "call", "agent.hello"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["regia", "agent", "--stdio", "call", "agent.hello"]).is_err(),
+            "--stdio is not combined with a subcommand"
+        );
+        assert!(
+            Cli::try_parse_from(["regia", "agent"]).is_err(),
+            "agent needs a flag or a subcommand"
+        );
         assert!(Cli::try_parse_from(["regia", "mcp", "--headless", "--no-gpu"]).is_ok());
         assert!(
             Cli::try_parse_from(["regia", "mcp", "--headless", "--attach"]).is_err(),
@@ -1047,5 +1165,52 @@ mod tests {
                 "{cmd}: the mapping needs a heightfield"
             );
         }
+    }
+
+    /// Build-profile texture tier CLI parsing: `regia cook --profile` and `regia package
+    /// --texture-tier` accept valid arguments and refuse conflicting or malformed flags.
+    #[test]
+    fn kib_build_profile_tier_cli_flags_parse_profile_and_override() {
+        assert!(
+            Cli::try_parse_from(["regia", "cook", "--profile", "low"]).is_ok(),
+            "regia cook must accept --profile"
+        );
+        assert!(
+            Cli::try_parse_from(["regia", "cook", "--profile", "low", "--texture-tier", "HIGH=2048"]).is_ok(),
+            "regia cook must accept --profile alongside --texture-tier override"
+        );
+        assert!(
+            Cli::try_parse_from(["regia", "cook", "--profile", "low", "--stats"]).is_err(),
+            "--profile conflicts with --stats"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "regia",
+                "package",
+                "--platform",
+                "linux",
+                "--profile",
+                "low",
+                "--texture-tier",
+                "HIGH=2048",
+            ])
+            .is_ok(),
+            "regia package must accept --texture-tier override"
+        );
+        let bad = Cli::try_parse_from([
+            "regia",
+            "package",
+            "--platform",
+            "linux",
+            "--profile",
+            "low",
+            "--texture-tier",
+            "BADTIER",
+        ])
+        .expect_err("malformed --texture-tier must fail parsing");
+        assert!(
+            bad.to_string().contains("texture_tier_invalid"),
+            "unexpected error: {bad}"
+        );
     }
 }

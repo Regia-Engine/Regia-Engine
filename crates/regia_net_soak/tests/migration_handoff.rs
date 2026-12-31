@@ -1567,3 +1567,17 @@ fn spectator_soak_eight_spectators_on_the_gate_profiles() {
     }
     println!("{}", rows.join("\n"));
 }
+
+/// The successor receives its first datagram on a clock older than its entire resume grace.
+#[test]
+fn long_listen_match_keeps_the_roster_after_silent_host_loss() {
+    for profile in ["good-wifi", "bad-wifi"] {
+        let mut options = Options::new(profile, 1);
+        options.kill_host_ms = Some(65_000);
+        options.seconds = 77;
+        let out = run(&options);
+        let lost = out.lost.as_ref().expect("host stopped");
+        println!("{}", out.assert_continues(profile, lost.at_ms, 5_000, 0, &[]));
+        assert_eq!(out.host().1.server.totals().resumes, u64::from(PLAYERS - 2));
+    }
+}

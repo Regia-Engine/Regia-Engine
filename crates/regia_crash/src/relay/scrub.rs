@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The scrubber every byte of a shared report goes through (spec 28 § 10.3).
 //!
-//! Applied line by line, it never adds a line break, and running it twice gives the same text.
+//! Private-key blocks are hidden whole, then the rules run line by line. The scrubber never adds
+//! a line break, and running it twice gives the same text.
 //! The rules cover secrets, webhooks, tokens, IP addresses, home paths and the login name
 //! (ADR-10631 item 4), layered with `regia_core::privacy` (this user's home folder to `~`,
 //! secrets to `[redacted]`, email addresses to `[email]`, and local-domain/host-field network
@@ -106,11 +107,12 @@ impl Scrubber {
         }
     }
 
-    /// `text` scrubbed line by line, after the literal secrets are hidden in the whole text (a
-    /// secret that spans a line break is hidden whole).
+    /// `text` scrubbed line by line, after the literal secrets and the private-key blocks are
+    /// hidden in the whole text (both span line breaks and are hidden whole).
     #[must_use]
     pub fn scrub(&self, text: &str) -> String {
         let text = regia_core::privacy::hide_values(text, &self.secrets, TOKEN_MARK);
+        let text = crate::outbox::redact_key_blocks(&text);
         let mut out = String::with_capacity(text.len());
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
@@ -211,8 +213,9 @@ fn scrub_webhooks(text: &str) -> String {
             .map_or(text.len(), |i| found + i);
         if let (true, Some(start)) = (is_discord, host_start) {
             let scheme_start = lower[..start - 3]
-                .rfind(|c: char| !c.is_ascii_alphabetic())
-                .map_or(0, |i| i + 1);
+                .char_indices()
+                .rfind(|(_, c)| !c.is_ascii_alphabetic())
+                .map_or(0, |(i, c)| i + c.len_utf8());
             if scheme_start >= copied {
                 out.push_str(&text[copied..scheme_start]);
                 out.push_str(TOKEN_MARK);
@@ -396,21 +399,58 @@ fn is_secret_token(word: &str) -> bool {
 
 /// Home prefixes of any account. After `regia_core::privacy` turned this user's home into `~`,
 /// what is left belongs to someone else (or to this user in a spelling it missed).
-/// Masked like [`MASKED_TOKEN_PREFIXES`] (`/home/` is one of the host-string gate's roots).
-const MASKED_HOME_PREFIXES: [&[u8]; 4] = [
+/// The percent-encoded spellings are those of a URL value. Masked like [`MASKED_TOKEN_PREFIXES`]
+/// (`/home/` is one of the host-string gate's roots). The first [`DRIVELESS_PREFIXES`] never follow
+/// a drive letter.
+const MASKED_HOME_PREFIXES: [&[u8]; 8] = [
     &mask(b"/home/"),
+    &mask(b"%2Fhome%2F"),
     &mask(b"/Users/"),
     &mask(b"\\Users\\"),
     &mask(b"\\\\Users\\\\"),
+    &mask(b"%2FUsers%2F"),
+    &mask(b"%5CUsers%5C"),
+    &mask(b"%5C%5CUsers%5C%5C"),
 ];
+
+/// How many of [`MASKED_HOME_PREFIXES`] are Unix home roots.
+const DRIVELESS_PREFIXES: usize = 2;
 
 /// [`MASKED_HOME_PREFIXES`] as text.
 static HOME_PREFIXES: LazyLock<Vec<String>> =
     LazyLock::new(|| MASKED_HOME_PREFIXES.into_iter().map(unmask).collect());
 
+/// The byte the percent escape at `at` stands for; `None` when there is no escape.
+fn escaped_byte(bytes: &[u8], at: usize) -> Option<u8> {
+    let &[b'%', high, low] = bytes.get(at..at + 3)? else {
+        return None;
+    };
+    let digit = |b: u8| char::from(b).to_digit(16);
+    u8::try_from(digit(high)? * 16 + digit(low)?).ok()
+}
+
+/// Where the drive (`C:`, `C%3A`) right before `end` starts; `end` when there is none.
+fn drive_start(bytes: &[u8], end: usize) -> usize {
+    let colon = if end >= 1 && bytes[end - 1] == b':' {
+        end - 1
+    } else if end >= 3 && escaped_byte(bytes, end - 3) == Some(b':') {
+        end - 3
+    } else {
+        return end;
+    };
+    let Some(letter) = colon.checked_sub(1).filter(|&i| bytes[i].is_ascii_alphabetic()) else {
+        return end;
+    };
+    let starts_word = letter == 0
+        || !bytes[letter - 1].is_ascii_alphanumeric()
+        || (letter >= 3 && escaped_byte(bytes, letter - 3).is_some());
+    if starts_word { letter } else { end }
+}
+
 /// `/home/<name>/…`, `/Users/<name>/…` and `C:\Users\<name>\…` become `<home>/<user>/…`
-/// (`<home>\<user>\…` with backslashes). A drive letter before `\Users` goes with it. A name with
-/// spaces (`Jane Doe`) loses every word up to the next separator.
+/// (`<home>\<user>\…` with backslashes, `<home>%2F<user>%2F…` percent-encoded). A drive letter
+/// before `\Users` goes with it. A name with spaces (`Jane Doe`) loses every word up to the next
+/// separator.
 fn scrub_other_homes(text: &str) -> String {
     let bytes = text.as_bytes();
     let lower = text.to_ascii_lowercase();
@@ -426,25 +466,20 @@ fn scrub_other_homes(text: &str) -> String {
             at += 1;
             continue;
         };
-        let sep = if prefix.starts_with('/') {
-            "/"
-        } else if prefix.starts_with("\\\\") {
-            "\\\\"
-        } else {
-            "\\"
-        };
+        // The separator as the text spells it: what stands before `home` or `Users`.
+        let sep = &text[at..at + prefix.find(['h', 'U']).unwrap_or(0)];
         // A drive letter (`C:`) before `\Users\` or `/Users/` is part of the home prefix.
-        let mut start = at;
-        if prefix_idx > 0
-            && start >= 2
-            && bytes[start - 1] == b':'
-            && bytes[start - 2].is_ascii_alphabetic()
-            && (start == 2 || !bytes[start - 3].is_ascii_alphanumeric())
-        {
-            start -= 2;
-        }
+        let start = if prefix_idx < DRIVELESS_PREFIXES {
+            at
+        } else {
+            drive_start(bytes, at)
+        };
         let name_start = at + prefix.len();
-        let name_end = home_name_end(bytes, name_start);
+        let name_end = if prefix.starts_with('%') {
+            encoded_name_end(text, name_start)
+        } else {
+            home_name_end(text, name_start)
+        };
         if name_end == name_start || text[name_start..].starts_with(USER_MARK) {
             at = name_start.max(at + 1);
             continue;
@@ -464,19 +499,78 @@ fn scrub_other_homes(text: &str) -> String {
     out
 }
 
-/// Where an account name that starts at `start` ends: at a separator, whitespace, a quote or a
-/// colon. A space is crossed when at most three more words follow and then a separator.
-fn home_name_end(bytes: &[u8], start: usize) -> usize {
-    let stop = |b: u8| {
-        matches!(
-            b,
-            b'/' | b'\\' | b'"' | b'\'' | b':' | b'<' | b'>' | b'|' | b'`' | b',' | b')' | b']' | b'}' | b';'
-        ) || b.is_ascii_whitespace()
+/// Whether `c` may be part of an account name's word: a letter or digit of any script, `_`, `.`,
+/// `-`, or a mark that belongs to the letter before it (a decomposed `ö` is `o` and U+0308, as
+/// macOS writes some paths).
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            '_' | '.' | '-' | '\u{200c}' | '\u{200d}' | '\u{2010}' | '\u{2011}'
+        )
+        || matches!(
+            u32::from(c),
+            0x0300..=0x036f
+                | 0x0483..=0x0487
+                | 0x0591..=0x05bd
+                | 0x064b..=0x065f
+                | 0x0900..=0x0963
+                | 0x0981..=0x0dff
+                | 0x0e31..=0x0e4e
+                | 0x1ab0..=0x1aff
+                | 0x1dc0..=0x1dff
+                | 0x20d0..=0x20ff
+                | 0xfe20..=0xfe2f
+        )
+}
+
+/// Whether the apostrophe at byte `at` is inside a name (`O'Neil`, `D’Angelo`): a name character
+/// on both sides, and not a possessive or contraction in prose (`/home/bob's log`, `isn't`), which
+/// ends in one of a few letters with no path separator after them. A closing quote has no name
+/// character after it.
+fn is_name_apostrophe(text: &str, word_start: usize, at: usize) -> bool {
+    let Some(mark) = text[at..]
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '\'' | '\u{2019}'))
+    else {
+        return false;
     };
-    let mut end = bytes[start..]
+    if !text[word_start..at].chars().next_back().is_some_and(is_name_char) {
+        return false;
+    }
+    let after = &text[at + mark.len_utf8()..];
+    let tail_end = after.find(|c: char| !is_name_char(c)).unwrap_or(after.len());
+    let tail = after[..tail_end].trim_end_matches('.');
+    let contraction = ["s", "t", "d", "m", "re", "ve", "ll"]
         .iter()
-        .position(|&b| stop(b))
-        .map_or(bytes.len(), |i| start + i);
+        .any(|c| tail.eq_ignore_ascii_case(c));
+    after.starts_with(char::is_alphanumeric) && !(contraction && !after[tail_end..].starts_with(['/', '\\']))
+}
+
+/// Where the first `c` at or after `start` that `ends` accepts begins, apostrophes inside a name
+/// ([`is_name_apostrophe`]) passed over; the end of `text` when there is none.
+fn name_word_end(text: &str, start: usize, ends: impl Fn(char) -> bool) -> usize {
+    text[start..]
+        .char_indices()
+        .map(|(i, c)| (start + i, c))
+        .find(|&(i, c)| ends(c) && !is_name_apostrophe(text, start, i))
+        .map_or(text.len(), |(i, _)| i)
+}
+
+/// Where an account name that starts at `start` ends: at a separator, whitespace, a quote or a
+/// colon. A space is crossed when at most three more words follow and then a separator. Letters of
+/// any script and apostrophes between letters belong to a word. Always a character boundary.
+fn home_name_end(text: &str, start: usize) -> usize {
+    let stop = |c: char| {
+        matches!(
+            c,
+            '/' | '\\' | '"' | '\'' | ':' | '<' | '>' | '|' | '`' | ',' | ')' | ']' | '}' | ';' | '\u{2018}'
+                ..='\u{201f}' | '«' | '»' | '‹' | '›'
+        ) || c.is_ascii_whitespace()
+    };
+    let bytes = text.as_bytes();
+    let mut end = name_word_end(text, start, stop);
     // A bare prefix (`/home/ `) has no leading name token and must not consume following prose.
     if end == start {
         return start;
@@ -488,10 +582,7 @@ fn home_name_end(bytes: &[u8], start: usize) -> usize {
             break;
         }
         let word_start = probe + 1;
-        let word_end = bytes[word_start..]
-            .iter()
-            .position(|&b| !(is_word_byte(b) || matches!(b, b'.' | b'-')))
-            .map_or(bytes.len(), |i| word_start + i);
+        let word_end = name_word_end(text, word_start, |c| !is_name_char(c));
         if word_end == word_start {
             break;
         }
@@ -499,6 +590,85 @@ fn home_name_end(bytes: &[u8], start: usize) -> usize {
         if matches!(bytes.get(probe), Some(b'/' | b'\\')) {
             end = probe;
             break;
+        }
+    }
+    end
+}
+
+/// [`home_name_end`] for a percent-encoded path: an escape counts as the character it stands for,
+/// `%20` and `+` are the spaces of a name, and what ends a URL value ends the name.
+fn encoded_name_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let word_end = |from: usize, later_word: bool| {
+        let mut at = from;
+        while let Some(c) = text[at..].chars().next() {
+            let (byte, len) = match escaped_byte(bytes, at) {
+                Some(byte) => (byte, 3),
+                None if c == '%' => break,
+                None if c.is_ascii() => (bytes[at], 1),
+                None if is_name_char(c) => (0x80, c.len_utf8()),
+                None => break,
+            };
+            let next = at + len;
+            let in_name = match byte {
+                // A byte of a letter that is not ASCII.
+                0x80.. => true,
+                b'\'' => {
+                    at > from
+                        && (bytes.get(next).is_some_and(u8::is_ascii_alphanumeric)
+                            || escaped_byte(bytes, next).is_some_and(|b| b >= 0x80))
+                }
+                b if is_name_char(char::from(b)) => true,
+                b => {
+                    !later_word
+                        && b.is_ascii_graphic()
+                        && !matches!(
+                            b,
+                            b'/' | b'\\'
+                                | b'"'
+                                | b':'
+                                | b'<'
+                                | b'>'
+                                | b'|'
+                                | b'`'
+                                | b','
+                                | b')'
+                                | b']'
+                                | b'}'
+                                | b';'
+                                | b'&'
+                                | b'?'
+                                | b'#'
+                                | b'+'
+                        )
+                }
+            };
+            if !in_name {
+                break;
+            }
+            at = next;
+        }
+        at
+    };
+    let end = word_end(start, false);
+    if end == start {
+        return start;
+    }
+    // `Jane%20Doe%2Fx`: up to three more words, then a separator.
+    let mut probe = end;
+    for _ in 0..3 {
+        let word_start = match bytes.get(probe) {
+            Some(b'+') => probe + 1,
+            _ if escaped_byte(bytes, probe) == Some(b' ') => probe + 3,
+            _ => break,
+        };
+        probe = word_end(word_start, true);
+        if probe == word_start {
+            break;
+        }
+        let separator = escaped_byte(bytes, probe).or_else(|| bytes.get(probe).copied());
+        if matches!(separator, Some(b'/' | b'\\')) {
+            return probe;
         }
     }
     end
@@ -541,9 +711,35 @@ fn scrub_ipv4(text: &str) -> String {
     out
 }
 
-/// IPv6 addresses (with an optional `%zone`) become [`IP_MARK`]. A candidate is a run of hex
-/// digits, colons, dots and a zone that is not part of a bigger word; it must parse as
-/// [`Ipv6Addr`] and hold a digit or at least three colons, so a Rust path such as `add::c` stays.
+/// Whether `text` (an optional `%zone` left out) is an IPv6 address. It must parse as [`Ipv6Addr`]
+/// and hold a digit or at least three colons, so a Rust path such as `add::c` is none.
+fn is_ipv6(text: &str) -> bool {
+    let addr = text.split('%').next().unwrap_or("");
+    let colons = addr.bytes().filter(|&b| b == b':').count();
+    let has_digit = addr.bytes().any(|b| b.is_ascii_digit());
+    colons >= 2 && (has_digit || colons >= 3) && addr.parse::<Ipv6Addr>().is_ok()
+}
+
+/// The length of the address `run` starts with, without the full stops or the colon a sentence puts
+/// after it (`2001:db8::1: refused`); `None` when it is no address. A last `::` is the address's own
+/// (`2001:db8::`), so a path before a brace (`fade::d2::{x}`) is not cut down to one.
+fn ipv6_len(run: &str) -> Option<usize> {
+    let mut addr = run;
+    if run.contains('%') {
+        addr = run.trim_end_matches(['.', ':']);
+    }
+    while !is_ipv6(addr) {
+        addr = match addr.strip_suffix('.') {
+            Some(rest) => rest,
+            None if addr.ends_with("::") && !addr.ends_with(":::") => return None,
+            None => addr.strip_suffix(':')?,
+        };
+    }
+    Some(addr.len())
+}
+
+/// IPv6 addresses (with an optional `%zone`) become [`IP_MARK`]; punctuation after one stays. A
+/// candidate is a run of hex digits, colons, dots and a zone that is not part of a bigger word.
 fn scrub_ipv6(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -559,14 +755,10 @@ fn scrub_ipv6(text: &str) -> String {
             .iter()
             .position(|&b| !in_run(b))
             .map_or(bytes.len(), |i| at + i);
-        let run = &text[at..end];
-        let addr = run.split('%').next().unwrap_or("");
-        let colons = addr.bytes().filter(|&b| b == b':').count();
-        let has_digit = addr.bytes().any(|b| b.is_ascii_digit());
-        if colons >= 2 && (has_digit || colons >= 3) && addr.parse::<Ipv6Addr>().is_ok() {
+        if let Some(len) = ipv6_len(&text[at..end]) {
             out.push_str(&text[copied..at]);
             out.push_str(IP_MARK);
-            copied = end;
+            copied = at + len;
         }
         at = end;
     }
@@ -648,6 +840,79 @@ mod unit {
         assert_eq!(scrub_ipv6("at 12:30:45"), "at 12:30:45");
     }
 
+    /// An address keeps the sentence punctuation after it and still leaves; clock times and paths
+    /// of short hexadecimal names stay.
+    #[test]
+    fn ipv6_before_punctuation() {
+        for (line, want) in [
+            ("2001:db8::1: refused", "<ip>: refused"),
+            ("peer 2001:db8::1.", "peer <ip>."),
+            ("lost 2001:db8::1...", "lost <ip>..."),
+            ("lost 2001:db8:::", "lost <ip>:"),
+            ("net 2001:db8::", "net <ip>"),
+            ("2001:db8:0:0:0:0:0:1:", "<ip>:"),
+            ("fe80::1%eth0: down", "<ip>: down"),
+            ("::ffff:192.168.1.2.", "<ip>."),
+            ("at 12:30:45: ok", "at 12:30:45: ok"),
+            ("at 12:30:45.", "at 12:30:45."),
+            ("in a::b: ok", "in a::b: ok"),
+            ("in a::b.", "in a::b."),
+            ("use fade::d2::{x}", "use fade::d2::{x}"),
+            ("version 1.2.3.", "version 1.2.3."),
+        ] {
+            let once = scrub_ipv6(line);
+            assert_eq!(once, want, "{line}");
+            assert_eq!(scrub_ipv6(&once), once, "idempotent");
+        }
+    }
+
+    /// A share path loses the whole account name, in the rule and in the whole scrubber.
+    #[test]
+    fn a_name_on_a_share_leaves_whole() {
+        for (line, want) in [
+            (r"\\srv\Users\Jörg Müller\x", r"\\srv<home>\<user>\x"),
+            (r"\\srv\Users\Jane Doe\x", r"\\srv<home>\<user>\x"),
+        ] {
+            assert_eq!(scrub_other_homes(line), want, "{line}");
+        }
+        let out = Scrubber::default().scrub_line(r"open \\srv\Users\Jörg Müller\x now");
+        assert!(!out.contains("Müller") && !out.contains("Jörg"), "{out}");
+    }
+
+    /// Another account's folder in a URL value, with either digit case and either separator.
+    #[test]
+    fn percent_encoded_homes_leave_whole() {
+        for (line, want) in [
+            ("path=%2Fhome%2Fbob%2Fx", "path=<home>%2F<user>%2Fx"),
+            ("path=%2fhome%2fbob%2fx", "path=<home>%2f<user>%2fx"),
+            ("%2FUsers%2Famy&n=1", "<home>%2F<user>&n=1"),
+            ("f=C%3A%5CUsers%5Cbob", "f=<home>%5C<user>"),
+            ("f=c%3a%5cusers%5cbob%5cx", "f=<home>%5c<user>%5cx"),
+            ("f=C:%5CUsers%5Cbob%5Cx", "f=<home>%5C<user>%5Cx"),
+            ("f=C%3A%2FUsers%2Fbob%2Fx", "f=<home>%2F<user>%2Fx"),
+            (
+                "%22C%3A%5C%5CUsers%5C%5Cbob%5C%5Cx%22",
+                "%22<home>%5C%5C<user>%5C%5Cx%22",
+            ),
+            ("%2Fhome%2FJ%C3%B6rg%20M%C3%BCller%2Fx", "<home>%2F<user>%2Fx"),
+            ("%2Fhome%2FJane+Doe%2Fx", "<home>%2F<user>%2Fx"),
+            ("%2Fhome%2FO%27Neil%2Fx", "<home>%2F<user>%2Fx"),
+            ("%2Fhome%2Fbob%20was%20here", "<home>%2F<user>%20was%20here"),
+            ("%22%2Fhome%2Fbob%22 a/b", "%22<home>%2F<user>%22 a/b"),
+            ("%2Fhome%2Fbob failed", "<home>%2F<user> failed"),
+            ("%2Fhome%2F", "%2Fhome%2F"),
+            ("100%25 of %2Fusr%2Flib", "100%25 of %2Fusr%2Flib"),
+        ] {
+            let once = scrub_other_homes(line);
+            assert_eq!(once, want, "{line}");
+            assert_eq!(scrub_other_homes(&once), once, "idempotent");
+        }
+        let line = "é%2Fhome%2Fü%F0%9F%2 %2Fhome%2Fbob%";
+        for (i, _) in line.char_indices() {
+            let _ = scrub_other_homes(&line[i..]);
+        }
+    }
+
     #[test]
     fn other_homes_and_spaces() {
         assert_eq!(
@@ -665,6 +930,63 @@ mod unit {
         assert_eq!(scrub_other_homes("/Users/amy"), "<home>/<user>");
         let once = scrub_other_homes("/home/bob/a");
         assert_eq!(scrub_other_homes(&once), once);
+    }
+
+    /// A name with letters that are not ASCII, or with an apostrophe, leaves whole, in every
+    /// home-path form and in the first word as in the later ones.
+    #[test]
+    fn names_with_accents_and_apostrophes_leave_whole() {
+        for name in [
+            "Jörg Müller",
+            "Sean O'Neil",
+            "Sean O’Neil",
+            "O'Neil",
+            "D'Angelo O'Neil",
+            "Zoë",
+            "Anna Łucja Świątek",
+            "Иван Петров",
+            "山田 太郎",
+            "Jo\u{308}rg Mu\u{308}ller",
+            "अनिल शर्मा",
+            "Amy's",
+        ] {
+            for (line, want) in [
+                (
+                    format!(r"open C:\Users\{name}\x.log"),
+                    r"open <home>\<user>\x.log",
+                ),
+                (format!(r#""C:\\Users\\{name}\\x""#), r#""<home>\\<user>\\x""#),
+                (format!("at C:/Users/{name}/x"), "at <home>/<user>/x"),
+                (format!("'/Users/{name}/x' ok"), "'<home>/<user>/x' ok"),
+                (format!("/home/{name}/x"), "<home>/<user>/x"),
+            ] {
+                let once = scrub_other_homes(&line);
+                assert_eq!(once, want, "{line}");
+                assert_eq!(scrub_other_homes(&once), once, "idempotent");
+            }
+        }
+    }
+
+    /// Closing quotes and the prose after a path stay, with or without letters that are not ASCII.
+    #[test]
+    fn prose_and_closing_quotes_after_a_home_stay() {
+        for (line, want) in [
+            ("open '/home/bob' for Zoë", "open '<home>/<user>' for Zoë"),
+            ("('/home/bob','w/x')", "('<home>/<user>','w/x')"),
+            ("“/home/bob” über a/b", "“<home>/<user>” über a/b"),
+            ("‘/home/bob’ über a/b", "‘<home>/<user>’ über a/b"),
+            ("«/home/bob» über a/b", "«<home>/<user>» über a/b"),
+            ("/Users/amy's disk", "<home>/<user>'s disk"),
+            ("/Users/amy’s über/x", "<home>/<user>’s über/x"),
+            ("/home/bob isn't a/b", "<home>/<user> isn't a/b"),
+            ("/home/bob 'über/x'", "<home>/<user> 'über/x'"),
+            ("/home/bob – über/x", "<home>/<user> – über/x"),
+            ("/home/bob → über/x", "<home>/<user> → über/x"),
+            ("/home/bob über die Brücke", "<home>/<user> über die Brücke"),
+            ("/home/ über/x", "/home/ über/x"),
+        ] {
+            assert_eq!(scrub_other_homes(line), want, "{line}");
+        }
     }
 
     /// Non-ASCII text (accents, CJK, emoji) around every rule: no pass slices inside a character,
@@ -738,7 +1060,16 @@ mod unit {
         assert_eq!(*AWS_PREFIXES, ["AKIA", "ASIA"]);
         assert_eq!(
             *HOME_PREFIXES,
-            ["/home/", "/Users/", "\\Users\\", "\\\\Users\\\\"]
+            [
+                "/home/",
+                "%2Fhome%2F",
+                "/Users/",
+                "\\Users\\",
+                "\\\\Users\\\\",
+                "%2FUsers%2F",
+                "%5CUsers%5C",
+                "%5C%5CUsers%5C%5C",
+            ]
         );
         assert_eq!(
             *WEBHOOK_PARTS,
@@ -758,6 +1089,11 @@ mod unit {
         assert_eq!(
             s.scrub_line("x https://discord.com/api/webhooks/123/abc y"),
             "x <token> y"
+        );
+        // The character before the link may take several bytes.
+        assert_eq!(
+            s.scrub_line("x\u{a0}https://discord.com/api/webhooks/123/abc y"),
+            "x\u{a0}<token> y"
         );
         assert_eq!(
             s.scrub_line("x https://example.com/api/webhooks/123/abc y"),

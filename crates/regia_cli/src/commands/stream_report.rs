@@ -43,8 +43,8 @@ pub fn level_report(args: &StreamReportArgs) -> Result<StreamReport> {
         .clone()
         .unwrap_or_else(|| regia_asset_pipeline::host_platform().to_string());
     // Graph materials bake from their sources in the project (ADR-2713).
-    let assets = CacheAssets::new(regia_asset::cooked_cache_dir(&args.project, &platform))
-        .with_project_root(&args.project);
+    let assets =
+        CacheAssets::new(super::settled_cache_dir(&args.project, &platform)).with_project_root(&args.project);
     let mut registry = regia_ecs::reflect::TypeRegistry::default();
     register_cook_types(&mut registry);
     let level = LevelId(Guid::from_u128(0));

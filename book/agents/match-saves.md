@@ -8,7 +8,9 @@ sections each with a BLAKE3, and a trailer BLAKE3. Section kind 7 `pause` is opt
 
 ## `match.save_info`
 
-`match.save_info` takes `path`, the filesystem path of the file. It answers the header and the
+`match.save_info` takes `path`, the file. Every `match.*` path is relative to the project, or absolute
+under the project, the temp directory, an `output_roots` entry or the game's `saves/match` folder; any
+other place is `path_outside_project` ([Request paths](safety.md#request-paths)). It answers the header and the
 seat table:
 
 `game_id`, `game_version`, `sim_tag`, `sim_version`, `engine_version`, `tick`, `tick_hz`,
@@ -34,7 +36,7 @@ rewrites that one file in place. `regia upgrade-project` does not rewrite saves.
 | Code | When |
 |---|---|
 | `match_save_corrupt` | The bytes are damaged. The message names the section or field. |
-| `match_save_io` | `path` is empty, or the file could not be read. |
+| `match_save_io` | `path` is empty, or the file could not be read or is not a regular file. |
 | `match_save_newer_format` | The container version is newer than this build. The message names both versions. |
 | `match_save_too_large` | A cap in `docs/formats/match-save.md` was exceeded. The message names the field. |
 
@@ -52,7 +54,7 @@ and it does not read a running host: the caller passes the stepped tick. Work it
 
 | Param | Meaning |
 |---|---|
-| `path` | The file. A relative path stays inside the project. An absolute path is that file. |
+| `path` | The file, under the roots `match.save_info` names. |
 | `tick` | The stepped tick the save was taken at. Required. |
 | `delay` | The input delay recorded in the header. The next session's countdown uses its own config. |
 | `world_hash` | The world hash at `tick`. Zero when omitted. |

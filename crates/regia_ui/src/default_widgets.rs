@@ -6,22 +6,31 @@
 //! They follow the rules of the older widgets in [`crate::widgets`]: plain components, reaction to
 //! [`UiEvent`]s inside [`crate::widgets::ui_widgets`], `ValueChanged` events for state changes, and
 //! the theme `Selected` marker for the "on" look. Every state change goes through one `pub(crate)`
-//! helper (`select_radio`, `step_spin_box`, `set_fold`, `drag_split`, `tick_toasts`,
+//! helper (`select_radio`, `step_spin_box`, `set_fold`, `drag_split`, `step_split`, `tick_toasts`,
 //! `navigate_breadcrumbs`), so the pointer path, the agent bridge (`ui.set_value`) and the tests
-//! share the same code. The tree widget of the same roadmap row is
-//! [`TreeView`](crate::parity_widgets::TreeView), on the virtualised list.
+//! share the same code. Each widget draws with the theme type of its name (`Radio`, `SpinBox`,
+//! `Foldable`, `Tabs`, `Toast`, `Progress`, `Split`); the marks it draws inside itself (`Radio.dot`,
+//! `Toast.bar`, ...) are child nodes that carry [`StylePart`] and follow its state. The tree widget
+//! of the same roadmap row is [`TreeView`](crate::parity_widgets::TreeView), on the virtualised list.
 
 use regia_ecs::query_cache::with_query;
 use std::collections::VecDeque;
 
 use regia_app::prelude::*;
 
+use crate::a11y::Accessible;
 use crate::interaction::{UiEvent, UiEventKind, UiPointer, UiValue};
 use crate::layout::LayoutDirty;
-use crate::node::{Classes, ComputedNode, Interactable, NodeStyle, Selected, UiNode};
-use crate::style::{Align, Dimension, Display, Edges, FlexDirection, JustifyContent, Style};
+use crate::node::{Background, Classes, ComputedNode, Interactable, NodeStyle, Selected, UiNode};
+use crate::style::{Align, Dimension, Display, Edges, FlexDirection, JustifyContent, PositionType, Style};
 use crate::text::{Text, TextContent, TextSpan, WrapMode};
 use crate::theme::Themed;
+use crate::theme_resolve::{StylePart, ThemeResolver};
+
+/// The share of the first pane one arrow key moves a focused split divider by.
+pub const SPLIT_KEY_STEP: f32 = 0.05;
+/// The accessible name of a split's divider, which has no text of its own but takes the focus.
+pub(crate) const SPLIT_DIVIDER_LABEL: &str = "Resize panes";
 
 /// Most requests a [`ToastQueue`] keeps; the oldest are dropped past this.
 const MAX_QUEUED_TOASTS: usize = 64;
@@ -361,6 +370,30 @@ fn drag_split(world: &mut World, divider: Entity, delta: [f32; 2]) {
     set_split_ratio(world, split_entity, next);
 }
 
+/// Moves the split of `divider` by one [`SPLIT_KEY_STEP`], toward the end (`forward`: right or
+/// down on the screen) or the start, inside its ratio limits. In a right-to-left layout the first
+/// pane of a horizontal split is on the right, so the step is mirrored. Returns the new ratio when
+/// it changed.
+pub(crate) fn step_split(world: &mut World, divider: Entity, forward: bool) -> Option<f32> {
+    world.get::<SplitDivider>(divider)?;
+    let split_entity = world.get::<ChildOf>(divider)?.0;
+    let split = world.get::<Split>(split_entity).copied()?;
+    if crate::node::is_disabled(world, divider) {
+        return None;
+    }
+    let locale_rtl = world
+        .get_resource::<crate::localization::Localization>()
+        .is_some_and(|loc| crate::style::locale_is_rtl(loc.locale()));
+    let mirrored =
+        split.axis == SplitAxis::Horizontal && crate::layout::resolved_rtl(world, split_entity, locale_rtl);
+    let step = if forward == mirrored {
+        -SPLIT_KEY_STEP
+    } else {
+        SPLIT_KEY_STEP
+    };
+    set_split_ratio(world, split_entity, split.ratio + step)
+}
+
 /// A tab container (`.ui.ron` `tabs`, ADR-7827): its header child carries the
 /// [`crate::widgets::TabBar`] (the active index lives there), and every child carrying [`TabPage`]
 /// shows only while its index is the bar's active tab.
@@ -647,7 +680,36 @@ impl Default for ToastHost {
     }
 }
 
-/// A shown notification. Counts down in game time and is despawned at zero, or when clicked.
+/// What a toast reports: the color of the bar at its leading edge (theme type `Toast.bar` and its
+/// variations `Toast.bar.success`, `Toast.bar.warning` and `Toast.bar.danger`).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastRole {
+    /// Neutral information.
+    #[default]
+    Info,
+    /// Something finished.
+    Success,
+    /// Something needs attention.
+    Warning,
+    /// Something failed.
+    Danger,
+}
+
+impl ToastRole {
+    /// The classes of the bar: the type, then the role's variation.
+    fn bar_classes(self) -> Vec<String> {
+        let variation = match self {
+            Self::Info => return vec!["Toast.bar".to_owned()],
+            Self::Success => "Toast.bar.success",
+            Self::Warning => "Toast.bar.warning",
+            Self::Danger => "Toast.bar.danger",
+        };
+        vec!["Toast.bar".to_owned(), variation.to_owned()]
+    }
+}
+
+/// A shown notification. Counts down in game time and is despawned at zero, or when clicked. The
+/// count stops while the pointer or the focus is on the toast or on anything inside it.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct Toast {
     /// Seconds left (`f32::INFINITY` = until clicked).
@@ -657,13 +719,18 @@ pub struct Toast {
 /// Notifications waiting for room in a [`ToastHost`].
 #[derive(Resource, Debug, Default, Clone, PartialEq)]
 pub struct ToastQueue {
-    pending: VecDeque<(String, f32)>,
+    pending: VecDeque<(String, f32, ToastRole)>,
 }
 
 impl ToastQueue {
-    /// Queues a toast for `seconds` (zero or negative = until clicked). Past
+    /// Queues an [`ToastRole::Info`] toast for `seconds` (zero or negative = until clicked). Past
     /// 64 waiting requests the oldest is dropped.
     pub fn push(&mut self, text: impl Into<String>, seconds: f32) {
+        self.push_role(text, seconds, ToastRole::Info);
+    }
+
+    /// [`Self::push`] with a role, which colors the bar at the toast's leading edge.
+    pub fn push_role(&mut self, text: impl Into<String>, seconds: f32, role: ToastRole) {
         let seconds = if seconds > 0.0 && seconds.is_finite() {
             seconds
         } else {
@@ -672,7 +739,7 @@ impl ToastQueue {
         if self.pending.len() >= MAX_QUEUED_TOASTS {
             self.pending.pop_front();
         }
-        self.pending.push_back((text.into(), seconds));
+        self.pending.push_back((text.into(), seconds, role));
     }
 
     /// Requests still waiting.
@@ -686,13 +753,40 @@ impl ToastQueue {
     }
 }
 
+/// The toasts the pointer or the focus is on: the toast itself or a node inside it.
+fn held_toasts(world: &World) -> Vec<Entity> {
+    let pointer = world.get_resource::<UiPointer>();
+    let focus = world.get_resource::<crate::focus::FocusState>();
+    [
+        // After a lifted finger the cursor stays at its last position; nothing points there.
+        pointer.filter(|p| !p.cursor_from_touch).and_then(|p| p.hovered),
+        pointer.and_then(|p| p.pressed),
+        focus.and_then(|f| f.focused),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|on| {
+        let mut at = on;
+        while world.get::<Toast>(at).is_none() {
+            at = world.get::<ChildOf>(at)?.0;
+        }
+        Some(at)
+    })
+    .collect()
+}
+
 /// Spawns queued toasts into the first host (lowest entity id) that has room, then ages the shown
-/// ones by `dt` seconds and despawns the expired. Returns how many toasts expired.
+/// ones by `dt` seconds and despawns the expired. A toast under the pointer or with the focus does
+/// not age. Returns how many toasts expired.
 pub(crate) fn tick_toasts(world: &mut World, dt: f32) -> usize {
     let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    let held = held_toasts(world);
     let mut expired = Vec::new();
     with_query::<(Entity, &mut Toast), (), _>(world, |world, q| {
         for (entity, mut toast) in q.iter_mut(world) {
+            if held.contains(&entity) {
+                continue;
+            }
             toast.remaining -= dt;
             if toast.remaining <= 0.0 {
                 expired.push(entity);
@@ -730,7 +824,7 @@ fn fill_toast_host(world: &mut World) {
         .unwrap_or(0);
     let room = config.max_visible.saturating_sub(shown);
     for _ in 0..room {
-        let Some((text, seconds)) = world.resource_mut::<ToastQueue>().pending.pop_front() else {
+        let Some((text, seconds, role)) = world.resource_mut::<ToastQueue>().pending.pop_front() else {
             break;
         };
         let toast = world
@@ -742,7 +836,8 @@ fn fill_toast_host(world: &mut World) {
                 }),
                 Interactable::default(),
                 Toast { remaining: seconds },
-                Classes(vec!["surface".to_owned(), "toast".to_owned()]),
+                role,
+                Classes(vec!["surface".to_owned(), "Toast".to_owned(), "toast".to_owned()]),
                 Themed::default(),
             ))
             .with_children(|t| {
@@ -894,6 +989,262 @@ pub(crate) fn default_widgets(world: &mut World) {
     sync_breadcrumb_children(world);
     let dt = world.get_resource::<Time>().map_or(0.0, |t| t.delta_secs());
     tick_toasts(world, dt);
+    sync_type_classes(world);
+    sync_parts(world);
+}
+
+/// Classes whose look a widget type replaces: the ones hand-written nodes and `.ui.ron` files give
+/// these widgets.
+const REPLACED_CLASSES: [&str; 4] = ["button", "panel", "surface", "primary"];
+
+/// Gives every `C` its theme type. The type goes after the last of [`REPLACED_CLASSES`], so it wins
+/// over that look and the game's own classes still win over it. A node with only classes of its own,
+/// or with no class and a [`Background`] of its own, keeps the look the game gave it.
+fn type_class<C: Component>(world: &mut World, name: &str) {
+    let missing: Vec<(Entity, usize)> =
+        with_query::<(Entity, Option<&Classes>, Has<Background>), With<C>, _>(world, |world, q| {
+            q.iter(world)
+                .filter_map(|(e, classes, painted)| {
+                    let classes = classes.map(|c| c.0.as_slice()).unwrap_or_default();
+                    if classes.iter().any(|c| c == name) {
+                        return None;
+                    }
+                    let replaced = classes
+                        .iter()
+                        .rposition(|c| REPLACED_CLASSES.contains(&c.as_str()));
+                    match replaced {
+                        Some(at) => Some((e, at + 1)),
+                        None => (classes.is_empty() && !painted).then_some((e, 0)),
+                    }
+                })
+                .collect()
+        });
+    if missing.is_empty() {
+        return;
+    }
+    for (entity, at) in missing {
+        let mut classes = world.get::<Classes>(entity).cloned().unwrap_or_default();
+        classes.0.insert(at, name.to_owned());
+        let mut node = world.entity_mut(entity);
+        node.insert(classes);
+        if !node.contains::<Themed>() {
+            node.insert(Themed::default());
+        }
+    }
+    world.resource_mut::<LayoutDirty>().mark();
+}
+
+fn sync_type_classes(world: &mut World) {
+    type_class::<RadioButton>(world, "Radio");
+    type_class::<SpinBox>(world, "SpinBox");
+    type_class::<FoldHeader>(world, "Foldable");
+    type_class::<SplitDivider>(world, "Split");
+    type_class::<Toast>(world, "Toast");
+    type_class::<crate::widgets::ProgressBar>(world, "Progress");
+}
+
+/// The nodes a widget draws inside itself, on the widget.
+#[derive(Component, Debug, Clone, PartialEq, Eq, Default)]
+struct WidgetParts(Vec<Entity>);
+
+const ZERO: Dimension = Dimension::Points(0.0);
+/// The minus sign of a spin box's step-down side (U+2212).
+const STEP_DOWN: &str = "\u{2212}";
+/// The plus sign of a spin box's step-up side.
+const STEP_UP: &str = "+";
+
+/// Spawns a part of `owner` drawn with `classes`; the caller parents it.
+fn spawn_part(world: &mut World, owner: Entity, classes: Vec<String>, style: Style) -> Entity {
+    world
+        .spawn((
+            UiNode,
+            NodeStyle::new(style),
+            Classes(classes),
+            Themed::default(),
+            StylePart { owner },
+            Accessible::decorative(),
+        ))
+        .id()
+}
+
+/// Spawns a part that shows `glyph`.
+fn spawn_glyph(world: &mut World, owner: Entity, class: &str, glyph: &str, style: Style) -> Entity {
+    let part = spawn_part(
+        world,
+        owner,
+        vec![class.to_owned()],
+        Style {
+            justify_content: JustifyContent::Center,
+            align_items: Align::Center,
+            ..style
+        },
+    );
+    set_label(world, part, glyph);
+    part
+}
+
+/// An absolute style that fills its parent from the edges whose inset is a number; an `Auto` edge
+/// leaves that side to the part's own size.
+fn pinned(left: Dimension, top: Dimension, right: Dimension, bottom: Dimension) -> Style {
+    Style {
+        position: PositionType::Absolute,
+        inset: Edges {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        ..Default::default()
+    }
+}
+
+/// Builds the parts of every `C` that has none yet with `build`, or removes them when the active
+/// theme has no type `part`: such a theme draws the widget without them.
+fn build_parts<C: Component>(world: &mut World, part: &str, build: fn(&mut World, Entity) -> Vec<Entity>) {
+    let themed = world
+        .get_resource::<ThemeResolver>()
+        .and_then(ThemeResolver::resolved_theme)
+        .is_some_and(|t| t.types.contains_key(part));
+    if themed {
+        // A node that shows its own text has no children in the layout.
+        let bare: Vec<Entity> = with_query::<
+            Entity,
+            (With<C>, With<Themed>, Without<WidgetParts>, Without<Text>),
+            _,
+        >(world, |world, q| q.iter(world).collect());
+        for entity in bare {
+            let parts = build(world, entity);
+            world.entity_mut(entity).insert(WidgetParts(parts));
+            world.resource_mut::<LayoutDirty>().mark();
+        }
+    } else {
+        let built: Vec<Entity> =
+            with_query::<Entity, (With<C>, With<WidgetParts>), _>(world, |world, q| q.iter(world).collect());
+        for entity in built {
+            let parts = world.entity_mut(entity).take::<WidgetParts>().unwrap_or_default();
+            for part in parts.0 {
+                if let Ok(part) = world.get_entity_mut(part) {
+                    part.despawn();
+                }
+            }
+            world.resource_mut::<LayoutDirty>().mark();
+        }
+    }
+}
+
+fn sync_parts(world: &mut World) {
+    build_parts::<RadioButton>(world, "Radio.mark", radio_parts);
+    build_parts::<SpinBox>(world, "SpinBox.step", spin_parts);
+    build_parts::<FoldHeader>(world, "Foldable.chevron", fold_parts);
+    build_parts::<crate::widgets::TabIndex>(world, "Tabs.indicator", tab_parts);
+    build_parts::<Toast>(world, "Toast.bar", toast_parts);
+    build_parts::<SplitDivider>(world, "Split.line", split_parts);
+    sync_chevrons(world);
+}
+
+/// The ring before the label, with the dot in its middle.
+fn radio_parts(world: &mut World, radio: Entity) -> Vec<Entity> {
+    let center = Style {
+        justify_content: JustifyContent::Center,
+        align_items: Align::Center,
+        flex_shrink: 0.0,
+        ..Default::default()
+    };
+    let mark = spawn_part(world, radio, vec!["Radio.mark".to_owned()], center.clone());
+    let dot = spawn_part(world, radio, vec!["Radio.dot".to_owned()], center);
+    world.entity_mut(mark).add_child(dot);
+    world.entity_mut(radio).insert_child(0, mark);
+    vec![mark]
+}
+
+/// The two step glyphs, over the edges [`click_spin_box`] reads.
+fn spin_parts(world: &mut World, spin: Entity) -> Vec<Entity> {
+    let down = pinned(ZERO, ZERO, Dimension::Auto, ZERO);
+    let up = pinned(Dimension::Auto, ZERO, ZERO, ZERO);
+    let parts = vec![
+        spawn_glyph(world, spin, "SpinBox.step", STEP_DOWN, down),
+        spawn_glyph(world, spin, "SpinBox.step", STEP_UP, up),
+    ];
+    world.entity_mut(spin).add_children(&parts);
+    parts
+}
+
+/// The chevron before the title.
+fn fold_parts(world: &mut World, header: Entity) -> Vec<Entity> {
+    let glyph = fold_chevron(world, header);
+    let style = Style {
+        flex_shrink: 0.0,
+        ..Default::default()
+    };
+    let chevron = spawn_glyph(world, header, "Foldable.chevron", glyph, style);
+    world.entity_mut(header).insert_child(0, chevron);
+    vec![chevron]
+}
+
+/// The chevron glyph of a fold header: the one of a tree row with children, for the fold's open state.
+fn fold_chevron(world: &World, header: Entity) -> &'static str {
+    let open = world
+        .get::<ChildOf>(header)
+        .and_then(|parent| world.get::<Foldable>(parent.0))
+        .is_some_and(|fold| fold.open);
+    crate::parity_widgets::chevron_for(true, open)
+}
+
+/// Keeps every built chevron at its fold's open state.
+fn sync_chevrons(world: &mut World) {
+    let chevrons: Vec<(Entity, Entity)> =
+        with_query::<(Entity, &WidgetParts), With<FoldHeader>, _>(world, |world, q| {
+            q.iter(world)
+                .filter_map(|(header, parts)| Some((header, *parts.0.first()?)))
+                .collect()
+        });
+    for (header, chevron) in chevrons {
+        if world.get_entity(chevron).is_ok() {
+            let glyph = fold_chevron(world, header);
+            set_label(world, chevron, glyph);
+        }
+    }
+}
+
+/// The line under a tab.
+fn tab_parts(world: &mut World, tab: Entity) -> Vec<Entity> {
+    let style = pinned(ZERO, Dimension::Auto, ZERO, ZERO);
+    let line = spawn_part(world, tab, vec!["Tabs.indicator".to_owned()], style);
+    world.entity_mut(tab).add_child(line);
+    vec![line]
+}
+
+/// The role bar at the leading edge.
+fn toast_parts(world: &mut World, toast: Entity) -> Vec<Entity> {
+    let role = world.get::<ToastRole>(toast).copied().unwrap_or_default();
+    let style = pinned(ZERO, ZERO, Dimension::Auto, ZERO);
+    let bar = spawn_part(world, toast, role.bar_classes(), style);
+    world.entity_mut(toast).add_child(bar);
+    vec![bar]
+}
+
+/// The line in the middle of a divider strip. A divider the game filled itself gets none.
+fn split_parts(world: &mut World, divider: Entity) -> Vec<Entity> {
+    if world.get::<Children>(divider).is_some_and(|c| !c.is_empty()) {
+        return Vec::new();
+    }
+    let axis = world
+        .get::<ChildOf>(divider)
+        .and_then(|parent| world.get::<Split>(parent.0))
+        .map_or(SplitAxis::Horizontal, |split| split.axis);
+    // The strip lays the line out along the split's axis, so it is centered on that axis and
+    // stretches over the other.
+    if let Some(mut style) = world.get_mut::<NodeStyle>(divider) {
+        style.0.justify_content = JustifyContent::Center;
+        style.0.align_items = Align::Stretch;
+        style.0.direction = match axis {
+            SplitAxis::Horizontal => FlexDirection::Row,
+            SplitAxis::Vertical => FlexDirection::Column,
+        };
+    }
+    let line = spawn_part(world, divider, vec!["Split.line".to_owned()], Style::default());
+    world.entity_mut(divider).add_child(line);
+    vec![line]
 }
 
 fn react(world: &mut World, event: &UiEvent) {
@@ -1088,7 +1439,7 @@ pub fn spawn_radio_button(
                 group: group.to_owned(),
                 checked,
             },
-            Classes(vec!["button".to_owned(), "radio".to_owned()]),
+            Classes(vec!["button".to_owned(), "Radio".to_owned(), "radio".to_owned()]),
             Themed::default(),
         ))
         .with_children(|b| {
@@ -1125,6 +1476,8 @@ pub fn spawn_foldable(
                 ..Default::default()
             }),
             FoldBody::default(),
+            Classes::one("Foldable.body"),
+            Themed::default(),
         ))
         .id();
     let header = commands
@@ -1138,7 +1491,11 @@ pub fn spawn_foldable(
             Interactable::default(),
             crate::focus::Focusable::default(),
             FoldHeader,
-            Classes(vec!["button".to_owned(), "fold-header".to_owned()]),
+            Classes(vec![
+                "button".to_owned(),
+                "Foldable".to_owned(),
+                "fold-header".to_owned(),
+            ]),
             Themed::default(),
         ))
         .with_children(|h| {
@@ -1192,12 +1549,13 @@ pub fn spawn_split(
     };
     let first = pane(commands);
     let second = pane(commands);
+    // The strip's thickness under a theme with no `Split` type; the type replaces it.
     let thickness = 6.0;
     let divider = commands
         .spawn((
             UiNode,
             NodeStyle::new(Style {
-                size: match axis {
+                min_size: match axis {
                     SplitAxis::Horizontal => [Dimension::Points(thickness), Dimension::Auto],
                     SplitAxis::Vertical => [Dimension::Auto, Dimension::Points(thickness)],
                 },
@@ -1205,9 +1563,11 @@ pub fn spawn_split(
                 ..Default::default()
             }),
             Interactable::default(),
+            crate::focus::Focusable::default(),
             SplitDivider,
-            Classes::one("split-divider"),
+            Classes(vec!["Split".to_owned(), "split-divider".to_owned()]),
             Themed::default(),
+            Accessible::default().with_label(SPLIT_DIVIDER_LABEL),
         ))
         .id();
     let split = commands
@@ -1564,6 +1924,90 @@ mod tests {
         assert_eq!(shown(&w), 0);
     }
 
+    /// The hovered entity comes from the cursor; after a lifted finger that is only where the touch
+    /// ended, so a toast there keeps counting.
+    #[test]
+    fn a_lifted_finger_does_not_hold_a_toast() {
+        let mut w = world();
+        let host = w.spawn(ToastHost::default()).id();
+        w.resource_mut::<ToastQueue>().push("note", 1.0);
+        tick_toasts(&mut w, 0.0);
+        let toast = w.get::<Children>(host).unwrap()[0];
+        let label = w.get::<Children>(toast).unwrap()[0];
+        w.insert_resource(UiPointer {
+            hovered: Some(label),
+            ..Default::default()
+        });
+        assert_eq!(tick_toasts(&mut w, 5.0), 0);
+        assert_eq!(w.get::<Toast>(toast).unwrap().remaining, 1.0);
+        w.resource_mut::<UiPointer>().cursor_from_touch = true;
+        assert_eq!(tick_toasts(&mut w, 1.0), 1);
+    }
+
+    #[test]
+    fn each_toast_role_names_its_bar_type() {
+        assert_eq!(ToastRole::default().bar_classes(), ["Toast.bar"]);
+        for (role, variation) in [
+            (ToastRole::Success, "Toast.bar.success"),
+            (ToastRole::Warning, "Toast.bar.warning"),
+            (ToastRole::Danger, "Toast.bar.danger"),
+        ] {
+            assert_eq!(role.bar_classes(), ["Toast.bar", variation]);
+        }
+        let mut q = ToastQueue::default();
+        q.push_role("saved", 1.0, ToastRole::Success);
+        q.push("plain", 1.0);
+        let roles: Vec<ToastRole> = q.pending.iter().map(|(.., role)| *role).collect();
+        assert_eq!(roles, [ToastRole::Success, ToastRole::Info]);
+    }
+
+    /// In a right-to-left layout the first pane is on the right, so "right" makes it smaller.
+    #[test]
+    fn split_key_step_is_mirrored_right_to_left() {
+        let mut w = world();
+        let split = w.spawn((Split::default(), NodeStyle::new(Style::default()))).id();
+        let divider = w.spawn(SplitDivider).id();
+        w.entity_mut(split).add_child(divider);
+        let next = step_split(&mut w, divider, true).unwrap();
+        assert!((next - 0.55).abs() < 1e-6, "{next}");
+        w.get_mut::<NodeStyle>(split).unwrap().0.text_dir = crate::style::TextDir::Rtl;
+        let next = step_split(&mut w, divider, true).unwrap();
+        assert!((next - 0.5).abs() < 1e-6, "{next}");
+        // Up and down have no reading direction.
+        w.get_mut::<Split>(split).unwrap().axis = SplitAxis::Vertical;
+        let next = step_split(&mut w, divider, true).unwrap();
+        assert!((next - 0.55).abs() < 1e-6, "{next}");
+        w.entity_mut(divider).insert(crate::node::Disabled);
+        assert_eq!(step_split(&mut w, divider, true), None);
+    }
+
+    /// The divider takes the focus, so a screen reader has to have a name to say.
+    #[test]
+    fn a_split_divider_has_an_accessible_name() {
+        let mut w = world();
+        let root = w.spawn(UiNode).id();
+        spawn_split(&mut w.commands(), root, SplitAxis::Vertical, 0.5);
+        w.flush();
+        let mut dividers =
+            w.query_filtered::<(&Accessible, Has<crate::focus::Focusable>), With<SplitDivider>>();
+        let (accessible, focusable) = dividers.single(&w).unwrap();
+        assert!(focusable);
+        assert_eq!(accessible.label.as_deref(), Some(SPLIT_DIVIDER_LABEL));
+    }
+
+    /// Glyphs sit one level below the widget, so the text an agent reads is the value alone.
+    #[test]
+    fn step_glyphs_stay_out_of_the_spin_box_text() {
+        let mut w = world();
+        let spin = w.spawn((UiNode, SpinBox::default())).id();
+        spin_parts(&mut w, spin);
+        sync_spin_labels(&mut w);
+        let shown = w.get::<SpinBox>(spin).unwrap().display();
+        let text =
+            crate::agent_bridge::with_localization(&w, |l| crate::agent_bridge::node_text(&w, spin, l));
+        assert_eq!(text, Some(shown));
+    }
+
     #[test]
     fn sticky_toast_stays_until_clicked() {
         let mut w = world();
@@ -1586,7 +2030,7 @@ mod tests {
             q.push(format!("t{i}"), 1.0);
         }
         assert_eq!(q.len(), MAX_QUEUED_TOASTS);
-        assert_eq!(q.pending.front().map(|(t, _)| t.as_str()), Some("t6"));
+        assert_eq!(q.pending.front().map(|(t, ..)| t.as_str()), Some("t6"));
     }
 
     #[test]

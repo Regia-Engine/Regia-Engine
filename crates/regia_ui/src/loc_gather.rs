@@ -351,9 +351,30 @@ fn format_for<'a, 'f>(formats: &'f [GatherFormat<'a>], name: &str) -> Option<&'f
         .max_by_key(|format| format.suffix.len())
 }
 
+/// The largest file the gather reads (256 MiB). A larger one is skipped with a warning.
+const MAX_GATHER_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reads a gathered file, refusing one past [`MAX_GATHER_FILE_BYTES`] (also one that grows past it
+/// during the read).
+fn read_source(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let too_large = || std::io::Error::other(format!("larger than {MAX_GATHER_FILE_BYTES} bytes"));
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_GATHER_FILE_BYTES {
+        return Err(too_large());
+    }
+    let mut text = String::new();
+    file.take(MAX_GATHER_FILE_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_GATHER_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(text)
+}
+
 /// [`gather_project`] plus the files of `formats`: a file whose name ends in one of their suffixes
 /// is scanned by that format's scanner (the longest suffix wins) in place of the built-in `.ron`
 /// scan, so a `.dlg.ron` format reads its own files and other `.ron` files keep the built-in scan.
+/// A file over 256 MiB is skipped with a warning.
 ///
 /// # Errors
 ///
@@ -396,9 +417,12 @@ pub fn gather_project_with(
         {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            tracing::warn!(target: "regia_ui", "gather: cannot read {}", path.display());
-            continue;
+        let text = match read_source(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(target: "regia_ui", "gather: cannot read {}: {error}", path.display());
+                continue;
+            }
         };
         out.files_scanned += 1;
         let found = if let Some(format) = format_for(formats, &rel) {
@@ -567,6 +591,7 @@ pub fn plan(
 ///
 /// The directory cannot be created or the write or rename failed.
 pub fn write_planned(root: &Path, file: &PlannedFile) -> std::io::Result<()> {
+    use regia_core::atomic_file::{HostFileOps, ReadOnlyTarget, rename_replace};
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = root.join(&file.path);
     if let Some(parent) = path.parent() {
@@ -574,7 +599,8 @@ pub fn write_planned(root: &Path, file: &PlannedFile) -> std::io::Result<()> {
     }
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("ftl.{}-{seq}.tmp", std::process::id()));
-    if let Err(error) = std::fs::write(&tmp, file.text.as_bytes()).and_then(|()| std::fs::rename(&tmp, &path))
+    if let Err(error) = std::fs::write(&tmp, file.text.as_bytes())
+        .and_then(|()| rename_replace(&HostFileOps, &tmp, &path, ReadOnlyTarget::Refuse))
     {
         let _ = std::fs::remove_file(&tmp);
         return Err(error);

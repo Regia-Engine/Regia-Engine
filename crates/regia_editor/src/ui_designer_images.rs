@@ -166,7 +166,7 @@ fn decode_picture(path: &str, bytes: &[u8]) -> Result<image::DynamicImage, image
 /// [`MAX_PICTURE_SIDE`].
 pub fn load_source_picture(root: &Path, path: &str) -> SourcePicture {
     let file = picture_file(root, path).ok_or_else(|| format!("`{path}` is outside the project"))?;
-    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let bytes = regia_core::regular_file::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let decoded = decode_picture(path, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
     let (w, h) = (decoded.width(), decoded.height());
     if w == 0 || h == 0 || w > MAX_PICTURE_SIDE || h > MAX_PICTURE_SIDE {

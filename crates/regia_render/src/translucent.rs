@@ -35,6 +35,8 @@ pub struct LayerCamera {
     pub eye: [f32; 3],
     /// World-space look-at point.
     pub target: [f32; 3],
+    /// World-space up of the picture: +Y without roll ([`crate::ExtractedCamera::up`]).
+    pub up: [f32; 3],
     /// Vertical field of view (radians).
     pub fov_y: f32,
     /// Near plane.
@@ -244,6 +246,99 @@ pub trait TranslucentLayer: Send + Sync {
     /// with a flat mirror surface (the water) samples it where the surface lies on the plane.
     /// Kept until the next call. The default ignores it.
     fn bind_planar_reflection(&self, _reflection: Option<&LayerPlanarReflection<'_>>) {}
+
+    /// Binds the frame's height fog, linear distance fog, analytic aerial perspective and
+    /// physical-atmosphere outdoor tables ([`LayerFog`], ADR-15783) before [`Self::simulate`];
+    /// `None` when no fog or outdoor aerial pass is active this frame. A layer whose own surface
+    /// terms draw after the opaque and outdoor passes (the water) applies the matching fog so
+    /// surface reflection and glint recede identically to the opaque scene at equal distance.
+    /// Kept until the next call. The default ignores it.
+    fn bind_fog(&self, _fog: Option<&LayerFog<'_>>) {}
+
+    /// `true` when this layer reads the water surface depth and optics seam published by a
+    /// water layer ([`LayerWaterSurface`], ADR-15783) to depth-test and column-tint submerged
+    /// effects. Asked once per frame before [`Self::simulate`]; when no active layer asks, the
+    /// water layer skips its surface-depth pass completely. Default `false`.
+    fn wants_water_surface(&self) -> bool {
+        false
+    }
+
+    /// `true` when this layer publishes a water surface depth and optics buffer
+    /// ([`Self::water_surface`], ADR-15783). The renderer simulates publishers before consumers so
+    /// the published targets are recorded ahead of dependent layers. Default `false`.
+    fn publishes_water_surface(&self) -> bool {
+        false
+    }
+
+    /// Tells a publisher whether an active consumer asked for [`LayerWaterSurface`] this frame
+    /// (ADR-15783). Called before [`Self::simulate`]. The default ignores it.
+    fn set_publish_water_surface(&self, _publish: bool) {}
+
+    /// The water surface depth and optics recorded during [`Self::simulate`] when publishing is
+    /// enabled (ADR-15783). Default `None`.
+    fn water_surface(&self) -> Option<LayerWaterSurface> {
+        None
+    }
+
+    /// Binds the water surface depth and optics published by the water layer this frame
+    /// ([`LayerWaterSurface`], ADR-15783) before [`Self::simulate`]; `None` when no water surface
+    /// was published. Kept until the next call. The default ignores it.
+    fn bind_water_surface(&self, _surface: Option<&LayerWaterSurface>) {}
+
+    /// Writes this layer's opaque surfaces into the scene depth after the colour pass
+    /// (ADR-16606). The colour pass stays read-only so it can sample the scene depth.
+    /// The default does nothing.
+    fn draw_scene_depth(&self, _encoder: &mut wgpu::CommandEncoder, _depth: &wgpu::TextureView) {}
+}
+
+/// The frame's distance fog and outdoor aerial-perspective state handed to translucent layers
+/// ([`TranslucentLayer::bind_fog`], ADR-15783).
+#[derive(Clone, Copy, Debug)]
+pub struct LayerFog<'a> {
+    /// Packed forward-fog parameters ([`crate::FogSettings::params_vec4`]):
+    /// `(density, height_falloff, base_height, 1)` for exponential height fog,
+    /// `(1 / (end - start), start, 0, 2)` for linear distance fog, or `w == 0` when off.
+    pub params: [f32; 4],
+    /// Packed forward-fog color ([`crate::FogSettings::color_vec4`]): linear RGB in `xyz`,
+    /// `w > 0.5` for analytic sky in-scatter (aerial perspective), else flat fog color.
+    pub color: [f32; 4],
+    /// Scene exposure multiplier (`1 / (1.2 * 2^exposure_ev)`) used by the forward pass to convert
+    /// flat display-referred `color.rgb` into scene radiance (cd/m²).
+    pub fog_exposure: f32,
+    /// Procedural sky radiance scale (`SKY_IBL_SCALE`) used by analytic `haze_inscatter`.
+    pub sky_scale: f32,
+    /// The outdoor physical-atmosphere aerial-perspective LUT (`Rgba16Float`, 16 slices × 2 km,
+    /// unfilterable) when the outdoor atmosphere pass ran this frame, else `None`.
+    pub aerial_lut: Option<&'a wgpu::TextureView>,
+    /// The active outdoor froxel volumetric-fog accumulated atlas (`Rgba16Float`, unfilterable)
+    /// when the outdoor froxel fog pass ran this frame, else `None`.
+    pub froxel_fog: Option<&'a wgpu::TextureView>,
+    /// Froxel grid dimensions `(x, y, z)` for `froxel_fog`.
+    pub froxel_grid: [u32; 3],
+    /// Froxel depth range `[near, far]` in meters matching the outdoor fog composite.
+    pub froxel_range: [f32; 2],
+}
+
+/// The water surface depth and optical parameters published for submerged translucent effects
+/// ([`TranslucentLayer::water_surface`], [`TranslucentLayer::bind_water_surface`], ADR-15783).
+#[derive(Clone, Debug)]
+pub struct LayerWaterSurface {
+    /// Viewport-sized `Depth32Float` buffer holding the nearest water-surface depth (cleared to
+    /// `1.0` where no water surface covers the pixel).
+    pub depth: wgpu::TextureView,
+    /// Viewport-sized `Rgba16Float` buffer holding the water body's extinction `sigma_t` in `rgb`
+    /// (`1/m`) and the surface transmission factor in `a` (`0` on opaque lava, opaque ice, or
+    /// total internal reflection; Fresnel/Snell transmission otherwise).
+    pub optics: wgpu::TextureView,
+    /// `true` when the camera eye is below an active water surface this frame.
+    pub eye_underwater: bool,
+    /// Height of the water surface above the eye when [`Self::eye_underwater`] is `true`, else `0`.
+    pub surface_y: f32,
+    /// Extinction `sigma_t` (`1/m`) of the water body containing the eye when underwater.
+    pub underwater_sigma_t: [f32; 3],
+    /// Underwater column in-scatter radiance (unscaled scene radiance, cd/m²) of the body
+    /// containing the eye when underwater; consumers scale it into their own target exposure units.
+    pub underwater_volume: [f32; 3],
 }
 
 /// A planar reflection a layer may sample ([`TranslucentLayer::bind_planar_reflection`],
@@ -289,14 +384,20 @@ mod tests {
         }
     }
 
-    /// ADR-10495: a layer written before `bind_light_shadows` existed compiles unchanged, and the
-    /// default body does nothing (no call into the layer, no state, no panic).
+    /// ADR-10495 / ADR-15783: a layer written before the optional hooks existed compiles
+    /// unchanged, and every default body is a no-op with no calls into the layer and no panic.
     #[test]
     fn translucent_default_bind_light_shadows_is_a_no_op() {
         let dummy = Dummy::default();
         let layer: &dyn TranslucentLayer = &dummy;
         layer.bind_light_shadows(None);
         layer.bind_light_shadows(None);
+        layer.bind_fog(None);
+        layer.set_publish_water_surface(true);
+        layer.bind_water_surface(None);
+        assert!(!layer.wants_water_surface());
+        assert!(!layer.publishes_water_surface());
+        assert!(layer.water_surface().is_none());
         assert_eq!(dummy.calls.load(Ordering::Relaxed), 0);
         // The other defaults it relies on are unchanged.
         assert!(layer.is_active());

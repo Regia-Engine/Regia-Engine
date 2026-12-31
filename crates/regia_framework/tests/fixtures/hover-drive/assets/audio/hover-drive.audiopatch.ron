@@ -1,0 +1,26 @@
+(
+    version: 4,
+    name: "cushion drive",
+    bus: Some("World"),
+    parameters: [
+        (name: "energy", min: 0.0, max: 1.0, smoothing_secs: 0.0),
+        (name: "thrust", min: 0.0, max: 1.0, smoothing_secs: 0.0),
+        (name: "spool", min: 0.0, max: 1.0, smoothing_secs: 0.0),
+        (name: "pitch", min: 0.5, max: 2.0, smoothing_secs: 0.0),
+        (name: "loudness", min: 0.0, max: 1.0, smoothing_secs: 0.0),
+        (name: "brightness", min: 0.0, max: 1.0, smoothing_secs: 0.0),
+        (name: "thrust_rate", min: -100.0, max: 100.0, derivative: Some("thrust"), smoothing_secs: 0.05),
+    ],
+    layers: [
+        (name: "drive", parameter: Some("spool"), keys: [
+            (value: 0.0, sound: "placeholder:engine_on_900"),
+            (value: 1.0, sound: "placeholder:whine_3000"),
+        ],
+        volume_curves: [(parameter: "loudness", points: [(0.0, -80.0), (1.0, -3.0)])],
+        pitch_curves: [(parameter: "pitch", points: [(0.5, 0.5), (2.0, 2.0)])],
+        filter_curves: [(parameter: "brightness", points: [(0.0, 450.0), (1.0, 12000.0)])]),
+        (name: "surge", volume_curves: [(parameter: "energy", points: [(0.0, -100.0), (1.0, 0.0)])],
+         one_shot: Some((sounds: ["placeholder:shift"],
+            trigger: Rising(parameter: "thrust_rate", threshold: 5.0)))),
+    ],
+)

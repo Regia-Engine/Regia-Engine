@@ -50,6 +50,10 @@ struct PrecipGpu {
     sky_up: [f32; 4],
     sky_down: [f32; 4],
     target_info: [f32; 4],
+    /// Particulate motes: settled offset (m), fall speed (m/s), size (m), opacity.
+    motes: [f32; 4],
+    /// Particulate tint (linear RGB) and the flake draw's first mote instance.
+    mote_tint: [f32; 4],
 }
 
 fn rows8(values: &[f32; 8]) -> [[f32; 4]; 2] {
@@ -647,7 +651,8 @@ impl PrecipitationGpu {
     pub fn prepare(&mut self, queue: &wgpu::Queue, frame: &PrecipFrame, view: &PrecipView) {
         self.instances = [
             PrecipCounts::instances(frame.counts.rain),
-            PrecipCounts::instances(frame.counts.snow),
+            // The motes draw through the flake pipeline, after the flakes.
+            frame.first_mote() + PrecipCounts::instances(frame.counts.particulate),
             if self.cpu.occ_info[2] > 0.5 {
                 PrecipCounts::instances(frame.counts.splashes)
             } else {
@@ -676,7 +681,7 @@ impl PrecipitationGpu {
         };
         let (_, _, view_proj) = rebased.matrices(aspect);
         let forward = (camera.target - camera.eye).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let right = forward.cross(camera.up).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
         let (fov_y, near, far) =
             regia_render::view_math::usable_projection(camera.fov_y, camera.near, camera.far);
@@ -688,6 +693,7 @@ impl PrecipitationGpu {
         let sun = light.sun_direction;
         let cloud = 1.0 - 0.8 * target.cloud_coverage.clamp(0.0, 1.0);
         let padded = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+        let look = frame.rates.particulate_look;
         self.cpu = PrecipGpu {
             view_proj: view_proj.to_cols_array_2d(),
             box_size: [b[0], b[1], b[2], 0.5 * frame.budget.half_extent_m],
@@ -707,7 +713,12 @@ impl PrecipitationGpu {
             ],
             wind: padded(frame.wind_m_per_s, 0.0),
             eye_velocity: padded(frame.eye_velocity_m_per_s, 0.0),
-            counts: [frame.counts.rain, frame.counts.snow, frame.counts.splashes, 0.0],
+            counts: [
+                frame.counts.rain,
+                frame.counts.snow,
+                frame.counts.splashes,
+                frame.counts.particulate,
+            ],
             rain_fall: rows8(&frame.rain_offsets_m),
             rain_speed: rows8(&frame.rain_speeds_m_per_s),
             rain_diameter: rows8(&frame.rain_diameters_mm),
@@ -726,6 +737,13 @@ impl PrecipitationGpu {
                 self.resolution.divisor() as f32,
                 0.0,
             ],
+            motes: [
+                frame.particulate_offset_m,
+                look.fall_m_per_s,
+                look.size_mm * 1.0e-3,
+                look.opacity,
+            ],
+            mote_tint: padded(look.tint, frame.first_mote() as f32),
             ..self.cpu
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.cpu));
@@ -757,7 +775,8 @@ impl PrecipitationGpu {
         self.bind_group.clone()
     }
 
-    /// Instances of `[rain, snow, splashes]` the next draw records.
+    /// Instances of `[rain, snow, splashes]` the next draw records. The snow entry counts the
+    /// flakes and then the particulate motes, which share the flake pipeline.
     #[must_use]
     pub fn instances(&self) -> [u32; 3] {
         self.instances
@@ -859,7 +878,9 @@ pub(crate) fn contract_rows() -> Vec<regia_render::ContractRow> {
             sun_color,
             sky_up,
             sky_down,
-            target_info
+            target_info,
+            motes,
+            mote_tint
         }
     )]
 }
@@ -962,6 +983,7 @@ mod warm_off_lock_tests {
             camera: VfxCamera {
                 eye: Vec3::new(0.0, 2.0, -10.0),
                 target: Vec3::ZERO,
+                up: Vec3::Y,
                 fov_y: 1.0,
                 near: 0.1,
                 far: 500.0,

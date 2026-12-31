@@ -1485,6 +1485,29 @@ impl GroundData {
         }
     }
 
+    /// Compass aspect (the downhill bearing) at world XZ, degrees clockwise from +Z (north), in
+    /// `[0, 360)`. The normal's horizontal part already points downhill, so it is passed straight
+    /// to [`regia_terrain::aspect_degrees`]. Flat ground has no bearing and reads 0.
+    #[must_use]
+    pub fn aspect_at(&self, x: f32, z: f32) -> f32 {
+        let n = self.normal(x, z);
+        regia_terrain::aspect_degrees(n[0], n[2])
+    }
+
+    /// Ridge/hollow curvature at world XZ, measured over `radius_m`: +1 on a ridge, -1 in a
+    /// hollow, 0 on a plane or a constant slope. Reads the centre and its four axis neighbours at
+    /// `radius_m` through [`Self::height`].
+    #[must_use]
+    pub fn curvature_at(&self, x: f32, z: f32, radius_m: f32) -> f32 {
+        let h = self.height(x, z);
+        let mean = 0.25
+            * (self.height(x - radius_m, z)
+                + self.height(x + radius_m, z)
+                + self.height(x, z - radius_m)
+                + self.height(x, z + radius_m));
+        regia_terrain::curvature(h, mean, radius_m)
+    }
+
     fn hash_into(&self, h: &mut blake3::Hasher) {
         h.update(b"ground");
         for v in self.rect {
@@ -2190,6 +2213,32 @@ mod tests {
             assert_eq!(g.height(x, z), map.sample_bilinear(x, z), "height at {x},{z}");
             assert_eq!(g.normal(x, z), map.normal_at(x, z), "normal at {x},{z}");
         }
+    }
+
+    /// `aspect_at` and `curvature_at` read the captured heightfield: a hill's centre is a ridge
+    /// (positive curvature) and a slope rising toward +X faces west (270°).
+    #[test]
+    fn ground_aspect_and_curvature_read_the_heightfield() {
+        // 3×3 over a 4 m world (samples at x, z ∈ {-2, 0, 2}); heights are the hill -(x² + z²).
+        let hill = GroundData {
+            rect: [-2.0, -2.0, 2.0, 2.0],
+            map_size: [3, 3],
+            world_width: 4.0,
+            origin: [0, 0],
+            size: [3, 3],
+            heights: vec![-8.0, -4.0, -8.0, -4.0, 0.0, -4.0, -8.0, -4.0, -8.0],
+            layers: Vec::new(),
+        };
+        let ridge = hill.curvature_at(0.0, 0.0, 2.0);
+        assert!(ridge > 0.7, "the hill centre is a ridge: {ridge}");
+
+        // Heights rising toward +X (h = x): the downhill faces -X, i.e. west, 270°.
+        let slope = GroundData {
+            heights: vec![-2.0, 0.0, 2.0, -2.0, 0.0, 2.0, -2.0, 0.0, 2.0],
+            ..hill
+        };
+        let west = slope.aspect_at(0.0, 0.0);
+        assert!((west - 270.0).abs() < 0.5, "h = x faces west (270°): {west}");
     }
 
     /// A negative box half extent inverts the capture rectangle. A capture that did not guard it

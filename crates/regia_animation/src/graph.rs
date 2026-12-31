@@ -459,17 +459,21 @@ pub struct FullBodyEffector {
     pub weight_param: Option<String>,
 }
 
-/// Multi-effector full-body IK (format v5, KI-AN-001, ADR-10433 and ADR-10498): several chains
-/// (hands, feet, head) reach their targets together, including chains that share joints (two
-/// arms rooted at the spine, a spine and a head).
+/// Multi-effector full-body IK (format v5, KI-AN-001, ADR-10433, ADR-10498, ADR-16563): several
+/// chains (hands, feet, head) reach their targets together, including chains that share joints
+/// (two arms rooted at the spine or pelvis, a spine and a head).
 ///
-/// Each pass solves every effector's chain in list order with
-/// [`crate::chain_ik::solve_chain`] at full weight; later passes let chains that share joints
-/// settle against each other, and the node stops early once every tip is within `tolerance` of
-/// its goal. Where two chains disagree, the effector listed last wins the shared joints. Only
-/// the rotations of chain joints change (never a tip's own rotation, a translation or a scale);
-/// the node weight then blends those rotations back toward the input pose. Evaluated by
-/// [`crate::full_body_ik`].
+/// Each pass solves all live effectors at full weight in canonical order (independent of list
+/// order) and stops early once every tip is within `tolerance` of its goal. When no rotating
+/// joint is shared, each chain solves with [`crate::chain_ik::solve_chain`] in topological root
+/// order. When two or more effectors share rotating joints, `ChainSolver::Fabrik` runs
+/// multi-end-effector tree FABRIK with weighted sub-base centroids on the backward pass and
+/// weighted tangent-space `so(3)` rotation compromise on the forward pass, while
+/// `ChainSolver::Ccd` runs bottom-up compromise CCD sweeps combining sharing effectors in
+/// `so(3)`. Conflicting goals settle on a weighted compromise rather than letting the
+/// last-listed effector win. Only the rotations of chain joints change (never a tip's own
+/// rotation, a translation or a scale); the node weight then blends those rotations back toward
+/// the input pose. Evaluated by [`crate::full_body_ik`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FullBodyIkNode {

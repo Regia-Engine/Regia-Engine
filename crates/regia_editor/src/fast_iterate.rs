@@ -6,15 +6,16 @@
 //! The pieces, from the bottom up:
 //!
 //! - [`scan_cooked`] lists a cooked cache (`<id>.fckd` files) as a [`CookedManifest`]: per asset its
-//!   size, modified time and BLAKE3 content hash. A file whose size and modified time equal the
-//!   previous manifest's entry keeps that entry's hash without being read again.
+//!   size, file identity and BLAKE3 content hash. A file whose identity equals the previous
+//!   manifest's entry keeps that entry's hash without being read again.
 //! - [`changed_ids`] is the content-hash diff: the ids whose hash differs from what the game has
 //!   (or that the game does not have).
 //! - [`push_delta`] scans, diffs and sends each changed file through a [`CookedSink`], and updates
 //!   the manifest of what the game has as each send succeeds. [`AgentSink`] sends over the game's
-//!   agent connection (`assets.push`, ADR-7836; the device's through its adb forward, ADR-8472), so
-//!   the game writes the file into its data dir and hot-reloads it in the same call; [`DirSink`]
-//!   writes into a directory (a device data dir reachable as files, and the tests' fake device).
+//!   agent connection (`assets.push`, ADR-7836; an Android device's through its adb forward, ADR-8472,
+//!   an iOS device's over the LAN), so the game writes the file into its data dir and hot-reloads it in
+//!   the same call; [`DirSink`] writes into a directory (a device data dir reachable as files, and the
+//!   tests' fake device).
 //! - The [`FastIterate`] resource keeps, per launch, the manifest of what the launched game has. When
 //!   a launch reaches *running* ([`observe`], called every editor frame by
 //!   `asset_watch::pump_asset_watch`), a worker hashes the launch platform's cooked cache as the
@@ -32,11 +33,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use regia_agent::protocol::{RpcError, UNSUPPORTED};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
-use regia_asset::AssetId;
+use regia_asset::{AssetId, cook_set};
+use regia_core::file_stamp::FileIdentity;
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
@@ -62,7 +64,8 @@ pub mod codes {
     pub const NO_PROJECT: &str = "fast_iterate_no_project";
     /// No launch is running (start one with `editor.launch`).
     pub const NO_LAUNCH: &str = "fast_iterate_no_launch";
-    /// The running Android launch has no open agent transport (its adb forward did not open).
+    /// The running Android or iOS launch has no open agent transport (the adb forward did not open,
+    /// or the iOS app has not said where it listens).
     pub const NO_TRANSPORT: &str = "fast_iterate_no_transport";
     /// A fast-iterate push is already running.
     pub const BUSY: &str = "fast_iterate_busy";
@@ -85,26 +88,26 @@ pub type ContentHash = [u8; 32];
 pub struct CookedEntry {
     /// The file's size in bytes.
     pub len: u64,
-    /// The file's modified time (`None` where the platform has none).
-    pub modified: Option<SystemTime>,
+    /// Which version of the file was hashed (`None`: unknown, so the next scan reads it again).
+    pub identity: Option<FileIdentity>,
     /// The BLAKE3 hash of the file's bytes.
     pub hash: ContentHash,
 }
 
 impl CookedEntry {
-    /// The entry of `bytes`, modified at `modified`.
+    /// The entry of `bytes`, read from the file version `identity`.
     #[must_use]
-    pub fn of_bytes(bytes: &[u8], modified: Option<SystemTime>) -> Self {
+    pub fn of_bytes(bytes: &[u8], identity: Option<FileIdentity>) -> Self {
         Self {
             len: bytes.len() as u64,
-            modified,
+            identity,
             hash: *blake3::hash(bytes).as_bytes(),
         }
     }
 
-    /// Whether `len` and `modified` say the file is the one this entry hashed.
-    fn same_stat(&self, len: u64, modified: Option<SystemTime>) -> bool {
-        self.len == len && modified.is_some() && self.modified == modified
+    /// Whether `identity` says the file is the one this entry hashed.
+    fn same_file(&self, identity: FileIdentity) -> bool {
+        self.len == identity.len() && identity.modified().is_some() && self.identity == Some(identity)
     }
 }
 
@@ -160,8 +163,8 @@ fn cooked_id(name: &std::ffi::OsStr) -> Option<AssetId> {
     name.to_str()?.strip_suffix(".fckd")?.parse().ok()
 }
 
-/// Lists the cooked files of `cache` (`<id>.fckd`; other files are skipped). A file whose size and
-/// modified time equal its entry in `previous` keeps that hash without being read; every other file
+/// Lists the cooked files of `cache` (`<id>.fckd`; other files are skipped). A file whose
+/// identity equals its entry in `previous` keeps that hash without being read; every other file
 /// is read and hashed. A missing `cache` is an empty manifest; a file that vanishes mid-scan is
 /// skipped.
 ///
@@ -172,17 +175,17 @@ pub fn scan_cooked(cache: &Path, previous: &CookedManifest) -> io::Result<(Cooke
     let _span = tracing::info_span!(target: LOG_TARGET, "fast_iterate_scan").entered();
     let mut out = CookedManifest::default();
     let mut stats = ScanStats::default();
-    let listing = match std::fs::read_dir(cache) {
-        Ok(listing) => listing,
+    let names = match cook_set::names(cache) {
+        Ok(names) => names,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((out, stats)),
         Err(e) => return Err(e),
     };
-    for entry in listing {
-        let entry = entry?;
-        let Some(id) = cooked_id(&entry.file_name()) else {
+    for name in names {
+        let Some(id) = cooked_id(&name) else {
             continue;
         };
-        let meta = match entry.metadata() {
+        let file = cache.join(&name);
+        let meta = match cook_set::with_resolved(&file, |path| std::fs::metadata(path)) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -191,14 +194,14 @@ pub fn scan_cooked(cache: &Path, previous: &CookedManifest) -> io::Result<(Cooke
             continue;
         }
         stats.files += 1;
-        let modified = meta.modified().ok();
+        let identity = FileIdentity::of_metadata(&meta);
         if let Some(known) = previous.get(id)
-            && known.same_stat(meta.len(), modified)
+            && known.same_file(identity)
         {
             out.insert(id, known.clone());
             continue;
         }
-        let bytes = match std::fs::read(entry.path()) {
+        let bytes = match cook_set::read(&file) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 stats.files -= 1;
@@ -208,7 +211,7 @@ pub fn scan_cooked(cache: &Path, previous: &CookedManifest) -> io::Result<(Cooke
         };
         stats.hashed += 1;
         stats.hashed_bytes += bytes.len() as u64;
-        out.insert(id, CookedEntry::of_bytes(&bytes, modified));
+        out.insert(id, CookedEntry::of_bytes(&bytes, Some(identity)));
     }
     Ok((out, stats))
 }
@@ -264,8 +267,9 @@ impl CookedSink for DirSink {
             regia_asset::cooked_file_name(id),
             std::process::id()
         ));
-        std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
+        regia_agent::confined_fs::write(&tmp, bytes)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        regia_agent::confined_fs::rename(&tmp, &path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("cannot replace {}: {e}", path.display())
         })?;
@@ -357,7 +361,7 @@ pub fn push_delta(
     out.unchanged = current.len() - changed.len();
     for id in changed {
         let path = cache.join(regia_asset::cooked_file_name(id));
-        let bytes = match std::fs::read(&path) {
+        let bytes = match cook_set::read(&path) {
             Ok(bytes) => bytes,
             Err(e) => {
                 out.failed
@@ -377,7 +381,7 @@ pub fn push_delta(
             ));
             continue;
         }
-        let modified = current.get(id).and_then(|e| e.modified);
+        let identity = current.get(id).and_then(|e| e.identity);
         let send_started = Instant::now();
         match sink.send(id, &bytes) {
             Ok(answer) => {
@@ -388,7 +392,7 @@ pub fn push_delta(
                 out.bytes_sent += bytes.len() as u64;
                 out.sent.push(id);
                 // The bytes sent, which may be newer than the scan's: the next scan compares to them.
-                known.insert(id, CookedEntry::of_bytes(&bytes, modified));
+                known.insert(id, CookedEntry::of_bytes(&bytes, identity));
             }
             Err(e) => out.failed.push((id, e)),
         }
@@ -695,7 +699,7 @@ fn running_launch(world: &World) -> Option<(u32, LaunchTarget, String)> {
     let (id, target) = world.get_resource::<Launcher>()?.running()?;
     let platform = match target {
         LaunchTarget::Android => "android".to_owned(),
-        LaunchTarget::Standalone => regia_asset::current_platform(),
+        LaunchTarget::Standalone | LaunchTarget::External => regia_asset::current_platform(),
         LaunchTarget::IosSimulator | LaunchTarget::IosDevice => "ios".to_owned(),
     };
     Some((id, target, platform))
@@ -762,7 +766,8 @@ fn refuse(code: &str, message: impl Into<String>, hint: &str) -> RpcError {
 /// # Errors
 ///
 /// [`codes::NO_PROJECT`], [`codes::NO_LAUNCH`], [`codes::NO_TRANSPORT`] (an Android launch without
-/// its forward), [`codes::BUSY`] or [`codes::SPAWN_FAILED`].
+/// its forward, or an iOS launch whose agent address is not known), [`codes::BUSY`] or
+/// [`codes::SPAWN_FAILED`].
 pub fn start(world: &mut World) -> Result<u64, RpcError> {
     observe(world);
     let Some(project) = project_root(world) else {
@@ -780,16 +785,19 @@ pub fn start(world: &mut World) -> Result<u64, RpcError> {
         ));
     };
     let agent_dir = match target {
-        LaunchTarget::Standalone => crate::launch::launch_agent_dir(world).map(|(_, dir)| dir),
+        LaunchTarget::Standalone | LaunchTarget::External => {
+            crate::launch::launch_agent_dir(world).map(|(_, dir)| dir)
+        }
         LaunchTarget::Android => crate::launch::device_agent_dir(world).map(|(_, _, dir)| dir),
-        // No fast iterate into an iOS launch yet (ADR-10926): it answers no transport.
-        LaunchTarget::IosSimulator | LaunchTarget::IosDevice => None,
+        LaunchTarget::IosSimulator | LaunchTarget::IosDevice => {
+            crate::launch::ios_agent_dir(world).map(|(_, dir)| dir)
+        }
     };
     let Some(agent_dir) = agent_dir else {
         return Err(refuse(
             codes::NO_TRANSPORT,
-            "the device game has no agent transport (its adb forward did not open)",
-            "launch a dev build again; editor.launch_status shows `transport` once the forward is open",
+            "the launched game's agent transport is not open",
+            "wait until editor.launch_status shows the game's agent address, or launch a dev build again",
         ));
     };
     let (connector, cooker) = {
@@ -918,7 +926,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 description: "Fast iterate (P-300): cook the changed sources for the running launch's platform \
                     (android for a device launch), hash the cooked cache, and push only the cooked files whose \
                     content differs from what the launched game has into it over its agent connection \
-                    (assets.push; a device through its adb forward), where each is hot-reloaded. The baseline is \
+                    (assets.push; Android through its adb forward, an iOS device over the LAN), where each is hot-reloaded. The baseline is \
                     the cooked cache when the launch started running. The report has pushed ids, unchanged and \
                     failed counts and timing_ms { cook, hash, transfer, reload, total }. Waits at most 1 s \
                     (wait_ms); a longer push answers pending: true (poll editor.fast_iterate_status). Refusals: \
@@ -1097,10 +1105,10 @@ mod tests {
         cooked(&cache, id, b"AAAA");
         let (first, _) = scan_cooked(&cache, &CookedManifest::default()).expect("scan");
         cooked(&cache, id, b"BBBB");
-        // A previous manifest whose stat no longer matches (no modified time) forces the read.
+        // A previous manifest whose identity is unknown forces the read.
         let mut stale = first.clone();
         if let Some(entry) = stale.entries.get_mut(&id) {
-            entry.modified = None;
+            entry.identity = None;
         }
         let (second, stats) = scan_cooked(&cache, &stale).expect("rescan");
         assert_eq!(stats.hashed, 1);

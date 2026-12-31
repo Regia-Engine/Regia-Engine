@@ -8,7 +8,9 @@ classify.
 
 The editor uses these same agent methods. There is no separate `editor.*` retention
 method. `logs.retention_prune` changes the disk and needs the `edit_scene` permission.
-The other three methods are read-only.
+The other three methods are read-only. Their `root` is relative to the project, or absolute under
+the project, the temp directory or an `output_roots` entry; any other place is `path_outside_project`
+([Request paths](safety.md#request-paths)).
 
 ## Defaults
 

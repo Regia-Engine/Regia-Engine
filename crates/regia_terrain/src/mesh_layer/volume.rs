@@ -290,15 +290,13 @@ pub fn chain_loops(segments: &[Segment]) -> (Vec<Vec<[f32; 3]>>, u32) {
 
 /// The XZ polygon of a clip loop, world millimetres (`m_to_mm` per coordinate), as a fan of
 /// triangles from the loop's mean point, each written as a quad with its last corner repeated
-/// (the shape of a `regia_world_geom::cut::MouthFootprint` quad). `None` when the loop is not
+/// (the shape of a `regia_world_geom::cut::MouthFootprint` quad). Neighboring points that round to the
+/// same millimetre are one corner. `None` when the loop has fewer than three corners or is not
 /// star-shaped from that point (some fan triangle winds the other way or has no area): such a
 /// mouth needs an authored footprint (ADR-10071).
 #[must_use]
 pub fn loop_footprint_quads(points: &[[f32; 3]]) -> Option<Vec<[[i64; 2]; 4]>> {
-    if points.len() < 3 {
-        return None;
-    }
-    let mm: Vec<[i64; 2]> = points
+    let mut mm: Vec<[i64; 2]> = points
         .iter()
         .map(|p| {
             [
@@ -307,6 +305,13 @@ pub fn loop_footprint_quads(points: &[[f32; 3]]) -> Option<Vec<[[i64; 2]; 4]>> {
             ]
         })
         .collect();
+    mm.dedup();
+    while mm.len() > 1 && mm.first() == mm.last() {
+        mm.pop();
+    }
+    if mm.len() < 3 {
+        return None;
+    }
     let n = mm.len() as i64;
     let c = [
         mm.iter().map(|p| p[0]).sum::<i64>().div_euclid(n),
@@ -436,5 +441,22 @@ mod tests {
         assert!(loop_footprint_quads(&u).is_none());
         let square = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
         assert_eq!(loop_footprint_quads(&square).map(|q| q.len()), Some(4));
+    }
+
+    #[test]
+    fn loop_points_within_one_millimetre_are_one_corner() {
+        // The second corner and the closing corner each come as two points under half a millimetre apart.
+        let square = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0002, 0.0, 0.0001],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0002, 0.0, 0.0001],
+        ];
+        let quads = loop_footprint_quads(&square).expect("a square");
+        let corners: Vec<[i64; 2]> = quads.iter().map(|q| q[1]).collect();
+        assert_eq!(corners, [[0, 0], [1000, 0], [1000, 1000], [0, 1000]]);
+        assert!(loop_footprint_quads(&square[..3]).is_none(), "two corners");
     }
 }

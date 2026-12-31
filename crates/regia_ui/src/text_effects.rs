@@ -483,4 +483,45 @@ mod tests {
         // Coverage of a full field stays 1 under a blur (normalized kernel).
         assert!((effect_coverage(&blur, |_, _| 1.0) - 1.0).abs() < 1e-5);
     }
+
+    /// Markup splits a span into runs; each run keeps its source span's effects.
+    #[test]
+    fn every_run_of_a_markup_text_draws_its_effects() {
+        use regia_app::prelude::*;
+
+        use crate::prelude::*;
+        let outline = UiColor([1.0, 0.0, 0.5, 1.0]);
+        let layers = |markup: bool, content: &str| {
+            let mut app = App::new();
+            app.add_plugins(UiPlugin::code_only());
+            app.add_message::<regia_platform::WindowResized>()
+                .add_message::<regia_platform::WindowScaleFactorChanged>()
+                .add_message::<regia_platform::CursorMoved>()
+                .add_message::<regia_platform::MouseButtonInput>()
+                .add_message::<regia_platform::TouchInput>()
+                .add_message::<regia_platform::MouseWheel>()
+                .add_message::<regia_platform::KeyboardInput>()
+                .add_message::<regia_platform::ImeEvent>();
+            let mut text = Text::new(content);
+            text.markup = markup;
+            text.spans[0].style.effects = vec![TextEffect {
+                color: outline,
+                width: 2.0,
+                ..TextEffect::default()
+            }];
+            let world = app.world_mut();
+            world.resource_mut::<crate::UiScales>().window_size = [800.0, 600.0];
+            let label = world.spawn((UiNode, text)).id();
+            world
+                .spawn((UiRoot::default(), NodeStyle::default()))
+                .add_child(label);
+            for _ in 0..4 {
+                app.update();
+            }
+            let renderer = app.world().resource::<crate::render::SharedUiRenderer>().lock();
+            renderer.quads().iter().filter(|q| q.color == outline).count()
+        };
+        assert_eq!(layers(false, "abcd"), 4);
+        assert_eq!(layers(true, "a<b>bc</b>d"), 4);
+    }
 }

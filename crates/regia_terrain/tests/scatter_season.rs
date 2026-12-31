@@ -349,32 +349,122 @@ fn a_tint_rewrites_the_leaf_material_under_its_key_and_leaves_the_bark() {
     assert_eq!(leaf_b.1[0], leaf_plain.1[0]);
 }
 
-/// A frame in flight holds the copies: the tint waits, and the next call lands it. Extracted draws hold
-/// `Arc`s (`ScatterField::extract_meshes`), as a render thread's frame does.
+/// A frame in flight holds the previous copy, and a weak identity (what the renderer keeps so a
+/// material address is not reused) does too. The next season still lands on the field: the holder
+/// keeps the old colour, and the following extract draws the new one. Extracted draws hold `Arc`s
+/// (`ScatterField::extract_meshes`), as a render thread's frame does.
 #[test]
-fn a_tint_waits_for_a_frame_in_flight() {
+fn a_tint_lands_while_a_frame_or_a_weak_holds_the_copy() {
     let mut f = field();
     f.settle_streaming(EYE);
+    let mut meshes: Vec<FrameMesh<'_>> = Vec::new();
+    f.collect(&view(), &mut meshes);
+    let plain = meshes
+        .iter()
+        .find(|mesh| is_leaf(mesh.material))
+        .expect("a crown")
+        .material
+        .base_color;
+    drop(meshes);
     let first = ScatterSeason::new([2.0, 1.0, 0.5], 1.0);
     let second = ScatterSeason::new([0.5, 1.0, 2.0], 1.0);
     f.set_class_season("oaks", Some(first));
     let mut in_flight = Vec::new();
     f.extract_meshes(&view(), &mut in_flight);
-    let leaf_base = |f: &ScatterField| {
-        let mut meshes: Vec<FrameMesh<'_>> = Vec::new();
-        f.collect(&view(), &mut meshes);
-        meshes
-            .iter()
-            .find(|m| is_leaf(m.material))
-            .map(|m| m.material.base_color)
-            .expect("a crown")
-    };
-    let held = leaf_base(&f);
+    let held = in_flight
+        .iter()
+        .find(|mesh| is_leaf(&mesh.material))
+        .map(|mesh| Arc::clone(&mesh.material))
+        .expect("a crown");
+    let weak = Arc::downgrade(&held);
+    let held_color = held.base_color;
     assert!(f.set_class_season("oaks", Some(second)));
-    assert_eq!(leaf_base(&f), held, "the copy stays while a frame holds it");
+    let mut meshes: Vec<FrameMesh<'_>> = Vec::new();
+    f.collect(&view(), &mut meshes);
+    let now = meshes
+        .iter()
+        .find(|mesh| is_leaf(mesh.material))
+        .expect("a crown");
+    assert_ne!(
+        now.material.base_color, held_color,
+        "the field takes the new tint"
+    );
+    let landed = now.material.base_color;
+    assert!((landed[0] - plain[0] * 0.5).abs() < 1e-5);
+    assert!((landed[1] - plain[1]).abs() < 1e-5);
+    assert!((landed[2] - plain[2] * 2.0).abs() < 1e-5);
+    assert_eq!(
+        held.base_color, held_color,
+        "the frame in flight keeps the old tint"
+    );
+    assert_eq!(
+        weak.upgrade().expect("the old allocation stays").base_color,
+        held_color,
+        "a weak identity still sees the old tint"
+    );
+    drop(meshes);
     drop(in_flight);
+    drop(held);
     assert!(f.set_class_season("oaks", Some(second)));
-    assert_ne!(leaf_base(&f), held, "the next call lands the tint");
+    let mut meshes: Vec<FrameMesh<'_>> = Vec::new();
+    f.collect(&view(), &mut meshes);
+    let again = meshes
+        .iter()
+        .find(|mesh| is_leaf(mesh.material))
+        .expect("a crown");
+    assert_eq!(again.material.base_color, landed);
+}
+
+/// A multiply tint is already on the class, and a frame holds that copy. A luminance-preserving map
+/// replaces it on the next extract: authored base colour, the map set, the held frame unchanged.
+#[test]
+fn a_remap_replaces_a_held_multiply_tint() {
+    let mut f = field();
+    f.settle_streaming(EYE);
+    let mut meshes: Vec<FrameMesh<'_>> = Vec::new();
+    f.collect(&view(), &mut meshes);
+    let plain = meshes
+        .iter()
+        .find(|mesh| is_leaf(mesh.material))
+        .expect("a crown")
+        .material
+        .base_color;
+    drop(meshes);
+    f.set_class_season("oaks", Some(ScatterSeason::new([2.0, 1.0, 0.5], 1.0)));
+    let mut in_flight = Vec::new();
+    f.extract_meshes(&view(), &mut in_flight);
+    let held = in_flight
+        .iter()
+        .find(|mesh| is_leaf(&mesh.material))
+        .map(|mesh| Arc::clone(&mesh.material))
+        .expect("a crown");
+    let weak = Arc::downgrade(&held);
+    let orange = regia_render::SeasonRemap::prepare(
+        regia_render::BROADLEAF_REFERENCE,
+        regia_render::BROADLEAF_AUTUMN,
+        1.0,
+    );
+    f.set_class_season("oaks", Some(ScatterSeason::with_remap([1.0; 3], 1.0, orange)));
+    let mut meshes: Vec<FrameMesh<'_>> = Vec::new();
+    f.collect(&view(), &mut meshes);
+    let now = meshes
+        .iter()
+        .find(|mesh| is_leaf(mesh.material))
+        .expect("a crown");
+    assert_eq!(
+        now.material.base_color, plain,
+        "the map does not multiply the factor"
+    );
+    assert!(now.material.season_remap.is_some(), "the map is on the copy");
+    assert!(
+        held.season_remap.is_none(),
+        "the frame in flight keeps the multiply"
+    );
+    assert!(
+        weak.upgrade().is_some_and(|old| old.season_remap.is_none()),
+        "a weak identity still sees the multiply"
+    );
+    assert!((held.base_color[0] - plain[0] * 2.0).abs() < 1e-5);
 }
 
 /// Serialises device creation and teardown across this binary's test threads (ADR-1438).
@@ -430,6 +520,8 @@ fn gpu_keeps(device: &RenderDevice, ranks: &[u32], density: f32) -> Vec<u32> {
         range: [0.0, 1.0, 1.0e6, 0.0],
         extra: [1.0, -1.0, 0.0, 0.0],
         season: [1.0, 1.0, 1.0, density],
+        remap_delta: [0.0; 4],
+        remap_axis: [0.0; 4],
     };
     let storage = |bytes: &[u8], extra: wgpu::BufferUsages| {
         d.create_buffer_init(&wgpu::util::BufferInitDescriptor {

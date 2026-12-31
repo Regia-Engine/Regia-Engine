@@ -47,6 +47,27 @@ both ends included. `world: true` measures in world space through the entity's `
 (non-uniform scale applies to positions and tangents). `key` is segment index plus the local
 parameter. `right` is `tangent × up`; positive `roll_deg` turns up toward right.
 
+## Clamped B-splines
+
+```json
+spline.bspline_eval { "degree": 3, "points": [[0, 0, 0], [1, 2, 0], [3, 2, 0], [4, 0, 0]], "count": 3 }
+→ { "degree": 3, "domain": [0, 1], "knots": [0, 0, 0, 0, 1, 1, 1, 1],
+    "samples": [{ "u": 0, "span": 3, "position": [0, 0, 0] },
+                { "u": 0.5, "span": 3, "position": [2, 1.5, 0] },
+                { "u": 1, "span": 3, "position": [4, 0, 0] }] }
+```
+
+`spline.bspline_eval` evaluates a clamped B-spline (`regia_scene::bspline::ClampedBSpline`, the
+curve form CAD and DCC files store) given inline; it reads no entity and changes nothing. `degree` is
+1 to 5 and `points` holds `degree + 1` to 4096 control points. `knots` (`points + degree + 1`
+values, non-decreasing, the first `degree + 1` equal and the last `degree + 1` equal) is optional:
+without it the knots are uniform on `[0, 1]`. `at: [u…]` evaluates at given parameters (clamped to
+the domain); otherwise `count` (default 2) spreads parameters over the domain with both ends
+included. `span` is the knot span `k` that holds `u`: the domain end belongs to the last non-empty
+span, `points - 1`. The first sample at the domain start is exactly the first control point and the
+one at the end exactly the last (de Boor's algorithm in `f64`, specs/64 § 2.5; the test
+`crates/regia_scene/tests/bspline_ends.rs` checks degrees 1 to 5).
+
 ## Write and edit
 
 ```json
@@ -86,8 +107,14 @@ Answered as `F0002` (`F0003` for `not_a_spline`) with `data.reason`:
 | `spline_index_out_of_range` | An edit op's `index` is past the points |
 | `spline_attr_unknown` | `set_value` names an attribute not in `attrs` |
 | `spline_too_many_points` | More than 4096 points |
-| `spline_too_many_samples` | More than 100 000 samples in one `spline.sample` |
+| `spline_too_many_samples` | More than 100 000 samples in one `spline.sample` or `spline.bspline_eval` |
 | `spline_invalid` | Malformed params: non-finite numbers, unknown mode or op, values not matching `attrs` |
+| `bspline_degree` | `spline.bspline_eval`: `degree` missing, 0 or above 5 |
+| `bspline_point_count` | `spline.bspline_eval`: fewer than `degree + 1` or more than 4096 control points |
+| `bspline_knot_count` | `spline.bspline_eval`: `knots` is not `points + degree + 1` numbers |
+| `bspline_non_finite` | `spline.bspline_eval`: a knot is not a finite number |
+| `bspline_knots_decreasing` | `spline.bspline_eval`: a knot is smaller than the one before it |
+| `bspline_not_clamped` | `spline.bspline_eval`: the first or last `degree + 1` knots are not equal, or an end run is longer |
 
 ## Using splines in procedural graphs
 

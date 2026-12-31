@@ -228,6 +228,43 @@ fn debug_draw_off_collects_nothing_and_on_draws_contacts_joints_and_centers() {
 }
 
 #[test]
+fn debug_draw_shows_the_air_loads_of_a_shell_body() {
+    use regia_physics::aero::shell::ShellCache;
+    use regia_physics::aero::shell_body::{AeroShellBody, AeroShellState, drive_shell_bodies};
+    use regia_physics::debug_draw::{
+        AERO_FORCE_COLOR, AERO_PATCH_COLOR, AERO_SECTION_COLOR, COM_COLOR, LIFT_COLOR,
+    };
+    let mut app = physics_app();
+    app.init_resource::<ShellCache>()
+        .add_systems(regia_app::FixedUpdate, drive_shell_bodies);
+    let plate = boxed(
+        &mut app,
+        RigidBody::dynamic(),
+        Vec3::new(1.0, 0.05, 1.0),
+        Vec3::new(0.0, 500.0, 0.0),
+    );
+    app.world_mut().entity_mut(plate).insert(AeroShellBody::default());
+    let mut kinds = PhysicsDebugKinds::NONE;
+    assert!(kinds.enable("aero"));
+    let mut draw = app.world_mut().resource_mut::<PhysicsDebugDraw>();
+    draw.set_on(true);
+    draw.set_kinds(kinds);
+    for _ in 0..60 {
+        app.update();
+    }
+    let state = app.world().get::<AeroShellState>(plate).expect("state");
+    assert_eq!(state.last_error(), None);
+    let patches = state.model().expect("scanned").shell().patches().len();
+    let draw = app.world().resource::<PhysicsDebugDraw>();
+    let colors = |c: [f32; 3]| draw.lines().iter().filter(|l| l.color == c).count();
+    assert_eq!(colors(AERO_FORCE_COLOR) + colors(AERO_PATCH_COLOR), patches);
+    assert!(colors(AERO_FORCE_COLOR) > 0, "the falling plate meets the air");
+    assert_eq!(colors(AERO_SECTION_COLOR), 4, "one thin section, four sides");
+    assert_eq!(colors(LIFT_COLOR), 3);
+    assert_eq!(colors(COM_COLOR), 3);
+}
+
+#[test]
 fn debug_draw_kinds_select_what_is_drawn_and_off_clears() {
     let mut app = physics_app();
     lever(&mut app, 0.0, 0.0);

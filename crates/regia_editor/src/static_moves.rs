@@ -126,6 +126,13 @@ mod tests {
     thread_local! {
         /// Warnings `detect_static_moves` emitted on this thread (avoids the process-wide
         /// tracing callsite interest cache race in parallel test runs, ADR-8847 / ADR-13682).
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static WARNS_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 

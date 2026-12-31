@@ -781,3 +781,46 @@ fn voice_chat_config_fingerprint_is_stable_and_names_every_section() {
         "v1: no migrators yet"
     );
 }
+
+/// A level or cutoff in a layout can be any number a file can hold: a bad one never reaches the mixer, neither when
+/// the bus is built nor when a snapshot gives the filter back.
+#[test]
+fn a_layout_with_non_finite_levels_keeps_the_mix_finite() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for case in ["volume", "send", "cutoff"] {
+            let mut layout = BusLayout::default_tree();
+            let bus = layout
+                .buses
+                .iter_mut()
+                .find(|b| b.name == "World")
+                .expect("the World bus");
+            match case {
+                "volume" => bus.volume_db = bad,
+                "send" => {
+                    let send = bus.sends.first_mut().expect("the World bus has a send");
+                    send.volume_db = bad;
+                }
+                _ => bus.effects.push(BusEffect::LowPass {
+                    cutoff_hz: bad,
+                    resonance: 0.0,
+                }),
+            }
+            let mut audio = Audio::new(&AudioSettings {
+                headless: true,
+                buses: layout,
+                ..AudioSettings::default()
+            });
+            audio.register_snapshot(AudioSnapshot::new("Low").with_filter_cutoff("World", 800.0));
+            audio
+                .play_asset(&tone(440.0, 0.01, 0.5), looping_on("World"))
+                .expect("enqueue");
+            audio.drain();
+            run(&mut audio, 6);
+            audio.push_snapshot("Low", Duration::ZERO).expect("registered");
+            run(&mut audio, 6);
+            audio.pop_snapshot(Duration::ZERO).expect("pushed");
+            run(&mut audio, 12);
+            assert_eq!(audio.output_meter().nonfinite_samples, 0, "{case} {bad}");
+        }
+    }
+}

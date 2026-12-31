@@ -41,8 +41,8 @@ agent surface is `nav.region_rebuild` and `nav.region_status`, documented in
 existing happy and error paths on the normal build host with:
 
 ```sh
-cargo test -p regia_agent --lib nav_world::tests::a_region_rebuild_without_triangles_queues_and_the_status_shows_it
-cargo test -p regia_agent --lib nav_world::tests::region_errors_carry_reasons
+cargo test -p regia_agent_sim --lib nav_world::tests::a_region_rebuild_without_triangles_queues_and_the_status_shows_it
+cargo test -p regia_agent_sim --lib nav_world::tests::region_errors_carry_reasons
 ```
 
 On a host with `NavRegionPlugin`, `nav.region_rebuild` with `{"min":[0,0,0],"max":[1,1,1]}`

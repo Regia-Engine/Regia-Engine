@@ -25,10 +25,10 @@ use regia_render::{
     RenderProfilePreset, SharedPassDraw, SurfaceWeatherFrame, TextureViewSettings,
 };
 use regia_terrain::{
-    BandDrawCounts, CdlodConfig, HeightMips, HoleShape, HolesMask, LatticeHoleCut, LayerDesc, LayerMouth,
-    LayerTextures, MaterialParams, MouthBands, NamedHole, Rgba8Image, TerrainDrawPasses, TerrainDrawStats,
-    TerrainLayers, TerrainMap, TerrainMaterial, TerrainMeshLayers, TerrainSharedDraw, ZipperInput,
-    ZipperParams, zipper,
+    BandDrawCounts, CdlodConfig, HeightMips, HeightPatch, HoleShape, HolesMask, LatticeHoleCut, LayerDesc,
+    LayerMouth, LayerTextures, MaterialParams, MouthBands, NamedHole, PatchTarget, Rgba8Image,
+    TerrainDrawPasses, TerrainDrawStats, TerrainLayers, TerrainMap, TerrainMaterial, TerrainMeshLayers,
+    TerrainSharedDraw, ZipperInput, ZipperParams, zipper,
 };
 
 const W: u32 = 320;
@@ -680,7 +680,11 @@ struct Rig {
 
 impl Rig {
     fn new(map: &TerrainMap, bands: bool, eye: [f32; 3], target: [f32; 3]) -> Self {
-        let (terrain, _) = draw(map, bands);
+        Self::over(draw(map, bands).0, map, eye, target)
+    }
+
+    /// A rig around a terrain a test made with [`draw`] and keeps handles of.
+    fn over(terrain: TerrainSharedDraw, map: &TerrainMap, eye: [f32; 3], target: [f32; 3]) -> Self {
         let stats = terrain.stats();
         let mut renderer = FrameRenderer::new();
         renderer.set_camera_cut_detection(None);
@@ -752,6 +756,113 @@ impl Rig {
             .expect("texture view pixels")
             .pixels
     }
+}
+
+/// [`map`] with an 8 m height range around its ground, room for a runtime patch to raise it.
+fn patchable_map() -> TerrainMap {
+    TerrainMap::from_heights(N, N, map().heights().to_vec(), WORLD, 8.0, -3.0).expect("map")
+}
+
+/// `map` with 40 x 40 samples around the mouth 1.5 m up, on the 16-bit steps a patch rounds to,
+/// and the runtime patch that does it.
+fn raise_mouth(map: &TerrainMap) -> (TerrainMap, HeightPatch) {
+    let (c0, side) = (N / 2 - 20, 40);
+    let target = PatchTarget::of(map);
+    let mut heights = map.heights().to_vec();
+    let mut raised = Vec::new();
+    for row in c0..c0 + side {
+        for col in c0..c0 + side {
+            let h = &mut heights[(row * N + col) as usize];
+            *h = target.dequantize(target.quantize(*h + 1.5));
+            raised.push(*h);
+        }
+    }
+    let edited = TerrainMap::from_heights(N, N, heights, WORLD, 8.0, -3.0).expect("edited map");
+    let patch = HeightPatch {
+        col: c0,
+        row: c0,
+        width: side,
+        height: side,
+        heights: raised,
+    };
+    (edited, patch)
+}
+
+/// A runtime height patch under the mouth's ring keeps the camera's selection, so only the height
+/// generation says the band moved: a held camera and every cascade place it again on the edited
+/// heights. An edit that no cascade can see leaves the cascades' keys alone (ADR-7585).
+#[test]
+fn a_height_patch_under_the_mouth_places_the_band_again() {
+    let map = patchable_map();
+    let (eye, target) = ([0.0, 35.0, -14.0], [1.0, FLOOR_Y, 1.0]);
+    let (terrain, passes) = draw(&map, true);
+    let (config, root) = (terrain.config().clone(), terrain.root_level());
+    let patches = terrain.height_patches_handle();
+    let mut rig = Rig::over(terrain, &map, eye, target);
+    rig.frame();
+    rig.frame();
+    let before = passes.pass("main").expect("the camera pass").band.clone();
+    let (edited, patch) = raise_mouth(&map);
+    patches.request(patch).expect("patch");
+    patches.take_frame();
+    rig.frame();
+    let main = passes.pass("main").expect("the camera pass");
+    assert_ne!(
+        band_mismatch(&main.band, &before),
+        None,
+        "the band stayed at the old heights"
+    );
+    let bands = MouthBands::from_layers(&mouth(&map).layers).expect("bands");
+    let mips = HeightMips::build(&edited);
+    let (cascades, _) = check_passes(&passes, &bands, &edited, &config, root, &mips);
+    assert!(cascades > 0, "the frame drew sun cascades");
+}
+
+/// Setting an underside rebuilds the hole words, which hold the placed bands behind them. With
+/// the heights and the camera held the band must still be placed again: here the ground was
+/// raised after the cook, so a band back at its cook positions leaves a gap along the mouth. The
+/// control draws the same frames without the underside (indirect light settles over them).
+#[test]
+fn an_underside_elsewhere_keeps_the_band_where_it_was_placed() {
+    let map = patchable_map();
+    let (eye, target) = ([0.0, 35.0, -14.0], [1.0, FLOOR_Y, 1.0]);
+    let last_frame = |underside: bool| {
+        let (terrain, _) = draw(&map, true);
+        let patches = terrain.height_patches_handle();
+        let holes = terrain.holes_handle();
+        let mut rig = Rig::over(terrain, &map, eye, target);
+        rig.frame();
+        patches.request(raise_mouth(&map).1).expect("patch");
+        patches.take_frame();
+        rig.frame();
+        if underside {
+            let mut far = HolesMask::default();
+            far.set_named(NamedHole {
+                id: "roof".into(),
+                open: true,
+                shape: HoleShape::Rect {
+                    center: [100.0, 100.0],
+                    half_extents: [4.0, 4.0],
+                    rotation_radians: 0.0,
+                },
+            })
+            .expect("named hole");
+            holes.request_underside(Some(far));
+        }
+        rig.frame();
+        rig.frame()
+    };
+    let (control, with_underside) = (last_frame(false), last_frame(true));
+    dump("underside_control", &control);
+    dump("underside_set", &with_underside);
+    let moved = control
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(with_underside.as_chunks::<4>().0)
+        .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 8))
+        .count();
+    assert_eq!(moved, 0, "{moved} pixels changed with an underside out of view");
 }
 
 /// A texture view (a probe capture, mirror or screen camera) draws the band placed on its own

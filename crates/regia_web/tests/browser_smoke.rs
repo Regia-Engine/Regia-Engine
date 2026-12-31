@@ -1001,6 +1001,87 @@ fn viewer_oom_code() {
     std::fs::remove_dir_all(root).expect("cleanup");
 }
 
+/// A copy of the package at `from` with one more mesh, of no triangles: the package is sound and opens, and
+/// the renderer refuses it.
+fn write_refused_package(from: &Path, to: &Path) {
+    let package = regia_viewer_pack::read_dir(from).expect("package");
+    let mut meshes = package.meshes;
+    meshes.push(regia_viewer_pack::MeshData {
+        name: "part:empty".into(),
+        material_slot: "body".into(),
+        ..regia_viewer_pack::MeshData::default()
+    });
+    let mesh = regia_viewer_pack::mesh::encode(&meshes).expect("encode");
+    let mut manifest = package.manifest;
+    std::fs::create_dir_all(to).expect("dir");
+    for file in &mut manifest.files {
+        if file.path == regia_viewer_pack::MESH_FILE {
+            file.bytes = mesh.len() as u64;
+            file.blake3 = regia_viewer_pack::blake3_hex(&mesh);
+            std::fs::write(to.join(&file.path), &mesh).expect("write");
+        } else {
+            let copy = to.join(&file.path);
+            std::fs::create_dir_all(copy.parent().expect("parent")).expect("dir");
+            std::fs::copy(from.join(&file.path), copy).expect("copy");
+        }
+    }
+    manifest.doc["files"] = serde_json::to_value(&manifest.files).expect("files");
+    manifest.doc["package_hash"] = regia_viewer_pack::package_hash(&manifest.files).into();
+    std::fs::write(
+        to.join(regia_viewer_pack::MANIFEST_FILE),
+        regia_viewer_pack::canonical_json(&manifest.doc),
+    )
+    .expect("write");
+}
+
+/// Runs one `flow` of the smoke page with software WebGPU (what a flow checks is the same on every backend).
+fn flow_browser(flow: &str) {
+    let required = std::env::var("REGIA_JW_REQUIRE_BROWSER").as_deref() == Ok("1");
+    let (Some(dist), Some(chrome)) = (
+        std::env::var("REGIA_WEB_DIST").ok().map(PathBuf::from),
+        find_chrome(),
+    ) else {
+        assert!(!required, "{flow}: requires browser and wasm build");
+        return;
+    };
+    let (site, port, product, root) = stand_up_site(dist);
+    write_refused_package(&site.packages.join(&product), &site.packages.join("refused"));
+    let query = format!(
+        "smoke.html?backend=webgpu&flow={flow}&product=/packages/{product}/&refused=/packages/refused/"
+    );
+    let flags = [
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
+        "--enable-unsafe-webgpu",
+        "--use-webgpu-adapter=swiftshader",
+        "--enable-features=Vulkan,WebGPU",
+        "--ignore-gpu-blocklist",
+    ];
+    let results = run_browser(&chrome, &site, port, &query, &flags);
+    assert_all(flow, &results);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// An open whose package fails to load after a later `open()` or `destroy()` says that it was replaced or
+/// that the player is gone, not that its package is missing, and leaves the shown product without an overlay.
+#[test]
+fn viewer_late_open_failure_is_superseded_or_destroyed() {
+    flow_browser("late_opens");
+}
+
+/// One failure is one `error` event, and a destroyed player sends none.
+#[test]
+fn viewer_failure_is_reported_once() {
+    flow_browser("error_events");
+}
+
+/// A press whose release never came does not turn a later hover into a drag.
+#[test]
+fn viewer_lost_pointer_release_does_not_stick() {
+    flow_browser("lost_releases");
+}
+
 fn overlay_browser(damaged: bool, disabled: bool, translated: bool) {
     let required = std::env::var("REGIA_JW_REQUIRE_BROWSER").as_deref() == Ok("1");
     let (Some(dist), Some(chrome)) = (

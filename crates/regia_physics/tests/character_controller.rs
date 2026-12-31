@@ -11,9 +11,10 @@ use std::time::Duration;
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
+use regia_physics::character::move_character_unpushed;
 use regia_physics::{
-    BodyKind, CharacterBody, CharacterMove, Collider, ColliderShape, PhysicsPlugin, PhysicsWorld, RigidBody,
-    Velocity, move_character,
+    BodyHandle, BodyKind, CharacterBody, CharacterMove, Collider, ColliderShape, PhysicsPlugin, PhysicsWorld,
+    RigidBody, Velocity, move_character,
 };
 use regia_scene::Transform;
 
@@ -128,6 +129,51 @@ fn free_fall_is_not_grounded() {
     assert!(result.hits.is_empty());
     assert!(
         (result.translation.y + 0.1).abs() < 1.0e-4,
+        "{:?}",
+        result.translation
+    );
+}
+
+#[test]
+fn a_falling_character_is_not_snapped_to_a_floor_below_it() {
+    let mut app = physics_app();
+    ground(&mut app);
+    settle(&mut app);
+
+    // The floor is nearer than the snap distance, but the character does not stand on it yet.
+    let result = step_character(
+        &mut app,
+        Vec3::new(0.0, REST_Y + 0.3, 0.0),
+        Vec3::new(0.02, -0.01, 0.0),
+        0.3,
+        0.5,
+    );
+    assert!(!result.grounded, "0.3 m above the floor is not on it");
+    assert_eq!(result.ground_entity, Entity::PLACEHOLDER);
+    assert!(
+        (result.translation - Vec3::new(0.02, -0.01, 0.0)).length() < 1.0e-4,
+        "{:?}",
+        result.translation
+    );
+}
+
+#[test]
+fn a_character_just_above_the_floor_is_snapped_down_to_it() {
+    let mut app = physics_app();
+    let floor = ground(&mut app);
+    settle(&mut app);
+
+    let result = step_character(
+        &mut app,
+        Vec3::new(0.0, REST_Y + 0.04, 0.0),
+        Vec3::new(0.02, -0.01, 0.0),
+        0.3,
+        0.5,
+    );
+    assert!(result.grounded, "4 cm above the floor counts as standing on it");
+    assert_eq!(result.ground_entity, floor);
+    assert!(
+        (result.translation.y + 0.04).abs() < 2.0e-3,
         "{:?}",
         result.translation
     );
@@ -282,6 +328,69 @@ fn walking_into_a_dynamic_box_pushes_it() {
     );
 }
 
+/// The speed along +x a crate leaves with after one move into it that must not push the crate itself
+/// (`listed`) or some other body, and the move.
+fn unpushed_move_into_a_crate(listed: bool) -> (f32, CharacterMove, Entity) {
+    let mut app = physics_app();
+    ground(&mut app);
+    let mut spawn = |at: Vec3| {
+        app.world_mut()
+            .spawn((
+                Transform::from_translation(at),
+                RigidBody::dynamic(),
+                Collider {
+                    shape: ColliderShape::Box {
+                        half_extents: Vec3::splat(0.5),
+                    },
+                    friction: 0.0,
+                    ..Collider::default()
+                },
+                Velocity::default(),
+            ))
+            .id()
+    };
+    let crate_e = spawn(Vec3::new(0.9, 0.5, 0.0));
+    let other = spawn(Vec3::new(0.0, 0.5, 8.0));
+    settle(&mut app);
+    let skipped = *app
+        .world()
+        .get::<BodyHandle>(if listed { crate_e } else { other })
+        .expect("the crates have bodies");
+    let moved = move_character_unpushed(
+        &mut app.world_mut().resource_mut::<PhysicsWorld>(),
+        &CharacterBody::default(),
+        RADIUS,
+        HALF_HEIGHT,
+        (Vec3::new(0.0, REST_Y, 0.0), Quat::IDENTITY),
+        Vec3::new(0.3, 0.0, 0.0),
+        50.0_f32.to_radians(),
+        0.0,
+        0.0,
+        None,
+        DT,
+        DT,
+        false,
+        &[skipped],
+    );
+    app.update();
+    let speed = app.world().get::<Velocity>(crate_e).map_or(0.0, |v| v.linear.x);
+    (speed, moved, crate_e)
+}
+
+/// A body listed as unpushed still blocks the character and is reported, but gets no impulse; a
+/// body that is not listed is pushed as usual.
+#[test]
+fn an_unpushed_body_blocks_without_being_pushed() {
+    let (speed, moved, crate_e) = unpushed_move_into_a_crate(true);
+    assert!(moved.hits.contains(&crate_e), "the crate is among the hits");
+    assert!(moved.translation.x < 0.3, "the crate blocks part of the move");
+    assert!(speed.abs() < 1e-3, "the listed crate stays: {speed} m/s");
+
+    let (speed, moved, crate_e) = unpushed_move_into_a_crate(false);
+    assert!(moved.hits.contains(&crate_e), "the crate is among the hits");
+    assert!(speed > 0.1, "the other crate is pushed: {speed} m/s");
+}
+
 /// The platform velocity at the character turns about the platform's
 /// center of mass (rapier's `linvel` is the center-of-mass velocity), not about the body origin.
 /// A kinematic platform whose collider sits 1 m off its origin, its center of mass sliding at
@@ -290,7 +399,6 @@ fn walking_into_a_dynamic_box_pushes_it() {
 /// (0.5, 0, 0).
 #[test]
 fn a_spinning_platform_carries_the_character_about_its_center_of_mass() {
-    use regia_physics::RigidBodyHandle;
     let mut app = physics_app();
     let platform = app
         .world_mut()
@@ -308,24 +416,26 @@ fn a_spinning_platform_carries_the_character_about_its_center_of_mass() {
         ))
         .id();
     settle(&mut app);
-    let handle = app
-        .world()
-        .get::<RigidBodyHandle>(platform)
-        .expect("platform body")
-        .to_handle();
+    let handle = *app.world().get::<BodyHandle>(platform).expect("platform body");
     {
         let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
-        let body = physics.bodies.get_mut(handle).expect("platform body");
-        let com = body.center_of_mass();
+        let com = physics
+            .body_snapshot(handle)
+            .expect("platform body")
+            .center_of_mass;
         assert!(
             (com.x - 1.0).abs() < 1.0e-4 && com.z.abs() < 1.0e-4,
             "the platform's center of mass sits under its collider: {com:?}"
         );
         // Velocity-based for the test so the velocities can be set directly (a position-based
-        // kinematic body ignores `set_linvel`); rapier stores the center-of-mass velocity either way.
-        body.set_body_type(rapier3d::dynamics::RigidBodyType::KinematicVelocityBased, false);
-        body.set_linvel(rapier3d::math::Vector::new(0.5, 0.0, 0.0), false);
-        body.set_angvel(rapier3d::math::Vector::new(0.0, 1.0, 0.0), false);
+        // kinematic body ignores `set_body_linear_velocity`); the solver stores center-of-mass
+        // velocity either way.
+        assert!(physics.set_body_velocity_kinematic(
+            handle,
+            Vec3::new(0.5, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            false,
+        ));
     }
     let result = step_character(&mut app, Vec3::new(0.0, REST_Y, 0.0), Vec3::ZERO, 0.3, 0.2);
     assert_eq!(result.ground_entity, platform);
@@ -359,18 +469,13 @@ fn a_rotating_platform_carries_the_character_about_the_center_of_mass() {
         .id();
     settle(&mut app);
 
-    let handle = app
-        .world()
-        .get::<regia_physics::RigidBodyHandle>(platform)
-        .expect("body")
-        .to_handle();
+    let handle = *app.world().get::<BodyHandle>(platform).expect("body");
     {
         let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
-        let body = physics.bodies.get_mut(handle).expect("rapier body");
-        let com = regia_physics::convert::from_rapier_vec3(body.center_of_mass());
+        let com = physics.body_snapshot(handle).expect("body").center_of_mass;
         assert!((com - Vec3::X).length() < 1.0e-3, "center of mass {com:?}");
-        body.set_linvel(regia_physics::convert::to_rapier_vec3(Vec3::ZERO), true);
-        body.set_angvel(regia_physics::convert::to_rapier_vec3(Vec3::Y), true);
+        physics.set_body_linear_velocity(handle, Vec3::ZERO, true);
+        physics.set_body_angular_velocity(handle, Vec3::Y, true);
     }
 
     let pos = Vec3::new(1.0, 0.5 + HALF_HEIGHT + RADIUS + 0.02, 0.0);

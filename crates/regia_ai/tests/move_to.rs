@@ -677,3 +677,37 @@ fn the_plugin_registers_the_palette_leaf_and_the_navmesh_provider() {
     assert_eq!(status, BtStatus::Failure);
     assert_eq!(bb_string(&app, agent, "move_to_error"), "no_target");
 }
+
+/// Answers nobody polls do not pile up: past a floor, one that waited 600 ticks is dropped. A few
+/// old answers stay, so an agent parked for a while still gets its route.
+#[test]
+fn det_grid_drops_answers_nobody_polls() {
+    const REQUESTS: usize = 1_100;
+    let world = World::new();
+    let spec = PathAgentSpec::default();
+    let mut provider = DetGridProvider::new(walled_grid()).with_tick_budget(1);
+    let (from, to) = (Vec3::new(-60.0, 0.0, 0.0), Vec3::new(-55.0, 0.0, 0.0));
+    assert!(matches!(
+        provider.plan(&world, from, to, &spec),
+        PathRequestOutcome::Ready(_)
+    ));
+    let tickets: Vec<_> = (0..REQUESTS)
+        .map(|_| match provider.plan(&world, from, to, &spec) {
+            PathRequestOutcome::Pending(ticket) => ticket,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    for _ in 0..REQUESTS + 700 {
+        provider.begin_tick();
+    }
+    assert_eq!(provider.queued(), 0);
+    let ready = tickets
+        .iter()
+        .filter(|t| matches!(provider.poll(&world, **t), PathRequestOutcome::Ready(_)))
+        .count();
+    assert_eq!(ready, 1_024);
+    assert_eq!(
+        provider.poll(&world, tickets[0]),
+        PathRequestOutcome::Failed(PathFailure::UnknownTicket)
+    );
+}

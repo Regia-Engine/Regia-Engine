@@ -13,6 +13,11 @@
 //!   (`selection_changed`) and play-in-editor (`play_started`, `play_stopped`). The comparison
 //!   runs before every emitted event, before every poll and once a frame, so a save that follows an
 //!   open in the same frame still comes after its `level_opened`;
+//! - edits on the undo history (`properties_changed`, ADR-16856): what was edited since the last
+//!   event, one event per origin (the user and agents together, and each extension). A drag, a
+//!   scrub or a slider makes no event while the pointer is held and one when it is released. An
+//!   edit an extension's own code made is not handed to that extension's handlers; everyone else
+//!   gets it. A preview that is never pushed on the history is not an edit;
 //! - operations emit where they finish: a level save from File ▸ Save, Save all or the agent
 //!   (`level_saved`, `crate::level_io::save_level_and_terrain` and `save_level_document`; autosave
 //!   copies are not saves), an import (`asset_imported`, one per created file, from the background
@@ -48,6 +53,8 @@ use regia_scene::prelude::LevelId;
 use serde_json::{Value, json};
 
 use super::context::EditorExtensions;
+use super::origin::with_extension;
+use crate::command::{CommandTouch, UndoStack};
 
 /// How many records an agent subscription keeps before the oldest go.
 pub const SUBSCRIPTION_CAPACITY: usize = 1024;
@@ -111,6 +118,16 @@ pub enum EditorEvent {
     },
     /// The play-in-editor session ended.
     PlayStopped,
+    /// Edits, an undo or a redo changed the level or an asset, and no pointer drag is going on.
+    PropertiesChanged {
+        /// The extension whose code made the edits (its own handlers do not get the event), `None`
+        /// for the user and agents.
+        extension: Option<String>,
+        /// What was edited, each target once, in the order of the first edit.
+        edits: Vec<CommandTouch>,
+        /// Whether more was edited than `edits` lists: read everything again.
+        truncated: bool,
+    },
 }
 
 /// The kind of an [`EditorEvent`], what handlers and subscriptions filter on.
@@ -136,11 +153,13 @@ pub enum EditorEventKind {
     PlayStarted,
     /// [`EditorEvent::PlayStopped`].
     PlayStopped,
+    /// [`EditorEvent::PropertiesChanged`].
+    PropertiesChanged,
 }
 
 impl EditorEventKind {
     /// Every kind, in the order the book lists them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::LevelOpened,
         Self::LevelSaved,
         Self::LevelClosed,
@@ -151,6 +170,7 @@ impl EditorEventKind {
         Self::SelectionChanged,
         Self::PlayStarted,
         Self::PlayStopped,
+        Self::PropertiesChanged,
     ];
 
     /// The lowercase name the agent surface uses.
@@ -167,6 +187,7 @@ impl EditorEventKind {
             Self::SelectionChanged => "selection_changed",
             Self::PlayStarted => "play_started",
             Self::PlayStopped => "play_stopped",
+            Self::PropertiesChanged => "properties_changed",
         }
     }
 
@@ -192,6 +213,7 @@ impl EditorEvent {
             Self::SelectionChanged { .. } => EditorEventKind::SelectionChanged,
             Self::PlayStarted { .. } => EditorEventKind::PlayStarted,
             Self::PlayStopped => EditorEventKind::PlayStopped,
+            Self::PropertiesChanged { .. } => EditorEventKind::PropertiesChanged,
         }
     }
 
@@ -210,6 +232,19 @@ impl EditorEvent {
             }
             Self::PlayStarted { kind } => json!({ "kind": kind }),
             Self::PlayStopped => json!({}),
+            Self::PropertiesChanged {
+                extension,
+                edits,
+                truncated,
+            } => json!({ "extension": extension, "edits": edits, "truncated": truncated }),
+        }
+    }
+
+    /// The extension that caused the event and is not told of it.
+    fn origin(&self) -> Option<&str> {
+        match self {
+            Self::PropertiesChanged { extension, .. } => extension.as_deref(),
+            _ => None,
         }
     }
 }
@@ -498,8 +533,18 @@ pub fn push_imported<S: AsRef<str>>(inbox: &ImportInbox, paths: &[S]) {
     }
 }
 
-/// Compares the open level, the selection and play state with what the bus saw last and emits
-/// what changed; also emits the paths import workers created since the last call. Cheap: a few
+/// Whether the undo history holds edits to report now: none while the pointer is held, so a drag is
+/// one event when it settles.
+fn edits_settled(world: &World) -> bool {
+    world
+        .get_resource::<UndoStack>()
+        .is_some_and(UndoStack::has_changes)
+        && !crate::command::pointer_held(world)
+}
+
+/// Emits one [`EditorEvent::PropertiesChanged`] per origin of the settled edits, then compares the
+/// open level, the selection and play state with what the bus saw last and emits what changed; also
+/// emits the paths import workers created since the last call. Cheap: a few
 /// resource reads and one selection comparison; unchanged state allocates nothing.
 pub fn observe(world: &mut World) {
     if let Some(bus) = world.get_resource::<EditorEventBus>() {
@@ -523,6 +568,7 @@ pub fn observe(world: &mut World) {
         if same_level
             && same_selection
             && same_play
+            && !edits_settled(world)
             && bus.imports.lock().map(|inbox| inbox.is_empty()).unwrap_or(true)
         {
             return;
@@ -542,7 +588,22 @@ pub fn observe(world: &mut World) {
     let play = world
         .get_resource::<crate::pie::PieStatus>()
         .and_then(|status| status.kind.map(|kind| kind.as_str().to_owned()));
+    let edits = if edits_settled(world) {
+        world
+            .get_resource_mut::<UndoStack>()
+            .map(|mut stack| stack.bypass_change_detection().take_changes())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut bus = world.get_resource_or_insert_with(EditorEventBus::default);
+    for note in edits {
+        bus.push(EditorEvent::PropertiesChanged {
+            extension: note.origin.as_deref().map(str::to_owned),
+            edits: note.touches,
+            truncated: note.truncated,
+        });
+    }
     let imported: Vec<String> = bus
         .imports
         .lock()
@@ -620,7 +681,8 @@ pub fn startup_entries(world: &World) -> Vec<(String, StartupDesc)> {
 const DISPATCH_BUDGET: usize = 4096;
 
 /// Once a frame: [`observe`], the startup entries when a project opened since the last run, then
-/// every waiting record to the extension handlers that take its kind.
+/// every waiting record to the extension handlers that take its kind, except the handlers of the
+/// extension that made the edit it reports.
 pub fn dispatch(world: &mut World) {
     observe(world);
     run_startup(world);
@@ -646,10 +708,15 @@ pub fn dispatch(world: &mut World) {
             break;
         };
         let kind = record.event.kind();
-        for (_, handler) in handlers.iter().filter(|(_, handler)| handler.takes(kind)) {
+        for (owner, handler) in handlers
+            .iter()
+            .filter(|(owner, handler)| handler.takes(kind) && record.event.origin() != Some(owner.as_str()))
+        {
             let run = Arc::clone(&handler.run);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(world, &record)))
-                .unwrap_or_else(|_| Err("the handler panicked".to_owned()));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_extension(world, owner, |world| run(world, &record))
+            }))
+            .unwrap_or_else(|_| Err("the handler panicked".to_owned()));
             if let Err(message) = result {
                 tracing::warn!(target: "regia_editor", "event handler {} on {}: {message}", handler.id, kind.name());
                 let mut bus = world.get_resource_or_insert_with(EditorEventBus::default);
@@ -693,8 +760,10 @@ fn run_startup(world: &mut World) {
     let _span = tracing::info_span!("editor_startup_entries").entered();
     for (owner, entry) in entries {
         let run = Arc::clone(&entry.run);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(world)))
-            .unwrap_or_else(|_| Err("the startup entry panicked".to_owned()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_extension(world, &owner, |world| run(world))
+        }))
+        .unwrap_or_else(|_| Err("the startup entry panicked".to_owned()));
         match &result {
             Ok(status) => tracing::info!(target: "regia_editor", "startup {}: {status}", entry.id),
             Err(message) => tracing::warn!(target: "regia_editor", "startup {}: {message}", entry.id),
@@ -858,12 +927,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.events_subscribe",
                 tool: "editor_events_subscribe",
-                description: "Opens a subscription to editor events (level opened, saved, closed; asset imported, saved, moved, deleted; selection changed; play started, stopped). It gets every event from now on, once each and in order; read them with editor.events_poll. Errors: events_bad_kind.",
+                description: "Opens a subscription to editor events (level opened, saved, closed; asset imported, saved, moved, deleted; selection changed; play started, stopped; properties changed, once after a drag settles). It gets every event from now on, once each and in order; read them with editor.events_poll. Errors: events_bad_kind.",
                 params: &[ParamSchema {
                     name: "kinds",
                     kind: "array",
                     required: false,
-                    description: "Event kinds to keep (level_opened, level_saved, level_closed, asset_imported, asset_saved, asset_moved, asset_deleted, selection_changed, play_started, play_stopped); default: every kind.",
+                    description: "Event kinds to keep (level_opened, level_saved, level_closed, asset_imported, asset_saved, asset_moved, asset_deleted, selection_changed, play_started, play_stopped, properties_changed); default: every kind.",
                 }],
                 result: "{ subscription, kinds: [string] }",
                 mutating: false,
@@ -875,7 +944,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.events_poll",
                 tool: "editor_events_poll",
-                description: "Takes the waiting events of a subscription, oldest first, each { seq, kind, data } (data: path; from and to for asset_moved; entities for selection_changed; kind for play_started). A taken event is not answered again; dropped counts events lost because the subscription held 1024 unread. Errors: events_subscription_not_found.",
+                description: "Takes the waiting events of a subscription, oldest first, each { seq, kind, data } (data: path; from and to for asset_moved; entities for selection_changed; kind for play_started; extension, edits: [{ document, entity, guid, asset, property }] and truncated for properties_changed). A taken event is not answered again; dropped counts events lost because the subscription held 1024 unread. Errors: events_subscription_not_found.",
                 params: &[
                     ParamSchema {
                         name: "subscription",

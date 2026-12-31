@@ -73,6 +73,7 @@ pub(super) fn rich_scene() -> GlbScene {
                     }],
                     custom_vec3: vec![("_AO".into(), vec![[0.1, 0.2, 0.3]; 4])],
                     custom_vec4: vec![("_TINT".into(), vec![[0.1, 0.2, 0.3, 0.4]; 4])],
+                    custom_scalar: Vec::new(),
                 }],
                 extras: Map::new(),
             },
@@ -176,5 +177,45 @@ pub(super) fn rich_scene() -> GlbScene {
                 },
             ],
         }],
+    }
+}
+
+/// Two upward quads side by side with a `_DEFORM` attribute (ADR-15400) when `weights` is given:
+/// vertices 0..4 are the left quad, 4..8 the right one. The quads share an edge whose two corners
+/// are duplicated with the same position, normal and UV (vertices 1/4 and 2/7), so only the weight
+/// tells them apart.
+pub(crate) fn deform_scene(weights: Option<GlbScalar>) -> GlbScene {
+    let positions = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [2.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+    ];
+    let uvs = positions.iter().map(|p| [p[0] * 0.5, p[2]]).collect();
+    GlbScene {
+        generator: "pin".into(),
+        nodes: vec![GlbNode {
+            name: "Panel".into(),
+            mesh: Some(0),
+            ..GlbNode::default()
+        }],
+        roots: vec![0],
+        meshes: vec![GlbMesh {
+            name: "Panel".into(),
+            primitives: vec![GlbPrimitive {
+                normals: vec![[0.0, 1.0, 0.0]; positions.len()],
+                positions,
+                uvs: vec![uvs],
+                indices: vec![0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6],
+                custom_scalar: weights.map(|w| ("_DEFORM".to_string(), w)).into_iter().collect(),
+                ..GlbPrimitive::default()
+            }],
+            ..GlbMesh::default()
+        }],
+        ..GlbScene::default()
     }
 }

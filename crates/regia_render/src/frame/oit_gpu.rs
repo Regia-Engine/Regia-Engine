@@ -28,27 +28,27 @@ use crate::oit::{ACCUM_FORMAT, OitStats, REACTIVE_FORMAT, REVEALAGE_FORMAT};
 use crate::oit_moments::{MOMENTS_FORMAT, OPTICAL_DEPTH_FORMAT, SHADE_FORMAT};
 use crate::pipeline_warm::DeferredPipeline;
 
-/// The accumulation pipeline's key: the cull mode, the forward module and its per-frame blocks
-/// (ADR-10861).
-type ColorKey = (bool, bool, crate::ForwardExtras);
+/// The accumulation pipeline's key: the cull mode, the forward module, its per-frame blocks
+/// (ADR-10861) and the latched BRDF model tag.
+type ColorKey = (bool, bool, crate::ForwardExtras, u8);
 
 /// The layout and pipelines (kept in [`super::Pipes`], so a renderer that adopts warmed pipelines
 /// adopts these too).
 #[derive(Default)]
 pub(super) struct OitPipes {
-    /// `(sun_rt, per-frame blocks)` → the module, composed by the first variant built.
-    modules: HashMap<(bool, crate::ForwardExtras), Arc<OnceLock<wgpu::ShaderModule>>>,
+    /// `(sun_rt, per-frame blocks, BRDF model tag)` → the module, composed by the first variant built.
+    modules: HashMap<(bool, crate::ForwardExtras, u8), Arc<OnceLock<wgpu::ShaderModule>>>,
     sets: HashMap<ColorKey, DeferredPipeline<wgpu::RenderPipeline>>,
     composite_bgl: Option<wgpu::BindGroupLayout>,
     composite_layout: Option<wgpu::PipelineLayout>,
     composite_module: Option<Arc<OnceLock<wgpu::ShaderModule>>>,
     composite: HashMap<wgpu::TextureFormat, DeferredPipeline<wgpu::RenderPipeline>>,
-    /// Moments mode (ADR-10993): `sun_rt` → the `OIT_MOMENTS` forward module.
-    moments_modules: HashMap<bool, Arc<OnceLock<wgpu::ShaderModule>>>,
-    /// The moments and the shading pipelines per (cull mode, `sun_rt`). The moments module is
-    /// unkeyed (`forward_variants::settle_defs` picks its blocks): no Adreno size is measured for
-    /// it, so it does not compose the OIT family's per-frame set.
-    moments_sets: HashMap<(bool, bool), [DeferredPipeline<wgpu::RenderPipeline>; 2]>,
+    /// Moments mode (ADR-10993): `(sun_rt, BRDF model tag)` → the `OIT_MOMENTS` forward module.
+    moments_modules: HashMap<(bool, u8), Arc<OnceLock<wgpu::ShaderModule>>>,
+    /// The moments and the shading pipelines per (cull mode, `sun_rt`, BRDF model tag). The
+    /// moments module does not compose the OIT family's per-frame set (`forward_variants::settle_defs`
+    /// picks its blocks; no Adreno size is measured for it).
+    moments_sets: HashMap<(bool, bool, u8), [DeferredPipeline<wgpu::RenderPipeline>; 2]>,
     /// Group 3 of the shading pass and group 1 of the composite: the moments and the optical depth.
     moments_read_bgl: Option<wgpu::BindGroupLayout>,
     /// Group 2 of the composite: the weighted light, the share taken and the additive light.
@@ -95,14 +95,15 @@ impl OitPipes {
     ) -> DeferredPipeline<wgpu::RenderPipeline> {
         // The frame's per-frame blocks as the OIT family fits them (ADR-10861).
         let extras = crate::family_extras(key.extras, crate::ForwardFamily::Oit).0;
-        let color_key = (key.double_sided, key.sun_rt, extras);
+        let tag = crate::brdf_energy::module_cache_tag(key.brdf);
+        let color_key = (key.double_sided, key.sun_rt, extras, tag);
         if let Some(set) = self.sets.get(&color_key) {
             return set.clone();
         }
-        let module = self.modules.entry((key.sun_rt, extras)).or_default().clone();
+        let module = self.modules.entry((key.sun_rt, extras, tag)).or_default().clone();
         let (device, layout) = (wgpu::Device::clone(d), layout.clone());
         let set = DeferredPipeline::new("lab oit", move || {
-            let module = module.get_or_init(|| compile(&device, key.sun_rt, extras));
+            let module = module.get_or_init(|| compile(&device, key.sun_rt, extras, key.brdf));
             color_pipeline(&device, &layout, module, key.double_sided)
         });
         self.sets.insert(color_key, set.clone());
@@ -194,7 +195,8 @@ impl OitPipes {
         groups: [&wgpu::BindGroupLayout; 3],
         key: PipelineKey,
     ) -> [DeferredPipeline<wgpu::RenderPipeline>; 2] {
-        let color_key = (key.double_sided, key.sun_rt);
+        let tag = crate::brdf_energy::module_cache_tag(key.brdf);
+        let color_key = (key.double_sided, key.sun_rt, tag);
         if let Some(set) = self.moments_sets.get(&color_key) {
             return set.clone();
         }
@@ -214,11 +216,11 @@ impl OitPipes {
                 })
             })
             .clone();
-        let module = self.moments_modules.entry(key.sun_rt).or_default().clone();
+        let module = self.moments_modules.entry((key.sun_rt, tag)).or_default().clone();
         let accumulate = {
             let (device, layout, module) = (wgpu::Device::clone(d), forward_layout.clone(), module.clone());
             DeferredPipeline::new("lab oit moments", move || {
-                let module = module.get_or_init(|| compile_moments(&device, key.sun_rt));
+                let module = module.get_or_init(|| compile_moments(&device, key.sun_rt, key.brdf));
                 forward_oit_pipeline(
                     &device,
                     &layout,
@@ -231,7 +233,7 @@ impl OitPipes {
         let shade = {
             let device = wgpu::Device::clone(d);
             DeferredPipeline::new("lab oit moments shade", move || {
-                let module = module.get_or_init(|| compile_moments(&device, key.sun_rt));
+                let module = module.get_or_init(|| compile_moments(&device, key.sun_rt, key.brdf));
                 forward_oit_pipeline(
                     &device,
                     &shade_layout,
@@ -334,21 +336,23 @@ const ADD: wgpu::BlendState = wgpu::BlendState {
 };
 
 /// The `OIT_MOMENTS` forward module (alpha test compiled in, like the weighted variant).
-fn compile_moments(d: &wgpu::Device, sun_rt: bool) -> wgpu::ShaderModule {
-    let mut defs = HashMap::new();
-    defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("OIT_MOMENTS".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-    super::add_sun_rt_def(&mut defs, sun_rt);
-    // A fixed define set that `shader_check` validates: a failure here is a build defect.
-    shader_module(
-        d,
-        "lab_forward_oit_moments",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        defs,
-    )
-    .expect("OIT moments forward variant")
+fn compile_moments(d: &wgpu::Device, sun_rt: bool, brdf: crate::BrdfEnergy) -> wgpu::ShaderModule {
+    crate::brdf_energy::compose_with_model(brdf, || {
+        let mut defs = HashMap::new();
+        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("OIT_MOMENTS".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+        super::add_sun_rt_def(&mut defs, sun_rt);
+        // A fixed define set that `shader_check` validates: a failure here is a build defect.
+        shader_module(
+            d,
+            "lab_forward_oit_moments",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )
+        .expect("OIT moments forward variant")
+    })
 }
 
 fn moments_composite_pipeline(
@@ -417,23 +421,30 @@ fn moments_composite_pipeline(
 
 /// The `OIT` forward module (alpha test compiled in, like the CPU-path forward module). The target
 /// is always linear HDR. With the per-frame blocks `extras` (ADR-10861).
-fn compile(d: &wgpu::Device, sun_rt: bool, extras: crate::ForwardExtras) -> wgpu::ShaderModule {
-    let mut defs = HashMap::new();
-    defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("OIT".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-    super::add_sun_rt_def(&mut defs, sun_rt);
-    crate::forward_variants::add_extras_defs(&mut defs, extras);
-    // The engine's own shader with a fixed define set: `shader_check` validates this combination,
-    // so a failure here is a build defect, as for the other forward variants.
-    shader_module(
-        d,
-        "lab_forward_oit",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        defs,
-    )
-    .expect("OIT forward variant")
+fn compile(
+    d: &wgpu::Device,
+    sun_rt: bool,
+    extras: crate::ForwardExtras,
+    brdf: crate::BrdfEnergy,
+) -> wgpu::ShaderModule {
+    crate::brdf_energy::compose_with_model(brdf, || {
+        let mut defs = HashMap::new();
+        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("OIT".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+        super::add_sun_rt_def(&mut defs, sun_rt);
+        crate::forward_variants::add_extras_defs(&mut defs, extras);
+        // The engine's own shader with a fixed define set: `shader_check` validates this combination,
+        // so a failure here is a build defect, as for the other forward variants.
+        shader_module(
+            d,
+            "lab_forward_oit",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )
+        .expect("OIT forward variant")
+    })
 }
 
 fn color_pipeline(
@@ -552,9 +563,9 @@ fn composite_pipeline(
 }
 
 /// Whether a blended draw can go through the accumulation pass. The rest keep the sorted run: a
-/// transmissive surface multiplies what is behind it, a mask or a film binds its own group 3,
-/// an x-ray override draws through depth, additive light has no coverage to weigh, and a hair
-/// card stays in the sorted blend.
+/// transmissive surface multiplies what is behind it, a mask, a film or weathering binds its own
+/// group 3, an x-ray override draws through depth, additive light has no coverage to weigh, and a
+/// hair card stays in the sorted blend.
 fn takes_oit(draw: &Draw) -> bool {
     matches!(draw.alpha_mode, ALPHA_BLEND | ALPHA_PREMULTIPLIED)
         && !draw.transmissive
@@ -562,6 +573,7 @@ fn takes_oit(draw: &Draw) -> bool {
         && !draw.xray
         && !draw.mask
         && !draw.film
+        && !draw.weathering
         && !draw.hair
 }
 
@@ -577,6 +589,7 @@ fn takes_moments(draw: &Draw) -> bool {
         && !draw.xray
         && !draw.mask
         && !draw.film
+        && !draw.weathering
         && !draw.hair
         && draw.graph.is_none()
 }
@@ -1537,19 +1550,22 @@ pub(super) fn record_oit(
     }
 }
 
-/// The render pass the forward pass's blended run goes on in after the composite. Depth is read-only:
-/// nothing blended writes it.
+/// The render pass the forward pass's blended run goes on in after a mid-pass handoff.
+/// When `store_depth` is `true`, the pass keeps the forward pass's depth load/store attachment
+/// (for example after `before_blended`); otherwise depth is read-only.
 pub(super) fn begin_blended_run<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     color: &wgpu::TextureView,
     depth: &wgpu::TextureView,
+    resolve: Option<&wgpu::TextureView>,
+    store_depth: bool,
 ) -> wgpu::RenderPass<'e> {
     encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("forward blended"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: color,
             depth_slice: None,
-            resolve_target: None,
+            resolve_target: resolve,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Load,
                 store: wgpu::StoreOp::Store,
@@ -1557,7 +1573,10 @@ pub(super) fn begin_blended_run<'e>(
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth,
-            depth_ops: None,
+            depth_ops: store_depth.then_some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            }),
             stencil_ops: None,
         }),
         timestamp_writes: None,
@@ -1615,6 +1634,7 @@ impl FrameRenderer {
                 studio_off: false,
                 restir_di: false,
                 extras,
+                brdf: crate::brdf_energy::stamp_brdf(),
             };
             let set = pipes.oit.set(d, &layout, key);
             let composite = pipes.oit.composite(d, target.format);

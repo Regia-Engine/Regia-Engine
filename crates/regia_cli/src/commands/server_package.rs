@@ -11,21 +11,23 @@
 //!     assets/                raw gameplay data (levels, prefabs, tables), read through `assets://`
 //!     server.toml  bans.ron  README-server.txt  tier.ron
 //!     regia-lobby-hub(.exe)  hub.toml   the lobby hub (NL-06, ADR-8891)
+//!     regia-relay(.exe)  regia-relay.toml   the standalone relay, with `--with-relay` (ADR-16839)
 //!     deploy/regia-server.service
 //!     deploy/regia-hub.service
+//!     deploy/regia-relay.service            with `--with-relay`
 //! ```
 //!
-//! Every unit under `deploy/` starts a binary the package ships (KI-NT-043, ADR-8891). The relay
-//! runs inside the lobby hub process when `hub.toml` sets `relay.enabled` (NL-11, ADR-10397), so
-//! the hub unit starts it and there is no separate relay unit.
+//! Every unit under `deploy/` starts a binary the package ships (KI-NT-043, ADR-8891). The lobby
+//! hub also runs a relay in its own process when `hub.toml` sets `relay.enabled` (NL-11,
+//! ADR-10397); the standalone relay is for an operator who wants one without a hub.
 //!
 //! and archived as `<slug>-server-linux.tar.gz` or `<slug>-server-windows.zip`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
+use regia_cli::relay_loop::{RELAY_CONFIG_FILE, SAMPLE_RELAY_TOML};
 use regia_net::server_host::config::DEFAULT_SERVER_TOML;
 use regia_net::session::BanList;
 
@@ -106,7 +108,7 @@ fn check_graph(
     resolved: &ResolvedProfile,
     target: Option<&str>,
 ) -> Result<()> {
-    let mut cmd = Command::new("cargo");
+    let mut cmd = regia_core::program::command("cargo");
     cmd.args(["tree", "-e", "normal", "--prefix", "none", "-p", package]);
     if let Some(triple) = target {
         cmd.args(["--target", triple]);
@@ -255,35 +257,100 @@ any project. The hex public key is what a game ships; it is not a secret. Overla
 does not hold ends the link with hub_key_mismatch and gets no session.
 ";
 
-/// Copies `binary` into `staging` under its own file name, writes `hub.toml` atomically, and
-/// appends the lobby-hub section of `README-server.txt` when that section is not already there.
-///
-/// # Errors
-///
-/// The binary could not be copied, or a staged file could not be written.
-pub fn stage_lobby_hub_into(staging: &Path, binary: &Path) -> Result<()> {
+/// The README section `--with-relay` appends. One heading, as for the hub.
+const RELAY_README: &str = "
+Standalone relay
+================================================================
+
+This package also contains regia-relay and regia-relay.toml. Players whose routers refuse a
+direct link reach their host through it. It needs no lobby hub and no game files.
+
+    ./regia-relay --config regia-relay.toml
+    ./regia-relay --config regia-relay.toml --bind 0.0.0.0:7813 --status-every 60 --status-json
+
+regia-relay.toml has the [relay] section of hub.toml: bind, port, allocation_cap and
+per_address_per_sec. The sample listens on UDP 7813, because the relay inside regia-lobby-hub
+uses 7812. Run one of the two, or both on their own ports. regia upgrade-project rewrites an older
+file to the current version.
+
+Firewall: open the relay port, and the UDP ports the system hands out for allocations (on Linux
+net.ipv4.ip_local_port_range). Each allocation is one port and one open file.
+
+Access: there is no operator password. Anyone who can reach the relay port can register a lobby
+on it, inside the per-address and total limits. Restrict the port in the firewall when the relay
+is for one group.
+
+Stdout gets one status line at the start, every --status-every seconds and at the end; with
+--status-json each one is a JSON object. Errors go to stderr. SIGTERM, SIGINT or Ctrl+C stops new
+allocations and waits up to 30 seconds for the open ones; a second signal exits at once.
+
+Exit codes: 0 clean stop, 2 command-line or config error, 3 the port could not be bound.
+";
+
+/// Copies `binary` into `staging` under its own file name, writes its config file atomically, and
+/// appends `readme` to `README-server.txt` when `heading` is not already there.
+fn stage_service(
+    staging: &Path,
+    binary: &Path,
+    (config_name, config): (&str, &str),
+    (heading, readme): (&str, &str),
+) -> Result<()> {
     let name = binary
         .file_name()
-        .context("the lobby hub binary has no file name")?;
+        .with_context(|| format!("{} has no file name", binary.display()))?;
     std::fs::copy(binary, staging.join(name))
         .with_context(|| format!("copying {} into the server package", binary.display()))?;
-    let toml_tmp = staging.join(".hub.toml.tmp");
-    std::fs::write(&toml_tmp, regia_net::lobby::hub::DEFAULT_HUB_TOML).context("writing hub.toml")?;
-    std::fs::rename(&toml_tmp, staging.join("hub.toml")).context("renaming hub.toml")?;
+    let toml_tmp = staging.join(format!(".{config_name}.tmp"));
+    std::fs::write(&toml_tmp, config).with_context(|| format!("writing {config_name}"))?;
+    std::fs::rename(&toml_tmp, staging.join(config_name))
+        .with_context(|| format!("renaming {config_name}"))?;
     let readme_path = staging.join("README-server.txt");
     let mut text = if readme_path.is_file() {
         std::fs::read_to_string(&readme_path).context("reading README-server.txt")?
     } else {
         String::new()
     };
-    if !text.contains("Lobby hub") {
+    if !text.contains(heading) {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(LOBBY_HUB_README);
+        text.push_str(readme);
         std::fs::write(&readme_path, text).context("writing README-server.txt")?;
     }
     Ok(())
+}
+
+/// Stages the lobby hub: the binary, `hub.toml` and the README section.
+///
+/// # Errors
+///
+/// The binary could not be copied, or a staged file could not be written.
+pub fn stage_lobby_hub_into(staging: &Path, binary: &Path) -> Result<()> {
+    stage_service(
+        staging,
+        binary,
+        ("hub.toml", regia_net::lobby::hub::DEFAULT_HUB_TOML),
+        ("Lobby hub", LOBBY_HUB_README),
+    )
+}
+
+/// Stages the standalone relay: the binary, the sample `regia-relay.toml` and the README section.
+fn stage_relay_into(staging: &Path, binary: &Path) -> Result<()> {
+    stage_service(
+        staging,
+        binary,
+        (RELAY_CONFIG_FILE, SAMPLE_RELAY_TOML),
+        ("Standalone relay", RELAY_README),
+    )
+}
+
+/// Stages the lobby hub, the relay when there is one, and a unit for each binary.
+fn stage_services(staging: &Path, units: &UnitSettings, hub: &Path, relay: Option<&Path>) -> Result<()> {
+    stage_lobby_hub_into(staging, hub)?;
+    if let Some(relay) = relay {
+        stage_relay_into(staging, relay)?;
+    }
+    write_deploy_units(staging, units)
 }
 
 /// File name of the lobby hub binary in a Linux (`windows == false`) or Windows server package.
@@ -296,40 +363,48 @@ pub(crate) fn lobby_hub_file_name(windows: bool) -> &'static str {
     }
 }
 
-/// The `regia-lobby-hub` binary for the package's platform, next to this `regia` binary
+/// File name of the standalone relay binary in a Linux or Windows server package.
+#[must_use]
+pub(crate) fn relay_file_name(windows: bool) -> &'static str {
+    if windows { "regia-relay.exe" } else { "regia-relay" }
+}
+
+/// The server-package binary `name` for the package's platform, next to this `regia` binary
 /// (`cargo install` and `cargo build -p regia_cli` put it there).
 ///
 /// # Errors
 ///
 /// The binary is not there. `regia package --server` builds it only for a Linux package at a glibc
-/// floor with an engine checkout ([`lobby_hub_for_package`]).
-fn lobby_hub_binary_beside_regia(windows: bool) -> Result<PathBuf> {
+/// floor with an engine checkout ([`service_for_package`]).
+fn service_binary_beside_regia(name: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("the running regia binary")?;
     let dir = exe.parent().context("regia has no directory")?;
-    let name = lobby_hub_file_name(windows);
     let path = dir.join(name);
     if path.is_file() {
         Ok(path)
     } else {
         bail!(
-            "{name} was not found next to this regia binary ({path}); a server package ships the \
-             lobby hub. Build it for the package's platform (`cargo build -p regia_cli --bin \
-             regia-lobby-hub`, with `--target` for a cross package) and place it beside regia",
-            path = path.display()
+            "{name} was not found next to this regia binary ({path}); this server package ships \
+             it. Build it for the package's platform (`cargo build -p regia_cli --bin {bin}`, with \
+             `--target` for a cross package) and place it beside regia",
+            path = path.display(),
+            bin = name.trim_end_matches(".exe")
         )
     }
 }
 
-/// The `regia-lobby-hub` binary a server package stages. A Linux package at a glibc floor builds it
+/// The binary `file_name` ([`lobby_hub_file_name`] or [`relay_file_name`]) a server package stages.
+/// A Linux package at a glibc floor builds it
 /// in the engine checkout for the game binary's `target` and `profile`
-/// ([`package::build_engine_binary`]), so the hub loads wherever the server does. Without a
+/// ([`package::build_engine_binary`]), so it loads wherever the server does. Without a
 /// checkout (a downloaded `regia`), and for a Windows or host-glibc package, it is the build beside
-/// `regia`; [`check_staged_lobby_hub`] then holds it to the floor.
+/// `regia`; [`check_staged_service`] then holds it to the floor.
 ///
 /// # Errors
 ///
-/// The floor build failed, or there is no checkout and no hub beside `regia`.
-fn lobby_hub_for_package(
+/// The floor build failed, or there is no checkout and no such binary beside `regia`.
+fn service_for_package(
+    file_name: fn(bool) -> &'static str,
     windows: bool,
     at_glibc_floor: bool,
     profile: Profile,
@@ -337,7 +412,7 @@ fn lobby_hub_for_package(
 ) -> Result<PathBuf> {
     if !windows && at_glibc_floor {
         if let Some(checkout) = regia_cli::new_project::engine_checkout() {
-            let name = lobby_hub_file_name(false);
+            let name = file_name(false);
             return package::build_engine_binary(&checkout, "regia_cli", name, profile, target).with_context(
                 || {
                     format!(
@@ -348,30 +423,32 @@ fn lobby_hub_for_package(
             );
         }
         tracing::warn!(
-            "no engine checkout (set REGIA_ENGINE_DIR to build regia-lobby-hub at the package's glibc \
-             floor); staging the hub beside regia"
+            "no engine checkout (set REGIA_ENGINE_DIR to build {name} at the package's glibc floor); \
+             staging the {name} beside regia",
+            name = file_name(false)
         );
     }
-    lobby_hub_binary_beside_regia(windows)
+    service_binary_beside_regia(file_name(windows))
 }
 
-/// Holds the staged Linux hub to the package's glibc floor ([`ship_check::check_linux_binary`]). A
-/// newer requirement fails a Shipping package: the hub would not start where the game server does
+/// Holds the staged Linux binary `name` (the hub or the relay) to the package's glibc floor
+/// ([`ship_check::check_linux_binary`]). A
+/// newer requirement fails a Shipping package: it would not start where the game server does
 /// (ADR-8891, ADR-14246). A dev package logs it and goes on.
 ///
 /// # Errors
 ///
-/// The hub needs a newer glibc than `floor` and `profile` is Shipping, or its ELF tables cannot be
+/// The binary needs a newer glibc than `floor` and `profile` is Shipping, or its ELF tables cannot be
 /// read.
-fn check_staged_lobby_hub(hub: &Path, floor: GlibcVersion, profile: Profile) -> Result<()> {
-    match ship_check::check_linux_binary(hub, floor) {
+fn check_staged_service(staging: &Path, name: &str, floor: GlibcVersion, profile: Profile) -> Result<()> {
+    match ship_check::check_linux_binary(&staging.join(name), floor) {
         Ok(_) => Ok(()),
-        Err(err) if profile == Profile::Shipping => Err(err.context(
-            "regia-lobby-hub does not meet the server package's glibc floor; build it at the floor \
-             (REGIA_ENGINE_DIR names an engine checkout) or package with `--glibc host`",
-        )),
+        Err(err) if profile == Profile::Shipping => Err(err.context(format!(
+            "{name} does not meet the server package's glibc floor; build it at the floor \
+             (REGIA_ENGINE_DIR names an engine checkout) or package with `--glibc host`"
+        ))),
         Err(err) => {
-            tracing::warn!("regia-lobby-hub: {err:#}");
+            tracing::warn!("{name}: {err:#}");
             Ok(())
         }
     }
@@ -452,12 +529,13 @@ Running under systemd (restarting is the supervisor's job):
 
 The package also writes those units under deploy/ (regia-server.service and regia-hub.service,
 which starts the packaged regia-lobby-hub with hub.toml) and tier.ron, the low residency cap.
-Both units start binaries in this package. UDP ports above 1024 need no extra capability.
+A package made with --with-relay adds regia-relay.service. Every unit starts a binary in this
+package. UDP ports above 1024 need no extra capability.
 "
     )
 }
 
-/// Settings the two unit files are filled from. Every field is a setting.
+/// Settings the unit files are filled from. Every field is a setting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnitSettings {
     /// Account the process runs as.
@@ -470,6 +548,8 @@ pub(crate) struct UnitSettings {
     pub server_binary: String,
     /// File name of the packaged lobby hub binary (`regia-lobby-hub`).
     pub hub_binary: String,
+    /// File name of the packaged relay binary (`regia-relay`), when the package has one.
+    pub relay_binary: Option<String>,
     /// Dedicated-server UDP port (`REGIA_SERVER_PORT`).
     pub server_port: u16,
     /// Hub key path (`--key-file`). A path setting, not a key. The hub's port, caps and limits
@@ -479,7 +559,7 @@ pub(crate) struct UnitSettings {
 
 impl UnitSettings {
     /// Defaults: user and group `regia`, prefix `/opt/regia`, server port 7777, the Linux hub
-    /// binary and the hub key at `/opt/regia/hub.key`.
+    /// binary, no relay, and the hub key at `/opt/regia/hub.key`.
     #[must_use]
     pub(crate) fn for_server_binary(binary: &str) -> Self {
         let prefix = "/opt/regia";
@@ -489,6 +569,7 @@ impl UnitSettings {
             prefix: prefix.to_owned(),
             server_binary: binary.to_owned(),
             hub_binary: lobby_hub_file_name(false).to_owned(),
+            relay_binary: None,
             server_port: 7777,
             hub_key: format!("{prefix}/hub.key"),
         }
@@ -498,15 +579,15 @@ impl UnitSettings {
 /// The dedicated server unit's stop timeout in seconds.
 const SERVER_STOP_TIMEOUT_S: u64 = 10;
 
-/// The hub unit's stop timeout in seconds: the relay drain window
+/// The stop timeout of the hub and relay units in seconds: the relay drain window
 /// ([`regia_net::lobby::hub::HUB_RELAY_DRAIN_MS`]) plus 15 s, so systemd does not send SIGKILL
-/// while the hub can still exit 0 at the end of the window.
-const HUB_STOP_TIMEOUT_S: u64 = regia_net::lobby::hub::HUB_RELAY_DRAIN_MS / 1000 + 15;
+/// while the process can still exit 0 at the end of the window.
+const RELAY_STOP_TIMEOUT_S: u64 = regia_net::lobby::hub::HUB_RELAY_DRAIN_MS / 1000 + 15;
 
 /// The unit files: `(file name, unit text)`. Each one's ExecStart starts a packaged binary
 /// (KI-NT-043, ADR-8891).
 #[must_use]
-pub(crate) fn systemd_units(settings: &UnitSettings) -> [(&'static str, String); 2] {
+pub(crate) fn systemd_units(settings: &UnitSettings) -> Vec<(&'static str, String)> {
     let server = unit_text(
         "Regia dedicated server",
         settings,
@@ -518,7 +599,7 @@ pub(crate) fn systemd_units(settings: &UnitSettings) -> [(&'static str, String);
     let hub = unit_text(
         "Regia lobby hub",
         settings,
-        HUB_STOP_TIMEOUT_S,
+        RELAY_STOP_TIMEOUT_S,
         None,
         &format!(
             "{prefix}/{bin} --config {prefix}/hub.toml --key-file {key}",
@@ -529,7 +610,23 @@ pub(crate) fn systemd_units(settings: &UnitSettings) -> [(&'static str, String);
         "Generated by regia package --server. The ExecStart path is the packaged regia-lobby-hub; \
          its port, caps and limits are in hub.toml. The key file is created on first run.",
     );
-    [("regia-server.service", server), ("regia-hub.service", hub)]
+    let mut units = vec![("regia-server.service", server), ("regia-hub.service", hub)];
+    if let Some(bin) = &settings.relay_binary {
+        let relay = unit_text(
+            "Regia relay",
+            settings,
+            RELAY_STOP_TIMEOUT_S,
+            None,
+            &format!(
+                "{prefix}/{bin} --config {prefix}/{RELAY_CONFIG_FILE}",
+                prefix = settings.prefix
+            ),
+            "Generated by regia package --server --with-relay. The ExecStart path is the packaged \
+             regia-relay; its port and limits are in regia-relay.toml.",
+        );
+        units.push(("regia-relay.service", relay));
+    }
+    units
 }
 
 fn unit_text(
@@ -713,14 +810,25 @@ pub fn package(
         readme_text(&manifest.project.name, &bin_name),
     )?;
     // The lobby hub ships with every server package, and its unit starts it (KI-NT-043).
-    let hub = lobby_hub_for_package(windows, glibc.is_some(), args.profile, target)?;
-    stage_lobby_hub_into(&staging, &hub)?;
-    if let Some(floor) = glibc {
-        check_staged_lobby_hub(&staging.join(lobby_hub_file_name(false)), floor, args.profile)?;
-    }
+    // The standalone relay ships on request.
+    let at_floor = glibc.is_some();
+    let hub = service_for_package(lobby_hub_file_name, windows, at_floor, args.profile, target)?;
+    let relay = args
+        .with_relay
+        .then(|| service_for_package(relay_file_name, windows, at_floor, args.profile, target))
+        .transpose()?;
     let mut units = UnitSettings::for_server_binary(&bin_name);
     units.hub_binary = lobby_hub_file_name(windows).to_owned();
-    write_deploy_units(&staging, &units)?;
+    units.relay_binary = relay.is_some().then(|| relay_file_name(windows).to_owned());
+    stage_services(&staging, &units, &hub, relay.as_deref())?;
+    let service_names: Vec<&str> = std::iter::once(units.hub_binary.as_str())
+        .chain(units.relay_binary.as_deref())
+        .collect();
+    if let Some(floor) = glibc {
+        for name in &service_names {
+            check_staged_service(&staging, name, floor, args.profile)?;
+        }
+    }
     write_tier_ron(&staging)?;
     package::copy_notices(
         &staging,
@@ -730,10 +838,9 @@ pub fn package(
     )?;
     let mut extra = serde_json::Map::new();
     if windows && args.sign {
-        extra.extend(package::sign_windows_exes(
-            manifest,
-            &[staged_bin.clone(), staging.join(lobby_hub_file_name(true))],
-        )?);
+        let mut exes = vec![staged_bin.clone()];
+        exes.extend(service_names.iter().map(|name| staging.join(name)));
+        extra.extend(package::sign_windows_exes(manifest, &exes)?);
     }
     extra.insert("target".into(), "server".into());
     if !windows {
@@ -788,15 +895,17 @@ mod tests {
         )
         .expect("write fixture");
         let floor = ship_check::STEAM_RUNTIME_GLIBC;
-        let err = check_staged_lobby_hub(&newer, floor, Profile::Shipping)
+        let err = check_staged_service(&dir, "regia-lobby-hub-newer", floor, Profile::Shipping)
             .expect_err("a shipping package refuses a hub that needs glibc 2.34");
         let text = format!("{err:#}");
         assert!(
             text.contains("GLIBC_2.34") && text.contains("glibc floor"),
             "{text}"
         );
-        check_staged_lobby_hub(&newer, floor, Profile::Dev).expect("a dev package logs the newer need");
-        check_staged_lobby_hub(&at_floor, floor, Profile::Shipping).expect("a hub at the floor ships");
+        check_staged_service(&dir, "regia-lobby-hub-newer", floor, Profile::Dev)
+            .expect("a dev package logs the newer need");
+        check_staged_service(&dir, "regia-lobby-hub-at-floor", floor, Profile::Shipping)
+            .expect("a hub at the floor ships");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1018,7 +1127,7 @@ mod tests {
         }
         assert!(
             !dir.join("deploy/regia-relay.service").exists(),
-            "no relay unit: Regia ships no relay binary"
+            "no relay unit without --with-relay"
         );
         let tier = regia_framework::install_tier::read_tier(&dir.join("tier.ron")).expect("tier");
         assert_eq!(tier.tier, "low");
@@ -1116,6 +1225,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--with-relay` adds the binary, a config the relay reads and a unit that starts it with
+    /// both. Without the flag the package has none of them.
+    #[test]
+    fn server_package_with_relay_contains_the_binary_and_config() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            package: PackageArgs,
+        }
+        let flags = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.package.with_relay);
+        assert!(
+            matches!(flags(&["package", "--platform", "linux", "--server"]), Ok(false)),
+            "off by default"
+        );
+        assert!(matches!(
+            flags(&["package", "--platform", "linux", "--server", "--with-relay"]),
+            Ok(true)
+        ));
+
+        let dir = regia_test_utils::unique_temp_dir("server-with-relay");
+        let hub = dir.join(lobby_hub_file_name(false));
+        let relay = dir.join(relay_file_name(false));
+        std::fs::write(&hub, b"hub").expect("hub stub");
+        std::fs::write(&relay, b"relay").expect("relay stub");
+
+        let without = dir.join("without");
+        std::fs::create_dir_all(&without).expect("staging");
+        let mut units = UnitSettings::for_server_binary("arena-server");
+        stage_services(&without, &units, &hub, None).expect("stage");
+        for name in ["regia-relay", RELAY_CONFIG_FILE, "deploy/regia-relay.service"] {
+            assert!(!without.join(name).exists(), "{name} needs --with-relay");
+        }
+
+        let staging = dir.join("with");
+        std::fs::create_dir_all(&staging).expect("staging");
+        units.relay_binary = Some(relay_file_name(false).to_owned());
+        stage_services(&staging, &units, &hub, Some(&relay)).expect("stage");
+        assert_eq!(
+            std::fs::read(staging.join("regia-relay")).expect("binary"),
+            b"relay"
+        );
+        let config = std::fs::read_to_string(staging.join(RELAY_CONFIG_FILE)).expect("config");
+        let section = regia_cli::relay_loop::parse_relay_config(&config)
+            .expect("the sample config is valid")
+            .relay;
+        let hub_toml = std::fs::read_to_string(staging.join("hub.toml")).expect("hub.toml");
+        let hub_doc = regia_net::lobby::hub::HubDocument::from_toml(&hub_toml).expect("valid hub.toml");
+        assert_ne!(
+            section.port, hub_doc.relay.port,
+            "both units can run on one machine"
+        );
+        let readme = std::fs::read_to_string(staging.join("README-server.txt")).expect("readme");
+        assert_eq!(readme.matches("Standalone relay").count(), 1, "{readme}");
+
+        let unit = std::fs::read_to_string(staging.join("deploy/regia-relay.service")).expect("unit");
+        let line = |key: &str| {
+            unit.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap_or_else(|| panic!("no {key} in {unit}"))
+        };
+        let argv: Vec<&str> = line("ExecStart=").split_whitespace().collect();
+        assert_eq!(argv[0], "/opt/regia/regia-relay");
+        let args = regia_cli::relay_args::RelayArgs::try_parse_from(argv).expect("regia-relay's arguments");
+        assert_eq!(
+            args.config.as_deref(),
+            Some(Path::new("/opt/regia/regia-relay.toml"))
+        );
+        let stop_s: u64 = line("TimeoutStopSec=").parse().expect("seconds");
+        assert!(stop_s > regia_net::lobby::hub::HUB_RELAY_DRAIN_MS / 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Spec 89 § 16.8 and the packaged README: the hub exits 0 after the relay drain window
     /// (30 s of the process clock). The generated unit uses the dedicated server's
     /// `TimeoutStopSec=10`, so systemd sends SIGKILL while an issued allocation is still
@@ -1139,5 +1321,88 @@ mod tests {
             secs > drain_s,
             "regia-hub.service TimeoutStopSec={secs}s kills the process before the {drain_s}s relay drain can exit 0"
         );
+    }
+
+    #[test]
+    fn kib_net_nat_config_server_package_writes_v5_port_mapping() {
+        let text = server_toml_text("Arena", &["levels/a.level.ron".to_owned()]);
+        assert!(text.starts_with("format_version = 5\n"), "{text}");
+        assert!(text.contains("port_mapping = true"), "{text}");
+        let parsed = regia_net::server_host::config::ServerSettings::from_toml(&text)
+            .expect("generated v5 server.toml parses");
+        assert_eq!(parsed.format_version, 5);
+    }
+
+    #[test]
+    fn kib_setup_install_automation_server_manifests_and_service_units() {
+        use clap::Parser as _;
+
+        for windows in [false, true] {
+            let dir = regia_test_utils::unique_temp_dir("kib_server_manifests");
+            let staging = dir.join("arena-server");
+            std::fs::create_dir_all(&staging).expect("staging");
+            let bin_name = if windows {
+                "arena-server.exe"
+            } else {
+                "arena-server"
+            };
+            let hub_name = lobby_hub_file_name(windows);
+            std::fs::write(staging.join(bin_name), b"server-bin").expect("server bin");
+            let hub_stub = dir.join(hub_name);
+            std::fs::write(&hub_stub, b"hub-bin").expect("hub bin");
+
+            std::fs::write(
+                staging.join("server.toml"),
+                server_toml_text("Arena", &["levels/a.level.ron".to_string()]),
+            )
+            .expect("server.toml");
+            let bans = BanList::default().to_ron().expect("bans");
+            std::fs::write(staging.join("bans.ron"), bans).expect("bans.ron");
+            std::fs::write(staging.join("README-server.txt"), readme_text("Arena", bin_name))
+                .expect("readme");
+            stage_lobby_hub_into(&staging, &hub_stub).expect("stage hub");
+            let mut units = UnitSettings::for_server_binary(bin_name);
+            units.hub_binary = hub_name.to_owned();
+            write_deploy_units(&staging, &units).expect("deploy units");
+            write_tier_ron(&staging).expect("tier.ron");
+
+            // No standalone relay service unit: relay runs inside regia-lobby-hub via hub.toml.
+            assert!(!staging.join("deploy/regia-relay.service").exists());
+            for unit_file in ["regia-server.service", "regia-hub.service"] {
+                let text =
+                    std::fs::read_to_string(staging.join("deploy").join(unit_file)).expect("read unit");
+                let exec = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("ExecStart="))
+                    .expect("ExecStart");
+                let argv: Vec<&str> = exec.split_whitespace().collect();
+                let rel_bin = argv[0]
+                    .strip_prefix(&format!("{}/", units.prefix))
+                    .expect("under prefix");
+                assert!(
+                    staging.join(rel_bin).is_file(),
+                    "{unit_file} references `{rel_bin}` which is absent from staging"
+                );
+                if unit_file == "regia-hub.service" {
+                    let parsed =
+                        regia_cli::lobby_hub_args::LobbyHubArgs::try_parse_from(argv.iter().copied())
+                            .expect("hub CLI args parse");
+                    let cfg_name = parsed.config.file_name().expect("hub.toml name");
+                    assert!(staging.join(cfg_name).is_file(), "hub.toml staged");
+                    let hub_toml = std::fs::read_to_string(staging.join(cfg_name)).expect("hub.toml");
+                    assert!(
+                        hub_toml.contains("enabled = true"),
+                        "in-process relay enabled: {hub_toml}"
+                    );
+                }
+            }
+            let resolved =
+                resolve_config(&staging, &CliOverrides::default(), &|_| None).expect("server.toml valid");
+            assert_eq!(resolved.settings.rotation, ["levels/a.level.ron"]);
+            let tier = regia_framework::install_tier::read_tier(&staging.join("tier.ron")).expect("tier");
+            assert_eq!(tier.tier, "low");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

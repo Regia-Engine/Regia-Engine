@@ -142,6 +142,19 @@ pub fn scan_project(root: &Path) -> ProjectFiles {
         if !(is_kind || is_prefab || is_level) {
             continue;
         }
+        if is_level {
+            // With its layer files: a parent link may lead into one, and their entities are part of
+            // the level.
+            match crate::level_dir::read_level_file(&path) {
+                Ok(file) => files.levels.push(ScannedScene {
+                    guid: meta_id(&path),
+                    path: rel,
+                    file,
+                }),
+                Err(e) => files.errors.push((rel, e.to_string())),
+            }
+            continue;
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) => {
@@ -157,18 +170,11 @@ pub fn scan_project(root: &Path) -> ProjectFiles {
             continue;
         }
         match SceneFile::from_ron_str(&text) {
-            Ok(file) => {
-                let scene = ScannedScene {
-                    guid: meta_id(&path),
-                    path: rel,
-                    file,
-                };
-                if is_prefab {
-                    files.prefabs.push(scene);
-                } else {
-                    files.levels.push(scene);
-                }
-            }
+            Ok(file) => files.prefabs.push(ScannedScene {
+                guid: meta_id(&path),
+                path: rel,
+                file,
+            }),
             Err(e) => files.errors.push((rel, e.to_string())),
         }
     }

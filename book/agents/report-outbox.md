@@ -103,4 +103,4 @@ transport (no network, no clock): `second_upload_sends_only_new_tails`,
 `a_rotated_log_starts_a_new_ledger_row`, `a_crash_marker_resends_the_session_once`,
 `an_interrupted_part_is_resent_not_skipped`, `no_part_exceeds_the_cap`,
 `nothing_uploads_without_consent`, the aging and corrupt-ledger cases and the private-key split.
-`cargo test -p regia_agent --lib report_outbox` calls the real dispatcher in a read-only profile.
+`cargo test -p regia_agent_content --lib report_outbox` calls the real dispatcher in a read-only profile.

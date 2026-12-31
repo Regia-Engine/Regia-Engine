@@ -16,6 +16,13 @@ pub struct HitchFrame {
     pub cpu_ms: f32,
     /// GPU frame time, ms (0 when timing is off).
     pub gpu_ms: f32,
+    /// `Surface::get_current_texture` of the window frame this interval closed, ms.
+    ///
+    /// 0 when that frame published no fresh [`crate::FrameWaits`] (no window, or the same
+    /// publication again). The same number [`crate::WindowPhases::acquire_ms`] stores.
+    pub acquire_ms: f32,
+    /// `Queue::present` of that window frame, ms. 0 for the same reason as `acquire_ms`.
+    pub present_ms: f32,
     /// Frame-path device calls during this frame.
     pub counters: FramePathCounters,
 }
@@ -63,6 +70,10 @@ pub struct HitchSpike {
     pub cpu_ms: f32,
     /// Its GPU time, ms.
     pub gpu_ms: f32,
+    /// Its surface acquire (`get_current_texture`), ms. 0 when the frame had no fresh wait.
+    pub acquire_ms: f32,
+    /// Its `Queue::present`, ms. 0 when the frame had no fresh wait.
+    pub present_ms: f32,
     /// Its device calls.
     pub counters: FramePathCounters,
 }
@@ -168,6 +179,8 @@ impl HitchReport {
                 frame_ms: f.frame_ms,
                 cpu_ms: f.cpu_ms,
                 gpu_ms: f.gpu_ms,
+                acquire_ms: f.acquire_ms,
+                present_ms: f.present_ms,
                 counters: f.counters,
             })
             .collect();
@@ -350,13 +363,33 @@ impl HitchRecorder {
     }
 
     /// Records one frame of `frame_ms` (CPU and GPU times as the renderer measured them).
+    ///
+    /// Surface waits are 0. [`Self::frame_with_surface`] records them.
     pub fn frame(&mut self, frame_ms: f32, cpu_ms: f32, gpu_ms: f32) {
+        self.frame_with_surface(frame_ms, cpu_ms, gpu_ms, 0.0, 0.0);
+    }
+
+    /// Records one frame, including the window frame's surface acquire and present.
+    ///
+    /// `acquire_ms` is `Surface::get_current_texture`. `present_ms` is `Queue::present`.
+    /// Pass 0 when that window frame published no fresh [`crate::FrameWaits`]. The first call only
+    /// sets the counter baseline and stores no frame.
+    pub fn frame_with_surface(
+        &mut self,
+        frame_ms: f32,
+        cpu_ms: f32,
+        gpu_ms: f32,
+        acquire_ms: f32,
+        present_ms: f32,
+    ) {
         let now = crate::frame_stats::process_counters();
         if let Some(last) = self.last.replace(now) {
             self.frames.push(HitchFrame {
                 frame_ms,
                 cpu_ms,
                 gpu_ms,
+                acquire_ms,
+                present_ms,
                 counters: now.since(last),
             });
         }
@@ -462,6 +495,37 @@ mod tests {
         let report = HitchReport::new(&frames, HitchTargets::SPEC);
         assert_eq!(report.over_max, 1);
         assert!(!report.passes());
+    }
+
+    /// A frame over 2 × p50 keeps the surface acquire and present of the window frame that
+    /// closed its interval. Steady frames are not spikes, so their waits are not listed.
+    #[test]
+    fn a_spiked_frame_reports_its_acquire_and_present() {
+        let mut frames = steady(200, 25.0);
+        frames[40].frame_ms = 304.0;
+        frames[40].cpu_ms = 1.5;
+        frames[40].gpu_ms = 6.0;
+        frames[40].acquire_ms = 300.0;
+        frames[40].present_ms = 0.5;
+        let report = HitchReport::new(&frames, HitchTargets::SPEC);
+        assert_eq!(report.spikes.len(), 1);
+        let spike = &report.spikes[0];
+        assert_eq!(spike.frame, 40);
+        assert_eq!(spike.acquire_ms, 300.0);
+        assert_eq!(spike.present_ms, 0.5);
+        assert_eq!(spike.cpu_ms, 1.5);
+        assert_eq!(spike.gpu_ms, 6.0);
+    }
+
+    #[test]
+    fn recorder_stores_surface_waits_after_the_baseline_frame() {
+        let mut recorder = HitchRecorder::new();
+        recorder.frame_with_surface(25.0, 1.0, 6.0, 9.0, 8.0);
+        recorder.frame_with_surface(25.0, 1.0, 6.0, 300.0, 0.5);
+        let frames = recorder.frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].acquire_ms, 300.0);
+        assert_eq!(frames[0].present_ms, 0.5);
     }
 
     #[test]

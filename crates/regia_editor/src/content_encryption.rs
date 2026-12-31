@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_asset_pipeline::content_key::{self, ContentKeyError, ResolvedKey};
+use regia_core::user_config::UserConfigError;
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
@@ -20,21 +21,21 @@ use crate::project_settings::ProjectSettingsState;
 use crate::viewport_agent::Handler;
 
 /// Where `editor.content_encryption` looks for the per-user key file and the key variables.
-/// Absent, it uses `regia_core::user_config::user_config_dir` and the process environment; tests
+/// Absent, it uses `regia_core::user_config::resolve_user_config_dir` and the process environment; tests
 /// insert one so nothing outside a temporary directory is read or written.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct ContentKeyLookup {
-    /// The per-user configuration directory (`None`: `regia_core::user_config::user_config_dir`).
+    /// The per-user configuration directory (`None`: `regia_core::user_config::resolve_user_config_dir`).
     pub config_dir: Option<PathBuf>,
     /// Ignore `REGIA_CONTENT_KEY` / `REGIA_CONTENT_KEY_FILE` in the process environment.
     pub ignore_env: bool,
 }
 
 impl ContentKeyLookup {
-    fn config_dir(&self) -> PathBuf {
+    fn config_dir(&self) -> Result<PathBuf, UserConfigError> {
         self.config_dir
             .clone()
-            .unwrap_or_else(regia_core::user_config::user_config_dir)
+            .map_or_else(regia_core::user_config::resolve_user_config_dir, Ok)
     }
 
     fn resolve(&self, project: &Path, project_id: &str) -> Result<ResolvedKey, ContentKeyError> {
@@ -45,7 +46,7 @@ impl ContentKeyLookup {
                 regia_core::brand::env_var_os(name)
             }
         };
-        content_key::resolve_content_key_with(env, &self.config_dir(), project, project_id)
+        content_key::resolve_content_key_in(env, self.config_dir(), project, project_id)
     }
 }
 
@@ -246,7 +247,8 @@ struct KeyStatusSnapshot {
     source: Option<KeySourceKind>,
     path: Option<PathBuf>,
     key_id: Option<String>,
-    user_file: PathBuf,
+    /// `None` when there is no per-user settings directory.
+    user_file: Option<PathBuf>,
     user_file_exists: bool,
     error_code: Option<&'static str>,
     error_message: Option<String>,
@@ -254,8 +256,11 @@ struct KeyStatusSnapshot {
 
 impl KeyStatusSnapshot {
     fn resolve(lookup: &ContentKeyLookup, root: &Path, id: &str) -> Self {
-        let user_file = content_key::user_key_path(&lookup.config_dir(), id);
-        let user_file_exists = user_file.exists();
+        let user_file = lookup
+            .config_dir()
+            .ok()
+            .map(|dir| content_key::user_key_path(&dir, id));
+        let user_file_exists = user_file.as_ref().is_some_and(|file| file.exists());
         match lookup.resolve(root, id) {
             Ok(found) => Self {
                 found: true,
@@ -446,7 +451,10 @@ fn generate_project_key(world: &World, root: &Path, id: &str) -> Result<Generate
         .get_resource::<ContentKeyLookup>()
         .cloned()
         .unwrap_or_default();
-    let made = content_key::generate_user_key(&lookup.config_dir(), root, id).map_err(|e| key_err(&e))?;
+    let config_dir = lookup
+        .config_dir()
+        .map_err(|e| key_err(&ContentKeyError::ConfigDir(e)))?;
+    let made = content_key::generate_user_key(&config_dir, root, id).map_err(|e| key_err(&e))?;
     Ok(GeneratedKeyInfo {
         path: made.source.path().map(Path::to_path_buf),
         key_id: made.key.key_id_hex(),
@@ -717,11 +725,13 @@ pub fn settings_section(ui: &mut egui::Ui, world: &mut World, state: &mut Projec
                     tokens.warn
                 };
                 ui.colored_label(color, key_error_sentence(snapshot.error_code));
-                ui.weak(crate::tr!(
-                    "ed-content-encryption-user-key-path",
-                    "Per-user key path: { $path }",
-                    path = snapshot.user_file.display().to_string()
-                ));
+                if let Some(user_file) = &snapshot.user_file {
+                    ui.weak(crate::tr!(
+                        "ed-content-encryption-user-key-path",
+                        "Per-user key path: { $path }",
+                        path = user_file.display().to_string()
+                    ));
+                }
             }
             (Some(_), None) => {}
         }
@@ -937,7 +947,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.content_encryption",
             tool: "content_encryption",
-            description: "Build-profile pak encryption (ADR-13430). status (default) lists [profiles.<name>] with encrypt_content and whether the project content key is found (source env, env_file or user_file, and its key_id; never the key). set { profile, on } turns encrypt_content on or off in Regia.toml as one undo entry. generate_key writes a new random key to the per-user key file outside the project (never replaced). A key built into a game deters casual extraction; it is not copy protection. Errors: content_encryption_no_project, content_encryption_bad_manifest, content_encryption_bad_params, content_encryption_unknown_profile, content_encryption_no_key, content_encryption_bad_key, content_encryption_key_in_project, content_encryption_key_unreadable, content_encryption_key_exists.",
+            description: "Build-profile pak encryption (ADR-13430). status (default) lists [profiles.<name>] with encrypt_content and whether the project content key is found (source env, env_file or user_file, and its key_id; never the key). set { profile, on } turns encrypt_content on or off in Regia.toml as one undo entry. generate_key writes a new random key to the per-user key file outside the project (never replaced). A key built into a game deters casual extraction; it is not copy protection. Errors: content_encryption_no_project, content_encryption_bad_manifest, content_encryption_bad_params, content_encryption_unknown_profile, content_encryption_no_key, content_encryption_bad_key, content_encryption_key_in_project, content_encryption_key_unreadable, content_encryption_key_exists, config_dir_unresolved, config_dir_remote.",
             params: &[
                 ParamSchema {
                     name: "op",

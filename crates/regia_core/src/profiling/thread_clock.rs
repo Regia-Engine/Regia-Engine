@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 /// CPU time the calling thread has run, `None` if the clock is unavailable.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 pub(super) fn thread_cpu_time() -> Option<Duration> {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -28,12 +28,12 @@ pub(super) fn thread_cpu_time() -> Option<Duration> {
 }
 
 /// CPU time the calling thread has run: not measured on this platform.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
 pub(super) fn thread_cpu_time() -> Option<Duration> {
     None
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
 mod tests {
     use std::time::{Duration, Instant};
 

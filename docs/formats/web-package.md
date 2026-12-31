@@ -16,7 +16,8 @@ and never changes their frozen layouts. This is not the product viewer package
 | `single/game.js`, `single/game.wasm` | `glue` / `wasm` of the `single` variant | at startup |
 | `single/game.wasm.br`, `.gz`, `single/game.js.br`, `.gz` | `encoded`: shipping only; served instead of the original with `Content-Encoding` | instead of the original |
 | `threaded/` | absent until the threads phase (W07); the manifest records the variant as `absent` | never |
-| `packs/<hash>.*` | `eager_pack` / `lazy_pack` (assets phase, W04) | per role |
+| `regia-web-scene.json` | `eager_pack`: the scene index of a page pack ([`web-scene.md`](web-scene.md), ADR-17446) | at startup |
+| `packs/<stem>-<hash>.<ext>.c<5 digits>` | `eager_pack` for the chunks of the startup set, `lazy_pack` for the rest (page packs) | per role |
 | `host/_headers`, `host/nginx.conf` | `host`: generated header recipes | never |
 | `host/diagnostics.html` | `host`: reports isolation, SAB, Worker, WebGPU and the served headers | never |
 | `host/size-report.txt` | `host`: the size and budget report | never |
@@ -39,7 +40,7 @@ the clock or the build host's paths, so the same inputs and tools write the same
 | `capabilities` | what the bootstrap needs before instantiating a variant |
 | `variants[]` | `{name: "single" \| "threaded", state}`; `state` is `{"present": {wasm, glue, initial_memory, maximum_memory}}` (bytes, from the module's memory section; `maximum_memory` null when undeclared) or `{"absent": {reason}}` |
 | `files[]` | every file except the manifest, sorted by path: `{path, role, bytes, gzip_bytes, brotli_bytes, blake3}`. `role` is `"bootstrap"`, `{"glue": variant}`, `{"wasm": variant}`, `{"encoded": {of, encoding}}`, `"host"`, `"notice"`, `"eager_pack"` or `"lazy_pack"` |
-| `packs[]` | `{path, blake3, bytes}` of content packs; empty until the assets phase |
+| `packs[]` | `{path, blake3, bytes}` of every chunk file under `packs/`; empty without `[web.page]` |
 | `budgets` | `{limits[], measures[]}` below |
 | `endpoints[]` | origins from `Regia.toml [web] endpoints`, sorted |
 
@@ -50,7 +51,7 @@ the clock or the build host's paths, so the same inputs and tools write the same
 `{item, variant, measured, limit, within_target, within_limit, files}`: the bootstrap once
 (`variant` null), then five items for each present variant. A client downloads one variant, so
 each is measured on its own. Transfer sizes are Brotli quality 11 (gzip in dev packages without a
-Brotli encoder). A measure over its hard limit fails staging (`web_budget_exceeded`).
+Brotli encoder); a chunk file counts at its size on disk, because it ships without an encoded copy. A measure over its hard limit fails staging (`web_budget_exceeded`).
 
 | Item | What is counted | Default target / limit | `[web.budgets]` key |
 |---|---|---:|---|

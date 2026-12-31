@@ -10,6 +10,7 @@ use regia_app::prelude::*;
 use regia_core::math::{Vec3, det_sin_cos};
 
 use crate::entry::{EntryProfile, EntryScratch, EntryTier, EntryTrack, EntryView, entry_vertex_bound};
+use crate::frame_clock::frames_this_update;
 use crate::gpu::TrailVertex;
 use crate::plugin::{VfxView, tick_vfx_scene};
 use crate::runtime::{VfxGpuHandle, VfxTrails, upload_runtime_frame};
@@ -26,7 +27,7 @@ pub struct EntryStreak {
     pub profile: EntryProfile,
     /// Cost level; hosts pick [`EntryTier::Cheap`] on Low, Deck and Mobile.
     pub tier: EntryTier,
-    /// Frames played so far; set it to seek. Advances by one per update while `playing`.
+    /// Frames played so far; set it to seek. Advances by 60 per gameplay second while `playing`.
     pub frame: u32,
     /// Whether `frame` advances.
     pub playing: bool,
@@ -116,12 +117,12 @@ fn push_entry_streaks(
     }
     let _span = tracing::trace_span!("entry_streaks").entered();
     let focal = focal_px(view.height, view.camera.fov_y);
-    // The gameplay pause holds every streak on its frame (ADR-10105): it replays the ribbons it
+    // Held gameplay time holds every streak on its frame (ADR-10105): it replays the ribbons it
     // built, as a streak with `playing` off does.
-    let game_paused = time.is_some_and(|time| time.paused);
+    let frames = u32::try_from(frames_this_update(time.as_deref())).unwrap_or(u32::MAX);
     // `Query::iter_mut` yields `Mut`, so the loop reborrows each streak in place.
     for mut streak in &mut streaks {
-        append_streak(&view, focal, &mut trails, &mut streak, &mut scratch, game_paused);
+        append_streak(&view, focal, &mut trails, &mut streak, &mut scratch, frames);
     }
 }
 
@@ -152,7 +153,7 @@ pub fn step_entry_streaks<'a>(
     let _span = tracing::trace_span!("entry_streaks").entered();
     let focal = focal_px(view.height, view.camera.fov_y);
     for streak in streaks {
-        append_streak(view, focal, trails, streak, scratch, false);
+        append_streak(view, focal, trails, streak, scratch, 1);
     }
 }
 
@@ -162,9 +163,9 @@ fn append_streak(
     trails: &mut VfxTrails,
     streak: &mut EntryStreak,
     scratch: &mut EntryScratch,
-    game_paused: bool,
+    frames: u32,
 ) {
-    let advancing = streak.playing && !game_paused;
+    let advancing = streak.playing && frames > 0;
     let entry_view = EntryView {
         camera: view.camera.eye,
         focal_px: focal,
@@ -191,7 +192,7 @@ fn append_streak(
     );
     if advancing {
         streak.replay.valid = false;
-        streak.frame = streak.frame.saturating_add(1);
+        streak.frame = streak.frame.saturating_add(frames);
     } else {
         remember_paused(streak, &entry_view, &trails.0[start..], bound);
     }
@@ -325,7 +326,7 @@ mod tests {
 
     /// ADR-10105: the gameplay pause holds a playing streak on its frame, and the ribbons it shows
     /// while held are the ones of that frame, byte for byte; unpausing continues from that frame.
-    /// (`push_entry_streaks` passes `Time::paused`; it needs the GPU handle, so the test drives
+    /// (`push_entry_streaks` passes no frames in a pause; it needs the GPU handle, so the test drives
     /// the step it calls.)
     #[test]
     fn the_gameplay_pause_holds_a_playing_streak_and_its_ribbons() {
@@ -337,7 +338,7 @@ mod tests {
         s.frame = 120;
         let mut step = |s: &mut EntryStreak, trails: &mut VfxTrails, paused: bool| {
             trails.0.clear();
-            append_streak(&view, focal, trails, s, &mut scratch, paused);
+            append_streak(&view, focal, trails, s, &mut scratch, u32::from(!paused));
         };
         step(&mut s, &mut trails, false);
         assert_eq!(s.frame, 121);
@@ -352,6 +353,30 @@ mod tests {
         assert!(s.playing, "the pause does not touch the streak's own switch");
         step(&mut s, &mut trails, false);
         assert_eq!(s.frame, 122, "resumes from the held frame");
+    }
+
+    /// Drives the step as `push_entry_streaks` does, without its GPU handle.
+    #[test]
+    fn a_playing_streak_runs_at_60_frames_a_second_at_any_update_rate() {
+        for hz in [30_u32, 60, 144] {
+            let mut world = World::new();
+            world.insert_resource(Time::default());
+            world.insert_resource(VfxView::default());
+            world.init_resource::<VfxTrails>();
+            let e = world.spawn(streak()).id();
+            let step = |time: Res<Time>,
+                        view: Res<VfxView>,
+                        mut trails: ResMut<VfxTrails>,
+                        mut streak: Single<&mut EntryStreak>,
+                        mut scratch: Local<EntryScratch>| {
+                trails.0.clear();
+                let frames = frames_this_update(Some(&time)) as u32;
+                let focal = focal_px(view.height, view.camera.fov_y);
+                append_streak(&view, focal, &mut trails, &mut streak, &mut scratch, frames);
+            };
+            crate::frame_clock::run_at(&mut world, step, hz, f64::from(hz));
+            assert_eq!(world.get::<EntryStreak>(e).map(|s| s.frame), Some(60), "{hz} Hz");
+        }
     }
 
     fn trail_bits(trails: &VfxTrails) -> Vec<u8> {

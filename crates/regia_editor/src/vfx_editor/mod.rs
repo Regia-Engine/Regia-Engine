@@ -212,6 +212,11 @@ pub struct VfxEditorPanel {
 }
 
 impl VfxEditorPanel {
+    /// The open document's identity in the undo history ([`crate::command::HistoryScope`]).
+    pub(crate) fn history_session(&self) -> u64 {
+        self.session
+    }
+
     /// The open effect.
     #[must_use]
     pub fn doc(&self) -> Option<&VfxDoc> {
@@ -264,7 +269,7 @@ pub enum VfxChange {
     DuplicateEmitter(usize),
     /// Writes a copied module into emitter `emitter`, replacing that module's values (see
     /// [`paste_into`]).
-    PasteModule(usize, ModuleClip),
+    PasteModule(usize, Box<ModuleClip>),
     /// Declares `name` from the literal of `field` on `emitter` and binds it.
     PromoteInput {
         /// Emitter name. Empty binds every emitter and reads the first.
@@ -306,7 +311,7 @@ pub enum ClipValues {
     Init(InitModule),
     /// The render module (its flipbook, softness, light and heat haze are modules of their own and
     /// are not part of it).
-    Render(RenderModule),
+    Render(Box<RenderModule>),
 }
 
 impl ClipValues {
@@ -346,7 +351,7 @@ pub fn clip_of(state: &DocState, emitter: usize, kind: ModuleKind) -> Result<Cli
     match kind {
         ModuleKind::Spawn => return Ok(ClipValues::Spawn(e.spawn.clone())),
         ModuleKind::Init => return Ok(ClipValues::Init(e.init.clone())),
-        ModuleKind::Render => return Ok(ClipValues::Render(e.render.clone())),
+        ModuleKind::Render => return Ok(ClipValues::Render(Box::new(e.render.clone()))),
         ModuleKind::Events => {
             return Err(err(
                 "not_addable",
@@ -385,11 +390,15 @@ pub fn paste_into(e: &mut EmitterDef, values: &ClipValues) {
         }
         ClipValues::Render(render) => {
             let keep = e.render.clone();
-            e.render = render.clone();
+            e.render = (**render).clone();
             e.render.flipbook = keep.flipbook;
             e.render.softness = keep.softness;
             e.render.light = keep.light;
             e.render.heat_haze = keep.heat_haze;
+            // The kept flipbook may have no frames to blend.
+            if !modules::takes_motion_vectors(&e.render) {
+                e.render.motion_vectors = None;
+            }
         }
     }
 }
@@ -571,6 +580,13 @@ pub fn apply_change(state: &mut DocState, change: &VfxChange) -> Result<(), Pane
             }
             if let Some(data) = ModuleData::default_for(*kind) {
                 modules::put(e, data);
+            }
+            // Ground follow and depth collision share the kernel's surface mode and exclude each
+            // other in a valid asset, so adding one replaces the other.
+            match kind {
+                ModuleKind::GroundFollow => e.update.depth_collision = None,
+                ModuleKind::DepthCollision => e.update.ground_follow = None,
+                _ => {}
             }
         }
         VfxChange::RemoveModule(i, kind) => {
@@ -849,6 +865,12 @@ impl VfxEdit {
 }
 
 impl EditorCommand for VfxEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::session(
+            crate::command::scope::VFX,
+            self.session,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(world, self.session, &self.path, &self.after);
     }
@@ -999,7 +1021,7 @@ pub fn edit_effect(world: &mut World, change: &VfxChange) -> Result<bool, PanelE
         key: change.key(),
         label: change.label(),
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     if let Some((path, mesh)) = loaded_mesh {
         world.resource_mut::<VfxEditorPanel>().meshes.insert(path, mesh);
     }
@@ -1039,7 +1061,7 @@ pub fn paste_module(world: &mut World, emitter: usize) -> Result<bool, PanelErro
         .get_resource::<VfxEditorPanel>()
         .and_then(|p| p.clipboard.clone())
         .ok_or_else(|| err("clipboard_empty", "nothing is copied: copy a module first"))?;
-    edit_effect(world, &VfxChange::PasteModule(emitter, clip))
+    edit_effect(world, &VfxChange::PasteModule(emitter, Box::new(clip)))
 }
 
 /// What a save did.

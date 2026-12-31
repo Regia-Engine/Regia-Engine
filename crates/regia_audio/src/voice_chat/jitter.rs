@@ -20,6 +20,10 @@ pub const JITTER_WARMUP: u64 = 16;
 /// Slots a packet may be ahead of the playout cursor before the buffer resynchronizes.
 pub const WINDOW_FRAMES: i16 = 64;
 
+/// Most frames held before playback starts, whatever depth the settings ask for: with a full window
+/// the next packet (two frames at most) counts as a jump and restarts the buffer.
+const MAX_PREFILL_FRAMES: u32 = WINDOW_FRAMES as u32 - 2;
+
 /// Signed distance `a - b` in serial-number arithmetic.
 #[must_use]
 pub fn seq_diff(a: u16, b: u16) -> i16 {
@@ -37,7 +41,8 @@ pub fn seq_newer(a: u16, b: u16) -> bool {
 pub struct JitterSettings {
     /// Smallest target depth.
     pub min_ms: u32,
-    /// Largest target depth.
+    /// Largest target depth. Playback starts at 1240 ms at the latest, two frames short of
+    /// [`WINDOW_FRAMES`], also when a depth here is larger.
     pub max_ms: u32,
     /// Target depth at the start.
     pub start_ms: u32,
@@ -389,7 +394,7 @@ impl JitterBuffer {
         match self.mode {
             Mode::Idle => return Playout::Finished,
             Mode::Buffering => {
-                let ready = self.slots.len() as u32 >= self.target_frames
+                let ready = self.slots.len() as u32 >= self.target_frames.min(MAX_PREFILL_FRAMES)
                     || (self.end_seq.is_some() && !self.slots.is_empty());
                 if !ready {
                     return if self.resync {

@@ -77,7 +77,7 @@ Three effects stay off until `assets/config/weather.ron` turns them on: drawn pr
 surface weather, and weather-driven scene wind. The file format is `docs/formats/weather-ron.md`
 (read as `config://weather.ron`). A missing file leaves every effect off. `regia new` writes the
 file with all three on for the `blank`, `first_person`, `third_person`, and `top_down` templates.
-`net_game` and `quick` do not ship it. With the effects off, a `Weather` kept for its clouds
+`net-game` and `quick` do not ship it. With the effects off, a `Weather` kept for its clouds
 renders the same frames as before, including a map that sits in `overcast` (that preset's
 precipitation would otherwise drizzle). Turned on, they still do nothing until the weather has
 precipitation, a wind, or a surface state that is not dry.

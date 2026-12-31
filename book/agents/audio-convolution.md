@@ -73,7 +73,7 @@ Errors (each in `data.code`):
 | `ir_sample_rate` | Outside 8 kHz to 192 kHz. | Resample it. |
 | `ir_too_long` | Longer than the tier allows (4 s desktop, 1.5 s mobile). | Trim the tail, or give mobile a shorter IR. |
 | `ir_tier_disabled` | The tier is `low`. | Zones use their preset; raise the tier to use IRs. |
-| `ir_unreadable` | The file cannot be read. | Give an existing project-relative path. |
+| `ir_unreadable` | The file cannot be read, is not a regular file or is over 256 MiB. | Give an existing project-relative path. |
 | `convolver_busy` | The previous change has not reached the mixer yet. | Wait for `crossfading: false` and send again. |
 | `F0003` | No such bus convolution, or no IR of that name. | `audio.bus_effects`, `audio.convolution_stats`. |
 
@@ -123,7 +123,8 @@ calls whose sound is not registered in `SoundAssets`.
 
 Errors: `ambience_parse` (not valid RON for the format; unknown fields are refused),
 `ambience_version` (a newer file; this engine reads version 1), `ambience_invalid` (a range, name
-or curve out of bounds; the message names it), `ambience_unreadable` (the path cannot be read),
+or curve out of bounds, or a file over 1 MiB; the message names it), `ambience_unreadable` (the path
+cannot be read),
 `ambience_not_playing` (`audio.ambience_stop` for a name that is not playing).
 
 ## Probe the time stretch

@@ -119,8 +119,8 @@ fn bodies_create_step_remove_round_trip() {
     run(&mut app, 1.0);
     {
         let world = app.world().resource::<regia_physics::PhysicsWorld>();
-        assert_eq!(world.bodies.len(), 2, "both bodies created");
-        assert_eq!(world.colliders.len(), 2, "both colliders created");
+        assert_eq!(world.body_count(), 2, "both bodies created");
+        assert_eq!(world.collider_count(), 2, "both colliders created");
     }
     let y = translation_of(&app, box_e).y;
     assert!(
@@ -136,8 +136,8 @@ fn bodies_create_step_remove_round_trip() {
     }
     run(&mut app, 0.1);
     let world = app.world().resource::<regia_physics::PhysicsWorld>();
-    assert_eq!(world.colliders.len(), 0, "colliders removed");
-    assert_eq!(world.bodies.len(), 0, "bodies removed");
+    assert_eq!(world.collider_count(), 0, "colliders removed");
+    assert_eq!(world.body_count(), 0, "bodies removed");
 }
 
 #[test]
@@ -484,12 +484,12 @@ fn contact_force_event_fires_above_threshold() {
 
 /// Collects query results from inside a FixedUpdate system into a shared slot.
 struct QueryProbe {
-    ray_box: Option<regia_physics::RaycastHit>,
-    ray_sphere: Option<regia_physics::RaycastHit>,
-    ray_all: Vec<regia_physics::RaycastHit>,
+    ray_box: Option<regia_physics::RayHit>,
+    ray_sphere: Option<regia_physics::RayHit>,
+    ray_all: Vec<regia_physics::RayHit>,
     closest: Option<regia_physics::ClosestPointResult>,
     overlap: Vec<Entity>,
-    shape_cast: Option<regia_physics::ShapeCastHitInfo>,
+    shape_cast: Option<regia_physics::ShapeHit>,
 }
 
 fn probe_app() -> (App, std::sync::Arc<std::sync::Mutex<Option<QueryProbe>>>) {
@@ -668,7 +668,7 @@ fn revolute_joint_chain_hangs_and_swings() {
         assert!(p.y > 0.0, "link {i} is still attached to the chain: {p:?}");
     }
     let world = app.world().resource::<regia_physics::PhysicsWorld>();
-    assert_eq!(world.impulse_joints.len(), 4, "all four joints intact");
+    assert_eq!(world.joint_count(), 4, "all four joints intact");
 }
 
 #[test]
@@ -801,19 +801,16 @@ fn child_collider_keeps_its_composed_offset_after_a_property_change() {
     app.world_mut().entity_mut(body).add_child(child);
     app.update();
     let local_x = |app: &App| {
-        let handle = app
+        let handle = *app
             .world()
             .get::<regia_physics::ColliderHandle>(child)
-            .expect("child collider has a handle")
-            .to_handle();
+            .expect("child collider has a handle");
         let physics = app.world().resource::<regia_physics::PhysicsWorld>();
         physics
-            .colliders
-            .get(handle)
+            .collider_snapshot(handle)
             .expect("collider exists")
-            .position_wrt_parent()
+            .local_translation
             .expect("collider has a parent")
-            .translation
             .x
     };
     assert!((local_x(&app) - 3.0).abs() < 1e-4, "composed offset on creation");
@@ -831,18 +828,16 @@ fn child_collider_keeps_its_composed_offset_after_a_property_change() {
     );
 }
 
-/// The rapier body behind `entity`.
-fn rapier_body(app: &App, entity: Entity) -> &rapier3d::dynamics::RigidBody {
-    let handle = app
+/// Read-only body snapshot behind `entity`.
+fn body_snapshot(app: &App, entity: Entity) -> regia_physics::BodySnapshot {
+    let handle = *app
         .world()
-        .get::<regia_physics::RigidBodyHandle>(entity)
-        .expect("body handle")
-        .to_handle();
+        .get::<regia_physics::BodyHandle>(entity)
+        .expect("body handle");
     app.world()
         .resource::<regia_physics::PhysicsWorld>()
-        .bodies
-        .get(handle)
-        .expect("rapier body")
+        .body_snapshot(handle)
+        .expect("body snapshot")
 }
 
 #[test]
@@ -851,7 +846,7 @@ fn mass_auto_clears_an_earlier_explicit_mass() {
     let body = dynamic_box(&mut app, 0.5, Vec3::new(0.0, 5.0, 0.0));
     let auto_mass = {
         app.update();
-        rapier_body(&app, body).mass()
+        body_snapshot(&app, body).mass
     };
     app.world_mut().entity_mut(body).insert(Mass::Explicit {
         mass: 80.0,
@@ -860,15 +855,15 @@ fn mass_auto_clears_an_earlier_explicit_mass() {
     });
     app.update();
     assert!(
-        rapier_body(&app, body).mass() > auto_mass + 70.0,
+        body_snapshot(&app, body).mass > auto_mass + 70.0,
         "explicit mass added"
     );
     app.world_mut().entity_mut(body).insert(Mass::Auto);
     app.update();
     assert!(
-        (rapier_body(&app, body).mass() - auto_mass).abs() < 1e-3,
+        (body_snapshot(&app, body).mass - auto_mass).abs() < 1e-3,
         "Mass::Auto returns to the density mass: {} vs {auto_mass}",
-        rapier_body(&app, body).mass()
+        body_snapshot(&app, body).mass
     );
 }
 
@@ -877,21 +872,21 @@ fn disabling_can_sleep_at_runtime_keeps_the_body_awake_for_good() {
     let mut app = physics_app();
     let body = dynamic_box(&mut app, 0.5, Vec3::new(0.0, 5.0, 0.0));
     app.update();
-    assert!(rapier_body(&app, body).activation().normalized_linear_threshold >= 0.0);
+    assert!(body_snapshot(&app, body).can_sleep);
     app.world_mut()
         .entity_mut(body)
         .get_mut::<RigidBody>()
         .expect("body component")
         .can_sleep = false;
     app.update();
-    assert!(rapier_body(&app, body).activation().normalized_linear_threshold < 0.0);
+    assert!(!body_snapshot(&app, body).can_sleep);
     app.world_mut()
         .entity_mut(body)
         .get_mut::<RigidBody>()
         .expect("body component")
         .can_sleep = true;
     app.update();
-    assert!(rapier_body(&app, body).activation().normalized_linear_threshold >= 0.0);
+    assert!(body_snapshot(&app, body).can_sleep);
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,7 +1053,7 @@ fn bodies_get_handles_in_entity_order_not_archetype_order() {
     app.update();
     let raw = |e: Entity, app: &App| {
         app.world()
-            .get::<regia_physics::RigidBodyHandle>(e)
+            .get::<regia_physics::BodyHandle>(e)
             .map(|h| h.raw)
             .expect("handle")
     };
@@ -1120,8 +1115,7 @@ fn removing_rigid_body_clears_child_collider_handles_so_they_rebuild() {
     assert_eq!(
         app.world()
             .resource::<regia_physics::PhysicsWorld>()
-            .colliders
-            .len(),
+            .collider_count(),
         1
     );
 
@@ -1130,8 +1124,7 @@ fn removing_rigid_body_clears_child_collider_handles_so_they_rebuild() {
     assert_eq!(
         app.world()
             .resource::<regia_physics::PhysicsWorld>()
-            .colliders
-            .len(),
+            .collider_count(),
         0
     );
     assert!(
@@ -1144,8 +1137,7 @@ fn removing_rigid_body_clears_child_collider_handles_so_they_rebuild() {
     assert_eq!(
         app.world()
             .resource::<regia_physics::PhysicsWorld>()
-            .colliders
-            .len(),
+            .collider_count(),
         1,
         "the child collider is rebuilt on the returning body"
     );

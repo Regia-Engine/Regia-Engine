@@ -25,6 +25,7 @@ fn luamod_fixture() -> String {
     api_version: {api},
     instruction_budget: Some(200000),
     memory_limit_bytes: Some(8388608),
+    parallel_tick: true,
 )
 "#,
         api = crate::API_VERSION

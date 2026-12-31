@@ -1,11 +1,11 @@
-# `server.toml` (format_version 4)
+# `server.toml` (format_version 5)
 
 The dedicated server's configuration (spec 76 § 4, ADR-1663), next to the server binary. Read by
 `regia_net::server_host::config::resolve_config`; `regia package --server` writes the commented default
 (`server_host::config::DEFAULT_SERVER_TOML`).
 
 ```toml
-format_version = 4
+format_version = 5
 
 [server]
 name = "My Game Server"
@@ -31,6 +31,7 @@ interrupt_ms = 1500
 timeout_ms = 20000
 start_grace_ms = 30000
 mtu_probing = false
+port_mapping = true
 
 [admin]
 token_file = "admin.token"
@@ -71,6 +72,7 @@ player_identity = "platform"
 | `net.client_rate_bytes` | absent (`config/net.ron`, default 49152) | bytes/s per client | applied: a named key overrides `config/net.ron`'s `replication.client_rate_bytes`; it is also the session's negotiated cap (ADR-5650, ADR-7213) |
 | `net.server_rate_bytes` | absent (`config/net.ron`, default 0 = no cap) | bytes/s | applied: a named key overrides `config/net.ron`'s `replication.server_rate_bytes` (ADR-5650, ADR-7213) |
 | `net.send_every_ticks` | absent (`config/net.ron`, default 2) | >= 1 | applied: a named key overrides `config/net.ron`'s `replication.send_every_ticks`; `Welcome` advertises the cadence the server sends at, named or not (ADR-7213) |
+| `net.port_mapping` | `true` | bool (v5, ADR-15967); overridden to `false` by `--no-port-map` | restart |
 | `admin.token_file` | `"admin.token"` | path; missing file = remote admin off | restart |
 | `status.enabled` | false | bool | restart |
 | `status.bind` | `127.0.0.1` | IP address | restart |
@@ -95,12 +97,12 @@ and sections print one warning each and are ignored, so newer files run on older
 
 **Versioning.** Version 2 adds `[persistence]` (ADR-3354); version 3 adds `[bots]` and
 `net.entropy` (ADR-4854). Version 4 adds the shared silence policy (ADR-7950), the optional `[net] mtu_probing`
-(ADR-8300) and the optional `levels.playlist` (ADR-8345), all in one unreleased v4 (ADR-8529, ADR-8553; there is no
-version 5). Versions 1, 2 and 3 still load.
-`regia upgrade-project` migrates them to v4 by rewriting the version line; comments and every other line remain unchanged.
+(ADR-8300), `[lockstep]` (ADR-8558) and the optional `levels.playlist` (ADR-8345). Version 5 adds the optional
+`[net] port_mapping` switch (ADR-15967, default `true`). Versions 1, 2, 3 and 4 still load.
+`regia upgrade-project` migrates them to v5 by rewriting the version line; comments and every other line remain unchanged.
 Unsupported versions are refused. `cargo xtask check-formats` fingerprints every key and the
 network enum spellings, with migration sources registered in `regia_net::formats` (`server_toml_migration_sources` is
-1, 2 and 3).
+1, 2, 3 and 4).
 
 ## Additive `[bots]` keys (ADR-3346)
 
@@ -139,8 +141,8 @@ configure the common policy for the dedicated session and its replication link. 
 nonnegative integer milliseconds. Validation refuses `timeout_ms` below 1000, `interrupt_ms`
 below 100 or not below `timeout_ms`, and `start_grace_ms` above 600000 (one error per field).
 `migrate_server_toml` / `regia upgrade-project --write`
-upgrade versions 1, 2 and 3 by changing the version line and preserving settings and comments.
-Missing keys receive the new defaults. The current default template writes version 4.
+upgrade versions 1 to 4 by changing the version line and preserving settings and comments.
+Missing keys receive the new defaults. The current default template writes version 5.
 
 All three silence-policy keys require a server restart; reload reports the changed keys.
 
@@ -184,3 +186,16 @@ so a file without it is a valid version 4 file and versions 1 to 3 migrate by th
 A wrong type or an out-of-range value is refused with the field's name (`lockstep.max_seats: 1..=4096`); an unknown
 key in the section warns and is ignored, like any other section's. The whole section requires a server restart; reload
 reports `lockstep`.
+
+## Version 5: `[net] port_mapping` (ADR-15967)
+
+`[net] port_mapping = true` (optional boolean, default `true`) persists whether a dedicated server registering with a
+remote relay asks the local gateway for a port mapping (UPnP-IGD, NAT-PMP, PCP). Setting `port_mapping = false` turns
+off gateway discovery at startup and causes the host check to report `port_map_disabled`, matching `--no-port-map`. The
+CLI flag `--no-port-map` still takes precedence over `port_mapping = true` in `server.toml`.
+
+A non-boolean value is refused (`net.port_mapping: expected true or false`). The key is restart-only: reloading a
+running server after toggling `net.port_mapping` reports `net.port_mapping` under `needs_restart` and never starts
+unwanted gateway discovery. Versions 1 through 4 still load with `port_mapping = true`, and
+`migrate_server_toml` / `regia upgrade-project` upgrade them to `format_version = 5` by rewriting the version line
+while preserving comments and all existing keys. Unsupported versions (`0`, `6`, ...) are refused.

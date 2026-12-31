@@ -36,5 +36,5 @@ run schedule_ecs -p regia_ecs --lib
 run schedule_app -p regia_app --lib --test loop_and_time --test two_clocks --test states --test task_pool_sizing
 run asset -p regia_asset --lib --test hot_reload_edges --test edge_cases --test content_store
 run platform -p regia_platform --lib -- deliberate_exit exit:: console_ctrl gpu_worker_registry background
-run agent_jobs -p regia_agent --lib -- jobs::
+run agent_jobs -p regia_agent_core --lib -- jobs::
 exit "$failed"

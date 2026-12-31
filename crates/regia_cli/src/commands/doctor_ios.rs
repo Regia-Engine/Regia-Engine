@@ -8,7 +8,7 @@
 //! printed), the development profiles (bundle id, team, expiry and device count; never the
 //! profile's name), the paired devices with their Developer Mode state (model, UDID, OS; never the
 //! device's name), and, with a project, whether the `env:` signing settings of `[platforms.ios]`
-//! are set (never their values). Off the Mac the section is one informational row,
+//! are set (never their values). Off the Mac the section is one incomplete row,
 //! `ios_needs_macos`.
 //!
 //! The parsers are pure functions over the tools' text, so Linux tests cover them; the rows read
@@ -242,12 +242,12 @@ fn profile_fix(bundle_id: &str) -> String {
 /// devicectl list devices --json-output <file>`, read through the probe.
 pub(super) fn check_ios(probe: &dyn Probe, project: Option<&IosProject>, now_unix: i64) -> Vec<Check> {
     if probe.host_os() != "macos" {
-        return vec![Check::info(
+        return vec![Check::incomplete(
             S,
             "host",
             "ios_needs_macos",
-            "iOS apps build, sign and install on a Mac with Xcode (spec 140 § 2): run \
-             `regia doctor --platform ios` there",
+            "iOS apps build, sign and install on a Mac with Xcode (spec 140 § 2); this host cannot check one",
+            "run `regia doctor --platform ios` on the Mac",
         )];
     }
     let mut out = vec![check_xcode(probe)];
@@ -317,10 +317,9 @@ fn check_runtimes(probe: &dyn Probe) -> Check {
             "no iOS Simulator runtime: `regia package --platform ios --sim` builds, nothing runs it",
             fix,
         ),
-        None => Check::problem(
+        None => Check::incomplete(
             S,
             "simulator-runtimes",
-            CheckStatus::Warn,
             "ios_runtime_missing",
             "`xcrun simctl list runtimes` did not run",
             fix,
@@ -358,10 +357,9 @@ fn check_identities(probe: &dyn Probe) -> Check {
                a paid team for TestFlight and the App Store), then Manage Certificates > + > Apple Development. \
                Device builds use your own team: Regia Engine ships none";
     let Some(text) = probe.output("security", &["find-identity", "-v", "-p", "codesigning"]) else {
-        return Check::problem(
+        return Check::incomplete(
             S,
             "signing-identity",
-            CheckStatus::Warn,
             "ios_identity_missing",
             "`security find-identity` did not run; device builds need an Apple Development identity \
              (Simulator builds sign ad-hoc)",
@@ -625,10 +623,9 @@ fn check_devices(devices: Option<&[Device]>) -> Vec<Check> {
                     Devices and Simulators once; on the device turn on Settings > Privacy & Security > \
                     Developer Mode and restart it";
     let Some(devices) = devices else {
-        return vec![Check::problem(
+        return vec![Check::incomplete(
             S,
             "devices",
-            CheckStatus::Warn,
             "ios_devicectl_failed",
             "`xcrun devicectl list devices` did not run (it needs Xcode 15 or newer)",
             "install a current Xcode and select it with `sudo xcode-select -s /Applications/Xcode.app`",

@@ -38,11 +38,13 @@
 //! the listener and the emitter (the emitter's and the listener's own bodies and their ancestors
 //! never occlude, nor do sensors, at most `OCCLUSION_OBSTACLE_CAP`), within the section's
 //! `max_distance`. The edit world runs no physics, so the preview casts its rays through a physics
-//! world of its own that mirrors the edit world's `Collider`s at their world poses (rebuilt when a
-//! collider or its pose changes, built only while an occluding section plays). The amount, the
-//! voice's volume change and its low-pass cutoff come from the tuning (`AudioOcclusion`'s when the
-//! edit world has one, else the default), like the runtime's voice; a voice starts at the amount
-//! and a forward tick smooths toward it over the tick.
+//! world of its own that mirrors the edit world's `Collider`s at their world poses. The mirror is
+//! built once, while an occluding section plays. A later apply that finds the same colliders steps
+//! nothing. One added, removed or moved collider updates that mirror body and steps it; the other
+//! bodies stay. The amount, the voice's volume change and its low-pass cutoff come from the tuning
+//! (`AudioOcclusion`'s when the edit world has one, else the default), like the runtime's voice. A
+//! voice starts at the amount. A forward tick smooths toward the new amount; a seek or a same-time
+//! re-apply takes the ray amount at once.
 //!
 //! **Pitch-preserving sections** (`TimeScaleMode::PreservePitch`, a rate other than 1 inside
 //! `PRESERVE_PITCH_RANGE`) play the same stretch the runtime and the render-out play:
@@ -75,8 +77,12 @@
 //! into the bound mesh's material slot (`regia_media::VideoMaterial` on a stand-in, the material
 //! handed to the edit world's `MeshRenderer`), and the mesh gets its own material back when the
 //! section ends and on Stop. `MeshRenderer` is never saved or reflected, so a save or an undo
-//! snapshot never sees the bound material. UI image targets are listed with `target_not_previewed`
-//! and a `message`: they show in the running game's UI (the edit world draws no game UI).
+//! snapshot never sees the bound material. A UI image target uses the same stage session. The
+//! preview copies the published picture onto the bound node's `UiImage`, `UiVideo` and
+//! `UiVideoShown` (and queues it when the edit world has a `SharedUiRenderer`). Stop, leaving the
+//! section, or removing that section puts the node's own image and video components back. The
+//! preview never spawns into the edit world and never writes an authored `VideoPlayer`. An unbound
+//! UI name is `unbound`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -199,18 +205,29 @@ struct PreviewVideo {
     last_ns: u64,
 }
 
-/// A fullscreen or mesh section's session on the stage.
+/// A fullscreen, mesh or UI image section's session on the stage.
 #[derive(Debug)]
 struct StagedVideo {
     /// The session (its entity is on the stage).
     session: PreviewVideo,
-    /// `fullscreen` or `screen`.
+    /// `fullscreen`, `screen` or `ui_image`.
     kind: &'static str,
     /// The fullscreen layer and fit.
     fullscreen: Option<(i32, VideoFit)>,
     /// The bound mesh: the edit entity, its own material, the stand-in on the stage, and the
     /// material last handed to the mesh.
     mesh: Option<StagedMesh>,
+    /// The bound UI node and the components it had before the preview attached.
+    ui: Option<StagedUi>,
+}
+
+/// The UI node a staged session shows on, and the components to put back.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StagedUi {
+    entity: Entity,
+    image: Option<regia_ui::UiImage>,
+    video: Option<regia_ui::video::UiVideo>,
+    shown: Option<regia_ui::video::UiVideoShown>,
 }
 
 #[derive(Debug)]
@@ -226,7 +243,7 @@ struct StagedMesh {
 pub(super) struct PreviewMedia {
     voices: BTreeMap<Vec<usize>, PreviewVoice>,
     videos: BTreeMap<Vec<usize>, PreviewVideo>,
-    /// Fullscreen and mesh sections' sessions, on the stage.
+    /// Fullscreen, mesh and UI image sections' sessions, on the stage.
     staged: BTreeMap<Vec<usize>, StagedVideo>,
     /// The world the staged sessions live in (`None` while none runs).
     stage: Option<World>,
@@ -274,6 +291,7 @@ impl PreviewMedia {
                 "pending": self.stretches.pending(),
             },
             "occlusion_mirror_builds": self.occlusion.as_ref().map_or(0, |m| m.builds),
+            "occlusion_mirror_patched": self.occlusion.as_ref().map_or(0, |m| m.last_patched),
         })
     }
 }
@@ -495,14 +513,20 @@ pub(super) fn track_slope(
 
 /// A physics world mirroring the edit world's colliders, for the occlusion rays (the sequence
 /// preview's and the viewport's level audio, `crate::viewport_audio`).
+///
+/// The world keeps the physics schedules. The first construction runs the mirror app; a later
+/// change despawns, teleports or spawns only the bodies that differ and steps that same world.
 pub(crate) struct OcclusionMirror {
-    physics: regia_physics::PhysicsWorld,
+    world: World,
     layers: Option<regia_physics::PhysicsLayers>,
     /// The colliders it was built from (entity, collider, scale/rotation/translation).
     colliders: Vec<(Entity, regia_physics::Collider, [f32; 10])>,
     /// Edit entity to mirror entity.
     to_mirror: BTreeMap<Entity, Entity>,
     builds: u64,
+    /// Edit entities whose mirror body was written, spawned or despawned on the last update.
+    /// Zero when the snapshot matched and nothing was stepped.
+    last_patched: u64,
 }
 
 impl std::fmt::Debug for OcclusionMirror {
@@ -510,6 +534,7 @@ impl std::fmt::Debug for OcclusionMirror {
         f.debug_struct("OcclusionMirror")
             .field("colliders", &self.colliders.len())
             .field("builds", &self.builds)
+            .field("last_patched", &self.last_patched)
             .finish()
     }
 }
@@ -554,18 +579,202 @@ fn edit_colliders(world: &mut World) -> Vec<(Entity, regia_physics::Collider, [f
     out
 }
 
-/// Brings the mirror in `slot` up to date with the edit world's colliders (rebuilt only on a
-/// change).
+/// Brings the mirror in `slot` up to date with the edit world's colliders.
+///
+/// An equal snapshot assigns layers and patches nothing. A differing snapshot updates only the
+/// added, removed or changed bodies and steps the stored world. A mirror that cannot take that
+/// patch is built again, which is the only time `builds` increases after the first construction.
 pub(crate) fn ensure_mirror(world: &mut World, slot: &mut Option<OcclusionMirror>) {
-    let colliders = edit_colliders(world);
+    let mut colliders = edit_colliders(world);
     let layers = world.get_resource::<regia_physics::PhysicsLayers>().cloned();
     if let Some(mirror) = slot.as_mut()
         && mirror.colliders == colliders
     {
         mirror.layers = layers;
+        mirror.last_patched = 0;
         return;
     }
+    if let Some(mirror) = slot.as_mut() {
+        match patch_mirror(mirror, colliders, layers.clone()) {
+            Ok(()) => return,
+            Err(returned) => colliders = returned,
+        }
+    }
     let _span = tracing::debug_span!(target: "regia_editor", "seq_preview_occlusion_mirror").entered();
+    let builds = slot.as_ref().map_or(0, |m| m.builds) + 1;
+    *slot = build_mirror(colliders, layers, builds);
+}
+
+fn pose_transform(pose: &[f32; 10]) -> Transform {
+    Transform {
+        translation: Vec3::new(pose[7], pose[8], pose[9]),
+        rotation: Quat::from_xyzw(pose[3], pose[4], pose[5], pose[6]),
+        scale: Vec3::new(pose[0], pose[1], pose[2]),
+    }
+}
+
+/// One difference between the stored collider snapshot and the edit world's.
+enum MirrorEdit {
+    Remove(Entity),
+    /// `shape` includes a scale change: the collider is rebuilt from the component and the scale.
+    Write {
+        index: usize,
+        shape: bool,
+        pose: bool,
+    },
+    Add {
+        index: usize,
+    },
+}
+
+fn mirror_edits(
+    old: &[(Entity, regia_physics::Collider, [f32; 10])],
+    next: &[(Entity, regia_physics::Collider, [f32; 10])],
+) -> Vec<MirrorEdit> {
+    let mut edits = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    while i < old.len() || j < next.len() {
+        match (old.get(i), next.get(j)) {
+            (Some((previous, previous_collider, previous_pose)), Some((entity, collider, pose)))
+                if previous.to_bits() == entity.to_bits() =>
+            {
+                let scale_changed = previous_pose[..3] != pose[..3];
+                let shape = previous_collider != collider || scale_changed;
+                let pose_changed = previous_pose != pose;
+                if shape || pose_changed {
+                    edits.push(MirrorEdit::Write {
+                        index: j,
+                        shape,
+                        pose: pose_changed,
+                    });
+                }
+                i += 1;
+                j += 1;
+            }
+            (Some((previous, _, _)), other)
+                if other.is_none_or(|(entity, _, _)| previous.to_bits() < entity.to_bits()) =>
+            {
+                edits.push(MirrorEdit::Remove(*previous));
+                i += 1;
+            }
+            _ => {
+                edits.push(MirrorEdit::Add { index: j });
+                j += 1;
+            }
+        }
+    }
+    edits
+}
+
+fn mirror_ready(mirror: &OcclusionMirror) -> bool {
+    mirror
+        .world
+        .get_resource::<regia_physics::PhysicsWorld>()
+        .is_some()
+        && mirror
+            .to_mirror
+            .values()
+            .all(|entity| mirror.world.get_entity(*entity).is_ok())
+}
+
+/// Applies `next` to the stored world. `Err` returns `next` so the caller can build again.
+fn patch_mirror(
+    mirror: &mut OcclusionMirror,
+    next: Vec<(Entity, regia_physics::Collider, [f32; 10])>,
+    layers: Option<regia_physics::PhysicsLayers>,
+) -> Result<(), Vec<(Entity, regia_physics::Collider, [f32; 10])>> {
+    if !mirror_ready(mirror) {
+        return Err(next);
+    }
+    let edits = mirror_edits(&mirror.colliders, &next);
+    if edits.is_empty() {
+        return Err(next);
+    }
+    let mut patched = 0u64;
+    for edit in edits {
+        match edit {
+            MirrorEdit::Remove(entity) => {
+                let Some(mirror_entity) = mirror.to_mirror.remove(&entity) else {
+                    return Err(next);
+                };
+                let _ = mirror.world.despawn(mirror_entity);
+                patched += 1;
+            }
+            MirrorEdit::Write { index, shape, pose } => {
+                let prepared = {
+                    let (entity, collider, pose_bits) = &next[index];
+                    (
+                        mirror.to_mirror.get(entity).copied(),
+                        pose_transform(pose_bits),
+                        shape.then(|| collider.clone()),
+                    )
+                };
+                let (Some(mirror_entity), pose_value, replacement) = prepared else {
+                    return Err(next);
+                };
+                if pose
+                    && !regia_physics::teleport(
+                        &mut mirror.world,
+                        mirror_entity,
+                        pose_value,
+                        regia_physics::TeleportVelocity::Keep,
+                    )
+                {
+                    return Err(next);
+                }
+                if let Some(collider) = replacement {
+                    let Ok(mut body) = mirror.world.get_entity_mut(mirror_entity) else {
+                        return Err(next);
+                    };
+                    body.insert(collider);
+                }
+                patched += 1;
+            }
+            MirrorEdit::Add { index } => {
+                let (edit_entity, spawned) = {
+                    let (entity, collider, pose_bits) = &next[index];
+                    (
+                        *entity,
+                        (
+                            pose_transform(pose_bits),
+                            regia_physics::RigidBody::static_body(),
+                            collider.clone(),
+                        ),
+                    )
+                };
+                let mirror_entity = mirror.world.spawn(spawned).id();
+                mirror.to_mirror.insert(edit_entity, mirror_entity);
+                patched += 1;
+            }
+        }
+    }
+    if patched == 0 {
+        return Err(next);
+    }
+    step_mirror(&mut mirror.world);
+    mirror.colliders = next;
+    mirror.layers = layers;
+    mirror.last_patched = patched;
+    Ok(())
+}
+
+/// Steps the stored mirror the same number of frames the first construction runs.
+fn step_mirror(world: &mut World) {
+    use regia_app::prelude::App;
+    let mut app = App::new();
+    std::mem::swap(app.world_mut(), world);
+    for _ in 0..MIRROR_UPDATES {
+        app.update();
+    }
+    std::mem::swap(app.world_mut(), world);
+}
+
+fn build_mirror(
+    colliders: Vec<(Entity, regia_physics::Collider, [f32; 10])>,
+    layers: Option<regia_physics::PhysicsLayers>,
+    builds: u64,
+) -> Option<OcclusionMirror> {
     use regia_app::prelude::{App, FixedTime, TimeUpdateStrategy};
     let mut app = App::new();
     app.insert_resource(TimeUpdateStrategy::ManualDuration(
@@ -576,16 +785,11 @@ pub(crate) fn ensure_mirror(world: &mut World, slot: &mut Option<OcclusionMirror
     app.insert_resource(fixed)
         .add_plugins(regia_physics::PhysicsPlugin);
     let mut to_mirror = BTreeMap::new();
-    for (entity, collider, p) in &colliders {
-        let transform = Transform {
-            translation: Vec3::new(p[7], p[8], p[9]),
-            rotation: Quat::from_xyzw(p[3], p[4], p[5], p[6]),
-            scale: Vec3::new(p[0], p[1], p[2]),
-        };
+    for (entity, collider, pose) in &colliders {
         let mirror = app
             .world_mut()
             .spawn((
-                transform,
+                pose_transform(pose),
                 regia_physics::RigidBody::static_body(),
                 collider.clone(),
             ))
@@ -595,17 +799,16 @@ pub(crate) fn ensure_mirror(world: &mut World, slot: &mut Option<OcclusionMirror
     for _ in 0..MIRROR_UPDATES {
         app.update();
     }
-    let builds = slot.as_ref().map_or(0, |m| m.builds) + 1;
-    *slot = app
-        .world_mut()
-        .remove_resource::<regia_physics::PhysicsWorld>()
-        .map(|physics| OcclusionMirror {
-            physics,
-            layers,
-            colliders,
-            to_mirror,
-            builds,
-        });
+    let world = std::mem::replace(app.world_mut(), World::new());
+    world.get_resource::<regia_physics::PhysicsWorld>()?;
+    Some(OcclusionMirror {
+        world,
+        layers,
+        colliders,
+        to_mirror,
+        builds,
+        last_patched: 0,
+    })
 }
 
 /// `entity` and its ancestors in the edit world, as mirror entities.
@@ -635,8 +838,11 @@ pub(crate) fn obstacles(mirror: &OcclusionMirror, from: Vec3, to: Vec3, ignore: 
     if distance < 1e-3 || !distance.is_finite() {
         return 0;
     }
+    let Some(physics) = mirror.world.get_resource::<regia_physics::PhysicsWorld>() else {
+        return 0;
+    };
     let queries = regia_physics::WorldQueries {
-        world: &mirror.physics,
+        world: physics,
         layers: mirror.layers.as_ref(),
     };
     let mut hits: Vec<Entity> = Vec::new();
@@ -1013,8 +1219,10 @@ pub(super) fn sync_sounds(
                 job.rate as f32 * doppler
             };
             let amount = match (heard.and_then(|h| h.occlusion), media.voices.get(&job.path)) {
-                (Some(target), Some(running)) => tuning.smooth(running.occlusion, target, step as f32),
-                (Some(target), None) => target,
+                (Some(target), Some(running)) if step > 0.0 => {
+                    tuning.smooth(running.occlusion, target, step as f32)
+                }
+                (Some(target), _) => target,
                 (None, _) => 0.0,
             };
             let occluding = heard.is_some_and(|h| h.occlusion.is_some());
@@ -1291,26 +1499,43 @@ fn video_slot(slot: VideoScreenSlot) -> VideoSlot {
     }
 }
 
-/// Opens `job`'s source in a session on the stage: a fullscreen layer, or a stand-in carrying the
-/// bound mesh's renderer with a `VideoMaterial` on the session.
+/// Opens `job`'s source in a session on the stage: a fullscreen layer, a stand-in carrying the
+/// bound mesh's renderer, or a UI image session whose picture is copied onto `bound`.
 fn open_staged(
     world: &mut World,
     media: &mut PreviewMedia,
     job: &VideoJob,
-    mesh: Option<Entity>,
+    bound: Option<Entity>,
 ) -> Result<StagedVideo, String> {
     let Some(files) = media_files(world) else {
         return Err("no_project".to_string());
     };
     let settings = world.get_resource::<MediaSettings>().cloned().unwrap_or_default();
-    let own = match mesh {
-        Some(entity) => Some(
+    let screen = if matches!(job.target, VideoTarget::Screen { .. }) {
+        let entity = bound.ok_or_else(|| "unbound".to_string())?;
+        Some((
+            entity,
             world
                 .get::<MeshRenderer>(entity)
                 .cloned()
                 .ok_or_else(|| "no_mesh".to_string())?,
-        ),
-        None => None,
+        ))
+    } else {
+        None
+    };
+    let ui = if matches!(job.target, VideoTarget::UiImage(_)) {
+        let entity = bound.ok_or_else(|| "target_gone".to_string())?;
+        if world.get_entity(entity).is_err() {
+            return Err("target_gone".to_string());
+        }
+        Some(StagedUi {
+            entity,
+            image: world.get::<regia_ui::UiImage>(entity).copied(),
+            video: world.get::<regia_ui::video::UiVideo>(entity).copied(),
+            shown: world.get::<regia_ui::video::UiVideoShown>(entity).copied(),
+        })
+    } else {
+        None
     };
     let stage = media.stage.get_or_insert_with(World::new);
     let session = stage.spawn(session_player(&job.video)).id();
@@ -1332,9 +1557,10 @@ fn open_staged(
         kind: job.target.kind(),
         fullscreen: None,
         mesh: None,
+        ui,
     };
-    match (&job.target, mesh.zip(own)) {
-        (VideoTarget::Fullscreen { layer, fit }, _) => {
+    match &job.target {
+        VideoTarget::Fullscreen { layer, fit } => {
             stage.entity_mut(session).insert(VideoFullscreen {
                 fit: media_fit(*fit),
                 layer: *layer,
@@ -1342,27 +1568,63 @@ fn open_staged(
             });
             staged.fullscreen = Some((*layer, *fit));
         }
-        (VideoTarget::Screen { slot, .. }, Some((entity, renderer))) => {
-            let own = renderer.material.clone();
-            let stand_in = stage
-                .spawn((
-                    renderer,
-                    VideoMaterial {
-                        player: session,
-                        slot: video_slot(*slot),
-                    },
-                ))
-                .id();
-            staged.mesh = Some(StagedMesh {
-                entity,
-                own,
-                stand_in,
-                bound: None,
-            });
+        VideoTarget::Screen { slot, .. } => {
+            if let Some((entity, renderer)) = screen {
+                let own = renderer.material.clone();
+                let stand_in = stage
+                    .spawn((
+                        renderer,
+                        VideoMaterial {
+                            player: session,
+                            slot: video_slot(*slot),
+                        },
+                    ))
+                    .id();
+                staged.mesh = Some(StagedMesh {
+                    entity,
+                    own,
+                    stand_in,
+                    bound: None,
+                });
+            }
         }
-        _ => {}
+        VideoTarget::Player(_) | VideoTarget::UiImage(_) => {}
     }
     Ok(staged)
+}
+
+/// Puts a UI node's authored image and video components back.
+fn restore_ui_node(world: &mut World, ui: StagedUi) {
+    let Ok(mut entity) = world.get_entity_mut(ui.entity) else {
+        return;
+    };
+    entity.remove::<(regia_ui::video::UiVideo, regia_ui::video::UiVideoShown)>();
+    match ui.image {
+        Some(image) => {
+            entity.insert(image);
+        }
+        None => {
+            entity.remove::<regia_ui::UiImage>();
+        }
+    }
+    if let Some(video) = ui.video {
+        entity.insert(video);
+    }
+    if let Some(shown) = ui.shown {
+        entity.insert(shown);
+    }
+}
+
+/// The UI nodes a running preview is showing on (copies; the sessions stay).
+pub(super) fn staged_ui_nodes(media: &PreviewMedia) -> Vec<StagedUi> {
+    media.staged.values().filter_map(|staged| staged.ui).collect()
+}
+
+/// Puts every staged UI node back without closing its session.
+pub(super) fn restore_staged_ui(world: &mut World, nodes: &[StagedUi]) {
+    for ui in nodes {
+        restore_ui_node(world, *ui);
+    }
 }
 
 /// Closes a staged session; a mesh gets its own material back (when it still shows ours).
@@ -1376,6 +1638,9 @@ fn release_staged(world: &mut World, stage: Option<&mut World>, staged: StagedVi
             let _ = stage.despawn(mesh.stand_in);
         }
     }
+    if let Some(ui) = staged.ui {
+        restore_ui_node(world, ui);
+    }
     if let Some(mesh) = staged.mesh
         && let Some(mut renderer) = world.get_mut::<MeshRenderer>(mesh.entity)
         && mesh
@@ -1385,6 +1650,27 @@ fn release_staged(world: &mut World, stage: Option<&mut World>, staged: StagedVi
     {
         renderer.material = mesh.own;
     }
+}
+
+/// Fullscreen matches any binding. A mesh or UI session matches only its bound entity.
+fn staged_bound_matches(staged: &StagedVideo, entity: Option<Entity>) -> bool {
+    match (&staged.mesh, &staged.ui) {
+        (Some(mesh), _) => entity == Some(mesh.entity),
+        (None, Some(ui)) => entity == Some(ui.entity),
+        (None, None) => true,
+    }
+}
+
+/// The same staged session: source, kind, fullscreen layer and the bound node.
+/// The section's index path is not part of this. Removing an earlier track renumbers
+/// later paths, and the session stays.
+fn same_staged_session(staged: &StagedVideo, job: &VideoJob, entity: Option<Entity>) -> bool {
+    job.video == staged.session.source
+        && job.target.kind() == staged.kind
+        && staged
+            .fullscreen
+            .is_none_or(|f| matches!(job.target, VideoTarget::Fullscreen { layer, fit } if (layer, fit) == f))
+        && staged_bound_matches(staged, entity)
 }
 
 /// Opens, drives and gives back the targets of `jobs` (see the module docs).
@@ -1402,10 +1688,11 @@ pub(super) fn sync_videos(world: &mut World, player: Entity, jobs: Vec<VideoJob>
             .as_deref()
             .and_then(|name| super::resolve_binding(world, player, name));
         let problem = match (&job.target, entity) {
-            (VideoTarget::Player(_) | VideoTarget::Screen { .. }, Some(_)) => None,
-            (VideoTarget::Player(_) | VideoTarget::Screen { .. }, None) => Some("unbound"),
+            (VideoTarget::Player(_) | VideoTarget::Screen { .. } | VideoTarget::UiImage(_), Some(_)) => None,
+            (VideoTarget::Player(_) | VideoTarget::Screen { .. } | VideoTarget::UiImage(_), None) => {
+                Some("unbound")
+            }
             (VideoTarget::Fullscreen { .. }, _) => None,
-            (VideoTarget::UiImage(_), _) => Some("target_not_previewed"),
         };
         if problem.is_none() && entity.is_some() {
             wanted.retain(|(_, e, p)| !(p.is_none() && *e == entity));
@@ -1415,7 +1702,7 @@ pub(super) fn sync_videos(world: &mut World, player: Entity, jobs: Vec<VideoJob>
     let staged_target = |job: &VideoJob| {
         matches!(
             job.target,
-            VideoTarget::Fullscreen { .. } | VideoTarget::Screen { .. }
+            VideoTarget::Fullscreen { .. } | VideoTarget::Screen { .. } | VideoTarget::UiImage(_)
         )
     };
     // Sections that ended or now point elsewhere give their player back.
@@ -1438,20 +1725,14 @@ pub(super) fn sync_videos(world: &mut World, player: Entity, jobs: Vec<VideoJob>
             release_video(world, running);
         }
     }
+    // Path is not compared. An earlier track's removal renumbers a later section, and that
+    // section keeps the session it already opened.
     let stale: Vec<Vec<usize>> = media
         .staged
         .iter()
-        .filter(|(path, staged)| {
+        .filter(|(_, staged)| {
             !wanted.iter().any(|(job, entity, problem)| {
-                problem.is_none()
-                    && staged_target(job)
-                    && &&job.path == path
-                    && job.video == staged.session.source
-                    && job.target.kind() == staged.kind
-                    && staged.fullscreen.is_none_or(
-                        |f| matches!(job.target, VideoTarget::Fullscreen { layer, fit } if (layer, fit) == f),
-                    )
-                    && staged.mesh.as_ref().map(|m| m.entity) == entity.filter(|_| staged.mesh.is_some())
+                problem.is_none() && staged_target(job) && same_staged_session(staged, job, *entity)
             })
         })
         .map(|(path, _)| path.clone())
@@ -1459,6 +1740,24 @@ pub(super) fn sync_videos(world: &mut World, player: Entity, jobs: Vec<VideoJob>
     for path in stale {
         if let Some(staged) = media.staged.remove(&path) {
             release_staged(world, media.stage.as_mut(), staged);
+        }
+    }
+    let carried: Vec<(Vec<usize>, Vec<usize>)> = wanted
+        .iter()
+        .filter_map(|(job, entity, problem)| {
+            if problem.is_some() || !staged_target(job) || media.staged.contains_key(&job.path) {
+                return None;
+            }
+            let old = media
+                .staged
+                .iter()
+                .find_map(|(path, staged)| same_staged_session(staged, job, *entity).then(|| path.clone()))?;
+            Some((old, job.path.clone()))
+        })
+        .collect();
+    for (old, new) in carried {
+        if let Some(staged) = media.staged.remove(&old) {
+            media.staged.insert(new, staged);
         }
     }
     let mut out = Vec::with_capacity(wanted.len());
@@ -1469,8 +1768,7 @@ pub(super) fn sync_videos(world: &mut World, player: Entity, jobs: Vec<VideoJob>
         if problem.is_none() && staged_target(&job) {
             if !media.staged.contains_key(&job.path) {
                 media.video_opens += 1;
-                let mesh = entity.filter(|_| matches!(job.target, VideoTarget::Screen { .. }));
-                match open_staged(world, media, &job, mesh) {
+                match open_staged(world, media, &job, entity) {
                     Ok(staged) => {
                         media.staged.insert(job.path.clone(), staged);
                     }
@@ -1501,9 +1799,7 @@ pub(super) fn sync_videos(world: &mut World, player: Entity, jobs: Vec<VideoJob>
                 }
             }
         }
-        let message = (problem == Some("target_not_previewed")).then_some(
-            "a UI image target shows in the running game's UI; the edit world draws no game UI (preview it with Play)",
-        );
+        let message: Option<&str> = None;
         out.push(json!({
             "path": job.path,
             "track": job.track,
@@ -1519,6 +1815,50 @@ pub(super) fn sync_videos(world: &mut World, player: Entity, jobs: Vec<VideoJob>
     }
     publish_staged(world, media, &published, &mut out);
     media.videos_json = out;
+}
+
+/// Copies each UI session's published picture onto its edit-world node.
+fn present_ui_frames(world: &mut World, stage: &World, staged: &BTreeMap<Vec<usize>, StagedVideo>) {
+    let Some(source) = stage.get_resource::<MediaFrameSource>() else {
+        return;
+    };
+    for item in staged.values() {
+        let Some(ui) = item.ui else {
+            continue;
+        };
+        let player = item.session.entity.to_bits();
+        let Some((serial, width, height, rgba)) = source.rgba(player) else {
+            continue;
+        };
+        let info = source.frame(player);
+        let image_id = regia_ui::video::VIDEO_IMAGE_BASE | (ui.entity.to_bits() & 0xFFFF_FFFF);
+        if let Some(renderer) = world.get_resource::<regia_ui::SharedUiRenderer>() {
+            renderer.lock().queue_dynamic_image(image_id, width, height, rgba);
+        }
+        let uploads = world
+            .get::<regia_ui::video::UiVideoShown>(ui.entity)
+            .map_or(1, |shown| shown.uploads.saturating_add(1));
+        let shown = regia_ui::video::UiVideoShown {
+            image: image_id,
+            serial,
+            pts_ns: info.as_ref().and_then(|frame| frame.pts_ns),
+            fallback: info.as_ref().is_some_and(|frame| frame.fallback),
+            uploads,
+        };
+        let Ok(mut entity) = world.get_entity_mut(ui.entity) else {
+            continue;
+        };
+        entity.insert((
+            regia_ui::video::UiVideo::new(player),
+            regia_ui::UiImage {
+                id: image_id,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                tint: regia_ui::UiColor::WHITE,
+                preserve_aspect: true,
+            },
+            shown,
+        ));
+    }
 }
 
 /// Runs the frame publisher over the stage, hands each mesh section's bound material to its mesh,
@@ -1564,6 +1904,7 @@ fn publish_staged(
         }
         mesh.bound = Some(material);
     }
+    present_ui_frames(world, stage, &media.staged);
     for (index, path) in published {
         let Some(staged) = media.staged.get(path) else {
             continue;

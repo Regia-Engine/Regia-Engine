@@ -951,6 +951,86 @@ fn a_crate_reexported_whole_lists_like_the_module_it_replaced() {
     assert_eq!(before, after);
 }
 
+/// ADR-15801: a facade crate that glob-re-exports its internal umbrella (`pub use host_internal::*;`,
+/// listed in `MOVED_MODULES`) keeps the same root snapshot lines as the pre-split umbrella.
+#[test]
+fn a_crate_reexported_by_glob_lists_at_the_facade_root() {
+    let as_single = unique_temp_dir("api-scan-facade-single");
+    let before = write_crate(
+        &as_single,
+        "host",
+        &[
+            ("lib.rs", "pub mod grid;\npub use self::grid::Cell as Alias;\n"),
+            ("grid.rs", DET_GRID),
+        ],
+    );
+    let as_split = unique_temp_dir("api-scan-facade-split");
+    write_crate(
+        &as_split,
+        "host_internal",
+        &[
+            ("lib.rs", "pub mod grid;\npub use crate::grid::Cell as Alias;\n"),
+            ("grid.rs", DET_GRID),
+        ],
+    );
+    let after = write_crate(
+        &as_split,
+        "host",
+        &[(
+            "lib.rs",
+            "#[cfg(feature = \"link-static\")]\npub use host_internal::*;\n",
+        )],
+    );
+    let before = scan_crate(&before).expect("scan single crate");
+    let after = scan_crate_with(&after, &["host_internal"]).expect("scan facade crate");
+    assert_eq!(before, after);
+}
+
+/// ADR-17672: a module that moved into a workspace crate listed in `MOVED_MODULES` and is re-exported by
+/// name keeps its snapshot lines, as does one item of a moved private module. An item the sibling opened
+/// for its host only (`#[doc(hidden)]`) and a module the host does not re-export publicly add none.
+#[test]
+fn modules_reexported_one_by_one_from_a_sibling_list_as_before() {
+    let wire = "pub struct Frame { pub id: u32 }\nimpl Frame { pub fn new() -> Self { Self { id: 0 } } }\n";
+    let as_modules = unique_temp_dir("api-scan-named-mod");
+    let before = write_crate(
+        &as_modules,
+        "host",
+        &[
+            ("lib.rs", "pub mod wire;\nmod kinds;\npub use kinds::Kind;\n"),
+            ("wire.rs", &format!("{wire}pub(crate) fn inner() {{}}\n")),
+            ("kinds.rs", "pub enum Kind { A }\npub(crate) fn other() {}\n"),
+        ],
+    );
+    let as_crate = unique_temp_dir("api-scan-named-crate");
+    write_crate(
+        &as_crate,
+        "host_core",
+        &[
+            ("lib.rs", "pub mod wire;\n#[doc(hidden)]\npub mod kinds;\n"),
+            ("wire.rs", &format!("{wire}#[doc(hidden)]\npub fn inner() {{}}\n")),
+            (
+                "kinds.rs",
+                "pub enum Kind { A }\n#[doc(hidden)]\npub fn other() {}\n",
+            ),
+        ],
+    );
+    let after = write_crate(
+        &as_crate,
+        "host",
+        &[(
+            "lib.rs",
+            "pub use host_core::wire;\nuse host_core::kinds;\npub use kinds::Kind;\n",
+        )],
+    );
+    let before = scan_crate(&before).expect("scan the module form");
+    let unlisted = scan_crate(&after).expect("scan the crate form, sibling not listed as moved");
+    assert_ne!(before, unlisted);
+    let after = scan_crate_with(&after, &["host_core"]).expect("scan the crate form");
+    assert!(keys(&after).contains(&"wire::Frame::new"), "{:?}", keys(&after));
+    assert_eq!(before, after);
+}
+
 // ---- the repository's own snapshots (ADR-2527, ADR-12409) ----
 
 /// The committed snapshots are the compatibility baseline: every removed or changed public item of

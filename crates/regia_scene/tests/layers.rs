@@ -5,7 +5,7 @@
 
 use regia_app::prelude::*;
 use regia_core::id::Guid;
-use regia_scene::components::EntityGuid;
+use regia_scene::components::{EntityGuid, Name};
 use regia_scene::layers::{
     LEVEL_LAYERS_PATH, LayerChanged, LayerDefs, LayerDefsLibrary, LayerMembership, LayerParked, LayerPeers,
     LayerState, LayerTable, LevelLayers, Side, validate_level,
@@ -505,6 +505,52 @@ fn a_despawned_member_brings_back_its_whole_template_subtree() {
             assert_eq!(link, parent, "child {id:#x} is back under its parent");
         }
     }
+}
+
+#[test]
+fn an_unloaded_layer_keeps_edits_but_not_deleted_children_or_previous_loads() {
+    let mut app = family_app();
+    app.insert_resource(regia_scene::spawn::UnknownTypePolicyOption::Preserve);
+    let deleted = entity_of(&mut app, HIGH_CHILD);
+    app.world_mut().entity_mut(deleted).despawn();
+    let plain = entity_of(&mut app, PLAIN_CHILD);
+    app.world_mut().entity_mut(plain).insert(Name::new("Edited"));
+    assert!(request(&mut app, "night", LayerState::Absent, false));
+    let snapshot = regia_scene::level::snapshot_level(app.world_mut(), LEVEL).expect("snapshot");
+    assert_eq!(snapshot.scene.entities.len(), 3);
+    assert!(snapshot.scene.entities.iter().any(|r| r.guid == guid(PLAIN_CHILD)
+        && r.parent == Some(guid(PARENT))
+        && r.name.as_deref() == Some("Edited")));
+    assert!(request(&mut app, "night", LayerState::Live, false));
+    let plain = entity_of(&mut app, PLAIN_CHILD);
+    assert_eq!(app.world().get::<Name>(plain).expect("edit").as_str(), "Edited");
+    assert!(request(&mut app, "night", LayerState::Absent, false));
+    open_level(app.world_mut(), LEVEL, LoadMode::Replace).expect("reload");
+    let fresh = regia_scene::level::snapshot_level(app.world_mut(), LEVEL).expect("fresh load");
+    assert_eq!(fresh.scene.entities.len(), 4);
+    assert!(
+        fresh
+            .scene
+            .entities
+            .iter()
+            .all(|r| r.name.as_deref() != Some("Edited"))
+    );
+}
+
+#[test]
+fn unloading_keeps_a_subtree_with_a_child_awaiting_level_adoption() {
+    let mut app = family_app();
+    app.insert_resource(regia_scene::spawn::UnknownTypePolicyOption::Preserve);
+    let parent = entity_of(&mut app, PARENT);
+    let child = app.world_mut().spawn((Name::new("New"), ChildOf(parent))).id();
+    assert!(request(&mut app, "night", LayerState::Absent, false));
+    assert!(marker(&app, parent).is_some());
+    assert_eq!(
+        app.world().get::<ChildOf>(child).map(ChildOf::parent),
+        Some(parent)
+    );
+    assert!(request(&mut app, "night", LayerState::Live, false));
+    assert_eq!(app.world().get::<Name>(child).expect("kept").as_str(), "New");
 }
 
 #[test]

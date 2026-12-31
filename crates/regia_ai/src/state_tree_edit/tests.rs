@@ -1058,3 +1058,46 @@ fn rv2_versioned_writer_promotes_each_v2_feature_from_v1() {
         assert_eq!(parse_statetree_ron(&text).expect("parses"), def);
     }
 }
+
+/// A `bt:` task is a behavior tree file, not a registered task: the validator accepts what the
+/// compiler accepts and names a bad path.
+#[test]
+fn a_behavior_tree_task_is_not_an_unknown_task() {
+    const LEAF: &str = "(format_version: 2, root: 0, nodes: [(name: \"leaf\", kind: leaf, children: [], key: \"\", seconds: 0.0, times: None, task: \"game::Patrol\", policy: require_all)])";
+    let def = |task: &str| {
+        let text =
+            format!("(format_version: 2, root: \"Root\", states: [(name: \"Root\", tasks: [\"{task}\"])])");
+        parse_statetree_ron(&text).expect("parses")
+    };
+    let load = |path: &str| (path == "ai/patrol.bt.ron").then(|| LEAF.to_string());
+    let registry = registry();
+    let codes = |task: &str, load: Option<&IncludeLoader<'_>>| {
+        validate(
+            &def(task),
+            ValidateOptions {
+                registry: Some(&registry),
+                load,
+                self_path: None,
+            },
+        )
+        .into_iter()
+        .map(|i| (i.code, i.path))
+        .collect::<Vec<_>>()
+    };
+    compiles(&def("bt:ai/patrol.bt.ron"), &load);
+    assert_eq!(codes("bt:ai/patrol.bt.ron", Some(&load)), []);
+    // Without a loader the file is not checked, as an include is not.
+    assert_eq!(codes("bt:ai/patrol.bt.ron", None), []);
+    assert_eq!(
+        codes("bt:ai/patrol.ron", None),
+        [("bad_behavior_tree", "states/Root/tasks/0".to_string())]
+    );
+    assert_eq!(
+        codes("bt:ai/missing.bt.ron", Some(&load)),
+        [("bad_behavior_tree", "states/Root".to_string())]
+    );
+    assert_eq!(
+        codes("game::Nope", None),
+        [("unknown_task", "states/Root/tasks/0".to_string())]
+    );
+}

@@ -44,7 +44,13 @@ def main():
             targets += sorted(f[:-3] for f in os.listdir(tdir) if f.endswith(".rs"))
         else:
             targets.append(t)
-    os.makedirs(os.path.join(stage, "bin"), exist_ok=True)
+    # Staging a suite again replaces it: an executable with another hash left from the last build would run too, and
+    # its results would count under the same name.
+    bin_dir = os.path.join(stage, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    for old in os.listdir(bin_dir):
+        if old.startswith(f"{name}__"):
+            os.remove(os.path.join(bin_dir, old))
     files = os.listdir(deps)
     missing = 0
     for t in targets:
@@ -59,7 +65,7 @@ def main():
             missing += 1
             continue
         best = max(cands, key=lambda f: os.stat(os.path.join(deps, f)).st_mtime)
-        shutil.copy2(os.path.join(deps, best), os.path.join(stage, "bin", f"{name}__{best}"))
+        shutil.copy2(os.path.join(deps, best), os.path.join(bin_dir, f"{name}__{best}"))
     if s["goldens"] != "-":
         d = os.path.join(stage, "goldens", name)
         shutil.rmtree(d, ignore_errors=True)

@@ -249,11 +249,13 @@ pub fn texture_format_stats(cache_dir: &Path, platform: &str) -> Result<Option<T
         .filter(|e| e.type_path == COOKED_TEXTURE_TYPE_PATH)
     {
         let file = cache_dir.join(format!("{}.fckd", entry.id));
-        let row = std::fs::read(&file).map_err(|e| e.to_string()).and_then(|bytes| {
-            let (_, payload) = decode_cooked_file(&bytes).map_err(|e| e.to_string())?;
-            let texture = CookedTexture::from_postcard(payload).map_err(|e| e.to_string())?;
-            texture_row(&entry.path, &texture)
-        });
+        let row = regia_asset::cook_set::read(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                let (_, payload) = decode_cooked_file(&bytes).map_err(|e| e.to_string())?;
+                let texture = CookedTexture::from_postcard(payload).map_err(|e| e.to_string())?;
+                texture_row(&entry.path, &texture)
+            });
         match row {
             Ok(row) => rows.push(row),
             Err(err) => unreadable.push(format!("{}: {err}", entry.path)),

@@ -23,9 +23,12 @@ vehicles and structures using per-part convex hulls (`CollisionModel`), oriented
   `aloft`, or their vertical offset exceeds their horizontal separation, and otherwise separates
   horizontally; optional `HeadOnCone` deflects foot bodies cleanly off a moving craft's nose.
 - **Impact damage:** parameterized `ImpactDamageParams` (`ImpactDamageCurve::None`, `Linear`, or
-  `Quadratic`) scores ram contacts (moving-vs-moving and static obstacles via `speed_change`), foot
-  contacts (via closing speed), terrain wall hits, and vertical hard landings (respecting
-  `hover_landing_damage`, `friendly_fire_moving`, and `min_unhurt_speed`).
+  `Quadratic`, with configurable reference mass via `ImpactDamageParams::hover_quadratic_with_mass`,
+  `ImpactDamageCurve::eval_with_mass`, and `ImpactDamageMass::{Nominal, Striker, SelfMass, Fixed}`,
+  ADR-15911) scores ram contacts (moving-vs-moving and static obstacles via
+  `speed_change`), foot contacts (via closing speed), terrain wall hits, and vertical hard landings
+  (respecting `hover_landing_damage`, `friendly_fire_moving`, and `min_unhurt_speed`;
+  `record_ground_impact_with_mass` supplies explicit body mass).
 - **Per-part hull import:** `CollisionModel::decode_with_magic`, `CollisionModel::encode_with_magic`,
   `CollisionModel::from_part_points`, and `HullRegistry::{import_canonical, import_with_magic,
   import_part_points}` import binary per-part hull models under canonical `RGCOLM01` or any
@@ -84,15 +87,16 @@ bounds/floor, and optional ground impacts.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `bodies` | array | yes | 1..=128 bodies with `id`, `position`, optional `start`, `velocity`, `rotation` (`{ right, up, front }`), `shape` (`{ kind: "none"\|"sphere"\|"box"\|"hull", ... }`), `mass`, `moving`, `hull_key`, `team`, `aloft`, `slippery`, `foot`, `graced`. |
+| `bodies` | array | yes | 1..=128 bodies with `id`, `position`, optional `start`, `velocity`, `rotation` (`{ right, up, front }`), `shape` (`{ kind: "none"\|"sphere"\|"box"\|"hull", ... }`), `mass`, `moving`, `hull_key`, `team`, `aloft`, `slippery`, `foot`, `graced`, `single_contact`. |
 | `hulls` | object | no | Optional map from `hull_key` to `{ bytes_hex, magic_hex? }` or `{ parts, hull_params? }` (up to 32 models). |
 | `preset` | string | no | `"default"`, `"hover_legacy"`, `"hover_capture"`, or `"hover_observed"`. |
-| `params` | object | no | Optional `HullSatParams` overrides (`cell`, `edge_axes`, `solver_passes`, `restitution`, `friction`, `keep`, `moving`, `fixed`, `rest_speed`, `slop`, `max_push`, `vertical_normal`, `min_horizontal`, `fixed_body_mass`, `collided_speed2`, `sphere_face_slack`, `sweep_enabled`, `rule`, `hover_landing_damage`, `friendly_fire_moving`, `score_floor_clamp`). |
+| `params` | object | no | Optional `HullSatParams` overrides (`cell`, `edge_axes`, `solver_passes`, `restitution`, `friction`, `keep`, `moving`, `fixed`, `rest_speed`, `slop`, `max_push`, `vertical_normal`, `min_horizontal`, `fixed_body_mass`, `collided_speed2`, `sphere_face_slack`, `sweep_enabled`, `rule`, `hover_landing_damage`, `friendly_fire_moving`, `score_floor_clamp`, `damage_mass`, `damage_mass_source`: `"nominal"`\|`"striker"`\|`"self_mass"`\|`{"fixed": mass}`). |
 | `statics` | object | no | Optional `{ bounds: [x0, x1, z0, z1], floor_y }` static clamp. |
 | `steps` | integer | no | Number of ticks to step (`1..=600`, default `1`). |
 | `dt` | number | no | Fixed tick duration in seconds in `(0, 1]` (default `1/60`). |
 | `integrate` | boolean | no | Integrate `start = position; position += velocity * dt` before each step (default `true` when `steps > 1`, `false` when `steps == 1`). |
-| `ground_impacts` | array | no | Up to 128 `{ body_id, kind: "terrain_hit"\|"hard_landing", speed, min_unhurt_speed? }` events scored via `HullSatSolver::record_ground_impact`. |
+| `ground_impacts` | array | no | Up to 128 `{ body_id, kind: "terrain_hit"\|"hard_landing", speed, min_unhurt_speed?, mass? }` events scored via `HullSatSolver::record_ground_impact` (or `record_ground_impact_with_mass` when `mass` is supplied). |
+| `retention` | object | no | `{ rule: "all"\|"last_accepted", rest_speed? }` (default `"all"`). See [Contact retention](#contact-retention). |
 
 ### Example
 
@@ -113,17 +117,41 @@ bounds/floor, and optional ground impacts.
 
 ### Result
 
-Returns `{ steps, state_hash, bodies, contacts, damages, impacts, hull_fingerprints, stats }`.
+Returns `{ steps, state_hash, bodies, contacts, dropped, damages, impacts, hull_fingerprints, stats }`.
 
 - `state_hash`: 16-hex-digit deterministic `Mode::Strict` hash over solver parameters, solver contact
   memory, final body states, and scored damages.
 - `bodies`: final `id`, `generation`, `position`, `velocity`, `moving`.
 - `contacts`: sorted `ContactRecord` entries from the final tick (`a`, `b`, `normal`, `point`,
   `penetration`, `closing_speed`, `normal_impulse`).
+- `dropped`: contacts of the final tick that `retention` dropped, in the same form as `contacts`.
+  `closing_speed` and `normal_impulse` are what the contact would have exchanged without bounce.
 - `damages`: accumulated impact damages (`body_id`, `damage`, `max_speed`, `kind`: `"ram"`,
   `"terrain_hit"`, or `"hard_landing"`).
 - `impacts`: high-speed `ContactImpact` pairs (`a`, `b`, `speed2`) exceeding `collided_speed2`.
 - `stats`: broad-phase, narrow-phase, hull reuse, and impact-damage counters.
+
+## Contact retention
+
+By default every contact of a body gets a response. A game that stores one contact per body can opt
+into `ContactRetention::LastAccepted { rest_speed }` through `HullSatAllow::retention` (or
+`ContactHooks::retention` for `step_contacts`):
+
+- Pairs are visited in ascending `retention_key` order. The default key is the pair order.
+- A contact is accepted when it moves at least one body and closes faster than `rest_speed`.
+- A body for which `single_contact` returns true responds only to its last accepted contact. A pair
+  that no longer moves either body is dropped.
+- A dropped contact changes no velocity. It is listed in `HullSatSolver::dropped()` (or
+  `ContactScratch::dropped()`), reaches `on_pair` with `PairOutcome::dropped()` true, and still
+  scores impact damage. It leaves no timestamp for `RecentRelief`.
+
+For any other rule, return true from `wants_candidates` and edit the list of `ContactCandidate`s in
+`select_contacts`, between detection and response. `custom_response_shared` receives which of the two
+bodies the response may move. `restore_held` can put a body back at a stored pose and velocity after
+detection; the step then sweeps the restored bodies once more.
+
+In `physics.hull_sat_step` set `single_contact: true` on the bodies and pass
+`"retention": { "rule": "last_accepted", "rest_speed": 0.001 }`.
 
 ## Error codes
 
@@ -140,7 +168,8 @@ optional `data.field`:
 
 ## Determinism and snapshots
 
-`HullSatParams` (`RGHSTPRM` v1), `HullSatSolver` (`RGHSTSLV` v1, persisting `contact_memory`
+`HullSatParams` (`RGHSTPRM` v2, with `migrate_v1_to_v2`), `ImpactDamageParams` (`RGHSDMG1` v2, with
+`migrate_v1_to_v2`), `HullSatSolver` (`RGHSTSLV` v1, persisting `contact_memory`
 only), and `CollideBody<HullSatMeta>` implement `StateHash` and `DetState`. Internal broad-phase,
 geometry-pool, separator, and vertex-support buffers are derived scratch and never enter snapshots
 or hashes. `Mode::Strict` and `Mode::Fast` produce bit-identical results across x86-64 and aarch64.

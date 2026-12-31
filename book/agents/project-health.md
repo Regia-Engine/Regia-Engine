@@ -95,7 +95,7 @@ link (**Open**, **Show in Problems** or **Copy command**).
 | `missing_reference` | the `missing_references` and `ui_image_missing` validators | Problems, filtered to the validator |
 | `budget` | `texture_size_limits`, `mesh_triangle_budget`, `size_budget`: the limits and rules of `config/validation.ron` | Problems |
 | `validation` | every other validator (one row per validator and finding code, with a count and example assets) | Problems |
-| `toolchain` | `regia doctor --json` checks that warn or fail; a note when the CLI did not run | the fix command |
+| `toolchain` | `regia doctor --json` checks that warn, fail or could not run; a note when the CLI did not run | the fix command |
 | `cook_warning` | the cook's import warnings (`import_reports.json`) per source | the source |
 | `unreferenced_large` | assets of 1 MiB or more cooked that nothing references and that are no root (20 listed, the rest one row) | the asset |
 | `recovery` | autosaves left by a crash (a warning while the recovery is on offer, a note once the level was saved after it) | the file |

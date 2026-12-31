@@ -297,3 +297,226 @@ fn the_editor_window_wears_each_built_in_look() {
     }
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+/// One shell pass at `size`. Returns the clipped shapes.
+fn shell_pass(
+    shell: &mut EditorShell,
+    ctx: &egui::Context,
+    world: &mut regia_ecs::prelude::World,
+    size: egui::Vec2,
+    events: Vec<egui::Event>,
+    frame: &mut u32,
+) -> Vec<egui::epaint::ClippedShape> {
+    *frame += 1;
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events,
+        time: Some(f64::from(*frame) / 60.0),
+        predicted_dt: 1.0 / 60.0,
+        ..Default::default()
+    };
+    ctx.set_pixels_per_point(1.0);
+    let mut output = ctx.run_ui(raw, |ui| shell.ui(ui, world, None));
+    shell.frame_effects(ctx, world);
+    // A dropped FullOutput panics if its texture deltas were never applied.
+    output.textures_delta.clear();
+    output.shapes
+}
+
+/// The first drawn run of `label`, with the clip that cut it.
+fn label_run(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<(egui::Rect, egui::Rect)> {
+    fn visit(shape: &egui::Shape, clip: egui::Rect, label: &str) -> Option<(egui::Rect, egui::Rect)> {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    if let Some(found) = visit(shape, clip, label) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            egui::Shape::Text(text) if text.galley.text().trim() == label => {
+                Some((text.visual_bounding_rect(), clip))
+            }
+            _ => None,
+        }
+    }
+    for clipped in shapes {
+        if let Some(found) = visit(&clipped.shape, clipped.clip_rect, label) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Wheels the Inspector until `label` sits at the top of its clip. Stacked Transform rows are
+/// taller than the 880x700 pane, so a capture that stays at the top of the scroll shows only the
+/// component headers.
+fn scroll_label_to_top(
+    shell: &mut EditorShell,
+    ctx: &egui::Context,
+    world: &mut regia_ecs::prelude::World,
+    size: [u32; 2],
+    label: &str,
+) {
+    let size = egui::vec2(size[0] as f32, size[1] as f32);
+    let wheel = |dy: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut frame = 0;
+    let mut shapes = shell_pass(shell, ctx, world, size, Vec::new(), &mut frame);
+    for _ in 0..3 {
+        shapes = shell_pass(shell, ctx, world, size, Vec::new(), &mut frame);
+    }
+    let mut last_top = f32::NAN;
+    // A row that starts below the scroll clip is not drawn, so the first wheels move the
+    // right-hand pane by a fixed step until the label exists. Later wheels use its distance
+    // from the clip.
+    for _ in 0..24 {
+        let (at, dy) = if let Some((rect, clip)) = label_run(&shapes, label) {
+            let need = rect.top() - clip.top() - 4.0;
+            if need <= 0.5 || rect.top() == last_top {
+                assert!(
+                    rect.top() >= clip.top() - 1.0 && rect.top() < clip.bottom(),
+                    "{label} stays outside the Inspector clip at {size:?}: row {rect:?} clip {clip:?}"
+                );
+                return;
+            }
+            last_top = rect.top();
+            (egui::pos2(clip.left() + 4.0, clip.center().y), -need)
+        } else {
+            (egui::pos2(size.x - 48.0, size.y * 0.55), -180.0)
+        };
+        shell_pass(
+            shell,
+            ctx,
+            world,
+            size,
+            vec![egui::Event::PointerMoved(at)],
+            &mut frame,
+        );
+        shell_pass(
+            shell,
+            ctx,
+            world,
+            size,
+            vec![egui::Event::PointerMoved(at), wheel(dy)],
+            &mut frame,
+        );
+        for _ in 0..24 {
+            shell_pass(shell, ctx, world, size, Vec::new(), &mut frame);
+        }
+        shell_pass(
+            shell,
+            ctx,
+            world,
+            size,
+            vec![egui::Event::PointerGone],
+            &mut frame,
+        );
+        shapes = shell_pass(shell, ctx, world, size, Vec::new(), &mut frame);
+    }
+    panic!("{label} never reached the top of the Inspector at {size:?}");
+}
+
+/// The scroll passes discard egui's font-atlas upload. Ask for a new atlas so the capture's
+/// renderer receives the full texture on its first frame. The extra face is not in a family,
+/// so the drawn glyphs stay the editor's.
+fn refresh_font_atlas(ctx: &egui::Context) {
+    let mut definitions = ctx.fonts(|fonts| fonts.definitions().clone());
+    let Some(data) = definitions.font_data.values().next().cloned() else {
+        return;
+    };
+    definitions
+        .font_data
+        .insert("inspnarrow-atlas-refresh".to_owned(), data);
+    ctx.set_fonts(definitions);
+}
+
+/// Captures of the whole window with a rotated, scaled entity selected, for a person to review the
+/// Inspector's Transform rows: at 880x700 (the narrowest dock pane), at 1280x800, and at 1600x1000
+/// where each row keeps its lanes on one line. The PNGs go to `REGIA_EDITOR_SHOTS` as
+/// `inspector_transform_<width>x<height>.png`.
+#[test]
+fn inspector_transform_captures_for_review() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = match regia_render::RenderDevice::headless() {
+        Ok(device) => device,
+        Err(err) => panic!("no GPU adapter (install Mesa lavapipe or use WARP): {err}"),
+    };
+    let shots = regia_core::brand::env_var("REGIA_EDITOR_SHOTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("regia-editor-shots"));
+    std::fs::create_dir_all(&shots).expect("shot dir");
+    // Without a project root the shell draws the Projects screen, so the capture never reaches
+    // the Inspector. Open a blank project the same way the window screenshot does.
+    let parent = regia_test_utils::unique_temp_dir("inspnarrow-shots");
+    regia_editor::project::set_recent_file_for_tests(parent.join("recents.txt"));
+    for (index, size) in [[880u32, 700], [1280, 800], [1600, 1000]].into_iter().enumerate() {
+        let mut app = edit_app();
+        let opened = regia_editor::project::create_and_open(
+            app.world_mut(),
+            &format!("Shot Yard {index}"),
+            &parent,
+            "blank",
+        )
+        .expect("project");
+        let root = app
+            .world()
+            .get_resource::<regia_editor::agent_ext::EditorProject>()
+            .and_then(|project| project.root.clone())
+            .expect("project root");
+        let _ = opened;
+        let hero = spawn(
+            &mut app,
+            "Hero",
+            Transform {
+                translation: Vec3::new(1.25, 2.5, 3.75),
+                rotation: regia_core::math::Quat::from_euler(
+                    regia_core::math::EulerRot::XYZ,
+                    15f32.to_radians(),
+                    -30f32.to_radians(),
+                    45f32.to_radians(),
+                ),
+                scale: Vec3::new(1.5, 1.0, 0.75),
+            },
+        );
+        let mut selection = Selection::default();
+        selection.select(hero, SelectMode::Replace);
+        app.world_mut().insert_resource(selection);
+        app.update();
+        let mut shell = EditorShell::new(Some(device.clone()), Some(root));
+        shell.open_panel(regia_editor::shell::Panel::Inspector);
+        let ctx = egui::Context::default();
+        scroll_label_to_top(&mut shell, &ctx, app.world_mut(), size, "translation");
+        refresh_font_atlas(&ctx);
+        let image = regia_editor::window_capture::capture_editor_window(
+            &mut shell,
+            &ctx,
+            app.world_mut(),
+            &device,
+            size,
+            1.0,
+            4,
+        )
+        .expect("window capture");
+        assert_eq!([image.width() as u32, image.height() as u32], size);
+        let bytes: Vec<u8> = image
+            .pixels
+            .iter()
+            .flat_map(|p| [p.r(), p.g(), p.b(), p.a()])
+            .collect();
+        let path = shots.join(format!("inspector_transform_{}x{}.png", size[0], size[1]));
+        image::RgbaImage::from_raw(size[0], size[1], bytes)
+            .expect("size")
+            .save(&path)
+            .expect("png");
+        eprintln!("inspector at {}x{}: {}", size[0], size[1], path.display());
+    }
+    let _ = std::fs::remove_dir_all(&parent);
+}

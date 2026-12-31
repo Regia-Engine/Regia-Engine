@@ -15,10 +15,18 @@
 //!
 //! Its own test binary, one `#[test]`: the memory-pressure state (budget steps, the hold, the
 //! caught-error count) is process-wide.
+//!
+//! Pressure time is simulated: the test pins the pressure clock
+//! (`gpu_health::pin_pressure_clock`) and every frame advances it by `FRAME`. The 60 s window
+//! in which a second out-of-memory error steps the budget again (`BUDGET_STEP_WINDOW`), the 5 s
+//! minimum interval between out-of-memory signals and the 60 s mip hold are all measured in that
+//! time, so the streaming back-off and recovery must fit the window in frames at a fixed frame
+//! rate, whatever the host's load. Wall time only guards against a hang: no frame for `HANG_GUARD`.
 
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use regia_render::gpu_health;
+use regia_render::gpu_health::{self, PressureSource};
 use regia_render::texture_stream::{
     inject_stream_texture_oom, inject_stream_upload_oom, injected_stream_texture_ooms_left,
     injected_stream_upload_ooms_left,
@@ -31,6 +39,72 @@ use regia_render::{
 const MATERIALS: usize = 200;
 const EDGE: u32 = 256;
 const MIB: u64 = 1024 * 1024;
+
+/// Simulated pressure time per frame: 50 ms, a 20 fps frame. The streaming back-off counts
+/// frames at a nominal 60 fps, so at 20 fps a back-off spends three times its nominal length of
+/// the window: a slow device is the hard case for recovering inside it.
+const FRAME: Duration = Duration::from_millis(50);
+
+/// Wall time without a finished frame after which the test binary aborts as hung. Not a speed
+/// bar: it restarts on every frame, and every deadline the test asserts is simulated time; it only
+/// stops a run that makes no progress at all, however slowly a loaded host renders.
+const HANG_GUARD: Duration = Duration::from_secs(15 * 60);
+
+/// The watchdog's heartbeat: [`render_frame`] sends on it after every frame.
+static HEARTBEAT: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+
+/// The running watchdog; dropping it (when the test returns or unwinds) stops it.
+struct HangGuard;
+
+impl Drop for HangGuard {
+    fn drop(&mut self) {
+        *HEARTBEAT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// Starts a watchdog that aborts the process when no frame finishes for [`HANG_GUARD`].
+fn hang_guard() -> HangGuard {
+    let (tx, rx) = mpsc::channel::<()>();
+    *HEARTBEAT.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+    std::thread::spawn(move || {
+        loop {
+            match rx.recv_timeout(HANG_GUARD) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!(
+                        "stream_oom_survives: no frame finished in {} s of wall time: hung",
+                        HANG_GUARD.as_secs()
+                    );
+                    std::process::abort();
+                }
+            }
+        }
+    });
+    HangGuard
+}
+
+/// Tells the watchdog a frame finished.
+fn heartbeat() {
+    if let Some(tx) = HEARTBEAT.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        // A send fails only once the watchdog has stopped.
+        let _ = tx.send(());
+    }
+}
+
+/// The pinned pressure clock, returned to the wall clock on drop.
+struct PinnedClock;
+
+impl Drop for PinnedClock {
+    fn drop(&mut self) {
+        gpu_health::unpin_pressure_clock();
+    }
+}
+
+/// The current simulated pressure instant.
+fn pressure_now() -> Instant {
+    gpu_health::advance_pressure_clock(Duration::ZERO)
+}
 
 /// A 1 m quad at grid cell `i` (20 × 10 cells on the ground), UV 0..1.
 fn quad(i: usize) -> Vec<LabVertex> {
@@ -151,7 +225,27 @@ fn resident_widths(renderer: &FrameRenderer) -> Vec<u32> {
     widths
 }
 
-/// Renders until `done`, at most `limit`, asserting the device stays healthy every frame.
+/// Renders one frame, asserts the device stays healthy, then advances pressure time by [`FRAME`].
+fn render_frame(
+    renderer: &mut FrameRenderer,
+    device: &RenderDevice,
+    frame: &FrameScene<'_>,
+    frames: &mut u32,
+) {
+    renderer.render_offscreen(device, frame).expect("frame");
+    *frames += 1;
+    assert!(!gpu_health::device_lost(), "the device survives (frame {frames})");
+    assert_eq!(
+        gpu_health::gpu_error_count(),
+        0,
+        "no error reaches the uncaptured handler"
+    );
+    gpu_health::advance_pressure_clock(FRAME);
+    heartbeat();
+}
+
+/// Renders until `done`, at most `limit` of simulated pressure time ([`FRAME`] per frame),
+/// asserting the device stays healthy every frame.
 fn render_until(
     renderer: &mut FrameRenderer,
     device: &RenderDevice,
@@ -160,28 +254,23 @@ fn render_until(
     limit: Duration,
     mut done: impl FnMut(&FrameRenderer) -> bool,
 ) -> bool {
-    let start = Instant::now();
+    let start = pressure_now();
     loop {
-        renderer.render_offscreen(device, frame).expect("frame");
-        *frames += 1;
-        assert!(!gpu_health::device_lost(), "the device survives (frame {frames})");
-        assert_eq!(
-            gpu_health::gpu_error_count(),
-            0,
-            "no error reaches the uncaptured handler"
-        );
+        render_frame(renderer, device, frame, frames);
         if done(renderer) {
             return true;
         }
-        if start.elapsed() > limit {
+        if pressure_now().saturating_duration_since(start) >= limit {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 #[test]
 fn stream_oom_survives() {
+    let _hang_guard = hang_guard();
+    gpu_health::pin_pressure_clock();
+    let _pinned = PinnedClock;
     let device = match RenderDevice::headless() {
         Ok(device) => device,
         Err(err) => panic!("no headless GPU (lavapipe?): {err}"),
@@ -201,8 +290,7 @@ fn stream_oom_survives() {
     // A discrete card scales a small budget up to a quarter of its VRAM (by design); this test is about the small budget.
     renderer.set_vram_scaled_budgets(false);
     for _ in 0..40 {
-        renderer.render_offscreen(&device, &small).expect("frame");
-        frames += 1;
+        render_frame(&mut renderer, &device, &small, &mut frames);
         let report = renderer.stream_report();
         assert_eq!(report.materials, MATERIALS as u32);
         assert!(
@@ -228,8 +316,10 @@ fn stream_oom_survives() {
     let mut renderer = FrameRenderer::new();
     renderer.set_vram_scaled_budgets(false);
     inject_stream_texture_oom(3);
+    let first_oom = pressure_now();
     renderer.render_offscreen(&device, &roomy).expect("first frame");
     frames += 1;
+    gpu_health::advance_pressure_clock(FRAME);
     assert_eq!(injected_stream_texture_ooms_left(), 0);
     assert!(!gpu_health::device_lost());
     assert_eq!(
@@ -257,8 +347,7 @@ fn stream_oom_survives() {
     assert_eq!(renderer.stream_report().materials, MATERIALS as u32);
 
     // The budget is stepped (512 → 256 MiB) and streaming backs off: nothing uploads.
-    renderer.render_offscreen(&device, &roomy).expect("frame");
-    frames += 1;
+    render_frame(&mut renderer, &device, &roomy, &mut frames);
     assert_eq!(renderer.texture_budget_bytes(), 256 * MIB);
     assert!(renderer.texture_streaming_backing_off());
     assert_eq!(
@@ -270,17 +359,21 @@ fn stream_oom_survives() {
     assert!(below > 0);
 
     // 3. After the back-off streaming recovers: every set grows to its full size, material 1 too.
-    let settled = render_until(
-        &mut renderer,
-        &device,
-        &roomy,
-        &mut frames,
-        Duration::from_secs(60),
-        |r| r.stream_report().levels_below_cap == 0,
-    );
+    //    It has to recover in the part of the budget-step window that step 4 leaves: step 4's
+    //    error comes one out-of-memory minimum interval (plus a frame) after the recovery and must
+    //    still fall inside the window of the first error.
+    let gap = PressureSource::OutOfMemory.min_interval() + FRAME;
+    let spent = pressure_now().saturating_duration_since(first_oom);
+    let recover_within = gpu_health::BUDGET_STEP_WINDOW
+        .saturating_sub(gap)
+        .saturating_sub(spent);
+    let settled = render_until(&mut renderer, &device, &roomy, &mut frames, recover_within, |r| {
+        r.stream_report().levels_below_cap == 0
+    });
     assert!(
         settled,
-        "streaming recovered ({} levels below cap)",
+        "streaming recovered within {:.2} s of simulated time ({} levels below cap, frame {frames})",
+        recover_within.as_secs_f64(),
         renderer.stream_report().levels_below_cap
     );
     assert!(!renderer.texture_streaming_backing_off());
@@ -298,12 +391,18 @@ fn stream_oom_survives() {
     //    first upload fails once (retried one level smaller). The error comes within a minute of
     //    the last trim, so the pressure persists: from the next frame every streamed set gives up
     //    a level's worth (least recently seen first, the ones in view too) and stays held.
-    std::thread::sleep(Duration::from_millis(5100));
+    gpu_health::advance_pressure_clock(gap);
     let plus = scene(&meshes_plus, policy(512));
     let caught = gpu_health::captured_oom_count();
     inject_stream_texture_oom(1);
+    let second_oom = pressure_now();
+    assert!(
+        second_oom.saturating_duration_since(first_oom) < gpu_health::BUDGET_STEP_WINDOW,
+        "the second error comes inside the budget-step window of the first"
+    );
     renderer.render_offscreen(&device, &plus).expect("frame");
     frames += 1;
+    gpu_health::advance_pressure_clock(FRAME);
     assert_eq!(gpu_health::captured_oom_count(), caught + 1);
     assert_eq!(
         resident_widths(&renderer)[0],
@@ -315,8 +414,7 @@ fn stream_oom_survives() {
         "an out-of-memory error soon after a trim holds the mips"
     );
     assert_eq!(gpu_health::texture_budget_steps(), 2);
-    renderer.render_offscreen(&device, &plus).expect("frame");
-    frames += 1;
+    render_frame(&mut renderer, &device, &plus, &mut frames);
     assert!(renderer.texture_streaming_held());
     let dropped = renderer.stream_report();
     assert!(
@@ -330,8 +428,7 @@ fn stream_oom_survives() {
         dropped.levels_below_cap
     );
     for _ in 0..30 {
-        renderer.render_offscreen(&device, &plus).expect("frame");
-        frames += 1;
+        render_frame(&mut renderer, &device, &plus, &mut frames);
         assert!(
             renderer.stream_report().resident_bytes <= dropped.resident_bytes,
             "held: no growth back while the pressure lasts"
@@ -368,8 +465,13 @@ fn stream_oom_survives() {
         renderer.stream_report().resident_bytes >= before.resident_bytes,
         "nothing resident was lost"
     );
+    // It came inside the budget-step window of step 4's error, past its minimum interval: the
+    // budget steps a third time and the pressure holds the mips again.
+    assert_eq!(gpu_health::texture_budget_steps(), 3);
+    assert!(gpu_health::texture_mips_held());
 
-    // 6. The pressure ended (the hold released): every set grows back to full size.
+    // 6. The pressure ended (the hold expired, `MIP_HOLD` of simulated time): every set grows back
+    //    to full size.
     let regrown = render_until(
         &mut renderer,
         &device,
@@ -389,8 +491,7 @@ fn stream_oom_survives() {
         full / MATERIALS as u64 * (MATERIALS as u64 + 1)
     );
     while frames < 300 {
-        renderer.render_offscreen(&device, &plus).expect("frame");
-        frames += 1;
+        render_frame(&mut renderer, &device, &plus, &mut frames);
     }
     assert!(!gpu_health::device_lost(), "the device survived {frames} frames");
     assert_eq!(gpu_health::gpu_error_count(), 0);

@@ -1,0 +1,116 @@
+# The justified uses of bash and of GNU-only tool flags (docs/04-conventions.md § 8.3).
+# Read by xtask/tests/shell_portability.rs, which names the rules. A row covers the hits of `rule` in `path`
+# (a file, or a directory ending with `/`) whose text contains `contains`; a row that matches nothing fails.
+
+[[allow]]
+path = "crates/regia_cli/src/commands/package_appimage.rs"
+rule = "gnu-flag"
+contains = "readlink -f"
+why = "The AppRun script of an AppImage, which only Linux runs."
+
+[[allow]]
+path = "crates/regia_cli/src/commands/package.rs"
+rule = "bash"
+contains = "bash"
+why = "Tests of the merge gate's own bash script (tools/gaterig); they skip where bash is not installed."
+
+[[allow]]
+path = "crates/regia_cli/tests/steam_upload_redaction.rs"
+rule = "bash"
+contains = "bash"
+why = "A test of the operator's bash script tools/store-proofs; it skips where bash is not installed."
+
+[[allow]]
+path = "crates/regia_steam/tests/store_proofs_script.rs"
+rule = "bash"
+contains = "bash"
+why = "Tests of the operator's bash script tools/store-proofs; they skip where bash is not installed."
+
+[[allow]]
+path = "crates/regia_cli/src/commands/setup/host.rs"
+rule = "bash"
+contains = "bash"
+why = "A shell name setup refuses to run as a tool; nothing is started."
+
+[[allow]]
+path = "crates/regia_cli/src/commands/setup/steps.rs"
+rule = "bash"
+contains = "bash"
+why = "The user's login shell, to choose its profile file; nothing is started."
+
+[[allow]]
+path = "crates/regia_cli/src/commands/setup/tests.rs"
+rule = "bash"
+contains = "bash"
+why = "Fake login shells and a refused command; nothing is started."
+
+[[allow]]
+path = "xtask/src/manual.rs"
+rule = "bash"
+contains = "bash"
+why = "The language tag of a code block in the manual."
+
+[[allow]]
+path = "xtask/src/downstream_project.rs"
+rule = "gnu-flag"
+contains = "--reflink=always"
+why = "Probed on one file first; where cp has no such flag the target directory is moved instead."
+
+[[allow]]
+path = "scripts/bench/"
+rule = "bash-script"
+why = "Benchmark drivers of the Linux build machines."
+
+[[allow]]
+path = "scripts/regia-sweep-lane.sh"
+rule = "bash-script"
+why = "A driver of the Linux build machines."
+
+[[allow]]
+path = "scripts/rename-regia-verify.sh"
+rule = "bash-script"
+why = "A one-time maintainer check of the rename, run on Linux."
+
+[[allow]]
+path = "scripts/windows-portability-audit.sh"
+rule = "bash-script"
+why = "A maintainer's source audit, run on Linux."
+
+[[allow]]
+path = "scripts/asan-subset.sh"
+rule = "bash-script"
+why = "Builds for x86_64-unknown-linux-gnu only."
+
+[[allow]]
+path = "scripts/tsan-subset.sh"
+rule = "bash-script"
+why = "Builds for x86_64-unknown-linux-gnu only."
+
+[[allow]]
+path = "scripts/miri-unsafe-subset.sh"
+rule = "bash-script"
+why = "A step of the Linux nightly workflow."
+
+[[allow]]
+path = "crates/regia_cli/src/conventions_tests.rs"
+rule = "bash"
+contains = "bash"
+why = "The name of a shell passed to `regia completions`; no shell runs."
+
+[[allow]]
+path = "crates/regia_cli/tests/cli_conventions.rs"
+rule = "bash"
+contains = "bash"
+why = "The name of a shell passed to `regia completions`; no shell runs."
+
+[[allow]]
+path = "xtask/src/check_process_starts.rs"
+rule = "bash"
+contains = "bash"
+why = "The names of programs the check looks for; no shell runs."
+
+[[allow]]
+path = "xtask/src/check_supply.rs"
+rule = "bash"
+contains = "bash"
+why = "The names of programs the check looks for; no shell runs."

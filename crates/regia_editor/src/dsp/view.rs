@@ -10,17 +10,19 @@
 //! the registered controls.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
-use egui_snarl::{InPin, NodeId, OutPin, OutPinId, Snarl};
+use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 use regia_audio::BusLayout;
 use regia_audio::bus_meter::BusMeterReading;
 use regia_audio::dsp_graph::{AudioGraphDef, LayoutPos};
 use regia_ecs::prelude::*;
 
-use super::canvas::{CanvasGraph, CanvasNode, NodeData};
+use super::canvas::{CanvasGraph, CanvasNode, NodeData, WireData};
 use super::reload::{ReloadClass, classify};
 use crate::audio_patch_panel::AudioPatchPanel;
+use crate::graph_kit::overlay::{self, PinKey, RecordedPin, SharedPins};
 
 const PAGE: usize = 32;
 const ZOOM_MIN: f32 = 0.25;
@@ -164,6 +166,10 @@ struct CanvasViewer {
     signal: egui::Color32,
     error: egui::Color32,
     meter_px: f32,
+    /// Pin centers recorded while the disabled snarl paints. The widget stays out of tab order.
+    pins: SharedPins,
+    /// Graph space to screen space for this frame.
+    to_global: egui::emath::TSTransform,
 }
 
 impl SnarlViewer<ShownNode> for CanvasViewer {
@@ -181,20 +187,32 @@ impl SnarlViewer<ShownNode> for CanvasViewer {
 
     fn show_input(
         &mut self,
-        _pin: &InPin,
+        pin: &InPin,
         _ui: &mut egui::Ui,
         _snarl: &mut Snarl<ShownNode>,
     ) -> impl SnarlPin + 'static {
-        PinInfo::circle().with_fill(self.signal)
+        RecordedPin::new(
+            PinInfo::circle().with_fill(self.signal),
+            PinKey::In(pin.id),
+            Arc::clone(&self.pins),
+        )
     }
 
     fn show_output(
         &mut self,
-        _pin: &OutPin,
+        pin: &OutPin,
         _ui: &mut egui::Ui,
         _snarl: &mut Snarl<ShownNode>,
     ) -> impl SnarlPin + 'static {
-        PinInfo::circle().with_fill(self.signal)
+        RecordedPin::new(
+            PinInfo::circle().with_fill(self.signal),
+            PinKey::Out(pin.id),
+            Arc::clone(&self.pins),
+        )
+    }
+
+    fn current_transform(&mut self, to_global: &mut egui::emath::TSTransform, _snarl: &mut Snarl<ShownNode>) {
+        self.to_global = *to_global;
     }
 
     fn has_body(&mut self, node: &ShownNode) -> bool {
@@ -277,6 +295,8 @@ pub(crate) fn draw(ui: &mut egui::Ui, world: &mut World) {
         error,
     };
 
+    let mut mixer_cuts = Vec::new();
+    let mut mixer_drop = None;
     if let Some(held) = mixer_held.as_ref() {
         let graph = &held.graph;
         {
@@ -284,7 +304,8 @@ pub(crate) fn draw(ui: &mut egui::Ui, world: &mut World) {
                 regs: &mut regs,
                 gesture: &mut gesture,
             };
-            draw_side(ui, &mut view, graph, Side::Mixer, style, &mut input, &param_max);
+            (mixer_cuts, mixer_drop) =
+                draw_side(ui, &mut view, graph, Side::Mixer, style, &mut input, &param_max);
         }
         ui.label(tr!("ed-dsp-view-notes", "Notes ({ $count })", count = notes));
         for (from, to) in &view.reroutes {
@@ -316,7 +337,7 @@ pub(crate) fn draw(ui: &mut egui::Ui, world: &mut World) {
             regs: &mut regs,
             gesture: &mut gesture,
         };
-        draw_side(ui, &mut view, graph, Side::Patch, style, &mut input, &param_max);
+        let (_patch_cuts, _) = draw_side(ui, &mut view, graph, Side::Patch, style, &mut input, &param_max);
     }
     if crate::audio_patch_panel::patch_conflict(world) {
         ui.horizontal(|ui| {
@@ -357,6 +378,20 @@ pub(crate) fn draw(ui: &mut egui::Ui, world: &mut World) {
     view.mixer_held = mixer_held;
     view.patch_held = patch_held;
     world.insert_resource(view);
+    if !mixer_cuts.is_empty() {
+        let ops: Vec<super::doc::DspOp> = mixer_cuts
+            .into_iter()
+            .map(super::doc::DspOp::RemoveModulation)
+            .collect();
+        // The snarl stays disabled. The stroke is one undo, applied after the view is stored.
+        let _ = super::doc::edit_graph_labeled(world, "cut wires", &ops);
+    }
+    if let Some(path) = mixer_drop
+        && let Err(error) = super::doc::drop_patch(world, &path)
+        && let Some(mut panel) = world.get_resource_mut::<super::doc::DspGraphPanel>()
+    {
+        panel.last_error = Some(error);
+    }
     if let Some(mut panel) = world.get_resource_mut::<super::doc::DspGraphPanel>() {
         for (name, id) in regs {
             super::panel::remember(&mut panel.ui, name, id);
@@ -416,7 +451,7 @@ fn draw_side(
     style: CanvasStyle,
     input: &mut CanvasInput<'_>,
     param_max: &BTreeMap<usize, f32>,
-) {
+) -> (Vec<usize>, Option<String>) {
     let CanvasStyle {
         scale,
         meter_px,
@@ -467,7 +502,7 @@ fn draw_side(
     };
     let mut positions = BTreeMap::new();
     let mut authored = None;
-    let (window, order_len, frame_id) = {
+    let (window, order_len, frame_id, cuts, dropped) = {
         let cache = match side {
             Side::Mixer => &mut view.mixer_cache,
             Side::Patch => &mut view.patch_cache,
@@ -486,7 +521,7 @@ fn draw_side(
             refresh_nodes(&mut cached.snarl, &cached.order, graph, &mix_output);
         }
         let Some(cache) = cache.as_mut() else {
-            return;
+            return (Vec::new(), None);
         };
         place(
             &mut cache.snarl,
@@ -534,23 +569,59 @@ fn draw_side(
         }
         let height = (200.0 * scale).clamp(120.0, 480.0);
         let width = ui.available_width().max(240.0);
+        let order = cache.order.clone();
+        let mut cuts = Vec::new();
+        let mut dropped = None;
         ui.allocate_ui(egui::vec2(width, height), |ui| {
             // Pins stay out of the tab order. The node buttons and zoom buttons are the keyboard surface.
+            // The widget stays disabled. An Alt stroke that starts inside this rect still cuts wires.
+            // A content drop uses the same rect: a disabled widget does not report the pointer.
             ui.add_enabled_ui(false, |ui| {
                 let style = SnarlStyle {
                     collapsible: Some(false),
                     ..SnarlStyle::new()
                 };
                 let widget = SnarlWidget::new().id_salt(("dsp-canvas", salt)).style(style);
+                let pins: SharedPins = Arc::new(Mutex::new(crate::graph_kit::overlay::PinMap::default()));
                 let mut viewer = CanvasViewer {
                     signal,
                     error,
                     meter_px,
+                    pins: Arc::clone(&pins),
+                    to_global: egui::emath::TSTransform::IDENTITY,
                 };
-                crate::graph_kit::canvas::show(ui, &widget, &mut cache.snarl, &mut viewer, frame_id, &name);
+                let response = crate::graph_kit::canvas::show(
+                    ui,
+                    &widget,
+                    &mut cache.snarl,
+                    &mut viewer,
+                    frame_id,
+                    &name,
+                );
+                let read = crate::graph_kit::connect_feedback::PointerRead::read(ui.ctx());
+                let inside = read.origin.is_some_and(|at| response.rect.contains(at));
+                if inside {
+                    let recorded = overlay::lock(&pins).pins();
+                    let empty: &[(PinKey, egui::Pos2)] = &[];
+                    if let Some(stroke) = crate::graph_kit::interaction::take_released_stroke(
+                        ui.ctx(),
+                        egui::Id::new(("dsp-wire-cut", salt)),
+                        &read,
+                        viewer.to_global,
+                        empty,
+                        |_| Vec::new(),
+                    ) && side == Side::Mixer
+                    {
+                        let wires = mixer_modulation_ends(graph, &order, &recorded);
+                        cuts = modulation_cut_indices(&stroke, &wires);
+                    }
+                }
+                if side == Side::Mixer {
+                    dropped = released_patch(ui, &response);
+                }
             });
         });
-        (window, order_len, frame_id)
+        (window, order_len, frame_id, cuts, dropped)
     };
     for (key, pos) in positions {
         view.last_pos.insert(key, pos);
@@ -635,6 +706,66 @@ fn draw_side(
             }
         }
     }
+    (cuts, dropped)
+}
+
+/// A content drop released inside the disabled canvas rect. The patch canvas does not call this,
+/// so it cannot take a payload meant for the mixer.
+fn released_patch(ui: &egui::Ui, response: &egui::Response) -> Option<String> {
+    let (released, at) = ui
+        .ctx()
+        .input(|input| (input.pointer.any_released(), input.pointer.latest_pos()));
+    if !released || !at.is_some_and(|point| response.rect.contains(point)) {
+        return None;
+    }
+    let payload = egui::DragAndDrop::take_payload::<crate::dnd::ContentDrag>(ui.ctx())?;
+    crate::inspector::impls::asset_drop_verdict("*.audiopatch.ron", &payload.path, payload.kind).ok()?;
+    Some(payload.path.clone())
+}
+
+/// Modulation wires as `(index, output center, input center)` from the pins the snarl recorded.
+fn mixer_modulation_ends(
+    graph: &CanvasGraph,
+    order: &[(String, NodeId)],
+    recorded: &[(PinKey, egui::Pos2)],
+) -> Vec<(usize, egui::Pos2, egui::Pos2)> {
+    let id_of = |key: &str| order.iter().find(|(name, _)| name == key).map(|(_, id)| *id);
+    graph
+        .wires
+        .iter()
+        .filter_map(|wire| {
+            let WireData::Modulation { index, .. } = &wire.data else {
+                return None;
+            };
+            let from = id_of(&wire.from)?;
+            let to = id_of(&wire.to)?;
+            let a = crate::graph_kit::interaction::recorded_pos(
+                recorded,
+                PinKey::Out(OutPinId {
+                    node: from,
+                    output: 0,
+                }),
+            )?;
+            let b = crate::graph_kit::interaction::recorded_pos(
+                recorded,
+                PinKey::In(InPinId { node: to, input: 0 }),
+            )?;
+            Some((*index, a, b))
+        })
+        .collect()
+}
+
+/// Modulation indices `stroke` crosses, highest index first so each removal stays in range.
+#[must_use]
+pub(crate) fn modulation_cut_indices(
+    stroke: &[egui::Pos2],
+    wires: &[(usize, egui::Pos2, egui::Pos2)],
+) -> Vec<usize> {
+    let mut cut =
+        crate::graph_kit::interaction::plan_cut(stroke, wires.iter().map(|(index, a, b)| (*index, *a, *b)));
+    cut.sort_unstable_by(|a, b| b.cmp(a));
+    cut.dedup();
+    cut
 }
 
 fn bump_zoom(view: &mut DspCanvasView, side: Side, factor: f32) {

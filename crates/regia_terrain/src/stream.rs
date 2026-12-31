@@ -719,10 +719,10 @@ impl TerrainIndex {
         self
     }
 
-    /// Why a consumer that builds the run-time map from `source_mapping` alone cannot use this
-    /// index yet, or `None`: a Z spacing other than X (`terrain_mapping_unrepresentable`, the
-    /// run-time map has one cell size) or samples without data (`terrain_raster_missing_data`,
-    /// no run-time hole policy reads the mask yet). ADR-8871.
+    /// Why a consumer that builds a square, unmasked grid from `source_mapping` alone (such as
+    /// the mesh-layer cook's canonical ground lattice) cannot use this index, or `None`: a Z
+    /// spacing other than X (`terrain_mapping_unrepresentable`) or samples without data
+    /// (`terrain_raster_missing_data`). ADR-8871, ADR-16594.
     #[must_use]
     pub fn source_grid_unsupported(&self) -> Option<String> {
         if let Some(z) = self.source_spacing_z_m {
@@ -1337,7 +1337,7 @@ impl PakTileSource {
             }
         }
         let path = self.cache_dir.join(format!("{id}.fckd"));
-        Ok(std::fs::read(&path)?.into())
+        Ok(regia_asset::cook_set::read(&path)?.into())
     }
 
     /// Loads and decodes the map's terrain index (`terrain/index`), reading the cooked `.fckd`
@@ -1768,9 +1768,6 @@ impl TileCache {
                 })
                 .or_insert(dist);
         }
-        let wanted_now = &self.wanted;
-        self.evicted_wanted
-            .retain(|key| key.texture != slot || wanted_now.contains_key(key));
         if let Ok(mut cancelled) = self.cancelled.lock() {
             // A queued tile wanted again loads after all.
             let round = &self.round_wanted;
@@ -1925,9 +1922,13 @@ impl TileCache {
     }
 
     /// Cancels the queued loads of the textures requested since the last tick that none of
-    /// those requests wanted (a texture's tail is always wanted), then starts a new round.
+    /// those requests wanted (a texture's tail is always wanted), then starts a new round. The
+    /// evicted marks of tiles no view of the round wanted go here too: only now is every view in.
     fn cancel_stale(&mut self) {
         if !self.round_slots.is_empty() {
+            let (slots, wanted) = (&self.round_slots, &self.wanted);
+            self.evicted_wanted
+                .retain(|key| !slots.contains(&key.texture) || wanted.contains_key(key));
             let stale: Vec<TileKey> = self
                 .pending
                 .iter()
@@ -3529,6 +3530,28 @@ mod tests {
             "view B nearest tile stays resident"
         );
         assert!(cache.current_bytes() <= budget);
+    }
+
+    /// Two held views whose tiles do not all fit settle: a tile evicted for the budget is not
+    /// asked for again every round.
+    #[test]
+    fn two_held_views_over_budget_stop_loading() {
+        let t = texture();
+        let mut src = MemoryTileSource::new();
+        fill_source(&mut src, &t, 64);
+        src.insert(tail_key(0), vec![1; 8]);
+        let mut cache = TileCache::new(5 * 64 + 8, src);
+        cache.register_texture(0, t);
+        let mut round = || {
+            cache.request(0, [-48.0, -48.0], 128.0, 8.0, 8);
+            cache.request(0, [48.0, 48.0], 128.0, 8.0, 8);
+            cache.flush();
+            cache.loads_issued()
+        };
+        let settled = (0..8).map(|_| round()).last();
+        for _ in 0..8 {
+            assert_eq!(Some(round()), settled, "the held views load again");
+        }
     }
 
     /// A second request for the same view must not walk the tile grid again, and a move of

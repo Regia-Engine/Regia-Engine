@@ -382,17 +382,19 @@ pub fn unique_keys(keys: &mut [String]) -> usize {
     let mut changed = 0;
     // Plain keys first claim their own text, so a real `a#2` keeps it over a generated one.
     let all: HashSet<String> = keys.iter().cloned().collect();
+    // The next suffix to try for each repeated key: taken texts stay taken, so no search starts over.
+    let mut next: HashMap<String, usize> = HashMap::new();
     for key in keys.iter_mut() {
         if seen.insert(key.clone()) {
             continue;
         }
-        let mut n = 2usize;
+        let n = next.entry(key.clone()).or_insert(2);
         let unique = loop {
             let candidate = format!("{key}#{n}");
+            *n += 1;
             if !all.contains(&candidate) && !seen.contains(&candidate) {
                 break candidate;
             }
-            n += 1;
         };
         seen.insert(unique.clone());
         *key = unique;
@@ -1518,5 +1520,17 @@ mod tests {
                 "{len} items: {note:?}"
             );
         }
+    }
+
+    #[test]
+    fn many_equal_keys_are_numbered_in_linear_time() {
+        let mut keys = vec!["a".to_owned(); 20_000];
+        let start = std::time::Instant::now();
+        assert_eq!(unique_keys(&mut keys), keys.len() - 1);
+        let took = start.elapsed();
+        assert_eq!(keys[1], "a#2");
+        assert_eq!(keys.last().map(String::as_str), Some("a#20000"));
+        // Milliseconds; searching each key's suffix from 2 formats 200 million candidates.
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
     }
 }

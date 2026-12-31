@@ -24,7 +24,7 @@ pub struct FlipResult {
     pub map: Vec<f32>,
     /// Mean error.
     pub mean: f32,
-    /// 95th percentile.
+    /// 95th percentile (nearest rank, 1-based rank `ceil(0.95 * n)`).
     pub p95: f32,
     /// Largest error.
     pub max: f32,
@@ -39,7 +39,7 @@ pub struct CompareReport {
     pub height: u32,
     /// FLIP on the display-encoded pair.
     pub flip_mean: f32,
-    /// FLIP 95th percentile.
+    /// FLIP 95th percentile (nearest rank, 1-based rank `ceil(0.95 * n)`).
     pub flip_p95: f32,
     /// SSIM on display luma.
     pub ssim: f32,
@@ -321,6 +321,24 @@ fn normalized_luminance(srgb: &[[f32; 3]]) -> Vec<f32> {
         .collect()
 }
 
+/// 0-based nearest-rank index for the 95th percentile (`ceil(0.95 * n) - 1`) of `n >= 1` samples.
+fn p95_nearest_rank_index(n: usize) -> usize {
+    debug_assert!(n > 0);
+    // 95 / 100 == 19 / 20; splitting quotient and remainder avoids multiplication overflow
+    // and floating-point rounding on large sample counts.
+    let rank = (n / 20) * 19 + ((n % 20) * 19).div_ceil(20);
+    rank.clamp(1, n) - 1
+}
+
+/// Nearest-rank 95th percentile and maximum of a non-empty slice, leaving `values` untouched.
+fn p95_and_max(values: &[f32]) -> (f32, f32) {
+    debug_assert!(!values.is_empty());
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let n = sorted.len();
+    (sorted[p95_nearest_rank_index(n)], sorted[n - 1])
+}
+
 /// LDR-FLIP between display-encoded `reference` and `test` (`[0, 1]` sRGB-encoded RGB,
 /// `width × height`, row-major) for a viewer at `ppd` pixels per degree.
 ///
@@ -366,10 +384,7 @@ pub fn flip(reference: &[[f32; 3]], test: &[[f32; 3]], width: u32, height: u32, 
         map.push(ec.clamp(0.0, 1.0).powf(1.0 - ef.clamp(0.0, 1.0)));
     }
     let mean = map.iter().map(|v| f64::from(*v)).sum::<f64>() / n as f64;
-    let mut sorted = map.clone();
-    sorted.sort_by(f32::total_cmp);
-    let p95 = sorted[((n as f32 * 0.95) as usize).min(n - 1)];
-    let max = sorted[n - 1];
+    let (p95, max) = p95_and_max(&map);
     FlipResult {
         map,
         mean: mean as f32,
@@ -673,5 +688,262 @@ mod tests {
         let px = flip_heatmap_rgba8(&[0.0, 1.0]);
         assert_eq!(&px[0..4], &[0, 0, 0, 255]);
         assert_eq!(&px[4..8], &[255, 255, 242, 255]);
+    }
+
+    fn sorted_map(map: &[f32]) -> Vec<f32> {
+        let mut sorted = map.to_vec();
+        sorted.sort_by(f32::total_cmp);
+        sorted
+    }
+
+    fn ramp_pair(n: usize) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+        let reference = vec![[0.2, 0.2, 0.2]; n];
+        let test = (0..n)
+            .map(|i| {
+                let t = if n <= 1 { 1.0 } else { i as f32 / (n - 1) as f32 };
+                // Quadratic ramp widens the upper tail so adjacent high ranks stay distinct.
+                let delta = 0.8 * t * t;
+                [0.2 + delta, 0.2, 0.2]
+            })
+            .collect();
+        (reference, test)
+    }
+
+    #[test]
+    fn kib_flip_percentile_sample_counts_1_19_20_21_40() {
+        // Expected 0-based nearest-rank indices: ceil(0.95 * n) - 1.
+        let cases: &[(u32, u32, usize, bool)] = &[
+            (1, 1, 0, false),
+            (19, 1, 18, false),
+            (20, 1, 18, true),
+            (5, 4, 18, true),
+            (21, 1, 19, true),
+            (7, 3, 19, true),
+            (40, 1, 37, true),
+            (8, 5, 37, true),
+        ];
+        for &(w, h, expected_idx, expect_distinct_upper) in cases {
+            let n = (w * h) as usize;
+            let (reference, test) = ramp_pair(n);
+            let res = flip(&reference, &test, w, h, DEFAULT_PPD);
+            let sorted = sorted_map(&res.map);
+            assert_eq!(sorted.len(), n);
+            if expect_distinct_upper {
+                assert!(
+                    sorted[expected_idx] < sorted[expected_idx + 1],
+                    "{w}x{h} (n={n}): expected distinct upper ranks at {expected_idx} ({}) vs {} ({})",
+                    sorted[expected_idx],
+                    expected_idx + 1,
+                    sorted[expected_idx + 1],
+                );
+            }
+            assert_eq!(
+                res.p95, sorted[expected_idx],
+                "{w}x{h} (n={n}): p95 must be nearest-rank index {expected_idx} ({}), got {}",
+                sorted[expected_idx], res.p95,
+            );
+            assert_eq!(res.max, sorted[n - 1], "{w}x{h} (n={n}): max");
+        }
+    }
+
+    #[test]
+    fn kib_flip_percentile_ties_and_sorted_spatial_layouts() {
+        // All-equal ties: uniform difference produces identical per-pixel errors.
+        for &(w, h) in &[(20u32, 1u32), (40, 1)] {
+            let n = (w * h) as usize;
+            let reference = vec![[0.2, 0.2, 0.2]; n];
+            let test = vec![[0.7, 0.2, 0.2]; n];
+            let res = flip(&reference, &test, w, h, DEFAULT_PPD);
+            let sorted = sorted_map(&res.map);
+            assert_eq!(sorted[0], sorted[n - 1]);
+            assert_eq!(res.p95, sorted[0]);
+            assert_eq!(res.max, sorted[n - 1]);
+        }
+
+        // Single outlier on 20 pixels: 19 lower pixels plus 1 peak; p95 must select rank 19 (index 18), not the peak.
+        let ref20 = vec![[0.3, 0.3, 0.3]; 20];
+        let mut one_peak = ref20.clone();
+        one_peak[0] = [1.0, 0.3, 0.3];
+        let single_res = flip(&ref20, &one_peak, 20, 1, DEFAULT_PPD);
+        let single_sorted = sorted_map(&single_res.map);
+        assert!(
+            single_sorted[18] < single_sorted[19],
+            "single outlier must be strictly above rank 19: {} vs {}",
+            single_sorted[18],
+            single_sorted[19],
+        );
+        assert_eq!(single_res.p95, single_sorted[18]);
+        assert!(single_res.p95 < single_res.max);
+
+        // Two symmetric outliers on 20 pixels: top two ranks tie, so rank 19 equals rank 20 (max).
+        let mut two_peaks = ref20.clone();
+        two_peaks[0] = [1.0, 0.3, 0.3];
+        two_peaks[19] = [1.0, 0.3, 0.3];
+        let tie_res = flip(&ref20, &two_peaks, 20, 1, DEFAULT_PPD);
+        let tie_sorted = sorted_map(&tie_res.map);
+        assert!((tie_sorted[18] - tie_sorted[19]).abs() < 1e-6);
+        assert_eq!(tie_res.p95, tie_sorted[18]);
+
+        // Ascending vs descending spatial ramp: p95 is order-invariant and `map` keeps spatial order.
+        for &(w, expected_idx) in &[(20u32, 18usize), (40, 37)] {
+            let n = w as usize;
+            let (reference, asc_test) = ramp_pair(n);
+            let mut desc_test = asc_test.clone();
+            desc_test.reverse();
+
+            let asc = flip(&reference, &asc_test, w, 1, DEFAULT_PPD);
+            let desc = flip(&reference, &desc_test, w, 1, DEFAULT_PPD);
+            let asc_sorted = sorted_map(&asc.map);
+            let desc_sorted = sorted_map(&desc.map);
+
+            assert!(
+                asc.map[0] < asc.map[n - 1],
+                "ascending layout keeps spatial order"
+            );
+            assert!(
+                desc.map[0] > desc.map[n - 1],
+                "descending layout keeps spatial order"
+            );
+            assert_eq!(asc.p95, asc_sorted[expected_idx]);
+            assert_eq!(desc.p95, desc_sorted[expected_idx]);
+            assert!(
+                (asc.p95 - desc.p95).abs() < 1e-6,
+                "mirrored layouts must yield identical p95: {} vs {}",
+                asc.p95,
+                desc.p95,
+            );
+        }
+    }
+
+    #[test]
+    fn kib_flip_percentile_producer_to_consumer_linear_srgb8_and_json() {
+        for &(w, expected_idx) in &[(20u32, 18usize), (40, 37)] {
+            let n = w as usize;
+            // Linear consumer path (`compare_linear` -> `CompareReport::flip_p95` -> `to_json`).
+            let lin_ref = vec![[0.18, 0.18, 0.18]; n];
+            let lin_test: Vec<[f32; 3]> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / (n - 1) as f32;
+                    [0.18 + 4.0 * t * t, 0.18, 0.18]
+                })
+                .collect();
+            let (lin_report, lin_flip) = compare_linear(&lin_ref, &lin_test, w, 1, 0.0, DEFAULT_PPD);
+            let lin_sorted = sorted_map(&lin_flip.map);
+            assert!(lin_sorted[expected_idx] < lin_sorted[expected_idx + 1]);
+            assert_eq!(lin_flip.p95, lin_sorted[expected_idx]);
+            assert_eq!(lin_report.flip_p95, lin_flip.p95);
+            let lin_json = lin_report.to_json();
+            let expected_lin_field = format!("\"flip_p95\":{:.6}", lin_sorted[expected_idx]);
+            assert!(
+                lin_json.contains(&expected_lin_field),
+                "linear JSON missing {expected_lin_field}: {lin_json}"
+            );
+
+            // Display sRGB8 consumer path (`compare_srgb8` -> `CompareReport::flip_p95` -> `to_json`).
+            let (ref_u, test_u) = ramp_pair(n);
+            let to_rgba8 = |pixels: &[[f32; 3]]| -> Vec<u8> {
+                pixels
+                    .iter()
+                    .flat_map(|c| {
+                        [
+                            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            255,
+                        ]
+                    })
+                    .collect()
+            };
+            let ref8 = to_rgba8(&ref_u);
+            let test8 = to_rgba8(&test_u);
+            let (srgb_report, srgb_flip) = compare_srgb8(&ref8, &test8, w, 1, DEFAULT_PPD);
+            let srgb_sorted = sorted_map(&srgb_flip.map);
+            assert!(srgb_sorted[expected_idx] < srgb_sorted[expected_idx + 1]);
+            assert_eq!(srgb_flip.p95, srgb_sorted[expected_idx]);
+            assert_eq!(srgb_report.flip_p95, srgb_flip.p95);
+            let srgb_json = srgb_report.to_json();
+            let expected_srgb_field = format!("\"flip_p95\":{:.6}", srgb_sorted[expected_idx]);
+            assert!(
+                srgb_json.contains(&expected_srgb_field),
+                "srgb8 JSON missing {expected_srgb_field}: {srgb_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn kib_flip_percentile_refusal_on_empty_or_mismatched_buffers() {
+        for &(w, h) in &[(0u32, 0u32), (0, 20), (20, 0)] {
+            let res = flip(&[], &[], w, h, DEFAULT_PPD);
+            assert!(res.map.is_empty());
+            assert_eq!((res.mean, res.p95, res.max), (1.0, 1.0, 1.0));
+        }
+
+        let full = vec![[0.5; 3]; 20];
+        let short = vec![[0.5; 3]; 19];
+        let bad_ref = flip(&short, &full, 20, 1, DEFAULT_PPD);
+        assert_eq!(bad_ref.map.len(), 20);
+        assert_eq!((bad_ref.mean, bad_ref.p95, bad_ref.max), (1.0, 1.0, 1.0));
+        let bad_test = flip(&full, &short, 20, 1, DEFAULT_PPD);
+        assert_eq!(bad_test.map.len(), 20);
+        assert_eq!((bad_test.mean, bad_test.p95, bad_test.max), (1.0, 1.0, 1.0));
+
+        let rgba_full = vec![128u8; 20 * 4];
+        let rgba_short = vec![128u8; 19 * 4];
+        let (bad_report, bad_flip) = compare_srgb8(&rgba_full, &rgba_short, 20, 1, DEFAULT_PPD);
+        assert_eq!(bad_flip.p95, 1.0);
+        assert_eq!(bad_report.flip_p95, 1.0);
+        assert_eq!(bad_report.ssim, 0.0);
+    }
+
+    #[test]
+    fn kib_flip_percentile_helper_exact_for_samples_ties_order_and_large_counts() {
+        // Exhaustive check against exact u128 ceiling for n = 1..=500.
+        for n in 1usize..=500 {
+            let expected = ((n as u128 * 95).div_ceil(100) - 1) as usize;
+            assert_eq!(p95_nearest_rank_index(n), expected, "n={n}");
+        }
+        // Specific acceptance sizes and large image / overflow boundaries.
+        assert_eq!(p95_nearest_rank_index(1), 0);
+        assert_eq!(p95_nearest_rank_index(19), 18);
+        assert_eq!(p95_nearest_rank_index(20), 18);
+        assert_eq!(p95_nearest_rank_index(21), 19);
+        assert_eq!(p95_nearest_rank_index(40), 37);
+        assert_eq!(p95_nearest_rank_index(1280 * 720), 875_519);
+        assert_eq!(p95_nearest_rank_index(1920 * 1080), 1_969_919);
+        assert_eq!(p95_nearest_rank_index(3840 * 2160), 7_879_679);
+        assert_eq!(p95_nearest_rank_index(16_777_220), 15_938_358);
+        let max_expected = ((usize::MAX as u128 * 95).div_ceil(100) - 1) as usize;
+        assert_eq!(p95_nearest_rank_index(usize::MAX), max_expected);
+
+        // Ascending, descending, and scrambled inputs for n = 1, 19, 20, 21, 40.
+        for &(n, expected_p95) in &[(1usize, 1.0f32), (19, 19.0), (20, 19.0), (21, 20.0), (40, 38.0)] {
+            let asc: Vec<f32> = (1..=n).map(|k| k as f32).collect();
+            let mut desc = asc.clone();
+            desc.reverse();
+            // 11 is coprime to 1, 19, 20, 21, and 40, so this visits every value once.
+            let scrambled: Vec<f32> = (0..n).map(|i| ((i * 11 + 3) % n + 1) as f32).collect();
+            assert_eq!(sorted_map(&scrambled), asc, "n={n} permutation");
+
+            for samples in [&asc, &desc, &scrambled] {
+                let (p95, max) = p95_and_max(samples);
+                assert_eq!(p95, expected_p95, "n={n}");
+                assert_eq!(max, n as f32, "n={n}");
+            }
+        }
+
+        // Tie boundary checks at n = 19, 20, 21, 40.
+        let tied = |lo_count: usize, hi_count: usize| -> Vec<f32> {
+            let mut v = vec![0.1f32; lo_count];
+            v.extend(std::iter::repeat_n(0.9f32, hi_count));
+            v
+        };
+        assert_eq!(p95_and_max(&tied(18, 1)), (0.9, 0.9));
+        assert_eq!(p95_and_max(&tied(19, 1)), (0.1, 0.9));
+        assert_eq!(p95_and_max(&tied(18, 2)), (0.9, 0.9));
+        assert_eq!(p95_and_max(&[0.42; 20]), (0.42, 0.42));
+        assert_eq!(p95_and_max(&tied(20, 1)), (0.1, 0.9));
+        assert_eq!(p95_and_max(&tied(19, 2)), (0.9, 0.9));
+        assert_eq!(p95_and_max(&tied(38, 2)), (0.1, 0.9));
+        assert_eq!(p95_and_max(&tied(37, 3)), (0.9, 0.9));
     }
 }

@@ -27,8 +27,8 @@ the game set itself. Doctor reports that case as `cxxflags_differs` or `patch_ta
 
 Check: `patch_table` (codes `patch_table_missing`, `patch_table_mismatch`, `engine_sources_mixed`).
 
-**What it does.** The engine builds against its own copies of `naga` and `wgpu-hal`, kept in the
-engine's `vendor/` folder. The root `[patch.crates-io]` table points Cargo at those copies.
+**What it does.** The engine builds against its own copies of `egui`, `egui-wgpu`, `naga`, `wgpu-hal`
+and `winit`, kept in the engine's `vendor/` folder. The root `[patch.crates-io]` table points Cargo at those copies.
 
 **What breaks without it.** Cargo takes the crates.io releases instead. The game builds, but
 shaders and GPU paths the engine fixed in its copies fail or render differently. A patch from
@@ -40,17 +40,24 @@ engine versions.
 
 ```toml
 [patch.crates-io]
+egui = { path = "../engine/vendor/egui" }
+egui-wgpu = { path = "../engine/vendor/egui-wgpu" }
 naga = { path = "../engine/vendor/naga" }
 wgpu-hal = { path = "../engine/vendor/wgpu-hal" }
+winit = { path = "../engine/vendor/winit" }
 ```
 
 For an engine from git, use the same repository and the same `tag`, `branch` or `rev` as the
-`regia` dependency line:
+`regia` dependency line. List only the crates that reference has in `vendor/`; releases up to `v0.9.1` have
+`naga` and `wgpu-hal` alone, and Cargo refuses a line for a crate it does not find:
 
 ```toml
 [patch.crates-io]
-naga = { git = "https://example.invalid/regia.git", tag = "v0.9.0" }
-wgpu-hal = { git = "https://example.invalid/regia.git", tag = "v0.9.0" }
+egui = { git = "https://example.invalid/regia.git", tag = "<tag>" }
+egui-wgpu = { git = "https://example.invalid/regia.git", tag = "<tag>" }
+naga = { git = "https://example.invalid/regia.git", tag = "<tag>" }
+wgpu-hal = { git = "https://example.invalid/regia.git", tag = "<tag>" }
+winit = { git = "https://example.invalid/regia.git", tag = "<tag>" }
 ```
 
 An engine from a registry ships no vendor copies, so this check is information only for it
@@ -70,7 +77,7 @@ than the same cook on another, so cooked content, pak hashes and determinism che
 hosts.
 
 **Fix.** Run `regia upgrade-project --write`, or add the lines doctor prints to the `[env]` table
-of `.cargo/config.toml` at the game root. There is one line per target; three of the eleven are:
+of `.cargo/config.toml` at the game root. There is one line per target; three of the twelve are:
 
 ```toml
 [env]
@@ -156,13 +163,15 @@ Check: `dev_opt_level` (code `dev_opt_level_unset`, information only).
 quick to compile.
 
 **What breaks without it.** Nothing fails, but a debug game runs well below frame rate, because the
-engine, physics and asset decoders build unoptimized.
+engine, physics and asset decoders build unoptimized. The `debug` line keeps the first build small: with full
+debug information, compiling one engine crate can take more memory than a computer with 16 GB has.
 
 **Fix.** Add to the root `Cargo.toml`:
 
 ```toml
 [profile.dev.package."*"]
 opt-level = 2
+debug = "line-tables-only"
 ```
 
 ## For agents

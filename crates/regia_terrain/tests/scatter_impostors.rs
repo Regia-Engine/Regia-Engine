@@ -17,9 +17,12 @@ use regia_render::{
 };
 use std::sync::Arc;
 
+use regia_terrain::scatter::impostor_import::{
+    IMPOSTOR_EXTRAS_VERSION, ImportedImpostor, ImportedImpostors, ImpostorExtras,
+};
 use regia_terrain::{
-    CdlodConfig, ImpostorLayer, ImpostorSettings, RockStyle, ScatterField, ScatterLibrary, ScatterSet,
-    ScatterSource, ScatterView, TerrainLayers, TerrainMap, TerrainSharedDraw, procedural_rock,
+    CdlodConfig, ImpostorAtlas, ImpostorLayer, ImpostorSettings, RockStyle, ScatterField, ScatterLibrary,
+    ScatterSet, ScatterSource, ScatterView, TerrainLayers, TerrainMap, TerrainSharedDraw, procedural_rock,
 };
 
 const W: u32 = 320;
@@ -363,6 +366,150 @@ fn far_rocks_draw_as_impostors_past_the_fade_end() {
     assert!(lum.len() > 300, "only {} impostor pixels", lum.len());
     let mean = lum.iter().sum::<f32>() / lum.len() as f32;
     assert!(mean > 15.0 && mean < 235.0, "impostor mean luma {mean}");
+}
+
+/// Card `k` of a bake as the atlas of a model file, painted red on request.
+fn file_card(baked: &ImpostorAtlas, k: usize, red: bool) -> Arc<ImportedImpostor> {
+    let mut card = baked.cards[k].clone();
+    if red {
+        for level in &mut card.albedo {
+            for texel in level.as_chunks_mut::<4>().0 {
+                texel[0] = 150;
+                texel[1] = 10;
+                texel[2] = 10;
+            }
+        }
+    }
+    let extras = ImpostorExtras {
+        version: IMPOSTOR_EXTRAS_VERSION,
+        grid: baked.settings.grid,
+        cell: baked.settings.cell,
+        centre_y: card.centre_y,
+        radius: card.radius,
+        albedo_image: 0,
+        normal_depth_image: 1,
+        switch_distance: None,
+    };
+    Arc::new(ImportedImpostor { extras, card })
+}
+
+/// Makes `rig` draw its far field from `atlas`.
+fn use_atlas(rig: &mut Rig, atlas: &ImpostorAtlas) {
+    let layer = ImpostorLayer::new(&rig.device.device, &rig.device.queue, atlas);
+    let mut draw = TerrainSharedDraw::new(&rig.device, rig.map.clone(), &layers(), CdlodConfig::default(), 5)
+        .expect("terrain");
+    draw.set_impostors(Some(&layer));
+    rig.renderer
+        .set_shared_draw(Some(Box::new(draw) as Box<dyn SharedPassDraw + Send + Sync>));
+    rig.layer = Some(layer);
+}
+
+/// Files with different capture grids share one layer: it takes the larger grid, and the captures of
+/// the smaller one still draw as they do in a layer of their own size.
+#[test]
+fn files_with_different_grids_share_a_layer() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ron = set(100.0, 140.0, true);
+    let mut alone = Rig::new(device(), &ron, true, true);
+    let mut mixed = Rig::new(device(), &ron, true, true);
+    let small = alone.field.bake_impostors(Some(settings()));
+    let large = alone.field.bake_impostors(Some(ImpostorSettings {
+        grid: 12,
+        ..settings()
+    }));
+    // The smaller grid's card is red, so its rocks are told from the others in the picture.
+    let files = |second: Arc<ImportedImpostor>| -> ImportedImpostors {
+        [
+            ("rock_a".to_string(), file_card(&small, 0, true)),
+            ("rock_b".to_string(), second),
+        ]
+        .into_iter()
+        .collect()
+    };
+    alone
+        .field
+        .set_imported_impostors(files(file_card(&small, 1, false)));
+    mixed
+        .field
+        .set_imported_impostors(files(file_card(&large, 1, false)));
+    let own = alone.field.bake_impostors(Some(settings()));
+    let shared = mixed.field.bake_impostors(Some(settings()));
+    assert_eq!((own.settings.grid, shared.settings.grid), (8, 12));
+    let mut grids: Vec<f32> = shared.protos.iter().map(|p| p.extra[3]).collect();
+    grids.sort_by(f32::total_cmp);
+    grids.dedup();
+    assert_eq!(grids, [8.0, 12.0], "each card keeps the grid of its file");
+    for card in &shared.cards {
+        for (k, level) in card.albedo.iter().enumerate() {
+            let side = (12 * settings().cell as usize) >> k;
+            assert_eq!(level.len(), side * side * 4, "level {k}");
+        }
+    }
+    use_atlas(&mut alone, &own);
+    use_atlas(&mut mixed, &shared);
+    let expected = alone.frame(true);
+    let drawn = mixed.frame(true);
+    write_evidence("mixed_grids_alone.png", &expected);
+    write_evidence("mixed_grids_shared.png", &drawn);
+    let red = |img: &[u8], i: usize| {
+        let p = &img[i * 4..i * 4 + 4];
+        f32::from(p[0]) > 1.5 * f32::from(p[1].max(p[2])) + 8.0
+    };
+    let reds: Vec<usize> = (0..(W * H) as usize).filter(|&i| red(&expected, i)).collect();
+    let moved = reds.iter().filter(|&&i| differs(&drawn, &expected, i)).count();
+    println!("{} red pixels, {moved} differ", reds.len());
+    assert!(reds.len() > 100, "only {} red pixels", reds.len());
+    // Rocks of the other grid may cover or uncover a few of them.
+    assert!(
+        moved * 20 < reds.len(),
+        "{moved} of {} red pixels differ",
+        reds.len()
+    );
+}
+
+/// Captures that came in a file are the ones the far field draws: the rocks' own captures painted red
+/// turn the far rocks red, and the near ones, which draw as meshes, keep their color.
+#[test]
+fn captures_from_a_file_replace_the_bake() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ron = set(100.0, 140.0, true);
+    let mut own = Rig::new(device(), &ron, true, true);
+    let baked = own.field.bake_impostors(Some(settings()));
+    let file = |k: usize| file_card(&baked, k, true);
+    let mut far = Rig::new(device(), &ron, true, true);
+    far.field.set_imported_impostors(
+        [("rock_a".to_string(), file(0)), ("rock_b".to_string(), file(1))]
+            .into_iter()
+            .collect(),
+    );
+    let atlas = far.field.bake_impostors(Some(settings()));
+    assert_eq!(atlas.cards.len(), 2, "both cards come from files, none is baked");
+    let grid = baked.settings.grid as f32;
+    assert!(atlas.protos.iter().all(|p| p.extra[3] == grid));
+    use_atlas(&mut far, &atlas);
+
+    let before = own.frame(true);
+    let after = far.frame(true);
+    write_evidence("captures_from_a_file.png", &after);
+    let red = |img: &[u8], i: usize| {
+        let p = &img[i * 4..i * 4 + 4];
+        f32::from(p[0]) > 1.5 * f32::from(p[1].max(p[2])) + 8.0
+    };
+    let changed: Vec<usize> = (0..(W * H) as usize)
+        .filter(|&i| differs(&after, &before, i))
+        .collect();
+    let reddened = changed.iter().filter(|&&i| red(&after, i)).count();
+    println!("{} pixels changed, {reddened} of them red", changed.len());
+    assert!(changed.len() > 300, "only {} pixels changed", changed.len());
+    assert!(
+        reddened * 2 > changed.len(),
+        "only {reddened} of {} changed pixels are red",
+        changed.len()
+    );
 }
 
 #[test]

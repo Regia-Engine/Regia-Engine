@@ -20,7 +20,8 @@ use regia_animation::motion_matching::{
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
-use crate::data_panels::{PanelError, confined, write_atomic};
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
+use crate::data_panels::{PanelError, confined};
 use crate::viewport_agent::Handler;
 
 const HINT: &str = "see book/agents/motion-matching.md";
@@ -200,6 +201,8 @@ pub struct MotionDbDoc {
     pub source: MotionDatabaseSource,
     /// Edited since it was opened or saved.
     pub dirty: bool,
+    /// The file as it was opened or last saved.
+    disk: DiskBase,
 }
 
 /// The inspector's state (an edit-world resource).
@@ -233,6 +236,7 @@ impl MotionDbInspector {
             path: path.to_owned(),
             source,
             dirty: false,
+            disk: DiskBase::new(&file, text.into_bytes()),
         });
         self.path_field = path.to_owned();
         Ok(())
@@ -241,8 +245,17 @@ impl MotionDbInspector {
     /// Writes the document back atomically at the current format version.
     ///
     /// # Errors
-    /// `motiondb_no_document`, `motiondb_no_project`, `motiondb_bad_source` or `motiondb_io_failed`.
+    /// `motiondb_no_document`, `motiondb_no_project`, `motiondb_bad_source`, `motiondb_io_failed`, or
+    /// `motiondb_disk_changed` when the file changed on disk since it was opened or saved.
     pub fn save(&mut self, project: Option<&Path>) -> Result<String, PanelError> {
+        self.save_with(project, false)
+    }
+
+    /// [`Self::save`]; with `overwrite` ("keep mine") a file that changed on disk is replaced too.
+    ///
+    /// # Errors
+    /// As [`Self::save`], without `motiondb_disk_changed` when `overwrite` is set.
+    pub fn save_with(&mut self, project: Option<&Path>, overwrite: bool) -> Result<String, PanelError> {
         let doc = self
             .doc
             .as_mut()
@@ -255,7 +268,14 @@ impl MotionDbInspector {
             .source
             .to_ron_string()
             .map_err(|e| err("bad_source", e.to_string()))?;
-        write_atomic(&file, &text, PREFIX)?;
+        let saved = save_checked(&file, Some(&doc.disk), Some(text.as_bytes()), overwrite).map_err(|e| {
+            let code = match e {
+                CheckedSaveError::Conflict { .. } => e.code(),
+                _ => "io_failed",
+            };
+            err(code, e.to_string())
+        })?;
+        doc.disk = saved.base;
         doc.dirty = false;
         Ok(doc.path.clone())
     }
@@ -266,11 +286,16 @@ impl MotionDbInspector {
             .as_mut()
             .ok_or_else(|| err("no_document", "open a .motiondb.ron first"))?;
         let count = doc.source.entries.len();
-        doc.dirty = true;
         doc.source
             .entries
             .get_mut(entry)
             .ok_or_else(|| err("bad_entry", format!("entry {entry} of {count}")))
+    }
+
+    fn mark_edited(&mut self) {
+        if let Some(doc) = self.doc.as_mut() {
+            doc.dirty = true;
+        }
     }
 
     /// Adds a `kind` span over `[start, end)` clip seconds to `entry` (`bias` for a landing bias,
@@ -315,6 +340,7 @@ impl MotionDbInspector {
             range: (start, end),
         });
         entry.spans.sort_by(|a, b| a.range.0.total_cmp(&b.range.0));
+        self.mark_edited();
         Ok(())
     }
 
@@ -328,6 +354,7 @@ impl MotionDbInspector {
             return Err(err("bad_span", format!("span {index} of {}", entry.spans.len())));
         }
         entry.spans.remove(index);
+        self.mark_edited();
         Ok(())
     }
 
@@ -350,6 +377,7 @@ impl MotionDbInspector {
         let mut tags = tags;
         tags.dedup();
         self.entry_mut(entry)?.tags = tags;
+        self.mark_edited();
         Ok(())
     }
 
@@ -533,7 +561,7 @@ pub fn motiondb_inspector_ui(ui: &mut egui::Ui, world: &mut World) {
     let mut inspector = world.remove_resource::<MotionDbInspector>().unwrap_or_default();
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut inspector.path_field)
+            crate::controls::floor_singleline(ui, &mut inspector.path_field)
                 .hint_text(tr!(
                     "ed-motiondb-inspector-anim-hero-motiondb-ron",
                     "anim/hero.motiondb.ron"
@@ -560,6 +588,9 @@ pub fn motiondb_inspector_ui(ui: &mut egui::Ui, world: &mut World) {
             egui::Color32::from_rgb(230, 90, 90),
             format!("{}: {}", e.code, e.message),
         );
+        if e.code == "motiondb_disk_changed" && crate::file_swap::keep_mine_prompt(ui) {
+            inspector.error = inspector.save_with(project.as_deref(), true).err();
+        }
     }
     let view = inspector.json(world);
     let Some(doc) = inspector.doc.clone() else {
@@ -791,7 +822,10 @@ fn edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
         "save" => {
             let project = project_root(world);
-            with_inspector(world, |i, _| i.save(project.as_deref()).map(|_| ()))?;
+            let overwrite = params.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+            with_inspector(world, |i, _| {
+                i.save_with(project.as_deref(), overwrite).map(|_| ())
+            })?;
         }
         other => {
             return Err(err(
@@ -859,6 +893,12 @@ const EDIT_PARAMS: &[ParamSchema] = &[
         required: false,
         description: "set_tags: the entry's tag chips (names from the database's tag list).",
     },
+    ParamSchema {
+        name: "overwrite",
+        kind: "boolean",
+        required: false,
+        description: "save: keep mine, write even though the file changed on disk (default false).",
+    },
 ];
 
 /// The Motion database inspector's agent surface.
@@ -885,7 +925,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "motiondb_edit",
                 description: "Edit the open motion database as the inspector does: add or remove a span on an entry's \
                     timeline, set an entry's tag chips, pick the drag kind, or save the file (atomic, current format \
-                    version).",
+                    version; motiondb_disk_changed when the file changed on disk since it was opened or saved).",
                 params: EDIT_PARAMS,
                 result: STATE,
                 mutating: true,
@@ -1056,5 +1096,52 @@ mod tests {
         ] {
             assert!(codes.contains(&code), "{code} in {codes:?}");
         }
+    }
+
+    /// A source changed on disk since it was opened or saved is not overwritten; the document keeps
+    /// its edit.
+    #[test]
+    fn a_save_never_overwrites_a_file_changed_on_disk() {
+        let root = project();
+        let file = root.join("assets/anim/hero.motiondb.ron");
+        let mut inspector = MotionDbInspector::default();
+        inspector
+            .open(Some(&root), "anim/hero.motiondb.ron")
+            .expect("open");
+        for tags in [["walk"], ["run"]] {
+            inspector
+                .set_tags(1, tags.map(str::to_owned).to_vec())
+                .expect("tags");
+            inspector.save(Some(&root)).expect("the file is as last seen");
+        }
+        inspector.set_tags(1, Vec::new()).expect("tags");
+        let other = SOURCE.replace("anim/run.clip", "anim/sprint.clip");
+        std::fs::write(&file, &other).expect("outside change");
+        let error = inspector.save(Some(&root)).expect_err("the file changed on disk");
+        assert_eq!(error.code, "motiondb_disk_changed", "{error:?}");
+        assert_eq!(std::fs::read_to_string(&file).expect("file"), other);
+        let doc = inspector.doc.as_ref().expect("doc");
+        assert!(doc.dirty && doc.source.entries[1].tags.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A refused edit leaves an unchanged document clean.
+    #[test]
+    fn a_refused_edit_does_not_mark_the_document_edited() {
+        let root = project();
+        let mut inspector = MotionDbInspector::default();
+        inspector
+            .open(Some(&root), "anim/hero.motiondb.ron")
+            .expect("open");
+        inspector
+            .add_span(9, DragKind::Unindexed, (0.0, 1.0), None)
+            .expect_err("no such entry");
+        inspector.set_tags(9, Vec::new()).expect_err("no such entry");
+        inspector.remove_span(9, 0).expect_err("no such entry");
+        inspector.remove_span(0, 7).expect_err("no such span");
+        assert!(!inspector.doc.as_ref().expect("doc").dirty);
+        inspector.remove_span(0, 0).expect("remove");
+        assert!(inspector.doc.as_ref().expect("doc").dirty);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

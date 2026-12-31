@@ -117,7 +117,8 @@ impl Origin {
             }
         };
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if authority.is_empty() || authority.contains('@') {
+        // A browser reads `\` in an http(s) URL as `/`, so the host it sees would end there.
+        if authority.is_empty() || authority.contains(['@', '\\']) {
             return Err(BridgeError::invalid_params(format!(
                 "`{text}`: an origin needs a host and no user info"
             )));
@@ -128,8 +129,16 @@ impl Origin {
             let (host, after) = stripped
                 .split_once(']')
                 .ok_or_else(|| BridgeError::invalid_params(format!("`{text}`: unterminated IPv6 host")))?;
-            let port = after.strip_prefix(':');
-            (format!("[{host}]"), port.map(str::to_string))
+            let port = match after.strip_prefix(':') {
+                Some(port) => Some(port.to_string()),
+                None if after.is_empty() => None,
+                None => {
+                    return Err(BridgeError::invalid_params(format!(
+                        "`{text}`: only a port may follow an IPv6 host"
+                    )));
+                }
+            };
+            (format!("[{host}]"), port)
         } else {
             match authority.rsplit_once(':') {
                 Some((host, port)) => (host.to_string(), Some(port.to_string())),
@@ -300,20 +309,27 @@ pub fn ensure_loopback(addr: &SocketAddr) -> Result<(), BridgeError> {
 }
 
 /// Refuses a devtools or WebDriver URL whose host is not loopback. `localhost` is accepted only
-/// as that literal name (no `*.localhost` or other names that DNS could point elsewhere).
+/// as that literal name (no `*.localhost` or other names that DNS could point elsewhere). An authority
+/// that another URL parser could read as a different host (text after a bracketed IPv6 host, a `\`) is
+/// refused too.
 pub fn ensure_loopback_url(url: &str) -> Result<(), BridgeError> {
     let host = url
         .split_once("://")
         .map(|(_, rest)| rest)
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         .unwrap_or_default();
+    let ambiguous = host.contains('\\');
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     let bare = if let Some(stripped) = host.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or_default()
+        match stripped.split_once(']') {
+            Some((bare, after)) if after.is_empty() || after.starts_with(':') => bare,
+            _ => "",
+        }
     } else {
         host.rsplit_once(':').map_or(host, |(h, _)| h)
     };
-    let ok = bare.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok_and(is_loopback_ip);
+    let ok = !ambiguous
+        && (bare.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok_and(is_loopback_ip));
     if ok {
         Ok(())
     } else {
@@ -356,6 +372,10 @@ mod tests {
             "http://",
             "http://u@h/",
             "http://h:99999",
+            "http://[::1]x",
+            "http://[::1]9000/a",
+            "http://[::1].evil.test:80/",
+            "http://h\\x/",
         ] {
             assert!(Origin::parse(bad).is_err(), "{bad}");
         }
@@ -406,6 +426,9 @@ mod tests {
             "http://127.0.0.1.evil.test:4444",
             "ws://0.0.0.0:9222/",
             "http://localhost@evil.test/",
+            "http://[::1].evil.test:4444/",
+            "http://[::1]x",
+            "http://evil.test\\@127.0.0.1:9222/",
         ] {
             assert!(ensure_loopback_url(bad).is_err(), "{bad}");
         }

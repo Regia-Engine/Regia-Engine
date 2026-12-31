@@ -51,6 +51,11 @@ impl VorbisDecoder {
         if ident.audio_channels == 0 || ident.audio_sample_rate == 0 {
             return Err(MediaError::invalid("Vorbis stream with no channels or rate"));
         }
+        if ident.audio_sample_rate > crate::container::MAX_AUDIO_SAMPLE_RATE {
+            return Err(MediaError::invalid(
+                "Vorbis stream with a higher rate than a track may have",
+            ));
+        }
         if ident.audio_channels > crate::container::MAX_AUDIO_CHANNELS {
             return Err(MediaError::invalid(
                 "Vorbis stream with more channels than a track may have",

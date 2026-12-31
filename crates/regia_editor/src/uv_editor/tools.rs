@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
-use regia_asset_pipeline::atlas::{self, AtlasMesh, AtlasOptions};
+use regia_asset_pipeline::atlas::{self, AtlasBackend, AtlasMesh, AtlasOptions};
 use regia_core::glam::{DVec2, Vec2, Vec3};
 use regia_core::math::det;
 use regia_gen::MAX_VERTICES;
@@ -1242,7 +1242,7 @@ pub fn run_split_bowties(
 // Fast auto unwrap (reusing `regia_asset_pipeline::atlas::generate`) & keep-seams unwrap
 
 /// Automatic fast unwrap delegating directly to the engine's existing UV atlas generator
-/// (`regia_asset_pipeline::atlas::generate`), preserving all untouched UV channels via `xref`
+/// (`regia_asset_pipeline::atlas::generate`) with `backend`, preserving all untouched UV channels via `xref`
 /// and mapping the target channel strictly inside tile 1001 (`[0, 1]^2`) with zero overlap.
 ///
 /// # Errors
@@ -1254,6 +1254,7 @@ pub fn run_auto_unwrap_fast(
     uv_data: &ModelUvData,
     channel: usize,
     margin: f32,
+    backend: AtlasBackend,
 ) -> Result<(EditMesh, ModelUvData, UnwrapReport), UvError> {
     let _span = tracing::debug_span!("regia_editor::uv_editor::auto_unwrap_fast").entered();
     let _ = channel_ref(mesh, uv_data, channel)?;
@@ -1269,6 +1270,7 @@ pub fn run_auto_unwrap_fast(
     let resolution = 1024u32;
     let padding = ((margin * resolution as f32).round() as u32).clamp(2, atlas::MAX_ATLAS_PADDING);
     let options = AtlasOptions {
+        backend,
         resolution,
         padding,
         bilinear: true,
@@ -1422,7 +1424,7 @@ pub fn run_unwrap_islands(
         let local_map = match method {
             UnwrapMethod::Conformal => solve_chart_lscm(&next_mesh, &tris, &uv_welded)
                 .unwrap_or_else(|| project_chart_planar(&next_mesh, &tris, avg_n, &uv_welded)),
-            UnwrapMethod::AngleBased | UnwrapMethod::Fast => {
+            UnwrapMethod::AngleBased | UnwrapMethod::Fast | UnwrapMethod::Foil => {
                 project_chart_planar(&next_mesh, &tris, avg_n, &uv_welded)
             }
         };
@@ -1716,7 +1718,7 @@ pub fn run_project(
     Ok((next_mesh, next_uv, target_set.len()))
 }
 
-fn fit_uvs_to_unit_square(uvs: &mut [[f32; 2]], verts: &[u32]) {
+pub(super) fn fit_uvs_to_unit_square(uvs: &mut [[f32; 2]], verts: &[u32]) {
     let mut lo = [f32::INFINITY; 2];
     let mut hi = [f32::NEG_INFINITY; 2];
     for &v in verts {

@@ -342,7 +342,7 @@ fn a_mixed_case_platform_tag_ships_the_cache_it_cooked() {
     assert!(summary["meshes"]["gpu_ready"].as_u64() >= Some(1), "{summary:#}");
     assert!(summary["textures"].as_u64() >= Some(1), "{summary:#}");
     assert!(
-        !root.join("build").join("paks").join("Linux").exists() || cfg!(any(windows, target_os = "macos")),
+        !root.join("build").join("paks").join("Linux").exists() || cfg!(windows) || cfg!(target_os = "macos"),
         "no pak directory under the tag as typed"
     );
     let _ = std::fs::remove_dir_all(&root);

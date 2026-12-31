@@ -26,7 +26,9 @@
 //! `terrain_aniso`'s `the_sampler_lod_offset_softens_the_sampler_path` renders the offset through
 //! the real shader.
 
-use regia_terrain::gpu::{shared_source, without_cost_views, without_ground_look, without_surface_weather};
+use regia_terrain::gpu::{
+    shared_source, without_cost_views, without_grass_far, without_ground_look, without_surface_weather,
+};
 
 /// Every source a shared colour pipeline compiles: both height reads, with and without the
 /// engine's local lights, each as the full shader (a ground look, a cost view or wet weather on)
@@ -36,7 +38,9 @@ fn shared_sources() -> Vec<(String, String)> {
     for hw_height in [false, true] {
         for lights in [false, true] {
             let full = shared_source(hw_height, lights);
-            let stripped = without_surface_weather(&without_cost_views(&without_ground_look(&full)));
+            let stripped = without_surface_weather(&without_cost_views(&without_ground_look(
+                &without_grass_far(&full),
+            )));
             out.push((
                 format!("shared (hw height {hw_height}, lights {lights}, full)"),
                 full,

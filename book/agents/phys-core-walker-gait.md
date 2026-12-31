@@ -128,5 +128,5 @@ let report = stepper.step(&params, &mut state, WalkerInput { forward: 1.0, ..Def
   Strict == Fast checks.
 - `cargo test -p regia_phys_core --test walker_gait_golden -- --nocapture`: four locked cross-arch
   `Mode::Strict` == `Mode::Fast` goldens printing `PLATFORM LEGS:` digests.
-- `cargo test -p regia_agent --lib phys_core_walker_gait`: agent method schema, contract, all
+- `cargo test -p regia_agent_sim --lib phys_core_walker_gait`: agent method schema, contract, all
   scenarios, determinism, and refusals.

@@ -25,17 +25,23 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     find_on_path("ffmpeg", regia_core::brand::env_var_os("PATH").as_deref())
 }
 
-/// The first executable file called `program` (plus `.exe` on Windows) in `path`'s directories.
+/// The first executable file called `program` in `path`'s directories.
+/// Windows also searches executable suffixes; Unix requires execute permission.
 pub fn find_on_path(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let path = path?;
-    let file = if cfg!(windows) {
-        format!("{program}.exe")
-    } else {
-        program.to_string()
-    };
-    std::env::split_paths(path)
-        .map(|dir| dir.join(&file))
-        .find(|candidate| candidate.is_file())
+    #[cfg(windows)]
+    {
+        crate::platform::executable::find_windows_program(
+            program,
+            path,
+            regia_core::brand::env_var_os("PATHEXT").as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::split_paths(path?)
+            .map(|dir| dir.join(program))
+            .find(|candidate| crate::platform::executable::is_executable_file(candidate))
+    }
 }
 
 /// The `ffmpeg` arguments (after the program name) that turn raw RGBA frames on stdin into the
@@ -518,6 +524,245 @@ mod tests {
     use std::fs::File;
 
     #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_unix_discovery_requires_execute() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = regia_test_utils::unique_temp_dir("kib-executable");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::create_dir(&first).expect("first");
+        std::fs::create_dir(&second).expect("second");
+        let blocked = first.join("ffmpeg");
+        let encoder = second.join("ffmpeg");
+        std::fs::write(&blocked, b"not executable").expect("decoy");
+        std::fs::write(&encoder, b"#!/bin/sh\nexit 0\n").expect("encoder");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let path = std::env::join_paths([&first, &second]).expect("PATH");
+        assert_eq!(find_on_path("ffmpeg", Some(&path)), Some(encoder));
+        assert_eq!(find_on_path("ffmpeg", Some(first.as_os_str())), None);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_discovered_encoder_receives_frames() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = regia_test_utils::unique_temp_dir("kib-fake-encoder");
+        let encoder = dir.join("ffmpeg");
+        let captured = dir.join("captured.raw");
+        std::fs::write(
+            &encoder,
+            format!("#!/bin/sh\n/bin/cat > '{}'\n", captured.display()),
+        )
+        .expect("script");
+        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let found = find_on_path("ffmpeg", Some(dir.as_os_str())).expect("discover fake");
+        let r = Request::parse(&json!({"out": dir, "frames": 2, "width": 2, "height": 2, "format": "ffv1"}))
+            .expect("request");
+        let mut sink = Sink::open_movie(&r, &found).expect("spawn discovered encoder");
+        sink.write(0, vec![23; 16]).expect("first frame");
+        sink.write(1, vec![71; 16]).expect("second frame");
+        assert_eq!(sink.finish().error, None);
+        assert_eq!(
+            std::fs::read(&captured).expect("captured"),
+            [vec![23; 16], vec![71; 16]].concat()
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    fn pathext_selection_case(extension: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = regia_test_utils::unique_temp_dir("kib-pathext-selection");
+        let encoder = dir.join(format!("ffmpeg.{extension}"));
+        let captured = dir.join("captured.raw");
+        std::fs::write(
+            &encoder,
+            format!("#!/bin/sh\n/bin/cat > '{}'\n", captured.display()),
+        )
+        .expect("script");
+        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let found = crate::platform::executable::find_windows_program(
+            "ffmpeg",
+            Some(dir.as_os_str()),
+            Some(std::ffi::OsStr::new(".CMD;.BAT;.EXE")),
+        );
+        assert_eq!(found, Some(encoder), "PATHEXT suffix selection");
+        let r = Request::parse(&json!({"out": dir, "frames": 2, "width": 2, "height": 2, "format": "ffv1"}))
+            .expect("request");
+        let mut sink =
+            Sink::open_movie(&r, &found.expect("selected encoder")).expect("spawn selected fake encoder");
+        sink.write(0, vec![23; 16]).expect("first frame");
+        sink.write(1, vec![71; 16]).expect("second frame");
+        assert_eq!(sink.finish().error, None);
+        assert_eq!(
+            std::fs::read(&captured).expect("capture"),
+            [vec![23; 16], vec![71; 16]].concat()
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_pathext_cmd_selection_and_feed() {
+        pathext_selection_case("cmd");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kib_render_out_atomic_pathext_bat_selection_and_feed() {
+        pathext_selection_case("bat");
+    }
+
+    #[test]
+    fn kib_render_out_atomic_pathext_directory_order_and_explicit_suffix() {
+        let dir = regia_test_utils::unique_temp_dir("kib-pathext-order");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::create_dir_all(&first).expect("first");
+        std::fs::create_dir_all(&second).expect("second");
+        for file in [first.join("ffmpeg.bat"), second.join("ffmpeg.cmd")] {
+            std::fs::write(&file, b"fake encoder").expect("file");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            }
+        }
+        let path = std::env::join_paths([&first, &second]).expect("PATH");
+        let extensions = Some(std::ffi::OsStr::new(".CMD;.BAT;.EXE"));
+        assert_eq!(
+            crate::platform::executable::find_windows_program("ffmpeg", Some(&path), extensions),
+            Some(first.join("ffmpeg.bat"))
+        );
+        assert_eq!(
+            crate::platform::executable::find_windows_program("ffmpeg.cmd", Some(&path), extensions),
+            Some(second.join("ffmpeg.cmd"))
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn kib_render_out_atomic_pathext_defaults_priority_and_refusal() {
+        let dir = regia_test_utils::unique_temp_dir("kib-pathext-default");
+        for extension in ["cmd", "exe"] {
+            let file = dir.join(format!("ffmpeg.{extension}"));
+            std::fs::write(&file, b"fake encoder").expect("file");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            }
+        }
+        let find = |program: &str, extensions: Option<&str>| {
+            crate::platform::executable::find_windows_program(
+                program,
+                Some(dir.as_os_str()),
+                extensions.map(std::ffi::OsStr::new),
+            )
+        };
+        assert_eq!(
+            find("ffmpeg", None),
+            Some(dir.join("ffmpeg.exe")),
+            "default EXE behavior"
+        );
+        assert_eq!(
+            find("ffmpeg", Some(".CMD;.EXE")),
+            Some(dir.join("ffmpeg.cmd")),
+            "configured extension priority"
+        );
+        assert_eq!(
+            find("ffmpeg.cmd", Some(".EXE")),
+            Some(dir.join("ffmpeg.cmd")),
+            "explicit extension"
+        );
+        assert_eq!(find("ffmpeg", Some("")), None, "empty PATHEXT");
+        assert_eq!(
+            find("ffmpeg", Some(".;.../ffmpeg.exe;.\\ffmpeg.exe")),
+            None,
+            "suffixes cannot introduce paths"
+        );
+        assert_eq!(
+            crate::platform::executable::find_windows_program("ffmpeg", None, None),
+            None
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn kib_render_out_atomic_encoder_child() {
+        let Some(path) = std::env::var_os("KIB_ENCODER_CAPTURE") else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes).expect("encoder stdin");
+        std::fs::write(path, bytes).expect("capture");
+    }
+
+    #[cfg(windows)]
+    fn windows_pathext_case(extension: &str) {
+        if let Some(dir) = std::env::var_os("KIB_DISCOVERY_CHILD") {
+            let dir = PathBuf::from(dir);
+            let encoder = dir.join(format!("ffmpeg.{extension}"));
+            assert_eq!(find_ffmpeg(), Some(encoder.clone()), "PATHEXT discovery");
+            assert_eq!(
+                find_on_path(&format!("ffmpeg.{extension}"), Some(dir.as_os_str())),
+                Some(encoder.clone()),
+                "explicit extension"
+            );
+            let r =
+                Request::parse(&json!({"out": dir, "frames": 2, "width": 2, "height": 2, "format": "ffv1"}))
+                    .expect("request");
+            let mut sink = Sink::open(&r).expect("spawn shim");
+            sink.write(0, vec![23; 16]).expect("first frame");
+            sink.write(1, vec![71; 16]).expect("second frame");
+            assert_eq!(sink.finish().error, None);
+            assert_eq!(
+                std::fs::read(dir.join("captured.raw")).expect("capture"),
+                [vec![23; 16], vec![71; 16]].concat()
+            );
+            return;
+        }
+        let dir = regia_test_utils::unique_temp_dir("kib-pathext");
+        let exe = std::env::current_exe().expect("test executable");
+        let script = format!(
+            "@echo off\r\n\"{}\" --exact render_out::sink::tests::kib_render_out_atomic_encoder_child --nocapture\r\n",
+            exe.display()
+        );
+        std::fs::write(dir.join(format!("ffmpeg.{extension}")), script).expect("shim");
+        let test = format!("render_out::sink::tests::kib_render_out_atomic_windows_{extension}_shim");
+        let output = Command::new(&exe)
+            .args(["--exact", &test, "--nocapture"])
+            .env("KIB_DISCOVERY_CHILD", &dir)
+            .env("KIB_ENCODER_CAPTURE", dir.join("captured.raw"))
+            .env("PATH", &dir)
+            .env("PATHEXT", ".CMD;.BAT;.EXE")
+            .output()
+            .expect("isolated discovery test");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn kib_render_out_atomic_windows_cmd_shim() {
+        windows_pathext_case("cmd");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn kib_render_out_atomic_windows_bat_shim() {
+        windows_pathext_case("bat");
+    }
+
+    #[test]
     fn sixteen_bit_frames_decode_back_exactly_and_only_go_to_png() {
         let dir = regia_test_utils::unique_temp_dir("render-out-png16");
         let r = Request::parse(&json!({
@@ -596,12 +841,17 @@ mod tests {
 
     #[test]
     fn ffmpeg_is_found_only_when_it_is_on_the_path() {
-        let dir = std::env::temp_dir().join(format!("regia-render-out-path-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = regia_test_utils::unique_temp_dir("render-out-path");
         let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
         let path = std::env::join_paths([&dir]).expect("path");
         assert_eq!(find_on_path("ffmpeg", Some(path.as_os_str())), None);
         std::fs::write(dir.join(name), b"").expect("file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755))
+                .expect("executable fixture");
+        }
         assert_eq!(
             find_on_path("ffmpeg", Some(path.as_os_str())),
             Some(dir.join(name))

@@ -8,17 +8,26 @@
 // - the instance buffer starts at 256 KiB and only grows; the glyph atlas is `regia_ui`'s paged
 //   atlas (texture arrays) instead of one 2048² page that started over when full;
 // - glyphs come from `regia_ui`'s `TextSystem` (no font, font name or metric table enters);
-// - the fixed brand-image slots became `IMAGE_SLOTS` caller-filled slots;
+// - the fixed brand-image slots became `IMAGE_SLOTS` caller-filled slots, each its own bind group
+//   (group 1), with one instanced draw per run of instances that sample one slot;
 // - per-format pipelines, creation counters and the bytes-uploaded count for agents.
 
 //! The GPU side of the 2D draw list: one instanced pipeline per target format, the glyph atlas
 //! pages as texture arrays, the image slots and a grow-only instance buffer.
+//!
+//! Each image slot is one texture bound as its own bind group (group 1), so a frame binds one
+//! slot at a time: the instances are drawn as runs that break where an image instance samples a
+//! different slot than the bound one (`image_runs`). Instances of other kinds draw under any
+//! bound slot, so a list that draws one image, or images of one slot, is still one draw.
 
 use regia_render::{ImmediateImage, ImmediateImageFormat, RenderDevice};
 use regia_ui::atlas::PAGE_SIZE;
 
 use super::tiles::{Draw2dTileStats, Draw2dTiles};
-use super::{ATLAS_PAGES, Draw2dFrame, Draw2dImage, Draw2dList, IMAGE_SLOTS, SHADER};
+use super::{
+    ATLAS_PAGES, Draw2dBlendSpace, Draw2dFrame, Draw2dImage, Draw2dInstance, Draw2dList, IMAGE_SLOTS, SHADER,
+    kind,
+};
 
 /// Initial instance buffer size (3276 instances).
 const INITIAL_INSTANCE_BYTES: u64 = 1 << 18;
@@ -40,8 +49,15 @@ pub struct Draw2dGpuStats {
     pub instance_capacity: u64,
     /// Instances in the last frame.
     pub instances: u32,
+    /// Instanced draws the last frame recorded: one per run of instances that sample one image
+    /// slot (with dirty regions on, one per such run in each dirty run of tiles).
+    pub draws: u32,
     /// Dirty-region counters of the last frame (all zero with dirty regions off).
     pub tiles: Draw2dTileStats,
+    /// The last frame asked for [`Draw2dBlendSpace::DisplaySrgb`] on an sRGB or float target
+    /// that could not be copied (no target texture, no `COPY_SRC`, or a size or format that does
+    /// not match the view), so its overlay blended with the frame in linear light.
+    pub display_fallback: bool,
 }
 
 #[repr(C)]
@@ -50,7 +66,8 @@ struct Uniform {
     size: [f32; 2],
     /// 1: encode to sRGB in the shader (8-bit unorm targets).
     encode: f32,
-    _pad: f32,
+    /// 1: [`Draw2dBlendSpace::DisplaySrgb`] (images and color glyphs hold display values).
+    display: f32,
 }
 
 /// The draw list's GPU state. Lives with the overlay (render thread) or in a shell's renderer.
@@ -64,7 +81,60 @@ pub struct Draw2dLayer {
     dirty_regions: bool,
     tiles: Draw2dTiles,
     /// The instances of the dirty tiles (reused).
-    scratch: Vec<super::Draw2dInstance>,
+    scratch: Vec<Draw2dInstance>,
+    /// Where the layer blends.
+    blend_space: Draw2dBlendSpace,
+    /// A display-space fallback was already logged.
+    fallback_logged: bool,
+    /// The draw runs of the instances the frame draws (reused).
+    runs: Vec<ImageRun>,
+}
+
+/// A run of consecutive instances drawn with one image slot bound: instances `start..end`, and
+/// the slot (`None`: no image instance in the frame, `Some(slot)` past the last slot: transparent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageRun {
+    start: u32,
+    end: u32,
+    slot: Option<u8>,
+}
+
+/// The image slot an image instance samples.
+fn image_slot(instance: &Draw2dInstance) -> Option<u8> {
+    // Slots are 0..IMAGE_SLOTS (at most 255), stored as an exact small float.
+    (instance.params[0] == kind::IMAGE).then(|| instance.params[3].clamp(0.0, 255.0) as u8)
+}
+
+/// Splits `instances` into the fewest runs that keep their order and bind one image slot each:
+/// a run ends only before an image instance of a different slot than the run's. Writes the runs
+/// into `runs` (cleared first; its capacity is reused).
+fn image_runs(instances: &[Draw2dInstance], runs: &mut Vec<ImageRun>) {
+    runs.clear();
+    let Ok(len) = u32::try_from(instances.len()) else {
+        return;
+    };
+    if len == 0 {
+        return;
+    }
+    let mut run = ImageRun {
+        start: 0,
+        end: len,
+        slot: instances.iter().find_map(image_slot),
+    };
+    for (i, instance) in (0u32..).zip(instances) {
+        let Some(slot) = image_slot(instance) else {
+            continue;
+        };
+        if run.slot != Some(slot) {
+            runs.push(ImageRun { end: i, ..run });
+            run = ImageRun {
+                start: i,
+                end: len,
+                slot: Some(slot),
+            };
+        }
+    }
+    runs.push(run);
 }
 
 struct Gpu {
@@ -73,14 +143,19 @@ struct Gpu {
     layout: wgpu::PipelineLayout,
     bgl: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
+    /// Layout of one image slot (group 1: the slot's texture).
+    image_bgl: wgpu::BindGroupLayout,
+    /// One bind group per slot; an unfilled slot binds the blank 1 × 1 texture.
+    images: [wgpu::BindGroup; IMAGE_SLOTS],
+    /// The blank 1 × 1 texture as a slot (bound when no image instance is drawn, or for a slot
+    /// past the last). The bind groups keep the texture alive.
+    blank_image: wgpu::BindGroup,
     sampler: wgpu::Sampler,
     mono: wgpu::Texture,
     mono_view: wgpu::TextureView,
     color: wgpu::Texture,
     color_view: wgpu::TextureView,
     color_layers: u32,
-    images: [Option<wgpu::TextureView>; IMAGE_SLOTS],
-    blank: wgpu::TextureView,
     buffer: wgpu::Buffer,
     capacity: u64,
     uniform: wgpu::Buffer,
@@ -90,9 +165,14 @@ struct Gpu {
     composite_bgl: wgpu::BindGroupLayout,
     composite_layout: wgpu::PipelineLayout,
     clear_layout: wgpu::PipelineLayout,
-    clears: Vec<wgpu::RenderPipeline>,
-    composites: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    clears: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    composites: Vec<(wgpu::TextureFormat, &'static str, wgpu::RenderPipeline)>,
     retained: Option<Retained>,
+    /// Display-space composite: the layout reading the UI target and the copied frame, and the
+    /// copy of the frame under the painted tiles.
+    display_bgl: wgpu::BindGroupLayout,
+    display_layout: wgpu::PipelineLayout,
+    backdrop: Option<Backdrop>,
 }
 
 impl Draw2dLayer {
@@ -108,14 +188,38 @@ impl Draw2dLayer {
     /// first frame (it takes the frame's size) and again on a resize.
     pub fn warm(&mut self, device: &RenderDevice, format: wgpu::TextureFormat) {
         let _span = tracing::info_span!(target: "regia_quick", "draw2d_warm").entered();
+        let retained = self.retained_for(format);
+        let space = self.blend_space;
         let stats = &mut self.stats;
         let gpu = self.gpu.get_or_insert_with(|| Gpu::new(device, stats));
         gpu.pipeline(device, format, stats);
-        if self.dirty_regions {
-            gpu.pipeline(device, UI_FORMAT, stats);
-            gpu.clear_pipeline(device, stats);
-            gpu.composite_pipeline(device, format, stats);
+        if retained {
+            let ui = ui_format(space);
+            gpu.pipeline(device, ui, stats);
+            gpu.clear_pipeline(device, ui, stats);
+            gpu.composite_pipeline(device, format, composite_entry(space, format, true), stats);
         }
+    }
+
+    /// Blends in `space` from the next frame on ([`Draw2dBlendSpace::Linear`] by default). A
+    /// change redraws every tile.
+    pub fn set_blend_space(&mut self, space: Draw2dBlendSpace) {
+        if space != self.blend_space {
+            self.blend_space = space;
+            self.tiles.invalidate();
+        }
+    }
+
+    /// Where the layer blends.
+    #[must_use]
+    pub fn blend_space(&self) -> Draw2dBlendSpace {
+        self.blend_space
+    }
+
+    /// Whether a frame of `format` goes through the retained UI target: with dirty regions on,
+    /// and in display space on a target the hardware blends in linear light.
+    fn retained_for(&self, format: wgpu::TextureFormat) -> bool {
+        self.dirty_regions || (self.blend_space == Draw2dBlendSpace::DisplaySrgb && !encodes(format))
     }
 
     /// Turns dirty regions on or off (off by default). On, the layer keeps a retained UI target
@@ -146,7 +250,8 @@ impl Draw2dLayer {
     }
 
     /// Draws `list` over `view` (`width` × `height` pixels of `format`): hands the list over to
-    /// the layer's staged frame, uploads what changed and records one instanced draw.
+    /// the layer's staged frame, uploads what changed and records one instanced draw per run of
+    /// instances that sample one image slot.
     #[allow(clippy::too_many_arguments)] // the overlay's target description plus the list
     pub fn draw_list(
         &mut self,
@@ -165,7 +270,10 @@ impl Draw2dLayer {
     }
 
     /// Draws a staged frame ([`Draw2dList::hand_over`]): uploads its atlas pages and images
-    /// (then forgets them) and its instances, and records one instanced draw.
+    /// (then forgets them) and its instances, and records one instanced draw per run of instances
+    /// that sample one image slot. [`Draw2dBlendSpace::DisplaySrgb`] on an sRGB or float target
+    /// needs the target texture ([`Self::draw_frame_with_target`]); without it that frame blends
+    /// in linear light.
     #[allow(clippy::too_many_arguments)] // the overlay's target description plus the frame
     pub fn draw_frame(
         &mut self,
@@ -177,22 +285,44 @@ impl Draw2dLayer {
         height: u32,
         frame: &mut Draw2dFrame,
     ) {
+        self.draw_frame_with_target(device, encoder, view, None, format, width, height, frame);
+    }
+
+    /// [`Self::draw_frame`] with the texture behind `view`. Only
+    /// [`Draw2dBlendSpace::DisplaySrgb`] on an sRGB or float target reads it: the frame under the
+    /// painted tiles is copied (the texture needs `COPY_SRC`) so the overlay can blend with its
+    /// display values.
+    #[allow(clippy::too_many_arguments)] // the overlay's target description plus the frame
+    pub fn draw_frame_with_target(
+        &mut self,
+        device: &RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        target: Option<&wgpu::Texture>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        frame: &mut Draw2dFrame,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
         let _span = tracing::info_span!(target: "regia_quick", "draw2d_draw").entered();
-        if self.dirty_regions {
-            self.draw_retained(device, encoder, view, format, width, height, frame);
+        self.stats.display_fallback = false;
+        if self.retained_for(format) {
+            self.draw_retained(device, encoder, view, target, format, width, height, frame);
             return;
         }
-        let stats = &mut self.stats;
+        let display = self.blend_space == Draw2dBlendSpace::DisplaySrgb;
+        let Self { gpu, stats, runs, .. } = self;
         stats.tiles = Draw2dTileStats::default();
-        let gpu = self.gpu.get_or_insert_with(|| Gpu::new(device, stats));
+        stats.draws = 0;
+        let gpu = gpu.get_or_insert_with(|| Gpu::new(device, stats));
         let mut uploaded = 0u64;
         uploaded += gpu.upload_pages(device, frame, stats);
         uploaded += gpu.upload_images(device, frame, stats);
         frame.invalidate = false;
-        uploaded += gpu.upload_uniform(device, format, width, height);
+        uploaded += gpu.upload_uniform(device, format, width, height, display);
         uploaded += gpu.upload_instances(device, &frame.instances, stats);
         stats.frames += 1;
         stats.bytes_uploaded = uploaded;
@@ -217,23 +347,22 @@ impl Draw2dLayer {
         });
         pass.set_pipeline(&gpu.pipelines[pipeline_index].1);
         pass.set_bind_group(0, &gpu.bind, &[]);
-        pass.set_vertex_buffer(
-            0,
-            gpu.buffer
-                .slice(..u64::from(stats.instances) * Draw2dList::INSTANCE_BYTES),
-        );
-        pass.draw(0..6, 0..stats.instances);
+        image_runs(&frame.instances, runs);
+        stats.draws = gpu.draw_runs(&mut pass, runs);
     }
 
     /// The dirty-region path: hash the list per tile, redraw the dirty runs of the retained UI
     /// target (scissored: clear, then the instances that touch a dirty tile), and composite the
-    /// UI target over `view`. A frame with no dirty tile writes nothing to the GPU.
+    /// UI target over `view`. A frame with no dirty tile writes nothing to the GPU, except in
+    /// display space on an sRGB or float target, where the frame under the painted tiles is
+    /// copied every frame (the world under the HUD changes).
     #[allow(clippy::too_many_arguments)] // the overlay's target description plus the frame
     fn draw_retained(
         &mut self,
         device: &RenderDevice,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
+        target: Option<&wgpu::Texture>,
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
@@ -244,8 +373,14 @@ impl Draw2dLayer {
             stats,
             tiles,
             scratch,
+            blend_space,
+            fallback_logged,
+            runs,
             ..
         } = self;
+        let space = *blend_space;
+        let display = space == Draw2dBlendSpace::DisplaySrgb;
+        let ui = ui_format(space);
         let gpu = gpu.get_or_insert_with(|| Gpu::new(device, stats));
         let mut uploaded = 0u64;
         uploaded += gpu.upload_pages(device, frame, stats);
@@ -254,14 +389,14 @@ impl Draw2dLayer {
         if std::mem::take(&mut frame.invalidate) || images > 0 {
             tiles.invalidate();
         }
-        if gpu.ensure_retained(device, width, height, stats) {
+        if gpu.ensure_retained(device, ui, width, height, stats) {
             tiles.invalidate();
         }
-        uploaded += gpu.upload_uniform(device, UI_FORMAT, width, height);
-        let runs = tiles.update(&frame.instances, width, height).len();
+        uploaded += gpu.upload_uniform(device, ui, width, height, display);
+        let dirty_runs = tiles.update(&frame.instances, width, height).len();
         let tile_stats = tiles.stats();
         scratch.clear();
-        if runs > 0 {
+        if dirty_runs > 0 {
             scratch.extend(
                 frame
                     .instances
@@ -277,10 +412,11 @@ impl Draw2dLayer {
         stats.instance_capacity = gpu.capacity;
         stats.instances = u32::try_from(frame.instances.len()).unwrap_or(u32::MAX);
         stats.tiles = tile_stats;
-        if runs > 0 {
+        stats.draws = 0;
+        if dirty_runs > 0 {
             let full = tile_stats.dirty_tiles == tile_stats.tiles;
-            let draw = gpu.pipeline(device, UI_FORMAT, stats);
-            let clear = gpu.clear_pipeline(device, stats);
+            let draw = gpu.pipeline(device, ui, stats);
+            let clear = gpu.clear_pipeline(device, ui, stats);
             let Some(retained) = gpu.retained.as_ref() else {
                 return;
             };
@@ -301,8 +437,7 @@ impl Draw2dLayer {
                 })],
                 ..Default::default()
             });
-            let count = u32::try_from(scratch.len()).unwrap_or(u32::MAX);
-            let bytes = u64::from(count) * Draw2dList::INSTANCE_BYTES;
+            image_runs(scratch, runs);
             for &run in tiles.runs() {
                 let [x, y, w, h] = tiles.run_rect(run);
                 if w == 0 || h == 0 {
@@ -310,14 +445,13 @@ impl Draw2dLayer {
                 }
                 pass.set_scissor_rect(x, y, w, h);
                 if !full {
-                    pass.set_pipeline(&gpu.clears[clear]);
+                    pass.set_pipeline(&gpu.clears[clear].1);
                     pass.draw(0..3, 0..1);
                 }
-                if count > 0 {
+                if !runs.is_empty() {
                     pass.set_pipeline(&gpu.pipelines[draw].1);
                     pass.set_bind_group(0, &gpu.bind, &[]);
-                    pass.set_vertex_buffer(0, gpu.buffer.slice(..bytes));
-                    pass.draw(0..6, 0..count);
+                    stats.draws += gpu.draw_runs(&mut pass, runs);
                 }
             }
         }
@@ -325,8 +459,61 @@ impl Draw2dLayer {
             // The retained target is empty (every tile that held paint was cleared).
             return;
         }
-        let composite = gpu.composite_pipeline(device, format, stats);
-        let Some(retained) = gpu.retained.as_ref() else {
+        // Display space on a target the hardware blends in linear light: copy the frame under the
+        // painted tiles and blend in the shader, or fall back to the linear blend.
+        let backdrop = display
+            && !encodes(format)
+            && {
+                let copied =
+                    target.is_some_and(|t| gpu.ensure_backdrop(device, t, format, width, height, stats));
+                if !copied {
+                    stats.display_fallback = true;
+                    if !*fallback_logged {
+                        *fallback_logged = true;
+                        tracing::warn!(
+                            target: "regia_quick",
+                            "draw2d display-space blending needs a copyable {format:?} target texture; blending in linear light"
+                        );
+                    }
+                }
+                copied
+            };
+        if backdrop && let (Some(target), Some(copy)) = (target, gpu.backdrop.as_ref()) {
+            for &run in tiles.painted_runs() {
+                let [x, y, w, h] = tiles.run_rect(run);
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let origin = wgpu::Origin3d { x, y, z: 0 };
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: target,
+                        mip_level: 0,
+                        origin,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &copy.texture,
+                        mip_level: 0,
+                        origin,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        let entry = composite_entry(space, format, backdrop);
+        let composite = gpu.composite_pipeline(device, format, entry, stats);
+        let bind = if backdrop {
+            gpu.backdrop.as_ref().map(|b| &b.bind)
+        } else {
+            gpu.retained.as_ref().map(|r| &r.bind)
+        };
+        let Some(bind) = bind else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -342,8 +529,8 @@ impl Draw2dLayer {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&gpu.composites[composite].1);
-        pass.set_bind_group(0, &retained.bind, &[]);
+        pass.set_pipeline(&gpu.composites[composite].2);
+        pass.set_bind_group(0, bind, &[]);
         // Only the painted tiles hold anything: one scissored triangle per run of them, so the
         // composite reads and blends the HUD's area, not the whole frame.
         for &run in tiles.painted_runs() {
@@ -361,11 +548,56 @@ impl Draw2dLayer {
 /// sRGB-encoded (the precision of the direct path on an sRGB frame).
 pub const UI_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+/// Format of the retained UI target in [`Draw2dBlendSpace::DisplaySrgb`]: display values
+/// premultiplied in display space, blended as stored.
+pub const UI_DISPLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// The retained UI target's format for `space`.
+fn ui_format(space: Draw2dBlendSpace) -> wgpu::TextureFormat {
+    match space {
+        Draw2dBlendSpace::Linear => UI_FORMAT,
+        Draw2dBlendSpace::DisplaySrgb => UI_DISPLAY_FORMAT,
+    }
+}
+
+/// 8-bit unorm targets store sRGB-encoded colour without hardware conversion, so the hardware
+/// blends their display values.
+fn encodes(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+    )
+}
+
+/// The composite fragment entry for a frame of `format` in `space` (`backdrop`: the frame under
+/// the painted tiles was copied).
+fn composite_entry(space: Draw2dBlendSpace, format: wgpu::TextureFormat, backdrop: bool) -> &'static str {
+    match (space, encodes(format)) {
+        (Draw2dBlendSpace::Linear, true) => "fs_composite_encode",
+        (Draw2dBlendSpace::Linear, false) | (Draw2dBlendSpace::DisplaySrgb, true) => "fs_composite",
+        (Draw2dBlendSpace::DisplaySrgb, false) if backdrop => "fs_composite_display",
+        (Draw2dBlendSpace::DisplaySrgb, false) => "fs_composite_decode",
+    }
+}
+
 /// The retained UI target of the dirty-region path.
 struct Retained {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind: wgpu::BindGroup,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+/// The copy of the frame under the painted tiles ([`Draw2dBlendSpace::DisplaySrgb`] on an sRGB
+/// or float target), bound with the retained UI target.
+struct Backdrop {
+    texture: wgpu::Texture,
+    bind: wgpu::BindGroup,
+    /// Format of the copied texture and of the view the composite reads.
+    texture_format: wgpu::TextureFormat,
+    view_format: wgpu::TextureFormat,
     width: u32,
     height: u32,
 }
@@ -391,7 +623,10 @@ fn page_array(device: &RenderDevice, format: wgpu::TextureFormat, layers: u32) -
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        // Copied from when a grown array replaces it.
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
@@ -496,7 +731,7 @@ impl Gpu {
                 },
                 count: None,
             };
-        let mut entries = vec![
+        let entries = [
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
@@ -516,16 +751,17 @@ impl Gpu {
             texture_entry(2, wgpu::TextureViewDimension::D2Array),
             texture_entry(3, wgpu::TextureViewDimension::D2Array),
         ];
-        for slot in 0..IMAGE_SLOTS as u32 {
-            entries.push(texture_entry(4 + slot, wgpu::TextureViewDimension::D2));
-        }
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("regia draw2d bgl"),
             entries: &entries,
         });
+        let image_bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("regia draw2d image bgl"),
+            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2)],
+        });
         let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("regia draw2d pl"),
-            bind_group_layouts: &[Some(&bgl)],
+            bind_group_layouts: &[Some(&bgl), Some(&image_bgl)],
             immediate_size: 0,
         });
         let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -550,6 +786,25 @@ impl Gpu {
             bind_group_layouts: &[Some(&composite_bgl)],
             immediate_size: 0,
         });
+        let unfiltered = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let display_bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("regia draw2d display composite bgl"),
+            entries: &[unfiltered(8), unfiltered(9)],
+        });
+        let display_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("regia draw2d display composite pl"),
+            bind_group_layouts: &[Some(&display_bgl)],
+            immediate_size: 0,
+        });
         let clear_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("regia draw2d clear pl"),
             bind_group_layouts: &[],
@@ -557,31 +812,24 @@ impl Gpu {
         });
         let mono_view = array_view(&mono);
         let color_view = array_view(&color);
-        let images: [Option<wgpu::TextureView>; IMAGE_SLOTS] = [const { None }; IMAGE_SLOTS];
-        let bind = bind_group(
-            device,
-            &bgl,
-            &uniform,
-            &sampler,
-            &mono_view,
-            &color_view,
-            &images,
-            &blank,
-        );
+        let bind = bind_group(device, &bgl, &uniform, &sampler, &mono_view, &color_view);
+        let images = std::array::from_fn(|_| image_bind_group(device, &image_bgl, &blank));
+        let blank_image = image_bind_group(device, &image_bgl, &blank);
         Self {
             pipelines: Vec::new(),
             shader,
             layout,
             bgl,
             bind,
+            image_bgl,
+            images,
+            blank_image,
             sampler,
             mono,
             mono_view,
             color,
             color_view,
             color_layers: 1,
-            images,
-            blank,
             buffer,
             capacity: INITIAL_INSTANCE_BYTES,
             uniform,
@@ -592,6 +840,9 @@ impl Gpu {
             clears: Vec::new(),
             composites: Vec::new(),
             retained: None,
+            display_bgl,
+            display_layout,
+            backdrop: None,
         }
     }
 
@@ -602,17 +853,16 @@ impl Gpu {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        display: bool,
     ) -> u64 {
         // 8-bit unorm targets store sRGB-encoded colour; sRGB views encode in hardware and
-        // float targets hold linear values.
-        let encode = matches!(
-            format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        );
+        // float targets hold linear values. Display space only ever draws to 8-bit unorm
+        // targets (the frame itself or the display UI target).
+        let encode = encodes(format);
         let uniform = Uniform {
             size: [width as f32, height as f32],
             encode: if encode { 1.0 } else { 0.0 },
-            _pad: 0.0,
+            display: if display { 1.0 } else { 0.0 },
         };
         if self.last_uniform == Some(uniform) {
             return 0;
@@ -645,10 +895,12 @@ impl Gpu {
         len
     }
 
-    /// Creates (or recreates on a resize) the retained UI target; true when it did.
+    /// Creates (or recreates on a resize or a format change) the retained UI target; true when
+    /// it did.
     fn ensure_retained(
         &mut self,
         device: &RenderDevice,
+        format: wgpu::TextureFormat,
         width: u32,
         height: u32,
         stats: &mut Draw2dGpuStats,
@@ -656,10 +908,12 @@ impl Gpu {
         if self
             .retained
             .as_ref()
-            .is_some_and(|r| r.width == width && r.height == height)
+            .is_some_and(|r| r.format == format && r.width == width && r.height == height)
         {
             return false;
         }
+        // The backdrop's bind group holds the old UI target's view.
+        self.backdrop = None;
         let texture = device.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("regia draw2d retained ui"),
             size: wgpu::Extent3d {
@@ -670,7 +924,7 @@ impl Gpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: UI_FORMAT,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -689,50 +943,141 @@ impl Gpu {
             _texture: texture,
             view,
             bind,
+            format,
             width,
             height,
         });
         true
     }
 
-    /// The index of the clear pipeline in `self.clears` (built on first use).
-    fn clear_pipeline(&mut self, device: &RenderDevice, stats: &mut Draw2dGpuStats) -> usize {
-        if self.clears.is_empty() {
-            let pipeline = self.full_screen_pipeline(device, &self.clear_layout, "fs_clear", UI_FORMAT, None);
-            stats.pipelines += 1;
-            self.clears.push(pipeline);
+    /// Makes the backdrop copy of `target` (viewed as `format`, `width` x `height`) ready; false
+    /// when `target` cannot be copied or does not match the view.
+    fn ensure_backdrop(
+        &mut self,
+        device: &RenderDevice,
+        target: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        stats: &mut Draw2dGpuStats,
+    ) -> bool {
+        let texture_format = target.format();
+        let usable = target.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            && target.width() >= width
+            && target.height() >= height
+            && target.sample_count() == 1
+            && (texture_format == format
+                || texture_format.remove_srgb_suffix() == format.remove_srgb_suffix());
+        if !usable {
+            return false;
         }
-        0
+        if self.backdrop.as_ref().is_some_and(|b| {
+            b.texture_format == texture_format
+                && b.view_format == format
+                && b.width == width
+                && b.height == height
+        }) {
+            return true;
+        }
+        let Some(retained) = self.retained.as_ref() else {
+            return false;
+        };
+        let view_formats = [format];
+        let texture = device.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("regia draw2d display backdrop"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: texture_format,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: if texture_format == format {
+                &[]
+            } else {
+                &view_formats
+            },
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(format),
+            ..Default::default()
+        });
+        let bind = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("regia draw2d display composite bg"),
+            layout: &self.display_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&retained.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+            ],
+        });
+        stats.textures += 1;
+        tracing::debug!(target: "regia_quick", "draw2d display backdrop {width}x{height} {format:?}");
+        self.backdrop = Some(Backdrop {
+            texture,
+            bind,
+            texture_format,
+            view_format: format,
+            width,
+            height,
+        });
+        true
     }
 
-    /// The index of `format`'s composite pipeline in `self.composites` (built on first use).
-    fn composite_pipeline(
+    /// The index of `format`'s clear pipeline in `self.clears` (built on first use).
+    fn clear_pipeline(
         &mut self,
         device: &RenderDevice,
         format: wgpu::TextureFormat,
         stats: &mut Draw2dGpuStats,
     ) -> usize {
-        if let Some(i) = self.composites.iter().position(|(f, _)| *f == format) {
+        if let Some(i) = self.clears.iter().position(|(f, _)| *f == format) {
             return i;
         }
-        let encode = matches!(
-            format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        );
-        let entry = if encode {
-            "fs_composite_encode"
-        } else {
-            "fs_composite"
-        };
-        let pipeline = self.full_screen_pipeline(
-            device,
-            &self.composite_layout,
-            entry,
-            format,
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        );
+        let pipeline = self.full_screen_pipeline(device, &self.clear_layout, "fs_clear", format, None);
         stats.pipelines += 1;
-        self.composites.push((format, pipeline));
+        self.clears.push((format, pipeline));
+        self.clears.len() - 1
+    }
+
+    /// The index of the composite pipeline for `format` and fragment `entry` in
+    /// `self.composites` (built on first use). `fs_composite_display` blends in the shader
+    /// (no hardware blend); every other entry blends premultiplied over.
+    fn composite_pipeline(
+        &mut self,
+        device: &RenderDevice,
+        format: wgpu::TextureFormat,
+        entry: &'static str,
+        stats: &mut Draw2dGpuStats,
+    ) -> usize {
+        if let Some(i) = self
+            .composites
+            .iter()
+            .position(|(f, e, _)| *f == format && *e == entry)
+        {
+            return i;
+        }
+        let pipeline = if entry == "fs_composite_display" {
+            self.full_screen_pipeline(device, &self.display_layout, entry, format, None)
+        } else {
+            self.full_screen_pipeline(
+                device,
+                &self.composite_layout,
+                entry,
+                format,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            )
+        };
+        stats.pipelines += 1;
+        self.composites.push((format, entry, pipeline));
         self.composites.len() - 1
     }
 
@@ -781,9 +1126,34 @@ impl Gpu {
             &self.sampler,
             &self.mono_view,
             &self.color_view,
-            &self.images,
-            &self.blank,
         );
+    }
+
+    /// Records `runs` of the instances at the start of the instance buffer, one instanced draw
+    /// each with its image slot bound (group 0 and the pipeline are already set); returns the
+    /// draws recorded.
+    fn draw_runs(&self, pass: &mut wgpu::RenderPass<'_>, runs: &[ImageRun]) -> u32 {
+        let bytes = Draw2dList::INSTANCE_BYTES;
+        let mut bound = None;
+        for run in runs {
+            let group = run
+                .slot
+                .and_then(|slot| self.images.get(usize::from(slot)))
+                .unwrap_or(&self.blank_image);
+            if bound != Some(run.slot) {
+                pass.set_bind_group(1, group, &[]);
+                bound = Some(run.slot);
+            }
+            // The run's instances start at offset 0 of the bound vertex buffer, so the draw needs
+            // no base instance (not every downlevel backend has one).
+            pass.set_vertex_buffer(
+                0,
+                self.buffer
+                    .slice(u64::from(run.start) * bytes..u64::from(run.end) * bytes),
+            );
+            pass.draw(0..6, 0..run.end - run.start);
+        }
+        u32::try_from(runs.len()).unwrap_or(u32::MAX)
     }
 
     /// The index of `format`'s pipeline in `self.pipelines`, built on first use.
@@ -856,8 +1226,22 @@ impl Gpu {
             .max()
             .unwrap_or(0);
         if needed > self.color_layers {
-            self.color_layers = ATLAS_PAGES;
-            self.color = page_array(device, wgpu::TextureFormat::Rgba8UnormSrgb, self.color_layers);
+            let old_layers = std::mem::replace(&mut self.color_layers, ATLAS_PAGES);
+            let grown = page_array(device, wgpu::TextureFormat::Rgba8UnormSrgb, self.color_layers);
+            // A page is staged once, so the ones uploaded before move over. Submitted now: the page
+            // writes below come after it.
+            let mut encoder = device.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(
+                self.color.as_image_copy(),
+                grown.as_image_copy(),
+                wgpu::Extent3d {
+                    width: PAGE_SIZE,
+                    height: PAGE_SIZE,
+                    depth_or_array_layers: old_layers,
+                },
+            );
+            device.queue.submit([encoder.finish()]);
+            self.color = grown;
             self.color_view = array_view(&self.color);
             stats.textures += 1;
             self.rebind(device);
@@ -915,17 +1299,16 @@ impl Gpu {
             let Some(target) = self.images.get_mut(usize::from(slot)) else {
                 continue;
             };
+            // Only this slot's bind group changes; the other slots keep theirs.
             let (view, written) = upload_image(device, &image);
-            *target = Some(view);
+            *target = image_bind_group(device, &self.image_bgl, &view);
             stats.textures += 1;
             bytes += written;
         }
-        self.rebind(device);
         bytes
     }
 }
 
-#[allow(clippy::too_many_arguments)] // one binding each
 fn bind_group(
     device: &RenderDevice,
     layout: &wgpu::BindGroupLayout,
@@ -933,11 +1316,8 @@ fn bind_group(
     sampler: &wgpu::Sampler,
     mono: &wgpu::TextureView,
     color: &wgpu::TextureView,
-    images: &[Option<wgpu::TextureView>; IMAGE_SLOTS],
-    blank: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
-    let view = |i: usize| images[i].as_ref().unwrap_or(blank);
-    let mut entries = vec![
+    let entries = [
         wgpu::BindGroupEntry {
             binding: 0,
             resource: uniform.as_entire_binding(),
@@ -955,15 +1335,80 @@ fn bind_group(
             resource: wgpu::BindingResource::TextureView(color),
         },
     ];
-    for slot in 0..IMAGE_SLOTS {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 4 + slot as u32,
-            resource: wgpu::BindingResource::TextureView(view(slot)),
-        });
-    }
     device.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("regia draw2d bg"),
         layout,
         entries: &entries,
     })
+}
+
+/// One image slot's bind group (group 1): the slot's texture.
+fn image_bind_group(
+    device: &RenderDevice,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("regia draw2d image bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
+        }],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instance(kind: f32, slot: f32) -> Draw2dInstance {
+        Draw2dInstance {
+            params: [kind, 0.0, 0.0, slot],
+            ..Default::default()
+        }
+    }
+
+    fn runs(instances: &[Draw2dInstance]) -> Vec<(u32, u32, Option<u8>)> {
+        let mut runs = Vec::new();
+        image_runs(instances, &mut runs);
+        runs.iter().map(|r| (r.start, r.end, r.slot)).collect()
+    }
+
+    #[test]
+    fn runs_break_only_where_an_image_samples_another_slot() {
+        let (b, i) = (kind::BOX, kind::IMAGE);
+        assert_eq!(runs(&[]), []);
+        assert_eq!(runs(&[instance(b, 0.0), instance(b, 0.0)]), [(0, 2, None)]);
+        // Boxes before the first image draw with that image's slot bound.
+        assert_eq!(
+            runs(&[
+                instance(b, 0.0),
+                instance(i, 7.0),
+                instance(b, 0.0),
+                instance(i, 7.0)
+            ]),
+            [(0, 4, Some(7))]
+        );
+        assert_eq!(
+            runs(&[
+                instance(i, 3.0),
+                instance(b, 0.0),
+                instance(i, 12.0),
+                instance(i, 3.0),
+                instance(kind::GLYPH, 0.0),
+                instance(i, 3.0),
+            ]),
+            [(0, 2, Some(3)), (2, 3, Some(12)), (3, 6, Some(3))]
+        );
+        let sixteen: Vec<_> = (0..16).map(|s| instance(i, s as f32)).collect();
+        let split = runs(&sixteen);
+        assert_eq!(split.len(), 16);
+        assert!(
+            split
+                .iter()
+                .zip(0u8..)
+                .all(|(r, s)| *r == (u32::from(s), u32::from(s) + 1, Some(s)))
+        );
+    }
 }

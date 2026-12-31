@@ -130,6 +130,56 @@ fn lines_have_their_caps() {
     assert!((mixed - (1000.0 + PI * 12.5)).abs() < 2.0, "{mixed}");
 }
 
+/// A bad number from game code draws nothing: a non-finite or inside-out vertex would reach the GPU.
+#[test]
+fn ellipses_with_non_finite_input_draw_nothing() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (w, h) in [(bad, 10.0), (10.0, bad)] {
+            let draw = Draw::new();
+            draw.ellipse().w_h(w, h).stroke_weight(1.0);
+            assert!(build(&draw).0.vertices().is_empty(), "{w} x {h}");
+        }
+        let draw = Draw::new();
+        draw.ellipse().w_h(10.0, 10.0).no_fill().stroke_weight(bad);
+        assert!(build(&draw).0.vertices().is_empty(), "weight {bad}");
+    }
+    for weight in [0.0, -4.0] {
+        let draw = Draw::new();
+        draw.ellipse().w_h(10.0, 10.0).no_fill().stroke_weight(weight);
+        assert!(build(&draw).0.vertices().is_empty(), "weight {weight}");
+        // The fill does not depend on the stroke.
+        draw.ellipse().w_h(10.0, 10.0).stroke_weight(weight);
+        assert!(area(&build(&draw).0) > 70.0);
+    }
+}
+
+#[test]
+fn arrows_with_bad_input_draw_nothing_or_stay_on_their_line() {
+    let (start, end) = (Vec2::new(-50.0, 0.0), Vec2::new(50.0, 0.0));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (a, b) in [(start, Vec2::new(bad, 0.0)), (Vec2::new(0.0, bad), end)] {
+            let draw = Draw::new();
+            draw.arrow().points(a, b).weight(2.0);
+            assert!(build(&draw).0.vertices().is_empty(), "{a} to {b}");
+        }
+        let draw = Draw::new();
+        draw.arrow().points(start, end).weight(bad);
+        assert!(build(&draw).0.vertices().is_empty(), "weight {bad}");
+        draw.arrow().points(start, end).weight(2.0).head_width(bad);
+        assert!(build(&draw).0.vertices().is_empty(), "head width {bad}");
+    }
+    let draw = Draw::new();
+    draw.arrow().points(start, end).weight(-3.0);
+    assert!(build(&draw).0.vertices().is_empty(), "a negative weight");
+    // A negative head length is no head: nothing past the end point.
+    draw.arrow().points(start, end).weight(2.0).head_length(-20.0);
+    let bounds = build(&draw).1.bounds.unwrap();
+    assert!(
+        near(bounds[0], -50.0, 1e-3) && near(bounds[2], 50.0, 1e-3),
+        "{bounds:?}"
+    );
+}
+
 #[test]
 fn paths_polygons_meshes_and_arrows_tessellate() {
     let draw = Draw::new();

@@ -2089,7 +2089,7 @@ pub fn scan_previous(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // creation not complete
             Err(e) => return Err(e),
         };
-        match lease.try_lock() {
+        match super::platform::try_lease(&lease) {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Error(e)) => return Err(e),
@@ -2175,7 +2175,16 @@ fn tail_cap(requested: u64) -> u64 {
 
 fn prepare_report(dir: &Path, options: SessionOptions) -> io::Result<PreparedReport> {
     let cap = tail_cap(options.tail_bytes);
-    let (mut file, len) = open_regular_inside(dir, "session.log")?;
+    let (mut file, len) = match open_regular_inside(dir, "session.log") {
+        // A process that ended inside a rotation can leave only the closed segments.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some(closed) = retention::newest_closed_human(dir) else {
+                return Err(error);
+            };
+            open_regular_inside(dir, &closed)?
+        }
+        opened => opened?,
+    };
     let from = len.saturating_sub(cap);
     file.seek(SeekFrom::Start(from))?;
     let mut bytes = Vec::new();
@@ -2374,6 +2383,84 @@ mod tests {
         assert!(!root.join("unclean-001-peer0").exists());
     }
 
+    /// The tail recovered from session `001`. Another test of this binary that starts a process holds a
+    /// copy of the dropped lease until the new program runs, so a busy lease is asked again.
+    fn recovered_tail(root: &Path) -> String {
+        for _ in 0..500 {
+            let found =
+                check_previous(root, "002", 0, SessionOptions::default()).expect("the session is recovered");
+            if let Some(found) = found {
+                return fs::read_to_string(found.directory.join("lastlines.log")).expect("test operation");
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the lease of the dropped session stayed busy");
+    }
+
+    /// Options that move `session.log` aside after about one line.
+    fn small_segments() -> SessionOptions {
+        let mut options = SessionOptions::default();
+        options.retention.max_file_bytes = 60;
+        options
+    }
+
+    #[test]
+    fn a_failed_rotation_keeps_the_live_file_and_its_tail() {
+        let _serial = crate::log::ring::RING_TESTS.lock();
+        let root = TempDir::new("peer-rotate-fail");
+        let log = PeerLog::create(&root, "001", 0, small_segments()).expect("test operation");
+        log.line(
+            tracing::Level::INFO,
+            "net",
+            format_args!("before the failed rotation"),
+        )
+        .expect("test operation");
+        let logs = || {
+            let mut names: Vec<_> = fs::read_dir(log.directory())
+                .expect("test operation")
+                .map(|entry| entry.expect("test operation").file_name())
+                .filter(|name| name.to_string_lossy().ends_with(".log"))
+                .collect();
+            names.sort();
+            names
+        };
+        let before = logs();
+        retention::FAIL_LIVE_REPLACEMENT.set(true);
+        let refused = log.line(tracing::Level::INFO, "net", format_args!("does not fit any more"));
+        retention::FAIL_LIVE_REPLACEMENT.set(false);
+        assert!(refused.is_err());
+        let live = fs::read_to_string(log.directory().join("session.log")).expect("the live file stays");
+        assert!(live.contains("before the failed rotation"), "{live}");
+        assert_eq!(logs(), before, "no segment of the failed rotation is left");
+        drop(log);
+        let tail = recovered_tail(&root);
+        assert!(tail.contains("before the failed rotation"), "{tail}");
+    }
+
+    #[test]
+    fn recovery_reads_the_closed_segment_when_a_rotation_was_cut_short() {
+        let _serial = crate::log::ring::RING_TESTS.lock();
+        let root = TempDir::new("peer-rotate-cut");
+        let log = PeerLog::create(&root, "001", 0, SessionOptions::default()).expect("test operation");
+        log.line(
+            tracing::Level::INFO,
+            "net",
+            format_args!("last line before the kill"),
+        )
+        .expect("test operation");
+        let directory = log.directory().to_owned();
+        drop(log);
+        // Killed after the live file moved and before the next one took its name.
+        fs::write(directory.join("session.000001.log"), "older segment\n").expect("test operation");
+        fs::rename(
+            directory.join("session.log"),
+            directory.join("session.000002.log"),
+        )
+        .expect("test operation");
+        let tail = recovered_tail(&root);
+        assert!(tail.contains("last line before the kill"), "{tail}");
+    }
+
     #[test]
     fn dropping_flushes_before_releasing_the_lease_without_claiming_clean() {
         let _serial = crate::log::ring::RING_TESTS.lock();
@@ -2430,7 +2517,7 @@ mod tests {
             .write(true)
             .open(directory.join("active.lock"))
             .expect("open lease file");
-        match probe.try_lock() {
+        match crate::log::platform::try_lease(&probe) {
             Ok(()) => false,
             Err(TryLockError::WouldBlock) => true,
             Err(TryLockError::Error(err)) => panic!("lease probe failed: {err}"),

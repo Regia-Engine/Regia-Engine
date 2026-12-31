@@ -159,3 +159,88 @@ fn an_unsupplied_density_map_is_still_an_error() {
     assert_eq!(rebake.rebakes, 0);
     assert_eq!(queued_total(&handle), plain, "the old mask stays queued");
 }
+
+/// A set loaded at runtime replaces the host's in the re-bake, from the moment it is queued: a mask
+/// of the host's set would not match the loaded classes.
+#[test]
+fn a_loaded_set_is_what_the_rebake_bakes() {
+    let (mut app, handle) = app();
+    app.update();
+    let host = queued_total(&handle);
+    let mut thin = GrassSet::summer();
+    thin.classes[0].density_map = Some("maps/half.png".into());
+    app.world_mut()
+        .resource_mut::<GrassRebake>()
+        .density_maps
+        .insert("maps/half.png".into(), half_black());
+    handle.load_set(regia_terrain::GrassSetLoad {
+        set: thin,
+        ..Default::default()
+    });
+    assert!(handle.pending_mask().is_none(), "the host set's mask is dropped");
+    app.insert_resource(multipliers(255));
+    app.update();
+    let loaded = queued_total(&handle);
+    assert!(
+        loaded * 100 <= host * 60,
+        "the loaded set's density map applies: {loaded} of {host}"
+    );
+}
+
+/// A host that keeps a `GrassCoverMap` gets it rebuilt with the mask (ADR-16717); one that does not
+/// never gets the resource.
+#[test]
+fn a_rebake_refreshes_the_cover_map() {
+    use regia_scene::grass_cover::GrassCoverMap;
+
+    let (mut app, handle) = app();
+    app.update();
+    assert!(!app.world().contains_resource::<GrassCoverMap>());
+    let map = app.world().resource::<ProcGenTerrain>().0.clone();
+    let mask = handle.pending_mask().expect("queued mask");
+    app.insert_resource(mask.cover_map(&GrassSet::summer(), &map).expect("cover map"));
+    let density = |app: &App| {
+        app.world()
+            .resource::<GrassCoverMap>()
+            .at(3.0, -5.0)
+            .expect("on the map")
+            .density
+    };
+    let plain = density(&app);
+    assert!(plain > 0.0, "flat ground grows grass");
+    app.insert_resource(multipliers(0));
+    app.update();
+    assert_eq!(density(&app), 0.0, "the cover follows the multiplier");
+    app.world_mut().remove_resource::<GrassMultipliers>();
+    app.update();
+    assert_eq!(density(&app), plain);
+}
+
+/// The cover map follows a set loaded at runtime: it names the loaded classes, whose mask it is
+/// built from, not the host's.
+#[test]
+fn a_loaded_set_is_what_the_cover_map_names() {
+    use regia_scene::grass_cover::GrassCoverMap;
+
+    let (mut app, handle) = app();
+    app.update();
+    let map = app.world().resource::<ProcGenTerrain>().0.clone();
+    let mask = handle.pending_mask().expect("queued mask");
+    app.insert_resource(mask.cover_map(&GrassSet::summer(), &map).expect("cover map"));
+    let mut reeds = GrassSet::summer();
+    reeds.classes[0].name = "reed".into();
+    reeds.classes[0].blade_height = [1.0, 1.0];
+    handle.load_set(regia_terrain::GrassSetLoad {
+        set: reeds,
+        ..Default::default()
+    });
+    app.insert_resource(multipliers(255));
+    app.update();
+    let world = app.world();
+    assert_eq!(world.resource::<GrassRebake>().last_error, None);
+    let cover = world.resource::<GrassCoverMap>();
+    let sample = cover.at(3.0, -5.0).expect("on the map");
+    let class = sample.class.expect("flat ground grows grass");
+    assert_eq!(cover.class_name(class), Some("reed"));
+    assert!(sample.height > 0.5, "one-meter blades: {}", sample.height);
+}

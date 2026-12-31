@@ -68,6 +68,10 @@ inputs reads a staged copy instead: the world-geometry suite stages `tests/fixtu
 (`REGIA_WORLD_GEOM_PARTNER_FIXTURES`, read by `float_tokens`) and its vectors as `fixtures/t3-vectors/`
 (`REGIA_WORLD_GEOM_FIXTURES`).
 
+A staged test that starts its own executable (the `float_tokens` staged-fixture tests do) starts it through
+`$RUNNER` as well, the words `run-stage.sh` puts before every binary: under `qemu-aarch64` the aarch64
+executable cannot be exec'd directly. `$RUNNER` reaches the test through the environment, split into words.
+
 To record a target's lines from a stage, run `sh run-stage.sh bless`, copy the stage's `goldens/` back and run
 `legs.sh accept <stage>`. The goldens live in three executables: `sh run-stage.sh bless 4 "detsim__det_golden-*"`,
 `"nav__det_*"` and `"wgeom__native_acceptance-*"`. `accept.py` takes only added `hash.<target>=` lines equal to the reference, never a

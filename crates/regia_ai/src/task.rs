@@ -170,3 +170,266 @@ mod tests {
         assert_eq!(ctx.position(), Some(Vec3::new(1.0, 2.0, 3.0)));
     }
 }
+
+/// What a logic-graph action parameter holds, for the editor's typed inspector field and the
+/// `set_action_param` type check (spec 143 § 4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamKind {
+    /// A whole number (`Literal::Int`).
+    Int,
+    /// A number (`Literal::Float`; an `Int` is accepted and widened).
+    Number,
+    /// Free text (`Literal::String`).
+    Text,
+    /// On or off (`Literal::Bool`).
+    Bool,
+    /// An entity, bound from a key that holds one (`BbRef("event/other")`, a key a
+    /// `scene.resolve_entity` action wrote); no literal fits.
+    Entity,
+    /// A project asset path (`Literal::String`); [`ParamDoc::asset_kind`] names the asset kind
+    /// the picker offers.
+    Asset,
+    /// A blackboard key path as text (`Literal::String`), such as `local/count`.
+    Key,
+}
+
+impl ParamKind {
+    /// The kind's name as the agent protocol spells it (`int`, `number`, `text`, …).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Int => "int",
+            Self::Number => "number",
+            Self::Text => "text",
+            Self::Bool => "bool",
+            Self::Entity => "entity",
+            Self::Asset => "asset",
+            Self::Key => "key",
+        }
+    }
+
+    /// Whether a literal of `literal`'s type fits a parameter of this kind.
+    #[must_use]
+    pub fn accepts(self, literal: &crate::state_tree::Literal) -> bool {
+        use crate::state_tree::Literal;
+        match self {
+            Self::Int => matches!(literal, Literal::Int(_)),
+            Self::Number => matches!(literal, Literal::Int(_) | Literal::Float(_)),
+            Self::Text | Self::Asset | Self::Key => matches!(literal, Literal::String(_)),
+            Self::Bool => matches!(literal, Literal::Bool(_)),
+            Self::Entity => false,
+        }
+    }
+}
+
+/// One documented parameter of a logic-graph action.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ParamDoc {
+    /// The `set` key (`amount`).
+    pub key: String,
+    /// What the parameter holds.
+    pub kind: ParamKind,
+    /// The value a new action starts with; `None` leaves the parameter out (the task's own
+    /// default applies, or for `target` the graph's entity).
+    pub default: Option<crate::state_tree::Literal>,
+    /// One line for the inspector tooltip.
+    pub help: String,
+    /// For [`ParamKind::Asset`], the asset kind the picker offers (`cue`, `sequence`, `ui`).
+    pub asset_kind: Option<String>,
+}
+
+impl ParamDoc {
+    /// A parameter with no default and no asset kind.
+    #[must_use]
+    pub fn new(key: impl Into<String>, kind: ParamKind, help: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            kind,
+            default: None,
+            help: help.into(),
+            asset_kind: None,
+        }
+    }
+
+    /// The same parameter with a default value.
+    #[must_use]
+    pub fn with_default(mut self, default: crate::state_tree::Literal) -> Self {
+        self.default = Some(default);
+        self
+    }
+
+    /// The same parameter picking assets of `kind`.
+    #[must_use]
+    pub fn with_asset_kind(mut self, kind: impl Into<String>) -> Self {
+        self.asset_kind = Some(kind.into());
+        self
+    }
+}
+
+/// The documentation of a logic-graph action task (spec 143 § 4.3): the palette groups by
+/// `category` and shows `label`, the inspector draws one typed field per [`ParamDoc`], and rule
+/// sentences read `label`. Register with [`crate::BtTaskRegistry::register_doc`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TaskDoc {
+    /// The palette group (`Game flow`, `Audio`).
+    pub category: String,
+    /// The name people read (`Add score`).
+    pub label: String,
+    /// One line for the palette tooltip.
+    pub summary: String,
+    /// The documented parameters, in inspector order.
+    pub params: Vec<ParamDoc>,
+    /// A presentation task (spec 102 § 8): registering the doc also marks the path presentation.
+    pub presentation: bool,
+    /// How `regia logic eject` writes an action of this task (spec 143 § 4.5); `None` keeps the task
+    /// and ticks it ([`TaskEject::ByPath`] says the same on purpose). Declared in code only: it is
+    /// not part of the doc's serialized form, so loaded data can never name a function to call.
+    #[serde(skip)]
+    pub eject: Option<TaskEject>,
+}
+
+/// How an action of a task is written when its logic graph is ejected to Rust (spec 143 § 4.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskEject {
+    /// The ejected step keeps the task instance and ticks it, as the graph did: a task that runs
+    /// over several ticks or keeps state between runs.
+    ByPath,
+    /// The ejected step calls a function in place of the task.
+    Call(EjectCall),
+}
+
+/// The function an ejected action calls in place of ticking its task. The step first fills the
+/// action's parameters and copies them onto the entity blackboard (as a task run does), then makes
+/// each argument with its conversion, then calls `function(world, arguments...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EjectCall {
+    /// The Rust path of the function (`regia_kit::api::damage`). Its first parameter is the world
+    /// (`&mut World`); one parameter per entry of `args` follows, in order.
+    pub function: String,
+    /// The arguments after the world.
+    pub args: Vec<EjectArg>,
+    /// What the function returns, which decides the action's status.
+    pub result: EjectResult,
+}
+
+impl EjectCall {
+    /// A call of `function` with the world alone.
+    #[must_use]
+    pub fn new(function: impl Into<String>, result: EjectResult) -> Self {
+        Self {
+            function: function.into(),
+            args: Vec::new(),
+            result,
+        }
+    }
+
+    fn push(mut self, convert: impl Into<String>, required: bool, by_ref: bool) -> Self {
+        self.args.push(EjectArg {
+            convert: convert.into(),
+            required,
+            by_ref,
+        });
+        self
+    }
+
+    /// The same call with one more argument, made by the conversion at the path `convert`
+    /// (`fn(&LogicStep<'_>) -> T`).
+    #[must_use]
+    pub fn arg(self, convert: impl Into<String>) -> Self {
+        self.push(convert, false, false)
+    }
+
+    /// The same call with one more argument that the function takes by reference (`&T`, as a
+    /// `String` is taken for a `&str`).
+    #[must_use]
+    pub fn arg_ref(self, convert: impl Into<String>) -> Self {
+        self.push(convert, false, true)
+    }
+
+    /// The same call with one more argument that must be present: the conversion is
+    /// `fn(&LogicStep<'_>) -> Option<T>`, and `None` fails the action before the call.
+    #[must_use]
+    pub fn required(self, convert: impl Into<String>) -> Self {
+        self.push(convert, true, false)
+    }
+
+    /// [`EjectCall::required`] for an argument the function takes by reference.
+    #[must_use]
+    pub fn required_ref(self, convert: impl Into<String>) -> Self {
+        self.push(convert, true, true)
+    }
+}
+
+/// One argument of an [`EjectCall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EjectArg {
+    /// The Rust path of the conversion that makes the argument from the step
+    /// (`regia_kit::eject::target`).
+    pub convert: String,
+    /// The conversion returns an `Option`; `None` fails the action before the call.
+    pub required: bool,
+    /// The function takes the argument by shared reference.
+    pub by_ref: bool,
+}
+
+/// What the function of an [`EjectCall`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EjectResult {
+    /// A `bool`: `true` is `Success`, `false` is `Failure`.
+    Bool,
+    /// An `Option`: `Some` is `Success`, `None` is `Failure`.
+    Some,
+    /// Nothing the action reads: the action succeeds once the call returns.
+    Done,
+}
+
+impl TaskDoc {
+    /// A sim task's doc with no parameters.
+    #[must_use]
+    pub fn new(category: impl Into<String>, label: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            category: category.into(),
+            label: label.into(),
+            summary: summary.into(),
+            params: Vec::new(),
+            presentation: false,
+            eject: None,
+        }
+    }
+
+    /// The same doc with one more parameter.
+    #[must_use]
+    pub fn param(mut self, param: ParamDoc) -> Self {
+        self.params.push(param);
+        self
+    }
+
+    /// The same doc marked presentation.
+    #[must_use]
+    pub fn presentation(mut self) -> Self {
+        self.presentation = true;
+        self
+    }
+
+    /// The same doc whose task ejects as a call of `call` (spec 143 § 4.5).
+    #[must_use]
+    pub fn eject_call(mut self, call: EjectCall) -> Self {
+        self.eject = Some(TaskEject::Call(call));
+        self
+    }
+
+    /// The same doc whose task is marked as ejecting by path: the ejected step keeps the task and
+    /// ticks it.
+    #[must_use]
+    pub fn eject_by_path(mut self) -> Self {
+        self.eject = Some(TaskEject::ByPath);
+        self
+    }
+
+    /// The parameter documented under `key`.
+    #[must_use]
+    pub fn param_doc(&self, key: &str) -> Option<&ParamDoc> {
+        self.params.iter().find(|p| p.key == key)
+    }
+}

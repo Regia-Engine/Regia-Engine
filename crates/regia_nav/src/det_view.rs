@@ -16,6 +16,7 @@ use regia_app::prelude::*;
 use serde::Serialize;
 
 use crate::det::agent::{DetAgents, DetAgentsReport};
+use crate::det::flight::{FlightConstraints, FlightOctree, FlightPath, FlightQueryError, FlightScratch};
 use crate::det::flow::{CellRect, ClusterFlow, ClusterStats, FlowField, FlowSettings, FlowStats, FlowView};
 use crate::det::grid::{NavGrid, Profile};
 
@@ -283,10 +284,127 @@ impl DetFlowView {
     }
 }
 
+// ------------------------------------------------------------------------------- flight octree
+
+/// Read-only agent-protocol view of a host's deterministic [`FlightOctree`] (ADR-17305).
+///
+/// Mirrors [`DetFlowView`]: a lockstep host publishes its [`FlightOctree`] via [`Self::publish`]
+/// or [`Self::publish_shared`] so `nav.flight_path` (with `det: true`) and `nav.flight_status`
+/// can run bit-identical integer-millimeter queries against the published octree without feeding
+/// back into the simulation.
+#[derive(Resource, Debug, Default)]
+pub struct DetFlightView {
+    /// Simulation tick of the last publish.
+    pub tick: u64,
+    /// Published deterministic octree (`None` until published).
+    pub octree: Option<Arc<FlightOctree>>,
+    scratch: Mutex<FlightScratch>,
+}
+
+impl Clone for DetFlightView {
+    fn clone(&self) -> Self {
+        Self {
+            tick: self.tick,
+            octree: self.octree.clone(),
+            scratch: Mutex::new(FlightScratch::default()),
+        }
+    }
+}
+
+/// Answer produced by [`DetFlightView::query`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DetFlightQuery {
+    /// Simulation tick of the published octree.
+    pub tick: u64,
+    /// Octree revision at query time.
+    pub revision: u64,
+    /// Canonical octree content digest.
+    pub octree_digest: u64,
+    /// Canonical path digest.
+    pub path_digest: u64,
+    /// Deterministic path in exact integer millimeters.
+    pub path: FlightPath,
+}
+
+/// Why [`DetFlightView::query`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetFlightQueryError {
+    /// No deterministic flight octree has been published.
+    NoOctree,
+    /// Underlying deterministic flight query failed.
+    Query(FlightQueryError),
+}
+
+impl DetFlightQueryError {
+    /// Stable lowercase reason code for the agent protocol.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoOctree => "nav_flight_no_det_octree",
+            Self::Query(err) => err.code(),
+        }
+    }
+}
+
+impl DetFlightView {
+    /// Publishes `octree` for `tick`, reusing the published copy while the snapshot is unchanged.
+    pub fn publish(&mut self, tick: u64, octree: &FlightOctree) {
+        self.tick = tick;
+        let same = self.octree.as_ref().is_some_and(|o| o.shares_snapshot(octree));
+        if !same {
+            self.octree = Some(Arc::new(octree.clone()));
+        }
+    }
+
+    /// Publishes a shared `Arc<FlightOctree>` for `tick` with no copy.
+    pub fn publish_shared(&mut self, tick: u64, octree: Arc<FlightOctree>) {
+        self.tick = tick;
+        self.octree = Some(octree);
+    }
+
+    /// Clears the published octree.
+    pub fn clear(&mut self) {
+        self.octree = None;
+    }
+
+    /// Runs a deterministic integer-millimeter flight query against the published octree.
+    pub fn query(
+        &self,
+        start_mm: [i32; 3],
+        goal_mm: [i32; 3],
+        constraints: &FlightConstraints,
+    ) -> Result<DetFlightQuery, DetFlightQueryError> {
+        let _span = tracing::trace_span!("det_flight_view_query").entered();
+        let octree = self.octree.as_ref().ok_or(DetFlightQueryError::NoOctree)?;
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = octree
+            .find_path(start_mm, goal_mm, constraints, &mut scratch)
+            .map_err(DetFlightQueryError::Query)?;
+        let path_digest = path.digest();
+        Ok(DetFlightQuery {
+            tick: self.tick,
+            revision: octree.revision(),
+            octree_digest: octree.content_digest(),
+            path_digest,
+            path,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::det::grid::{GridSettings, NavStatic, Stamp};
+
+    #[test]
+    fn root_view_names_share_the_published_resource_types() {
+        let agents: DetAgentsView = crate::DetAgentsView {
+            tick: 7,
+            report: None,
+        };
+        let flow: crate::DetFlowView = DetFlowView::default();
+        assert_eq!(agents.tick, 7);
+        assert!(flow.grid.is_none());
+    }
 
     fn grid(w: usize, h: usize) -> NavGrid {
         let settings = Arc::new(GridSettings {
@@ -393,5 +511,71 @@ mod tests {
             view.query(Profile::HOVER, &[goal], rect, 64).err(),
             Some(FlowQueryError::NoGrid)
         );
+    }
+
+    #[test]
+    fn det_flight_view_replaces_independently_built_octrees_at_the_same_revision() {
+        use crate::det::flight::{FlightBuildParams, FlightOctree};
+
+        let params = FlightBuildParams {
+            bounds_min_mm: Some([0; 3]),
+            bounds_max_mm: Some([31_999; 3]),
+            ..Default::default()
+        };
+        let sky = FlightOctree::build(params, &[]).expect("sky");
+        let wall = [[[16_000, 0, 0], [16_000, 32_000, 0], [16_000, 0, 32_000]]];
+        let blocked = FlightOctree::build(params, &wall).expect("wall");
+        assert_eq!(sky.revision(), blocked.revision());
+        assert_eq!(sky.tile_count(), blocked.tile_count());
+        let point = [16_000, 5_000, 5_000];
+        assert!(sky.is_point_free(point));
+        assert!(!blocked.is_point_free(point));
+        let mut view = DetFlightView::default();
+        view.publish(1, &sky);
+        view.publish(2, &blocked);
+        let current = view.octree.as_deref().expect("second publication");
+        assert!(!current.is_point_free(point));
+        assert_eq!(current.content_digest(), blocked.content_digest());
+    }
+
+    #[test]
+    fn det_flight_view_answers_queries_and_tracks_revision() {
+        use crate::det::flight::{FlightBuildParams, FlightConstraints, FlightOctree};
+
+        let mut view = DetFlightView::default();
+        assert_eq!(
+            view.query([0, 0, 0], [10_000, 10_000, 10_000], &FlightConstraints::default())
+                .err(),
+            Some(DetFlightQueryError::NoOctree)
+        );
+        let params = FlightBuildParams {
+            voxel_size_mm: 1_000,
+            tile_voxels: 32,
+            agent_radius_mm: 500,
+            bounds_min_mm: Some([0, 0, 0]),
+            bounds_max_mm: Some([31_000, 31_000, 31_000]),
+            ..Default::default()
+        };
+        let octree = FlightOctree::build(params, &[]).expect("sky");
+        view.publish(12, &octree);
+        let first = view.octree.clone().expect("published");
+        view.publish(13, &octree);
+        assert!(
+            Arc::ptr_eq(&first, view.octree.as_ref().expect("kept")),
+            "same revision skips clone"
+        );
+        let ans = view
+            .query(
+                [4_000, 8_000, 4_000],
+                [26_000, 20_000, 26_000],
+                &FlightConstraints::default(),
+            )
+            .expect("query succeeds");
+        assert_eq!(ans.tick, 13);
+        assert_eq!(ans.octree_digest, octree.content_digest());
+        assert_eq!(ans.path_digest, ans.path.digest());
+        assert!(ans.path.waypoints_mm.len() >= 2);
+        view.clear();
+        assert!(view.octree.is_none());
     }
 }

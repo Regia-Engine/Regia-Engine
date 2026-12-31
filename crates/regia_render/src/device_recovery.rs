@@ -23,14 +23,14 @@
 //!
 //! What comes back by itself: meshes and materials whose CPU data is in the world
 //! (`MeshRenderer`'s `Arc<CpuMesh>`/`Arc<CpuMaterial>`, `SharedImage` with its bytes kept or a
-//! reload source) upload again on their next draw. What does not: counted assets whose CPU copy
-//! the asset server dropped after upload (reload them: `AssetServer::reload_id`; listed in
+//! reload source), host settings applied to [`crate::RuntimeRenderer`], and counted assets backed
+//! by the world's [`regia_asset::AssetServer`] upload again automatically. What does not: counted
+//! assets whose backing source could not be reloaded (listed in
 //! `DeviceEvent::Recovered::needs_reload`), GPU objects a game made itself (rebuild them on
-//! `Recovered`), settings a host applied to the old [`crate::RuntimeRenderer`], and state a plugin
-//! installed into it once without a recovery hook: re-install those on `Recovered`. The engine's
-//! own once-installed renderer state has hooks (ADR-11089): local reflection captures are placed
-//! again, the level's baked-GI volume and lightmap warm request are re-installed, and the
-//! meshlet bridge inserts its meshlets again.
+//! `Recovered`), and state a plugin installed into the old renderer once without a recovery hook:
+//! re-install those on `Recovered`. The engine's own once-installed renderer state has hooks
+//! (ADR-11089): local reflection captures are placed again, the level's baked-GI volume and
+//! lightmap warm request are re-installed, and the meshlet bridge inserts its meshlets again.
 //!
 //! A loss after the last attempt sends [`DeviceEvent::Failed`] and ends the app as before.
 
@@ -267,11 +267,11 @@ pub(crate) fn try_recover(world: &mut World) -> bool {
     let old_id = world
         .get_resource::<crate::RenderDevice>()
         .map(crate::RenderDevice::device_id);
-    let needs_reload = drop_device_state(world);
+    let pending_counted = drop_device_state(world);
     crate::gpu_health::clear_device_lost_for_recovery();
     let reset = run_hooks(world);
-    match recreate(world) {
-        Ok(new_id) => {
+    match recreate(world, pending_counted) {
+        Ok((new_id, needs_reload)) => {
             tracing::info!(target: "regia_render", attempt, device = new_id, "GPU device recreated");
             status.recovered += 1;
             status.failed = false;
@@ -291,7 +291,7 @@ pub(crate) fn try_recover(world: &mut World) -> bool {
             let reason = format!("device_create_failed: {error}");
             tracing::error!(target: "regia_render", "GPU device recreation failed: {error}");
             // The exit path reads the loss info: mark it again (the flag was cleared above).
-            crate::gpu_health::mark_device_lost(
+            crate::gpu_health::mark_device_lost_again(
                 info.reason,
                 &format!("{}; recreation failed: {error}", info.message),
             );
@@ -304,9 +304,19 @@ pub(crate) fn try_recover(world: &mut World) -> bool {
     }
 }
 
-/// Step 2: quietens the dead device and drops the renderer state holding its objects. Returns
-/// what will not come back without a reload.
-fn drop_device_state(world: &mut World) -> Vec<&'static str> {
+/// Counted asset ids that were resident before the loss and need re-uploading onto the
+/// recreated device.
+#[derive(Default)]
+struct PendingCountedRecovery {
+    present: bool,
+    meshes: Vec<regia_asset::AssetId>,
+    textures: Vec<regia_asset::AssetId>,
+}
+
+/// Step 2: quietens the dead device and drops the renderer state holding its objects while
+/// retaining host-applied [`crate::RuntimeRenderer`] settings and the list of resident counted
+/// assets to restore onto the new device.
+fn drop_device_state(world: &mut World) -> PendingCountedRecovery {
     if let Some(old) = world.get_resource::<crate::RenderDevice>() {
         // Calls still in flight on the dead device fail; that is expected now, and its own
         // (or the telemetry plugin's) handlers must not panic or mark the new device lost.
@@ -368,14 +378,25 @@ fn drop_device_state(world: &mut World) -> Vec<&'static str> {
         readiness.requeue_after_device_loss(seq, map_id, options);
     }
     world.insert_resource(crate::UploadQueue::default());
-    world.insert_resource(crate::RuntimeRenderer::default());
+    let fresh_runtime = world
+        .remove_resource::<crate::RuntimeRenderer>()
+        .map_or_else(crate::RuntimeRenderer::default, |mut old| {
+            crate::RuntimeRenderer(old.0.for_device_recovery())
+        });
+    world.insert_resource(fresh_runtime);
     world.remove_resource::<crate::BootSplash>();
-    let mut needs_reload = Vec::new();
-    if world.remove_resource::<crate::CountedAssetUploads>().is_some() {
-        needs_reload.push("counted_assets");
-    }
+    let pending_counted = if let Some(counted) = world.get_resource::<crate::CountedAssetUploads>() {
+        let (meshes, textures) = counted.drop_gpu_for_recovery();
+        PendingCountedRecovery {
+            present: true,
+            meshes,
+            textures,
+        }
+    } else {
+        PendingCountedRecovery::default()
+    };
     world.remove_resource::<crate::RenderDevice>();
-    needs_reload
+    pending_counted
 }
 
 /// Step 3.
@@ -392,8 +413,12 @@ fn run_hooks(world: &mut World) -> Vec<&'static str> {
     names
 }
 
-/// Step 4: a device and surfaces as at start-up. Returns the new device's identity.
-fn recreate(world: &mut World) -> Result<u64, String> {
+/// Step 4: a device and surfaces as at start-up, then counted-asset restoration and pipeline warm.
+/// Returns `(new_device_id, needs_reload)`.
+fn recreate(
+    world: &mut World,
+    pending_counted: PendingCountedRecovery,
+) -> Result<(u64, Vec<&'static str>), String> {
     let windows = world
         .get_resource::<regia_platform::WindowHandles>()
         .is_some_and(|h| h.iter().next().is_some());
@@ -407,7 +432,9 @@ fn recreate(world: &mut World) -> Result<u64, String> {
         world
             .get_resource_or_init::<crate::RenderNotices>()
             .set_active(device.notices().to_vec());
+        let adapter_profile = crate::quality::AdapterProfile::from_device(&device);
         world.insert_resource(device);
+        let _ = crate::quality::classify_and_apply_startup_tier(world, &adapter_profile);
     }
     if crate::gpu_health::device_lost() {
         return Err(crate::gpu_health::device_lost_info().map_or_else(
@@ -416,8 +443,66 @@ fn recreate(world: &mut World) -> Result<u64, String> {
         ));
     }
     let id = world.resource::<crate::RenderDevice>().device_id();
+    let needs_reload = restore_counted_assets(world, pending_counted);
     crate::surface::restart_pipeline_warm_for_recovery(world);
-    Ok(id)
+    Ok((id, needs_reload))
+}
+
+/// Rebinds `CountedAssetUploads` to the recreated device, re-wires `RuntimeRenderer`, and
+/// re-uploads every previously-resident counted mesh and texture through `AssetServer`. Reports
+/// `"counted_assets"` only when an asset could not be reconstructed.
+fn restore_counted_assets(world: &mut World, pending: PendingCountedRecovery) -> Vec<&'static str> {
+    if !pending.present {
+        return Vec::new();
+    }
+    let Some(counted) = world.get_resource::<crate::CountedAssetUploads>().cloned() else {
+        return Vec::new();
+    };
+    let device = world.resource::<crate::RenderDevice>().clone();
+    counted.rebind_device(&device);
+    if let Some(mut runtime) = world.get_resource_mut::<crate::RuntimeRenderer>() {
+        counted.set_worker_upload_scope(Some(runtime.0.worker_upload_scope()));
+        runtime.0.set_asset_meshes(Some(counted.meshes.clone()));
+    }
+    if pending.meshes.is_empty() && pending.textures.is_empty() {
+        return Vec::new();
+    }
+    if let Some(mut server) = world.get_resource_mut::<regia_asset::AssetServer>() {
+        for mesh_id in &pending.meshes {
+            if !counted.meshes.is_resident(*mesh_id)
+                && let Err(err) = server.reload_id(*mesh_id)
+            {
+                tracing::warn!(
+                    target: "regia_render",
+                    id = %mesh_id,
+                    %err,
+                    "counted mesh could not be reloaded during device recovery"
+                );
+            }
+        }
+        for tex_id in &pending.textures {
+            if !counted.textures.is_resident(*tex_id)
+                && let Err(err) = server.reload_id(*tex_id)
+            {
+                tracing::warn!(
+                    target: "regia_render",
+                    id = %tex_id,
+                    %err,
+                    "counted texture could not be reloaded during device recovery"
+                );
+            }
+        }
+    }
+    let all_restored = pending.meshes.iter().all(|id| counted.meshes.is_resident(*id))
+        && pending
+            .textures
+            .iter()
+            .all(|id| counted.textures.is_resident(*id));
+    if all_restored {
+        Vec::new()
+    } else {
+        vec!["counted_assets"]
+    }
 }
 
 #[cfg(test)]
@@ -906,5 +991,228 @@ mod pregate_review_a_tests {
             crate::FutureVariantsState::Queued,
             "the job went with the old queue, but the status still says queued"
         );
+    }
+
+    static KIB_SERIAL_GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn kib_render_upload_recovery_settings_survive_device_recovery() {
+        let mut world = World::new();
+        let mut runtime = crate::RuntimeRenderer::default();
+        runtime.0.set_output_dither(true);
+        runtime.0.set_star_flux(true);
+        runtime.0.set_aerial_interiors(false);
+        runtime.0.set_sun_shadow_range(Some(120.0));
+        runtime
+            .0
+            .set_csm_splits(Some([10.0, 30.0, 80.0, 200.0]))
+            .expect("valid splits");
+        runtime.0.set_ambient_tint([0.5, 0.75, 1.0]);
+        runtime
+            .0
+            .set_forward_lite(Some(crate::forward_lite::ForwardLite::Low));
+        runtime.0.set_camera_cut_detection(None);
+        runtime.0.set_taa_hashed_alpha(true);
+        runtime.0.set_alpha_tested_shadows(true);
+        world.insert_resource(runtime);
+
+        let _ = drop_device_state(&mut world);
+
+        let recovered = &world.resource::<crate::RuntimeRenderer>().0;
+        assert!(recovered.output_dither(), "output_dither must survive recovery");
+        assert!(recovered.star_flux(), "star_flux must survive recovery");
+        assert!(
+            !recovered.aerial_interiors(),
+            "aerial_interiors must survive recovery"
+        );
+        assert_eq!(recovered.sun_shadow_range(), Some(120.0));
+        assert_eq!(recovered.csm_splits(), Some([10.0, 30.0, 80.0, 200.0]));
+        assert_eq!(recovered.ambient_tint(), [0.5, 0.75, 1.0]);
+        assert_eq!(
+            recovered.forward_lite_override(),
+            Some(crate::forward_lite::ForwardLite::Low)
+        );
+        assert_eq!(recovered.camera_cut_detection(), None);
+        assert!(recovered.taa_hashed_alpha());
+        assert!(recovered.alpha_tested_shadows());
+    }
+
+    #[test]
+    fn kib_render_upload_recovery_counted_assets_restore_without_reload() {
+        use super::{DeviceEvent, DeviceRecovery, try_recover};
+        let _gpu = KIB_SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use regia_asset::{
+            AssetId, AssetServer, AssetServerSettings, AssetTypeTag, COOKED_FORMAT_VERSION, CookedHeader,
+            CookedImage, CpuMesh, cooked_cache_dir, cooked_file_name, encode_cooked_file,
+            pack_importer_version,
+        };
+
+        let device = match crate::RenderDevice::headless() {
+            Ok(d) => d,
+            Err(err) => panic!("no GPU: {err}"),
+        };
+        let root = regia_test_utils::unique_temp_dir("kib-counted-recovery");
+        let platform = regia_asset::current_platform();
+        let cache = cooked_cache_dir(&root, &platform);
+        std::fs::create_dir_all(&cache).expect("cache dir");
+
+        let mesh_id = AssetId::new_random();
+        let mesh = CpuMesh {
+            positions: vec![
+                [-0.5, -0.5, 0.0],
+                [0.5, -0.5, 0.0],
+                [0.5, 0.5, 0.0],
+                [-0.5, 0.5, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        };
+        let mesh_payload = mesh.to_postcard().expect("mesh postcard");
+        let mesh_bytes = encode_cooked_file(
+            &CookedHeader {
+                format_version: COOKED_FORMAT_VERSION,
+                type_tag: AssetTypeTag::mesh_legacy_cpu().0,
+                asset_id: mesh_id,
+                importer_version: pack_importer_version(1, 0, 0),
+                dependencies: Vec::new(),
+                payload_len: mesh_payload.len() as u64,
+            },
+            &mesh_payload,
+        )
+        .expect("encode mesh");
+        std::fs::write(cache.join(cooked_file_name(mesh_id)), mesh_bytes).expect("write mesh");
+
+        let img_id = AssetId::new_random();
+        let img = CookedImage {
+            width: 4,
+            height: 4,
+            rgba8: [220u8, 40, 30, 255].repeat(16),
+        };
+        let img_payload = img.to_postcard().expect("img postcard");
+        let img_bytes = encode_cooked_file(
+            &CookedHeader {
+                format_version: COOKED_FORMAT_VERSION,
+                type_tag: AssetTypeTag::image().0,
+                asset_id: img_id,
+                importer_version: pack_importer_version(1, 0, 0),
+                dependencies: Vec::new(),
+                payload_len: img_payload.len() as u64,
+            },
+            &img_payload,
+        )
+        .expect("encode img");
+        std::fs::write(cache.join(cooked_file_name(img_id)), img_bytes).expect("write img");
+
+        let mut server = AssetServer::open(AssetServerSettings {
+            project_root: root.clone(),
+            platform: regia_asset::current_platform().to_owned(),
+            content_dir: None,
+        })
+        .expect("open server");
+        let counted = crate::CountedAssetUploads::new(&device);
+        counted.register(&mut server);
+        counted.textures.set_srgb(img_id, true);
+
+        let _mesh_handle = server.load::<CpuMesh>(mesh_id).expect("load mesh");
+        let img_handle = server.load::<CookedImage>(img_id).expect("load img");
+        server.wait_for_loads();
+        let asset_image = crate::AssetImage::image(img_handle, &counted.textures);
+        let old_tex_serial = asset_image.serial().expect("initial texture serial");
+        assert!(counted.meshes.buffers(mesh_id).is_some());
+
+        let mut world = World::new();
+        world.insert_resource(device.clone());
+        world.insert_resource(server);
+        world.insert_resource(counted);
+        let mut runtime = crate::RuntimeRenderer::default();
+        runtime.0.set_asset_meshes(Some(
+            world.resource::<crate::CountedAssetUploads>().meshes.clone(),
+        ));
+        world.insert_resource(runtime);
+        world.insert_resource(DeviceRecovery { max_attempts: 2 });
+        world.init_resource::<crate::surface::WindowSurfaces>();
+        world.init_resource::<Messages<DeviceEvent>>();
+
+        device.device.destroy();
+        let _ = device.wait_idle();
+        drop(device);
+
+        assert!(try_recover(&mut world), "first recovery must succeed");
+        world
+            .resource::<crate::RenderDevice>()
+            .device
+            .set_device_lost_callback(|_, _| {});
+
+        let events: Vec<DeviceEvent> = world.resource_mut::<Messages<DeviceEvent>>().drain().collect();
+        let recovered_needs = events.iter().find_map(|e| match e {
+            DeviceEvent::Recovered { needs_reload, .. } => Some(needs_reload.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            recovered_needs,
+            Some(Vec::new()),
+            "counted assets backed by AssetServer must restore automatically without needs_reload"
+        );
+        let counted_after = world
+            .get_resource::<crate::CountedAssetUploads>()
+            .expect("CountedAssetUploads must remain registered");
+        assert!(
+            counted_after.meshes.buffers(mesh_id).is_some(),
+            "counted mesh must be resident on the new device"
+        );
+        assert!(
+            asset_image.serial().is_some_and(|s| s > old_tex_serial),
+            "existing AssetImage handle must observe the rebound texture upload"
+        );
+        assert!(asset_image.view(true).is_some());
+        assert!(
+            world
+                .resource::<crate::RuntimeRenderer>()
+                .0
+                .asset_meshes()
+                .is_some(),
+            "recovered RuntimeRenderer must stay wired to counted meshes"
+        );
+
+        // Refusal/fallback: if the cooked file disappears before recovery, restoration must
+        // report `counted_assets` in `needs_reload` instead of crashing or keeping stale buffers.
+        let _ = std::fs::remove_file(cache.join(cooked_file_name(mesh_id)));
+        let (meshes, textures) = world
+            .resource::<crate::CountedAssetUploads>()
+            .drop_gpu_for_recovery();
+        let needs2 = super::restore_counted_assets(
+            &mut world,
+            super::PendingCountedRecovery {
+                present: true,
+                meshes,
+                textures,
+            },
+        );
+        assert_eq!(
+            needs2,
+            vec!["counted_assets"],
+            "missing backing file must honestly report needs_reload"
+        );
+        assert!(
+            world
+                .resource::<crate::CountedAssetUploads>()
+                .meshes
+                .buffers(mesh_id)
+                .is_none(),
+            "missing mesh must not retain stale GPU buffers"
+        );
+        assert!(
+            world
+                .resource::<crate::CountedAssetUploads>()
+                .textures
+                .is_resident(img_id),
+            "intact texture must still restore alongside a missing mesh"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

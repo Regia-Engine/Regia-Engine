@@ -24,6 +24,10 @@ pub fn downmix_to_mono(interleaved: &[f32], channels: usize, out: &mut Vec<f32>)
     }
 }
 
+/// Largest downsampling ratio of a [`Resampler`]: 384 kHz to the 8 kHz of the narrowest codec. The
+/// filter's length grows with the ratio, so an absurd one would build a table of gigabytes.
+const MAX_RATE_RATIO: u32 = 48;
+
 /// Streaming windowed-sinc resampler between two fixed rates. Output sample `m` sits at the
 /// exact input position `m * in_rate / out_rate`, computed in integers, so the stream does not
 /// drift. Windowed-sinc interpolation: J. O. Smith, "Digital Audio Resampling Home Page".
@@ -43,9 +47,15 @@ impl Resampler {
     /// A resampler from `in_rate` to `out_rate` Hz.
     ///
     /// # Errors
-    /// [`VoiceChatError::UnsupportedFormat`] for a zero rate or a rate above 384 kHz.
+    /// [`VoiceChatError::UnsupportedFormat`] for a zero rate, a rate above 384 kHz, or an `in_rate`
+    /// more than 48 times `out_rate`.
     pub fn new(in_rate: u32, out_rate: u32) -> Result<Self, VoiceChatError> {
-        if in_rate == 0 || out_rate == 0 || in_rate > 384_000 || out_rate > 384_000 {
+        if in_rate == 0
+            || out_rate == 0
+            || in_rate > 384_000
+            || out_rate > 384_000
+            || in_rate / out_rate > MAX_RATE_RATIO
+        {
             return Err(VoiceChatError::UnsupportedFormat(format!(
                 "rates {in_rate} -> {out_rate}"
             )));
@@ -138,10 +148,18 @@ pub struct HighPass {
 }
 
 impl HighPass {
-    /// A high-pass at `cutoff_hz` for `sample_rate`.
+    /// A high-pass at `cutoff_hz` for `sample_rate`. The cutoff is kept below half the rate, where
+    /// the filter is stable; without a usable cutoff or rate the samples pass unchanged.
     #[must_use]
     pub fn new(cutoff_hz: f32, sample_rate: u32) -> Self {
-        let w0 = std::f32::consts::TAU * cutoff_hz / sample_rate as f32;
+        if sample_rate == 0 || !cutoff_hz.is_finite() || cutoff_hz <= 0.0 {
+            return Self {
+                b: [1.0, 0.0, 0.0],
+                a: [0.0; 2],
+                z: [0.0; 2],
+            };
+        }
+        let w0 = std::f32::consts::TAU * (cutoff_hz / sample_rate as f32).min(0.49);
         let alpha = w0.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
         let cos = w0.cos();
         let a0 = 1.0 + alpha;

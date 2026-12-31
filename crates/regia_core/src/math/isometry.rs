@@ -6,10 +6,13 @@ use std::ops::Mul;
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use super::det::{quat_mul, quat_rotate};
 use super::rng::det_slerp;
 
 /// A rigid transform: rotate by `rotation`, then translate by `translation`. Used for physics poses,
-/// camera rigs and network snapshots where scale is meaningless.
+/// camera rigs and network snapshots where scale is meaningless. Composition and point transforms go
+/// through [`super::det::quat_mul`] and [`super::det::quat_rotate`], so they give the same bits on
+/// every target (glam's quaternion operators fuse multiply-adds on aarch64 only).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Isometry {
     /// Rotation (unit quaternion).
@@ -72,19 +75,19 @@ impl Isometry {
     #[inline]
     pub fn inverse(&self) -> Self {
         let rotation = self.rotation.inverse();
-        Self::new(rotation, -(rotation * self.translation))
+        Self::new(rotation, -quat_rotate(rotation, self.translation))
     }
 
     /// Transforms a point (rotation and translation).
     #[inline]
     pub fn transform_point(&self, point: Vec3) -> Vec3 {
-        self.rotation * point + self.translation
+        quat_rotate(self.rotation, point) + self.translation
     }
 
     /// Transforms a direction (rotation only).
     #[inline]
     pub fn transform_vector(&self, vector: Vec3) -> Vec3 {
-        self.rotation * vector
+        quat_rotate(self.rotation, vector)
     }
 
     /// Interpolates translation linearly and rotation by the deterministic slerp kernel
@@ -117,8 +120,8 @@ impl Mul for Isometry {
     #[inline]
     fn mul(self, rhs: Isometry) -> Isometry {
         Isometry::new(
-            self.rotation * rhs.rotation,
-            self.rotation * rhs.translation + self.translation,
+            quat_mul(self.rotation, rhs.rotation),
+            self.transform_point(rhs.translation),
         )
     }
 }

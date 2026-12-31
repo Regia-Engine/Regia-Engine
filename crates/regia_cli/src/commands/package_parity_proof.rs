@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -294,7 +294,7 @@ fn capture(
         if !cfg!(target_os = "linux") {
             anyhow::bail!("parity_system_trace_unsupported: Linux strace required");
         }
-        let mut c = Command::new("strace");
+        let mut c = regia_core::program::command("strace");
         c.args([
             "--kill-on-exit",
             "-f",
@@ -327,7 +327,9 @@ fn capture(
         .stderr(Stdio::from(fs::File::create(out.join("stderr.log"))?));
     let agent_dir = out.join("agent");
     fs::create_dir(&agent_dir)?;
-    cmd.env("REGIA_AGENT_DIR", &agent_dir).stdin(Stdio::piped());
+    cmd.env("REGIA_AGENT_DIR", &agent_dir)
+        .env_remove(regia_agent::transport::AGENT_PORT_ENV)
+        .stdin(Stdio::piped());
     platform::isolate(&mut cmd);
     let deadline = Instant::now()
         .checked_add(timeout)

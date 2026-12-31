@@ -145,6 +145,10 @@ loose list deliberately disables the packaged movies. Add the media and boot plu
 in [Boot movies](../agents/video-boot-and-cues.md); the package does not install plugins for the
 game. Named shipping profiles must include their boot media in the asset closure or `include`.
 
+A package has no `Regia.toml`, so `build_info.json` also carries the other keys the running game reads:
+`[project] startup_level` (the level the game starts in) and `loading_screen`, `[game]`, `[runtime]`,
+`[game2d]` and `[render] low_memory_step_down`. A loose manifest wins over them.
+
 Missing metadata keeps the older startup behavior. Invalid metadata is logged and ignored; an
 invalid loose manifest never silently falls back to a different packaged list. Read
 `render.get_profile` or `quality.get_detected` → `configuration` for the configured profile's
@@ -196,7 +200,8 @@ exclude = ["levels/debug*"]
 `regia package --platform linux --profile demo --dry-run` cooks if needed and prints exactly the files
 the package would hold (cooked assets with sizes, raw files, the totals and what was left out) without
 building. Without `--dry-run` the package gets its own `content/base.fpak` with that closure only, and only
-the raw files the levels reference. The closure follows each cooked asset's dependency list and the quoted
+the raw files the levels reference. The package starts in `[project] startup_level` when the profile ships
+that level, else in the first of its `entry_levels`; `regia package` prints which. The closure follows each cooked asset's dependency list and the quoted
 strings in raw files (`"materials/rock.material.ron"`, `"assets://levels/b.level.ron"`, an asset id). The
 keys are `base`, `entry_levels`, `include`, `exclude`, `features`, `no_default_features`, `allow_agent` and
 `target` (`"server"` makes it a dedicated-server profile; spec 21 § 4, spec 76 § 3), plus `lightmap_tier` and
@@ -517,7 +522,9 @@ icon = "assets/branding/icon.png"
 The icon is a PNG, square and 256 pixels or larger for the sharpest result. The build script turns
 it into an `.ico` with 16, 32, 48 and 256 pixel images (a smaller or non-square PNG is scaled and
 centred). Without `[platforms.windows] icon` it uses `assets/branding/icon.png` or `assets/icon.png`.
-With none of these the exe gets a placeholder icon and release builds print a cargo warning. The
+With none of these the exe gets a placeholder icon and release builds print a cargo warning. A
+configured `icon` that is missing, is not a readable PNG or is empty fails the Windows build with an
+error that names the file; correct the path or remove the line. The
 `winresource` crate compiles the resources. That needs the Windows SDK's `rc.exe` (installed with the
 MSVC build tools) or, when cross-compiling from Linux, `llvm-rc` on `PATH` (set `RC_PATH` to use
 another one). Without a resource compiler the build prints a warning and continues, and the exe has
@@ -767,7 +774,8 @@ kept, with a warning. The default URL is
 `--sign-dry-run` prints the sign and verify commands and stops. It does not cook and it does not
 need the variables to be set. `--sign` on Linux or Android packaging fails with
 `windows_sign_platform` before the cook. A missing path or password fails with
-`windows_sign_cert_missing`. A server package signs the server exe and `regia-lobby-hub.exe`.
+`windows_sign_cert_missing`. A server package signs the server exe, `regia-lobby-hub.exe` and, with
+`--with-relay`, `regia-relay.exe`.
 
 ```sh
 export REGIA_WINDOWS_CERT=/path/to/codesign.pfx

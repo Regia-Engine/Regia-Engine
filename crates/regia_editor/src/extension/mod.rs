@@ -27,6 +27,7 @@
 //! - [`browser`]: Content Browser list columns, tile badges, drop handlers and source roots
 //!   (ADR-14939).
 //! - [`document_hooks`]: flush before save, unsaved state and per-level state (ADR-14939).
+//! - [`origin`]: whose code makes an edit, so an extension is not told of its own (ADR-16856).
 //!
 //! In-process extension code is trusted native code with the editor's full privileges. Nothing
 //! here is a sandbox (spec § 2.7).
@@ -42,6 +43,7 @@ pub mod host;
 pub mod load;
 pub mod loc_sources;
 pub mod new_dialog;
+pub mod origin;
 pub mod panel;
 pub mod presets;
 pub mod settings;

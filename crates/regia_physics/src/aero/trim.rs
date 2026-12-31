@@ -6,7 +6,7 @@
 //! climbing at flight-path angle γ (`velocity = V·(0, sin γ, −cos γ)`), with the body pitched up by θ
 //! about +X. The unknowns are θ, the pitch input and either the throttle (level flight, γ = 0) or γ
 //! (a fixed throttle, e.g. 0 for a glide). The residual is the vertical force, the horizontal force
-//! (both over the weight) and the pitching moment (over weight × √S_ref) from [`evaluate_loads`]
+//! (both over the weight) and the pitching moment (over weight × √S_ref) from [`evaluate_loads_with_shell`]
 //! plus gravity; Newton's method with a forward-difference Jacobian solves it. Thrust is linear in
 //! throttle, so the solve reads it as `loads(0) + u·(loads(1) − loads(0))` and may leave 0..1 while it
 //! iterates; a final value outside the input ranges is [`AeroError::TrimUnreachable`].
@@ -14,9 +14,10 @@
 use regia_core::math::{Quat, Vec3};
 use regia_detsim::math as det_math;
 
+use super::shell_body::ShellModel;
 use super::{
-    AeroEnvironment, AeroError, AircraftConfig, AircraftInput, Kinematics, SurfaceState, evaluate_loads,
-    quat_from_rotation_x,
+    AeroEnvironment, AeroError, AircraftConfig, AircraftInput, Kinematics, Loads, SurfaceState,
+    evaluate_loads_with_shell, quat_from_rotation_x,
 };
 
 /// Newton iterations before [`AeroError::TrimFailed`].
@@ -120,6 +121,7 @@ impl Trim {
 
 struct Problem<'a> {
     config: &'a AircraftConfig,
+    shell: Option<ShellModel>,
     target: TrimTarget,
     surfaces: Vec<SurfaceState>,
     thrusts: Vec<f32>,
@@ -156,8 +158,12 @@ impl Problem<'_> {
             flaps: self.target.flaps,
             ..AircraftInput::default()
         };
-        let idle = evaluate_loads(
+        if self.config.has_effects() {
+            return self.eval_with_effects(&kin, base, throttle);
+        }
+        let idle = evaluate_loads_with_shell(
             self.config,
+            self.shell.as_mut(),
             &kin,
             &base,
             &env,
@@ -168,8 +174,9 @@ impl Problem<'_> {
             throttle: 1.0,
             ..base
         };
-        let full = evaluate_loads(
+        let full = evaluate_loads_with_shell(
             self.config,
+            self.shell.as_mut(),
             &kin,
             &full_input,
             &env,
@@ -180,15 +187,46 @@ impl Problem<'_> {
             + (full.thrust_force - idle.thrust_force) * throttle
             + Vec3::new(0.0, -self.weight, 0.0);
         let torque = idle.torque + (full.torque - idle.torque) * throttle;
+        Self::residual(self.weight, self.moment_scale, force, torque, &idle)
+    }
+
+    /// The loads at `throttle` with the optional effects on: a slipstream makes the surfaces' loads depend
+    /// on the thrust, so they are evaluated at the throttle itself. Outside 0..=1, where a Newton step can
+    /// land, only the thrust goes on along its line.
+    fn eval_with_effects(&mut self, kin: &Kinematics, base: AircraftInput, throttle: f32) -> Eval {
+        let env = AeroEnvironment::default();
+        let mut at = |throttle: f32| {
+            let input = AircraftInput { throttle, ..base };
+            evaluate_loads_with_shell(
+                self.config,
+                self.shell.as_mut(),
+                kin,
+                &input,
+                &env,
+                &mut self.surfaces,
+                &mut self.thrusts,
+            )
+        };
+        let held = throttle.clamp(0.0, 1.0);
+        let loads = at(held);
+        let mut thrust = loads.thrust_force;
+        if held != throttle {
+            thrust += (at(1.0).thrust_force - at(0.0).thrust_force) * (throttle - held);
+        }
+        let force = loads.aero_force + thrust + Vec3::new(0.0, -self.weight, 0.0);
+        Self::residual(self.weight, self.moment_scale, force, loads.torque, &loads)
+    }
+
+    fn residual(weight: f32, moment_scale: f32, force: Vec3, torque: Vec3, loads: &Loads) -> Eval {
         Eval {
             residual: [
-                f64::from(force.y / self.weight),
-                f64::from(force.z / self.weight),
-                f64::from(torque.x / self.moment_scale),
+                f64::from(force.y / weight),
+                f64::from(force.z / weight),
+                f64::from(torque.x / moment_scale),
             ],
-            cl: idle.cl,
-            cd: idle.cd,
-            stalled: idle.stalled,
+            cl: loads.cl,
+            cd: loads.cd,
+            stalled: loads.stalled,
         }
     }
 }
@@ -249,8 +287,9 @@ pub fn solve(config: &AircraftConfig, target: &TrimTarget) -> Result<Trim, AeroE
     let weight = config.mass * target.gravity;
     let mut problem = Problem {
         config,
+        shell: config.shell_model(None)?,
         target: *target,
-        surfaces: vec![SurfaceState::default(); config.surfaces.len()],
+        surfaces: vec![SurfaceState::default(); config.active_surfaces().len()],
         thrusts: vec![0.0; config.engines.len()],
         weight,
         moment_scale: weight * config.reference_area().sqrt(),
@@ -347,10 +386,20 @@ fn newton(problem: &mut Problem<'_>, mut x: [f64; 3]) -> ([f64; 3], Eval, u32) {
 }
 
 /// The aircraft's lift and drag coefficients at body angle of attack `alpha` (radians) with every
-/// control neutral, no thrust, at sea level: its own polar, for glide checks (`L/D = CL/CD`).
+/// control neutral, no thrust, at sea level: its own polar, for glide checks (`L/D = CL/CD`). An outer
+/// shape that cannot be scanned adds nothing; [`AircraftConfig::shell_model`] says why.
 #[must_use]
 pub fn polar(config: &AircraftConfig, alpha: f32) -> (f32, f32) {
-    let mut surfaces = vec![SurfaceState::default(); config.surfaces.len()];
+    polar_with(config, scanned(config).as_mut(), alpha)
+}
+
+/// The configuration's outer shape, scanned once for a whole sweep.
+fn scanned(config: &AircraftConfig) -> Option<ShellModel> {
+    config.shell_model(None).ok().flatten()
+}
+
+fn polar_with(config: &AircraftConfig, shell: Option<&mut ShellModel>, alpha: f32) -> (f32, f32) {
+    let mut surfaces = vec![SurfaceState::default(); config.active_surfaces().len()];
     let mut thrusts = vec![0.0; config.engines.len()];
     let kin = Kinematics {
         center_of_mass: Vec3::ZERO,
@@ -358,8 +407,9 @@ pub fn polar(config: &AircraftConfig, alpha: f32) -> (f32, f32) {
         linear_velocity: Vec3::new(0.0, 0.0, -50.0),
         angular_velocity: Vec3::ZERO,
     };
-    let loads = evaluate_loads(
+    let loads = evaluate_loads_with_shell(
         config,
+        shell,
         &kin,
         &AircraftInput::default(),
         &AeroEnvironment::default(),
@@ -373,10 +423,11 @@ pub fn polar(config: &AircraftConfig, alpha: f32) -> (f32, f32) {
 /// where it occurs.
 #[must_use]
 pub fn max_lift_to_drag(config: &AircraftConfig) -> (f32, f32) {
+    let mut shell = scanned(config);
     (0..=250)
         .map(|i| (-5.0 + i as f32 * 0.1).to_radians())
         .map(|alpha| {
-            let (cl, cd) = polar(config, alpha);
+            let (cl, cd) = polar_with(config, shell.as_mut(), alpha);
             (if cd > 0.0 { cl / cd } else { 0.0 }, alpha)
         })
         .fold(
@@ -385,13 +436,31 @@ pub fn max_lift_to_drag(config: &AircraftConfig) -> (f32, f32) {
         )
 }
 
+/// The largest lift coefficient of [`polar`] over 0°..=30° in 0.1° steps, zero when none is positive.
+/// Scans an outer shape once.
+#[must_use]
+pub fn max_lift_coefficient(config: &AircraftConfig) -> f32 {
+    let mut shell = scanned(config);
+    (0..=300)
+        .map(|i| polar_with(config, shell.as_mut(), (i as f32 * 0.1).to_radians()).0)
+        .fold(0.0, f32::max)
+}
+
 /// The aircraft's lift and drag coefficients at body angle of attack `alpha` (radians) with the pitch
 /// input that zeroes the pitching moment (no thrust, sea level, other controls neutral): its trimmed
 /// polar, the curve a steady glide flies on. Also the pitch input; `None` when no input within ±1.5
 /// trims the moment.
 #[must_use]
 pub fn trimmed_polar(config: &AircraftConfig, alpha: f32) -> Option<(f32, f32, f32)> {
-    let mut surfaces = vec![SurfaceState::default(); config.surfaces.len()];
+    trimmed_polar_with(config, scanned(config).as_mut(), alpha)
+}
+
+fn trimmed_polar_with(
+    config: &AircraftConfig,
+    mut shell: Option<&mut ShellModel>,
+    alpha: f32,
+) -> Option<(f32, f32, f32)> {
+    let mut surfaces = vec![SurfaceState::default(); config.active_surfaces().len()];
     let mut thrusts = vec![0.0; config.engines.len()];
     let kin = Kinematics {
         center_of_mass: Vec3::ZERO,
@@ -405,7 +474,15 @@ pub fn trimmed_polar(config: &AircraftConfig, alpha: f32) -> Option<(f32, f32, f
             pitch,
             ..AircraftInput::default()
         };
-        evaluate_loads(config, &kin, &input, &env, &mut surfaces, &mut thrusts)
+        evaluate_loads_with_shell(
+            config,
+            shell.as_deref_mut(),
+            &kin,
+            &input,
+            &env,
+            &mut surfaces,
+            &mut thrusts,
+        )
     };
     let mut pitch = 0.0_f32;
     for _ in 0..30 {
@@ -427,10 +504,11 @@ pub fn trimmed_polar(config: &AircraftConfig, alpha: f32) -> Option<(f32, f32, f
 /// (radians) where it occurs.
 #[must_use]
 pub fn max_trimmed_lift_to_drag(config: &AircraftConfig) -> (f32, f32) {
+    let mut shell = scanned(config);
     (0..=250)
         .map(|i| (-5.0 + i as f32 * 0.1).to_radians())
         .filter_map(|alpha| {
-            let (cl, cd, pitch) = trimmed_polar(config, alpha)?;
+            let (cl, cd, pitch) = trimmed_polar_with(config, shell.as_mut(), alpha)?;
             (cd > 0.0 && pitch.abs() <= 1.0).then_some((cl / cd, alpha))
         })
         .fold((0.0, 0.0), |best, item| if item.0 > best.0 { item } else { best })

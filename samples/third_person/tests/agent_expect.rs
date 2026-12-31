@@ -163,7 +163,7 @@ fn agent_expect_covers_each_m20_feature() {
         .expect("Fox.glb (set REGIA_KHRONOS_ASSETS or allow the one-time download)");
     let project = std::env::temp_dir().join(format!("regia-m20-agent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&project);
-    std::fs::create_dir_all(&project).expect("project dir");
+    regia_test_utils::drive_seat(&project);
     // `step_until` sends one mutating `play.step` per frame, faster than the default budget of
     // 50 mutating calls a second (specs/23 § 5); this project grants the script more.
     let agent_config = project.join(".regia");
@@ -520,7 +520,7 @@ fn agent_expect_covers_each_m20_feature() {
 /// (`camera.inspect`).
 #[test]
 fn agent_drives_the_car_and_reads_the_tags() {
-    let project = regia_test_utils::unique_temp_dir("regia-wc-third-person");
+    let project = regia_test_utils::unique_drive_project("regia-wc-third-person");
     let _ = std::fs::create_dir_all(&project);
     let script_ok = Arc::new(AtomicBool::new(false));
     let flag = script_ok.clone();

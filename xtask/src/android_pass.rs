@@ -1428,6 +1428,19 @@ fn phone_checks(
         lifecycle["audit"]["violation_count"]
     )?;
     ok &= clean != Some(false);
+    // Each suspend closes the audio output and each resume opens one: more than one live stream
+    // after the cycles means closed outputs outlive their suspend (ADR-16176).
+    let streams = lifecycle["audio"]["live_output_streams"].as_u64();
+    writeln!(
+        summary,
+        "audio output streams: {}",
+        match streams {
+            Some(n) if n <= 1 => format!("PASS ({n} live)"),
+            Some(n) => format!("FAIL ({n} live, at most 1 expected)"),
+            None => "not reported".to_owned(),
+        }
+    )?;
+    ok &= streams.is_none_or(|n| n <= 1);
     checks.insert("lifecycle".into(), lifecycle);
 
     // Gamepads: report what is attached; none is not a failure.

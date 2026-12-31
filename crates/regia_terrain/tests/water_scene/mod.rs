@@ -274,7 +274,7 @@ pub fn post() -> PostSettings {
     }
 }
 
-/// The frame description of `scene` seen from `camera`.
+/// The frame description of `scene` seen from `camera`, clipped at 2 km.
 pub fn frame<'a>(
     scene: &'a StreamScene,
     camera: Camera,
@@ -283,6 +283,19 @@ pub fn frame<'a>(
     post: &'a PostSettings,
     sun: [f32; 3],
 ) -> FrameScene<'a> {
+    frame_far(scene, camera, width, height, post, sun, 2000.0)
+}
+
+/// [`frame`] with an explicit far clip (m). The 2 km default stays [`frame`].
+pub fn frame_far<'a>(
+    scene: &'a StreamScene,
+    camera: Camera,
+    width: u32,
+    height: u32,
+    post: &'a PostSettings,
+    sun: [f32; 3],
+    far: f32,
+) -> FrameScene<'a> {
     FrameScene {
         width,
         height,
@@ -290,7 +303,7 @@ pub fn frame<'a>(
         target: camera.target,
         fov_y: camera.fov_y,
         near: 0.1,
-        far: 2000.0,
+        far,
         depth_prepass: true,
         directional_shadows: true,
         ibl: true,

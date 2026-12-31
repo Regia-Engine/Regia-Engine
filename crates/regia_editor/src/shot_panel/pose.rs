@@ -233,6 +233,10 @@ impl ShotListEdit {
 }
 
 impl EditorCommand for ShotListEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         if self.current(world) {
             crate::shot_document::put(world, self.after.clone());

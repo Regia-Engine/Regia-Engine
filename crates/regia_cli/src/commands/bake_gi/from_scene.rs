@@ -298,7 +298,7 @@ pub fn find_project(start: &Path) -> PathBuf {
 /// file that needs a recook is an error. A level with neither file adds nothing. The headless
 /// export carries the chunks only: the loaded mouths have no band, collar, throat or body
 /// geometry of their own (the cooked sections hold it).
-fn spawn_level_mesh_layers(
+pub(crate) fn spawn_level_mesh_layers(
     world: &mut regia_app::prelude::World,
     project: &Path,
     level: &Path,
@@ -310,7 +310,7 @@ fn spawn_level_mesh_layers(
     };
     let files = regia_terrain::LevelTerrainFiles::resolve(&assets, &rel, settings.terrain.as_ref())
         .map_err(|e| FromSceneError::new("export_path_invalid", Some(rel), e.to_string()))?;
-    let cooked = regia_asset::cooked_cache_dir(project, &regia_asset::current_platform());
+    let cooked = super::super::settled_cache_dir(project, &regia_asset::current_platform());
     if let Some(layers) = regia_terrain::load_mesh_layers(&files.meshlayers, &cooked) {
         world.spawn(layers);
     } else if files.meshlayers.try_exists().unwrap_or(true)
@@ -341,7 +341,7 @@ fn load_level_terrain_heightfield(
     let Ok(rel) = absolute(level).strip_prefix(&assets).map(slash) else {
         return None;
     };
-    let cooked = regia_asset::cooked_cache_dir(project, &regia_asset::current_platform());
+    let cooked = super::super::settled_cache_dir(project, &regia_asset::current_platform());
     let ground = match regia_terrain::load_level_ground(&assets, &cooked, &rel, Some(block)) {
         Ok(Some(ground)) => ground,
         Ok(None) => return None,

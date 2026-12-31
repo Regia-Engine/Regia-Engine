@@ -4,7 +4,8 @@
 //! Unpacking runs in two passes. The first pass reads every entry header and refuses the archive (before any
 //! folder is created or byte written) for: an unsafe name ([`check_name`]), a link or special file, a name given
 //! twice (compared without case, as Windows and macOS file systems do), a file that is also a folder, more than
-//! [`MAX_ENTRIES`] entries, or a declared unpacked total over [`MAX_UNPACKED`]. The second pass writes into a
+//! [`MAX_ENTRIES`] entries, a declared unpacked total over [`MAX_UNPACKED`], or, in a tar, more than 1 MiB plus
+//! 4 KiB for each entry outside file data. The second pass writes into a
 //! scratch folder next to the destination, checks each file's exact size (and CRC-32 for zip), and renames the
 //! scratch folder to the destination only when everything matched; on any error the scratch folder is removed.
 //!
@@ -289,7 +290,7 @@ pub fn unpack(kind: ArchiveKind, archive: &Path, dest: &Path) -> Result<(), Arch
 }
 
 fn open(archive: &Path) -> Result<BufReader<File>, ArchiveError> {
-    File::open(archive)
+    regia_core::regular_file::open(archive)
         .map(BufReader::new)
         .map_err(|err| ArchiveError::Read(err.to_string()))
 }
@@ -297,6 +298,7 @@ fn open(archive: &Path) -> Result<BufReader<File>, ArchiveError> {
 /// A decoding error in compressed or tar data means a damaged archive; anything else is a read failure.
 fn read_error(err: &io::Error) -> ArchiveError {
     match err.kind() {
+        io::ErrorKind::FileTooLarge => ArchiveError::TooLarge,
         io::ErrorKind::InvalidData
         | io::ErrorKind::InvalidInput
         | io::ErrorKind::UnexpectedEof
@@ -313,10 +315,80 @@ fn add_size(total: &mut u64, size: u64) -> Result<(), ArchiveError> {
     Ok(())
 }
 
-fn tar_archive(
-    archive: &Path,
-) -> Result<tar::Archive<flate2::read::GzDecoder<BufReader<File>>>, ArchiveError> {
-    Ok(tar::Archive::new(flate2::read::GzDecoder::new(open(archive)?)))
+/// Bytes a tar may hold outside file data: 1 MiB, and 4 KiB more for each entry. An entry's header takes 512 bytes,
+/// or 1.5 KiB with a long name or a pax header.
+const MAX_TAR_HEADERS: u64 = 1024 * 1024;
+const MAX_TAR_ENTRY_HEADERS: u64 = 4 * 1024;
+
+/// How many more bytes of a tar may be read, shared between the reader and the loop over the entries.
+///
+/// The `tar` crate reads extension headers into memory and skips data by decompressing it, both before it returns
+/// the entry, so a size can only be refused in time by the reader below it.
+#[derive(Clone)]
+struct TarBudget(std::rc::Rc<TarLeft>);
+
+struct TarLeft {
+    /// Data of the file entry last allowed.
+    data: std::cell::Cell<u64>,
+    /// Everything else: headers, extension headers and the end blocks.
+    headers: std::cell::Cell<u64>,
+}
+
+impl TarBudget {
+    fn new() -> Self {
+        Self(std::rc::Rc::new(TarLeft {
+            data: std::cell::Cell::new(0),
+            headers: std::cell::Cell::new(MAX_TAR_HEADERS),
+        }))
+    }
+
+    /// Lets the reader pass `entry`: its data (none for a folder) and the headers of the next one. The data of the
+    /// entry before it has been read or skipped by now.
+    fn allow(&self, entry: Option<&Entry>) {
+        let size = match entry.map(|entry| entry.kind) {
+            Some(Kind::File { size, .. }) => size,
+            _ => 0,
+        };
+        self.0.data.set(size.div_ceil(512).saturating_mul(512));
+        self.0
+            .headers
+            .set(self.0.headers.get().saturating_add(MAX_TAR_ENTRY_HEADERS));
+    }
+
+    fn take(&self, bytes: u64) -> io::Result<()> {
+        let from_data = bytes.min(self.0.data.get());
+        self.0.data.set(self.0.data.get() - from_data);
+        let left = self.0.headers.get().checked_sub(bytes - from_data);
+        self.0.headers.set(left.unwrap_or(0));
+        left.map(|_| ())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::FileTooLarge, "tar headers over the limit"))
+    }
+}
+
+/// A reader that fails with `FileTooLarge` once it has passed more than its [`TarBudget`].
+struct Budgeted<R> {
+    inner: R,
+    budget: TarBudget,
+}
+
+impl<R: Read> Read for Budgeted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.budget.take(n as u64)?;
+        Ok(n)
+    }
+}
+
+type TarGz = tar::Archive<Budgeted<flate2::read::GzDecoder<BufReader<File>>>>;
+
+fn tar_archive(archive: &Path) -> Result<(TarGz, TarBudget), ArchiveError> {
+    let budget = TarBudget::new();
+    let inner = flate2::read::GzDecoder::new(open(archive)?);
+    let reader = Budgeted {
+        inner,
+        budget: budget.clone(),
+    };
+    Ok((tar::Archive::new(reader), budget))
 }
 
 /// What a tar entry is, or `None` for a pax global header (metadata only).
@@ -333,6 +405,10 @@ fn tar_entry<R: Read>(entry: &tar::Entry<'_, R>) -> Result<Option<Entry>, Archiv
                 exec: mode & 0o111 != 0,
             }
         }
+        // A folder has no data. Bytes behind one would count towards no limit.
+        tar::EntryType::Directory if entry.size() != 0 => {
+            return Err(ArchiveError::Damaged("a folder with data"));
+        }
         tar::EntryType::Directory => Kind::Dir,
         tar::EntryType::XGlobalHeader => return Ok(None),
         _ => return Err(ArchiveError::Link(name)),
@@ -348,7 +424,7 @@ fn tar_entry<R: Read>(entry: &tar::Entry<'_, R>) -> Result<Option<Entry>, Archiv
 }
 
 fn list_tar(archive: &Path) -> Result<Vec<Entry>, ArchiveError> {
-    let mut tar = tar_archive(archive)?;
+    let (mut tar, budget) = tar_archive(archive)?;
     let mut entries = Vec::new();
     let mut total = 0u64;
     let mut count = 0usize;
@@ -358,7 +434,9 @@ fn list_tar(archive: &Path) -> Result<Vec<Entry>, ArchiveError> {
         if count > MAX_ENTRIES {
             return Err(ArchiveError::TooManyEntries);
         }
-        if let Some(listed) = tar_entry(&entry)? {
+        let listed = tar_entry(&entry)?;
+        budget.allow(listed.as_ref());
+        if let Some(listed) = listed {
             if let Kind::File { size, .. } = listed.kind {
                 add_size(&mut total, size)?;
             }
@@ -434,12 +512,14 @@ fn write_file(reader: impl Read, entry: &Entry, path: &Path) -> Result<u32, Arch
 }
 
 fn write_tar(archive: &Path, entries: &[Entry], scratch: &Path) -> Result<(), ArchiveError> {
-    let mut tar = tar_archive(archive)?;
+    let (mut tar, budget) = tar_archive(archive)?;
     let changed = || ArchiveError::Damaged("tar changed between passes");
     let mut listed = entries.iter();
     for entry in tar.entries().map_err(|err| read_error(&err))? {
         let entry = entry.map_err(|err| read_error(&err))?;
-        let Some(now) = tar_entry(&entry)? else {
+        let now = tar_entry(&entry)?;
+        budget.allow(now.as_ref());
+        let Some(now) = now else {
             continue;
         };
         let want = listed.next().ok_or_else(changed)?;
@@ -977,6 +1057,61 @@ mod tests {
 
         let err = refused(ArchiveKind::TarGz, b"this is not gzip");
         assert!(matches!(err, ArchiveError::Damaged(_)), "{err:?}");
+    }
+
+    /// A tarball of raw (type, name, data) members, with whatever sizes the data has.
+    fn tar_gz_of(members: &[(tar::EntryType, &str, &[u8])]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for (kind, name, data) in members {
+            let header = tar_header(name, *kind, data.len() as u64, 0o755);
+            gz.write_all(header.as_bytes())
+                .unwrap_or_else(|err| panic!("{err}"));
+            gz.write_all(data).unwrap_or_else(|err| panic!("{err}"));
+            gz.write_all(&vec![0u8; data.len().next_multiple_of(512) - data.len()])
+                .unwrap_or_else(|err| panic!("{err}"));
+        }
+        gz.write_all(&[0u8; 1024]).unwrap_or_else(|err| panic!("{err}"));
+        gz.finish().unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// The unpacked limit counts file sizes; bytes no file owns are limited too, before they are decompressed or
+    /// read into memory.
+    #[test]
+    fn tar_bytes_outside_files_are_limited() {
+        let data = vec![0u8; 1024];
+        assert!(matches!(
+            refused(
+                ArchiveKind::TarGz,
+                &tar_gz_of(&[
+                    (tar::EntryType::Directory, "game", &data),
+                    (tar::EntryType::Regular, "game/a", b"a"),
+                ])
+            ),
+            ArchiveError::Damaged(_)
+        ));
+        let long = vec![b'n'; 3 * 1024 * 1024];
+        for kind in [
+            tar::EntryType::XGlobalHeader,
+            tar::EntryType::XHeader,
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+        ] {
+            let bytes = tar_gz_of(&[(kind, "header", &long), (tar::EntryType::Regular, "a", b"a")]);
+            let err = refused(ArchiveKind::TarGz, &bytes);
+            assert!(matches!(err, ArchiveError::TooLarge), "{kind:?}: {err:?}");
+        }
+        // Ordinary global and long-name headers stay fine.
+        let scratch = Scratch::new("headers");
+        let name = format!("game/{}/a", "n".repeat(200));
+        let bytes = tar_gz_of(&[
+            (tar::EntryType::XGlobalHeader, "pax", b"19 comment=release\n"),
+            (tar::EntryType::GNULongName, "long", name.as_bytes()),
+            (tar::EntryType::Regular, "short", &data),
+            (tar::EntryType::Regular, "game/b", b"b"),
+        ]);
+        let dest = unpack_bytes(&scratch, ArchiveKind::TarGz, &bytes).unwrap_or_else(|err| panic!("{err:?}"));
+        assert_eq!(fs::read(dest.join("n".repeat(200)).join("a")).ok(), Some(data));
+        assert_eq!(fs::read(dest.join("b")).ok().as_deref(), Some(b"b".as_slice()));
     }
 
     #[test]

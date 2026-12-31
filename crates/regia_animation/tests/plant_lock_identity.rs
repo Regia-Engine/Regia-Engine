@@ -379,14 +379,28 @@ fn motion_matching_foot_locker_is_bit_identical() {
 /// aarch64 macOS computes other bits from the same code (cross-arch identity is not claimed, above), so it
 /// has its own value, recorded on the Apple M5 (ADR-8784). Every other
 /// target keeps the x86_64 value.
+///
+/// One value per math path (ADR-5176): glam's scalar path (`cross-platform-determinism`) first, then its
+/// SIMD path. Both are for the behavior of ADR-8721 and ADR-8801.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-const PLANTER_DIGEST: u64 = 0xad30_ad86_0e15_c79d;
+const PLANTER_DIGEST: u64 = if cfg!(feature = "cross-platform-determinism") {
+    0x8337_3131_d706_6add
+} else {
+    0xad30_ad86_0e15_c79d
+};
 /// The aarch64 macOS digest for the same stance and release behavior (ADR-8721, ADR-8784, ADR-8801).
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const PLANTER_DIGEST: u64 = 0xa579_23eb_da18_5f66;
 /// Recorded before the refactor (x86_64 Linux; every target but aarch64 macOS).
+///
+/// One value per math path (ADR-5176): glam's scalar path (`cross-platform-determinism`) first, then its
+/// SIMD path. Each is what the crowd gave before the refactor.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-const CROWD_DIGEST: u64 = 0xa68f_b2d9_a1db_7476;
+const CROWD_DIGEST: u64 = if cfg!(feature = "cross-platform-determinism") {
+    0xf504_e8eb_e053_063d
+} else {
+    0xa68f_b2d9_a1db_7476
+};
 /// The aarch64 macOS crowd digest, recorded on the Apple M5 (ADR-8784); the locked-foot count is the
 /// same on both.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

@@ -21,9 +21,11 @@
 //! (`audio.session` with `simulate_interruption`) to test a game's handling on a desktop. Only iOS
 //! talks to `AVAudioSession`; elsewhere the category is recorded and reported, not applied.
 
-use std::sync::Mutex;
+use std::sync::LazyLock;
 
 use regia_app::prelude::*;
+
+use crate::rt_handoff::{SpscRing, TrySlot};
 
 /// Error code of an unknown `[platforms.ios] audio_session` value (spec 140 § 5.1).
 pub const MANIFEST_IOS_AUDIO_SESSION: &str = "manifest_ios_audio_session";
@@ -271,30 +273,57 @@ impl AudioSession {
     }
 }
 
+/// One observer and its frame consumer share both the pending events and the overflow ring.
+struct InterruptionQueue {
+    pending: TrySlot<Vec<AudioInterruption>>,
+    overflow: SpscRing<AudioInterruption>,
+}
+
+impl InterruptionQueue {
+    fn new() -> Self {
+        Self {
+            pending: TrySlot::new(Vec::new()),
+            overflow: SpscRing::new(64),
+        }
+    }
+
+    fn push(&self, event: AudioInterruption) {
+        if self.pending.try_with(|events| events.push(event)).is_none() {
+            let _ = self.overflow.try_push(event);
+        }
+    }
+
+    fn take(&self) -> Vec<AudioInterruption> {
+        let mut events = self.pending.with(std::mem::take);
+        while let Some(event) = self.overflow.try_pop() {
+            events.push(event);
+        }
+        events
+    }
+}
+
 /// Interruptions the OS observer delivered on its own thread, waiting for the next frame.
-static OS_INTERRUPTIONS: Mutex<Vec<AudioInterruption>> = Mutex::new(Vec::new());
+static OS_INTERRUPTIONS: LazyLock<InterruptionQueue> = LazyLock::new(InterruptionQueue::new);
+
+/// Locks the interruption queue once and builds the overflow ring, off the audio callback.
+pub(crate) fn warm_os_interruptions() {
+    LazyLock::force(&OS_INTERRUPTIONS);
+}
 
 /// Queues an interruption from an OS observer, from any thread; the next frame's
 /// [`audio_session_update`] applies it. The iOS observer calls it; a host with its own platform
 /// layer may too.
+///
+/// The observer try-locks. A busy queue goes onto the overflow ring and counts a miss, so the
+/// observer does not wait.
 pub fn queue_os_interruption(event: AudioInterruption) {
-    OS_INTERRUPTIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(event);
-}
-
-fn take_os_interruptions() -> Vec<AudioInterruption> {
-    std::mem::take(
-        &mut *OS_INTERRUPTIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    )
+    OS_INTERRUPTIONS.push(event);
 }
 
 /// Applies the session's category to the OS and starts observing interruptions (iOS; a no-op
 /// that records nothing elsewhere). Called by `AudioPlugin` before the output opens.
 pub(crate) fn configure(session: &mut AudioSession) {
+    warm_os_interruptions();
     #[cfg(target_os = "ios")]
     {
         let outcome = apple::apply_category(session.category());
@@ -386,7 +415,7 @@ fn apply_queued(
     app_suspended: bool,
     held: bool,
 ) {
-    let os = take_os_interruptions();
+    let os = OS_INTERRUPTIONS.take();
     if os.is_empty() && session.pending.is_empty() {
         return;
     }
@@ -793,5 +822,50 @@ mod tests {
         assert!(!session.interrupted() && session.active(), "{session:?}");
         assert_eq!(session.restarts(), 1);
         assert!(!suspended(&app), "ended: output re-opened");
+    }
+
+    #[test]
+    fn queue_returns_while_the_interruption_mutex_is_held() {
+        // Every app update drains the process queue. Give this observer its own consumer.
+        let queue = InterruptionQueue::new();
+        let guard = queue.pending.lock();
+        let before = crate::rt_handoff::rt_stats();
+        queue.push(Began);
+        let after = crate::rt_handoff::rt_stats();
+        assert!(after.misses > before.misses);
+        assert!(after.fades > before.fades);
+        drop(guard);
+        let pending = queue.take();
+        assert!(pending.contains(&Began));
+        assert_eq!(pending.len(), 1);
+        assert!(queue.take().is_empty());
+    }
+
+    #[test]
+    fn queue_returns_while_another_thread_holds_the_interruption_mutex() {
+        let queue = std::sync::Arc::new(InterruptionQueue::new());
+        let holder_queue = std::sync::Arc::clone(&queue);
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_holder = std::sync::Arc::clone(&entered);
+        let release_holder = std::sync::Arc::clone(&release);
+        let holder = std::thread::spawn(move || {
+            let guard = holder_queue.pending.lock();
+            entered_holder.store(true, std::sync::atomic::Ordering::Release);
+            while !release_holder.load(std::sync::atomic::Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            drop(guard);
+        });
+        while !entered.load(std::sync::atomic::Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        queue.push(Ended { should_resume: true });
+        release.store(true, std::sync::atomic::Ordering::Release);
+        holder.join().expect("holder thread");
+        let pending = queue.take();
+        assert!(pending.contains(&Ended { should_resume: true }));
+        assert_eq!(pending.len(), 1);
+        assert!(queue.take().is_empty());
     }
 }

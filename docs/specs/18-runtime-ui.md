@@ -55,6 +55,12 @@ Game-facing UI (HUDs, menus, inventories, touch controls). The editor uses egui 
   testing honors both. A layer is cut to what its list can show. No layer for opacity 1, a single primitive, an
   empty subtree or a rounded clip with square corners; past `UiLayerBudget` a group draws non-isolated
   (`ui_group_layer_budget`).
+- Effect images fit the device (ADR-16019): a group layer larger than the device's largest texture side is drawn at a
+  reduced scale (the smallest eighth that fits) and stretched back by its composite, so a soft shadow's radius shrinks
+  in texels with the rest; `LayerStats.reduced` counts them. A world panel follows the same rule, and an image over the
+  limit starts at the first mip that fits.
+- Icons drawn at 64 physical px or less from a larger drawing use a copy averaged by covered area to exactly that size,
+  in linear light on alpha-weighted color, drawn 1:1 (ADR-16019); larger ones use the page's mips.
 
 ## 4. Interaction
 - Pointer: mouse + multi-touch hit testing on `ComputedNode` (respecting clip + `Interactable`
@@ -147,6 +153,11 @@ Game-facing UI (HUDs, menus, inventories, touch controls). The editor uses egui 
 - Agent: `ui.a11y_tree`, `ui.a11y_announce`, `ui.a11y_act`, `ui.a11y_platform_tree`, `ui.a11y_platform_connect`,
   `ui.a11y_platform_action`, `ui.a11y_audit` (ADR-3025) (book `agents/ui-a11y.md`, `agents/ui-a11y-platform.md`,
   `agents/ui-a11y-audit.md`).
+- OS settings (ADR-16831): `regia_platform::OsAccessibility` holds the OS high contrast, text size and reduced motion
+  (`None` = not reported), fed by `OsAccessibilityWatcher` per platform behind `platform/<os>.rs`. The UI combines them
+  with the player's `UiAccessibility` while `FollowOsAccessibility` (`GameSettings.accessibility.follow_os`) is on:
+  either switch turns contrast or reduced motion on, the text sizes multiply. A change reported before a frame applies
+  in that frame. Agent: `ui.os_accessibility` (book `agents/ui-os-accessibility.md`).
 
 ### Status (ADR-5615, conformance audit 2026-11-10)
 

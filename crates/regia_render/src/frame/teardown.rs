@@ -85,9 +85,11 @@ impl FrameRenderer {
                 fsr3_pass,
                 vendor_upscaler,
                 sun_pages,
+                extra_pages,
                 atlas_tiles,
                 emissive_cache,
                 ddgi,
+                canopy_medium,
                 highend,
                 shared_draw,
                 gizmo_renderer,
@@ -120,50 +122,62 @@ impl FrameRenderer {
             part("material graph workers", &mut parts);
             drop(finish_workers);
             part("encode workers", &mut parts);
-            drop(shared_draw);
-            part("shared pass draw (terrain)", &mut parts);
-            drop(objects);
-            part("objects", &mut parts);
-            drop(meshes);
-            part("meshes", &mut parts);
-            drop(materials);
-            part("materials", &mut parts);
-            drop(shared_textures);
-            part("shared textures", &mut parts);
-            drop((texture_views, texture_view_handles));
-            part("texture views", &mut parts);
-            drop((targets, texture_targets, transients, keyed_transients));
-            part("render targets", &mut parts);
-            drop((post, lens));
-            part("post chain", &mut parts);
-            drop(outdoor);
-            part("sky and atmosphere", &mut parts);
-            drop((culler, visbuffer));
-            part("culler and visibility buffer", &mut parts);
-            drop((ssao_pass, contact_pass, sun_trace));
-            part("ssao and contact shadows", &mut parts);
-            drop((taau_pass, tsr_pass, fsr3_pass, vendor_upscaler));
-            part("temporal upscalers", &mut parts);
-            drop((sun_pages, atlas_tiles, csm, atlas, translucent_maps));
-            part("shadow maps", &mut parts);
-            drop((emissive_cache, ddgi, gi_field, probe_atlas, ibl));
-            part("gi and probes", &mut parts);
-            drop(highend);
-            part("high-end passes", &mut parts);
-            drop((
-                gizmo_renderer,
-                scalar_pass,
-                glass_gpu,
-                decal_receiver,
-                translucent,
-            ));
-            part("gizmos, glass, decals, translucent layers", &mut parts);
-            drop((belt, stream_frame, gpu_timer));
-            part("staging and timers", &mut parts);
-            drop((view_bgs, cluster_bg, graph_layouts));
-            part("bind groups", &mut parts);
-            drop(pipes);
-            part("pipelines", &mut parts);
+            {
+                // Bind groups and pipelines name buffers and textures. Destroying those
+                // allocations first makes the driver wait on memory that is still referenced
+                // (ADR-16433). The groups go before the pipelines, and both go before the
+                // allocations.
+                let _stage = regia_platform::GpuStageTimer::enter(regia_platform::GPU_STAGE_PIPELINES);
+                drop((view_bgs, cluster_bg, graph_layouts));
+                part("bind groups", &mut parts);
+                drop(pipes);
+                part("pipelines", &mut parts);
+                drop(_stage);
+            }
+            {
+                let _stage = regia_platform::GpuStageTimer::enter(regia_platform::GPU_STAGE_BUFFERS);
+                drop(shared_draw);
+                part("shared pass draw (terrain)", &mut parts);
+                drop(objects);
+                part("objects", &mut parts);
+                drop(meshes);
+                part("meshes", &mut parts);
+                drop(materials);
+                part("materials", &mut parts);
+                drop(shared_textures);
+                part("shared textures", &mut parts);
+                drop((texture_views, texture_view_handles));
+                part("texture views", &mut parts);
+                drop((targets, texture_targets, transients, keyed_transients));
+                part("render targets", &mut parts);
+                drop((post, lens));
+                part("post chain", &mut parts);
+                drop((outdoor, canopy_medium));
+                part("sky and atmosphere", &mut parts);
+                drop((culler, visbuffer));
+                part("culler and visibility buffer", &mut parts);
+                drop((ssao_pass, contact_pass, sun_trace));
+                part("ssao and contact shadows", &mut parts);
+                drop((taau_pass, tsr_pass, fsr3_pass, vendor_upscaler));
+                part("temporal upscalers", &mut parts);
+                drop((sun_pages, extra_pages, atlas_tiles, csm, atlas, translucent_maps));
+                part("shadow maps", &mut parts);
+                drop((emissive_cache, ddgi, gi_field, probe_atlas, ibl));
+                part("gi and probes", &mut parts);
+                drop(highend);
+                part("high-end passes", &mut parts);
+                drop((
+                    gizmo_renderer,
+                    scalar_pass,
+                    glass_gpu,
+                    decal_receiver,
+                    translucent,
+                ));
+                part("gizmos, glass, decals, translucent layers", &mut parts);
+                drop((belt, stream_frame, gpu_timer));
+                part("staging and timers", &mut parts);
+                drop(_stage);
+            }
             // Everything not named drops at the end of this block.
         }
         part("rest", &mut parts);

@@ -25,6 +25,7 @@ use crate::ground::{GroundLattice, vertex_m};
 use crate::query::SurfaceKind;
 use crate::query_index::sub;
 use crate::query_seg_index::{misses, plain_count};
+use crate::voxel_domains::Domains;
 use crate::{TriRef, WorldGeom};
 use regia_detsim::float::{det_clamp, det_max, det_min};
 
@@ -70,10 +71,12 @@ impl FaceMask {
     pub const WALL: Self = Self(8);
     /// Blocker plugs.
     pub const BLOCKER: Self = Self(16);
+    /// Voxel volumes, floors and walls alike.
+    pub const VOXEL: Self = Self(32);
     /// Every solid face.
-    pub const SOLID: Self = Self(31);
-    /// Walls, roofs and blockers.
-    pub const NO_FLOORS: Self = Self(28);
+    pub const SOLID: Self = Self(63);
+    /// Walls, roofs, blockers and voxels.
+    pub const NO_FLOORS: Self = Self(60);
     fn contains(self, kind: SurfaceKind) -> bool {
         let bit = match kind {
             SurfaceKind::Ground => 1,
@@ -81,6 +84,7 @@ impl FaceMask {
             SurfaceKind::Roof => 4,
             SurfaceKind::Wall => 8,
             SurfaceKind::Blocker => 16,
+            SurfaceKind::Voxel => 32,
         };
         self.0 & bit != 0
     }
@@ -94,11 +98,12 @@ pub struct SegmentHit {
     pub point: [f32; 3],
     /// Surface class.
     pub kind: SurfaceKind,
-    /// Canonical reference, absent for ground.
+    /// Canonical reference, absent for ground and voxels.
     pub tri: Option<TriRef>,
 }
 impl WorldGeom {
-    /// First solid intersection. Equal fractions prefer ground, then the lowest TriRef.
+    /// First solid intersection. Equal fractions prefer ground, then the lowest TriRef, then voxels. Inside a voxel
+    /// domain the ground is not tested and a start in solid voxels is a hit at 0 (spec 122 § 11.3).
     #[must_use]
     pub fn segment(
         &self,
@@ -162,7 +167,7 @@ impl WorldGeom {
         if !d.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let ray = Ray::new(from, d)?;
+        let ray = Ray::new(from, d, &self.domains)?;
         let mut best = None;
         for grid in [&self.query_index().columns, &self.query_index().walls] {
             grid_walk(grid.cell, grid.bounds(), from, d, |cell| {
@@ -192,6 +197,10 @@ impl WorldGeom {
                 Walk::FULL,
             );
         }
+        #[cfg(feature = "d2_voxels")]
+        if mask.contains(SurfaceKind::Voxel) {
+            self.voxel_segment(state, from, to, d, &mut best);
+        }
         best
     }
     fn segment_inner(
@@ -215,7 +224,7 @@ impl WorldGeom {
             return None;
         }
         // A zero-length segment intersects nothing (the shear has no axis).
-        let ray = Ray::new(from, d)?;
+        let ray = Ray::new(from, d, &self.domains)?;
         let seg = self.seg_index();
         let blockers = state.any_blocker_active();
         let mut best = None;
@@ -300,6 +309,10 @@ impl WorldGeom {
                 walk,
             );
         }
+        #[cfg(feature = "d2_voxels")]
+        if mask.contains(SurfaceKind::Voxel) {
+            self.voxel_segment(state, from, to, d, &mut best);
+        }
         best
     }
     /// Whether every solid surface leaves this segment clear.
@@ -362,7 +375,7 @@ impl WorldGeom {
         &self,
         (level, node): (usize, [u32; 2]),
         span: [f32; 2],
-        (ray, path): (&Ray, &std::cell::OnceCell<Option<GroundPath>>),
+        (ray, path): (&Ray<'_>, &std::cell::OnceCell<Option<GroundPath>>),
         edits: Option<&crate::edit::GroundEdits>,
         best: &mut Option<SegmentHit>,
         walk: Walk,
@@ -508,7 +521,7 @@ impl WorldGeom {
         bounds: [[i32; 2]; 2],
         start: [i32; 2],
         span: [f32; 2],
-        ray: &Ray,
+        ray: &Ray<'_>,
         best: &mut Option<SegmentHit>,
         walk: Walk,
     ) {
@@ -595,7 +608,7 @@ impl WorldGeom {
                     );
                     for tri in tris {
                         if let Some(t) = ray.hit(tri) {
-                            keep(best, t, from, d, SurfaceKind::Ground, None);
+                            ray.keep_ground(best, t);
                         }
                     }
                 }
@@ -603,7 +616,7 @@ impl WorldGeom {
                 // Never taken on a plain tile; the general read keeps the answer if it were.
                 for (tri, cut) in tris {
                     if !cut && let Some(t) = ray.hit(tri) {
-                        keep(best, t, from, d, SurfaceKind::Ground, None);
+                        ray.keep_ground(best, t);
                     }
                 }
             }
@@ -671,7 +684,7 @@ fn keep(
 /// in winding order, and the three shear constants. The same expressions, in the same order, as
 /// computing them per triangle, so the same bits (ADR-8815).
 #[derive(Clone, Copy, Debug)]
-struct Ray {
+struct Ray<'a> {
     from: [f32; 3],
     d: [f32; 3],
     k: [usize; 3],
@@ -679,10 +692,12 @@ struct Ray {
     /// [`PRUNE_MARGIN_M`] of horizontal travel as a span of `t`; infinite for a segment with no
     /// horizontal travel (it stays in one cell: all of it).
     slack: f32,
+    /// Where the ground is not solid.
+    domains: &'a Domains,
 }
-impl Ray {
+impl<'a> Ray<'a> {
     /// `None` for a zero-length segment, which intersects nothing.
-    fn new(from: [f32; 3], d: [f32; 3]) -> Option<Self> {
+    fn new(from: [f32; 3], d: [f32; 3], domains: &'a Domains) -> Option<Self> {
         let mut kz = 0;
         for axis in 1..3 {
             if d[axis].abs() > d[kz].abs() {
@@ -708,7 +723,16 @@ impl Ray {
             } else {
                 f32::INFINITY
             },
+            domains,
         })
+    }
+    /// [`keep`] of a ground hit, unless it lies in a voxel domain (spec 122 § 11.3).
+    #[inline]
+    fn keep_ground(&self, best: &mut Option<SegmentHit>, t: f32) {
+        let (from, d) = (self.from, self.d);
+        if !self.domains.holds(from[0] + d[0] * t, from[2] + d[2] * t) {
+            keep(best, t, from, d, SurfaceKind::Ground, None);
+        }
     }
     // C2: ray-dependent shear followed by three antisymmetric edge tests (Woop et al. 2013).
     // All neighboring triangles transform a shared vertex identically. No triangle-dependent u+v
@@ -738,7 +762,7 @@ impl Ray {
 }
 #[cfg(any(test, feature = "stats"))]
 fn intersect(v: [[f32; 3]; 3], from: [f32; 3], d: [f32; 3]) -> Option<f32> {
-    Ray::new(from, d)?.hit(v)
+    Ray::new(from, d, &Domains::default())?.hit(v)
 }
 
 fn clip(lo: [f32; 2], hi: [f32; 2], from: [f32; 3], d: [f32; 3]) -> Option<(f32, f32)> {
@@ -764,7 +788,7 @@ fn clip(lo: [f32; 2], hi: [f32; 2], from: [f32; 3], d: [f32; 3]) -> Option<(f32,
 /// The box of the segment between `t_in` and `t_out` (a cell crossing of the walk), each widened
 /// by the slack and kept inside the segment, grown by `PRUNE_MARGIN_M` and one millimetre: metres
 /// `[min, max]` per axis.
-fn segment_window(ray: &Ray, t_in: f32, t_out: f32) -> [[f32; 3]; 2] {
+fn segment_window(ray: &Ray<'_>, t_in: f32, t_out: f32) -> [[f32; 3]; 2] {
     let t0 = det_max(det_min(t_in, t_out) - ray.slack, 0.0);
     let t1 = det_min(det_max(t_in, t_out) + ray.slack, 1.0);
     let a = [0, 1, 2].map(|k| ray.from[k] + ray.d[k] * t0);
@@ -897,7 +921,7 @@ fn walk_cells(
 fn ground_cells(
     ground: &GroundLattice<'_>,
     bounds: [[i32; 2]; 2],
-    ray: &Ray,
+    ray: &Ray<'_>,
     best: &mut Option<SegmentHit>,
     walk: Walk,
 ) {
@@ -928,7 +952,7 @@ fn ground_cells(
             if let Some(tris) = ground.cell_triangles(cell[0] as u32, cell[1] as u32) {
                 for (tri, cut) in tris {
                     if !cut && let Some(t) = ray.hit(tri) {
-                        keep(best, t, from, d, SurfaceKind::Ground, None);
+                        ray.keep_ground(best, t);
                     }
                 }
             }
@@ -947,7 +971,7 @@ fn ground_cells_from(
     bounds: [[i32; 2]; 2],
     start: [i32; 2],
     exit: f32,
-    ray: &Ray,
+    ray: &Ray<'_>,
     best: &mut Option<SegmentHit>,
     walk: Walk,
 ) {
@@ -965,7 +989,7 @@ fn ground_cells_from(
             if let Some(tris) = ground.cell_triangles(cell[0] as u32, cell[1] as u32) {
                 for (tri, cut) in tris {
                     if !cut && let Some(t) = ray.hit(tri) {
-                        keep(best, t, from, d, SurfaceKind::Ground, None);
+                        ray.keep_ground(best, t);
                     }
                 }
             }
@@ -1034,7 +1058,7 @@ struct GroundPath {
 impl GroundPath {
     /// The single walk's start, as `ground_cells` computes it over the whole lattice; `None`
     /// when that walk visits no cell.
-    fn new(geom: &WorldGeom, ray: &Ray) -> Option<Self> {
+    fn new(geom: &WorldGeom, ray: &Ray<'_>) -> Option<Self> {
         let l = &geom.cooked().lattice;
         let cells = l.cells() as i32;
         let (from, d) = (ray.from, ray.d);
@@ -1570,7 +1594,7 @@ mod tests {
         let per = l.tiles_per_side() as i32;
         let (mut checked, mut some) = (0u32, 0u32);
         for (k, (from, to)) in seam_rays(&geom).into_iter().enumerate() {
-            let Some(ray) = Ray::new(from, sub(to, from)) else {
+            let Some(ray) = Ray::new(from, sub(to, from), &geom.domains) else {
                 continue;
             };
             let Some(path) = GroundPath::new(&geom, &ray) else {

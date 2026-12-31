@@ -218,6 +218,8 @@ const RIPPLE_CELL_M: f32 = 0.4;
 const RIPPLE_WAVELENGTH_M: f32 = 0.06;
 /// A ring's height (m), which sets the slope of its normal.
 const RIPPLE_HEIGHT_M: f32 = 0.0012;
+/// How far (in the normal's Y) a bump may lift the snow cover above the shape's own.
+const BUMP_REST: f32 = 0.5;
 
 /// The ripple's height gradient on X and Z at a world point, at `clock_s` under a rain share
 /// `rate`. Two offset grids of 0.4 m cells, four cells each, one expanding ring per active cell.
@@ -303,7 +305,9 @@ pub fn apply_surface_weather(
     // Snow, decided first: it suppresses the puddles under it.
     let cover = (weather.snow_cover * x * response.snow).clamp(0.0, 1.0);
     let lumps = value_noise([input.position[0] / 0.7, input.position[2] / 0.7]) - 0.5;
-    let snow = cover * smoothstep(0.5, 0.85, n_geo[1] + 0.15 * lumps);
+    // The shape bounds what a bump may hold: a bump on a vertical wall is not a ledge.
+    let rest = input.normal[1].min(n_geo[1] + BUMP_REST);
+    let snow = cover * smoothstep(0.5, 0.85, rest + 0.15 * lumps);
     // Puddles: flat ground only, the lowest spots of the key first, at most about 60 % of it.
     if response.puddles && n_geo[1] > 0.97 {
         let threshold = 1.0 - 0.6 * (weather.puddles * x).clamp(0.0, 1.0);
@@ -610,6 +614,28 @@ mod tests {
         let filmed = apply_surface_weather(metal, &derived, &wet, 1.0);
         assert_eq!(filmed.albedo, metal.albedo);
         assert!(filmed.roughness < 0.2, "{}", filmed.roughness);
+    }
+
+    /// The metal plate in the forward and visibility tests has no pores and a smooth geometric normal.
+    #[test]
+    fn metal_film_changes_roughness_without_darkening_the_plate() {
+        let plate = SurfaceSample {
+            albedo: [0.7; 3],
+            roughness: 0.5,
+            metallic: 1.0,
+            normal: [0.0, 1.0, 0.0],
+            ..concrete()
+        };
+        let response = resolved(&plate, &WeatherResponse::DEFAULT);
+        assert_eq!(response.porosity, 0.0);
+        for (wetness, expected) in [(0.0, 0.5), (0.5, 0.311), (1.0, 0.122)] {
+            let rain = weather(wetness, 0.0, 0.0, 0.0);
+            let wet = apply_surface_weather(plate, &response, &rain, 1.0);
+            assert_eq!(wet.albedo, plate.albedo);
+            assert_eq!(wet.metallic, plate.metallic);
+            assert_eq!(wet.normal, plate.normal);
+            assert!((wet.roughness - expected).abs() < 1.0e-6, "{wetness}: {wet:?}");
+        }
     }
 
     #[test]

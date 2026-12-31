@@ -1030,6 +1030,8 @@ fn tag_level_terrain(world: &mut World, e: Entity, layers: &str) {
         cooked_heightfield: None,
         digest: 0,
         source_mapping: None,
+        source_spacing_z_m: None,
+        source_valid_mask: None,
     });
 }
 

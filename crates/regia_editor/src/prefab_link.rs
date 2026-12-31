@@ -133,7 +133,8 @@ impl EditorCommand for BreakPrefabLink {
 /// prefab-internal entity of it): see the module docs. One undo step.
 ///
 /// # Errors
-/// [`EditError`] `not_found` (no such entity) or `not_prefab_instance`.
+/// [`EditError`] `not_found` (no such entity), `not_prefab_instance`, or `unresolved_override`
+/// when unlinking would discard a field edit to a component stored only as text.
 pub fn break_prefab_link(world: &mut World, entity: Entity) -> Result<BreakLinkReport, EditError> {
     if world.get_entity(entity).is_err() {
         return Err(edit_error(
@@ -161,8 +162,33 @@ pub fn break_prefab_link(world: &mut World, entity: Entity) -> Result<BreakLinkR
             instance: world.get::<PrefabInstance>(*member).cloned(),
         });
     }
+    // An unresolved field patch lives only in the instance record. Removing that record
+    // would silently revert the field to its template value.
+    let mut opaque = std::collections::HashSet::new();
+    for &member in &members {
+        if let Some(raw) = world.get::<regia_scene::spawn::UnregisteredComponents>(member)
+            && let Some(link) = world.get::<PrefabLink>(member)
+        {
+            opaque.extend(raw.0.keys().map(|key| (link.local_id, key.as_str())));
+        }
+    }
+    for instance in removed.iter().filter_map(|item| item.instance.as_ref()) {
+        for edit in &instance.overrides {
+            if !matches!(edit.path.as_str(), "" | ".")
+                && opaque.contains(&(edit.target, edit.component.as_str()))
+            {
+                return Err(edit_error(
+                    "unresolved_override",
+                    format!(
+                        "Cannot break link without losing {} field {}. Load the component type and reopen the level first.",
+                        edit.component, edit.path
+                    ),
+                ));
+            }
+        }
+    }
     let mut command = BreakPrefabLink { removed };
-    command.apply(world);
+    command.apply_or_unwind(world);
     let undo_depth = crate::undo_agent::push_discrete(world, Box::new(command));
     Ok(BreakLinkReport {
         root: root.to_bits(),

@@ -96,7 +96,7 @@ impl Reason {
 }
 
 /// The relay's `platform` for this build: `linux`, `windows` or `macos`. `None` everywhere else
-/// (Android, iOS, the web): log sharing is not offered there.
+/// (FreeBSD, Android, iOS, the web): log sharing is not offered there.
 #[must_use]
 pub fn platform() -> Option<&'static str> {
     if cfg!(target_os = "linux") {

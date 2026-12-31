@@ -627,3 +627,118 @@ fn graph_editors_pop_out_to_os_windows_and_the_layout_remembers_them() {
     let _ = std::fs::remove_dir_all(&config);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn replacing_a_layout_recreates_the_floated_window_at_its_restored_position() {
+    use regia_editor::editor_layout::{LayoutRequest, LayoutRequests};
+    let (mut app, mut shell, ctx, config, root) = os_setup("replace-position");
+    let world = app.world_mut();
+    frames(&mut shell, &ctx, world, 2);
+    call(world, "editor.panel_float", json!({"panel":"content"})).expect("float");
+    let old = frames(&mut shell, &ctx, world, 2).listed();
+    let mut doc = shell.layout();
+    let window = doc
+        .floating
+        .iter_mut()
+        .find(|w| w.tabs.iter().any(|p| p == "content"))
+        .expect("content");
+    window.rect = Some((-600.0, -40.0, 640.0, 420.0));
+    LayoutRequests::push(world, LayoutRequest::Apply(doc));
+    // Inspect the root announcement before a child reports its simulated desktop position.
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, MAIN.size())),
+        viewports: [(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                inner_rect: Some(MAIN),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| shell.ui(ui, world, None));
+    out.textures_delta.clear();
+    let serial = status(world)
+        .window_of(Panel::Content)
+        .expect("content window")
+        .serial;
+    let id = os_windows::viewport_id(serial);
+    let viewport = out.viewport_output.get(&id).expect("restored content window");
+    assert_ne!(id, old[0].0, "replaced surfaces cannot reuse an old OS window");
+    assert_eq!(
+        viewport.builder.position,
+        Some(MAIN.min + egui::vec2(-600.0, -40.0))
+    );
+    assert_eq!(viewport.builder.inner_size, Some(egui::vec2(640.0, 420.0)));
+    out.textures_delta.clear();
+    let _ = std::fs::remove_dir_all(config);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_floated_tab_can_dock_into_another_os_window_through_the_shared_request() {
+    let (mut app, mut shell, ctx, config, root) = os_setup("dock-target");
+    let world = app.world_mut();
+    frames(&mut shell, &ctx, world, 2);
+    for panel in ["content", "inspector"] {
+        call(world, "editor.panel_float", json!({"panel":panel})).expect("float");
+    }
+    frames(&mut shell, &ctx, world, 2);
+    assert_eq!(status(world).windows.len(), 2);
+    call(
+        world,
+        "editor.panel_float",
+        json!({"panel":"content", "dock":true, "target":"inspector"}),
+    )
+    .expect("dock to");
+    frames(&mut shell, &ctx, world, 2);
+    let after = status(world);
+    assert_eq!(after.windows.len(), 1);
+    assert_eq!(after.window_of(Panel::Content), after.window_of(Panel::Inspector));
+    assert!(after.window_of(Panel::Content).is_some());
+    call(
+        world,
+        "editor.panel_float",
+        json!({"panel":"content", "dock":true, "target":"viewport"}),
+    )
+    .expect("dock back");
+    frames(&mut shell, &ctx, world, 2);
+    assert!(status(world).window_of(Panel::Content).is_none());
+    assert!(
+        world.resource::<regia_editor::command::UndoStack>().undo_depth() == 0,
+        "layout operations do not edit the document"
+    );
+    let _ = std::fs::remove_dir_all(config);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn invalid_dock_targets_leave_the_layout_and_request_queue_unchanged() {
+    let (mut app, mut shell, ctx, config, root) = os_setup("invalid-dock-target");
+    let world = app.world_mut();
+    frames(&mut shell, &ctx, world, 2);
+    let before = shell.layout();
+    for params in [
+        json!({"panel":"content", "target":"inspector"}),
+        json!({"panel":"content", "dock":true, "target":"content"}),
+        json!({"panel":"content", "dock":true, "target":42}),
+        json!({"panel":"content", "dock":true, "target":"unknown"}),
+    ] {
+        assert_eq!(
+            call(world, "editor.panel_float", params).expect_err("invalid target"),
+            "dock_target_invalid"
+        );
+        assert!(
+            world
+                .get_resource::<os_windows::OsWindowRequests>()
+                .is_none_or(|r| r.pending.is_empty())
+        );
+    }
+    frames(&mut shell, &ctx, world, 2);
+    assert_eq!(shell.layout(), before);
+    assert!(world.resource::<regia_editor::command::UndoStack>().undo_depth() == 0);
+    let _ = std::fs::remove_dir_all(config);
+    let _ = std::fs::remove_dir_all(root);
+}

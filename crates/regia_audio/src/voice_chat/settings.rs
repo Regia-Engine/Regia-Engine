@@ -82,8 +82,8 @@ impl Default for VoiceChannel {
     }
 }
 
-/// Noise suppression level (spec § 2.7). `Strong` needs the unbuilt `voice-denoise-rnn` feature
-/// and reports as `Light`.
+/// Noise suppression level (spec § 2.7). `Strong` needs the feature `voice-denoise-rnn`; without
+/// it the chain runs, and reports, `Light`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoiseSuppression {
     /// Off.

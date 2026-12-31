@@ -42,6 +42,97 @@ pub struct GeomTriangle {
     pub material: u16,
 }
 
+/// What two peers of a lockstep match compare about the world geometry before they start: the map and the versions of
+/// every piece of arithmetic an answer or an edit goes through (spec 121 § 5.2, spec 122 § 11.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GeomHandshake {
+    /// [`WorldGeom::content_hash`].
+    pub content_hash: [u8; 32],
+    /// [`crate::QUERY_BITS_VERSION`].
+    pub query_bits: u32,
+    /// `regia_detsim::MATH_BITS_VERSION`.
+    pub math_bits: u32,
+    /// `regia_voxel_core::VOXEL_BITS_VERSION` of a geometry loaded with its voxel field; 0 without one.
+    pub voxel_bits: u32,
+}
+
+/// Why two peers' [`GeomHandshake`]s do not match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GeomHandshakeError {
+    /// (`geom_handshake_other_map`) another map, or another cook of it.
+    #[error("the peer has another map")]
+    OtherMap,
+    /// (`geom_handshake_query_bits`) another version of the query code.
+    #[error("the peer's query bits are version {theirs}, ours {ours}")]
+    QueryBits {
+        /// Our version.
+        ours: u32,
+        /// The peer's.
+        theirs: u32,
+    },
+    /// (`geom_handshake_math_bits`) another version of the deterministic math.
+    #[error("the peer's math bits are version {theirs}, ours {ours}")]
+    MathBits {
+        /// Our version.
+        ours: u32,
+        /// The peer's.
+        theirs: u32,
+    },
+    /// (`geom_handshake_voxel_bits`) another version of the voxel arithmetic, or only one side has the field.
+    #[error("the peer's voxel bits are version {theirs}, ours {ours}")]
+    VoxelBits {
+        /// Our version.
+        ours: u32,
+        /// The peer's.
+        theirs: u32,
+    },
+}
+
+impl GeomHandshakeError {
+    /// The stable lowercase code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::OtherMap => "geom_handshake_other_map",
+            Self::QueryBits { .. } => "geom_handshake_query_bits",
+            Self::MathBits { .. } => "geom_handshake_math_bits",
+            Self::VoxelBits { .. } => "geom_handshake_voxel_bits",
+        }
+    }
+}
+
+impl GeomHandshake {
+    /// Whether a peer with `theirs` computes the same answers and the same edits.
+    ///
+    /// # Errors
+    ///
+    /// The first part that differs, in the order map, query bits, math bits, voxel bits.
+    pub fn check(&self, theirs: &GeomHandshake) -> Result<(), GeomHandshakeError> {
+        if self.content_hash != theirs.content_hash {
+            return Err(GeomHandshakeError::OtherMap);
+        }
+        if self.query_bits != theirs.query_bits {
+            return Err(GeomHandshakeError::QueryBits {
+                ours: self.query_bits,
+                theirs: theirs.query_bits,
+            });
+        }
+        if self.math_bits != theirs.math_bits {
+            return Err(GeomHandshakeError::MathBits {
+                ours: self.math_bits,
+                theirs: theirs.math_bits,
+            });
+        }
+        if self.voxel_bits != theirs.voxel_bits {
+            return Err(GeomHandshakeError::VoxelBits {
+                ours: self.voxel_bits,
+                theirs: theirs.voxel_bits,
+            });
+        }
+        Ok(())
+    }
+}
+
 impl GeomTriangle {
     fn from_cooked(origin: [i32; 2], t: &CookedTriangle) -> Self {
         let v = t.v.map(|p| {
@@ -74,13 +165,16 @@ pub struct WorldGeom {
     /// Packed support pages (ADR-10407). A version 3 load copies them. A version 1 or 2 load
     /// builds them with the cook's builder, then hashes the migrated version 3 section.
     pub(crate) pages: crate::pages::PackedPages,
-    #[cfg(feature = "stage_b")]
     pub(crate) query_index: crate::query_index::QueryIndex,
-    #[cfg(feature = "stage_b")]
     pub(crate) height_pyramid: crate::query_pyramid::HeightPyramid,
     /// The segment and disc-push tables (plan row W-11, ADR-8815).
-    #[cfg(feature = "stage_b")]
     pub(crate) seg_index: crate::query_seg_index::SegIndex,
+    /// Where the voxel field is the solid (spec 122 § 11.3): empty unless `voxels` is set.
+    #[cfg(feature = "stage_b")]
+    pub(crate) domains: crate::voxel_domains::Domains,
+    /// The cooked voxel field, when the geometry was loaded with it. Every state starts as a clone.
+    #[cfg(feature = "d2_voxels")]
+    voxels: Option<std::sync::Arc<regia_voxel_core::VoxelField>>,
 }
 
 impl WorldGeom {
@@ -142,28 +236,94 @@ impl WorldGeom {
         // One triangle store: the canonical millimetre tiles. The query index names each triangle
         // as `tile << 16 | local` in `(layer, index)` order (ADR-8246 R7). The f32 form is built
         // per candidate, not kept beside the cooked copy.
-        #[cfg(feature = "stage_b")]
-        let (query_index, seg_index) = {
-            let (triangles, ids) = query_triangles(&cooked)?;
-            let query_index = crate::query_index::QueryIndex::build(&triangles, &ids, &cooked.settings)?;
-            let seg_index = crate::query_seg_index::SegIndex::build(&triangles, &ids, &cooked)?;
-            (query_index, seg_index)
-        };
-        #[cfg(feature = "stage_b")]
+        let (triangles, ids) = query_triangles(&cooked)?;
+        let query_index = crate::query_index::QueryIndex::build(&triangles, &ids, &cooked.settings)?;
+        let seg_index = crate::query_seg_index::SegIndex::build(&triangles, &ids, &cooked)?;
         let height_pyramid = crate::query_pyramid::HeightPyramid::build(&cooked, folds.as_deref());
-        #[cfg(not(feature = "stage_b"))]
-        drop(folds);
         Ok(WorldGeom {
             cooked,
             content_hash,
             pages,
-            #[cfg(feature = "stage_b")]
             query_index,
-            #[cfg(feature = "stage_b")]
             height_pyramid,
-            #[cfg(feature = "stage_b")]
             seg_index,
+            #[cfg(feature = "stage_b")]
+            domains: crate::voxel_domains::Domains::default(),
+            #[cfg(feature = "d2_voxels")]
+            voxels: None,
         })
+    }
+
+    /// [`WorldGeom::from_cooked`] for a map with voxel volumes, with its `<map>.voxfield` (spec 122 § 11.3). Inside a
+    /// volume's domain rectangle the field is then the only solid; outside, every answer is the one without the
+    /// field. A map loaded without its field answers with the cooked ground everywhere.
+    ///
+    /// # Errors
+    ///
+    /// As [`WorldGeom::from_cooked`], also for the bytes of the `.voxfield`, and `geom_voxels_mismatch` for a well
+    /// formed field without the hash and the volumes the canonical section names, or a map without volumes.
+    #[cfg(feature = "d2_voxels")]
+    pub fn from_cooked_with_voxels(geom: &[u8], voxfield: &[u8]) -> Result<WorldGeom, GeomLoadError> {
+        let mut geom = Self::from_cooked(geom)?;
+        let field = match regia_voxel_core::VoxelField::decode(voxfield) {
+            Ok(field) => field,
+            // Well formed, but not the body its own header names.
+            Err(regia_voxel_core::VoxfieldError::HashMismatch) => return Err(GeomLoadError::VoxelsMismatch),
+            Err(regia_voxel_core::VoxfieldError::NewerVersion(found)) => {
+                return Err(GeomLoadError::NewerVersion {
+                    found,
+                    supported: regia_voxel_core::VOXFIELD_VERSION,
+                });
+            }
+            Err(error) => return Err(GeomLoadError::Corrupt(error.to_string())),
+        };
+        let cooked = &geom.cooked.voxels;
+        let hash = field.field_hash();
+        let same_volumes = cooked.iter().map(|v| &v.spec).eq(field.volumes().iter());
+        if cooked.is_empty() || !same_volumes || cooked.iter().any(|v| v.field_hash != hash) {
+            return Err(GeomLoadError::VoxelsMismatch);
+        }
+        // A voxel crossing takes its id from the range above every `tile << 16 | local`.
+        if geom.cooked.tiles.len() >= usize::from(u16::MAX) {
+            return Err(GeomLoadError::Corrupt(
+                "too many tiles for a map with voxel volumes".into(),
+            ));
+        }
+        geom.domains = crate::voxel_domains::Domains::of(&geom.cooked);
+        geom.voxels = Some(std::sync::Arc::new(field));
+        Ok(geom)
+    }
+
+    /// The cooked voxel field, when the geometry was loaded with it.
+    #[cfg(feature = "d2_voxels")]
+    #[must_use]
+    pub fn voxels(&self) -> Option<&regia_voxel_core::VoxelField> {
+        self.voxels.as_deref()
+    }
+
+    /// The shared handle of [`WorldGeom::voxels`].
+    #[cfg(feature = "d2_voxels")]
+    pub(crate) fn voxels_shared(&self) -> Option<&std::sync::Arc<regia_voxel_core::VoxelField>> {
+        self.voxels.as_ref()
+    }
+
+    /// What two peers compare before a match (spec 122 § 11.4).
+    #[must_use]
+    pub fn handshake(&self) -> GeomHandshake {
+        #[cfg(feature = "d2_voxels")]
+        let voxel_bits = if self.voxels.is_some() {
+            regia_voxel_core::VOXEL_BITS_VERSION
+        } else {
+            0
+        };
+        #[cfg(not(feature = "d2_voxels"))]
+        let voxel_bits = 0;
+        GeomHandshake {
+            content_hash: self.content_hash,
+            query_bits: crate::QUERY_BITS_VERSION,
+            math_bits: regia_detsim::MATH_BITS_VERSION,
+            voxel_bits,
+        }
     }
 
     /// The BLAKE3 hash of the canonical section's hashed prefix exactly as stored, its version
@@ -259,14 +419,10 @@ impl WorldGeom {
             .map(|t| t.triangles.capacity() * size_of::<CookedTriangle>())
             .sum::<usize>() as u64;
         let runtime = 0u64;
-        #[cfg(feature = "stage_b")]
-        let (index, pyramid, axis) = (
-            (self.query_index.resident_bytes() + self.seg_index.resident_bytes()) as u64,
-            self.height_pyramid.resident_bytes() as u64,
-            0u64,
-        );
-        #[cfg(not(feature = "stage_b"))]
-        let (index, pyramid, axis) = (0, 0, 0);
+        let q = self.query_table_bytes();
+        let index = q.query_index + q.column_directory + q.segment_tables;
+        let pyramid = q.height_pyramid;
+        let axis = 0u64;
         [counts, cooked_tris, runtime, index, pyramid, axis]
     }
 
@@ -278,37 +434,40 @@ impl WorldGeom {
         (self.seg_index.part_bytes(), self.seg_index.wall_reach())
     }
 
-    /// Resident bytes of the geometry and the lattice (for the memory budget and
-    /// `terrain.bake_report`).
+    /// Allocated heap bytes owned by this loaded geometry (canonical lattice, triangles, cut
+    /// bitmaps, sections, portals, zones, plugs, packed support pages, query index, segment tables
+    /// and height pyramid). Reconciles with allocator live bytes for this instance.
+    #[must_use]
+    pub fn heap_bytes(&self) -> u64 {
+        let bytes = self.cooked.heap_bytes() + self.pages.resident_bytes() + self.query_table_bytes().total();
+        #[cfg(feature = "stage_b")]
+        let bytes = bytes + self.domains.heap_bytes();
+        #[cfg(feature = "d2_voxels")]
+        let bytes = bytes + self.voxels.as_ref().map_or(0, |field| field.resident_bytes());
+        bytes
+    }
+
+    /// Resident bytes of the geometry, its metadata and its query structures (struct size plus
+    /// [`WorldGeom::heap_bytes`], for the spec 121 § 11 budget and `terrain.bake_report`).
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
-        use std::mem::size_of;
-        let c = &self.cooked;
-        let tris = c
-            .tiles
-            .iter()
-            .map(|t| t.triangles.capacity() * size_of::<CookedTriangle>())
-            .sum::<usize>();
-        let counts: usize = c
-            .ground_counts
-            .iter()
-            .map(|b| b.capacity() * size_of::<u16>())
-            .sum();
-        let overrides = (c.hanging_overrides.capacity() + c.ring_pins.capacity())
-            * size_of::<crate::cooked::VertexHeightMm>();
-        let cuts: usize = c
-            .cut_bitmaps
-            .iter()
-            .map(|b| b.bits.capacity() * size_of::<u64>())
-            .sum();
-        let bytes = (size_of::<Self>() + tris + counts + overrides + cuts + c.tile_levels.capacity()) as u64
-            + self.pages.heap_bytes();
-        #[cfg(feature = "stage_b")]
-        let bytes = bytes
-            + self.query_index.resident_bytes() as u64
-            + self.seg_index.resident_bytes() as u64
-            + self.height_pyramid.resident_bytes() as u64;
-        bytes
+        std::mem::size_of::<Self>() as u64 + self.heap_bytes()
+    }
+
+    /// Total resident bytes across a set of geometry references, counting each distinct
+    /// [`WorldGeom`] instance once so shared handles (such as cloned `Arc<WorldGeom>`) are not
+    /// double-counted.
+    #[must_use]
+    pub fn shared_resident_bytes<'a>(geoms: impl IntoIterator<Item = &'a WorldGeom>) -> u64 {
+        let mut seen: Vec<&'a WorldGeom> = Vec::new();
+        let mut total = 0u64;
+        for geom in geoms {
+            if !seen.iter().any(|&other| std::ptr::eq(other, geom)) {
+                seen.push(geom);
+                total = total.saturating_add(geom.resident_bytes());
+            }
+        }
+        total
     }
 }
 
@@ -357,35 +516,33 @@ impl regia_phys_core::geom::tri_index::TriIndex for WorldGeom {
         {
             return;
         }
-        #[cfg(feature = "stage_b")]
-        {
-            let cell = self.query_index.columns.cell;
-            if cell > 0.0 && lo[0].is_finite() && hi[0].is_finite() && lo[2].is_finite() && hi[2].is_finite()
-            {
-                let x0 = (lo[0] / cell).floor() as i32;
-                let x1 = (hi[0] / cell).floor() as i32;
-                let z0 = (lo[2] / cell).floor() as i32;
-                let z1 = (hi[2] / cell).floor() as i32;
-                let span_x = i64::from(x1) - i64::from(x0) + 1;
-                let span_z = i64::from(z1) - i64::from(z0) + 1;
-                if span_x > 0 && span_z > 0 && span_x * span_z <= 4096 {
-                    for grid in [&self.query_index.columns, &self.query_index.walls] {
-                        for cz in z0..=z1 {
-                            for cx in x0..=x1 {
-                                for &id in grid.cell_at([cx, cz]) {
-                                    let tri = self.tri(id);
-                                    let (t_lo, t_hi) = geom_tri_aabb(tri.v);
-                                    if aabb_overlaps(t_lo, t_hi, lo, hi) {
-                                        out.push(id);
-                                    }
+        let cell = self.query_index.columns.cell;
+        if cell > 0.0 && lo[0].is_finite() && hi[0].is_finite() && lo[2].is_finite() && hi[2].is_finite() {
+            let x0 = (lo[0] / cell).floor() as i32;
+            let x1 = (hi[0] / cell).floor() as i32;
+            let z0 = (lo[2] / cell).floor() as i32;
+            let z1 = (hi[2] / cell).floor() as i32;
+            let span_x = i64::from(x1) - i64::from(x0) + 1;
+            let span_z = i64::from(z1) - i64::from(z0) + 1;
+            // Saturating: at the ends of the `i32` range each side is 2^32 cells and the product leaves
+            // `i64`. Too many cells is the whole-mesh scan below.
+            if span_x > 0 && span_z > 0 && span_x.saturating_mul(span_z) <= 4096 {
+                for grid in [&self.query_index.columns, &self.query_index.walls] {
+                    for cz in z0..=z1 {
+                        for cx in x0..=x1 {
+                            for &id in grid.cell_at([cx, cz]) {
+                                let tri = self.tri(id);
+                                let (t_lo, t_hi) = geom_tri_aabb(tri.v);
+                                if aabb_overlaps(t_lo, t_hi, lo, hi) {
+                                    out.push(id);
                                 }
                             }
                         }
                     }
-                    out.sort_unstable();
-                    out.dedup();
-                    return;
                 }
+                out.sort_unstable();
+                out.dedup();
+                return;
             }
         }
         for (tile_i, tile) in self.cooked.tiles.iter().enumerate() {
@@ -462,7 +619,6 @@ impl regia_phys_core::geom::tri_source::TriangleSource for WorldGeom {
 }
 
 /// Triangles in `TriRef` order and their packed ids, the lists [`QueryIndex`] and [`SegIndex`] share.
-#[cfg(feature = "stage_b")]
 pub(crate) fn query_triangles(
     cooked: &WorldGeomCooked,
 ) -> Result<(Vec<GeomTriangle>, Vec<u32>), GeomLoadError> {
@@ -497,21 +653,66 @@ pub(crate) fn query_triangles(
     Ok((triangles, ids))
 }
 
-/// Bytes of the query index, the segment tables and the height pyramid. `sim_ground_bytes` adds
-/// these so the cook's estimate tracks [`WorldGeom::resident_bytes`] (ADR-10448). The ground
-/// coordinate table is not here: the load does not keep it.
-#[cfg(feature = "stage_b")]
-#[must_use]
-pub(crate) fn stage_b_accounted_bytes(cooked: &WorldGeomCooked) -> u64 {
-    let Ok((triangles, ids)) = query_triangles(cooked) else {
-        return 0;
-    };
-    let index = crate::query_index::QueryIndex::build(&triangles, &ids, &cooked.settings)
-        .map(|index| index.resident_bytes())
-        .unwrap_or(0);
-    let seg = crate::query_seg_index::SegIndex::build(&triangles, &ids, cooked)
-        .map(|index| index.resident_bytes())
-        .unwrap_or(0);
-    let pyramid = crate::query_pyramid::HeightPyramid::build(cooked, None).resident_bytes();
-    (index + seg + pyramid) as u64
+/// Resident bytes of the query tables a load builds beside the cooked section (spec 121 § 11,
+/// ADR-16111). The loaded [`WorldGeom::query_table_bytes`] and the cook's
+/// [`QueryTableBytes::of_cooked`] read the same table sizes through one function, so the sim-ground
+/// estimate counts each table as the run time holds it. The ground-coordinate axis is not a table
+/// here: the load does not keep it (ADR-10448).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryTableBytes {
+    /// The query index: column lists, wall lists and the canonical-rank table.
+    pub query_index: u64,
+    /// The fine column directory and its box table (ADR-8817), held by the query index.
+    pub column_directory: u64,
+    /// The segment and disc-push tables (ADR-8815).
+    pub segment_tables: u64,
+    /// The per-tile height pyramid.
+    pub height_pyramid: u64,
+}
+
+impl QueryTableBytes {
+    /// The sum of the four tables.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.query_index + self.column_directory + self.segment_tables + self.height_pyramid
+    }
+
+    /// The table sizes a load of `cooked` would hold: the same builders on the same triangle
+    /// list, run at cook time. The pyramid is built without the decoder's per-tile folds, which
+    /// change the build's speed but not the tables (`decoder_folds_build_the_same_pyramid`).
+    ///
+    /// # Errors
+    ///
+    /// The error the load returns for the same section when a table does not build.
+    pub fn of_cooked(cooked: &WorldGeomCooked) -> Result<Self, GeomLoadError> {
+        let (triangles, ids) = query_triangles(cooked)?;
+        let index = crate::query_index::QueryIndex::build(&triangles, &ids, &cooked.settings)?;
+        let seg = crate::query_seg_index::SegIndex::build(&triangles, &ids, cooked)?;
+        let pyramid = crate::query_pyramid::HeightPyramid::build(cooked, None);
+        Ok(Self::of_tables(&index, &seg, &pyramid))
+    }
+
+    /// The one size function both sides use.
+    pub(crate) fn of_tables(
+        index: &crate::query_index::QueryIndex,
+        seg: &crate::query_seg_index::SegIndex,
+        pyramid: &crate::query_pyramid::HeightPyramid,
+    ) -> Self {
+        let directory = index.fine.resident_bytes();
+        Self {
+            query_index: (index.resident_bytes() - directory) as u64,
+            column_directory: directory as u64,
+            segment_tables: seg.resident_bytes() as u64,
+            height_pyramid: pyramid.resident_bytes() as u64,
+        }
+    }
+}
+
+impl WorldGeom {
+    /// Resident bytes of the query tables this load holds, table by table. Their
+    /// [`QueryTableBytes::total`] is the query part of [`WorldGeom::resident_bytes`].
+    #[must_use]
+    pub fn query_table_bytes(&self) -> QueryTableBytes {
+        QueryTableBytes::of_tables(&self.query_index, &self.seg_index, &self.height_pyramid)
+    }
 }

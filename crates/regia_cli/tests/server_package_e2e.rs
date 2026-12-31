@@ -420,7 +420,7 @@ fn a_packaged_server_has_the_layout_and_runs() {
     }
     assert!(
         !server_dir.join("deploy/regia-relay.service").exists(),
-        "no relay unit: no relay binary ships"
+        "no relay unit without --with-relay"
     );
     for gone in ["assets/audio", "assets/fonts", "assets/ui", "assets/shaders"] {
         assert!(!server_dir.join(gone).exists(), "{gone} stays out");

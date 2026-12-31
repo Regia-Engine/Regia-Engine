@@ -52,9 +52,10 @@ regia new "Garden Patrol" --template top_down
 The editor's project browser and the `editor.new_project` agent method create the same
 templates except `quick`.
 
-The generated `game/Cargo.toml` depends on the engine by path (the engine checkout your
-`regia` binary runs from), so `cargo` always builds your game against exactly that engine. If you move
-the engine, update the path. [Project structure](user-guide/project-structure.md) describes every
+The generated `game/Cargo.toml` names the engine your `regia` program belongs to, so `cargo` always builds
+your game against exactly that engine. With `regia` built from an engine folder it is a path to that
+folder; if you move the engine, update the path. With a downloaded `regia` it is the public repository at
+that release's `tag`. `regia new --engine-source` picks another one. [Project structure](user-guide/project-structure.md) describes every
 file; the ones you need now are:
 
 - `game/src/lib.rs`: your gameplay, a `Plugin` named `Game`;
@@ -62,6 +63,10 @@ file; the ones you need now are:
   (with `--exit-after-frames N` it quits after N frames, for smoke runs);
 - `Regia.toml`: the project manifest;
 - `assets/levels/main.level.ron`: the startup level the editor opens.
+
+## Write a brief
+
+`regia new` also writes `brief.md` at the project root. It is plain Markdown with suggested headings (Goal, how the player wins and loses, controls, look and sound, platforms, limits, and what is not in this version). Fill those lines in your own words. The editor and a hosted agent read it with `project.brief`. A project that has no `brief.md` still runs; the Agent panel's **Create brief** writes the same headings.
 
 ## 2. Run it
 
@@ -73,9 +78,12 @@ $ regia run
 `regia run` cooks the assets, builds the launcher and starts it (`regia run --dev` also reloads
 assets you save while it runs); `cargo run -p my_game_launcher` builds and runs it without the
 cook. The `<name>_launcher` crate comes with the `blank`, `first_person`, `third_person` and
-`top_down` templates; a `quick` app has none (use plain `cargo build` and `cargo run`), and a
-`net_game` project builds with plain `cargo build` and runs its `<name>_server` and `<name>_client`
-crates as its `README.md` says.
+`top_down` templates; a `quick` app has none (use plain `cargo build` and `cargo run`). A `net-game`
+project builds with plain `cargo build`; there `regia run` starts its `<name>_client` crate, and
+`cargo run -p <name>_server` starts the server it joins, as its `README.md` says.
+
+`regia new` ends with `cargo fetch` in the new project, so later builds work offline
+(`--no-fetch` skips it).
 
 The first build compiles the engine, which takes a few minutes; later builds only compile your
 crates. A window opens. It is empty: the blank `Game` plugin adds no systems, there is no camera
@@ -89,7 +97,8 @@ To see anything you need three things: a camera, something to draw and some ligh
 reads them from components on entities. Add the engine crates the game will use to
 `game/Cargo.toml`, next to the existing `regia` line. The paths below are an example: copy the path
 prefix (everything before `/crates/regia`) from the `regia` line `regia new` wrote, which points at
-your engine folder:
+your engine folder. If that line has `git` and `tag` instead of `path`, use the same `git` and `tag` for
+each engine crate here:
 
 ```toml
 [dependencies]
@@ -187,6 +196,26 @@ A few things to notice:
   [Scenes](user-guide/scenes.md#two-name-components).
 - **Meshes and materials are shared.** `MeshRenderer` holds `Arc`s; the GPU upload is cached by
   the `Arc`'s identity, so a thousand boxes sharing one mesh upload it once.
+
+### Use a model of your own
+
+A glTF file replaces the box with one call. Put it at `assets/models/robot.glb`, add `regia_framework`
+to `game/Cargo.toml` beside the other engine crates (same path prefix), and spawn it in `setup`:
+
+```rust
+use regia::prelude::*;
+use regia_framework::model_spawn::SpawnModelExt;
+use regia_scene::Transform;
+
+fn spawn_robot(mut commands: Commands) {
+    commands.spawn_model("models/robot.glb", Transform::IDENTITY);
+}
+```
+
+`regia run` cooks the file before it starts the game. The call returns the root entity at once; the
+nodes, materials, skins and clips appear under it when the file has been read. A wrong path does not
+stop the game: the root's `ModelStatus` says `Failed` and why.
+[Spawn a model in the game](user-guide/gltf-hierarchy.md#spawn-a-model-in-the-game) has the rest.
 
 ## 4. Make it move
 

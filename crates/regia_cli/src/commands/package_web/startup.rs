@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -210,7 +210,7 @@ pub(super) fn check(stage: &Path, scratch: &Path) -> Result<String> {
 }
 
 fn check_with_browser(browser: &std::ffi::OsStr, stage: &Path, scratch: &Path) -> Result<String> {
-    let version = Command::new(browser)
+    let version = regia_core::program::command_at(browser)
         .arg("--version")
         .output()
         .context("web_browser_missing: provide Chromium via REGIA_HEADLESS_CHROME or chromium on PATH")?;
@@ -225,7 +225,7 @@ fn check_with_browser(browser: &std::ffi::OsStr, stage: &Path, scratch: &Path) -
     let diagnostics = scratch.join("browser-startup.stderr");
     let log =
         std::fs::File::create(&diagnostics).context("web_browser_failed: creating browser diagnostic log")?;
-    let mut child = Command::new(browser)
+    let mut child = regia_core::program::command_at(browser)
         .args([
             "--headless",
             "--no-sandbox",

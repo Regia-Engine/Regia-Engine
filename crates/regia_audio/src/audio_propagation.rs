@@ -4,7 +4,6 @@
 //! positional sound starts. A child module of `audio.rs` so it can reach the mixer's private state
 //! while keeping the hooks in the facade narrow.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use kira::track::TrackHandle;
@@ -15,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{Audio, PlayRequest, play_data_on_track};
 use crate::coupling::{AudioPropagation, InteriorFrame, ListenerContact, ListenerCoupling};
 use crate::error::AudioError;
+use crate::id_hash::IdMap;
 use crate::instance::SoundInstance;
 use crate::medium::{AudioMedium, MAX_CUTOFF_HZ};
 use crate::path::{PathControl, PathData, PathSpec};
@@ -87,21 +87,21 @@ pub(crate) struct PropagationState {
     weight: f32,
     last_contact: ListenerContact,
     interiors: Vec<InteriorFrame>,
-    emitters: HashMap<Entity, AudioPropagation>,
+    emitters: IdMap<Entity, AudioPropagation>,
     /// Generation stamped on each emitter the last time `sync_propagation_emitters` saw it.
     sync_generation: u32,
-    seen: HashMap<Entity, u32>,
-    emitter_ground: HashMap<Entity, Vec<SoundInstanceId>>,
-    paths: HashMap<SoundInstanceId, VoicePath>,
-    solved: HashMap<Entity, Propagation>,
+    seen: IdMap<Entity, u32>,
+    emitter_ground: IdMap<Entity, Vec<SoundInstanceId>>,
+    paths: IdMap<SoundInstanceId, VoicePath>,
+    solved: IdMap<Entity, Propagation>,
     scheduled: Vec<ScheduledRumble>,
     /// Last volume (dB), pan and pitch sent to each live voice. NaN means that component has
     /// not been sent. A still emitter does not repeat a command inside the gate.
-    sent: HashMap<SoundInstanceId, (f32, f32, f32)>,
+    sent: IdMap<SoundInstanceId, (f32, f32, f32)>,
     /// When a host volume and pitch tween (`Audio::set_voice_volume_db`, `set_voice_pitch`)
     /// on each voice ends, in `Audio::now_secs`: until then a path frame retargets that control
     /// over the tween's remaining time instead of the short frame tween.
-    host_tweens: HashMap<SoundInstanceId, (f64, f64)>,
+    host_tweens: IdMap<SoundInstanceId, (f64, f64)>,
     active: Vec<(f64, f32)>,
     continuous: f32,
     /// When the last continuous rumble command stops covering the pad.
@@ -118,15 +118,15 @@ impl Default for PropagationState {
             weight: 1.0,
             last_contact: ListenerContact::Boots,
             interiors: Vec::new(),
-            emitters: HashMap::new(),
+            emitters: IdMap::default(),
             sync_generation: 0,
-            seen: HashMap::new(),
-            emitter_ground: HashMap::new(),
-            paths: HashMap::new(),
-            solved: HashMap::new(),
+            seen: IdMap::default(),
+            emitter_ground: IdMap::default(),
+            paths: IdMap::default(),
+            solved: IdMap::default(),
             scheduled: Vec::new(),
-            sent: HashMap::new(),
-            host_tweens: HashMap::new(),
+            sent: IdMap::default(),
+            host_tweens: IdMap::default(),
             active: Vec::new(),
             continuous: 0.0,
             continuous_until: 0.0,
@@ -173,6 +173,11 @@ pub(super) fn play_wrapped(
         )),
         #[cfg(not(target_arch = "wasm32"))]
         PlayData::Streaming(data) => Ok(SoundInstance::from_streaming(
+            track
+                .play(PathData::new(data, spec))
+                .map_err(crate::sound::play_error)?,
+        )),
+        PlayData::RotorSynth(data) => Ok(SoundInstance::from_rotor(
             track
                 .play(PathData::new(data, spec))
                 .map_err(crate::sound::play_error)?,
@@ -383,6 +388,40 @@ impl Audio {
 
     // ------------------------------------------------------------------ voices
 
+    /// True when no path of a positional play at `position` can be audible, decided before any
+    /// voice, pick or clone is made. Conservative: `false` whenever the solver might still find
+    /// an audible path.
+    ///
+    /// The airborne (or bypass) path is exactly silent when the source is nowhere (non-finite
+    /// distance) or, fully 3D, beyond `max_distance` (the distance curve returns 0 there and
+    /// the spatial gain is `lerp(1, 0, 1) = 0`, the same distance `spatialize` measures). The
+    /// ground path needs ground coupling, range and an ear: either contact coupling weight or
+    /// any interior volume the listener could stand in. `None` propagation is the default,
+    /// which has no ground coupling.
+    pub(super) fn surely_inaudible(
+        &self,
+        position: Vec3,
+        emitter: &AudioEmitter,
+        propagation: Option<&AudioPropagation>,
+    ) -> bool {
+        let listener = self.listener_for(position);
+        let distance = (position - listener.position).length();
+        let blend_full = emitter.spatial_blend.is_nan() || emitter.spatial_blend >= 1.0;
+        let air_silent = !distance.is_finite()
+            || (blend_full && (emitter.max_distance.is_nan() || distance.max(0.0) > emitter.max_distance));
+        if !air_silent {
+            return false;
+        }
+        let Some(propagation) = propagation else {
+            return true;
+        };
+        // Written as positive tests: a NaN weight or range fails them, as it fails the solver's.
+        let weighted = self.propagation.weight > 0.0;
+        let in_range = distance <= propagation.ground_max_distance;
+        let no_ear = !weighted && self.propagation.interiors.is_empty();
+        no_ear || propagation.effective_coupling() <= 0.0 || !in_range
+    }
+
     /// Starts a positional one-shot through the medium: its airborne voice (delayed by `r / c`,
     /// absorbed) and its ground voice (delayed by `r / v`, with coda), each only when audible.
     /// `Ok(None)` when no path reaches the listener (airless, floating).
@@ -390,8 +429,18 @@ impl Audio {
         &mut self,
         request: PlayRequest,
     ) -> Result<Option<SoundInstanceId>, AudioError> {
+        let _span = tracing::trace_span!("audio_start_propagated").entered();
         let mut request = request;
         let position = request.position.unwrap_or(Vec3::ZERO);
+        // A play nothing can hear returns before any clone, bus lookup or solve.
+        let culled = match request.emitter.as_ref() {
+            Some(emitter) => self.surely_inaudible(position, emitter, request.propagation.as_ref()),
+            None => self.surely_inaudible(position, &AudioEmitter::default(), request.propagation.as_ref()),
+        };
+        if culled {
+            self.culled_inaudible += 1;
+            return Ok(None);
+        }
         let emitter = request.emitter.clone().unwrap_or_default();
         let propagation = request.propagation.clone().unwrap_or_default();
         // Resolve and record the bus (params, asset default, else Master) so the voices' booking
@@ -406,7 +455,9 @@ impl Audio {
         // emitters have and a fire-and-forget one-shot does not.
         let mut listener = self.listener_for(position);
         listener.hrtf = false;
+        let solve_span = tracing::trace_span!("audio_start_solve").entered();
         let solved = self.solve_propagation_for(&listener, &frame, &emitter, &propagation, &bus);
+        drop(solve_span);
         let radiated = !self.propagation.coupling.contact.coupled() && self.propagation.weight <= 0.0;
         // A failure on the second path (a full bus track, a stream factory that fails on its
         // second call) must not leave the first path's voice running: roll back everything this
@@ -439,6 +490,7 @@ impl Audio {
                 if request.filter_cutoff_hz.is_some() && child.is_none() && self.buses.contains(&bus) {
                     tracing::warn!(target: "regia_audio", "cue filter track unavailable on `{bus}`, playing unfiltered");
                 }
+                let backend_span = tracing::trace_span!("audio_backend_play").entered();
                 let (instance, filter_track) = match child {
                     Some(mut child) => (play_wrapped(&mut child, data, spec.clone())?, Some(child)),
                     None => {
@@ -449,6 +501,7 @@ impl Audio {
                         (play_wrapped(track, data, spec.clone())?, None)
                     }
                 };
+                drop(backend_span);
                 let logged = self.played_log_mark();
                 let id = self.register_voice(
                     request.asset.clone(),
@@ -599,19 +652,23 @@ impl Audio {
         air_gain: f32,
         micro: Duration,
     ) {
+        let _span = tracing::trace_span!("audio_emitter_paths").entered();
+        let solve_span = tracing::trace_span!("audio_emitter_solve").entered();
         let bus = emitter.bus.as_deref().unwrap_or("World");
         let bus_bypass = self.bus_layout.bypasses_medium(bus);
-        let mut solved = self
-            .propagation
-            .solved
-            .remove(&entity)
-            .unwrap_or_else(Propagation::empty);
-        let owned_settings = self.propagation.emitters.remove(&entity);
-        let default_settings = AudioPropagation::default();
-        let settings = owned_settings.as_ref().unwrap_or(&default_settings);
-        {
-            let scratch = &mut self.ground_name_scratch;
-            let state = &self.propagation;
+        // Solved in place: the context, the settings and the per-emitter result are disjoint
+        // fields of the propagation state.
+        let (airborne, ground) = {
+            let state = &mut self.propagation;
+            let default_settings;
+            let settings = match state.emitters.get(&entity) {
+                Some(settings) => settings,
+                None => {
+                    default_settings = AudioPropagation::default();
+                    &default_settings
+                }
+            };
+            let solved = state.solved.entry(entity).or_insert_with(Propagation::empty);
             let ctx = PropagationContext {
                 medium: &state.medium,
                 listener,
@@ -620,14 +677,19 @@ impl Audio {
                 last_contact: state.last_contact,
                 interiors: &state.interiors,
             };
-            propagate_into(&ctx, frame, emitter, settings, bus_bypass, scratch, &mut solved);
-        }
-        if let Some(settings) = owned_settings {
-            self.propagation.emitters.insert(entity, settings);
-        }
-        let airborne = solved.airborne;
-        let ground = solved.ground;
-        self.propagation.solved.insert(entity, solved);
+            propagate_into(
+                &ctx,
+                frame,
+                emitter,
+                settings,
+                bus_bypass,
+                &mut self.ground_name_scratch,
+                solved,
+            );
+            (solved.airborne, solved.ground)
+        };
+        drop(solve_span);
+        let _push_span = tracing::trace_span!("audio_emitter_push").entered();
         for &id in air_ids {
             self.apply_frame(id, airborne.as_ref(), air_gain, emitter.pitch, micro);
         }
@@ -686,18 +748,37 @@ impl Audio {
         let mut filter_track = self
             .emitter_cue_cutoff(entity, source)
             .and_then(|cutoff| self.buses.add_child_track(bus, super::low_pass_track(cutoff)));
-        let started = asset
-            .play_data_with_gain(&params, handle_gain(ground))
-            .and_then(|data| match filter_track.as_mut() {
-                Some(filter) => play_wrapped(filter, data, spec.clone()),
-                None => {
-                    let track = self
-                        .buses
-                        .track(bus)
-                        .ok_or_else(|| AudioError::UnknownBus(bus.into()))?;
-                    play_wrapped(track, data, spec.clone())
+        let started =
+            match self.rotor_voices.get(&source).cloned() {
+                Some(shared) => {
+                    let rate = self.mixdown().map_or(self.output_sample_rate, |j| j.sample_rate);
+                    let data = PlayData::RotorSynth(crate::rotor_audio::RotorSynthData::new(
+                        shared,
+                        rate,
+                        Duration::ZERO,
+                    ));
+                    match filter_track.as_mut() {
+                        Some(filter) => play_wrapped(filter, data, spec.clone()),
+                        None => self
+                            .buses
+                            .track(bus)
+                            .ok_or_else(|| AudioError::UnknownBus(bus.into()))
+                            .and_then(|track| play_wrapped(track, data, spec.clone())),
+                    }
                 }
-            });
+                None => asset
+                    .play_data_with_gain(&params, handle_gain(ground))
+                    .and_then(|data| match filter_track.as_mut() {
+                        Some(filter) => play_wrapped(filter, data, spec.clone()),
+                        None => {
+                            let track = self
+                                .buses
+                                .track(bus)
+                                .ok_or_else(|| AudioError::UnknownBus(bus.into()))?;
+                            play_wrapped(track, data, spec.clone())
+                        }
+                    }),
+            };
         match started {
             Ok(instance) => {
                 let id = self.register_voice(
@@ -756,7 +837,13 @@ impl Audio {
                 None => path.spec.control.set_post_gain(0.0),
             }
         }
-        let Some(entry) = self.voices.get_mut(id) else {
+        let Self {
+            voices,
+            propagation,
+            now_secs,
+            ..
+        } = self;
+        let Some(entry) = voices.get_mut(id) else {
             return;
         };
         entry.gain = gain;
@@ -770,41 +857,35 @@ impl Audio {
         // default pitch (spec 16 § 2, ADR-5926), times Doppler.
         entry.emitter_pitch = emitter_pitch;
         let pitch = pitch * entry.effective_pitch();
-        let has_instance = entry.instance.is_some();
-        if !has_instance {
+        let Some(instance) = entry.instance.as_mut() else {
             return;
-        }
-        let prev = self
-            .propagation
-            .sent
-            .get(&id)
-            .copied()
-            .unwrap_or((f32::NAN, f32::NAN, f32::NAN));
+        };
+        let unsent = (f32::NAN, f32::NAN, f32::NAN);
+        let prev = propagation.sent.get(&id).copied().unwrap_or(unsent);
         let send_volume = prev.0.is_nan() || (prev.0 - volume_db).abs() > 0.05;
         let send_pan = prev.1.is_nan() || (prev.1 - pan).abs() > 0.001;
         let send_pitch = prev.2.is_nan() || (prev.2 - pitch).abs() > 0.005;
-        let (volume_fade, pitch_fade) = self.host_tween_fades(id, micro);
-        if let Some(instance) = self.voices.get_mut(id).and_then(|entry| entry.instance.as_mut()) {
-            if send_volume {
-                instance.set_volume_db(volume_db, volume_fade);
-            }
-            if send_pan {
-                instance.set_pan(pan, micro);
-            }
-            if send_pitch {
-                instance.set_pitch(pitch, pitch_fade);
-            }
+        let (volume_fade, pitch_fade) = host_tween_fades(&mut propagation.host_tweens, *now_secs, id, micro);
+        if !(send_volume || send_pan || send_pitch) {
+            return;
         }
-        if send_volume || send_pan || send_pitch {
-            self.propagation.sent.insert(
-                id,
-                (
-                    if send_volume { volume_db } else { prev.0 },
-                    if send_pan { pan } else { prev.1 },
-                    if send_pitch { pitch } else { prev.2 },
-                ),
-            );
+        if send_volume {
+            instance.set_volume_db(volume_db, volume_fade);
         }
+        if send_pan {
+            instance.set_pan(pan, micro);
+        }
+        if send_pitch {
+            instance.set_pitch(pitch, pitch_fade);
+        }
+        propagation.sent.insert(
+            id,
+            (
+                if send_volume { volume_db } else { prev.0 },
+                if send_pan { pan } else { prev.1 },
+                if send_pitch { pitch } else { prev.2 },
+            ),
+        );
     }
 
     /// Forgets the volume, pan and pitch last sent to `id`'s handle. Call it whenever a voice gets
@@ -835,27 +916,6 @@ impl Audio {
         } else {
             tween.1 = end;
         }
-    }
-
-    /// The volume and pitch tweens for a path frame on `id`: the rest of a running host tween,
-    /// otherwise `micro`. An ended tween is forgotten.
-    fn host_tween_fades(&mut self, id: SoundInstanceId, micro: Duration) -> (Duration, Duration) {
-        let Some(&(volume_end, pitch_end)) = self.propagation.host_tweens.get(&id) else {
-            return (micro, micro);
-        };
-        let now = self.now_secs;
-        if volume_end <= now && pitch_end <= now {
-            self.propagation.host_tweens.remove(&id);
-            return (micro, micro);
-        }
-        let fade = |end: f64| {
-            if end > now {
-                Duration::from_secs_f64(end - now).max(micro)
-            } else {
-                micro
-            }
-        };
-        (fade(volume_end), fade(pitch_end))
     }
 
     /// Records the values a host setter wrote straight to `id`'s handle, so the next path frame
@@ -1032,6 +1092,31 @@ impl Audio {
         out.sort_by_key(|(_, id)| id.0);
         out
     }
+}
+
+/// The volume and pitch tweens for a path frame on `id`: the rest of a running host tween in
+/// `host_tweens` at `now` (seconds), otherwise `micro`. An ended tween is forgotten.
+fn host_tween_fades(
+    host_tweens: &mut IdMap<SoundInstanceId, (f64, f64)>,
+    now: f64,
+    id: SoundInstanceId,
+    micro: Duration,
+) -> (Duration, Duration) {
+    let Some(&(volume_end, pitch_end)) = host_tweens.get(&id) else {
+        return (micro, micro);
+    };
+    if volume_end <= now && pitch_end <= now {
+        host_tweens.remove(&id);
+        return (micro, micro);
+    }
+    let fade = |end: f64| {
+        if end > now {
+            Duration::from_secs_f64(end - now).max(micro)
+        } else {
+            micro
+        }
+    };
+    (fade(volume_end), fade(pitch_end))
 }
 
 #[cfg(test)]
@@ -1356,14 +1441,18 @@ mod tests {
         let (air, _) = emitter_with_ground_copy(&mut audio);
         let micro = Duration::from_millis(30);
         audio.set_voice_volume_db(air, -30.0, 2.0);
-        let (volume, pitch) = audio.host_tween_fades(air, micro);
+        let (volume, pitch) =
+            host_tween_fades(&mut audio.propagation.host_tweens, audio.now_secs, air, micro);
         assert!((volume.as_secs_f64() - 2.0).abs() < 1e-9, "{volume:?}");
         assert_eq!(pitch, micro);
         audio.tick(0.5);
-        let (volume, _) = audio.host_tween_fades(air, micro);
+        let (volume, _) = host_tween_fades(&mut audio.propagation.host_tweens, audio.now_secs, air, micro);
         assert!((volume.as_secs_f64() - 1.5).abs() < 1e-6, "{volume:?}");
         audio.tick(2.0);
-        assert_eq!(audio.host_tween_fades(air, micro), (micro, micro));
+        assert_eq!(
+            host_tween_fades(&mut audio.propagation.host_tweens, audio.now_secs, air, micro),
+            (micro, micro)
+        );
         assert!(!audio.propagation.host_tweens.contains_key(&air));
     }
 

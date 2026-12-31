@@ -8,8 +8,9 @@
 //! Memory is bounded twice: by a frame count ([`AnimRecorder::capacity`], at most
 //! [`MAX_CAPACITY`]) and by [`BYTE_CAP`] bytes; the oldest frames go first and are counted in
 //! [`AnimRecorder::dropped`]. Every frame's size is counted ([`RecordedFrame::bytes`]), so
-//! [`AnimRecorder::bytes`] is the ring's footprint. Recording follows the play world's frame
-//! counter: a paused session adds nothing. The recorder is view state: it never touches a
+//! [`AnimRecorder::bytes`] is the ring's footprint. Recording follows the play world's simulation
+//! clock when the world has one: a paused or repeated simulation time adds nothing, and a world
+//! with no clock falls back to the frame counter. The recorder is view state: it never touches a
 //! document and is never on the undo stack.
 
 use std::collections::VecDeque;
@@ -35,6 +36,10 @@ pub struct RecordedFrame {
     pub index: u64,
     /// The play world's frame counter when it was recorded, when the world has one.
     pub play_frame: Option<u64>,
+    /// Simulation time in seconds when the frame was recorded, when the world has a clock.
+    /// `None` on frames built with [`Self::new`] and on captures from a world with no clock.
+    /// A new clip keys those frames by this clock instead of the frame counter.
+    pub sim_seconds: Option<f64>,
     /// The animator's entity (bits) in the play world.
     pub entity: u64,
     /// The entity's display name.
@@ -56,6 +61,7 @@ impl RecordedFrame {
         let mut frame = Self {
             index,
             play_frame,
+            sim_seconds: None,
             entity: pie.entity,
             name: pie.name.clone(),
             debug: pie.debug.clone(),
@@ -181,6 +187,7 @@ pub struct AnimRecorder {
     bytes: usize,
     scrub: Option<usize>,
     last_play_frame: Option<u64>,
+    last_sim: Option<f64>,
 }
 
 impl AnimRecorder {
@@ -254,16 +261,23 @@ impl AnimRecorder {
     }
 
     /// Records one frame of the watched animator when recording and the play world has
-    /// advanced since the last one (a paused session records nothing). Returns whether a frame
-    /// was added.
+    /// advanced since the last one. The same frame counter, or a simulation time that has not
+    /// increased (a pause still bumps the frame counter), records nothing. A world with no clock
+    /// keeps the frame-counter rule only. Returns whether a frame was added.
     pub fn capture(&mut self, play: &World, pie: &PieDebug) -> bool {
         if !self.recording {
             return false;
         }
-        let play_frame = play
-            .get_resource::<regia_app::Time>()
-            .map(regia_app::Time::frame_count);
+        let time = play.get_resource::<regia_app::Time>();
+        let play_frame = time.map(regia_app::Time::frame_count);
+        let sim = time.map(|clock| clock.sim_elapsed().as_secs_f64());
         if play_frame.is_some() && play_frame == self.last_play_frame {
+            return false;
+        }
+        if let Some(sim) = sim
+            && let Some(last) = self.last_sim
+            && sim <= last
+        {
             return false;
         }
         let Some(pose) = crate::command::entity_from_bits(pie.entity)
@@ -273,7 +287,10 @@ impl AnimRecorder {
             return false;
         };
         self.last_play_frame = play_frame;
-        self.push(RecordedFrame::new(0, play_frame, pie, pose));
+        self.last_sim = sim;
+        let mut frame = RecordedFrame::new(0, play_frame, pie, pose);
+        frame.sim_seconds = sim;
+        self.push(frame);
         true
     }
 
@@ -529,5 +546,68 @@ mod tests {
         assert_eq!(recorder.frames().len(), 1);
         recorder.stop();
         assert!(!recorder.capture(&play, &watched));
+    }
+
+    #[test]
+    fn kib_camera_runtime_preview_recording_uses_sim_step_across_pause() {
+        let mut play = World::new();
+        let entity = play
+            .spawn(Animator::single(
+                regia_animation::clip::AnimationClip::empty("idle", 1.0),
+                true,
+            ))
+            .id();
+        let mut watched = pie("Walk", 1.0);
+        watched.entity = entity.to_bits();
+        let mut recorder = AnimRecorder::default();
+        recorder.start(16);
+        let mut time = regia_app::Time::default();
+        time.set_step_override(Some(std::time::Duration::from_secs_f64(1.0 / 30.0)));
+        play.insert_resource(time.clone());
+        assert!(
+            recorder.capture(&play, &watched),
+            "the sample at simulation time 0 is kept"
+        );
+        for _ in 0..2 {
+            time.advance(std::time::Duration::from_secs(1));
+            play.insert_resource(time.clone());
+            assert!(recorder.capture(&play, &watched));
+        }
+        time.paused = true;
+        time.advance(std::time::Duration::from_secs(1));
+        play.insert_resource(time.clone());
+        assert!(
+            !recorder.capture(&play, &watched),
+            "a paused advance changes the frame counter and adds no recorded frame"
+        );
+        time.paused = false;
+        time.advance(std::time::Duration::from_secs(1));
+        play.insert_resource(time.clone());
+        assert!(recorder.capture(&play, &watched));
+        let frames: Vec<&RecordedFrame> = recorder.frames().iter().collect();
+        assert_eq!(
+            frames.len(),
+            4,
+            "three simulating steps after the origin; the pause is absent"
+        );
+        let times = crate::anim::new_clip::recording_times(&frames, 60.0);
+        let duration = *times.last().expect("key times");
+        let sim = 3.0 / 30.0;
+        assert!(
+            (duration - sim).abs() < 1.0e-4,
+            "duration {duration} is the 30 Hz simulation span {sim}, not the frame counter divided by 60"
+        );
+        let poses: Vec<&Pose> = frames.iter().map(|frame| &frame.pose).collect();
+        let clip = crate::anim::new_clip::clip_from_frames("take", &times, &poses);
+        assert!(
+            (clip.duration - sim).abs() < 1.0e-4,
+            "clip duration {} follows the stored simulation span",
+            clip.duration
+        );
+        assert!(
+            (clip.sample_rate - 30.0).abs() < 0.51,
+            "sample rate {} follows the simulation step",
+            clip.sample_rate
+        );
     }
 }

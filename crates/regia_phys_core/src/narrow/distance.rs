@@ -396,8 +396,14 @@ fn solve_simplex2(simplex: &mut Simplex) -> bool {
 
     // VR(AB)
     let denominator = 1.0 / divisor;
-    vs[0].a = denominator * u;
-    vs[1].a = denominator * v;
+    if denominator.is_finite() {
+        vs[0].a = denominator * u;
+        vs[1].a = denominator * v;
+    } else {
+        // The reciprocal of a subnormal length overflows; the ratios do not.
+        vs[0].a = u / divisor;
+        vs[1].a = v / divisor;
+    }
     true
 }
 
@@ -665,6 +671,68 @@ fn make_simplex_vertex(
     }
 }
 
+/// Length and direction of a finite vector whose squared length may overflow.
+fn far_length_and_direction(v: Vec3) -> (f32, Vec3) {
+    let largest = max_f(abs_f(v.x), max_f(abs_f(v.y), abs_f(v.z)));
+    let scaled = Vec3::new(v.x / largest, v.y / largest, v.z / largest);
+    let size = length(scaled);
+    (
+        largest * size,
+        Vec3::new(scaled.x / size, scaled.y / size, scaled.z / size),
+    )
+}
+
+/// [`shape_distance`] for proxies so far apart that the squared distance overflows: the support
+/// points along the line between them. At that range this is exact to `f32` rounding unless the
+/// shapes themselves are of the same size as the gap.
+#[cold]
+fn far_distance(
+    input: &DistanceInput<'_>,
+    m: Matrix3,
+    closest_point: Vec3,
+    cache: &mut SimplexCache,
+) -> DistanceOutput {
+    let (proxy_a, proxy_b) = (&input.proxy_a, &input.proxy_b);
+    let (_, towards_b) = far_length_and_direction(closest_point);
+    let index_a = get_proxy_support(proxy_a, towards_b);
+    let index_b = get_proxy_support(proxy_b, mul_mv(transpose(m), -towards_b));
+    let mut simplex = Simplex {
+        count: 1,
+        ..Simplex::default()
+    };
+    simplex.vertices[0] = make_simplex_vertex(proxy_a, proxy_b, m, input.transform.p, index_a, index_b);
+    simplex.vertices[0].a = 1.0;
+    let vertex = simplex.vertices[0];
+    let (distance, normal) = far_length_and_direction(vertex.w);
+    write_cache(cache, &simplex);
+    let mut output = DistanceOutput {
+        point_a: vertex.w_a,
+        point_b: vertex.w_b,
+        normal,
+        distance,
+        ..DistanceOutput::default()
+    };
+    if input.use_radii {
+        output.distance = max_f(0.0, distance - proxy_a.radius - proxy_b.radius);
+        output.point_a += proxy_a.radius * normal;
+        output.point_b -= proxy_b.radius * normal;
+    }
+    output
+}
+
+/// Whether the closest point of a simplex is off the origin by more than the rounding of its
+/// vertices.
+fn closest_point_is_clear(simplex: &Simplex, closest_point: Vec3, distance_sq: f32) -> bool {
+    let mut size = 0.0f32;
+    for v in &simplex.vertices[..simplex.count as usize] {
+        for p in [v.w_a, v.w_b] {
+            size = max_f(size, max_f(abs_f(p.x), max_f(abs_f(p.y), abs_f(p.z))));
+        }
+    }
+    let rounding = 16.0 * FLT_EPSILON * size;
+    closest_point.is_finite() && distance_sq > 1000.0 * FLT_MIN && distance_sq > rounding * rounding
+}
+
 /// Closest points between two proxies in frame A (`b3ShapeDistance`). `cache` is read and written;
 /// `simplexes`, when given, receives the simplex of each iteration for debugging.
 pub fn shape_distance(
@@ -786,6 +854,11 @@ pub fn shape_distance(
 
         distance_sq = dot(closest_point, closest_point);
 
+        if distance_sq >= FLT_MAX {
+            // The squared distance left the f32 range.
+            return far_distance(input, m, closest_point, cache);
+        }
+
         if distance_sq >= old_distance_sq {
             // No progress: restore the last simplex.
             debug_assert!(backup.count != 0);
@@ -794,7 +867,7 @@ pub fn shape_distance(
         }
 
         // The new search direction, towards the origin.
-        let search_direction = match simplex.count {
+        let mut search_direction = match simplex.count {
             1 => -vs[0].w,
             2 => {
                 // (AB x AO) x AB
@@ -818,6 +891,15 @@ pub fn shape_distance(
                 Vec3::ZERO
             }
         };
+
+        let search_sq = length_squared(search_direction);
+        if (search_sq < 1000.0 * FLT_MIN || !search_sq.is_finite())
+            && closest_point_is_clear(&simplex, closest_point, distance_sq)
+        {
+            // The products over the edges of a tiny or huge simplex left the f32 range. The closest
+            // point gives the same direction.
+            search_direction = -closest_point;
+        }
 
         if length_squared(search_direction) < 1000.0 * FLT_MIN {
             // The origin is on a segment or triangle: the shapes overlap.
@@ -1573,6 +1655,7 @@ pub fn time_of_impact(input: &ToiInput<'_>) -> ToiOutput {
 
             // 1D root of f(x) - target = 0.
             let mut root_iteration_count = 0;
+            let mut converged = false;
             let max_root_iterations = 50;
             let mut a1 = t1;
             let mut a2 = t2;
@@ -1592,6 +1675,7 @@ pub fn time_of_impact(input: &ToiInput<'_>) -> ToiOutput {
                 if abs_f(s - target) <= tolerance {
                     // t2 holds a tentative value for t1.
                     t2 = t;
+                    converged = true;
                     break;
                 }
 
@@ -1610,7 +1694,7 @@ pub fn time_of_impact(input: &ToiInput<'_>) -> ToiOutput {
             }
 
             // Restart the inner loop on a failing edge case.
-            if root_iteration_count == max_root_iterations - 1 && function.kind == SeparationType::Edges {
+            if !converged && function.kind == SeparationType::Edges {
                 t2 = input.max_fraction;
                 force_fixed_axis(&mut function, t1);
                 debug_assert!(function.kind != SeparationType::Edges);

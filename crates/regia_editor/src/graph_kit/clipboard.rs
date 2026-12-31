@@ -305,6 +305,12 @@ pub(crate) trait Editor: Resource<Mutability = Mutable> {
 
     fn is_open(&self) -> bool;
     fn positions(&self) -> BTreeMap<Self::Id, Point>;
+
+    /// Nodes inside `rect` (`[x0, y0, x1, y1]`, possibly inverted). The default is each node's
+    /// position point. A host whose nodes occupy a rectangle (a note frame) overrides this.
+    fn box_hits(&self, rect: [f32; 4]) -> BTreeSet<Self::Id> {
+        inside(self.positions(), rect)
+    }
     fn primary_selection(&self) -> Option<Self::Id> {
         None
     }
@@ -392,7 +398,7 @@ pub(crate) fn run<E: Editor>(world: &mut World, action: Action) -> Result<Outcom
         Action::Selection => editor.selected(),
         Action::Select(nodes) => explicit_selection(nodes, &editor.positions())?,
         Action::SelectAll => editor.positions().into_keys().collect(),
-        Action::BoxSelect(rect) => inside(editor.positions(), rect),
+        Action::BoxSelect(rect) => editor.box_hits(rect),
         Action::Copy | Action::Cut => {
             let nodes = editor.selected();
             let (fragment, _) = editor.capture(&nodes)?;

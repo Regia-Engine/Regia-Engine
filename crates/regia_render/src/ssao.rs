@@ -132,6 +132,32 @@ pub struct SsaoPass {
 }
 
 impl SsaoPass {
+    /// Moves `other`'s kernel and blur pipelines, with the layouts and buffers built beside them,
+    /// into a pass that has none yet (`FrameRenderer::adopt_warm_pipelines`). Targets stay where
+    /// they are, and the parameter mirrors start empty, so the next dispatch of either pass writes
+    /// its buffer.
+    pub(crate) fn adopt_pipelines(&mut self, other: &mut Self) -> bool {
+        if self.pipeline.is_some() || other.pipeline.is_none() {
+            return false;
+        }
+        self.pipeline = other.pipeline.take();
+        self.blur_pipeline = other.blur_pipeline.take();
+        self.pipeline_bent = other.pipeline_bent.take();
+        self.blur_tiled_pipeline = other.blur_tiled_pipeline.take();
+        self.blue_pipelines = other.blue_pipelines.take();
+        self.horizon_pipelines = other.horizon_pipelines.take();
+        self.bgl = other.bgl.take();
+        self.blur_bgl = other.blur_bgl.take();
+        self.params = other.params.take();
+        self.no_split = other.no_split.take();
+        // Both mirrors describe a buffer their pass no longer has.
+        self.param_bytes.clear();
+        other.param_bytes.clear();
+        self.bg_cache.clear();
+        self.blur_cache.clear();
+        true
+    }
+
     /// Ensures the occlusion texture exists and returns its layer 0 (AO, reflection visibility),
     /// the view the terrain samples. [`Self::layers_view`] is the forward pass's view of both
     /// layers.

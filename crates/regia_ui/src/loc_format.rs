@@ -1051,7 +1051,7 @@ impl CivilDateTime {
             )));
         }
         if let Some(offset) = self.offset_seconds
-            && offset.abs() > MAX_UTC_OFFSET_SECONDS
+            && offset.unsigned_abs() > MAX_UTC_OFFSET_SECONDS.unsigned_abs()
         {
             return Err(FormatError::BadValue(format!(
                 "UTC offset {offset} s is beyond ±18 h"
@@ -1067,7 +1067,7 @@ impl CivilDateTime {
     ///
     /// The offset is beyond ±18 hours, or the instant is beyond the representable years.
     pub fn from_unix(unix_seconds: i64, offset_seconds: i32) -> Result<Self, FormatError> {
-        if offset_seconds.abs() > MAX_UTC_OFFSET_SECONDS {
+        if offset_seconds.unsigned_abs() > MAX_UTC_OFFSET_SECONDS.unsigned_abs() {
             return Err(FormatError::BadValue(format!(
                 "UTC offset {offset_seconds} s is beyond ±18 h"
             )));

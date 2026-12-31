@@ -173,7 +173,7 @@ to about 40°), seeded inputs every 30 ticks (pivot turns, handbrake pulls, rele
 ```
 cargo test -p regia_detsim --lib ground_vehicle -- --nocapture
 cargo test -p regia_physics --lib vehicle_track -- --nocapture
-cargo test -p regia_agent --lib det_ground_vehicle
+cargo test -p regia_agent_sim --lib det_ground_vehicle
 cargo test -p regia_detsim --test det_golden
 ```
 
@@ -229,7 +229,7 @@ recovery counts.
 
 ```
 cargo test -p regia_detsim --lib ground_vehicle::dynamic -- --nocapture
-cargo test -p regia_agent --lib det_ground_vehicle
+cargo test -p regia_agent_sim --lib det_ground_vehicle
 ```
 
 `straight_launch_is_straight_shifts_up_and_pins_its_bits`,

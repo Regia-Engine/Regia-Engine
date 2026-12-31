@@ -3,7 +3,7 @@
 //! `import.stl`, `import.psd`, `import.font_subset`, `import.usd`, `import.usdz` (ADR-3235), `import.svg`,
 //! `import.aseprite` `import.materialx`, `import.ldtk` and `import.dds`, the importers of
 //! `regia_asset_pipeline`, and `import.gltf_ext` and `import.meshopt` for the glTF data-layout extensions and
-//! the compressed-stream decoder (ADR-3016), with a valid fixture each (`regia_asset_pipeline::fuzz_entry`).
+//! the compressed-stream decoder (ADR-3016), and the shared list `more_entries` (ADR-3262), with a valid fixture each (`regia_asset_pipeline::fuzz_entry`).
 //! The pipeline is editor-side and the runtime registry must not depend on it, so the editor adds them to the
 //! agent's `FuzzTargetExtensions`; `fuzz.targets` lists them with `source: "extension"` and `fuzz.run` runs
 //! them.

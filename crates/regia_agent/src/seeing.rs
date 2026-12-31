@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use crate::protocol::{self, Response, RpcError};
 
 /// Reply outcome: answered now, or deferred (the handler keeps the reply channel).
-pub(crate) enum Outcome {
+#[doc(hidden)]
+pub enum Outcome {
     /// Answered within the handler.
     Done(Result<Value, RpcError>),
     /// The handler answers later (screenshots serve at the next present).
@@ -140,7 +141,7 @@ fn spawn_preview_camera_and_light(world: &mut World) -> (Entity, Entity) {
     let forward = (look - eye).normalize_or_zero();
     let camera_transform = Transform {
         translation: eye,
-        rotation: Quat::from_rotation_arc(-Vec3::Z, forward),
+        rotation: regia_render::view_math::level_look_rotation(forward),
         scale: Vec3::ONE,
     };
     let camera = world
@@ -179,7 +180,7 @@ fn spawn_preview_camera_and_light(world: &mut World) -> (Entity, Entity) {
 
 /// Moves the preview camera to an orbit position (contact-sheet captures).
 pub(crate) fn move_preview_camera(world: &mut World, eye: [f32; 3]) {
-    use regia_core::math::{Quat, Vec3};
+    use regia_core::math::Vec3;
     let Some(stage) = world.get_resource::<AssetPreviewStage>() else {
         return;
     };
@@ -191,7 +192,7 @@ pub(crate) fn move_preview_camera(world: &mut World, eye: [f32; 3]) {
     let forward = (Vec3::ZERO - eye_v).normalize_or_zero();
     let transform = Transform {
         translation: eye_v,
-        rotation: Quat::from_rotation_arc(-Vec3::Z, forward),
+        rotation: regia_render::view_math::level_look_rotation(forward),
         scale: Vec3::ONE,
     };
     entity.insert(transform);
@@ -232,6 +233,33 @@ fn screenshot_options(params: &Value) -> Result<ScreenshotOptions, RpcError> {
     }
 }
 
+/// The `format` (`"png"` default, or `"jpeg"`) and `max_width` (`64..=4096`) parameters of
+/// `seeing.screenshot` (ADR-16282): how the capture is encoded into the reply.
+pub(crate) fn reply_encoding(params: &Value) -> Result<crate::image::ReplyEncoding, RpcError> {
+    use crate::image::{ImageFormat, MAX_WIDTH_MAX, MAX_WIDTH_MIN};
+    let format = match crate::params::opt_str(params, "format")? {
+        None => ImageFormat::Png,
+        Some(text) => ImageFormat::parse(text).ok_or_else(|| {
+            RpcError::invalid_params(format!("unknown format {text:?} (\"png\" or \"jpeg\")"))
+        })?,
+    };
+    let max_width = match params.get("max_width") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (MAX_WIDTH_MIN..=MAX_WIDTH_MAX).contains(n))
+                .ok_or_else(|| {
+                    RpcError::invalid_params(format!(
+                        "`max_width` must be an integer in {MAX_WIDTH_MIN}..={MAX_WIDTH_MAX}"
+                    ))
+                })?,
+        ),
+    };
+    Ok(crate::image::ReplyEncoding { format, max_width })
+}
+
 /// The `overlays` parameter of `seeing.screenshot` (ADR-7217): every name must be one of
 /// [`crate::seeing_overlays::RUNTIME_OVERLAYS`]. `selection` and `labels` need the editor's state
 /// (`F0013`, reason `overlay_needs_editor`); any other name is a parameter error.
@@ -264,8 +292,9 @@ fn overlay_names(params: &Value) -> Result<Vec<&'static str>, RpcError> {
                 ),
             ));
         } else {
+            let known = crate::seeing_overlays::RUNTIME_OVERLAYS.join(", ");
             return Err(RpcError::invalid_params(format!(
-                "unknown overlay {name:?} (colliders, light_radii, bounds, grid)"
+                "unknown overlay {name:?} ({known})"
             )));
         }
     }
@@ -305,7 +334,8 @@ fn capture_size(params: &Value, default: (u64, u64), target: &str) -> Result<(u3
 
 /// `seeing.screenshot`: window (default), asset preview, headless offscreen, one camera entity
 /// (`camera`) or the UI layer alone (`ui`), with optional debug overlays (ADR-7217).
-pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Sender<Response>) -> Outcome {
+#[doc(hidden)]
+pub fn screenshot(world: &mut World, params: &Value, id: Value, reply: Sender<Response>) -> Outcome {
     let target = match crate::params::opt_str(params, "target") {
         Ok(t) => t.unwrap_or("window"),
         Err(error) => return Outcome::Done(Err(error)),
@@ -316,6 +346,10 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
     };
     let overlays = match overlay_names(params) {
         Ok(names) => names,
+        Err(error) => return Outcome::Done(Err(error)),
+    };
+    let encoding = match reply_encoding(params) {
+        Ok(encoding) => encoding,
         Err(error) => return Outcome::Done(Err(error)),
     };
     let view_mode = match crate::params::opt_str(params, "view_mode") {
@@ -331,9 +365,11 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
         )));
     }
     match target {
-        "offscreen" => return Outcome::Done(screenshot_offscreen(world, params, options, &overlays)),
-        "camera" => return Outcome::Done(screenshot_camera(world, params, options, &overlays)),
-        "ui" => return Outcome::Done(screenshot_ui(world, params, options)),
+        "offscreen" => {
+            return Outcome::Done(screenshot_offscreen(world, params, options, &overlays, encoding));
+        }
+        "camera" => return Outcome::Done(screenshot_camera(world, params, options, &overlays, encoding)),
+        "ui" => return Outcome::Done(screenshot_ui(world, params, options, encoding)),
         "asset" => {
             let path = match crate::params::opt_str(params, "path") {
                 Ok(p) => p,
@@ -363,7 +399,16 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
         Err(error) => return Outcome::Done(Err(error)),
     };
     let window = match entity_bits {
-        Some(bits) => Entity::try_from_bits(bits),
+        // A window that does not exist would never present: refuse it now.
+        Some(bits) => match Entity::try_from_bits(bits).filter(|e| world.get_entity(*e).is_ok()) {
+            Some(window) => Some(window),
+            None => {
+                return Outcome::Done(Err(RpcError::not_found(
+                    format!("no window has the entity id {bits}"),
+                    "omit `entity` for the primary window",
+                )));
+            }
+        },
         None => primary_window(world).ok(),
     };
     // Overlays are projected through the primary view as extracted now; the picture is the
@@ -404,9 +449,10 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
             "add regia_render::RenderPlugin",
         )));
     };
-    requests.request_with(
+    requests.request_within(
         window,
         options,
+        capture_limit(params),
         Box::new(move |result| {
             // The caller already got F0006: skip the PNG encode nobody reads.
             if crate::server::take_abandoned(&reply) {
@@ -418,14 +464,16 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
                 }
                 img
             });
-            let response = match result.and_then(|img| crate::image::png_base64(&img).map(|b64| (img, b64))) {
-                Ok((img, b64)) => {
-                    let (width, height) = (img.width, img.height);
+            let response = match result.and_then(|img| encoding.encode(&img).map(|encoded| (img, encoded))) {
+                Ok((img, encoded)) => {
                     // The pixels go back to the capture pool for the next shot (ADR-8848).
                     regia_render::screenshot::recycle(img);
-                    Response::ok(id, png_reply(width, height, b64))
+                    Response::ok(id, image_reply(encoded, encoding.format))
                 }
-                Err(e) => Response::err(id, RpcError::internal(format!("screenshot failed: {e}"))),
+                Err(e) => {
+                    let other = RpcError::internal(format!("screenshot failed: {e}"));
+                    Response::err(id, capture_error(&e, other))
+                }
             };
             let _ = reply.send(response);
         }),
@@ -433,14 +481,18 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
     Outcome::Deferred
 }
 
-/// `{width, height, mime, png_base64}` with the base64 string moved in, not copied: `json!`
-/// serializes an expression by reference, which cloned the reply-sized text (ADR-8848).
-fn png_reply(width: u32, height: u32, png_base64: String) -> Value {
+/// `{width, height, mime, png_base64 | jpeg_base64, scaled_from?}` with the base64 string moved
+/// in, not copied: `json!` serializes an expression by reference, which cloned the reply-sized
+/// text (ADR-8848). `scaled_from: [w, h]` is the captured size when `max_width` downscaled it.
+pub(crate) fn image_reply(encoded: crate::image::EncodedImage, format: crate::image::ImageFormat) -> Value {
     let mut fields = serde_json::Map::new();
-    fields.insert("width".into(), Value::from(width));
-    fields.insert("height".into(), Value::from(height));
-    fields.insert("mime".into(), Value::from("image/png"));
-    fields.insert("png_base64".into(), Value::String(png_base64));
+    fields.insert("width".into(), Value::from(encoded.width));
+    fields.insert("height".into(), Value::from(encoded.height));
+    fields.insert("mime".into(), Value::from(format.mime()));
+    fields.insert(format.base64_key().into(), Value::String(encoded.base64));
+    if let Some((w, h)) = encoded.scaled_from {
+        fields.insert("scaled_from".into(), json!([w, h]));
+    }
     Value::Object(fields)
 }
 
@@ -463,6 +515,7 @@ fn finish_capture(
     options: ScreenshotOptions,
     overlays: Option<OverlayPlan>,
     extra: Value,
+    encoding: crate::image::ReplyEncoding,
 ) -> Result<Value, RpcError> {
     if !options.neutral
         && let Some(calibration) = world.get_resource::<regia_render::DisplayCalibration>()
@@ -473,10 +526,9 @@ fn finish_capture(
     if let Some(plan) = &overlays {
         overlay_pixels = Some(plan.draw(&mut img.rgba, img.width, img.height));
     }
-    let b64 = crate::image::png_base64(&img).map_err(RpcError::internal)?;
-    let (width, height) = (img.width, img.height);
+    let encoded = encoding.encode(&img).map_err(RpcError::internal)?;
     regia_render::screenshot::recycle(img);
-    let mut out = png_reply(width, height, b64);
+    let mut out = image_reply(encoded, encoding.format);
     if let Some(pixels) = overlay_pixels {
         out["overlay_pixels"] = json!(pixels);
     }
@@ -581,6 +633,7 @@ fn screenshot_offscreen(
     params: &Value,
     options: ScreenshotOptions,
     overlays: &[&str],
+    encoding: crate::image::ReplyEncoding,
 ) -> Result<Value, RpcError> {
     let (width, height) = capture_size(params, (256, 144), "offscreen")?;
     let window_layers = crate::params::opt_bool(params, "window_layers")?.unwrap_or(false);
@@ -606,7 +659,7 @@ fn screenshot_offscreen(
         height,
         rgba: rendered.pixels,
     };
-    finish_capture(world, img, options, overlays, Value::Null)
+    finish_capture(world, img, options, overlays, Value::Null, encoding)
 }
 
 /// The view overlays are projected through, their world-space segments/labels, and optional
@@ -806,6 +859,7 @@ fn screenshot_camera(
     params: &Value,
     options: ScreenshotOptions,
     overlays: &[&str],
+    encoding: crate::image::ReplyEncoding,
 ) -> Result<Value, RpcError> {
     let camera = camera_entity(world, params)?;
     let (width, height) = capture_size(params, (256, 144), "camera")?;
@@ -849,13 +903,19 @@ fn screenshot_camera(
         options,
         overlays,
         json!({ "camera": camera.to_bits() }),
+        encoding,
     )
 }
 
 /// `target: "ui"`: the runtime UI layer alone (window overlay layer `"ui"`), laid out for
 /// `width`×`height` (default 1280×720), `layout` and optional `safe_area: [left, top, right,
 /// bottom]` (ADR-11556), over transparent black with no scene under it (ADR-7217).
-fn screenshot_ui(world: &mut World, params: &Value, options: ScreenshotOptions) -> Result<Value, RpcError> {
+fn screenshot_ui(
+    world: &mut World,
+    params: &Value,
+    options: ScreenshotOptions,
+    encoding: crate::image::ReplyEncoding,
+) -> Result<Value, RpcError> {
     let (width, height) = capture_size(params, (1280, 720), "ui")?;
     let safe_area = safe_area_param(params, width, height)?;
     let has_ui = world
@@ -908,7 +968,7 @@ fn screenshot_ui(world: &mut World, params: &Value, options: ScreenshotOptions) 
         Some(insets) => json!({ "safe_area": insets }),
         None => Value::Null,
     };
-    finish_capture(world, img, options, None, extra)
+    finish_capture(world, img, options, None, extra, encoding)
 }
 
 /// Opens the headless device when the app has none (unless the host inserted [`GpuDisabled`])
@@ -973,7 +1033,8 @@ impl GpuDisabled {
     }
 
     /// The host's refusal when it inserted `GpuDisabled`, before a method opens a device of its own.
-    pub(crate) fn refuse(world: &World) -> Result<(), RpcError> {
+    #[doc(hidden)]
+    pub fn refuse(world: &World) -> Result<(), RpcError> {
         world
             .get_resource::<Self>()
             .map_or(Ok(()), |disabled| Err(disabled.error()))
@@ -992,7 +1053,8 @@ impl GpuDisabled {
 /// # Errors
 ///
 /// No adapter, or the device request failed ([`regia_render::RenderDevice::headless`]).
-pub(crate) fn headless_render_device() -> Result<regia_render::RenderDevice, regia_render::RenderError> {
+#[doc(hidden)]
+pub fn headless_render_device() -> Result<regia_render::RenderDevice, regia_render::RenderError> {
     #[cfg(test)]
     {
         regia_render::RenderDevice::shared_headless()
@@ -1032,11 +1094,12 @@ pub(crate) fn viewer_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queu
     }
 }
 
-/// Keeps a device a unit test of this crate opened for itself (a minimum-spec profile) alive
+/// Keeps a device a unit test of a method crate opened for itself (a minimum-spec profile) alive
 /// until the process exits, so it is not destroyed while other test threads use the GPU
 /// (ADR-7531, the loader list race of ADR-2113).
-#[cfg(test)]
-pub(crate) fn keep_until_exit(device: &regia_render::RenderDevice) {
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn keep_until_exit(device: &regia_render::RenderDevice) {
     static KEPT: Mutex<Vec<regia_render::RenderDevice>> = Mutex::new(Vec::new());
     KEPT.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1089,15 +1152,15 @@ fn offscreen_render(world: &mut World, capture: OffscreenCapture) -> Result<Offs
                     protocol::UNSUPPORTED,
                     "F0011",
                     "nothing to capture offscreen",
-                    "spawn a Camera and a MeshRenderer; offscreen capture renders the extracted frame",
+                    "spawn a Camera, and a MeshRenderer or a Terrain; offscreen capture renders the extracted frame",
                 ));
             };
-            if !extracted.is_renderable() {
+            if !extracted.is_renderable_by(&runtime.0) {
                 return Err(RpcError::new(
                     protocol::UNSUPPORTED,
                     "F0011",
                     "nothing to capture offscreen",
-                    "spawn a Camera and a MeshRenderer; offscreen capture renders the extracted frame",
+                    "spawn a Camera, and a MeshRenderer or a Terrain; offscreen capture renders the extracted frame",
                 ));
             }
             // `window_views` returns owned data, so the borrow ends before `frame_scene`.
@@ -1125,6 +1188,8 @@ fn offscreen_render(world: &mut World, capture: OffscreenCapture) -> Result<Offs
                     skinning: world.get_resource::<regia_render::ExtractedSkinning>(),
                 },
             );
+            runtime.0.set_lights_views(&extracted.lights_views);
+            runtime.0.set_matcap_source_deferred(&extracted.matcap_source);
             let scene = extracted.frame_scene(view_index, width, height);
             let quality = scene.quality;
             // A visible shot fade is part of the picture: render-out and plain captures draw it
@@ -1135,6 +1200,7 @@ fn offscreen_render(world: &mut World, capture: OffscreenCapture) -> Result<Offs
             let layers = (window_layers || ui || fading)
                 .then(|| world.get_resource::<regia_render::WindowOverlay>())
                 .flatten();
+            runtime.0.set_next_view_up(extracted.view_up(view_index));
             let frame = match layers {
                 Some(overlay) if window_layers => {
                     runtime.0.render_offscreen_with_overlay(device, &scene, overlay)
@@ -1182,7 +1248,8 @@ pub(crate) fn pick_entity(params: &Value) -> Result<Value, RpcError> {
 /// the device, sorted by its wgpu label, [`regia_render::memory_report`]), the process RSS
 /// and its peak, and the upload staging flush ([`regia_render::staging_flush_stats`]).
 /// `top` (default 20, max 200) limits the per-label list.
-pub(crate) fn memory_report(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn memory_report(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let top = crate::params::opt_u64(params, "top")?.unwrap_or(20).min(200) as usize;
     let Some(device) = world.get_resource::<regia_render::RenderDevice>() else {
         return Err(RpcError::new(
@@ -1309,12 +1376,13 @@ impl Capture {
                     }
                 }
                 Err(error) => {
-                    return CaptureAction::Finished(Err(RpcError::new(
+                    let other = RpcError::new(
                         protocol::UNSUPPORTED,
                         "F0015",
                         format!("capture failed: {error}"),
                         "check logs.read; the window may have closed",
-                    )));
+                    );
+                    return CaptureAction::Finished(Err(capture_error(&error, other)));
                 }
             }
         }
@@ -1432,12 +1500,8 @@ fn capture_every_n(params: &Value) -> Result<u64, RpcError> {
 }
 
 /// `seeing.capture_sequence`: `frames` window screenshots, `every_n` frames apart, as a strip.
-pub(crate) fn capture_sequence(
-    world: &mut World,
-    params: &Value,
-    id: Value,
-    reply: Sender<Response>,
-) -> Outcome {
+#[doc(hidden)]
+pub fn capture_sequence(world: &mut World, params: &Value, id: Value, reply: Sender<Response>) -> Outcome {
     let frames = match crate::params::opt_u64(params, "frames") {
         Ok(f) => f.unwrap_or(4).clamp(1, 32) as usize,
         Err(error) => return Outcome::Done(Err(error)),
@@ -1458,12 +1522,8 @@ pub(crate) fn capture_sequence(
 }
 
 /// `seeing.contact_sheet`: a mesh asset from `angles` orbit positions, as a strip.
-pub(crate) fn contact_sheet(
-    world: &mut World,
-    params: &Value,
-    id: Value,
-    reply: Sender<Response>,
-) -> Outcome {
+#[doc(hidden)]
+pub fn contact_sheet(world: &mut World, params: &Value, id: Value, reply: Sender<Response>) -> Outcome {
     let path = match crate::params::opt_str(params, "path") {
         Ok(p) => p,
         Err(error) => return Outcome::Done(Err(error)),
@@ -1537,6 +1597,59 @@ pub(crate) fn start_flash_capture(
     Outcome::Deferred
 }
 
+/// How long a window capture waits for a present: [`crate::frame_watch::NO_FRAME_AFTER`], or the
+/// caller's own `timeout_ms` when that is longer.
+#[doc(hidden)]
+pub fn capture_limit(params: &Value) -> std::time::Duration {
+    let asked = crate::params::opt_u64(params, "timeout_ms")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    crate::frame_watch::NO_FRAME_AFTER.max(std::time::Duration::from_millis(asked))
+}
+
+/// The answer for a failed window capture: a code of its own for the three limits of
+/// [`regia_render::screenshot`], else `other`.
+#[doc(hidden)]
+pub fn capture_error(error: &str, other: RpcError) -> RpcError {
+    use regia_render::screenshot::{NOT_PRESENTED, READBACK_TIMED_OUT, TOO_LARGE};
+    let (code, regia_code, own, hint) = if error.contains(NOT_PRESENTED) {
+        (
+            protocol::TIMEOUT,
+            "F0006",
+            "window_hidden",
+            "the window is minimized, hidden or closed while the app runs on; bring it back, or use \
+             target \"offscreen\" or \"camera\"",
+        )
+    } else if error.contains(TOO_LARGE) {
+        (
+            protocol::UNSUPPORTED,
+            "F0015",
+            "screenshot_too_large",
+            "make the window smaller, or use target \"offscreen\" with a smaller size",
+        )
+    } else if error.contains(READBACK_TIMED_OUT) {
+        (
+            protocol::TIMEOUT,
+            "F0006",
+            "readback_timeout",
+            "the GPU is overloaded or hung; check logs.read, then send the request again",
+        )
+    } else {
+        return other;
+    };
+    crate::error_codes::with_code(RpcError::new(code, regia_code, error, hint), own)
+}
+
+/// `Last`: ends window captures no present served in time (ADR-16903).
+pub fn expire_captures(requests: Option<ResMut<ScreenshotRequests>>) {
+    if let Some(mut requests) = requests
+        && !requests.is_empty()
+    {
+        requests.expire(std::time::Instant::now());
+    }
+}
+
 /// `Last`: drives capture jobs — requests due screenshots, collects results, composes the strip
 /// and answers when the job completes.
 pub fn advance_captures(world: &mut World) {
@@ -1570,8 +1683,10 @@ pub fn advance_captures(world: &mut World) {
                     move_preview_camera(world, pos);
                 }
                 if let Some(mut requests) = world.get_resource_mut::<ScreenshotRequests>() {
-                    requests.request(
+                    requests.request_within(
                         None,
+                        ScreenshotOptions::default(),
+                        crate::frame_watch::NO_FRAME_AFTER,
                         Box::new({
                             let results = Arc::clone(results);
                             move |result| {
@@ -1646,7 +1761,8 @@ fn compose_answer(kind: CaptureKind, images: &[CapturedImage]) -> Result<Value, 
 /// Wang et al., "Image Quality Assessment: From Error Visibility to Structural Similarity",
 /// IEEE TIP 2004 — uniform 8×8 windows here (a documented simplification of the paper's
 /// 11×11 Gaussian window; see docs/provenance.md).
-pub(crate) fn compare_images(params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn compare_images(params: &Value) -> Result<Value, RpcError> {
     let get_png = |key: &str| -> Result<CapturedImage, RpcError> {
         let text = params
             .get(key)
@@ -1672,7 +1788,8 @@ pub(crate) fn compare_images(params: &Value) -> Result<Value, RpcError> {
 }
 
 /// What [`compare_rgba`] measures over the overlap of two images.
-pub(crate) struct Compared {
+#[doc(hidden)]
+pub struct Compared {
     /// SSIM over 8x8 windows.
     pub ssim: f64,
     /// The largest per-channel difference.
@@ -2195,6 +2312,111 @@ mod tests {
         }
     }
 
+    /// ADR-16282: `format` and `max_width` are checked before anything is captured, with the
+    /// same F0002 answer as every other bad parameter.
+    #[test]
+    fn screenshot_format_and_max_width_are_checked_before_capture() {
+        use crate::image::{ImageFormat, ReplyEncoding};
+        assert_eq!(
+            reply_encoding(&json!({})).expect("default"),
+            ReplyEncoding::default()
+        );
+        assert_eq!(
+            reply_encoding(&json!({ "format": "jpeg", "max_width": 64 })).expect("min"),
+            ReplyEncoding {
+                format: ImageFormat::Jpeg,
+                max_width: Some(64)
+            }
+        );
+        assert_eq!(
+            reply_encoding(&json!({ "format": "png", "max_width": 4096 })).expect("max"),
+            ReplyEncoding {
+                format: ImageFormat::Png,
+                max_width: Some(4096)
+            }
+        );
+        assert_eq!(
+            reply_encoding(&json!({ "max_width": null })).expect("null"),
+            ReplyEncoding::default()
+        );
+        for bad in [
+            json!({ "format": "webp" }),
+            json!({ "format": 3 }),
+            json!({ "max_width": 63 }),
+            json!({ "max_width": 4097 }),
+            json!({ "max_width": -1 }),
+            json!({ "max_width": 640.5 }),
+            json!({ "max_width": "640" }),
+        ] {
+            let error = reply_encoding(&bad).expect_err("refused");
+            assert_eq!(error.code, crate::protocol::INVALID_PARAMS, "{bad}");
+            // The handler refuses it before it looks for a target or a renderer.
+            let mut world = World::new();
+            let (reply, _answers) = crossbeam_channel::unbounded();
+            let mut params = bad.clone();
+            params["target"] = json!("offscreen");
+            match screenshot(&mut world, &params, json!(1), reply) {
+                Outcome::Done(Err(err)) => assert_eq!(err.code, crate::protocol::INVALID_PARAMS, "{bad}"),
+                _ => panic!("{bad}: must be refused"),
+            }
+        }
+    }
+
+    /// ADR-16282: a JPEG reply carries `jpeg_base64` and `mime: image/jpeg` (no `png_base64`), a
+    /// downscaled one its captured size in `scaled_from`, and the extra fields of the target stay.
+    #[test]
+    fn a_capture_is_encoded_as_the_call_asks() {
+        use crate::image::{ImageFormat, ReplyEncoding};
+        let world = World::new();
+        let shot = || CapturedImage {
+            width: 640,
+            height: 360,
+            rgba: [40u8, 90, 160, 255].repeat(640 * 360),
+        };
+        let plain = finish_capture(
+            &world,
+            shot(),
+            ScreenshotOptions::default(),
+            None,
+            json!({ "camera": 7 }),
+            ReplyEncoding::default(),
+        )
+        .expect("png");
+        assert_eq!(
+            (plain["width"].as_u64(), plain["height"].as_u64()),
+            (Some(640), Some(360))
+        );
+        assert_eq!(plain["mime"], "image/png");
+        assert!(plain["png_base64"].is_string() && plain.get("jpeg_base64").is_none());
+        assert!(plain.get("scaled_from").is_none());
+        assert_eq!(plain["camera"], 7);
+
+        let small = finish_capture(
+            &world,
+            shot(),
+            ScreenshotOptions::default(),
+            None,
+            json!({ "camera": 7 }),
+            ReplyEncoding {
+                format: ImageFormat::Jpeg,
+                max_width: Some(256),
+            },
+        )
+        .expect("jpeg");
+        assert_eq!(
+            (small["width"].as_u64(), small["height"].as_u64()),
+            (Some(256), Some(144))
+        );
+        assert_eq!(small["mime"], "image/jpeg");
+        assert_eq!(small["scaled_from"], json!([640, 360]));
+        assert!(small.get("png_base64").is_none());
+        assert_eq!(small["camera"], 7);
+        let bytes =
+            crate::image::base64_decode(small["jpeg_base64"].as_str().expect("jpeg")).expect("base64");
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).expect("decodes");
+        assert_eq!((decoded.width(), decoded.height()), (256, 144));
+    }
+
     #[test]
     fn pick_entity_is_currently_unsupported() {
         let err = pick_entity(&json!({ "x": 5, "y": 5 })).expect_err("F0013");
@@ -2505,6 +2727,7 @@ mod tests {
             output: (3840, 2160),
             internal: (2564, 1442),
             upscaler: "TAAU",
+            resolution_reason: "profile",
         };
         assert_eq!(
             resolve_offscreen_depth_extent(Some(vendor), q_4k, (3840, 2160)),
@@ -2527,6 +2750,93 @@ mod tests {
         assert!(
             err.message.contains("scene depth read failed"),
             "unexpected error: {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod capture_limit_tests {
+    //! A window capture always gets an answer: the app runs, but no present serves the window.
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn code_of(error: &RpcError) -> Option<&str> {
+        error.data.as_ref().and_then(|data| data["error_code"].as_str())
+    }
+
+    /// The app updates while its window is minimized: the request ends with `window_hidden`, and
+    /// a present after that finds nothing to serve.
+    #[test]
+    fn a_hidden_window_answers_a_screenshot_with_its_own_code() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.init_resource::<ScreenshotRequests>();
+        let window = app.world_mut().spawn_empty().id();
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        let params = json!({ "entity": window.to_bits() });
+        let outcome = screenshot(app.world_mut(), &params, json!(7), reply_tx);
+        assert!(matches!(outcome, Outcome::Deferred));
+
+        let mut requests = app.world_mut().resource_mut::<ScreenshotRequests>();
+        let now = Instant::now();
+        for _ in 0..4 {
+            requests.expire(now);
+        }
+        assert!(reply_rx.try_recv().is_err(), "the limit is not over yet");
+        requests.expire(now + capture_limit(&params) + Duration::from_secs(1));
+
+        let answer = reply_rx
+            .try_recv()
+            .expect("the hidden window's request is answered");
+        let error = answer.error.expect("an error");
+        assert_eq!(code_of(&error), Some("window_hidden"), "{error:?}");
+        assert!(requests.take_for(window).is_empty(), "the request was withdrawn");
+    }
+
+    #[test]
+    fn a_window_that_does_not_exist_is_refused_at_once() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.init_resource::<ScreenshotRequests>();
+        let gone = app.world_mut().spawn_empty().id();
+        app.world_mut().despawn(gone);
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+        match screenshot(
+            app.world_mut(),
+            &json!({ "entity": gone.to_bits() }),
+            json!(8),
+            reply_tx,
+        ) {
+            Outcome::Done(Err(error)) => assert_eq!(error.code, protocol::NOT_FOUND),
+            _ => panic!("expected a refusal"),
+        }
+        assert!(app.world().resource::<ScreenshotRequests>().is_empty());
+    }
+
+    #[test]
+    fn each_capture_limit_has_its_own_code() {
+        use regia_render::screenshot::{NOT_PRESENTED, READBACK_TIMED_OUT, TOO_LARGE};
+        for (text, own) in [
+            (NOT_PRESENTED, "window_hidden"),
+            (TOO_LARGE, "screenshot_too_large"),
+            (READBACK_TIMED_OUT, "readback_timeout"),
+        ] {
+            let error = capture_error(&format!("{text}: detail"), RpcError::internal("other"));
+            assert_eq!(code_of(&error), Some(own));
+        }
+        let other = capture_error("encode failed", RpcError::internal("other"));
+        assert_eq!(other.code, protocol::INTERNAL_ERROR);
+    }
+
+    /// A caller that allows more time gets it; without `timeout_ms` the frame limit applies.
+    #[test]
+    fn the_caller_can_only_lengthen_the_capture_limit() {
+        let floor = crate::frame_watch::NO_FRAME_AFTER;
+        assert_eq!(capture_limit(&json!({})), floor);
+        assert_eq!(capture_limit(&json!({ "timeout_ms": 10 })), floor);
+        assert_eq!(
+            capture_limit(&json!({ "timeout_ms": 9000 })),
+            Duration::from_secs(9)
         );
     }
 }

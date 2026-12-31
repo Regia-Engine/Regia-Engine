@@ -158,6 +158,7 @@ fn offscreen(world: &mut World, width: u32, height: u32) -> Result<CapturedImage
         };
         let view = extracted.window_views().first().map_or(0, |(index, _)| *index);
         let scene = extracted.frame_scene(view, width, height);
+        runtime.0.set_next_view_up(extracted.view_up(view));
         runtime
             .0
             .render_offscreen(device, &scene)

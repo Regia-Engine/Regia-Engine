@@ -26,10 +26,13 @@
 //! `Destruction`, or [`ExplosionSettings::authority`] when there is none) plays the effects and
 //! pushes its own flying debris, which every process simulates for itself, and nothing else.
 //!
+//! [`boulders`] (opt-in) adds large rocks thrown by ground bursts, as rigid bodies that stay.
+//!
 //! The system is not part of any default plugin set: the determinism traces do not move until a
 //! game adds [`ExplosionPlugin`].
 
 mod apply;
+pub mod boulders;
 #[cfg(feature = "explosion-fx")]
 pub mod fx;
 #[cfg(test)]
@@ -40,7 +43,7 @@ pub use apply::{
 };
 
 use regia_app::prelude::*;
-use regia_core::math::Vec3;
+use regia_core::math::{Vec3, det_cbrt};
 
 /// Largest radius an explosion may have (meters).
 pub const MAX_RADIUS: f32 = 500.0;
@@ -199,7 +202,8 @@ impl Explosion {
     #[must_use]
     pub fn from_tnt(center: Vec3, tnt_kg: f32) -> Self {
         let kg = if tnt_kg.is_finite() { tnt_kg.max(0.0) } else { 0.0 };
-        let c = kg.cbrt();
+        // The radius and impulse move bodies: the same bits on every target.
+        let c = det_cbrt(kg);
         Self {
             center,
             tnt_kg,

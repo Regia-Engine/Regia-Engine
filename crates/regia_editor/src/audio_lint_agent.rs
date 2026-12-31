@@ -168,7 +168,7 @@ fn apply_asset(world: &mut World, fields: &Map<String, Value>, strict: bool) -> 
         ));
     }
     let (report, _settings) = measure(world, &path, strict)?;
-    let root = req_path::project_root(world);
+    let root = crate::agent_ext::agent_root(world);
     // An empty preview means no finding flagged this sound's settings: the plan only checks the
     // path and the `.meta` (`asset_not_imported`), and the sidecar is never rewritten.
     let flagged = !report.preview.settings_ron.is_empty();
@@ -203,7 +203,7 @@ fn apply_asset(world: &mut World, fields: &Map<String, Value>, strict: bool) -> 
 }
 
 fn apply_project(world: &mut World, replacement: Option<String>) -> Result<Value, RpcError> {
-    let root = req_path::project_root(world);
+    let root = crate::agent_ext::agent_root(world);
     let text = if let Some(text) = replacement {
         if let Some(problem) = audio_cook::delivery_text_problem(&text) {
             return Err(error("audio_invalid_policy", problem));
@@ -223,6 +223,7 @@ fn apply_project(world: &mut World, replacement: Option<String>) -> Result<Value
         audio_cook::default_delivery_toml()
     };
     let path = root.join(LOUDNESS_CONFIG_FILE);
+    req_path::check_derived(&root, "path", &path)?;
     crate::atomic_write::write_atomic(&path, text.as_bytes()).map_err(|err| error("audio_lint_io", err))?;
     Ok(json!({
         "ok": true,
@@ -238,14 +239,14 @@ fn measure(
     path: &str,
     strict: bool,
 ) -> Result<(regia_asset_pipeline::audio_lint::AudioLintReport, Option<String>), RpcError> {
-    let root = req_path::project_root(world);
+    let root = crate::agent_ext::agent_root(world);
     let full = req_path::project_path_in(&root, "path", path)?;
     if !full.is_file() {
         return Err(error("audio_lint_io", format!("{path} is not a file")));
     }
-    let bytes =
-        std::fs::read(&full).map_err(|err| error("audio_lint_io", format!("cannot read {path}: {err}")))?;
-    let settings = read_settings(&full)?;
+    let bytes = regia_agent::confined_fs::read(&full)
+        .map_err(|err| error("audio_lint_io", format!("cannot read {path}: {err}")))?;
+    let settings = read_settings(&root, &full)?;
     let mut meter = MeterEvidence::default();
     let report = audio_lint::lint_sound(
         &AudioLintInput {
@@ -260,12 +261,13 @@ fn measure(
     Ok((report, settings))
 }
 
-fn read_settings(source: &Path) -> Result<Option<String>, RpcError> {
+fn read_settings(root: &Path, source: &Path) -> Result<Option<String>, RpcError> {
     let meta_path = regia_asset::meta_path_for(source);
+    req_path::check_derived(root, "path", &meta_path)?;
     if !meta_path.is_file() {
         return Ok(None);
     }
-    let bytes = std::fs::read(&meta_path).map_err(|err| {
+    let bytes = regia_agent::confined_fs::read(&meta_path).map_err(|err| {
         error(
             "audio_lint_io",
             format!("cannot read {}: {err}", meta_path.display()),
@@ -284,4 +286,64 @@ fn stamp(report: Value, fields: &[(&str, Value)]) -> Value {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn world_of(agent: &Path, open: Option<&Path>) -> World {
+        let mut world = World::new();
+        world.insert_resource(regia_agent::AgentSettings {
+            project_dir: Some(agent.to_path_buf()),
+        });
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: open.map(Path::to_path_buf),
+        });
+        world
+    }
+
+    #[test]
+    fn the_lint_reads_and_writes_the_open_project() {
+        let agent = regia_test_utils::unique_temp_dir("audio-lint-agent-root");
+        let open = regia_test_utils::unique_temp_dir("audio-lint-open-root");
+        let mut world = world_of(&agent, Some(&open));
+        std::fs::create_dir_all(open.join("assets")).expect("assets");
+        std::fs::write(open.join("assets/tone.wav"), b"not a sound").expect("sound");
+        let applied = apply_project(&mut world, Some(audio_cook::default_delivery_toml())).expect("applied");
+        assert_eq!(applied["applied"], json!(true));
+        assert!(open.join(LOUDNESS_CONFIG_FILE).is_file());
+        assert!(!agent.join(LOUDNESS_CONFIG_FILE).exists());
+        measure(&world, "assets/tone.wav", false).expect("the open project's sound");
+        let _ = std::fs::remove_dir_all(&agent);
+        let _ = std::fs::remove_dir_all(&open);
+    }
+
+    /// The sidecar and the project's loudness file are derived paths: a link that leads out of
+    /// the project is refused, not read.
+    #[cfg(unix)]
+    #[test]
+    fn derived_files_that_lead_out_of_the_project_are_refused() {
+        let root = regia_test_utils::unique_temp_dir("audio-lint-link");
+        let outside = regia_test_utils::unique_temp_dir("audio-lint-link-outside");
+        std::fs::create_dir_all(root.join("assets")).expect("assets");
+        std::fs::write(root.join("assets/tone.wav"), b"not a sound").expect("sound");
+        for name in ["outside.meta", "outside.toml"] {
+            std::fs::write(outside.join(name), "not a file of this project").expect("outside");
+        }
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        link(outside.join("outside.meta"), root.join("assets/tone.wav.meta")).expect("link");
+        link(outside.join("outside.toml"), root.join(LOUDNESS_CONFIG_FILE)).expect("link");
+        let mut world = world_of(&root, None);
+        let reason = |e: RpcError| e.data.and_then(|d| d["reason"].as_str().map(str::to_owned));
+        let error = measure(&world, "assets/tone.wav", false).expect_err("meta link");
+        assert_eq!(reason(error).as_deref(), Some("path_outside_project"));
+        let error = apply_project(&mut world, None).expect_err("loudness link");
+        assert_eq!(reason(error).as_deref(), Some("path_outside_project"));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 }

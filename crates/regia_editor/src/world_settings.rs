@@ -52,6 +52,10 @@ impl SetLevelSettings {
 }
 
 impl EditorCommand for SetLevelSettings {
+    fn changes_nothing(&self) -> bool {
+        self.old == self.new
+    }
+
     fn apply(&mut self, world: &mut World) {
         world.insert_resource(self.new.clone());
     }
@@ -87,7 +91,7 @@ pub fn apply_settings(world: &mut World, new: LevelSettings, field: &str, coales
         return false;
     }
     let mut command = SetLevelSettings::capture(world, new, field, coalesce);
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));

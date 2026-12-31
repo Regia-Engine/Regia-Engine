@@ -9,8 +9,8 @@ use regia_detsim::aim::{self, AimArc, DragAim};
 use regia_detsim::ballistic::{self, ArcLauncher, LowG};
 use regia_detsim::golden::{self, DetScenario, GoldenMode, REPORT_PREFIX};
 use regia_detsim::projectile::{
-    self, HitBox, HitPlane, HitSphere, HitTarget, Impact, ImpactReason, LinearScanHits, NoHits,
-    ProjectileMix, ProjectileParams, ProjectileParamsErrorKind, ProjectilePool, ProjectileState,
+    self, BounceContact, HitBox, HitPlane, HitSphere, HitTarget, Impact, ImpactReason, LinearScanHits,
+    NoHits, ProjectileMix, ProjectileParams, ProjectileParamsErrorKind, ProjectilePool, ProjectileState,
 };
 use regia_detsim::site_physics::{EARTH_G, WorldPhysics};
 use regia_detsim::tick::{TickRate, tick_dt};
@@ -673,5 +673,241 @@ fn projectile_mix_matches_its_committed_golden() {
         (ImpactReason::Range, None),
     ] {
         assert!(seen.contains(&want), "{want:?} missing from {seen:?}");
+    }
+}
+
+#[test]
+fn bounce_contact_snap_at_tick_end_and_default_stop_at_contact() {
+    // 60 Hz bounce onto flat ground y = 0 under g = 9.8 m/s^2, drag = 0, restitution = 0.5:
+    // - SnapAtTickEnd: moves full tick p += v * dt, snaps onto ground, reflects with exact
+    //   v - n * ((1 + r) * (v · n)), friction 0 -> x = 10.083333, z = 20.025, vy = 0x40053a06.
+    // - StopAtContact (default): stops at hit.point -> x = 10.060048, vy = 0x40053a07.
+    let w = WorldPhysics {
+        gravity_m_s2: 9.8,
+        ..WorldPhysics::EARTH
+    };
+    let stop_params = ProjectileParams {
+        gravity_scale: 1.0,
+        drag_per_m: 0.0,
+        restitution: 0.5,
+        friction: 0.0,
+        max_bounces: 8,
+        ..ProjectileParams::DEFAULT
+    };
+    assert_eq!(stop_params.contact, BounceContact::StopAtContact);
+
+    let snap_params = ProjectileParams {
+        contact: BounceContact::SnapAtTickEnd,
+        friction: 0.9, // ignored under SnapAtTickEnd (zero tangential friction)
+        ..stop_params
+    };
+
+    let mut hits = LinearScanHits::default();
+    hits.planes.push(HitPlane::ground(0.0));
+
+    let mut s_stop = ProjectileState::launch([10.0, 0.05, 20.0], [5.0, -4.0, 1.5], None);
+    let imp_stop = projectile::step(&stop_params, &w, [0.0; 3], &mut s_stop, DT, &mut hits);
+    assert!(imp_stop.is_none());
+    assert_eq!(s_stop.bounces, 1);
+    assert!((s_stop.pos[0] - 10.060_048).abs() < 1e-6, "pos={:?}", s_stop.pos);
+    assert_eq!(s_stop.pos[1], 0.0);
+    assert_eq!(s_stop.vel[1].to_bits(), 0x4005_3a07);
+
+    let mut s_snap = ProjectileState::launch([10.0, 0.05, 20.0], [5.0, -4.0, 1.5], None);
+    let imp_snap = projectile::step(&snap_params, &w, [0.0; 3], &mut s_snap, DT, &mut hits);
+    assert!(imp_snap.is_none());
+    assert_eq!(s_snap.bounces, 1);
+    assert!((s_snap.pos[0] - 10.083_333).abs() < 1e-6, "pos={:?}", s_snap.pos);
+    assert_eq!(s_snap.pos[1], 0.0);
+    assert!((s_snap.pos[2] - 20.025).abs() < 1e-6, "pos={:?}", s_snap.pos);
+    assert_eq!(s_snap.vel[0], 5.0);
+    assert_eq!(s_snap.vel[1].to_bits(), 0x4005_3a06);
+    assert_eq!(s_snap.vel[2], 1.5);
+
+    // Rest rule under SnapAtTickEnd: rests when v · v < rest_speed_sq (fused projectile waits for
+    // fuse).
+    let resting_mine = ProjectileParams {
+        gravity_scale: 0.0,
+        drag_per_m: 0.0,
+        restitution: 0.5,
+        friction: 0.0,
+        max_bounces: 8,
+        fuse_s: Some(5.0),
+        stop_speed_m_s: 1.0, // rest_speed_sq = 1.0
+        contact: BounceContact::SnapAtTickEnd,
+        ..ProjectileParams::DEFAULT
+    };
+    let mut slow = ProjectileState::launch([0.0, 0.01, 0.0], [0.5, -1.0, 0.0], None);
+    // Reflected vel = [0.5, +0.5, 0.0], v · v = 0.5 < 1.0 -> rests.
+    let imp_slow = projectile::step(&resting_mine, &w, [0.0; 3], &mut slow, DT, &mut hits);
+    assert!(imp_slow.is_none());
+    assert!(slow.resting);
+    assert_eq!(slow.vel, [0.0, 0.0, 0.0]);
+    assert_eq!(slow.pos[1], 0.0);
+
+    // At v · v == rest_speed_sq (1.0), strict `<` keeps bouncing.
+    let mut exact = ProjectileState::launch([0.0, 0.01, 0.0], [0.0, -2.0, 0.0], None);
+    // Reflected vel = [0.0, +1.0, 0.0], v · v = 1.0 == 1.0 -> does not rest.
+    let imp_exact = projectile::step(&resting_mine, &w, [0.0; 3], &mut exact, DT, &mut hits);
+    assert!(imp_exact.is_none());
+    assert!(!exact.resting);
+    assert_eq!(exact.vel, [0.0, 1.0, 0.0]);
+}
+
+#[test]
+fn bounce_carry_remainder_advances_reflected_travel_and_default_drops_it() {
+    let base = ProjectileParams {
+        gravity_scale: 0.0,
+        drag_per_m: 0.0,
+        restitution: 0.8,
+        friction: 0.0,
+        max_bounces: 4,
+        ..ProjectileParams::DEFAULT
+    };
+    assert_eq!(base.contact, BounceContact::StopAtContact);
+
+    let mut hits = LinearScanHits::default();
+    hits.planes.push(HitPlane::ground(0.0));
+
+    // Default (StopAtContact): stops at contact [0.25, 0.0, 0.0] and drops the remaining 0.075 s
+    // of travel.
+    let mut dropped = ProjectileState::launch([0.0, 0.5, 0.0], [10.0, -20.0, 0.0], None);
+    let imp_drop = projectile::step(
+        &base,
+        &WorldPhysics::EARTH,
+        [0.0; 3],
+        &mut dropped,
+        0.1,
+        &mut hits,
+    );
+    assert!(imp_drop.is_none());
+    assert_eq!(dropped.pos, [0.25, 0.0, 0.0]);
+    assert_eq!(dropped.vel, [10.0, 16.0, 0.0]);
+    assert_eq!(dropped.bounces, 1);
+
+    // CarryRemainder: carries the remaining 0.075 s along [10, +16, 0] to [1.0, 1.2, 0.0] within
+    // the same tick.
+    let carry = ProjectileParams {
+        contact: BounceContact::CarryRemainder,
+        ..base
+    };
+    let mut carried = ProjectileState::launch([0.0, 0.5, 0.0], [10.0, -20.0, 0.0], None);
+    let imp_carry = projectile::step(
+        &carry,
+        &WorldPhysics::EARTH,
+        [0.0; 3],
+        &mut carried,
+        0.1,
+        &mut hits,
+    );
+    assert!(imp_carry.is_none());
+    assert_eq!(carried.pos, [1.0, 1.2, 0.0]);
+    assert_eq!(carried.vel, [10.0, 16.0, 0.0]);
+    assert_eq!(carried.bounces, 1);
+    assert!(carried.travelled_m > dropped.travelled_m);
+
+    // Multi-bounce within a single tick: floor at y = 0 then wall at x = 0.5.
+    let mut corner = LinearScanHits::default();
+    corner.planes.push(HitPlane::ground(0.0));
+    corner.planes.push(HitPlane {
+        normal: [-1.0, 0.0, 0.0],
+        offset: -0.5,
+    });
+    let elastic = ProjectileParams {
+        restitution: 1.0,
+        ..carry
+    };
+    let mut two = ProjectileState::launch([0.0, 0.5, 0.0], [10.0, -20.0, 0.0], None);
+    let imp_two = projectile::step(
+        &elastic,
+        &WorldPhysics::EARTH,
+        [0.0; 3],
+        &mut two,
+        0.1,
+        &mut corner,
+    );
+    assert!(imp_two.is_none());
+    assert_eq!(two.bounces, 2);
+    assert!((two.pos[0] - 0.0).abs() < 1e-5, "pos={:?}", two.pos);
+    assert!((two.pos[1] - 1.5).abs() < 1e-5, "pos={:?}", two.pos);
+    assert_eq!(two.vel, [-10.0, 20.0, 0.0]);
+
+    // Exhausting max_bounces on the second hit within the same tick ends cleanly with ImpactReason::Hit.
+    let one_bounce = ProjectileParams {
+        max_bounces: 1,
+        ..elastic
+    };
+    let mut stops_on_wall = ProjectileState::launch([0.0, 0.5, 0.0], [10.0, -20.0, 0.0], None);
+    let imp_wall = projectile::step(
+        &one_bounce,
+        &WorldPhysics::EARTH,
+        [0.0; 3],
+        &mut stops_on_wall,
+        0.1,
+        &mut corner,
+    )
+    .expect("wall impact");
+    assert_eq!(imp_wall.reason, ImpactReason::Hit);
+    assert!(
+        (imp_wall.point[0] - 0.5).abs() < 1e-5,
+        "point={:?}",
+        imp_wall.point
+    );
+    assert!(!stops_on_wall.alive);
+
+    // Range cutoff after a carried bounce backs up along the post-bounce segment.
+    let ranged = ProjectileParams {
+        max_range_m: 1.0,
+        ..carry
+    };
+    let mut by_range = ProjectileState::launch([0.0, 0.5, 0.0], [10.0, -20.0, 0.0], None);
+    let imp_range = projectile::step(
+        &ranged,
+        &WorldPhysics::EARTH,
+        [0.0; 3],
+        &mut by_range,
+        0.1,
+        &mut hits,
+    )
+    .expect("range impact");
+    assert_eq!(imp_range.reason, ImpactReason::Range);
+    assert!(imp_range.point[1] > 0.0 && imp_range.point[1] < 1.2);
+}
+
+/// A pool may be as large as its 16-bit slots allow. Its last slots step like the others: the count
+/// of slots never runs past `u16::MAX`, which stopped a debug build and wrapped a release build.
+#[test]
+fn a_pool_with_every_slot_steps_its_last_slot() {
+    let params = ProjectileParams::default();
+    let shot = ProjectileState::launch([0.0, 10.0, 0.0], [2.0, 0.0, 0.0], None);
+    let armored = |pool: &mut ProjectilePool| {
+        let mut out = projectile::ArmoredOutput::default();
+        pool.step_all_armored(
+            &VACUUM,
+            [0.0; 3],
+            DT,
+            &mut projectile::Solid(NoHits),
+            |_, _| None,
+            &mut out,
+        );
+        out.impacts
+    };
+    let plain = |pool: &mut ProjectilePool| {
+        let mut impacts = Vec::new();
+        pool.step_all(&VACUUM, [0.0; 3], DT, &mut NoHits, &mut impacts);
+        impacts
+    };
+    for capacity in [u16::MAX - 1, u16::MAX] {
+        for step_all in [plain, armored] {
+            let mut pool = ProjectilePool::new(capacity);
+            assert!(pool.spawn_in(1, params, shot));
+            assert!(pool.spawn_in(capacity, params, shot));
+            assert!(step_all(&mut pool).is_empty());
+            let slots: Vec<u16> = pool.iter().map(|(slot, _)| slot).collect();
+            assert_eq!(slots, [1, capacity]);
+            let last = pool.get(capacity).expect("live").state;
+            assert_eq!(last.age_ticks, 1);
+            assert_eq!(bits(last.pos), bits(pool.get(1).expect("live").state.pos));
+        }
     }
 }

@@ -631,8 +631,10 @@ impl ObjectiveBoard {
             return;
         }
         let period = (*rotate_ticks).max(1);
-        let next_index = (self.zone_rules.active + 1) % len;
-        let (old, next) = (rotation[self.zone_rules.active % len], rotation[next_index]);
+        // A restored index may be anything: bring it into the rotation before stepping it.
+        let index = self.zone_rules.active % len;
+        let next_index = (index + 1) % len;
+        let (old, next) = (rotation[index], rotation[next_index]);
         self.zone_rules.since_rotate = self.zone_rules.since_rotate.saturating_add(1);
         if self.zone_rules.since_rotate <= period {
             return;
@@ -789,5 +791,44 @@ mod tests {
             Err(RulesError::ZoneSettings { field: "order" })
         );
         assert_eq!(board, before);
+    }
+
+    /// The saved hardpoint index is read modulo the rotation, also for the zone after it.
+    #[test]
+    fn an_out_of_range_hardpoint_index_wraps_into_the_rotation() {
+        for (active, next) in [(0, 5), (1, 4), (3, 4), (usize::MAX - 1, 5), (usize::MAX, 4)] {
+            let mut board = ObjectiveBoard::new(
+                crate::mode::MatchMode::TeamDeathmatch,
+                crate::objective::ObjectiveSettings::default(),
+            );
+            let volume = HillVolume {
+                min: [-1.0; 3],
+                max: [1.0; 3],
+            };
+            for id in [4, 5] {
+                board.install_zone(id, ZoneSettings::new(volume)).expect("zone");
+            }
+            board
+                .set_zone_rules(
+                    ZoneMode::Hardpoint {
+                        rotation: vec![4, 5],
+                        rotate_ticks: 1,
+                    },
+                    None,
+                )
+                .expect("rules");
+            board.zone_rules.active = active;
+            board.rotate_hardpoint(1);
+            board.rotate_hardpoint(2);
+            let activated: Vec<u32> = board
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    RulesEvent::ZoneActivated { zone, .. } => Some(*zone),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(activated, [next], "from index {active}");
+        }
     }
 }

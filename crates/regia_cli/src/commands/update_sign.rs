@@ -98,16 +98,47 @@ pub struct VerifyArgs {
     pub json: bool,
 }
 
-/// Runs a `regia update` subcommand.
+/// `regia update`: a manifest subcommand, or with none the engine's own update flags.
+#[derive(Debug, Args)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    after_long_help = ENGINE_UPDATE_HELP
+)]
+pub struct UpdateArgs {
+    /// The manifest subcommand; without one, `regia update` updates or reports on the engine itself.
+    #[command(subcommand)]
+    pub command: Option<UpdateCommand>,
+    /// The engine's own update flags.
+    #[command(flatten)]
+    pub engine: super::engine_update::EngineUpdateArgs,
+}
+
+/// The examples and exit codes `regia update --help` prints.
+const ENGINE_UPDATE_HELP: &str = "\
+Updating the engine itself (no subcommand):
+  regia update --from ~/Downloads/regia-v0.9.2 --verify-only
+      check SHA256SUMS.minisig against the pinned release key, then the archive's SHA-256; change nothing
+  regia update --from ~/Downloads/regia-v0.9.2 --trust-key release.pub
+      the same, then swap regia and regia-editor and keep the old ones
+  regia update --rollback       put the kept version back
+  regia update --apply-pending  put in place binaries that were in use (Windows)
+  regia update                  show the kept version and anything scheduled
+
+Exit codes: 0 done, 1 refused (with --json the reason is {\"ok\": false, \"error\": {\"code\", \"message\"}}),
+2 bad arguments. See book/agents/engine-update.md and book/user-guide/release-signing.md.";
+
+/// Runs `regia update`.
 ///
 /// # Errors
 /// Bad arguments, an unreadable or invalid key, an archive that cannot be read, a URL that is not `https`
-/// (or loopback with `--local-test`), a manifest that does not verify, or an output that cannot be written.
-pub fn run(command: &UpdateCommand) -> Result<()> {
-    match command {
-        UpdateCommand::Keygen(args) => keygen(args),
-        UpdateCommand::Manifest(args) => manifest(args),
-        UpdateCommand::Verify(args) => verify_file(args),
+/// (or loopback with `--local-test`), a manifest that does not verify, or an output that cannot be written; for the
+/// engine's own update, any refusal of [`super::engine_update::run`].
+pub fn run(args: &UpdateArgs) -> Result<()> {
+    match &args.command {
+        Some(UpdateCommand::Keygen(args)) => keygen(args),
+        Some(UpdateCommand::Manifest(args)) => manifest(args),
+        Some(UpdateCommand::Verify(args)) => verify_file(args),
+        None => super::engine_update::run(&args.engine),
     }
 }
 
@@ -144,15 +175,7 @@ fn keygen(args: &KeygenArgs) -> Result<()> {
 /// Creates `path` (never an existing file) readable only by its owner where the OS supports it.
 fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
+    let mut file = regia_net::private_file::create_private(path)
         .with_context(|| format!("creating the key file {}", path.display()))?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
@@ -319,6 +342,19 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::asset_url_allowed;
+
+    /// The update signing key is readable by this account only, whatever the folder passes on.
+    #[cfg(windows)]
+    #[test]
+    fn the_key_file_does_not_inherit_the_folders_access() -> anyhow::Result<()> {
+        let dir = regia_test_utils::TempDir::new("update-key-dacl");
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, b"x")?;
+        let before = crate::owner_only::acl_entries(&plain)?;
+        let key = dir.path().join("update.key");
+        super::write_private(&key, "secret\n")?;
+        crate::owner_only::assert_owner_only(&key, &before)
+    }
 
     #[test]
     fn only_a_local_test_manifest_may_name_a_loopback_http_archive() {

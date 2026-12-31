@@ -56,11 +56,15 @@ pub(crate) fn start_records(internal: &Path) {
             "native crash record from the last run is unreadable and was removed: {e}"
         ),
         Ok(Collected::Nothing) => {}
-        Err(e) => tracing::warn!(
-            target: "regia_platform",
-            "could not read the native crash record in {}: {e}",
-            dir.display()
-        ),
+        Err(e) => {
+            // Arming truncates the record file, which may hold a crash nobody has read yet.
+            tracing::warn!(
+                target: "regia_platform",
+                "native crash records are off for this run: could not collect the last record in {}, which is kept: {e}",
+                dir.display()
+            );
+            return;
+        }
     }
     match attach(&dir, &crate::crash::BuildInfo::detect(), WATCHDOG_S) {
         Ok(()) => {

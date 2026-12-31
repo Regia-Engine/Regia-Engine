@@ -311,31 +311,71 @@ impl Stroke {
     /// # Errors
     /// An empty stroke or a stroke that would exceed the dab cap.
     pub fn dabs(&self, brush: Brush) -> Result<Vec<Dab>, StrokeError> {
-        let Some(first) = self.points.first() else {
-            return Err(StrokeError::Empty);
-        };
+        self.dabs_with(brush, crate::brush_stroke::StrokeSettings::default())
+    }
+
+    /// [`Self::dabs`] with the shared stroke settings.
+    ///
+    /// Default settings keep the previous placement. Any other settings resample through the
+    /// shared stroke engine. Pressure can then change a dab's radius as well as its strength.
+    ///
+    /// # Errors
+    /// An empty stroke or a stroke that would exceed the dab cap.
+    pub fn dabs_with(
+        &self,
+        brush: Brush,
+        settings: crate::brush_stroke::StrokeSettings,
+    ) -> Result<Vec<Dab>, StrokeError> {
         let _span = tracing::debug_span!("mesh_brush_dabs", points = self.len()).entered();
-        let mut out = Vec::with_capacity(self.len());
-        out.push(brush.dab(first.position, first.pressure));
-        for [start, end] in self.points.array_windows() {
-            let steps = if end.starts_segment || brush.spacing == 0.0 {
-                1.0
-            } else {
-                (start.position.distance(end.position) / brush.spacing)
-                    .ceil()
-                    .max(1.0)
-            };
-            if steps > (MAX_STROKE_DABS - out.len()) as f32 {
-                return Err(StrokeError::DabLimit);
-            }
-            for step in 1..steps as usize {
-                let t = step as f32 / steps;
-                let pressure = start.pressure + (end.pressure - start.pressure) * t;
-                out.push(brush.dab(start.position.lerp(end.position, t), pressure));
-            }
-            out.push(brush.dab(end.position, end.pressure));
+        if self.points.is_empty() {
+            return Err(StrokeError::Empty);
         }
-        Ok(out)
+        let points: Vec<crate::brush_stroke::InputPoint> = self
+            .points
+            .iter()
+            .map(|point| crate::brush_stroke::InputPoint {
+                position: point.position,
+                pressure: point.pressure,
+                starts_segment: point.starts_segment,
+            })
+            .collect();
+        if settings.is_passthrough() {
+            return crate::brush_stroke::expand_legacy(&points, brush.spacing, MAX_STROKE_DABS)
+                .map_err(expand_error)
+                .map(|samples| {
+                    samples
+                        .into_iter()
+                        .map(|(position, pressure)| brush.dab(position, pressure))
+                        .collect()
+                });
+        }
+        crate::brush_stroke::expand_dabs(
+            &points,
+            brush.radius,
+            brush.strength,
+            brush.spacing,
+            settings,
+            MAX_STROKE_DABS,
+        )
+        .map_err(expand_error)
+        .map(|samples| {
+            samples
+                .into_iter()
+                .map(|sample| Dab {
+                    position: sample.position,
+                    radius: sample.radius,
+                    falloff: brush.falloff,
+                    strength: sample.strength,
+                })
+                .collect()
+        })
+    }
+}
+
+fn expand_error(error: crate::brush_stroke::ExpandError) -> StrokeError {
+    match error {
+        crate::brush_stroke::ExpandError::Empty => StrokeError::Empty,
+        crate::brush_stroke::ExpandError::DabLimit => StrokeError::DabLimit,
     }
 }
 
@@ -347,7 +387,7 @@ pub fn seal_stroke(world: &mut World) {
 
 /// Applies a prepared stroke as one command on the global undo stack. Callers omit no-op strokes.
 pub fn commit_stroke(world: &mut World, mut command: impl EditorCommand + 'static) {
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
 }
 

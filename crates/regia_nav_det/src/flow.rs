@@ -1702,14 +1702,27 @@ impl ClusterFlow {
         if !sync.changed {
             return;
         }
-        let _span =
-            tracing::trace_span!("det_flow_cluster_sync", dirty = sync.dirty_clusters.len()).entered();
+        self.apply_dirty_clusters(grid, &sync.dirty_clusters);
+    }
+
+    /// Repair the abstract route and drop only the local fields touching `dirty_clusters` (and
+    /// their 8 neighbors) after any grid change that populated [`NavGrid::dirty_clusters`]
+    /// (stamps, shapes, or cost overlay updates). An empty slice is a no-op.
+    pub fn on_dirty_clusters(&mut self, grid: &NavGrid, dirty_clusters: &[u32]) {
+        if dirty_clusters.is_empty() {
+            return;
+        }
+        self.apply_dirty_clusters(grid, dirty_clusters);
+    }
+
+    fn apply_dirty_clusters(&mut self, grid: &NavGrid, dirty_clusters: &[u32]) {
+        let _span = tracing::trace_span!("det_flow_cluster_sync", dirty = dirty_clusters.len()).entered();
         self.generation += 1;
         self.route = self.route.repair(grid, self.profile, &self.goals);
         self.stats.route_builds += 1;
         let (cx_n, cz_n) = (grid.clusters_x as i64, grid.clusters_z as i64);
         let mut near = vec![false; (cx_n * cz_n) as usize];
-        for c in &sync.dirty_clusters {
+        for c in dirty_clusters {
             let (cx, cz) = (*c as i64 % cx_n, *c as i64 / cx_n);
             for dz in -1..=1 {
                 for dx in -1..=1 {
@@ -2124,11 +2137,27 @@ impl FlowCache {
         if !sync.changed {
             return;
         }
+        self.apply_dirty_clusters(grid, &sync.dirty_clusters);
+    }
+
+    /// Update the cache after any grid change that relabeled `dirty_clusters` (for example
+    /// [`NavGrid::dirty_clusters`] after [`NavGrid::set_overlay_slot`],
+    /// [`NavGrid::sync_stamps_from`], or [`NavGrid::sync_shapes_from`]).
+    /// Drops full fields and repairs every clustered flow on the dirty neighborhood only.
+    pub fn on_dirty_clusters(&mut self, grid: &NavGrid, dirty_clusters: &[u32]) {
+        if dirty_clusters.is_empty() {
+            return;
+        }
+        self.apply_dirty_clusters(grid, dirty_clusters);
+    }
+
+    fn apply_dirty_clusters(&mut self, grid: &NavGrid, dirty_clusters: &[u32]) {
+        let _span = tracing::trace_span!("det_flow_cache_sync", dirty = dirty_clusters.len()).entered();
         self.generation += 1;
         self.stats.invalidated += self.full.len() as u32;
         self.full.clear();
         for e in &mut self.clustered {
-            e.flow.on_sync(grid, sync);
+            e.flow.apply_dirty_clusters(grid, dirty_clusters);
         }
     }
 }

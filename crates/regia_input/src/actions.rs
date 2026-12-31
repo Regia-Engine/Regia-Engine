@@ -155,8 +155,11 @@ impl ActionState {
     /// Each edge is reported on **one** frame at every display rate: a press that lands on a
     /// frame whose fixed loop runs no step (a display faster than the fixed rate) is reported
     /// on that frame by the zero-step-frame fallback, and the later fixed step that sees the
-    /// same press does not report it again (ADR-11183). The step-level
-    /// [`ActionState::just_pressed`] still fires on exactly one fixed step.
+    /// same press does not report it again (ADR-11183). A second down edge that lands inside
+    /// the same gap, on a frame the fallback has not shown, is still reported on that frame.
+    /// The step-level [`ActionState::just_pressed`] still fires on exactly one fixed step; the
+    /// device frames of every down edge the step consumed are
+    /// [`Actions::fixed_press_frames`].
     pub fn just_pressed_this_frame(&self) -> bool {
         self.frame_fired
     }
@@ -218,11 +221,23 @@ pub struct Actions {
     /// The frame whose device press edge each binding last registered, so the several
     /// evaluations of one frame (its fixed steps, or the fallback) register one press once.
     binding_press_frame: BTreeMap<BindingKey, u64>,
+    /// Device down-edge frames still waiting for a fixed step, in the order they landed. A
+    /// single re-press flag cannot tell two full down edges inside one inter-step gap apart:
+    /// a tap that goes down and up on banked frames, then down again on the step frame, is two
+    /// presses. The next full step publishes the list and clears it.
+    binding_press_queue: BTreeMap<BindingKey, Vec<u64>>,
+    /// Down-edge frames the zero-step-frame fallback already showed on the frame-level view.
+    /// The step that later publishes those frames does not mark them on the frame view again.
+    binding_press_previewed: BTreeMap<BindingKey, BTreeSet<u64>>,
     /// Device press edges the zero-step-frame fallback registered for the next fixed step: a
     /// release and a press that both land between two fixed steps leave the key down at both
     /// steps, so the step reads this instead of a level change. Step state: the next fixed step
     /// consumes every entry.
     binding_repress: BTreeSet<BindingKey>,
+    /// Press frames the fixed steps of the current frame delivered, per player and action.
+    /// Cleared at the start of the next frame ([`clear_frame_edges`]), so a banked frame does
+    /// not still show the previous step's list.
+    step_press_frames: BTreeMap<u8, BTreeMap<String, Vec<u64>>>,
 }
 
 /// One player's action states.
@@ -264,6 +279,35 @@ impl Actions {
             .states
             .get(name)
             .is_some_and(|s| s.just_pressed_this_frame())
+    }
+
+    /// Device frames of the `Down` or `Pressed` edges the fixed steps of this frame delivered
+    /// for `name` (player 0), in the order the edges landed.
+    ///
+    /// Empty on a frame that has not run a step, after the frame that delivered them ends, and
+    /// for an unknown name. Two edges inside one inter-step gap (a tap on banked frames, then
+    /// another down on the step frame) are both listed. [`Actions::just_pressed`] stays the
+    /// phase of the evaluation, which is one bool; this list is the count.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use regia_input::Actions;
+    ///
+    /// let actions = Actions::default();
+    /// assert!(actions.fixed_press_frames("Jump").is_empty());
+    /// ```
+    pub fn fixed_press_frames(&self, name: &str) -> &[u64] {
+        self.fixed_press_frames_for(0, name)
+    }
+
+    /// [`Actions::fixed_press_frames`] for one player.
+    pub fn fixed_press_frames_for(&self, player: u8, name: &str) -> &[u64] {
+        self.step_press_frames
+            .get(&player)
+            .and_then(|actions| actions.get(name))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// The action's phase this frame; [`ActionPhase::Idle`] for unknown names.
@@ -358,7 +402,7 @@ pub enum DeviceAssignment {
 
 impl DeviceAssignment {
     /// Whether a binding reading `class` may feed this player.
-    fn allows(self, class: DeviceClass) -> bool {
+    pub(crate) fn allows(self, class: DeviceClass) -> bool {
         match self {
             Self::Any => true,
             Self::KeyboardMouse => matches!(class, DeviceClass::Keyboard | DeviceClass::Mouse),
@@ -692,9 +736,16 @@ pub fn evaluate_actions(
     look: Option<Res<crate::config::LookSettings>>,
     gate: Option<Res<crate::UiPointerGate>>,
     claims: Option<Res<crate::PointerClaims>>,
+    route: crate::route_trace::RouteTraceParams,
 ) {
     // Buttons the UI claimed read as up for every binding (ADR-7976).
+    let claims = claims.as_deref();
     let masked = claims.and_then(|claims| claims.masked(&mouse));
+    let crate::route_trace::RouteTraceParams {
+        mut trace,
+        touches,
+        panel,
+    } = route;
     evaluate_actions_impl(
         &config,
         &contexts,
@@ -710,7 +761,12 @@ pub fn evaluate_actions(
         assists.as_deref(),
         look.as_deref(),
         gate.as_deref(),
+        panel.as_deref(),
         StepPersistence::Full,
+        trace.as_deref_mut().filter(|trace| trace.enabled()),
+        &mouse,
+        touches.as_deref(),
+        claims,
     );
 }
 
@@ -751,18 +807,33 @@ pub fn evaluate_actions_unless_stepped(
     look: Option<Res<crate::config::LookSettings>>,
     gate: Option<Res<crate::UiPointerGate>>,
     claims: Option<Res<crate::PointerClaims>>,
+    route: crate::route_trace::RouteTraceParams,
 ) {
     if fixed.is_some_and(|fixed| fixed.would_run(time.sim_delta())) {
         return;
     }
     // Buttons the UI claimed read as up for every binding (ADR-7976).
+    let claims = claims.as_deref();
     let masked = claims.and_then(|claims| claims.masked(&mouse));
+    let crate::route_trace::RouteTraceParams {
+        mut trace,
+        touches,
+        panel,
+    } = route;
+    let device = masked.as_ref().unwrap_or(&*mouse);
+    // The wheel pulse the next fixed step will make, previewed and not consumed. A notch on a
+    // zero-step frame reaches frame-level readers now, and the next step still pulses it.
+    let preview = device.notches.active().then(|| {
+        let mut next = device.clone();
+        next.notches.step();
+        next
+    });
     evaluate_actions_impl(
         &config,
         &contexts,
         &players,
         &keyboard,
-        masked.as_ref().unwrap_or(&*mouse),
+        preview.as_ref().unwrap_or(device),
         &gamepads,
         &mut injection,
         time.frame_count(),
@@ -772,7 +843,12 @@ pub fn evaluate_actions_unless_stepped(
         assists.as_deref(),
         look.as_deref(),
         gate.as_deref(),
+        panel.as_deref(),
         StepPersistence::FrameOnly,
+        trace.as_deref_mut().filter(|trace| trace.enabled()),
+        &mouse,
+        touches.as_deref(),
+        claims,
     );
 }
 
@@ -808,7 +884,12 @@ fn evaluate_actions_impl(
     assists: Option<&crate::InputAssists>,
     look: Option<&crate::config::LookSettings>,
     gate: Option<&crate::UiPointerGate>,
+    panel: Option<&crate::PanelInputGate>,
     persistence: StepPersistence,
+    mut trace: Option<&mut crate::route_trace::RouteTrace>,
+    raw_mouse: &Mouse,
+    touches: Option<&crate::Touches>,
+    claims: Option<&crate::PointerClaims>,
 ) {
     let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
 
@@ -895,7 +976,30 @@ fn evaluate_actions_impl(
         // another's default Down and cannot eat another binding's press edge.
         let mut samples: Vec<BindingSample<'_>> = Vec::new();
 
+        // One branch while the route trace is off: the caller passes None, and nothing below
+        // scans devices or grows the record buffer (ADR-16405). Player 0 is the agent protocol's
+        // player; other players are not recorded.
+        let mut traced = None;
+        if player == 0
+            && let Some(trace) = trace.as_deref_mut().filter(|trace| trace.enabled())
+        {
+            traced = Some(trace.collect_edges(&crate::route_trace::EdgeView {
+                keyboard,
+                raw_mouse,
+                gamepads,
+                touches,
+                gate,
+                claims,
+                injection,
+                enabled: &enabled,
+                frame,
+            }));
+        }
+
         for (context_name, context) in &ordered {
+            if let Some(pass) = traced.as_mut() {
+                pass.note_context(context_name, context, &consumed, assignment, gate, panel);
+            }
             let mut marks: Vec<&InputSource> = Vec::new();
             for (index, binding) in context.bindings.iter().enumerate() {
                 let Some((state, _, _)) = next.get_mut(&binding.action) else {
@@ -921,7 +1025,8 @@ fn evaluate_actions_impl(
                 // contexts (`specs/18` § 4 input routing, ADR-7070).
                 let eligible = assignment.allows(binding.input.class())
                     && !consumed.contains(&binding.input)
-                    && !gate.is_some_and(|g| g.hides(context_name, &binding.input));
+                    && !gate.is_some_and(|g| g.hides(context_name, &binding.input))
+                    && !panel.is_some_and(|g| g.hides(context_name, &binding.input));
                 let value = if eligible {
                     let raw = binding.input.raw(kind, &devices);
                     let mut modifier_frame = ModifierFrame {
@@ -946,8 +1051,20 @@ fn evaluate_actions_impl(
                 let fresh_press = device_pressed && actions.binding_press_frame.get(&key) != Some(&frame);
                 if fresh_press {
                     actions.binding_press_frame.insert(key.clone(), frame);
+                    // Every down edge waits for the next full step. The fallback also remembers
+                    // that this frame already showed it, so the step does not show it again.
+                    actions
+                        .binding_press_queue
+                        .entry(key.clone())
+                        .or_default()
+                        .push(frame);
                     if persistence == StepPersistence::FrameOnly {
                         actions.binding_repress.insert(key.clone());
+                        actions
+                            .binding_press_previewed
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(frame);
                     }
                 }
                 let re_pressed = fresh_press
@@ -1200,15 +1317,53 @@ fn evaluate_actions_impl(
                 state.phase = ActionPhase::Triggered;
                 state.actuated = true;
             }
+            // Down-edge frames waiting since the previous fixed step. The step publishes every
+            // one of them. A frame the fallback already showed does not mark the frame view
+            // again; a later down inside the same gap, not yet shown, does.
+            let mut press_frames: Vec<u64> = Vec::new();
+            let mut any_unpreviewed = false;
+            if persistence == StepPersistence::Full {
+                for sample in samples.iter().filter(|sample| sample.action == name.as_str()) {
+                    if !press_edge_triggers(sample.triggers) {
+                        continue;
+                    }
+                    let Some(queued) = actions.binding_press_queue.get(&sample.key) else {
+                        continue;
+                    };
+                    let previewed = actions.binding_press_previewed.get(&sample.key);
+                    for &queued_frame in queued {
+                        if !press_frames.contains(&queued_frame) {
+                            press_frames.push(queued_frame);
+                        }
+                        if !previewed.is_some_and(|shown| shown.contains(&queued_frame)) {
+                            any_unpreviewed = true;
+                        }
+                    }
+                }
+                if !press_frames.is_empty() {
+                    let slot = actions
+                        .step_press_frames
+                        .entry(player)
+                        .or_default()
+                        .entry(name.clone())
+                        .or_default();
+                    for queued_frame in press_frames {
+                        if !slot.contains(&queued_frame) {
+                            slot.push(queued_frame);
+                        }
+                    }
+                }
+            }
             // The frame-level edge view: any step's Started/Triggered marks the frame, once per
             // edge (ADR-11183). The zero-step-frame fallback reports an edge early, without
             // consuming it, so the next fixed step sees the same press as a fresh edge: that
-            // step keeps its step-level phase but does not mark a second frame. Every fixed step
-            // ends the preview, so its later steps (a Hold firing, a Pulse tick) report again.
+            // step keeps its step-level phase but does not mark a second frame. A down edge
+            // the fallback has not shown still marks the frame. Every fixed step ends the
+            // preview, so its later steps (a Hold firing, a Pulse tick) report again.
             if state.phase == ActionPhase::Started || state.phase == ActionPhase::Triggered {
                 match persistence {
                     StepPersistence::Full => {
-                        if !state.edge_previewed {
+                        if !state.edge_previewed || any_unpreviewed {
                             state.frame_fired = true;
                         }
                     }
@@ -1263,6 +1418,12 @@ fn evaluate_actions_impl(
             .into_iter()
             .map(|(name, (state, _, _))| (name, state))
             .collect();
+        if let Some(pass) = traced.take()
+            && let Some(trace) = trace.as_deref_mut()
+        {
+            let states = &player_actions.states;
+            trace.commit(frame, pass, |name| states.get(name).map(|state| state.phase));
+        }
     }
     if persistence == StepPersistence::Full {
         actions.binding_actuated = fresh_bindings.clone();
@@ -1273,6 +1434,16 @@ fn evaluate_actions_impl(
         actions.binding_tap_open = fresh_tap;
         actions.binding_hold_fired = fresh_hold;
         actions.binding_repress.clear();
+        // Published above. The next step must not report the same down edges again.
+        actions.binding_press_queue.clear();
+        actions.binding_press_previewed.clear();
+    } else {
+        actions
+            .binding_press_queue
+            .retain(|key, _| fresh_bindings.contains_key(key));
+        actions
+            .binding_press_previewed
+            .retain(|key, _| fresh_bindings.contains_key(key));
     }
     actions
         .binding_press_frame
@@ -1290,6 +1461,29 @@ fn evaluate_actions_impl(
 /// per frame. Actions already carry the evaluated value.
 pub fn clear_mouse_delta(mut mouse: ResMut<Mouse>) {
     mouse.delta = regia_core::math::Vec2::ZERO;
+    mouse.wheel_step = regia_core::math::Vec2::ZERO;
+}
+
+/// `FixedUpdate` (set [`crate::InputSet::Evaluation`], before [`evaluate_actions`]): advances the
+/// wheel-notch pulses one fixed step (ADR-16514). Each queued notch becomes a pulse that lasts one
+/// step, with a released step between two pulses of the same direction, so every notch is one
+/// press edge for the simulation however many steps a frame runs.
+pub(crate) fn step_wheel_pulses(mut mouse: ResMut<Mouse>) {
+    if mouse.notches.active() {
+        mouse.notches.step();
+    }
+}
+
+/// `PreUpdate` (set [`crate::InputSet::Evaluation`], before the evaluation): when the UI took this
+/// frame's wheel ([`crate::PointerClaims::wheel_claimed`]), the notches of this frame are dropped,
+/// so a list scrolled under the pointer does not pulse a game action on later steps.
+pub(crate) fn drop_claimed_wheel_notches(
+    claims: Option<Res<crate::PointerClaims>>,
+    mut mouse: ResMut<Mouse>,
+) {
+    if claims.is_some_and(|claims| claims.wheel_claimed()) {
+        mouse.notches.drop_frame();
+    }
 }
 
 /// Where this frame's mouse motion goes among the frame's fixed steps (ADR-5599).
@@ -1305,6 +1499,9 @@ pub(crate) struct MouseDeltaSchedule {
     steps_left: u32,
     /// Motion held back from the frame's earlier steps.
     held: regia_core::math::Vec2,
+    /// Wheel motion held back from the frame's earlier steps. The wheel axis follows the same
+    /// schedule as the motion.
+    held_wheel: regia_core::math::Vec2,
 }
 
 /// `PreUpdate` (set [`crate::InputSet::Evaluation`], before the zero-step-frame fallback):
@@ -1319,6 +1516,8 @@ pub(crate) fn plan_mouse_delta(
 ) {
     let held = std::mem::take(&mut schedule.held);
     mouse.delta += held;
+    let held_wheel = std::mem::take(&mut schedule.held_wheel);
+    mouse.wheel_step += held_wheel;
     // `App::update` inserts the default `FixedTime` when there is none.
     let mut probe = fixed.as_deref().cloned().unwrap_or_default();
     schedule.steps_left = probe.accumulate(time.sim_delta());
@@ -1334,9 +1533,13 @@ pub(crate) fn stage_mouse_delta(mut mouse: ResMut<Mouse>, mut schedule: ResMut<M
     if last {
         let held = std::mem::take(&mut schedule.held);
         mouse.delta += held;
+        let held_wheel = std::mem::take(&mut schedule.held_wheel);
+        mouse.wheel_step += held_wheel;
     } else {
         let motion = std::mem::take(&mut mouse.delta);
         schedule.held += motion;
+        let wheel = std::mem::take(&mut mouse.wheel_step);
+        schedule.held_wheel += wheel;
     }
 }
 
@@ -1346,6 +1549,9 @@ pub(crate) fn stage_mouse_delta(mut mouse: ResMut<Mouse>, mut schedule: ResMut<M
 /// it afresh. Step-level phases ([`ActionState::just_pressed`]) are recomputed by every
 /// evaluation and need no clearing.
 pub fn clear_frame_edges(mut actions: ResMut<Actions>) {
+    // The previous frame's step already published its press list. A banked frame must not
+    // still show it.
+    actions.step_press_frames.clear();
     for player in actions.players.values_mut() {
         for state in player.states.values_mut() {
             state.frame_fired = false;

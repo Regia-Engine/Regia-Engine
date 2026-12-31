@@ -456,6 +456,45 @@ impl Default for PerceptionSettings {
     }
 }
 
+/// Grass as cover from sight (ADR-16717). Off by default; it also needs a
+/// [`GrassCoverMap`](regia_scene::grass_cover::GrassCoverMap) resource.
+///
+/// Each clear sight ray is weighted by the grass it crosses: untouched with none, and down to
+/// nothing when it crosses [`Self::hide_distance_m`] of grass. The weighted rays are the visible
+/// fraction of the target, so partial cover slows the detection meter the way [`Visibility`] does,
+/// and full cover hides the target from a new look and a remembered one alike.
+#[derive(Resource, Reflect, Debug, Clone, Copy, Default, PartialEq)]
+#[reflect(Resource, Default)]
+pub struct GrassSight {
+    /// Meters of full-density grass, taller than the sight line, that hide a target. Half the
+    /// density takes twice the distance. `0` (the default), a negative or a non-finite value turns
+    /// the cover off.
+    pub hide_distance_m: f32,
+}
+
+impl GrassSight {
+    /// Whether grass hides anything.
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.hide_distance_m.is_finite() && self.hide_distance_m > 0.0
+    }
+
+    /// The fraction of a look from `eye` to `point` that the grass lets through, `0..=1`.
+    #[must_use]
+    pub fn seen_through(
+        &self,
+        grass: &regia_scene::grass_cover::GrassCoverMap,
+        eye: Vec3,
+        point: Vec3,
+    ) -> f32 {
+        if !self.is_on() {
+            return 1.0;
+        }
+        let crossed = grass.grass_between(eye, point, self.hide_distance_m);
+        1.0 - crossed / self.hide_distance_m
+    }
+}
+
 /// Counters for profiling and the agent protocol. Deterministic: they count fixed-step work.
 #[derive(Resource, Reflect, Debug, Clone, Default, PartialEq, Eq)]
 #[reflect(Resource, Default)]
@@ -832,6 +871,7 @@ pub struct PerceptionPlugin;
 
 impl Plugin for PerceptionPlugin {
     fn build(&self, app: &mut App) {
+        crate::dials::install(app.world_mut());
         // Arrival order of both sides of a sight pair: the visiting order, the score-tie break and
         // eviction follow it instead of the entity id (ids are record-time allocations, ADR-1347).
         regia_ecs::spawn_order::track_spawn_order::<Perception>(app.world_mut());
@@ -853,9 +893,11 @@ impl Plugin for PerceptionPlugin {
             .register_type::<LostReason>()
             .register_type::<Visibility>()
             .register_type::<SightSamples>()
+            .register_type::<GrassSight>()
             .register_type::<DetectionSample>()
             .init_resource::<Attitudes>()
             .init_resource::<PerceptionSettings>()
+            .init_resource::<GrassSight>()
             .init_resource::<PerceptionStats>()
             .init_resource::<PerceptionIntake>()
             .init_resource::<TeamKnowledge>()
@@ -868,6 +910,7 @@ impl Plugin for PerceptionPlugin {
             .add_systems(
                 FixedUpdate,
                 (
+                    crate::dials::apply_ai_dials,
                     sync_team_id_to_perception,
                     ensure_perceived,
                     perception_tick,
@@ -1499,7 +1542,7 @@ struct SpawnOrders<'w> {
 type MovedQuery<'w, 's> = Query<'w, 's, (), Or<(Changed<Transform>, Changed<GlobalTransform>)>>;
 
 /// The inputs past a system function's 16-parameter cap: orders, scratch, movement, squads,
-/// sight samples, visibility, the custom-sense registry and team knowledge.
+/// sight samples, visibility, the custom-sense registry, team knowledge and the grass cover.
 type PerceptionTail<'w, 's> = (
     SpawnOrders<'w>,
     Local<'s, TickScratch>,
@@ -1509,6 +1552,10 @@ type PerceptionTail<'w, 's> = (
     Query<'w, 's, &'static Visibility>,
     Option<Res<'w, PerceptionSenses>>,
     Option<ResMut<'w, TeamKnowledge>>,
+    (
+        Option<Res<'w, GrassSight>>,
+        Option<Res<'w, regia_scene::grass_cover::GrassCoverMap>>,
+    ),
 );
 
 /// `FixedUpdate`: one step of perception (see the module docs).
@@ -1531,10 +1578,17 @@ fn perception_tick(
     teams: Query<(Option<&Perceivable>, Option<&Perception>)>,
     poses: PoseQuery<'_, '_>,
     // The rest share this slot: a system function stops at 16 parameters.
-    (orders, mut scratch, moved, squads, sight_samples, visibility, senses, mut knowledge): PerceptionTail<
-        '_,
-        '_,
-    >,
+    (
+        orders,
+        mut scratch,
+        moved,
+        squads,
+        sight_samples,
+        visibility,
+        senses,
+        mut knowledge,
+        (grass_sight, grass_map),
+    ): PerceptionTail<'_, '_>,
 ) {
     stats.tick += 1;
     let tick = stats.tick;
@@ -1784,6 +1838,10 @@ fn perception_tick(
                 }
             }
         };
+        let grass = match (grass_sight.as_deref(), grass_map.as_deref()) {
+            (Some(sight), Some(map)) if sight.is_on() => Some((sight, map)),
+            _ => None,
+        };
         let budget = settings.sight_checks_per_tick;
         let mut checks = 0u32;
         let mut rays = 0u32;
@@ -1871,22 +1929,22 @@ fn perception_tick(
             if !allows || !in_cone {
                 continue;
             }
-            let fraction = if let Some(queries) = &queries {
-                let mut clear = 0u32;
+            let fraction = if queries.is_none() && grass.is_none() {
+                1.0
+            } else {
+                // Each clear ray counts 1, or less for the grass it crosses.
+                let mut clear = 0.0f32;
                 for index in 0..n_cast {
                     let point = aim + sample_offset(index, n_cast, candidate.bounds);
-                    rays = rays.saturating_add(1);
-                    if line_clear(queries, eye, point, observer.entity, candidate.entity, &poses) {
-                        clear = clear.saturating_add(1);
+                    if let Some(queries) = &queries {
+                        rays = rays.saturating_add(1);
+                        if !line_clear(queries, eye, point, observer.entity, candidate.entity, &poses) {
+                            continue;
+                        }
                     }
+                    clear += grass.map_or(1.0, |(sight, map)| sight.seen_through(map, eye, point));
                 }
-                if n_cast == 0 {
-                    0.0
-                } else {
-                    clear as f32 / n_cast as f32
-                }
-            } else {
-                1.0
+                if n_cast == 0 { 0.0 } else { clear / n_cast as f32 }
             };
             let threshold = settings.detection_threshold;
             let metering = threshold.is_finite() && threshold > 0.0;

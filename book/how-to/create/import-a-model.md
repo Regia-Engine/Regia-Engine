@@ -101,15 +101,17 @@ $ regia export usda --glb assets/models/crate.glb --out build/exchange/crate.usd
 
 A successful run prints the path, the byte count, the node count, and the mesh count, and
 exits 0. The stage is an `Xform` named `World` (`metersPerUnit` 1, `upAxis` Y) with one
-`Mesh` per triangle primitive. Materials, textures, skins, animation, cameras, lights, and
-morph targets are not written. The texture `t` coordinate is copied as stored.
+`Mesh` per triangle primitive, and the materials, skins, morph targets, first animation,
+cameras, and lights of the file. The textures are written beside the stage: move them together.
+The texture `t` coordinate is flipped to USD's lower-left origin. A `not copied: ...` line names
+each thing the stage cannot hold.
 
 | Code | What happened |
 |---|---|
 | `usda_glb_missing` | The `--glb` path does not exist. |
 | `usda_glb_invalid` | The file is not a glTF 2 binary, or a mesh value cannot be written. |
 | `usda_empty` | There is no triangle mesh. The output path is left untouched. |
-| `usda_write` | The stage could not be written. |
+| `usda_write` | The stage or a texture could not be written. |
 
 The field-by-field stage layout is on
 [Exporting a glTF binary to USDA](../../agents/export-usda.md).

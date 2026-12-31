@@ -86,9 +86,10 @@ fn section(bytes: &[u8], offset: u64, length: u64) -> Result<&[u8]> {
 struct MissingMip;
 
 /// Retain whole levels under the cap. `None` means the original file must be kept verbatim.
+/// `pub(crate)` so a profile pak can apply the same trim without a second encoder.
 /// Layout follows Khronos KTX 2.0 §§ 3.9–3.13: index in logical order, payload smallest first,
 /// DFD/KVD relocated unchanged, absent SGD zeroed, each level aligned to lcm(block bytes, 4).
-fn trim_ktx2(bytes: &[u8], max_edge: u32) -> Result<Option<Vec<u8>>> {
+pub(crate) fn trim_ktx2(bytes: &[u8], max_edge: u32) -> Result<Option<Vec<u8>>> {
     if let Some(reason) = regia_asset::hostile_ktx2_dfd(bytes) {
         bail!("texture_tier_ktx2: {reason}");
     }
@@ -284,6 +285,25 @@ fn material_texture_ids(source: &Path) -> Result<BTreeSet<AssetId>> {
 
 fn tier_payload(bytes: Vec<u8>, cap: u32, warned: &mut BTreeSet<AssetId>) -> Result<Vec<u8>> {
     let (mut header, payload) = regia_asset::decode_cooked_file(&bytes)?;
+    if header.type_tag == AssetTypeTag::image().0 {
+        let image = regia_asset::CookedImage::from_postcard(payload)
+            .context("texture_tier_image: invalid cooked image")?;
+        if cap == 0 || image.width.max(image.height) <= cap {
+            return Ok(bytes);
+        }
+        let settings = crate::texture_settings::TextureImporterSettings {
+            max_size: Some(cap),
+            ..crate::texture_settings::TextureImporterSettings::default()
+        };
+        let (width, height, rgba8) =
+            crate::cook_diet::with_texture_cap(None, || settings.fit(image.width, image.height, image.rgba8));
+        if width == image.width && height == image.height {
+            return Ok(bytes);
+        }
+        let reduced = regia_asset::CookedImage { width, height, rgba8 }.to_postcard()?;
+        header.payload_len = reduced.len() as u64;
+        return Ok(regia_asset::encode_cooked_file(&header, &reduced)?);
+    }
     if header.type_tag != AssetTypeTag::texture().0 {
         return Ok(bytes);
     }
@@ -362,8 +382,8 @@ const TIER_SIDECARS: [&str; 4] = [
 struct TierStamp {
     /// Build id of the ordinary chunk set the tier was cut from (for messages).
     source_build_id: String,
-    /// Hash of the ordinary content manifest (every chunk's size and hash) and the sidecars
-    /// copied into the tier: any recook of the source changes it.
+    /// Hash of the ordinary content manifest (every chunk's size and hash), the sidecars copied into
+    /// the tier and each chunk's registry: any recook of the source changes it.
     source_hash: String,
     /// The tier's name, cap and pak options: the other inputs of the tier's bytes.
     options: String,
@@ -385,13 +405,20 @@ impl TierStamp {
         let manifest = ContentManifest::read_from_dir(source)?
             .context("texture_tier_manifest: cook the chunk paks first")?;
         let mut hasher = blake3::Hasher::new();
-        for name in std::iter::once(regia_asset::content::CONTENT_MANIFEST_FILE).chain(TIER_SIDECARS) {
-            let bytes = match std::fs::read(source.join(name)) {
+        let copied = std::iter::once(regia_asset::content::CONTENT_MANIFEST_FILE)
+            .chain(TIER_SIDECARS)
+            .map(PathBuf::from);
+        let registries = manifest
+            .chunks
+            .iter()
+            .map(|chunk| regia_asset::registry::pak_registry_path(Path::new(&chunk.file)));
+        for name in copied.chain(registries) {
+            let bytes = match std::fs::read(source.join(&name)) {
                 Ok(bytes) => Some(bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e).with_context(|| format!("reading {name}")),
+                Err(e) => return Err(e).with_context(|| format!("reading {}", name.display())),
             };
-            hasher.update(name.as_bytes());
+            hasher.update(name.to_string_lossy().as_bytes());
             hasher.update(&[u8::from(bytes.is_some())]);
             if let Some(bytes) = bytes {
                 hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -436,10 +463,10 @@ impl TierStamp {
 
 /// The pak files of `destination` when it is a finished tier cut from exactly `stamp`'s source
 /// with the same options (R3), else `None`. The check is the stamp, the manifest, the file set
-/// (an unlisted file means the directory is not what a cook writes) and each chunk's size; it
-/// does not re-hash the chunks, which is the cost a skip exists to avoid. Delete the tier
-/// directory to force a rebuild.
-fn current_tier(destination: &Path, stamp: &TierStamp) -> Result<Option<Vec<PathBuf>>> {
+/// (an unlisted file means the directory is not what a cook writes) and each chunk's length and
+/// content digest. A same-size edit is not current. A digest that cannot be read is not current,
+/// nor is a chunk without a readable registry when the one in `source` has it.
+fn current_tier(source: &Path, destination: &Path, stamp: &TierStamp) -> Result<Option<Vec<PathBuf>>> {
     if TierStamp::read(destination).as_ref() != Some(stamp) {
         return Ok(None);
     }
@@ -453,10 +480,17 @@ fn current_tier(destination: &Path, stamp: &TierStamp) -> Result<Option<Vec<Path
     for chunk in &manifest.chunks {
         let pak = destination.join(&chunk.file);
         let registry = regia_asset::registry::pak_registry_path(&pak);
+        let lost = !matches!(
+            regia_asset::registry::AssetRegistry::read_from(&registry),
+            Ok(Some(_))
+        );
+        if lost && regia_asset::registry::pak_registry_path(&source.join(&chunk.file)).is_file() {
+            return Ok(None);
+        }
         expected.extend(registry.file_name().map(ToOwned::to_owned));
         expected.insert(chunk.file.clone().into());
-        match std::fs::metadata(&pak) {
-            Ok(meta) if meta.len() == chunk.size => paks.push(pak),
+        match (std::fs::metadata(&pak), hash_file(&pak)) {
+            (Ok(meta), Ok(hash)) if meta.len() == chunk.size && hash == chunk.hash => paks.push(pak),
             _ => return Ok(None),
         }
     }
@@ -539,7 +573,10 @@ fn write_tier(
             .toc
             .entries
             .iter()
-            .filter(|e| e.type_tag == AssetTypeTag::texture().0 && material_maps.contains(&e.id))
+            .filter(|e| {
+                (e.type_tag == AssetTypeTag::texture().0 || e.type_tag == AssetTypeTag::image().0)
+                    && material_maps.contains(&e.id)
+            })
             .map(|e| e.id)
             .collect();
         let has_textures = !texture_ids.is_empty();
@@ -618,20 +655,21 @@ fn write_tier(
 
 /// Derive complete alternative chunk sets under `pak_dir/texture_tiers/NAME/`.
 ///
-/// The ordinary chunk set must already be cooked. Ordinary 2D material maps retain only whole
-/// mips at or below their tier edge, with the same asset ID. UI, HDR/float, cube/array/volume,
-/// terrain VT, HLOD and voxel assets, and textures without a capped material slot stay verbatim.
-/// Other entries, chunk membership, dependencies,
-/// delivery rules and registries are preserved. No encoder runs and no source/cache is changed.
-/// Reduced tiers have an existing-format content manifest with updated hashes and build identity;
-/// unlimited tiers keep the original manifest identity as well as the original pak bytes.
+/// The ordinary chunk set must already be cooked. Ordinary 2D material maps (`CookedTexture` KTX2
+/// chains and `CookedImage` RGBA8 maps) are reduced to at most their tier edge, keeping the same
+/// asset ID (`CookedTexture` retains whole mips without re-encoding; `CookedImage` halves via the
+/// box filter). UI, HDR/float, cube/array/volume, terrain VT, HLOD and voxel assets, and textures
+/// without a capped material slot stay verbatim. Other entries, chunk membership, dependencies,
+/// delivery rules and registries are preserved. No GPU block encoder runs and no source/cache is
+/// changed. Reduced tiers have an existing-format content manifest with updated hashes and build
+/// identity; unlimited tiers keep the original manifest identity as well as the original pak bytes.
 /// A successful tier replaces its previous directory; a failure leaves the previous tier intact.
 /// Empty `tiers` does no I/O. `compress` should match the ordinary cook's pak compression option.
 /// A texture with no authored mip at or below the cap stays verbatim and emits
 /// `texture_tier_missing_mip` once per asset ID for this call, across all chunks and tiers.
 ///
 /// # Errors
-/// Duplicate names, invalid cached KTX2 or material data, supercompression that
+/// Duplicate names, invalid cached KTX2, image or material data, supercompression that
 /// the runtime cannot load, a source pak inconsistent with its manifest, or filesystem errors.
 pub fn write_texture_tier_paks(
     pak_dir: &Path,
@@ -675,7 +713,7 @@ pub fn write_texture_tier_paks_with(
         let backup = root.join(format!(".{}-{nonce}.old", tier.name()));
         let destination = root.join(tier.name());
         let stamp = TierStamp::of(pak_dir, tier, (compress, min_ratio))?;
-        if let Some(current) = current_tier(&destination, &stamp)? {
+        if let Some(current) = current_tier(pak_dir, &destination, &stamp)? {
             tracing::info!(
                 target: "regia_asset_pipeline",
                 tier = tier.name(),
@@ -719,15 +757,21 @@ pub fn write_texture_tier_paks_with(
         result.with_context(|| format!("texture tier {}", tier.name()))?;
     }
     if !tiers.is_empty() {
+        let requested: BTreeSet<&str> = tiers.iter().map(|tier| tier.name()).collect();
         for stale in stale_tier_dirs(pak_dir)? {
+            if requested.contains(stale.name.as_str()) {
+                continue;
+            }
             tracing::warn!(
                 target: "regia_asset_pipeline",
                 tier = %stale.name,
                 cut_from = stale.cut_from.as_deref().unwrap_or("unknown (no stamp)"),
-                "texture_tier_stale: texture_tiers/{} was not cut from the chunk set beside it; \
-                 cook it again with --texture-tier or delete the directory before shipping it",
+                "texture_tier_stale: removing texture_tiers/{} (not cut from the chunk set beside it)",
                 stale.name
             );
+            let dir = pak_dir.join("texture_tiers").join(&stale.name);
+            std::fs::remove_dir_all(&dir)
+                .with_context(|| format!("removing stale texture tier {}", stale.name))?;
         }
     }
     Ok(paks)
@@ -1459,36 +1503,40 @@ mod tests {
     }
 
     /// G-05: a tier whose source chunks and options are unchanged is not rebuilt.
-    /// The proof is a same-size sentinel in the tier pak that a rebuild would overwrite.
+    /// `current_tier` is the skip: an unmodified directory is current, so the second write
+    /// leaves those bytes. A same-size edit is covered by
+    /// `kib_asset_cook_cache_same_size_tier_pak_edit_rebuilds`.
     #[test]
     fn a_tier_with_unchanged_source_and_options_is_not_rebuilt() {
         let fixture = TierFixture::new("texture-tier-skip", "build-1");
         let low: TextureTier = "LOW=1024".parse().expect("tier");
         let first = write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("first");
         let pak = fixture.tier_pak("LOW");
-        let rebuilt_bytes = std::fs::read(&pak).expect("tier pak");
-        let mut marked = rebuilt_bytes.clone();
-        *marked.last_mut().expect("bytes") ^= 0xff;
-        std::fs::write(&pak, &marked).expect("sentinel");
+        let original = std::fs::read(&pak).expect("tier pak");
+        let dest = fixture.out.join("texture_tiers/LOW");
+        let stamp = TierStamp::read(&dest).expect("stamp");
+        assert!(
+            current_tier(&fixture.out, &dest, &stamp)
+                .expect("check")
+                .is_some(),
+            "an unmodified tier is current"
+        );
         let again = write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("again");
         assert_eq!(again, first, "a skipped tier still reports its paks");
-        assert!(
-            std::fs::read(&pak).expect("tier pak") == marked,
-            "an unchanged tier was rewritten"
+        assert_eq!(
+            std::fs::read(&pak).expect("tier pak"),
+            original,
+            "an unchanged tier keeps its bytes"
         );
         // A different cap or compression is a different tier and is built again.
         let lower: TextureTier = "LOW=512".parse().expect("tier");
         write_texture_tier_paks(&fixture.out, &[lower], false).expect("other cap");
-        assert_ne!(
-            std::fs::read(&pak).expect("tier pak"),
-            marked,
-            "a changed cap must rebuild"
-        );
-        std::fs::write(&pak, &marked).expect("sentinel");
+        let capped = std::fs::read(&pak).expect("tier pak");
+        assert_ne!(capped, original, "a changed cap must rebuild");
         write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), true).expect("compressed");
         assert_ne!(
             std::fs::read(&pak).expect("tier pak"),
-            marked,
+            capped,
             "changed pak options must rebuild"
         );
     }
@@ -1526,8 +1574,8 @@ mod tests {
     }
 
     /// G-05: a tier directory cut from an older cook, or by a cook that wrote no
-    /// stamp, is reported as stale; one cut from the source now beside it is not. The ordinary
-    /// chunk set and the tier files are never touched by the check.
+    /// stamp, is reported as stale; one cut from the source now beside it is not.
+    /// The reporter does not delete. A later tier write removes what it reported.
     #[test]
     fn tier_directories_from_an_older_cook_are_reported_stale() {
         let fixture = TierFixture::new("texture-tier-stale", "build-1");
@@ -1554,15 +1602,361 @@ mod tests {
                 ("LOW", Some("build-1"))
             ]
         );
-        // Cutting LOW again clears LOW only; the report never deletes anything.
+        // Cutting LOW again removes the directories the reporter listed and keeps LOW.
         write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("LOW again");
         let names: Vec<_> = stale_tier_dirs(&fixture.out)
             .expect("check")
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(names, ["HIGH", "LEGACY"]);
-        assert!(legacy.join("textures.fpak").exists());
-        assert!(fixture.tier_pak("HIGH").exists());
+        assert!(
+            names.is_empty(),
+            "removed stale tiers are not reported again: {names:?}"
+        );
+        assert!(!legacy.exists(), "a stamp-less tier directory is removed");
+        assert!(
+            !fixture.tier_pak("HIGH").exists(),
+            "the old HIGH directory is removed"
+        );
+        assert!(fixture.tier_pak("LOW").exists(), "the tier this cook wrote stays");
+    }
+
+    /// A same-size edit of a finished tier pak is a different file: the skip compares the chunk
+    /// digest, and the next write restores the tier cut from the source.
+    #[test]
+    fn kib_asset_cook_cache_same_size_tier_pak_edit_rebuilds() {
+        let fixture = TierFixture::new("kib-tier-digest", "build-1");
+        let low: TextureTier = "LOW=1024".parse().expect("tier");
+        write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("first");
+        let dest = fixture.out.join("texture_tiers/LOW");
+        let pak = fixture.tier_pak("LOW");
+        let original = std::fs::read(&pak).expect("tier pak");
+        let stamp = TierStamp::read(&dest).expect("stamp");
+        assert!(
+            current_tier(&fixture.out, &dest, &stamp)
+                .expect("check")
+                .is_some(),
+            "an unmodified tier is current"
+        );
+        let mut edited = original.clone();
+        *edited.last_mut().expect("bytes") ^= 0xff;
+        assert_eq!(edited.len(), original.len(), "the edit keeps the chunk length");
+        std::fs::write(&pak, &edited).expect("same-size edit");
+        assert!(
+            current_tier(&fixture.out, &dest, &stamp)
+                .expect("check")
+                .is_none(),
+            "a same-size edit of a tier pak must miss the cache"
+        );
+        write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("rebuild");
+        assert_eq!(
+            std::fs::read(&pak).expect("rebuilt"),
+            original,
+            "the edited tier pak is replaced from the source"
+        );
+        let stamp = TierStamp::read(&dest).expect("stamp after rebuild");
+        assert!(
+            current_tier(&fixture.out, &dest, &stamp)
+                .expect("check")
+                .is_some(),
+            "unchanged content is current again"
+        );
+    }
+
+    /// A tier directory cut from another source, and one with no stamp, are removed when a tier
+    /// cook runs. A tier cut from the source beside it stays when this cook does not name it.
+    #[test]
+    fn kib_asset_cook_cache_stale_tier_directory_is_removed() {
+        let fixture = TierFixture::new("kib-tier-stale-rm", "build-1");
+        let low: TextureTier = "LOW=1024".parse().expect("tier");
+        let high: TextureTier = "HIGH=2048".parse().expect("tier");
+        write_texture_tier_paks(&fixture.out, &[low.clone(), high.clone()], false).expect("both");
+        let legacy = fixture.out.join("texture_tiers/LEGACY");
+        std::fs::create_dir_all(&legacy).expect("legacy");
+        std::fs::write(legacy.join("textures.fpak"), b"older cook").expect("legacy pak");
+        fixture.cook("build-2");
+        let listed: Vec<_> = stale_tier_dirs(&fixture.out)
+            .expect("check")
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(listed.iter().any(|n| n == "HIGH"), "{listed:?}");
+        assert!(listed.iter().any(|n| n == "LEGACY"), "{listed:?}");
+        write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("LOW");
+        assert!(
+            !fixture.tier_pak("HIGH").exists(),
+            "the old HIGH directory is removed"
+        );
+        assert!(!legacy.exists(), "a stamp-less tier directory is removed");
+        assert!(fixture.tier_pak("LOW").exists(), "the tier this cook wrote stays");
+    }
+
+    /// A tier whose stamp still names the source beside it is left in place when a later cook
+    /// does not ask for that tier.
+    #[test]
+    fn kib_asset_cook_cache_current_unrequested_tier_stays() {
+        let fixture = TierFixture::new("kib-tier-keep", "build-1");
+        let low: TextureTier = "LOW=1024".parse().expect("tier");
+        let high: TextureTier = "HIGH=2048".parse().expect("tier");
+        write_texture_tier_paks(&fixture.out, &[low.clone(), high], false).expect("both");
+        let high_bytes = std::fs::read(fixture.tier_pak("HIGH")).expect("HIGH");
+        write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("LOW only");
+        assert_eq!(
+            std::fs::read(fixture.tier_pak("HIGH")).expect("HIGH stays"),
+            high_bytes,
+            "a current tier this cook did not name stays"
+        );
+    }
+
+    fn image_file(id: regia_asset::AssetId, edge: u32) -> Vec<u8> {
+        let image = regia_asset::CookedImage {
+            width: edge,
+            height: edge,
+            rgba8: [120, 180, 220, 255].repeat((edge * edge) as usize),
+        };
+        let payload = image.to_postcard().expect("image");
+        regia_asset::encode_cooked_file(
+            &regia_asset::CookedHeader {
+                format_version: regia_asset::COOKED_FORMAT_VERSION,
+                type_tag: AssetTypeTag::image().0,
+                asset_id: id,
+                importer_version: 1_000_000,
+                dependencies: vec![],
+                payload_len: payload.len() as u64,
+            },
+            &payload,
+        )
+        .expect("image wrapper")
+    }
+
+    /// Texture tiers reduce eligible material-referenced `CookedImage` entries alongside
+    /// `CookedTexture`, update their registry size, preserve small/unreferenced/excluded images and
+    /// `ULTRA=0` verbatim, and keep the previous tier intact when a cooked image is corrupt.
+    #[test]
+    fn kib_asset_cook_cache_texture_tiers_reduce_material_cooked_image() {
+        use crate::chunks::{Assignment, ChunkRules, ChunkWriteOptions, write_chunks};
+        use regia_asset::{AssetId, ManifestEntry};
+
+        let scratch = regia_test_utils::TempDir::new("kib-tier-cooked-image");
+        let cache = scratch.join("cache");
+        let out = scratch.join("paks");
+        std::fs::create_dir_all(&cache).expect("cache");
+
+        let material_img = AssetId::new_random();
+        let small_img = AssetId::new_random();
+        let unreferenced_img = AssetId::new_random();
+        let hlod_img = AssetId::new_random();
+        let mat_main = AssetId::new_random();
+        let mat_hlod = AssetId::new_random();
+
+        let mat_img_bytes = image_file(material_img, 64);
+        let small_img_bytes = image_file(small_img, 16);
+        let unref_img_bytes = image_file(unreferenced_img, 64);
+        let hlod_img_bytes = image_file(hlod_img, 64);
+
+        let mut authored_main = regia_asset::MaterialAssetRon::default_standard();
+        authored_main.base.base_color_map = Some(regia_asset::TextureSlot::Asset(material_img));
+        authored_main.base.emissive_map = Some(regia_asset::TextureSlot::Asset(small_img));
+        let main_payload = regia_asset::CookedStandardMaterial::new(authored_main)
+            .to_postcard()
+            .expect("material");
+        let main_mat_bytes = regia_asset::encode_cooked_file(
+            &regia_asset::CookedHeader {
+                format_version: regia_asset::COOKED_FORMAT_VERSION,
+                type_tag: AssetTypeTag::standard_material().0,
+                asset_id: mat_main,
+                importer_version: 1_000_000,
+                dependencies: vec![material_img, small_img],
+                payload_len: main_payload.len() as u64,
+            },
+            &main_payload,
+        )
+        .expect("material wrapper");
+
+        for (id, bytes) in [
+            (material_img, &mat_img_bytes),
+            (small_img, &small_img_bytes),
+            (unreferenced_img, &unref_img_bytes),
+            (hlod_img, &hlod_img_bytes),
+            (mat_main, &main_mat_bytes),
+            (mat_hlod, &material_file(mat_hlod, hlod_img)),
+        ] {
+            std::fs::write(cache.join(regia_asset::cooked_file_name(id)), bytes).expect("write");
+        }
+
+        AssetManifest {
+            entries: vec![
+                ManifestEntry {
+                    path: "assets/raw_albedo.png".into(),
+                    id: material_img,
+                    type_path: "regia_asset::CookedImage".into(),
+                },
+                ManifestEntry {
+                    path: "assets/raw_small.png".into(),
+                    id: small_img,
+                    type_path: "regia_asset::CookedImage".into(),
+                },
+                ManifestEntry {
+                    path: "assets/raw_ui.png".into(),
+                    id: unreferenced_img,
+                    type_path: "regia_asset::CookedImage".into(),
+                },
+                ManifestEntry {
+                    path: "assets/map.level.ron#hlod/0/atlas/raw".into(),
+                    id: hlod_img,
+                    type_path: "regia_asset::CookedImage".into(),
+                },
+                ManifestEntry {
+                    path: "assets/raw.material.ron".into(),
+                    id: mat_main,
+                    type_path: "regia_asset::CookedStandardMaterial".into(),
+                },
+                ManifestEntry {
+                    path: "assets/hlod.material.ron".into(),
+                    id: mat_hlod,
+                    type_path: "regia_asset::CookedStandardMaterial".into(),
+                },
+            ],
+        }
+        .write_to_cache(&cache)
+        .expect("manifest");
+
+        let assignment = Assignment {
+            chunk_of: BTreeMap::from([
+                (material_img, "textures".into()),
+                (small_img, "textures".into()),
+                (unreferenced_img, "textures".into()),
+                (hlod_img, "textures".into()),
+                (mat_main, "base".into()),
+                (mat_hlod, "base".into()),
+            ]),
+            ..Default::default()
+        };
+        let options = ChunkWriteOptions {
+            compress: false,
+            build_id: "img-tier-1".into(),
+            platform: "linux".into(),
+            ..Default::default()
+        };
+        write_chunks(&cache, &out, &assignment, &ChunkRules::default(), &options).expect("chunks");
+
+        let low: TextureTier = "LOW=16".parse().expect("low");
+        let ultra: TextureTier = "ULTRA=0".parse().expect("ultra");
+        write_texture_tier_paks(&out, &[low.clone(), ultra], false).expect("tier paks");
+
+        let full_pak = std::fs::read(out.join("textures.fpak")).expect("full");
+        assert_eq!(
+            std::fs::read(out.join("texture_tiers/ULTRA/textures.fpak")).expect("ultra"),
+            full_pak,
+            "ULTRA=0 must stay byte-identical"
+        );
+
+        let low_pak_path = out.join("texture_tiers/LOW/textures.fpak");
+        let low_pak_bytes = std::fs::read(&low_pak_path).expect("low bytes");
+        assert!(
+            low_pak_bytes.len() < full_pak.len(),
+            "reducing the 64x64 CookedImage must shrink the LOW pak"
+        );
+
+        let low_pak = PakReader::open(&low_pak_path).expect("low pak");
+        let reduced_entry = low_pak.read_decompressed(material_img).expect("reduced entry");
+        let (_, reduced_img) = regia_asset::load_image_bytes(&reduced_entry).expect("valid cooked image");
+        assert_eq!((reduced_img.width, reduced_img.height), (16, 16));
+        assert_eq!(
+            low_pak.read_decompressed(small_img).expect("small"),
+            small_img_bytes,
+            "a CookedImage already within the cap stays verbatim"
+        );
+        assert_eq!(
+            low_pak.read_decompressed(unreferenced_img).expect("unref"),
+            unref_img_bytes,
+            "an unreferenced CookedImage stays verbatim"
+        );
+        assert_eq!(
+            low_pak.read_decompressed(hlod_img).expect("hlod"),
+            hlod_img_bytes,
+            "an excluded #hlod/ CookedImage stays verbatim"
+        );
+        let registry = regia_asset::registry::AssetRegistry::read_from(
+            &regia_asset::registry::pak_registry_path(&low_pak_path),
+        )
+        .expect("registry")
+        .expect("present");
+        assert_eq!(
+            registry.by_path("assets/raw_albedo.png").expect("record").size,
+            reduced_entry.len() as u64,
+            "registry size must match the reduced CookedImage"
+        );
+        drop(low_pak);
+
+        // Corrupt CookedImage payload fails cleanly and preserves the previous LOW tier.
+        let corrupt = regia_asset::encode_cooked_file(
+            &regia_asset::CookedHeader {
+                format_version: regia_asset::COOKED_FORMAT_VERSION,
+                type_tag: AssetTypeTag::image().0,
+                asset_id: material_img,
+                importer_version: 1_000_000,
+                dependencies: vec![],
+                payload_len: 3,
+            },
+            b"bad",
+        )
+        .expect("corrupt wrapper");
+        std::fs::write(cache.join(regia_asset::cooked_file_name(material_img)), corrupt).expect("corrupt");
+        write_chunks(
+            &cache,
+            &out,
+            &assignment,
+            &ChunkRules::default(),
+            &ChunkWriteOptions {
+                build_id: "img-tier-2".into(),
+                ..options
+            },
+        )
+        .expect("corrupt chunks");
+        let err = write_texture_tier_paks(&out, &[low], false).expect_err("corrupt image must fail");
+        let text = format!("{err:#}");
+        assert!(text.contains("texture_tier_image"), "{text}");
+        assert_eq!(
+            std::fs::read(&low_pak_path).expect("preserved low"),
+            low_pak_bytes,
+            "failed rebuild must preserve the previous tier pak"
+        );
+    }
+
+    /// A tier carries the registries of its chunks: a source registry with other tags, or a lost
+    /// tier registry, makes the tier out of date although no pak changed.
+    #[test]
+    fn a_changed_or_lost_registry_rebuilds_the_tier() {
+        use regia_asset::registry::{AssetRegistry, pak_registry_path};
+        let fixture = TierFixture::new("texture-tier-registry", "build-1");
+        let low: TextureTier = "LOW=1024".parse().expect("tier");
+        write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("first");
+        let source = pak_registry_path(&fixture.out.join("textures.fpak"));
+        let copy = pak_registry_path(&fixture.tier_pak("LOW"));
+        let tagged = |path: &Path| {
+            AssetRegistry::read_from(path)
+                .expect("read")
+                .expect("registry")
+                .entries()
+                .all(|e| e.tags.get("biome").map(String::as_str) == Some("desert"))
+        };
+        assert!(!tagged(&copy));
+        let registry = AssetRegistry::read_from(&source)
+            .expect("read")
+            .expect("registry");
+        let entries = registry.entries().cloned().map(|mut entry| {
+            entry.tags.insert("biome".into(), "desert".into());
+            entry
+        });
+        AssetRegistry::from_entries(entries)
+            .write_to(&source)
+            .expect("write");
+        assert_eq!(stale_tier_dirs(&fixture.out).expect("stale").len(), 1);
+        write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("second");
+        assert!(tagged(&copy), "the tier follows the source registry");
+        std::fs::remove_file(&copy).expect("remove");
+        write_texture_tier_paks(&fixture.out, std::slice::from_ref(&low), false).expect("third");
+        assert!(tagged(&copy), "a lost tier registry comes back");
     }
 }

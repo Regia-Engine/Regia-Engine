@@ -202,6 +202,7 @@ impl LevelGizmoDrag {
 
     /// Resolves the transient poses before an explicit save snapshots the level.
     pub(crate) fn cancel_preview(world: &mut World) {
+        crate::grow_select::cancel_live(world);
         world.remove_resource::<ModalRequest>();
         if let Some(mut state) = world.remove_resource::<Self>() {
             state.cancel(world);
@@ -221,6 +222,7 @@ impl LevelGizmoDrag {
 
     /// Clears a preview when its pane is no longer drawn in its window.
     pub(crate) fn cancel_hidden(ctx: &egui::Context, world: &mut World) {
+        crate::grow_select::ui::cancel_hidden(ctx, world);
         if world
             .get_resource::<Self>()
             .and_then(|state| state.live.as_ref())
@@ -335,6 +337,9 @@ struct PointerDrag {
     /// The primary entity and its world position when the drag started: what the slide direction
     /// is measured from.
     primary_start: Option<(Entity, Vec3)>,
+    /// How the gizmo's frame sat on the surface below it when the drag started; read once, so a
+    /// drag across other surfaces does not change it.
+    rest: Option<crate::surface_tools::RestOffset>,
 }
 
 struct DragStart<'a> {
@@ -384,6 +389,11 @@ impl PointerDrag {
                 Vec3::from(crate::hierarchy_ops::world_affine(world, e).translation),
             )
         });
+        let rest = if start.mode == GizmoMode::Translate {
+            crate::surface_tools::rest_offset(world, &edit.frame, &selected)
+        } else {
+            None
+        };
         Self {
             edit,
             pane: start.pane,
@@ -409,6 +419,7 @@ impl PointerDrag {
             readout: None,
             vertex_offsets,
             primary_start,
+            rest,
         }
     }
 
@@ -1368,7 +1379,12 @@ fn snapped_pose(
     if surface.enabled
         && let Some(hit) = crate::surface_tools::surface_at(world, &pane.view, size, local, pane.selected)
     {
-        return crate::surface_tools::surface_snap_pose(&drag.edit.frame, &hit, &surface);
+        return match &drag.rest {
+            Some(rest) if surface.rest => {
+                crate::surface_tools::surface_rest_pose(&drag.edit.frame, rest, &hit, &surface)
+            }
+            _ => crate::surface_tools::surface_snap_pose(&drag.edit.frame, &hit, &surface),
+        };
     }
     pose
 }

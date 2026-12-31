@@ -5,8 +5,6 @@
 //! back to 150. All three runs end on the same core `StateHash` and the same facade digest.
 //!
 //! The cross-platform legs run this file on every target the platform lanes cover.
-
-#![cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Duration;
@@ -52,7 +50,6 @@ fn boxed(x: f32, y: f32, z: f32) -> ColliderShape {
         half_extents: Vec3::new(x, y, z),
     }
 }
-
 /// Builds the mixed scene and returns the app.
 fn scene() -> App {
     let mut app = app();
@@ -141,7 +138,6 @@ fn run(app: &mut App, steps: u32) {
         app.update();
     }
 }
-
 /// The core state hash and the facade digest of the world.
 fn hashes(app: &App) -> (u64, u64) {
     let physics = app.world().resource::<PhysicsWorld>();
@@ -150,7 +146,6 @@ fn hashes(app: &App) -> (u64, u64) {
         .expect("phys_v2 reports a core state hash");
     (core, physics.state_digest())
 }
-
 #[test]
 fn phys_v2_mixed_scene_is_deterministic_across_runs_and_a_save_restore() {
     let mut first = scene();
@@ -193,7 +188,6 @@ fn phys_v2_mixed_scene_is_deterministic_across_runs_and_a_save_restore() {
         a.0, a.1, info.mode
     );
 }
-
 #[test]
 fn backend_info_names_phys_v2_and_its_gaps() {
     let world = PhysicsWorld::default();

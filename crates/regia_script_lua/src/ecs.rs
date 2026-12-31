@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ECS wiring: [`EcsModWorld`] (the `ModWorld` over a `World`) and [`LuaModsPlugin`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use regia_app::prelude::*;
 use regia_core::id::Name as InternedName;
@@ -18,6 +18,8 @@ use crate::host::LuaMods;
 use crate::sandbox::LuaLimits;
 use crate::value::ScriptValue;
 use crate::world::ModWorld;
+
+mod view;
 
 /// Marks an entity a mod spawned; only that mod may despawn it.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
@@ -386,6 +388,15 @@ impl ModWorld for EcsModWorld<'_> {
         (component.decl == decl).then(|| component.values())
     }
 
+    fn component_prop(&mut self, entity: u64, decl: &str, key: &str) -> Option<ScriptValue> {
+        let entity = self.entity(entity)?;
+        let component = self.world.get::<LuaComponent>(entity)?;
+        if component.decl != decl {
+            return None;
+        }
+        component.props.get(key).map(LuaValue::to_script)
+    }
+
     fn set_component_props(&mut self, entity: u64, decl: &str, props: Vec<(String, ScriptValue)>) -> bool {
         let Some(entity) = self.entity(entity) else {
             return false;
@@ -450,17 +461,11 @@ impl ModWorld for EcsModWorld<'_> {
     }
 
     fn metadata(&mut self, entity: u64, key: &str) -> Option<ScriptValue> {
-        use regia_scene::entity_data::{EntityMetadata, MetadataValue};
         let entity = self.entity(entity)?;
-        let value = self.world.get::<EntityMetadata>(entity)?.get(key)?;
-        Some(match value {
-            MetadataValue::Bool(b) => ScriptValue::Bool(*b),
-            // Lua 5.1 numbers are doubles: integers past 2^53 lose their low bits.
-            MetadataValue::Int(i) => ScriptValue::Number(*i as f64),
-            MetadataValue::Float(f) => ScriptValue::Number(*f),
-            MetadataValue::Text(s) => ScriptValue::String(s.clone()),
-            MetadataValue::Vec3(v) => ScriptValue::Vec3([v.x, v.y, v.z]),
-        })
+        self.world
+            .get::<regia_scene::entity_data::EntityMetadata>(entity)?
+            .get(key)
+            .map(metadata_value)
     }
 
     fn metadata_keys(&mut self, entity: u64) -> Vec<String> {
@@ -471,6 +476,25 @@ impl ModWorld for EcsModWorld<'_> {
             .get::<regia_scene::entity_data::EntityMetadata>(entity)
             .map(|metadata| metadata.keys().map(str::to_owned).collect())
             .unwrap_or_default()
+    }
+
+    /// Only with the plugin's lookup index: without it a lookup walks the world through a query,
+    /// which needs the world to itself.
+    fn view(&mut self) -> Option<&dyn crate::world::ModWorldView> {
+        if self.lookups_ready() { Some(self) } else { None }
+    }
+}
+
+/// An entity's metadata value as a script sees it.
+fn metadata_value(value: &regia_scene::entity_data::MetadataValue) -> ScriptValue {
+    use regia_scene::entity_data::MetadataValue;
+    match value {
+        MetadataValue::Bool(b) => ScriptValue::Bool(*b),
+        // Lua 5.1 numbers are doubles: integers past 2^53 lose their low bits.
+        MetadataValue::Int(i) => ScriptValue::Number(*i as f64),
+        MetadataValue::Float(f) => ScriptValue::Number(*f),
+        MetadataValue::Text(s) => ScriptValue::String(s.clone()),
+        MetadataValue::Vec3(v) => ScriptValue::Vec3([v.x, v.y, v.z]),
     }
 }
 
@@ -512,6 +536,8 @@ pub struct LuaModsPlugin {
     watch_every: u32,
     authority: ScriptAuthority,
     host_commands: HostCommandRules,
+    parallel: bool,
+    tick_workers: usize,
 }
 
 impl LuaModsPlugin {
@@ -525,7 +551,25 @@ impl LuaModsPlugin {
             watch_every: 0,
             authority: ScriptAuthority::Host,
             host_commands: HostCommandRules::default(),
+            parallel: true,
+            tick_workers: 0,
         }
+    }
+
+    /// Whether mods whose manifests set `parallel_tick` tick in parallel (the default);
+    /// [`LuaMods::set_parallel_ticks`] changes it later.
+    #[must_use]
+    pub fn with_parallel_ticks(mut self, on: bool) -> Self {
+        self.parallel = on;
+        self
+    }
+
+    /// Caps the threads one group of parallel mods uses ([`LuaMods::set_tick_workers`]); 0, the
+    /// default, is one per compute pool thread.
+    #[must_use]
+    pub fn with_tick_workers(mut self, workers: usize) -> Self {
+        self.tick_workers = workers;
+        self
     }
 
     /// Runs the mods on `authority`'s side of a networked game (ADR-8466): a client uses
@@ -567,20 +611,58 @@ impl LuaModsPlugin {
     }
 }
 
+/// The places [`LuaModsPlugin`] runs mods, so game systems can order against them.
+///
+/// Every set's system takes the world to itself, so ordering against a set behaves the same under
+/// every schedule executor. Events a mod emits (`regia.emit`) wait on [`LuaMods`] until a system
+/// calls [`LuaMods::drain_emitted`]; a game drains them in [`LuaModsSet::DrainEmitted`] (or any
+/// system ordered `.after(LuaModsSet::Tick)`) to see the events of the same fixed step.
+///
+/// ```
+/// use regia_app::prelude::*;
+/// use regia_script_lua::{LuaMods, LuaModsPlugin, LuaModsSet};
+///
+/// fn route_mod_events(mut mods: ResMut<LuaMods>) {
+///     for event in mods.drain_emitted() {
+///         let _ = (event.mod_id, event.name);
+///     }
+/// }
+///
+/// let mut app = App::new();
+/// app.add_plugins(LuaModsPlugin::new(Vec::new()));
+/// app.add_systems(FixedUpdate, route_mod_events.in_set(LuaModsSet::DrainEmitted));
+/// ```
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LuaModsSet {
+    /// `FixedUpdate`: every running mod's `on_tick`, in load order.
+    Tick,
+    /// `FixedUpdate`, after [`LuaModsSet::Tick`]: where a game drains the events the tick emitted.
+    /// The plugin puts no system here.
+    DrainEmitted,
+    /// `Update`: every running mod's `on_update`, in load order.
+    Update,
+}
+
 impl Plugin for LuaModsPlugin {
     fn build(&self, app: &mut App) {
         let mut mods = LuaMods::new(self.seed, self.limits)
             .with_authority(self.authority)
             .with_host_commands(self.host_commands.clone());
         mods.set_watch(self.watch_every);
+        mods.set_parallel_ticks(self.parallel);
+        mods.set_tick_workers(self.tick_workers);
         app.insert_resource(mods);
         app.insert_resource(PendingLuaMods(self.mods.clone()));
         // Script components persist in scenes through the reflection codec.
         app.register_type::<LuaComponent>()
             .register_type::<crate::components::LuaValue>();
-        app.add_systems(Startup, load_pending_mods);
-        app.add_systems(Update, lua_mods_update);
-        app.add_systems(FixedUpdate, lua_mods_tick);
+        app.add_systems(
+            Startup,
+            load_pending_mods.in_set(regia_app::StartupAnchor::LoadPendingMods),
+        );
+        app.configure_sets(FixedUpdate, LuaModsSet::DrainEmitted.after(LuaModsSet::Tick));
+        app.add_systems(Update, lua_mods_update.in_set(LuaModsSet::Update));
+        app.add_systems(FixedUpdate, lua_mods_tick.in_set(LuaModsSet::Tick));
         app.add_observer(index_name_inserted)
             .add_observer(index_name_removed)
             .add_observer(index_component_inserted)
@@ -808,12 +890,106 @@ fn lua_mods_update(world: &mut World) {
     });
 }
 
+/// How many distinct mod-error keys the feed remembers. Older keys can be noted again.
+const PLAY_DETECT_FEED_MEMORY: usize = 4096;
+
+/// Errors already reported to the playtest script detector, so a later tick notes only new ones.
+#[derive(Resource, Default)]
+struct PlayDetectLuaFeed {
+    primed: bool,
+    seen: BTreeSet<String>,
+    order: VecDeque<String>,
+}
+
 fn lua_mods_tick(world: &mut World) {
     if !world.contains_resource::<LuaMods>() {
         return;
     }
     let dt = frame_delta(world);
     world.resource_scope::<LuaMods, _>(|world, mut mods| {
+        prime_play_detect_feed(world, &mods);
         mods.call_tick(&mut EcsModWorld::new(world), dt);
+        // New mod errors become playtest script faults on this tick.
+        note_play_detect_faults(world, &mods);
     });
+}
+
+fn play_detect_watching(world: &World) -> bool {
+    world
+        .get_resource::<regia_framework::play_detect::PlayDetect>()
+        .is_some_and(|detect| detect.watches_script())
+}
+
+fn lua_fault_keys(mods: &LuaMods) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for module in mods.iter() {
+        let id = module.id();
+        for (call, err) in module.errors() {
+            keys.insert(format!("{id}\0{call}\0{err}"));
+        }
+    }
+    keys
+}
+
+fn prime_play_detect_feed(world: &mut World, mods: &LuaMods) {
+    if !play_detect_watching(world) {
+        if let Some(mut feed) = world.get_resource_mut::<PlayDetectLuaFeed>() {
+            feed.primed = false;
+            feed.seen.clear();
+            feed.order.clear();
+        }
+        return;
+    }
+    if world.get_resource::<PlayDetectLuaFeed>().is_none() {
+        world.insert_resource(PlayDetectLuaFeed::default());
+    }
+    let primed = world
+        .get_resource::<PlayDetectLuaFeed>()
+        .is_some_and(|feed| feed.primed);
+    if primed {
+        return;
+    }
+    let baseline = lua_fault_keys(mods);
+    if let Some(mut feed) = world.get_resource_mut::<PlayDetectLuaFeed>() {
+        feed.order.clear();
+        feed.seen = baseline;
+        feed.primed = true;
+    }
+}
+
+fn note_play_detect_faults(world: &mut World, mods: &LuaMods) {
+    if !play_detect_watching(world) {
+        return;
+    }
+    let fresh = {
+        let Some(mut feed) = world.get_resource_mut::<PlayDetectLuaFeed>() else {
+            return;
+        };
+        let mut fresh = Vec::new();
+        for module in mods.iter() {
+            let id = module.id();
+            for (call, err) in module.errors() {
+                let key = format!("{id}\0{call}\0{err}");
+                if feed.seen.insert(key.clone()) {
+                    feed.order.push_back(key);
+                    while feed.order.len() > PLAY_DETECT_FEED_MEMORY {
+                        if let Some(old) = feed.order.pop_front() {
+                            feed.seen.remove(&old);
+                        }
+                    }
+                    fresh.push((id.to_string(), format!("{call}: {err}")));
+                }
+            }
+        }
+        fresh
+    };
+    if fresh.is_empty() {
+        return;
+    }
+    let Some(mut detect) = world.get_resource_mut::<regia_framework::play_detect::PlayDetect>() else {
+        return;
+    };
+    for (id, text) in fresh {
+        detect.note_script_error(&id, &text);
+    }
 }

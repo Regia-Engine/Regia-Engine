@@ -26,7 +26,7 @@ Each table keeps 32 undo steps.
 | `editor.tables_panel_undo { tab? }` | Undo the last edit of the curve table, the chooser or the data table (`tab`: `curves`, `chooser` or `data`; default: the shown tab). |
 | `editor.tables_panel_save { tab? }` | Write it back. Answers `{ written }`. |
 | `editor.tables_panel_import { path, format?, tab? }` | Replace the open data table or curve table with the rows of a file: `format` `csv`, `json` (an array of row objects keyed by `key`) or, for a data table, `ron` (a `.table.ron`); default from the file's extension; `tab` `curves` or `data` (default: the shown tab). One undo step; the table is then unsaved. A data table keeps its row type and its text columns (the cell rules of `regia table to-ron --into`); an import that would add a schema error is refused with that error's code and changes nothing. A curve table is replaced like the CSV paste box. Answers `{ tab, format, file, rows, imported, undo_depth }`. |
-| `editor.tables_panel_reimport { tab? }` | Import the open data table or curve table again from the file it was last imported from in this editor session, as the same format, with the rules of `editor.tables_panel_import` (one undo step; the row type and text columns kept; an import that would add a schema error is refused and changes nothing, and the source is kept). `tab` `curves` or `data` (default: the shown tab). Answers as `editor.tables_panel_import`. `tables_panel_no_source` when the table was not imported from a file. |
+| `editor.tables_panel_reimport { tab? }` | Import the open data table or curve table again from the file it was last imported from, as the same format, with the rules of `editor.tables_panel_import` (one undo step; the row type and text columns kept; an import that would add a schema error is refused and changes nothing, and the source is kept). The binding is kept in `.regia/table-sources.ron` and loaded again when the editor opens the project. `tab` `curves` or `data` (default: the shown tab). Answers as `editor.tables_panel_import`. `tables_panel_no_source` when the table was not imported from a file. |
 | `editor.tables_panel_export { path, format?, tab? }` | Write the open data table or curve table to a file, atomically: `csv` (`regia table to-csv`), `json` (`regia table to-json`), or for a data table `ron` (`regia table to-ron`, the canonical `.table.ron`). A curve table is written in the layout of its CSV form (a curve per row, an x per column). The table is not marked saved. Answers `{ tab, format, file, rows, imported, undo_depth }`. |
 
 The **Add column** bar offers every column kind; `FloatDistance` shows its parameters there (influence, max
@@ -54,13 +54,16 @@ string cell its text, any other RON value its RON text; a column a row does not 
 CSV cell rules: a JSON string that reads as a RON value is a value unless its column is a text column of the open table.
 The chooser has no tabular form and refuses both (`tables_panel_not_exchangeable`).
 
-**Re-import** (ADR-13148): the panel remembers, per table, the file it was last imported from and its format for the
-editor session; a table closed and opened again keeps it, and the link is not an edit, so it is not on the undo
-history. `editor.tables_panel_get` shows it as `curves.source` and `data.source`: `{ file, format, changed, missing }`
-(`null` for a table not imported from a file), where `changed` means the file's length or modification time differs
-from the import's and `missing` that it can no longer be read. Under the **Exchange** row the panel shows the file,
-a notice when it changed or is missing (checked at most once a second while the panel is drawn), and **Re-import**,
-which is `editor.tables_panel_reimport`. The link does not outlive the editor session.
+**Re-import** (ADR-13148): the panel remembers, per table, the file it was last imported from, its format, and a
+BLAKE3 digest of the bytes read, in `.regia/table-sources.ron` (editor state, not a content format). A table closed
+and opened again keeps the link, and so does an editor started again on the same project. The link is not an edit,
+so it is not on the undo history. `editor.tables_panel_get` shows it as `curves.source` and `data.source`:
+`{ file, format, changed, missing }` (`null` for a table not imported from a file), where `changed` means the file's
+bytes differ from that digest and `missing` that it can no longer be read. A same-size edit is a change. Identical
+bytes with a new modification time are not. Renaming the file reports it missing until Import binds the new path;
+that binding is what the next editor start loads. Under the **Exchange** row the panel shows the file, a notice
+when it changed or is missing (checked at most once a second while the panel is drawn), and **Re-import**, which is
+`editor.tables_panel_reimport`.
 
 Codes: `tables_panel_no_project`, `tables_panel_bad_path`, `tables_panel_file_not_found`, `tables_panel_no_table`,
 `tables_panel_bad_op`, `tables_panel_bad_value`, `tables_panel_row_not_found`, `tables_panel_column_not_found`,

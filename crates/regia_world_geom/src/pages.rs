@@ -175,6 +175,22 @@ impl PackedPages {
             + n(&self.entries)
             + n(&self.bands)
     }
+
+    /// Allocated heap bytes of the packed arrays (`capacity`, matching runtime allocator ownership).
+    #[must_use]
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        fn n<T>(v: &Vec<T>) -> u64 {
+            v.capacity() as u64 * std::mem::size_of::<T>() as u64
+        }
+        n(&self.footprints)
+            + n(&self.members)
+            + n(&self.masks)
+            + n(&self.bases)
+            + n(&self.cell_starts)
+            + n(&self.cell_bands)
+            + n(&self.entries)
+            + n(&self.bands)
+    }
 }
 
 /// Heap bytes of the pages [`build`] would write for `cooked`.
@@ -1261,6 +1277,26 @@ pub(crate) fn decode_body(cooked: &WorldGeomCooked, body: &[u8]) -> Result<Packe
     if tile_count != tiles_n {
         return Err(corrupt("pages ground tile count is not the lattice"));
     }
+    if occupied as u64 > cell_product {
+        return Err(corrupt("pages directory has more occupied cells than cells"));
+    }
+    // The tables' sizes on the wire, checked together before any of them is allocated: a header is
+    // a few bytes and can name 2^32 rows.
+    let tables = [
+        (footprint_count, 64),
+        (member_count, 48),
+        (block_count, 12),
+        (occupied + 1, 4),
+        (occupied, 2),
+        (entry_count, 2),
+        (band_count, 8),
+        (tile_count, 16),
+        (pinned_words, 8),
+    ];
+    let need: u64 = tables.iter().map(|(rows, size)| *rows as u64 * size).sum();
+    if need > (body.len() - r.at) as u64 {
+        return Err(corrupt("pages body ended early"));
+    }
     let mut footprints = Vec::with_capacity(footprint_count);
     for _ in 0..footprint_count {
         let mut lo_x = [0.0; 3];
@@ -1790,4 +1826,78 @@ pub(crate) fn dense_directory(pages: &PackedPages) -> (Vec<u32>, Vec<u16>, Vec<u
     }
     starts[n] = list.len() as u32;
     (starts, band_of, list)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::compat::mesh::synthetic_gallery;
+    use crate::cook::{CookInputs, GroundInput, cook, quantize_mesh};
+    use crate::cooked::{CookedTile, CookedTriangle};
+
+    /// A cooked section with a floor and a lid, and its pages body.
+    fn gallery() -> (WorldGeomCooked, Vec<u8>) {
+        let ground = GroundInput {
+            lattice_n: 65,
+            width_m: 1280.0,
+            offset_m: 0.0,
+            step_m: 0.03125,
+            counts: vec![0; 65 * 65],
+        };
+        let mut cooked = cook(&CookInputs {
+            document: b"(version:1, layers:[])",
+            ground: &ground,
+            terrain: None,
+            read_file: &|_| Err("no source".into()),
+        })
+        .unwrap()
+        .file
+        .canonical;
+        // On the positive side of both axes, so one tile holds every triangle.
+        let triangles = quantize_mesh(&synthetic_gallery(6.0, 20.0, 1.0, 4.0, false).triangles)
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, t)| CookedTriangle {
+                v: t.v.map(|p| [p[0] + 100_000, p[1], p[2] + 100_000]),
+                kind: t.kind,
+                flags: t.flags,
+                layer: 0,
+                index: i as u32,
+                section: None,
+                material: 0,
+            })
+            .collect();
+        cooked.tiles = vec![CookedTile {
+            origin_mm: [0, 0],
+            triangles,
+        }];
+        let body = encode_body(&cooked, &build(&cooked)).unwrap();
+        (cooked, body)
+    }
+
+    /// The header's table lengths are checked against the bytes that follow before a table is
+    /// allocated, so a header that names 2^32 rows is refused and does not ask for the memory.
+    #[test]
+    fn a_table_longer_than_the_body_is_refused_before_it_is_allocated() {
+        let (cooked, body) = gallery();
+        assert!(decode_body(&cooked, &body).is_ok());
+        // Byte offsets of the header words: occupied cells, entries, bands, pinned words.
+        for (at, name, value) in [
+            (32, "occupied", u32::MAX),
+            (36, "entries", MAX_PAIRS as u32),
+            (40, "bands", u32::MAX),
+            (52, "pinned words", u32::MAX),
+        ] {
+            let mut bad = body.clone();
+            bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let error = decode_body(&cooked, &bad).err();
+            assert!(error.is_some(), "{name}");
+        }
+        // The body cut anywhere is refused too.
+        for len in 0..body.len() {
+            assert!(decode_body(&cooked, &body[..len]).is_err(), "{len} bytes");
+        }
+    }
 }

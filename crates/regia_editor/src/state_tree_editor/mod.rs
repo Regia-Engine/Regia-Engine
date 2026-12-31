@@ -144,6 +144,11 @@ impl Default for StEditor {
 }
 
 impl StEditor {
+    /// The open document's identity in the undo history ([`crate::command::HistoryScope`]).
+    pub(crate) fn history_session(&self) -> u64 {
+        self.session
+    }
+
     /// Whether the document differs from the file.
     #[must_use]
     pub fn dirty(&self) -> bool {
@@ -187,8 +192,8 @@ impl StEditor {
     ///
     /// The file cannot be read or parsed.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let doc = state_tree_edit::parse_statetree_ron(&text)
             .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
         let file_format = StateTreeDef::declared_format_version(&text)
@@ -218,14 +223,17 @@ impl StEditor {
 
 /// Writes `text` to `path` through a temporary file and a rename.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    crate::atomic_write::guard_direct_write(path)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let tmp = path.with_extension("ron.new");
-    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    regia_agent::confined_fs::write(&tmp, text.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    regia_agent::confined_fs::rename(&tmp, path)
+        .map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
 /// The editor's project root, if a project is open.
@@ -253,7 +261,7 @@ fn read_include(root: Option<&Path>, include: &str) -> Option<String> {
         return None;
     }
     let root = root?;
-    std::fs::read_to_string(root.join(rel)).ok()
+    regia_agent::confined_fs::read_to_string(root.join(rel)).ok()
 }
 
 /// Every problem of the open tree: tasks checked against the world's registry when it has any task
@@ -410,6 +418,12 @@ impl StEdit {
 }
 
 impl EditorCommand for StEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::session(
+            crate::command::scope::STATE_TREE,
+            self.session,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(
             world,
@@ -512,7 +526,7 @@ pub fn edit(
         selected_before,
         selected_after,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
@@ -532,7 +546,7 @@ fn commit_clipboard(world: &mut World, label: &str, after: StateTreeDef, layout_
         selected_before: editor.selected.clone(),
         selected_after: None,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));

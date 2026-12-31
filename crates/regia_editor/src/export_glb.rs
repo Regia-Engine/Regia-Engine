@@ -30,6 +30,7 @@ use crate::selection::Selection;
 /// A message when nothing is selected, the level cannot be snapshotted, or the export or the
 /// write fails.
 pub fn export_selection(world: &mut World, project_root: &Path, out: &Path) -> Result<ExportReport, String> {
+    crate::atomic_write::guard_direct_write(out)?;
     let guids: Vec<_> = world
         .get_resource::<Selection>()
         .map(|s| s.entities().to_vec())
@@ -160,7 +161,7 @@ pub fn agent_method() -> (MethodSchema, MethodHandler) {
         MethodSchema {
             name: "asset.export_glb",
             tool: "asset_export_glb",
-            description: "Exports a level, a prefab or a list of entities as one .glb (glTF 2.0 binary) for a DCC tool: the node hierarchy with transforms, meshes (source glTF/GLB and built-in primitives) with normals, tangents, UV0/UV1 and vertex colors, metallic-roughness materials with PNG/JPEG textures embedded, KHR_lights_punctual lights and cameras. A root node Regia_to_glTF turns Regia's -Z forward into glTF's +Z (forward: keep writes Regia axes). Name `level` or `prefab` (project-relative); with neither, the open level is exported. Left-out parts are listed in warnings. Errors carry data.reason: export_params, export_out_invalid, export_no_level, glb_read_failed, glb_parse_failed, glb_unknown_entity, glb_nothing_to_export, glb_write_failed, glb_non_finite, path_outside_project.",
+            description: "Exports a level, a prefab or a list of entities as one .glb (glTF 2.0 binary) for a DCC tool: the node hierarchy with transforms, meshes (source glTF/GLB and built-in primitives) with normals, tangents, UV0/UV1 and vertex colors, metallic-roughness materials with PNG/JPEG textures embedded, KHR_lights_punctual lights and cameras. A root node Regia_to_glTF turns Regia's -Z forward into glTF's +Z (forward: keep writes Regia axes). Name `level` or `prefab` (project-relative); with neither, the open level is exported. Left-out parts are listed in warnings. Errors carry data.reason: export_params, export_out_invalid, export_no_level, glb_read_failed, glb_parse_failed, glb_unknown_entity, glb_nothing_to_export, glb_write_failed, glb_non_finite, path_outside_project, locked_by_other.",
             params: PARAMS,
             result: "{ ok, out, bytes, nodes, meshes, triangles, materials, images, lights, cameras, skins, animations, warnings }",
             mutating: true,
@@ -216,6 +217,13 @@ fn export_glb(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }
     let out = req_path::project_path_in(&root, "out", out_text)?;
     req_path::check_derived(&root, "out", &out)?;
+    if let Err(message) = crate::atomic_write::guard_direct_write(&out) {
+        return Err(refused(
+            "locked_by_other",
+            message,
+            "ask the owner to unlock it, or export to another path",
+        ));
+    }
 
     let forward = match text("forward") {
         None | Some("convert") => Forward::Convert,
@@ -422,6 +430,19 @@ mod agent_tests {
             call(&mut world, json!({ "level": "../a.level.ron", "out": "a.glb" })),
             "path_outside_project"
         );
+    }
+
+    /// A foreign git LFS lock on `out` refuses the export before any scene work, and writes no file.
+    #[test]
+    fn kib_editor_vcs_jobs_export_refuses_a_foreign_lock() {
+        let root = project();
+        let mut world = world_in(&root);
+        let mut locked = std::collections::BTreeMap::new();
+        locked.insert("assets/out.glb".to_string(), "Jane".to_string());
+        crate::atomic_write::set_locked_by_others(&root, locked);
+        let error = export_glb(&mut world, &json!({ "out": "assets/out.glb" })).expect_err("locked");
+        assert_eq!(reason(&error), "locked_by_other");
+        assert!(!root.join("assets/out.glb").exists());
     }
 }
 

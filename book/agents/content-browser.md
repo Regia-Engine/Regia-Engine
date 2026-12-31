@@ -562,7 +562,8 @@ editor's next frame writes them (`shell_results: [{ id, error }]` in the next an
 Errors (`data.reason`): `path_outside_project`, `content_select_bad_mode`, `bulk_empty`, `bulk_unknown_action`,
 `bulk_missing_param`, `needs_confirmation`, `retarget_same_asset`, `retarget_target_missing`,
 `retarget_kind_mismatch`, `retarget_nothing` (no file references `from`), `retarget_write_failed` (rolled back),
-`asset_replace_folder`, `asset_missing`, `asset_delete_failed` (the references are put back).
+`asset_replace_folder`, `asset_missing`, `locked_by_other` (a delete of a file someone else locks; no reference is
+touched), `asset_delete_failed` (the references are put back).
 
 ## User asset library
 

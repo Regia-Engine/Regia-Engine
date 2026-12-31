@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Targets the guided fuzzer runs beyond `regia_agent::fuzz_targets::targets()` (ADR-2723), shared by source (`#[path]`)
-//! with `xtask`, which lists, seeds and replays them on stable. Two kinds:
+//! with `xtask`, which lists, seeds and replays them on stable:
 //!
 //! - The `FuzzTargetExtensions` a crate above `regia_agent` adds and `xtask` can link: `lua.luamod`, `lua.luastate`,
 //!   `import.gltf`, `import.obj`, `import.usd` and `import.usdz` (ADR-3235). The editor's `import.*` wrap `regia_asset_pipeline::fuzz_entry`, called directly here;
 //!   `editor.prefs`, `editor.keymap` and `editor.layout` stay out, because `regia_editor` is not in `xtask`'s graph.
+//! - `alembic.read`: the Alembic reader (`regia_alembic`, ADR-17180), an external format without an engine version.
 //! - The frozen formats the registry leaves to per-crate tests because their fixtures have several parts (spec 97
 //!   § 2.3), the loaders `docs/06` § 1 names: `pak.read`, `cooked.mesh`, `cooked.clip`, `save.payload`. They are
 //!   `round_trip: false`: the loaders have no writer to compare with.
 
 use regia_agent::fuzz_targets::{FuzzInput, FuzzTarget};
+use regia_alembic::{ArchiveReader, ObjectKind};
 use regia_animation::AnimationClip;
 use regia_animation::clip::{JointTrack, TrackCurve};
 use regia_animation::cooked::{clip_type_tag, load_cooked_clip};
@@ -152,6 +154,9 @@ fn mesh_fixture() -> Vec<u8> {
         stream_color0: Vec::new(),
         morph_targets: Vec::new(),
         skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+        stream_uv1: Vec::new(),
+        deform_weights: Vec::new(),
+        stream_curvature: Vec::new(),
     };
     match mesh.to_postcard() {
         Ok(payload) => cooked(AssetTypeTag::mesh().0, &payload),
@@ -314,14 +319,31 @@ fn update_manifest_fixture() -> Vec<u8> {
     sign_manifest(&key, regia_update::DEFAULT_CONTEXT, &text).into_bytes()
 }
 
-/// Verifies under the fixture's key, then runs the release decision on what verified.
+/// The envelope `bytes` holds, with its signed text signed again under `key`: a mutation inside the text changes the
+/// signature the check wants, so without this no mutated manifest would get past the check to the parser. `None` when
+/// the bytes are not an envelope with a text.
+fn resign_update_manifest(bytes: &[u8], key: &regia_update::sign::SigningKey) -> Option<Vec<u8>> {
+    let envelope: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let text = envelope.get("signed")?.as_str()?;
+    Some(regia_update::sign::sign_manifest(key, regia_update::DEFAULT_CONTEXT, text).into_bytes())
+}
+
+/// Checks the bytes as they are, then with the text signed again, and runs the release decision on what verified: as
+/// the running version, and as an older one that an update is offered to.
 fn update_manifest_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let key = update_key().ok_or("the fixture key was refused")?;
     let trust = regia_update::Trust::new(vec![key.public_key()], regia_update::DEFAULT_CONTEXT)
         .map_err(|e| format!("{e:?}"))?;
-    let manifest = regia_update::verify(bytes, &trust).map_err(|e| format!("{e:?}"))?;
+    let as_sent = regia_update::verify(bytes, &trust);
+    let manifest = match resign_update_manifest(bytes, &key) {
+        Some(resigned) => regia_update::verify(&resigned, &trust),
+        None => as_sent,
+    }
+    .map_err(|e| format!("{e:?}"))?;
     let version = &manifest.version;
     let _ = regia_update::decide(&manifest, version, version, "linux-x86_64", Some(version));
+    let older = regia_update::manifest::parse_version("0.0.0").ok_or("no version")?;
+    let _ = regia_update::decide(&manifest, &older, version, "linux-x86_64", None);
     Ok(Vec::new())
 }
 
@@ -349,6 +371,79 @@ fn archive_names_load(text: &str) -> Result<String, String> {
         }
     }
     Ok(String::new())
+}
+
+/// An archive with a transform, a mesh, curves and points, each with two samples.
+fn alembic_fixture() -> Vec<u8> {
+    or_empty(alembic_archive())
+}
+
+fn alembic_archive() -> regia_alembic::Result<Vec<u8>> {
+    use regia_alembic::{
+        ArchiveWriter, CurvesSample, ObjectId, PointsSample, PolyMeshSample, TimeSampling, XformSample,
+    };
+    let mut archive = ArchiveWriter::new(std::io::Cursor::new(Vec::new()))?;
+    let time = archive.add_time_sampling(TimeSampling::uniform(1.0 / 24.0, 0.0)?)?;
+    let xform = archive.add_xform(ObjectId::ROOT, "xform", time)?;
+    let mesh = archive.add_poly_mesh(xform, "mesh", time)?;
+    let curves = archive.add_curves(xform, "curves", time)?;
+    let points = archive.add_points(xform, "points", time)?;
+    for frame in [0.0, 1.0] {
+        let positions = vec![
+            [0.0, 0.0, frame],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        archive.write_xform(xform, &XformSample::default())?;
+        archive.write_poly_mesh(
+            mesh,
+            &PolyMeshSample {
+                positions: positions.clone(),
+                face_counts: vec![4],
+                face_indices: vec![0, 1, 2, 3],
+                ..PolyMeshSample::default()
+            },
+        )?;
+        archive.write_curves(
+            curves,
+            &CurvesSample {
+                positions: positions.clone(),
+                vertex_counts: vec![2, 2],
+                ..CurvesSample::default()
+            },
+        )?;
+        archive.write_points(
+            points,
+            &PointsSample {
+                positions,
+                ..PointsSample::default()
+            },
+        )?;
+    }
+    Ok(archive.finish()?.into_inner())
+}
+
+/// Reads the hierarchy, then up to four samples of every object: a damaged sample count can be huge.
+fn alembic_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut archive = ArchiveReader::new(std::io::Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let objects: Vec<_> = archive
+        .objects()
+        .map(|(id, object)| (id, object.kind(), object.sample_count()))
+        .collect();
+    for (id, kind, count) in objects {
+        for sample in (0..count).take(4) {
+            match kind {
+                ObjectKind::Xform => archive.read_xform(id, sample).map(drop),
+                ObjectKind::PolyMesh => archive.read_poly_mesh(id, sample).map(drop),
+                ObjectKind::Curves => archive.read_curves(id, sample).map(drop),
+                ObjectKind::Points => archive.read_points(id, sample).map(drop),
+                _ => Ok(()),
+            }
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// A byte target whose loader has no writer.
@@ -399,6 +494,7 @@ pub fn targets() -> Vec<FuzzTarget> {
             fuzz_entry::usdz_fixture,
             fuzz_entry::usdz_load,
         ),
+        bytes_target("alembic.read", None, alembic_fixture, alembic_load),
         bytes_target("pak.read", Some("pak"), pak_fixture, pak_load),
         bytes_target("cooked.mesh", Some("cooked-mesh"), mesh_fixture, mesh_load),
         bytes_target("cooked.clip", Some("cooked-clip"), clip_fixture, clip_load),
@@ -454,6 +550,27 @@ mod tests {
         assert_eq!(world.resource::<SaveInfo>().display_name, "fuzz");
         assert_eq!(world.resource::<AbilityCounters>().rolls, vec![(1, 2, 3)]);
         assert_eq!(world.resource::<SaveBlobs>().entries["fuzz"], vec![1, 2, 3]);
+    }
+
+    /// A mutation of the signed text reaches the manifest parser instead of stopping at the signature.
+    #[test]
+    fn a_mutated_manifest_reaches_the_field_parser() {
+        let fixture = String::from_utf8(update_manifest_fixture()).expect("an envelope is text");
+        assert_eq!(update_manifest_load(fixture.as_bytes()), Ok(Vec::new()));
+        for (from, to, wanted) in [
+            // The closing quote (escaped inside the envelope) picks the version, not a download URL that holds it.
+            (r#"1.4.0\""#, r#"1.4.1\""#, Ok(Vec::new())),
+            (r#"1.4.0\""#, r#"1.x.0\""#, Err("Field(\"version\")".to_string())),
+            (
+                "linux-x86_64",
+                "linux x86_64",
+                Err("Field(\"platform name\")".to_string()),
+            ),
+        ] {
+            let mutated = fixture.replacen(from, to, 1);
+            assert_ne!(mutated, fixture, "{from}");
+            assert_eq!(update_manifest_load(mutated.as_bytes()), wanted, "{from} -> {to}");
+        }
     }
 
     #[test]

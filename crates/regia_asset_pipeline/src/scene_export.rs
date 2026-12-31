@@ -5,7 +5,8 @@
 //! The export walks the scene file's entities (no engine world needed): the node hierarchy with
 //! its transforms, the meshes behind `MeshSource` (the source glTF/GLB, or a built-in
 //! primitive) with normals, tangents, `TEXCOORD_0/1` and vertex colors, metallic-roughness
-//! materials with their textures embedded as PNG or JPEG, point/spot/directional lights
+//! materials with their textures embedded as PNG or JPEG (runtime weathering and the bent-normal map
+//! as the `extras` the importer reads), point/spot/directional lights
 //! (`KHR_lights_punctual`) and cameras. Skinned meshes and animation clips come with
 //! [`ExportOptions::skins`] and [`ExportOptions::animations`]. A mesh or texture whose source file
 //! is gone comes from the project's cook instead (`cooked`, ADR-3016).
@@ -37,6 +38,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::Forward;
+use crate::gltf_extensions::{GltfWeathering, material_extensions};
 use crate::gltf_write::{
     GlbCamera, GlbExtras, GlbImage, GlbLight, GlbLightKind, GlbMaterial, GlbMesh, GlbNode, GlbPrimitive,
     GlbProjection, GlbScene, GlbTexSlot, GlbTexTransform, GlbTextureRef,
@@ -464,7 +466,7 @@ fn load_source(path: &Path, key: &str) -> Result<SourceModel, String> {
 }
 
 /// A relative path under the project, without `..`, a root or a drive.
-fn safe_relative(path: &str) -> Option<PathBuf> {
+pub(crate) fn safe_relative(path: &str) -> Option<PathBuf> {
     let p = Path::new(path);
     if path.is_empty() || p.is_absolute() || path.contains('\\') || path.contains(':') {
         return None;
@@ -472,6 +474,35 @@ fn safe_relative(path: &str) -> Option<PathBuf> {
     p.components()
         .all(|c| matches!(c, Component::Normal(_)))
         .then(|| p.to_path_buf())
+}
+
+/// Asset ids and their source files, from the `.meta` sidecars under the project's `assets/`.
+pub(crate) fn asset_sources(root: &Path) -> BTreeMap<Guid, PathBuf> {
+    let mut index = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root.join("assets"))
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let file = entry.path();
+        let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".meta") else {
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(file)
+            && let Ok(meta) = MetaSidecar::from_ron(&bytes)
+        {
+            index
+                .entry(meta.id.0)
+                .or_insert_with(|| file.with_file_name(stem));
+        }
+    }
+    index
 }
 
 /// PNG bytes of a decoded glTF image (`None` for a float format).
@@ -759,35 +790,11 @@ impl<'a> Exporter<'a> {
 
     /// Asset id to source file, from the `.meta` sidecars under `assets/` (built on first use).
     fn asset_path(&mut self, id: Guid) -> Option<PathBuf> {
-        if self.asset_index.is_none() {
-            let mut index = BTreeMap::new();
-            let assets = self.root.join("assets");
-            for entry in walkdir::WalkDir::new(&assets)
-                .sort_by_file_name()
-                .into_iter()
-                .filter_map(Result::ok)
-            {
-                let file = entry.path();
-                let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let Some(stem) = name.strip_suffix(".meta") else {
-                    continue;
-                };
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                if let Ok(bytes) = std::fs::read(file)
-                    && let Ok(meta) = MetaSidecar::from_ron(&bytes)
-                {
-                    index
-                        .entry(meta.id.0)
-                        .or_insert_with(|| file.with_file_name(stem));
-                }
-            }
-            self.asset_index = Some(index);
-        }
-        self.asset_index.as_ref().and_then(|m| m.get(&id).cloned())
+        let root = self.root;
+        self.asset_index
+            .get_or_insert_with(|| asset_sources(root))
+            .get(&id)
+            .cloned()
     }
 
     /// `prefab_instance` entities become their prefab's entities under the instance entity.
@@ -1398,6 +1405,17 @@ impl<'a> Exporter<'a> {
                 self.extras.tex_transforms.insert((m, which), t);
             }
         }
+        if let Some(ext) = material_extensions(&src.json, index) {
+            let map = |key: &str| ext.textures.get(key).map(|t| (t.image, t.tex_coord));
+            if let Some(weathering) = ext.weathering
+                && let Some(mask) = slot(self, map("weathering_mask"))
+            {
+                self.extras.weathering.insert(m, (weathering, mask));
+            }
+            if let Some(bent) = slot(self, map("bent_normal")) {
+                self.extras.bent_normal.insert(m, bent);
+            }
+        }
         self.scene.materials.push(out);
         self.materials.insert(key, m);
         Some(m)
@@ -1513,6 +1531,20 @@ impl<'a> Exporter<'a> {
         {
             // Packed ORM: occlusion in R, roughness in G, metalness in B; the same image.
             self.extras.occlusion.insert(m, (orm, 1.0));
+        }
+        if let Some(weathering) = &ron.weathering
+            && let Some(mask) = self.slot_texture(weathering.mask.as_ref())
+        {
+            let values = GltfWeathering {
+                wear: weathering.wear,
+                age: weathering.age,
+                dirt: weathering.dirt,
+                worn: weathering.worn,
+            };
+            self.extras.weathering.insert(m, (values, mask));
+        }
+        if let Some(bent) = self.slot_texture(ron.bent_normal_map.as_ref()) {
+            self.extras.bent_normal.insert(m, bent);
         }
         self.scene.materials.push(out);
         self.materials.insert(key, m);

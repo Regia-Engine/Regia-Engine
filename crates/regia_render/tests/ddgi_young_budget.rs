@@ -7,6 +7,9 @@
 //! and every probe still takes its sixteen updates within `DdgiSettings::young_settle_frames`. With the budget off,
 //! or too large to bind, the probe buffers are the ones the update wrote before the budget existed: byte for byte.
 //! Every check counts probe updates read back from the probe records (no wall clock).
+//!
+//! Every renderer keeps the authored probe cadence (`set_probe_updates_per_frame(Some(0))`, ADR-16455). By
+//! default an Apple GPU traces only part of the probes each frame, and these checks set the budget themselves.
 
 use regia_core::glam::Mat4;
 use regia_render::{
@@ -111,6 +114,7 @@ fn renderer(young_budget: u32) -> FrameRenderer {
     let mut r = FrameRenderer::new();
     r.set_ddgi_settings(settings(young_budget));
     r.set_ddgi_enabled(Some(true));
+    r.set_probe_updates_per_frame(Some(0));
     r
 }
 
@@ -425,8 +429,10 @@ fn the_ray_scratch_leaves_the_probes_byte_identical_to_a_row_per_probe() {
     let (mut a, mut b) = (FrameRenderer::new(), FrameRenderer::new());
     a.set_ddgi_settings(scratch);
     a.set_ddgi_enabled(Some(true));
+    a.set_probe_updates_per_frame(Some(0));
     b.set_ddgi_settings(per_probe);
     b.set_ddgi_enabled(Some(true));
+    b.set_probe_updates_per_frame(Some(0));
     let (mut most, mut rows_compared) = (0, 0usize);
     for n in 1..=150u32 {
         let lab = match n {
@@ -523,4 +529,110 @@ fn the_ray_scratch_holds_its_rows_without_the_budgets_passes() {
     // Sixteen updates at one frame in four cannot take fewer than 61 frames for the probes the first update
     // left out; with every young probe tracing every frame (no scratch) they would take 16.
     assert!((61..=80).contains(&settled_at), "settled at frame {settled_at}");
+}
+
+/// KI-GI-006 (ADR-10204 decision 6): with a fixed tight budget (~1/10 of probes) and the eye
+/// moving one probe spacing per frame so near probes constantly scroll in, the age-aware scheduler
+/// must ensure every young probe that remains in the volume takes its first trace within
+/// `young_settle_frames()` and continues making progress (never starved by near scrolling probes),
+/// without changing the default off policy.
+#[test]
+fn kib_render_gi_probe_updates_moving_camera_tight_budget_progresses_every_probe() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(device) = device() else {
+        return;
+    };
+    assert_eq!(DdgiSettings::default().young_budget, 0);
+    // 288 probes (2 cascades of 6 × 4 × 6 at 1 m and 3 m), tight budget = 28 (~1/10 of probes).
+    let budget = 28u32;
+    let st = settings(budget);
+    let settle = st.young_settle_frames();
+    let max_wait = 16u32 + (st.probe_count() as u32).div_ceil(budget);
+    assert!(max_wait < settle, "aging bound {max_wait} < settle {settle}");
+
+    let mut r = renderer(budget);
+    // Track, per slot, the current world cell, the frame that cell appeared (became young),
+    // whether it traced at least once, and the worst wait before first trace.
+    let total = st.probe_count() as usize;
+    let mut slot_cell: Vec<Option<[i32; 3]>> = vec![None; total];
+    let mut young_since: Vec<u32> = vec![0; total];
+    let mut first_traced: Vec<bool> = vec![false; total];
+    let mut max_first_wait = 0u32;
+    let mut cascade1_traced = 0usize;
+    let per_cascade = (st.dims[0] * st.dims[1] * st.dims[2]) as usize;
+
+    // Move 1 finest spacing per frame back and forth over a 2 m patrol (so cascade 0 scrolls 24
+    // fresh near probes on EVERY frame while cascade 1 probes stay in the volume across the run).
+    // Without aging, near cascade 0 probes consume all 28 budget slots every frame and far
+    // cascade 1 probes starve with 0 traces for the entire run.
+    let frames = 48u32;
+    for f in 1..=frames {
+        // Oscillate X by 1 m/frame between 0 m and 2 m: 0, 1, 2, 1, 0, 1, 2, ...
+        let phase = (f - 1) % 4;
+        let x = match phase {
+            0 => 0.0,
+            1 | 3 => 1.0,
+            _ => 2.0,
+        };
+        let lab = scene([x, EYE[1], EYE[2]], 50.0);
+        let rb = frame(&mut r, &device, &lab);
+        let recs = records(&rb);
+        let this_frame = recs.iter().map(|(_, stamp)| *stamp).max().unwrap_or(0);
+        let mut young_traced_this_frame = 0u32;
+        for (slot, &(tag, stamp)) in recs.iter().enumerate() {
+            let cell = [tag[0], tag[1], tag[2]];
+            let age = tag[3];
+            if slot_cell[slot] != Some(cell) {
+                slot_cell[slot] = Some(cell);
+                young_since[slot] = this_frame;
+                first_traced[slot] = false;
+            }
+            if stamp == this_frame && age <= YOUNG {
+                young_traced_this_frame += 1;
+            }
+            if age > 0 && !first_traced[slot] {
+                first_traced[slot] = true;
+                let wait = this_frame.saturating_sub(young_since[slot]);
+                max_first_wait = max_first_wait.max(wait);
+                if slot >= per_cascade {
+                    cascade1_traced += 1;
+                }
+            }
+        }
+        assert!(
+            young_traced_this_frame <= budget,
+            "frame {f}: {young_traced_this_frame} young probes traced, over budget {budget}"
+        );
+    }
+
+    // Every cascade-1 probe stayed in the volume for all 48 frames (> max_wait = 27).
+    // Every one of them MUST have traced at least once within the aging bound.
+    let mut starved = 0usize;
+    let mut max_age_seen = 0i32;
+    let mut min_c1_age = i32::MAX;
+    let final_rb = r.ddgi_read_back(&device).expect("read back").expect("probes ran");
+    for (slot, &(tag, _)) in records(&final_rb).iter().enumerate() {
+        max_age_seen = max_age_seen.max(tag[3]);
+        if slot >= per_cascade {
+            min_c1_age = min_c1_age.min(tag[3]);
+            if tag[3] == 0 {
+                starved += 1;
+            }
+        }
+    }
+    assert_eq!(
+        starved, 0,
+        "{starved} of {per_cascade} far probes starved with 0 traces over {frames} frames \
+         (budget {budget}, cascade1_traced={cascade1_traced}, max_age={max_age_seen})"
+    );
+    assert!(
+        max_first_wait <= max_wait + 1 && max_first_wait <= settle,
+        "worst wait before first trace {max_first_wait} exceeded aging bound {max_wait} (settle {settle})"
+    );
+    assert!(
+        min_c1_age >= 1,
+        "every far probe must make progress (min cascade-1 age {min_c1_age})"
+    );
 }

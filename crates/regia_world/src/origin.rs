@@ -65,8 +65,14 @@ fn shifted(matrix: Affine3A, shift: Vec3A) -> Affine3A {
     }
 }
 
-/// Root transforms: children are relative to their parents and do not change.
-type Roots<'w, 's> = Query<'w, 's, &'static mut Transform, Without<ChildOf>>;
+/// The transforms that hold local-space positions: roots, and entities whose ancestors all lack a
+/// `Transform` (an empty group passes no frame down). Other children are relative to their parents
+/// and do not change.
+type Roots<'w, 's> = (
+    Query<'w, 's, &'static mut Transform, Without<ChildOf>>,
+    Query<'w, 's, (&'static mut Transform, &'static ChildOf)>,
+    Query<'w, 's, (Has<Transform>, Option<&'static ChildOf>)>,
+);
 
 /// `StreamSet::Rebase`: moves the origin when the focus strayed (or when `stream.rebase` asked), and
 /// shifts root, global and previous transforms, so motion vectors see no movement across the frame.
@@ -191,13 +197,46 @@ fn apply_rebase(
 ) {
     let shift = Vec3::from_array(rebase.shift);
     let shift_a = Vec3A::from(shift);
+    let (roots, children, links) = roots;
+    let links = &*links;
     roots.par_iter_mut().for_each(|mut t| t.translation -= shift);
+    children.par_iter_mut().for_each(|(mut t, link)| {
+        if hangs_in_local_space(links, link.parent()) {
+            t.translation -= shift;
+        }
+    });
     globals
         .par_iter_mut()
         .for_each(|mut g| g.0 = shifted(g.0, shift_a));
     previous
         .par_iter_mut()
         .for_each(|mut p| p.0 = shifted(p.0, shift_a));
+}
+
+/// Whether `entity` and everything above it lack a `Transform`, so that its children sit in the
+/// origin's own frame. A `ChildOf` loop answers `false`.
+fn hangs_in_local_space(links: &Query<(Has<Transform>, Option<&ChildOf>)>, entity: Entity) -> bool {
+    let mut cursor = entity;
+    let mut steps = 0usize;
+    // Follows the chain with a marker that lags behind at half speed: they meet on a loop.
+    let mut slow = entity;
+    loop {
+        match links.get(cursor) {
+            Ok((false, Some(link))) => cursor = link.parent(),
+            Ok((false, None)) => return true,
+            _ => return false,
+        }
+        steps += 1;
+        if steps.is_multiple_of(2) {
+            slow = match links.get(slow) {
+                Ok((_, Some(link))) => link.parent(),
+                _ => return false,
+            };
+        }
+        if cursor == slow {
+            return false;
+        }
+    }
 }
 
 #[cfg(test)]

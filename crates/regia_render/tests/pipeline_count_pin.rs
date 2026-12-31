@@ -41,13 +41,20 @@ use regia_render::prepare::{self, PrepareRequest};
 /// without history), beside its resolve pipeline, and the prepare of each of these profiles
 /// builds the TAAU resolve twice (+2, one upsample beside each). The mobile tiers upscale with SGSR
 /// and build no TAAU resolve, so they do not move. Measured on the reference lavapipe.
+///
+/// MobileLow 77 -> 82, MobileHigh 85 -> 90, DesktopLow 113 -> 108, DesktopHigh and DesktopUltra
+/// 162 -> 157, Deck 122 -> 117: the five GPU cull pipelines (`gpu_driven.rs`) are built once per
+/// device and shared by its renderers through the device's pipeline registry. A full warm builds
+/// them on every device that culls on the GPU (`prewarm_extensions_and_culler`), so the mobile
+/// tiers gain one set (+5) and play creates none; the other tiers built two sets, one per warm
+/// renderer, and now build one (-5).
 const PINNED: [(RenderProfilePreset, u64); 6] = [
-    (RenderProfilePreset::MobileLow, 77),
-    (RenderProfilePreset::MobileHigh, 85),
-    (RenderProfilePreset::DesktopLow, 113),
-    (RenderProfilePreset::DesktopHigh, 162),
-    (RenderProfilePreset::DesktopUltra, 162),
-    (RenderProfilePreset::Deck, 122),
+    (RenderProfilePreset::MobileLow, 82),
+    (RenderProfilePreset::MobileHigh, 90),
+    (RenderProfilePreset::DesktopLow, 108),
+    (RenderProfilePreset::DesktopHigh, 157),
+    (RenderProfilePreset::DesktopUltra, 157),
+    (RenderProfilePreset::Deck, 117),
 ];
 
 /// How far a hardware adapter may exceed the reference pin before it counts as an explosion.

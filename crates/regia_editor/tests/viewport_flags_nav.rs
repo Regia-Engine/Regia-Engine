@@ -383,6 +383,17 @@ fn nav_preview_async_build_ends_through_the_frame_tick() {
     let mut app = edit_app();
     app.add_systems(Last, regia_editor::editor_jobs::tick_system);
     floor_plus_box(app.world_mut());
+    // The worker waits here until the checks of the running state are done: a bake that has
+    // returned lands before the next call, which would then start a second build.
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let bake = regia_editor::nav_preview::NavBaker::default().0;
+    app.insert_resource(regia_editor::nav_preview::NavBaker(std::sync::Arc::new(
+        move |params, triangles| {
+            gate.lock().map_err(|_| "gate".to_string())?.recv().ok();
+            bake(params, triangles)
+        },
+    )));
     let out = call(
         &mut app,
         "editor.nav_preview",
@@ -394,6 +405,7 @@ fn nav_preview_async_build_ends_through_the_frame_tick() {
     assert_eq!(out["active"], false, "the bake has not ended: {out}");
     let err = try_call(&mut app, "editor.nav_preview", json!({ "action": "build" })).expect_err("busy");
     assert_eq!(err, "nav_preview_busy");
+    release.send(()).expect("the worker waits at the gate");
     app.world_mut()
         .resource_mut::<regia_editor::nav_preview::NavPreviewJob>()
         .job

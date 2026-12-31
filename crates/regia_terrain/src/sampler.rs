@@ -43,8 +43,8 @@ pub enum TerrainMapError {
         /// Height in samples.
         h: u32,
     },
-    /// A grid origin must be finite and the same on X and Z ([`TerrainMap::with_grid_origin`]).
-    #[error("grid origin {0:?} must be finite and equal on X and Z")]
+    /// A grid origin must be finite on both X and Z ([`TerrainMap::with_grid_origin`]).
+    #[error("grid origin {0:?} must be finite")]
     BadGridOrigin([f32; 2]),
     /// The sample buffer does not match the declared dimensions.
     #[error("heightfield sample count mismatch: {0}")]
@@ -116,6 +116,23 @@ pub struct TerrainMap {
     /// Lazily computed lowest/highest height, of the map and of each 64 x 64 block (kept current
     /// by `set_height`; ADR-10219).
     height_range: std::sync::OnceLock<HeightRange>,
+    /// Dirty slump windows queued by direct map deformations (`apply_crater`, `apply_dig`,
+    /// `apply_drag_furrow`) for automatic pickup by [`crate::SandSlumpRuntime`] (ADR-16944).
+    pending_slump: Vec<SlumpTrigger>,
+}
+
+/// Deformation site recorded on [`TerrainMap`] so [`crate::SandSlumpRuntime`] wakes a local
+/// slump window automatically without an agent call (ADR-16944).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlumpTrigger {
+    /// Affected sample rectangle on the heightfield.
+    pub rect: crate::deform::DirtyRect,
+    /// World center `[x, z]` in meters.
+    pub center: [f32; 2],
+    /// Core deformation radius in meters (`>= 0`).
+    pub radius_m: f32,
+    /// Peak vertical relief of the deformation in meters (`>= 0`), used to expand runout.
+    pub depth_m: f32,
 }
 
 /// Edge, in samples, of the blocks whose height ranges a [`TerrainMap`] keeps (ADR-10219).
@@ -280,6 +297,7 @@ impl Clone for TerrainMap {
             cell_extent: self.cell_extent,
             _resident: regia_core::residency::ResidentRegion::of_slice(&heights),
             height_range: std::sync::OnceLock::new(),
+            pending_slump: self.pending_slump.clone(),
             heights,
         }
     }
@@ -331,6 +349,7 @@ impl TerrainMap {
             cell_extent: [world_width, world_width],
             _resident: regia_core::residency::ResidentRegion::of_slice(&heights),
             height_range: std::sync::OnceLock::new(),
+            pending_slump: Vec::new(),
             heights,
         })
     }
@@ -392,6 +411,7 @@ impl TerrainMap {
             cell_extent: [world_width, world_width],
             _resident: regia_core::residency::ResidentRegion::of_slice(&heights),
             height_range: std::sync::OnceLock::new(),
+            pending_slump: Vec::new(),
             heights,
         })
     }
@@ -401,11 +421,10 @@ impl TerrainMap {
     /// patches and the GPU draw shift with it. `[0, 0]` (the default) is the map every earlier
     /// release drew, bit for bit.
     ///
-    /// The origin must be finite and the same on X and Z. A cell-spaced grid's half-sample
-    /// shift is the same on both axes when the spacing matches, so the origin stays equal
-    /// even when [`Self::with_world_depth`] sets the Z extent apart from the X extent
-    /// (ADR-8369). On a square map the draw folds the origin into `half_width` and the
-    /// depth lane holds the same numbers.
+    /// The origin must be finite on both X and Z (ADR-8179, ADR-16594). A square map with equal
+    /// X and Z origins folds the origin into `half_width` and keeps the depth lane equal; maps
+    /// with distinct X and Z origins or [`Self::with_world_depth`] use the independent Z lane in
+    /// `depth`.
     ///
     /// # Matching a cell-spaced simulation grid
     ///
@@ -437,10 +456,9 @@ impl TerrainMap {
     ///
     /// # Errors
     ///
-    /// [`TerrainMapError::BadGridOrigin`] for a non-finite origin or one that differs on X
-    /// and Z.
+    /// [`TerrainMapError::BadGridOrigin`] for a non-finite origin.
     pub fn with_grid_origin(mut self, origin: [f32; 2]) -> Result<Self, TerrainMapError> {
-        if !(origin[0].is_finite() && origin[1].is_finite()) || origin[0] != origin[1] {
+        if !(origin[0].is_finite() && origin[1].is_finite()) {
             return Err(TerrainMapError::BadGridOrigin(origin));
         }
         self.grid_origin = origin;
@@ -741,6 +759,28 @@ impl TerrainMap {
         central_normal([spacing_x, spacing_z], x, z, |x, z| self.sample_bilinear(x, z))
     }
 
+    /// Compass aspect (the downhill bearing) at world XZ, degrees clockwise from +Z (north), in
+    /// `[0, 360)`. The normal's horizontal part points downhill, so it is passed straight to
+    /// [`crate::aspect_degrees`]; flat ground has no bearing and reads 0.
+    pub fn aspect_at(&self, x: f32, z: f32) -> f32 {
+        let n = self.normal_at(x, z);
+        crate::aspect_degrees(n[0], n[2])
+    }
+
+    /// Ridge/hollow curvature at world XZ, measured over `radius_m`: +1 on a ridge, -1 in a
+    /// hollow, 0 on a plane or a constant slope. Reads the centre and its four axis neighbours at
+    /// `radius_m` through [`Self::sample_bilinear`], the same four neighbours the GPU path and
+    /// [`crate::curvature`] use.
+    pub fn curvature_at(&self, x: f32, z: f32, radius_m: f32) -> f32 {
+        let h = self.sample_bilinear(x, z);
+        let mean = 0.25
+            * (self.sample_bilinear(x - radius_m, z)
+                + self.sample_bilinear(x + radius_m, z)
+                + self.sample_bilinear(x, z - radius_m)
+                + self.sample_bilinear(x, z + radius_m));
+        crate::curvature(h, mean, radius_m)
+    }
+
     /// Bilinear height at sample `(col, row)` plus the fractions `(fu, fv)` in `[0, 1)`, with the
     /// same border clamp and the same arithmetic as [`TerrainMap::sample_bilinear_grid`]. The
     /// integer part never passes through `f32`, so two maps that hold the same samples at an
@@ -825,13 +865,38 @@ impl TerrainMap {
             range.write(index, width, old, value);
         }
     }
+
+    /// Records a deformation site that should wake automatic sand slumping on the next runtime
+    /// tick (ADR-16944).
+    pub fn record_slump_trigger(&mut self, trigger: SlumpTrigger) {
+        if !trigger.rect.is_empty() {
+            self.pending_slump.push(trigger);
+        }
+    }
+
+    /// Drains all recorded slump triggers on this map.
+    pub fn take_slump_triggers(&mut self) -> Vec<SlumpTrigger> {
+        std::mem::take(&mut self.pending_slump)
+    }
+
+    /// `true` when at least one deformation trigger awaits pickup by [`crate::SandSlumpRuntime`].
+    #[must_use]
+    pub fn has_pending_slump(&self) -> bool {
+        !self.pending_slump.is_empty()
+    }
 }
 
 /// Bilinear height at continuous sample coordinates of a `width × height` grid whose sample
 /// `(col, row)` is `at(col, row)`, border-clamped ([`TerrainMap::sample_bilinear_grid`]; one
 /// body, so a [`HeightWindow`] answers bit for bit as the map).
 #[inline]
-fn bilinear_grid(width: u32, height: u32, u: f32, v: f32, at: impl Fn(usize, usize) -> f32) -> f32 {
+pub(crate) fn bilinear_grid(
+    width: u32,
+    height: u32,
+    u: f32,
+    v: f32,
+    at: impl Fn(usize, usize) -> f32,
+) -> f32 {
     let w = width as usize;
     let h = height as usize;
     // A NaN coordinate (a NaN query position) reads the −X/−Z border instead of poisoning

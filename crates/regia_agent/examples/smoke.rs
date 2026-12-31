@@ -3,9 +3,14 @@
 //! protocol and verifies every v0 method.
 //!
 //! ```sh
+//! export REGIA_AUTOMATION_TOKEN=$(openssl rand -hex 32) REGIA_AUTOMATION_METHODS='*'
 //! cargo run -p hello_window &            # or any app whose project dir is given below
 //! cargo run -p regia_agent --example smoke -- samples/hello_window [--shots DIR]
 //! ```
+//!
+//! The app and this driver share the run grant above: `scene.set_property` is refused for the
+//! ordinary project token under the assist seat. Without the variable the driver uses that token,
+//! which is enough in a project with the drive seat.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -70,7 +75,16 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 fn run(project: PathBuf, shots: Option<PathBuf>) -> Result<usize, String> {
-    let mut client = Client::connect_project(&project).map_err(|e| e.to_string())?;
+    let mut client = match std::env::var("REGIA_AUTOMATION_TOKEN") {
+        Ok(grant) => {
+            let dir = regia_agent::endpoint::agent_dir(&project);
+            let (endpoint, _) =
+                regia_agent::endpoint::read(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            Client::connect(&endpoint.url, &grant)
+        }
+        Err(_) => Client::connect_project(&project),
+    }
+    .map_err(|e| e.to_string())?;
     let mut c = Checks { failed: 0 };
     let mut call = |m: &str, p: Value| client.call(m, p).map_err(|e| format!("{m}: {e}"));
 

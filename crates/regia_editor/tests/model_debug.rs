@@ -1078,11 +1078,17 @@ fn model_preview_agent_exposes_debug_view_and_loaded_maps() {
         assert_eq!(reason, "debug_view_unsupported", "{bad}");
     }
 
-    // Empty and collision-only GLBs return `model_load_failed`.
-    for path in ["assets/empty.glb", "assets/collision.glb"] {
-        let (reason, _) = call_preview(&mut world, json!({ "path": path })).expect_err("refused");
-        assert_eq!(reason, "model_load_failed", "{path}");
-    }
+    // A GLB without triangles returns `model_load_failed`; one with only a hull shows the hull.
+    let (reason, _) = call_preview(&mut world, json!({ "path": "assets/empty.glb" })).expect_err("refused");
+    assert_eq!(reason, "model_load_failed");
+    let hull = call_preview(&mut world, json!({ "path": "assets/collision.glb" })).expect("hull preview");
+    assert!(hull["png_base64"].as_str().is_some_and(|png| !png.is_empty()));
+    assert_eq!(
+        hull["objects"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        hull["objects"]
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

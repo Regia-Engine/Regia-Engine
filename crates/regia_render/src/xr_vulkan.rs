@@ -99,14 +99,14 @@ fn leak_names(names: &[&str]) -> Result<Vec<&'static CStr>, RenderError> {
     Ok(leaked)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn push_if_absent(list: &mut Vec<&'static CStr>, name: &'static CStr) {
     if !list.contains(&name) {
         list.push(name);
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn owned_names(names: &[&CStr]) -> Vec<String> {
     names
         .iter()
@@ -135,11 +135,11 @@ pub fn open_vulkan_device_with_runtime_extensions(
 ) -> Result<SharedVulkanSession, RenderError> {
     let instance_exts = leak_names(instance_extensions)?;
     let device_exts = leak_names(device_extensions)?;
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     {
         crate::device::with_loader_list_lock(|| open_locked(instance_exts, device_exts))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         let _ = (instance_exts, device_exts);
         Err(RenderError::Readback(
@@ -172,11 +172,11 @@ pub fn wrap_external_vk_image(
             "an external VkImage needs a non-zero handle and extent".into(),
         ));
     }
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     {
         wrap_vulkan(device, image_handle, extent, drop_image)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         let _ = (device, drop_image);
         Err(RenderError::Readback(
@@ -185,7 +185,7 @@ pub fn wrap_external_vk_image(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 #[allow(unsafe_code)]
 fn open_locked(
     instance_exts: Vec<&'static CStr>,
@@ -273,7 +273,7 @@ fn open_locked(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 #[allow(unsafe_code)]
 fn wrap_vulkan(
     device: &wgpu::Device,
@@ -337,7 +337,7 @@ fn wrap_vulkan(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     #[test]
     fn wrap_external_vkimage_as_wgpu_texture() {
         let gpu = match crate::RenderDevice::headless() {
@@ -369,7 +369,7 @@ mod tests {
 
     /// A device-local `R8G8B8A8_UNORM` image created on `device`'s Vulkan device.
     /// The callback destroys it. wgpu must not.
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     #[allow(unsafe_code)]
     fn allocate_color_image(
         device: &wgpu::Device,
@@ -436,7 +436,7 @@ mod tests {
         (handle, drop_image)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     fn clear_green(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -476,7 +476,7 @@ mod tests {
     }
 
     /// The runtime's instance extension is enabled beside wgpu's, and wgpu's name stays earlier.
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     #[test]
     fn open_keeps_wgpu_extensions_and_appends_the_runtime_name() {
         let session = match super::open_vulkan_device_with_runtime_extensions(

@@ -134,7 +134,8 @@ trees in the same `AiStep` set, sharing `AiTickBudget` as `TreeKind::Logic`):
    enqueue one coalesced event per key, in key order.
 4. Append the inbox snapshot: everything pushed to `LogicInbox` since the previous tick's drain,
    in FIFO order (`MAX_PENDING_EVENTS` = 64, same bound as state trees; overflow drops the oldest
-   with a trace line, never panics). Events pushed **during** this tick (by an action's
+   with a trace line, never panics). An inbox nothing drains (paused graph, disabled or parked entity, no graph) is cut
+   to its newest 64 events each step, payloads kept with their events. Events pushed **during** this tick (by an action's
    `EmitEvent`, by `logic.emit`, by gameplay code) are not in the snapshot; they are delivered in
    step 4 of the **next** tick. A self-emitting rule pair (A on X emits Y, B on Y emits X) therefore
    advances exactly one hop per tick, like the state tree's one-transition-per-tick rule
@@ -313,7 +314,8 @@ would either loop forever on a `Running` task or consume many `dt`s in one step.
 Built-in action tasks shipped in v1 (task paths; registration site in parentheses):
 
 - `logic::SetBlackboard` — write/increment/append a value at `scope/key` (the locals and
-  cross-graph glue). (`regia_ai`, P1.)
+  cross-graph glue). An append that would make a string longer than 64 KiB fails and leaves the key as it was.
+  (`regia_ai`, P1.)
 - `logic::EmitEvent` — push a named event to this graph's inbox, or to a **target entity's**
   inbox by entity id (resolved from a binding, e.g. a `door_ref` blackboard value); world inboxes
   are v2. (`regia_ai`, P1.)
@@ -421,7 +423,8 @@ and a `LogicReloadRecord` log (bounded) mirrors `StateTreeReloadRecord`. Rule-le
 the rule *name*, so a designer's live session is not reset by graph-layout edits that leave names
 alone.
 
-**Graphs authored on prefabs and levels (ADR-10277, KI-GP-029).** A graph that a `LogicGraphRef` runs is reloaded
+**Graphs authored on prefabs and levels (ADR-10277, KI-GP-029).** The file a `LogicGraphRef` names stays inside the
+project, links included (`bad_path`), and holds at most 1 MiB (`unreadable`). A graph that a `LogicGraphRef` runs is reloaded
 from its file with that reference's local overrides applied: a save during play targets every running graph whose
 enabled reference names the saved file, overrides or not (a graph attached by code keeps the match by definition), and
 a `.logic.ron` that changed on disk (`SourceAssetChanged`, forwarded for `.logic.ron` since the file joined the

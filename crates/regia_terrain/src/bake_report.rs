@@ -171,6 +171,21 @@ pub enum BakeError {
     },
 }
 
+impl std::fmt::Display for BakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidParams { param, message } => write!(f, "{param}: {message}"),
+            Self::LimitExceeded {
+                limit,
+                estimate,
+                budget,
+            } => write!(f, "{limit}: needs about {estimate} bytes, the limit is {budget}"),
+        }
+    }
+}
+
+impl std::error::Error for BakeError {}
+
 /// Bytes of an `n × n` `f32` grid.
 fn grid_f32(n: u32) -> u64 {
     u64::from(n) * u64::from(n) * 4

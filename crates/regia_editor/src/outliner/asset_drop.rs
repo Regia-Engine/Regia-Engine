@@ -93,7 +93,7 @@ fn assign(world: &mut World, entity: Entity, field: &AssetField, path: String) -
                 ),
             )
         })?;
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
     Ok(())
 }

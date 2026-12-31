@@ -28,8 +28,12 @@ them; without the bridge resource the list is empty.
       "rank": null, "base_tick": 3302, "full_states": 12, "full_state_bytes": 49812,
       "log_ticks": 600, "depth_ticks": 600, "digest_checks": 0, "digest_mismatches": 0,
       "replay_divergences": 0, "reloads": 0, "successor_changes": 1,
-      "refused": 0, "last_refusal": null, "promotable": false }] }
+      "refused": 0, "last_refusal": null, "promotable": false,
+      "handoff": null, "reliable": null }] }
 ```
+
+`handoff` and `reliable` are `null` until the game publishes them; see [The hand-off](#the-hand-off) and
+[Reliable messages across a hand-off](#reliable-messages-across-a-hand-off).
 
 Host fields (`role: "host"`):
 
@@ -77,7 +81,8 @@ Successor fields (`role: "successor"`; a client that is not one reports `role: "
   peer id. The score is smoothed with a 10 s time constant (`score_smooth_ms`), so one burst of loss does not unseat a
   successor. A client whose send allowance is under 16 KiB/s (near the rate controller's floor) is **starved** and
   ranks after every client that is not; an interrupted client is never picked. A sitting successor is replaced when it
-  leaves or goes silent (at once), when it fell out of the journal and is not warm again while a client with a link
+  leaves or goes silent (at once), when it acknowledged nothing for `depth_ticks` ticks while another client that is
+  not starved waits (its dismissal reason is `stalled`), when it fell out of the journal and is not warm again while a client with a link
   that is not starved waits, or when another client's score is under half of its own and at least 20 ms better (both
   checked every 10 s). A warm successor is never replaced for its allowance alone. When the first successor goes, the
   second becomes the first and keeps its shadow.
@@ -97,6 +102,9 @@ Successor fields (`role: "successor"`; a client that is not one reports `role: "
   transport fails a connection whose stream has a gap with later fragments stored behind it for about 2 s
   (`reassembly_stalled`), and on a link at the rate floor the sender's pacing holds bulk repairs back that long. With
   nothing behind the gap that cannot happen. The price: at most one payload per poll, 54 KB/s per successor at 60 Hz.
+- **Control record.** `JournalHost::record_control(ctl_tick, ledger)` stores the newest pause control record (spec 124
+  § 10.5); each successor gets it once, and again with every full state, because a full state clears the shadow's
+  copy. `JournalSuccessor::control()` returns it.
 - **Depth.** A successor holds its newest full state and at most `depth_ticks` (600) ticks of log after it. A record
   at exactly that depth is taken; one past it is refused (`journal_past_window`). The host does not send past the
   window: its log waits there for the next full state, and the shadow stays promotable at the tick it has. A
@@ -114,6 +122,7 @@ These appear in `last_refusal` and in `JournalError::code()`; `net.migration` it
 | `migration_unknown_endpoint` | `net.migration` named a label no host journal or successor published. |
 | `journal_malformed` | The payload does not decode, or a length is over its cap. |
 | `journal_not_successor` | Journal data for a client that is not a successor, or an acknowledgment from a peer that is not one. |
+| `journal_ack_past_newest` | An acknowledgment for a tick the host has not journaled yet. Nothing changes: it would count as durable what no successor holds. |
 | `journal_unexpected` | A payload this side never takes (a log sent to the host, an acknowledgment sent to a client). |
 | `journal_stale_appointment` | The payload names an appointment that is over. |
 | `journal_no_base` | A log record arrived before any full state started. |
@@ -166,7 +175,7 @@ fields).
 { "endpoint": "client3" }
 → { "endpoints": [{ "label": "client3", "role": "client", "state": "idle",
       "handoff": { "role": "client", "state": "resumed", "epoch": 2, "roster_version": 2,
-                   "successors": [{ "peer": 5, "rank": 0, "addr": "203.0.113.9:40000", "key": "5f0c…" }],
+                   "successors": [{ "peer": 5, "rank": 0, "addr": "203.0.113.9:40000", "route": "direct", "key": "5f0c…" }],
                    "host_lost_ms": 1500, "takeover_ms": 3000, "rank": null, "granted": false,
                    "host_losses": 1, "last_handoff_ms": 1720, "last_handoff_rank": 0,
                    "expected_peers": 0, "resumed_peers": 0, "quorum": false,
@@ -180,7 +189,7 @@ fields).
 | `role` | `host`; `client`; `successor` (a client the roster lists); `promoted` (a successor that became the server); `returning_host` (a lost host on its way back as a client). |
 | `state` | Host: `no_successor` or `ready` (a successor announced its key and every client is being told). Others: `watching`, `resuming` (the host is lost and a successor is being tried), `armed` (a successor whose server is open and waits for a majority of the players, or for its host), `resumed`, `promoted`, `abandoned` (no successor answered). |
 | `epoch`, `roster_version` | The host generation of the roster held (1 for the host that started the match, one more per hand-off) and its version. |
-| `successors` | The roster: each successor's peer id, rank, the address it would serve on and the public key of the server it would become. Tickets and secrets are never reported. |
+| `successors` | The roster: each successor's peer id, rank, route kind, direct game or relay control address, and promotion public key. Resolve relay routes before connecting; see [Successor routes](#successor-routes). Codes, tickets and secrets are never reported. |
 | `host_lost_ms`, `takeover_ms` | The host's thresholds: silence after which it counts as lost (1,500) and how long a successor has to answer (3,000). |
 | `rank`, `granted` | A successor's rank, and whether it holds the host's grant for the key it announced (without it, it cannot promote). |
 | `host_losses` | Times this endpoint saw its host lost. |
@@ -190,7 +199,8 @@ fields).
 | `refused`, `last_refusal` | Hand-off payloads refused and the last code. |
 
 How it runs is in [Networking](../user-guide/networking.md#host-migration-the-hand-off-spec-120--105). In short: a
-client that has not heard the host for `host_lost_ms` tries the roster's successors in order, each for `takeover_ms`,
+client that has not heard the host for `host_lost_ms` tries the roster's successors in order, each for `takeover_ms`
+(a successor that cannot promote passes its turn and gives the next one twice that: the next one waits for it first),
 on a second socket; the successor whose turn it is arms (opens a server under the announced key on the announced port
 and holds every player dormant under its old `PeerId`, `NetServer::adopt_dormant`) and commits (promotes its shadow)
 when a majority of the players arrived or its own connection to the host ended; a client that hears its host again
@@ -243,3 +253,121 @@ The tests: `crates/regia_net/src/handoff_tests.rs` (a scripted clock and a loopb
 ## NetLink ECS adapter
 
 `NetLink` applications can insert `regia_net::link::migration::NetLinkMigration` instead of writing their own shadow world or moving the lost host's entities. It publishes this same method automatically. See [NetLink host migration](net-link-migration.md) for registration, the capture boundary, runtime configuration, refusal codes and deterministic checks.
+
+## Successor routes
+
+Handoff successors report `route: "direct"` or `route: "relay"` in each
+`handoff.successors[]` row of `net.migration` (ADR-16153). `addr` is the direct game
+address for a direct route and the rendezvous control address for a relay route.
+Join codes, resume tickets, registration cookies and secrets are omitted.
+
+A relay-capable successor reserves its future game socket before announcing itself.
+Split it with `server_host::relay_split`, register
+`JoinTicket::from_game_socket(Some(promotion_key))`, and keep the registrar updated
+on that socket while warm, armed and promoted. Once it has a code,
+`SuccessorRoute::from_registrar(&registrar, promotion_key)` verifies the registration
+key and `HandoffClient::set_route` queues the route on the sealed link to the host.
+The promotion must reuse the reserved game half. On the promoted `NetServer`, call
+`add_relay_ip(relay_addr.ip())` as for ordinary relay hosting, so per-IP admission
+limits account for the shared relay address. The ECS adapter does this automatically.
+A newly assigned code is
+reannounced while the old host is available.
+
+On `Resume(target)`, construct `ResumePath::new(second_socket, &target, allocation_key)`.
+Call `update(now_ms)` before each network receive. Once `take_socket()` returns the
+socket and resolved address, connect using `target.client_config(base)`. Retain and
+update the path for the connection's lifetime: it drives ICE punch, relay fallback
+and allocation refresh. The returned relay ticket must pin the roster's promotion
+key. The endpoint still proves that key and validates the existing per-peer resume
+ticket. A join code is routing data and grants no player identity.
+
+| Code | Meaning |
+|---|---|
+| `handoff_bad_route` | Invalid route tag, address, hint, code or roster-tail count. |
+| `handoff_route_pending` | The live reservation is not confirmed for the roster's code and promotion key. |
+| `handoff_route_identity` | Registration or resolved ticket does not pin the promotion key. No resume socket is exposed for a mismatched lookup. |
+| `handoff_stale` | Older epoch/version, or different roster contents at the same epoch/version. |
+| `handoff_malformed` | Truncated route tail, unknown subformat version or trailing data. |
+
+Lookup/allocation failures retain the existing join codes described in
+[Networking](../user-guide/networking.md). A failed attempt advances to the next
+successor under the existing takeover policy.
+
+Verification: publish with `HandoffHost::publish` / `HandoffClient::publish`, inspect
+`net.migration`, and expect `handoff.successors[rank].route == "relay"` before host
+loss. The scripted `handoff_routes` integration tests verify nominated NAT punch,
+symmetric-NAT fallback, an unavailable first successor followed by a relayed second,
+and a forged lookup rejected before connection. The handoff route unit corpus tests
+verify legacy byte preservation, version migration and stale-route rejection.
+
+`NetLinkMigration::with_relay(relay_addr)` performs reservation and route control for
+ECS applications. Its configured listen port remains nonzero. The reserved control
+half stays alive while the game half becomes the promoted endpoint; each client's
+resolved path remains active for allocation refresh after migration.
+
+After a successor announces a changed route, `granted` remains false until the matching
+roster arrives. Promotion also checks the live reservation's code and key before moving
+its socket into the armed server. A stale roster cannot arm a replacement registration.
+
+The `relay` row describes a rendezvous-capable route; ICE can still choose a direct
+pair for its traffic. With the core API, set `with_port` to the reserved socket's
+local port to arm before committing. A relay route with port 0 promotes immediately
+on the reserved game half.
+
+## Reliable messages across a hand-off
+
+`regia_net::handoff::reliable` (ADR-16169) delivers a game's reliable messages exactly once across
+a hand-off, or reports them lost. A game publishes its counters with
+`ReliableHost::publish(label, state)` and `ReliableClient::publish(label, state)`;
+`net.migration` then carries a `reliable` object for that label (ADR-16229; `null` when nothing
+was published; a label only this layer published has empty journal fields). Use the label the
+side's journal or hand-off publishes under.
+
+```json
+{ "endpoint": "client5" }
+→ { "endpoints": [{ "label": "client5",
+      "reliable": { "sent": 212, "delivered": 388, "duplicates": 3, "redelivered": 7,
+                    "lost": 0, "rewound": 0, "resumes": 7, "unretained": 0, "refused": 0 } }] }
+```
+
+(The endpoint's other fields are left out of this example.)
+
+| Field | Meaning |
+|---|---|
+| `sent`, `delivered` | Messages numbered and queued; messages handed to the game, each once. |
+| `duplicates` | Messages that arrived again and were dropped. |
+| `redelivered` | Messages sent again after a resume. |
+| `lost` | Messages reported lost. |
+| `rewound` | Messages reported rewound (received from the part of the match that was rolled back). |
+| `resumes` | Resumes matched up: on a promoted host one per returning player. |
+| `unretained` | Host messages sent without a place in the ledger (over the retention budget). |
+| `refused` | Payloads refused; the codes (`reliable_*`) are the errors `on_payload` returned to the game. |
+
+How it works and its error codes are in
+[Networking](../user-guide/networking.md#host-migration-guarantees-reliable-messages-adr-16169).
+The client pump's readout is the game's own (`ClientMigrationPump::counters()`), as are the
+`ReliableEvent`s.
+
+What to check after a hand-off, on the promoted host and on each client:
+
+- `lost` is the same on the host and on the clients, and every `ReliableEvent::Lost` names a
+  range the game can show ("3 messages were not delivered").
+- `duplicates` above 0 on the promoted host is expected: those are messages the successor's
+  shadow had already applied and the client sent again. They were acknowledged, not applied.
+- `unretained` above 0 on a host means the retention budget was full; a hand-off at that moment
+  reports those messages lost instead of sending them again.
+- `refused` above 0 means a peer sent what this layer does not take: hostile input, or a client
+  that started anew without the host's `remove_peer` and `add_peer` (`reliable_mismatch`).
+- `ClientMigrationPump::catching_up()` false and `last_catch_up_flushes` small (one or two at
+  the default 64 payloads per flush) shows the client caught up after the switch.
+
+The tests: `crates/regia_net/tests/net_migration_reliable.rs` (8 clients and 200 units, the host
+killed mid-stream on 3 % loss and 100 ms round trip, direct and through a relay hop), which
+also covers the ledger codec, duplicate handling, rewinds, the pump's ordering, and hostile and
+mutated payloads. `fuzz.run { target: "net.reliable_handoff" }` mutates one payload of every wire
+kind and a ledger.
+
+```text
+wait_until net.migration {"endpoint":"client5"}: endpoints[0].reliable.resumes >= 1
+expect net.migration {"endpoint":"client5"}: endpoints[0].reliable.lost == 0, endpoints[0].reliable.refused == 0
+```

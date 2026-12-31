@@ -194,6 +194,13 @@ impl PoissonMatrix {
                 converged: true,
             };
         }
+        if !norm_b.is_finite() {
+            return SolveReport {
+                iterations: 0,
+                residual: norm_b,
+                converged: false,
+            };
+        }
         let target = tolerance * norm_b;
         self.mic0_into(&mut work.precon);
         self.precondition(&work.precon, &work.r, &mut work.q, &mut work.z);
@@ -257,8 +264,15 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// The largest magnitude in `a`, or NaN when `a` has one (`f64::max` alone drops it).
 fn inf_norm(a: &[f64]) -> f64 {
-    a.iter().fold(0.0f64, |m, v| m.max(v.abs()))
+    a.iter().fold(0.0f64, |m, v| {
+        if m.is_nan() || v.is_nan() {
+            f64::NAN
+        } else {
+            m.max(v.abs())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -287,5 +301,25 @@ mod tests {
         for (x, y) in ap.iter().zip(&b) {
             assert!((x - y).abs() < 1e-8, "{x} vs {y}");
         }
+    }
+
+    /// A right-hand side or a matrix with a NaN is not a solved system.
+    #[test]
+    fn a_nan_is_not_convergence() {
+        let mut a = PoissonMatrix::new([3, 1, 1]);
+        a.diag = vec![2.0; 3];
+        a.plus[0][0] = -1.0;
+        a.plus[0][1] = -1.0;
+        let mut p = [0.0; 3];
+        assert!(a.solve(&[1.0; 3], &mut p, 50, 1e-6).converged);
+        for b in [[f64::NAN; 3], [1.0, f64::NAN, 1.0], [f64::INFINITY, 1.0, 1.0]] {
+            let report = a.solve(&b, &mut p, 50, 1e-6);
+            assert!(
+                !report.converged && !report.residual.is_finite(),
+                "{b:?}: {report:?}"
+            );
+        }
+        a.diag[1] = f64::NAN;
+        assert!(!a.solve(&[1.0; 3], &mut p, 50, 1e-6).converged);
     }
 }

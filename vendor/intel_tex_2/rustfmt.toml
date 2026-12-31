@@ -1,0 +1,2 @@
+# Preserve upstream formatting byte for byte; Regia's lines follow it by hand.
+disable_all_formatting = true

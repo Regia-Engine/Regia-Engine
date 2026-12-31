@@ -196,7 +196,10 @@ impl InputGlyphs {
 /// buttons and axes by the family's printed names.
 pub fn source_glyph(source: &InputSource, device: HintDevice) -> String {
     match source {
-        InputSource::GamepadButton(button) => pad_button_glyph(*button, device).to_owned(),
+        InputSource::GamepadButton(button) => match button {
+            GamepadButton::Raw(_) => regia_input::source_label(source),
+            other => pad_button_glyph(*other, device).to_owned(),
+        },
         InputSource::GamepadStick(Stick::Left) => stick_glyph(device, true).to_owned(),
         InputSource::GamepadStick(Stick::Right) => stick_glyph(device, false).to_owned(),
         InputSource::GamepadAxis(axis) => match axis {
@@ -256,6 +259,7 @@ pub fn pad_button_glyph(button: GamepadButton, device: HintDevice) -> &'static s
         B::Mode if ps => "PS",
         B::Mode if deck => "Steam",
         B::Mode => "Guide",
+        B::Raw(_) => "Button",
     }
 }
 

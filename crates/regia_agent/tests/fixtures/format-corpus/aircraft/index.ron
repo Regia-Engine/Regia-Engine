@@ -5,7 +5,19 @@
             version: 1,
             file: "v1.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "v1: an aircraft from before the optional effects",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "frozen copy of the fuzz-target registry fixture from before the outer shape",
+            exercises: "the current version with every optional effect and no outer shape",
+        ),
+        (
+            version: 2,
+            file: "v2-shell.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the load source and the outer shape added inside the unreleased v2 step; v2.ron stays byte-identical",
         ),
     ],
 )

@@ -6,7 +6,8 @@
 .regia/test-assets/
 *.keystore
 
-# Claude Code local state (agent worktrees)
+# Local tool state
+/farm-scripts/reports/
 /.claude/*
 !/.claude/skills/
 # Generated Gradle projects, cooked paks and packaged builds (regia cook/package)

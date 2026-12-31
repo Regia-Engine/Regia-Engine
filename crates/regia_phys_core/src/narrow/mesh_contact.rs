@@ -35,9 +35,14 @@
 //! cones, clusters co-planar contacts, caps the contact to at most [`MAX_MANIFOLDS`] manifolds and
 //! [`MAX_MANIFOLD_POINTS`] points per manifold, and carries warm-start impulses across steps.
 
+use std::cell::RefCell;
+
 use crate::body::Material;
 use crate::constants::MAX_AABB_MARGIN;
-use crate::contact::sim::{ContactCache, ENABLE_SPECULATIVE_POINTS, Manifold, mix_friction, mix_restitution};
+use crate::contact::sim::{
+    ContactCache, ENABLE_SPECULATIVE_POINTS, Manifold, ManifoldPoint, MultiManifolds, mix_friction,
+    mix_restitution,
+};
 use crate::geom::shape::Shape;
 use crate::geom::tri_source::TriangleSource;
 use crate::hash::{Mix, StateHash};
@@ -48,18 +53,47 @@ use crate::narrow::manifold::{
     SeparatingFeature, make_feature_id, make_feature_pair,
 };
 use crate::narrow::triangle::{
-    MESH_CONTACT_DEEP, MESH_CONTACT_HULL_FACE, MESH_CONTACT_SNAPPED, TriangleFeature,
-    build_triangle_and_capsule_face_contact, build_triangle_and_hull_face_contact,
-    collide_triangle_and_capsule, collide_triangle_and_hull, collide_triangle_and_sphere,
-    make_normal_from_points, make_plane_from_points,
+    ClipBuffers, HullTriCache, MESH_CONTACT_DEEP, MESH_CONTACT_HULL_FACE, MESH_CONTACT_SNAPPED,
+    TriangleFeature, build_triangle_and_capsule_face_contact,
+    build_triangle_and_hull_face_contact_with_plane, collide_triangle_and_capsule,
+    collide_triangle_and_hull_with_plane, collide_triangle_and_sphere, make_normal_from_points,
+    make_plane_from_points,
 };
+// det-scan: allow(arch_cfg): scalar fallback triangle-hull imports on non-x86_64/aarch64 targets
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use crate::narrow::triangle::{
+    build_triangle_and_hull_face_contact_scalar4, collide_triangle_and_hull_scalar4,
+};
+// det-scan: allow(arch_cfg): x86_64 AVX2/SSE2 triangle-hull imports
+#[cfg(target_arch = "x86_64")]
+use crate::narrow::triangle::{
+    build_triangle_and_hull_face_contact_avx2, build_triangle_and_hull_face_contact_sse2,
+    collide_triangle_and_hull_avx2, collide_triangle_and_hull_sse2,
+};
+// det-scan: allow(arch_cfg): aarch64 NEON triangle-hull imports
+#[cfg(target_arch = "aarch64")]
+use crate::narrow::triangle::{build_triangle_and_hull_face_contact_neon, collide_triangle_and_hull_neon};
+use crate::solver::wide::lanes::{MAX_SIMD_WIDTH, SimdWide, Vec3W};
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 
+// det-scan: allow(arch_cfg): scalar fallback import for non-x86_64/aarch64 targets
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use crate::solver::wide::lanes::ScalarW4;
+// det-scan: allow(arch_cfg): platform seam for wide mesh-hull SIMD dispatch on x86_64
+#[cfg(target_arch = "x86_64")]
+use crate::solver::wide::lanes::is_avx2_available;
+// det-scan: allow(arch_cfg): platform seam for wide mesh-hull SIMD dispatch on x86_64
+#[cfg(target_arch = "x86_64")]
+use crate::solver::wide::lanes::sse2::Sse2W4;
+// det-scan: allow(arch_cfg): platform seam for wide mesh-hull SIMD dispatch on aarch64
+#[cfg(target_arch = "aarch64")]
+use crate::solver::wide::lanes::neon::NeonW4;
+
 use super::vec_math::{
-    Aabb, FLT_MAX, LINEAR_SLOP, MAX_MANIFOLD_POINTS, MAX_MANIFOLDS, MESH_REST_OFFSET, Matrix3, OVERLAP_SLOP,
-    SPECULATIVE_DISTANCE, Transform, Vec3, abs_f, clamp_f, cross, distance_squared, dot, inv_mul_mv,
-    inv_mul_transforms, inv_rotate_vector, invert_transform, length_squared, lerp, make_matrix_from_quat,
-    max_f, min_f, mul_add, mul_mv, mul_sub, normalize, rotate_vector, sqrt_f,
+    Aabb, FLT_MAX, FLT_MIN, LINEAR_SLOP, MAX_MANIFOLD_POINTS, MAX_MANIFOLDS, MESH_REST_OFFSET, Matrix3,
+    OVERLAP_SLOP, Plane, SPECULATIVE_DISTANCE, Transform, Vec3, abs_f, clamp_f, cross, distance_squared, dot,
+    inv_mul_mv, inv_mul_transforms, inv_rotate_vector, invert_transform, length_squared, lerp,
+    make_matrix_from_quat, max_f, min_f, mul_add, mul_mv, mul_sub, normalize, rotate_vector, sqrt_f,
 };
 
 /// Sentinel index meaning none (`B3_NULL_INDEX`).
@@ -122,6 +156,16 @@ impl MeshContactCache {
     /// Resets the cached query bounds and drops all cached triangle entries.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// The state of [`MeshContactCache::default`], keeping the triangle list's capacity.
+    pub(crate) fn reset_keeping_capacity(&mut self) {
+        let mut triangle_cache = core::mem::take(&mut self.triangle_cache);
+        triangle_cache.clear();
+        *self = Self {
+            triangle_cache,
+            ..Self::default()
+        };
     }
 }
 
@@ -202,6 +246,61 @@ impl DetState for MeshContactCache {
     }
 }
 
+/// Compact header for one triangle manifold that survived ghost filtering. Its points live
+/// contiguously in [`MeshScratch::accepted_points`] at `point_start..point_start + point_count`,
+/// keeping the per-contact working set inside L1 cache instead of striding across 2 KiB slots.
+#[derive(Clone, Copy, Debug, Default)]
+struct AcceptedTriManifold {
+    normal: Vec3,
+    triangle_normal: Vec3,
+    feature: u8,
+    survivor_idx: usize,
+    point_start: usize,
+    point_count: usize,
+}
+
+/// Working storage of one mesh contact. Every field is written before it is read, so what an
+/// earlier contact left in it never reaches a result.
+#[derive(Default)]
+struct MeshScratch {
+    /// The refreshed candidate list, before it replaces the cached one.
+    entries: Vec<TriangleCacheEntry>,
+    /// Candidates that passed the box test: cache index, vertices in frame B, and precomputed
+    /// triangle plane (valid for hull contacts).
+    survivors: Vec<(usize, [Vec3; 3], Plane)>,
+    /// Reusable single local manifold slot for colliding one triangle at a time.
+    current_manifold: LocalManifold,
+    /// Compact headers of triangle manifolds that survived ghost filtering.
+    accepted_manifolds: Vec<AcceptedTriManifold>,
+    /// Flat point buffer backing [`MeshScratch::accepted_manifolds`].
+    accepted_points: Vec<LocalManifoldPoint>,
+    /// Indices into [`MeshScratch::accepted_manifolds`] that remain active after chamfer culling.
+    accepted: Vec<usize>,
+    /// Cluster of each accepted manifold.
+    memberships: Vec<Option<usize>>,
+    /// Cluster storage. It only grows; a run uses the prefix `collide_mesh_triangles` returns.
+    clusters: Vec<Cluster>,
+    /// Minimum separation of each cluster during capped reduction.
+    cluster_separations: Vec<f32>,
+    /// Selected cluster indices during capped reduction.
+    cluster_remap: Vec<Option<usize>>,
+    /// Tangent-plane points of the cluster being reduced.
+    plane_points: Vec<Point2D>,
+    /// Last step's manifolds, for the warm-start match.
+    old_manifolds: Vec<Manifold>,
+    /// Clip buffers of the triangle-hull tests, held inline so the scratch never allocates them.
+    clip: ClipBuffers,
+    /// Per-hull SoA geometry and lazy clip/edge cache for hull-mesh narrowphase.
+    hull_cache: HullTriCache,
+}
+
+thread_local! {
+    /// The buffers hold several kilobytes per triangle, so each thread keeps one set for all of its
+    /// contacts. A contact borrows the set in place: taking it out would leave a fresh default
+    /// behind on every call.
+    static MESH_SCRATCH: RefCell<MeshScratch> = RefCell::default();
+}
+
 /// 2D vector used for tangent-plane manifold reduction (`b3Vec2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Vec2 {
@@ -271,15 +370,17 @@ fn aabb_contains(outer: Aabb, inner: Aabb) -> bool {
 
 /// Refreshes the cached triangle list when the source pose changes or `world_bounds_b` leaves `query_bounds`
 /// (`b3RefreshCache`).
-fn refresh_cache(
+fn refresh_cache<S: TriangleSource + ?Sized>(
     mesh_cache: &mut MeshContactCache,
-    source: &dyn TriangleSource,
+    source: &S,
     xf_a: Transform,
     world_bounds_b: Aabb,
+    entries: &mut Vec<TriangleCacheEntry>,
 ) {
     if mesh_cache.query_pose == Some(xf_a) && aabb_contains(mesh_cache.query_bounds, world_bounds_b) {
         return;
     }
+    let _span = tracing::trace_span!("mesh_contact.refresh").entered();
 
     mesh_cache.query_pose = Some(xf_a);
     let radius = MAX_AABB_MARGIN + SPECULATIVE_DISTANCE;
@@ -291,33 +392,28 @@ fn refresh_cache(
 
     let local_bounds = transform_aabb(invert_transform(xf_a), mesh_cache.query_bounds);
 
-    let mut triangle_indices = Vec::new();
-    source.visit_overlaps(local_bounds, &mut |tri| {
-        triangle_indices.push(tri.id);
+    // Preserve per-triangle caches via linear merge (both Mesh and HeightGrid visit in strictly
+    // increasing id order; we never sort inside mesh contact).
+    let old = &mesh_cache.triangle_cache;
+    let mut old_idx = 0usize;
+    entries.clear();
+    source.visit_overlap_ids(local_bounds, &mut |tri_id| {
+        while old_idx < old.len() && old[old_idx].triangle_index < tri_id {
+            old_idx += 1;
+        }
+        let cache = match old.get(old_idx) {
+            Some(entry) if entry.triangle_index == tri_id => entry.cache,
+            _ => ContactCache::default(),
+        };
+        entries.push(TriangleCacheEntry {
+            triangle_index: tri_id,
+            cache,
+        });
         true
     });
 
-    // Preserve per-triangle caches via linear merge (both Mesh and HeightGrid visit in strictly
-    // increasing id order; we never sort inside mesh contact).
-    let mut new_cache = Vec::with_capacity(triangle_indices.len());
-    let mut old_idx = 0usize;
-    let old_slice = &mesh_cache.triangle_cache;
-
-    for &tri_id in &triangle_indices {
-        let mut entry_cache = ContactCache::default();
-        while old_idx < old_slice.len() && old_slice[old_idx].triangle_index < tri_id {
-            old_idx += 1;
-        }
-        if old_idx < old_slice.len() && old_slice[old_idx].triangle_index == tri_id {
-            entry_cache = old_slice[old_idx].cache;
-        }
-        new_cache.push(TriangleCacheEntry {
-            triangle_index: tri_id,
-            cache: entry_cache,
-        });
-    }
-
-    mesh_cache.triangle_cache = new_cache;
+    mesh_cache.triangle_cache.clear();
+    mesh_cache.triangle_cache.extend_from_slice(entries);
 }
 
 /// True if `(score, separation)` should replace `(best_score, best_separation)`
@@ -421,23 +517,24 @@ fn cull_points(points: &mut [Point2D], sweep: bool) -> usize {
             }
         }
     } else {
+        let mut best_hi = best_score + tol_sqr;
+        let mut best_lo = best_score - tol_sqr;
         for i in 0..count {
             let p1 = points[i].p;
-            for j in (i + 1)..count {
-                let score = distance_squared2(p1, points[j].p);
-                let separation = points[i].separation + points[j].separation;
-                if is_better_cull_candidate(
-                    score,
-                    separation,
-                    best_score,
-                    best_separation,
-                    tol_sqr,
-                    separation_tol,
-                ) {
+            let sep_i = points[i].separation;
+            for (j, pt_j) in points.iter().enumerate().take(count).skip(i + 1) {
+                let score = distance_squared2(p1, pt_j.p);
+                if score < best_lo {
+                    continue;
+                }
+                let separation = sep_i + pt_j.separation;
+                if score > best_hi || separation < best_separation - separation_tol {
                     best_index1 = Some(i);
                     best_index2 = Some(j);
                     best_score = score;
                     best_separation = separation;
+                    best_hi = best_score + tol_sqr;
+                    best_lo = best_score - tol_sqr;
                 }
             }
         }
@@ -701,7 +798,7 @@ fn keep_deepest_point(kept: &mut [Point2D], points: &[LocalManifoldPoint], origi
 }
 
 /// Reduces a cluster's contact points to at most [`MAX_MANIFOLD_POINTS`] (`b3ReduceCluster`).
-fn reduce_cluster(points: &mut Vec<LocalManifoldPoint>, normal: Vec3) {
+fn reduce_cluster(points: &mut Vec<LocalManifoldPoint>, normal: Vec3, pts: &mut Vec<Point2D>) {
     let count1 = points.len();
     if count1 <= 1 {
         return;
@@ -711,7 +808,7 @@ fn reduce_cluster(points: &mut Vec<LocalManifoldPoint>, normal: Vec3) {
     let v = cross(normal, u);
     let origin = points[0].point;
 
-    let mut pts = Vec::with_capacity(count1);
+    pts.clear();
     for (i, pt) in points.iter().enumerate() {
         let d = pt.point - origin;
         pts.push(Point2D {
@@ -725,9 +822,9 @@ fn reduce_cluster(points: &mut Vec<LocalManifoldPoint>, normal: Vec3) {
     }
 
     let count2 = if count1 <= CULL_FILTER_THRESHOLD {
-        cull_points(&mut pts, false)
+        cull_points(pts, false)
     } else {
-        let kept_count = drop_interior_points(&mut pts, 0.25 * LINEAR_SLOP);
+        let kept_count = drop_interior_points(pts, 0.25 * LINEAR_SLOP);
         cull_points(&mut pts[..kept_count], kept_count > CULL_SWEEP_THRESHOLD)
     };
     debug_assert!(count2 <= MAX_MANIFOLD_POINTS);
@@ -746,7 +843,7 @@ fn reduce_cluster(points: &mut Vec<LocalManifoldPoint>, normal: Vec3) {
 }
 
 /// Co-planar cluster of triangle contact points in shape B's local frame (`b3Cluster`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Cluster {
     manifold_normal: Vec3,
     triangle_normal: Vec3,
@@ -767,21 +864,22 @@ enum NeighborResult {
 }
 
 /// Tangent pointing from an edge into its neighbor triangle's plane (`b3GetNeighborTangent`).
-fn get_neighbor_tangent(
-    source: &dyn TriangleSource,
+/// Also returns the unit edge direction when a neighbor exists so callers avoid re-normalizing.
+fn get_neighbor_tangent<S: TriangleSource + ?Sized>(
+    source: &S,
     triangle_index: u32,
     vertices: &[Vec3; 3],
+    triangle_normal: Vec3,
     mesh_to_local: Matrix3,
     edge_index: usize,
-) -> (bool, Vec3) {
+) -> (bool, Vec3, Vec3) {
     let Some(neighbor_normal_mesh) = source.neighbor_normal(triangle_index, edge_index) else {
-        let tangent = -make_normal_from_points(vertices[0], vertices[1], vertices[2]);
-        return (false, tangent);
+        return (false, -triangle_normal, Vec3::ZERO);
     };
 
     let neighbor_normal = mul_mv(mesh_to_local, neighbor_normal_mesh);
     let edge = normalize(vertices[(edge_index + 1) % 3] - vertices[edge_index]);
-    (true, cross(edge, neighbor_normal))
+    (true, cross(edge, neighbor_normal), edge)
 }
 
 /// True when `normal` lies in the triangle vertex's Voronoi region (`b3IsInVertexRegion`).
@@ -796,8 +894,8 @@ fn is_in_vertex_region(vertices: &[Vec3; 3], vertex_index: usize, normal: Vec3) 
 
 /// True when `normal` (in local frame B) lies inside the vertex's outward normal cone
 /// (`b3IsInVertexCone`).
-fn is_in_vertex_cone(
-    source: &dyn TriangleSource,
+fn is_in_vertex_cone<S: TriangleSource + ?Sized>(
+    source: &S,
     triangle_index: u32,
     vertex_index: usize,
     mesh_to_local: Matrix3,
@@ -808,8 +906,8 @@ fn is_in_vertex_cone(
 }
 
 /// True when a convex vertex admits `normal` (`b3AdmitsVertexNormal`).
-fn admits_vertex_normal(
-    source: &dyn TriangleSource,
+fn admits_vertex_normal<S: TriangleSource + ?Sized>(
+    source: &S,
     triangle_index: u32,
     vertices: &[Vec3; 3],
     vertex_index: usize,
@@ -826,10 +924,12 @@ fn admits_vertex_normal(
 }
 
 /// Voronoi test of an edge or vertex normal against neighboring triangles (`b3TestNeighbors`).
-fn test_neighbors(
-    source: &dyn TriangleSource,
+#[allow(clippy::too_many_arguments)]
+fn test_neighbors_with_normal<S: TriangleSource + ?Sized>(
+    source: &S,
     triangle_index: u32,
     vertices: &[Vec3; 3],
+    triangle_normal: Vec3,
     mesh_to_local: Matrix3,
     feature: TriangleFeature,
     candidate_normal: Vec3,
@@ -863,20 +963,25 @@ fn test_neighbors(
         _ => return NeighborResult::Admit,
     }
 
-    let triangle_normal = make_normal_from_points(vertices[0], vertices[1], vertices[2]);
     let tolerance = NEIGHBOR_TOLERANCE;
     let mut admit = true;
     let mut convex = false;
     let mut all_flat = true;
 
     for &edge_i in &edges[..edge_count] {
-        let (have_neighbor, neighbor_tangent) =
-            get_neighbor_tangent(source, triangle_index, vertices, mesh_to_local, edge_i);
+        let (have_neighbor, neighbor_tangent, edge) = get_neighbor_tangent(
+            source,
+            triangle_index,
+            vertices,
+            triangle_normal,
+            mesh_to_local,
+            edge_i,
+        );
 
         let edge_dot = dot(triangle_normal, neighbor_tangent);
-        let edge = normalize(vertices[(edge_i + 1) % 3] - vertices[edge_i]);
-        let cooriented = dot(cross(neighbor_tangent, edge), triangle_normal) > 0.0;
-        let is_flat = have_neighbor && cooriented && abs_f(edge_dot) <= FLAT_EDGE_TOLERANCE;
+        let is_flat = have_neighbor
+            && dot(cross(neighbor_tangent, edge), triangle_normal) > 0.0
+            && abs_f(edge_dot) <= FLAT_EDGE_TOLERANCE;
         all_flat = all_flat && is_flat;
         let edge_tol = if is_flat { FLAT_EDGE_TOLERANCE } else { tolerance };
 
@@ -920,6 +1025,30 @@ fn test_neighbors(
     }
 
     NeighborResult::Snap
+}
+
+/// Voronoi test of an edge or vertex normal against neighboring triangles (`b3TestNeighbors`).
+#[cfg(test)]
+fn test_neighbors<S: TriangleSource + ?Sized>(
+    source: &S,
+    triangle_index: u32,
+    vertices: &[Vec3; 3],
+    mesh_to_local: Matrix3,
+    feature: TriangleFeature,
+    candidate_normal: Vec3,
+    owner_edge: &mut i32,
+) -> NeighborResult {
+    let triangle_normal = make_normal_from_points(vertices[0], vertices[1], vertices[2]);
+    test_neighbors_with_normal(
+        source,
+        triangle_index,
+        vertices,
+        triangle_normal,
+        mesh_to_local,
+        feature,
+        candidate_normal,
+        owner_edge,
+    )
 }
 
 /// Classifies a clipped hull-face contact point relative to the triangle's edges and vertices
@@ -996,17 +1125,18 @@ fn is_subset(mask: u32, allowed: u32) -> bool {
 
 /// Voronoi ghost-collision test for a hull-face contact against triangle neighbors
 /// (`b3TestHullFaceNeighbors`).
-fn test_hull_face_neighbors(
-    source: &dyn TriangleSource,
+#[allow(clippy::too_many_arguments)]
+fn test_hull_face_neighbors<S: TriangleSource + ?Sized>(
+    source: &S,
     triangle_index: u32,
     vertices: &[Vec3; 3],
+    triangle_normal: Vec3,
     mesh_to_local: Matrix3,
     manifold: &LocalManifold,
     near_feature: &mut TriangleFeature,
 ) -> NeighborResult {
     *near_feature = TriangleFeature::None;
     let normal = manifold.normal;
-    let triangle_normal = make_normal_from_points(vertices[0], vertices[1], vertices[2]);
     let tolerance = NEIGHBOR_TOLERANCE;
     let cos_angle = dot(normal, triangle_normal);
     if cos_angle > 0.0 && cos_angle * cos_angle >= 1.0 - tolerance * tolerance {
@@ -1120,10 +1250,11 @@ fn test_hull_face_neighbors(
     *near_feature = feature;
 
     let mut owner_edge = NULL_INDEX;
-    let result = test_neighbors(
+    let result = test_neighbors_with_normal(
         source,
         triangle_index,
         vertices,
+        triangle_normal,
         mesh_to_local,
         feature,
         normal,
@@ -1138,11 +1269,13 @@ fn test_hull_face_neighbors(
 
 /// Fallback speculative contact on an open mesh boundary when snapping drops all points
 /// (`b3CollideBoundaryEdge`).
-fn collide_boundary_edge(
+#[allow(clippy::too_many_arguments)]
+fn collide_boundary_edge<S: TriangleSource + ?Sized>(
     manifold: &mut LocalManifold,
-    source: &dyn TriangleSource,
+    source: &S,
     triangle_index: u32,
     vertices: &[Vec3; 3],
+    triangle_normal: Vec3,
     mesh_to_local: Matrix3,
     hull: &Hull,
     speculative_distance: f32,
@@ -1202,10 +1335,11 @@ fn collide_boundary_edge(
     }
 
     let mut owner_edge = NULL_INDEX;
-    if test_neighbors(
+    if test_neighbors_with_normal(
         source,
         triangle_index,
         vertices,
+        triangle_normal,
         mesh_to_local,
         feature,
         output.normal,
@@ -1229,125 +1363,434 @@ fn collide_boundary_edge(
     manifold.feature = feature as u8;
 }
 
-/// Runs triangle collision, ghost filtering, clustering, and reduction for all cached triangles
-/// (`b3CollideMeshTriangles`).
+/// Wide SIMD batch transform of cached mesh triangles into hull local space, AABB cull against
+/// `hull_bounds`, and `make_plane_from_points` for surviving lanes. Bit-identical to the scalar
+/// loop.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn collide_mesh_triangles(
-    source: &dyn TriangleSource,
-    shape_b: &Shape,
-    transform_a_to_b: Transform,
+fn transform_cull_and_planes_hull_wide<W: SimdWide, S: TriangleSource + ?Sized>(
+    source: &S,
+    relative_matrix: Matrix3,
+    translation: Vec3,
+    hull_bounds: Aabb,
+    hull_speculative_distance: f32,
+    triangle_caches: &mut [TriangleCacheEntry],
+    survivors: &mut Vec<(usize, [Vec3; 3], Plane)>,
+) {
+    let lanes = W::LANES;
+    let r0 = Vec3W::<W> {
+        x: W::splat(relative_matrix.cx.x),
+        y: W::splat(relative_matrix.cy.x),
+        z: W::splat(relative_matrix.cz.x),
+    };
+    let r1 = Vec3W::<W> {
+        x: W::splat(relative_matrix.cx.y),
+        y: W::splat(relative_matrix.cy.y),
+        z: W::splat(relative_matrix.cz.y),
+    };
+    let r2 = Vec3W::<W> {
+        x: W::splat(relative_matrix.cx.z),
+        y: W::splat(relative_matrix.cy.z),
+        z: W::splat(relative_matrix.cz.z),
+    };
+    let px = W::splat(translation.x);
+    let py = W::splat(translation.y);
+    let pz = W::splat(translation.z);
+    let spec_w = W::splat(hull_speculative_distance);
+    let hb_lo_x = W::splat(hull_bounds.lower.x);
+    let hb_lo_y = W::splat(hull_bounds.lower.y);
+    let hb_lo_z = W::splat(hull_bounds.lower.z);
+    let hb_hi_x = W::splat(hull_bounds.upper.x);
+    let hb_hi_y = W::splat(hull_bounds.upper.y);
+    let hb_hi_z = W::splat(hull_bounds.upper.z);
+    let eps_len_sq = W::splat(1000.0 * FLT_MIN);
+    let one = W::splat(1.0);
+    let zero = W::zero();
+
+    let mut cidx = [0usize; MAX_SIMD_WIDTH];
+    let mut x0 = [0.0f32; MAX_SIMD_WIDTH];
+    let mut y0 = [0.0f32; MAX_SIMD_WIDTH];
+    let mut z0 = [0.0f32; MAX_SIMD_WIDTH];
+    let mut x1 = [0.0f32; MAX_SIMD_WIDTH];
+    let mut y1 = [0.0f32; MAX_SIMD_WIDTH];
+    let mut z1 = [0.0f32; MAX_SIMD_WIDTH];
+    let mut x2 = [0.0f32; MAX_SIMD_WIDTH];
+    let mut y2 = [0.0f32; MAX_SIMD_WIDTH];
+    let mut z2 = [0.0f32; MAX_SIMD_WIDTH];
+
+    let mut idx = 0usize;
+    let total = triangle_caches.len();
+    while idx < total {
+        let mut count = 0usize;
+        while idx < total && count < lanes {
+            let tri_id = triangle_caches[idx].triangle_index;
+            if let Some(verts) = source.triangle_vertices_by_id(tri_id) {
+                cidx[count] = idx;
+                x0[count] = verts[0].x;
+                y0[count] = verts[0].y;
+                z0[count] = verts[0].z;
+                x1[count] = verts[1].x;
+                y1[count] = verts[1].y;
+                z1[count] = verts[1].z;
+                x2[count] = verts[2].x;
+                y2[count] = verts[2].y;
+                z2[count] = verts[2].z;
+                count += 1;
+            }
+            idx += 1;
+        }
+        if count == 0 {
+            break;
+        }
+        for pad in count..lanes {
+            x0[pad] = x0[0];
+            y0[pad] = y0[0];
+            z0[pad] = z0[0];
+            x1[pad] = x1[0];
+            y1[pad] = y1[0];
+            z1[pad] = z1[0];
+            x2[pad] = x2[0];
+            y2[pad] = y2[0];
+            z2[pad] = z2[0];
+        }
+
+        let in0 = Vec3W::<W> {
+            x: W::load(&x0),
+            y: W::load(&y0),
+            z: W::load(&z0),
+        };
+        let in1 = Vec3W::<W> {
+            x: W::load(&x1),
+            y: W::load(&y1),
+            z: W::load(&z1),
+        };
+        let in2 = Vec3W::<W> {
+            x: W::load(&x2),
+            y: W::load(&y2),
+            z: W::load(&z2),
+        };
+
+        let v0 = Vec3W::<W> {
+            x: W::add(r0.dot(in0), px),
+            y: W::add(r1.dot(in0), py),
+            z: W::add(r2.dot(in0), pz),
+        };
+        let v1 = Vec3W::<W> {
+            x: W::add(r0.dot(in1), px),
+            y: W::add(r1.dot(in1), py),
+            z: W::add(r2.dot(in1), pz),
+        };
+        let v2 = Vec3W::<W> {
+            x: W::add(r0.dot(in2), px),
+            y: W::add(r1.dot(in2), py),
+            z: W::add(r2.dot(in2), pz),
+        };
+
+        let lower_x = W::sub(W::min(v0.x, W::min(v1.x, v2.x)), spec_w);
+        let lower_y = W::sub(W::min(v0.y, W::min(v1.y, v2.y)), spec_w);
+        let lower_z = W::sub(W::min(v0.z, W::min(v1.z, v2.z)), spec_w);
+        let upper_x = W::add(W::max(v0.x, W::max(v1.x, v2.x)), spec_w);
+        let upper_y = W::add(W::max(v0.y, W::max(v1.y, v2.y)), spec_w);
+        let upper_z = W::add(W::max(v0.z, W::max(v1.z, v2.z)), spec_w);
+
+        let sep_mask = W::or(
+            W::or(W::lt(upper_x, hb_lo_x), W::gt(lower_x, hb_hi_x)),
+            W::or(
+                W::or(W::lt(upper_y, hb_lo_y), W::gt(lower_y, hb_hi_y)),
+                W::or(W::lt(upper_z, hb_lo_z), W::gt(lower_z, hb_hi_z)),
+            ),
+        );
+        let sep_bits = W::mask_bits(sep_mask);
+        let active_mask = (1u32 << count) - 1;
+        let surv_bits = (!sep_bits) & active_mask;
+
+        if surv_bits == 0 {
+            for &ci in &cidx[..count] {
+                triangle_caches[ci].cache.sat = SatCache::default();
+            }
+            continue;
+        }
+
+        // Compute triangle planes for the whole batch in one vector sqrt + div.
+        let e1 = v1.sub(v0);
+        let e2 = v2.sub(v0);
+        let cr = e1.cross(e2);
+        let len_sq = cr.dot(cr);
+        let valid = W::gt(len_sq, eps_len_sq);
+        let safe_len_sq = W::blend(one, len_sq, valid);
+        let inv = W::div(one, W::sqrt(safe_len_sq));
+        let pn = Vec3W::<W> {
+            x: W::blend(zero, W::mul(inv, cr.x), valid),
+            y: W::blend(zero, W::mul(inv, cr.y), valid),
+            z: W::blend(zero, W::mul(inv, cr.z), valid),
+        };
+        let poff = pn.dot(v0);
+
+        W::store(&mut x0, v0.x);
+        W::store(&mut y0, v0.y);
+        W::store(&mut z0, v0.z);
+        W::store(&mut x1, v1.x);
+        W::store(&mut y1, v1.y);
+        W::store(&mut z1, v1.z);
+        W::store(&mut x2, v2.x);
+        W::store(&mut y2, v2.y);
+        W::store(&mut z2, v2.z);
+
+        let mut pnx = [0.0f32; MAX_SIMD_WIDTH];
+        let mut pny = [0.0f32; MAX_SIMD_WIDTH];
+        let mut pnz = [0.0f32; MAX_SIMD_WIDTH];
+        let mut po = [0.0f32; MAX_SIMD_WIDTH];
+        W::store(&mut pnx, pn.x);
+        W::store(&mut pny, pn.y);
+        W::store(&mut pnz, pn.z);
+        W::store(&mut po, poff);
+
+        for lane in 0..count {
+            if (sep_bits >> lane) & 1 != 0 {
+                triangle_caches[cidx[lane]].cache.sat = SatCache::default();
+            } else {
+                survivors.push((
+                    cidx[lane],
+                    [
+                        Vec3::new(x0[lane], y0[lane], z0[lane]),
+                        Vec3::new(x1[lane], y1[lane], z1[lane]),
+                        Vec3::new(x2[lane], y2[lane], z2[lane]),
+                    ],
+                    Plane {
+                        normal: Vec3::new(pnx[lane], pny[lane], pnz[lane]),
+                        offset: po[lane],
+                    },
+                ));
+            }
+        }
+    }
+}
+
+// det-scan: allow(arch_cfg): runtime AVX2 transform/cull/plane dispatch on x86_64
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+// SAFETY: called only after `is_avx2_available()` returns true.
+unsafe fn transform_cull_and_planes_hull_avx2<S: TriangleSource + ?Sized>(
+    source: &S,
+    relative_matrix: Matrix3,
+    translation: Vec3,
+    hull_bounds: Aabb,
+    hull_speculative_distance: f32,
+    triangle_caches: &mut [TriangleCacheEntry],
+    survivors: &mut Vec<(usize, [Vec3; 3], Plane)>,
+) {
+    use crate::solver::wide::lanes::avx2::Avx2W8;
+    transform_cull_and_planes_hull_wide::<Avx2W8, S>(
+        source,
+        relative_matrix,
+        translation,
+        hull_bounds,
+        hull_speculative_distance,
+        triangle_caches,
+        survivors,
+    );
+}
+
+/// Runs the transform/cull, wide triangle-hull SAT, and ghost-filter stages without duplicating
+/// the outer ghost-filtering loop per SIMD backend.
+#[allow(clippy::too_many_arguments)]
+fn collide_mesh_hull_stage_fast<S: TriangleSource + ?Sized>(
+    source: &S,
+    hull: &Hull,
+    relative_matrix: Matrix3,
+    translation: Vec3,
+    hull_speculative_distance: f32,
     triangle_caches: &mut [TriangleCacheEntry],
     enable_speculative: bool,
     handle_ghosts: bool,
     is_fast: bool,
-    manifold_capacity: usize,
-) -> Vec<Cluster> {
-    if triangle_caches.is_empty() || manifold_capacity == 0 {
-        return Vec::new();
-    }
+    survivors: &mut Vec<(usize, [Vec3; 3], Plane)>,
+    current_manifold: &mut LocalManifold,
+    accepted_manifolds: &mut Vec<AcceptedTriManifold>,
+    accepted_points: &mut Vec<LocalManifoldPoint>,
+    clip: &mut ClipBuffers,
+    hull_cache: &mut HullTriCache,
+) {
+    // det-scan: allow(arch_cfg): select runtime AVX2 vs SSE2 width once per contact on x86_64
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_avx2_available();
 
-    let relative_matrix = make_matrix_from_quat(transform_a_to_b.q);
-    let rest_offset = MESH_REST_OFFSET;
+    // det-scan: allow(arch_cfg): choose lane width matching runtime SIMD dispatch
+    #[cfg(target_arch = "x86_64")]
+    let lanes = if use_avx2 { 8 } else { 4 };
+    // det-scan: allow(arch_cfg): 4-wide NEON/scalar lane width on non-x86_64 targets
+    #[cfg(not(target_arch = "x86_64"))]
+    let lanes = 4;
 
-    let hull_b = match shape_b {
-        Shape::Hull(h) => Some(h),
-        _ => None,
-    };
-    let hull_speculative_distance = if enable_speculative {
-        SPECULATIVE_DISTANCE
-    } else {
-        rest_offset
-    };
+    let use_cached_wide = hull_cache.prepare(hull, lanes);
 
-    // Transform candidate triangles into shape B's local frame and AABB-cull against hulls.
-    let mut survivor_indices: Vec<usize> = Vec::with_capacity(triangle_caches.len());
-    let mut survivor_vertices: Vec<[Vec3; 3]> = Vec::with_capacity(triangle_caches.len());
-
-    let hull_bounds = hull_b.map(|h| h.aabb).unwrap_or_default();
-
-    for (idx, entry) in triangle_caches.iter_mut().enumerate() {
-        let Some(tri) = source.triangle_by_id(entry.triangle_index) else {
-            continue;
-        };
-
-        let v0 = mul_mv(relative_matrix, tri.vertices[0]) + transform_a_to_b.p;
-        let v1 = mul_mv(relative_matrix, tri.vertices[1]) + transform_a_to_b.p;
-        let v2 = mul_mv(relative_matrix, tri.vertices[2]) + transform_a_to_b.p;
-
-        if hull_b.is_some() {
-            let lower_x = min_f(v0.x, min_f(v1.x, v2.x)) - hull_speculative_distance;
-            let lower_y = min_f(v0.y, min_f(v1.y, v2.y)) - hull_speculative_distance;
-            let lower_z = min_f(v0.z, min_f(v1.z, v2.z)) - hull_speculative_distance;
-            let upper_x = max_f(v0.x, max_f(v1.x, v2.x)) + hull_speculative_distance;
-            let upper_y = max_f(v0.y, max_f(v1.y, v2.y)) + hull_speculative_distance;
-            let upper_z = max_f(v0.z, max_f(v1.z, v2.z)) + hull_speculative_distance;
-
-            let separated = upper_x < hull_bounds.lower.x
-                || lower_x > hull_bounds.upper.x
-                || upper_y < hull_bounds.lower.y
-                || lower_y > hull_bounds.upper.y
-                || upper_z < hull_bounds.lower.z
-                || lower_z > hull_bounds.upper.z;
-
-            if separated {
-                entry.cache.sat = SatCache::default();
-                continue;
-            }
-        }
-
-        survivor_indices.push(idx);
-        survivor_vertices.push([v0, v1, v2]);
-    }
-
-    let survivor_count = survivor_indices.len();
-    if survivor_count == 0 {
-        return Vec::new();
-    }
-
-    let mut manifold_buffer: Vec<LocalManifold> = Vec::with_capacity(survivor_count);
-    let mut survivor_manifolds: Vec<Option<usize>> = vec![None; survivor_count];
-
-    for survivor_idx in 0..survivor_count {
-        let cache_idx = survivor_indices[survivor_idx];
-        let triangle_index = triangle_caches[cache_idx].triangle_index;
-        let vertices = &survivor_vertices[survivor_idx];
-        let cache = &mut triangle_caches[cache_idx].cache;
-
-        let mut manifold = LocalManifold::default();
-        let point_capacity = MAX_LOCAL_POINTS;
-
-        match shape_b {
-            Shape::Capsule(capsule) => {
-                collide_triangle_and_capsule(
-                    &mut manifold,
-                    point_capacity,
-                    vertices,
-                    capsule,
-                    &mut cache.simplex,
+    // det-scan: allow(arch_cfg): dispatch batch transform/cull/plane on x86_64
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_avx2 {
+            // SAFETY: guarded by `use_avx2` (`is_avx2_available()`).
+            #[allow(unsafe_code)]
+            unsafe {
+                transform_cull_and_planes_hull_avx2(
+                    source,
+                    relative_matrix,
+                    translation,
+                    hull.aabb,
+                    hull_speculative_distance,
+                    triangle_caches,
+                    survivors,
                 );
             }
-            Shape::Hull(hull) => {
-                if is_fast && SeparatingFeature::from_u8(cache.sat.kind) == SeparatingFeature::EdgePairAxis {
-                    cache.sat = SatCache::default();
+        } else {
+            transform_cull_and_planes_hull_wide::<Sse2W4, S>(
+                source,
+                relative_matrix,
+                translation,
+                hull.aabb,
+                hull_speculative_distance,
+                triangle_caches,
+                survivors,
+            );
+        }
+    }
+    // det-scan: allow(arch_cfg): dispatch batch transform/cull/plane on aarch64
+    #[cfg(target_arch = "aarch64")]
+    {
+        transform_cull_and_planes_hull_wide::<NeonW4, S>(
+            source,
+            relative_matrix,
+            translation,
+            hull.aabb,
+            hull_speculative_distance,
+            triangle_caches,
+            survivors,
+        );
+    }
+    // det-scan: allow(arch_cfg): scalar fallback batch transform/cull/plane on other targets
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        transform_cull_and_planes_hull_wide::<ScalarW4, S>(
+            source,
+            relative_matrix,
+            translation,
+            hull.aabb,
+            hull_speculative_distance,
+            triangle_caches,
+            survivors,
+        );
+    }
+
+    if survivors.is_empty() {
+        return;
+    }
+
+    accepted_manifolds.clear();
+    accepted_points.clear();
+
+    for (survivor_idx, (cache_idx, vertices, plane)) in survivors.iter().enumerate() {
+        let TriangleCacheEntry {
+            triangle_index,
+            ref mut cache,
+        } = triangle_caches[*cache_idx];
+
+        let manifold = &mut *current_manifold;
+        manifold.normal = Vec3::ZERO;
+        manifold.triangle_normal = Vec3::ZERO;
+        manifold.point_count = 0;
+        manifold.triangle_index = 0;
+        manifold.feature = 0;
+        let point_capacity = MAX_LOCAL_POINTS;
+
+        if is_fast && SeparatingFeature::from_u8(cache.sat.kind) == SeparatingFeature::EdgePairAxis {
+            cache.sat = SatCache::default();
+        }
+        let plane = *plane;
+        if use_cached_wide {
+            // det-scan: allow(arch_cfg): dispatch wide triangle-hull SAT on x86_64
+            #[cfg(target_arch = "x86_64")]
+            {
+                if use_avx2 {
+                    // SAFETY: guarded by `use_avx2` (`is_avx2_available()`).
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        collide_triangle_and_hull_avx2(
+                            manifold,
+                            point_capacity,
+                            vertices[0],
+                            vertices[1],
+                            vertices[2],
+                            plane,
+                            hull,
+                            hull_cache,
+                            &mut cache.sat,
+                            enable_speculative,
+                            clip,
+                        );
+                    }
+                } else {
+                    collide_triangle_and_hull_sse2(
+                        manifold,
+                        point_capacity,
+                        vertices[0],
+                        vertices[1],
+                        vertices[2],
+                        plane,
+                        hull,
+                        hull_cache,
+                        &mut cache.sat,
+                        enable_speculative,
+                        clip,
+                    );
                 }
-                collide_triangle_and_hull(
-                    &mut manifold,
+            }
+            // det-scan: allow(arch_cfg): dispatch wide triangle-hull SAT on aarch64
+            #[cfg(target_arch = "aarch64")]
+            {
+                collide_triangle_and_hull_neon(
+                    manifold,
                     point_capacity,
                     vertices[0],
                     vertices[1],
                     vertices[2],
+                    plane,
                     hull,
+                    hull_cache,
                     &mut cache.sat,
                     enable_speculative,
+                    clip,
                 );
             }
-            Shape::Sphere(sphere) => {
-                collide_triangle_and_sphere(&mut manifold, point_capacity, vertices, sphere);
+            // det-scan: allow(arch_cfg): scalar fallback triangle-hull SAT on other targets
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                collide_triangle_and_hull_scalar4(
+                    manifold,
+                    point_capacity,
+                    vertices[0],
+                    vertices[1],
+                    vertices[2],
+                    plane,
+                    hull,
+                    hull_cache,
+                    &mut cache.sat,
+                    enable_speculative,
+                    clip,
+                );
             }
-            _ => {
-                debug_assert!(false, "mesh contact requires convex shape B");
-                return Vec::new();
-            }
+        } else {
+            collide_triangle_and_hull_with_plane(
+                manifold,
+                point_capacity,
+                vertices[0],
+                vertices[1],
+                vertices[2],
+                plane,
+                hull,
+                &mut cache.sat,
+                enable_speculative,
+                clip,
+            );
         }
 
         let mut near_feature = TriangleFeature::from_u8(manifold.feature);
@@ -1358,6 +1801,7 @@ fn collide_mesh_triangles(
         } else {
             0
         };
+        let tn = plane.normal;
 
         if handle_ghosts
             && manifold.point_count > 0
@@ -1368,15 +1812,17 @@ fn collide_mesh_triangles(
                     source,
                     triangle_index,
                     vertices,
+                    tn,
                     relative_matrix,
-                    &manifold,
+                    manifold,
                     &mut near_feature,
                 );
             } else {
-                result = test_neighbors(
+                result = test_neighbors_with_normal(
                     source,
                     triangle_index,
                     vertices,
+                    tn,
                     relative_matrix,
                     TriangleFeature::from_u8(manifold.feature),
                     manifold.normal,
@@ -1385,31 +1831,12 @@ fn collide_mesh_triangles(
             }
 
             if result == NeighborResult::Skip {
-                let mut deep = false;
-                for i in 0..manifold.point_count {
-                    if manifold.points[i].separation < -2.0 * LINEAR_SLOP {
-                        deep = true;
-                        break;
-                    }
-                }
-
+                let deep = manifold.points[..manifold.point_count]
+                    .iter()
+                    .any(|pt| pt.separation < -2.0 * LINEAR_SLOP);
                 if deep {
                     mesh_flags |= MESH_CONTACT_DEEP;
-
-                    if let Shape::Sphere(sphere) = shape_b {
-                        if owner_edge != NULL_INDEX
-                            && let Some(neighbor_n_mesh) =
-                                source.neighbor_normal(triangle_index, owner_edge as usize)
-                        {
-                            let neighbor_n = mul_mv(relative_matrix, neighbor_n_mesh);
-                            let neighbor_sep = dot(neighbor_n, sphere.center - vertices[owner_edge as usize]);
-                            if neighbor_sep < 0.0 {
-                                result = NeighborResult::Admit;
-                            }
-                        }
-                    } else {
-                        result = NeighborResult::Snap;
-                    }
+                    result = NeighborResult::Snap;
                 }
             }
 
@@ -1418,8 +1845,8 @@ fn collide_mesh_triangles(
             }
 
             let mut raw_separation = FLT_MAX;
-            for i in 0..manifold.point_count {
-                raw_separation = min_f(raw_separation, manifold.points[i].separation);
+            for pt in &manifold.points[..manifold.point_count] {
+                raw_separation = min_f(raw_separation, pt.separation);
             }
 
             if result == NeighborResult::Skip
@@ -1430,29 +1857,93 @@ fn collide_mesh_triangles(
             }
 
             if result == NeighborResult::Snap {
-                if let Shape::Capsule(capsule) = shape_b {
-                    let plane = make_plane_from_points(vertices[0], vertices[1], vertices[2]);
-                    build_triangle_and_capsule_face_contact(&mut manifold, vertices, plane, capsule);
-                } else if let Shape::Hull(hull) = shape_b {
-                    build_triangle_and_hull_face_contact(
-                        &mut manifold,
+                if use_cached_wide {
+                    // det-scan: allow(arch_cfg): dispatch wide triangle-hull snap on x86_64
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if use_avx2 {
+                            // SAFETY: guarded by `use_avx2` (`is_avx2_available()`).
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                build_triangle_and_hull_face_contact_avx2(
+                                    manifold,
+                                    point_capacity,
+                                    vertices,
+                                    plane,
+                                    hull,
+                                    hull_cache,
+                                    &mut cache.sat,
+                                    enable_speculative,
+                                    clip,
+                                );
+                            }
+                        } else {
+                            build_triangle_and_hull_face_contact_sse2(
+                                manifold,
+                                point_capacity,
+                                vertices,
+                                plane,
+                                hull,
+                                hull_cache,
+                                &mut cache.sat,
+                                enable_speculative,
+                                clip,
+                            );
+                        }
+                    }
+                    // det-scan: allow(arch_cfg): dispatch wide triangle-hull snap on aarch64
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        build_triangle_and_hull_face_contact_neon(
+                            manifold,
+                            point_capacity,
+                            vertices,
+                            plane,
+                            hull,
+                            hull_cache,
+                            &mut cache.sat,
+                            enable_speculative,
+                            clip,
+                        );
+                    }
+                    // det-scan: allow(arch_cfg): scalar fallback triangle-hull snap on other targets
+                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                    {
+                        build_triangle_and_hull_face_contact_scalar4(
+                            manifold,
+                            point_capacity,
+                            vertices,
+                            plane,
+                            hull,
+                            hull_cache,
+                            &mut cache.sat,
+                            enable_speculative,
+                            clip,
+                        );
+                    }
+                } else {
+                    build_triangle_and_hull_face_contact_with_plane(
+                        manifold,
                         point_capacity,
                         vertices,
+                        plane,
                         hull,
                         &mut cache.sat,
                         enable_speculative,
+                        clip,
                     );
-                    if raw_separation > 0.0 {
-                        collide_boundary_edge(
-                            &mut manifold,
-                            source,
-                            triangle_index,
-                            vertices,
-                            relative_matrix,
-                            hull,
-                            hull_speculative_distance,
-                        );
-                    }
+                }
+                if raw_separation > 0.0 {
+                    collide_boundary_edge(
+                        manifold,
+                        source,
+                        triangle_index,
+                        vertices,
+                        tn,
+                        relative_matrix,
+                        hull,
+                        hull_speculative_distance,
+                    );
                 }
             }
         }
@@ -1474,16 +1965,246 @@ fn collide_mesh_triangles(
                 point_feature = TriangleFeature::TriangleFace;
             }
 
-            for i in 0..manifold_point_count {
-                manifold.points[i].triangle_feature = point_feature as u8;
-                manifold.points[i].mesh_flags = mesh_flags;
+            let point_start = accepted_points.len();
+            for &src_pt in &manifold.points[..manifold_point_count] {
+                let mut pt = src_pt;
+                pt.triangle_feature = point_feature as u8;
+                pt.mesh_flags = mesh_flags;
+                pt.triangle_index = triangle_index as i32;
+                accepted_points.push(pt);
             }
 
-            manifold.triangle_index = triangle_index as i32;
-            manifold.triangle_normal = make_normal_from_points(vertices[0], vertices[1], vertices[2]);
+            accepted_manifolds.push(AcceptedTriManifold {
+                normal: manifold.normal,
+                triangle_normal: tn,
+                feature: manifold.feature,
+                survivor_idx,
+                point_start,
+                point_count: manifold_point_count,
+            });
+        }
+    }
+}
 
-            survivor_manifolds[survivor_idx] = Some(manifold_buffer.len());
-            manifold_buffer.push(manifold);
+/// Runs triangle collision, ghost filtering, clustering, and reduction for all cached triangles
+/// (`b3CollideMeshTriangles`). The result is the first `n` entries of `scratch.clusters`, where `n`
+/// is the returned count.
+#[allow(clippy::too_many_arguments)]
+fn collide_mesh_triangles<S: TriangleSource + ?Sized>(
+    source: &S,
+    shape_b: &Shape,
+    transform_a_to_b: Transform,
+    triangle_caches: &mut [TriangleCacheEntry],
+    enable_speculative: bool,
+    handle_ghosts: bool,
+    is_fast: bool,
+    manifold_capacity: usize,
+    scratch: &mut MeshScratch,
+) -> usize {
+    if triangle_caches.is_empty() || manifold_capacity == 0 {
+        return 0;
+    }
+    let MeshScratch {
+        survivors,
+        current_manifold,
+        accepted_manifolds,
+        accepted_points,
+        accepted: accepted_indices,
+        memberships: cluster_memberships,
+        clusters,
+        cluster_separations,
+        cluster_remap,
+        plane_points,
+        clip,
+        hull_cache,
+        ..
+    } = scratch;
+
+    let relative_matrix = make_matrix_from_quat(transform_a_to_b.q);
+    let rest_offset = MESH_REST_OFFSET;
+
+    let hull_b = match shape_b {
+        Shape::Hull(h) => Some(h),
+        _ => None,
+    };
+    let hull_speculative_distance = if enable_speculative {
+        SPECULATIVE_DISTANCE
+    } else {
+        rest_offset
+    };
+
+    survivors.clear();
+    accepted_manifolds.clear();
+    accepted_points.clear();
+
+    if let Some(hull) = hull_b {
+        collide_mesh_hull_stage_fast(
+            source,
+            hull,
+            relative_matrix,
+            transform_a_to_b.p,
+            hull_speculative_distance,
+            triangle_caches,
+            enable_speculative,
+            handle_ghosts,
+            is_fast,
+            survivors,
+            current_manifold,
+            accepted_manifolds,
+            accepted_points,
+            clip,
+            hull_cache,
+        );
+        if accepted_manifolds.is_empty() {
+            return 0;
+        }
+    } else {
+        for (idx, entry) in triangle_caches.iter().enumerate() {
+            let Some(verts) = source.triangle_vertices_by_id(entry.triangle_index) else {
+                continue;
+            };
+            let v0 = mul_mv(relative_matrix, verts[0]) + transform_a_to_b.p;
+            let v1 = mul_mv(relative_matrix, verts[1]) + transform_a_to_b.p;
+            let v2 = mul_mv(relative_matrix, verts[2]) + transform_a_to_b.p;
+            survivors.push((
+                idx,
+                [v0, v1, v2],
+                Plane {
+                    normal: Vec3::ZERO,
+                    offset: 0.0,
+                },
+            ));
+        }
+
+        if survivors.is_empty() {
+            return 0;
+        }
+
+        for (survivor_idx, (cache_idx, vertices, _)) in survivors.iter().enumerate() {
+            let TriangleCacheEntry {
+                triangle_index,
+                ref mut cache,
+            } = triangle_caches[*cache_idx];
+
+            let manifold = &mut *current_manifold;
+            manifold.normal = Vec3::ZERO;
+            manifold.triangle_normal = Vec3::ZERO;
+            manifold.point_count = 0;
+            manifold.triangle_index = 0;
+            manifold.feature = 0;
+            let point_capacity = MAX_LOCAL_POINTS;
+
+            match shape_b {
+                Shape::Capsule(capsule) => {
+                    collide_triangle_and_capsule(
+                        manifold,
+                        point_capacity,
+                        vertices,
+                        capsule,
+                        &mut cache.simplex,
+                    );
+                }
+                Shape::Sphere(sphere) => {
+                    collide_triangle_and_sphere(manifold, point_capacity, vertices, sphere);
+                }
+                _ => {
+                    debug_assert!(false, "mesh contact requires convex shape B");
+                    return 0;
+                }
+            }
+
+            let mut owner_edge = NULL_INDEX;
+            let mut mesh_flags = 0u8;
+            let mut tri_normal: Option<Vec3> = None;
+
+            if handle_ghosts
+                && manifold.point_count > 0
+                && manifold.feature != TriangleFeature::TriangleFace as u8
+            {
+                let tn = *tri_normal
+                    .get_or_insert_with(|| make_normal_from_points(vertices[0], vertices[1], vertices[2]));
+                let mut result = test_neighbors_with_normal(
+                    source,
+                    triangle_index,
+                    vertices,
+                    tn,
+                    relative_matrix,
+                    TriangleFeature::from_u8(manifold.feature),
+                    manifold.normal,
+                    &mut owner_edge,
+                );
+
+                if result == NeighborResult::Skip {
+                    let deep = manifold.points[..manifold.point_count]
+                        .iter()
+                        .any(|pt| pt.separation < -2.0 * LINEAR_SLOP);
+
+                    if deep {
+                        mesh_flags |= MESH_CONTACT_DEEP;
+
+                        if let Shape::Sphere(sphere) = shape_b {
+                            if owner_edge != NULL_INDEX
+                                && let Some(neighbor_n_mesh) =
+                                    source.neighbor_normal(triangle_index, owner_edge as usize)
+                            {
+                                let neighbor_n = mul_mv(relative_matrix, neighbor_n_mesh);
+                                let neighbor_sep =
+                                    dot(neighbor_n, sphere.center - vertices[owner_edge as usize]);
+                                if neighbor_sep < 0.0 {
+                                    result = NeighborResult::Admit;
+                                }
+                            }
+                        } else {
+                            result = NeighborResult::Snap;
+                        }
+                    }
+                }
+
+                if result == NeighborResult::Snap {
+                    mesh_flags |= MESH_CONTACT_SNAPPED;
+                }
+
+                if result == NeighborResult::Skip
+                    || result == NeighborResult::Snap
+                    || result == NeighborResult::Drop
+                {
+                    manifold.point_count = 0;
+                }
+
+                if result == NeighborResult::Snap
+                    && let Shape::Capsule(capsule) = shape_b
+                {
+                    let plane = make_plane_from_points(vertices[0], vertices[1], vertices[2]);
+                    build_triangle_and_capsule_face_contact(manifold, vertices, plane, capsule);
+                }
+            }
+
+            let manifold_point_count = manifold.point_count;
+            if manifold_point_count > 0 {
+                debug_assert_ne!(manifold.feature, TriangleFeature::None as u8);
+
+                // A snap rebuilds the contact on the triangle face, so the feature is read after it.
+                let point_feature = TriangleFeature::from_u8(manifold.feature);
+                let point_start = accepted_points.len();
+                for i in 0..manifold_point_count {
+                    let mut pt = manifold.points[i];
+                    pt.triangle_feature = point_feature as u8;
+                    pt.mesh_flags = mesh_flags;
+                    pt.triangle_index = triangle_index as i32;
+                    accepted_points.push(pt);
+                }
+
+                let tn = tri_normal
+                    .unwrap_or_else(|| make_normal_from_points(vertices[0], vertices[1], vertices[2]));
+                accepted_manifolds.push(AcceptedTriManifold {
+                    normal: manifold.normal,
+                    triangle_normal: tn,
+                    feature: manifold.feature,
+                    survivor_idx,
+                    point_start,
+                    point_count: manifold_point_count,
+                });
+            }
         }
     }
 
@@ -1495,7 +2216,7 @@ fn collide_mesh_triangles(
         let cos_sq_tol = 1.0 - tolerance * tolerance;
         let mut resting_idx: Option<usize> = None;
 
-        for (i, m) in manifold_buffer.iter().enumerate() {
+        for (i, m) in accepted_manifolds.iter().enumerate() {
             let cos_angle = dot(m.normal, m.triangle_normal);
             if m.point_count > 0
                 && m.feature == TriangleFeature::HullFace as u8
@@ -1508,102 +2229,88 @@ fn collide_mesh_triangles(
         }
 
         if let Some(r_idx) = resting_idx {
-            let resting_normal = manifold_buffer[r_idx].triangle_normal;
+            let resting = accepted_manifolds[r_idx];
+            let resting_normal = resting.triangle_normal;
             let mut hull_bottom = FLT_MAX;
             for &hp in &hull.points {
                 hull_bottom = min_f(hull_bottom, dot(resting_normal, hp));
             }
 
             let mut resting_separation = FLT_MAX;
-            for i in 0..manifold_buffer[r_idx].point_count {
-                resting_separation = min_f(resting_separation, manifold_buffer[r_idx].points[i].separation);
+            for pt in &accepted_points[resting.point_start..resting.point_start + resting.point_count] {
+                resting_separation = min_f(resting_separation, pt.separation);
             }
 
             hull_bottom = min_f(hull_bottom, hull_bottom - resting_separation + 0.25 * LINEAR_SLOP);
 
-            for (i, &slot) in survivor_manifolds.iter().enumerate() {
-                let Some(m_idx) = slot else { continue };
-                let vertices = &survivor_vertices[i];
-                let cos_angle = dot(manifold_buffer[m_idx].normal, resting_normal);
-                let height = max_f(
-                    dot(resting_normal, vertices[0]),
-                    max_f(dot(resting_normal, vertices[1]), dot(resting_normal, vertices[2])),
-                );
-                if (cos_angle <= 0.0 || cos_angle * cos_angle < cos_sq_tol) && height < hull_bottom {
-                    manifold_buffer[m_idx].point_count = 0;
+            for m in accepted_manifolds.iter_mut() {
+                let cos_angle = dot(m.normal, resting_normal);
+                if cos_angle <= 0.0 || cos_angle * cos_angle < cos_sq_tol {
+                    let vertices = &survivors[m.survivor_idx].1;
+                    let height = max_f(
+                        dot(resting_normal, vertices[0]),
+                        max_f(dot(resting_normal, vertices[1]), dot(resting_normal, vertices[2])),
+                    );
+                    if height < hull_bottom {
+                        m.point_count = 0;
+                    }
                 }
             }
         }
     }
 
-    let accepted_indices: Vec<usize> = manifold_buffer
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.point_count > 0)
-        .map(|(i, _)| i)
-        .collect();
+    accepted_indices.clear();
+    accepted_indices.extend(
+        accepted_manifolds
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.point_count > 0)
+            .map(|(i, _)| i),
+    );
 
     if accepted_indices.is_empty() {
-        return Vec::new();
+        return 0;
     }
 
     // Cluster accepted triangle manifolds by manifold normal and triangle normal.
-    struct ClusterMeta {
-        manifold_normal: Vec3,
-        triangle_normal: Vec3,
-        point_capacity: usize,
-    }
+    cluster_memberships.clear();
+    let mut cluster_count = 0usize;
 
-    let mut cluster_metas: Vec<ClusterMeta> = Vec::with_capacity(accepted_indices.len());
-    let mut cluster_memberships: Vec<Option<usize>> = vec![None; accepted_indices.len()];
-    let mut total_cluster_points = 0usize;
-
-    for (acc_i, &m_idx) in accepted_indices.iter().enumerate() {
-        let m = &manifold_buffer[m_idx];
-        total_cluster_points += m.point_count;
-
-        let mut found = None;
-        for (c_idx, cm) in cluster_metas.iter().enumerate() {
+    for &m_idx in accepted_indices.iter() {
+        let m = &accepted_manifolds[m_idx];
+        let found = clusters[..cluster_count].iter().position(|cm| {
             let cos_manifold = dot(cm.manifold_normal, m.normal);
             let cos_triangle = dot(cm.triangle_normal, m.triangle_normal);
-            if cos_manifold <= CLUSTER_THRESHOLD || cos_triangle <= CLUSTER_THRESHOLD {
-                continue;
+            !(cos_manifold <= CLUSTER_THRESHOLD || cos_triangle <= CLUSTER_THRESHOLD)
+        });
+
+        cluster_memberships.push(Some(found.unwrap_or_else(|| {
+            if cluster_count == clusters.len() {
+                clusters.push(Cluster::default());
             }
-            found = Some(c_idx);
-            break;
-        }
-
-        if let Some(c_idx) = found {
-            cluster_memberships[acc_i] = Some(c_idx);
-            cluster_metas[c_idx].point_capacity += m.point_count;
-        } else {
-            let c_idx = cluster_metas.len();
-            cluster_metas.push(ClusterMeta {
-                manifold_normal: m.normal,
-                triangle_normal: m.triangle_normal,
-                point_capacity: m.point_count,
-            });
-            cluster_memberships[acc_i] = Some(c_idx);
-        }
-    }
-
-    if total_cluster_points == 0 {
-        return Vec::new();
+            let cm = &mut clusters[cluster_count];
+            cm.manifold_normal = m.normal;
+            cm.triangle_normal = m.triangle_normal;
+            cm.points.clear();
+            cluster_count += 1;
+            cluster_count - 1
+        })));
     }
 
     // Cap clusters to `manifold_capacity` via octant + deepest-separation selection.
-    if cluster_metas.len() > manifold_capacity {
-        let cluster_count = cluster_metas.len();
-        let mut cluster_separations = vec![FLT_MAX; cluster_count];
-        let mut cluster_remap: Vec<Option<usize>> = vec![None; cluster_count];
+    if cluster_count > manifold_capacity {
+        cluster_separations.clear();
+        cluster_separations.resize(cluster_count, FLT_MAX);
+        cluster_remap.clear();
+        cluster_remap.resize(cluster_count, None);
 
         for (acc_i, &m_idx) in accepted_indices.iter().enumerate() {
             let Some(c_idx) = cluster_memberships[acc_i] else {
                 continue;
             };
-            let m = &manifold_buffer[m_idx];
-            for j in 0..m.point_count {
-                cluster_separations[c_idx] = min_f(cluster_separations[c_idx], m.points[j].separation);
+            let m = &accepted_manifolds[m_idx];
+            for pt in &accepted_points[m.point_start..m.point_start + m.point_count] {
+                cluster_separations[c_idx] = min_f(cluster_separations[c_idx], pt.separation);
             }
         }
 
@@ -1611,7 +2318,7 @@ fn collide_mesh_triangles(
 
         if manifold_capacity >= 8 {
             let mut octant_clusters: [Option<usize>; 8] = [None; 8];
-            for (i, cm) in cluster_metas.iter().enumerate() {
+            for (i, cm) in clusters[..cluster_count].iter().enumerate() {
                 let n = inv_rotate_vector(transform_a_to_b.q, cm.manifold_normal);
                 let octant =
                     usize::from(n.x > 0.0) | (usize::from(n.y > 0.0) << 1) | (usize::from(n.z > 0.0) << 2);
@@ -1650,49 +2357,38 @@ fn collide_mesh_triangles(
             kept_count += 1;
         }
 
-        let mut new_metas = Vec::with_capacity(kept_count);
-        for (i, meta) in cluster_metas.into_iter().enumerate() {
-            if cluster_remap[i].is_some() {
-                cluster_remap[i] = Some(new_metas.len());
-                new_metas.push(meta);
+        // Move the kept clusters to the front in order. Their point lists are still empty.
+        let mut kept = 0usize;
+        for (i, slot) in cluster_remap.iter_mut().enumerate() {
+            if slot.is_some() {
+                *slot = Some(kept);
+                clusters.swap(kept, i);
+                kept += 1;
             }
         }
-        cluster_metas = new_metas;
+        cluster_count = kept;
 
-        for mem in &mut cluster_memberships {
+        for mem in cluster_memberships.iter_mut() {
             *mem = mem.and_then(|c| cluster_remap[c]);
         }
     }
-
-    // Build and populate clusters.
-    let mut clusters: Vec<Cluster> = cluster_metas
-        .into_iter()
-        .map(|meta| Cluster {
-            manifold_normal: meta.manifold_normal,
-            triangle_normal: meta.triangle_normal,
-            points: Vec::with_capacity(meta.point_capacity),
-        })
-        .collect();
 
     for (acc_i, &m_idx) in accepted_indices.iter().enumerate() {
         let Some(c_idx) = cluster_memberships[acc_i] else {
             continue;
         };
-        let am = &manifold_buffer[m_idx];
+        let am = &accepted_manifolds[m_idx];
         let cm = &mut clusters[c_idx];
-        for j in 0..am.point_count {
-            let mut pt = am.points[j];
-            pt.triangle_index = am.triangle_index;
-            cm.points.push(pt);
-        }
+        cm.points
+            .extend_from_slice(&accepted_points[am.point_start..am.point_start + am.point_count]);
     }
 
     // Reduce each cluster to at most MAX_MANIFOLD_POINTS.
-    for cm in &mut clusters {
-        reduce_cluster(&mut cm.points, cm.triangle_normal);
+    for cm in &mut clusters[..cluster_count] {
+        reduce_cluster(&mut cm.points, cm.triangle_normal, plane_points);
     }
 
-    clusters
+    cluster_count
 }
 
 /// Output of [`compute_mesh_manifolds`]: updated manifolds and mixed material properties.
@@ -1730,100 +2426,122 @@ pub fn compute_mesh_manifolds(
 ) -> bool {
     let _span = tracing::trace_span!("mesh_contact").entered();
 
-    refresh_cache(mesh_cache, source_a, xf_a, world_bounds_b);
+    MESH_SCRATCH.with_borrow_mut(|scratch| {
+        compute_mesh_manifolds_with(
+            source_a,
+            material_a,
+            xf_a,
+            shape_b,
+            material_b,
+            xf_b,
+            world_bounds_b,
+            flags,
+            is_fast,
+            mesh_cache,
+            manifolds,
+            material_mix,
+            scratch,
+        )
+    })
+}
 
-    let transform_a_to_b = inv_mul_transforms(xf_b, xf_a);
-    let enable_speculative = flags & ENABLE_SPECULATIVE_POINTS != 0;
+/// Populates one world-space [`Manifold`] from `cm` and carries warm-start impulses from the best
+/// unmatched entry of `old_manifolds`. Writes every active field so unused slots need not be zeroed.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_cluster_manifold(
+    manifold: &mut Manifold,
+    cm: &Cluster,
+    matrix_b: Matrix3,
+    offset_a: Vec3,
+    rest_offset: f32,
+    old_manifolds: &mut [Manifold],
+    consumed: &mut [bool; MAX_MANIFOLDS],
+) {
+    let prev_point_count = manifold.point_count;
+    let point_count = cm.points.len();
+    debug_assert!(point_count > 0 && point_count <= MAX_MANIFOLD_POINTS);
 
-    let clusters = collide_mesh_triangles(
-        source_a,
-        shape_b,
-        transform_a_to_b,
-        &mut mesh_cache.triangle_cache,
-        enable_speculative,
-        true,
-        is_fast,
-        MAX_MANIFOLDS,
-    );
+    let cluster_normal = mul_mv(matrix_b, cm.manifold_normal);
+    manifold.point_count = point_count;
+    manifold.normal = cluster_normal;
 
-    if clusters.is_empty() {
-        manifolds.clear();
-        return false;
-    }
+    let mut best_dot = NORMAL_MATCH_TOLERANCE;
+    let mut best_index: Option<usize> = None;
 
-    let old_count = manifolds.len().min(MAX_MANIFOLDS);
-    let mut old_manifolds = [Manifold::default(); MAX_MANIFOLDS];
-    if old_count > 0 {
-        old_manifolds[..old_count].copy_from_slice(&manifolds[..old_count]);
-    }
-
-    let cluster_count = clusters.len();
-    manifolds.clear();
-    manifolds.resize(cluster_count, Manifold::default());
-
-    let mut consumed = [false; MAX_MANIFOLDS];
-    let matrix_b = make_matrix_from_quat(xf_b.q);
-    let offset_a = xf_b.p - xf_a.p;
-    let rest_offset = MESH_REST_OFFSET;
-
-    for (i, cm) in clusters.iter().enumerate() {
-        let point_count = cm.points.len();
-        debug_assert!(point_count > 0 && point_count <= MAX_MANIFOLD_POINTS);
-
-        let cluster_normal = mul_mv(matrix_b, cm.manifold_normal);
-        let manifold = &mut manifolds[i];
-        manifold.point_count = point_count;
-        manifold.normal = cluster_normal;
-
-        let mut best_dot = NORMAL_MATCH_TOLERANCE;
-        let mut best_index: Option<usize> = None;
-
-        for j in 0..old_count {
-            if consumed[j] {
-                continue;
-            }
-            let d = dot(old_manifolds[j].normal, cluster_normal);
-            if d > best_dot {
-                best_index = Some(j);
-                best_dot = d;
-            }
+    for (j, old_m) in old_manifolds.iter().enumerate() {
+        if consumed[j] {
+            continue;
         }
+        let d = dot(old_m.normal, cluster_normal);
+        if d > best_dot {
+            best_index = Some(j);
+            best_dot = d;
+        }
+    }
 
+    if let Some(matched_idx) = best_index {
+        manifold.friction_impulse = old_manifolds[matched_idx].friction_impulse;
+        manifold.rolling_impulse = old_manifolds[matched_idx].rolling_impulse;
+        manifold.twist_impulse = old_manifolds[matched_idx].twist_impulse;
+        consumed[matched_idx] = true;
+    } else {
+        manifold.friction_impulse = Vec3::ZERO;
+        manifold.rolling_impulse = Vec3::ZERO;
+        manifold.twist_impulse = 0.0;
+    }
+
+    for (j, src) in cm.points.iter().enumerate() {
+        let target = &mut manifold.points[j];
+        target.anchor_b = mul_mv(matrix_b, src.point);
+        target.anchor_a = target.anchor_b + offset_a;
+        target.separation = src.separation - rest_offset;
+        target.total_normal_impulse = 0.0;
+        target.normal_velocity = 0.0;
+        target.base_separation = 0.0;
+        target.feature_id = make_feature_id(src.pair);
+        target.triangle_index = src.triangle_index;
+        target.triangle_feature = src.triangle_feature;
+        target.mesh_flags = src.mesh_flags;
+
+        let mut matched_pt = false;
         if let Some(matched_idx) = best_index {
-            manifold.friction_impulse = old_manifolds[matched_idx].friction_impulse;
-            manifold.rolling_impulse = old_manifolds[matched_idx].rolling_impulse;
-            manifold.twist_impulse = old_manifolds[matched_idx].twist_impulse;
-            consumed[matched_idx] = true;
-        }
-
-        for (j, src) in cm.points.iter().enumerate() {
-            let target = &mut manifold.points[j];
-            target.anchor_b = mul_mv(matrix_b, src.point);
-            target.anchor_a = target.anchor_b + offset_a;
-            target.separation = src.separation - rest_offset;
-            target.feature_id = make_feature_id(src.pair);
-            target.triangle_index = src.triangle_index;
-            target.triangle_feature = src.triangle_feature;
-            target.mesh_flags = src.mesh_flags;
-
-            if let Some(matched_idx) = best_index {
-                let matched = &mut old_manifolds[matched_idx];
-                for k in 0..matched.point_count {
-                    let old_pt = &mut matched.points[k];
-                    if target.feature_id == old_pt.feature_id
-                        && target.triangle_index == old_pt.triangle_index
-                    {
-                        target.normal_impulse = old_pt.normal_impulse;
-                        target.support_impulse = old_pt.support_impulse;
-                        target.persisted = true;
-                        old_pt.triangle_index = NULL_INDEX;
-                        break;
-                    }
+            let matched = &mut old_manifolds[matched_idx];
+            for old_pt in &mut matched.points[..matched.point_count] {
+                if target.feature_id == old_pt.feature_id && target.triangle_index == old_pt.triangle_index {
+                    target.normal_impulse = old_pt.normal_impulse;
+                    target.support_impulse = old_pt.support_impulse;
+                    target.persisted = true;
+                    old_pt.triangle_index = NULL_INDEX;
+                    matched_pt = true;
+                    break;
                 }
             }
         }
+        if !matched_pt {
+            target.normal_impulse = 0.0;
+            target.support_impulse = 0.0;
+            target.persisted = false;
+        }
     }
 
+    let clear_end = prev_point_count.min(MAX_MANIFOLD_POINTS);
+    if point_count < clear_end {
+        for pt in &mut manifold.points[point_count..clear_end] {
+            *pt = ManifoldPoint::default();
+        }
+    }
+}
+
+#[inline]
+fn fill_material_mix(
+    material_mix: &mut MeshMaterialMix,
+    material_a: Material,
+    xf_a: Transform,
+    shape_b: &Shape,
+    material_b: Material,
+    xf_b: Transform,
+) {
     material_mix.friction = mix_friction(material_a.friction, material_b.friction);
     material_mix.restitution = mix_restitution(material_a.restitution, material_b.restitution);
 
@@ -1838,7 +2556,214 @@ pub fn compute_mesh_manifolds(
     let tangent_vel_a = rotate_vector(xf_a.q, material_a.tangent_velocity);
     let tangent_vel_b = rotate_vector(xf_b.q, material_b.tangent_velocity);
     material_mix.tangent_velocity = tangent_vel_a - tangent_vel_b;
+}
 
+/// Computes mesh/height-field contact manifolds for a concrete [`TriangleSource`] and writes them
+/// directly into a contact's inline manifold (when one cluster results) or its overflow list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_mesh_manifolds_direct<S: TriangleSource + ?Sized>(
+    source_a: &S,
+    material_a: Material,
+    xf_a: Transform,
+    shape_b: &Shape,
+    material_b: Material,
+    xf_b: Transform,
+    world_bounds_b: Aabb,
+    flags: u32,
+    is_fast: bool,
+    mesh_cache: &mut MeshContactCache,
+    inline_manifold: &mut Manifold,
+    manifold_count: &mut usize,
+    multi_manifolds: &mut Option<Box<MultiManifolds>>,
+    take_spare_list: fn() -> Option<Box<MultiManifolds>>,
+    material_mix: &mut MeshMaterialMix,
+) -> bool {
+    let _span = tracing::trace_span!("mesh_contact").entered();
+
+    MESH_SCRATCH.with_borrow_mut(|scratch| {
+        refresh_cache(mesh_cache, source_a, xf_a, world_bounds_b, &mut scratch.entries);
+
+        let transform_a_to_b = inv_mul_transforms(xf_b, xf_a);
+        let enable_speculative = flags & ENABLE_SPECULATIVE_POINTS != 0;
+
+        let cluster_count = collide_mesh_triangles(
+            source_a,
+            shape_b,
+            transform_a_to_b,
+            &mut mesh_cache.triangle_cache,
+            enable_speculative,
+            true,
+            is_fast,
+            MAX_MANIFOLDS,
+            scratch,
+        );
+
+        if cluster_count == 0 {
+            if *manifold_count > 0 {
+                *inline_manifold = Manifold::default();
+                if let Some(multi) = multi_manifolds.as_deref_mut() {
+                    multi.0.clear();
+                }
+                *manifold_count = 0;
+            }
+            return false;
+        }
+
+        let old_count = (*manifold_count).min(MAX_MANIFOLDS);
+        let matrix_b = make_matrix_from_quat(xf_b.q);
+        let offset_a = xf_b.p - xf_a.p;
+        let rest_offset = MESH_REST_OFFSET;
+        let mut consumed = [false; MAX_MANIFOLDS];
+
+        if cluster_count == 1 {
+            let cm = &scratch.clusters[0];
+            if old_count == 0 {
+                write_cluster_manifold(
+                    inline_manifold,
+                    cm,
+                    matrix_b,
+                    offset_a,
+                    rest_offset,
+                    &mut [],
+                    &mut consumed,
+                );
+            } else if old_count == 1 {
+                let mut old_one = [*inline_manifold];
+                write_cluster_manifold(
+                    inline_manifold,
+                    cm,
+                    matrix_b,
+                    offset_a,
+                    rest_offset,
+                    &mut old_one,
+                    &mut consumed,
+                );
+            } else if let Some(multi) = multi_manifolds.as_deref_mut() {
+                write_cluster_manifold(
+                    inline_manifold,
+                    cm,
+                    matrix_b,
+                    offset_a,
+                    rest_offset,
+                    &mut multi.0[..old_count],
+                    &mut consumed,
+                );
+                multi.0.clear();
+            } else {
+                write_cluster_manifold(
+                    inline_manifold,
+                    cm,
+                    matrix_b,
+                    offset_a,
+                    rest_offset,
+                    &mut [],
+                    &mut consumed,
+                );
+            }
+            *manifold_count = 1;
+        } else {
+            let old_manifolds = &mut scratch.old_manifolds;
+            old_manifolds.clear();
+            if old_count == 1 {
+                old_manifolds.push(*inline_manifold);
+            } else if old_count > 1
+                && let Some(multi) = multi_manifolds.as_deref()
+            {
+                old_manifolds.extend_from_slice(&multi.0[..old_count]);
+            }
+
+            let multi = multi_manifolds.get_or_insert_with(|| take_spare_list().unwrap_or_default());
+            if multi.0.len() < cluster_count {
+                multi.0.resize(cluster_count, Manifold::default());
+            } else {
+                multi.0.truncate(cluster_count);
+            }
+
+            for (i, cm) in scratch.clusters[..cluster_count].iter().enumerate() {
+                write_cluster_manifold(
+                    &mut multi.0[i],
+                    cm,
+                    matrix_b,
+                    offset_a,
+                    rest_offset,
+                    old_manifolds,
+                    &mut consumed,
+                );
+            }
+            *inline_manifold = multi.0[0];
+            *manifold_count = cluster_count;
+        }
+
+        fill_material_mix(material_mix, material_a, xf_a, shape_b, material_b, xf_b);
+        true
+    })
+}
+
+/// [`compute_mesh_manifolds`] with explicit working storage.
+#[allow(clippy::too_many_arguments)]
+fn compute_mesh_manifolds_with<S: TriangleSource + ?Sized>(
+    source_a: &S,
+    material_a: Material,
+    xf_a: Transform,
+    shape_b: &Shape,
+    material_b: Material,
+    xf_b: Transform,
+    world_bounds_b: Aabb,
+    flags: u32,
+    is_fast: bool,
+    mesh_cache: &mut MeshContactCache,
+    manifolds: &mut Vec<Manifold>,
+    material_mix: &mut MeshMaterialMix,
+    scratch: &mut MeshScratch,
+) -> bool {
+    refresh_cache(mesh_cache, source_a, xf_a, world_bounds_b, &mut scratch.entries);
+
+    let transform_a_to_b = inv_mul_transforms(xf_b, xf_a);
+    let enable_speculative = flags & ENABLE_SPECULATIVE_POINTS != 0;
+
+    let cluster_count = collide_mesh_triangles(
+        source_a,
+        shape_b,
+        transform_a_to_b,
+        &mut mesh_cache.triangle_cache,
+        enable_speculative,
+        true,
+        is_fast,
+        MAX_MANIFOLDS,
+        scratch,
+    );
+
+    if cluster_count == 0 {
+        manifolds.clear();
+        return false;
+    }
+
+    let old_count = manifolds.len().min(MAX_MANIFOLDS);
+    let old_manifolds = &mut scratch.old_manifolds;
+    old_manifolds.clear();
+    old_manifolds.extend_from_slice(&manifolds[..old_count]);
+
+    manifolds.clear();
+    manifolds.resize(cluster_count, Manifold::default());
+
+    let mut consumed = [false; MAX_MANIFOLDS];
+    let matrix_b = make_matrix_from_quat(xf_b.q);
+    let offset_a = xf_b.p - xf_a.p;
+    let rest_offset = MESH_REST_OFFSET;
+
+    for (i, cm) in scratch.clusters[..cluster_count].iter().enumerate() {
+        write_cluster_manifold(
+            &mut manifolds[i],
+            cm,
+            matrix_b,
+            offset_a,
+            rest_offset,
+            old_manifolds,
+            &mut consumed,
+        );
+    }
+
+    fill_material_mix(material_mix, material_a, xf_a, shape_b, material_b, xf_b);
     true
 }
 
@@ -1859,16 +2784,17 @@ pub fn collide_source_and_shape(
     };
 
     let mut triangle_caches = Vec::new();
-    source.visit_overlaps(query_bounds, &mut |tri| {
+    source.visit_overlap_ids(query_bounds, &mut |tri_id| {
         triangle_caches.push(TriangleCacheEntry {
-            triangle_index: tri.id,
+            triangle_index: tri_id,
             cache: ContactCache::default(),
         });
         true
     });
 
     let transform_a_to_b = invert_transform(transform_b_to_a);
-    let clusters = collide_mesh_triangles(
+    let mut scratch = MESH_SCRATCH.take();
+    let cluster_count = collide_mesh_triangles(
         source,
         shape_b,
         transform_a_to_b,
@@ -1877,13 +2803,15 @@ pub fn collide_source_and_shape(
         handle_ghosts,
         false,
         MAX_MANIFOLDS,
+        &mut scratch,
     );
+    let clusters = &scratch.clusters[..cluster_count];
 
     let matrix_b = make_matrix_from_quat(transform_b_to_a.q);
     let rest_offset = MESH_REST_OFFSET;
     let mut out = Vec::with_capacity(clusters.len());
 
-    for cluster in &clusters {
+    for cluster in clusters {
         let mut manifold = Manifold {
             normal: mul_mv(matrix_b, cluster.manifold_normal),
             point_count: cluster.points.len(),
@@ -1902,6 +2830,7 @@ pub fn collide_source_and_shape(
         out.push(manifold);
     }
 
+    MESH_SCRATCH.set(scratch);
     out
 }
 
@@ -1911,7 +2840,7 @@ mod tests {
 
     use super::*;
     use crate::geom::mesh::{Mesh, MeshData};
-    use crate::narrow::hull::Sphere;
+    use crate::narrow::hull::{Capsule, Sphere};
 
     #[test]
     fn folded_back_edge_keeps_nonflat_tolerance() {
@@ -2108,15 +3037,16 @@ mod tests {
         };
         for initial in [Transform::IDENTITY, child_pose] {
             let body = transform_aabb(initial, local_body);
+            let mut entries = Vec::new();
             let mut cache = MeshContactCache::default();
-            refresh_cache(&mut cache, &mesh, initial, body);
+            refresh_cache(&mut cache, &mesh, initial, body, &mut entries);
             assert_eq!(cache.triangle_cache.len(), 1);
             let old_id = cache.triangle_cache[0].triangle_index;
             let moved = Transform {
                 p: initial.apply(Vec3::new(-10.0, 0.0, 0.0)),
                 q: initial.q,
             };
-            refresh_cache(&mut cache, &mesh, moved, body);
+            refresh_cache(&mut cache, &mesh, moved, body, &mut entries);
             assert_eq!(cache.triangle_cache.len(), 1);
             assert_ne!(cache.triangle_cache[0].triangle_index, old_id);
             let bytes = crate::state::snapshot(&cache, 0).expect("valid test fixture");
@@ -2193,6 +3123,284 @@ mod tests {
                 );
                 assert!(m.normal.y > 0.999);
             }
+        }
+    }
+
+    #[test]
+    fn snapped_capsule_points_carry_the_face_feature() {
+        let data = MeshData::create_grid(4, 4, 1.0, 1, true).expect("grid mesh");
+        let mesh = Mesh::from_data(Arc::new(data));
+        // A steep axis that pierces the surface: near an inner edge the closest feature is the edge,
+        // and the flat neighbor turns that contact into a face contact.
+        let capsule = Shape::Capsule(Capsule {
+            center1: Vec3::new(-0.05, -0.2, 0.0),
+            center2: Vec3::new(0.05, 0.6, 0.0),
+            radius: 0.25,
+        });
+        let mut snapped = 0;
+        for i in 0..=40 {
+            let x = -1.0 + 0.05 * i as f32;
+            let xf = Transform::from_translation(Vec3::new(x, 0.0, 0.3));
+            for m in collide_source_and_shape(&mesh, &capsule, xf, true, true) {
+                for pt in &m.points[..m.point_count] {
+                    if pt.mesh_flags & MESH_CONTACT_SNAPPED != 0 {
+                        snapped += 1;
+                        assert_eq!(
+                            pt.triangle_feature,
+                            TriangleFeature::TriangleFace as u8,
+                            "snapped point keeps an edge or vertex feature at x={x}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(snapped > 0, "no capsule contact was snapped to a face");
+    }
+
+    #[test]
+    fn compute_mesh_manifolds_direct_matches_reference_single_and_multi() {
+        // Test both a flat grid (1 manifold) and a 90-degree corner mesh (2 manifolds),
+        // including shrinking point count and transitioning between 0, 1, and >1 manifolds.
+        let flat_data = MeshData::create_grid(8, 8, 0.5, 1, true).expect("grid mesh");
+        let flat_mesh = Mesh::from_data(Arc::new(flat_data));
+
+        // L-shaped floor + vertical wall to trigger 2 simultaneous manifolds.
+        use crate::geom::mesh::MeshDef;
+        let verts = [
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(-2.0, 0.0, 2.0),
+            Vec3::new(2.0, 2.0, -2.0),
+            Vec3::new(2.0, 2.0, 2.0),
+        ];
+        let indices = [0, 3, 2, 0, 2, 1, 1, 2, 5, 1, 5, 4];
+        let corner_mesh = Mesh::build(&MeshDef::new(&verts, &indices)).expect("corner mesh");
+
+        let box_shape = Shape::Hull(Hull::make_box(0.5, 0.5, 0.5));
+        let poses = [
+            Transform::from_translation(Vec3::new(0.0, 0.49, 0.0)),
+            Transform::from_translation(Vec3::new(1.51, 0.49, 0.0)),
+            Transform::from_translation(Vec3::new(1.50, 0.49, 0.1)),
+            Transform::from_translation(Vec3::new(0.0, 0.49, 0.0)),
+            Transform::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+            Transform::from_translation(Vec3::new(1.51, 0.49, 0.0)),
+        ];
+
+        for mesh in [&flat_mesh, &corner_mesh] {
+            let mut ref_cache = MeshContactCache::default();
+            let mut dir_cache = MeshContactCache::default();
+            let mut ref_manifolds = Vec::new();
+            let mut inline_m = Manifold::default();
+            let mut m_count = 0usize;
+            let mut multi: Option<Box<MultiManifolds>> = None;
+
+            for &xf_b in &poses {
+                let bounds_b = box_shape.compute_aabb(xf_b).inflate(SPECULATIVE_DISTANCE);
+                let mut ref_mix = MeshMaterialMix::default();
+                let mut dir_mix = MeshMaterialMix::default();
+
+                let ref_hit = compute_mesh_manifolds(
+                    mesh,
+                    Material::default(),
+                    Transform::IDENTITY,
+                    &box_shape,
+                    Material::default(),
+                    xf_b,
+                    bounds_b,
+                    ENABLE_SPECULATIVE_POINTS,
+                    false,
+                    &mut ref_cache,
+                    &mut ref_manifolds,
+                    &mut ref_mix,
+                );
+                let dir_hit = compute_mesh_manifolds_direct(
+                    mesh,
+                    Material::default(),
+                    Transform::IDENTITY,
+                    &box_shape,
+                    Material::default(),
+                    xf_b,
+                    bounds_b,
+                    ENABLE_SPECULATIVE_POINTS,
+                    false,
+                    &mut dir_cache,
+                    &mut inline_m,
+                    &mut m_count,
+                    &mut multi,
+                    || None,
+                    &mut dir_mix,
+                );
+
+                assert_eq!(ref_hit, dir_hit);
+                assert_eq!(ref_cache, dir_cache);
+                assert_eq!(ref_mix, dir_mix);
+                assert_eq!(ref_manifolds.len(), m_count);
+                if m_count == 1 {
+                    assert_eq!(ref_manifolds[0], inline_m);
+                } else if m_count > 1 {
+                    let slice = &multi.as_ref().expect("multi present").0[..m_count];
+                    assert_eq!(ref_manifolds.as_slice(), slice);
+                    assert_eq!(ref_manifolds[0], inline_m);
+                } else {
+                    assert_eq!(inline_m, Manifold::default());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_transform_cull_and_planes_match_scalar_bit_for_bit() {
+        use crate::solver::wide::lanes::{ScalarW4, ScalarW8};
+
+        let data = MeshData::create_wave(12, 12, 0.5, 0.35, 1.0, 1.0).expect("wave mesh");
+        let mesh = Mesh::from_data(Arc::new(data));
+        let hull = Hull::make_box(0.7, 0.45, 0.6);
+        let q = crate::linalg::Quaternion::from_axis_angle(
+            normalize(Vec3::new(0.3, 1.0, -0.4)),
+            0.85,
+            &crate::PortableTrig,
+        );
+        let xf = Transform {
+            p: Vec3::new(-0.25, -0.35, 0.15),
+            q,
+        };
+        let rot = make_matrix_from_quat(xf.q);
+        let spec = SPECULATIVE_DISTANCE;
+
+        let mut base_entries = Vec::new();
+        mesh.visit_overlap_ids(
+            Aabb {
+                lower: Vec3::new(-2.0, -2.0, -2.0),
+                upper: Vec3::new(2.0, 2.0, 2.0),
+            },
+            &mut |id| {
+                base_entries.push(TriangleCacheEntry {
+                    triangle_index: id,
+                    cache: ContactCache {
+                        sat: SatCache {
+                            separation: -0.01,
+                            kind: SeparatingFeature::FaceAxisA as u8,
+                            index_a: 0,
+                            index_b: 1,
+                            hit: 1,
+                        },
+                        simplex: SimplexCache::default(),
+                    },
+                });
+                true
+            },
+        );
+        assert!(base_entries.len() > 20);
+
+        // Reference scalar transform + AABB cull + plane.
+        let mut ref_entries = base_entries.clone();
+        let mut ref_survivors = Vec::new();
+        for (idx, entry) in ref_entries.iter_mut().enumerate() {
+            let Some(verts) = mesh.triangle_vertices_by_id(entry.triangle_index) else {
+                continue;
+            };
+            let v0 = mul_mv(rot, verts[0]) + xf.p;
+            let v1 = mul_mv(rot, verts[1]) + xf.p;
+            let v2 = mul_mv(rot, verts[2]) + xf.p;
+            let lower_x = min_f(v0.x, min_f(v1.x, v2.x)) - spec;
+            let lower_y = min_f(v0.y, min_f(v1.y, v2.y)) - spec;
+            let lower_z = min_f(v0.z, min_f(v1.z, v2.z)) - spec;
+            let upper_x = max_f(v0.x, max_f(v1.x, v2.x)) + spec;
+            let upper_y = max_f(v0.y, max_f(v1.y, v2.y)) + spec;
+            let upper_z = max_f(v0.z, max_f(v1.z, v2.z)) + spec;
+            let separated = upper_x < hull.aabb.lower.x
+                || lower_x > hull.aabb.upper.x
+                || upper_y < hull.aabb.lower.y
+                || lower_y > hull.aabb.upper.y
+                || upper_z < hull.aabb.lower.z
+                || lower_z > hull.aabb.upper.z;
+            if separated {
+                entry.cache.sat = SatCache::default();
+                continue;
+            }
+            ref_survivors.push((idx, [v0, v1, v2], make_plane_from_points(v0, v1, v2)));
+        }
+        assert!(!ref_survivors.is_empty() && ref_survivors.len() < base_entries.len());
+
+        let check =
+            |label: &str, got_entries: &[TriangleCacheEntry], got_survivors: &[(usize, [Vec3; 3], Plane)]| {
+                assert_eq!(got_entries, ref_entries.as_slice(), "{label}: entries");
+                assert_eq!(got_survivors.len(), ref_survivors.len(), "{label}: len");
+                for (i, (r, g)) in ref_survivors.iter().zip(got_survivors.iter()).enumerate() {
+                    assert_eq!(r.0, g.0, "{label} [{i}] idx");
+                    for k in 0..3 {
+                        assert_eq!(r.1[k].x.to_bits(), g.1[k].x.to_bits(), "{label} [{i}] v{k}.x");
+                        assert_eq!(r.1[k].y.to_bits(), g.1[k].y.to_bits(), "{label} [{i}] v{k}.y");
+                        assert_eq!(r.1[k].z.to_bits(), g.1[k].z.to_bits(), "{label} [{i}] v{k}.z");
+                    }
+                    assert_eq!(r.2.normal.x.to_bits(), g.2.normal.x.to_bits(), "{label} [{i}] nx");
+                    assert_eq!(r.2.normal.y.to_bits(), g.2.normal.y.to_bits(), "{label} [{i}] ny");
+                    assert_eq!(r.2.normal.z.to_bits(), g.2.normal.z.to_bits(), "{label} [{i}] nz");
+                    assert_eq!(r.2.offset.to_bits(), g.2.offset.to_bits(), "{label} [{i}] off");
+                }
+            };
+
+        let mut e4 = base_entries.clone();
+        let mut s4 = Vec::new();
+        transform_cull_and_planes_hull_wide::<ScalarW4, _>(
+            &mesh, rot, xf.p, hull.aabb, spec, &mut e4, &mut s4,
+        );
+        check("ScalarW4", &e4, &s4);
+
+        let mut e8 = base_entries.clone();
+        let mut s8 = Vec::new();
+        transform_cull_and_planes_hull_wide::<ScalarW8, _>(
+            &mesh, rot, xf.p, hull.aabb, spec, &mut e8, &mut s8,
+        );
+        check("ScalarW8", &e8, &s8);
+
+        // det-scan: allow(arch_cfg): test SSE2 and AVX2 transform/cull/plane parity on x86_64
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut es = base_entries.clone();
+            let mut ss = Vec::new();
+            transform_cull_and_planes_hull_wide::<Sse2W4, _>(
+                &mesh, rot, xf.p, hull.aabb, spec, &mut es, &mut ss,
+            );
+            check("Sse2W4", &es, &ss);
+
+            if is_avx2_available() {
+                #[target_feature(enable = "avx2")]
+                #[allow(unsafe_code)]
+                // SAFETY: called only after `is_avx2_available()` returns true.
+                unsafe fn run_avx2(
+                    mesh: &Mesh,
+                    rot: Matrix3,
+                    p: Vec3,
+                    aabb: Aabb,
+                    spec: f32,
+                    entries: &mut [TriangleCacheEntry],
+                    out: &mut Vec<(usize, [Vec3; 3], Plane)>,
+                ) {
+                    use crate::solver::wide::lanes::avx2::Avx2W8;
+                    transform_cull_and_planes_hull_wide::<Avx2W8, _>(mesh, rot, p, aabb, spec, entries, out);
+                }
+                let mut ea = base_entries.clone();
+                let mut sa = Vec::new();
+                // SAFETY: guarded by `is_avx2_available()` above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    run_avx2(&mesh, rot, xf.p, hull.aabb, spec, &mut ea, &mut sa);
+                }
+                check("Avx2W8", &ea, &sa);
+            }
+        }
+
+        // det-scan: allow(arch_cfg): test NEON transform/cull/plane parity on aarch64
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut en = base_entries.clone();
+            let mut sn = Vec::new();
+            transform_cull_and_planes_hull_wide::<NeonW4, _>(
+                &mesh, rot, xf.p, hull.aabb, spec, &mut en, &mut sn,
+            );
+            check("NeonW4", &en, &sn);
         }
     }
 }

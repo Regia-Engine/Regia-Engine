@@ -248,7 +248,13 @@ fn node_state_lerp_mixes_state_and_keeps_flags() {
 #[test]
 fn ground_shock_delays_and_speed_fallback() {
     let shock = GroundShock::default();
-    assert_eq!(shock.air_delay_f64(343.0), 343.0 / f64::from(AIR_SPEED_M_S));
+    let constant = GroundShock {
+        air_speed_m_s: AIR_SPEED_M_S,
+        ..GroundShock::default()
+    };
+    assert_eq!(constant.air_delay_f64(343.0), 343.0 / f64::from(AIR_SPEED_M_S));
+    // Without a speed the airblast is the front of the yield, faster than sound.
+    assert!(shock.air_delay_f64(343.0) < constant.air_delay_f64(343.0));
     assert_eq!(
         shock.seismic_delay_f64(5500.0),
         5500.0 / f64::from(P_WAVE_SPEED_M_S)

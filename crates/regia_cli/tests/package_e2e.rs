@@ -1186,7 +1186,9 @@ fn packaged_arena_runs_from_a_clean_dir_and_presents_a_lit_frame() {
 fn dev_builds_have_a_target_dir_of_their_own() {
     let dir = dev_target_dir();
     let target = dir.parent().expect("a parent");
-    let exe = std::env::current_exe().expect("test binary path");
+    let exe = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .expect("test binary path");
     assert!(
         exe.starts_with(target),
         "{} is not under {}",

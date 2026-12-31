@@ -155,7 +155,7 @@ pub fn reset_selection(world: &mut World, part: ResetPart) -> Result<Vec<Entity>
         group.push(Box::new(SetTransform::capture(world, *entity, *new)));
     }
     let mut command: Box<dyn EditorCommand> = Box::new(group);
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(command);

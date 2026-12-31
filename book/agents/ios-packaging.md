@@ -13,9 +13,9 @@ regia package --project <p> --platform ios --device [<UDID>] --format ipa --json
 
 The last stdout line is one object (spec 21 § 1): `{"ok": true, "artifact": ".../dist/ios/<Name>.app", "platform":
 "ios", "profile": "dev", "build_info": ".../<Name>.app/build_info.json", ...}`, or `{"ok": false, "error": {"code",
-"message"}}`. With `--format ipa` the `artifact` is the `.ipa` and `build_info` is `null`; the `.app` beside it
-(`dist/ios/<Name>.app`) holds `build_info.json`. An iOS refusal keeps its documented code in `error.code` (`ios_needs_macos`, `ios_profile_expired`, …, the
-table below), as `install-ios --json` does; other failures say `package_failed`. `build_info.json` adds `ios_target` (`simulator` | `device`), `ios_min` (`16.0`), `ios_sdk_stamp`,
+"message"}}`. With `--format ipa` the `artifact` is the `.ipa` and `build_info` names the file in the `.app`
+beside it (`dist/ios/<Name>.app/build_info.json`), the bundle the archive was made from. An iOS refusal keeps its documented code in `error.code` (`ios_needs_macos`, `ios_profile_expired`, …, the
+table below), as `install-ios --json` does; other failures say `package_failed`. `build_info.json` adds `ios_target` (`simulator` | `device`), `ios_min` (`16.0`),
 `audio_session`, `signature` (`adhoc` | `development`) and, on devices, `ios_team` and `ios_profile_expires`.
 
 Signing a device build: `[platforms.ios] profile` (a path relative to the project, or `env:VAR`) is used as is;
@@ -37,7 +37,9 @@ regia install-ios --project <p> --device <UDID> --uninstall --json
 
 The result line is printed as soon as the app runs, before its console:
 `{"ok": true, "target": "simulator", "udid": "...", "bundle_id": "com.example.game", "pid": 41234, "app": "..."}`.
-`pid` is `null` on a device with the console attached (`devicectl` reports it only without `--console`). With the
+On a device `pid` comes from `devicectl`'s launch result. With the console attached, when that file has no pid, the
+command looks for the app's executable in the device's process list (up to three short tries); `pid` is `null` only when
+both name no process, which never fails the launch. With the
 console, every later line is the app's stdout and stderr, on stderr. `--dev-launch` is a
 `regia_framework::dev_launch::DevLaunch` encoding; it reaches the app as `--regia-dev-launch <value>`.
 

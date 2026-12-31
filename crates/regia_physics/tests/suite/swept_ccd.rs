@@ -465,3 +465,48 @@ fn a_later_swept_body_does_not_meet_the_phantom_of_a_clamped_one() {
         bar_x(&app, b)
     );
 }
+
+/// A swept body clamped at a wall is where a later swept body meets it: the later body's
+/// candidates come from the colliders, so the clamped body's collider must already be at the
+/// clamped pose.
+#[test]
+fn a_later_swept_body_meets_a_clamped_one_where_it_stopped() {
+    let mut app = physics_app();
+    let mut ball = |at: Vec3, velocity: Vec3| {
+        app.world_mut()
+            .spawn((
+                Transform::from_translation(at),
+                weightless(LockedAxes::default()),
+                Collider {
+                    shape: ColliderShape::Sphere { radius: 0.5 },
+                    ..Collider::default()
+                },
+                Velocity {
+                    linear: velocity,
+                    angular: Vec3::ZERO,
+                },
+                SweptCcd::default(),
+            ))
+            .id()
+    };
+    // A: 10 m in one step toward a kinematic wall at x = 5, clamped at about x = 4.45.
+    let a = ball(Vec3::ZERO, Vec3::new(600.0, 0.0, 0.0));
+    // B: 5 m down in the same step, through the place A was stopped at.
+    let b = ball(Vec3::new(4.0, 4.5, 0.0), Vec3::new(0.0, -300.0, 0.0));
+    app.world_mut().spawn((
+        Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)),
+        RigidBody::kinematic(),
+        Collider {
+            shape: ColliderShape::Box {
+                half_extents: Vec3::new(0.05, 2.0, 2.0),
+            },
+            ..Collider::default()
+        },
+    ));
+    step(&mut app, 1);
+    let swept = |e: Entity| *app.world().get::<SweptCcd>(e).expect("swept");
+    let at = |e: Entity| app.world().get::<PhysicsPose>(e).expect("pose").translation;
+    assert_eq!(swept(a).hits, 1, "A stops at the wall: {:?}", swept(a));
+    assert_eq!(swept(b).hits, 1, "B stops at A: {:?}", swept(b));
+    assert!(at(a).distance(at(b)) > 0.98, "A {} B {}", at(a), at(b));
+}

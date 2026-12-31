@@ -12,13 +12,19 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use regia_ecs::prelude::{Resource, bevy_ecs};
 use serde_json::Value;
 use tungstenite::handshake::server::{ErrorResponse, Request as HttpRequest, Response as HttpResponse};
-use tungstenite::http::StatusCode;
-use tungstenite::protocol::WebSocketConfig;
+use tungstenite::http::{HeaderValue, StatusCode};
+use tungstenite::protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode};
 use tungstenite::{Message, accept_hdr_with_config};
 
+use crate::frame_watch::{FrameClock, FrameWatch, Look, Stall};
+use crate::json_depth;
 use crate::protocol::{self, Request, Response, RpcError};
 use crate::render_out::{BOARD_ANSWER_AFTER, RenderOutBoard};
 use crate::scope::{ScopedInbound, ToolScope, ToolTokens};
+use crate::transport::{
+    Expired, FAREWELL_TIMEOUT, LimitedStream, ListenerRules, ListenerStats, TOO_MANY_CONNECTIONS,
+    TransportLimits, deadline_after,
+};
 
 /// How long a connection waits for the engine to answer, unless the request asks for more
 /// (`params.timeout_ms`).
@@ -40,7 +46,10 @@ pub const MAX_QUEUED_NOTIFICATIONS: usize = 8;
 /// How long a connection may take to complete the WebSocket handshake. A slot is taken before
 /// the handshake, so without a deadline sixteen local sockets that never send the HTTP upgrade
 /// held every slot and locked out the token holder (audit-agent-sec Medium).
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The most bytes either side reads before a WebSocket handshake is over (ADR-16903).
+pub(crate) const MAX_HANDSHAKE_READ: usize = 1024 * 1024;
 
 /// Largest WebSocket message and frame accepted. `MAX_FRAME_BYTES` is also the local
 /// transport's per-frame cap (`crate::local`).
@@ -117,6 +126,8 @@ pub(crate) enum Gone {
     /// The connection answered a `render.out_progress` from the progress board while the app
     /// thread was inside a render-out step (ADR-2582).
     AnsweredFromBoard,
+    /// The connection answered `no_frame`: the app drew no frame (ADR-16903).
+    NoFrame,
 }
 
 /// Marks the request answering on `reply` as given up by its caller.
@@ -137,6 +148,20 @@ fn give_up(reply: Sender<Response>, why: Gone) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.remove_fast_quit(&reply);
     state.push_abandoned(reply, why);
+}
+
+/// Withdraws the request answering on `reply` because no frame comes, unless the app moved since
+/// `stall` (ADR-16903). The clock is read under the lock [`take_gone`] takes, and dispatch marks the
+/// clock before it calls that: either this sees the app moving, or dispatch sees the withdrawal.
+fn withdraw_stalled(reply: &Sender<Response>, watch: &FrameWatch, stall: Stall) -> bool {
+    let mut state = REQUEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !watch.still_stalled(stall) {
+        return false;
+    }
+    state.push_abandoned(reply.clone(), Gone::NoFrame);
+    true
 }
 
 /// Records a queued fast-quit request before forwarding it so [`take_gone`] and
@@ -213,13 +238,31 @@ pub(crate) fn take_gone(reply: &Sender<Response>) -> Option<Gone> {
     None
 }
 
+/// Whether the request answering on `reply` was given up by its caller, without forgetting it
+/// or claiming it (the presenter's held queue asks before showing a call; the call is then
+/// drained, audited and forgotten through [`take_gone`]).
+pub(crate) fn is_gone(reply: &Sender<Response>) -> bool {
+    REQUEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .abandoned
+        .iter()
+        .any(|(kept, _)| kept.same_channel(reply))
+}
+
 /// Counts a live connection; releases its slot on drop.
 pub(crate) struct ConnectionSlot(Arc<AtomicUsize>);
 
 impl ConnectionSlot {
     /// Takes a slot, or `None` when `MAX_CONNECTIONS` are in use.
+    #[cfg(test)]
     pub(crate) fn take(live: &Arc<AtomicUsize>) -> Option<Self> {
-        if live.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+        Self::take_up_to(live, MAX_CONNECTIONS)
+    }
+
+    /// Takes a slot, or `None` when `max` are in use.
+    pub(crate) fn take_up_to(live: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        if live.fetch_add(1, Ordering::AcqRel) >= max {
             live.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -241,15 +284,77 @@ pub struct Inbound {
     pub reply: Sender<Response>,
 }
 
+struct ListenerState {
+    listener: Option<TcpListener>,
+    addr: SocketAddr,
+    only_peer: Option<IpAddr>,
+    sockets: Vec<std::sync::Weak<TcpStream>>,
+    stopped: bool,
+}
+
+/// The live binding of a project listener, retained across application stages.
+#[derive(Resource, Clone)]
+pub struct ListenerBinding(Arc<std::sync::Mutex<ListenerState>>);
+
+impl ListenerBinding {
+    /// Most recently bound address, including a later loopback rebind.
+    #[must_use]
+    pub fn address(&self) -> SocketAddr {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .addr
+    }
+
+    /// Replaces a LAN listener with a loopback listener and closes its existing connections.
+    /// A failed bind leaves the LAN listener closed.
+    pub(crate) fn restrict_to_loopback(&self) -> std::io::Result<SocketAddr> {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopped {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "agent listener closed after a failed rebind",
+            ));
+        }
+        if state.only_peer.is_none() && state.addr.ip().is_loopback() {
+            return Ok(state.addr);
+        }
+        state.stopped = true;
+        state.listener.take();
+        for socket in state.sockets.drain(..).filter_map(|socket| socket.upgrade()) {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        let listener =
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, state.addr.port())).or_else(|err| {
+                if err.kind() == std::io::ErrorKind::AddrInUse {
+                    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                } else {
+                    Err(err)
+                }
+            })?;
+        listener.set_nonblocking(true)?;
+        state.addr = listener.local_addr()?;
+        state.only_peer = None;
+        state.listener = Some(listener);
+        state.stopped = false;
+        Ok(state.addr)
+    }
+}
+
 /// A running server.
 pub struct Server {
-    /// Bound address (`127.0.0.1:<random port>`; a LAN address for [`start_lan`]).
+    /// Live listener control; insert into the world to apply project seat transitions.
+    pub binding: ListenerBinding,
+    /// Initial bound address (`127.0.0.1:<random port>`; a LAN address for [`start_lan`]).
+    /// Use [`ListenerBinding::address`] after a project seat transition.
     pub addr: SocketAddr,
     /// Requests from all connections.
     pub inbox: Receiver<Inbound>,
     /// The render-out progress board the connections answer polls from while the app thread is
     /// inside a render-out step (ADR-2582); insert it into the world as a resource.
     pub progress: RenderOutBoard,
+    /// The listener's live connection counters.
+    pub stats: ListenerStats,
 }
 
 /// Binds `127.0.0.1:0` and starts accepting connections that present `token`.
@@ -260,18 +365,59 @@ pub fn start(token: String) -> std::io::Result<Server> {
 /// Binds `127.0.0.1:<port>` (`0`: a random port) and starts accepting connections that present
 /// `token`. A device dev launch names its port so the editor can forward to it (ADR-8472).
 pub fn start_at(token: String, port: u16) -> std::io::Result<Server> {
-    start_at_with_policy(token, port, true)
+    start_at_with_rules(token, port, ListenerRules::new(TransportLimits::default(), true))
 }
 
-/// [`start_at`] with the project's fast-quit policy (`allow_fast_quit` is `false` when
-/// `.regia/agent.toml` is read-only or omits `play`, ADR-14627).
-pub(crate) fn start_at_with_policy(
+/// [`start_at`] with `limits` in place of the default [`TransportLimits`] (ADR-16022).
+///
+/// # Errors
+///
+/// The port cannot be bound, or the accept thread cannot start.
+pub fn start_with_limits(token: String, port: u16, limits: TransportLimits) -> std::io::Result<Server> {
+    start_at_with_rules(token, port, ListenerRules::new(limits, true))
+}
+
+/// [`start_at`] under `rules`: the limits and the project's fast-quit policy.
+pub(crate) fn start_at_with_rules(token: String, port: u16, rules: ListenerRules) -> std::io::Result<Server> {
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    serve_listener(listener, token, None, rules, None)
+}
+
+/// Starts the loopback listener with an assistant credential in `assistant_dir/assistant-token`.
+/// The file is read at authentication, so setup connect may mint it while the app runs.
+pub fn start_project(
     token: String,
     port: u16,
     allow_fast_quit: bool,
+    assistant_dir: std::path::PathBuf,
 ) -> std::io::Result<Server> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    serve_listener(listener, token, None, allow_fast_quit)
+    serve_listener(
+        listener,
+        token,
+        None,
+        ListenerRules::new(TransportLimits::default(), allow_fast_quit),
+        Some((
+            assistant_dir.clone(),
+            crate::automation::AutomationTokens::new(assistant_dir),
+        )),
+    )
+}
+
+pub(crate) fn start_project_grants(
+    token: String,
+    port: u16,
+    host: Option<IpAddr>,
+    rules: ListenerRules,
+    dir: std::path::PathBuf,
+    grants: crate::automation::AutomationTokens,
+) -> std::io::Result<Server> {
+    let address = match host {
+        Some(host) => local_address_toward(host)?,
+        None => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    };
+    let listener = TcpListener::bind((address, port))?;
+    serve_listener(listener, token, host, rules, Some((dir, grants)))
 }
 
 /// The log code of a LAN connection from any peer but the dev host (spec 140 § 6.5).
@@ -357,19 +503,20 @@ impl AcceptErrors {
 ///
 /// No route to `host` (no local address found) or the bind failed.
 pub fn start_lan(token: String, port: u16, host: IpAddr) -> std::io::Result<Server> {
-    start_lan_with_policy(token, port, host, true)
+    let rules = ListenerRules::new(TransportLimits::default(), true);
+    start_lan_with_rules(token, port, host, rules)
 }
 
-/// [`start_lan`] with the project's fast-quit policy (ADR-14627).
-pub(crate) fn start_lan_with_policy(
+/// [`start_lan`] under `rules`: the limits and the project's fast-quit policy.
+pub(crate) fn start_lan_with_rules(
     token: String,
     port: u16,
     host: IpAddr,
-    allow_fast_quit: bool,
+    rules: ListenerRules,
 ) -> std::io::Result<Server> {
     let local = local_address_toward(host)?;
     let listener = TcpListener::bind((local, port))?;
-    serve_listener(listener, token, Some(host), allow_fast_quit)
+    serve_listener(listener, token, Some(host), rules, None)
 }
 
 /// The local address the OS would send from to reach `host`: a connected UDP socket picks the
@@ -390,11 +537,21 @@ fn serve_listener(
     listener: TcpListener,
     token: String,
     only_peer: Option<IpAddr>,
-    allow_fast_quit: bool,
+    rules: ListenerRules,
+    assistant_dir: Option<(std::path::PathBuf, crate::automation::AutomationTokens)>,
 ) -> std::io::Result<Server> {
     let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let binding = ListenerBinding(Arc::new(std::sync::Mutex::new(ListenerState {
+        listener: Some(listener),
+        addr,
+        only_peer,
+        sockets: Vec::new(),
+        stopped: false,
+    })));
+    let serving_binding = binding.clone();
     let (tx, rx) = bounded(INBOX_CAPACITY);
-    let live = Arc::new(AtomicUsize::new(0));
+    let stats = rules.stats.clone();
     let board = RenderOutBoard::default();
     let progress = board.clone();
     let seen = Arc::new(AtomicBool::new(false));
@@ -418,51 +575,80 @@ fn serve_listener(
     std::thread::Builder::new()
         .name("regia-agent-accept".into())
         .spawn(move || {
-            // `None` while a dead listening socket is being replaced (iOS closes it under a
-            // backgrounded app; ADR-10786).
-            let mut listener = Some(listener);
             let mut errors = AcceptErrors::default();
             let mut bind_failures = 0u32;
             loop {
-                let Some(current) = listener.as_ref() else {
-                    match TcpListener::bind(addr) {
-                        Ok(fresh) => {
-                            tracing::warn!(target: "regia_agent", code = AGENT_LISTENER_REBOUND, "agent listener on {addr} bound again after {} failed accepts", errors.streak);
-                            listener = Some(fresh);
+                let mut state = serving_binding.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.listener.is_none() {
+                    if state.stopped { break; }
+                    match TcpListener::bind(state.addr).and_then(|listener| { listener.set_nonblocking(true)?; Ok(listener) }) {
+                        Ok(listener) => {
+                            state.listener = Some(listener);
                             errors.on_ok();
                             bind_failures = 0;
                         }
                         Err(err) => {
                             bind_failures += 1;
                             if bind_failures.is_power_of_two() {
-                                tracing::warn!(target: "regia_agent", "binding the agent listener on {addr} again failed ({bind_failures} tries): {err}");
+                                tracing::warn!(target: "regia_agent", "binding the agent listener again failed ({bind_failures} tries): {err}");
                             }
+                            drop(state);
                             std::thread::sleep(MAX_ACCEPT_PAUSE);
+                            continue;
                         }
                     }
-                    continue;
-                };
-                let stream = match current.accept() {
+                }
+                let Some(listener) = state.listener.as_ref() else { break; };
+                let accepted = listener.accept();
+                let only_peer = state.only_peer;
+                let stream = match accepted {
                     Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() { continue; }
                         errors.on_ok();
-                        stream
+                        if let Ok(socket) = stream.try_clone() {
+                            let socket = Arc::new(socket);
+                            state.sockets.retain(|socket| socket.strong_count() != 0);
+                            state.sockets.push(Arc::downgrade(&socket));
+                            (stream, socket)
+                        } else { continue; }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        drop(state);
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
                     }
                     Err(err) => {
-                        match errors.on_error() {
+                        let step = errors.on_error();
+                        match step {
                             AcceptStep::Pause { pause, log } => {
-                                if log {
-                                    tracing::warn!(target: "regia_agent", "accept failed ({} in a row): {err}", errors.streak);
-                                }
+                                if log { tracing::warn!(target: "regia_agent", "accept failed ({} in a row): {err}", errors.streak); }
+                                drop(state);
                                 std::thread::sleep(pause);
                             }
                             AcceptStep::Rebind => {
-                                tracing::warn!(target: "regia_agent", "accept failed {} times in a row ({err}): closing the listener on {addr} to bind it again", errors.streak);
-                                listener = None; // drops the dead socket so the port is free
+                                let addr = state.addr;
+                                state.listener.take();
+                                match TcpListener::bind(addr).and_then(|listener| { listener.set_nonblocking(true)?; Ok(listener) }) {
+                                    Ok(listener) => {
+                                        state.listener = Some(listener);
+                                        errors.on_ok();
+                                        bind_failures = 0;
+                                        tracing::warn!(target: "regia_agent", code = AGENT_LISTENER_REBOUND, "agent listener on {addr} bound again");
+                                    }
+                                    Err(err) => {
+                                        bind_failures += 1;
+                                        tracing::warn!(target: "regia_agent", "binding the agent listener on {addr} again failed ({bind_failures} tries): {err}");
+                                    }
+                                }
+                                drop(state);
+                                std::thread::sleep(MAX_ACCEPT_PAUSE);
                             }
                         }
                         continue;
                     }
                 };
+                drop(state);
+                let (stream, shutdown) = stream;
                 if let Some(host) = only_peer {
                     let peer = stream.peer_addr().map(|a| a.ip());
                     if !peer.as_ref().is_ok_and(|ip| peer_matches(*ip, host)) {
@@ -475,14 +661,37 @@ fn serve_listener(
                     }
                     seen.store(true, Ordering::Release);
                 }
-                let Some(slot) = ConnectionSlot::take(&live) else {
-                    tracing::warn!(target: "regia_agent", "connection refused: {MAX_CONNECTIONS} already open");
-                    continue; // dropping the socket closes it before any thread starts
+                let Some(slot) = rules.admit("agent") else {
+                    rules.refuse(move |why| refuse_over_cap(stream, why));
+                    continue;
                 };
                 let (tx, token, board) = (tx.clone(), token.clone(), board.clone());
+                let rules = rules.clone();
+                let assistant_dir = assistant_dir.clone();
                 let spawned = std::thread::Builder::new().name("regia-agent-conn".into()).spawn(move || {
                     let _slot = slot;
-                    serve_connection_with_policy(stream, &token, &tx, Some(&board), allow_fast_quit);
+                    let _shutdown = shutdown;
+                    if let Some((path, grants)) = assistant_dir {
+                        serve_with_rules(stream, &rules, Some(&board), Some(board.frames()), |req| {
+                            if authorised(req, &token) { return Some((None, None)); }
+                            if let Some(grant) = bearer(req).and_then(|token| grants.lookup(token)) {
+                                return Some((None, Some(grant)));
+                            }
+                            crate::endpoint::read_assistant_token(&path).ok().filter(|t| !t.trim().is_empty() && authorised(req, t.trim())).map(|t| (Some(t.trim().to_owned()), None))
+                        }, |_| false, |(_, grant)| if grant.is_some() { Admission::Dispatched } else { Admission::Project },
+                        |(credential, grant), request, reply| {
+                            if let Some(credential) = credential
+                                && crate::endpoint::read_assistant_token(&path).ok().is_none_or(|t| t.trim() != credential) {
+                                take_connection(&reply);
+                                let _ = reply.send(Response::err(request.id.unwrap_or(Value::Null), crate::seat::error("seat_disconnected", "The assistant credential was removed or replaced")));
+                                return Forwarded::Sent;
+                            }
+                            if let Some(grant) = grant { attach_grant(&reply, grant.clone()); }
+                            queue_within(&tx, Inbound { request, reply }, grant.is_none().then_some(&board))
+                        });
+                    } else {
+                        serve_connection_with_rules(stream, &token, &tx, Some(&board), &rules);
+                    }
                 });
                 if let Err(err) = spawned {
                     tracing::warn!(target: "regia_agent", "cannot start connection thread: {err}");
@@ -490,9 +699,11 @@ fn serve_listener(
             }
         })?;
     Ok(Server {
+        binding,
         addr,
         inbox: rx,
         progress,
+        stats,
     })
 }
 
@@ -529,7 +740,7 @@ pub fn set_app_wake(hook: Option<WakeHook>) {
 }
 
 /// Runs the app wake hook, if a host set one.
-fn wake_app() {
+pub(crate) fn wake_app() {
     let hook = APP_WAKE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -542,53 +753,93 @@ fn wake_app() {
 /// Binds `127.0.0.1:0` and accepts connections that present a live token of `tokens`
 /// (ADR-1523). Each request is checked against the table again before it is queued: a revoked
 /// token answers `tool_token_revoked` and the connection closes. `wake` runs after each queued
-/// request.
+/// request. The default [`TransportLimits`] hold except the idle limit: a launched tool keeps one
+/// connection for as long as it runs, and its token is revoked when it ends.
 pub fn start_scoped(tokens: ToolTokens, wake: Option<WakeHook>) -> std::io::Result<ScopedServer> {
+    start_scoped_with_admission(tokens, wake, false)
+}
+
+/// Starts a hosted assistant listener whose calls always wait for the host's seat/profile checks.
+/// Feed its requests through `process_hosted_request`; transport shortcuts cannot apply edits or quit.
+pub fn start_hosted(tokens: ToolTokens, wake: Option<WakeHook>) -> std::io::Result<ScopedServer> {
+    start_scoped_with_admission(tokens, wake, true)
+}
+
+fn start_scoped_with_admission(
+    tokens: ToolTokens,
+    wake: Option<WakeHook>,
+    assistant: bool,
+) -> std::io::Result<ScopedServer> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let addr = listener.local_addr()?;
     let (tx, rx) = bounded(INBOX_CAPACITY);
-    let live = Arc::new(AtomicUsize::new(0));
+    let limits = TransportLimits {
+        idle: Duration::MAX,
+        ..TransportLimits::default()
+    };
+    // Each caller's scope decides its fast quit, below.
+    let rules = ListenerRules::new(limits, true);
     std::thread::Builder::new()
         .name("regia-agent-scoped-accept".into())
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
-                        let Some(slot) = ConnectionSlot::take(&live) else {
-                            tracing::warn!(target: "regia_agent", "scoped connection refused: {MAX_CONNECTIONS} already open");
+                        let Some(slot) = rules.admit("scoped") else {
+                            rules.refuse(move |why| refuse_over_cap(stream, why));
                             continue;
                         };
                         let (tx, tokens, wake) = (tx.clone(), tokens.clone(), wake.clone());
+                        let rules = rules.clone();
                         let spawned = std::thread::Builder::new()
                             .name("regia-agent-scoped-conn".into())
                             .spawn(move || {
                                 let _slot = slot;
                                 let lookup = tokens.clone();
                                 let fast_quit_tokens = tokens.clone();
-                                serve_with_policy(
+                                serve_with_rules(
                                     stream,
-                                    HANDSHAKE_TIMEOUT,
+                                    &rules,
                                     None,
+                                    Some(tokens.frames()),
                                     move |req| scoped_caller(req, &lookup),
                                     move |scope: &Arc<ToolScope>| {
-                                        fast_quit_tokens.is_live(scope.id)
-                                            && scope.allows_method("quit.request")
-                                            && scope.allows_permission(crate::schema::Permission::Play)
+                                        !assistant && fast_quit_tokens.may_fast_quit(scope)
+                                    },
+                                    move |_| {
+                                        if assistant {
+                                            Admission::Dispatched
+                                        } else {
+                                            Admission::Direct
+                                        }
                                     },
                                     |scope: &Arc<ToolScope>, request, reply| {
                                         if !tokens.is_live(scope.id) {
                                             return Forwarded::Refused(crate::scope::revoked_error(&scope.tool));
                                         }
                                         let timeout = timeout_for(&request);
+                                        let watch = FrameWatch::new(
+                                            Some(tokens.frames()),
+                                            &request.method,
+                                            &request.params,
+                                            false,
+                                            Instant::now(),
+                                        );
+                                        let method = watch.as_ref().map(|_| request.method.clone());
                                         let inbound = ScopedInbound {
                                             request,
                                             reply,
                                             scope: Arc::clone(scope),
                                         };
                                         // Within the request's own timeout, as `queue_within`.
-                                        match tx.send_timeout(inbound, timeout) {
+                                        match send_watched(&tx, inbound, timeout, watch.as_ref()) {
                                             Ok(()) => {}
-                                            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+                                            Err(NotQueued::NoFrame(stall)) => {
+                                                return Forwarded::Busy(
+                                                    stall.error(method.as_deref().unwrap_or_default()),
+                                                );
+                                            }
+                                            Err(NotQueued::TimedOut) => {
                                                 return Forwarded::Busy(RpcError::new(
                                                     protocol::TIMEOUT,
                                                     "F0006",
@@ -599,7 +850,7 @@ pub fn start_scoped(tokens: ToolTokens, wake: Option<WakeHook>) -> std::io::Resu
                                                     "the app may be paused by the OS or blocked; pass params.timeout_ms for long operations",
                                                 ));
                                             }
-                                            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                                            Err(NotQueued::Closed) => {
                                                 return Forwarded::Closed;
                                             }
                                         }
@@ -650,7 +901,8 @@ fn authorised(req: &HttpRequest, token: &str) -> bool {
 }
 
 /// Byte equality whose time does not depend on where the inputs differ.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+#[doc(hidden)]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -658,6 +910,27 @@ fn reject(status: StatusCode, why: &str) -> ErrorResponse {
     let mut response = ErrorResponse::new(Some(why.to_string()));
     *response.status_mut() = status;
     response
+}
+
+/// Answers the upgrade request of a client over the cap with `503` and the reason in the body
+/// ([`TOO_MANY_CONNECTIONS`] first), whatever token it presents, then closes.
+// tungstenite fixes the handshake callback's error type (an HTTP response), hence the large Err.
+#[allow(clippy::result_large_err)]
+fn refuse_over_cap(stream: TcpStream, why: &str) {
+    let limits = TransportLimits {
+        handshake: FAREWELL_TIMEOUT,
+        ..TransportLimits::default()
+    };
+    let body = format!("{TOO_MANY_CONNECTIONS}: {why}");
+    let callback = |_: &HttpRequest, _: HttpResponse| {
+        let mut response = reject(StatusCode::SERVICE_UNAVAILABLE, &body);
+        let headers = response.headers_mut();
+        headers.insert("content-length", body.len().into());
+        headers.insert("connection", HeaderValue::from_static("close"));
+        Err(response)
+    };
+    // The handshake always ends in an error: the refusal, or a client that did not ask in time.
+    let _ = accept_hdr_with_config(LimitedStream::new(stream, &limits), callback, None);
 }
 
 /// Extra time the connection waits beyond a request's own `params.timeout_ms`.
@@ -674,7 +947,7 @@ pub const HANDLER_DEADLINE_GRACE: Duration = Duration::from_secs(5);
 pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Methods whose schema documents a 60 s answer deadline when `timeout_ms` is absent.
-const LONG_DEFAULT_METHODS: [&str; 2] = ["seeing.capture_sequence", "seeing.contact_sheet"];
+const LONG_DEFAULT_METHODS: [&str; 3] = ["seeing.capture_sequence", "seeing.contact_sheet", "agent.steps"];
 
 pub(crate) fn timeout_for(request: &Request) -> Duration {
     let default = if LONG_DEFAULT_METHODS.contains(&request.method.as_str()) {
@@ -695,22 +968,25 @@ pub(crate) fn timeout_for(request: &Request) -> Duration {
 
 #[cfg(test)]
 fn serve_connection(stream: TcpStream, token: &str, inbox: &Sender<Inbound>, board: Option<&RenderOutBoard>) {
-    serve_connection_with_policy(stream, token, inbox, board, true);
+    let rules = ListenerRules::new(TransportLimits::default(), true);
+    serve_connection_with_rules(stream, token, inbox, board, &rules);
 }
 
-fn serve_connection_with_policy(
+fn serve_connection_with_rules(
     stream: TcpStream,
     token: &str,
     inbox: &Sender<Inbound>,
     board: Option<&RenderOutBoard>,
-    allow_fast_quit: bool,
+    rules: &ListenerRules,
 ) {
-    serve_with_policy(
+    serve_with_rules(
         stream,
-        HANDSHAKE_TIMEOUT,
+        rules,
         board,
+        board.map(RenderOutBoard::frames),
         |req| authorised(req, token).then_some(()),
-        |_: &()| allow_fast_quit,
+        |_: &()| rules.allow_fast_quit,
+        |_| Admission::Direct,
         |_: &(), request, reply| queue_within(inbox, Inbound { request, reply }, board),
     );
 }
@@ -737,7 +1013,12 @@ pub(crate) fn queue_within(
         Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Forwarded::Closed,
         Err(crossbeam_channel::TrySendError::Full(inbound)) => inbound,
     };
-    if may_cancel(&inbound.request.method) {
+    let requires_dispatch = REQUEST_CONNECTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(reply, connection)| reply.same_channel(&inbound.reply) && connection.dispatched);
+    if !requires_dispatch && may_cancel(&inbound.request.method) {
         crate::render_out::note_cancel_request();
     }
     let on_the_board = inbound.request.method == "render.out_progress"
@@ -747,18 +1028,62 @@ pub(crate) fn queue_within(
     } else {
         timeout
     };
-    match inbox.send_timeout(inbound, wait) {
+    let watch = FrameWatch::new(
+        board.map(RenderOutBoard::frames),
+        &inbound.request.method,
+        &inbound.request.params,
+        false,
+        Instant::now(),
+    );
+    let method = watch.as_ref().map(|_| inbound.request.method.clone());
+    match send_watched(inbox, inbound, wait, watch.as_ref()) {
         Ok(()) => {
             wake_app();
             Forwarded::Sent
         }
-        Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => Forwarded::Busy(RpcError::new(
+        Err(NotQueued::NoFrame(stall)) => Forwarded::Busy(stall.error(method.as_deref().unwrap_or_default())),
+        Err(NotQueued::TimedOut) => Forwarded::Busy(RpcError::new(
             protocol::TIMEOUT,
             "F0006",
             format!("the app did not take the request within {} ms", wait.as_millis()),
             "the app may be paused by the OS or blocked; pass params.timeout_ms for long operations",
         )),
-        Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => Forwarded::Closed,
+        Err(NotQueued::Closed) => Forwarded::Closed,
+    }
+}
+
+/// Why [`send_watched`] did not queue a request.
+enum NotQueued {
+    TimedOut,
+    NoFrame(Stall),
+    Closed,
+}
+
+/// Queues `item` within `timeout`; a frame-bound request gives up earlier when no frame comes that
+/// could drain the full inbox.
+fn send_watched<T>(
+    inbox: &Sender<T>,
+    mut item: T,
+    timeout: Duration,
+    watch: Option<&FrameWatch>,
+) -> Result<(), NotQueued> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        let left = deadline.saturating_duration_since(now);
+        let slice = match watch.map(|watch| watch.look(now)) {
+            Some(Look::Stalled(stall)) => return Err(NotQueued::NoFrame(stall)),
+            Some(Look::Wait(next)) => next.min(left),
+            None => left,
+        };
+        match inbox.send_timeout(item, slice) {
+            Ok(()) => return Ok(()),
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return Err(NotQueued::Closed),
+            Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => item = back,
+        }
+        if slice >= left {
+            return Err(NotQueued::TimedOut);
+        }
     }
 }
 
@@ -771,23 +1096,106 @@ pub(crate) fn may_cancel(method: &str) -> bool {
 /// A connection's socket with one deadline over the whole handshake. A socket read timeout alone
 /// restarts on every read, so a peer sending one byte every few seconds held its slot for as long as
 /// the 64 KiB header limit lasted, and sixteen such peers locked out the token holder without ever
-/// presenting a token (ADR-3206).
-struct DeadlineStream {
+/// presenting a token (ADR-3206). The bytes read are capped too ([`MAX_HANDSHAKE_READ`]). The client
+/// uses the same stream, so a silent or endless listener cannot hold it either (ADR-16903).
+pub(crate) struct DeadlineStream {
     stream: TcpStream,
-    /// Reads past this instant fail; `None` once the caller is authenticated.
-    deadline: Option<std::time::Instant>,
+    /// The limits of the handshake; `None` once it is over.
+    handshake: Option<HandshakeLimit>,
+}
+
+struct HandshakeLimit {
+    /// Reads past this instant fail.
+    deadline: std::time::Instant,
+    /// Bytes that may still be read.
+    bytes_left: usize,
+}
+
+impl DeadlineStream {
+    /// `stream` with `timeout` and [`MAX_HANDSHAKE_READ`] over all reads until
+    /// [`DeadlineStream::end_handshake`].
+    #[doc(hidden)]
+    pub fn new(stream: TcpStream, timeout: Duration) -> Self {
+        Self {
+            stream,
+            handshake: Some(HandshakeLimit {
+                deadline: deadline_after(Instant::now(), timeout),
+                bytes_left: MAX_HANDSHAKE_READ,
+            }),
+        }
+    }
+
+    /// `stream` with `deadline` over all reads and no cap on their bytes, for a caller that bounds
+    /// each part of what it reads itself.
+    #[doc(hidden)]
+    pub fn uncapped(stream: TcpStream, deadline: Instant) -> Self {
+        Self {
+            stream,
+            handshake: Some(HandshakeLimit {
+                deadline,
+                bytes_left: usize::MAX,
+            }),
+        }
+    }
+
+    /// Moves the deadline of the reads to come; nothing once the handshake is over.
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
+        if let Some(limit) = &mut self.handshake {
+            limit.deadline = deadline;
+        }
+    }
+
+    /// The deadline in force; `None` once the handshake is over.
+    #[doc(hidden)]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.handshake.as_ref().map(|limit| limit.deadline)
+    }
+
+    /// The handshake is over: reads wait and carry any length again.
+    pub(crate) fn end_handshake(&mut self) -> std::io::Result<()> {
+        self.handshake = None;
+        self.stream.set_read_timeout(None)
+    }
+
+    /// The socket itself, for its timeouts.
+    #[doc(hidden)]
+    pub fn socket(&self) -> &TcpStream {
+        &self.stream
+    }
+
+    /// The socket itself, to write to it under another deadline.
+    pub(crate) fn socket_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+
+    /// The socket, once the deadline is no longer needed.
+    pub(crate) fn into_socket(self) -> TcpStream {
+        self.stream
+    }
 }
 
 impl std::io::Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(deadline) = self.deadline {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
-            self.stream.set_read_timeout(Some(left))?;
+        let Some(limit) = &mut self.handshake else {
+            return std::io::Read::read(&mut self.stream, buf);
+        };
+        let left = limit
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
-        std::io::Read::read(&mut self.stream, buf)
+        if limit.bytes_left == 0 && !buf.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the handshake is longer than {MAX_HANDSHAKE_READ} bytes"),
+            ));
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let room = limit.bytes_left.min(buf.len());
+        let read = std::io::Read::read(&mut self.stream, &mut buf[..room])?;
+        limit.bytes_left -= read;
+        Ok(read)
     }
 }
 
@@ -799,6 +1207,20 @@ impl std::io::Write for DeadlineStream {
     fn flush(&mut self) -> std::io::Result<()> {
         std::io::Write::flush(&mut self.stream)
     }
+}
+
+/// How a connection's caller was authenticated, which decides the transport shortcuts it gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// Not an assistant: every shortcut the listener offers.
+    Direct,
+    /// An assistant with the project's own credential. Its reads need no more than the permission
+    /// and the seat the progress board already checked, so the board answers it, and its cancel
+    /// wakes an app thread stalled in a render-out step. That thread cannot dispatch meanwhile, so
+    /// waiting for dispatch would leave both unanswered until the step ends.
+    Project,
+    /// An assistant whose scope only dispatch can check (a hosted session, a run grant): no shortcut.
+    Dispatched,
 }
 
 /// What became of a request handed to a connection's `forward`.
@@ -813,7 +1235,7 @@ pub(crate) enum Forwarded {
     Closed,
 }
 
-/// [`serve_with_policy`] with the default fast-quit allowance (used by tests with a short
+/// [`serve_with_rules`] with the default fast-quit allowance (used by tests with a short
 /// handshake deadline).
 #[cfg(test)]
 #[allow(clippy::result_large_err)]
@@ -824,34 +1246,46 @@ fn serve_with_deadline<C>(
     authorise: impl FnOnce(&HttpRequest) -> Option<C>,
     forward: impl FnMut(&C, Request, Sender<Response>) -> Forwarded,
 ) {
-    serve_with_policy(stream, handshake_timeout, board, authorise, |_| true, forward);
+    let limits = TransportLimits {
+        handshake: handshake_timeout,
+        ..TransportLimits::default()
+    };
+    let rules = ListenerRules::new(limits, true);
+    let frames = board.map(RenderOutBoard::frames);
+    serve_with_rules(
+        stream,
+        &rules,
+        board,
+        frames,
+        authorise,
+        |_| true,
+        |_| Admission::Direct,
+        forward,
+    );
 }
 
 /// One connection: the handshake (`authorise` turns the HTTP request into the caller, or refuses
 /// it), then JSON-RPC requests in order, each handed to `forward` and answered from its reply
 /// channel within the request's timeout. `allow_fast_quit` gates whether an unanswered
-/// `quit.request { mode: "fast" }` may end the process (ADR-14627).
+/// `quit.request { mode: "fast" }` may end the process (ADR-14627). `frames` ends the wait of a
+/// frame-bound request when the app draws nothing (ADR-16903). A client that idles past the
+/// rules' limit, stops inside a request or stops taking a reply is disconnected (ADR-16022).
 // tungstenite fixes the handshake callback's error type (an HTTP response), hence the large Err.
-#[allow(clippy::result_large_err)]
-fn serve_with_policy<C>(
+// Each argument is one independent policy of the connection; its callers pass closures.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn serve_with_rules<C>(
     stream: TcpStream,
-    handshake_timeout: Duration,
+    rules: &ListenerRules,
     board: Option<&RenderOutBoard>,
+    frames: Option<&FrameClock>,
     authorise: impl FnOnce(&HttpRequest) -> Option<C>,
     allow_fast_quit: impl Fn(&C) -> bool,
+    admission: impl Fn(&C) -> Admission,
     mut forward: impl FnMut(&C, Request, Sender<Response>) -> Forwarded,
 ) {
     let peer = stream.peer_addr().ok();
     let _ = stream.set_nodelay(true);
-    // The deadline covers the whole handshake, however its bytes arrive; it is cleared once the
-    // caller is authenticated (an idle authenticated client keeps its connection, as before).
-    if stream.set_read_timeout(Some(handshake_timeout)).is_err() {
-        return;
-    }
-    let stream = DeadlineStream {
-        stream,
-        deadline: Some(std::time::Instant::now() + handshake_timeout),
-    };
+    let stream = LimitedStream::new(stream, &rules.limits);
     let mut caller: Option<C> = None;
     let callback = |req: &HttpRequest, response: HttpResponse| match authorise(req) {
         Some(found) => {
@@ -876,16 +1310,39 @@ fn serve_with_policy<C>(
     let Some(caller) = caller else {
         return;
     };
-    socket.get_mut().deadline = None;
-    if socket.get_ref().stream.set_read_timeout(None).is_err() {
+    let admission = admission(&caller);
+    let board = board.filter(|_| admission != Admission::Dispatched);
+    if socket.get_mut().authenticated().is_err() {
         return;
     }
     tracing::info!(target: "regia_agent", "agent client connected from {peer:?}");
     let mut connection = ConnectionGuard::new();
+    connection.lease.assistant = admission != Admission::Direct;
+    connection.lease.dispatched = admission == Admission::Dispatched;
+    connection.lease.socket = socket.get_ref().socket().try_clone().ok().map(Arc::new);
+    if connection.lease.assistant {
+        let (reply, _answer) = bounded(1);
+        let request = Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "project.seat".into(),
+            params: serde_json::json!({}),
+        };
+        if connection.track(&reply, &request.method) {
+            let tracked_reply = reply.clone();
+            if !matches!(forward(&caller, request, reply), Forwarded::Sent) {
+                take_connection(&tracked_reply);
+                return;
+            }
+        }
+    }
     // Reply channels of the notifications still queued: the world drops the sender once it has
     // handled one, which disconnects the receiver.
     let mut queued_notes: std::collections::VecDeque<Receiver<Response>> = std::collections::VecDeque::new();
     loop {
+        if !connection.next_request() {
+            break;
+        }
         let text = match socket.read() {
             Ok(Message::Text(text)) => text.as_str().to_string(),
             Ok(Message::Binary(_)) => {
@@ -915,18 +1372,38 @@ fn serve_with_policy<C>(
                 continue;
             }
         };
+        if request.method == crate::steps::METHOD && request.id.is_some() {
+            // A list of calls runs on this thread, one step at a time, so a step that waits for
+            // later frames blocks this connection and not the app (ADR-16282).
+            match crate::steps::serve(&caller, request, &mut connection, frames, &mut forward) {
+                crate::steps::Served::Answer(response) => {
+                    if send(&mut socket, &response).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                crate::steps::Served::Close(last) => {
+                    if let Some(response) = last {
+                        let _ = send(&mut socket, &response);
+                    }
+                    break;
+                }
+            }
+        }
         let id = request.id.clone();
         let timeout = timeout_for(&request);
         let fast_quit = allow_fast_quit(&caller) && is_fast_quit(&request);
         // A request that may cancel a render-out also wakes an app thread waiting on a stalled
         // render-out output, once it is queued (ADR-2396; dispatch still decides).
-        let wakes = may_cancel(&request.method);
+        let wakes = !connection.lease.dispatched && may_cancel(&request.method);
         // A progress poll may be answered from the board while the app thread is inside a long
         // render-out step (ADR-2582); only a well-formed request with an id.
         let board_params = board
             .filter(|_| request.method == "render.out_progress" && request.jsonrpc == "2.0")
             .filter(|_| matches!(request.id, Some(Value::String(_) | Value::Number(_))))
             .map(|board| (board, request.params.clone()));
+        let watch = FrameWatch::new(frames, &request.method, &request.params, false, Instant::now());
+        let method = watch.as_ref().map(|_| request.method.clone());
         let (reply_tx, reply_rx) = bounded(1);
         // A request (with an id) keeps a handle on its channel: if no answer comes in time it is
         // marked abandoned so the world does not run it later. A notification keeps none (its
@@ -992,8 +1469,10 @@ fn serve_with_policy<C>(
             continue;
         };
         let answered = match &board_params {
-            Some((board, params)) => await_progress(&reply_rx, board, params, timeout, kept.as_ref()),
-            None => reply_rx.recv_timeout(timeout).ok().map(ProgressAnswer::App),
+            Some((board, params)) => {
+                await_progress(&reply_rx, board, params, timeout, kept.as_ref()).ok_or(NoAnswer::TimedOut)
+            }
+            None => await_answer(&reply_rx, timeout, kept.as_ref(), watch.as_ref()).map(ProgressAnswer::App),
         };
         if let Some(kept) = &kept {
             take_connection(kept);
@@ -1001,15 +1480,19 @@ fn serve_with_policy<C>(
         // A fast quit the app thread never claimed still ends the process (ADR-14183, ADR-14627).
         let mut ends_process = false;
         let response = match answered {
-            Some(answer) => {
+            Ok(answer) => {
                 if fast_quit && let Some(kept) = &kept {
                     clear_fast_quit(kept);
                 }
                 answer.with_id(&id)
             }
-            None => {
+            Err(NoAnswer::NoFrame(stall)) => {
+                Response::err(id.clone(), stall.error(method.as_deref().unwrap_or_default()))
+            }
+            Err(NoAnswer::TimedOut) => {
                 // Marked before the caller hears F0006, so a retry can never race the original.
-                ends_process = if fast_quit {
+                // Asked again: the token or the project's permission may have gone during the wait.
+                ends_process = if fast_quit && allow_fast_quit(&caller) {
                     kept.is_some_and(abandon_fast_quit_timeout)
                 } else {
                     if let Some(kept) = kept {
@@ -1037,6 +1520,20 @@ fn serve_with_policy<C>(
         }
         if sent.is_err() {
             break;
+        }
+    }
+    if let Some(expired) = socket.get_mut().take_expired() {
+        rules.stats.expired(expired, &format!("{peer:?}"));
+        // A client that stopped taking a reply cannot take a close frame either. Best effort for
+        // the others: the peer may be gone.
+        let code = match expired {
+            Expired::Idle => Some(CloseCode::Away),
+            Expired::Request => Some(CloseCode::Policy),
+            Expired::Reply => None,
+        };
+        if let Some(code) = code {
+            let reason = expired.code().into();
+            let _ = socket.close(Some(CloseFrame { code, reason }));
         }
     }
     tracing::info!(target: "regia_agent", "agent client disconnected ({peer:?})");
@@ -1108,6 +1605,55 @@ impl ProgressAnswer {
     }
 }
 
+/// Why [`await_answer`] has no answer.
+pub(crate) enum NoAnswer {
+    /// The request's own timeout passed (or the world dropped the reply channel).
+    TimedOut,
+    /// No frame came; the request is withdrawn already ([`Gone::NoFrame`]).
+    NoFrame(Stall),
+}
+
+/// Waits for the app's answer for `timeout`, or, for a frame-bound request (`watch`), until the app
+/// has drawn no frame for [`crate::frame_watch::NO_FRAME_AFTER`]. In that case the request is
+/// withdrawn first, so frames that come back later do not run it (ADR-16903).
+pub(crate) fn await_answer(
+    reply_rx: &Receiver<Response>,
+    timeout: Duration,
+    kept: Option<&Sender<Response>>,
+    watch: Option<&FrameWatch>,
+) -> Result<Response, NoAnswer> {
+    let Some((kept, watch)) = kept.zip(watch) else {
+        return reply_rx.recv_timeout(timeout).map_err(|_| NoAnswer::TimedOut);
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        let left = deadline.saturating_duration_since(now);
+        let slice = match watch.look(now) {
+            Look::Wait(next) => next.min(left),
+            Look::Stalled(stall) => {
+                if !withdraw_stalled(kept, watch, stall) {
+                    continue;
+                }
+                // The app may have answered between the wait and the withdrawal: its answer wins.
+                if let Ok(response) = reply_rx.try_recv() {
+                    take_abandoned(kept);
+                    return Ok(response);
+                }
+                return Err(NoAnswer::NoFrame(stall));
+            }
+        };
+        match reply_rx.recv_timeout(slice) {
+            Ok(response) => return Ok(response),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Err(NoAnswer::TimedOut),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if slice >= left => {
+                return Err(NoAnswer::TimedOut);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 /// Waits for the app's answer to a `render.out_progress`; whenever none came for
 /// [`BOARD_ANSWER_AFTER`] and the board can answer (the app thread is inside a step of the job asked
 /// about), answers from the board and marks the queued request as answered so the app skips it. The
@@ -1145,10 +1691,11 @@ pub(crate) fn await_progress(
 
 /// Parses one text frame into a request, or the answer (null id) to send back: `F0005` for text
 /// that is not a JSON-RPC request, `request_too_large` when the parse passes
-/// [`MAX_PARSED_REQUEST_BYTES`]. Nesting deeper than serde_json's recursion limit (128) is a parse
-/// error, not a stack overflow. The error answer is boxed: a `Response` is large and the parse
+/// [`MAX_PARSED_REQUEST_BYTES`]. Text nested past [`crate::json_depth::MAX_JSON_DEPTH`] is refused
+/// before the parse (`F0005`, `error_code` `json_too_deep`). The error answer is boxed: a `Response` is large and the parse
 /// succeeds on every well-formed frame.
-pub(crate) fn parse_request(text: &str) -> Result<Request, Box<Response>> {
+#[doc(hidden)]
+pub fn parse_request(text: &str) -> Result<Request, Box<Response>> {
     parse_request_within(text, MAX_PARSED_REQUEST_BYTES)
 }
 
@@ -1165,6 +1712,23 @@ fn parse_request_within(text: &str, max_parsed: usize) -> Result<Request, Box<Re
             ),
         ))
     };
+    if json_depth::nested_past(text, json_depth::MAX_JSON_DEPTH) {
+        return Err(Box::new(Response::err(
+            Value::Null,
+            crate::error_codes::with_code(
+                RpcError::new(
+                    protocol::PARSE_ERROR,
+                    "F0005",
+                    format!(
+                        "the request nests more than {} arrays and objects",
+                        json_depth::MAX_JSON_DEPTH
+                    ),
+                    "send a flatter value, or split it into calls that each send one part",
+                ),
+                json_depth::JSON_TOO_DEEP,
+            ),
+        )));
+    }
     let budget = bounded_json::Budget::new(max_parsed);
     let value = match bounded_json::parse(text, &budget) {
         Ok(value) => value,
@@ -1360,7 +1924,8 @@ const POOLED_REPLY_MIN: usize = 64 * 1024;
 /// buffer, so a one-frame reply cost a reply-sized copy per call.
 const REPLY_FRAGMENT: usize = 64 * 1024;
 
-fn send(socket: &mut tungstenite::WebSocket<DeadlineStream>, response: &Response) -> Result<(), ()> {
+fn send(socket: &mut tungstenite::WebSocket<LimitedStream>, response: &Response) -> Result<(), ()> {
+    socket.get_mut().start_reply();
     let hint = reply_size_hint(response);
     if hint < POOLED_REPLY_MIN {
         let text = serde_json::to_string(response).map_err(|_| ())?;
@@ -1451,13 +2016,86 @@ fn recycle_reply(response: Response) {
 /// Identity and liveness of the transport connection currently being dispatched.
 /// Hosts may keep a clone to finish abandoned work after the connection closes.
 #[derive(Resource, Clone)]
-pub struct ConnectionLease(Arc<std::sync::atomic::AtomicBool>);
+pub struct ConnectionLease {
+    open: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when this side ended the connection; a client that leaves by itself does not set it.
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the world has produced, or is producing, an answer the transport has not written yet.
+    answering: Arc<std::sync::Mutex<bool>>,
+    id: u64,
+    assistant: bool,
+    /// Whether every request waits for dispatch, with no transport shortcut (`Admission::Dispatched`).
+    dispatched: bool,
+    socket: Option<Arc<TcpStream>>,
+    local_disconnect: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) automation: Option<crate::automation::AutomationContext>,
+}
 
 impl ConnectionLease {
+    /// The transport-assigned id, independent of request parameters.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    /// Whether authentication used the assistant credential.
+    #[must_use]
+    pub fn is_assistant(&self) -> bool {
+        self.assistant
+    }
+    /// Closes this connection's OS transport and revokes admission to subsequent requests.
+    ///
+    /// The request being dispatched on this connection still gets its answer: a call that ends its
+    /// own session (opening another project) closes the transport once that answer is written.
+    pub fn disconnect(&self) {
+        let answering = self.lock_answering();
+        self.revoked.store(true, Ordering::Release);
+        self.open.store(false, Ordering::Release);
+        if *answering {
+            return;
+        }
+        drop(answering);
+        self.close_transport();
+    }
+
+    fn lock_answering(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.answering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The dispatcher starts running a request of this connection that expects an answer.
+    pub(crate) fn begin_answer(&self) {
+        *self.lock_answering() = true;
+    }
+
+    /// The dispatched request answers in a later frame: a disconnect no longer waits for it.
+    pub(crate) fn defer_answer(&self) {
+        let mut answering = self.lock_answering();
+        *answering = false;
+        drop(answering);
+        if !self.is_open() {
+            self.close_transport();
+        }
+    }
+
+    fn close_transport(&self) {
+        if let Some(disconnect) = &self.local_disconnect {
+            disconnect();
+        }
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     /// Whether the authenticated transport connection is still open.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.open.load(Ordering::Acquire)
+    }
+    /// Whether [`Self::disconnect`] ended this connection. Requests still queued then are refused.
+    /// Requests a client queued before it closed its own side still run.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
     }
     /// Whether this connection still has requests waiting for dispatcher admission.
     #[must_use]
@@ -1471,7 +2109,7 @@ impl ConnectionLease {
     /// Whether two leases name the same transport connection.
     #[must_use]
     pub fn same_connection(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.open, &other.open)
     }
 }
 
@@ -1485,17 +2123,55 @@ pub(crate) struct ConnectionGuard {
 }
 impl ConnectionGuard {
     /// Starts a live transport identity.
-    pub(crate) fn new() -> Self {
+    #[doc(hidden)]
+    pub fn new() -> Self {
         Self {
-            lease: ConnectionLease(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            lease: ConnectionLease {
+                open: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                answering: Arc::new(std::sync::Mutex::new(false)),
+                id: {
+                    // Separate transport sessions from tool ids while preserving exact JSON numbers.
+                    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 52);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                },
+                assistant: false,
+                dispatched: false,
+                socket: None,
+                local_disconnect: None,
+                automation: None,
+            },
             retain_pending: false,
         }
     }
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
+    pub(crate) fn local_stream(&mut self, stream: &crate::platform::LocalStream) -> std::io::Result<()> {
+        self.lease.local_disconnect = Some(stream.disconnect_handle()?);
+        Ok(())
+    }
+    /// Marks an ordinary local token as an assistant credential.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
+    #[doc(hidden)]
+    pub fn assistant(&mut self) {
+        self.lease.assistant = true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
+    #[doc(hidden)]
+    pub fn is_open(&self) -> bool {
+        self.lease.is_open()
+    }
+    /// The answer to the last request is written. Returns whether the transport may read another.
+    pub(crate) fn next_request(&self) -> bool {
+        let mut answering = self.lease.lock_answering();
+        *answering = false;
+        self.lease.is_open()
+    }
     /// Associates a queued response channel with this connection, bounded like abandonment records.
-    pub(crate) fn track(&mut self, reply: &Sender<Response>, method: &str) -> bool {
+    #[doc(hidden)]
+    pub fn track(&mut self, reply: &Sender<Response>, method: &str) -> bool {
         // Ordinary hosts may consume the inbox without the dispatcher. Do not keep their
         // notification senders alive: dropping one must still release transport backpressure.
-        self.retain_pending |= method == "editor.transaction_begin";
+        self.retain_pending |= self.lease.assistant || method == "editor.transaction_begin";
         if !self.retain_pending {
             return true;
         }
@@ -1513,7 +2189,12 @@ impl ConnectionGuard {
 }
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.lease.0.store(false, Ordering::Release);
+        // A disconnect that waited for the answer closes here, after the answer is written. A lease
+        // clone may outlive this thread and hold the socket open. Disconnecting a Windows pipe
+        // discards what the client has not read yet, so there the stream's own drop closes it.
+        if !self.lease.open.swap(false, Ordering::AcqRel) && !cfg!(windows) {
+            self.lease.close_transport();
+        }
         if !self.retain_pending {
             REQUEST_CONNECTIONS
                 .lock()
@@ -1534,6 +2215,15 @@ pub(crate) fn connection_capacity_error() -> RpcError {
     )
 }
 
+fn attach_grant(reply: &Sender<Response>, grant: crate::automation::AutomationContext) {
+    let mut pending = REQUEST_CONNECTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, connection)) = pending.iter_mut().find(|(found, _)| found.same_channel(reply)) {
+        connection.automation = Some(grant);
+    }
+}
+
 /// Removes and returns the transport identity of one queued request.
 pub(crate) fn take_connection(reply: &Sender<Response>) -> Option<ConnectionLease> {
     let mut pending = REQUEST_CONNECTIONS
@@ -1551,11 +2241,62 @@ pub struct RequestLifecycle {
     /// Called after permissions and before a handler, with its parameters and mutating classification.
     /// The world's `ConnectionLease`, when present, identifies this request's transport.
     pub before: fn(&mut regia_ecs::prelude::World, &str, &Value, bool) -> Result<(), RpcError>,
+    /// Runs the handler: called with the method, its mutating classification and the call itself,
+    /// which it must run once and which reports whether the handler succeeded. The host catches a
+    /// panic here and rolls back the edits of a call that failed; its error answers the request.
+    pub around: RequestAround,
 }
+
+/// The type of [`RequestLifecycle::around`].
+pub type RequestAround = fn(
+    &mut regia_ecs::prelude::World,
+    &str,
+    bool,
+    &mut dyn FnMut(&mut regia_ecs::prelude::World) -> bool,
+) -> Result<(), RpcError>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_connection_event_untracks_a_refused_queue() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (seen, event) = bounded(1);
+        let (finished, completion) = bounded(1);
+        let served = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("connection");
+            serve_with_rules(
+                stream,
+                &ListenerRules::new(TransportLimits::default(), true),
+                None,
+                None,
+                |_| Some(()),
+                |_| false,
+                |_| Admission::Dispatched,
+                |_: &(), request, reply| {
+                    assert_eq!(request.method, "project.seat");
+                    seen.send(reply).expect("event");
+                    Forwarded::Closed
+                },
+            );
+            finished.send(()).expect("completion");
+        });
+        let _client =
+            crate::client::Client::connect(&format!("ws://{address}"), "fixture").expect("handshake");
+        let reply = event
+            .recv_timeout(Duration::from_secs(90))
+            .expect("event hang guard");
+        completion
+            .recv_timeout(Duration::from_secs(90))
+            .expect("completion hang guard");
+        served.join().expect("server");
+        assert!(
+            take_connection(&reply).is_none(),
+            "refused event must release its identity"
+        );
+    }
 
     #[test]
     fn ordinary_notifications_release_their_reply_without_a_dispatcher() {
@@ -1729,6 +2470,80 @@ mod tests {
         drop(server);
     }
 
+    /// A scoped caller ends a blocked app only while the project and its token still allow it: a
+    /// project without `play`, or a token revoked during the wait, leaves the process alone.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_scoped_fast_quit_ends_the_process_only_while_it_is_allowed() {
+        let children = ["allowed", "read_only", "revoked"].map(|case| {
+            let child = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args([
+                    "--exact",
+                    "server::tests::scoped_fast_quit_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env("REGIA_SCOPED_FAST_QUIT_CHILD", case)
+                .spawn()
+                .expect("child");
+            (case, child)
+        });
+        let codes = children.map(|(case, mut child)| (case, child.wait().expect("child ends").code()));
+        assert_eq!(
+            codes,
+            [("allowed", Some(5)), ("read_only", Some(0)), ("revoked", Some(0))]
+        );
+    }
+
+    /// The child of [`a_scoped_fast_quit_ends_the_process_only_while_it_is_allowed`]: the host polls
+    /// its scoped inbox once, then stops, and a tool with `play` asks for the fast quit.
+    #[test]
+    #[ignore = "run by its parent test, with its environment"]
+    fn scoped_fast_quit_child() {
+        let Ok(case) = std::env::var("REGIA_SCOPED_FAST_QUIT_CHILD") else {
+            return;
+        };
+        let tokens = ToolTokens::default();
+        let (token, scope) = tokens.issue(ToolScope::new(
+            "driver",
+            [crate::schema::Permission::Read, crate::schema::Permission::Play],
+            vec!["quit.request".into()],
+        ));
+        let server = start_scoped(tokens.clone(), None).expect("scoped server starts");
+        let mut world = regia_ecs::prelude::World::new();
+        world.insert_resource(crate::AgentPermissions {
+            config: crate::AgentConfig {
+                read_only: case == "read_only",
+                ..crate::AgentConfig::default()
+            },
+            source: None,
+        });
+        world.insert_resource(crate::scope::ScopedInbox {
+            inbox: server.inbox.clone(),
+            tokens: tokens.clone(),
+        });
+        crate::dispatch::process_scoped_requests(&mut world);
+        let url = format!("ws://{}", server.addr);
+        let client = std::thread::spawn(move || {
+            let mut client = crate::client::Client::connect(&url, &token).expect("connects");
+            client.call(
+                "quit.request",
+                serde_json::json!({ "mode": "fast", "timeout_ms": 50 }),
+            )
+        });
+        if case == "revoked" {
+            while server.inbox.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(tokens.revoke(scope.id));
+        }
+        assert!(client.join().expect("client").is_err(), "nothing answers");
+        // Longer than the exit watchdog's grace.
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+
     /// Once the app thread has claimed `quit.request { mode: "fast" }` from the inbox (the same
     /// `take_gone` boundary `dispatch::skip_abandoned` uses), a connection timeout must not arm
     /// the 250 ms exit watchdog and cut the app's fast-exit flush short.
@@ -1802,7 +2617,7 @@ mod tests {
     /// The local transport (Unix domain socket / Windows named pipe) is preferred by
     /// `Client::connect_project`: an unanswered fast quit over it must also answer `F0006` and
     /// end the process with exit code 5.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
     #[test]
     fn an_unanswered_fast_quit_over_local_transport_ends_the_process() {
         let status = std::process::Command::new(std::env::current_exe().expect("exe"))
@@ -1826,7 +2641,7 @@ mod tests {
 
     /// The child of [`an_unanswered_fast_quit_over_local_transport_ends_the_process`]: a local
     /// transport server whose inbox nothing drains gets `quit.request { mode: "fast" }`.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
     #[test]
     #[ignore = "run by its parent test, with its environment"]
     fn unanswered_fast_quit_local_child() {
@@ -1965,6 +2780,79 @@ mod tests {
     }
 
     #[test]
+    fn lowering_a_lan_seat_rebinds_loopback_and_closes_existing_connections() {
+        for (next, external) in [
+            (crate::seat::Seat::Assist, false),
+            (crate::seat::Seat::Off, false),
+            (crate::seat::Seat::Assist, true),
+            (crate::seat::Seat::Off, true),
+        ] {
+            let root = regia_test_utils::unique_temp_dir("seat-lan-rebind");
+            std::fs::write(root.join("Regia.toml"), "[agent]\nseat='drive'\n").expect("manifest");
+            let server = serve_listener(
+                TcpListener::bind("0.0.0.0:0").expect("LAN binding"),
+                "tok".into(),
+                Some("127.0.0.1".parse().expect("host")),
+                ListenerRules::new(TransportLimits::default(), false),
+                None,
+            )
+            .expect("server");
+            let mut client =
+                crate::client::Client::connect(&format!("ws://127.0.0.1:{}", server.addr.port()), "tok")
+                    .expect("old LAN connection");
+            let mut world = regia_ecs::prelude::World::new();
+            world.insert_resource(crate::AgentSettings {
+                project_dir: Some(root.clone()),
+            });
+            world.insert_resource(server.binding.clone());
+            let dir = crate::endpoint::agent_dir(&root);
+            crate::endpoint::prepare_dir(&dir).expect("agent dir");
+            let endpoint = crate::protocol::Endpoint {
+                url: format!("ws://{}", server.addr),
+                pid: std::process::id(),
+                protocol: crate::protocol::PROTOCOL_VERSION.into(),
+                token_file: dir.join("token").display().to_string(),
+                app: "seat-test".into(),
+            };
+            crate::endpoint::write(&dir, &endpoint, "tok").expect("advertise");
+            world.insert_resource(crate::AgentEndpoint {
+                dir: dir.clone(),
+                url: endpoint.url,
+            });
+            assert_eq!(crate::seat::current(&mut world), crate::seat::Seat::Drive);
+            if external {
+                crate::seat::write(&root, next).expect("external change");
+                crate::seat::refresh_network(&mut world);
+                assert_eq!(world.resource::<crate::seat::ProjectSeat>().seat, next);
+            } else {
+                crate::seat::set_owner(&mut world, next).expect("lower seat");
+            }
+            let address = server.binding.address();
+            assert!(address.ip().is_loopback(), "{address}");
+            let (advertised, token) = crate::endpoint::read(&dir).expect("updated endpoint");
+            assert_eq!(advertised.url, format!("ws://{address}"));
+            assert_eq!(advertised.pid, std::process::id());
+            assert_eq!(advertised.app, "seat-test");
+            assert_eq!(token, "tok", "rebind preserves the credential");
+            assert_eq!(
+                world.resource::<crate::AgentEndpoint>().url,
+                format!("ws://{address}")
+            );
+            assert!(
+                TcpStream::connect((std::net::Ipv4Addr::new(127, 0, 0, 2), server.addr.port())).is_err(),
+                "the wildcard binding must be gone"
+            );
+            assert!(
+                client.call("agent.hello", serde_json::json!({})).is_err(),
+                "existing LAN clients must close"
+            );
+            let _loopback =
+                crate::client::Client::connect(&format!("ws://{address}"), "tok").expect("loopback retained");
+            std::fs::remove_dir_all(root).expect("cleanup");
+        }
+    }
+
+    #[test]
     fn the_lan_listener_serves_only_its_dev_host() {
         use tungstenite::client::IntoClientRequest;
         // The dev host is this machine's loopback: the connection is served.
@@ -1973,7 +2861,8 @@ mod tests {
             listener,
             "secret".into(),
             Some("127.0.0.1".parse().expect("ip")),
-            true,
+            ListenerRules::new(TransportLimits::default(), true),
+            None,
         )
         .expect("serves");
         let mut socket = raw_connect(&format!("ws://{}/", server.addr), "secret");
@@ -1996,7 +2885,8 @@ mod tests {
             listener,
             "secret".into(),
             Some("192.168.77.77".parse().expect("ip")),
-            true,
+            ListenerRules::new(TransportLimits::default(), true),
+            None,
         )
         .expect("serves");
         let mut request = format!("ws://{}/", server.addr)
@@ -2103,17 +2993,44 @@ mod tests {
         let (server, _) = listener.accept().expect("accept");
         client.write_all(b"GET / HTTP/1.1\r\n").expect("bytes");
         let mut buf = [0_u8; 4];
-        let mut stream = DeadlineStream {
-            stream: server.try_clone().expect("clone"),
-            deadline: Some(std::time::Instant::now()),
-        };
+        let mut stream = DeadlineStream::new(server.try_clone().expect("clone"), Duration::ZERO);
         assert_eq!(
             stream.read(&mut buf).map_err(|e| e.kind()),
             Err(std::io::ErrorKind::TimedOut)
         );
         // Cleared after authentication: the same socket reads the same bytes.
-        stream.deadline = None;
+        stream.end_handshake().expect("cleared");
         assert_eq!(stream.read(&mut buf).expect("reads"), 4);
+    }
+
+    /// The byte cap counts every read of the handshake, and ends with it.
+    #[test]
+    fn a_handshake_past_its_byte_cap_is_refused() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let mut client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        let sender = std::thread::spawn(move || {
+            // The reader stops at the cap, so the rest may be refused.
+            let _ = client.write_all(&vec![b'a'; MAX_HANDSHAKE_READ + 4096]);
+            client
+        });
+        let mut stream = DeadlineStream::new(server, Duration::from_secs(120));
+        let mut buf = vec![0_u8; 64 * 1024];
+        let mut read = 0;
+        let error = loop {
+            match stream.read(&mut buf) {
+                Ok(0) => panic!("the stream ended after {read} bytes without a refusal"),
+                Ok(n) => read += n,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert_eq!(read, MAX_HANDSHAKE_READ);
+        stream.end_handshake().expect("cleared");
+        assert!(stream.read(&mut buf).expect("reads on") > 0);
+        drop(stream);
+        let _ = sender.join();
     }
 
     use serde_json::json;
@@ -2405,6 +3322,29 @@ mod tests {
         }
     }
 
+    /// A request nested past the budget is refused before the parse: with a parse budget of nothing
+    /// the refusal is still about the nesting. One level less is parsed.
+    #[test]
+    fn a_request_nested_past_the_budget_is_refused_before_the_parse() {
+        // The envelope is one level of its own.
+        let request = |depth: usize| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"x","params":{}{}}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        let deep = request(json_depth::MAX_JSON_DEPTH);
+        let refused = *parse_request_within(&deep, 0).expect_err("too deep");
+        assert_eq!(refused.id, Value::Null);
+        let error = refused.error.expect("an error");
+        assert_eq!(error.code, protocol::PARSE_ERROR);
+        let data = error.data.expect("data");
+        assert_eq!(data["error_code"], json_depth::JSON_TOO_DEEP);
+        assert_eq!(data["code"], "F0005");
+        assert!(parse_request(&request(json_depth::MAX_JSON_DEPTH - 1)).is_ok());
+    }
+
     /// A request whose parse would pass the budget answers `request_too_large` (INVALID_REQUEST,
     /// null id) instead of being built (audit review M2, ADR-2306); one byte of budget more than it
     /// needs parses it.
@@ -2649,6 +3589,57 @@ mod tests {
             serde_json::json!("world")
         );
         world.join().expect("world");
+    }
+
+    /// A project's own credential reads the board like any other caller: the app thread cannot
+    /// dispatch the poll while it is inside the step. A run grant is scoped by dispatch, so its poll
+    /// waits for the app.
+    #[test]
+    fn the_board_answers_the_project_credential_and_not_a_run_grant() {
+        let project = regia_test_utils::unique_drive_project("board-project-credential");
+        let grants = crate::automation::AutomationTokens::new(project.clone());
+        grants.issue_device_launch("grant".into());
+        let server = start_project_grants(
+            "secret".into(),
+            0,
+            None,
+            ListenerRules::new(TransportLimits::default(), false),
+            project.join(".regia"),
+            grants,
+        )
+        .expect("server");
+        server.progress.enter(
+            4,
+            serde_json::json!({ "job": 4, "status": "running", "frame": 0 }),
+            &[],
+            true,
+        );
+        let url = format!("ws://{}/", server.addr);
+        let mut socket = raw_connect(&url, "secret");
+        let response = send_text(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":9,"method":"render.out_progress","params":{"job":4}}"#,
+        );
+        let result = response.result.expect("answered from the board");
+        assert_eq!(result["app_busy"], serde_json::json!(true), "{result}");
+        let before = crate::render_out::cancel_notes();
+        let response = send_text(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":10,"method":"render.out_cancel","params":{"timeout_ms":1}}"#,
+        );
+        assert!(response.error.is_some(), "the app never dispatched the cancel");
+        assert!(
+            crate::render_out::cancel_notes() > before,
+            "the stalled step is woken"
+        );
+        let mut socket = raw_connect(&url, "grant");
+        let response = send_text(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":11,"method":"render.out_progress","params":{"job":4,"timeout_ms":1}}"#,
+        );
+        let error = response.error.expect("not answered from the board");
+        assert_eq!(error.data.expect("data")["code"], serde_json::json!("F0006"));
+        std::fs::remove_dir_all(project).ok();
     }
 
     #[test]

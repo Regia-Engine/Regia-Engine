@@ -8,7 +8,10 @@
 //! the documented lowercase codes, a real run off a Mac is refused, the script never notarizes or signs with
 //! an identity, and it holds no secret and no absolute owner path.
 
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Output};
 
 fn repo() -> PathBuf {
@@ -19,6 +22,7 @@ fn script() -> PathBuf {
     repo().join("scripts/clean-machine-macos-agent.sh")
 }
 
+#[cfg(unix)]
 fn run(args: &[&str]) -> Output {
     Command::new("sh")
         .arg(script())
@@ -27,6 +31,7 @@ fn run(args: &[&str]) -> Output {
         .expect("sh runs the script")
 }
 
+#[cfg(unix)]
 fn text(out: &Output) -> String {
     format!(
         "{}{}",
@@ -36,6 +41,7 @@ fn text(out: &Output) -> String {
 }
 
 /// The plan of a dry run for a clean Mac user, reading `book`.
+#[cfg(unix)]
 fn mac_plan(book: &Path) -> Output {
     run(&[
         "--dry-run",
@@ -49,6 +55,7 @@ fn mac_plan(book: &Path) -> Output {
 }
 
 /// Copies the two book pages the script reads into a temporary book folder.
+#[cfg(unix)]
 fn copy_book(tag: &str) -> PathBuf {
     let dir = regia_test_utils::unique_temp_dir(tag);
     for page in ["start/install.md", "getting-started.md"] {
@@ -59,6 +66,8 @@ fn copy_book(tag: &str) -> PathBuf {
     dir
 }
 
+/// Requires a POSIX `sh` to syntax-check `scripts/clean-machine-macos-agent.sh`.
+#[cfg(unix)]
 #[test]
 fn the_script_parses() {
     assert!(
@@ -76,6 +85,8 @@ fn the_script_parses() {
     );
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-macos-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn the_dry_run_plan_runs_the_book_commands_in_order() {
     let out = mac_plan(&repo().join("book"));
@@ -117,6 +128,8 @@ fn the_dry_run_plan_runs_the_book_commands_in_order() {
     }
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-macos-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn the_profile_option_reaches_the_package_call() {
     let out = run(&[
@@ -138,6 +151,8 @@ fn the_profile_option_reaches_the_package_call() {
     );
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-macos-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn the_plan_follows_the_book_not_a_copy_in_the_script() {
     let book = copy_book("clean_machine_macos_book_edit");
@@ -157,6 +172,8 @@ fn the_plan_follows_the_book_not_a_copy_in_the_script() {
     let _ = std::fs::remove_dir_all(&book);
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-macos-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn a_missing_book_fence_is_refused_with_its_code() {
     for tag in ["sh,clean-machine=macos-tools", "sh,clean-machine=macos-doctor"] {
@@ -177,6 +194,8 @@ fn a_missing_book_fence_is_refused_with_its_code() {
     }
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-macos-agent.sh`.
+#[cfg(unix)]
 #[test]
 fn usage_errors_use_lowercase_codes() {
     let none = run(&[]);
@@ -227,6 +246,8 @@ fn usage_errors_use_lowercase_codes() {
     assert!(text(&bad_name).contains("clean_machine_usage"));
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-macos-agent.sh`.
+#[cfg(unix)]
 #[test]
 fn a_real_run_off_an_apple_silicon_mac_is_refused_before_anything_runs() {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {

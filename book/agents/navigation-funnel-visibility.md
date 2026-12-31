@@ -8,7 +8,7 @@ The bounded recipe is:
 
 ```sh
 cargo test -p regia_nav --test funnel_visibility_oracle
-cargo test -p regia_agent --lib nav::tests::
+cargo test -p regia_agent_play -p regia_agent_sim --lib nav::tests::
 cargo test -p regia_agent --lib coverage_calls::every_dispatched_method_is_called
 ```
 

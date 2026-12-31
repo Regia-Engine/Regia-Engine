@@ -69,6 +69,13 @@ impl SubAssetIds {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ACTIVE: RefCell<Vec<Rc<SubAssetIds>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -270,7 +277,7 @@ fn remap(old: &SubAssetEntry, new: &SubAssetEntry, rule: MatchRule) -> Remap {
 /// out), or `None` when there is no readable cooked file.
 #[must_use]
 pub fn cooked_fingerprint(cache_dir: &Path, id: AssetId) -> Option<[u8; 32]> {
-    let bytes = std::fs::read(cache_dir.join(cooked_file_name(id))).ok()?;
+    let bytes = regia_asset::cook_set::read(&cache_dir.join(cooked_file_name(id))).ok()?;
     let (_, payload) = regia_asset::decode_cooked_file(&bytes).ok()?;
     Some(*blake3::hash(payload).as_bytes())
 }
@@ -526,7 +533,7 @@ pub(crate) fn with_stable_sub_ids<T, E>(
         };
         for r in &plan.remapped {
             if r.derived != r.id {
-                let _ = std::fs::remove_file(cache_dir.join(cooked_file_name(r.derived)));
+                let _ = regia_asset::cook_set::remove(&cache_dir.join(cooked_file_name(r.derived)));
             }
         }
         second
@@ -547,6 +554,13 @@ pub(crate) fn with_stable_sub_ids<T, E>(
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PENDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 

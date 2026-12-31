@@ -56,18 +56,19 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use regia_ecs::prelude::*;
+use regia_scene::transform::Transform;
 
 use super::{
-    ApplyOutcome, ClientReplication, ENTRY_DELTA, ENTRY_FULL, ENTRY_REMOVED, ErasedComp, LevelIndex,
-    NetEvents, NetOutOfScope, NetSpawned, NetTransform, NetTransformMode, NetUnbound, QTransform,
-    ReplicationRegistry, SpawnKind, StateVersion, TransformReplication, create_copy, note_transform,
-    proxy_state, read_net_id, read_u128, record_refs, set_owned, set_parent, skip_bits, transform_mode_from,
-    write_transform,
+    ApplyOutcome, ClientReplication, CopyCore, ENTRY_DELTA, ENTRY_FULL, ENTRY_REMOVED, ErasedComp,
+    LevelIndex, NetChanged, NetChangedEvents, NetEvents, NetOutOfScope, NetSpawned, NetSteady, NetTeleported,
+    NetTransform, NetTransformMode, NetUnbound, NetVelocity, NotifyWhen, QTransform, ReplicationRegistry,
+    SpawnKind, StateVersion, TransformReplication, create_copy, note_transform, proxy_state, read_net_id,
+    read_u128, set_owned, set_parent, skip_bits, spawn_bare_copy, transform_mode_from, write_transform,
 };
-use crate::bits::{BitReader, BitWriter, DecodeError, varint_bits};
-use crate::codec::CodecContext;
+use crate::bits::{BitReader, BitWriter, DecodeError, bits_eq, varint_bits};
+use crate::codec::{CodecContext, ReplicateCodec};
 use crate::message::Channel;
-use crate::model::{NetId, NetTick};
+use crate::model::{NetId, NetRole, NetTick};
 use crate::runtime::NetEntities;
 
 /// Sent packets the server remembers per connection, and the reach of an acknowledgment.
@@ -150,6 +151,11 @@ const ACK_WORDS: usize = STATE_PACKET_LOG / 64;
 const MAX_SPARE_WRITERS: usize = 512;
 /// Larger writers are not kept: an oversize record's buffer should not stay around.
 const MAX_SPARE_WRITER_BITS: usize = 2048;
+/// Emptied per-frame record lists a connection keeps for its next frames: a send fills one list
+/// per frame, a few frames per tick.
+const MAX_SPARE_LISTS: usize = 16;
+/// Larger lists are not kept: a frame of many tiny records should not pin its list's memory.
+const MAX_SPARE_LIST_RECORDS: usize = 1024;
 
 /// How one connection receives state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -197,6 +203,16 @@ pub struct StateCounters {
     /// Far-tier updates sent as far records (kind 3: the coarse position instead of the transform
     /// fields, spec 120 § 8.3, ADR-10124).
     pub far_records: u64,
+    /// Tick frames whose removals went as runs (`TICK_RUNS`, ADR-16163).
+    pub removal_frames: u64,
+    /// Runs those frames carried.
+    pub removal_runs: u64,
+    /// Ids those runs named.
+    pub removal_ids: u64,
+    /// Spawn records sent as references to their frame's spawn template (ADR-16196).
+    pub template_spawns: u64,
+    /// Bits those references saved against the full spawn records.
+    pub template_bits_saved: u64,
 }
 
 /// One record in a sent packet: what an acknowledgment makes the baseline.
@@ -221,38 +237,191 @@ struct SentPacket {
     records: Vec<SentRecord>,
 }
 
+/// A record's fields: encoded for this connection alone, or an update record that connections
+/// with the same copy share, read in place while their commits run (no per-connection copy).
+#[derive(Debug, Clone)]
+pub(super) enum RecordFields<'s> {
+    /// Encoded for this connection; its writer goes back to the spare writers once packed.
+    Owned(BitWriter),
+    /// A shared record's bits.
+    Shared(&'s BitWriter),
+}
+
+impl RecordFields<'_> {
+    /// The bits.
+    pub(super) fn bits(&self) -> &BitWriter {
+        match self {
+            Self::Owned(w) => w,
+            Self::Shared(w) => w,
+        }
+    }
+
+    /// Bits of the fields.
+    pub(super) fn bit_len(&self) -> usize {
+        self.bits().bit_len()
+    }
+}
+
+impl From<BitWriter> for RecordFields<'_> {
+    fn from(w: BitWriter) -> Self {
+        Self::Owned(w)
+    }
+}
+
 /// An encoded record waiting for its packet.
 #[derive(Debug, Clone)]
-pub(super) struct OutRecord {
+pub(super) struct OutRecord<'s> {
     pub(super) sent: SentRecord,
     pub(super) kind: u64,
     /// `version_ago`, and `base_ago` for an update (the layout is at the top of this file).
     pub(super) version_ago: u64,
     pub(super) base_ago: Option<u64>,
-    pub(super) fields: BitWriter,
+    pub(super) fields: RecordFields<'s>,
+    /// Where a state-frame spawn record's fields split around the transform, so the frame packer
+    /// can send it as a reference to the frame's spawn template (ADR-16196). `None` for every
+    /// other record.
+    pub(super) shape: Option<SpawnShape>,
 }
 
-impl OutRecord {
-    /// Bits of the record's body.
-    fn body_bits(&self) -> usize {
-        2 + ago_bits(self.version_ago) + self.base_ago.map_or(0, ago_bits) + self.fields.bit_len()
+/// The spawn-kind code of a spawn record that refers to the frame's spawn template (protocol 5,
+/// ADR-16196). The spawn kind, parent, ownership bits and transform mode are the template's; the
+/// record carries its own transform fields (the transform as a delta against the template's when
+/// both have one) and either one bit saying its component entries are the template's or its own
+/// entries:
+///
+/// ```text
+/// ref := 3 u2 | [present u1 | [teleport u1 | steady u1 | delta-or-abs]]   (mode != None)
+///      | same_entries u1 | [entries]
+/// ```
+pub(crate) const SPAWN_FROM_TEMPLATE: u64 = 3;
+
+/// The protocol version that brought spawn template references (ADR-16196).
+pub const SPAWN_TEMPLATE_PROTOCOL: u32 = 5;
+
+/// Where a full state-frame spawn record's fields split (no id), and the transform it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SpawnShape {
+    /// End of the part a reference takes from the template: spawn kind, parent, ownership bits
+    /// and the two transform mode bits.
+    pub(super) head_end: u32,
+    /// Bits after `head_end` before the transform record: the present bit, and the teleport and
+    /// steady bits when the transform is present (0 under transform mode `None`).
+    pub(super) flag_bits: u8,
+    /// Start of the component entries (the entry count).
+    pub(super) entries_at: u32,
+    /// The transform the record carries (`None`: absent, or transform mode `None`).
+    pub(super) q: Option<QTransform>,
+}
+
+/// The frame's current spawn template while the packer fills one frame.
+struct FrameTemplate<'s> {
+    fields: RecordFields<'s>,
+    shape: SpawnShape,
+}
+
+impl FrameTemplate<'_> {
+    /// A record whose fields begin with the template's head can go as a reference to it. The
+    /// client codes the reference's transform as a delta whenever the template has one, so a
+    /// transform the delta cannot carry (another mode in the integers) goes in full.
+    fn matches(&self, fields: &BitWriter, shape: &SpawnShape) -> bool {
+        let head = shape.head_end as usize;
+        let delta_ok = match (&shape.q, &self.shape.q) {
+            (Some(q), Some(base)) => q.can_delta(base),
+            _ => true,
+        };
+        delta_ok
+            && head == self.shape.head_end as usize
+            && bits_eq(self.fields.bits().as_bytes(), 0, fields.as_bytes(), 0, head)
+    }
+
+    /// The record's component entries equal the template's.
+    fn same_entries(&self, fields: &BitWriter, shape: &SpawnShape) -> bool {
+        let tail_a = self.fields.bit_len() - self.shape.entries_at as usize;
+        let tail_b = fields.bit_len() - shape.entries_at as usize;
+        tail_a == tail_b
+            && bits_eq(
+                self.fields.bits().as_bytes(),
+                self.shape.entries_at as usize,
+                fields.as_bytes(),
+                shape.entries_at as usize,
+                tail_a,
+            )
+    }
+
+    /// The reference's field bits, the transform bits within them (including flags), and
+    /// whether the reference takes its entries from the template.
+    fn ref_bits(&self, fields: &BitWriter, shape: &SpawnShape) -> (usize, usize, bool) {
+        let same = self.same_entries(fields, shape);
+        let transform = match (&shape.q, &self.shape.q) {
+            (Some(q), Some(base)) => q.delta_bits(base, 0),
+            (Some(q), None) => q.abs_bits(),
+            (None, _) => 0,
+        };
+        let entries = if same {
+            0
+        } else {
+            fields.bit_len() - shape.entries_at as usize
+        };
+        let transform_bits = usize::from(shape.flag_bits) + transform;
+        (2 + transform_bits + 1 + entries, transform_bits, same)
+    }
+
+    /// Writes the reference form of a record that [`Self::matches`] the template; `same_entries`
+    /// is what [`Self::ref_bits`] returned for it.
+    fn write_ref(&self, fields: &BitWriter, shape: &SpawnShape, same_entries: bool, w: &mut BitWriter) {
+        w.write_bits(SPAWN_FROM_TEMPLATE, 2);
+        w.append_range(
+            fields.as_bytes(),
+            shape.head_end as usize,
+            usize::from(shape.flag_bits),
+        );
+        if let Some(q) = &shape.q {
+            // `matches` checked that a delta can carry it; ticks 0: no velocity prediction
+            // between two spawns of one frame.
+            match &self.shape.q {
+                Some(base) => q.write_delta(base, 0, w),
+                None => q.write_abs(w),
+            }
+        }
+        w.write_bool(same_entries);
+        if !same_entries {
+            let at = shape.entries_at as usize;
+            w.append_range(fields.as_bytes(), at, fields.bit_len() - at);
+        }
+    }
+}
+
+impl OutRecord<'_> {
+    /// Bits of the record's body when its fields take `field_bits`.
+    fn body_bits(&self, field_bits: usize) -> usize {
+        2 + ago_bits(self.version_ago) + self.base_ago.map_or(0, ago_bits) + field_bits
     }
 
     /// Bits of the whole record.
     pub(super) fn bits(&self) -> usize {
-        let body = self.body_bits();
+        self.bits_with(self.fields.bit_len())
+    }
+
+    /// Bits of the whole record when its fields take `field_bits`.
+    fn bits_with(&self, field_bits: usize) -> usize {
+        let body = self.body_bits(field_bits);
         varint_bits(u64::from(self.sent.id.0)) + varint_bits(body as u64) + body
     }
 
-    fn write_to(&self, w: &mut BitWriter) {
+    /// Writes everything before the fields, for fields of `field_bits`.
+    fn write_head(&self, field_bits: usize, w: &mut BitWriter) {
         w.write_varint(u64::from(self.sent.id.0));
-        w.write_varint(self.body_bits() as u64);
+        w.write_varint(self.body_bits(field_bits) as u64);
         w.write_bits(self.kind, 2);
         write_ago(w, self.version_ago);
         if let Some(ago) = self.base_ago {
             write_ago(w, ago);
         }
-        w.append(&self.fields);
+    }
+
+    fn write_to(&self, w: &mut BitWriter) {
+        self.write_head(self.fields.bit_len(), w);
+        w.append(self.fields.bits());
     }
 }
 
@@ -396,6 +565,9 @@ pub struct StateLink {
     pub(super) send_allowance: Option<u32>,
     next_seq: u32,
     log: VecDeque<SentPacket>,
+    /// Emptied record lists of acknowledged or forgotten frames, reused for the next frames'
+    /// lists (at most [`MAX_SPARE_LISTS`]).
+    spare_lists: Vec<Vec<SentRecord>>,
     newest_acked: Option<u32>,
     /// The sequence of the record larger than a packet that is on its way.
     oversize: Option<u32>,
@@ -409,9 +581,41 @@ pub struct StateLink {
     acked_ticks: VecDeque<u32>,
     /// Counters.
     pub counters: StateCounters,
+    /// The client's acknowledgment named protocol [`REMOVAL_RUNS_PROTOCOL`] or newer: removals go
+    /// as runs of consecutive ids (`TICK_RUNS` frames, ADR-16163).
+    pub(crate) removal_runs: bool,
+    /// The host fixed the removal form for this connection (`ServerReplication::set_removal_runs`):
+    /// acknowledgments no longer change it.
+    pub(crate) removal_runs_fixed: bool,
+    /// The host offers templates and the client's acknowledgment named protocol
+    /// [`SPAWN_TEMPLATE_PROTOCOL`] or newer: a spawn record that repeats the frame's template
+    /// outside the transform goes as a reference to it (ADR-16196).
+    pub(crate) spawn_templates: bool,
+    /// The host offers templates to clients that speak protocol 5
+    /// (`ServerReplication::set_offer_spawn_templates`), read at each acknowledgment.
+    pub(crate) spawn_templates_offered: bool,
+    /// The host fixed the spawn form for this connection (`ServerReplication::set_spawn_templates`):
+    /// acknowledgments no longer change it.
+    pub(crate) spawn_templates_fixed: bool,
 }
 
+/// The protocol version that brought the compact removal record (ADR-16163).
+pub const REMOVAL_RUNS_PROTOCOL: u32 = 5;
+
 impl StateLink {
+    /// Removals to this connection go as runs of consecutive ids (ADR-16163): its client
+    /// acknowledged with protocol [`REMOVAL_RUNS_PROTOCOL`] or newer.
+    pub fn removal_runs(&self) -> bool {
+        self.removal_runs
+    }
+
+    /// Spawn records to this connection may go as references to their frame's spawn template
+    /// (ADR-16196): the host offers them and its client acknowledged with protocol
+    /// [`SPAWN_TEMPLATE_PROTOCOL`] or newer, or the host fixed them on.
+    pub fn spawn_templates(&self) -> bool {
+        self.spawn_templates
+    }
+
     /// Sent frames the server remembers for this connection now (at most [`MAX_STATE_PACKET_LOG`]).
     pub fn log_frames(&self) -> usize {
         self.log.len()
@@ -598,22 +802,55 @@ impl StateLink {
                     || self.log.len() > MAX_STATE_PACKET_LOG
             })
         {
-            if self.log.pop_front().is_some_and(|p| !p.acked) {
-                self.counters.packets_lost += 1;
+            if let Some(p) = self.log.pop_front() {
+                if !p.acked {
+                    self.counters.packets_lost += 1;
+                }
+                self.keep_list(p.records);
             }
         }
+    }
+
+    /// Keeps an emptied record list for a later frame when the pool has room and the list is not
+    /// oversized.
+    fn keep_list(&mut self, mut list: Vec<SentRecord>) {
+        if list.capacity() > 0
+            && list.capacity() <= MAX_SPARE_LIST_RECORDS
+            && self.spare_lists.len() < MAX_SPARE_LISTS
+        {
+            list.clear();
+            self.spare_lists.push(list);
+        }
+    }
+
+    /// An empty record list, from the pool when one is kept.
+    fn spare_list(&mut self) -> Vec<SentRecord> {
+        self.spare_lists.pop().unwrap_or_default()
+    }
+
+    /// Packs state frames without collecting spawn costs.
+    pub(super) fn assemble(
+        &mut self,
+        tick: NetTick,
+        records: Vec<OutRecord<'_>>,
+        mtu: u32,
+        spare: &mut Vec<BitWriter>,
+    ) -> (Vec<StatePacket>, Vec<(u32, u32)>) {
+        self.assemble_with_charges(tick, records, mtu, spare, &mut [])
     }
 
     /// Packs records in order into frames of at most `mtu` bytes (always at least one frame: the
     /// tick is the client's clock and carries the acknowledgment on). A record larger than a frame
     /// goes alone on the reliable channel. Returns the frames and `(slot, seq)` per record; the
-    /// records' field writers go back to `spare`.
-    pub(super) fn assemble(
+    /// records' field writers go back to `spare`. While profiling, `spawn_charges` covers the
+    /// leading spawn records and takes their final costs.
+    pub(super) fn assemble_with_charges(
         &mut self,
         tick: NetTick,
-        records: Vec<OutRecord>,
+        records: Vec<OutRecord<'_>>,
         mtu: u32,
         spare: &mut Vec<BitWriter>,
+        spawn_charges: &mut [super::SpawnCharge<'_>],
     ) -> (Vec<StatePacket>, Vec<(u32, u32)>) {
         if mtu < MIN_STATE_MTU_BYTES {
             // A setting applied in code can still be below the floor (`from_ron` refuses it).
@@ -635,6 +872,10 @@ impl StateLink {
         let mut body = BitWriter::with_capacity(payload);
         let mut sent: Vec<SentRecord> = Vec::with_capacity(records.len());
         let entropy = self.entropy == crate::entropy::EntropyMode::Range;
+        // The frame's spawn template (ADR-16196): the latest spawn record written in full into the
+        // frame being filled. A frame stands alone, so each flush forgets it.
+        let templates = self.spawn_templates;
+        let mut template: Option<FrameTemplate> = None;
         let flush = |link: &mut Self,
                      body: &mut BitWriter,
                      sent: &mut Vec<SentRecord>,
@@ -687,15 +928,19 @@ impl StateLink {
             }
             body.clear();
             placed.extend(sent.iter().map(|r| (r.slot, seq)));
-            link.remember(seq, tick, std::mem::take(sent));
+            // The frame keeps the filled list; the next frame fills a reused one rather than
+            // regrowing a new list record by record.
+            let next = link.spare_list();
+            link.remember(seq, tick, std::mem::replace(sent, next));
             frames.push(StatePacket {
                 channel,
                 bytes: w.finish(),
             });
             seq
         };
-        for mut rec in records {
-            let bytes = rec.bits().div_ceil(8);
+        for (index, rec) in records.into_iter().enumerate() {
+            let full_bits = rec.bits();
+            let bytes = full_bits.div_ceil(8);
             if bytes > payload {
                 // Alone, on the reliable channel: the transport fragments it.
                 let mut one = BitWriter::with_capacity(bytes);
@@ -709,9 +954,34 @@ impl StateLink {
                     Channel::ReliableOrdered,
                     &mut frames,
                 );
+                self.keep_list(list);
                 self.oversize = Some(seq);
                 self.counters.oversize_records += 1;
                 continue;
+            }
+            let shape = rec.shape.filter(|_| templates);
+            if let (Some(shape), Some(t)) = (shape.as_ref(), template.as_ref())
+                && t.matches(rec.fields.bits(), shape)
+            {
+                // Sized first (the header carries the body length), then written straight into
+                // the frame.
+                let (field_bits, transform_bits, same) = t.ref_bits(rec.fields.bits(), shape);
+                let ref_bits = rec.bits_with(field_bits);
+                if ref_bits < full_bits && body.bit_len().div_ceil(8) + ref_bits.div_ceil(8) <= payload {
+                    let at = body.bit_len();
+                    rec.write_head(field_bits, &mut body);
+                    t.write_ref(rec.fields.bits(), shape, same, &mut body);
+                    debug_assert_eq!(body.bit_len() - at, ref_bits, "the reference's counted size");
+                    self.counters.template_spawns += 1;
+                    self.counters.template_bits_saved += (full_bits - ref_bits) as u64;
+                    if let Some(charge) = spawn_charges.get_mut(index) {
+                        debug_assert_eq!(charge.id, rec.sent.id);
+                        charge.use_reference(ref_bits, transform_bits, same);
+                    }
+                    recycle(spare, rec.fields);
+                    sent.push(rec.sent);
+                    continue;
+                }
             }
             if body.bit_len().div_ceil(8) + bytes > payload {
                 flush(
@@ -722,14 +992,31 @@ impl StateLink {
                     Channel::Unreliable,
                     &mut frames,
                 );
+                template = None;
             }
             rec.write_to(&mut body);
-            if spare.len() < MAX_SPARE_WRITERS && rec.fields.bit_len() <= MAX_SPARE_WRITER_BITS {
-                let mut fields = std::mem::take(&mut rec.fields);
-                fields.clear();
-                spare.push(fields);
+            if let Some(shape) = shape {
+                // The client takes every spawn record written in full as the frame's template.
+                let old = template.replace(FrameTemplate {
+                    fields: rec.fields,
+                    shape,
+                });
+                if let Some(old) = old {
+                    recycle(spare, old.fields);
+                }
+            } else {
+                if templates && (rec.kind == KIND_SPAWN || rec.kind == KIND_REPEAT) {
+                    // The client takes this record as the template too; nothing may refer to it.
+                    if let Some(old) = template.take() {
+                        recycle(spare, old.fields);
+                    }
+                }
+                recycle(spare, rec.fields);
             }
             sent.push(rec.sent);
+        }
+        if let Some(t) = template.take() {
+            recycle(spare, t.fields);
         }
         if !sent.is_empty() || frames.is_empty() {
             flush(
@@ -741,7 +1028,20 @@ impl StateLink {
                 &mut frames,
             );
         }
+        self.keep_list(sent);
         (frames, placed)
+    }
+}
+
+/// Returns a record's own field writer to the spare pool when it is small enough to keep; a
+/// shared record's bits belong to the commit that encoded them.
+fn recycle(spare: &mut Vec<BitWriter>, fields: RecordFields<'_>) {
+    if let RecordFields::Owned(mut f) = fields
+        && spare.len() < MAX_SPARE_WRITERS
+        && f.bit_len() <= MAX_SPARE_WRITER_BITS
+    {
+        f.clear();
+        spare.push(f);
     }
 }
 
@@ -754,6 +1054,21 @@ impl super::ConnReplication {
     /// first time gives a round-trip sample (state frames are never sent twice under one sequence,
     /// so the sample is unambiguous).
     pub(super) fn apply_state_ack(&mut self, ack: &StateAck, now: Option<NetTick>) {
+        // A client names its build's protocol in every acknowledgment; once it speaks the removal
+        // runs, the tick frames that carry removals switch to the `TICK_RUNS` tag. The tag says the
+        // form, so the switch may fall on any tick.
+        if ack.protocol >= REMOVAL_RUNS_PROTOCOL && !self.link.removal_runs_fixed {
+            self.link.removal_runs = true;
+        }
+        // Template references are a spawn-kind code a protocol 4 client refuses, so they start
+        // with the first acknowledgment that names protocol 5 once the host offers them; every
+        // frame stands alone, so the switch may fall on any frame.
+        if self.link.spawn_templates_offered
+            && ack.protocol >= SPAWN_TEMPLATE_PROTOCOL
+            && !self.link.spawn_templates_fixed
+        {
+            self.link.spawn_templates = true;
+        }
         let mut packets = std::mem::take(&mut self.link.log);
         let mut sampled = false;
         for p in packets.iter_mut().rev() {
@@ -772,7 +1087,8 @@ impl super::ConnReplication {
                 self.link.note_rtt(now.0.saturating_sub(p.tick.0));
             }
             self.link.counters.packets_acked += 1;
-            for rec in std::mem::take(&mut p.records) {
+            let mut list = std::mem::take(&mut p.records);
+            for rec in list.drain(..) {
                 let Some(ce) = self.copy_mut(rec.slot) else {
                     continue;
                 };
@@ -805,6 +1121,7 @@ impl super::ConnReplication {
                     ce.resend_due = false;
                 }
             }
+            self.link.keep_list(list);
         }
         self.link.log = packets;
         if let Some(n) = ack.newest
@@ -951,6 +1268,8 @@ pub struct ClientStateCounters {
     /// Tombstones and held ownership bits dropped early, oldest first, because their map reached
     /// the entity cap (ADR-8760).
     pub cap_evicted: u64,
+    /// Spawn records read as references to their frame's spawn template (ADR-16196).
+    pub template_spawns: u64,
 }
 
 /// One state of one entity on a client.
@@ -969,6 +1288,136 @@ struct ClientVersion {
     /// the same version replaces it.
     far: bool,
     comps: Arc<Vec<(u16, ErasedComp)>>,
+}
+
+/// Component lists of versions the rings let go, kept for the next decoded versions: a steady
+/// stream of state frames then decodes without allocating (ADR-16184).
+#[derive(Debug, Default)]
+struct SpareComps {
+    /// Lists of let-go versions, with their values (a value nothing else holds is decoded into
+    /// again).
+    full: Vec<Arc<Vec<(u16, ErasedComp)>>>,
+    /// Emptied lists.
+    empty: Vec<Arc<Vec<(u16, ErasedComp)>>>,
+}
+
+/// The most lists [`SpareComps`] keeps of each kind (a burst of let-go versions beyond it is freed).
+const SPARE_COMPS: usize = 4096;
+
+/// The largest capacity of a version deque kept for reuse: a short-lived entity holds a version or
+/// two, and a long ring kept idle would hold its memory for nothing.
+const SPARE_RING_CAPACITY: usize = 8;
+
+/// The most bits of a spawn record's entries [`SpawnLists`] keys on: a few small values.
+const SPAWN_LIST_BITS: usize = 256;
+
+/// The most lists [`SpawnLists`] holds in one frame.
+const SPAWN_LISTS: usize = 16;
+
+/// The component lists of a state frame's spawn records, keyed by the bits of their entries
+/// (ADR-16267). The copies of one spawn burst carry a few small values over and over; a spawn
+/// record whose entries are, bit for bit, those of an earlier spawn record in the frame shares that
+/// record's list instead of decoding and allocating its own, as a template reference that takes the
+/// template's entries does (ADR-16196). A list is kept only when its decode does not depend on what
+/// else the client holds: every entry in full and of a registered component, no entity referenced
+/// and no asset missing. The lists are dropped at each frame's start and end, so none outlives the
+/// entity map, asset context or registry it was decoded under.
+#[derive(Debug, Default)]
+struct SpawnLists {
+    lists: Vec<SpawnList>,
+}
+
+/// One kept list and the entry bits it was decoded from.
+#[derive(Debug)]
+struct SpawnList {
+    /// How many bits of `words` the entries took (the entry count included).
+    bits: usize,
+    words: [u64; SPAWN_LIST_BITS / 64],
+    comps: Arc<Vec<(u16, ErasedComp)>>,
+    /// The entries' components in wire order: a decode notes one empty reference outcome for each.
+    order: Vec<u16>,
+}
+
+/// The bits of a spawn record's entries, read ahead without moving the record's reader.
+struct EntryBits<'a> {
+    /// The reader past the entries.
+    end: BitReader<'a>,
+    bits: usize,
+    words: [u64; SPAWN_LIST_BITS / 64],
+}
+
+impl SpawnLists {
+    /// Reads the entries at `r` ahead: their bits when there are at most [`SPAWN_LIST_BITS`] of
+    /// them and every entry is in full; `None` otherwise (the record decodes as usual).
+    fn entry_bits<'a>(r: &BitReader<'a>) -> Option<EntryBits<'a>> {
+        let mut end = r.clone();
+        let start = end.bit_pos();
+        let n = super::read_entry_count(&mut end, 1 << 16).ok()?;
+        for _ in 0..n {
+            end.read_varint().ok()?;
+            if end.read_bits(2).ok()? != ENTRY_FULL {
+                return None;
+            }
+            let len = end.read_len(end.remaining_bits()).ok()?;
+            if end.bit_pos() + len - start > SPAWN_LIST_BITS {
+                return None;
+            }
+            skip_bits(&mut end, len).ok()?;
+        }
+        let bits = end.bit_pos() - start;
+        let mut words = [0u64; SPAWN_LIST_BITS / 64];
+        let mut copy = r.clone();
+        let mut left = bits;
+        for w in &mut words {
+            if left == 0 {
+                break;
+            }
+            let take = left.min(64);
+            *w = copy.read_bits(take as u32).ok()?;
+            left -= take;
+        }
+        Some(EntryBits { end, bits, words })
+    }
+
+    /// The list kept for these entry bits.
+    fn find(&self, key: &EntryBits) -> Option<&SpawnList> {
+        self.lists
+            .iter()
+            .find(|l| l.bits == key.bits && l.words == key.words)
+    }
+}
+
+impl SpareComps {
+    /// Keeps the list of a version let go, when nothing else holds it.
+    fn give(&mut self, mut comps: Arc<Vec<(u16, ErasedComp)>>) {
+        if Arc::get_mut(&mut comps).is_some() && self.full.len() < SPARE_COMPS {
+            self.full.push(comps);
+        }
+    }
+
+    /// Keeps an emptied list.
+    fn give_empty(&mut self, mut comps: Arc<Vec<(u16, ErasedComp)>>) {
+        if let Some(v) = Arc::get_mut(&mut comps)
+            && self.empty.len() < SPARE_COMPS
+        {
+            v.clear();
+            self.empty.push(comps);
+        }
+    }
+
+    /// A list holding values to decode into, if one is kept.
+    fn take_full(&mut self) -> Arc<Vec<(u16, ErasedComp)>> {
+        self.full.pop().unwrap_or_default()
+    }
+
+    /// An empty list.
+    fn take_empty(&mut self) -> Arc<Vec<(u16, ErasedComp)>> {
+        let mut v = self.empty.pop().or_else(|| self.full.pop()).unwrap_or_default();
+        if let Some(list) = Arc::get_mut(&mut v) {
+            list.clear();
+        }
+        v
+    }
 }
 
 /// The last versions of one entity, oldest first (spec 72 § 4.3).
@@ -1005,7 +1454,7 @@ impl EntityRing {
     /// versions before it are needed only by frames sent earlier and still on their way. They go
     /// once a frame [`STATE_BASE_REORDER_TICKS`] newer than the naming one has arrived. A late
     /// frame (older than the newest that carried this entity) names nothing new.
-    fn note_named(&mut self, packet: u32, base: u32) {
+    fn note_named(&mut self, packet: u32, base: u32, spare: &mut SpareComps) {
         if packet < self.last_packet {
             return;
         }
@@ -1014,7 +1463,9 @@ impl EntityRing {
             Some((at, floor)) if packet.saturating_sub(at) >= STATE_BASE_REORDER_TICKS => {
                 self.floor = self.floor.max(floor);
                 while self.versions.front().is_some_and(|v| v.tick < self.floor) {
-                    self.versions.pop_front();
+                    if let Some(v) = self.versions.pop_front() {
+                        spare.give(v.comps);
+                    }
                 }
                 self.named = Some((packet, base));
             }
@@ -1033,13 +1484,15 @@ impl EntityRing {
     /// Stores a version. Two records of one server version can differ: each carries what the
     /// connection's audience allowed when it was sent, so what they carry adds up. Returns the
     /// stored version and whether it holds something new.
-    fn merge(&mut self, v: ClientVersion) -> (ClientVersion, bool) {
+    fn merge(&mut self, v: ClientVersion, spare: &mut SpareComps) -> (ClientVersion, bool) {
         let at = match self.versions.binary_search_by_key(&v.tick, |o| o.tick) {
             Ok(at) => at,
             Err(at) => {
                 self.versions.insert(at, v.clone());
                 while self.versions.len() > STATE_VERSION_RING as usize {
-                    self.versions.pop_front();
+                    if let Some(v) = self.versions.pop_front() {
+                        spare.give(v.comps);
+                    }
                 }
                 return (v, true);
             }
@@ -1086,6 +1539,16 @@ pub struct ClientStateChannel {
     /// Deltas dropped that way since the session began.
     retired_baselines: u64,
     rings: HashMap<NetId, EntityRing>,
+    /// Component lists of let-go versions, decoded into again.
+    spare: SpareComps,
+    /// Emptied version deques of forgotten entities, given to new entities: a removal burst
+    /// followed by a spawn burst then allocates no deque per new entity. At most
+    /// [`SPARE_COMPS`] are kept, each of at most [`SPARE_RING_CAPACITY`] versions.
+    spare_rings: Vec<VecDeque<ClientVersion>>,
+    /// The reference outcomes of the record being applied (kept for its capacity).
+    refs_scratch: Vec<(u16, ApplyOutcome)>,
+    /// The frame's spawn lists by their entry bits (ADR-16267); empty between frames.
+    spawn_lists: SpawnLists,
     /// What to acknowledge.
     pub acks: StateAcks,
     /// `id → tick` of recent despawns.
@@ -1178,6 +1641,12 @@ impl ClientStateChannel {
         self.retired_baselines
     }
 
+    /// Tests: how many spawn lists the channel holds (none between frames).
+    #[cfg(test)]
+    pub(crate) fn spawn_lists_held(&self) -> usize {
+        self.spawn_lists.lists.len()
+    }
+
     /// The entries of the three state-channel maps: `(entities with stored versions, tombstones,
     /// held ownership bits)`. Each stays at or under [`Self::cap`] (ADR-8760).
     pub fn map_lens(&self) -> (usize, usize, usize) {
@@ -1204,6 +1673,15 @@ impl ClientStateChannel {
         self.over_cap_fresh.push(id);
     }
 
+    /// The ids noted by [`Self::note_fresh_over_cap`] that hold no stored state: copies the tick
+    /// stream made, or state that came and went inside the apply.
+    pub(crate) fn over_cap_without_state(&self) -> impl Iterator<Item = NetId> + '_ {
+        self.over_cap_fresh
+            .iter()
+            .copied()
+            .filter(|id| !self.rings.contains_key(id))
+    }
+
     /// Settles the cap after a client apply (KI-NT-011): `held` entities (stored states on the state
     /// channel, mapped copies on the tick stream) at or under [`Self::cap`] clear the over-cap ids;
     /// over it, the newest ids that went past the cap are returned, newest first, until `held` minus
@@ -1221,7 +1699,9 @@ impl ClientStateChannel {
             let Some(id) = self.over_cap_fresh.pop() else {
                 break;
             };
-            self.rings.remove(&id);
+            if let Some(ring) = self.rings.remove(&id) {
+                self.let_go(ring);
+            }
             dropped.push(id);
             excess -= 1;
         }
@@ -1279,7 +1759,9 @@ impl ClientStateChannel {
         if self.rings.get(&id).is_some_and(|r| r.last_packet > tick.0) {
             return false;
         }
-        self.rings.remove(&id);
+        if let Some(ring) = self.rings.remove(&id) {
+            self.let_go(ring);
+        }
         self.pending_own.remove(&id);
         if !self.tombstones.contains_key(&id) && self.tombstones.len() >= self.cap() {
             // Expired ones go first; only a map still full of live tombstones loses its oldest
@@ -1297,6 +1779,18 @@ impl ClientStateChannel {
         }
         self.tombstones.insert(id, tick.0);
         true
+    }
+
+    /// Keeps what a removed ring held for the next entities: its lists go to the spares (a removal
+    /// burst followed by a spawn burst then decodes the spawns into them instead of freeing and
+    /// allocating each list), and its emptied deque to [`Self::spare_rings`] when it is short.
+    fn let_go(&mut self, mut ring: EntityRing) {
+        for v in ring.versions.drain(..) {
+            self.spare.give(v.comps);
+        }
+        if ring.versions.capacity() <= SPARE_RING_CAPACITY && self.spare_rings.len() < SPARE_COMPS {
+            self.spare_rings.push(ring.versions);
+        }
     }
 
     fn expire_tombstones(&mut self, tick: NetTick) {
@@ -1403,6 +1897,7 @@ pub(crate) fn client_apply_state_frame(world: &mut World, bytes: &[u8]) -> Resul
     }
     client.state.counters.packets += 1;
     client.state.frame_retired = false;
+    client.state.spawn_lists.lists.clear();
     client.state.prune(tick);
     let new_tick = client.state.newest_tick.is_none_or(|t| tick > t);
     if new_tick {
@@ -1422,34 +1917,51 @@ pub(crate) fn client_apply_state_frame(world: &mut World, bytes: &[u8]) -> Resul
     let mut level_index: LevelIndex = None;
     let n = r.read_len(1 << 16)?;
     let mut spawned_now: Vec<NetId> = Vec::new();
+    // The frame's spawn template (ADR-16196); it never outlives the frame.
+    let mut template: Option<SpawnTemplate> = None;
+    // A decode error returns before the frame's post-spawn pass. The guard places a run that is
+    // still queued, so those copies exist on that return the way a copy spawned at once would.
+    let mut pending = SpawnFlush {
+        world,
+        spawned: &mut spawned_now,
+        open: true,
+    };
     for _ in 0..n {
         let id = read_net_id(&mut r)?;
         let len = r.read_len(r.remaining_bits())?;
         let start = r.bit_pos();
         let result = apply_record(
-            world,
+            pending.world,
             &mut r,
             id,
             tick,
             &registry,
             &mut level_index,
-            &mut spawned_now,
+            pending.spawned,
+            &mut template,
         );
         let used = r.bit_pos() - start;
-        if world.resource_mut::<ClientReplication>().state.take_cap_refusal() {
+        if pending
+            .world
+            .resource_mut::<ClientReplication>()
+            .state
+            .take_cap_refusal()
+        {
             // ADR-8760: the frame is refused whole and the session ends (the caller's protocol
             // error); the copies spawned before the refused record stay until it closes.
-            super::after_spawns(world, &spawned_now);
+            pending.finish();
+            super::after_spawns(pending.world, pending.spawned);
             return Err(DecodeError::Invalid("client entity cap"));
         }
         if result.is_err() || used > len {
-            let mut client = world.resource_mut::<ClientReplication>();
+            let mut client = pending.world.resource_mut::<ClientReplication>();
             client.state.counters.record_errors += 1;
             client.resync.insert(id);
             tracing::debug!(target: "net", net_id = id.0, "net: bad state record");
         }
         // The next record starts where the length says, whatever this one did.
         if used > len {
+            pending.finish();
             return Err(DecodeError::Invalid("state record length"));
         }
         skip_bits(&mut r, len - used)?;
@@ -1458,17 +1970,44 @@ pub(crate) fn client_apply_state_frame(world: &mut World, bytes: &[u8]) -> Resul
         // ADR-10051: a late frame that named a version this client does not hold counts as
         // lost. Acknowledged, it could make a version this client could not decode the server's
         // baseline.
-        let mut client = world.resource_mut::<ClientReplication>();
+        let mut client = pending.world.resource_mut::<ClientReplication>();
         if std::mem::take(&mut client.state.frame_retired) {
             client.state.acks.forget(seq);
         }
+        // The lists' versions hold them; the frame's keys go.
+        client.state.spawn_lists.lists.clear();
     }
-    super::after_spawns(world, &spawned_now);
+    pending.finish();
+    super::after_spawns(pending.world, pending.spawned);
     Ok(())
 }
 
+/// Places a queued spawn run if the frame returns before its normal end.
+struct SpawnFlush<'a> {
+    world: &'a mut World,
+    spawned: &'a mut Vec<NetId>,
+    open: bool,
+}
+
+impl SpawnFlush<'_> {
+    fn finish(&mut self) {
+        if self.open {
+            self.open = false;
+            finish_fresh(self.world, self.spawned);
+        }
+    }
+}
+
+impl Drop for SpawnFlush<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            finish_fresh(self.world, self.spawned);
+        }
+    }
+}
+
 /// A version's component list and what each decoded value referenced.
-type DecodedEntries = (Vec<(u16, ErasedComp)>, Vec<(u16, ApplyOutcome)>);
+type DecodedEntries = (Arc<Vec<(u16, ErasedComp)>>, Vec<(u16, ApplyOutcome)>);
 
 /// The component entries of a record on top of `base`.
 fn decode_entries(
@@ -1476,6 +2015,68 @@ fn decode_entries(
     r: &mut BitReader,
     registry: &ReplicationRegistry,
     base: &[(u16, ErasedComp)],
+) -> Result<DecodedEntries, DecodeError> {
+    let mut plain = false;
+    decode_entries_noting(world, r, registry, base, &mut plain)
+}
+
+/// The component entries of a spawn record, shared with an earlier spawn record of the frame whose
+/// entries had the same bits, or decoded and kept for later ones (ADR-16267).
+fn decode_spawn_entries(
+    world: &mut World,
+    r: &mut BitReader,
+    registry: &ReplicationRegistry,
+) -> Result<DecodedEntries, DecodeError> {
+    let Some(key) = SpawnLists::entry_bits(r) else {
+        return decode_entries(world, r, registry, &[]);
+    };
+    #[cfg(test)]
+    if world.resource::<ClientReplication>().no_spawn_lists {
+        return decode_entries(world, r, registry, &[]);
+    }
+    let mut client = world.resource_mut::<ClientReplication>();
+    #[cfg(test)]
+    if client.state.spawn_lists.find(&key).is_some() {
+        client.shared_spawn_lists += 1;
+    }
+    let st = &mut client.state;
+    if let Some(list) = st.spawn_lists.find(&key) {
+        // The same bits decode to the same values: a kept list's decode referenced no entity
+        // and missed no asset, so nothing that changed since was read.
+        let mut refs = std::mem::take(&mut st.refs_scratch);
+        refs.clear();
+        refs.extend(list.order.iter().map(|ci| (*ci, ApplyOutcome::default())));
+        let comps = list.comps.clone();
+        *r = key.end;
+        return Ok((comps, refs));
+    }
+    let keep = st.spawn_lists.lists.len() < SPAWN_LISTS;
+    let mut plain = keep;
+    let (comps, refs) = decode_entries_noting(world, r, registry, &[], &mut plain)?;
+    if plain {
+        world
+            .resource_mut::<ClientReplication>()
+            .state
+            .spawn_lists
+            .lists
+            .push(SpawnList {
+                bits: key.bits,
+                words: key.words,
+                comps: comps.clone(),
+                order: refs.iter().map(|(ci, _)| *ci).collect(),
+            });
+    }
+    Ok((comps, refs))
+}
+
+/// [`decode_entries`]; `plain` is cleared unless every entry was in full, of a registered
+/// component, and its decode referenced no entity and missed no asset.
+fn decode_entries_noting(
+    world: &mut World,
+    r: &mut BitReader,
+    registry: &ReplicationRegistry,
+    base: &[(u16, ErasedComp)],
+    plain: &mut bool,
 ) -> Result<DecodedEntries, DecodeError> {
     let map = world.resource::<NetEntities>().clone();
     // Handle fields resolve through the asset-server context (ADR-2415).
@@ -1486,37 +2087,62 @@ fn decode_entries(
         .get_resource::<crate::runtime::NetNode>()
         .map_or(NetTick(0), |n| n.tick);
     let n = super::read_entry_count(r, 1 << 16)?;
-    let mut out: Vec<(u16, ErasedComp)> = base.to_vec();
-    let mut refs: Vec<(u16, ApplyOutcome)> = Vec::new();
+    // The list and the values of a let-go version are reused: `old` holds values to decode into,
+    // `out` becomes the new version's list.
+    let (mut out_arc, mut old_arc, mut refs) = {
+        let mut client = world.resource_mut::<ClientReplication>();
+        let st = &mut client.state;
+        (
+            st.spare.take_empty(),
+            st.spare.take_full(),
+            std::mem::take(&mut st.refs_scratch),
+        )
+    };
+    refs.clear();
+    let out = Arc::make_mut(&mut out_arc);
+    out.clear();
+    out.extend_from_slice(base);
+    let old = Arc::make_mut(&mut old_arc);
     for _ in 0..n {
         let ci = u16::try_from(r.read_varint()?).map_err(|_| DecodeError::Invalid("component"))?;
         let kind = r.read_bits(2)?;
         let len = r.read_len(r.remaining_bits())?;
         let start = r.bit_pos();
         let Some(c) = registry.get(ci) else {
+            *plain = false;
             skip_bits(r, len)?;
             continue;
         };
         let at = out.binary_search_by_key(&ci, |(i, _)| *i);
         match kind {
             ENTRY_REMOVED => {
+                *plain = false;
                 if let Ok(i) = at {
                     out.remove(i);
                 }
             }
             ENTRY_FULL | ENTRY_DELTA => {
+                *plain &= kind == ENTRY_FULL;
                 let cx = CodecContext::new(&map).with_assets(asset_cx.as_deref());
+                let spare = old
+                    .binary_search_by_key(&ci, |(i, _)| *i)
+                    .ok()
+                    .map(|i| old.remove(i).1);
                 let value = if kind == ENTRY_FULL {
-                    (c.decode_full)(r, &cx)?
+                    (c.decode_full)(r, &cx, spare)?
                 } else {
                     let current = at
                         .ok()
                         .and_then(|i| out.get(i))
                         .ok_or(DecodeError::Invalid("delta for a component the baseline lacks"))?;
-                    (c.decode_delta)(&current.1, r, &cx)?
+                    (c.decode_delta)(&current.1, r, &cx, spare)?
                 };
-                super::record_asset_misses(world, &cx, c.name, tick);
+                let missed = super::record_asset_misses(world, &cx, c.name, tick);
                 let stats = cx.take_stats();
+                *plain &= !missed
+                    && !cx.asked_assets()
+                    && stats.unresolved.is_empty()
+                    && stats.referenced.is_empty();
                 refs.push((
                     ci,
                     ApplyOutcome {
@@ -1539,11 +2165,40 @@ fn decode_entries(
             _ => return Err(DecodeError::Invalid("entry kind")),
         }
     }
-    Ok((out, refs))
+    world
+        .resource_mut::<ClientReplication>()
+        .state
+        .spare
+        .give_empty(old_arc);
+    Ok((out_arc, refs))
 }
 
-fn read_spawn_kind(r: &mut BitReader) -> Result<SpawnKind, DecodeError> {
-    Ok(match r.read_bits(2)? {
+/// Keeps a record's reference outcomes buffer for the next record.
+fn return_refs(world: &mut World, refs: Vec<(u16, ApplyOutcome)>) {
+    let mut client = world.resource_mut::<ClientReplication>();
+    if client.state.refs_scratch.capacity() < refs.capacity() {
+        client.state.refs_scratch = refs;
+    }
+}
+
+/// Gives the outcomes buffer back when it names no entity.
+///
+/// A fresh copy with those outcomes does not change referrer lists, so a queued row does not keep
+/// the buffer. The next record takes it from scratch instead of allocating another.
+fn release_idle_refs(world: &mut World, refs: Vec<(u16, ApplyOutcome)>) -> Vec<(u16, ApplyOutcome)> {
+    let idle = refs
+        .iter()
+        .all(|(_, outcome)| outcome.unresolved.is_empty() && outcome.referenced.is_empty());
+    if idle {
+        return_refs(world, refs);
+        Vec::new()
+    } else {
+        refs
+    }
+}
+
+fn read_spawn_kind_code(r: &mut BitReader, code: u64) -> Result<SpawnKind, DecodeError> {
+    Ok(match code {
         0 => SpawnKind::Bare,
         1 => SpawnKind::Prefab(read_u128(r)?),
         2 => SpawnKind::Level {
@@ -1554,64 +2209,86 @@ fn read_spawn_kind(r: &mut BitReader) -> Result<SpawnKind, DecodeError> {
     })
 }
 
-fn apply_record(
+/// What a state frame's latest spawn record written in full carried: the head and entries a
+/// template reference may copy, and the transform its own is a delta against (ADR-16196).
+#[derive(Clone)]
+struct SpawnTemplate {
+    kind: SpawnKind,
+    parent: Option<NetId>,
+    owned: bool,
+    predicted: bool,
+    mode: TransformReplication,
+    /// Shared by every copy that takes the template's entries: their versions hold the same values.
+    comps: Arc<Vec<(u16, ErasedComp)>>,
+    refs: Vec<(u16, ApplyOutcome)>,
+    /// The template's transform (`None`: absent or transform mode `None`).
+    tq: Option<QTransform>,
+}
+
+/// A decoded state-frame spawn record.
+struct SpawnFields {
+    shared: SpawnTemplate,
+    tq: Option<(QTransform, bool)>,
+    steady: bool,
+}
+
+/// Reads a state-frame spawn record's fields. A record in full becomes the frame's template; a
+/// template reference (spawn-kind code [`SPAWN_FROM_TEMPLATE`]) takes its head from it, its
+/// transform as a delta against the template's, and its entries from it or from the record. A
+/// record in full that fails leaves no template, so references after it fail too (and their copies
+/// resync) instead of reading another record's state.
+fn read_spawn_fields(
     world: &mut World,
     r: &mut BitReader,
-    id: NetId,
-    tick: NetTick,
     registry: &ReplicationRegistry,
-    level_index: &mut LevelIndex,
-    spawned_now: &mut Vec<NetId>,
-) -> Result<(), DecodeError> {
-    let kind = r.read_bits(2)?;
-    let version_ago = u32::try_from(read_ago(r)?).map_err(|_| DecodeError::Invalid("version"))?;
-    let version = tick
-        .0
-        .checked_sub(version_ago)
-        .ok_or(DecodeError::Invalid("version tick"))?;
-    {
-        let mut client = world.resource_mut::<ClientReplication>();
-        // A packet from before the despawn, or of an id a travel's floor covers (ADR-7295): on
-        // either wire a record of the old level still in flight must not bring a copy back. A
-        // later spawn of the entity has a later packet tick, whatever its version's tick says.
-        if client.state.is_tombstoned(id, tick.0) {
-            client.state.counters.tombstoned += 1;
-            return Ok(());
+    template: &mut Option<SpawnTemplate>,
+) -> Result<SpawnFields, DecodeError> {
+    let code = r.read_bits(2)?;
+    if code == SPAWN_FROM_TEMPLATE {
+        let t = template.as_ref().ok_or(DecodeError::Invalid("spawn template"))?;
+        let mut steady = false;
+        let tq = if t.mode != TransformReplication::None && r.read_bool()? {
+            let teleport = r.read_bool()?;
+            steady = r.read_bool()?;
+            let q = match &t.tq {
+                Some(base) => QTransform::read_delta(base, 0, r)?,
+                None => QTransform::read_abs(t.mode, r)?,
+            };
+            Some((q, teleport))
+        } else {
+            None
+        };
+        // Only a record that takes the template's entries clones them: a record with its own
+        // entries copies the head alone, so its decoded lists are the only ones it allocates.
+        let shared = if r.read_bool()? {
+            t.clone()
+        } else {
+            let (comps, refs) = decode_spawn_entries(world, r, registry)?;
+            SpawnTemplate {
+                kind: t.kind,
+                parent: t.parent,
+                owned: t.owned,
+                predicted: t.predicted,
+                mode: t.mode,
+                comps,
+                refs,
+                tq: t.tq,
+            }
+        };
+        if let Some(mut client) = world.get_resource_mut::<ClientReplication>() {
+            client.state.counters.template_spawns += 1;
         }
+        return Ok(SpawnFields { shared, tq, steady });
     }
-    let result = match kind {
-        KIND_SPAWN | KIND_REPEAT => apply_spawn(world, r, id, version, registry, level_index, spawned_now),
-        KIND_UPDATE => apply_update(world, r, id, version, tick, registry, false),
-        KIND_FAR => apply_update(world, r, id, version, tick, registry, true),
-        _ => Err(DecodeError::Invalid("record kind")),
-    };
-    if let Some(ring) = world.resource_mut::<ClientReplication>().state.rings.get_mut(&id) {
-        ring.last_packet = ring.last_packet.max(tick.0);
-    }
-    result
-}
-
-fn client_copy(world: &World, id: NetId) -> Option<Entity> {
-    world.resource::<NetEntities>().entity(id)
-}
-
-fn apply_spawn(
-    world: &mut World,
-    r: &mut BitReader,
-    id: NetId,
-    version: u32,
-    registry: &ReplicationRegistry,
-    level_index: &mut LevelIndex,
-    spawned_now: &mut Vec<NetId>,
-) -> Result<(), DecodeError> {
-    let kind = read_spawn_kind(r)?;
+    *template = None;
+    let kind = read_spawn_kind_code(r, code)?;
     let parent = if r.read_bool()? {
         Some(read_net_id(r)?)
     } else {
         None
     };
-    let mut owned = r.read_bool()?;
-    let mut predicted = r.read_bool()?;
+    let owned = r.read_bool()?;
+    let predicted = r.read_bool()?;
     let mode = transform_mode_from(r.read_bits(2)?);
     let mut steady = false;
     let tq = if mode != TransformReplication::None && r.read_bool()? {
@@ -1621,68 +2298,235 @@ fn apply_spawn(
     } else {
         None
     };
+    let (comps, refs) = decode_spawn_entries(world, r, registry)?;
+    let shared = SpawnTemplate {
+        kind,
+        parent,
+        owned,
+        predicted,
+        mode,
+        comps,
+        refs,
+        tq: tq.map(|(q, _)| q),
+    };
+    *template = Some(shared.clone());
+    Ok(SpawnFields { shared, tq, steady })
+}
+
+#[allow(clippy::too_many_arguments)] // ADR-16196: the frame's spawn template joins the apply state.
+fn apply_record(
+    world: &mut World,
+    r: &mut BitReader,
+    id: NetId,
+    tick: NetTick,
+    registry: &ReplicationRegistry,
+    level_index: &mut LevelIndex,
+    spawned_now: &mut Vec<NetId>,
+    template: &mut Option<SpawnTemplate>,
+) -> Result<(), DecodeError> {
+    // A record that fails before its spawn fields are read leaves no template: the server took
+    // it as the template, so a reference after it must fail rather than read an older one.
+    let kind = r.read_bits(2).inspect_err(|_| *template = None)?;
+    let version = read_ago(r)
+        .ok()
+        .and_then(|ago| u32::try_from(ago).ok())
+        .and_then(|ago| tick.0.checked_sub(ago));
+    let Some(version) = version else {
+        if kind == KIND_SPAWN || kind == KIND_REPEAT {
+            *template = None;
+        }
+        return Err(DecodeError::Invalid("version tick"));
+    };
+    let tombstoned = {
+        let mut client = world.resource_mut::<ClientReplication>();
+        // A packet from before the despawn, or of an id a travel's floor covers (ADR-7295): on
+        // either wire a record of the old level still in flight must not bring a copy back. A
+        // later spawn of the entity has a later packet tick, whatever its version's tick says.
+        let gone = client.state.is_tombstoned(id, tick.0);
+        if gone {
+            client.state.counters.tombstoned += 1;
+        }
+        gone
+    };
+    if tombstoned {
+        if kind == KIND_SPAWN || kind == KIND_REPEAT {
+            // The server counts this record as the frame's template whatever the client does with
+            // it, so its fields are still read (ADR-16196). A record that fails to read leaves no
+            // template; the tombstoned copy needs nothing else.
+            let _ = read_spawn_fields(world, r, registry, template);
+        }
+        return Ok(());
+    }
+    let spawn = kind == KIND_SPAWN || kind == KIND_REPEAT;
+    let result = match kind {
+        KIND_SPAWN | KIND_REPEAT => apply_spawn(
+            world,
+            r,
+            id,
+            version,
+            tick,
+            registry,
+            level_index,
+            spawned_now,
+            template,
+        ),
+        KIND_UPDATE => apply_update(world, r, id, version, tick, registry, false),
+        KIND_FAR => apply_update(world, r, id, version, tick, registry, true),
+        _ => Err(DecodeError::Invalid("record kind")),
+    };
+    // A spawn that went through noted the packet under its own ring lookup.
+    if !(spawn && result.is_ok())
+        && let Some(ring) = world.resource_mut::<ClientReplication>().state.rings.get_mut(&id)
+    {
+        ring.last_packet = ring.last_packet.max(tick.0);
+    }
+    result
+}
+
+fn client_copy(world: &World, id: NetId) -> Option<Entity> {
+    world.resource::<NetEntities>().entity(id)
+}
+
+#[allow(clippy::too_many_arguments)] // ADR-16196: the frame's spawn template joins the apply state.
+fn apply_spawn(
+    world: &mut World,
+    r: &mut BitReader,
+    id: NetId,
+    version: u32,
+    packet: NetTick,
+    registry: &ReplicationRegistry,
+    level_index: &mut LevelIndex,
+    spawned_now: &mut Vec<NetId>,
+    template: &mut Option<SpawnTemplate>,
+) -> Result<(), DecodeError> {
+    let SpawnFields { shared, tq, steady } = read_spawn_fields(world, r, registry, template)?;
+    let SpawnTemplate {
+        kind,
+        parent,
+        mut owned,
+        mut predicted,
+        mode,
+        comps,
+        refs,
+        tq: _,
+    } = shared;
     let transform = tq.map(|(q, teleport)| (q.to_net(), teleport));
-    let (comps, refs) = decode_entries(world, r, registry, &[])?;
+    // The copy is looked up before the ring (neither lookup changes the other): one ring lookup
+    // then notes the packet, merges the version and sets the applied tick.
+    let existing = client_copy(world, id);
+    let alive = existing.filter(|e| world.get_entity(*e).is_ok());
     let mut client = world.resource_mut::<ClientReplication>();
-    if let Some((o, p, at)) = client.state.pending_own.get(&id).copied()
+    let state = &mut client.state;
+    if let Some((o, p, at)) = state.pending_own.get(&id).copied()
         && at >= version
     {
         owned = o;
         predicted = p;
     }
-    if !client.state.rings.contains_key(&id) && client.state.rings.len() >= client.state.hard_cap() {
-        // ADR-8760: a server that spawns past the client's entity cap is broken or hostile. Inside
-        // one apply only the hard bound refuses at once; the cap is settled after the tick's
-        // despawns (`client_settle_entity_cap`, KI-NT-011).
-        client.state.refuse_over_cap(id);
-        return Err(DecodeError::TooLong {
-            len: client.state.rings.len() + 1,
-            max: client.state.hard_cap(),
-        });
+    // Below the cap a new ring needs no check, so the common case asks the map nothing here.
+    if state.rings.len() >= state.cap() && !state.rings.contains_key(&id) {
+        if state.rings.len() >= state.hard_cap() {
+            // ADR-8760: a server that spawns past the client's entity cap is broken or hostile.
+            // Inside one apply only the hard bound refuses at once; the cap is settled after the
+            // tick's despawns (`client_settle_entity_cap`, KI-NT-011).
+            state.refuse_over_cap(id);
+            return Err(DecodeError::TooLong {
+                len: state.rings.len() + 1,
+                max: state.hard_cap(),
+            });
+        }
+        state.note_fresh_over_cap(id);
     }
-    if !client.state.rings.contains_key(&id) && client.state.rings.len() >= client.state.cap() {
-        client.state.note_fresh_over_cap(id);
-    }
-    client.state.pending_own.remove(&id);
-    let ring = client.state.rings.entry(id).or_default();
+    state.pending_own.remove(&id);
+    let spare_rings = &mut state.spare_rings;
+    let ring = state.rings.entry(id).or_insert_with(|| EntityRing {
+        versions: spare_rings.pop().unwrap_or_default(),
+        ..EntityRing::default()
+    });
+    ring.last_packet = ring.last_packet.max(packet.0);
     if std::mem::take(&mut ring.full_next) {
         ring.versions.clear();
         ring.applied = None;
     }
     let applied_at = ring.applied;
     let previous = applied_at.and_then(|a| ring.find(a)).cloned();
-    let (next, added) = ring.merge(ClientVersion {
-        tick: version,
-        parent,
-        transform: transform.map(|(t, _)| (t, mode)),
-        tq: tq.map(|(q, _)| q),
-        steady,
-        far: false,
-        comps: Arc::new(comps),
-    });
-    if applied_at.is_some_and(|a| version < a) {
-        client.state.counters.stored_only += 1;
+    let (next, added) = ring.merge(
+        ClientVersion {
+            tick: version,
+            parent,
+            transform: transform.map(|(t, _)| (t, mode)),
+            tq: tq.map(|(q, _)| q),
+            steady,
+            far: false,
+            comps,
+        },
+        &mut state.spare,
+    );
+    // An older version than the one applied, or the same version again (sent before the
+    // acknowledgment came back): stored only.
+    if applied_at.is_some_and(|a| version < a) || (applied_at == Some(version) && !added && alive.is_some()) {
+        state.counters.stored_only += 1;
         return Ok(());
     }
-    let existing = client_copy(world, id);
-    let alive = existing.filter(|e| world.get_entity(*e).is_ok());
-    let mut client = world.resource_mut::<ClientReplication>();
-    // The same version again, sent before the acknowledgment came back.
-    if applied_at == Some(version) && !added && alive.is_some() {
-        client.state.counters.stored_only += 1;
-        return Ok(());
-    }
-    if let Some(ring) = client.state.rings.get_mut(&id) {
-        ring.applied = Some(version);
-    }
-    client.state.counters.applied += 1;
+    ring.applied = Some(version);
+    state.counters.applied += 1;
     let tick = NetTick(version);
     let previous = previous.filter(|_| alive.is_some());
     // A spawn sent again because its acknowledgment had not come back: to a copy that has it, this
     // is a newer state, not a new copy (no spawn notice, `NetVec` events are the difference).
     let repeat = previous.is_some();
+    let fresh_bare = alive.is_none() && matches!(kind, SpawnKind::Bare);
+    // A frame writes every spawn before any update, sorted by depth then id. A run of new bare
+    // copies that carry one component and the same pose lands in one archetype; a parented or
+    // owned copy, or a second component, places whatever run is open first so that copy can see
+    // the entities ahead of it.
+    let one_place = fresh_bare && !owned && parent.is_none() && one_placement_spawn(world);
+    if one_place
+        && next.comps.len() == 1
+        && let Some((ci, value)) = next.comps.first()
+        && let Some(comp) = registry.get(*ci)
+    {
+        let (kind, teleport, pose) = pose_parts(world, mode, tick, transform, steady);
+        let notify = comp.options.notify;
+        let place = comp.place_fresh;
+        let value = value.clone();
+        let refs = release_idle_refs(world, refs);
+        enqueue_fresh(
+            world,
+            *ci,
+            place,
+            QueuedFresh {
+                id,
+                mode,
+                tick,
+                kind,
+                teleport,
+                pose,
+                value,
+                notify,
+                refs,
+            },
+        );
+        return Ok(());
+    }
+    flush_fresh(world);
+    if one_place {
+        return spawn_fresh_copy(
+            world,
+            id,
+            tick,
+            mode,
+            transform,
+            steady,
+            registry,
+            &next,
+            refs,
+            spawned_now,
+        );
+    }
     let e = match alive {
         Some(e) => e,
+        None if fresh_bare => spawn_bare_copy(world, id, owned, predicted, mode),
         None => match create_copy(world, kind, level_index, id) {
             Some(e) => e,
             None => {
@@ -1693,15 +2537,24 @@ fn apply_spawn(
             }
         },
     };
-    if let Ok(mut ent) = world.get_entity_mut(e) {
-        ent.insert(id);
-        ent.remove::<(NetUnbound, NetOutOfScope)>();
-    }
-    world.resource_mut::<NetEntities>().insert(id, e);
-    set_owned(world, e, owned, predicted);
-    set_parent(world, e, parent);
-    if let Ok(mut ent) = world.get_entity_mut(e) {
-        ent.insert(NetTransformMode(mode));
+    if fresh_bare {
+        // The new copy already has its id, role and transform mode, and nothing to remove; it
+        // waits for no parent and is no one's waiting child unless the record names a parent.
+        world.resource_mut::<NetEntities>().insert(id, e);
+        if parent.is_some() || !world.resource::<ClientReplication>().pending_parents.is_empty() {
+            set_parent(world, e, parent);
+        }
+    } else {
+        if let Ok(mut ent) = world.get_entity_mut(e) {
+            ent.insert(id);
+            ent.remove::<(NetUnbound, NetOutOfScope)>();
+        }
+        world.resource_mut::<NetEntities>().insert(id, e);
+        set_owned(world, e, owned, predicted);
+        set_parent(world, e, parent);
+        if let Ok(mut ent) = world.get_entity_mut(e) {
+            ent.insert(NetTransformMode(mode));
+        }
     }
     crate::interp::adopt_named_profile(world, e);
     let interp = crate::interp::is_interpolated_proxy(world, e);
@@ -1742,6 +2595,7 @@ fn apply_spawn(
         !repeat,
         interp,
     );
+    return_refs(world, refs);
     if alive.is_some() && previous.is_none() {
         // A spawn record for a copy with no stored state: components it no longer carries go.
         for (ci, c) in registry.components().iter().enumerate() {
@@ -1775,6 +2629,9 @@ fn apply_update(
     registry: &ReplicationRegistry,
     far: bool,
 ) -> Result<(), DecodeError> {
+    // An update can name a copy this frame just spawned. Place the open run before decoding, so
+    // the copy exists for the write.
+    flush_fresh(world);
     let base_ago = u32::try_from(read_ago(r)?).map_err(|_| DecodeError::Invalid("baseline"))?;
     let base_tick = version
         .checked_sub(base_ago)
@@ -1857,17 +2714,18 @@ fn apply_update(
         steady,
         // A record without a transform keeps the baseline's, in the form the baseline has it.
         far: if tq.is_some() { far } else { base.far },
-        comps: Arc::new(comps),
+        comps,
     };
     let teleport = t.as_ref().is_some_and(|(_, tp, _)| *tp);
     let mut client = world.resource_mut::<ClientReplication>();
-    let Some(ring) = client.state.rings.get_mut(&id) else {
+    let state = &mut client.state;
+    let Some(ring) = state.rings.get_mut(&id) else {
         return Ok(());
     };
     let applied_at = ring.applied;
     let previous = applied_at.and_then(|a| ring.find(a)).cloned();
-    ring.note_named(packet.0, base_tick);
-    let (next, added) = ring.merge(next);
+    ring.note_named(packet.0, base_tick, &mut state.spare);
+    let (next, added) = ring.merge(next, &mut state.spare);
     // The same version again adds nothing unless it carries what the audience hid before, or a
     // teleport the first record did not have.
     if applied_at.is_some_and(|a| version < a) || (applied_at == Some(version) && !added && !teleport) {
@@ -1929,6 +2787,7 @@ fn apply_update(
         false,
         interp,
     );
+    return_refs(world, refs);
     Ok(())
 }
 
@@ -1978,9 +2837,497 @@ fn install(
     if interp {
         world.resource_mut::<ClientReplication>().step_capture = None;
     }
-    for (ci, outcome) in refs {
-        record_refs(world, e, *ci, outcome.clone(), tick, max_refs);
+    note_all_refs(world, e, refs, tick, max_refs);
+}
+
+/// A record's reference outcomes, noted under one borrow of the client state.
+fn note_all_refs(world: &mut World, e: Entity, refs: &[(u16, ApplyOutcome)], tick: NetTick, max_refs: usize) {
+    if refs.is_empty() {
+        return;
     }
+    let mut client = world.resource_mut::<ClientReplication>();
+    for (ci, outcome) in refs {
+        client.note_refs(e, *ci, outcome, tick, max_refs);
+    }
+}
+
+/// Which pose a fresh copy carries. The batch is one bundle type, so a run stays together only
+/// while every copy has the same kind and the same teleport bit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoseKind {
+    None,
+    Tr,
+    TrVel,
+    TrVelSteady,
+    TrSteady,
+}
+
+/// The pose values, already in this client's local frame.
+enum PoseBody {
+    None,
+    Tr(Transform),
+    TrVel(Transform, NetVelocity),
+    TrVelSteady(Transform, NetVelocity, NetSteady),
+    TrSteady(Transform, NetSteady),
+}
+
+/// One fresh bare copy waiting to be placed with the rest of its run.
+pub(super) struct QueuedFresh {
+    id: NetId,
+    mode: TransformReplication,
+    tick: NetTick,
+    kind: PoseKind,
+    teleport: bool,
+    pose: PoseBody,
+    value: ErasedComp,
+    notify: NotifyWhen,
+    refs: Vec<(u16, ApplyOutcome)>,
+}
+
+/// The open run of fresh bare copies. Empty between frames.
+#[derive(Default)]
+pub(super) struct FreshQueue {
+    ci: Option<u16>,
+    kind: Option<PoseKind>,
+    teleport: bool,
+    place: Option<fn(&mut World, &mut Vec<QueuedFresh>)>,
+    items: Vec<QueuedFresh>,
+}
+
+impl std::fmt::Debug for FreshQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreshQueue")
+            .field("len", &self.items.len())
+            .field("ci", &self.ci)
+            .finish()
+    }
+}
+
+struct FreshMeta {
+    id: NetId,
+    tick: NetTick,
+    notify: NotifyWhen,
+    refs: Vec<(u16, ApplyOutcome)>,
+}
+
+/// Clears the batch flag even when placing the run unwinds.
+struct ClearBatch<'a>(&'a mut World);
+
+impl Drop for ClearBatch<'_> {
+    fn drop(&mut self) {
+        if let Some(mut client) = self.0.get_resource_mut::<ClientReplication>() {
+            client.fresh_batch = false;
+        }
+    }
+}
+
+/// A root copy's transform in this client's local frame. A fresh bare copy names no parent and
+/// waits for none, which is the case [`super::to_local_frame`] treats as a root.
+fn local_root(world: &World, mut t: NetTransform) -> NetTransform {
+    let Some(offset) = crate::origin::wire_offset(world) else {
+        return t;
+    };
+    t.translation = crate::origin::wire_to_local(t.translation, offset);
+    t
+}
+
+/// The pose `CopyCore` would store, split into the bundle kind and its values.
+fn pose_parts(
+    world: &World,
+    mode: TransformReplication,
+    tick: NetTick,
+    transform: Option<(NetTransform, bool)>,
+    steady: bool,
+) -> (PoseKind, bool, PoseBody) {
+    let Some((t, teleport)) = transform else {
+        return (PoseKind::None, false, PoseBody::None);
+    };
+    let t = local_root(world, t);
+    let tr = super::pose_of(mode, &t, Transform::default());
+    let steady_c = super::steady_of(tick, &t, steady);
+    let (kind, pose) = match (t.velocity.map(NetVelocity), steady_c) {
+        (None, None) => (PoseKind::Tr, PoseBody::Tr(tr)),
+        (Some(v), None) => (PoseKind::TrVel, PoseBody::TrVel(tr, v)),
+        (Some(v), Some(s)) => (PoseKind::TrVelSteady, PoseBody::TrVelSteady(tr, v, s)),
+        (None, Some(s)) => (PoseKind::TrSteady, PoseBody::TrSteady(tr, s)),
+    };
+    (kind, teleport, pose)
+}
+
+/// Appends one fresh copy to the open run, placing the run first when the component or the pose
+/// changes so the two bundle types are not mixed.
+fn enqueue_fresh(
+    world: &mut World,
+    ci: u16,
+    place: fn(&mut World, &mut Vec<QueuedFresh>),
+    item: QueuedFresh,
+) {
+    let mismatch = {
+        let q = &world.resource::<ClientReplication>().fresh;
+        !q.items.is_empty() && (q.ci != Some(ci) || q.kind != Some(item.kind) || q.teleport != item.teleport)
+    };
+    if mismatch {
+        flush_fresh(world);
+    }
+    let q = &mut world.resource_mut::<ClientReplication>().fresh;
+    if q.items.is_empty() {
+        q.ci = Some(ci);
+        q.kind = Some(item.kind);
+        q.teleport = item.teleport;
+        q.place = Some(place);
+    }
+    q.items.push(item);
+}
+
+/// Places the open run. The item buffer's capacity stays on the client for the next run.
+fn flush_fresh(world: &mut World) {
+    let place = {
+        let mut client = world.resource_mut::<ClientReplication>();
+        if client.fresh.items.is_empty() {
+            return;
+        }
+        client.fresh.ci = None;
+        client.fresh.kind = None;
+        client.fresh.place.take()
+    };
+    let Some(place) = place else {
+        world.resource_mut::<ClientReplication>().fresh.items.clear();
+        return;
+    };
+    let mut items = std::mem::take(&mut world.resource_mut::<ClientReplication>().fresh.items);
+    place(world, &mut items);
+    let mut client = world.resource_mut::<ClientReplication>();
+    if client.fresh.items.is_empty() {
+        client.fresh.items = items;
+    }
+}
+
+/// Places the open run and hands its ids to the frame's spawn list.
+fn finish_fresh(world: &mut World, spawned_now: &mut Vec<NetId>) {
+    flush_fresh(world);
+    let mut client = world.resource_mut::<ClientReplication>();
+    if client.fresh_ids.is_empty() {
+        return;
+    }
+    spawned_now.append(&mut client.fresh_ids);
+}
+
+/// Places `items` as one archetype. Each bundle matches the one-placement spawn: `NetId` first,
+/// then the role, the transform mode, the pose and this component. `spawn_batch` reserves the
+/// table once and builds one bundle spawner for the whole run.
+pub(super) fn place_fresh<C: Component + ReplicateCodec>(world: &mut World, items: &mut Vec<QueuedFresh>) {
+    if items.is_empty() {
+        return;
+    }
+    let kind = items[0].kind;
+    let teleport = items[0].teleport;
+    let mut metas = Vec::with_capacity(items.len());
+    let mut lost = Vec::new();
+    match (kind, teleport) {
+        (PoseKind::None, false) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::None = it.pose else {
+                    return None;
+                };
+                Some(((it.id, NetRole::Proxy, NetTransformMode(it.mode)), v))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, false);
+        }
+        (PoseKind::None, true) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::None = it.pose else {
+                    return None;
+                };
+                Some((
+                    (it.id, NetRole::Proxy, NetTransformMode(it.mode)),
+                    (NetTeleported, v),
+                ))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, true);
+        }
+        (PoseKind::Tr, false) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::Tr(tr) = it.pose else {
+                    return None;
+                };
+                Some(((it.id, NetRole::Proxy, NetTransformMode(it.mode)), tr, v))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, false);
+        }
+        (PoseKind::Tr, true) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::Tr(tr) = it.pose else {
+                    return None;
+                };
+                Some((
+                    (it.id, NetRole::Proxy, NetTransformMode(it.mode)),
+                    tr,
+                    (NetTeleported, v),
+                ))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, true);
+        }
+        (PoseKind::TrVel, false) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::TrVel(tr, vel) = it.pose else {
+                    return None;
+                };
+                Some(((it.id, NetRole::Proxy, NetTransformMode(it.mode)), tr, vel, v))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, false);
+        }
+        (PoseKind::TrVel, true) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::TrVel(tr, vel) = it.pose else {
+                    return None;
+                };
+                Some((
+                    (it.id, NetRole::Proxy, NetTransformMode(it.mode)),
+                    tr,
+                    vel,
+                    (NetTeleported, v),
+                ))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, true);
+        }
+        (PoseKind::TrVelSteady, false) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::TrVelSteady(tr, vel, steady) = it.pose else {
+                    return None;
+                };
+                Some((
+                    (it.id, NetRole::Proxy, NetTransformMode(it.mode)),
+                    tr,
+                    vel,
+                    steady,
+                    v,
+                ))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, false);
+        }
+        (PoseKind::TrVelSteady, true) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::TrVelSteady(tr, vel, steady) = it.pose else {
+                    return None;
+                };
+                Some((
+                    (it.id, NetRole::Proxy, NetTransformMode(it.mode)),
+                    tr,
+                    vel,
+                    steady,
+                    (NetTeleported, v),
+                ))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, true);
+        }
+        (PoseKind::TrSteady, false) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::TrSteady(tr, steady) = it.pose else {
+                    return None;
+                };
+                Some(((it.id, NetRole::Proxy, NetTransformMode(it.mode)), tr, steady, v))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, false);
+        }
+        (PoseKind::TrSteady, true) => {
+            let bundles = drain_rows::<C, _>(items, &mut metas, &mut lost, |it, v| {
+                let PoseBody::TrSteady(tr, steady) = it.pose else {
+                    return None;
+                };
+                Some((
+                    (it.id, NetRole::Proxy, NetTransformMode(it.mode)),
+                    tr,
+                    steady,
+                    (NetTeleported, v),
+                ))
+            });
+            spawn_batched::<C, _>(world, bundles, metas, true);
+        }
+    }
+    if !lost.is_empty() {
+        world.resource_mut::<ClientReplication>().resync.extend(lost);
+    }
+}
+
+/// Moves each queued copy into `metas` and a bundle. A row whose pose is not this arm's, or whose
+/// value is not `C`, is reported in `lost` and left out of the batch.
+fn drain_rows<C, B>(
+    items: &mut Vec<QueuedFresh>,
+    metas: &mut Vec<FreshMeta>,
+    lost: &mut Vec<NetId>,
+    mut build: impl FnMut(QueuedFresh, C) -> Option<B>,
+) -> Vec<B>
+where
+    C: Component + Clone,
+{
+    let mut bundles = Vec::with_capacity(items.len());
+    for it in items.drain(..) {
+        let id = it.id;
+        let Some(v) = it.value.downcast_ref::<C>().cloned() else {
+            lost.push(id);
+            continue;
+        };
+        let tick = it.tick;
+        let notify = it.notify;
+        let mut it = it;
+        let refs = std::mem::take(&mut it.refs);
+        let Some(bundle) = build(it, v) else {
+            lost.push(id);
+            continue;
+        };
+        bundles.push(bundle);
+        metas.push(FreshMeta {
+            id,
+            tick,
+            notify,
+            refs,
+        });
+    }
+    bundles
+}
+
+/// Spawns `bundles` with one spawner and emits the same notices as one-placement spawn.
+fn spawn_batched<C, I>(world: &mut World, bundles: I, metas: Vec<FreshMeta>, teleport: bool)
+where
+    C: Component,
+    I: IntoIterator,
+    I::Item: Bundle<Effect: regia_ecs::ecs::bundle::NoBundleEffect>,
+{
+    let n_meta = metas.len();
+    if n_meta == 0 {
+        return;
+    }
+    let _span = tracing::trace_span!("net_client_spawn_place", count = n_meta).entered();
+    let spawned: Vec<Entity> = {
+        if let Some(mut client) = world.get_resource_mut::<ClientReplication>() {
+            client.fresh_batch = true;
+        }
+        let guard = ClearBatch(world);
+        guard.0.spawn_batch(bundles).collect()
+    };
+    let n = spawned.len().min(metas.len());
+    if metas.len() != spawned.len() {
+        let missing: Vec<NetId> = metas.iter().skip(n).map(|m| m.id).collect();
+        world.resource_mut::<ClientReplication>().resync.extend(missing);
+    }
+    if teleport {
+        world
+            .resource_mut::<NetEvents>()
+            .teleported
+            .extend(spawned.iter().take(n).copied());
+    }
+    if metas.iter().take(n).any(|m| m.notify != NotifyWhen::Never) {
+        let mut ev = world.get_resource_or_insert_with(NetChangedEvents::<C>::default);
+        for (meta, e) in metas.iter().zip(&spawned).take(n) {
+            if meta.notify != NotifyWhen::Never {
+                ev.items.push(NetChanged {
+                    entity: *e,
+                    previous: None,
+                });
+            }
+        }
+    }
+    {
+        let mut ev = world.resource_mut::<NetEvents>();
+        for (meta, e) in metas.iter().zip(&spawned).take(n) {
+            ev.spawned.push(NetSpawned {
+                entity: *e,
+                net_id: meta.id,
+            });
+        }
+    }
+    {
+        let mut client = world.resource_mut::<ClientReplication>();
+        client.fresh_ids.extend(metas.iter().take(n).map(|m| m.id));
+        #[cfg(test)]
+        {
+            client.one_placement_spawns += n;
+            if n >= 2 {
+                client.fresh_batched += n;
+            }
+        }
+    }
+    let max_refs = world
+        .get_resource::<crate::settings::NetSettings>()
+        .map_or(4096, |s| s.replication.max_pending_refs as usize);
+    for (meta, e) in metas.into_iter().zip(spawned).take(n) {
+        note_all_refs(world, e, &meta.refs, meta.tick, max_refs);
+        return_refs(world, meta.refs);
+    }
+}
+
+/// Whether a new bare copy that is not owned and names no parent may take the one-placement spawn
+/// of [`spawn_fresh_copy`]: no copy waits for a parent (the new copy cannot be anyone's waiting
+/// child or parent) and interpolation is not installed (the copy is not an interpolated proxy, so
+/// no step buffers or hidden start apply).
+fn one_placement_spawn(world: &World) -> bool {
+    let client = world.resource::<ClientReplication>();
+    #[cfg(test)]
+    if client.slow_spawns {
+        return false;
+    }
+    client.pending_parents.is_empty() && !world.contains_resource::<crate::interp::NetInterpolation>()
+}
+
+/// A new bare proxy copy (ADR-16247): its id, role, transform mode, transform, velocity, steady
+/// state and first replicated value are placed in one spawn instead of one archetype move per
+/// insert; its other values install as on the component-by-component path. The entity is
+/// allocated and mapped before it is placed, so hooks and observers find it in `NetEntities` as
+/// they do on that path. What that path does that a new copy of this kind does not need is left
+/// out: parent bookkeeping, the named interpolation profile (a new bare copy carries none before
+/// its values land), the step buffers and removing what a version no longer carries.
+#[allow(clippy::too_many_arguments)] // ADR-16247: the record's decoded state and the frame's spawn list.
+fn spawn_fresh_copy(
+    world: &mut World,
+    id: NetId,
+    tick: NetTick,
+    mode: TransformReplication,
+    transform: Option<(NetTransform, bool)>,
+    steady: bool,
+    registry: &ReplicationRegistry,
+    next: &ClientVersion,
+    refs: Vec<(u16, ApplyOutcome)>,
+    spawned_now: &mut Vec<NetId>,
+) -> Result<(), DecodeError> {
+    let e = world.entity_allocator().alloc();
+    world.resource_mut::<NetEntities>().insert(id, e);
+    let transform = transform.map(|(t, teleport)| (super::to_local_frame(world, e, t), teleport));
+    let core = CopyCore::new(id, mode, tick, transform, steady);
+    let mut comps = next
+        .comps
+        .iter()
+        .filter_map(|(ci, value)| registry.get(*ci).map(|c| (c, value)));
+    let spawned = match comps.next() {
+        Some((c, value)) => (c.spawn_copy)(world, e, core, value, c.options.notify),
+        None => super::spawn_core(world, e, core, ()),
+    };
+    if !spawned {
+        world.resource_mut::<NetEntities>().remove(id);
+        return Err(DecodeError::Invalid("copy spawn"));
+    }
+    let mut rest = comps.peekable();
+    if rest.peek().is_some() {
+        let map = world.resource::<NetEntities>().clone();
+        for (c, value) in rest {
+            let cx = CodecContext::new(&map);
+            (c.install)(world, e, value, &cx, true);
+        }
+    }
+    let max_refs = world
+        .get_resource::<crate::settings::NetSettings>()
+        .map_or(4096, |s| s.replication.max_pending_refs as usize);
+    note_all_refs(world, e, &refs, tick, max_refs);
+    return_refs(world, refs);
+    #[cfg(test)]
+    {
+        world.resource_mut::<ClientReplication>().one_placement_spawns += 1;
+    }
+    world.resource_mut::<NetEvents>().spawned.push(NetSpawned {
+        entity: e,
+        net_id: id,
+    });
+    spawned_now.push(id);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2005,6 +3352,54 @@ mod tests {
     }
 
     use super::*;
+
+    /// A spawn record's entry bits are a key only when every entry is in full and they fit the
+    /// key: a delta, a removal or a long entry list decode on their own. The key's reader ends
+    /// where the entries end.
+    #[test]
+    fn spawn_list_keys_take_only_short_full_entry_lists() {
+        /// An entry: component index, kind and its payload as `(value, bits)` runs.
+        type Entry<'a> = (u64, u64, &'a [(u64, u32)]);
+        let key = |entries: &[Entry]| {
+            let mut w = BitWriter::new();
+            super::super::write_entry_count(&mut w, entries.len());
+            for (ci, kind, payload) in entries {
+                w.write_varint(*ci);
+                w.write_bits(*kind, 2);
+                let len: u32 = payload.iter().map(|(_, n)| *n).sum();
+                w.write_varint(u64::from(len));
+                for (v, n) in payload.iter() {
+                    w.write_bits(*v, *n);
+                }
+            }
+            w.write_bits(0b1011, 4);
+            let bytes = w.finish();
+            let r = BitReader::new(&bytes);
+            SpawnLists::entry_bits(&r).map(|k| {
+                let mut end = k.end.clone();
+                (k.bits, k.words, end.read_bits(4).ok())
+            })
+        };
+        let full = ENTRY_FULL;
+        let a = key(&[(3, full, &[(0x1234, 16)]), (7, full, &[(5, 3)])]);
+        assert!(
+            a.is_some_and(|(bits, _, tail)| bits > 19 && tail == Some(0b1011)),
+            "{a:?}"
+        );
+        let b = key(&[(3, full, &[(0x1234, 16)]), (7, full, &[(6, 3)])]);
+        assert!(
+            a.zip(b).is_some_and(|(a, b)| a.1 != b.1),
+            "other values, other key"
+        );
+        assert!(key(&[(3, full, &[(1, 8)]), (7, ENTRY_DELTA, &[(1, 8)])]).is_none());
+        assert!(key(&[(3, ENTRY_REMOVED, &[])]).is_none());
+        assert!(
+            key(&[(3, full, &[(u64::MAX, 64); 5])]).is_none(),
+            "over the key's bits"
+        );
+        assert!(key(&[(3, full, &[(u64::MAX, 64), (u64::MAX, 64), (1, 64)])]).is_some());
+        assert!(key(&[]).is_some_and(|(bits, _, tail)| bits == 1 && tail == Some(0b1011)));
+    }
 
     /// ADR-8760: ownership bits for copies that never come stay bounded: a full map drops its
     /// older half, counted.
@@ -2308,6 +3703,7 @@ mod tests {
             let mut bits = BitWriter::new();
             bits.write_bytes(&vec![7; bytes]);
             OutRecord {
+                shape: None,
                 sent: SentRecord {
                     slot,
                     id: NetId(slot + 1),
@@ -2320,7 +3716,7 @@ mod tests {
                 kind: KIND_UPDATE,
                 version_ago: 0,
                 base_ago: Some(1),
-                fields: bits,
+                fields: bits.into(),
             }
         };
         let mut spare = Vec::new();
@@ -2375,6 +3771,7 @@ mod tests {
             let mut fields = BitWriter::new();
             fields.write_bits(0x1234_5678_9abc_def0, field_bits);
             let rec = OutRecord {
+                shape: None,
                 sent: SentRecord {
                     slot: 0,
                     id: NetId(id),
@@ -2387,7 +3784,7 @@ mod tests {
                 kind: KIND_REPEAT,
                 version_ago,
                 base_ago,
-                fields,
+                fields: fields.into(),
             };
             let mut w = BitWriter::new();
             rec.write_to(&mut w);
@@ -2541,7 +3938,7 @@ mod tests {
     }
 
     /// A record with a compressible body (mostly-zero bytes, like quantized state).
-    fn compressible_record(slot: u32, bytes: usize) -> OutRecord {
+    fn compressible_record(slot: u32, bytes: usize) -> OutRecord<'static> {
         let version = Arc::new(StateVersion {
             tick: NetTick(1),
             number: 0,
@@ -2556,6 +3953,7 @@ mod tests {
             bits.write_bits(u64::from(i as u8 / 16), 8);
         }
         OutRecord {
+            shape: None,
             sent: SentRecord {
                 slot,
                 id: NetId(slot + 1),
@@ -2568,13 +3966,13 @@ mod tests {
             kind: KIND_UPDATE,
             version_ago: 1,
             base_ago: Some(1),
-            fields: bits,
+            fields: bits.into(),
         }
     }
 
     /// The entropy-off frame, built by hand from the layout at the top of this file: this is the
     /// pinned protocol 2 layout the off mode must stay byte-identical to (spec 72 § 18).
-    fn hand_built_frame(tick: u32, seq: u32, records: &[OutRecord]) -> Vec<u8> {
+    fn hand_built_frame(tick: u32, seq: u32, records: &[OutRecord<'_>]) -> Vec<u8> {
         let mut body = BitWriter::new();
         for rec in records {
             rec.write_to(&mut body);
@@ -2588,8 +3986,43 @@ mod tests {
         w.finish()
     }
 
-    fn records_for(n: u32, bytes: usize) -> Vec<OutRecord> {
+    fn records_for(n: u32, bytes: usize) -> Vec<OutRecord<'static>> {
         (0..n).map(|i| compressible_record(i, bytes)).collect()
+    }
+
+    #[test]
+    fn reused_record_lists_leave_the_frames_unchanged() {
+        let mut fresh = StateLink::default();
+        let mut pooled = StateLink::default();
+        for _ in 0..4 {
+            pooled.keep_list(Vec::with_capacity(64));
+        }
+        let (a, placed_a) = fresh.assemble(NetTick(7), records_for(60, 40), 1200, &mut Vec::new());
+        let (b, placed_b) = pooled.assemble(NetTick(7), records_for(60, 40), 1200, &mut Vec::new());
+        assert!(
+            (2..=4).contains(&a.len()),
+            "the records span a few frames: {}",
+            a.len()
+        );
+        let bytes = |f: &[StatePacket]| f.iter().map(|p| p.bytes.clone()).collect::<Vec<_>>();
+        assert_eq!(bytes(&a), bytes(&b), "a reused list changes no byte");
+        assert_eq!(placed_a, placed_b);
+        // Every frame after the first fills a pooled list; the list left over after the last
+        // frame goes back.
+        assert_eq!(pooled.spare_lists.len(), 4 + 1 - a.len());
+        assert!(fresh.spare_lists.is_empty(), "a list never filled is not kept");
+    }
+
+    #[test]
+    fn the_list_pool_keeps_only_bounded_lists() {
+        let mut link = StateLink::default();
+        link.keep_list(Vec::new());
+        link.keep_list(Vec::with_capacity(MAX_SPARE_LIST_RECORDS + 1));
+        assert!(link.spare_lists.is_empty(), "no empty or oversized list is kept");
+        for _ in 0..MAX_SPARE_LISTS + 3 {
+            link.keep_list(Vec::with_capacity(8));
+        }
+        assert_eq!(link.spare_lists.len(), MAX_SPARE_LISTS);
     }
 
     #[test]
@@ -2775,9 +4208,9 @@ mod tests {
         for t in 1..=100u32 {
             if t > 5 {
                 assert!(ring.find(t - 5).is_some(), "tick {t}: the named baseline is held");
-                ring.note_named(t, t - 5);
+                ring.note_named(t, t - 5, &mut SpareComps::default());
             }
-            ring.merge(version(t));
+            ring.merge(version(t), &mut SpareComps::default());
             ring.last_packet = ring.last_packet.max(t);
             // The floor follows the named baseline by one to two margins.
             let oldest = ring.versions.front().map_or(0, |v| v.tick);
@@ -2808,13 +4241,13 @@ mod tests {
         assert!(!ring.late(101));
         // A late frame moves neither the floor nor the pending one.
         let named = ring.named;
-        ring.note_named(50, 45);
+        ring.note_named(50, 45, &mut SpareComps::default());
         assert_eq!(ring.named, named);
         assert_eq!(ring.floor, floor);
         // Without a named baseline (acknowledgments stopped) the count cap holds.
         let mut ring = EntityRing::default();
         for t in 1..=2 * STATE_VERSION_RING {
-            ring.merge(version(t));
+            ring.merge(version(t), &mut SpareComps::default());
         }
         assert_eq!(ring.versions.len(), STATE_VERSION_RING as usize);
     }

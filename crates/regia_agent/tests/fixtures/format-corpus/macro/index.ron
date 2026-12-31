@@ -1,0 +1,11 @@
+(
+    format: "macro",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "handwritten for .macro.ron v1 (ADR-15264)",
+            exercises: "the current version: one step and one promoted parameter",
+        ),
+    ],
+)

@@ -12,7 +12,7 @@
 //! No golden image: every check compares frames of the same run.
 //! `REGIA_WATER_FRAME_DUMP=<dir>` writes the frames as PNGs (evidence; not compared).
 
-use regia_core::glam::{Mat4, Vec3};
+use regia_core::glam::{Mat3, Mat4, Quat, Vec3};
 use regia_render::{
     DirectionalLightUniform, FrameQuality, FrameRenderer, LabMaterial, LabMesh, LabScene,
     PlanarReflectionSettings, PostSettings, ReflectionPlane, RenderDevice,
@@ -95,6 +95,7 @@ fn settings() -> PlanarReflectionSettings {
         resolution_scale: 0.5,
         max_distance: 200.0,
         clip_plane_bias: 0.05,
+        ..PlanarReflectionSettings::default()
     }
 }
 
@@ -325,5 +326,233 @@ fn wavy_body_without_its_planar_reflection_is_unchanged() {
     assert!(
         differing(&none, &own) > (W * H / 50) as usize,
         "the body's own planar reflection changes it"
+    );
+}
+
+/// A tilted mirror, beside the calm pond. The off-screen cube's image lands on the mirror,
+/// disjoint from the pond's image of [`CUBE`].
+const MIRROR_CENTER: [f32; 3] = [1.745, 1.4, -2.0];
+const MIRROR_NORMAL: [f32; 3] = [-0.5631124, 0.51621133, 0.64531416];
+const OFFSCREEN: [f32; 3] = [-0.698, 3.64, 0.8];
+const OFF_HALF: f32 = 0.45;
+
+fn quat_y_to(normal: Vec3) -> Quat {
+    let dot = Vec3::Y.dot(normal).clamp(-1.0, 1.0);
+    if dot > 0.9999 {
+        Quat::IDENTITY
+    } else if dot < -0.9999 {
+        Quat::from_rotation_x(std::f32::consts::PI)
+    } else {
+        Quat::from_axis_angle(Vec3::Y.cross(normal).normalize(), dot.acos())
+    }
+}
+
+fn orient_mesh(
+    vertices: &[regia_render::LabVertex],
+    rotation: Quat,
+    origin: Vec3,
+) -> Vec<regia_render::LabVertex> {
+    let linear = Mat3::from_quat(rotation);
+    vertices
+        .iter()
+        .map(|vertex| {
+            let position = linear * Vec3::from_array(vertex.position) + origin;
+            let normal = (linear * Vec3::from_array(vertex.normal)).normalize_or_zero();
+            let tangent = linear * Vec3::new(vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]);
+            regia_render::LabVertex {
+                position: position.to_array(),
+                normal: normal.to_array(),
+                tangent: [tangent.x, tangent.y, tangent.z, vertex.tangent[3]],
+                ..*vertex
+            }
+        })
+        .collect()
+}
+
+fn axis_corners(center: Vec3, half: f32) -> [Vec3; 8] {
+    let mut corners = [Vec3::ZERO; 8];
+    for corner in 0..8_u32 {
+        let sign = |bit: u32| if corner & bit == 0 { -half } else { half };
+        corners[corner as usize] = center + Vec3::new(sign(1), sign(2), sign(4));
+    }
+    corners
+}
+
+fn mirror_corners() -> [Vec3; 8] {
+    let rotation = quat_y_to(Vec3::from_array(MIRROR_NORMAL).normalize());
+    let linear = Mat3::from_quat(rotation);
+    let half = Vec3::new(0.7, 0.015, 0.55);
+    let mut corners = [Vec3::ZERO; 8];
+    for corner in 0..8_u32 {
+        let sign = |bit: u32| if corner & bit == 0 { -1.0 } else { 1.0 };
+        let local = Vec3::new(sign(1) * half.x, sign(2) * half.y, sign(4) * half.z);
+        corners[corner as usize] = linear * local + Vec3::from_array(MIRROR_CENTER);
+    }
+    corners
+}
+
+/// Screen box of points that are in front of the eye. Returns whether every point is in front.
+fn screen_box(points: &[Vec3]) -> (f32, f32, f32, f32, bool) {
+    let main = main_clip_from_world();
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let mut front = true;
+    for point in points {
+        let clip = main * point.extend(1.0);
+        if clip.w <= 0.0 {
+            front = false;
+        }
+        let x = (clip.x / clip.w * 0.5 + 0.5) * W as f32;
+        let y = (0.5 - clip.y / clip.w * 0.5) * H as f32;
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    (x0, y0, x1, y1, front)
+}
+
+fn boxes_disjoint(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1
+}
+
+fn box_inside(inner: (f32, f32, f32, f32), outer: (f32, f32, f32, f32)) -> bool {
+    inner.0 >= outer.0 && inner.1 >= outer.1 && inner.2 <= outer.2 && inner.3 <= outer.3
+}
+
+/// Pixels in `region` that became redder than the screen-space frame.
+fn redder(before: &[u8], after: &[u8], region: (f32, f32, f32, f32)) -> (usize, usize) {
+    let (x0, y0, x1, y1) = region;
+    let (mut inside, mut red) = (0_usize, 0_usize);
+    for (index, (p, q)) in before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let (x, y) = ((index as u32 % W) as f32 + 0.5, (index as u32 / W) as f32 + 0.5);
+        if !(x0..x1).contains(&x) || !(y0..y1).contains(&y) {
+            continue;
+        }
+        inside += 1;
+        let [r0, b0] = [p[0], p[2]].map(i32::from);
+        let [r1, g1, b1] = [q[0], q[1], q[2]].map(i32::from);
+        if r1 - b1 > r0 - b0 + 8 && r1 > g1 && r1 > b1 {
+            red += 1;
+        }
+    }
+    (inside, red)
+}
+
+/// The pond, a tilted mirror, the high cube and a second red cube that the main view cannot see.
+fn mirror_lab() -> LabScene {
+    let mut scene = lab();
+    let (off, off_i) = regia_render::box_mesh([OFF_HALF; 3]);
+    scene.meshes.push(LabMesh {
+        vertices: regia_render::translate_mesh(&off, OFFSCREEN),
+        indices: off_i,
+        material: 0,
+        ..LabMesh::unskinned()
+    });
+    scene.materials.push(LabMaterial {
+        base_color: [0.02, 0.02, 0.03, 1.0],
+        metallic: 1.0,
+        roughness: 0.0,
+        emissive: [0.0, 0.0, 0.0],
+        emissive_intensity: 0.0,
+        ..LabMaterial::default()
+    });
+    let (mirror, mirror_i) = regia_render::box_mesh([0.7, 0.015, 0.55]);
+    let normal = Vec3::from_array(MIRROR_NORMAL).normalize();
+    scene.meshes.push(LabMesh {
+        vertices: orient_mesh(&mirror, quat_y_to(normal), Vec3::from_array(MIRROR_CENTER)),
+        indices: mirror_i,
+        material: 1,
+        ..LabMesh::unskinned()
+    });
+    scene
+}
+
+fn render_planes(device: &RenderDevice, lab: &LabScene, planes: &[ReflectionPlane]) -> Vec<u8> {
+    let scene = lab.as_frame_scene_with_quality(FrameQuality::LAB);
+    let mut renderer = FrameRenderer::new();
+    renderer.set_ddgi_enabled(Some(false));
+    let water = WaterRenderer::new(device);
+    water.set_tier(WaterTier::High);
+    water.set_clock(WaterClock {
+        tick: 120,
+        ..WaterClock::default()
+    });
+    water.set_bodies(&[&pond()]);
+    water.set_ambient_lux(15_000.0);
+    renderer.set_translucent_layers(vec![water.layer()]);
+    for (slot, plane) in planes.iter().copied().enumerate() {
+        renderer
+            .render_planar_reflection(
+                device,
+                slot as u32,
+                lab.as_frame_scene_with_quality(FrameQuality::LAB),
+                plane,
+                &settings(),
+            )
+            .unwrap_or_else(|err| panic!("planar reflection: {err}"));
+    }
+    renderer
+        .render_offscreen(device, &scene)
+        .unwrap_or_else(|err| panic!("main frame: {err}"))
+        .pixels
+}
+
+/// A flat mirror and a calm pond both show a red cube the main camera cannot see, so a
+/// screen-space reflection has nothing to trace. No golden: the check is the rise in red
+/// against the same scene drawn without the planar views.
+#[test]
+fn a_mirror_and_calm_water_show_an_offscreen_cube() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let main = main_clip_from_world();
+    for corner in axis_corners(Vec3::from_array(OFFSCREEN), OFF_HALF) {
+        let clip = main * corner.extend(1.0);
+        assert!(clip.w <= 0.0, "the second cube is on screen: {clip}");
+    }
+    let water_box = mirrored_cube_box();
+    let mirror_plane =
+        ReflectionPlane::through(Vec3::from_array(MIRROR_CENTER), Vec3::from_array(MIRROR_NORMAL))
+            .unwrap_or_else(|| panic!("the mirror plane is finite"));
+    let image: Vec<Vec3> = axis_corners(Vec3::from_array(OFFSCREEN), OFF_HALF)
+        .into_iter()
+        .map(|point| mirror_plane.mirror_point(point))
+        .collect();
+    let (ix0, iy0, ix1, iy1, image_front) = screen_box(&image);
+    assert!(image_front, "the mirror image is behind the eye");
+    let image_box = (ix0, iy0, ix1, iy1);
+    let (mx0, my0, mx1, my1, mirror_front) = screen_box(&mirror_corners());
+    assert!(mirror_front, "the mirror is behind the eye");
+    let mirror_box = (mx0, my0, mx1, my1);
+    assert!(
+        box_inside(image_box, mirror_box),
+        "the image ({image_box:?}) is outside the mirror ({mirror_box:?})"
+    );
+    assert!(
+        boxes_disjoint(image_box, water_box),
+        "the mirror image overlaps the pond's image"
+    );
+    let scene = mirror_lab();
+    let screen_space = render_planes(&device, &scene, &[]);
+    let planar = render_planes(
+        &device,
+        &scene,
+        &[ReflectionPlane::horizontal(LEVEL), mirror_plane],
+    );
+    dump("mirror_and_pond_screen_space", &screen_space);
+    dump("mirror_and_pond_planar", &planar);
+    let (water_inside, water_red) = redder(&screen_space, &planar, water_box);
+    assert!(
+        water_red * 4 >= water_inside && water_red >= 6,
+        "the pond shows the high cube: {water_red} of {water_inside}"
+    );
+    let (mirror_inside, mirror_red) = redder(&screen_space, &planar, image_box);
+    assert!(
+        mirror_red * 4 >= mirror_inside && mirror_red >= 6,
+        "the mirror shows the off-screen cube: {mirror_red} of {mirror_inside}"
     );
 }

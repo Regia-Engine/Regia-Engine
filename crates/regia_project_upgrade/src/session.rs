@@ -17,10 +17,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regia_agent::protocol::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -108,9 +109,9 @@ pub struct Role {
     #[serde(default)]
     pub driver: Option<String>,
     /// Whether the role is meant to render. The harness passes it to the build as
-    /// `REGIA_SESSION_RENDER` (`1` or `0`); it does not choose the renderer itself. A desktop
-    /// build still opens its window with `false` unless the game reads the variable or the build is
-    /// a `server`-feature (headless) build.
+    /// `REGIA_SESSION_RENDER` (`1` or `0`). A game that starts through `regia::run_with` opens no
+    /// window, surface or GPU device when the value is `0`. Any other value keeps the window. A
+    /// `server`-feature build has no window either way.
     #[serde(default)]
     pub render: bool,
     /// Extra environment variables.
@@ -220,12 +221,19 @@ pub enum SessionError {
         log_tail: String,
     },
     /// A process never published its agent endpoint within the attempt budget.
-    #[error("{instance} did not publish an agent endpoint within {attempts} attempts")]
+    #[error(
+        "{instance} did not publish an agent endpoint within {:.1} s ({attempts} attempts); log tail:\n{log_tail}",
+        .waited.as_secs_f64()
+    )]
     NotReady {
         /// `role-index`.
         instance: String,
         /// Attempts made.
         attempts: u32,
+        /// Time the attempts took.
+        waited: Duration,
+        /// Last lines of its output.
+        log_tail: String,
     },
 }
 
@@ -524,13 +532,15 @@ impl LaunchOptions {
     }
 }
 
-/// A launched process.
+/// A launched process. Dropping it kills a process that still runs, so a launch that unwinds leaves
+/// none behind; [`Process::stop`] is the orderly end.
 pub struct Process {
     /// Which instance.
     pub instance: Instance,
     /// The child.
     pub child: Child,
     stdin: Option<ChildStdin>,
+    automation_token: String,
     /// The artifact folder.
     pub dir: PathBuf,
     /// The agent directory (`<dir>/agent`).
@@ -567,13 +577,18 @@ pub fn spawn_instance(spec: &SpawnSpec<'_>) -> Result<Process, SessionError> {
         fs::File::create(spec.dir.join(name))
             .map_err(io_err(format!("creating {name} in {}", spec.dir.display())))
     };
+    let automation_token = regia_agent::endpoint::new_token();
     let mut cmd = Command::new(spec.exe);
     cmd.args(spec.args)
         .env(AGENT_DIR_ENV, &agent_dir)
+        // The processes of a session cannot share one port; a role that names its own keeps it.
+        .env_remove(regia_agent::transport::AGENT_PORT_ENV)
         .env("REGIA_SESSION_ROLE", &spec.instance.role)
         .env("REGIA_SESSION_INDEX", spec.instance.index.to_string())
         .env("REGIA_SESSION_RENDER", if spec.render { "1" } else { "0" })
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        .env("REGIA_AUTOMATION_TOKEN", &automation_token)
+        .env("REGIA_AUTOMATION_METHODS", "*")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(open("stdout.log")?))
         .stderr(Stdio::from(open("stderr.log")?));
@@ -588,11 +603,15 @@ pub fn spawn_instance(spec: &SpawnSpec<'_>) -> Result<Process, SessionError> {
         instance: spec.instance.clone(),
         child,
         stdin,
+        automation_token,
         dir: spec.dir.to_path_buf(),
         agent_dir,
         stopped_by_harness: false,
     })
 }
+
+/// Log lines a failure message quotes.
+const LOG_TAIL_LINES: usize = 20;
 
 /// Last `lines` lines of a process's stdout then stderr, for failure messages.
 pub fn log_tail(dir: &Path, lines: usize) -> String {
@@ -609,19 +628,20 @@ pub fn log_tail(dir: &Path, lines: usize) -> String {
 /// Waits for a process to publish its agent endpoint, within `poll`. A process that exits first is
 /// [`SessionError::ExitedBeforeReady`].
 pub fn wait_ready(process: &mut Process, poll: Poll) -> Result<(Endpoint, String), SessionError> {
+    let started = Instant::now();
     for _ in 0..poll.max_attempts {
-        if let Ok(found) = regia_agent::endpoint::read(&process.agent_dir) {
-            return Ok(found);
+        if let Ok((endpoint, _)) = regia_agent::endpoint::read(&process.agent_dir) {
+            return Ok((endpoint, process.automation_token.clone()));
         }
         if let Ok(Some(status)) = process.child.try_wait() {
             // The endpoint may have been written just before the exit.
-            if let Ok(found) = regia_agent::endpoint::read(&process.agent_dir) {
-                return Ok(found);
+            if let Ok((endpoint, _)) = regia_agent::endpoint::read(&process.agent_dir) {
+                return Ok((endpoint, process.automation_token.clone()));
             }
             return Err(SessionError::ExitedBeforeReady {
                 instance: process.instance.key(),
                 code: status.code(),
-                log_tail: log_tail(&process.dir, 20),
+                log_tail: log_tail(&process.dir, LOG_TAIL_LINES),
             });
         }
         poll.pause();
@@ -629,6 +649,8 @@ pub fn wait_ready(process: &mut Process, poll: Poll) -> Result<(Endpoint, String
     Err(SessionError::NotReady {
         instance: process.instance.key(),
         attempts: poll.max_attempts,
+        waited: started.elapsed(),
+        log_tail: log_tail(&process.dir, LOG_TAIL_LINES),
     })
 }
 
@@ -653,10 +675,51 @@ impl Process {
     }
 }
 
-/// Port assignment from the OS: bind port 0, read the number, release it.
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Numbers [`PortHold::new`] tries before it gives up.
+const PORT_ATTEMPTS: u32 = 64;
+
+/// A loopback port number taken for UDP and TCP alike until this drops. A game binds its number as
+/// UDP and a web or HTTP role as TCP, and the OS counts the two separately. Holding the numbers of a
+/// whole session also keeps the OS from assigning one twice.
+struct PortHold {
+    port: u16,
+    _udp: UdpSocket,
+    _tcp: TcpListener,
+}
+
+impl PortHold {
+    fn new() -> std::io::Result<Self> {
+        let mut last = None;
+        for _ in 0..PORT_ATTEMPTS {
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let port = udp.local_addr()?.port();
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(tcp) => {
+                    return Ok(Self {
+                        port,
+                        _udp: udp,
+                        _tcp: tcp,
+                    });
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::ErrorKind::AddrInUse.into()))
+    }
+}
+
+/// Port assignment from the OS: a loopback number free for UDP and TCP, released on return.
 pub fn free_port() -> std::io::Result<u16> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(listener.local_addr()?.port())
+    PortHold::new().map(|hold| hold.port)
 }
 
 /// Expands `{server}`, `{port}` and `{param:key}` in one argument. Unknown `{param:..}` keys stay as
@@ -1022,7 +1085,7 @@ pub fn executable_from_cargo_json(output: &str, package: &str) -> Option<PathBuf
 }
 
 fn build_cargo(package: &str, profile: &str, base: &Path) -> Result<PathBuf, SessionError> {
-    let output = Command::new("cargo")
+    let output = regia_core::program::command("cargo")
         .args([
             "build",
             "-p",
@@ -1128,12 +1191,15 @@ pub fn launch(session: &Session, opts: &LaunchOptions) -> Result<SessionOutcome,
     let default_connector = ws_connector();
     let connector = opts.connector.as_ref().unwrap_or(&default_connector);
 
-    // Ports: every server instance gets one from the OS; `{server}` is the first server's address.
+    // Ports: every instance gets one from the OS, held until that instance starts; `{server}` is the
+    // first server's address.
     let mut ports: BTreeMap<String, u16> = BTreeMap::new();
+    let mut held: BTreeMap<String, PortHold> = BTreeMap::new();
     let mut server_addr: Option<String> = None;
     for role in session.roles.iter().filter(|r| r.remote.is_none()) {
         for index in 0..role.count {
-            let port = free_port().map_err(io_err("assigning a port"))?;
+            let hold = PortHold::new().map_err(io_err("assigning a port"))?;
+            let port = hold.port;
             let key = Instance {
                 role: role.name.clone(),
                 index,
@@ -1142,7 +1208,8 @@ pub fn launch(session: &Session, opts: &LaunchOptions) -> Result<SessionOutcome,
             if role.kind == RoleKind::Server && server_addr.is_none() {
                 server_addr = Some(format!("127.0.0.1:{port}"));
             }
-            ports.insert(key, port);
+            ports.insert(key.clone(), port);
+            held.insert(key, hold);
         }
     }
 
@@ -1206,6 +1273,7 @@ pub fn launch(session: &Session, opts: &LaunchOptions) -> Result<SessionOutcome,
                 }
                 continue;
             }
+            held.remove(&instance.key());
             let mut process = match spawn_one(role, &instance) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1223,12 +1291,12 @@ pub fn launch(session: &Session, opts: &LaunchOptions) -> Result<SessionOutcome,
                 }
             };
             let link = if opts.drive_tests {
-                match connect_ready(connector, &instance, &endpoint, &token, opts.poll) {
+                match connect_process(connector, &mut process, &endpoint, &token, opts.poll) {
                     Ok(l) => Some(l),
                     Err(e) => {
                         process.stop(opts.poll);
                         stop_all(&mut running, opts.poll);
-                        return fail_launch(&root, SessionError::Invalid(format!("{}: {e}", instance.key())));
+                        return fail_launch(&root, e);
                     }
                 }
             } else {
@@ -1322,8 +1390,7 @@ pub fn launch(session: &Session, opts: &LaunchOptions) -> Result<SessionOutcome,
                             }
                         };
                         let ready = wait_ready(&mut process, opts.poll).and_then(|(endpoint, token)| {
-                            connect_ready(connector, &instance, &endpoint, &token, opts.poll)
-                                .map_err(|e| SessionError::Invalid(format!("{}: {e}", instance.key())))
+                            connect_process(connector, &mut process, &endpoint, &token, opts.poll)
                         });
                         match ready {
                             Ok(link) => {
@@ -1529,6 +1596,43 @@ fn open_progress(path: &Path, opts: &LaunchOptions) -> Result<Progress, SessionE
     })
 }
 
+/// Why a script call that answered still failed: `play.wait_until` and `play.expect` report an unmet
+/// condition in their result, not as a protocol error.
+fn unmet_answer(method: &str, params: &Value, answer: &Value) -> Option<String> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    match method {
+        "play.wait_until" if answer["satisfied"] == false => {
+            let budget = params["timeout_ms"]
+                .as_u64()
+                .map_or_else(|| "default".to_owned(), |ms| format!("{ms} ms"));
+            let why: Vec<String> = [text(&answer["detail"]), text(&answer["last_error"])]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect();
+            Some(format!(
+                "the condition did not hold within its {budget} time-out (waited {} ms): {}",
+                answer["waited_ms"],
+                why.join("; ")
+            ))
+        }
+        "play.expect" if answer["pass"] == false => {
+            let failed: Vec<String> = answer["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|result| result["pass"] == false)
+                .map(|result| {
+                    let (detail, error) = (text(&result["detail"]), text(&result["error"]));
+                    let why = if error.is_empty() { detail } else { error };
+                    format!("`{}`: {why}", text(&result["name"]))
+                })
+                .collect();
+            Some(format!("not as expected: {}", failed.join("; ")))
+        }
+        _ => None,
+    }
+}
+
 /// Harness-driven calls of one instance, before its tests.
 fn run_script_calls(
     session: &Session,
@@ -1546,9 +1650,14 @@ fn run_script_calls(
         .iter()
         .filter(|c| target_matches(&c.role, instance))
     {
-        if let Err(e) = link.call(&call.call, call.params.clone().unwrap_or_else(|| json!({}))) {
+        let params = call.params.clone().unwrap_or_else(|| json!({}));
+        let failure = match link.call(&call.call, params.clone()) {
+            Ok(answer) => unmet_answer(&call.call, &params, &answer),
+            Err(e) => Some(e),
+        };
+        if let Some(why) = failure {
             reasons.push(format!(
-                "{}: script call `{}` failed: {e}",
+                "{}: script call `{}` failed: {why}",
                 instance.key(),
                 call.call
             ));
@@ -1573,7 +1682,13 @@ fn finish_session(
             .any(|(_, verdict, _)| matches!(verdict.as_str(), "Aborted" | "Undecided"));
     for p in &processes {
         if !p.stopped_by_harness && !p.remote && p.exit_code != Some(0) {
-            reasons.push(format!("{} exited with {:?}", p.instance, p.exit_code));
+            let mut reason = format!("{} exited with {:?}", p.instance, p.exit_code);
+            let tail = log_tail(&root.join(&p.instance), LOG_TAIL_LINES);
+            if !tail.is_empty() {
+                reason.push_str("; log tail:\n");
+                reason.push_str(&tail);
+            }
+            reasons.push(reason);
         }
         for (name, verdict, message) in &p.tests {
             if verdict != "Passed" {
@@ -1666,6 +1781,51 @@ pub fn connect_ready(
     token: &str,
     poll: Poll,
 ) -> Result<Box<dyn AgentLink>, String> {
+    connect_while(connector, instance, endpoint, token, poll, || None).map_err(|e| match e {
+        ConnectError::Late(why) => why,
+        ConnectError::Exited(code) => format!("the process exited with {code:?}"),
+    })
+}
+
+/// [`connect_ready`] for a process this harness started: one that ends before it answers is
+/// [`SessionError::ExitedBeforeReady`], without waiting out the budget.
+fn connect_process(
+    connector: &Connector,
+    process: &mut Process,
+    endpoint: &Endpoint,
+    token: &str,
+    poll: Poll,
+) -> Result<Box<dyn AgentLink>, SessionError> {
+    let instance = process.instance.clone();
+    let connected = connect_while(connector, &instance, endpoint, token, poll, || process.exited());
+    connected.map_err(|e| match e {
+        ConnectError::Late(why) => SessionError::Invalid(format!("{}: {why}", instance.key())),
+        ConnectError::Exited(code) => SessionError::ExitedBeforeReady {
+            instance: instance.key(),
+            code,
+            log_tail: log_tail(&process.dir, LOG_TAIL_LINES),
+        },
+    })
+}
+
+/// Why no connection was made.
+enum ConnectError {
+    /// The process ended, with this exit code.
+    Exited(Option<i32>),
+    /// The attempts ran out.
+    Late(String),
+}
+
+/// Tries to connect within `poll`; after a failed attempt, `exited` says whether to give up.
+fn connect_while(
+    connector: &Connector,
+    instance: &Instance,
+    endpoint: &Endpoint,
+    token: &str,
+    poll: Poll,
+    mut exited: impl FnMut() -> Option<Option<i32>>,
+) -> Result<Box<dyn AgentLink>, ConnectError> {
+    let started = Instant::now();
     let mut last = String::from("never tried");
     for _ in 0..poll.max_attempts {
         match connector(instance, endpoint, token) {
@@ -1675,9 +1835,16 @@ pub fn connect_ready(
             },
             Err(e) => last = e,
         }
+        if let Some(code) = exited() {
+            return Err(ConnectError::Exited(code));
+        }
         poll.pause();
     }
-    Err(format!("agent not ready: {last}"))
+    Err(ConnectError::Late(format!(
+        "agent not ready within {:.1} s ({} attempts): {last}",
+        started.elapsed().as_secs_f64(),
+        poll.max_attempts
+    )))
 }
 
 enum DriveError {

@@ -13,7 +13,9 @@ This returns position `[0,0,0]`, velocity `[0,0,0]`, `landed:1`, `present:true`,
 and compare the state hashes. All request fields are required; unknown fields are errors.
 Vectors use meters, seconds, and world +Y up. `floor_normal` must be upward and unit length within
 `normal_tolerance` in squared length. `tick_hz` must be positive; restitution and rest speed must
-be nonnegative. `age <= max_ticks`; `max_impacts` bounds collisions within a tick. The plane
+be nonnegative. `age <= max_ticks`; `max_impacts` bounds collisions within a tick. The
+method never replays more than 65,536 ticks or resolves more than 64 impacts in a tick: a higher
+`max_ticks` or `max_impacts` counts as that limit. The plane
 needs no triangle budget. Limits and tolerances are caller settings, not timeouts.
 
 Errors are `debris_invalid_input` (invalid shape, non-finite value, normal, or parameter),

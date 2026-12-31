@@ -26,6 +26,8 @@ use regia_render::{
 };
 
 use crate::ambient::{AmbientLifeGpu, AmbientLifeHandle};
+use crate::coverage::{VfxDeviceOffer, shortfalls};
+use crate::cpu_fallback::{MAX_CPU_PARTICLES, VfxCpuFallback};
 use crate::decal_cull::DecalCullStats;
 use crate::decal_forward::ForwardFeedState;
 use crate::gpu::{TrailVertex, VfxCamera, VfxError, VfxGpu, VfxLighting, VfxProfile};
@@ -126,6 +128,8 @@ struct VfxLayer {
     forward: Option<Arc<Mutex<ForwardFeedState>>>,
     /// Ambient life (ADR-3024); `None` where the host owns the layer without it.
     ambient: Option<AmbientLifeHandle>,
+    /// Published water surface depth and column optics for the current frame (ADR-15783).
+    pending_water: Mutex<Option<regia_render::LayerWaterSurface>>,
 }
 
 impl VfxLayer {
@@ -166,6 +170,7 @@ impl VfxLayer {
                 camera: VfxCamera {
                     eye: Vec3::from_array(camera.eye),
                     target: Vec3::from_array(camera.target),
+                    up: Vec3::from_array(camera.up),
                     fov_y: camera.fov_y,
                     near: camera.near,
                     far: camera.far,
@@ -208,6 +213,7 @@ impl VfxLayer {
                 camera: VfxCamera {
                     eye: Vec3::from_array(camera.eye),
                     target: Vec3::from_array(camera.target),
+                    up: Vec3::from_array(camera.up),
                     fov_y: camera.fov_y,
                     near: camera.near,
                     far: camera.far,
@@ -249,12 +255,20 @@ impl TranslucentLayer for VfxLayer {
         // clock stops while idle, as `VfxGpu::is_idle` allows; the next spawn starts a new window.
         let idle = gpu.is_idle();
         self.effects_idle.store(idle, Ordering::Relaxed);
+        let water_surface = self.pending_water.lock().ok().and_then(|mut slot| slot.take());
         if !idle {
             gpu.set_depth_view(Some(depth));
+            gpu.set_water_surface(
+                water_surface.as_ref(),
+                camera.hdr,
+                camera.display_exposure,
+                camera.exposure,
+            );
         }
         let vfx_camera = VfxCamera {
             eye: Vec3::from_array(camera.eye),
             target: Vec3::from_array(camera.target),
+            up: Vec3::from_array(camera.up),
             fov_y: camera.fov_y,
             near: camera.near,
             far: camera.far,
@@ -298,6 +312,16 @@ impl TranslucentLayer for VfxLayer {
     fn bind_decal_targets(&self, receiver: Option<&wgpu::TextureView>, scene: Option<&wgpu::TextureView>) {
         let Ok(mut gpu) = self.gpu.lock() else { return };
         gpu.set_material_views(receiver, scene);
+    }
+
+    fn wants_water_surface(&self) -> bool {
+        self.live() && self.gpu.lock().is_ok_and(|gpu| !gpu.is_idle())
+    }
+
+    fn bind_water_surface(&self, surface: Option<&regia_render::LayerWaterSurface>) {
+        if let Ok(mut slot) = self.pending_water.lock() {
+            *slot = surface.cloned();
+        }
     }
 
     fn precipitation_occlusion_request(&self) -> Option<regia_render::PrecipOcclusionRequest> {
@@ -399,6 +423,7 @@ impl TranslucentLayer for VfxLayer {
             effects_idle: AtomicBool::new(self.effects_idle.load(Ordering::Relaxed)),
             forward: self.forward.clone(),
             ambient: self.ambient.clone(),
+            pending_water: Mutex::new(None),
         }))
     }
 
@@ -461,6 +486,7 @@ fn runtime_layer(
         effects_idle: AtomicBool::new(false),
         forward: Some(Arc::clone(&handle.forward)),
         ambient: None,
+        pending_water: Mutex::new(None),
     }
 }
 
@@ -486,6 +512,7 @@ pub fn translucent_layer_with_dt(gpu: Arc<Mutex<VfxGpu>>, dt: Arc<Mutex<f32>>) -
         effects_idle: AtomicBool::new(false),
         forward: None,
         ambient: None,
+        pending_water: Mutex::new(None),
     })
 }
 
@@ -506,6 +533,7 @@ pub fn translucent_layer_with_precipitation(
         effects_idle: AtomicBool::new(false),
         forward: None,
         ambient: None,
+        pending_water: Mutex::new(None),
     })
 }
 
@@ -528,6 +556,7 @@ pub fn translucent_layer_with_ambient_life(
         effects_idle: AtomicBool::new(false),
         forward: None,
         ambient: Some(ambient),
+        pending_water: Mutex::new(None),
     })
 }
 
@@ -543,6 +572,41 @@ pub struct VfxRuntimePlugin;
 fn drop_gpu_for_device_recovery(world: &mut World) {
     world.remove_resource::<VfxGpuHandle>();
     world.remove_resource::<VfxGpuFailed>();
+    world.remove_resource::<VfxCpuFallback>();
+}
+
+/// Whether this device and profile run the effects on the CPU. The first call for a pair compares
+/// what the GPU context needs with what the device offers; a device that falls short gets the CPU
+/// layer and one log line naming every missing item, and no GPU context is built.
+fn runs_on_the_cpu(world: &mut World, device: &RenderDevice, profile: VfxProfile) -> bool {
+    if let Some(fallback) = world.get_resource::<VfxCpuFallback>()
+        && fallback.serves(device, &profile)
+    {
+        return true;
+    }
+    let offer = VfxDeviceOffer::of(device, &runtime_formats(world, device));
+    let missing = shortfalls(&profile, &offer);
+    if missing.is_empty() {
+        world.remove_resource::<VfxCpuFallback>();
+        return false;
+    }
+    let list = missing
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::warn!(
+        target: "regia_vfx",
+        "this device does not cover the GPU effects path ({list}); effects run on the CPU, \
+         at most {MAX_CPU_PARTICLES} particles drawn as round sprites"
+    );
+    let fallback = VfxCpuFallback::new(device, profile, missing);
+    world
+        .resource_mut::<RuntimeRenderer>()
+        .0
+        .set_translucent_layers(vec![Arc::new(fallback.layer(device))]);
+    world.insert_resource(fallback);
+    true
 }
 
 impl Plugin for VfxRuntimePlugin {
@@ -557,6 +621,7 @@ impl Plugin for VfxRuntimePlugin {
                 (
                     ensure_runtime_layer,
                     upload_runtime_frame,
+                    crate::cpu_fallback::drive_cpu_fallback,
                     drive_precipitation_runtime,
                     drive_ambient_runtime,
                 )
@@ -810,6 +875,9 @@ fn install_runtime_layer(world: &mut World, now: bool) {
     {
         return;
     }
+    if runs_on_the_cpu(world, &device, profile) {
+        return;
+    }
     // A quitting app builds no context, here or on a worker (ADR-10990): the shut-down queue's
     // fallback below would compile the whole context on the frame thread during the exit.
     if !now
@@ -979,12 +1047,23 @@ fn install_runtime_layer(world: &mut World, now: bool) {
     }
     let mut layer = runtime_layer(&handle, precip, Some(device.queue.clone()));
     layer.ambient = ambient;
-    world
-        .resource_mut::<RuntimeRenderer>()
-        .0
-        .set_translucent_layers(vec![Arc::new(layer)]);
+    install_layer(world, layer);
     world.insert_resource(handle);
     tracing::info!(target: "regia_vfx", "vfx runtime layer installed");
+}
+
+/// Puts `layer` in place of an earlier effects layer and keeps every other installed layer.
+fn install_layer(world: &mut World, layer: VfxLayer) {
+    let mut renderer = world.resource_mut::<RuntimeRenderer>();
+    let mut layers: Vec<Arc<dyn TranslucentLayer>> = renderer
+        .0
+        .translucent_layers()
+        .iter()
+        .filter(|existing| existing.capture_name() != "vfx")
+        .cloned()
+        .collect();
+    layers.push(Arc::new(layer));
+    renderer.0.set_translucent_layers(layers);
 }
 
 /// Pre-warmed VFX, precipitation, and ambient-life GPU pipelines built off the UI thread for
@@ -996,7 +1075,8 @@ pub struct PrewarmedVfxRuntime {
 }
 
 /// Builds and warms the VFX, precipitation, and ambient-life GPU pipelines for `formats` off the
-/// frame thread, returning `Ok(None)` when a warm queue requests cancellation.
+/// frame thread, returning `Ok(None)` when a warm queue requests cancellation or when the device
+/// does not cover the GPU path: the play world then picks the CPU path itself.
 ///
 /// # Errors
 /// Returns [`VfxError`] if the core [`VfxGpu`] context fails to initialize or warm.
@@ -1005,6 +1085,9 @@ pub fn prewarm_runtime(
     profile: VfxProfile,
     formats: &[wgpu::TextureFormat],
 ) -> Result<Option<PrewarmedVfxRuntime>, VfxError> {
+    if !shortfalls(&profile, &VfxDeviceOffer::of(device, formats)).is_empty() {
+        return Ok(None);
+    }
     let Some(gpu) = VfxGpu::new_warmed(device, profile, formats)? else {
         return Ok(None);
     };
@@ -1049,10 +1132,7 @@ pub fn install_prewarmed_runtime(world: &mut World, device: &RenderDevice, prewa
     }
     let mut layer = runtime_layer(&handle, precip, Some(device.queue.clone()));
     layer.ambient = ambient;
-    world
-        .resource_mut::<RuntimeRenderer>()
-        .0
-        .set_translucent_layers(vec![Arc::new(layer)]);
+    install_layer(world, layer);
     world.insert_resource(handle);
     tracing::info!(target: "regia_vfx", "prewarmed vfx runtime layer installed");
 }
@@ -1247,10 +1327,7 @@ pub(crate) fn upload_runtime_frame(
     // Viewer from the last extracted camera (one frame of latency: fine for LOD + shake
     // falloff). M5 stores cameras on `ExtractedFrame::views` (window views first);
     // the primary view drives LOD and shake. Viewport from the primary surface.
-    let (width, height) = surfaces
-        .as_deref()
-        .and_then(|s| s.primary_size())
-        .unwrap_or((1280, 720));
+    let (width, height) = window_size(surfaces.as_deref());
     // A new window size: the layer is live for a few frames so the frame builds its targets at
     // that size, and the first effect after the resize creates none (ADR-2585).
     if (view.width, view.height) != (width, height) {
@@ -1273,21 +1350,37 @@ pub(crate) fn upload_runtime_frame(
             None,
         );
     }
-    if let Some(camera) = extracted
-        .as_deref()
+    // Without an ECS camera (a host rendering its own through the frame hook), LOD and shake
+    // follow the camera the effects were last drawn with, not the default view.
+    let rendered = handle.rendered.lock().ok().and_then(|rendered| *rendered);
+    follow_viewer(&mut view, extracted.as_deref(), (width, height), rendered);
+}
+
+/// The primary window's size in pixels, or 1280 × 720 without one.
+pub(crate) fn window_size(surfaces: Option<&WindowSurfaces>) -> (u32, u32) {
+    surfaces
+        .and_then(WindowSurfaces::primary_size)
+        .unwrap_or((1280, 720))
+}
+
+/// Points `view` at the first extracted camera, or at `rendered` when the frame has none.
+pub(crate) fn follow_viewer(
+    view: &mut VfxView,
+    extracted: Option<&ExtractedFrame>,
+    (width, height): (u32, u32),
+    rendered: Option<VfxCamera>,
+) {
+    let camera = extracted
         .and_then(|frame| frame.views.first())
-        .map(|view| view.camera)
-    {
-        view.camera = VfxCamera {
-            eye: Vec3::from_array(camera.eye),
-            target: Vec3::from_array(camera.target),
-            fov_y: camera.fov_y,
-            near: camera.near,
-            far: camera.far,
-        };
-    } else if let Some(camera) = handle.rendered.lock().ok().and_then(|rendered| *rendered) {
-        // No ECS camera: a host rendering its own camera through the frame hook. LOD and
-        // shake follow the camera the effects were last drawn with, not the default view.
+        .map(|view| VfxCamera {
+            eye: Vec3::from_array(view.camera.eye),
+            target: Vec3::from_array(view.camera.target),
+            up: Vec3::from_array(view.camera.up),
+            fov_y: view.camera.fov_y,
+            near: view.camera.near,
+            far: view.camera.far,
+        });
+    if let Some(camera) = camera.or(rendered) {
         view.camera = camera;
     }
     view.width = width;
@@ -1314,6 +1407,16 @@ fn drive_ambient_runtime(
     // A tier without ambient life compiles nothing for it.
     if crate::ambient::AmbientBudget::for_quality(crate::ambient::ambient_tier(render_settings.as_deref()))
         .is_off()
+    {
+        return;
+    }
+    // Wait for `ensure_runtime_layer` to create the ambient GPU context before marking the
+    // one-shot warm done, and do not compile on the frame thread while shutting down.
+    let has_gpu = handle.gpu.lock().ok().is_some_and(|g| g.is_some());
+    if !has_gpu
+        || queue
+            .as_deref()
+            .is_some_and(regia_render::PipelineWarmQueue::is_shutting_down)
     {
         return;
     }
@@ -1449,6 +1552,7 @@ mod tests {
         let camera = LayerCamera {
             eye: [0.0, 2.0, -10.0],
             target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 500.0,
@@ -1608,6 +1712,7 @@ mod tests {
         let camera = LayerCamera {
             eye: [0.0, 2.0, -10.0],
             target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 500.0,
@@ -1733,6 +1838,7 @@ mod tests {
         let camera = LayerCamera {
             eye: [0.0, 2.0, -10.0],
             target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 500.0,
@@ -1810,6 +1916,7 @@ mod tests {
         let camera = LayerCamera {
             eye: [0.0, 2.0, -10.0],
             target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 500.0,
@@ -2219,6 +2326,66 @@ mod tests {
                 app.world().contains_resource::<VfxTrails>(),
                 "trail upload resource initialized"
             );
+        }
+    }
+
+    /// Ambient life's pipelines are warmed when its GPU context arrives, however many frames that takes.
+    #[test]
+    fn ambient_life_warms_once_its_context_exists() {
+        let device = RenderDevice::shared_headless().expect("headless device (lavapipe)");
+        let mut app = App::new();
+        app.insert_resource(device.clone())
+            .insert_resource(crate::ambient::AmbientLifeSettings {
+                enabled: true,
+                ..Default::default()
+            })
+            .init_resource::<AmbientLifeHandle>()
+            .add_systems(Update, drive_ambient_runtime);
+        app.update();
+        let gpu = Arc::clone(&app.world().resource::<AmbientLifeHandle>().gpu);
+        let built = AmbientLifeGpu::new(&device, &VfxProfile::desktop_high()).expect("ambient GPU");
+        *gpu.lock().expect("slot") = Some(built);
+        app.update();
+        let warmed = gpu
+            .lock()
+            .expect("slot")
+            .as_ref()
+            .map(AmbientLifeGpu::warmed_formats);
+        assert!(warmed.is_some_and(|formats| formats > 0), "{warmed:?}");
+    }
+
+    /// The prewarmed effects layer joins the layers another plugin or the game installed.
+    #[test]
+    fn a_prewarmed_runtime_keeps_the_other_layers() {
+        struct Glass;
+        impl TranslucentLayer for Glass {
+            fn simulate(
+                &self,
+                _depth: &wgpu::TextureView,
+                _camera: &regia_render::LayerCamera,
+                _encoder: &mut wgpu::CommandEncoder,
+            ) {
+            }
+            fn draw(&self, _pass: &mut wgpu::RenderPass<'_>, _format: wgpu::TextureFormat) {}
+            fn capture_name(&self) -> &str {
+                "glass"
+            }
+        }
+        let device = RenderDevice::shared_headless().expect("headless device (lavapipe)");
+        let mut world = World::new();
+        let mut renderer = RuntimeRenderer::default();
+        renderer.0.set_translucent_layers(vec![Arc::new(Glass)]);
+        world.insert_resource(renderer);
+        for _ in 0..2 {
+            let prewarmed = PrewarmedVfxRuntime {
+                gpu: VfxGpu::new(&device, VfxProfile::desktop_high()).expect("VFX GPU"),
+                precip: None,
+                ambient: None,
+            };
+            install_prewarmed_runtime(&mut world, &device, prewarmed);
+            let layers = world.resource::<RuntimeRenderer>().0.translucent_layers();
+            let names: Vec<&str> = layers.iter().map(|layer| layer.capture_name()).collect();
+            assert_eq!(names, ["glass", "vfx"]);
         }
     }
 }

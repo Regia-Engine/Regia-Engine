@@ -1,23 +1,38 @@
 # Crash blast front: the dust wall and the gust line
 
-`regia_vfx::crash` (ADR-1497) gives a crash's blast front one clock: the front is
-`343 m/s × t` from the crash point `t` seconds after the detonation. Everything that marks the
-front reads that clock (`blast_front_radius`, `blast_arrival_seconds`, `blast_front_reached`,
+`regia_vfx::crash` (ADR-1497, ADR-17526) gives a crash's blast front one clock,
+`CrashScale::front()`. The front starts much faster than sound, slows to 343 m/s and weakens on the
+way. Its speed follows from the peak overpressure (Kinney–Graham) by the Rankine–Hugoniot
+relation, and its arrival time is the integral over that speed (`regia_core::blast_front`). A larger
+crash stays fast for longer. Everything that marks the front reads that clock (`blast_front_radius`, `blast_arrival_seconds`, `blast_front_reached`,
 `blast_arrival_step`):
 
-- the camera shake (`BlastArrived`, and `regia_framework`'s shock shake, whose sound speed is the
-  same constant);
+- the camera shake (`BlastArrived`, and `regia_framework`'s shock shake for the same charge);
 - the dust wall rings, which spawn on the front's schedule;
 - the gust puffs, which fire on the frame the front reaches each site;
 - the grass gust;
 - the blast wind (`BlastGusts`).
 
 At shot 4's camera, 3308.9 m from the 250 t impact, the shake, the gust and the front all land
-579 frames (9.65 s at 60 Hz) after the detonation.
+542 frames (9.02 s at 60 Hz) after the detonation, 0.63 s before a sound wave would.
+
+## Follow the front elsewhere
+
+Each of these takes a constant speed, or a speed of 0 to follow the decaying front of a charge. The
+charge is the effective free-air one: 1.8 times a burst on the ground.
+
+| Reader | Constant | Decaying |
+|---|---|---|
+| `wind.source_add` `blast` | `front_speed_m_per_s` (default 60) | `front_speed_m_per_s: 0`, runs on `charge_kg` |
+| foliage `shock_front` | `front_speed_m_per_s` | `0`, the blast that makes `peak_overpressure_pa` at `reference_distance_m` |
+| `vfx.shock_ring`, `vfx.impact_set` | `speed_mps` (default 343) | `charge_kg` without `speed_mps` |
+| `camera.shock_shake`, `camera.schedule_shock_shake` | `speed_m_s` | the default; `yield_kt` sets the charge (0.25 kt without one) |
+
+Crashes, and `ExplosionEvent`s with a charge, follow it without being asked.
 
 | Part | What it is | Measured at 250 t (CPU probe) | Target |
 |---|---|---|---|
-| Blast front skirt (`blast_front` in `crash_dust_<ground>@<t>t`) | a thin band of kicked-up snow and dust running at the front, out to 2 km | 340 m/s, within 2 % of `343 t` beyond 150 m | `343 t ± 10 %` beyond 150 m |
+| Blast front skirt (`blast_front` in `crash_dust_<ground>@<t>t`) | a thin band of kicked-up snow and dust running at the front, out to 2 km | about 350 m/s through the middle of its run, within 7 % of the front beyond 150 m | the front's radius ± 10 % beyond 150 m |
 | Dust wall (`front_wall_<k>`, 17 rings on full, 9 on lite) | snow and dust lifted along the front's path: each ring's puffs leave on the front's schedule, settle behind it within two frames, then rise and drift with the wind | last ring at about 440 m (full) / 424 m (lite), inside `wall_reach` 464 m; edge at most one ring ratio (1.075 full, 1.15 lite) plus a frame behind the front, never ahead | lifted along the path to 300–500 m |
 | Base surge (`surge`, unchanged) | the slow dust ring behind the front | 400–700 m and 50–100 m high by 15 s | same |
 | Gust line (`crash_gust_snow`, grass gust) | past the wall the front shows only as wind: grass leans away from the crash, and loose snow sheds from tree crowns and banks | 4.7 m/s for about 0.3 s at 3.3 km; grass tips bend about 0.39 of the blade height | flicks as the front passes, arriving on the shake frame |
@@ -66,6 +81,7 @@ The result adds:
 | `gust`, `gust_sites` | Whether gust puffs fire, and how many sites will. |
 | `camera_distance` | The `VfxView` camera's distance from the crash. |
 | `camera_arrival_in` | Seconds from now until the front reaches the camera. |
+| `camera_front_speed` | The front's speed as it passes the camera, m/s. |
 | `camera_wind` | The peak wind there. |
 
 `vfx.crashes` adds:
@@ -86,7 +102,9 @@ point is the `VfxView` camera. For every scheduled crash it also returns, in `fr
 |---|---|
 | `distance` | The point's distance from the crash. |
 | `detonated`, `front_radius` | Whether the crash has detonated, and the front's radius now. |
-| `arrival_s` | `distance / 343`. |
+| `arrival_s` | Seconds from the detonation until the front is there. |
+| `sound_lead_s` | How much earlier that is than `distance / 343`. |
+| `front_speed` | The front's speed as it passes the point, m/s. |
 | `arrival_in` | Seconds until the front reaches the point. |
 | `reached` | Whether the front has reached the point. |
 | `peak_wind`, `overpressure_pa`, `positive_phase` | The blast wind at the point. |
@@ -101,7 +119,7 @@ To check the timing:
 | Field | What it is |
 |---|---|
 | `wall_reach` | p90 of the outermost ring, metres. |
-| `wall_lag` | Largest lag of the wall's edge behind `343 t` between 150 m and the last ring. |
+| `wall_lag` | Largest lag of the wall's edge behind the front between 150 m and the last ring. |
 | `wall_leads_front` | Must be false. |
 | `wall_height` | How tall the wall stands, metres. |
 

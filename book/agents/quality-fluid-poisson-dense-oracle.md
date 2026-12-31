@@ -79,8 +79,8 @@ Pressure solves are reached normally through `fluid.create`, `fluid.step` and
 `pcg_converged`. The existing handler tests exercise the happy path and errors:
 
 ```sh
-cargo test -p regia_agent --lib fluid::tests::fluid_methods_round_trip -- --exact
-cargo test -p regia_agent --lib fluid::tests::fluid_errors_have_reasons -- --exact
+cargo test -p regia_agent_sim --lib fluid::tests::fluid_methods_round_trip -- --exact
+cargo test -p regia_agent_sim --lib fluid::tests::fluid_errors_have_reasons -- --exact
 ```
 
 The happy-path test creates a dam break, steps it, reads stats, bakes and plays,

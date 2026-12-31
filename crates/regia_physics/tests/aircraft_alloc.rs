@@ -15,19 +15,26 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
-use rapier3d::geometry::{ColliderBuilder, Ray};
-use rapier3d::pipeline::QueryFilter;
 use regia_core::math::{Quat, Vec3};
-use regia_physics::PhysicsWorld;
+use regia_physics::aero::effects::{
+    AeroEffects, Compressibility, Downwash, EffectReport, EffectState, EffectStep, PropellerEffects,
+    StallHysteresis, evaluate_effects,
+};
 use regia_physics::aero::{
     AeroEnvironment, Aircraft, AircraftInput, Kinematics, SurfaceState, evaluate_loads, trainer,
 };
-use regia_physics::convert::to_rapier_vec3;
+use regia_physics::{BodyDescriptor, ColliderDescriptor, PhysicsWorld, QueryFilter, WorldQueries};
 
 struct Counting;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -59,38 +66,7 @@ fn allocations() -> usize {
 }
 
 fn step(physics: &mut PhysicsWorld) {
-    let integration = IntegrationParameters {
-        dt: 1.0 / 60.0,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
 }
 
 /// Counts the allocations of `steps` updates of `plane` after a 30-step warm-up (the world steps between).
@@ -124,15 +100,9 @@ fn count_updates(
 
 fn ground_world() -> PhysicsWorld {
     let mut physics = PhysicsWorld::default();
-    let ground = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -0.5, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    colliders.insert_with_parent(ColliderBuilder::cuboid(500.0, 0.5, 500.0).build(), ground, bodies);
+    let ground =
+        physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -0.5, 0.0)));
+    physics.spawn_collider(&ColliderDescriptor::cuboid(500.0, 0.5, 500.0), Some(ground));
     physics
 }
 
@@ -201,7 +171,8 @@ fn a_taxiing_update_allocates_nothing() {
     );
 }
 
-/// The paths the crate owns allocate nothing: the load evaluation and the gear-ray query machinery
+/// The paths the crate owns allocate nothing: the load evaluation, with and without the optional
+/// effects, and the gear-ray query machinery, which the ground-effect ray shares
 /// (ADR-3374). The one residual per-step allocation of a full update lives inside rapier 0.36's
 /// modified-body tracking (see `a_flying_update_allocates_nothing`).
 #[test]
@@ -237,16 +208,53 @@ fn the_owned_paths_allocate_nothing() {
         allocations() - before
     );
 
-    let physics = ground_world();
-    let filter = QueryFilter::default().exclude_sensors();
+    let mut config = config;
+    config.effects = AeroEffects {
+        downwash: Some(Downwash::default()),
+        ground_effect: true,
+        compressibility: Some(Compressibility::default()),
+        stall_hysteresis: Some(StallHysteresis::default()),
+    };
+    config.engines[0].propeller = Some(PropellerEffects::default());
+    let step = EffectStep {
+        dt: 1.0 / 60.0,
+        ground_height: Some(3.0),
+    };
+    let mut state = EffectState::default();
+    let mut report = EffectReport::default();
     let before = allocations();
     for _ in 0..120 {
-        let pipeline = physics.query_pipeline(filter);
-        let ray = Ray::new(
-            to_rapier_vec3(Vec3::new(0.0, 300.0, 0.0)),
-            to_rapier_vec3(-Vec3::Y),
+        let loads = evaluate_effects(
+            &config,
+            &kin,
+            &input,
+            &env,
+            &step,
+            &mut state,
+            &mut surfaces,
+            &mut thrusts,
+            &mut report,
         );
-        let hit = pipeline.cast_ray_and_get_normal(&ray, 2.0, true);
+        std::hint::black_box(loads);
+    }
+    assert_eq!(
+        allocations() - before,
+        0,
+        "evaluate_effects allocated {} times in 120 calls",
+        allocations() - before
+    );
+
+    let physics = ground_world();
+    let queries = WorldQueries {
+        world: &physics,
+        layers: None,
+    };
+    let filter = || QueryFilter::new().exclude_sensors();
+    // Warm the lazy query index once before counting steady-state ray casts.
+    let _ = queries.raycast(Vec3::new(0.0, 300.0, 0.0), -Vec3::Y, 2.0, filter());
+    let before = allocations();
+    for _ in 0..120 {
+        let hit = queries.raycast(Vec3::new(0.0, 300.0, 0.0), -Vec3::Y, 2.0, filter());
         std::hint::black_box(hit);
     }
     assert_eq!(

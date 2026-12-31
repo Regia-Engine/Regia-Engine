@@ -1103,7 +1103,17 @@ fn walk(
         let y0 = (rect[1] + pad[1] + ((content[1] - shaped.size[1]) * 0.5).max(0.0)).round();
         // Text effects (ADR-2045): with any span asking for outline or shadow layers, the glyph
         // quads are collected first so every layer draws under every glyph of the block.
-        let effects = crate::text_effects::span_effects(world.get::<crate::text::Text>(entity), scale);
+        // Glyphs of a markup text carry the index of their run, not of their source span.
+        let source = world.get::<crate::text::Text>(entity);
+        let runs = source
+            .filter(|t| t.markup && t.spans.iter().any(|s| !s.style.effects.is_empty()))
+            .map(
+                |t| match world.get_resource::<crate::localization::Localization>() {
+                    Some(loc) => crate::text::markup_expanded(t, loc),
+                    None => crate::text::markup_expanded(t, &crate::localization::Localization::default()),
+                },
+            );
+        let effects = crate::text_effects::span_effects(runs.as_deref().or(source), scale);
         let mut glyph_quads: Vec<(usize, UiQuad)> = Vec::new();
         let sdf = world.get::<crate::sdf_text::SdfText>(entity).is_some();
         for (index, glyph) in shaped.glyphs.iter().enumerate() {

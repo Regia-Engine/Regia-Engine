@@ -5,12 +5,12 @@
 //! wanted): `cargo run -p procgen_roads -- --out <dir>` writes the review shot.
 
 use procgen_common::{call, drive, generator, shot};
-use regia_test_utils::unique_temp_dir;
+use regia_test_utils::unique_drive_project;
 use serde_json::json;
 
 #[test]
 fn the_road_network_runs_bakes_and_draws_through_the_agent() {
-    let project = unique_temp_dir("procgen-roads");
+    let project = unique_drive_project("procgen-roads");
     let bake_dir = project.join("level.procgen");
     let Some(app) = procgen_roads::app(&project, Some(bake_dir.clone())) else {
         return; // no Vulkan device at all

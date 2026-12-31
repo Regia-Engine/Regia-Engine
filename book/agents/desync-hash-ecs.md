@@ -198,7 +198,7 @@ The codes appear in brackets in the error message, for example
   - `the_plugin_records_after_the_step_in_fixed_update`.
   - `two_runs_name_the_split_system_and_tick`.
   - `ecs_words_are_pinned`: integer-only state, so the float rule cannot move it.
-- `cargo test -p regia_agent --lib desync_rows`: `desync_rows_dispatch_names_the_split_system`, an
+- `cargo test -p regia_agent_play --lib desync_rows`: `desync_rows_dispatch_names_the_split_system`, an
   end-to-end test through the dispatcher, plus the error codes;
   `sim_desync_rows_answers_for_an_external_sim` (two manual sim hosts stepped with `sim.host_step`,
   the raw ring naming a zero-sign split at its tick) and
@@ -280,7 +280,7 @@ count is restored too, so rows recorded after it carry the same labels as the un
   - `restore_refuses_a_different_component_set`, `damaged_or_foreign_snapshots_leave_the_world_untouched`,
     `hand_inserted_ids_are_refused_at_save`.
   - `ambiguous_lockstep_systems_are_reported`, `debug_builds_refuse_an_ambiguous_lockstep_schedule_at_finish`.
-- `cargo test -p regia_agent --lib lockstep_snapshot`: `agent_snapshots_and_restores_a_lockstep_world`,
+- `cargo test -p regia_agent_sim --lib lockstep_snapshot`: `agent_snapshots_and_restores_a_lockstep_world`,
   `agent_restore_errors_are_coded`, `release_builds_refuse_restore_and_omit_bytes`.
 - `cargo test -p lockstep_toy`: the sample (`samples/lockstep_toy`, two lockstep systems, headless).
   `an_agent_snapshots_and_rolls_back_the_lockstep_toy` drives it over the real agent protocol with

@@ -24,6 +24,7 @@ use std::sync::mpsc::Receiver;
 use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_app::prelude::*;
+use regia_terrain::overview::OverviewLayer;
 use serde_json::{Value, json};
 
 use crate::editor_jobs::{WorkerContext, WorkerJob};
@@ -387,9 +388,19 @@ pub struct TerrainOverviewPanel {
     pub preserve_aspect: bool,
     /// Output width and height, pixels.
     pub size: [u32; 2],
+    /// What the image shows: shaded ground or the slope ramp.
+    pub layer: OverviewLayer,
+    /// Hatch the ground steeper than `passable_max_slope_deg`, on either layer.
+    pub hatch_impassable: bool,
+    /// The steepest passable slope, degrees. Kept while the hatch is off, so turning it on again
+    /// finds the last value.
+    pub passable_max_slope_deg: f64,
     /// The last result or error.
     pub message: String,
 }
+
+/// The hatch slope the panel offers: the request's bounds, 0 and 90 degrees, are exclusive.
+const PASSABLE_SLOPE_DEG: std::ops::RangeInclusive<f64> = 0.1..=89.9;
 
 impl Default for TerrainOverviewPanel {
     fn default() -> Self {
@@ -397,13 +408,18 @@ impl Default for TerrainOverviewPanel {
             output: "assets/maps/overview.png".into(),
             preserve_aspect: true,
             size: [512, 512],
+            layer: OverviewLayer::Shaded,
+            hatch_impassable: false,
+            passable_max_slope_deg: 35.0,
             message: String::new(),
         }
     }
 }
 
 impl TerrainOverviewPanel {
-    /// The `editor.terrain_overview_start` parameters for the Import source fields' source.
+    /// The `editor.terrain_overview_start` parameters for the Import source fields' source. The
+    /// layer and the hatch slope are sent only when they differ from the service's defaults
+    /// (shaded, no hatch).
     #[must_use]
     pub fn params(&self, source: &crate::terrain_source_import::TerrainSourcePanel) -> Value {
         let fit = if self.preserve_aspect {
@@ -419,6 +435,12 @@ impl TerrainOverviewPanel {
                 "fit": fit,
             },
         });
+        if self.layer != OverviewLayer::default() {
+            params["overview"]["layer"] = json!(self.layer.as_str());
+        }
+        if self.hatch_impassable {
+            params["overview"]["passable_max_slope_deg"] = json!(self.passable_max_slope_deg);
+        }
         if !source.mapping.trim().is_empty() {
             params["mapping"] = json!(source.mapping.trim());
         }
@@ -429,8 +451,8 @@ impl TerrainOverviewPanel {
     }
 }
 
-/// The Terrain panel's Overview section: the Import source fields' source, an output, fit and size;
-/// Bake (`editor.terrain_overview_start`) and, while it runs, Cancel (`editor.cancel_job`).
+/// The Terrain panel's Overview section: the Import source fields' source, an output, fit, size,
+/// layer and hatch slope; Bake (`editor.terrain_overview_start`) and, while it runs, Cancel (`editor.cancel_job`).
 pub fn panel_ui(ui: &mut egui::Ui, world: &mut World) {
     let mut panel = world
         .get_resource::<TerrainOverviewPanel>()
@@ -443,7 +465,7 @@ pub fn panel_ui(ui: &mut egui::Ui, world: &mut World) {
     ));
     ui.horizontal(|ui| {
         ui.label(tr!("ed-terrain-overview-job-output", "Output"));
-        ui.text_edit_singleline(&mut panel.output);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.output));
     });
     ui.checkbox(
         &mut panel.preserve_aspect,
@@ -456,6 +478,44 @@ pub fn panel_ui(ui: &mut egui::Ui, world: &mut World) {
         ui.label(tr!("ed-terrain-overview-job-size", "Size"));
         ui.add(egui::DragValue::new(&mut panel.size[0]).range(2..=2048));
         ui.add(egui::DragValue::new(&mut panel.size[1]).range(2..=2048));
+    });
+    ui.horizontal(|ui| {
+        ui.label(tr!("ed-terrain-overview-job-layer", "Layer"));
+        ui.radio_value(
+            &mut panel.layer,
+            OverviewLayer::Shaded,
+            tr!("ed-terrain-overview-job-layer-shaded", "Shaded"),
+        );
+        ui.radio_value(
+            &mut panel.layer,
+            OverviewLayer::Slope,
+            tr!("ed-terrain-overview-job-layer-slope", "Slope"),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(
+            &mut panel.hatch_impassable,
+            tr!(
+                "ed-terrain-overview-job-hatch-impassable-slopes",
+                "Hatch impassable slopes"
+            ),
+        );
+        let response = ui.add_enabled(
+            panel.hatch_impassable,
+            egui::DragValue::new(&mut panel.passable_max_slope_deg)
+                .range(PASSABLE_SLOPE_DEG)
+                .speed(0.5)
+                .max_decimals(1)
+                .suffix("°"),
+        );
+        crate::a11y_audit::named_drag_value(
+            response,
+            &tr!(
+                "ed-terrain-overview-job-maximum-passable-slope-degrees",
+                "Maximum passable slope, degrees"
+            ),
+            panel.passable_max_slope_deg,
+        );
     });
     let running = world.get_resource::<TerrainOverviewJob>().map(|r| r.id.clone());
     match running {
@@ -608,7 +668,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "overview",
                         kind: "object",
                         required: false,
-                        description: "As terrain.bake_overview: size, fit (stretch | preserve_aspect), relief, contour_step_m, blur_passes, light, ambient, contrast, frame_pixels.",
+                        description: "As terrain.bake_overview: size, fit (stretch | preserve_aspect), relief, contour_step_m, blur_passes, light, ambient, contrast, frame_pixels, layer (shaded: hillshade and contours, the default | slope: slope angle on a fixed color ramp up to 45 degrees), passable_max_slope_deg (hatch ground steeper than this on either layer; 0 to 90 exclusive, default no hatch).",
                     },
                     ParamSchema {
                         name: "markers",
@@ -652,7 +712,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.terrain_overview_status",
                 tool: "terrain_overview_status",
                 description: "State of a terrain overview job: running (progress, params), done (result: the \
-                    terrain.bake_overview { register: true } reply: mapping, legend, markers, descriptor, cached), \
+                    terrain.bake_overview { register: true } reply: mapping, legend, layer, slope_legend (null for a \
+                    shaded layer without a hatch), markers, descriptor, cached), \
                     cancelled (published: false) or failed (error). Errors terrain_overview_not_found.",
                 params: &[ParamSchema {
                     name: "job",
@@ -739,5 +800,268 @@ mod tests {
         assert_eq!(thumb.id, "terrain_overview:2");
         assert!(matches!(&thumb.image, Some(Err(why)) if why.contains("gone.png")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A project with a small count source, the Import source fields pointing at it.
+    fn overview_world(tag: &str) -> (World, PathBuf) {
+        let root = regia_test_utils::unique_temp_dir(tag);
+        std::fs::create_dir_all(root.join("assets/maps")).expect("dir");
+        // 32 x 32 samples 1 m apart, rising 4 m per meter along X: about 76 degrees everywhere.
+        let counts: Vec<u16> = (0..32 * 32u16).map(|i| (i % 32) * 400).collect();
+        let source = json!({
+            "schema": 2,
+            "grid": { "cols": 32, "rows": 32, "cell_m": 1.0, "sample0_x_m": -15.5, "sample0_z_m": -15.5 },
+            "units": { "kind": "counts", "meters_per_count": 0.01, "zero_counts": 0 },
+            "counts": counts,
+        });
+        std::fs::write(root.join("assets/maps/source.json"), source.to_string()).expect("source");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(crate::terrain_source_import::TerrainSourcePanel {
+            path: "assets/maps/source.json".into(),
+            ..Default::default()
+        });
+        (world, root)
+    }
+
+    /// Sends an accessible action to a control of the Overview section.
+    fn act(
+        ctx: &egui::Context,
+        world: &mut World,
+        role: egui::accesskit::Role,
+        name: &str,
+        action: egui::accesskit::Action,
+        data: Option<egui::accesskit::ActionData>,
+    ) {
+        crate::canvas_keys::test_input::act(ctx, [800.0, 900.0], (role, name), (action, data), |ui| {
+            panel_ui(ui, world)
+        });
+    }
+
+    /// The request the Bake overview button would send.
+    fn request(world: &World) -> Value {
+        world
+            .resource::<TerrainOverviewPanel>()
+            .params(world.resource::<crate::terrain_source_import::TerrainSourcePanel>())
+    }
+
+    /// The panel's layer and slope controls write the typed request values the shared parser reads.
+    #[test]
+    fn kib_editor_terrain_authoring_overview_controls_set_the_request() {
+        use egui::accesskit::{Action, ActionData, Role};
+        let (mut world, root) = overview_world("tov-controls");
+        let ctx = egui::Context::default();
+        act(&ctx, &mut world, Role::RadioButton, "Slope", Action::Click, None);
+        let settings = regia_agent::overview_settings(&request(&world)).expect("settings");
+        assert_eq!(settings.layer, regia_terrain::overview::OverviewLayer::Slope);
+        assert_eq!(
+            settings.passable_max_slope_deg, None,
+            "no hatch until it is asked for"
+        );
+
+        act(
+            &ctx,
+            &mut world,
+            Role::CheckBox,
+            "Hatch impassable slopes",
+            Action::Click,
+            None,
+        );
+        let name = "Maximum passable slope, degrees";
+        let set = |v: f64| Some(ActionData::NumericValue(v));
+        act(
+            &ctx,
+            &mut world,
+            Role::SpinButton,
+            name,
+            Action::SetValue,
+            set(32.5),
+        );
+        let sent = request(&world);
+        assert_eq!(sent["overview"]["layer"], "slope");
+        assert_eq!(sent["overview"]["passable_max_slope_deg"], 32.5);
+        let settings = regia_agent::overview_settings(&sent).expect("settings");
+        assert_eq!(settings.passable_max_slope_deg, Some(32.5));
+
+        // The control cannot leave the parser's exclusive bounds.
+        for out_of_range in [-5.0, 0.0, 90.0, 400.0] {
+            act(
+                &ctx,
+                &mut world,
+                Role::SpinButton,
+                name,
+                Action::SetValue,
+                set(out_of_range),
+            );
+            let settings = regia_agent::overview_settings(&request(&world))
+                .unwrap_or_else(|e| panic!("{out_of_range} became a refused request: {}", e.message));
+            assert!(
+                settings
+                    .passable_max_slope_deg
+                    .is_some_and(|v| v > 0.0 && v < 90.0)
+            );
+        }
+
+        act(
+            &ctx,
+            &mut world,
+            Role::CheckBox,
+            "Hatch impassable slopes",
+            Action::Click,
+            None,
+        );
+        act(&ctx, &mut world, Role::RadioButton, "Shaded", Action::Click, None);
+        let settings = regia_agent::overview_settings(&request(&world)).expect("settings");
+        assert_eq!(settings.layer, regia_terrain::overview::OverviewLayer::Shaded);
+        assert_eq!(settings.passable_max_slope_deg, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The panel's request bakes: the job's result and the descriptor on disk carry the layer and
+    /// the hatch slope that were picked.
+    #[test]
+    fn kib_editor_terrain_authoring_overview_layer_and_slope_reach_the_published_pair() {
+        use egui::accesskit::{Action, ActionData, Role};
+        let (mut world, root) = overview_world("tov-publish");
+        let ctx = egui::Context::default();
+        act(&ctx, &mut world, Role::RadioButton, "Slope", Action::Click, None);
+        act(
+            &ctx,
+            &mut world,
+            Role::CheckBox,
+            "Hatch impassable slopes",
+            Action::Click,
+            None,
+        );
+        act(
+            &ctx,
+            &mut world,
+            Role::SpinButton,
+            "Maximum passable slope, degrees",
+            Action::SetValue,
+            Some(ActionData::NumericValue(20.0)),
+        );
+        let sent = request(&world);
+        start(&mut world, sent).expect("started");
+        finish_now(&mut world);
+        let last = world.resource::<TerrainOverviewLast>().report.clone();
+        assert_eq!(last["state"], "done", "{last}");
+        assert_eq!(last["result"]["layer"], "slope", "{last}");
+        assert_eq!(
+            last["result"]["slope_legend"]["passable_max_slope_deg"], 20.0,
+            "{last}"
+        );
+        assert!(root.join("assets/maps/overview.png").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every invalid bound is refused before a job, a file or an event exists.
+    #[test]
+    fn kib_editor_terrain_authoring_overview_refuses_invalid_bounds() {
+        let (mut world, root) = overview_world("tov-refuse");
+        for overview in [
+            json!({ "passable_max_slope_deg": 0.0 }),
+            json!({ "passable_max_slope_deg": 90.0 }),
+            json!({ "passable_max_slope_deg": -1.0 }),
+            json!({ "passable_max_slope_deg": 1e300 }),
+            json!({ "passable_max_slope_deg": "steep" }),
+            json!({ "layer": "contours" }),
+            json!({ "layer": 1 }),
+            json!({ "max_slope": 30.0 }),
+        ] {
+            let params = json!({
+                "path": "assets/maps/source.json",
+                "output": "assets/maps/overview.png",
+                "overview": overview,
+            });
+            let e = start(&mut world, params).expect_err("refused");
+            assert_eq!(e.code, INVALID_PARAMS, "{overview}: {}", e.message);
+            assert!(world.get_resource::<TerrainOverviewJob>().is_none(), "{overview}");
+            assert!(
+                world.get_resource::<TerrainOverviewLast>().is_none(),
+                "{overview}"
+            );
+        }
+        assert!(!root.join("assets/maps/overview.png").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The editor's method descriptions name every setting `terrain.bake_overview` takes, with the
+    /// same bounds, and the slope parts of its result.
+    #[test]
+    fn kib_editor_terrain_authoring_overview_schema_matches_bake_overview() {
+        let methods = methods();
+        let schema = |name: &str| {
+            methods
+                .iter()
+                .map(|(schema, _)| schema)
+                .find(|schema| schema.name == name)
+                .expect("registered")
+        };
+        let start = schema("editor.terrain_overview_start");
+        let overview = start
+            .params
+            .iter()
+            .find(|p| p.name == "overview")
+            .expect("overview")
+            .description;
+        let bake = regia_agent::schema::METHODS
+            .iter()
+            .find(|m| m.name == "terrain.bake_overview")
+            .expect("terrain.bake_overview");
+        let reference = bake
+            .params
+            .iter()
+            .find(|p| p.name == "overview")
+            .expect("overview")
+            .description;
+        for setting in [
+            "size",
+            "fit",
+            "relief",
+            "contour_step_m",
+            "blur_passes",
+            "light",
+            "ambient",
+            "contrast",
+            "frame_pixels",
+            "layer",
+            "passable_max_slope_deg",
+        ] {
+            assert!(
+                reference.contains(setting),
+                "terrain.bake_overview lacks {setting}"
+            );
+            assert!(
+                overview.contains(setting),
+                "editor.terrain_overview_start lacks {setting}: {overview}"
+            );
+        }
+        for value in [
+            "stretch",
+            "preserve_aspect",
+            "shaded",
+            "slope",
+            "0 to 90 exclusive",
+        ] {
+            assert!(reference.contains(value), "terrain.bake_overview lacks {value}");
+            assert!(
+                overview.contains(value),
+                "editor.terrain_overview_start lacks {value}: {overview}"
+            );
+        }
+        let status = schema("editor.terrain_overview_status").description;
+        for part in ["layer", "slope_legend"] {
+            assert!(
+                bake.result.contains(part),
+                "terrain.bake_overview's result lacks {part}"
+            );
+            assert!(
+                status.contains(part),
+                "editor.terrain_overview_status lacks {part}: {status}"
+            );
+        }
     }
 }

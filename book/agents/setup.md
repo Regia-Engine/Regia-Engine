@@ -45,21 +45,22 @@ The steps, in plan order: `licence`, `system_packages`, `diagnostic_tools`, `gpu
 | Id | OS | Consent | Admin | Done when | What `run` does |
 |---|---|---|---|---|---|
 | `licence` | all | `user_only` | no | the release has no `licence.ron`, its `requires_acceptance` is false (Regia Engine's own MPL-2.0 descriptor), or the state file's license record has its `sha256` | never runs: reports `done`, or `needs_user` with `<regia> licence accept` for a release that asks for acceptance |
-| `system_packages` | Linux | `admin` | yes | `cc --version` and `pkg-config --exists alsa libudev dbus-1 xkbcommon wayland-client` succeed | never runs: prints the distribution's command ([Installing Regia Engine](../start/install.md) § 2, the same table) |
-| `diagnostic_tools` | Linux | `admin` | yes | `vulkaninfo --summary` and `spirv-val --version` succeed (optional) | never runs: prints the command |
+| `system_packages` | Linux, FreeBSD | `admin` | yes | `cc --version` and `pkg-config --exists alsa libudev dbus-1 xkbcommon wayland-client` (FreeBSD: `alsa xkbcommon wayland-client`) succeed | never runs: prints the distribution's command ([Installing Regia Engine](../start/install.md) § 2, the same table) |
+| `diagnostic_tools` | Linux, FreeBSD | `admin` | yes | `vulkaninfo --summary` and `spirv-val --version` succeed (optional) | never runs: prints the command |
 | `gpu_driver` | all | `admin` | yes | a hardware adapter answers (doctor's `host` section; optional) | never runs: names the driver page |
 | `windows_build_tools` | Windows | `admin` | yes | `vswhere` finds the C++ build tools | never runs: prints the installer command |
 | `xcode_clt` | macOS | `admin` | yes | `xcode-select -p` succeeds | never runs: prints `xcode-select --install` |
 | `rust_toolchain` | all | `download` | no | rustup has the pinned toolchain and every target `rust-toolchain.toml` lists plus the `targets` answer's; or a distribution `rustc` of the pinned version (desktop only) | installs rustup at user level when there is neither (from `rustup-init` checked against its `.sha256`, `--no-modify-path`), then `rustup toolchain install <pin> --profile minimal` with the components and targets |
-| `engine_archive` | all | `download` | no | the engine folder has the source and `bin/regia` | verifies local archives by BLAKE3+size (deleting mismatches), downloads missing ones from `REGIA_RELEASE_BASE_URL` when set, refuses a non-empty folder (`engine_dir_not_empty`), unpacks source into `engine_dir` and tools into `engine_dir/bin`, and checks version match (`engine_version_mismatch`); without archives or `REGIA_RELEASE_BASE_URL`, reports `archive_no_tools_for_host` |
+| `engine_archive` | all | `download` | no | the engine folder has the source and `bin/regia` | verifies local archives by BLAKE3+size (deleting mismatches), downloads `regia-release-hashes.txt` and missing archives from `REGIA_RELEASE_BASE_URL` when set, refuses a non-empty folder (`engine_dir_not_empty`), unpacks into a sibling staging folder and checks version match (`engine_version_mismatch`) before committing atomically (rolling back cleanly on failure); without archives or `REGIA_RELEASE_BASE_URL`, reports `archive_no_tools_for_host` |
 | `build_tools` | all | `download` | no | `regia` and `regia-editor` are in the target's `release/` folder | `cargo build --release -p regia_cli -p regia_editor` in the engine folder |
-| `path` | all | `write_outside` | no | the tools folder is on `PATH`, in the shell profile, or in the Windows user `Path` | bash (`~/.bashrc`, macOS `~/.bash_profile`), zsh (`$ZDOTDIR/.zshrc`), fish (`~/.config/fish/conf.d/regia.fish`): one line ending in `# added by regia setup`; Windows: updates the user `Path` via PowerShell without elevation; other shells: `path_profile_unknown` with the line to add |
-| `platform_tools`, `android_ndk` | all | `download` | no | the doctor's Android checks | runs `sdkmanager` to install `platform-tools` or `ndk;27.0.12077973` when `sdkmanager` is present, else `setup_step_manual` |
-| `android_sdk`, `jdk`, `gradle` | all | `download` | no | the doctor's Android checks | `setup_step_manual`: install by hand ([Installing Regia Engine](../start/install.md) § 5) |
+| `path` | all | `write_outside` | no | the tools folder is on `PATH`, in the shell profile, or in the Windows user `Path` | bash (`~/.bashrc`, macOS `~/.bash_profile`), zsh (`$ZDOTDIR/.zshrc`), fish (`~/.config/fish/conf.d/regia.fish`): one line ending in `# added by regia setup`; Windows: updates the user `Path` via PowerShell without elevation (`REGIA_SETUP_NEW_PATH` on the run path; the printed command is `-EncodedCommand` so a quote in the directory is data), and a failed read of that Path is `setup_step_failed` (it does not write Path); other shells: `path_profile_unknown` with the line to add |
+| `android_sdk` | all | `download` | no | `ANDROID_HOME` / `ANDROID_SDK_ROOT` (or default user Android SDK folder) holds `cmdline-tools` or `platforms` | downloads and SHA-256 verifies Android SDK command-line tools from `REGIA_TOOLCHAIN_BASE_URL` / `REGIA_ANDROID_SDK_URL` (sidecar `<archive>.sha256`) or from the Google URL when `REGIA_ANDROID_SDK_SHA256` is set (Google does not publish a SHA-256 sidecar; without a digest or a mirror the step is `download_failed` and downloads nothing), then unpacks safely into `<sdk>/cmdline-tools/latest` through an atomic stage with rollback |
+| `platform_tools`, `android_ndk` | all | `download` | no | the doctor's Android checks | runs `sdkmanager` (from `ANDROID_HOME`, the managed SDK folder, or `PATH`) to install `platform-tools` or `ndk;27.0.12077973`, passing managed `JAVA_HOME` when needed; reports `setup_step_manual` only when `sdkmanager` is absent |
+| `jdk`, `gradle` | all | `download` | no | `java` (17+) / `gradle` answer on `PATH` or in the user-level managed tools folder | JDK 21: with no `REGIA_JDK_URL` and no `REGIA_TOOLCHAIN_BASE_URL`, reads the Adoptium assets list (the `link`, `name` and `checksum` fields of its `package` object) and downloads that archive; an explicit URL or mirror still uses that file plus `REGIA_JDK_SHA256` or a `.sha256` sidecar. Gradle: vendor URL or mirror, SHA-256 sidecar or `REGIA_GRADLE_SHA256`. Both unpack into `<tools>/jdk` and `<tools>/gradle` through an atomic stage with rollback |
 | `cargo_ndk` | all | `download` | no | `cargo ndk --version` | `cargo install cargo-ndk --locked` |
 | `android_targets` | all | `download` | no | rustup lists both Android targets | `rustup target add` (blocked without rustup) |
 | `windows_cross` | Linux | `download` | no | `cargo xwin` and `clang-cl` answer | `cargo install cargo-xwin --locked`; clang-cl is the user's package command |
-| `deck` | Linux | `download` | no | `cargo zigbuild` and `zig` answer | `cargo install cargo-zigbuild --locked`; zig is installed by hand (`setup_step_manual`) |
+| `deck` | Linux | `download` | no | `cargo zigbuild` and `zig` answer (on `PATH` or in the user-level managed tools folder) | `cargo install cargo-zigbuild --locked`, then Zig 0.14.1: with no `REGIA_ZIG_URL` and no `REGIA_TOOLCHAIN_BASE_URL`, reads `https://ziglang.org/download/index.json` and downloads the `{arch}-{os}` tarball (its `shasum`); a mirror still uses `zig-{os}-{arch}-0.14.1.tar.gz` (`.zip` on Windows) plus a `.sha256` sidecar or `REGIA_ZIG_SHA256`. Unpacks into `<tools>/zig` through an atomic stage with rollback |
 | `editor_prefs` | all | `none` | no | `editor_prefs.ron` is absent or has a valid `"render.quality_tier"` key (`auto` by default) | resets an invalid `"render.quality_tier"` key back to `auto` while keeping other keys |
 | `project` | all | `none` | no | `<projects_dir>/<crate name>/Regia.toml` exists | `<regia> new <name> --template <t> --path <projects_dir> --engine-source path:<engine_dir>` |
 | `warm_build` | all | `download` (`none` once `build_tools` ran) | no | the state file records it for this project and the launcher binary `regia run` starts is in cargo's target folder (`CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`, else the project's `target/`; the target folder itself for a project without `launcher/`) | `cargo build` in the project (the workspace, for the editor), then `cargo build --manifest-path <project>/Cargo.toml -p <launcher>`: exactly what `regia run` builds |
@@ -147,7 +148,12 @@ from crates.io, and about 9 GB (release tools) and 6 GB (a first debug build of 
 `regia setup status [--json]` prints the state file (`{"schema": 1, "kind": "regia_setup_status", "path", "exists",
 "state"}`). `regia setup answers set key=value ...` saves answers (exit 2 with `setup_answer_invalid` for an unknown
 key or value); `regia setup answers get [key] [--json]` prints the answers in force and which are saved.
-`regia new --list-templates --json` prints `{"schema": 1, "templates": [{"id", "description"}]}` for the template question.
+`regia new --list-templates --json` prints `{"schema": 1, "templates": [{"id", "description", "dimension", "gameplay",
+"gallery", "thumbnail"}]}` for the template question: `dimension` is `"2d"` or `"3d"`, `gameplay` the variants the
+template can create (`"visual"`, `"rust"`, default first), `gallery` whether it is in the gallery's main row (`false`:
+under "More"), `thumbnail` the image path inside the template folder. The rows come from each template's
+`template.ron` (`docs/formats/template-ron.md`); an alias such as `first-person` creates the same
+project as its id, and an unknown id fails with `template_not_found`.
 
 The release hash list `regia-release-hashes.txt` (looked for in the engine folder and beside `regia`) has one archive
 per line, `<size> <sha256> <blake3> <file name>`, `#` comments; `install_from` defaults to `release` when it lists
@@ -176,7 +182,13 @@ than the reader is refused with `setup_state_newer`.
 | `answers` | the saved answers, by key (`regia new` also reads `engine_dir` to find the engine) |
 | `steps` | by step id: `{state: "done" \| "failed" \| "needs_user", at (Unix seconds), result (one line; the project path for `project`, `warm_build`, `verify`), code (failures)}` |
 | `licence` | the license record `regia licence accept` writes (`licence_version`, `sha256`, `accepted_at`, `how`, `receipt`) |
-| `installed[]` | what setup itself installed or wrote, for uninstall: `{kind, step, path?, value?, at}`; kinds `rustup` (path: the cargo home), `toolchain` (value: the channel), `rust_target`, `cargo_tool` (value: the crate), `profile_line` (path: the profile, value: the line), `project` |
+| `installed[]` | what setup itself installed or wrote, for uninstall: `{kind, step, path?, value?, at}`; kinds `rustup` (path: the cargo home), `toolchain` (value: the channel), `rust_target`, `cargo_tool` (value: the crate), `profile_line` (path: the profile, value: the line), `windows_user_path` (value: semicolon list), `engine_dir`, `android_sdk`, `android_package`, `jdk`, `gradle`, `zig`, `mcp_entry`, `agent_profile`, `project` |
+
+## Uninstalling
+
+`regia setup uninstall --plan [--json]` lists only what `regia setup` itself installed or wrote (from `setup-state.json`, plus `editor_prefs.ron` and `<user cache>/regia`), each with its `id`, `kind`, `consent`, `summary` and `size_bytes`. Pre-existing user SDKs, toolchains and files not in `setup-state.json` are never listed. `kept` always lists `projects_dir` as `"kept: your projects"` (projects are never deleted). When setup installed `rustup`, `info` lists `rustup self uninstall` (Regia never removes `rustup` itself).
+
+`regia setup uninstall --items a,b --yes [--json]` removes the named items atomically, removing only setup's `PATH` line (or Windows user `Path` entries) and only the `"regia"` entry from `.mcp.json` (preserving sibling servers byte-for-byte), and updates `setup-state.json` after each removal. A failed read of the Windows user Path is `setup_step_failed` and does not write Path. Naming `projects_dir` or `rustup`, or a recorded directory that is a filesystem root or a direct child of one (`/usr`, `C:\Windows`), is refused with `uninstall_item_protected` (exit 2). An `android_package` whose SDK directory still exists is removed only when `sdkmanager` runs; if `sdkmanager` is missing the state entry stays (`setup_step_failed`). Omitting `--yes` off a terminal exits 3 (`setup_needs_user`) without changing anything.
 
 ## The licence
 
@@ -214,6 +226,8 @@ Find the code in the failed step's event, `regia setup status --json` or the `re
 | `setup_usage` | `--plan` was given with a subcommand | Run `regia setup --plan` on its own |
 | `setup_state_unreadable` | The state file is not a setup state document | The user moves it aside; plan again |
 | `setup_state_write_failed` | The state file could not be written | Check the configuration folder's permissions |
+| `config_dir_unresolved` | No environment variable names the user configuration folder; nothing was written | Set `REGIA_EDITOR_CONFIG_DIR` to a folder and run the command again |
+| `config_dir_remote` | The variable that names the folder holds a network, device or verbatim path; nothing was written | Set `REGIA_EDITOR_CONFIG_DIR` to a folder on this computer |
 | `setup_step_blocked` | A named step waits for another (`blocked_by`) | Run that step first, or fix what the plan says |
 | `setup_step_failed` | A step's command exited with an error | Read its output; fix the cause; run the step again |
 | `setup_step_manual` | This version cannot install the item itself | Follow the `fix` (the install page's section); plan again |
@@ -229,8 +243,11 @@ Find the code in the failed step's event, `regia setup status --json` or the `re
 | `engine_dir_not_empty` | The engine folder holds other files | Choose an empty or new folder |
 | `engine_version_mismatch` | The tools and source archives are different versions | Download both archives of the same release |
 | `path_profile_unknown` | No shell profile the `path` step knows | Show the user the printed line to add |
-| `connect_client_unknown` | `--client` named an unsupported MCP client | Use `claude-code`, `generic-stdio`, or `generic-http` |
-| `connect_config_unparsable` | Existing `.mcp.json` is not a valid JSON object; nothing was written | Fix the syntax of `.mcp.json` and run `regia setup connect` again |
+| `connect_client_unknown` | `--client` named an unsupported MCP client | Use `claude-code`, `generic-stdio`, `generic-http`, `codex`, `gemini-cli`, or `vscode` |
+| `connect_config_unparsable` | An existing client file is not valid JSON or TOML; nothing was written | Fix the syntax and run `regia setup connect` again |
+| `connect_home_unset` | `--scope user` needs a home directory and none is set | Set `USERPROFILE` on Windows or `HOME` elsewhere, or use `--scope project` |
+| `connect_scope_invalid` | `--scope` is not `project` or `user` | Use `--scope project` (the default) or `--scope user` |
+| `connect_flag_mismatch` | `--vscode-legacy` does not apply to this client or scope, or `--scope user` has no writer for this client | Drop the flag, or pass `--client vscode` with `--scope project` |
 | `licence_not_accepted` | No license record for this release | The user runs `regia licence accept` in their terminal |
 | `licence_needs_user` | `regia licence accept` was not run by a person at a terminal | The user runs it themselves |
 | `licence_changed` | This release's license differs from the accepted one | Show the new summary; the user accepts again |
@@ -245,6 +262,16 @@ Find the code in the failed step's event, `regia setup status --json` or the `re
 | `verify_mcp_failed` | `agent.hello` through `regia mcp` failed | Start a new session in the project and approve the server |
 | `gpu_none` | No graphics adapter | The user installs a driver from the page the doctor names |
 | `gpu_software_only` | Only a software rasterizer | Works, slowly; the user may install the vendor driver |
+| `uninstall_item_unknown` | `regia setup uninstall --items` named an id not in the uninstall plan | Run `regia setup uninstall --plan --json` for the removable item ids |
+| `uninstall_item_protected` | `regia setup uninstall --items` named `projects_dir` or `rustup`, or a recorded directory that is a filesystem root or a direct child of one | Projects are never removed; remove rustup yourself with `rustup self uninstall`; roots and their direct children are never deleted |
 
 Every doctor code is on [Toolchain doctor (agents)](doctor.md); the assistant's setup flow is on
 [Onboarding: setting Regia up (agents)](onboarding.md).
+
+### Project seat
+
+`regia setup connect --mode local` or `--mode copilot` selects assist; `--mode orchestrate` selects drive.
+Connecting refuses `seat_off` without changing an off seat. `--remove` leaves the seat; add `--seat off`
+to turn it off as well. `seat_invalid` means the manifest seat or table is malformed; `seat_io` means
+its manifest could not be read or written. See [Agent seat](agent-seat.md) for terminal controls,
+credential classes and staged review.

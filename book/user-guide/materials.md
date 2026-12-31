@@ -293,6 +293,80 @@ roughness does not set it. `docs/formats/material-v7.example.ron` is a frosted p
 
 [Rough transmission](../agents/rough-transmission.md) has the details and what it does not combine with.
 
+## Physical tile size, baked card maps and mesh blend (format version 9)
+
+Version 8 added the optional `specular` and `sheen` blocks. Version 9 adds these optional fields
+(ADR-15797, ADR-16524, ADR-16683) and the two under the next heading:
+
+- `real_size_mm`: optional `[width_mm, height_mm]` physical dimensions of one UV tile in millimeters
+  (both values finite and strictly positive). Absent on v8 files.
+- `card_maps`: optional baked card-map texture slots for hair, grass, fur and feather cards. The
+  four-texture card export contract maps onto the material as:
+  - **T0** (color + alpha, sRGB RGB / linear A): existing `base.base_color_map`
+  - **T1** (normal XY, linear): existing `base.normal_map`
+  - **T2** (card strand, linear RGBA: R root-to-tip, G optical depth, B strand ID, A roughness): `card_maps.strand_map`
+  - **T3** (tangent-space flow XY, linear, `encoded = direction * 0.5 + 0.5`): `card_maps.flow_map`
+- `mesh_blend_px`: optional width in pixels, 0 to 16, of the [screen-space mesh blend](../agents/mesh-blend.md).
+  0 or absent does not blend.
+- `silhouette_pom`: optional block that clips the outline of a height-mapped surface, see
+  [silhouette POM](../agents/silhouette-pom.md).
+
+A v8 file loads as v9 with all of them `None`. `docs/formats/material-v9.example.ron` sets all
+four slots, a physical size and a blend width:
+
+```ron,material
+(
+    format_version: 9,
+    name: "M_GrassCard",
+    shader: Standard,
+    base: (
+        base_color: (1.0, 1.0, 1.0, 1.0),
+        roughness: 0.55,
+        base_color_map: "textures/grass_t0_albedo.png",
+        normal_map: "textures/grass_t1_normal.png",
+    ),
+    render_state: (alpha_mode: mask, cull_mode: none, alpha_cutoff: 0.5),
+    real_size_mm: (180.0, 240.0),
+    card_maps: (
+        strand_map: "textures/grass_t2_strand.png",
+        flow_map: "textures/grass_t3_flow.png",
+    ),
+    mesh_blend_px: 8,
+)
+```
+
+## Weathering and bent normals (format version 9)
+
+Version 9 also adds two optional fields (ADR-16670). `weathering` holds a mask and three scalars that wear the surface to bare metal
+(`wear`), fill its cavities with grime (`dirt`) and settle dust on it (`age`). `bent_normal_map` stops recesses from
+reflecting light that does not reach them. A v8 file loads with neither.
+`docs/formats/material-v9-weathering.example.ron` is an aged painted panel:
+
+```ron,material
+(
+    format_version: 9,
+    name: "M_AgedPanel",
+    shader: Standard,
+    base: (
+        base_color: (0.12, 0.2, 0.08, 1.0),
+        roughness: 0.55,
+        emissive: (0.0, 0.0, 0.0),
+    ),
+    weathering: (
+        wear: 0.6,
+        age: 0.25,
+        dirt: 0.4,
+        mask: "textures/panel_weathering.png",
+        worn: (metal_color: (0.6, 0.58, 0.55), worn_roughness: 0.3),
+    ),
+    bent_normal_map: "textures/panel_bent_normal.png",
+)
+```
+
+The mask is linear: R is edge wear, G cavity dirt, B dust. The scalars are a starting point: the `Weathering`
+component on an entity overrides them while the game runs. [Weathering](../agents/weathering.md) has the details and
+what it does not combine with.
+
 ## Hair cards
 
 A runtime `LabMaterial` can switch on strand shading for cards of hair, brows, lashes or fur

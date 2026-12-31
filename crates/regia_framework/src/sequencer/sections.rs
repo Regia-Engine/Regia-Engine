@@ -351,7 +351,7 @@ fn fit_ramps(rise: &mut f32, fall: &mut f32, length: f32) {
 
 /// Applies `edit` to a clip, audio, sub-sequence or video channel. Returns the index of the section the
 /// edit leaves selected (`None` after a removal). Errors (nothing changed):
-/// `seq_section_not_sections` (a float, vec3 or bool channel), `seq_section_bad_index`,
+/// `seq_section_not_sections` (a float, vec3, bool or event channel), `seq_section_bad_index`,
 /// `seq_section_wrong_kind` (an added section of another kind, a speed on an audio or video
 /// section, a gain on a sub-sequence, ramps on a sub-sequence or video section), `seq_section_out_of_range` (a negative,
 /// reversed or non-finite time, a speed, weight, volume or ramp outside its range, an empty name,
@@ -359,11 +359,11 @@ fn fit_ramps(rise: &mut f32, fall: &mut f32, length: f32) {
 /// [`MAX_SECTIONS`]), and for [`SectionEdit::SubBinding`]: `seq_binding_empty`, `seq_binding_same`
 /// and `seq_binding_unknown` (removing a target the section does not bind).
 pub fn apply_section_edit(channel: &mut Channel, edit: SectionEdit) -> Result<Option<usize>, EditError> {
-    if channel.is_keyed() {
+    if channel.is_keyed() || matches!(channel, Channel::Event(_)) {
         return refuse(
             "seq_section_not_sections",
             format!(
-                "a {} track has keys, not sections; only Clip, Audio, Sub and Video tracks do",
+                "a {} track has keys, not sections; only Clip, Audio, Sub, Video and Effect tracks do",
                 channel.kind()
             ),
         );
@@ -1625,5 +1625,24 @@ mod tests {
             "seq_section_bad_index"
         );
         assert_eq!(s, before);
+    }
+
+    /// An event track has keys. No section edit applies to it, so none may report success.
+    #[test]
+    fn section_edits_on_an_event_track_are_refused() {
+        use super::super::asset::EventKey;
+        let mut c = Channel::Event(vec![EventKey::new(0.0, "a"), EventKey::new(1.0, "b")]);
+        let before = c.clone();
+        for edit in [
+            SectionEdit::Remove { index: 0 },
+            SectionEdit::Duplicate { index: 0, start: 1.0 },
+            SectionEdit::Rename {
+                index: 0,
+                name: "x".into(),
+            },
+        ] {
+            assert_eq!(code(apply_section_edit(&mut c, edit)), "seq_section_not_sections");
+        }
+        assert_eq!(c, before);
     }
 }

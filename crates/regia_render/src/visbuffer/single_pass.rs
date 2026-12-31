@@ -154,7 +154,10 @@ pub(crate) fn checked_defs() -> HashMap<String, naga_oil::compose::ShaderDefValu
     [
         ("VISBUFFER", ShaderDefValue::Bool(true)),
         (VIS_SINGLE_PASS_DEF, ShaderDefValue::Bool(true)),
-        (VIS_RECORD_STRIDE_DEF, ShaderDefValue::UInt(368)),
+        (
+            VIS_RECORD_STRIDE_DEF,
+            ShaderDefValue::UInt(u32::try_from(crate::frame::TABLE_RECORD_BYTES).unwrap_or(u32::MAX)),
+        ),
         ("skip_srgb_encode", ShaderDefValue::Bool(true)),
         (crate::bindless::MATERIAL_SSBO_DEF, ShaderDefValue::Bool(true)),
         (
@@ -190,7 +193,7 @@ pub(crate) struct SinglePassTarget {
 pub(crate) struct SinglePass {
     bgl: Option<wgpu::BindGroupLayout>,
     layout: Option<wgpu::PipelineLayout>,
-    pipelines: HashMap<(wgpu::TextureFormat, bool, bool), wgpu::RenderPipeline>,
+    pipelines: HashMap<(wgpu::TextureFormat, bool, bool, u8), wgpu::RenderPipeline>,
     /// The arena stride the pipelines were composed with.
     stride: Option<u64>,
     /// The frame's map, kept so an unchanged one writes nothing.
@@ -255,7 +258,9 @@ impl SinglePass {
             encode,
             sun_rt,
         } = target;
-        if let Some(pipeline) = self.pipelines.get(&(format, encode, sun_rt)) {
+        let brdf = crate::brdf_energy::frame_brdf_energy();
+        let tag = crate::brdf_energy::module_cache_tag(brdf);
+        if let Some(pipeline) = self.pipelines.get(&(format, encode, sun_rt, tag)) {
             return Ok(pipeline.clone());
         }
         self.stride = Some(stride);
@@ -275,11 +280,13 @@ impl SinglePass {
             })
             .clone();
         // Every per-frame forward block when the module fits (ADR-10861).
-        let naga = crate::forward_variants::compose_full_if_it_fits(
-            single_pass_source(),
-            "vis_resolve_single.wgsl",
-            |full| module_defs(d, encode, sun_rt, stride, full),
-        )?;
+        let naga = crate::brdf_energy::compose_with_model(brdf, || {
+            crate::forward_variants::compose_full_if_it_fits(
+                single_pass_source(),
+                "vis_resolve_single.wgsl",
+                |full| module_defs(d, encode, sun_rt, stride, full),
+            )
+        })?;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vis single-pass resolve"),
             source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(naga)),
@@ -309,7 +316,8 @@ impl SinglePass {
             multiview_mask: None,
             cache: crate::pipeline_cache::cache_for(d).as_deref(),
         });
-        self.pipelines.insert((format, encode, sun_rt), pipeline.clone());
+        self.pipelines
+            .insert((format, encode, sun_rt, tag), pipeline.clone());
         Ok(pipeline)
     }
 
@@ -320,7 +328,7 @@ impl SinglePass {
 
     /// The forward modules and targets already built here, with `sun_rt` flipped (warms).
     pub(crate) fn twins(&self) -> Vec<(wgpu::TextureFormat, bool, bool)> {
-        self.pipelines.keys().map(|&(f, e, s)| (f, e, !s)).collect()
+        self.pipelines.keys().map(|&(f, e, s, _)| (f, e, !s)).collect()
     }
 
     /// Writes the frame's slot map: `records` holds `(material slot, arena record)` pairs. An

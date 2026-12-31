@@ -7,6 +7,10 @@
 //! (software adapters: not GPU or performance proof). A second run loads the generated
 //! `index.html` itself and checks that the bootstrap reached the game entry.
 //!
+//! `web_page_pack_loads_in_a_browser` (spec 141 § 2.4, ADR-17446) does the same with a page pack: it
+//! cooks a small scene, packages a fixture game that reads it (`fixtures/web_page_pack`), and compares
+//! every asset the browser decoded with the cooked file on disk.
+//!
 //! Needs `REGIA_HEADLESS_CHROME`, `REGIA_WASM_BINDGEN`, `REGIA_WASM_OPT` and `brotli` (or
 //! `REGIA_BROTLI`). Without them the test reports "not run"; with
 //! `REGIA_WEB_GAMES_REQUIRE_BROWSER=1` (the browser host lane) a missing piece fails it. Run the
@@ -37,6 +41,31 @@ try {
   await m.default({ module_or_path: new URL('./single/game.wasm', import.meta.url) });
   await m.run_web_smoke(document.getElementById('game'), p.get('backend'), p.get('expected'), p.get('fallback') === 'true');
 } catch (e) { await fetch('/result', { method: 'POST', body: 'failed:' + String(e) }); }
+</script>
+"#;
+
+/// Reads the page pack fixture four times: into an empty cache, from the full cache, over one damaged
+/// cache entry, and as an older generation than the installed one.
+const PAGE_PACK_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Regia page pack</title>
+<canvas id="game" width="320" height="240"></canvas>
+<script type="module">
+const out = { isolated: self.crossOriginIsolated === true };
+try {
+  const m = await import('./single/game.js');
+  await m.default({ module_or_path: new URL('./single/game.wasm', import.meta.url) });
+  const read = async (generation) => {
+    try { return JSON.parse(await m.read_page_pack(generation)); } catch (e) { return { error: String(e) }; }
+  };
+  out.cold = await read(2);
+  out.warm = await read(2);
+  const cache = await caches.open('regia-web-v1');
+  const chunks = (await cache.keys()).filter((r) => /\.c\d{5}$/.test(r.url));
+  out.cached = chunks.length;
+  await cache.put(chunks[0], new Response('damaged'));
+  out.repaired = await read(2);
+  out.stale = await read(1);
+} catch (e) { out.failed = String(e); }
+await fetch('/result', { method: 'POST', body: JSON.stringify(out) });
 </script>
 "#;
 
@@ -129,6 +158,11 @@ fn serve(
             return respond(&mut stream, "200 OK", &plain("text/plain"), b"received");
         }
         "/__smoke.html" => return respond(&mut stream, "200 OK", &plain("text/html"), SMOKE_PAGE.as_bytes()),
+        // The package's own headers, so the page is isolated as the published one is.
+        "/__page_pack.html" => {
+            let headers = web::headers_for(rules, "/index.html");
+            return respond(&mut stream, "200 OK", &headers, PAGE_PACK_PAGE.as_bytes());
+        }
         // The fixture's own fetch probe (hello_window::verify_web_fetch), not package files.
         "/fetch-data.bin" => {
             return respond(
@@ -172,7 +206,12 @@ fn serve(
             }
             respond(&mut stream, "200 OK", &headers, &body)
         }
-        Err(_) => respond(&mut stream, "404 Not Found", &plain("text/plain"), b""),
+        Err(_) => {
+            if let Ok(mut log) = served.lock() {
+                log.push((path.clone(), "404".to_owned(), String::new()));
+            }
+            respond(&mut stream, "404 Not Found", &plain("text/plain"), b"")
+        }
     }
 }
 
@@ -245,7 +284,7 @@ fn chrome(chrome: &Path, profile: &Path, extra: &[&str], url: &str) -> Command {
 }
 
 /// The tools and browser, or `None` (with the reason printed) when this host has none.
-fn tools() -> Option<PathBuf> {
+fn tools(test: &str) -> Option<PathBuf> {
     let required = std::env::var("REGIA_WEB_GAMES_REQUIRE_BROWSER").as_deref() == Ok("1");
     let missing: Vec<&str> = ["REGIA_HEADLESS_CHROME", "REGIA_WASM_BINDGEN", "REGIA_WASM_OPT"]
         .into_iter()
@@ -258,7 +297,7 @@ fn tools() -> Option<PathBuf> {
         !required,
         "REGIA_WEB_GAMES_REQUIRE_BROWSER=1 but {missing:?} unset"
     );
-    eprintln!("web_package_boots_optimized_game not run: {missing:?} unset (browser host only)");
+    eprintln!("{test} not run: {missing:?} unset (browser host only)");
     None
 }
 
@@ -311,7 +350,7 @@ fn probe_accounting_needs_every_frame_presented_or_before_layout() {
 
 #[test]
 fn web_package_boots_optimized_game() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(chrome_path) = tools() else {
+    let Some(chrome_path) = tools("web_package_boots_optimized_game") else {
         return Ok(());
     };
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -444,5 +483,169 @@ fn web_package_boots_optimized_game() -> Result<(), Box<dyn std::error::Error>> 
         "bootstrap did not reach the game entry:\n{dom}"
     );
     assert!(!status.contains("Could not start"), "{dom}");
+    Ok(())
+}
+
+/// An uncompressed 24-bit TGA of noise, so its cooked mips need more than one 256 KiB chunk.
+fn noise_tga(side: u16) -> Vec<u8> {
+    let mut out = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    out.extend(side.to_le_bytes());
+    out.extend(side.to_le_bytes());
+    out.extend([24, 0]);
+    out.extend(noise(usize::from(side) * usize::from(side) * 3));
+    out
+}
+
+fn noise(len: usize) -> Vec<u8> {
+    let mut seed = 7u32;
+    (0..len)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect()
+}
+
+/// Runs a command to its end and returns its output, or both streams as the error.
+fn succeed(command: &mut Command) -> Result<String, String> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{command:?}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() {
+        return Ok(stdout);
+    }
+    Err(format!(
+        "{command:?} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+/// Cooks a real scene, packages it as a page pack with the real CLI, serves the package with its own
+/// headers and has a browser load it over `fetch` and the Cache API.
+#[test]
+fn web_page_pack_loads_in_a_browser() -> Result<(), Box<dyn std::error::Error>> {
+    const SCENE: &str = "assets/scenes/page.glb#prefab/model";
+    let Some(chrome_path) = tools("web_page_pack_loads_in_a_browser") else {
+        return Ok(());
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()?;
+    let work = regia_test_utils::TempDir::new("web-page-pack");
+    let project = work.path().join("game");
+    for dir in ["assets/scenes", "assets/textures", "geometry"] {
+        std::fs::create_dir_all(project.join(dir))?;
+    }
+    let cargo_toml = include_str!("fixtures/web_page_pack/project.toml")
+        .replace("@REPO@", &repo.to_string_lossy().replace('\\', "/"));
+    std::fs::write(project.join("Cargo.toml"), cargo_toml)?;
+    std::fs::write(
+        project.join("game.rs"),
+        include_str!("fixtures/web_page_pack/game.rs"),
+    )?;
+    std::fs::copy(
+        repo.join("crates/regia_editor/tests/fixtures/first_import/assets/props/crate.glb"),
+        project.join("assets/scenes/page.glb"),
+    )?;
+    std::fs::write(project.join("assets/textures/sand.tga"), noise_tga(1024))?;
+    let mut rocks = b"VGPK".to_vec();
+    rocks.extend(noise(600_000));
+    std::fs::write(project.join("geometry/rocks.vgpack"), &rocks)?;
+    let project_toml =
+        "[project]\nname = \"Page Fixture\"\nid = \"com.example.page_fixture\"\nversion = \"0.1.0\"\n";
+    std::fs::write(project.join("Regia.toml"), project_toml)?;
+    let regia = || Command::new(env!("CARGO_BIN_EXE_regia"));
+    succeed(
+        regia()
+            .args(["cook", "--platform", "linux", "--project"])
+            .arg(&project),
+    )?;
+    let cooked = project.join("build/paks/linux/base.fpak");
+    let page = format!(
+        "{project_toml}\n[web.page]\nname = \"page\"\nscene = \"{SCENE}\"\npacks = [\"build/paks/linux/base.fpak\"]\ngeometry = [\"geometry/rocks.vgpack\"]\n"
+    );
+    std::fs::write(project.join("Regia.toml"), page)?;
+    // The engine's own pins; resolving drops the packages this game does not use.
+    for file in ["Cargo.lock", "rust-toolchain.toml"] {
+        std::fs::copy(repo.join(file), project.join(file))?;
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    succeed(
+        Command::new(cargo)
+            .current_dir(&project)
+            .args(["update", "--workspace", "--offline"]),
+    )?;
+    let out = work.path().join("pkg");
+    // `regia package` remaps the home, cargo, project and target folders out of the wasm, but not an
+    // engine checkout outside them, and its audit refuses the paths such a checkout leaves.
+    let engine_remap = format!("--remap-path-prefix={}=/engine", repo.display());
+    let printed = succeed(
+        regia()
+            .env("RUSTFLAGS", engine_remap)
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .args(["package", "--target", "web", "--profile", "shipping", "--project"])
+            .arg(&project)
+            .arg("--out")
+            .arg(&out),
+    )?;
+    println!("{printed}");
+
+    // What the browser must decode: the native read of the same cooked files.
+    let pak = regia_asset::PakReader::open(&cooked)?;
+    let mut want = BTreeMap::new();
+    for asset in pak.manifest() {
+        let bytes = pak.read_decompressed(asset.id)?;
+        want.insert(asset.path.clone(), web::blake3_hex(&bytes));
+    }
+    assert!(want.contains_key(SCENE) && want.len() > 1, "{want:?}");
+    let geometry = std::fs::read_dir(out.join("packs"))?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .find_map(|name| Some(name.strip_suffix(".vgpack.c00000")?.to_owned()))
+        .ok_or("no geometry chunk")?;
+    want.insert(format!("{geometry}.vgpack"), web::blake3_hex(&rocks));
+    let shipped = std::fs::read_dir(out.join("packs"))?.count() as u64;
+
+    let rules = web::parse_headers_file(&std::fs::read_to_string(out.join("host/_headers"))?)?;
+    let server = Server::start(out.clone(), rules)?;
+    let profile = regia_test_utils::TempDir::new("web-page-pack-chrome");
+    let url = format!("http://{}/__page_pack.html", server.address);
+    let mut child = chrome(&chrome_path, profile.path(), &[], &url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = server.results.recv_timeout(WATCHDOG);
+    let _ = child.kill();
+    let _ = child.wait();
+    let result = result?;
+    println!("page pack in the browser: {result}");
+    let report: serde_json::Value = serde_json::from_str(&result)?;
+    assert_eq!(report["isolated"], true, "{result}");
+    let want_files = serde_json::to_value(&want)?;
+    for read in ["cold", "warm", "repaired"] {
+        assert_eq!(report[read]["files"], want_files, "{read}: {result}");
+        assert_eq!(report[read]["scene"], want[SCENE], "{read}");
+        assert_eq!(report[read]["status"]["phase"], "playable", "{read}");
+        assert_eq!(report[read]["status"]["counters"]["chunks_failed"], 0, "{read}");
+    }
+    assert_eq!(report["cached"], shipped, "every chunk is cached once");
+    let counter = |read: &str, name: &str| report[read]["status"]["counters"][name].as_u64();
+    assert_eq!(counter("cold", "bytes_from_cache"), Some(0));
+    assert_eq!(counter("cold", "commits"), Some(1));
+    assert_eq!(counter("warm", "fetches_started"), Some(0), "read from the cache");
+    assert_eq!(counter("warm", "commits"), Some(0), "already installed");
+    assert_eq!(counter("repaired", "cache_evictions"), Some(1));
+    assert_eq!(counter("repaired", "fetches_started"), Some(1));
+    let stale = report["stale"]["error"].as_str().unwrap_or_default();
+    assert!(stale.contains("web_generation_stale"), "{result}");
+    let served = server.served.lock().map(|log| log.clone()).unwrap_or_default();
+    let failed: Vec<_> = served
+        .iter()
+        .filter(|(path, kind, _)| kind == "404" && path != "/favicon.ico")
+        .collect();
+    assert!(failed.is_empty(), "requests failed: {failed:?}");
+    let chunk_requests = served.iter().filter(|(p, ..)| p.starts_with("/packs/")).count() as u64;
+    assert_eq!(chunk_requests, shipped + 1, "one request a chunk, one repair");
     Ok(())
 }

@@ -12,18 +12,20 @@
 //!   between two revisions.
 //! - [`minidump`]: `cargo xtask minidump` — the crashing thread's stack from a native crash bundle.
 //! - [`smoke`]: `cargo xtask smoke` — engine side of the partner game alpha smoke list.
-//! - [`preflight`]: `cargo xtask preflight` — the merge gate's cheap checks in gate order.
+//! - [`preflight`]: `cargo xtask preflight` — the merge gate's cheap checks, scoped by package with `--changed`.
 //! - [`player_sweep`]: `cargo xtask player-sweep` — cold launch, replay, quits and a crash test.
 //! - [`bake_check`]: `cargo xtask bake-check` — baked light end to end on the fixture project.
 //! - [`gi_compare`]: `cargo xtask gi-compare` — baked light against the path tracer, per view, with
 //!   contact sheets and a `summary.json` (ADR-314).
 //! - [`dist`]: `cargo xtask dist` — Windows and Steam Deck test bundles with a manifest (ADR-868).
 //! - [`ci_registry`]: `cargo xtask flaky` / `nightly` — the flaky-test and nightly-job registries.
+//! - [`replay_budget`]: `cargo xtask replay-budget` — a project's recorded input against its frame-time budget (ADR-16866).
 //! - [`replay_soak`]: `cargo xtask replay-soak` — record/replay state-hash traces across thread counts and builds.
 //! - [`rename_brand`]: `cargo xtask rename-brand` — the deterministic rename to Regia Engine (ADR-1388).
 //! - [`binary_size`]: `cargo xtask binary-size` — shipped binary size by crate against `docs/ci/size-budgets.toml` (ADR-3188).
 //! - [`templates_check`]: `cargo xtask templates-check` — every project template generated, built and smoked (ADR-2046).
-//! - [`walkthrough`]: `cargo xtask walkthrough` — the book's getting-started path run as a stranger (ADR-2954).
+//! - [`walkthrough`]: `cargo xtask walkthrough` — the book's getting-started path run as a stranger (ADR-2954),
+//!   and its editor tutorials against a packaged release (ADR-16894).
 //! - [`gpu_bench`]: `cargo xtask gpu-bench` — bindless, GI, baked-light and feature-cost bench suites on one card
 //!   ([`gpu_bench_features`]).
 //! - [`api_snapshot`]: `cargo xtask api-snapshot` — the stable crates' public API against `docs/api-snapshots/`.
@@ -80,21 +82,25 @@ pub mod mutants;
 pub mod notices;
 pub mod packaging;
 pub mod perf_budgets;
+pub mod perf_contract;
 pub mod perf_smoke;
 pub mod plate_floors;
 pub mod player_sweep;
 pub mod preflight;
 pub mod release_notes;
 pub mod rename_brand;
+pub mod replay_budget;
 pub mod replay_soak;
 pub mod repro_check;
 pub mod sbom;
+pub mod seat_parity;
 pub mod showcase_table;
 pub mod shuffle_check;
 pub mod smoke;
 pub mod soak;
 pub mod stream_bench;
 pub mod sweep;
+pub mod task_docs;
 pub mod templates_check;
 // `cargo xtask binary-size`: shipped-binary size by crate, with budgets (ADR-3188).
 pub mod binary_size;
@@ -138,6 +144,8 @@ pub mod det_golden;
 pub mod net_soak;
 // `cargo xtask check-net-core`: the ECS-free regia_net core builds, links no ECS and runs its example (ADR-8501).
 pub mod net_core;
+// `cargo xtask check-lua-core`: Lua mods build and run without the ECS and link none of it (ADR-16218).
+pub mod lua_core;
 // `cargo xtask check-server-build`: the server build and the headless regia_platform / regia_net builds (ADR-11115).
 pub mod server_build;
 // `cargo xtask editor-icons`: the Regia Editor's app icons from one SVG (ADR-20000).
@@ -155,6 +163,7 @@ pub mod budget_matrix;
 // `cargo xtask mac-pass`: the macOS pass of the budget matrix's `mac-m5` rows, one verdict per row (gap G-03, ADR-10542).
 pub mod mac_pass;
 // `cargo xtask level-load`: read a sample level-load stamp and print `level_load_ms` (ADR-10505).
+// No stamp path: measure `level_load_wall_ms` with `showcase --level-load-wall-out` (ADR-16417).
 pub mod level_load;
 // `cargo xtask check-gpu-devices`: one device per multi-test GPU binary, or SERIAL_GPU (ADR-1439, ADR-8618).
 pub mod check_gpu_devices;
@@ -173,8 +182,16 @@ pub mod test_shard;
 pub mod editor_soak;
 // `cargo xtask comment-lint`: comments say what the code does and why, no process narrative (ADR-12214).
 pub mod comment_lint;
+// `cargo xtask platform-cfg`: one cfg spelling per platform set, and the FreeBSD port inventory (ADR-15360).
+pub mod platform_cfg;
 // `cargo xtask check-partner-names`: no partner-game name in the tree, file names or a branch name (ADR-14223).
 pub mod partner_names;
+// `cargo xtask check-process-starts`: shipped code starts programs by full path and through no script host (ADR-16852).
+pub mod check_process_starts;
+// `cargo xtask check-supply`: CI downloads have a SHA-256, installers carry no script actions (ADR-16852).
+pub mod check_supply;
+// `cargo xtask check-mpl`: third-party MPL-2.0 code is an unmodified dependency, never source in the tree (ADR-16920).
+pub mod check_mpl;
 // `cargo xtask public-export --commit`: the export as a one-commit, parentless git repository (ADR-12412).
 pub mod public_snapshot;
 // `cargo xtask tree-guard`: the source-tree file-list check around a test pass (ADR-12442).
@@ -185,3 +202,19 @@ pub mod feature_inventory;
 pub mod alpha_handout;
 // `cargo xtask phys-conformance`: the physics backend conformance list and its N-of-M runner (ADR-14239).
 pub mod phys_conformance;
+// `cargo xtask contrast-gate`: WCAG 2.x contrast gate over design token themes and modes (ADR-15346).
+pub mod contrast_gate;
+// `cargo xtask release-contract`: a weekly release's snapshot tag, version order, note sections and files (ADR-16634).
+pub mod weekly_release;
+// Shared median and warm-up drop for launch-to-play and level-load (ADR-16417).
+pub mod measure;
+// `cargo xtask launch-to-play`: median launch-to-play intervals (ADR-16417).
+pub mod launch_to_play;
+// `cargo xtask dist-size`: archive and unpacked install size (ADR-16417).
+pub mod dist_size;
+// `cargo xtask book-md`: page Markdown beside the built book, and llms.txt at the book output (ADR-16420).
+pub mod book_md;
+// `cargo xtask export-roundtrip`: sample glTF, OBJ and USDA re-import plus optional external checkers (ADR-15571).
+pub mod export_roundtrip;
+// `cargo xtask release-bump`: bump the workspace version right after each tag so RC commits never touch Cargo.toml/Cargo.lock (ADR-15887).
+pub mod release_bump;

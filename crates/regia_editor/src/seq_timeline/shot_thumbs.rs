@@ -207,10 +207,7 @@ impl ShotThumbCache {
         let Some(rendered_hash) = entry.rendered_hash else {
             return ShotThumbStatus::None;
         };
-        let frame = entry
-            .rendered_frame
-            .unwrap_or_else(|| self.chosen_frame(&shot.name));
-        let expected_frame = entry.pinned_frame.unwrap_or(frame);
+        let expected_frame = self.chosen_frame(&shot.name);
         let current_hash = shot_content_hash(shot, shot_start, shot_end, sequence, expected_frame, fps);
         if rendered_hash == current_hash
             && entry.rendered_frame == Some(expected_frame)
@@ -425,6 +422,7 @@ pub fn shot_content_hash(
 struct ShotCameraFrame {
     eye: Vec3,
     target: Vec3,
+    up: Vec3,
     fov_y: f32,
     fade: f32,
     fade_color: [f32; 3],
@@ -454,6 +452,7 @@ fn sample_shot_camera(shot: &Shot, local_t: f64) -> Option<ShotCameraFrame> {
     Some(ShotCameraFrame {
         eye: sample.eye,
         target: sample.target,
+        up: regia_render::view_math::camera_view_up(sample.target - sample.eye, sample.up),
         fov_y: sample.fov_y_degrees.clamp(1.0, 170.0).to_radians(),
         fade: sample.fade.clamp(0.0, 1.0),
         fade_color: sample.fade_color,
@@ -498,8 +497,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("png.tmp.{}.{}", std::process::id(), id));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    regia_agent::confined_fs::write(&tmp, bytes)?;
+    regia_agent::confined_fs::rename(&tmp, path)
 }
 
 /// Renders a shot frame via the GPU [`DeviceFrameRenderer`] when a [`RenderDevice`] exists in
@@ -513,6 +512,7 @@ fn render_shot_gpu(
     let ShotCameraFrame {
         eye,
         target,
+        up,
         fov_y,
         fade,
         fade_color,
@@ -533,6 +533,7 @@ fn render_shot_gpu(
         camera: ExtractedCamera {
             eye: eye.to_array(),
             target: target.to_array(),
+            up: up.to_array(),
             fov_y,
             near: 0.1,
             far: 500.0,
@@ -557,7 +558,9 @@ fn render_shot_gpu(
     static RENDERER: OnceLock<Mutex<DeviceFrameRenderer>> = OnceLock::new();
     let renderer = RENDERER.get_or_init(|| Mutex::new(DeviceFrameRenderer::new()));
     let mut guard = renderer.lock().unwrap_or_else(|e| e.into_inner());
-    let mut result = guard.get(&device).render_offscreen(&device, &scene).ok()?;
+    let renderer = guard.get(&device);
+    renderer.set_next_view_up(up.to_array());
+    let mut result = renderer.render_offscreen(&device, &scene).ok()?;
     if fade > 0.0 {
         apply_fade(&mut result.pixels, fade, fade_color);
     }
@@ -579,6 +582,7 @@ fn render_shot_software(
     let ShotCameraFrame {
         eye,
         target,
+        up,
         fov_y,
         fade,
         fade_color,
@@ -587,7 +591,11 @@ fn render_shot_software(
     let h = height.max(1) as usize;
     let mut rgba = vec![0u8; w * h * 4];
     let fwd = (target - eye).normalize_or_zero();
-    let up_hint = if fwd.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+    let up_hint = if up == Vec3::Y && fwd.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        up
+    };
     let right = fwd.cross(up_hint).normalize_or_zero();
     let up = right.cross(fwd).normalize_or_zero();
     let tan_half = (fov_y * 0.5).tan().max(0.05);
@@ -729,7 +737,7 @@ pub fn refresh_shot(
         .map(|r| derived_cache_file(r, content_hash, frame, size));
 
     let (image, source) = if let Some(path) = &cache_path
-        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(bytes) = regia_agent::confined_fs::read(path)
         && let Some(decoded) = decode_png(&bytes, w, h)
     {
         cache.disk_hits = cache.disk_hits.saturating_add(1);
@@ -812,9 +820,7 @@ pub fn shot_thumb_json(
     };
     let status = cache.status_of(shot, shot_start, shot_end, sequence, fps, size);
     let entry = cache.entries.get(&shot.name);
-    let frame = entry
-        .and_then(|e| e.pinned_frame.or(e.rendered_frame))
-        .unwrap_or(0);
+    let frame = cache.chosen_frame(&shot.name);
     let current_hash = shot_content_hash(shot, shot_start, shot_end, sequence, frame, fps);
     let cached_on_disk = project_root(world)
         .is_some_and(|root| derived_cache_file(&root, current_hash, frame, size).is_file());
@@ -1013,4 +1019,51 @@ pub(super) fn seq_shot_thumbs(world: &mut World, params: &Value) -> Result<Value
     })();
     world.insert_resource(timeline);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seq_timeline::SeqTimeline;
+    use regia_framework::sequencer::edit::timeline::{CutPose, still_shot};
+
+    /// Taking a rendered pin back makes the shot's frame 0 again: the thumbnail is stale until it
+    /// is rendered at that frame.
+    #[test]
+    fn resetting_a_rendered_pin_makes_the_thumbnail_stale_at_frame_zero() {
+        let mut world = World::new();
+        let pose = CutPose {
+            position: [0.0, 1.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            fov_degrees: 50.0,
+        };
+        let shots = ShotSequence {
+            version: regia_framework::shots::SHOT_SEQUENCE_FORMAT_VERSION,
+            name: "s".into(),
+            fps: 30.0,
+            shots: vec![still_shot("one", pose, 2.0)],
+        };
+        let mut player = SequencePlayer::new(Sequence::default());
+        player.set_shots(Some(shots));
+        world.spawn(player);
+        world.init_resource::<SeqTimeline>();
+        let mut call = |params: Value| {
+            let out = seq_shot_thumbs(&mut world, &params).expect("call");
+            let thumb = &out["shots"][0]["thumbnail"];
+            (thumb["status"].clone(), thumb["frame"].clone())
+        };
+        call(json!({ "op": "pin_frame", "shot": 0, "frame": 15 }));
+        assert_eq!(
+            call(json!({ "op": "refresh", "shot": 0 })),
+            (json!("current"), json!(15))
+        );
+        assert_eq!(
+            call(json!({ "op": "pin_frame", "shot": 0, "frame": null })),
+            (json!("stale"), json!(0))
+        );
+        assert_eq!(
+            call(json!({ "op": "refresh", "shot": 0 })),
+            (json!("current"), json!(0))
+        );
+    }
 }

@@ -33,6 +33,13 @@ use regia_render::RenderDevice;
 #[cfg(test)]
 thread_local! {
     /// How many times [`variance_from_image`] has built a full-frame variance plane on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static VARIANCE_CONVERSIONS: Cell<u64> = const { Cell::new(0) };
 }
 

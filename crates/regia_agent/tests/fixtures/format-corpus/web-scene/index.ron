@@ -1,0 +1,11 @@
+(
+    format: "web-scene",
+    entries: [
+        (
+            version: 1,
+            file: "v1.json",
+            origin: "WebPageScene::build over the pak and geometry pack of crates/regia_asset/tests/web_page_scene.rs (ADR-17446)",
+            exercises: "the current version: a .fpak and a .vgpack in several chunks, a gameplay and a visual asset, an empty cell list, chunk-file mode and a startup set beside the scene",
+        ),
+    ],
+)

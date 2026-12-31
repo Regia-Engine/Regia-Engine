@@ -56,10 +56,11 @@ preset. With the preference on, Alt+0 to Alt+6 and Alt+8 on the number row are t
 
 ## `editor.pane_view`
 
-Reads or sets one main-viewport pane's view. Params (all optional; at most one of the four changes):
+Reads or sets one viewport pane's view. Params (all optional; at most one of the four changes):
 
 | Param | Type | Does |
 |---|---|---|
+| `instance` | integer | Independent viewport instance id (`editor.viewport_instances`; omit for the main viewport; `0` is a real instance) |
 | `pane` | integer 0-3 | The pane (default the active one) |
 | `view` | string | Turns to `perspective`, `top`, `front`, `side`, `bottom`, `back` or `opposite_side` |
 | `end` | string | Clicks an axis end: `+x`, `-x`, `+y`, `-y`, `+z`, `-z` (a bare `x` is `+x`) |
@@ -77,21 +78,25 @@ positive toward the viewer. Check it worked: `view` is the view you asked for, a
 end returns the opposite view.
 
 Errors (`invalid_params`, `data.code`): `bad_pane`, `bad_view`, `bad_end`, `bad_projection`, `bad_orbit`,
-`conflicting_params` (more than one change), `wrong_type`.
+`conflicting_params` (more than one change), `wrong_type`, and not-found (`no viewport instance {id}`) for an
+unknown `instance`.
 
 ## `editor.camera_step`
 
 Runs one keypad step on a pane. Params: `step` (required: `orbit_left`, `orbit_right`, `orbit_up`, `orbit_down`,
-`turn_around`, `toggle_projection`), `pane` (default the active one).
+`turn_around`, `toggle_projection`), `instance` (optional viewport instance id; omit for the main viewport),
+`pane` (default the active one).
 
 ```json
 { "method": "editor.camera_step", "params": { "step": "turn_around" } }
 ```
 
-Returns the `editor.pane_view` result with `step` added. Errors: `bad_step`, `bad_pane`, `wrong_type`.
+Returns the `editor.pane_view` result with `step` added. Errors: `bad_step`, `bad_pane`, `wrong_type`, and
+not-found (`no viewport instance {id}`) for an unknown `instance`.
 
 ## Notes
 
-- Pane 0 can go orthographic through the widget, the steps and `editor.pane_view`; `editor.viewport_layout` still keeps
-  pane 0 perspective when it sets the layout.
+- Pane 0 can go orthographic through the widget, the steps, `editor.pane_view`, `editor.camera_step` and
+  `editor.viewport_layout` (`kinds`), on the main viewport or any independent viewport named by `instance`. An
+  unknown instance is not found (`no viewport instance {id}`) and changes nothing (ADR-15815).
 - A change stops the pane's running eased move (a view key's or `editor.view_preset`'s), so the move does not undo it.

@@ -3,9 +3,13 @@
 
 pub mod closed_form;
 pub mod floor;
+pub mod free_spot;
 pub mod layered;
 pub mod segment_grid;
 pub mod sphere_entry;
 pub mod terrain_ray;
 pub mod unified;
 pub mod world;
+
+/// Geometric contact queries and reusable batches.
+pub mod contacts;

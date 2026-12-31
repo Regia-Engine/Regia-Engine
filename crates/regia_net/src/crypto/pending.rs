@@ -65,6 +65,12 @@ impl PendingTable {
         }
     }
 
+    /// Resizes the table for a server with `max_peers` peers. Entries past a smaller capacity
+    /// stay until they finish or expire; only new handshakes see the new bound.
+    pub fn set_max_peers(&mut self, max_peers: usize) {
+        self.capacity = max_peers.saturating_mul(2).max(MIN_CAPACITY);
+    }
+
     /// Entries held.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -159,6 +165,35 @@ impl PendingTable {
         }
     }
 
+    /// [`PendingTable::has_room`] for an address many clients share (a relay, the in-process side
+    /// of the socket): the per-address share does not bind it. In a full table where its prefix
+    /// already holds the most rows, [`PendingTable::insert_shared`] takes that prefix's oldest
+    /// row, so handshakes left half open behind the address cannot keep its other clients out.
+    pub(crate) fn has_room_shared(&mut self, addr: SocketAddr, now_ms: u64) -> Result<(), PendingRefusal> {
+        if self.entries.contains_key(&addr) || self.entries.len() < self.capacity {
+            return Ok(());
+        }
+        self.expire(now_ms);
+        if self.entries.len() < self.capacity || self.evictable_shared(addr.ip()).is_some() {
+            Ok(())
+        } else {
+            Err(PendingRefusal::Full)
+        }
+    }
+
+    /// The row a newcomer from the shared address `ip` takes in a full table: as
+    /// [`Self::evictable_for`], else the oldest row of its own prefix.
+    fn evictable_shared(&self, ip: IpAddr) -> Option<SocketAddr> {
+        self.evictable_for(ip).or_else(|| {
+            let own = probe_prefix(ip);
+            self.entries
+                .iter()
+                .filter(|(a, _)| probe_prefix(a.ip()) == own)
+                .min_by_key(|(a, e)| (e.created_ms, **a))
+                .map(|(a, _)| *a)
+        })
+    }
+
     /// The row a newcomer from `ip` takes in a full table: the oldest row among the source
     /// prefixes holding the most rows, when `ip`'s prefix holds fewer than they do. When several
     /// prefixes tie, the oldest of their rows goes (ties by address), not a row of the lowest
@@ -193,6 +228,21 @@ impl PendingTable {
         {
             self.remove(evict);
         }
+        self.store(addr, entry);
+    }
+
+    /// [`PendingTable::insert`] for an address [`PendingTable::has_room_shared`] had room for.
+    pub(crate) fn insert_shared(&mut self, addr: SocketAddr, entry: PendingHandshake) {
+        if !self.entries.contains_key(&addr)
+            && self.entries.len() >= self.capacity
+            && let Some(evict) = self.evictable_shared(addr.ip())
+        {
+            self.remove(evict);
+        }
+        self.store(addr, entry);
+    }
+
+    fn store(&mut self, addr: SocketAddr, entry: PendingHandshake) {
         let token = entry.link.token();
         if let Some(old) = self.entries.insert(addr, entry) {
             self.unindex(old.link.token(), addr);
@@ -218,6 +268,11 @@ impl HandshakeGovernor {
             second: 0,
             used: 0,
         }
+    }
+
+    /// Replaces the rate (`0` = no limit); handshakes this second already ran count against it.
+    pub fn set_per_second(&mut self, per_second: u32) {
+        self.per_second = per_second;
     }
 
     /// True when another handshake may run at `now_ms`; counts it.

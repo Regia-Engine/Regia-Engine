@@ -358,7 +358,7 @@ impl ContentViewSettings {
     /// overwrites it.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        let mut state = match std::fs::read_to_string(path) {
+        let mut state = match regia_agent::confined_fs::read_to_string(path) {
             Ok(text) => match ron::from_str::<Self>(&text) {
                 Ok(mut parsed) => {
                     parsed.prefs.normalize();
@@ -606,7 +606,7 @@ impl RowFacts {
 /// Counts triangles in a `.gltf` or `.glb` file by reading only its JSON header (for `.glb`, the
 /// binary buffer chunk is never read).
 fn mesh_triangles(full: &Path) -> Option<u64> {
-    let mut file = std::fs::File::open(full).ok()?;
+    let mut file = regia_agent::confined_fs::open(full).ok()?;
     let file_len = file.metadata().ok()?.len();
     let mut head = [0u8; 20];
     let n = file.read(&mut head).ok()?;

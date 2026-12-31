@@ -41,6 +41,9 @@ pub struct MeshletSettings {
     /// Weight of normal deviation (unit vectors), as a fraction of the mesh's bounding diameter.
     /// Used only with [`MeshletAttributes`].
     pub normal_weight: f32,
+    /// When true, also emit a compressed `webvg-pack` (`.vgpack`) alongside `.fmlt`.
+    /// Defaults to `false` until the web virtual-geometry experimental switch is enabled.
+    pub emit_webvg_pack: bool,
 }
 
 /// Vertex attributes the simplifier keeps faithful, parallel to the positions. Without them a
@@ -63,6 +66,7 @@ impl Default for MeshletSettings {
             max_levels: 24,
             uv_weight: 1.0,
             normal_weight: 0.05,
+            emit_webvg_pack: false,
         }
     }
 }
@@ -393,6 +397,47 @@ pub fn build_meshlet_mesh_with_attributes(
     Ok(mesh)
 }
 
+/// Builds the `.fmlt` cluster hierarchy and, when [`MeshletSettings::emit_webvg_pack`] is true,
+/// encodes the companion `VGPK` v1 `.vgpack` bytes over the exact same clusters and vertices.
+///
+/// # Errors
+///
+/// Any [`MeshletBuildError`] from [`build_meshlet_mesh_with_attributes`], or
+/// [`MeshletBuildError::Invalid`] if the companion `.vgpack` encoder rejects the built hierarchy.
+pub fn build_meshlet_and_webvg_pack(
+    positions: &[[f32; 3]],
+    attributes: Option<MeshletAttributes<'_>>,
+    indices: &[u32],
+    settings: &MeshletSettings,
+) -> Result<(MeshletMesh, Option<Vec<u8>>), MeshletBuildError> {
+    let mesh = build_meshlet_mesh_with_attributes(positions, attributes, indices, settings)?;
+    let pack = if settings.emit_webvg_pack {
+        let pack_attrs = match attributes {
+            Some(a) => regia_render::visbuffer::WebvgPackAttributes {
+                normals: Some(a.normals),
+                uvs: Some(a.uvs),
+                cavity: None,
+            },
+            None => regia_render::visbuffer::WebvgPackAttributes::default(),
+        };
+        let bytes = regia_render::visbuffer::encode_webvg_pack(&mesh, positions, pack_attrs)
+            .map_err(|e| MeshletBuildError::Invalid(e.to_string()))?;
+        Some(bytes)
+    } else {
+        None
+    };
+    Ok((mesh, pack))
+}
+
+/// Writes `bytes` to `path` atomically through a sibling temp file and rename.
+///
+/// # Errors
+///
+/// Any filesystem error creating parent directories, writing the temp file, or renaming.
+pub fn write_webvg_pack_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::cook_ledger::write_atomic(path, bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +760,35 @@ mod tests {
             config.lines().any(|l| l.trim() == "[env]"),
             "no [env] table in {path}"
         );
+    }
+
+    #[test]
+    fn emit_webvg_pack_writes_vgpack_beside_fmlt_when_enabled() {
+        let (positions, indices) = bumpy_grid(16);
+        let default_settings = MeshletSettings::default();
+        assert!(!default_settings.emit_webvg_pack);
+        let (fmlt_default, pack_none) =
+            build_meshlet_and_webvg_pack(&positions, None, &indices, &default_settings).expect("default");
+        assert!(pack_none.is_none());
+
+        let opt_in = MeshletSettings {
+            emit_webvg_pack: true,
+            ..MeshletSettings::default()
+        };
+        let (fmlt_opt_in, pack_some) =
+            build_meshlet_and_webvg_pack(&positions, None, &indices, &opt_in).expect("opt-in");
+        assert_eq!(fmlt_opt_in, fmlt_default);
+        let pack_bytes = pack_some.expect("vgpack emitted");
+
+        let dir = regia_test_utils::unique_temp_dir("webvg-cook-beside-fmlt");
+        let fmlt_path = dir.join("grid.fmlt");
+        let vgpack_path = dir.join("grid.vgpack");
+        write_webvg_pack_atomic(&fmlt_path, &fmlt_opt_in.to_bytes()).expect("write fmlt");
+        write_webvg_pack_atomic(&vgpack_path, &pack_bytes).expect("write vgpack");
+
+        let read_back = std::fs::read(&vgpack_path).expect("read vgpack");
+        let decoded = regia_render::visbuffer::decode_webvg_pack(&read_back).expect("decode vgpack");
+        assert_eq!(decoded.header.cluster_count as usize, fmlt_opt_in.meshlets.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

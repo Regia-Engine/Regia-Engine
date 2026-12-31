@@ -9,9 +9,11 @@ copy of `docs/versions.md`.
 The play work item read spec 15 (physics) against the physics guide and recorded it built. The create
 lane read spec 40 (content chunks) and recorded it built, with the limits below. The UI default
 design stays partial: themes and the focus ring are in, and the open list from that spec's § 10
-is below. Specs 21 (tooling), 41 (functional tests), 57 (the plugin API), and 67 (the procedural
-graph editor) keep the inventory status. The editor work item and the ship work item had not reported
-when this page was written. Do not treat this paragraph as a reason to mark those four built.
+is below. Spec 41 (functional tests) is built: its session tests drive a real server with two
+clients, all on one machine and over loopback. Specs 21 (tooling), 57 (the plugin API), and 67 (the
+procedural graph editor) keep the inventory status. The editor work item and the ship work item had not
+reported when this page was written. Do not treat this paragraph as a reason to mark those three
+built.
 
 ## Platform matrix
 
@@ -113,10 +115,6 @@ The self-hosted lobby hub (`regia-lobby-hub`, ADR-8559) is a different piece and
 records it as built. The in-process lobby directory is built too. Steam lobbies stay partial.
 [Self-hosting a lobby hub](../user-guide/networking.md#self-hosting-a-lobby-hub).
 
-`regia steam upload` has no `--retries` field. `regia release upload --retries` is a different
-command. The inventory row `regia steam upload --retries` is a note for a later uploader, not a
-flag of the current command.
-
 QUIC: `regia_net::quic` exists. A shipped session uses raw UDP. QUIC is not a supported session
 transport in this version.
 
@@ -125,8 +123,8 @@ this version. Opus needs the `voice-opus` feature.
 [Voice chat](../agents/voice-chat.md).
 
 Android has no lobby platform backend (`none`). Dedicated-server packages are Linux and Windows.
-Android and macOS exit 2. There is no standalone relay binary in the server package. `--relay`
-runs inside the server, or the game runs `RelayServer` itself. `regia package --platform linux`
+Android and macOS exit 2. A server package has the standalone relay (`regia-relay`)
+only with `--with-relay`, and that relay has no operator password. `regia package --platform linux`
 does not pack the three-crate `net-game` template. `regia package --server` packs a dedicated
 server. The networked-game tutorial states the client-layout gap.
 
@@ -138,18 +136,16 @@ has no lobby backend.
 
 ## Other partial features
 
-Voxel terrain is partial. Dual contouring and volume-mesh layers work when the host supplies a
-field. `regia_voxel_core` holds the integer field, its fixed-point ops, the operation log and its
-replay (spec 122 V-01); the integer queries, `.voxfield` and runtime edits on a map are not in this
-version. A canonical Volume layer does not load a `.voxfield` file; that reader is parked until
-`voxel-field` v1 is registered (ADR-13978). A render-only Volume layer already passes `sdf` to `read_file`;
-a missing path is `input_missing`. The shipping contract for a canonical layer is the
-host-supplied field. This park is the reader only. It is not the O-VOXEL park, which a partner game's
-signature of spec 122 § 18 resolved: V-01 is built, V-02 through V-08 are not.
+Voxel terrain is partial. Dual contouring and volume-mesh layers work, from a host field or a
+`.voxfield` file. A map can author voxel volumes, the cook writes them, and the world geometry
+library queries and digs them; but a level does not load or draw them yet.
 [Volume meshes](../user-guide/volume-mesh.md).
 
-Outline-shaped lakes are not built. Swell does not refract over the bed and does not run up the
-beach. Floaters do not leave wakes. Water GPU time is a second draw into a private target.
+Outline lakes keep fixed horizontal boundaries under swell and spectral waves. Shore refraction
+and approximate beach run-up need a baked field and `shore_refraction`. The wake field holds
+256 patches. Coarse meshes can undersample their height (ADR-17351). Frame water GPU time runs in dedicated `"water"` render passes
+summing every water run into `GpuTimings::water_ms` (ADR-11579, ADR-16620); the opt-in diagnostic
+`WaterGpu::time_draw` remains a second draw into a private target.
 Water extras (underwater view, ring culling, the sea-state table, water GPU time) stay off until
 the project turns them on.
 [Author a terrain](../how-to/world/terrain.md).
@@ -179,14 +175,13 @@ macOS. Wayland implements both. A rejected grab is retried next frame.
 [Input](../user-guide/input.md).
 
 UI default design, still open (spec § 10): no JetBrains Mono TTF in `regia_ui/assets/fonts`; no
-shipped icon glyphs; no Checkbox widget; Radio, SpinBox, Foldable, Split, Tabs, Toast,
-Progress, and Scroll have no theme type of their own; no toast role bars or hover pause; no
-compact tree indent; no split 5 percent keyboard step; no `focus_mode`; no default edge rules
-(a `FocusGroup` works when set); no gamepad-cursor snapping; elevation tokens are not drawn as
+shipped icon glyphs; the tab indicator cross-fades instead of sliding, and a foldable's chevron
+swaps its glyph instead of turning; no `focus_mode`; elevation tokens are not drawn as
 shadows; no JSON Schema for `.theme.ron`; no `Regia.toml` `[ui] theme`. There is no `[ui] theme`
 key. Use `ActiveTheme` or `ui.theme_select`. Built: the four themes (`regia-dark`,
 `regia-light`, `regia-high-contrast`, `regia-light-high-contrast`), token resolution, the focus
-ring in navigation mode, an icon atlas once a sheet is loaded, theme swap, and reduced motion.
+ring in navigation mode, an icon atlas once a sheet is loaded, theme swap, and reduced motion,
+default edge rules for lists, menus and tab strips, and gamepad-cursor snapping.
 ADR-274 remains proposed. [UI](../user-guide/ui.md).
 
 Motion matching has no learned database compression. The ground is the XZ plane. 2D lights are
@@ -194,8 +189,9 @@ not built. Sprites other than the map's tiles are not drawn in the editor viewpo
 them). Spec 53 does not replicate or predict ability grants in this version. Lockstep games do
 not read rapier poses, contacts, events, vehicles, or character sweeps (ADR-8841). Rapier CCD
 can let two fast bodies pass through each other. `SweptCcd` is the opt-in that sweeps both
-sides. Aircraft, as documented on the vehicles page: no downwash, ground effect, propeller
-wash, compressibility, or stall hysteresis.
+sides. Aircraft, as documented on the vehicles page: downwash, ground effect, propeller wash and
+torque, compressibility, and stall hysteresis are off until a configuration turns them on. There is
+no P-factor, slipstream swirl, or fuel burn.
 
 `regia export usda` writes triangles, points, normals, and the first UV set from a `.glb`. It
 does not write materials, textures, skins, animation, cameras, lights, or morph targets.
@@ -207,6 +203,11 @@ directory is authoring-only. A package does not ship it. A level may be a file o
 not both (`ambiguous_level_form`). There is no single call that spawns a glTF as entities.
 `load_cooked_model` loads LOD 0 draws. The game spawns the entities.
 [Content chunks](../user-guide/content-chunks.md).
+
+A skeleton-only plant preview and a biome cell over a terrain hole are not open limits. The preview
+builds a lit bark mesh from the skeleton when the node has no mesh triangles, and a sample inside an
+open terrain hole stays off that cut surface (the area height when nothing else shows through).
+KI-ED-018. Pane cameras kept per level are a separate, already closed clause.
 
 ## Parked ladder
 
@@ -232,3 +233,95 @@ These are not part of this version. The catalog lists them as `deferred`.
 ADR-8588 dropped the sample game. Templates (`blank`, `first_person`, `third_person`,
 `top_down`, `quick`, `net-game`) stay. Starter content was still thin at the 2026-11-01 truth
 pass: templates and samples, not a packaged starter set. Spec 61 stays partial.
+
+## Lava bodies
+
+`water.surface`, `water.probe`, `water.raycast` and floaters skip lava (KIF-2283). Lava answers
+through `lava_surface_at`, `lava_raycast_all`, `WaterQuery::lava_surface`,
+`WaterQuery::lava_raycast` and `WaterBody::lava_probe`, with no floater wake. On the composite
+path the crust takes the same sun visibility as water, and extra directional lights light it
+(KIF-2282). `LavaLook::cast_on` is the irradiance of a 1 m² melt patch and `LavaLook::heat_haze`
+is the melt weight a distortion pass reads (KIF-2284). The surface is drawn from both sides, and
+a depth pass after the colour pass writes single-sample `Depth32Float` so fog and the heat-haze
+mask see it (ADR-16606). The colour pass stays read-only and samples a stand-in depth. Ribbon
+fringe whose opacity would be under about 0.02 does not write depth. The haze strength is
+`RenderProfile::lava_heat_haze`, not a `LavaLook` field. Screen-space reflections are recorded
+before translucent draws, so they still miss lava in the same frame. A multisampled depth target
+is not written, and the haze pass then leaves the colour alone. See
+[Water](../agents/water.md) and [Lava heat haze](../agents/lava-haze.md).
+
+## Mesh-particle overlap (KIF-0400)
+
+Closed. Registered mesh particles still do not write the scene depth. Each instance draws its
+back face before its front face, and instances stay in back-to-front order, so a nearer instance
+covers a farther one. Opaque fragments (alpha at least 0.999) also hide each other through a
+private depth target, including where two opaque meshes cross. That target is not the scene
+depth. A lower alpha stays in painter's order. The built-in cube is not part of that depth
+resolve. The note in `docs/releases/v0.1.28-post05w4-vfx-mesh-shading.md` describes the old
+two-pass order.
+
+## Closed text and preview limits
+
+KIF-0432 is closed. An unwrapped ellipsized right-to-left label keeps every paragraph, including
+a paragraph that opens with a number, and measured-row preview stacks every direct template root
+(ADR-9340, ADR-14829). KI-AU-004's multiline ellipsis clause is the same fix. Backspace and
+Delete with a real input method, and on Android, are still an owed device check, not an open
+layout defect. Older release fragments that describe the one-paragraph cut are history.
+
+## Graph canvases
+
+<!-- index: Graph canvases -->
+
+These are not limits. The [graph canvas interaction](../agents/kib-editor-graph-interaction.md)
+page is the one to follow.
+
+- A logic wire under the pointer is the curve the canvas draws, including a wire that folds away
+  from the straight run between its pins.
+- Dragging a procedural note carries the nodes and folded points inside that note. A shift-drag
+  that covers a note body or a folded point selects them.
+- Alt-drag across empty canvas cuts the wires it crosses, as one undo step, on the logic,
+  procedural, material and animation blend canvases. The DSP mixer does the same for modulation
+  wires. The snarl stays disabled, so its pins stay out of the tab order. Signal and send wires
+  are mixer topology and are not cut.
+- Dropping a file on an open logic graph accepts a sequence or a cue and refuses anything else
+  with `drop_asset_filter`. A hidden entity is `drop_entity_not_found`.
+- Placing a node on a wire splices that node into the wire, as one undo step, on the logic,
+  procedural, material and animation blend canvases. Releasing a Command-drag on a different pin
+  relinks the wire, as one undo step, on those same canvases.
+- A content drop is one undo step on the material canvas (a texture, or a `.matfunc.ron`), the
+  procedural canvas (a mesh), the DSP mixer (an `.audiopatch.ron`) and the animation blend-tree
+  graph (a `.cooked` clip). The blend-space grid's clip drop is unchanged.
+- Dragging a behavior-tree node on the canvas reorders a sibling or connects the node under the
+  target. A cycle is refused.
+- Alt-click on an animation state-machine transition deletes it. Command-drag of one end relinks
+  that end, or refuses a missing state, the same state, or a duplicate pair.
+
+Still limits:
+
+- The DSP canvas does not splice a modulator into a wire: a modulator has an output and no input.
+  It also does not relink a wire from the pointer, because the snarl stays disabled.
+- Rig Graph posing in the level viewport has no node wires. The posing document stores controls,
+  chains, constraints, poses and a mirror map. It has no pins and no wires, and a control has no
+  asset field. Adding either would change a frozen format. Camera transition arcs stay a list.
+- A content drop is not accepted on the Rig Graph canvas, for the same reason: a control has no
+  asset field to store.
+
+## Utility authoring
+
+<!-- index: Utility authoring -->
+
+These editor limits are closed. The records stay named here so the alpha page can find them:
+
+- KIB-301. A `Piecewise` curve in the utility editor has x/y fields and Add point, Up, Down and
+  Delete. An edit that leaves fewer than two points, a non-finite coordinate, or x values that are
+  not strictly increasing is refused. Preview and undo use the same document edit as the panel.
+- KIB-078. New editor projects, and `editor.utility_panels` op `install_starter`, install
+  `assets/starter/utility_panels/` (the compiled "Rename selection with prefix" sample). An existing
+  file is never overwritten. `regia new` does not install these files. The rest of spec 61 is unchanged.
+- KIF-0156. The GOAP editor's Live section and `editor.goap_state` `live` list running agents
+  (path, current action, plan steps) while the game plays, including a frame that did not just save.
+- KIF-0158. A `.detutility.ron` Live decision section shows `UtilityCatalogue::explain` for the typed
+  inputs (`editor.utility_state` `catalogue_live`). That is not the lockstep sim's explain call.
+- KIF-0149. `UtilityCatalogue::to_ron` writes `\n` line endings, and the editor saves that text
+  unchanged. CRLF input and LF input canonicalize to the same bytes. Unknown fields are refused at
+  parse.

@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `strong` voice-chat noise suppression (ADR-16837): a recurrent network with its weights built in; off by default.
+voice-denoise-rnn = ["dep:nnnoiseless"]
+
 [dependencies]
 regia_core = { workspace = true }
 regia_ecs = { workspace = true }
@@ -21,9 +25,12 @@ regia_input = { workspace = true }
 # kira's default codecs and its cpal backend. `cpal-realtime` is added below for every target but
 # Windows, where the stream thread's MMCSS registration is regia_audio's own (ADR-12393).
 kira = { workspace = true, features = ["cpal", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
+# Stable transcendentals for the surf synth (ADR-16501).
+libm = { workspace = true }
 # The bounded whole-file decoder (ADR-4922): the same symphonia kira decodes with.
 symphonia = { workspace = true }
 rustfft = { workspace = true }
+nnnoiseless = { workspace = true, optional = true }
 cpal = { workspace = true }
 serde = { workspace = true }
 ron = { workspace = true }

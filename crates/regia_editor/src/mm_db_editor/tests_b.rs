@@ -1011,6 +1011,7 @@ fn an_unloadable_clip_still_has_a_strip() {
             range: (0.0, 2.0),
         }],
         distance_matched: false,
+        custom_features: Vec::new(),
     });
     let (path, mut world) = opened("missing", &source);
     let index = source.entries.len() - 1;
@@ -1020,4 +1021,44 @@ fn an_unloadable_clip_still_has_a_strip() {
     let err = super::preview::frame_view(&mut world, index, 0, false).expect_err("no clip");
     assert_eq!(err.code, "unknown_clip");
     cleanup(&path);
+}
+
+/// A span past the end of the frame range keeps one frame, and a strip of that length draws only
+/// as many ruler ticks as fit.
+#[test]
+fn a_span_at_the_end_of_the_frame_range_draws() {
+    let span = SpanSource {
+        kind: SpanKindSource::Unindexed,
+        range: (1.0e30, 2.0e30),
+    };
+    let (start, end) = super::timeline::span_frames(30.0, &span);
+    assert!(start < end, "{start}..{end}");
+
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let set = procedural_locomotion();
+        let mut source = set.source.clone();
+        source.entries.push(EntrySource {
+            clip: "anim/missing.clip".into(),
+            looping: false,
+            tags: Vec::new(),
+            mirrored: false,
+            trim: (0.0, 0.0),
+            spans: vec![SpanSource {
+                range: (0.0, 1.0e30),
+                ..span
+            }],
+            distance_matched: false,
+            custom_features: Vec::new(),
+        });
+        let (path, mut world) = opened("long-strip", &source);
+        let strip = Strip::new(&mut world, source.entries.len() - 1);
+        let frames = strip.geometry(&world).frames;
+        cleanup(&path);
+        let _ = send.send(frames);
+    });
+    let frames = receive
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the ruler did not end");
+    assert_eq!(frames, u32::MAX);
 }

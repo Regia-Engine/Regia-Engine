@@ -48,10 +48,10 @@ fn on_device(mut events: MessageReader<regia_render::DeviceEvent>) {
 
 What uploads again by itself: meshes and materials whose CPU data is in the world
 (`MeshRenderer`'s `Arc<CpuMesh>`/`Arc<CpuMaterial>`, `SharedImage` with its bytes or a reload
-source). What does not: counted assets whose CPU copy the asset server dropped
-(`needs_reload: ["counted_assets"]`: reload them with `AssetServer::reload_id`), GPU objects the
-game made, settings the host applied to the old `RuntimeRenderer` (apply them again on
-`Recovered`), and state a plugin installed into the old renderer once without a hook.
+source), host settings applied to `RuntimeRenderer`, and counted assets backed by the world's
+`AssetServer` (rebound and re-uploaded automatically onto the new device). What does not: counted
+assets whose backing source could not be reloaded (`needs_reload: ["counted_assets"]`), GPU
+objects the game made, and state a plugin installed into the old renderer once without a hook.
 
 The engine's own once-installed renderer state has hooks (ADR-11089), listed in `reset`:
 
@@ -67,6 +67,42 @@ Streamed levels' baked-GI layers need no hook: they are handed over whenever the
 differs. A host or plugin drives one hook by name with
 `DeviceRecoveryHooks::hook(name)` (tests use it to check a plugin's reset without losing a device).
 
+## Saving from a host: device-lost listeners
+
+A host that embeds Regia may own documents that no Regia `World` knows. It registers a function for
+the whole process, which runs inside the device-lost callback:
+
+<!-- ignore-reason: a host fragment: `documents` is the host's own document store -->
+```rust,ignore
+let handle = regia_render::gpu_health::on_device_lost(move |info| {
+    // CPU only: write the unsaved state to disk.
+    documents.save_recovery_copies(info.kind());
+});
+```
+
+- **When.** Once per device loss, on the thread that polled the device, before the recovery above,
+  before the app's `DeviceLostHooks` and before the exit. A frame thread that sees the loss waits
+  with both until the listeners are done, and draws nothing meanwhile. A window surface that
+  cannot be created (exit code 4) also runs them.
+- **Order.** Registration order. Dropping the `ListenerHandle` or calling `remove()` unregisters.
+- **What it gets.** `&DeviceLostInfo` (`reason`, `message`, `kind()`, `exit_code()`), and no
+  `World`. It must not call wgpu. Prefer `try_lock`: the interrupted thread may hold the lock.
+- **Budget.** 2 s for all listeners together (`DEVICE_LOST_LISTENER_BUDGET`); a longer run logs a
+  warning. If a listener does not return, the exit watchdog ends the process 15 s after the loss
+  with the device-lost exit code.
+- **Panics.** Caught and logged, and the next listener runs. A build with `panic = "abort"` (the
+  `shipping` profile) cannot catch them: the process ends there.
+
+A loss from before the registration does not run the listener: check `gpu_health::device_lost()`
+after registering. `render.memory_pressure` reports the registered count as `device_lost_listeners`.
+
+**Regia owns the device-lost hook.** `gpu_health::install_device_hooks` holds wgpu's only
+`set_device_lost_callback` slot. A host or sibling app must never call
+`wgpu::Device::set_device_lost_callback` on a Regia device: a second caller silently replaces
+Regia's exit and diagnostics. Hosts register through `gpu_health::on_device_lost` instead.
+
+`cargo test -p regia --test device_lost_exit` checks all of this on a real device loss.
+
 ## Plugins that cannot follow a new device yet
 
 A plugin whose GPU objects cannot be rebuilt declares it with
@@ -77,21 +113,21 @@ new device meeting the old one's objects, which wgpu reports as a fatal validati
 
 ## The runtime UI (ADR-11054)
 
-The UI overlay follows a new device. While `DeviceRecovery::max_attempts > 0` (read when the app
-starts, and again whenever the resource changes), its renderer keeps a CPU copy of every image it
-uploads (static images: their bytes; dynamic ones such as video frames and fog: the last picture,
-shared, not copied). Its recovery hook drops every GPU object (pipelines, glyph-atlas textures,
-image textures, group layers, the backdrop blur, the window's and every world-panel or camera
-target's buffers) and queues the kept images and the glyph pages (whose pixels stay on the CPU)
-to upload again; the next draw builds the rest on the new device. World-panel and camera-target
-passes register again on the new frame renderer.
+The UI overlay follows a new device. By default its renderer retains a CPU copy of every static
+and dynamic image it uploads (static images: their bytes; dynamic ones such as video frames and
+fog: the last picture, shared, not copied) even before `DeviceRecovery` is enabled, so turning
+`DeviceRecovery` on late (for example with `render.set_device_recovery` after the UI has drawn)
+recovers without blocking. Its recovery hook drops every GPU object (pipelines, glyph-atlas
+textures, image textures, group layers, the backdrop blur, the window's and every world-panel or
+camera target's buffers) and queues the kept images and the glyph pages (whose pixels stay on the
+CPU) to upload again; the next draw builds the rest on the new device. World-panel and
+camera-target passes register again on the new frame renderer.
 
 Not restored: image views the game registered (`UiRenderer::add_image_view`, a render-to-texture
-camera's view): register them again on `Recovered`. An image uploaded while keeping was off (the
-game set `DeviceRecovery` after the UI had drawn, for example with `render.set_device_recovery`)
-has no copy: `regia_ui.overlay` then blocks the recovery (`blocking` lists it) until the image's
-owner queues it again. A host that drives its own `UiRenderer` calls
-`set_keep_images_for_recovery(true)` and `reset_gpu_for_device_recovery()` (it returns a
+camera's view): register them again on `Recovered`. An image uploaded after the host explicitly
+opted out via `UiRenderer::set_keep_images_for_recovery(false)` has no copy: `regia_ui.overlay`
+then blocks the recovery (`blocking` lists it) until the image's owner queues it again. A host
+that drives its own `UiRenderer` calls `reset_gpu_for_device_recovery()` (it returns a
 `UiGpuReset`: images restored, views dropped, images lost, atlas pages).
 
 ## `render.device_recovery` / `render.set_device_recovery`

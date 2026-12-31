@@ -452,7 +452,7 @@ mod tests {
                 .expect("parent shader validates");
             assert!(swap.validated > 0, "the override must validate real entries");
         }
-        let device = RenderDevice::headless().expect("headless device");
+        let device = crate::test_device();
         let room = crate::InteriorVolume::with_floor([0.0, 2.0, 0.0], [10.0, 3.0, 10.0]);
         let behind = crate::InteriorVolume::with_floor([1.0e6, 2.0, 0.0], [10.0, 3.0, 10.0]);
         let mut failures = Vec::new();

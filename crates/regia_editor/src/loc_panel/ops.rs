@@ -51,7 +51,7 @@ fn transition(root: &Path, changes: &[FileChange], forward: bool) -> Result<(), 
         }
         match to {
             Some(text) => write(root, &change.locale, &change.path, text)?,
-            None => std::fs::remove_file(root.join(&change.path))
+            None => crate::atomic_write::remove_file(&root.join(&change.path))
                 .map_err(|e| err("io_failed", format!("{}: {e}", change.path)))?,
         }
     }

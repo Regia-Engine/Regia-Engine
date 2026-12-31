@@ -42,6 +42,13 @@ struct Budget {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BUDGET: std::cell::Cell<Budget> = const {
         std::cell::Cell::new(Budget { left: u64::MAX, exhausted: false })
     };
@@ -898,6 +905,13 @@ pub fn json_eq(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 thread_local! {
     /// `json_eq` calls, for the test that pins `uniqueItems` as linear.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static JSON_EQ_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

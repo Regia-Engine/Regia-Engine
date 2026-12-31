@@ -189,7 +189,7 @@ impl StartupCounts {
 fn live_threads() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let status = regia_platform::procfs::self_status().ok()?;
         status
             .lines()
             .find_map(|line| line.strip_prefix("Threads:"))
@@ -555,6 +555,11 @@ fn advance_idle_ledger(mut runs: ResMut<IdleLedgerRuns>) {
     let Some(run) = runs.running.as_mut() else {
         return;
     };
+    // The caller stopped waiting: the slot is free for the next call.
+    if crate::server::take_abandoned(&run.reply) {
+        runs.running = None;
+        return;
+    }
     run.seen += 1;
     if run.seen < run.frames {
         return;
@@ -747,5 +752,29 @@ mod tests {
             .and_then(|e| e.data)
             .and_then(|d| d.get("code").and_then(Value::as_str).map(str::to_owned));
         assert_eq!(code.as_deref(), Some("idle_ledger_not_installed"));
+    }
+
+    /// The caller stopped waiting: its run ends at the next frame and the next call may start.
+    #[test]
+    fn an_abandoned_idle_ledger_frees_the_slot() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins).add_plugins(StartupWorkPlugin);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let kept = tx.clone();
+        idle_ledger_start(
+            app.world_mut(),
+            &json!({ "frames": IDLE_LEDGER_MAX_FRAMES }),
+            json!(1),
+            tx,
+        )
+        .expect("started");
+        crate::server::abandon(kept);
+        app.update();
+        let (tx2, rx2) = crossbeam_channel::bounded(1);
+        idle_ledger_start(app.world_mut(), &json!({ "frames": 1 }), json!(2), tx2)
+            .expect("the slot is free again");
+        app.update();
+        assert!(rx2.try_recv().is_ok(), "the second run answers");
+        assert!(rx.try_recv().is_err(), "nobody waits for the first");
     }
 }

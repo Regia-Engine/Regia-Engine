@@ -99,8 +99,12 @@ engine's `step` and `wait_until` with `video.status` (`state == "ended"`, `posit
 `keyframe` lands on the cue point at or before it. Give `time` or `frame`, not both: both is
 `invalid_params` and nothing is seeked. A negative `time` clamps to 0; a time past the end clamps
 to the last picture. A negative `frame` is `invalid_params` (`frame` must not be negative) and is
-not clamped. A `frame` past the last frame is `video_seek_out_of_range`. Frame seeks need a
-constant frame rate.
+not clamped. A `frame` must fit an unsigned 64-bit integer; an oversized value is
+`invalid_params` before the player is touched. A representable `frame` past the last frame is
+`video_seek_out_of_range`. Frame seeks need a constant frame rate.
+
+Each `video.frame_hash` region field (`x`, `y`, `w`, `h`) must be an integer in
+`0..=4294967295`; an oversized field is `invalid_params`, with no hash computed.
 
 ## States and events
 

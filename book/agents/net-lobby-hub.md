@@ -27,8 +27,11 @@ Each report:
 | `bytes_sent` | `{ directory, chat, other }`: bytes of events queued to clients, by kind. Idle sessions cost 0 directory bytes. |
 | `expired` | Sessions expired (silent for `idle_ms`, 30 s by default, or slow readers: a session whose outbox overflowed `outbox_cap` and could not drain; one that drains gets a resync instead, ADR-8633). |
 | `refused` | Refused operations by code (below), plus the counters `hub_no_hello` (a connection that never said hello), `hub_send_failed` (an event the link refused outright), `hub_list_rewind` (a list whose cursor moved backwards inside `list_rewind_ms`, 10 s, at least 1 ms, ignored) and `hub_proof_dropped` (a link dropped at its fourth refused player proof, `PROOF_FAILURE_LIMIT`; a Hello whose proof verified but whose session was refused, such as a bad or taken handle, counts too, ADR-8883; its later proofs are not checked, ADR-8734). |
+| `refusals` | `{ recent, dropped }` (ADR-16453). `recent`: the newest refusals the operator has not taken yet with `HubHost::take_refusals`, oldest first, at most 64: `code`, `member` (decimal string, `null` for a peer without a session) and `at_ms` (the hub clock of the update that handled it, `null` outside one). No address: the operator's `take_refusals` copy has it, the report never does. `dropped`: refusals the bounded log let go (full, or its capacity set to 0). |
 | `players` | At most 64 presence rows: `member` (decimal string), `handle`, `presence` (`menu`, `lobby`, `in_game`), `lobby` (only when that lobby is public, else `null`). |
 | `games` | At most 64 listed lobby cards: `id`, `owner`, `owner_handle`, `visibility`, `max_members`, `member_count`, `joinable`, `data`. |
+| `notice` | The operator's notice in force (`HubHost::set_notice`), or `null` when none is set (ADR-16453). |
+| `session_cap`, `lobby_cap` | The caps in force. `HubHost::set_settings` changes them while the hub runs; a lower cap refuses new sessions or lobbies and keeps the live ones. |
 
 No report carries a session address: directory cards drop `regia.server`, presence rows and invite
 cards have no address field, and the address goes only to a lobby's members once the owner
@@ -38,6 +41,58 @@ confirms it.
 { "method": "lobby.hub_status", "params": {} }
 { "method": "lobby.hub_status", "params": { "hub": "hub" } }
 ```
+
+## Operator tools (ADR-16453)
+
+A hub process moderates a running hub through `HubHost`. None of these is an agent method, and none
+changes the wire:
+
+| Call | What it does |
+|---|---|
+| `HubHost::ban_ip(ip, seconds)`, `unban_ip(ip)` | Bans the address block (the IPv4 address or the IPv6 /64) on the hub endpoint for `seconds` (`0` = until lifted) and drops its links; their sessions end at the next update. New handshakes from it are refused until the ban lapses or is lifted. `unban_ip` returns whether a ban existed. |
+| `HubHost::member_addr(member)` | The transport address of a member's live link, for the operator to ban. `None` once the link is gone. Never in a report. |
+| `HubHost::remove_lobby(lobby, reason)` | Closes any lobby, whoever owns it. Members get `Left { lobby, reason }` (`LobbyEvent::Left` on the client); a dedicated lobby's members and server also get `GraceEnded`. `false` when there is no such lobby. |
+| `HubServer::set_operator_bans(keys)` | Player-key bans: a banned key's `Hello` and `Create` / `CreateDelegated` are refused with `hub_banned`, as are its join asks. A session the key already holds is not ended. |
+| `HubHost::take_refusals()` | Every refusal since the last call, oldest first: `code`, `member`, `addr` (the link's source address) and `at_ms`. The log keeps `REFUSAL_LOG_CAPACITY` (256) entries by default (`set_refusal_capacity`, at most `MAX_REFUSAL_LOG`), dropping the oldest and counting it in `refusals.dropped`. |
+
+```json
+{ "method": "lobby.hub_status", "params": { "hub": "hub" } }
+```
+
+reads `refusals` after an operator ban: `{ "recent": [{ "code": "hub_banned", "member": null, "at_ms": 1200 }], "dropped": 0 }`.
+
+## Client caps (ADR-16453)
+
+No new agent method. These are library calls on the hub client and on `HubSettings`.
+
+| Call | What it does |
+|---|---|
+| `HubClientConfig::limits` (`HubClientLimits`) | Caps the mirrored directory (`max_directory`, default 65 536), presence rows (`max_players`, default 65 536) and rooms (`max_rooms`, default 256). Past a cap a new entry is refused. A held entry still updates and removes. `non_exhaustive`: start from `HubClientLimits::default`. |
+| `HubLobbyBackend::mirror_drops` | `HubMirrorDrops { directory, players, rooms }`: entries refused since connect. A snapshot does not zero the counts. |
+| `HubLobbyBackend::directory_len`, `players_len`, `rooms_len` | How many of each the mirror holds. |
+| `HubSettings::owner_timeout_ms` | `None` (default) keeps today's behavior. `Some(ms)` closes a listen lobby whose owner has sent nothing for that long. `sanitized` clamps it into `1..=idle_ms`. Dedicated, delegated and ownerless lobbies are not closed this way. |
+| `HubSettings::advertised_idle_ms` | What `Welcome` sends as `idle_ms`: the owner timeout when it is set and shorter, otherwise `idle_ms`. A client with `heartbeat_ms: None` heartbeats every third of it. |
+| `HubServer::owner_timeouts` | How many listen lobbies that silence has closed. |
+
+## Live settings (ADR-16453)
+
+No new agent method. `lobby.hub_status` gains `notice`, `session_cap` and `lobby_cap`.
+
+Codec generation 3 adds one event, `HubEvent::Notice`: the operator's notice text, or `null` when it
+was cleared. A client that learned the hub's game version announces generation 2 and then 3 after
+its hello; a hub that knows only generation 2 refuses the second with `hub_needs_wire_v2` (counted
+in `refused`) and the link stays on 2. The hub sends the notice to a generation-3 link when it
+announces and whenever `HubHost::set_notice` changes it, at the next update's flush; a link on
+generation 1 or 2 is sent nothing. `HubLobbyBackend::notice` holds the text in force and
+`HubLobbyBackend::take_notices` yields `HubNotice::Operator` once per change.
+
+`HubHost::set_settings` replaces the hub's settings while it runs. Caps gate only what comes after
+the call: once the live sessions reach `session_cap`, a new connection is turned away (the endpoint's
+peer cap follows it) and a `lobby_cap` at or below the open lobbies refuses the next create with
+`hub_lobby_cap`; nothing live is dropped. `HubHost::set_handshake_rates` and
+`HubHost::set_link_timeouts` change the endpoint's handshake rates and silence timeouts without a
+restart. A notice over 512 bytes (`MAX_NOTICE_BYTES`), blank, or with a control character other than
+a line feed is `hub_notice_invalid` and the notice in force stays.
 
 ## Errors
 
@@ -70,8 +125,10 @@ These appear in `refused`, in `HubLobbyBackend::last_error`, in `HubLinkState::E
 | `hub_identity_rate_limited` | Too many requests from one player key in one second. |
 | `hub_draining` | The hub is shutting down and takes no new session. |
 | `hub_policy_refused`, `hub_policy_failed` | The request policy refused with an invalid code, or panicked; the policy's own codes (`protocol_mismatch`, ...) are sent as they are ([fan-out and request policy](net-lobby-hub-load.md), ADR-11065). |
+| `hub_banned` | The player key is on the operator ban set: its `Hello`, `Create` and `CreateDelegated` are refused (ADR-16453), as are join asks ([Delegated hub sessions](net-delegated-sessions.md)). |
 | `hub_list_once_used`, `hub_timeout` | A second `ListOnce` on one link; a session-free list got no answer in time. |
 | `hub_closed` | The link ended by `HubLobbyBackend::close` or `goodbye` (`HubLinkState::Ended`). |
+| `hub_notice_invalid` | Returned by `HubHost::set_notice` (never sent to a client): a notice over 512 bytes (`MAX_NOTICE_BYTES`), blank, or with a control character other than a line feed. |
 
 Lobby codes (`lobby_full`, `not_owner`, `not_in_lobby`, ...) are the ones of
 [Lobbies (agents)](net-lobbies.md).

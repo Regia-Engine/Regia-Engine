@@ -486,7 +486,14 @@ fn bakes(options: &RetargetOptions) -> (Vec<AnimationClip>, Vec<Skeleton>) {
 }
 
 /// The digest of [`bakes`] recorded before IK goals existed (x86_64).
-const BASE_BAKE_DIGEST: u64 = 0x12f9_aa95_6ce5_fc33;
+///
+/// One value per math path (ADR-5176): glam's scalar path (`cross-platform-determinism`) first, then its
+/// SIMD path. Each is what the bake gave before IK goals.
+const BASE_BAKE_DIGEST: u64 = if cfg!(feature = "cross-platform-determinism") {
+    0x34c3_b955_bf28_7c2d
+} else {
+    0x12f9_aa95_6ce5_fc33
+};
 
 #[test]
 fn ik_goals_off_is_bit_identical_to_the_current_bake() {
@@ -528,14 +535,14 @@ const V1: &str = r#"(
 )"#;
 
 #[test]
-fn retarget_ron_v1_loads_as_v2() {
-    assert_eq!(RETARGET_FORMAT_VERSION, 2);
+fn retarget_ron_v1_and_v2_load_as_v3() {
+    assert_eq!(RETARGET_FORMAT_VERSION, 3);
     let setup = RetargetSetup::from_ron_str(V1).expect("v1 loads");
-    assert_eq!(setup.format_version, 2);
+    assert_eq!(setup.format_version, 3);
     assert!(setup.ik_goals.is_empty(), "v1 has no goals");
     assert_eq!(setup.name, "mixamo-to-guard");
     let migrated = migrate_retarget(V1).expect("migrates");
-    assert!(migrated.contains("format_version: 2"), "{migrated}");
+    assert!(migrated.contains("format_version: 3"), "{migrated}");
     assert_eq!(RetargetSetup::from_ron_str(&migrated).expect("reloads"), setup);
     // A v2 document with goals round-trips.
     let v2 = r#"(
@@ -552,16 +559,17 @@ fn retarget_ron_v1_loads_as_v2() {
     assert_eq!(setup.ik_goals[1].weight, 0.5);
     assert_eq!(setup.options().ik_goals, setup.ik_goals);
     let text = setup.to_ron_string().expect("writes");
+    assert!(text.contains("format_version: 3"), "{text}");
     assert_eq!(RetargetSetup::from_ron_str(&text).expect("reparses"), setup);
 }
 
 #[test]
-fn v3_is_refused() {
-    let v3 = V1.replace("format_version: 1", "format_version: 3");
-    let err = RetargetSetup::from_ron_str(&v3).expect_err("v3 refused");
+fn v4_is_refused() {
+    let v4 = V1.replace("format_version: 1", "format_version: 4");
+    let err = RetargetSetup::from_ron_str(&v4).expect_err("v4 refused");
     assert_eq!(err.code(), "bad_setup");
-    assert!(err.to_string().contains('3'), "{err}");
-    assert!(migrate_retarget(&v3).is_err());
+    assert!(err.to_string().contains('4'), "{err}");
+    assert!(migrate_retarget(&v4).is_err());
     // Bad goal values are refused too.
     for bad in [
         "(format_version: 2, ik_goals: [(roles: (\"a\", \"b\", \"c\"), weight: 2.0)])",

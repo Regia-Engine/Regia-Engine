@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use regia_app::prelude::*;
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3};
 use tracing::debug_span;
 
@@ -334,6 +335,10 @@ impl RecordedJointKind {
             JointKind::Spherical { .. } => Self::Spherical,
             JointKind::Distance { .. } => Self::Distance,
             JointKind::SwingTwist { .. } => Self::SwingTwist,
+            JointKind::Gear { .. }
+            | JointKind::RackAndPinion { .. }
+            | JointKind::Pulley { .. }
+            | JointKind::Path { .. } => Self::Unknown,
         }
     }
 }
@@ -1334,7 +1339,7 @@ pub fn capture_frame(
     if channels.bodies {
         frame.bodies.reserve(world.bodies.len());
         for (handle, rb) in world.bodies.iter() {
-            let Some(entity) = world.entity_of_body(handle) else {
+            let Some(entity) = world.entity_of_body_raw(handle) else {
                 continue;
             };
             let (translation, rotation) = from_rapier_pose(rb.position());
@@ -1359,27 +1364,30 @@ pub fn capture_frame(
         // Arena slot reuse can reorder bodies; sort by entity bits for stable captures and seeks.
         frame.bodies.sort_by_key(|b| b.entity.to_bits());
     }
-    let body_entity =
-        |parent: Option<rapier3d::dynamics::RigidBodyHandle>| parent.and_then(|h| world.entity_of_body(h));
+    let body_entity = |parent: Option<rapier3d::dynamics::RigidBodyHandle>| {
+        parent.and_then(|h| world.entity_of_body_raw(h))
+    };
     if channels.contacts {
-        for pair in world.narrow_phase.contact_pairs() {
-            let Some(c1) = world.colliders.get(pair.collider1) else {
+        for pair in world.all_contact_pair_refs() {
+            let Some((t, r)) = pair.collider1_pose(world) else {
                 continue;
             };
-            let c2 = world.colliders.get(pair.collider2);
-            let (t, r) = from_rapier_pose(c1.position());
+            let parent = |handle| world.colliders.get(handle).and_then(|c| c.parent());
+            let collider1 = world.entity_of_collider_raw(pair.collider1);
+            let collider2 = world.entity_of_collider_raw(pair.collider2);
+            let body1 = body_entity(parent(pair.collider1));
+            let body2 = body_entity(parent(pair.collider2));
             for manifold in pair.manifolds() {
-                let normal = from_rapier_vec3(manifold.data.normal);
-                for point in &manifold.points {
+                for point in manifold.points() {
                     frame.contacts.push(ContactRecord {
-                        collider1: world.entity_of_collider(pair.collider1),
-                        collider2: world.entity_of_collider(pair.collider2),
-                        body1: body_entity(c1.parent()),
-                        body2: body_entity(c2.and_then(|c| c.parent())),
-                        point: t + r * from_rapier_vec3(point.local_p1),
-                        normal,
+                        collider1,
+                        collider2,
+                        body1,
+                        body2,
+                        point: t + quat_rotate(r, point.local_p1),
+                        normal: manifold.normal,
                         distance: point.dist,
-                        impulse: point.data.impulse,
+                        impulse: point.impulse,
                     });
                 }
             }
@@ -1405,8 +1413,8 @@ pub fn capture_frame(
             };
             let (ta, ra) = from_rapier_pose(a.position());
             let (tb, rb) = from_rapier_pose(b.position());
-            let anchor1 = ta + ra * from_rapier_vec3(joint.data.local_anchor1());
-            let anchor2 = tb + rb * from_rapier_vec3(joint.data.local_anchor2());
+            let anchor1 = ta + quat_rotate(ra, from_rapier_vec3(joint.data.local_anchor1()));
+            let anchor2 = tb + quat_rotate(rb, from_rapier_vec3(joint.data.local_anchor2()));
             // phys_v2 solves the joint in the core and never fills rapier's impulse array, so its
             // world-space impulses come from the backend; rapier reports its own joint-frame rows.
             let (linear_impulse, angular_impulse) =
@@ -1417,8 +1425,8 @@ pub fn capture_frame(
             frame.joints.push(JointRecord {
                 entity,
                 kind: joint_kinds(entity).unwrap_or(RecordedJointKind::Unknown),
-                body1: world.entity_of_body(joint.body1()),
-                body2: world.entity_of_body(joint.body2()),
+                body1: world.entity_of_body_raw(joint.body1()),
+                body2: world.entity_of_body_raw(joint.body2()),
                 anchor1,
                 anchor2,
                 error: anchor1.distance(anchor2),
@@ -1452,7 +1460,7 @@ pub fn capture_frame(
         for (handle, collider) in world.colliders.iter() {
             let aabb = collider.compute_aabb();
             frame.broadphase.push(BroadphaseRecord {
-                collider: world.entity_of_collider(handle),
+                collider: world.entity_of_collider_raw(handle),
                 min: from_rapier_vec3(aabb.mins),
                 max: from_rapier_vec3(aabb.maxs),
             });
@@ -1465,7 +1473,7 @@ pub fn capture_frame(
 /// Appends the shape-table records of colliders that appeared or changed since the last call.
 fn capture_shapes(world: &PhysicsWorld, cache: &mut BTreeMap<u64, ShapeKey>, out: &mut Vec<ShapeRecord>) {
     for (handle, collider) in world.colliders.iter() {
-        let Some(entity) = world.entity_of_collider(handle) else {
+        let Some(entity) = world.entity_of_collider_raw(handle) else {
             continue;
         };
         let shape = collider.shape();
@@ -1475,7 +1483,7 @@ fn capture_shapes(world: &PhysicsWorld, cache: &mut BTreeMap<u64, ShapeKey>, out
             .unwrap_or_else(|| collider.position());
         let (local_translation, local_rotation) = from_rapier_pose(pose);
         let key = ShapeKey {
-            body: collider.parent().and_then(|h| world.entity_of_body(h)),
+            body: collider.parent().and_then(|h| world.entity_of_body_raw(h)),
             shape_type: shape.shape_type() as u32,
             half_extents: from_rapier_vec3(local.half_extents()),
             local_translation,

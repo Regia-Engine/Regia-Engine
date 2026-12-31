@@ -5,7 +5,7 @@
 //!
 //! * Device state ([`Keyboard`], [`Mouse`], [`Touches`], [`Gamepads`]) is built from the
 //!   platform's input messages in `PreUpdate`; the gamepad backends (gilrs on desktop,
-//!   android-activity + `InputManager` JNI on Android) produce the raw gamepad messages.
+//!   evdev on FreeBSD, android-activity + `InputManager` JNI on Android) produce the raw gamepad messages.
 //! * The action layer ([`InputConfig`], contexts, modifiers, triggers) turns device state into
 //!   per-player [`Actions`]; [`InputInjection`] drives actions programmatically (agent protocol,
 //!   virtual controls) and [`InputRebinder`] persists user rebinding to `user://input_overrides.ron`.
@@ -55,12 +55,17 @@ mod config;
 mod deterministic;
 mod device;
 mod gamepad;
+// FreeBSD: evdev pads to the standard layout (ADR-15360); the mapping is tested everywhere.
+#[cfg(any(all(feature = "devices", target_os = "freebsd"), test))]
+mod gamepad_evdev;
 mod gamepad_ios;
 mod injection;
 mod plugin;
 // Mouse buttons the runtime UI claimed from press to release (ADR-7976).
 mod pointer_claims;
+// Session ring of routing records (spec 11 § 11, ADR-16405). Off until enabled.
 mod rebind;
+mod route_trace;
 #[cfg(all(feature = "devices", not(target_os = "android")))]
 pub mod spacemouse;
 mod touch;
@@ -85,20 +90,24 @@ pub use config::{
 };
 pub use config::{SKIP_VIDEO_ACTION, VIDEO_CONTEXT};
 pub use device::{
-    Devices, InputDevice, KeyCode, Keyboard, LastUsedDevice, Mouse, PIXELS_PER_WHEEL_LINE, update_keyboard,
-    update_mouse,
+    Devices, InputDevice, KeyCode, Keyboard, LastUsedDevice, MAX_PENDING_WHEEL_NOTCHES, Mouse,
+    PIXELS_PER_WHEEL_LINE, WheelAxis, WheelDirection, update_keyboard, update_mouse,
 };
 #[cfg(all(feature = "devices", not(target_os = "android")))]
 pub use gamepad::PadReader;
 pub use gamepad::{
-    BUTTON_THRESHOLD, Gamepads, MAX_QUEUED_RUMBLE, Pad, PadButton, PadEvent, PhoneVibration, update_gamepads,
+    BUTTON_THRESHOLD, Gamepads, MAX_QUEUED_RUMBLE, Pad, PadButton, PadEvent, PadInfo, PadMapping,
+    PhoneVibration, update_gamepads,
 };
 pub use injection::{InputInjection, ScheduledInjection};
 // The iOS GameController seam: snapshots → gamepad messages (spec 140 § 6.3, ADR-10925).
 pub use gamepad_ios::{
     ExtendedGamepadState, FIRST_IOS_GAMEPAD_ID, GamepadSnapshot, GamepadSnapshotTracker, SnapshotMessages,
 };
-pub use plugin::{GAMEPADS_ENV, InputPlugin, InputSet, gamepads_off};
+pub use plugin::{
+    GAMEPADS_ENV, GamepadBackendState, InputDeviceStatus, InputPlugin, InputSet, gamepads_off,
+    os_gamepad_backend_opens,
+};
 pub use pointer_claims::{GameMouse, GameTouches, PointerClaims, mouse_button_name};
 pub use rebind::{
     AxisTuning, BUTTON_AXIS_DEAD_ZONE, DEFAULT_DEAD_ZONE, MAX_DEAD_ZONE, MOUSE_CAPTURE_TRAVEL,
@@ -110,6 +119,11 @@ pub use rebind::{
     InputDefaults, InputOverrides, InputRebinder, OVERRIDES_PATH, RebindError, RebindMode, RebindOutcome,
     RebindProgress, apply_rebinding, binding_label, cancel_rebind, chord_helper, is_chord_helper,
     reset_action, reset_all, source_label, start_rebind,
+};
+pub use route_trace::{
+    DEFAULT_QUERY_LIMIT, DEFAULT_WHY_FRAMES, DEFAULT_WINDOW, MAX_QUERY_LIMIT, MAX_RECORDS, MAX_WINDOW,
+    RouteConsumer, RouteHop, RouteQuery, RouteRecord, RouteTrace, RouteTraceParams, TraceDevice, UiFrameNote,
+    bound_physicals, concerns_action, gamepad_axis_label, gamepad_button_label,
 };
 // The `input_overrides.ron` shape for `cargo xtask check-formats` (ADR-2316).
 pub use rebind::{input_overrides_migration_sources, input_overrides_schema_fingerprint};
@@ -128,11 +142,11 @@ pub use touch_controls::{
 pub use regia_macros::InputAction;
 pub use ui_routing::{
     InputAction, MENU_BUTTON_ACTIONS, MENU_CANCEL, MENU_CONTEXT, MENU_DOWN, MENU_LEFT, MENU_NAVIGATE,
-    MENU_NEXT, MENU_PREV, MENU_RIGHT, MENU_SUBMIT, MENU_UP, UiPointerGate,
+    MENU_NEXT, MENU_PREV, MENU_RIGHT, MENU_SUBMIT, MENU_UP, PanelInputGate, UiPointerGate,
 };
 
 #[cfg(target_os = "android")]
-pub use android_map::{android_keycode, button_from_akeycode, joystick_from_touch};
+pub use android_map::{android_keycode, button_from_akeycode, joystick_from_touch, pad_axes_from_native};
 #[cfg(target_os = "android")]
 pub use gamepad::poll_android_gamepads;
 
@@ -145,13 +159,13 @@ pub mod prelude {
             ActionKind, Binding, DeadZone, InputConfig, InputContext, InputSource, LookSettings, Modifier,
             Stick, Trigger,
         },
-        device::{KeyCode, Keyboard, LastUsedDevice, Mouse},
-        gamepad::{Gamepads, Pad, PhoneVibration},
+        device::{KeyCode, Keyboard, LastUsedDevice, Mouse, WheelAxis, WheelDirection},
+        gamepad::{Gamepads, Pad, PadInfo, PadMapping, PhoneVibration},
         injection::InputInjection,
         plugin::{InputPlugin, InputSet},
         rebind::{InputOverrides, InputRebinder, RebindOutcome},
         touch::{GestureEvent, Touches},
-        ui_routing::{InputAction, MENU_CONTEXT, MENU_UP, UiPointerGate},
+        ui_routing::{InputAction, MENU_CONTEXT, MENU_UP, PanelInputGate, UiPointerGate},
     };
     /// `#[derive(InputAction)]`.
     pub use regia_macros::InputAction;

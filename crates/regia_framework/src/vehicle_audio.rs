@@ -18,6 +18,9 @@
 //! load from the throttle input. Sounds named `placeholder:...` are generated in code
 //! ([`regia_audio::placeholder_sound`]); every other name resolves through
 //! [`regia_audio::SoundAssets`].
+//!
+//! A game that simulates a turbocharger puts its pressure on the vehicle as a [`VehicleAudioBoost`];
+//! without one the model derives boost from load and rpm (`boost` in the definition).
 
 use std::collections::BTreeMap;
 
@@ -65,6 +68,13 @@ impl VehicleAudio {
 #[derive(Component, Reflect, Clone, Debug, Default, PartialEq, Eq)]
 #[reflect(Component, Default)]
 pub struct VehicleAudioSurface(pub String);
+
+/// Optional, on the vehicle: its boost pressure as a fraction of full boost, 0..1, for the turbo
+/// layer, the blow-off and `boost` rate triggers. Without it the sound model derives a boost from
+/// load and rpm ([`regia_audio::BoostDef`]).
+#[derive(Component, Reflect, Clone, Copy, Debug, Default, PartialEq)]
+#[reflect(Component, Default)]
+pub struct VehicleAudioBoost(pub f32);
 
 /// On the emitter entities the plugin spawns: whose sound they carry and where.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +254,7 @@ impl Plugin for VehicleAudioPlugin {
             .init_resource::<VehicleAudioBudget>()
             .register_type::<VehicleAudioBudget>()
             .register_type::<VehicleAudioSurface>()
+            .register_type::<VehicleAudioBoost>()
             .add_systems(FixedUpdate, vehicle_audio_step.after(PhysicsStep))
             .add_systems(
                 PostUpdate,
@@ -257,7 +268,8 @@ impl Plugin for VehicleAudioPlugin {
 /// Reads one vehicle into model inputs: the drivetrain readout, and per wheel the slip angle and
 /// slip ratio `regia_physics` reports, the contact's speed over the ground (the chassis velocity at
 /// the contact point, in the ground plane) and the surface `surface_of` names for the ground
-/// entity. Returns the inputs and the chassis pose; `None` when the chassis is gone.
+/// entity. `boost` is left at `None` (derived by the model); [`vehicle_audio_step`] fills it from a
+/// [`VehicleAudioBoost`]. Returns the inputs and the chassis pose; `None` when the chassis is gone.
 #[must_use]
 pub fn vehicle_audio_inputs<'s>(
     controller: &VehicleController,
@@ -267,11 +279,11 @@ pub fn vehicle_audio_inputs<'s>(
     wheels: &[WheelState],
     surface_of: impl Fn(Entity) -> Option<&'s str>,
 ) -> Option<(VehicleAudioInputs, (Vec3, Quat))> {
-    use regia_physics::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_vec3};
     let vehicle = &controller.vehicle;
-    let body = physics.bodies.get(vehicle.chassis().to_handle())?;
-    let (translation, rotation) = from_rapier_pose(body.position());
-    let linear = from_rapier_vec3(body.linvel());
+    let chassis = vehicle.chassis();
+    let body = physics.body_snapshot(chassis)?;
+    let (translation, rotation) = (body.translation, body.rotation);
+    let linear = body.linear_velocity;
     let forward = rotation * Vec3::NEG_Z;
     let forward_speed = linear.dot(forward);
     let throttle_input = input.map_or(0.0, |i| i.throttle).clamp(-1.0, 1.0);
@@ -298,7 +310,7 @@ pub fn vehicle_audio_inputs<'s>(
     }
     for (slot, wheel) in out.wheels.iter_mut().zip(wheels) {
         let contact = wheel.contact_point.unwrap_or(wheel.world_translation);
-        let velocity = from_rapier_vec3(body.velocity_at_point(to_rapier_vec3(contact)));
+        let velocity = physics.body_velocity_at_point(chassis, contact).unwrap_or(linear);
         let normal = wheel.contact_normal.unwrap_or(Vec3::Y);
         let tangential = velocity - normal * velocity.dot(normal);
         slot.grounded = wheel.grounded;
@@ -319,6 +331,7 @@ type VehicleQuery<'w, 's> = Query<
         &'static VehicleController,
         Option<&'static VehicleInput>,
         Ref<'static, VehicleAudio>,
+        Option<&'static VehicleAudioBoost>,
     ),
     Without<LayerParked>,
 >;
@@ -338,7 +351,7 @@ pub fn vehicle_audio_step(
     let _span = tracing::debug_span!("vehicle_audio_step").entered();
     let dt = fixed.step().as_secs_f32();
     let runtime = &mut *runtime;
-    for (entity, controller, input, audio) in &vehicles {
+    for (entity, controller, input, audio, boost) in &vehicles {
         let wheel_count = controller.vehicle.config().wheels.len();
         let rebuild = audio.is_changed() || !runtime.vehicles.contains_key(&entity);
         if rebuild && !runtime.rejected.get(&entity).is_some_and(|_| !audio.is_changed()) {
@@ -380,11 +393,12 @@ pub fn vehicle_audio_step(
         }
         let wheels = &state.wheel_buf;
         let surface_of = |ground: Entity| surfaces.get(ground).ok().map(|s| s.0.as_str());
-        let Some((inputs, pose)) =
+        let Some((mut inputs, pose)) =
             vehicle_audio_inputs(controller, input, &physics, &state.model, wheels, surface_of)
         else {
             continue;
         };
+        inputs.boost = boost.map(|b| b.0);
         for (slot, wheel) in state.wheels.iter_mut().zip(wheels) {
             *slot = wheel.world_translation;
         }
@@ -704,6 +718,58 @@ mod tests {
             state.model.voices()
         );
         assert!(state.problem.is_none(), "{:?}", state.problem);
+    }
+
+    #[test]
+    fn a_turbo_car_vents_and_crackles_when_the_driver_lifts() {
+        let mut app = app();
+        let e = car(&mut app, geared(), Vec3::new(0.0, 1.0, 0.0));
+        app.world_mut().entity_mut(e).insert(VehicleAudio {
+            def: VehicleAudioDef::placeholder_turbo(),
+        });
+        run(&mut app, 60);
+        // Pull until the engine is high in a gear with the throttle applied, so the lift is one.
+        throttle(&mut app, e, 1.0);
+        let mut ready = false;
+        for _ in 0..1200 {
+            app.update();
+            let state = &app.world().resource::<VehicleAudioRuntime>().vehicles[&e];
+            let p = state.model.params();
+            if p.rpm > 4000.0 && p.boost > 0.5 && state.inputs.throttle > 0.9 && !state.inputs.shifting {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "the car never pulled");
+        let before = &app.world().resource::<VehicleAudioRuntime>().vehicles[&e];
+        assert!(before.inputs.boost.is_none(), "derived without the component");
+        assert_eq!(before.model.lifts(), 0, "gear changes are no lifts");
+        assert_eq!(before.model.rate_triggers_fired(), 1, "the punch off the line");
+        throttle(&mut app, e, 0.0);
+        run(&mut app, 90);
+        let state = &app.world().resource::<VehicleAudioRuntime>().vehicles[&e];
+        assert_eq!(state.model.lifts(), 1);
+        assert_eq!(state.model.blow_offs_fired(), 1);
+        assert!(state.model.crackles_fired() > 0);
+        assert!(state.problem.is_none(), "{:?}", state.problem);
+        assert!(state.bank.missing.is_empty(), "{:?}", state.bank.missing);
+        assert!(state.shots_played > 2, "heard: {}", state.shots_played);
+    }
+
+    #[test]
+    fn a_games_own_boost_replaces_the_derived_one() {
+        let mut app = app();
+        let e = car(&mut app, geared(), Vec3::new(0.0, 1.0, 0.0));
+        app.world_mut().entity_mut(e).insert((
+            VehicleAudio {
+                def: VehicleAudioDef::placeholder_turbo(),
+            },
+            VehicleAudioBoost(0.75),
+        ));
+        run(&mut app, 300);
+        let state = &app.world().resource::<VehicleAudioRuntime>().vehicles[&e];
+        assert_eq!(state.inputs.boost, Some(0.75));
+        assert!((state.model.params().boost - 0.75).abs() < 0.01);
     }
 
     #[test]

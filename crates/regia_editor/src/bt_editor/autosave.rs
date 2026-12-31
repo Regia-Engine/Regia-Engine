@@ -6,7 +6,7 @@ use regia_ai::bt_edit;
 use regia_ecs::prelude::*;
 
 use super::BtEditor;
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 use crate::graph_kit::tabs::{self, Document};
 
 /// The provider kind.
@@ -22,6 +22,22 @@ pub(crate) const PROVIDER: DocProvider = DocProvider {
 
 fn unsaved(world: &World) -> impl Iterator<Item = &BtEditor> {
     tabs::documents::<BtEditor>(world).filter(|editor| Document::dirty(*editor))
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    tabs::documents::<BtEditor>(world)
+        .map(|editor| OpenDoc {
+            key: tabs::autosave_key(KIND, editor),
+            session: Some(Document::session(editor)),
+        })
+        .collect()
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {
@@ -52,6 +68,10 @@ fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> 
     let mut editor = BtEditor {
         doc,
         saved: None,
+        disk: key
+            .original
+            .as_deref()
+            .and_then(|path| crate::atomic_write::DiskBase::read(path).ok()),
         path: key.original.clone(),
         session: tabs::new_session(),
         ..Default::default()

@@ -863,3 +863,60 @@ fn reopening_tracks_on_a_playlist_keeps_the_current_entry() {
     let listed = events.iter().filter(|ev| *ev == &VideoEvent::ListEnded).count();
     assert_eq!(listed, 1, "{events:?}");
 }
+
+/// A pipe a project planted has no writer: opening it would never return.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_not_a_media_file() {
+    let dir = std::env::temp_dir().join(format!("regia-media-pipe-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("folder.webm")).expect("dir");
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.join("pipe.webm"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+    let files = MediaFiles::with_root(&dir);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let refused = ["pipe.webm", "folder.webm"].map(|path| files.open(path).is_err());
+        let _ = tx.send(refused);
+    });
+    let refused = rx.recv_timeout(std::time::Duration::from_secs(5));
+    assert_eq!(refused, Ok([true, true]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A player that fails to reopen gives its place back at once: another player that opens in the same frame gets it.
+#[test]
+fn a_failed_reopen_frees_its_place_for_a_player_opening_in_the_same_frame() {
+    let mut app = app_with_clip(4);
+    app.insert_resource(regia_media::plugin::MediaSettings {
+        max_players: 1,
+        ..Default::default()
+    });
+    let player = |source: &str| VideoPlayer {
+        clock: ClockMode::Lockstep,
+        autoplay: false,
+        ..VideoPlayer::new(source)
+    };
+    let state = |app: &App, e: Entity| {
+        app.world()
+            .get::<VideoPlayerState>(e)
+            .expect("a player")
+            .core()
+            .state()
+    };
+    let first = app.world_mut().spawn(player("movies/pattern.webm")).id();
+    app.update();
+    assert_eq!(state(&app, first), PlayState::Ready);
+    app.world_mut()
+        .get_mut::<VideoPlayer>(first)
+        .expect("a player")
+        .source = "movies/missing.webm".into();
+    let second = app.world_mut().spawn(player("movies/pattern.webm")).id();
+    let third = app.world_mut().spawn(player("movies/pattern.webm")).id();
+    app.update();
+    assert_eq!(state(&app, first), PlayState::Failed);
+    assert_eq!(state(&app, second), PlayState::Ready, "the freed place");
+    assert_eq!(state(&app, third), PlayState::Failed, "the limit still holds");
+}

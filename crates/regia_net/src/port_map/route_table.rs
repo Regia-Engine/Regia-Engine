@@ -15,6 +15,8 @@
 //! - macOS: `sysctl {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY}` returns
 //!   `rt_msghdr`s (92 bytes at `RTM_VERSION` 5, `route(4)`) each followed by the `sockaddr`s its
 //!   `rtm_addrs` bits name, every one padded to four bytes (a zero `sa_len` takes four).
+//! - FreeBSD: the same sysctl and message order with 64-bit counters in the header (152 bytes) and
+//!   `sockaddr`s padded to the size of a `long` (`route(4)`, `<net/route.h>`).
 
 use std::net::Ipv4Addr;
 
@@ -41,7 +43,7 @@ fn ipv4_at(bytes: &[u8], at: usize) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(octets))
 }
 
-/// Rounds a length up to the four-byte alignment netlink and the BSD routing messages use.
+/// Rounds a length up to the four-byte alignment netlink messages use.
 const fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
@@ -190,10 +192,29 @@ pub fn parse_ipv4_forward_table(bytes: &[u8]) -> Option<Ipv4Addr> {
     best.map(|(_, gateway)| gateway)
 }
 
-// --- macOS: the PF_ROUTE sysctl dump --------------------------------------------------------
+// --- macOS and FreeBSD: the PF_ROUTE sysctl dump --------------------------------------------
 
-/// `sizeof(struct rt_msghdr)` at `RTM_VERSION` 5 on Apple platforms.
-const RT_MSGHDR_BYTES: usize = 92;
+/// What differs between the BSD kernels' routing messages at `RTM_VERSION` 5.
+#[derive(Debug, Clone, Copy)]
+struct BsdRouteLayout {
+    /// `sizeof(struct rt_msghdr)`.
+    header_bytes: usize,
+    /// The power of two each `sockaddr` is padded to; an empty one (`sa_len` 0) takes this much.
+    sockaddr_align: usize,
+}
+
+const APPLE_ROUTE_LAYOUT: BsdRouteLayout = BsdRouteLayout {
+    header_bytes: 92,
+    sockaddr_align: 4,
+};
+
+/// 64-bit FreeBSD: `rtm_inits` and the fourteen `rt_metrics` fields are `u_long`.
+#[cfg(any(target_os = "freebsd", test))]
+const FREEBSD_ROUTE_LAYOUT: BsdRouteLayout = BsdRouteLayout {
+    header_bytes: 152,
+    sockaddr_align: 8,
+};
+
 const RTM_VERSION: u8 = 5;
 const RTF_UP: i32 = 0x1;
 const RTF_GATEWAY: i32 = 0x2;
@@ -204,12 +225,22 @@ const RTA_NETMASK: u32 = 0x4;
 /// `RTAX_MAX`: the number of `sockaddr` slots `rtm_addrs` can name.
 const RTAX_MAX: u32 = 8;
 
-/// The gateway of the IPv4 default route in a `PF_ROUTE` sysctl dump (`NET_RT_FLAGS` or
+/// The gateway of the IPv4 default route in a macOS `PF_ROUTE` sysctl dump (`NET_RT_FLAGS` or
 /// `NET_RT_DUMP`): an up route with `RTF_GATEWAY`, destination `0.0.0.0`, a zero (or absent)
 /// netmask and an `AF_INET` gateway. An unscoped default wins over an interface-scoped one
 /// (`RTF_IFSCOPE`), then the first seen. Messages of another `rtm_version` are skipped.
 #[must_use]
 pub fn parse_bsd_route_dump(bytes: &[u8]) -> Option<Ipv4Addr> {
+    parse_route_messages(bytes, APPLE_ROUTE_LAYOUT)
+}
+
+/// [`parse_bsd_route_dump`] for the messages a 64-bit FreeBSD kernel writes.
+#[cfg(any(target_os = "freebsd", test))]
+pub(crate) fn parse_freebsd_route_dump(bytes: &[u8]) -> Option<Ipv4Addr> {
+    parse_route_messages(bytes, FREEBSD_ROUTE_LAYOUT)
+}
+
+fn parse_route_messages(bytes: &[u8], layout: BsdRouteLayout) -> Option<Ipv4Addr> {
     let mut scoped = None;
     let mut at = 0_usize;
     while let Some(len) = u16_ne(bytes, at) {
@@ -221,7 +252,7 @@ pub fn parse_bsd_route_dump(bytes: &[u8]) -> Option<Ipv4Addr> {
             break;
         };
         at += len;
-        if message.len() < RT_MSGHDR_BYTES || message[2] != RTM_VERSION {
+        if message.len() < layout.header_bytes || message[2] != RTM_VERSION {
             continue;
         }
         let (Some(flags), Some(addrs)) = (i32_ne(message, 8), u32_ne(message, 12)) else {
@@ -230,7 +261,7 @@ pub fn parse_bsd_route_dump(bytes: &[u8]) -> Option<Ipv4Addr> {
         if flags & (RTF_UP | RTF_GATEWAY) != RTF_UP | RTF_GATEWAY {
             continue;
         }
-        let Some(gateway) = bsd_default_gateway(message, addrs) else {
+        let Some(gateway) = bsd_default_gateway(message, addrs, layout) else {
             continue;
         };
         if flags & RTF_IFSCOPE == 0 {
@@ -242,8 +273,8 @@ pub fn parse_bsd_route_dump(bytes: &[u8]) -> Option<Ipv4Addr> {
 }
 
 /// The `AF_INET` gateway of one routing message when its destination is the IPv4 default.
-fn bsd_default_gateway(message: &[u8], addrs: u32) -> Option<Ipv4Addr> {
-    let mut at = RT_MSGHDR_BYTES;
+fn bsd_default_gateway(message: &[u8], addrs: u32, layout: BsdRouteLayout) -> Option<Ipv4Addr> {
+    let mut at = layout.header_bytes;
     let (mut dst, mut gateway, mut mask_zero) = (None, None, true);
     for slot in 0..RTAX_MAX {
         let bit = 1_u32 << slot;
@@ -260,7 +291,7 @@ fn bsd_default_gateway(message: &[u8], addrs: u32) -> Option<Ipv4Addr> {
             RTA_NETMASK => mask_zero = sockaddr.iter().take(sa_len.min(8)).skip(4).all(|&b| b == 0),
             _ => {}
         }
-        at += if sa_len == 0 { 4 } else { align4(sa_len) };
+        at += sa_len.max(1).next_multiple_of(layout.sockaddr_align);
     }
     (dst?.is_unspecified() && mask_zero).then_some(gateway?)
 }
@@ -290,5 +321,60 @@ mod tests {
         assert_eq!(netlink_dump_end(&chunk), NetlinkEnd::Error(13));
         chunk[16..20].copy_from_slice(&0_i32.to_ne_bytes());
         assert_eq!(netlink_dump_end(&chunk), NetlinkEnd::Done);
+    }
+
+    /// One 64-bit FreeBSD routing message: the header, then `sockaddr`s padded to eight bytes.
+    fn freebsd_route(flags: i32, addrs: u32, sockaddrs: &[&[u8]]) -> Vec<u8> {
+        let mut message = vec![0_u8; FREEBSD_ROUTE_LAYOUT.header_bytes];
+        for sockaddr in sockaddrs {
+            message.extend_from_slice(sockaddr);
+            message.resize(message.len().next_multiple_of(8), 0);
+            if sockaddr.is_empty() {
+                message.extend_from_slice(&[0; 8]);
+            }
+        }
+        let len = u16::try_from(message.len()).expect("a short message");
+        message[..2].copy_from_slice(&len.to_ne_bytes());
+        message[2] = RTM_VERSION;
+        message[8..12].copy_from_slice(&flags.to_ne_bytes());
+        message[12..16].copy_from_slice(&addrs.to_ne_bytes());
+        message
+    }
+
+    fn sockaddr_in(address: [u8; 4]) -> Vec<u8> {
+        let mut sockaddr = vec![0_u8; 16];
+        sockaddr[0] = 16;
+        sockaddr[1] = AF_INET;
+        sockaddr[4..8].copy_from_slice(&address);
+        sockaddr
+    }
+
+    #[test]
+    fn a_freebsd_dump_yields_the_default_routes_gateway() {
+        let up = RTF_UP | RTF_GATEWAY;
+        let all = RTA_DST | RTA_GATEWAY_BIT | RTA_NETMASK;
+        let any = sockaddr_in([0; 4]);
+        let gateway = sockaddr_in([192, 0, 2, 1]);
+        // A /8 mask carries five bytes and is padded to eight; a /0 mask is empty.
+        let net = freebsd_route(
+            up,
+            all,
+            &[
+                &sockaddr_in([10, 0, 0, 0]),
+                &sockaddr_in([192, 0, 2, 9]),
+                &[5, 0, 0, 0, 255],
+            ],
+        );
+        let default = freebsd_route(up, all, &[&any, &gateway, &[]]);
+        let dump = [net.clone(), default.clone()].concat();
+        assert_eq!(parse_freebsd_route_dump(&dump), Some(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(
+            parse_freebsd_route_dump(&net),
+            None,
+            "a network route is no default"
+        );
+        let down = freebsd_route(RTF_GATEWAY, all, &[&any, &gateway, &[]]);
+        assert_eq!(parse_freebsd_route_dump(&down), None, "the route is down");
+        assert_eq!(parse_freebsd_route_dump(&default[..160]), None, "truncated");
     }
 }

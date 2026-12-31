@@ -2,12 +2,13 @@
 //! Retarget setups: the saved bone map and fixes of one source → target pairing.
 //!
 //! Specification: `docs/specs/85-retarget-crowds.md` § 2.3. A [`RetargetSetup`]
-//! (`.retarget.ron`, format v2, `docs/formats/retarget-ron.md`) says how each side's roles are
+//! (`.retarget.ron`, format v3, `docs/formats/retarget-ron.md`) says how each side's roles are
 //! found (guessed from names, paired by name, from a built-in [`SkeletonProfile`], or an explicit
 //! role → joint map, plus per-role overrides), per-role settings (skip, translation mode, rest
-//! offset), the translation and root-motion scale rules, facing alignment and the IK goals solved
-//! at bake (v2, ADR-8476). [`RetargetSetup::build`] turns it into a [`Retargeter`]. Version 1
-//! loads as version 2 with no goals ([`migrate_retarget`]).
+//! offset), the translation and root-motion scale rules, facing alignment, the IK goals solved
+//! at bake (v2, ADR-8476), and the solver and foot planting of a bake (v3, ADR-16900).
+//! [`RetargetSetup::build`] turns it into a [`Retargeter`]. Versions 1 and 2 load as version 3
+//! with the defaults of the fields they lack ([`migrate_retarget`]).
 
 use std::collections::BTreeMap;
 
@@ -15,14 +16,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::profile::SkeletonProfile;
 use crate::retarget::{
-    IkGoalSpec, RetargetError, RetargetOptions, RetargetProfile, Retargeter, RoleSettings, RootMotionScale,
-    ScaleRule,
+    IkGoalSpec, RetargetError, RetargetOptions, RetargetProfile, RetargetSolver, Retargeter, RoleSettings,
+    RootMotionScale, ScaleRule,
 };
 use crate::skeleton::Skeleton;
 
 /// The `.retarget.ron` format version. Version 1 is the first freeze; version 2 adds `ik_goals`
-/// (ADR-8476).
-pub const RETARGET_FORMAT_VERSION: u32 = 2;
+/// (ADR-8476), version 3 the optional `solver` and `foot_plant` (ADR-16900).
+pub const RETARGET_FORMAT_VERSION: u32 = 3;
 
 fn yes() -> bool {
     true
@@ -83,6 +84,18 @@ pub struct RetargetSetup {
     /// IK goals solved at bake, in order (v2; empty in a v1 file).
     #[serde(default)]
     pub ik_goals: Vec<IkGoalSpec>,
+    /// The solver of a bake (v3; written only when it is not the default).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub solver: RetargetSolver,
+    /// Hold the feet where they land during a bake (v3; written only when on).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub foot_plant: bool,
+}
+
+/// Leaves a field at its default out of the file, so a setup that uses neither the whole-body
+/// solver nor foot planting differs from its version 2 text in the version number alone.
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl Default for RetargetSetup {
@@ -97,6 +110,8 @@ impl Default for RetargetSetup {
             root_motion: RootMotionScale::Auto,
             align_facing: true,
             ik_goals: Vec::new(),
+            solver: RetargetSolver::Transfer,
+            foot_plant: false,
         }
     }
 }
@@ -155,18 +170,20 @@ pub fn retarget_schema_fingerprint() -> String {
         serde_variant_names::<RootMotionScale>(),
         serde_field_names::<IkGoalSpec>(),
         serde_variant_names::<crate::retarget::IkGoalMode>(),
+        serde_variant_names::<RetargetSolver>(),
     ])
 }
 
-/// `from` versions of the registered migrations (for `cargo xtask check-formats`): v1 → v2.
+/// `from` versions of the registered migrations (for `cargo xtask check-formats`): v1 and v2.
 #[must_use]
 pub fn retarget_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
 /// Migrate `.retarget.ron` text of any supported version to the current one. v1 → v2 adds the
-/// `ik_goals` list, empty, so the setup bakes what it baked before. `regia upgrade-project` calls
-/// this.
+/// `ik_goals` list, empty; v2 → v3 changes the version number only, because the `solver` and
+/// `foot_plant` it adds are optional and default to what a v2 bake did. A migrated setup bakes what
+/// it baked before. `regia upgrade-project` calls this.
 ///
 /// # Errors
 ///
@@ -198,7 +215,8 @@ impl RigRoles {
 }
 
 impl RetargetSetup {
-    /// Parses `.retarget.ron` text. A version 1 file loads as version 2 with no IK goals.
+    /// Parses `.retarget.ron` text. An older file loads as the current version with the defaults of the
+    /// fields its version lacks.
     ///
     /// # Errors
     ///
@@ -213,6 +231,13 @@ impl RetargetSetup {
         // v1 → v2: the goal list did not exist; its default (empty) is the v1 behavior.
         if version == 1 {
             setup.ik_goals.clear();
+        }
+        // The v3 fields in an older file are a mistake in its version number: an engine of that
+        // version would skip them and bake something else.
+        if version < 3 && (setup.solver != RetargetSolver::default() || setup.foot_plant) {
+            return Err(RetargetSetupError::Invalid(format!(
+                "solver and foot_plant need format_version 3, the file says {version}"
+            )));
         }
         setup.format_version = RETARGET_FORMAT_VERSION;
         setup.validate()?;
@@ -275,6 +300,8 @@ impl RetargetSetup {
             root_motion: self.root_motion,
             align_facing: self.align_facing,
             ik_goals: self.ik_goals.clone(),
+            solver: self.solver,
+            foot_plant: self.foot_plant,
         }
     }
 
@@ -334,20 +361,40 @@ mod tests {
         );
         let text = setup.to_ron_string().expect("writes");
         assert_eq!(RetargetSetup::from_ron_str(&text).expect("reparses"), setup);
-        // A minimal document takes every default (a v1 one loads as v2).
+        // A minimal document takes every default (an older one loads as v3).
         let minimal = RetargetSetup::from_ron_str("(format_version: 1)").expect("minimal");
         assert_eq!(minimal, RetargetSetup::default());
-        let minimal = RetargetSetup::from_ron_str("(format_version: 2)").expect("minimal v2");
-        assert_eq!(minimal, RetargetSetup::default());
+        for version in [2, 3] {
+            let text = format!("(format_version: {version})");
+            let loaded = RetargetSetup::from_ron_str(&text).expect("minimal v2 and v3");
+            assert_eq!(loaded, minimal);
+        }
+        // The solver and foot planting are written only when they are set.
+        let text = minimal.to_ron_string().expect("writes");
+        assert!(!text.contains("solver") && !text.contains("foot_plant"), "{text}");
+        let whole = RetargetSetup {
+            solver: RetargetSolver::WholeBody,
+            foot_plant: true,
+            ..RetargetSetup::default()
+        };
+        let text = whole.to_ron_string().expect("writes");
+        assert_eq!(RetargetSetup::from_ron_str(&text).expect("reparses"), whole);
+        assert!(whole.options().foot_plant && whole.options().solver == RetargetSolver::WholeBody);
     }
 
     #[test]
     fn unknown_versions_bad_values_and_profiles_are_refused() {
-        let v3 = RON.replace("format_version: 1", "format_version: 3");
+        let v4 = RON.replace("format_version: 1", "format_version: 4");
         assert!(matches!(
-            RetargetSetup::from_ron_str(&v3),
-            Err(RetargetSetupError::UnknownVersion(3))
+            RetargetSetup::from_ron_str(&v4),
+            Err(RetargetSetupError::UnknownVersion(4))
         ));
+        // The v3 fields under an older version number are refused, not skipped.
+        for field in ["solver: WholeBody", "foot_plant: true"] {
+            assert!(RetargetSetup::from_ron_str(&format!("(format_version: 3, {field})")).is_ok());
+            let err = RetargetSetup::from_ron_str(&format!("(format_version: 2, {field})"));
+            assert_eq!(err.expect_err(field).code(), "bad_setup", "{field}");
+        }
         let v0 = RON.replace("format_version: 1", "format_version: 0");
         assert!(matches!(
             RetargetSetup::from_ron_str(&v0),
@@ -382,9 +429,11 @@ mod tests {
             "ik_goals",
             "weight",
             "Contacts",
+            "WholeBody",
+            "foot_plant",
         ] {
             assert!(fingerprint.contains(field), "{field} missing from {fingerprint}");
         }
-        assert_eq!(retarget_migration_sources(), vec![1]);
+        assert_eq!(retarget_migration_sources(), vec![1, 2]);
     }
 }

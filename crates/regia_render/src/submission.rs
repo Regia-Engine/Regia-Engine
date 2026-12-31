@@ -11,6 +11,11 @@
 //! remembers what the pass holds and records a bind only when it changes. The draws, their
 //! order and every other command are unchanged, so the GPU does the same work.
 //!
+//! The two-phase prepass draws each instanced batch from a range of one command buffer. Opaque
+//! standard batches share a pipeline that reads no material, so neighbours whose commands follow
+//! each other and whose meshes lie in the same arena chunk are one multi-draw (`CommandRun`):
+//! the same commands in the same order, recorded and replayed once.
+//!
 //! The frame also culls translucent-tail work nothing consumes: the display-referred
 //! translucent layers pass when every layer already drew into the HDR target, and the decal
 //! receiver's per-draw stamps when no layer has a decal.
@@ -143,6 +148,11 @@ impl<K: PartialEq + Clone> MeshBinds<K> {
         want
     }
 
+    /// Whether the pass holds `vb` in vertex slot 0 and `ib` as its index buffer.
+    pub(crate) fn holds_mesh(&self, vb: &K, ib: &K) -> bool {
+        self.vertex[0].bound.as_ref() == Some(vb) && self.index.bound.as_ref() == Some(ib)
+    }
+
     /// Something else bound buffers in this pass: the next bind of every slot is recorded.
     pub(crate) fn forget(&mut self) {
         for slot in &mut self.vertex {
@@ -154,6 +164,34 @@ impl<K: PartialEq + Clone> MeshBinds<K> {
     /// Binds recorded and skipped so far.
     pub(crate) fn counts(&self) -> BindCounts {
         self.counts
+    }
+}
+
+/// Indirect commands `start..start + count`, gathered from batches drawn with the same state.
+///
+/// The caller takes the run ([`Self::take`]) and draws it before it changes anything a draw
+/// reads, and once more after its last batch.
+#[derive(Debug, Default)]
+pub(crate) struct CommandRun {
+    pending: Option<(u32, u32)>,
+}
+
+impl CommandRun {
+    /// Adds the next batch's commands. Returns the run before it, to draw now, when the batch
+    /// does not continue it.
+    pub(crate) fn push(&mut self, start: u32, count: u32) -> Option<(u32, u32)> {
+        match &mut self.pending {
+            Some((first, len)) if first.checked_add(*len) == Some(start) => {
+                *len = len.saturating_add(count);
+                None
+            }
+            pending => pending.replace((start, count)),
+        }
+    }
+
+    /// The gathered `(start, count)`, leaving none.
+    pub(crate) fn take(&mut self) -> Option<(u32, u32)> {
+        self.pending.take()
     }
 }
 
@@ -279,6 +317,35 @@ mod tests {
                 index_skipped: 1,
             }
         );
+    }
+
+    #[test]
+    fn only_batches_that_follow_each_other_share_a_run() {
+        let mut run = CommandRun::default();
+        assert_eq!(run.take(), None);
+        assert_eq!(run.push(4, 2), None);
+        assert_eq!(run.push(6, 3), None);
+        // A batch was left out between the two: the first run is drawn on its own.
+        assert_eq!(run.push(10, 1), Some((4, 5)));
+        assert_eq!(run.push(11, 1), None);
+        // An earlier range never joins.
+        assert_eq!(run.push(0, 4), Some((10, 2)));
+        assert_eq!(run.take(), Some((0, 4)));
+        assert_eq!(run.take(), None);
+    }
+
+    #[test]
+    fn a_pass_holds_a_mesh_only_with_both_its_buffers() {
+        let mut binds: MeshBinds<u32> = MeshBinds::new(true);
+        assert!(!binds.holds_mesh(&1, &2));
+        binds.want_vertex(0, &1);
+        assert!(!binds.holds_mesh(&1, &2));
+        binds.want_index(&2);
+        assert!(binds.holds_mesh(&1, &2));
+        assert!(!binds.holds_mesh(&3, &2));
+        assert!(!binds.holds_mesh(&1, &3));
+        binds.forget();
+        assert!(!binds.holds_mesh(&1, &2));
     }
 
     #[test]

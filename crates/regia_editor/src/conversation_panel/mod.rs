@@ -138,6 +138,11 @@ impl std::fmt::Display for EditError {
 }
 
 impl ConvEditor {
+    /// The open document's identity in the undo history ([`crate::command::HistoryScope`]).
+    pub(crate) fn history_session(&self) -> u64 {
+        self.session
+    }
+
     /// Whether a conversation is open.
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -182,8 +187,8 @@ impl ConvEditor {
     ///
     /// The file cannot be read.
     pub fn open(&mut self, path: &Path, root: Option<&Path>) -> Result<(), String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let root = check::find_root(path, root);
         self.project = ProjectContext::load(root);
         self.path = Some(path.to_path_buf());
@@ -377,6 +382,13 @@ impl ConvEditor {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PREVIEW_OUTPUT: std::cell::RefCell<Option<regia_audio::Audio>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -400,6 +412,7 @@ fn play_clip(path: &Path) -> bool {
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    crate::atomic_write::guard_direct_write(path)?;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -408,8 +421,9 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     }
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    regia_agent::confined_fs::write(&tmp, text.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    regia_agent::confined_fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot rename to {}: {e}", path.display())
     })
@@ -438,6 +452,12 @@ impl ConvEdit {
 }
 
 impl EditorCommand for ConvEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::session(
+            crate::command::scope::CONVERSATION,
+            self.session,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(world, self.session, &self.after);
     }
@@ -478,7 +498,7 @@ fn push(world: &mut World, label: &str, merge_key: Option<String>, after: Snapsh
         before,
         after,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));

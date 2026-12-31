@@ -306,12 +306,16 @@ impl MediaFiles {
         Ok(joined.canonicalize().unwrap_or(joined))
     }
 
-    /// Opens a file for reading.
+    /// Opens a regular file for reading; anything else at `path` is `SourceNotFound`.
     pub fn open(&self, path: &str) -> Result<Box<dyn MediaRead>, MediaError> {
         if let Some(bytes) = self.memory.get(path) {
             return Ok(Box::new(std::io::Cursor::new(bytes.clone())));
         }
         let full = self.checked(path)?;
+        // A pipe or a device would block the caller's thread for ever.
+        if std::fs::metadata(&full).is_ok_and(|meta| !meta.is_file()) {
+            return Err(MediaError::SourceNotFound(path.to_string()));
+        }
         let file = std::fs::File::open(&full).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => MediaError::SourceNotFound(path.to_string()),
             _ => MediaError::io(e),
@@ -923,9 +927,8 @@ pub(crate) fn open_players(
                 (open - usize::from(was_open), decoding - usize::from(held)),
                 audio.as_deref_mut(),
             );
-            if !was_open && !matches!(state.core().state(), PlayState::Closed | PlayState::Failed) {
-                open += 1;
-            }
+            let is_open = !matches!(state.core().state(), PlayState::Closed | PlayState::Failed);
+            open = open - usize::from(was_open) + usize::from(is_open);
             let holds = state.core().holds_decoder();
             decoding = decoding - usize::from(held) + usize::from(holds);
             continue;

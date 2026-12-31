@@ -68,6 +68,8 @@ pub(crate) struct SharedFrame {
     known: BTreeSet<String>,
     /// The graph reads more sets than one material may bind.
     over_budget: bool,
+    /// The document revision the frame was taken at (typed text belongs to it).
+    revision: u64,
 }
 
 impl SharedFrame {
@@ -106,8 +108,11 @@ impl SharedFrame {
 
 /// Copies registered sets, the open asset, and this graph's aliases into a frame snapshot.
 #[must_use]
-pub(crate) fn snapshot(world: &World, graph: &MaterialGraph) -> SharedFrame {
-    let mut frame = SharedFrame::default();
+pub(crate) fn snapshot(world: &World, graph: &MaterialGraph, revision: u64) -> SharedFrame {
+    let mut frame = SharedFrame {
+        revision,
+        ..SharedFrame::default()
+    };
     let (open_key, open_entries) = {
         let open = world
             .get_resource::<SharedValuesEditor>()
@@ -399,7 +404,7 @@ fn draw_header(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesUiS
     }
     ui.label(tr!("ed-matgraph-editor-shared-values-name", "Set name"));
     let name_edit = ui.add(
-        egui::TextEdit::singleline(&mut state.header_name)
+        crate::controls::floor_singleline(ui, &mut state.header_name)
             .id(name_id)
             .desired_width(220.0),
     );
@@ -412,7 +417,7 @@ fn draw_header(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesUiS
     );
     ui.label(tr!("ed-matgraph-editor-shared-values-description", "Description"));
     let desc_edit = ui.add(
-        egui::TextEdit::singleline(&mut state.header_desc)
+        crate::controls::floor_singleline(ui, &mut state.header_desc)
             .id(desc_id)
             .desired_width(280.0),
     );
@@ -636,7 +641,7 @@ fn draw_rename(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesUiS
     // egui reports `lost_focus` on the frame after the field gives up the keyboard.
     // Copying the document name before that frame would drop the typed text.
     let response = ui.add(
-        egui::TextEdit::singleline(&mut state.rename_draft[index])
+        crate::controls::floor_singleline(ui, &mut state.rename_draft[index])
             .id(id)
             .desired_width(120.0),
     );
@@ -769,7 +774,7 @@ fn draw_metadata(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesU
     }
     ui.label(tr!("ed-matgraph-editor-shared-values-category", "Category"));
     let category_edit = ui.add(
-        egui::TextEdit::singleline(&mut state.category_draft[index])
+        crate::controls::floor_singleline(ui, &mut state.category_draft[index])
             .id(category_id)
             .desired_width(100.0),
     );
@@ -799,7 +804,7 @@ fn draw_metadata(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesU
     }
     ui.label(tr!("ed-matgraph-editor-shared-values-tooltip", "Tooltip"));
     let tooltip_edit = ui.add(
-        egui::TextEdit::singleline(&mut state.tooltip_draft[index])
+        crate::controls::floor_singleline(ui, &mut state.tooltip_draft[index])
             .id(tooltip_id)
             .desired_width(180.0),
     );
@@ -953,11 +958,23 @@ fn show_ref_rows(
     }
 }
 
+/// Shows the graph of `reference` at its node: its tab when it is open, else a tab of its own, so
+/// the active document keeps its unsaved edits.
 fn open_graph(world: &mut World, reference: &SharedValueReference) {
-    if let Some(mut graphs) = world.get_resource_mut::<MatGraphEditor>() {
-        let _ = graphs.open(&reference.graph_path);
+    let shown = if reference.graph_path.as_os_str().is_empty() {
+        // A graph that was never saved has no file to open, only its tab.
+        let shown = world
+            .get_resource_mut::<MatGraphEditor>()
+            .ok_or_else(|| "the material graph editor is not open".to_string())
+            .and_then(|mut graphs| graphs.show_untitled_node(&reference.node));
+        LayoutRequests::push(world, LayoutRequest::Open(Panel::MaterialGraph));
+        shown
+    } else {
+        super::usages::open_usage(world, &reference.graph_path, Some(&reference.node)).map(|_| ())
+    };
+    if let Err(err) = shown {
+        set_toast(world, err);
     }
-    LayoutRequests::push(world, LayoutRequest::Open(Panel::MaterialGraph));
 }
 
 fn draw_delete_dialog(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesUiState) {
@@ -1101,8 +1118,10 @@ pub(crate) fn shared_param_body(
             body.ty,
         );
     }
-    let mut typed = body.set.to_string();
-    if typed_path(ui, &mut typed) && typed != body.set && !body.read_only {
+    if let Some(typed) = typed_path(ui, body)
+        && !typed.is_empty()
+        && !body.read_only
+    {
         push_node_edit(
             body,
             "shared value path",
@@ -1189,15 +1208,22 @@ fn pick_label(ui: &mut egui::Ui, salt: &str, current: &str, options: &[String]) 
     picked
 }
 
-fn typed_path(ui: &mut egui::Ui, text: &mut String) -> bool {
-    let response = ui.add(egui::TextEdit::singleline(text).desired_width(160.0));
-    let lost = response.lost_focus();
+/// The set path field: the committed text when it differs from the node's.
+fn typed_path(ui: &mut egui::Ui, body: &SharedParamBody<'_>) -> Option<String> {
+    let (response, typed) = super::panel::draft_text(
+        ui,
+        ("shared-value-path", body.node),
+        body.frame.revision,
+        body.set,
+        true,
+        |field| field.desired_width(160.0),
+    );
     let _ = crate::a11y_audit::name(
         response,
         egui::WidgetType::TextEdit,
         &tr!("ed-matgraph-editor-shared-values-path", "Shared value path"),
     );
-    lost && !text.is_empty()
+    typed
 }
 
 fn paint_swatch(ui: &mut egui::Ui, value: ParamValue) {
@@ -1590,5 +1616,88 @@ mod tests {
             "a default edit must not copy the reference list again"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A material link opens its graph in a tab of its own, so the active graph's unsaved edits
+    /// stay; a link to an unsaved graph shows that graph's tab.
+    #[test]
+    fn a_material_link_keeps_the_active_graphs_unsaved_edits() {
+        let (mut world, root) = test_world();
+        let target = root.join("assets/materials/other.matgraph.ron");
+        let shared = || Node::SharedParam {
+            set: "s".into(),
+            name: "e".into(),
+            ty: ValueType::Float,
+        };
+        let mut other = MaterialGraph::new("other");
+        other.nodes.insert("n".into(), shared());
+        std::fs::write(&target, other.to_ron().expect("ron")).expect("graph");
+        {
+            let mut graphs = world.resource_mut::<MatGraphEditor>();
+            graphs.new_graph(None);
+            graphs
+                .doc
+                .add_node(Some("unsaved_work"), shared(), None)
+                .expect("add");
+        }
+        let mut reference = SharedValueReference {
+            graph_path: target.clone(),
+            graph_rel: "assets/materials/other.matgraph.ron".into(),
+            node: "n".into(),
+            set_alias: "s".into(),
+            entry: "e".into(),
+            ty: ValueType::Float,
+            open_tab: false,
+        };
+        open_graph(&mut world, &reference);
+        let graphs = world.resource::<MatGraphEditor>();
+        assert_eq!(graphs.tabs().len(), 2);
+        assert_eq!(graphs.path.as_deref(), Some(target.as_path()));
+
+        reference.graph_path = std::path::PathBuf::new();
+        reference.graph_rel = "<unsaved>".into();
+        reference.node = "unsaved_work".into();
+        open_graph(&mut world, &reference);
+        let graphs = world.resource::<MatGraphEditor>();
+        assert!(graphs.path.is_none());
+        assert!(graphs.doc.graph.nodes.contains_key("unsaved_work"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The shared-value node's path is typed over several frames and committed once on Enter.
+    #[test]
+    fn the_nodes_set_path_edit_survives_frames_and_commits() {
+        use crate::canvas_keys::test_input::{frame, key, tab_to, text};
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let shared = SharedFrame::default();
+        let size = [500.0, 300.0];
+        let mut pending = Vec::new();
+        let mut draw = |ui: &mut egui::Ui| {
+            let mut body = SharedParamBody {
+                frame: &shared,
+                node: "sp",
+                set: "old",
+                entry: "",
+                ty: ValueType::Float,
+                pending: &mut pending,
+                read_only: false,
+            };
+            shared_param_body(ui, &mut body, &mut |_| {});
+        };
+        tab_to(&ctx, size, "Shared value path", false, 10, &mut draw);
+        frame(&ctx, size, vec![key(Key::A, Modifiers::COMMAND)], &mut draw);
+        frame(&ctx, size, vec![text("assets/")], &mut draw);
+        frame(&ctx, size, vec![], &mut draw);
+        frame(&ctx, size, vec![text("w.matparams.ron")], &mut draw);
+        frame(&ctx, size, vec![key(Key::Enter, Modifiers::NONE)], &mut draw);
+        frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(pending.len(), 1, "one committed edit");
+        let mut doc = crate::matgraph_editor::model::MatGraphDoc::default();
+        doc.graph.nodes.insert("sp".into(), Node::Time);
+        (pending.pop().expect("edit").change)(&mut doc).expect("apply");
+        assert!(
+            matches!(&doc.graph.nodes["sp"], Node::SharedParam { set, .. } if set == "assets/w.matparams.ron")
+        );
     }
 }

@@ -18,11 +18,18 @@ use regia_app::Time;
 use regia_app::prelude::*;
 use regia_ui::node::{ComputedNode, Opacity};
 use regia_ui::tween::{advance_tweens, apply_ui_transforms};
-use regia_ui::{Tween, TweenProperty, TweenValue, UiTransform, UiTween, UiTweenFinished};
+use regia_ui::{Spring, Tween, TweenProperty, TweenValue, UiTransform, UiTween, UiTweenFinished, spring_to};
 
 struct Counting;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -127,10 +134,21 @@ fn idle_and_paused_tweens_allocate_nothing_per_frame() {
 
     // Paused: tweens in flight on a clock that does not move.
     fade(&mut world, &nodes[32..], 0.5);
+    for &e in &nodes[..32] {
+        spring_to(
+            TweenProperty::TranslateX,
+            TweenValue::Number(80.0),
+            Spring::DEFAULT,
+        )(world.entity_mut(e));
+    }
     for _ in 0..3 {
         frame(&mut world, 1.0 / 60.0);
     }
     let progress = world.get::<UiTween>(nodes[40]).expect("in flight").progress();
+    assert!(
+        world.get::<UiTween>(nodes[0]).is_some(),
+        "the springs are in flight too"
+    );
     let paused: u64 = (0..120).map(|_| frame(&mut world, 0.0)).sum();
     let after = world
         .get::<UiTween>(nodes[40])

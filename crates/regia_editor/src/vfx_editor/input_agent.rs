@@ -370,7 +370,7 @@ pub(crate) fn commit_placed_input(
         after_orphans,
         key,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));

@@ -226,6 +226,8 @@ pub struct Notifications {
     asset_watch_seen: u64,
     /// The last `(launch_id, reloads + failed)` posted for launched-game code reloads.
     launch_code_reload_seen: Option<(u32, u64)>,
+    /// The last `CodeReloadStatus::report_serial` posted for in-editor hot reloads.
+    code_reload_seen: Option<u64>,
 }
 
 impl Notifications {
@@ -250,6 +252,19 @@ impl Notifications {
             self.entries.push_back(entry);
             return id;
         }
+        self.post_separate(level, source, &text)
+    }
+
+    /// Posts a separate notice when identical text represents distinct actions or connections.
+    pub(crate) fn post_separate(
+        &mut self,
+        level: NotificationLevel,
+        source: &str,
+        text: &str,
+    ) -> NotificationId {
+        let text = bounded(text);
+        let source = if source.is_empty() { DEFAULT_SOURCE } else { source };
+        let silenced = self.silenced;
         self.next_id += 1;
         let id = NotificationId(self.next_id);
         self.entries.push_back(Notification {
@@ -632,6 +647,59 @@ pub fn adopt_panel_toasts(world: &mut World) {
         }
     }
     observe_launch_code_reload(world);
+    observe_code_reload(world);
+    crate::screenshot::sync_notifications(world);
+}
+
+/// Posts one `Info` or `Error` notification (source `"hot_reload"`) whenever an in-editor
+/// game-code hot-reload finishes or fails. Tracked by `CodeReloadStatus::report_serial` so
+/// each outcome posts strictly once.
+pub fn observe_code_reload(world: &mut World) {
+    // Read the serial first. Copying `CodeReloadStatus` every editor frame would clone the
+    // finished error or toast string for the rest of the session.
+    let serial = world
+        .get_resource::<crate::code_reload::CodeReloadStatus>()
+        .map(|status| status.report_serial);
+    let Some(serial) = serial else {
+        return;
+    };
+    if serial == 0 {
+        return;
+    }
+    let already_seen = world
+        .get_resource::<Notifications>()
+        .is_some_and(|center| center.code_reload_seen == Some(serial));
+    if already_seen {
+        return;
+    }
+    let Some(state) = world
+        .get_resource::<crate::code_reload::CodeReloadStatus>()
+        .and_then(|status| status.state.clone())
+    else {
+        return;
+    };
+    let (level, text) = match state {
+        crate::hot_reload::CompileState::Reloaded(toast) => {
+            let text = if toast.trim().is_empty() {
+                "Game code reloaded".to_string()
+            } else {
+                toast
+            };
+            (NotificationLevel::Info, text)
+        }
+        crate::hot_reload::CompileState::Error(err) => {
+            let text = if err.trim().is_empty() {
+                "Game code reload failed".to_string()
+            } else {
+                err
+            };
+            (NotificationLevel::Error, text)
+        }
+        crate::hot_reload::CompileState::Idle | crate::hot_reload::CompileState::Compiling(_) => return,
+    };
+    let mut center = world.get_resource_or_insert_with(Notifications::default);
+    center.code_reload_seen = Some(serial);
+    center.post(level, "hot_reload", &text);
 }
 
 /// Posts one `Info` or `Error` notification (source `"launch"`) whenever a launched-game code
@@ -705,6 +773,7 @@ pub fn observe_launch_code_reload(world: &mut World) {
 /// bottom right above the status bar (`status_bar_height` points tall).
 #[tracing::instrument(skip_all)]
 pub fn frame_ui(ctx: &egui::Context, world: &mut World, status_bar_height: f32) {
+    suggestion_actions(world);
     let frame = ctx.cumulative_frame_nr();
     let first = world
         .get_resource_or_insert_with(Notifications::default)
@@ -726,12 +795,17 @@ enum RowClick {
 }
 
 fn toast_stack(ctx: &egui::Context, world: &mut World, status_bar_height: f32) {
+    let seat_off = regia_agent::seat::current(world) == regia_agent::seat::Seat::Off;
     let toasts: Vec<Notification> = world
         .resource::<Notifications>()
         .visible_toasts()
+        .filter(|n| {
+            !seat_off || !matches!(n.source.as_str(), "agent" | "agent-suggestion" | "agent_sessions")
+        })
         .cloned()
         .collect();
-    if toasts.is_empty() {
+    // A recording shows no toasts; the history window still lists them.
+    if toasts.is_empty() || crate::clean_capture::is_on(world) {
         world.resource_mut::<Notifications>().set_hovered(None);
         return;
     }
@@ -744,7 +818,12 @@ fn toast_stack(ctx: &egui::Context, world: &mut World, status_bar_height: f32) {
             egui::Align2::RIGHT_BOTTOM,
             egui::vec2(-margin, -(status_bar_height + margin)),
         )
-        .order(egui::Order::Foreground)
+        // Under the dialogs' veil while one is open (ADR-16010), over the dock otherwise.
+        .order(if crate::dialog_stack::any_open(world) {
+            egui::Order::Middle
+        } else {
+            egui::Order::Foreground
+        })
         .show(ctx, |ui| {
             ui.set_max_width(ui.spacing().tooltip_width);
             // Newest at the bottom, nearest the status bar.
@@ -802,7 +881,14 @@ fn toast_body(ui: &mut egui::Ui, n: &Notification, tokens: &crate::theme::ThemeT
     }
     ui.horizontal_wrapped(|ui| {
         for action in &n.actions {
-            if parity::action_button_text(ui, &parity::NOTIFY_ACTION, action.label.as_str()).clicked() {
+            let control = if n.source == "agent-seat" && action.id.starts_with("disconnect:") {
+                &parity::SEAT_DISCONNECT
+            } else if n.source == "agent-seat" && action.id.starts_with("allow:") {
+                &parity::SEAT_ALLOW
+            } else {
+                &parity::NOTIFY_ACTION
+            };
+            if parity::action_button_text(ui, control, action.label.as_str()).clicked() {
                 click = Some(RowClick::Action(n.id, action.id.clone()));
             }
         }
@@ -858,7 +944,15 @@ fn history_window(ctx: &egui::Context, world: &mut World) {
     let mut silenced = world.resource::<Notifications>().silenced();
     let mut clear = false;
     let mut click = None;
-    let rows: Vec<Notification> = world.resource::<Notifications>().history().cloned().collect();
+    let seat_off = regia_agent::seat::current(world) == regia_agent::seat::Seat::Off;
+    let rows: Vec<Notification> = world
+        .resource::<Notifications>()
+        .history()
+        .filter(|n| {
+            !seat_off || !matches!(n.source.as_str(), "agent" | "agent-suggestion" | "agent_sessions")
+        })
+        .cloned()
+        .collect();
     egui::Window::new(tr!("ed-notifications-history-title", "Notifications"))
         .id(egui::Id::new("regia_editor::notification-history"))
         .open(&mut open)
@@ -914,7 +1008,14 @@ fn history_row(ui: &mut egui::Ui, n: &Notification, tokens: &crate::theme::Theme
             ));
         }
         for action in &n.actions {
-            if parity::action_button_text(ui, &parity::NOTIFY_ACTION, action.label.as_str()).clicked() {
+            let control = if n.source == "agent-seat" && action.id.starts_with("disconnect:") {
+                &parity::SEAT_DISCONNECT
+            } else if n.source == "agent-seat" && action.id.starts_with("allow:") {
+                &parity::SEAT_ALLOW
+            } else {
+                &parity::NOTIFY_ACTION
+            };
+            if parity::action_button_text(ui, control, action.label.as_str()).clicked() {
                 click = Some(RowClick::Action(n.id, action.id.clone()));
             }
         }
@@ -1020,13 +1121,75 @@ fn list_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
+#[derive(Clone)]
+enum SuggestionTarget {
+    Open(regia_agent::open_in_editor::OpenTarget),
+    Panel(crate::shell::Panel),
+}
+
+impl SuggestionTarget {
+    fn parse(world: &World, value: &Value) -> Result<Self, RpcError> {
+        if let Some(panel) = value.get("panel") {
+            if ["entity", "asset", "file"]
+                .iter()
+                .any(|key| value.get(key).is_some())
+            {
+                return Err(RpcError::invalid_params("Show me needs one target"));
+            }
+            return panel
+                .as_str()
+                .and_then(crate::shell::Panel::from_id)
+                .map(Self::Panel)
+                .ok_or_else(|| RpcError::invalid_params("Unknown Show me panel"));
+        }
+        regia_agent::open_in_editor::parse_target(world, value).map(Self::Open)
+    }
+}
+
+#[derive(Resource, Default)]
+struct SuggestionTargets(std::collections::BTreeMap<u64, SuggestionTarget>);
+
+/// Opens a suggestion target after the maker selects its Show me action.
+pub(crate) fn suggestion_actions(world: &mut World) {
+    let actions = world
+        .get_resource_mut::<Notifications>()
+        .map(|mut n| n.take_triggered("agent-suggestion"))
+        .unwrap_or_default();
+    for action in actions {
+        if action.action == "show_me" {
+            let target = world
+                .get_resource::<SuggestionTargets>()
+                .and_then(|t| t.0.get(&action.notification.0))
+                .cloned();
+            match target {
+                Some(SuggestionTarget::Open(target)) => {
+                    let _ = crate::agent_changes::open_target(world, &target, false);
+                }
+                Some(SuggestionTarget::Panel(panel)) => {
+                    let command = format!("{}{}", crate::command_palette::OPEN_PANEL_PREFIX, panel.id());
+                    let _ = crate::command_palette::run(world, &command);
+                }
+                None => {}
+            }
+        }
+    }
+}
+
 /// `editor.notifications_post`.
 fn post_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let text = opt_str(params, "text")?
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| RpcError::invalid_params("`text` is required and not empty"))?;
+    let target = params
+        .get("show_me")
+        .map(|value| SuggestionTarget::parse(world, value))
+        .transpose()?;
     let level = opt_level(params)?.unwrap_or_default();
-    let source = opt_str(params, "source")?.unwrap_or("agent");
+    let source = if target.is_some() || world.contains_resource::<regia_agent::seat::AssistantContext>() {
+        "agent-suggestion"
+    } else {
+        opt_str(params, "source")?.unwrap_or("agent")
+    };
     let progress = crate::data_panels::opt_f32(params, "progress")?;
     let mut center = world.get_resource_or_insert_with(Notifications::default);
     let id = center.post(level, source, text);
@@ -1034,6 +1197,13 @@ fn post_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         center.set_progress(id, progress);
     }
     let count = center.get(id).map_or(1, |n| n.count);
+    if let Some(target) = target {
+        center.add_action(id, "show_me", "Show me");
+        let live: std::collections::BTreeSet<_> = center.history().map(|n| n.id.0).collect();
+        let mut targets = world.get_resource_or_insert_with::<SuggestionTargets>(Default::default);
+        targets.0.retain(|id, _| live.contains(id));
+        targets.0.insert(id.0, target);
+    }
     Ok(json!({ "id": id.0, "count": count }))
 }
 
@@ -1109,6 +1279,17 @@ fn action_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let id = required_id(params)?;
     let action =
         opt_str(params, "action")?.ok_or_else(|| RpcError::invalid_params("`action` is required"))?;
+    if world.contains_resource::<regia_agent::seat::AssistantContext>()
+        && world
+            .get_resource::<Notifications>()
+            .and_then(|n| n.get(id))
+            .is_some_and(|n| n.source == "agent-seat")
+    {
+        return Err(regia_agent::seat::error(
+            "seat_owner_only",
+            "The maker controls connected clients",
+        ));
+    }
     let mut center = world.get_resource_or_insert_with(Notifications::default);
     if center.get(id).is_none() {
         return Err(not_found(id.0));
@@ -1189,6 +1370,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "string",
                         required: true,
                         description: "The message.",
+                    },
+                    ParamSchema {
+                        name: "show_me",
+                        kind: "object",
+                        required: false,
+                        description: "Optional Show me target: panel id, entity, asset, or file with line.",
                     },
                     LEVEL_PARAM,
                     ParamSchema {
@@ -1654,5 +1841,370 @@ mod tests {
         let texts = draw(&mut world, egui::RawInput::default(), &ctx);
         assert!(!texts.iter().any(|t| t == "Shader failed"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Notifications: 1"), "{texts:?}");
+    }
+
+    #[test]
+    fn kib_editor_notification_services_screenshot_routes_to_center_without_own_toast() {
+        let dir = regia_test_utils::unique_temp_dir("kib-notify-screenshot");
+        let mut world = World::new();
+        world.insert_resource(crate::screenshot::ScreenshotDialog {
+            open: false,
+            toast: Some(("Saved shot-0001.png (64 x 64)".to_string(), Some(dir.clone()))),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::screenshot::window(ui.ctx(), &mut world);
+            });
+            output.textures_delta.clear();
+            texts.clear();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(t) = &clipped.shape {
+                    texts.push(t.galley.text().to_string());
+                }
+            }
+        }
+        assert!(
+            !texts.iter().any(|t| t.contains("Saved shot-0001.png")),
+            "screenshot::window must not draw its own toast area: {texts:?}"
+        );
+        adopt_panel_toasts(&mut world);
+        adopt_panel_toasts(&mut world);
+        let success_id = {
+            let center = world.resource::<Notifications>();
+            let latest = center
+                .latest("screenshot")
+                .expect("screenshot message must route to Notifications");
+            assert_eq!(latest.level, NotificationLevel::Info);
+            assert_eq!(
+                latest.count, 1,
+                "repeated frames must not duplicate notifications"
+            );
+            assert!(
+                latest.actions.iter().any(|a| a.id == "open_folder"),
+                "screenshot toast should carry open_folder action"
+            );
+            latest.id
+        };
+
+        // Failure routes as Error without open_folder action, and no duplicates on extra frames.
+        world.resource_mut::<crate::screenshot::ScreenshotDialog>().toast =
+            Some(("Screenshot failed: no project".to_string(), None));
+        adopt_panel_toasts(&mut world);
+        adopt_panel_toasts(&mut world);
+        let failure_id = {
+            let center = world.resource::<Notifications>();
+            let latest = center.latest("screenshot").expect("failure notification");
+            assert_eq!(latest.level, NotificationLevel::Error);
+            assert_eq!(latest.count, 1);
+            assert!(latest.actions.is_empty());
+            latest.id
+        };
+
+        // Render notification center UI and check AccessKit + expiry behavior.
+        let mut a11y_labels = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::Panel::bottom("status").show(ui, |ui| status_button(ui, &mut world));
+                frame_ui(ui.ctx(), &mut world, 24.0);
+            });
+            out.textures_delta.clear();
+            if let Some(tree) = out.platform_output.accesskit_update {
+                a11y_labels = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().map(str::to_string))
+                    .collect();
+            }
+        }
+        assert!(
+            a11y_labels.iter().any(|l| l.contains("Notifications: 2")),
+            "status button must expose unread count accessibly: {a11y_labels:?}"
+        );
+
+        // Info expires after >4 s while Error stays visible until >10 s; both remain in history.
+        {
+            let mut center = world.resource_mut::<Notifications>();
+            for _ in 0..20 {
+                center.tick(0.25);
+            }
+            assert!(!center.get(success_id).is_some_and(Notification::toast));
+            assert!(center.get(failure_id).is_some_and(Notification::toast));
+        }
+
+        // `editor.screenshot { close: true }` dismisses the active screenshot toast too.
+        let (_, handler) = crate::agent_ext::all_methods()
+            .into_iter()
+            .find(|(m, _)| m.name == "editor.screenshot")
+            .expect("editor.screenshot registered");
+        let closed = handler(&mut world, &json!({ "close": true })).expect("close");
+        assert_eq!(closed["closed"], true);
+        assert!(
+            !world
+                .resource::<Notifications>()
+                .get(failure_id)
+                .is_some_and(Notification::toast),
+            "editor.screenshot close:true must dismiss active screenshot notification"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kib_editor_notification_services_xr_settings_routes_to_center_without_inline_toast() {
+        let root = regia_test_utils::unique_temp_dir("kib-notify-xr");
+        std::fs::create_dir_all(root.join("config")).expect("config dir");
+        std::fs::write(
+            root.join(regia_xr::XR_CONFIG_PATH),
+            "(format_version: 1, bad_field: true)",
+        )
+        .expect("write broken xr.ron");
+        let mut world = World::new();
+        let mut state = crate::xr_settings::XrSettings::default();
+        let ctx = egui::Context::default();
+        for frame_idx in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::xr_settings::xr_settings_section(ui, &mut state, &root);
+            });
+            output.textures_delta.clear();
+            let drawn: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !drawn.iter().any(|t| t.contains("bad_field")),
+                "xr_settings_section must not draw load error inline: {drawn:?}"
+            );
+            let note = state.take_notification();
+            if frame_idx == 0 {
+                let (level, text) = note.expect("broken xr.ron must emit one error notification");
+                assert_eq!(level, NotificationLevel::Error);
+                assert!(text.contains("bad_field"), "{text}");
+                post(&mut world, level, "xr_settings", &text);
+            } else {
+                assert!(note.is_none(), "second frame must not duplicate load error");
+            }
+        }
+        let _ = std::fs::remove_file(root.join(regia_xr::XR_CONFIG_PATH));
+        state.load(&root).expect("load defaults");
+        state.save(&root).expect("save xr.ron");
+        let (level, text) = state
+            .take_notification()
+            .expect("save must emit info notification");
+        assert_eq!(level, NotificationLevel::Info);
+        assert_eq!(text, "saved config/xr.ron");
+        assert!(
+            state.take_notification().is_none(),
+            "take_notification must drain without duplicates"
+        );
+        post(&mut world, level, "xr_settings", &text);
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::xr_settings::xr_settings_section(ui, &mut state, &root);
+        });
+        output.textures_delta.clear();
+        let drawn: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !drawn.iter().any(|t| t.contains("saved config/xr.ron")),
+            "xr_settings_section must not draw save toast inline: {drawn:?}"
+        );
+        assert_eq!(world.resource::<Notifications>().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xr_settings_load_recovers_when_the_broken_file_is_removed() {
+        let root = regia_test_utils::unique_temp_dir("kib-notify-xr-retry");
+        std::fs::create_dir_all(root.join("config")).expect("config dir");
+        std::fs::write(
+            root.join(regia_xr::XR_CONFIG_PATH),
+            "(format_version: 1, bad_field: true)",
+        )
+        .expect("write broken xr.ron");
+        let mut state = crate::xr_settings::XrSettings::default();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::xr_settings::xr_settings_section(ui, &mut state, &root);
+        });
+        output.textures_delta.clear();
+        let (level, text) = state.take_notification().expect("broken xr.ron must notify once");
+        assert_eq!(level, NotificationLevel::Error);
+        assert!(text.contains("bad_field"), "{text}");
+        assert!(state.config().is_none(), "a parse error leaves the page unloaded");
+
+        std::fs::remove_file(root.join(regia_xr::XR_CONFIG_PATH)).expect("remove broken xr.ron");
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::xr_settings::xr_settings_section(ui, &mut state, &root);
+        });
+        output.textures_delta.clear();
+        assert!(
+            state.config().is_some(),
+            "an absent xr.ron is the default configuration and must load on the next draw"
+        );
+        assert!(
+            state.take_notification().is_none(),
+            "recovery must not post a second notification"
+        );
+        let drawn: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            drawn.iter().any(|t| t.contains("Backend")),
+            "the XR section must draw after the file recovers: {drawn:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kib_editor_notification_services_physics_matrix_error_routes_to_center_without_inline_error() {
+        let root = regia_test_utils::unique_temp_dir("kib-notify-physics");
+        std::fs::create_dir_all(root.join("config")).expect("config dir");
+        std::fs::write(root.join("config/physics.ron"), "(version: 99, layers: [])")
+            .expect("write broken physics.ron");
+        let ctx = egui::Context::default();
+        let mut undo = Vec::new();
+        let mut notes = Vec::new();
+        let mut world = World::new();
+        for frame_idx in 0..2 {
+            notes.clear();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::physics_matrix::matrix_section_with_notifications(ui, &root, &mut undo, &mut notes);
+            });
+            output.textures_delta.clear();
+            let drawn: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                drawn.is_empty(),
+                "physics_matrix::matrix_section must not draw error labels inline: {drawn:?}"
+            );
+            if frame_idx == 0 {
+                assert_eq!(notes.len(), 1, "broken physics.ron must emit one error");
+                assert_eq!(notes[0].0, NotificationLevel::Error);
+                post(&mut world, notes[0].0, "physics_matrix", &notes[0].1);
+            } else {
+                assert!(notes.is_empty(), "repeated frames must not duplicate load error");
+            }
+        }
+        assert_eq!(world.resource::<Notifications>().len(), 1);
+        assert_eq!(
+            world
+                .resource::<Notifications>()
+                .latest("physics_matrix")
+                .map(|n| n.level),
+            Some(NotificationLevel::Error)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kib_editor_notification_services_hot_reload_report_routes_to_center_without_duplicates() {
+        let mut world = World::new();
+        // Compiling state does not emit a premature report notification.
+        world.insert_resource(crate::code_reload::CodeReloadStatus {
+            game: Some("demo".to_string()),
+            state: Some(crate::hot_reload::CompileState::Compiling(1.2)),
+            report_serial: 0,
+        });
+        adopt_panel_toasts(&mut world);
+        assert!(world.resource::<Notifications>().latest("hot_reload").is_none());
+
+        world.insert_resource(crate::code_reload::CodeReloadStatus {
+            game: Some("demo".to_string()),
+            state: Some(crate::hot_reload::CompileState::Reloaded(
+                "Reloaded in 0.9 s (2 types)".to_string(),
+            )),
+            report_serial: 1,
+        });
+        adopt_panel_toasts(&mut world);
+        adopt_panel_toasts(&mut world);
+        let ok_id = {
+            let center = world.resource::<Notifications>();
+            let latest = center
+                .latest("hot_reload")
+                .expect("hot-reload success report must route to Notifications");
+            assert_eq!(latest.level, NotificationLevel::Info);
+            assert_eq!(latest.count, 1, "same report_serial must not duplicate");
+            assert!(latest.text.contains("Reloaded in 0.9 s"));
+            latest.id
+        };
+
+        world.insert_resource(crate::code_reload::CodeReloadStatus {
+            game: Some("demo".to_string()),
+            state: Some(crate::hot_reload::CompileState::Error(
+                "error[E0308]: mismatched types".to_string(),
+            )),
+            report_serial: 2,
+        });
+        adopt_panel_toasts(&mut world);
+        adopt_panel_toasts(&mut world);
+        let err_id = {
+            let center = world.resource::<Notifications>();
+            let err = center
+                .latest("hot_reload")
+                .expect("hot-reload error report must route to Notifications");
+            assert_eq!(err.level, NotificationLevel::Error);
+            assert_eq!(err.count, 1);
+            assert!(err.text.contains("E0308"));
+            assert_eq!(center.len(), 2);
+            err.id
+        };
+
+        // Expiry check: Info times out after >4 s while Error stays visible until >10 s.
+        let mut center = world.resource_mut::<Notifications>();
+        for _ in 0..20 {
+            center.tick(0.25);
+        }
+        assert!(!center.get(ok_id).is_some_and(Notification::toast));
+        assert!(center.get(err_id).is_some_and(Notification::toast));
+        for _ in 0..25 {
+            center.tick(0.25);
+        }
+        assert!(!center.get(err_id).is_some_and(Notification::toast));
+        assert_eq!(
+            center.len(),
+            2,
+            "expired hot-reload notifications stay in history"
+        );
+    }
+
+    #[test]
+    fn a_recording_shows_no_toast_and_keeps_the_history() {
+        let mut world = World::new();
+        let clean = crate::clean_capture::CleanCapture::default();
+        world.insert_resource(clean.clone());
+        post(&mut world, NotificationLevel::Error, "cook", "Cook failed");
+        let ctx = egui::Context::default();
+        draw(&mut world, egui::RawInput::default(), &ctx);
+        let texts = draw(&mut world, egui::RawInput::default(), &ctx);
+        assert!(texts.iter().any(|t| t == "Cook failed"), "{texts:?}");
+
+        clean.0.store(true, std::sync::atomic::Ordering::Release);
+        let texts = draw(&mut world, egui::RawInput::default(), &ctx);
+        assert!(!texts.iter().any(|t| t == "Cook failed"), "{texts:?}");
+        assert_eq!(world.resource::<Notifications>().len(), 1, "still in the history");
     }
 }

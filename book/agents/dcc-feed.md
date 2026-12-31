@@ -33,7 +33,7 @@ An absent section means off, with no migration. A non-loopback `tcp:` or `ws:` a
 protocol has no TLS: use an SSH tunnel or a VPN. `dcc_feed.listen` opens and closes the listeners at runtime.
 
 The server writes `.regia/dcc_feed/endpoint.json` (active transports) and `.regia/dcc_feed/token` (mode 0600; an owner-only DACL on Windows, ADR-5489), and listens on
-`.regia/dcc_feed/feed.sock` (mode 0600). The Unix socket needs no token: OS permissions are the check. A `.regia/dcc_feed` that is a symbolic link (or lies in a linked `.regia`) is refused before anything is created, chmodded or removed through it (ADR-5869). TCP and WebSocket need
+`.regia/dcc_feed/feed.sock` (mode 0600). The Unix socket needs no token: OS permissions are the check. A `.regia/dcc_feed` that is a symbolic link (or lies in a linked `.regia`) is refused before anything is created, chmodded or removed through it; a saved token that is a link, is no regular file or is over 256 bytes is replaced by a new one, and a `.regia/dcc_feed.toml` over 1 MiB counts as empty (ADR-5869). TCP and WebSocket need
 the token in `hello`. Authentication and approval are separate: an unknown client name waits in `pending` until
 `dcc_feed.accept`, so a process that read the token still cannot change the scene unseen. `remember: true` writes the name to
 `.regia/dcc_feed.toml`. Until its `hello` is accepted a session may send at most 64 KiB in one frame or message; a larger
@@ -63,7 +63,7 @@ The feed clock follows real time, so a paused game still shows edits. A replay s
 | `dcc_feed.accept` | Accepts a pending session; `remember` allow-lists the client |
 | `dcc_feed.disconnect` | Closes a session; `despawn` removes its entities. The kill switch: it always answers |
 | `dcc_feed.record` | `{ action: "start", path }` or `{ action: "stop" }`; one session at a time |
-| `dcc_feed.replay` | Replays a `.rfdrec` as a new session; progress in `status.replay` |
+| `dcc_feed.replay` | Replays a `.rfdrec` as a new session; progress in `status.replay`. Reads at most what one recording can hold (512 MiB of frames plus record headers, about 524 MiB) |
 | `dcc_feed.listen` | Opens or closes the listeners |
 | `dcc_feed.rotate_token` | Writes a new token; open sessions keep running |
 | `dcc_feed.bake` | Editor only: bakes items to `.glb`, answers a job id |
@@ -498,6 +498,8 @@ dcc_feed.status {}
 5. `dcc_feed.disconnect` when the client should drop. `despawn` true removes the feed entities too.
 
 <!-- /depth-2:method-reference -->
+
+The editor keeps at most 4096 pushed clips and 512 MiB of them. Above either limit the least recently pushed clip is dropped; the newest always stays.
 
 `regia dcc-feed send --animate` rejects a nonfinite or negative clip duration and more than 16,777,216 sample steps with `animation_samples_invalid` before its paced animation loop. The bound keeps every integer index exactly representable by the `f32` sampling clock. Split or trim an oversized clip; STEP tracks use the new key at an exact interior key time.
 

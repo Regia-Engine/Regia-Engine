@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Splat-mapped material layers for the terrain (spec 26 § 1): up to 8 layers selected by
 //! slope and altitude bands with soft height-blended transitions, per-layer roughness, tiling
-//! and an optional triplanar projection for cliffs, plus a wet/dry parameter.
+//! and an optional triplanar projection for cliffs, plus a wet/dry parameter, and (v6) optional
+//! aspect and curvature selections.
 //!
-//! Frozen RON format v5, documented in `docs/formats/terrain.md`. v2 adds optional per-layer
+//! Frozen RON format v6, documented in `docs/formats/terrain.md`. v2 adds optional per-layer
 //! texture slots (`albedo_texture`/`normal_texture`/`height_texture`) and the
 //! `detail_normal_strength` / `height_blend` knobs; v3 adds `orm_texture`; v4 adds the weather
 //! response (a per-layer `weather` block and the stack's `puddles`, spec 99 § 7.3); v5 adds the
-//! weather block's `porosity_from_orm` (the ORM map's blue channel as porosity, ADR-3367). Older files
-//! migrate step by step; the defaults render the previous look (flat albedo, procedural mottle,
-//! soft blending, the default weather response). The [`crate::material`] runtime resolves the
-//! texture slots into the GPU material.
+//! weather block's `porosity_from_orm` (the ORM map's blue channel as porosity, ADR-3367); v6 adds
+//! optional per-layer [`LayerDesc::aspect`] and [`LayerDesc::curvature`] filters (default off, so a
+//! migrated file renders the same). Older files migrate step by step; the defaults render the
+//! previous look (flat albedo, procedural mottle, soft blending, the default weather response).
+//! The [`crate::material`] runtime resolves the texture slots into the GPU material.
 
 use regia_core::version::{self, VersionStep};
 use serde::{Deserialize, Serialize};
@@ -26,9 +28,10 @@ pub const MAX_LAYERS: usize = 8;
 /// (glTF occlusion/roughness/metallic). v4 adds the weather response: a per-layer
 /// [`LayerDesc::weather`] block and the stack's [`TerrainLayers::puddles`] (spec 99 § 7.3).
 /// v5 adds [`LayerWeather::porosity_from_orm`] (ADR-3367): an ORM map's blue channel is read
-/// as porosity only on a layer that opts in. An older file migrates through every step; the
-/// defaults render the previous look.
-pub const TERRAIN_LAYERS_FORMAT_VERSION: u32 = 5;
+/// as porosity only on a layer that opts in. v6 adds optional per-layer [`LayerDesc::aspect`]
+/// and [`LayerDesc::curvature`] selections (default off). An older file migrates through every
+/// step; the defaults render the previous look.
+pub const TERRAIN_LAYERS_FORMAT_VERSION: u32 = 6;
 
 /// Default per-layer micro-normal detail strength (v1 look: none).
 const DEFAULT_DETAIL_NORMAL_STRENGTH: f32 = 0.0;
@@ -126,6 +129,13 @@ pub struct LayerDesc {
     /// porosity from the blended roughness, full snow cover.
     #[serde(default)]
     pub weather: Option<LayerWeather>,
+    /// Compass-aspect selection (v6). `None` leaves the layer unconstrained by the direction the
+    /// slope faces, so a pre-v6 file renders unchanged.
+    #[serde(default)]
+    pub aspect: Option<AspectFilter>,
+    /// Ridge/hollow curvature selection (v6). `None` leaves the layer unconstrained by curvature.
+    #[serde(default)]
+    pub curvature: Option<CurvatureFilter>,
 }
 
 /// How the weather changes one terrain layer (spec 99 § 7.3), v4. Every field has the default
@@ -223,6 +233,177 @@ fn default_height_blend() -> f32 {
     DEFAULT_HEIGHT_BLEND
 }
 
+/// Compass aspect of a slope from the *downhill* horizontal direction `(down_x, down_z)` (the way
+/// water runs, i.e. the negative of the height gradient `(∂h/∂x, ∂h/∂z)`), in degrees clockwise
+/// from +Z ("north"), wrapped into `[0, 360)`. A surface normal's horizontal component already
+/// points downhill, so callers may pass it directly (`normal.x`, `normal.z`). Flat ground has no
+/// downhill direction, so `atan2(0, 0) = 0` and the result is meaningless there; callers gate it
+/// on slope (see [`LayerDesc::weight_at`]).
+///
+/// The azimuth is the standard GIS aspect of the down-slope direction (Horn 1981 § "slope and
+/// aspect"; the `atan2` of the two finite differences), with +Z as north and +X as east.
+#[must_use]
+pub fn aspect_degrees(down_x: f32, down_z: f32) -> f32 {
+    let a = down_x.atan2(down_z).to_degrees();
+    if a < 0.0 { a + 360.0 } else { a }
+}
+
+/// Ridge/hollow curvature of a height `h` against the mean of its four neighbours at distance
+/// `radius_m`, squashed through `tanh(4 · Δ / radius_m)`: +1 on a ridge, -1 in a hollow, 0 on a
+/// plane or a constant slope (a constant slope's neighbours rise by the same amount the centre
+/// does, so their mean equals `h`). `radius_m <= 0` returns 0. This is the discrete Laplacian
+/// `h - mean(neighbours)` normalised by the neighbourhood radius, the "topographic position"
+/// curvature of Weiss 2001.
+#[must_use]
+pub fn curvature(h: f32, neighbour_mean: f32, radius_m: f32) -> f32 {
+    if radius_m <= 0.0 {
+        0.0
+    } else {
+        (4.0 * (h - neighbour_mean) / radius_m).tanh()
+    }
+}
+
+/// Soft membership of `value` in the inclusive band `[lo, hi]`, fading over `fade` units outside
+/// each edge, optionally inverted. `fade <= 0` is a hard edge. `lo <= hi`; a degenerate band
+/// still ramps. The ramp is the shared `smoothstep01` S-curve, so a layer's slope/altitude
+/// edges and these filters blend alike.
+#[must_use]
+pub fn soft_range(value: f32, lo: f32, hi: f32, fade: f32, invert: bool) -> f32 {
+    let inside = if value < lo {
+        let d = lo - value;
+        if fade > 0.0 {
+            1.0 - smoothstep01(d / fade)
+        } else {
+            0.0
+        }
+    } else if value > hi {
+        let d = value - hi;
+        if fade > 0.0 {
+            1.0 - smoothstep01(d / fade)
+        } else {
+            0.0
+        }
+    } else {
+        1.0
+    };
+    if invert { 1.0 - inside } else { inside }
+}
+
+/// Soft membership of a compass `aspect` (degrees, `[0, 360)`) in the range from `min_deg` to
+/// `max_deg` going clockwise, fading over `fade_deg` outside, optionally inverted. The range
+/// wraps past 360: `min_deg: 350, max_deg: 10` covers north (`0`) and excludes south (`180`).
+#[must_use]
+pub fn aspect_range_weight(aspect: f32, min_deg: f32, max_deg: f32, fade_deg: f32, invert: bool) -> f32 {
+    let lo = min_deg.rem_euclid(360.0);
+    let span = (max_deg - min_deg).rem_euclid(360.0).clamp(0.0, 360.0);
+    let along = (aspect - lo).rem_euclid(360.0);
+    let outside = if along > span {
+        (along - span).min(360.0 - along)
+    } else {
+        0.0
+    };
+    let shape = if outside <= 0.0 {
+        1.0
+    } else if fade_deg > 0.0 {
+        1.0 - smoothstep01(outside / fade_deg)
+    } else {
+        0.0
+    };
+    if invert { 1.0 - shape } else { shape }
+}
+
+/// An aspect selection's weight at a point, released to 1 as the ground flattens: flat ground
+/// faces no direction, so it never fails an aspect selection. `slope_radians` is the slope angle
+/// from up (0 = flat); below a small tilt the selection is ignored. Shared by the layer rule and
+/// the `density.aspect` procgen node.
+#[must_use]
+pub fn aspect_band_weight(
+    aspect: f32,
+    slope_radians: f32,
+    min_deg: f32,
+    max_deg: f32,
+    fade_deg: f32,
+    invert: bool,
+) -> f32 {
+    let tilt = smoothstep01((slope_radians - 0.005) / 0.04);
+    if tilt <= 0.0 {
+        return 1.0;
+    }
+    let base = aspect_range_weight(aspect, min_deg, max_deg, fade_deg, invert);
+    1.0 + (base - 1.0) * tilt
+}
+
+/// A layer's compass-aspect selection (v6): the slope faces within a soft-edged compass range.
+/// `None` (the default, and every layer before v6) leaves the layer unconstrained by aspect, so a
+/// migrated file renders exactly as it did.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AspectFilter {
+    /// Range start, degrees clockwise from +Z (north), in `[0, 360)`.
+    pub min_deg: f32,
+    /// Range end, degrees, in `[0, 360)`; below `min_deg` means the range wraps past 360.
+    pub max_deg: f32,
+    /// Soft-edge width outside the range, degrees (0 = hard edge).
+    pub fade_deg: f32,
+    /// Select everything *outside* the range instead (a warm slope: the range is the excluded arc).
+    pub invert: bool,
+}
+
+/// A layer's ridge/hollow curvature selection (v6): the ground is within a soft-edged band of
+/// [`curvature`] values, measured over `radius_m`. `None` leaves the layer unconstrained.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CurvatureFilter {
+    /// Neighbourhood radius in metres over which curvature is measured (`N` in the formula).
+    pub radius_m: f32,
+    /// Curvature band start, in `-1 (hollow) ..= 1 (ridge)`.
+    pub min: f32,
+    /// Curvature band end, in `-1 ..= 1`; `min <= max`.
+    pub max: f32,
+    /// Soft-edge width outside the band, in curvature units (0 = hard edge).
+    pub fade: f32,
+    /// Select everything outside the band instead.
+    pub invert: bool,
+}
+
+impl AspectFilter {
+    /// Every field finite and in range: both ends in `[0, 360)`, `fade_deg >= 0`.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        (0.0..360.0).contains(&self.min_deg)
+            && (0.0..360.0).contains(&self.max_deg)
+            && self.fade_deg.is_finite()
+            && self.fade_deg >= 0.0
+    }
+}
+
+impl CurvatureFilter {
+    /// Every field finite and in range: `radius_m > 0`, `-1 <= min <= max <= 1`, `fade >= 0`.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.radius_m.is_finite()
+            && self.radius_m > 0.0
+            && (-1.0..=1.0).contains(&self.min)
+            && (-1.0..=1.0).contains(&self.max)
+            && self.min <= self.max
+            && self.fade.is_finite()
+            && self.fade >= 0.0
+    }
+}
+
+/// The derived inputs a layer rule reads at one terrain point. Aspect and curvature need more
+/// than the slope magnitude and altitude the band fields read, so full evaluation takes this
+/// struct; [`LayerDesc::weight`] (slope/altitude only) keeps working where those are unknown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerSample {
+    /// Slope angle from up, radians (0 = flat).
+    pub slope_radians: f32,
+    /// Altitude, metres.
+    pub altitude: f32,
+    /// Compass direction the slope faces (downhill), degrees clockwise from +Z, `[0, 360)`.
+    pub aspect_degrees: f32,
+    /// Ridge/hollow curvature in `-1 (hollow) ..= 1 (ridge)`.
+    pub curvature: f32,
+}
+
 impl LayerDesc {
     /// A grass-like default layer.
     pub fn ground() -> Self {
@@ -244,6 +425,8 @@ impl LayerDesc {
             detail_normal_strength: DEFAULT_DETAIL_NORMAL_STRENGTH,
             height_blend: DEFAULT_HEIGHT_BLEND,
             weather: None,
+            aspect: None,
+            curvature: None,
         }
     }
 
@@ -306,11 +489,39 @@ impl LayerDesc {
             };
             return Err(bad(field, value));
         }
+        if let Some(a) = &self.aspect {
+            if !(0.0..360.0).contains(&a.min_deg) {
+                return Err(bad("aspect.min_deg", a.min_deg));
+            }
+            if !(0.0..360.0).contains(&a.max_deg) {
+                return Err(bad("aspect.max_deg", a.max_deg));
+            }
+            if !a.fade_deg.is_finite() || a.fade_deg < 0.0 {
+                return Err(bad("aspect.fade_deg", a.fade_deg));
+            }
+        }
+        if let Some(c) = &self.curvature {
+            if !c.radius_m.is_finite() || c.radius_m <= 0.0 {
+                return Err(bad("curvature.radius_m", c.radius_m));
+            }
+            if !(-1.0..=1.0).contains(&c.min) {
+                return Err(bad("curvature.min", c.min));
+            }
+            if !(-1.0..=1.0).contains(&c.max) {
+                return Err(bad("curvature.max", c.max));
+            }
+            if c.max < c.min {
+                return Err(bad("curvature.max", c.max));
+            }
+            if !c.fade.is_finite() || c.fade < 0.0 {
+                return Err(bad("curvature.fade", c.fade));
+            }
+        }
         Ok(())
     }
 
     /// Splat weight of this layer at a slope/altitude point, `0..=1`. This is the CPU mirror
-    /// of the photoreal WGSL evaluation (`slope_band`): a slope range starting at 0 keeps full
+    /// of the photoreal WGSL evaluation (`layer_weight`): a slope range starting at 0 keeps full
     /// weight on flat ground. Without the map's altitude range the altitude edges are plain
     /// ramps; see [`LayerDesc::weight_in`].
     pub fn weight(&self, slope_radians: f32, altitude: f32) -> f32 {
@@ -321,16 +532,34 @@ impl LayerDesc {
     /// band that reaches the lowest or highest ground keeps full weight there (the WGSL
     /// `altitude_band`), so crests do not fall through to the fallback layer.
     pub fn weight_in(&self, slope_radians: f32, altitude: f32, altitude_range: Option<[f32; 2]>) -> f32 {
+        // Aspect and curvature are unknown at a slope/altitude point: a sample with aspect 0 and
+        // curvature 0 reads the filters as absent (both `None` on a pre-v6 layer), so the result
+        // is the pre-v6 weight.
+        self.weight_at(
+            &LayerSample {
+                slope_radians,
+                altitude,
+                aspect_degrees: 0.0,
+                curvature: 0.0,
+            },
+            altitude_range,
+        )
+    }
+
+    /// [`LayerDesc::weight_in`] with the full terrain inputs: the [`LayerDesc::aspect`] and
+    /// [`LayerDesc::curvature`] filters apply where set. A layer without them gives the same
+    /// weight as [`LayerDesc::weight_in`], so a migrated file's look is unchanged.
+    pub fn weight_at(&self, sample: &LayerSample, altitude_range: Option<[f32; 2]>) -> f32 {
         let slope = if self.slope_min > 0.0 {
             band(
-                slope_radians,
+                sample.slope_radians,
                 self.slope_min,
                 self.slope_max,
                 self.blend_sharpness,
             )
         } else {
             let (_, upper) = band_halves(
-                slope_radians,
+                sample.slope_radians,
                 self.slope_min,
                 self.slope_max,
                 self.blend_sharpness,
@@ -338,7 +567,7 @@ impl LayerDesc {
             upper
         };
         let (mut lower, mut upper) = band_halves(
-            altitude,
+            sample.altitude,
             self.altitude_min,
             self.altitude_max,
             self.blend_sharpness,
@@ -351,7 +580,35 @@ impl LayerDesc {
                 upper = 1.0;
             }
         }
-        slope * lower * upper
+        slope
+            * lower
+            * upper
+            * self.aspect_weight(sample.aspect_degrees, sample.slope_radians)
+            * self.curvature_weight(sample.curvature)
+    }
+
+    /// The aspect filter's weight at a point, releasing to 1 as the ground flattens (flat ground
+    /// faces no direction, so it never fails an aspect selection).
+    fn aspect_weight(&self, aspect_degrees: f32, slope_radians: f32) -> f32 {
+        let Some(f) = &self.aspect else {
+            return 1.0;
+        };
+        aspect_band_weight(
+            aspect_degrees,
+            slope_radians,
+            f.min_deg,
+            f.max_deg,
+            f.fade_deg,
+            f.invert,
+        )
+    }
+
+    /// The curvature filter's weight at a point.
+    fn curvature_weight(&self, curvature: f32) -> f32 {
+        let Some(f) = &self.curvature else {
+            return 1.0;
+        };
+        soft_range(curvature, f.min, f.max, f.fade, f.invert)
     }
 }
 
@@ -375,6 +632,23 @@ pub fn band(value: f32, lo: f32, hi: f32, sharpness: f32) -> f32 {
 fn smoothstep01(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Normalises raw layer weights to sum to 1, falling back to layer 0 everywhere when every
+/// weight vanishes (the WGSL colour path's `covered` fallback).
+fn normalize_weights(mut weights: Vec<f32>) -> Vec<f32> {
+    let total: f32 = weights.iter().sum();
+    if total <= 0.0 {
+        weights.fill(0.0);
+        if let Some(first) = weights.first_mut() {
+            *first = 1.0;
+        }
+    } else {
+        for w in &mut weights {
+            *w /= total;
+        }
+    }
+    weights
 }
 
 /// A terrain's material layer stack (`.terrain.layers.ron`, format v4).
@@ -534,23 +808,59 @@ impl TerrainLayers {
         altitude: f32,
         altitude_range: Option<[f32; 2]>,
     ) -> Vec<f32> {
-        let mut weights: Vec<f32> = self
+        self.weights_at(
+            &LayerSample {
+                slope_radians,
+                altitude,
+                aspect_degrees: 0.0,
+                curvature: 0.0,
+            },
+            altitude_range,
+        )
+    }
+
+    /// [`TerrainLayers::weights_in`] with the full terrain inputs: the [`LayerDesc::aspect`] and
+    /// [`LayerDesc::curvature`] filters apply where set. A stack whose layers set neither gives
+    /// the same weights as [`TerrainLayers::weights_in`].
+    pub fn weights_at(&self, sample: &LayerSample, altitude_range: Option<[f32; 2]>) -> Vec<f32> {
+        let weights: Vec<f32> = self
             .layers
             .iter()
-            .map(|l| l.weight_in(slope_radians, altitude, altitude_range))
+            .map(|l| l.weight_at(sample, altitude_range))
             .collect();
-        let total: f32 = weights.iter().sum();
-        if total <= 0.0 {
-            weights.fill(0.0);
-            if let Some(first) = weights.first_mut() {
-                *first = 1.0;
-            }
-        } else {
-            for w in &mut weights {
-                *w /= total;
-            }
-        }
-        weights
+        normalize_weights(weights)
+    }
+
+    /// [`TerrainLayers::weights_at`] with each layer's curvature measured at *its own*
+    /// [`CurvatureFilter::radius_m`], which differs per layer: `curvature_at` maps a radius in
+    /// metres to the ground's ridge/hollow curvature there. Callers that know the heightfield
+    /// (the reference albedo bake) use this so the CPU weights agree with the GPU path, which
+    /// also samples each layer at its own radius.
+    pub fn weights_full(
+        &self,
+        slope_radians: f32,
+        altitude: f32,
+        aspect_degrees: f32,
+        curvature_at: impl Fn(f32) -> f32,
+        altitude_range: Option<[f32; 2]>,
+    ) -> Vec<f32> {
+        let weights: Vec<f32> = self
+            .layers
+            .iter()
+            .map(|l| {
+                let curvature = l.curvature.as_ref().map_or(0.0, |c| curvature_at(c.radius_m));
+                l.weight_at(
+                    &LayerSample {
+                        slope_radians,
+                        altitude,
+                        aspect_degrees,
+                        curvature,
+                    },
+                    altitude_range,
+                )
+            })
+            .collect();
+        normalize_weights(weights)
     }
 
     /// [`TerrainLayers::weights`] with painted weights layered on top (the brush "paint layer"
@@ -649,6 +959,19 @@ pub fn builtin_migrations() -> &'static [VersionStep<TerrainLayers>] {
                 Ok(())
             },
         },
+        VersionStep {
+            from: 5,
+            to: 6,
+            // v6 adds optional aspect and curvature filters (default off): a v5 file's layers are
+            // unconstrained by either, so the version changes and nothing else.
+            migrate: |layers| {
+                for layer in &mut layers.layers {
+                    layer.aspect = None;
+                    layer.curvature = None;
+                }
+                Ok(())
+            },
+        },
     ]
 }
 
@@ -661,12 +984,14 @@ pub fn terrain_layers_migration_sources() -> Vec<u32> {
 /// The serde field-list fingerprint of the `.terrain.layers.ron` format (hashed by
 /// `cargo xtask check-formats`).
 ///
-/// The root struct *and* its nested layer and weather structs are listed.
+/// The root struct *and* its nested layer, weather, aspect and curvature structs are listed.
 pub fn terrain_layers_schema_fingerprint() -> String {
     regia_core::schema::join_field_lists(&[
         regia_core::schema::serde_field_names::<TerrainLayers>(),
         regia_core::schema::serde_field_names::<LayerDesc>(),
         regia_core::schema::serde_field_names::<LayerWeather>(),
+        regia_core::schema::serde_field_names::<AspectFilter>(),
+        regia_core::schema::serde_field_names::<CurvatureFilter>(),
     ])
 }
 
@@ -771,6 +1096,111 @@ mod tests {
         }
     }
 
+    /// Grass on gentle ground and triplanar rock on steep ground, with slope bands that overlap
+    /// by `overlap` radians around 0.45 rad and every altitude open.
+    fn grass_rock_stack(overlap: f32) -> TerrainLayers {
+        let edge = 0.45;
+        TerrainLayers {
+            layers: vec![
+                LayerDesc {
+                    name: "grass".into(),
+                    slope_min: 0.0,
+                    slope_max: edge + 0.5 * overlap,
+                    altitude_min: -1000.0,
+                    altitude_max: 1000.0,
+                    blend_sharpness: 0.15,
+                    ..LayerDesc::ground()
+                },
+                LayerDesc {
+                    name: "rock".into(),
+                    slope_min: edge - 0.5 * overlap,
+                    slope_max: 1.6,
+                    altitude_min: -1000.0,
+                    altitude_max: 1000.0,
+                    blend_sharpness: 0.15,
+                    triplanar: true,
+                    ..LayerDesc::ground()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Normalised weights over slopes `0..=π/2` in `step` radians at altitude 10: the slopes and,
+    /// per slope, every layer's weight.
+    fn slope_sweep(stack: &TerrainLayers, step: f32) -> Vec<(f32, Vec<f32>)> {
+        let count = (std::f32::consts::FRAC_PI_2 / step) as usize;
+        (0..=count)
+            .map(|i| {
+                let slope = i as f32 * step;
+                (slope, stack.weights(slope, 10.0))
+            })
+            .collect()
+    }
+
+    /// The largest change of any layer's weight between neighbouring samples of a sweep.
+    fn largest_step(sweep: &[(f32, Vec<f32>)]) -> f32 {
+        sweep
+            .windows(2)
+            .flat_map(|pair| pair[0].1.iter().zip(&pair[1].1).map(|(a, b)| (a - b).abs()))
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn overlapping_slope_bands_blend_grass_into_rock_without_a_step() {
+        let step = 1e-4;
+        let sweep = slope_sweep(&grass_rock_stack(0.2), step);
+        for (slope, weights) in &sweep {
+            let total: f32 = weights.iter().sum();
+            assert!(
+                (total - 1.0).abs() < 1e-5,
+                "slope {slope}: weights sum to {total}"
+            );
+        }
+        // Each band edge is a smoothstep over `blend_sharpness` radians (steepest 1.5 / 0.15 =
+        // 10 per radian); the normalised pair stays within a small multiple of that.
+        let worst = largest_step(&sweep);
+        assert!(
+            worst < 30.0 * step,
+            "a weight moved {worst} between slopes {step} rad apart"
+        );
+        // The rock weight rises monotonically and the 10–90 % transition spans several degrees.
+        let rock: Vec<(f32, f32)> = sweep.iter().map(|(s, w)| (*s, w[1])).collect();
+        assert!(rock.windows(2).all(|p| p[1].1 + 1e-6 >= p[0].1));
+        let at = |level: f32| rock.iter().find(|(_, w)| *w >= level).map(|(s, _)| *s);
+        let (lo, hi) = (
+            at(0.1).expect("rock reaches 10 %"),
+            at(0.9).expect("rock reaches 90 %"),
+        );
+        assert!(hi - lo > 0.05, "grass to rock in {} rad ({lo}..{hi})", hi - lo);
+        assert!(
+            lo > 0.3 && hi < 0.6,
+            "the transition sits on the authored overlap ({lo}..{hi})"
+        );
+    }
+
+    #[test]
+    fn a_slope_gap_between_bands_draws_a_hard_line_on_the_base_layer() {
+        // Bands that leave a gap: inside it no layer covers the ground, the stack falls back to
+        // layer 0, and where the next band starts its normalised weight is 1 at once. This is the
+        // hard, iso-slope boundary the continuity check above must catch.
+        let sweep = slope_sweep(&grass_rock_stack(-0.1), 1e-4);
+        let worst = largest_step(&sweep);
+        assert!(
+            worst > 0.9,
+            "the gap's edge jumps a whole layer, measured {worst}"
+        );
+        let jump = sweep
+            .windows(2)
+            .find(|p| (p[1].1[1] - p[0].1[1]).abs() > 0.5)
+            .map(|p| p[1].0)
+            .expect("one jump");
+        assert!(
+            (jump - 0.5).abs() < 1e-3,
+            "the jump sits where rock starts: {jump}"
+        );
+    }
+
     #[test]
     fn ron_round_trip() {
         let stack = three_layer_stack();
@@ -787,7 +1217,7 @@ mod tests {
         assert!(matches!(
             TerrainLayers::from_ron(&text),
             Err(crate::TerrainError::InvalidLayers(LayersError::BadVersion {
-                found: 6,
+                found: 7,
                 ..
             }))
         ));
@@ -920,7 +1350,7 @@ TerrainLayers(
 )
 "#;
         let layers = TerrainLayers::from_ron(v4_text).expect("v4 migrates");
-        assert_eq!(layers.version, 5);
+        assert_eq!(layers.version, TERRAIN_LAYERS_FORMAT_VERSION);
         assert!(!layers.puddles);
         let mud = layers.layers[0].weather.expect("mud keeps its block");
         assert_eq!(mud.porosity, Some(0.7));
@@ -929,7 +1359,7 @@ TerrainLayers(
         assert!(layers.layers[1].weather.is_none());
         assert_eq!(layers.layers[1].orm_texture.as_deref(), Some("rock_orm.png"));
         let text = layers.to_ron().expect("serialize v5");
-        assert!(text.contains("version: 5"));
+        assert!(text.contains("version: 6"));
         assert_eq!(TerrainLayers::from_ron(&text).expect("reload"), layers);
     }
 
@@ -1074,10 +1504,13 @@ TerrainLayers(
     #[test]
     fn migration_chain_registers_v1_and_v2_steps() {
         let sources = terrain_layers_migration_sources();
-        assert!(
-            sources.contains(&1) && sources.contains(&2) && sources.contains(&3),
-            "v1 → v2, v2 → v3 and v3 → v4 steps must be registered: {sources:?}"
-        );
+        for v in [1, 2, 3, 4, 5] {
+            assert!(
+                sources.contains(&v),
+                "the v{v} → v{} step must be registered: {sources:?}",
+                v + 1
+            );
+        }
     }
 
     #[test]
@@ -1262,5 +1695,296 @@ TerrainLayers(
         let flat = layer_albedo_report(&layers, &[]);
         assert_eq!(flat[0].effective, [0.2, 0.18, 0.12]);
         assert!(flat[0].warning.is_none() && flat[0].texture_mean.is_none());
+    }
+
+    /// The aspect range from 350° to 10° (clockwise) covers north and excludes south, and the
+    /// seam at 360°/0° is continuous.
+    #[test]
+    fn aspect_range_wraps_past_north() {
+        let f = |a: f32| aspect_range_weight(a, 350.0, 10.0, 2.0, false);
+        assert!(f(0.0) > 0.999, "0° (north) is inside 350–10");
+        assert!(f(5.0) > 0.999, "5° is inside");
+        assert!(f(355.0) > 0.999, "355° is inside");
+        assert!(f(180.0) < 1e-4, "180° (south) is outside");
+        // The range wraps through the 360/0 seam: both sides of north agree.
+        assert!((f(359.0) - f(1.0)).abs() < 1e-4);
+    }
+
+    /// The downhill compass bearing: +Z is north (0), +X east (90), -Z south (180), -X west (270).
+    #[test]
+    fn aspect_degrees_is_the_downhill_compass_bearing() {
+        assert_eq!(aspect_degrees(0.0, 1.0), 0.0);
+        assert!((aspect_degrees(1.0, 0.0) - 90.0).abs() < 1e-4);
+        assert!((aspect_degrees(0.0, -1.0) - 180.0).abs() < 1e-4);
+        assert!((aspect_degrees(-1.0, 0.0) - 270.0).abs() < 1e-4);
+        // Wrapped into [0, 360): a -X/-Z face (south-west) is between 180 and 270.
+        let sw = aspect_degrees(-1.0, -1.0);
+        assert!(sw > 180.0 && sw < 270.0, "{sw}");
+    }
+
+    /// Curvature is 0 on a plane and on a constant slope (a slope's neighbours rise and fall by
+    /// the same amount the centre does, so their mean equals the centre).
+    #[test]
+    fn curvature_is_zero_on_a_plane_and_on_a_constant_slope() {
+        assert!(curvature(5.0, 5.0, 10.0).abs() < 1e-6);
+        let (n, a, b, h) = (2.0, 1.0, 0.5, 0.0);
+        let mean = (h + a * n + h - a * n + h + b * n + h - b * n) / 4.0;
+        assert_eq!(mean, h);
+        assert!(curvature(h, mean, n).abs() < 1e-6);
+    }
+
+    /// Curvature is positive on a ridge (the centre above its neighbours), negative in a bowl,
+    /// and symmetric about zero.
+    #[test]
+    fn curvature_signs_a_ridge_positive_and_a_bowl_negative() {
+        let ridge = curvature(0.25, 0.0, 1.0);
+        assert!(ridge > 0.7, "a ridge reads positive: {ridge}");
+        let bowl = curvature(-0.25, 0.0, 1.0);
+        assert!(bowl < -0.7, "a bowl reads negative: {bowl}");
+        assert!((ridge + bowl).abs() < 1e-6);
+    }
+
+    /// The soft edge ramps continuously (no jump at the band edge), a hard edge is a step, and
+    /// invert is the complement.
+    #[test]
+    fn soft_range_edges_are_continuous() {
+        assert!(soft_range(0.0, 0.0, 1.0, 0.2, false) > 0.999);
+        assert!(soft_range(1.0, 0.0, 1.0, 0.2, false) > 0.999);
+        // Monotonic across the fade: 1.0 > 1.05 > 1.1 > 1.2 (the fade reaches 0 at hi + fade).
+        let w05 = soft_range(1.05, 0.0, 1.0, 0.2, false);
+        let w10 = soft_range(1.1, 0.0, 1.0, 0.2, false);
+        let w20 = soft_range(1.2, 0.0, 1.0, 0.2, false);
+        assert!(w05 > w10 && w10 > w20, "{w05} {w10} {w20}");
+        assert!((0.0..1.0).contains(&w05) && (0.0..1.0).contains(&w10));
+        assert!(w20 < 1e-6, "the fade reaches 0 at hi + fade: {w20}");
+        assert!(soft_range(1.1, 0.0, 1.0, 0.0, false) < 1e-6);
+        let inside = soft_range(0.5, 0.0, 1.0, 0.2, false);
+        let outside = soft_range(0.5, 0.0, 1.0, 0.2, true);
+        assert!((inside + outside - 1.0).abs() < 1e-6);
+    }
+
+    /// Aspect and curvature are off by default, and a v6 file without them renders the same
+    /// weight as the slope/altitude-only evaluation (byte-identical look for migrated terrains).
+    #[test]
+    fn aspect_and_curvature_default_off_keeps_the_old_look() {
+        let layer = LayerDesc::ground();
+        assert!(layer.aspect.is_none() && layer.curvature.is_none());
+        let text = "TerrainLayers(version: 6, wetness_default: 0.0, layers: [LayerDesc(\
+            name: \"g\", albedo: (0.5, 0.5, 0.5), roughness: 0.9, tiling: 4.0, slope_min: 0.0, \
+            slope_max: 1.0, altitude_min: -10.0, altitude_max: 10.0, blend_sharpness: 0.1, \
+            triplanar: false)])";
+        let stack = TerrainLayers::from_ron(text).expect("v6 without aspect/curvature loads");
+        assert!(stack.layers[0].aspect.is_none());
+        assert!(stack.layers[0].curvature.is_none());
+        let s = LayerSample {
+            slope_radians: 0.3,
+            altitude: 0.0,
+            aspect_degrees: 45.0,
+            curvature: 0.5,
+        };
+        assert_eq!(
+            stack.layers[0].weight_at(&s, None),
+            stack.layers[0].weight(0.3, 0.0)
+        );
+    }
+
+    /// A v5 file migrates to v6 with the aspect and curvature filters off, and round-trips.
+    #[test]
+    fn v5_migrates_to_v6_with_aspect_and_curvature_off() {
+        let v5_text = r#"
+TerrainLayers(
+    version: 5,
+    wetness_default: 0.0,
+    layers: [
+        LayerDesc(
+            name: "ground",
+            albedo: (0.18, 0.28, 0.10),
+            roughness: 0.95,
+            tiling: 8.0,
+            slope_min: 0.0,
+            slope_max: 0.6,
+            altitude_min: -1000.0,
+            altitude_max: 1000.0,
+            blend_sharpness: 0.15,
+            triplanar: false,
+        ),
+    ],
+)
+"#;
+        let layers = TerrainLayers::from_ron(v5_text).expect("v5 migrates");
+        assert_eq!(layers.version, TERRAIN_LAYERS_FORMAT_VERSION);
+        assert!(layers.layers[0].aspect.is_none() && layers.layers[0].curvature.is_none());
+        let text = layers.to_ron().expect("serialize v6");
+        assert_eq!(TerrainLayers::from_ron(&text).expect("reload"), layers);
+    }
+
+    /// `weight_at` applies an aspect filter (snow on north faces) and a curvature filter (rock
+    /// on ridges) where set.
+    #[test]
+    fn weight_at_applies_aspect_and_curvature() {
+        let mut snow = LayerDesc::ground();
+        snow.aspect = Some(AspectFilter {
+            min_deg: 350.0,
+            max_deg: 10.0,
+            fade_deg: 2.0,
+            invert: false,
+        });
+        let north = LayerSample {
+            slope_radians: 0.2,
+            altitude: 0.0,
+            aspect_degrees: 0.0,
+            curvature: 0.0,
+        };
+        let south = LayerSample {
+            slope_radians: 0.2,
+            altitude: 0.0,
+            aspect_degrees: 180.0,
+            curvature: 0.0,
+        };
+        assert!(
+            snow.weight_at(&north, None) > 0.9,
+            "{}",
+            snow.weight_at(&north, None)
+        );
+        assert!(snow.weight_at(&south, None) < 1e-3);
+
+        let mut rock = LayerDesc::ground();
+        rock.curvature = Some(CurvatureFilter {
+            radius_m: 4.0,
+            min: 0.3,
+            max: 1.0,
+            fade: 0.1,
+            invert: false,
+        });
+        let ridge = LayerSample {
+            slope_radians: 0.2,
+            altitude: 0.0,
+            aspect_degrees: 0.0,
+            curvature: 0.8,
+        };
+        let hollow = LayerSample {
+            slope_radians: 0.2,
+            altitude: 0.0,
+            aspect_degrees: 0.0,
+            curvature: -0.8,
+        };
+        assert!(rock.weight_at(&ridge, None) > 0.9);
+        assert!(rock.weight_at(&hollow, None) < 1e-3);
+        // Flat ground faces no way: an aspect selection releases on a flat sample.
+        let flat = LayerSample {
+            slope_radians: 0.0,
+            altitude: 0.0,
+            aspect_degrees: 180.0,
+            curvature: 0.0,
+        };
+        assert!(snow.weight_at(&flat, None) > 0.999);
+    }
+
+    /// The reference albedo bake's `weights_full` applies each layer's aspect and curvature
+    /// filter, measuring curvature at each layer's own radius, and agrees with `weights_at`
+    /// for the same sample (the parity the GPU path and the bake share).
+    #[test]
+    fn weights_full_applies_filters_and_agrees_with_weights_at() {
+        let mut stack = TerrainLayers {
+            layers: vec![
+                LayerDesc::ground(),
+                LayerDesc {
+                    name: "rock".into(),
+                    curvature: Some(CurvatureFilter {
+                        radius_m: 4.0,
+                        min: 0.3,
+                        max: 1.0,
+                        fade: 0.1,
+                        invert: false,
+                    }),
+                    ..LayerDesc::ground()
+                },
+            ],
+            ..Default::default()
+        };
+        // The rock layer selects ridges only: at a ridge (curvature 0.8) its filter passes, at a
+        // hollow (curvature -0.8) it excludes the layer.
+        let ridge = stack.weights_full(0.2, 0.0, 180.0, |_| 0.8, None);
+        let hollow = stack.weights_full(0.2, 0.0, 180.0, |_| -0.8, None);
+        assert!(
+            ridge[1] > hollow[1],
+            "rock at ridge {ridge:?} > rock at hollow {hollow:?}"
+        );
+        assert!(hollow[1] < 1e-3, "rock excluded at a hollow: {hollow:?}");
+
+        let sample = LayerSample {
+            slope_radians: 0.2,
+            altitude: 0.0,
+            aspect_degrees: 180.0,
+            curvature: 0.8,
+        };
+        let via_at = stack.weights_at(&sample, None);
+        assert!((ridge[1] - via_at[1]).abs() < 1e-6, "{ridge:?} vs {via_at:?}");
+
+        // Without the filters the weights fall back to `weights_in` exactly.
+        stack.layers[1].curvature = None;
+        let flat = stack.weights_full(0.2, 0.0, 180.0, |_| 0.8, None);
+        assert_eq!(flat, stack.weights_in(0.2, 0.0, None));
+    }
+
+    /// Out-of-range aspect and curvature fields are refused and named.
+    #[test]
+    fn aspect_and_curvature_out_of_range_is_refused() {
+        let mut stack = three_layer_stack();
+        stack.layers[0].aspect = Some(AspectFilter {
+            min_deg: 360.0,
+            max_deg: 10.0,
+            fade_deg: 2.0,
+            invert: false,
+        });
+        assert!(matches!(
+            stack.validate(),
+            Err(LayersError::BadParameter {
+                field: "aspect.min_deg",
+                ..
+            })
+        ));
+        stack.layers[0].aspect = Some(AspectFilter {
+            min_deg: 0.0,
+            max_deg: 10.0,
+            fade_deg: -1.0,
+            invert: false,
+        });
+        assert!(matches!(
+            stack.validate(),
+            Err(LayersError::BadParameter {
+                field: "aspect.fade_deg",
+                ..
+            })
+        ));
+        stack.layers[0].aspect = None;
+        stack.layers[0].curvature = Some(CurvatureFilter {
+            radius_m: 0.0,
+            min: -1.0,
+            max: 1.0,
+            fade: 0.1,
+            invert: false,
+        });
+        assert!(matches!(
+            stack.validate(),
+            Err(LayersError::BadParameter {
+                field: "curvature.radius_m",
+                ..
+            })
+        ));
+        stack.layers[0].curvature = Some(CurvatureFilter {
+            radius_m: 4.0,
+            min: 0.5,
+            max: -0.5,
+            fade: 0.1,
+            invert: false,
+        });
+        assert!(matches!(
+            stack.validate(),
+            Err(LayersError::BadParameter {
+                field: "curvature.max",
+                ..
+            })
+        ));
     }
 }

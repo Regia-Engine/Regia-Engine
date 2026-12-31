@@ -72,6 +72,14 @@ pub trait HoverGround: FloorQuery {
     fn hover_after_motion(&self, _from: Vec3, to: Vec3) -> Option<HoverSample> {
         self.hover_sample(to)
     }
+    /// Floor height alone after a motion: the `height` of [`HoverGround::hover_after_motion`] bit
+    /// for bit, and `None` exactly when that is `None`.
+    ///
+    /// The wall-slide bisection probes read only this. An implementation whose
+    /// `hover_after_motion` fills gradients or a footprint tilt overrides it to skip them.
+    fn hover_height_after_motion(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        self.hover_after_motion(from, to).map(|s| s.height)
+    }
     /// Optional world XZ bounds `[min_x, max_x, min_z, max_z]`.
     fn hover_bounds(&self) -> Option<[f32; 4]> {
         None
@@ -139,6 +147,24 @@ impl<T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> HoverGround for LayeredGro
         sample.tilt = tilt;
         Some(sample)
     }
+    fn hover_height_after_motion(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let below = self.floor_under([to.x, to.z], to.y);
+        if !self.floor_rule().is_default_fast_path() {
+            return below.map(|floor| floor.y);
+        }
+        if below.is_none()
+            && self
+                .terrain_after_motion(from.to_array(), to.to_array())
+                .is_none()
+        {
+            return None;
+        }
+        Some(LayeredGround::floor_height_after_motion(
+            self,
+            from.to_array(),
+            to.to_array(),
+        ))
+    }
 }
 
 pub(super) struct GroundView<'a, G: HoverGround + ?Sized> {
@@ -202,5 +228,11 @@ impl<G: HoverGround + ?Sized> SlideGround for GroundView<'_, G> {
             )
             .unwrap_or_else(|| self.sample(Vec3::new(to[0], to[1], to[2])));
         (s.height, s.gradient, s.tilt)
+    }
+    fn floor_height_after_motion(&self, from: [f32; 3], to: [f32; 3]) -> f32 {
+        let to = Vec3::new(to[0], to[1], to[2]);
+        self.ground
+            .hover_height_after_motion(Vec3::new(from[0], from[1], from[2]), to)
+            .unwrap_or_else(|| self.sample(to).height)
     }
 }

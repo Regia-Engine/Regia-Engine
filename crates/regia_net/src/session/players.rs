@@ -342,6 +342,14 @@ pub fn overlay_lines(world: &World) -> Vec<String> {
         }
         _ => lines.push(format!("net: {role}")),
     }
+    // Appended only when a published profile has field bytes, so a world with no profile keeps
+    // the single session line.
+    if let Some(stats) = world.get_resource::<crate::NetExternalStats>() {
+        let extra = stats.byte_profile_overlay_lines();
+        if !extra.is_empty() {
+            lines.extend(extra);
+        }
+    }
     lines
 }
 

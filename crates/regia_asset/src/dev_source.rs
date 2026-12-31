@@ -263,10 +263,19 @@ mod tests {
         let remote = host.remote();
         assert!(remote.manifest()?.entries.is_empty());
         drop(host);
-        assert!(
-            TcpStream::connect((Ipv4Addr::LOCALHOST, remote.port())).is_err(),
-            "a live descriptor copy does not keep a dropped host accepting"
-        );
+        // FreeBSD has no call that stops a listener for every descriptor copy: there the kernel still
+        // completes the handshake, and the check is that nothing answers on that connection.
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let copies_keep_listening = regia_platform::child_bind::shutdown_listener(&probe)
+            .is_err_and(|error| error.kind() == io::ErrorKind::Unsupported);
+        if copies_keep_listening {
+            assert!(remote.manifest().is_err(), "a dropped host serves no manifest");
+        } else {
+            assert!(
+                TcpStream::connect((Ipv4Addr::LOCALHOST, remote.port())).is_err(),
+                "a live descriptor copy does not keep a dropped host accepting"
+            );
+        }
         drop(forked_copy);
         std::fs::remove_dir_all(root)
     }

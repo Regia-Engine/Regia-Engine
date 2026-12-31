@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The Profiler panel (`docs/specs/83-prefab-profiler-volumes.md` § 4.3, ADR-2323, ADR-9740): a
 //! floating window (View → Profiler) with a source picker (edit world, play, a separate-process
-//! PIE child or a dev build, [`crate::profiler_source`]), the frame time, and six tabs: a flame
+//! PIE child or a dev build, [`crate::profiler_source`]), the frame time, and these tabs: a flame
 //! view of the span call tree with the GPU passes; the per-thread Timeline of the retained
 //! multi-frame strip ([`crate::thread_timeline`], ADR-7325, ADR-15101); the 300-frame history with its hitches (click a frame to
 //! freeze its spans); entity counts; memory per subsystem, owner, GPU allocation and asset type;
-//! and Compare, two opened captures diffed per span with the flame colored by the change. Capture writes `captures/<time>.rprof.json` under the project; Open reads one back. The
+//! and Compare, two opened captures diffed per span with the flame colored by the change.
+//! Advise lists the ranked causes from `profiler.advise` (ADR-16416) and does not change settings.
+//! Capture writes `captures/<time>.rprof.json` under the project; Open reads one back. The
 //! agent twins are `profiler.*` and `editor.profiler_*` (`book/agents/profiler.md`).
 //!
 //! The flame view's geometry is [`flame_layout`](crate::profiler_panel::flame_layout), a pure
@@ -330,27 +332,37 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
             .and_then(|v| v.timeline_frame);
         let shown = data.frame.as_ref().map(|f| f.number);
         // View-only controls; `editor.profiler_timeline` reads the same layout.
-        if ui.small_button("◀").clicked()
+        if ui.add(crate::controls::floor_button(ui, "◀")).clicked()
             && let Some(n) = held.or(shown)
         {
             world
                 .get_resource_or_insert_with(ProfilerView::default)
                 .timeline_frame = Some(n.saturating_sub(1));
         }
-        if ui.small_button("▶").clicked()
+        if ui.add(crate::controls::floor_button(ui, "▶")).clicked()
             && let Some(n) = held.or(shown)
         {
             world
                 .get_resource_or_insert_with(ProfilerView::default)
                 .timeline_frame = Some(n + 1);
         }
-        if held.is_some() && ui.small_button(tr!("ed-profiler-panel-live", "Live")).clicked() {
+        if held.is_some()
+            && ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-profiler-panel-live", "Live"),
+                ))
+                .clicked()
+        {
             world
                 .get_resource_or_insert_with(ProfilerView::default)
                 .timeline_frame = None;
         }
         if ui
-            .small_button(tr!("ed-profiler-panel-reset-view", "Reset view"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-profiler-panel-reset-view", "Reset view"),
+            ))
             .clicked()
         {
             let mut view = world.get_resource_or_insert_with(ProfilerView::default);
@@ -788,7 +800,11 @@ fn source_picker(ui: &mut egui::Ui, world: &mut World) {
     }
     let remote_label = "Dev build…";
     let mut picked: Option<ProfilerSource> = None;
-    let mut remote = matches!(current, ProfilerSource::Remote { .. });
+    // "Dev build…" is a form first and a source only after Connect, so the choice is kept here.
+    let form_id = egui::Id::new("profiler_dev_build_form");
+    let mut form_open = ui.data(|d| d.get_temp::<bool>(form_id)).unwrap_or(false);
+    let connected = matches!(current, ProfilerSource::Remote { .. });
+    let remote = connected || form_open;
     // UI site: agent twin `editor.profiler_source { kind }`.
     egui::ComboBox::from_label(tr!("ed-profiler-panel-source", "Source"))
         .selected_text(current.label())
@@ -796,6 +812,7 @@ fn source_picker(ui: &mut egui::Ui, world: &mut World) {
             for choice in choices {
                 let selected = choice == current;
                 let clicked = ui.selectable_label(selected, choice.label()).clicked();
+                form_open &= !clicked;
                 // A click on the selected entry picks it again while its worker's link is
                 // disconnected, restarting the worker (ADR-7493, the gesture ADR-7427's
                 // panicked-worker reason names); a healthy selected entry stays a no-op.
@@ -804,25 +821,26 @@ fn source_picker(ui: &mut egui::Ui, world: &mut World) {
                 }
             }
             if ui.selectable_label(remote, remote_label).clicked() {
-                remote = true;
+                form_open = true;
             }
         });
+    ui.data_mut(|d| d.insert_temp(form_id, form_open));
     if let Some(source) = picked {
         let result = crate::profiler_source::set_source(world, source);
         let mut view = world.get_resource_or_insert_with(ProfilerView::default);
         view.error = result.err().map(|(_, message)| message);
         return;
     }
-    if remote {
+    if connected || form_open {
         let mut view = world.get_resource_or_insert_with(ProfilerView::default);
         let (mut address, mut token) = (view.remote_address.clone(), view.remote_token.clone());
         ui.add(
-            egui::TextEdit::singleline(&mut address)
+            crate::controls::floor_singleline(ui, &mut address)
                 .hint_text(tr!("ed-profiler-panel-ws-127-0-0-1", "ws://127.0.0.1:<port>"))
                 .desired_width(170.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut token)
+            crate::controls::floor_singleline(ui, &mut token)
                 .hint_text(tr!("ed-profiler-panel-token", "token"))
                 .password(true)
                 .desired_width(120.0),
@@ -832,6 +850,8 @@ fn source_picker(ui: &mut egui::Ui, world: &mut World) {
         // UI site: agent twin `editor.profiler_source { kind: "remote", address, token }`.
         if ui.button(tr!("ed-profiler-panel-connect", "Connect")).clicked() {
             let result = crate::profiler_source::set_source(world, ProfilerSource::Remote { address, token });
+            // Connected: the source itself shows the form from here on.
+            ui.data_mut(|d| d.insert_temp(form_id, result.is_err()));
             let mut view = world.get_resource_or_insert_with(ProfilerView::default);
             view.error = result.err().map(|(_, message)| message);
         }
@@ -853,7 +873,7 @@ fn capture_row(ui: &mut egui::Ui, world: &mut World) {
     let mut view = world.get_resource_or_insert_with(ProfilerView::default);
     let mut path = view.path_field.clone();
     ui.add(
-        egui::TextEdit::singleline(&mut path)
+        crate::controls::floor_singleline(ui, &mut path)
             .hint_text(tr!(
                 "ed-profiler-panel-captures-rprof-json",
                 "captures/….rprof.json"
@@ -1046,10 +1066,8 @@ fn history_tab(ui: &mut egui::Ui, world: &mut World, data: &SourceData) {
                 ms = format!("{:.3}", samples[i].ms)
             ));
             // UI site: agent twin `editor.profiler_freeze {}` (unfreeze resumes the history).
-            if ui
-                .small_button(tr!("ed-profiler-panel-unfreeze", "Unfreeze"))
-                .clicked()
-            {
+            let unfreeze = tr!("ed-profiler-panel-unfreeze", "Unfreeze");
+            if ui.add(crate::controls::floor_button(ui, unfreeze)).clicked() {
                 crate::profiler_source::freeze_history(world, None, samples);
             }
         });
@@ -1270,13 +1288,14 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 ui.weak(&panel.status);
             }
             if let Some(error) = world.get_resource::<ProfilerView>().and_then(|v| v.error.clone()) {
+                let kib_status_color_1 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 90, 70),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 90, 70),
-                    ),
-                    error,
+                    kib_status_color_1,
+                    crate::controls::status_line(crate::theme::Tone::Error, error),
                 );
             }
             let tab = world
@@ -1334,6 +1353,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 ProfilerTab::Memory => crate::memory_browser::memory_tab(ui, world, data.memory.as_ref()),
                 ProfilerTab::Compare => compare_tab(ui, world),
                 ProfilerTab::Lockstep => lockstep_tab(ui, world),
+                ProfilerTab::Advise => crate::profiler_advise_list::advise_tab(ui, world),
             }
         });
     panel.open = open;
@@ -1377,9 +1397,11 @@ fn lockstep_row_ui(ui: &mut egui::Ui, row: &crate::profiler_model::LockstepRow) 
             row.system, row.p50_ms, row.p99_ms, row.max_ms
         );
         if row.over_budget {
+            let kib_status_color_2 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, LOCKSTEP_OVER);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, LOCKSTEP_OVER),
-                egui::RichText::new(text).monospace(),
+                kib_status_color_2,
+                egui::RichText::new(crate::controls::status_line(crate::theme::Tone::Error, &text))
+                    .monospace(),
             );
         } else {
             ui.label(egui::RichText::new(text).monospace());
@@ -1426,15 +1448,20 @@ fn lockstep_tab(ui: &mut egui::Ui, world: &mut World) {
                     .max_height(140.0)
                     .show(ui, |ui| {
                         for tick in &view.over_budget {
+                            let kib_status_color_3 =
+                                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, LOCKSTEP_OVER);
                             ui.colored_label(
-                                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, LOCKSTEP_OVER),
-                                tr!(
-                                    "ed-profiler-panel-tick-ms-slowest-ms",
-                                    "tick { $tick }: { $total_ms } ms, slowest { $n } { $n2 } ms",
-                                    tick = tick.tick,
-                                    total_ms = format!("{:.3}", tick.total_ms),
-                                    n = tick.worst.0,
-                                    n2 = format!("{:.3}", tick.worst.1)
+                                kib_status_color_3,
+                                crate::controls::status_line(
+                                    crate::theme::Tone::Error,
+                                    tr!(
+                                        "ed-profiler-panel-tick-ms-slowest-ms",
+                                        "tick { $tick }: { $total_ms } ms, slowest { $n } { $n2 } ms",
+                                        tick = tick.tick,
+                                        total_ms = format!("{:.3}", tick.total_ms),
+                                        n = tick.worst.0,
+                                        n2 = format!("{:.3}", tick.worst.1)
+                                    ),
                                 ),
                             );
                         }
@@ -1749,6 +1776,38 @@ mod tests {
         if let LinkState::Disconnected(reason) = &snapshot.link {
             assert!(!reason.contains(WORKER_PANICKED), "{reason}");
         }
+    }
+
+    /// Picking "Dev build…" opens the connect form and it stays open until another source is
+    /// picked, the selected one included.
+    #[test]
+    fn the_dev_build_form_stays_open_until_another_source_is_picked() {
+        const EDIT: &str = "Edit world";
+        let mut world = World::new();
+        let ctx = egui::Context::default();
+        let open_popup = |world: &mut World| {
+            picker_frame(&ctx, vec![], world);
+            let closed = picker_frame(&ctx, vec![], world);
+            let (button, at) = labeled(&closed, EDIT, None).expect("the picker");
+            click(&ctx, world, at);
+            (button, picker_frame(&ctx, vec![], world))
+        };
+        let (_, popup) = open_popup(&mut world);
+        assert!(labeled(&popup, "Connect", None).is_none());
+        let (_, entry) = labeled(&popup, "Dev build…", None).expect("the popup's entry");
+        click(&ctx, &mut world, entry);
+        for _ in 0..3 {
+            let shown = picker_frame(&ctx, vec![], &mut world);
+            assert!(
+                labeled(&shown, "Connect", None).is_some(),
+                "the form is still there"
+            );
+        }
+        let (button, popup) = open_popup(&mut world);
+        let (_, entry) = labeled(&popup, EDIT, Some(button)).expect("the popup's entry");
+        click(&ctx, &mut world, entry);
+        let shown = picker_frame(&ctx, vec![], &mut world);
+        assert!(labeled(&shown, "Connect", None).is_none(), "the form closes");
     }
 
     /// A click on a selected entry whose link is healthy leaves the worker alone: `set_source`

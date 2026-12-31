@@ -1490,3 +1490,28 @@ fn close_matches_stay_close_and_bounded() {
     assert!(close_matches(&entries, "completely_unrelated_name_here").is_empty());
     assert_eq!(edit_distance("kitten", "sitting"), 3);
 }
+
+/// `assets.push` names the file it writes in `source`.
+#[test]
+fn assets_push_does_not_write_a_golden() {
+    let root = project("golden-push");
+    let golden = root.join("assets/goldens/sponza.png");
+    write_png(&golden, &image(16, 8, 40));
+    let before = std::fs::read(&golden).expect("golden");
+    let mut app = app(&root, ALL_PERMISSIONS);
+    let server = regia_asset::AssetServer::open(regia_asset::AssetServerSettings {
+        project_root: root.clone(),
+        platform: std::env::consts::OS.to_string(),
+        content_dir: None,
+    })
+    .expect("open");
+    app.insert_resource(server);
+    let answer = call(
+        &mut app,
+        "assets.push",
+        json!({ "source": "assets/goldens/sponza.png", "data": "eA==" }),
+    );
+    assert_eq!(reason(&answer), "golden_path_denied", "{answer:?}");
+    assert_eq!(std::fs::read(&golden).expect("golden"), before);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/pickup_chest.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 403,
+        params_hash: "b3:cc4a8e6b07aee811ecd1a65e558fe1ff8839df84e1924eacac381e235489075f",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:c5ed7c5e41bc70e77a364531fd2b8af53f14af265841f08af4e42b59e2357aa7",
+)

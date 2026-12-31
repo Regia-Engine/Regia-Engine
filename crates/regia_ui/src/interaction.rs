@@ -350,6 +350,8 @@ impl TouchTarget {
 pub struct UiPointer {
     /// Cursor position (None when outside the window).
     pub cursor: Option<[f32; 2]>,
+    /// The cursor position is where a finger lifted, not where a mouse is: nothing points there now.
+    pub cursor_from_touch: bool,
     /// Primary button down.
     pub primary_down: bool,
     /// The interactable under the pointer, if any.
@@ -445,6 +447,7 @@ pub fn update_pointer(
     }
     for e in cursor.read() {
         pointer.cursor = Some([e.position.0 as f32, e.position.1 as f32]);
+        pointer.cursor_from_touch = false;
         *mode = crate::focus::UiInputMode::Pointer;
     }
     // A whole click inside one frame's batch (a low frame rate, or OS-level automation such as
@@ -560,6 +563,7 @@ fn lift_touch(pointer: &mut UiPointer, id: u64, pos: [f32; 2], ended: bool) {
         pointer.last_pos = None;
         if ended {
             pointer.cursor = Some(pos);
+            pointer.cursor_from_touch = true;
         }
     }
 }
@@ -923,7 +927,7 @@ pub type HitNodes<'w, 's> = Query<
 /// transformed nodes where they draw, camera UI offset to its viewport, rounded clips and image
 /// masks honored. Shared by [`ui_interaction`] and [`claim_pointer_buttons`] so a press the UI
 /// takes is exactly a press the claim covers.
-fn pointer_hit(
+pub(crate) fn pointer_hit(
     nodes: &HitNodes,
     parents: &Query<&ChildOf>,
     disabled_subtrees: &Query<(), With<crate::node::DisabledSubtree>>,

@@ -573,11 +573,10 @@ fn to_local_dir(inst: SdfInstance, d: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(dot(inst.w2l0.xyz, d), dot(inst.w2l1.xyz, d), dot(inst.w2l2.xyz, d));
 }
 
-// Slab test against the instance's world bounds: (enter, exit).
-fn aabb_span(inst: SdfInstance, o: vec3<f32>, d: vec3<f32>) -> vec2<f32> {
-    let inv = vec3<f32>(1.0) / select(vec3<f32>(1e-12), d, abs(d) > vec3<f32>(1e-12));
-    let a = (inst.aabb_min.xyz - o) * inv;
-    let b = (inst.aabb_max.xyz - o) * inv;
+// Slab test against the instance's world bounds using precomputed `inv_d = 1 / d`: (enter, exit).
+fn aabb_span(inst: SdfInstance, o: vec3<f32>, inv_d: vec3<f32>) -> vec2<f32> {
+    let a = (inst.aabb_min.xyz - o) * inv_d;
+    let b = (inst.aabb_max.xyz - o) * inv_d;
     let lo = min(a, b);
     let hi = max(a, b);
     return vec2<f32>(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
@@ -591,7 +590,10 @@ fn aabb_span(inst: SdfInstance, o: vec3<f32>, d: vec3<f32>) -> vec2<f32> {
 // within that band: every opening read half a voxel narrower on each side (a 3 m tunnel mouth of 0.1 m voxels
 // 2.9 m, a 0.4 m slit 0.3 m), and less light entered every room. A shadow ray (`any_hit`) keeps the band: its
 // own-surface rule below is sized by it.
-fn sdf_trace(o: vec3<f32>, d: vec3<f32>, t0: f32, tmax: f32, c: u32, any_hit: bool) -> Hit {
+// Whether this invocation's rays met a moved mesh (`sdf_trace`, ADR-16364).
+var<private> ray_moved: bool;
+
+fn sdf_trace(o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f32>, t0: f32, tmax: f32, c: u32, any_hit: bool) -> Hit {
     var best = tmax;
     var found = -1;
     let first = ddgi_pick(ddgi.inst_offset, c);
@@ -599,7 +601,7 @@ fn sdf_trace(o: vec3<f32>, d: vec3<f32>, t0: f32, tmax: f32, c: u32, any_hit: bo
     for (var k = 0u; k < count; k = k + 1u) {
         let index = sdf_lists[first + k];
         let inst = sdf_instances[index];
-        let span = aabb_span(inst, o, d);
+        let span = aabb_span(inst, o, inv_d);
         let ta = max(span.x, t0);
         let tb = min(span.y, best);
         if (ta > tb) {
@@ -655,6 +657,11 @@ fn sdf_trace(o: vec3<f32>, d: vec3<f32>, t0: f32, tmax: f32, c: u32, any_hit: bo
         return miss_hit();
     }
     let inst = sdf_instances[u32(found)];
+    // ADR-16364: a mesh whose matrix changed since the last frame (`aabb_max.w` 1, only with the moving-caster
+    // hold on) marks this invocation's probe for the lower hysteresis, whether a ray hit it or it shadowed a hit.
+    if (inst.aabb_max.w > 0.5) {
+        ray_moved = true;
+    }
     let pl = to_local(inst, o + d * best);
     let v = inst.brick_voxel.xyz;
     let gx = brick_sample(inst, pl + vec3<f32>(v.x, 0.0, 0.0)) - brick_sample(inst, pl - vec3<f32>(v.x, 0.0, 0.0));
@@ -677,16 +684,18 @@ fn mesh_reach(c: u32) -> f32 {
 // The cascade whose instance list held `sdf_trace_far`'s last hit (the ray's own cascade on a miss).
 var<private> far_list: u32;
 
-// The mesh hit of a ray that starts inside cascade `c`: that cascade's instance list out to its reach, then each
-// coarser cascade's list over the stretch past the one before (a cascade's list holds every instance within its
-// reach of its volume, and the finer volumes lie inside it). A ray that stopped at its own cascade's reach read
-// the sky from there on: the sunlit ground past 20 m of a 1 m cascade was sky to its probes, and a tunnel's
-// walls, lit by that ground through the mouth, read 0.73 times the tracer (ADR-5374).
-fn sdf_trace_far(o: vec3<f32>, d: vec3<f32>, c: u32, any_hit: bool) -> Hit {
+// The mesh hit of a ray that starts inside cascade `c` within `[0, tmax]`: that cascade's
+// instance list out to its reach, then each coarser cascade's list over the stretch past the
+// one before (stopping as soon as `t0 >= tmax`).
+fn sdf_trace_far(o: vec3<f32>, d: vec3<f32>, c: u32, tmax: f32, any_hit: bool) -> Hit {
+    let inv_d = vec3<f32>(1.0) / select(vec3<f32>(1e-12), d, abs(d) > vec3<f32>(1e-12));
     var t0 = 0.0;
     for (var k = c; k < ddgi.dims.w; k = k + 1u) {
-        let reach = mesh_reach(k);
-        let hit = sdf_trace(o, d, t0, reach, k, any_hit);
+        if (t0 >= tmax) {
+            break;
+        }
+        let reach = min(mesh_reach(k), tmax);
+        let hit = sdf_trace(o, d, inv_d, t0, reach, k, any_hit);
         if (hit.t >= 0.0) {
             far_list = k;
             return hit;
@@ -698,25 +707,35 @@ fn sdf_trace_far(o: vec3<f32>, d: vec3<f32>, c: u32, any_hit: bool) -> Hit {
 }
 
 fn trace_scene(o: vec3<f32>, d: vec3<f32>, c: u32) -> Hit {
+    // Trace the heightfield first: probes beneath terrain return immediately at t = 0 without
+    // testing SDF bricks, and downward rays hitting terrain clip `tmax` so coarser SDF cascades
+    // beyond the ground are never traversed.
+    let h = hf_trace(o, d, ddgi.sky.z, hf.albedo.w);
+    if (h.w >= 0.0 && h.w <= 0.0) {
+        far_list = c;
+        let back = h.y < 0.0;
+        return Hit(h.w, h.xyz, hf_albedo_at(o), vec3<f32>(0.0), back || dot(h.xyz, d) > 0.0, 0.0, 0.0);
+    }
+    let tmax = select(ddgi.sky.z, h.w, h.w >= 0.0);
     // `let`: a `var` of `Hit` carries an explicit layout Vulkan forbids in Function storage
     // (ADR-026; the shader matrix's `ddgi_trace.wgsl` layout scan, ADR-2644).
-    let hit = sdf_trace_far(o, d, c, false);
-    let tmax = select(ddgi.sky.z, hit.t, hit.t >= 0.0);
-    let h = hf_trace(o, d, tmax, hf.albedo.w);
+    let hit = sdf_trace_far(o, d, c, tmax, false);
+    if (hit.t >= 0.0 && (h.w < 0.0 || hit.t < h.w)) {
+        return hit;
+    }
     if (h.w >= 0.0) {
-        let back = h.w <= 0.0 && h.y < 0.0;
         // The terrain reflects its albedo evenly (rough 0: no material model).
-        return Hit(h.w, h.xyz, hf_albedo_at(o + d * h.w), vec3<f32>(0.0), back || dot(h.xyz, d) > 0.0, 0.0, 0.0);
+        return Hit(h.w, h.xyz, hf_albedo_at(o + d * h.w), vec3<f32>(0.0), dot(h.xyz, d) > 0.0, 0.0, 0.0);
     }
     return hit;
 }
 
 fn sun_visible(p: vec3<f32>, c: u32) -> f32 {
     let l = ddgi.to_sun.xyz;
-    if (sdf_trace_far(p, l, c, true).t >= 0.0) {
+    if (hf_trace(p, l, ddgi.sky.z, hf.shadow.x).w >= 0.0) {
         return 0.0;
     }
-    if (hf_trace(p, l, ddgi.sky.z, hf.shadow.x).w >= 0.0) {
+    if (sdf_trace_far(p, l, c, ddgi.sky.z, true).t >= 0.0) {
         return 0.0;
     }
     return 1.0;
@@ -803,6 +822,9 @@ fn classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     var offset = ddgi_probe_offset(probe);
     var tag = ddgi_probe_tag(probe);
     var stamp = ddgi_probe_stamp(probe);
+    // Compute the probe's young state before mutating `ddgi_data` or `ddgi_young.since`, so `classify`
+    // evaluates the exact same key as `young_histogram` (ADR-7870, ADR-15791).
+    let ys = young_state(probe, cell);
     if (any(tag.xyz != cell)) {
         offset = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         tag = vec4<i32>(cell, 0);
@@ -827,11 +849,12 @@ fn classify(@builtin(global_invocation_id) gid: vec3<u32>) {
         divisor = divisor << ((ddgi.ctrl.w >> 8u) & 15u);
     }
     var due = tag.w < DDGI_YOUNG_UPDATES || ((probe + ddgi.ctrl.y) % divisor) == 0u;
-    // The young-probe budget (`young_select`, ADR-7870): past it a young probe waits for a later frame. Off
-    // (budget 0, every shipped tier) this is the update above, unchanged.
+    // The young-probe budget (`young_select`, ADR-7870, ADR-15791): past it a young probe waits for a later
+    // frame. Off (budget 0, every tier that leaves it off) this is the update above, unchanged.
     if (tag.w < DDGI_YOUNG_UPDATES && ddgi_young.params.x != 0u && ddgi_young.state.w == DDGI_YOUNG_THRESHOLD) {
-        due = young_key(probe, cell, stamp) <= ddgi_young.state.y;
+        due = young_key(probe, cell, ys.x, ys.y, ys.z) <= ddgi_young.state.y;
     }
+    ddgi_young.since[probe] = ys.z;
     // The ray scratch (ADR-10133) has a row for the budget's young probes and one for each settled probe a frame
     // can queue, so no frame may queue more young probes than the budget. With the budget's passes that holds by
     // their pick. Without them (ADR-7994: they stop once the probes of a start-up, a cut or a scroll have settled)
@@ -894,6 +917,9 @@ struct DdgiYoung {
     // `DDGI_YOUNG_THRESHOLD` (y is then the B-th least key). Zeroed each frame before the first pass.
     state: vec4<u32>,
     hist: array<atomic<u32>, 256>,
+    // Per-probe frame stamp when the probe last became young (0 = settled or unset; ADR-15791).
+    // Preserved across frames: the CPU clears only `state` and `hist` each frame.
+    since: array<u32>,
 }
 @group(1) @binding(7) var<storage, read_write> ddgi_young: DdgiYoung;
 
@@ -902,27 +928,46 @@ const DDGI_YOUNG_SELECTING: u32 = 0u;
 const DDGI_YOUNG_ALL: u32 = 1u;
 // `state.y` is the B-th least key: a young probe traces when its key is not greater.
 const DDGI_YOUNG_THRESHOLD: u32 = 2u;
+// Frames a young probe may wait without a trace before aging promotes it ahead of the distance ring
+// (KI-GI-006, ADR-10204 decision 6, ADR-15791).
+const DDGI_YOUNG_AGING_FRAMES: u32 = u32(DDGI_YOUNG_UPDATES);
 
-// The updates and the last-trace frame `classify` gives slot `probe` this frame (after a scroll's and a light cut's
-// resets), without storing them: x = updates, y = stamp.
-fn young_state(probe: u32, cell: vec3<i32>) -> vec2<u32> {
+// The updates, last-trace frame and young-since frame `classify` gives slot `probe` this frame (after a
+// scroll's and a light cut's resets), without storing them: x = updates, y = stamp, z = young_since.
+fn young_state(probe: u32, cell: vec3<i32>) -> vec3<u32> {
     let tag = ddgi_probe_tag(probe);
     var age = tag.w;
     var stamp = ddgi_probe_stamp(probe);
+    var since = ddgi_young.since[probe];
     if (any(tag.xyz != cell)) {
         age = 0;
         stamp = 0u;
+        since = ddgi.ctrl.y;
     }
     if ((ddgi.ctrl.w & 4096u) != 0u) {
         age = 0;
+        since = ddgi.ctrl.y;
     }
-    return vec2<u32>(u32(max(age, 0)), stamp);
+    if (age < DDGI_YOUNG_UPDATES) {
+        if (since == 0u || since > ddgi.ctrl.y) {
+            since = select(ddgi.ctrl.y, stamp, stamp != 0u && stamp <= ddgi.ctrl.y);
+        }
+    } else {
+        since = 0u;
+    }
+    return vec3<u32>(u32(max(age, 0)), stamp, since);
 }
 
-// The budget's order key of the young probe at slot `probe` (world cell `cell`, last traced at frame `stamp`): the
-// distance ring (8 bits), out of view (1 bit), 255 minus the frames since its last trace (8 bits), then the slot in
-// the low bits. Past 2^15 slots the lowest bits of the priority give way to the slot, so keys stay unique.
-fn young_key(probe: u32, cell: vec3<i32>, stamp: u32) -> u32 {
+// The budget's age-aware order key of the young probe at slot `probe` (world cell `cell`, updates `age`,
+// last traced at frame `stamp`, young since frame `since`; ADR-7870, ADR-15791):
+// - wait = frames without a trace since turning young or since last trace (clamped to 255).
+// - When `wait >= DDGI_YOUNG_AGING_FRAMES` (bit 16 = 0), aged probes beat every non-aged probe regardless
+//   of distance ring, ordered longest-waiting first (8 bits), then unlit (`age == 0`) before partially
+//   traced (1 bit), then distance ring clamped to 63 (6 bits), then in-view before out-of-view (1 bit).
+// - Otherwise (bit 16 = 1), nearest distance ring first (8 bits), then in-view (1 bit), then longest
+//   waiting (7 bits).
+// The slot fills the low bits so every probe's 32-bit key is unique.
+fn young_key(probe: u32, cell: vec3<i32>, age: u32, stamp: u32, since: u32) -> u32 {
     let c = probe / ddgi_count();
     let s = ddgi_cascade(c).origin.w;
     let pos = vec3<f32>(cell) * s;
@@ -937,8 +982,15 @@ fn young_key(probe: u32, cell: vec3<i32>, stamp: u32) -> u32 {
         let inside = clip.w > -s && abs(clip.x) <= clip.w + pad && abs(clip.y) <= clip.w + pad;
         out_of_view = select(1u, 0u, inside);
     }
-    let wait = min(ddgi.ctrl.y - stamp, 255u);
-    let priority = (ring << 9u) | (out_of_view << 8u) | (255u - wait);
+    let last = max(stamp, since);
+    let wait = min(select(0u, ddgi.ctrl.y - last, ddgi.ctrl.y >= last), 255u);
+    var priority: u32;
+    if (wait >= DDGI_YOUNG_AGING_FRAMES) {
+        let has_traced = select(0u, 1u, age > 0u);
+        priority = ((255u - wait) << 8u) | (has_traced << 7u) | (min(ring, 63u) << 1u) | out_of_view;
+    } else {
+        priority = (1u << 16u) | (ring << 8u) | (out_of_view << 7u) | (127u - wait);
+    }
     let total = ddgi_count() * ddgi.dims.w;
     let bits = 32u - countLeadingZeros(max(total, 2u) - 1u);
     let low = max(bits, 15u);
@@ -957,7 +1009,7 @@ fn young_histogram(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (young.x >= u32(DDGI_YOUNG_UPDATES)) {
         return;
     }
-    let key = young_key(probe, cell, young.y);
+    let key = young_key(probe, cell, young.x, young.y, young.z);
     let done = ddgi_young.state.x;
     if (done > 0u && (key >> (32u - 8u * done)) != ddgi_young.state.y) {
         return;
@@ -1013,10 +1065,14 @@ fn young_select() {
     ddgi_young.state = st;
 }
 
+// Whether any ray of the probe this workgroup traces met a moved mesh (ADR-16364).
+var<workgroup> wg_moved: atomic<u32>;
+
 @compute @workgroup_size(64)
 fn trace(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) ray: u32) {
     let probe = atomicLoad(&ddgi_queue[wid.x]);
     if (ray == 0u) {
+        atomicStore(&wg_moved, 0u);
         let c = probe / ddgi_count();
         let s = ddgi_cascade(c).origin.w;
         wg_origin = vec4<f32>(vec3<f32>(ddgi_slot_cell(probe)) * s + ddgi_probe_offset(probe).xyz, s);
@@ -1078,6 +1134,20 @@ fn trace(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index)
         );
     }
     ddgi_rays[ddgi_ray_base(probe, wid.x) + ray] = out;
+    // The moving-caster hold (ADR-16364, `DdgiSettings::moving_caster_frames`): a probe one of whose rays met a moved
+    // mesh stamps this frame into its word of the region whose first word over 4 is `extra_dir[1].w` (0: off), and
+    // `ddgi_blend.wgsl` `moving_hold` lowers its hysteresis while the stamp is recent. Uniform: the region word is a
+    // uniform, so the whole workgroup reaches the barrier.
+    let moving_base = u32(ddgi.extra_dir[1].w) * 4u;
+    if (moving_base != 0u) {
+        if (ray_moved) {
+            atomicOr(&wg_moved, 1u);
+        }
+        workgroupBarrier();
+        if (ray == 0u && atomicLoad(&wg_moved) != 0u) {
+            ddgi_data[moving_base + probe] = ddgi.ctrl.y;
+        }
+    }
     // Seeding (ADR-2605, `DdgiSettings::seed_updates`, `ctrl.w` bits 17..20). Uniform: the weight
     // is a uniform, so the barrier inside is reached by the whole workgroup.
     let weight = (ddgi.ctrl.w >> 17u) & 15u;
@@ -1213,35 +1283,38 @@ fn seed_probe(probe: u32, local: u32, weight: u32) {
         wg_seed_kind = kind;
     }
     let kind = workgroupUniformLoad(&wg_seed_kind);
-    let c = probe / ddgi_count();
-    let s = ddgi_cascade(c).origin.w;
-    let cell = ddgi_slot_cell(probe);
-    let pos = vec3<f32>(cell) * s + ddgi_probe_offset(probe).xyz;
     let t = vec2<u32>(local % DDGI_IRR_TILE, local / DDGI_IRR_TILE);
-    let res = i32(DDGI_IRR_RES);
-    let src = ddgi_border_source(vec2<i32>(t), res);
-    var dir = ddgi_irr_texel_dir((vec2<f32>(src) + vec2<f32>(0.5)) / f32(res) * 2.0 - vec2<f32>(1.0));
-    // A crease texel starts as its face's light (ADR-5552): a crease scales nothing until the probe's own rays
-    // have filled it.
-    let crease = ddgi_crease_index(t);
-    if (crease < 24u) {
-        dir = ddgi_face_dir(crease / 4u);
-    }
-    var seed = vec4<f32>(0.0);
-    if (kind == 1u) {
-        seed = seed_from_neighbor(c, cell, pos, t);
-        if (seed.a <= 0.0) {
-            seed = seed_from_coarser(c, pos, dir);
+    var value = vec3<f32>(0.0);
+    if (kind != 0u) {
+        let c = probe / ddgi_count();
+        let s = ddgi_cascade(c).origin.w;
+        let cell = ddgi_slot_cell(probe);
+        let pos = vec3<f32>(cell) * s + ddgi_probe_offset(probe).xyz;
+        let res = i32(DDGI_IRR_RES);
+        let src = ddgi_border_source(vec2<i32>(t), res);
+        var dir = ddgi_irr_texel_dir((vec2<f32>(src) + vec2<f32>(0.5)) / f32(res) * 2.0 - vec2<f32>(1.0));
+        // A crease texel starts as its face's light (ADR-5552): a crease scales nothing until the probe's own rays
+        // have filled it.
+        let crease = ddgi_crease_index(t);
+        if (crease < 24u) {
+            dir = ddgi_face_dir(crease / 4u);
         }
-    } else if (kind == 2u) {
-        seed = seed_from_coarser(c, pos, dir);
-        if (seed.a <= 0.0) {
+        var seed = vec4<f32>(0.0);
+        if (kind == 1u) {
             seed = seed_from_neighbor(c, cell, pos, t);
+            if (seed.a <= 0.0) {
+                seed = seed_from_coarser(c, pos, dir);
+            }
+        } else if (kind == 2u) {
+            seed = seed_from_coarser(c, pos, dir);
+            if (seed.a <= 0.0) {
+                seed = seed_from_neighbor(c, cell, pos, t);
+            }
         }
-    }
-    let value = ddgi_finite_or3(seed.rgb, vec3<f32>(0.0));
-    if (kind != 0u && !(seed.a > 0.0)) {
-        atomicOr(&wg_seed_miss, 1u);
+        value = ddgi_finite_or3(seed.rgb, vec3<f32>(0.0));
+        if (!(seed.a > 0.0)) {
+            atomicOr(&wg_seed_miss, 1u);
+        }
     }
     workgroupBarrier();
     // No barrier follows, so this return need not be uniform (ADR-1583).

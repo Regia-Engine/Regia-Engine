@@ -126,6 +126,34 @@ fn boxes_touch(a: &VolumeSpec, b: &VolumeSpec) -> bool {
     (0..3).all(|i| alo[i] <= bhi[i] && blo[i] <= ahi[i])
 }
 
+/// Checks spec 122 § 4 for a whole volume list. An error comes with the index of the volume it was found at: the later
+/// one when two are out of order or touch.
+pub(crate) fn validate_volumes(volumes: &[VolumeSpec]) -> Result<(), (usize, FieldError)> {
+    if volumes.len() > MAX_VOLUMES {
+        return Err((MAX_VOLUMES, FieldError::TooManyVolumes));
+    }
+    for (i, spec) in volumes.iter().enumerate() {
+        validate_volume(spec).map_err(|error| (i, error))?;
+        if i > 0 && volumes[i - 1].id >= spec.id {
+            return Err((i, bad(spec.id, "ids are not ascending and unique")));
+        }
+    }
+    for (i, a) in volumes.iter().enumerate() {
+        for (j, b) in volumes.iter().enumerate().skip(i + 1) {
+            if boxes_touch(a, b) {
+                return Err((j, FieldError::VolumesTouch { a: a.id.0, b: b.id.0 }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks a volume list without building a field: what [`VoxelField::new`] checks (`voxel_bad_volume`,
+/// `voxel_volumes_touch`, `voxel_too_many_volumes`), so a reader can refuse a list before it allocates.
+pub fn check_volumes(volumes: &[VolumeSpec]) -> Result<(), FieldError> {
+    validate_volumes(volumes).map_err(|(_, error)| error)
+}
+
 /// Linear brick index of brick `(x, y, z)` in a volume with `bricks` per axis.
 pub(crate) fn brick_index(bricks: [u16; 3], b: [u32; 3]) -> usize {
     let [nx, ny, _] = bricks.map(usize::from);
@@ -164,22 +192,7 @@ impl VoxelField {
     /// A field whose every brick is uniform: `Solid(fill)`, or `Air` when `fill` is 0. Validates the volumes
     /// (`voxel_bad_volume`, `voxel_volumes_touch`, `voxel_too_many_volumes`). State term 0.
     pub fn new(volumes: &[VolumeSpec], fill: Material) -> Result<VoxelField, FieldError> {
-        if volumes.len() > MAX_VOLUMES {
-            return Err(FieldError::TooManyVolumes);
-        }
-        for (i, spec) in volumes.iter().enumerate() {
-            validate_volume(spec)?;
-            if i > 0 && volumes[i - 1].id >= spec.id {
-                return Err(bad(spec.id, "ids are not ascending and unique"));
-            }
-        }
-        for (i, a) in volumes.iter().enumerate() {
-            for b in &volumes[i + 1..] {
-                if boxes_touch(a, b) {
-                    return Err(FieldError::VolumesTouch { a: a.id.0, b: b.id.0 });
-                }
-            }
-        }
+        validate_volumes(volumes).map_err(|(_, error)| error)?;
         let slot = if fill.0 == 0 { Slot::Air } else { Slot::Solid(fill) }.pack();
         let slots = volumes
             .iter()

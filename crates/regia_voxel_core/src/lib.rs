@@ -12,6 +12,12 @@
 //! § 6). [`VoxelField::apply_threads`] gives the same field, report and [`VoxelField::state_term`] for every thread
 //! count. [`VoxelField::field_hash`] hashes the canonical bytes, so two fields with equal voxels have equal hashes
 //! whatever ops produced them. [`OpLog`] is a byte-stable list of ops for tests, tools and replays ([`replay`]).
+//! [`VoxelField::encode`] and [`VoxelField::decode`] are the `.voxfield` file (spec 122 § 13).
+//!
+//! The queries read the solid where the trilinear interpolant of the distances is negative, inside one volume's box
+//! and with integer arithmetic only (spec 122 § 10): [`VoxelField::solid_at`] tests a point,
+//! [`VoxelField::column`] lists the floors and roofs over a point, [`VoxelField::segment`] finds the first solid
+//! point of a line, and [`VoxelField::probe_disc`] pushes a vertical disc out of a wall. None of them allocates.
 
 #![forbid(unsafe_code)]
 
@@ -19,12 +25,20 @@ mod apply;
 mod field;
 mod hash;
 mod oplog;
+mod query;
 mod shape;
+mod voxfield;
 
 pub use apply::OpReport;
-pub use field::VoxelField;
+pub use field::{VoxelField, check_volumes};
 pub use oplog::{OPLOG_VERSION, OpLog, OpLogError, ReplayError, replay};
+pub use query::{
+    Crossing, CrossingBuf, CrossingKind, DiscPush, MAX_CROSSINGS, PROBE_DIRS, PROBE_HEIGHTS, SegmentCrossing,
+};
 pub use shape::{CsgMode, Op, Shape};
+pub use voxfield::{
+    VOXFIELD_FORMAT, VOXFIELD_VERSION, VoxfieldError, voxfield_migration_sources, voxfield_schema_fingerprint,
+};
 
 /// Field units per voxel edge: distances are stored in 1/4096 of a voxel.
 pub const DIST_ONE: i32 = 4096;
@@ -55,9 +69,8 @@ pub const MAX_OP_VOXELS: u64 = 1 << 22;
 /// The version of the bits `apply` and the integer queries produce for the same inputs (spec 122 § 3 rule 10).
 pub const VOXEL_BITS_VERSION: u32 = 1;
 /// The engine's default cap on a map's resident field bytes ([`VoxelField::resident_bytes`]), 1 GiB. A project
-/// sets its own cap in `Regia.toml` (`[terrain] voxel_field_cap_mib`); the cook refuses a map above it (spec 122
-/// § 14.4). The `[terrain] voxel_field_cap_mib` setting and the cook's check arrive with the cook lane (V-05);
-/// nothing in this tree reads the setting yet.
+/// sets its own cap in `Regia.toml` (`[terrain] voxel_field_cap_mib`); the cook refuses a map above it
+/// (`voxel_over_budget`, spec 122 § 14.4).
 pub const DEFAULT_FIELD_CAP_BYTES: u64 = 1 << 30;
 
 /// A volume id, unique and ascending in a field (below [`MAX_VOLUME_ID`]; at most [`MAX_VOLUMES`] volumes).
@@ -294,7 +307,7 @@ pub enum OpError {
 
 impl OpError {
     /// The agent error code.
-    pub fn code(&self) -> &'static str {
+    pub const fn code(&self) -> &'static str {
         match self {
             OpError::BadShape => "voxel_op_bad_shape",
             OpError::BadMaterial => "voxel_op_bad_material",

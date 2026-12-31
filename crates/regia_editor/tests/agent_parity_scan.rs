@@ -55,100 +55,16 @@ struct KnownGap {
 
 /// The `gap` rows waiting for a follow-up (ADR-7452). Keep this short: every entry names the
 /// follow-up that adds its agent path. An entry whose row is no longer `gap` fails the scan too.
-///
-/// The fracture support plane's clear has its agent path (`editor.fracture_panel_set` takes
-/// `{ below_y: null }`). The Rig Graph panel has no agent methods or allowlist rows yet; its
-/// controls wait for the `riggraph.*` methods (ADR-10810).
 const KNOWN_GAPS: &[KnownGap] = &[
     KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.button(\"Open\").clicked() {",
-        follow_up: FOLLOW_RIG_GRAPH,
+        file: "dsp/view.rs",
+        text: "let keep = ui.button(\"Keep mine\");",
+        follow_up: FOLLOW_DSP_CANVAS,
     },
     KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.button(\"New\").clicked() {",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "egui::Button::new(\"Save\"),",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: ".button(\"Reset pose\")",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "egui::Button::new(\"Mirror pose\"),",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "egui::Checkbox::new(",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.selectable_label(editor.ui.axis == axis, label).clicked() {",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.selectable_label(editor.ui.mode == mode, label).clicked() {",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: ".add(egui::Checkbox::new(",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.selectable_label(editor.selected == Some(i), name).clicked() {",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.selectable_label(c.mode == mode, label).clicked() && c.mode != mode {",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.button(label).clicked() {",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.button(\"Time -\").clicked() {",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: "if ui.button(\"Time +\").clicked() {",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: ".button(\"Seed { $clip }\")",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: ".button(\"Save preset\")",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: ".button(\"Apply { $name }\")",
-        follow_up: FOLLOW_RIG_GRAPH,
-    },
-    KnownGap {
-        file: "rig_graph_panel/panel.rs",
-        text: ".button(\"Delete { $name }\")",
-        follow_up: FOLLOW_RIG_GRAPH,
+        file: "dsp/view.rs",
+        text: "let take = ui.button(\"Take theirs\");",
+        follow_up: FOLLOW_DSP_CANVAS,
     },
     KnownGap {
         file: "dsp/view.rs",
@@ -202,7 +118,7 @@ const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         file: "matgraph_editor/instance_chain.rs",
-        text: "crate::a11y_audit::name(ui.small_button(file_label(path)), egui::WidgetType::Button, &name)",
+        text: "ui.add(crate::controls::floor_button(ui, file_label(path))),",
         follow_up: FOLLOW_MATGRAPH_INSTANCE,
     },
     KnownGap {
@@ -212,7 +128,7 @@ const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         file: "mode2d/tileset_editor.rs",
-        text: ".small_button(\"Browse…\")",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
@@ -222,17 +138,17 @@ const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         file: "mode2d/tileset_editor.rs",
-        text: ".small_button(\"Select\")",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
         file: "mode2d/tileset_editor.rs",
-        text: ".small_button(\"Paint\")",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
         file: "mode2d/tileset_editor.rs",
-        text: ".small_button(\"Remove\")",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
@@ -267,22 +183,17 @@ const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         file: "mode2d/tileset_maintenance.rs",
-        text: ".small_button(\"Add rule\")",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
         file: "mode2d/tileset_maintenance.rs",
-        text: ".small_button(\"Load from last merge\")",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
         file: "mode2d/tileset_maintenance.rs",
-        text: ".small_button(\"Clear rules\")",
-        follow_up: FOLLOW_TILESET,
-    },
-    KnownGap {
-        file: "mode2d/tileset_maintenance.rs",
-        text: "ui.checkbox(",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
@@ -292,7 +203,12 @@ const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         file: "mode2d/tileset_maintenance.rs",
-        text: ".small_button(tr!(",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
@@ -302,7 +218,7 @@ const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         file: "mode2d/tileset_maintenance.rs",
-        text: ".small_button(\"Scan project maps\")",
+        text: ".add(crate::controls::floor_button(",
         follow_up: FOLLOW_TILESET,
     },
     KnownGap {
@@ -324,11 +240,6 @@ const KNOWN_GAPS: &[KnownGap] = &[
         file: "prefs_panel.rs",
         text: "&& crate::a11y_audit::glyph_button(",
         follow_up: FOLLOW_PREFS_GLYPH,
-    },
-    KnownGap {
-        file: "project.rs",
-        text: "ui.checkbox(",
-        follow_up: FOLLOW_PROJECT_CHECK,
     },
     KnownGap {
         file: "tests_panel.rs",
@@ -535,6 +446,11 @@ const KNOWN_GAPS: &[KnownGap] = &[
         text: ".selectable_label(",
         follow_up: FOLLOW_DYN_JOINT,
     },
+    KnownGap {
+        file: "terrain_corridor.rs",
+        text: "if ui.button(\"Save\").clicked() {",
+        follow_up: FOLLOW_CORRIDOR_SAVE,
+    },
 ];
 
 /// The follow-up of the DSP canvas's conflict and disk-check buttons: the mixer and patch
@@ -549,10 +465,6 @@ const FOLLOW_DYN_WIND: &str =
 const FOLLOW_DYN_BODY: &str = "editor.anim_dynamics_set_body for props of an existing body (collisions, gravity, density, damping, restitution)";
 /// Follow-up for joint and articulation axis motion that has no update method.
 const FOLLOW_DYN_JOINT: &str = "editor.anim_dynamics_set_joint for limits of an existing joint; articulation links need editor.anim_dynamics_set_articulation";
-
-/// The follow-up of the Rig Graph panel's `gap` rows.
-const FOLLOW_RIG_GRAPH: &str =
-    "lane sprint-v08-rig-graph-agent (ADR-10790): the riggraph.* methods; reclassify when it merges";
 
 /// AI history transport has no agent method for step, live or the change list yet.
 const FOLLOW_AI_HISTORY: &str =
@@ -574,8 +486,9 @@ const FOLLOW_TILESET: &str =
 const FOLLOW_PREFS_GLYPH: &str =
     "preferences glyph button; reclassify when an editor preference method sets it";
 
-/// One project checkbox has no agent method yet.
-const FOLLOW_PROJECT_CHECK: &str = "project checkbox; reclassify when an editor.project method sets it";
+/// The corridor profile's Save button has no agent method that writes the file yet.
+const FOLLOW_CORRIDOR_SAVE: &str =
+    "corridor profile file; reclassify when a terrain.corridor_* method writes a .corridor.ron";
 
 /// The test runner's buttons and filters have no agent methods yet.
 const FOLLOW_TEST_RUNNER: &str = "test runner panel controls; reclassify when editor.tests_* covers them";
@@ -588,26 +501,32 @@ const FOLLOW_VIEWPORT_BADGES: &str =
     "viewport badge buttons; reclassify when an editor.viewport method covers them";
 
 /// The problems the button `gap` rows of `allow` raise against `known`: a `gap` row no entry names,
-/// and an entry that names no `gap` row (stale). Value-editor `gap` rows carry their follow-up in
-/// their `note` instead (the scan's `unreasoned` check, ADR-7747).
+/// and an entry that names no `gap` row (stale). Each entry covers one row, because a call split over
+/// lines has a generic text (`.add(crate::controls::floor_button(`) that a new control can repeat.
+/// Value-editor `gap` rows carry their follow-up in their `note` instead (the scan's `unreasoned`
+/// check, ADR-7747).
 fn gap_problems(allow: &[AllowEntry], known: &[KnownGap]) -> Vec<String> {
     let mut problems = Vec::new();
+    let mut used = vec![false; known.len()];
     for entry in allow
         .iter()
         .filter(|e| e.class == SiteClass::Gap && !is_value_call(&e.call))
     {
-        if !known.iter().any(|k| k.file == entry.file && k.text == entry.text) {
+        let free = known
+            .iter()
+            .zip(&used)
+            .position(|(k, used)| !*used && k.file == entry.file && k.text == entry.text);
+        if let Some(index) = free {
+            used[index] = true;
+        } else {
             problems.push(format!(
                 "gap row {}:{} `{}` is not in KNOWN_GAPS: classify it (method/command with the real via, view_only, confirm, os_dialog), add its agent path, or list it with its follow-up",
                 entry.file, entry.line, entry.text
             ));
         }
     }
-    for k in known {
-        let live = allow
-            .iter()
-            .any(|e| e.class == SiteClass::Gap && e.file == k.file && e.text == k.text);
-        if !live {
+    for (k, used) in known.iter().zip(&used) {
+        if !*used {
             problems.push(format!(
                 "stale KNOWN_GAPS entry {} `{}` ({}) names no gap row: drop it",
                 k.file, k.text, k.follow_up
@@ -627,6 +546,21 @@ fn every_gap_row_is_a_known_gap() {
         problems.len(),
         problems.join("\n")
     );
+}
+
+/// Seat parity, UI to agent (spec 143 § 5): the panels whose controls all have an agent path keep
+/// it. The gap count of the other panels is held by the `seat-parity` ratchet.
+#[test]
+fn finished_panels_have_no_gap_rows() {
+    let gaps: Vec<String> = read_allowlist()
+        .iter()
+        .filter(|e| {
+            e.class == SiteClass::Gap
+                && (e.file.starts_with("rig_graph_panel/") || e.file.starts_with("procgen/"))
+        })
+        .map(|e| format!("{}:{} `{}`", e.file, e.line, e.text))
+        .collect();
+    assert!(gaps.is_empty(), "{} gap row(s):\n{}", gaps.len(), gaps.join("\n"));
 }
 
 /// The acceptance fixture for the gap rule: one new unlisted `gap` row fails, the same row listed
@@ -659,6 +593,12 @@ fn an_unlisted_gap_row_fails() {
         follow_up: "fixture follow-up 1",
     }];
     assert!(gap_problems(&one_gap, &listed).is_empty());
+    let same_text = fixture(&[
+        row("ui.button(\\\"Do it\\\")", "gap"),
+        row("ui.button(\\\"Do it\\\")", "gap"),
+    ]);
+    let problems = gap_problems(&same_text, &listed);
+    assert_eq!(problems.len(), 1, "one entry covers one row: {problems:?}");
     let problems = gap_problems(&classified, &listed);
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].starts_with("stale KNOWN_GAPS entry"), "{problems:?}");
@@ -835,6 +775,7 @@ fn a_new_unclassified_drag_value_fails_the_scan() {
          \x20   ui.add(egui::TextEdit::multiline(s));\n\
          \x20   ui.text_edit_singleline(s);\n\
          \x20   ui.text_edit_multiline(s);\n\
+         \x20   crate::controls::text_field(ui, s, \"Name\");\n\
          \x20   ui.drag_angle(a);\n\
          \x20   ui.color_edit_button_srgb(c);\n\
          }\n",
@@ -931,6 +872,46 @@ fn a_named_glyph_helper_call_is_a_site() {
     let found: Vec<(usize, &str)> = sites.iter().map(|s| (s.line, s.call.as_str())).collect();
     assert_eq!(found, [(4, "glyph_button"), (5, "bare_checkbox")], "{sites:?}");
     assert_eq!(parity_report(&sites, &[]).unlisted.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The themed buttons of `icons` and `controls` are controls at their call sites; the two modules
+/// that build them are the helpers themselves and hold no sites.
+#[test]
+fn a_themed_button_call_is_a_site() {
+    let dir = regia_test_utils::unique_temp_dir("agent-parity-themed");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).expect("dir");
+    std::fs::write(
+        src.join("controls.rs"),
+        "pub fn button(ui: &mut egui::Ui) { ui.add(styled_button(egui::Button::new(\"x\"))); }\n",
+    )
+    .expect("write");
+    std::fs::write(
+        src.join("panel.rs"),
+        "fn draw(ui: &mut egui::Ui) {\n\
+         \x20   crate::icons::icon_button(ui, kind, Icon::Plus, \"New\");\n\
+         \x20   crate::icons::icon_only_button(ui, kind, Icon::Close, \"Remove\");\n\
+         \x20   ui.add(crate::controls::styled_button(kind, \"Create\", &tokens));\n\
+         \x20   crate::controls::button(ui, kind, \"Done\");\n\
+         }\n",
+    )
+    .expect("write");
+    let sites = scan_sites(&src).expect("scan");
+    let found: Vec<(&str, usize, &str)> = sites
+        .iter()
+        .map(|s| (s.file.as_str(), s.line, s.call.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("panel.rs", 2, "icon_button"),
+            ("panel.rs", 3, "icon_only_button"),
+            ("panel.rs", 4, "styled_button"),
+            ("panel.rs", 5, "controls::button"),
+        ],
+        "{sites:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

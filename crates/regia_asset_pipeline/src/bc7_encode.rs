@@ -1325,6 +1325,13 @@ fn solid_block(color: [u8; 4]) -> [u8; 16] {
 thread_local! {
     /// Test-only work counter: candidates ranked by [`encode_block`] on this thread (the
     /// deterministic stand-in for a wall-clock speed budget).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RANKED_CANDIDATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

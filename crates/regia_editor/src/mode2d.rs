@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 
 pub use clock::AnimClock;
 
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::command::{EditorCommand, UndoStack};
 use crate::overlays::OverlayShape;
 use crate::viewport::EditorCamera;
@@ -59,6 +60,7 @@ pub mod layers;
 pub mod object_drag;
 pub mod panel;
 pub mod patterns;
+pub mod scene_view;
 pub mod tilemap_new;
 pub mod tiles;
 pub mod tileset_edit;
@@ -118,6 +120,10 @@ pub enum Mode2dError {
     /// The map could not be written.
     #[error("cannot save the map: {0}")]
     Save(String),
+    /// The map file is no longer what the document was loaded from or last saved as; nothing was
+    /// written.
+    #[error("cannot save the map: {0}")]
+    DiskChanged(String),
     /// The loaded map has unsaved edits.
     #[error("the loaded map has unsaved edits (save it, or pass `discard: true`)")]
     Unsaved,
@@ -154,6 +160,7 @@ impl Mode2dError {
             Self::Load(_) => "mode2d_load_failed",
             Self::Rules(_) => "mode2d_bad_rules",
             Self::Save(_) => "mode2d_save_failed",
+            Self::DiskChanged(_) => "mode2d_disk_changed",
             Self::Unsaved => "mode2d_unsaved",
             Self::Stamp(_) => "mode2d_bad_stamp",
             Self::NoStamp => "mode2d_no_stamp",
@@ -191,6 +198,13 @@ pub struct TileDocument {
     pub dirty: bool,
     /// The tileset images, one per tileset of the map.
     pub images: Vec<tiles::TilesetImage>,
+}
+
+impl TileDocument {
+    /// Whether `path` names this document's own file.
+    fn is_file(&self, path: &Path) -> bool {
+        crate::path_norm::same_file(path, &self.path, crate::path_norm::FOLD_CASE)
+    }
 }
 
 /// The rule set the terrain brush uses.
@@ -277,6 +291,11 @@ pub struct Mode2d {
     pub patterns: Option<patterns::PatternDoc>,
     /// An object being dragged in the pane.
     pub object_drag: Option<object_drag::ObjectDrag>,
+    /// The file of [`Self::doc`] as it was loaded or last saved (`None` for a document that was
+    /// not loaded from a file).
+    pub(crate) disk: Option<DiskBase>,
+    /// The last save was refused because the file changed on disk: the panel offers Keep mine.
+    pub(crate) disk_conflict: bool,
     stroke: Option<Stroke>,
 }
 
@@ -310,6 +329,8 @@ impl Default for Mode2d {
             dragging_guide: None,
             patterns: None,
             object_drag: None,
+            disk: None,
+            disk_conflict: false,
             stroke: None,
         }
     }
@@ -323,7 +344,7 @@ fn read_limited(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+    regia_agent::confined_fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn is_tilemap_ron(path: &Path) -> bool {
@@ -350,6 +371,8 @@ impl Mode2d {
             .position(|l| matches!(l, MapLayer::Tiles(_)))
             .unwrap_or(0);
         let images = tiles::load_images(&map, path);
+        self.disk = Some(DiskBase::new(path, text.into_bytes()));
+        self.disk_conflict = false;
         self.doc = Some(TileDocument {
             path: path.to_path_buf(),
             map,
@@ -1041,28 +1064,105 @@ fn push_command(world: &mut World, command: Box<dyn EditorCommand>) {
 
 /// Writes the document to `path` (default: its own) atomically: a temporary file next to it,
 /// then a rename. Clears `dirty` when it writes the document's own path. Returns the bytes written.
+///
+/// # Errors
+///
+/// [`Mode2dError::NoMap`], [`Mode2dError::NotTilemapRon`], [`Mode2dError::Save`], or
+/// [`Mode2dError::DiskChanged`] when the document's file changed on disk since it was loaded or
+/// saved.
 pub fn save_tilemap(mode: &mut Mode2d, path: Option<&Path>) -> Result<(PathBuf, usize), Mode2dError> {
+    save_tilemap_with(mode, path, false)
+}
+
+/// [`save_tilemap`]; with `overwrite` ("keep mine") a file that changed on disk is replaced too.
+pub(crate) fn save_tilemap_with(
+    mode: &mut Mode2d,
+    path: Option<&Path>,
+    overwrite: bool,
+) -> Result<(PathBuf, usize), Mode2dError> {
     let doc = mode.doc.as_mut().ok_or(Mode2dError::NoMap)?;
     let target = path.map_or_else(|| doc.path.clone(), Path::to_path_buf);
-    if !is_tilemap_ron(&target) {
+    let written = write_tilemap(doc, mode.disk.as_ref(), &target, overwrite);
+    mode.disk_conflict = matches!(written, Err(Mode2dError::DiskChanged(_)));
+    let base = written?;
+    let count = base.bytes.as_ref().map_or(0, Vec::len);
+    if doc.is_file(&target) {
+        doc.dirty = false;
+        mode.disk = Some(base);
+    }
+    Ok((target, count))
+}
+
+/// Writes the map to `target`; `disk` is the document's file as it was loaded or last saved, and a
+/// `target` that is that file but no longer holds those bytes is refused unless `overwrite`.
+/// Returns the file as written.
+fn write_tilemap(
+    doc: &TileDocument,
+    disk: Option<&DiskBase>,
+    target: &Path,
+    overwrite: bool,
+) -> Result<DiskBase, Mode2dError> {
+    if !is_tilemap_ron(target) {
         return Err(Mode2dError::NotTilemapRon(target.display().to_string()));
     }
+    // A lost map folder leaves unsaved strokes dirty. A compound level save can supply the folder.
+    if let Some(parent) = target.parent()
+        && !crate::guarded_save::has_output_directory(parent)
+    {
+        return Err(Mode2dError::Save(format!(
+            "missing tile map directory {}",
+            parent.display()
+        )));
+    }
     let text = doc.map.to_ron().map_err(|e| Mode2dError::Save(e.to_string()))?;
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| Mode2dError::Save("the path has no file name".into()))?;
-    let tmp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text.as_bytes())
-        .map_err(|e| Mode2dError::Save(format!("{}: {e}", tmp.display())))?;
-    if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(Mode2dError::Save(format!("{}: {e}", target.display())));
+    save_checked(target, disk, Some(text.as_bytes()), overwrite)
+        .map(|saved| saved.base)
+        .map_err(|e| match e {
+            CheckedSaveError::Conflict { .. } => Mode2dError::DiskChanged(e.to_string()),
+            _ => Mode2dError::Save(e.to_string()),
+        })
+}
+
+/// The compound save that staged the map ([`stage_dirty_tilemap`]) wrote it.
+pub(crate) fn mark_tilemap_saved(world: &mut World) {
+    if let Some(mut mode) = world.get_resource_mut::<Mode2d>() {
+        let mode = &mut *mode;
+        if let Some(doc) = mode.doc.as_mut() {
+            doc.dirty = false;
+            if let Ok(text) = doc.map.to_ron() {
+                mode.disk = Some(DiskBase::new(&doc.path, text.into_bytes()));
+            }
+            mode.disk_conflict = false;
+        }
     }
-    if crate::path_norm::same_file(&target, &doc.path, crate::path_norm::FOLD_CASE) {
-        doc.dirty = false;
-    }
-    Ok((target, text.len()))
+}
+
+/// Stages dirty tile strokes in a compound save while preserving the source document's dirty flag.
+///
+/// # Errors
+///
+/// As [`save_tilemap`].
+pub(crate) fn stage_dirty_tilemap(world: &World) -> Result<Option<(PathBuf, usize)>, Mode2dError> {
+    stage_tilemap(world, false)
+}
+
+/// [`stage_dirty_tilemap`] for a copy into another project or a recovery folder: the map's own file
+/// is not written, so it may have changed on disk.
+pub(crate) fn stage_tilemap_copy(world: &World) -> Result<Option<(PathBuf, usize)>, Mode2dError> {
+    stage_tilemap(world, true)
+}
+
+fn stage_tilemap(world: &World, copy: bool) -> Result<Option<(PathBuf, usize)>, Mode2dError> {
+    let Some((mode, doc)) = world
+        .get_resource::<Mode2d>()
+        .and_then(|mode| mode.doc.as_ref().map(|doc| (mode, doc)))
+        .filter(|(_, doc)| doc.dirty)
+    else {
+        return Ok(None);
+    };
+    let base = write_tilemap(doc, mode.disk.as_ref(), &doc.path, copy)?;
+    let count = base.bytes.as_ref().map_or(0, Vec::len);
+    Ok(Some((doc.path.clone(), count)))
 }
 
 /// Saves the 2D mode's map to its own `.tilemap.ron` when it has unsaved edits: the editor's
@@ -2418,7 +2518,8 @@ fn tilemap_save(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .map(|p| resolve_path(world, "path", p))
         .transpose()?;
     let mut mode = world.remove_resource::<Mode2d>().unwrap_or_default();
-    let result = save_tilemap(&mut mode, path.as_deref());
+    let overwrite = params.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let result = save_tilemap_with(&mut mode, path.as_deref(), overwrite);
     world.insert_resource(mode);
     let (path, bytes) = result.map_err(|e| mode2d_error(&e))?;
     Ok(json!({ "path": path.display().to_string(), "bytes": bytes }))
@@ -2596,12 +2697,15 @@ const STAMP_PARAMS: &[ParamSchema] = &[
 ];
 
 /// `editor.tilemap_save` parameters.
-const SAVE_PARAMS: &[ParamSchema] = &[param(
-    "path",
-    "string",
-    false,
-    "Another .tilemap.ron to write instead.",
-)];
+const SAVE_PARAMS: &[ParamSchema] = &[
+    param("path", "string", false, "Another .tilemap.ron to write instead."),
+    param(
+        "overwrite",
+        "boolean",
+        false,
+        "Keep mine: write even though the file changed on disk (default false).",
+    ),
+];
 
 /// The 2D mode's agent methods (with the new-map, tileset-binding and rule-editor methods of
 /// [`tilemap_new`] and [`autotile_editor`]).
@@ -2693,7 +2797,8 @@ fn core_methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "tilemap_save",
                 description: "Writes the 2D mode's map to its .tilemap.ron (or `path`) atomically; the asset watcher \
                     re-cooks it. Errors in data.mode2d_error: mode2d_no_map, mode2d_not_tilemap_ron, \
-                    mode2d_save_failed.",
+                    mode2d_save_failed, mode2d_disk_changed (the file changed on disk since it was loaded or \
+                    saved; nothing was written).",
                 params: SAVE_PARAMS,
                 result: "{ path, bytes }",
                 mutating: true,

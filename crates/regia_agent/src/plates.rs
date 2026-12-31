@@ -5,7 +5,7 @@
 //! A plate is a one-frame render-out job (`render.out_start`) taken after the shot is applied: the
 //! camera pose or named camera, the level's time of day and the render profile preset are set,
 //! `warmup_frames` frames settle the scene, and the frame (and any AOV files) is written
-//! atomically (`<name>.part`, then rename) by the render-out writer. The same shot on the same
+//! atomically (an exclusively created temporary, then rename) by the render-out writer. The same shot on the same
 //! build gives the same file hashes (lavapipe: byte for byte); nothing reads a wall clock.
 //!
 //! The call returns at once with a `plate` id; polling it with `seeing.capture_plate {plate}`
@@ -680,7 +680,7 @@ fn write_sidecar(
     frame_hash: Value,
 ) -> Result<Value, RpcError> {
     let manifest_path = out_dir.join(format!("{stem}_render_out.json"));
-    let manifest: Value = std::fs::read(&manifest_path)
+    let manifest: Value = crate::confined_fs::read(&manifest_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(|| {
@@ -700,7 +700,7 @@ fn write_sidecar(
             continue;
         };
         let path = out_dir.join(file_name);
-        let bytes = std::fs::read(&path).map_err(|e| {
+        let bytes = crate::confined_fs::read(&path).map_err(|e| {
             reasoned(
                 protocol::INTERNAL_ERROR,
                 "F0001",
@@ -729,8 +729,8 @@ fn write_sidecar(
     let bytes = serde_json::to_vec_pretty(&sidecar).map_err(|e| RpcError::internal(e.to_string()))?;
     let path = out_dir.join(format!("{stem}.plate.json"));
     let part = out_dir.join(format!("{stem}.plate.json.part"));
-    std::fs::write(&part, &bytes)
-        .and_then(|()| std::fs::rename(&part, &path))
+    crate::req_path::write_new_temp(&part, &bytes)
+        .and_then(|()| crate::confined_fs::rename(&part, &path))
         .map_err(|e| {
             reasoned(
                 protocol::INTERNAL_ERROR,
@@ -804,5 +804,20 @@ mod tests {
             "{error:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The temporary name can be guessed: a link planted there is replaced, never written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_sidecar_write_replaces_a_planted_link() {
+        let dir = regia_test_utils::unique_temp_dir("plates-link");
+        std::fs::write(dir.join("a_render_out.json"), r#"{ "files": [] }"#).expect("manifest");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").expect("victim");
+        std::os::unix::fs::symlink(&victim, dir.join("a.plate.json.part")).expect("link");
+        let shot = shot_from_json(&json!({ "name": "a" })).expect("shot");
+        write_sidecar(&dir, "a", &shot, None, Value::Null, None, Value::Null).expect("writes");
+        assert_eq!(std::fs::read(&victim).expect("victim"), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

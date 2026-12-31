@@ -45,8 +45,8 @@ use crate::compat::mesh::{TunnelFaceKind, TunnelTriangle};
 use crate::compat::sampler::TerrainSampler;
 use crate::cooked::{
     CANONICAL_VERSION, COOKED_FORMAT_VERSION, CookedMeshLayers, CookedTile, CookedTriangle, LatticeConstants,
-    MeshLayersHeader, TRI_FLAG_NO_SUPPORT, TRI_FLAG_PILOT_ONLY, TRI_FLAG_PORTAL, TriKind, WorldGeomCooked,
-    content_hash_of_bytes, encode_canonical,
+    MAX_LATTICE_N, MeshLayersHeader, TRI_FLAG_NO_SUPPORT, TRI_FLAG_PILOT_ONLY, TRI_FLAG_PORTAL, TriKind,
+    WorldGeomCooked, content_hash_of_bytes, encode_canonical,
 };
 use crate::cut::{CutError, LatticeCut, LatticeVertex, MouthFootprint};
 use crate::meshlayers::{GroundMode, LayerSource, MeshLayersDocument, MeshLayersError};
@@ -81,6 +81,36 @@ pub struct GroundInput {
     pub step_m: f32,
     /// `n * n` counts, row major (`j * n + i`, `j` along +z).
     pub counts: Vec<u16>,
+}
+
+/// Reads each volume's authored ops, after every other named file (the order of
+/// `MeshLayersDocument::named_files`), and adds their bytes to what the input hash covers.
+#[cfg(feature = "d2_voxels")]
+fn read_voxel_ops(
+    volumes: &[crate::voxel_source::VoxelVolumeSource],
+    read_file: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    files: &mut Vec<(String, Vec<u8>)>,
+) -> Result<Vec<Option<regia_voxel_core::OpLog>>, CookError> {
+    let mut out = Vec::new();
+    for volume in volumes {
+        let Some(path) = &volume.ops else {
+            out.push(None);
+            continue;
+        };
+        let bytes = read_file(path).map_err(|reason| CookError::InputMissing {
+            path: path.clone(),
+            reason,
+        })?;
+        let log = regia_voxel_core::OpLog::decode(&bytes).map_err(|e| {
+            CookError::Document(MeshLayersError::Invalid(format!(
+                "volume `{}` ops `{path}`: {e}",
+                volume.id
+            )))
+        })?;
+        files.push((path.clone(), bytes));
+        out.push(Some(log));
+    }
+    Ok(out)
 }
 
 /// What the cook reads.
@@ -209,6 +239,9 @@ pub struct CookReport {
     /// [`SHELL_COVER_WINDOW_CELLS`] blocks), against [`MAX_SHELL_COVER_WINDOWS`]. Hole shapes are
     /// counted elsewhere: a cover adds none.
     pub cover_windows: u32,
+    /// The voxel volumes (spec 122 § 11.2); empty on a map without one.
+    #[cfg(feature = "d2_voxels")]
+    pub voxels: crate::voxel_cook::VoxelCookReport,
 }
 
 /// Lattice cells per side of one shell cover window (the terrain draw's lattice window side).
@@ -263,9 +296,10 @@ pub struct GroundReport {
     /// The ring loops of all mouths together (the cut's boundary; overlapping mouths share one).
     pub rings: Vec<Vec<LatticeVertex>>,
     /// The sim-geometry bytes of the canonical section (spec 121 § 11): `pitch::sim_ground_bytes`,
-    /// which with `stage_b` includes the run-time query structures a load keeps (the query index
-    /// with its segment tables and the height pyramid; ADR-10448). The ground-coordinate axis is
-    /// not counted: the load does not keep it.
+    /// which unconditionally includes the run-time query structures a load keeps (packed support
+    /// pages, query index, segment tables and height pyramid; ADR-10448) alongside lattice counts,
+    /// overrides, pins, cut bitmaps, canonical triangles and section/portal/zone/plug metadata.
+    /// The ground-coordinate axis is not counted: the load does not keep it.
     pub sim_bytes: u64,
     /// The budget those bytes are held to.
     pub budget_bytes: u64,
@@ -284,6 +318,9 @@ pub struct CookOutput {
     pub viscells_ron: String,
     /// Every spec 121 § 10 check (`terrain.bake_report` reads this).
     pub bake_report: TerrainBakeReport,
+    /// `<map>.voxfield` (spec 122 § 13); `None` for a map without a voxel volume.
+    #[cfg(feature = "d2_voxels")]
+    pub voxfield: Option<Vec<u8>>,
 }
 
 /// Why the cook failed (agent codes in parentheses).
@@ -449,13 +486,18 @@ impl GroundInput {
     ///
     /// # Errors
     ///
-    /// [`CookError::Ground`] for fewer than 2 samples, a count list of the wrong length, a
+    /// [`CookError::Ground`] for fewer than 2 samples or more than [`MAX_LATTICE_N`], a count list of the wrong length, a
     /// non-finite or non-positive width, or a non-finite offset or step;
     /// [`CookError::ExtentTooLarge`] for a map over 2^24 mm from the origin.
     pub fn lattice(&self, ground_tile_cells: u16) -> Result<LatticeConstants, CookError> {
         let n = self.lattice_n;
         if n < 2 {
             return Err(CookError::Ground(format!("lattice_n {n} is below 2")));
+        }
+        if n > MAX_LATTICE_N {
+            return Err(CookError::Ground(format!(
+                "lattice_n {n} is above {MAX_LATTICE_N}"
+            )));
         }
         if self.counts.len() as u64 != u64::from(n) * u64::from(n) {
             return Err(CookError::Ground(format!(
@@ -1945,6 +1987,33 @@ pub fn cook_with_layers(
     inputs: &CookInputs<'_>,
     provided: &[ProvidedLayer],
 ) -> Result<CookOutput, CookError> {
+    cook_capped(inputs, provided, None)
+}
+
+/// [`cook_with_layers`] with the project's cap on the voxel field's resident bytes (`voxel_over_budget`; spec 122
+/// § 14.4) in place of `regia_voxel_core::DEFAULT_FIELD_CAP_BYTES`. The cap changes no output byte.
+///
+/// # Errors
+///
+/// As [`cook_with_layers`].
+#[cfg(feature = "d2_voxels")]
+pub fn cook_with_voxel_cap(
+    inputs: &CookInputs<'_>,
+    provided: &[ProvidedLayer],
+    cap_bytes: u64,
+) -> Result<CookOutput, CookError> {
+    cook_capped(inputs, provided, Some(cap_bytes))
+}
+
+#[cfg_attr(
+    not(feature = "d2_voxels"),
+    expect(unused_variables, reason = "the cap is read by the voxel step")
+)]
+fn cook_capped(
+    inputs: &CookInputs<'_>,
+    provided: &[ProvidedLayer],
+    voxel_cap_bytes: Option<u64>,
+) -> Result<CookOutput, CookError> {
     let _span = tracing::info_span!("meshlayers_cook").entered();
     let text = std::str::from_utf8(inputs.document)
         .map_err(|e| CookError::Document(MeshLayersError::Parse(format!("not UTF-8: {e}"))))?;
@@ -2520,16 +2589,20 @@ pub fn cook_with_layers(
             }
         })
         .collect();
+    let fine = footprints(
+        &lattice,
+        &inputs.ground.counts,
+        i64::from(crate::units::m_to_mm(settings.fine_band_m)),
+        &cut,
+        &layer_tris,
+    );
+    // The seam of a volume compares the field with the full-pitch ground, so the ground stays so there.
+    #[cfg(feature = "d2_voxels")]
+    let fine = [fine, crate::voxel_cook::footprints(&doc.voxel_volumes, &lattice)].concat();
     let pitch_inputs = PitchInputs {
         pitch_error_m: settings.pitch_error_m,
         fine_band_m: settings.fine_band_m,
-        footprints: footprints(
-            &lattice,
-            &inputs.ground.counts,
-            i64::from(crate::units::m_to_mm(settings.fine_band_m)),
-            &cut,
-            &layer_tris,
-        ),
+        footprints: fine,
     };
     let build = |levels: Vec<u8>| -> WorldGeomCooked {
         let hanging = crate::pitch::hanging_overrides(&lattice, &inputs.ground.counts, &levels);
@@ -2548,6 +2621,8 @@ pub fn cook_with_layers(
             portals: portals.clone(),
             zones: zones.clone(),
             plugs: plugs.clone(),
+            #[cfg(feature = "d2_voxels")]
+            voxels: Vec::new(),
         }
     };
     let per_side = lattice.tiles_per_side() as usize;
@@ -2668,6 +2743,8 @@ pub fn cook_with_layers(
         budget_bytes: budget,
         pitch_seam,
     };
+    #[cfg(feature = "d2_voxels")]
+    let voxel_ops = read_voxel_ops(&doc.voxel_volumes, inputs.read_file, &mut files)?;
     let named: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
     let header = MeshLayersHeader {
         version: COOKED_FORMAT_VERSION,
@@ -2710,7 +2787,11 @@ pub fn cook_with_layers(
     // `pitch::sim_ground_bytes` (ADR-10448), which builds them as a load does; the load keeps no
     // ground axis table.
     let content_hash = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let bake_report = checks::audit(&checks::AuditInputs {
+    #[cfg_attr(
+        not(feature = "d2_voxels"),
+        expect(unused_mut, reason = "the voxel step adds its checks")
+    )]
+    let mut bake_report = checks::audit(&checks::AuditInputs {
         map: map_id,
         settings,
         ground_mode: doc.ground,
@@ -2722,6 +2803,26 @@ pub fn cook_with_layers(
         content_hash: &content_hash,
         pitch_seam: report.ground.pitch_seam,
     });
+    #[cfg(feature = "d2_voxels")]
+    let (canonical, voxfield) = if doc.voxel_volumes.is_empty() {
+        (canonical, None)
+    } else {
+        let layer_ids: Vec<String> = doc.layers.iter().map(|l| l.id.clone()).collect();
+        let step = crate::voxel_cook::VoxelInputs {
+            volumes: &doc.voxel_volumes,
+            layers: &layer_ids,
+            ground: inputs.ground,
+            canonical: &canonical,
+            cut: &cut.cut,
+            seam_mm: doc.voxel_seam_mm,
+            cap_bytes: voxel_cap_bytes.unwrap_or(regia_voxel_core::DEFAULT_FIELD_CAP_BYTES),
+        };
+        let (with_table, built) =
+            crate::voxel_cook::run(&step, &canonical_bytes, &voxel_ops, &mut bake_report)?;
+        report.ground.sim_bytes = bake_report.memory_bytes;
+        report.voxels = built.report;
+        (with_table, Some(built.file))
+    };
     let presentation = presentation
         .encode()
         .map_err(|e| CookError::Ground(e.to_string()))?;
@@ -2738,5 +2839,7 @@ pub fn cook_with_layers(
         report,
         viscells_ron: emitted.text,
         bake_report,
+        #[cfg(feature = "d2_voxels")]
+        voxfield,
     })
 }

@@ -63,6 +63,8 @@ pub(crate) struct ViewGpu {
     engine_contact_on: bool,
     engine_cloud: wgpu::TextureView,
     engine_cloud_params: [f32; 4],
+    engine_precip: Option<wgpu::TextureView>,
+    engine_canopy: Option<(wgpu::Buffer, wgpu::TextureView, wgpu::TextureView, wgpu::Sampler)>,
     node_cpu: Vec<u8>,
     node_upload_last: (u32, u64),
     frame_bytes: Vec<u8>,
@@ -111,9 +113,9 @@ impl ViewGpu {
             &gpu.sky_irradiance_dummy,
             (&occluder_buffer, occluder_far_buffer.as_ref()),
         );
-        let mut cascade_bufs = Vec::with_capacity(4);
-        let mut cascade_binds = Vec::with_capacity(4);
-        for _ in 0..4 {
+        let mut cascade_bufs = Vec::with_capacity(super::TOTAL_CASCADE_SLOTS);
+        let mut cascade_binds = Vec::with_capacity(super::TOTAL_CASCADE_SLOTS);
+        for _ in 0..super::TOTAL_CASCADE_SLOTS {
             let buf = uniform("terrain view cascade", size_of::<CascadeUniform>());
             cascade_binds.push(d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("terrain view cascade bind"),
@@ -147,6 +149,9 @@ impl ViewGpu {
                 .then_some((&gpu.engine_lights_dummy, &gpu.engine_ao_dummy)),
             &gpu.engine_ao_dummy,
             &gpu.engine_csm_dummy,
+            gpu.engine_canopy_dummy
+                .as_ref()
+                .map(|(u, tv, col, s)| (u, tv, col, s)),
         );
         let identity = regia_core::glam::Mat4::IDENTITY.to_cols_array_2d();
         Self {
@@ -188,6 +193,8 @@ impl ViewGpu {
             engine_contact_on: false,
             engine_cloud: gpu.engine_ao_dummy.clone(),
             engine_cloud_params: [0.0; 4],
+            engine_precip: None,
+            engine_canopy: gpu.engine_canopy_dummy.clone(),
             node_cpu: vec![0; VIEW_NODE_CAPACITY as usize * gpu.node_stride as usize],
             node_upload_last: (0, 0),
             frame_bytes: Vec::new(),
@@ -240,6 +247,8 @@ impl TerrainGpu {
         swap(&mut self.engine_contact_on, &mut view.engine_contact_on);
         swap(&mut self.engine_cloud, &mut view.engine_cloud);
         swap(&mut self.engine_cloud_params, &mut view.engine_cloud_params);
+        swap(&mut self.engine_precip, &mut view.engine_precip);
+        swap(&mut self.engine_canopy, &mut view.engine_canopy);
         swap(&mut self.node_cpu, &mut view.node_cpu);
         swap(&mut self.node_upload_last, &mut view.node_upload_last);
         swap(&mut self.frame_bytes, &mut view.frame_bytes);
@@ -248,5 +257,60 @@ impl TerrainGpu {
         if self.node_bind_holes != self.holes_generation {
             self.rebuild_node_bind();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TerrainGpu, ViewGpu};
+
+    /// The setters of the engine bindings skip a view they already hold, and the group they
+    /// write belongs to the active camera. A fresh camera must therefore start from its own
+    /// placeholders: with the main camera's occlusion atlas or canopy density still in place, its
+    /// first frame would skip the write and draw from the placeholder group.
+    #[test]
+    fn a_fresh_camera_does_not_inherit_the_main_cameras_bindings() {
+        let Ok(device) = regia_render::RenderDevice::shared_headless() else {
+            return;
+        };
+        let map = crate::TerrainMap::from_heights(33, 33, vec![0.0; 33 * 33], 32.0, 1.0, 0.0).expect("map");
+        let layers = crate::TerrainLayers {
+            layers: vec![crate::LayerDesc::ground()],
+            ..Default::default()
+        };
+        let config = crate::CdlodConfig::default();
+        let mut gpu = TerrainGpu::new(&device, &map, &layers, &config, 1, None, None).expect("terrain");
+        let texture = device.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("occlusion atlas"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let atlas = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        gpu.set_engine_precip_occlusion(Some(&atlas));
+        let main_canopy = gpu.engine_canopy.take();
+        let mut view = ViewGpu::new(&gpu);
+        gpu.swap_view(&mut view);
+        assert_eq!(gpu.engine_precip, None, "the view holds the main camera's atlas");
+        assert_eq!(
+            gpu.engine_canopy.is_some(),
+            gpu.engine_canopy_dummy.is_some(),
+            "the view starts from the canopy placeholder"
+        );
+        gpu.swap_view(&mut view);
+        assert_eq!(
+            gpu.engine_precip.as_ref(),
+            Some(&atlas),
+            "the main camera gets its own back"
+        );
+        gpu.engine_canopy = main_canopy;
     }
 }

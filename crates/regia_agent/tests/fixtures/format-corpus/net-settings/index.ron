@@ -29,7 +29,19 @@
             version: 5,
             file: "v5.ron",
             origin: "v4.ron with the version stamp and prediction.max_correction_speed_mps added, ADR-10900",
-            exercises: "the current version: the correction speed cap (presentation only)",
+            exercises: "the prior version: the correction speed cap (presentation only)",
+        ),
+        (
+            version: 6,
+            file: "v6.ron",
+            origin: "v5.ron with the version stamp and prediction.input_delay added, ADR-16447",
+            exercises: "the current version: per-connection client-server input delay policy (spec 120 addendum A1)",
+        ),
+        (
+            version: 6,
+            file: "v6-tiered.ron",
+            origin: "v6.ron with prediction.tiered added (folded into the unreleased v6 under ADR-7724 / ADR-17213)",
+            exercises: "the same version 6: opt-in distance-tiered prediction settings (ADR-16727)",
         ),
     ],
 )

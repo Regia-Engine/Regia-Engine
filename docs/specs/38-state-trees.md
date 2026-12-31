@@ -91,6 +91,10 @@ StateTreeDef(
 )
 ```
 
+- `StateDef.enter_bind: BTreeMap<String, ContextBinding>` (v3, default empty): on entry, after `enter_set`, each key
+  takes the value of another key (`Blackboard("key")`) or of a reflected field of the agent
+  (`OwnerField(component: "Transform", field: "translation.y")`; the component by its type path or short name). A
+  boolean, a number, a string, a `Vec3` and an entity can be read. A binding that finds no such value leaves its key.
 - `StateDef.enter_set: BTreeMap<String, Literal>` (default empty); `Literal` is a new serde enum `Bool(bool) | Int(i64) |
   Float(f32) | String(String)` converting into `BbValue` (`BbValue` itself is reflect-only, and vec/entity literals are
   not authorable). Applied in key order when the state is entered,
@@ -117,7 +121,10 @@ StateTreeDef(
   referenced tree are copied in with every state name (and every child, target and `root` reference inside it) prefixed
   `prefix/`. The included root is reachable as `prefix/<its root>`; its `seed`, `state_key` and `ambient` are ignored
   and `format_version` must be 1 or 2 (older versions migrate in memory). Compile takes a loader
-  (`&dyn Fn(&str) -> Option<String>`); depth ≤ 4, cycles are an error. Includes are expanded before name checks, so
+  (`&dyn Fn(&str) -> Option<String>`); depth ≤ 4, cycles are an error. The engine's loader reads files of at most
+  1 MiB (a larger one is `include_missing`). One definition expands at most 1,024 includes in all, counted at every
+  level (`parse`; the validator's code is `include_limit`), and one tree opens at most 1,024 `bt:` and `state_tree`
+  bridges in all (`bridge_limit` in the detail of the error). Includes are expanded before name checks, so
   all v1 validation applies to the merged tree. The merged definition is what `StateTree::def()` returns.
 - New compile errors (`StateTreeError` variants, appended): `IncludeMissing(String)`, `IncludeCycle(String)`,
   `IncludeDepth`, `HoldOnEvent(String)`, `ParentOfRoot(String)`. Their agent reasons are the snake_case names
@@ -148,7 +155,7 @@ pub struct StateTreeDebug { pub disabled: Vec<String>, pub pause_on_enter: Vec<S
   both new fields at the end; this is a host-visible change (struct literals), recorded in the release fragment.
   (`StateTreeStatus` is reflected, not serde-serialized, so there is no `#[serde(default)]` to add; built form,
   ADR-5779.) The ECS system leaves a paused tree's `StateTreeInbox` alone, so events sent during a pause wait there
-  in order and none is dropped (ADR-5779). While paused (or while a layer parks the agent) the inbox keeps at most
+  in order and none is dropped (ADR-5779). While paused (or while a layer parks the agent, or it is disabled or has no tree) the inbox keeps at most
   `MAX_PENDING_EVENTS` (64) names, the newest, in order: each fixed step the oldest past that are dropped and counted
   in `StateTreeInbox.dropped` (a new `u64` field at the end, never reset), and an inbox's first drop logs one
   warning. So a long pause cannot grow the inbox without bound, and what it keeps fits the tree's queue on resume
@@ -189,7 +196,7 @@ fields, a worked guard example, how to read a trace to find why a transition did
 
 Unit tests beside the module; scenario tests in `crates/regia_ai/tests/state_tree_v2.rs` (built form, ADR-5779:
 every v2 scenario is a unit test in `crates/regia_ai/src/state_tree/tests.rs`, agent tests in
-`crates/regia_agent/src/state_tree.rs`, allocation budgets in `crates/regia_ai/tests/state_tree_alloc.rs`). Fixed steps, no sleeps,
+`crates/regia_agent_world/src/state_tree.rs`, allocation budgets in `crates/regia_ai/tests/state_tree_alloc.rs`). Fixed steps, no sleeps,
 seeds fixed, temp dirs through `regia_test_utils::unique_temp_dir`.
 
 1. **Migration.** A v1 file migrates to v2 with byte-stable output after the version line; `regia upgrade-project`

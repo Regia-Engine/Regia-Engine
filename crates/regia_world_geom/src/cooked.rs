@@ -100,10 +100,18 @@ pub struct MeshLayersHeader {
     pub ground: GroundMode,
 }
 
+/// Most samples per side of a lattice. A section names a vertex as `row * lattice_n + column` in a
+/// `u32`: with one sample more, the last row's ids are those of other vertices.
+pub const MAX_LATTICE_N: u32 = 1 << 16;
+
+/// Most triangles of one tile, and most tiles that have any: queries name a triangle by 16 bits of
+/// tile and 16 bits of place in the tile. The very last of those ids means the ground.
+pub const MAX_TILE_TRIANGLES: usize = 1 << 16;
+
 /// The lattice constants (spec 121 § 3): independent of every render setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatticeConstants {
-    /// The heightfield's sample count per side (`n`, at least 2).
+    /// The heightfield's sample count per side (`n`, 2 to [`MAX_LATTICE_N`]).
     pub lattice_n: u32,
     /// The map width, millimetres (`m_to_mm(world_width_m)`).
     pub width_mm: i32,
@@ -376,6 +384,11 @@ pub struct WorldGeomCooked {
     pub zones: Vec<CookedZone>,
     /// Blocker plugs.
     pub plugs: Vec<CookedPlug>,
+    /// Voxel volumes, ascending id (spec 122 § 11.2 item 7). Stored behind the version 3 head and only when there
+    /// is one; the version 1 and 2 layouts hold none.
+    #[cfg(feature = "d2_voxels")]
+    #[serde(skip)]
+    pub voxels: Vec<crate::voxel_table::CookedVoxelVolume>,
 }
 
 /// The head of a version 2 canonical section as stored (postcard, in field order; ADR-8816):
@@ -508,6 +521,10 @@ pub enum GeomLoadError {
     /// (`geom_extent_too_large`) a coordinate beyond 2^24 mm of the origin.
     #[error("cooked meshlayers coordinate beyond 2^24 mm of the origin")]
     ExtentTooLarge,
+    /// (`geom_voxels_mismatch`) the `.voxfield` is not the one the map was cooked with: another body hash, other
+    /// volumes, or a map without volumes.
+    #[error("the voxel field is not the one the map was cooked with")]
+    VoxelsMismatch,
 }
 
 impl GeomLoadError {
@@ -518,6 +535,7 @@ impl GeomLoadError {
             Self::NewerVersion { .. } => "geom_newer_version",
             Self::Corrupt(_) => "geom_corrupt",
             Self::ExtentTooLarge => "geom_extent_too_large",
+            Self::VoxelsMismatch => "geom_voxels_mismatch",
         }
     }
 }
@@ -542,6 +560,10 @@ pub fn encode_canonical(canonical: &WorldGeomCooked) -> Result<Vec<u8>, GeomLoad
     }
     let (count_body, count_lens, count_hashes) = encode_counts(canonical)?;
     if canonical.canonical_version == 2 {
+        #[cfg(feature = "d2_voxels")]
+        if !canonical.voxels.is_empty() {
+            return Err(corrupt("the version 2 layout holds no voxel volumes"));
+        }
         let head = postcard::to_allocvec(&CanonicalHeadRef {
             settings: &canonical.settings,
             lattice: &canonical.lattice,
@@ -567,7 +589,11 @@ pub fn encode_canonical(canonical: &WorldGeomCooked) -> Result<Vec<u8>, GeomLoad
     let pages_len =
         u32::try_from(pages_body.len()).map_err(|_| corrupt("the pages body is 4 GiB or more"))?;
     let pages_hashes = block_hashes(&pages_body);
-    let head = postcard::to_allocvec(&CanonicalHeadV3 {
+    #[cfg_attr(
+        not(feature = "d2_voxels"),
+        expect(unused_mut, reason = "only a voxel table grows the head")
+    )]
+    let mut head = postcard::to_allocvec(&CanonicalHeadV3 {
         settings: canonical.settings,
         lattice: canonical.lattice,
         ground: canonical.ground,
@@ -586,6 +612,8 @@ pub fn encode_canonical(canonical: &WorldGeomCooked) -> Result<Vec<u8>, GeomLoad
         pages_hashes,
     })
     .map_err(|e| corrupt(e.to_string()))?;
+    #[cfg(feature = "d2_voxels")]
+    crate::voxel_table::encode(&canonical.voxels, &mut head)?;
     assemble(canonical.canonical_version, &head, &[&count_body, &pages_body])
 }
 
@@ -834,7 +862,7 @@ pub fn pages_body_range(file: &[u8]) -> Result<std::ops::Range<usize>, GeomLoadE
         ));
     }
     let section = split_section_v2(parts.canonical)?;
-    let head = decode_head_v3(&section)?;
+    let (head, _) = decode_head_v3(&section)?;
     let counts = count_slice(&head, section.body)?;
     let pages_len =
         usize::try_from(head.pages_len).map_err(|_| corrupt("the pages body length does not fit"))?;
@@ -856,8 +884,8 @@ fn canonical_payload_offset(file: &[u8]) -> Result<usize, GeomLoadError> {
     let after_magic = file
         .strip_prefix(&COOKED_MAGIC)
         .ok_or_else(|| corrupt("not a cooked meshlayers file (bad magic)"))?;
-    let (_, after_version) = take_u32(after_magic)?;
-    let (_, after_header) = postcard::take_from_bytes::<MeshLayersHeader>(after_version)
+    // The header starts with the version: it is decoded whole, not after it.
+    let (_, after_header) = postcard::take_from_bytes::<MeshLayersHeader>(after_magic)
         .map_err(|e| corrupt(format!("header: {e}")))?;
     let (canonical, after_canonical) = take_bytes(after_header, "canonical section")?;
     let payload_end = file.len() - after_canonical.len();
@@ -897,7 +925,7 @@ pub fn check_count_body(canonical_bytes: &[u8]) -> Result<(), GeomLoadError> {
         }
         3 => {
             let section = split_section_v2(canonical_bytes)?;
-            let head = decode_head_v3(&section)?;
+            let (head, _) = decode_head_v3(&section)?;
             let counts = count_slice(&head, section.body)?;
             check_blocks(counts, &head.count_hashes, "count body")
         }
@@ -1093,17 +1121,31 @@ fn finish_owned(canonical: &mut WorldGeomCooked, owned: bool) -> Option<Vec<Opti
     Some(folds_of(canonical))
 }
 
-/// Decodes a version 3 head. The body's split is [`count_slice`].
-fn decode_head_v3(section: &SectionV2<'_>) -> Result<CanonicalHeadV3, GeomLoadError> {
-    let (head, rest) = postcard::take_from_bytes::<CanonicalHeadV3>(section.head)
+/// Decodes a version 3 head and returns it with the bytes behind it (the voxel table; none on a map without voxel
+/// volumes). The body's split is [`count_slice`].
+fn decode_head_v3<'a>(section: &SectionV2<'a>) -> Result<(CanonicalHeadV3, &'a [u8]), GeomLoadError> {
+    let (head, tail) = postcard::take_from_bytes::<CanonicalHeadV3>(section.head)
         .map_err(|e| corrupt(format!("canonical section: {e}")))?;
-    if !rest.is_empty() {
-        return Err(corrupt(format!(
-            "canonical section: {} trailing head bytes",
-            rest.len()
-        )));
+    check_head_tail(tail)?;
+    Ok((head, tail))
+}
+
+/// Checks the bytes behind a version 3 head: the voxel table.
+#[cfg(feature = "d2_voxels")]
+fn check_head_tail(tail: &[u8]) -> Result<(), GeomLoadError> {
+    crate::voxel_table::decode(tail).map(|_| ())
+}
+
+/// Checks the bytes behind a version 3 head: a build without `d2_voxels` reads no voxel table and refuses one.
+#[cfg(not(feature = "d2_voxels"))]
+fn check_head_tail(tail: &[u8]) -> Result<(), GeomLoadError> {
+    if tail.is_empty() {
+        return Ok(());
     }
-    Ok(head)
+    Err(corrupt(format!(
+        "canonical section: {} trailing head bytes",
+        tail.len()
+    )))
 }
 
 /// The count-body prefix of a version 3 section. The hash-list length is checked even when the
@@ -1130,8 +1172,12 @@ fn count_slice<'a>(head: &CanonicalHeadV3, body: &'a [u8]) -> Result<&'a [u8], G
     Ok(&body[..count_bytes])
 }
 
-fn shell_v3(head: CanonicalHeadV3) -> WorldGeomCooked {
-    WorldGeomCooked {
+#[cfg_attr(
+    not(feature = "d2_voxels"),
+    expect(unused_variables, reason = "the tail is the voxel table")
+)]
+fn shell_v3(head: CanonicalHeadV3, tail: &[u8]) -> Result<WorldGeomCooked, GeomLoadError> {
+    Ok(WorldGeomCooked {
         canonical_version: CANONICAL_VERSION,
         settings: head.settings,
         lattice: head.lattice,
@@ -1146,7 +1192,9 @@ fn shell_v3(head: CanonicalHeadV3) -> WorldGeomCooked {
         portals: head.portals,
         zones: head.zones,
         plugs: head.plugs,
-    }
+        #[cfg(feature = "d2_voxels")]
+        voxels: crate::voxel_table::decode(tail)?,
+    })
 }
 
 /// Version 2 bytes: full counts, then the pages and the version 3 hash, then the owned form.
@@ -1175,6 +1223,8 @@ fn decode_canonical_v2(
         portals: head.portals,
         zones: head.zones,
         plugs: head.plugs,
+        #[cfg(feature = "d2_voxels")]
+        voxels: Vec::new(),
     };
     let lens = head.count_lens;
     canonical.check_with_counts(lens.len(), |t| lens[t] as usize)?;
@@ -1193,7 +1243,7 @@ fn decode_canonical_v3(
     body_check: CountBodyCheck,
 ) -> Result<DecodedSection, GeomLoadError> {
     let section = split_section_v2(bytes)?;
-    let head = decode_head_v3(&section)?;
+    let (head, tail) = decode_head_v3(&section)?;
     let counts = count_slice(&head, section.body)?;
     let pages_body = &section.body[counts.len()..];
     if body_check == CountBodyCheck::AtLoad {
@@ -1201,7 +1251,7 @@ fn decode_canonical_v3(
     }
     check_blocks(pages_body, &head.pages_hashes, "pages body")?;
     let lens = head.count_lens.clone();
-    let mut canonical = shell_v3(head);
+    let mut canonical = shell_v3(head, tail)?;
     canonical.check_with_counts(lens.len(), |t| lens[t] as usize)?;
     let pages = crate::pages::decode_body(&canonical, pages_body)?;
     canonical.ground_counts = copy_count_blocks(counts, &lens)?;
@@ -1365,6 +1415,12 @@ impl WorldGeomCooked {
         if l.lattice_n < 2 {
             return Err(corrupt("lattice_n below 2"));
         }
+        if l.lattice_n > MAX_LATTICE_N {
+            return Err(corrupt(format!(
+                "lattice_n {} above {MAX_LATTICE_N}",
+                l.lattice_n
+            )));
+        }
         if l.width_mm <= 0 {
             return Err(corrupt("width_mm not positive"));
         }
@@ -1427,7 +1483,19 @@ impl WorldGeomCooked {
                 return Err(corrupt("tiles not in ascending (z, x) order"));
             }
         }
-        for tile in &self.tiles {
+        for (i, tile) in self.tiles.iter().enumerate() {
+            // The last id of the last tile is the queries' "ground", not a triangle.
+            let room = match i {
+                0..0xffff => MAX_TILE_TRIANGLES,
+                0xffff => MAX_TILE_TRIANGLES - 1,
+                _ => 0,
+            };
+            if tile.triangles.len() > room {
+                return Err(corrupt(format!(
+                    "tile {i} has {} triangles, more than {room}",
+                    tile.triangles.len()
+                )));
+            }
             let [ox, oz] = tile.origin_mm;
             if ox % tile_mm != 0 || oz % tile_mm != 0 {
                 return Err(corrupt("tile origin off the tile grid"));
@@ -1525,5 +1593,123 @@ impl WorldGeomCooked {
             .collect();
         all.sort_by_key(|(_, t)| (t.layer, t.index));
         all
+    }
+
+    /// Logical heap bytes (`len`) of sections, portals, zones and plugs owned by this section.
+    #[must_use]
+    pub(crate) fn metadata_len_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        let sections = self.sections.len() * size_of::<CookedSection>()
+            + self
+                .sections
+                .iter()
+                .map(|s| {
+                    s.source.len()
+                        + s.triangles.len() * size_of::<TriRange>()
+                        + s.portals.len() * size_of::<u16>()
+                })
+                .sum::<usize>();
+        let portals = self.portals.len() * size_of::<CookedPortal>()
+            + self
+                .portals
+                .iter()
+                .map(|p| p.polygon_mm.len() * size_of::<[i32; 3]>() + p.mouth.as_ref().map_or(0, String::len))
+                .sum::<usize>();
+        let zones = self.zones.len() * size_of::<CookedZone>()
+            + self.zones.iter().map(|z| z.reverb_preset.len()).sum::<usize>();
+        let plugs = self.plugs.len() * size_of::<CookedPlug>();
+        (sections + portals + zones + plugs) as u64
+    }
+
+    /// Allocated heap bytes (`capacity`) of every buffer owned by this canonical section.
+    #[must_use]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        let tile_levels = self.tile_levels.capacity() * size_of::<u8>();
+        let overrides =
+            (self.hanging_overrides.capacity() + self.ring_pins.capacity()) * size_of::<VertexHeightMm>();
+        let tiles = self.tiles.capacity() * size_of::<CookedTile>()
+            + self
+                .tiles
+                .iter()
+                .map(|t| t.triangles.capacity() * size_of::<CookedTriangle>())
+                .sum::<usize>();
+        let counts = self.ground_counts.capacity() * size_of::<Vec<u16>>()
+            + self
+                .ground_counts
+                .iter()
+                .map(|b| b.capacity() * size_of::<u16>())
+                .sum::<usize>();
+        let cuts = self.cut_bitmaps.capacity() * size_of::<CutBitmap>()
+            + self
+                .cut_bitmaps
+                .iter()
+                .map(|b| b.bits.capacity() * size_of::<u64>())
+                .sum::<usize>();
+        let sections = self.sections.capacity() * size_of::<CookedSection>()
+            + self
+                .sections
+                .iter()
+                .map(|s| {
+                    s.source.capacity()
+                        + s.triangles.capacity() * size_of::<TriRange>()
+                        + s.portals.capacity() * size_of::<u16>()
+                })
+                .sum::<usize>();
+        let portals = self.portals.capacity() * size_of::<CookedPortal>()
+            + self
+                .portals
+                .iter()
+                .map(|p| {
+                    p.polygon_mm.capacity() * size_of::<[i32; 3]>()
+                        + p.mouth.as_ref().map_or(0, String::capacity)
+                })
+                .sum::<usize>();
+        let zones = self.zones.capacity() * size_of::<CookedZone>()
+            + self
+                .zones
+                .iter()
+                .map(|z| z.reverb_preset.capacity())
+                .sum::<usize>();
+        let plugs = self.plugs.capacity() * size_of::<CookedPlug>();
+        #[cfg(feature = "d2_voxels")]
+        let voxels = self.voxels.capacity() * size_of::<crate::voxel_table::CookedVoxelVolume>()
+            + self.voxels.iter().map(|v| v.hole.capacity()).sum::<usize>();
+        #[cfg(not(feature = "d2_voxels"))]
+        let voxels = 0;
+        (tile_levels + overrides + tiles + counts + cuts + sections + portals + zones + plugs + voxels) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::cook::{CookInputs, GroundInput, cook};
+
+    /// The range is the pages body of the file, whatever the input hash in the header in front of it.
+    #[test]
+    fn the_pages_body_range_is_the_pages_body() {
+        for width_m in [64.0f32, 128.0, 256.0, 512.0] {
+            let ground = GroundInput {
+                lattice_n: 33,
+                width_m,
+                offset_m: 0.0,
+                step_m: 0.03125,
+                counts: vec![0; 33 * 33],
+            };
+            let file = cook(&CookInputs {
+                document: b"(version:1, layers:[])",
+                ground: &ground,
+                terrain: None,
+                read_file: &|_| Err("no source".into()),
+            })
+            .unwrap()
+            .file;
+            let body =
+                crate::pages::encode_body(&file.canonical, &crate::pages::build(&file.canonical)).unwrap();
+            let bytes = file.encode().unwrap();
+            assert_eq!(bytes[pages_body_range(&bytes).unwrap()], body, "{width_m} m");
+        }
     }
 }

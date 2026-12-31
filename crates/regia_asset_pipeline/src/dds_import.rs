@@ -738,9 +738,10 @@ pub(crate) struct DdsCook {
     pub(crate) payload: Vec<u8>,
 }
 
-/// The leading levels `max_size` drops (always keeping the last).
+/// The leading levels the cook edge drops (always keeping the last). The edge is
+/// [`TextureImporterSettings::fit_edge`]: `max_size`, or the diet cap when that is smaller.
 fn levels_to_skip(dds: &DdsImage, settings: &TextureImporterSettings) -> usize {
-    let max = settings.max_size.filter(|m| *m > 0).unwrap_or(u32::MAX);
+    let max = settings.fit_edge().unwrap_or(u32::MAX);
     (0..dds.levels.len() - 1)
         .take_while(|&i| (dds.width >> i).max(dds.height >> i) > max)
         .count()
@@ -1031,8 +1032,15 @@ pub(crate) fn cook_dds(
     let dds = parse_dds(bytes).map_err(|e| CookError::Dds(e.to_string()))?;
     let named = usage_from_file_name(source);
     let usage = resolve_usage(&dds, &settings, named);
-    let settings_hash =
-        *blake3::hash(format!("{};auto={usage:?};dds", settings.fingerprint()).as_bytes()).as_bytes();
+    let settings_hash = *blake3::hash(
+        format!(
+            "{};auto={usage:?};dds{}",
+            settings.fingerprint(),
+            crate::cook_diet::cap_key_text(crate::cook_diet::texture_cap())
+        )
+        .as_bytes(),
+    )
+    .as_bytes();
     let (type_path, payload) = cook_dds_image(&dds, &settings, named, platform)?;
     Ok(DdsCook {
         settings_hash,
@@ -1915,5 +1923,36 @@ pub(crate) mod tests {
             Some(BcnFormat::Bc5)
         );
         assert_eq!(passthrough_usage(BcnFormat::Bc5), TextureCookUsage::NormalMap);
+    }
+
+    /// A BC pass-through DDS honors the cook diet's edge cap, and the cap is part of the
+    /// settings hash so a cap change cannot reuse a cook that imported at another edge.
+    #[test]
+    fn kib_asset_cook_cache_dds_cap_shrinks_and_changes_the_settings_hash() {
+        let levels = chain(64, 64, |w, h| bc1_solid(w, h, 0xF800));
+        let dds = dds_bytes(64, 64, Some(b"DXT1"), None, None, &levels);
+        let dir = regia_test_utils::unique_temp_dir("kib-dds-cap");
+        let source = dir.join("assets/big.dds");
+        std::fs::create_dir_all(source.parent().expect("parent")).expect("assets");
+        std::fs::write(&source, &dds).expect("dds");
+        let capped = crate::cook_diet::with_texture_cap(Some(16), || {
+            cook_dds(&source, &dds, "assets/big.dds", &dir, "linux")
+        })
+        .expect("capped cook");
+        let tex = regia_asset::CookedTexture::from_postcard(&capped.payload).expect("texture");
+        assert!(
+            tex.width <= 16 && tex.height <= 16,
+            "diet cap 16 cooked {}x{}",
+            tex.width,
+            tex.height
+        );
+        let open = crate::cook_diet::with_texture_cap(None, || {
+            cook_dds(&source, &dds, "assets/big.dds", &dir, "linux")
+        })
+        .expect("uncapped cook");
+        assert_ne!(
+            capped.settings_hash, open.settings_hash,
+            "the diet cap is part of the DDS settings hash"
+        );
     }
 }

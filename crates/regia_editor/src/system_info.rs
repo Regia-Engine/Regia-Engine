@@ -12,12 +12,17 @@
 //! it in the OS viewer. Nothing is sent: the user reads the file, removes what they want, and
 //! attaches it wherever they report the bug. `editor.bug_report` writes the same file (or answers
 //! its text with `dry_run`).
+//!
+//! All of this text is made to be shared, so it names no person, computer, project or place on
+//! disk (ADR-16852): [`share_names`] collects the names and [`ShareNames`] takes them, and every
+//! absolute path, out of the values that come from the system and out of the log lines.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_core::privacy::ShareNames;
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
@@ -55,6 +60,20 @@ pub fn note_display_scale(ctx: &egui::Context, world: &mut World) {
 /// otherwise `<user data>/bug-reports`.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct BugReportDir(pub PathBuf);
+
+/// The names text made to be shared must not hold: this machine's home folder, account and
+/// computer names, and the open project's folder and name.
+#[must_use]
+pub fn share_names(world: &World) -> ShareNames {
+    let mut names = ShareNames::of_machine();
+    if let Some(root) = crate::mesh_source::project_root(world) {
+        names = names.with_project_root(&root);
+        if let Some(name) = crate::window_session::manifest_project_name(&root) {
+            names = names.with_project_name(&name);
+        }
+    }
+    names
+}
 
 /// The GPU adapter the editor renders with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,16 +113,18 @@ pub struct SystemInfo {
 
 impl SystemInfo {
     /// Gathers the fields from the world (render device, display scale, preferences) and the OS.
+    /// The texts that come from outside the editor (drivers, the OS, the build environment) go
+    /// through `names`, so every use of the fields is clean.
     #[must_use]
-    pub fn gather(world: &World) -> Self {
+    pub fn gather(world: &World, names: &ShareNames) -> Self {
         let _span = tracing::info_span!("system_info_gather").entered();
         let gpu = world.get_resource::<regia_render::RenderDevice>().map(|device| {
             let info = device.adapter.get_info();
             GpuInfo {
-                name: info.name,
+                name: names.hide(&info.name),
                 backend: format!("{:?}", info.backend).to_ascii_lowercase(),
-                driver: info.driver,
-                driver_info: info.driver_info,
+                driver: names.hide(&info.driver),
+                driver_info: names.hide(&info.driver_info),
             }
         });
         // The platform layer's record when the app installed one; probing reads OS files.
@@ -113,13 +134,17 @@ impl SystemInfo {
         );
         Self {
             editor_version: env!("CARGO_PKG_VERSION").to_owned(),
-            git_revision: option_env!("REGIA_GIT_HASH").unwrap_or("unknown").to_owned(),
-            profile: option_env!("REGIA_BUILD_PROFILE")
-                .unwrap_or(if cfg!(debug_assertions) { "dev" } else { "release" })
-                .to_owned(),
+            git_revision: names.hide(option_env!("REGIA_GIT_HASH").unwrap_or("unknown")),
+            profile: names.hide(
+                option_env!("REGIA_BUILD_PROFILE").unwrap_or(if cfg!(debug_assertions) {
+                    "dev"
+                } else {
+                    "release"
+                }),
+            ),
             gpu,
             os: std::env::consts::OS.to_owned(),
-            os_version,
+            os_version: names.hide(&os_version),
             arch: std::env::consts::ARCH.to_owned(),
             native_pixels_per_point: world
                 .get_resource::<DisplayScale>()
@@ -202,7 +227,7 @@ impl SystemInfo {
 /// Help ▸ Copy system information: copies [`SystemInfo::text`] and posts a notification.
 pub fn copy_system_info(ctx: &egui::Context, world: &mut World) {
     note_display_scale(ctx, world);
-    let text = SystemInfo::gather(world).text();
+    let text = SystemInfo::gather(world, &share_names(world)).text();
     ctx.copy_text(text);
     world
         .get_resource_or_insert_with(crate::notifications::Notifications::default)
@@ -216,9 +241,9 @@ pub fn copy_system_info(ctx: &egui::Context, world: &mut World) {
 }
 
 /// The newest `lines` records of the log ring, oldest first, one `LEVEL target: message` line
-/// each.
+/// each, without the paths and names [`ShareNames::hide_log_line`] takes out.
 #[must_use]
-pub fn recent_log(lines: usize) -> Vec<String> {
+pub fn recent_log(lines: usize, names: &ShareNames) -> Vec<String> {
     let query = regia_core::log::ring::LogQuery {
         limit: Some(lines.min(MAX_LOG_LINES)),
         ..Default::default()
@@ -226,7 +251,10 @@ pub fn recent_log(lines: usize) -> Vec<String> {
     let (records, _) = regia_core::log::ring::recent(&query);
     records
         .iter()
-        .map(|record| format!("{} {}: {}", record.level, record.target, record.message))
+        .map(|record| {
+            let message = names.hide_log_line(&record.message);
+            format!("{} {}: {message}", record.level, record.target)
+        })
         .collect()
 }
 
@@ -318,8 +346,9 @@ pub struct BugReport {
 /// The folder or file cannot be written.
 pub fn write_bug_report(world: &World, log_lines: usize) -> Result<BugReport, String> {
     let _span = tracing::info_span!("bug_report_write").entered();
-    let log = recent_log(log_lines);
-    let text = bug_report_text(&SystemInfo::gather(world), &log);
+    let names = share_names(world);
+    let log = recent_log(log_lines, &names);
+    let text = bug_report_text(&SystemInfo::gather(world, &names), &log);
     let dir = bug_report_dir(world);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let stamp = std::time::SystemTime::now()
@@ -378,7 +407,7 @@ fn bad(code: &str, message: impl Into<String>, hint: &str) -> RpcError {
 
 /// `editor.system_info`.
 fn system_info(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
-    Ok(SystemInfo::gather(world).to_json())
+    Ok(SystemInfo::gather(world, &share_names(world)).to_json())
 }
 
 /// `editor.bug_report { log_lines?, dry_run? }`.
@@ -403,8 +432,9 @@ fn bug_report(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         Some(_) => return Err(bad("bad_dry_run", "dry_run must be a boolean", "true or false")),
     };
     if dry_run {
-        let log = recent_log(log_lines);
-        let text = bug_report_text(&SystemInfo::gather(world), &log);
+        let names = share_names(world);
+        let log = recent_log(log_lines, &names);
+        let text = bug_report_text(&SystemInfo::gather(world, &names), &log);
         return Ok(json!({
             "path": Value::Null,
             "text": text,
@@ -443,7 +473,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     and display scale (the display's native pixels per point, null before the first UI pass; the \
                     UI-scale preference), `wgpu_hal` and `naga` (vendored: the engine's copies; upstream: the \
                     crates.io ones, a build with the upstream-wgpu-hal feature, ADR-14772), and `text`, the block \
-                    the menu item copies.",
+                    the menu item copies. No path, account, computer or project name is in the answer: one that a \
+                    driver or OS text holds is replaced by a mark such as [path] (ADR-16852).",
                 params: &[],
                 result: "{ editor_version, git_revision, profile, gpu: { name, backend, driver, driver_info } | null, \
                     os, os_version, arch, display_scale, ui_scale, wgpu_hal: vendored|upstream, \
@@ -460,7 +491,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 description: "Help ▸ Report a bug…: writes a local Markdown bug report (a template, the system \
                     information and the newest log lines) to a new file under the user data folder's bug-reports \
                     and answers its path and text; the menu item also opens it. Nothing is sent anywhere \
-                    (`sent` is always false). `dry_run` answers the text without writing. bad_log_lines, \
+                    (`sent` is always false). The text holds no absolute path and no account, computer or project name; \
+                    they are replaced by [path], [user], [host] and [project] (ADR-16852). `dry_run` answers the text without writing. bad_log_lines, \
                     bad_dry_run, bug_report_write_failed.",
                 params: &[
                     ParamSchema {
@@ -488,6 +520,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
 
 #[cfg(test)]
 mod tests {
+    use regia_test_utils::no_path_canary::Canary;
+
     use super::*;
 
     fn call(world: &mut World, name: &str, params: Value) -> Result<Value, RpcError> {
@@ -587,5 +621,107 @@ mod tests {
             assert_eq!(error.data.expect("coded")["code"], code);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Text made to be shared names no person, machine or place on disk (ADR-16852): the copied
+    /// block, `editor.system_info` and the bug report hold none of the home folder, account name,
+    /// host name, project folder, project name or a planted folder, although the values the block
+    /// is built from and the log do.
+    #[test]
+    fn shared_text_names_no_path_user_host_or_project() {
+        const CHILD: &str = "REGIA_SYSTEM_INFO_CANARY_CHILD";
+        const NAME: &str = "system_info::tests::shared_text_names_no_path_user_host_or_project";
+        if std::env::var_os(CHILD).is_none() {
+            // Names of this machine can be ordinary words (`root`), so the check runs in a process
+            // that has canary names of its own.
+            let home = regia_test_utils::TempDir::new("canary-home");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("USER", "canaryuser")
+                .env("USERNAME", "canaryuser")
+                .env("LOGNAME", "canaryuser")
+                .env("HOSTNAME", "canaryhost.example.lan")
+                .env("COMPUTERNAME", "canaryhost")
+                .output()
+                .expect("test binary starts");
+            let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+            assert!(text.contains("1 passed"), "{text}");
+            assert!(output.status.success(), "{text}");
+            return;
+        }
+
+        let planted = Canary::plant();
+        let root = planted.path().join("Canary Harbor");
+        std::fs::create_dir_all(&root).expect("project folder");
+        std::fs::write(
+            root.join(regia_core::brand::MANIFEST_FILE),
+            "[project]\nname = \"Canary Tide\"\n",
+        )
+        .expect("manifest");
+        let canary = Canary::from_env()
+            .with_planted(&planted)
+            .with_project(&root)
+            .with_value("the project folder's name", "Canary Harbor")
+            .with_value("the project's name", "Canary Tide");
+
+        let home = std::env::var("HOME").expect("set by the parent");
+        let project = root.display();
+        let mut world = World::new();
+        world.insert_resource(BugReportDir(planted.path().join("reports")));
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(regia_platform::OsInfo {
+            version: format!("9.1 canaryuser@canaryhost {home}/os {project}/os.txt Canary Tide"),
+            ..regia_platform::OsInfo::detect()
+        });
+        for line in [
+            format!("loading {project}/assets/level one.scene.ron: not found"),
+            format!("saved \"{home}/Documents/x.txt\" for canaryuser on canaryhost"),
+            format!(
+                "opened Canary Tide in Canary Harbor from {}",
+                planted.path().display()
+            ),
+            r"C:\Users\someone\x.log and file:///home/someone/y".to_owned(),
+        ] {
+            regia_core::log::ring::push("WARN", "canary_check", line);
+        }
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            copy_system_info(ui.ctx(), &mut world)
+        });
+        output.textures_delta.clear();
+        let copied = output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("copied text");
+        canary.assert_clean("the copied system information", &copied);
+
+        let info = call(&mut world, "editor.system_info", json!({})).expect("system info");
+        canary.assert_clean("editor.system_info", info.to_string());
+        assert_eq!(info["text"].as_str(), Some(copied.as_str()), "one block for both");
+        assert!(copied.contains("9.1 "), "the version itself stays: {copied}");
+
+        let dry = call(&mut world, "editor.bug_report", json!({ "dry_run": true })).expect("dry run");
+        canary.assert_clean("editor.bug_report dry_run", dry.to_string());
+        let written = call(&mut world, "editor.bug_report", json!({})).expect("report");
+        let path = PathBuf::from(written["path"].as_str().expect("path"));
+        let text = std::fs::read_to_string(&path).expect("written report");
+        canary.assert_clean("the bug report file", &text);
+        assert!(text.contains(copied.as_str()), "the same block: {text}");
+        assert!(
+            text.contains("canary_check: loading "),
+            "the log line stays: {text}"
+        );
+        assert!(text.contains("not found"), "{text}");
     }
 }

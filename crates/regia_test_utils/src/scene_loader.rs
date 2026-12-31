@@ -604,6 +604,46 @@ fn node_transform(node: &gltf::Node<'_>) -> Mat4 {
     translation * rotation * scale
 }
 
+/// `image`'s pixels as RGBA8. The importer has decoded the file already: one and two channels are grey and grey with
+/// alpha, 16-bit and float values are in native byte order.
+fn rgba8_pixels(image: &gltf::image::Data) -> Vec<u8> {
+    use gltf::image::Format;
+    let pixels = &image.pixels;
+    let narrow = || -> Vec<u8> {
+        let values = pixels.as_chunks().0.iter().map(|v| u16::from_ne_bytes(*v));
+        values.map(|v| ((u32::from(v) + 128) / 257) as u8).collect()
+    };
+    let unit = || -> Vec<u8> {
+        let values = pixels.as_chunks().0.iter().map(|v| f32::from_ne_bytes(*v));
+        values
+            .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect()
+    };
+    match image.format {
+        Format::R8 => expand_rgba8(pixels, 1),
+        Format::R8G8 => expand_rgba8(pixels, 2),
+        Format::R8G8B8 => expand_rgba8(pixels, 3),
+        Format::R8G8B8A8 => pixels.clone(),
+        Format::R16 => expand_rgba8(&narrow(), 1),
+        Format::R16G16 => expand_rgba8(&narrow(), 2),
+        Format::R16G16B16 => expand_rgba8(&narrow(), 3),
+        Format::R16G16B16A16 => narrow(),
+        Format::R32G32B32FLOAT => expand_rgba8(&unit(), 3),
+        Format::R32G32B32A32FLOAT => unit(),
+    }
+}
+
+/// Pixels of 1 (grey), 2 (grey, alpha) or 3 (colour) 8-bit channels as RGBA8.
+fn expand_rgba8(pixels: &[u8], channels: usize) -> Vec<u8> {
+    let rgba = |p: &[u8]| match *p {
+        [l] => [l, l, l, 255],
+        [l, a] => [l, l, l, a],
+        [r, g, b] => [r, g, b, 255],
+        _ => [0; 4],
+    };
+    pixels.chunks_exact(channels).flat_map(rgba).collect()
+}
+
 /// Load a glTF texture into an RGBA8 [`LabTexture`], bytes as authored.
 ///
 /// glTF colour textures (base colour, emissive) are sRGB-encoded and data
@@ -621,20 +661,7 @@ fn load_texture(
         return Some(cached.clone());
     }
     let image_data = images.get(index)?;
-    let rgba = match image_data.format {
-        gltf::image::Format::R8G8B8A8 => image_data.pixels.clone(),
-        gltf::image::Format::R8G8B8 => {
-            let mut out = Vec::with_capacity(image_data.pixels.len() / 3 * 4);
-            for chunk in image_data.pixels.chunks(3) {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-            }
-            out
-        }
-        _ => image::load_from_memory(&image_data.pixels)
-            .ok()?
-            .into_rgba8()
-            .into_raw(),
-    };
+    let rgba = rgba8_pixels(image_data);
     let width = image_data.width;
     let height = image_data.height;
     if rgba.len() != width as usize * height as usize * 4 {
@@ -866,6 +893,57 @@ mod tests {
         let still =
             gltf::Gltf::from_slice_without_validation(br#"{"asset":{"version":"2.0"}}"#).expect("parse");
         assert!(sample_clip(&still.document, &[], "Walk", 0.0, &mut local).is_ok());
+    }
+
+    /// Every pixel format the importer decodes to: grey spreads over the colour channels, the second channel of two is
+    /// alpha, and 16-bit and float values are scaled to 8 bits.
+    #[test]
+    fn every_decoded_pixel_format_becomes_rgba8() {
+        use gltf::image::Format;
+        let wide = |values: &[u16]| values.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
+        let float = |values: &[f32]| values.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
+        // 8-bit 10, 128, 200 and 255 as 16-bit values.
+        let (a, b, c, full) = (10 * 257, 128 * 257, 200 * 257, u16::MAX);
+        for (format, pixels, wanted) in [
+            (
+                Format::R8,
+                vec![10, 200],
+                vec![10, 10, 10, 255, 200, 200, 200, 255],
+            ),
+            (Format::R8G8, vec![10, 128], vec![10, 10, 10, 128]),
+            (Format::R8G8B8, vec![10, 128, 200], vec![10, 128, 200, 255]),
+            (Format::R8G8B8A8, vec![10, 128, 200, 7], vec![10, 128, 200, 7]),
+            (
+                Format::R16,
+                wide(&[a, full]),
+                vec![10, 10, 10, 255, 255, 255, 255, 255],
+            ),
+            (Format::R16G16, wide(&[a, b]), vec![10, 10, 10, 128]),
+            (Format::R16G16B16, wide(&[a, b, c]), vec![10, 128, 200, 255]),
+            (
+                Format::R16G16B16A16,
+                wide(&[a, b, c, full]),
+                vec![10, 128, 200, 255],
+            ),
+            (
+                Format::R32G32B32FLOAT,
+                float(&[0.0, 1.0, 2.0]),
+                vec![0, 255, 255, 255],
+            ),
+            (
+                Format::R32G32B32A32FLOAT,
+                float(&[1.0, 0.0, 1.0, 0.0]),
+                vec![255, 0, 255, 0],
+            ),
+        ] {
+            let image = gltf::image::Data {
+                pixels,
+                format,
+                width: (wanted.len() / 4) as u32,
+                height: 1,
+            };
+            assert_eq!(rgba8_pixels(&image), wanted, "{format:?}");
+        }
     }
 
     #[test]

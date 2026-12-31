@@ -232,8 +232,10 @@ The `.animgraph.ron` v5 nodes (ADR-10498) report two more kinds, both in meters:
 - `full_body_ik`: the worst effector's distance from its tip to its goal after the solve, unblended
   (an effector's goal is its target, moved toward the tip by the effector weight). `iterations`
   counts the passes used over all effectors, and the node stops early once every tip is within its
-  tolerance. `clamped` means at least one goal lay past its chain's length from the chain root
-  the pass solved, after earlier effectors in that pass had moved the root.
+  tolerance. Chains that share rotating joints settle on a weighted sub-base centroid and `so(3)`
+  rotation compromise independent of effector list order (ADR-16563). `clamped` means at least one
+  goal lay past its chain's length from the chain root the pass solved, after earlier effectors in
+  that pass had moved the root.
   An effector whose root and tip do not form a chain is skipped and logs `animgraph_chain_invalid`
   once. If no effector is live, the row reads `solved: false`.
 - `hand_grip`: the distance from the hand to the grip point, unblended, with `iterations` 1.

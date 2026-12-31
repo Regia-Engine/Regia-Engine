@@ -410,3 +410,29 @@ fn triangle_toi_preserves_front_face_and_centroid_fallback() {
         assert!(out.normal.is_finite() && out.point.is_finite());
     }
 }
+
+#[test]
+fn spinning_hull_sweeps_terrain_even_when_its_center_stays_level() {
+    use regia_phys_core::ccd::shape_time_of_impact;
+    use regia_phys_core::narrow::distance::{Sweep, ToiState};
+    let fixed = Sweep {
+        local_center: Vec3::ZERO,
+        c1: Vec3::ZERO,
+        c2: Vec3::ZERO,
+        q1: Quaternion::IDENTITY,
+        q2: Quaternion::IDENTITY,
+    };
+    let center = Vec3::new(0.2, 0.4, 0.3);
+    let spin = Sweep {
+        c1: center,
+        c2: center,
+        q2: Quaternion::from_axis_angle(Vec3::Z, 0.8, &regia_phys_core::PinnedLibm),
+        ..fixed
+    };
+    let hull = Shape::cuboid(1.0, 0.1, 0.2);
+    for ground in [mesh(), height()] {
+        let hit = shape_time_of_impact(&ground, &hull, &fixed, &spin, 1.0);
+        assert_eq!(hit.state, ToiState::Hit);
+        assert!(hit.fraction > 0.0 && hit.fraction < 1.0);
+    }
+}

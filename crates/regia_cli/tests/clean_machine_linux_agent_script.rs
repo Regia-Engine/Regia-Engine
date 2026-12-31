@@ -6,7 +6,10 @@
 //! order, a changed book changes the plan, a missing book fence is refused with its code, usage errors
 //! use the documented lowercase codes, and the script holds no secret and no absolute owner path.
 
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Output};
 
 fn repo() -> PathBuf {
@@ -17,6 +20,7 @@ fn script() -> PathBuf {
     repo().join("scripts/clean-machine-linux-agent.sh")
 }
 
+#[cfg(unix)]
 fn run(args: &[&str]) -> Output {
     Command::new("sh")
         .arg(script())
@@ -25,6 +29,7 @@ fn run(args: &[&str]) -> Output {
         .expect("sh runs the script")
 }
 
+#[cfg(unix)]
 fn text(out: &Output) -> String {
     format!(
         "{}{}",
@@ -34,6 +39,7 @@ fn text(out: &Output) -> String {
 }
 
 /// The plan of a dry run inside a Debian machine, reading `book`.
+#[cfg(unix)]
 fn debian_plan(book: &Path) -> Output {
     run(&[
         "--dry-run",
@@ -48,6 +54,7 @@ fn debian_plan(book: &Path) -> Output {
 }
 
 /// Copies the two book pages the script reads into a temporary book folder.
+#[cfg(unix)]
 fn copy_book(tag: &str) -> PathBuf {
     let dir = regia_test_utils::unique_temp_dir(tag);
     for page in ["start/install.md", "getting-started.md"] {
@@ -58,6 +65,8 @@ fn copy_book(tag: &str) -> PathBuf {
     dir
 }
 
+/// Requires a POSIX `sh` to syntax-check `scripts/clean-machine-linux-agent.sh`.
+#[cfg(unix)]
 #[test]
 fn the_script_parses() {
     assert!(
@@ -75,6 +84,8 @@ fn the_script_parses() {
     );
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-linux-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn the_dry_run_plan_runs_the_book_commands_in_order() {
     let out = debian_plan(&repo().join("book"));
@@ -93,6 +104,7 @@ fn the_dry_run_plan_runs_the_book_commands_in_order() {
         "regia doctor --platform linux",      // book § 4
         "regia new \"Rooftop Run\" --template first_person", // getting started § 1
         "permissions = [",                    // the build permission grant
+        "regia project seat drive --project", // the seat that allows a build
         "regia editor --headless --project",  // headless editor
         "\"event\":\"ready\"",                // waits on the ready line
         "agent.build_game",                   // the build through the editor
@@ -109,6 +121,8 @@ fn the_dry_run_plan_runs_the_book_commands_in_order() {
     }
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-linux-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn the_plan_follows_the_book_not_a_copy_in_the_script() {
     let book = copy_book("clean_machine_book_edit");
@@ -128,6 +142,8 @@ fn the_plan_follows_the_book_not_a_copy_in_the_script() {
     let _ = std::fs::remove_dir_all(&book);
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-linux-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn a_missing_book_fence_is_refused_with_its_code() {
     let book = copy_book("clean_machine_book_missing");
@@ -146,6 +162,8 @@ fn a_missing_book_fence_is_refused_with_its_code() {
     let _ = std::fs::remove_dir_all(&book);
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-linux-agent.sh --dry-run`.
+#[cfg(unix)]
 #[test]
 fn the_container_plan_caps_the_machine_and_reruns_the_script_inside() {
     let out = run(&[
@@ -178,6 +196,8 @@ fn the_container_plan_caps_the_machine_and_reruns_the_script_inside() {
     }
 }
 
+/// Requires a POSIX `sh` to execute `scripts/clean-machine-linux-agent.sh`.
+#[cfg(unix)]
 #[test]
 fn usage_errors_use_lowercase_codes() {
     let none = run(&[]);

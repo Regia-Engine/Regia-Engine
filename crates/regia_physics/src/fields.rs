@@ -30,6 +30,7 @@
 //! (Wikipedia, "Drag (physics)", "Terminal velocity"); the semi-implicit velocity update is the
 //! standard symplectic Euler step (Wikipedia, "Semi-implicit Euler method").
 
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Affine3A, Quat, Vec3};
 use regia_ecs::ecs::component::ComponentIdFor;
 use regia_ecs::prelude::*;
@@ -38,7 +39,7 @@ use regia_scene::level::LevelSettings;
 use regia_scene::{GlobalTransform, Transform};
 use tracing::{debug_span, instrument};
 
-use crate::components::{Collider, CollisionLayer, RigidBodyHandle};
+use crate::components::{BodyHandle, Collider, CollisionLayer};
 use crate::convert::{from_rapier_vec3, to_rapier_vec3};
 use crate::world::{Gravity, PhysicsSettings, PhysicsWorld};
 
@@ -302,7 +303,7 @@ pub struct FieldEffect {
 impl FieldVolume {
     /// Whether world point `p` is inside the volume placed at `pose`.
     pub fn contains(&self, pose: &FieldPose, p: Vec3) -> bool {
-        let local = pose.rotation.inverse() * (p - pose.position);
+        let local = quat_rotate(pose.rotation.inverse(), p - pose.position);
         match self {
             FieldVolume::Global => true,
             FieldVolume::Sphere { radius } => {
@@ -342,6 +343,10 @@ impl ForceField {
         if !(body.position.is_finite() && body.velocity.is_finite() && body.angular_velocity.is_finite()) {
             return None;
         }
+        // `Global` contains every point, so a bad pose reaches here through it.
+        if !(pose.position.is_finite() && pose.rotation.is_finite()) {
+            return None;
+        }
         // Force mode needs a mass; acceleration mode ignores it.
         let to_accel = match self.mode {
             FieldMode::Force => {
@@ -356,7 +361,7 @@ impl ForceField {
         let mut e = FieldEffect::default();
         match &self.kind {
             FieldKind::Directional { vector } => {
-                e.accel = pose.rotation * *vector * to_accel;
+                e.accel = quat_rotate(pose.rotation, *vector) * to_accel;
             }
             FieldKind::Radial { strength, falloff } => {
                 let to_center = pose.position - body.position;
@@ -372,7 +377,7 @@ impl ForceField {
                 max_speed,
                 falloff,
             } => {
-                let axis_w = (pose.rotation * *axis).normalize_or_zero();
+                let axis_w = quat_rotate(pose.rotation, *axis).normalize_or_zero();
                 let r = body.position - pose.position;
                 let r_perp = r - axis_w * r.dot(axis_w);
                 let d = r_perp.length();
@@ -393,7 +398,7 @@ impl ForceField {
                 }
             }
             FieldKind::Gravity { gravity } => {
-                e.gravity = Some(pose.rotation * *gravity);
+                e.gravity = Some(quat_rotate(pose.rotation, *gravity));
             }
             FieldKind::LinearDrag { coefficient } => {
                 e.lin_drag = coefficient.max(0.0) * to_accel;
@@ -412,10 +417,15 @@ impl ForceField {
                 e.ang_drag = coefficient.max(0.0) * inv_inertia;
             }
             FieldKind::ImpulsePad { impulse } => {
-                e.pad_dv = pose.rotation * *impulse * to_accel;
+                e.pad_dv = quat_rotate(pose.rotation, *impulse) * to_accel;
             }
         }
-        Some(e)
+        let finite = e.accel.is_finite()
+            && e.pad_dv.is_finite()
+            && e.gravity.is_none_or(|g| g.is_finite())
+            && e.lin_drag.is_finite()
+            && e.ang_drag.is_finite();
+        finite.then_some(e)
     }
 
     /// Whether this field is an entry impulse pad.
@@ -494,7 +504,7 @@ fn field_key(order: Option<&SpawnOrder<ForceField>>, entity: Entity) -> SpawnKey
 pub struct FieldScratch {
     fields: Vec<FieldSlot>,
     /// Each body: entity, handle, field-layer bits, whether it has any collider (own or child).
-    bodies: Vec<(Entity, RigidBodyHandle, u32, bool)>,
+    bodies: Vec<(Entity, BodyHandle, u32, bool)>,
     body_index: Vec<(u64, usize)>,
     body_table_ready: bool,
     body_membership_dirty: bool,
@@ -534,20 +544,23 @@ pub fn any_force_field(fields: Query<(), With<ForceField>>) -> bool {
 }
 
 /// The removals [`clear_pad_occupancy`] watches: any one of these components leaving an entity.
-type FieldRemovals = Remove<(ForceField, RigidBodyHandle, Collider, CollisionLayer, ChildOf)>;
+/// `RigidBodyHandle` and `Collider` removals set `PhysicsWorld::field_body_membership_dirty`
+/// from their `on_remove` hooks instead of triggering an observer system on every despawned body.
+type FieldRemovals = Remove<(ForceField, CollisionLayer, ChildOf)>;
 
 /// The plugin's one removal observer for force fields (ADR-10860): one observer, as before the
 /// body-table cache, so registering [`PhysicsPlugin`](crate::PhysicsPlugin) spawns no extra
 /// observer entity and the entities spawned after it keep the ids they had.
 ///
-/// - A removed [`ForceField`] forgets its impulse-pad occupancy (the run condition keeps
-///   [`apply_force_fields`] from running while no field exists, so the scratch could not refresh
-///   itself). Only that field's pairs go: the other pads keep their occupants, so removing or
-///   unloading one field does not re-fire every pad a body still stands in.
-/// - A removed [`RigidBodyHandle`], [`Collider`], [`CollisionLayer`] or [`ChildOf`] marks the
-///   cached field body table stale, even while no force field exists. Change ticks handle
-///   additions and edits when the system next runs. Removing only a `Collider` from a field's
-///   entity does not forget that pad's occupants.
+/// - A removed [`ForceField`] forgets its impulse-pad occupancy. [`apply_force_fields`] returns
+///   before writing forces while no field exists, so the scratch is not rebuilt on those steps.
+///   Only that field's pairs go: the other pads keep their occupants, so removing or unloading
+///   one field does not re-fire every pad a body still stands in.
+/// - A removed [`CollisionLayer`] or [`ChildOf`] marks the cached field body table stale here,
+///   and removed [`BodyHandle`] and [`Collider`] components set
+///   `PhysicsWorld::field_body_membership_dirty` from their `on_remove` hooks, even while no
+///   force field exists. Change ticks handle additions and edits when the system next runs.
+///   Removing only a `Collider` from a field's entity does not forget that pad's occupants.
 pub fn clear_pad_occupancy(
     on: On<FieldRemovals>,
     force_field: ComponentIdFor<ForceField>,
@@ -568,7 +581,7 @@ type FieldMembershipChanges<'w, 's> = Query<
     's,
     (),
     Or<(
-        Changed<RigidBodyHandle>,
+        Changed<BodyHandle>,
         Changed<Collider>,
         Changed<CollisionLayer>,
         Changed<ChildOf>,
@@ -590,7 +603,7 @@ type FieldQuery<'w, 's> = Query<
 /// Colliders on child entities (compound bodies): no body of their own, attached to the nearest
 /// ancestor body.
 type ChildCollidersQuery<'w, 's> =
-    Query<'w, 's, (Entity, &'static Collider), (Without<RigidBodyHandle>, With<ChildOf>)>;
+    Query<'w, 's, (Entity, &'static Collider), (Without<BodyHandle>, With<ChildOf>)>;
 
 /// The world pose of a field entity. A root entity's `Transform` is its world pose and is current
 /// in `FixedUpdate`; a child's pose is composed from its `Transform` chain (see
@@ -634,6 +647,7 @@ fn compose_chain(
         if let Some(local) = transform_at(node)
             && local.translation.is_finite()
             && local.rotation.is_finite()
+            && local.scale.is_finite()
         {
             world = local.compute_affine() * world;
         }
@@ -675,7 +689,7 @@ pub fn localize_under_parent(pose: FieldPose, parent: Affine3A) -> (Vec3, Quat) 
     let (_, parent_rotation, _) = parent.to_scale_rotation_translation();
     (
         parent.inverse().transform_point3(pose.position),
-        parent_rotation.inverse() * pose.rotation,
+        quat_mul(parent_rotation.inverse(), pose.rotation),
     )
 }
 
@@ -699,16 +713,29 @@ pub fn apply_force_fields(
     fields: FieldQuery,
     bodies: Query<(
         Entity,
-        &'static RigidBodyHandle,
+        &'static BodyHandle,
         Option<&'static Collider>,
         Option<&'static CollisionLayer>,
     )>,
-    body_handles: Query<&'static RigidBodyHandle>,
+    body_handles: Query<&'static BodyHandle>,
     parents: Query<&'static ChildOf>,
     transforms: Query<&'static Transform>,
     child_colliders: ChildCollidersQuery,
     membership_changes: FieldMembershipChanges,
 ) {
+    // No force field: write no force. A membership change sets the dirty flag so the body table
+    // is rebuilt when a field appears. The check is in the body because a run condition would
+    // run every fixed-step system on one thread, and leaving the system unrun would keep
+    // `Changed` filters unread across those steps.
+    if std::mem::take(&mut physics.field_body_membership_dirty) {
+        scratch.body_membership_dirty = true;
+    }
+    if fields.is_empty() {
+        if !membership_changes.is_empty() {
+            scratch.body_membership_dirty = true;
+        }
+        return;
+    }
     let _span = debug_span!("apply_force_fields").entered();
     let dt = fixed.step().as_secs_f32();
     let requested = level.map(|l| l.gravity).unwrap_or(settings.gravity);
@@ -718,12 +745,11 @@ pub fn apply_force_fields(
         requested
     } else {
         let last = gravity.0;
-        let last = if last.x.is_finite() && last.y.is_finite() && last.z.is_finite() {
+        if last.is_finite() {
             last
         } else {
             Gravity::default().0
-        };
-        from_rapier_vec3(last)
+        }
     };
 
     let scratch = &mut *scratch;
@@ -951,6 +977,49 @@ pub fn apply_force_fields(
 mod tests {
     use super::*;
 
+    /// A field placed at a non-finite pose, or whose numbers give a non-finite push, does
+    /// nothing. A global volume contains every point, so its pose is not caught by the volume.
+    #[test]
+    fn a_non_finite_pose_or_push_gives_no_effect() {
+        let body = BodySample {
+            position: Vec3::X,
+            velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            mass: 1.0,
+            inertia: 1.0,
+        };
+        let push = |vector: Vec3| ForceField::new(FieldKind::Directional { vector }, FieldVolume::Global);
+        let bad_rotation = FieldPose {
+            rotation: Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0),
+            ..FieldPose::IDENTITY
+        };
+        assert_eq!(push(Vec3::Y).effect(&bad_rotation, &body), None);
+        let bad_position = FieldPose {
+            position: Vec3::new(f32::NAN, 0.0, 0.0),
+            ..FieldPose::IDENTITY
+        };
+        assert_eq!(push(Vec3::Y).effect(&bad_position, &body), None);
+        assert_eq!(
+            push(Vec3::new(f32::INFINITY, 0.0, 0.0)).effect(&FieldPose::IDENTITY, &body),
+            None
+        );
+        assert!(push(Vec3::Y).effect(&FieldPose::IDENTITY, &body).is_some());
+    }
+
+    /// A non-finite scale in the parent chain composes like the identity, as a non-finite
+    /// translation or rotation does.
+    #[test]
+    fn a_non_finite_scale_composes_like_the_identity() {
+        let node = Entity::from_raw_u32(1).expect("an index");
+        let world = compose_chain(Some(node), &|_| None, &|_| {
+            Some(Transform {
+                scale: Vec3::new(f32::NAN, 1.0, 1.0),
+                ..Transform::from_translation(Vec3::X)
+            })
+        });
+        assert_eq!(world, Affine3A::IDENTITY);
+    }
+
     /// Regression: `radius * radius` made a negative sphere radius act like the positive one.
     /// A negative radius is an empty volume, like a negative box half extent. The capsule's
     /// radius had the same square.
@@ -1026,7 +1095,7 @@ mod tests {
         for _ in 0..after {
             app.update();
         }
-        let handle = app.world().get::<RigidBodyHandle>(body).map(|h| h.to_handle());
+        let handle = app.world().get::<BodyHandle>(body).map(|h| h.to_handle());
         let physics = app.world().resource::<PhysicsWorld>();
         let v = handle
             .and_then(|h| physics.bodies.get(h))

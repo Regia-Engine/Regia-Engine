@@ -401,15 +401,16 @@ fn register_minimap(target: pipeline_warm::WarmTargetKey) {
 
 Every frame warm that starts afterwards (`GameFrameWarm`, `FrameRenderer::warm_scene`, `warm_extracted`) renders its
 warm frame into each registered target as well, twice with the frame's post stack and once without, at the target's
-sample count. `VfxGpu::warm_formats` and `terrain_warm_formats` add the registered formats. A target created after the
-game-frame warm ran: register it, then call `GameFrameWarm::request()` (the window draws no scene while it runs), or
-keep drawing and warm a copy: hand a fresh `FrameRenderer` to `PipelineWarmQueue::warm_renderer` with a warm that
-renders the frame into the new target, and when `RendererWarm::take` returns it, call
-`runtime.adopt_warm_pipelines(&mut copy)` before the first frame into the target. A renderer that already draws adopts
-by key (ADR-14268): the forward sets, lite color pipelines, GPU-driven color variants and post output pipelines the
-copy built and it lacks; keys it has stay its own. The copy must come from the same device, shader epoch and material
-anisotropy, or nothing moves. Switching the window to MSAA mid-play is the same case: register `(window format, 4)`
-before the warm, or warm a copy at 4 samples and adopt before switching.
+sample count. `VfxGpu::warm_formats` and `terrain_warm_formats` add the registered formats. A target registered after
+the game-frame warm ran is picked up automatically by `GameFrameWarm::poll_late_targets` on the window path: it warms
+a fresh copy `FrameRenderer` on `PipelineWarmQueue` without blanking or holding the scene (no `GameFrameWarm::request()`
+required) and adopts the missing keyed sets into the live renderer (`FrameRenderer::adopt_warm_pipelines`) once the
+worker completes. A host driving `FrameRenderer` manually can also warm a copy renderer with
+`FrameRenderer::warm_target_keys` and call `runtime.adopt_warm_pipelines(&mut copy)` before the first frame into the
+target. A renderer that already draws adopts by key (ADR-14268): the forward sets, lite color pipelines, GPU-driven
+color variants and post output pipelines the copy built and it lacks; keys it has stay its own. The copy must come from
+the same device, shader epoch and material anisotropy, or nothing moves. Switching the window to MSAA mid-play is the
+same case: register `(window format, 4)` before the warm, or register it after and wait for `GameFrameWarm::late_target_status().pending` to clear before switching.
 
 Check: `cargo test -p regia_render --test late_target_adopt` (lavapipe): a renderer that drew into `Rgba8Unorm`
 adopts a copy's `Bgra8UnormSrgb` pipelines and its frames into that target, with and without post, create no
@@ -426,7 +427,9 @@ forward-set key axes the renderer had no set for (`first_set`, `format`, `sample
 `sun_rt`, `studio_off`, `restir_di`). A late set with `new_axes: ["format"]` is an unregistered target; `["samples"]`
 an MSAA switch; `thread: warm_worker` was compiled off the frame thread (no stall, but the warm did not cover it).
 
-- Telemetry: the `pipeline_after_warmup` event lists `creates` with these fields; the frame summary's
+- Telemetry: the `pipeline_after_warmup` warning lists the frame-thread `creates` with these fields; a frame whose
+  late creations were all on warm workers raises the `pipeline_async_completed` info event instead (ADR-16325), so the
+  warning count is what play waited for. The frame summary's
   `created_after_warmup` has `sites` (per kind, label, format, samples and thread, with a count), `unnamed`
   (creations the 32-entry ring had overwritten), `frame_thread` and `warm_worker`. The counts are kept on every frame,
   so the rate-limited event loses nothing.
@@ -510,11 +513,15 @@ after a driver update, or after a game update that changed a map.
 {"jsonrpc":"2.0","id":6,"method":"render.pipeline_warm","params":{}}
 ```
 
-No new error codes. A glTF mesh source with a skin or morph targets (its JSON's `skins`, a
-primitive's `targets`) also warms a skinned and a morphed stand-in with its material (ADR-10181).
-What the CLI loader does not see: content the game spawns from code, a glTF's own materials (an
-empty `material`), and terrain or effects a level does not carry as components; prepare those
-from the game with `run_on`.
+No new error codes. `regia prepare --scene` enumerates a glTF/GLB mesh source's own materials (when `MeshSource.material`
+is empty: alpha mode, double-sided, unlit, transmission, iridescence/thin-film, clearcoat, and texture slots) along with
+skinned and morphed stand-ins, attaches terrain and VFX/decal warm jobs for level and project terrain/effects assets, and
+reads project `.prefab.ron` files and any optional `prepare-content.ron` manifest for code-spawned content. Running
+`regia prepare --project <DIR>` without `--scene` on a project containing `Regia.toml` or `build_info.json` discovers
+the project's maps (packaged `prepare_maps` plus uncatalogued `.level.ron` / `.level.d` files) and uncatalogued
+materials automatically. In-process hosts can additionally register code-spawned materials and warm jobs via
+`regia_render::prepare::register_spawned_content` so `prepare::run` and `prepare::run_on` fold them into the stamp and
+warm them before play.
 
 ## Compile heap after warm-up
 

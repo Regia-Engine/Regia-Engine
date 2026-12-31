@@ -249,7 +249,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Uniform scale (OBJ has no unit; default 1 = meters).",
                     },
                 ],
-                result: "{ objects, vertices, triangles, materials, textures, warnings, glb_bytes }",
+                result: "{ objects, vertices, triangles, materials, textures, truncated, warnings, glb_bytes }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -348,6 +348,15 @@ mod tests {
         assert_eq!(ok["objects"], 1);
         assert_eq!(ok["triangles"], 2);
         assert_eq!(ok["vertices"], 4);
+        assert_eq!(ok["truncated"], false);
+        let cut = obj_inspect_method(
+            &mut world,
+            &json!({ "text": "v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\nv 0 1" }),
+        )
+        .expect("the statements before the cut import");
+        assert_eq!(cut["triangles"], 1);
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(cut["warnings"].as_array().map(Vec::len), Some(1));
         let code = |error: &RpcError| {
             error
                 .data
@@ -363,6 +372,7 @@ mod tests {
             (json!({ "path": "absent-regia-doc-path.obj" }), "obj_io"),
             (json!({ "text": "v 0 0 0\nf 1 2 3\n" }), "obj_parse"),
             (json!({ "text": "v 0 0 0\n" }), "obj_no_mesh"),
+            (json!({ "text": "v 0 0 0\nv 1 0" }), "obj_truncated"),
         ];
         for (params, expected) in cases {
             let error = obj_inspect_method(&mut world, &params).expect_err("must fail");

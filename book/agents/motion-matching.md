@@ -86,6 +86,9 @@ changes. Error codes (in brackets in the message): `motion_bad_number`, `motion_
     aim_yaw?, turn_rate? }` with finite numbers (velocity within +-100 m/s, turn rate within +-100 rad/s).
   - `[no_predictor]` (`anim.motion_match_set`): `predict` was passed but the entity has no `TrajectoryPredictor`.
   - `[bad_times]` (`anim.mm_predict`): `times` is not 1 to 16 numbers in (0, 10] seconds.
+  - `[bad_custom_feature]` (`anim.motion_match`, `anim.motion_match_set`): `custom_features` is not
+    an array of `{ name, value, weight? }` matching the database's custom channels (unknown/duplicate
+    name, scalar/vector mismatch, non-finite value, or weight outside `0..=1000`).
 
 ## Verify a locomotion change
 
@@ -274,7 +277,9 @@ The source checks (`issues`) are `motiondb_unknown_tag`, `motiondb_no_mirror_tab
 `motiondb_bad_span`, `motiondb_too_many_tags` (errors the build refuses) and `motiondb_overlapping_spans` (a warning).
 Error codes (`data.reason`): `motiondb_no_project`, `motiondb_bad_path` (not a relative `.motiondb.ron` path inside
 the project), `motiondb_file_not_found`, `motiondb_bad_source` (the file does not parse), `motiondb_no_document`,
-`motiondb_bad_entry`, `motiondb_bad_span`, `motiondb_unknown_tag`, `motiondb_bad_op`, `motiondb_io_failed`.
+`motiondb_bad_entry`, `motiondb_bad_span`, `motiondb_unknown_tag`, `motiondb_bad_op`, `motiondb_io_failed`,
+`motiondb_disk_changed` (the file changed on disk since it was opened or saved; nothing was written, `overwrite: true`
+on the `save` op keeps the open document).
 
 ```text
 editor.motiondb_inspect {"path": "anim/hero.motiondb.ron"}
@@ -328,6 +333,22 @@ scope adds to the matcher's own filter and is strict: if nothing is eligible the
 - `anim.motion_match { entity }` shows `scope: { require, forbid }` while one is active and `montage_scope: { rules,
   active }` with the component.
 - `anim.motion_match_set { entity, scope: { require: ["stagger"] } }` sets a scope by hand; `scope: null` clears it.
+
+## Custom feature channels
+
+A `.motiondb.ron` v3 database with per-clip `custom_features` (ADR-15797, ADR-15976) cooks those
+named scalar and vector channels into its normalized feature vectors. See
+[Motion database custom feature channels](motiondb-custom-features.md) for how an out-of-process
+tool maps clip tags, spans, and continuous features onto motiondb channels:
+
+- `anim.motion_match_database` lists `custom_channels: [{ name, kind, dims, start, weight }]`.
+- `anim.motion_match` reports `database.custom_channels`, `playback.custom_features`, active
+  `custom_features`, per-channel costs in `candidates[i].custom_channels`, and accepts
+  `custom_features: [{ name, value, weight? }]` to probe a query (weight `0` reproduces the v2
+  baseline).
+- `anim.motion_match_set` accepts `custom_features: [...]` to drive live searches and
+  `custom_features: null` to clear back to the v2 baseline (`[bad_custom_feature]` on invalid
+  channel inputs).
 
 ## The mm_locomotion sample
 

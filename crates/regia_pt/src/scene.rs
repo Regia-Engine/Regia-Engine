@@ -620,17 +620,21 @@ pub enum PtCloudDensity {
     },
 }
 
-/// Phase function of a [`PtCloudField`]: a mix of two Henyey–Greenstein lobes,
-/// `forward_weight · HG(forward_g) + (1 − forward_weight) · HG(back_g)`. Sampled exactly (a lobe
-/// by its weight, then HG by inversion), so the sampling weight is 1.
+/// Phase function of a [`PtCloudField`]: the Henyey–Greenstein forward lobe blended with a
+/// Draine back-scatter lobe, `forward_weight · HG(forward_g) + (1 − forward_weight) ·
+/// Draine(back_g, draine_alpha)`. Sampled exactly (a lobe by its weight, Henyey–Greenstein by
+/// inversion, the Draine lobe by its `(1 + alpha cos²θ)` rejection), so the sampling weight is 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PtCloudPhase {
-    /// Asymmetry of the first lobe, `-0.99..=0.99`.
+    /// Asymmetry of the forward (Henyey–Greenstein) lobe, `-0.99..=0.99`.
     pub forward_g: f32,
-    /// Asymmetry of the second lobe, `-0.99..=0.99`.
+    /// Asymmetry of the back-scatter (Draine) lobe, `-0.99..=0.99`.
     pub back_g: f32,
-    /// Weight of the first lobe, `0..=1`.
+    /// Weight of the forward lobe, `0..=1`.
     pub forward_weight: f32,
+    /// Strength `alpha` of the Draine `(1 + alpha cos²θ)` factor. 0 makes the back lobe a plain
+    /// Henyey–Greenstein (the pre-Mie two-lobe phase).
+    pub draine_alpha: f32,
 }
 
 impl PtCloudPhase {
@@ -640,6 +644,7 @@ impl PtCloudPhase {
         forward_g: regia_render::CLOUD_DROPLET_ASYMMETRY,
         back_g: 0.0,
         forward_weight: 1.0,
+        draine_alpha: 0.0,
     };
 
     /// The raster march's first octave, `mix(HG(0.8), HG(−0.3), 0.3)` (`dual_hg` in
@@ -648,7 +653,21 @@ impl PtCloudPhase {
         forward_g: 0.8,
         back_g: -0.3,
         forward_weight: 0.7,
+        draine_alpha: 0.0,
     };
+
+    /// The approximate Mie droplet phase (Jendersie & d'Eon 2023), fitted to a droplet of
+    /// `diameter_um` micrometres ([`regia_render::cloud_mie::CloudMiePhase::for_droplet`]).
+    #[must_use]
+    pub fn mie(diameter_um: f32) -> Self {
+        let m = regia_render::cloud_mie::CloudMiePhase::for_droplet(diameter_um);
+        Self {
+            forward_g: m.g_hg,
+            back_g: m.g_draine,
+            forward_weight: 1.0 - m.w_draine,
+            draine_alpha: m.alpha,
+        }
+    }
 }
 
 /// A volumetric cloud layer as a participating medium (ADR-2127): the raster sky's own density
@@ -675,15 +694,17 @@ pub struct PtCloudField {
 }
 
 impl PtCloudField {
-    /// The physical reference of `settings`: albedo 1, droplet phase, curl on (the look of the
-    /// quality presets that draw clouds), the raster sky's density.
+    /// The physical reference of `settings`: albedo 1, the approximate Mie droplet phase of the
+    /// settings' droplet diameter, curl on (the look of the quality presets that draw clouds),
+    /// the raster sky's density.
     #[must_use]
     pub fn from_settings(settings: regia_render::CloudSettings, planet_radius_m: f32) -> Self {
+        let phase = PtCloudPhase::mie(settings.droplet_diameter_um);
         Self {
             settings,
             planet_radius_m,
             albedo: 1.0,
-            phase: PtCloudPhase::DROPLET,
+            phase,
             curl: true,
             density: PtCloudDensity::Noise,
         }

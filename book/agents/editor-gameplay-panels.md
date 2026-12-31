@@ -205,7 +205,7 @@ Errors are `F0002` (`F0003` for `camera_file_not_found` through `camera.load`) w
 | `camera_panel_name_taken` | cameras | `add_rig`, `duplicate_rig`, `rename_rig`: the asset has a rig of that name. |
 | `camera_panel_unknown_transition` | cameras | `edit`: no transition at that `owner` and `index`. |
 | `camera_panel_nothing_to_undo`, `camera_panel_nothing_to_redo` | cameras | `undo`, `redo`: the history has no step. |
-| `camera_panel_io` | cameras | `save`: the file cannot be written. |
+| `camera_panel_io` | cameras | `save`: the file cannot be written, another user locked it, or it changed on disk since it was loaded or saved. |
 
 A `reload` of a definition that does not compile answers the reason of `statetree.compile` (`book/agents/state-tree.md`), and the driver and
 state tree calls forward the codes of the methods they wrap.

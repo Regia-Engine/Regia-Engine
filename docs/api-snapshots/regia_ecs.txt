@@ -360,11 +360,13 @@ spawn_order::SpawnOrder impl Default	impl<C: Component> Default for SpawnOrder<C
 spawn_order::SpawnOrder impl Reflect	derive(Reflect)
 spawn_order::SpawnOrder impl Resource	derive(Resource)
 spawn_order::SpawnOrder::get	impl<C: Component> SpawnOrder<C>: pub fn get(&self, _: Entity) -> Option<u64>
+spawn_order::SpawnOrder::has_removal	impl<C: Component> SpawnOrder<C>: pub fn has_removal<R: SpawnOrderRemoval>(&self) -> bool
 spawn_order::SpawnOrder::is_empty	impl<C: Component> SpawnOrder<C>: pub fn is_empty(&self) -> bool
 spawn_order::SpawnOrder::is_tracking	impl<C: Component> SpawnOrder<C>: pub fn is_tracking(&self) -> bool
 spawn_order::SpawnOrder::key	impl<C: Component> SpawnOrder<C>: pub fn key(&self, _: Entity) -> SpawnKey
 spawn_order::SpawnOrder::len	impl<C: Component> SpawnOrder<C>: pub fn len(&self) -> usize
 spawn_order::SpawnOrder::sort_by_spawn	impl<C: Component> SpawnOrder<C>: pub fn sort_by_spawn<T>(&self, _: &mut[T], _: impl Fn(&T) -> Entity)
+spawn_order::SpawnOrderRemoval	pub trait SpawnOrderRemoval: 'static { fn removed(_: DeferredWorld<'_>, _: HookContext); .. }
 spawn_order::TrackSpawnOrderError	pub enum TrackSpawnOrderError { ComponentInUse, HooksTaken }
 spawn_order::TrackSpawnOrderError impl Clone	derive(Clone)
 spawn_order::TrackSpawnOrderError impl Copy	derive(Copy)
@@ -375,6 +377,7 @@ spawn_order::track_shared_spawn_order	pub fn track_shared_spawn_order<C: Compone
 spawn_order::track_spawn_order	pub fn track_spawn_order<C: Component>(_: &mut World) -> bool
 spawn_order::try_track_shared_spawn_order	pub fn try_track_shared_spawn_order<C: Component>(_: &mut World) -> Result<(), TrackSpawnOrderError>
 spawn_order::try_track_spawn_order	pub fn try_track_spawn_order<C: Component>(_: &mut World) -> Result<(), TrackSpawnOrderError>
+spawn_order::try_track_spawn_order_with_removal	pub fn try_track_spawn_order_with_removal<C: Component, R: SpawnOrderRemoval>(_: &mut World) -> Result<(), TrackSpawnOrderError>
 state	pub mod state
 state::*	pub use bevy_state::condition::*
 state::*	pub use bevy_state::state::*

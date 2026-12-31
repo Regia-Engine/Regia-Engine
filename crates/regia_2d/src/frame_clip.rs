@@ -81,7 +81,9 @@ impl ClipFrame {
 ///
 /// A data asset (`*.data.ron`, type path `regia_2d::frame_clip::SpriteClip`); register it with
 /// `Sprite2dPlugin` (which does) or `RegisterDataAssetExt::register_data_asset`.
-#[derive(Reflect, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// `fps` is an `f32`, so the clip is [`PartialEq`] and not [`Eq`].
+#[derive(Reflect, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[reflect(Default)]
 pub struct SpriteClip {
     /// The atlas the frames come from (a [`Sprite::atlas`] value). Empty keeps the sprite's atlas.
@@ -98,6 +100,10 @@ pub struct SpriteClip {
     pub frames: Vec<ClipFrame>,
     /// Start over after the last frame (true) or hold it (false).
     pub looping: bool,
+    /// Frames per second the clip was authored at. `0.0` (the default, and the value a file gets
+    /// when it omits the field) means playback follows each frame's `duration_ms`.
+    #[serde(default)]
+    pub fps: f32,
 }
 
 impl Default for SpriteClip {
@@ -110,6 +116,7 @@ impl Default for SpriteClip {
             spacing: [0, 0],
             frames: Vec::new(),
             looping: true,
+            fps: 0.0,
         }
     }
 }
@@ -471,6 +478,7 @@ mod tests {
                 ClipFrame::new(2, 1, 150),
             ],
             looping: true,
+            fps: 0.0,
         }
     }
 
@@ -715,6 +723,7 @@ mod tests {
             spacing: [0, 0],
             frames: vec![ClipFrame::new(0, 0, 60), ClipFrame::new(1, 0, 60)],
             looping: true,
+            fps: 0.0,
         };
         write_cooked(&updated);
         world.resource_scope(|world, mut server: Mut<AssetServer>| {

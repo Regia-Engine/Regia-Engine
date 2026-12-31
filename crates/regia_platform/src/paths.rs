@@ -127,12 +127,7 @@ pub fn free_space(path: &Path) -> std::io::Result<u64> {
 }
 
 // iOS has `statvfs` too (ADR-10753: the Simulator test run found it `Unsupported`).
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
-))]
+#[cfg(unix)]
 fn volume_free_space(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     // The `statvfs` field types differ per platform; all of them widen to u64.
@@ -172,13 +167,7 @@ fn volume_free_space(path: &Path) -> std::io::Result<u64> {
     Ok(free)
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    windows
-)))]
+#[cfg(not(any(unix, windows)))]
 fn volume_free_space(_path: &Path) -> std::io::Result<u64> {
     Err(std::io::ErrorKind::Unsupported.into())
 }

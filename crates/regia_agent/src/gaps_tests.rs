@@ -541,7 +541,7 @@ fn job_ids_route_to_registry_or_provider() {
 
 /// A cancelled run ends even when the "cargo" leaves a child holding its output open: the run's
 /// process group is killed, and the worker stops waiting for the pipes after a grace period.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn cancelling_a_run_ends_the_job_and_its_children() {
     let root = regia_test_utils::unique_temp_dir("run-tests-cancel");
@@ -585,12 +585,10 @@ fn cancelling_a_run_ends_the_job_and_its_children() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(last["state"], "cancelled", "{last}");
-    let proc_dir = PathBuf::from(format!("/proc/{child_pid}"));
     let mut gone = false;
     for _ in 0..500 {
         // A killed child may linger as a zombie until its reaper runs; both count as stopped.
-        let state = std::fs::read_to_string(proc_dir.join("stat")).unwrap_or_default();
-        if state.is_empty() || state.contains(") Z ") {
+        if !regia_test_utils::process::process_running(child_pid) {
             gone = true;
             break;
         }

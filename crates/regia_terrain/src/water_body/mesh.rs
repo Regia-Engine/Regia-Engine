@@ -21,10 +21,18 @@ use super::{MAX_BODIES, WaterBody, WaterShape};
 /// Grid cells per side of a plane body.
 pub const PLANE_GRID: u32 = 8;
 
+/// Most grid cells per side of a plane body drawn finer for the world displacement field
+/// ([`build_mesh_with_plane_cell`], ADR-16462).
+pub const PLANE_GRID_WORLD_MAX: u32 = 128;
+
 /// Half widths beyond which a vertex is "no bank" (a plane): the shader skips the lateral tests.
 pub const PLANE_HALF_WIDTH: f32 = 1.0e9;
 
-/// One water vertex (48 bytes; the layout `water_body.wgsl` reads).
+/// Steepest rise of a ribbon's surface its vertices report (m per m, about 89.4 degrees), so a
+/// near-vertical fall keeps finite depths and normals in the shader.
+pub const MAX_GRADE: f32 = 100.0;
+
+/// One water vertex (52 bytes; the layout `water_body.wgsl` reads).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct WaterVertex {
@@ -44,6 +52,18 @@ pub struct WaterVertex {
     /// tangent) and across it (`right`). A ribbon uses its distance from the source and its
     /// lateral offset, which stay continuous around bends; a plane uses its world position.
     pub ripple: [f32; 2],
+    /// Rise of a ribbon's surface along the flow (m per m in plan, negative downhill, within
+    /// ±[`MAX_GRADE`]); 0 on every other body.
+    pub grade: f32,
+}
+
+impl WaterVertex {
+    /// The fields as `VsIn` of `water_body.wgsl` numbers them. Every pipeline that draws the bodies' mesh reads this
+    /// list, so a new field reaches all of them.
+    pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Uint32, 2 => Float32x2, 3 => Float32x2, 4 => Float32, 5 => Float32, 6 => Float32x2,
+        7 => Float32
+    ];
 }
 
 /// The vertices and indices of a frame's water bodies.
@@ -71,11 +91,23 @@ pub fn lateral_profile(x: f32) -> f32 {
 /// ([`WaterBody::active_swell`]) gets its index but no vertices (the ring grid draws it).
 #[must_use]
 pub fn build_mesh(bodies: &[&WaterBody]) -> (WaterMesh, Vec<Option<u32>>) {
+    build_mesh_with_plane_cell(bodies, None)
+}
+
+/// [`build_mesh`], with plane bodies split into cells of at most `plane_cell` meters (from
+/// [`PLANE_GRID`] up to [`PLANE_GRID_WORLD_MAX`] cells per side) when it is `Some`: while the
+/// world displacement field runs, the vertex lift then follows a ring narrower than the
+/// [`PLANE_GRID`] cells (ADR-16462). `None` is exactly [`build_mesh`].
+#[must_use]
+pub fn build_mesh_with_plane_cell(
+    bodies: &[&WaterBody],
+    plane_cell: Option<f32>,
+) -> (WaterMesh, Vec<Option<u32>>) {
     let mut mesh = WaterMesh::default();
     let mut slots = Vec::with_capacity(bodies.len());
     let mut next = 0u32;
     for body in bodies {
-        if next as usize >= MAX_BODIES || body.validate().is_err() {
+        if next as usize >= MAX_BODIES || body.validate_for_surface().is_err() {
             slots.push(None);
             continue;
         }
@@ -85,14 +117,29 @@ pub fn build_mesh(bodies: &[&WaterBody]) -> (WaterMesh, Vec<Option<u32>>) {
                 center,
                 half_extent,
                 flow,
-            } => push_plane(&mut mesh, next, *center, *half_extent, *flow),
+            } => push_plane(
+                &mut mesh,
+                next,
+                *center,
+                *half_extent,
+                *flow,
+                plane_cells(*half_extent, plane_cell),
+            ),
             WaterShape::Ribbon { .. } => push_ribbon(&mut mesh, next, body),
             WaterShape::Outline {
                 level,
                 outline,
                 holes,
                 flow,
-            } => push_outline(&mut mesh, next, *level, outline, holes, *flow),
+            } => push_outline(
+                &mut mesh,
+                next,
+                *level,
+                outline,
+                holes,
+                *flow,
+                body.active_swell().is_some() || body.active_ocean().is_some(),
+            ),
             WaterShape::Mesh { vertices, indices } => push_surface_mesh(&mut mesh, next, vertices, indices),
         }
         slots.push(Some(next));
@@ -101,9 +148,22 @@ pub fn build_mesh(bodies: &[&WaterBody]) -> (WaterMesh, Vec<Option<u32>>) {
     (mesh, slots)
 }
 
-fn push_plane(mesh: &mut WaterMesh, body: u32, center: [f32; 3], half: [f32; 2], flow: [f32; 2]) {
+/// Cells per side of a plane of half extent `half`: [`PLANE_GRID`], or enough for cells of at
+/// most `cell` meters on the longer side, capped at [`PLANE_GRID_WORLD_MAX`].
+fn plane_cells(half: [f32; 2], cell: Option<f32>) -> u32 {
+    let Some(cell) = cell.filter(|c| c.is_finite() && *c > 0.0) else {
+        return PLANE_GRID;
+    };
+    let want = (2.0 * half[0].max(half[1]) / cell).ceil();
+    if want.is_finite() {
+        (want.min(PLANE_GRID_WORLD_MAX as f32) as u32).max(PLANE_GRID)
+    } else {
+        PLANE_GRID_WORLD_MAX
+    }
+}
+
+fn push_plane(mesh: &mut WaterMesh, body: u32, center: [f32; 3], half: [f32; 2], flow: [f32; 2], n: u32) {
     let base = mesh.vertices.len() as u32;
-    let n = PLANE_GRID;
     for j in 0..=n {
         for i in 0..=n {
             let u = i as f32 / n as f32 * 2.0 - 1.0;
@@ -117,6 +177,7 @@ fn push_plane(mesh: &mut WaterMesh, body: u32, center: [f32; 3], half: [f32; 2],
                 half_width: PLANE_HALF_WIDTH,
                 // Tangent (right.y, -right.x) = (0, -1) and right (1, 0).
                 ripple: [-(center[2] + v * half[1]), center[0] + u * half[0]],
+                grade: 0.0,
             });
         }
     }
@@ -130,10 +191,14 @@ fn push_outline(
     outline: &[[f32; 2]],
     holes: &[Vec<[f32; 2]>],
     flow: [f32; 2],
+    waves: bool,
 ) {
-    let Ok(tri) = super::outline::triangulate_outline(outline, holes) else {
+    let Ok(mut tri) = super::outline::triangulate_outline(outline, holes) else {
         return;
     };
+    if waves {
+        refine_lake(&mut tri);
+    }
     let base = mesh.vertices.len() as u32;
     mesh.vertices
         .extend(tri.vertices.iter().map(|&[x, z]| WaterVertex {
@@ -144,8 +209,52 @@ fn push_outline(
             lateral: 0.0,
             half_width: PLANE_HALF_WIDTH,
             ripple: [-z, x],
+            grade: 0.0,
         }));
     mesh.indices.extend(tri.indices.iter().map(|i| base + i));
+}
+
+/// Split whole levels at shared midpoints. A partial level would leave T-junctions
+/// whose sides separate as the waves move. Keep the previous level if the next one
+/// cannot fit in the per-lake vertex budget.
+fn refine_lake(tri: &mut super::OutlineTriangulation) {
+    use std::collections::BTreeMap;
+    const MAX_VERTICES: usize = 8192;
+    const EDGE: f32 = 2.0;
+    for _ in 0..8 {
+        let triangles = tri.indices.as_chunks::<3>().0;
+        let long = triangles.iter().any(|&[a, b, c]| {
+            [(a, b), (b, c), (c, a)].into_iter().any(|(u, v)| {
+                let [p, q] = [u, v].map(|i| tri.vertices[i as usize]);
+                (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > EDGE * EDGE
+            })
+        });
+        if !long {
+            break;
+        }
+        let base = tri.vertices.len();
+        if base + tri.indices.len() / 2 > MAX_VERTICES {
+            break;
+        }
+        let mut edges = BTreeMap::new();
+        let mut next = Vec::with_capacity(4 * tri.indices.len());
+        for &[a, b, c] in triangles {
+            let [ab, bc, ca] = [(a, b), (b, c), (c, a)].map(|(u, v)| {
+                *edges.entry((u.min(v), u.max(v))).or_insert_with(|| {
+                    let [p, q] = [u, v].map(|i| tri.vertices[i as usize]);
+                    let index = tri.vertices.len() as u32;
+                    tri.vertices.push([p[0].midpoint(q[0]), p[1].midpoint(q[1])]);
+                    index
+                })
+            });
+            if tri.vertices.len() > MAX_VERTICES {
+                tri.vertices.truncate(base);
+                return;
+            }
+            next.extend([a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
+        }
+        tri.indices = next;
+    }
 }
 
 /// An imported surface mesh (ADR-14610): its own triangles, unchanged, with the per-vertex flow.
@@ -163,6 +272,7 @@ fn push_surface_mesh(mesh: &mut WaterMesh, body: u32, vertices: &[super::WaterMe
             lateral: 0.0,
             half_width: PLANE_HALF_WIDTH,
             ripple: [-z, x],
+            grade: 0.0,
         }
     }));
     mesh.indices.extend(indices.iter().map(|i| base + i));
@@ -193,6 +303,7 @@ fn push_ribbon(mesh: &mut WaterMesh, body: u32, water: &WaterBody) {
         let len = (tx * tx + tz * tz).sqrt().max(1.0e-6);
         tx /= len;
         tz /= len;
+        let grade = ((next[1] - prev[1]) / len).clamp(-MAX_GRADE, MAX_GRADE);
         let right = [-tz, tx];
         let p = points[i];
         let half = 0.5 * p.width;
@@ -217,10 +328,32 @@ fn push_ribbon(mesh: &mut WaterMesh, body: u32, water: &WaterBody) {
                 lateral,
                 half_width: half,
                 ripple: [along, lateral],
+                grade,
             });
         }
     }
+    let first = mesh.indices.len();
     push_grid_indices(mesh, base, COLUMNS.len() as u32, count as u32);
+    wind_downward(&mesh.vertices, &mut mesh.indices[first..]);
+}
+
+/// Turns every triangle that winds upward around, so the front face of each is its underside: the
+/// shader reads the side of a ribbon the eye is on from it (ADR-17421). [`push_grid_indices`]
+/// winds a ribbon downward already, except where the inner bank of a sharp bend folds the strip
+/// back over itself. A triangle without area in plan has no upper side and stays as it is.
+fn wind_downward(vertices: &[WaterVertex], indices: &mut [u32]) {
+    for triangle in indices.as_chunks_mut::<3>().0 {
+        let [a, b, c] = [0, 1, 2].map(|k| vertices[triangle[k] as usize].position);
+        if normal_y(a, b, c) > 0.0 {
+            triangle.swap(1, 2);
+        }
+    }
+}
+
+/// The y part of the triangle's right-handed normal (twice its signed area in plan): positive when
+/// it winds upward.
+fn normal_y(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2])
 }
 
 /// The ring grid in offsets from its center (x, z) and its triangle list: an inner square of
@@ -384,6 +517,7 @@ pub fn build_ring_mesh(grid: &RingGrid, bodies: &[(u32, [f32; 2])]) -> WaterMesh
             lateral: 0.0,
             half_width: PLANE_HALF_WIDTH,
             ripple: [0.0, 0.0],
+            grade: 0.0,
         }));
         mesh.indices.extend(indices.iter().map(|i| base + i));
     }
@@ -424,8 +558,98 @@ mod tests {
     }
 
     #[test]
-    fn vertex_is_48_bytes() {
-        assert_eq!(size_of::<WaterVertex>(), 48);
+    fn vertex_is_52_bytes() {
+        assert_eq!(size_of::<WaterVertex>(), 52);
+        assert_eq!(std::mem::offset_of!(WaterVertex, grade), 48);
+        let last = WaterVertex::ATTRIBUTES[7];
+        assert_eq!(last.offset + last.format.size(), size_of::<WaterVertex>() as u64);
+    }
+
+    fn ribbon_of(points: &[[f32; 3]], width: f32) -> WaterMesh {
+        let points = points
+            .iter()
+            .map(|&position| RibbonPoint {
+                position,
+                width,
+                depth: 0.3,
+                speed: None,
+            })
+            .collect();
+        let body = WaterBody::ribbon(points, WaterLook::clear_stream());
+        let (mesh, slots) = build_mesh(&[&body]);
+        assert_eq!(slots, vec![Some(0)]);
+        mesh
+    }
+
+    fn plan_normals(mesh: &WaterMesh) -> Vec<f32> {
+        mesh.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|k| mesh.vertices[t[k] as usize].position);
+                normal_y(a, b, c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_ribbon_triangle_winds_downward() {
+        // A steep straight ribbon in each direction, and a hairpin narrower than the ribbon is
+        // wide: its inner bank folds back over the strip.
+        let straight = [[0.0, 8.0, 0.0], [3.0, 5.0, 4.0], [6.0, 2.0, 8.0]];
+        let back: Vec<[f32; 3]> = straight.iter().map(|p| [-p[0], p[1], -p[2]]).collect();
+        let hairpin: Vec<[f32; 3]> = (0..9)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::PI / 8.0;
+                [2.0 * a.cos(), 4.0 - 0.3 * i as f32, 2.0 * a.sin()]
+            })
+            .collect();
+        for points in [&straight[..], &back, &hairpin] {
+            let mesh = ribbon_of(points, 8.0);
+            assert!(plan_normals(&mesh).iter().all(|y| *y <= 0.0));
+        }
+        // The hairpin does fold: the plain grid winding has triangles of both kinds there.
+        let mesh = ribbon_of(&hairpin, 8.0);
+        let mut plain = WaterMesh {
+            vertices: mesh.vertices.clone(),
+            indices: Vec::new(),
+        };
+        push_grid_indices(&mut plain, 0, COLUMNS.len() as u32, hairpin.len() as u32);
+        assert!(plan_normals(&plain).iter().any(|y| *y > 0.0));
+        assert!(plan_normals(&plain).iter().any(|y| *y < 0.0));
+        // Only the winding changes: the same triangles over the same vertices.
+        let (wound, _) = mesh.indices.as_chunks::<3>();
+        let (as_built, _) = plain.indices.as_chunks::<3>();
+        for (a, b) in wound.iter().zip(as_built) {
+            let sorted = |t: &[u32; 3]| {
+                let mut t = *t;
+                t.sort_unstable();
+                t
+            };
+            assert_eq!(sorted(a), sorted(b));
+        }
+    }
+
+    #[test]
+    fn grade_is_the_rise_along_the_flow() {
+        // 3 m down over 5 m in plan, then level: the middle row averages both.
+        let mesh = ribbon_of(&[[0.0, 3.0, 0.0], [3.0, 0.0, 4.0], [6.0, 0.0, 8.0]], 2.0);
+        for (row, grade) in [-0.6f32, -0.3, 0.0].into_iter().enumerate() {
+            for v in &mesh.vertices[row * 7..row * 7 + 7] {
+                assert!((v.grade - grade).abs() < 1.0e-6, "row {row}: {}", v.grade);
+                // The gradient the shader forms from it points along the flow's tangent.
+                let along = [v.right[1] * v.grade, -v.right[0] * v.grade];
+                assert!((along[0] - 0.6 * grade).abs() < 1.0e-6 && (along[1] - 0.8 * grade).abs() < 1.0e-6);
+            }
+        }
+        // A near-vertical fall stays finite.
+        let fall = ribbon_of(&[[0.0, 50.0, 0.0], [0.001, 0.0, 0.0]], 2.0);
+        assert!(fall.vertices.iter().all(|v| v.grade == -MAX_GRADE));
+        // Every other body is level.
+        let lake = WaterBody::plane([0.0, 1.0, 0.0], [20.0, 10.0], WaterLook::lake());
+        let (mesh, _) = build_mesh(&[&lake]);
+        assert!(mesh.vertices.iter().all(|v| v.grade == 0.0));
     }
 
     #[test]
@@ -462,6 +686,24 @@ mod tests {
             row[5].position[2] - row[3].position[2],
         ];
         assert!(side[0] * row[3].right[0] + side[1] * row[3].right[1] > 0.99);
+    }
+
+    #[test]
+    fn plane_cells_follow_the_world_field() {
+        assert_eq!(plane_cells([80.0, 80.0], None), PLANE_GRID);
+        assert_eq!(plane_cells([80.0, 80.0], Some(2.5)), 64);
+        assert_eq!(plane_cells([80.0, 20.0], Some(1.0)), PLANE_GRID_WORLD_MAX);
+        assert_eq!(plane_cells([4.0, 4.0], Some(2.5)), PLANE_GRID);
+        assert_eq!(plane_cells([80.0, 80.0], Some(0.0)), PLANE_GRID);
+        assert_eq!(plane_cells([80.0, 80.0], Some(f32::NAN)), PLANE_GRID);
+        let lake = WaterBody::plane([0.0, 0.0, 0.0], [80.0, 80.0], WaterLook::lake());
+        let (coarse, _) = build_mesh(&[&lake]);
+        let (same, _) = build_mesh_with_plane_cell(&[&lake], None);
+        assert_eq!(coarse.vertices, same.vertices);
+        assert_eq!(coarse.indices, same.indices);
+        let (fine, _) = build_mesh_with_plane_cell(&[&lake], Some(2.5));
+        assert_eq!(fine.vertices.len(), 65 * 65);
+        assert_eq!(fine.indices.len(), 64 * 64 * 6);
     }
 
     #[test]

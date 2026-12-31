@@ -15,7 +15,7 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
 use regia_framework::character::{
     Character, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState, RootMotionApply,
-    RootMotionDriven, use_rapier_character_controller,
+    RootMotionDriven, use_physics_character_controller,
 };
 use regia_physics::{CharacterBody, Collider, ColliderShape, PhysicsPose, RigidBody};
 use regia_scene::Transform;
@@ -31,7 +31,7 @@ fn app() -> App {
     app.insert_resource(fixed)
         .add_plugins(regia_physics::PhysicsPlugin)
         .add_plugins((CharacterPlugin, AnimationPlugin));
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     app
 }
 
@@ -288,7 +288,7 @@ fn hitched_root_motion_sweeps_in_fixed_quanta_and_matches_steady_pacing() {
         app.insert_resource(fixed)
             .add_plugins(regia_physics::PhysicsPlugin)
             .add_plugins((CharacterPlugin, AnimationPlugin));
-        use_rapier_character_controller(&mut app);
+        use_physics_character_controller(&mut app);
         // Ground and a thin wall whose face is at z = -0.5.
         static_box(&mut app, Vec3::new(20.0, 0.5, 20.0), Vec3::new(0.0, -0.5, 0.0));
         static_box(&mut app, Vec3::new(5.0, 2.0, 0.05), Vec3::new(0.0, 2.0, -0.55));
@@ -402,7 +402,7 @@ fn hitched_root_motion_on_a_moving_platform_matches_steady_pacing() {
         app.insert_resource(fixed)
             .add_plugins(regia_physics::PhysicsPlugin)
             .add_plugins((CharacterPlugin, AnimationPlugin));
-        use_rapier_character_controller(&mut app);
+        use_physics_character_controller(&mut app);
         // A 2 m/s platform the character root-motion-walks across (−Z at 10 m/s).
         sliding_platform(&mut app, 2.0);
         app
@@ -558,7 +558,7 @@ fn hitched_root_motion_pushes_a_dynamic_body_like_steady_pacing() {
         app.insert_resource(fixed)
             .add_plugins(regia_physics::PhysicsPlugin)
             .add_plugins((CharacterPlugin, AnimationPlugin));
-        use_rapier_character_controller(&mut app);
+        use_physics_character_controller(&mut app);
         static_box(&mut app, Vec3::new(20.0, 0.5, 20.0), Vec3::new(0.0, -0.5, 0.0));
         app
     };
@@ -693,7 +693,7 @@ fn large_root_motion_bank_over_32_fixed_steps_matches_steady_pacing() {
         app.insert_resource(fixed)
             .add_plugins(regia_physics::PhysicsPlugin)
             .add_plugins((CharacterPlugin, AnimationPlugin));
-        use_rapier_character_controller(&mut app);
+        use_physics_character_controller(&mut app);
         // Ground and a thin wall whose face is at z = -0.5.
         static_box(&mut app, Vec3::new(20.0, 0.5, 20.0), Vec3::new(0.0, -0.5, 0.0));
         static_box(&mut app, Vec3::new(5.0, 2.0, 0.05), Vec3::new(0.0, 2.0, -0.55));

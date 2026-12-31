@@ -14,6 +14,13 @@ use crate::pose::Pose;
 // count test). Not compiled into any other build.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static FULL_GLOBALS_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

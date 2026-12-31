@@ -109,6 +109,16 @@ impl ContactSettings {
     }
 }
 
+/// One step of the contact hysteresis: whether a foot at height `h` above its lowest point, moving
+/// at speed `v`, is planted, given whether it was planted the frame before.
+pub fn next_contact(planted: bool, h: f32, v: f32, settings: &ContactSettings) -> bool {
+    if planted {
+        !(h > settings.height_off || v > settings.speed_off)
+    } else {
+        h <= settings.height_on && v <= settings.speed_on
+    }
+}
+
 /// The contact labels of one foot over consecutive frames: `heights[i]` above the foot's lowest
 /// point and `speeds[i]`, with hysteresis. A looping clip runs one warm-up lap first, so the
 /// label of frame 0 continues the end of the loop.
@@ -119,23 +129,16 @@ pub fn label_contacts(
     settings: &ContactSettings,
 ) -> Vec<bool> {
     let n = heights.len().min(speeds.len());
-    let next = |planted: bool, h: f32, v: f32| {
-        if planted {
-            !(h > settings.height_off || v > settings.speed_off)
-        } else {
-            h <= settings.height_on && v <= settings.speed_on
-        }
-    };
     let samples = || heights.iter().zip(speeds).take(n);
     let mut planted = false;
     if looping {
         for (&h, &v) in samples() {
-            planted = next(planted, h, v);
+            planted = next_contact(planted, h, v, settings);
         }
     }
     let mut out = Vec::with_capacity(n);
     for (&h, &v) in samples() {
-        planted = next(planted, h, v);
+        planted = next_contact(planted, h, v, settings);
         out.push(planted);
     }
     out

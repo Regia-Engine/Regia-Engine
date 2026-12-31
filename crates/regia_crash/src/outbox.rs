@@ -23,6 +23,7 @@
 //! split across two parts; a line longer than the cap is cut on a UTF-8 character boundary. The
 //! live session's unfinished last line is held until it ends (see [`OutboxSources::live`]).
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::reporter::{CrashReporter, header_safe_name, scrub_upload};
+use crate::reporter::{CrashReporter, header_safe_name, open_no_follow, opened_directly, scrub_upload};
 use crate::transport::UploadTransport;
 
 /// Default part cap: 256 KiB of scrubbed body per part.
@@ -753,9 +754,9 @@ fn observe(path: &Path) -> Result<Option<Observed>, String> {
     if !meta.file_type().is_file() {
         return Err("not a regular file".into());
     }
-    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let mut file = open_no_follow(path).map_err(|error| error.to_string())?;
     let meta = file.metadata().map_err(|error| error.to_string())?;
-    if !meta.is_file() {
+    if !opened_directly(path, &file) {
         return Err("not a regular file".into());
     }
     let len = meta.len();
@@ -845,7 +846,8 @@ fn read_part(
     };
     // The scrubber redacts a private-key block from its BEGIN line on, so a part must never end
     // inside one: the next part would start with key lines and no BEGIN.
-    if let Some(block) = open_key_block(&window[..cut]) {
+    let more = !reaches_end || cut < window.len();
+    if let Some(block) = open_key_block(&window[..cut], more) {
         if block > 0 {
             cut = block;
         } else {
@@ -875,6 +877,15 @@ fn read_part(
             Some(newline) => newline + 1,
             None => utf8_cut(&window[..half]),
         };
+        // The smaller cut may land inside a key block that the first one held whole.
+        if let Some(block) = open_key_block(&window[..cut], true) {
+            cut = if block > 0 {
+                block
+            } else {
+                // The part starts with the block: it scrubs to one mark, so all of it fits.
+                key_block_end(&window).unwrap_or(window.len())
+            };
+        }
         body = scrub_and_filter(&window[..cut]);
     }
     Ok(Some(Part {
@@ -1051,7 +1062,7 @@ fn filter_token_line(trimmed: &str, allowed: &[String]) -> Option<String> {
             if !listed {
                 continue;
             }
-            let object = filter_json_object(trimmed, at, i, allowed)?;
+            let object = filter_json_object(trimmed, at, i, allowed, 0)?;
             if key.is_none() && object == "{}" {
                 continue;
             }
@@ -1079,6 +1090,11 @@ fn is_field_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Deepest nesting of objects and arrays the field filter follows; a line nested deeper is dropped.
+/// The filter calls itself once per level, so the depth of a log line must not be the depth of the
+/// upload thread's stack.
+const MAX_JSON_DEPTH: usize = 64;
+
 /// Filters a line that is exactly one JSON object. Returns `None` if it does not parse (the caller
 /// then treats it as a token line, which drops what it cannot parse).
 fn filter_json_object_line(trimmed: &str, allowed: &[String]) -> Option<String> {
@@ -1086,7 +1102,7 @@ fn filter_json_object_line(trimmed: &str, allowed: &[String]) -> Option<String> 
     if scan_json_value(trimmed.as_bytes(), 0, end)? != end {
         return None;
     }
-    filter_json_object(trimmed, 0, end, allowed)
+    filter_json_object(trimmed, 0, end, allowed, 0)
 }
 
 fn skip_json_ws(bytes: &[u8], mut p: usize, end: usize) -> usize {
@@ -1098,10 +1114,10 @@ fn skip_json_ws(bytes: &[u8], mut p: usize, end: usize) -> usize {
 
 /// Filters the JSON object `s[start..end]` (`{` at `start`, `}` at `end - 1`), keeping only keys
 /// in `allowed` and filtering kept object and array values recursively. `None` if it does not
-/// parse.
-fn filter_json_object(s: &str, start: usize, end: usize, allowed: &[String]) -> Option<String> {
+/// parse or is nested deeper than [`MAX_JSON_DEPTH`].
+fn filter_json_object(s: &str, start: usize, end: usize, allowed: &[String], depth: usize) -> Option<String> {
     let bytes = s.as_bytes();
-    if end <= start + 1 || bytes[start] != b'{' || bytes[end - 1] != b'}' {
+    if depth > MAX_JSON_DEPTH || end <= start + 1 || bytes[start] != b'{' || bytes[end - 1] != b'}' {
         return None;
     }
     let close = end - 1;
@@ -1122,7 +1138,7 @@ fn filter_json_object(s: &str, start: usize, end: usize, allowed: &[String]) -> 
         i = skip_json_ws(bytes, i + 1, close);
         let val_end = scan_json_value(bytes, i, close)?;
         if allowed.iter().any(|a| a == &key) {
-            let value = filter_json_value(s, i, val_end, allowed)?;
+            let value = filter_json_value(s, i, val_end, allowed, depth)?;
             kept.push(format!("{key_raw}:{value}"));
         }
         i = skip_json_ws(bytes, val_end, close);
@@ -1137,19 +1153,20 @@ fn filter_json_object(s: &str, start: usize, end: usize, allowed: &[String]) -> 
     Some(format!("{{{}}}", kept.join(",")))
 }
 
-/// Filters one JSON value `s[start..end]`: objects and arrays recursively, scalars unchanged.
-fn filter_json_value(s: &str, start: usize, end: usize, allowed: &[String]) -> Option<String> {
+/// Filters one JSON value `s[start..end]` inside `depth` others: objects and arrays recursively,
+/// scalars unchanged.
+fn filter_json_value(s: &str, start: usize, end: usize, allowed: &[String], depth: usize) -> Option<String> {
     match s.as_bytes()[start] {
-        b'{' => filter_json_object(s, start, end, allowed),
-        b'[' => filter_json_array(s, start, end, allowed),
+        b'{' => filter_json_object(s, start, end, allowed, depth + 1),
+        b'[' => filter_json_array(s, start, end, allowed, depth + 1),
         _ => Some(s[start..end].to_owned()),
     }
 }
 
 /// Filters every element of the JSON array `s[start..end]` with [`filter_json_value`].
-fn filter_json_array(s: &str, start: usize, end: usize, allowed: &[String]) -> Option<String> {
+fn filter_json_array(s: &str, start: usize, end: usize, allowed: &[String], depth: usize) -> Option<String> {
     let bytes = s.as_bytes();
-    if end <= start + 1 || bytes[start] != b'[' || bytes[end - 1] != b']' {
+    if depth > MAX_JSON_DEPTH || end <= start + 1 || bytes[start] != b'[' || bytes[end - 1] != b']' {
         return None;
     }
     let close = end - 1;
@@ -1161,7 +1178,7 @@ fn filter_json_array(s: &str, start: usize, end: usize, allowed: &[String]) -> O
     loop {
         i = skip_json_ws(bytes, i, close);
         let val_end = scan_json_value(bytes, i, close)?;
-        items.push(filter_json_value(s, i, val_end, allowed)?);
+        items.push(filter_json_value(s, i, val_end, allowed, depth)?);
         i = skip_json_ws(bytes, val_end, close);
         if i == close {
             break;
@@ -1282,31 +1299,112 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The offset just past the END marker of the private-key block `bytes` starts with, by the
 /// scrubber's own rule (`-----END `, then the next `-----`).
 fn key_block_end(bytes: &[u8]) -> Option<usize> {
-    let end = find(bytes, b"-----END ")?;
-    let close = find(&bytes[end + 9..], b"-----")?;
-    Some(end + 9 + close + 5)
+    let end = find(bytes, KEY_END)? + KEY_END.len();
+    let close = find(&bytes[end..], b"-----")?;
+    Some(end + close + 5)
 }
 
-/// The start of a private-key block in `bytes` (a `-----BEGIN ` line naming `PRIVATE KEY`) whose
-/// END is not in `bytes`.
-fn open_key_block(bytes: &[u8]) -> Option<usize> {
+/// How a PEM block starts (RFC 7468).
+const KEY_BEGIN: &[u8] = b"-----BEGIN ";
+/// How the last line of a PEM block starts.
+const KEY_END: &[u8] = b"-----END ";
+
+/// Whether a BEGIN or END line names a private key.
+fn names_private_key(line: &[u8]) -> bool {
+    // Lower-case needle matched ignoring case: an upper-case `PRIVATE KEY` literal can land
+    // next to the marker literals in read-only data and trip the package secret scan.
+    line.windows(11).any(|w| w.eq_ignore_ascii_case(b"private key"))
+}
+
+/// The start of the first private-key block in `bytes`.
+fn key_block_start(bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
-    while let Some(found) = find(&bytes[at..], b"-----BEGIN ") {
+    while let Some(found) = find(&bytes[at..], KEY_BEGIN) {
+        let begin = at + found;
+        let rest = &bytes[begin..];
+        let line = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        if names_private_key(&rest[..line]) {
+            return Some(begin);
+        }
+        at = begin + KEY_BEGIN.len();
+    }
+    None
+}
+
+/// Longest BEGIN line, in bytes, that is still waited for when `bytes` ends inside it. RFC 7468
+/// labels are a few words; a longer unfinished line is not a BEGIN marker.
+const MAX_BEGIN_LINE: usize = 128;
+
+/// The start of a private-key block in `bytes` (a `-----BEGIN ` line naming `PRIVATE KEY`) whose
+/// END is not in `bytes`. When `more` bytes follow, also the start of a BEGIN marker that `bytes`
+/// ends inside of: the rest of it may name a private key.
+fn open_key_block(bytes: &[u8], more: bool) -> Option<usize> {
+    let mut at = 0;
+    while let Some(found) = find(&bytes[at..], KEY_BEGIN) {
         let begin = at + found;
         let rest = &bytes[begin..];
         let header = &rest[..rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len())];
-        // Lower-case needle matched ignoring case: an upper-case `PRIVATE KEY` literal can land
-        // next to the marker literals in read-only data and trip the package secret scan.
-        if header.windows(11).any(|w| w.eq_ignore_ascii_case(b"private key")) {
+        if names_private_key(header) {
             match key_block_end(rest) {
                 Some(end) => at = begin + end,
                 None => return Some(begin),
             }
+        } else if more
+            && header.len() == rest.len()
+            && header.len() < MAX_BEGIN_LINE
+            && find(&header[KEY_BEGIN.len()..], b"-----").is_none()
+        {
+            return Some(begin);
         } else {
-            at = begin + 11;
+            at = begin + KEY_BEGIN.len();
         }
     }
-    None
+    if !more {
+        return None;
+    }
+    // A marker cut short: the longest end of `bytes` that starts one.
+    (1..KEY_BEGIN.len())
+        .rev()
+        .find(|&n| bytes[at..].ends_with(&KEY_BEGIN[..n]))
+        .map(|n| bytes.len() - n)
+}
+
+/// What stands in for a private-key block, as `regia_core::privacy` writes it.
+const KEY_MARK: &str = "[redacted]";
+
+/// `text` with every private-key block (BEGIN line to END marker, or to the end of the text when
+/// there is none) replaced by one mark. Runs over the whole text before any rule that works on one
+/// line or one value: a key line on its own does not read as a secret, and `private_key=` in front
+/// of a block takes only the first word of its BEGIN line for the value.
+pub(crate) fn redact_key_blocks(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    while let Some(begin) = key_block_start(&text.as_bytes()[copied..]).map(|at| copied + at) {
+        out.push_str(&text[copied..begin]);
+        out.push_str(KEY_MARK);
+        copied = key_block_end(&text.as_bytes()[begin..]).map_or(text.len(), |end| begin + end);
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// `text`, the end of a longer log, from the first line that is not part of a private-key block
+/// whose BEGIN line was cut off: past the first END marker when it ends such a block.
+pub(crate) fn skip_cut_key_block(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let Some(end) = find(bytes, KEY_END) else {
+        return text;
+    };
+    let label = &bytes[end + KEY_END.len()..];
+    let label = &label[..find(label, b"-----").unwrap_or(label.len())];
+    if names_private_key(label) && find(&bytes[..end], KEY_BEGIN).is_none() {
+        key_block_end(bytes).map_or("", |at| &text[at..])
+    } else {
+        text
+    }
 }
 
 /// The length of `bytes` without a UTF-8 sequence cut short at its end (the whole length when

@@ -265,7 +265,8 @@ pub struct AudioLintReport {
     pub units: AudioUnits,
     /// Cumulative meter counters after this call.
     pub work: AudioLintWork,
-    /// BLAKE3 of the bytes, settings, policy, class, and strict flag.
+    /// BLAKE3 of the bytes, settings, policy (with the class's own limits and why a broken file was
+    /// rejected), class, and strict flag.
     pub evidence_key: String,
     /// Settings preview. `writes_media` is false.
     pub preview: AudioFixPreview,
@@ -1003,6 +1004,32 @@ fn evidence_key(
     hasher.update(&file.policy.true_peak_ceiling_db.to_le_bytes());
     hasher.update(class.as_str().as_bytes());
     hasher.update(&[u8::from(strict)]);
+    // A rejected policy changes what applies, and its message is in the findings.
+    if let Some(problem) = file.problem() {
+        hasher.update(b"rejected");
+        hasher.update(problem.as_bytes());
+    }
+    // The project's limits for this class, as `resolve` applies them. Each set field is tagged, so
+    // two limits of the same value do not hash alike.
+    let over = file
+        .accepted()
+        .then(|| file.classes.get(&class).copied())
+        .flatten()
+        .unwrap_or_default();
+    let fields = [
+        over.min_sample_rate.map(u64::from),
+        over.max_sample_rate.map(u64::from),
+        over.max_channels.map(u64::from),
+        over.max_duration_secs.map(f64::to_bits),
+        over.max_decoded_bytes,
+        over.normalize.map(u64::from),
+    ];
+    for (tag, value) in (0u8..).zip(fields) {
+        if let Some(value) = value {
+            hasher.update(&[tag]);
+            hasher.update(&value.to_le_bytes());
+        }
+    }
     hasher.finalize().to_hex().to_string()
 }
 

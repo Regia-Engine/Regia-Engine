@@ -21,19 +21,18 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use rapier3d::dynamics::{RigidBodyBuilder, RigidBodyHandle, RigidBodyType};
-use rapier3d::geometry::{ColliderBuilder, ColliderHandle};
+use rapier3d::dynamics::{RigidBodyBuilder, RigidBodyHandle as RapierBodyHandle, RigidBodyType};
+use rapier3d::geometry::{ColliderBuilder, ColliderHandle as RapierColliderHandle};
 use regia_core::math::{Quat, Vec3};
 
 use super::sim::{
     ChunkState, DestructibleId, DestructibleInstance, DestructionBudget, DestructionError, DestructionWorld,
     SpawnRequest,
 };
-use crate::components::ColliderShape;
+use crate::components::{BodyHandle, ColliderHandle, ColliderShape};
 use crate::convert::{from_rapier_pose, to_rapier_vec3};
 use crate::step::shape_to_shared_shape;
 use crate::world::PhysicsWorld;
-
 /// A world-space box whose navmesh tiles need rebuilding after chunks left the structure.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NavInvalidation {
@@ -44,7 +43,6 @@ pub struct NavInvalidation {
     /// Box maximum.
     pub max: [f32; 3],
 }
-
 /// What one [`DestructionPhysics::sync`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BridgeReport {
@@ -65,7 +63,6 @@ pub struct BridgeReport {
     /// Sections that split this tick.
     pub splits: Vec<SectionSplit>,
 }
-
 /// A falling section that split into islands (ADR-2734).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SectionSplit {
@@ -82,7 +79,6 @@ pub struct SectionSplit {
     /// Its chunks (each now in one of the islands' bodies, with a new collider).
     pub chunks: Vec<u32>,
 }
-
 /// One falling section's body (ADR-2734).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveSection {
@@ -99,8 +95,8 @@ pub struct ActiveSection {
     pub bonds: Vec<u32>,
     /// Impact damage per bond, newton-seconds, in `bonds` order.
     pub bond_damage: Vec<f32>,
-    /// Its rapier body.
-    pub body: RigidBodyHandle,
+    /// Its rigid body handle.
+    pub body: BodyHandle,
     /// Seconds since it spawned.
     pub age_secs: f32,
     /// Seconds it has been asleep without waking.
@@ -108,7 +104,6 @@ pub struct ActiveSection {
     /// Linear velocity at the end of the last sync (impact detection).
     last_linvel: [f32; 3],
 }
-
 /// Running totals of the bridge.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BridgeStats {
@@ -137,7 +132,6 @@ pub struct BridgeStats {
     /// Instances simulated as free bodies now.
     pub free_bodies: u32,
 }
-
 /// One live debris body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveChunk {
@@ -145,9 +139,9 @@ pub struct ActiveChunk {
     pub destructible: DestructibleId,
     /// Chunk index.
     pub chunk: u32,
-    /// Its rapier body.
-    pub body: RigidBodyHandle,
-    /// Its rapier collider.
+    /// Its rigid body handle.
+    pub body: BodyHandle,
+    /// Its collider handle.
     pub collider: ColliderHandle,
     /// Seconds since it spawned.
     pub age_secs: f32,
@@ -156,30 +150,27 @@ pub struct ActiveChunk {
     /// The chunk's own lifetime (`DestructibleChunk::lifetime_secs`), overriding the budget's.
     pub lifetime_secs: Option<f32>,
 }
-
 #[derive(Clone, Debug)]
 struct IntactBody {
-    body: RigidBodyHandle,
-    colliders: Vec<Option<ColliderHandle>>,
+    body: RapierBodyHandle,
+    colliders: Vec<Option<RapierColliderHandle>>,
     /// A free dynamic body (no support chunks, `FallingSettings::free_body`, on a server).
     free: bool,
 }
-
-/// The rapier side of a [`DestructionWorld`].
+/// The physics bridge for a [`DestructionWorld`].
 #[derive(Clone, Debug, Default)]
 pub struct DestructionPhysics {
     intact: BTreeMap<DestructibleId, IntactBody>,
     active: VecDeque<ActiveChunk>,
     sections: VecDeque<ActiveSection>,
-    pool: Vec<RigidBodyHandle>,
-    collider_chunks: HashMap<ColliderHandle, (DestructibleId, u32)>,
+    pool: Vec<RapierBodyHandle>,
+    collider_chunks: HashMap<RapierColliderHandle, (DestructibleId, u32)>,
     /// Asset-space centroids of section chunks (their pose inside the section body).
     chunk_centroids: HashMap<(DestructibleId, u32), [f32; 3]>,
     /// Gravity for the section impact test (`None`: Earth's, along -Y).
     gravity: Option<[f32; 3]>,
     stats: BridgeStats,
 }
-
 /// What a section body is built from.
 struct SectionSpec {
     destructible: DestructibleId,
@@ -260,7 +251,6 @@ impl DestructionPhysics {
         self.refresh_counts();
         Ok(())
     }
-
     /// Removes instance `id` from rapier: its intact body and every debris body it has (debris
     /// bodies go back to the pool). Returns the chunks whose debris went.
     pub fn detach(&mut self, physics: &mut PhysicsWorld, id: DestructibleId) -> Vec<(DestructibleId, u32)> {
@@ -268,7 +258,7 @@ impl DestructionPhysics {
             for h in intact.colliders.iter().flatten() {
                 self.collider_chunks.remove(h);
             }
-            physics.remove_body(intact.body);
+            physics.remove_body_raw(intact.body);
         }
         let mut gone = Vec::new();
         let mut keep = VecDeque::with_capacity(self.active.len());
@@ -294,7 +284,6 @@ impl DestructionPhysics {
         self.refresh_counts();
         gone
     }
-
     /// One fixed tick: expire debris (sleep, lifetime, kill height), then give detached chunks
     /// their bodies (at most `max_spawns_per_tick`, recycling the oldest past `max_active_chunks`)
     /// and remove their intact colliders.
@@ -370,7 +359,7 @@ impl DestructionPhysics {
             let Some(body) = self.pool.pop() else {
                 break;
             };
-            physics.remove_body(body);
+            physics.remove_body_raw(body);
         }
         report.nav = regions
             .into_iter()
@@ -389,25 +378,21 @@ impl DestructionPhysics {
         self.stats.last_sync_us = started.elapsed().as_micros() as u64;
         report
     }
-
     /// Running totals.
     #[must_use]
     pub fn stats(&self) -> &BridgeStats {
         &self.stats
     }
-
     /// Live debris bodies, oldest first.
     pub fn active(&self) -> impl Iterator<Item = &ActiveChunk> {
         self.active.iter()
     }
-
     /// The instance and chunk a collider belongs to (intact or debris): map a game raycast hit to
     /// a [`super::DamageKind::Impulse`] target.
     #[must_use]
     pub fn chunk_of_collider(&self, handle: ColliderHandle) -> Option<(DestructibleId, u32)> {
-        self.collider_chunks.get(&handle).copied()
+        self.collider_chunks.get(&handle.to_handle()).copied()
     }
-
     /// Moves the intact structure of `id` to the world's current pose of the instance
     /// ([`DestructionWorld::set_pose`]): the body turns kinematic on its first move and reaches
     /// the pose at the next step, carrying whatever rests on it.
@@ -429,7 +414,7 @@ impl DestructionPhysics {
         if self.intact.get(&id).is_some_and(|i| i.free) {
             return Ok(());
         }
-        if let Some(rb) = physics.bodies.get_mut(body) {
+        if let Some(rb) = physics.bodies.get_mut(body.to_handle()) {
             if rb.is_fixed() {
                 rb.set_body_type(RigidBodyType::KinematicPositionBased, true);
             }
@@ -440,21 +425,19 @@ impl DestructionPhysics {
         }
         Ok(())
     }
-
-    /// The intact structure's rapier body of an instance.
+    /// The intact structure's rigid body of an instance.
     #[must_use]
-    pub fn intact_body(&self, id: DestructibleId) -> Option<RigidBodyHandle> {
-        self.intact.get(&id).map(|i| i.body)
+    pub fn intact_body(&self, id: DestructibleId) -> Option<BodyHandle> {
+        self.intact.get(&id).map(|i| BodyHandle::from_rapier(i.body))
     }
-
     /// The intact collider of a chunk (`None` once it detached).
     #[must_use]
     pub fn intact_collider(&self, id: DestructibleId, chunk: u32) -> Option<ColliderHandle> {
         self.intact
             .get(&id)
             .and_then(|i| i.colliders.get(chunk as usize).copied().flatten())
+            .map(ColliderHandle::from_rapier)
     }
-
     /// World pose of a chunk's debris body, if it has one.
     #[must_use]
     pub fn debris_pose(
@@ -468,7 +451,7 @@ impl DestructionPhysics {
             .iter()
             .find(|a| a.destructible == id && a.chunk == chunk)
         {
-            let rb = physics.bodies.get(a.body)?;
+            let rb = physics.bodies.get(a.body.to_handle())?;
             return Some(from_rapier_pose(rb.position()));
         }
         // A chunk of a falling section: the section body's frame is the asset's.
@@ -476,12 +459,11 @@ impl DestructionPhysics {
             .sections
             .iter()
             .find(|s| s.destructible == id && s.chunks.contains(&chunk))?;
-        let rb = physics.bodies.get(sec.body)?;
+        let rb = physics.bodies.get(sec.body.to_handle())?;
         let (t, q) = from_rapier_pose(rb.position());
         let centroid = self.chunk_centroids.get(&(id, chunk)).copied()?;
         Some((t + q * Vec3::from_array(centroid), q))
     }
-
     /// The debris collider of a chunk (its own body's, or its section's); `None` while it has none.
     #[must_use]
     pub fn debris_collider(&self, id: DestructibleId, chunk: u32) -> Option<ColliderHandle> {
@@ -500,7 +482,6 @@ impl DestructionPhysics {
                 s.colliders.get(i).copied().flatten()
             })
     }
-
     /// World poses of the free-body instances' structures: `(instance, translation, rotation)`.
     pub fn free_body_poses<'a>(
         &'a self,
@@ -511,18 +492,15 @@ impl DestructionPhysics {
             Some((*id, t, q))
         })
     }
-
     /// Live falling-section bodies, oldest first (ADR-2734).
     pub fn sections(&self) -> impl Iterator<Item = &ActiveSection> {
         self.sections.iter()
     }
-
     /// Whether instance `id`'s intact structure is a free dynamic body (ADR-2734).
     #[must_use]
     pub fn is_free_body(&self, id: DestructibleId) -> bool {
         self.intact.get(&id).is_some_and(|i| i.free)
     }
-
     /// Sets the gravity the section impact test subtracts (m/s^2; default `[0, -9.81, 0]`). The
     /// plugin copies the physics gravity here each tick.
     pub fn set_gravity(&mut self, gravity: [f32; 3]) {
@@ -532,7 +510,6 @@ impl DestructionPhysics {
     fn bodies_alive(&self) -> usize {
         self.active.len() + self.sections.len()
     }
-
     /// Returns the oldest debris to the pool until one more body fits under the cap: single chunks
     /// first, then the oldest section.
     fn make_room(
@@ -569,11 +546,10 @@ impl DestructionPhysics {
             && let Some(handle) = slot.take()
         {
             self.collider_chunks.remove(&handle);
-            physics.remove_collider(handle);
+            physics.remove_collider_raw(handle);
             report.colliders_removed += 1;
         }
     }
-
     /// A body from the pool, or a new dynamic one, at `pose` with these velocities.
     fn take_body(
         &mut self,
@@ -582,7 +558,7 @@ impl DestructionPhysics {
         rotation: [f32; 4],
         linvel: rapier3d::math::Vector,
         angvel: [f32; 3],
-    ) -> RigidBodyHandle {
+    ) -> RapierBodyHandle {
         let t = to_rapier_vec3(Vec3::from_array(translation));
         match self.pool.pop() {
             Some(handle) if physics.bodies.contains(handle) => {
@@ -615,7 +591,6 @@ impl DestructionPhysics {
             ),
         }
     }
-
     /// One body for a falling section: the instance's frame, a collider per chunk at its centroid
     /// with its mass (and given inertia), the chunks' momentum-weighted velocity.
     fn spawn_section(
@@ -664,7 +639,6 @@ impl DestructionPhysics {
             None,
         )
     }
-
     /// A section body. `world_linvel` is the centre-of-mass velocity of a piece split off a
     /// section; `None` uses the spec's velocity plus a moving structure's velocity.
     fn build_section(
@@ -715,7 +689,7 @@ impl DestructionPhysics {
             self.collider_chunks.insert(handle, (spec.destructible, c));
             self.chunk_centroids
                 .insert((spec.destructible, c), chunk.centroid);
-            colliders.push(Some(handle));
+            colliders.push(Some(ColliderHandle::from_rapier(handle)));
         }
         let PhysicsWorld {
             bodies,
@@ -735,7 +709,7 @@ impl DestructionPhysics {
             colliders,
             bond_damage: vec![0.0; spec.bonds.len()],
             bonds: spec.bonds,
-            body,
+            body: BodyHandle::from_rapier(body),
             age_secs: 0.0,
             asleep_secs: 0.0,
             last_linvel: [linvel.x, linvel.y, linvel.z],
@@ -745,14 +719,14 @@ impl DestructionPhysics {
     fn release_section(&mut self, physics: &mut PhysicsWorld, sec: ActiveSection) {
         for (h, c) in sec.colliders.iter().zip(&sec.chunks) {
             if let Some(h) = h {
-                self.collider_chunks.remove(h);
-                physics.remove_collider(*h);
+                let raw = h.to_handle();
+                self.collider_chunks.remove(&raw);
+                physics.remove_collider_raw(raw);
             }
             self.chunk_centroids.remove(&(sec.destructible, *c));
         }
-        self.disable(physics, sec.body);
+        self.disable(physics, sec.body.to_handle());
     }
-
     /// A free body's world: the sim follows the body's pose (server only; hits use it).
     fn follow_free_bodies(&mut self, physics: &PhysicsWorld, world: &mut DestructionWorld) {
         for (id, intact) in &self.intact {
@@ -773,7 +747,6 @@ impl DestructionPhysics {
             }
         }
     }
-
     /// Impact damage on section bonds, and splits (cosmetic, per peer).
     fn impact_sections(
         &mut self,
@@ -791,7 +764,7 @@ impl DestructionPhysics {
                 index += 1;
                 continue;
             };
-            let Some(rb) = physics.bodies.get(sec.body) else {
+            let Some(rb) = physics.bodies.get(sec.body.to_handle()) else {
                 index += 1;
                 continue;
             };
@@ -848,7 +821,7 @@ impl DestructionPhysics {
         report: &mut BridgeReport,
     ) {
         let asset = inst.asset();
-        let Some(rb) = physics.bodies.get(sec.body) else {
+        let Some(rb) = physics.bodies.get(sec.body.to_handle()) else {
             return;
         };
         let (t, q) = from_rapier_pose(rb.position());
@@ -930,7 +903,7 @@ impl DestructionPhysics {
                     section: *c,
                 };
                 if let Some(active) = self.spawn(physics, inst, &request, false) {
-                    if let Some(rb) = physics.bodies.get(active.body) {
+                    if let Some(rb) = physics.bodies.get(active.body.to_handle()) {
                         after += rb.mass() * rb.linvel();
                     }
                     self.active.push_back(active);
@@ -956,7 +929,7 @@ impl DestructionPhysics {
                 angvel: ang,
             };
             if let Some(mut piece) = self.build_section(physics, inst, spec, Some(lin)) {
-                if let Some(rb) = physics.bodies.get(piece.body) {
+                if let Some(rb) = physics.bodies.get(piece.body.to_handle()) {
                     after += rb.mass() * rb.linvel();
                     piece.last_linvel = lin3;
                 }
@@ -990,7 +963,7 @@ impl DestructionPhysics {
             };
             let (sleeping, y) = physics
                 .bodies
-                .get(a.body)
+                .get(a.body.to_handle())
                 .map_or((true, f32::NEG_INFINITY), |rb| {
                     (rb.is_sleeping(), rb.translation().y)
                 });
@@ -1015,7 +988,7 @@ impl DestructionPhysics {
             };
             let (sleeping, y) = physics
                 .bodies
-                .get(sec.body)
+                .get(sec.body.to_handle())
                 .map_or((true, f32::NEG_INFINITY), |rb| {
                     (rb.is_sleeping(), rb.center_of_mass().y)
                 });
@@ -1036,7 +1009,6 @@ impl DestructionPhysics {
             }
         }
     }
-
     /// A debris body for `request`: from the pool when one is free.
     fn spawn(
         &mut self,
@@ -1128,22 +1100,22 @@ impl DestructionPhysics {
         Some(ActiveChunk {
             destructible: request.destructible,
             chunk: request.chunk,
-            body,
-            collider,
+            body: BodyHandle::from_rapier(body),
+            collider: ColliderHandle::from_rapier(collider),
             age_secs: 0.0,
             asleep_secs: 0.0,
             lifetime_secs: chunk.lifetime_secs,
         })
     }
-
     /// Returns a debris body to the pool: collider removed, body disabled.
     fn release(&mut self, physics: &mut PhysicsWorld, a: ActiveChunk) {
-        self.collider_chunks.remove(&a.collider);
-        physics.remove_collider(a.collider);
-        self.disable(physics, a.body);
+        let raw_col = a.collider.to_handle();
+        self.collider_chunks.remove(&raw_col);
+        physics.remove_collider_raw(raw_col);
+        self.disable(physics, a.body.to_handle());
     }
 
-    fn disable(&mut self, physics: &mut PhysicsWorld, body: RigidBodyHandle) {
+    fn disable(&mut self, physics: &mut PhysicsWorld, body: RapierBodyHandle) {
         if let Some(rb) = physics.bodies.get_mut(body) {
             rb.set_linvel(rapier3d::math::Vector::ZERO, false);
             rb.set_angvel(rapier3d::math::Vector::ZERO, false);
@@ -1159,16 +1131,15 @@ impl DestructionPhysics {
         self.stats.free_bodies = self.intact.values().filter(|i| i.free).count() as u32;
     }
 }
-
 /// Inserts a chunk's collider on `body`, offset by `offset` (asset space): `mass` kilograms, or
 /// massless with `None` (the body then carries the chunk's mass properties).
 fn insert_hull(
     physics: &mut PhysicsWorld,
-    body: RigidBodyHandle,
+    body: RapierBodyHandle,
     shape: ColliderShape,
     offset: Option<[f32; 3]>,
     mass: Option<f32>,
-) -> Option<ColliderHandle> {
+) -> Option<RapierColliderHandle> {
     let shared = shape_to_shared_shape(&shape)?;
     let mut builder = ColliderBuilder::new(shared);
     builder = match mass {
@@ -1183,7 +1154,6 @@ fn insert_hull(
     } = physics;
     Some(colliders.insert_with_parent(builder.build(), body, bodies))
 }
-
 /// Grows instance `id`'s navmesh region by the box `lo..hi`.
 fn merge_region(
     regions: &mut BTreeMap<DestructibleId, ([f32; 3], [f32; 3])>,
@@ -1197,7 +1167,6 @@ fn merge_region(
         *x = x.max(h);
     }
 }
-
 /// World-space bounds of chunk `c` in the intact structure (the 8 corners of its asset-space box).
 fn world_bounds(inst: &DestructibleInstance, c: usize) -> ([f32; 3], [f32; 3]) {
     let chunk = &inst.asset().chunks[c];
@@ -1230,7 +1199,6 @@ fn world_bounds(inst: &DestructibleInstance, c: usize) -> ([f32; 3], [f32; 3]) {
     }
     (lo, hi)
 }
-
 /// Steps `physics` once by `dt` seconds under `gravity`, without the ECS: for samples, tools and
 /// headless servers that run destruction without `PhysicsPlugin`. Collision events are not
 /// collected (the plugin's step does that).
@@ -1239,7 +1207,7 @@ pub fn step_standalone(physics: &mut PhysicsWorld, dt: f32, gravity: [f32; 3]) {
     // The phys_v2 backend steps its core world (rapier's pipeline would leave the core's bodies
     // and contacts behind). Its step buffers collision events; they are dropped here, as the
     // rapier step below collects none, and events buffered before the call are kept.
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
     {
         let kept = physics.event_buffer.drain();
         physics.removed_awaiting_step.clear();
@@ -1258,59 +1226,10 @@ pub fn step_standalone(physics: &mut PhysicsWorld, dt: f32, gravity: [f32; 3]) {
         }
         physics.step_count += 1;
     }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    step_standalone_rapier(physics, dt, gravity);
 }
-
-/// The rapier pipeline's step for [`step_standalone`].
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-fn step_standalone_rapier(physics: &mut PhysicsWorld, dt: f32, gravity: [f32; 3]) {
-    let integration = rapier3d::dynamics::IntegrationParameters {
-        dt,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        removed_awaiting_step,
-        step_count,
-        ..
-    } = physics;
-    // Removed colliders only matter to the plugin's event flush.
-    removed_awaiting_step.clear();
-    pipeline.step(
-        to_rapier_vec3(Vec3::from_array(gravity)),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
-    *step_count += 1;
-}
-
 /// Adds a fixed box collider (ground, abutments, walls around a destructible) straight into
-/// rapier, for samples and tools that run without the ECS. Returns its body.
-pub fn add_fixed_box(
-    physics: &mut PhysicsWorld,
-    centre: [f32; 3],
-    half_extents: [f32; 3],
-) -> RigidBodyHandle {
+/// the physics world, for samples and tools that run without the ECS. Returns its body handle.
+pub fn add_fixed_box(physics: &mut PhysicsWorld, centre: [f32; 3], half_extents: [f32; 3]) -> BodyHandle {
     let body = physics.bodies.insert(
         RigidBodyBuilder::new(RigidBodyType::Fixed)
             .translation(to_rapier_vec3(Vec3::from_array(centre)))
@@ -1321,9 +1240,8 @@ pub fn add_fixed_box(
         bodies, colliders, ..
     } = physics;
     colliders.insert_with_parent(collider, body, bodies);
-    body
+    BodyHandle::from_rapier(body)
 }
-
 #[cfg(test)]
 mod tests {
     use rapier3d::dynamics::RigidBodyBuilder;
@@ -1342,7 +1260,6 @@ mod tests {
         let _ = bridge.sync(physics, world, 1.0 / 60.0);
         crate::alloc_count::allocations() - before
     }
-
     #[test]
     fn idle_sync_reuses_the_active_deque() {
         let mut world = DestructionWorld::new(Authority::Server);
@@ -1370,8 +1287,8 @@ mod tests {
         bridge.active.push_back(ActiveChunk {
             destructible: DestructibleId(1),
             chunk: 0,
-            body,
-            collider,
+            body: BodyHandle::from_rapier(body),
+            collider: ColliderHandle::from_rapier(collider),
             age_secs: 0.0,
             asleep_secs: 0.0,
             lifetime_secs: Some(1.0e6),

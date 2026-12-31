@@ -14,6 +14,7 @@ use regia_app::prelude::*;
 use crate::params;
 use crate::protocol::RpcError;
 use crate::schema;
+use crate::tool_list;
 
 /// Schema rows of the methods currently-running out-of-process editor tools provide (ADR-1523,
 /// ADR-1554), under the qualified name `tool.<id>.<name>`. The editor refreshes this resource as
@@ -22,87 +23,143 @@ use crate::schema;
 #[derive(Resource, Debug, Clone, Default)]
 pub struct ProvidedMethods(pub Vec<Value>);
 
-/// The guide-topic keywords a method is discoverable under: the name and summary of every bundled
-/// guide topic whose text names the method. Matched last, after name and summary. Built-in methods
-/// are indexed once (the guide topics are static); dynamic host and provided methods have none.
-fn guide_keywords(method: &str) -> &'static str {
-    use std::collections::BTreeMap;
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<BTreeMap<&'static str, String>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| {
-        let mut map = BTreeMap::new();
-        for method in schema::METHODS {
-            let mut keywords = String::new();
-            for topic in crate::GUIDE_TOPICS {
-                if crate::mentions_token(topic.text, method.name) {
-                    keywords.push(' ');
-                    keywords.push_str(topic.name);
-                    keywords.push(' ');
-                    keywords.push_str(topic.summary);
-                }
-            }
-            map.insert(method.name, keywords);
-        }
-        map
-    });
-    cache.get(method).map_or("", String::as_str)
+/// What `agent.find_tool` keeps besides its query match (ADR-16775). An empty filter keeps
+/// everything.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ToolFilter<'a> {
+    /// Only methods of this toolset.
+    pub toolset: Option<&'a str>,
+    /// Only methods that carry this tag, the name of a guide topic.
+    pub tag: Option<&'a str>,
+    /// Only methods whose read-only mark has this value.
+    pub read_only: Option<bool>,
 }
 
-/// Ranks `query` over the whole table (built-in, host and provided methods) and answers one row per
-/// match: `name` (JSON-RPC method name or `tool.<id>.<name>`), `tool` (MCP name), the one-line
-/// summary, the permission and the toolsets that hold it. Deterministic and offline.
-#[must_use]
-pub fn find_tool(table: &Value, query: &str, limit: usize) -> Vec<Value> {
-    let query = query.trim().to_ascii_lowercase();
-    let mut matches = Vec::new();
-    if let Some(rows) = table["methods"].as_array() {
-        for row in rows {
-            let Some(name) = row["name"].as_str() else {
-                continue;
-            };
-            let tool = row["tool"].as_str().unwrap_or("");
-            let summary = row["description"].as_str().unwrap_or("");
-            let lower = name.to_ascii_lowercase();
-            let tool_lower = tool.to_ascii_lowercase();
-            let score = if lower == query {
-                0
-            } else if lower.starts_with(&query) {
-                1
-            } else if lower.contains(&query) {
-                2
-            } else if tool_lower.contains(&query) {
-                3
-            } else if summary.to_ascii_lowercase().contains(&query) {
-                4
-            } else if guide_keywords(name).to_ascii_lowercase().contains(&query) {
-                5
-            } else {
-                continue;
-            };
-            matches.push((
-                score,
-                name.to_string(),
-                tool.to_string(),
-                summary.to_string(),
-                row["permission"].as_str().unwrap_or("read").to_string(),
-            ));
-        }
+impl ToolFilter<'_> {
+    fn is_empty(&self) -> bool {
+        self.toolset.is_none() && self.tag.is_none() && self.read_only.is_none()
     }
-    matches.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    matches
+
+    fn keeps(&self, name: &str, read_only: bool) -> bool {
+        self.read_only.is_none_or(|wanted| wanted == read_only)
+            && self.tag.is_none_or(|tag| tool_list::tags(name).contains(&tag))
+            && self
+                .toolset
+                .is_none_or(|toolset| crate::toolsets::memberships(name).iter().any(|t| t == toolset))
+    }
+}
+
+/// How well a row matches the lowercase `query`, 0 best; `None` for no match. `topics` says for
+/// each guide topic whether its name or summary holds the query.
+fn score(row: &Value, name: &str, query: &str, topics: &[bool]) -> Option<u8> {
+    let holds = |text: &str| text.to_ascii_lowercase().contains(query);
+    let text = |key: &str| row[key].as_str().unwrap_or("");
+    let aliases = || {
+        row["aliases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == query || aliases().any(|alias| alias.eq_ignore_ascii_case(query)) {
+        Some(0)
+    } else if lower.starts_with(query) {
+        Some(1)
+    } else if lower.contains(query) {
+        Some(2)
+    } else if holds(text("tool")) || aliases().any(holds) {
+        Some(3)
+    } else if holds(text("description")) {
+        Some(4)
+    } else if tool_list::topics_of(name)
+        .iter()
+        .any(|&topic| topics.get(topic).copied().unwrap_or(false))
+    {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+/// Ranks `query` over the whole table (built-in, host and provided methods), keeps what `filter`
+/// keeps, and answers the first `limit` (at most 100) matches with the number of all of them. A
+/// row has `name` (JSON-RPC method name or `tool.<id>.<name>`), `tool` (MCP name), a one-line
+/// summary, the permission, the read-only mark, the toolsets that hold it, its tags and its old
+/// names. No query keeps every method, by name. Deterministic and offline.
+#[must_use]
+pub fn find_tools(
+    table: &Value,
+    query: Option<&str>,
+    filter: &ToolFilter<'_>,
+    limit: usize,
+) -> (Vec<Value>, usize) {
+    let query = query.unwrap_or("").trim().to_ascii_lowercase();
+    let topics: Vec<bool> = crate::GUIDE_TOPICS
+        .iter()
+        .map(|topic| {
+            topic.name.to_ascii_lowercase().contains(&query)
+                || topic.summary.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+    let mut matches: Vec<(u8, &str, &Value)> = table["methods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let name = row["name"].as_str()?;
+            let score = if query.is_empty() {
+                0
+            } else {
+                score(row, name, &query, &topics)?
+            };
+            filter
+                .keeps(name, row["read_only"] == json!(true))
+                .then_some((score, name, row))
+        })
+        .collect();
+    matches.sort_by_key(|&(score, name, _)| (score, name));
+    let total = matches.len();
+    let rows = matches
         .into_iter()
         .take(limit.min(100))
-        .map(|(_, name, tool, summary, permission)| {
-            let toolsets = crate::toolsets::memberships(&name);
-            json!({
+        .map(|(_, name, row)| {
+            let mut found = json!({
                 "name": name,
-                "tool": tool,
-                "summary": summary.lines().next().unwrap_or(""),
-                "permission": permission,
-                "toolsets": toolsets,
-            })
+                "tool": row["tool"].as_str().unwrap_or(""),
+                "summary": tool_list::short_summary(row["description"].as_str().unwrap_or("")),
+                "permission": row["permission"].as_str().unwrap_or("read"),
+                "read_only": row["read_only"] == json!(true),
+                "toolsets": crate::toolsets::memberships(name),
+                "tags": tool_list::tags(name),
+            });
+            if let (Some(found), Some(aliases)) = (found.as_object_mut(), row.get("aliases")) {
+                found.insert("aliases".into(), aliases.clone());
+            }
+            found
         })
-        .collect()
+        .collect();
+    (rows, total)
+}
+
+/// The method an old name stands for, when `name` is no method itself and its target is one. The
+/// host's aliases follow the built-in ones. One step: an alias of an alias is no method.
+pub(crate) fn alias_target(world: &mut World, name: &str) -> Option<&'static str> {
+    let target = schema::alias_target(name).or_else(|| {
+        world
+            .get_resource::<crate::extension::AgentExtension>()?
+            .alias_target(name)
+    })?;
+    (!is_method(world, name) && is_method(world, target)).then_some(target)
+}
+
+/// Whether a built-in, host or extension method has this name.
+pub(crate) fn is_method(world: &mut World, name: &str) -> bool {
+    schema::method(name).is_some()
+        || world
+            .get_resource::<crate::extension::AgentExtension>()
+            .is_some_and(|extension| extension.method_schema(name).is_some())
+        || crate::plugins::extension_schema(world, name).is_some()
 }
 
 /// The whole schema table `agent.schema`/search use: built-in methods, the host's methods, active
@@ -119,14 +176,29 @@ fn table(world: &World) -> Result<Value, RpcError> {
     )
 }
 
-/// `agent.find_tool { query, limit? }`.
+/// `agent.find_tool { query?, toolset?, tag?, read_only?, limit? }`: a query, a filter or both.
 pub(crate) fn find_tool_call(world: &World, params: &Value) -> Result<Value, RpcError> {
     let _span = tracing::trace_span!("agent_find_tool").entered();
-    let query = params::opt_str(params, "query")?
-        .filter(|q| !q.trim().is_empty())
-        .ok_or_else(|| RpcError::invalid_params("query must be a nonempty string"))?;
-    if query.len() > 1024 {
+    let query = params::opt_str(params, "query")?;
+    let filter = ToolFilter {
+        toolset: params::opt_str(params, "toolset")?,
+        tag: params::opt_str(params, "tag")?,
+        read_only: params::opt_bool(params, "read_only")?,
+    };
+    if query.map_or(filter.is_empty(), |q| q.trim().is_empty()) {
+        return Err(RpcError::invalid_params(
+            "query must be a nonempty string, or left out when toolset, tag or read_only is given",
+        ));
+    }
+    if query.is_some_and(|q| q.len() > 1024) {
         return Err(RpcError::invalid_params("query may contain at most 1024 bytes"));
+    }
+    if let Some(tag) = filter.tag
+        && !crate::GUIDE_TOPICS.iter().any(|topic| topic.name == tag)
+    {
+        return Err(RpcError::invalid_params(format!(
+            "unknown tag `{tag}`: a tag is a topic name of agent.guide"
+        )));
     }
     let limit = match params.get("limit") {
         None | Some(Value::Null) => 20,
@@ -135,7 +207,19 @@ pub(crate) fn find_tool_call(world: &World, params: &Value) -> Result<Value, Rpc
             .ok_or_else(|| RpcError::invalid_params("limit must be a non-negative integer"))?
             .min(100) as usize,
     };
-    Ok(json!({ "tools": find_tool(&table(world)?, query, limit) }))
+    let table = table(world)?;
+    if let Some(toolset) = filter.toolset
+        && !crate::toolsets::names(&table).contains(toolset)
+    {
+        return Err(RpcError::new(
+            crate::protocol::INVALID_PARAMS,
+            "unknown_toolset",
+            format!("unknown toolset {toolset}"),
+            "agent.toolsets lists the toolsets",
+        ));
+    }
+    let (tools, total) = find_tools(&table, query, &filter, limit);
+    Ok(json!({ "tools": tools, "total": total }))
 }
 
 /// `agent.describe_tool { name }`: one method's full schema entry plus a guide excerpt (the guide
@@ -147,25 +231,35 @@ pub(crate) fn describe_tool_call(world: &World, params: &Value) -> Result<Value,
         .ok_or_else(|| RpcError::invalid_params("name must be a nonempty string"))?;
     let name = resolve_name(name);
     let table = table(world)?;
-    let entry = table["methods"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|r| r["name"].as_str() == Some(name.as_str())))
+    let rows = table["methods"].as_array().map_or(&[][..], Vec::as_slice);
+    let entry = rows
+        .iter()
+        .find(|row| row["name"].as_str() == Some(name.as_str()))
+        .or_else(|| {
+            rows.iter().find(|row| {
+                row["aliases"]
+                    .as_array()
+                    .is_some_and(|aliases| aliases.iter().any(|alias| *alias == name))
+            })
+        })
         .cloned()
         .ok_or_else(|| {
             RpcError::not_found(format!("no tool {name}"), "agent.find_tool lists every method")
         })?;
     let mut entry = entry;
+    crate::result_schema::publish(&mut entry);
+    let guide = guide_excerpt(entry["name"].as_str().unwrap_or(&name));
     if let Some(object) = entry.as_object_mut() {
-        object.insert("guide".into(), guide_excerpt(&name));
+        object.insert("guide".into(), guide);
     }
     Ok(entry)
 }
 
 /// The guide excerpt for a method: the first guide topic that names it, as `{ topic, summary }`.
 fn guide_excerpt(method: &str) -> Value {
-    let topic = crate::GUIDE_TOPICS
-        .iter()
-        .find(|topic| crate::mentions_token(topic.text, method));
+    let topic = tool_list::topics_of(method)
+        .first()
+        .and_then(|&topic| crate::GUIDE_TOPICS.get(topic));
     match topic {
         Some(topic) => json!({ "topic": topic.name, "summary": topic.summary }),
         None => json!({ "topic": null, "summary": null }),
@@ -213,6 +307,10 @@ pub(crate) fn resolve_call_target(params: &Value) -> Result<(String, Value), Rpc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_tool(table: &Value, query: &str, limit: usize) -> Vec<Value> {
+        find_tools(table, Some(query), &ToolFilter::default(), limit).0
+    }
 
     #[test]
     fn every_method_is_reachable_by_name() {

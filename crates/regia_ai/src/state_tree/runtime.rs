@@ -300,6 +300,7 @@ impl StateTree {
         registry: &BtTaskRegistry,
         load: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self, StateTreeError> {
+        let _compile = crate::bt_bridge::enter_compile();
         if !(STATE_TREE_MIN_FORMAT_VERSION..=STATE_TREE_FORMAT_VERSION).contains(&def.format_version) {
             return Err(StateTreeError::UnsupportedVersion {
                 found: def.format_version,
@@ -1251,17 +1252,29 @@ impl StateTree {
             let name = self.states[si].name.clone();
             self.record(TraceKind::Entered(name));
             // `enter_set` and `enter_bind` land before the state's tasks first tick, in key order.
+            let owner_values: Vec<Option<BbValue>> = self.states[si]
+                .enter_bind
+                .iter()
+                .map(|(_, binding)| match binding {
+                    super::ContextBinding::OwnerField { component, field } => {
+                        owner_field(ctx.world, ctx.entity, component, field)
+                    }
+                    super::ContextBinding::Blackboard(_) => None,
+                })
+                .collect();
             if (!self.states[si].enter_set.is_empty() || !self.states[si].enter_bind.is_empty())
                 && let Some(mut bb) = ctx.blackboard_mut()
             {
                 for (key, value) in &self.states[si].enter_set {
                     bb.insert(key.clone(), value.clone());
                 }
-                for (key, binding) in &self.states[si].enter_bind {
-                    if let super::ContextBinding::Blackboard(src) = binding
-                        && let Some(val) = bb.get(src).cloned()
-                    {
-                        bb.insert(key.clone(), val);
+                for ((key, binding), owner_value) in self.states[si].enter_bind.iter().zip(owner_values) {
+                    let value = match binding {
+                        super::ContextBinding::Blackboard(src) => bb.get(src).cloned(),
+                        super::ContextBinding::OwnerField { .. } => owner_value,
+                    };
+                    if let Some(value) = value {
+                        bb.insert(key.clone(), value);
                     }
                 }
             }
@@ -1291,4 +1304,45 @@ impl StateTree {
         self.status = status;
         self.record(TraceKind::Finished(status));
     }
+}
+
+/// The value of `field` in the reflected `component` of `entity`, or `None` when the component is not
+/// registered or not there, the path names no field, or the blackboard has no kind for its type.
+fn owner_field(world: &World, entity: Entity, component: &str, field: &str) -> Option<BbValue> {
+    let types = world.get_resource::<AppTypeRegistry>()?.read();
+    let registration = types
+        .get_with_type_path(component)
+        .or_else(|| types.get_with_short_type_path(component))?;
+    let value = registration
+        .data::<ReflectComponent>()?
+        .reflect(world.get_entity(entity).ok()?)?;
+    let value = value.reflect_path(field).ok()?.try_as_reflect()?;
+    let value = value.as_any();
+    if let Some(v) = value.downcast_ref::<bool>() {
+        return Some(BbValue::Bool(*v));
+    }
+    if let Some(v) = value.downcast_ref::<String>() {
+        return Some(BbValue::String(v.clone()));
+    }
+    if let Some(v) = value.downcast_ref::<regia_core::math::Vec3>() {
+        return Some(BbValue::Vec3(*v));
+    }
+    if let Some(v) = value.downcast_ref::<Entity>() {
+        return Some(BbValue::Entity(v.to_bits()));
+    }
+    if let Some(v) = value.downcast_ref::<f32>() {
+        return Some(BbValue::Float(*v));
+    }
+    if let Some(v) = value.downcast_ref::<f64>() {
+        return Some(BbValue::Float(*v as f32));
+    }
+    macro_rules! whole {
+        ($($int:ty),*) => {
+            $(if let Some(v) = value.downcast_ref::<$int>() {
+                return i64::try_from(*v).ok().map(BbValue::Int);
+            })*
+        };
+    }
+    whole!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+    None
 }

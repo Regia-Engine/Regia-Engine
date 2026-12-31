@@ -14,7 +14,7 @@ use regia_ecs::prelude::Entity;
 use regia_physics::{
     BodyBudget, Collider, ColliderShape, CollisionLayer, LayerConfigError, LayerEntry, LayerFile, MAX_LAYERS,
     PhysicsLayers, PhysicsPlugin, PhysicsWorld, QueryFilter, RigidBody, ShapeAxis, Teleport, Velocity,
-    WorldQueries, shape_axis_rotation, shape_to_shared_shape,
+    WorldQueries, shape_axis_rotation, validate_shape,
 };
 use regia_scene::Transform;
 
@@ -30,11 +30,11 @@ fn boxed(x: f32, y: f32, z: f32) -> ColliderShape {
 
 #[test]
 fn valid_and_zero_size_primitives_build() {
-    assert!(shape_to_shared_shape(&boxed(1.0, 1.0, 1.0)).is_some());
-    assert!(shape_to_shared_shape(&sphere(0.5)).is_some());
+    assert!(validate_shape(&boxed(1.0, 1.0, 1.0)));
+    assert!(validate_shape(&sphere(0.5)));
     // Zero is a legal (if useless) size.
-    assert!(shape_to_shared_shape(&boxed(0.0, 0.0, 0.0)).is_some());
-    assert!(shape_to_shared_shape(&sphere(0.0)).is_some());
+    assert!(validate_shape(&boxed(0.0, 0.0, 0.0)));
+    assert!(validate_shape(&sphere(0.0)));
     for kind in 0..3 {
         let make = |half_height: f32, radius: f32, axis: ShapeAxis| match kind {
             0 => ColliderShape::Capsule {
@@ -53,30 +53,21 @@ fn valid_and_zero_size_primitives_build() {
                 axis,
             },
         };
-        assert!(shape_to_shared_shape(&make(1.0, 0.5, ShapeAxis::Y)).is_some());
-        assert!(shape_to_shared_shape(&make(0.0, 0.5, ShapeAxis::X)).is_some());
-        assert!(shape_to_shared_shape(&make(f32::NAN, 0.5, ShapeAxis::Y)).is_none());
-        assert!(shape_to_shared_shape(&make(1.0, f32::INFINITY, ShapeAxis::Y)).is_none());
-        assert!(shape_to_shared_shape(&make(1.0, -0.5, ShapeAxis::Z)).is_none());
+        assert!(validate_shape(&make(1.0, 0.5, ShapeAxis::Y)));
+        assert!(validate_shape(&make(0.0, 0.5, ShapeAxis::X)));
+        assert!(!validate_shape(&make(f32::NAN, 0.5, ShapeAxis::Y)));
+        assert!(!validate_shape(&make(1.0, f32::INFINITY, ShapeAxis::Y)));
+        assert!(!validate_shape(&make(1.0, -0.5, ShapeAxis::Z)));
     }
 }
 
 #[test]
 fn non_finite_and_negative_sizes_are_rejected() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
-        assert!(shape_to_shared_shape(&sphere(bad)).is_none(), "sphere {bad}");
-        assert!(
-            shape_to_shared_shape(&boxed(bad, 1.0, 1.0)).is_none(),
-            "box x {bad}"
-        );
-        assert!(
-            shape_to_shared_shape(&boxed(1.0, bad, 1.0)).is_none(),
-            "box y {bad}"
-        );
-        assert!(
-            shape_to_shared_shape(&boxed(1.0, 1.0, bad)).is_none(),
-            "box z {bad}"
-        );
+        assert!(!validate_shape(&sphere(bad)), "sphere {bad}");
+        assert!(!validate_shape(&boxed(bad, 1.0, 1.0)), "box x {bad}");
+        assert!(!validate_shape(&boxed(1.0, bad, 1.0)), "box y {bad}");
+        assert!(!validate_shape(&boxed(1.0, 1.0, bad)), "box z {bad}");
     }
 }
 
@@ -88,27 +79,21 @@ fn convex_hulls_need_finite_points() {
         Vec3::new(0.0, 1.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
     ];
-    assert!(
-        shape_to_shared_shape(&ColliderShape::ConvexHull {
-            points: tetra.clone()
-        })
-        .is_some()
-    );
-    assert!(shape_to_shared_shape(&ColliderShape::ConvexHull { points: Vec::new() }).is_none());
-    assert!(
-        shape_to_shared_shape(&ColliderShape::ConvexHull {
-            points: tetra[..2].to_vec()
-        })
-        .is_none()
-    );
+    assert!(validate_shape(&ColliderShape::ConvexHull {
+        points: tetra.clone()
+    }));
+    assert!(!validate_shape(&ColliderShape::ConvexHull { points: Vec::new() }));
+    assert!(!validate_shape(&ColliderShape::ConvexHull {
+        points: tetra[..2].to_vec()
+    }));
     let mut nan = tetra.clone();
     nan[2] = Vec3::NAN;
-    assert!(shape_to_shared_shape(&ColliderShape::ConvexHull { points: nan }).is_none());
+    assert!(!validate_shape(&ColliderShape::ConvexHull { points: nan }));
     // A flat or repeated point set must not panic (whether it builds is up to the hull code).
-    let _ = shape_to_shared_shape(&ColliderShape::ConvexHull {
+    let _ = validate_shape(&ColliderShape::ConvexHull {
         points: vec![Vec3::ONE; 5],
     });
-    let _ = shape_to_shared_shape(&ColliderShape::ConvexHull {
+    let _ = validate_shape(&ColliderShape::ConvexHull {
         points: vec![Vec3::ZERO, Vec3::X, Vec3::new(2.0, 0.0, 0.0)],
     });
 }
@@ -117,14 +102,14 @@ fn convex_hulls_need_finite_points() {
 fn trimeshes_validate_their_indices() {
     let verts = vec![Vec3::ZERO, Vec3::X, Vec3::Z];
     let tri = |vertices: Vec<Vec3>, indices: Vec<[u32; 3]>| ColliderShape::TriMesh { vertices, indices };
-    assert!(shape_to_shared_shape(&tri(verts.clone(), vec![[0, 1, 2]])).is_some());
-    assert!(shape_to_shared_shape(&tri(verts.clone(), Vec::new())).is_none());
-    assert!(shape_to_shared_shape(&tri(Vec::new(), vec![[0, 1, 2]])).is_none());
-    assert!(shape_to_shared_shape(&tri(verts.clone(), vec![[0, 1, 3]])).is_none());
-    assert!(shape_to_shared_shape(&tri(verts.clone(), vec![[0, 1, u32::MAX]])).is_none());
+    assert!(validate_shape(&tri(verts.clone(), vec![[0, 1, 2]])));
+    assert!(!validate_shape(&tri(verts.clone(), Vec::new())));
+    assert!(!validate_shape(&tri(Vec::new(), vec![[0, 1, 2]])));
+    assert!(!validate_shape(&tri(verts.clone(), vec![[0, 1, 3]])));
+    assert!(!validate_shape(&tri(verts.clone(), vec![[0, 1, u32::MAX]])));
     let mut nan = verts;
     nan[1] = Vec3::NAN;
-    assert!(shape_to_shared_shape(&tri(nan, vec![[0, 1, 2]])).is_none());
+    assert!(!validate_shape(&tri(nan, vec![[0, 1, 2]])));
 }
 
 #[test]
@@ -151,54 +136,54 @@ fn heightfields_validate_their_grid() {
         heights,
         scale: Vec3::new(10.0, 1.0, 10.0),
     };
-    assert!(shape_to_shared_shape(&hf(3, 3, vec![0.0; 9])).is_some());
-    assert!(shape_to_shared_shape(&hf(3, 3, vec![0.0; 8])).is_none());
-    assert!(shape_to_shared_shape(&hf(3, 3, vec![0.0; 10])).is_none());
-    assert!(shape_to_shared_shape(&hf(0, 0, Vec::new())).is_none());
-    assert!(shape_to_shared_shape(&hf(1, 5, vec![0.0; 5])).is_none());
-    assert!(shape_to_shared_shape(&hf(5, 1, vec![0.0; 5])).is_none());
+    assert!(validate_shape(&hf(3, 3, vec![0.0; 9])));
+    assert!(!validate_shape(&hf(3, 3, vec![0.0; 8])));
+    assert!(!validate_shape(&hf(3, 3, vec![0.0; 10])));
+    assert!(!validate_shape(&hf(0, 0, Vec::new())));
+    assert!(!validate_shape(&hf(1, 5, vec![0.0; 5])));
+    assert!(!validate_shape(&hf(5, 1, vec![0.0; 5])));
     // A grid whose cell count overflows usize is a mismatch, not an arithmetic panic.
-    assert!(shape_to_shared_shape(&hf(usize::MAX, 2, vec![0.0; 4])).is_none());
+    assert!(!validate_shape(&hf(usize::MAX, 2, vec![0.0; 4])));
     // Infinity is not a hole (NaN is); a non-finite scale is rejected.
     let mut inf = vec![0.0; 9];
     inf[4] = f32::INFINITY;
-    assert!(shape_to_shared_shape(&hf(3, 3, inf)).is_none());
+    assert!(!validate_shape(&hf(3, 3, inf)));
     let bad_scale = ColliderShape::HeightField {
         nx: 3,
         nz: 3,
         heights: vec![0.0; 9],
         scale: Vec3::new(f32::NAN, 1.0, 1.0),
     };
-    assert!(shape_to_shared_shape(&bad_scale).is_none());
+    assert!(!validate_shape(&bad_scale));
 }
 
 #[test]
 fn compound_shapes_reject_bad_children_and_offsets() {
     let at = |child: ColliderShape, translation: Vec3| (Transform::from_translation(translation), child);
-    assert!(shape_to_shared_shape(&ColliderShape::Compound { shapes: Vec::new() }).is_none());
+    assert!(!validate_shape(&ColliderShape::Compound { shapes: Vec::new() }));
     let good = ColliderShape::Compound {
         shapes: vec![at(sphere(0.5), Vec3::ZERO), at(boxed(1.0, 1.0, 1.0), Vec3::X)],
     };
-    assert!(shape_to_shared_shape(&good).is_some());
+    assert!(validate_shape(&good));
     let bad_child = ColliderShape::Compound {
         shapes: vec![at(sphere(0.5), Vec3::ZERO), at(sphere(f32::NAN), Vec3::X)],
     };
-    assert!(shape_to_shared_shape(&bad_child).is_none());
+    assert!(!validate_shape(&bad_child));
     let bad_offset = ColliderShape::Compound {
         shapes: vec![at(sphere(0.5), Vec3::NAN)],
     };
-    assert!(shape_to_shared_shape(&bad_offset).is_none());
+    assert!(!validate_shape(&bad_offset));
     let mut rotated = Transform::IDENTITY;
     rotated.rotation = Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0);
     let bad_rotation = ColliderShape::Compound {
         shapes: vec![(rotated, sphere(0.5))],
     };
-    assert!(shape_to_shared_shape(&bad_rotation).is_none());
+    assert!(!validate_shape(&bad_rotation));
     // Nested compounds recurse, including into the validity check.
     let nested = ColliderShape::Compound {
         shapes: vec![at(bad_child, Vec3::ZERO)],
     };
-    assert!(shape_to_shared_shape(&nested).is_none());
+    assert!(!validate_shape(&nested));
 }
 
 #[test]
@@ -543,27 +528,15 @@ fn dynamic_ball(app: &mut App, pos: Vec3) -> Entity {
         .id()
 }
 
-/// Every rapier pose and velocity in the world is finite.
+/// Every pose and velocity in the world is finite.
 fn all_poses_finite(physics: &PhysicsWorld) -> bool {
-    physics.bodies.iter().all(|(_, rb)| {
-        let pose = rb.position();
-        let t = pose.translation;
-        let r = pose.rotation;
-        let lin = rb.linvel();
-        let ang = rb.angvel();
-        t.x.is_finite()
-            && t.y.is_finite()
-            && t.z.is_finite()
-            && r.x.is_finite()
-            && r.y.is_finite()
-            && r.z.is_finite()
-            && r.w.is_finite()
-            && lin.x.is_finite()
-            && lin.y.is_finite()
-            && lin.z.is_finite()
-            && ang.x.is_finite()
-            && ang.y.is_finite()
-            && ang.z.is_finite()
+    physics.body_handles().into_iter().all(|h| {
+        physics.body_snapshot(h).is_some_and(|rb| {
+            rb.translation.is_finite()
+                && rb.rotation.is_finite()
+                && rb.linear_velocity.is_finite()
+                && rb.angular_velocity.is_finite()
+        })
     })
 }
 
@@ -648,9 +621,12 @@ fn a_non_finite_kinematic_transform_keeps_the_last_pose() {
         "the skipped kinematic push was counted"
     );
     let mut kept_its_pose = false;
-    for (_, rb) in physics.bodies.iter() {
-        let t = rb.position().translation;
-        assert!(t.x.is_finite() && t.y.is_finite() && t.z.is_finite());
+    for handle in physics.body_handles() {
+        let Some(rb) = physics.body_snapshot(handle) else {
+            continue;
+        };
+        let t = rb.translation;
+        assert!(t.is_finite());
         if rb.is_kinematic() && (t.x - 2.0).abs() < 1e-4 && (t.y - 2.0).abs() < 1e-4 {
             kept_its_pose = true;
         }

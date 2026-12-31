@@ -54,6 +54,10 @@ Slider, toggle and progress fills use the theme's `color.accent` (`Themed::accen
   `rect` is the ring's outer edge `[x, y, width, height]` in physical pixels, `width` is the band width in
   physical pixels and `color` is sRGB hex. They are null when no ring shows.
 - `ui.query` nodes have `focus_visible`.
+- `ui.nav_graph` has `focused_edges`: for the node with the ring, what up, down, left and right do at the edge of its
+  group (`escape`, `stop` or `wrap`) and which container sets it ([focus graph](ui-navigation.md)).
+- `ui.soft_cursor` has `snap_target`: the node that holds the gamepad cursor. It is not the focused node and draws no
+  ring ([software cursor](ui-soft-cursor.md)).
 - `ui.focus` switches the input mode to `navigation`, like a Tab press, so the ring shows on the next frame.
   `ui.type` with a target focuses it the same way. `ui.click` switches to `pointer` and hides the ring.
 

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use regia_ecs::prelude::*;
 
 use super::{SchemaLookup, TablesPanel};
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, RetainedProvider};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider, RetainedProvider};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "table";
@@ -37,6 +37,31 @@ fn dirty_paths(panel: &TablesPanel) -> Vec<String> {
         out.push(doc.path.clone());
     }
     out
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    let Some(panel) = world.get_resource::<TablesPanel>() else {
+        return Vec::new();
+    };
+    [
+        panel.curves.as_ref().map(|doc| &doc.path),
+        panel.chooser.as_ref().map(|doc| &doc.path),
+        panel.data.as_ref().map(|doc| &doc.path),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|path| OpenDoc {
+        key: key(path),
+        session: None,
+    })
+    .collect()
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {
@@ -185,50 +210,91 @@ fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> 
     let path = assets_relative(world, original);
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not text: {e}"))?;
     let project: Option<PathBuf> = crate::matgraph_editor::project_root(world);
-    let mut panel = world.get_resource_or_insert_with(TablesPanel::default);
-    panel.open(project.as_deref(), &path).map_err(|e| e.message)?;
-    let lower = path.to_ascii_lowercase();
-    if super::DATA_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
-        let mut doc =
-            super::data::DataDoc::open(&path, text, &SchemaLookup::none()).map_err(|e| e.message)?;
-        doc.dirty = true;
-        panel.data = Some(doc);
-    } else if super::CHOOSER_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
-        let table = regia_framework::chooser::ChooserTable::from_ron_str(text).map_err(|e| e.to_string())?;
-        if let Some(doc) = panel.chooser.as_mut() {
-            doc.table = table;
-            doc.issues = doc.table.validate(&doc.nested);
+    let mut panel = super::take_panel(world, project.as_deref());
+    let result = (|| {
+        panel.open(project.as_deref(), &path).map_err(|e| e.message)?;
+        let lower = path.to_ascii_lowercase();
+        if super::DATA_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+            let mut doc =
+                super::data::DataDoc::open(&path, text, &SchemaLookup::none()).map_err(|e| e.message)?;
             doc.dirty = true;
+            panel.data = Some(doc);
+        } else if super::CHOOSER_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+            let table =
+                regia_framework::chooser::ChooserTable::from_ron_str(text).map_err(|e| e.to_string())?;
+            if let Some(doc) = panel.chooser.as_mut() {
+                doc.table = table;
+                doc.issues = doc.table.validate(&doc.nested);
+                doc.dirty = true;
+            }
+        } else {
+            let table =
+                regia_framework::curve_table::parse_curve_table(&path, text).map_err(|e| e.to_string())?;
+            if let Some(doc) = panel.curves.as_mut() {
+                doc.issues = table.validate();
+                doc.table = table;
+                doc.dirty = true;
+            }
         }
-    } else {
-        let table =
-            regia_framework::curve_table::parse_curve_table(&path, text).map_err(|e| e.to_string())?;
-        if let Some(doc) = panel.curves.as_mut() {
-            doc.issues = table.validate();
-            doc.table = table;
-            doc.dirty = true;
+        Ok(())
+    })();
+    world.insert_resource(panel);
+    result
+}
+
+/// The Save all hook (P-147, ADR-8147): the table the key names is saved, on the tab that shows it as
+/// its Save button saves it, or kept in memory behind another file ([`RETAINED`]).
+pub(crate) fn save(world: &mut World, doc: &DocKey) -> Result<(), String> {
+    let matches = |path: &String| key(path).original == doc.original;
+    let tab = world.get_resource::<TablesPanel>().and_then(|panel| {
+        if panel.curves.as_ref().is_some_and(|d| d.dirty && matches(&d.path)) {
+            Some(super::TablesTab::Curves)
+        } else if panel
+            .chooser
+            .as_ref()
+            .is_some_and(|d| d.dirty && matches(&d.path))
+        {
+            Some(super::TablesTab::Chooser)
+        } else if panel.data.as_ref().is_some_and(|d| d.dirty && matches(&d.path)) {
+            Some(super::TablesTab::Data)
+        } else {
+            None
+        }
+    });
+    match tab {
+        Some(tab) => super::with_panel(world, |panel, project| panel.save(project, Some(tab)))
+            .map(|_| ())
+            .map_err(|e| e.message),
+        None => save_retained(world, doc).map_err(|e| e.message),
+    }
+}
+
+/// Writes the retained copy the key names (the one [`RETAINED`] lists) and marks it saved. A key
+/// without unsaved edits has nothing to write.
+fn save_retained(world: &mut World, key_wanted: &DocKey) -> Result<(), super::PanelError> {
+    let Some((id, path, text)) = retained_tables(world)
+        .into_iter()
+        .find(|doc| key(table_path(doc)).original == key_wanted.original)
+        .map(|doc| {
+            let text = match doc {
+                super::TableDocument::Curves(d) => super::curve_text(d),
+                super::TableDocument::Chooser(d) => Ok(d.table.to_ron_string()),
+                super::TableDocument::Data(d) => Ok(d.text()),
+            };
+            (doc.id(), table_path(doc).to_owned(), text)
+        })
+    else {
+        return Ok(());
+    };
+    let project: Option<PathBuf> = crate::mesh_source::project_root(world);
+    super::write_table(project.as_deref(), &path, &text?)?;
+    if let Some(mut docs) = world.get_resource_mut::<super::TableDocuments>() {
+        match docs.retired.get_mut(&id) {
+            Some(super::TableDocument::Curves(d)) => d.dirty = false,
+            Some(super::TableDocument::Chooser(d)) => d.dirty = false,
+            Some(super::TableDocument::Data(d)) => d.dirty = false,
+            None => {}
         }
     }
     Ok(())
-}
-
-/// The Save all hook (P-147, ADR-8147): the tab that holds the key's table is saved, as its Save
-/// button saves it.
-pub(crate) fn save(world: &mut World, doc: &DocKey) -> Result<(), String> {
-    let Some(panel) = world.get_resource::<TablesPanel>() else {
-        return Ok(());
-    };
-    let matches = |path: Option<&String>| path.is_some_and(|p| key(p).original == doc.original);
-    let tab = if matches(panel.curves.as_ref().filter(|d| d.dirty).map(|d| &d.path)) {
-        super::TablesTab::Curves
-    } else if matches(panel.chooser.as_ref().filter(|d| d.dirty).map(|d| &d.path)) {
-        super::TablesTab::Chooser
-    } else if matches(panel.data.as_ref().filter(|d| d.dirty).map(|d| &d.path)) {
-        super::TablesTab::Data
-    } else {
-        return Ok(());
-    };
-    super::with_panel(world, |panel, project| panel.save(project, Some(tab)))
-        .map(|_| ())
-        .map_err(|e| e.message)
 }

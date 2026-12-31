@@ -1,0 +1,17 @@
+(
+    format: "voxel-field",
+    entries: [
+        (
+            version: 1,
+            file: "v1.bin",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+        (
+            version: 1,
+            file: "v1-empty.bin",
+            origin: "a field with no volumes, written from the layout in docs/formats/voxel-field.md",
+            exercises: "an empty body: no volume rows, no slots, no dense bricks",
+        ),
+    ],
+)

@@ -2904,7 +2904,7 @@ Appended by `cargo xtask api-snapshot --update --breaking "<why>"` (see README.m
 | 0.2.23 | regia_vfx | changed | `crash::SHOCK_FRONT_SPEED` | w6-post05b-followups-z + fixes (ADR-7490, ADR-7549): Reaction::SoundCue gains max_distance: Option<f32> (struct-variant literals add max_distance: None); regia_framework::ambient_bird_calls is client-only (the server build); regia_vfx::crash::SHOCK_FRONT_SPEED re-exports regia_core::SPEED_OF_SOUND_M_S (same value and path) |
 | 0.2.23 | regia_audio | changed | `EmitterStatus` | integ-v06d (ADR-7555): w8-hrtf-rates adds EmitterStatus::hrtf_rate (ADR-7461; struct literals add the field) |
 | 0.2.23 | regia_net | changed | `server_host::HostSignals::install_os_handlers` | integ-v06d (ADR-7555): w7-net-fuzz-seam-z moves the server host's signal handlers behind its platform seam (see its fragment) |
-| 0.2.23 | regia_render | changed | `frame_gen::FramePacer impl Clone` | integ-v06d (ADR-7555): shader-present-fixes gives FramePacer a manual Clone with an allocation-free clone_from (rev-claude-56 shader-present 1) |
+| 0.2.23 | regia_render | changed | `frame_gen::FramePacer impl Clone` | integ-v06d (ADR-7555): shader-present-fixes gives FramePacer a manual Clone with an allocation-free clone_from |
 | 0.2.23 | regia_framework | changed | `sequencer::sections::SectionEdit` | SectionEdit::SubBinding: the sub_binding op of w8-editor-smalls-z, merged through w10-seq-preview-finish (its fragment and v0.1.28-integ-v06f list it under Upgrade) |
 | 0.2.23 | regia_animation | changed | `systems::resolve_sockets` | regia_animation::systems::resolve_sockets reads the rig GlobalTransform and the socket entity parent (ChildOf) so socket targets stay in rig object space and parented sockets are not transformed twice (deep-review-animation finding 1); a system parameter list, scheduling by the fn item is unaffected |
 | 0.2.23 | regia_procgen | changed | `draw::extract_proc_instances` | extract_proc_instances skips outputs parked by a data layer (Without<LayerParked> on its ProcOutput query; v0.5.1 procgen runtime fixes, spec 62 § 18) |
@@ -7858,6 +7858,7 @@ Appended by `cargo xtask api-snapshot --update --breaking "<why>"` (see README.m
 | 0.8.3 | regia_editor.extension | changed | `extension::document_hooks::flush` | v0.9.1 editor-UI integration: effect tracks in the sequencer (TrackKind::Effect, Section::Effect, SectionEdit effect seed and parameter edits, SequenceIssue::UnknownEffect), two more AI engine tasks (ENGINE_TASKS), shared material parameter sets (CompiledGraph shared_param_sets, shared_params and warnings; SurfaceGraph shared_sets), the ReSTIR GI hit material source (RestirGiReport::hit_material) and the other public items the merged editor changes changed. Struct literals and exhaustive matches add the new fields and variants. |
 | 0.8.3 | regia_agent | changed | `toolsets::McpSettings` | ADR-15305 compact agent tools: McpSettings gains compact (struct literals add the field or use Default). ProvidedMethods and ToolHost::running_manifests are new. agent.find_tool, agent.describe_tool and agent.call_tool are new methods. |
 | 0.8.2 | regia_physics | changed | `CollisionStarted` | CollisionStarted gains closing_speed, the pre-solve approach speed of the pair (ADR-15070) |
+| 0.8.3 | regia_render | changed | `EyeShading` | EyeShading gained tear_roughness, tear_weight, meniscus_strength, meniscus_v and meniscus_width (ADR-15479) |
 | 0.8.2 | regia_physics | changed | `PhysicsWorld.bodies` | PhysicsWorld::bodies and ::colliders are TrackedBodySet and TrackedColliderSet, deref to the rapier sets (ADR-15225) |
 | 0.8.2 | regia_physics | changed | `PhysicsWorld.colliders` | PhysicsWorld::bodies and ::colliders are TrackedBodySet and TrackedColliderSet, deref to the rapier sets (ADR-15225) |
 | 0.9.0 | regia_physics | changed | `PhysicsWorld.broad_phase` | PhysicsWorld::broad_phase and ::islands are TrackedBroadPhase and TrackedIslandManager, deref to the rapier types; TrackedBodySet and TrackedColliderSet Default is hand-written for the lazy compat views (ADR-15468) |
@@ -7866,3 +7867,933 @@ Appended by `cargo xtask api-snapshot --update --breaking "<why>"` (see README.m
 | 0.9.0 | regia_physics | changed | `TrackedColliderSet impl Default` | PhysicsWorld::broad_phase and ::islands are TrackedBroadPhase and TrackedIslandManager, deref to the rapier types; TrackedBodySet and TrackedColliderSet Default is hand-written for the lazy compat views (ADR-15468) |
 | 0.9.0 | regia_framework | changed | `det_hover::DetHoverStats` | DetHoverStats gains contact_hulls and contact_events and step_det_hover_hulls skips hulls carrying DetHoverContact, which step through the contact seam (ADR-15613) |
 | 0.9.0 | regia_framework | changed | `det_hover::step_det_hover_hulls` | DetHoverStats gains contact_hulls and contact_events and step_det_hover_hulls skips hulls carrying DetHoverContact, which step through the contact seam (ADR-15613) |
+| 0.9.0 | regia_framework | changed | `buoyancy::apply_buoyancy` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `ColorGrade` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `FORWARD_EXTRA_BLOCKS` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `LabMaterial` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `PlanarReflectionSettings` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `PostOverrides` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `Reflection` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `RenderProfile` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `foliage_dynamics::system::update_foliage_dynamics` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `foliage_dynamics::tiers::FoliageGpuMs` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `render_planar_reflections` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `WaterSettings` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `grass::trample_run::update_grass_trample` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `water_body::WaterQuery::raycast` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `water_body::WaterQuery::surface` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `water_body::raycast_all` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `water_body::surface_at` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.2 | regia_render | removed | `MeshPaint impl Eq` | mesh-paint format v1: the component carries its version, and each layer the bounds and vertex samples that match it to a replaced source (ADR-16676) |
+| 0.9.2 | regia_render | removed | `MeshPaintPart impl Eq` | mesh-paint format v1: the component carries its version, and each layer the bounds and vertex samples that match it to a replaced source (ADR-16676) |
+| 0.9.2 | regia_render | changed | `MeshPaint` | mesh-paint format v1: the component carries its version, and each layer the bounds and vertex samples that match it to a replaced source (ADR-16676) |
+| 0.9.2 | regia_render | changed | `MeshPaint impl Default` | mesh-paint format v1: the component carries its version, and each layer the bounds and vertex samples that match it to a replaced source (ADR-16676) |
+| 0.9.2 | regia_render | changed | `MeshPaintPart` | mesh-paint format v1: the component carries its version, and each layer the bounds and vertex samples that match it to a replaced source (ADR-16676) |
+| 0.9.1 | regia_asset | changed | `hot_reload::spawn_cooked_watcher` | spawn_cooked_watcher returns ProjectWatcher, an alias of notify::RecommendedWatcher on every platform but FreeBSD, where it is the listing-scan watcher (ADR-16025) |
+| 0.9.1 | regia_input | changed | `PadReader` | PadReader has a FreeBSD evdev implementation (ADR-15360); on the other platforms its signatures are unchanged, only the cfg on the item differs |
+| 0.9.1 | regia_input | changed | `PadReader impl Debug` | PadReader has a FreeBSD evdev implementation (ADR-15360); on the other platforms its signatures are unchanged, only the cfg on the item differs |
+| 0.9.1 | regia_input | changed | `PadReader impl Default` | PadReader has a FreeBSD evdev implementation (ADR-15360); on the other platforms its signatures are unchanged, only the cfg on the item differs |
+| 0.9.1 | regia_input | changed | `PadReader::available` | PadReader has a FreeBSD evdev implementation (ADR-15360); on the other platforms its signatures are unchanged, only the cfg on the item differs |
+| 0.9.1 | regia_input | changed | `PadReader::new` | PadReader has a FreeBSD evdev implementation (ADR-15360); on the other platforms its signatures are unchanged, only the cfg on the item differs |
+| 0.9.1 | regia_input | changed | `PadReader::read` | PadReader has a FreeBSD evdev implementation (ADR-15360); on the other platforms its signatures are unchanged, only the cfg on the item differs |
+| 0.9.2 | regia_input | changed | `GamepadBackendState` | the evdev states of the FreeBSD pad reader: Evdev, EvdevUnavailable, EvdevCarried; an exhaustive match needs three more arms (ADR-16823) |
+| 0.9.2 | regia_input | changed | `poll_android_gamepads` | poll_android_gamepads is the Android backend system the InputPlugin schedules; it now also reads NativeKeyInput (numeric keycodes) and keeps controller-axis state, so its parameter list changed. Games add the system through InputPlugin and do not call it directly. |
+| 0.9.2 | regia_app | changed | `ScheduleExecutor` | ScheduleExecutor gained DeterministicParallel (ADR-16078) |
+| 0.9.2 | regia_physics | changed | `PhysicsSettings` | PhysicsSettings gains execution and PhysicsStats gains step_times (ADR-16071); full struct literals need the field or ..Default::default() |
+| 0.9.2 | regia_physics | changed | `PhysicsStats` | PhysicsSettings gains execution and PhysicsStats gains step_times (ADR-16071); full struct literals need the field or ..Default::default() |
+| 0.9.2 | regia_script_lua | changed | `LuaModManifest` | LuaModManifest gained parallel_tick (ADR-16075) |
+| 0.9.2 | regia_render | changed | `FrameQuality` | RenderProfile and FrameQuality gained parallel_encode (ADR-16074) |
+| 0.9.2 | regia_render | changed | `RenderProfile` | RenderProfile and FrameQuality gained parallel_encode (ADR-16074) |
+| 0.9.2 | regia_vfx | changed | `EmitterGpu` | particle art inputs: emitter art record, premultiplied blend, render texture/uv_rects/material, mesh attribute error (ADR-16083) |
+| 0.9.2 | regia_vfx | changed | `format::BlendMode` | particle art inputs: emitter art record, premultiplied blend, render texture/uv_rects/material, mesh attribute error (ADR-16083) |
+| 0.9.2 | regia_vfx | changed | `format::RenderModule` | particle art inputs: emitter art record, premultiplied blend, render texture/uv_rects/material, mesh attribute error (ADR-16083) |
+| 0.9.2 | regia_vfx | changed | `mesh_shape::VfxMeshError` | particle art inputs: emitter art record, premultiplied blend, render texture/uv_rects/material, mesh attribute error (ADR-16083) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientCounters` | ExternalClientCounters gained multi_sends and merged_baselines; SiblingPlan, SnapshotEncoder::encode_sibling, ExternalReplication::set_multi_datagram, MAX_DATAGRAMS_PER_SEND, MIN_EXTRA_DATAGRAM_BYTES, MAX_MERGED_BASELINES (ADR-16291) |
+| 0.9.2 | regia_net | changed | `handoff::HandoffError` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `handoff::HandoffSuccessorRow` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `handoff::PromotionPlan` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `handoff::ResumeTarget` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `handoff::RosterEntry` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `relay::RelayStatus` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalError` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `external_replication::InterpolatorCounters` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::HandoffError` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::HandoffSuccessorRow` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::PromotionPlan` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::ResumeTarget` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::RosterEntry` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `migration::JournalError` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `ServerConfig` | ServerConfig gains abuse, EndpointTotals gains abuse_strikes and abuse_bans, ServerEvent gains AbuseBanned (ADR-16173, ADR-16231) |
+| 0.9.2 | regia_net | changed | `ServerEvent` | ServerConfig gains abuse, EndpointTotals gains abuse_strikes and abuse_bans, ServerEvent gains AbuseBanned (ADR-16173, ADR-16231) |
+| 0.9.2 | regia_net | changed | `status::EndpointTotals` | ServerConfig gains abuse, EndpointTotals gains abuse_strikes and abuse_bans, ServerEvent gains AbuseBanned (ADR-16173, ADR-16231) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientCounters` | ExternalConfig gains budget_order and ExternalClientCounters gains defer_sent (ADR-16250): struct literals add the field or use ..Default::default(); the default order is Priority, unchanged behavior |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalConfig` | ExternalConfig gains budget_order and ExternalClientCounters gains defer_sent (ADR-16250): struct literals add the field or use ..Default::default(); the default order is Priority, unchanged behavior |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld impl ModWorld` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld impl ModWorldView` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld::new` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld::take_component_visits` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaComponent impl Component` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaComponent impl Reflect` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaMods impl Resource` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin impl Clone` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin impl Plugin` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::new` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_authority` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_host_commands` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_limits` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_parallel_ticks` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_seed` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_tick_workers` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_watch` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl Clone` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl Component` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl Debug` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl Eq` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl PartialEq` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaValue impl Reflect` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `ModFiles::from_mods_vfs` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `fuzz` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `fuzz::fuzz_targets` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_net | changed | `replication::GatheredConn` | StateCounters gains removal_frames/removal_runs/removal_ids and GatheredConn gains removal_runs for the removal runs of protocol 5 (ADR-16163); struct literals add the fields |
+| 0.9.2 | regia_net | changed | `replication::StateCounters` | StateCounters gains removal_frames/removal_runs/removal_ids and GatheredConn gains removal_runs for the removal runs of protocol 5 (ADR-16163); struct literals add the fields |
+| 0.9.2 | regia_net | changed | `replication::ClientStateCounters` | StateCounters gains template_spawns and template_bits_saved, ClientStateCounters gains template_spawns: the spawn template references of protocol 5 (ADR-16196); struct literals add the fields |
+| 0.9.2 | regia_net | changed | `replication::StateCounters` | StateCounters gains template_spawns and template_bits_saved, ClientStateCounters gains template_spawns: the spawn template references of protocol 5 (ADR-16196); struct literals add the fields |
+| 0.9.2 | regia_render | changed | `build_brdf_lut` | regia_render: build_brdf_lut returns BrdfLut (binary16-rounded f32 texels, Rgba16Float upload) instead of an RGBA8 IblImage; IblMaps::brdf is a BrdfLut (ADR-16237) |
+| 0.9.0 | regia_animation | changed | `SpringChain` | Format batch 3 data-shape fields: MaterialAssetRon real_size_mm/card_maps, SpringChain joint_limits, EntrySource custom_features (ADR-15797) |
+| 0.9.0 | regia_animation | changed | `motion_matching::EntrySource` | Format batch 3 data-shape fields: MaterialAssetRon real_size_mm/card_maps, SpringChain joint_limits, EntrySource custom_features (ADR-15797) |
+| 0.9.0 | regia_asset | changed | `MaterialAssetRon` | Format batch 3 data-shape fields: MaterialAssetRon real_size_mm/card_maps, SpringChain joint_limits, EntrySource custom_features (ADR-15797) |
+| 0.9.2 | regia_net | changed | `interp::StepApply` | review: bless NETAPPLY StepApply fn-pointer type and CLIDESPAWN PredictionStats resim fields |
+| 0.9.2 | regia_net | changed | `predict::PredictionStats` | review: bless NETAPPLY StepApply fn-pointer type and CLIDESPAWN PredictionStats resim fields |
+| 0.9.2 | regia_render | changed | `restir_di::cpu::Candidates` | Candidates gained Power and Tree variants (ADR-16315). An exhaustive match on Candidates must handle both. |
+| 0.9.2 | regia_terrain | changed | `LayerDesc` | LayerDesc gains optional aspect and curvature filters. Unset filters keep the previous weight. |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientStats` | ExternalClientStats gains join (ADR-16369) |
+| 0.9.2 | regia_render | changed | `DdgiSettings` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::GiDenoiseSettings` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiDenoiseReport` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiScenario` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiScenarioKind` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiScenarioKind::ALL` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_net | changed | `PredictionSettings` | ADR-16447: add PredictionSettings::input_delay (config/net.ron v6, default off) |
+| 0.9.2 | regia_matgraph | changed | `CompiledGraph` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_matgraph | changed | `MaterialGraph` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_vfx | changed | `format::RenderModule` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_vfx | changed | `format::ShapeDef` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_vfx | changed | `format::UpdateModule` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientCounters` | ExternalClientCounters gained hidden (ADR-16135) |
+| 0.9.1 | regia_telemetry | changed | `LiveRunnerState` | ADR-15942 exposes the window acquire policy in LiveRunnerState; explicit literals supply surface_access. |
+| 0.9.1 | regia_telemetry | changed | `LiveRunnerState impl Default` | ADR-15942 exposes the window acquire policy in LiveRunnerState; explicit literals supply surface_access. |
+| 0.9.0 | regia_render | changed | `HitchFrame` | HitchFrame and HitchSpike gain acquire_ms and present_ms so play.hitch_report spikes name the swapchain acquire and present of the window frame that closed the interval (v0.9.1 deck acquire stall) |
+| 0.9.0 | regia_render | changed | `HitchSpike` | HitchFrame and HitchSpike gain acquire_ms and present_ms so play.hitch_report spikes name the swapchain acquire and present of the window frame that closed the interval (v0.9.1 deck acquire stall) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalError` | ExternalError gained StaleStream and InterpolatorCounters gained stale and resets (ADR-16149) |
+| 0.9.2 | regia_net | changed | `external_replication::InterpolatorCounters` | ExternalError gained StaleStream and InterpolatorCounters gained stale and resets (ADR-16149) |
+| 0.9.2 | regia_app | removed | `det_parallel` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Clone` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Copy` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Debug` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Default` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Eq` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl PartialEq` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode::as_str` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetPlanPass` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetPlanPass impl Debug` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetPlanPass impl ScheduleBuildPass` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Clone` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Copy` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Debug` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Default` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Eq` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl PartialEq` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DeterministicParallelExecutor` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DeterministicParallelExecutor impl SystemExecutor` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_asset | changed | `MaterialAssetRon` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_asset | changed | `bcn_decode::BcnKind` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_audio | changed | `AudioSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_audio | changed | `StealPolicy` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_audio | changed | `ambience_bed_sync` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_framework | changed | `season::SeasonLook` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_input | changed | `InputSource` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_input | changed | `Pad` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_input | changed | `evaluate_actions` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_input | changed | `evaluate_actions_unless_stepped` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_nav | changed | `det::grid::GridError` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `HitFilter` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `LagHit` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `LinkStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `NetStatus` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `ServerConfig` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `host_check::Reachability` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lagcomp::HistoryTick` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lagcomp::HitReport` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lagcomp::QueryRecord` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lobby::hub::HubClientConfig` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lobby::hub::HubNotice` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lobby::hub::HubSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `relay::RelayStatus` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `server_host::ServerSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_physics | changed | `debug_draw::collect_physics_debug` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_physics | changed | `step_physics` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `CleanExitSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `CursorCalls` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `GamepadAxis` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `GamepadButton` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `Window` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_procgen | changed | `plant::ExportSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_procgen | changed | `plant::PlantMeshSlot` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_quick | changed | `draw2d::Draw2dGpuStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_quick | changed | `draw2d::Draw2dSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `AdapterProfile` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `CloudSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `DetailUv` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `DrawListStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `ExtractedFrame` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `FogSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `ForwardFamily` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `ForwardFamily::EVERY` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `FrameExtent` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `GpuTimings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `GraphSlot` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `HardSurfaceFactors` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `LabMaterial` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `OutdoorParams` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `PostSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `TextureViewSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `TextureViewStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `TonemapOperator` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `VolumetricFogSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `extract_frame` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `extract_render_overrides` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `hwrt::GpuAccelMesh` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `render_texture_views` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `FftOcean` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `ImpostorProto` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `ScatterFrameStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `WaterLook` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `WaterSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `extract_runtime_scatter` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `gpu::shader_sources` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::ShoreBakeDesc` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::ShoreField` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::ShoreField::bake_terrain` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::WaterShore` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::gpu::ring_vertex_ocean` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::gpu::ring_vertex_snapped` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::plugin::sync_water` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::swell::SwellInstant::grid_offset_local_on` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::swell::SwellInstant::rest_point_on` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::swell::SwellInstant::sample_on` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipCounts` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipFrame` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipitationKind` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipitationRates` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipitationReport` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `WeatherConfig` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `web_game::LowPipelineKind` | LowPipelineKind gained ShadowSkinnedMasked and ALL grew from 10 to 11 for alpha-tested palette-skinned Low shadow casters (ADR-16627) |
+| 0.9.2 | regia_render | changed | `web_game::LowPipelineKind::ALL` | LowPipelineKind gained ShadowSkinnedMasked and ALL grew from 10 to 11 for alpha-tested palette-skinned Low shadow casters (ADR-16627) |
+| 0.9.2 | regia_asset | changed | `MaterialAssetRon` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_framework | changed | `buoyancy::apply_hull_buoyancy` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_render | changed | `FrameQuality` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_render | changed | `LabMaterial` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_render | changed | `RenderProfile` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `DeformOp` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `DeformOpMm` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `DeformTxError` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `gpu::shader_sources` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `water_body::float::SEA_WATER_DENSITY` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `water_body::plugin::sync_water` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_net | changed | `NetStatus` | NetStatus, PeerRow, ServerConfig and relay::RelayConfig gained fields for the flush budget, message compression and the relay limits; code that builds them without ..Default::default() must add the fields (ADR-16964) |
+| 0.9.2 | regia_net | changed | `PeerRow` | NetStatus, PeerRow, ServerConfig and relay::RelayConfig gained fields for the flush budget, message compression and the relay limits; code that builds them without ..Default::default() must add the fields (ADR-16964) |
+| 0.9.2 | regia_net | changed | `ServerConfig` | NetStatus, PeerRow, ServerConfig and relay::RelayConfig gained fields for the flush budget, message compression and the relay limits; code that builds them without ..Default::default() must add the fields (ADR-16964) |
+| 0.9.2 | regia_net | changed | `relay::RelayConfig` | NetStatus, PeerRow, ServerConfig and relay::RelayConfig gained fields for the flush budget, message compression and the relay limits; code that builds them without ..Default::default() must add the fields (ADR-16964) |
+| 0.9.2 | regia_framework | changed | `net_body::NetBodyReport` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_framework | changed | `net_body::NetBodyRow` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_framework | changed | `net_body::ReplicatedBody` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_net | changed | `PredictionSettings` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_net | changed | `predict::PredictionStats` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_physics | changed | `prediction::PredictionFacadeError` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_net | removed | `interp::InterpCounters impl Eq` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `LinkOptions` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `LinkStats` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `PeerRow` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientStats` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `interp::InterpCounters` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `predict::PredictionEvents` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `session::SessionSettings` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `session::ClientSessionEvent` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
+| 0.9.2 | regia_net | changed | `session::ServerSessionEvent` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
+| 0.9.2 | regia_net | changed | `session::SessionMsg` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
+| 0.9.2 | regia_net | changed | `session::SessionSettings` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
+| 0.9.2 | regia_agent | changed | `net.play_feel` | ADR-17233 adds nullable `soak_report`. Strict protocol decoders must accept this field. Rust callers retain existing struct literals. |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalStats` | ADR-17261: ExternalStats adds join_wave to expose simultaneous-join work and delay |
+| 0.9.2 | regia | changed | `audio_listener::publish_active_camera` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_2d | removed | `SpriteClip impl Eq` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_2d | changed | `SpriteClip` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_app | changed | `DetRejection` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_asset | changed | `CookedMesh` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_asset | changed | `CookedMeshValidationError` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_asset | changed | `CpuMesh` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_asset | changed | `GpuMeshExtras` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_asset | changed | `MeshValidationError` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_audio | changed | `AudioListenerFollow` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_audio | changed | `AudioPatch::from_def` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_audio | changed | `AudioPatch::from_def_with_loopgen` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_audio | changed | `PatchInfo` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_audio | changed | `PatchLayerInfo` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_audio | changed | `PatchParamDef` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_audio | changed | `PatchParamInfo` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_audio | changed | `audio_propagation_sync` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_render | changed | `LabMaterial` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_render | changed | `RenderProfile` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_render | changed | `ShadowCacheReport` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_render | changed | `cooked_model::CookedModelDraws` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_render | changed | `cooked_model::CookedModelLodPart` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_render | changed | `restir_gi::RestirGiInputs` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_terrain | changed | `LevelGround` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_terrain | changed | `LevelTerrainLoad` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_terrain | changed | `LevelTerrainSource` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_terrain | changed | `ScatterView` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_terrain | changed | `gpu::vt::VtLayout` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia_terrain | changed | `source::RasterDescriptor` | INTEGBATCH1: daily batch merge of 35 changes on INTEGTRIAL3 (each change's reason is in its ADR) |
+| 0.9.2 | regia | changed | `logic_bridge::LogicLuaUnrouted` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia | changed | `logic_bridge::LogicLuaUnrouted impl Debug` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia | changed | `logic_bridge::LogicLuaUnrouted impl Default` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia | changed | `logic_bridge::LogicLuaUnrouted impl Resource` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia | changed | `logic_bridge::route_lua_events` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia | changed | `lua` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_2d | changed | `AtlasSource` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_2d | changed | `Frame2dStats` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_2d | changed | `atlas::AtlasSpriteSource` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_2d | changed | `batch::PreparedFrame` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_2d | changed | `extract_2d_frame` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_2d | changed | `render::DrawSettings` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_2d | changed | `render::DrawSettings impl Default` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_2d | changed | `tilemap::TilesetDef` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_agent | changed | `server::ConnectionLease` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_agent | changed | `server::Server` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_ai | changed | `LogicInbox` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_ai | changed | `logic_edit::LogicOp` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_animation | changed | `authoring::EditCurve` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_animation | changed | `authoring::EditPropertyTrack` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_app | changed | `PostAnchor` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_app | changed | `UpdateAnchor` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_asset | changed | `CookedMesh` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_asset | changed | `CookedMeshValidationError` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_asset | changed | `GpuMeshExtras` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_asset | changed | `LoadedMesh` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_asset | changed | `MeshValidationError` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_audio | changed | `audio_sync` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_framework | changed | `camera::ortho::write_view2d` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_framework | changed | `camera::sensor::ShakeKind` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_framework | changed | `camera::sensor::ShakePreset` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_framework | changed | `extension::ExtensionManifest` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_matgraph | changed | `CookedGraphError` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_matgraph | changed | `CookedMaterialGraph` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_net | changed | `codec::LayoutHasher impl Default` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_physics | changed | `physics2d::Body2dHandle` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_physics | changed | `physics2d::Collider2dHandle` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_physics | changed | `physics2d::ColliderShape2d` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_physics | changed | `physics2d::PhysicsWorld2d.world` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_physics | changed | `physics2d::PhysicsWorld2d::entity_of_collider` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_physics | changed | `physics2d::step_physics_2d` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_physics | changed | `physics2d::sync_2d_inputs` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_physics | changed | `physics2d::sync_2d_parked` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `BakedGiSettings` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `DebugViewMode` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `ExtractedFrame` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `LabMaterial` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `MotionBlur` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `PostSettings` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `StandardMaterial` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `debug_view::apply_debug_view` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_render | changed | `hard_surface::AuthoredSurfaceMaps` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_script_lua | changed | `LuaErrorCode` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_script_lua | changed | `LuaErrorCode::ALL` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_ui | changed | `scale::track_window_size` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_vfx | changed | `gpu::SpawnJobGpu` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_vfx | changed | `scene::VfxSceneSizes` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.9.2 | regia_vfx | changed | `sim::SpawnJob` | Batch 2 of the merged changes (ADR-16752, ADR-16983): each changed item belongs to a merged change, and that change names it in its release fragment. |
+| 0.8.3 | regia_platform | changed | `WaylandPhysicalKeyboard` | cfg respelled to the platform cfg table (docs/04-conventions.md section 8.1, ADR-15360); the item exists on the same targets as before, no source change needed |
+| 0.8.3 | regia_platform | changed | `WaylandPhysicalKeyboard impl Drop` | cfg respelled to the platform cfg table (docs/04-conventions.md section 8.1, ADR-15360); the item exists on the same targets as before, no source change needed |
+| 0.8.3 | regia_platform | changed | `WaylandPhysicalKeyboard::connect` | cfg respelled to the platform cfg table (docs/04-conventions.md section 8.1, ADR-15360); the item exists on the same targets as before, no source change needed |
+| 0.8.3 | regia_platform | changed | `WaylandPhysicalKeyboard::key` | cfg respelled to the platform cfg table (docs/04-conventions.md section 8.1, ADR-15360); the item exists on the same targets as before, no source change needed |
+| 0.8.3 | regia_platform | changed | `native_crash::is_attached` | cfg respelled to the platform cfg table (docs/04-conventions.md section 8.1, ADR-15360); the item exists on the same targets as before, no source change needed |
+| 0.8.3 | regia_framework | changed | `script::ReflectScript` | ReflectScript requires Script + PartialReflect so hand-written impls keep fields across hot reload by default (KI-GP-037, ADR-15877) |
+| 0.9.0 | regia_animation | changed | `motion_matching::FeatureSchema` | motiondb v3 custom feature channels: FeatureSchema::custom_channels, MotionQuery::custom_features, MotionMatchError::BadCustomFeature (ADR-15976) |
+| 0.9.0 | regia_animation | changed | `motion_matching::MotionMatchError` | motiondb v3 custom feature channels: FeatureSchema::custom_channels, MotionQuery::custom_features, MotionMatchError::BadCustomFeature (ADR-15976) |
+| 0.9.0 | regia_animation | changed | `motion_matching::MotionQuery` | motiondb v3 custom feature channels: FeatureSchema::custom_channels, MotionQuery::custom_features, MotionMatchError::BadCustomFeature (ADR-15976) |
+| 0.9.1 | regia_framework | changed | `physics_audio::PairVoice` | The contact audio system reads per-entity set references and destructible IDs (ADR-15953). |
+| 0.9.1 | regia_framework | changed | `physics_audio::physics_audio_step` | The contact audio system reads per-entity set references and destructible IDs (ADR-15953). |
+| 0.9.1 | regia_audio | changed | `ImpactPlay` | Impact history records the selected set and identifies per-asset sources (ADR-15953). |
+| 0.9.1 | regia_audio | changed | `ImpactSource` | Impact history records the selected set and identifies per-asset sources (ADR-15953). |
+| 0.9.2 | regia_net | changed | `lockstep::LockstepConfig` | LockstepConfig gained frame_budget_seats, LockstepError gained FrameBudget, LockstepStatus gained frame budget fields (ADR-16198) |
+| 0.9.2 | regia_net | changed | `lockstep::LockstepError` | LockstepConfig gained frame_budget_seats, LockstepError gained FrameBudget, LockstepStatus gained frame budget fields (ADR-16198) |
+| 0.9.2 | regia_net | changed | `lockstep::LockstepStatus` | LockstepConfig gained frame_budget_seats, LockstepError gained FrameBudget, LockstepStatus gained frame budget fields (ADR-16198) |
+| 0.9.2 | regia_net | changed | `ClientConfig` | ADR-17262: ClientConfig gained restamp_after_clock_step (default true, today's behavior); a struct literal without ..Default::default() must set it |
+| 0.9.2 | regia_terrain | changed | `LevelGround` | rectangular, off-center, unequal-spacing and holes-masked count terrains load without resampling: the level terrain structs carry the Z spacing and valid-data mask, VtLayout a Z half extent, RasterDescriptor (v2) the missing_data policy (ADR-16594) |
+| 0.9.2 | regia_terrain | changed | `LevelTerrainLoad` | rectangular, off-center, unequal-spacing and holes-masked count terrains load without resampling: the level terrain structs carry the Z spacing and valid-data mask, VtLayout a Z half extent, RasterDescriptor (v2) the missing_data policy (ADR-16594) |
+| 0.9.2 | regia_terrain | changed | `LevelTerrainSource` | rectangular, off-center, unequal-spacing and holes-masked count terrains load without resampling: the level terrain structs carry the Z spacing and valid-data mask, VtLayout a Z half extent, RasterDescriptor (v2) the missing_data policy (ADR-16594) |
+| 0.9.2 | regia_terrain | changed | `gpu::vt::VtLayout` | rectangular, off-center, unequal-spacing and holes-masked count terrains load without resampling: the level terrain structs carry the Z spacing and valid-data mask, VtLayout a Z half extent, RasterDescriptor (v2) the missing_data policy (ADR-16594) |
+| 0.9.2 | regia_terrain | changed | `source::RasterDescriptor` | rectangular, off-center, unequal-spacing and holes-masked count terrains load without resampling: the level terrain structs carry the Z spacing and valid-data mask, VtLayout a Z half extent, RasterDescriptor (v2) the missing_data policy (ADR-16594) |
+| 0.9.2 | regia_terrain | changed | `SwashError` | SwashSettings and SwashError gain the swash bed source |
+| 0.9.2 | regia_terrain | changed | `SwashSettings` | SwashSettings and SwashError gain the swash bed source |
+| 0.9.2 | regia_animation | changed | `RetargetOptions` | ADR-16900: RetargetOptions and RetargetSetup gain the solver and foot_plant fields |
+| 0.9.2 | regia_animation | changed | `RetargetSetup` | ADR-16900: RetargetOptions and RetargetSetup gain the solver and foot_plant fields |
+| 0.9.2 | regia_animation | changed | `foot_ik::PlantRelease` | ADR-16900: adds the `FollowAfterLift` variant for planted feet in live retargeting |
+| 0.9.2 | regia_matgraph | changed | `CookedGraphError` | ADR-15812: a cooked material graph stores one permutation per render tier, with the quality level that is drawn |
+| 0.9.2 | regia_matgraph | changed | `CookedMaterialGraph` | ADR-15812: a cooked material graph stores one permutation per render tier, with the quality level that is drawn |
+| 0.9.2 | regia | changed | `audio_listener::publish_active_camera` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_audio | changed | `AudioListenerFollow` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_audio | changed | `AudioPatch::from_def` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_audio | changed | `AudioPatch::from_def_with_loopgen` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_audio | changed | `PatchInfo` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_audio | changed | `PatchLayerInfo` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_audio | changed | `PatchParamDef` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_audio | changed | `PatchParamInfo` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_audio | changed | `audio_propagation_sync` | Hover drive audio (ADR-15952, audiopatch v4): AudioListenerFollow gains ExteriorCamera; the AudioPatch::from_def and from_def_with_loopgen sound resolvers become FnMut so packaged sounds can register on first use; PatchParamDef and PatchParamInfo gain derivative, PatchLayerInfo gains fired_this_tick, PatchInfo gains entity and hearing; audio_propagation_sync also reads the camera pose, its view and the follow policy; regia publish_active_camera also reads the camera rigs and hover hulls to publish the cockpit or exterior AudioCameraView |
+| 0.9.2 | regia_asset | changed | `CookedMesh` | cooked mesh v4 adds the `stream_curvature` field |
+| 0.9.2 | regia_asset | changed | `CookedMeshValidationError` | adds the `CurvatureStream` variant for a curvature stream of the wrong length |
+| 0.9.2 | regia_asset | changed | `CpuMesh` | adds the `curvatures` field |
+| 0.9.2 | regia_asset | changed | `MaterialAssetRon` | adds the `silhouette_pom` field |
+| 0.9.2 | regia_asset | changed | `MeshValidationError` | adds the `MismatchedCurvatureCount` variant |
+| 0.9.2 | regia_render | changed | `ExtractedFrame` | adds the `mesh_curvatures` field |
+| 0.9.2 | regia_render | changed | `FrameQuality` | adds the `silhouette_pom` switch |
+| 0.9.2 | regia_render | changed | `HardSurfaceFactors` | adds the silhouette POM fade, opt-in and clip mask fields |
+| 0.9.2 | regia_render | changed | `RenderProfile` | adds the `silhouette_pom` switch |
+| 0.9.2 | regia | changed | `logic_bridge::LogicLuaUnrouted` | Luau dialect (ADR-15578, ADR-17271): the script VM follows the lua or the luau feature, so the lua re-export, route_lua_events and LogicLuaUnrouted are gated on either feature instead of lua alone; the items themselves are unchanged |
+| 0.9.2 | regia | changed | `logic_bridge::LogicLuaUnrouted impl Debug` | Luau dialect (ADR-15578, ADR-17271): the script VM follows the lua or the luau feature, so the lua re-export, route_lua_events and LogicLuaUnrouted are gated on either feature instead of lua alone; the items themselves are unchanged |
+| 0.9.2 | regia | changed | `logic_bridge::LogicLuaUnrouted impl Default` | Luau dialect (ADR-15578, ADR-17271): the script VM follows the lua or the luau feature, so the lua re-export, route_lua_events and LogicLuaUnrouted are gated on either feature instead of lua alone; the items themselves are unchanged |
+| 0.9.2 | regia | changed | `logic_bridge::LogicLuaUnrouted impl Resource` | Luau dialect (ADR-15578, ADR-17271): the script VM follows the lua or the luau feature, so the lua re-export, route_lua_events and LogicLuaUnrouted are gated on either feature instead of lua alone; the items themselves are unchanged |
+| 0.9.2 | regia | changed | `logic_bridge::route_lua_events` | Luau dialect (ADR-15578, ADR-17271): the script VM follows the lua or the luau feature, so the lua re-export, route_lua_events and LogicLuaUnrouted are gated on either feature instead of lua alone; the items themselves are unchanged |
+| 0.9.2 | regia | changed | `lua` | Luau dialect (ADR-15578, ADR-17271): the script VM follows the lua or the luau feature, so the lua re-export, route_lua_events and LogicLuaUnrouted are gated on either feature instead of lua alone; the items themselves are unchanged |
+| 0.9.2 | regia_script_lua | changed | `LuaErrorCode` | Luau dialect (ADR-15578): LuaErrorCode gains Dialect, so LuaErrorCode::ALL has 15 entries; handle the new variant in exhaustive matches |
+| 0.9.2 | regia_script_lua | changed | `LuaErrorCode::ALL` | Luau dialect (ADR-15578): LuaErrorCode gains Dialect, so LuaErrorCode::ALL has 15 entries; handle the new variant in exhaustive matches |
+| 0.9.2 | regia_animation | changed | `authoring::EditCurve` | Curve tangent modes (ADR-15570, .animedit.ron v3): EditCurve and EditPropertyTrack gain handles; struct literals add handles: Vec::new() for automatic tangents |
+| 0.9.2 | regia_animation | changed | `authoring::EditPropertyTrack` | Curve tangent modes (ADR-15570, .animedit.ron v3): EditCurve and EditPropertyTrack gain handles; struct literals add handles: Vec::new() for automatic tangents |
+| 0.9.2 | regia_render | changed | `ExtractedFrame` | Gaussian splat rendering (ADR-15477): ExtractedFrame gains splat_scene; hosts building it with a literal add splat_scene: SplatScene::default() |
+| 0.9.2 | regia_net | changed | `InputTiming` | ADR-20133: InputTiming gains ticks_redelivered; a struct literal without ..Default::default() must name the field |
+| 0.9.2 | regia_render | changed | `ExtractedCamera` | cameras carry their up vector so roll is drawn (ADR-17485); RenderJob gains camera, exposure_ev and setup (ADR-17263) |
+| 0.9.2 | regia_render | changed | `LayerCamera` | cameras carry their up vector so roll is drawn (ADR-17485); RenderJob gains camera, exposure_ev and setup (ADR-17263) |
+| 0.9.2 | regia_render | changed | `LightView` | cameras carry their up vector so roll is drawn (ADR-17485); RenderJob gains camera, exposure_ev and setup (ADR-17263) |
+| 0.9.2 | regia_render | changed | `main_view_projection` | cameras carry their up vector so roll is drawn (ADR-17485); RenderJob gains camera, exposure_ev and setup (ADR-17263) |
+| 0.9.2 | regia_agent | changed | `render_job::RenderJob` | cameras carry their up vector so roll is drawn (ADR-17485); RenderJob gains camera, exposure_ev and setup (ADR-17263) |
+| 0.9.2 | regia_agent | changed | `seeing_marks::MarkView` | cameras carry their up vector so roll is drawn (ADR-17485); RenderJob gains camera, exposure_ev and setup (ADR-17263) |
+| 0.9.2 | regia_agent | changed | `seeing_overlays::OverlayView` | cameras carry their up vector so roll is drawn (ADR-17485); RenderJob gains camera, exposure_ev and setup (ADR-17263) |
+| 0.9.2 | regia_vfx | changed | `VfxCamera` | cameras carry their up vector so roll is drawn (ADR-17485); RenderJob gains camera, exposure_ev and setup (ADR-17263) |
+| 0.9.2 | regia_terrain | changed | `DeformOp` | Record the sand deformation variants, shader count, sea density re-export and contact ripples already present with the shared water sampler. Exact hull support is additive. |
+| 0.9.2 | regia_terrain | changed | `DeformOpMm` | Record the sand deformation variants, shader count, sea density re-export and contact ripples already present with the shared water sampler. Exact hull support is additive. |
+| 0.9.2 | regia_terrain | changed | `DeformTxError` | Record the sand deformation variants, shader count, sea density re-export and contact ripples already present with the shared water sampler. Exact hull support is additive. |
+| 0.9.2 | regia_terrain | changed | `gpu::shader_sources` | Record the sand deformation variants, shader count, sea density re-export and contact ripples already present with the shared water sampler. Exact hull support is additive. |
+| 0.9.2 | regia_terrain | changed | `water_body::float::SEA_WATER_DENSITY` | Record the sand deformation variants, shader count, sea density re-export and contact ripples already present with the shared water sampler. Exact hull support is additive. |
+| 0.9.2 | regia_terrain | changed | `water_body::plugin::sync_water` | Record the sand deformation variants, shader count, sea density re-export and contact ripples already present with the shared water sampler. Exact hull support is additive. |
+| 0.9.2 | regia_framework | removed | `character::RapierCharacterQuery impl CollisionQuery` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_framework | changed | `buoyancy::apply_hull_buoyancy` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_framework | changed | `camera::ortho::write_view2d` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_framework | changed | `camera::sensor::ShakeKind` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_framework | changed | `camera::sensor::ShakePreset` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_framework | changed | `character::RapierCharacterQuery` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_framework | changed | `extension::ExtensionManifest` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_framework | changed | `physics_audio::refresh_physics_footstep_surfaces` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_framework | changed | `physics_wind::apply_wind_drag` | Record existing character query, camera, extension, footstep and wind API changes on the shared fluid head and pass buoyancy owner flags to the shell sampler. |
+| 0.9.2 | regia_ai | changed | `line_of_sight` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_framework | removed | `character::RapierCharacterQuery impl CollisionQuery` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_framework | changed | `character::RapierCharacterQuery` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_framework | changed | `physics_audio::refresh_physics_footstep_surfaces` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_framework | changed | `physics_wind::apply_wind_drag` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_net | changed | `codec::LayoutHasher impl Default` | `Default` is derived instead of written by hand; same behavior |
+| 0.9.2 | regia_physics | removed | `ColliderHandle::from_rapier` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `ColliderHandle::to_handle` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `CombineRule::to_rapier` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `JointHandle::from_rapier` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `JointHandle::to_handle` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `LockedAxes::to_rapier` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.bodies` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.broad_phase` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.ccd_solver` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.colliders` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.impulse_joints` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.islands` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.multibody_joints` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.narrow_phase` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.pipeline` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld.soft_bodies` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld::query_pipeline` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `PhysicsWorld::query_pipeline_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RaycastHit impl Clone` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RaycastHit impl Copy` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RaycastHit impl Debug` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RaycastHit impl PartialEq` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RigidBodyHandle impl Clone` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RigidBodyHandle impl Component` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RigidBodyHandle impl Copy` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RigidBodyHandle impl Debug` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RigidBodyHandle::from_rapier` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RigidBodyHandle::from_raw` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `RigidBodyHandle::to_handle` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `ShapeCastHitInfo impl Clone` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `ShapeCastHitInfo impl Copy` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `ShapeCastHitInfo impl Debug` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `ShapeCastHitInfo impl PartialEq` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet impl Default` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet impl Deref` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet impl DerefMut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet impl Index` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet impl IndexMut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet::get_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet::get_pair_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet::get_unknown_gen_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet::insert` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet::iter_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet::new` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBodySet::remove` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBroadPhase` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBroadPhase impl Clone` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBroadPhase impl Default` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBroadPhase impl Deref` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBroadPhase impl DerefMut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedBroadPhase::new` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet impl Default` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet impl Deref` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet impl DerefMut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet impl Index` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet impl IndexMut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::get_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::get_pair_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::get_unknown_gen_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::insert` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::insert_with_parent` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::iter_enabled_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::iter_mut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::new` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::remove` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedColliderSet::set_parent` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager impl Clone` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager impl Default` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager impl Deref` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager impl DerefMut` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager::active_bodies` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager::new` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager::num_active_bodies` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `TrackedIslandManager::wake_up` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `convert` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `convert::from_rapier_pose` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `convert::from_rapier_rotation` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `convert::from_rapier_vec3` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `convert::to_rapier_angvec` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `convert::to_rapier_pose` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `convert::to_rapier_rotation` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `convert::to_rapier_vec3` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `shape_to_shared_shape` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `step::shape_to_shared_shape` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `tracked_sets` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `tracked_sets::TrackedBodySet` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `tracked_sets::TrackedBroadPhase` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `tracked_sets::TrackedColliderSet` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | removed | `tracked_sets::TrackedIslandManager` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `BodyMarker` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `ColliderHandle::from_raw` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `Gravity` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `JointHandle::from_raw` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `OrderedRayBatch::hits` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsLayers::interaction_groups` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsLayers::query_groups` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsQuery::raycast` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsQuery::raycast_all` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsQuery::raycast_batch` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsQuery::shapecast` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsQuery::shapecast_batch` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsWorld::entity_of_body` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsWorld::remove_body` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsWorld::set_contact_filter` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `PhysicsWorld::set_pre_solve` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `RaycastHit` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `RigidBodyHandle` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `ShapeCastHitInfo` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `WorldQueries::raycast` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `WorldQueries::raycast_all` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `WorldQueries::raycast_batch` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `WorldQueries::shapecast` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `WorldQueries::shapecast_batch` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `aero::Aircraft::chassis` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `apply_force_fields` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `capsule_has_headroom` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `character::move_anchored_character` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `despawn_expired_debris` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `destruction::ActiveChunk` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `destruction::ActiveSection.body` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `destruction::DestructionPhysics::intact_body` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `destruction::add_fixed_box` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `enforce_body_budget` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `hover::HoverCraft::chassis` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `init_debris_spawn_times` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `move_character` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `step::sync_collider_changes` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `sync_added_colliders` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `sync_body_properties` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `sync_joints` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `sync_kinematic_poses` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `sync_removed` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `sync_velocity_and_forces` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle::Vehicle::attach` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle::Vehicle::chassis` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle::WheelState` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle_snapshot::VehicleSnapshot` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle_trailer::Trailer::chassis` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle_trailer::Trailer::couple` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle_trailer::Trailer::hitch_distance` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle_trailer::Trailer::spawn_coupled` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `vehicle_trailer::Trailer::tow` | Regia-typed physics public API (ADR-16908) |
+| 0.9.2 | regia_physics | changed | `TriggerExit` | While no collider in the world asks for collision events, the step keeps no sensor overlaps, so removing an overlapping sensor raises no TriggerExit. Set Collider::active_events.collision on the sensor or on the collider it senses (ADR-17538) |
+| 0.9.2 | regia_physics | changed | `aero::AeroError` | the engine owns its body store, the hull buoyancy is exact, and the typed physics interface replaces raw handles (ADR-17336) |
+| 0.9.2 | regia_physics | changed | `aero::AircraftConfig` | the engine owns its body store, the hull buoyancy is exact, and the typed physics interface replaces raw handles (ADR-17336) |
+| 0.9.2 | regia_physics | changed | `aero::EngineConfig` | the engine owns its body store, the hull buoyancy is exact, and the typed physics interface replaces raw handles (ADR-17336) |
+| 0.9.2 | regia_physics | changed | `aero::drive_aircraft` | the engine owns its body store, the hull buoyancy is exact, and the typed physics interface replaces raw handles (ADR-17336) |
+| 0.9.2 | regia_physics | changed | `character::move_character_unpushed` | the engine owns its body store, the hull buoyancy is exact, and the typed physics interface replaces raw handles (ADR-17336) |
+| 0.9.2 | regia_physics | changed | `debug_draw::PhysicsDebugKinds` | the engine owns its body store, the hull buoyancy is exact, and the typed physics interface replaces raw handles (ADR-17336) |
+| 0.9.2 | regia_physics | changed | `debug_draw::collect_physics_debug` | the engine owns its body store, the hull buoyancy is exact, and the typed physics interface replaces raw handles (ADR-17336) |
+| 0.9.2 | regia_agent | changed | `MeshBakeHook` | Mesh-map batches: MeshBakeHook gains `batch`; hosts building it with a literal add the batch function |
+| 0.9.2 | regia_net | changed | `PlayFeelMetrics` | ADR-17300: PlayFeelMetrics adds serde-defaulted interp_dilated_frames and interp_hitches_detected |
+| 0.9.2 | regia_net | changed | `play_feel::SoakReport` | ADR-17300: SoakReport adds serde-defaulted dilated_frames and hitches_detected |
+| 0.9.2 | regia_agent | changed | `net.play_feel` | ADR-17300 adds interp_dilated_frames, interp_hitches_detected, and soak_report.{dilated_frames, hitches_detected}. Strict protocol decoders must accept these fields. |
+| 0.9.2 | regia_net | changed | `session::SessionMsg` | ADR-17438: SessionMsg gains PresentationReady for the presentation-ready start barrier; an exhaustive match needs an arm for it |
+| 0.9.2 | regia_terrain | changed | `water_body::raycast_all` | ADR-17351: surface_at and raycast_all take impl Into<ShoreMode> instead of bool so a query can turn waves along the shore. A bool argument still compiles and keeps its meaning |
+| 0.9.2 | regia_terrain | changed | `water_body::surface_at` | ADR-17351: surface_at and raycast_all take impl Into<ShoreMode> instead of bool so a query can turn waves along the shore. A bool argument still compiles and keeps its meaning |
+| 0.9.2 | regia_render | changed | `TerrainBudget` | ADR-16665: opt-in BC3 pages for the terrain virtual texture add TerrainBudget::vt_block_compress, VirtualTextureSettings::block_compress, VtStats::encode_ms and VtStats::block_compress |
+| 0.9.2 | regia_terrain | changed | `VirtualTextureSettings` | ADR-16665: opt-in BC3 pages for the terrain virtual texture add TerrainBudget::vt_block_compress, VirtualTextureSettings::block_compress, VtStats::encode_ms and VtStats::block_compress |
+| 0.9.2 | regia_terrain | changed | `VtStats` | ADR-16665: opt-in BC3 pages for the terrain virtual texture add TerrainBudget::vt_block_compress, VirtualTextureSettings::block_compress, VtStats::encode_ms and VtStats::block_compress |
+| 0.9.2 | regia_render | changed | `GpuTimings` | Groom materials carry strands and timings report the strand passes (ADR-15941) |
+| 0.9.2 | regia_render | changed | `LabMaterial` | Groom materials carry strands and timings report the strand passes (ADR-15941) |
+| 0.9.2 | regia_render | changed | `FrameQuality` | glass caustics: the frame quality and profile gain the glass_caustics switch, the shadow report gains caustic_groups |
+| 0.9.2 | regia_render | changed | `RenderProfile` | glass caustics: the frame quality and profile gain the glass_caustics switch, the shadow report gains caustic_groups |
+| 0.9.2 | regia_render | changed | `ShadowCacheReport` | glass caustics: the frame quality and profile gain the glass_caustics switch, the shadow report gains caustic_groups |
+| 0.9.2 | regia_agent | changed | `RenderOutBoard` | ADR-16903: the board also carries the frame progress of a render job (`frames()`); its private fields changed with it |
+| 0.9.2 | regia_agent | changed | `toolsets::McpSettings` | ADR-16775: new public fields `full_schemas` and `max_reply_bytes`; a struct literal must name them or use `..Default::default()` |
+| 0.9.2 | regia_physics | changed | `JointKind` | gear, rack-and-pinion, pulley and path joints add variants to the joint kind (ADR-16716) |
+| 0.9.2 | regia_physics | changed | `PhysicsStats` | articulated rigs in the rigid world: PhysicsStats gains articulations, articulation_links and articulation_rows (ADR-16988) |
+| 0.9.2 | regia_ui | changed | `LayerStats` | LayerStats gained reduced, IconState gained downsampled, resolve_icons takes the atlas mutably (ADR-16019) |
+| 0.9.2 | regia_ui | changed | `icons::IconState` | LayerStats gained reduced, IconState gained downsampled, resolve_icons takes the atlas mutably (ADR-16019) |
+| 0.9.2 | regia_ui | changed | `icons::resolve_icons` | LayerStats gained reduced, IconState gained downsampled, resolve_icons takes the atlas mutably (ADR-16019) |
+| 0.9.2 | regia_nav | changed | `det::grid::GridError` | GridError adds TooManyOverlays for bounded cost overlay slots |
+| 0.9.1 | regia_agent | changed | `server::Server` | Server gained stats, the counts of its listener (ADR-16022) |
+| 0.9.1 | regia_net | changed | `server_host::CliOverrides` | CliOverrides gained agent_port, the port of --agent=PORT (ADR-16022) |
+| 0.9.2 | regia_agent | changed | `review::ReviewQueue` | ADR-16777: ReviewQueue::stamp is a FileIdentity, so a queue file replaced with the same size and time is reloaded |
+| 0.9.2 | regia_agent | changed | `server::RequestLifecycle` | ADR-16776: RequestLifecycle gains the public field around; a host that builds the struct must set it |
+| 0.9.2 | regia_editor.extension | changed | `extension::events::EditorEvent` | ADR-16856: EditorEvent and EditorEventKind gain PropertiesChanged (an exhaustive match needs an arm) |
+| 0.9.2 | regia_editor.extension | changed | `extension::events::EditorEventKind` | ADR-16856: EditorEvent and EditorEventKind gain PropertiesChanged (an exhaustive match needs an arm) |
+| 0.9.2 | regia_editor.extension | changed | `extension::events::EditorEventKind::ALL` | ADR-16856: EditorEvent and EditorEventKind gain PropertiesChanged (an exhaustive match needs an arm) |
+| 0.9.2 | regia_audio | changed | `VehicleAudioDef` | Vehicle audio v2 adds fields to VehicleAudioDef, VehicleAudioInputs and VehicleAudioParams and variants to VehicleVoiceRole and VehicleOneShotKind (ADR-17355) |
+| 0.9.2 | regia_audio | changed | `VehicleAudioInputs` | Vehicle audio v2 adds fields to VehicleAudioDef, VehicleAudioInputs and VehicleAudioParams and variants to VehicleVoiceRole and VehicleOneShotKind (ADR-17355) |
+| 0.9.2 | regia_audio | changed | `VehicleAudioParams` | Vehicle audio v2 adds fields to VehicleAudioDef, VehicleAudioInputs and VehicleAudioParams and variants to VehicleVoiceRole and VehicleOneShotKind (ADR-17355) |
+| 0.9.2 | regia_audio | changed | `VehicleOneShotKind` | Vehicle audio v2 adds fields to VehicleAudioDef, VehicleAudioInputs and VehicleAudioParams and variants to VehicleVoiceRole and VehicleOneShotKind (ADR-17355) |
+| 0.9.2 | regia_audio | changed | `VehicleVoiceRole` | Vehicle audio v2 adds fields to VehicleAudioDef, VehicleAudioInputs and VehicleAudioParams and variants to VehicleVoiceRole and VehicleOneShotKind (ADR-17355) |
+| 0.9.2 | regia_procgen | changed | `biome::ecs::grass_rebake` | The grass budget, request and report gained the far tint and grounding fields, TerrainBudget gained grass_grounding and grass_rebake takes the cover map (ADR-16655, ADR-16717, ADR-16718) |
+| 0.9.2 | regia_render | changed | `TerrainBudget` | The grass budget, request and report gained the far tint and grounding fields, TerrainBudget gained grass_grounding and grass_rebake takes the cover map (ADR-16655, ADR-16717, ADR-16718) |
+| 0.9.2 | regia_terrain | changed | `GrassBudget` | The grass budget, request and report gained the far tint and grounding fields, TerrainBudget gained grass_grounding and grass_rebake takes the cover map (ADR-16655, ADR-16717, ADR-16718) |
+| 0.9.2 | regia_terrain | changed | `GrassReport` | The grass budget, request and report gained the far tint and grounding fields, TerrainBudget gained grass_grounding and grass_rebake takes the cover map (ADR-16655, ADR-16717, ADR-16718) |
+| 0.9.2 | regia_terrain | changed | `GrassRequest` | The grass budget, request and report gained the far tint and grounding fields, TerrainBudget gained grass_grounding and grass_rebake takes the cover map (ADR-16655, ADR-16717, ADR-16718) |
+| 0.9.2 | regia_render | changed | `LabMaterial` | multi-tile (1001-based) texture sets: LabMaterial gains uv_tile_grid, UvTileGrid::OFF by default (ADR-16593) |
+| 0.9.2 | regia_agent | changed | `PlantExportHook` | The plant impostor atlas (ADR-16896): the plant export hook loads an exported plant back for scatter.impostor_check |
+| 0.9.2 | regia_procgen | changed | `plant::WrittenPlant` | The plant impostor atlas (ADR-16896): a written plant reports its atlas |
+| 0.9.2 | regia_render | changed | `ExtractedFrame` | Look features: sky_update_hz (ADR-17630), object_wetness (ADR-17430) and object_blur (ADR-16999) |
+| 0.9.2 | regia_render | changed | `FrameQuality` | Look features: sky_update_hz (ADR-17630), object_wetness (ADR-17430) and object_blur (ADR-16999) |
+| 0.9.2 | regia_render | changed | `RenderProfile` | Look features: sky_update_hz (ADR-17630), object_wetness (ADR-17430) and object_blur (ADR-16999) |
+| 0.9.2 | regia_terrain | changed | `WaterSettings` | dry_half_life_s in the water settings (ADR-17430); impostor checks of an exported plant (ADR-16896) |
+| 0.9.2 | regia_terrain | changed | `scatter::impostor_check::BakedTree` | dry_half_life_s in the water settings (ADR-17430); impostor checks of an exported plant (ADR-16896) |
+| 0.9.2 | regia_terrain | changed | `scatter::impostor_check::ShadeTri` | dry_half_life_s in the water settings (ADR-17430); impostor checks of an exported plant (ADR-16896) |
+| 0.9.2 | regia_terrain | changed | `scatter::impostor_check::TreeCheck` | dry_half_life_s in the water settings (ADR-17430); impostor checks of an exported plant (ADR-16896) |
+| 0.9.2 | regia_ui | changed | `WaterFields` | Object dry-off (ADR-17430): the water settings page sets the half-life |
+| 0.9.2 | regia_terrain | changed | `water_body::WaterVertex` | WaterVertex gained grade, the slope of a ribbon along its flow; the shader needs it to tell a steep ribbon's top from its underside (ADR-17421) |
+| 0.9.2 | regia_framework | changed | `script::ReflectScript` | ReflectScript requires Script + PartialReflect so hand-written impls keep fields across hot reload by default (KI-GP-037, ADR-15877) |
+| 0.9.2 | regia_audio | changed | `LoopGenCache impl Default` | Ported changes: cooked models carry skins, morph targets and vertex spaces and refuse too many joints (CookedModelDraws, CookedModelError), whole-model loading reports morph packing errors (CookedModelLodsError), and LoopGenCache implements Default by hand instead of deriving it |
+| 0.9.2 | regia_render | changed | `cooked_model::CookedModelDraws` | Ported changes: cooked models carry skins, morph targets and vertex spaces and refuse too many joints (CookedModelDraws, CookedModelError), whole-model loading reports morph packing errors (CookedModelLodsError), and LoopGenCache implements Default by hand instead of deriving it |
+| 0.9.2 | regia_render | changed | `cooked_model::CookedModelError` | Ported changes: cooked models carry skins, morph targets and vertex spaces and refuse too many joints (CookedModelDraws, CookedModelError), whole-model loading reports morph packing errors (CookedModelLodsError), and LoopGenCache implements Default by hand instead of deriving it |
+| 0.9.2 | regia_render | changed | `cooked_model::CookedModelLodsError` | Ported changes: cooked models carry skins, morph targets and vertex spaces and refuse too many joints (CookedModelDraws, CookedModelError), whole-model loading reports morph packing errors (CookedModelLodsError), and LoopGenCache implements Default by hand instead of deriving it |
+| 0.9.2 | regia_ui | changed | `theme_tokens::TOKEN_SLOTS` | ADR-16753: TOKEN_SLOTS gained the accent seed and its hover and pressed inks (array length 11 to 14) |
+| 0.9.2 | regia_ui | changed | `UiPointer` | The widget theme types (ADR-16834): the UI systems read the resolved theme and the touch state; build `UiPointer` with `..Default::default()` |
+| 0.9.2 | regia_ui | changed | `focus::ui_focus_navigation` | The widget theme types (ADR-16834): the UI systems read the resolved theme and the touch state; build `UiPointer` with `..Default::default()` |
+| 0.9.2 | regia_ui | changed | `parity_widgets::fill_parity_rows` | The widget theme types (ADR-16834): the UI systems read the resolved theme and the touch state; build `UiPointer` with `..Default::default()` |
+| 0.9.2 | regia_ui | changed | `parity_widgets::parity_widget_input` | The widget theme types (ADR-16834): the UI systems read the resolved theme and the touch state; build `UiPointer` with `..Default::default()` |
+| 0.9.2 | regia_ui | changed | `parity_widgets::sync_parity_lists` | The widget theme types (ADR-16834): the UI systems read the resolved theme and the touch state; build `UiPointer` with `..Default::default()` |
+| 0.9.2 | regia_ui | changed | `scrollbar::scrollbars_update` | The widget theme types (ADR-16834): the UI systems read the resolved theme and the touch state; build `UiPointer` with `..Default::default()` |
+| 0.9.2 | regia_ui | changed | `theme::apply_themes` | The widget theme types (ADR-16834): the UI systems read the resolved theme and the touch state; build `UiPointer` with `..Default::default()` |
+| 0.9.2 | regia_ui | changed | `soft_cursor::drive_soft_cursor` | The soft cursor snaps to focusable nodes (ADR-16835): the system reads their rectangles through a new `SnapWorld` parameter; code that adds it as a system does not change |
+| 0.9.2 | regia_animation | changed | `SpringChain` | SpringChain gains the public fields tuning, stretch and root_travel (serde defaults); struct literals must set them or end with ..SpringChain::default() (ADR-16722) |
+| 0.9.2 | regia_ui | changed | `theme_tokens::TOKEN_SLOTS` | ADR-16753: TOKEN_SLOTS gained the accent seed and its hover and pressed inks (array length 11 to 14) |
+| 0.9.2 | regia_ui | changed | `scale::apply_ui_accessibility` | ADR-16831: takes FollowOsAccessibility, so the OS text size applies only while it is followed |
+| 0.9.2 | regia_ui | changed | `theme_runtime::sync_theme_accessibility` | ADR-16831: takes OsAccessibility and FollowOsAccessibility, so the theme follows the OS settings |
+| 0.9.2 | regia_framework | changed | `settings::AccessibilitySettings` | ADR-16831: AccessibilitySettings gained follow_os; a struct literal without ..Default::default() must add it |
+| 0.9.2 | regia_render | changed | `RenderError` | ADR-16006: RenderError gained StartupRefused; an exhaustive match needs a new arm |
+| 0.9.2 | regia_ui | removed | `UiColor impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor impl Copy` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor impl Default` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::BLACK` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::TRANSPARENT` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::WHITE` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::from_hex` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::from_srgb8` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::lerp` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::linear` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::multiply` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `UiColor::with_alpha` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastCheckRow` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastCheckRow impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastCheckRow impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastCheckRow impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastCheckRow impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastCheckRow impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl Copy` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl Default` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl Eq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl Hash` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel::name` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastLevel::parse` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastReport` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastReport impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastReport impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastReport impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastReport impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastReport impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastReport::failures` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastReport::from_rows` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole impl Copy` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole impl Eq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole impl Hash` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole::name` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ContrastRole::required_ratio` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DESIGN_TOKENS_FORMAT_VERSION` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DESIGN_TOKENS_SUFFIX` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenError` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenError impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenError impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenError impl Display` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenError impl Error` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenError impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::builtin_ui` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::contrast_report` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::from_ron_str` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::from_ui_theme_set` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::load_file` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::mode_names` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::resolve_mode` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::resolve_token` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::to_ron_string` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::to_ui_theme_file` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::DesignTokenFile::validate_all_modes` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::MAX_DESIGN_TOKEN_BYTES` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedDesignToken` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedDesignToken impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedDesignToken impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedDesignToken impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode::bool_flag` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode::color` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode::evaluate_contrast` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode::get` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode::number` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode::srgb8` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::ResolvedMode::text` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::SemanticContrastPair` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::SemanticContrastPair impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::SemanticContrastPair impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::SemanticContrastPair impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::SemanticContrastPair impl Eq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::SemanticContrastPair impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::SemanticContrastPair impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::SemanticContrastPair::applies_to_mode` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl Copy` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl Eq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl Hash` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl Ord` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl PartialOrd` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier::name` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::TokenTier::parse` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::WCAG_AAA_LARGE_TEXT` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::WCAG_AAA_NORMAL_TEXT` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::WCAG_AA_ICON` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::WCAG_AA_LARGE_TEXT` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::WCAG_AA_NORMAL_TEXT` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::format_resolved_value` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `design_tokens::format_token_value` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::Oklab` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::Oklab impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::Oklab impl Copy` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::Oklab impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::Oklab impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::contrast_ratio` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::darken` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::from_oklab` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::lighten` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::mix` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::relative_luminance` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::to_hex` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::to_oklab` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_color_ops::with_alpha` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_file::TokenValue impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_file::TokenValue impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_file::TokenValue impl Deserialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_file::TokenValue impl From` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_file::TokenValue impl From` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_file::TokenValue impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_file::TokenValue impl Serialize` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_file::TokenValue::parse` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Easing impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Easing impl Copy` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Easing impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Easing impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Expr impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Expr impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Expr impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Expr::parse` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Expr::references` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Op impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Op impl Copy` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Op impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Op impl Eq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Op impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::ResolveError impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::ResolveError impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::ResolveError impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable impl Default` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::dangling_references` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::get` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::insert` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::is_empty` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::keys` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::len` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::resolve` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::resolve_all` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::TokenTable::resolve_expr` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value impl Clone` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value impl Debug` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value impl PartialEq` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value::as_color` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value::as_duration` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value::as_easing` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value::as_number` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value::as_text` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | removed | `theme_tokens::Value::kind` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `UiColor` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `color::UiColor` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `prelude::UiColor` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_file::TokenValue` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_lint::pair_ratio` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_tokens::Easing` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_tokens::Expr` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_tokens::Op` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_tokens::ResolveError` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_tokens::TokenTable` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_tokens::Value` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_tokens::parse_duration` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_ui | changed | `theme_tokens::parse_hex_color` | ADR-16640: the item moved to regia_style and is re-exported at the same path; the three theme conversions of DesignTokenFile need the UiThemeTokens trait in scope |
+| 0.9.2 | regia_terrain | changed | `DeformOp` | terrain body imprints and GPU sand slump: DeformOp and DeformOpMm gained the imprint op, DeformTxError and SandParamError gained their refusals, shader_sources lists sand_slump.wgsl (ADR-16944, ADR-16982) |
+| 0.9.2 | regia_terrain | changed | `DeformOpMm` | terrain body imprints and GPU sand slump: DeformOp and DeformOpMm gained the imprint op, DeformTxError and SandParamError gained their refusals, shader_sources lists sand_slump.wgsl (ADR-16944, ADR-16982) |
+| 0.9.2 | regia_terrain | changed | `DeformTxError` | terrain body imprints and GPU sand slump: DeformOp and DeformOpMm gained the imprint op, DeformTxError and SandParamError gained their refusals, shader_sources lists sand_slump.wgsl (ADR-16944, ADR-16982) |
+| 0.9.2 | regia_terrain | changed | `SandParamError` | terrain body imprints and GPU sand slump: DeformOp and DeformOpMm gained the imprint op, DeformTxError and SandParamError gained their refusals, shader_sources lists sand_slump.wgsl (ADR-16944, ADR-16982) |
+| 0.9.2 | regia_terrain | changed | `gpu::shader_sources` | terrain body imprints and GPU sand slump: DeformOp and DeformOpMm gained the imprint op, DeformTxError and SandParamError gained their refusals, shader_sources lists sand_slump.wgsl (ADR-16944, ADR-16982) |
+| 0.9.2 | regia_render | changed | `resolution_policy::ResolutionInputs` | the Apple GPU class reaches the resolution policy (ADR-16858) |
+| 0.9.2 | regia_render | changed | `sync_resolution_policy` | the Apple GPU class reaches the resolution policy (ADR-16858) |
+| 0.9.2 | regia_render | changed | `UpscalerKind::ALL` | MetalFX joins the vendor upscalers (ADR-16909) |
+| 0.9.2 | regia_render | changed | `VendorUpscaler::ALL` | MetalFX joins the vendor upscalers (ADR-16909) |
+| 0.9.2 | regia_render | changed | `upscaler::plugin::VendorRuntimes` | MetalFX joins the vendor upscalers (ADR-16909) |
+| 0.9.2 | regia_render | changed | `upscaler::plugin::probes` | MetalFX joins the vendor upscalers (ADR-16909) |
+| 0.9.2 | regia_framework | behavior | `ground_shock::GroundShock::default` | ADR-17526: air_speed_m_s defaults to 0, the decaying front of yield_kt; set AIR_SPEED_M_S for the old constant speed |
+| 0.9.2 | regia_framework | changed | `camera::shock_wave::ShockWaveProfile` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_framework | changed | `shock_shake::ShockShake` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_vfx | changed | `ShockFrontRingSpec` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_vfx | changed | `crash::SURFACE_BURST_FACTOR` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_vfx | changed | `crash::blast_arrival_seconds` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_vfx | changed | `crash::blast_arrival_step` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_vfx | changed | `crash::blast_arrival_time` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_vfx | changed | `crash::blast_front_radius` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_vfx | changed | `crash::blast_front_reached` | ADR-17526: the front decays, so its functions take the CrashScale and a constant-speed reader gains charge_kg (0: as before) |
+| 0.9.2 | regia_vfx | changed | `crash::drive_crash_sequences` | ADR-17543: the system's last tuple parameter also takes `Option<Res<BlastGround>>`; hosts that add it as a system need no change |
+| 0.9.2 | regia_vfx | changed | `impact_fx::drive_shock_front_rings` | ADR-17543: the system takes `Option<Res<BlastGround>>`; hosts that add it as a system need no change |
+| 0.9.2 | regia_vfx | changed | `format::RenderModule` | RenderModule gained motion_vectors (ADR-17557) |
+| 0.9.2 | regia_asset | changed | `MaterialAssetRon` | ADR-16670: runtime weathering and material bent normals add fields to MaterialAssetRon, LabMaterial, AuthoredSurfaceMaps and ExtractedFrame and a Weathering variant to ForwardFamily and ForwardReason |
+| 0.9.2 | regia_framework | changed | `meshlet_bridge::ForwardReason` | ADR-16670: runtime weathering and material bent normals add fields to MaterialAssetRon, LabMaterial, AuthoredSurfaceMaps and ExtractedFrame and a Weathering variant to ForwardFamily and ForwardReason |
+| 0.9.2 | regia_framework | changed | `meshlet_bridge::ForwardReason::ALL` | ADR-16670: runtime weathering and material bent normals add fields to MaterialAssetRon, LabMaterial, AuthoredSurfaceMaps and ExtractedFrame and a Weathering variant to ForwardFamily and ForwardReason |
+| 0.9.2 | regia_render | changed | `ExtractedFrame` | ADR-16670: runtime weathering and material bent normals add fields to MaterialAssetRon, LabMaterial, AuthoredSurfaceMaps and ExtractedFrame and a Weathering variant to ForwardFamily and ForwardReason |
+| 0.9.2 | regia_render | changed | `ForwardFamily` | ADR-16670: runtime weathering and material bent normals add fields to MaterialAssetRon, LabMaterial, AuthoredSurfaceMaps and ExtractedFrame and a Weathering variant to ForwardFamily and ForwardReason |
+| 0.9.2 | regia_render | changed | `ForwardFamily::EVERY` | ADR-16670: runtime weathering and material bent normals add fields to MaterialAssetRon, LabMaterial, AuthoredSurfaceMaps and ExtractedFrame and a Weathering variant to ForwardFamily and ForwardReason |
+| 0.9.2 | regia_render | changed | `LabMaterial` | ADR-16670: runtime weathering and material bent normals add fields to MaterialAssetRon, LabMaterial, AuthoredSurfaceMaps and ExtractedFrame and a Weathering variant to ForwardFamily and ForwardReason |
+| 0.9.2 | regia_render | changed | `hard_surface::AuthoredSurfaceMaps` | ADR-16670: runtime weathering and material bent normals add fields to MaterialAssetRon, LabMaterial, AuthoredSurfaceMaps and ExtractedFrame and a Weathering variant to ForwardFamily and ForwardReason |
+| 0.9.2 | regia_world | changed | `hlod_voxels::HlodVoxelNode` | HlodVoxelNode gains `shape: u8` (ADR-16415). Struct literals add the field. `.wvoxels` is format v2; a v1 table migrates to shape 0 (boxes). |
+| 0.9.2 | regia_world | changed | `hlod_voxels::HLOD_VOXELS_FORMAT_VERSION` | The constant is 2. Callers that matched on 1 now see 2. |
+| 0.9.2 | regia_agent | changed | `ai.formation_set` | `asset` is a path inside the project; an absolute path or one that leaves the project answers `path_outside_project`, and a file over 1 MiB `invalid_asset` |
+| 0.9.2 | regia_agent | changed | `curves.export` | `write: true` with a `format` other than the format of the file answers `bad_value`; it replaced the table with text that no longer loaded |
+| 0.9.2 | regia_agent | changed | `level.export_bake` | a stamp whose bundle root is a network path answers `export_path_invalid`; `level.get_baked_gi` reports it as the stale reason |
+| 0.9.2 | regia_agent | changed | `physics.debris_replay` | `max_ticks` counts as at most 65536 and `max_impacts` as at most 64; a longer replay answers `debris_tick_budget` or `debris_collision_budget` |
+| 0.9.2 | regia_render | changed | `GpuTimings` | The GI denoiser takes history confidence and divides out surface color (ADR-16883, ADR-16976): new settings, timings and report fields, four required methods of GiDenoise and GiDenoiseError::ConfidenceUnsupported |
+| 0.9.2 | regia_render | changed | `gi_denoise::GiDenoise` | The GI denoiser takes history confidence and divides out surface color (ADR-16883, ADR-16976): new settings, timings and report fields, four required methods of GiDenoise and GiDenoiseError::ConfidenceUnsupported |
+| 0.9.2 | regia_render | changed | `gi_denoise::GiDenoiseError` | The GI denoiser takes history confidence and divides out surface color (ADR-16883, ADR-16976): new settings, timings and report fields, four required methods of GiDenoise and GiDenoiseError::ConfidenceUnsupported |
+| 0.9.2 | regia_render | changed | `gi_denoise::GiDenoiseSettings` | The GI denoiser takes history confidence and divides out surface color (ADR-16883, ADR-16976): new settings, timings and report fields, four required methods of GiDenoise and GiDenoiseError::ConfidenceUnsupported |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiDenoiseReport` | The GI denoiser takes history confidence and divides out surface color (ADR-16883, ADR-16976): new settings, timings and report fields, four required methods of GiDenoise and GiDenoiseError::ConfidenceUnsupported |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiScenario` | The GI denoiser takes history confidence and divides out surface color (ADR-16883, ADR-16976): new settings, timings and report fields, four required methods of GiDenoise and GiDenoiseError::ConfidenceUnsupported |
+| 0.9.2 | regia_render | changed | `restir_gi::RestirGiWork` | The GI denoiser takes history confidence and divides out surface color (ADR-16883, ADR-16976): new settings, timings and report fields, four required methods of GiDenoise and GiDenoiseError::ConfidenceUnsupported |
+| 0.9.2 | regia_physics | changed | `JointKind` | the new physics joints and articulation counters extend JointKind and PhysicsStats |
+| 0.9.2 | regia_physics | changed | `PhysicsStats` | the new physics joints and articulation counters extend JointKind and PhysicsStats |
+| 0.9.2 | regia_agent | changed | `server::Server` | gets `stats`, the listener's counters |
+| 0.9.2 | regia_net | changed | `server_host::CliOverrides` | gets `agent_port` |
+| 0.9.2 | regia_physics | changed | `cloth::ClothError` | new errors `Backend` (the learned solver's device failed) and `NoSeams` (nothing to sew) |
+| 0.9.2 | regia_physics | changed | `cloth::GarmentError` | new error `BindNoSkeleton`: joint pins or stand-in colliders need a skeleton |
+| 0.9.2 | regia_physics | changed | `cloth::garment::GarmentLayerSource` | gets `attach_slack`, `attach_damping` and `joint_pins`; files without them still load |
+| 0.9.2 | regia_ui | changed | `parity_widgets::sync_color_pickers` | the system also reacts to a changed layout, so its queries changed |
+| 0.9.2 | regia_ui | changed | `parity_widgets::tree_view_drops` | the system reads each row's target surface |
+| 0.9.2 | regia_ui | changed | `scale::track_window_size` | the system follows the primary window only |
+| 0.9.2 | regia_vfx | changed | `crash::publish_blast_gusts` | the system skips the crash sequences of a parked layer |
+| 0.9.2 | regia_2d | changed | `load_2d_assets` | The system also reads `light::SpriteNormalMap` through a query; the plugin adds it, so only code that schedules it changes |
+| 0.9.2 | regia_asset | changed | `hot_reload::spawn_cooked_watcher` | Returns `ProjectWatcher` (ADR-16025), which is `notify::RecommendedWatcher` everywhere except FreeBSD |
+| 0.9.2 | regia_input | changed | `PadReader` | The gamepad reader also exists on FreeBSD (ADR-15360); its shape on the other systems is the same |
+| 0.9.2 | regia_input | changed | `PadReader impl Debug` | The gamepad reader also exists on FreeBSD (ADR-15360); its shape on the other systems is the same |
+| 0.9.2 | regia_input | changed | `PadReader impl Default` | The gamepad reader also exists on FreeBSD (ADR-15360); its shape on the other systems is the same |
+| 0.9.2 | regia_input | changed | `PadReader::available` | The gamepad reader also exists on FreeBSD (ADR-15360); its shape on the other systems is the same |
+| 0.9.2 | regia_input | changed | `PadReader::new` | The gamepad reader also exists on FreeBSD (ADR-15360); its shape on the other systems is the same |
+| 0.9.2 | regia_input | changed | `PadReader::read` | The gamepad reader also exists on FreeBSD (ADR-15360); its shape on the other systems is the same |
+| 0.9.2 | regia_physics | changed | `authored_collision::attach_authored_colliders` | The system reads `RigidBody` and `ChildOf` through queries; the plugin adds it, so only code that schedules it changes |
+| 0.9.2 | regia_physics | changed | `physics2d::sync_2d_tilemaps` | The system visits every tile map that is not parked, through `Ref<TilemapCollider2d>`; the plugin adds it, so only code that schedules it changes |
+| 0.9.2 | regia_render | changed | `WaterBodySubmersion` | Gains `sediment: f32`, the extra optical load of the shallow-water column at the camera; `0.0` keeps the earlier look |
+| 0.9.2 | regia_terrain | changed | `water_body::SwashDrawUniform` | Gains `owned: [f32; 4]`, the world area another surface owns; an area whose minimum is not below its maximum is empty and keeps the earlier look |
+| 0.9.2 | regia_terrain | changed | `water_body::WaterDebug` | Gains the views `Depth`, `Velocity` and `Owner`; an exhaustive `match` needs the new arms |
+| 0.9.2 | regia_terrain | changed | `water_body::WaterDebug::ALL` | Nine entries with the new views `Depth`, `Velocity` and `Owner` |
+| 0.9.2 | regia_terrain | changed | `water_body::plugin::sync_water_body_submersion` | The system also reads `OriginOffset` and `ShallowWaterState`; the plugin adds it, so only code that schedules it changes |
+| 0.9.2 | regia_ui | changed | `loc_po::FtlBlock` | Gains `draft: Option<DraftOrigin>` (ADR-16755); `None` for a reviewed message |

@@ -123,6 +123,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | Net replay and demo recording | built | [replay sim](../user-guide/replay-sim.md) |
 | Network conditioner | built | [networking](../user-guide/networking.md) |
 | Password and bans | built | [net dedicated server](../agents/net-dedicated-server.md) |
+| Playtest telemetry recorder | built | [net playtest telemetry](../agents/net-playtest-telemetry.md) |
 | QUIC transport | partial | [networking](../user-guide/networking.md) |
 | Raw UDP sockets | built | [networking](../user-guide/networking.md) |
 | Reconnect and resume | built | [networking](../user-guide/networking.md) |
@@ -261,7 +262,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | 38 — State trees | built | — |
 | 39 — Smart objects v2: shared definitions, filtered search, claim priorities, change messages | built | [smart object editor](../agents/smart-object-editor.md), [smart objects](../agents/smart-objects.md) |
 | 40 — Content chunks, DLC paks and Android asset packs | built | [content chunks panel](../agents/content-chunks-panel.md), [content chunks](../agents/content-chunks.md), [content chunks](../user-guide/content-chunks.md) |
-| 41 — In-level functional tests and the multi-process session harness | partial | [tests](../user-guide/editor-guide/tests.md), [functional tests](../agents/functional-tests.md) |
+| 41 — In-level functional tests and the multi-process session harness | built | [tests](../user-guide/editor-guide/tests.md), [functional tests](../agents/functional-tests.md) |
 | 42 — Product viewer (web player and Android viewer) | built | [web player](../agents/web-player.md) |
 | 70 — Network model: process kinds, peers, authority, ownership and net messages | built | — |
 | 71 — Entity replication | built | — |
@@ -538,6 +539,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia viewer verify | built | [COVERAGE](../COVERAGE.md), [product viewer](../agents/product-viewer.md), [viewer pack](../agents/viewer-pack.md) |
 | regia-editor | built | [COVERAGE](../COVERAGE.md), [editor a11y](../agents/editor-a11y.md) |
 | regia-lobby-hub | built | [COVERAGE](../COVERAGE.md), [content smalls](../agents/content-smalls.md) |
+| regia-relay | built | [COVERAGE](../COVERAGE.md), [net relay](../agents/net-relay.md) |
 
 ## Editor panels
 

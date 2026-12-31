@@ -1,0 +1,21 @@
+(
+    format_version: 1,
+    name: "demo",
+    parameters: [
+        (
+            name: "height",
+            step: 0,
+            arg: "translation",
+            default: [0.0, 1.0, 0.0],
+        ),
+    ],
+    steps: [
+        (
+            command: "editor.spawn",
+            args: {
+                "name": "A",
+                "translation": [0.0, 1.0, 0.0],
+            },
+        ),
+    ],
+)

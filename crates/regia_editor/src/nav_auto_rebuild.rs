@@ -602,9 +602,11 @@ mod tests {
     use super::*;
     use crate::command::{EditorCommand, SetTransform};
     use crate::editor_prefs::PrefValue;
-    use regia_nav::NavMesh;
+    use crate::nav_preview::NavBaker;
+    use regia_nav::{NavMesh, NavMeshBuildParams};
     use regia_scene::GlobalTransform;
     use regia_scene::prelude::Transform;
+    use std::sync::{Arc, Mutex, mpsc};
 
     fn static_box(world: &mut World, center: Vec3, half: Vec3) -> Entity {
         let transform = Transform::from_translation(center);
@@ -814,17 +816,37 @@ mod tests {
         assert_eq!(state_json(&world)["last_error"], json!("nav_preview_no_geometry"));
     }
 
-    /// The method reports the state, flushes a pending rebuild, and refuses a bad flush.
+    /// Makes every later bake of `world` wait on its worker until the returned sender sends (or
+    /// drops), then runs the real build.
+    fn hold_bakes(world: &mut World) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let build = NavBaker::default().0;
+        world.insert_resource(NavBaker(Arc::new(
+            move |params: &NavMeshBuildParams, triangles: &[[Vec3; 3]]| {
+                gate.lock().map_err(|_| "gate".to_string())?.recv().ok();
+                build(params, triangles)
+            },
+        )));
+        release
+    }
+
+    /// The method reports the state, flushes a pending rebuild, refuses a flush while the bake
+    /// runs but not once it has ended, and refuses a bad flush. The bake is held on its worker, so
+    /// "running" and "ended" are states the test sets, not a race with the build.
     #[test]
     fn the_method_flushes_and_reports() {
         let (mut world, wall) = walled_level();
+        let release = hold_bakes(&mut world);
         nav_auto_rebuild_method(&mut world, &json!({})).expect("state");
         drag(&mut world, wall, Vec3::new(4.0, 1.0, 0.0));
-        // The method's own tick reads the edit at most once per scan interval of real time;
-        // the explicit clock keeps the test free of waits.
-        tick_at(&mut world, now_secs() + 1.0);
-        let state = state_json(&world);
+        // The method ticks on the real clock. An edit noted a day ahead of it stays inside the
+        // delay however slowly the test runs, so only the flush can start the rebuild.
+        tick_at(&mut world, now_secs() + 86_400.0);
+        let state = nav_auto_rebuild_method(&mut world, &json!({})).expect("state");
         assert_eq!(state["pending"], true, "{state}");
+        assert_eq!(state["rebuilding"], Value::Null, "a read starts nothing: {state}");
+        assert_eq!(state["rebuilds"], 0, "{state}");
         let state = nav_auto_rebuild_method(&mut world, &json!({ "flush": true })).expect("flush");
         assert!(
             state["rebuilding"]
@@ -832,17 +854,27 @@ mod tests {
                 .is_some_and(|job| job.starts_with("nav_preview:")),
             "{state}"
         );
+        assert_eq!(state["pending"], false, "{state}");
+        assert_eq!(state["rebuilds"], 1, "{state}");
         let err = nav_auto_rebuild_method(&mut world, &json!({ "flush": true })).expect_err("busy");
         assert_eq!(
             err.data.as_ref().and_then(|d| d["code"].as_str()),
             Some("nav_auto_rebuild_busy")
         );
+
+        // The bake ends before the next call: the method collects it and has nothing to flush.
+        release.send(()).expect("the bake waits");
+        world.resource_mut::<NavPreviewJob>().job.wait();
+        let state = nav_auto_rebuild_method(&mut world, &json!({ "flush": true })).expect("ended");
+        assert_eq!(state["rebuilding"], Value::Null, "{state}");
+        assert_eq!(state["rebuilds"], 1, "nothing was pending: {state}");
+        assert!(!world.contains_resource::<NavPreviewJob>());
+
         let err = nav_auto_rebuild_method(&mut world, &json!({ "flush": 1 })).expect_err("bad");
         assert_eq!(
             err.data.as_ref().and_then(|d| d["code"].as_str()),
             Some("nav_auto_rebuild_bad_params")
         );
-        nav_preview::finish_now(&mut world);
         world.remove_resource::<NavPreview>();
         world.remove_resource::<NavMesh>();
         world

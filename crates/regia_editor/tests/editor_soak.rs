@@ -97,7 +97,7 @@ enum Step {
     },
     /// Typed text (to whatever has keyboard focus).
     Type(&'static str),
-    /// The toolbar button with this exact label (`▶ Play`, `⏹ Stop`).
+    /// The toolbar button with this exact accessible name (`▶ Play`, `⏹ Stop`).
     Toolbar(&'static str),
     /// Frames with no input.
     Frames(u32),
@@ -502,6 +502,8 @@ struct Soak {
     time: f64,
     pointer: egui::Pos2,
     labels: Vec<Label>,
+    /// The named widgets of the last frame drawn with AccessKit on (see [`Soak::named_center`]).
+    named: Vec<Label>,
     id_clashes: Vec<String>,
     bound: BTreeMap<&'static str, u64>,
     frames: u64,
@@ -664,6 +666,26 @@ fn bad_transforms(world: &mut World, which: &str) -> Vec<String> {
     bad
 }
 
+/// The widgets of an AccessKit tree update with an accessible name and bounds, as labels at their
+/// bounds (in points: these harnesses run at one pixel per point).
+fn collect_named(update: &egui::accesskit::TreeUpdate, named: &mut Vec<Label>) {
+    for (_, node) in &update.nodes {
+        let (Some(name), Some(b)) = (node.label(), node.bounds()) else {
+            continue;
+        };
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        );
+        if rect.is_positive() {
+            named.push(Label {
+                text: name.to_owned(),
+                rect,
+            });
+        }
+    }
+}
+
 /// Collects the painted text labels and the ID clash warnings of a frame's shapes.
 fn collect_shapes(shapes: &[egui::epaint::ClippedShape], labels: &mut Vec<Label>, clashes: &mut Vec<String>) {
     fn walk(
@@ -745,6 +767,7 @@ impl Soak {
             time: 0.0,
             pointer: egui::Pos2::ZERO,
             labels: Vec::new(),
+            named: Vec::new(),
             id_clashes: Vec::new(),
             bound: BTreeMap::new(),
             frames: 0,
@@ -842,6 +865,10 @@ impl Soak {
         let mut clashes = Vec::new();
         collect_shapes(&output.shapes, &mut self.labels, &mut clashes);
         self.id_clashes.extend(clashes);
+        self.named.clear();
+        if let Some(update) = output.platform_output.accesskit_update.take() {
+            collect_named(&update, &mut self.named);
+        }
         self.frames += 1;
     }
 
@@ -850,6 +877,21 @@ impl Soak {
         for _ in 0..count {
             self.frame(std::mem::take(&mut pending));
         }
+    }
+
+    /// The center of the widget whose accessible name is `name`, from one frame drawn with
+    /// AccessKit on. The toolbar draws a line icon in place of a registry label's leading symbol
+    /// (and only the icon for some buttons), so its buttons are found by the accessible name,
+    /// which keeps the full registry label, not by a painted text run.
+    fn named_center(&mut self, name: &str) -> Option<egui::Pos2> {
+        self.ctx.enable_accesskit();
+        self.frames(1, Vec::new());
+        self.ctx.disable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen);
+        self.named
+            .iter()
+            .find(|l| l.text == name && screen.contains(l.rect.center()))
+            .map(|l| l.rect.center())
     }
 
     /// `panel`'s body, bringing the panel forward first when it is hidden.
@@ -968,10 +1010,7 @@ impl Soak {
             Step::Type(text) => self.frames(1, vec![egui::Event::Text(text.to_owned())]),
             Step::Toolbar(label) => {
                 let pos = self
-                    .labels
-                    .iter()
-                    .find(|l| l.text.trim() == label)
-                    .map(|l| l.rect.center())
+                    .named_center(label)
                     .ok_or_else(|| format!("toolbar button {label:?} not on screen"))?;
                 self.click(pos);
                 self.frames(2, Vec::new());

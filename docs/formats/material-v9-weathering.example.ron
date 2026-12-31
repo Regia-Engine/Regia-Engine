@@ -1,0 +1,30 @@
+(
+    format_version: 9,
+    name: "M_AgedPanel",
+    shader: Standard,
+    base: (
+        base_color: (0.12, 0.2, 0.08, 1.0),
+        metallic: 0.0,
+        roughness: 0.55,
+        emissive: (0.0, 0.0, 0.0),
+        emissive_strength: 1.0,
+        orm_packed: true,
+        ior: 1.5,
+    ),
+    hard_surface: (
+        multi_scatter: true,
+        specular_occlusion: true,
+    ),
+    weathering: (
+        wear: 0.6,
+        age: 0.25,
+        dirt: 0.4,
+        mask: "textures/panel_weathering.png",
+        worn: (
+            metal_color: (0.6, 0.58, 0.55),
+            worn_roughness: 0.3,
+        ),
+    ),
+    bent_normal_map: "textures/panel_bent_normal.png",
+    render_state: (alpha_mode: opaque, queue_offset: 0, alpha_cutoff: 0.5),
+)

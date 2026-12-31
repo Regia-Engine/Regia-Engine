@@ -11,16 +11,18 @@ publish.workspace = true
 workspace = true
 
 [features]
+# The dispatcher parts the tests of the method crates drive, and those crates' own test helpers.
+test-support = ["regia_agent_core/test-support", "regia_agent_content/test-support", "regia_agent_play/test-support", "regia_agent_render/test-support", "regia_agent_sim/test-support", "regia_agent_world/test-support"]
 # Render-out format `webm`: AV1 and Opus encoded in-process (regia_media `media-encode`, ADR-3369). Off by
 # default; tools and the CLI turn it on, a shipped game never needs it.
 media-encode = ["regia_media/media-encode"]
 # `render.fault_inject` (spec 54 § 5.1): provoke a device loss, a stall or an out-of-memory signal in
 # tests. Never in a shipped game: the method does not exist without it.
-test-hooks = ["regia_render/test-hooks"]
+test-hooks = ["regia_render/test-hooks", "regia_agent_render/test-hooks"]
 # The spec 58 XR surface (`regia_xr`: app state, options, recenter, eye capture, the simulator's
 # pose/input/session drives). On by default; without it those answer `installed: false`.
 default = ["xr"]
-xr = ["dep:regia_xr"]
+xr = ["dep:regia_xr", "regia_agent_play/xr"]
 # Links the reference path tracer for `seeing.reference_trace` and `seeing.compare`.
 reference-trace = ["dep:regia_pt"]
 # `seeing.reference_trace(denoise: true)`: OIDN previews (links Intel's native OIDN library;
@@ -32,8 +34,20 @@ dcc-feed = []
 # Mesh, texture and clip items on top of `dcc-feed` (on in the editor, spec 60 § 9.2); a runtime build
 # with `dcc-feed` alone answers `kind_not_supported` for them.
 dcc-feed-assets = ["dcc-feed"]
+# Compact agent surface: look, query, act and undo over a prototype scene (ADR-15789).
+# Off by default. The four methods exist only after `install_compact_surface`.
+compact-surface = ["regia_agent_content/compact-surface"]
+# Non-authoritative tier-1 GPU physics (`gpu_physics.*` live backend; spec 146, ADR-15690). Off by default.
+experimental_gpu_physics = ["dep:regia_phys_gpu", "regia_phys_gpu/experimental_gpu_physics", "regia_agent_sim/experimental_gpu_physics"]
 
 [dependencies]
+# Wire types, schema, contracts, permissions and path confinement; re-exported here (ADR-17672).
+regia_agent_core = { workspace = true }
+regia_agent_world = { workspace = true }
+regia_agent_sim = { workspace = true }
+regia_agent_render = { workspace = true }
+regia_agent_play = { workspace = true }
+regia_agent_content = { workspace = true }
 regia_core = { workspace = true }
 regia_ecs = { workspace = true }
 regia_app = { workspace = true }
@@ -70,6 +84,7 @@ regia_world = { workspace = true }
 regia_audio = { workspace = true }
 regia_render = { workspace = true }
 regia_terrain = { workspace = true }
+regia_voxel_core = { workspace = true }
 # The meshlayers formats' fuzz targets (spec 121 § 9, ADR-8112); the terrain.* world-geometry methods later (W-28);
 # `stage_b` for `geometry.body_probe` (W-30, ADR-8323; the feature is additive and never changes compat bits).
 regia_world_geom = { workspace = true, features = ["stage_b"] }
@@ -82,6 +97,7 @@ regia_matgraph = { workspace = true }
 regia_procgen = { workspace = true, features = ["pipeline"] }
 # `gen.mesh`: procedural mesh recipes (spec 23 § 6, ADR-7240).
 regia_gen = { workspace = true }
+regia_sculpt = { path = "../regia_sculpt" }
 # `fluid.*` (book/agents/fluid.md, ADR-2441): the particle liquid's simulations and bakes.
 regia_fluid = { workspace = true, features = ["physics"] }
 # The reference path tracer behind `seeing.reference_trace` / `seeing.compare` (specs/27 § 5);
@@ -114,14 +130,27 @@ regia_detsim = { workspace = true, features = ["serde"] }
 # The `collision_model` fuzz target reads the convex collision model codec (`regia_phys_core::geom`,
 # ADR-14206), and `detsim.mount_step` steps the deterministic articulated mount (ADR-14257).
 regia_phys_core = { workspace = true }
+# Non-authoritative tier-1 GPU physics (`gpu_physics.*`, spec 146, ADR-15690); optional, off by default.
+regia_phys_gpu = { workspace = true, optional = true }
 
 # `bake_export`: the input hash of a level's bake (ADR-310) and the `.bake.ron` writer.
 blake3 = { workspace = true }
 ron = { workspace = true }
 # `web_bridge`: serves a browser game's development facade behind the agent endpoint (spec 141 § 10, ADR-11328).
 regia_web_bridge = { workspace = true }
+# Live dials (ADR-16389). The ecs feature lets tune.* write SharedTune when a pack installed
+# one, so a queued edit is what the next tick copies onto components.
+regia_tune = { workspace = true, features = ["ecs"] }
+# LAN bundle handoff methods (book/agents/companion-handoff.md, ADR-16512).
+regia_handoff = { workspace = true }
 
 [dev-dependencies]
+regia_agent_core = { workspace = true, features = ["test-support"] }
+regia_agent_world = { workspace = true, features = ["test-support"] }
+regia_agent_sim = { workspace = true, features = ["test-support"] }
+regia_agent_render = { workspace = true, features = ["test-support"] }
+regia_agent_play = { workspace = true, features = ["test-support"] }
+regia_agent_content = { workspace = true, features = ["test-support"] }
 # The `sim.tick_profile` dispatcher test builds a ManualClock profiler (ADR-8498).
 regia_detsim = { workspace = true }
 # `tests/render_out_product.rs` cooks the stand-in product.
@@ -137,7 +166,8 @@ semver = { workspace = true }
 postcard = { workspace = true }
 sim_bridge = { workspace = true }
 png = { workspace = true }
-# Encodes PNG fixtures for the `assets.texture_sets` tests.
+# Decodes the JPEG replies the tests produce (and encodes PNG fixtures for `assets.texture_sets`);
+# test-only, so the runtime tree stays free of `image` (docs/06 § 7).
 image = { workspace = true }
 # Glyph images for the `ui.glyph_atlas` test (ADR-8832); already a regia_ui dependency.
 cosmic-text = { workspace = true }
@@ -151,7 +181,8 @@ serde_json = { workspace = true }
 tracing-subscriber = { workspace = true }
 # `tests/audio_portal_sound.rs` cooks a partner game's Switchbacks layout fixture (W-25, ADR-8416), and so
 # does the `terrain.*` dispatcher e2e (spec 121 § 12, ADR-8386); `fixtures` stays off production builds.
-regia_world_geom = { workspace = true, features = ["stage_b", "fixtures"] }
+# `d2_voxels` cooks and loads the voxel volume that `terrain.surface_at` and `terrain.segment` answer (ADR-16918).
+regia_world_geom = { workspace = true, features = ["stage_b", "fixtures", "d2_voxels"] }
 # (wgpu is a normal dependency above: the tests also build `regia_render::hwrt` reports for the
 # `render.hwrt` tests and swapchain plans from wgpu values for the `render.swapchain` tests, ADR-525.)
 [target.'cfg(windows)'.dependencies]

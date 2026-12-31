@@ -811,9 +811,7 @@ mod tests {
         std::fs::create_dir_all(&source).expect("mkdir");
         std::fs::write(source.join("m.glb"), b"x").expect("write");
         let sha = regia_pt::sha256_file_hex(&source.join("m.glb")).expect("hash");
-        // The base goes in as a TOML string the toml crate quotes: a Windows path's `\` is an
-        // escape in a basic string (ADR-4924).
-        let base = toml::Value::String(format!("file://{}/", source.display()));
+        let base = toml::Value::String(manifest::file_url_dir(&source));
         let text = format!(
             "version = 1\nbase = {base}\n[[scene]]\nid = \"m\"\nlabel = \"M\"\nlicence = \"CC0-1.0\"\ncredit = \"someone\"\npublishable = true\nentry = \"m.glb\"\n[[scene.file]]\npath = \"m.glb\"\nbytes = 1\nsha256 = \"{sha}\"\n"
         );

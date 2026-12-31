@@ -20,7 +20,7 @@ use crate::command::{EditorCommand, UndoStack};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 
 /// What the panel and the agent reply show while a save would move comments of the file (ADR-10209: a
 /// save keeps them; the ones on removed text move next to the nearest remaining text).
@@ -113,6 +113,16 @@ fn write_working(world: &mut World, asset: &str, value: &CameraAsset) {
 }
 
 impl EditorCommand for AssetEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::path(
+            crate::command::scope::CAMERA,
+            &self.asset,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         write_working(world, &self.asset, &self.after);
     }
@@ -187,6 +197,30 @@ fn unsaved(world: &World) -> Vec<(String, Option<String>, CameraAsset)> {
         .collect()
 }
 
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    let (Some(panel), Some(assets)) = (
+        world.get_resource::<super::CameraPanel>(),
+        world.get_resource::<CameraAssets>(),
+    ) else {
+        return Vec::new();
+    };
+    panel
+        .docs
+        .keys()
+        .map(|name| OpenDoc {
+            key: key(name, assets.path(name)),
+            session: None,
+        })
+        .collect()
+}
+
 fn dirty(world: &World) -> Vec<DocKey> {
     unsaved(world)
         .into_iter()
@@ -232,6 +266,16 @@ fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> 
         .as_deref()
         .and_then(|original| camera_path(world, original));
     super::ensure_registry(world);
+    if let Some(rel) = &path
+        && let Some(root) = crate::mesh_source::project_root(world)
+        && let Ok(file) = super::camera_file(&root, rel)
+        && let Ok(base) = crate::atomic_write::DiskBase::read(&file)
+    {
+        world
+            .get_resource_or_insert_with(super::CameraDisk::default)
+            .0
+            .insert(rel.clone(), base);
+    }
     let name = asset.name.clone();
     world.resource_scope(|world, mut assets: Mut<CameraAssets>| {
         let hooks = world.resource::<regia_framework::camera::director::CameraHooks>();

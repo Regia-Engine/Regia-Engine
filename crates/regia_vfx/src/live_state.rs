@@ -9,7 +9,8 @@
 //! same frames again.
 //!
 //! What it holds: the instances of [`VfxScene`] (ages, spawn accumulators, random streams, death
-//! records, pending jobs), the particle pool on the GPU with the simulation's clock and ring cursor,
+//! records, pending jobs), the particle pool on the GPU with the simulation's clock and ring cursor (or
+//! the particles of the CPU path, on a device that runs it),
 //! every [`CrashSequence`], the fires and their clock, the debris clock, the decal pool, the camera
 //! shake, the seed counter of spawned effects, the [`Weather`] with its transition, the surface wetness
 //! and the fall offsets of rain and snow. A crash entity that went away during the stretch stays gone,
@@ -17,6 +18,7 @@
 
 use regia_ecs::prelude::*;
 
+use crate::cpu_fallback::{CpuRunsCapture, VfxCpuFallback};
 use crate::crash::CrashSequence;
 use crate::debris_mesh::DebrisClock;
 use crate::decal::{DecalPool, SpawnDecal};
@@ -33,6 +35,8 @@ use crate::weather::Weather;
 pub struct LiveEffectsCapture {
     scene: Option<VfxSceneCapture>,
     pool: Option<VfxPoolCapture>,
+    /// The particles of a device whose effects run on the CPU.
+    cpu_runs: Option<CpuRunsCapture>,
     crashes: Vec<(Entity, CrashSequence)>,
     fires: Option<FireLights>,
     debris: Option<DebrisClock>,
@@ -65,6 +69,9 @@ impl LiveEffectsCapture {
         Self {
             scene: world.get_resource::<VfxScene>().map(VfxScene::capture_instances),
             pool,
+            cpu_runs: world
+                .get_resource::<VfxCpuFallback>()
+                .map(VfxCpuFallback::capture_runs),
             crashes,
             fires: world.get_resource::<FireLights>().cloned(),
             debris: world.get_resource::<DebrisClock>().copied(),
@@ -99,6 +106,9 @@ impl LiveEffectsCapture {
                 // nothing of what it simulated.
                 None => gpu.reset_pool(),
             }
+        }
+        if scene_back && let Some(mut cpu) = world.get_resource_mut::<VfxCpuFallback>() {
+            cpu.restore_runs(self.cpu_runs);
         }
         for (entity, sequence) in self.crashes {
             if let Some(mut live) = world.get_mut::<CrashSequence>(entity) {

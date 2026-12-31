@@ -19,7 +19,7 @@ and no key.
    appear on a line with **Save** and **Audition**; **(edited)** is added to the path while there are unsaved changes.
 2. Under **Variations**, each row shows a sound path, a weight (drag the number) and **Remove**. To add a sound,
    type its path (for example `audio/step_03.wav`) and click **Add variation**.
-3. Choose the **mode** (random, shuffle or sequential) and the **steal** policy (oldest, quietest or none) from
+3. Choose the **mode** (random, shuffle or sequential) and the **steal** policy (oldest, quietest, random or none) from
    the two drop-downs.
 4. Set **volume dB** and its **range**, the **pitch** range, and **max instances** (0 means unlimited).
 5. Tick **low-pass** to filter the cue: the cutoff in Hz and an octave offset appear. Tick **caption** to attach a

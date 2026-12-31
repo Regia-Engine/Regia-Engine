@@ -47,6 +47,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: true,
                         description: "[{ path: \"base.metallic\", value: 0.5 }, ...].",
                     },
+                    crate::viewport_agent::P_PROVENANCE_CLIENT,
                 ],
                 result: "{ path, patched, bytes, undoable }",
                 mutating: true,
@@ -115,7 +116,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     the file); repeat with `confirm: true` to delete. With `replace_with` (an \
                     asset of the same kind) every reference is first pointed at that asset \
                     (paths rewritten, and the asset id when both have a .meta), as one undo step \
-                    that also restores the file (ADR-7822).",
+                    that also restores the file (ADR-7822). A file someone else locks (git LFS), or \
+                    a folder holding one, answers `locked_by_other`.",
                 params: &[
                     ParamSchema {
                         name: "path",
@@ -489,6 +491,10 @@ impl AssetTextEdit {
 }
 
 impl crate::command::EditorCommand for AssetTextEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
         (Vec::new(), vec![self.path.to_string_lossy().into_owned()])
     }
@@ -536,7 +542,7 @@ fn editor_edit_asset(world: &mut World, params: &Value) -> Result<Value, RpcErro
     let root = project_root(world)?;
     let full = assets_request_path(&root, "path", path)?;
     let rel = crate::content::slash_path(full.strip_prefix(&root).unwrap_or(&full));
-    let text = std::fs::read_to_string(&full).map_err(|_| {
+    let text = regia_agent::confined_fs::read_to_string(&full).map_err(|_| {
         RpcError::not_found(
             format!("{rel} does not exist"),
             "editor.list_assets shows the project's files",
@@ -767,6 +773,7 @@ fn editor_delete_asset(world: &mut World, params: &Value) -> Result<Value, RpcEr
             "editor.list_assets shows the project's files",
         ));
     }
+    crate::atomic_write::guard_remove(&full).map_err(|e| reasoned("locked_by_other", e))?;
     let referencers = referencers_of(&root, &rel);
     let confirmed = params.get("confirm").and_then(Value::as_bool) == Some(true);
     let replace_with = params
@@ -947,7 +954,7 @@ pub(crate) fn plan_import_settings(
         ));
     }
     let meta_path = regia_asset::meta_path_for(&full);
-    let meta_bytes = std::fs::read(&meta_path).map_err(|_| {
+    let meta_bytes = regia_agent::confined_fs::read(&meta_path).map_err(|_| {
         reasoned(
             "asset_not_imported",
             format!(
@@ -974,18 +981,39 @@ pub(crate) fn plan_import_settings(
         }
     };
     let settings = regia_asset_pipeline::fold_preserved_mesh_ids(&meta, settings.as_deref());
-    meta.settings = settings.clone();
-    let text = meta
-        .to_ron_string()
-        .map_err(|e| RpcError::internal(format!("cannot serialize {}: {e}", meta_path.display())))?;
+    // Settings equal to the saved ones keep the `.meta` exactly as read: an Apply without edits
+    // never rewrites a hand-edited or older-layout sidecar into the canonical form.
+    let new_meta = if same_settings(meta.settings.as_deref(), settings.as_deref()) {
+        meta_bytes.clone()
+    } else {
+        meta.settings = settings.clone();
+        meta.to_ron_string()
+            .map_err(|e| RpcError::internal(format!("cannot serialize {}: {e}", meta_path.display())))?
+            .into_bytes()
+    };
     Ok(SettingsPlan {
         root: root.to_path_buf(),
         rel,
         meta_path,
         old_meta: meta_bytes,
-        new_meta: text.into_bytes(),
+        new_meta,
         settings,
     })
+}
+
+/// Whether two `.meta` settings texts hold the same settings object: both absent, or both parse
+/// to the same fields and attributes in the same order (spelling and spacing aside). A text that
+/// does not parse equals nothing, so a broken override is always replaced.
+fn same_settings(saved: Option<&str>, next: Option<&str>) -> bool {
+    use regia_asset::import_rules::SettingsObject;
+    match (saved, next) {
+        (None, None) => true,
+        (Some(saved), Some(next)) => match (SettingsObject::parse(saved), SettingsObject::parse(next)) {
+            (Ok(saved), Ok(next)) => saved == next,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The project's incremental cook as the Import settings Apply job runs it (a `String` error).

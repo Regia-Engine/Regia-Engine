@@ -58,6 +58,13 @@ pub struct CpuMesh {
     /// Sparse morph targets, in source order.
     #[serde(skip)]
     pub morph_targets: Vec<crate::CpuMorphTarget>,
+    /// Authored second UV set (`TEXCOORD_1`). Empty when the source has none.
+    #[serde(skip)]
+    pub uv1: Vec<[f32; 2]>,
+    /// Per-vertex directional curvatures `[k_t, k_b]` in `1/m` (`CURVATURE`, ADR-16822).
+    /// Empty when absent.
+    #[serde(skip)]
+    pub curvatures: Vec<[f32; 2]>,
 }
 
 /// Errors returned by [`CpuMesh::validate`] and [`mesh_from_heightfield`].
@@ -131,6 +138,15 @@ pub enum MeshValidationError {
         vertex_count: usize,
     },
 
+    /// A per-vertex `_DEFORM` weight array (ADR-15400) whose length is not the vertex count.
+    #[error("deform weights: {len} entries for {vertices} vertices")]
+    DeformWeightLength {
+        /// Entries given.
+        len: usize,
+        /// Vertices of the mesh.
+        vertices: usize,
+    },
+
     /// A side of the heightfield is over [`HEIGHTFIELD_MAX_EDGE`] (meshing costs about 56 bytes
     /// per sample).
     #[error("cannot mesh heightfield: grid is {w}x{h}, a side over the {max}-sample limit")]
@@ -164,6 +180,24 @@ pub enum MeshValidationError {
     MismatchedColorCount {
         /// Colour entries.
         colors: usize,
+        /// Vertex count.
+        vertices: usize,
+    },
+
+    /// The UV1 array is neither empty nor one entry per vertex.
+    #[error("{uv1} UV1 coordinates for {vertices} vertices")]
+    MismatchedUv1Count {
+        /// UV1 entries.
+        uv1: usize,
+        /// Vertex count.
+        vertices: usize,
+    },
+
+    /// The curvature array is neither empty nor one entry per vertex.
+    #[error("{curvatures} vertex curvatures for {vertices} vertices")]
+    MismatchedCurvatureCount {
+        /// Curvature entries.
+        curvatures: usize,
         /// Vertex count.
         vertices: usize,
     },
@@ -217,8 +251,20 @@ impl CpuMesh {
                 vertices: vc,
             });
         }
+        if !self.uv1.is_empty() && self.uv1.len() != vc {
+            return Err(MeshValidationError::MismatchedUv1Count {
+                uv1: self.uv1.len(),
+                vertices: vc,
+            });
+        }
         for target in &self.morph_targets {
             target.validate(vc)?;
+        }
+        if !self.curvatures.is_empty() && self.curvatures.len() != vc {
+            return Err(MeshValidationError::MismatchedCurvatureCount {
+                curvatures: self.curvatures.len(),
+                vertices: vc,
+            });
         }
 
         Ok(())
@@ -960,15 +1006,180 @@ pub struct CookedMesh {
     /// `skin_influences: 8`): both influence sets on the compute skinning path. 8 needs a skin
     /// with a second influence set. A v1 or v2 payload loads as 4, which is how it drew.
     pub skin_influences: u8,
+    /// Stream 5: authored second UV set (`TEXCOORD_1`) as little-endian `f32x2` per vertex,
+    /// empty when the source has none (v4, ADR-16579). Older payloads (v1..v3) load empty.
+    pub stream_uv1: Vec<u8>,
+    /// Per-vertex "deform allowed" weight (v4, ADR-15400): one `unorm8` per vertex of the shared
+    /// vertex buffer, 0 = rigid, 255 = free, values between scale a dent's depth. Empty when the
+    /// source has no `_DEFORM` attribute; the runtime then reads every vertex as free (1.0).
+    /// Every LOD indexes the same vertices, so one array covers the whole chain
+    /// ([`Self::deform_weights`]). A v1, v2 or v3 payload loads with it empty.
+    pub deform_weights: Vec<u8>,
+    /// Stream 6: optional `CURVATURE` (`f32x2` little-endian `[k_t, k_b]` in `1/m`, object space,
+    /// 8 bytes per vertex; folded into v4, ADR-16822). Empty when absent: the payload then ends
+    /// after `deform_weights` ([`Self::to_postcard`]).
+    pub stream_curvature: Vec<u8>,
 }
 
 /// [`CookedMesh::skin_influences`] by default, and for every v1 and v2 payload.
 pub const DEFAULT_SKIN_INFLUENCES: u8 = 4;
 
+/// How many vertices of one LOD are rigid, partial and free ([`CookedMesh::deform_weight_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeformWeightCounts {
+    /// Vertices with weight 0: dents never move them.
+    pub rigid: u32,
+    /// Vertices with a weight strictly between 0 and 1: dents move them part way.
+    pub partial: u32,
+    /// Vertices with weight 1 (`unorm8` 255): dents move them fully.
+    pub free: u32,
+}
+
+impl DeformWeightCounts {
+    /// Counts one `unorm8` weight.
+    pub fn add(&mut self, weight: u8) {
+        match weight {
+            0 => self.rigid += 1,
+            u8::MAX => self.free += 1,
+            _ => self.partial += 1,
+        }
+    }
+
+    /// Counts the weights of the vertices `indices` reference, each vertex once however many
+    /// triangles use it; an index past `weights` is skipped (the mesh validators refuse those).
+    #[must_use]
+    pub fn of_indices(weights: &[u8], indices: impl IntoIterator<Item = u32>) -> Self {
+        let mut seen = vec![false; weights.len()];
+        let mut counts = Self::default();
+        for i in indices {
+            let i = i as usize;
+            let (Some(&w), Some(flag)) = (weights.get(i), seen.get_mut(i)) else {
+                continue;
+            };
+            if !std::mem::replace(flag, true) {
+                counts.add(w);
+            }
+        }
+        counts
+    }
+}
+
+/// Quantizes a deform weight in 0..=1 to the stored `unorm8` (round to nearest, ADR-15400).
+/// Values outside 0..=1 are clamped; NaN is the caller's to refuse and maps to 0 here.
+#[must_use]
+pub fn deform_weight_to_unorm8(weight: f32) -> u8 {
+    if weight.is_nan() {
+        return 0;
+    }
+    (weight.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 /// [`CookedMesh::skin_influences`] of a mesh that opted into eight influences.
 pub const EIGHT_SKIN_INFLUENCES: u8 = 8;
 
-/// [`CookedMesh`] format version 2 (ADR-226): the current layout without `skin_influences`.
+/// [`CookedMesh`] format version 4 without a curvature stream (ADR-16983): the current layout
+/// without the optional trailing `stream_curvature` (ADR-16822).
+#[derive(Deserialize)]
+struct CookedMeshV4 {
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    bounding_sphere: [f32; 4],
+    stream_positions: Vec<u8>,
+    stream_normals_tangents: Vec<u8>,
+    stream_uv0: Vec<u8>,
+    indices: Vec<u8>,
+    index_width: CookedIndexWidth,
+    vertex_count: u32,
+    lods: Vec<CookedMeshLod>,
+    submeshes: Vec<CookedSubmesh>,
+    lod_metric: u32,
+    format_version: u32,
+    skin: Option<crate::CookedSkin>,
+    stream_color0: Vec<u8>,
+    morph_targets: Vec<crate::CookedMorphTarget>,
+    skin_influences: u8,
+    stream_uv1: Vec<u8>,
+    deform_weights: Vec<u8>,
+}
+
+impl CookedMeshV4 {
+    fn into_current(self) -> CookedMesh {
+        CookedMesh {
+            aabb_min: self.aabb_min,
+            aabb_max: self.aabb_max,
+            bounding_sphere: self.bounding_sphere,
+            stream_positions: self.stream_positions,
+            stream_normals_tangents: self.stream_normals_tangents,
+            stream_uv0: self.stream_uv0,
+            indices: self.indices,
+            index_width: self.index_width,
+            vertex_count: self.vertex_count,
+            lods: self.lods,
+            submeshes: self.submeshes,
+            lod_metric: self.lod_metric,
+            format_version: crate::COOKED_MESH_FORMAT_VERSION,
+            skin: self.skin,
+            stream_color0: self.stream_color0,
+            morph_targets: self.morph_targets,
+            skin_influences: self.skin_influences,
+            stream_uv1: self.stream_uv1,
+            deform_weights: self.deform_weights,
+            stream_curvature: Vec::new(),
+        }
+    }
+}
+
+/// [`CookedMesh`] format version 3 (ADR-1622): the v4 layout without `stream_uv1` or
+/// `deform_weights`.
+#[derive(Deserialize, Serialize)]
+struct CookedMeshV3 {
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    bounding_sphere: [f32; 4],
+    stream_positions: Vec<u8>,
+    stream_normals_tangents: Vec<u8>,
+    stream_uv0: Vec<u8>,
+    indices: Vec<u8>,
+    index_width: CookedIndexWidth,
+    vertex_count: u32,
+    lods: Vec<CookedMeshLod>,
+    submeshes: Vec<CookedSubmesh>,
+    lod_metric: u32,
+    format_version: u32,
+    skin: Option<crate::CookedSkin>,
+    stream_color0: Vec<u8>,
+    morph_targets: Vec<crate::CookedMorphTarget>,
+    skin_influences: u8,
+}
+
+impl CookedMeshV3 {
+    fn into_current(self) -> CookedMesh {
+        CookedMesh {
+            aabb_min: self.aabb_min,
+            aabb_max: self.aabb_max,
+            bounding_sphere: self.bounding_sphere,
+            stream_positions: self.stream_positions,
+            stream_normals_tangents: self.stream_normals_tangents,
+            stream_uv0: self.stream_uv0,
+            indices: self.indices,
+            index_width: self.index_width,
+            vertex_count: self.vertex_count,
+            lods: self.lods,
+            submeshes: self.submeshes,
+            lod_metric: self.lod_metric,
+            format_version: crate::COOKED_MESH_FORMAT_VERSION,
+            skin: self.skin,
+            stream_color0: self.stream_color0,
+            morph_targets: self.morph_targets,
+            skin_influences: self.skin_influences,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
+        }
+    }
+}
+
+/// [`CookedMesh`] format version 2 (ADR-226): the v3 layout without `skin_influences`.
 #[derive(Deserialize, Serialize)]
 struct CookedMeshV2 {
     aabb_min: [f32; 3],
@@ -1009,6 +1220,9 @@ impl CookedMeshV2 {
             stream_color0: self.stream_color0,
             morph_targets: self.morph_targets,
             skin_influences: DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         }
     }
 }
@@ -1050,6 +1264,9 @@ impl CookedMeshV1 {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         }
     }
 }
@@ -1158,6 +1375,34 @@ pub enum CookedMeshValidationError {
         /// What is wrong.
         reason: &'static str,
     },
+
+    /// The UV1 stream is neither empty nor `f32x2` per vertex, or holds a non-finite value
+    /// (ADR-16579).
+    #[error("uv1 stream is {len} bytes for {vertices} vertices")]
+    Uv1Stream {
+        /// Byte length.
+        len: usize,
+        /// Declared vertices.
+        vertices: u32,
+    },
+
+    /// [`CookedMesh::deform_weights`] is neither empty nor one byte per vertex (ADR-15400).
+    #[error("deform weight block is {len} bytes for {vertices} vertices")]
+    DeformWeights {
+        /// Byte length.
+        len: usize,
+        /// Declared vertices.
+        vertices: u32,
+    },
+
+    /// The curvature stream is neither empty nor `f32x2` (8 bytes) per vertex (ADR-16822).
+    #[error("curvature stream is {len} bytes for {vertices} vertices")]
+    CurvatureStream {
+        /// Byte length.
+        len: usize,
+        /// Declared vertices.
+        vertices: u32,
+    },
 }
 
 impl CookedMesh {
@@ -1257,7 +1502,62 @@ impl CookedMesh {
                 });
             }
         }
+        if !self.stream_uv1.is_empty() {
+            if self.stream_uv1.len() != vc * 8 {
+                return Err(CookedMeshValidationError::Uv1Stream {
+                    len: self.stream_uv1.len(),
+                    vertices: self.vertex_count,
+                });
+            }
+            for chunk in self.stream_uv1.as_chunks::<4>().0 {
+                if !f32::from_le_bytes(*chunk).is_finite() {
+                    return Err(CookedMeshValidationError::Uv1Stream {
+                        len: self.stream_uv1.len(),
+                        vertices: self.vertex_count,
+                    });
+                }
+            }
+        }
+        if !self.deform_weights.is_empty() && self.deform_weights.len() != vc {
+            return Err(CookedMeshValidationError::DeformWeights {
+                len: self.deform_weights.len(),
+                vertices: self.vertex_count,
+            });
+        }
+        if !self.stream_curvature.is_empty()
+            && self.stream_curvature.len() != vc * crate::CURVATURE_BYTES_PER_VERTEX
+        {
+            return Err(CookedMeshValidationError::CurvatureStream {
+                len: self.stream_curvature.len(),
+                vertices: self.vertex_count,
+            });
+        }
         Ok(())
+    }
+
+    /// The per-vertex deform weights LOD `lod` reads (ADR-15400): `unorm8`, 0 = rigid,
+    /// 255 = free, indexed by the vertex indices of [`Self::lod_indices`].
+    ///
+    /// Every LOD indexes the one shared vertex buffer, so the slice is the same for each valid
+    /// `lod` and has [`Self::vertex_count`] entries. `None` when the mesh has no deform channel
+    /// (read every vertex as free, 1.0) or `lod` is past the stored chain (LOD 0 is valid when no
+    /// chain was stored).
+    #[must_use]
+    pub fn deform_weights(&self, lod: usize) -> Option<&[u8]> {
+        let lod_count = self.lods.len().max(1);
+        if self.deform_weights.is_empty() || lod >= lod_count {
+            return None;
+        }
+        Some(&self.deform_weights)
+    }
+
+    /// Counts of rigid (0), partial (1..=254) and free (255) vertices referenced by LOD `lod`'s
+    /// triangles, or `None` when the mesh has no deform channel or `lod` is out of range. A
+    /// vertex used by several triangles counts once.
+    pub fn deform_weight_counts(&self, lod: usize) -> Option<DeformWeightCounts> {
+        let weights = self.deform_weights(lod)?;
+        let indices = self.lod_indices(lod).ok()?;
+        Some(DeformWeightCounts::of_indices(weights, indices))
     }
 
     /// Expand to [`CpuMesh`] for runtime upload and agent preview.
@@ -1326,7 +1626,16 @@ impl CookedMesh {
             skin,
             colors: crate::mesh_skin::unpack_colors_unorm16(&self.stream_color0),
             morph_targets,
+            uv1: crate::mesh_skin::unpack_uv1_f32(&self.stream_uv1),
+            curvatures: crate::unpack_curvatures_f32(&self.stream_curvature),
         })
+    }
+
+    /// Unpacks the optional per-vertex `CURVATURE` stream (`[k_t, k_b]` in `1/m`), returning an
+    /// empty vector when the mesh does not carry one.
+    #[must_use]
+    pub fn curvatures(&self) -> Vec<[f32; 2]> {
+        crate::unpack_curvatures_f32(&self.stream_curvature)
     }
 
     /// Triangle indices of LOD `lod` (LOD 0, or the whole buffer when no chain was stored).
@@ -1354,26 +1663,42 @@ impl CookedMesh {
     }
 
     /// Serialize to postcard bytes.
+    ///
+    /// `stream_curvature` is an optional block at the end of version 4: a mesh without curvatures
+    /// ends after `deform_weights`, so its bytes are the ones version 4 had before the block
+    /// existed (ADR-16822).
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        let mut bytes = postcard::to_allocvec(self)?;
+        if self.stream_curvature.is_empty() {
+            // The empty last field is its one-byte zero length.
+            bytes.pop();
+        }
+        Ok(bytes)
     }
 
     /// Deserialize and validate.
     ///
     /// Reads every layout this format has had, newest first:
     ///
-    /// - v3 ([`crate::COOKED_MESH_FORMAT_VERSION`]): `skin_influences` follows the morph targets
-    ///   (ADR-1622). A larger `format_version` is rejected.
+    /// - v4 ([`crate::COOKED_MESH_FORMAT_VERSION`]): `stream_uv1` (`f32x2` per vertex, or empty)
+    ///   and then `deform_weights` (one `unorm8` per vertex, or empty) follow `skin_influences`
+    ///   (ADR-16579, ADR-15400, ADR-16983). An optional `stream_curvature` (`f32x2` per vertex) is
+    ///   last (ADR-16822); a payload that ends before it loads with no curvatures. A larger
+    ///   `format_version` is rejected.
+    /// - v3: `skin_influences` follows the morph targets (ADR-1622); loads with empty `stream_uv1`,
+    ///   no deform channel and no curvature stream.
     /// - v2: `format_version` and the skin, colour and morph blocks follow `lod_metric`; loads
-    ///   with `skin_influences` 4, as it drew.
-    /// - v1 with `lod_metric` (importer 1.7.0): loads with no skin, colours or morph targets.
+    ///   with `skin_influences` 4 and the later streams empty, as it drew.
+    /// - v1 with `lod_metric` (importer 1.7.0): loads with no skin, colours, morph targets, UV1,
+    ///   deform channel or curvature stream.
     /// - v1 without `lod_metric` (importer 1.6.0 and earlier): a multi-LOD chain then takes
     ///   [`crate::legacy_screen_sizes`] because the geometric error was not stored; a single LOD
     ///   is left unchanged.
     ///
-    /// An older layout must consume the whole payload, so a damaged v2 or v3 payload is an
-    /// error rather than an older mesh that silently lost its skin; a v3 payload with bytes
-    /// after it is an error too.
+    /// An older layout must consume the whole payload, so a damaged v2, v3 or v4 payload is an
+    /// error rather than an older mesh that silently lost its trailing streams; a v4 payload with
+    /// bytes after it is an error too. A cut exactly between two blocks of a cooked file is caught
+    /// by the payload length in its header.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, CookedMeshLoadError> {
         let mut mesh = match postcard::take_from_bytes::<Self>(bytes) {
             Ok((mesh, rest)) => {
@@ -1383,19 +1708,35 @@ impl CookedMesh {
                         supported: crate::COOKED_MESH_FORMAT_VERSION,
                     });
                 }
-                // Like the older layouts, the current one must consume the whole payload.
-                if !rest.is_empty() {
-                    return Err(CookedMeshLoadError::TrailingBytes { extra: rest.len() });
+                // Like the older layouts, the current one must consume the whole payload. A mesh
+                // without curvatures ends before `stream_curvature`, so a zero length for it is
+                // an appended byte that the writer never emits.
+                let extra = rest.len() + usize::from(mesh.stream_curvature.is_empty());
+                if extra > 0 {
+                    return Err(CookedMeshLoadError::TrailingBytes { extra });
                 }
                 mesh
             }
-            Err(primary) => match whole::<CookedMeshV2>(bytes) {
-                Some(v2) if v2.format_version == 2 => v2.into_current(),
-                _ => match whole::<CookedMeshV1>(bytes) {
-                    Some(v1) => v1.into_current(),
-                    None => match whole::<CookedMeshPreLodMetric>(bytes) {
-                        Some(old) => old.into_current(),
-                        None => return Err(CookedMeshLoadError::Postcard(primary)),
+            Err(primary) => match whole::<CookedMeshV4>(bytes) {
+                Some(v4) if v4.format_version == crate::COOKED_MESH_FORMAT_VERSION => v4.into_current(),
+                // No older layout is this long, so another version here is one this build lacks.
+                Some(v4) => {
+                    return Err(CookedMeshLoadError::UnsupportedVersion {
+                        found: v4.format_version,
+                        supported: crate::COOKED_MESH_FORMAT_VERSION,
+                    });
+                }
+                _ => match whole::<CookedMeshV3>(bytes) {
+                    Some(v3) if v3.format_version == 3 => v3.into_current(),
+                    _ => match whole::<CookedMeshV2>(bytes) {
+                        Some(v2) if v2.format_version == 2 => v2.into_current(),
+                        _ => match whole::<CookedMeshV1>(bytes) {
+                            Some(v1) => v1.into_current(),
+                            None => match whole::<CookedMeshPreLodMetric>(bytes) {
+                                Some(old) => old.into_current(),
+                                None => return Err(CookedMeshLoadError::Postcard(primary)),
+                            },
+                        },
                     },
                 },
             },
@@ -1413,7 +1754,11 @@ impl CookedMesh {
         match postcard::take_from_bytes::<Self>(bytes) {
             Ok((mesh, _)) => Ok(mesh.format_version),
             Err(primary) => {
-                if let Some(v2) = whole::<CookedMeshV2>(bytes) {
+                if let Some(v4) = whole::<CookedMeshV4>(bytes) {
+                    Ok(v4.format_version)
+                } else if let Some(v3) = whole::<CookedMeshV3>(bytes) {
+                    Ok(v3.format_version)
+                } else if let Some(v2) = whole::<CookedMeshV2>(bytes) {
                     Ok(v2.format_version)
                 } else if whole::<CookedMeshV1>(bytes).is_some()
                     || whole::<CookedMeshPreLodMetric>(bytes).is_some()
@@ -1424,6 +1769,32 @@ impl CookedMesh {
                 }
             }
         }
+    }
+
+    /// Encodes the mesh in the v3 layout (ADR-1622, as builds before format version 4 wrote it),
+    /// dropping `stream_uv1`, `deform_weights` and `stream_curvature`. For migration tests and
+    /// fixtures only.
+    #[doc(hidden)]
+    pub fn to_postcard_v3(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(&CookedMeshV3 {
+            aabb_min: self.aabb_min,
+            aabb_max: self.aabb_max,
+            bounding_sphere: self.bounding_sphere,
+            stream_positions: self.stream_positions.clone(),
+            stream_normals_tangents: self.stream_normals_tangents.clone(),
+            stream_uv0: self.stream_uv0.clone(),
+            indices: self.indices.clone(),
+            index_width: self.index_width,
+            vertex_count: self.vertex_count,
+            lods: self.lods.clone(),
+            submeshes: self.submeshes.clone(),
+            lod_metric: self.lod_metric,
+            format_version: 3,
+            skin: self.skin.clone(),
+            stream_color0: self.stream_color0.clone(),
+            morph_targets: self.morph_targets.clone(),
+            skin_influences: self.skin_influences,
+        })
     }
 
     /// Encodes the mesh in the v2 layout (ADR-226, as builds before ADR-1622 wrote it), dropping
@@ -2135,6 +2506,9 @@ pub(crate) mod tests {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         }
     }
 
@@ -2410,6 +2784,8 @@ pub(crate) mod tests {
                 normal_deltas: vec![[0.0, 0.5, 0.0], [0.25, 0.0, 0.0]],
                 tangent_deltas: Vec::new(),
             }],
+            uv1: Vec::new(),
+            curvatures: Vec::new(),
         }
     }
 
@@ -2620,28 +2996,82 @@ pub(crate) mod tests {
 
     #[test]
     fn v2_payload_loads_at_four_influences_and_unpacks_as_before() {
-        assert_eq!(crate::COOKED_MESH_FORMAT_VERSION, 3);
+        assert_eq!(crate::COOKED_MESH_FORMAT_VERSION, 4);
         for eight in [false, true] {
-            let v3 = pack(&skinned(82, eight));
+            let v4 = pack(&skinned(82, eight));
             assert_eq!(
-                v3.skin_influences, DEFAULT_SKIN_INFLUENCES,
+                v4.skin_influences, DEFAULT_SKIN_INFLUENCES,
                 "the cook default is 4"
             );
-            let v2_bytes = v3.to_postcard_v2().expect("v2 encode");
+            let v2_bytes = v4.to_postcard_v2().expect("v2 encode");
             assert_eq!(CookedMesh::payload_version(&v2_bytes).expect("version"), 2);
             let loaded = CookedMesh::from_postcard(&v2_bytes).expect("v2 decode");
             assert_eq!(
-                loaded, v3,
-                "eight {eight}: a v2 payload is the v3 mesh at 4 influences"
+                loaded, v4,
+                "eight {eight}: a v2 payload is the v4 mesh at 4 influences with the later streams empty"
             );
             let cpu = loaded.to_cpu_mesh().expect("unpack");
-            assert_eq!(cpu, v3.to_cpu_mesh().expect("unpack v3"));
+            assert_eq!(cpu, v4.to_cpu_mesh().expect("unpack v4"));
             assert_eq!(cpu.skin.as_ref().map(|s| s.eight_influences), Some(false));
-            // One byte longer than v2, and only at the end.
-            let v3_bytes = v3.to_postcard().expect("v3 encode");
+            assert!(cpu.uv1.is_empty() && cpu.curvatures.is_empty());
+            // The v3 layout is one byte longer than v2, and only at the end.
+            let v3_bytes = v4.to_postcard_v3().expect("v3 encode");
             assert_eq!(v3_bytes.len(), v2_bytes.len() + 1);
             assert_eq!(v3_bytes.last(), Some(&DEFAULT_SKIN_INFLUENCES));
+            // The v4 layout is three bytes longer than v2: skin_influences, then the empty
+            // stream_uv1 and deform_weights lengths. Without curvatures nothing follows them.
+            let v4_bytes = v4.to_postcard().expect("v4 encode");
+            assert_eq!(v4_bytes.len(), v2_bytes.len() + 3);
+            assert_eq!(&v4_bytes[v4_bytes.len() - 3..], &[DEFAULT_SKIN_INFLUENCES, 0, 0]);
         }
+    }
+
+    #[test]
+    fn v3_payload_loads_with_empty_curvature_and_v4_curvatures_round_trip() {
+        let mut mesh = pack(&skinned(82, true));
+        let v3_bytes = mesh.to_postcard_v3().expect("v3 encode");
+        assert_eq!(CookedMesh::payload_version(&v3_bytes).expect("version"), 3);
+        let loaded = CookedMesh::from_postcard(&v3_bytes).expect("v3 decode");
+        assert_eq!(loaded, mesh);
+        assert!(loaded.stream_curvature.is_empty());
+        assert!(loaded.curvatures().is_empty());
+
+        let curvatures = vec![[1.25_f32, -0.5], [0.0, 2.0], [0.5, 0.5]];
+        mesh.stream_curvature = crate::pack_curvatures_f32(&curvatures);
+        let v4_bytes = mesh.to_postcard().expect("v4 encode");
+        assert_eq!(CookedMesh::payload_version(&v4_bytes).expect("version"), 4);
+        let decoded = CookedMesh::from_postcard(&v4_bytes).expect("v4 decode");
+        assert_eq!(decoded.curvatures(), curvatures);
+        assert_eq!(decoded.to_cpu_mesh().expect("cpu").curvatures, curvatures);
+
+        // A payload cut anywhere inside the curvature block is refused.
+        let block = 1 + mesh.stream_curvature.len();
+        for cut in 1..block {
+            assert!(
+                CookedMesh::from_postcard(&v4_bytes[..v4_bytes.len() - cut]).is_err(),
+                "cut {cut}"
+            );
+        }
+        // Cut in front of the block, the payload is the same mesh without curvatures.
+        let mut plain = mesh.clone();
+        plain.stream_curvature.clear();
+        let plain_bytes = plain.to_postcard().expect("plain encode");
+        assert_eq!(plain_bytes, v4_bytes[..v4_bytes.len() - block]);
+        assert_eq!(
+            CookedMesh::from_postcard(&plain_bytes).expect("plain decode"),
+            plain
+        );
+        // The file header's payload length catches that cut.
+        let file = mesh_file(&v4_bytes);
+        assert!(crate::load_mesh_bytes(&file[..file.len() - block]).is_err());
+
+        // A curvature stream that is not eight bytes per vertex is refused.
+        let mut short_curv = mesh.clone();
+        short_curv.stream_curvature.pop();
+        assert!(matches!(
+            short_curv.validate(),
+            Err(CookedMeshValidationError::CurvatureStream { .. })
+        ));
     }
 
     #[test]
@@ -2649,7 +3079,10 @@ pub(crate) mod tests {
         let mut mesh = pack(&skinned(82, true));
         mesh.skin_influences = EIGHT_SKIN_INFLUENCES;
         let bytes = mesh.to_postcard().expect("encode");
-        assert_eq!(CookedMesh::payload_version(&bytes).expect("version"), 3);
+        assert_eq!(
+            CookedMesh::payload_version(&bytes).expect("version"),
+            crate::COOKED_MESH_FORMAT_VERSION
+        );
         let loaded = CookedMesh::from_postcard(&bytes).expect("decode");
         assert_eq!(loaded, mesh);
         let eight = loaded.to_cpu_mesh().expect("unpack");
@@ -2697,13 +3130,13 @@ pub(crate) mod tests {
     fn truncated_v3_payload_is_never_read_as_v2() {
         // Cutting the trailing `skin_influences` byte leaves a v2-shaped payload that still says
         // version 3: it is an error, not a v2 mesh.
-        let bytes = pack(&skinned(82, true)).to_postcard().expect("encode");
+        let bytes = pack(&skinned(82, true)).to_postcard_v3().expect("encode");
         let short = &bytes[..bytes.len() - 1];
         assert!(CookedMesh::from_postcard(short).is_err());
     }
 
     #[test]
-    fn migrator_rewrites_a_v2_cooked_file_at_v3_byte_for_byte() {
+    fn migrator_rewrites_a_v2_cooked_file_at_current_byte_for_byte() {
         let mesh = pack(&skinned(82, true));
         let file = mesh_file(&mesh.to_postcard_v2().expect("v2 encode"));
         assert_eq!(crate::cooked_mesh_file_version(&file).expect("version"), Some(2));
@@ -2713,17 +3146,242 @@ pub(crate) mod tests {
             .expect("v2 needs migration");
         assert_eq!(
             crate::cooked_mesh_file_version(&migrated).expect("version"),
-            Some(3)
+            Some(crate::COOKED_MESH_FORMAT_VERSION)
         );
         assert_eq!(
             migrated,
-            mesh_file(&mesh.to_postcard().expect("v3 encode")),
+            mesh_file(&mesh.to_postcard().expect("current encode")),
             "a migrated v2 file is the file a fresh cook writes"
         );
-        let after = crate::load_mesh_bytes(&migrated).expect("v3 load").mesh;
+        let after = crate::load_mesh_bytes(&migrated).expect("current load").mesh;
         assert_eq!(after, before, "a migrated mesh loads to the same vertices");
         assert_eq!(crate::migrate_cooked_mesh_file(&migrated).expect("again"), None);
-        assert_eq!(crate::cooked_mesh_migration_sources(), vec![1, 2]);
+        assert_eq!(crate::cooked_mesh_migration_sources(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn kib_asset_cooked_lightmap_v3_migrates_and_uv1_round_trips() {
+        let mut mesh = pack(&skinned(82, true));
+        mesh.skin_influences = EIGHT_SKIN_INFLUENCES;
+        // v3 file loads and migrates to the current version preserving all fields and empty stream_uv1.
+        let v3_file = mesh_file(&mesh.to_postcard_v3().expect("v3 encode"));
+        assert_eq!(
+            crate::cooked_mesh_file_version(&v3_file).expect("version"),
+            Some(3)
+        );
+        let before = crate::load_mesh_bytes(&v3_file).expect("v3 load").mesh;
+        assert!(before.uv1.is_empty());
+        let migrated = crate::migrate_cooked_mesh_file(&v3_file)
+            .expect("migrate")
+            .expect("v3 migrates");
+        assert_eq!(
+            crate::cooked_mesh_file_version(&migrated).expect("version"),
+            Some(crate::COOKED_MESH_FORMAT_VERSION)
+        );
+        let after = crate::load_mesh_bytes(&migrated).expect("current load").mesh;
+        assert_eq!(after, before);
+        assert!(after.uv1.is_empty());
+
+        // Authored UV1 round-trips bit-exact while preserving UV0.
+        let uv1 = vec![[0.125f32, 0.25], [0.875, 0.25], [0.5, 0.9375]];
+        mesh.stream_uv1 = crate::pack_uv1_f32(&uv1);
+        let v4_bytes = mesh.to_postcard().expect("v4 encode");
+        assert_eq!(CookedMesh::payload_version(&v4_bytes).expect("version"), 4);
+        let decoded = CookedMesh::from_postcard(&v4_bytes).expect("v4 decode");
+        assert_eq!(decoded, mesh);
+        let cpu = decoded.to_cpu_mesh().expect("unpack");
+        assert_eq!(cpu.uv1, uv1);
+        assert_eq!(cpu.uvs, before.uvs);
+
+        // A truncated v4 payload (cut inside or before the two v4 fields) is refused rather than
+        // read as v3.
+        let v4_empty = pack(&skinned(82, true)).to_postcard().expect("v4 empty");
+        assert!(CookedMesh::from_postcard(&v4_empty[..v4_empty.len() - 1]).is_err());
+        assert!(CookedMesh::from_postcard(&v4_empty[..v4_empty.len() - 2]).is_err());
+
+        // Bad UV1 byte length or non-finite UV1 fails validation.
+        let mut short_uv1 = mesh.clone();
+        short_uv1.stream_uv1.pop();
+        assert!(matches!(
+            short_uv1.validate(),
+            Err(CookedMeshValidationError::Uv1Stream { .. })
+        ));
+        let mut nan_uv1 = mesh;
+        nan_uv1.stream_uv1 = crate::pack_uv1_f32(&[[f32::NAN, 0.0], [0.5, 0.5], [1.0, 1.0]]);
+        assert!(matches!(
+            nan_uv1.validate(),
+            Err(CookedMeshValidationError::Uv1Stream { .. })
+        ));
+    }
+
+    #[test]
+    fn migrator_rewrites_a_v3_cooked_file_byte_for_byte() {
+        for eight in [false, true] {
+            let mut mesh = pack(&skinned(82, eight));
+            if eight {
+                mesh.skin_influences = EIGHT_SKIN_INFLUENCES;
+            }
+            let v3 = mesh.to_postcard_v3().expect("v3 encode");
+            assert_eq!(CookedMesh::payload_version(&v3).expect("version"), 3);
+            let file = mesh_file(&v3);
+            assert_eq!(crate::cooked_mesh_file_version(&file).expect("version"), Some(3));
+            let before = crate::load_mesh_bytes(&file).expect("v3 load").mesh;
+            let loaded = CookedMesh::from_postcard(&v3).expect("v3 decode");
+            assert!(
+                loaded.deform_weights.is_empty(),
+                "a v3 mesh has no deform channel"
+            );
+            assert_eq!(loaded.deform_weights(0), None);
+            assert_eq!(loaded.skin_influences, mesh.skin_influences, "eight {eight}");
+            let migrated = crate::migrate_cooked_mesh_file(&file)
+                .expect("migrate")
+                .expect("v3 needs migration");
+            assert_eq!(
+                crate::cooked_mesh_file_version(&migrated).expect("version"),
+                Some(crate::COOKED_MESH_FORMAT_VERSION)
+            );
+            assert_eq!(
+                migrated,
+                mesh_file(&mesh.to_postcard().expect("v4 encode")),
+                "a migrated v3 file is the file a fresh cook writes"
+            );
+            // The v4 payload is the v3 one (with `format_version` 4) plus two empty blocks, one zero
+            // length byte each.
+            let v4 = mesh.to_postcard().expect("v4 encode");
+            assert_eq!(v4.len(), v3.len() + 2);
+            assert_eq!(&v4[v4.len() - 2..], &[0, 0]);
+            let after = crate::load_mesh_bytes(&migrated).expect("current load").mesh;
+            assert_eq!(after, before, "a migrated mesh loads to the same vertices");
+            assert_eq!(crate::migrate_cooked_mesh_file(&migrated).expect("again"), None);
+        }
+    }
+
+    /// A version 4 file without curvatures is already current: it loads as it is, with its other
+    /// streams, and the migrator leaves it alone (ADR-16822).
+    #[test]
+    fn v4_file_without_curvatures_is_current_and_keeps_its_streams() {
+        let mut mesh = pack(&skinned(82, true));
+        let vc = mesh.vertex_count as usize;
+        mesh.stream_uv1 = crate::pack_uv1_f32(&vec![[0.25, 0.75]; vc]);
+        mesh.deform_weights = vec![128; vc];
+        let file = mesh_file(&mesh.to_postcard().expect("v4 encode"));
+        assert_eq!(crate::cooked_mesh_file_version(&file).expect("version"), Some(4));
+        let loaded = crate::load_mesh_bytes(&file).expect("v4 load");
+        assert!(loaded.mesh.curvatures.is_empty());
+        assert_eq!(loaded.mesh.uv1, vec![[0.25, 0.75]; vc]);
+        assert_eq!(loaded.deform_weights, mesh.deform_weights);
+        assert_eq!(crate::migrate_cooked_mesh_file(&file).expect("migrate"), None);
+    }
+
+    #[test]
+    fn deform_weights_round_trip_and_are_shared_by_every_lod() {
+        let mut mesh = pack(&skinned(82, false));
+        let vc = mesh.vertex_count as usize;
+        mesh.deform_weights = (0..vc).map(|i| [0u8, 128, 255][i % 3]).collect();
+        let bytes = mesh.to_postcard().expect("encode");
+        let loaded = CookedMesh::from_postcard(&bytes).expect("decode");
+        assert_eq!(loaded, mesh);
+        let lod_count = mesh.lods.len().max(1);
+        for lod in 0..lod_count {
+            assert_eq!(loaded.deform_weights(lod), Some(mesh.deform_weights.as_slice()));
+        }
+        assert_eq!(loaded.deform_weights(lod_count), None, "past the chain");
+        let counts = loaded.deform_weight_counts(0).expect("counts");
+        let used: std::collections::BTreeSet<u32> =
+            loaded.lod_indices(0).expect("indices").into_iter().collect();
+        assert_eq!((counts.rigid + counts.partial + counts.free) as usize, used.len());
+        // Cutting the trailing deform block of a v4 payload is refused, and so is cutting the UV1
+        // block too, which leaves a v3-shaped payload that says version 4.
+        let mut short = mesh.clone();
+        short.deform_weights.clear();
+        let short_bytes = short.to_postcard().expect("encode");
+        assert!(CookedMesh::from_postcard(&short_bytes[..short_bytes.len() - 1]).is_err());
+        assert!(CookedMesh::from_postcard(&short_bytes[..short_bytes.len() - 2]).is_err());
+    }
+
+    #[test]
+    fn deform_weights_must_be_empty_or_one_byte_per_vertex() {
+        let mut mesh = pack(&skinned(67, false));
+        mesh.deform_weights = vec![255; mesh.vertex_count as usize + 1];
+        assert!(matches!(
+            mesh.validate(),
+            Err(CookedMeshValidationError::DeformWeights { .. })
+        ));
+        assert!(CookedMesh::from_postcard(&mesh.to_postcard().expect("encode")).is_err());
+        mesh.deform_weights.pop();
+        assert!(mesh.validate().is_ok());
+        mesh.deform_weights.clear();
+        assert!(mesh.validate().is_ok());
+    }
+
+    /// One payload carries the second UV set, the deform weights and the curvatures together
+    /// (ADR-16983, ADR-16822): `stream_uv1` first, then `deform_weights`, `stream_curvature` last,
+    /// all read back by the file loader.
+    #[test]
+    fn uv1_deform_weights_and_curvatures_round_trip_together() {
+        let mut mesh = pack(&skinned(82, false));
+        let vc = mesh.vertex_count as usize;
+        let uv1: Vec<[f32; 2]> = (0..vc)
+            .map(|i| [i as f32 / vc as f32, 1.0 - i as f32 / vc as f32])
+            .collect();
+        mesh.stream_uv1 = crate::pack_uv1_f32(&uv1);
+        mesh.deform_weights = (0..vc).map(|i| [0u8, 128, 255][i % 3]).collect();
+        let curvatures: Vec<[f32; 2]> = (0..vc).map(|i| [i as f32, -0.5 * i as f32]).collect();
+        mesh.stream_curvature = crate::pack_curvatures_f32(&curvatures);
+        assert!(mesh.validate().is_ok());
+        let bytes = mesh.to_postcard().expect("encode");
+        assert_eq!(
+            CookedMesh::payload_version(&bytes).expect("version"),
+            crate::COOKED_MESH_FORMAT_VERSION
+        );
+        let mut tail = postcard::to_allocvec(&mesh.stream_uv1).expect("uv1 block");
+        tail.extend(postcard::to_allocvec(&mesh.deform_weights).expect("deform block"));
+        let mut plain = mesh.clone();
+        plain.stream_curvature.clear();
+        let plain_bytes = plain.to_postcard().expect("encode without curvatures");
+        assert!(
+            plain_bytes.ends_with(&tail),
+            "a payload without curvatures ends with the UV1 block and then the deform block"
+        );
+        tail.extend(postcard::to_allocvec(&mesh.stream_curvature).expect("curvature block"));
+        assert!(
+            bytes.ends_with(&tail),
+            "the payload ends with the UV1 block, the deform block and then the curvature block"
+        );
+        let decoded = CookedMesh::from_postcard(&bytes).expect("decode");
+        assert_eq!(decoded, mesh);
+        let loaded = crate::load_mesh_bytes(&mesh_file(&bytes)).expect("load");
+        assert_eq!(loaded.mesh.uv1, uv1);
+        assert_eq!(loaded.deform_weights, mesh.deform_weights);
+        assert_eq!(loaded.mesh.curvatures, curvatures);
+        // Without curvatures the other two blocks are unchanged.
+        let decoded = CookedMesh::from_postcard(&plain_bytes).expect("decode without curvatures");
+        assert_eq!(decoded, plain);
+        // The version 3 writer drops all three blocks, and the migrated file has them empty.
+        let v3 = CookedMesh::from_postcard(&mesh.to_postcard_v3().expect("v3 encode")).expect("v3 decode");
+        assert!(v3.stream_uv1.is_empty() && v3.deform_weights.is_empty() && v3.stream_curvature.is_empty());
+    }
+
+    #[test]
+    fn deform_weight_quantizes_and_counts() {
+        assert_eq!(deform_weight_to_unorm8(0.0), 0);
+        assert_eq!(deform_weight_to_unorm8(1.0), 255);
+        assert_eq!(deform_weight_to_unorm8(0.5), 128);
+        assert_eq!(deform_weight_to_unorm8(-3.0), 0);
+        assert_eq!(deform_weight_to_unorm8(7.0), 255);
+        assert_eq!(deform_weight_to_unorm8(f32::NAN), 0);
+        let mut counts = DeformWeightCounts::default();
+        for w in [0, 1, 254, 255, 255] {
+            counts.add(w);
+        }
+        assert_eq!(
+            counts,
+            DeformWeightCounts {
+                rigid: 1,
+                partial: 2,
+                free: 2
+            }
+        );
     }
 
     #[test]

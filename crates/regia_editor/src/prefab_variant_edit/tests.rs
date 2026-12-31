@@ -1007,3 +1007,77 @@ fn set_variant_override_via_targets_one_nested_copy_and_clears_only_it() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A path that is absolute once `assets/` is taken off does not leave the project.
+#[test]
+fn a_variant_path_with_a_doubled_slash_stays_in_the_project() {
+    let dir = project("variant-doubled-slash");
+    let mut app = app(&dir);
+    let world = app.world_mut();
+    write_lamp(&dir, 1.0);
+    let outside = regia_test_utils::unique_temp_dir("variant-doubled-slash-outside");
+    let target = outside.join("escaped.variant.ron");
+    let err = editor_create_prefab_variant(
+        world,
+        &json!({ "base": "assets/props/deep/lamp.prefab.ron", "path": format!("assets/{}", target.display()) }),
+    )
+    .expect_err("an absolute path");
+    assert_eq!(
+        err.data.as_ref().and_then(|d| d["reason"].as_str()),
+        Some("bad_path"),
+        "{err:?}"
+    );
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Undo and redo of a created variant and of a variant edit refuse when the file changed on disk
+/// since the step: it is not overwritten, and neither it nor its `.meta` is deleted.
+#[test]
+fn variant_history_never_overwrites_a_file_changed_on_disk() {
+    use crate::command::{UndoStack, redo_world, undo_world};
+    let dir = project("variant-history-changed");
+    let mut app = app(&dir);
+    let world = app.world_mut();
+    world.insert_resource(UndoStack::new());
+    let base = write_lamp(&dir, 1.0);
+    let variant = dir.join("assets/props/red.variant.ron");
+    let meta = regia_asset::meta_path_for(&variant);
+    create_prefab_variant(world, &base, &variant, None).expect("create");
+    let created = std::fs::read(&variant).expect("file");
+    let child = CHILD.parse().expect("guid");
+    set_variant_override(world, &variant, child, TAGS, ".", Some(r#"(["red"])"#)).expect("edit");
+    let edited = std::fs::read(&variant).expect("file");
+    let mut other = read_variant_file(&variant).expect("read");
+    other.base.overrides.clear();
+    let mut other = other.to_ron_string().expect("ron").into_bytes();
+    other.extend_from_slice(b"// from elsewhere");
+
+    std::fs::write(&variant, &other).expect("outside change");
+    assert!(!undo_world(world), "undo of the edit");
+    assert_eq!(std::fs::read(&variant).expect("file"), other);
+    std::fs::write(&variant, &edited).expect("back as it was");
+    assert!(undo_world(world));
+    assert_eq!(std::fs::read(&variant).expect("file"), created);
+
+    std::fs::write(&variant, &other).expect("outside change");
+    assert!(!redo_world(world), "redo of the edit");
+    assert!(!undo_world(world), "undo of the create deletes the file");
+    assert_eq!(std::fs::read(&variant).expect("file"), other);
+    assert!(meta.is_file());
+    std::fs::write(&variant, &created).expect("back as it was");
+    let id = std::fs::read(&meta).expect("meta");
+    assert!(undo_world(world));
+    assert!(!variant.exists() && !meta.exists());
+
+    std::fs::write(&variant, &other).expect("outside create");
+    assert!(!redo_world(world), "redo of the create");
+    assert_eq!(std::fs::read(&variant).expect("file"), other);
+    assert!(!meta.exists(), "a refused step leaves nothing behind");
+    std::fs::remove_file(&variant).expect("gone again");
+    assert!(redo_world(world));
+    assert_eq!(std::fs::read(&variant).expect("file"), created);
+    assert_eq!(std::fs::read(&meta).expect("meta"), id);
+    let _ = std::fs::remove_dir_all(&dir);
+}

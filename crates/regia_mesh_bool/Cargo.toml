@@ -1,0 +1,24 @@
+[package]
+name = "regia_mesh_bool"
+description = "Validated triangle mesh booleans with source provenance and seam edges"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+rayon = ["boolmesh/rayon", "dep:rayon"]
+
+[dependencies]
+boolmesh = { git = "https://github.com/komietty/boolmesh", rev = "0bb5567459b8f9e04fa7d06aa68a7c0506b78caf", default-features = false }
+tracing.workspace = true
+thiserror.workspace = true
+rayon = { version = "=1.12.0", optional = true }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

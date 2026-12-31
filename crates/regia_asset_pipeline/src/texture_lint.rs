@@ -734,7 +734,8 @@ fn parse_bmp(bytes: &[u8], file_len: u64) -> Parsed {
     let Some(height_bits) = claim_u32(bytes, 22) else {
         return Parsed::Unknown("the BMP height is missing");
     };
-    let height = height_bits & 0x7FFF_FFFF;
+    // A negative height marks rows stored from the top down.
+    let height = height_bits.cast_signed().unsigned_abs();
     if let Some(illegal) = illegal_edge(width, height) {
         return illegal;
     }
@@ -891,7 +892,7 @@ fn parse_dds_header(bytes: &[u8], file_len: u64) -> Parsed {
         return ready_unmeasured(width, height, levels, "the DDS pixel format is not measured");
     };
     let payload_short =
-        block_bytes > 0 && payload_short(width, height, levels, block_bytes, file_len, header_end);
+        block_bytes > 0 && payload_short(width, height, levels, [4, 4], block_bytes, file_len, header_end);
     Parsed::Ready(Info {
         width,
         height,
@@ -957,8 +958,16 @@ fn parse_ktx2(bytes: &[u8], file_len: u64) -> Parsed {
     let (srgb, block_bytes) = ktx_color(vk);
     let header_end =
         80_usize.saturating_add(usize::try_from(levels.saturating_mul(24)).unwrap_or(usize::MAX));
-    let payload_short =
-        block_bytes > 0 && payload_short(width, height, levels, block_bytes, file_len, header_end);
+    let payload_short = block_bytes > 0
+        && payload_short(
+            width,
+            height,
+            levels,
+            ktx_block_texels(vk),
+            block_bytes,
+            file_len,
+            header_end,
+        );
     Parsed::Ready(Info {
         width,
         height,
@@ -988,24 +997,31 @@ fn payload_short(
     width: u32,
     height: u32,
     levels: u32,
+    block_texels: [u32; 2],
     block_bytes: u32,
     file_len: u64,
     header_end: usize,
 ) -> bool {
-    let Some(payload) = block_payload(width, height, levels, block_bytes) else {
+    let Some(payload) = block_payload(width, height, levels, block_texels, block_bytes) else {
         return true;
     };
     let header = u64::try_from(header_end).unwrap_or(u64::MAX);
     file_len < header.saturating_add(payload)
 }
 
-fn block_payload(width: u32, height: u32, levels: u32, block_bytes: u32) -> Option<u64> {
+fn block_payload(
+    width: u32,
+    height: u32,
+    levels: u32,
+    block_texels: [u32; 2],
+    block_bytes: u32,
+) -> Option<u64> {
     let mut total = 0_u64;
     let mut x = width;
     let mut y = height;
     for _ in 0..levels.max(1) {
-        let blocks_x = u64::from(x.div_ceil(4));
-        let blocks_y = u64::from(y.div_ceil(4));
+        let blocks_x = u64::from(x.div_ceil(block_texels[0]));
+        let blocks_y = u64::from(y.div_ceil(block_texels[1]));
         let level = blocks_x
             .checked_mul(blocks_y)?
             .checked_mul(u64::from(block_bytes))?;
@@ -1014,6 +1030,33 @@ fn block_payload(width: u32, height: u32, levels: u32, block_bytes: u32) -> Opti
         y = (y / 2).max(1);
     }
     Some(total)
+}
+
+/// The texels one block of a `VkFormat` covers: the ASTC footprints (LDR formats 157 to 184 in
+/// UNORM and sRGB pairs, the HDR ones of `VK_EXT_texture_compression_astc_hdr` one each), else 4x4.
+fn ktx_block_texels(vk: u32) -> [u32; 2] {
+    const ASTC: [[u32; 2]; 14] = [
+        [4, 4],
+        [5, 4],
+        [5, 5],
+        [6, 5],
+        [6, 6],
+        [8, 5],
+        [8, 6],
+        [8, 8],
+        [10, 5],
+        [10, 6],
+        [10, 8],
+        [10, 10],
+        [12, 10],
+        [12, 12],
+    ];
+    let index = match vk {
+        157..=184 => (vk - 157) / 2,
+        1_000_066_000..=1_000_066_013 => vk - 1_000_066_000,
+        _ => 0,
+    };
+    ASTC.get(index as usize).copied().unwrap_or([4, 4])
 }
 
 fn dxgi_info(dxgi: u32) -> Option<(TextureFamily, Option<bool>, u32)> {

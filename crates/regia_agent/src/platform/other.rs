@@ -54,11 +54,16 @@ impl io::Write for LocalStream {
 }
 
 /// No local transport on this platform.
-pub(crate) fn start_with_policy(
+pub(crate) fn start_with_rules(
     _token: String,
     _dir: &Path,
     _board: Option<crate::render_out::RenderOutBoard>,
-    _allow_fast_quit: bool,
+    rules: crate::transport::ListenerRules,
 ) -> io::Result<Option<LocalServer>> {
+    tracing::trace!(
+        fast_quit = rules.allow_fast_quit,
+        assistant = rules.assistant,
+        "Local agent transport unavailable"
+    );
     Ok(None)
 }

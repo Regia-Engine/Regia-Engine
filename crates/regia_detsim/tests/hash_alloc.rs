@@ -226,3 +226,6 @@ fn the_counter_sees_a_planted_allocation() {
     assert_eq!(count, 1);
     assert_eq!(v.len(), 16);
 }
+
+#[path = "hash_alloc/resim.rs"]
+mod resim;

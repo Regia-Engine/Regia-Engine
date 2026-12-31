@@ -429,6 +429,20 @@ pub fn start_play_with(
             }
         };
         if let Some(device) = device.clone() {
+            if let Some(queue) = world
+                .get_resource::<regia_render::PipelineWarmQueue>()
+                .filter(|q| {
+                    q.is_started()
+                        && !q.is_shutting_down()
+                        && q.live_workers() > 0
+                        && q.device_id() == Some(device.device_id())
+                })
+                .cloned()
+            {
+                app.insert_resource(queue);
+            } else {
+                let _ = crate::play_warm::ensure_warm_queue(app.world_mut(), &device);
+            }
             app.insert_resource(device);
         }
         app.init_resource::<regia_render::ExtractedFrame>()
@@ -557,6 +571,7 @@ pub fn start_play_with(
     let xr_simulator = crate::xr_simulator::install(world, &mut app);
 
     app.finish_plugins();
+    crate::cloth_panel::install_garment_loader(app.world_mut());
     // One settled frame: propagation, pending prefabs, the level lifecycle.
     if let Err(caught) = catch_in_pie(|| app.update()) {
         tracing::error!(target: "regia_editor", "PIE first frame panicked: {}", caught.log_text());
@@ -580,6 +595,9 @@ pub fn start_play_with(
     if options.muted {
         crate::pie_controls::set_mute(app.world_mut(), true);
     }
+    // The 2D scene view keeps its edit center, zoom and selection for Stop (ADR-15329); this runs
+    // before the clear below so the saved selection is the edit one.
+    crate::mode2d::scene_view::save_for_play(world);
     // The edit selection references edit entities; the play world is a separate id space.
     if let Some(mut selection) = world.get_resource_mut::<Selection>() {
         selection.clear();
@@ -1065,6 +1083,20 @@ pub enum PieRequest {
     SetTimeScale(crate::pie_controls::TimeScale),
     /// Mute or unmute the running session's audio (ADR-7829).
     SetMute(bool),
+    /// Copy live-tuning pins that differ, and a tuned session patch, onto the edit world.
+    /// `file` is the patch path, not the pin file.
+    KeepLiveTuning {
+        /// Session patch path. `None` uses `config/kept_session.tune.ron` under the project.
+        file: Option<String>,
+    },
+    /// Write one snapped pin value into the play world.
+    /// `value` is `bool:true`, `bool:false`, or `num:<n>`.
+    SetLivePin {
+        /// Pin id.
+        id: String,
+        /// Wire form of the snapped value.
+        value: String,
+    },
 }
 
 /// What the last "keep simulation changes" did (`editor.play_state`'s `kept`).
@@ -1141,6 +1173,8 @@ pub struct LastPiePanic {
 /// Stops a session that panicked (`specs/19` § 7), keeping its panic and backtrace in
 /// [`LastPiePanic`] so the status still shows them. Both editor loops call this.
 pub fn stop_after_panic(world: &mut World, mut session: PieSession) {
+    // A panic stop discards unsaved play-pin changes. The edit world is left as it was.
+    crate::tune_pins::abandon_play_tuning(world);
     if let Some(message) = session.panic.clone() {
         world.insert_resource(LastPiePanic {
             message,
@@ -1154,6 +1188,7 @@ pub fn stop_after_panic(world: &mut World, mut session: PieSession) {
 
 /// Mirrors `session` into the world's [`PieStatus`] so panels and agents see it.
 pub fn sync_status(world: &mut World, session: Option<&PieSession>) {
+    crate::mode2d::scene_view::sync_play(world, session.map(|s| s.app.world()));
     let status = match session {
         Some(session) => PieStatus {
             mode: Some(session.mode),
@@ -1234,7 +1269,12 @@ pub fn apply_request(
             if crate::play_target::hold_for_default(world, options) {
                 return "pick a default level to play".to_string();
             }
+            if let Some(held) = crate::write_check::hold_for_play_check(world, options) {
+                return held;
+            }
             if let Some(mut old) = session.take() {
+                // Play again discards an open offer and any play-pin dots.
+                crate::tune_pins::abandon_play_tuning(world);
                 crate::pie_worlds::end_before_restart(world);
                 crate::physics_recorder_panel::harvest_play_recorder(world, old.app.world_mut());
                 crate::play_cameras::note_play_ended(world, old.app.world());
@@ -1274,16 +1314,7 @@ pub fn apply_request(
             }
             _ => "play is not paused".to_string(),
         },
-        PieRequest::Stop => match session.take() {
-            Some(mut old) => {
-                let frames = old.frames;
-                crate::physics_recorder_panel::harvest_play_recorder(world, old.app.world_mut());
-                crate::play_cameras::note_play_ended(world, old.app.world());
-                stop_play(old);
-                format!("⏹ play stopped ({frames} frames)")
-            }
-            None => "play is not running".to_string(),
-        },
+        PieRequest::Stop => apply_stop(world, session),
         PieRequest::Step(frames) => match session.as_mut() {
             Some(sess) if sess.mode != PlayMode::Paused => {
                 "play is not paused; pause it before stepping".to_string()
@@ -1313,6 +1344,8 @@ pub fn apply_request(
             }
             None => "play is not running".to_string(),
         },
+        PieRequest::KeepLiveTuning { file } => apply_keep_tuning(world, session, file.as_deref()),
+        PieRequest::SetLivePin { id, value } => apply_set_live_pin(world, session, &id, &value),
         PieRequest::KeepSimulationChanges(guids) => {
             let Some(sess) = session.as_mut() else {
                 world.insert_resource(LastKeep::Refused(crate::pie_keep::KeepError {
@@ -1338,6 +1371,75 @@ pub fn apply_request(
                 }
             }
         }
+    }
+}
+
+/// The first Stop with tuning changes leaves play running and opens the dock.
+/// A second Stop, or a Stop with nothing changed, ends the session.
+fn apply_stop(world: &mut World, session: &mut Option<PieSession>) -> String {
+    let (changed, offered) = match session.as_ref() {
+        Some(sess) => (
+            crate::tune_pins::change_count(world, sess.app.world()),
+            world.get_resource::<crate::tune_pins::TuneStopOffer>().is_some(),
+        ),
+        None => {
+            world.remove_resource::<crate::tune_pins::TuneStopOffer>();
+            return "play is not running".to_string();
+        }
+    };
+    match crate::tune_pins::stop_decision(offered, changed) {
+        crate::tune_pins::StopDecision::Offer => {
+            world.insert_resource(crate::tune_pins::TuneStopOffer { changed });
+            crate::tune_pins::open_offer(world, changed);
+            "tuning changes are still in play".to_string()
+        }
+        crate::tune_pins::StopDecision::Discard | crate::tune_pins::StopDecision::Stop => {
+            finish_stop(world, session)
+        }
+    }
+}
+
+/// Ends the session. Play-pin dots are cleared and nothing is written back.
+fn finish_stop(world: &mut World, session: &mut Option<PieSession>) -> String {
+    world.remove_resource::<crate::tune_pins::TuneStopOffer>();
+    crate::tune_pins::clear_play_overrides(world);
+    let Some(mut old) = session.take() else {
+        return "play is not running".to_string();
+    };
+    let frames = old.frames;
+    crate::physics_recorder_panel::harvest_play_recorder(world, old.app.world_mut());
+    crate::play_cameras::note_play_ended(world, old.app.world());
+    stop_play(old);
+    format!("⏹ play stopped ({frames} frames)")
+}
+
+/// Copies differing pins onto the edit world, then stops. Nothing to copy leaves play running.
+fn apply_keep_tuning(world: &mut World, session: &mut Option<PieSession>, file: Option<&str>) -> String {
+    let played = session
+        .as_ref()
+        .map(|sess| crate::tune_pins::keep_play_changes(world, sess.app.world(), file));
+    match played {
+        None => "play is not running".to_string(),
+        Some(Ok(0)) => {
+            world.remove_resource::<crate::tune_pins::TuneStopOffer>();
+            "nothing to keep".to_string()
+        }
+        Some(Ok(count)) => {
+            let stopped = finish_stop(world, session);
+            format!("kept {count} tuning change(s); {stopped}")
+        }
+        Some(Err(err)) => err.message,
+    }
+}
+
+/// Writes one queued pin value into the play world. The edit baseline stays put.
+fn apply_set_live_pin(world: &mut World, session: &mut Option<PieSession>, id: &str, value: &str) -> String {
+    let Some(sess) = session.as_mut() else {
+        return "play is not running".to_string();
+    };
+    match crate::tune_pins::apply_play_set(world, sess.app.world_mut(), id, value) {
+        Ok(()) => "pin set in play".to_string(),
+        Err(err) => err.message,
     }
 }
 
@@ -1602,6 +1704,17 @@ mod tests {
     /// An edit world with a level that binds `night` (initial `Absent`) and one member in it,
     /// shown in the edit world as an editor would.
     fn app_with_layers() -> App {
+        let mut app = before_layer_update(LayerState::Absent);
+        app.update();
+        app.world_mut()
+            .resource_mut::<LayerTable>()
+            .request("night", LayerState::Live, false, Side::Local)
+            .expect("night");
+        app.update();
+        app
+    }
+
+    fn before_layer_update(initial: LayerState) -> App {
         let mut app = App::new();
         app.add_plugins(regia_scene::ScenePlugin);
         let level_text = r#"
@@ -1629,15 +1742,10 @@ mod tests {
         )
         "#;
         let id = LevelId(regia_core::id::Guid::from_u128(0x1e));
-        let level = Level::from_ron_str(id, level_text).expect("parse");
+        let text = level_text.replace("initial: Absent", &format!("initial: {initial:?}"));
+        let level = Level::from_ron_str(id, &text).expect("parse");
         app.world_mut().resource_mut::<LevelLibrary>().insert(level);
         open_level(app.world_mut(), id, LoadMode::Replace).expect("open");
-        app.update();
-        app.world_mut()
-            .resource_mut::<LayerTable>()
-            .request("night", LayerState::Live, false, Side::Local)
-            .expect("night");
-        app.update();
         app
     }
 
@@ -1647,6 +1755,188 @@ mod tests {
             .iter(world)
             .find(|(name, _)| name.as_str() == "Lamp")
             .map(|(_, parked)| parked.is_some())
+    }
+
+    #[test]
+    fn unloading_during_preview_saves_the_authored_pose() {
+        use regia_framework::sequencer::{SequencePlayer, edit::tracks};
+        use serde_json::json;
+
+        fn call(world: &mut World, method: &str, params: serde_json::Value) {
+            let (_, handler) = crate::seq_tracks::methods()
+                .into_iter()
+                .find(|(schema, _)| schema.name == method)
+                .expect("registered");
+            handler(world, &params).expect(method);
+        }
+
+        let mut app = before_layer_update(LayerState::Absent);
+        let world = app.world_mut();
+        world.insert_resource(UnknownTypePolicyOption::Preserve);
+        world.init_resource::<crate::command::UndoStack>();
+        let id = world.resource::<LevelManager>().current().expect("level");
+        let lamp = world
+            .query::<(Entity, &Name)>()
+            .iter(world)
+            .find(|(_, name)| name.as_str() == "Lamp")
+            .expect("lamp")
+            .0;
+        world.spawn(SequencePlayer::new(
+            tracks::new_sequence("pose", 2.0, 30.0).expect("sequence"),
+        ));
+        call(
+            world,
+            "editor.seq_binding_edit",
+            json!({"op": "add", "binding": "lamp", "entity": lamp.to_bits()}),
+        );
+        call(
+            world,
+            "editor.seq_track_edit",
+            json!({"op": "add", "kind": "transform", "name": "move", "binding": "lamp",
+            "property": "transform.position", "value": [3.0, 0.0, 0.0]}),
+        );
+        call(world, "editor.seq_preview", json!({"on": true, "time": 1.0}));
+        assert_eq!(world.get::<Transform>(lamp).expect("posed").translation.x, 3.0);
+        regia_scene::layers::apply_layer_switches(world);
+        call(world, "editor.seq_preview", json!({"on": false}));
+        let path = std::env::temp_dir().join(format!("{}.level.ron", regia_core::id::Guid::new_random()));
+        let open = crate::level_io::OpenLevel { id, path: None };
+        crate::level_io::save_level_file(world, &open, &path).expect("save");
+        let mut reopened = App::new();
+        reopened.add_plugins(regia_scene::ScenePlugin);
+        crate::level_io::open_level_file(reopened.world_mut(), &path).expect("reopen");
+        std::fs::remove_file(path).expect("cleanup");
+        reopened.update();
+        reopened
+            .world_mut()
+            .resource_mut::<LayerTable>()
+            .request("night", LayerState::Live, false, Side::Local)
+            .expect("show");
+        reopened.update();
+        let world = reopened.world_mut();
+        let (_, pose) = world
+            .query::<(&Name, &Transform)>()
+            .iter(world)
+            .find(|(name, _)| name.as_str() == "Lamp")
+            .expect("restored lamp");
+        assert_eq!(pose.translation.x, 0.0);
+    }
+
+    #[test]
+    fn unloading_preserves_editor_only_exclusions_for_save_and_recovery() {
+        use regia_scene::prelude::{EntityGuid, LevelMember, SceneFile};
+
+        let mut app = before_layer_update(LayerState::Absent);
+        let world = app.world_mut();
+        world.insert_resource(UnknownTypePolicyOption::Preserve);
+        let id = world.resource::<LevelManager>().current().expect("level");
+        let lamp = world
+            .query::<(Entity, &Name)>()
+            .iter(world)
+            .find(|(_, name)| name.as_str() == "Lamp")
+            .expect("lamp")
+            .0;
+        let member = LevelMember::from_level(id);
+        let helper = world
+            .spawn((
+                ChildOf(lamp),
+                member,
+                EntityGuid::new_random(),
+                crate::editor_only::EditorOnly,
+            ))
+            .id();
+        world.spawn((ChildOf(helper), member, EntityGuid::new_random()));
+        regia_scene::layers::apply_layer_switches(world);
+
+        let dir = regia_test_utils::unique_temp_dir("layer-exclusions");
+        let path = dir.join("scene.level.ron");
+        let open = crate::level_io::OpenLevel { id, path: None };
+        crate::level_io::save_level_file(world, &open, &path).expect("save");
+        let recovery = crate::autosave::write_autosave(world, &open, &dir).expect("autosave");
+        for file in [path, recovery] {
+            let saved =
+                SceneFile::from_ron_str(&std::fs::read_to_string(file).expect("read")).expect("parse");
+            assert_eq!(saved.entities.len(), 2);
+            assert!(saved.entities.iter().any(|e| e.name.as_deref() == Some("Lamp")));
+        }
+        assert!(world.get::<LayerParked>(lamp).is_some());
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn save_and_play_keep_unloaded_and_hidden_layer_subtrees() {
+        use regia_scene::components::{EntityGuid, Visibility};
+        use regia_scene::level::LevelMember;
+
+        fn check_live(app: &mut App, lamp: EntityGuid, child: EntityGuid) {
+            app.world_mut()
+                .resource_mut::<LayerTable>()
+                .request("night", LayerState::Live, false, Side::Local)
+                .expect("show layer");
+            app.update();
+            let world = app.world_mut();
+            let mut query = world.query::<(Entity, &EntityGuid)>();
+            let mut find = |id| {
+                let matches: Vec<_> = query
+                    .iter(world)
+                    .filter(|(_, g)| **g == id)
+                    .map(|(e, _)| e)
+                    .collect();
+                assert_eq!(matches.len(), 1, "{id:?}");
+                matches[0]
+            };
+            let (root, part) = (find(lamp), find(child));
+            assert_eq!(world.get::<ChildOf>(part).map(ChildOf::parent), Some(root));
+            assert_eq!(world.get::<Visibility>(root), Some(&Visibility::Visible));
+            assert_eq!(world.get::<Visibility>(part), Some(&Visibility::Inherited));
+            assert_eq!(world.get::<Transform>(root).expect("lamp").translation.x, 17.0);
+            assert_eq!(world.get::<Transform>(part).expect("child").translation.y, 42.0);
+        }
+
+        for state in [LayerState::Absent, LayerState::Parked] {
+            let mut app = before_layer_update(state);
+            let world = app.world_mut();
+            world.insert_resource(UnknownTypePolicyOption::Preserve);
+            let id = world.resource::<LevelManager>().current().expect("level");
+            let (root, lamp) = world
+                .query::<(Entity, &Name, &EntityGuid)>()
+                .iter(world)
+                .find(|(_, name, _)| name.as_str() == "Lamp")
+                .map(|(e, _, guid)| (e, *guid))
+                .expect("lamp");
+            world.entity_mut(root).insert(Visibility::Visible);
+            world.get_mut::<Transform>(root).expect("transform").translation.x = 17.0;
+            let child = EntityGuid(regia_core::id::Guid::from_u128(0x42));
+            let mut transform = Transform::default();
+            transform.translation.y = 42.0;
+            world.spawn((
+                child,
+                ChildOf(root),
+                LevelMember::from_level(id),
+                transform,
+                Visibility::Inherited,
+            ));
+            app.update();
+            assert_eq!(
+                lamp_state(app.world_mut()),
+                (state == LayerState::Parked).then_some(true)
+            );
+
+            let path = std::env::temp_dir().join(format!("{}.level.ron", regia_core::id::Guid::new_random()));
+            let open = crate::level_io::OpenLevel { id, path: None };
+            crate::level_io::save_level_file(app.world_mut(), &open, &path).expect("save");
+            let mut reopened = App::new();
+            reopened.add_plugins(regia_scene::ScenePlugin);
+            crate::level_io::open_level_file(reopened.world_mut(), &path).expect("reopen");
+            std::fs::remove_file(path).expect("remove level");
+            reopened.update();
+            check_live(&mut reopened, lamp, child);
+
+            let mut play = start_play(app.world_mut(), None).expect("play");
+            check_live(&mut play.app, lamp, child);
+            stop_play(play);
+            check_live(&mut app, lamp, child);
+        }
     }
 
     #[test]

@@ -34,6 +34,13 @@ thread_local! {
     /// used to read and parse the file about twice per source; the `(len, mtime)` stat stamp
     /// skips the read and the parse while the file is untouched and its stamp trusted, see
     /// [`RulesStamp`].
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RULES_FILE_CACHE: RefCell<Option<CachedRulesFile>> = const { RefCell::new(None) };
 }
 
@@ -157,6 +164,13 @@ pub(crate) mod test_seam {
     use std::cell::{Cell, RefCell};
 
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static READS: Cell<u64> = const { Cell::new(0) };
         static AFTER_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
@@ -219,6 +233,8 @@ pub fn known_fields(importer: &str) -> Option<&'static [&'static str]> {
         "orm_channel_order",
         "alpha_cutoff",
         "heightfield",
+        // Rate-distortion pass of the desktop BC7 cook (ADR-16305).
+        "bc7_rdo",
     ];
     const GLTF: &[&str] = &[
         "generate_lods",
@@ -240,6 +256,12 @@ pub fn known_fields(importer: &str) -> Option<&'static [&'static str]> {
         // Per-mesh skip and per-material binding (ADR-8376).
         "meshes",
         "materials",
+        // Per-vertex principal-frame curvature (ADR-16822).
+        "compute_curvature",
+        // Static attachment points (ADR-16599).
+        "attach_points",
+        // The skeletons' bone naming convention (ADR-16886).
+        "bone_naming",
     ];
     const FBX: &[&str] = &[
         "scale",
@@ -449,6 +471,13 @@ pub fn resolve_for_cook<'a>(
 
 thread_local! {
     /// The project of the cook running on this thread ([`with_cook_project`]).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COOK_PROJECT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
@@ -580,7 +609,16 @@ fn value_problem(importer: &str, settings: &str) -> Option<String> {
         },
         _ => return None,
     };
-    parsed.err()
+    // Converted sources take the glTF importer's `bone_naming` too.
+    let naming = || match importer {
+        "gltf" | "fbx" | "obj" => {
+            crate::gltf_settings::GltfImporterSettings::try_from_meta_string(Some(settings))
+                .ok()?
+                .bone_naming_problem()
+        }
+        _ => None,
+    };
+    parsed.err().or_else(naming)
 }
 
 /// The report of `check_project`.

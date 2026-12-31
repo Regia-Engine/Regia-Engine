@@ -190,6 +190,59 @@ impl WebChunkIndex {
             .map(|(i, c)| (self.chunk_file_name(u32::try_from(i).unwrap_or(u32::MAX)), c))
             .collect())
     }
+
+    /// Joins the chunks of the pack, in order, back into the cooked file and checks its length and
+    /// whole-file BLAKE3: the inverse of [`Self::split_chunk_files`].
+    ///
+    /// # Errors
+    ///
+    /// [`WebAssetError::SizeMismatch`] or [`WebAssetError::HashMismatch`] naming the first bad chunk;
+    /// [`WebAssetError::PlanInvalid`] for a wrong number of chunks, or when every chunk matches and
+    /// the whole file does not (the index disagrees with itself).
+    pub fn join_chunks<'a>(
+        &self,
+        chunks: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Vec<u8>, WebAssetError> {
+        // `size` comes from a file: no allocation is sized by it before the chunks back it.
+        let mut out = Vec::new();
+        let mut count = 0u32;
+        for chunk in chunks {
+            let Some(expected) = self.chunk_range(count).map(|r| r.end - r.start) else {
+                return Err(invalid(format!(
+                    "{}: more than {} chunks",
+                    self.file,
+                    self.chunk_count()
+                )));
+            };
+            if chunk.len() as u64 != expected {
+                return Err(WebAssetError::SizeMismatch {
+                    file: self.file.clone(),
+                    chunk: count,
+                    expected,
+                    got: chunk.len() as u64,
+                });
+            }
+            out.extend_from_slice(chunk);
+            count += 1;
+        }
+        if count != self.chunk_count() {
+            return Err(invalid(format!(
+                "{}: {count} of {} chunks",
+                self.file,
+                self.chunk_count()
+            )));
+        }
+        if blake3::hash(&out).to_hex().as_str() != self.hash {
+            for (i, chunk) in out.chunks(self.chunk_size as usize).enumerate() {
+                self.verify_chunk(u32::try_from(i).unwrap_or(u32::MAX), chunk)?;
+            }
+            return Err(invalid(format!(
+                "{}: the chunks match and the whole file's hash does not",
+                self.file
+            )));
+        }
+        Ok(out)
+    }
 }
 
 fn invalid(msg: String) -> WebAssetError {
@@ -250,6 +303,53 @@ mod tests {
             idx.verify_chunk(i, &bytes[r.start as usize..r.end as usize])
                 .expect("valid test input");
         }
+    }
+
+    #[test]
+    fn chunk_files_join_back_into_the_cooked_file() {
+        for len in [0, 1, 4096, 10_000] {
+            let bytes = pack(len);
+            let idx = WebChunkIndex::build("base.fpak", &bytes, 4096).expect("valid test input");
+            let files = idx.split_chunk_files(&bytes).expect("the indexed bytes");
+            let joined = idx.join_chunks(files.into_iter().map(|(_, chunk)| chunk));
+            assert_eq!(joined.expect("every chunk is there"), bytes, "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn a_join_of_wrong_chunks_is_refused() {
+        let bytes = pack(10_000);
+        let idx = WebChunkIndex::build("base.fpak", &bytes, 4096).expect("valid test input");
+        let good: Vec<&[u8]> = bytes.chunks(4096).collect();
+        let refused = |chunks: &[&[u8]]| {
+            idx.join_chunks(chunks.iter().copied())
+                .expect_err("the input is refused")
+        };
+        let mut damaged = good[1].to_vec();
+        damaged[99] ^= 1;
+        assert_eq!(
+            refused(&[good[0], &damaged, good[2]]),
+            WebAssetError::HashMismatch {
+                file: "base.fpak".to_owned(),
+                chunk: 1
+            }
+        );
+        // Two chunks of the same length in the wrong order.
+        assert_eq!(
+            refused(&[good[1], good[0], good[2]]).code(),
+            "web_chunk_hash_mismatch"
+        );
+        assert_eq!(refused(&[good[0], good[2]]).code(), "web_chunk_size_mismatch");
+        assert_eq!(refused(&good[..2]).code(), "web_plan_invalid");
+        assert_eq!(
+            refused(&[good[0], good[1], good[2], good[2]]).code(),
+            "web_plan_invalid"
+        );
+        // Every chunk hash matches and the recorded whole-file hash does not.
+        let mut wrong = idx.clone();
+        wrong.hash = blake3::hash(b"another file").to_hex().to_string();
+        let error = wrong.join_chunks(good).expect_err("the input is refused");
+        assert_eq!(error.code(), "web_plan_invalid");
     }
 
     #[test]

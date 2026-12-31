@@ -60,7 +60,8 @@ JSON object. `--classify` reads strace text instead (`--trace`, `--root`,
 
 Two command exits are not agent codes: `parity_script_missing` when `--script`
 is not a file, and `parity_run_failed` when a child exits non-zero. Both use
-process exit 2. Exit 1 is a missing dev open. Exit 0 is a clean gate.
+process exit 2, as does a `--report-json` or `--report-md` file that cannot be written. Exit 1 is a
+missing dev open. Exit 0 is a clean gate.
 
 The original trace mode remains available. The proof modes below capture and compare stills.
 

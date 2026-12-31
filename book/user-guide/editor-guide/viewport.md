@@ -36,6 +36,7 @@ user shortcut bound to the same command (Preferences ▸ Keymap) replaces the bu
 | Select descendants | **Edit ▸ Select ▸ Select descendants** (palette: `selection.descendants`) | `editor.select_descendants` |
 | Lasso select | Hold L while left-dragging (or run **Lasso select** from the palette to make every drag a lasso); same modifiers as the box | `editor.lasso_select` |
 | Select similar | **Edit ▸ Select ▸ All of the same kind / with the same components / using the same asset / in the same layer**, or the Outliner row menu's **Select similar** | `editor.select_similar` |
+| Grow select | Toolbar ▸ **Grow select**, then click a terrain cell, an instance, a grid block or a splat: the selection grows over connected neighbors until a rule in the window stops it. Drag to move, rotate or scale the group; Escape cancels ([Grow region select](../../agents/grow-region-select.md)) | `editor.select_grow`, `editor.grow_transform` |
 | Pick from overlapping objects | Alt+click lists everything under the cursor, nearest first; Up / Down / Enter pick, Escape closes (palette: **List the objects under the cursor**) | `editor.pick_stack` |
 | Select a group by clicking a part | Outliner row menu ▸ **Selection root**; Ctrl+click still picks the part | `editor.selection_root` |
 | Hover highlight | Rest the pointer on an entity: a thin outline shows what a click selects | none (pointer only) |

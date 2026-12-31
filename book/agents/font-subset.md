@@ -93,11 +93,36 @@ which gives the same bytes the cook reported.
 
 ```
 regia assets font-subset <font> [--project DIR] [--locales fr,de] [--chars TEXT] [--out FILE] [--json]
+regia assets font-subset <font> --codepoints LIST [--out FILE] [--json]
 ```
 
 Reports what subsetting one font would do, without cooking; `--out` writes the subset, and nothing is written without
 it. `--locales` replaces the font's `.meta` choice and `--chars` adds characters. A file that does not read fails with
 its code: `font_subset_not_a_font`, `font_subset_truncated`, `font_subset_malformed` or `font_subset_too_complex`.
+
+### A subset for a list of characters
+
+`--codepoints` makes a subset for exactly the characters you list, for example a numeral face for a scoreboard or the
+kanji of one title (ADR-16755):
+
+```
+regia assets font-subset assets/fonts/ui.ttf --codepoints "U+30-39, 3A, 20AC" --out assets/fonts/score.ttf
+```
+
+The list holds **hexadecimal** code points (`4E00`, `U+4E00` or `0x4E00`) and inclusive ranges (`U+4E00-4E10`),
+separated by commas or spaces, at most 65,536 characters. A list that does not parse fails with
+`font_subset_bad_codepoints` and names the item. The project's locales and the font's `.meta` are not read, and no
+ASCII or punctuation is added, so `--codepoints` does not go with `--project`, `--locales` or `--chars`.
+
+What the listed characters need comes with them: glyph 0, the ligatures between them, the parts of composite glyphs,
+and the accented letters they can spell (a list with `e` and U+0301 keeps the glyph of `é`, because the shaper draws
+that pair with it). Listed characters the font lacks are in `missing`, under `codepoints`.
+
+Two things to know about the file it writes:
+
+- Every other character still maps to an empty glyph, as [above](#the-one-thing-to-watch). Use the subset as a family
+  of its own for the text you made it for, not as a member of a fallback chain.
+- Under `assets/` the cook subsets it again, to your locales. Give it `subset: off` in its `.meta`.
 
 ## Agent: `assets.font_subset`
 
@@ -117,6 +142,24 @@ chain may draw it; `localization.glyph_coverage` answers for the whole chain.
 Errors: `font_subset_bad_param` (`font` is not a non-empty string), `font_subset_no_report` (no cook yet),
 `font_subset_unknown_font` (the last cook has no such font), `font_subset_bad_report` (the report does not read or is
 from a newer build), `F0016` (no asset server).
+
+## Agent: `editor.font_subset`
+
+`{ font, codepoints, out?, overwrite? }`, permission `assets`. The same subset as `--codepoints`, for a font of the open
+project. Without `out` it only reports. The source font is never written.
+
+```json
+{ "method": "editor.font_subset", "params": { "font": "assets/fonts/ui.ttf", "codepoints": "U+30-39, 20AC", "out": "assets/fonts/score.ttf" } }
+```
+
+Returns `font` (one row as in `assets.font_subset`, with `mode` `codepoints` and the unmapped characters in
+`missing.codepoints`), `written` (the `out` path, or null) and `warnings`. A font that ships whole is copied whole, with
+its code. The write is not an undo step: the same call makes the file again.
+
+Errors (`data.reason`): `font_subset_bad_codepoints`, `font_subset_bad_path` (`out` has no font extension, is a folder
+or is the source font), `font_subset_exists` (pass `overwrite: true`), `font_subset_read_failed`,
+`font_subset_write_failed`, `font_subset_no_project`, and the unreadable-font codes of the CLI. A path outside the
+project is `path_outside_project`, and a missing font is `F0003`.
 
 ## Fuzzing
 

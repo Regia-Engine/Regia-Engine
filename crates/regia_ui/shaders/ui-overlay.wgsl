@@ -246,13 +246,20 @@ fn finish(c: vec4<f32>, frag: vec2<f32>, dithered: bool) -> vec4<f32> {
     return encode_output(out);
 }
 
+/// The atlas page of a glyph quad. `floor` is needed: an array layer goes to the sampler as a float,
+/// and NVIDIA's compiler for GTX 10 cards (driver 580) drops the truncation of `u32(x + 0.5)` before
+/// it, so page 1 became 1.5 and sampled page 2.
+fn atlas_layer(in: VertexOut) -> u32 {
+    return u32(floor(in.params.y + 0.5));
+}
+
 /// Text effect layer (kind 7, ADR-2045): the glyph's atlas coverage dilated (outline) or
 /// blurred (shadow). `radii` is the glyph's own uv rect (taps outside it read 0, so atlas
 /// neighbors never bleed in), `borders.x` the outline width and `borders.y` the blur, in px.
 /// The quad is the glyph grown by the reach on each side, so `in.uv` walks texel centers 1:1.
 /// Mirrors `regia_ui::text_effects::effect_coverage`.
 fn glyph_effect(in: VertexOut) -> vec4<f32> {
-    let layer = u32(in.params.y + 0.5);
+    let layer = atlas_layer(in);
     let texel = 1.0 / vec2<f32>(textureDimensions(mono_atlas).xy);
     let width = in.borders.x;
     let blur = in.borders.y;
@@ -367,8 +374,9 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
 
     if (kind == 12u) {
         // Group layer composite (ADR-2866): the layer's texels 1:1 from the quad's top-left
-        // (whole-pixel origin), premultiplied linear, times the group opacity.
-        let dims = vec2<f32>(textureDimensions(image_tex));
+        // (whole-pixel origin), premultiplied linear, times the group opacity. `params.y` is the
+        // px per texel of a layer reduced to fit the texture limit (ADR-16019), else 1.
+        let dims = vec2<f32>(textureDimensions(image_tex)) * max(in.params.y, 1.0);
         let t = textureSampleLevel(image_tex, image_sampler, in.local / dims, 0.0);
         return finish(t * in.color.a, in.position.xy, false);
     }
@@ -376,7 +384,7 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
         // Group layer mask (ADR-2866), drawn destination-in: the layer keeps `m` of itself.
         // `borders` = masked rect (x0, y0, x1, y1), `color2` = placed image rect, both layer
         // space; flags 1 image, 2 tile, 4 rounded.
-        let flags = u32(in.params.y + 0.5);
+        let flags = atlas_layer(in);
         var m = 1.0;
         let lo = in.borders.xy;
         let hi = in.borders.zw;
@@ -404,7 +412,7 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     if (kind == 1u) {
-        let a = textureSampleLevel(mono_atlas, mono_sampler, in.uv, u32(in.params.y + 0.5), 0.0).r;
+        let a = textureSampleLevel(mono_atlas, mono_sampler, in.uv, atlas_layer(in), 0.0).r;
         let alpha = a * in.color.a;
         return finish(vec4<f32>(in.color.rgb * alpha, alpha), in.position.xy, false);
     }
@@ -412,7 +420,7 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
         // Distance-field glyph: the field's 0.5 level is the edge; `borders.x` screen px per
         // reference px, `borders.y` the encoded spread (reference px). Mirrors
         // `regia_ui::sdf_text::sdf_coverage`.
-        let v = textureSampleLevel(mono_atlas, mono_sampler, in.uv, u32(in.params.y + 0.5), 0.0).r;
+        let v = textureSampleLevel(mono_atlas, mono_sampler, in.uv, atlas_layer(in), 0.0).r;
         let d = (v - 0.5) * 2.0 * in.borders.y * in.borders.x;
         let alpha = clamp(d + 0.5, 0.0, 1.0) * in.color.a;
         return finish(vec4<f32>(in.color.rgb * alpha, alpha), in.position.xy, false);
@@ -429,7 +437,7 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     }
     if (kind == 2u) {
         // Colour glyph (emoji): premultiplied bitmap, instance alpha.
-        let t = textureSampleLevel(color_atlas, color_sampler, in.uv, u32(in.params.y + 0.5), 0.0);
+        let t = textureSampleLevel(color_atlas, color_sampler, in.uv, atlas_layer(in), 0.0);
         return finish(t * in.color.a, in.position.xy, false);
     }
     if (kind == 3u) {

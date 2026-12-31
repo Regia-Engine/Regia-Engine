@@ -27,7 +27,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 
 use naga_oil::compose::ShaderDefValue;
@@ -113,6 +113,12 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         &mut out,
         "outdoor_sky.wgsl",
         include_str!("../shaders/outdoor_sky.wgsl"),
+        HashMap::new(),
+    );
+    push(
+        &mut out,
+        "aurora.wgsl",
+        include_str!("../shaders/aurora.wgsl"),
         HashMap::new(),
     );
     push(
@@ -276,6 +282,43 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
             ("skip_srgb_encode", true),
         ]),
     );
+    // Runtime weathering and the material bent normal (`frame/weathering_gpu.rs`, ADR-16670), both
+    // encodings.
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("WEATHERING", true), ("ALPHA_TEST", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("WEATHERING", true),
+            ("ALPHA_TEST", true),
+            ("skip_srgb_encode", true),
+        ]),
+    );
+    // Detail maps on the second UV set (`frame/detail_uv1.rs`, ADR-16444), both encodings, with
+    // and without the traced sun's bindings.
+    for encode in [&[][..], &[("skip_srgb_encode", true)][..]] {
+        let mut set = defs(&[("DETAIL_UV1", true), ("ALPHA_TEST", true)]);
+        set.extend(defs(encode));
+        push(
+            &mut out,
+            "lab_forward.wgsl",
+            include_str!("../shaders/lab_forward.wgsl"),
+            set.clone(),
+        );
+        crate::hwrt::SunShadowVariant::RayQuery.add_forward_defs(&mut set);
+        push(
+            &mut out,
+            "lab_forward.wgsl",
+            include_str!("../shaders/lab_forward.wgsl"),
+            set,
+        );
+    }
     // The film on masked instances and lightmap receivers (`frame/thin_film_gpu/variants.rs`,
     // ADR-2732), both encodings, with and without the traced sun's bindings.
     for feature in ["MASK_DECALS", "LIGHTMAP"] {
@@ -454,6 +497,19 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         include_str!("../shaders/translucent_shadow.wgsl"),
         defs(&[("GLASS", true)]),
     );
+    // The same casters with the caustic pass's entries (`frame/glass_caustics.rs`).
+    push(
+        &mut out,
+        "translucent_shadow.wgsl",
+        include_str!("../shaders/translucent_shadow.wgsl"),
+        defs(&[("CAUSTIC_SURFACE", true)]),
+    );
+    push(
+        &mut out,
+        "translucent_shadow.wgsl",
+        include_str!("../shaders/translucent_shadow.wgsl"),
+        defs(&[("GLASS", true), ("CAUSTIC_SURFACE", true)]),
+    );
     // Stochastic SSR and its single-pass depth pyramid (both reductions, both sources).
     for (min, from_depth) in [(false, false), (false, true), (true, false), (true, true)] {
         push(
@@ -487,6 +543,10 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         (
             "sssr_composite.wgsl",
             include_str!("../shaders/sssr_composite.wgsl"),
+        ),
+        (
+            "planar_mirror.wgsl",
+            include_str!("../shaders/planar_mirror.wgsl"),
         ),
         ("sssr_probe.wgsl", include_str!("../shaders/sssr_probe.wgsl")),
     ] {
@@ -539,9 +599,16 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
             include_str!("../shaders/depth_resolve.wgsl"),
         ),
         ("post.wgsl", include_str!("../shaders/post.wgsl")),
+        // Half-resolution guided local tone (ADR-15276).
+        ("local_tone.wgsl", include_str!("../shaders/local_tone.wgsl")),
         ("sgsr.wgsl", include_str!("../shaders/sgsr.wgsl")),
         ("smaa.wgsl", include_str!("../shaders/smaa.wgsl")),
         ("motion_blur.wgsl", include_str!("../shaders/motion_blur.wgsl")),
+        ("mesh_blend.wgsl", include_str!("../shaders/mesh_blend.wgsl")),
+        (
+            "glass_caustics.wgsl",
+            include_str!("../shaders/glass_caustics.wgsl"),
+        ),
         ("dof.wgsl", include_str!("../shaders/dof.wgsl")),
         (
             "exposure_hist.wgsl",
@@ -551,8 +618,18 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         ("morph.wgsl", include_str!("../shaders/morph.wgsl")),
         // GI denoiser (`gi_denoise/gpu.rs`, ADR-864).
         ("gi_denoise.wgsl", include_str!("../shaders/gi_denoise.wgsl")),
+        // The denoiser with its history confidence passes, the module the pipelines compile
+        // (ADR-16976).
+        ("gi_confidence.wgsl", crate::gi_denoise::gpu::MODULE_SOURCE),
+        // Its debug grid (`gi_denoise/grid_gpu.rs`).
+        (
+            "gi_denoise_grid.wgsl",
+            include_str!("../shaders/gi_denoise_grid.wgsl"),
+        ),
         // Runtime lens effects (`lens_effects/gpu.rs`, ADR-1863).
         ("lens_effects.wgsl", include_str!("../shaders/lens_effects.wgsl")),
+        // Rain and grit on the lens (`lens_weather/gpu.rs`, ADR-16458).
+        ("lens_weather.wgsl", include_str!("../shaders/lens_weather.wgsl")),
         // Video convert pass (`video_convert.rs`, ADR-2044).
         (
             "video_convert.wgsl",
@@ -791,6 +868,137 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         include_str!("../shaders/foliage_contact.wgsl"),
         HashMap::new(),
     );
+    // Silhouette POM depth and colour entries (`fs_depth` and `fs_main` write frag depth and
+    // discard clipped silhouette pixels). Flat variants omit `SILHOUETTE_CURVATURE`; curved
+    // variants add the slot-1 `CURVATURE` vertex stream (ADR-16683, ADR-16822).
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("SILHOUETTE_POM", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("SILHOUETTE_POM", true), ("ALPHA_TEST", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("SILHOUETTE_POM", true), ("SILHOUETTE_CURVATURE", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("SILHOUETTE_POM", true),
+            ("SILHOUETTE_CURVATURE", true),
+            ("ALPHA_TEST", true),
+        ]),
+    );
+    // The instanced depth module (`GPU_DRIVEN`) uses the same entry. Opaque omits `ALPHA_TEST`.
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("GPU_DRIVEN", true), ("SILHOUETTE_POM", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("GPU_DRIVEN", true),
+            ("SILHOUETTE_POM", true),
+            ("ALPHA_TEST", true),
+        ]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("GPU_DRIVEN", true),
+            ("SILHOUETTE_POM", true),
+            ("SILHOUETTE_CURVATURE", true),
+        ]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("GPU_DRIVEN", true),
+            ("SILHOUETTE_POM", true),
+            ("SILHOUETTE_CURVATURE", true),
+            ("ALPHA_TEST", true),
+        ]),
+    );
+    // Runtime BC encode (ADR-16665; `bcn_encode`).
+    push(
+        &mut out,
+        "bcn_encode.wgsl",
+        include_str!("../shaders/bcn_encode.wgsl"),
+        HashMap::new(),
+    );
+    // Underwater particulates (ADR-14838, ADR-16507; `underwater_optics`).
+    push(
+        &mut out,
+        "underwater_optics.wgsl",
+        include_str!("../shaders/underwater_optics.wgsl"),
+        HashMap::new(),
+    );
+    // Wet camera lens: draining film, running metaball drops and mist (Swash D1, ADR-16507).
+    push(
+        &mut out,
+        "underwater_lens.wgsl",
+        include_str!("../shaders/underwater_lens.wgsl"),
+        HashMap::new(),
+    );
+    // Waterline split-screen meniscus and in-water optical medium pass (Swash D3, ADR-16507).
+    push(
+        &mut out,
+        "underwater_medium.wgsl",
+        include_str!("../shaders/underwater_medium.wgsl"),
+        HashMap::new(),
+    );
+    // Live capture RGBA8/BGRA8 to BT.709 I420 compute packer (`live_capture`, ADR-15934).
+    push(
+        &mut out,
+        "live_capture_i420.wgsl",
+        include_str!("../shaders/live_capture_i420.wgsl"),
+        HashMap::new(),
+    );
+    // Screen-space lava heat haze (ADR-16606; `lava_haze`).
+    push(
+        &mut out,
+        "lava_haze.wgsl",
+        include_str!("../shaders/lava_haze.wgsl"),
+        HashMap::new(),
+    );
+    // Zero-readback GPU-pose instanced debris draw (spec 146 § 7, ADR-15780).
+    push(
+        &mut out,
+        "pose_instanced.wgsl",
+        include_str!("../shaders/pose_instanced.wgsl"),
+        HashMap::new(),
+    );
+    push(
+        &mut out,
+        "hair-strands.wgsl",
+        include_str!("../shaders/hair-strands.wgsl"),
+        HashMap::new(),
+    );
+    // Live capture RGBA8/BGRA8 to BT.709 I420 compute packer (`live_capture`, ADR-15934).
+    push(
+        &mut out,
+        "live_capture_i420.wgsl",
+        include_str!("../shaders/live_capture_i420.wgsl"),
+        HashMap::new(),
+    );
     out
 }
 
@@ -978,7 +1186,8 @@ fn validate_spirv_module_inner(
     if !hazards.is_empty() {
         return Err(format!(
             "{name}: image op through a texture parameter (crashes Mali's compiler; create the \
-             module through compose_source or wgsl_source): {}",
+             module through compose_source or wgsl_source) or a binding_array element passed to a \
+             function (crashes NVIDIA's; index the table where it is sampled): {}",
             hazards.join("; ")
         ));
     }
@@ -1026,7 +1235,7 @@ fn layout_scan_words_with(name: &str, words: &[u32], ray_query_exempt: bool) -> 
 
 /// Runs `spirv-val --target-env vulkan1.3` on `words` (ignoring only the ADR-135 VUID).
 pub(crate) fn spirv_val_words(name: &str, words: &[u32]) -> Result<(), String> {
-    let spawned = Command::new("spirv-val")
+    let spawned = regia_core::program::command("spirv-val")
         .args(["--target-env", "vulkan1.3", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1797,7 +2006,10 @@ pub fn validate_engine_shaders() -> Result<(), RenderError> {
 }
 
 /// Parses each `(name, wgsl)` source, runs `spirv-val`, and creates the module the way
-/// [`crate::wgsl_source`] does (texture parameters specialised away).
+/// [`crate::wgsl_source`] does (texture parameters specialised away) after
+/// [`crate::device_wgsl`] fits it to the validation device, as the runtime does before it
+/// creates the module (a Metal device drops `@early_depth_test(force)`; the SPIR-V step still
+/// checks the source as written).
 ///
 /// Crates outside `regia_render` (terrain, UI, VFX, lookdev) have no pipeline
 /// set here. [`validate_engine_shaders`] still builds the lab, Desktop High and
@@ -1822,8 +2034,15 @@ pub fn validate_wgsl_modules(sources: &[(&str, &str)]) -> Result<(), RenderError
         return Err(RenderError::Shader(spirv_problems.join("\n")));
     }
 
-    create_modules_checked(
-        sources
+    let device = validation_device()?;
+    let features = device.device.features();
+    let fitted: Vec<(&str, std::borrow::Cow<'_, str>)> = sources
+        .iter()
+        .map(|(name, source)| (*name, crate::device_wgsl(features, source)))
+        .collect();
+    create_modules_on(
+        &device,
+        fitted
             .iter()
             .map(|(name, source)| (*name, crate::wgsl_source(source)))
             .collect(),
@@ -1867,7 +2086,15 @@ fn open_validation_device() -> Result<RenderDevice, RenderError> {
 
 /// Creates each module on one validation-enabled device and returns every validation message.
 fn create_modules_checked(modules: Vec<(&str, wgpu::ShaderSource<'_>)>) -> Result<(), RenderError> {
-    let device = validation_device()?;
+    create_modules_on(&validation_device()?, modules)
+}
+
+/// Creates `modules` on `device` under a validation error scope; every scope error and Vulkan
+/// validation line is a problem.
+fn create_modules_on(
+    device: &RenderDevice,
+    modules: Vec<(&str, wgpu::ShaderSource<'_>)>,
+) -> Result<(), RenderError> {
     let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
     for (name, source) in modules {
         let _module = device.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1925,6 +2152,18 @@ pub fn validate_composed_modules(sources: &[(&str, &str)]) -> Result<(), RenderE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A forced-early-depth fragment stage is created as the runtime creates it: a device without
+    /// `SHADER_EARLY_DEPTH_TEST` (Metal) gets the source without the attribute instead of a
+    /// capability error.
+    #[test]
+    fn forced_early_depth_module_validates_on_the_test_device() {
+        let source = "@fragment @early_depth_test(force)\n\
+                      fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n";
+        if let Err(err) = validate_wgsl_modules(&[("forced_early_depth.wgsl", source)]) {
+            panic!("{err}");
+        }
+    }
 
     #[test]
     fn engine_shaders_pass_vulkan_validation() {

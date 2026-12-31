@@ -56,7 +56,7 @@ impl ConfigFileEdit {
         let full = self.root.join(self.rel);
         let result = match text {
             Some(text) => crate::atomic_write::write_atomic(&full, text.as_bytes()),
-            None => std::fs::remove_file(&full).map_err(|e| e.to_string()),
+            None => crate::atomic_write::remove_file(&full).map_err(|e| e.to_string()),
         };
         if let Err(e) = result {
             tracing::warn!(target: "regia_editor", "undo of {}: {e}", self.rel);
@@ -90,7 +90,7 @@ fn write_undoable(
     after: String,
     code: &str,
 ) -> Result<bool, PanelError> {
-    let before = std::fs::read_to_string(root.join(rel)).ok();
+    let before = regia_agent::confined_fs::read_to_string(root.join(rel)).ok();
     if before.as_deref() == Some(after.as_str()) {
         return Ok(false);
     }
@@ -118,7 +118,7 @@ fn write_undoable(
 /// `localization_parse` when the file does not load.
 pub fn load_localization(root: &Path) -> Result<regia_ui::loc_config::LocalizationConfig, PanelError> {
     let path = root.join(regia_ui::loc_config::LOCALIZATION_CONFIG_PATH);
-    match std::fs::read_to_string(&path) {
+    match regia_agent::confined_fs::read_to_string(&path) {
         Ok(text) => regia_ui::loc_config::LocalizationConfig::from_ron(&text)
             .map_err(|e| err("localization_parse", e.to_string())),
         Err(_) => Ok(regia_ui::loc_config::LocalizationConfig::default()),
@@ -763,7 +763,7 @@ pub fn patch_packaging(page: &mut PackagingPage, patch: &Value) -> Result<(), Pa
 ///
 /// `audio_buses_parse` when the file does not parse.
 pub fn audio_buses(root: &Path) -> Result<Vec<String>, PanelError> {
-    let layout = match std::fs::read_to_string(root.join(AUDIO_CONFIG_PATH)) {
+    let layout = match regia_agent::confined_fs::read_to_string(root.join(AUDIO_CONFIG_PATH)) {
         Ok(text) => {
             regia_audio::BusLayout::from_ron(&text).map_err(|e| err("audio_buses_parse", e.to_string()))?
         }
@@ -888,7 +888,11 @@ fn localization_page_ui(ui: &mut egui::Ui, world: &mut World, root: &Path, scrat
     ui.horizontal(|ui| {
         ui.label(tr!("ed-creators-source-locale", "Source locale"));
         let mut source = config.source.clone();
-        if ui.text_edit_singleline(&mut source).lost_focus() && source != config.source {
+        if ui
+            .add(crate::controls::floor_text_line(ui, &mut source))
+            .lost_focus()
+            && source != config.source
+        {
             edits.push(LocalizationEdit::Source(source));
         }
     });
@@ -896,13 +900,19 @@ fn localization_page_ui(ui: &mut egui::Ui, world: &mut World, root: &Path, scrat
     for locale in &config.locales {
         ui.horizontal(|ui| {
             ui.label(locale);
-            if ui.small_button(tr!("ed-creators-remove", "Remove")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-creators-remove", "Remove"),
+                ))
+                .clicked()
+            {
                 edits.push(LocalizationEdit::RemoveLocale(locale.clone()));
             }
         });
     }
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(&mut scratch.new_locale);
+        ui.add(crate::controls::floor_text_line(ui, &mut scratch.new_locale));
         if ui.button(tr!("ed-creators-add-locale", "Add locale")).clicked() {
             edits.push(LocalizationEdit::AddLocale(scratch.new_locale.clone()));
             scratch.new_locale.clear();
@@ -949,7 +959,7 @@ fn packaging_page_ui(ui: &mut egui::Ui, state: &mut ProjectSettingsState, scratc
             ("Key password (env:VAR)", &mut page.key_password),
         ] {
             ui.label(label);
-            ui.text_edit_singleline(value);
+            ui.add(crate::controls::floor_text_line(ui, value));
             ui.end_row();
         }
         ui.label(tr!("ed-creators-linux-formats", "Linux formats"));
@@ -1124,7 +1134,7 @@ pub fn script_wizard_ui(
 ) -> Option<PathBuf> {
     ui.horizontal(|ui| {
         ui.label(tr!("ed-creators-name", "Name"));
-        ui.text_edit_singleline(&mut wizard.name);
+        ui.add(crate::controls::floor_text_line(ui, &mut wizard.name));
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-creators-template", "Template"));
@@ -1558,7 +1568,7 @@ fn game_page_ui(ui: &mut egui::Ui, state: &mut ProjectSettingsState, scratch: &m
         );
         ui.end_row();
         ui.label(tr!("ed-creators-pause-key", "Pause key"));
-        ui.text_edit_singleline(&mut page.pause_key);
+        ui.add(crate::controls::floor_text_line(ui, &mut page.pause_key));
         ui.end_row();
         ui.label(tr!("ed-creators-pause-gamepad", "Pause gamepad"));
         egui::ComboBox::from_id_salt("game-pause-gamepad")
@@ -1570,7 +1580,7 @@ fn game_page_ui(ui: &mut egui::Ui, state: &mut ProjectSettingsState, scratch: &m
             });
         ui.end_row();
         ui.label(tr!("ed-creators-pause-screen", "Pause screen"));
-        ui.text_edit_singleline(&mut page.pause_screen);
+        ui.add(crate::controls::floor_text_line(ui, &mut page.pause_screen));
         ui.end_row();
     });
     if page != before {

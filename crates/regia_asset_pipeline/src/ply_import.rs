@@ -127,6 +127,9 @@ pub enum PlyError {
     /// The file has no faces (a point cloud).
     #[error("PLY file has no faces (point clouds are not imported)")]
     NoFaces,
+    /// The body ends early (the file was cut short) before any whole face could be read.
+    #[error("PLY: {0}")]
+    Truncated(String),
 }
 
 impl PlyError {
@@ -139,6 +142,7 @@ impl PlyError {
             PlyError::Limit(_) => "ply_limit",
             PlyError::Settings(_) => "ply_bad_settings",
             PlyError::NoFaces => "ply_no_faces",
+            PlyError::Truncated(_) => "ply_truncated",
         }
     }
 }
@@ -183,6 +187,9 @@ pub struct PlyImportReport {
     pub faces_skipped: usize,
     /// Problems that did not stop the import.
     pub warnings: Vec<String>,
+    /// The body ends early: the faces read whole before the cut were imported, the cut-off face
+    /// and everything after it were dropped, and `warnings` holds one entry for it.
+    pub truncated: bool,
 }
 
 /// A PLY file converted to an in-memory glTF 2.0 binary.
@@ -379,7 +386,7 @@ struct Body<'a> {
 
 impl Body<'_> {
     fn truncated() -> PlyError {
-        PlyError::Parse("the body ends early".into())
+        PlyError::Truncated("the body ends early (truncated)".into())
     }
 
     fn take<const N: usize>(&mut self) -> Result<[u8; N], PlyError> {
@@ -409,9 +416,15 @@ impl Body<'_> {
     fn scalar(&mut self, ty: Ty) -> Result<f64, PlyError> {
         if self.encoding == PlyEncoding::Ascii {
             let token = self.ascii_token()?;
-            return token
+            let parsed = token
                 .parse::<f64>()
-                .map_err(|_| PlyError::Parse(format!("{token:?} is not a number")));
+                .map_err(|_| format!("{token:?} is not a number"));
+            return match parsed {
+                Ok(v) => Ok(v),
+                // A token the end of the file cut through (`-`, `1e`) is the cut, not bad data.
+                Err(_) if self.pos == self.data.len() => Err(Self::truncated()),
+                Err(message) => Err(PlyError::Parse(message)),
+            };
         }
         let big = self.encoding == PlyEncoding::BinaryBigEndian;
         macro_rules! num {
@@ -577,12 +590,14 @@ struct Face {
     corner_uvs: Option<Vec<[f32; 2]>>,
 }
 
+/// The faces read whole, and whether the body ended (was cut short) inside the element. A cut
+/// drops only the face it lands in; any other error fails the read.
 fn read_faces(
     body: &mut Body<'_>,
     element: &Element,
     vertex_count: usize,
     limits: &PlyLimits,
-) -> Result<Vec<Face>, PlyError> {
+) -> Result<(Vec<Face>, bool), PlyError> {
     if element.count > limits.max_faces as u64 {
         return Err(PlyError::Limit(format!(
             "{} faces (limit {})",
@@ -603,58 +618,88 @@ fn read_faces(
         .position(|p| matches!(p.kind, PropKind::List { .. }) && p.name == "texcoord");
     let mut faces = Vec::with_capacity((element.count as usize).min(1 << 20));
     for _ in 0..element.count {
-        let mut corners = Vec::new();
-        let mut corner_uvs = None;
-        for (i, prop) in element.props.iter().enumerate() {
-            match prop.kind {
-                PropKind::Scalar(ty) => {
-                    body.scalar(ty)?;
+        let columns = FaceColumns {
+            index_prop,
+            uv_prop,
+            vertex_count,
+        };
+        match read_face(body, element, &columns, limits) {
+            Ok(face) => faces.push(face),
+            Err(PlyError::Truncated(_)) => return Ok((faces, true)),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((faces, false))
+}
+
+/// Which face properties carry the corner indices and the per-corner UVs.
+struct FaceColumns {
+    index_prop: usize,
+    uv_prop: Option<usize>,
+    vertex_count: usize,
+}
+
+fn read_face(
+    body: &mut Body<'_>,
+    element: &Element,
+    columns: &FaceColumns,
+    limits: &PlyLimits,
+) -> Result<Face, PlyError> {
+    let FaceColumns {
+        index_prop,
+        uv_prop,
+        vertex_count,
+    } = *columns;
+    let mut corners = Vec::new();
+    let mut corner_uvs = None;
+    for (i, prop) in element.props.iter().enumerate() {
+        match prop.kind {
+            PropKind::Scalar(ty) => {
+                body.scalar(ty)?;
+            }
+            PropKind::List { count, item } => {
+                let len = body.list_len(count)?;
+                if len > limits.max_polygon_corners * 2 {
+                    return Err(PlyError::Limit(format!("a face list of {len} items")));
                 }
-                PropKind::List { count, item } => {
-                    let len = body.list_len(count)?;
-                    if len > limits.max_polygon_corners * 2 {
-                        return Err(PlyError::Limit(format!("a face list of {len} items")));
+                if i == index_prop {
+                    if len > limits.max_polygon_corners {
+                        return Err(PlyError::Limit(format!(
+                            "a face with {len} corners (limit {})",
+                            limits.max_polygon_corners
+                        )));
                     }
-                    if i == index_prop {
-                        if len > limits.max_polygon_corners {
-                            return Err(PlyError::Limit(format!(
-                                "a face with {len} corners (limit {})",
-                                limits.max_polygon_corners
+                    for _ in 0..len {
+                        let v = body.scalar(item)?;
+                        if v.fract() != 0.0 || v < 0.0 || v >= vertex_count as f64 {
+                            return Err(PlyError::Parse(format!(
+                                "face index {v} outside the {vertex_count} vertices"
                             )));
                         }
-                        for _ in 0..len {
-                            let v = body.scalar(item)?;
-                            if v.fract() != 0.0 || v < 0.0 || v >= vertex_count as f64 {
-                                return Err(PlyError::Parse(format!(
-                                    "face index {v} outside the {vertex_count} vertices"
-                                )));
-                            }
-                            corners.push(v as u32);
-                        }
-                    } else if Some(i) == uv_prop {
-                        let mut values = Vec::with_capacity(len);
-                        for _ in 0..len {
-                            values.push(finite(body.scalar(item)?));
-                        }
-                        corner_uvs = Some(
-                            values
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|c| [c[0], 1.0 - c[1]])
-                                .collect::<Vec<_>>(),
-                        );
-                    } else {
-                        for _ in 0..len {
-                            body.scalar(item)?;
-                        }
+                        corners.push(v as u32);
+                    }
+                } else if Some(i) == uv_prop {
+                    let mut values = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        values.push(finite(body.scalar(item)?));
+                    }
+                    corner_uvs = Some(
+                        values
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| [c[0], 1.0 - c[1]])
+                            .collect::<Vec<_>>(),
+                    );
+                } else {
+                    for _ in 0..len {
+                        body.scalar(item)?;
                     }
                 }
             }
         }
-        faces.push(Face { corners, corner_uvs });
     }
-    Ok(faces)
+    Ok(Face { corners, corner_uvs })
 }
 
 /// Skips the instances of an element the importer does not use.
@@ -711,6 +756,8 @@ pub fn convert_ply_to_glb(bytes: &[u8], settings: &PlyImportSettings) -> Result<
     };
     let mut vertices: Option<Vertices> = None;
     let mut faces: Option<Vec<Face>> = None;
+    // Where the body ended early, once the faces were read (a cut before them leaves no mesh).
+    let mut cut: Option<String> = None;
     for element in &header.elements {
         match element.name.as_str() {
             "vertex" if vertices.is_none() => {
@@ -723,9 +770,25 @@ pub fn convert_ply_to_glb(bytes: &[u8], settings: &PlyImportSettings) -> Result<
                         "the face element comes before the vertex element".into(),
                     ));
                 }
-                faces = Some(read_faces(&mut body, element, vertex_count, limits)?);
+                let (read, ended) = read_faces(&mut body, element, vertex_count, limits)?;
+                if ended {
+                    cut = Some(format!(
+                        "the body ends inside face {} of {}",
+                        read.len() + 1,
+                        element.count
+                    ));
+                }
+                faces = Some(read);
             }
-            _ => skip_element(&mut body, element, limits)?,
+            _ => match skip_element(&mut body, element, limits) {
+                Err(PlyError::Truncated(_)) if faces.is_some() => {
+                    cut = Some(format!("the body ends inside element `{}`", element.name));
+                }
+                other => other?,
+            },
+        }
+        if cut.is_some() {
+            break;
         }
     }
     let vertices = vertices.ok_or_else(|| PlyError::Parse("the file has no vertex element".into()))?;
@@ -747,6 +810,7 @@ pub fn convert_ply_to_glb(bytes: &[u8], settings: &PlyImportSettings) -> Result<
         has_uvs,
         faces_skipped: 0,
         warnings: Vec::new(),
+        truncated: false,
     };
     let mut primitive = GlbPrimitive::default();
     let mut corner_vertex: HashMap<(u32, u32, u32), u32> = HashMap::new();
@@ -808,7 +872,17 @@ pub fn convert_ply_to_glb(bytes: &[u8], settings: &PlyImportSettings) -> Result<
         }
     }
     if primitive.indices.is_empty() {
-        return Err(PlyError::NoFaces);
+        return Err(match cut {
+            Some(at) => PlyError::Truncated(format!("{at} (truncated) and no whole face came before it")),
+            None => PlyError::NoFaces,
+        });
+    }
+    if let Some(at) = &cut {
+        report.truncated = true;
+        report.warnings.push(format!(
+            "{at} (truncated?); the {} whole face(s) before the cut were imported",
+            faces.len()
+        ));
     }
     if has_uvs {
         primitive.uvs.push(uv_layer);
@@ -982,6 +1056,7 @@ mod tests {
             PlyError::Limit(String::new()),
             PlyError::Settings(String::new()),
             PlyError::NoFaces,
+            PlyError::Truncated(String::new()),
         ];
         for error in errors {
             let code = error.code();
@@ -1063,3 +1138,7 @@ mod tests {
         assert_eq!(c.report.vertices, 8);
     }
 }
+
+/// Plain 3D Gaussian splat capture import.
+#[path = "gaussian_ply.rs"]
+pub mod gaussian;

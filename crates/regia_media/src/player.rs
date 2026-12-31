@@ -14,7 +14,7 @@ use regia_ecs::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::DecodedPicture;
-use crate::container::{Marker, MediaInfo};
+use crate::container::{MIN_DECLARED_DURATION_NS, Marker, MediaInfo};
 use crate::error::MediaError;
 use crate::session::{FeedPoll, FeedStats, FrameFeed};
 
@@ -363,6 +363,10 @@ pub struct PlayerCore {
     presented: Option<DecodedPicture>,
     presented_abs: i64,
     pending_seek: Option<(u64, SeekMode)>,
+    /// The loop pass the running seek lands in.
+    seek_pass: u32,
+    /// The newest picture the running accurate seek passed over: the one it lands on when its pass ends first.
+    seek_last: Option<DecodedPicture>,
     seek_scan: Option<(u64, SeekMode)>,
     lock_base: i64,
     lock_steps: u64,
@@ -450,6 +454,8 @@ impl PlayerCore {
             presented: None,
             presented_abs: 0,
             pending_seek: None,
+            seek_pass: 0,
+            seek_last: None,
             seek_scan: None,
             lock_base: 0,
             lock_steps: 0,
@@ -1137,54 +1143,79 @@ impl PlayerCore {
     }
 
     fn pull_feed(&mut self, block: bool) -> Option<DecodedPicture> {
-        let mut rewinds = 0;
+        let mut rewound = false;
         loop {
             if self.feed_done {
                 return None;
             }
-            let poll = self.feed.as_mut().map_or(FeedPoll::End, |f| f.poll(block));
-            if let Some(f) = self.feed.as_ref() {
-                let s: FeedStats = f.stats();
-                self.stats.packets_read = s.packets_read;
-                self.stats.loop_prerolled = s.loop_prerolled;
-                self.stats.frames_corrupt = s.video.corrupt;
-                self.stats.decode_ms_ema = s.video.decode_ms_ema;
-                if s.video.decode_too_slow && !self.stats.decode_too_slow {
-                    self.stats.decode_too_slow = true;
-                    self.slow_warning = true;
-                }
-            }
-            match poll {
-                FeedPoll::Frame(mut p) => {
-                    self.last_feed_pts = p.pts_ns;
-                    p.pts_ns = p
-                        .pts_ns
-                        .saturating_add(i64::from(self.feed_pass).saturating_mul(self.clip_i64()));
-                    return Some(p);
-                }
-                FeedPoll::Pending => return None,
-                FeedPoll::Failed(e) => {
-                    self.fail(e);
-                    return None;
-                }
-                FeedPoll::End => {
-                    if self.clip_ns.is_none() {
-                        self.clip_ns = Some((self.last_feed_pts.max(0) as u64).saturating_add(self.frame_ns));
+            match self.poll_pass(block) {
+                PassPoll::Frame(p) => return Some(p),
+                PassPoll::Nothing => return None,
+                PassPoll::End => {
+                    if rewound || !self.rewind_feed() {
+                        self.feed_done = true;
+                        return None;
                     }
-                    rewinds += 1;
-                    if self.feed_pass.saturating_add(1) < self.effective_passes() && rewinds < 2 {
-                        self.feed_pass += 1;
-                        if let Some(f) = self.feed.as_mut() {
-                            // Not a seek: the audio of the pass that ended stays queued (specs/50 § 2.6).
-                            f.rewind_loop();
-                        }
-                        continue;
-                    }
-                    self.feed_done = true;
-                    return None;
+                    rewound = true;
                 }
             }
         }
+    }
+
+    /// Polls the feed once inside the current pass. Its end is reported, not acted on, and gives the clip its length
+    /// when the file declares none.
+    fn poll_pass(&mut self, block: bool) -> PassPoll {
+        let poll = self.feed.as_mut().map_or(FeedPoll::End, |f| f.poll(block));
+        if let Some(f) = self.feed.as_ref() {
+            let s: FeedStats = f.stats();
+            self.stats.packets_read = s.packets_read;
+            self.stats.loop_prerolled = s.loop_prerolled;
+            self.stats.frames_corrupt = s.video.corrupt;
+            self.stats.decode_ms_ema = s.video.decode_ms_ema;
+            if s.video.decode_too_slow && !self.stats.decode_too_slow {
+                self.stats.decode_too_slow = true;
+                self.slow_warning = true;
+            }
+        }
+        match poll {
+            FeedPoll::Frame(mut p) => {
+                self.last_feed_pts = p.pts_ns;
+                p.pts_ns = p.pts_ns.saturating_add(self.pass_start(self.feed_pass));
+                PassPoll::Frame(p)
+            }
+            FeedPoll::Pending => PassPoll::Nothing,
+            FeedPoll::Failed(e) => {
+                self.fail(e);
+                PassPoll::Nothing
+            }
+            FeedPoll::End => {
+                if self.clip_ns.is_none() {
+                    // The bound a declared length has: the frame period comes from the file too, and a pass of
+                    // nanoseconds would be rewound once for each of them.
+                    let end = (self.last_feed_pts.max(0) as u64).saturating_add(self.frame_ns);
+                    self.clip_ns = Some(end.max(MIN_DECLARED_DURATION_NS));
+                }
+                PassPoll::End
+            }
+        }
+    }
+
+    /// Starts the feed's next loop pass. `false` when the current pass is the last one.
+    fn rewind_feed(&mut self) -> bool {
+        if self.feed_pass.saturating_add(1) >= self.effective_passes() {
+            return false;
+        }
+        self.feed_pass += 1;
+        if let Some(f) = self.feed.as_mut() {
+            // Not a seek: the audio of the pass that ended stays queued (specs/50 § 2.6).
+            f.rewind_loop();
+        }
+        true
+    }
+
+    /// The media time at which `pass` starts.
+    fn pass_start(&self, pass: u32) -> i64 {
+        i64::from(pass).saturating_mul(self.clip_i64())
     }
 
     /// Passes the player may make over the clip: one under an `External` clock (the host owns time and
@@ -1206,13 +1237,25 @@ impl PlayerCore {
 
     fn finish_opening(&mut self, block: bool) {
         if let Some((target, mode)) = self.pending_seek.take() {
+            let target = self.enter_offset_pass(target);
             self.seek_feed(target, mode);
             self.seek_scan = Some((target, mode));
         }
         if let Some((target, mode)) = self.seek_scan {
             // The phase-offset seek may take several ticks on the worker path.
+            let unknown = self.clip_ns.is_none();
             if self.seek_to_first(target, mode, block) {
                 self.seek_scan = None;
+                // The first pass gave the clip its length and the offset is past it: seek again, now to its pass.
+                if unknown && self.clip_ns.is_some_and(|c| target >= c) && self.effective_passes() > 1 {
+                    let target = self.enter_offset_pass(target);
+                    self.seek_feed(target, mode);
+                    self.presented = None;
+                    self.seek_scan = Some((target, mode));
+                    if self.seek_to_first(target, mode, block) {
+                        self.seek_scan = None;
+                    }
+                }
             }
         } else if let Some(p) = self.pull(block) {
             self.t_ns = p.pts_ns.max(0);
@@ -1236,21 +1279,63 @@ impl PlayerCore {
     }
 
     /// Pulls until the first picture at or after `target` (Accurate) or the first picture (Keyframe)
-    /// and presents it. Returns whether a picture was found.
+    /// and presents it. A target past the pass's last picture lands on that picture (specs/50 § 2.5).
+    /// Returns whether a picture was found.
     fn seek_to_first(&mut self, target: u64, mode: SeekMode, block: bool) -> bool {
-        let pass_base = i64::from(self.feed_pass).saturating_mul(self.clip_i64());
-        loop {
-            let Some(p) = self.pull(block) else {
-                return false;
-            };
-            let in_pass = p.pts_ns - pass_base;
-            let next_due = self.queue.is_empty() && self.feed_done;
-            if mode == SeekMode::Keyframe || in_pass >= target as i64 || next_due {
-                self.t_ns = p.pts_ns;
-                self.present(p);
-                return true;
+        let target = i64::try_from(target).unwrap_or(i64::MAX);
+        while !self.feed_done {
+            match self.poll_pass(block) {
+                PassPoll::Nothing => return false,
+                PassPoll::Frame(p) => {
+                    let start = self.pass_start(self.seek_pass);
+                    if mode == SeekMode::Keyframe
+                        || self.feed_pass > self.seek_pass
+                        || p.pts_ns.saturating_sub(start) >= target
+                    {
+                        self.seek_last = None;
+                        self.t_ns = p.pts_ns;
+                        self.present(p);
+                        return true;
+                    }
+                    self.seek_last = Some(p);
+                }
+                PassPoll::End => match self.seek_last.take() {
+                    Some(p) => {
+                        // The clock stands at the target, held inside the pass: the audio before it is gone.
+                        let start = self.pass_start(self.seek_pass);
+                        let last = self.clip_i64().saturating_sub(self.frame_ns as i64);
+                        self.t_ns = start.saturating_add(target.min(last)).max(p.pts_ns);
+                        self.present(p);
+                        return true;
+                    }
+                    // Nothing decodable from the cue to the end: the next pass's first picture, if there is one.
+                    None => {
+                        if self.feed_pass > self.seek_pass || !self.rewind_feed() {
+                            self.feed_done = true;
+                        }
+                    }
+                },
             }
         }
+        false
+    }
+
+    /// Puts the feed in the loop pass that holds a phase offset of `target`, without reading the passes before it.
+    /// Returns the target inside that pass; past the player's last pass it is the clip's length.
+    fn enter_offset_pass(&mut self, target: u64) -> u64 {
+        self.seek_last = None;
+        let Some(clip) = self.clip_ns.filter(|c| *c > 0) else {
+            return target;
+        };
+        let last = self.effective_passes().saturating_sub(1);
+        let pass = u32::try_from(target / clip).unwrap_or(u32::MAX);
+        let (pass, target) = if pass > last {
+            (last, clip)
+        } else {
+            (pass, target % clip)
+        };
+        (self.feed_pass, self.seek_pass) = (pass, pass);
+        target
     }
 
     /// Seeks the feed. An accurate seek also drops the decoded audio before `target`: its
@@ -1274,6 +1359,8 @@ impl PlayerCore {
         self.resync_landing = None;
         self.feed_done = false;
         self.feed_pass = self.loops_done;
+        self.seek_pass = self.loops_done;
+        self.seek_last = None;
         self.seek_feed(target, mode);
         if self.seek_to_first(target, mode, block) {
             self.finish_seek();
@@ -1573,6 +1660,16 @@ impl PlayerCore {
         }
         self.state = PlayState::Ended;
     }
+}
+
+/// One poll of the feed inside a loop pass.
+enum PassPoll {
+    /// The next picture, on the pass timeline.
+    Frame(DecodedPicture),
+    /// Nothing yet, or the player has failed.
+    Nothing,
+    /// The pass has no further picture.
+    End,
 }
 
 /// Index of the frame at `pts_ns` at a nominal `frame_ns`, rounded to nearest. Saturates: a container

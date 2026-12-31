@@ -196,6 +196,52 @@ seam on the image is `regia_render::horizon_seam::measure_horizon_seam` on a lin
 its sky mask. The maintainers' plates come from `REGIA_AERIAL_PLATES=<dir> cargo test -p regia_render
 --test aerial_tables` (off | on, noon clear, noon heavy rain, sunset).
 
+## Sky tables under a moving sun (`sky_update_hz`)
+
+The atmosphere tables are integrated on the CPU. A moving sun, a climbing camera or a changed
+planet parameter needs new ones, and building a whole set takes far longer than one frame should.
+`RenderProfile::sky_update_hz` spreads that work: each update is integrated in strips of table rows
+over one period (`1 / sky_update_hz` seconds), and three sets of tables rotate. The frame reads a
+blend of the two newest complete sets while the third is being built. 8 in the interactive presets,
+0 in the offline ones; 0 rebuilds the tables whole on every change.
+
+- **When a change arrives.** From rest, a new set is complete one period plus a frame after the
+  change (about 0.125 s at 8 Hz), and the picture reaches it one period later: it converges about
+  0.25 s after the change at 8 Hz. Under a sun that keeps moving the picture trails it by those two
+  periods.
+- **Jumps.** More than 5° of sun elevation or 500 m of camera height since the newest set, a planet
+  parameter changed by more than a quarter of its value, other planet radii, or a switch between
+  air and no air rebuilds the tables at once instead (a time-of-day scrub, a teleport, a planet
+  change).
+- **Cost.** A frame integrates its share of the period, by march steps rather than rows, so a set
+  over N frames costs about 1/N of a whole build per frame (at most a third after a hitch). While a
+  blend is running, about 390 KB of tables are uploaded per frame; at rest nothing is built or
+  uploaded. With the asynchronous sky (the runtime renderer) the strips are integrated on its
+  worker thread. The `sky_amortised_step` and `sky_strip` tracing spans show both sides.
+- **Where it applies.** The runtime renderer, and any renderer the host gives frame steps with
+  `FrameRenderer::set_sky_dt`. Offline captures and complete frames count the rate as 0, so their
+  tables are always whole.
+
+- `render.get_weather` adds `sky_update: { rate_hz, max_hz, state }`. `rate_hz` is the profile value
+  (null without a `RenderSettings` resource). `state` is null before a renderer exists, otherwise
+  `{ active_hz, sets_completed, jumps, newest_set_age_s, strips_done, strips_total, blend }`:
+  `active_hz` is the rate in force (0 when it does not apply), `sets_completed` counts sets finished
+  in strips and `jumps` the changes rebuilt at once, `newest_set_age_s` is the time since the newest
+  set completed, `strips_done` of `strips_total` table rows of the set being built are done (both 0
+  when none is), and `blend` runs from 0 to 1 toward the newest set.
+- `render.set_weather { sky_update_hz: 0..=60 }` changes the rate (with or without a weather change
+  in the same call) and answers `sky_update_hz` too. It is a runtime value: `render.get_profile`
+  still names the preset. Errors: anything but an integer from 0 to 60 answers `F0002`; an app
+  without `RenderSettings` answers `F0003` and changes nothing.
+
+```json
+{ "method": "render.set_weather", "params": { "sky_update_hz": 4 } }
+{ "method": "render.get_weather" }
+```
+
+To wait for a settled sky before a screenshot, poll `render.get_weather` until `strips_total` is 0
+and `blend` is 1.
+
 ## Weather volumes
 
 A `WeatherVolume` component (`regia_vfx::weather`, ADR-14625) gives a place its own weather: a
@@ -217,12 +263,13 @@ dust front, a storm cell over a valley, clear air inside a crater. Put one on an
   the tier's heaviest volume at half weight. Equal priorities resolve by entity order.
 - `enabled`: a disabled volume weighs nothing.
 
-`WeatherPlugin` samples the volumes each `Update`, before the cloud driver, at the eye of the
-window camera with the lowest `order`. A game can pin another point with the
-`WeatherVolumeProbe { eye: Some(point), .. }` resource (a dedicated server, a cutscene rig).
-`WeatherPlugin` inserts a default probe (following the camera) unless one is already there, and
-the probe reports what each update sampled. Steady frames make no heap allocation. The sample reads the transforms propagated the frame before,
-so a volume or camera moved this frame takes effect a frame later.
+`WeatherPlugin` samples the volumes each `PostUpdate`, after transform propagation and before the
+cloud driver, at the eye of the window camera with the lowest `order`. A game can pin another
+point with the `WeatherVolumeProbe { eye: Some(point), .. }` resource (a dedicated server, a
+cutscene rig). `WeatherPlugin` inserts a default probe (following the camera) unless one is
+already there, and the probe reports what each update sampled. Steady frames make no heap
+allocation. The sample reads the transforms propagated this frame, so a volume or camera moved
+this frame changes the weather this frame.
 
 `Weather::current()` and `Weather::rates(&config)` then give the weather at the camera, so the
 clouds, the rain and snow, the surfaces and the wind near the ground all follow it.
@@ -263,8 +310,9 @@ fn spawn_dust_front(mut commands: Commands) {
 }
 ```
 
-The volume is a runtime component: scenes do not save it yet, so a game spawns it from its own
-data.
+The volume is a reflected component. Scenes save it with the entity, and a game can still spawn
+it from its own data. The editor draws a box as twelve edges and a sphere as three circles in
+the edit view. Game view and a possessed camera draw none.
 
 - `render.weather_volumes { point? }` → `{ active, eye, eye_source, volumes: [{ entity, enabled,
   shape: { kind, half_extents?, radius? }, blend_m, priority, weight_here, state }], contributing:
@@ -273,8 +321,9 @@ data.
   `eye` is the point the last update sampled (the probe's pinned eye, else the active window
   camera's; `eye_source` is `probe` or `camera`), `contributing` lists the volumes that reached it
   with their weights in blend order (`priority` is null for one despawned since), and `local` is
-  `Weather::current()`. `weight_here` is measured now at that eye, so a camera or volume moved
-  since the update shows there first and in `local` from the next update on. Before the first
+  `Weather::current()`. `weight_here` is measured now at that eye. The sample that writes `local`
+  and `contributing` runs after transform propagation, so a camera or volume moved this frame is
+  in `local` on that same frame. Before the first
   update, or without a `WeatherVolumeProbe`, the eye is the camera now and `contributing` is
   measured now (`eye_source` `camera`, or `none` without one). With `point` every value is
   measured now at that point (`eye_source` `point`). Sampling changes nothing. A `point` that is
@@ -293,3 +342,100 @@ disabled volumes and texture cameras do nothing), `regia_vfx/tests/weather_volum
 unit tests in `regia_vfx::weather::volumes` (weights, empty and inverted shapes, tiers, rates), and
 `regia_agent::weather_volumes` (weights, blend order, the local weather the renderer reads,
 F0002).
+
+## Lightning (ADR-16458)
+
+Nothing flashes until a caller starts a strike. There is no thunder. `Weather::strike` (or the
+agent call below) starts one cloud-to-ground bolt on the frame it is called, when that call
+happens before `PostUpdate`. The flash, the emissive bolt and a short point light last
+`duration_s` seconds of game time and then are gone. At most eight strikes are live; a ninth
+ends the oldest.
+
+The bolt's shape is a pure function of the strike and its `seed` (SplitMix64, then midpoint
+displacement and coarser branches). Equal strikes produce an equal `geometry_hash` on every
+platform. The flash is a sum of return strokes, each decaying as `1 / (1 + (Δt / τ)²)`, faded
+over the last quarter of `duration_s` and exactly zero from then on.
+
+While a strike is live, the HDR sky, the cloud ambient and the fog's in-scatter gain the flash
+radiance, strongest toward the bolt. Surfaces gain a shadowless fill of `π × radiance` from
+that source, combined with the sky body's fill by illuminance. An airless level ignores the
+flash. The LDR sky path does not add it. The bolt casts no shadow and does not light rain or
+snow. Strikes are outside the `VfxScene` flash-start gate.
+
+`render.get_weather` adds `lightning`: `{ strikes: [{ id, seed, age_s, duration_s, envelope,
+geometry_hash }], sky_flash }`. `sky_flash` is null until the next frame's driver has written
+it. `strikes` is empty when nothing is live.
+
+`render.weather_strike` starts one strike and answers `{ id, strike, channel_top,
+light_position, peak_sky_radiance, vertices, triangles, geometry_hash }`. It creates `Weather`
+from the current cloud layer when there is none. The same object is accepted as `render.set_weather`'s
+`strike` field; the set result then includes `strike`. A bad strike answers `F0002` and changes
+nothing, including when it arrives on `render.set_weather`.
+
+Fields (defaults in parentheses):
+
+- `position` (required): where the bolt meets the ground, `[x, y, z]` world meters.
+- `seed` (0): integer seed of the bolt and of the stroke times.
+- `intensity` (40): peak illuminance from the sky, lux. Radiance is `intensity / π`.
+- `duration_s` (0.4): seconds until the flash, bolt and light are gone. Must be above 0.
+- `color`: linear RGB tint, normalized to unit luminance.
+- `cloud_base_m` (1500): height of the cloud base above `position`, meters.
+- `bolt_radius_m` (0.8): radius of the main channel, meters. Branches are half as thick.
+- `bolt_radiance` (1e6): peak surface radiance of the bolt, cd/m².
+- `detail` (6): midpoint-displacement levels of the main channel, clamped to 1..=8.
+- `jaggedness` (0.3): how far each midpoint moves across its segment, as a fraction of its length, clamped to 0..=1.
+- `branches` (4): branches off the main channel, at most 12.
+- `strokes` (3): return strokes, clamped to 1..=8.
+- `light_lumens` (2e9): peak luminous power of the bolt's point light. 0 draws no light.
+- `light_radius_m` (3000): influence radius of that light, meters.
+
+```json
+{ "method": "render.weather_strike", "params": { "position": [0.0, 0.0, 2000.0], "seed": 7 } }
+{ "method": "render.set_weather", "params": { "preset": "storm", "strike": { "position": [0.0, 0.0, 0.0], "seed": 1 } } }
+```
+
+Checks: `regia_vfx/tests/lightning.rs` (bit-equal geometry, the pinned hash, the envelope, a
+strike that lights its frame and is gone after `duration_s`), `regia_vfx/tests/lightning_frame.rs`
+(GPU: the strike frame is brighter than the frames before it and the frame after the duration
+is back at that baseline; skipped when no device comes up), `regia_render` `sky_flash_tests`
+(zero flash adds nothing; a flash lights the sky rows, the fill and the ambient; two fills
+combine by illuminance), `regia_scene` `sky_flash_sanitizes_its_radiance`, and
+`regia_agent::weather` (the hash is stable across ids, `render.set_weather`'s `strike` matches
+it, a bad strike answers `F0002` and leaves `Weather` absent).
+
+## Dust and ash (ADR-16458)
+
+Nothing dry falls until `precipitation_kind` is `dust`, `ash` or `custom:N`. `auto`, `rain`,
+`snow` and `sleet` are water and draw no motes. There is no new method: `render.set_weather`,
+`render.get_weather` and `render.precipitation` grow fields.
+
+A dust, ash or custom weather drops no water and does not wet surfaces. Its loading is
+`precipitation²` (`rates.particulate`, `0..1`). Extinction is `3.912 × precipitation² /
+visibility_m` of the look. The fog stays the air's grey; the look's tint colors the motes.
+
+Looks live in `config/weather.ron` (format v2) under `particulates`:
+
+- `dust` (default): visibility 500 m, tint `[0.55, 0.42, 0.28]`, fall 0.4 m/s, size 1.5 mm, opacity 0.6.
+- `ash` (default): visibility 800 m, tint `[0.25, 0.25, 0.25]`, fall 0.8 m/s, size 3.0 mm, opacity 0.8.
+- `custom`: a list. `custom:N` uses entry `N`.
+
+A v1 file still loads. `regia upgrade-project` rewrites only `format_version`. A preset that names
+`Custom(N)` past the list is refused at load. At run time a handle past the list uses the dust
+look. `render.set_weather` rejects `custom:N` past the list with `F0002` and changes nothing,
+including the weather that was already set.
+
+Motes use the snow budget and the flake draw, after the flakes. With loading 0 the instance count
+stays the flake count. `render.get_weather` `rates` includes `particulate`, and
+`precipitation_kind` is the label (`dust`, `ash`, `custom:N`, or a water name).
+`render.precipitation` `drawn` and `wanted` include `particulates`. Hail is still rejected.
+
+```json
+{ "method": "render.set_weather", "params": { "precipitation_kind": "dust", "precipitation": 1.0 } }
+{ "method": "render.set_weather", "params": { "precipitation_kind": "custom:0", "precipitation": 0.5 } }
+```
+
+Checks: `regia_vfx` weather model tests (a particulate thickens the air and drops no water; a blend
+keeps the loaded look), `regia_vfx` weather config tests (a v1 file loads, looks validate, a
+`Custom` past the list is refused), `regia_vfx` precip tests (`a_dust_storm_draws_motes_and_no_water`),
+`regia_agent::weather` (`set_takes_the_particulate_kinds`: dust and ash set, `custom:0` past an
+empty list answers `F0002` and leaves the weather), and the format corpus fixture `weather/v2.ron`.

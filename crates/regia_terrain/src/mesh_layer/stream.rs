@@ -962,7 +962,7 @@ pub fn load_layer_chunk_mesh(
         RenderMesh::from_cooked_rigid(&loaded.mesh)
     } else if let Some(dir) = cooked_dir {
         let path = dir.join(regia_asset::cooked_file_name(id));
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = regia_asset::cook_set::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let loaded = regia_asset::load_mesh_bytes(&bytes).map_err(|e| e.to_string())?;
         RenderMesh::from_cooked_rigid(&loaded.mesh)
     } else {
@@ -1128,7 +1128,7 @@ pub fn layer_material(
         regia_render::cooked_model::load_cooked_standard_material(server, id).map_err(|e| e.to_string())
     } else if let Some(dir) = cooked_dir {
         let path = dir.join(regia_asset::cooked_file_name(id));
-        std::fs::read(&path)
+        regia_asset::cook_set::read(&path)
             .map_err(|e| format!("{}: {e}", path.display()))
             .and_then(|bytes| regia_asset::load_material_bytes(&bytes).map_err(|e| e.to_string()))
             .map(|(_, cooked)| regia_render::CpuMaterial::from_authored(&cooked.authored))
@@ -1309,6 +1309,12 @@ pub fn drive_layer_stream(
                     TerrainLayerChunk {
                         layer: draw.key.layer,
                         node: cooked.grid.node(draw.key.x, draw.key.z),
+                        lod,
+                    },
+                    regia_render::lightmap::LayerChunkLightmapKey {
+                        layer: layer.id.clone(),
+                        x: draw.key.x,
+                        z: draw.key.z,
                         lod,
                     },
                 ));

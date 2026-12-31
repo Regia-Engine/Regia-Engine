@@ -6,6 +6,10 @@ geometry split by source node, with each node's identity, so a tool (a downstrea
 part picker, an outliner of the file) can build a part tree without spawning entities and without
 rewriting the file.
 
+This page reads the source file in the editor. In a running game, `scene.spawn_model` spawns the
+cooked model with the same node names
+([Runtime gameplay](runtime-gameplay.md#spawning-a-model-at-runtime)).
+
 ## `editor.model_nodes`
 
 Read-only, CPU only, nothing spawned. Params:

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use openusd::{sdf, tf, usd};
+use openusd::{sdf, tf, usd, vt};
 use regia_core::math::{Mat4, Quat, Vec3};
 
 use super::vfs::{LayerSet, display};
@@ -25,43 +25,41 @@ use crate::gltf_write::{
 // ---------------------------------------------------------------------------------------------
 
 /// The composed value of `prim.name`: its default, else its earliest time sample.
-fn value(prim: &usd::Prim, name: &str) -> Option<sdf::Value> {
+fn value(prim: &usd::Prim, name: &str) -> Option<vt::Value> {
     let attr = prim.attribute(name);
-    if let Ok(Some(v)) = attr.get::<sdf::Value>() {
+    if let Ok(Some(v)) = attr.get::<vt::Value>() {
         return Some(v);
     }
     let first = attr.time_sample_times().ok()?.first().copied()?;
-    attr.get_at::<sdf::Value>(usd::TimeCode::new(first))
-        .ok()
-        .flatten()
+    attr.get_at::<vt::Value>(usd::TimeCode::new(first)).ok().flatten()
 }
 
-fn f64_of(v: &sdf::Value) -> Option<f64> {
+fn f64_of(v: &vt::Value) -> Option<f64> {
     let out = match v {
-        sdf::Value::Float(f) => f64::from(*f),
-        sdf::Value::Double(d) => *d,
-        sdf::Value::Half(h) => f64::from(h.to_f32()),
-        sdf::Value::Int(i) => f64::from(*i),
+        vt::Value::Float(f) => f64::from(*f),
+        vt::Value::Double(d) => *d,
+        vt::Value::Half(h) => f64::from(h.to_f32()),
+        vt::Value::Int(i) => f64::from(*i),
         _ => return None,
     };
     out.is_finite().then_some(out)
 }
 
-fn vec2_of(v: &sdf::Value) -> Option<[f64; 2]> {
+fn vec2_of(v: &vt::Value) -> Option<[f64; 2]> {
     let out = match v {
-        sdf::Value::Vec2f(a) => [f64::from(a.x), f64::from(a.y)],
-        sdf::Value::Vec2d(a) => [a.x, a.y],
-        sdf::Value::Vec2h(a) => [f64::from(a.x.to_f32()), f64::from(a.y.to_f32())],
+        vt::Value::Vec2f(a) => [f64::from(a.x), f64::from(a.y)],
+        vt::Value::Vec2d(a) => [a.x, a.y],
+        vt::Value::Vec2h(a) => [f64::from(a.x.to_f32()), f64::from(a.y.to_f32())],
         _ => return None,
     };
     out.iter().all(|c| c.is_finite()).then_some(out)
 }
 
-fn vec3_of(v: &sdf::Value) -> Option<[f64; 3]> {
+fn vec3_of(v: &vt::Value) -> Option<[f64; 3]> {
     let out = match v {
-        sdf::Value::Vec3f(a) => [f64::from(a.x), f64::from(a.y), f64::from(a.z)],
-        sdf::Value::Vec3d(a) => [a.x, a.y, a.z],
-        sdf::Value::Vec3h(a) => [
+        vt::Value::Vec3f(a) => [f64::from(a.x), f64::from(a.y), f64::from(a.z)],
+        vt::Value::Vec3d(a) => [a.x, a.y, a.z],
+        vt::Value::Vec3h(a) => [
             f64::from(a.x.to_f32()),
             f64::from(a.y.to_f32()),
             f64::from(a.z.to_f32()),
@@ -72,21 +70,21 @@ fn vec3_of(v: &sdf::Value) -> Option<[f64; 3]> {
 }
 
 /// A quaternion as `[x, y, z, w]`.
-fn quat_of(v: &sdf::Value) -> Option<[f64; 4]> {
+fn quat_of(v: &vt::Value) -> Option<[f64; 4]> {
     let out = match v {
-        sdf::Value::Quatf(q) => [q.x, q.y, q.z, q.w].map(f64::from),
-        sdf::Value::Quatd(q) => [q.x, q.y, q.z, q.w],
-        sdf::Value::Quath(q) => [q.x, q.y, q.z, q.w].map(|c| f64::from(c.to_f32())),
+        vt::Value::Quatf(q) => [q.x, q.y, q.z, q.w].map(f64::from),
+        vt::Value::Quatd(q) => [q.x, q.y, q.z, q.w],
+        vt::Value::Quath(q) => [q.x, q.y, q.z, q.w].map(|c| f64::from(c.to_f32())),
         _ => return None,
     };
     out.iter().all(|c| c.is_finite()).then_some(out)
 }
 
-fn vec2s_of(v: &sdf::Value) -> Option<Vec<[f64; 2]>> {
+fn vec2s_of(v: &vt::Value) -> Option<Vec<[f64; 2]>> {
     Some(match v {
-        sdf::Value::Vec2fVec(a) => a.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect(),
-        sdf::Value::Vec2dVec(a) => a.iter().map(|p| [p.x, p.y]).collect(),
-        sdf::Value::Vec2hVec(a) => a
+        vt::Value::Vec2fVec(a) => a.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect(),
+        vt::Value::Vec2dVec(a) => a.iter().map(|p| [p.x, p.y]).collect(),
+        vt::Value::Vec2hVec(a) => a
             .iter()
             .map(|p| [f64::from(p.x.to_f32()), f64::from(p.y.to_f32())])
             .collect(),
@@ -94,14 +92,14 @@ fn vec2s_of(v: &sdf::Value) -> Option<Vec<[f64; 2]>> {
     })
 }
 
-fn vec3s_of(v: &sdf::Value) -> Option<Vec<[f64; 3]>> {
+fn vec3s_of(v: &vt::Value) -> Option<Vec<[f64; 3]>> {
     Some(match v {
-        sdf::Value::Vec3fVec(a) => a
+        vt::Value::Vec3fVec(a) => a
             .iter()
             .map(|p| [f64::from(p.x), f64::from(p.y), f64::from(p.z)])
             .collect(),
-        sdf::Value::Vec3dVec(a) => a.iter().map(|p| [p.x, p.y, p.z]).collect(),
-        sdf::Value::Vec3hVec(a) => a
+        vt::Value::Vec3dVec(a) => a.iter().map(|p| [p.x, p.y, p.z]).collect(),
+        vt::Value::Vec3hVec(a) => a
             .iter()
             .map(|p| {
                 [
@@ -115,36 +113,36 @@ fn vec3s_of(v: &sdf::Value) -> Option<Vec<[f64; 3]>> {
     })
 }
 
-fn floats_of(v: &sdf::Value) -> Option<Vec<f64>> {
+fn floats_of(v: &vt::Value) -> Option<Vec<f64>> {
     Some(match v {
-        sdf::Value::FloatVec(a) => a.iter().map(|f| f64::from(*f)).collect(),
-        sdf::Value::DoubleVec(a) => a.clone(),
-        sdf::Value::HalfVec(a) => a.iter().map(|h| f64::from(h.to_f32())).collect(),
+        vt::Value::FloatVec(a) => a.iter().map(|f| f64::from(*f)).collect(),
+        vt::Value::DoubleVec(a) => a.clone(),
+        vt::Value::HalfVec(a) => a.iter().map(|h| f64::from(h.to_f32())).collect(),
         _ => return None,
     })
 }
 
-fn ints_of(v: &sdf::Value) -> Option<Vec<i64>> {
+fn ints_of(v: &vt::Value) -> Option<Vec<i64>> {
     Some(match v {
-        sdf::Value::IntVec(a) => a.iter().map(|i| i64::from(*i)).collect(),
-        sdf::Value::UintVec(a) => a.iter().map(|i| i64::from(*i)).collect(),
-        sdf::Value::Int64Vec(a) => a.clone(),
+        vt::Value::IntVec(a) => a.iter().map(|i| i64::from(*i)).collect(),
+        vt::Value::UintVec(a) => a.iter().map(|i| i64::from(*i)).collect(),
+        vt::Value::Int64Vec(a) => a.clone(),
         _ => return None,
     })
 }
 
-fn token_of(v: &sdf::Value) -> Option<String> {
+fn token_of(v: &vt::Value) -> Option<String> {
     match v {
-        sdf::Value::Token(t) => Some(t.as_str().to_string()),
-        sdf::Value::String(s) => Some(s.clone()),
+        vt::Value::Token(t) => Some(t.as_str().to_string()),
+        vt::Value::String(s) => Some(s.clone()),
         _ => None,
     }
 }
 
-fn tokens_of(v: &sdf::Value) -> Option<Vec<String>> {
+fn tokens_of(v: &vt::Value) -> Option<Vec<String>> {
     match v {
-        sdf::Value::TokenVec(t) => Some(t.iter().map(|t| t.as_str().to_string()).collect()),
-        sdf::Value::StringVec(s) => Some(s.clone()),
+        vt::Value::TokenVec(t) => Some(t.iter().map(|t| t.as_str().to_string()).collect()),
+        vt::Value::StringVec(s) => Some(s.clone()),
         _ => None,
     }
 }
@@ -170,7 +168,7 @@ fn prim_name(prim: &usd::Prim) -> String {
 }
 
 /// A UsdLux input: `inputs:<name>`, else the pre-2021 unprefixed `<name>`.
-fn lux(prim: &usd::Prim, name: &str) -> Option<sdf::Value> {
+fn lux(prim: &usd::Prim, name: &str) -> Option<vt::Value> {
     value(prim, &format!("inputs:{name}")).or_else(|| value(prim, name))
 }
 
@@ -188,8 +186,8 @@ fn axis_rotation(axis: char, degrees: f64) -> Mat4 {
 }
 
 /// One transform operation as a column-vector matrix (UsdGeomXformOp).
-fn op_matrix(kind: &str, v: &sdf::Value) -> Option<Mat4> {
-    let as_vec3 = |v: &sdf::Value| vec3_of(v).map(|a| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32));
+fn op_matrix(kind: &str, v: &vt::Value) -> Option<Mat4> {
+    let as_vec3 = |v: &vt::Value| vec3_of(v).map(|a| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32));
     Some(match kind {
         "translate" => Mat4::from_translation(as_vec3(v)?),
         "scale" => Mat4::from_scale(as_vec3(v).or_else(|| f64_of(v).map(|s| Vec3::splat(s as f32)))?),
@@ -201,7 +199,7 @@ fn op_matrix(kind: &str, v: &sdf::Value) -> Option<Mat4> {
         "transform" => match v {
             // Row-major with row vectors: its flat array is the column-major array of the
             // column-vector matrix.
-            sdf::Value::Matrix4d(m) => {
+            vt::Value::Matrix4d(m) => {
                 let cols = m.0.map(|c| c as f32);
                 if cols.iter().all(|c| c.is_finite()) {
                     Mat4::from_cols_array(&cols)
@@ -325,7 +323,7 @@ struct TextureInput {
 /// A preview surface input: a constant, a texture, or nothing authored.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Input {
-    value: Option<sdf::Value>,
+    value: Option<vt::Value>,
     texture: Option<TextureInput>,
 }
 
@@ -757,7 +755,7 @@ impl<T: Copy> Primvar<T> {
 }
 
 fn interpolation(attr: &usd::Attribute, fallback: &str) -> String {
-    attr.get_metadata::<tf::Token>("interpolation")
+    attr.metadata::<tf::Token>("interpolation")
         .ok()
         .flatten()
         .map_or_else(|| fallback.to_string(), |t| t.as_str().to_string())
@@ -767,7 +765,7 @@ fn primvar<T>(
     prim: &usd::Prim,
     name: &str,
     fallback: &str,
-    read: impl Fn(&sdf::Value) -> Option<Vec<T>>,
+    read: impl Fn(&vt::Value) -> Option<Vec<T>>,
 ) -> Option<Primvar<T>> {
     let values = value(prim, name).as_ref().and_then(read)?;
     let attr = prim.attribute(name);
@@ -882,7 +880,7 @@ impl Converter<'_> {
             }
         }
         let left_handed = token_attr(prim, "orientation").as_deref() == Some("leftHanded");
-        let double_sided = value(prim, "doubleSided").is_some_and(|v| matches!(v, sdf::Value::Bool(true)));
+        let double_sided = value(prim, "doubleSided").is_some_and(|v| matches!(v, vt::Value::Bool(true)));
         let normals = primvar(prim, "primvars:normals", "faceVarying", vec3s_of)
             .or_else(|| primvar(prim, "normals", "vertex", vec3s_of));
         let uv_names = uv_set_names(prim);
@@ -937,14 +935,23 @@ impl Converter<'_> {
             .iter()
             .map(|n| n.trim_start_matches("primvars:").to_string())
             .collect();
-        for (group, group_binding) in groups.iter().enumerate() {
+        // Each group's faces in face order: a mesh of many subsets reads every face once.
+        let mut group_faces: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
+        for (face, &group) in face_material.iter().enumerate() {
+            group_faces[group].push(face);
+        }
+        for (group_binding, own_faces) in groups.iter().zip(&group_faces) {
+            if own_faces.is_empty() {
+                continue;
+            }
             let mut primitive = GlbPrimitive::default();
             let mut unique: HashMap<Vec<u32>, u32> = HashMap::new();
             let mut normals_ok = normals.is_some();
             let mut uvs_ok = vec![true; uvs.len()];
             let mut corner_key: Vec<u32> = Vec::new();
-            for (face, &(first, count)) in faces.iter().enumerate() {
-                if face_material[face] != group || count < 3 {
+            for &face in own_faces {
+                let (first, count) = faces[face];
+                if count < 3 {
                     continue;
                 }
                 let corner_at = |k: usize| {
@@ -1223,7 +1230,7 @@ impl Converter<'_> {
             ));
             return None;
         }
-        if value(&shader, "inputs:useSpecularWorkflow").is_some_and(|v| matches!(v, sdf::Value::Int(1))) {
+        if value(&shader, "inputs:useSpecularWorkflow").is_some_and(|v| matches!(v, vt::Value::Int(1))) {
             self.warn(format!(
                 "{material}: the specular workflow is read as metallic-roughness"
             ));

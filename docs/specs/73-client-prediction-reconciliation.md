@@ -93,7 +93,9 @@ pub struct InputCommand<I: NetInput> { pub tick: NetTick, pub value: I }
 
 - The client knows the server tick of the newest state packet and the round-trip estimate from the transport. Its target lead is
   `ceil(rtt / 2 / step) + margin_target` ticks, where `margin_target` defaults to 2 ticks and grows by 1 for every 4 ms of jitter
-  (standard deviation of the one-way delay estimate), up to 8.
+  (standard deviation of the one-way delay estimate), up to 8. At the thin-uplink cadence of one input frame every `k` ticks (ADR-11160)
+  it also grows by `k - 1` (within the same cap): the server measures its margin against a frame's newest command, and the oldest of the
+  `k - 1` held commands the frame also carries has `k - 1` ticks less (ADR-16165).
 - **Small error** (the reported buffer margin is off its target by at most `prediction.dilation_window_ticks`, default 8): the client adjusts
   its fixed step length by up to ±5 % (`FixedTime.hz` scaled) until the margin is back on target. Gameplay `dt` stays the nominal step; only
   how often steps run changes. Built as inserted or skipped predicted ticks (ADR-1793 (3)): one extra predicted tick (same input) or one
@@ -101,9 +103,11 @@ pub struct InputCommand<I: NetInput> { pub tick: NetTick, pub value: I }
 - **Large error** (more than the window, or the margin is negative for 10 consecutive ticks): the client jumps its tick to the target and
   logs `net.lead_resync` at info. Inputs for skipped ticks are never sent; ticks jumped backward are not re-sent either (the client holds its
   input stream until its tick passes the newest acknowledged tick).
-- **Stale margin (ADR-4915).** The reported margin is an average over the last commands, so after an adjustment part of it still
-  describes the old lead. Both rules above read the margin expected once the adjustments in flight are reflected: an adjustment counts as
-  reflected from the first command sent after it (a forward jump: its new tick; a backward jump: where the held stream resumes). A
+- **Stale margin (ADR-4915).** The reported margin is an average over the last input frames (`MARGIN_WINDOW`), so after an adjustment
+  part of it still describes the old lead. Both rules above read the margin expected once the adjustments in flight are reflected: an
+  adjustment counts as reflected from the first command sent after it (a forward jump: its new tick; a backward jump: where the held stream
+  resumes), one share per acknowledged frame sent after it. The share is counted in frames, not ticks: at the thin-uplink cadence of one
+  frame every `k` ticks (ADR-11160) the window spans `k` times as many ticks (ADR-16165). A
   transport that has not sampled its round trip yet (`LinkStats::rtt_ms` 0) gives no RTT; the lead then uses its own estimate.
 - The predicted tick is exposed as `NetClock { client_tick: NetTick, server_tick_estimate: NetTickFrac, interp_tick: NetTickFrac, lead,
   rtt_ms, jitter_ms }` (resource). `server_tick_estimate` and `interp_tick` are maintained by spec 74 § 4 (from packet arrival times);
@@ -206,9 +210,38 @@ used the client's command for S, or a repeat).
 
 ### 6.5 Proxies during prediction
 
-- Proxies are not rolled back and not re-simulated. During resimulation, predicted systems that read a proxy's pose see its pose as of the
-  frame (the interpolated pose, spec 74), the same as during the original prediction of the current tick. Interactions with proxies
-  (pushing another player) can therefore mispredict and are corrected by the server; this is the expected limitation.
+- Proxies are not rolled back and not re-simulated by default. During resimulation, predicted systems that read a proxy's pose see its pose as of the
+  frame (the interpolated pose, spec 74), the same as during the original prediction of the current tick. Interactions with non-predicted proxies
+  (pushing another player, or a rigid body with `ReplicatedBody::predict == false`) can therefore mispredict and are corrected by the server; this is the expected limitation.
+- **Opt-in pushed rigid-body props (ADR-16963).** A replicated rigid body with `ReplicatedBody::predict == true`
+  (default `false`) may enter a client-local prediction set when touched or pre-swept by the local client's own
+  predicted character or vehicle, along with contacting opt-in neighbors up to `BodyPredictionPolicy::depth`
+  (default `2`, range `0..=8`), capped at `BodyPredictionPolicy::cap` simultaneously predicted props per client
+  (default `16`, range `0..=256`; past the cap, the farthest props stay or return to proxies with refusal reason
+  `cap_exceeded`). Props leave the set back to kinematic proxies after `BodyPredictionPolicy::quiet_ticks`
+  (default `20`, range `1..=600`) consecutive quiet ticks without active pusher contact. Props in the set simulate
+  dynamically in a `Mode::Strict` `PhysicsPrediction` subset (`World::step_body_subset`), roll back and replay from
+  bit-exact checkpoints on server disagreement, and smooth entry, reconciliation and exit through
+  `CorrectionSmoother` so drawn motion stays continuous. Non-set props remain kinematic proxies (`set_target_transform`)
+  and the server stays the sole authority with no new client claims. The protocol version is
+  unchanged. Both peers need the updated `ReplicatedBody` layout, including its opt-in bit.
+  - **Shared character contact (ADR-17083).** After movement, measure the capsule against the
+    prop's collider. Allow the controller skin plus 5 mm, and one step of travel for a reported
+    sweep hit. Ignore the supporting body and normals more than 60 degrees from horizontal.
+    For a single closing contact, apply `m_c m_p / (m_c + m_p) * (v_c - v_p)` along the horizontal
+    normal at the prop's center of mass. Speeds are projections onto that normal. Use the faster
+    of actual and desired horizontal character velocities. A speculative sweep admits a body
+    without an impulse. The server skips the controller impulse on these bodies (spec 15 § 4).
+    Solve simultaneous pushes together using the mass-weighted squared velocity change of the
+    prop and squared positive closing speeds of the characters.
+  - **Rewind boundaries.** A snapshot at tick S describes the result of stepping S − 1. Compare it
+    to the saved end pose, then apply its correction before the pushes at S. Keep each correction
+    with that tick's inputs so a rewind from an earlier character tick also consumes it. Recompute
+    character contacts against the recorded start pose. Discard checkpoints that can restore
+    removed colliders or omit new terrain. A correction outside the window starts a fresh history.
+  - **Presentation.** Motion toward the displayed pose absorbs accumulated offset. The proportional
+    correction closes 8% of the offset per tick, capped at 25 mm. The two-client acceptance scenario
+    measures total displayed displacement per tick, including motion, against 30 mm on each client.
 - Collisions against static geometry are exact on both sides.
 
 ### 6.6 Moving bases
@@ -317,6 +350,8 @@ prediction: (
 
 - The input type's codec is part of the protocol hash (spec 70 § 6.1).
 - Net-settings v5 adds `prediction.max_correction_speed_mps`; older settings migrate with the 5 m/s default (ADR-10900).
+- Net-settings v6 adds `prediction.input_delay` (`InputDelayPolicy`, default off, ADR-16447); older settings migrate with input delay off.
+- Net-settings v6 also folds in `prediction.tiered` (`TieredPredictionSettings`, default `enabled: false`, ADR-16727, folded into the unreleased v6 under ADR-7724 and ADR-17213); older settings migrate with tiered prediction off. When enabled, Near entities re-simulate, Mid entities snap and blend via `NetVisualOffset`, and Far entities linearly extrapolate without re-running `PredictedUpdate`.
 - Format page `docs/formats/net-ron.md` (created with spec 70) lists the `prediction` keys; every key has a serde default.
 
 ## 11. Determinism
@@ -389,14 +424,15 @@ Loopback hub with a conditioner in ticks (spec 70 § 10). "Latency 6 ticks" = 10
 
 ## 15. Out of scope
 
-Predicting proxies (spec 74 extrapolates them instead); rolling back the whole world; client-side hit decisions (the server decides with
-spec 75); deterministic lockstep for RTS-style games; prediction of physics-simulated rigid bodies other than characters (a later spec may
-add predicted rigid bodies; until then they are proxies). Parked (O-SPECOUT, ADR-10625).
+Predicting remote players or non-opt-in proxies (spec 74 extrapolates them instead); rolling back the whole world; client-side hit decisions (the server decides with
+spec 75); prediction of physics-simulated rigid bodies other than characters (parked, ADR-12195), except the pushed props that opt in
+(§ 6.5, ADR-16963); deterministic lockstep for RTS-style games; ragdolls, destruction and multi-player jointed prop graphs.
 
 Core-level rigid-body prediction exists below this spec: `regia_phys_core::predict` (checkpoints, rewind, re-simulation and
-correction smoothing over a Physics v2 world) and its ECS facade `regia_physics::prediction::PhysicsPrediction` (spec 15 § 9). A host
-can drive them directly. Wiring them to networked ECS entities through this spec's history and reconcile systems stays out of scope
-until after the v1 alpha (ADR-14720).
+correction smoothing over a Physics v2 world) and its ECS facade `regia_physics::prediction::PhysicsPrediction` (spec 15 § 9).
+Opt-in client-side contact prediction for pushed `ReplicatedBody` props (§ 6.5, ADR-16963) bridges `NetBodyPlugin` onto
+`PhysicsPrediction` via `World::step_body_subset` without altering the wire protocol or granting client authority; server-side
+ownership validation and handback remain separate server work.
 
 ## 16. Provenance
 
@@ -443,3 +479,14 @@ None. Review notes (ADR-1585): the design (one command per tick on the server cl
 visual-offset smoothing, predicted spawn keys) is general and shares no names with the set's movement-component description; the
 set was used only to find edge cases (§ intro). `step_character` gains a collision-backend parameter because the built system removes
 that resource while stepping. The host-visible `MoveResult.ground_entity` field is listed under Upgrade in the builder's release note.
+
+## 18. As built: per-connection input delay (ADR-16447)
+
+Spec 120 addendum A1 adds an opt-in per-connection `InputDelayPolicy { min_ticks, max_ticks, max_predicted_ticks }`
+(default off) in `regia_net::input_delay`, re-exported from `regia_net::predict`, `regia_net::predict_driver`, and the
+crate root. `config/net.ron` moves from format v5 to v6 with `prediction.input_delay` and a migrator from v1–v5.
+Input stamping (`stamp_tick`), wire packets, and the protocol hash are unchanged; the predicted present `P = T - d`
+moves via § 9.3 fractional dilation so reconciles re-run `(S, P]` (`d` fewer ticks) without jumping ticks or dropping
+one-step presses. `net.prediction` adds `input_delay_ticks`, `predicted_ticks`, `resim_ticks_saved`, and
+`input_delay_policy`; `net.set_input_delay` updates the per-connection policy in dev builds (`input_delay_out_of_range`,
+`net_dev_only`, `net_not_client`, `net_not_running`).

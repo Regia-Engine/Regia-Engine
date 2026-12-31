@@ -326,7 +326,7 @@ pub fn commit_loaded(
     save: bool,
 ) -> Result<Value, RpcError> {
     let path = manifest_path(root);
-    let before = std::fs::read_to_string(&path).map_err(|error| {
+    let before = regia_agent::confined_fs::read_to_string(&path).map_err(|error| {
         let shown = path.display().to_string();
         rpc(err("hygiene_no_project", format!("cannot read {shown}: {error}")))
     })?;
@@ -348,7 +348,7 @@ pub fn commit_loaded(
     state
         .save(root)
         .map_err(|message| rpc(err("hygiene_params", message)))?;
-    let after = std::fs::read_to_string(&path).map_err(|error| {
+    let after = regia_agent::confined_fs::read_to_string(&path).map_err(|error| {
         let shown = path.display().to_string();
         rpc(err(
             "hygiene_params",
@@ -1159,7 +1159,7 @@ pub fn policy_section(
     }
     ui.horizontal(|ui| {
         ui.label(tr!("ed-hygiene-policy-rule", "Rule"));
-        ui.text_edit_singleline(&mut form.rule_id);
+        ui.add(crate::controls::floor_text_line(ui, &mut form.rule_id));
         if form.rule_kind.is_empty() {
             form.rule_kind = "string".to_owned();
         }
@@ -1170,16 +1170,16 @@ pub fn policy_section(
                     ui.selectable_value(&mut form.rule_kind, kind.to_owned(), kind);
                 }
             });
-        ui.text_edit_singleline(&mut form.rule_body);
+        ui.add(crate::controls::floor_text_line(ui, &mut form.rule_body));
         if ui.button(tr!("ed-hygiene-policy-add-rule", "Add rule")).clicked() {
             *status = add_rule(world, root, state, form);
         }
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-hygiene-policy-allowance", "Allowance"));
-        ui.text_edit_singleline(&mut form.allow_rule);
-        ui.text_edit_singleline(&mut form.allow_path);
-        ui.text_edit_singleline(&mut form.allow_reason);
+        ui.add(crate::controls::floor_text_line(ui, &mut form.allow_rule));
+        ui.add(crate::controls::floor_text_line(ui, &mut form.allow_path));
+        ui.add(crate::controls::floor_text_line(ui, &mut form.allow_reason));
         if ui
             .button(tr!("ed-hygiene-policy-add-allowance", "Add allowance"))
             .clicked()
@@ -1349,12 +1349,13 @@ impl EditorCommand for HygienePolicyEdit {
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    crate::atomic_write::guard_direct_write(path)?;
     let tmp = path.with_extension("toml.new");
-    std::fs::write(&tmp, text.as_bytes()).map_err(|error| {
+    regia_agent::confined_fs::write(&tmp, text.as_bytes()).map_err(|error| {
         let shown = tmp.display().to_string();
         format!("cannot write {shown}: {error}")
     })?;
-    std::fs::rename(&tmp, path).map_err(|error| {
+    regia_agent::confined_fs::rename(&tmp, path).map_err(|error| {
         let _ = std::fs::remove_file(&tmp);
         let shown = path.display().to_string();
         format!("cannot rename to {shown}: {error}")
@@ -1812,7 +1813,7 @@ fn cli_worker(shared: Arc<Mutex<AuditState>>, generation: u64, command: Vec<Stri
     let Some(program) = command.first() else {
         return;
     };
-    let mut process = std::process::Command::new(program);
+    let mut process = regia_core::program::command_at(program);
     process
         .args(&command[1..])
         .stdin(std::process::Stdio::null())
@@ -1894,13 +1895,13 @@ fn kill_pid(pid: u32) {
     #[cfg(unix)]
     {
         let group = format!("-{pid}");
-        let _ = std::process::Command::new("kill")
+        let _ = regia_core::program::command("kill")
             .args(["-KILL", "--", &group])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        let _ = std::process::Command::new("kill")
+        let _ = regia_core::program::command("kill")
             .args(["-KILL", "--", &pid.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1909,7 +1910,7 @@ fn kill_pid(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        let _ = std::process::Command::new(regia_core::program::system_program("taskkill.exe"))
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

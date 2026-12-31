@@ -470,3 +470,6 @@ fn merge(a: Cluster, b: Cluster) -> Cluster {
 
 #[cfg(test)]
 mod tests;
+
+/// Collision-aware distance scoring and fixed-seed cut-plane search for collision cooking.
+pub mod collision_aware;

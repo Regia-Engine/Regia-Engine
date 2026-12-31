@@ -71,7 +71,7 @@ impl SwayHost {
             "xwayland disable\noutput HEADLESS-1 mode 1280x720\nseat seat0 fallback true\nfocus_follows_mouse no\ndefault_border none\n",
         )?;
         let compositor_log = fs::File::create(out.join("compositor.log"))?;
-        let child = Command::new("sway")
+        let child = regia_core::program::command("sway")
             .args(["--config"])
             .arg(config)
             .env("XDG_RUNTIME_DIR", &runtime)
@@ -184,7 +184,7 @@ impl SwayHost {
     }
     fn tool(&mut self, program: &str, args: &[String]) -> Result<()> {
         self.check()?;
-        let mut command = Command::new(program);
+        let mut command = regia_core::program::command_at(program);
         command
             .args(args)
             .stdin(Stdio::null())

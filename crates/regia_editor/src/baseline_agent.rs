@@ -27,7 +27,11 @@ fn bad(code: &str, message: impl Into<String>, hint: impl Into<String>) -> RpcEr
 // ---------------------------------------------------------------------------------------------
 // Preferences
 
-fn pref_json(prefs: &EditorPreferences, def: &crate::editor_prefs::PrefDef) -> Value {
+fn pref_json(
+    prefs: &EditorPreferences,
+    os: &regia_platform::OsAccessibilitySettings,
+    def: &crate::editor_prefs::PrefDef,
+) -> Value {
     let (min, max, choices) = match def.kind {
         PrefKind::Int { min, max } => (json!(min), json!(max), Value::Null),
         PrefKind::Float { min, max } => (json!(min), json!(max), Value::Null),
@@ -42,6 +46,8 @@ fn pref_json(prefs: &EditorPreferences, def: &crate::editor_prefs::PrefDef) -> V
         "kind": def.kind.name(),
         "tier": def.tier.name(),
         "value": prefs.get(def.key).map(|v| v.to_json()),
+        "effective": crate::os_accessibility::effective(prefs, os, def.key).map(|v| v.to_json()),
+        "source": crate::os_accessibility::source(prefs, os, def.key).name(),
         "default": def.default.value().to_json(),
         "is_default": prefs.is_default(def.key),
         "changed": !prefs.is_default(def.key),
@@ -56,13 +62,14 @@ fn prefs_reply(world: &World, query: &str) -> Value {
         .get_resource::<EditorPreferences>()
         .cloned()
         .unwrap_or_default();
+    let os = crate::os_accessibility::current(world);
     let store = world.get_resource::<PrefsStore>().cloned().unwrap_or_default();
     let path = world
         .get_resource::<EditorConfigPaths>()
         .and_then(EditorConfigPaths::prefs_file);
     let rows: Vec<Value> = EditorPreferences::search(query)
         .into_iter()
-        .map(|def| pref_json(&prefs, def))
+        .map(|def| pref_json(&prefs, &os, def))
         .collect();
     json!({
         "query": query,
@@ -276,6 +283,8 @@ fn keymap_reply(world: &World) -> Value {
                 } else {
                     crate::editor_keymap::builtin_scope(def.id).name()
                 },
+                "mouse": keymap.mouse.get(def.id).map(|b| b.chord.label()),
+                "mouse_scope": keymap.mouse.get(def.id).map(|b| b.scope.name()),
             })
         })
         .collect();
@@ -289,14 +298,13 @@ fn keymap_reply(world: &World) -> Value {
         "path": path.as_ref().map(|p| p.display().to_string()),
         "format_version": crate::editor_keymap::EDITOR_KEYMAP_FORMAT_VERSION,
         "saved": path.is_some()
-            && store.saved == keymap.bindings
-            && store.saved_scopes == keymap.scopes
+            && store.holds(&keymap)
             && store.read_only.is_none(),
         "read_only": store.read_only,
         "problems": store.problems,
         "scopes": ShortcutScope::ALL.iter().map(|s| s.name()).collect::<Vec<_>>(),
         "active_preset": store.active_preset_for(&keymap),
-        "unknown_commands": store.unknown.keys().collect::<Vec<_>>(),
+        "unknown_commands": store.unknown.ids(),
     })
 }
 
@@ -305,15 +313,24 @@ fn keymap_get(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     Ok(keymap_reply(world))
 }
 
-/// `editor.keymap_bind { bindings }`: all or nothing.
+/// `editor.keymap_bind { bindings?, mouse?, scope? }`: all or nothing.
 fn keymap_bind(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let bindings = params.get("bindings").and_then(Value::as_object).ok_or_else(|| {
-        bad(
-            "bad_binding",
-            "`bindings` must be an object of command id: chord or null",
-            "{ \"view.toggle_grid\": \"Ctrl+G\" }",
-        )
-    })?;
+    let table = |name: &str, message: &str, hint: &str| match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(table)) => Ok(Some(table)),
+        Some(_) => Err(bad("bad_binding", message, hint)),
+    };
+    let keys_text = "`bindings` must be an object of command id: chord or null";
+    let keys_hint = "{ \"view.toggle_grid\": \"Ctrl+G\" }";
+    let bindings = table("bindings", keys_text, keys_hint)?;
+    let mouse = table(
+        "mouse",
+        "`mouse` must be an object of command id: mouse shortcut or null",
+        "{ \"view.toggle_grid\": \"Ctrl+MouseBack\" }",
+    )?;
+    if bindings.is_none() && mouse.is_none() {
+        return Err(bad("bad_binding", keys_text, keys_hint));
+    }
     // `scope` (ADR-7767) applies to every binding of the call; absent is global, as before scopes.
     let scope = match params.get("scope") {
         None | Some(Value::Null) => ShortcutScope::Global,
@@ -327,7 +344,7 @@ fn keymap_bind(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     };
     let mut keymap = world.get_resource::<CommandKeymap>().cloned().unwrap_or_default();
     let mut moved = Vec::new();
-    for (id, keys) in bindings {
+    for (id, keys) in bindings.into_iter().flatten() {
         if crate::command_palette::find(id).is_none() {
             return Err(bad(
                 "unknown_command",
@@ -370,6 +387,11 @@ fn keymap_bind(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 }
             }
             _ => return Err(bad("bad_binding", format!("{id}: a chord string or null"), "")),
+        }
+    }
+    for (id, button) in mouse.into_iter().flatten() {
+        if let Some(from) = crate::command_palette::bind_mouse_json(&mut keymap, id, button, scope)? {
+            moved.push(json!({ "keys": button, "from": from, "to": id }));
         }
     }
     world.insert_resource(keymap);
@@ -478,16 +500,13 @@ fn keymap_export(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .unwrap_or_default();
     let text = keymap_to_text(&keymap, &unknown);
     crate::level_io::write_atomic(&path, text.as_bytes()).map_err(|e| bad("keymap_io", e, ""))?;
-    Ok(json!({ "path": path.display().to_string(), "bindings": keymap.bindings.len() }))
+    Ok(json!({ "path": path.display().to_string(), "bindings": keymap.bindings.len() + keymap.mouse.len() }))
 }
 
 /// `editor.keymap_reset`.
 fn keymap_reset(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     let mut keymap = world.get_resource::<CommandKeymap>().cloned().unwrap_or_default();
-    let n = keymap.bindings.len();
-    keymap.bindings.clear();
-    keymap.scopes.clear();
-    keymap.recording = None;
+    let n = keymap.clear();
     world.insert_resource(keymap);
     let mut out = keymap_reply(world);
     out["cleared"] = json!(n);
@@ -739,7 +758,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "prefs_get",
                 description: "The editor preferences (typed per-user settings: theme, UI scale, camera, viewport, autosave, layout) matching a search, with each value, default, kind and range, and where they are saved.",
                 params: &[QUERY],
-                result: "{ query, count, prefs: [{ key, category, label, description, kind, tier, value, default, is_default, changed, min, max, choices }], path, format_version, generation, saved, read_only, diagnostics, unknown_keys }",
+                result: "{ query, count, prefs: [{ key, category, label, description, kind, tier, value, effective, source: user | os | default, default, is_default, changed, min, max, choices }], path, format_version, generation, saved, read_only, diagnostics, unknown_keys }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -766,7 +785,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.prefs_reset",
                 tool: "prefs_reset",
-                description: "Return editor preferences to their defaults: the named keys, one category (the Preferences section, as Reset category does), or every one. unknown_pref, unknown_category.",
+                description: "Return editor preferences to their defaults (the theme, text scale and reduced motion to the OS setting when there is one): the named keys, one category (the Preferences section, as Reset category does), or every one. unknown_pref, unknown_category.",
                 params: &[
                     ParamSchema {
                         name: "keys",
@@ -871,9 +890,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.keymap_get",
                 tool: "keymap_get",
-                description: "Every editor command with its shortcut (the user's when bound, else the built-in one), the conflicts of the user shortcuts, and where the keymap is saved.",
+                description: "Every editor command with its shortcut (the user's when bound, else the built-in one) and mouse shortcut, the conflicts of the user shortcuts, and where the keymap is saved.",
                 params: &[],
-                result: "{ commands: [{ id, category, title, shortcut, default_shortcut, user, scope }], conflicts: [{ keys, command, shadows, scope }], path, format_version, saved, read_only, problems, unknown_commands, scopes, active_preset }",
+                result: "{ commands: [{ id, category, title, shortcut, default_shortcut, user, scope, mouse, mouse_scope }], conflicts: [{ keys, command, shadows, scope }], path, format_version, saved, read_only, problems, unknown_commands, scopes, active_preset }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -883,13 +902,19 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.keymap_bind",
                 tool: "keymap_bind",
-                description: "Set or clear user shortcuts, all or nothing. A chord already bound to another command in the same scope moves; Ctrl+Shift+P is reserved; a safety key (Escape, Ctrl+S, Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y) bound in a non-global scope is shortcut_safety_key. Saved to the user's editor_keymap.ron.",
+                description: "Set or clear user shortcuts, all or nothing. A chord already bound to another command in the same scope moves; Ctrl+Shift+P is reserved; a safety key (Escape, Ctrl+S, Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y) bound in a non-global scope is shortcut_safety_key. A mouse shortcut (middle, back or forward button) is set beside the key; a held command refuses one (shortcut_held_command). Saved to the user's editor_keymap.ron.",
                 params: &[
                     ParamSchema {
                         name: "bindings",
                         kind: "object",
-                        required: true,
-                        description: "{ command id: \"Ctrl+Shift+G\" | null } (null returns to the built-in shortcut).",
+                        required: false,
+                        description: "{ command id: \"Ctrl+Shift+G\" | null } (null returns to the built-in shortcut). Required unless mouse is given.",
+                    },
+                    ParamSchema {
+                        name: "mouse",
+                        kind: "object",
+                        required: false,
+                        description: "{ command id: \"Ctrl+MouseBack\" | null }: MouseMiddle, MouseBack or MouseForward with Ctrl (Cmd), Alt and Shift (null removes it).",
                     },
                     ParamSchema {
                         name: "scope",
@@ -976,7 +1001,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "layout_get",
                 description: "The editor's dock layout as last drawn: the tree of tab groups and splits by panel id, where it came from (default, project, user, session) and what the last restore dropped or added.",
                 params: &[],
-                result: "{ layout: { format_version, root, known_panels } | null, panels, source, dropped, added, pending_requests, format_version, panel_regions: { panel_id: [x,y,w,h] in logical points }, pixels_per_point: number | null, focused_widget: string | null }",
+                result: "{ layout: { format_version, root, known_panels, floating, instances, closed_tabs, grid, motion_db, pinned_inspectors } | null, panels, source, dropped, added, pending_requests, format_version, panel_regions: { panel_id: [x,y,w,h] in logical points }, pixels_per_point: number | null, focused_widget: string | null }",
                 mutating: false,
                 permission: Permission::Read,
             },

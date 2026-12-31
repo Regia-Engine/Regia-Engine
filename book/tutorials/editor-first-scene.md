@@ -8,6 +8,9 @@ so an agent (or a CI job) can follow the page too.
 The page is a test. `cargo test -p regia_editor --test book_tutorials` reads the `regia agent
 call` lines below and runs them, in order, against a headless editor; a step the editor refuses
 fails the test with this page's line number. If you change a step, run that test.
+`cargo xtask walkthrough --release DIR` runs the same steps against a packaged release and reports
+each one by its id, the word after `tutorial=` in this page's source
+([Game-developer walkthrough](../agents/walkthrough.md#tutorials-against-a-release)).
 
 For the same scene written as code, see [Your first scene](first-scene.md).
 
@@ -21,7 +24,7 @@ from the Blank template and opens its startup level, `assets/levels/main.level.r
 From a terminal, `regia new` writes the same files (the editor's `editor.new_project` agent
 method does too):
 
-```sh
+```sh,tutorial=new-project
 regia new "First Scene" --template blank
 cd first_scene
 ```
@@ -49,7 +52,7 @@ The agent does the same with the editor's undoable methods: `editor.spawn` makes
 with a transform (one undo step, and the guid a saved level needs), `editor.add_component` adds
 the `Primitive` shape (a 1 m box by default) and `editor.set_property` changes one field:
 
-```sh
+```sh,tutorial=place-shapes
 GROUND=$(regia agent call editor.spawn '{"name":"Ground","translation":[0,-0.1,0],"scale":[20,0.2,20]}' | jq .entity)
 regia agent call editor.add_component '{"entity":'"$GROUND"',"component":"Primitive"}'
 CRATE=$(regia agent call editor.spawn '{"name":"Crate","translation":[0,0.5,0]}' | jq .entity)
@@ -62,7 +65,7 @@ regia agent call editor.add_component '{"entity":'"$PILLAR"',"component":"Primit
 Moving the crate with the gizmo is one undoable edit; `editor.set_transform` is the same edit,
 and **Ctrl+Z** (`editor.undo`) takes it back:
 
-```sh
+```sh,tutorial=move-and-undo
 regia agent call editor.set_transform '{"entity":'"$CRATE"',"translation":[0,0.5,-1.5]}'
 regia agent call editor.undo
 regia agent call editor.redo
@@ -75,7 +78,7 @@ In the editor, create an empty entity (**File ▸ Create entity**, or the agent'
 sun or `PointLight` for a lamp. Its fields (direction, color, illuminance in lux, intensity in
 lumens, radius) are edited in place.
 
-```sh
+```sh,tutorial=light,screenshot
 SUN=$(regia agent call editor.spawn '{"name":"Sun"}' | jq .entity)
 regia agent call editor.add_component '{"entity":'"$SUN"',"component":"DirectionalLight"}'
 regia agent call editor.set_property '{"entity":'"$SUN"',"component":"DirectionalLight","path":"illuminance","value":100000.0}'
@@ -90,7 +93,7 @@ regia agent call scene.query_entities '{"name":"Lamp"}'
 **File ▸ Save level** (or **Save level as…**) writes the open level. The agent call saves it to its last path (here
 `assets/levels/main.level.ron`); pass `path` to save somewhere else:
 
-```sh
+```sh,tutorial=save
 regia agent call editor.save_level '{}'
 ```
 
@@ -104,7 +107,7 @@ world is not touched, so whatever happens in play is gone when you stop. **⏸ P
 The agent asks for the same, and waits on `editor.play_state` (each call is answered on an
 editor frame, so this is a wait on the editor, not on a clock):
 
-```sh
+```sh,tutorial=play
 regia agent call editor.play
 regia agent call editor.play_state  # until /mode == "playing"
 regia agent call editor.pause

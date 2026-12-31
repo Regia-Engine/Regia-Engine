@@ -20,10 +20,14 @@
 //!
 //! Hosts that retain authored LOD chains use [`load_cooked_models_all_lods`]. That opt-in path
 //! takes GPU-ready meshes as stored and builds compact meshes (old paks, Android) with MikkTSpace
-//! tangents at load, as the legacy loaders do; it keeps every authored part's material assignment
-//! and every generated index LOD. The legacy loaders stay LOD-zero-only.
-//! [`load_cooked_models_all_lods_with`] also keeps the cooked `COLOR_0` and morph targets on
-//! request ([`CookedModelLodsOptions`]); the default draw stays white.
+//! tangents at load, as the LOD 0 loaders do; it keeps every authored part's material assignment
+//! and every generated index LOD. [`load_cooked_models`] and [`load_cooked_models_with`] stay
+//! LOD-zero-only and share the same skin, vertex-color, morph-target and node-local stream options
+//! ([`CookedModelLodsOptions`]). Both loaders unpack cooked skins onto vertex influences by default
+//! and keep vertex colors white unless [`CookedModelLodsOptions::vertex_colors`] is requested.
+//! A skinned LOD 0 mesh also carries one identity joint matrix per joint (the bind pose);
+//! replace [`LabMesh::joints`] to animate. [`CookedModelDraws::vertex_spaces`] records which
+//! rigid parts `node_local` moved into node space.
 
 use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
@@ -41,7 +45,13 @@ use crate::{CompressedMaps, CompressedTexture, FrameMesh, LabMaterial, LabMesh, 
 mod all_lods;
 pub use all_lods::{
     CookedModelLodNode, CookedModelLodPart, CookedModelLods, CookedModelLodsError, CookedModelLodsOptions,
-    CookedVertexSpace, load_cooked_models_all_lods, load_cooked_models_all_lods_with,
+    CookedVertexSpace, load_cooked_model_all_lods_from, load_cooked_models_all_lods,
+    load_cooked_models_all_lods_with,
+};
+mod model_scene;
+pub use model_scene::{
+    ModelScene, ModelSceneNode, ModelScenePart, instance_entity_name, is_socket_node, load_model_scene,
+    node_entity_name, node_rotation, part_entity_name,
 };
 
 /// Errors from [`load_cooked_model`].
@@ -60,17 +70,71 @@ pub enum CookedModelError {
     /// The model lists no drawable part.
     #[error("model {0} has no LOD 0 parts")]
     Empty(AssetId),
+    /// The skin has more joints than one palette holds ([`crate::MAX_JOINTS_PER_SKIN`]).
+    /// [`crate::CpuMesh::from_cooked`] refuses the same skin.
+    #[error("mesh {id} skin has {joints} joints; the renderer draws at most {max} per skin")]
+    TooManyJoints {
+        /// The cooked mesh.
+        id: AssetId,
+        /// Joints in the skin.
+        joints: usize,
+        /// [`crate::MAX_JOINTS_PER_SKIN`].
+        max: usize,
+    },
 }
 
 /// The draws of one cooked model.
 #[derive(Clone, Debug, Default)]
 pub struct CookedModelDraws {
     /// One mesh per LOD 0 part; [`LabMesh::material`] indexes [`Self::materials`].
+    ///
+    /// A part with a skin has the four strongest influences on each vertex and
+    /// [`LabMesh::joints`] set to one identity matrix per joint (the bind pose). Submitting
+    /// that mesh draws the rest pose. Replace `joints` with the animated palette to deform it.
+    /// An empty palette is only a part with no skin, and those weights are zero: the forward
+    /// shader skins whenever the weight sum is non-zero, and an empty palette would read
+    /// another draw's joints.
     pub meshes: Vec<LabMesh>,
+    /// Authored second UV set (`TEXCOORD_1`) per LOD 0 part (parallel to [`Self::meshes`];
+    /// empty when the part was cooked without `TEXCOORD_1`, ADR-16579).
+    pub uv1s: Vec<Vec<[f32; 2]>>,
     /// One material per distinct cooked material (a part without one gets the default).
     pub materials: Vec<LabMaterial>,
     /// GPU bytes of the cooked texture chains the materials carry (block-compressed).
     pub texture_bytes: u64,
+    /// Unpacked skin per part in [`Self::meshes`] order (`None` when the part has no skin).
+    pub skins: Vec<Option<regia_asset::CpuSkin>>,
+    /// Unpacked sparse morph targets per part in [`Self::meshes`] order. Empty per part unless
+    /// requested via [`CookedModelLodsOptions::morph_targets`] (or when the mesh has none).
+    pub morph_targets: Vec<Vec<regia_asset::CpuMorphTarget>>,
+    /// Vertex space per part in [`Self::meshes`] order. [`CookedVertexSpace::Node`] when
+    /// `node_local` moved that rigid part into its node's space; [`CookedVertexSpace::Model`]
+    /// for the default load, a skinned part, a part with no node, or a world matrix that has
+    /// no inverse. A node-space part draws at the model's transform times the node's world.
+    pub vertex_spaces: Vec<CookedVertexSpace>,
+}
+
+impl CookedModelDraws {
+    /// Pack the morph targets of LOD 0 part `part_index` against
+    /// `self.meshes[part_index].vertices` for the morph pre-pass ([`crate::MeshMorphTargets`]).
+    /// Returns `Ok(None)` when `part_index` is out of range or that part has no targets.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::MorphTargets::new`].
+    pub fn morph_set(
+        &self,
+        part_index: usize,
+    ) -> Result<Option<std::sync::Arc<crate::MorphTargets>>, crate::MorphTargetsError> {
+        let (Some(mesh), Some(targets)) = (self.meshes.get(part_index), self.morph_targets.get(part_index))
+        else {
+            return Ok(None);
+        };
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        crate::MorphTargets::new(&mesh.vertices, targets).map(|set| Some(std::sync::Arc::new(set)))
+    }
 }
 
 /// The `model` sub-asset id of an imported glTF (`AssetId::sub_asset(gltf, "model")`).
@@ -110,15 +174,33 @@ const _: () = {
 ///
 /// # Errors
 ///
-/// The model, a part's mesh or a part's material fails to load, or the model has no LOD 0
-/// part. A texture that fails to load is a warning: the material draws without it (or as the
-/// neutral fallback for a missing base colour, as [`LabMaterial::from_cooked`] does).
+/// The model, a part's mesh or a part's material fails to load, the model has no LOD 0
+/// part, or a skin has more than [`crate::MAX_JOINTS_PER_SKIN`] joints
+/// ([`CookedModelError::TooManyJoints`]). A texture that fails to load is a warning: the
+/// material draws without it (or as the neutral fallback for a missing base colour, as
+/// [`LabMaterial::from_cooked`] does).
 #[tracing::instrument(skip(server))]
 pub fn load_cooked_model(
     server: &mut AssetServer,
     gltf: AssetId,
 ) -> Result<CookedModelDraws, CookedModelError> {
-    load_cooked_models(server, &[gltf])?
+    load_cooked_model_with(server, gltf, CookedModelLodsOptions::default())
+}
+
+/// [`load_cooked_model`] that also keeps the optional cooked streams `options` names
+/// (`COLOR_0`, morph targets, or node-local vertices).
+///
+/// # Errors
+///
+/// As [`load_cooked_model`], plus [`CookedModelError::TooManyJoints`] when a skin exceeds
+/// [`crate::MAX_JOINTS_PER_SKIN`].
+#[tracing::instrument(skip(server))]
+pub fn load_cooked_model_with(
+    server: &mut AssetServer,
+    gltf: AssetId,
+    options: CookedModelLodsOptions,
+) -> Result<CookedModelDraws, CookedModelError> {
+    load_cooked_models_with(server, &[gltf], options)?
         .pop()
         .ok_or_else(|| CookedModelError::Empty(model_id(gltf)))
 }
@@ -137,14 +219,33 @@ pub fn load_cooked_models(
     server: &mut AssetServer,
     gltfs: &[AssetId],
 ) -> Result<Vec<CookedModelDraws>, CookedModelError> {
+    load_cooked_models_with(server, gltfs, CookedModelLodsOptions::default())
+}
+
+/// [`load_cooked_models`] with [`CookedModelLodsOptions`]: keeps cooked `COLOR_0` when
+/// `vertex_colors` is set, unpacks validated morph targets when `morph_targets` is set, and
+/// moves rigid parts into node space when `node_local` is set. [`CookedModelDraws::vertex_spaces`]
+/// records which parts moved. A skinned part's [`LabMesh::joints`] is the bind-pose identity
+/// palette; replace it to animate.
+///
+/// # Errors
+///
+/// As [`load_cooked_models`], plus [`CookedModelError::TooManyJoints`] when a skin exceeds
+/// [`crate::MAX_JOINTS_PER_SKIN`].
+#[tracing::instrument(skip_all, fields(models = gltfs.len()))]
+pub fn load_cooked_models_with(
+    server: &mut AssetServer,
+    gltfs: &[AssetId],
+    options: CookedModelLodsOptions,
+) -> Result<Vec<CookedModelDraws>, CookedModelError> {
     let models = model_parts(server, gltfs)?;
     let (materials, texture_ids) = model_materials(server, &models)?;
     let mesh_ids: Vec<AssetId> = models
         .iter()
-        .flat_map(|(_, parts)| parts.iter().map(|&(mesh, _)| mesh))
+        .flat_map(|(_, parts)| parts.iter().map(|part| part.mesh))
         .collect();
     let reader = server.payload_reader();
-    let (decoded_meshes, decoded_textures) = decode_batch(&reader, &mesh_ids, &texture_ids);
+    let (decoded_meshes, decoded_textures) = decode_batch_with(&reader, &mesh_ids, &texture_ids, options);
     let slots = texture_slots(server, &texture_ids, decoded_textures);
 
     let mut decoded_meshes = decoded_meshes.into_iter();
@@ -152,12 +253,12 @@ pub fn load_cooked_models(
     for (id, parts) in models {
         let mut draws = CookedModelDraws::default();
         let mut material_index: HashMap<Option<AssetId>, usize> = HashMap::new();
-        for (mesh_id, material) in parts {
+        for part in parts {
             let index = material_slot(
                 &mut draws.materials,
                 &mut draws.texture_bytes,
                 &mut material_index,
-                material,
+                part.material,
                 &materials,
                 &slots,
             );
@@ -165,20 +266,48 @@ pub fn load_cooked_models(
             let Some(result) = decoded_meshes.next() else {
                 return Err(CookedModelError::Empty(id));
             };
-            let (mut mesh, source) = result?;
+            let (mut mesh, uv1, skin, mut morph_targets, source) = result?;
+            let mut space = CookedVertexSpace::Model;
+            if options.node_local
+                && skin.is_none()
+                && let Some(world) = part.world
+                && all_lods::transform_to_node_space(&mut mesh.vertices, &mut morph_targets, world)
+            {
+                // The transform returned true, so the vertices are in the node's space.
+                // A false result leaves the buffers in model space and `space` stays Model.
+                space = CookedVertexSpace::Node;
+            }
             mesh.material = index;
-            server.note_external_load(mesh_id, source);
+            if let Some(skin) = &skin {
+                // Identity palette: the shader skins any non-zero weight sum, and joint 0 of
+                // the shared buffer is not this mesh. Identities reproduce the bind pose
+                // (ADR-8610's rest draw). The host replaces `joints` to animate.
+                mesh.joints = vec![crate::JointMatrix::identity(); skin.joint_names.len()];
+            }
+            server.note_external_load(part.mesh, source);
             // The model's load-time row gains its parts' GPU uploads (the parts have no rows).
             crate::upload_attribution::link_mesh_upload(&mesh, id);
             draws.meshes.push(mesh);
+            draws.uv1s.push(uv1);
+            draws.skins.push(skin);
+            draws.morph_targets.push(morph_targets);
+            draws.vertex_spaces.push(space);
         }
         out.push(draws);
     }
     Ok(out)
 }
 
-/// One model's id and its LOD 0 parts `(mesh, material)`.
-type ModelParts = (AssetId, Vec<(AssetId, Option<AssetId>)>);
+/// One LOD 0 part's mesh id, optional material id, and optional node world matrix.
+#[derive(Clone, Copy)]
+struct Lod0Part {
+    mesh: AssetId,
+    material: Option<AssetId>,
+    world: Option<regia_core::glam::Mat4>,
+}
+
+/// One model's id and its LOD 0 parts.
+type ModelParts = (AssetId, Vec<Lod0Part>);
 
 /// Every model's LOD 0 part list, in order.
 fn model_parts(server: &mut AssetServer, gltfs: &[AssetId]) -> Result<Vec<ModelParts>, CookedModelError> {
@@ -190,11 +319,21 @@ fn model_parts(server: &mut AssetServer, gltfs: &[AssetId]) -> Result<Vec<ModelP
             id,
             source,
         })?;
-        let parts: Vec<(AssetId, Option<AssetId>)> = model
+        let parts: Vec<Lod0Part> = model
             .parts
             .iter()
             .filter(|p| lod_of(&p.node) == 0)
-            .map(|p| (p.mesh, p.material))
+            .map(|p| {
+                let world = p
+                    .node_index
+                    .and_then(|idx| model.nodes.get(idx as usize))
+                    .map(|n| regia_core::glam::Mat4::from_cols_array(&n.world));
+                Lod0Part {
+                    mesh: p.mesh,
+                    material: p.material,
+                    world,
+                }
+            })
             .collect();
         if parts.is_empty() {
             return Err(CookedModelError::Empty(id));
@@ -219,7 +358,7 @@ fn model_materials(
     let mut seen_textures = HashSet::new();
     for mid in models
         .iter()
-        .flat_map(|(_, parts)| parts.iter().filter_map(|&(_, material)| material))
+        .flat_map(|(_, parts)| parts.iter().filter_map(|part| part.material))
     {
         if materials.contains_key(&mid) {
             continue;
@@ -394,7 +533,8 @@ fn load_counted_parts(
     for (_, parts) in models {
         let mut model = CountedCookedModel::default();
         let mut material_index: HashMap<Option<AssetId>, usize> = HashMap::new();
-        for &(mesh_id, material) in parts {
+        for part in parts {
+            let (mesh_id, material) = (part.mesh, part.material);
             let index = material_slot(
                 &mut model.materials,
                 &mut model.texture_bytes,
@@ -583,7 +723,8 @@ fn swap_in_counted_maps(
 }
 
 /// How many of [`texture_slot_ids`]' first ids are the base maps' (base color, normal, ORM,
-/// emissive asset slots): the rest name the detail, thin-film, parallax and edge-wear slots.
+/// emissive asset slots): the rest name the detail, thin-film, parallax, edge-wear, weathering and
+/// bent-normal slots.
 fn base_slot_count(authored: &regia_asset::MaterialAssetRon) -> usize {
     let b = &authored.base;
     [&b.base_color_map, &b.normal_map, &b.orm_map, &b.emissive_map]
@@ -613,16 +754,149 @@ fn texture_slot_ids(authored: &regia_asset::MaterialAssetRon) -> impl Iterator<I
     .chain(film.map(|film| &film.thickness_map))
     .chain(hard.and_then(|h| h.parallax.as_ref()).map(|p| &p.height_map))
     .chain(hard.and_then(|h| h.edge_wear.as_ref()).map(|w| &w.curvature_map))
+    .chain(authored.weathering.as_ref().map(|w| &w.mask))
+    .chain([&authored.bent_normal_map])
     .filter_map(|slot| match slot {
         Some(TextureSlot::Asset(id)) => Some(*id),
         Some(TextureSlot::Path(_)) | None => None,
     })
 }
 
-type DecodedMesh = Result<(LabMesh, AssetSource), CookedModelError>;
+type DecodedMesh = Result<(LabMesh, Vec<[f32; 2]>, AssetSource), CookedModelError>;
+
+type DecodedLod0Mesh = Result<
+    (
+        LabMesh,
+        Vec<[f32; 2]>,
+        Option<regia_asset::CpuSkin>,
+        Vec<regia_asset::CpuMorphTarget>,
+        AssetSource,
+    ),
+    CookedModelError,
+>;
 
 /// A decoded texture slot and where its bytes came from (`None`: it did not load).
 type DecodedTexture = (Slot, Option<AssetSource>);
+
+/// Decodes `meshes` (LOD 0 with optional cooked streams) and `textures` together on the compute
+/// pool; each result list is in its input's order.
+#[tracing::instrument(skip_all, fields(meshes = meshes.len(), textures = textures.len()))]
+fn decode_batch_with(
+    reader: &PayloadReader,
+    meshes: &[AssetId],
+    textures: &[AssetId],
+    options: CookedModelLodsOptions,
+) -> (Vec<DecodedLod0Mesh>, Vec<DecodedTexture>) {
+    if meshes.len() + textures.len() < 2 {
+        return (
+            meshes
+                .iter()
+                .map(|&id| decode_mesh_lod0(reader, id, options))
+                .collect(),
+            textures.iter().map(|&id| decode_texture(reader, id)).collect(),
+        );
+    }
+    let jobs: Vec<(Option<DecodedLod0Mesh>, Option<DecodedTexture>)> = regia_core::tasks::scope(|scope| {
+        for &id in meshes {
+            scope.spawn(async move { (Some(decode_mesh_lod0(reader, id, options)), None) });
+        }
+        for &id in textures {
+            scope.spawn(async move { (None, Some(decode_texture(reader, id))) });
+        }
+    });
+    let mut decoded_meshes = Vec::with_capacity(meshes.len());
+    let mut decoded_textures = Vec::with_capacity(textures.len());
+    for (mesh, texture) in jobs {
+        decoded_meshes.extend(mesh);
+        decoded_textures.extend(texture);
+    }
+    (decoded_meshes, decoded_textures)
+}
+
+/// Decodes one LOD 0 cooked mesh with its skin (validating [`crate::MAX_JOINTS_PER_SKIN`]) and
+/// the optional streams named in `options`.
+fn decode_mesh_lod0(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOptions) -> DecodedLod0Mesh {
+    let _span = tracing::info_span!("cooked_mesh_lod0_decode", %id).entered();
+    let err = |source: AssetLoadError| CookedModelError::Asset {
+        what: "mesh",
+        id,
+        source,
+    };
+    let (bytes, source) = reader.read(id).map_err(err)?;
+    let (header, payload) = regia_asset::decode_cooked_file(&bytes).map_err(|e| err(e.into()))?;
+    let (mut vertices, indices, uv1, skin, morph_targets) = if header.type_tag == AssetTypeTag::gpu_mesh().0 {
+        let view = GpuMeshView::parse(payload).map_err(|e| err(e.into()))?;
+        let indices = view.lod_indices(0).map_err(|e| err(e.into()))?;
+        let skin = all_lods::skin_from_gpu(&view).map_err(|e| err(e.into()))?;
+        let morphs = if options.morph_targets {
+            all_lods::morphs_from_gpu(&view).map_err(|e| err(e.into()))?
+        } else {
+            Vec::new()
+        };
+        let uv1 = view
+            .extras
+            .as_ref()
+            .map(|e| regia_asset::unpack_uv1_f32(&e.stream_uv1))
+            .unwrap_or_default();
+        let vertices: Vec<LabVertex> = bytemuck::pod_collect_to_vec(view.vertices);
+        (vertices, indices, uv1, skin, morphs)
+    } else if header.type_tag == AssetTypeTag::mesh().0 {
+        let cooked = CookedMesh::from_postcard(payload).map_err(|e| err(e.into()))?;
+        let skin = all_lods::skin_from_compact(&cooked).map_err(|e| err(e.into()))?;
+        let morphs = if options.morph_targets {
+            all_lods::morphs_from_compact(&cooked).map_err(|e| err(e.into()))?
+        } else {
+            Vec::new()
+        };
+        let cpu = cooked.to_cpu_mesh().map_err(|e| err(e.into()))?;
+        let mut vertices = cooked_vertices(&cpu, false);
+        for (v, c) in vertices.iter_mut().zip(&cpu.colors) {
+            v.color = *c;
+        }
+        (vertices, cpu.indices, cpu.uv1, skin, morphs)
+    } else {
+        let loaded = regia_asset::load_mesh_bytes(&bytes).map_err(err)?;
+        let skin = loaded.mesh.skin.clone();
+        let morphs = if options.morph_targets {
+            loaded.mesh.morph_targets.clone()
+        } else {
+            Vec::new()
+        };
+        let mut vertices = cooked_vertices(&loaded.mesh, false);
+        for (v, c) in vertices.iter_mut().zip(&loaded.mesh.colors) {
+            v.color = *c;
+        }
+        (vertices, loaded.mesh.indices, loaded.mesh.uv1, skin, morphs)
+    };
+    if !options.vertex_colors {
+        for v in &mut vertices {
+            v.color = [1.0; 4];
+        }
+    }
+    if let Some(skin) = &skin {
+        if skin.joint_names.len() > crate::MAX_JOINTS_PER_SKIN {
+            return Err(CookedModelError::TooManyJoints {
+                id,
+                joints: skin.joint_names.len(),
+                max: crate::MAX_JOINTS_PER_SKIN,
+            });
+        }
+        for (i, vertex) in vertices.iter_mut().enumerate() {
+            let (joints, weights) = skin.top4(i).unwrap_or(([0; 4], [0.0; 4]));
+            vertex.joints = joints;
+            vertex.weights = weights;
+        }
+    }
+    if let Some(form) = regia_asset::cooked_pack::MeshForm::of(header.type_tag) {
+        reader.note_mesh_form(form, &source);
+    }
+    let mesh = LabMesh {
+        vertices,
+        indices,
+        ..LabMesh::unskinned()
+    };
+    Ok((mesh, uv1, skin, morph_targets, source))
+}
 
 /// Decodes `meshes` and `textures` together on the compute pool; each result list is in its
 /// input's order.
@@ -659,7 +933,7 @@ fn decode_batch(
 /// One mesh as a [`LabMesh`] (material 0): a GPU-ready payload is copied as is; a compact one is
 /// decoded and gets MikkTSpace tangents.
 fn decode_mesh(reader: &PayloadReader, id: AssetId) -> DecodedMesh {
-    decode_mesh_mapped(reader, id).map(|(mesh, source, _)| (mesh, source))
+    decode_mesh_mapped(reader, id).map(|d| (d.mesh, d.uv1, d.source))
 }
 
 /// `decode_mesh` that also returns the bytes of the entry read through a pak's memory mapping
@@ -669,13 +943,25 @@ pub(crate) fn decode_mesh_counted(
     reader: &PayloadReader,
     id: AssetId,
 ) -> Result<(LabMesh, u64), CookedModelError> {
-    decode_mesh_mapped(reader, id).map(|(mesh, _, mapped)| (mesh, mapped))
+    decode_mesh_mapped(reader, id).map(|d| (d.mesh, d.mapped))
 }
 
-fn decode_mesh_mapped(
+struct DecodedMappedMesh {
+    mesh: LabMesh,
+    uv1: Vec<[f32; 2]>,
+    source: AssetSource,
+    mapped: u64,
+}
+
+fn decode_mesh_mapped(reader: &PayloadReader, id: AssetId) -> Result<DecodedMappedMesh, CookedModelError> {
+    decode_mesh_mapped_inner(reader, id, false)
+}
+
+fn decode_mesh_mapped_inner(
     reader: &PayloadReader,
     id: AssetId,
-) -> Result<(LabMesh, AssetSource, u64), CookedModelError> {
+    keep_colors: bool,
+) -> Result<DecodedMappedMesh, CookedModelError> {
     let _span = tracing::info_span!("cooked_mesh_decode").entered();
     let err = |source: AssetLoadError| CookedModelError::Asset {
         what: "mesh",
@@ -685,18 +971,43 @@ fn decode_mesh_mapped(
     let (bytes, source) = reader.read(id).map_err(err)?;
     let mapped = if bytes.is_mapped() { bytes.len() as u64 } else { 0 };
     let (header, payload) = regia_asset::decode_cooked_file(&bytes).map_err(|e| err(e.into()))?;
-    let mesh = if header.type_tag == AssetTypeTag::gpu_mesh().0 {
-        GpuMeshView::parse(payload)
-            .and_then(|view| lab_mesh_from_gpu(&view))
-            .map_err(|e| err(e.into()))?
+    let (mesh, uv1) = if header.type_tag == AssetTypeTag::gpu_mesh().0 {
+        let view = GpuMeshView::parse(payload).map_err(|e| err(e.into()))?;
+        let uv1 = view
+            .extras
+            .as_ref()
+            .map(|e| regia_asset::unpack_uv1_f32(&e.stream_uv1))
+            .unwrap_or_default();
+        let mesh = if keep_colors {
+            LabMesh {
+                vertices: bytemuck::pod_collect_to_vec(view.vertices),
+                indices: view.lod_indices(0).map_err(|e| err(e.into()))?,
+                ..LabMesh::unskinned()
+            }
+        } else {
+            lab_mesh_from_gpu(&view).map_err(|e| err(e.into()))?
+        };
+        (mesh, uv1)
     } else {
         let loaded = regia_asset::load_mesh_bytes(&bytes).map_err(err)?;
-        lab_mesh(&loaded.mesh, 0)
+        let uv1 = loaded.mesh.uv1.clone();
+        let mut mesh = lab_mesh(&loaded.mesh, 0);
+        if keep_colors {
+            for (vertex, color) in mesh.vertices.iter_mut().zip(&loaded.mesh.colors) {
+                vertex.color = *color;
+            }
+        }
+        (mesh, uv1)
     };
     if let Some(form) = regia_asset::cooked_pack::MeshForm::of(header.type_tag) {
         reader.note_mesh_form(form, &source);
     }
-    Ok((mesh, source, mapped))
+    Ok(DecodedMappedMesh {
+        mesh,
+        uv1,
+        source,
+        mapped,
+    })
 }
 
 /// One cooked mesh by id, as a [`LabMesh`] (LOD 0), on any thread: the HLOD proxy path, which has no
@@ -706,7 +1017,22 @@ fn decode_mesh_mapped(
 ///
 /// The asset does not read or decode.
 pub fn load_cooked_mesh(reader: &PayloadReader, id: AssetId) -> Result<LabMesh, CookedModelError> {
-    decode_mesh(reader, id).map(|(mesh, _)| mesh)
+    decode_mesh(reader, id).map(|(mesh, _, _)| mesh)
+}
+
+/// [`load_cooked_mesh`] that keeps cooked `COLOR_0` on [`LabVertex::color`].
+///
+/// The ordinary proxy load writes white so a mesh that happens to carry `COLOR_0` does not tint
+/// (ADR-7919). A canopy skin's color is the voxel sample, so that path keeps it (ADR-16415).
+///
+/// # Errors
+///
+/// The asset does not read or decode.
+pub(crate) fn load_cooked_mesh_keeping_colors(
+    reader: &PayloadReader,
+    id: AssetId,
+) -> Result<LabMesh, CookedModelError> {
+    decode_mesh_mapped_inner(reader, id, true).map(|decoded| decoded.mesh)
 }
 
 /// One cooked standard material by id with its textures decoded, on any thread: the baked HLOD
@@ -862,11 +1188,16 @@ pub fn gpu_mesh_from_cooked(
 /// mesh file (same asset id, importer version and dependencies), `None` for any other payload.
 /// The pak writer runs this on every mesh of a desktop pak opted in to GPU-ready meshes.
 ///
-/// Every compact mesh converts. `COLOR_0` goes into the vertex color slot (ADR-7919). A skin
+/// A mesh with a `CURVATURE` stream is also `None`: the GPU-ready layout has no slot for it, so the
+/// file stays compact and keeps the stream (ADR-16822).
+///
+/// Every other compact mesh converts. `COLOR_0` goes into the vertex color slot (ADR-7919). A skin
 /// (joint names, both influence sets, `skin_influences`) and morph targets go into the payload's
 /// trailing block (GPU mesh layout v3, ADR-10080), so `AssetServer::load_mesh` of the entry returns
 /// them as it returns the compact file's; the vertex joint and weight slots stay zero, as the
-/// cooked draw path draws such a mesh rigid.
+/// cooked draw path draws such a mesh rigid. A `_DEFORM` channel goes into the same block (GPU
+/// mesh layout v4, ADR-15400), so the entry's `GpuMeshView::deform_weights` matches the compact
+/// file's `CookedMesh::deform_weights`.
 ///
 /// # Errors
 ///
@@ -877,13 +1208,21 @@ pub fn gpu_mesh_file_from_cooked(file: &[u8]) -> Result<Option<Vec<u8>>, AssetLo
         return Ok(None);
     }
     let mesh = CookedMesh::from_postcard(payload)?;
+    if !mesh.stream_curvature.is_empty() {
+        return Ok(None);
+    }
     let (info, vertices, indices) = gpu_mesh_from_cooked(&mesh)?;
-    let extras =
-        (mesh.skin.is_some() || !mesh.morph_targets.is_empty()).then(|| regia_asset::GpuMeshExtras {
-            skin: mesh.skin.clone(),
-            skin_influences: mesh.skin_influences,
-            morph_targets: mesh.morph_targets.clone(),
-        });
+    let extras = (mesh.skin.is_some()
+        || !mesh.morph_targets.is_empty()
+        || !mesh.stream_uv1.is_empty()
+        || !mesh.deform_weights.is_empty())
+    .then(|| regia_asset::GpuMeshExtras {
+        skin: mesh.skin.clone(),
+        skin_influences: mesh.skin_influences,
+        morph_targets: mesh.morph_targets.clone(),
+        stream_uv1: mesh.stream_uv1.clone(),
+        deform_weights: mesh.deform_weights.clone(),
+    });
     let file = regia_asset::encode_gpu_mesh_file_parts(
         header.asset_id,
         header.importer_version,
@@ -899,11 +1238,12 @@ pub fn gpu_mesh_file_from_cooked(file: &[u8]) -> Result<Option<Vec<u8>>, AssetLo
     Ok(Some(file))
 }
 
-/// A loaded texture slot: a cooked chain or a small RGBA8 image.
+/// A loaded texture slot: a cooked chain, a small RGBA8 image, or a 16-bit heightfield.
 #[derive(Clone)]
 enum TexturePayload {
     Compressed(CompressedTexture),
     Rgba(LabTexture),
+    Height16(crate::LabHeight16),
 }
 
 type Slot = Option<TexturePayload>;
@@ -925,6 +1265,16 @@ impl TexturePayload {
                     compressed: Some(std::sync::Arc::new(t)),
                 },
             ),
+            Self::Height16(h) => {
+                let rgba = h.to_rgba8();
+                (
+                    (rgba.width, rgba.height),
+                    crate::ReloadedImage {
+                        rgba: rgba.rgba,
+                        compressed: None,
+                    },
+                )
+            }
         }
     }
 }
@@ -993,6 +1343,14 @@ fn read_texture_source(
         let chain = CompressedTexture::from_cooked(&tex).map_err(|e| CookedTextureSourceError::new(id, e))?;
         reader.note_texture(&source);
         TexturePayload::Compressed(chain)
+    } else if header.type_tag == AssetTypeTag::heightfield().0 {
+        let (_, hf) = regia_asset::load_heightfield_bytes(&bytes).map_err(asset_error)?;
+        reader.note_image(&source);
+        TexturePayload::Height16(crate::LabHeight16 {
+            width: hf.width,
+            height: hf.height,
+            samples: hf.samples,
+        })
     } else {
         let (_, img) = regia_asset::load_image_bytes(&bytes).map_err(asset_error)?;
         reader.note_image(&source);
@@ -1088,14 +1446,26 @@ fn cooked_material(
     if let Some(hs) = &authored.hard_surface {
         // Parallax height and edge-wear curvature resolve like any other slot; a
         // block-compressed slot decodes (the same rule the thin-film maps use) and the
-        // frame packs height (R) and curvature (G) into the aux texture.
+        // frame packs height (R) and curvature (G) into the aux texture. 16-bit height
+        // sources (`R16Unorm` KTX2 or `Heightfield`) stay 16-bit in `height_map_16` (ADR-15974).
         let resolved = |slot: &Option<TextureSlot>| match slot_of(slot, film_slots, &missing) {
             Some(TexturePayload::Rgba(t)) => Some(t.clone()),
             Some(TexturePayload::Compressed(t)) => t.decode_rgba8(),
+            Some(TexturePayload::Height16(h)) => Some(h.to_rgba8()),
             None => None,
         };
         if let Some(pom) = &hs.parallax {
-            material.height_map = resolved(&pom.height_map);
+            match slot_of(&pom.height_map, film_slots, &missing) {
+                Some(TexturePayload::Height16(h)) => {
+                    material.height_map_16 = Some(h.clone());
+                }
+                Some(TexturePayload::Compressed(t)) if t.format == wgpu::TextureFormat::R16Unorm => {
+                    material.height_map_16 = t.decode_r16();
+                }
+                _ => {
+                    material.height_map = resolved(&pom.height_map);
+                }
+            }
         }
         if let Some(wear) = &hs.edge_wear {
             material.curvature_map = resolved(&wear.curvature_map);
@@ -1106,6 +1476,7 @@ fn cooked_material(
         let decoded = |slot: &Option<TextureSlot>| match slot_of(slot, film_slots, &missing) {
             Some(TexturePayload::Rgba(t)) => Some(t.clone()),
             Some(TexturePayload::Compressed(t)) => t.decode_rgba8(),
+            Some(TexturePayload::Height16(h)) => Some(h.to_rgba8()),
             None => None,
         };
         let cap = crate::texture_budget::resident_cap();
@@ -1120,6 +1491,25 @@ fn cooked_material(
                 crate::texture_budget::fit_texture(map, cap, false)
             }
         });
+    }
+    if authored.weathering.is_some() || authored.bent_normal_map.is_some() {
+        // Both bind through group 3 of the `WEATHERING` variant, which takes decoded images.
+        let cap = crate::texture_budget::resident_cap();
+        let decoded = |slot: &Option<TextureSlot>| {
+            let map = match slot_of(slot, film_slots, &missing) {
+                Some(TexturePayload::Rgba(t)) => Some(t.clone()),
+                Some(TexturePayload::Compressed(t)) => t.decode_rgba8(),
+                Some(TexturePayload::Height16(h)) => Some(h.to_rgba8()),
+                None => None,
+            }?;
+            Some(if cap == 0 {
+                map
+            } else {
+                crate::texture_budget::fit_texture(map, cap, false)
+            })
+        };
+        material.weathering_mask = authored.weathering.as_ref().and_then(|w| decoded(&w.mask));
+        material.bent_normal_map = decoded(&authored.bent_normal_map);
     }
     material
 }
@@ -1138,9 +1528,9 @@ pub(crate) fn skinned_lab_vertices(cpu: &regia_asset::CpuMesh) -> Vec<LabVertex>
 
 /// A cooked mesh as a lab mesh: MikkTSpace tangents, rigid, identity model matrix.
 ///
-/// A skinned part draws rigid in its bind pose here: [`load_cooked_model`] has no joint palette,
-/// and a vertex with weights but no palette would read another draw's joints. Animated
-/// characters build their mesh with [`crate::CpuMesh::from_cooked`] and supply the palette.
+/// Weights stay zero. [`load_cooked_model`] is the path that writes influences and an identity
+/// joint palette; this helper is the rigid vertex build those paths start from, and a vertex
+/// with weights but an empty palette would read another draw's joints.
 fn lab_mesh(cpu: &regia_asset::CpuMesh, material: usize) -> LabMesh {
     LabMesh {
         vertices: cooked_vertices(cpu, false),
@@ -1478,6 +1868,9 @@ mod tests {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         };
         for (p, uv) in positions.iter().zip(uvs) {
             for c in p {
@@ -1495,6 +1888,24 @@ mod tests {
             mesh.indices.extend_from_slice(&i.to_le_bytes());
         }
         mesh
+    }
+
+    /// The GPU-ready layout cannot hold a `CURVATURE` stream, so a mesh with one is not converted
+    /// (a conversion would drop the stream); the same mesh without it is.
+    #[test]
+    fn a_mesh_with_curvature_stays_compact() {
+        let mut mesh = compact_quad();
+        assert!(
+            gpu_mesh_file_from_cooked(&compact_file(&mesh))
+                .expect("convert")
+                .is_some()
+        );
+        mesh.stream_curvature = bytemuck::cast_slice(&[[2.0f32, 0.5]; 4]).to_vec();
+        assert!(
+            gpu_mesh_file_from_cooked(&compact_file(&mesh))
+                .expect("convert")
+                .is_none()
+        );
     }
 
     /// The migrator's GPU-ready mesh loads into exactly the `LabMesh` the compact form decodes
@@ -1812,6 +2223,79 @@ mod tests {
             bytemuck::cast_slice::<LabVertex, u8>(&slow_mesh.vertices)
         );
         assert_eq!(fast_rigid.indices, slow_mesh.indices);
+    }
+
+    /// ADR-16579: `stream_uv1` (`TEXCOORD_1`) survives compact -> GPU-ready conversion and is
+    /// retained by runtime cooked-model decoding (`load_cooked_model` and
+    /// `load_cooked_models_all_lods`) without disturbing `UV0`.
+    #[test]
+    fn kib_asset_cooked_lightmap_runtime_retains_uv1() {
+        let uv1 = vec![[0.125, 0.25], [0.875, 0.25], [0.875, 0.75], [0.125, 0.75]];
+        let mut quad = compact_quad();
+        quad.stream_uv1 = regia_asset::pack_uv1_f32(&uv1);
+        let compact_bytes = compact_file(&quad);
+        let gpu_bytes = gpu_mesh_file_from_cooked(&compact_bytes)
+            .expect("decode compact")
+            .expect("convert to gpu-ready");
+
+        let compact_cpu = regia_asset::load_mesh_bytes(&compact_bytes)
+            .expect("compact")
+            .mesh;
+        let gpu_cpu = regia_asset::load_mesh_bytes(&gpu_bytes).expect("gpu-ready").mesh;
+        assert_eq!(compact_cpu.uv1, uv1, "compact cooked mesh retains UV1");
+        assert_eq!(gpu_cpu.uv1, uv1, "gpu-ready cooked mesh retains UV1");
+        assert_eq!(gpu_cpu.uvs, compact_cpu.uvs, "UV0 stays identical across formats");
+
+        let root = unique_dir("cooked-model-uv1");
+        let cache = regia_asset::cooked_cache_dir(&root, &regia_asset::current_platform());
+        std::fs::create_dir_all(&cache).expect("cache dir");
+        let gltf_compact = AssetId::new_random();
+        let gltf_gpu = AssetId::new_random();
+        let mesh_compact = AssetId::new_random();
+        let mesh_gpu = AssetId::new_random();
+        put(
+            &cache,
+            mesh_compact,
+            AssetTypeTag::mesh(),
+            &quad.to_postcard().expect("compact postcard"),
+        );
+        let (_, gpu_payload) = regia_asset::decode_cooked_file(&gpu_bytes).expect("gpu wrapper");
+        put(&cache, mesh_gpu, AssetTypeTag::gpu_mesh(), gpu_payload);
+        for (gltf, mesh) in [(gltf_compact, mesh_compact), (gltf_gpu, mesh_gpu)] {
+            let model = regia_asset::CookedModel {
+                version: regia_asset::COOKED_MODEL_VERSION,
+                nodes: Vec::new(),
+                parts: vec![regia_asset::CookedModelPart {
+                    mesh,
+                    material: None,
+                    node: "Hull".into(),
+                    node_index: None,
+                }],
+            };
+            put(
+                &cache,
+                model_id(gltf),
+                AssetTypeTag::model(),
+                &model.to_postcard().expect("model"),
+            );
+        }
+
+        let mut server = open_server(&root);
+        let draws_compact = load_cooked_model(&mut server, gltf_compact).expect("load compact model");
+        let draws_gpu = load_cooked_model(&mut server, gltf_gpu).expect("load gpu model");
+        assert_eq!(draws_compact.uv1s, vec![uv1.clone()], "compact draws retain UV1");
+        assert_eq!(draws_gpu.uv1s, vec![uv1.clone()], "gpu-ready draws retain UV1");
+        assert_eq!(
+            bytemuck::cast_slice::<LabVertex, u8>(&draws_compact.meshes[0].vertices),
+            bytemuck::cast_slice::<LabVertex, u8>(&draws_gpu.meshes[0].vertices),
+            "render vertices (including UV0) stay identical"
+        );
+
+        let all_lods =
+            load_cooked_models_all_lods(&mut server, &[gltf_compact, gltf_gpu]).expect("load all lods");
+        assert_eq!(all_lods[0].parts[0].uv1, uv1, "all_lods compact retains UV1");
+        assert_eq!(all_lods[1].parts[0].uv1, uv1, "all_lods gpu-ready retains UV1");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2279,6 +2763,393 @@ mod tests {
         part.index_lods[0].index_count = u32::MAX;
         assert!(part.lod_indices(0).is_none());
         assert!(part.lab_mesh(0).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `load_cooked_models` (LOD 0) keeps skinned vertex joint indices, weights, and unpacked
+    /// `CpuSkin` metadata matching `CpuMesh::from_cooked` on both compact and GPU-ready v3
+    /// payloads, and refuses a skin exceeding `MAX_JOINTS_PER_SKIN` with `TooManyJoints`.
+    #[test]
+    fn kib_model_loader_consumers_lod0_keeps_skin_influences_and_refuses_excess_joints() {
+        let root = regia_test_utils::unique_temp_dir("kib-lod0-skin");
+        let cache = regia_asset::cooked_cache_dir(&root, &regia_asset::current_platform());
+        std::fs::create_dir_all(&cache).expect("cache");
+        let (skin, _) = skin8_and_morph();
+
+        let mut compact = compact_quad();
+        compact.skin = Some(skin);
+        compact.skin_influences = regia_asset::EIGHT_SKIN_INFLUENCES;
+        let compact_id = AssetId::new_random();
+        let compact_bytes = compact.to_postcard().expect("compact");
+        put(&cache, compact_id, AssetTypeTag::mesh(), &compact_bytes);
+
+        let compact_file_bytes =
+            std::fs::read(cache.join(regia_asset::cooked_file_name(compact_id))).expect("compact file");
+        let gpu_id = AssetId::new_random();
+        let gpu_file_bytes = gpu_mesh_file_from_cooked(&compact_file_bytes)
+            .expect("convert")
+            .expect("gpu-ready v3");
+        let (gpu_header, gpu_payload) = regia_asset::decode_cooked_file(&gpu_file_bytes).expect("decode gpu");
+        put(&cache, gpu_id, AssetTypeTag(gpu_header.type_tag), gpu_payload);
+
+        let expected = crate::CpuMesh::from_cooked(&compact.to_cpu_mesh().expect("cpu")).expect("skinned");
+
+        let gltf = AssetId::new_random();
+        let model = regia_asset::CookedModel {
+            version: regia_asset::COOKED_MODEL_VERSION,
+            nodes: Vec::new(),
+            parts: vec![
+                regia_asset::CookedModelPart {
+                    mesh: compact_id,
+                    material: None,
+                    node: "Compact_LOD0".into(),
+                    node_index: None,
+                },
+                regia_asset::CookedModelPart {
+                    mesh: gpu_id,
+                    material: None,
+                    node: "Gpu_LOD0".into(),
+                    node_index: None,
+                },
+            ],
+        };
+        put(
+            &cache,
+            model_id(gltf),
+            AssetTypeTag::model(),
+            &model.to_postcard().expect("model"),
+        );
+
+        let mut server = open_server(&root);
+        let loaded = load_cooked_models(&mut server, &[gltf]).expect("skinned LOD 0 loads");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].meshes.len(), 2);
+        assert_eq!(loaded[0].skins.len(), 2);
+        assert_eq!(loaded[0].skins[0], loaded[0].skins[1]);
+        let unpacked_skin = loaded[0].skins[0].as_ref().expect("unpacked skin metadata");
+        assert_eq!(unpacked_skin.joint_names, ["root", "arm", "hand"]);
+        assert!(unpacked_skin.eight_influences);
+        for (label, mesh) in [("compact", &loaded[0].meshes[0]), ("gpu", &loaded[0].meshes[1])] {
+            assert_eq!(mesh.vertices.len(), expected.vertices.len(), "{label}");
+            for (got, want) in mesh.vertices.iter().zip(&expected.vertices) {
+                assert_eq!(
+                    got.joints, want.joints,
+                    "{label}: joint indices must survive LOD 0 load"
+                );
+                assert_eq!(
+                    got.weights, want.weights,
+                    "{label}: skin weights must survive LOD 0 load"
+                );
+                assert!(
+                    got.weights.iter().sum::<f32>() > 0.99,
+                    "{label}: skinned vertex must not draw rigid"
+                );
+            }
+            // An empty palette plus these weights indexes the shared skin buffer at joint 0
+            // and then other draws (`skin_vertex` reads `skin_joints[base + joint]` whenever
+            // the weight sum is non-zero). The bind pose is one identity matrix per joint.
+            assert_eq!(
+                mesh.joints.len(),
+                unpacked_skin.joint_names.len(),
+                "{label}: bind-pose palette must have one joint per cooked joint"
+            );
+            let identity = crate::JointMatrix::identity();
+            assert!(
+                mesh.joints.iter().all(|joint| joint.m == identity.m),
+                "{label}: bind-pose palette must be identity so a submit does not read another draw"
+            );
+        }
+
+        // Refusal: a skin over MAX_JOINTS_PER_SKIN must fail, not silently load rigid.
+        let mut oversized = compact_quad();
+        oversized.skin = Some(
+            regia_asset::CpuSkin {
+                joint_names: (0..300).map(|i| format!("j{i}")).collect(),
+                joints: vec![[0, 0, 0, 0]; 4],
+                weights: vec![[65535, 0, 0, 0]; 4],
+                ..Default::default()
+            }
+            .pack(4)
+            .expect("pack"),
+        );
+        let bad_mesh = AssetId::new_random();
+        put(
+            &cache,
+            bad_mesh,
+            AssetTypeTag::mesh(),
+            &oversized.to_postcard().expect("oversized"),
+        );
+        let bad_gltf = AssetId::new_random();
+        let bad_model = regia_asset::CookedModel {
+            version: regia_asset::COOKED_MODEL_VERSION,
+            nodes: Vec::new(),
+            parts: vec![regia_asset::CookedModelPart {
+                mesh: bad_mesh,
+                material: None,
+                node: "Crowd_LOD0".into(),
+                node_index: None,
+            }],
+        };
+        put(
+            &cache,
+            model_id(bad_gltf),
+            AssetTypeTag::model(),
+            &bad_model.to_postcard().expect("bad model"),
+        );
+        assert!(
+            matches!(
+                load_cooked_models(&mut open_server(&root), &[bad_gltf]),
+                Err(CookedModelError::TooManyJoints { id, joints: 300, max })
+                    if id == bad_mesh && max == crate::MAX_JOINTS_PER_SKIN
+            ),
+            "skin past MAX_JOINTS_PER_SKIN must be refused with TooManyJoints by load_cooked_models"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `CookedModelLodPart::lod_chain` builds a `MeshLodChain` when a part has >= 2 generated
+    /// index LODs and returns `None` when only a single level exists.
+    #[test]
+    fn kib_model_loader_consumers_all_lods_part_builds_mesh_lod_chain() {
+        let (root, _, gltfs, _, _) = shared_texture_project();
+        let mut server = open_server(&root);
+        let loaded = load_cooked_models_all_lods(&mut server, &gltfs[..1]).expect("all lods");
+        let part = &loaded[0].parts[0];
+        let chain = part.lod_chain().expect("compact quad has 2 generated LODs");
+        assert_eq!(chain.levels.len(), 2);
+        assert_eq!(chain.levels[0].indices.as_slice(), [0, 1, 2, 0, 2, 3]);
+        assert_eq!(chain.levels[1].indices.as_slice(), [0, 1, 3]);
+        assert!(chain.bounds_radius > 0.0);
+
+        let mut single = part.clone();
+        single.index_lods.truncate(1);
+        assert!(single.lod_chain().is_none(), "single level produces no chain");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `load_cooked_models_with` with `CookedModelLodsOptions::lossless()` preserves non-white
+    /// `COLOR_0` and exposes validated morph targets and `morph_set()` on both compact and
+    /// GPU-ready v3 LOD 0 payloads, while default options stay white without morphs.
+    #[test]
+    fn kib_model_loader_consumers_lod0_options_preserve_color0_and_morph_targets() {
+        let root = regia_test_utils::unique_temp_dir("kib-lod0-color-morph");
+        let cache = regia_asset::cooked_cache_dir(&root, &regia_asset::current_platform());
+        std::fs::create_dir_all(&cache).expect("cache");
+        let (skin, morph) = skin8_and_morph();
+        let colors = [
+            [0.25, 0.5, 0.75, 1.0],
+            [0.8, 0.2, 0.1, 1.0],
+            [0.1, 0.9, 0.3, 1.0],
+            [0.4, 0.6, 0.8, 0.5],
+        ];
+
+        let mut compact = compact_quad();
+        compact.stream_color0 = regia_asset::pack_colors_unorm16(&colors);
+        compact.skin = Some(skin);
+        compact.skin_influences = regia_asset::EIGHT_SKIN_INFLUENCES;
+        compact.morph_targets = vec![morph];
+        let compact_id = AssetId::new_random();
+        put(
+            &cache,
+            compact_id,
+            AssetTypeTag::mesh(),
+            &compact.to_postcard().expect("compact"),
+        );
+
+        let compact_file_bytes =
+            std::fs::read(cache.join(regia_asset::cooked_file_name(compact_id))).expect("compact file");
+        let gpu_id = AssetId::new_random();
+        let gpu_file_bytes = gpu_mesh_file_from_cooked(&compact_file_bytes)
+            .expect("convert")
+            .expect("gpu-ready v3");
+        let (gpu_header, gpu_payload) = regia_asset::decode_cooked_file(&gpu_file_bytes).expect("decode gpu");
+        put(&cache, gpu_id, AssetTypeTag(gpu_header.type_tag), gpu_payload);
+
+        let gltf = AssetId::new_random();
+        let model = regia_asset::CookedModel {
+            version: regia_asset::COOKED_MODEL_VERSION,
+            nodes: Vec::new(),
+            parts: vec![
+                regia_asset::CookedModelPart {
+                    mesh: compact_id,
+                    material: None,
+                    node: "Compact_LOD0".into(),
+                    node_index: None,
+                },
+                regia_asset::CookedModelPart {
+                    mesh: gpu_id,
+                    material: None,
+                    node: "Gpu_LOD0".into(),
+                    node_index: None,
+                },
+            ],
+        };
+        put(
+            &cache,
+            model_id(gltf),
+            AssetTypeTag::model(),
+            &model.to_postcard().expect("model"),
+        );
+
+        let mut server = open_server(&root);
+        let lossless = load_cooked_models_with(&mut server, &[gltf], CookedModelLodsOptions::lossless())
+            .expect("lossless");
+        assert_eq!(lossless.len(), 1);
+        let draws = &lossless[0];
+        assert_eq!(draws.meshes.len(), 2);
+        assert_eq!(draws.skins.len(), 2);
+        assert_eq!(draws.morph_targets.len(), 2);
+
+        let near = |a: f32, b: f32| (a - b).abs() <= 2.0 / 65535.0;
+        for (idx, label) in [(0, "compact"), (1, "gpu")] {
+            for (v, expected) in draws.meshes[idx].vertices.iter().zip(colors) {
+                assert!(
+                    v.color.iter().zip(expected).all(|(&a, b)| near(a, b)),
+                    "{label}: expected non-white COLOR_0 {expected:?}, got {:?}",
+                    v.color
+                );
+            }
+            assert!(draws.skins[idx].is_some(), "{label}: skin metadata exposed");
+            assert_eq!(draws.morph_targets[idx].len(), 1, "{label}: morph target exposed");
+            assert_eq!(draws.morph_targets[idx][0].name, "smile", "{label}");
+            assert_eq!(draws.morph_targets[idx][0].vertex_indices, [1, 3], "{label}");
+            let set = draws
+                .morph_set(idx)
+                .expect("valid morph set")
+                .expect("morph set present");
+            assert_eq!(set.names(), ["smile"], "{label}");
+            assert_eq!(set.vertex_count() as usize, draws.meshes[idx].vertices.len());
+        }
+
+        // Default load stays white with no morph targets, while still keeping the skin.
+        let default = load_cooked_models(&mut open_server(&root), &[gltf]).expect("default");
+        for idx in 0..2 {
+            assert!(
+                default[0].meshes[idx]
+                    .vertices
+                    .iter()
+                    .all(|v| v.color == [1.0; 4]),
+                "default LOD 0 draw stays white"
+            );
+            assert!(default[0].morph_targets[idx].is_empty());
+            assert!(default[0].morph_set(idx).expect("ok").is_none());
+            assert!(default[0].skins[idx].is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `node_local` on the LOD 0 loader records which parts moved. A rigid part with an
+    /// invertible node world comes back in node space; a skinned part and a singular world
+    /// stay in model space, vertices unmoved.
+    #[test]
+    fn kib_model_loader_consumers_lod0_node_local_records_vertex_space() {
+        let root = regia_test_utils::unique_temp_dir("kib-lod0-node-local");
+        let cache = regia_asset::cooked_cache_dir(&root, &regia_asset::current_platform());
+        std::fs::create_dir_all(&cache).expect("cache");
+
+        let rigid_id = AssetId::new_random();
+        put(
+            &cache,
+            rigid_id,
+            AssetTypeTag::mesh(),
+            &compact_quad().to_postcard().expect("rigid"),
+        );
+        let (skin, _) = skin8_and_morph();
+        let mut skinned_mesh = compact_quad();
+        skinned_mesh.skin = Some(skin);
+        skinned_mesh.skin_influences = regia_asset::EIGHT_SKIN_INFLUENCES;
+        let skinned_id = AssetId::new_random();
+        put(
+            &cache,
+            skinned_id,
+            AssetTypeTag::mesh(),
+            &skinned_mesh.to_postcard().expect("skinned"),
+        );
+        let singular_id = AssetId::new_random();
+        put(
+            &cache,
+            singular_id,
+            AssetTypeTag::mesh(),
+            &compact_quad().to_postcard().expect("singular"),
+        );
+
+        let translated = regia_core::glam::Mat4::from_translation(regia_core::glam::Vec3::new(2.0, 0.0, 0.0));
+        let singular = regia_core::glam::Mat4::from_scale(regia_core::glam::Vec3::ZERO);
+        let node = |world: regia_core::glam::Mat4| regia_asset::CookedModelNode {
+            name: "N".into(),
+            local: world.to_cols_array(),
+            world: world.to_cols_array(),
+            parent: None,
+        };
+        let gltf = AssetId::new_random();
+        let model = regia_asset::CookedModel {
+            version: regia_asset::COOKED_MODEL_VERSION,
+            nodes: vec![node(translated), node(singular)],
+            parts: vec![
+                regia_asset::CookedModelPart {
+                    mesh: rigid_id,
+                    material: None,
+                    node: "Rigid".into(),
+                    node_index: Some(0),
+                },
+                regia_asset::CookedModelPart {
+                    mesh: skinned_id,
+                    material: None,
+                    node: "Skinned".into(),
+                    node_index: Some(0),
+                },
+                regia_asset::CookedModelPart {
+                    mesh: singular_id,
+                    material: None,
+                    node: "Singular".into(),
+                    node_index: Some(1),
+                },
+            ],
+        };
+        put(
+            &cache,
+            model_id(gltf),
+            AssetTypeTag::model(),
+            &model.to_postcard().expect("model"),
+        );
+
+        let options = CookedModelLodsOptions {
+            node_local: true,
+            ..CookedModelLodsOptions::default()
+        };
+        let loaded = load_cooked_models_with(&mut open_server(&root), &[gltf], options).expect("node local");
+        let draws = &loaded[0];
+        assert_eq!(
+            draws.vertex_spaces,
+            vec![
+                CookedVertexSpace::Node,
+                CookedVertexSpace::Model,
+                CookedVertexSpace::Model,
+            ]
+        );
+        let rigid_x = draws.meshes[0].vertices[1].position[0];
+        assert!(
+            (rigid_x - (-1.0)).abs() < 1.0e-5,
+            "rigid vertex (1, 0, 0) moves by the inverse translation, got {rigid_x}"
+        );
+        assert!(
+            (draws.meshes[1].vertices[1].position[0] - 1.0).abs() < 1.0e-5,
+            "a skinned part stays baked in model space"
+        );
+        assert!(
+            (draws.meshes[2].vertices[1].position[0] - 1.0).abs() < 1.0e-5,
+            "a singular world leaves the part in model space"
+        );
+        let default = load_cooked_models(&mut open_server(&root), &[gltf]).expect("default");
+        assert!(
+            default[0]
+                .vertex_spaces
+                .iter()
+                .all(|space| *space == CookedVertexSpace::Model)
+        );
+        assert!((default[0].meshes[0].vertices[1].position[0] - 1.0).abs() < 1.0e-5);
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

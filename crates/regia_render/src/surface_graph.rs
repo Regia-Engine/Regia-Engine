@@ -68,7 +68,7 @@ pub const GRAPH_VERTEX_MARKER: &str = "// @material_graph_vertex_source";
 
 /// `vec4` slots of the standard material block that precedes the graph parameters in the
 /// material uniform (the shadow and velocity hosts declare it as an opaque array).
-pub const GRAPH_STANDARD_VEC4S: usize = 22;
+pub const GRAPH_STANDARD_VEC4S: usize = 23;
 
 /// Vertex layout of the second UV set (buffer slot 1, `@location(7)`, `f32x2`).
 pub const UV1_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {

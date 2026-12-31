@@ -20,6 +20,7 @@ use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
 use regia_asset::lightmap::LightmapTexelEncoding;
+use regia_asset_pipeline::atlas::{AtlasBackend, AtlasError};
 
 use crate::audio_gizmo::Segment;
 use crate::bake_runner::{
@@ -84,6 +85,8 @@ pub struct LightmapFields {
     pub no_filter: bool,
     /// `--unwrap charts` in place of the UV atlas generator.
     pub planar_charts: bool,
+    /// `--backend`: the code that makes the charts of the UV atlas generator.
+    pub atlas_backend: AtlasBackend,
     /// `--gpu`: bake on the GPU (a CLI built with `lightmap-gpu`).
     pub gpu: bool,
     /// `--meshlets`: store clusters over each entry's unwrap for the visibility buffer (ADR-2107).
@@ -127,6 +130,7 @@ impl Default for LightmapFields {
             direct_sun: false,
             no_filter: false,
             planar_charts: false,
+            atlas_backend: AtlasBackend::default(),
             gpu: false,
             meshlets: false,
             denoise: true,
@@ -207,6 +211,9 @@ impl LightmapRequest {
         if f.planar_charts {
             args.push("--unwrap".into());
             args.push("charts".into());
+        } else if f.atlas_backend != AtlasBackend::default() {
+            args.push("--backend".into());
+            args.push(f.atlas_backend.name().into());
         }
         if f.direct_sun {
             args.push("--direct-sun".into());
@@ -990,7 +997,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut LightmapPanel, project: Option<&Path>, op
             "static meshes · regia bake-lightmaps"
         ));
         if ui
-            .small_button(tr!("ed-lightmap-panel-refresh", "Refresh"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-lightmap-panel-refresh", "Refresh"),
+            ))
             .clicked()
         {
             panel.listed = None;
@@ -1045,7 +1055,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut LightmapPanel, project: Option<&Path>, op
         ui.horizontal(|ui| {
             ui.weak(status.line().unwrap_or_default());
             if ui
-                .small_button(tr!("ed-lightmap-panel-discard", "Discard"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-lightmap-panel-discard", "Discard"),
+                ))
                 .on_hover_text(tr!(
                     "ed-lightmap-panel-delete-the-checkpoint-the-next",
                     "Delete the checkpoint: the next bake starts over"
@@ -1109,7 +1122,7 @@ fn draw_settings(
                 },
             );
             ui.add(
-                egui::TextEdit::singleline(&mut panel.out)
+                crate::controls::floor_singleline(ui, &mut panel.out)
                     .hint_text(hint)
                     .desired_width(260.0),
             );
@@ -1158,6 +1171,19 @@ fn draw_settings(
             &mut f.planar_charts,
             tr!("ed-lightmap-panel-planar-charts", "Planar charts"),
         );
+        let mut foil = f.atlas_backend == AtlasBackend::Foil;
+        ui.add_enabled_ui(!f.planar_charts, |ui| {
+            ui.checkbox(&mut foil, tr!("ed-lightmap-panel-foil-charts", "Foil charts"))
+                .on_hover_text(tr!(
+                    "ed-lightmap-panel-foil-charts-hint",
+                    "Cut the charts along creases and hidden edges in place of growing them"
+                ));
+        });
+        f.atlas_backend = if foil {
+            AtlasBackend::Foil
+        } else {
+            AtlasBackend::Xatlas
+        };
         ui.checkbox(&mut f.gpu, tr!("ed-lightmap-panel-on-the-gpu", "On the GPU"))
             .on_hover_text(tr!(
                 "ed-lightmap-panel-needs-a-cli-built-with",
@@ -1245,13 +1271,21 @@ fn draw_state(ui: &mut egui::Ui, panel: &LightmapPanel) {
                     None => format!("Bake finished in {:.1} s", summary.seconds),
                 }
             };
-            ui.colored_label(crate::theme::tone(ui.ctx(), crate::theme::Tone::Ok, GOOD), text);
+            let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Ok, GOOD);
+            ui.colored_label(
+                kib_status_color_1,
+                crate::controls::status_line(crate::theme::Tone::Ok, text),
+            );
         }
         BakeState::Failed(e) => {
             // The sentence; the code is the hover (ADR-8586 convention, KI-ED-070).
+            let kib_status_color_4 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-                tr!("ed-lightmap-panel-bake-failed", "Bake failed"),
+                kib_status_color_4,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    tr!("ed-lightmap-panel-bake-failed", "Bake failed"),
+                ),
             )
             .on_hover_text(tr!(
                 "ed-lightmap-panel-agent-error-code",
@@ -1333,12 +1367,16 @@ fn draw_view(ui: &mut egui::Ui, panel: &mut LightmapPanel) {
             len = view.entries.len()
         ));
         if view.fit_scale < 1.0 {
+            let kib_status_color_2 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-                tr!(
-                    "ed-lightmap-panel-density-lowered-to-raise-atlas",
-                    "density lowered to { $n } %: raise atlas or split level",
-                    n = format!("{:.0}", view.fit_scale * 100.0)
+                kib_status_color_2,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    tr!(
+                        "ed-lightmap-panel-density-lowered-to-raise-atlas",
+                        "density lowered to { $n } %: raise atlas or split level",
+                        n = format!("{:.0}", view.fit_scale * 100.0)
+                    ),
                 ),
             );
         }
@@ -1374,12 +1412,16 @@ fn draw_view(ui: &mut egui::Ui, panel: &mut LightmapPanel) {
         .extend(atlas_shapes(&view, rect, panel.preview, panel.seam_budget));
     let over = view.over_budget(panel.seam_budget);
     if !over.is_empty() {
+        let kib_status_color_3 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-            tr!(
-                "ed-lightmap-panel-entries-pass-the-seam-budget",
-                "{ $len } entries pass the seam budget: re-bake with more samples",
-                len = over.len()
+            kib_status_color_3,
+            crate::controls::status_line(
+                crate::theme::Tone::Error,
+                tr!(
+                    "ed-lightmap-panel-entries-pass-the-seam-budget",
+                    "{ $len } entries pass the seam budget: re-bake with more samples",
+                    len = over.len()
+                ),
             ),
         );
     }
@@ -1497,6 +1539,15 @@ fn apply_fields(fields: &mut LightmapFields, params: &Value) -> Result<(), RpcEr
             )));
         }
     };
+    if let Some(name) = str_param(params, "backend") {
+        fields.atlas_backend = name.parse().map_err(|e: AtlasError| {
+            let mut error = RpcError::invalid_params(e.to_string());
+            if let Some(data) = error.data.as_mut() {
+                data["atlas_error"] = json!(e.code());
+            }
+            error
+        })?;
+    }
     Ok(())
 }
 
@@ -1660,7 +1711,7 @@ fn lightmap_preview_method(world: &mut World, params: &Value) -> Result<Value, R
     Ok(panel.status_json())
 }
 
-const FIELD_PARAMS: [ParamSchema; 20] = [
+const FIELD_PARAMS: [ParamSchema; 21] = [
     ParamSchema {
         name: "source",
         kind: "string",
@@ -1750,6 +1801,12 @@ const FIELD_PARAMS: [ParamSchema; 20] = [
         kind: "string",
         required: false,
         description: "`atlas` (default) or `charts` (`--unwrap`).",
+    },
+    ParamSchema {
+        name: "backend",
+        kind: "string",
+        required: false,
+        description: "What makes the charts of `unwrap: atlas`: `xatlas` (default) or `foil` (`--backend`).",
     },
     ParamSchema {
         name: "denoise",
@@ -2274,6 +2331,27 @@ mod tests {
         ] {
             assert!(args.iter().any(|a| a == flag), "{flag}: {args:?}");
         }
+    }
+
+    /// `backend` becomes `--backend` for the atlas generator and an unknown name starts nothing.
+    #[test]
+    fn the_atlas_backend_reaches_the_cli() {
+        let mut fields = LightmapFields::default();
+        apply_fields(&mut fields, &json!({ "backend": "foil" })).expect("foil");
+        assert_eq!(fields.atlas_backend, AtlasBackend::Foil);
+        let request = LightmapRequest {
+            source: "maps/bore.bake.ron".into(),
+            project: None,
+            out: None,
+            fields: fields.clone(),
+            dry_run: true,
+        };
+        let args = request.args();
+        let at = args.iter().position(|a| a == "--backend").expect("--backend");
+        assert_eq!(args[at + 1], "foil");
+        let error = apply_fields(&mut fields, &json!({ "backend": "blender" })).expect_err("unknown");
+        let code = error.data.as_ref().and_then(|d| d.get("atlas_error"));
+        assert_eq!(code.and_then(Value::as_str), Some("atlas_backend_unknown"));
     }
 
     /// The denoiser, the texel encoding and the ADR-2404 switches pass through to the CLI: on (and

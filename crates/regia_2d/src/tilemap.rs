@@ -29,12 +29,15 @@ use regia_core::version::{self, VersionStep};
 use crate::atlas::RgbaImage;
 
 /// Current `.tilemap.ron` version (v2 adds the isometric, staggered and hexagonal orientations,
-/// ADR-2597; v3 adds scene tiles, [`TileDef::scene`], ADR-12509).
-pub const TILEMAP_FORMAT_VERSION: u32 = 3;
+/// ADR-2597; v3 adds scene tiles, [`TileDef::scene`], ADR-12509; v4 adds
+/// [`TilesetDef::properties`]).
+pub const TILEMAP_FORMAT_VERSION: u32 = 4;
 
-/// Current cooked [`CookedTileMap`] payload version (v2 writes [`TileDef::scene`] for every
-/// tile def; a v1 payload has no such field and must be re-cooked).
-pub const COOKED_TILEMAP_VERSION: u32 = 2;
+/// Current cooked [`CookedTileMap`] payload version.
+///
+/// v2 writes [`TileDef::scene`] for every tile def. v3 adds [`TilesetDef::properties`]. A payload
+/// from an older version must be re-cooked.
+pub const COOKED_TILEMAP_VERSION: u32 = 3;
 
 /// Type path of the cooked tilemap payload (the cooked-file type tag).
 pub const TILEMAP_TYPE_PATH: &str = "regia_2d::CookedTileMap";
@@ -239,6 +242,30 @@ pub struct TilesetDef {
     /// Tiles with data, sorted by id.
     #[serde(default)]
     pub tiles: Vec<TileDef>,
+    /// Tileset custom properties (Tiled tileset properties). `regia.filter` selects the sampler.
+    /// `regia.normal_image` names a companion normal image with the same grid.
+    #[serde(default)]
+    pub properties: BTreeMap<String, PropertyValue>,
+}
+
+impl TilesetDef {
+    /// Companion normal image from `regia.normal_image`, when that property is a non-empty
+    /// string or file path. The image itself is not decoded here.
+    #[must_use]
+    pub fn normal_image(&self) -> Option<&str> {
+        normal_image_property(&self.properties)
+    }
+}
+
+/// `regia.normal_image` on a tileset property map.
+#[must_use]
+pub fn normal_image_property(properties: &BTreeMap<String, PropertyValue>) -> Option<&str> {
+    match properties.get("regia.normal_image") {
+        Some(PropertyValue::String(value) | PropertyValue::File(value)) if !value.is_empty() => {
+            Some(value.as_str())
+        }
+        _ => None,
+    }
 }
 
 impl TilesetDef {
@@ -325,6 +352,13 @@ fn fnv1a(hash: u64, value: u64) -> u64 {
 
 thread_local! {
     /// How many animation-frame durations [`TilesetDef::anim_prefixes`] has read on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PREFIX_FRAME_READS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -1216,9 +1250,10 @@ const MAX_CELLS: u64 = 64 * 1024 * 1024;
 /// Most layers a map may have.
 const MAX_LAYERS: usize = 256;
 
-/// The `.tilemap.ron` migration chain. v1 → v2 only adds `Orientation` variants and v2 → v3 only
-/// the optional `TileDef::scene`, so every older file already reads as a v3 map and each step
-/// changes nothing but the version (`regia upgrade-project` rewrites the number).
+/// The `.tilemap.ron` migration chain. v1 → v2 only adds `Orientation` variants, v2 → v3 only the
+/// optional `TileDef::scene` and v3 → v4 only the optional `TilesetDef::properties`, so every older
+/// file already reads as a v4 map and each step changes nothing but the version
+/// (`regia upgrade-project` rewrites the number).
 fn tilemap_migrations() -> &'static [VersionStep<TileMapAsset>] {
     &[
         VersionStep {
@@ -1229,6 +1264,11 @@ fn tilemap_migrations() -> &'static [VersionStep<TileMapAsset>] {
         VersionStep {
             from: 2,
             to: 3,
+            migrate: |_map| Ok(()),
+        },
+        VersionStep {
+            from: 3,
+            to: 4,
             migrate: |_map| Ok(()),
         },
     ]
@@ -1430,6 +1470,7 @@ mod tests {
                         collision: TileCollision::Solid,
                         ..TileDef::default()
                     }],
+                    properties: std::collections::BTreeMap::new(),
                 },
                 TilesetDef {
                     name: "b".into(),
@@ -1448,6 +1489,7 @@ mod tests {
                         collision: TileCollision::OneWay,
                         ..TileDef::default()
                     }],
+                    properties: std::collections::BTreeMap::new(),
                 },
             ],
             layers: vec![MapLayer::Tiles(TileLayer {
@@ -1746,6 +1788,7 @@ mod tests {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         };
         assert_eq!(set.tile_rect(50_000), None);
         let mut m = map();
@@ -1900,8 +1943,8 @@ mod tests {
         assert!(matches!(old.migrate_to_latest(), Err(TileMapError::Migration(_))));
         assert_eq!(
             tilemap_migration_sources(),
-            vec![1, 2],
-            "v1 -> v2 (orientations) and v2 -> v3 (scene tiles)"
+            vec![1, 2, 3],
+            "v1 -> v2 (orientations), v2 -> v3 (scene tiles) and v3 -> v4 (tileset properties)"
         );
 
         let mut cooked = CookedTileMap {
@@ -2038,7 +2081,7 @@ mod orientation_tests {
         let map = TileMapAsset::from_ron(text).expect("v1 reads");
         assert_eq!(map.version, TILEMAP_FORMAT_VERSION);
         assert_eq!(map.orientation, Orientation::Orthogonal);
-        assert_eq!(tilemap_migration_sources(), vec![1, 2]);
+        assert_eq!(tilemap_migration_sources(), vec![1, 2, 3]);
         // A v2 file with an orientation the v1 format never had.
         let iso = "(version: 2, orientation: Isometric, width: 1, height: 1, tile_width: 8, tile_height: 8, tilesets: [], layers: [Tiles((name: \"g\", data: [0]))])";
         assert_eq!(
@@ -2408,24 +2451,24 @@ mod scene_tile_tests {
     }
 
     #[test]
-    fn v2_files_migrate_to_v3_unchanged_and_resave_without_scenes() {
+    fn v2_files_migrate_to_v4_unchanged_and_resave_without_scenes() {
         let map = TileMapAsset::from_ron(V2).expect("v2 loads");
-        assert_eq!(map.version, 3);
+        assert_eq!(map.version, 4);
         assert_eq!(map.tilesets[0].tiles[0].scene, None);
         let text = map.to_ron().expect("writes");
-        assert!(text.contains("version: 3"), "{text}");
+        assert!(text.contains("version: 4"), "{text}");
         assert!(
             !text.contains("scene"),
             "an image-only tile writes no scene field: {text}"
         );
         assert_eq!(TileMapAsset::from_ron(&text).expect("reloads"), map);
         assert!(map.scene_tiles().is_empty());
-        let newer = text.replacen("version: 3", "version: 4", 1);
+        let newer = text.replacen("version: 4", "version: 5", 1);
         assert!(matches!(
             TileMapAsset::from_ron(&newer),
             Err(TileMapError::Version {
-                found: 4,
-                expected: 3
+                found: 5,
+                expected: 4
             })
         ));
     }

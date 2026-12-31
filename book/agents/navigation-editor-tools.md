@@ -18,7 +18,8 @@ A level's authored links live in two places, and the tools write both:
 ## Placing a link
 
 `editor.nav_place_link` reads the file (a missing file starts empty), checks the new link, appends it and
-rewrites the file atomically at `format_version` 1. A relative `path` is under the open project.
+rewrites the file atomically at `format_version` 1. A relative `path` is under the open project; an absolute one must lie in it or in the temp directory
+(`path_outside_project`).
 
 ```json
 { "path": "levels/yard.navlinks.ron", "from": [-1.5, 0, 0], "to": [1.5, -2, 3], "kind": "drop",

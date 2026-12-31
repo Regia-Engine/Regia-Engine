@@ -262,6 +262,55 @@ fn a_device_lost_while_muted_comes_back_muted() {
 }
 
 #[test]
+fn a_mute_survives_a_pause_a_lost_device_and_a_mute_set_while_paused() {
+    let mic = FakeMicrophone::new(16_000, 1);
+    let muted = || {
+        let mut session = session_with(&mic, consenting());
+        session.enable_microphone().expect("enable");
+        session.set_self_muted(true);
+        session
+    };
+
+    let mut session = muted();
+    session.suspend_microphone();
+    session.resume_microphone();
+    assert_eq!(session.status().state, "muted", "pause and resume");
+    session.set_self_muted(false);
+    assert_eq!(session.status().state, "idle", "unmuted");
+    session.suspend_microphone();
+    session.resume_microphone();
+    assert_eq!(session.status().state, "idle", "an old mute does not come back");
+    drop(session);
+
+    let mut session = muted();
+    mic.set_present(false);
+    session.tick(false);
+    session.suspend_microphone();
+    mic.set_present(true);
+    session.resume_microphone();
+    assert_eq!(session.status().state, "muted", "lost while muted, then paused");
+    drop(session);
+
+    let mut session = muted();
+    session.suspend_microphone();
+    mic.set_present(false);
+    session.resume_microphone();
+    mic.set_present(true);
+    for _ in 0..=RETRY_FRAMES {
+        session.tick(false);
+    }
+    assert_eq!(session.status().state, "muted", "away at resume, then back");
+    drop(session);
+
+    let mut session = session_with(&mic, consenting());
+    session.enable_microphone().expect("enable");
+    session.suspend_microphone();
+    session.set_self_muted(true);
+    session.resume_microphone();
+    assert_eq!(session.status().state, "muted", "muted while paused");
+}
+
+#[test]
 fn pause_closes_the_stream_and_resume_reopens_it() {
     let mic = FakeMicrophone::new(16_000, 1);
     let mut session = session_with(&mic, consenting());
@@ -1390,4 +1439,98 @@ fn remote_voice_chat_ducks_music() {
         released.abs() < 1e-3,
         "stopping the Voice feed releases the duck, got {released}"
     );
+}
+
+/// Binding a slot re-checks that slot against the account lists and no other, so a roster of notices does not cost
+/// the square of its length.
+#[test]
+fn binding_a_slot_checks_only_that_slot() {
+    let mut session = VoiceChatSession::new(settings(), VoiceChatUserSettings::default()).expect("session");
+    session.bind_sender(4, "acct");
+    session.user_mut().muted_accounts.add("acct", "");
+    session.bind_sender(5, "other");
+    assert!(session.take_control().is_empty(), "slot 4 was not bound again");
+    session.bind_sender(9, "acct");
+    assert_eq!(
+        session.take_control(),
+        vec![VoiceControl::MuteHint {
+            sender: 9,
+            muted: true
+        }]
+    );
+    // Rebinding the slot to an account that is not muted takes the hint back.
+    session.bind_sender(9, "other");
+    assert_eq!(
+        session.take_control(),
+        vec![VoiceControl::MuteHint {
+            sender: 9,
+            muted: false
+        }]
+    );
+}
+
+/// The device can be gone or busy for a moment when the app comes back: the session keeps trying, as it does for a
+/// device that was unplugged.
+#[test]
+fn a_resume_without_the_device_keeps_trying() {
+    for error in [VoiceChatError::NoInputDevice, VoiceChatError::DeviceBusy] {
+        let mic = FakeMicrophone::new(16_000, 1);
+        let mut session = session_with(&mic, consenting());
+        session.enable_microphone().expect("enable");
+        session.suspend_microphone();
+        mic.set_open_error(Some(error.clone()));
+        session.resume_microphone();
+        assert!(!mic.is_open());
+        for _ in 0..RETRY_FRAMES {
+            session.tick(false);
+        }
+        assert!(!mic.is_open(), "{error:?}: still away");
+        mic.set_open_error(None);
+        for _ in 0..RETRY_FRAMES * 2 {
+            session.tick(false);
+        }
+        assert!(mic.is_open(), "{error:?}: the device is back");
+        assert_eq!(session.status().state, "idle", "{error:?}");
+    }
+    // A refused permission is not retried behind the player's back.
+    let mic = FakeMicrophone::new(16_000, 1);
+    let mut session = session_with(&mic, consenting());
+    session.enable_microphone().expect("enable");
+    session.suspend_microphone();
+    mic.set_open_error(Some(VoiceChatError::PermissionDenied));
+    session.resume_microphone();
+    let opens = mic.opens();
+    for _ in 0..RETRY_FRAMES * 2 {
+        session.tick(false);
+    }
+    assert_eq!(mic.opens(), opens);
+}
+
+/// A device whose format cannot be converted is closed again.
+#[test]
+fn an_unusable_capture_format_closes_the_device() {
+    let mut mic = FakeMicrophone::new(16_000, 0);
+    let mut session = VoiceChatSession::new(settings(), consenting()).expect("session");
+    let error = session.start_capture(&mut mic).expect_err("no channels");
+    assert_eq!(error.code(), "unsupported_format");
+    assert_eq!((mic.is_open(), mic.closes()), (false, 1));
+    assert_eq!(session.status().state, "error");
+}
+
+/// A cutoff that is not a frequency leaves the speaker unfiltered; it does not turn the filter unstable.
+#[test]
+fn a_speaker_cutoff_below_zero_filters_nothing() {
+    let mono = vec![0.25f32; 640];
+    let placed = |cutoff_hz| VoicePlacement::Spatial {
+        gain: 1.0,
+        pan: 0.0,
+        cutoff_hz,
+    };
+    let mut open = Vec::new();
+    SpeakerMixer::new(16_000).render(&mono, placed(None), &mut open);
+    for cutoff in [-1_000.0, 0.0, f64::NAN, f64::NEG_INFINITY] {
+        let mut out = Vec::new();
+        SpeakerMixer::new(16_000).render(&mono, placed(Some(cutoff)), &mut out);
+        assert_eq!(out, open, "{cutoff}");
+    }
 }

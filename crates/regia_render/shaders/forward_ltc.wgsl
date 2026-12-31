@@ -72,11 +72,26 @@ fn ltc_polygon(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, p3: vec3<f32>) -> f3
 // The edge sum loses f32 precision under about 1° of angular radius, so the caller sends those to the
 // representative point (`LTC_SPHERE_MIN_TAN`).
 fn ltc_sphere(m: mat3x3<f32>, to_center: vec3<f32>, radius: f32) -> f32 {
+    // Zero radius is an empty source. A non-finite radius or centre is not a direction.
+    if (!(radius > 0.0)) {
+        return 0.0;
+    }
     let d2 = dot(to_center, to_center);
-    let axis = to_center * inverseSqrt(max(d2, 1e-12));
-    // sqrt(2π / (12 sin(2π / 12))): the circumradius of a 12-gon with the circle's area. A point inside the sphere
-    // sees the widest cone the clamp allows, near the whole hemisphere.
-    let tan_r = radius * inverseSqrt(max(d2 - radius * radius, 1e-4 * d2)) * 1.0233267;
+    if (!(d2 >= 0.0)) {
+        return 0.0;
+    }
+    // At the centre the direction is undefined and 1/sqrt(d²) is infinite (0 * inf is NaN). The sphere
+    // covers the hemisphere. A finite stand-in for that cone stays in f32 range; the same cap a hair off
+    // the centre already integrates to about 1. Elsewhere tan_r is clamped so a point just inside the
+    // sphere cannot overflow the 12-gon.
+    var axis = vec3<f32>(0.0, 0.0, 1.0);
+    var tan_r = 1.0e3;
+    if (d2 > 1e-20) {
+        axis = to_center * inverseSqrt(max(d2, 1e-12));
+        // sqrt(2π / (12 sin(2π / 12))): the circumradius of a 12-gon with the circle's area. A point inside
+        // the sphere sees the widest cone the clamp allows, near the whole hemisphere.
+        tan_r = min(radius * inverseSqrt(max(d2 - radius * radius, 1e-4 * d2)) * 1.0233267, 1.0e4);
+    }
     let e1 = safe_unit(cross(axis, select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.z) > 0.9))) * tan_r;
     let e2 = cross(axis, e1);
     let first = m * (axis + e1);

@@ -79,7 +79,7 @@ pub enum MeshColliderStatus {
     /// No collider was inserted.
     Failed {
         /// Stable lowercase code: `unknown_mesh`, `mesh_unreadable`, `mesh_corrupt`,
-        /// `model_corrupt` or `mesh_no_triangles`.
+        /// `model_corrupt`, `mesh_no_triangles` or `mesh_invalid_shape`.
         code: String,
         /// What went wrong.
         message: String,
@@ -97,6 +97,16 @@ pub struct MeshTriangles {
     pub parts: usize,
 }
 
+/// Whether three triangle corners are finite and their edge cross product stays finite.
+fn finite_triangle_corners(a: Vec3, b: Vec3, c: Vec3) -> bool {
+    a.is_finite()
+        && b.is_finite()
+        && c.is_finite()
+        && (b - a).is_finite()
+        && (c - a).is_finite()
+        && (b - a).cross(c - a).is_finite()
+}
+
 impl MeshTriangles {
     /// The triangles as a [`ColliderShape::TriMesh`].
     #[must_use]
@@ -106,49 +116,105 @@ impl MeshTriangles {
             indices: self.indices.clone(),
         }
     }
+
+    /// Returns a copy containing only finite vertices referenced by at least one valid triangle,
+    /// preserving original vertex and triangle order. `None` when no valid triangle remains.
+    #[must_use]
+    pub fn sanitized(&self) -> Option<Self> {
+        let count = self.vertices.len();
+        let mut used = vec![false; count];
+        let mut kept: Vec<[u32; 3]> = Vec::new();
+        for &[a, b, c] in &self.indices {
+            if a == b || b == c || a == c {
+                continue;
+            }
+            let (Some(&pa), Some(&pb), Some(&pc)) = (
+                self.vertices.get(a as usize),
+                self.vertices.get(b as usize),
+                self.vertices.get(c as usize),
+            ) else {
+                continue;
+            };
+            if finite_triangle_corners(pa, pb, pc) {
+                used[a as usize] = true;
+                used[b as usize] = true;
+                used[c as usize] = true;
+                kept.push([a, b, c]);
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let mut vertices = Vec::new();
+        let mut slot: Vec<u32> = vec![0; count];
+        for (i, (&v, &u)) in self.vertices.iter().zip(&used).enumerate() {
+            if u {
+                slot[i] = u32::try_from(vertices.len()).ok()?;
+                vertices.push(v);
+            }
+        }
+        let indices = kept
+            .into_iter()
+            .map(|[a, b, c]| [slot[a as usize], slot[b as usize], slot[c as usize]])
+            .collect();
+        Some(Self {
+            vertices,
+            indices,
+            parts: self.parts,
+        })
+    }
 }
 
 /// The triangles of `meshes` merged into one triangle mesh, indices shifted past the vertices of
-/// the meshes before. Non-finite vertices are left out of the buffer (the fixed step refuses a
-/// triangle mesh or hull with any), so the indices after one move down. Triangles with an index
-/// outside their mesh, a non-finite vertex, or two equal indices are dropped (rapier rejects the
-/// first two; the third has no area). `None` when no
-/// triangle is left, or the merged mesh would need more than `u32::MAX` vertices.
+/// the meshes before. Non-finite vertices and vertices not referenced by any surviving triangle are
+/// left out of the buffer (the fixed step refuses a triangle mesh or hull with any non-finite
+/// vertex, and orphaned vertices from dropped triangles must not skew dynamic hulls), preserving
+/// original vertex order. Triangles with an index outside their mesh, a non-finite or overflowing
+/// corner, or two equal indices are dropped. `None` when no triangle is left, or the merged mesh
+/// would need more than `u32::MAX` vertices.
 #[must_use]
 pub fn trimesh_from_meshes(meshes: &[&CpuMesh]) -> Option<MeshTriangles> {
     let mut vertices: Vec<Vec3> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::new();
     for mesh in meshes {
-        let base = u32::try_from(vertices.len()).ok()?;
         let count = mesh.positions.len();
-        if u32::try_from(vertices.len() + count).is_err() {
+        let mut used = vec![false; count];
+        let mut kept: Vec<[u32; 3]> = Vec::new();
+        for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
+            if a == b || b == c || a == c {
+                continue;
+            }
+            let (Some(&pa), Some(&pb), Some(&pc)) = (
+                mesh.positions.get(a as usize),
+                mesh.positions.get(b as usize),
+                mesh.positions.get(c as usize),
+            ) else {
+                continue;
+            };
+            let (va, vb, vc) = (Vec3::from_array(pa), Vec3::from_array(pb), Vec3::from_array(pc));
+            if finite_triangle_corners(va, vb, vc) {
+                used[a as usize] = true;
+                used[b as usize] = true;
+                used[c as usize] = true;
+                kept.push([a, b, c]);
+            }
+        }
+        if kept.is_empty() {
+            continue;
+        }
+        let used_count = used.iter().filter(|&&u| u).count();
+        if u32::try_from(vertices.len() + used_count).is_err() {
             return None;
         }
-        // Only finite vertices enter the buffer: the fixed step refuses a `TriMesh` with any
-        // non-finite vertex, so one stray NaN would void every triangle of the shape. `slot[i]` is
-        // the buffer index of the mesh's vertex `i`, `None` when it is not finite.
-        let mut next = base;
-        let slot: Vec<Option<u32>> = mesh
-            .positions
-            .iter()
-            .map(|p| {
-                let v = Vec3::new(p[0], p[1], p[2]);
-                v.is_finite().then(|| {
-                    vertices.push(v);
-                    next += 1;
-                    next - 1
-                })
-            })
-            .collect();
-        for tri in mesh.indices.as_chunks::<3>().0 {
-            let mapped = tri.map(|i| slot.get(i as usize).copied().flatten());
-            if let [Some(a), Some(b), Some(c)] = mapped
-                && a != b
-                && b != c
-                && a != c
-            {
-                indices.push([a, b, c]);
+        let mut slot: Vec<u32> = vec![0; count];
+        for (i, (&p, &u)) in mesh.positions.iter().zip(&used).enumerate() {
+            if u {
+                slot[i] = u32::try_from(vertices.len()).ok()?;
+                vertices.push(Vec3::from_array(p));
             }
+        }
+        for [a, b, c] in kept {
+            indices.push([slot[a as usize], slot[b as usize], slot[c as usize]]);
         }
     }
     (!indices.is_empty()).then_some(MeshTriangles {
@@ -228,15 +294,19 @@ pub fn load_mesh_collider(
 }
 
 /// The collider of a triangle mesh for a body: the triangle mesh, or with `dynamic` the convex hull
-/// of its vertices when they enclose a volume (the second value is then `true`).
+/// of its vertices when they enclose a volume (the second value is then `true`). Any non-finite or
+/// unreferenced vertices in `triangles` are filtered out first so a stray non-finite entry never
+/// voids the shape or misdiagnoses a dynamic mesh as flat.
 #[must_use]
 pub fn collider_from_triangles(triangles: &MeshTriangles, dynamic: bool) -> (Collider, bool) {
+    let sanitized = triangles.sanitized();
+    let usable = sanitized.as_ref().unwrap_or(triangles);
     let hull = dynamic
-        .then(|| convex_hull_of_points(&triangles.vertices, 0))
+        .then(|| convex_hull_of_points(&usable.vertices, 0))
         .flatten();
     let (shape, as_hull) = match hull {
         Some(hull) => (hull.to_collider_shape(), true),
-        None => (triangles.to_collider_shape(), false),
+        None => (usable.to_collider_shape(), false),
     };
     (
         Collider {
@@ -275,19 +345,33 @@ pub fn attach_mesh_colliders(
         let status = match load_mesh_collider(&mut server, &request.mesh) {
             Ok(triangles) => {
                 let (collider, as_hull) = collider_from_triangles(&triangles, dynamic);
-                if as_hull {
+                if !crate::validate_shape(&collider.shape) {
+                    let message = format!("{}: the mesh did not produce a valid physics shape", request.mesh);
                     tracing::warn!(
                         target: "regia_physics",
                         mesh = %request.mesh,
-                        "a dynamic body cannot use a triangle mesh: the mesh collides as its convex hull"
+                        code = "mesh_invalid_shape",
+                        "mesh collider: {message}"
                     );
-                }
-                commands.entity(entity).try_insert(collider);
-                MeshColliderStatus::Attached {
-                    parts: triangles.parts,
-                    vertices: triangles.vertices.len(),
-                    triangles: triangles.indices.len(),
-                    as_hull,
+                    MeshColliderStatus::Failed {
+                        code: "mesh_invalid_shape".to_string(),
+                        message,
+                    }
+                } else {
+                    if as_hull {
+                        tracing::warn!(
+                            target: "regia_physics",
+                            mesh = %request.mesh,
+                            "a dynamic body cannot use a triangle mesh: the mesh collides as its convex hull"
+                        );
+                    }
+                    commands.entity(entity).try_insert(collider);
+                    MeshColliderStatus::Attached {
+                        parts: triangles.parts,
+                        vertices: triangles.vertices.len(),
+                        triangles: triangles.indices.len(),
+                        as_hull,
+                    }
                 }
             }
             Err((code, message)) => {
@@ -355,7 +439,7 @@ mod tests {
         let (collider, as_hull) = collider_from_triangles(&merged, false);
         assert!(!as_hull);
         assert!(
-            crate::shape_to_shared_shape(&collider.shape).is_some(),
+            crate::step::shape_to_shared_shape(&collider.shape).is_some(),
             "rapier must receive the remaining triangles"
         );
 
@@ -372,7 +456,7 @@ mod tests {
             "one stray non-finite vertex must not collapse a volume to 'too flat'"
         );
         assert!(
-            crate::shape_to_shared_shape(&collider.shape).is_some(),
+            crate::step::shape_to_shared_shape(&collider.shape).is_some(),
             "the hull must reach rapier"
         );
     }
@@ -391,5 +475,47 @@ mod tests {
         let (collider, as_hull) = collider_from_triangles(&slab, false);
         assert!(!as_hull);
         assert!(matches!(collider.shape, ColliderShape::TriMesh { .. }));
+    }
+
+    #[test]
+    fn kib_collider_geometry_validation_mesh_collider_finite_and_referenced_vertices() {
+        // Direct MeshTriangles with a stray non-finite vertex must still build a valid dynamic
+        // hull (not fall back to a poisoned TriMesh with misleading as_hull = false).
+        let (a, b) = (quad(0.0), quad(1.0));
+        let mut slab = trimesh_from_meshes(&[&a, &b]).expect("triangles");
+        slab.vertices.push(Vec3::new(f32::NAN, 0.0, 0.0));
+        let (collider, as_hull) = collider_from_triangles(&slab, true);
+        assert!(
+            as_hull,
+            "stray non-finite vertex must not misdiagnose a 3D mesh as flat"
+        );
+        assert!(
+            crate::validate_shape(&collider.shape),
+            "sanitized dynamic hull must pass physics shape validation"
+        );
+        let (static_collider, static_as_hull) = collider_from_triangles(&slab, false);
+        assert!(!static_as_hull);
+        assert!(
+            crate::validate_shape(&static_collider.shape),
+            "sanitized static trimesh must pass physics shape validation"
+        );
+
+        // An unreferenced finite vertex left behind by a dropped non-finite triangle must not
+        // stay in the compacted vertex buffer or fabricate a volume on a dynamic body.
+        let mut flat_plus_orphan = quad(0.0);
+        flat_plus_orphan.positions.push([0.0, 5.0, 0.0]);
+        flat_plus_orphan.positions.push([f32::NAN, 0.0, 0.0]);
+        flat_plus_orphan.indices.extend([0, 4, 5]);
+        let merged = trimesh_from_meshes(&[&flat_plus_orphan]).expect("good quad stays");
+        assert_eq!(
+            merged.vertices.len(),
+            4,
+            "vertex referenced only by a dropped NaN triangle must not remain"
+        );
+        let (_, orphan_hull) = collider_from_triangles(&merged, true);
+        assert!(
+            !orphan_hull,
+            "a flat quad must stay flat when only a dropped NaN triangle reached off-plane"
+        );
     }
 }

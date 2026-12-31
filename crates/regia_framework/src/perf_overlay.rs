@@ -752,6 +752,7 @@ fn record_frame(world: &World, state: &mut PerfOverlayState) {
         cpu_ms,
         gpu_ms,
         counters: now.since(last),
+        ..Default::default()
     });
     state.ring_ms += frame_ms;
     while state.ring.len() > RING_CAP || (state.ring_ms > WINDOW_SECONDS * 1000.0 && state.ring.len() > 1) {

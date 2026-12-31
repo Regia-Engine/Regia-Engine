@@ -198,6 +198,21 @@ impl Default for AssetSet {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ASSET_SET_GET_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_asset_set_get_scans() {
+    ASSET_SET_GET_SCANS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn asset_set_get_scans() -> u64 {
+    ASSET_SET_GET_SCANS.with(std::cell::Cell::get)
+}
+
 impl AssetSet {
     /// An empty set.
     #[must_use]
@@ -213,7 +228,20 @@ impl AssetSet {
     /// The entry at `path`, if present.
     #[must_use]
     pub fn get(&self, path: &str) -> Option<&AssetEntry> {
-        self.assets.iter().find(|a| a.path == path)
+        #[cfg(test)]
+        {
+            for asset in &self.assets {
+                ASSET_SET_GET_SCANS.with(|c| c.set(c.get() + 1));
+                if asset.path == path {
+                    return Some(asset);
+                }
+            }
+            None
+        }
+        #[cfg(not(test))]
+        {
+            self.assets.iter().find(|a| a.path == path)
+        }
     }
 
     /// The effective roots: `roots` when set, else every scene asset, plus every top-level UI layout
@@ -406,6 +434,31 @@ impl DependencyGraph {
     #[must_use]
     pub fn missing_references(&self, path: &str) -> Vec<String> {
         collect(self.missing.get(path))
+    }
+
+    /// Borrowed direct dependencies of `path` (sorted), without allocating a `Vec`.
+    pub(crate) fn dependencies_set(&self, path: &str) -> Option<&BTreeSet<String>> {
+        self.forward.get(path)
+    }
+
+    /// Borrowed direct referrers of `path` (sorted), without allocating a `Vec`.
+    pub(crate) fn referrers_set(&self, path: &str) -> Option<&BTreeSet<String>> {
+        self.reverse.get(path)
+    }
+
+    /// Borrowed missing references of `path` (sorted), without allocating a `Vec`.
+    pub(crate) fn missing_set(&self, path: &str) -> Option<&BTreeSet<String>> {
+        self.missing.get(path)
+    }
+
+    /// Direct dependency count of `path` without cloning.
+    pub(crate) fn dependency_count(&self, path: &str) -> usize {
+        self.forward.get(path).map_or(0, BTreeSet::len)
+    }
+
+    /// Direct referrer count of `path` without cloning.
+    pub(crate) fn referrer_count(&self, path: &str) -> usize {
+        self.reverse.get(path).map_or(0, BTreeSet::len)
     }
 
     /// Every asset `path` reaches through references, excluding itself (sorted).

@@ -17,7 +17,13 @@
             version: 3,
             file: "v3.ron",
             origin: "registry fixture (version unknown) loaded and re-encoded by the loader at version 3",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "the sound caption field; a file with one of the four older steal policies migrates to version 4",
+        ),
+        (
+            version: 4,
+            file: "v4.ron",
+            origin: "v3.ron at version 4 with the steal policy version 4 adds (ADR-16443)",
+            exercises: "the current version: what the loader writes today must stay readable; steal: Random",
         ),
     ],
 )

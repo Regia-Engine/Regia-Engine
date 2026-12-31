@@ -596,18 +596,114 @@ pub struct MeshPartOf {
     pub part: u32,
 }
 
+/// Stable lightmap identity of a streamed terrain mesh-layer chunk (`meshlayer:<layer>/<x>_<z>`,
+/// spec 26 § 2a.13, ADR-16579).
+///
+/// Inserted by `regia_terrain::drive_layer_stream` beside `TerrainLayerChunk` on every spawned
+/// chunk entity. Only `lod == 0` chunks match the baked LOD-0 lightmap entry; coarser LODs keep
+/// the probe light instead of aliasing LOD-0's UV2 or raising a layout error.
+#[derive(Component, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LayerChunkLightmapKey {
+    /// Stable layer id (`CookedLayer::id`), independent of document-order indices.
+    pub layer: String,
+    /// Chunk column.
+    pub x: u32,
+    /// Chunk row.
+    pub z: u32,
+    /// Chunk LOD level currently drawn by this entity (only `0` matches the baked lightmap).
+    pub lod: u8,
+}
+
+impl LayerChunkLightmapKey {
+    /// Canonical `.flmap` entry name (`meshlayer:<layer>/<x>_<z>`).
+    #[must_use]
+    pub fn entry_name(&self) -> String {
+        regia_asset::lightmap::LightmapLayerChunkKey::new(&self.layer, self.x, self.z).entry_name()
+    }
+}
+
+/// One terrain mesh-layer chunk receiver [`match_layer_chunk_receivers`] found (ADR-16579).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerChunkReceiver {
+    /// The drawn chunk entity.
+    pub entity: Entity,
+    /// Stable layer id.
+    pub layer: String,
+    /// Chunk column.
+    pub x: u32,
+    /// Chunk row.
+    pub z: u32,
+    /// The matching `.flmap` entry name (`meshlayer:<layer>/<x>_<z>`).
+    pub entry: String,
+}
+
 /// The receivers a level's own `.flmap` names (format version 3, `regia bake-lightmaps --scene`,
-/// ADR-2024): every [`crate::MeshRenderer`] entity whose [`regia_scene::prelude::EntityGuid`] an
-/// entry was baked for (its mesh's part 0, which is what a `MeshRenderer` on the guid entity
-/// draws), and every `MeshRenderer` entity with a [`MeshPartOf`] whose owner's guid and part an
-/// entry was baked for (ADR-2313: every part of a multi-part mesh), with that entry's name, sorted
-/// by entity. A host inserts a [`LightmapReceiver`] for each; a lightmap with no keys names none.
+/// ADR-2024; layer-chunk keys, spec 26 § 2a.13, ADR-16579): every [`crate::MeshRenderer`] entity
+/// whose [`regia_scene::prelude::EntityGuid`] or [`MeshPartOf`] an entry was baked for, plus every
+/// LOD-0 [`LayerChunkLightmapKey`] entity whose `meshlayer:<layer>/<x>_<z>` entry is in `map`,
+/// with that entry's name, sorted by entity. A host inserts a [`LightmapReceiver`] for each; a
+/// lightmap with no entity or layer-chunk keys names none.
 #[must_use]
 pub fn receivers_by_key(world: &mut World, map: &Lightmap) -> Vec<(Entity, String)> {
-    receivers_by_key_with_parts(world, map)
+    let mut found: Vec<(Entity, String)> = receivers_by_key_with_parts(world, map)
         .into_iter()
         .map(|r| (r.entity, r.entry))
-        .collect()
+        .collect();
+    found.extend(
+        layer_chunk_receivers_by_key(world, map)
+            .into_iter()
+            .map(|r| (r.entity, r.entry)),
+    );
+    found.sort_by_key(|(entity, _)| *entity);
+    found.dedup_by_key(|(entity, _)| *entity);
+    found
+}
+
+/// Whether any entry of `map` carries a stable terrain mesh-layer chunk key
+/// (`meshlayer:<layer>/<x>_<z>`, spec 26 § 2a.13, ADR-16579).
+#[must_use]
+pub fn has_layer_chunk_keys(map: &Lightmap) -> bool {
+    map.entries.iter().any(|e| e.layer_chunk_key().is_some())
+}
+
+/// Matches LOD-0 [`LayerChunkLightmapKey`] candidates against `map` by stable
+/// `meshlayer:<layer>/<x>_<z>` key, sorted by entity (ADR-16579). Coarser LODs (`lod > 0`),
+/// renamed layers and missing chunk entries return no match and never alias another chunk.
+#[must_use]
+pub fn match_layer_chunk_receivers<'a>(
+    map: &Lightmap,
+    candidates: impl IntoIterator<Item = (Entity, &'a LayerChunkLightmapKey)>,
+) -> Vec<LayerChunkReceiver> {
+    let mut found: Vec<LayerChunkReceiver> = candidates
+        .into_iter()
+        .filter(|(_, key)| key.lod == 0)
+        .filter_map(|(entity, key)| {
+            let entry_idx = map.entry_for_layer_chunk(&key.layer, key.x, key.z)?;
+            let entry = map.entries.get(entry_idx)?;
+            Some(LayerChunkReceiver {
+                entity,
+                layer: key.layer.clone(),
+                x: key.x,
+                z: key.z,
+                entry: entry.name.clone(),
+            })
+        })
+        .collect();
+    found.sort_by_key(|r| r.entity);
+    found
+}
+
+/// Every [`crate::MeshRenderer`] entity in `world` carrying a LOD-0 [`LayerChunkLightmapKey`]
+/// that `map` holds a `meshlayer:<layer>/<x>_<z>` entry for, sorted by entity (ADR-16579).
+#[must_use]
+pub fn layer_chunk_receivers_by_key(world: &mut World, map: &Lightmap) -> Vec<LayerChunkReceiver> {
+    if !has_layer_chunk_keys(map) {
+        return Vec::new();
+    }
+    let mut query = world.query_filtered::<(Entity, &LayerChunkLightmapKey), With<crate::MeshRenderer>>();
+    let candidates: Vec<(Entity, LayerChunkLightmapKey)> =
+        query.iter(world).map(|(e, k)| (e, k.clone())).collect();
+    match_layer_chunk_receivers(map, candidates.iter().map(|(e, k)| (*e, k)))
 }
 
 /// One receiver [`receivers_by_key_with_parts`] found.
@@ -727,6 +823,32 @@ impl AppliedLightmapReceiver {
     #[must_use]
     pub fn freshness(&self) -> ReceiverFreshness {
         self.freshness
+    }
+
+    /// The entity's own mesh, when `drawn` is the receiver mesh that replaced it.
+    pub(crate) fn source_of(&self, drawn: &Arc<crate::CpuMesh>) -> Option<&Arc<crate::CpuMesh>> {
+        Arc::ptr_eq(drawn, &self.receiver).then_some(&self.source)
+    }
+}
+
+/// Puts an entity's own mesh and second UV set back and drops its applied receiver, so
+/// [`apply_lightmap_receivers`] builds it again from the mesh the entity has then. An entity
+/// without one is left alone.
+pub(crate) fn release_receiver(entity: &mut regia_ecs::ecs::world::EntityWorldMut<'_>) {
+    let Some(applied) = entity.take::<AppliedLightmapReceiver>() else {
+        return;
+    };
+    let Some(mut mesh) = entity.get_mut::<crate::MeshRenderer>() else {
+        return;
+    };
+    if !Arc::ptr_eq(&mesh.mesh, &applied.receiver) {
+        return;
+    }
+    mesh.mesh = applied.source;
+    if let Some(uv1) = applied.source_uv1 {
+        entity.insert(uv1);
+    } else {
+        entity.remove::<crate::MeshUv1>();
     }
 }
 
@@ -1443,6 +1565,7 @@ fn clusters_can_draw(material: &crate::LabMaterial) -> bool {
         && material.transmission <= 0.0
         && material.surface_graph.is_none()
         && !material.thin_film.is_on()
+        && !material.has_weathering()
 }
 
 /// One receiver that should hold its clusters this frame ([`apply_lightmap_receivers`]).
@@ -1976,7 +2099,7 @@ pub fn combine_lightmaps(
     // combined texel picks the same one). Directionality must be uniform (a mixed stack gets the
     // neutral direction, which only the float path fills). Anything else takes the float rebase
     // below, which stays correct for every input.
-    let verbatim = maps.iter().all(|m| m.width == width && m.height == height)
+    let verbatim = maps.iter().all(|m| m.width == width && m.height == first.height)
         && maps.iter().all(|m| m.exposure == first.exposure)
         && maps.iter().all(|m| m.is_directional() == first.is_directional());
     let mut irradiance = if verbatim {
@@ -2608,6 +2731,22 @@ mod tests {
         assert_eq!(dc.direction_at(0, 2), db.direction_at(0, 0));
     }
 
+    /// Equal sources stack without a rebase whatever their exposure is, also one that is not the
+    /// exposure their brightest texel would get (a denoised or edited lightmap).
+    #[test]
+    fn combine_lightmaps_keeps_the_words_of_an_exposure_its_peak_would_not_choose() {
+        let mut a = small_map();
+        // Without its brightest texel the map would get twice the exposure.
+        a.texels[0] = a.texels[7];
+        let mut b = a.clone();
+        b.texels.swap(0, 5);
+        let (c, _) = combine_lightmaps(&[&a, &b]).expect("combine");
+        assert_eq!(c.exposure, a.exposure);
+        let words = [a.texels.as_slice(), b.texels.as_slice()].concat();
+        assert_eq!(c.texels, words, "the sources' RGB9E5 words stack verbatim");
+        assert_eq!((c.width, c.height), (4, 4));
+    }
+
     /// A stack that would pass [`MAX_COMBINED_LIGHTMAP_EDGE`] appends pages instead of refusing
     /// (ADR-3300): the second level's atlas becomes page 1, every entry keeps its rectangle and
     /// reads the same light on its page; paged sources append all their pages, and more than
@@ -2878,8 +3017,8 @@ mod tests {
     #[test]
     fn receiver_diffuse_and_specular_partition_the_uniform_light() {
         let lut = crate::build_brdf_lut();
-        for texel in lut.rgba.as_chunks::<4>().0 {
-            let ab = [f32::from(texel[0]) / 255.0, f32::from(texel[1]) / 255.0];
+        for texel in &lut.texels {
+            let ab = [texel[0], texel[1]];
             for f0 in [[0.04; 3], [0.9, 0.6, 0.2], [1.0; 3]] {
                 let weight = lightmap_diffuse_weight(f0, ab);
                 for (w, f) in weight.into_iter().zip(f0) {
@@ -2899,8 +3038,8 @@ mod tests {
     fn receiver_multi_scatter_share_returns_what_single_scatter_loses() {
         let lut = crate::build_brdf_lut();
         let mut least_single = f32::MAX;
-        for texel in lut.rgba.as_chunks::<4>().0 {
-            let ab = [f32::from(texel[0]) / 255.0, f32::from(texel[1]) / 255.0];
+        for texel in &lut.texels {
+            let ab = [texel[0], texel[1]];
             for f0 in [[0.04; 3], [0.95, 0.64, 0.54], [1.0; 3]] {
                 let diffuse = lightmap_diffuse_weight(f0, ab);
                 let lobe = crate::hard_surface::multi_scatter_lobe(f0, ab[0], ab[1]);
@@ -4524,6 +4663,55 @@ mod tests {
         assert!(world.get::<AppliedLightmapReceiver>(good).is_none());
     }
 
+    /// Paint added, changed and removed under an applied lightmap receiver: the receiver mesh is
+    /// built again from the painted copy, seam vertex included, and the shared mesh comes back.
+    #[test]
+    fn kib_vertex_paint_persistence_lightmap_receivers_draw_the_paint() {
+        use crate::mesh_paint::{MeshPaint, MeshPaintPart, pack_rgba8, sync_runtime_mesh_paint};
+        let mut world = World::new();
+        world.init_resource::<LightmapReceiverReport>();
+        let (vertices, indices) = quad_vertices();
+        let own = Arc::new(crate::CpuMesh { vertices, indices });
+        let entity = world
+            .spawn((
+                crate::MeshRenderer::new(own.clone(), Arc::new(crate::LabMaterial::default())),
+                LightmapReceiver { entry: "quad".into() },
+            ))
+            .id();
+        let mut installed = InstalledLightmap::default();
+        installed.install("test", seamed_receiver());
+        world.insert_resource(installed);
+        let frame = |world: &mut World| {
+            sync_runtime_mesh_paint(world);
+            run_receivers(world);
+            world.clear_trackers();
+            world
+                .get::<crate::MeshRenderer>(entity)
+                .expect("mesh")
+                .mesh
+                .clone()
+        };
+        assert_eq!(frame(&mut world).vertices.len(), 5, "the unwrap's vertices");
+        for color in [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]] {
+            let layer = MeshPaintPart::painted(&own, vec![pack_rgba8(color); 4]);
+            world.entity_mut(entity).insert(MeshPaint::new(vec![layer]));
+            let drawn = frame(&mut world);
+            assert_eq!(drawn.vertices.len(), 5, "still the unwrap");
+            assert!(drawn.vertices.iter().all(|v| v.color == color), "{color:?}");
+            assert_eq!(world.get::<crate::MeshUv1>(entity).expect("uv2").0.len(), 5);
+            assert!(
+                Arc::ptr_eq(&frame(&mut world), &drawn),
+                "a steady frame builds nothing"
+            );
+        }
+        world.entity_mut(entity).remove::<MeshPaint>();
+        let drawn = frame(&mut world);
+        assert_eq!(drawn.vertices.len(), 5);
+        assert!(drawn.vertices.iter().all(|v| v.color == [1.0; 4]));
+        world.entity_mut(entity).remove::<LightmapReceiver>();
+        assert!(Arc::ptr_eq(&frame(&mut world), &own));
+    }
+
     /// `seamed_receiver` with its one entry keyed to `(guid, part)` (`regia bake-lightmaps --scene`).
     fn keyed(guid: regia_core::id::Guid, part: u32) -> Lightmap {
         let mut map = seamed_receiver();
@@ -4623,5 +4811,84 @@ mod tests {
             .map(|(id, r)| (id.0, r.entry.clone()))
             .collect();
         assert_eq!(got, vec![(g, format!("entity_{g}_0"))]);
+    }
+
+    #[test]
+    fn kib_asset_cooked_lightmap_layer_chunk_keys_match_without_aliasing() {
+        let mut map = seamed_receiver();
+        map.entries[0].name = "meshlayer:tunnels/2_3".into();
+        let mut world = World::new();
+        let renderer = || {
+            crate::MeshRenderer::new(
+                Arc::new(crate::CpuMesh {
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                }),
+                Arc::new(crate::LabMaterial::default()),
+            )
+        };
+        // Reordered spawn order, renamed layer, missing chunk, and coarser LOD must never alias.
+        let missing_chunk = world
+            .spawn((
+                renderer(),
+                LayerChunkLightmapKey {
+                    layer: "tunnels".into(),
+                    x: 0,
+                    z: 0,
+                    lod: 0,
+                },
+            ))
+            .id();
+        let renamed_layer = world
+            .spawn((
+                renderer(),
+                LayerChunkLightmapKey {
+                    layer: "caverns".into(),
+                    x: 2,
+                    z: 3,
+                    lod: 0,
+                },
+            ))
+            .id();
+        let coarse_lod = world
+            .spawn((
+                renderer(),
+                LayerChunkLightmapKey {
+                    layer: "tunnels".into(),
+                    x: 2,
+                    z: 3,
+                    lod: 1,
+                },
+            ))
+            .id();
+        let exact_match = world
+            .spawn((
+                renderer(),
+                LayerChunkLightmapKey {
+                    layer: "tunnels".into(),
+                    x: 2,
+                    z: 3,
+                    lod: 0,
+                },
+            ))
+            .id();
+
+        assert!(has_layer_chunk_keys(&map));
+        let found = layer_chunk_receivers_by_key(&mut world, &map);
+        assert_eq!(
+            found,
+            vec![LayerChunkReceiver {
+                entity: exact_match,
+                layer: "tunnels".into(),
+                x: 2,
+                z: 3,
+                entry: "meshlayer:tunnels/2_3".into(),
+            }]
+        );
+        assert_eq!(
+            receivers_by_key(&mut world, &map),
+            vec![(exact_match, "meshlayer:tunnels/2_3".into())]
+        );
+        let _ = (missing_chunk, renamed_layer, coarse_lod);
     }
 }

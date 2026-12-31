@@ -172,13 +172,17 @@ impl Plugin for NetPlugin {
         app.add_systems(FixedUpdate, apply_system.in_set(NetSet::Apply));
         app.add_systems(FixedUpdate, send_system.in_set(NetSet::Send));
         app.add_systems(FixedUpdate, predict_system.in_set(NetSet::Predict));
+        app.init_resource::<crate::play_feel::PredictionStatus>();
+        app.init_resource::<crate::play_feel::PlayFeelMetrics>();
+        app.add_message::<crate::predict::PredictionStatusChanged>();
         // A local floating-origin rebase moves the buffers kept in the local frame (spec 78 § 12.2).
         app.add_message::<regia_scene::streaming::OriginShifted>()
             .add_systems(
                 FixedUpdate,
                 crate::origin::shift_net_origin
                     .after(regia_scene::streaming::StreamSet::Rebase)
-                    .before(regia_scene::streaming::StreamSet::Plan),
+                    .before(regia_scene::streaming::StreamSet::Plan)
+                    .in_set(regia_app::FixedAnchor::ShiftNet),
             );
     }
 }

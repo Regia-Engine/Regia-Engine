@@ -12,7 +12,7 @@
 //     `var` per member, and eight per-corner values are two `vec4` halves (`bgi_get8f`) written
 //     through a lane mask (`bgi_lane_lo`), never at a dynamic component index (FXC, ADR-1583).
 //   bgi_word(i: u32) -> u32: word `i` of the volume buffer (a storage array, read): the volume's
-//     file sections uploaded unchanged (meta 2 words, SH 16 words, moments res² words per probe;
+//     file sections uploaded unchanged (meta 2 words, SH 20 words, moments res² words per probe;
 //     ground heights; brick table: 12 words per brick, origin xyz + first probe, spacing xyz +
 //     flags, counts xyz + 0). The screen pass picks one of its volume slots there (ADR-2618).
 //
@@ -71,18 +71,19 @@ struct BakedGiUniform {
     // x = moment distance clamp (m), y = normal bias, z = view bias (× smallest cell edge),
     // w = intensity.
     params: vec4<f32>,
-    // Per component (sun bounce, sky, fill, emissive): rgb = current light / baked light /
-    // encode exposure (the factor on the stored L00); w unused.
+    // Per component (sun bounce, sky, fill, emissive, extra suns): rgb = current light / baked
+    // light / encode exposure (the factor on the stored L00); w unused.
     scale_sun: vec4<f32>,
     scale_sky: vec4<f32>,
     scale_fill: vec4<f32>,
     scale_emissive: vec4<f32>,
+    scale_extra_suns: vec4<f32>,
     // x = the sun-bounce ground factor (`baked_gi.rs` `SunRelight::ground_factor`; 1 = as
     // baked), y = the light-bleeding reduction (0..0.95, 0 = off; ADR-1105), zw unused.
     relight: vec4<f32>,
 }
 
-const BGI_SH_WORDS: u32 = 16u;
+const BGI_SH_WORDS: u32 = 20u;
 const BGI_BRICK_WORDS: u32 = 12u;
 // Words of the brick lookup grid's header (`BRICK_GRID_HEADER_WORDS`).
 const BGI_GRID_HEADER_WORDS: u32 = 8u;
@@ -194,7 +195,8 @@ fn bgi_scale(c: u32) -> vec3<f32> {
         case 0u: { return bgi.scale_sun.rgb; }
         case 1u: { return bgi.scale_sky.rgb; }
         case 2u: { return bgi.scale_fill.rgb; }
-        default: { return bgi.scale_emissive.rgb; }
+        case 3u: { return bgi.scale_emissive.rgb; }
+        default: { return bgi.scale_extra_suns.rgb; }
     }
 }
 
@@ -237,7 +239,7 @@ fn bgi_probe_sh(i: u32) -> BgiSh {
     var acc_r = vec3<f32>(0.0);
     var acc_g = vec3<f32>(0.0);
     var acc_b = vec3<f32>(0.0);
-    for (var c = 0u; c < 4u; c = c + 1u) {
+    for (var c = 0u; c < 5u; c = c + 1u) {
         let k = bgi_scale(c);
         if (k.r + k.g + k.b <= 0.0) {
             continue;

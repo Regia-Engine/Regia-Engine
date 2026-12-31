@@ -148,6 +148,48 @@ fn child_entry() {
             let _ = stuck.recv();
             panic!("the watchdog did not end the process");
         }
+        "zero_code_deadline" => {
+            // The flush job outlives the hard deadline, whose code the host left at 0.
+            let mut app = App::new();
+            app.insert_resource(FastExitSettings {
+                flush_budget: std::time::Duration::from_secs(60),
+                hard_deadline: Some(std::time::Duration::ZERO),
+                deadline_exit_code: 0,
+            });
+            let mut hooks = regia_platform::ExitHooks::default();
+            hooks.add_flush("hung", |_| {
+                Some(Box::new(|| {
+                    let (_keep, stuck) = std::sync::mpsc::channel::<()>();
+                    let _ = stuck.recv();
+                }))
+            });
+            app.insert_resource(hooks);
+            app.update();
+            request_fast_exit(app.world_mut(), 0, "zero code test", 0);
+            poll_fast_exit(&mut app);
+            panic!("the hard deadline did not end the process");
+        }
+        "zero_code_watchdog" => {
+            // A teardown stuck in a destructor, under a watchdog whose code the host left at 0.
+            #[derive(Resource)]
+            struct Stuck;
+            impl Drop for Stuck {
+                fn drop(&mut self) {
+                    let (_keep, stuck) = std::sync::mpsc::channel::<()>();
+                    let _ = stuck.recv();
+                }
+            }
+            let mut app = App::new();
+            app.insert_resource(regia_platform::CleanExitSettings {
+                watchdog: Some(std::time::Duration::ZERO),
+                watchdog_exit_code: 0,
+                ..regia_platform::CleanExitSettings::default()
+            });
+            app.insert_resource(Stuck);
+            app.update();
+            let _ = regia_platform::run_clean_exit(&mut app, &[]);
+            panic!("the watchdog did not end the process");
+        }
         other => panic!("unknown child mode {other}"),
     }
 }
@@ -254,4 +296,19 @@ fn a_foreign_subscriber_is_named_in_the_log_file() {
         "an empty session log does not say why; log file:\n{log}\n{}",
         text(&out)
     );
+}
+
+/// ADR-11044: a deadline that cuts an exit short never reports success, also when the host set its
+/// code to 0.
+#[test]
+fn a_zero_deadline_code_still_reports_failure() {
+    for mode in ["zero_code_deadline", "zero_code_watchdog"] {
+        let (out, _) = run_mode(mode);
+        assert_eq!(
+            out.status.code(),
+            Some(regia_platform::FAST_EXIT_DEADLINE_CODE),
+            "{mode}: {}",
+            text(&out)
+        );
+    }
 }

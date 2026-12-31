@@ -74,6 +74,8 @@ pub fn param_rows(world: &World, e: Entity) -> Result<Vec<ParamRow>, DocError> {
 /// A generator's parameter overrides before and after (one undo entry; the generator re-runs).
 pub struct SetGeneratorParams {
     entity: u64,
+    /// The parameter this edit changes; only edits of the same one merge.
+    param: String,
     before: BTreeMap<String, String>,
     after: BTreeMap<String, String>,
 }
@@ -91,6 +93,10 @@ impl SetGeneratorParams {
 }
 
 impl EditorCommand for SetGeneratorParams {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::set(world, self.entity, &self.after);
     }
@@ -104,6 +110,7 @@ impl EditorCommand for SetGeneratorParams {
             return false;
         };
         let same_key = self.entity == next.entity
+            && self.param == next.param
             && self.after.keys().eq(next.after.keys())
             && self.after.keys().eq(self.before.keys());
         if same_key {
@@ -159,10 +166,11 @@ pub fn set_generator_param(
     }
     let mut command = SetGeneratorParams {
         entity: e.to_bits(),
+        param: name.to_string(),
         before,
         after,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
@@ -219,23 +227,28 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                 ui.weak(tr!("ed-procgen-instance-s-prefab-s", "{ $inst ->\n    [one] { $inst } instance\n   *[other] { $inst } instances\n}, { $prefabs ->\n    [one] { $prefabs } prefab\n   *[other] { $prefabs } prefabs\n}", inst = inst, prefabs = prefabs));
             }
             if st.is_some_and(|s| s.stale) {
-                ui.colored_label(crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::from_rgb(240, 180, 60)), tr!("ed-procgen-stale", "stale"))
+                let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::from_rgb(240, 180, 60));
+                ui.colored_label(kib_status_color_1, crate::controls::status_line(crate::theme::Tone::Warn, tr!("ed-procgen-stale", "stale")))
                     .on_hover_text(tr!("ed-procgen-an-input-changed-since-the", "an input changed since the last run (terrain, an entity, a graph file or a source generator)"));
             }
         });
         if let Some((node, code, msg)) = st.and_then(|s| s.last_error.as_ref()) {
+            let kib_status_color_2 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 80, 70),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_2,
+                crate::controls::status_line(
                     crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 80, 70),
-                ),
-                tr!(
-                    "ed-procgen-node",
-                    "node { $node }: { $code }: { $msg }",
-                    node = format!("{:?}", node),
-                    code = code,
-                    msg = msg
+                    tr!(
+                        "ed-procgen-node",
+                        "node { $node }: { $code }: { $msg }",
+                        node = format!("{:?}", node),
+                        code = code,
+                        msg = msg
+                    ),
                 ),
             );
         }
@@ -248,7 +261,7 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                 ("Bake", Action::Bake),
                 ("Open graph", Action::Open),
             ] {
-                if ui.small_button(label).clicked() {
+                if ui.add(crate::controls::floor_button(ui, label)).clicked() {
                     actions.push(action);
                 }
             }
@@ -276,7 +289,9 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                                 .or_else(|| r.generator.clone())
                                 .unwrap_or_default();
                             ui.horizontal(|ui| {
-                                let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(90.0));
+                                let edit = ui.add(
+                                    crate::controls::floor_singleline(ui, &mut text).desired_width(90.0),
+                                );
                                 if edit.changed() {
                                     ui.data_mut(|d| d.insert_temp(id, text.clone()));
                                 }
@@ -288,7 +303,12 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                                     ui.data_mut(|d| d.remove::<String>(id));
                                 }
                                 if r.generator.is_some()
-                                    && ui.small_button(tr!("ed-procgen-reset", "reset")).clicked()
+                                    && ui
+                                        .add(crate::controls::floor_button(
+                                            ui,
+                                            tr!("ed-procgen-reset", "reset"),
+                                        ))
+                                        .clicked()
                                 {
                                     actions.push(Action::Set(r.name.clone(), None));
                                     ui.data_mut(|d| d.remove::<String>(id));
@@ -333,5 +353,66 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                 d.toast = err.to_string();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::undo_world;
+    use regia_app::prelude::{App, MinimalPlugins};
+    use regia_procgen::data::AttrType;
+    use regia_procgen::graph::{ParamDecl, ProcGraph};
+    use regia_procgen::world::{ProcGenPlugin, ProcGenSettings, ProcGraphSource};
+
+    /// Two parameters changed one after the other are two undo entries; repeated changes of one
+    /// parameter stay one.
+    #[test]
+    fn changes_of_two_generator_parameters_undo_one_at_a_time() {
+        let mut graph = ProcGraph::default();
+        for name in ["a", "b"] {
+            graph.params.push(ParamDecl {
+                name: name.into(),
+                ty: AttrType::Float,
+                default: SettingValue::Float(0.0),
+                min: None,
+                max: None,
+                doc: String::new(),
+            });
+        }
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(ProcGenSettings {
+            inline: true,
+            source: ProcGraphSource::Memory(BTreeMap::from([("g.pgraph.ron".into(), graph.to_ron())])),
+            ..ProcGenSettings::default()
+        });
+        app.add_plugins(ProcGenPlugin);
+        app.init_resource::<UndoStack>();
+        app.finish_plugins();
+        let world = app.world_mut();
+        let e = world
+            .spawn(ProcGenerator {
+                graph: "g.pgraph.ron".into(),
+                params: BTreeMap::from([("a".into(), "1.0".into()), ("b".into(), "2.0".into())]),
+                ..ProcGenerator::default()
+            })
+            .id();
+        let set = |world: &mut World, name: &str, value: &str| {
+            set_generator_param(world, e, name, Some(value.into())).expect("set");
+        };
+        set(world, "a", "5.0");
+        set(world, "a", "10.0");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+        set(world, "b", "20.0");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 2);
+        let params = |world: &World| {
+            let g = world.get::<ProcGenerator>(e).expect("generator");
+            (g.params["a"].clone(), g.params["b"].clone())
+        };
+        assert!(undo_world(world));
+        assert_eq!(params(world), ("10.0".into(), "2.0".into()));
+        assert!(undo_world(world));
+        assert_eq!(params(world), ("1.0".into(), "2.0".into()));
     }
 }

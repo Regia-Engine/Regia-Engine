@@ -12,8 +12,9 @@
 //! Everything that decides what to draw is a pure function of the captured biome world or the
 //! preview run's debug outputs, so the tests run headless; [`overlay_lines`] turns the result into
 //! debug lines. Tint and bands drape on the terrain under each cell (the cell's center
-//! and corners take the ground height, plus a small lift); where no terrain lies under a cell it
-//! is drawn at the owning area's height (a shape area's center height, else 0).
+//! and corners take the ground height, plus a small lift). A sample inside an open hole is not
+//! that terrain's ground: the next terrain under the hole is used, and where every covering
+//! terrain is cut the cell stays at the owning area's height (a shape area's center height, else 0).
 
 use std::sync::Arc;
 
@@ -199,23 +200,69 @@ pub fn drape(cells: &mut [ClaimCell], ground: impl Fn(f32, f32) -> Option<f32>) 
     }
 }
 
-/// The ground height at world `(x, z)` over the world's terrains: the highest terrain whose square
-/// covers the point (the heightfield's bilinear surface, as the terrain pick marches it, holes
-/// ignored); `None` off every terrain.
+/// Address of the mask the terrain draw has applied, or 0 before any apply. The draw replaces
+/// the `Arc` when the mask changes, so a quiet frame keeps the same address.
+fn applied_holes_key(world: &World) -> usize {
+    world
+        .get_resource::<regia_terrain::TerrainHoles>()
+        .and_then(regia_terrain::TerrainHoles::applied_mask)
+        .map(|mask| Arc::as_ptr(&mask) as usize)
+        .unwrap_or(0)
+}
+
+/// One terrain's heightfield and the holes that cut it for this drape.
+struct GroundSurface<'a> {
+    map: &'a regia_terrain::TerrainMap,
+    /// `None` when this surface is solid. When a draw has applied a mask, every terrain shares
+    /// that mask (the same choice as [`regia_terrain::terrain_holes`]).
+    holes: Option<Arc<regia_terrain::HolesMask>>,
+}
+
+/// The ground height at world `(x, z)`: the highest terrain whose square covers the point and
+/// whose holes do not cut it. The height is the heightfield's bilinear sample, as the terrain
+/// pick marches it. A point inside an open hole skips that terrain; when every covering terrain
+/// is cut, the answer is `None` (the cell keeps the area height). A closed named hole does not
+/// cut. `None` off every terrain.
 fn terrain_ground(world: &mut World) -> impl Fn(f32, f32) -> Option<f32> + '_ {
     let offset = world
         .get_resource::<regia_scene::streaming::OriginOffset>()
         .map_or([0.0f32; 3], |o| o.0.map(|axis| axis as f32));
+    let applied = world
+        .get_resource::<regia_terrain::TerrainHoles>()
+        .and_then(regia_terrain::TerrainHoles::applied_mask);
     let mut query = world.query::<&regia_terrain::Terrain>();
-    let maps: Vec<&regia_terrain::TerrainMap> = query.iter(world).map(|t| &t.map).collect();
+    let surfaces: Vec<GroundSurface<'_>> = query
+        .iter(world)
+        .map(|terrain| {
+            let holes = match &applied {
+                Some(mask) if !mask.is_empty() => Some(Arc::clone(mask)),
+                Some(_) => None,
+                None => terrain
+                    .holes
+                    .clone()
+                    .filter(|mask| !mask.is_empty())
+                    .map(Arc::new),
+            };
+            GroundSurface {
+                map: &terrain.map,
+                holes,
+            }
+        })
+        .collect();
     move |x, z| {
         let (wx, wz) = (x + offset[0], z + offset[2]);
-        maps.iter()
-            .filter(|m| {
-                let half = m.world_width() * 0.5;
-                wx.abs() <= half && wz.abs() <= half
+        surfaces
+            .iter()
+            .filter_map(|surface| {
+                let half = surface.map.world_width() * 0.5;
+                if wx.abs() > half || wz.abs() > half {
+                    return None;
+                }
+                if surface.holes.as_ref().is_some_and(|mask| mask.contains(wx, wz)) {
+                    return None;
+                }
+                Some(surface.map.sample_bilinear(wx, wz) - offset[1])
             })
-            .map(|m| m.sample_bilinear(wx, wz) - offset[1])
             .reduce(f32::max)
     }
 }
@@ -434,12 +481,15 @@ pub fn overlay_lines(
 type AreaKey = (Entity, BiomeArea, Transform, Option<Shape>, Option<Spline>);
 
 /// The overlay's world-side cache: the claim raster is rebuilt only when an area, its transform,
-/// shape or spline, or a terrain (its heights, by change tick), changes (or the views are switched
-/// on), not every tick.
+/// shape or spline, a terrain (its heights, by change tick), or the mask the terrain draw has
+/// applied changes (or the views are switched on), not every tick.
 #[derive(Resource, Default)]
 pub struct BiomeOverlayCache {
     key: Vec<AreaKey>,
     terrain_key: Vec<(Entity, u32)>,
+    /// Allocation address of [`regia_terrain::TerrainHoles::applied_mask`], or 0 when no draw
+    /// has applied one. A new apply replaces that `Arc`, so the address changes with the mask.
+    holes_applied: usize,
     cells: Arc<Vec<ClaimCell>>,
     built: bool,
     /// Times the claim raster was rebuilt (tests: a quiet tick does not rebuild).
@@ -474,10 +524,12 @@ pub fn cached_claim_cells(world: &mut World) -> Arc<Vec<ClaimCell>> {
         .map(|(e, t)| (e, t.last_changed().get()))
         .collect();
     terrain_key.sort_by_key(|k| k.0);
+    let holes_applied = applied_holes_key(world);
     if let Some(cache) = world.get_resource::<BiomeOverlayCache>()
         && cache.built
         && cache.key == key
         && cache.terrain_key == terrain_key
+        && cache.holes_applied == holes_applied
     {
         return cache.cells.clone();
     }
@@ -494,6 +546,7 @@ pub fn cached_claim_cells(world: &mut World) -> Arc<Vec<ClaimCell>> {
     let mut cache = world.get_resource_or_insert_with(BiomeOverlayCache::default);
     cache.key = key;
     cache.terrain_key = terrain_key;
+    cache.holes_applied = holes_applied;
     cache.cells = cells.clone();
     cache.built = true;
     cache.rebuilds += 1;
@@ -865,5 +918,201 @@ mod tests {
         }
         let _ = cached_claim_cells(&mut world);
         assert_eq!(world.resource::<BiomeOverlayCache>().rebuilds, 2);
+    }
+
+    /// KI-ED-018. A claim cell on solid ground drapes on the heightfield. A sample inside an
+    /// open terrain hole does not drape on that cut surface: with no other ground it stays at
+    /// the area height, and with a lower terrain it drapes on that lower ground (the overlay
+    /// looks through the hole). A closed named hole cuts nothing. A corner that falls in the
+    /// hole keeps the area height even when the cell center is on solid ground.
+    #[test]
+    fn kib_plant_preview_holes_no_hole_drapes_and_a_hole_skips_the_cut_surface() {
+        use std::collections::BTreeMap;
+
+        use regia_core::math::Vec3;
+        use regia_procgen::biome::ecs::BiomeArea;
+        use regia_procgen::world::ProcGraphOverlay;
+        use regia_terrain::{
+            CdlodConfig, HoleShape, HolesMask, MinMaxPyramid, NamedHole, Terrain, TerrainLayers, TerrainMap,
+        };
+
+        const LIFT: f32 = 0.05;
+        const LOWER_Y: f32 = 1.0;
+
+        fn slope(x: f32) -> f32 {
+            0.25 * (x + 128.0)
+        }
+
+        /// Right edge at x = 0.02, so a cell centered at 0.125 is outside while its (-x) corner
+        /// (0.1125 m in) is inside. Tall enough in z to cover the area.
+        fn open_hole() -> HolesMask {
+            HolesMask::from_shapes(vec![HoleShape::Rect {
+                center: [-20.0, 0.0],
+                half_extents: [20.02, 30.0],
+                rotation_radians: 0.0,
+            }])
+            .expect("rect hole")
+        }
+
+        fn closed_hole() -> HolesMask {
+            let mut mask = HolesMask::default();
+            mask.set_named(NamedHole {
+                id: "mouth".to_string(),
+                open: false,
+                shape: HoleShape::Rect {
+                    center: [-20.0, 0.0],
+                    half_extents: [20.02, 30.0],
+                    rotation_radians: 0.0,
+                },
+            })
+            .expect("named hole");
+            mask
+        }
+
+        fn terrain(heights: Vec<f32>, holes: Option<HolesMask>) -> Terrain {
+            let n = 65u32;
+            let map = TerrainMap::from_heights(n, n, heights, 256.0, 1.0, 0.0).expect("map");
+            let minmax = MinMaxPyramid::build(&map, 0).expect("pyramid");
+            Terrain {
+                map,
+                cdlod: CdlodConfig::default(),
+                root_level: 0,
+                minmax,
+                layers: TerrainLayers::default(),
+                holes,
+                water: None,
+            }
+        }
+
+        fn sloped(holes: Option<HolesMask>) -> Terrain {
+            let n = 65usize;
+            let heights = (0..n * n)
+                .map(|i| {
+                    let col = (i % n) as f32;
+                    slope(col * 256.0 / (n - 1) as f32 - 128.0)
+                })
+                .collect();
+            terrain(heights, holes)
+        }
+
+        /// Claim cells of one forest area over the slope. `lower` adds a flat terrain at y = 1.
+        fn draped(holes: Option<HolesMask>, lower: bool) -> Vec<ClaimCell> {
+            let mut world = World::new();
+            world.insert_resource(ProcGraphOverlay(BTreeMap::from([(
+                "forest.biome.ron".to_string(),
+                "BiomeDef(format_version: 1, name: \"Forest\", color: (0.1, 0.6, 0.1), priority: 20, layers: [])"
+                    .to_string(),
+            )])));
+            let mut forest = BiomeArea::new("forest.biome.ron");
+            forest.blend_m = 0.0;
+            world.spawn((
+                forest,
+                Transform {
+                    translation: Vec3::new(10.0, 0.0, 0.0),
+                    scale: Vec3::new(40.0, 1.0, 20.0),
+                    ..Transform::IDENTITY
+                },
+            ));
+            world.spawn(sloped(holes));
+            if lower {
+                let n = 65usize;
+                world.spawn(terrain(vec![LOWER_Y; n * n], None));
+            }
+            let views = BiomeViews {
+                tint: true,
+                ..BiomeViews::default()
+            };
+            gather(&mut world, views).cells.as_ref().clone()
+        }
+
+        let open = draped(None, false);
+        assert!(open.len() > 16, "the area rasterizes: {}", open.len());
+        for cell in &open {
+            let want = slope(cell.center[0]) + LIFT;
+            assert!(
+                (cell.center[1] - want).abs() < 0.02,
+                "no hole: cell at {:?} should sit on the slope {want}",
+                cell.center
+            );
+            assert!(cell.draped, "no hole: every cell is on the terrain");
+        }
+
+        let mask = open_hole();
+        assert!(mask.contains(0.0, 0.0), "the fixture hole covers the origin");
+        assert!(!mask.contains(10.0, 0.0), "the fixture hole stops before x = 10");
+        let cut = draped(Some(mask.clone()), false);
+        let (inside, outside): (Vec<_>, Vec<_>) = cut
+            .iter()
+            .partition(|cell| mask.contains(cell.center[0], cell.center[2]));
+        assert!(!inside.is_empty(), "some cells sit over the hole");
+        assert!(!outside.is_empty(), "some cells sit on solid ground");
+        for cell in &outside {
+            let want = slope(cell.center[0]) + LIFT;
+            assert!(
+                (cell.center[1] - want).abs() < 0.02,
+                "solid ground still drapes: {:?} want {want}",
+                cell.center
+            );
+            assert!(cell.draped);
+        }
+        for cell in &inside {
+            let cut_y = slope(cell.center[0]) + LIFT;
+            assert!(
+                (cell.center[1] - cut_y).abs() > 1.0,
+                "cell over the hole drapes on the cut surface: {:?} cut {cut_y}",
+                cell.center
+            );
+            assert!(!cell.draped, "no other ground under the hole");
+            assert!(
+                (cell.center[1] - LIFT).abs() < 1e-3,
+                "the cell stays at the area height, got {}",
+                cell.center[1]
+            );
+        }
+        let straddling = cut.iter().find(|cell| {
+            let inset = cell.half_m * 0.9;
+            let [x, _, z] = cell.center;
+            !mask.contains(x, z) && mask.contains(x - inset, z)
+        });
+        let straddling = straddling.expect("a cell whose west corner falls in the hole");
+        let inset = straddling.half_m * 0.9;
+        let corner_cut = slope(straddling.center[0] - inset) + LIFT;
+        assert!(
+            (straddling.corner_y[0] - corner_cut).abs() > 1.0,
+            "the corner inside the hole sits on the cut: {} vs {corner_cut}",
+            straddling.corner_y[0]
+        );
+
+        let through = draped(Some(mask.clone()), true);
+        let through_hole: Vec<_> = through
+            .iter()
+            .filter(|cell| mask.contains(cell.center[0], cell.center[2]))
+            .collect();
+        assert!(!through_hole.is_empty());
+        for cell in through_hole {
+            let cut_y = slope(cell.center[0]) + LIFT;
+            assert!(
+                (cell.center[1] - (LOWER_Y + LIFT)).abs() < 0.05,
+                "through the hole the overlay sits on the lower terrain, got {:?}",
+                cell.center
+            );
+            assert!(
+                (cell.center[1] - cut_y).abs() > 1.0,
+                "through the hole it must not use the cut surface {cut_y}"
+            );
+            assert!(cell.draped, "the lower terrain is ground");
+        }
+
+        let closed = closed_hole();
+        assert!(!closed.contains(0.0, 0.0), "a closed named hole does not cut");
+        for cell in &draped(Some(closed), false) {
+            let want = slope(cell.center[0]) + LIFT;
+            assert!(
+                (cell.center[1] - want).abs() < 0.02,
+                "a closed hole leaves the slope: {:?} want {want}",
+                cell.center
+            );
+            assert!(cell.draped);
+        }
     }
 }

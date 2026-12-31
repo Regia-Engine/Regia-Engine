@@ -5,6 +5,9 @@
 //! `flight_lab` without `--no-script` runs [`FlightScript`]: the [`Autopilot`] takes off, climbs and
 //! levels off at [`LEVEL_ALTITUDE`], so a window shows something flying; start with `--no-script` to fly
 //! it yourself.
+//!
+//! With [`LabGlider`] (`flight_lab --glider`) the lab also releases a sailplane made of plain boxes
+//! (`assets/glider.aircraft.ron`, ADR-16987): it has no panels, its loads come from its shape alone.
 
 use std::sync::Arc;
 
@@ -20,6 +23,12 @@ use regia_scene::Transform;
 
 /// The plane (`assets/trainer.aircraft.ron`).
 pub const PLANE_TEXT: &str = include_str!("../assets/trainer.aircraft.ron");
+/// The box glider (`assets/glider.aircraft.ron`).
+pub const GLIDER_TEXT: &str = include_str!("../assets/glider.aircraft.ron");
+/// Where the glider is released: high, and beside the runway.
+pub const GLIDER_SPAWN: Vec3 = Vec3::new(60.0, 1500.0, 0.0);
+/// The speed the glider is released at, m/s, level and facing −Z.
+pub const GLIDER_SPEED: f32 = 26.0;
 /// Where the plane is spawned (body origin = center of mass), just above its gear's rest height,
 /// facing −Z down the runway.
 pub const PLANE_SPAWN: Vec3 = Vec3::new(0.0, 1.3, 0.0);
@@ -37,7 +46,19 @@ const RUNWAY_HALF_LENGTH: f32 = 1500.0;
 /// # Errors
 /// The asset's stable error code when the text does not load.
 pub fn plane_config() -> Result<AircraftConfig, String> {
-    AircraftAsset::from_ron(PLANE_TEXT)
+    config_from(PLANE_TEXT)
+}
+
+/// The glider's configuration from `assets/glider.aircraft.ron`.
+///
+/// # Errors
+/// As [`plane_config`].
+pub fn glider_config() -> Result<AircraftConfig, String> {
+    config_from(GLIDER_TEXT)
+}
+
+fn config_from(text: &str) -> Result<AircraftConfig, String> {
+    AircraftAsset::from_ron(text)
         .map(AircraftAsset::into_config)
         .map_err(|error| format!("{} ({error})", error.code()))
 }
@@ -49,6 +70,15 @@ pub struct LabPlane(pub Entity);
 /// When present, the [`Autopilot`] flies the plane every fixed step.
 #[derive(Resource, Debug, Clone, Copy, Default)]
 pub struct FlightScript;
+
+/// When present at startup, the lab also releases the box glider at [`GLIDER_SPAWN`], and the camera
+/// follows it.
+#[derive(Resource, Debug, Clone, Copy, Default)]
+pub struct LabGlider;
+
+/// The lab's glider entity.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabGliderPlane(pub Entity);
 
 /// The lab's plugin: physics, aircraft, the runway and the plane.
 pub struct FlightLabPlugin;
@@ -134,6 +164,40 @@ fn setup(world: &mut World) {
         },
     ));
     world.insert_resource(LabPlane(plane));
+    if world.contains_resource::<LabGlider>() {
+        release_glider(world);
+    }
+}
+
+/// Releases the box glider in level flight, hands off. Logs and leaves it out when it does not load.
+fn release_glider(world: &mut World) {
+    let spawned = glider_config().and_then(|config| {
+        let mesh = shell_mesh(&config);
+        let velocity = Vec3::new(0.0, 0.0, -GLIDER_SPEED);
+        spawn_aircraft(world, config, GLIDER_SPAWN, Quat::IDENTITY, velocity)
+            .map(|glider| (glider, mesh))
+            .map_err(|error| format!("{} ({error})", error.code()))
+    });
+    match spawned {
+        Ok((glider, mesh)) => {
+            world
+                .entity_mut(glider)
+                .insert(MeshRenderer::new(mesh, solid_material([0.9, 0.9, 0.95, 1.0])));
+            world.insert_resource(LabGliderPlane(glider));
+        }
+        Err(error) => tracing::error!(target: "flight_lab", "the glider was not released: {error}"),
+    }
+}
+
+/// The boxes an aircraft's shell is made of, hinges at rest.
+fn shell_mesh(config: &AircraftConfig) -> Arc<CpuMesh> {
+    let boxes: Vec<_> = config
+        .shell
+        .boxes
+        .iter()
+        .map(|part| (part.center, part.half_extents, part.rotation))
+        .collect();
+    merged_rotated_boxes(&boxes)
 }
 
 /// The plane's boxes: the fuselage collider and a thin slab per surface.
@@ -160,13 +224,14 @@ const CAMERA_OFFSET: Vec3 = Vec3::new(8.0, 4.0, 18.0);
 /// Keeps the camera behind the plane.
 fn follow_plane(
     plane: Option<Res<LabPlane>>,
+    glider: Option<Res<LabGliderPlane>>,
     bodies: Query<&Transform, Without<LabCamera>>,
     mut cameras: Query<&mut Transform, With<LabCamera>>,
 ) {
-    let Some(plane) = plane else {
+    let Some(followed) = glider.map(|g| g.0).or_else(|| plane.map(|p| p.0)) else {
         return;
     };
-    let Ok(body) = bodies.get(plane.0) else {
+    let Ok(body) = bodies.get(followed) else {
         return;
     };
     for mut camera in &mut cameras {
@@ -242,14 +307,15 @@ impl Autopilot {
 /// plane on its first step).
 fn run_script(
     script: Option<Res<FlightScript>>,
+    plane: Option<Res<LabPlane>>,
     physics: Option<Res<PhysicsWorld>>,
     mut pilot: Local<Option<Autopilot>>,
     mut planes: Query<(&AircraftController, &mut AircraftInput)>,
 ) {
-    let (Some(_), Some(physics)) = (script, physics) else {
+    let (Some(_), Some(plane), Some(physics)) = (script, plane, physics) else {
         return;
     };
-    for (controller, mut input) in &mut planes {
+    if let Ok((controller, mut input)) = planes.get_mut(plane.0) {
         if pilot.is_none() {
             match Autopilot::new(controller.aircraft.config()) {
                 Ok(autopilot) => *pilot = Some(autopilot),
@@ -260,7 +326,7 @@ fn run_script(
             }
         }
         let (Some(autopilot), Ok(state)) = (pilot.as_ref(), controller.aircraft.state(&physics)) else {
-            continue;
+            return;
         };
         let next = autopilot.input(&state);
         if *input != next {
@@ -299,16 +365,21 @@ pub fn run_headless(steps: usize) -> Result<FlightReport, String> {
     trace_headless(steps, 0)
 }
 
-/// [`run_headless`] that also prints the plane's state every `every` steps (0: never), for tuning.
-///
-/// # Errors
-/// As [`run_headless`].
-pub fn trace_headless(steps: usize, every: usize) -> Result<FlightReport, String> {
+fn flight_base() -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, FlightLabPlugin))
         .insert_resource(TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f64(1.0 / 60.0),
         ));
+    app
+}
+
+/// [`run_headless`] that also prints the plane's state every `every` steps (0: never), for tuning.
+///
+/// # Errors
+/// As [`run_headless`].
+pub fn trace_headless(steps: usize, every: usize) -> Result<FlightReport, String> {
+    let mut app = flight_base();
     for _ in 0..120 {
         app.update();
     }
@@ -376,6 +447,57 @@ pub fn trace_headless(steps: usize, every: usize) -> Result<FlightReport, String
     Ok(report)
 }
 
+/// What [`glide_headless`] saw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlideReport {
+    /// Altitude lost, meters.
+    pub sink: f32,
+    /// Ground distance covered, meters.
+    pub distance: f32,
+    /// Airspeed at the end, m/s.
+    pub airspeed: f32,
+    /// Steepest bank seen, radians.
+    pub max_bank: f32,
+    /// Pitch attitude at the end, radians.
+    pub pitch: f32,
+    /// The physics world's digest at the end.
+    pub world_digest: u64,
+}
+
+/// Releases the box glider and lets it fly hands off for `steps` fixed steps, without a renderer.
+///
+/// # Errors
+/// When the glider's asset does not load, or the glider went missing.
+pub fn glide_headless(steps: usize) -> Result<GlideReport, String> {
+    let mut app = flight_base();
+    app.insert_resource(LabGlider);
+    app.update();
+    let glider = app
+        .world()
+        .get_resource::<LabGliderPlane>()
+        .ok_or_else(|| "the lab has no glider".to_string())?
+        .0;
+    let mut max_bank = 0.0_f32;
+    for _ in 0..steps {
+        app.update();
+        max_bank = max_bank.max(plane_state(&app, glider)?.bank.abs());
+    }
+    let state = plane_state(&app, glider)?;
+    let flown = state.translation - GLIDER_SPAWN;
+    Ok(GlideReport {
+        sink: -flown.y,
+        distance: flown.with_y(0.0).length(),
+        airspeed: state.air.airspeed,
+        max_bank,
+        pitch: state.pitch,
+        world_digest: app
+            .world()
+            .get_resource::<PhysicsWorld>()
+            .ok_or_else(|| "no physics world".to_string())?
+            .state_digest(),
+    })
+}
+
 fn plane_input(app: &App, plane: Entity) -> AircraftInput {
     app.world()
         .get::<AircraftInput>(plane)
@@ -407,6 +529,15 @@ fn solid_material(colour: [f32; 4]) -> Arc<CpuMaterial> {
 
 /// Box meshes (center, half extents) merged into one mesh with per-face normals.
 fn merged_boxes(boxes: &[(Vec3, Vec3)]) -> Arc<CpuMesh> {
+    let boxes: Vec<_> = boxes
+        .iter()
+        .map(|&(center, half)| (center, half, Quat::IDENTITY))
+        .collect();
+    merged_rotated_boxes(&boxes)
+}
+
+/// [`merged_boxes`] with a rotation per box, about its center.
+fn merged_rotated_boxes(boxes: &[(Vec3, Vec3, Quat)]) -> Arc<CpuMesh> {
     /// A face's normal and the two in-plane axes whose cross product is that normal.
     const FACES: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
         ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
@@ -418,17 +549,17 @@ fn merged_boxes(boxes: &[(Vec3, Vec3)]) -> Arc<CpuMesh> {
     ];
     let mut vertices = Vec::with_capacity(24 * boxes.len());
     let mut indices: Vec<u32> = Vec::with_capacity(36 * boxes.len());
-    for &(center, half) in boxes {
+    for &(center, half, rotation) in boxes {
         for (normal, u, v) in FACES {
             let base = vertices.len() as u32;
             let (normal, u, v) = (Vec3::from(normal), Vec3::from(u), Vec3::from(v));
             for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                let position = center + (normal + u * su + v * sv) * half;
+                let position = center + rotation * ((normal + u * su + v * sv) * half);
                 vertices.push(LabVertex {
                     position: position.to_array(),
-                    normal: normal.to_array(),
+                    normal: (rotation * normal).to_array(),
                     uv: [(su + 1.0) * 0.5, (sv + 1.0) * 0.5],
-                    tangent: [u.x, u.y, u.z, 1.0],
+                    tangent: (rotation * u).extend(1.0).to_array(),
                     color: [1.0; 4],
                     joints: [0; 4],
                     weights: [0.0; 4],
@@ -439,3 +570,60 @@ fn merged_boxes(boxes: &[(Vec3, Vec3)]) -> Arc<CpuMesh> {
     }
     Arc::new(CpuMesh { vertices, indices })
 }
+
+#[cfg(test)]
+mod det_thread_hash {
+    use super::*;
+    use regia::app::{ScheduleExecutor, ScheduleExecutorSetting};
+
+    const TICKS: usize = 32;
+
+    fn digests(threads: Option<usize>) -> (Vec<u64>, String) {
+        let mut app = flight_base();
+        match threads {
+            None => {
+                app.set_schedule_executor(ScheduleExecutor::SingleThreaded);
+            }
+            Some(n) => {
+                app.set_schedule_executor(ScheduleExecutor::DeterministicParallel);
+                app.world_mut()
+                    .resource_mut::<ScheduleExecutorSetting>()
+                    .deterministic_threads = n;
+            }
+        }
+        let mut out = Vec::with_capacity(TICKS);
+        for _ in 0..TICKS {
+            app.update();
+            let digest = app
+                .world()
+                .get_resource::<PhysicsWorld>()
+                .map(PhysicsWorld::state_digest)
+                .unwrap_or(0);
+            out.push(digest);
+        }
+        let rejected = app
+            .world()
+            .resource::<ScheduleExecutorSetting>()
+            .deterministic_rejections();
+        (out, format!("{rejected:?}"))
+    }
+
+    #[test]
+    fn sim_hash_matches_at_thread_counts() {
+        let (reference, _) = digests(None);
+        assert!(
+            reference.iter().any(|d| *d != 0),
+            "the flight lab spawned no physics"
+        );
+        for threads in [1usize, 2, 4, 8] {
+            let (hashes, rejected) = digests(Some(threads));
+            assert_eq!(
+                hashes, reference,
+                "flight_lab at {threads} threads diverged; rejections: {rejected}"
+            );
+        }
+    }
+}
+
+/// Boat, seaplane and submerged fin steering on one lake.
+pub mod water_strip;

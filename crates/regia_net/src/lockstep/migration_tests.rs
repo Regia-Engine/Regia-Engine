@@ -5,7 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::migration::{TEST_KIND_CLAIM, TEST_KIND_ELECT, TEST_KIND_HELLO, TEST_KIND_RESUME, seal_for_tests};
+use super::migration::{
+    TEST_KIND_CLAIM, TEST_KIND_ELECT, TEST_KIND_HELLO, TEST_KIND_RESUME, seal_for_tests,
+    seal_hello_frames_for_tests,
+};
 use super::*;
 use crate::crypto::ServerKey;
 use crate::payload::{NetCodec, NetGame};
@@ -114,6 +117,8 @@ struct Proc {
     seat0_entries: Vec<(u64, bool)>,
     /// `tick -> (world ran, ledger digest)` of every frame stepped with a pause policy set.
     pause: BTreeMap<u64, (bool, u64)>,
+    /// Every frame stepped, in order: the input log a replay steps again.
+    frames: Vec<LockstepFrame<In>>,
 }
 
 struct World {
@@ -200,6 +205,7 @@ impl World {
                     connected_on: Vec::new(),
                     seat0_entries: Vec::new(),
                     pause: BTreeMap::new(),
+                    frames: Vec::new(),
                 },
             );
         }
@@ -402,6 +408,7 @@ impl World {
             }
             p.stepped.push(frame.tick);
             p.hashes.insert(frame.tick, p.state);
+            p.frames.push(frame);
             let _ = p.seat.submit_input(&input_of(id, p.seat.tick()));
         }
         let host_of = p.host_of;
@@ -727,6 +734,254 @@ fn the_winner_dies_too_and_the_next_ranked_takes_over_after_3_s() {
     w.assert_in_step();
 }
 
+/// The simulation hash of every tick from stepping `frames` alone, from the initial state: the
+/// same step as [`World::run`] (no pause policy), replayed from the input log only.
+fn solo_replay(frames: &[LockstepFrame<In>]) -> BTreeMap<u64, u64> {
+    let mut state = 0u64;
+    let mut hashes = BTreeMap::new();
+    for frame in frames {
+        state = mix(state, frame.tick);
+        for (seat, input) in &frame.inputs {
+            state = mix(state, u64::from(seat.0));
+            state = mix(state, input.as_ref().map_or(0xab5e, |i| u64::from(i.0) + 1));
+        }
+        hashes.insert(frame.tick, state);
+    }
+    hashes
+}
+
+/// Kills the processes in `kills` (the host, process 0, among them) at `kill_ms`, runs until
+/// `until_ms`, and checks that `survivor`, the only process left, took the match over: it hosts,
+/// it resumed at its own next tick (the highest of the survivors), it kept stepping for at least
+/// 120 ticks after the resume with its own inputs in every frame, and its state equals a solo
+/// replay of its input log. Returns the world and the resume tick.
+fn lone_survivor(access: &[u64], kills: &[u16], survivor: u16, kill_ms: u64, until_ms: u64) -> (World, u64) {
+    let w = World::new(access, Impair::default(), 0x1005e, MigrationConfig::default());
+    lone_survivor_in(w, kills, survivor, kill_ms, until_ms)
+}
+
+/// [`lone_survivor`] in a world the caller set up (ports taken, say).
+fn lone_survivor_in(mut w: World, kills: &[u16], survivor: u16, kill_ms: u64, until_ms: u64) -> (World, u64) {
+    w.run_until(kill_ms);
+    for id in kills {
+        w.kill(*id);
+    }
+    assert_eq!(
+        w.alive().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![survivor],
+        "one process is left"
+    );
+    w.run_until(until_ms);
+    let highest = w.highest_lost();
+    assert!(highest > 0, "the host was lost after the match started");
+    assert_eq!(w.host_seat(), Some(survivor), "the lone survivor hosts the match");
+    let events = w.events_of(survivor);
+    assert!(
+        matches!(events.first(), Some(MigrationEvent::HostLost { .. })),
+        "{events:?}"
+    );
+    assert!(!events.contains(&MigrationEvent::NoCandidate), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, MigrationEvent::Electing { winner, .. } if winner.0 == survivor)),
+        "{events:?}"
+    );
+    assert_eq!(resuming_tick(&events), Some(highest), "{events:?}");
+    assert!(
+        events.contains(&MigrationEvent::Promoted { tick: highest }),
+        "{events:?}"
+    );
+
+    let p = &w.procs[&survivor];
+    assert_eq!(
+        p.first_tick, 0,
+        "no catch-up: the survivor stepped the match from its start"
+    );
+    // Inputs applied: from the resume on, the survivor's own input is in every frame, the input
+    // it sampled at the capture tick the frame's delay stamps.
+    let mut own = 0;
+    for frame in p.frames.iter().filter(|f| f.tick >= highest) {
+        let input = frame
+            .inputs
+            .iter()
+            .find(|(s, _)| s.0 == survivor)
+            .map(|(_, i)| i)
+            .unwrap_or_else(|| panic!("tick {}: the survivor is listed", frame.tick));
+        assert!(
+            input.is_present(),
+            "tick {}: the survivor's input is in the frame",
+            frame.tick
+        );
+        let capture = frame.tick.saturating_sub(u64::from(frame.delay));
+        if capture >= frame.delay_from && capture >= highest {
+            assert_eq!(
+                input.as_ref(),
+                Some(&input_of(survivor, capture)),
+                "tick {}: the input sampled at capture tick {capture}",
+                frame.tick
+            );
+            own += 1;
+        }
+    }
+    assert!(
+        own >= 120,
+        "only {own} ticks stepped with the survivor's input after the resume at {highest}"
+    );
+    // Determinism: the live state equals a replay of the same inputs alone.
+    assert_eq!(
+        solo_replay(&p.frames),
+        p.hashes,
+        "the lone survivor's state is its input log's"
+    );
+    w.assert_in_step();
+    (w, highest)
+}
+
+#[test]
+fn the_host_of_two_drops_and_the_lone_survivor_hosts_and_keeps_stepping() {
+    let (mut w, resumed) = lone_survivor(&[5, 20], &[0], 1, 4_000, 4_000 + 12_000);
+    // The readout of the 1-seat match: no election runs, seat 1 hosts, one migration done.
+    let now = w.now;
+    let p = w.procs.get_mut(&1).expect("seat 1");
+    let status = p.mig.status();
+    assert_eq!(status.phase, "watching");
+    assert_eq!(status.current_host, Some(1));
+    assert_eq!(status.candidate, None);
+    assert_eq!(status.migrations, 1);
+    assert_eq!(status.last_resume_tick, Some(resumed));
+    let mut host_status = p.host.as_mut().expect("seat 1 hosts").status(now);
+    p.mig.annotate(&mut host_status);
+    assert_eq!(host_status.role, "host");
+    assert_eq!(host_status.match_end_tick, None, "the match goes on");
+    assert!(
+        host_status.tick > resumed + 120,
+        "host at {} after the resume at {resumed}",
+        host_status.tick
+    );
+    assert_eq!(
+        host_status.migration.as_ref().map(|m| m.current_host),
+        Some(Some(1))
+    );
+    // Only seat 1 is heard. The dead host's seat said no hello, so it stays a silent, lagging
+    // member through the timeout policy's start grace (removed after it: the next test).
+    let heard: Vec<u16> = host_status
+        .seats
+        .iter()
+        .filter(|s| s.member && s.silent_ms < 1_000)
+        .map(|s| s.seat)
+        .collect();
+    assert_eq!(heard, vec![1], "{:?}", host_status.seats);
+    let old = host_status
+        .seats
+        .iter()
+        .find(|s| s.seat == 0)
+        .expect("seat 0 listed");
+    assert!(old.member && old.lagging && old.silent_ms >= 8_000, "{old:?}");
+}
+
+#[test]
+fn the_lone_survivor_keeps_hosting_after_the_dead_host_times_out() {
+    // Past the timeout policy's start grace and timeout: the dead host's seat is removed and the
+    // match runs with one seat.
+    let (mut w, resumed) = lone_survivor(&[5, 20], &[0], 1, 4_000, 4_000 + 60_000);
+    let now = w.now;
+    let p = w.procs.get_mut(&1).expect("seat 1");
+    let status = p.host.as_mut().expect("seat 1 hosts").status(now);
+    assert_eq!(status.match_end_tick, None);
+    assert!(
+        status.tick > resumed + 3_000,
+        "host at {} after the resume at {resumed}",
+        status.tick
+    );
+    let members: Vec<u16> = status.seats.iter().filter(|s| s.member).map(|s| s.seat).collect();
+    assert_eq!(members, vec![1], "{:?}", status.seats);
+    assert_eq!(status.seats_timed_out, 1);
+}
+
+#[test]
+fn the_host_and_the_other_survivor_drop_and_the_lone_survivor_leads_alone() {
+    // Seats 1 and 2 tie on round trips to each other: seat 1 ranks first and leads. Seat 2 died
+    // with the host, so no hello comes; seat 1 resumes alone when the hello wait is over.
+    let config = MigrationConfig::default();
+    let until = 4_000 + config.migrate_after_ms + config.hello_wait_ms + 8_000;
+    let (w, _) = lone_survivor(&[5, 20, 30], &[0, 2], 1, 4_000, until);
+    assert!(
+        w.events_of(1).contains(&MigrationEvent::Electing {
+            winner: SeatId(1),
+            rank: 0
+        }),
+        "{:?}",
+        w.events_of(1)
+    );
+}
+
+#[test]
+fn the_ranked_winner_drops_with_the_host_and_the_next_ranked_hosts_alone() {
+    // Seat 1 ranks first and dies with the host; seat 2 follows it for `next_candidate_after_ms`,
+    // gives it up, and hosts alone.
+    let until = 4_000 + 3_000 + 3_000 + 12_000;
+    let (w, _) = lone_survivor(&[5, 20, 30], &[0, 1], 2, 4_000, until);
+    let events = w.events_of(2);
+    assert!(
+        events.contains(&MigrationEvent::Electing {
+            winner: SeatId(1),
+            rank: 0
+        }),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&MigrationEvent::Electing {
+            winner: SeatId(2),
+            rank: 1
+        }),
+        "{events:?}"
+    );
+}
+
+/// A world in which another program holds every re-host port, so no winner can listen.
+fn world_with_every_port_taken(access: &[u64]) -> World {
+    let mut w = World::new(access, Impair::default(), 0x1005e, MigrationConfig::default());
+    for port in listen_ports(PORT) {
+        w.ports.insert(port, (ServerKey([0xee; 32]), None));
+    }
+    w
+}
+
+#[test]
+fn the_lone_survivor_of_two_resumes_without_a_listener_when_every_port_is_taken() {
+    // Nobody is left to connect, so the winner needs no listener: it resumes alone.
+    let w = world_with_every_port_taken(&[5, 20]);
+    let (w, _) = lone_survivor_in(w, &[0], 1, 4_000, 4_000 + 12_000);
+    assert_eq!(w.procs[&1].listening, None, "seat 1 never listened");
+}
+
+#[test]
+fn a_winner_that_cannot_listen_resumes_alone_once_the_other_survivor_is_given_up() {
+    // Seat 1 ranks first but cannot listen, so it gives up leading and follows seat 2, which died
+    // with the host. When seat 2 does not answer, nobody is left to connect: seat 1 resumes alone.
+    let config = MigrationConfig::default();
+    let w = world_with_every_port_taken(&[5, 20, 30]);
+    let until = 4_000 + config.migrate_after_ms + config.next_candidate_after_ms + 12_000;
+    let (w, _) = lone_survivor_in(w, &[0, 2], 1, 4_000, until);
+    let events = w.events_of(1);
+    assert!(
+        events.contains(&MigrationEvent::Electing {
+            winner: SeatId(2),
+            rank: 1
+        }),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&MigrationEvent::Electing {
+            winner: SeatId(1),
+            rank: 2
+        }),
+        "{events:?}"
+    );
+    assert_eq!(w.procs[&1].listening, None, "seat 1 never listened");
+}
+
 #[test]
 fn peers_at_unequal_ticks_resume_at_the_highest_and_catch_ups_pass_the_stream_cap() {
     // The winner (seat 1, best connected) gets no lockstep payload for the last 6 s before the
@@ -770,6 +1025,52 @@ fn peers_at_unequal_ticks_resume_at_the_highest_and_catch_ups_pass_the_stream_ca
             w.procs[&1].host.as_ref().map(|h| h.tick()),
             p.events,
             p.seat.status()
+        );
+    }
+    w.assert_in_step();
+}
+
+/// A survivor that sends the winner a frame body that does not decode, before anyone else sent the
+/// real one, does not decide the resume: the match goes on from the frames the others hold.
+#[test]
+fn one_seats_bad_frame_body_does_not_stop_the_new_host() {
+    let access = [5u64, 6, 20, 30];
+    let mconfig = MigrationConfig {
+        migrate_after_ms: 3_000,
+        ..MigrationConfig::default()
+    };
+    let mut w = World::new(&access, Impair::default(), 33, mconfig);
+    w.run_until(4_000);
+    // The winner lacks the last second of frames before the host dies.
+    w.payloads_lost_until.insert(1, 30_000);
+    w.run_until(5_000);
+    let highest_before = w.next_ticks()[&2];
+    w.kill(0);
+    w.payloads_lost_until.clear();
+    while w.procs[&1].mig.status().phase != "leading" {
+        w.step();
+        assert!(w.now < 20_000, "seat 1 leads");
+    }
+    let now = w.now;
+    let claim = seal_for_tests(&w.roster, 0, SeatId(3), TEST_KIND_CLAIM, 0);
+    let p = w.procs.get_mut(&1).expect("the winner");
+    let own = p.seat.frames_received_through();
+    assert!(own < highest_before, "the winner lacks frames");
+    let bad = seal_hello_frames_for_tests(&w.roster, 0, SeatId(3), own, vec![vec![0xff]]);
+    for bytes in [claim, bad] {
+        p.mig
+            .on_message(&mut p.seat, &bytes, now)
+            .expect("a member's message");
+    }
+    w.run_until(20_000);
+    let highest = w.highest_lost();
+    assert!(highest >= highest_before);
+    assert_eq!(w.host_seat(), Some(1));
+    for id in 1..4u16 {
+        assert_eq!(resuming_tick(&w.events_of(id)), Some(highest), "seat {id}");
+        assert!(
+            w.procs[&id].stepped.last().copied().unwrap_or(0) > highest + 60,
+            "seat {id} plays on"
         );
     }
     w.assert_in_step();
@@ -1003,6 +1304,45 @@ fn every_seat_ranks_the_survivors_the_same_way() {
         rank_survivors(&matrix, &reversed),
         rank_survivors(&matrix, &survivors)
     );
+}
+
+#[test]
+fn an_election_over_one_remaining_seat_elects_that_seat() {
+    let one = |s: u16| -> BTreeSet<SeatId> { [SeatId(s)].into_iter().collect() };
+    let mut matrix = RttMatrix {
+        version: 7,
+        ..RttMatrix::default()
+    };
+    for (seat, rtt) in [(0u16, Some(0u16)), (1, Some(30)), (2, Some(12)), (3, Some(50))] {
+        matrix.host_rtt_ms.insert(SeatId(seat), rtt);
+    }
+    // Measured links: the lone seat wins with no one to compare it to.
+    assert_eq!(rank_survivors(&matrix, &one(3)), vec![SeatId(3)]);
+
+    // The lone seat is the old host's pending successor: first of the full ranking, then the
+    // only one left when the others drop with the host.
+    let all: BTreeSet<SeatId> = (1..4).map(SeatId).collect();
+    assert_eq!(rank_survivors(&matrix, &all)[0], SeatId(2));
+    assert_eq!(rank_survivors(&matrix, &one(2)), vec![SeatId(2)]);
+    // ... and the lone seat is the last ranked of the full election.
+    assert_eq!(rank_survivors(&matrix, &all).last(), Some(&SeatId(3)));
+    assert_eq!(rank_survivors(&matrix, &one(3)), vec![SeatId(3)]);
+
+    // Stale links: the lone seat's round trip unmeasured, no pair round trips, and the host had
+    // it listed silent (it ranks after every other seat, and there is none).
+    let mut stale = matrix.clone();
+    stale.host_rtt_ms.insert(SeatId(1), None);
+    stale.pair_rtt_ms.clear();
+    stale.silent.insert(SeatId(1));
+    assert_eq!(rank_survivors(&stale, &one(1)), vec![SeatId(1)]);
+    // Stale links to seats that are gone weigh nothing: only survivors are summed.
+    stale.pair_rtt_ms.insert((SeatId(1), SeatId(3)), u16::MAX);
+    assert_eq!(rank_survivors(&stale, &one(1)), vec![SeatId(1)]);
+    // A matrix that lists only the lone seat, never measured (a matrix shared before any round
+    // trip), still elects it.
+    let mut bare = RttMatrix::default();
+    bare.host_rtt_ms.insert(SeatId(5), None);
+    assert_eq!(rank_survivors(&bare, &one(5)), vec![SeatId(5)]);
 }
 
 #[test]

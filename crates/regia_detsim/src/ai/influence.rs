@@ -33,8 +33,55 @@ pub fn los_clear<L: LineOfSight>(los: L, from: [f32; 3], to: [f32; 3]) -> bool {
     los.clear(from, to)
 }
 
+/// The words of a saved [`InfluenceGrid`], checked before they become one.
+#[derive(Deserialize)]
+#[serde(rename = "InfluenceGrid")]
+struct SavedInfluenceGrid {
+    cell_m: f32,
+    origin: [f32; 2],
+    cols: usize,
+    rows: usize,
+    threat: Vec<f32>,
+    control: Vec<f32>,
+    stamps: Vec<([f32; 2], f32, bool)>,
+    stamp_cursor: usize,
+    decay_cursor: usize,
+}
+
+impl TryFrom<SavedInfluenceGrid> for InfluenceGrid {
+    type Error = &'static str;
+
+    fn try_from(s: SavedInfluenceGrid) -> Result<Self, Self::Error> {
+        let cells = s.cols.checked_mul(s.rows).filter(|n| *n > 0);
+        if cells != Some(s.threat.len()) || cells != Some(s.control.len()) {
+            return Err("influence grid: the channels do not hold cols * rows cells");
+        }
+        if s.cell_m.is_nan() || s.cell_m < 1.0 {
+            return Err("influence grid: the cell edge is below 1 m");
+        }
+        if s.decay_cursor >= s.threat.len() || s.stamp_cursor >= s.stamps.len().max(1) {
+            return Err("influence grid: a cursor is out of range");
+        }
+        Ok(InfluenceGrid {
+            cell_m: s.cell_m,
+            origin: s.origin,
+            cols: s.cols,
+            rows: s.rows,
+            threat: s.threat,
+            control: s.control,
+            stamps: s.stamps,
+            stamp_cursor: s.stamp_cursor,
+            decay_cursor: s.decay_cursor,
+        })
+    }
+}
+
 /// A two-channel (threat / control) decision grid over a bounded map.
+///
+/// Deserializing refuses channels that do not hold `cols * rows` cells (at least one), a cell edge
+/// below 1 m and cursors out of range: the grid indexes by them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SavedInfluenceGrid")]
 pub struct InfluenceGrid {
     cell_m: f32,
     origin: [f32; 2],
@@ -436,5 +483,35 @@ mod tests {
         let t = flat_sampler();
         let b = flank_bearing(Some(&t), [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], 0.0);
         assert!(b.is_finite());
+    }
+
+    /// A saved grid whose tables or cursors do not fit its size is refused at load; the grid's own
+    /// save loads unchanged.
+    #[test]
+    fn a_saved_grid_that_does_not_fit_its_size_is_refused() {
+        let mut grid = InfluenceGrid::new([0.0; 2], [32.0, 16.0], 8.0);
+        grid.set_stamps(&[([4.0, 4.0], 1.0)], &[([20.0, 4.0], 2.0)]);
+        grid.stamp_one();
+        grid.decay_one();
+        let saved = serde_json::to_value(&grid).expect("save");
+        let back: InfluenceGrid = serde_json::from_value(saved.clone()).expect("load");
+        assert_eq!(back, grid);
+        for (field, value) in [
+            ("threat", serde_json::json!([])),
+            ("control", serde_json::json!([0.0])),
+            ("cols", serde_json::json!(0)),
+            ("rows", serde_json::json!(3)),
+            ("cols", serde_json::json!(usize::MAX)),
+            ("cell_m", serde_json::json!(0.0)),
+            ("decay_cursor", serde_json::json!(8)),
+            ("decay_cursor", serde_json::json!(usize::MAX)),
+            ("stamp_cursor", serde_json::json!(2)),
+            ("stamp_cursor", serde_json::json!(usize::MAX)),
+        ] {
+            let mut bad = saved.clone();
+            bad[field] = value.clone();
+            let loaded = serde_json::from_value::<InfluenceGrid>(bad);
+            assert!(loaded.is_err(), "{field} = {value} loaded");
+        }
     }
 }

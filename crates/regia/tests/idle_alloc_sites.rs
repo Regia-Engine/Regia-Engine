@@ -73,7 +73,21 @@ struct Record {
 struct Probe;
 thread_local! {
     /// This thread's number, 0 until the thread's first recorded allocation.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TID: Cell<u16> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 static FRAME: AtomicU32 = AtomicU32::new(0);
@@ -301,7 +315,7 @@ fn record_the_allocation_sites_of_idle_frames() {
 /// The ratchet's app for `case` (`startup_idle_ratchet::build_app`, the two cases kept here).
 fn build_app(case: &str, device: RenderDevice) -> App {
     use regia_framework::camera::CameraPlugin;
-    use regia_framework::character::{CharacterPlugin, use_rapier_character_controller};
+    use regia_framework::character::{CharacterPlugin, use_physics_character_controller};
     use regia_framework::character_control::CharacterControlPlugin;
     use regia_framework::save_flow::SaveFlowPlugin;
     use regia_framework::save_game::SavePlugin;
@@ -327,7 +341,7 @@ fn build_app(case: &str, device: RenderDevice) -> App {
             );
             add_unique(&mut app, SavePlugin::default());
             add_unique(&mut app, SaveFlowPlugin);
-            use_rapier_character_controller(&mut app);
+            use_physics_character_controller(&mut app);
         }
         other => panic!("unknown case {other} (hello_window, template_character)"),
     }

@@ -18,8 +18,9 @@
 //! - **Runs** measure the edited hull (B) and the pinned hull (A) with the same fixed-step scripts:
 //!   `accel`, `brake`, `turn`, `hop` and `crest` are the probe of
 //!   `regia_framework::det_hover::probe` (`detsim.hover_probe`; the whole hull, limits and flight
-//!   mode included), and `feel` is the feel-target rig of `regia_detsim::handling` on Earth (it reads
-//!   the hull's `params` only and steps the default limits and air-time flight). A is pinned when the
+//!   mode included), and `feel` is the feel-target rig of `regia_detsim::handling` on Earth (the
+//!   sanitized `params`, the file's limits or [`HoverLimits::DEFAULT`], and the file's flight mode
+//!   or air time). A is pinned when the
 //!   file opens and again by `pin_a`; a run shows A and B side by side, each number against its band.
 //!   The probe runs also keep a trace (speed, altitude over the floor, yaw rate, cushion pitch and
 //!   roll) for the plots.
@@ -472,7 +473,7 @@ pub fn join_notes(text: &str, bands: &BTreeMap<String, Band>) -> Option<String> 
 pub enum HoverScript {
     /// A `detsim.hover_probe` drive of the whole hull.
     Probe(ProbeScript),
-    /// The feel-target rig (`regia_detsim::handling::measure` on Earth, `params` only).
+    /// The feel-target rig (`regia_detsim::handling::measure_hull` on Earth: params, limits and flight).
     Feel,
 }
 
@@ -755,7 +756,15 @@ pub fn measure(asset: &HoverHullAsset, script: HoverScript) -> HoverMeasure {
         }
         HoverScript::Feel => {
             let params = asset.params.sanitized();
-            let report = handling::measure(&params, WorldPhysics::EARTH.gravity_m_s2);
+            let limits = asset.limits.unwrap_or(HoverLimits::DEFAULT).sanitized();
+            let climb = asset
+                .flight
+                .as_deref()
+                .and_then(FlightMode::from_name)
+                .unwrap_or_default()
+                .climb()
+                .sanitized();
+            let report = handling::measure_hull(&params, &limits, &climb, WorldPhysics::EARTH.gravity_m_s2);
             let text = handling::format_report(&report);
             let numbers = text
                 .split_whitespace()

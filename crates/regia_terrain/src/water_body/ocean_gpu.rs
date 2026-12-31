@@ -37,8 +37,9 @@ pub const OCEAN_PASS_NAME: &str = "water_ocean_fft";
 /// The compute shader (`water_ocean.wgsl`).
 pub const OCEAN_SHADER: &str = include_str!("water_ocean.wgsl");
 
-/// `vec4`s of the ocean uniform (binding 12): the header, the shore, two per band.
-pub(super) const OCEAN_VEC4S: usize = 2 + 2 * OCEAN_BANDS;
+/// `vec4`s of the ocean uniform (binding 12): the header, the shore, the wind (ADR-16318), two per
+/// band.
+pub(super) const OCEAN_VEC4S: usize = 3 + 2 * OCEAN_BANDS;
 
 /// Invocations per dispatch side of `water_ocean.wgsl`.
 const WORKGROUP: u32 = 16;
@@ -1230,15 +1231,30 @@ pub(super) fn ocean_uniform(tables: &OceanTables, origin: [f64; 2]) -> [[f32; 4]
     let history = if has_history(ocean) { 1.0 } else { 0.0 };
     let rescale = if ocean.whitecap_rescale { 1.0 } else { 0.0 };
     packed[0] = [OCEAN_BANDS as f32, ocean.crest_foam, ocean.foam_onset, history];
-    packed[1] = [ocean.shore_start, ocean.shore_end, rescale, 0.0];
+    // shore.w: the far-sea tile blend. wind.w: the lace/raft foam look (ADR-16498). Both stay 0
+    // unless the ocean asks, so a default frame's uniform is unchanged.
+    let tile_blend = if ocean.tile_blend { 1.0 } else { 0.0 };
+    let foam_look = if ocean.foam_look { 1.0 } else { 0.0 };
+    packed[1] = [ocean.shore_start, ocean.shore_end, rescale, tile_blend];
+    // Wind for the sun glitter (ADR-16318): speed plus the (unit) direction the wind blows toward.
+    // Normalized here so the shader's `glitter_spread` gets the unit direction the CPU's
+    // `slope_covariance` normalizes internally.
+    let wind = ocean.wind_direction;
+    let wind_len = (wind[0] * wind[0] + wind[1] * wind[1]).sqrt();
+    let [wx, wz] = if wind_len.is_finite() && wind_len > 1.0e-6 {
+        [wind[0] / wind_len, wind[1] / wind_len]
+    } else {
+        [1.0, 0.0]
+    };
+    packed[2] = [ocean.wind_speed, wx, wz, foam_look];
     for (b, band) in tables.bands.iter().enumerate() {
-        packed[2 + 2 * b] = [
+        packed[3 + 2 * b] = [
             (origin[0] / band.tile).rem_euclid(1.0) as f32,
             (origin[1] / band.tile).rem_euclid(1.0) as f32,
             (1.0 / band.tile) as f32,
             tables.size as f32,
         ];
-        packed[3 + 2 * b] = [band.rms_k as f32, band.slope_variance as f32, 0.0, 0.0];
+        packed[4 + 2 * b] = [band.rms_k as f32, band.slope_variance as f32, 0.0, 0.0];
     }
     packed
 }
@@ -1391,11 +1407,12 @@ mod tests {
         let packed = ocean_uniform(&tables, [far, -far]);
         assert_eq!(packed[0][0], 3.0);
         for (b, band) in tables.bands.iter().enumerate() {
-            let [u, v, inverse, size] = packed[2 + 2 * b];
+            // Rows 0..2 are the header, the shore and the wind (ADR-16318); the bands start at 3.
+            let [u, v, inverse, size] = packed[3 + 2 * b];
             assert!((0.0..1.0).contains(&u) && (0.0..1.0).contains(&v));
             assert!((f64::from(inverse) * band.tile - 1.0).abs() < 1.0e-6);
             assert_eq!(size, 32.0);
-            assert_eq!(packed[3 + 2 * b][0], band.rms_k as f32);
+            assert_eq!(packed[4 + 2 * b][0], band.rms_k as f32);
         }
     }
 

@@ -58,6 +58,16 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             },
         },
         FuzzTarget {
+            name: "agent.scene_render_request",
+            format: None,
+            format_version: 0,
+            round_trip: false,
+            input: FuzzInput::Bytes {
+                fixture: crate::scene_render::fuzz_fixture,
+                load: crate::scene_render::fuzz_load,
+            },
+        },
+        FuzzTarget {
             name: "agent.run_tests_output",
             format: None,
             format_version: 0,

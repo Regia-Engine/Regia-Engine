@@ -983,13 +983,13 @@ mod tests {
         let mut during_text = None;
         let mut out = ctx.run_ui(input.clone(), |ui| {
             PaneNav::publish(ui.ctx(), &mut world);
-            let resp = ui.text_edit_singleline(&mut text);
+            let resp = ui.add(crate::controls::floor_text_line(ui, &mut text));
             resp.request_focus();
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(input.clone(), |ui| {
             PaneNav::publish(ui.ctx(), &mut world);
-            let _ = ui.text_edit_singleline(&mut text);
+            let _ = ui.add(crate::controls::floor_text_line(ui, &mut text));
             during_text = CanvasMotion::from_published(ui, canvas_id, rect, true);
         });
         out.textures_delta.clear();

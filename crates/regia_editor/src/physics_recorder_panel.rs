@@ -523,7 +523,7 @@ fn draw_modes(ui: &mut egui::Ui, session: &mut PhysicsRecordSession) {
 
 fn draw_file_row(ui: &mut egui::Ui, session: &mut PhysicsRecordSession, playing: bool) {
     ui.horizontal(|ui| {
-        let path_edit = egui::TextEdit::singleline(&mut session.path);
+        let path_edit = crate::controls::floor_singleline(ui, &mut session.path);
         let path_width = ui.spacing().interact_size.x * 10.0;
         let path_label = tr!("ed-physics-recorder-panel-path", "Capture file");
         let path_response = ui.add(path_edit.hint_text(path_label.clone()).desired_width(path_width));
@@ -539,7 +539,7 @@ fn draw_file_row(ui: &mut egui::Ui, session: &mut PhysicsRecordSession, playing:
     ui.horizontal(|ui| {
         let tag_label = tr!("ed-physics-recorder-panel-tag-label", "Tag");
         ui.label(tag_label.clone());
-        let tag_edit = egui::TextEdit::singleline(&mut session.view.tag_filter);
+        let tag_edit = crate::controls::floor_singleline(ui, &mut session.view.tag_filter);
         let tag_width = ui.spacing().interact_size.x * 6.0;
         let tag_response = ui.add(
             tag_edit
@@ -550,7 +550,7 @@ fn draw_file_row(ui: &mut egui::Ui, session: &mut PhysicsRecordSession, playing:
         crate::a11y_audit::name(tag_response, egui::WidgetType::TextEdit, &tag_label);
     });
     ui.horizontal(|ui| {
-        let compare_edit = egui::TextEdit::singleline(&mut session.compare_path);
+        let compare_edit = crate::controls::floor_singleline(ui, &mut session.compare_path);
         let compare_width = ui.spacing().interact_size.x * 10.0;
         let compare_label = tr!("ed-physics-recorder-panel-compare-path", "Compare file");
         let compare_response = ui.add(

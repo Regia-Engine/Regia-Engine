@@ -36,7 +36,6 @@ fn ray_device() -> &'static RenderDevice {
         let device = RenderDevice::headless_with_ray_queries().expect("ray-query headless device");
         let features = device.device.features();
         assert!(features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
-        assert!(features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN));
         device
     })
 }

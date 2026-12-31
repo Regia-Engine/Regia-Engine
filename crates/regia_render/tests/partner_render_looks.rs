@@ -11,7 +11,10 @@
 //! - R4: linear distance fog is clear before its start, total past its end and partial between,
 //!   on opaque and blended draws.
 //! - R32: a detail normal on `DetailUv::WorldXz` keeps its slopes when UV0 turns (the per-tile
-//!   atlas UV), where the UV0 detail turns with it.
+//!   atlas UV), where the UV0 detail turns with it. On `DetailUv::MeshUv1` (ADR-16444) the detail
+//!   follows the mesh's second UV set: turned a quarter, it reads back as the UV0 detail turned.
+//!   A vertical face above an authored triplanar slope samples the steep plane instead of the
+//!   stretched world-XZ projection.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -214,6 +217,7 @@ fn a_material_with_its_fog_off_keeps_its_colour_in_dense_fog() {
             base_height: 0.0,
             color: [0.0, 0.3, 1.0],
             sky_inscatter: false,
+            ..FogSettings::default()
         },
         ..Look::default()
     };
@@ -456,7 +460,8 @@ fn a_kept_image_keeps_its_bytes_and_a_released_one_without_a_source_draws_the_pl
     assert!(kept.source_resident(), "the default keeps the bytes (as before)");
     assert_eq!(kept.source_bytes(), (SIZE * SIZE * 4) as usize);
 
-    // No reload source: the first renderer uploads, a second one has nothing to sample.
+    // No reload source: the CPU source is retained so a second renderer or recreated device
+    // uploads the valid image instead of drawing the placeholder.
     let once = SharedImage::rgba(SIZE, SIZE, red_image_bytes(), true)
         .expect("image")
         .cpu_retention(CpuRetention::AfterUpload);
@@ -469,12 +474,36 @@ fn a_kept_image_keeps_its_bytes_and_a_released_one_without_a_source_draws_the_pl
     let mut first = FrameRenderer::new();
     let drawn = center(&render(&mut first, &device, &items, &Look::default()));
     assert!(drawn[0] > 180, "{drawn:?}");
-    assert!(!once.source_resident());
+    assert!(once.source_resident());
+    assert_eq!(once.reload_source(), Ok(false));
     let mut second = FrameRenderer::new();
-    let placeholder = center(&render(&mut second, &device, &items, &Look::default()));
-    assert_ne!(placeholder, drawn, "nothing to upload: the slot's placeholder");
-    assert!(!second.image_resident(&once));
-    assert!(once.reload_source().is_err(), "no source to reload from");
+    let again = center(&render(&mut second, &device, &items, &Look::default()));
+    assert_eq!(
+        again, drawn,
+        "unbacked AfterUpload retains its source for the second renderer"
+    );
+    assert!(second.image_resident(&once));
+
+    // A reload source that fails on a later upload refuses cleanly and draws the placeholder.
+    let broken = SharedImage::rgba(SIZE, SIZE, red_image_bytes(), true)
+        .expect("image")
+        .with_reload(|| Err("backing store gone".to_owned()))
+        .cpu_retention(CpuRetention::AfterUpload);
+    let broken_mat = textured(broken.clone());
+    let broken_items = [Item {
+        key: 2,
+        material: &broken_mat,
+        at: [0.0; 3],
+    }];
+    let mut third = FrameRenderer::new();
+    let initial = center(&render(&mut third, &device, &broken_items, &Look::default()));
+    assert!(initial[0] > 180, "{initial:?}");
+    assert!(!broken.source_resident());
+    let mut fourth = FrameRenderer::new();
+    let placeholder = center(&render(&mut fourth, &device, &broken_items, &Look::default()));
+    assert_ne!(placeholder, initial, "failed reload draws the slot's placeholder");
+    assert!(!fourth.image_resident(&broken));
+    assert!(broken.reload_source().is_err());
 }
 
 /// R4 (ADR-11442): linear distance fog. The quad's centre is ~3 m from the eye: a band that starts
@@ -638,6 +667,358 @@ fn a_world_xz_detail_normal_keeps_its_slopes_when_uv0_turns() {
     );
     // On the straight quad (UV0's +u is +X) both modes tilt the same way.
     assert!(xz_a[0].abs_diff(uv0_a[0]) <= 2, "{xz_a:?} vs {uv0_a:?}");
+}
+
+/// An 8 x 8 detail image of pseudo-random texels (a fixed linear congruential sequence): the
+/// normals tilt up to ~40 degrees in every direction and the albedo swings around its 0.5 center,
+/// so no quarter turn of it matches itself.
+fn scrambled_detail() -> (regia_render::LabTexture, regia_render::LabTexture) {
+    let mut state = 0x2545_f491_u32;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 24) as u8
+    };
+    let (mut normal, mut albedo) = (Vec::new(), Vec::new());
+    for _ in 0..64 {
+        let (x, y) = (next() / 2 + 64, next() / 2 + 64);
+        normal.extend([x, y, 220, 255]);
+        let grey = next() / 2 + 64;
+        albedo.extend([grey, grey, grey, 255]);
+    }
+    let texture = |rgba| regia_render::LabTexture {
+        width: 8,
+        height: 8,
+        rgba,
+    };
+    (texture(normal), texture(albedo))
+}
+
+/// The quad's UV0 turned a quarter about +Y (`(x, z)` → `(z, -x)`): the UV0 a world point has in
+/// the straight quad is the UV1 its turned image has (`uv1 = (1 - v0, u0)`).
+fn quarter_turned_uv1(vertices: &[LabVertex]) -> Vec<[f32; 2]> {
+    vertices.iter().map(|v| [1.0 - v.uv[1], v.uv[0]]).collect()
+}
+
+/// A material with the scrambled detail normal and albedo on `detail_uv`.
+fn scrambled_material(detail_uv: DetailUv) -> LabMaterial {
+    let (normal, albedo) = scrambled_detail();
+    let mut m = LabMaterial {
+        base_color: [0.8, 0.8, 0.8, 1.0],
+        roughness: 1.0,
+        detail_normal: Some(normal),
+        detail_albedo: Some(albedo),
+        ..LabMaterial::default()
+    };
+    m.hard_surface.detail_normal_strength = 1.0;
+    m.hard_surface.detail_albedo_strength = 1.0;
+    m.hard_surface.detail_uv_scale = [1.0, 1.0];
+    m.hard_surface.detail_uv = detail_uv;
+    m
+}
+
+/// One frame of the quad under the scrambled detail material, its UV1 `uv1`, lit by a sun
+/// travelling along `sun`, seen from straight above (the eye's 1 mm offset only orients the view:
+/// image +x is world +X, image +y is world +Z).
+///
+/// A flat 4 lux ambient lifts the darkest detail texels off near-black. The ambient depends only
+/// on the shading normal's height, so it is the same for a shot and its quarter-turned twin. On
+/// software rasterizers the bilinear filter of the turned detail normal can round one sample a
+/// step differently at mirrored sub-texel positions; near black the sRGB curve is steep enough to
+/// turn that step into several output levels. With the ambient floor the same rounding stays
+/// within one level.
+fn detail_shot(device: &RenderDevice, material: &LabMaterial, uv1: &[[f32; 2]], sun: [f32; 3]) -> Vec<u8> {
+    let look = Look {
+        sun_lux: 1.5,
+        ..Look::default()
+    };
+    let vertices = quad();
+    let items = [Item {
+        key: 1,
+        material,
+        at: [0.0; 3],
+    }];
+    let mut frame = scene(&items, &vertices, &look);
+    frame.eye = [0.0, 3.0, 0.001];
+    frame.ambient_lux = 4.0;
+    frame.directional = DirectionalLightUniform::new(sun, [1.0, 1.0, 1.0], look.sun_lux);
+    for mesh in &mut frame.meshes {
+        mesh.uv1 = uv1;
+    }
+    FrameRenderer::new()
+        .render_offscreen(device, &frame)
+        .expect("frame")
+        .pixels
+}
+
+/// The largest channel difference between `b` at each pixel and `a` at the pixel `map` gives.
+fn worst_mapped_difference(a: &[u8], b: &[u8], map: impl Fn(u32, u32) -> (u32, u32)) -> u8 {
+    let mut worst = 0;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let (ax, ay) = map(x, y);
+            let (pa, pb) = (pixel(a, ax, ay), pixel(b, x, y));
+            for c in 0..3 {
+                worst = worst.max(pa[c].abs_diff(pb[c]));
+            }
+        }
+    }
+    worst
+}
+
+/// Partner request R32 (ADR-16444): a mesh whose UV1 is its UV0 turned a quarter, with its detail
+/// maps on `DetailUv::MeshUv1` and the sun turned the same quarter, reads back as the UV0 detail
+/// image turned a quarter: the detail albedo lands on the turned texels and the detail normal
+/// tilts along UV1's own tangent frame (derived per pixel), so the shading turns with it.
+#[test]
+fn a_mesh_uv1_detail_turned_a_quarter_reads_back_as_the_uv0_detail_turned() {
+    let _gpu = gpu_lock();
+    let device = device();
+    let sun = [-0.8, -0.6, 0.0];
+    // The same quarter turn about +Y as the UV1: (x, z) → (z, -x).
+    let turned_sun = [0.0, -0.6, 0.8];
+    let uv0 = detail_shot(&device, &scrambled_material(DetailUv::Uv0Scaled), &[], sun);
+    let uv1 = quarter_turned_uv1(&quad());
+    let on_uv1 = detail_shot(&device, &scrambled_material(DetailUv::MeshUv1), &uv1, turned_sun);
+    // World (x, z) at image (x, y) turns to (z, -x): the UV0 frame's pixel (x, y) is the UV1
+    // frame's pixel (y, 63 - x), so the UV1 frame's pixel (x, y) is the UV0 frame's (63 - y, x).
+    let last = SIZE - 1;
+    let turned = worst_mapped_difference(&uv0, &on_uv1, |x, y| (last - y, x));
+    assert!(
+        turned <= 3,
+        "the UV1 detail is the UV0 detail turned a quarter (worst channel difference {turned})"
+    );
+    // The detail is not symmetric under the turn, so the check above can fail: compared without
+    // the turn, the frames differ.
+    let unturned = worst_mapped_difference(&uv0, &on_uv1, |x, y| (x, y));
+    assert!(
+        unturned > 24,
+        "the scrambled detail differs from itself turned (worst channel difference {unturned})"
+    );
+}
+
+/// `DetailUv::MeshUv1` on a mesh whose UV1 equals its UV0 draws what `DetailUv::Uv0Scaled` draws
+/// (the derived frame matches the mesh tangents along UV0); on a mesh without UV1 it falls back to
+/// UV0 and draws the same.
+#[test]
+fn a_mesh_uv1_detail_matches_uv0_when_the_sets_agree_and_falls_back_without_uv1() {
+    let _gpu = gpu_lock();
+    let device = device();
+    let sun = [-0.8, -0.6, 0.0];
+    let uv0 = detail_shot(&device, &scrambled_material(DetailUv::Uv0Scaled), &[], sun);
+    let same: Vec<[f32; 2]> = quad().iter().map(|v| v.uv).collect();
+    let mesh_uv1 = scrambled_material(DetailUv::MeshUv1);
+    let agreeing = detail_shot(&device, &mesh_uv1, &same, sun);
+    let worst = worst_mapped_difference(&uv0, &agreeing, |x, y| (x, y));
+    assert!(
+        worst <= 3,
+        "UV1 = UV0 draws the UV0 detail (worst channel difference {worst})"
+    );
+    let fallback = detail_shot(&device, &mesh_uv1, &[], sun);
+    let worst = worst_mapped_difference(&uv0, &fallback, |x, y| (x, y));
+    assert_eq!(worst, 0, "no UV1: the detail reads UV0");
+}
+
+/// A 4 x 4 m wall in the YZ plane, facing +X.
+fn cliff_quad() -> Vec<LabVertex> {
+    [[-2.0f32, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]]
+        .into_iter()
+        .map(|[y, z]| LabVertex {
+            position: [0.0, y, z],
+            normal: [1.0, 0.0, 0.0],
+            uv: [(z + 2.0) / 4.0, (y + 2.0) / 4.0],
+            tangent: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            joints: [0; 4],
+            weights: [0.0; 4],
+        })
+        .collect()
+}
+
+/// Checker albedo and a flat full-mask normal on world XZ. `triplanar` authors a slope below a
+/// vertical face, so the cliff blends to the YZ plane. The default slope never blends.
+fn checker_detail(triplanar: bool) -> LabMaterial {
+    let mut albedo = Vec::new();
+    let mut normal = Vec::new();
+    for y in 0u32..8 {
+        for x in 0u32..8 {
+            let on = (x + y).is_multiple_of(2);
+            let (r, g, b) = if on { (220, 30, 30) } else { (30, 30, 220) };
+            albedo.extend([r, g, b, 255]);
+            normal.extend([128, 128, 255, 255]);
+        }
+    }
+    let texture = |rgba| regia_render::LabTexture {
+        width: 8,
+        height: 8,
+        rgba,
+    };
+    let mut m = LabMaterial {
+        base_color: [0.55, 0.55, 0.55, 1.0],
+        roughness: 1.0,
+        detail_albedo: Some(texture(albedo)),
+        detail_normal: Some(texture(normal)),
+        ..LabMaterial::default()
+    };
+    m.hard_surface.detail_albedo_strength = 1.0;
+    m.hard_surface.detail_normal_strength = 1.0;
+    m.hard_surface.detail_uv_scale = [0.5, 0.5];
+    m.hard_surface.detail_uv = DetailUv::WorldXz { origin: [-2.0, -2.0] };
+    if triplanar {
+        m.hard_surface.detail_triplanar_slope = 0.6;
+        m.hard_surface.detail_triplanar_width = 0.25;
+    }
+    m
+}
+
+fn detail_view(
+    device: &RenderDevice,
+    material: &LabMaterial,
+    vertices: &[LabVertex],
+    eye: [f32; 3],
+) -> Vec<u8> {
+    let look = Look {
+        sun_lux: 1.5,
+        ..Look::default()
+    };
+    let items = [Item {
+        key: 1,
+        material,
+        at: [0.0; 3],
+    }];
+    let mut frame = scene(&items, vertices, &look);
+    frame.eye = eye;
+    frame.ambient_lux = 4.0;
+    frame.directional = DirectionalLightUniform::new([-0.8, -0.6, 0.0], [1.0, 1.0, 1.0], look.sun_lux);
+    FrameRenderer::new()
+        .render_offscreen(device, &frame)
+        .expect("frame")
+        .pixels
+}
+
+/// Largest RGB difference inside the central window, so a sky border does not decide the check.
+fn worst_inner(a: &[u8], b: &[u8]) -> u8 {
+    let mut worst = 0;
+    for y in 16..48 {
+        for x in 16..48 {
+            let (pa, pb) = (pixel(a, x, y), pixel(b, x, y));
+            for c in 0..3 {
+                worst = worst.max(pa[c].abs_diff(pb[c]));
+            }
+        }
+    }
+    worst
+}
+
+fn dump_detail_png(name: &str, pixels: &[u8]) {
+    let Some(dir) = regia_core::brand::env_var_os("DETAIL_CLIFF_DUMP") else {
+        return;
+    };
+    let path = std::path::Path::new(&dir).join(name);
+    let Ok(file) = std::fs::File::create(&path) else {
+        return;
+    };
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), SIZE, SIZE);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    if let Ok(mut writer) = encoder.write_header() {
+        let _ = writer.write_image_data(pixels);
+    }
+}
+
+/// A vertical face stretches a world-XZ detail map (one world axis is constant). Authoring a
+/// triplanar slope replaces that sample with the steep plane. A horizontal face stays on the
+/// planar projection, so the two materials agree there.
+#[test]
+fn a_steep_face_blends_world_xz_detail_to_triplanar() {
+    let _gpu = gpu_lock();
+    let device = device();
+    let planar = checker_detail(false);
+    let steep = checker_detail(true);
+    let flat_eye = [0.0, 2.2, 0.001];
+    let cliff_eye = [2.2, 0.0, 0.001];
+    let flat_planar = detail_view(&device, &planar, &quad(), flat_eye);
+    let flat_tri = detail_view(&device, &steep, &quad(), flat_eye);
+    let cliff_planar = detail_view(&device, &planar, &cliff_quad(), cliff_eye);
+    let cliff_tri = detail_view(&device, &steep, &cliff_quad(), cliff_eye);
+    dump_detail_png("steep-flat-planar.png", &flat_planar);
+    dump_detail_png("steep-flat-triplanar.png", &flat_tri);
+    dump_detail_png("steep-cliff-planar.png", &cliff_planar);
+    dump_detail_png("steep-cliff-triplanar.png", &cliff_tri);
+    let flat = worst_inner(&flat_planar, &flat_tri);
+    assert!(
+        flat <= 2,
+        "a horizontal face stays planar when the triplanar slope is above it (worst {flat})"
+    );
+    let cliff = worst_inner(&cliff_planar, &cliff_tri);
+    assert!(
+        cliff > 24,
+        "a vertical face leaves the stretched world-XZ sample (worst {cliff})"
+    );
+}
+
+fn median_ms(values: &mut [f32]) -> f32 {
+    values.sort_by(|a, b| a.total_cmp(b));
+    values[values.len() / 2]
+}
+
+/// GPU frame and forward-pass times for a 640 x 360 cliff, planar world XZ against an authored
+/// triplanar slope. Prints only. Timestamps come from the frame the readback just waited on.
+#[test]
+#[ignore = "timing print for the report; no assertion on time"]
+fn steep_detail_triplanar_cost() {
+    let _gpu = gpu_lock();
+    let device = device();
+    let planar = checker_detail(false);
+    let steep = checker_detail(true);
+    let vertices = cliff_quad();
+    let look = Look {
+        sun_lux: 1.5,
+        ..Look::default()
+    };
+    let shot = |renderer: &mut FrameRenderer, material: &LabMaterial| {
+        let items = [Item {
+            key: 1,
+            material,
+            at: [0.0; 3],
+        }];
+        let mut frame = scene(&items, &vertices, &look);
+        frame.width = 640;
+        frame.height = 360;
+        frame.eye = [2.2, 0.0, 0.001];
+        frame.ambient_lux = 4.0;
+        frame.directional = DirectionalLightUniform::new([-0.8, -0.6, 0.0], [1.0, 1.0, 1.0], look.sun_lux);
+        renderer.render_offscreen(&device, &frame).expect("frame");
+        let timings = renderer.gpu_timings();
+        (timings.frame_ms, timings.forward_ms)
+    };
+    let mut renderer = FrameRenderer::new();
+    renderer.set_gpu_timing(&device, true);
+    for _ in 0..2 {
+        shot(&mut renderer, &planar);
+        shot(&mut renderer, &steep);
+    }
+    let mut planar_frame = Vec::new();
+    let mut planar_forward = Vec::new();
+    let mut steep_frame = Vec::new();
+    let mut steep_forward = Vec::new();
+    for _ in 0..12 {
+        let (frame_ms, forward_ms) = shot(&mut renderer, &planar);
+        planar_frame.push(frame_ms);
+        planar_forward.push(forward_ms);
+        let (frame_ms, forward_ms) = shot(&mut renderer, &steep);
+        steep_frame.push(frame_ms);
+        steep_forward.push(forward_ms);
+    }
+    println!(
+        "steep_detail_triplanar_cost planar frame_ms {:.3} forward_ms {:.3}",
+        median_ms(&mut planar_frame),
+        median_ms(&mut planar_forward)
+    );
+    println!(
+        "steep_detail_triplanar_cost triplanar frame_ms {:.3} forward_ms {:.3}",
+        median_ms(&mut steep_frame),
+        median_ms(&mut steep_forward)
+    );
 }
 
 #[test]

@@ -307,9 +307,11 @@ under the rows) and is one undo entry; `editor.undo` restores the sequence bytes
   the emitter's velocity is its binding's position-track slope on the sequence clock (else its motion over the
   tick while playing), the listener's the editor camera's motion over the tick; a scrub hears no motion. A
   spatial section with occlusion asks the runtime provider's question, how many solid colliders stand between
-  the listener and the emitter, against the edit world's colliders (the preview mirrors them into a physics world
-  of its own, rebuilt when a collider or its pose changes), and plays quieter and muffled by the occlusion
-  tuning, like the runtime voice.
+  the listener and the emitter, against the edit world's colliders. The preview mirrors them into a physics world
+  of its own and builds that world once. A later apply that finds the same colliders steps nothing. Adding,
+  removing or moving one collider updates that mirror body and leaves the others. A forward tick smooths the
+  occlusion amount; a seek or a same-time re-apply takes the ray amount at once. The voice plays quieter and
+  muffled by the occlusion tuning, like the runtime voice.
 - **Video sections in the preview (ADR-8940, ADR-7847).** A video section targeting a bound entity's video player
   shows the picture of the section's source time on that entity (decoded frame-exact with `regia_media`'s seek);
   the section's own audio is muted. The picture lives in the entity's playback session, never in its authored
@@ -322,8 +324,13 @@ under the rows) and is one undo entry; `editor.undo` restores the sequence bytes
   over the perspective viewport with the section's fit (letterbox, fill or stretch; the highest layer wins); the
   mesh section's picture goes into the bound mesh's albedo or emissive slot, and the mesh gets its own material
   back when the section ends and on Stop (the renderer component is never saved, so a save sees no video
-  material). A **UI image** section is listed with `target_not_previewed` and a `message`: it shows in the running
-  game's UI, which the edit world does not draw (preview it with Play).
+  material). A **UI image** section uses the same stage session. The preview copies the published picture onto
+  the bound node's `UiImage`, `UiVideo` and `UiVideoShown` (and queues it when the edit world has a shared UI
+  renderer). A seek shows the new frame without opening the session again. Pause holds that frame. Removing
+  one section puts only that node's image and video components back. The other section's session stays
+  open. Stop does the same for every UI section.
+  An unbound UI name is `unbound`. A level save does not see the preview picture: the node's authored image
+  is put back for the save, and the session stays open.
 - **Restore on stop (ADR-7726)**: the sequence's `restore_on_stop` (`.seq.ron` v5, ADR-2948). With it on, a
   player of the sequence that stops (or lets go at its end, or is despawned) puts back the value each keyed
   property had before the player first wrote it; with it off the last sampled values stay. Each change is one
@@ -399,17 +406,18 @@ under the rows) and is one undo entry; `editor.undo` restores the sequence bytes
     by varispeed), a stretch error (`stretch_empty: ...`, `stretch_too_long: ...`) or the mixer's message.
   - `videos: [{ path, track, video, target, entity, source_time, frame, pts_ns, publishes, error, message }]`: the
     video sections under the playhead; `frame` and `pts_ns` are the index and presentation time (nanoseconds) of
-    the picture the session holds for `source_time`; `publishes` (fullscreen and mesh sections) is the frame
-    publisher's count of pictures published for the section so far. `error` is `null`, `unbound`,
-    `target_not_previewed` (a UI image target; `message` says why), `no_mesh` (a mesh section's binding has no
-    mesh renderer), `no_project`, `target_gone` or a `regia_media` error code (such as `source_not_found` or
-    `decode_failed`).
+    the picture the session holds for `source_time`; `publishes` (fullscreen, mesh and UI image sections) is the
+    frame publisher's count of pictures published for the section so far. `error` is `null`, `unbound`,
+    `no_mesh` (a mesh section's binding has no mesh renderer), `no_project`, `target_gone` or a `regia_media`
+    error code (such as `source_not_found` or `decode_failed`). `message` is `null`.
   - `voices: { started, stopped }`: the preview voices started and stopped this editor session (counters).
   - `video_opens`: how many times the preview opened a video section's source this editor session (a counter;
     a save, autosave, asset-watch pass or Play does not add to it).
-  - `media: { stretches: { rendered, inline, pending }, occlusion_mirror_builds }`: the preview's stretch cache
-    counters (stretches rendered, of those rendered on the apply, and rendering now) and how many times it built
-    its occlusion mirror of the edit world's colliders (counters for tests and soaks).
+  - `media: { stretches: { rendered, inline, pending }, occlusion_mirror_builds, occlusion_mirror_patched }`:
+    the preview's stretch cache counters (stretches rendered, of those rendered on the apply, and rendering now),
+    how many times it built its occlusion mirror of the edit world's colliders, and how many mirror bodies the
+    last apply wrote, spawned or despawned (`0` when the collider snapshot did not change). Counters for tests
+    and soaks.
   - `path` in both lists is the section's index path in the sequence (sub-sequence entries first).
 
 - `editor.seq_restore_on_stop { value, player? }` (needs `edit_scene`): sets **Restore on stop** to `value` as one
@@ -431,9 +439,9 @@ under the rows) and is one undo entry; `editor.undo` restores the sequence bytes
 From Rust: `regia_framework::sequencer::edit::tracks::{starter_track, apply_track_edit, apply_marker_edit,
 key_property, set_key, remove_binding, new_sequence}` and `regia_editor::seq_tracks`.
 
-Not done: a Content Browser entry for new sequences (no create-kind registry in this base); UI image video
-targets in the preview (they show with Play); the rows and the preview's fullscreen overlay were driven by tests
-through their functions, not with egui input, and nobody has judged them on a screen yet.
+Not done: a Content Browser entry for new sequences (no create-kind registry in this base); the rows and the
+preview's fullscreen overlay were driven by tests through their functions, not with egui input, and nobody has
+judged them on a screen yet.
 
 ## Track list, lock, mute, solo and event keys (ADR-8105)
 
@@ -530,11 +538,16 @@ button, an agent call) is one undo entry.
 
 ### Sequencer timeline agent methods
 
-- `editor.seq_timeline_state { player? }` (read) returns `{ player, time, duration, fps, timecode, frame,
+- `editor.seq_timeline_state { player?, from?, to? }` (read) returns `{ player, time, duration, fps, timecode, frame,
   transport: { playing, rate, loop, range, display, follow }, snap, ripple, ripple_drop, scale_stretch, rows: [{ track, name, kind, keys,
   sections: [{ index, start, end, label }] }], selection: [{ track, name, index, time } | { track, name, index,
   end, time }], clipboard, markers: [{ name, time, payload }], cuts: { host, cuts, shots: [{ name, start,
-  duration, fade_in, fade_out }] } | null }`.
+  duration, fade_in, fade_out }] } | null }`. With `from` or `to` (seconds; one alone leaves the other end open) it
+  returns that window only: the keys, markers, cuts and selected marks from `from` to `to`, and the sections and shots
+  that reach into it, whole. Every row stays, also one with nothing in the window. The answer then has
+  `window: { from, to }` (`null` for an open end), and each row has `key_count` (all its keys) and `key_indexes` (the
+  index of each returned key in the track, which is what `editor.seq_keys` takes). Sections and shots carry their
+  `index` in the whole sequence. `from` after `to` is `invalid_params` (ADR-16904).
 - `editor.seq_keys { op, keys?, player?, ... }` (needs `edit_scene`): `keys` is `[{ track, index }]` (a track index
   or name) or a section ref `[{ track, index, end: "start" | "end" }]`; the default selection holds both kinds.
   `op: "select"` with `mode?` (`replace`, `add`, `toggle`) or `range: [from, to]` and `tracks?` (a box over those
@@ -758,7 +771,7 @@ cannot find or decode draws no waveform.
 |---|---|---|
 | `editor.seq_drop` | `entity` (an Outliner entity id) **or** `prefab` (a `.prefab.ron`/`.variant.ron` path); `time` (default: the playhead); `player` | `{binding, created, spawnable, time, track, keys:[{track, property, time, created}]}` |
 | `editor.seq_track_filter` | `text`, `kinds` (kind names), `selected_only`, `keyed_only`, `clear` (resets first); `player`. Omitted fields keep their value. | `{filter:{text, kinds, selected_only, keyed_only}, shown, total, tracks:[{track, name, kind}]}` |
-| `editor.seq_waveform` | `track` (name or index, default the panel's track), `section` (default 0), `max_columns` (1 to 4096, default 256); `player` | `{sound, cached, duration, sample_rate, levels, pixels_per_second, columns, truncated, peaks:[[min, max]]}` (one pair per column at the timeline's zoom, from the section start) |
+| `editor.seq_waveform` | `track` (name or index, default the panel's track), `section` (default 0), `max_columns` (1 to 4096, default 256), `allow_error` (default false: a sound that cannot be decoded is the error `seq_waveform_no_sound`; true returns `{status: "failed", settled, error}`); `player` | `{sound, cached, duration, sample_rate, levels, pixels_per_second, columns, truncated, peaks:[[min, max]]}` (one pair per column at the timeline's zoom, from the section start) |
 
 The filter's kind names are `transform`, `float`, `vec3`, `bool`, `clip`,
 `audio`, `spatial_audio`, `sub`, `video` and `event`. A vec3 track on a

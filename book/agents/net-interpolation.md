@@ -55,7 +55,8 @@ jitter is working as intended; predicted entities (spec 73) and the server's own
   along the shorter arc; scale linear. `NetVelocity` on the proxy is the interpolated velocity (animation input).
 - Components registered with `app.interpolate::<C>(lerp)` (or `register_interpolated::<C>(world, lerp)`; `C` must be
   replicated) are blended with `lerp(a, b, t)` every frame. They emit no `NetChanged` notices under interpolation.
-- Every other replicated component of a proxy is a **step** component: a received value is held (`NetStepQueue`) and
+- Every other replicated component of a proxy is a **step** component: a received value is held (`NetStepQueue`, at
+  most 4,096 values per proxy; past that the oldest is shown early) and
   applied when `interp_tick` reaches its tick, so a crouch flag or a movement mode changes with the pose, not with
   the packet. Its `NetChanged` notice fires at that moment (from `net_interpolate`, readable by `Update` systems).
   Removals of a component apply on receipt.

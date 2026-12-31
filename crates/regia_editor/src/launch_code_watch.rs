@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use notify::Watcher as _;
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_asset::hot_reload::ProjectWatcher;
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
@@ -328,7 +329,7 @@ fn is_content_event(kind: &notify::EventKind) -> bool {
 
 /// `notify` watcher wrapped in a mutex around the receiver so [`LaunchCodeWatch`] is `Send + Sync`.
 struct CodeSourceWatcher {
-    _watcher: notify::RecommendedWatcher,
+    _watcher: ProjectWatcher,
     rx: Mutex<Receiver<Result<notify::Event, notify::Error>>>,
     /// The project root with symlinks resolved, when that differs from the path as given.
     canonical_root: Option<PathBuf>,
@@ -337,8 +338,8 @@ struct CodeSourceWatcher {
 impl CodeSourceWatcher {
     fn open(root: &Path) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher = notify::RecommendedWatcher::new(tx, notify::Config::default())
-            .map_err(|error| error.to_string())?;
+        let mut watcher =
+            ProjectWatcher::new(tx, notify::Config::default()).map_err(|error| error.to_string())?;
         watcher
             .watch(root, notify::RecursiveMode::Recursive)
             .map_err(|error| error.to_string())?;
@@ -352,7 +353,7 @@ impl CodeSourceWatcher {
 
     #[cfg(test)]
     fn from_parts(
-        watcher: notify::RecommendedWatcher,
+        watcher: ProjectWatcher,
         rx: Receiver<Result<notify::Event, notify::Error>>,
         canonical_root: Option<PathBuf>,
     ) -> Self {
@@ -1038,7 +1039,7 @@ mod tests {
         std::sync::mpsc::Sender<Result<notify::Event, notify::Error>>,
     ) {
         let (unused_tx, _unused_rx) = std::sync::mpsc::channel();
-        let os = notify::RecommendedWatcher::new(unused_tx, notify::Config::default()).expect("watcher");
+        let os = ProjectWatcher::new(unused_tx, notify::Config::default()).expect("watcher");
         let (tx, rx) = std::sync::mpsc::channel();
         (CodeSourceWatcher::from_parts(os, rx, canonical_root), tx)
     }

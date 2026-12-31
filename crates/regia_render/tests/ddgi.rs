@@ -6,6 +6,9 @@
 //! this test asks ≤ 1 %). Open ground under an empty sky must read the sky's
 //! own irradiance (the probes integrate the sky, nothing more), and a held camera must not
 //! flicker once the probes converged.
+//!
+//! Every renderer keeps the authored probe cadence (`set_probe_updates_per_frame(Some(0))`, ADR-16455). By
+//! default an Apple GPU traces only part of the probes each frame, and these checks need all of them.
 
 use regia_core::glam::Mat4;
 use regia_render::{
@@ -194,6 +197,7 @@ fn a_sealed_room_under_the_sun_stays_dark_inside() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     // Outside: the sunlit ground beside the room.
     let outside = scene([10.0, 2.5, 10.0], [6.0, 0.0, 6.0], sealed_room(), vec![grey(0.6)]);
     let out_px = converge(&mut renderer, &device, &outside, 40);
@@ -251,6 +255,7 @@ fn open_ground_reads_the_sky_and_a_sunlit_trench_wall_lights_the_floor() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     let probes = linear_luma(&converge(&mut renderer, &device, &open, 40), 40, 60, 120, 92);
     let mut flat = FrameRenderer::new();
     flat.set_ddgi_enabled(Some(false));
@@ -280,6 +285,7 @@ fn open_ground_reads_the_sky_and_a_sunlit_trench_wall_lights_the_floor() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     let lit = linear_luma(&converge(&mut renderer, &device, &walled, 40), 60, 60, 100, 92);
     let mut flat = FrameRenderer::new();
     flat.set_ddgi_enabled(Some(false));
@@ -349,6 +355,7 @@ fn converged_probes_do_not_flicker_and_a_round_trip_returns_the_same_light() {
         ..test_settings()
     });
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     let home = trench_scene(0.0);
     let mut last = Vec::new();
     for _ in 0..60 {
@@ -419,6 +426,7 @@ fn a_kilometre_ground_mesh_is_not_traced_but_a_block_on_it_is() {
             ..test_settings()
         });
         renderer.set_ddgi_enabled(Some(true));
+        renderer.set_probe_updates_per_frame(Some(0));
         converge(&mut renderer, &device, &lab, 1);
         assert_eq!(
             renderer.ddgi_pending_bakes(),
@@ -459,6 +467,7 @@ fn a_kilometre_plate_is_traced_and_the_probes_over_it_stay_active() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 12);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -523,6 +532,7 @@ fn a_probe_over_a_flat_ground_quad_sees_it() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 12);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -597,6 +607,7 @@ fn a_probe_ray_past_its_cascades_reach_still_finds_the_ground() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(settings);
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 12);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -693,6 +704,7 @@ fn door_room_floor(device: &RenderDevice, view_bias: f32, visibility_blend: bool
         ..test_settings()
     });
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     linear_luma(&converge(&mut renderer, device, &lab, 60), 40, 50, 120, 90)
 }
 
@@ -738,6 +750,7 @@ fn a_new_probe_traces_every_frame_for_its_first_sixteen_updates() {
         ..test_settings()
     });
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     let mut updates = |frames: u32| {
         converge(&mut renderer, &device, &lab, frames);
         let rb = renderer
@@ -800,6 +813,7 @@ fn the_lookup_blends_the_probes_in_a_lightness_space() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 96);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -899,6 +913,7 @@ fn a_probe_near_a_floor_is_pushed_straight_off_it() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 24);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -964,6 +979,7 @@ fn a_probe_before_a_wall_holds_the_light_at_the_wall() {
         ..test_settings()
     });
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 96);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -1031,6 +1047,7 @@ fn a_rough_dielectric_carries_more_light_down_a_tunnel_than_its_albedo_alone() {
         let mut renderer = FrameRenderer::new();
         renderer.set_ddgi_settings(test_settings());
         renderer.set_ddgi_enabled(Some(true));
+        renderer.set_probe_updates_per_frame(Some(0));
         converge(&mut renderer, &device, &lab, 96);
         let rb = renderer
             .ddgi_read_back(&device)
@@ -1114,6 +1131,7 @@ fn a_slit_lets_in_the_light_of_its_own_width() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 160);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -1195,6 +1213,7 @@ fn a_crease_beside_a_sunlit_wall_holds_more_light_than_the_wall_before_it() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     let pixels = converge(&mut renderer, &device, &lab, 128);
     dump("crease_corner", &pixels);
     let rb = renderer
@@ -1271,6 +1290,7 @@ fn a_crease_across_the_cell_holds_half_of_the_sunlit_wall_beside_it() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 128);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -1325,6 +1345,7 @@ fn the_row_above_a_floor_leaves_the_walls_crease_to_the_row_standing_on_it() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 128);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -1396,6 +1417,7 @@ fn a_small_emitter_lights_the_probes_and_stays_inside_a_sealed_room() {
             ..test_settings()
         });
         renderer.set_ddgi_enabled(Some(true));
+        renderer.set_probe_updates_per_frame(Some(0));
         // The probes alone: no area lights fitted to the lamp (`emissive_lights`).
         let mut q = quality();
         q.emissive_lights = 0;
@@ -1550,6 +1572,7 @@ fn a_full_brick_pool_evicts_the_stale_mesh_and_an_opt_out_allocates_none() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(settings);
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     let a = bar(0.10);
     let b = bar(0.11);
     let key_a = a.object_key(0).expect("mesh a");
@@ -1607,6 +1630,7 @@ fn a_probe_in_the_core_of_a_solid_block_is_buried() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 6);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -1681,6 +1705,7 @@ fn a_floor_on_a_probe_plane_takes_the_probes_light_on_the_first_frame() {
         ..test_settings()
     });
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     render_one(&mut renderer, &device, &lab);
     let rb = renderer
         .ddgi_read_back(&device)
@@ -1820,6 +1845,7 @@ fn a_wall_behind_a_probe_takes_a_windows_light_as_the_wall_sees_the_window() {
     let mut renderer = FrameRenderer::new();
     renderer.set_ddgi_settings(test_settings());
     renderer.set_ddgi_enabled(Some(true));
+    renderer.set_probe_updates_per_frame(Some(0));
     converge(&mut renderer, &device, &lab, 160);
     // The probe's +z lobe at the probe (2, 2) and at the back wall behind it (3, 2), and its -z lobe (0, 0), summed
     // over four read-backs 16 frames apart: only a few of a probe's 64 rays pass the window on each update.

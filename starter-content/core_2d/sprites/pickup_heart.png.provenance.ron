@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/pickup_heart.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 402,
+        params_hash: "b3:4aae5424d78f53ce71cdd93ad55fa92fe18464a76e78e756509f665d40343536",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:6d5e5ab4ce915d4e8f90f32ba79dc1dc2b9b1352dcc2b585f9ba10e464c3f4f4",
+)

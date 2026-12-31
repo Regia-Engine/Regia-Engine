@@ -32,6 +32,8 @@ use regia_physics::{
 use regia_scene::prelude::Name;
 use serde_json::{Value, json};
 
+use crate::file_swap::FileSwap;
+
 /// The longest layer name the editor accepts.
 pub const MAX_LAYER_NAME: usize = 64;
 
@@ -301,7 +303,12 @@ pub fn layer_uses(root: &Path) -> LayerUses {
     let mut out = LayerUses::new();
     let mut stack = vec![root.join("assets")];
     let mut scenes: Vec<PathBuf> = Vec::new();
+    // A folder linked into its own subtree, or linked twice, is read once.
+    let mut read = std::collections::HashSet::new();
     while let Some(dir) = stack.pop() {
+        if !read.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -559,9 +566,7 @@ pub fn apply_edits(
 /// it writes `after`, reverting writes `before` (or removes the file when there was none).
 #[derive(Debug, Clone)]
 pub struct PhysicsMatrixEdit {
-    path: PathBuf,
-    before: Option<String>,
-    after: Option<String>,
+    file: FileSwap,
     count: usize,
     /// The ids of the layers the batch removed (checked against the open level when the entry is
     /// pushed, [`push_matrix_undo`]).
@@ -569,23 +574,29 @@ pub struct PhysicsMatrixEdit {
 }
 
 impl PhysicsMatrixEdit {
-    fn write(&self, text: Option<&String>) {
-        let result = match text {
-            Some(text) => crate::level_io::write_atomic(&self.path, text.as_bytes()),
-            None => std::fs::remove_file(&self.path).map_err(|e| e.to_string()),
-        };
-        if let Err(e) = result {
-            tracing::warn!(target: "regia_editor", "{}: {e}", self.path.display());
+    /// Puts one side of the edit in the file; one that changed on disk since is left alone.
+    fn step(&mut self, undo: bool) {
+        if let Err(e) = self.file.step(undo) {
+            tracing::warn!(target: "regia_editor", "physics layers: {e}");
         }
     }
 }
 
 impl crate::command::EditorCommand for PhysicsMatrixEdit {
+    fn prepare_apply(&mut self, _world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.file.prepare(false)
+    }
+    fn prepare_revert(&mut self, _world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.file.prepare(true)
+    }
+    fn unprepare(&mut self) {
+        self.file.cancel();
+    }
     fn apply(&mut self, _world: &mut World) {
-        self.write(self.after.as_ref());
+        self.step(false);
     }
     fn revert(&mut self, _world: &mut World) {
-        self.write(self.before.as_ref());
+        self.step(true);
     }
     fn merge(&mut self, _next: &dyn crate::command::EditorCommand) -> bool {
         false
@@ -649,7 +660,9 @@ pub fn edit_matrix_with(
         .map(|l| l.id)
         .collect();
     let path = config_path(root);
-    let before = std::fs::read_to_string(&path).ok();
+    let before = crate::atomic_write::DiskBase::read(&path)
+        .map_err(|e| refuse("physics_config_write", e))?
+        .bytes;
     let text = next
         .to_ron()
         .map_err(|e| refuse("physics_config_write", e.to_string()))?;
@@ -660,9 +673,7 @@ pub fn edit_matrix_with(
     Ok((
         next,
         Some(PhysicsMatrixEdit {
-            path,
-            before,
-            after: Some(text),
+            file: FileSwap::new(&path, before, Some(text.into_bytes())),
             count: edits.len(),
             removed,
         }),
@@ -673,7 +684,7 @@ pub fn edit_matrix_with(
 /// removed a layer an entity of the open level still names (the Project Settings panel checks the
 /// saved files only) is rolled back instead: the file gets its old text and a `layer_in_use`
 /// warning is logged.
-pub fn push_matrix_undo(world: &mut World, command: PhysicsMatrixEdit) {
+pub fn push_matrix_undo(world: &mut World, mut command: PhysicsMatrixEdit) {
     if !command.removed.is_empty() {
         let live = live_layer_uses(world);
         if let Some((id, named)) = command
@@ -681,7 +692,7 @@ pub fn push_matrix_undo(world: &mut World, command: PhysicsMatrixEdit) {
             .iter()
             .find_map(|id| live.get(id).filter(|u| !u.is_empty()).map(|u| (*id, u)))
         {
-            command.write(command.before.as_ref());
+            command.step(true);
             tracing::warn!(
                 target: "regia_editor",
                 "layer_in_use: layer id {id} is still named by {} entity(ies) of the open level (first {}); the removal was undone",
@@ -720,7 +731,7 @@ pub fn matrix_json(file: &LayerFile, exists: bool) -> Value {
 #[derive(Clone, Debug, Default)]
 struct MatrixDraft {
     new_layer: String,
-    toast: String,
+    last_load_error: Option<String>,
 }
 
 /// Draws the physics layer matrix (`config/physics.ron`) in the Project Settings panel: the
@@ -729,13 +740,32 @@ struct MatrixDraft {
 /// [`push_matrix_undo`] rolls a removal back when the open level names it). Each change writes the
 /// file at once and leaves its undo entry in `undo` for the shell to push.
 pub fn matrix_section(ui: &mut egui::Ui, root: &Path, undo: &mut Vec<PhysicsMatrixEdit>) {
+    let mut ignored = Vec::new();
+    matrix_section_with_notifications(ui, root, undo, &mut ignored);
+}
+
+/// [`matrix_section`], routing load and form errors into `notifications` for the shared
+/// notification center instead of drawing inline error labels.
+pub fn matrix_section_with_notifications(
+    ui: &mut egui::Ui,
+    root: &Path,
+    undo: &mut Vec<PhysicsMatrixEdit>,
+    notifications: &mut Vec<(crate::notifications::NotificationLevel, String)>,
+) {
     let id = ui.make_persistent_id("physics_matrix_draft");
     let mut draft: MatrixDraft = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-    let tokens = crate::theme::ui_tokens(ui.ctx());
     let (file, exists) = match load_matrix(root) {
-        Ok(loaded) => loaded,
+        Ok(loaded) => {
+            draft.last_load_error = None;
+            loaded
+        }
         Err(err) => {
-            ui.colored_label(tokens.error, err.to_string());
+            let msg = err.to_string();
+            if draft.last_load_error.as_deref() != Some(msg.as_str()) {
+                draft.last_load_error = Some(msg.clone());
+                notifications.push((crate::notifications::NotificationLevel::Error, msg));
+            }
+            ui.data_mut(|d| d.insert_temp(id, draft));
             return;
         }
     };
@@ -837,11 +867,11 @@ pub fn matrix_section(ui: &mut egui::Ui, root: &Path, undo: &mut Vec<PhysicsMatr
         ui.horizontal(|ui| {
             ui.label(format!("{}: {}", layer.id, layer.name));
             if ui
-                .small_button(tr!(
+                .add(crate::controls::floor_button(ui, tr!(
                     "ed-physics-matrix-remove",
                     "Remove { $last }",
                     last = layer.name.as_str()
-                ))
+                )))
                 .on_hover_text(tr!(
                     "ed-physics-matrix-remove-this-layer-the-others",
                     "Remove this layer; the others keep their ids. Refused while a collider in the project names it"
@@ -855,7 +885,7 @@ pub fn matrix_section(ui: &mut egui::Ui, root: &Path, undo: &mut Vec<PhysicsMatr
         });
     }
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(&mut draft.new_layer);
+        ui.add(crate::controls::floor_text_line(ui, &mut draft.new_layer));
         if ui
             .button(tr!("ed-physics-matrix-add-layer", "Add layer"))
             .clicked()
@@ -868,17 +898,15 @@ pub fn matrix_section(ui: &mut egui::Ui, root: &Path, undo: &mut Vec<PhysicsMatr
     if !edits.is_empty() {
         match edit_matrix(root, &edits) {
             Ok((_, command)) => {
-                draft.toast.clear();
                 if edits.iter().any(|e| matches!(e, MatrixEdit::AddLayer { .. })) {
                     draft.new_layer.clear();
                 }
                 undo.extend(command);
             }
-            Err(err) => draft.toast = err.to_string(),
+            Err(err) => {
+                notifications.push((crate::notifications::NotificationLevel::Error, err.to_string()));
+            }
         }
-    }
-    if !draft.toast.is_empty() {
-        ui.colored_label(tokens.error, &draft.toast);
     }
     ui.data_mut(|d| d.insert_temp(id, draft));
 }
@@ -1378,5 +1406,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Undo and redo of a matrix edit refuse when `config/physics.ron` changed on disk since the
+    /// step wrote it (deleted included): the file is left alone and the step stays.
+    #[test]
+    fn undo_and_redo_never_overwrite_a_config_changed_on_disk() {
+        use crate::command::{redo_world, undo_world};
+        let root = regia_test_utils::unique_temp_dir("physics-matrix-undo-changed");
+        let path = config_path(&root);
+        let mut world = World::new();
+        world.insert_resource(crate::command::UndoStack::new());
+        let add = |name: &str| [MatrixEdit::AddLayer { name: name.into() }];
+        let (_, command) = edit_matrix(&root, &add("props")).expect("edit");
+        push_matrix_undo(&mut world, command.expect("an undo step"));
+        let ours = std::fs::read(&path).expect("written");
+
+        // The step created the file: its undo would delete it.
+        std::fs::write(&path, "// from elsewhere").expect("outside change");
+        assert!(!undo_world(&mut world), "the file changed on disk");
+        assert_eq!(std::fs::read(&path).expect("file"), b"// from elsewhere");
+        std::fs::write(&path, &ours).expect("back as it was");
+
+        let (_, command) = edit_matrix(&root, &add("debris")).expect("second edit");
+        push_matrix_undo(&mut world, command.expect("an undo step"));
+        let second = std::fs::read(&path).expect("written");
+        std::fs::remove_file(&path).expect("outside delete");
+        assert!(!undo_world(&mut world), "the file is gone");
+        assert!(!path.exists());
+        std::fs::write(&path, &second).expect("back as it was");
+        assert!(undo_world(&mut world));
+        assert_eq!(std::fs::read(&path).expect("file"), ours);
+        assert!(undo_world(&mut world));
+        assert!(!path.exists(), "the step removes the file it created");
+
+        std::fs::write(&path, "// from elsewhere").expect("outside create");
+        assert!(!redo_world(&mut world), "a file appeared");
+        assert_eq!(std::fs::read(&path).expect("file"), b"// from elsewhere");
+        std::fs::remove_file(&path).expect("gone again");
+        assert!(redo_world(&mut world));
+        assert_eq!(std::fs::read(&path).expect("file"), ours);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The scan of the project's saved scenes ends when a folder links back to one above it, reads
+    /// each scene once, and still reads the scenes of a linked folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_layer_scan_ends_on_a_folder_that_links_to_its_parent() {
+        let root = regia_test_utils::unique_temp_dir("physics-matrix-link-loop");
+        let shared = root.join("shared");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(assets.join("a/b")).expect("dirs");
+        std::fs::create_dir_all(&shared).expect("dirs");
+        let scene = format!(
+            r#"SceneFile(format_version: {}, entities: [(guid: "5a00000a-0000-4000-8000-00000000000a", components: {{ "regia_physics::components::Collider": (layer: (index: 3)) }})], resources: {{}})"#,
+            regia_scene::format::SCENE_FORMAT_VERSION
+        );
+        std::fs::write(assets.join("a/one.level.ron"), &scene).expect("scene");
+        std::fs::write(shared.join("two.level.ron"), &scene).expect("scene");
+        for (target, link) in [
+            (assets.clone(), assets.join("a/up")),
+            (assets.clone(), assets.join("a/b/up")),
+            (assets.join("a"), assets.join("a/b/again")),
+            (shared.clone(), assets.join("linked")),
+        ] {
+            std::os::unix::fs::symlink(target, link).expect("link");
+        }
+        let uses = layer_uses(&root);
+        let mut files: Vec<&str> = uses[&3].iter().map(|u| u.file.as_str()).collect();
+        files.sort_unstable();
+        assert_eq!(files, ["assets/a/one.level.ron", "assets/linked/two.level.ron"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

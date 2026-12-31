@@ -491,7 +491,7 @@ pub fn extended_sections(ui: &mut egui::Ui, state: &mut ProjectSettingsState, ro
     ui.horizontal(|ui| {
         ui.label(tr!("ed-project-settings-ext-organization", "Organization:"));
         let mut org = state.project_string("organization");
-        if ui.text_edit_singleline(&mut org).changed() {
+        if ui.add(crate::controls::floor_text_line(ui, &mut org)).changed() {
             state.set_project_string("organization", &org);
         }
     });
@@ -593,13 +593,23 @@ pub fn extended_sections(ui: &mut egui::Ui, state: &mut ProjectSettingsState, ro
     egui::CollapsingHeader::new(tr!("ed-project-settings-ext-ui-scale", "UI scale"))
         .id_salt("project_settings_ui_scale")
         .show(ui, |ui| ui_scale_section(ui, root, &mut state.input_undo));
+    egui::CollapsingHeader::new(tr!("ed-project-settings-ext-2d-game2d", "2D (game2d)"))
+        .id_salt("project_settings_game2d")
+        .show(ui, |ui| {
+            crate::project2d_panel::section(ui, root, &mut state.game2d)
+        });
     egui::CollapsingHeader::new(tr!(
         "ed-project-settings-ext-physics-layers-config-physics-ron",
         "Physics layers (config/physics.ron)"
     ))
     .id_salt("project_settings_physics_layers")
     .show(ui, |ui| {
-        crate::physics_matrix::matrix_section(ui, root, &mut state.physics_undo)
+        crate::physics_matrix::matrix_section_with_notifications(
+            ui,
+            root,
+            &mut state.physics_undo,
+            &mut state.physics_notifications,
+        )
     });
     egui::CollapsingHeader::new(tr!(
         "ed-project-settings-ext-render-layers-config-render-layers-ron",
@@ -750,7 +760,10 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
                 ui.horizontal(|ui| {
                     ui.label(format!("{name} ({kind})"));
                     if ui
-                        .small_button(tr!("ed-project-settings-ext-remove", "Remove"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-project-settings-ext-remove", "Remove"),
+                        ))
                         .clicked()
                     {
                         edits.push(InputEdit::RemoveAction { name: name.clone() });
@@ -801,7 +814,10 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
                         ui.horizontal(|ui| {
                             ui.weak(format!("{action} ← {input}"));
                             if ui
-                                .small_button(tr!("ed-project-settings-ext-remove", "Remove"))
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-project-settings-ext-remove", "Remove"),
+                                ))
                                 .clicked()
                             {
                                 edits.push(InputEdit::RemoveBinding {
@@ -825,16 +841,19 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
                             {
                                 let text = draft.sync_box(key, now);
                                 ui.add(
-                                    egui::TextEdit::singleline(text)
+                                    crate::controls::floor_singleline(ui, text)
                                         .hint_text(hint)
                                         .desired_width(200.0)
                                         .font(egui::TextStyle::Monospace),
                                 );
                             }
                             if ui
-                                .small_button(tr!(
-                                    "ed-project-settings-ext-set-modifiers-and-triggers",
-                                    "Set modifiers and triggers"
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!(
+                                        "ed-project-settings-ext-set-modifiers-and-triggers",
+                                        "Set modifiers and triggers"
+                                    ),
                                 ))
                                 .clicked()
                             {
@@ -877,7 +896,7 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
     }
     ui.horizontal(|ui| {
         ui.label(tr!("ed-project-settings-ext-add-action", "Add action:"));
-        ui.add(egui::TextEdit::singleline(&mut draft.action).desired_width(120.0));
+        ui.add(crate::controls::floor_singleline(ui, &mut draft.action).desired_width(120.0));
         egui::ComboBox::from_id_salt("project_settings_input_kind")
             .selected_text(ACTION_KINDS[draft.kind.min(ACTION_KINDS.len() - 1)])
             .show_ui(ui, |ui| {
@@ -895,17 +914,17 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
     ui.horizontal(|ui| {
         ui.label(tr!("ed-project-settings-ext-add-binding", "Add binding:"));
         ui.add(
-            egui::TextEdit::singleline(&mut draft.context)
+            crate::controls::floor_singleline(ui, &mut draft.context)
                 .hint_text(tr!("ed-project-settings-ext-gameplay", "Gameplay"))
                 .desired_width(90.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut draft.bind_action)
+            crate::controls::floor_singleline(ui, &mut draft.bind_action)
                 .hint_text(tr!("ed-project-settings-ext-action", "action"))
                 .desired_width(90.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut draft.input)
+            crate::controls::floor_singleline(ui, &mut draft.input)
                 .hint_text(tr!("ed-project-settings-ext-key-space", "Key(\"Space\")"))
                 .desired_width(160.0),
         );
@@ -1464,7 +1483,7 @@ impl InputConfigEdit {
     fn write(&self, text: &Option<String>) {
         let result = match text {
             Some(text) => crate::level_io::write_atomic(&self.path, text.as_bytes()),
-            None => std::fs::remove_file(&self.path).map_err(|e| e.to_string()),
+            None => crate::atomic_write::remove_file(&self.path).map_err(|e| e.to_string()),
         };
         if let Err(e) = result {
             tracing::warn!(target: "regia_editor", "{}: {e}", self.path.display());
@@ -1789,6 +1808,10 @@ fn project_settings_get(world: &mut World, _params: &Value) -> Result<Value, Rpc
 
 /// `editor.project_settings_set { project?, platforms?, save? }`.
 fn project_settings_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let save = params.get("save").and_then(Value::as_bool).unwrap_or(true);
+    if save {
+        crate::guarded_save::precheck(world).map_err(crate::guarded_save::SaveError::rpc)?;
+    }
     let root = project_root(world)?;
     let mut state = ProjectSettingsState::default();
     state
@@ -1922,15 +1945,16 @@ fn project_settings_set(world: &mut World, params: &Value) -> Result<Value, RpcE
             "nothing was written; fix the values and call again",
         ));
     }
-    let save = params.get("save").and_then(Value::as_bool).unwrap_or(true);
     if save && state.is_dirty() {
         let path = regia_core::brand::project_manifest(&root)
             .unwrap_or_else(|| root.join(regia_core::brand::MANIFEST_FILE));
         let before = std::fs::read_to_string(&path)
             .map_err(|e| bad("project_settings_read", e.to_string(), "nothing was written"))?;
-        state
-            .save(&root)
-            .map_err(|e| bad("project_settings_invalid", e, "nothing was written"))?;
+        state.save_for(&root, world.get_resource()).map_err(|e| {
+            crate::guarded_save::rpc_failure(world, e, |reason| {
+                bad("project_settings_invalid", reason, "nothing was written")
+            })
+        })?;
         let after = std::fs::read_to_string(&path)
             .map_err(|e| bad("project_settings_read", e.to_string(), "manifest was saved"))?;
         if before != after {
@@ -1948,6 +1972,13 @@ fn project_settings_set(world: &mut World, params: &Value) -> Result<Value, RpcE
     }
     let mut out = settings_json(&state, &root);
     out["saved"] = json!(save);
+    if save {
+        out["revision"] = json!(
+            world
+                .get_resource::<crate::guarded_save::ProjectSession>()
+                .map(|session| session.revision())
+        );
+    }
     Ok(out)
 }
 
@@ -2027,7 +2058,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Write Regia.toml (default true); false only validates and returns the result.",
                     },
                 ],
-                result: "the editor.project_settings_get result plus saved",
+                result: "the editor.project_settings_get result plus saved, and revision for a save",
                 mutating: true,
                 permission: Permission::EditScene,
             },

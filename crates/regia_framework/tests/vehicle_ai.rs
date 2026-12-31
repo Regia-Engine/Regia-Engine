@@ -205,6 +205,19 @@ fn two_runs_give_identical_trajectories() {
     assert_eq!(first.5, second.5);
 }
 
+/// The ground and the car are inserted in the first step of a new world. The wheel rays of that step
+/// must already hit the ground, or the car starts with one step of free fall.
+#[test]
+fn every_wheel_finds_the_ground_in_the_first_step_of_a_new_world() {
+    let mut app = app(false);
+    let e = car(&mut app, Vec3::ZERO, Vec3::X);
+    app.update();
+    let controller = app.world().get::<VehicleController>(e).expect("controller");
+    let physics = app.world().resource::<PhysicsWorld>();
+    let state = controller.vehicle.state(physics).expect("state");
+    assert_eq!(state.grounded_wheels, 4, "{state:?}");
+}
+
 /// The trajectory pin (ADR-3117). It moves whenever the vehicle physics, the driver or the schedule
 /// changes; re-pin it with the value this test prints, and say why in the commit.
 #[test]
@@ -212,15 +225,16 @@ fn vehicle_ai_trajectory_pin() {
     let (hash, .., steps) = lap();
     println!("vehicle_ai trajectory pin: hash {hash:#018x}, {steps} steps");
     let backend = PhysicsWorld::default().backend_info().name;
-    // Pinned on x86_64 Linux: 1898 steps. The track and the
-    // car are built with the platform's `sin`/`cos`/`atan2` and run through the default (per
-    // instruction set, ADR-5176) physics build, so the hash is one value per platform: macOS on
-    // Apple silicon has its own value, also 1898 steps (ADR-5550, ADR-5860).
+    // Pinned on x86_64: 1897 steps. The wheel rays see bodies inserted in the same step, also in a
+    // new world (ADR-15736), so the car drives from its first step instead of falling freely for one
+    // step first. The track and the car are built with the platform's `sin`/`cos`/`atan2` and run
+    // through the default (per instruction set, ADR-5176) physics build, so the hash is one value per
+    // platform: macOS on Apple silicon has its own value, also 1897 steps (ADR-5550, ADR-5860).
     let pin = match backend {
         "phys_v2" => {
-            assert_eq!(steps, 1898, "phys_v2 lap step count moved");
+            assert_eq!(steps, 1897, "phys_v2 lap step count moved");
             if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                Some(0x1afa_45b3_d3fc_5c65)
+                Some(0xfdd3_e317_74ea_180a)
             } else {
                 None
             }
@@ -257,7 +271,6 @@ fn a_follower_keeps_its_gap_when_the_leader_brakes_at_its_limit() {
             .get::<VehicleController>(e)
             .and_then(|c| c.vehicle.chassis_collider())
             .expect("collider")
-            .to_handle()
     };
     let (a, b) = (collider(&app, leader), collider(&app, follower));
     let min_gap = VehicleDriverParams::default().min_gap;
@@ -280,11 +293,7 @@ fn a_follower_keeps_its_gap_when_the_leader_brakes_at_its_limit() {
         }
         app.update();
         let physics = app.world().resource::<PhysicsWorld>();
-        if physics
-            .narrow_phase
-            .contact_pairs_with(a)
-            .any(|p| (p.collider1 == b || p.collider2 == b) && p.has_any_active_contact())
-        {
+        if physics.has_active_contact(a, b) {
             contacts += 1;
         }
         if let Some(gap) = driver(&app, follower).status().gap {
@@ -490,8 +499,7 @@ fn a_driver_without_a_chassis_reports_it() {
         .get::<VehicleController>(gone)
         .expect("controller")
         .vehicle
-        .chassis()
-        .to_handle();
+        .chassis();
     app.world_mut()
         .resource_mut::<PhysicsWorld>()
         .remove_body(chassis);
@@ -546,7 +554,6 @@ fn four_cars_loop_the_oval_without_touching() {
                 .get::<VehicleController>(e)
                 .and_then(|c| c.vehicle.chassis_collider())
                 .expect("collider")
-                .to_handle()
         })
         .collect();
     let mut contacts = 0;
@@ -555,11 +562,7 @@ fn four_cars_loop_the_oval_without_touching() {
         let physics = app.world().resource::<PhysicsWorld>();
         for (i, &a) in colliders.iter().enumerate() {
             for &b in &colliders[i + 1..] {
-                if physics
-                    .narrow_phase
-                    .contact_pairs_with(a)
-                    .any(|p| (p.collider1 == b || p.collider2 == b) && p.has_any_active_contact())
-                {
+                if physics.has_active_contact(a, b) {
                     contacts += 1;
                 }
             }

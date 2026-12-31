@@ -1103,7 +1103,7 @@ fn the_late_depth_bit_follows_the_windows_opt_in() {
     }
     let mut settings = RenderSettings::default();
     QualityTier::Low.apply_for_gpu_with(&mut settings, Some(&gtx_1080), &windows);
-    let admitted = cfg!(any(target_os = "linux", target_os = "windows"));
+    let admitted = cfg!(any(target_os = "linux", windows));
     let budget = settings.profile.terrain_budget;
     assert_eq!(
         (budget.virtual_texture, budget.vt_late_depth),
@@ -1765,4 +1765,116 @@ fn of_settings_masks_sun_shadow_trace_from_metal_rt_defaults() {
             );
         }
     }
+}
+
+#[test]
+fn medium_and_above_use_the_screen_skin_path() {
+    use crate::subsurface::SkinScatterPath;
+    for tier in [QualityTier::Medium, QualityTier::High, QualityTier::Ultra] {
+        assert_eq!(tier.skin_scatter(), SkinScatterPath::Screen, "{tier:?}");
+    }
+    for tier in [
+        QualityTier::MobileLow,
+        QualityTier::MobileHigh,
+        QualityTier::Deck,
+        QualityTier::VeryLow,
+        QualityTier::Low,
+    ] {
+        assert_eq!(tier.skin_scatter(), SkinScatterPath::PreIntegrated, "{tier:?}");
+    }
+}
+
+#[test]
+fn radeon_610m_and_low_ram_integrated_gpus_detect_as_very_low() {
+    let table = table();
+    let mut r610m = AdapterProfile::named("AMD Radeon(TM) 610M", AMD, Some(3153));
+    r610m.class = DeviceClass::Integrated;
+    r610m.device = 0x1506;
+    let d = detect(&r610m, &table);
+    assert_eq!(d.tier, QualityTier::VeryLow, "{}", d.reason);
+    assert_eq!(d.rule, "amd_radeon_610m");
+
+    // Even when a Windows driver reports only the generic name and device id 0, an integrated GPU
+    // on a <= 8 GiB system (such as a 5.9 GB laptop) starts on VeryLow.
+    let mut generic_low_ram = AdapterProfile::named("AMD Radeon(TM) Graphics", AMD, Some(3153));
+    generic_low_ram.class = DeviceClass::Integrated;
+    generic_low_ram.total_ram_mib = Some(5877);
+    let d = detect(&generic_low_ram, &table);
+    assert_eq!(d.tier, QualityTier::VeryLow, "{}", d.reason);
+    assert!(
+        d.caps.iter().any(|c| c.contains("5877 MiB shared RAM")),
+        "{:?}",
+        d.caps
+    );
+
+    // A 16 GB generic AMD integrated GPU stays on Low.
+    let mut generic_16g = generic_low_ram.clone();
+    generic_16g.total_ram_mib = Some(16_384);
+    assert_eq!(detect(&generic_16g, &table).tier, QualityTier::Low);
+
+    // Even if a Windows Vulkan driver reports DeviceClass::Other or AMD APU vendor 0x1022
+    // for "AMD Radeon(TM) Graphics", it must still classify cleanly (never "unknown GPU").
+    let mut other_class = AdapterProfile::named("AMD Radeon(TM) Graphics", 0x1022, Some(3153));
+    other_class.class = DeviceClass::Other;
+    other_class.total_ram_mib = Some(5877);
+    let d_other = detect(&other_class, &table);
+    assert_eq!(d_other.rule, "amd_radeon_graphics_generic", "{}", d_other.reason);
+    assert_eq!(d_other.tier, QualityTier::VeryLow, "{}", d_other.reason);
+    assert!(
+        !d_other.reason.to_lowercase().contains("unknown gpu"),
+        "must never fall back to unknown GPU: {}",
+        d_other.reason
+    );
+}
+
+#[test]
+fn startup_adapter_classification_lowers_default_settings_before_first_frame() {
+    let mut r610m = AdapterProfile::named("AMD Radeon(TM) 610M", AMD, Some(3153));
+    r610m.class = DeviceClass::Integrated;
+    r610m.device = 0x1506;
+    r610m.total_ram_mib = Some(5877);
+
+    // No RenderSettings yet (game without SettingsPlugin): inserts classified VeryLow settings.
+    let mut world = regia_app::prelude::World::new();
+    let classified = classify_and_apply_startup_tier(&mut world, &r610m);
+    assert!(classified.applied);
+    assert_eq!(classified.outcome, "applied_default");
+    assert_eq!(classified.detection.tier, QualityTier::VeryLow);
+    assert_eq!(
+        QualityTier::of_settings(world.resource::<RenderSettings>()),
+        Some(QualityTier::VeryLow)
+    );
+    assert_eq!(
+        world
+            .get_resource::<StartupAdapterClassification>()
+            .map(|c| c.detection.tier),
+        Some(QualityTier::VeryLow)
+    );
+
+    // Host-customized RenderSettings stays untouched.
+    let mut custom_world = regia_app::prelude::World::new();
+    custom_world.insert_resource(RenderSettings::from_profile(RenderProfilePreset::DesktopUltra));
+    let custom = classify_and_apply_startup_tier(&mut custom_world, &r610m);
+    assert!(!custom.applied);
+    assert_eq!(custom.outcome, "host_customized");
+    assert_eq!(
+        QualityTier::of_settings(custom_world.resource::<RenderSettings>()),
+        Some(QualityTier::Ultra)
+    );
+
+    // Explicitly disabled auto-tier records classification without touching RenderSettings.
+    let mut disabled_world = regia_app::prelude::World::new();
+    disabled_world.insert_resource(StartupAutoTier { enabled: false });
+    let disabled = classify_and_apply_startup_tier(&mut disabled_world, &r610m);
+    assert!(!disabled.applied);
+    assert_eq!(disabled.outcome, "disabled");
+    assert!(disabled_world.get_resource::<RenderSettings>().is_none());
+}
+
+#[test]
+fn a_probe_length_that_is_not_a_number_is_the_default_length() {
+    let total = |config: &ProbeConfig| config.warmup + config.measure;
+    let default = total(&ProbeConfig::default());
+    assert_eq!(total(&ProbeConfig::with_seconds(f32::NAN)), default);
+    assert_eq!(total(&ProbeConfig::with_seconds(f32::INFINITY)).as_secs(), 30);
 }

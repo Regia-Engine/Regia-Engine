@@ -193,7 +193,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_buffer(&self, buffer: Box<dyn DynBuffer>) {
-        unsafe { D::destroy_buffer(self, buffer.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::BuffersTextures, buffer, |buffer| {
+            unsafe { D::destroy_buffer(self, buffer.unbox()) };
+        });
     }
     unsafe fn add_raw_buffer(&self, buffer: &dyn DynBuffer) {
         let buffer = buffer.expect_downcast_ref();
@@ -236,7 +238,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_texture(&self, texture: Box<dyn DynTexture>) {
-        unsafe { D::destroy_texture(self, texture.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::BuffersTextures, texture, |texture| {
+            unsafe { D::destroy_texture(self, texture.unbox()) };
+        });
     }
 
     unsafe fn add_raw_texture(&self, texture: &dyn DynTexture) {
@@ -258,7 +262,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_texture_view(&self, view: Box<dyn DynTextureView>) {
-        unsafe { D::destroy_texture_view(self, view.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::BuffersTextures, view, |view| {
+            unsafe { D::destroy_texture_view(self, view.unbox()) };
+        });
     }
 
     unsafe fn create_sampler(
@@ -273,7 +279,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_sampler(&self, sampler: Box<dyn DynSampler>) {
-        unsafe { D::destroy_sampler(self, sampler.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::BuffersTextures, sampler, |sampler| {
+            unsafe { D::destroy_sampler(self, sampler.unbox()) };
+        });
     }
 
     unsafe fn create_command_encoder(
@@ -300,7 +308,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_bind_group_layout(&self, bg_layout: Box<dyn DynBindGroupLayout>) {
-        unsafe { D::destroy_bind_group_layout(self, bg_layout.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::Pipelines, bg_layout, |bg_layout| {
+            unsafe { D::destroy_bind_group_layout(self, bg_layout.unbox()) };
+        });
     }
 
     unsafe fn create_pipeline_layout(
@@ -327,7 +337,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_pipeline_layout(&self, pipeline_layout: Box<dyn DynPipelineLayout>) {
-        unsafe { D::destroy_pipeline_layout(self, pipeline_layout.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::Pipelines, pipeline_layout, |pipeline_layout| {
+            unsafe { D::destroy_pipeline_layout(self, pipeline_layout.unbox()) };
+        });
     }
 
     unsafe fn create_bind_group(
@@ -382,7 +394,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_bind_group(&self, group: Box<dyn DynBindGroup>) {
-        unsafe { D::destroy_bind_group(self, group.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::Pipelines, group, |group| {
+            unsafe { D::destroy_bind_group(self, group.unbox()) };
+        });
     }
 
     unsafe fn create_shader_module(
@@ -399,7 +413,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_shader_module(&self, module: Box<dyn DynShaderModule>) {
-        unsafe { D::destroy_shader_module(self, module.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::Pipelines, module, |module| {
+            unsafe { D::destroy_shader_module(self, module.unbox()) };
+        });
     }
 
     unsafe fn create_render_pipeline(
@@ -446,7 +462,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_render_pipeline(&self, pipeline: Box<dyn DynRenderPipeline>) {
-        unsafe { D::destroy_render_pipeline(self, pipeline.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::Pipelines, pipeline, |pipeline| {
+            unsafe { D::destroy_render_pipeline(self, pipeline.unbox()) };
+        });
     }
 
     unsafe fn create_compute_pipeline(
@@ -472,7 +490,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_compute_pipeline(&self, pipeline: Box<dyn DynComputePipeline>) {
-        unsafe { D::destroy_compute_pipeline(self, pipeline.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::Pipelines, pipeline, |pipeline| {
+            unsafe { D::destroy_compute_pipeline(self, pipeline.unbox()) };
+        });
     }
 
     unsafe fn create_ray_tracing_pipeline(
@@ -513,9 +533,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_ray_tracing_pipeline(&self, pipeline: Box<dyn DynRayTracingPipeline>) {
-        unsafe {
+        crate::regia_exit::release(crate::regia_exit::Stage::Pipelines, pipeline, |pipeline| unsafe {
             D::destroy_ray_tracing_pipeline(self, pipeline.unbox());
-        };
+        });
     }
     unsafe fn get_raytracing_pipeline_group_data(
         &self,
@@ -540,7 +560,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_pipeline_cache(&self, pipeline_cache: Box<dyn DynPipelineCache>) {
-        unsafe { D::destroy_pipeline_cache(self, pipeline_cache.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::Pipelines, pipeline_cache, |pipeline_cache| {
+            unsafe { D::destroy_pipeline_cache(self, pipeline_cache.unbox()) };
+        });
     }
 
     unsafe fn create_query_set(
@@ -551,7 +573,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_query_set(&self, query_set: Box<dyn DynQuerySet>) {
-        unsafe { D::destroy_query_set(self, query_set.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::BuffersTextures, query_set, |query_set| {
+            unsafe { D::destroy_query_set(self, query_set.unbox()) };
+        });
     }
 
     unsafe fn create_fence(&self) -> Result<Box<dyn DynFence>, DeviceError> {
@@ -559,7 +583,9 @@ impl<D: Device + DynResource> DynDevice for D {
     }
 
     unsafe fn destroy_fence(&self, fence: Box<dyn DynFence>) {
-        unsafe { D::destroy_fence(self, fence.unbox()) };
+        crate::regia_exit::release(crate::regia_exit::Stage::DeviceQueue, fence, |fence| {
+            unsafe { D::destroy_fence(self, fence.unbox()) };
+        });
     }
 
     unsafe fn get_fence_value(&self, fence: &dyn DynFence) -> Result<FenceValue, DeviceError> {
@@ -622,7 +648,13 @@ impl<D: Device + DynResource> DynDevice for D {
         &self,
         acceleration_structure: Box<dyn DynAccelerationStructure>,
     ) {
-        unsafe { D::destroy_acceleration_structure(self, acceleration_structure.unbox()) }
+        crate::regia_exit::release(
+            crate::regia_exit::Stage::BuffersTextures,
+            acceleration_structure,
+            |acceleration_structure| {
+                unsafe { D::destroy_acceleration_structure(self, acceleration_structure.unbox()) };
+            },
+        );
     }
 
     fn tlas_instance_to_bytes(&self, instance: TlasInstance) -> Vec<u8> {

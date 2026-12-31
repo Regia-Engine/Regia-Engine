@@ -12,17 +12,21 @@
 //! | Schedule | System | Purpose |
 //! |---|---|---|
 //! | `FixedUpdate` (in `PhysicsStep`, after the velocity sync, before the step) | [`map_aircraft_input`] → [`apply_aircraft_assist`] → `drive_aircraft` | Input, assist, loads |
+//! | `FixedUpdate` (after `drive_aircraft`, before the step) | `drive_shell_bodies` | Loads of every `AeroShellBody` |
 //! | `FixedUpdate` (after `StreamSet::Rebase`) | `shift_aircraft_origin` | Gear contacts follow a rebase |
 //!
-//! Without the plugin nothing about the physics schedule changes, so other features' determinism
+//! [`AeroShellPlugin`] is the shell part alone, for apps with shell bodies and no aircraft.
+//!
+//! Without the plugins nothing about the physics schedule changes, so other features' determinism
 //! pins do not move. See `book/agents/aircraft.md`.
 
 use regia_app::prelude::*;
 use regia_physics::PhysicsWorld;
+use regia_physics::aero::shell::ShellCache;
+use regia_physics::aero::shell_body::{AeroShapes, AeroShellState, drive_shell_bodies};
 use regia_physics::aero::{
     AeroEnvironment, AircraftController, AircraftInput, ControlAugment, drive_aircraft, shift_aircraft_origin,
 };
-use regia_physics::convert::from_rapier_pose;
 use regia_physics::{PhysicsStep, step_physics, sync_velocity_and_forces};
 use tracing::debug_span;
 
@@ -159,13 +163,8 @@ pub fn apply_aircraft_assist(
     for (mut controller, assist) in &mut assisted {
         let augment = match assist {
             Some(assist) => physics
-                .bodies
-                .get(controller.aircraft.chassis().to_handle())
-                .map(|body| {
-                    let (_, rotation) = from_rapier_pose(body.position());
-                    let angvel = regia_physics::convert::from_rapier_vec3(body.angvel());
-                    assist.augment(rotation.inverse() * angvel)
-                })
+                .body_snapshot(controller.aircraft.chassis())
+                .map(|body| assist.augment(body.rotation.inverse() * body.angular_velocity))
                 .unwrap_or_default(),
             None => ControlAugment::default(),
         };
@@ -181,6 +180,9 @@ pub struct AircraftPlugin;
 
 impl Plugin for AircraftPlugin {
     fn build(&self, app: &mut App) {
+        if !app.has_plugin(std::any::type_name::<AeroShellPlugin>()) {
+            app.add_plugins(AeroShellPlugin);
+        }
         app.init_resource::<AeroEnvironment>()
             .register_type::<AircraftInput>()
             .add_message::<regia_scene::streaming::OriginShifted>()
@@ -189,6 +191,7 @@ impl Plugin for AircraftPlugin {
                 (map_aircraft_input, apply_aircraft_assist, drive_aircraft)
                     .chain()
                     .after(sync_velocity_and_forces)
+                    .before(drive_shell_bodies)
                     .before(step_physics)
                     .in_set(PhysicsStep),
             )
@@ -202,6 +205,34 @@ impl Plugin for AircraftPlugin {
         // ADR-2396). Hard-fail like the physics plugins: the fallback sorts by entity ids that
         // parallel spawns reserve in thread-timing order, which diverges between replays.
         must_track_spawn_order::<AircraftController>(app.world_mut());
+    }
+}
+
+/// Bodies that fly from their own shape: an entity with a dynamic body and an
+/// [`AeroShellBody`](regia_physics::aero::shell_body::AeroShellBody) gets the loads of its colliders, or of
+/// a shape named in [`AeroShapes`], in every fixed step. [`AircraftPlugin`] adds it. Add it after
+/// `PhysicsPlugin`.
+pub struct AeroShellPlugin;
+
+impl Plugin for AeroShellPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<AeroEnvironment>()
+            .init_resource::<AeroShapes>()
+            .init_resource::<ShellCache>()
+            .init_resource::<regia_physics::aero::fluid::FluidStepInput>()
+            .add_systems(
+                FixedUpdate,
+                drive_shell_bodies
+                    .after(sync_velocity_and_forces)
+                    .before(step_physics)
+                    .in_set(PhysicsStep),
+            );
+        #[cfg(feature = "client")]
+        if !app.has_plugin(std::any::type_name::<crate::fluid_water::FluidWaterPlugin>()) {
+            app.add_plugins(crate::fluid_water::FluidWaterPlugin);
+        }
+        // Bodies are driven in the order they arrived, like aircraft.
+        must_track_spawn_order::<AeroShellState>(app.world_mut());
     }
 }
 
@@ -253,6 +284,128 @@ mod tests {
         app.add_plugins((MinimalPlugins, regia_physics::PhysicsPlugin, AircraftPlugin));
         app.update();
         assert!(app.world().contains_resource::<AeroEnvironment>());
+    }
+
+    fn shell_app(aircraft_plugin: bool) -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, regia_physics::PhysicsPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f64(1.0 / 60.0),
+            ));
+        if aircraft_plugin {
+            app.add_plugins(AircraftPlugin);
+        } else {
+            app.add_plugins(AeroShellPlugin);
+        }
+        app
+    }
+
+    fn falling_plate(app: &mut App, shell: bool) -> Entity {
+        use regia_physics::{Collider, ColliderShape, RigidBody, Velocity};
+        let x = if shell { 0.0 } else { 20.0 };
+        let mut plate = app.world_mut().spawn((
+            regia_scene::Transform::from_translation(Vec3::new(x, 900.0, 0.0)),
+            RigidBody::dynamic(),
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::new(1.0, 0.05, 1.0),
+                },
+                ..Collider::default()
+            },
+            Velocity::default(),
+        ));
+        if shell {
+            plate.insert(regia_physics::aero::shell_body::AeroShellBody::default());
+        }
+        plate.id()
+    }
+
+    fn fall_speed(app: &App, entity: Entity) -> f32 {
+        app.world()
+            .get::<regia_physics::Velocity>(entity)
+            .expect("velocity")
+            .linear
+            .y
+    }
+
+    /// The air holds a plate back, with [`AeroShellPlugin`] alone and through [`AircraftPlugin`].
+    #[test]
+    fn a_shell_body_falls_slower_than_a_plain_one() {
+        for aircraft_plugin in [false, true] {
+            let mut app = shell_app(aircraft_plugin);
+            let (plate, plain) = (falling_plate(&mut app, true), falling_plate(&mut app, false));
+            for _ in 0..180 {
+                app.update();
+            }
+            let (held, free) = (fall_speed(&app, plate), fall_speed(&app, plain));
+            assert!(free < -28.0, "{free}");
+            assert!(held < 0.0 && held > 0.9 * free, "{held} against {free}");
+        }
+    }
+
+    /// An [`ExternalForce`](regia_physics::ExternalForce) that comes, changes and goes leaves the air loads
+    /// in place, and taking the shell off leaves the force.
+    #[test]
+    fn a_shell_body_keeps_its_external_force_apart() {
+        use regia_physics::ExternalForce;
+        use regia_physics::aero::shell_body::AeroShellBody;
+        let mut app = shell_app(false);
+        let (plate, plain) = (falling_plate(&mut app, true), falling_plate(&mut app, false));
+        // 400 kg each: at the default density a plate weighs 0.4 kg, the push takes it to the speed limit
+        // and the air's explicit force is unstable at this step.
+        for body in [plate, plain] {
+            app.world_mut()
+                .get_mut::<regia_physics::Collider>(body)
+                .expect("collider")
+                .density = 1000.0;
+        }
+        let run = |app: &mut App, steps: usize| {
+            for _ in 0..steps {
+                app.update();
+            }
+        };
+        run(&mut app, 2);
+        for push in [3000.0, 1000.0] {
+            for body in [plate, plain] {
+                app.world_mut().entity_mut(body).insert(ExternalForce {
+                    force: Vec3::new(push, 0.0, 0.0),
+                    torque: Vec3::ZERO,
+                });
+            }
+            run(&mut app, 30);
+        }
+        let sideways = |app: &App, body: Entity| {
+            app.world()
+                .get::<regia_physics::Velocity>(body)
+                .expect("velocity")
+                .linear
+                .x
+        };
+        let (held, free) = (sideways(&app, plate), sideways(&app, plain));
+        assert!(held > 0.5 * free && held <= free * 1.001, "{held} against {free}");
+        for body in [plate, plain] {
+            app.world_mut().entity_mut(body).remove::<ExternalForce>();
+        }
+        run(&mut app, 1);
+        app.world_mut().entity_mut(plate).remove::<AeroShellBody>();
+        run(&mut app, 2);
+        // Without a force or a shell, only gravity is left on either body.
+        let before = (
+            fall_speed(&app, plate),
+            sideways(&app, plate),
+            fall_speed(&app, plain),
+        );
+        run(&mut app, 30);
+        let after = (
+            fall_speed(&app, plate),
+            sideways(&app, plate),
+            fall_speed(&app, plain),
+        );
+        assert!((after.1 - before.1).abs() < 1.0e-4, "{before:?} then {after:?}");
+        assert!(
+            ((after.0 - before.0) - (after.2 - before.2)).abs() < 1.0e-2,
+            "{before:?} then {after:?}"
+        );
     }
 
     /// The aero feed sorts aircraft by spawn arrival (ADR-1347); tracking that silently stayed

@@ -29,7 +29,6 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
@@ -500,7 +499,7 @@ fn owner_of(_dir: &Path) -> Option<String> {
 /// same compiler.
 fn host_rust_version() -> Result<String> {
     let (out, _) = process::output(
-        Command::new("rustc").arg("--version"),
+        regia_core::program::command("rustc").arg("--version"),
         "Install Rust from https://rustup.rs",
     )?;
     out.split_whitespace()
@@ -511,7 +510,7 @@ fn host_rust_version() -> Result<String> {
 
 /// Whether the tool has `image` locally (`<tool> image inspect`; never pulls).
 pub fn image_present(tool: ContainerTool, image: &str) -> bool {
-    Command::new(tool.program())
+    regia_core::program::command_at(tool.program())
         .args(["image", "inspect", image])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -545,6 +544,28 @@ pub fn validate(request: &ContainerRequest<'_>) -> Result<(), ContainerError> {
         check_image_pinned(image)?;
     }
     Ok(())
+}
+
+/// `dir` as an absolute path: podman and docker read a relative `--volume` source as a volume's
+/// name. `..` is resolved as cargo resolves it in a path dependency, without following links, so
+/// the mount is where the manifests look; an absolute path stays as given.
+fn absolute_mount(dir: &Path) -> PathBuf {
+    let Ok(joined) = std::path::absolute(dir) else {
+        return dir.to_path_buf();
+    };
+    if dir.is_absolute() {
+        return dir.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// The host side of a container build: what the host cargo call would have been.
@@ -627,7 +648,7 @@ pub fn build(
     let plan = ContainerPlan {
         image,
         workspace: workspace.to_path_buf(),
-        extra_mounts: request.mounts.to_vec(),
+        extra_mounts: request.mounts.iter().map(|dir| absolute_mount(dir)).collect(),
         cargo_args: container_cargo_args(host_args),
         env: build_env(
             profile,
@@ -648,7 +669,7 @@ pub fn build(
         profile.glibc()
     );
     process::run(
-        Command::new(tool.program()).args(plan.run_args()),
+        regia_core::program::command_at(tool.program()).args(plan.run_args()),
         "install podman or docker",
     )
     .map_err(|err| ContainerError::new(CONTAINER_BUILD_FAILED, format!("{err:#}")))?;
@@ -675,7 +696,7 @@ fn build_toolchain_image(
         "container: building the toolchain image {image} from {} (rustc {rust}; pulls the base once)",
         profile.spec().base_image
     );
-    let mut cmd = Command::new(tool.program());
+    let mut cmd = regia_core::program::command_at(tool.program());
     cmd.arg("build")
         .arg("--tag")
         .arg(image)
@@ -712,6 +733,81 @@ mod tests {
             user: (tool == ContainerTool::Docker).then(|| "1000:1000".to_string()),
             dirs,
         }
+    }
+
+    /// `--container-mount ../engine`: podman and docker read a relative `--volume` as a volume name,
+    /// so the mount is passed as an absolute path; an absolute one stays as given (a link's target
+    /// is not where the manifests look).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relative_container_mount_becomes_an_absolute_bind_mount() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "REGIA_TEST_CONTAINER_MOUNT_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let mounts = [PathBuf::from("../engine"), root.join("link")];
+            let image = format!("registry.example/build@sha256:{}", "a".repeat(64));
+            let request = ContainerRequest {
+                profile: ContainerProfile::Debian12,
+                image: Some(&image),
+                mounts: &mounts,
+            };
+            let call = HostCall {
+                workspace: root.join("game"),
+                target_dir: root.join("game/target"),
+                args: vec!["build".into()],
+                identity: Vec::new(),
+                profile_dir: "debug",
+                bin: "game".into(),
+            };
+            build(&request, call, |tool| tool == "podman").expect_err("the fake podman fails");
+            return;
+        }
+        let root = regia_test_utils::unique_temp_dir("container_mounts")
+            .canonicalize()
+            .expect("root");
+        for dir in ["bin", "game", "engine"] {
+            std::fs::create_dir_all(root.join(dir)).expect("dir");
+        }
+        std::os::unix::fs::symlink(root.join("engine"), root.join("link")).expect("link");
+        std::fs::write(root.join("game/Cargo.lock"), "version = 4\n").expect("lock");
+        let podman = root.join("bin/podman");
+        std::fs::write(
+            &podman,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}/args'\nexit 1\n",
+                root.display()
+            ),
+        )
+        .expect("podman");
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let out = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args([
+                "--exact",
+                "commands::package_container::tests::a_relative_container_mount_becomes_an_absolute_bind_mount",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env_remove("REGIA_CONTAINER_TOOL")
+            .env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display()))
+            .current_dir(root.join("game"))
+            .output()
+            .expect("child");
+        let args = std::fs::read_to_string(root.join("args")).unwrap_or_default();
+        assert!(
+            out.status.success() && !args.is_empty(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for dir in ["engine", "link"] {
+            let dir = root.join(dir).display().to_string();
+            assert!(
+                args.lines().any(|a| a == format!("{dir}:{dir}:ro")),
+                "{dir}: {args}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// C-26 acceptance: each profile builds against its glibc floor from a digest-pinned image, with
@@ -794,17 +890,37 @@ mod tests {
                 "{line}"
             );
             assert!(line.contains("--volume /work/engine:/work/engine:ro"), "{line}");
+            let volume_vals: Vec<&str> = args
+                .windows(2)
+                .filter(|w| w[0] == "--volume")
+                .map(|w| w[1].as_str())
+                .collect();
             assert!(
-                line.contains(&format!("--volume {0}:{0}:rw", target.display())),
+                volume_vals.iter().any(|spec| {
+                    spec.strip_suffix(":rw")
+                        .and_then(|pair| pair.split_once(':'))
+                        .is_some_and(|(h, c)| Path::new(h) == target && Path::new(c) == target)
+                }),
                 "{line}"
             );
             assert!(line.contains("--workdir /work/game"), "{line}");
+            let env_vals: Vec<&str> = args
+                .windows(2)
+                .filter(|w| w[0] == "--env")
+                .map(|w| w[1].as_str())
+                .collect();
             assert!(
-                line.contains(&format!("--env CARGO_TARGET_DIR={}", target.display())),
+                env_vals.iter().any(|e| {
+                    e.strip_prefix("CARGO_TARGET_DIR=")
+                        .is_some_and(|p| Path::new(p) == target)
+                }),
                 "{line}"
             );
             assert!(
-                line.contains(&format!("--env CARGO_HOME={}", cargo_home.display())),
+                env_vals.iter().any(|e| {
+                    e.strip_prefix("CARGO_HOME=")
+                        .is_some_and(|p| Path::new(p) == cargo_home)
+                }),
                 "{line}"
             );
             assert!(line.contains("--env CARGO_BUILD_JOBS=8"), "{line}");

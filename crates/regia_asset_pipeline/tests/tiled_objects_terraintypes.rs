@@ -221,6 +221,7 @@ fn paint_block(set: &regia_2d::autotile::AutoTileSet) -> Vec<u32> {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         }],
         layers: vec![MapLayer::Tiles(TileLayer {
             name: "g".into(),

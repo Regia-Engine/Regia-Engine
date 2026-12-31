@@ -33,6 +33,8 @@ pub mod autosave;
 pub mod bake_panel;
 pub mod bake_runner;
 pub mod budget;
+pub mod clean_capture;
+mod cli_agent;
 pub mod code_reload;
 pub mod command;
 pub mod command_palette;
@@ -44,6 +46,7 @@ pub mod engine;
 // Extensions: dynamic libraries behind the ABI stamp, editor registries, the panel (specs/57).
 pub mod extension;
 mod file_dialog;
+mod file_swap;
 pub mod gltf_hierarchy;
 pub mod handles;
 pub mod hierarchy_dnd;
@@ -54,6 +57,10 @@ pub mod kit;
 pub mod kit_view;
 pub mod layers_panel;
 pub mod level_io;
+
+#[cfg(test)]
+mod save_loss_tests;
+
 pub mod lightmap_panel;
 pub mod log_panel;
 pub mod lua_inspector;
@@ -124,6 +131,7 @@ pub mod thumbnails;
 pub mod treemap;
 pub mod ui_capture;
 pub mod ui_roles;
+pub mod ui_routes;
 pub mod undo_agent;
 pub mod viewport;
 pub mod viewport_agent;
@@ -185,11 +193,18 @@ pub mod diagnostics_panel;
 pub mod editor_keymap;
 pub mod editor_layout;
 pub mod editor_prefs;
+mod layout_state;
 /// Prefab variants: create, register and edit `.variant.ron` files (ADR-2323).
 pub mod prefab_variant_edit;
 pub mod prefs_panel;
+/// Ranked causes in the Profiler window (ADR-16416).
+pub mod profiler_advise_list;
 /// The Profiler panel: flame view, GPU passes, capture files (ADR-2323).
 pub mod profiler_panel;
+/// The `[game2d]` table of the project manifest: agent methods, the `is_2d` query (spec 86 § 15).
+pub mod project2d;
+/// Project Settings ▸ 2D: the `[game2d]` editor section (spec 86 § 15.2).
+pub mod project2d_panel;
 pub mod project_settings_ext;
 pub mod trace_timeline;
 
@@ -359,6 +374,8 @@ pub mod export_glb;
 pub mod collider_handles;
 pub mod log_links;
 pub mod surface_tools;
+// Settle props under physics and push overlapping props apart (book/agents/viewport-tools.md).
+pub mod placement_settle;
 pub mod world_settings;
 // UI components in the designer: make component, instance parameters, palette (spec 111, ADR-3147).
 pub mod ui_designer_component;
@@ -423,6 +440,8 @@ pub mod creators;
 // The physics layer matrix editor: config/physics.ron in Project Settings and
 // `editor.physics_layers_get` / `editor.physics_layers_edit` (ADR-7233).
 pub mod physics_matrix;
+// Pictures outside the project, decoded on a background thread (sample previews, recent projects; ADR-16857).
+pub mod picture_loader;
 // Play-in-editor modes and robustness (specs/19 § 1, § 4, § 7; ADR-7205; `book/agents/pie-modes.md`):
 // game panics with a backtrace, "keep simulation changes", the `EditorOnly` save filter.
 pub mod editor_jobs;
@@ -445,6 +464,10 @@ pub mod vehicle_tuning_plots;
 // The editor's view state per project: File ▸ Recent and per level the camera, bookmarks and
 // Outliner locks in `.regia/editor_view.ron` (ADR-7275, book/agents/viewport-tools.md).
 pub mod view_state;
+
+pub mod view_scroll;
+// Open documents for agents (`editor.documents`, ADR-16904).
+pub mod open_documents;
 // Large-project scaling (ADR-7306): per-panel draw times for soak scripts (`editor.panel_timings`,
 // book/agents/editor-panel-timings.md).
 pub mod panel_timings;
@@ -505,6 +528,8 @@ pub mod about;
 pub mod project_icon;
 // Launch standalone and Launch on Android device (`editor.launch`, `specs/19` § 4, ADR-8980).
 pub mod launch;
+// Run grants for the games the editor starts.
+mod launch_grant;
 // Android device screen mirroring with tap forwarding (P-299, ADR-7836).
 pub mod device_mirror;
 // The navigation preview: Show ▸ Build navigation preview, `editor.nav_preview` (ADR-7593).
@@ -529,6 +554,8 @@ pub mod capture_helper;
 pub mod asset_open;
 // Sequence ▸ Render movie…, a cancellable editor job running `render.out_job` in process (ADR-7726).
 pub mod render_out_job;
+// The path-shot host: `--headless --render-job FILE`, and the extraction render-out jobs read (ADR-16650).
+pub mod path_shot;
 // Terrain ▸ New terrain and `editor.terrain_create`: create, cook and name a terrain (ADR-7727).
 pub mod terrain_create;
 // The smart-object definition editor (`.smartobject.ron` forms, `editor.smart_object_def_*`, ADR-7736).
@@ -608,6 +635,8 @@ pub mod user_formats;
 pub mod bulk_edit_panel;
 // OS file drops onto the editor (spec addendum § 8.7, ADR-7788).
 pub mod os_drop;
+// The chrome follows the OS contrast, text size and reduced motion (ADR-16831).
+pub mod os_accessibility;
 // Window ▸ Asset Jobs (spec addendum § 8.9, ADR-7788).
 pub mod asset_jobs_panel;
 // Export with dependencies and Import package (spec addendum § 8.9, ADR-7788).
@@ -686,6 +715,8 @@ pub mod activity_panel;
 pub mod review_notes;
 // Floated panels as OS windows; single-window mode (ADR-7821).
 pub mod os_windows;
+// Hidden windows are not painted; what the editor does while its main window is hidden (ADR-16811).
+pub mod window_visibility;
 // Level variants: File ▸ New level variant…, diff saves, override marks, Revert to base (ADR-7823).
 pub mod level_variant;
 // The Terrain panel's non-destructive edit layers (P-236, ADR-7825).
@@ -704,11 +735,14 @@ pub mod collab;
 pub mod agent_panel;
 /// Hosted agent session lifecycle and protocol.
 pub mod agent_sessions;
+/// Preview of a staged proposal: the calls run in an aborted transaction (ADR-16409).
+pub mod agent_staged_preview;
 // The project browser's per-project tags, thumbnails and search, and the New level dialog's
 // templates (`editor.recent_projects`, `editor.recent_projects_edit`, `editor.new_level`,
 // `editor.level_templates`; ADR-7856, `book/agents/project-browser.md`).
 pub mod level_templates;
 pub mod recent_meta;
+pub mod recording;
 // The samples browser: Help ▸ Samples… and `editor.samples`. (A `///` here would join the
 // module's own docs and resolve their links in this scope: rustdoc -D warnings.)
 pub mod samples_browser;
@@ -728,6 +762,8 @@ pub mod audio_lint_agent;
 pub mod clip_lint_agent;
 /// Read-only source-lint policy and rule catalog (ADR-8248).
 pub mod content_lint_agent;
+/// Kit check of a drop folder over the agent protocol: `kit.check`.
+pub mod kit_check_agent;
 /// The starter content pack's verify and list methods (ADR-12508).
 pub mod starter_agent;
 
@@ -775,6 +811,8 @@ pub mod tool_windows;
 // Terrain ▸ Import source (ADR-8541): count-source preview, staged off-thread import, guarded apply,
 // cancel and reimport.
 pub mod terrain_source_import;
+// Terrain ▸ Erosion (ADR-16079): water carving and slope settling as a cancellable job, with its maps.
+pub mod terrain_erosion_job;
 // Terrain ▸ Overview (ADR-8596): registered overview bake as a cancellable job.
 pub mod terrain_overview_job;
 // The Match Rules panel: rule sets, playlists, the Game Rules picker (ADR-8738).
@@ -844,6 +882,12 @@ pub mod large_project_soak;
 pub mod nav_link_tools;
 // Entity references as text: copy a guid or hierarchy path, resolve it, paste it into a field (ADR-13232).
 pub mod entity_reference;
+// The dock tab brought forward on play and on stop, and the Output Log cleared on play (ADR-13414).
+pub mod pie_dock;
+// Where the play window opens and whether it stays on top (`editor.play_window_placement`, ADR-13414).
+pub mod play_placement;
+// IDE workspace and debug-launch files for the open project (`editor.ide_files`, ADR-13414).
+pub mod ide_files;
 // The viewport pane context menu: Play from here (ADR-13225).
 pub mod viewport_context_menu;
 // The launch bar's debug overlays: what a launched or separate-process game draws (ADR-13225).
@@ -906,6 +950,8 @@ pub mod pie_packets;
 pub mod scene_stats;
 // Audio session analysis in the mixer dock: event timeline, filter mute/solo, scope, spectrum, loudness (ADR-13425).
 pub mod audio_debug_panel;
+// Voice chat in the mixer dock: transmit and gate state, noise suppression, speakers with a mute switch (ADR-16837).
+pub mod voice_chat_panel;
 // Find usages for animation, procedural, state tree and behavior tree graphs (`editor.graph_find_usages`, ADR-13196).
 pub mod graph_usages;
 // The API reference viewer's model: agent methods, reflected types and the Lua mod API, searched
@@ -934,6 +980,8 @@ pub mod terrain_paint_layers;
 pub mod delete_refs;
 // Outliner batch rename: search and replace, tokens, counter, case (`editor.outliner_rename_many`, ADR-13300).
 pub mod rename_many;
+// Names entities after their mesh, material or main component (`editor.outliner_auto_name`, ADR-16857).
+pub mod auto_name;
 // Remote world branch actions: copy a live entity's path, save a live branch as a prefab (ADR-13624).
 pub mod remote_branch;
 // Pick in a separate-process game view, and the editor free camera over the game camera (ADR-13624).
@@ -944,6 +992,9 @@ pub mod api_reference_panel;
 pub mod outliner_reorder;
 // Box select modes, the keyboard box select, invert and descendants selection (`editor.select_invert`, ADR-13223).
 pub mod region_select;
+// Region growing from one seed over terrain cells, scatter, voxels and splats, and group transforms of the
+// result (`editor.select_grow`, `editor.grow_transform`, ADR-16820).
+pub mod grow_select;
 // The Outliner's Prefab source cell (the prefab file by its .meta id) and Revision hover (ADR-13580).
 pub mod outliner_prefab_source;
 // Named render layers, config/render_layers.ron (format render-layers v1, ADR-13580).
@@ -964,6 +1015,14 @@ pub mod geometry_fix_agent;
 pub mod content_encryption;
 // Vertex painting on placed meshes: per-instance MeshPaint, one undo step per stroke (`editor.mesh_paint_stroke`).
 pub mod mesh_paint;
+// Writing vertex paint into the glTF source as vertex colors (`editor.mesh_paint_bake_source`).
+pub mod mesh_paint_source;
+// Painting the base color image of a placed mesh (`editor.mesh_paint_texture`).
+pub mod mesh_paint_texture;
+// Byte-preserving edits of vertex colors and images in a .gltf/.glb.
+mod gltf_patch;
+#[cfg(test)]
+mod mesh_paint_persistence_tests;
 // The editor icon set: vector icons in color families by domain, light-theme recolor and the
 // icon saturation preference (`editor.icon_set`, ADR-13114).
 pub mod icon_set;
@@ -1066,3 +1125,113 @@ pub mod create_picks;
 pub mod dock_targets;
 // One-click conversion of mesh sources to virtual geometry (meshlets, ADR-15261).
 pub mod virtual_geometry;
+// Three-tier design tokens (primitives, semantic aliases, modes), hot-reload and WCAG 2.x contrast gate (ADR-15346).
+pub mod design_tokens;
+// Shared stroke sampler for every editor brush (ADR-15275).
+pub mod brush_stroke;
+// Linux pen probe: whether a pen should open through Xwayland (ADR-15275).
+pub mod pen_probe;
+
+pub mod terrain_cover;
+
+/// Input-driven terrain layer and scatter recipe tools.
+pub mod terrain_rules;
+
+// Token-styled buttons, text fields and status banners (ADR-16115).
+pub mod controls;
+
+// The editor line icons: house set plus editor additions, rasterized with resvg (`editor.icons`, ADR-16115).
+pub mod icons;
+
+// The main toolbar chrome: icon tool buttons, outlined clusters, the transform cluster and the
+// centered play cluster with an overflow menu (ADR-16180).
+pub mod toolbar_chrome;
+// Dock tab chrome from the theme tokens: strip, tab states, active indicator and quiet close
+// buttons (ADR-16180).
+pub mod dock_chrome;
+// Status bar meters: repaint rate, frame interval and resident memory in monospace numbers
+// (ADR-16180).
+pub mod status_chrome;
+// Filter chips: pill toggles with an optional icon for filter rows (ADR-16180).
+pub mod chip;
+// Spline cut-and-fill corridor tool in the Terrain panel (spec 82 § 16, ADR-16089).
+pub mod terrain_corridor;
+
+// Tree-row chrome: icon toggles, indent guides and the full-row hover and selection fill (ADR-16181).
+pub mod tree_rows;
+// Inspector chrome: section headers with component icons, vector axis tags and the number scrub track (ADR-16181).
+pub mod section_chrome;
+// Dialog chrome: the fixed dialog window, the footer row and its Primary, Secondary and Danger buttons (ADR-16181).
+pub mod dialog_chrome;
+// Viewport gizmos and Inspector helpers for gear, rack-and-pinion, pulley and Hermite path joints (ADR-16716).
+pub mod joint_gizmo;
+pub mod joint_inspector;
+// Diagnostics lines for hosted children that accept them (spec 146 § 10, ADR-16399).
+pub mod agent_diag_push;
+// Child-reported usage totals, the session budget gate, and provider quote estimates (ADR-16400).
+mod agent_usage;
+// Project brief: editor.brief_open and hosted brief lines (ADR-16398).
+pub mod project_brief;
+// Playtest checklists: manual and auto items, saved as an existing functional-test script (ADR-16410).
+pub mod playtest_checklist;
+// Launch-to-play stamp: process start through the first presented play frame (ADR-16417).
+pub mod launch_timing;
+// Per-entry before/after for edits applied outside staged review (`editor.activity_diff`).
+pub mod activity_diff;
+// Post-write checks after agent writes and Play hold (`validation.ron` v2, spec 32 § 14, ADR-16449).
+pub mod write_check;
+// Authored undo history entries, agent turns and project-wide history markers (spec 146 § 2, ADR-16448).
+pub mod agent_turns;
+pub mod history_author;
+pub mod history_markers;
+// Live Tuning dock: dials on a running game, through its agent server (ADR-16404).
+pub mod live_tuning;
+// Live Tuning pins: a field, script property, or setting stored as a user preset (ADR-16404).
+pub mod tune_pins;
+// Agent focus marker, changes outline and camera follow (spec 146 § 7, ADR-16516).
+pub mod agent_presence;
+// Static-mesh attachment points in `.meta` v5, mesh viewer editing, inspector attach targets and `editor.mesh_attach_points` (ADR-16599).
+pub mod mesh_attach_points;
+
+// Regressions for editor target size, focus, names, undo feedback and curve extrapolation.
+#[cfg(test)]
+mod kib_editor_accessible_controls;
+// Out-of-process add-on manager, local update and start-on-open allowlist (ADR-15350).
+pub mod addon_manager;
+// Mesh maps: tangent-space bakes from a high mesh onto a low mesh (ADR-15356).
+pub mod mesh_map_panel;
+
+mod skin_decompose_agent;
+
+/// Typed geometry-node authoring and cached mesh evaluation.
+pub mod geometry_nodes;
+
+/// Background mesh processing operators and their agent surface.
+pub mod geometry_processing;
+
+/// Session subdivision modifier and crease preview.
+pub mod model_subdivision;
+// `asset.texture_pack_export` and `asset.texture_effects` (ADR-16020).
+mod texture_gpu_agent;
+
+// Typed editor command macros: record a sequence of editor commands and replay them as one
+// undo step (`editor.macro_*`, ADR-15264).
+pub mod macros;
+// Letter shortcuts by key position and the labels of the active keyboard layout (ADR-16754).
+pub mod letter_keys;
+pub mod mouse_shortcuts;
+pub mod object_jump;
+
+// A draft/commit edit session for modal dialogs and inspectors (ADR-15264).
+pub mod edit_session;
+
+pub mod gpu_recovery;
+pub mod guarded_save;
+mod write_health;
+
+#[cfg(test)]
+mod guarded_save_tests;
+// The modal dialog stack: keys to the top dialog, the veil, toasts under dialogs (`editor.dialogs`, ADR-16010).
+pub mod dialog_stack;
+// A narrow main window shows its docked columns as one tab strip (`editor.dock_narrow`, ADR-16010).
+pub mod narrow_dock;

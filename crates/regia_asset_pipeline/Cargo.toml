@@ -19,9 +19,11 @@ workspace = true
 # `https://` cache URL fails with `cook_cache_https_disabled`; `cargo xtask check-layers` keeps the
 # off side free of the crates listed here.
 [features]
-default = ["http_cache", "fbx_import", "usd_import", "svg_import", "audio_transcode"]
+default = ["http_cache", "fbx_import", "usd_import", "svg_import", "audio_transcode", "content_signing", "video_mocap"]
 # `https://` shared cook caches (ADR-2710): ureq + rustls (`ring`, web PKI roots).
 http_cache = ["dep:ureq"]
+# Ed25519 manifest signature checks for chunk budget validation (ring via `regia_asset/content-signing`).
+content_signing = ["regia_asset/content-signing"]
 # FBX import (ADR-1602): the ufbx C library.
 fbx_import = ["dep:ufbx"]
 # USD import (ADR-3235): the `openusd` reader.
@@ -30,19 +32,32 @@ usd_import = ["dep:openusd"]
 svg_import = ["dep:resvg", "dep:usvg", "dep:tiny-skia"]
 # The Ogg Vorbis cook transcode (ADR-3230): libvorbis through vorbis_rs, kira's decoder for the input.
 audio_transcode = ["dep:vorbis_rs", "dep:kira"]
+# Video motion capture from keypoint files (ADR-17670): `ring` checks the SHA-256 of a weight file.
+video_mocap = ["dep:ring"]
+# Keypoints from a video with a user-supplied ONNX pose network (ADR-17670): tract, and the AV1 decoder. Off by
+# default; keypoint files need neither.
+mocap_detector = ["video_mocap", "dep:tract-onnx", "regia_media/av1"]
 
 [dependencies]
+# Rigid covariance and convex skin decomposition; BSD-3-Clause, already locked.
+nalgebra = { version = "=0.35.0", default-features = false, features = ["std"] }
 regia_core = { workspace = true }
 regia_ecs = { workspace = true }
 # `dev-assets`: the live cooker builds on the debounced source watcher (desktop tools only).
 regia_asset = { workspace = true, features = ["dev-assets"] }
 regia_terrain = { workspace = true }
 # Terrain mesh layers (spec 26 § 2a.5, ADR-8398): W-06's canonical writer and cooked format.
-regia_world_geom = { workspace = true }
+# `d2_voxels`: the cook builds the map's voxel volumes (spec 122 § 11.2, ADR-16872).
+regia_world_geom = { workspace = true, features = ["d2_voxels"] }
+# The `.voxfield` a `Volume` mesh layer names (spec 122 § 13, ADR-13978).
+regia_voxel_core = { workspace = true }
 regia_scene = { workspace = true }
 # Streamed-level cook: the cooked `.wstream` and `.wcell` types (spec 78 § 4.1).
 regia_world = { workspace = true }
 regia_render = { workspace = true }
+# Mesh-map GPU bake and GPU texture packing (`texture_gpu`, ADR-16020): the compute dispatches in this crate name
+# wgpu types. The crate stays off the runtime graph (editor and asset tools only).
+wgpu = { workspace = true }
 regia_animation = { workspace = true }
 regia_audio = { workspace = true }
 # Audio cook transcode (ADR-3230): the runtime decoder's frames in, Ogg Vorbis out (pipeline-only).
@@ -56,6 +71,8 @@ regia_matgraph = { workspace = true }
 regia_2d = { workspace = true }
 gltf = { workspace = true }
 image = { workspace = true }
+# Streams the rows of 8-bit baked maps to disk (`mesh_map_bake`, ADR-16813).
+png = { workspace = true }
 intel_tex_2 = { workspace = true }
 ctt-astcenc = { workspace = true }
 meshopt = { workspace = true }
@@ -71,6 +88,9 @@ regia_procgen = { workspace = true, features = ["pipeline"] }
 regia_gen = { workspace = true }
 # Video import and cook (`webm_cook`, specs/50 § 4, ADR-2410): validation and the cooked payload.
 regia_media = { workspace = true }
+tract-onnx = { workspace = true, optional = true }
+# The weight-file pins of video motion capture (`video_mocap::weights`, ADR-17670): SHA-256.
+ring = { workspace = true, optional = true }
 bevy_mikktspace = { workspace = true }
 notify = { workspace = true }
 walkdir = { workspace = true }
@@ -100,6 +120,8 @@ tiny-skia = { workspace = true, optional = true }
 roxmltree = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
+# SPZ splat captures of version 4 (ADR-16762): their arrays are Zstandard frames.
+ruzstd = { workspace = true }
 # FBX import (ADR-1602): pipeline-only FFI to the ufbx C library, the `fbx_import` feature (ADR-7972).
 ufbx = { workspace = true, optional = true }
 # USD import (ADR-3235): the pure-Rust `openusd` reader (.usda, .usdc, .usdz, composition), the `usd_import` feature.
@@ -111,6 +133,10 @@ skrifa = { workspace = true }
 regia_ui = { workspace = true }
 cosmic-text = { workspace = true }
 unicode-segmentation = { workspace = true }
+# The uniforms' bytes of GPU texture packing and effects (`texture_gpu`, ADR-16020).
+bytemuck = { workspace = true }
+# The canonical sequences a code point list can spell (`font_subset::plan_codepoints`, ADR-16755).
+icu_normalizer = { workspace = true }
 
 # `https://` shared cook caches (ADR-2710): the workspace's ureq + rustls stack (`ring` provider,
 # web PKI roots), the same configuration as regia_crash and regia_asset/content-http. The `http_cache`
@@ -123,7 +149,6 @@ ureq = { workspace = true, optional = true }
 regia_platform = { path = "../regia_platform", default-features = false }
 
 [dev-dependencies]
-wgpu = { workspace = true }
 # `#[derive(Asset)]` in the data asset cook test (ADR-7232).
 regia_macros = { workspace = true }
 regia_test_utils = { workspace = true }
@@ -172,4 +197,8 @@ required-features = ["http_cache"]
 
 [[test]]
 name = "fuzz"
-required-features = ["fbx_import", "usd_import", "svg_import"]
+required-features = ["fbx_import", "usd_import", "svg_import", "video_mocap"]
+
+[[test]]
+name = "video_mocap"
+required-features = ["video_mocap"]

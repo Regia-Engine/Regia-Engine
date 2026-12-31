@@ -1,0 +1,14 @@
+# Editor and engine install size (ADR-16417). `--check` does not fail until three recordings.
+# The ceiling is the first recording and is not raised by later `--update`.
+
+format_version = 1
+enforce_after = 3
+
+[[row]]
+target = "linux"
+tolerance_percent = 5
+ceiling_archive_bytes = 0
+ceiling_unpacked_bytes = 0
+recordings = 0
+archive_bytes = 0
+unpacked_bytes = 0

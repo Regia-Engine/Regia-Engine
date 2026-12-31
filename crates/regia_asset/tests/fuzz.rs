@@ -60,8 +60,8 @@ fn mesh_cooked_file() -> Vec<u8> {
 
 /// The single-triangle mesh with the cooked mesh v2 blocks filled: a skin of `joint_count` joints
 /// with two influence sets (`u8` joints up to 256, `u16` above), `COLOR_0`, and a sparse morph
-/// target with position, normal and tangent deltas. `load_mesh_bytes` then runs the skin, colour,
-/// morph and joint-width decoders on every mutation.
+/// target with position, normal and tangent deltas, and a v4 deform weight block. `load_mesh_bytes`
+/// then runs the skin, colour, morph, joint-width and deform-length checks on every mutation.
 fn skinned_mesh_cooked_file(joint_count: usize) -> Vec<u8> {
     let last = (joint_count - 1) as u16;
     let skin = CpuSkin {
@@ -88,6 +88,7 @@ fn skinned_mesh_cooked_file(joint_count: usize) -> Vec<u8> {
     mesh.stream_color0 =
         pack_colors_unorm16(&[[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.5], [0.0, 0.0, 1.0, 0.0]]);
     mesh.morph_targets = vec![morph.pack(3).expect("pack morph")];
+    mesh.deform_weights = vec![0, 128, 255];
     let payload = mesh.to_postcard().expect("mesh postcard");
     cooked_fixture(AssetTypeTag::mesh(), &payload)
 }
@@ -116,6 +117,9 @@ fn triangle_mesh() -> CookedMesh {
         stream_color0: Vec::new(),
         morph_targets: Vec::new(),
         skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+        stream_uv1: Vec::new(),
+        deform_weights: Vec::new(),
+        stream_curvature: Vec::new(),
     }
 }
 

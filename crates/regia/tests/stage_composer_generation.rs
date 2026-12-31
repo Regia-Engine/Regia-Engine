@@ -17,6 +17,13 @@ static ALLOCATOR: CountingAlloc<PauseBuild> = CountingAlloc::with_hook(PauseBuil
 static BUILD_BEFORE: AtomicU64 = AtomicU64::new(0);
 static GATES: OnceLock<(Barrier, Barrier)> = OnceLock::new();
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BUILD_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 

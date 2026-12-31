@@ -222,23 +222,23 @@ Status: P present today, Pt partial, A absent (from the inventory); Gap names th
 |---|---|---|---|---|---|---|---|---|---|
 | **Button** | `primary`, `secondary` (default), `ghost`, `danger`, `icon` (square); sm/md/lg | primary: fill `accent`, text `on-accent`; secondary: fill `surface-raised`, 1 px `border`, text `text`; ghost: no fill, text `text`; danger: fill `danger`, text `on-danger` | primary `accent-hover`; secondary fill `lighten(surface-raised,.04)`, border `border-strong`; ghost fill `alpha(text,.08)` | primary `accent-pressed`; secondary `surface-sunken`; translate y +1 px (T03) | ring | common rule | toggle-button: fill `selection`, border `accent` | danger outline 1 px `danger` | P (variants via classes) / W07 for toggle-button, I01 for repeat-on-hold |
 | **Toggle (switch)** | sm/md | track 40×24 (`md`), fill `surface-sunken`, border `border-strong`; knob 18 px `text-muted` | border `text-muted` | knob widens 2 px | ring around track | common | on: track `accent`, knob `on-accent`, knob slides `motion.base` | track border `danger` | P / tri-state W07 |
-| **Checkbox** | sm/md | 20×20 box, `radius.sm`, fill `surface-sunken`, border `border-strong` | border `text-muted` | fill `surface-raised` | ring | common | checked: fill `accent`, check glyph `on-accent`; indeterminate: dash | border `danger` + message below | P behavior (`Checkbox`, `widgets.rs`; click toggles `checked`, `Selected` follows; no `Checkbox` theme type yet) / W07 |
-| **Radio** | sm/md, group | 20 px circle, same fills as checkbox | as checkbox | as checkbox | ring | common | dot 8 px `on-accent` on `accent` | border `danger` | P behavior (`RadioButton`, `default_widgets.rs`; drawn as a button, no `Radio` theme type) / W07 |
+| **Checkbox** | sm/md | 20×20 box, `radius.sm`, fill `surface-sunken`, border `border-strong` | border `text-muted` | fill `surface-raised` | ring | common | checked: fill `accent`, check glyph `on-accent`; indeterminate: dash | border `danger` + message below | P behavior (`Checkbox`, `widgets.rs`; click toggles `checked`, `Selected` follows; theme type `Checkbox`, set by the class; no check glyph) / W07 |
+| **Radio** | sm/md, group | 20 px circle, same fills as checkbox | as checkbox | as checkbox | ring | common | dot 8 px `on-accent` on `accent` | border `danger` | P (`RadioButton`, `default_widgets.rs`; types `Radio`, `Radio.mark`, `Radio.dot`; one size) / W07 |
 | **Slider** | horizontal, vertical; with ticks; range | track 4 px `surface-sunken`, fill `accent`, thumb 20 px `text` with `elevation.1` | thumb grows to 22 | thumb `accent-pressed` ring 6 px `alpha(accent,.25)` | ring around thumb | common | - | track fill `danger` | P horizontal / W08 vertical, range, ticks |
-| **Spin box / number field** | with unit suffix, drag-to-scrub | field look + stepper buttons (ghost icon buttons) | stepper hover as ghost | stepper pressed | field ring | common | - | field error | P behavior (`SpinBox`, `default_widgets.rs`) / W06 |
+| **Spin box / number field** | with unit suffix, drag-to-scrub | field look + stepper buttons (ghost icon buttons) | stepper hover as ghost | stepper pressed | field ring | common | - | field error | P (`SpinBox`, `default_widgets.rs`; types `SpinBox`, `SpinBox.step`; both steppers take the field's hover state) / W06 |
 | **Text input** | single, multi-line, search (leading icon, clear button), secret | fill `surface-sunken`, border `border`, placeholder `text-muted`, caret `accent` 2 px | border `border-strong` | - | border `accent` + ring | common | text selection `selection` | border `danger`, helper text `danger` below in `type.caption` | Pt / W01 |
 | **Dropdown** | sm/md/lg; searchable | as secondary button with trailing chevron | as secondary | as secondary | ring | common | open: chevron flips, popup = menu look | as text input | Pt / W02, W04 |
 | **List** (virtualized) | single, multi-select; rows sm/md; tile mode | rows `size.row`, text `type.body`, subtitle `text-muted` | row fill `alpha(text,.05)` | row fill `alpha(text,.08)` | ring inset (−2 px, so it is not clipped) | common | row fill `selection` + 3 px leading bar `accent` | row text `danger` + icon | P fixed rows / W09 |
-| **Tree** | virtualized; expand chevrons; indent 16 (comfortable) / 12 (compact) | list rows + chevron `text-muted` | as list | as list | as list | as list | as list | as list | P (`TreeView`, `parity_widgets.rs`; indent fixed at 16, the compact `size.tree-indent` 12 is not read yet) / W10 |
-| **Tabs** | top, bottom; closable; scrollable strip | text `text-muted`, no fill | text `text` | fill `alpha(text,.05)` | ring | common | text `text`, 2 px indicator `accent` under the label, slides `motion.base` | dot `danger` badge | P / W14 |
+| **Tree** | virtualized; expand chevrons; indent 16 (comfortable) / 12 (compact) | list rows + chevron `text-muted` | as list | as list | as list | as list | as list | as list | P (`TreeView`, `parity_widgets.rs`; the indent follows `size.tree-indent` unless `TreeView::indent` sets one) / W10 |
+| **Tabs** | top, bottom; closable; scrollable strip | text `text-muted`, no fill | text `text` | fill `alpha(text,.05)` | ring | common | text `text`, 2 px indicator `accent` under the label, slides `motion.base` | dot `danger` badge | P (types `Tabs`, `Tabs.indicator`; each tab has its own indicator, which cross-fades instead of sliding; no badge) / W14 |
 | **Menu / popup / context menu** | menu bar, popup, context; checkable items, submenus, search | panel `surface-overlay`, 1 px `border`, `radius.md`, `elevation.2`, padding `space.2`; item rows `size.control.sm`, shortcut text `text-muted` right-aligned | item fill `alpha(text,.07)` | item fill `alpha(text,.10)` | item fill `selection` (nav mode replaces hover) | item text `text-disabled` | check glyph on checkable | - | P (`menu.rs`; `Menu`, `MenuBar`, `MenuItem` theme types) / W02, W03 |
 | **Tooltip** | text; rich | `surface-overlay`, `type.caption`, padding `space.2`/`space.3`, `radius.sm`, `elevation.2`; delay 500 ms (pointer), 800 ms (focus) | - | - | opens on focus too | - | - | - | Pt / W13 |
 | **Dialog (modal)** | info, confirm, destructive | `surface-overlay`, `radius.lg`, `elevation.3`, padding `space.6`; title `type.title`; scrim `color.scrim`; buttons right-aligned (game: confirm on the right, matching A position) | - | - | first focus: the safe action | - | - | destructive: confirm button `danger` | P (Modal) / I03, I06 |
-| **Progress** | determinate bar, indeterminate bar, spinner (16/24/32) | track 6 px `surface-sunken`, `radius.pill`, fill `accent` | - | - | - | fill `text-disabled` | - | fill `danger` | P determinate / W08 |
-| **Scroll** | vertical, horizontal; auto-hide | thumb `alpha(text,.25)`, `radius.pill`, width `size.scrollbar`; no track | thumb `alpha(text,.40)`, grows | thumb `alpha(text,.55)` | - | hidden | - | - | Pt / Y10 |
-| **Split** | horizontal, vertical; min sizes | divider 1 px `border`, 8 px hit area | divider 2 px `border-strong` + resize cursor (T08) | divider `accent` | divider `accent` (nav: left/right moves 5 %) | - | - | - | P behavior (`Split`, `default_widgets.rs`; no 5 % keyboard step) / Y05 |
-| **Foldable section** | single, exclusive group | header row `type.label` + chevron, body padding `space.4` | header fill `alpha(text,.05)` | header fill `alpha(text,.08)` | ring on header | common | open: chevron rotates 90° `motion.base` | header `danger` | P behavior (`Foldable`, `default_widgets.rs`) / Y06 |
-| **Toast** | info, success, warning, danger | `surface-overlay`, leading 3 px bar in role color, `elevation.2`, auto-hide 4 s | pauses timer | - | - | - | - | - | Pt (`Toast`, `default_widgets.rs`: no role bar, no hover pause, styled as `Panel.surface`) / W05 |
+| **Progress** | determinate bar, indeterminate bar, spinner (16/24/32) | track 6 px `surface-sunken`, `radius.pill`, fill `accent` | - | - | - | fill `text-disabled` | - | fill `danger` | P determinate (types `Progress`, `Progress.fill`) / W08 |
+| **Scroll** | vertical, horizontal; auto-hide | thumb `alpha(text,.25)`, `radius.pill`, width `size.scrollbar`; no track | thumb `alpha(text,.40)`, grows | thumb `alpha(text,.55)` | - | hidden | - | - | P (types `Scroll`, `Scroll.thumb` paint the overlay and compact bars) / Y10 |
+| **Split** | horizontal, vertical; min sizes | divider 1 px `border`, 8 px hit area | divider 2 px `border-strong` + resize cursor (T08) | divider `accent` | divider `accent` (nav: left/right moves 5 %) | - | - | - | P (`Split`, `default_widgets.rs`; types `Split`, `Split.line`; no resize cursor from the divider) / Y05 |
+| **Foldable section** | single, exclusive group | header row `type.label` + chevron, body padding `space.4` | header fill `alpha(text,.05)` | header fill `alpha(text,.08)` | ring on header | common | open: chevron rotates 90° `motion.base` | header `danger` | P (`Foldable`, `default_widgets.rs`; types `Foldable`, `Foldable.body`, `Foldable.chevron`; the chevron changes glyph instead of turning, the header text has the body size) / Y06 |
+| **Toast** | info, success, warning, danger | `surface-overlay`, leading 3 px bar in role color, `elevation.2`, auto-hide 4 s | pauses timer | - | - | - | - | - | P (`Toast`, `ToastRole`, `default_widgets.rs`; types `Toast`, `Toast.bar` and its role variations; the caller gives the seconds) / W05 |
 
 Sizes: every control has `sm` / `md` (default) / `lg` mapped to `size.control.*`, `size.pad-x.*` and a type role
 (`sm` uses `type.caption` size with `label` weight). The `comfortable`/`compact` density switch rescales all three.
@@ -286,7 +286,8 @@ Title-safe margin from `UiDevicePolicy`. Designer and `ui.theme_preview` simulat
   keyboard and gamepad navigation on every `Focusable`, and a click focuses a text field but not a button.
 - **Directional neighbors:** geometric search (existing `nav_score`) with optional explicit `NavLinks` per direction,
   and per-direction rules `escape` (leave the container), `stop`, `wrap`, `target(node)` (I04). Containers default to
-  `escape`; lists and menus default to `stop` at ends; tab strips `wrap`.
+  `escape`; lists and menus default to `stop` at ends; tab strips `wrap`. The ends are those of the container's own axis
+  (up/down in a list or menu, left/right in a menu bar or tab strip); its other two edges `escape` (ADR-16835).
 - **Tab order:** reading order, with explicit `tab_index` override (I04).
 - **Input layers:** a stack (I03). Each layer declares its input mode (`ui_only`, `ui_and_game`, `game_only`),
   default focus and restores the previous layer's focus and mode on pop. Dialogs, menus and popups each push a layer.
@@ -300,7 +301,8 @@ Title-safe margin from `UiDevicePolicy`. Designer and `ui.theme_preview` simulat
 - **Pointer and touch:** click/tap activates; right click or long press (500 ms) opens a context menu; drag scrolls
   on touch; tooltips on hover delay or on focus.
 - **Gamepad cursor:** an optional software cursor for pointer-only screens (maps, inventories), moved by the right
-  stick, snapping to focusables when near (I10). Off by default.
+  stick, snapping to focusables when near (I10). Off by default. It snaps when the stick eases below the release
+  threshold, within a radius of a node a click could reach, and a push past the threshold frees it (ADR-16835).
 - **Shortcuts:** a registry `UiShortcut { chord, action, scope }` with display labels and conflict reports; menus and
   tooltips show the chord in `type.caption` `text-muted` (I02).
 
@@ -547,18 +549,19 @@ bridge (`regia_editor/src/ui_roles.rs`). Built differently, each with its ADR:
   turns the hover layer off (`widget_style.rs` `touch_pointer_suppresses_the_hover_layer`). The focus ring shows in navigation
   mode only (ADR-372).
 - § 7: the theme panel previews swatches, not the live theme sheet (ADR-371); `from_ui_roles` lives in `ui_roles.rs`.
+- § 3 (ADR-16834): the marks a widget draws inside itself have types of their own (`Radio.mark`, `Toast.bar`, ...) and take the
+  widget's state (`StylePart`). The tab indicator cross-fades instead of sliding, and the fold chevron changes glyph instead of
+  turning. A theme without these types draws the widgets with the button and panel looks.
 - High contrast has a light variant, `regia-light-high-contrast` (ADR-1309), with the same overrides as § 2.1's dark one,
   including `border.width.focus-inset` -3 (the inset was missing until ADR-5664).
 
 Not built (gaps that do not block the shipped themes): a JetBrains Mono TTF in `regia_ui/assets/fonts` (§ 2.3; `font.mono` names
 it with no files, so the platform monospace draws); the ~60-glyph default icon set (§ 2.7; the atlas mechanism exists, ADR-865,
-and `<icon=name>` resolves through `resolve_markup_icons` when that name is loaded); theme types for
-Radio, SpinBox, Foldable, Split, Tabs, Toast, Progress and Scroll (they draw with button or panel looks); toast role bars and hover
-pause; the compact tree indent; the split's 5 % keyboard step; default edge rules for lists, menus and tab strips
-(§ 5; `FocusGroup` rules work when set); gamepad-cursor snapping to focusables (`soft_cursor.rs` moves a free cursor and does not
-snap); `Regia.toml` `[ui] theme` (§ 6.7; select a theme with `ActiveTheme` or `ui.theme_select`). No project-format bump for that key.
+and `<icon=name>` resolves through `resolve_markup_icons` when that name is loaded); `Regia.toml` `[ui] theme` (§ 6.7; select a
+theme with `ActiveTheme` or `ui.theme_select`). No project-format bump for that key.
 
 Built from that remainder list: a `Checkbox` component; per-node `FocusMode` (`All`, `Click`, `None`);
+default edge rules for lists, menus, menu bars and tab strips, and gamepad-cursor snapping to focusables (§ 5, ADR-16835);
 `<icon=name>` lookup in the icon atlas; `check_theme_schema` and `docs/formats/theme.schema.json`
 (the loader still ignores unknown top-level fields, ADR-277).
 

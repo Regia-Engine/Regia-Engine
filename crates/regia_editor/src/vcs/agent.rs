@@ -2,7 +2,8 @@
 //! Agent surface of revision control (ADR-7837, `book/agents/revision-control.md`):
 //! `editor.vcs_status`, `editor.vcs_stage`, `editor.vcs_unstage`, `editor.vcs_discard`,
 //! `editor.vcs_commit`, `editor.vcs_diff`, `editor.vcs_log`, `editor.vcs_branch`, `editor.vcs_setup`,
-//! `editor.vcs_amend` and `editor.vcs_stash`. The panel's controls call the same functions
+//! `editor.vcs_amend`, `editor.vcs_stash`, `editor.vcs_fetch`, `editor.vcs_pull` and
+//! `editor.vcs_push`. The panel's controls call the same functions
 //! ([`stage`], [`commit`], [`set_up`], ...).
 
 use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError, UNSUPPORTED};
@@ -40,6 +41,12 @@ pub const ERROR_CODES: &[&str] = &[
     "no_commits",
     "nothing_to_stash",
     "stash_not_found",
+    "dirty_conflict",
+    "push_rejected",
+    "not_fast_forward",
+    "auth_failed",
+    "cancelled",
+    "remote_busy",
 ];
 
 /// History rows `editor.vcs_log` answers when `limit` is absent.
@@ -59,7 +66,7 @@ const CONFIRM_PARAM: ParamSchema = ParamSchema {
     description: "Must be true for the actions that change history or drop changes (the panel's confirmation).",
 };
 
-/// The eleven methods.
+/// The fourteen methods.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
     vec![
@@ -338,7 +345,62 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             },
             stash_method as Handler,
         ),
+        (
+            MethodSchema {
+                name: "editor.vcs_fetch",
+                tool: "vcs_fetch",
+                description: "Starts git fetch --prune as a cancellable job. Answers { job, op } at once. Progress and errors are agent.job_status (message fetching, then done). A second fetch, pull or push while one runs is remote_busy.",
+                params: &[],
+                result: "{ job, op }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            fetch_method as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.vcs_pull",
+                tool: "vcs_pull",
+                description: "Starts a fast-forward pull (git fetch, then git merge --ff-only) as a cancellable job. A work tree with unignored changes is refused with dirty_conflict before either step runs. Answers { job, op } at once. A history that cannot fast-forward is not_fast_forward.",
+                params: &[],
+                result: "{ job, op }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            pull_method as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.vcs_push",
+                tool: "vcs_push",
+                description: "Starts git push as a cancellable job. Uncommitted files are not part of the push. A rejected or non-fast-forward push is push_rejected. Answers { job, op } at once. Missing credentials are auth_failed (git is not prompted).",
+                params: &[],
+                result: "{ job, op }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            push_method as Handler,
+        ),
     ]
+}
+
+fn fetch_method(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    remote_start(world, super::remote::RemoteKind::Fetch)
+}
+
+fn pull_method(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    remote_start(world, super::remote::RemoteKind::Pull)
+}
+
+fn push_method(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    remote_start(world, super::remote::RemoteKind::Push)
+}
+
+fn remote_start(world: &mut World, kind: super::remote::RemoteKind) -> Result<Value, RpcError> {
+    match super::remote::start(world, kind) {
+        Ok(id) => Ok(json!({ "job": id, "op": kind.name() })),
+        Err(error) => Err(rpc_error(&error)),
+    }
 }
 
 /// The protocol error of a revision-control failure.
@@ -377,6 +439,24 @@ pub fn rpc_error(error: &VcsError) -> RpcError {
         ),
         "validation_warnings" => (UNSUPPORTED, "fix the warnings, or pass allow_warnings: true"),
         "dirty_tree" => (UNSUPPORTED, "commit, stash or discard the changes first"),
+        "dirty_conflict" => (UNSUPPORTED, "commit, stash or discard the changes first"),
+        "push_rejected" => (
+            UNSUPPORTED,
+            "the remote refused the push; fetch and reconcile, then push again",
+        ),
+        "not_fast_forward" => (
+            UNSUPPORTED,
+            "the histories diverged; fetch and reconcile before pulling",
+        ),
+        "auth_failed" => (
+            UNSUPPORTED,
+            "git could not authenticate; its own credentials apply, and the editor does not prompt",
+        ),
+        "cancelled" => (
+            UNSUPPORTED,
+            "the job was cancelled before it changed the work tree",
+        ),
+        "remote_busy" => (UNSUPPORTED, "wait for the running fetch, pull or push to finish"),
         _ => (UNSUPPORTED, "see the message"),
     };
     RpcError::new(code, error.code, error.message.clone(), hint)

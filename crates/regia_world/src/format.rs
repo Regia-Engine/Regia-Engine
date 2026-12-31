@@ -508,7 +508,8 @@ impl WorldIndex {
         *hasher.finalize().as_bytes()
     }
 
-    /// Checks what the runtime relies on: settings, sorted unique cells, known bounds.
+    /// Checks what the runtime relies on: settings, sorted unique cells, known bounds, an HLOD tree
+    /// that builds.
     pub fn validate(&self) -> Result<(), WorldFormatError> {
         self.settings
             .validate()
@@ -531,6 +532,14 @@ impl WorldIndex {
                 "cell {} is outside the bounds",
                 cell.coord
             )));
+        }
+        if let Some(hlod) = &self.hlod {
+            let grid = self
+                .settings
+                .grid()
+                .map_err(|e| WorldFormatError::Corrupt(format!("settings: {e}")))?;
+            hlod.tree(&grid)
+                .map_err(|e| WorldFormatError::Corrupt(format!("hlod: {e}")))?;
         }
         Ok(())
     }

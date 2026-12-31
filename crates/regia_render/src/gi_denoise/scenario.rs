@@ -18,10 +18,17 @@
 //! | `static` | none | convergence, flicker, bias, edge leak |
 //! | `pan` | the camera pans `pan_px` pixels a frame | reprojection, the column revealed at the screen edge each frame |
 //! | `disocclusion` | the box slides `box_speed` pixels a frame over a still wall | history rejection behind the box |
-//! | `light_step` | none; the light goes from 25 % to 100 % at `step_frame` | lag after a lighting change |
+//! | `light_step` | none; the light goes from `light_from` (25 %) to `light_to` (100 %) at `step_frame` | lag after a lighting change |
+//! | `moving_shadow` | none; the shadow band sweeps `shadow_speed` pixels a frame | the trail behind a moving shadow |
+//!
+//! [`GiScenario::retrace`] gives the retraced samples the history confidence takes
+//! ([`super::confidence`]): the previous frame's noisy sample of one pixel per cell, and the same
+//! sample under the current frame's light (the same noise draw, so only a change of light or
+//! shadow at that point moves it).
 
 use super::{
-    GiDenoise, GiDenoiseError, GiDenoiseGpu, GiDenoiseInput, GiDenoiseSettings, GiDenoiser, metrics,
+    GiConfidence, GiDenoise, GiDenoiseError, GiDenoiseGpu, GiDenoiseInput, GiDenoiseSettings, GiDenoiser,
+    GiRetraceSample, confidence, luminance, metrics,
 };
 use crate::RenderDevice;
 
@@ -39,6 +46,11 @@ pub const MAX_SCENARIO_FRAMES: u32 = 512;
 pub const MAX_SCENARIO_SPP: u32 = 64;
 /// A light-step run has converged when its mean is within this fraction of the truth's.
 pub const LAG_TOLERANCE: f32 = 0.1;
+/// Most frames back a moving-shadow pixel's light is traced to age its error (ages 0..=this), and
+/// the fewest a pixel must have been unchanged to count as "still". Set below the shortest lit
+/// period: at `shadow_speed` 4 a pixel is lit for 12 frames, so a still pixel needs at least 10
+/// unchanged frames to exist at every speed.
+pub const MOVING_SHADOW_STILL_AGE: usize = 10;
 
 /// Which synthetic sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,15 +61,25 @@ pub enum GiScenarioKind {
     Pan,
     /// The box slides over the wall.
     Disocclusion,
-    /// The light jumps from 25 % to 100 %.
+    /// The light jumps from [`GiScenario::light_from`] to [`GiScenario::light_to`] (25 % to
+    /// 100 % by default).
     LightStep,
+    /// Still camera and scene, but the shadow band sweeps across the wall at
+    /// [`GiScenario::shadow_speed`]: a moving caster leaving light and shadow behind.
+    MovingShadow,
 }
 
 impl GiScenarioKind {
     /// Every kind, in report order.
-    pub const ALL: [Self; 4] = [Self::Static, Self::Pan, Self::Disocclusion, Self::LightStep];
+    pub const ALL: [Self; 5] = [
+        Self::Static,
+        Self::Pan,
+        Self::Disocclusion,
+        Self::LightStep,
+        Self::MovingShadow,
+    ];
 
-    /// The protocol name (`static`, `pan`, `disocclusion`, `light_step`).
+    /// The protocol name (`static`, `pan`, `disocclusion`, `light_step`, `moving_shadow`).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -65,6 +87,7 @@ impl GiScenarioKind {
             Self::Pan => "pan",
             Self::Disocclusion => "disocclusion",
             Self::LightStep => "light_step",
+            Self::MovingShadow => "moving_shadow",
         }
     }
 
@@ -98,11 +121,19 @@ pub struct GiScenario {
     pub box_speed: i32,
     /// `light_step`: the first frame at full light (after `warmup`, before `frames`).
     pub step_frame: u32,
+    /// `moving_shadow`: pixels the shadow band sweeps per frame (the caster's speed; negative
+    /// sweeps the other way).
+    pub shadow_speed: i32,
     /// The box's irradiance (the wall's is about 1).
     pub box_irradiance: f32,
     /// Draw the noise from the spatiotemporal blue-noise table instead of the hash (ADR-2075): what
     /// a gather with blue-noise rotations hands the denoiser. Off by default.
     pub blue_noise: bool,
+    /// `light_step`: the light before `step_frame` (above 0; 0.25 by default).
+    pub light_from: f32,
+    /// `light_step`: the light from `step_frame` on (above 0; 1 by default). Below `light_from`
+    /// the light dims or turns off.
+    pub light_to: f32,
 }
 
 impl GiScenario {
@@ -120,8 +151,11 @@ impl GiScenario {
             pan_px: 1,
             box_speed: 1,
             step_frame: 24,
+            shadow_speed: 1,
             box_irradiance: 4.0,
             blue_noise: false,
+            light_from: 0.25,
+            light_to: 1.0,
         }
     }
 
@@ -184,11 +218,22 @@ impl GiScenario {
                 format!("{} is more than a quarter of the width", self.box_speed),
             );
         }
+        if self.shadow_speed.unsigned_abs() > self.width / 4 {
+            return bad(
+                "shadow_speed",
+                format!("{} is more than a quarter of the width", self.shadow_speed),
+            );
+        }
         if !(self.box_irradiance.is_finite() && self.box_irradiance > 0.0) {
             return bad(
                 "box_irradiance",
                 format!("{} is not above 0", self.box_irradiance),
             );
+        }
+        for (name, level) in [("light_from", self.light_from), ("light_to", self.light_to)] {
+            if !(level.is_finite() && level > 0.0) {
+                return bad(name, format!("{level} is not above 0"));
+            }
         }
         Ok(())
     }
@@ -217,11 +262,86 @@ impl GiScenario {
     }
 
     fn light(&self, t: u32) -> f32 {
-        if self.kind == GiScenarioKind::LightStep && t < self.step_frame {
+        if self.kind != GiScenarioKind::LightStep {
+            1.0
+        } else if t < self.step_frame {
+            self.light_from
+        } else {
+            self.light_to
+        }
+    }
+
+    /// Whether screen pixel (`x`, `y`) shows the box at frame `t` (`moving_shadow` has no box).
+    fn in_box(&self, t: u32, x: i64, y: i64) -> bool {
+        if self.kind == GiScenarioKind::MovingShadow {
+            return false;
+        }
+        let (bx, by, bw, bh) = self.box_rect(t);
+        let column = if self.kind == GiScenarioKind::Disocclusion {
+            x
+        } else {
+            x + self.offset(t)
+        };
+        (bx..bx + bw).contains(&column) && (by..by + bh).contains(&y)
+    }
+
+    /// The shadow band's factor on world column `u` at frame `t`.
+    fn shadow_factor(&self, t: u32, u: i64) -> f32 {
+        if (u - self.shadow_shift(t)).rem_euclid(64) >= 48 {
             0.25
         } else {
             1.0
         }
+    }
+
+    /// Frame `t`'s retraced samples for [`GiDenoiser::denoise_retraced`]: one per confidence cell
+    /// of `divisor` pixels, row-major. Each is frame `t − 1`'s noisy sample at the cell's
+    /// [`confidence::retrace_pixel`] and the same sample traced again at frame `t`: the same noise
+    /// draw under frame `t`'s light and shadow at the point that pixel showed. Frame 0 has no
+    /// previous sample ([`GiRetraceSample::NONE`] in every cell).
+    #[must_use]
+    pub fn retrace(&self, t: u32, divisor: u32) -> Vec<GiRetraceSample> {
+        let (cols, rows) = confidence::confidence_cells(self.width, self.height, divisor);
+        if t == 0 {
+            return vec![GiRetraceSample::NONE; (cols * rows) as usize];
+        }
+        let previous = self.frame(t - 1);
+        let light = self.light(t) / self.light(t - 1);
+        let mut samples = Vec::with_capacity((cols * rows) as usize);
+        for cy in 0..rows {
+            for cx in 0..cols {
+                let pixel = confidence::retrace_pixel([cx, cy], t, divisor, self.width, self.height);
+                let (x, y) = (i64::from(pixel[0]), i64::from(pixel[1]));
+                // The box is lit on its own: only the light level reaches it, not the band.
+                let ratio = if self.in_box(t - 1, x, y) {
+                    light
+                } else {
+                    let u = x + self.offset(t - 1);
+                    light * self.shadow_factor(t, u) / self.shadow_factor(t - 1, u)
+                };
+                let stored = previous.noisy[(pixel[1] * self.width + pixel[0]) as usize];
+                samples.push(GiRetraceSample::new(pixel, stored, stored.map(|c| c * ratio)));
+            }
+        }
+        samples
+    }
+
+    /// The shadow band's left edge shift (world x) at frame `t`: `shadow_speed` pixels a frame
+    /// for `moving_shadow`, 0 otherwise.
+    fn shadow_shift(&self, t: u32) -> i64 {
+        if self.kind == GiScenarioKind::MovingShadow {
+            i64::from(self.shadow_speed) * i64::from(t)
+        } else {
+            0
+        }
+    }
+
+    /// Whether world column `x` is lit (outside the shadow band) at frame `t`: the band is 16
+    /// of every 64 world columns, shifted by `shadow_shift`. Used by the moving-shadow
+    /// measurement to age each pixel since its light last changed, independent of the noise.
+    #[must_use]
+    pub fn lit_at(&self, t: u32, x: i64) -> bool {
+        (x - self.shadow_shift(t)).rem_euclid(64) < 48
     }
 
     /// Frame `t`: the truth, the noisy input, the guides and the masks the scores use.
@@ -254,11 +374,14 @@ impl GiScenario {
             box_band: Vec::with_capacity(n),
             shadow_edge: Vec::with_capacity(n),
         };
+        let moving = self.kind == GiScenarioKind::MovingShadow;
         for y in 0..h {
             for x in 0..w {
                 let u = x + offset;
                 let floor = y >= horizon;
-                let fg = in_box(x, y);
+                // The moving-shadow scene has no box: a still wall and floor, only the shadow
+                // band sweeps.
+                let fg = !moving && in_box(x, y);
                 let near_box = !fg && (1..=BOX_BAND_PX).any(|d| in_box(x - d, y) || in_box(x + d, y));
                 let wall = !floor && !fg;
                 let z = if fg {
@@ -273,7 +396,7 @@ impl GiScenario {
                 } else {
                     [0.0, 0.0, 1.0]
                 };
-                let band = u.rem_euclid(64);
+                let band = (u - self.shadow_shift(t)).rem_euclid(64);
                 let shadow = if band >= 48 { 0.25 } else { 1.0 };
                 let lit = if fg {
                     self.box_irradiance
@@ -412,6 +535,37 @@ pub struct GiDenoiseReport {
     /// `light_step`: frames after the step until the output's mean is within
     /// [`LAG_TOLERANCE`] of the truth's (`None`: never within the run).
     pub lag_frames: Option<u32>,
+    /// `light_step`: frames after the step until the output's mean luminance is within
+    /// [`LAG_TOLERANCE`] of the step's size (the truth's mean before minus after) of the truth's
+    /// (`None`: never within the run). Unlike [`Self::lag_frames`] the bar does not shrink with
+    /// the light, so a light turning off and one turning on are held to the same error.
+    pub settle_frames: Option<u32>,
+    /// Mean history confidence over the scored frames that had one ([`super::confidence`]);
+    /// `None` when [`GiDenoiseSettings::confidence`] is off.
+    pub mean_confidence: Option<f32>,
+    /// Retraced samples the run took, all frames.
+    pub retraces: u64,
+    /// Mean GPU time of one frame's passes other than the confidence ones, ms, over the frames
+    /// that were measured. `None` for the CPU reference and on a device without timestamp
+    /// queries.
+    pub gpu_ms: Option<f32>,
+    /// Mean GPU time of one frame's history-confidence passes, ms, over the frames that ran
+    /// them and were measured. `None` when none was.
+    pub confidence_gpu_ms: Option<f32>,
+    /// `moving_shadow`: output [`metrics::relative_mean_abs_error`] of lit pixels, by frames since
+    /// they became lit (the shadow's trailing edge; age 0 = changed this frame).
+    pub moving_shadow_trail: Option<[f32; 10]>,
+    /// `moving_shadow`: the same for shadowed pixels, by frames since they were shadowed (the
+    /// leading edge).
+    pub moving_shadow_lead: Option<[f32; 10]>,
+    /// `moving_shadow`: output [`metrics::relative_mean_abs_error`] of interior pixels whose
+    /// light has been unchanged for at least [`MOVING_SHADOW_STILL_AGE`] frames.
+    pub moving_shadow_still: Option<f32>,
+    /// `moving_shadow`: [`metrics::reference_differenced_flicker`] of the output against the
+    /// truth's own frame-to-frame change, over the surface. The shadow band's real sweep is in
+    /// both the output and the truth and cancels, so only output change the truth did not make
+    /// (flicker, noise) remains.
+    pub moving_shadow_flicker: Option<f32>,
     /// Mean history length over the scored frames.
     pub mean_history: f32,
 }
@@ -482,8 +636,12 @@ pub fn run_scenario_with<D: GiDenoise>(
     let _span = tracing::debug_span!("gi_denoise_scenario", kind = scenario.kind.name()).entered();
     scenario.validate()?;
     let mut denoiser = make()?;
-    // The leak twin: the same run with a darker box. Same noise, same geometry.
-    let mut twin = if scenario.kind == GiScenarioKind::LightStep {
+    // The leak twin: the same run with a darker box. Same noise, same geometry. `light_step` has
+    // no box band and `moving_shadow` has no box at all, so neither needs the twin.
+    let mut twin = if matches!(
+        scenario.kind,
+        GiScenarioKind::LightStep | GiScenarioKind::MovingShadow
+    ) {
         None
     } else {
         let dark = GiScenario {
@@ -504,15 +662,65 @@ pub fn run_scenario_with<D: GiDenoise>(
     let mut disoccluded = Mean::default();
     let mut history = Mean::default();
     let mut lag = None;
+    let mut settle = None;
+    let mut trust = Mean::default();
+    let mut retraces = 0u64;
+    let mut gpu_ms = Mean::default();
+    let mut confidence_gpu_ms = Mean::default();
+    let retraced = denoiser.denoise_settings().confidence;
+    let divisor = denoiser.denoise_settings().confidence_divisor;
+    let all = vec![true; (scenario.width * scenario.height) as usize];
+    let step_size = if scenario.kind == GiScenarioKind::LightStep {
+        let before = metrics::mean_luminance(&scenario.frame(scenario.step_frame - 1).truth, &all);
+        let after = metrics::mean_luminance(&scenario.frame(scenario.step_frame).truth, &all);
+        before.zip(after).map(|(b, a)| (b - a).abs())
+    } else {
+        None
+    };
+    let moving = scenario.kind == GiScenarioKind::MovingShadow;
+    let mut moving_score = MovingShadowScore::default();
+    let mut moving_flicker = Mean::default();
     let mut scored = 0u32;
-    let mut previous: Option<(RgbFrame, RgbFrame)> = None;
+    let mut previous: Option<(RgbFrame, RgbFrame, RgbFrame)> = None;
     for t in 0..scenario.frames {
         let f = scenario.frame(t);
-        let out = denoiser.denoise_frame(&f.input())?;
+        // Frame 0 has no previous sample to trace again.
+        let out = if retraced && t > 0 {
+            denoiser.denoise_retraced_frame(&f.input(), &scenario.retrace(t, divisor))?
+        } else {
+            denoiser.denoise_frame(&f.input())?
+        };
+        let frame_confidence = if retraced {
+            denoiser.last_confidence()?
+        } else {
+            None
+        };
+        if let Some(c) = frame_confidence.as_ref() {
+            retraces += u64::from(c.retraces);
+        }
+        let time = denoiser.last_gpu_time();
+        gpu_ms.add(time.map(|t| t.denoise_ms));
+        confidence_gpu_ms.add(time.and_then(|t| t.confidence_ms));
         let twin_out = match twin.as_mut() {
+            Some((dark, d)) if retraced && t > 0 => {
+                Some(d.denoise_retraced_frame(&dark.frame(t).input(), &dark.retrace(t, divisor))?)
+            }
             Some((dark, d)) => Some(d.denoise_frame(&dark.frame(t).input())?),
             None => None,
         };
+        if let Some(step) = step_size
+            && t >= scenario.step_frame
+            && settle.is_none()
+        {
+            let got = metrics::mean_luminance(&out.color, &f.surface);
+            let want = metrics::mean_luminance(&f.truth, &f.surface);
+            if got
+                .zip(want)
+                .is_some_and(|(g, w)| (g - w).abs() < LAG_TOLERANCE * step)
+            {
+                settle = Some(t - scenario.step_frame);
+            }
+        }
         if scenario.kind == GiScenarioKind::LightStep && t >= scenario.step_frame && lag.is_none() {
             let got = metrics::mean_bias(&out.color, &f.truth, &f.surface);
             if got.is_some_and(|b| b.abs() < LAG_TOLERANCE) {
@@ -529,7 +737,8 @@ pub fn run_scenario_with<D: GiDenoise>(
             rmse.add(r);
             bias.add(metrics::mean_bias(&out.color, &f.truth, &f.surface));
             history.add(metrics_mean(&out.history_len));
-            if let Some((prev_raw, prev_out)) = previous.as_ref() {
+            trust.add(frame_confidence.as_ref().map(GiConfidence::mean));
+            if let Some((prev_raw, prev_out, prev_truth)) = previous.as_ref() {
                 let settled: Vec<bool> = out.history_len.iter().map(|l| *l > 1.0).collect();
                 raw_flicker.add(metrics::temporal_flicker(
                     prev_raw, &f.noisy, &f.motion, &settled, f.width,
@@ -537,6 +746,11 @@ pub fn run_scenario_with<D: GiDenoise>(
                 flicker.add(metrics::temporal_flicker(
                     prev_out, &out.color, &f.motion, &settled, f.width,
                 ));
+                if moving {
+                    moving_flicker.add(metrics::reference_differenced_flicker(
+                        prev_out, &out.color, prev_truth, &f.truth, &f.surface,
+                    ));
+                }
             }
             raw_edge.add(metrics::relative_mean_abs_error(
                 &f.noisy,
@@ -562,8 +776,11 @@ pub fn run_scenario_with<D: GiDenoise>(
                 let fresh: Vec<bool> = out.history_len.iter().map(|l| *l > 0.0 && *l < 1.5).collect();
                 disoccluded.add(metrics::relative_rmse(&out.color, &f.truth, &fresh));
             }
+            if moving {
+                moving_score.add_frame(scenario, t, &f, &out);
+            }
         }
-        previous = Some((f.noisy, out.color));
+        previous = Some((f.noisy, out.color, f.truth));
     }
     Ok(GiDenoiseReport {
         scenario: scenario.kind,
@@ -582,8 +799,77 @@ pub fn run_scenario_with<D: GiDenoise>(
         edge_leak: leak.get(),
         disoccluded_rel_rmse: disoccluded.get(),
         lag_frames: lag,
+        settle_frames: settle,
+        mean_confidence: trust.get(),
+        retraces,
+        gpu_ms: gpu_ms.get(),
+        confidence_gpu_ms: confidence_gpu_ms.get(),
+        moving_shadow_trail: moving.then(|| moving_score.trail.map(|m| m.get().unwrap_or(0.0))),
+        moving_shadow_lead: moving.then(|| moving_score.lead.map(|m| m.get().unwrap_or(0.0))),
+        moving_shadow_still: moving.then(|| moving_score.still.get()).flatten(),
+        moving_shadow_flicker: moving.then(|| moving_flicker.get()).flatten(),
         mean_history: history.get().unwrap_or(0.0),
     })
+}
+
+/// Frames `t`'s pixel light has been unchanged (capped at [`MOVING_SHADOW_STILL_AGE`]): 0 means it
+/// changed this frame, [`MOVING_SHADOW_STILL_AGE`] means it has been steady for that long.
+fn light_age(scenario: &GiScenario, t: u32, x: i64) -> usize {
+    let lit = scenario.lit_at(t, x);
+    let mut age = 0usize;
+    while age < MOVING_SHADOW_STILL_AGE && t > age as u32 && scenario.lit_at(t - 1 - age as u32, x) == lit {
+        age += 1;
+    }
+    age
+}
+
+/// The moving-shadow trail, lead and still accumulators.
+#[derive(Default)]
+struct MovingShadowScore {
+    trail: [Mean; 10],
+    lead: [Mean; 10],
+    still: Mean,
+}
+
+impl MovingShadowScore {
+    /// One frame's trail, lead and still error, bucketed by [`light_age`]: per-pixel relative
+    /// error `|out − truth| / truth` (a shadowed pixel's truth is a quarter of a lit one's, so
+    /// each pixel is normalised by its own truth). Trail pixels are lit, lead pixels shadowed;
+    /// "still" are interior pixels unchanged for at least [`MOVING_SHADOW_STILL_AGE`] frames.
+    fn add_frame(
+        &mut self,
+        scenario: &GiScenario,
+        t: u32,
+        f: &GiScenarioFrame,
+        out: &super::GiDenoiseOutput,
+    ) {
+        let w = i64::from(f.width);
+        let h = i64::from(f.height);
+        for (i, on) in f.surface.iter().enumerate() {
+            if !*on {
+                continue;
+            }
+            let x = i as i64 % w;
+            let y = i as i64 / w;
+            let truth_l = luminance(f.truth[i]);
+            if truth_l <= 0.0 {
+                continue;
+            }
+            let err = (luminance(out.color[i]) - truth_l).abs() / truth_l;
+            let age = light_age(scenario, t, x);
+            if age >= MOVING_SHADOW_STILL_AGE {
+                if x > 4 && x + 4 < w && y > 4 && y + 4 < h {
+                    self.still.add(Some(err));
+                }
+            } else if age < 10 {
+                if scenario.lit_at(t, x) {
+                    self.trail[age].add(Some(err));
+                } else {
+                    self.lead[age].add(Some(err));
+                }
+            }
+        }
+    }
 }
 
 fn metrics_mean(values: &[f32]) -> Option<f32> {
@@ -737,5 +1023,154 @@ mod tests {
             sc.validate(),
             Err(GiDenoiseError::InvalidSetting { name: "pan_px", .. })
         ));
+        let mut sc = GiScenario::new(GiScenarioKind::MovingShadow);
+        sc.shadow_speed = 40;
+        assert!(matches!(
+            sc.validate(),
+            Err(GiDenoiseError::InvalidSetting {
+                name: "shadow_speed",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn moving_shadow_band_sweeps_and_has_no_box() {
+        let sc = GiScenario::new(GiScenarioKind::MovingShadow);
+        // No box anywhere: no pixel at the box's 5 m depth (only the wall and the floor).
+        let f = sc.frame(0);
+        assert!(f.guide.iter().all(|g| g[3] != 5.0), "no 5 m box in moving_shadow");
+        // At speed 1 the band's left edge advances one world column a frame (the band sweeps
+        // toward column 0): column 0 is lit at frame 0, shadowed from frame 1 until frame 16.
+        assert!(sc.lit_at(0, 0));
+        assert!(!sc.lit_at(1, 0));
+        assert!(!sc.lit_at(16, 0));
+        assert!(sc.lit_at(17, 0));
+        // The far end of the band: column 48 is shadowed at frame 0 and lit once the band passes.
+        assert!(!sc.lit_at(0, 48));
+        assert!(sc.lit_at(48, 48));
+    }
+
+    #[test]
+    fn moving_shadow_reports_trail_lead_and_still() {
+        for spp in [1, 4] {
+            for speed in [1, 2, 4] {
+                let sc = GiScenario {
+                    kind: GiScenarioKind::MovingShadow,
+                    shadow_speed: speed,
+                    spp,
+                    ..GiScenario::new(GiScenarioKind::MovingShadow)
+                };
+                let r = run_scenario(&sc, &GiDenoiseSettings::default()).expect("moving shadow");
+                let trail = r.moving_shadow_trail.expect("trail");
+                let lead = r.moving_shadow_lead.expect("lead");
+                let still = r.moving_shadow_still.expect("still");
+                let flicker = r.moving_shadow_flicker.expect("flicker");
+                assert!(trail.iter().all(|e| e.is_finite()), "{trail:?}");
+                assert!(lead.iter().all(|e| e.is_finite()), "{lead:?}");
+                assert!(still.is_finite(), "{still}");
+                assert!(flicker.is_finite(), "{flicker}");
+                // A converged interior (still) pixel is far quieter than a pixel whose light
+                // just changed (trail age 0), whatever the speed.
+                assert!(
+                    still < trail[0],
+                    "spp {spp} speed {speed}: still {still} vs trail0 {}",
+                    trail[0]
+                );
+            }
+        }
+    }
+
+    /// Rule (a) across its band and floor: prints the moving-shadow trail, still-area error and
+    /// flicker at every spp and speed of the test below, against the detector off.
+    #[test]
+    #[ignore = "measurement: the change detector's band and floor on the moving shadow, prints only"]
+    fn fast_change_detector_band_sweep() {
+        for spp in [1, 4] {
+            for speed in [1, 2, 4] {
+                let sc = GiScenario {
+                    kind: GiScenarioKind::MovingShadow,
+                    shadow_speed: speed,
+                    spp,
+                    ..GiScenario::new(GiScenarioKind::MovingShadow)
+                };
+                let base = run_scenario(&sc, &GiDenoiseSettings::default()).expect("base");
+                let trail =
+                    |r: &GiDenoiseReport| -> f32 { r.moving_shadow_trail.unwrap_or_default().iter().sum() };
+                eprintln!(
+                    "sweep spp {spp} speed {speed} off: trail {:.4} still {:.4} flicker {:.4}",
+                    trail(&base),
+                    base.moving_shadow_still.unwrap_or(f32::NAN),
+                    base.moving_shadow_flicker.unwrap_or(f32::NAN)
+                );
+                for band in [1.0, 2.0, 2.5, 3.0] {
+                    for floor in [0.05, 0.1] {
+                        let settings = GiDenoiseSettings {
+                            fast_frames: 3.0,
+                            fast_band: band,
+                            fast_floor: floor,
+                            fast_restart: 1.0,
+                            ..GiDenoiseSettings::default()
+                        };
+                        let r = run_scenario(&sc, &settings).expect("fast");
+                        eprintln!(
+                            "sweep spp {spp} speed {speed} band {band} floor {floor}: trail {:.4} still {:.4} flicker {:.4}",
+                            trail(&r),
+                            r.moving_shadow_still.unwrap_or(f32::NAN),
+                            r.moving_shadow_flicker.unwrap_or(f32::NAN)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rule (a), the short-average change detector: with `fast_frames` on, a pixel whose light
+    /// changed (the shadow swept over it) has its history cut toward a restart, so the trailing
+    /// edge settles faster and the still interior is left alone. The trail error falls without a
+    /// matching rise in the still-area error or the reference-differenced flicker.
+    #[test]
+    fn fast_change_detector_lowers_the_trail_without_raising_still_or_flicker() {
+        for spp in [1, 4] {
+            for speed in [1, 2, 4] {
+                let sc = GiScenario {
+                    kind: GiScenarioKind::MovingShadow,
+                    shadow_speed: speed,
+                    spp,
+                    ..GiScenario::new(GiScenarioKind::MovingShadow)
+                };
+                let base = run_scenario(&sc, &GiDenoiseSettings::default()).expect("base");
+                // The detector on at its default band and floor.
+                let fast_settings = GiDenoiseSettings {
+                    fast_frames: 3.0,
+                    fast_restart: 1.0,
+                    ..GiDenoiseSettings::default()
+                };
+                let fast = run_scenario(&sc, &fast_settings).expect("fast");
+                let base_trail: f32 = base.moving_shadow_trail.expect("base trail").iter().sum();
+                let fast_trail: f32 = fast.moving_shadow_trail.expect("fast trail").iter().sum();
+                let base_still = base.moving_shadow_still.expect("base still");
+                let fast_still = fast.moving_shadow_still.expect("fast still");
+                let base_flicker = base.moving_shadow_flicker.expect("base flicker");
+                let fast_flicker = fast.moving_shadow_flicker.expect("fast flicker");
+                eprintln!(
+                    "spp {spp} speed {speed}: trail {base_trail:.4} -> {fast_trail:.4}; \
+                     still {base_still:.4} -> {fast_still:.4}; flicker {base_flicker:.4} -> {fast_flicker:.4}"
+                );
+                assert!(
+                    fast_trail < base_trail,
+                    "spp {spp} speed {speed}: trail {fast_trail} not below {base_trail}"
+                );
+                // The still interior and the flicker must not get materially worse.
+                assert!(
+                    fast_still <= base_still * 1.5 + 1e-3,
+                    "spp {spp} speed {speed}: still {fast_still} vs {base_still}"
+                );
+                assert!(
+                    fast_flicker <= base_flicker * 1.5 + 1e-3,
+                    "spp {spp} speed {speed}: flicker {fast_flicker} vs {base_flicker}"
+                );
+            }
+        }
     }
 }

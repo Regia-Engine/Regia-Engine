@@ -42,5 +42,7 @@ LayerFile(
   A record goes to the file of the first layer (by name) it belongs to that is stored in its own file. Only the
   single-file level form is split.
 
-Migration: v1 is the first version. A shape change bumps `LAYER_FILE_FORMAT_VERSION`, adds a migrator and an
-`upgrade-project` entry, and re-records the hash (`cargo xtask check-formats --update`).
+Migration: v1 is the first version. `regia upgrade-project` lists a layer file with the scene version of its records and
+rewrites them at the current one, with the components inside; the level and its layer files are checked as one level
+before anything is written. A shape change bumps `LAYER_FILE_FORMAT_VERSION`, adds a migrator to
+`regia_scene::layer_file::migrate_layer_file`, and re-records the hash (`cargo xtask check-formats --update`).

@@ -8,6 +8,8 @@ call that does the same thing.
 The page is a test. `cargo test -p regia_editor --test book_tutorials` reads the `regia agent
 call` lines below and runs them, in order, against a headless editor; a step the editor refuses,
 or a `# expect` that does not hold, fails the test with this page's line number.
+`cargo xtask walkthrough --release DIR` runs the same steps against a packaged release
+([Game-developer walkthrough](../agents/walkthrough.md#tutorials-against-a-release)).
 
 The graph format and every node kind are on [Material graphs](../agents/material-graph.md); the
 panel's whole agent surface is on [Material graph editor](../agents/material-graph-editor.md).
@@ -17,7 +19,7 @@ panel's whole agent surface is on [Material graph editor](../agents/material-gra
 Make a project as in [your first scene](editor-first-scene.md#step-1-a-new-project-from-a-template),
 and start a headless editor on it if an agent is driving:
 
-```sh
+```sh,tutorial=new-project
 regia new "First Material" --template blank
 cd first_material
 ```
@@ -31,7 +33,7 @@ layout** brings back a closed tab) and press **New** for an empty, unsaved graph
 `assets/materials/painted_metal.matgraph.ron` in the path field next to it, which **Save as**
 uses at the end. The agent call creates the graph with its path in one step:
 
-```sh
+```sh,tutorial=open-graph
 regia agent call editor.matgraph_open '{"create":true,"path":"assets/materials/painted_metal.matgraph.ron"}'
 ```
 
@@ -45,7 +47,7 @@ node** for a `Param` node reading `tint`, a `VertexColor` node, a `Swizzle` that
 `rgb`, and a `Mul`. Adding a node has no keyboard shortcut; every node edit is one step on the
 editor's undo stack.
 
-```sh
+```sh,tutorial=add-nodes
 regia agent call editor.matgraph_edit '{"op":"params","params":[{"name":"tint","value":{"Color":[0.8,0.2,0.1]}}]}'
 regia agent call editor.matgraph_edit '{"op":"add","name":"tint_value","node":"Param(\"tint\")"}'
 regia agent call editor.matgraph_edit '{"op":"add","name":"vcol","kind":"VertexColor"}'
@@ -59,7 +61,7 @@ Drag from an output pin to an input pin to connect them: `tint_value` into the `
 `base`, `rgb` into `b`. Then wire `base` into the **Surface** box's `base_color` (or right-click
 `base` ▸ **Drive output**). A slot left unwired is a compile error shown on its node.
 
-```sh
+```sh,tutorial=wire
 regia agent call editor.matgraph_edit '{"op":"connect","from":"tint_value","to":"base","slot":"a"}'
 regia agent call editor.matgraph_edit '{"op":"connect","from":"rgb","to":"base","slot":"b"}'
 regia agent call editor.matgraph_edit '{"op":"output","slot":"base_color","from":"base"}'
@@ -72,14 +74,14 @@ The panel compiles after every edit and shows **compiles** or the error count in
 `editor.matgraph_compile` runs the full check (the generated shader code is composed into the
 forward pass) and answers the shader key and the parameters' slots:
 
-```sh
+```sh,tutorial=compile
 regia agent call editor.matgraph_compile  # expect /ok == true
 ```
 
 **Ctrl+Z** undoes the last edit (the base-color wire) and **Ctrl+Shift+Z** (or **Ctrl+Y**)
 redoes it, in the panel as everywhere in the editor:
 
-```sh
+```sh,tutorial=undo-redo
 regia agent call editor.undo
 regia agent call editor.matgraph_state  # expect /outputs/base_color == null
 regia agent call editor.redo
@@ -99,7 +101,7 @@ Press **Save as** (the path field's path; later saves use **Save**; the agent's
 `editor.matgraph_save`). The graph is written next to a
 `.matgraph.layout.ron` sidecar that holds only the canvas positions:
 
-```sh
+```sh,tutorial=save
 regia agent call editor.matgraph_save  # expect /ok == true
 ```
 

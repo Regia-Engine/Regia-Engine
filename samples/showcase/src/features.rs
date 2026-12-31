@@ -262,6 +262,8 @@ pub struct GrassPlan {
     pub set: GrassSet,
     /// Its mask, baked from the heightfield and the splat packs.
     pub mask: GrassMask,
+    /// The splat weights the mask was baked with, for a set loaded at runtime.
+    pub painted: Option<std::sync::Arc<LayerWeightMap>>,
 }
 
 /// The splat weights of the scene's packs as a layer weight map: layer `k` is channel `k % 4` of pack
@@ -387,7 +389,11 @@ fn build_grass(
         },
     )
     .map_err(|e| bad(e.to_string()))?;
-    Ok(GrassPlan { set, mask })
+    Ok(GrassPlan {
+        set,
+        mask,
+        painted: painted.map(std::sync::Arc::new),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

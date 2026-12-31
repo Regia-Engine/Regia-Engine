@@ -110,7 +110,8 @@ fn save_hook(world: &World, kind: &str) -> Option<crate::doc_autosave::DocSaveHo
         .and_then(|registry| registry.save_hook(kind))
 }
 
-fn display_path(root: Option<&Path>, path: &Path) -> String {
+/// `path` for people and agents: project-relative with `/` separators, else [`user_path`].
+pub(crate) fn display_path(root: Option<&Path>, path: &Path) -> String {
     match root.and_then(|root| path.strip_prefix(root).ok()) {
         Some(rel) => crate::content::slash_path(rel),
         None => user_path(path),
@@ -375,6 +376,12 @@ fn save_one(world: &mut World, doc: &DirtyDoc) -> Result<(), String> {
 /// caller's choice: pass them). An id that is not dirty is skipped.
 pub fn save_documents(world: &mut World, ids: &[String]) -> SaveOutcome {
     let _span = tracing::info_span!(target: "regia_editor", "save_all_documents").entered();
+    if let Err(err) = crate::guarded_save::precheck(world) {
+        return SaveOutcome {
+            failed: vec![("project".into(), err.to_string())],
+            ..Default::default()
+        };
+    }
     let docs = dirty_documents(world);
     let shell = shell_rows(world);
     let mut out = SaveOutcome::default();
@@ -538,6 +545,9 @@ impl SaveAllDialog {
     }
 }
 
+/// The dialog's key in the editor's dialog stack (`editor.dialogs`).
+pub const DIALOG_KEY: &str = "save_all";
+
 /// Opens the dialog (File ▸ Save all, or the close).
 pub fn open_dialog(world: &mut World, purpose: SavePurpose) {
     world
@@ -564,9 +574,10 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
         SavePurpose::SaveAll => "Save all",
         SavePurpose::Close | SavePurpose::LevelSwitch(_) => "Unsaved changes",
     };
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
+    // One of the editor's stacked dialogs (ADR-16010): Escape reaches it only on top.
+    let keys = crate::dialog_stack::begin(ctx, world, DIALOG_KEY, title);
+    let shown = crate::dialog_chrome::dialog(title)
+        .order(keys.order())
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             if rows.is_empty() {
@@ -601,23 +612,24 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
             }
             // File ▸ Save all with nothing unsaved: the sentence above and one Close (ADR-8583).
             if rows.is_empty() && matches!(purpose, SavePurpose::SaveAll) {
-                let close = crate::agent_parity::action_button_text(
-                    ui,
-                    &crate::agent_parity::SAVE_ALL_CANCEL,
-                    tr!("ed-save-all-dialog-close", "Close"),
-                );
+                let close = crate::dialog_chrome::footer(ui, |ui| {
+                    crate::agent_parity::action_button_styled_text(
+                        ui,
+                        &crate::agent_parity::SAVE_ALL_CANCEL,
+                        crate::controls::ButtonKind::Secondary,
+                        &tr!("ed-save-all-dialog-close", "Close"),
+                    )
+                });
                 if !dialog.focus_asked {
                     close.request_focus();
                     dialog.focus_asked = true;
                 }
-                if close.clicked()
-                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
+                if close.clicked() || keys.escape(ui.ctx()) {
                     choice = Some(SaveDecision::Cancel);
                 }
                 return;
             }
-            ui.horizontal(|ui| {
+            crate::dialog_chrome::footer(ui, |ui| {
                 let actions = if crate::window_session::accept_first(world) {
                     [
                         SaveDecision::Saved { extra: Vec::new() },
@@ -637,7 +649,12 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
                         SaveDecision::DontSave => &crate::agent_parity::SAVE_ALL_DONT_SAVE,
                         SaveDecision::Cancel => &crate::agent_parity::SAVE_ALL_CANCEL,
                     };
-                    let response = crate::agent_parity::action_button(ui, definition);
+                    let kind = if matches!(&action, SaveDecision::Saved { .. }) {
+                        crate::controls::ButtonKind::Primary
+                    } else {
+                        crate::controls::ButtonKind::Secondary
+                    };
+                    let response = crate::agent_parity::action_button_styled(ui, definition, kind, None);
                     if matches!(&action, SaveDecision::Saved { .. }) && !dialog.focus_asked {
                         response.request_focus();
                         dialog.focus_asked = true;
@@ -646,11 +663,18 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
                         choice = Some(action);
                     }
                 }
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                if keys.escape(ui.ctx()) {
                     choice = Some(SaveDecision::Cancel);
                 }
             });
         });
+    crate::dialog_stack::end(
+        ctx,
+        world,
+        DIALOG_KEY,
+        keys,
+        shown.map(|inner| inner.response.layer_id),
+    );
     world.insert_resource(dialog);
     if let Some(choice) = choice {
         SaveAllDialog::choose(world, choice, extra);
@@ -704,7 +728,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "true closes the open dialog as its Cancel (or, with nothing unsaved, Close) button does: nothing saved, a close or level switch does not go ahead. `cancelled` says whether one was open.",
                 },
             ],
-            result: "{ documents } (dialog / list), { cancelled, dialog: false } (cancel) or { saved, failed: [{id, error}], skipped, queued, thumbnail, documents, shell_results: [{id, error}] }",
+            result: "{ documents } (dialog / list), { cancelled, dialog: false } (cancel) or { revision, saved, failed: [{id, error}], skipped, queued, thumbnail, documents, shell_results: [{id, error}] }",
             mutating: true,
             permission: Permission::Assets,
         },
@@ -756,6 +780,7 @@ fn editor_save_all(world: &mut World, params: &Value) -> Result<Value, RpcError>
         open_dialog(world, SavePurpose::SaveAll);
         return Ok(json!({ "documents": documents(world), "dialog": true }));
     }
+    crate::guarded_save::precheck(world).map_err(crate::guarded_save::SaveError::rpc)?;
     let ids: Vec<String> = match params.get("ids") {
         None | Some(Value::Null) => all_documents(world)
             .into_iter()
@@ -779,6 +804,14 @@ fn editor_save_all(world: &mut World, params: &Value) -> Result<Value, RpcError>
     let thumbnail =
         (!outcome.saved.is_empty() && outcome.failed.is_empty()).then(|| refresh_project_thumbnail(world));
     if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "revision".into(),
+            json!(
+                world
+                    .get_resource::<crate::guarded_save::ProjectSession>()
+                    .map(|s| s.revision())
+            ),
+        );
         object.insert("thumbnail".into(), thumbnail.unwrap_or(Value::Null));
         object.insert("documents".into(), json!(documents(world)));
         let shell_results: Vec<Value> = world

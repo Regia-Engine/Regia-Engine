@@ -7,6 +7,7 @@ use super::*;
 /// The pipeline keys [`FrameRenderer::warm_pipeline_key`] builds (ADR-2018). Every key a
 /// built-in step of `FRAME_STEPS` declares is here, and every key here is declared by a step.
 pub(super) const WARM_KEYS: &[&str] = &[
+    "glass_caustics",
     "blue_noise",
     "tsr",
     "taau_resolve",
@@ -26,8 +27,8 @@ pub(super) const WARM_KEYS: &[&str] = &[
 
 impl FrameRenderer {
     /// Takes the device-level pipeline state `warmed` built on a warm worker (the forward/shadow
-    /// pipeline sets and their layouts, the post chain's per-format pipelines, the high-end
-    /// passes' pipelines), so this renderer's frames do not create them again
+    /// pipeline sets and their layouts, the post chain's per-format pipelines, the high-end,
+    /// ambient-occlusion, contact-shadow and temporal-upscale passes' pipelines), so this renderer's frames do not create them again
     /// (`pipeline_warm`). Each part moves whole where this renderer has none yet; frame state
     /// (targets, exposure, histories, caches) never moves, so frames are unchanged. Returns
     /// whether anything moved.
@@ -43,16 +44,27 @@ impl FrameRenderer {
         let mut moved = false;
         let same_anisotropy = warmed.material_anisotropy() == self.material_anisotropy();
         let same_epoch = self.shader_epoch == warmed.shader_epoch;
+        let mut adopted_culler = false;
         if self.pipes.is_none() && warmed.pipes.is_some() && same_anisotropy {
             self.pipes = warmed.pipes.take();
             moved = true;
+            if same_epoch {
+                moved |= self.culler.adopt_pipelines(&mut warmed.culler, true);
+                adopted_culler = true;
+                moved |= self.graph_cache.adopt_from(&mut warmed.graph_cache);
+            }
         } else if same_anisotropy
             && same_epoch
             && let (Some(own), Some(copy)) = (self.pipes.as_mut(), warmed.pipes.as_mut())
             && own.same_layouts(copy)
         {
             moved |= own.adopt_keyed_sets(copy);
-            moved |= self.culler.adopt_color_pipelines(&mut warmed.culler);
+            moved |= self.culler.adopt_pipelines(&mut warmed.culler, true);
+            adopted_culler = true;
+            moved |= self.graph_cache.adopt_from(&mut warmed.graph_cache);
+        }
+        if same_epoch && !adopted_culler {
+            moved |= self.culler.adopt_pipelines(&mut warmed.culler, false);
         }
         if let Some(post) = warmed.post.as_mut() {
             moved |= self
@@ -60,9 +72,19 @@ impl FrameRenderer {
                 .get_or_insert_with(crate::post_pass::PostChain::default)
                 .adopt_pipelines(post, same_epoch);
         }
+        // The texture views and stereo eyes this renderer draws later seed their chains from it.
+        if same_epoch {
+            if let Some(post) = self.post.as_ref() {
+                post.publish_to(&mut self.post_shared);
+            }
+            moved |= self.gizmo_renderer.adopt_pipelines(&mut warmed.gizmo_renderer);
+        }
         moved |= self.highend.adopt_pipelines(&mut warmed.highend);
         moved |= self.visbuffer.adopt_pipelines(&mut warmed.visbuffer);
         moved |= self.radiance_cache.adopt_pipelines(&mut warmed.radiance_cache);
+        moved |= self.ssao_pass.adopt_pipelines(&mut warmed.ssao_pass);
+        moved |= self.contact_pass.adopt_pipelines(&mut warmed.contact_pass);
+        moved |= self.taau_pass.adopt_pipelines(&mut warmed.taau_pass);
         moved
     }
 
@@ -129,6 +151,7 @@ impl FrameRenderer {
         targets: &[crate::GraphTarget],
         options: crate::GraphWarmOptions,
     ) -> Result<usize, RenderError> {
+        let _brdf_frame = crate::brdf_energy::begin_brdf_frame();
         let d = &device.device;
         if self.pipes.is_none() {
             let q = crate::device::TrackedQueue::observe(&device.queue);
@@ -407,6 +430,32 @@ impl FrameRenderer {
         self.graph_cache.settle();
     }
 
+    /// Builds every render pipeline this frame's passes and material variants can need.
+    ///
+    /// Applies the frame's extra lights, runs [`Self::warm_extracted`], waits until every
+    /// queued material-graph build has finished, then builds the blended and transmission
+    /// variants of the sets that landed. A host calls this during loading. After it returns,
+    /// drawing the same frame creates no pipeline for those passes (ADR-16432).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::warm_extracted`], or a blended or transmission variant failed to build.
+    pub fn prewarm_passes(
+        &mut self,
+        device: &RenderDevice,
+        frame: &crate::ExtractedFrame,
+        format: wgpu::TextureFormat,
+        readable: bool,
+    ) -> Result<(), RenderError> {
+        self.set_lights_views(&frame.lights_views);
+        self.warm_extracted(device, frame, format, readable)?;
+        // Sets still compiling when the warm's graph budget ended land here. Their blend
+        // variants are built with the sets the warm frame already had.
+        self.settle_material_graphs();
+        self.prewarm_deferred_variants()?;
+        Ok(())
+    }
+
     /// [`Self::settle_material_graphs`] for at most `budget`: installs the builds that land
     /// in time and returns whether every queued build landed. The rest keep building on the
     /// workers and are installed by the frames that follow (their draws use the standard
@@ -595,10 +644,9 @@ impl FrameRenderer {
     /// pipelines, including the cull-none set a double-sided pane draws with
     /// ([`Self::prewarm_glass`]), and a double-sided material the cull-none forward, depth and
     /// shadow pipelines, instanced variants included ([`Self::prewarm_double_sided`]), so the
-    /// frame path does not compile them. A filmed material builds its `THIN_FILM` variant. The
-    /// velocity pass (back-face and cull-none) is built
-    /// here too. Other pipelines are built by the first frame or [`crate::SharedPassDraw`]
-    /// prewarms.
+    /// frame path does not compile them. A filmed material builds its `THIN_FILM` variant, a
+    /// weathered one its `WEATHERING`. The velocity pass (back-face and cull-none) is built here
+    /// too. Other pipelines are built by the first frame or [`crate::SharedPassDraw`] prewarms.
     ///
     /// # Errors
     ///
@@ -610,6 +658,10 @@ impl FrameRenderer {
         meshes: &[FrameMesh<'_>],
         max_instances: u32,
     ) -> Result<(), RenderError> {
+        self.forward_card_maps = meshes.iter().any(|mesh| mesh.material.hair.enabled);
+        // The same latch as `render_into`: a prewarm inside an open frame keeps that frame's
+        // model, and a prewarm on its own holds one model until it returns (ADR-15816).
+        let _brdf_frame = crate::brdf_energy::begin_brdf_frame();
         let d = &device.device;
         let q = crate::device::TrackedQueue::observe(&device.queue);
         crate::pipeline_warm::warm_checkpoint()?;
@@ -654,6 +706,7 @@ impl FrameRenderer {
             self.skin_generation += 1;
             self.skin_bytes.clear();
             self.objects.clear();
+            self.object_pool.free.clear();
         }
         self.decal_receiver.share_pipelines(device.shared_pipelines());
         if let Some(skin) = self.skin_buf.clone() {
@@ -668,6 +721,53 @@ impl FrameRenderer {
         self.skin_compute.prewarm(device);
         let materials: Vec<&LabMaterial> = meshes.iter().map(|mesh| mesh.material).collect();
         self.prewarm_material_variants(device, &materials)
+    }
+
+    /// Makes `materials` resident before their first draw, so that frame builds nothing for them.
+    ///
+    /// For each material not resident yet this does what its first draw would: uploads its
+    /// constants and textures, creates its texture stream (the `material_stream_new` work: a
+    /// streamed material's first-use levels and views) and its bind group, under the key the
+    /// ECS path draws it with ([`crate::shading_model::material_key`]). It also prewarms the
+    /// material-driven pipeline variants ([`Self::prewarm`] does the same for its meshes'
+    /// materials). Prepared keys are pinned like prewarmed ones (the idle eviction skips them);
+    /// [`Self::unpin_keys`] with their keys lets them be evicted again. A material already
+    /// resident is only pinned.
+    ///
+    /// Streaming follows the policy the renderer holds now: publish the level's policy first
+    /// ([`Self::publish_texture_streaming_policy`]; the render plugin publishes the profile's
+    /// before its first frame) or a streamed material uploads whole here and keeps that
+    /// unstreamed entry. Uses no frame: [`Self::frame_index`] does not move.
+    ///
+    /// # Errors
+    ///
+    /// The forward pipelines failed to build, a material failed to build, or a pipeline
+    /// variant failed to build.
+    #[tracing::instrument(skip_all, fields(materials = materials.len()))]
+    pub fn prepare_materials(
+        &mut self,
+        device: &RenderDevice,
+        materials: &[std::sync::Arc<crate::CpuMaterial>],
+    ) -> Result<(), RenderError> {
+        let d = &device.device;
+        let q = crate::device::TrackedQueue::observe(&device.queue);
+        crate::pipeline_warm::warm_checkpoint()?;
+        if self.pipes.is_none() {
+            self.pipes = Some(build_pipes(
+                d,
+                &q,
+                device.shared_pipelines(),
+                self.material_anisotropy(),
+            )?);
+        }
+        let now = self.frame_index;
+        for material in materials {
+            let key = crate::shading_model::material_key(material);
+            self.ensure_material(d, &q, key, material, now)?;
+            self.pinned.insert(key);
+        }
+        let refs: Vec<&LabMaterial> = materials.iter().map(|material| &**material).collect();
+        self.prewarm_material_variants(device, &refs)
     }
 
     /// The material-driven part of [`Self::prewarm`] (ADR-10738): for `materials`, the material
@@ -760,6 +860,15 @@ impl FrameRenderer {
         if !filmed.is_empty() {
             self.prewarm_thin_film(device, GlassPipelineTarget::HDR, &filmed)?;
         }
+        // The weathering variants, for the same reason.
+        let weathered: Vec<&LabMaterial> = materials
+            .iter()
+            .copied()
+            .filter(|material| material.has_weathering())
+            .collect();
+        if !weathered.is_empty() {
+            self.prewarm_weathering(device, GlassPipelineTarget::HDR, &weathered)?;
+        }
         // The scattering variants, once a frame has shown this renderer's profile scatters. The
         // first frames of a new renderer build them where they may wait, or draw without the blur.
         if self.subsurface.wanted() {
@@ -851,6 +960,7 @@ impl FrameRenderer {
                     studio_off,
                     restir_di: false,
                     extras,
+                    brdf: crate::brdf_energy::stamp_brdf(),
                 };
                 if !pipes.sets.contains_key(&key) {
                     let built = build_pipeline_set(d, pipes, key);
@@ -973,8 +1083,17 @@ impl FrameRenderer {
                 &mat_bgl,
             )?;
             crate::pipeline_warm::warm_checkpoint()?;
-            self.culler
-                .instanced_depth_pipeline(d, &view_bgl, &mat_bgl, true, samples, mask)?;
+            self.culler.instanced_depth_pipeline(
+                d,
+                &view_bgl,
+                &mat_bgl,
+                crate::gpu_driven::DepthPipeKey {
+                    double_sided: true,
+                    samples,
+                    alpha_test: mask,
+                    silhouette: 0,
+                },
+            )?;
             crate::pipeline_warm::warm_checkpoint()?;
         }
         Ok(4)
@@ -1025,6 +1144,7 @@ impl FrameRenderer {
                 restir_di: false,
                 // The per-frame forward blocks the next frame composes (ADR-10861).
                 extras,
+                brdf: crate::brdf_energy::stamp_brdf(),
             },
         )
     }
@@ -1090,6 +1210,62 @@ impl FrameRenderer {
         Ok(targets.len())
     }
 
+    /// Builds the display passes' pipelines play can switch on after the warm frame: every post
+    /// chain variant for `format` and for texture views (`PostChain::prewarm_variants`,
+    /// published to the renderer's shared post objects so each new view or eye chain starts
+    /// with them) and every gizmo style for `format`, for offscreen captures (`Rgba8Unorm`) and
+    /// for `Rgba8UnormSrgb`, at the warm's depth sample count. The gizmo key includes the target
+    /// format, so a warm that built only `format` still compiled on the first offscreen or sRGB
+    /// gizmo frame when that format differed. A warm frame without post (a menu), or with bloom,
+    /// auto exposure or gizmos off, otherwise left those to the frame thread on the first stage
+    /// frame that used them. Returns the pipelines built now.
+    ///
+    /// # Errors
+    ///
+    /// A pipeline or SMAA table failed to build, or the warm queue running this shut down
+    /// ([`crate::warm_cancelled`]).
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn prewarm_display_variants(
+        &mut self,
+        device: &RenderDevice,
+        format: wgpu::TextureFormat,
+        multisampled_depth: bool,
+    ) -> Result<usize, RenderError> {
+        crate::pipeline_warm::warm_checkpoint()?;
+        let d = &device.device;
+        let post = self.post.get_or_insert_with(Default::default);
+        post.seed_from(d, &self.post_shared);
+        let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("post prewarm"),
+        });
+        let mut belt = crate::staging::StagingBelt::default();
+        let mut built = post.prewarm_variants(d, &mut belt, &mut encoder, format)?;
+        post.publish_to(&mut self.post_shared);
+        let queue = device.tracked_queue();
+        belt.upload(&queue);
+        queue.submit(std::iter::once(encoder.finish()));
+        belt.after_submit();
+        // Gizmos composite over the finished image. The window uses `format`; offscreen captures
+        // use `Rgba8Unorm` and sRGB views use `Rgba8UnormSrgb`. One entry per distinct format.
+        let mut gizmo_formats = Vec::with_capacity(3);
+        for fmt in [
+            format,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            if !gizmo_formats.contains(&fmt) {
+                gizmo_formats.push(fmt);
+            }
+        }
+        for fmt in gizmo_formats {
+            crate::pipeline_warm::warm_checkpoint()?;
+            built += self
+                .gizmo_renderer
+                .prewarm(&device.tracked(), fmt, multisampled_depth)?;
+        }
+        Ok(built)
+    }
+
     /// The engine's frame warm ([`Self::warm_extracted`]): the decal receiver when effect
     /// layers are installed (or [`Self::set_warm_decals`]), the glass-instance sets when `glass` (the frame can draw one).
     pub(crate) fn prewarm_frame_effects(
@@ -1109,6 +1285,20 @@ impl FrameRenderer {
         crate::pipeline_warm::warm_checkpoint()?;
         self.warm_shared_draw();
         self.prewarm_double_sided_sets(device)?;
+        Ok(())
+    }
+
+    /// Pre-warms registered extension passes (such as fog-of-war overlay) and GPU-driven
+    /// culling compute pipelines during full warms so adopting a warmed renderer or entering
+    /// a match compiles zero pipelines on the frame thread.
+    pub(crate) fn prewarm_extensions_and_culler(&mut self, device: &RenderDevice) -> Result<(), RenderError> {
+        crate::pipeline_warm::warm_checkpoint()?;
+        let _ = self.extension_passes.prewarm(&device.tracked());
+        if crate::gpu_driven::IndirectStrategy::select(&device.capabilities).uses_gpu_objects() {
+            crate::pipeline_warm::warm_checkpoint()?;
+            self.culler.share_pipelines(device.shared_pipelines());
+            let _ = self.culler.prewarm_pipes(&device.device)?;
+        }
         Ok(())
     }
 
@@ -1144,6 +1334,7 @@ impl FrameRenderer {
         // frame had no batch for them (ADR-7885).
         if crate::gpu_driven::IndirectStrategy::select(&device.capabilities).uses_gpu_objects() {
             crate::pipeline_warm::warm_checkpoint()?;
+            self.culler.share_pipelines(device.shared_pipelines());
             asked += usize::from(self.culler.prewarm_pipes(&device.device)?);
         }
         Ok(asked)
@@ -1188,7 +1379,7 @@ impl FrameRenderer {
             // The radiance cache's update and gather (ADR-2085): nothing unless the profile asks.
             "radiance_cache" => self.prewarm_radiance_cache(d)?,
             // Spatiotemporal blue noise (ADR-2075): nothing unless the profile asks for it.
-            "blue_noise" => match self.blue_noise.active().cloned() {
+            "blue_noise" => match self.blue_noise.asked().cloned() {
                 Some(noise) => {
                     self.ssao_pass.set_blue_noise(d, Some(&noise))?;
                     self.highend.set_blue_noise(Some(noise));
@@ -1196,6 +1387,8 @@ impl FrameRenderer {
                 }
                 None => 0,
             },
+            // Glass caustics: nothing unless the profile asks for them.
+            "glass_caustics" => self.prewarm_glass_caustics(device)?,
             // The sun trace (ADR-2035): nothing unless the profile asks for it.
             "sun_shadow_trace" => self.prewarm_sun_trace(device)?,
             // Many-light sampling (ADR-2652): nothing unless the profile asks for it.

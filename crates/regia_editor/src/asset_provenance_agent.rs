@@ -117,7 +117,7 @@ fn provenance(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         ));
     }
     let meta_path = meta_path_for(&source);
-    let meta = match std::fs::read(&meta_path) {
+    let meta = match regia_agent::confined_fs::read(&meta_path) {
         Ok(bytes) => Some(MetaSidecar::from_ron(&bytes).map_err(|e| {
             error(
                 protocol::INVALID_PARAMS,
@@ -165,7 +165,7 @@ fn summary(root: &std::path::Path, policy: Option<&ProvenancePolicy>, limit: usi
     let metas = regia_asset_pipeline::provenance_policy::project_metas(root);
     let mut unreadable = 0u64;
     for (_, path) in &metas {
-        match std::fs::read(path).map(|b| MetaSidecar::from_ron(&b)) {
+        match regia_agent::confined_fs::read(path).map(|b| MetaSidecar::from_ron(&b)) {
             Ok(Ok(meta)) => {
                 let p = meta.provenance.unwrap_or_default();
                 *by_tool.entry(tool_label(&p.tool)).or_default() += 1;

@@ -22,6 +22,9 @@ use regia_ecs::prelude::*;
 use crate::crash::{CrashBurst, FireSize, crash_fire_placements};
 use crate::lights::{ParticleLight, VfxFrameLights};
 
+/// Sentinel `lifetime_frames` value for a fire light that never burns out or fades.
+pub const FIRE_LIGHT_PERSISTENT: u64 = u64::MAX;
+
 /// Frames per second the flicker frequencies are expressed against. A fire's `flicker_hz` is a
 /// rate in this 60 Hz frame clock, so the same frame number always gives the same light.
 pub const FIRE_LIGHT_FRAME_HZ: f64 = 60.0;
@@ -92,10 +95,20 @@ impl FireLight {
         }
     }
 
+    /// Whether this light burns indefinitely ([`FIRE_LIGHT_PERSISTENT`]).
+    #[must_use]
+    pub fn is_persistent(&self) -> bool {
+        self.lifetime_frames == FIRE_LIGHT_PERSISTENT
+    }
+
     /// The fade factor in `[0, 1]`: `1` until the last tenth of the life, then a smooth
-    /// non-increasing fall to `0`, and `0` from `lifetime_frames` on.
+    /// non-increasing fall to `0`, and `0` from `lifetime_frames` on. Persistent lights always
+    /// return `1`.
     pub fn fade(&self, frame: u64) -> f32 {
         let life = self.lifetime_frames;
+        if life == FIRE_LIGHT_PERSISTENT {
+            return 1.0;
+        }
         if frame >= life {
             return 0.0;
         }
@@ -247,12 +260,18 @@ const WRECK_FRAMES: u64 = 12 * 60 * 60;
 ///
 /// Fires are added with [`spawn`](Self::spawn) or [`spawn_crash`](Self::spawn_crash); the
 /// `drive_fire_lights` system adds their current light to [`VfxFrameLights`] once per update and
-/// advances [`frame`](Self::frame). Expired fires are dropped.
+/// advances [`frame`](Self::frame) by 60 frames per gameplay second. Expired fires are dropped.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct FireLights {
     frame: u64,
     fires: Vec<FireLightInstance>,
+    /// The key of each fire of `fires` ([`Self::spawn_keyed`]; 0: none).
+    keys: Vec<u64>,
 }
+
+/// The next key of [`FireLights::spawn_keyed`]: process-wide, so a key held across a restored
+/// [`FireLights`] never names another fire.
+static NEXT_FIRE_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl FireLights {
     /// Moves every fire by `-shift` (spec 78 § 12.2).
@@ -279,12 +298,41 @@ impl FireLights {
 
     /// Adds one fire.
     pub fn spawn(&mut self, fire: FireLightInstance) {
+        self.push(fire);
+    }
+
+    fn push(&mut self, fire: FireLightInstance) {
         self.fires.push(fire);
+        self.keys.push(0);
+    }
+
+    /// Adds one fire that is found and removed by the returned key, whatever other fires come
+    /// and go.
+    pub(crate) fn spawn_keyed(&mut self, fire: FireLightInstance) -> u64 {
+        let key = NEXT_FIRE_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fires.push(fire);
+        self.keys.push(key);
+        key
+    }
+
+    /// The live fire of `key` ([`Self::spawn_keyed`]).
+    pub(crate) fn keyed(&self, key: u64) -> Option<&FireLightInstance> {
+        let at = self.keys.iter().position(|k| *k == key)?;
+        self.fires.get(at)
+    }
+
+    /// Removes the fire of `key`, if it is still there.
+    pub(crate) fn remove_keyed(&mut self, key: u64) {
+        if let Some(at) = self.keys.iter().position(|k| *k == key) {
+            self.keys.remove(at);
+            self.fires.remove(at);
+        }
     }
 
     /// Removes every fire.
     pub fn clear(&mut self) {
         self.fires.clear();
+        self.keys.clear();
     }
 
     /// Adds the fires of a crash site: the wreck's glow at the center (bright, large, orange,
@@ -296,7 +344,7 @@ impl FireLights {
         } else {
             0.0
         };
-        self.fires.push(FireLightInstance {
+        self.push(FireLightInstance {
             position: spec.center + Vec3::new(0.0, 1.5, 0.0),
             radius: 60.0,
             light: FireLight {
@@ -319,7 +367,7 @@ impl FireLights {
             let dist = radius * ((k as f32 + 0.5 + unit(16)) / (spec.count as f32 + 1.0)).sqrt();
             let burn = FIRE_MIN_FRAMES + (unit(32) * (FIRE_MIN_FRAMES as f32)) as u64;
             let (angle_sin, angle_cos) = det_sin_cos(angle);
-            self.fires.push(FireLightInstance {
+            self.push(FireLightInstance {
                 position: spec.center + Vec3::new(angle_cos * dist, 0.8, angle_sin * dist),
                 radius: 20.0 + 12.0 * unit(48),
                 light: FireLight {
@@ -357,7 +405,7 @@ impl FireLights {
                 FireSize::Medium => (0.3, 30.0),
                 FireSize::Large => (0.45, 40.0),
             };
-            self.fires.push(FireLightInstance {
+            self.push(FireLightInstance {
                 position: p.position + Vec3::new(0.0, 0.8, 0.0),
                 radius,
                 light: FireLight {
@@ -394,39 +442,76 @@ impl FireLights {
             .collect()
     }
 
-    /// Drops fires that ended and advances the clock one frame.
-    fn advance(&mut self) {
-        let frame = self.frame;
+    /// The point lights of every fire at the current frame within `max_distance_m` of `eye`
+    /// (`None`: all distances), with nonzero intensity.
+    #[must_use]
+    pub fn candidates_within(&self, eye: Vec3, max_distance_m: Option<f32>) -> Vec<ParticleLight> {
+        let max_d2 = max_distance_m
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| d * d);
         self.fires
-            .retain(|fire| frame < fire.start_frame.saturating_add(fire.light.lifetime_frames));
+            .iter()
+            .filter_map(|fire| {
+                if let Some(limit2) = max_d2
+                    && (fire.position - eye).length_squared() > limit2
+                {
+                    return None;
+                }
+                let age = self.frame.checked_sub(fire.start_frame)?;
+                let sample = fire.light.sample(age);
+                (sample.intensity > 0.0 && fire.radius > 0.0).then(|| ParticleLight {
+                    position: fire.position,
+                    color: [
+                        sample.color[0] * sample.intensity,
+                        sample.color[1] * sample.intensity,
+                        sample.color[2] * sample.intensity,
+                    ],
+                    radius: fire.radius,
+                })
+            })
+            .collect()
+    }
+
+    /// Drops fires that ended and advances the clock one frame. Persistent lights
+    /// ([`FIRE_LIGHT_PERSISTENT`]) are never dropped.
+    pub fn advance_frame(&mut self) {
+        self.advance(1);
+    }
+
+    /// Advances the clock by `frames` and drops the fires that ended before the last of them.
+    fn advance(&mut self, frames: u64) {
+        let Some(more) = frames.checked_sub(1) else { return };
+        let frame = self.frame.saturating_add(more);
+        let burns = |fire: &FireLightInstance| {
+            fire.light.is_persistent() || frame < fire.start_frame.saturating_add(fire.light.lifetime_frames)
+        };
+        let mut fires = self.fires.iter();
+        self.keys.retain(|_| fires.next().is_some_and(burns));
+        self.fires.retain(burns);
         self.frame = frame.saturating_add(1);
     }
 }
 
 /// Adds the fires' current lights to the frame's particle lights (re-ranked under the profile's
-/// light budget together with the effect lights), then advances the fire clock. A paused app holds
-/// the clock: how many idle frames a host runs depends on how fast its clients talk to it, so counting
-/// them would change a later render (ADR-2633).
+/// light budget together with the effect lights), then advances the fire clock with gameplay time.
+/// Held time (a pause, a suspended app) holds the clock: how many idle frames a host runs depends on
+/// how fast its clients talk to it, so counting them would change a later render (ADR-2633).
 pub fn drive_fire_lights(
     time: Option<Res<regia_app::Time>>,
     settings: Res<crate::plugin::VfxSettings>,
     mut fires: ResMut<FireLights>,
     mut frame_lights: ResMut<VfxFrameLights>,
 ) {
-    let paused = time.is_some_and(|time| time.paused);
+    let frames = crate::frame_clock::frames_this_update(time.as_deref());
     if fires.fires.is_empty() {
-        if !paused {
-            fires.frame = fires.frame.saturating_add(1);
-        }
+        fires.frame = fires.frame.saturating_add(frames);
         return;
     }
     let _span = tracing::info_span!("vfx_fire_lights", fires = fires.fires.len()).entered();
     let mut all = std::mem::take(&mut frame_lights.lights);
     all.extend(fires.candidates());
     frame_lights.gather(all, settings.profile.light_budget);
-    if !paused {
-        fires.advance();
-    }
+    fires.advance(frames);
 }
 
 #[cfg(test)]
@@ -657,9 +742,53 @@ mod tests {
             schedule.run(&mut world);
             schedule.run(&mut world);
             assert_eq!(world.resource::<FireLights>().frame(), 0, "live fire {live_fire}");
-            world.resource_mut::<regia_app::Time>().paused = false;
+            let mut time = world.resource_mut::<regia_app::Time>();
+            time.paused = false;
+            time.advance(std::time::Duration::from_secs_f64(1.0 / 60.0));
             schedule.run(&mut world);
             assert_eq!(world.resource::<FireLights>().frame(), 1, "live fire {live_fire}");
+        }
+    }
+
+    /// A world with a clock and one fire that burns for `lifetime_frames`.
+    fn burning_world(time: regia_app::Time, lifetime_frames: u64) -> World {
+        let mut world = World::new();
+        world.insert_resource(time);
+        world.insert_resource(crate::plugin::VfxSettings::default());
+        world.insert_resource(VfxFrameLights::default());
+        let mut fires = FireLights::default();
+        fires.spawn(FireLightInstance {
+            position: Vec3::ZERO,
+            radius: 5.0,
+            light: FireLight {
+                lifetime_frames,
+                ..fire(1)
+            },
+            start_frame: 0,
+        });
+        world.insert_resource(fires);
+        world
+    }
+
+    #[test]
+    fn the_fire_clock_runs_at_60_frames_a_second_at_any_update_rate() {
+        for hz in [30_u32, 60, 144] {
+            // Five seconds of a fire that burns for four.
+            let mut world = burning_world(regia_app::Time::default(), 240);
+            crate::frame_clock::run_at(&mut world, drive_fire_lights, 3 * hz, f64::from(hz));
+            assert_eq!(world.resource::<FireLights>().fires().len(), 1, "{hz} Hz");
+            crate::frame_clock::run_at(&mut world, drive_fire_lights, 2 * hz, f64::from(hz));
+            assert_eq!(world.resource::<FireLights>().frame(), 300, "{hz} Hz");
+            assert!(world.resource::<FireLights>().fires().is_empty(), "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn held_gameplay_time_holds_the_fire_clock() {
+        for (case, time) in crate::frame_clock::held_times().into_iter().enumerate() {
+            let mut world = burning_world(time, 240);
+            crate::frame_clock::run_at(&mut world, drive_fire_lights, 5, 60.0);
+            assert_eq!(world.resource::<FireLights>().frame(), 0, "case {case}");
         }
     }
 
@@ -680,7 +809,7 @@ mod tests {
         fires.set_frame(10);
         assert_eq!(fires.candidates().len(), 1);
         fires.set_frame(30);
-        fires.advance();
+        fires.advance(1);
         assert!(fires.fires().is_empty(), "expired fires are dropped");
         assert_eq!(fires.frame(), 31);
     }

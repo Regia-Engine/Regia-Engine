@@ -1718,6 +1718,32 @@ fn a_parked_agents_inbox_is_capped_too() {
     );
 }
 
+/// It holds for a disabled agent and for one whose tree is not there too.
+#[test]
+fn the_inbox_of_a_disabled_or_treeless_agent_is_capped() {
+    let mut world = World::new();
+    let tree = StateTree::compile(&event_def(), &registry()).expect("compiles");
+    let disabled = world
+        .spawn((
+            Blackboard::default(),
+            tree,
+            StateTreeInbox::default(),
+            bevy_ecs::entity_disabling::Disabled,
+        ))
+        .id();
+    let bare = world.spawn(StateTreeInbox::default()).id();
+    let burst: Vec<String> = (0..MAX_PENDING_EVENTS * 2).map(|i| format!("e{i}")).collect();
+    for e in [disabled, bare] {
+        world.get_mut::<StateTreeInbox>(e).expect("inbox").events = burst.clone();
+    }
+    tick_state_trees(&mut world);
+    for e in [disabled, bare] {
+        let inbox = world.get::<StateTreeInbox>(e).expect("inbox");
+        assert_eq!(inbox.events, burst[MAX_PENDING_EVENTS..].to_vec());
+        assert_eq!(inbox.dropped, MAX_PENDING_EVENTS as u64);
+    }
+}
+
 /// An inbox under the cap is left alone while paused: no event is dropped and the component is
 /// not written (so change detection stays quiet on a steady paused agent).
 #[test]
@@ -2613,6 +2639,48 @@ fn includes_nest_four_deep_but_not_five() {
     assert_eq!(err.reason(), "include_depth");
 }
 
+/// Includes that fan out at every level stop at one total, however few files they name.
+#[test]
+fn includes_that_fan_out_stop_at_a_total() {
+    const WIDTH: usize = 12;
+    let loads = std::cell::Cell::new(0_usize);
+    let load = |path: &str| {
+        loads.set(loads.get() + 1);
+        let depth: usize = path.strip_prefix('f')?.strip_suffix(".ron")?.parse().ok()?;
+        let includes: String = (0..WIDTH)
+            .filter(|_| depth < MAX_INCLUDE_DEPTH)
+            .map(|i| format!("(prefix: \"p{i}\", path: \"f{}.ron\"),", depth + 1))
+            .collect();
+        Some(format!(
+            "(format_version: 2, root: \"\", includes: [{includes}], states: [])"
+        ))
+    };
+    let mut def = def_of("R", vec![st("R", &[])]);
+    def.includes = (0..WIDTH)
+        .map(|i| IncludeDef {
+            prefix: format!("p{i}"),
+            path: "f1.ron".into(),
+        })
+        .collect();
+    assert!(def.expand_includes(&load).is_err());
+    assert!(loads.get() <= 1024, "{} files read", loads.get());
+    loads.set(0);
+    let issues = crate::state_tree_edit::validate(
+        &def,
+        crate::state_tree_edit::ValidateOptions {
+            load: Some(&load),
+            ..Default::default()
+        },
+    );
+    assert!(
+        issues.iter().any(|i| i.code == "include_limit"),
+        "{:?} after {} files",
+        issues.first(),
+        loads.get()
+    );
+    assert!(loads.get() <= 1024, "{} files read", loads.get());
+}
+
 #[test]
 fn an_include_with_a_newer_version_is_refused() {
     let next = STATE_TREE_FORMAT_VERSION + 1;
@@ -3032,4 +3100,74 @@ fn audfix_replacing_a_state_tree_forgets_its_spatial_queries() {
         manager.is_active(id),
         manager.is_finished(id)
     );
+}
+
+/// An `OwnerField` binding copies a reflected field of the agent into the blackboard on entry. One
+/// that names nothing usable leaves its key alone.
+#[test]
+fn an_owner_field_binding_reads_the_component_on_entry() {
+    #[derive(Component, Reflect, Default)]
+    #[reflect(Component, Default)]
+    struct Stats {
+        level: u32,
+        speed: f32,
+        ready: bool,
+        title: String,
+        goal: regia_core::math::Vec3,
+        target: Option<Entity>,
+        list: Vec<i32>,
+    }
+    let bind = |component: &str, field: &str| ContextBinding::OwnerField {
+        component: component.into(),
+        field: field.into(),
+    };
+    let mut state = with_tasks(st("R", &[]), &["t::Run"]);
+    state.enter_bind = [
+        ("level", bind("Stats", "level")),
+        ("speed", bind("Stats", "speed")),
+        ("ready", bind("Stats", "ready")),
+        ("title", bind("Stats", "title")),
+        ("goal", bind("Stats", "goal")),
+        ("goal_x", bind("Stats", "goal.x")),
+        ("list", bind("Stats", "list")),
+        ("no_field", bind("Stats", "missing")),
+        ("no_component", bind("Missing", "level")),
+    ]
+    .map(|(key, binding)| (key.to_string(), binding))
+    .into();
+    let types = regia_ecs::reflect::AppTypeRegistry::default();
+    types.write().register::<Stats>();
+    let mut world = World::new();
+    world.insert_resource(types);
+    let tree = StateTree::compile(&def_of("R", vec![state]), &registry()).expect("compiles");
+    let mut board = Blackboard::new();
+    board.insert("no_field", 7_i64);
+    let e = world
+        .spawn((
+            board,
+            tree,
+            Stats {
+                level: 4,
+                speed: 2.5,
+                ready: true,
+                title: "guard".into(),
+                goal: regia_core::math::Vec3::new(1.0, 2.0, 3.0),
+                ..Stats::default()
+            },
+        ))
+        .id();
+    tick_state_trees(&mut world);
+    let bb = world.get::<Blackboard>(e).expect("blackboard");
+    assert_eq!(bb.get("level"), Some(&BbValue::Int(4)));
+    assert_eq!(bb.get("speed"), Some(&BbValue::Float(2.5)));
+    assert_eq!(bb.get("ready"), Some(&BbValue::Bool(true)));
+    assert_eq!(bb.get("title"), Some(&BbValue::String("guard".into())));
+    assert_eq!(
+        bb.get("goal"),
+        Some(&BbValue::Vec3(regia_core::math::Vec3::new(1.0, 2.0, 3.0)))
+    );
+    assert_eq!(bb.get("goal_x"), Some(&BbValue::Float(1.0)));
+    assert_eq!(bb.get("list"), None);
+    assert_eq!(bb.get("no_component"), None);
+    assert_eq!(bb.get("no_field"), Some(&BbValue::Int(7)));
 }

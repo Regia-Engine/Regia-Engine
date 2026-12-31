@@ -15,7 +15,9 @@ mesh keys, which apply to their converted scenes). A field left at **default** i
 `.meta` and the importer's default applies. Keys the form has no widget for are kept as written.
 
 **Apply** writes the form through the same function as `editor.set_import_settings`: the same
-values produce the same `.meta` bytes, and one Apply cooks the project once (the cook hashes the
+values produce the same `.meta` bytes. An Apply with no edits keeps the `.meta` exactly as read, so comments
+and the field order of a hand-edited sidecar survive ([Import robustness](import-robustness.md#unedited-saves)). One
+Apply cooks the project once (the cook hashes the
 settings, so the source re-cooks; `recooks` counts it). While a package, a Clear caches, an
 agent cook or a Content ▸ Import job runs, Apply is disabled and `editor.import_settings_apply`
 refuses with `tools_busy`. **Revert** drops the unsaved edits.
@@ -48,7 +50,7 @@ cook (which cannot stop part-way) puts the old `.meta` back and cooks it again. 
 | `editor.set_import_settings { path, settings?, async? }` | The same write without the panel (`book/agents/editor.md`), as the same job: waits and answers `{ path, settings, cooked, skipped, errors, job }`, or `{ job }` at once with `async: true`. |
 
 `importer` is `texture`, `gltf`, `obj`, `fbx` or `audio`; a field's `kind` is `opt_bool`, `bool`,
-`opt_choice`, `choice`, `opt_u32`, `f32`, `opt_f32`, `opt_string` or `raw`. `settings` is the RON
+`opt_choice`, `choice`, `str_choice`, `opt_u32`, `f32`, `opt_f32`, `opt_string` or `raw`. `settings` is the RON
 text Apply would write (`null` when the form is empty, which clears the override). `invalid` lists
 the fields whose last edit was refused (Apply is disabled, `can_apply` false, until each is fixed
 or **Revert** drops the edits). A successful `editor.import_settings_edit` of a field clears that
@@ -57,7 +59,7 @@ another still-invalid field's refusal message (`error`) visible.
 
 `editor.set_import_settings` checks values the same way since ADR-7469: a value of the wrong type
 or outside the importer's range (`max_size` 1 to 16384, `cube_face_px` 4 to 8192,
-`alpha_cutoff` 0 to 1, `scale` above 0, FBX `sample_rate` 1 to 240, `target_lufs` -70 to 0, the
+`alpha_cutoff` 0 to 1 with 0 for off, `scale` above 0, FBX `sample_rate` 1 to 240, `target_lufs` -70 to 0, the
 `collision_hulls` decomposition ranges, an unknown enum spelling) is `asset_settings_invalid`, and
 nothing is written or cooked.
 
@@ -69,6 +71,22 @@ Example: lower a texture's size cap and turn compression off.
 {"method": "editor.import_settings_edit", "params": {"field": "compress", "value": false}}
 {"method": "editor.import_settings_apply", "params": {}}
 ```
+
+### Bone naming
+
+`bone_naming` (glTF, FBX and OBJ; ADR-16886) names the convention the file's skeletons spell their joints in, so the
+Retarget panel maps the rig without work by hand. `choices` lists the ids: `auto` (the default: detect it),
+`namespaced_camel`, `snake_side_suffix`, `spaced_side_letter` and `side_prefix_snake`
+([Retargeting editor](retargeting.md#bone-naming) shows an example of each).
+
+```json
+{"method": "editor.import_settings_open", "params": {"path": "assets/rigs/guard.glb"}}
+{"method": "editor.import_settings_edit", "params": {"field": "bone_naming", "value": "snake_side_suffix"}}
+{"method": "editor.import_settings_apply", "params": {}}
+```
+
+Another id is `asset_settings_invalid`. In a `.meta` edited by hand, the cook of that file fails and its message starts
+with `bone_naming_unknown`.
 
 ## Mesh viewer overlays
 

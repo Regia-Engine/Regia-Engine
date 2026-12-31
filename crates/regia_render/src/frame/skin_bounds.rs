@@ -265,12 +265,20 @@ impl SkinBoundsCache {
         self.refused = 0;
     }
 
-    /// Forgets the bounds of meshes no longer resident (the sweep, released keys).
+    /// Forgets the bounds of meshes no longer resident (the sweep, released keys) and compacts
+    /// excess table capacity after spawn/despawn bursts.
     pub(super) fn retain_resident<V>(&mut self, meshes: &crate::key_hash::KeyMap<u64, V>) {
         self.meshes
             .retain(|key, _| meshes.contains_key(key) || meshes.contains_key(&(key ^ LOD_DITHER_MESH_TAG)));
         self.reach
             .retain(|key, _| meshes.contains_key(key) || meshes.contains_key(&(key ^ LOD_DITHER_MESH_TAG)));
+        crate::runtime::trim_identity_table(&mut self.meshes);
+        crate::runtime::trim_identity_table(&mut self.reach);
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize) {
+        (self.meshes.capacity(), self.reach.capacity())
     }
 
     /// Forgets `keys` (released meshes).

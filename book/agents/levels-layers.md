@@ -152,4 +152,4 @@ alone and `layer_lock_glyph` the lock glyph for a member's row.
 - A shape or actor created in that active level (`editor.create_entity`, Create ▸ Shape) draws at the viewport point. The file stores the offset from the placement, so a later open and the host's inline fill put it back on that point (ADR-10648).
 - Undo of a break of an already-filled copy, while the level is still open beside the host, hides the new copy again for the rest of the session (ADR-10648).
 - A redo of a create after the active level changed puts the entity in the new active level.
-- Content Browser drops still place into the host level.
+- A Content Browser drop (a prefab, a mesh or a sound) joins the active level and stores the viewport point in that level's file meters, the same contract as Create ▸ Shape (`editor.drop_asset`, `editor.place_asset`). A pane switch and undo leave the other level's members unchanged (ADR-15815).

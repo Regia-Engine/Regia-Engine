@@ -569,3 +569,48 @@ fn look_dev_card_fan() {
         write_png(&dir.join("hair_fan_on.png"), &b.pixels);
     }
 }
+
+#[test]
+fn baked_root_coordinates_drive_alpha_tested_shadows() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(device) = device() else { return };
+    let f = fixture();
+    let mut material = hair_material(HairFactors {
+        primary_strength: 0.0,
+        secondary_strength: 0.0,
+        root_alpha: 0.0,
+        tip_alpha: 1.0,
+        ..HairFactors::strands()
+    });
+    material.albedo = Some(strand_texture(6, true));
+    material.card_maps.channels = regia_render::hair::cards::ROOT;
+    let map = |root| {
+        regia_render::GraphTexture::rgba(
+            LabTexture {
+                width: 4,
+                height: 4,
+                rgba: [root, 0, 128, 128].repeat(16),
+            },
+            false,
+        )
+    };
+    material.card_maps.strand = Some(map(0));
+    let clear = render(
+        &device,
+        &lit(cards(&f, vec![(&material, 0.0, 0.0)]), [0.0, -0.8, 0.6]),
+    );
+    material.card_maps.strand = Some(map(255));
+    let shadowed = render(
+        &device,
+        &lit(cards(&f, vec![(&material, 0.0, 0.0)]), [0.0, -0.8, 0.6]),
+    );
+    let region = (W / 2 - 16, H - 14, W / 2 + 16, H - 4);
+    let open = clear.mean(region.0, region.1, region.2, region.3);
+    let dark = shadowed.mean(region.0, region.1, region.2, region.3);
+    assert!(
+        open > 0.0 && dark < open * 0.8,
+        "baked root map must reach alpha shadows: {dark} / {open}"
+    );
+}

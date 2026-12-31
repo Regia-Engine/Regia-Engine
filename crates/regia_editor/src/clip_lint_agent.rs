@@ -128,7 +128,8 @@ fn lint_path(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("fckd"));
     if cooked {
-        let bytes = std::fs::read(path).map_err(|error| refused("clip_unreadable", error.to_string()))?;
+        let bytes = regia_agent::confined_fs::read(path)
+            .map_err(|error| refused("clip_unreadable", error.to_string()))?;
         clip_lint::lint_cooked_clip(&bytes, settings)
             .map_err(|error| refused(error.code(), error.to_string()))
     } else {

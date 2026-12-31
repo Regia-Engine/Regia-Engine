@@ -414,6 +414,14 @@ pub fn level_triangles_in(world: &World, min: Vec3, max: Vec3, out: &mut Vec<[Ve
     }
     if let Some(mut colliders) = world.try_query::<(Entity, &Collider, &RigidBody)>() {
         for (entity, collider, body) in colliders.iter(world) {
+            // `Terrain` above already emits live heightfield triangles; skip generated mirror chunks.
+            #[cfg(feature = "client")]
+            if world
+                .get::<crate::terrain_collider::TerrainColliderChunk>(entity)
+                .is_some()
+            {
+                continue;
+            }
             if !collider.sensor && body.kind == BodyKind::Static {
                 collider_triangles_at(collider, world_pose(world, entity), min, max, out);
             }
@@ -438,51 +446,24 @@ fn destructible_triangles_in(world: &World, min: Vec3, max: Vec3, out: &mut Vec<
                 let Some(handle) = destruction.physics.intact_collider(id, chunk as u32) else {
                     continue;
                 };
-                let Some(collider) = physics.colliders.get(handle) else {
+                if !physics.contains_collider(handle) {
                     continue;
-                };
-                // The chunk's own convex hulls, as rapier holds them (ADR-2305): a chunk turned on
-                // its side no longer blocks the corners of its bounding box.
-                let position = collider.position();
-                let shape = collider.shape();
-                let mut hulls = 0;
-                if let Some(hull) = shape.as_convex_polyhedron() {
-                    let (points, faces) = hull.to_trimesh();
-                    let world: Vec<Vec3> = points
-                        .iter()
-                        .map(|p| {
-                            let q = position.transform_point(*p);
-                            Vec3::new(q.x, q.y, q.z)
-                        })
-                        .collect();
-                    hull_triangles_in(&world, &faces, min, max, out);
-                    hulls += 1;
-                } else if let Some(compound) = shape.as_compound() {
-                    for (part, sub) in compound.shapes() {
-                        let Some(hull) = sub.as_convex_polyhedron() else {
-                            continue;
-                        };
-                        let (points, faces) = hull.to_trimesh();
-                        let world: Vec<Vec3> = points
-                            .iter()
-                            .map(|p| {
-                                let q = position.transform_point(part.transform_point(*p));
-                                Vec3::new(q.x, q.y, q.z)
-                            })
-                            .collect();
-                        hull_triangles_in(&world, &faces, min, max, out);
-                        hulls += 1;
-                    }
                 }
-                if hulls == 0 {
+                // The chunk's own convex hulls (ADR-2305): a chunk turned on its side no longer
+                // blocks the corners of its bounding box.
+                let xz_min = Vec3::new(min.x, f32::NEG_INFINITY, min.z);
+                let xz_max = Vec3::new(max.x, f32::INFINITY, max.z);
+                if !physics.collider_world_triangles(handle, xz_min, xz_max, out)
+                    && let Some(aabb) = physics.collider_aabb(handle)
+                {
                     // Not a hull (a game's own shape): its bounding box, as before.
-                    let aabb = collider.compute_aabb();
-                    let (lo, hi) = (
-                        Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z),
-                        Vec3::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z),
+                    box_triangles_in(
+                        Affine3A::from_translation(aabb.center()),
+                        aabb.half_extents(),
+                        min,
+                        max,
+                        out,
                     );
-                    let center = (lo + hi) * 0.5;
-                    box_triangles_in(Affine3A::from_translation(center), (hi - lo) * 0.5, min, max, out);
                 }
             }
         }
@@ -624,23 +605,6 @@ impl LevelNavSources {
             }
         }
         true
-    }
-}
-
-/// Appends the triangles of a hull (world-space points, index triples) touching the XZ box.
-fn hull_triangles_in(points: &[Vec3], faces: &[[u32; 3]], min: Vec3, max: Vec3, out: &mut Vec<[Vec3; 3]>) {
-    for &[a, b, c] in faces {
-        let (Some(a), Some(b), Some(c)) = (
-            points.get(a as usize),
-            points.get(b as usize),
-            points.get(c as usize),
-        ) else {
-            continue;
-        };
-        let tri = [*a, *b, *c];
-        if touches(&tri, min, max) {
-            out.push(tri);
-        }
     }
 }
 

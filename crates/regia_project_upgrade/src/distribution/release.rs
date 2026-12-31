@@ -5,7 +5,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,7 +129,7 @@ fn workspace_package(root: &Path) -> Result<toml::Table, DistError> {
             DistError::new("engine_root_invalid", err.message)
         }
     })?;
-    let text = std::fs::read_to_string(&path).map_err(|err| {
+    let text = regia_core::regular_file::read_to_string(&path).map_err(|err| {
         DistError::new(
             "engine_root_invalid",
             format!("{} is not an engine checkout: {err}", path.display()),
@@ -158,7 +157,7 @@ fn is_git(root: &Path) -> bool {
 
 /// Runs `git -C root args` and returns stdout.
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, DistError> {
-    let output = Command::new("git")
+    let output = regia_core::program::command("git")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -281,7 +280,7 @@ fn release_source_file(root: &Path, rel: &str) -> Result<PathBuf, DistError> {
 /// Hashes one file.
 fn hash_file(root: &Path, rel: &str) -> Result<ReleaseFile, DistError> {
     let path = release_source_file(root, rel)?;
-    let mut file = std::fs::File::open(&path).map_err(|err| DistError::io(&path, &err))?;
+    let mut file = regia_core::regular_file::open(&path).map_err(|err| DistError::io(&path, &err))?;
     let mut hasher = blake3::Hasher::new();
     let size = std::io::copy(&mut file, &mut hasher).map_err(|err| DistError::io(&path, &err))?;
     Ok(ReleaseFile {
@@ -345,6 +344,35 @@ fn build_manifest(root: &Path, files: &[String], dirty: bool) -> Result<EngineRe
     })
 }
 
+/// Refuses an engine whose `Cargo.lock` does not match its manifests: every build from the release
+/// would rewrite it, and the rewritten file no longer has the hash the release manifest records.
+fn check_lock(engine_root: &Path) -> Result<(), DistError> {
+    let output = regia_core::program::command("cargo")
+        .args(["metadata", "--locked", "--format-version", "1"])
+        .current_dir(engine_root)
+        .output()
+        .map_err(|err| DistError::new("cargo_failed", format!("cargo metadata --locked: {err}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Cargo has no exit code of its own for this; every release words the refusal with this phrase.
+    if stderr.contains("--locked was passed") {
+        return Err(DistError::new(
+            "release_lock_stale",
+            format!(
+                "{} does not match the workspace manifests; run `cargo update --workspace` in the engine and \
+                 commit the Cargo.lock it writes",
+                engine_root.join("Cargo.lock").display()
+            ),
+        ));
+    }
+    Err(DistError::new(
+        "cargo_failed",
+        format!("cargo metadata --locked: {}", stderr.trim()),
+    ))
+}
+
 /// Copies the release of `engine_root` into `<out>/regia-engine-<version>/` and writes its manifest.
 /// The copy is staged in a sibling `.partial` directory and renamed into place at the end.
 ///
@@ -352,6 +380,8 @@ fn build_manifest(root: &Path, files: &[String], dirty: bool) -> Result<EngineRe
 ///
 /// `engine_root_invalid` (no workspace version), `release_dirty` (a git checkout with uncommitted
 /// changes to tracked files, unless `allow_dirty`), `release_exists` (the destination exists),
+/// `release_lock_stale` (`Cargo.lock` does not match the manifests; nothing is copied),
+/// `cargo_failed` (`cargo metadata --locked` could not check that),
 /// `release_file_link` (a source symlink or reparse point), `git_failed`, `io_error`.
 pub fn package_release(
     engine_root: &Path,
@@ -382,6 +412,9 @@ pub fn package_release(
             ),
         ));
     }
+    if files.iter().any(|file| file == "Cargo.lock") {
+        check_lock(engine_root)?;
+    }
     let staged = out.join(format!("regia-engine-{}.partial", release.version));
     if staged.exists() {
         std::fs::remove_dir_all(&staged).map_err(|err| DistError::io(&staged, &err))?;
@@ -392,7 +425,7 @@ pub fn package_release(
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|err| DistError::io(parent, &err))?;
         }
-        std::fs::copy(&from, &to).map_err(|err| DistError::io(&from, &err))?;
+        regia_core::regular_file::copy(&from, &to).map_err(|err| DistError::io(&from, &err))?;
     }
     std::fs::create_dir_all(&staged).map_err(|err| DistError::io(&staged, &err))?;
     let manifest = staged.join(RELEASE_MANIFEST);
@@ -493,7 +526,8 @@ fn check_listed(dir: &Path, file: &ReleaseFile) -> ListedFile {
         return ListedFile::Changed;
     }
     let mut hasher = blake3::Hasher::new();
-    let hashed = std::fs::File::open(&walk).and_then(|mut opened| std::io::copy(&mut opened, &mut hasher));
+    let hashed =
+        regia_core::regular_file::open(&walk).and_then(|mut opened| std::io::copy(&mut opened, &mut hasher));
     match hashed {
         Ok(_) if hasher.finalize().to_hex().as_str() == file.blake3 => ListedFile::Same,
         Ok(_) => ListedFile::Changed,
@@ -690,7 +724,8 @@ fn hash_listed(dir: &Path, rel: &str) -> ListedHash {
         return ListedHash::NotRegular;
     }
     let mut hasher = blake3::Hasher::new();
-    match std::fs::File::open(&walk).and_then(|mut opened| std::io::copy(&mut opened, &mut hasher)) {
+    match regia_core::regular_file::open(&walk).and_then(|mut opened| std::io::copy(&mut opened, &mut hasher))
+    {
         Ok(_) => ListedHash::Ready {
             size,
             blake3: hasher.finalize().to_hex().to_string(),
@@ -807,6 +842,8 @@ pub fn verify_checksums(dir: &Path) -> Vec<Problem> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     /// A small engine tree without git: a workspace manifest, two crates and a doc.
@@ -834,6 +871,43 @@ mod tests {
             std::fs::write(path, text).expect("write");
         }
         root
+    }
+
+    /// KIF-1710: a `Cargo.lock` that no longer matches the workspace is refused before anything is
+    /// written, and the same tree with a current lock is packaged with that lock.
+    #[test]
+    fn kib_project_generated_build_a_stale_lock_is_refused_before_the_copy() {
+        const CURRENT: &str = "version = 4\n\n[[package]]\nname = \"regia\"\nversion = \"0.0.0\"\n\n\
+                               [[package]]\nname = \"regia_core\"\nversion = \"0.0.0\"\n";
+        let root = engine_tree();
+        let out = regia_test_utils::unique_temp_dir("release-lock-out");
+        let lock = root.join("Cargo.lock");
+        // `regia_core` joined the workspace after this lock was written.
+        let stale = "version = 4\n\n[[package]]\nname = \"regia\"\nversion = \"0.0.0\"\n";
+        std::fs::write(&lock, stale).expect("stale lock");
+        let err = package_release(&root, &out, true).expect_err("a stale lock");
+        assert_eq!(err.code, "release_lock_stale", "{err}");
+        assert!(err.to_string().contains("Cargo.lock"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(&out).expect("out").count(),
+            0,
+            "nothing was staged"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lock).expect("lock"),
+            stale,
+            "the check does not rewrite the lock"
+        );
+
+        std::fs::write(&lock, CURRENT).expect("current lock");
+        let packaged = package_release(&root, &out, true).expect("a current lock");
+        assert_eq!(
+            std::fs::read_to_string(packaged.dir.join("Cargo.lock")).expect("packaged lock"),
+            CURRENT
+        );
+        for dir in [root, out] {
+            std::fs::remove_dir_all(dir).expect("cleanup");
+        }
     }
 
     #[cfg(unix)]

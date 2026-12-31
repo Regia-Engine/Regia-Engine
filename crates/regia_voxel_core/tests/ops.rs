@@ -343,3 +343,56 @@ fn too_large_is_checked_at_its_exact_bound() {
     };
     assert_eq!(field.voxel(inside), Ok(Voxel::AIR));
 }
+
+/// An authored op writes the rim of its own volume and no voxel of another one. Off the rim, its volume is the
+/// one the run-time op gives.
+#[test]
+fn an_authored_op_writes_the_rim_of_its_volume_only() {
+    let ((f_lo, f_hi), (c_lo, c_hi)) = (FINE.box_mm(), COARSE.box_mm());
+    let mm = |v: i64| i32::try_from(v).expect("fits");
+    // A box over both volumes whole, 2 m past them: 31.5 m on its long side, under `MAX_EXTENT_MM`.
+    // A carve: the base field is solid, where a fill changes nothing.
+    let op = Op {
+        mode: CsgMode::Carve,
+        shape: Shape::Box {
+            min_mm: [0, 1, 2].map(|a| mm(f_lo[a].min(c_lo[a]) - 2000)),
+            max_mm: [0, 1, 2].map(|a| mm(f_hi[a].max(c_hi[a]) + 2000)),
+        },
+    };
+    let volume = FINE.id;
+    let fresh = base();
+    let (mut played, mut authored) = (base(), base());
+    apply(&mut played, op);
+    let mut report = OpReport::default();
+    authored
+        .apply_authored(volume, &op, threads(1), &mut report)
+        .expect("a valid op");
+    let mut rim_written = 0_usize;
+    for (at, old) in all_voxels(&fresh) {
+        let new = authored.voxel(at).expect("in");
+        if at.volume != volume {
+            assert_eq!(new, old, "{at:?} is in another volume");
+        } else if in_rim(&spec_of(volume), [at.x, at.y, at.z]) {
+            rim_written += usize::from(new != old);
+        } else {
+            assert_eq!(new, played.voxel(at).expect("in"), "{at:?} is off the rim");
+        }
+    }
+    assert!(rim_written > 0, "the rim is open to an authored op");
+    assert_eq!(authored.field_hash(), rebuilt(&authored).field_hash());
+
+    let mut wide = base();
+    wide.apply_authored(volume, &op, threads(4), &mut OpReport::default())
+        .expect("a valid op");
+    assert_eq!(
+        wide.field_hash(),
+        authored.field_hash(),
+        "the thread count is no input"
+    );
+
+    let mut other = base();
+    other
+        .apply_authored(VolumeId(u16::MAX), &op, threads(1), &mut OpReport::default())
+        .expect("no such volume is no change");
+    assert_eq!(other.field_hash(), fresh.field_hash());
+}

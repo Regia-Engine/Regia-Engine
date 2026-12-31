@@ -71,6 +71,13 @@ impl Phone {
 
 thread_local! {
     /// The phone of the test on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PHONE: RefCell<Option<Phone>> = const { RefCell::new(None) };
 }
 

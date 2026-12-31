@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use regia_agent::dcc_feed::wire::{
     JointStatic, Lens, LightFrame, Limits, MeshSection, MeshUpdate, Message, PROTOCOL_VERSION, PoseFrame,
     Reassembler, SkeletonStatic, TexturePush, TextureSource, TransformBlock, TransformFrame, section,
 };
+use regia_core::project_path::read_regular_capped;
 use serde_json::json;
 
 /// Largest payload of one frame; bigger messages travel as fragments.
@@ -1764,20 +1765,73 @@ impl Write for Stream {
     }
 }
 
+/// Largest `endpoint.json` read: the app writes a few hundred bytes.
+const MAX_ENDPOINT_BYTES: u64 = 64 * 1024;
+/// Largest token file read: the app writes one short word.
+const MAX_TOKEN_BYTES: u64 = 256;
+
+/// The project's feed folder. A project folder may come from anyone, so a link in its place, which
+/// would name files elsewhere on this machine, is refused.
+fn project_feed_dir(project: &Path) -> Result<PathBuf> {
+    let feed = regia_agent::dcc_feed::net::feed_dir(project);
+    for dir in [feed.parent(), Some(feed.as_path())].into_iter().flatten() {
+        if dir
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            bail!("{} is a link, not the project's own folder", dir.display());
+        }
+    }
+    Ok(feed)
+}
+
+/// `advertised` as an address on this machine, or `None` for any other. A server bound to every
+/// interface advertises the unspecified address, which is reached here through loopback.
+fn local_address(advertised: &str) -> Option<SocketAddr> {
+    let mut addr: SocketAddr = advertised.parse().ok()?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr {
+            SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    addr.ip().is_loopback().then_some(addr)
+}
+
+/// The session token of the project's feed folder. Only text the app could have written there is a
+/// token; the error never quotes the file.
+fn project_token(project: &Path) -> Result<String> {
+    let path = project_feed_dir(project)?.join("token");
+    let bytes = read_regular_capped(&path, MAX_TOKEN_BYTES)
+        .with_context(|| format!("cannot read the token {}", path.display()))?;
+    std::str::from_utf8(&bytes)
+        .ok()
+        .map(str::trim)
+        .filter(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .map(str::to_owned)
+        .with_context(|| format!("{} does not hold a session token", path.display()))
+}
+
 /// Where to connect, and whether the transport needs the token.
 fn resolve_endpoint(args: &SendArgs) -> Result<(String, bool)> {
     if let Some(endpoint) = &args.endpoint {
         return Ok((endpoint.clone(), !endpoint.starts_with("unix:")));
     }
-    let path = regia_agent::dcc_feed::net::feed_dir(&args.project).join("endpoint.json");
-    let text = std::fs::read_to_string(&path).with_context(|| {
+    let feed = project_feed_dir(&args.project)?;
+    let path = feed.join("endpoint.json");
+    let bytes = read_regular_capped(&path, MAX_ENDPOINT_BYTES).with_context(|| {
         format!(
             "cannot read {}: is the feed enabled in a running app?",
             path.display()
         )
     })?;
     let doc: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("{}", path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("{}", path.display()))?;
     let transports = doc["transports"].as_array().cloned().unwrap_or_default();
     let address = |name: &str| {
         transports
@@ -1787,12 +1841,29 @@ fn resolve_endpoint(args: &SendArgs) -> Result<(String, bool)> {
             .map(str::to_owned)
     };
     if cfg!(unix)
-        && let Some(path) = address("unix")
+        && let Some(socket) = address("unix")
     {
-        return Ok((format!("unix:{path}"), false));
+        let parent = Path::new(&socket)
+            .parent()
+            .and_then(|dir| dir.canonicalize().ok());
+        if parent.is_none() || parent != feed.canonicalize().ok() {
+            bail!(
+                "{} names the socket {socket:?}, which is not in the project's feed folder; pass \
+                 --endpoint to connect to it",
+                path.display()
+            );
+        }
+        return Ok((format!("unix:{socket}"), false));
     }
     match address("tcp") {
-        Some(addr) => Ok((format!("tcp:{addr}"), true)),
+        Some(addr) => match local_address(&addr) {
+            Some(local) => Ok((format!("tcp:{local}"), true)),
+            None => bail!(
+                "{} names {addr:?}, which is not a loopback address with a port; pass --endpoint and \
+                 --token-file to connect to another machine",
+                path.display()
+            ),
+        },
         None => bail!("{} lists no transport this client can use", path.display()),
     }
 }
@@ -1916,14 +1987,13 @@ impl Session {
 fn open(args: &SendArgs) -> Result<Session> {
     let (endpoint, needs_token) = resolve_endpoint(args)?;
     let token = if needs_token {
-        let path = args
-            .token_file
-            .clone()
-            .unwrap_or_else(|| regia_agent::dcc_feed::net::feed_dir(&args.project).join("token"));
-        std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read the token {}", path.display()))?
-            .trim()
-            .to_owned()
+        match &args.token_file {
+            Some(path) => std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read the token {}", path.display()))?
+                .trim()
+                .to_owned(),
+            None => project_token(&args.project)?,
+        }
     } else {
         String::new()
     };
@@ -2113,6 +2183,99 @@ fn drain(session: &mut Session) -> Result<()> {
 #[cfg(test)]
 mod edge_tests {
     use super::*;
+
+    /// A project whose `.regia/dcc_feed/` advertises `transports`, and the `send` arguments for it.
+    fn advertised(label: &str, transports: &serde_json::Value) -> (PathBuf, SendArgs) {
+        let project = regia_test_utils::unique_temp_dir(label);
+        let dir = regia_agent::dcc_feed::net::feed_dir(&project);
+        std::fs::create_dir_all(&dir).expect("feed dir");
+        let doc = serde_json::json!({ "transports": transports });
+        std::fs::write(dir.join("endpoint.json"), doc.to_string()).expect("endpoint");
+        let args = SendArgs {
+            file: PathBuf::from("model.glb"),
+            endpoint: None,
+            token_file: None,
+            project: project.clone(),
+            watch: false,
+            animate: None,
+            fps: 30,
+            record: None,
+            client_name: "regia-dcc-feed".into(),
+        };
+        (project, args)
+    }
+
+    /// A project folder is not trusted: the address it advertises must be this machine, and an
+    /// address the user types is theirs to choose.
+    #[test]
+    fn an_advertised_address_off_this_machine_is_refused() {
+        for address in ["198.51.100.1:9000", "feed.example:9000", "127.0.0.1", ""] {
+            let (project, mut args) = advertised(
+                "dcc-remote",
+                &serde_json::json!([{ "transport": "tcp", "address": address }]),
+            );
+            let err = resolve_endpoint(&args).expect_err(address);
+            assert!(format!("{err:#}").contains("loopback"), "{address}: {err:#}");
+            args.endpoint = Some("tcp:198.51.100.1:9000".into());
+            assert!(resolve_endpoint(&args).is_ok(), "the user named it");
+            let _ = std::fs::remove_dir_all(&project);
+        }
+        for address in ["127.0.0.1:9000", "[::1]:9000"] {
+            let (project, args) = advertised(
+                "dcc-local",
+                &serde_json::json!([{ "transport": "tcp", "address": address }]),
+            );
+            assert_eq!(
+                resolve_endpoint(&args).expect("loopback"),
+                (format!("tcp:{address}"), true)
+            );
+            let _ = std::fs::remove_dir_all(&project);
+        }
+    }
+
+    /// The advertised socket is the one the app binds in the project's own feed folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_advertised_socket_outside_the_feed_folder_is_refused() {
+        let elsewhere = regia_test_utils::unique_temp_dir("dcc-elsewhere");
+        let (project, args) = advertised(
+            "dcc-socket",
+            &serde_json::json!([{ "transport": "unix", "address": elsewhere.join("feed.sock") }]),
+        );
+        let err = resolve_endpoint(&args).expect_err("not the project's socket");
+        assert!(format!("{err:#}").contains("feed.sock"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    /// A token that is a link, or no token at all, is never sent: the refusal comes before the
+    /// connection and does not quote the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_token_that_is_no_token_file_is_never_sent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("address").to_string();
+        let transports = serde_json::json!([{ "transport": "tcp", "address": address }]);
+        for linked in [true, false] {
+            let (project, args) = advertised("dcc-token", &transports);
+            let token = regia_agent::dcc_feed::net::feed_dir(&project).join("token");
+            let secret = project.join("outside.txt");
+            std::fs::write(&secret, if linked { "plainword" } else { "two words" }).expect("secret");
+            if linked {
+                std::os::unix::fs::symlink(&secret, &token).expect("link");
+            } else {
+                std::fs::copy(&secret, &token).expect("copy");
+            }
+            let err = open(&args).err().map(|e| format!("{e:#}")).expect("refused");
+            assert!(
+                listener.accept().is_err(),
+                "no connection is made (linked: {linked}): {err}"
+            );
+            assert!(!err.contains("plainword") && !err.contains("two words"), "{err}");
+            let _ = std::fs::remove_dir_all(&project);
+        }
+    }
 
     #[test]
     fn audit_texture_uris_decode_external_paths_and_embedded_payloads() {

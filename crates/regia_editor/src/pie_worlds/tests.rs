@@ -83,10 +83,31 @@ fn register(app: &mut App) {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static UNLOADS: Cell<u32> = const { Cell::new(0) };
     /// Every game load and unload on this thread, in order.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static GAME_LOG: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     /// Client worlds whose `register` ran on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CLIENT_REGISTERS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -725,6 +746,11 @@ fn moving_the_focus_releases_the_keys_held_in_the_old_client() {
     assert!(rig.client(1, own_x) - other > 0.5, "client 1 runs");
 }
 
+/// Open pane inside the 16:9 view of an 800 wide panel: below the picker, the numbers and the
+/// toolbar rows, and clear of the pane's camera readout, which is a layer of its own and takes the
+/// hover from the view.
+const OVER_VIEW: egui::Pos2 = egui::pos2(400.0, 400.0);
+
 /// One frame of the Net tab's client part in a headless egui context (no device: the view draws
 /// its no-GPU path), with the pointer at `pointer` and these key events.
 fn panel_frame(rig: &mut Rig, ctx: &egui::Context, pointer: egui::Pos2, keys: &[(egui::Key, bool)]) {
@@ -767,8 +793,7 @@ fn the_net_tab_routes_keys_over_the_view_and_releases_them_when_the_pointer_leav
     let mut rig = Rig::new(PieNetMode::Listen, 2, Some(game()));
     rig.settle(2);
     let ctx = egui::Context::default();
-    // Far below the picker and the numbers, inside the 16:9 view of an 800 wide panel.
-    let over_view = egui::pos2(400.0, 300.0);
+    let over_view = OVER_VIEW;
     let outside = egui::pos2(400.0, 880.0);
     panel_frame(&mut rig, &ctx, outside, &[]);
     let start = [rig.client(0, own_x), rig.client(1, own_x)];
@@ -827,7 +852,7 @@ fn a_key_held_over_the_view_is_released_when_the_tab_stops_drawing() {
     let mut rig = Rig::new(PieNetMode::Listen, 1, Some(game()));
     rig.settle(1);
     let ctx = egui::Context::default();
-    hold_key_over_the_view(&mut rig, &ctx, egui::pos2(400.0, 300.0));
+    hold_key_over_the_view(&mut rig, &ctx, OVER_VIEW);
     // The Net tab is hidden with the key still down: no later frame draws the view.
     rig.frames(3);
     let stopped = rig.client(0, own_x);
@@ -843,7 +868,7 @@ fn a_key_held_over_the_view_is_released_when_the_window_loses_focus() {
     let mut rig = Rig::new(PieNetMode::Listen, 1, Some(game()));
     rig.settle(1);
     let ctx = egui::Context::default();
-    let over_view = egui::pos2(400.0, 300.0);
+    let over_view = OVER_VIEW;
     hold_key_over_the_view(&mut rig, &ctx, over_view);
     // Alt-tab: the pointer is still over the view and no release event will come.
     panel_frame_in(&mut rig, &ctx, over_view, &[], false);

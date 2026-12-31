@@ -58,7 +58,7 @@ const PAD_BLEND: f32 = 16.0;
 /// brick table entry).
 const RUNTIME_BRICK_BYTES: u64 = 48;
 /// vec4s per probe before the moment texels in the probe trace's accumulator (`pt.wgsl`).
-const PROBE_HEADER_VEC4S: u64 = 15;
+const PROBE_HEADER_VEC4S: u64 = (crate::bake_quality::SH_ROWS + 4) as u64;
 /// vec4s per path slot in the wavefront tracer's path buffer (`tracer.rs`).
 const PATH_VEC4S: u64 = 12;
 /// Bytes per path slot in the hit buffer (`tracer.rs`).
@@ -953,8 +953,8 @@ pub fn sweep_layouts() -> Vec<(String, SizingLayout)> {
 /// Bytes of a volume with a given layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct VolumeBytes {
-    /// Meta, SH and moment bytes per probe in the renderer's buffer (four SH records: the
-    /// file's fifth, the extra suns', is folded into the sun bounce there, ADR-10494).
+    /// Meta, SH and moment bytes per probe in the renderer's buffer (five SH records, keeping
+    /// extra suns separate from the sun bounce, ADR-15791).
     pub per_probe: u64,
     /// The four sections of the file, each padded to 16 bytes.
     pub payload: u64,
@@ -1717,9 +1717,9 @@ mod tests {
                 volume.moment_bytes().len(),
                 layout.terrain.as_ref().map_or(0, |t| t.ground.len() * 4),
             ];
-            // The renderer's buffer holds four SH records per probe, the file five (ADR-10494).
+            // The renderer's buffer holds all five SH records per probe unchanged (ADR-15791).
             let runtime_sh = volume.runtime_sh_bytes().len();
-            assert_eq!(runtime_sh * 5, sections[1] * 4);
+            assert_eq!(runtime_sh, sections[1]);
             assert_eq!(
                 b.per_probe * n as u64,
                 (sections[0] + runtime_sh + sections[2]) as u64
@@ -1741,7 +1741,7 @@ mod tests {
                 (sections[0] + runtime_sh + sections[2] + sections[3]) as u64
                     + 48 * layout.bricks.len() as u64
             );
-            assert_eq!(b.per_probe, if res == 4 { 136 } else { 328 });
+            assert_eq!(b.per_probe, if res == 4 { 152 } else { 344 });
         }
     }
 
@@ -1758,7 +1758,7 @@ mod tests {
         assert_eq!(r.gpu.batch_probes, 4096);
         assert_eq!(r.gpu.paths, 4096 * 256 * 192);
         assert_eq!(r.gpu.hits, 4096 * 256 * 32);
-        assert_eq!(r.gpu.accum, 4096 * (15 + 16) * 16);
+        assert_eq!(r.gpu.accum, 4096 * (19 + 16) * 16);
         assert_eq!(r.gpu.largest_binding, r.gpu.paths);
         assert!(!r.gpu_fits_portable);
         assert_eq!(r.rays.live_probes, (r.probes - r.under_terrain) as u64);
@@ -1862,7 +1862,11 @@ mod tests {
     #[test]
     fn the_dense_tall_map_bakes_as_a_cropped_split() {
         let level = SyntheticLevel::tall();
+        // At 152 B/probe (5 runtime SH records, ADR-15791), 0.53 m keeps the tower brick above
+        // one 128 MiB binding and the whole map above three bindings while fitting a 4-part
+        // cropped split under 128 MiB per part.
         let layout = SizingLayout {
+            interior_spacing: Some(0.53),
             shaft_spacing: Some(2.0),
             ..dense_layout()
         };
@@ -1988,8 +1992,10 @@ mod tests {
     /// description, through the same path as `regia bake-gi --dry-run`.
     #[test]
     fn a_map_over_the_decks_share_is_told_what_to_coarsen() {
+        // At 152 B/probe (5 runtime SH records, ADR-15791), 1.7 m terrain spacing lands in the
+        // same ~450 MiB regime (4 parts <= 128 MiB, over Deck's share, within Minimum's).
         let layout = SizingLayout {
-            terrain_spacing: Some(1.6),
+            terrain_spacing: Some(1.7),
             ..SizingLayout::recommended()
         };
         let job = SyntheticLevel::bore_twelve_scale()
@@ -2048,7 +2054,7 @@ mod tests {
         assert_eq!(r.interior_flagged, 19);
         assert_eq!(r.auto_scale, Some(1.0));
         assert!(r.probes.abs_diff(393_985) < 4000, "{}", r.probes);
-        assert_eq!(r.volume.per_probe, 136);
+        assert_eq!(r.volume.per_probe, 152);
         assert!(r.fits_portable, "{:?}", r.volume);
         assert_eq!(r.gpu.paths, 96 << 20);
         assert!(r.gpu_fits_portable, "{:?}", r.gpu);

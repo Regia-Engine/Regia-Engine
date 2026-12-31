@@ -207,7 +207,7 @@ fn a_dry_frame_is_the_frame_without_the_feature() {
     assert_eq!(renderer.precipitation_occlusion(), None, "no view on a dry frame");
 }
 
-/// `wetness = 1` darkens the concrete by 35-55 % and the metal by less than 5 %.
+/// Full wetness darkens concrete by 35-55 %. Metal keeps its albedo and takes the film (spec 99 § 6.3).
 #[test]
 fn wetness_darkens_what_is_porous() {
     let device = device();
@@ -222,9 +222,20 @@ fn wetness_darkens_what_is_porous() {
         (0.35..=0.55).contains(&drop),
         "concrete fell {drop}: {before} to {after}"
     );
-    let (before, after) = (luminance(&dry, METAL), luminance(&soaked, METAL));
-    let drop = (1.0 - after / before).abs();
-    assert!(drop < 0.05, "metal moved {drop}: {before} to {after}");
+    // Match roughness so the specular lobe and the environment lookup are the same.
+    let mut glossy = lab;
+    glossy.materials[1].roughness = 0.5 + (0.08 - 0.5) * 0.9;
+    let film = luminance(&render(&mut FrameRenderer::new(), &device, &glossy), METAL);
+    let bare = luminance(&dry, METAL);
+    let metal = luminance(&soaked, METAL);
+    assert!(
+        (bare - film).abs() > 0.01 * film,
+        "film indistinct: {bare} vs {film}"
+    );
+    assert!(
+        (metal - film).abs() < 0.01 * film,
+        "wet metal {metal} vs dry metal at the film's roughness {film}"
+    );
 }
 
 /// `snow_cover = 1` brightens the plane and not the wall.
@@ -270,6 +281,50 @@ fn the_roofed_patch_stays_dry() {
     );
     let drop = 1.0 - luminance(&frame, CONCRETE) / luminance(&dry, CONCRETE);
     assert!(drop > 0.3, "the open floor is wet: {drop}");
+}
+
+/// A roof stops rain, but the floor keeps its own wetness under cover (spec 99 § 18.6).
+/// Reuse one renderer so clearing the per-object state must also clear the uploaded values.
+#[test]
+fn the_wetter_of_rain_and_immersion_wins_at_each_patch() {
+    let device = device();
+    let lab = scene();
+    let mut renderer = FrameRenderer::new();
+    renderer.set_precipitation_occlusion_budget(Some((512, 32.0)), 16_384);
+    renderer.set_surface_weather(wet(1.0));
+    let rain = render(&mut renderer, &device, &lab);
+    renderer.set_object_wetness(&regia_render::ExtractedObjectWetness {
+        keys: vec![(lab.object_key(0).expect("floor"), 0.5)],
+        receivers: true,
+    });
+    let both = render(&mut renderer, &device, &lab);
+    let pixel = |image: &[u8], point| {
+        let (x, y) = project(point);
+        let start = (y * W as usize + x) * 4;
+        [image[start], image[start + 1], image[start + 2]]
+    };
+    assert_eq!(
+        pixel(&both, CONCRETE),
+        pixel(&rain, CONCRETE),
+        "rain wins outdoors"
+    );
+    assert!(luminance(&both, ROOFED) < 0.9 * luminance(&rain, ROOFED));
+
+    renderer.set_surface_weather(SurfaceWeatherFrame::DRY);
+    let floor = render(&mut renderer, &device, &lab);
+    assert_eq!(
+        pixel(&both, ROOFED),
+        pixel(&floor, ROOFED),
+        "immersion wins under cover"
+    );
+    assert!(luminance(&both, CONCRETE) < luminance(&floor, CONCRETE));
+    renderer.set_object_wetness(&regia_render::ExtractedObjectWetness::default());
+    let dry = render(&mut renderer, &device, &lab);
+    assert_eq!(pixel(&floor, WALL), pixel(&dry, WALL), "only the floor gets wet");
+    assert!(luminance(&floor, CONCRETE) < 0.9 * luminance(&dry, CONCRETE));
+
+    renderer.set_surface_weather(wet(1.0));
+    assert!(rain == render(&mut renderer, &device, &lab), "back to rain alone");
 }
 
 /// Puddles plus ripples move with the clock.

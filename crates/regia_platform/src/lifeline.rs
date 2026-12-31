@@ -171,17 +171,28 @@ impl Handle {
     /// `console_ctrl::ConsoleFlags::shutdown` before installing that handler.
     ///
     /// # Errors
-    /// Refuses occupied signals or another lifeline; returns `Unsupported` off Linux/Android/macOS.
+    /// Refuses occupied signals or another lifeline; returns `Unsupported` off
+    /// Linux/FreeBSD/Android/macOS.
     pub fn install_quit_signals(&self) -> std::io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "android",
+            target_os = "macos"
+        ))]
         {
             crate::platform::lifeline::install(self.quit_flag())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "android",
+            target_os = "macos"
+        )))]
         {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "quit signal wiring requires Linux, Android or macOS",
+                "quit signal wiring requires Linux, FreeBSD, Android or macOS",
             ))
         }
     }

@@ -314,9 +314,16 @@ fn importer_inspect_paths_stay_in_the_project() {
     let (base, _root, mut world) = setup("doc-path-import");
     let cases: Vec<(Methods, &str, &str)> = vec![
         (crate::usd_agent::methods(), "editor.usd_inspect", "x.usda"),
+        (crate::usd_agent::methods(), "editor.usd_export", "x.usdc"),
+        (crate::usd_agent::methods(), "editor.usd_import_report", "x.usda"),
         (crate::mesh_image_agent::methods(), "editor.ply_inspect", "x.ply"),
         (crate::mesh_image_agent::methods(), "editor.stl_inspect", "x.stl"),
         (crate::mesh_image_agent::methods(), "editor.psd_inspect", "x.psd"),
+        (
+            crate::mesh_image_agent::methods(),
+            "editor.splat_inspect",
+            "x.spz",
+        ),
         (crate::fbx_agent::methods(), "editor.fbx_inspect", "x.fbx"),
         (crate::fbx_agent::methods(), "editor.obj_inspect", "x.obj"),
         (crate::bvh_agent::methods(), "editor.bvh_inspect", "x.bvh"),
@@ -325,6 +332,16 @@ fn importer_inspect_paths_stay_in_the_project() {
     for (methods, name, leaf) in cases {
         let call = handler(&methods, name);
         assert_refuses(&mut world, &base, call, name, "path", leaf, &json!({}));
+    }
+    let methods = crate::anim::video_mocap::methods();
+    let name = "assets.video_mocap_import";
+    let call = handler(&methods, name);
+    for (key, leaf, extra) in [
+        ("keypoints", "x.json", json!({})),
+        ("weights_manifest", "x.ron", json!({ "sample": true })),
+        ("out_dir", "clips", json!({ "sample": true })),
+    ] {
+        assert_refuses(&mut world, &base, call, name, key, leaf, &extra);
     }
     let _ = std::fs::remove_dir_all(&base);
 }

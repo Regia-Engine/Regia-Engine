@@ -250,7 +250,7 @@ fn read_value(
 
 /// Applies `command`, pushes it on the undo stack as its own step.
 fn push_step(world: &mut World, mut command: impl EditorCommand) {
-    command.apply(world);
+    command.apply_or_unwind(world);
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.seal();
     stack.push(Box::new(command));
@@ -513,8 +513,9 @@ pub fn run_field_requests(
 }
 
 /// Carries out the field picks of the multi-selection Inspector: copies read the first holder;
-/// a paste or reset writes every holder of `component` as one compound undo step (a holder whose
-/// field refuses the value is skipped and named in the notice).
+/// a paste or reset writes every holder of `component` as one compound undo step. Every write is
+/// checked before the first one runs, so a holder whose field refuses the value refuses the whole
+/// pick: nothing changes and the notice names that holder.
 pub fn run_multi_requests(
     ctx: &egui::Context,
     world: &mut World,
@@ -535,7 +536,11 @@ pub fn run_multi_requests(
             }
         };
         let label = if paste { "Paste" } else { "Reset" };
-        let mut group = crate::command::CommandGroup::new(format!("{label} {path}"));
+        if let Err(refused) = crate::command::write_check(world) {
+            notify(world, refused.to_string(), true);
+            return;
+        }
+        let mut planned = Vec::with_capacity(holders.len());
         let mut refused = None;
         for &entity in holders {
             let value = if paste {
@@ -550,24 +555,34 @@ pub fn run_multi_requests(
             match command {
                 Ok(mut command) => {
                     command.coalesce = false;
-                    command.apply(world);
-                    group.push(Box::new(command));
+                    planned.push(command);
                 }
-                Err(err) => refused = Some(err),
+                Err(err) => {
+                    refused = Some((entity, err));
+                    break;
+                }
             }
         }
-        if !group.commands.is_empty() {
-            let count = group.commands.len();
-            let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
-            stack.seal();
-            stack.push(Box::new(group));
-            stack.seal();
-            let done = if paste { "Pasted into" } else { "Reset" };
-            notify(world, format!("{done} {path} on {count} entities"), false);
+        if let Some((entity, err)) = refused {
+            let name = super::entity_label(world, entity);
+            notify(
+                world,
+                format!("{name}: {}; nothing was changed", err.message),
+                true,
+            );
+            continue;
         }
-        if let Some(err) = refused {
-            notify(world, err.message, true);
+        let count = planned.len();
+        let mut group = crate::command::CommandGroup::new(format!("{label} {path}"));
+        for command in planned {
+            crate::command::apply_next(world, &mut group.commands, Box::new(command));
         }
+        let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
+        stack.seal();
+        stack.push(Box::new(group));
+        stack.seal();
+        let done = if paste { "Pasted into" } else { "Reset" };
+        notify(world, format!("{done} {path} on {count} entities"), false);
     }
 }
 

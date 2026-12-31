@@ -47,7 +47,7 @@ pub trait UploadBackend {
     ///
     /// `io_error` when the file cannot be read, or an error of `put`.
     fn put_file(&mut self, name: &str, path: &Path) -> Result<(), ChunkError> {
-        let bytes = fs::read(path).map_err(|err| ChunkError::io(path, &err))?;
+        let bytes = regia_core::regular_file::read(path).map_err(|err| ChunkError::io(path, &err))?;
         self.put(name, &bytes)
     }
 
@@ -265,18 +265,7 @@ pub fn parse_fs_backend(text: &str) -> Result<PathBuf, ChunkError> {
 }
 
 pub(crate) fn safe_name(name: &str) -> Result<&str, ChunkError> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-        || name == "."
-        || name == ".."
-    {
-        return Err(ChunkError::new(
-            "unsafe_path",
-            format!("upload name {name:?} is not a single file name"),
-        ));
-    }
+    crate::names::check_name("upload name", name)?;
     Ok(name)
 }
 

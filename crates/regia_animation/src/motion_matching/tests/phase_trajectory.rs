@@ -491,10 +491,13 @@ fn a_montage_scope_only_returns_its_tagged_frames() {
 }
 
 #[test]
-fn a_v1_source_loads_and_upgrades_to_v2_unchanged() {
+fn a_v1_source_loads_and_upgrades_to_current_unchanged() {
     let v1 = gait_set().source.to_ron_string().expect("write");
     let v1 = v1
-        .replace("format_version: 2", "format_version: 1")
+        .replace(
+            &format!("format_version: {MOTIONDB_FORMAT_VERSION}"),
+            "format_version: 1",
+        )
         .replace("contacts: Some", "contacts_removed: Some");
     // A real v1 file has no `contacts` and no new weights: strip them.
     let v1: String = v1
@@ -507,9 +510,13 @@ fn a_v1_source_loads_and_upgrades_to_v2_unchanged() {
     assert_eq!(parsed.format_version, MOTIONDB_FORMAT_VERSION);
     assert_eq!(parsed.schema.contacts, None);
     assert_eq!(parsed.schema.weights.foot_contact, 0.0);
+    assert!(parsed.entries.iter().all(|e| e.custom_features.is_empty()));
     let upgraded = asset::migrate_motiondb(&v1).expect("migrates");
-    assert!(upgraded.contains("format_version: 2"), "{upgraded}");
-    let again = MotionDatabaseSource::from_ron_str(&upgraded).expect("v2 parses");
+    assert!(
+        upgraded.contains(&format!("format_version: {MOTIONDB_FORMAT_VERSION}")),
+        "{upgraded}"
+    );
+    let again = MotionDatabaseSource::from_ron_str(&upgraded).expect("upgraded parses");
     assert_eq!(again, parsed);
     // A v1 source and its upgrade build the same database (bit for bit).
     let set = gait_set();
@@ -520,6 +527,62 @@ fn a_v1_source_loads_and_upgrades_to_v2_unchanged() {
         a.to_cooked_payload().expect("c"),
         b.to_cooked_payload().expect("c")
     );
+}
+
+#[test]
+fn a_v2_source_loads_and_upgrades_to_v3_and_v3_custom_features_validate() {
+    assert_eq!(asset::motiondb_migration_sources(), vec![1, 2]);
+    let set = gait_set();
+    let v2 = set.source.to_ron_string().expect("write").replace(
+        &format!("format_version: {MOTIONDB_FORMAT_VERSION}"),
+        "format_version: 2",
+    );
+    let parsed = MotionDatabaseSource::from_ron_str(&v2).expect("v2 parses");
+    assert_eq!(parsed.format_version, MOTIONDB_FORMAT_VERSION);
+    assert!(parsed.entries.iter().all(|e| e.custom_features.is_empty()));
+    let upgraded = asset::migrate_motiondb(&v2).expect("migrates");
+    assert!(upgraded.contains("format_version: 3"), "{upgraded}");
+    assert!(!upgraded.contains("custom_features"), "{upgraded}");
+    assert_eq!(
+        MotionDatabaseSource::from_ron_str(&upgraded).expect("reparses"),
+        parsed
+    );
+
+    // Fingerprint covers custom feature fields and enum variants.
+    let fp = asset::motiondb_schema_fingerprint();
+    for token in ["custom_features", "value", "weight", "scalar", "vector"] {
+        assert!(fp.contains(token), "{token} missing from {fp}");
+    }
+
+    // Mislabelled v2 with `custom_features` is refused.
+    let bad_v2 = r#"(
+        format_version: 2,
+        skeleton: "s",
+        schema: (root_joint: "root"),
+        entries: [(clip: "c", custom_features: [(name: "mood", value: scalar(1.0))])],
+    )"#;
+    assert!(MotionDatabaseSource::from_ron_str(bad_v2).is_err());
+
+    // Invalid custom feature channels are refused on parse.
+    for bad in [
+        // Empty name.
+        r#"(format_version: 3, skeleton: "s", schema: (root_joint: "r"), entries: [(clip: "c", custom_features: [(name: "", value: scalar(1.0))])])"#,
+        // Duplicate name in same clip.
+        r#"(format_version: 3, skeleton: "s", schema: (root_joint: "r"), entries: [(clip: "c", custom_features: [(name: "a", value: scalar(1.0)), (name: "a", value: scalar(2.0))])])"#,
+        // Negative weight.
+        r#"(format_version: 3, skeleton: "s", schema: (root_joint: "r"), entries: [(clip: "c", custom_features: [(name: "a", value: scalar(1.0), weight: -0.5)])])"#,
+        // Empty vector.
+        r#"(format_version: 3, skeleton: "s", schema: (root_joint: "r"), entries: [(clip: "c", custom_features: [(name: "a", value: vector([]))])])"#,
+        // Shape mismatch across clips for same channel name.
+        r#"(format_version: 3, skeleton: "s", schema: (root_joint: "r"), entries: [(clip: "c0", custom_features: [(name: "a", value: scalar(1.0))]), (clip: "c1", custom_features: [(name: "a", value: vector([1.0, 2.0]))])])"#,
+        // Vector length mismatch across clips for same channel name.
+        r#"(format_version: 3, skeleton: "s", schema: (root_joint: "r"), entries: [(clip: "c0", custom_features: [(name: "a", value: vector([1.0, 2.0]))]), (clip: "c1", custom_features: [(name: "a", value: vector([1.0, 2.0, 3.0]))])])"#,
+    ] {
+        assert!(
+            MotionDatabaseSource::from_ron_str(bad).is_err(),
+            "must reject: {bad}"
+        );
+    }
 }
 
 /// Remove a `name: Some((...)),` field (balanced parentheses) from RON text.
@@ -567,7 +630,7 @@ fn cooked_contacts_round_trip_and_a_v1_payload_loads_bit_for_bit() {
     // check-formats trusts this list: every registered source must load.
     assert_eq!(
         crate::motion_matching::cooked_motiondb_migration_sources(),
-        vec![1, 2, 3]
+        vec![1, 2, 3, 4]
     );
     let loaded = MotionDatabase::from_cooked_payload(&v1).expect("v1 loads");
     assert_eq!(loaded.schema(), plain.schema());

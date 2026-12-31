@@ -584,3 +584,164 @@ fn garbage_entity_files_are_errors_not_panics() {
         assert_eq!(err.reason(), "level_parse_error", "{junk:?}");
     }
 }
+
+/// A level whose `props` layer is stored in its own file: the parent `P` is a member, its child
+/// in the default layer is not, so the link crosses from the level file into the layer file.
+fn cross_file_level(dir: &Path) -> (PathBuf, SceneFile, Guid, Guid) {
+    use regia_scene::layer_file::{SplitTarget, write_split_level};
+
+    let (parent, child) = (Guid::from_u128(0x842), Guid::from_u128(0x841));
+    let mut scene = SceneFile::new();
+    let mut parent_record = SceneEntity {
+        guid: parent,
+        name: Some("parent".into()),
+        ..SceneEntity::default()
+    };
+    parent_record
+        .components
+        .insert(TRANSFORM.into(), transform_at(4.0));
+    parent_record.components.insert(
+        "regia_scene::layers::LayerMembership".into(),
+        raw("(layers: [\"props\"])"),
+    );
+    let mut child_record = SceneEntity {
+        guid: child,
+        name: Some("child".into()),
+        parent: Some(parent),
+        ..SceneEntity::default()
+    };
+    child_record
+        .components
+        .insert(TRANSFORM.into(), transform_at(1.0));
+    scene.entities = vec![parent_record, child_record];
+    let level = dir.join("town.level.ron");
+    write_split_level(
+        &level,
+        &scene.to_ron_string().expect("text"),
+        &["props".to_owned()].into(),
+        &SplitTarget::All,
+        false,
+    )
+    .expect("split the layer off");
+    let base = std::fs::read_to_string(&level).expect("level");
+    assert!(!base.contains("\"parent\""), "the parent sits in the layer file");
+    (level, scene, parent, child)
+}
+
+fn parent_of(scene: &SceneFile, guid: Guid) -> Option<Guid> {
+    scene
+        .entities
+        .iter()
+        .find(|e| e.guid == guid)
+        .expect("the entity is there")
+        .parent
+}
+
+#[test]
+fn a_parent_link_into_a_layer_file_reads_splits_and_merges() {
+    let dir = unique_temp_dir("level-cross-file-parent");
+    let (level, scene, parent, child) = cross_file_level(&dir);
+
+    assert_eq!(read_level_as_stored(&level).expect("reads"), scene);
+
+    let out = dir.join("out.level.d");
+    level_dir::split_level_file(&level, &out).expect("splits");
+    let (split, _) = read_level_dir(&out).expect("the directory is whole");
+    assert_eq!(split.entities.len(), 2);
+    assert_eq!(parent_of(&split, child), Some(parent));
+
+    // The directory form with the same layer file beside it: the child's file names a parent the
+    // directory alone does not hold.
+    let other = dir.join("dirs");
+    std::fs::create_dir_all(&other).expect("dir");
+    let root = other.join("town.level.d");
+    level_dir::write_level_dir(
+        &root,
+        &SceneFile {
+            entities: vec![scene.entities[1].clone()],
+            ..scene.clone()
+        },
+    )
+    .expect("base directory");
+    std::fs::copy(
+        dir.join("town.props.layer.ron"),
+        other.join("town.props.layer.ron"),
+    )
+    .expect("layer file");
+    assert_eq!(
+        parent_of(&read_level_as_stored(&root).expect("reads"), child),
+        Some(parent)
+    );
+    let merged = other.join("merged.level.ron");
+    level_dir::merge_level_dir(&root, &merged).expect("merges");
+    let merged = SceneFile::from_ron_str(&std::fs::read_to_string(&merged).expect("merged")).expect("whole");
+    assert_eq!(merged.entities.len(), 2);
+    assert_eq!(parent_of(&merged, child), Some(parent));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The project scan reads levels too: the map and the kind lint see the assembled level.
+#[test]
+fn the_project_scan_reads_a_level_with_its_layer_files() {
+    let dir = unique_temp_dir("level-scan-layer-files");
+    let assets = dir.join("assets");
+    std::fs::create_dir_all(&assets).expect("assets");
+    cross_file_level(&assets);
+    let files = regia_scene::kind::scan::scan_project(&dir);
+    assert_eq!(files.errors, vec![]);
+    assert_eq!(files.levels.len(), 1);
+    assert_eq!(files.levels[0].file.entities.len(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A parent that is in no file of the level is still refused, with and without layer files.
+#[test]
+fn a_parent_in_no_file_is_still_refused() {
+    let dir = unique_temp_dir("level-missing-parent");
+    let (level, scene, _, _) = cross_file_level(&dir);
+    std::fs::remove_file(dir.join("town.props.layer.ron")).expect("drop the layer file");
+    let err = read_level_as_stored(&level).expect_err("the parent is gone");
+    assert!(err.to_string().contains("unknown parent"), "{err}");
+    level_dir::split_level_file(&level, &dir.join("out.level.d")).expect_err("the parent is gone");
+
+    let root = dir.join("lone.level.d");
+    level_dir::write_level_dir(
+        &root,
+        &SceneFile {
+            entities: vec![scene.entities[1].clone()],
+            ..scene
+        },
+    )
+    .expect("directory");
+    read_level_as_stored(&root).expect_err("the parent is gone");
+    level_dir::merge_level_dir(&root, &dir.join("lone.level.ron")).expect_err("the parent is gone");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_split_with_a_naming_keeps_the_layer_file_entities() {
+    let dir = unique_temp_dir("level-split-naming-layers");
+    let mut scene = generated(3);
+    scene.entities[1].components.insert(
+        "regia_scene::layers::LayerMembership".into(),
+        raw("(layers: [\"props\"])"),
+    );
+    let level = dir.join("town.level.ron");
+    regia_scene::layer_file::write_split_level(
+        &level,
+        &scene.to_ron_string().expect("text"),
+        &["props".to_owned()].into(),
+        &regia_scene::layer_file::SplitTarget::All,
+        false,
+    )
+    .expect("split the layer off");
+    let out = dir.join("out.level.d");
+    level_dir::split_level_file_with_naming(&level, &out, level_dir::EntityNaming::Readable).expect("splits");
+    let (back, _) = read_level_dir(&out).expect("read");
+    assert_eq!(
+        back.entities.len(),
+        3,
+        "the layer file's entity is in the directory"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

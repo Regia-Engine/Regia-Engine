@@ -239,8 +239,13 @@ impl Drop for PreAuthSlot<'_> {
     }
 }
 
-/// The token for this launch: the owner's file, or a fresh one written owner-only.
-fn launch_token(agent_dir: &Path, token_file: Option<&Path>) -> Result<(String, PathBuf)> {
+/// The token for this launch: the owner's file, or a fresh one written owner-only to `fresh_name` in
+/// `agent_dir`.
+pub(crate) fn launch_token(
+    agent_dir: &Path,
+    fresh_name: &str,
+    token_file: Option<&Path>,
+) -> Result<(String, PathBuf)> {
     if let Some(file) = token_file {
         #[cfg(unix)]
         {
@@ -269,9 +274,9 @@ fn launch_token(agent_dir: &Path, token_file: Option<&Path>) -> Result<(String, 
     }
     let token = regia_agent::endpoint::new_token();
     std::fs::create_dir_all(agent_dir).with_context(|| format!("cannot create {}", agent_dir.display()))?;
-    regia_agent::endpoint::write_owner_only(agent_dir, TOKEN_FILE, token.as_bytes())
-        .with_context(|| format!("cannot write {}", agent_dir.join(TOKEN_FILE).display()))?;
-    Ok((token, agent_dir.join(TOKEN_FILE)))
+    regia_agent::endpoint::write_owner_only(agent_dir, fresh_name, token.as_bytes())
+        .with_context(|| format!("cannot write {}", agent_dir.join(fresh_name).display()))?;
+    Ok((token, agent_dir.join(fresh_name)))
 }
 
 /// What `regia mcp token` reads of a running server's advertisement ([`read_advert`]).
@@ -412,7 +417,7 @@ pub async fn serve(project_dir: PathBuf, options: &HttpOptions) -> Result<()> {
         .with_context(|| format!("cannot listen on {}", options.bind))?;
     let local = listener.local_addr()?;
     let agent_dir = regia_agent::endpoint::agent_dir(&project_dir);
-    let (token, token_path) = launch_token(&agent_dir, options.token_file.as_deref())?;
+    let (token, token_path) = launch_token(&agent_dir, TOKEN_FILE, options.token_file.as_deref())?;
     let url = format!("http://{local}{}", mcp_http::DEFAULT_PATH);
     let advert = json!({
         "url": url,
@@ -1065,7 +1070,7 @@ mod tests {
     fn the_token_helper_refuses_a_planted_advert() {
         let project = advert_project("mcp-advert");
         let agent = regia_agent::endpoint::agent_dir(&project);
-        let (token, minted) = launch_token(&agent, None).expect("minted");
+        let (token, minted) = launch_token(&agent, TOKEN_FILE, None).expect("minted");
         write_advert(&project, "http://127.0.0.1:8931/mcp", &minted);
         assert_eq!(
             read_advert(&project).expect("a good advert"),
@@ -1123,7 +1128,7 @@ mod tests {
     #[test]
     fn a_minted_token_is_owner_only_and_a_short_owner_token_is_refused() {
         let dir = regia_test_utils::unique_temp_dir("mcp-http-token");
-        let (token, path) = launch_token(&dir, None).expect("minted");
+        let (token, path) = launch_token(&dir, TOKEN_FILE, None).expect("minted");
         assert!(token.len() >= 16);
         assert_eq!(std::fs::read_to_string(&path).expect("written"), token);
         #[cfg(unix)]
@@ -1134,19 +1139,19 @@ mod tests {
         }
         let short = dir.join("short");
         std::fs::write(&short, "abc\n").expect("short token");
-        assert!(launch_token(&dir, Some(&short)).is_err());
+        assert!(launch_token(&dir, TOKEN_FILE, Some(&short)).is_err());
         let good = dir.join("good");
         std::fs::write(&good, "0123456789abcdef0123\n").expect("good token");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-            let error = launch_token(&dir, Some(&good)).expect_err("a world-readable token file");
+            let error = launch_token(&dir, TOKEN_FILE, Some(&good)).expect_err("a world-readable token file");
             assert!(error.to_string().contains("chmod 600"), "{error}");
             std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         }
         assert_eq!(
-            launch_token(&dir, Some(&good)).expect("read").0,
+            launch_token(&dir, TOKEN_FILE, Some(&good)).expect("read").0,
             "0123456789abcdef0123"
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -163,7 +163,7 @@ pub fn ensure_loaded(world: &mut World) {
         ..Default::default()
     };
     if let Some(path) = sections_path(world) {
-        match std::fs::read_to_string(&path) {
+        match regia_agent::confined_fs::read_to_string(&path) {
             Ok(text) => match parse_sections(&text) {
                 Ok(file) => sections.open = file.open,
                 Err(err) => {
@@ -533,9 +533,7 @@ mod tests {
         let file = dir.join(SECTIONS_FILE);
         std::fs::write(&file, "(format_version: 9, open: {})").expect("write");
         let mut world = World::new();
-        world.insert_resource(EditorConfigPaths {
-            dir: Some(dir.clone()),
-        });
+        world.insert_resource(EditorConfigPaths::at(dir.clone()));
         assert!(
             set_open(&mut world, "a::Lamp", true),
             "the change applies for the session"
@@ -552,7 +550,7 @@ mod tests {
     #[test]
     fn a_header_click_toggles_once_per_egui_frame() {
         let mut world = World::new();
-        world.insert_resource(EditorConfigPaths { dir: None });
+        world.insert_resource(EditorConfigPaths::default());
         let open = |world: &World| world.resource::<InspectorSections>().component_open("a::Lamp");
         assert!(apply_toggles(&mut world, &[("a::Lamp".to_owned(), true)], 7));
         assert!(open(&world));

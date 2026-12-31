@@ -88,6 +88,10 @@ impl LayoutEdit {
 }
 
 impl EditorCommand for LayoutEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::set(world, &self.after);
     }
@@ -150,7 +154,7 @@ fn commit_as(
         after,
         scrub,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -717,7 +721,7 @@ pub fn save_layout(world: &mut World) -> Result<std::path::PathBuf, PanelError> 
     layout.validate().map_err(|e| err("bad_layout", e))?;
     let text = layout.to_ron().map_err(|e| err("bad_layout", e))?;
     let path = root.join(crate::creators::AUDIO_CONFIG_PATH);
-    crate::data_panels::write_atomic(&path, &text, "audio_mixer")?;
+    crate::atomic_write::write_atomic(&path, text.as_bytes()).map_err(|e| err("io_failed", e))?;
     let mut panel = take_panel(world);
     panel.saved_edits = panel.edits;
     world.insert_resource(panel);
@@ -1037,7 +1041,7 @@ pub(super) fn snapshots_ui(
     }
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(new_name)
+            crate::controls::floor_singleline(ui, new_name)
                 .hint_text(tr!("ed-audio-mixer-panel-snapshot-name", "Snapshot name"))
                 .desired_width(140.0),
         );

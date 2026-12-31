@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::det_math::{DetMath, Mode, PortableTrig};
 use crate::float::{det_max, det_min};
-use crate::geom::height::{HeightGrid, HeightInterp};
+use crate::geom::height::{HeightGrid, HeightInterp, Scale};
 use crate::geom::tri_source::TriangleSource;
 use crate::geom::tris::{StaticTriSet, SurfacesError, height_on_tri};
 
@@ -98,16 +98,17 @@ pub trait HeightQuantizer {
     /// Convert world `height` to a raw sample for a grid whose decoded height is
     /// `raw * height_scale`. The bake reads that rounded product back before making geometry.
     /// A quantizer may round or saturate; a non-finite raw or decoded result is rejected.
-    fn raw_sample(&self, height: f32, height_scale: f32) -> f32;
+    fn raw_sample(&self, height: f32, height_scale: Scale) -> f32;
 }
 
-/// Store `height / height_scale`, with no intentional quantization.
+/// Invert `height_scale` on `height` (`height / s` for [`Scale::Mul`], `height * s` for
+/// [`Scale::Div`]), with no intentional quantization.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IdentityQuantizer;
 
 impl HeightQuantizer for IdentityQuantizer {
-    fn raw_sample(&self, height: f32, height_scale: f32) -> f32 {
-        height / height_scale
+    fn raw_sample(&self, height: f32, height_scale: Scale) -> f32 {
+        height_scale.invert(height)
     }
 }
 
@@ -339,7 +340,7 @@ pub fn carve<Q: HeightQuantizer + ?Sized>(
     }
     if !matches!(map.interp(), HeightInterp::TwoTriangle { .. })
         || !map.patches().is_empty()
-        || map.frame().height_scale <= 0.0
+        || map.frame().height_scale.value() <= 0.0
     {
         return Err(CarveError::UnsupportedGrid);
     }
@@ -351,12 +352,12 @@ pub fn carve<Q: HeightQuantizer + ?Sized>(
     {
         return Err(CarveError::TriangleIdOverflow);
     }
-    if !map.frame().height_scale.is_finite()
+    if !map.frame().height_scale.value().is_finite()
         || !map.frame().origin.into_iter().all(f32::is_finite)
         || !map
             .raw_samples()
             .iter()
-            .all(|v| v.is_finite() && (v * map.frame().height_scale).is_finite())
+            .all(|v| v.is_finite() && map.frame().height_scale.apply(*v).is_finite())
         || !tops
             .iter()
             .chain(roofs)
@@ -414,14 +415,14 @@ pub fn carve<Q: HeightQuantizer + ?Sized>(
         .collect();
     if quantised
         .values()
-        .any(|v| !v.is_finite() || !(v * map.frame().height_scale).is_finite())
+        .any(|v| !v.is_finite() || !map.frame().height_scale.apply(*v).is_finite())
     {
         return Err(CarveError::Quantization);
     }
     let new_h = |ix: usize, iz: usize| -> f32 {
         quantised
             .get(&(ix, iz))
-            .map_or_else(|| g.height(ix, iz), |&r| r * map.frame().height_scale)
+            .map_or_else(|| g.height(ix, iz), |&r| map.frame().height_scale.apply(r))
     };
     // The cave's floor: the old ground in the hollow, the rock's top elsewhere.
     let floor_h = |ix: usize, iz: usize| -> f32 {

@@ -184,7 +184,7 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | 38 — State trees | spec | built | NONE | docs/specs/38-state-trees.md |
 | 39 — Smart objects v2: shared definitions, filtered search, claim priorities, change messages | spec | built | agents/smart-object-editor.md; agents/smart-objects.md | docs/specs/39-smart-objects-v2.md |
 | 40 — Content chunks, DLC paks and Android asset packs | spec | partial | agents/content-chunks-panel.md; agents/content-chunks.md | docs/specs/40-content-chunks-dlc-asset-packs.md |
-| 41 — In-level functional tests and the multi-process session harness | spec | partial | NONE | docs/specs/41-functional-tests-and-session-harness.md |
+| 41 — In-level functional tests and the multi-process session harness | spec | built | user-guide/editor-guide/tests.md; agents/functional-tests.md | docs/specs/41-functional-tests-and-session-harness.md |
 | 42 — Product viewer (web player and Android viewer) | spec | built | agents/web-player.md | docs/specs/42-product-viewer.md |
 | Spec 50: Video playback (`regia_media`) | spec | built | agents/video-panel.md | docs/specs/50-video-playback.md |
 | Spec 51: Curve tables and choosers | spec | built | NONE | docs/specs/51-curve-tables-and-choosers.md |
@@ -772,7 +772,7 @@ The full flag list is in the CSV (`kind` = `cli-flag`).
 | Procedural content graph | world | built | user-guide/editor-guide/procgen.md | crates/regia_procgen |
 | World streaming and HLOD | world | built | user-guide/world-streaming.md | crates/regia_world |
 | Terrain | world | built | user-guide/terrain-vfx.md | crates/regia_terrain |
-| Voxel terrain | world | partial | user-guide/volume-mesh.md | crates/regia_world |
+| Voxel terrain | world | partial | user-guide/volume-mesh.md | crates/regia_voxel_core |
 | Water and ocean | world | built | user-guide/terrain-vfx.md | crates/regia_render |
 | Weather | world | built | user-guide/sky-lab.md | crates/regia_scene |
 | Baked GI | render | built | user-guide/bake-panel.md | crates/regia_pt |

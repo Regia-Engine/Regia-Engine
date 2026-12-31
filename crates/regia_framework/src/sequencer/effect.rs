@@ -601,11 +601,11 @@ fn effects_wanted(players: Query<&SequencePlayer>, effects: Res<SequenceEffects>
 }
 
 /// Synchronizes all active [`SequencePlayer`]s' effect sections with [`SequenceEffects`] and
-/// [`VfxScene`] (runs in `PostUpdate` after [`SequencerSet::Apply`]).
+/// [`VfxScene`] (runs in `PostUpdate` after [`SequencerSet::Apply`] and the transform propagation,
+/// so a bound effect sits where its entity is on this frame).
 fn sync_effects(
     mut effects: ResMut<SequenceEffects>,
     mut scene: Option<ResMut<VfxScene>>,
-    library: Option<Res<SequenceLibrary>>,
     mut players: Query<(Entity, &mut SequencePlayer)>,
     transforms: Query<(&Transform, Option<&GlobalTransform>)>,
 ) {
@@ -648,7 +648,9 @@ fn sync_effects(
             (Vec3::ZERO, Vec3::Z)
         };
         let sequence = player.sequence().clone();
-        let frame = match library.as_deref() {
+        // The library the player's other tracks play from: the resource may hold other content.
+        let library = player.library();
+        let frame = match library {
             Some(lib) => sequence.sample_with(time, lib),
             None => sequence.sample(time),
         };
@@ -664,7 +666,7 @@ fn sync_effects(
         let eval_params = EffectEvalParams {
             player: entity,
             sequence: &sequence,
-            library: library.as_deref(),
+            library,
             time,
             rate,
             uncapped,
@@ -697,11 +699,15 @@ fn sync_effects(
     }
 }
 
-/// Installs [`SequenceEffects`] and [`sync_effects`] (`PostUpdate`, after [`SequencerSet::Apply`]).
+/// Installs [`SequenceEffects`] and [`sync_effects`] (`PostUpdate`, after [`SequencerSet::Apply`] and
+/// [`PostUpdateSet::TransformPropagate`]).
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<SequenceEffects>();
     app.add_systems(
         PostUpdate,
-        sync_effects.after(SequencerSet::Apply).run_if(effects_wanted),
+        sync_effects
+            .after(SequencerSet::Apply)
+            .after(PostUpdateSet::TransformPropagate)
+            .run_if(effects_wanted),
     );
 }

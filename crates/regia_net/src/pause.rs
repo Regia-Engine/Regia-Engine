@@ -17,8 +17,10 @@
 //!   Every decoder takes untrusted bytes: each count is checked against its cap before anything is
 //!   allocated, and nothing panics (fuzz target `net.pause_frames`).
 //!
-//! The ECS half (feature `ecs`) is [`NetPause`], the resource both ends keep, and the paused pump
-//! ([`net_pause_paused_pump`]) that runs in place of the fixed step while the match is frozen.
+//! The ECS half (feature `ecs`) is `NetPause`, the resource both ends keep, and the paused pump
+//! (`net_pause_paused_pump`) that runs in place of the fixed step while the match is frozen.
+//! Those two items exist only under the `ecs` feature, so they are named in plain code spans (a
+//! cross-referenced link to them would not resolve in a `--no-default-features` rustdoc build).
 
 use std::collections::BTreeMap;
 
@@ -882,6 +884,8 @@ pub struct PauseAuthority {
     seats: BTreeMap<PeerId, u16>,
     /// Inputs waiting for the next control tick, with the issuer's connection (`None`: the host).
     queued: Vec<(Option<PeerId>, IssuedCtl)>,
+    /// How many of `queued` each connection issued.
+    queued_by: BTreeMap<PeerId, usize>,
     host_seq: u64,
     state_seq: u64,
     sent_key: Option<Vec<u8>>,
@@ -890,6 +894,10 @@ pub struct PauseAuthority {
     events: Vec<NetPauseEvent>,
     rejects: AuthorityRejects,
 }
+
+/// Control inputs one connection may have waiting for a control tick, and pause frames it may have
+/// waiting for the server's tick.
+pub(crate) const MAX_QUEUED_PER_PEER: usize = 32;
 
 impl PauseAuthority {
     /// An authority under `policy` (resolved at the session's tick rate), its hash and mode name.
@@ -900,6 +908,7 @@ impl PauseAuthority {
             mode: clip_mode(mode).to_owned(),
             seats: BTreeMap::new(),
             queued: Vec::new(),
+            queued_by: BTreeMap::new(),
             host_seq: 0,
             state_seq: 0,
             sent_key: None,
@@ -1015,6 +1024,7 @@ impl PauseAuthority {
             self.sync_connected();
         }
         self.queued.retain(|(p, _)| *p != Some(peer));
+        self.queued_by.remove(&peer);
     }
 
     fn sync_connected(&mut self) {
@@ -1040,7 +1050,9 @@ impl PauseAuthority {
     }
 
     /// One pause frame from `peer`. Only `Ctl` records act; everything else a client may not send
-    /// is counted and dropped, and changes nothing. The issuer is `peer`'s seat.
+    /// is counted and dropped, and changes nothing. The issuer is `peer`'s seat. At most 32 inputs
+    /// of one peer wait for a control tick (the rate limit takes 8 in a burst); one past them is
+    /// counted as refused and dropped with no answer.
     pub fn receive(&mut self, peer: PeerId, frame: &PauseFrame) {
         for record in &frame.records {
             if record.kind != PauseRecordKind::Ctl {
@@ -1055,6 +1067,12 @@ impl PauseAuthority {
                 self.rejects.no_seat += 1;
                 continue;
             };
+            let waiting = self.queued_by.entry(peer).or_default();
+            if *waiting >= MAX_QUEUED_PER_PEER {
+                self.rejects.refused += 1;
+                continue;
+            }
+            *waiting += 1;
             self.queued
                 .push((Some(peer), IssuedCtl::seat(seat, ctl.seq, ctl.ctl)));
         }
@@ -1071,6 +1089,7 @@ impl PauseAuthority {
         }
         let ready = aligned || self.ledger.is_frozen();
         let mut inputs = if ready {
+            self.queued_by.clear();
             std::mem::take(&mut self.queued)
         } else {
             Vec::new()

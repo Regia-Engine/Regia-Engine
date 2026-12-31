@@ -279,7 +279,7 @@ impl Plugin for ThirdPersonSample {
             )
             // The rigs' `SkinnedMesh` palettes reach the renderer through the engine bridge (C1).
             .add_plugins(regia_framework::skinning::SkinnedMeshPlugin);
-        regia_framework::character::use_rapier_character_controller(app);
+        regia_framework::character::use_physics_character_controller(app);
     }
 }
 

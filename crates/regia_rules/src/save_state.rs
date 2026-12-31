@@ -56,7 +56,8 @@ pub fn encode_match_session(session: &MatchSession) -> Result<Vec<u8>, RulesSave
     Ok(postcard::to_stdvec(&node)?)
 }
 
-/// Decodes a match save's `rules` section as a [`MatchSession`].
+/// Decodes a match save's `rules` section as a [`MatchSession`]. A section that nests more than 128
+/// values is refused.
 pub fn decode_match_session(bytes: &[u8]) -> Result<MatchSession, RulesSaveError> {
     let node: Node = postcard::from_bytes(bytes)?;
     MatchSession::deserialize(NodeDe { node })
@@ -127,7 +128,7 @@ pub fn rules_state_schema_fingerprint() -> String {
 
 /// Postcard payload of one serde value. Variant order is the rules-section wire format: do not
 /// reorder it without bumping [`RULES_STATE_VERSION`].
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 enum Node {
     Null,
     Bool(bool),
@@ -140,6 +141,161 @@ enum Node {
     Bytes(Vec<u8>),
     Seq(Vec<Node>),
     Map(Vec<(Node, Node)>),
+}
+
+/// The most values a rules section nests, the outermost one counted. A session nests about a dozen;
+/// the decoder recurses once per level, so without a bound a file could run it out of stack.
+const MAX_NODE_DEPTH: usize = 128;
+
+/// The [`Node`] variant names in wire order.
+const NODE_VARIANTS: [&str; 11] = [
+    "Null", "Bool", "U64", "I64", "F32", "F64", "Char", "String", "Bytes", "Seq", "Map",
+];
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        NodeSeed {
+            levels: MAX_NODE_DEPTH,
+        }
+        .deserialize(deserializer)
+    }
+}
+
+/// Decodes a [`Node`] that nests at most `levels` values.
+#[derive(Clone, Copy)]
+struct NodeSeed {
+    levels: usize,
+}
+
+/// Decodes the elements of a [`Node::Seq`], each under the seed.
+struct NodeSeqSeed(NodeSeed);
+
+/// Decodes the entries of a [`Node::Map`], key and value under the seed.
+struct NodeMapSeed(NodeSeed);
+
+/// Decodes one key and value of a [`Node::Map`].
+struct NodePairSeed(NodeSeed);
+
+impl<'de> DeserializeSeed<'de> for NodeSeed {
+    type Value = Node;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
+        let Some(levels) = self.levels.checked_sub(1) else {
+            return Err(de::Error::custom(format_args!(
+                "a rules section nests more than {MAX_NODE_DEPTH} values"
+            )));
+        };
+        deserializer.deserialize_enum("Node", &NODE_VARIANTS, NodeSeed { levels })
+    }
+}
+
+/// Visits the enum of one value; `levels` is what its children may still nest.
+impl<'de> Visitor<'de> for NodeSeed {
+    type Value = Node;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a rules section value")
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Node, A::Error> {
+        let (variant, value) = data.variant::<u32>()?;
+        Ok(match variant {
+            0 => {
+                value.unit_variant()?;
+                Node::Null
+            }
+            1 => Node::Bool(value.newtype_variant()?),
+            2 => Node::U64(value.newtype_variant()?),
+            3 => Node::I64(value.newtype_variant()?),
+            4 => Node::F32(value.newtype_variant()?),
+            5 => Node::F64(value.newtype_variant()?),
+            6 => Node::Char(value.newtype_variant()?),
+            7 => Node::String(value.newtype_variant()?),
+            8 => Node::Bytes(value.newtype_variant()?),
+            9 => Node::Seq(value.newtype_variant_seed(NodeSeqSeed(self))?),
+            10 => Node::Map(value.newtype_variant_seed(NodeMapSeed(self))?),
+            other => {
+                return Err(de::Error::invalid_value(
+                    de::Unexpected::Unsigned(u64::from(other)),
+                    &"a rules section value kind below 11",
+                ));
+            }
+        })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for NodeSeqSeed {
+    type Value = Vec<Node>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Vec<Node>, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NodeSeqSeed {
+    type Value = Vec<Node>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of rules section values")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Node>, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(self.0)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for NodeMapSeed {
+    type Value = Vec<(Node, Node)>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NodeMapSeed {
+    type Value = Vec<(Node, Node)>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of rules section entries")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Vec::new();
+        while let Some(entry) = seq.next_element_seed(NodePairSeed(self.0))? {
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for NodePairSeed {
+    type Value = (Node, Node);
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_tuple(2, self)
+    }
+}
+
+impl<'de> Visitor<'de> for NodePairSeed {
+    type Value = (Node, Node);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key and a value")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let key = seq
+            .next_element_seed(self.0)?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let value = seq
+            .next_element_seed(self.0)?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+        Ok((key, value))
+    }
 }
 
 fn node_kind(node: &Node) -> &'static str {
@@ -2285,5 +2441,41 @@ mod tests {
                 .any(|line| line.starts_with("@tagged ") && line.ends_with(" tag=kind")),
             "no internally tagged enum was walked:\n{fp}"
         );
+    }
+
+    /// A section nested deeper than any session is refused with an error instead of running out of
+    /// stack, and the bound leaves a real session far below it.
+    #[test]
+    fn a_deeply_nested_section_is_refused() {
+        let nested = |levels: usize| {
+            let mut node = Node::Null;
+            for _ in 0..levels {
+                node = Node::Seq(vec![node]);
+            }
+            postcard::to_stdvec(&node).expect("encode")
+        };
+        for levels in [0, 1, MAX_NODE_DEPTH - 1] {
+            assert!(postcard::from_bytes::<Node>(&nested(levels)).is_ok(), "{levels}");
+        }
+        assert!(postcard::from_bytes::<Node>(&nested(MAX_NODE_DEPTH)).is_err());
+
+        // A sequence of one element per two bytes, too deep to build as a value first.
+        let mut bytes = [9, 1].repeat(1_000_000);
+        bytes.push(0);
+        assert!(decode_match_session(&bytes).is_err());
+
+        fn depth(node: &Node) -> usize {
+            1 + match node {
+                Node::Seq(items) => items.iter().map(depth).max().unwrap_or(0),
+                Node::Map(entries) => entries
+                    .iter()
+                    .map(|(key, value)| depth(key).max(depth(value)))
+                    .max()
+                    .unwrap_or(0),
+                _ => 0,
+            }
+        }
+        let session = MatchSession::default().serialize(NodeSer).expect("nodes");
+        assert!(depth(&session) * 4 < MAX_NODE_DEPTH, "{}", depth(&session));
     }
 }

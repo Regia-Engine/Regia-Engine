@@ -57,11 +57,15 @@ fn max_legal_canvas_wall_window_does_not_overflow() {
             shapes: Vec::new(),
             area: Arc::new(Vec::new()),
             area_pct: Arc::new(Vec::new()),
-            overlay: None,
+            overlays: Vec::new(),
             sync_dirty: Vec::new(),
             dirty_clusters: Vec::new(),
             poly_scratch: Vec::new(),
             flood_stack: Vec::new(),
+            links: Vec::new(),
+            dynamic_blocked: Vec::new(),
+            mask_clock: 0,
+            cell_mask_gen: Vec::new(),
         }
     }
 
@@ -296,6 +300,20 @@ fn supercover_visits_every_cell_on_the_line_and_both_at_a_corner() {
         diag.contains(&(1, 0)) && diag.contains(&(0, 1)),
         "corner cells count: {diag:?}"
     );
+}
+
+/// Cell offsets of a 65536 x 40001 canvas multiply past `i32::MAX`: the walk must stay inside the box
+/// of its end cells and reach the last one.
+#[test]
+fn supercover_on_the_largest_canvases_stays_inside_its_box() {
+    let (x1, z1) = (65_535, 40_000);
+    let mut last = (0, 0);
+    assert!(supercover(0, 0, x1, z1, |_, _, x, z| {
+        assert!((0..=x1).contains(&x) && (0..=z1).contains(&z), "{x},{z}");
+        last = (x, z);
+        true
+    }));
+    assert_eq!(last, (x1, z1));
 }
 
 /// Rectangular heightfields: the grid keeps per-axis bounds, world mapping and cluster counts. A
@@ -1973,4 +1991,656 @@ fn clamp_by_compare_matches_std_clamp() {
         let want = -(if drop < 24.0 { drop } else { 24.0 });
         assert_eq!(h.to_bits(), want.to_bits());
     }
+}
+
+/// KI-WD-031: updating a localized cost overlay must relabel only the dirty cluster(s) whose
+/// effective cell costs changed, preserving untouched `cluster_generation` values and minimizing
+/// `RegionGraph::sync` repairs.
+#[test]
+fn kib_nav_request_layers_overlay_relabels_only_dirty_clusters() {
+    let mut grid = build(&rough_ground());
+    let mut graph = crate::region_graph::RegionGraph::build(&grid);
+    let clusters = grid.clusters_x * grid.clusters_z;
+    let before_gens: Vec<u64> = (0..clusters).map(|c| grid.cluster_generation(c)).collect();
+
+    let n = grid.width() * grid.height();
+    let target_cell = grid.index(18, 18);
+    let target_cluster = grid.cluster_of(target_cell);
+    let mut cells = vec![0u16; n];
+    cells[target_cell as usize] = 150;
+    let threat = Arc::new(CostOverlay {
+        profiles: ProfileMask::of(&[Profile::LOW_CLIMB_MEDIUM]),
+        cells,
+    });
+    grid.set_overlay(Some(threat)).expect("overlay applies");
+
+    let bumped: Vec<usize> = (0..clusters)
+        .filter(|&c| grid.cluster_generation(c) != before_gens[c])
+        .collect();
+    assert_eq!(
+        bumped,
+        vec![target_cluster],
+        "only the single dirty cluster should be relabeled, got {} clusters",
+        bumped.len()
+    );
+    assert_eq!(
+        grid.dirty_clusters(),
+        &[target_cluster as u32],
+        "dirty_clusters should report the relabeled overlay cluster"
+    );
+    let repairs = graph.sync(&grid);
+    assert!(
+        repairs <= 5,
+        "region graph should repair only the dirty cluster and its 4 neighbors, got {repairs}"
+    );
+}
+
+/// KI-WD-031: multiple keyed overlays stack additively per profile mask, relabel only the dirty
+/// clusters on add/update/remove/clear, refuse invalid inputs without mutating state, and feed
+/// `ClusterFlow::on_dirty_clusters` / `FlowCache::on_dirty_clusters` without full rebuilds.
+#[test]
+fn kib_nav_request_layers_multiple_overlays_and_consumer_dirty_repair() {
+    let mut grid = build(&rough_ground());
+    let plain_hash = grid.state_hash();
+    let plain_regions = grid.regions.clone();
+    let n = grid.width() * grid.height();
+    let clusters = grid.clusters_x * grid.clusters_z;
+
+    let cell_a = grid.index(10, 10);
+    let cell_b = grid.index(50, 42);
+    let cl_a = grid.cluster_of(cell_a);
+    let cl_b = grid.cluster_of(cell_b);
+    assert_ne!(cl_a, cl_b, "distinct clusters for independent overlay updates");
+
+    let base_hover_a = grid.cost(Profile::LOW_CLIMB_MEDIUM, cell_a);
+    let base_foot_a = grid.cost(Profile::MID_CLIMB_SMALL, cell_a);
+    let base_hover_b = grid.cost(Profile::LOW_CLIMB_MEDIUM, cell_b);
+    let base_walker_b = grid.cost(Profile::MID_CLIMB_MEDIUM, cell_b);
+    assert!(base_hover_a > 0 && base_foot_a > 0 && base_hover_b > 0 && base_walker_b > 0);
+
+    // 1. Add default overlay at cell_a for hover + foot.
+    let mut cells_0 = vec![0u16; n];
+    cells_0[cell_a as usize] = 120;
+    let ov0 = Arc::new(CostOverlay {
+        profiles: ProfileMask::of(&[Profile::LOW_CLIMB_MEDIUM, Profile::MID_CLIMB_SMALL]),
+        cells: cells_0,
+    });
+    let dirty0 = grid.set_overlay_slot(0, Some(Arc::clone(&ov0))).expect("ov0");
+    assert_eq!(dirty0, 1);
+    assert_eq!(grid.dirty_clusters(), &[cl_a as u32]);
+    assert_eq!(grid.overlay_count(), 1);
+    assert!(grid.overlay().is_some_and(|o| Arc::ptr_eq(o, &ov0)));
+    let gen_after_0_a = grid.cluster_generation(cl_a);
+    let gen_after_0_b = grid.cluster_generation(cl_b);
+
+    // 2. Add second keyed overlay at cell_a (overlapping!) and cell_b for hover only.
+    let mut cells_1 = vec![0u16; n];
+    cells_1[cell_a as usize] = 80;
+    cells_1[cell_b as usize] = 250;
+    let ov1 = Arc::new(CostOverlay {
+        profiles: ProfileMask::of(&[Profile::LOW_CLIMB_MEDIUM]),
+        cells: cells_1,
+    });
+    let dirty1 = grid.set_overlay_slot(1, Some(Arc::clone(&ov1))).expect("ov1");
+    assert_eq!(dirty1, 2);
+    let mut expected_ab = vec![cl_a as u32, cl_b as u32];
+    expected_ab.sort_unstable();
+    assert_eq!(grid.dirty_clusters(), expected_ab.as_slice());
+    assert_eq!(grid.overlay_count(), 2);
+    assert!(grid.cluster_generation(cl_a) > gen_after_0_a);
+    assert!(grid.cluster_generation(cl_b) > gen_after_0_b);
+    // Hover pays both overlays at cell_a and ov1 at cell_b; foot pays only ov0 at cell_a.
+    assert_eq!(
+        grid.cost(Profile::LOW_CLIMB_MEDIUM, cell_a),
+        base_hover_a + 120 + 80
+    );
+    assert_eq!(grid.cost(Profile::MID_CLIMB_SMALL, cell_a), base_foot_a + 120);
+    assert_eq!(grid.cost(Profile::LOW_CLIMB_MEDIUM, cell_b), base_hover_b + 250);
+    assert_eq!(grid.cost(Profile::MID_CLIMB_MEDIUM, cell_b), base_walker_b);
+
+    // 3. Replace ov1 with an identical-contents new Arc: zero dirty clusters, zero relabels.
+    let gen_before_noop = grid.generation();
+    let ov1_clone = Arc::new((*ov1).clone());
+    let dirty_noop = grid
+        .set_overlay_slot(1, Some(ov1_clone))
+        .expect("identical replacement");
+    assert_eq!(dirty_noop, 0);
+    assert!(grid.dirty_clusters().is_empty());
+    assert_eq!(grid.generation(), gen_before_noop);
+
+    // 4. Verify local incremental relabeling matches a full relabel across all clusters bit-for-bit.
+    let mut full = grid.clone();
+    for c in 0..clusters {
+        full.relabel_cluster(c);
+    }
+    assert_eq!(grid.regions, full.regions);
+    assert_eq!(grid.labels, full.labels);
+    assert_eq!(grid.state_hash(), full.state_hash());
+
+    // 5. Consumer check: ClusterFlow & FlowCache repair only dirty region on overlay update.
+    let goal = grid.index(70, 50);
+    let mut cache = crate::flow::FlowCache::new(crate::flow::FlowCacheSettings {
+        capacity: 4,
+        cluster_capacity: 4,
+        local_capacity: 256,
+    });
+    let probe_far = grid.index(68, 50);
+    let probe_near = cell_b;
+    {
+        let cf = cache.cluster_flow(&grid, Profile::LOW_CLIMB_MEDIUM, &[goal]);
+        assert!(cf.integration(&grid, probe_far).is_some());
+        assert!(cf.integration(&grid, probe_near).is_some());
+    }
+    let dropped_before = cache.cluster_stats().local_dropped;
+    // Update ov1 ONLY at cell_a (far from cell_b and goal).
+    let mut cells_1_moved = vec![0u16; n];
+    cells_1_moved[cell_a as usize] = 300;
+    cells_1_moved[cell_b as usize] = 250;
+    let dirty_move = grid
+        .set_overlay_slot(
+            1,
+            Some(Arc::new(CostOverlay {
+                profiles: ProfileMask::of(&[Profile::LOW_CLIMB_MEDIUM]),
+                cells: cells_1_moved,
+            })),
+        )
+        .expect("ov1 moved");
+    assert_eq!(dirty_move, 1);
+    assert_eq!(grid.dirty_clusters(), &[cl_a as u32]);
+    let dirty_slice = grid.dirty_clusters().to_vec();
+    cache.on_dirty_clusters(&grid, &dirty_slice);
+    let dropped_after = cache.cluster_stats().local_dropped;
+    assert!(
+        dropped_after - dropped_before <= 9,
+        "only the dirty cluster and its 8 neighbors should be dropped from ClusterFlow"
+    );
+    let fresh_cf = crate::flow::ClusterFlow::build(&grid, Profile::LOW_CLIMB_MEDIUM, &[goal], 256);
+    let repaired_cf = cache.cluster_flow(&grid, Profile::LOW_CLIMB_MEDIUM, &[goal]);
+    assert_eq!(
+        repaired_cf.region_cost(repaired_cf.region_of(&grid, probe_far).expect("region")),
+        fresh_cf.region_cost(fresh_cf.region_of(&grid, probe_far).expect("region"))
+    );
+
+    // 6. Refusal & rollback: wrong length and exceeding MAX_OVERLAYS leave state untouched.
+    let snap_hash = grid.state_hash();
+    let snap_gen = grid.generation();
+    let snap_count = grid.overlay_count();
+    assert_eq!(
+        grid.set_overlay_slot(
+            2,
+            Some(Arc::new(CostOverlay {
+                profiles: ProfileMask::ALL,
+                cells: vec![0; 5],
+            }))
+        ),
+        Err(GridError::OverlayLength { got: 5, cells: n })
+    );
+    assert_eq!(grid.state_hash(), snap_hash);
+    assert_eq!(grid.generation(), snap_gen);
+    assert_eq!(grid.overlay_count(), snap_count);
+
+    let zero_ov = Arc::new(CostOverlay {
+        profiles: ProfileMask::NONE,
+        cells: vec![0u16; n],
+    });
+    for extra in 2..MAX_OVERLAYS as u32 {
+        grid.set_overlay_slot(extra, Some(Arc::clone(&zero_ov)))
+            .expect("within cap");
+    }
+    assert_eq!(grid.overlay_count(), MAX_OVERLAYS);
+    let cap_hash = grid.state_hash();
+    let cap_gen = grid.generation();
+    assert_eq!(
+        grid.set_overlay_slot(999, Some(Arc::clone(&zero_ov))),
+        Err(GridError::TooManyOverlays(MAX_OVERLAYS + 1))
+    );
+    assert_eq!(grid.overlay_count(), MAX_OVERLAYS);
+    assert_eq!(grid.state_hash(), cap_hash);
+    assert_eq!(grid.generation(), cap_gen);
+
+    // 7. Saturating multi-overlay addition: two overlays with u16::MAX on the same cell never wrap.
+    let mut max_cells_0 = vec![0u16; n];
+    max_cells_0[cell_a as usize] = u16::MAX;
+    let mut max_cells_1 = vec![0u16; n];
+    max_cells_1[cell_a as usize] = u16::MAX;
+    max_cells_1[cell_b as usize] = 250;
+    grid.set_overlay_slot(
+        0,
+        Some(Arc::new(CostOverlay {
+            profiles: ProfileMask::of(&[Profile::LOW_CLIMB_MEDIUM]),
+            cells: max_cells_0,
+        })),
+    )
+    .expect("max ov 0");
+    grid.set_overlay_slot(
+        1,
+        Some(Arc::new(CostOverlay {
+            profiles: ProfileMask::of(&[Profile::LOW_CLIMB_MEDIUM]),
+            cells: max_cells_1,
+        })),
+    )
+    .expect("max ov 1");
+    assert_eq!(
+        grid.cost(Profile::LOW_CLIMB_MEDIUM, cell_a),
+        base_hover_a + u32::from(u16::MAX) + u32::from(u16::MAX)
+    );
+    assert_eq!(grid.cost(Profile::LOW_CLIMB_MEDIUM, cell_b), base_hover_b + 250);
+
+    // 8. Clearing all overlays restores plain hash and regions, relabeling only the dirty clusters.
+    let cleared = grid.clear_overlays();
+    assert_eq!(cleared, 2, "only cl_a and cl_b had non-zero overlay costs");
+    assert_eq!(grid.overlay_count(), 0);
+    assert!(!grid.summary().overlay);
+    assert_eq!(grid.state_hash(), plain_hash);
+    assert_eq!(grid.regions, plain_regions);
+}
+
+#[test]
+fn rv2_overlay_changes_on_blocked_cells_do_not_relabel() {
+    let stat = Arc::new(NavStatic::build(None, settings()).expect("static"));
+    let mut closed = vec![0; stat.width * stat.height];
+    let cell = 10 * stat.width + 10;
+    closed[cell] = 1;
+    let mut grid = NavGrid::with_closed_cells(stat, closed).expect("grid");
+    let generation = grid.generation();
+    let mut cells = vec![0; grid.width() * grid.height()];
+    cells[cell] = 100;
+    let overlay = Arc::new(CostOverlay {
+        profiles: ProfileMask::NONE.with(Profile::HOVER),
+        cells,
+    });
+    assert_eq!(grid.set_overlay_slot(0, Some(overlay)).expect("overlay"), 0);
+    assert_eq!(grid.generation(), generation);
+    assert!(grid.dirty_clusters().is_empty());
+    assert!(grid.overlay().is_some());
+}
+
+fn small_canvas(cols: usize, rows: usize) -> Arc<GridSettings> {
+    let mut settings = GridSettings::three_class();
+    settings.canvas_cells = [cols, rows];
+    settings.cell_m = 5.0;
+    Arc::new(settings)
+}
+
+fn open_canvas(cols: usize, rows: usize) -> NavGrid {
+    let stat = NavStatic::build(None, small_canvas(cols, rows)).expect("canvas");
+    NavGrid::new(Arc::new(stat)).expect("grid")
+}
+
+#[test]
+fn build_with_defaults_match_build_bits() {
+    let settings = small_canvas(8, 6);
+    let plain = NavStatic::build(None, Arc::clone(&settings)).expect("build");
+    let routed = NavStatic::build_with(
+        None,
+        None,
+        Arc::clone(&settings),
+        &StepRule::SlopeCliff,
+        &CostRule::Slope,
+    )
+    .expect("build_with");
+    assert_eq!(routed.bits_hash(), plain.bits_hash());
+
+    let mut heights = vec![0.0f32; 16];
+    heights[1] = 2.0;
+    let ground = HeightCells::centered(4, 4, 5.0, heights);
+    let from_ground = NavStatic::build(Some(&ground), Arc::clone(&settings)).expect("ground");
+    let from_rule = NavStatic::build_with(
+        Some(&ground),
+        None,
+        settings,
+        &StepRule::SlopeCliff,
+        &CostRule::Slope,
+    )
+    .expect("ground rule");
+    assert_eq!(from_rule.bits_hash(), from_ground.bits_hash());
+    assert_ne!(
+        from_ground.edges[0][0] & 1,
+        0,
+        "a 2 m rise over 5 m stays under the cliff"
+    );
+}
+
+#[test]
+fn max_rise_closes_the_climb_and_keeps_the_drop() {
+    let settings = small_canvas(4, 2);
+    let ground = HeightCells::centered(4, 2, 5.0, vec![0.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
+    let stat = NavStatic::build_with(
+        Some(&ground),
+        None,
+        settings,
+        &StepRule::MaxRise {
+            up_cm: 100,
+            down_cm: 500,
+        },
+        &CostRule::Slope,
+    )
+    .expect("rise");
+    let east = 1u8;
+    let west = 2u8;
+    assert_eq!(stat.edges[0][0] & east, 0, "200 cm up is past a 100 cm climb");
+    assert_ne!(stat.edges[0][1] & west, 0, "200 cm down is inside a 500 cm drop");
+    for class in &stat.edges {
+        assert_eq!(class[0] & east, 0);
+        assert_ne!(class[1] & west, 0);
+    }
+}
+
+#[test]
+fn per_cell_cost_and_predicate_bake_once() {
+    let settings = small_canvas(4, 2);
+    let stat = NavStatic::build_with(
+        None,
+        None,
+        Arc::clone(&settings),
+        &StepRule::Predicate(&|sample| sample.dx <= 0),
+        &CostRule::PerCell(&|sample| match sample.cell {
+            0 => 0,
+            1 => 40,
+            2 => 400,
+            _ => 10,
+        }),
+    )
+    .expect("rules");
+    assert_eq!(stat.cost[0][0], 0);
+    assert_eq!(stat.cost[0][1], 40);
+    assert_eq!(stat.cost[0][2], 255);
+    assert_eq!(stat.cost[1][2], 255);
+    assert_eq!(stat.edges[0][0] & 1, 0, "east is closed");
+    assert_ne!(stat.edges[0][1] & 2, 0, "west stays open");
+    let grid = NavGrid::new(Arc::new(stat)).expect("grid");
+    assert!(!grid.passable(Profile::HOVER, 0));
+    assert!(grid.passable(Profile::HOVER, 1));
+    assert_eq!(grid.cost(Profile::HOVER, 1), 40);
+}
+
+#[test]
+fn a_negative_step_limit_builds_nothing() {
+    let err = NavStatic::build_with(
+        None,
+        None,
+        small_canvas(4, 2),
+        &StepRule::MaxRise {
+            up_cm: -1,
+            down_cm: 10,
+        },
+        &CostRule::Slope,
+    )
+    .expect_err("negative climb");
+    assert_eq!(
+        err,
+        GridError::BadStepLimit {
+            up_cm: -1,
+            down_cm: 10,
+        }
+    );
+}
+
+#[test]
+fn each_size_class_keeps_its_own_clearance_layer() {
+    let mut grid = open_canvas(32, 32);
+    let cells = 32 * 32;
+    assert_eq!(grid.shape_class_count(), 3);
+    assert_eq!(grid.shape_class_bytes(), cells * 3);
+    assert_eq!(SizeClass::layer_bytes(cells), cells);
+    assert_eq!(grid.clearance_layer(Profile::FOOT).len(), cells);
+    assert_eq!(grid.clearance_layer(Profile::LOW_CLIMB_LARGE).len(), cells);
+    let center = grid.index(8, 8);
+    let [x, z] = grid.center(center);
+    grid.stamp(Stamp::from_world(x, z, 2.0), true)
+        .expect("on the grid");
+    let near = grid.index(10, 8);
+    let far = grid.index(12, 8);
+    assert!(!grid.passable(Profile::FOOT, center));
+    assert!(!grid.passable(Profile::LOW_CLIMB_LARGE, center));
+    assert!(
+        grid.passable(Profile::FOOT, near),
+        "10 m is outside a 3 m small reach"
+    );
+    assert!(
+        !grid.passable(Profile::LOW_CLIMB_LARGE, near),
+        "10 m is inside a 19.5 m large reach"
+    );
+    assert!(
+        grid.passable(Profile::HOVER, near),
+        "10 m is outside a 6.5 m medium reach"
+    );
+    assert!(grid.passable(Profile::LOW_CLIMB_LARGE, far));
+    assert!(grid.clearance_layer(Profile::FOOT)[center as usize] > 0);
+    assert_eq!(grid.clearance_layer(Profile::FOOT)[near as usize], 0);
+    assert!(grid.clearance_layer(Profile::LOW_CLIMB_LARGE)[near as usize] > 0);
+}
+
+#[test]
+fn links_and_the_dynamic_mask_leave_the_terrain_hash() {
+    let mut grid = open_canvas(8, 4);
+    let before = grid.state_hash();
+    let bits = grid.stat.bits_hash();
+    let generation = grid.generation();
+    grid.set_directed_links(&[]).expect("empty");
+    assert_eq!(grid.generation(), generation);
+    assert_eq!(grid.state_hash(), before);
+    let link = DirectedLink {
+        from: grid.index(1, 1),
+        to: grid.index(3, 1),
+        cost: 10,
+    };
+    grid.set_directed_links(&[link]).expect("link");
+    assert_ne!(grid.state_hash(), before);
+    assert_eq!(grid.stat.bits_hash(), bits);
+    assert_eq!(grid.links_from(link.from), &[link]);
+    assert_ne!(grid.link_stamp(), 0);
+    grid.set_directed_links(&[link]).expect("same set");
+    let stamped = grid.generation();
+    grid.set_directed_links(&[link]).expect("still the same");
+    assert_eq!(grid.generation(), stamped);
+    grid.set_directed_links(&[]).expect("clear");
+    assert_eq!(grid.state_hash(), before);
+    assert_eq!(grid.link_stamp(), 0);
+
+    let door = grid.index(2, 1);
+    grid.set_dynamic_blocked(door, false).expect("already open");
+    assert_eq!(grid.mask_clock(), 0);
+    assert_eq!(grid.state_hash(), before);
+    grid.set_dynamic_blocked(door, true).expect("block");
+    assert!(grid.dynamic_blocked(door));
+    assert!(!grid.passable(Profile::HOVER, door));
+    assert_ne!(grid.state_hash(), before);
+    assert_eq!(grid.stat.bits_hash(), bits);
+    assert!(grid.cell_mask_generation(door) > 0);
+    grid.set_dynamic_blocked(door, true).expect("same bit");
+    let clock = grid.mask_clock();
+    grid.set_dynamic_blocked(door, true).expect("still the same");
+    assert_eq!(grid.mask_clock(), clock);
+    grid.set_dynamic_mask(&[]).expect("clear");
+    assert!(!grid.dynamic_blocked(door));
+    assert_eq!(grid.state_hash(), before);
+    assert_eq!(grid.stat.bits_hash(), bits);
+    assert!(grid.passable(Profile::HOVER, door));
+}
+
+#[test]
+fn a_bad_link_or_mask_is_refused() {
+    let mut grid = open_canvas(4, 4);
+    let cells = 16usize;
+    let dup = DirectedLink {
+        from: 1,
+        to: 2,
+        cost: 10,
+    };
+    let err = grid
+        .set_directed_links(&[
+            dup,
+            DirectedLink {
+                from: 1,
+                to: 2,
+                cost: 4,
+            },
+        ])
+        .expect_err("duplicate");
+    assert!(matches!(err, GridError::BadDirectedLink { .. }));
+    assert!(grid.directed_links().is_empty());
+    assert!(
+        grid.set_directed_links(&[DirectedLink {
+            from: 1,
+            to: 1,
+            cost: 10
+        }])
+        .is_err()
+    );
+    assert!(
+        grid.set_directed_links(&[DirectedLink {
+            from: 1,
+            to: 2,
+            cost: 0
+        }])
+        .is_err()
+    );
+    assert!(matches!(
+        grid.set_dynamic_blocked(99, true),
+        Err(GridError::CellOutOfRange { cell: 99, .. })
+    ));
+    assert!(matches!(
+        grid.set_dynamic_mask(&[1, 0]),
+        Err(GridError::DynamicMaskLength { got: 2, cells: n }) if n == cells
+    ));
+}
+
+#[test]
+fn kib_nav_request_layers_multiple_overlays_relabel_only_dirty_clusters() {
+    let mut settings = GridSettings::three_class();
+    settings.canvas_cells = [32, 32]; // 4 x 4 = 16 clusters of 8 x 8 cells
+    settings.cell_m = 5.0;
+    let stat = Arc::new(NavStatic::build(None, Arc::new(settings)).expect("static"));
+    let mut grid = NavGrid::new(stat).expect("grid");
+    let n = grid.width() * grid.height();
+    let plain_hash = grid.state_hash();
+    let total_clusters = grid.clusters_x * grid.clusters_z;
+    assert_eq!(total_clusters, 16);
+
+    let before_gens: Vec<u64> = (0..total_clusters).map(|c| grid.cluster_generation(c)).collect();
+
+    // Slot 0 touches only cluster 0 (cell (1, 1)).
+    let mut cells_a = vec![0u16; n];
+    let c0_cell = grid.index(1, 1);
+    cells_a[c0_cell as usize] = 100;
+    let ov_a = Arc::new(CostOverlay {
+        profiles: ProfileMask::of(&[Profile::HOVER, Profile::FOOT]),
+        cells: cells_a,
+    });
+    let relabeled_a = grid.set_overlay_slot(0, Some(Arc::clone(&ov_a))).expect("slot 0");
+    assert_eq!(relabeled_a, 1);
+    assert_eq!(grid.dirty_clusters(), &[0]);
+    for (c, &before) in before_gens.iter().enumerate().skip(1) {
+        assert_eq!(
+            grid.cluster_generation(c),
+            before,
+            "untouched cluster {c} must not be relabeled"
+        );
+    }
+    assert!(grid.cluster_generation(0) > before_gens[0]);
+
+    // Slot 2 touches cluster 0 (stacks with slot 0) and cluster 15 (cell (30, 30)).
+    let mut cells_b = vec![0u16; n];
+    let c15_cell = grid.index(30, 30);
+    cells_b[c0_cell as usize] = 50;
+    cells_b[c15_cell as usize] = 200;
+    let ov_b = Arc::new(CostOverlay {
+        profiles: ProfileMask::of(&[Profile::HOVER]),
+        cells: cells_b,
+    });
+    let relabeled_b = grid.set_overlay_slot(2, Some(Arc::clone(&ov_b))).expect("slot 2");
+    assert_eq!(relabeled_b, 2);
+    assert_eq!(grid.dirty_clusters(), &[0, 15]);
+    assert_eq!(grid.overlay_count(), 2);
+    for (c, &before) in before_gens.iter().enumerate().take(15).skip(1) {
+        assert_eq!(
+            grid.cluster_generation(c),
+            before,
+            "middle cluster {c} still untouched"
+        );
+    }
+
+    // Stacked costs: HOVER pays 10 + 100 + 50 = 160 at (1, 1) and 10 + 200 = 210 at (30, 30);
+    // FOOT pays 10 + 100 = 110 at (1, 1) and 10 at (30, 30); WALKER pays 10 everywhere.
+    assert_eq!(grid.cost(Profile::HOVER, c0_cell), 160);
+    assert_eq!(grid.cost(Profile::HOVER, c15_cell), 210);
+    assert_eq!(grid.cost(Profile::FOOT, c0_cell), 110);
+    assert_eq!(grid.cost(Profile::FOOT, c15_cell), 10);
+    assert_eq!(grid.cost(Profile::WALKER, c0_cell), 10);
+
+    // Updating slot 2 to move its delta only in cluster 15 leaves cluster 0 untouched.
+    let gen_c0 = grid.cluster_generation(0);
+    let mut cells_b2 = ov_b.cells.clone();
+    cells_b2[c15_cell as usize] = 250;
+    let ov_b2 = Arc::new(CostOverlay {
+        profiles: ProfileMask::of(&[Profile::HOVER]),
+        cells: cells_b2,
+    });
+    let relabeled_b2 = grid.set_overlay_slot(2, Some(ov_b2)).expect("update slot 2");
+    assert_eq!(relabeled_b2, 1);
+    assert_eq!(grid.dirty_clusters(), &[15]);
+    assert_eq!(grid.cluster_generation(0), gen_c0);
+    assert_eq!(grid.cost(Profile::HOVER, c15_cell), 260);
+
+    // Refusal on bad length rolls back cleanly without mutating slots or cluster generations.
+    let gen_before_err = grid.generation();
+    let short = Arc::new(CostOverlay {
+        profiles: ProfileMask::ALL,
+        cells: vec![0; 5],
+    });
+    assert_eq!(
+        grid.set_overlay_slot(2, Some(short)),
+        Err(GridError::OverlayLength { got: 5, cells: n })
+    );
+    assert_eq!(grid.generation(), gen_before_err);
+    assert_eq!(grid.cost(Profile::HOVER, c15_cell), 260);
+
+    // Clearing all overlays relabels only the two dirty clusters and restores plain hash.
+    let cleared = grid.clear_overlays();
+    assert_eq!(cleared, 2);
+    assert_eq!(grid.dirty_clusters(), &[0, 15]);
+    assert_eq!(grid.overlay_count(), 0);
+    assert_eq!(grid.state_hash(), plain_hash);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR-16508: test thread verifies multi-overlay state_hash determinism across threads"
+)]
+fn kib_nav_request_layers_multiple_overlays_match_across_threads() {
+    let run = || {
+        let mut settings = GridSettings::three_class();
+        settings.canvas_cells = [24, 24];
+        let stat = Arc::new(NavStatic::build(None, Arc::new(settings)).expect("static"));
+        let mut grid = NavGrid::new(stat).expect("grid");
+        let n = grid.width() * grid.height();
+        let mut a = vec![0u16; n];
+        a[grid.index(2, 2) as usize] = 40;
+        let mut b = vec![0u16; n];
+        b[grid.index(20, 20) as usize] = 90;
+        b[grid.index(2, 2) as usize] = 15;
+        grid.set_overlay_slot(
+            3,
+            Some(Arc::new(CostOverlay {
+                profiles: ProfileMask::of(&[Profile::FOOT]),
+                cells: b,
+            })),
+        )
+        .expect("slot 3");
+        grid.set_overlay_slot(
+            1,
+            Some(Arc::new(CostOverlay {
+                profiles: ProfileMask::of(&[Profile::HOVER, Profile::FOOT]),
+                cells: a,
+            })),
+        )
+        .expect("slot 1");
+        (grid.state_hash(), grid.dirty_clusters().to_vec())
+    };
+    let a = run();
+    // det-scan: allow(thread_spawn): test-only thread verifies determinism across threads (ADR-16508)
+    let b = std::thread::spawn(run).join().expect("join");
+    assert_eq!(a, b);
 }

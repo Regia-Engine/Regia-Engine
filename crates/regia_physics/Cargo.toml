@@ -16,6 +16,7 @@ regia_ecs = { workspace = true }
 regia_app = { workspace = true }
 regia_asset = { workspace = true }
 regia_scene = { workspace = true }
+regia_gen = { workspace = true }
 # `vehicle_track` steps through the lockstep tracked model (ADR-8551). Foundation crate: no ECS, GPU or
 # platform dependency of its own.
 regia_detsim = { workspace = true }
@@ -31,40 +32,92 @@ glam = { workspace = true }
 rapier3d = { workspace = true }
 # 2D physics (specs/22 § T2.10), behind the `physics2d` feature.
 rapier2d = { workspace = true, optional = true }
+# `cloth-gpu`: optional wgpu compute path for learned cloth (spec 55 § 11, ADR-15602, ADR-15607).
+wgpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+# BLAKE3 payload and file hashes of `.clothnet.bin` weight files (`cloth::learned::weights`, ADR-16980).
+blake3 = { workspace = true }
 ron = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+# Built-in dial packs copy committed values onto hover and vehicle components (ADR-16406).
+regia_tune = { workspace = true, features = ["ecs"] }
 
 [features]
-# Default 3D backend is Regia Physics (`phys_v2`, ADR-15623). Select the legacy rapier3d pipeline
-# for one release with `--no-default-features --features rapier` (or `--no-default-features`).
-default = ["phys_v2"]
+# The facade always steps the Regia solver (`regia_phys_core`, ADR-14796, ADR-15623, ADR-15726).
+# `phys_v2` stays so `--features regia_physics/phys_v2` still resolves. The solver is not gated
+# on it. `--features rapier` does not compile: that stepping feature was removed. `--no-default-features`
+# still steps the Regia solver.
+default = ["phys_v2", "parallel"]
+# Worker threads for `PhysicsMode::Fast` steps on the engine's compute pool (`PhysicsExecution::workers`,
+# ADR-16071). Without it every step runs on the calling thread.
+parallel = ["regia_phys_core/parallel"]
 # rapier2d bodies/colliders/queries mirroring the 3D wrapper (`regia_physics::physics2d`, specs/22 § T2.10).
 physics2d = ["dep:rapier2d"]
 # Cross-platform lockstep determinism (specs/15 § 5): rapier's `enhanced-determinism`
-# replaces platform-dependent floating-point reductions. Costs speed; off by default.
-physics-cross-platform-determinism = ["rapier3d/enhanced-determinism", "rapier2d?/enhanced-determinism"]
+# replaces platform-dependent floating-point reductions. Costs speed; off by default. It turns glam's
+# scalar path on through parry, so it also tells `regia_core::math::det` to match that path.
+physics-cross-platform-determinism = [
+    "rapier3d/enhanced-determinism",
+    "rapier2d?/enhanced-determinism",
+    "regia_core/cross-platform-determinism",
+]
 # The per-step capture hook (`regia_physics::capture`, spec 15 "Capture hook", ADR-14718): the
 # `PhysicsCapture` resource, the backend's step observer and the USER-channel `draw_*` calls.
 # Enabled by `regia_agent`; without it the hook is compiled out.
 capture = []
-# Step the 3D world on the Regia solver (`regia_phys_core`) instead of rapier's pipeline
-# (ADR-14796; default since ADR-15623). Rapier stays the handle store and the query tree;
-# see `PhysicsWorld::backend_info`.
+# Empty flag kept so dependents that name `phys_v2` still build (ADR-14796, ADR-15623).
+# The solver is not gated on this feature (ADR-15726). Rapier stays the handle store and
+# the query tree; see `PhysicsWorld::backend_info`.
 phys_v2 = []
-# Legacy rapier3d pipeline selection (`--no-default-features --features rapier` or
-# `--features regia_physics/rapier`, ADR-15623). Kept for one release as a migration fallback;
-# takes precedence over `phys_v2` so games and tests in a unified workspace can still select rapier.
-rapier = []
+# Learned GPU cloth compute path (`regia_physics::cloth::learned`, spec 55 § 11, ADR-15607).
+# Off in dedicated-server builds so `check-server-build` stays free of `wgpu`.
+cloth-gpu = ["dep:wgpu", "dep:bytemuck"]
 
 [dev-dependencies]
 regia_terrain = { workspace = true }
 # The shared counting allocator of the allocation tests (ADR-3291).
 regia_test_utils = { workspace = true }
 
-# The physics v2 baseline (ADR-14148): fixed scenes stepped headless on the rapier backend; step
-# time percentiles, stability metrics and host load. `cargo bench -p regia_physics --bench solver_baseline`.
+# The physics v2 baseline (ADR-14148): fixed scenes stepped headless. The default engine is the
+# Regia solver. `--engine rapier` times a raw rapier3d box grid and does not select a product
+# feature. `cargo bench -p regia_physics --bench solver_baseline`.
 [[bench]]
 name = "solver_baseline"
+harness = false
+
+# Many moving units on a heightfield among static props: tick percentiles and the step split by
+# tracing span. `cargo bench -p regia_physics --bench many_bodies -- --spans`.
+[[bench]]
+name = "many_bodies"
+harness = false
+
+# Contact queries (ADR-16082): 200 query shapes per tick against a height field and 300 statics;
+# batch and serial overlap with manifolds, sweeps, signed distance. `cargo bench -p regia_physics --bench contact_query`.
+[[bench]]
+name = "contact_query"
+harness = false
+
+# Nearest, cone and line-of-fire queries of a crowd, single calls against batches (ADR-16072).
+# `cargo bench -p regia_physics --bench many_unit_queries`.
+[[bench]]
+name = "many_unit_queries"
+harness = false
+
+# A tick that removes or disables 1000 static item bodies against a steady tick (ADR-16264).
+# `cargo bench -p regia_physics --bench body_removal`.
+[[bench]]
+name = "body_removal"
+harness = false
+
+# Per-step rapier-store sync cost under phys_v2 (pose write-back, collider poses, query pipeline).
+[[bench]]
+name = "rapier_sync"
+harness = false
+
+# The aerodynamic shell (ADR-16960): scan time of a 5,000-triangle body and time per load step.
+# `cargo bench -p regia_physics --bench aero_shell`.
+[[bench]]
+name = "aero_shell"
 harness = false

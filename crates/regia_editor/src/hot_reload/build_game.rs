@@ -246,11 +246,15 @@ pub fn build_salted_dylib_cancellable(
     cancel: &BuildCancel,
 ) -> Result<BuiltGame, BuildFailure> {
     let started = std::time::Instant::now();
-    let mut command = Command::new("cargo");
+    let mut command = regia_core::program::command("cargo");
     command
         .args(rustc_args(build, generation))
         .env("REGIA_ABI_HASH", abi_hash.to_string())
         .env("CARGO_TERM_COLOR", "never");
+    regia_platform::build_jobs::limit(
+        &mut command,
+        build.manifest_path.parent().unwrap_or(Path::new(".")),
+    );
     let output = run_cancellable(&mut command, cancel)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -380,7 +384,7 @@ mod build_job {
 #[cfg(unix)]
 fn kill_tree(child: &mut std::process::Child) {
     let group = format!("-{}", child.id());
-    let _ = Command::new("kill")
+    let _ = regia_core::program::command("kill")
         .args(["-KILL", "--", &group])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -941,7 +945,7 @@ mod tests {
 
     /// `specs/19` § 7 (ADR-5615 Status: "the game build has no cancel"): a cancelled build kills
     /// its child and the child's process group (cargo's compilers), and returns no output.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn cancel_build_kills_the_running_child() {
         let dir = regia_test_utils::unique_temp_dir("build-cancel-kill");
@@ -971,9 +975,7 @@ mod tests {
         );
         let alive = |name: &str| {
             let pid = std::fs::read_to_string(dir.join(name)).expect("pid");
-            // Gone, or a zombie waiting for its reaper: either way it no longer runs.
-            std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
-                .is_ok_and(|stat| !stat.split_whitespace().nth(2).is_some_and(|state| state == "Z"))
+            regia_test_utils::process::process_running(pid.trim().parse().expect("a pid"))
         };
         assert!(!alive("p"), "the child was killed");
         // The group kill is asynchronous for the orphaned grandchild: wait for that condition.

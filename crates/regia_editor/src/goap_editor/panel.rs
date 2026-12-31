@@ -83,10 +83,7 @@ pub fn goap_editor_panel(ui: &mut egui::Ui, world: &mut World) {
     if !world.contains_resource::<GoapEditor>() {
         world.init_resource::<GoapEditor>();
     }
-    let (undo, redo) = world
-        .get_resource::<crate::command::UndoStack>()
-        .map(|s| (s.next_undo(), s.next_redo()))
-        .unwrap_or_default();
+    let (undo, redo) = crate::command::next_in_panel(world, crate::shell::Panel::Goap);
     let _span = tracing::debug_span!(target: "regia_editor", "goap_editor_panel").entered();
     let mut actions = Vec::new();
     world.resource_scope(|_world, mut editor: Mut<GoapEditor>| {
@@ -114,11 +111,19 @@ fn perform(world: &mut World, action: Request) {
     }
     let result: Result<(), String> = match action {
         Request::Undo => {
-            crate::command::undo_world(world);
+            crate::command::step_panel(
+                world,
+                crate::shell::Panel::Goap,
+                crate::command::HistoryDirection::Undo,
+            );
             Ok(())
         }
         Request::Redo => {
-            crate::command::redo_world(world);
+            crate::command::step_panel(
+                world,
+                crate::shell::Panel::Goap,
+                crate::command::HistoryDirection::Redo,
+            );
             Ok(())
         }
         Request::New => {
@@ -236,6 +241,41 @@ fn draw(
             .id_salt("goap-goals")
             .default_open(true)
             .show(ui, |ui| goals_ui(ui, editor, &doc, problem.as_ref(), actions));
+            egui::CollapsingHeader::new(tr!(
+                "ed-goap-editor-live",
+                "Live ({ $len })",
+                len = editor.live.len()
+            ))
+            .id_salt("goap-live")
+            .default_open(true)
+            .show(ui, |ui| {
+                if editor.live.is_empty() {
+                    ui.weak(tr!(
+                        "ed-goap-editor-press-play-a-running-goap",
+                        "Press Play: a running GOAP agent shows its path, action and plan steps here."
+                    ));
+                }
+                for agent in &editor.live {
+                    let path = if agent.path.is_empty() {
+                        "(built in code)"
+                    } else {
+                        agent.path.as_str()
+                    };
+                    let action = if agent.action.is_empty() {
+                        "-"
+                    } else {
+                        agent.action.as_str()
+                    };
+                    ui.label(tr!(
+                        "ed-goap-editor-agent-line",
+                        "agent { $entity }  { $path }  { $action }  { $steps }",
+                        entity = agent.entity,
+                        path = path,
+                        action = action,
+                        steps = agent.steps.join(", ")
+                    ));
+                }
+            });
             egui::CollapsingHeader::new(tr!("ed-goap-editor-plan-from-state", "Plan from state"))
                 .id_salt("goap-preview")
                 .default_open(true)
@@ -259,7 +299,7 @@ fn toolbar(
             actions.push(Request::New);
         }
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.path_field)
+            crate::controls::floor_singleline(ui, &mut editor.ui.path_field)
                 .hint_text(tr!("ed-goap-editor-assets-ai-goap-ron", "assets/ai/….goap.ron"))
                 .desired_width(220.0),
         );
@@ -379,7 +419,7 @@ fn text_buffer(
     if entry.0 != revision {
         *entry = (revision, value.to_string());
     }
-    let response = ui.add(egui::TextEdit::singleline(&mut entry.1).desired_width(width));
+    let response = ui.add(crate::controls::floor_singleline(ui, &mut entry.1).desired_width(width));
     (response.lost_focus() && entry.1 != value).then(|| entry.1.clone())
 }
 
@@ -464,7 +504,7 @@ fn facts_ui(
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.new_fact)
+            crate::controls::floor_singleline(ui, &mut editor.ui.new_fact)
                 .hint_text(tr!("ed-goap-editor-new-fact", "new fact"))
                 .desired_width(140.0),
         );

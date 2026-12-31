@@ -24,7 +24,7 @@ use regia::prelude::*;
 use regia_core::math::Vec3;
 use regia_framework::camera::{CameraPlugin, CameraRig};
 use regia_framework::character::{
-    Character, CharacterInput, CharacterPlugin, CharacterState, use_rapier_character_controller,
+    Character, CharacterInput, CharacterPlugin, CharacterState, use_physics_character_controller,
 };
 use regia_framework::flow::{GameFlow, GameFlowPlugin, GameFlowSettings};
 use regia_framework::save_flow::{SaveFlowPlugin, SaveInfo, SaveOp, SaveOutcome};
@@ -148,7 +148,7 @@ impl Plugin for Game {
             // Startup playback of a `.frec` recording for packaged smoke runs (ADR-3968).
             regia_framework::startup_playback::StartupPlaybackPlugin,
         ));
-        use_rapier_character_controller(app);
+        use_physics_character_controller(app);
         app.register_saveable_resource::<PlayerCheckpoint>()
             .register_saveable_resource::<collectible::CollectProgress>()
             .register_type::<collectible::CollectibleId>()

@@ -532,6 +532,9 @@ fn cooked_quad(skin: Option<&regia_asset::CpuSkin>, influences: u8, color: bool)
         stream_color0: Vec::new(),
         morph_targets: Vec::new(),
         skin_influences: influences,
+        stream_uv1: Vec::new(),
+        deform_weights: Vec::new(),
+        stream_curvature: Vec::new(),
     };
     for (p, uv) in positions.iter().zip(uvs) {
         for c in p {

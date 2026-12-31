@@ -36,7 +36,6 @@ use regia_app::prelude::*;
 use regia_core::math::{Quat, Vec3, det_atan, det_powf};
 use regia_ecs::spawn_order::{SpawnKey, SpawnOrder};
 use regia_nav::{NavLaneGraph, NavLaneRoute};
-use regia_physics::convert::{from_rapier_pose, from_rapier_vec3};
 use regia_physics::step::sync_velocity_and_forces;
 use regia_physics::vehicle::{VehicleConfig, VehicleController, VehicleInput, drive_vehicles};
 use regia_physics::vehicle_drivetrain::Drivetrain;
@@ -1457,10 +1456,10 @@ pub fn drive_vehicle_ai(
     let VehicleAiScratch { cars, grid } = &mut *scratch;
     cars.clear();
     for (entity, controller) in &vehicles {
-        let Some(body) = physics.bodies.get(controller.vehicle.chassis().to_handle()) else {
+        let Some(body) = physics.body_snapshot(controller.vehicle.chassis()) else {
             continue;
         };
-        let (position, rotation) = from_rapier_pose(body.position());
+        let (position, rotation) = (body.translation, body.rotation);
         let half = controller.vehicle.config().chassis_half_extents;
         cars.push(CarSample {
             entity,
@@ -1471,7 +1470,7 @@ pub fn drive_vehicle_ai(
                 }),
             position,
             rotation,
-            velocity: from_rapier_vec3(body.linvel()),
+            velocity: body.linear_velocity,
             half_length: half.z,
             half_width: half.x,
         });
@@ -1507,10 +1506,7 @@ pub fn drive_vehicle_ai(
     }
     // A driver whose chassis left the physics world holds still and says why.
     for (controller, mut driver, _) in &mut drivers {
-        if physics
-            .bodies
-            .get(controller.vehicle.chassis().to_handle())
-            .is_none()
+        if !physics.contains_body(controller.vehicle.chassis())
             && driver.status.last_error != Some(VehicleAiError::NoChassis)
         {
             driver.status.last_error = Some(VehicleAiError::NoChassis);

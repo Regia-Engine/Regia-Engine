@@ -1073,6 +1073,7 @@ fn region_graph_search_equals_the_border_scan_search() {
                 let direct = plan(&grid, &mut s1, profile, from, goal);
                 let args = PlanArgs {
                     layer: None,
+                    closed: &[],
                     profile,
                     from,
                     from_tunnel: None,

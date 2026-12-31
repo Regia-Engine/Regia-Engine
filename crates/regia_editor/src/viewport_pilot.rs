@@ -246,9 +246,8 @@ fn orbit_dir(yaw: f32, pitch: f32) -> Vec3 {
 #[must_use]
 pub fn entity_pose(world: &World, entity: Entity) -> Option<(Vec3, Quat)> {
     world.get::<Transform>(entity)?;
-    let affine = crate::hierarchy_ops::world_affine(world, entity);
-    let (_, rotation, translation) = affine.to_scale_rotation_translation();
-    Some((translation, rotation.normalize()))
+    let (rotation, translation) = crate::camera_nav::world_pose(world, entity);
+    Some((translation, rotation))
 }
 
 /// The editor camera at `eye` looking along `rotation`'s forward (−Z), keeping `base`'s
@@ -868,7 +867,7 @@ pub fn camera_menu(ui: &mut egui::Ui, world: &mut World, pane: PaneKey, perspect
                 .ctx()
                 .data(|data| data.get_temp::<String>(search_id()))
                 .unwrap_or_default();
-            let search = ui.add(egui::TextEdit::singleline(&mut query).hint_text(tr!("ed-viewport-pilot-search-cameras", "Search cameras")));
+            let search = ui.add(crate::controls::floor_singleline(ui, &mut query).hint_text(tr!("ed-viewport-pilot-search-cameras", "Search cameras")));
             let search = crate::a11y_audit::spoken_only(search, egui::WidgetType::TextEdit, &tr!("ed-viewport-pilot-search-cameras", "Search cameras"));
             if search.changed() {
                 ui.ctx().data_mut(|data| data.insert_temp(search_id(), query.clone()));
@@ -1448,5 +1447,23 @@ mod tests {
         assert_eq!(start_in(&mut world, side, light, PilotMode::Pilot), Ok(()));
         assert!(current(&world).is_none());
         assert_eq!(pilot_pane(&world), Some(side));
+    }
+
+    /// A zero scale leaves no rotation in the world matrix; the pose keeps the entity's own.
+    #[test]
+    fn the_pose_of_a_zero_scale_entity_is_finite() {
+        let turn = Quat::from_rotation_y(0.5);
+        for scale in [Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0)] {
+            let mut world = World::new();
+            let flat = Transform {
+                translation: Vec3::ONE,
+                rotation: turn,
+                scale,
+            };
+            let entity = world.spawn(flat).id();
+            let (eye, rotation) = entity_pose(&world, entity).expect("pose");
+            assert_eq!(eye, Vec3::ONE);
+            assert!(rotation.angle_between(turn) < 1e-3, "{scale}: {rotation}");
+        }
     }
 }

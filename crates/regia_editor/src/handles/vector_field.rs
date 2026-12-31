@@ -196,7 +196,7 @@ fn read_value(world: &World, drag: &ActiveVectorDrag) -> Option<Vec3> {
 
 fn write_value(world: &mut World, drag: &ActiveVectorDrag, value: Vec3) {
     let mut command = property_command(drag, value);
-    command.apply(world);
+    command.apply_or_unwind(world);
 }
 
 fn property_command(drag: &ActiveVectorDrag, new: Vec3) -> SetProperty {

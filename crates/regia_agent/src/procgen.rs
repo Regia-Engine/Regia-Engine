@@ -21,9 +21,11 @@ use serde_json::{Map, Value, json};
 use crate::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError};
 
 /// Most `graph_edit` ops per call.
-pub(crate) const MAX_OPS: usize = 512;
+#[doc(hidden)]
+pub const MAX_OPS: usize = 512;
 /// Most rows `procgen.inspect` returns.
-pub(crate) const MAX_ROWS: usize = 10_000;
+#[doc(hidden)]
+pub const MAX_ROWS: usize = 10_000;
 
 fn reason(code: i64, regia_code: &str, why: &str, message: impl Into<String>) -> RpcError {
     RpcError {
@@ -240,7 +242,8 @@ fn bake_levels_json(world: &mut World) -> Value {
 }
 
 /// `procgen.list {}`: every generator with its state.
-pub(crate) fn list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     available(world)?;
     let mut rows: Vec<(u128, Value)> = Vec::new();
     let gens: Vec<Entity> = world
@@ -286,7 +289,8 @@ pub(crate) fn list(world: &mut World, _params: &Value) -> Result<Value, RpcError
 }
 
 /// `procgen.get { entity }`: component fields, effective parameters with their source, state.
-pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let e = generator(world, params)?;
     let g = world.get::<ProcGenerator>(e).cloned().unwrap_or_default();
     let mut effective = Map::new();
@@ -389,7 +393,8 @@ fn load_report_json(r: &regia_procgen::world::ProcGenLoadReport) -> Value {
 
 /// `procgen.load_report {}`: the level-load gate (spec 62 § 7.4): whether a load is still generating,
 /// what it waits for, and the last finished load's report.
-pub(crate) fn load_report(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn load_report(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     available(world)?;
     let Some(gate) = world.get_resource::<regia_procgen::world::ProcGenLoadGate>() else {
         return Ok(json!({ "pending": false, "waiting": [], "open": null, "last": null }));
@@ -430,7 +435,8 @@ fn run_threads(params: &Value) -> Result<Option<usize>, RpcError> {
 }
 
 /// `procgen.run { entity, params?, seed?, wait?, keep_debug?, threads? }`.
-pub(crate) fn run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let e = generator(world, params)?;
     if regia_procgen::world::editor_only_refused(world, e) {
         return Err(bad(
@@ -562,7 +568,8 @@ pub(crate) fn run(world: &mut World, params: &Value) -> Result<Value, RpcError> 
 }
 
 /// `procgen.cancel { entity }`.
-pub(crate) fn cancel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn cancel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let e = generator(world, params)?;
     let cancelled = regia_procgen::world::cancel(world, e);
     let st = world.get::<ProcGenState>(e);
@@ -574,7 +581,8 @@ pub(crate) fn cancel(world: &mut World, params: &Value) -> Result<Value, RpcErro
 }
 
 /// `procgen.clear { entity }`.
-pub(crate) fn clear(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn clear(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let e = generator(world, params)?;
     Ok(json!({ "cleared": regia_procgen::world::clear(world, e) }))
 }
@@ -624,7 +632,8 @@ fn report_json(world: &World, e: Entity) -> Value {
 }
 
 /// `procgen.detach { entity }` (editor only): the output becomes ordinary level content.
-pub(crate) fn detach(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn detach(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let e = generator(world, params)?;
     if !world.resource::<ProcGenSettings>().editor {
         return Err(bad(
@@ -643,7 +652,8 @@ pub(crate) fn detach(world: &mut World, params: &Value) -> Result<Value, RpcErro
 }
 
 /// `procgen.report { entity }`: per node `{ id, ty, ms, items, elements, cache_hit, inactive, warnings }`.
-pub(crate) fn report(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn report(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let e = generator(world, params)?;
     Ok(report_json(world, e))
 }
@@ -806,7 +816,8 @@ fn cell_debug(
     })
 }
 
-pub(crate) fn inspect(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn inspect(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let e = generator(world, params)?;
     let node = crate::params::opt_u64(params, "node")?
         .and_then(|n| u32::try_from(n).ok())
@@ -886,7 +897,8 @@ fn graph_json(g: &ProcGraph, errors: &[GraphError]) -> Value {
 }
 
 /// `procgen.graph_get { path }`: params, pins, nodes, edges and compile errors.
-pub(crate) fn graph_get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn graph_get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     available(world)?;
     let path = params
         .get("path")
@@ -1146,7 +1158,8 @@ fn apply_op(g: &mut ProcGraph, op: &Value) -> Result<Option<u32>, RpcError> {
 
 /// `procgen.graph_edit { path, ops, save? }`: applies ops in order (all or none), compiles, and keeps
 /// the result as an unsaved overlay or writes it (`save: true`, desktop tools).
-pub(crate) fn graph_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn graph_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     available(world)?;
     let path = params
         .get("path")
@@ -1283,7 +1296,8 @@ pub struct ProcGraphDocRoute {
 }
 
 /// `procgen.node_types { category? }`: the registry with pins, settings, defaults and ranges.
-pub(crate) fn node_types(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn node_types(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     available(world)?;
     let category = crate::params::opt_str(params, "category")?;
     let registry = world.resource::<ProcGenRegistry>().0.clone();
@@ -1334,7 +1348,8 @@ fn baked_generators(world: &mut World, params: &Value) -> Result<Vec<Entity>, Rp
 
 /// `procgen.bake { entity?, cells?, tier? }`: runs `Baked` generators and writes their `.pgout`
 /// files; with `cells`, re-bakes those cells of one tiled generator.
-pub(crate) fn bake(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn bake(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if let Some(cells) = crate::procgen_tiles::cells_param(params)? {
         let e = generator(world, params)?;
         let tier = crate::procgen_tiles::tier_param(world, e, params)?;
@@ -1400,7 +1415,8 @@ pub(crate) fn bake(world: &mut World, params: &Value) -> Result<Value, RpcError>
 /// `procgen.verify { entity? }`: re-runs `Baked` generators and compares with their files. Without
 /// `entity` it also names every entity that lost its anchored generator but still has a cell bake
 /// (`findings`, code `anchored_generator_missing`, ADR-7331).
-pub(crate) fn verify(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn verify(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let whole_world = params.get("entity").is_none_or(Value::is_null);
     let gens = baked_generators(world, params)?;
     let mut mismatches = Vec::new();
@@ -1457,6 +1473,13 @@ pub struct PlantExportHook {
     ) -> Result<regia_procgen::plant::WrittenPlant, regia_procgen::plant::PlantBuildError>,
     /// Loads an envelope mesh file (`regia_asset_pipeline::plant_export::host_load_mesh`).
     pub load_mesh: fn(&std::path::Path, &str) -> Result<regia_procgen::data::MeshData, String>,
+    /// Loads an exported plant and its impostor atlas (`regia_asset_pipeline::plant_import::host_load_plant`).
+    pub load_plant: fn(
+        &std::path::Path,
+    ) -> Result<
+        regia_terrain::scatter::impostor_check::LoadedPlant,
+        regia_terrain::scatter::impostor_check::PlantLoadError,
+    >,
 }
 
 /// Per-plant statistics as JSON (`procgen.plant_stats`, `procgen.inspect` of plant items).
@@ -1626,6 +1649,15 @@ pub(crate) fn plant_build(world: &mut World, params: &Value) -> Result<Value, Rp
                 "path": format!("{}/{file}", out.trim_end_matches('/')),
                 "triangles_per_lod": written.triangles_per_lod,
                 "bounds": [written.bounds.0, written.bounds.1],
+                "impostor": written.impostor.map(|i| json!({
+                    "grid": i.grid,
+                    "cell": i.cell,
+                    "atlas_px": i.atlas_side,
+                    "channels": { "albedo": "rgb color, a coverage", "normal": "rgb normal, a depth" },
+                    "switch_distance_m": i.switch_distance_m,
+                    "textured_slots": i.textured_slots,
+                    "tinted_slots": i.tinted_slots,
+                })),
             }));
             Ok(written)
         },
@@ -1764,6 +1796,7 @@ mod tests {
         app.insert_resource(PlantExportHook {
             write: regia_asset_pipeline::plant_export::host_write,
             load_mesh: regia_asset_pipeline::plant_export::host_load_mesh,
+            load_plant: regia_asset_pipeline::plant_import::host_load_plant,
         });
         (app, dir)
     }
@@ -2020,6 +2053,61 @@ mod tests {
         std::fs::rename(dir.join("env/plant_bush_0.glb"), dir.join("env/leaky.glb")).expect("rename");
         let e = plant_build(w, &request).expect_err("open mesh");
         assert_eq!(reason_of(&e).as_deref(), Some("procgen_envelope_not_manifold"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// From export to check: `procgen.plant_build` describes the atlas it wrote, and
+    /// `scatter.impostor_check { plant }` scores that file and names a broken header field.
+    #[test]
+    fn an_exported_plant_reports_its_atlas_and_is_checked() {
+        let (mut app, dir) = plant_app(BTreeMap::new());
+        let w = app.world_mut();
+        let built = plant_build(
+            w,
+            &json!({ "graph": "starter/plant_bush.pgraph.ron", "out": "plants", "params": { "growth_steps": 3 } }),
+        )
+        .expect("builds");
+        let atlas = &built["files"][0]["impostor"];
+        // The export picks the grid by the plant's own switch check.
+        let grid = atlas["grid"].as_u64().expect("a grid");
+        assert!([8, 12].contains(&grid), "{built}");
+        assert_eq!(
+            atlas["atlas_px"],
+            json!(grid * atlas["cell"].as_u64().expect("cell"))
+        );
+        assert_eq!(atlas["channels"]["normal"], "rgb normal, a depth");
+        assert_eq!(atlas["textured_slots"], 0, "the project has no material files");
+        let switch = atlas["switch_distance_m"].as_f64().expect("a distance");
+        assert!(switch > 0.0);
+
+        let check = |w: &World, p: Value| crate::terrain_impostor_check::impostor_check(w, &p);
+        let plant = "plants/plant_bush_0.glb";
+        let scored = check(w, json!({ "plant": plant, "image": 32 })).expect("checks the file");
+        let row = &scored["trees"][0];
+        assert_eq!(row["grid"], grid, "{scored}");
+        assert_eq!(row["cell"], atlas["cell"]);
+        assert!((row["switch_distance_m"].as_f64().expect("a distance") - switch).abs() < 1.0e-3 * switch);
+        assert!(row["flip_fade_end"].as_f64().is_some_and(|f| f.is_finite()));
+
+        // The header's grid overwritten in place: a grid of 1 has no captures to blend.
+        let bytes = std::fs::read(dir.join(plant)).expect("reads");
+        let key = format!("\"grid\":{grid}").into_bytes();
+        let one = format!("{:<width$}", "\"grid\":1", width = key.len());
+        let at = bytes
+            .windows(key.len())
+            .position(|window| window == key.as_slice())
+            .expect("the header names its grid");
+        let mut broken = bytes;
+        broken[at..at + key.len()].copy_from_slice(one.as_bytes());
+        std::fs::write(dir.join("plants/broken.glb"), broken).expect("writes");
+        let e = check(w, json!({ "plant": "plants/broken.glb" })).expect_err("refused");
+        let code_of = |e: &RpcError| e.data.as_ref().map(|d| d["code"].clone());
+        assert_eq!(code_of(&e), Some(json!("impostor_extras_invalid")));
+        assert_eq!(e.data.as_ref().and_then(|d| d.get("field")), Some(&json!("grid")));
+
+        w.remove_resource::<PlantExportHook>();
+        let e = check(w, json!({ "plant": plant })).expect_err("no reader");
+        assert_eq!(code_of(&e), Some(json!("procgen_plant_host_required")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

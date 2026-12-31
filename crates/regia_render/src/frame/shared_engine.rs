@@ -13,6 +13,7 @@ use crate::TrackedDevice;
 pub(super) struct SharedEngineFields<'a> {
     pub(super) shared_draw: &'a mut Option<Box<dyn crate::SharedPassDraw + Send + Sync>>,
     pub(super) outdoor: &'a crate::outdoor::OutdoorState,
+    pub(super) canopy_medium: &'a crate::canopy_medium::gpu::CanopyMediumGpu,
     pub(super) ibl: &'a Option<IblGpu>,
     pub(super) frame_buf: &'a Option<wgpu::Buffer>,
     pub(super) lights_buf: &'a Option<wgpu::Buffer>,
@@ -51,18 +52,27 @@ pub(super) struct SharedEngineInputs<'a> {
     pub(super) planet_ibl: bool,
     /// The probe or baked GI buffers light this frame.
     pub(super) ddgi_live: bool,
+    /// Shadow jobs planned this frame (for extracting dirty local-light atlas tiles).
+    pub(super) shadow_jobs: &'a [super::shadow_plan::ShadowJob],
+    /// Active sun cascade count (slot offset into `plan.tiles`).
+    pub(super) cascade_count: usize,
+    /// The CPU shadow plan.
+    pub(super) plan: &'a super::shadow_plan::ShadowPlan,
 }
 
 /// Hands the shared draw this frame's engine views and buffers and runs its per-frame uploads
 /// (counted in `shared_upload_last`). Does nothing without a shared draw or on an MSAA frame.
+#[tracing::instrument(skip_all)]
 pub(super) fn set_shared_engine_inputs(
     fields: SharedEngineFields<'_>,
     d: &TrackedDevice,
     inputs: &SharedEngineInputs<'_>,
 ) {
+    let _span = tracing::info_span!("bind_shared_engine").entered();
     let SharedEngineFields {
         shared_draw,
         outdoor,
+        canopy_medium,
         ibl,
         frame_buf,
         lights_buf,
@@ -86,6 +96,9 @@ pub(super) fn set_shared_engine_inputs(
         contact_active,
         planet_ibl,
         ddgi_live,
+        shadow_jobs,
+        cascade_count,
+        plan,
     } = *inputs;
     // The shared draw's cascades: engine views for its colour pass.
     if samples == 1
@@ -101,6 +114,13 @@ pub(super) fn set_shared_engine_inputs(
                 .cloud_shadow_view()
                 .filter(|_| cloud_params[3] > 0.5)
                 .map(|view| (view, cloud_params)),
+        );
+        // The far-field canopy density clipmap (ADR-16450).
+        draw.set_engine_canopy_medium(
+            canopy_medium
+                .is_active()
+                .then(|| canopy_medium.bindings())
+                .flatten(),
         );
         // The condition under which `SharedFrameInfo::sky_ambient` is the atmosphere bake:
         // meshes take it as IBL this frame.
@@ -130,9 +150,79 @@ pub(super) fn set_shared_engine_inputs(
         draw.set_engine_lights(engine_lights.as_ref());
         if let Some(info) = shared_info.as_ref() {
             let mut upload = crate::SharedUpload::new(belt, d);
+            if draw.has_local_shadow_casters() {
+                let local_shadow_tiles: Vec<crate::SharedLocalShadowTile> = shadow_jobs
+                    .iter()
+                    .filter(|job| job.kind == 4 && job.extra_cascade.is_none() && !job.overlay)
+                    .filter_map(|job| {
+                        let tile_index = job.slot.checked_sub(cascade_count)?;
+                        if Some(tile_index) == plan.near_tile || Some(tile_index) == plan.precip_tile {
+                            return None;
+                        }
+                        let tile = plan.tiles.get(tile_index)?;
+                        let (light_center, light_radius) = plan
+                            .light_faces
+                            .iter()
+                            .find(|faces| faces.tiles.contains(&tile_index))
+                            .map_or(([0.0; 3], f32::INFINITY), |f| (f.center, f.radius));
+                        Some(crate::SharedLocalShadowTile {
+                            tile_index: tile_index as u32,
+                            view_proj: tile.gpu.view_proj,
+                            light_center,
+                            light_radius,
+                        })
+                    })
+                    .collect();
+                draw.set_local_shadow_tiles(&local_shadow_tiles, &mut upload);
+            }
             draw.finish_prepare(info, &mut upload);
             shared_upload_last.0 += upload.writes();
             shared_upload_last.1 += upload.bytes();
         }
+    }
+}
+
+impl super::FrameRenderer {
+    /// Ensures the canopy medium stand-in exists and, on the main view, plans slab fill/derive work.
+    pub(super) fn prepare_canopy_medium(
+        &mut self,
+        d: &TrackedDevice,
+        q: &crate::device::TrackedQueue,
+        view_pass: bool,
+        directional: &crate::DirectionalLightUniform,
+        eye: [f32; 3],
+    ) {
+        let supported = self.pipes.as_ref().is_some_and(|p| p.canopy_medium_binding);
+        if view_pass {
+            self.canopy_medium.ensure_stand_in(d, q);
+            return;
+        }
+        let dir = directional.direction;
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
+            .sqrt()
+            .max(1e-6);
+        let to_sun = [-dir[0] / len, -dir[1] / len, -dir[2] / len];
+        let camera_cut = self.cut.last.is_some_and(|(f, _)| f == self.frame_index);
+        self.canopy_medium.prepare(
+            d,
+            q,
+            crate::canopy_medium::gpu::CanopyPrepareParams {
+                eye,
+                to_sun,
+                frame_index: self.frame_index,
+                camera_cut,
+                allow_on_device: supported,
+            },
+        );
+    }
+
+    /// Encodes queued canopy medium fill/derive passes inside `FrameSite::Shadows`.
+    pub(super) fn encode_canopy_medium(&mut self, rec: &mut super::steps::recording::PassRecording) {
+        self.canopy_medium
+            .encode(&mut rec.encoder, super::CANOPY_QUERY_BASE, |enc, q| {
+                if let Some((s, _)) = &rec.timer {
+                    s.write(enc, q);
+                }
+            });
     }
 }

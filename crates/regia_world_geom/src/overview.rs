@@ -652,7 +652,7 @@ pub fn decode_rgb_png(bytes: &[u8]) -> Result<(u32, Vec<[u8; 3]>), OverviewError
     }
     let raw = inflate_stored(&idat)?;
     let stride = 1 + width as usize * 3;
-    if raw.len() != stride * height as usize {
+    if stride.checked_mul(height as usize) != Some(raw.len()) {
         return Err(input("png: inflated size"));
     }
     let mut pixels = Vec::with_capacity(width as usize * height as usize);
@@ -856,7 +856,7 @@ fn teamed(value: Option<&Value>, path: &Path, key: &str) -> Result<Vec<(f64, f64
 
 fn resample_north_up(field: &Heightfield, side: usize) -> Result<Vec<f64>, OverviewError> {
     let cells = field.cells;
-    if cells < 2 || field.heights.len() != cells {
+    if cells < 2 || field.heights.len() != cells || field.heights.iter().any(|row| row.len() != cells) {
         return Err(input("heightfield is not rectangular"));
     }
     let mut out = vec![0.0; side * side];
@@ -1332,4 +1332,42 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), OverviewError> {
         let _ = std::fs::remove_file(&tmp);
         input(format!("renaming to {}: {err}", path.display()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that names a size its pixels cannot have is an error, not an overflow.
+    #[test]
+    fn an_image_size_no_file_can_hold_is_an_error() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut head = Vec::new();
+        head.extend_from_slice(&u32::MAX.to_be_bytes());
+        head.extend_from_slice(&u32::MAX.to_be_bytes());
+        head.extend_from_slice(&[8, 2, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &head);
+        push_chunk(&mut png, b"IDAT", &[0x78, 1, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 1]);
+        push_chunk(&mut png, b"IEND", &[]);
+        assert!(decode_rgb_png(&png).is_err());
+    }
+
+    /// Every row of a heightfield must have `cells` heights.
+    #[test]
+    fn a_ragged_heightfield_is_an_error() {
+        let field = |heights: Vec<Vec<f64>>| Heightfield {
+            size_m: 10.0,
+            cells: 3,
+            heights,
+        };
+        let row = vec![0.0; 3];
+        assert!(resample_north_up(&field(vec![row.clone(); 3]), 4).is_ok());
+        for bad in [vec![], vec![0.0; 2], vec![0.0; 4]] {
+            for at in 0..3 {
+                let mut rows = vec![row.clone(); 3];
+                rows[at].clone_from(&bad);
+                assert!(resample_north_up(&field(rows), 4).is_err(), "row {at}: {bad:?}");
+            }
+        }
+    }
 }

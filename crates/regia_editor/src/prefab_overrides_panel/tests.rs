@@ -2922,3 +2922,243 @@ fn reverting_a_field_under_a_whole_component_override_restores_that_value() {
     assert_twins(&mut app, a, b, [9.0, 6.0], "after undo");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `Tags` component, by its type path.
+const TAGS: &str = "regia_scene::components::Tags";
+
+/// Two structural differences on one prefab entity are two rows: reverting the second one leaves
+/// the first alone, for added and for removed components.
+#[test]
+fn reverting_one_of_two_component_rows_takes_that_component() {
+    use regia_scene::prelude::Tags;
+    let (mut app, dir) = app_with_project("overrides-two-components");
+    let (_, one, two) = crates_with_an_added_component(&mut app, &dir);
+    let world = app.world_mut();
+    let lid = member(world, one, LID);
+    world.entity_mut(lid).insert(Tags::default());
+    world
+        .get_mut::<PrefabInstance>(one)
+        .expect("instance")
+        .added_components
+        .push(AddedComponentEntry {
+            target: LID,
+            component: TAGS.to_string(),
+            value: "([])".to_string(),
+        });
+    let row = |entity: Entity, component: &str| RowRef {
+        entity,
+        component: component.to_string(),
+        path: String::new(),
+        target: None,
+    };
+    revert_rows(world, &[row(lid, TAGS)]).expect("revert the second");
+    assert!(world.get::<Tags>(lid).is_none(), "the row's component is gone");
+    assert!(world.get::<Marker>(lid).is_some(), "the other one stays");
+    let added = &world
+        .get::<PrefabInstance>(one)
+        .expect("instance")
+        .added_components;
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].component, "Marker");
+    assert!(undo_world(world));
+    assert!(world.get::<Tags>(lid).is_some() && world.get::<Marker>(lid).is_some());
+
+    // Removed: the prefab's lid holds both.
+    let lid = member(world, two, LID);
+    let path = dir.join("assets/props/crate.prefab.ron");
+    let text = std::fs::read_to_string(&path).expect("text").replace(
+        "( translation: (0.0, 1.0, 0.0) )",
+        &format!(
+            r#"( translation: (0.0, 1.0, 0.0) ), "{TAGS}": (["lid"]), "{}": ( value: 3.0 )"#,
+            Marker::type_path()
+        ),
+    );
+    std::fs::write(&path, text).expect("prefab");
+    world
+        .get_mut::<PrefabInstance>(two)
+        .expect("instance")
+        .removed_components
+        .extend([TAGS, "Marker"].map(|component| RemovedComponentEntry {
+            target: LID,
+            component: component.to_string(),
+        }));
+    revert_rows(world, &[row(lid, "Marker")]).expect("revert the second");
+    assert_eq!(world.get::<Marker>(lid).map(|m| m.value), Some(3.0));
+    assert!(world.get::<Tags>(lid).is_none(), "the other one stays removed");
+    let removed = &world
+        .get::<PrefabInstance>(two)
+        .expect("instance")
+        .removed_components;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].component, TAGS);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Undo and redo of an Apply refuse when the prefab file changed on disk since the step wrote it,
+/// and change nothing in the level then. A batch of a structural and a field row writes the file
+/// twice in one step: it still undoes and redoes as a whole.
+#[test]
+fn apply_history_never_overwrites_a_prefab_changed_on_disk() {
+    let (mut app, dir) = app_with_project("overrides-history-changed");
+    let (path, one, two) = crates_with_an_added_component(&mut app, &dir);
+    let world = app.world_mut();
+    let read = || std::fs::read(&path).expect("file");
+    let before = read();
+    set_translation(world, one, LID, Vec3::new(0.0, 4.0, 0.0));
+    let lid = member(world, one, LID);
+    let rows = [("Marker", ""), ("Transform", "translation")].map(|(component, field)| RowRef {
+        entity: lid,
+        component: component.to_string(),
+        path: field.to_string(),
+        target: None,
+    });
+    let depth = world.resource::<UndoStack>().undo_depth();
+    apply_rows(world, &rows).expect("apply");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    let applied = read();
+    let marked = |world: &mut World| {
+        let other = member(world, two, LID);
+        world.get::<Marker>(other).is_some()
+    };
+    assert!(marked(world), "the other instance follows");
+
+    let mut other = applied.clone();
+    other.extend_from_slice(b"// from elsewhere");
+    std::fs::write(&path, &other).expect("outside change");
+    assert!(!undo_world(world), "the file changed on disk");
+    assert_eq!(read(), other);
+    assert!(marked(world), "a refused undo changes nothing");
+    std::fs::write(&path, &applied).expect("back as it was");
+    assert!(undo_world(world));
+    assert_eq!(read(), before);
+    assert!(!marked(world));
+    assert_eq!(translation(world, one, LID), Vec3::new(0.0, 4.0, 0.0));
+
+    std::fs::write(&path, &other).expect("outside change");
+    assert!(!redo_world(world), "the file changed on disk");
+    assert_eq!(read(), other);
+    assert!(!marked(world), "a refused redo changes nothing");
+    std::fs::write(&path, &before).expect("back as it was");
+    assert!(redo_world(world));
+    assert_eq!(read(), applied);
+    assert!(marked(world));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child removed from an instance of a variant comes back from the variant's resolved template:
+/// the base's entity with the variant's edits.
+#[test]
+fn reverting_a_removed_child_of_a_variant_instance_restores_it() {
+    let (mut app, dir) = app_with_project("overrides-variant-child");
+    let world = app.world_mut();
+    let base = write_crate(&dir);
+    let variant = dir.join("assets/props/tall.variant.ron");
+    crate::prefab_variant_edit::create_prefab_variant(world, &base, &variant, None).expect("variant");
+    crate::prefab_variant_edit::set_variant_override(
+        world,
+        &variant,
+        Guid::from_u128(LID),
+        "regia_scene::transform::Transform",
+        "translation",
+        Some("(0.0, 6.0, 0.0)"),
+    )
+    .expect("override");
+    let one = crate::content::spawn_prefab_asset(world, &variant, Vec3::ZERO).expect("instance");
+    assert_eq!(translation(world, one, LID), Vec3::new(0.0, 6.0, 0.0));
+    let lid = member(world, one, LID);
+    let name = |world: &World, entity: Entity| {
+        world
+            .get::<regia_scene::prelude::Name>(entity)
+            .map(|name| name.as_str().to_owned())
+    };
+    let (guid, called) = (world.get::<EntityGuid>(lid).copied(), name(world, lid));
+    world.despawn(lid);
+    world
+        .get_mut::<PrefabInstance>(one)
+        .expect("instance")
+        .removed_children
+        .push(LID);
+    revert_rows(
+        world,
+        &[RowRef {
+            entity: one,
+            component: String::new(),
+            path: Guid::from_u128(LID).to_string(),
+            target: None,
+        }],
+    )
+    .expect("revert");
+    assert_eq!(translation(world, one, LID), Vec3::new(0.0, 6.0, 0.0));
+    let lid = member(world, one, LID);
+    assert_eq!(world.get::<EntityGuid>(lid).copied(), guid, "the same identity");
+    assert_eq!(name(world, lid), called);
+    let root = world.get::<ChildOf>(lid).map(ChildOf::parent).expect("parent");
+    assert_eq!(
+        world.get::<PrefabLink>(root).map(|l| l.local_id),
+        Some(CRATE_ROOT)
+    );
+    assert!(undo_world(world));
+    assert!(find_member(world, one, LID).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An edit that does nothing, to fill the history.
+struct Filler;
+
+impl EditorCommand for Filler {
+    fn apply(&mut self, _world: &mut World) {}
+    fn revert(&mut self, _world: &mut World) {}
+    fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+        false
+    }
+    fn description(&self) -> String {
+        "Filler".to_owned()
+    }
+}
+
+/// With a full history every push drops the oldest entry, so its length does not grow: a batch
+/// still becomes one entry, and one that fails still puts back what it did.
+#[test]
+fn batches_are_one_step_and_roll_back_with_a_full_history() {
+    let (mut app, dir) = app_with_project("overrides-full-history");
+    let (path, one, _) = two_crates(&mut app, &dir);
+    let world = app.world_mut();
+    let before = std::fs::read(&path).expect("file");
+    set_translation(world, one, LID, Vec3::new(0.0, 3.0, 0.0));
+    set_translation(world, one, CRATE_ROOT, Vec3::new(0.0, 0.0, 2.0));
+    let fill = |world: &mut World| {
+        let mut stack = world.resource_mut::<UndoStack>();
+        for _ in 0..crate::command::UNDO_CAP {
+            stack.push(Box::new(Filler));
+        }
+        assert_eq!(stack.undo_depth(), crate::command::UNDO_CAP);
+    };
+    fill(world);
+    let (lid, root) = (member(world, one, LID), member(world, one, CRATE_ROOT));
+    let row = |entity: Entity, target: Option<ApplyTarget>| RowRef {
+        entity,
+        component: "Transform".to_string(),
+        path: "translation".to_string(),
+        target,
+    };
+    let err = apply_rows(world, &[row(lid, None), row(root, Some(ApplyTarget::Nested))])
+        .expect_err("no nested target");
+    assert_eq!(err.code, "apply_target_invalid");
+    assert_eq!(
+        std::fs::read(&path).expect("file"),
+        before,
+        "the first row is undone"
+    );
+    revert_rows(world, &[row(lid, None), row(root, Some(ApplyTarget::Nested))]).expect("revert both");
+    assert_eq!(translation(world, one, LID), Vec3::new(0.0, 1.0, 0.0));
+    assert!(undo_world(world));
+    assert_eq!(translation(world, one, LID), Vec3::new(0.0, 3.0, 0.0), "one step");
+    assert_eq!(translation(world, one, CRATE_ROOT), Vec3::new(0.0, 0.0, 2.0));
+
+    fill(world);
+    apply_rows(world, &[row(lid, None), row(root, None)]).expect("apply both");
+    assert_ne!(std::fs::read(&path).expect("file"), before);
+    assert!(undo_world(world));
+    assert_eq!(std::fs::read(&path).expect("file"), before, "one step");
+    let _ = std::fs::remove_dir_all(&dir);
+}

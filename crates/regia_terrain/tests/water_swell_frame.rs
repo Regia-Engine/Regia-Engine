@@ -47,6 +47,7 @@ fn layer_camera(camera: Camera) -> LayerCamera {
     LayerCamera {
         eye: camera.eye,
         target: camera.target,
+        up: [0.0, 1.0, 0.0],
         fov_y: camera.fov_y,
         near: 0.1,
         far: 2000.0,
@@ -108,7 +109,7 @@ fn ring_vertices_match_the_cpu_surface_on_the_gpu() {
             origin: probe.origin,
         };
         for ((_, local), gpu) in points.iter().zip(&probe.positions) {
-            let cpu = ring_vertex_snapped(&sea, None, &ring, seconds, 32, *local).expect("swell");
+            let cpu = ring_vertex_snapped(&sea, None, &ring, seconds, 32, *local, false).expect("swell");
             for (c, g) in cpu.iter().zip(gpu) {
                 worst_mirror = worst_mirror.max((c - g).abs());
             }

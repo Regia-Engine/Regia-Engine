@@ -215,8 +215,9 @@ impl ChunkStepRules<FixedScalar> for FixedStep<'_> {
         let g_mm_s2 = (g * MILLI).round() as i64;
         let hz = p.hz_i64();
         // `tick_hz²` saturates: past `i64::MAX` the quotient is 0 either way, without overflow.
-        let g_q = g_mm_s2.wrapping_mul(p.q_i64()) / hz.saturating_mul(hz);
-        chunk.velocity[1] = chunk.velocity[1].saturating_sub(g_q as i32);
+        let g_q = g_mm_s2.saturating_mul(p.q_i64()) / hz.saturating_mul(hz);
+        let g_q = g_q.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        chunk.velocity[1] = chunk.velocity[1].saturating_sub(g_q);
         let q = p.q_i64();
         for axis in 0..3 {
             let delta = i64::from(chunk.velocity[axis]) / q;
@@ -244,7 +245,7 @@ impl ChunkStepRules<FixedScalar> for FixedStep<'_> {
             chunk.bounces = 0;
             return false;
         };
-        let floor = m_to_mm(ground).wrapping_add(chunk.half_height.max(0));
+        let floor = m_to_mm(ground).saturating_add(chunk.half_height.max(0));
         if chunk.position[1] > floor {
             chunk.bounces = 0;
             return false;
@@ -796,5 +797,45 @@ mod tests {
         assert!(!step_fixed_chunk(&mut c, &params, 9.81, &NoFloor));
         assert_eq!(c.settle_ticks(), 0);
         assert!(c.pos_mm()[1] <= 0);
+    }
+}
+
+#[cfg(test)]
+mod saturation_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::debris::FlatFloor;
+
+    struct NoFloor;
+    impl DebrisFloor for NoFloor {
+        fn floor_at(&self, _: Vec3) -> Option<crate::debris::DebrisFloorSample> {
+            None
+        }
+    }
+
+    #[test]
+    fn large_gravity_and_high_floor_saturate_instead_of_wrapping() {
+        let params = FixedDebrisParams {
+            tick_hz: 1,
+            ..FixedDebrisParams::compat_fixture()
+        };
+        let mut c = FixedDebrisChunk::new(ChunkId(1), [0, 10_000, 0], [0; 3], [0; 3], [0; 3], [100; 3]);
+        step_fixed_chunk(&mut c, &params, 2.2e6, &NoFloor);
+        assert_eq!(
+            c.vel_q()[1],
+            -i32::MAX,
+            "huge downward gravity must not wrap upward"
+        );
+
+        let mut high = FixedDebrisChunk::new(
+            ChunkId(2),
+            [0, i32::MAX - 10, 0],
+            [0, -1024, 0],
+            [0; 3],
+            [0; 3],
+            [1000; 3],
+        );
+        let hit = step_fixed_chunk(&mut high, &params, 0.0, &FlatFloor::at(2_147_483.0));
+        assert!(hit && high.pos_mm()[1] == i32::MAX);
     }
 }

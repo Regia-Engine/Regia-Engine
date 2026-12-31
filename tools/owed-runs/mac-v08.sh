@@ -107,7 +107,7 @@ physics() { # PO-313
 
 agent() { # PO-308
     : > "$O/agent.log"
-    run agent test -p regia_agent --lib --no-fail-fast -- sim_grid_flow sim_det_debug_draw
+    run agent test -p regia_agent -p regia_agent_sim -p regia_agent_play --lib --no-fail-fast -- sim_grid_flow sim_det_debug_draw
     say "PO-308 rc=$? $(results "$O/agent.log") first: $(firstfail "$O/agent.log")"
 }
 

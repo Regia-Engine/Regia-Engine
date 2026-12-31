@@ -1,0 +1,31 @@
+[package]
+name = "companion_app"
+description = "Regia Companion store app for Android and iOS: scan a pairing QR, receive verified LAN bundles with resume, and hand off to any Regia game."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT-0"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["agent"]
+# Dev-only agent protocol surface (`companion.*`). Omitted from shipping store builds.
+agent = ["regia/agent", "dep:regia_agent"]
+
+[dependencies]
+lyon = { workspace = true }
+regia = { path = "../../crates/regia", default-features = false, features = ["client", "ui", "quick"] }
+regia_agent = { workspace = true, optional = true }
+regia_handoff = { workspace = true }
+regia_quick = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+regia_test_utils = { workspace = true }

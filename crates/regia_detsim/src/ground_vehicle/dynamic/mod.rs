@@ -120,9 +120,10 @@ const RAD_S_TO_RPM: f32 = 60.0 / (2.0 * core::f32::consts::PI);
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DynamicParams {
-    /// Mass, kg. Valid: above 0, at most 100 000.
+    /// Mass, kg. Valid: 1e-6 to 100 000 (the contacts divide by it).
     pub mass_kg: f32,
-    /// Moment of inertia about the vertical axis, kg·m². Valid: above 0, at most 1e7.
+    /// Moment of inertia about the vertical axis, kg·m². Valid: 1e-9 to 1e7 (the contacts divide by
+    /// it).
     pub yaw_inertia_kg_m2: f32,
     /// Moment of inertia about the right (pitch) axis, kg·m². Valid: above 0, at most 1e7.
     pub pitch_inertia_kg_m2: f32,
@@ -259,8 +260,8 @@ impl DynamicParams {
     /// The scalar fields and their valid ranges, in field order (the tire, the curve, the gears,
     /// the cross-field rules and `substeps` are checked by [`DynamicParams::validate`] after these).
     pub const RANGES: [FieldRange; 33] = [
-        FieldRange::open("mass_kg", 0.0, 100_000.0),
-        FieldRange::open("yaw_inertia_kg_m2", 0.0, 1.0e7),
+        FieldRange::closed("mass_kg", 1.0e-6, 100_000.0),
+        FieldRange::closed("yaw_inertia_kg_m2", 1.0e-9, 1.0e7),
         FieldRange::open("pitch_inertia_kg_m2", 0.0, 1.0e7),
         FieldRange::open("roll_inertia_kg_m2", 0.0, 1.0e7),
         FieldRange::closed("front_axle_m", MIN_LENGTH_M, 20.0),

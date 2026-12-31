@@ -185,16 +185,16 @@ fn ip_bits(ip: IpAddr) -> (u128, u8) {
 }
 
 /// True when `ip` lies inside `range` (`/prefix` form, or one address). An IPv6 address written
-/// without a prefix stands for its /64 ([`crate::addr_block`], ADR-3283): a subscriber rotates
-/// addresses inside it for free, so banning one address alone is no ban. Write `/128` to ban one
-/// IPv6 address only.
+/// without a prefix stands for its block ([`crate::addr_block`], ADR-3283), normally its /64: a
+/// subscriber rotates addresses inside it for free, so banning one address alone is no ban. Write
+/// `/128` to ban one IPv6 address only.
 pub fn address_matches(range: &str, ip: IpAddr) -> bool {
     let Some((net, prefix)) = parse_address_range(range) else {
         return false;
     };
     let prefix = match net {
         IpAddr::V6(v6) if !range.contains('/') && v6.to_ipv4_mapped().is_none() => {
-            crate::addr_block::IPV6_BLOCK_PREFIX
+            crate::addr_block::AddrBlock::of(net).prefix_len()
         }
         _ => prefix,
     };
@@ -482,6 +482,16 @@ fn replace_with_retry(tmp: &Path, path: &Path) -> Result<(), BanError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bare made-up address of a platform peer names that peer, not its transport's /64.
+    #[test]
+    fn a_bare_platform_peer_address_matches_that_peer_only() {
+        let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
+        let bare = "fd52:6567:6961:0:110:1:0:42";
+        assert!(address_matches(bare, ip(bare)));
+        assert!(!address_matches(bare, ip("fd52:6567:6961:0:110:1:0:43")));
+        assert!(address_matches("2001:db8:1:2::1", ip("2001:db8:1:2::9")));
+    }
 
     /// ADR-4772: `bans.ron` must save the same bytes on every
     /// host. ron's default newline is `\r\n` on Windows, so this only fails there; the assertion

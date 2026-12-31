@@ -272,7 +272,7 @@ None.
   half-open edge rule, surface points inside, in add, subtract, multiply, divide and compare only. Vertices at one position weld. Refused with
   `envelope_empty`, `envelope_not_manifold` or `envelope_invalid`.
 - **`billboard`.** `plant_export` calls `regia_terrain::scatter::impostor::bake_cards` on LOD 0 and embeds both atlases. The last LOD draws two quads on the
-  captures nearest +Z and +X; `regia_impostor` extras on its node describe the atlas. Colors are one tint per slot kind (§ 12: no sheets are baked).
+  captures nearest +Z and +X; `regia_impostor` extras on its node describe the atlas. Colors come from the slot materials (addendum ADR-16896).
 - **`procgen.plant_build`** writes through `PlantExportHook`, which the editor installs; other hosts answer `procgen_plant_host_required`. It shares
   `plant::build_plant_variants` with `regia procgen plant`, and answers `procgen_plant_no_export` for a graph with no export.
 
@@ -293,3 +293,18 @@ None.
 - **Verification still owed:** the Linux/Windows byte-identical `.glb` check of § 9 (the byte-stability test runs on one
   platform per run) and the § 11 timing budgets on the desktop reference (hand-run test `plant_budget_hand_run`).
 
+
+## Addendum (ADR-16896): the impostor atlas at run time
+
+- **Captures** (§ 6.3): each slot is baked with the base color sheet, coverage and normal map of its material file, when the
+  project that holds the output has one. § 12 still holds for the exported meshes: no bark or leaf sheet is baked or embedded.
+- **Capture grid**: the exporter scores the plant with the impostor switch check at the switch distance. It keeps 8 x 8
+  captures when the worst view is within the check's bound, and bakes 12 x 12 when it is not.
+- **Extras version 2**: `version`, `layout`, `switch_distance_m` (`docs/formats/gltf-extensions.md`, `regia_impostor`).
+- **Drawing**: `ImportedImpostor::from_glb` and `ScatterField::set_imported_impostors` give the scatter layer the file's
+  atlas; it blends the three captures nearest the view and shifts them by their stored depth. Files of different grids can
+  share one scatter field, whose atlas then has the largest grid. A single plant is a painted instance of such a field; a
+  plant placed as an ordinary model entity draws the crossed quads. The two crossed quads stay in the
+  file for other programs.
+- **Results**: each entry of `files` in `procgen.plant_build` has `impostor` (grid, cell, atlas side, channels, switch
+  distance, slots with and without a material file). `scatter.impostor_check { plant }` scores a written file.

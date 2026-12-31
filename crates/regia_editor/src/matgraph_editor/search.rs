@@ -90,3 +90,77 @@ pub fn add_wired(
     }
     Ok(name)
 }
+
+/// Splices `kind` into the wire from `source` into `slot` of `target` (one change of `doc`).
+///
+/// `target` `None` is the surface sink. The new node takes `source` on its first input and
+/// drives `slot`. The old wire is removed in the same change.
+///
+/// # Errors
+///
+/// Unknown kind, a kind with no input, `Input` outside a function, or a wire the document refuses.
+pub fn splice_wired(
+    doc: &mut MatGraphDoc,
+    kind: &str,
+    pos: [f32; 2],
+    source: &str,
+    target: Option<&str>,
+    slot: &str,
+) -> Result<String, String> {
+    let from = WireFrom::Output(source.to_string());
+    if !accepts(kind, Some(&from)) {
+        return Err(format!("a `{kind}` node has no input to take the wire"));
+    }
+    let node = Node::default_of(kind).ok_or_else(|| format!("unknown node kind `{kind}`"))?;
+    if kind == "Input" && !matches!(doc.mode, DocMode::Function(_)) {
+        return Err("an `Input` node only exists inside a material function".into());
+    }
+    let first = node
+        .input_slots()
+        .first()
+        .map(|(name, _)| name.clone())
+        .ok_or_else(|| format!("a `{kind}` node has no input to take the wire"))?;
+    let name = doc.add_node(None, node, Some(pos))?;
+    match target {
+        Some(to) => {
+            doc.set_reroute(to, slot, Vec::new())?;
+            doc.disconnect(to, slot)?;
+            doc.connect(source, &name, &first)?;
+            doc.connect(&name, to, slot)?;
+        }
+        None => {
+            doc.set_output(slot, None)?;
+            doc.connect(source, &name, &first)?;
+            doc.set_output(slot, Some(&name))?;
+        }
+    }
+    Ok(name)
+}
+
+/// Moves the wire into `old_slot` of `old_target` onto `new_slot` of `new_target`, driven by
+/// `new_source` (one change of `doc`). `None` is the surface sink.
+///
+/// # Errors
+///
+/// A missing node or slot, or a wire the document refuses.
+pub fn relink_wired(
+    doc: &mut MatGraphDoc,
+    old_target: Option<&str>,
+    old_slot: &str,
+    new_source: &str,
+    new_target: Option<&str>,
+    new_slot: &str,
+) -> Result<(), String> {
+    match old_target {
+        Some(to) => {
+            doc.set_reroute(to, old_slot, Vec::new())?;
+            doc.disconnect(to, old_slot)?;
+        }
+        None => doc.set_output(old_slot, None)?,
+    }
+    match new_target {
+        Some(to) => doc.connect(new_source, to, new_slot)?,
+        None => doc.set_output(new_slot, Some(new_source))?,
+    }
+    Ok(())
+}

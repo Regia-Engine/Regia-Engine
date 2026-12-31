@@ -262,6 +262,11 @@ pub struct RigGraphEditor {
 }
 
 impl RigGraphEditor {
+    /// The open document's identity in the undo history ([`crate::command::HistoryScope`]).
+    pub(crate) fn history_session(&self) -> u64 {
+        self.session
+    }
+
     /// Whether a document is open.
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -572,6 +577,12 @@ impl RigGraphEdit {
 }
 
 impl EditorCommand for RigGraphEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::session(
+            crate::command::scope::RIG_GRAPH,
+            self.session,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(world, self.session, &self.after);
     }
@@ -638,7 +649,7 @@ pub fn open(world: &mut World, path: &Path) -> Result<(), RigPanelError> {
             format!("{} is not a {RIGGRAPH_SUFFIX} file", path.display()),
         ));
     }
-    let text = std::fs::read_to_string(path)
+    let text = regia_agent::confined_fs::read_to_string(path)
         .map_err(|e| RigPanelError::new("open_failed", format!("cannot read {}: {e}", path.display())))?;
     let rig = preview_skeleton(world);
     let clips = preview_clips(world).iter().map(|c| c.name.clone()).collect();

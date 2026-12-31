@@ -9,8 +9,9 @@
 
 use regia_vfx::format::{
     AttractorDef, BlendMode, ColorKey, DepthCollisionDef, EmitterDef, EventSpawnDef, FlipbookDef,
-    FlipbookMode, FloatKey, KillShape, KillSide, KillVolumeDef, ParticleLightDef, RangeDef, RenderMode,
-    ShapeDef, SpawnMode, SpriteId, VelocityMode, VortexDef,
+    FlipbookMode, FloatKey, GroundFollowDef, KillShape, KillSide, KillVolumeDef, MotionVectorsDef,
+    ParticleLightDef, ParticleMaterialDef, ParticleShading, ParticleTextureDef, RangeDef, RenderMode,
+    ShapeDef, SpawnMode, SpriteId, TextureAddress, TextureFilter, VelocityMode, VortexDef,
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +77,8 @@ pub enum ModuleKind {
     KillVolume,
     /// Depth-buffer collision (`update.depth_collision`).
     DepthCollision,
+    /// Riding the visible surface (`update.ground_follow`).
+    GroundFollow,
     /// Child event spawns (`update.events`).
     Events,
     /// The render module (required).
@@ -91,7 +94,7 @@ pub enum ModuleKind {
 }
 
 /// Every kind, in stack order.
-pub const ALL_KINDS: [ModuleKind; 22] = [
+pub const ALL_KINDS: [ModuleKind; 23] = [
     ModuleKind::Spawn,
     ModuleKind::Init,
     ModuleKind::InitColor,
@@ -108,6 +111,7 @@ pub const ALL_KINDS: [ModuleKind; 22] = [
     ModuleKind::KillBelow,
     ModuleKind::KillVolume,
     ModuleKind::DepthCollision,
+    ModuleKind::GroundFollow,
     ModuleKind::Events,
     ModuleKind::Render,
     ModuleKind::Flipbook,
@@ -137,6 +141,7 @@ impl ModuleKind {
             Self::KillBelow => "kill_below",
             Self::KillVolume => "kill_volume",
             Self::DepthCollision => "depth_collision",
+            Self::GroundFollow => "ground_follow",
             Self::Events => "events",
             Self::Render => "render",
             Self::Flipbook => "flipbook",
@@ -205,6 +210,7 @@ pub fn present(e: &EmitterDef, kind: ModuleKind) -> bool {
         ModuleKind::KillBelow => u.kill_below.is_some(),
         ModuleKind::KillVolume => u.kill_volume.is_some(),
         ModuleKind::DepthCollision => u.depth_collision.is_some(),
+        ModuleKind::GroundFollow => u.ground_follow.is_some(),
         ModuleKind::Events => !u.events.is_empty(),
         ModuleKind::Flipbook => r.flipbook.is_some(),
         ModuleKind::SoftParticles => r.softness != 0.0,
@@ -251,6 +257,8 @@ pub enum ModuleData {
     KillVolume(KillVolumeDef),
     /// `update.depth_collision`.
     DepthCollision(DepthCollisionDef),
+    /// `update.ground_follow`.
+    GroundFollow(GroundFollowDef),
     /// `update.events`.
     Events(Vec<EventSpawnDef>),
     /// `render.flipbook`.
@@ -282,6 +290,7 @@ impl ModuleData {
             Self::KillBelow(_) => ModuleKind::KillBelow,
             Self::KillVolume(_) => ModuleKind::KillVolume,
             Self::DepthCollision(_) => ModuleKind::DepthCollision,
+            Self::GroundFollow(_) => ModuleKind::GroundFollow,
             Self::Events(_) => ModuleKind::Events,
             Self::Flipbook(_) => ModuleKind::Flipbook,
             Self::SoftParticles(_) => ModuleKind::SoftParticles,
@@ -327,6 +336,10 @@ impl ModuleData {
             ModuleKind::DepthCollision => Self::DepthCollision(DepthCollisionDef {
                 kill: true,
                 offset: 1.0,
+            }),
+            ModuleKind::GroundFollow => Self::GroundFollow(GroundFollowDef {
+                reach: 1.0,
+                height: 0.0,
             }),
             ModuleKind::Flipbook => Self::Flipbook(FlipbookDef {
                 cols: 4,
@@ -378,6 +391,7 @@ pub fn take(e: &mut EmitterDef, kind: ModuleKind) -> Option<ModuleData> {
         ModuleKind::KillBelow => ModuleData::KillBelow(u.kill_below.take()?),
         ModuleKind::KillVolume => ModuleData::KillVolume(u.kill_volume.take()?),
         ModuleKind::DepthCollision => ModuleData::DepthCollision(u.depth_collision.take()?),
+        ModuleKind::GroundFollow => ModuleData::GroundFollow(u.ground_follow.take()?),
         ModuleKind::Events => ModuleData::Events(std::mem::take(&mut u.events)),
         ModuleKind::Flipbook => ModuleData::Flipbook(r.flipbook.take()?),
         ModuleKind::SoftParticles => ModuleData::SoftParticles(std::mem::replace(&mut r.softness, 0.0)),
@@ -409,6 +423,7 @@ pub fn put(e: &mut EmitterDef, data: ModuleData) {
         ModuleData::KillBelow(v) => u.kill_below = Some(v),
         ModuleData::KillVolume(v) => u.kill_volume = Some(v),
         ModuleData::DepthCollision(v) => u.depth_collision = Some(v),
+        ModuleData::GroundFollow(v) => u.ground_follow = Some(v),
         ModuleData::Events(v) => u.events = v,
         ModuleData::Flipbook(v) => r.flipbook = Some(v),
         ModuleData::SoftParticles(v) => r.softness = v,
@@ -465,7 +480,12 @@ pub enum ParamKind {
     Choice(&'static [&'static str]),
     /// An sRGB hex colour (`#rrggbb` or `#rrggbbaa`).
     Color,
+    /// A name of at most [`MAX_NAME_LEN`] bytes (a texture's library name); empty means none.
+    Text,
 }
+
+/// The longest name a [`ParamKind::Text`] row accepts, in bytes.
+pub const MAX_NAME_LEN: usize = 256;
 
 /// One parameter row of a module.
 #[derive(Clone, Debug, PartialEq)]
@@ -487,10 +507,21 @@ pub const BIG: f32 = 1.0e6;
 pub const MIN_ON: f32 = 1.0e-4;
 
 const SPAWN_MODES: &[&str] = &["rate", "burst", "per_distance", "event"];
-const SHAPES: &[&str] = &["point", "sphere", "box", "cone", "mesh_surface", "skinned_mesh"];
+const SHAPES: &[&str] = &[
+    "point",
+    "sphere",
+    "box",
+    "cone",
+    "ring",
+    "mesh_surface",
+    "skinned_mesh",
+];
 const VELOCITY_MODES: &[&str] = &["radial", "directional", "planar", "normal"];
 const RENDER_MODES: &[&str] = &["billboard", "stretched", "mesh", "ribbon"];
-const BLENDS: &[&str] = &["additive", "alpha"];
+const BLENDS: &[&str] = &["additive", "alpha", "premultiplied"];
+const TEXTURE_FILTERS: &[&str] = &["linear", "nearest"];
+const TEXTURE_ADDRESSES: &[&str] = &["clamp", "repeat", "mirror"];
+const MATERIALS: &[&str] = &["none", "unlit", "lit"];
 const SPRITES: &[&str] = &[
     "soft_disc",
     "hard_disc",
@@ -538,6 +569,91 @@ fn choice(name: &'static str, list: &'static [&'static str], v: &str) -> Param {
     }
 }
 
+fn text(name: &'static str, v: &str) -> Param {
+    Param {
+        name,
+        kind: ParamKind::Text,
+        value: ParamValue::Text(v.to_owned()),
+    }
+}
+
+fn blend_name(b: BlendMode) -> &'static str {
+    match b {
+        BlendMode::Additive => "additive",
+        BlendMode::Alpha => "alpha",
+        BlendMode::Premultiplied => "premultiplied",
+    }
+}
+
+/// The host-art rows of the render module: the texture and, once a texture is named, its sampler
+/// settings; the particle material and, when lit, its normal map; the particle material graph.
+fn art_params(r: &regia_vfx::format::RenderModule) -> Vec<Param> {
+    let mut out = vec![text(
+        "texture",
+        r.texture.as_ref().map_or("", |t| t.name.as_str()),
+    )];
+    if let Some(t) = &r.texture {
+        out.extend([
+            choice(
+                "texture_filter",
+                TEXTURE_FILTERS,
+                match t.filter {
+                    TextureFilter::Linear => "linear",
+                    TextureFilter::Nearest => "nearest",
+                },
+            ),
+            choice(
+                "texture_address",
+                TEXTURE_ADDRESSES,
+                match t.address {
+                    TextureAddress::Clamp => "clamp",
+                    TextureAddress::Repeat => "repeat",
+                    TextureAddress::Mirror => "mirror",
+                },
+            ),
+            boolean("mipmaps", t.mipmaps),
+        ]);
+    }
+    out.push(choice(
+        "material",
+        MATERIALS,
+        match &r.material {
+            None => "none",
+            Some(m) if m.shading == ParticleShading::Unlit => "unlit",
+            Some(_) => "lit",
+        },
+    ));
+    if let Some(m) = &r.material
+        && m.shading == ParticleShading::Lit
+    {
+        out.push(text("normal_map", m.normal_map.as_deref().unwrap_or("")));
+    }
+    // The flipbook's motion-vector texture (`render.motion_vectors`): only a cross-faded flipbook
+    // on a texture can use one.
+    if takes_motion_vectors(r) {
+        let motion = r.motion_vectors.as_ref();
+        out.push(text("motion_vectors", motion.map_or("", |m| m.texture.as_str())));
+        if let Some(m) = motion {
+            out.push(num("motion_strength", MIN_MOTION, 1.0, m.strength));
+        }
+    }
+    // The particle material graph a billboard or stretched sprite draws with (`.vfx.ron` v10
+    // `render.graph`, ADR-16099): the library name a `.matgraph.ron` is registered under.
+    out.push(text("graph", r.graph.as_deref().unwrap_or("")));
+    out
+}
+
+/// Smallest motion-vector strength the editor writes (the format needs one above 0).
+const MIN_MOTION: f32 = 0.001;
+
+/// Whether `r` can blend its frames along motion vectors: a textured sprite with a cross-faded
+/// flipbook.
+pub(super) fn takes_motion_vectors(r: &regia_vfx::format::RenderModule) -> bool {
+    r.texture.is_some()
+        && matches!(r.mode, RenderMode::Billboard | RenderMode::Stretched)
+        && r.flipbook.is_some_and(|f| f.blend_frames && f.frames > 1)
+}
+
 fn color(name: &'static str, v: &str) -> Param {
     Param {
         name,
@@ -561,6 +677,7 @@ fn shape_name(s: &ShapeDef) -> &'static str {
         ShapeDef::Sphere { .. } => "sphere",
         ShapeDef::Box { .. } => "box",
         ShapeDef::Cone { .. } => "cone",
+        ShapeDef::Ring { .. } => "ring",
         ShapeDef::MeshSurface { .. } => "mesh_surface",
         ShapeDef::SkinnedMesh { .. } => "skinned_mesh",
     }
@@ -594,7 +711,7 @@ pub fn draw_list(e: &EmitterDef) -> &'static str {
         (RenderMode::Ribbon, _) => "ribbon",
         (RenderMode::Mesh, _) => "mesh",
         (_, BlendMode::Additive) => "additive",
-        (_, BlendMode::Alpha) => "alpha",
+        (_, BlendMode::Alpha | BlendMode::Premultiplied) => "alpha",
     }
 }
 
@@ -702,6 +819,10 @@ pub fn params(e: &EmitterDef, kind: ModuleKind) -> Vec<Param> {
                     num("angle", 0.0, 90.0, *angle),
                     num("length_min", 0.0, BIG, length.min),
                     num("length_max", 0.0, BIG, length.max),
+                ]),
+                ShapeDef::Ring { radius } => out.extend([
+                    num("radius_min", 0.0, BIG, radius.min),
+                    num("radius_max", 0.0, BIG, radius.max),
                 ]),
                 ShapeDef::MeshSurface { .. } | ShapeDef::SkinnedMesh { .. } => {}
             }
@@ -827,25 +948,30 @@ pub fn params(e: &EmitterDef, kind: ModuleKind) -> Vec<Param> {
             };
             vec![boolean("kill", d.kill), num("offset", 0.0, BIG, d.offset)]
         }
+        ModuleKind::GroundFollow => {
+            let Some(g) = u.ground_follow else {
+                return Vec::new();
+            };
+            vec![
+                num("reach", 0.001, BIG, g.reach),
+                num("height", -BIG, BIG, g.height),
+            ]
+        }
         ModuleKind::Events => vec![int("links", 0, u32::MAX, u.events.len() as u32)],
-        ModuleKind::Render => vec![
-            choice("mode", RENDER_MODES, render_mode_name(r.mode)),
-            choice(
-                "blend",
-                BLENDS,
-                if r.blend == BlendMode::Additive {
-                    "additive"
-                } else {
-                    "alpha"
-                },
-            ),
-            choice("sprite", SPRITES, sprite_name(r.sprite)),
-            num("alpha_scale", 0.0, 1000.0, r.alpha_scale),
-            num("emissive", 0.0, 1.0e4, r.emissive),
-            boolean("lit", r.lit),
-            num("self_shadow", 0.0, 1.0, r.self_shadow),
-            num("screen_floor_px", 0.0, 4096.0, r.screen_floor_px),
-        ],
+        ModuleKind::Render => {
+            let mut out = vec![
+                choice("mode", RENDER_MODES, render_mode_name(r.mode)),
+                choice("blend", BLENDS, blend_name(r.blend)),
+                choice("sprite", SPRITES, sprite_name(r.sprite)),
+                num("alpha_scale", 0.0, 1000.0, r.alpha_scale),
+                num("emissive", 0.0, 1.0e4, r.emissive),
+                boolean("lit", r.lit),
+                num("self_shadow", 0.0, 1.0, r.self_shadow),
+                num("screen_floor_px", 0.0, 4096.0, r.screen_floor_px),
+            ];
+            out.extend(art_params(r));
+            out
+        }
         ModuleKind::Flipbook => {
             let Some(f) = r.flipbook else {
                 return Vec::new();
@@ -922,6 +1048,15 @@ fn check(p: &Param, value: &ParamValue) -> Result<ParamValue, ParamError> {
                 ));
             }
             Ok(ParamValue::Text(s.clone()))
+        }
+        (ParamKind::Text, ParamValue::Text(s)) => {
+            if s.len() > MAX_NAME_LEN || s.chars().any(char::is_control) {
+                return bad(format!(
+                    "`{}` must be a name of at most {MAX_NAME_LEN} bytes without control characters",
+                    p.name
+                ));
+            }
+            Ok(ParamValue::Text(s.trim().to_owned()))
         }
         (ParamKind::Color, ParamValue::Text(s)) => {
             if regia_core::math::Color::from_hex(s).is_err() {
@@ -1019,6 +1154,9 @@ pub fn set_param(
                     angle: 25.0,
                     length: RangeDef { min: 0.0, max: 0.2 },
                 },
+                "ring" => ShapeDef::Ring {
+                    radius: RangeDef { min: 0.5, max: 1.0 },
+                },
                 other => {
                     // Mesh shapes need a registered mesh name: set them in the file.
                     if shape_name(&e.init.shape) == other {
@@ -1036,6 +1174,12 @@ pub fn set_param(
                     "radius_min" => radius.min = f,
                     "radius_max" => radius.max = f,
                     _ => *surface = as_bool(&v),
+                }
+            } else if let ShapeDef::Ring { radius } = &mut e.init.shape {
+                match name {
+                    "radius_min" => radius.min = f,
+                    "radius_max" => radius.max = f,
+                    _ => {}
                 }
             } else if let ShapeDef::Box { surface, .. } = &mut e.init.shape {
                 *surface = as_bool(&v);
@@ -1187,6 +1331,15 @@ pub fn set_param(
                 }
             }
         }
+        (ModuleKind::GroundFollow, _) => {
+            if let Some(g) = u.ground_follow.as_mut() {
+                if name == "reach" {
+                    g.reach = f;
+                } else {
+                    g.height = f;
+                }
+            }
+        }
         (ModuleKind::Render, "mode") => {
             r.mode = match as_text(&v) {
                 "billboard" => RenderMode::Billboard,
@@ -1196,11 +1349,72 @@ pub fn set_param(
             };
         }
         (ModuleKind::Render, "blend") => {
-            r.blend = if as_text(&v) == "alpha" {
-                BlendMode::Alpha
-            } else {
-                BlendMode::Additive
+            r.blend = match as_text(&v) {
+                "alpha" => BlendMode::Alpha,
+                "premultiplied" => BlendMode::Premultiplied,
+                _ => BlendMode::Additive,
             };
+        }
+        (ModuleKind::Render, "texture") => {
+            let name = as_text(&v);
+            if name.is_empty() {
+                r.texture = None;
+            } else if let Some(t) = r.texture.as_mut() {
+                name.clone_into(&mut t.name);
+            } else {
+                r.texture = Some(ParticleTextureDef {
+                    name: name.to_owned(),
+                    filter: TextureFilter::default(),
+                    address: TextureAddress::default(),
+                    mipmaps: true,
+                });
+            }
+        }
+        (ModuleKind::Render, "texture_filter" | "texture_address" | "mipmaps") => {
+            if let Some(t) = r.texture.as_mut() {
+                match (name, as_text(&v)) {
+                    ("texture_filter", "nearest") => t.filter = TextureFilter::Nearest,
+                    ("texture_filter", _) => t.filter = TextureFilter::Linear,
+                    ("texture_address", "repeat") => t.address = TextureAddress::Repeat,
+                    ("texture_address", "mirror") => t.address = TextureAddress::Mirror,
+                    ("texture_address", _) => t.address = TextureAddress::Clamp,
+                    _ => t.mipmaps = as_bool(&v),
+                }
+            }
+        }
+        (ModuleKind::Render, "material") => {
+            let shading = match as_text(&v) {
+                "unlit" => Some(ParticleShading::Unlit),
+                "lit" => Some(ParticleShading::Lit),
+                _ => None,
+            };
+            r.material = shading.map(|shading| ParticleMaterialDef {
+                shading,
+                normal_map: r.material.as_ref().and_then(|m| m.normal_map.clone()),
+            });
+        }
+        (ModuleKind::Render, "normal_map") => {
+            if let Some(m) = r.material.as_mut() {
+                let name = as_text(&v);
+                m.normal_map = (!name.is_empty()).then(|| name.to_owned());
+            }
+        }
+        (ModuleKind::Render, "motion_vectors") => {
+            let name = as_text(&v);
+            let strength = r.motion_vectors.as_ref().map_or(0.1, |m| m.strength);
+            r.motion_vectors = (!name.is_empty()).then(|| MotionVectorsDef {
+                texture: name.to_owned(),
+                strength,
+            });
+        }
+        (ModuleKind::Render, "motion_strength") => {
+            if let Some(m) = r.motion_vectors.as_mut() {
+                m.strength = f;
+            }
+        }
+        (ModuleKind::Render, "graph") => {
+            let name = as_text(&v);
+            r.graph = (!name.is_empty()).then(|| name.to_owned());
         }
         (ModuleKind::Render, "sprite") => {
             if let Some(s) = sprite_from(as_text(&v)) {

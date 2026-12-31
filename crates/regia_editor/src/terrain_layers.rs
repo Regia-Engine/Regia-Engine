@@ -335,7 +335,7 @@ pub fn layers_ui(ui: &mut egui::Ui, world: &mut World, entity: Option<Entity>) {
     }
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-terrain-layers-new-layer", "New layer"));
-        ui.add(egui::TextEdit::singleline(&mut panel.new_name).desired_width(120.0))
+        ui.add(crate::controls::floor_singleline(ui, &mut panel.new_name).desired_width(120.0))
             .labelled_by(label.id)
             .on_hover_text(tr!(
                 "ed-terrain-layers-name-of-the-next-layer",
@@ -484,14 +484,14 @@ pub fn layers_ui(ui: &mut egui::Ui, world: &mut World, entity: Option<Entity>) {
         } else if active == Some(id) {
             ui.horizontal(|ui| {
                 let graph_label = ui.label(tr!("ed-terrain-layers-procgen-graph", "Procgen graph"));
-                ui.add(egui::TextEdit::singleline(&mut panel.graph).desired_width(160.0))
+                ui.add(crate::controls::floor_singleline(ui, &mut panel.graph).desired_width(160.0))
                     .labelled_by(graph_label.id)
                     .on_hover_text(tr!(
                         "ed-terrain-layers-project-path-of-the-procgen",
                         "Project path of the procgen graph that owns this layer"
                     ));
                 let output_label = ui.label(tr!("ed-terrain-layers-output", "Output"));
-                ui.add(egui::TextEdit::singleline(&mut panel.output).desired_width(80.0))
+                ui.add(crate::controls::floor_singleline(ui, &mut panel.output).desired_width(80.0))
                     .labelled_by(output_label.id)
                     .on_hover_text(tr!(
                         "ed-terrain-layers-named-output-the-graph-writes",
@@ -524,7 +524,7 @@ pub fn layers_ui(ui: &mut egui::Ui, world: &mut World, entity: Option<Entity>) {
         }
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-terrain-layers-name", "Name"));
-            ui.add(egui::TextEdit::singleline(&mut panel.rename).desired_width(120.0))
+            ui.add(crate::controls::floor_singleline(ui, &mut panel.rename).desired_width(120.0))
                 .labelled_by(label.id)
                 .on_hover_text(tr!(
                     "ed-terrain-layers-new-name-of-the-active",

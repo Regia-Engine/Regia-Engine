@@ -1876,3 +1876,205 @@ fn an_audio_track_without_an_audio_element_uses_the_matroska_defaults() {
         "the decoding track reports the Matroska defaults, so a feed is registered"
     );
 }
+
+// ---- A pass whose length the file does not declare, and seeks past its last picture -----------------
+
+fn undeclared(timestamp_scale: u64) -> regia_media::mux::MuxOptions {
+    regia_media::mux::MuxOptions {
+        timestamp_scale,
+        ..Default::default()
+    }
+}
+
+fn open_raw(bytes: Vec<u8>, clock: ClockMode, loop_mode: LoopMode, autoplay: bool, phase: f64) -> PlayerCore {
+    let (s, info) = session(bytes);
+    let mut core = PlayerCore::new();
+    core.open(Box::new(s), info, clock, loop_mode, autoplay, phase);
+    core
+}
+
+/// A length learned at the end of a pass has the lower bound a declared one has. One picture with a frame period of
+/// 1 ns is no clip of 1 ns: a looping player read the file once for each nanosecond of a tick.
+#[test]
+fn a_learned_length_is_at_least_a_millisecond() {
+    for clock in [ClockMode::Lockstep, ClockMode::Game] {
+        let mut core = open_raw(
+            raw_clip_with(1, 1, &undeclared(1_000_000)),
+            clock,
+            LoopMode::Loop,
+            true,
+            0.0,
+        );
+        // Small steps: the old rule rewinds 20,000 times here, not the millions of a real tick.
+        for _ in 0..3 {
+            core.tick(match clock {
+                ClockMode::Lockstep => ClockInput::Step { dt_ns: 10_000 },
+                _ => ClockInput::Elapsed { dt_ns: 10_000 },
+            });
+        }
+        assert_eq!(core.duration(), Some(1e-3), "{clock:?}");
+        assert_eq!(core.loops_done(), 0, "20 us is inside the first pass");
+        assert!(
+            core.stats().packets_read < 10,
+            "{} packets",
+            core.stats().packets_read
+        );
+    }
+}
+
+/// The bound does not touch real clips: one with ten thousand pictures a second plays each of them and wraps on time.
+#[test]
+fn a_clip_with_a_very_high_frame_rate_plays_every_picture() {
+    let frame_ns = 100_000;
+    let mut core = open_raw(
+        raw_clip_with(20, frame_ns, &undeclared(1_000)),
+        ClockMode::Lockstep,
+        LoopMode::Loop,
+        true,
+        0.0,
+    );
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        core.tick(ClockInput::Step { dt_ns: frame_ns });
+        seen.push(shown(&core));
+    }
+    let expected: Vec<u32> = (0..20).chain(0..20).chain(0..10).collect();
+    assert_eq!(seen, expected);
+    assert_eq!(core.duration(), Some(2e-3));
+    assert_eq!(looped_counts(&core.drain_events()), vec![1, 2]);
+}
+
+/// The length each shipped clip has without its declared duration is far above the bound, which leaves it alone.
+#[test]
+fn the_shipped_clips_keep_their_learned_length() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut clips = 0;
+    for entry in std::fs::read_dir(dir).expect("fixtures").flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "webm") {
+            continue;
+        }
+        let mut demux = MkvDemuxer::open(std::fs::File::open(&path).expect("clip")).expect("opens");
+        let info = demux.info().clone();
+        let video = info.video_track().expect("a video track");
+        let mut last = 0;
+        while let Some(packet) = demux.next_packet().expect("reads") {
+            if packet.track == video.number {
+                last = last.max(packet.pts_ns);
+            }
+        }
+        let learned = last as u64 + video.default_duration_ns.unwrap_or(33_333_333);
+        assert!(learned >= 10_000_000, "{}: {learned} ns", path.display());
+        clips += 1;
+    }
+    assert!(clips >= 8, "{clips} clips");
+}
+
+/// Ten pictures at 25 per second in a clip that declares 500 ms: 100 ms more than its pictures last.
+fn long_tail_clip() -> Vec<u8> {
+    raw_clip_with(
+        10,
+        40_000_000,
+        &regia_media::mux::MuxOptions {
+            duration_ns: Some(500_000_000),
+            ..Default::default()
+        },
+    )
+}
+
+/// Ticks a real-time player until its seek is done.
+fn settle(core: &mut PlayerCore) {
+    for _ in 0..8 {
+        core.tick(ClockInput::Elapsed { dt_ns: 0 });
+    }
+}
+
+/// Spec 50 § 2.5: a target past the last picture shows the last picture. It neither fails nor runs into the next pass.
+#[test]
+fn a_seek_past_the_last_picture_shows_it_in_the_same_pass() {
+    for clock in [ClockMode::Lockstep, ClockMode::Game] {
+        for loop_mode in [LoopMode::Off, LoopMode::Loop] {
+            let mut core = open_raw(long_tail_clip(), clock, loop_mode, true, 0.0);
+            settle(&mut core);
+            core.pause().expect("pause");
+            core.drain_events();
+            core.seek_time(1.0, SeekMode::Accurate).expect("seek");
+            settle(&mut core);
+            assert_eq!(core.state(), PlayState::Paused, "{clock:?} {loop_mode:?}");
+            assert_eq!(shown(&core), 9);
+            assert_eq!(
+                core.position_ns(),
+                460_000_000,
+                "the clamped target is the position"
+            );
+            assert_eq!(core.drain_events(), vec![VideoEvent::Seeked { time: 0.46 }]);
+            // Playback goes on from there: into the next pass at 500 ms, or to the end.
+            core.play().expect("play");
+            for _ in 0..3 {
+                core.tick(match clock {
+                    ClockMode::Lockstep => ClockInput::Step { dt_ns: 25_000_000 },
+                    _ => ClockInput::Elapsed { dt_ns: 25_000_000 },
+                });
+            }
+            let events = core.drain_events();
+            if loop_mode == LoopMode::Loop {
+                assert_eq!(looped_counts(&events), vec![1]);
+                assert_eq!(shown(&core), 0);
+            } else {
+                assert!(events.contains(&VideoEvent::Ended { skipped: false }));
+                assert_eq!(shown(&core), 9);
+            }
+        }
+    }
+}
+
+/// A far target in a clip that declares no length ends at the last picture of the pass it is in, after one read.
+#[test]
+fn a_far_seek_without_a_declared_length_reads_one_pass() {
+    for target in [40.0, 1e10, f64::MAX] {
+        let mut core = open_raw(
+            raw_clip_with(10, 40_000_000, &undeclared(1_000_000)),
+            ClockMode::Lockstep,
+            LoopMode::Loop,
+            false,
+            0.0,
+        );
+        core.seek_time(target, SeekMode::Accurate).expect("seek");
+        assert_eq!(shown(&core), 9, "{target}");
+        assert_eq!(core.position_ns(), 360_000_000);
+        assert!(
+            core.stats().packets_read < 30,
+            "{} packets",
+            core.stats().packets_read
+        );
+    }
+}
+
+/// A phase offset past the clip's length starts a looping player in the pass and at the picture the offset falls in,
+/// without reading the passes before it. A player that does not get that far shows its last picture.
+#[test]
+fn a_phase_offset_past_the_length_picks_the_picture_in_its_pass() {
+    let declared = PatternClip::new(W, H, 10, 25).to_webm();
+    let bare = raw_clip_with(10, 40_000_000, &undeclared(1_000_000));
+    for (clip, bytes) in [("declared", declared), ("bare", bare)] {
+        // 400 ms a pass: 40.12 s is 120 ms into pass 100.
+        let mut core = open_raw(bytes.clone(), ClockMode::Lockstep, LoopMode::Loop, true, 40.12);
+        assert_eq!((core.state(), shown(&core)), (PlayState::Playing, 3), "{clip}");
+        assert!(
+            core.stats().packets_read < 40,
+            "{clip}: {} packets",
+            core.stats().packets_read
+        );
+        core.tick(ClockInput::Step { dt_ns: 40_000_000 });
+        core.tick(ClockInput::Step { dt_ns: 40_000_000 });
+        assert_eq!((core.loops_done(), shown(&core)), (100, 4), "{clip}");
+        for mode in [LoopMode::Off, LoopMode::Count(2)] {
+            let core = open_raw(bytes.clone(), ClockMode::Lockstep, mode, false, 40.12);
+            assert_eq!(
+                (core.state(), shown(&core)),
+                (PlayState::Ready, 9),
+                "{clip} {mode:?}"
+            );
+        }
+    }
+}

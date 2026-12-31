@@ -497,11 +497,7 @@ fn connect(target: &RemoteTarget) -> Result<Client, String> {
                 Client::connect_remote(*addr, token).map_err(|e| e.to_string())?
             }
         }
-        RemoteTarget::AgentDir(dir) => {
-            let (endpoint, token) = regia_agent::endpoint::read(dir)
-                .map_err(|e| format!("no endpoint in {} yet: {e}", dir.display()))?;
-            Client::connect(&endpoint.url, &token).map_err(|e| e.to_string())?
-        }
+        RemoteTarget::AgentDir(dir) => crate::launch_grant::connect(dir)?,
     };
     client
         .set_read_timeout(Some(CALL_TIMEOUT))
@@ -977,11 +973,13 @@ pub enum ProfilerTab {
     Timeline,
     /// The deterministic tick profile per system and the det debug draw switch (ADR-8562).
     Lockstep,
+    /// Ranked causes from `profiler.advise` (ADR-16416).
+    Advise,
 }
 
 impl ProfilerTab {
     /// Every tab, in the window's order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Flame,
         Self::Timeline,
         Self::History,
@@ -989,6 +987,7 @@ impl ProfilerTab {
         Self::Memory,
         Self::Compare,
         Self::Lockstep,
+        Self::Advise,
     ];
 
     /// The tab's label.
@@ -1002,6 +1001,7 @@ impl ProfilerTab {
             Self::Compare => "Compare",
             Self::Timeline => "Timeline",
             Self::Lockstep => "Lockstep",
+            Self::Advise => "Advise",
         }
     }
 }

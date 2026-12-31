@@ -17,6 +17,15 @@
 //! allocation, resize and free touch no ledger counter and no trace record: the per-allocation
 //! cost is then one relaxed load of the read-mostly switch, with no read-modify-write on a shared
 //! cache line (ADR-14509).
+//!
+//! Provenance (ADR-16223): the block a caller gets is, to the compiler, a new allocation of exactly
+//! `layout.size()` bytes (the `GlobalAlloc` contract), and `__rust_alloc` carries LLVM's allocator
+//! attributes. The caller's pointer therefore cannot reach the header: `ptr.sub(prefix)` is an
+//! out-of-bounds in-bounds offset, poison to LLVM. Once LTO inlines `dealloc` into a function that
+//! also holds the `__rust_alloc` call for the same block, LLVM sees `free(poison)` and turns the
+//! rest of the function into a trap. So `alloc` exposes the inner block's provenance and
+//! `dealloc`/`realloc` rebuild the header pointer from the address with that exposed provenance
+//! (`header_block`), and every outer layout is computed with checked arithmetic.
 
 #![allow(unsafe_code)] // a GlobalAlloc impl is unsafe by definition; see each SAFETY note
 
@@ -111,10 +120,10 @@ impl<A> TaggingAllocator<A> {
     /// `raw` points to at least `pre >= MIN_PREFIX` writable bytes.
     unsafe fn write_header(&self, raw: *mut u8, pre: usize, size: usize) {
         let counted = super::counting_now(!self.starts_off);
-        let tag = super::current_tag();
-        let owner = super::current_owner_tag();
+        let state = super::current_state();
+        let (tag, owner) = (state.tag, state.owner);
         let key = if counted {
-            super::record_alloc(tag, owner, size);
+            super::record_alloc_at(state, size);
             super::trace::on_alloc(tag, owner, size)
         } else {
             0
@@ -169,12 +178,48 @@ fn outer_layout(size: usize, align: usize) -> Option<Layout> {
     Layout::from_size_align(total, align).ok()
 }
 
+/// The outer layout of a live block the caller hands back with `layout`. It was valid when the
+/// block was allocated, so `None` means the caller broke the `GlobalAlloc` contract (a layout this
+/// allocator never handed out); the process aborts rather than pass `inner` a made-up layout.
+fn live_outer_layout(layout: Layout) -> Layout {
+    match outer_layout(layout.size(), layout.align()) {
+        Some(outer) => outer,
+        None => foreign_layout(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_layout() -> ! {
+    std::process::abort()
+}
+
+/// The start of the inner block whose caller bytes begin at `ptr`, `pre` bytes after it, with the
+/// inner block's provenance. `ptr` only has provenance over the caller's `layout.size()` bytes,
+/// so the header address is rebuilt from the provenance `alloc`/`realloc` exposed for the whole
+/// inner block (see the module docs).
+fn header_block(ptr: *mut u8, pre: usize) -> *mut u8 {
+    std::ptr::with_exposed_provenance_mut(ptr.addr().wrapping_sub(pre))
+}
+
+/// The caller's pointer into the new inner block `raw`: exposes `raw`'s provenance for
+/// `header_block`, then steps over the header.
+///
+/// # Safety
+/// `raw` points to a block of at least `pre` bytes.
+unsafe fn caller_ptr(raw: *mut u8, pre: usize) -> *mut u8 {
+    let _ = raw.expose_provenance();
+    // SAFETY: `pre` is inside the block (the caller's contract).
+    unsafe { raw.add(pre) }
+}
+
 // SAFETY: every method forwards to `inner` with a layout that is valid for it (the caller's layout
 // grown by a header that is a multiple of the caller's alignment, see `outer_layout`) and returns a
 // pointer `prefix` bytes into that block, which is aligned to the caller's alignment and has
 // `layout.size()` bytes after it. `dealloc` and `realloc` recompute the same header from the
 // caller's layout (the `GlobalAlloc` contract hands back the layout the block was allocated with),
-// so they pass `inner` the same block and layout it returned.
+// so they pass `inner` the same block and layout it returned. They reach the header through the
+// inner block's exposed provenance, never by offsetting the caller's pointer out of its bounds.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let Some(outer) = outer_layout(layout.size(), layout.align()) else {
@@ -191,7 +236,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
         // SAFETY: `raw` points to `outer.size() >= pre >= 16` writable bytes.
         unsafe { self.write_header(raw, pre, layout.size()) };
         // SAFETY: `pre <= outer.size()`, so the result stays inside the block.
-        unsafe { raw.add(pre) }
+        unsafe { caller_ptr(raw, pre) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -209,45 +254,41 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
         // SAFETY: as in `alloc`.
         unsafe { self.write_header(raw, pre, layout.size()) };
         // SAFETY: as in `alloc`.
-        unsafe { raw.add(pre) }
+        unsafe { caller_ptr(raw, pre) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let pre = prefix(layout.align());
-        // SAFETY: `ptr` came from `alloc`/`realloc` with this layout, so it is `pre` bytes into a
-        // block of `inner`, and the tag byte sits just before it.
-        let raw = unsafe { ptr.sub(pre) };
+        let outer = live_outer_layout(layout);
+        // `ptr` came from `alloc`/`realloc` with this layout, so it is `pre` bytes into a block of
+        // `inner` whose provenance was exposed there.
+        let raw = header_block(ptr, pre);
         // SAFETY: the header was written when the block was allocated.
         let (tag, owner, counted, key) = unsafe { read_header(raw, pre) };
         if counted {
             super::record_free(tag, owner, layout.size());
         }
         super::trace::on_free(key);
-        // SAFETY: the block was allocated with this outer layout, which was valid then (so
-        // `from_size_align_unchecked`'s conditions hold).
-        unsafe {
-            let outer = Layout::from_size_align_unchecked(layout.size() + pre, layout.align());
-            self.inner.dealloc(raw, outer);
-        }
+        // SAFETY: `raw` is the block `inner` returned for `outer` (recomputed, checked, from the
+        // layout the block was allocated with).
+        unsafe { self.inner.dealloc(raw, outer) };
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let pre = prefix(layout.align());
         // Refuse sizes whose outer layout would overflow; the old block stays valid.
-        if outer_layout(new_size, layout.align()).is_none() {
+        let Some(new_outer) = outer_layout(new_size, layout.align()) else {
             super::alloc_failure::alloc_failed(failed_layout(new_size, layout.align()));
             return std::ptr::null_mut();
-        }
-        // SAFETY: as in `dealloc`.
-        let raw = unsafe { ptr.sub(pre) };
+        };
+        let outer = live_outer_layout(layout);
+        // As in `dealloc`.
+        let raw = header_block(ptr, pre);
         // SAFETY: the header was written when the block was allocated.
         let (tag, owner, counted, key) = unsafe { read_header(raw, pre) };
-        // SAFETY: `raw` was allocated by `inner` with this outer layout (valid then), and the new
-        // outer size `new_size + pre` was checked above to form a valid layout.
-        let moved = unsafe {
-            let outer = Layout::from_size_align_unchecked(layout.size() + pre, layout.align());
-            self.inner.realloc(raw, outer, new_size + pre)
-        };
+        // SAFETY: `raw` was allocated by `inner` with `outer`, and `new_outer.size()` was checked
+        // above to form a valid layout with the same alignment.
+        let moved = unsafe { self.inner.realloc(raw, outer, new_outer.size()) };
         if moved.is_null() {
             super::alloc_failure::alloc_failed(failed_layout(new_size, layout.align()));
             return moved;
@@ -256,9 +297,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
             super::record_resize(tag, owner, layout.size(), new_size);
         }
         super::trace::on_resize(key, new_size);
-        // SAFETY: the new block has `new_size + pre` bytes and kept the header (realloc copies
-        // the contents), so `pre` bytes in is the caller's data.
-        unsafe { moved.add(pre) }
+        // SAFETY: the new block has `new_outer.size() = new_size + pre` bytes and kept the header
+        // (realloc copies the contents), so `pre` bytes in is the caller's data.
+        unsafe { caller_ptr(moved, pre) }
     }
 }
 

@@ -770,6 +770,7 @@ fn button_label(world: &World, button: &RebindButton) -> String {
             .unwrap_or_else(|| "Unbound".to_owned());
     }
     match button.mode {
+        RebindMode::Chord if button.slot == RebindSlot::Gamepad => "Pad chord",
         RebindMode::Chord => "Chord",
         _ => "Keys",
     }

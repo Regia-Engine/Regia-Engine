@@ -140,7 +140,7 @@ pub fn spoken(name: &str) -> bool {
 }
 
 /// Whether a person operates nodes of `role` (they must have a spoken name).
-fn operable(role: Role) -> bool {
+pub(crate) fn operable(role: Role) -> bool {
     matches!(
         role,
         Role::Button
@@ -373,8 +373,10 @@ mod bridge {
     /// Before the frame's UI: turns egui's tree on or off and moves the queued action requests into
     /// `raw` (oldest first).
     pub fn before_frame(ctx: &egui::Context, world: &mut World, raw: &mut egui::RawInput) {
+        // The presenter finds controls by their accessible names (ADR-16767).
+        let presenting = crate::ui_routes::wants_accessibility_tree(world);
         let mut state = world.get_resource_or_insert_with(EditorA11y::default);
-        let want = state.bridge.is_active() || state.keep_on;
+        let want = state.bridge.is_active() || state.keep_on || presenting;
         if want != state.tree_on {
             if want {
                 ctx.enable_accesskit();
@@ -482,6 +484,7 @@ mod bridge {
             name_root(&mut update);
             name_dock_chrome(&mut update, &groups);
             advertise_text_set_value(&mut update);
+            crate::ui_routes::note_accessible(ctx, &update);
             state.frames_sent += 1;
             if let Err(error) = state.bridge.push_update(update) {
                 tracing::warn!(target: "regia_editor", "screen-reader bridge: tree refused: {error}");

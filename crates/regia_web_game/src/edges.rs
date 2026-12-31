@@ -61,6 +61,7 @@ pub const RULES: &[EdgeRule] = &[
     rule("regia_configurator", EdgeKind::EditorPipeline),
     rule("egui_dock", EdgeKind::EditorPipeline),
     rule("regia_dylib", EdgeKind::DylibLoading),
+    rule("regia_dylib_platform", EdgeKind::DylibLoading),
     rule("libloading", EdgeKind::DylibLoading),
     rule("dlopen2", EdgeKind::DylibLoading),
     rule("mio", EdgeKind::BlockingIo),

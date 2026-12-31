@@ -7,13 +7,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
 mod platform;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use platform::ReadySet;
 
 /// Largest datagram any `regia_net` endpoint reads.
 pub const MAX_DATAGRAM_BYTES: usize = 2048;
@@ -152,6 +155,17 @@ pub trait DatagramSocket {
         }
         Ok(n)
     }
+    /// Sends `datagrams` in order; returns how many left. A datagram that does not leave is
+    /// dropped and the rest still go, except that a full send buffer may drop the rest of the
+    /// batch (no later datagram would fit either). [`UdpTransport`] sends a batch with
+    /// `sendmmsg` on Linux and Android, many datagrams per system call (spec 120 § 10.6,
+    /// ADR-16175). The default sends one at a time with [`DatagramSocket::send_to`].
+    fn send_batch(&mut self, datagrams: &[(&[u8], SocketAddr)]) -> usize {
+        datagrams
+            .iter()
+            .filter(|(bytes, dest)| self.send_to(bytes, *dest).is_ok())
+            .count()
+    }
     /// Payload budget for packets framed for `dest`, including Regia's endpoint header.
     /// The default is the receive-buffer ceiling. A transport with encapsulation or a peer
     /// limit overrides it; a conservative budget may be smaller than a discovered path MTU.
@@ -169,6 +183,20 @@ pub trait DatagramSocket {
     fn socket_report(&self) -> Option<SocketReport> {
         None
     }
+    /// Raises the socket's send-buffer request to at least `bytes` and reads the grant back. A
+    /// socket that already asked for that much is left as it is, so this never shrinks a buffer.
+    /// [`crate::NetServer`] calls it once with the size its peer count needs
+    /// ([`server_send_buffer_bytes`]). The default does nothing and returns `None`: the socket has
+    /// no kernel buffer. A socket that wraps another one passes it on, like [`Self::socket_report`].
+    fn raise_send_buffer(&mut self, _bytes: usize) -> Option<SocketReport> {
+        None
+    }
+    /// True when datagrams to and from `ip` never leave this process: the in-process side of a
+    /// [`HybridSocket`] (ADR-16182). The server trusts such sources like a relay's address for
+    /// its per-address caps, since the network cannot reach them. The default is false.
+    fn carries_in_process(&self, _ip: IpAddr) -> bool {
+        false
+    }
 }
 
 /// Receive buffer a [`UdpTransport`] asks for: 2 MiB (spec 120 § 4.4, partner rule A8), room for a
@@ -176,6 +204,37 @@ pub trait DatagramSocket {
 pub const UDP_RECV_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 /// Send buffer a [`UdpTransport`] asks for: 512 KiB.
 pub const UDP_SEND_BUFFER_BYTES: usize = 512 * 1024;
+/// The least send buffer a server asks for: 2 MiB.
+pub const SERVER_SEND_BUFFER_MIN_BYTES: usize = 2 * 1024 * 1024;
+/// Send buffer a server asks for per peer it can hold: 128 KiB, more than one peer's share of a
+/// burst that sends every peer a full state update in one flush.
+pub const SERVER_SEND_BUFFER_PER_PEER_BYTES: usize = 128 * 1024;
+/// The most send buffer a server asks for by itself: 8 MiB.
+pub const SERVER_SEND_BUFFER_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// The send buffer a server that can hold `max_peers` peers asks for:
+/// [`SERVER_SEND_BUFFER_PER_PEER_BYTES`] for each, at least [`SERVER_SEND_BUFFER_MIN_BYTES`] and at
+/// most [`SERVER_SEND_BUFFER_MAX_BYTES`]. A client keeps [`UDP_SEND_BUFFER_BYTES`].
+///
+/// ```
+/// use regia_net::server_send_buffer_bytes;
+///
+/// assert_eq!(server_send_buffer_bytes(8), 2 * 1024 * 1024);
+/// assert_eq!(server_send_buffer_bytes(40), 5 * 1024 * 1024);
+/// assert_eq!(server_send_buffer_bytes(1000), 8 * 1024 * 1024);
+/// ```
+#[must_use]
+pub const fn server_send_buffer_bytes(max_peers: usize) -> usize {
+    let bytes = max_peers.saturating_mul(SERVER_SEND_BUFFER_PER_PEER_BYTES);
+    if bytes < SERVER_SEND_BUFFER_MIN_BYTES {
+        SERVER_SEND_BUFFER_MIN_BYTES
+    } else if bytes > SERVER_SEND_BUFFER_MAX_BYTES {
+        SERVER_SEND_BUFFER_MAX_BYTES
+    } else {
+        bytes
+    }
+}
+
 /// The DSCP a [`UdpTransport`] marks its packets with: Expedited Forwarding (46, the `0xB8`
 /// traffic-class byte; RFC 3246), best effort.
 pub const DSCP_EXPEDITED_FORWARDING: u8 = 46;
@@ -250,6 +309,35 @@ impl SocketReport {
     }
 }
 
+impl SocketReport {
+    /// What an operator should do about a send buffer the kernel granted under half of the request,
+    /// with the sizes; `None` when the grant is enough or there is nothing to report. The server logs
+    /// it once at start and `net.status` carries it as `send_buffer_warning`.
+    #[must_use]
+    pub fn send_buffer_warning(&self) -> Option<String> {
+        if self.send_buffer_bytes >= self.send_buffer_requested / 2 {
+            return None;
+        }
+        Some(format!(
+            "the UDP send buffer is {} bytes, under half of the {} bytes asked for: a burst to every \
+             player can overflow it and drop packets; raise the host's limit (Linux: sysctl -w \
+             net.core.wmem_max={}) and restart the server",
+            self.send_buffer_bytes, self.send_buffer_requested, self.send_buffer_requested
+        ))
+    }
+}
+
+/// Asks `socket` for the send buffer a server of `max_peers` peers needs
+/// ([`server_send_buffer_bytes`]) and logs one warning when the kernel grants under half of it.
+pub(crate) fn raise_server_send_buffer<S: DatagramSocket>(socket: &mut S, max_peers: usize) {
+    let Some(report) = socket.raise_send_buffer(server_send_buffer_bytes(max_peers)) else {
+        return;
+    };
+    if let Some(warning) = report.send_buffer_warning() {
+        tracing::warn!("{warning}");
+    }
+}
+
 /// The once-per-process warning for undersized socket buffers.
 static WARNED_UNDERSIZED: AtomicBool = AtomicBool::new(false);
 
@@ -291,6 +379,10 @@ impl<T: DatagramSocket + ?Sized> DatagramSocket for Box<T> {
         (**self).recv_batch(buf, stride, out)
     }
 
+    fn send_batch(&mut self, datagrams: &[(&[u8], SocketAddr)]) -> usize {
+        (**self).send_batch(datagrams)
+    }
+
     fn max_datagram_size(&self, dest: SocketAddr) -> usize {
         (**self).max_datagram_size(dest)
     }
@@ -301,6 +393,14 @@ impl<T: DatagramSocket + ?Sized> DatagramSocket for Box<T> {
 
     fn socket_report(&self) -> Option<SocketReport> {
         (**self).socket_report()
+    }
+
+    fn raise_send_buffer(&mut self, bytes: usize) -> Option<SocketReport> {
+        (**self).raise_send_buffer(bytes)
+    }
+
+    fn carries_in_process(&self, ip: IpAddr) -> bool {
+        (**self).carries_in_process(ip)
     }
 }
 
@@ -313,6 +413,9 @@ pub(crate) enum TxRefused {
     /// The socket refused it (a full send buffer, `WouldBlock`, or a send error): counted in
     /// the peer's `socket_drops` (spec 120 § 4.3).
     SocketDrop,
+    /// The endpoint's flush budget is spent (`crate::flush_budget`): the packet waits for the
+    /// next window. Nothing was handed to the socket, so nothing is counted as dropped.
+    Deferred,
 }
 
 /// Hand one framed packet to the conditioner/transport. The size is checked before any
@@ -397,6 +500,12 @@ impl SizeRefusals {
 }
 
 impl UdpTransport {
+    /// Registers this socket in `set` under `token` (`epoll`, Linux and Android).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn watch(&self, set: &ReadySet, token: u64) -> io::Result<()> {
+        set.add(&self.socket, token)
+    }
+
     /// Binds `addr` (use port 0 for an OS-chosen port), switches to non-blocking mode, and
     /// applies [`SocketBufferSettings::default`]. A refused sockopt does not fail the bind.
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
@@ -445,6 +554,15 @@ impl UdpTransport {
     #[must_use]
     pub const fn buffer_report(&self) -> SocketBufferReport {
         self.buffers
+    }
+
+    /// Raises the send-buffer request to at least `bytes` ([`DatagramSocket::raise_send_buffer`]).
+    fn raise_send(&mut self, bytes: usize) {
+        if self.buffers.requested_send >= bytes {
+            return;
+        }
+        crate::socket_opts::raise_send(&self.socket, &mut self.buffers, bytes);
+        tracing::debug!("{}", self.buffers.diagnostic_line());
     }
 
     /// The inner socket, for socket options this crate does not set.
@@ -516,6 +634,11 @@ impl DatagramSocket for UdpTransport {
         self.size_refusals.budget(dest)
     }
 
+    fn raise_send_buffer(&mut self, bytes: usize) -> Option<SocketReport> {
+        self.raise_send(bytes);
+        Some(self.report())
+    }
+
     fn socket_report(&self) -> Option<SocketReport> {
         Some(self.report())
     }
@@ -560,6 +683,32 @@ impl DatagramSocket for UdpTransport {
         }
     }
 
+    /// `sendmmsg(2)` on Linux and Android: up to 128 datagrams per system call. A datagram the
+    /// kernel refuses is sent again alone through [`DatagramSocket::send_to`], which retries a
+    /// stale ICMP reset and records a size refusal, and the batch goes on after it; a full send
+    /// buffer drops the rest.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn send_batch(&mut self, datagrams: &[(&[u8], SocketAddr)]) -> usize {
+        let mut sent = 0;
+        let mut rest = datagrams;
+        while let Some(&(bytes, dest)) = rest.first() {
+            match platform::send_batch(&self.socket, rest) {
+                Ok(n) if n > 0 => {
+                    sent += n;
+                    rest = &rest[n.min(rest.len())..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                _ => {
+                    if self.send_to(bytes, dest).is_ok() {
+                        sent += 1;
+                    }
+                    rest = &rest[1..];
+                }
+            }
+        }
+        sent
+    }
+
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
@@ -571,6 +720,10 @@ struct NetState {
     next_port: u16,
     delivered: u64,
     undeliverable: u64,
+    /// Datagrams an address's queue holds before more are dropped; `0` = no limit.
+    queue_limit: usize,
+    /// Datagrams dropped because the destination's queue was at `queue_limit`.
+    overflowed: u64,
 }
 
 /// An in-memory network of [`LoopbackSocket`]s. Cloning shares the network. Delivery is
@@ -585,6 +738,20 @@ impl LoopbackNet {
     /// An empty network.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty network whose addresses each queue at most `datagrams` unread datagrams (at
+    /// least 1); a datagram sent to a full queue is dropped, as a full UDP receive buffer drops
+    /// it, and counted in [`Self::overflowed`].
+    pub fn with_queue_limit(datagrams: usize) -> Self {
+        let net = Self::default();
+        net.lock().queue_limit = datagrams.max(1);
+        net
+    }
+
+    /// Datagrams dropped at a full queue ([`Self::with_queue_limit`]).
+    pub fn overflowed(&self) -> u64 {
+        self.lock().overflowed
     }
 
     fn lock(&self) -> MutexGuard<'_, NetState> {
@@ -635,7 +802,9 @@ pub struct LoopbackSocket {
 impl DatagramSocket for LoopbackSocket {
     fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> io::Result<()> {
         let mut state = self.net.lock();
+        let limit = state.queue_limit;
         match state.queues.get_mut(&dest) {
+            Some(queue) if limit > 0 && queue.len() >= limit => state.overflowed += 1,
             Some(queue) => {
                 queue.push_back((bytes.to_vec(), self.addr));
                 state.delivered += 1;
@@ -694,6 +863,13 @@ impl Drop for LoopbackSocket {
         self.net.lock().queues.remove(&self.addr);
     }
 }
+
+// An in-process loopback side next to a UDP or relay socket, for local bot and split-screen
+// clients of a listen server (ADR-16182).
+mod hybrid;
+pub use hybrid::{
+    HYBRID_LOCAL_PREFIX, HYBRID_LOCAL_QUEUE_DATAGRAMS, HybridCounters, HybridSocket, is_hybrid_local,
+};
 
 #[cfg(test)]
 mod tests {
@@ -813,7 +989,7 @@ mod tests {
         let r = t.socket_report().expect("a UDP socket reports");
         assert_eq!(r.recv_buffer_requested, UDP_RECV_BUFFER_BYTES);
         assert_eq!(r.send_buffer_requested, UDP_SEND_BUFFER_BYTES);
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+        #[cfg(any(unix, windows))]
         {
             assert!(r.recv_buffer_bytes > 0 && r.send_buffer_bytes > 0, "{r:?}");
             assert_eq!(
@@ -836,7 +1012,7 @@ mod tests {
     /// Don't-fragment (ADR-8893, KI-NT-028): the transport's IPv4 and IPv6 sockets hold the
     /// platform option, read back with a raw `getsockopt` that does not go through the code under
     /// test, and the report says so.
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+    #[cfg(any(unix, windows))]
     #[test]
     fn udp_transport_sets_dont_fragment() {
         let mut checked = 0;
@@ -999,6 +1175,64 @@ mod tests {
         assert_eq!(report.confirmed_send, probe.send);
     }
 
+    #[test]
+    fn a_small_send_grant_names_the_limit_to_raise() {
+        let want = server_send_buffer_bytes(40);
+        let low = SocketReport {
+            send_buffer_requested: want,
+            send_buffer_bytes: 425_984,
+            ..SocketReport::default()
+        };
+        let text = low.send_buffer_warning().expect("a warning");
+        assert!(
+            text.contains("425984") && text.contains("net.core.wmem_max=5242880"),
+            "{text}"
+        );
+        let enough = SocketReport {
+            send_buffer_bytes: want / 2,
+            ..low
+        };
+        assert_eq!(enough.send_buffer_warning(), None);
+    }
+
+    #[test]
+    fn the_server_buffer_follows_the_peer_count_between_its_bounds() {
+        assert_eq!(server_send_buffer_bytes(0), SERVER_SEND_BUFFER_MIN_BYTES);
+        assert_eq!(server_send_buffer_bytes(16), SERVER_SEND_BUFFER_MIN_BYTES);
+        assert_eq!(
+            server_send_buffer_bytes(17),
+            17 * SERVER_SEND_BUFFER_PER_PEER_BYTES
+        );
+        assert_eq!(server_send_buffer_bytes(64), SERVER_SEND_BUFFER_MAX_BYTES);
+        assert_eq!(server_send_buffer_bytes(usize::MAX), SERVER_SEND_BUFFER_MAX_BYTES);
+        const { assert!(SERVER_SEND_BUFFER_MAX_BYTES <= MAX_SOCKET_BUFFER_BYTES) };
+    }
+
+    /// A server's request goes up once and is read back; a smaller one later changes nothing.
+    #[test]
+    fn raising_the_send_buffer_reports_the_new_request_and_never_shrinks() {
+        let mut transport = UdpTransport::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let before = transport.buffer_report();
+        let want = server_send_buffer_bytes(40);
+        let raised = transport.raise_send_buffer(want).expect("a UDP socket reports");
+        assert_eq!(raised.send_buffer_requested, want);
+        assert_eq!(raised.recv_buffer_requested, before.requested_recv);
+        assert!(raised.send_buffer_bytes >= before.confirmed_send, "{raised:?}");
+        let probe = kernel_probe::read(transport.socket()).expect("independent getsockopt");
+        assert_eq!(raised.send_buffer_bytes, probe.send);
+        assert_eq!(
+            raised.undersized,
+            raised.recv_buffer_bytes < raised.recv_buffer_requested / 2
+                || raised.send_buffer_bytes < want / 2
+        );
+        let mut boxed: Box<dyn DatagramSocket + Send> = Box::new(transport);
+        assert_eq!(
+            boxed.raise_send_buffer(1),
+            Some(raised),
+            "through a box, and no shrink"
+        );
+    }
+
     /// Direct `getsockopt`. Not the production helper in `socket_opts`.
     #[cfg(unix)]
     #[allow(unsafe_code)]
@@ -1012,14 +1246,13 @@ mod tests {
         const OPT_LEN: libc::socklen_t = 4;
 
         /// What the don't-fragment option reads when it is on: `IP_PMTUDISC_PROBE` on Linux and
-        /// Android, 1 for Apple's `IP_DONTFRAG`.
+        /// Android, 1 for the `IP_DONTFRAG` of FreeBSD and Apple.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         pub(super) const DONT_FRAGMENT_ON: usize = libc::IP_PMTUDISC_PROBE as usize;
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_os = "freebsd", target_os = "macos", target_os = "ios"))]
         pub(super) const DONT_FRAGMENT_ON: usize = 1;
 
         /// The family's don't-fragment option as the kernel holds it.
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         pub(super) fn dont_fragment(socket: &UdpSocket) -> io::Result<usize> {
             let v6 = socket.local_addr()?.is_ipv6();
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1028,12 +1261,11 @@ mod tests {
             } else {
                 (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
             };
-            // `netinet/in.h` IP_DONTFRAG 28, `netinet6/in6.h` IPV6_DONTFRAG 62.
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_os = "freebsd", target_os = "macos", target_os = "ios"))]
             let (level, name) = if v6 {
-                (libc::IPPROTO_IPV6, 62)
+                (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)
             } else {
-                (libc::IPPROTO_IP, 28)
+                (libc::IPPROTO_IP, libc::IP_DONTFRAG)
             };
             get(socket, level, name)
         }

@@ -200,6 +200,9 @@ pub enum ForwardReason {
     GraphMaterial,
     /// Its material has a thin film (the `THIN_FILM` forward variant, ADR-1977).
     ThinFilm,
+    /// Its material binds a weathering mask or a bent-normal map (the `WEATHERING` forward variant,
+    /// ADR-16670).
+    Weathering,
     /// The payload did not load ([`MeshletAssets::errors`] has the code).
     LoadError,
     /// The payload was cooked for other mesh data (vertex or index count differs).
@@ -211,12 +214,13 @@ pub enum ForwardReason {
 
 impl ForwardReason {
     /// Every reason, in report order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Skinned,
         Self::Morphing,
         Self::Translucent,
         Self::GraphMaterial,
         Self::ThinFilm,
+        Self::Weathering,
         Self::LoadError,
         Self::Mismatch,
         Self::SwayGraphSurface,
@@ -231,6 +235,7 @@ impl ForwardReason {
             Self::Translucent => "translucent",
             Self::GraphMaterial => "graph_material",
             Self::ThinFilm => "thin_film",
+            Self::Weathering => "weathering",
             Self::LoadError => "load_error",
             Self::Mismatch => "meshlets_mismatch",
             Self::SwayGraphSurface => "sway_graph_surface",
@@ -677,6 +682,8 @@ fn ineligible(renderer: &MeshRenderer, skinned: bool, morphing: bool) -> Option<
         Some(reason)
     } else if material.thin_film.is_on() {
         Some(ForwardReason::ThinFilm)
+    } else if material.has_weathering() {
+        Some(ForwardReason::Weathering)
     } else {
         None
     }
@@ -1365,6 +1372,9 @@ mod tests {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         };
         for p in positions {
             for c in p {

@@ -19,7 +19,7 @@ use regia_core::math::{Mat4, Vec3};
 use regia_physics::cloth::ClothError;
 use regia_physics::cloth::asset::{
     COOKED_CLOTH_TYPE_PATH, COOKED_SOFT_TYPE_PATH, ClothAsset, ClothSource, MeshRef, RenderMeshInput,
-    SimMeshInput, SoftAsset, SoftModelSource, SoftSource,
+    RenderMeshRef, SimMeshInput, SoftAsset, SoftModelSource, SoftSource,
 };
 
 use crate::tet_gen::{TetGenReport, generate_tets};
@@ -68,14 +68,14 @@ impl ClothCookError {
     }
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, ClothCookError> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>, ClothCookError> {
     std::fs::read(path).map_err(|source| ClothCookError::Io {
         path: path.to_path_buf(),
         source,
     })
 }
 
-fn gltf_err(path: &Path, reason: impl Into<String>) -> ClothCookError {
+pub(crate) fn gltf_err(path: &Path, reason: impl Into<String>) -> ClothCookError {
     ClothCookError::Gltf {
         path: path.to_path_buf(),
         reason: reason.into(),
@@ -88,9 +88,10 @@ struct NodeMesh {
     primitives: Vec<SimMeshInput>,
 }
 
-/// Loads node `node` of the glTF at `path` (world transform applied unless skinned). Its buffer and
+/// Loads node `node` of the glTF at `path` (world transform applied unless skinned) with the texture
+/// coordinates of set `uv_set`. Its buffer and
 /// image URIs must stay under `bound` (the cloth source's [`SourceBound`]).
-fn load_node(path: &Path, node: &str, bound: &Path) -> Result<NodeMesh, ClothCookError> {
+fn load_node(path: &Path, node: &str, uv_set: u32, bound: &Path) -> Result<NodeMesh, ClothCookError> {
     let bytes = read(path)?;
     // The checked parse: `from_slice` panics on out-of-range accessor and channel indices.
     // Without the forest check: the cloth walk visits each node once, so its answer for a looping
@@ -157,7 +158,7 @@ fn load_node(path: &Path, node: &str, bound: &Path) -> Result<NodeMesh, ClothCoo
         }
         let triangles = indices.as_chunks::<3>().0.to_vec();
         let uvs: Vec<[f32; 2]> = reader
-            .read_tex_coords(0)
+            .read_tex_coords(uv_set)
             .map(|t| t.into_f32().collect())
             .unwrap_or_default();
         // A UV list that does not match the positions is dropped (like joints and weights).
@@ -236,15 +237,15 @@ fn welded(mesh: NodeMesh) -> SimMeshInput {
 /// it, or, for a source cooked outside any project, its own folder (ADR-4922). The
 /// glTF files it names and every buffer and image those name are confined to the bound, through
 /// symlinks too.
-struct SourceBound {
+pub(crate) struct SourceBound {
     /// The source's folder (references are relative to it).
-    base: PathBuf,
+    pub(crate) base: PathBuf,
     /// What every resolved reference must stay under.
-    bound: PathBuf,
+    pub(crate) bound: PathBuf,
 }
 
 impl SourceBound {
-    fn of(source_path: &Path) -> Result<Self, ClothCookError> {
+    pub(crate) fn of(source_path: &Path) -> Result<Self, ClothCookError> {
         let base = source_path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let bound = crate::cook::reference_bound(&base).ok_or_else(|| ClothCookError::Io {
             path: source_path.to_path_buf(),
@@ -258,17 +259,43 @@ impl SourceBound {
 
     /// The glTF a mesh reference names: `\\` is a separator on every host and the path stays
     /// inside the bound, like every other importer's references.
-    fn mesh_path(&self, source: &str) -> Result<PathBuf, ClothCookError> {
+    pub(crate) fn mesh_path(&self, source: &str) -> Result<PathBuf, ClothCookError> {
         crate::cook::join_bounded(&self.base, source, Some(&self.bound))
             .map_err(|e| gltf_err(&self.base.join(source), e))
     }
 
     fn sim_mesh(&self, mesh: &MeshRef) -> Result<SimMeshInput, ClothCookError> {
+        self.sim_mesh_uv(mesh, 0)
+    }
+
+    /// The welded mesh a reference names, with the texture coordinates of set `uv_set`.
+    pub(crate) fn sim_mesh_uv(&self, mesh: &MeshRef, uv_set: u32) -> Result<SimMeshInput, ClothCookError> {
         Ok(welded(load_node(
             &self.mesh_path(&mesh.source)?,
             &mesh.node,
+            uv_set,
             &self.bound,
         )?))
+    }
+
+    /// The visible section a reference names.
+    pub(crate) fn render_mesh(&self, mesh: &RenderMeshRef) -> Result<RenderMeshInput, ClothCookError> {
+        let path = self.mesh_path(&mesh.source)?;
+        let prim = load_node(&path, &mesh.node, 0, &self.bound)?
+            .primitives
+            .into_iter()
+            .nth(mesh.section as usize)
+            .ok_or_else(|| {
+                gltf_err(
+                    &path,
+                    format!("node {:?} has no primitive {}", mesh.node, mesh.section),
+                )
+            })?;
+        Ok(RenderMeshInput {
+            positions: prim.positions,
+            uvs: prim.uvs,
+            triangles: prim.triangles,
+        })
     }
 }
 
@@ -284,25 +311,11 @@ pub fn cook_cloth(source_path: &Path) -> Result<ClothAsset, ClothCookError> {
     let source = ClothSource::from_ron_str(&text)?;
     let refs = SourceBound::of(source_path)?;
     let lod0 = refs.sim_mesh(&source.sim_mesh)?;
-    let render = match &source.render_mesh {
-        Some(r) => {
-            let path = refs.mesh_path(&r.source)?;
-            let node = load_node(&path, &r.node, &refs.bound)?;
-            let prim = node
-                .primitives
-                .into_iter()
-                .nth(r.section as usize)
-                .ok_or_else(|| {
-                    gltf_err(&path, format!("node {:?} has no primitive {}", r.node, r.section))
-                })?;
-            Some(RenderMeshInput {
-                positions: prim.positions,
-                uvs: prim.uvs,
-                triangles: prim.triangles,
-            })
-        }
-        None => None,
-    };
+    let render = source
+        .render_mesh
+        .as_ref()
+        .map(|r| refs.render_mesh(r))
+        .transpose()?;
     let lods = source
         .lods
         .iter()
@@ -392,7 +405,7 @@ mod tests {
                "nodes":[{"name":"a","children":[1,1]},{"name":"b","children":[0,1]}]}"#,
         )
         .expect("gltf");
-        let err = load_node(&path, "a", &dir).err().expect("a has no mesh");
+        let err = load_node(&path, "a", 0, &dir).err().expect("a has no mesh");
         assert!(err.to_string().contains("has no mesh"), "{err}");
     }
 
@@ -517,7 +530,7 @@ mod tests {
         let dir = regia_test_utils::unique_temp_dir("cloth_cook_uv");
         let path = dir.join("uv.glb");
         std::fs::write(&path, uv_glb(uvs)).expect("write glb");
-        let mesh = load_node(&path, "Sim", &dir).expect("loads");
+        let mesh = load_node(&path, "Sim", 0, &dir).expect("loads");
         welded(mesh)
     }
 

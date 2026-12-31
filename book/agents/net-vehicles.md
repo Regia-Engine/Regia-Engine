@@ -144,8 +144,8 @@ Saved vehicles now write `.vehicle-snapshot.ron` v2 (ADR-4590), preserving tire 
 camber state. V1 saves read with that state zeroed; `regia upgrade-project --write` upgrades
 them and keeps the original backup. Unsupported versions retain `vehicle_snapshot_unsupported_version`.
 
-`net.vehicles` includes `backend`: `"rapier"` or `"phys_v2"`, the physics backend this build steps
-with (ADR-15624). A process with no `PhysicsWorld` reports `"rapier"`.
+`net.vehicles` includes `backend`: always `"phys_v2"`, the physics backend this build steps with
+(ADR-15624, ADR-15726). A process with no `PhysicsWorld` reports `"phys_v2"`.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

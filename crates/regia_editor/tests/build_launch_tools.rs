@@ -65,7 +65,8 @@ fn launch_profiles_round_trip_through_dispatcher_and_project_file() {
     let profile = json!({
         "name": "Desktop review", "target": "standalone", "build_profile": "dev",
         "cook": "incremental", "package": false, "device": null,
-        "start_level": "levels/review.level.ron", "extra_arguments": ["--review", "two words"]
+        "start_level": "levels/review.level.ron", "extra_arguments": ["--review", "two words"],
+        "program": null, "working_directory": null, "environment": []
     });
     let saved = client.call("editor.launch_profiles", json!({"op":"save", "profile":profile}));
     assert!(saved.is_ok(), "save a named launch profile: {saved:?}");
@@ -73,7 +74,7 @@ fn launch_profiles_round_trip_through_dispatcher_and_project_file() {
     let listed = reopened
         .call("editor.launch_profiles", json!({"op":"list"}))
         .expect("list");
-    assert_eq!(listed["format_version"], 1);
+    assert_eq!(listed["format_version"], 2);
     assert_eq!(listed["profiles"], json!([profile]));
     reopened
         .call(
@@ -285,7 +286,7 @@ fn launch_profiles_reject_future_data_without_rewriting_it() {
     let root = regia_test_utils::unique_temp_dir("launch-profiles-future");
     std::fs::create_dir_all(root.join("config")).expect("config");
     let path = root.join("config/launch_profiles.ron");
-    let future = "(format_version:2,profiles:[])";
+    let future = "(format_version:3,profiles:[])";
     regia_test_utils::write_atomic(&path, future.as_bytes()).expect("future file");
     let mut client = Client::new(&root);
     let error = client

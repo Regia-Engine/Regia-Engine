@@ -30,6 +30,10 @@ pub const LOS_STEP_M: f32 = 4.0;
 /// the clearance of [`SampledLos::compat_fixture`].
 pub const LOS_CLEARANCE_M: f32 = 2.0;
 
+/// Most steps [`SampledLos::clear_over`] cuts a line into, 2^20 (4194 km at [`LOS_STEP_M`]): the walk is
+/// linear in the length of the line, and a finite position may be any number of metres away.
+const MAX_LOS_STEPS: u32 = 1 << 20;
+
 /// A sampled line of sight against the ground: the line is cut into equal steps no longer than `step_m` in
 /// plan, and an inner sample is blocked when the ground there is more than `clearance_m` over the line.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +63,8 @@ impl SampledLos {
     /// step_m)`, `inv = 1 / steps`; for `i` in `1..steps`, `f = i * inv`, `x = from.x + dx * f`, `z = from.z
     /// + dz * f`, `line_y = from.y + (to.y - from.y) * f`, blocked when `ground > line_y + clearance_m`.
     /// No allocation; `steps - 1` ground reads.
+    ///
+    /// A line of more than 2^20 steps is not clear, and is answered without a read.
     pub fn clear_over(
         &self,
         ground: impl Fn(f32, f32, f32) -> Option<f32>,
@@ -71,7 +77,11 @@ impl SampledLos {
         if dist <= self.step_m {
             return true;
         }
-        let steps = (dist / self.step_m).ceil() as usize;
+        let steps = (dist / self.step_m).ceil();
+        if steps > MAX_LOS_STEPS as f32 {
+            return false;
+        }
+        let steps = steps as usize;
         let inv = 1.0 / steps as f32;
         for i in 1..steps {
             let f = i as f32 * inv;
@@ -249,5 +259,25 @@ mod tests {
         // Touching the face from one side does not cross it.
         assert!(m.clear([50.0, 1.0, 0.0], [50.0, 1.0, 10.0]));
         assert!(!m.closed().clear([0.0, 1.0, 0.0], [0.0, 1.0, 20.0]));
+    }
+
+    /// A line that would need more samples than the limit is not clear, and answers without
+    /// walking it: a sim position far outside any map must not hold up the tick.
+    #[test]
+    fn a_line_past_the_sample_limit_is_blocked_at_once() {
+        let reads = std::cell::Cell::new(0_u32);
+        let ground = |_: f32, _: f32| {
+            reads.set(reads.get() + 1);
+            assert!(reads.get() <= MAX_LOS_STEPS, "the line is walked past the limit");
+            0.0
+        };
+        let from = [0.0, 10.0, 0.0];
+        for far in [1.0e12, 1.0e20, f32::MAX, f32::INFINITY] {
+            assert!(!heightfield_los_clear(ground, from, [far, 10.0, 0.0]), "{far}");
+        }
+        assert_eq!(reads.get(), 0);
+        // 100 km at the default 4 m step is a line like any other.
+        assert!(heightfield_los_clear(ground, from, [1.0e5, 10.0, 0.0]));
+        assert_eq!(reads.get(), 24_999);
     }
 }

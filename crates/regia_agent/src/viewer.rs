@@ -614,13 +614,10 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
+    let written = crate::confined_fs::create_new(&tmp)
         .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
     written
-        .and_then(|()| std::fs::rename(&tmp, path))
+        .and_then(|()| crate::confined_fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })

@@ -144,7 +144,7 @@ impl ProjectilePool {
     pub fn iter(&self) -> impl Iterator<Item = (u16, &PoolEntry)> + '_ {
         self.slots
             .iter()
-            .zip(1_u16..)
+            .zip(1..=u16::MAX)
             .filter_map(|(entry, slot)| entry.as_ref().map(|e| (slot, e)))
     }
 
@@ -160,7 +160,7 @@ impl ProjectilePool {
         impacts: &mut Vec<Impact>,
     ) {
         let start = impacts.len();
-        for (slot, entry) in (1_u16..).zip(self.slots.iter_mut()) {
+        for (slot, entry) in (1..=u16::MAX).zip(self.slots.iter_mut()) {
             let Some(live) = entry.as_mut() else { continue };
             let impact = step(&live.params, world, wind, &mut live.state, dt, hits);
             let alive = live.state.alive;
@@ -195,7 +195,7 @@ impl ProjectilePool {
     ) {
         let ArmoredOutput { impacts, events } = out;
         let start = impacts.len();
-        for (slot, entry) in (1_u16..).zip(self.slots.iter_mut()) {
+        for (slot, entry) in (1..=u16::MAX).zip(self.slots.iter_mut()) {
             let Some(live) = entry.as_mut() else { continue };
             let rules = rules_of(slot, &live.params);
             let (impact, event) = step_inner(

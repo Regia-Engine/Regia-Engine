@@ -9,7 +9,7 @@ Every save file is a binary blob with this structure (little-endian):
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 4 | Magic bytes `b"FRTS"` (`0x46 0x52 0x54 0x53`) |
-| 4 | 4 | Format version (`u32` LE), current = 2: the version the payload is in (`SaveFileRaw.version`; `save_raw` of an older payload writes that older version, so its migrations run on load; a newer one is refused) |
+| 4 | 4 | Format version (`u32` LE), current = 3: the version the payload is in (`SaveFileRaw.version`; `save_raw` of an older payload writes that older version, so its migrations run on load; a newer one is refused) |
 | 8 | N | Postcard-encoded [`SaveFileRaw`] payload (variable length) |
 | 8+N | 4 | CRC-32 (IEEE 802.3) of bytes [8..8+N) |
 
@@ -30,10 +30,11 @@ struct SaveFileRaw {
     entities: Vec<SavedEntity>,
     resources: Vec<SavedResource>,
     entity_ids: Vec<SaveEntityId>, // format 2 (ADR-3239); absent in format 1 payloads
+    next_runtime_id: u32,          // format 3 (ADR-16582); absent in format 1 and 2 payloads
 }
 
 enum SaveEntityId {            // postcard: variant index, then the fields
-    Runtime(u32),              // 0: a runtime-spawned saved entity (ordinal among them)
+    Runtime(u32),              // 0: a runtime-spawned saved entity (stable monotonic RuntimeSaveId)
     Level { guid: u128, level: u128 }, // 1: EntityGuid + LevelMember level (0 without one)
     Lost,                      // 2: a reference format 1 could not keep
 }
@@ -80,12 +81,18 @@ stored as one more `SavedResource`: `type_path` is the section's key and `data` 
 above does not change, so the format stays at version 1, and an engine without the section warns and skips the entry.
 Lua mod state is the section `regia_script_lua::LuaState` (format `luastate`, `docs/specs/84-lua-mods.md` § 11).
 
-### Entity references (format 2, ADR-3239)
+### Entity references and stable runtime parents (format 2, ADR-3239; format 3, ADR-16582)
+
+A repeated runtime ID makes the attachment target ambiguous. The loader rejects it with
+`save_entity_ids_invalid` before detaching any children.
 
 A saved entity's **save id** is its position in `entities`. `entity_ids` holds one entry per saved entity in the same
 order, then one per *external* entity (a level entity a saved component points at without being saved), sorted by
 `(level, guid)`. Saved entities are ordered too: those with an `EntityGuid` by `(level, guid)`, then runtime entities by
-entity index and generation, so two saves of one world are byte-identical apart from `timestamp_secs`.
+their stable monotonic `RuntimeSaveId` (and entity index/generation tie-break), so two saves of one world are
+byte-identical apart from `timestamp_secs`. `next_runtime_id` (format 3, ADR-16582) persists the world's `RuntimeSaveIds`
+high-water mark so despawned runtime parent IDs are never reused across saves or restarts, allowing non-`Saveable`
+attachments of runtime-spawned `Saveable` parents to re-attach cleanly on load.
 
 Inside a component payload, every `Entity` (in a field, `Option`, enum, list, array or map value) is written as the
 entity whose index is the target's save id and whose generation is 1; `Entity::PLACEHOLDER` means "no entity". Only
@@ -93,11 +100,14 @@ types that register `ReflectMapEntities` (and bevy's `ChildOf`) are written with
 
 On load every reference must name an entry of the table (else `SaveError::Corrupt`, `save_entity_ref_out_of_range`);
 the table must not be shorter than `entities` unless it is empty, and externals must not be `Runtime`
-(`save_entity_ids_invalid`). All saved entities are spawned before any reference is remapped; externals resolve by
-guid and level against the live world. Full rules: `docs/specs/91-character-save-templates.md` § 10.
+(`save_entity_ids_invalid`); saved `ChildOf` links must be acyclic (`save_entity_hierarchy_cycle`, refused before the
+world changes). All saved entities are spawned before any reference is remapped; externals resolve by guid and level
+against the live world. Full rules: `docs/specs/91-character-save-templates.md` § 10.
 
 An **empty** `entity_ids` means the references were never converted (a format 1 payload, or one `regia upgrade-project`
-rewrote): the loader converts them with the app's type registry, every non-placeholder `Entity` becoming `Lost`.
+rewrote): the loader converts them with the app's type registry, every non-placeholder `Entity` becoming `Lost`. Format 2
+payloads lack `next_runtime_id`; the loader and `regia upgrade-project` infer it as one past the largest `Runtime(n)` id
+in `entity_ids` (or `0` when none is present).
 
 ## Atomic writes
 
@@ -122,13 +132,15 @@ plain file. No partial `.save` file is ever observed.
 3. Read format version from bytes [4..8).
 4. Read stored CRC from the last 4 bytes; compute CRC over bytes [8..len−4).
 5. Reject on CRC mismatch.
-6. Deserialise the payload with [`postcard::from_bytes`]: format 1 with the format 1 layout (no `entity_ids`), later
+6. Deserialise the payload with [`postcard::from_bytes`]: format 1 with the format 1 layout (no `entity_ids` or
+   `next_runtime_id`), format 2 with the format 2 layout (no `next_runtime_id`, inferred from `entity_ids`), and later
    versions with the current one.
 7. If `file_version < SAVE_FORMAT_VERSION`, run every registered [`SaveMigrations`] hook from
    `file_version` up to (but not including) the current version, in order. Each hook mutates
    the [`SaveFileRaw`] in place and bumps `raw.version`. Every step must have a hook, except the steps the engine
-   handles itself (1 → 2, the entity id table): a missing one fails the load with `SaveError::Deserialize` before
-   anything is applied. Then a payload with an empty `entity_ids` has its references converted (above).
+   handles itself (1 → 2 entity id table, 2 → 3 `next_runtime_id`): a missing one fails the load with
+   `SaveError::Deserialize` before anything is applied. Then a payload with an empty `entity_ids` has its references
+   converted (above).
 8. Decode every component and resource payload. One that does not decode fails the load with
    `SaveError::Deserialize`, and the live world is left as it was; every entity reference is checked against the
    table; only then are the current saveable entities despawned, the saved ones spawned, the references remapped
@@ -187,14 +199,15 @@ settings and rebind files (ADR-14445).
   can read the *pre-migration* version and adjust the data accordingly.
 - `SaveFileRaw` is `#[non_exhaustive]` so new fields can be added without breaking host code. postcard is
   positional, so a new field still needs a format version and a reader for the older layout (format 2's
-  `entity_ids` is read only from version 2 payloads).
+  `entity_ids` is read from version 2 and later payloads).
 
 ## Version history
 
 | Version | Change |
 |---|---|
 | 1 | Initial layout. `Entity` fields inside components were raw entity bits. |
-| 2 | Adds `entity_ids` (stable save ids) and writes `Entity` fields as save ids (ADR-3239). v1 loads through the built-in converter; `regia upgrade-project` rewrites v1 files as v2 with an empty table. |
+| 2 | Adds `entity_ids` (stable save ids) and writes `Entity` fields as save ids (ADR-3239). v1 loads through the built-in converter; `regia upgrade-project` rewrites v1 files as current with an empty table. |
+| 3 | Adds `next_runtime_id` and assigns stable monotonic `RuntimeSaveId`s to runtime-spawned `Saveable` entities so non-`Saveable` attachments re-attach across load, plus atomic `ChildOf` cycle refusal (`save_entity_hierarchy_cycle`, ADR-16582). v1 and v2 load through the built-in steps; `regia upgrade-project` rewrites them to v3. |
 
 ## Slot naming
 

@@ -34,6 +34,7 @@ struct Targets {
     weights: wgpu::TextureView,
 }
 
+#[derive(Clone)]
 struct Base {
     bgl: wgpu::BindGroupLayout,
     edge: wgpu::RenderPipeline,
@@ -61,6 +62,50 @@ impl SmaaPass {
         if self.base.is_none() {
             self.base = other.base.take();
         }
+    }
+
+    /// The pipelines and tables exist.
+    pub(crate) fn has_base(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// Takes the pipelines, layout, sampler and tables of `shared` (the renderer's
+    /// `PostShared`) when this pass has none, with a metrics uniform of its own: the uniform
+    /// holds this pass's target size, and another view's chain writes its own size in the same
+    /// frame.
+    pub(crate) fn seed_base(&mut self, device: &wgpu::Device, shared: &SmaaPass) {
+        if self.base.is_some() {
+            return;
+        }
+        let Some(base) = shared.base.as_ref() else {
+            return;
+        };
+        let device = &crate::device::TrackedDevice::observe(device);
+        self.base = Some(Base {
+            uniform: metrics_uniform(device),
+            ..base.clone()
+        });
+    }
+
+    /// Gives `shared` a copy of this pass's pipelines and tables when it has none.
+    pub(crate) fn share_base(&mut self, from: &SmaaPass) {
+        if self.base.is_none() {
+            self.base = from.base.clone();
+        }
+    }
+
+    /// Builds the pipelines and uploads the tables now (first call only), without sizing the
+    /// targets: a warm that did not draw SMAA (`PostChain::prewarm_variants`).
+    pub(crate) fn prepare_base(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut crate::staging::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(), RenderError> {
+        if self.base.is_none() {
+            self.base = Some(build_base(device, belt, encoder)?);
+        }
+        Ok(())
     }
 
     /// Builds the pipelines and uploads the tables (first call only) and sizes the targets.
@@ -299,12 +344,7 @@ fn build_base(
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
-    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("smaa metrics"),
-        size: 16,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let uniform = metrics_uniform(device);
     let area = upload_lut(
         device,
         belt,
@@ -334,6 +374,16 @@ fn build_base(
         uniform,
         area,
         search,
+    })
+}
+
+/// The 16-byte metrics uniform (`1/w, 1/h, w, h` of the targets).
+fn metrics_uniform(device: &crate::device::TrackedDevice) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("smaa metrics"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     })
 }
 

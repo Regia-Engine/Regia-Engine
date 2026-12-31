@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! cargo xtask release-notes --from v0.2.13 --to HEAD [--tag v0.2.14] [--out FILE] [--include-modified]
+//! cargo xtask release-notes --from LAST_TAG --to HEAD --snapshot 2026.12.24
 //! cargo xtask release-notes --from v0.2.13 --to HEAD --tag v0.2.14 --archive
 //! cargo xtask release-notes --check [--write-baseline]
 //! ```
@@ -24,6 +25,10 @@
 //!   **Known issues** that only say there is nothing to report (a closed vocabulary such as `No API changes.`) are
 //!   collapsed into one `<!-- none: … -->` comment per section. The output has no timestamps and is the same for
 //!   the same input.
+//! - **`--snapshot YYYY.MM.DD`** builds the note of a weekly release: it goes by its snapshot tag, always has the
+//!   sections *Theme types*, *Formats* and *Agent protocol and tool wire*, each filled from the diff between the
+//!   two revisions or with a sentence that nothing changed, and has a *Slipped* section to fill in
+//!   ([`crate::weekly_release`], which also checks the final note; ADR-16634).
 //! - **Counts.** The note's item count is computed from the text it wrote (the `src` and `none` comments) and
 //!   compared with the items parsed from the fragments; every Upgrade and Known issues item must also appear
 //!   verbatim in the note. A mismatch prints an error and fails the command.
@@ -36,7 +41,7 @@
 //!   fragment in is the one adding its file name with the fewest fragment additions ([`attribute_snapshots`],
 //!   ADR-12355). The rule needs the full history: without git, in a shallow clone or on a squashed history the
 //!   check fails, unless `--no-snapshot-rule` turns the rule off, which the summary line then says.
-//! - **`--archive`** (with `--tag`) moves the selected fragments from the working tree into
+//! - **`--archive`** (with `--tag` or `--snapshot`) moves the selected fragments from the working tree into
 //!   `docs/releases/fragments/<tag>/`. It runs once per release; `adr-index` reads that folder.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +52,8 @@ use anyhow::{Context, Result, bail};
 use clap::Args as ClapArgs;
 
 use crate::adr_index::{RELEASES, release_version};
+use crate::weekly_release::{Evidence, REVIEW_MARK, SECTIONS, SnapshotDate, no_change, version_at};
+use regia_core::engine_version::note_version_line;
 
 /// Baseline of known lint findings in old fragments, relative to the workspace root.
 pub const BASELINE: &str = "xtask/release-notes-baseline.txt";
@@ -133,6 +140,10 @@ pub struct Args {
     /// Tag the note is for, such as `v0.2.14`. Names the title and the `--archive` folder.
     #[arg(long)]
     pub tag: Option<String>,
+    /// Build a weekly release's note: its snapshot tag, `YYYY.MM.DD`. Without `--tag` it also names the title and
+    /// the `--archive` folder.
+    #[arg(long)]
+    pub snapshot: Option<String>,
     /// Write the note to this file instead of standard output.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -149,7 +160,7 @@ pub struct Args {
     /// tree with no git history, a shallow clone or a squashed history fails the check.
     #[arg(long)]
     pub no_snapshot_rule: bool,
-    /// Move the selected fragments into `docs/releases/fragments/<tag>/` (needs `--tag`).
+    /// Move the selected fragments into `docs/releases/fragments/<tag>/` (needs `--tag` or `--snapshot`).
     #[arg(long)]
     pub archive: bool,
 }
@@ -297,6 +308,12 @@ pub enum Kind {
     Changed,
     /// `## Fixed`
     Fixed,
+    /// `## Theme types`, a fixed section of a weekly note.
+    ThemeTypes,
+    /// `## Formats`, a fixed section of a weekly note.
+    Formats,
+    /// `## Agent protocol and tool wire`, a fixed section of a weekly note.
+    Wire,
     /// `## Upgrade`
     Upgrade,
     /// `## Known issues`
@@ -318,16 +335,27 @@ impl Kind {
             Kind::Upgrade
         } else if l.starts_with("known issue") {
             Kind::Known
+        } else if l == "theme types" {
+            Kind::ThemeTypes
+        } else if l == "formats" {
+            Kind::Formats
+        } else if l == "agent protocol and tool wire" {
+            Kind::Wire
         } else {
             Kind::Other(h.trim().to_string())
         }
     }
 
-    fn title(&self) -> String {
+    /// The heading text a note prints.
+    #[must_use]
+    pub fn title(&self) -> String {
         match self {
             Kind::New => "New".into(),
             Kind::Changed => "Changed".into(),
             Kind::Fixed => "Fixed".into(),
+            Kind::ThemeTypes => "Theme types".into(),
+            Kind::Formats => "Formats".into(),
+            Kind::Wire => "Agent protocol and tool wire".into(),
             Kind::Upgrade => "Upgrade".into(),
             Kind::Known => "Known issues".into(),
             Kind::Other(s) => s.clone(),
@@ -623,6 +651,23 @@ pub fn is_empty_claim(text: &str) -> bool {
     words.all(|w| NOTHING_WORDS.contains(&w))
 }
 
+/// Whether an item of `kind` only says there is nothing to report. The weekly sections may also name their own
+/// subject (`No format changes.`); New, Changed and Fixed items always count as items.
+fn says_nothing(kind: &Kind, text: &str) -> bool {
+    match kind {
+        Kind::Upgrade | Kind::Known => is_empty_claim(text),
+        Kind::ThemeTypes | Kind::Formats | Kind::Wire => {
+            const SUBJECT: [&str; 6] = ["theme", "type", "types", "format", "wire", "tool"];
+            let rest: Vec<&str> = text
+                .split_whitespace()
+                .filter(|w| !SUBJECT.contains(&w.to_ascii_lowercase().as_str()))
+                .collect();
+            is_empty_claim(&rest.join(" "))
+        }
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The note
 // ---------------------------------------------------------------------------------------------------------------
@@ -649,6 +694,19 @@ pub struct NoteInfo {
     pub to: String,
     /// The tag, when known.
     pub tag: Option<String>,
+    /// Set for the note of a weekly release.
+    pub weekly: Option<Weekly>,
+}
+
+/// What a weekly note adds to the fragments.
+#[derive(Debug, Default, Clone)]
+pub struct Weekly {
+    /// The snapshot tag, `YYYY.MM.DD`.
+    pub snapshot: String,
+    /// The engine version the weekly reports.
+    pub version: String,
+    /// The changes the diff shows, for the three fixed sections.
+    pub evidence: Evidence,
 }
 
 struct Merged {
@@ -671,7 +729,7 @@ pub fn build_note(fragments: &[Fragment], info: &NoteInfo) -> Note {
         for (kind, entries) in &f.sections {
             for e in entries {
                 expected += 1;
-                if matches!(kind, Kind::Upgrade | Kind::Known) && is_empty_claim(&e.text) {
+                if says_nothing(kind, &e.text) {
                     let names = nothing.entry(kind.clone()).or_default();
                     if !names.contains(&f.name) {
                         names.push(f.name.clone());
@@ -697,7 +755,8 @@ pub fn build_note(fragments: &[Fragment], info: &NoteInfo) -> Note {
         }
     }
 
-    let tag = info.tag.clone().unwrap_or_else(|| "(untagged)".into());
+    let snapshot = info.weekly.as_ref().map(|w| w.snapshot.as_str());
+    let tag = info.tag.as_deref().or(snapshot).unwrap_or("(untagged)");
     let mut out = String::new();
     out.push_str(&format!("# Regia Engine {tag} (draft)\n\n"));
     out.push_str(&format!(
@@ -714,6 +773,13 @@ pub fn build_note(fragments: &[Fragment], info: &NoteInfo) -> Note {
     if !info.from.is_empty() {
         out.push_str(&format!("Builds on {}.\n\n", info.from));
     }
+    if let Some(weekly) = &info.weekly {
+        out.push_str(&format!(
+            "Snapshot tag: `{}`. An app that builds against the engine can pin it.\n\n{}\n\n",
+            weekly.snapshot,
+            note_version_line(&weekly.version)
+        ));
+    }
     out.push_str("The fragments: ");
     out.push_str(
         &frags
@@ -726,12 +792,26 @@ pub fn build_note(fragments: &[Fragment], info: &NoteInfo) -> Note {
 
     let mut kinds: BTreeSet<Kind> = by_kind.keys().cloned().collect();
     kinds.extend(nothing.keys().cloned());
+    if info.weekly.is_some() {
+        kinds.extend(SECTIONS.iter().map(|(kind, _)| kind.clone()));
+    }
     for kind in kinds {
         let heading = match &kind {
             Kind::Upgrade => format!("Upgrade: host changes since {}", info.from),
             k => k.title(),
         };
         out.push_str(&format!("\n## {heading}\n"));
+        if let Some(weekly) = &info.weekly
+            && SECTIONS.iter().any(|(k, _)| *k == kind)
+        {
+            let changes = weekly.evidence.of(&kind);
+            if !changes.is_empty() {
+                let lines: Vec<&str> = changes.iter().map(|c| c.text.as_str()).collect();
+                out.push_str(&format!("\n{}\n", lines.join("\n")));
+            } else if !by_kind.contains_key(&kind) {
+                out.push_str(&format!("\n{}\n", no_change(&kind, &info.from)));
+            }
+        }
         if let Some(areas) = by_kind.get(&kind) {
             let mut keys: Vec<&String> = areas.keys().collect();
             keys.sort_by_key(|k| (k.as_str() != "general", k.to_string()));
@@ -747,6 +827,13 @@ pub fn build_note(fragments: &[Fragment], info: &NoteInfo) -> Note {
         if let Some(names) = nothing.get(&kind) {
             out.push_str(&format!("\n<!-- none: {} -->\n", names.join(", ")));
         }
+    }
+
+    if info.weekly.is_some() {
+        out.push_str(&format!(
+            "\n## Slipped\n\n{REVIEW_MARK} list each item that moved to a later weekly with its new date, or write \
+             that nothing slipped -->\n"
+        ));
     }
 
     let known: BTreeSet<String> = frags.iter().map(|f| f.name.clone()).collect();
@@ -884,7 +971,8 @@ pub fn split_findings(findings: &[Finding], baseline: &BTreeSet<Finding>) -> (Ve
 // Command
 // ---------------------------------------------------------------------------------------------------------------
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+/// Runs git in `root` and returns its standard output; a failed command is an error with git's message.
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -1106,9 +1194,21 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let (Some(from), Some(to)) = (&args.from, &args.to) else {
         bail!("release-notes needs --from <rev> and --to <rev> (or --check)");
     };
-    if args.archive && args.tag.is_none() {
-        bail!("--archive needs --tag");
+    let tag = args.tag.as_ref().or(args.snapshot.as_ref());
+    if args.archive && tag.is_none() {
+        bail!("--archive needs --tag or --snapshot");
     }
+    let weekly = match &args.snapshot {
+        Some(snapshot) if SnapshotDate::parse(snapshot).is_none() => {
+            bail!("--snapshot `{snapshot}` is not a date like 2026.12.24")
+        }
+        Some(snapshot) => Some(Weekly {
+            snapshot: snapshot.clone(),
+            version: version_at(root, to)?,
+            evidence: Evidence::collect(root, from, to)?,
+        }),
+        None => None,
+    };
     let status = git(
         root,
         &["diff", "--name-status", "--no-renames", from, to, "--", RELEASES],
@@ -1132,6 +1232,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             from: from.clone(),
             to: to.clone(),
             tag: args.tag.clone(),
+            weekly,
         },
     );
     for e in &note.errors {
@@ -1155,7 +1256,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     if args.archive
         && !failed
-        && let Some(tag) = &args.tag
+        && let Some(tag) = tag
     {
         archive(root, tag, &paths)?;
     }
@@ -1169,7 +1270,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 /// Move the fragments that exist in the working tree to `docs/releases/fragments/<tag>/`.
 fn archive(root: &Path, tag: &str, paths: &[String]) -> Result<()> {
     if release_version(&format!("{tag}.md")).is_none() {
-        bail!("--tag `{tag}` is not a release tag like v0.2.14");
+        bail!("--tag `{tag}` is not a release tag like v0.2.14 or 2026.12.24");
     }
     let dest = root.join(RELEASES).join("fragments").join(tag);
     let mut moved = 0;
@@ -1566,7 +1667,7 @@ mod v050_note_truth {
     }
 
     /// Each method a shipping build refuses, with the `data.reason` it refuses with
-    /// (`crates/regia_agent/src/net_lagcomp.rs` `dev_gate`, `net_interp.rs`, `net_predict.rs`
+    /// (`crates/regia_agent_world/src/net_lagcomp.rs` `dev_gate`, `net_interp.rs`, `net_predict.rs`
     /// and the contract table in `contract.rs`).
     const SHIPPING_REFUSALS: [(&str, &str); 6] = [
         ("net.set_client_rate", "net_dev_only"),
@@ -1609,8 +1710,8 @@ mod v050_note_truth {
     /// is checked against the contract's error lists where the contract lists one.
     #[test]
     fn shipping_refusals_name_each_methods_reason_code() {
-        let contract =
-            fs::read_to_string(root().join("crates/regia_agent/src/contract.rs")).expect("read contract.rs");
+        let contract = fs::read_to_string(root().join("crates/regia_agent_core/src/contract.rs"))
+            .expect("read contract.rs");
         let flat = note().replace("\n  ", " ");
         let mut errors = Vec::new();
         for (method, code) in SHIPPING_REFUSALS {
@@ -1954,6 +2055,11 @@ mod tests {
         assert!(with_modified.contains(&"docs/releases/v0.1.28-c.md".to_string()));
         assert!(!is_fragment_path("docs/releases/v0.2.13-draft.md"));
         assert!(!is_fragment_path("docs/releases/LAUNCH-template.md"));
+        // A weekly's note goes by its date, and so does the folder of its used fragments (ADR-16714).
+        assert!(!is_fragment_path("docs/releases/2026.12.24.md"));
+        let archived = |tag: &str| naming_problem(&format!("docs/releases/fragments/{tag}/lane.md"));
+        assert_eq!(archived("2026.12.24"), None);
+        assert!(archived("2026.12.32").is_some_and(|p| p.contains("not a release tag")));
     }
 
     /// ADR-12355: the section map and the runbook next to a release note are not fragments, so the lint does
@@ -2056,6 +2162,7 @@ mod tests {
             from: None,
             to: None,
             tag: None,
+            snapshot: None,
             out: None,
             include_modified: false,
             check: true,
@@ -2095,6 +2202,7 @@ mod tests {
             from: "v0.2.13".into(),
             to: "HEAD".into(),
             tag: Some("v0.2.14".into()),
+            weekly: None,
         };
         let note = build_note(&two_fragments(), &info);
         assert!(note.errors.is_empty(), "{:?}", note.errors);
@@ -2174,6 +2282,7 @@ mod tests {
             write_baseline: false,
             archive: false,
             no_snapshot_rule: true,
+            snapshot: None,
         }
     }
 
@@ -2432,7 +2541,7 @@ mod v080_guide_truth {
         let source = fs::read_to_string(root.join("src/check_formats.rs")).expect("read check_formats.rs");
         assert!(source.contains(&format!("const V080_BASELINE: &str = \"{UNTIL}\";")));
         let patch = "docs/formats/format-hashes-v0.8.1.ron";
-        assert!(source.contains(&format!("const RELEASE_BASELINE: &str = \"{patch}\";")));
+        assert!(source.contains(&format!("const V081_BASELINE: &str = \"{patch}\";")));
         let notes = "docs/releases/v0.8.1.md";
         let text = fs::read_to_string(root.join("..").join(notes)).expect("read patch release notes");
         let errors = guide_errors_in(
@@ -2447,5 +2556,181 @@ mod v080_guide_truth {
             guide().contains("v0.7.2"),
             "{GUIDE} does not say it upgrades from v0.7.2"
         );
+    }
+}
+
+/// Truth checks for the weekly upgrade guide (`docs/guide/upgrade-weekly.md`, ADR-17238), which covers the move from
+/// v0.9.1 to the first dated weekly tag:
+///
+/// - every format whose version in the live table (`docs/formats/format-hashes.ron`, which `cargo xtask check-formats`
+///   holds equal to the code) moved past the frozen v0.9.1 table has a guide table row stating the step, and every
+///   format v0.9.1 did not have is named (same rules as `v070_guide_truth`);
+/// - every `docs/api-snapshots/BREAKING.md` row v0.9.1 did not carry has its item, in backticks, in the guide's
+///   section for the row's crate.
+///
+/// The guide records one move. When the first weekly is tagged, its frozen table replaces the live one here and its row
+/// counts bound the breaking changes, so that later changes belong to a later guide.
+#[cfg(test)]
+mod weekly_guide_truth {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::v050_note_truth::{section, version_table};
+    use super::v070_guide_truth::guide_errors_in;
+
+    const GUIDE: &str = "docs/guide/upgrade-weekly.md";
+    const SINCE: &str = "docs/formats/format-hashes-v0.9.1.ron";
+    const LIVE: &str = "docs/formats/format-hashes.ron";
+
+    /// How many breaking-change rows v0.9.1 carried per version cell. Rows are only ever appended, and `cargo xtask
+    /// api-snapshot --rotate` moves them in order, so the rows of a version past its count are newer than v0.9.1. A
+    /// version not listed had none.
+    const SHIPPED_ROWS: &[(&str, usize)] = &[
+        ("0.2.10", 2443),
+        ("0.2.11", 24),
+        ("0.2.12", 4),
+        ("0.2.13", 24),
+        ("0.2.14", 88),
+        ("0.2.15", 104),
+        ("0.2.16", 66),
+        ("0.2.17", 5),
+        ("0.2.18", 22),
+        ("0.2.19", 34),
+        ("0.2.20", 33),
+        ("0.2.22", 5),
+        ("0.2.23", 6108),
+        ("0.5.0", 808),
+        ("0.6.0", 67),
+        ("0.6.1", 37),
+        ("0.7.0", 159),
+        ("0.7.2", 2),
+        ("0.8.0", 74),
+        ("0.8.1", 21),
+        ("0.8.2", 92),
+        ("0.8.3", 99),
+        ("0.9.0", 6),
+    ];
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    }
+
+    fn guide() -> String {
+        fs::read_to_string(root().join(GUIDE)).expect("read the weekly upgrade guide")
+    }
+
+    /// The version, crate and item cells of every breaking-change row of `text`, in file order.
+    fn rows(text: &str) -> Vec<(String, String, String)> {
+        text.lines()
+            .filter_map(|line| {
+                let mut cells = line.strip_prefix("| ")?.split(" | ");
+                let version = cells.next()?.trim();
+                if !version.starts_with(|c: char| c.is_ascii_digit()) {
+                    return None;
+                }
+                let krate = cells.next()?.trim();
+                let item = cells.nth(1)?.trim().trim_matches('`');
+                Some((version.to_owned(), krate.to_owned(), item.to_owned()))
+            })
+            .collect()
+    }
+
+    /// The `(crate, item)` pairs of the rows past each version's `shipped` count.
+    fn new_breaks(
+        rows: &[(String, String, String)],
+        shipped: &[(&str, usize)],
+    ) -> BTreeSet<(String, String)> {
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut out = BTreeSet::new();
+        for (version, krate, item) in rows {
+            let count = seen.entry(version).or_default();
+            *count += 1;
+            let old = shipped.iter().find(|(v, _)| v == version).map_or(0, |r| r.1);
+            if *count > old {
+                out.insert((krate.clone(), item.clone()));
+            }
+        }
+        out
+    }
+
+    /// Every pair of `breaks` the guide does not name in its crate's `### <crate>` section.
+    fn break_errors(guide: &str, breaks: &BTreeSet<(String, String)>) -> Vec<String> {
+        breaks
+            .iter()
+            .filter_map(|(krate, item)| {
+                if !guide.lines().any(|l| l == format!("### {krate}")) {
+                    return Some(format!("{krate} {item}: {GUIDE} has no `### {krate}` section"));
+                }
+                (!section(guide, 3, krate).contains(&format!("`{item}`"))).then(|| {
+                    format!(
+                        "{krate} {item}: broke after v0.9.1, but {GUIDE} does not name `{item}` under {krate}"
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_weekly_guide_lists_every_format_change_since_v091() {
+        let errors = guide_errors_in(
+            GUIDE,
+            "v0.9.1",
+            &guide(),
+            &version_table(SINCE),
+            &version_table(LIVE),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    #[test]
+    fn the_weekly_guide_names_every_breaking_change_since_v091() {
+        let dir = root().join("docs/api-snapshots");
+        let mut text = String::new();
+        let mut archives: Vec<PathBuf> = fs::read_dir(dir.join("breaking"))
+            .expect("list the rotated breaking-change files")
+            .map(|entry| entry.expect("read a directory entry").path())
+            .collect();
+        archives.sort();
+        archives.push(dir.join("BREAKING.md"));
+        for path in archives {
+            text.push_str(&fs::read_to_string(&path).expect("read a breaking-change file"));
+            text.push('\n');
+        }
+        let rows = rows(&text);
+        for &(version, count) in SHIPPED_ROWS {
+            let now = rows.iter().filter(|r| r.0 == version).count();
+            assert!(
+                now >= count,
+                "{version}: {now} rows, v0.9.1 had {count}; rows are never deleted"
+            );
+        }
+        let errors = break_errors(&guide(), &new_breaks(&rows, SHIPPED_ROWS));
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// The checks fire: a row past the shipped count is new whatever its version cell says, and an item missing from
+    /// its own crate's section is reported even when another crate's section names it.
+    #[test]
+    fn new_rows_missing_from_the_guide_are_reported() {
+        let table = "| Version | Crate | Kind | Item | Why |\n|---|---|---|---|---|\n\
+                     | 0.8.3 | regia_net | changed | `Old` | a |\n\
+                     | 0.8.3 | regia_net | changed | `Late` | a \\| b |\n\
+                     | 0.9.2 | regia_vfx | removed | `Gone::new` | c |\n";
+        let breaks = new_breaks(&rows(table), &[("0.8.3", 1)]);
+        let pair = |krate: &str, item: &str| (krate.to_owned(), item.to_owned());
+        assert_eq!(
+            breaks,
+            BTreeSet::from([pair("regia_net", "Late"), pair("regia_vfx", "Gone::new")])
+        );
+        let good = "# G\n\n### regia_net\n\n`Late` text\n\n### regia_vfx\n\n`Gone::new` text\n";
+        assert!(break_errors(good, &breaks).is_empty());
+        let wrong_crate = good
+            .replace("`Late` text", "text")
+            .replace("`Gone::new`", "`Gone::new` `Late`");
+        assert_eq!(break_errors(&wrong_crate, &breaks).len(), 1);
+        assert!(break_errors(&wrong_crate, &breaks)[0].starts_with("regia_net Late:"));
+        let no_section = good.replace("### regia_vfx", "regia_vfx");
+        assert!(break_errors(&no_section, &breaks)[0].starts_with("regia_vfx Gone::new:"));
     }
 }

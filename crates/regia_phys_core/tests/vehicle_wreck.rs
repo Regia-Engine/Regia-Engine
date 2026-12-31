@@ -446,3 +446,49 @@ fn restored_pickups_pay_once_and_aliased_body_handles_are_rejected() {
         None
     );
 }
+
+#[test]
+fn seam_death_keeps_each_surviving_controller_on_its_own_hull() {
+    use regia_phys_core::Quaternion;
+    use regia_phys_core::geom::{CollisionModel, ConvexPart, HullParams};
+    use regia_phys_core::seam::{ControllerDef, Seam, SeamParams, StandIn};
+    use regia_phys_core::state::{restore, snapshot};
+    use regia_phys_core::types::ColliderShape;
+    use std::sync::Arc;
+
+    let model = |half: f32| {
+        let mut points = Vec::new();
+        for x in [-half, half] {
+            for y in [-0.5, 0.5] {
+                points.extend([-half, half].map(|z| [x, y, z]));
+            }
+        }
+        let part = ConvexPart::from_points("body", &points, &HullParams::default()).expect("part");
+        Arc::new(CollisionModel::from_parts(vec![part]).expect("model"))
+    };
+    let models = [model(1.0), model(2.0), model(3.0)];
+    let mut seam = Seam::new(WorldDef::default(), SeamParams::default());
+    let ids = [1, 2, 3].map(|i| hull(i, Vec3::ZERO).id);
+    for (i, (entity, model)) in ids.into_iter().zip(&models).enumerate() {
+        let def = ControllerDef {
+            entity,
+            position: Vec3::new(20.0 * i as f32, 1.0, 0.0),
+            rotation: Quaternion::IDENTITY,
+            velocity: Vec3::ZERO,
+            shape: ColliderShape::Sphere { radius: model.radius },
+            mass: 10.0,
+            stand_in: StandIn::Kinematic,
+        };
+        seam.add_controller(&def).expect("controller");
+        seam.set_controller_hull(entity, Some(model.clone()))
+            .expect("hull");
+    }
+    seam.destroy_vehicle(&hull(1, Vec3::Y), &[])
+        .expect("destroy first");
+    for (id, model) in ids.iter().zip(&models).skip(1) {
+        let kept = seam.controller_hull(*id).expect("a survivor keeps its hull");
+        assert_eq!(kept.radius.to_bits(), model.radius.to_bits());
+    }
+    let (_, copy): (_, Seam) = restore(&snapshot(&seam, 1).expect("save")).expect("a live seam restores");
+    assert_eq!(copy.state_hash(), seam.state_hash());
+}

@@ -1513,12 +1513,17 @@ impl PhysicalDeviceProperties {
         // Prevent very large buffers on mesa and most android devices, and in all cases
         // don't risk confusing JS by exceeding the range of a double.
         let is_nvidia = self.properties.vendor_id == crate::auxil::db::nvidia::VENDOR;
-        let max_buffer_size_cap =
-            if (cfg!(target_os = "linux") || cfg!(target_os = "android")) && !is_nvidia {
-                i32::MAX as u64
-            } else {
-                1u64 << 52
-            };
+        // Regia: FreeBSD runs the same Mesa drivers as Linux, so it takes the same cap (ADR-16069).
+        let may_be_mesa = cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd"
+        ));
+        let max_buffer_size_cap = if may_be_mesa && !is_nvidia {
+            i32::MAX as u64
+        } else {
+            1u64 << 52
+        };
 
         let max_buffer_size = max_buffer_size.min(max_buffer_size_cap);
 

@@ -47,8 +47,8 @@ use regia_detsim::golden::{
 use regia_detsim::hash::{Mix, SystemFold, Systems};
 use regia_detsim::ids::DetIdAllocator;
 use regia_detsim::replay::{
-    self, CatchUp, DesyncReplayRegistry, DetInputSim, INPUT_LOG_TAG, INPUT_LOG_VERSION, InputLog,
-    MAX_SEATS_PER_TICK, ReplayHook, TickInputs, read_input_log_header,
+    self, CatchUp, DesyncReplayRegistry, DetInputSim, INPUT_LOG_TAG, INPUT_LOG_VERSION, InputLog, LogEntry,
+    MAX_SEATS_PER_TICK, RecordedHash, ReplayHook, TickInputs, read_input_log_header,
 };
 use regia_detsim::state::{
     self, DetReadLimits, DetReader, DetState, DetStateError, DetWriter, HEADER_LEN, SnapshotKind,
@@ -1145,4 +1145,40 @@ fn v1_log_reads_as_v2_with_no_start_save_and_v2_round_trips() {
     assert!(text.contains("version"), "{text}");
     assert!(text.contains(&(INPUT_LOG_VERSION + 1).to_string()), "{text}");
     assert!(text.contains(&INPUT_LOG_VERSION.to_string()), "{text}");
+}
+
+/// The boundary after a log's last entry is a tick too, so a log or a catch-up queue takes no entry
+/// at `u64::MAX`: pushing one is refused, and so is a file that holds one.
+#[test]
+fn a_log_never_ends_past_the_last_tick() {
+    let entry = |tick| LogEntry {
+        inputs: TickInputs::<ArenaOrder>::new(tick),
+        hash: RecordedHash::default(),
+    };
+    let mut log = InputLog::for_sim::<ArenaScenario, 3>(u64::MAX - 1);
+    log.push(entry(u64::MAX - 1)).expect("the last entry a log takes");
+    assert_eq!(log.end_tick(), u64::MAX);
+    let bytes = log.encode().expect("encode");
+    assert_eq!(InputLog::<ArenaOrder>::decode(&bytes).expect("decode"), log);
+    let err = log.push(entry(u64::MAX)).expect_err("no boundary after it");
+    assert_eq!(err.code(), "bad_value");
+    assert_eq!(log.len(), 1);
+
+    // The same body framed one tick later ends past the last tick.
+    let late = state::frame_bytes(
+        SnapshotKind::InputLog,
+        INPUT_LOG_TAG,
+        1,
+        u64::MAX,
+        &bytes[HEADER_LEN..],
+    )
+    .expect("frame");
+    let err = InputLog::<ArenaOrder>::decode(&late).expect_err("refused");
+    assert_eq!(err.code(), "bad_value");
+
+    let mut frames = CatchUp::<ArenaOrder>::new(u64::MAX - 1);
+    frames.push(TickInputs::new(u64::MAX - 1)).expect("fits");
+    let err = frames.push(TickInputs::new(u64::MAX)).expect_err("refused");
+    assert_eq!(err.code(), "bad_value");
+    assert_eq!(frames.pending(), 1);
 }

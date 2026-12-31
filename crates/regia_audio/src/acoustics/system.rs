@@ -318,13 +318,14 @@ pub fn acoustics_update(
                 continue;
             };
             seen.push(entity);
+            let taps = source.taps.min(budget.extended_taps.max(1));
             let stale = acoustics
                 .extended
                 .get(&entity)
-                .is_none_or(|p| p.source() != source);
+                .is_none_or(|p| !p.source().same_with_taps(source, taps));
             if stale {
                 let mut s = source.clone();
-                s.taps = s.taps.min(budget.extended_taps.max(1));
+                s.taps = taps;
                 match s.prepare() {
                     Some(p) => {
                         acoustics.extended.insert(entity, p);
@@ -610,5 +611,51 @@ mod tests {
         assert!(a.geometry().is_some());
         a.clear_geometry();
         assert!(a.geometry().is_none());
+    }
+
+    /// A tier with fewer taps than the source asks for prepares it once, not on every frame.
+    #[test]
+    fn a_source_with_capped_taps_is_prepared_once() {
+        for tier in [AcousticsTier::Phone, AcousticsTier::Deck, AcousticsTier::Desktop] {
+            let mut app = regia_app::App::new();
+            app.insert_resource(regia_app::Time::default());
+            app.insert_resource(Audio::new(&crate::AudioSettings {
+                headless: true,
+                ..Default::default()
+            }));
+            app.insert_resource(AudioAcoustics::new(tier));
+            let creek = ExtendedSource::line([Vec3::ZERO, Vec3::X * 40.0]);
+            let entity = app
+                .world_mut()
+                .spawn((AudioEmitter::default(), AudioExtendedSource(creek.clone())))
+                .id();
+            app.add_systems(regia_app::PostUpdate, acoustics_update);
+            // The points of the prepared copy keep their place in memory while it is kept.
+            let points = |app: &regia_app::App| {
+                let source = app.world().resource::<AudioAcoustics>().extended[&entity].source();
+                match &source.shape {
+                    super::super::ExtendedShape::Line { points, .. } => points.as_ptr(),
+                    super::super::ExtendedShape::Area { .. } => std::ptr::null(),
+                }
+            };
+            app.update();
+            let first = points(&app);
+            let mut spacers = Vec::new();
+            for _ in 0..4 {
+                spacers.push(creek.clone());
+                app.update();
+                assert_eq!(points(&app), first, "{tier:?}: prepared again");
+            }
+            // A change of the source is still seen.
+            app.world_mut()
+                .entity_mut(entity)
+                .insert(AudioExtendedSource(ExtendedSource {
+                    variation_db: 0.0,
+                    ..creek
+                }));
+            app.update();
+            let extended = &app.world().resource::<AudioAcoustics>().extended;
+            assert_eq!(extended[&entity].source().variation_db, 0.0, "{tier:?}");
+        }
     }
 }

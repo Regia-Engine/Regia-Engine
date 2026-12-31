@@ -99,6 +99,7 @@ pub fn load(path: &Path, args: &BakeLightmapsArgs) -> Result<LevelBake, Lightmap
         r.register::<DirectionalLight>();
     })
     .map_err(|e| LightmapCommandError::new("export_level_parse", Some(label.clone()), e.to_string()))?;
+    from_scene::spawn_level_mesh_layers(&mut headless.world, &project, path, &level.level.settings)?;
     let statics = bake_export::collect_statics(&mut headless.world)?;
     let mut surfaces = std::collections::HashMap::new();
     for e in gi_entities(&mut headless.world) {
@@ -141,11 +142,25 @@ pub fn load(path: &Path, args: &BakeLightmapsArgs) -> Result<LevelBake, Lightmap
     let (scene, placed) = desc.build_scene_with(&project, &mut GltfBakeLoader)?;
     let mut parts = Vec::new();
     for placement in &placed {
+        if let Some(layer_chunk) = parse_bake_layer_chunk_id(&placement.id) {
+            let entry_label = layer_chunk.entry_name();
+            for part in 0..placement.parts {
+                parts.push(InstancePart {
+                    instance: placement.first_instance + part,
+                    key: None,
+                    layer_chunk: Some(layer_chunk.clone()),
+                    label: entry_label.clone(),
+                    density_scale: 1.0,
+                    receive: true,
+                });
+            }
+            continue;
+        }
         let guid: Guid = placement.id.parse().map_err(|_| {
             LightmapCommandError::new(
                 "lightmap_scene",
                 Some(placement.id.clone()),
-                "the placement is not named by an entity guid",
+                "the placement is not named by an entity guid or layer chunk key",
             )
         })?;
         let (surface, entity_label) = surfaces
@@ -155,10 +170,11 @@ pub fn load(path: &Path, args: &BakeLightmapsArgs) -> Result<LevelBake, Lightmap
         for part in 0..placement.parts {
             parts.push(InstancePart {
                 instance: placement.first_instance + part,
-                key: LightmapEntryKey {
+                key: Some(LightmapEntryKey {
                     entity: guid,
                     part: part as u32,
-                },
+                }),
+                layer_chunk: None,
                 label: entity_label.clone(),
                 density_scale: surface.density_scale,
                 receive: surface.receive,
@@ -183,6 +199,27 @@ pub fn load(path: &Path, args: &BakeLightmapsArgs) -> Result<LevelBake, Lightmap
         warnings: headless.warnings,
         export: export.summary,
     })
+}
+
+/// Parses a bake-export mesh-layer chunk id (`<terrain>/meshlayers/<layer>/<x>_<z>/lod0` or
+/// `meshlayer:<layer>/<x>_<z>`) into its canonical [`regia_asset::lightmap::LightmapLayerChunkKey`].
+fn parse_bake_layer_chunk_id(id: &str) -> Option<regia_asset::lightmap::LightmapLayerChunkKey> {
+    if let Some(key) = regia_asset::lightmap::LightmapLayerChunkKey::parse_entry_name(id) {
+        return Some(key);
+    }
+    let (_, after_prefix) = id.split_once("/meshlayers/")?;
+    let trimmed = after_prefix.strip_suffix("/lod0")?;
+    let (layer, coords) = trimmed.rsplit_once('/')?;
+    if layer.is_empty() {
+        return None;
+    }
+    let (xs, zs) = coords.split_once('_')?;
+    let x: u32 = xs.parse().ok()?;
+    let z: u32 = zs.parse().ok()?;
+    if x.to_string() != xs || z.to_string() != zs {
+        return None;
+    }
+    Some(regia_asset::lightmap::LightmapLayerChunkKey::new(layer, x, z))
 }
 
 /// Names the lightmap written at `out` in the level at `path`'s `look.lightmap.file` (keeping its
@@ -242,6 +279,7 @@ pub fn write_level(path: &Path, project: &Path, out: &Path) -> Result<bool, Ligh
 #[cfg(test)]
 mod tests {
     use regia_asset::lightmap::Lightmap;
+    use regia_asset_pipeline::atlas::AtlasBackend;
 
     use super::super::{UnwrapMode, execute};
     use super::*;
@@ -307,6 +345,7 @@ mod tests {
                 lux: 1000.0,
             }),
             unwrap: UnwrapMode::Atlas,
+            backend: AtlasBackend::default(),
             atlas_size: None,
             seam_budget: None,
             out: None,
@@ -1101,6 +1140,292 @@ mod tests {
         assert_eq!(
             blake3::hash(&map2.to_bytes().expect("encode")),
             blake3::hash(&map1.to_bytes().expect("encode"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kib_asset_cooked_lightmap_level_bakes_layer_chunk_stable_keys() {
+        use regia_asset::{
+            AssetId, AssetTypeTag, COOKED_FORMAT_VERSION, COOKED_MESH_FORMAT_VERSION, CookedHeader,
+            CookedIndexWidth, CookedMesh, DEFAULT_SKIN_INFLUENCES, LOD_METRIC_ERROR, encode_cooked_file,
+            encode_octahedral_normal, pack_importer_version,
+        };
+        use regia_terrain::mesh_layer::PRESENTATION_VERSION;
+        use regia_terrain::{
+            CookedChunkLod, CookedLayer, CookedLayerChunk, LayerChunkGrid, LevelTerrainFiles,
+            TerrainMeshLayersCooked, chunk_lod_asset_id,
+        };
+        use regia_world_geom::cook::{CookInputs, GroundInput, cook};
+        use regia_world_geom::cooked::CookedMeshLayers;
+
+        let text = level_text(&[entity(GUID_A, "wall", 0.0, true, "")]);
+        let (dir, level) = project("kib_layer_chunk_keys", &text);
+        let cooked_dir = regia_asset::cooked_cache_dir(&dir, &regia_asset::current_platform());
+        std::fs::create_dir_all(&cooked_dir).expect("cooked dir");
+
+        let make_chunk_mesh = |x_off: f32, id: AssetId| -> (u32, u64) {
+            let positions: [[f32; 3]; 4] = [
+                [x_off, 0.0, 0.0],
+                [x_off + 2.0, 0.0, 0.0],
+                [x_off + 2.0, 0.0, 2.0],
+                [x_off, 0.0, 2.0],
+            ];
+            let uv0_halves: [[u16; 2]; 4] = [[0, 0], [0x3C00, 0], [0x3C00, 0x3C00], [0, 0x3C00]];
+            let (nx, ny) = encode_octahedral_normal([0.0, 1.0, 0.0]);
+            let cooked = CookedMesh {
+                aabb_min: [x_off, 0.0, 0.0],
+                aabb_max: [x_off + 2.0, 0.0, 2.0],
+                bounding_sphere: [x_off + 1.0, 0.0, 1.0, 2.0],
+                stream_positions: positions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(),
+                stream_normals_tangents: (0..4)
+                    .flat_map(|_| [nx, ny, 0i16, 1])
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect(),
+                stream_uv0: uv0_halves
+                    .iter()
+                    .flatten()
+                    .flat_map(|h| h.to_le_bytes())
+                    .collect(),
+                indices: [0u16, 2, 1, 0, 3, 2]
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect(),
+                index_width: CookedIndexWidth::U16,
+                vertex_count: 4,
+                lods: Vec::new(),
+                submeshes: Vec::new(),
+                lod_metric: LOD_METRIC_ERROR,
+                format_version: COOKED_MESH_FORMAT_VERSION,
+                skin: None,
+                stream_color0: Vec::new(),
+                morph_targets: Vec::new(),
+                skin_influences: DEFAULT_SKIN_INFLUENCES,
+                stream_uv1: Vec::new(),
+                deform_weights: Vec::new(),
+                stream_curvature: Vec::new(),
+            };
+            let payload = cooked.to_postcard().expect("postcard");
+            let header = CookedHeader {
+                format_version: COOKED_FORMAT_VERSION,
+                type_tag: AssetTypeTag::mesh().0,
+                asset_id: id,
+                importer_version: pack_importer_version(1, 8, 0),
+                dependencies: Vec::new(),
+                payload_len: payload.len() as u64,
+            };
+            let bytes = encode_cooked_file(&header, &payload).expect("encode");
+            let len = bytes.len() as u64;
+            regia_test_utils::write_atomic(&cooked_dir.join(regia_asset::cooked_file_name(id)), &bytes)
+                .expect("write chunk mesh");
+            (2, len)
+        };
+
+        let map_id = AssetId::new_random();
+        let id_00 = chunk_lod_asset_id(map_id, "tunnels", 0, 0, 0);
+        let id_10 = chunk_lod_asset_id(map_id, "tunnels", 1, 0, 0);
+        let id_op = chunk_lod_asset_id(map_id, "overpass", 0, 0, 0);
+        let (t0, b0) = make_chunk_mesh(10.0, id_00);
+        let (t1, b1) = make_chunk_mesh(20.0, id_10);
+        let (t2, b2) = make_chunk_mesh(30.0, id_op);
+
+        let pres = TerrainMeshLayersCooked {
+            version: PRESENTATION_VERSION,
+            chunk_importer: 0,
+            grid: LayerChunkGrid::new(128.0, 1, 16, 4.0, [0.0, 0.0], 64.0),
+            layers: vec![
+                CookedLayer {
+                    id: "tunnels".into(),
+                    map_layer: 0,
+                    cast_shadows: true,
+                    collider: false,
+                    material: String::new(),
+                    material_id: None,
+                    chunks: vec![
+                        CookedLayerChunk {
+                            x: 0,
+                            z: 0,
+                            bounds: [[10.0, 0.0, 0.0], [12.0, 0.0, 2.0]],
+                            lods: vec![CookedChunkLod {
+                                mesh: id_00,
+                                triangles: t0,
+                                bytes: b0,
+                                error_m: 0.0,
+                            }],
+                        },
+                        CookedLayerChunk {
+                            x: 1,
+                            z: 0,
+                            bounds: [[20.0, 0.0, 0.0], [22.0, 0.0, 2.0]],
+                            lods: vec![CookedChunkLod {
+                                mesh: id_10,
+                                triangles: t1,
+                                bytes: b1,
+                                error_m: 0.0,
+                            }],
+                        },
+                    ],
+                },
+                CookedLayer {
+                    id: "overpass".into(),
+                    map_layer: 1,
+                    cast_shadows: true,
+                    collider: false,
+                    material: String::new(),
+                    material_id: None,
+                    chunks: vec![CookedLayerChunk {
+                        x: 0,
+                        z: 0,
+                        bounds: [[30.0, 0.0, 0.0], [32.0, 0.0, 2.0]],
+                        lods: vec![CookedChunkLod {
+                            mesh: id_op,
+                            triangles: t2,
+                            bytes: b2,
+                            error_m: 0.0,
+                        }],
+                    }],
+                },
+            ],
+        };
+        let n = 17u32;
+        let ground = GroundInput {
+            lattice_n: n,
+            width_m: (n - 1) as f32,
+            offset_m: 0.0,
+            step_m: 1.0 / 32.0,
+            counts: vec![0u16; (n * n) as usize],
+        };
+        let base_file = cook(&CookInputs {
+            document: b"(version:1, ground_tile_cells:16, layers:[])",
+            ground: &ground,
+            terrain: None,
+            read_file: &|_| Err("no source".into()),
+        })
+        .expect("cook base meshlayers")
+        .file;
+        let file = CookedMeshLayers {
+            chunks: pres.encode().expect("encode pres"),
+            ..base_file
+        };
+        let assets = dir.join("assets");
+        let rel = level
+            .strip_prefix(&assets)
+            .expect("level under assets")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let ml_path = LevelTerrainFiles::resolve(&assets, &rel, None)
+            .expect("terrain files")
+            .meshlayers;
+        if let Some(parent) = ml_path.parent() {
+            std::fs::create_dir_all(parent).expect("ml dir");
+        }
+        regia_test_utils::write_atomic(&ml_path, &file.encode().expect("encode ml")).expect("write ml");
+
+        let mut args = args_for(&level);
+        args.dry_run = true;
+        let out = execute(&args).expect("dry run with mesh layers");
+        let names: Vec<String> = out["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "meshlayer:tunnels/0_0")
+                && names.iter().any(|n| n == "meshlayer:tunnels/1_0")
+                && names.iter().any(|n| n == "meshlayer:overpass/0_0"),
+            "layer chunks must appear with stable meshlayer:<layer>/<x>_<z> keys, got {names:?}"
+        );
+        let entry_00 = out["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|e| e["name"] == "meshlayer:tunnels/0_0")
+            .expect("0_0 entry");
+        assert_eq!(entry_00["layer_chunk"]["layer"], "tunnels");
+        assert_eq!(entry_00["layer_chunk"]["x"], 0);
+        assert_eq!(entry_00["layer_chunk"]["z"], 0);
+
+        // Reordering layers preserves the exact same stable keys (layers never alias by order).
+        let mut reordered = pres.clone();
+        reordered.layers.reverse();
+        let file_reordered = CookedMeshLayers {
+            header: file.header.clone(),
+            canonical: file.canonical.clone(),
+            presentation: Vec::new(),
+            chunks: reordered.encode().expect("encode reordered"),
+        };
+        regia_test_utils::write_atomic(&ml_path, &file_reordered.encode().expect("encode ml"))
+            .expect("write reordered ml");
+        let out_reordered = execute(&args).expect("dry run with reordered layers");
+        let reordered_names: Vec<String> = out_reordered["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            reordered_names
+                .iter()
+                .filter(|n| n.starts_with("meshlayer:"))
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            names
+                .iter()
+                .filter(|n| n.starts_with("meshlayer:"))
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            "reordering layers must produce the exact same set of stable layer-chunk keys"
+        );
+
+        // Dropping chunk (0, 0) shifts (1, 0) to index 0, but its key stays meshlayer:tunnels/1_0
+        // rather than aliasing meshlayer:tunnels/0_0.
+        let mut shifted = pres.clone();
+        shifted.layers[0].chunks.remove(0);
+        let file_shifted = CookedMeshLayers {
+            header: file.header.clone(),
+            canonical: file.canonical.clone(),
+            presentation: Vec::new(),
+            chunks: shifted.encode().expect("encode shifted"),
+        };
+        regia_test_utils::write_atomic(&ml_path, &file_shifted.encode().expect("encode ml"))
+            .expect("write shifted ml");
+        let out_shifted = execute(&args).expect("dry run with shifted chunks");
+        let shifted_names: Vec<String> = out_shifted["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            shifted_names.iter().any(|n| n == "meshlayer:tunnels/1_0")
+                && !shifted_names.iter().any(|n| n == "meshlayer:tunnels/0_0"),
+            "removing chunk (0, 0) must keep key meshlayer:tunnels/1_0 without aliasing 0_0: {shifted_names:?}"
+        );
+
+        // Renaming a layer produces new keys and does not alias the old layer's keys.
+        let mut renamed = pres;
+        renamed.layers[0].id = "caverns".into();
+        let file_renamed = CookedMeshLayers {
+            header: file.header,
+            canonical: file.canonical,
+            presentation: Vec::new(),
+            chunks: renamed.encode().expect("encode renamed"),
+        };
+        regia_test_utils::write_atomic(&ml_path, &file_renamed.encode().expect("encode ml"))
+            .expect("write renamed ml");
+        let out_renamed = execute(&args).expect("dry run with renamed layer");
+        let renamed_names: Vec<String> = out_renamed["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            renamed_names.iter().any(|n| n == "meshlayer:caverns/0_0")
+                && renamed_names.iter().any(|n| n == "meshlayer:caverns/1_0")
+                && !renamed_names.iter().any(|n| n.starts_with("meshlayer:tunnels/")),
+            "renamed layer must emit new keys and never reuse the old layer id: {renamed_names:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

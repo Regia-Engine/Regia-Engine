@@ -3308,11 +3308,12 @@ fn label_span(text: &str) -> TextSpan {
 }
 
 fn spawn_split_divider(world: &mut World, split: Entity, axis: SplitAxisDef) {
+    // The strip's thickness under a theme with no `Split` type; the type replaces it.
     const THICKNESS: f32 = 6.0;
     world.spawn((
         UiNode,
         NodeStyle::new(Style {
-            size: match axis {
+            min_size: match axis {
                 SplitAxisDef::Horizontal => [Dimension::Points(THICKNESS), Dimension::Auto],
                 SplitAxisDef::Vertical => [Dimension::Auto, Dimension::Points(THICKNESS)],
             },
@@ -3320,9 +3321,11 @@ fn spawn_split_divider(world: &mut World, split: Entity, axis: SplitAxisDef) {
             ..Default::default()
         }),
         Interactable::default(),
+        crate::focus::Focusable::default(),
         crate::default_widgets::SplitDivider,
-        Classes::one("split-divider"),
+        Classes(vec!["Split".to_owned(), "split-divider".to_owned()]),
         Themed::default(),
+        crate::a11y::Accessible::default().with_label(crate::default_widgets::SPLIT_DIVIDER_LABEL),
         ChildOf(split),
     ));
 }

@@ -308,7 +308,8 @@ pub fn generate_project(root: &Path, spec: &ProjectSpec) -> Result<GeneratedProj
     std::fs::create_dir_all(root.join("assets/maps")).map_err(|e| io("assets/maps", e.to_string()))?;
     crate::atomic_write::write_atomic(
         &root.join("Regia.toml"),
-        b"[project]\nname = \"Large Soak\"\nid = \"com.example.large_soak\"\n",
+        // The soak edits over an ordinary client, which the default seat would only let propose.
+        b"[project]\nname = \"Large Soak\"\nid = \"com.example.large_soak\"\n\n[agent]\nseat = \"drive\"\n",
     )
     .map_err(|e| io("Regia.toml", e))?;
     // `agent.shutdown` is a `play` method; the list needs nothing beyond these four.
@@ -599,6 +600,7 @@ fn launch(project: &GeneratedProject, options: &SoakOptions, n: u64) -> Result<(
         .env("APPDATA", home.join("appdata"))
         .env_remove("REGIA_AGENT_DIR")
         .env_remove("FERRITE_AGENT_DIR")
+        .env_remove(regia_agent::transport::AGENT_PORT_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(err))

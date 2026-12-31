@@ -35,7 +35,8 @@ use crate::{
     GraphSlot, PassRegisterError, RenderDevice, RenderError, SlotColorSpace, TrackedDevice,
 };
 
-const SLOTS: [(&str, GraphSlot); 5] = [
+const SLOTS: [(&str, GraphSlot); 6] = [
+    ("frame_capture_before_blended", GraphSlot::BeforeBlended),
     ("frame_capture_after_opaque", GraphSlot::AfterOpaque),
     ("frame_capture_after_transparent", GraphSlot::AfterTransparent),
     ("frame_capture_before_post", GraphSlot::BeforePost),
@@ -561,7 +562,7 @@ impl CapturedFrame {
 struct Pending {
     frame: Option<u64>,
     targets: Vec<PendingTarget>,
-    visited: [bool; 5],
+    visited: [bool; SLOTS.len()],
     bytes: u64,
     copies: u64,
 }
@@ -1133,17 +1134,17 @@ mod tests {
         let pending = Arc::new(Mutex::new(Pending::default()));
         renderer
             .register_pass(Box::new(Observer {
-                index: 2,
-                name: SLOTS[2].0,
-                slot: SLOTS[2].1,
+                index: 3,
+                name: SLOTS[3].0,
+                slot: SLOTS[3].1,
                 pending,
             }))
             .expect("existing pass");
         assert!(CaptureSession::arm(&mut renderer).is_err());
         let passes = renderer.registered_passes();
         assert_eq!(passes.len(), 1);
-        assert_eq!(passes[0], SLOTS[2].0);
-        renderer.remove_pass(SLOTS[2].0);
+        assert_eq!(passes[0], SLOTS[3].0);
+        renderer.remove_pass(SLOTS[3].0);
         let session = CaptureSession::arm(&mut renderer).expect("arm");
         assert!(CaptureSession::arm(&mut renderer).is_err());
         assert_eq!(renderer.registered_passes().len(), SLOTS.len());

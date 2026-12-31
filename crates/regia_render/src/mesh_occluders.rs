@@ -122,7 +122,21 @@ struct OccluderBuildCache {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static HULL_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static OCCLUDER_BUILD: std::cell::RefCell<Option<OccluderBuildCache>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -409,13 +423,17 @@ impl MeshOccluder {
             (2, 6),
             (3, 7),
         ];
-        let mut clipped: Vec<Vec2> = Vec::with_capacity(14);
+        // At most seven raised corners, and six edges that cross the plane.
+        let mut clipped: Vec<Vec2> = Vec::with_capacity(13);
+        clipped.extend(
+            corners
+                .iter()
+                .filter(|c| c.y >= self.ground_y)
+                .map(|c| project(*c)),
+        );
         for (a, b) in EDGES {
             let (ca, cb) = (corners[a], corners[b]);
             let (a_up, b_up) = (ca.y >= self.ground_y, cb.y >= self.ground_y);
-            if a_up {
-                clipped.push(project(ca));
-            }
             if a_up != b_up {
                 let s = (self.ground_y - ca.y) / (cb.y - ca.y);
                 clipped.push(project(ca.lerp(cb, s)));
@@ -1950,6 +1968,28 @@ mod tests {
         // The below-plane corner projected flat would cap +X near 1.38.
         let max_x = poly.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
         assert!(max_x > 1.5, "{poly:?}");
+    }
+
+    /// Every corner above the ground plane shapes the clipped shadow, whichever corner the sun
+    /// throws furthest.
+    #[test]
+    fn a_clipped_shadow_keeps_the_projection_of_every_raised_corner() {
+        let occ = MeshOccluder::from_local_bounds(
+            Mat4::IDENTITY.to_cols_array_2d(),
+            [-2.0; 3],
+            [2.0; 3],
+            [0.18; 3],
+        )
+        .with_ground(0.0);
+        for (x, z) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            // The top corner (2x, 2, 2z) lands 2 m further along the light, at (4x, 4z).
+            let poly = occ.sun_shadow_polygon([-x, 1.0, -z]);
+            assert!(
+                poly.iter()
+                    .any(|p| (p[0] - 4.0 * x).abs() < 1e-4 && (p[1] - 4.0 * z).abs() < 1e-4),
+                "the shadow of corner ({x}, {z}) is missing: {poly:?}"
+            );
+        }
     }
 
     #[test]

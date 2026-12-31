@@ -114,7 +114,7 @@ cannot be dropped once the GPU copy is uploaded.
 - `cargo test -p regia_terrain --lib backdrop`: the ported cases (centre copied exactly, ring
   continuous, a border pit does not streak, the spec scales and caps at 8192, the profile
   overlay).
-- `cargo test -p regia_agent --lib backdrop_status_reports_the_ring`: the method through the
+- `cargo test -p regia_agent_world --lib backdrop_status_reports_the_ring`: the method through the
   dispatcher; `backdrop_status_reports_the_cpu_height_bytes`: the memory fields (KI-WD-009).
 
 A rendered plate of the ring is not blessed yet (see the ADR); judge the look with

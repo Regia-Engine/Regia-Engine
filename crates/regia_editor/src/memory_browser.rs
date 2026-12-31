@@ -427,19 +427,19 @@ fn asset_deltas(a: &[AssetRow], b: &[AssetRow]) -> Vec<CountDelta> {
 /// first). Deterministic: ties sort by name.
 #[must_use]
 pub fn diff(a: &NamedSnapshot, b: &NamedSnapshot) -> SnapshotDiff {
-    let mut categories: Vec<CategoryDelta> = b
-        .categories
-        .iter()
-        .map(|now| {
-            let then = a
-                .categories
-                .iter()
-                .find(|c| c.name == now.name)
-                .cloned()
-                .unwrap_or_default();
+    let mut by: BTreeMap<&str, (CategoryRow, CategoryRow)> = BTreeMap::new();
+    for row in &a.categories {
+        by.entry(&row.name).or_default().0 = row.clone();
+    }
+    for row in &b.categories {
+        by.entry(&row.name).or_default().1 = row.clone();
+    }
+    let mut categories: Vec<CategoryDelta> = by
+        .into_iter()
+        .map(|(name, (then, now))| {
             let d = |x: Option<u64>, y: Option<u64>| signed(x.unwrap_or(0), y.unwrap_or(0));
             CategoryDelta {
-                name: now.name.clone(),
+                name: name.to_owned(),
                 heap_bytes: d(now.heap_bytes, then.heap_bytes),
                 heap_allocations: d(now.heap_allocations, then.heap_allocations),
                 gpu_bytes: d(now.gpu_bytes, then.gpu_bytes),
@@ -665,13 +665,8 @@ pub fn export(world: &World, name: &str, path: Option<&str>) -> Result<PathBuf, 
         .ok_or_else(|| SnapshotError::Unknown(format!("no snapshot named `{name}`")))?;
     let snapshot = find(browser, name)?;
     let file = export_path(&root, name, path)?;
-    let write = |e: std::io::Error| SnapshotError::Write(format!("{}: {e}", file.display()));
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(write)?;
-    }
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, export_text(snapshot)).map_err(write)?;
-    std::fs::rename(&tmp, &file).map_err(write)?;
+    crate::atomic_write::write_atomic(&file, export_text(snapshot).as_bytes())
+        .map_err(SnapshotError::Write)?;
     Ok(file)
 }
 
@@ -795,7 +790,7 @@ fn snapshots_ui(ui: &mut egui::Ui, world: &mut World, report: Option<&Value>) {
                 ui.label(tr!("ed-memory-browser-name", "Name"));
                 // Agent twin: `editor.memory_snapshot { action: "take", name }`.
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut browser.name)
+                    crate::controls::floor_singleline(ui, &mut browser.name)
                         .hint_text(tr!("ed-memory-browser-snapshot-n", "Snapshot <n>"))
                         .desired_width(160.0),
                 );
@@ -1397,5 +1392,46 @@ mod tests {
             labels.iter().any(|n| n == "Snapshot 1 → Snapshot 2"),
             "the diff shows: {labels:?}"
         );
+    }
+
+    /// A category that only the first snapshot has is a loss, as a missing component or asset is.
+    #[test]
+    fn diff_reports_categories_missing_from_the_second_snapshot() {
+        let of = |name: &str, index: u64, subsystems: Value| {
+            snapshot_from_report(name, index, "process", &json!({ "subsystems": subsystems }), None)
+        };
+        let a = of(
+            "a",
+            1,
+            json!([{ "name": "render", "heap_bytes": 100, "gpu_bytes": 2048 }]),
+        );
+        let b = of("b", 2, json!([]));
+        let d = diff(&a, &b);
+        assert_eq!(d.categories.len(), 1, "{d:?}");
+        assert_eq!(d.categories[0].name, "render");
+        assert_eq!(
+            (d.categories[0].heap_bytes, d.categories[0].gpu_bytes),
+            (-100, -2048)
+        );
+    }
+
+    /// A failed export leaves no temporary file and never touches a neighbor's `.json.tmp`.
+    #[test]
+    fn failed_export_leaves_no_temp_file() {
+        let dir = regia_test_utils::unique_temp_dir("mem-export-fail");
+        let mut world = world();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(dir.clone()),
+        });
+        take(&mut world, Some("s")).expect("snapshot");
+        std::fs::create_dir(dir.join("blocked.json")).expect("blocker");
+        assert!(export(&world, "s", Some("blocked.json")).is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, ["blocked.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

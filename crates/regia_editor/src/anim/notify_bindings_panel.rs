@@ -8,14 +8,27 @@ use serde_json::json;
 struct Panel {
     asset: String,
     error: Option<String>,
+    /// A row edit the map refused, kept on screen until it is one the map takes (a name being
+    /// retyped is empty for a moment).
+    draft: Option<RowDraft>,
 }
 impl Default for Panel {
     fn default() -> Self {
         Self {
             asset: "anim/default.notifymap.ron".into(),
             error: None,
+            draft: None,
         }
     }
+}
+
+/// The refused edit of one row.
+struct RowDraft {
+    asset: String,
+    index: usize,
+    /// The stored row the edit was made on: another one there ends the draft.
+    stored: NotifyRow,
+    row: NotifyRow,
 }
 #[tracing::instrument(skip_all, name = "editor_notify_bindings_panel")]
 pub(super) fn show(ui: &mut egui::Ui, world: &mut World) {
@@ -24,7 +37,7 @@ pub(super) fn show(ui: &mut egui::Ui, world: &mut World) {
         ui.collapsing(tr!("ed-anim-notify-bindings", "Notify bindings"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr!("ed-anim-notify-map", "Map"));
-                ui.add(egui::TextEdit::singleline(&mut state.asset).desired_width(240.0));
+                ui.add(crate::controls::floor_singleline(ui, &mut state.asset).desired_width(240.0));
                 if ui.button(tr!("ed-anim-notify-load", "Load")).clicked() {
                     apply(world, &mut state, json!({"op": "load"}));
                 }
@@ -54,13 +67,26 @@ pub(super) fn show(ui: &mut egui::Ui, world: &mut World) {
                     .id_salt("notify-binding-rows")
                     .max_height(240.0)
                     .show(ui, |ui| {
-                        for (index, mut row) in map.rows.into_iter().enumerate() {
+                        for (index, stored) in map.rows.into_iter().enumerate() {
+                            let mut row = match &state.draft {
+                                Some(draft)
+                                    if draft.index == index
+                                        && draft.asset == state.asset
+                                        && draft.stored == stored =>
+                                {
+                                    draft.row.clone()
+                                }
+                                _ => stored.clone(),
+                            };
                             let before = row.clone();
                             let mut remove = false;
                             ui.push_id(index, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(tr!("ed-anim-notify-match", "Match"));
-                                    ui.add(egui::TextEdit::singleline(&mut row.r#match).desired_width(100.0));
+                                    ui.add(
+                                        crate::controls::floor_singleline(ui, &mut row.r#match)
+                                            .desired_width(100.0),
+                                    );
                                     let mut kind = row.action.kind();
                                     let names = [
                                         tr!("ed-anim-notify-sound", "Sound"),
@@ -105,30 +131,30 @@ pub(super) fn show(ui: &mut egui::Ui, world: &mut World) {
                                     }
                                     match &mut row.action {
                                         NotifyAction::Sound { event, bus } => {
-                                            ui.text_edit_singleline(event);
+                                            ui.add(crate::controls::floor_text_line(ui, event));
                                             optional_text(ui, &tr!("ed-anim-notify-bus", "Bus"), bus);
                                         }
                                         NotifyAction::Vfx { system, attach } => {
-                                            ui.text_edit_singleline(system);
+                                            ui.add(crate::controls::floor_text_line(ui, system));
                                             ui.checkbox(attach, tr!("ed-anim-notify-attach", "Attach"));
                                         }
                                         NotifyAction::Decal {
                                             decal,
                                             project_down_m,
                                         } => {
-                                            ui.text_edit_singleline(decal);
+                                            ui.add(crate::controls::floor_text_line(ui, decal));
                                             ui.label(tr!("ed-anim-notify-project", "Project down (m)"));
                                             ui.add(
                                                 egui::DragValue::new(project_down_m).range(0.001..=10000.0),
                                             );
                                         }
                                         NotifyAction::CameraShake { preset, radius } => {
-                                            ui.text_edit_singleline(preset);
+                                            ui.add(crate::controls::floor_text_line(ui, preset));
                                             ui.label(tr!("ed-anim-notify-radius", "Radius (m)"));
                                             ui.add(egui::DragValue::new(radius).range(0.001..=10000.0));
                                         }
                                         NotifyAction::Event { name } => {
-                                            ui.text_edit_singleline(name);
+                                            ui.add(crate::controls::floor_text_line(ui, name));
                                         }
                                     }
                                     ui.label(tr!("ed-anim-notify-cooldown", "Cooldown (s)"));
@@ -184,8 +210,16 @@ pub(super) fn show(ui: &mut egui::Ui, world: &mut World) {
                                 apply(
                                     world,
                                     &mut state,
-                                    json!({"op": "set_row", "index": index, "row": row}),
+                                    json!({"op": "set_row", "index": index, "row": &row}),
                                 );
+                                if state.error.is_some() {
+                                    state.draft = Some(RowDraft {
+                                        asset: state.asset.clone(),
+                                        index,
+                                        stored,
+                                        row,
+                                    });
+                                }
                             }
                             ui.separator();
                         }
@@ -211,7 +245,7 @@ fn optional_text(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
     let mut text = value.clone().unwrap_or_default();
     ui.label(label);
     if ui
-        .add(egui::TextEdit::singleline(&mut text).desired_width(90.0))
+        .add(crate::controls::floor_singleline(ui, &mut text).desired_width(90.0))
         .changed()
     {
         *value = (!text.is_empty()).then_some(text);
@@ -224,6 +258,7 @@ fn apply(world: &mut World, state: &mut Panel, edit: serde_json::Value) {
                 state.asset = asset.into();
             }
             state.error = None;
+            state.draft = None;
         }
         Err(error) => state.error = Some(error.message),
     }
@@ -268,7 +303,7 @@ mod tests {
         });
         let mut panel = Panel {
             asset: "anim\\default.notifymap.ron".into(),
-            error: None,
+            ..Panel::default()
         };
         apply(
             &mut world,
@@ -292,6 +327,91 @@ mod tests {
         );
         apply(&mut world, &mut panel, json!({"op":"undo"}));
         assert_eq!(std::fs::read(&path).expect("undo"), before);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    const SIZE: [f32; 2] = [1400.0, 900.0];
+
+    /// A project folder with a loaded map of `names`, one event row each.
+    fn world_with(folder: &str, names: &[&str]) -> (World, std::path::PathBuf) {
+        let dir = regia_test_utils::unique_temp_dir(folder);
+        std::fs::create_dir_all(&dir).expect("project root");
+        let mut world = World::new();
+        world.insert_resource(regia_agent::AgentSettings {
+            project_dir: Some(dir.clone()),
+        });
+        world.init_resource::<Panel>();
+        let rows = names
+            .iter()
+            .map(|n| NotifyRow::new(*n, NotifyAction::Event { name: "hit".into() }))
+            .collect();
+        world.resource_scope(|world, mut panel: Mut<Panel>| {
+            let ron = NotifyMap::new(rows).to_ron().expect("ron");
+            apply(world, &mut panel, json!({"op": "set", "ron": ron}));
+            assert!(panel.error.is_none(), "{:?}", panel.error);
+        });
+        (world, dir)
+    }
+
+    fn matches(world: &World) -> Vec<String> {
+        let asset = &world.resource::<Panel>().asset;
+        let map = world.resource::<NotifyMaps>().get(asset).expect("map");
+        map.rows.iter().map(|r| r.r#match.clone()).collect()
+    }
+
+    /// Opens the section and lets its animation finish.
+    fn open_section(ctx: &egui::Context, world: &mut World) {
+        use crate::canvas_keys::test_input::{frame, key, tab_to};
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        tab_to(ctx, SIZE, "Notify bindings", false, 20, |ui| show(ui, world));
+        let space = vec![key(egui::Key::Space, egui::Modifiers::NONE)];
+        for events in [space, vec![], vec![]] {
+            frame(ctx, SIZE, events, |ui| show(ui, world));
+        }
+    }
+
+    #[test]
+    fn a_name_can_be_cleared_and_typed_again() {
+        use crate::canvas_keys::test_input::{bounds_of, frame, key};
+        use egui::accesskit::Role;
+        use egui::{Event, Modifiers, PointerButton};
+        let (mut world, dir) = world_with("notify-panel-draft", &["F"]);
+        let ctx = egui::Context::default();
+        open_section(&ctx, &mut world);
+        let update = frame(&ctx, SIZE, vec![], |ui| show(ui, &mut world));
+        // The Match box follows its label, below the map row.
+        let match_box = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::TextInput && n.value() == Some("F"))
+            .find_map(|(_, n)| n.bounds())
+            .expect("match box");
+        let _ = bounds_of;
+        #[expect(clippy::cast_possible_truncation, reason = "screen points")]
+        let pos = egui::pos2(
+            match_box.x1 as f32 - 3.0,
+            (match_box.y0 + match_box.y1) as f32 * 0.5,
+        );
+        for pressed in [true, false] {
+            let click = Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&ctx, SIZE, vec![Event::PointerMoved(pos), click], |ui| {
+                show(ui, &mut world);
+            });
+        }
+        let backspace = vec![key(egui::Key::Backspace, Modifiers::NONE)];
+        frame(&ctx, SIZE, backspace, |ui| show(ui, &mut world));
+        assert_eq!(matches(&world), ["F"], "an empty name is not stored");
+        frame(&ctx, SIZE, vec![], |ui| show(ui, &mut world));
+        frame(&ctx, SIZE, vec![Event::Text("Jump*".into())], |ui| {
+            show(ui, &mut world);
+        });
+        assert_eq!(matches(&world), ["Jump*"]);
+        assert!(world.resource::<Panel>().error.is_none());
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 }

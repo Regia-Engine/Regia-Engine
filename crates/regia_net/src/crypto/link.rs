@@ -15,6 +15,9 @@ use super::{CryptoError, NOISE_PATTERN, SEALED_HEADER_BYTES, ServerIdentity, Ser
 use crate::socket::MAX_DATAGRAM_BYTES;
 
 const TAG_BYTES: usize = 16;
+/// Bytes added to a framed stream record: an 8-byte `(epoch << 56) | counter` big-endian header
+/// plus the 16-byte ChaCha20-Poly1305 authentication tag.
+pub const STREAM_RECORD_OVERHEAD_BYTES: usize = 8 + TAG_BYTES;
 /// The record counter stops one short of its field (Noise reserves the last nonce, revision 34
 /// § 5.1; the top byte of the field is the key epoch, ADR-2416).
 const COUNTER_LIMIT: u64 = RECORD_COUNTER_MASK;
@@ -297,6 +300,60 @@ impl SecureLink {
         plain.truncate(n);
         plain.remove(0);
         Ok((kind, plain))
+    }
+
+    /// Seals one framed stream record up to `max_record_bytes` total (8-byte big-endian
+    /// `(epoch << 56) | counter` header plus ChaCha20-Poly1305 ciphertext and 16-byte tag).
+    /// Uses the same send keys, counter discipline and [`RekeyPolicy`] as datagram traffic without
+    /// the UDP MTU cap (spec 127 § 8.2).
+    pub fn seal_record(&mut self, plaintext: &[u8], max_record_bytes: usize) -> Result<Vec<u8>, CryptoError> {
+        if self.next_counter >= COUNTER_LIMIT {
+            return Err(CryptoError::Exhausted);
+        }
+        let Some(total) = plaintext.len().checked_add(STREAM_RECORD_OVERHEAD_BYTES) else {
+            return Err(CryptoError::TooLarge);
+        };
+        if total > max_record_bytes {
+            return Err(CryptoError::TooLarge);
+        }
+        let counter = self.next_counter;
+        let (key, epoch) = self.send.key_for_next(&self.policy)?;
+        let mut out = vec![0u8; total];
+        let (head, cipher) = out.split_at_mut(8);
+        head.copy_from_slice(&((u64::from(epoch) << EPOCH_SHIFT) | counter).to_be_bytes());
+        key.seal(counter, plaintext, cipher)?;
+        self.send.note_sealed(cipher.len());
+        self.next_counter += 1;
+        Ok(out)
+    }
+
+    /// Opens one framed stream record sealed by [`Self::seal_record`]. Checks the counter and key
+    /// epoch before decryption and advances both only after the authentication tag verifies.
+    ///
+    /// A stream transport delivers records in order without loss, so the counter must be exactly
+    /// one past the last opened record (the first record carries counter 0): a dropped, reordered
+    /// or replayed record is [`CryptoError::Replay`]. A link that carries stream records must not
+    /// also [`Self::seal`] datagrams in the same direction, since those share the counter.
+    pub fn open_record(&mut self, record: &[u8], max_record_bytes: usize) -> Result<Vec<u8>, CryptoError> {
+        if record.len() < STREAM_RECORD_OVERHEAD_BYTES || record.len() > max_record_bytes {
+            return Err(CryptoError::Malformed);
+        }
+        let head: [u8; 8] = record[..8].try_into().map_err(|_| CryptoError::Malformed)?;
+        let word = u64::from_be_bytes(head);
+        let epoch = (word >> EPOCH_SHIFT) as u8;
+        let counter = word & RECORD_COUNTER_MASK;
+        let expected = self.window.newest().map_or(0, |newest| newest + 1);
+        if counter >= COUNTER_LIMIT || counter != expected {
+            return Err(CryptoError::Replay);
+        }
+        let ciphertext = &record[8..];
+        let pick = self.recv.pick(epoch, counter)?;
+        let mut plain = vec![0u8; ciphertext.len()];
+        let n = self.recv.key(&pick)?.open(counter, ciphertext, &mut plain)?;
+        self.window.commit(counter);
+        self.recv.commit(&pick, counter);
+        plain.truncate(n);
+        Ok(plain)
     }
 }
 
@@ -915,5 +972,72 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    #[test]
+    fn stream_records_round_trip_large_payloads_and_reject_tamper_and_replay() {
+        let (mut client, mut server) = pair();
+        let cap = 1 << 20;
+        let big = vec![0x5Au8; 600 * 1024];
+        let sealed = client.seal_record(&big, cap).expect("seal big");
+        assert_eq!(sealed.len(), big.len() + STREAM_RECORD_OVERHEAD_BYTES);
+        assert_eq!(server.open_record(&sealed, cap).expect("open big"), big);
+        assert_eq!(
+            server.open_record(&sealed, cap),
+            Err(CryptoError::Replay),
+            "replayed record is refused"
+        );
+        let frame = client.seal_record(b"frame", cap).expect("seal");
+        let mut tampered = frame.clone();
+        tampered[10] ^= 0x01;
+        assert_eq!(
+            server.open_record(&tampered, cap),
+            Err(CryptoError::Auth),
+            "tampered record is refused"
+        );
+        assert_eq!(
+            server
+                .open_record(&frame, cap)
+                .expect("untampered record still opens"),
+            b"frame"
+        );
+        client.rekey_now().expect("rekey");
+        let after = client.seal_record(b"rekeyed", cap).expect("seal after rekey");
+        assert_eq!(
+            server.open_record(&after, cap).expect("open after rekey"),
+            b"rekeyed"
+        );
+        assert_eq!(server.recv_epoch(), 1);
+        assert_eq!(
+            client.seal_record(&vec![0u8; cap], cap),
+            Err(CryptoError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn stream_records_refuse_a_dropped_or_reordered_record() {
+        let (mut client, mut server) = pair();
+        let cap = 1 << 20;
+        let first = client.seal_record(b"first", cap).expect("seal");
+        let second = client.seal_record(b"second", cap).expect("seal");
+        let third = client.seal_record(b"third", cap).expect("seal");
+        assert_eq!(
+            server.open_record(&second, cap),
+            Err(CryptoError::Replay),
+            "a record ahead of the first is refused"
+        );
+        assert_eq!(server.open_record(&first, cap).expect("open first"), b"first");
+        assert_eq!(
+            server.open_record(&third, cap),
+            Err(CryptoError::Replay),
+            "a record after a dropped one is refused"
+        );
+        assert_eq!(server.open_record(&second, cap).expect("open second"), b"second");
+        assert_eq!(server.open_record(&third, cap).expect("open third"), b"third");
+        assert_eq!(
+            server.open_record(&first, cap),
+            Err(CryptoError::Replay),
+            "an older record is refused"
+        );
     }
 }

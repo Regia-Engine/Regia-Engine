@@ -372,3 +372,70 @@ fn package_parity_unpaired_stills_exits_2_with_parity_still_unreadable() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `regia loc dialogue-sheet import --json` keeps stdout for its one report; the recordings a row
+/// names and the project lacks are warnings on stderr.
+#[test]
+fn a_sheet_import_with_missing_recordings_prints_one_object() {
+    let project = regia_test_utils::unique_temp_dir("json_cli_sheet");
+    for (path, text) in [
+        ("Regia.toml", "[project]\nname = \"G\"\nid = \"com.test.game\"\n"),
+        ("assets/localization/en/main.ftl", "dlg-intro-hello = Hello.\n"),
+        ("assets/localization/fr/main.ftl", ""),
+        (
+            "assets/dialogue/intro.dialogue.ron",
+            r#"(format_version: 1, name: "intro", lines: [
+                (id: "hello", speaker: "ranger", variants: [(sound: "audio/hello.ogg")]),
+            ])"#,
+        ),
+    ] {
+        let path = project.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(path, text).expect("fixture");
+    }
+    let csv = project.join("sheet.csv");
+    let out = regia(&[
+        "loc",
+        "dialogue-sheet",
+        "export",
+        "--project",
+        path_str(&project),
+        "--locale",
+        "fr",
+        "--csv",
+        path_str(&csv),
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let sheet = std::fs::read_to_string(&csv).expect("sheet");
+    let mut rows = regia_asset::csv::parse(&sheet).expect("rows");
+    let column = rows[0]
+        .fields
+        .iter()
+        .position(|c| c == "recording")
+        .expect("recording");
+    rows[1].fields[column] = "assets/localized/fr/audio/none.ogg".into();
+    std::fs::write(
+        &csv,
+        regia_asset::csv::to_string(&rows.into_iter().map(|r| r.fields).collect::<Vec<_>>()),
+    )
+    .expect("sheet");
+    let out = regia(&[
+        "loc",
+        "dialogue-sheet",
+        "import",
+        "--project",
+        path_str(&project),
+        "--locale",
+        "fr",
+        "--csv",
+        path_str(&csv),
+        "--json",
+    ]);
+    one_object(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("loc_sheet_missing_recording") && stderr.contains("none.ogg"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&project);
+}

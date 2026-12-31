@@ -2,7 +2,7 @@
 //! Character-controller acceptance scenarios on real rapier colliders (specs/15 § 6):
 //! stairs, walkable vs un-walkable slopes, moving and rotating platforms (jitter under
 //! 1 cm), and pushing dynamic bodies — all through the framework's movement state
-//! machine with the `RapierCharacterQuery` backend installed.
+//! machine with the `PhysicsCharacterQuery` backend installed.
 //!
 //! Provenance: the scenarios are the spec's own; the controller exercised is rapier3d's
 //! public `KinematicCharacterController` (Apache-2.0) through `regia_physics`.
@@ -13,7 +13,7 @@ use regia_app::prelude::*;
 use regia_core::math::{Quat, Vec3};
 use regia_framework::character::CharacterPlugin;
 use regia_framework::character::{
-    Character, CharacterInput, CharacterMovement, CharacterState, use_rapier_character_controller,
+    Character, CharacterInput, CharacterMovement, CharacterState, use_physics_character_controller,
 };
 use regia_physics::{CharacterBody, CharacterGround, Collider, ColliderShape, RigidBody, Velocity};
 use regia_scene::Transform;
@@ -30,7 +30,7 @@ fn character_app() -> App {
     app.insert_resource(fixed)
         .add_plugins(regia_physics::PhysicsPlugin)
         .add_plugins(CharacterPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     app
 }
 

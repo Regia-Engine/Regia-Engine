@@ -67,8 +67,9 @@ pub fn install() -> Result<(), JsValue> {
     Ok(())
 }
 
-/// Handles queued calls and advances pending work by one frame. The host calls it once per page
-/// frame with `performance.now()`.
+/// Advances pending work by one frame, then handles queued calls. The host calls it once per page
+/// frame with `performance.now()`. In that order the frame that takes a call is not one of the frames
+/// the call waits for: it ran before the call was known.
 pub fn pump(host: &mut dyn WebGameHost, now_ms: f64) {
     let _span = tracing::trace_span!("web_bridge_pump").entered();
     let resolved = STATE.with(|s| {
@@ -77,13 +78,13 @@ pub fn pump(host: &mut dyn WebGameHost, now_ms: f64) {
         let Some(state) = borrow.as_mut() else {
             return out;
         };
+        state.facade.tick(host, now_ms);
         for (text, resolve) in std::mem::take(&mut state.queue) {
             match state.facade.handle(host, &text) {
                 Answer::Now(frame) => out.push((resolve, encode(&frame))),
                 Answer::Later(seq) => state.waiting.push((seq, resolve)),
             }
         }
-        state.facade.tick(host, now_ms);
         for reply in state.facade.take_completed() {
             if let Some(at) = state.waiting.iter().position(|(seq, _)| *seq == reply.seq) {
                 let (_, resolve) = state.waiting.remove(at);

@@ -544,14 +544,27 @@ pub fn read_level_source(path: &Path) -> Result<SceneFile, LevelDirError> {
 /// (`<level>.<layer>.layer.ron`, [`crate::layer_file`]) are folded back in.
 pub fn read_level_as_stored(path: &Path) -> Result<SceneFile, LevelDirError> {
     let (file, dir) = level_paths(path);
-    let mut scene = match level_form(path)? {
-        LevelForm::Dir => read_level_dir(&dir)?.0,
-        LevelForm::File => {
-            let text = std::fs::read_to_string(&file).map_err(|e| LevelDirError::io(&file, e))?;
-            SceneFile::from_ron_str(&text)?
+    match level_form(path)? {
+        LevelForm::Dir => {
+            let (scene, _) = read_level_dir_unvalidated(&dir)?;
+            assemble_level(&file, scene)
         }
-    };
-    crate::layer_file::merge_layer_files_of(&file, &mut scene)?;
+        LevelForm::File => read_level_file(&file),
+    }
+}
+
+/// Reads a single-file level with its layer files folded in.
+pub(crate) fn read_level_file(file: &Path) -> Result<SceneFile, LevelDirError> {
+    let text = std::fs::read_to_string(file).map_err(|e| LevelDirError::io(file, e))?;
+    assemble_level(file, SceneFile::from_ron_str_unvalidated(&text)?)
+}
+
+/// Folds the layer files of the level at `level` into its own records, then validates the whole: a
+/// parent link may lead from the level into a layer file, so neither part is valid by itself.
+fn assemble_level(level: &Path, mut scene: SceneFile) -> Result<SceneFile, LevelDirError> {
+    crate::layer_file::merge_layer_files_of(level, &mut scene)?;
+    // The merge returns early for a level with no layer files.
+    scene.validate()?;
     Ok(scene)
 }
 
@@ -837,6 +850,14 @@ fn read_raw(root: &Path) -> Result<RawLevelDir, LevelDirError> {
 /// report of what was read. Every file must declare the same scene version
 /// (`mixed_scene_versions` otherwise); the assembled file is migrated once and validated.
 pub fn read_level_dir(root: &Path) -> Result<(SceneFile, LevelDirReport), LevelDirError> {
+    let (scene, report) = read_level_dir_unvalidated(root)?;
+    scene.validate()?;
+    Ok((scene, report))
+}
+
+/// [`read_level_dir`] without the final validation, for a level that also has layer files: only the
+/// assembled level can be checked ([`crate::layer_file::merge_layer_files_of`]).
+pub fn read_level_dir_unvalidated(root: &Path) -> Result<(SceneFile, LevelDirReport), LevelDirError> {
     let _span = tracing::info_span!("level_dir_read", root = %root.display()).entered();
     let (header, entities, report) = read_raw(root)?;
     let version = header.scene_format_version;
@@ -852,7 +873,7 @@ pub fn read_level_dir(root: &Path) -> Result<(SceneFile, LevelDirReport), LevelD
         entities: entities.into_iter().map(|(_, f)| f.entity).collect(),
         resources: header.resources,
     };
-    scene.finish_load()?;
+    scene.normalize_and_migrate()?;
     Ok((scene, report))
 }
 
@@ -874,10 +895,15 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let result = (|| {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        regia_core::atomic_file::sync_file(&regia_core::atomic_file::HostFileOps, &file, path)?;
         #[cfg(not(target_arch = "wasm32"))]
         drop(file);
-        std::fs::rename(&tmp, path)
+        regia_core::atomic_file::rename_replace(
+            &regia_core::atomic_file::HostFileOps,
+            &tmp,
+            path,
+            regia_core::atomic_file::ReadOnlyTarget::Refuse,
+        )
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -974,7 +1000,7 @@ pub fn read_level_dir_naming(root: &Path) -> Result<EntityNaming, LevelDirError>
 /// every write, the header's included, succeeded (spec 37 § 3.4: a failed write deletes nothing).
 pub fn write_level_dir(root: &Path, scene: &SceneFile) -> Result<LevelDirWriteReport, LevelDirError> {
     let naming = resolve_existing_naming(root)?.unwrap_or(EntityNaming::Guid);
-    write_level_dir_impl(root, scene, None, naming)
+    write_level_dir_using(root, scene, None, naming, change_file)
 }
 
 /// Writes `scene` as a level directory using the explicit [`EntityNaming`] policy.
@@ -983,7 +1009,7 @@ pub fn write_level_dir_with_naming(
     scene: &SceneFile,
     naming: EntityNaming,
 ) -> Result<LevelDirWriteReport, LevelDirError> {
-    write_level_dir_impl(root, scene, None, naming)
+    write_level_dir_using(root, scene, None, naming, change_file)
 }
 
 /// Like [`write_level_dir`], but only the entities in `dirty` (and the header when
@@ -995,7 +1021,7 @@ pub fn write_level_dir_dirty(
     dirty: &LevelDirtySet,
 ) -> Result<LevelDirWriteReport, LevelDirError> {
     let naming = resolve_existing_naming(root)?.unwrap_or(EntityNaming::Guid);
-    write_level_dir_impl(root, scene, Some(dirty), naming)
+    write_level_dir_using(root, scene, Some(dirty), naming, change_file)
 }
 
 /// Like [`write_level_dir_dirty`], with an explicit [`EntityNaming`] policy.
@@ -1008,18 +1034,31 @@ pub fn write_level_dir_dirty_with_naming(
     dirty: &LevelDirtySet,
     naming: EntityNaming,
 ) -> Result<LevelDirWriteReport, LevelDirError> {
-    if resolve_existing_naming(root)?.is_some_and(|existing| existing != naming) {
-        return write_level_dir_impl(root, scene, None, naming);
-    }
-    write_level_dir_impl(root, scene, Some(dirty), naming)
+    write_level_dir_using(root, scene, Some(dirty), naming, change_file)
 }
 
-fn write_level_dir_impl(
+pub(crate) fn change_file(path: &Path, bytes: Option<&[u8]>) -> std::io::Result<()> {
+    match bytes {
+        Some(data) => write_atomic(path, data),
+        None => std::fs::remove_file(path),
+    }
+}
+
+/// Serializes a directory-form level with caller-controlled file publication. Each changed
+/// file is passed to `change`; a deletion carries no bytes. A naming change rewrites all entities.
+pub fn write_level_dir_using(
     root: &Path,
     scene: &SceneFile,
     dirty: Option<&LevelDirtySet>,
     naming: EntityNaming,
+    mut change: impl FnMut(&Path, Option<&[u8]>) -> std::io::Result<()>,
 ) -> Result<LevelDirWriteReport, LevelDirError> {
+    let dirty =
+        if dirty.is_some() && resolve_existing_naming(root)?.is_some_and(|existing| existing != naming) {
+            None
+        } else {
+            dirty
+        };
     let _span =
         tracing::info_span!("level_dir_write", root = %root.display(), entities = scene.entities.len())
             .entered();
@@ -1046,7 +1085,7 @@ fn write_level_dir_impl(
             report.unchanged += 1;
             continue;
         }
-        write_atomic(&path, text.as_bytes()).map_err(|e| fail(&path, e, &report.written))?;
+        change(&path, Some(text.as_bytes())).map_err(|e| fail(&path, e, &report.written))?;
         report.written.push(path);
     }
 
@@ -1058,7 +1097,7 @@ fn write_level_dir_impl(
         if std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
             report.unchanged += 1;
         } else {
-            write_atomic(&path, text.as_bytes()).map_err(|e| fail(&path, e, &report.written))?;
+            change(&path, Some(text.as_bytes())).map_err(|e| fail(&path, e, &report.written))?;
             report.written.push(path);
         }
     }
@@ -1084,7 +1123,7 @@ fn write_level_dir_impl(
                 continue;
             }
         }
-        std::fs::remove_file(&path).map_err(|e| fail(&path, e, &report.written))?;
+        change(&path, None).map_err(|e| fail(&path, e, &report.written))?;
         if let Some(shard) = path.parent()
             && std::fs::read_dir(shard).is_ok_and(|mut it| it.next().is_none())
         {
@@ -1101,22 +1140,18 @@ fn write_level_dir_impl(
 /// `level_file` in). The layer files stay on disk: a caller that removes `level_file` removes
 /// them with it, since the next read of `out_dir` would otherwise fold them in a second time.
 pub fn split_level_file(level_file: &Path, out_dir: &Path) -> Result<LevelDirWriteReport, LevelDirError> {
-    let text = std::fs::read_to_string(level_file).map_err(|e| LevelDirError::io(level_file, e))?;
-    let mut scene = SceneFile::from_ron_str(&text)?;
-    crate::layer_file::merge_layer_files_of(level_file, &mut scene)?;
-    write_level_dir(out_dir, &scene)
+    write_level_dir(out_dir, &read_level_file(level_file)?)
 }
 
 /// Converts a single-file level to the directory form using an explicit [`EntityNaming`] policy
-/// (lossless; the scene is migrated to the current version on the way).
+/// (lossless; the scene is migrated to the current version on the way and its layer files are
+/// folded in, see [`split_level_file`]).
 pub fn split_level_file_with_naming(
     level_file: &Path,
     out_dir: &Path,
     naming: EntityNaming,
 ) -> Result<LevelDirWriteReport, LevelDirError> {
-    let text = std::fs::read_to_string(level_file).map_err(|e| LevelDirError::io(level_file, e))?;
-    let scene = SceneFile::from_ron_str(&text)?;
-    write_level_dir_with_naming(out_dir, &scene, naming)
+    write_level_dir_with_naming(out_dir, &read_level_file(level_file)?, naming)
 }
 
 /// Converts a level directory to the single-file form (entities in guid order), written
@@ -1124,8 +1159,8 @@ pub fn split_level_file_with_naming(
 /// output is the level as its readers see it whatever stem it is written under. They stay on
 /// disk for the caller that removes `root` to remove with them (see [`split_level_file`]).
 pub fn merge_level_dir(root: &Path, out_file: &Path) -> Result<(), LevelDirError> {
-    let (mut scene, _) = read_level_dir(root)?;
-    crate::layer_file::merge_layer_files_of(root, &mut scene)?;
+    let (scene, _) = read_level_dir_unvalidated(root)?;
+    let scene = assemble_level(root, scene)?;
     let text = scene.to_ron_string()?;
     write_atomic(out_file, text.as_bytes()).map_err(|e| LevelDirError::io(out_file, e))
 }
@@ -1148,7 +1183,7 @@ pub fn level_dir_versions(root: &Path) -> Result<(u32, u32, u32), LevelDirError>
 /// Rewrites every file of a level directory at the latest versions, keeping the directory form.
 /// Unlike [`read_level_dir`] it accepts mixed scene versions: records are migrated in groups of
 /// equal version (the header's resources with the header's group), then reassembled and
-/// validated.
+/// validated, together with the layer files beside the directory. Those are not rewritten.
 pub fn upgrade_level_dir(root: &Path) -> Result<LevelDirWriteReport, LevelDirError> {
     let (header, entities, _) = read_raw(root)?;
     let mut groups: BTreeMap<u32, Vec<SceneEntity>> = BTreeMap::new();
@@ -1183,8 +1218,21 @@ pub fn upgrade_level_dir(root: &Path) -> Result<LevelDirWriteReport, LevelDirErr
         entities: all,
         resources,
     };
-    scene.validate()?;
+    validate_with_layers(root, &scene)?;
     write_level_dir_with_naming(root, &scene, header.entity_naming)
+}
+
+/// Validates `scene`, the own records of the level at `level` (either spelling), together with the
+/// layer files on disk beside it. `scene` itself is not changed.
+///
+/// # Errors
+/// As [`crate::layer_file::merge_layer_files_of`], and when the assembled level is not valid.
+pub fn validate_with_layers(level: &Path, scene: &SceneFile) -> Result<(), LevelDirError> {
+    if crate::layer_file::list_layer_files(level)?.is_empty() {
+        scene.validate()?;
+        return Ok(());
+    }
+    crate::layer_file::merge_layer_files_of(level, &mut scene.clone())
 }
 
 #[cfg(test)]

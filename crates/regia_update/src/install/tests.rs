@@ -328,6 +328,46 @@ fn a_rename_that_keeps_failing_puts_the_old_version_back() {
     assert!(install.journal().is_none());
 }
 
+/// When the undo of a failed swap fails too, the old entries are only in `previous/`: the journal that says so
+/// stays, and the next start puts them back.
+#[test]
+fn a_failed_undo_keeps_the_journal_and_the_next_start_repairs_it() {
+    for at_the_end in [false, true] {
+        let (_s, root, install) = setup("undo-fails");
+        let before = snapshot(&root);
+        install.fail_probation_write(at_the_end);
+        // The renames fail from the second entry on, or once the last one (`OLD-NOTES.txt`) is in place.
+        let hook = install.clone();
+        let mut moved = 0;
+        let err = install
+            .swap_observed(&v("0.1.0"), &v("0.2.0"), &mut |name| {
+                moved += 1;
+                if at_the_end && name == "OLD-NOTES.txt" {
+                    hook.fail_next_renames(RENAME_TRIES);
+                } else if !at_the_end && moved == 1 {
+                    hook.fail_next_renames(2 * RENAME_TRIES);
+                }
+            })
+            .err()
+            .unwrap_or_else(|| panic!("the swap fails"));
+        assert!(
+            err.message().contains("could not finish updating or go back"),
+            "{err:?}"
+        );
+        assert_ne!(snapshot(&root), before, "{at_the_end}: the undo did not finish");
+        assert!(
+            install.journal().is_some_and(|j| j.phase == Phase::Swapping),
+            "{at_the_end}: the journal stays"
+        );
+        install.fail_next_renames(0);
+        install.fail_probation_write(false);
+        let next = Install::new(&root, &layout());
+        assert!(next.recover().is_some_and(|done| done.is_ok()), "{at_the_end}");
+        assert_eq!(snapshot(&root), before, "{at_the_end}");
+        assert!(next.journal().is_none());
+    }
+}
+
 #[test]
 fn a_damaged_journal_is_set_aside_and_reported() {
     let (_s, root, install) = setup("damaged");
@@ -336,6 +376,54 @@ fn a_damaged_journal_is_set_aside_and_reported() {
     assert!(err.is_err());
     assert!(root.join(".update/journal.json.bad").exists());
     assert!(install.recover().is_none(), "reported once");
+}
+
+/// A swap started over an unfinished one would clear the `previous/` folder that the unfinished one needs.
+#[test]
+fn a_swap_over_an_unfinished_one_is_refused() {
+    for damaged in [false, true] {
+        let (scratch, root, install) = setup("unfinished");
+        staged(&install, &scratch, "0.2.0");
+        install.cut_after_renames(2);
+        assert!(install.swap(&v("0.1.0"), &v("0.2.0")).is_err(), "cut");
+        if damaged {
+            write(&root.join(".update/journal.json"), "{not json");
+        }
+        staged(&install, &scratch, "0.3.0");
+        let kept = snapshot(&root.join(".update/previous"));
+        let journal = read(root.join(".update/journal.json"));
+        assert!(!kept.is_empty());
+        assert!(install.swap(&v("0.1.0"), &v("0.3.0")).is_err(), "{damaged}");
+        assert_eq!(snapshot(&root.join(".update/previous")), kept, "{damaged}");
+        assert_eq!(read(root.join(".update/journal.json")), journal, "{damaged}");
+    }
+}
+
+/// A journal that stays after a finished recovery would be recovered again at every start, so the caller must not
+/// hear that the recovery is done: a server that restarts on it would never serve.
+#[test]
+fn a_recovery_whose_journal_stays_is_not_reported_as_done() {
+    let (scratch, root, install) = setup("journal-stays");
+    let before = snapshot(&root);
+    staged(&install, &scratch, "0.2.0");
+    install.cut_after_renames(2);
+    assert!(install.swap(&v("0.1.0"), &v("0.2.0")).is_err(), "cut");
+    install.fail_journal_removal(true);
+    for _ in 0..2 {
+        assert!(install.recover().is_some_and(|done| done.is_err()));
+        assert_eq!(snapshot(&root), before);
+    }
+    install.fail_journal_removal(false);
+    assert!(install.recover().is_some_and(|done| done.is_ok()));
+    assert_eq!(snapshot(&root), before);
+
+    staged(&install, &scratch, "0.2.0");
+    install
+        .swap(&v("0.1.0"), &v("0.2.0"))
+        .unwrap_or_else(|err| panic!("{err:?}"));
+    install.fail_journal_removal(true);
+    assert!(install.roll_back().is_err());
+    assert_eq!(snapshot(&root), before);
 }
 
 #[test]
@@ -574,4 +662,79 @@ fn mobile_and_mac_bundle_rules_are_constant() {
     } else {
         assert!(here.is_none());
     }
+}
+
+/// What the game writes at run time stays the player's, also when a release ships an entry of the same name.
+#[test]
+fn a_release_that_ships_a_kept_name_does_not_touch_the_player_s_data() {
+    let (_s, root, install) = setup("keep-shipped");
+    write(&install.staging().join("saves/readme.txt"), "shipped");
+    install
+        .swap(&v("0.1.0"), &v("0.2.0"))
+        .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(install.version(), Some(v("0.2.0")));
+    assert_eq!(read(root.join("saves/slot1")), "progress");
+    assert!(!root.join("saves/readme.txt").exists());
+    assert!(!root.join(".update/previous/saves").exists());
+    write(&root.join("saves/slot2"), "later");
+    install.roll_back().unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(read(root.join("saves/slot1")), "progress");
+    assert_eq!(read(root.join("saves/slot2")), "later");
+}
+
+/// A swap whose own rollback fails keeps the journal and the old files: the next start puts the old version back,
+/// and a second update does not clear them away.
+#[test]
+fn a_failed_rollback_keeps_the_journal_for_the_next_start() {
+    let (s, root, install) = setup("rollback-fails");
+    let before = snapshot(&root);
+    let mut moved = 0;
+    let err = install
+        .swap_observed(&v("0.1.0"), &v("0.2.0"), &mut |_| {
+            moved += 1;
+            if moved == 2 {
+                // The third entry's move and the rollback's first move both use up their tries.
+                install.fail_next_renames(2 * RENAME_TRIES);
+            }
+        })
+        .err()
+        .unwrap_or_else(|| panic!("the swap went through"));
+    assert!(
+        err.message().contains("or go back to the version it had"),
+        "{err:?}"
+    );
+    assert_eq!(install.journal().map(|j| j.phase), Some(Phase::Swapping));
+    staged(&install, &s, "0.2.0");
+    assert!(
+        install.swap(&v("0.1.0"), &v("0.2.0")).is_err(),
+        "no swap over an unfinished one"
+    );
+    assert!(install.recover().is_some_and(|done| done.is_ok()));
+    assert_eq!(snapshot(&root), before);
+    assert!(install.journal().is_none());
+}
+
+#[test]
+fn a_failed_rollback_after_a_failed_probation_write_keeps_the_journal() {
+    let (_s, root, install) = setup("probation-rollback-fails");
+    let before = snapshot(&root);
+    let mut left = fs::read_dir(install.staging()).map_or(0, Iterator::count)
+        + usize::from(root.join("OLD-NOTES.txt").exists());
+    install.fail_probation_write(true);
+    let err = install
+        .swap_observed(&v("0.1.0"), &v("0.2.0"), &mut |_| {
+            left -= 1;
+            if left == 0 {
+                install.fail_next_renames(RENAME_TRIES);
+            }
+        })
+        .err()
+        .unwrap_or_else(|| panic!("the swap went through"));
+    assert!(
+        err.message().contains("or go back to the version it had"),
+        "{err:?}"
+    );
+    assert_eq!(install.journal().map(|j| j.phase), Some(Phase::Swapping));
+    assert!(install.recover().is_some_and(|done| done.is_ok()));
+    assert_eq!(snapshot(&root), before);
 }

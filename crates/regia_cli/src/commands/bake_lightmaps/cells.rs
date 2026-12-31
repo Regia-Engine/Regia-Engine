@@ -35,6 +35,7 @@ use std::time::Instant;
 use clap::Args;
 use regia_agent::bake_export::slash;
 use regia_asset::lightmap::{Lightmap, LightmapBakeInfo, LightmapContents, LightmapLayout};
+use regia_asset_pipeline::atlas::AtlasBackend;
 use regia_core::id::Guid;
 use regia_pt::lightmap::cells::{
     BorderAxis, CELL_BAKE_INDEX_FILE, CELL_BAKE_INDEX_VERSION, CELL_LIGHTMAP_EXPOSURE, CellBakeIndex,
@@ -132,12 +133,36 @@ pub fn partition(
         .grid()
         .map_err(|e| LightmapCommandError::new(CELLS_NOT_STREAMED, None, e.to_string()))?;
     let mut by_entity: BTreeMap<Guid, Vec<usize>> = BTreeMap::new();
+    let mut layer_chunks: Vec<usize> = Vec::new();
     for part in parts {
-        let root = roots.get(&part.key.entity).copied().unwrap_or(part.key.entity);
-        by_entity.entry(root).or_default().push(part.instance);
+        if let Some(key) = part.key {
+            let root = roots.get(&key.entity).copied().unwrap_or(key.entity);
+            by_entity.entry(root).or_default().push(part.instance);
+        } else {
+            layer_chunks.push(part.instance);
+        }
     }
     let limit = settings.max_entity_extent_cells * settings.cell_size_m;
     let mut out = CellPartition::default();
+    for k in layer_chunks {
+        let cell = match instance_world_bounds(scene, k) {
+            Some((a, b)) if a[0].is_finite() && f64::from((b[0] - a[0]).max(b[2] - a[2])) <= limit => {
+                let (cx, cz) = (0.5 * (a[0] + b[0]), 0.5 * (a[2] + b[2]));
+                Some(
+                    grid.cell_of(f64::from(cx), f64::from(cz))
+                        .map_err(|e| LightmapCommandError::new(CELLS_NOT_STREAMED, None, e.to_string()))?,
+                )
+            }
+            _ => None,
+        };
+        match cell {
+            Some(c) => out.cells.entry(c).or_default().push(k),
+            None => {
+                out.always.push(k);
+                out.always_entities += 1;
+            }
+        }
+    }
     for (guid, instances) in &by_entity {
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
@@ -296,6 +321,11 @@ fn input_hash(
         )
         .as_bytes(),
     );
+    // Only another backend than the default changes the key, so cells baked before the option
+    // existed stay valid.
+    if args.backend != AtlasBackend::default() {
+        h.update(format!("|atlas-backend={}", args.backend).as_bytes());
+    }
     h.update(
         format!(
             "{:?}|{:?}|{:?}|{:?}",
@@ -304,7 +334,13 @@ fn input_hash(
         .as_bytes(),
     );
     for part in parts {
-        h.update(format!("{:?}|{}|{}", part.key, part.density_scale, part.receive).as_bytes());
+        h.update(
+            format!(
+                "{:?}|{:?}|{}|{}",
+                part.key, part.layer_chunk, part.density_scale, part.receive
+            )
+            .as_bytes(),
+        );
         let Some(inst) = scene.instances.get(part.instance) else {
             continue;
         };
@@ -431,7 +467,7 @@ fn empty_primary(contents: u32) -> Result<Lightmap, LightmapCommandError> {
 }
 
 /// Bakes `laid` on the CPU or the GPU (as the single-level bake does), checkpointed beside `out`
-/// with `--checkpoint`.
+/// with `--checkpoint`. The checkpoint stays: [`execute`] removes it when the run's files are written.
 fn bake_one(
     args: &BakeLightmapsArgs,
     laid: &super::LaidOut,
@@ -634,16 +670,23 @@ pub fn execute(args: &BakeLightmapsArgs) -> Result<Value, LightmapCommandError> 
     let by_key: HashMap<(Guid, u32), usize> = lb
         .parts
         .iter()
-        .map(|p| ((p.key.entity, p.key.part), p.instance))
+        .filter_map(|p| p.key.map(|k| ((k.entity, k.part), p.instance)))
         .collect();
     let parts_of = |instances: &[usize]| -> Vec<&InstancePart> {
         let set: BTreeSet<usize> = instances.iter().copied().collect();
         let mut v: Vec<&InstancePart> = lb.parts.iter().filter(|p| set.contains(&p.instance)).collect();
-        v.sort_by_key(|p| (p.key.entity, p.key.part));
+        v.sort_by_key(|p| {
+            (
+                p.key.map(|k| (k.entity, k.part)),
+                p.layer_chunk.as_ref().map(|lc| (lc.layer.as_str(), lc.x, lc.z)),
+            )
+        });
         v
     };
     let receivers_of = |instances: &[usize]| parts_of(instances).iter().any(|p| p.receive);
 
+    // The outputs baked in this run: their checkpoints go once the index names every file.
+    let mut finished: Vec<PathBuf> = Vec::new();
     // The primary: the always-loaded set's receivers against the whole level.
     let primary_started = Instant::now();
     let primary_hash = input_hash(&lb.scene, &parts_of(&part.always), args, "primary");
@@ -669,6 +712,7 @@ pub fn execute(args: &BakeLightmapsArgs) -> Result<Value, LightmapCommandError> 
             empty_primary(flat.contents(&bake) & LightmapContents::KNOWN)?
         };
         write_map(&primary, &primary_out)?;
+        finished.push(primary_out.clone());
     }
     let primary_json = json!({
         "out": slash(&primary_out),
@@ -734,6 +778,7 @@ pub fn execute(args: &BakeLightmapsArgs) -> Result<Value, LightmapCommandError> 
         h.dirty = true;
         held.insert(c, h);
         baked.insert(c);
+        finished.push(out);
     }
     lap("bake", &mut timings);
 
@@ -793,6 +838,11 @@ pub fn execute(args: &BakeLightmapsArgs) -> Result<Value, LightmapCommandError> 
     };
     regia_agent::bake_export::write_atomic(&index_path, index.to_text().as_bytes())
         .map_err(|e| LightmapCommandError::new("lightmap_io", Some(slash(&index_path)), e.to_string()))?;
+    for out in &finished {
+        if let Ok(Some(plan)) = args.checkpoint.plan(out) {
+            let _ = regia_pt::checkpoint::remove_checkpoint(&plan.path);
+        }
+    }
     lap("write", &mut timings);
     let worst = |pick: fn(&Value) -> f64| seams.iter().map(pick).fold(0.0f64, f64::max);
     let direction_seam_texels: u64 = seams
@@ -1005,6 +1055,7 @@ mod tests {
                 lux: 50_000.0,
             }),
             unwrap: UnwrapMode::Atlas,
+            backend: AtlasBackend::default(),
             atlas_size: None,
             seam_budget: None,
             out: None,
@@ -1344,6 +1395,9 @@ mod tests {
             let mut a = args(&level);
             a.threads = threads;
             a.checkpoint.checkpoint = checkpoint;
+            // Every batch writes the checkpoint: one per minute would write none in this bake.
+            a.checkpoint.checkpoint_seconds = 0.0;
+            a.checkpoint.checkpoint_batch = 256;
             a.out = Some(dir.join(out));
             bake(&a).expect("cells");
             files(&dir.join(format!("{}.cells", out.trim_end_matches(".flmap"))))
@@ -1352,9 +1406,9 @@ mod tests {
         assert_eq!(a.len(), 4);
         assert_eq!(a, run(3, false, "b.flmap"));
         assert_eq!(a, run(2, true, "c.flmap"));
-        let left: Vec<_> = std::fs::read_dir(dir.join("c.cells"))
-            .expect("dir")
-            .flatten()
+        let left: Vec<_> = [dir.clone(), dir.join("c.cells")]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).expect("dir").flatten())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".bakeck"))
             .collect();
         assert!(left.is_empty(), "checkpoints are removed when a cell finishes");
@@ -1424,10 +1478,11 @@ mod tests {
         let parts: Vec<InstancePart> = (0..6)
             .map(|k| InstancePart {
                 instance: k,
-                key: regia_asset::lightmap::LightmapEntryKey {
+                key: Some(regia_asset::lightmap::LightmapEntryKey {
                     entity: g(k as u128 + 1),
                     part: 0,
-                },
+                }),
+                layer_chunk: None,
                 label: String::new(),
                 density_scale: 1.0,
                 receive: true,

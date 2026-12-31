@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::ChunkError;
+use crate::hash::{Sha256, hex_encode};
 use crate::scan::{Node, NodeKind, Unit};
 
 /// One member read back from an archive. Pax headers are applied, not returned.
@@ -33,12 +34,26 @@ pub(crate) enum MemberKind {
     Symlink,
 }
 
+/// First file size, 8 GiB, that the 11 octal digits of a ustar size field cannot hold. The writer refuses such a
+/// file with `tar_invalid`.
+pub(crate) const SIZE_LIMIT: u64 = 1 << 33;
+
 /// Writes `units` to `path`. The stored node is a file or a symlink; extra hard links follow it.
 ///
 /// # Errors
 ///
-/// `io_error`, `path_too_long`, or `tar_invalid` when a path cannot be encoded.
+/// `io_error`, `path_too_long`, or `tar_invalid` when a path cannot be encoded or a file is [`SIZE_LIMIT`] or
+/// larger. A size is checked before anything is written.
 pub(crate) fn write_units(path: &Path, units: &[Unit]) -> Result<(), ChunkError> {
+    if let Some(unit) = units.iter().find(|unit| unit.stored.size >= SIZE_LIMIT) {
+        return Err(ChunkError::new(
+            "tar_invalid",
+            format!(
+                "{} is {} bytes; a chunk archive holds files below {SIZE_LIMIT} bytes (8 GiB)",
+                unit.stored.rel, unit.stored.size
+            ),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| ChunkError::io(parent, &err))?;
     }
@@ -56,13 +71,20 @@ pub(crate) fn write_units(path: &Path, units: &[Unit]) -> Result<(), ChunkError>
     Ok(())
 }
 
-/// Reads members until the end blocks.
+/// Largest pax extended header read, in bytes (64 KiB). The writer stores at most a path of 4096 bytes and a link
+/// target in one.
+pub(crate) const MAX_PAX: u64 = 64 * 1024;
+
+/// Reads members until the end blocks. File data is hashed as it is read; no memory is reserved from a size the
+/// archive states, and a pax header over [`MAX_PAX`] is refused.
 ///
 /// # Errors
 ///
 /// `io_error` or `tar_invalid`.
 pub(crate) fn read_members(path: &Path) -> Result<Vec<Member>, ChunkError> {
-    let mut file = File::open(path).map_err(|err| ChunkError::io(path, &err))?;
+    let mut file = std::io::BufReader::new(
+        regia_core::regular_file::open(path).map_err(|err| ChunkError::io(path, &err))?,
+    );
     let mut members = Vec::new();
     let mut pending_path: Option<String> = None;
     let mut pending_link: Option<String> = None;
@@ -90,22 +112,19 @@ pub(crate) fn read_members(path: &Path) -> Result<Vec<Member>, ChunkError> {
             .map_err(|_| ChunkError::new("tar_invalid", format!("{}: bad size field", path.display())))?;
         let name = header_name(&header)?;
         let linkname = field_text(&header[157..257]);
-        let padded = size.div_ceil(512) * 512;
-        let mut body = vec![
-            0u8;
-            usize::try_from(padded).map_err(|_| {
-                ChunkError::new("tar_invalid", "member is larger than this process can read")
-            })?
-        ];
-        if padded > 0 {
-            file.read_exact(&mut body)
-                .map_err(|err| ChunkError::io(path, &err))?;
-        }
-        let payload = body
-            .get(..usize::try_from(size).unwrap_or(body.len()))
-            .unwrap_or(&body);
         if typeflag == b'x' || typeflag == b'g' {
-            let text = std::str::from_utf8(payload).map_err(|_| {
+            if size > MAX_PAX {
+                return Err(ChunkError::new(
+                    "tar_invalid",
+                    format!(
+                        "{}: a pax header of {size} bytes is over the {MAX_PAX} byte limit",
+                        path.display()
+                    ),
+                ));
+            }
+            let mut payload = Vec::new();
+            read_payload(&mut file, size, path, |bytes| payload.extend_from_slice(bytes))?;
+            let text = std::str::from_utf8(&payload).map_err(|_| {
                 ChunkError::new(
                     "tar_invalid",
                     format!("{}: pax header is not UTF-8", path.display()),
@@ -135,7 +154,9 @@ pub(crate) fn read_members(path: &Path) -> Result<Vec<Member>, ChunkError> {
                 ));
             }
         };
-        let file_sha256 = (kind == MemberKind::File).then(|| crate::sha256_hex(payload));
+        let mut hasher = Sha256::new();
+        read_payload(&mut file, size, path, |bytes| hasher.update(bytes))?;
+        let file_sha256 = (kind == MemberKind::File).then(|| hex_encode(&hasher.finish()));
         members.push(Member {
             name: member_name,
             kind,
@@ -266,7 +287,8 @@ fn write_node(out: &mut impl Write, node: &Node, hard_target: Option<&str>) -> R
     out.write_all(&header)
         .map_err(|err| ChunkError::new("io_error", err.to_string()))?;
     if typeflag == b'0' {
-        let mut input = File::open(&node.abs).map_err(|err| ChunkError::io(&node.abs, &err))?;
+        let mut input =
+            regia_core::regular_file::open(&node.abs).map_err(|err| ChunkError::io(&node.abs, &err))?;
         let copied = std::io::copy(&mut input, out).map_err(|err| ChunkError::io(&node.abs, &err))?;
         if copied != size {
             return Err(ChunkError::new(
@@ -424,13 +446,17 @@ fn parse_pax(text: &str) -> Result<std::collections::BTreeMap<String, String>, C
             .ok()
             .and_then(|text| text.parse().ok())
             .ok_or_else(|| ChunkError::new("tar_invalid", "pax record length is not a number"))?;
-        if len == 0 || start + len > bytes.len() {
+        // The length is any number the file states, so the end may not even be a `usize`.
+        let Some(end) = start
+            .checked_add(len)
+            .filter(|end| len > 0 && *end <= bytes.len())
+        else {
             return Err(ChunkError::new(
                 "tar_invalid",
                 "pax record length runs past the header",
             ));
-        }
-        let record = std::str::from_utf8(&bytes[start..start + len])
+        };
+        let record = std::str::from_utf8(&bytes[start..end])
             .map_err(|_| ChunkError::new("tar_invalid", "pax record is not UTF-8"))?;
         let body = record
             .get(at - start + 1..)
@@ -440,12 +466,44 @@ fn parse_pax(text: &str) -> Result<std::collections::BTreeMap<String, String>, C
             .split_once('=')
             .ok_or_else(|| ChunkError::new("tar_invalid", "pax record has no '='"))?;
         map.insert(key.to_string(), value.to_string());
-        at = start + len;
+        at = end;
     }
     Ok(map)
 }
 
-fn read_exact_or_eof(file: &mut File, header: &mut [u8; 512], path: &Path) -> Result<(), ChunkError> {
+/// Reads a member's `size` bytes in blocks, passing them to `take`, then the padding to the next 512-byte block.
+fn read_payload(
+    file: &mut impl Read,
+    size: u64,
+    path: &Path,
+    mut take: impl FnMut(&[u8]),
+) -> Result<(), ChunkError> {
+    let mut buf = [0u8; 8192];
+    for (len, is_payload) in [(size, true), (size.next_multiple_of(512) - size, false)] {
+        let mut left = len;
+        while left > 0 {
+            let want = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+            let got = match file.read(&mut buf[..want]) {
+                Ok(0) => {
+                    return Err(ChunkError::new(
+                        "tar_invalid",
+                        format!("{}: a member ends early", path.display()),
+                    ));
+                }
+                Ok(got) => got,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(ChunkError::io(path, &err)),
+            };
+            left -= got as u64;
+            if is_payload {
+                take(&buf[..got]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_or_eof(file: &mut impl Read, header: &mut [u8; 512], path: &Path) -> Result<(), ChunkError> {
     let mut filled = 0usize;
     while filled < header.len() {
         match file.read(&mut header[filled..]) {
@@ -464,4 +522,106 @@ fn read_exact_or_eof(file: &mut File, header: &mut [u8; 512], path: &Path) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        regia_test_utils::unique_temp_dir(&format!("chunk-tar-{label}"))
+    }
+
+    fn header(typeflag: u8, name: &str, size: &[u8]) -> [u8; 512] {
+        let mut header = blank_header();
+        place(&mut header, 0, name.as_bytes());
+        place(&mut header, 100, b"0000644");
+        place(&mut header, 124, size);
+        header[156] = typeflag;
+        place(&mut header, 257, b"ustar\x0000");
+        write_checksum(&mut header);
+        header
+    }
+
+    /// The size field says 32 GiB and the file ends after the header: nothing may be allocated from that number.
+    #[test]
+    fn a_header_that_lies_about_its_size_is_refused_without_reading_it_into_memory() {
+        let dir = scratch("size");
+        let path = dir.join("lie.tar");
+        // `x`: the text of an extended header is kept in memory, so its size has a limit.
+        for typeflag in *b"xg0" {
+            let mut bytes = header(typeflag, "a", b"77777777777").to_vec();
+            bytes.extend([b'x'; 700]);
+            std::fs::write(&path, &bytes).expect("write");
+            assert_eq!(
+                read_members(&path).expect_err("lie").code,
+                "tar_invalid",
+                "{}",
+                typeflag as char
+            );
+        }
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_member_is_hashed_as_it_is_read() {
+        let dir = scratch("hash");
+        let path = dir.join("ok.tar");
+        let body = vec![5u8; 70_000];
+        let mut bytes = header(b'0', "a", format!("{:011o}", body.len()).as_bytes()).to_vec();
+        bytes.extend(&body);
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        bytes.extend([0u8; 1024]);
+        std::fs::write(&path, &bytes).expect("write");
+        let members = read_members(&path).expect("read");
+        assert_eq!(members[0].size, 70_000);
+        assert_eq!(members[0].file_sha256, Some(crate::sha256_hex(&body)));
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// Record lengths come from the file: one near the integer limit, or shorter than its own digits, is refused.
+    #[test]
+    fn pax_record_lengths_that_do_not_fit_are_refused() {
+        for text in [
+            "6 a=b\n18446744073709551615 x=y",
+            "18446744073709551615 x=y",
+            "1 a=b\n",
+            "99999999999999999999999 a=b\n",
+        ] {
+            let err = parse_pax(text).expect_err(text);
+            assert_eq!(err.code, "tar_invalid", "{text:?}");
+        }
+        assert_eq!(
+            parse_pax("6 a=b\n").expect("good").get("a").map(String::as_str),
+            Some("b")
+        );
+    }
+
+    /// The size field holds 11 octal digits. A larger file is refused before anything is written, never stored
+    /// with its size cut short.
+    #[test]
+    fn a_file_the_size_field_cannot_hold_is_refused() {
+        let dir = scratch("large");
+        let unit = Unit {
+            stored: Node {
+                rel: "large.bin".to_string(),
+                // The bytes stay unread: a writer that got this far would copy 8 GiB.
+                abs: dir.join("missing.bin"),
+                size: 1u64 << 33,
+                mode: 0o644,
+                kind: NodeKind::File,
+                link_target: None,
+            },
+            links: Vec::new(),
+        };
+        let out = dir.join("out.tar");
+        let err = write_units(&out, &[unit]).expect_err("8 GiB");
+        assert_eq!(err.code, "tar_invalid", "{}", err.message);
+        assert!(!out.exists(), "refused before the archive is created");
+
+        let mut field = [0u8; 12];
+        write_octal(&mut field, (1 << 33) - 1);
+        assert_eq!(parse_octal(&field), Ok((1 << 33) - 1), "the largest size fits");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
 }

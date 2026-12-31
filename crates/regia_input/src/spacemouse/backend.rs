@@ -6,13 +6,14 @@
 //! the config. Every backend must tolerate missing, unreadable or busy devices (§ 2.6): it
 //! reports them as [`BackendEvent::Unavailable`] and keeps running.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use regia_app::prelude::*;
+use regia_platform::hid::HidError;
 
 use super::SpaceMouseState;
 use super::report::{self, DeviceDecoder};
@@ -56,7 +57,8 @@ pub enum BackendEvent {
         name: String,
         /// Why: shown by `input.spacemouse.status`.
         reason: String,
-        /// True when the cause is a missing OS permission (Linux: the hidraw udev rule).
+        /// True when the cause is a missing OS permission (Linux: the hidraw udev rule; macOS:
+        /// Input Monitoring).
         permission: bool,
     },
 }
@@ -67,6 +69,23 @@ pub trait SpaceMouseBackend: Send + 'static {
     fn name(&self) -> &'static str;
     /// Appends every event since the last poll to `out`. Must not block.
     fn poll(&mut self, out: &mut Vec<BackendEvent>);
+    /// The stable error code behind the `reason` of a [`BackendEvent::Unavailable`] this backend
+    /// sent (for the HID backend, `regia_platform::hid::HidError::code`). `None` when it has none.
+    fn unavailable_code(&self, reason: &str) -> Option<&'static str> {
+        let _ = reason;
+        None
+    }
+}
+
+/// Error codes by `reason`, shared between a backend and the side that finds the errors.
+type ReasonCodes = Arc<Mutex<BTreeMap<String, &'static str>>>;
+
+fn code_for(codes: &ReasonCodes, reason: &str) -> Option<&'static str> {
+    codes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(reason)
+        .copied()
 }
 
 /// A scripted backend for tests (hot-plug without hardware): push events through the handle,
@@ -85,6 +104,7 @@ pub trait SpaceMouseBackend: Send + 'static {
 #[derive(Debug, Clone, Default)]
 pub struct FakeSpaceMouse {
     queue: Arc<Mutex<VecDeque<BackendEvent>>>,
+    codes: ReasonCodes,
 }
 
 impl FakeSpaceMouse {
@@ -99,6 +119,7 @@ impl FakeSpaceMouse {
     pub fn backend(&self) -> Box<dyn SpaceMouseBackend> {
         Box::new(FakeBackend {
             queue: Arc::clone(&self.queue),
+            codes: Arc::clone(&self.codes),
         })
     }
 
@@ -131,10 +152,30 @@ impl FakeSpaceMouse {
             permission,
         });
     }
+
+    /// A device whose open failed with `error`, reported the way the HID backend reports it.
+    pub fn open_failed(&self, name: &str, error: &HidError) {
+        self.push(open_failure(name, error, &self.codes));
+    }
+}
+
+/// The event for a device that failed to open, with its code kept in `codes`.
+fn open_failure(name: &str, error: &HidError, codes: &ReasonCodes) -> BackendEvent {
+    let reason = error.to_string();
+    codes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(reason.clone(), error.code());
+    BackendEvent::Unavailable {
+        name: name.to_string(),
+        permission: matches!(error, HidError::PermissionDenied(_)),
+        reason,
+    }
 }
 
 struct FakeBackend {
     queue: Arc<Mutex<VecDeque<BackendEvent>>>,
+    codes: ReasonCodes,
 }
 
 impl SpaceMouseBackend for FakeBackend {
@@ -149,6 +190,10 @@ impl SpaceMouseBackend for FakeBackend {
                 .unwrap_or_else(PoisonError::into_inner)
                 .drain(..),
         );
+    }
+
+    fn unavailable_code(&self, reason: &str) -> Option<&'static str> {
+        code_for(&self.codes, reason)
     }
 }
 
@@ -184,6 +229,7 @@ const REPORT_BUFFER: usize = 256;
 pub(crate) struct HidBackend {
     events: Receiver<BackendEvent>,
     stop: Arc<AtomicBool>,
+    codes: ReasonCodes,
     /// The spacenavd connection while one is up, shut down on drop to end its reader.
     #[cfg(target_os = "linux")]
     spnav: spnav::Connection,
@@ -195,6 +241,8 @@ impl HidBackend {
         let (tx, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let scanner_stop = Arc::clone(&stop);
+        let codes = ReasonCodes::default();
+        let scanner_codes = Arc::clone(&codes);
         #[cfg(target_os = "linux")]
         let spnav = spnav::Connection::default();
         #[cfg(target_os = "linux")]
@@ -205,6 +253,7 @@ impl HidBackend {
                 scan_loop(
                     &Notifier { tx, waker },
                     &scanner_stop,
+                    &scanner_codes,
                     #[cfg(target_os = "linux")]
                     &scanner_spnav,
                 );
@@ -216,6 +265,7 @@ impl HidBackend {
         Some(Self {
             events,
             stop,
+            codes,
             #[cfg(target_os = "linux")]
             spnav,
         })
@@ -237,6 +287,10 @@ impl SpaceMouseBackend for HidBackend {
 
     fn poll(&mut self, out: &mut Vec<BackendEvent>) {
         out.extend(self.events.try_iter());
+    }
+
+    fn unavailable_code(&self, reason: &str) -> Option<&'static str> {
+        code_for(&self.codes, reason)
     }
 }
 
@@ -261,7 +315,8 @@ impl Notifier {
 fn is_candidate(info: &regia_platform::hid::HidDeviceInfo) -> bool {
     let multi_axis = match (&info.report_descriptor, info.usage) {
         (Some(descriptor), _) => Some(report::declares_multi_axis(descriptor)),
-        // Windows reports the top-level collection: Generic Desktop / Multi-axis Controller.
+        // Windows, and macOS without a descriptor, report the top-level collection:
+        // Generic Desktop / Multi-axis Controller.
         (None, Some(usage)) => Some(usage == (0x01, 0x08)),
         (None, None) => None,
     };
@@ -274,9 +329,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 fn scan_loop(
     tx: &Notifier,
     stop: &Arc<AtomicBool>,
+    codes: &ReasonCodes,
     #[cfg(target_os = "linux")] connection: &spnav::Connection,
 ) {
-    use regia_platform::hid::{self, HidDevice, HidError};
+    use regia_platform::hid::{self, HidDevice};
 
     // Windows: the 1 Hz SetupAPI walk runs in background mode so it never takes the frame
     // thread's core (ADR-10866). Readers it spawns start at normal priority.
@@ -378,15 +434,10 @@ fn scan_loop(
                 }
                 Err(err) => {
                     // Report each unopenable device once until it opens or disappears.
-                    if reported.insert(info.path.clone()) {
-                        let event = BackendEvent::Unavailable {
-                            name: info.product.clone(),
-                            permission: matches!(err, HidError::PermissionDenied(_)),
-                            reason: err.to_string(),
-                        };
-                        if !tx.send(event) {
-                            return;
-                        }
+                    if reported.insert(info.path.clone())
+                        && !tx.send(open_failure(&info.product, &err, codes))
+                    {
+                        return;
                     }
                 }
             }

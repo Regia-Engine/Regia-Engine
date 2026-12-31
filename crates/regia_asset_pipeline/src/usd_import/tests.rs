@@ -812,6 +812,7 @@ fn settings_and_error_codes_are_protocol_shaped() {
         UsdError::Settings(String::new()),
         UsdError::NoMesh,
         UsdError::Reader(String::new()),
+        UsdError::Export(String::new()),
     ];
     for error in errors {
         let code = error.code();
@@ -869,4 +870,43 @@ fn a_sublayer_and_a_payload_compose() {
     let loaded = glb.node("Loaded").expect("Loaded");
     assert!(loaded.mesh().is_some(), "the payload's mesh is loaded");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each material subset scanned every face of the mesh, so many (even empty) subsets on a dense
+/// mesh cost their product.
+#[test]
+fn many_material_subsets_cost_their_sum_not_their_product() {
+    let import = |faces: usize, subsets: usize| {
+        let counts = vec!["3"; faces].join(", ");
+        let indices = vec!["0, 1, 2"; faces].join(", ");
+        let mut text = format!(
+            "#usda 1.0\n(\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\ndef Mesh \"M\"\n{{\n\
+             int[] faceVertexCounts = [{counts}]\nint[] faceVertexIndices = [{indices}]\n\
+             point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n"
+        );
+        for i in 0..subsets {
+            let face = if i == 0 { "0" } else { "" };
+            text.push_str(&format!(
+                "def GeomSubset \"S{i}\"\n{{\nuniform token elementType = \"face\"\n\
+                 uniform token familyName = \"materialBind\"\nint[] indices = [{face}]\n\
+                 rel material:binding = </Looks/P>\n}}\n"
+            ));
+        }
+        text.push_str("}\ndef Scope \"Looks\"\n{\ndef Material \"P\"\n{\n}\n}\n");
+        let source = UsdSource::Bytes {
+            name: "subsets.usda",
+            bytes: text.as_bytes(),
+        };
+        let start = std::time::Instant::now();
+        let done = convert_usd_to_glb(source, &UsdImportSettings::default()).expect("converts");
+        assert_eq!(done.report.triangles, faces);
+        start.elapsed()
+    };
+    let (faces, subsets) = (400_000, 4_000);
+    let apart = import(faces, 1) + import(2, subsets);
+    let together = import(faces, subsets);
+    assert!(
+        together < apart * 2 + std::time::Duration::from_millis(500),
+        "{faces} faces and {subsets} subsets: {together:?} together, {apart:?} apart"
+    );
 }

@@ -3,13 +3,14 @@
 //! ECS (slot reuse included), and the `lua.*` agent methods (`book/agents/lua-mods.md`).
 
 use regia_agent::extension::AgentExtension;
+use regia_app::ScheduleExecutor;
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_scene::Transform;
 use regia_scene::components::Name;
 use regia_script_lua::{
-    EcsModWorld, LuaComponent, LuaMods, LuaModsPlugin, LuaSpawned, ModFiles, ModWorld, ScriptValue,
-    reset_vec3_userdata_creates, vec3_userdata_creates,
+    EcsModWorld, LuaComponent, LuaMods, LuaModsPlugin, LuaModsSet, LuaSpawned, ModFiles, ModWorld,
+    ScriptValue, reset_vec3_userdata_creates, vec3_userdata_creates,
 };
 use serde_json::{Value, json};
 
@@ -914,4 +915,226 @@ fn scripts_read_entity_metadata_by_key_and_list_its_keys() {
         json!({ "mod": "reader", "chunk": "local e = regia.find('crate') return e:metadata('quest'), #e:metadata_keys()" }),
     );
     assert_eq!(r["results"], json!([null, 0.0]), "{r}");
+}
+
+fn parallel_files(id: &str, main: &str) -> ModFiles {
+    ModFiles::from_map([
+        (
+            "luamod.ron".to_owned(),
+            format!(
+                r#"(format_version: 2, id: "{id}", name: "{id}", version: "0.1.0", entry: "main.lua", api_version: 1, parallel_tick: true)"#
+            ),
+        ),
+        ("main.lua".to_owned(), main.to_owned()),
+    ])
+}
+
+/// Owned units that move by the mod's random numbers, carry an edited component, die and come back, and
+/// read a game entity no mod moves.
+const PATROL: &str = r#"
+regia.component("unit_stat", { props = { hp = { type = "number", default = 100 }, mate = { type = "entity" } } })
+local units, xyz, tick = {}, {}, 0
+function on_start()
+  for i = 1, 8 do units[i] = regia.spawn("unit", regia.vec3(i, 0, 0)) end
+end
+function on_tick(dt)
+  tick = tick + 1
+  local goal = regia.find("crate"):position()
+  regia.positions(units, xyz)
+  for i = 1, #units do
+    xyz[3 * i - 2] = xyz[3 * i - 2] + (goal.x - xyz[3 * i - 2]) * dt + math.random() * 0.1
+    xyz[3 * i] = xyz[3 * i] + math.random() * 0.1
+  end
+  regia.set_positions(units, xyz)
+  local slot = tick % #units + 1
+  units[slot]:despawn()
+  local unit = regia.spawn("unit", regia.vec3(tick, 1, 0))
+  unit:add("unit_stat")
+  unit:set_prop("unit_stat", "hp", tick)
+  unit:set_prop("unit_stat", "mate", units[slot % #units + 1])
+  units[slot] = unit
+  regia.emit("replaced", { unit = unit, at = unit:position() })
+end
+"#;
+
+/// Every entity's bits, name, position and script component, hashed in bits order.
+fn world_hash(app: &mut App) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut query = app
+        .world_mut()
+        .query::<(Entity, &Name, &Transform, Option<&LuaComponent>)>();
+    let mut rows: Vec<_> = query
+        .iter(app.world())
+        .map(|(entity, name, transform, component)| {
+            (
+                entity.to_bits(),
+                name.to_string(),
+                transform.translation.to_array().map(f32::to_bits),
+                format!("{component:?}"),
+            )
+        })
+        .collect();
+    rows.sort();
+    let mut hasher = DefaultHasher::new();
+    rows.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[test]
+fn the_world_hash_after_parallel_ticks_is_the_serial_one_at_every_worker_count() {
+    let run = |parallel: bool, workers: usize| {
+        let mut app = App::new();
+        app.world_mut().spawn((
+            Name::new("crate"),
+            Transform::from_translation(Vec3::new(40.0, 0.0, 0.0)),
+        ));
+        let mods = (0..14)
+            .map(|n| {
+                // A component name belongs to one mod.
+                let main = PATROL.replace("unit_stat", &format!("unit_stat_{n}"));
+                parallel_files(&format!("patrol{n:02}"), &main)
+            })
+            .collect();
+        app.add_plugins(
+            LuaModsPlugin::new(mods)
+                .with_seed(9)
+                .with_parallel_ticks(parallel)
+                .with_tick_workers(workers),
+        );
+        app.world_mut().run_schedule(Startup);
+        let start = world_hash(&mut app);
+        for _ in 0..40 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        let hash = world_hash(&mut app);
+        assert_ne!(start, hash, "the mods changed the world");
+        let mut mods = app.world_mut().resource_mut::<LuaMods>();
+        let errors: Vec<_> = mods
+            .iter()
+            .flat_map(|module| module.errors().map(|e| format!("{e:?}")))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let groups = mods.tick_times().parallel_groups;
+        assert_eq!(groups, u32::from(parallel), "{:?}", mods.tick_times());
+        (hash, format!("{:?}", mods.drain_emitted()))
+    };
+    let serial = run(false, 1);
+    for workers in [1, 2, 4, 8, 14] {
+        assert!(
+            run(true, workers) == serial,
+            "{workers} workers differ from serial"
+        );
+    }
+}
+
+#[test]
+fn the_list_method_reports_the_parallel_switch_and_the_last_tick() {
+    let (mut app, _) = app_with(vec![mod_files("mover", MOVER), parallel_files("patrol", PATROL)]);
+    app.world_mut().run_schedule(FixedUpdate);
+    let list = call(&mut app, "lua.list", json!({}));
+    assert_eq!(list["parallel"]["enabled"], true);
+    assert_eq!(list["parallel"]["workers"], 0);
+    assert_eq!(list["parallel"]["last_tick"]["parallel_groups"], 1);
+    assert_eq!(list["parallel"]["last_tick"]["parallel_mods"], 1);
+    let mods = list["mods"].as_array().expect("the mods");
+    assert_eq!(mods[0]["parallel_tick"], false);
+    assert_eq!(mods[1]["parallel_tick"], true);
+    for row in mods {
+        assert!(row["tick_ms"].as_f64().expect("a number") > 0.0, "{row}");
+    }
+    assert!(
+        list["parallel"]["last_tick"]["wall_ms"]
+            .as_f64()
+            .expect("a number")
+            > 0.0
+    );
+}
+
+/// What the game systems ordered against [`LuaModsSet`] saw, one entry per fixed step.
+#[derive(Resource, Default)]
+struct SeenPerStep {
+    /// Events drained in `LuaModsSet::DrainEmitted`, as `(name, y)`.
+    drained: Vec<Vec<(String, f32)>>,
+    /// Events held when a system ordered `.after(LuaModsSet::Tick)` ran.
+    held_after_tick: Vec<usize>,
+}
+
+fn drain_in_set(mut mods: ResMut<LuaMods>, mut seen: ResMut<SeenPerStep>) {
+    let step = mods
+        .drain_emitted()
+        .into_iter()
+        .map(|event| {
+            let y = match event.value {
+                ScriptValue::Vec3([_, y, _]) => y,
+                _ => f32::NAN,
+            };
+            (event.name, y)
+        })
+        .collect();
+    seen.drained.push(step);
+}
+
+fn count_after_tick(mods: Res<LuaMods>, mut seen: ResMut<SeenPerStep>) {
+    seen.held_after_tick.push(mods.emitted_held());
+}
+
+/// Systems that touch neither the mods nor the seen record: under the multi-threaded executor
+/// they give the scheduler other work to start before or beside the mod tick.
+fn busy_a(mut transforms: Query<&mut Transform, Without<Name>>) {
+    for mut transform in &mut transforms {
+        transform.translation.z += 1.0;
+    }
+}
+
+fn busy_b(names: Query<&Name>) {
+    std::hint::black_box(names.iter().count());
+}
+
+/// A game system ordered after the mod tick sees the step's emitted events in that same step,
+/// on every executor.
+#[test]
+fn systems_ordered_after_the_mod_tick_see_the_same_events_under_every_executor() {
+    let mut results = Vec::new();
+    for executor in [ScheduleExecutor::SingleThreaded, ScheduleExecutor::MultiThreaded] {
+        let (mut app, _) = app_with(vec![mod_files("mover", MOVER)]);
+        for _ in 0..8 {
+            app.world_mut().spawn(Transform::default());
+        }
+        app.init_resource::<SeenPerStep>();
+        // Added before the ordered systems, so an unordered drain would tend to run first.
+        app.add_systems(FixedUpdate, (busy_a, busy_b));
+        app.add_systems(
+            FixedUpdate,
+            (
+                drain_in_set.in_set(LuaModsSet::DrainEmitted),
+                count_after_tick
+                    .after(LuaModsSet::Tick)
+                    .before(LuaModsSet::DrainEmitted),
+            ),
+        );
+        app.set_schedule_executor(executor);
+        // The update installs the executor on every schedule, FixedUpdate included.
+        app.update();
+        let before = app.world().resource::<SeenPerStep>().drained.len();
+        for _ in 0..20 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        let seen = app.world().resource::<SeenPerStep>();
+        let drained = seen.drained[before..].to_vec();
+        let held = seen.held_after_tick[before..].to_vec();
+        assert_eq!(drained.len(), 20, "{executor:?}");
+        for (i, step) in drained.iter().enumerate() {
+            assert_eq!(step.len(), 1, "{executor:?}: step {i} drained {step:?}");
+            assert_eq!(step[0].0, "moved");
+        }
+        assert!(
+            held.iter().all(|&n| n == 1),
+            "{executor:?}: held after the tick {held:?}"
+        );
+        results.push(drained);
+    }
+    assert_eq!(
+        results[0], results[1],
+        "single- and multi-threaded runs saw different events"
+    );
 }

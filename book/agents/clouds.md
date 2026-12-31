@@ -227,7 +227,7 @@ off.
   true when any switch that needs the map is on; `refresh_fraction` is 1/16; `air` is the air
   under the layer (ADR-5944, above).
 - `render.set_clouds { coverage?, cloud_type?, density?, shadow_map?, shadow_map_size?,
-  shadow_map_extent_m?, fog_coupling?, overcast_ibl? }` → `{ before, after }`. Changes only the
+  shadow_map_extent_m?, fog_coupling?, overcast_ibl?, droplet_diameter_um? }` → `{ before, after }`. Changes only the
   fields given and writes the app's `CloudSettings` resource (starting from the level's clouds
   when there is no resource), which then wins over the level. An airless planet still forces the
   frame's coverage to 0 and skips the pass, including a cirrus sheet on the resource. `get_clouds`
@@ -246,6 +246,9 @@ off.
   `delta_scaled_shadow?` and `two_stream_sky?`, and `render.get_clouds` reports them with a
   `pt_compare` block (the broken-cloud rows measured against the path tracer). See
   [Broken clouds in the path tracer and the cloud light switches](pt-cloud-field.md).
+- **Droplet diameter** (ADR-16293): `render.set_clouds` also takes `droplet_diameter_um?` (clamped to
+  5..50 µm, default 20 µm), the parameter of the approximate Mie droplet phase the march and the path
+  tracer share.
 - **Look override** (ADR-1492). When a `Weather` drives the layer (a showcase scene always has one),
   the weather step rewrites the genus layer's look every fixed step. The look fields given to
   `render.set_clouds` (`diffusion`, `erosion`, `breakup`, `breakup_scale_m`, `cirrus_*`) are therefore

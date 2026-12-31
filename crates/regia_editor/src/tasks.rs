@@ -126,7 +126,14 @@ pub fn cancel_button(ui: &mut egui::Ui, world: &World, id: &str) -> bool {
     let running = world
         .get_resource::<BackgroundTasks>()
         .is_some_and(|t| t.rows.iter().any(|r| r.id == id));
-    if running && ui.small_button(tr!("ed-tasks-cancel", "Cancel")).clicked() {
+    if running
+        && ui
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-tasks-cancel", "Cancel"),
+            ))
+            .clicked()
+    {
         return cancel(world, id);
     }
     false

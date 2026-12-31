@@ -17,10 +17,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_core::file_stamp::FileIdentity;
 use regia_ecs::prelude::*;
 use regia_render::MeshSource;
 use serde::Serialize;
@@ -528,7 +528,13 @@ fn image_size(image: &gltf::Image<'_>, blob: Option<&[u8]>, dir: &Path) -> Optio
             if !inside {
                 return None;
             }
-            image::ImageReader::open(dir.join(rel))
+            // A link may point anywhere, and opening a pipe or a device blocks.
+            let base = dir.canonicalize().ok()?;
+            let file = base.join(rel).canonicalize().ok()?;
+            if !file.starts_with(&base) || !file.is_file() {
+                return None;
+            }
+            image::ImageReader::open(file)
                 .ok()?
                 .with_guessed_format()
                 .ok()?
@@ -539,11 +545,11 @@ fn image_size(image: &gltf::Image<'_>, blob: Option<&[u8]>, dir: &Path) -> Optio
 }
 
 struct CachedReport {
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<FileIdentity>,
     report: Result<Arc<ModelReport>, String>,
 }
 
-/// Model reports by file, kept until the file's modification time or size changes (a world
+/// Model reports by file, kept until the file changes (a world
 /// resource shared by prefab mode and `editor.budget`).
 #[derive(Resource, Default)]
 pub struct ReportCache {
@@ -559,9 +565,7 @@ impl ReportCache {
     ///
     /// What [`report_from_file`] refuses (cached like a report until the file changes).
     pub fn report(&mut self, path: &Path) -> Result<Arc<ModelReport>, String> {
-        let stamp = std::fs::metadata(path)
-            .ok()
-            .and_then(|meta| meta.modified().ok().map(|modified| (modified, meta.len())));
+        let stamp = FileIdentity::of(path);
         if let Some(entry) = self.entries.get(path)
             && stamp.is_some()
             && entry.stamp == stamp
@@ -857,7 +861,7 @@ pub fn prefab_budget_ui(ui: &mut egui::Ui, world: &mut World) {
         force = true;
     }
     if ui
-        .small_button("↻")
+        .add(crate::controls::floor_button(ui, "↻"))
         .on_hover_text(tr!(
             "ed-budget-measure-the-prefab-again",
             "Measure the prefab again"
@@ -1507,5 +1511,45 @@ mod tests {
         let err = budget_method(&mut world, &json!({ "source": "kit" })).expect_err("no kit");
         assert_eq!(code(err), Some(json!("budget_no_kit")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a regular file inside the model's folder is opened for its size.
+    #[cfg(unix)]
+    #[test]
+    fn images_behind_links_out_of_the_folder_or_not_files_count_as_empty() {
+        let dir = regia_test_utils::unique_temp_dir("budget-image-link");
+        let outside = regia_test_utils::unique_temp_dir("budget-image-link-outside");
+        std::fs::write(outside.join("far.png"), png_bytes(16, 16)).expect("png");
+        std::fs::write(dir.join("near.png"), png_bytes(8, 8)).expect("png");
+        let link = |to: &Path, name: &str| std::os::unix::fs::symlink(to, dir.join(name)).expect("link");
+        link(&outside.join("far.png"), "far.png");
+        link(&dir.join("near.png"), "alias.png");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe.png"))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        for (name, side) in [
+            ("near.png", 8),
+            ("alias.png", 8),
+            ("far.png", 0),
+            ("missing.png", 0),
+            ("pipe.png", 0),
+        ] {
+            let (done, size) = std::sync::mpsc::channel();
+            let dir = dir.clone();
+            // On a thread: opening the pipe would wait for a writer that never comes.
+            std::thread::spawn(move || {
+                let text = json!({ "asset": { "version": "2.0" }, "images": [{ "uri": name }] });
+                let gltf =
+                    gltf::Gltf::from_slice_without_validation(text.to_string().as_bytes()).expect("gltf");
+                let image = gltf.images().next().expect("image");
+                let _ = done.send(image_size(&image, None, &dir).unwrap_or((0, 0)));
+            });
+            let got = size.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(got, Ok((side, side)), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

@@ -38,8 +38,8 @@ pub struct RichTooltip {
 }
 
 fn shortcut_text(keymap: &CommandKeymap, def: &CommandDef) -> Option<String> {
-    // Mac glyphs on macOS (ADR-10152); unchanged elsewhere.
-    let keys = crate::os_input::host_shortcut(&keymap.shortcut_of(def));
+    // Mac glyphs on macOS (ADR-10152) and the keys the user's layout prints (ADR-16754).
+    let keys = crate::letter_keys::command_shortcut(keymap, def);
     if keys.is_empty() {
         return None;
     }

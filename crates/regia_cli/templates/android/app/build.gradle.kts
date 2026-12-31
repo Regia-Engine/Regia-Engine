@@ -40,4 +40,6 @@ dependencies {
     // kotlin-stdlib-jdk7/jdk8 1.6.x, whose classes now live in kotlin-stdlib: align them all, or
     // checkDebugDuplicateClasses fails. (Projects with the Kotlin plugin get this alignment for free.)
     implementation(platform("org.jetbrains.kotlin:kotlin-bom:{{kotlin_version}}"))
+    // Google Code Scanner for companion handoff QR pairing; runs in Play Services with no CAMERA permission.
+    implementation("com.google.android.gms:play-services-code-scanner:{{code_scanner_version}}")
 {{asset_delivery_dependency}}}

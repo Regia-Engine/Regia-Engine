@@ -4,3 +4,6 @@ book/SUMMARY.md merge=union
 
 # Golden test vectors hashed byte for byte (SHA-256): never convert line ends.
 crates/regia_net_soak/tests/fixtures/partner/*.txt -text
+
+# CSV source with CRLF line ends on every row: the CR is part of the line end, not trailing whitespace.
+docs/manual/feature-inventory.csv whitespace=cr-at-eol

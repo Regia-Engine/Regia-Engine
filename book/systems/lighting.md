@@ -121,7 +121,8 @@ cluster.
   (`FrameRenderer::shadow_cache_report`) counts `translucent_casters`, `translucent_passes` and
   `translucent_draws`. A receiver between two translucent layers gets both layers' tint (one depth
   per texel); glass is not tinted by other glass; terrain and volumetric fog ignore translucent
-  casters.
+  casters. `RenderProfile::glass_caustics` (off in every preset) bends the sun through thick glass
+  into caustics that land only where the sun's shadow maps let the light reach.
 - **Bias** is applied on the receiver (normal offset plus a slope term), identically on every GPU.
 
 The profile picks cascade count, resolution and filter (`csm_cascade_count`, `csm_resolution`,

@@ -1,0 +1,11 @@
+(
+    format: "collab-session-log",
+    entries: [
+        (
+            version: 1,
+            file: "v1.jsonl",
+            origin: "handwritten from docs/formats/collab-session-log.md's example",
+            exercises: "the current version: what the host writes for .regia/collab/sessions/<epoch>.jsonl",
+        ),
+    ],
+)

@@ -562,6 +562,45 @@ fn web_assets_verify_before_decode_stale_generations_cannot_install() {
 
 // ---- web_cache_update_is_transactional ----
 
+/// Two tabs of one page install at the same moment: both read the pointer, then the other tab moves
+/// it while this one is still fetching.
+#[test]
+fn web_cache_update_is_transactional_tabs_racing_to_install_agree() {
+    let pack = pack_bytes(11);
+    let race = |other: WebPointer| {
+        let mut io = MemoryWebIo::new(MemoryServerMode::Ranges);
+        serve(&mut io, "b2", &pack, &[]);
+        io.hold_fetches = true;
+        let mut tab = WebAssetLoader::new(plan(2, "b2", WebRangeMode::Range, &pack), &mut io)
+            .expect("the test step succeeds");
+        run(&mut tab, &mut io, 3);
+        io.pointers.insert(slot(), other);
+        io.release();
+        run(&mut tab, &mut io, 12);
+        (tab, io)
+    };
+    let pointer = |generation, build: &str| WebPointer {
+        generation,
+        build: build.to_owned(),
+    };
+    // The other tab installed this very generation: it is installed for this tab too.
+    let (tab, io) = race(pointer(2, "b2"));
+    assert!(tab.is_playable(), "{:?}", tab.status());
+    assert_eq!(tab.counters().commits, 0);
+    assert_eq!(io.pointers.get(&slot()), Some(&pointer(2, "b2")));
+    // An older generation got in between: the newer one still replaces it.
+    let (tab, io) = race(pointer(1, "b1"));
+    assert!(tab.is_playable(), "{:?}", tab.status());
+    assert_eq!(tab.previous_generation(), Some(&pointer(1, "b1")));
+    assert_eq!(io.pointers.get(&slot()), Some(&pointer(2, "b2")));
+    // A newer one, or another build of the same generation, stays.
+    for other in [pointer(3, "b3"), pointer(2, "other")] {
+        let (tab, io) = race(other.clone());
+        assert_eq!(code(tab.phase()), Some("web_generation_stale"));
+        assert_eq!(io.pointers.get(&slot()), Some(&other));
+    }
+}
+
 #[test]
 fn web_cache_update_is_transactional_failed_generation_keeps_the_old_one_playable() {
     let old_pack = pack_bytes(11);
@@ -899,6 +938,18 @@ fn web_texture_formats_preserve_semantics_inspects_basis_and_precooked_variants(
     assert_eq!(
         (bc7.encoding, bc7.srgb, bc7.levels),
         (WebTextureEncoding::Bc(BcnKind::Bc7), true, 4)
+    );
+    let bc2 = inspect_ktx2(&ktx2_blob(
+        Some(ktx2::Format::BC2_SRGB_BLOCK),
+        None,
+        8,
+        8,
+        &[64, 16],
+    ))
+    .expect("the test step succeeds");
+    assert_eq!(
+        (bc2.encoding, bc2.srgb, bc2.levels),
+        (WebTextureEncoding::Bc(BcnKind::Bc2), true, 2)
     );
     let bc5 = inspect_ktx2(&ktx2_blob(Some(ktx2::Format::BC5_UNORM_BLOCK), None, 4, 4, &[16]))
         .expect("the test step succeeds");
@@ -1728,5 +1779,20 @@ fn web_assets_verify_before_decode_indexes_and_decompresses_real_fpak_entries() 
             .expect_err("entry hash mismatch refused")
             .code(),
         "web_chunk_hash_mismatch"
+    );
+}
+
+/// A data format descriptor whose texel-block dimension is 0xFF overflows the KTX2 parser; a
+/// downloaded variant with one is an error, not a panic.
+#[test]
+fn web_texture_formats_preserve_semantics_refuses_a_hostile_descriptor() {
+    let mut bytes = ktx2_blob(Some(ktx2::Format::R8G8B8A8_UNORM), None, 4, 4, &[64]);
+    let dfd = ktx2::Header::LENGTH + ktx2::LevelIndex::LENGTH;
+    bytes[dfd + 4 + ktx2::dfd::BlockHeader::LENGTH + 4] = 0xFF;
+    assert_eq!(
+        inspect_ktx2(&bytes)
+            .expect_err("a hostile descriptor is refused")
+            .code(),
+        "web_texture_unsupported"
     );
 }

@@ -312,11 +312,24 @@ impl HighEndPass {
         cache: Option<&wgpu::BindGroup>,
     ) -> Result<wgpu::TextureView, RenderError> {
         let device = &crate::device::TrackedDevice::observe(device);
-        self.ensure_ssgi(device, format)?;
-        self.ensure_ssgi_blue_noise(device, format)?;
-        self.ensure_ssgi_target(device, width, height, format);
         let settings = crate::gi::ssgi_settings();
         let step = crate::gi::ssgi_gather_step(half, settings);
+        // The reduced-resolution gather writes strictly non-negative RGB diffuse bounce (alpha is
+        // unused by `fs_upsample`); use `Rg11b10Ufloat` when supported by the adapter to halve
+        // intermediate bandwidth on tile-based and bandwidth-bound GPUs.
+        let gather_format = if step > 1
+            && cache.is_none()
+            && device
+                .features()
+                .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+        {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            format
+        };
+        self.ensure_ssgi(device, gather_format)?;
+        self.ensure_ssgi_blue_noise(device, gather_format)?;
+        self.ensure_ssgi_target(device, width, height, format);
         let scale = step as f32;
         let (gather_w, gather_h) = crate::gi::ssgi_gather_size(width, height, step);
         crate::gi::note_ssgi_gather_step(step);
@@ -341,12 +354,11 @@ impl HighEndPass {
         };
         if step > 1 {
             self.ensure_upsample(device, format)?;
-            let fresh = self
-                .half
-                .as_ref()
-                .is_none_or(|h| h.size != (gather_w.max(1), gather_h.max(1)) || h.format != format)
-                || step_changed;
-            self.ensure_half(device, gather_w, gather_h, format)?;
+            let fresh =
+                self.half.as_ref().is_none_or(|h| {
+                    h.size != (gather_w.max(1), gather_h.max(1)) || h.format != gather_format
+                }) || step_changed;
+            self.ensure_half(device, gather_w, gather_h, gather_format)?;
             let half_view = self.half.as_ref().expect("ssgi half").view.clone();
             self.ssgi_gathered = !reuse_gather || fresh;
             if self.ssgi_gathered {

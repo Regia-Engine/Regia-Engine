@@ -23,9 +23,14 @@ use super::{Draw, FrameRenderer, FrameScene, MaterialEntry};
 use crate::hwrt::sun_trace::{RAY_OFFSET_M, RAY_OFFSET_PER_M, sun_ray_length};
 use crate::{RenderDevice, RenderError, TrackedDevice};
 
-/// WGSL of the trace and its composite (`shaders/rt_reflections_ray_query.wgsl`,
-/// `enable wgpu_ray_query`).
-pub const RT_REFLECTIONS_WGSL: &str = include_str!("../../shaders/rt_reflections_ray_query.wgsl");
+/// WGSL of the trace and its composite (`shaders/rt_hit_attributes.wgsl` +
+/// `shaders/rt_reflections_ray_query.wgsl`, `enable wgpu_ray_query`).
+pub const RT_REFLECTIONS_WGSL: &str = concat!(
+    "enable wgpu_ray_query;\n",
+    include_str!("../../shaders/rt_hit_attributes.wgsl"),
+    "\n",
+    include_str!("../../shaders/rt_reflections_ray_query.wgsl"),
+);
 
 /// Format of the reflection texture and of the composited HDR image.
 pub const RT_REFLECTIONS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -628,6 +633,30 @@ impl Pipelines {
                     },
                 ),
                 storage_out(5),
+                entry(
+                    25,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+                entry(
+                    26,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+                entry(
+                    27,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ],
         });
         let composite_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1284,7 +1313,7 @@ impl FrameRenderer {
             return None;
         }
         let hdr_view = inputs.hdr_view?;
-        let Some((tlas, _epoch)) = self.sun_trace.restir_scene(
+        let Some((tlas, hit_bindings, _epoch)) = self.sun_trace.restir_scene(
             d,
             q,
             encoder,
@@ -1398,6 +1427,18 @@ impl FrameRenderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&reflection.storage),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 25,
+                    resource: hit_bindings.records.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 26,
+                    resource: hit_bindings.indices.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 27,
+                    resource: hit_bindings.vertices.as_entire_binding(),
                 },
             ],
         });

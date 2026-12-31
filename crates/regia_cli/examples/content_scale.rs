@@ -127,7 +127,7 @@ fn stream_policy(defaults: bool) -> Policy {
 
 /// Peak resident set (`VmHWM`) where the platform reports it; `None` elsewhere.
 fn peak_rss_bytes() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let status = regia::platform::procfs::self_status().ok()?;
     let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib * 1024)

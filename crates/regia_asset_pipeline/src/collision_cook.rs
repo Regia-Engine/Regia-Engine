@@ -14,6 +14,7 @@ use regia_asset::{
 };
 use regia_core::math::Vec3;
 use regia_core::mesh_query::TriMesh;
+use regia_physics::convex_decomposition::collision_aware;
 use regia_physics::convex_decomposition::{DecompositionParams, decompose};
 use regia_physics::hull_set::{HULL_SET_FORMAT_VERSION, HULL_SET_TYPE_PATH, HullSet};
 
@@ -42,6 +43,16 @@ pub enum CollisionCookError {
         path: String,
         /// The decomposition's message.
         reason: String,
+    },
+    /// Hull/search limits prevented the requested sampled collision-aware quality.
+    #[error("{path}: collision-aware quality {measured} exceeds {threshold}")]
+    QualityUnmet {
+        /// Sub-asset path.
+        path: String,
+        /// Measured maximum normalized per-piece concavity.
+        measured: f32,
+        /// Requested normalized concavity.
+        threshold: f32,
     },
     /// Writing the cooked file failed.
     #[error("writing collision hulls: {0}")]
@@ -93,6 +104,41 @@ pub fn hulls_for_cooked_mesh(
     payload: &[u8],
     settings: &CollisionHullSettings,
 ) -> Result<HullSet, CollisionCookError> {
+    hulls_for_cooked_mesh_with_backend(path, payload, settings, CollisionBackend::default())
+        .map(|output| output.hulls)
+}
+
+/// In-memory collision cook backend choice; this does not change frozen import settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum CollisionBackend {
+    /// Existing voxel-volume splitter and existing settings.
+    #[default]
+    Voxel,
+    /// Collision-aware distance metric and fixed-seed MCTS settings.
+    CollisionAware(collision_aware::Params),
+}
+
+/// A cooked hull set, with quality/work data for the collision-aware backend.
+#[derive(Debug)]
+pub struct CollisionHullOutput {
+    /// Existing version-one hull-set payload.
+    pub hulls: HullSet,
+    /// Collision-aware sampled quality; absent for the existing voxel backend.
+    pub stats: Option<collision_aware::Stats>,
+}
+
+/// Cooks LOD zero with an explicit backend. Collision-aware settings come from
+/// `backend`; `settings` apply only to the voxel backend. No asset bytes are written.
+///
+/// # Errors
+/// Rejects malformed mesh payloads, invalid settings, unsupported topology, or an
+/// unmet collision-aware quality threshold (including a restrictive hull cap).
+pub fn hulls_for_cooked_mesh_with_backend(
+    path: &str,
+    payload: &[u8],
+    settings: &CollisionHullSettings,
+    backend: CollisionBackend,
+) -> Result<CollisionHullOutput, CollisionCookError> {
     let mesh_err = |reason: String| CollisionCookError::Mesh {
         path: path.to_string(),
         reason,
@@ -104,14 +150,50 @@ pub fn hulls_for_cooked_mesh(
         path: path.to_string(),
         reason: e.to_string(),
     })?;
-    let hulls = decompose(&tri, &params_of(settings)).map_err(|e| CollisionCookError::Decompose {
+    let error = |e: String| CollisionCookError::Decompose {
         path: path.to_string(),
-        reason: e.to_string(),
-    })?;
-    Ok(HullSet::from_hulls(&hulls))
+        reason: e,
+    };
+    match backend {
+        CollisionBackend::Voxel => {
+            let hulls = decompose(&tri, &params_of(settings)).map_err(|e| error(e.to_string()))?;
+            Ok(CollisionHullOutput {
+                hulls: HullSet::from_hulls(&hulls),
+                stats: None,
+            })
+        }
+        CollisionBackend::CollisionAware(params) => {
+            let output = collision_aware::decompose(&tri, &params).map_err(|e| error(e.to_string()))?;
+            if !output.stats.threshold_met {
+                return Err(CollisionCookError::QualityUnmet {
+                    path: path.to_string(),
+                    measured: output.stats.max_concavity,
+                    threshold: params.threshold,
+                });
+            }
+            if output
+                .hulls
+                .iter()
+                .any(|h| h.vertices.len() > regia_physics::hull_set::MAX_SET_HULL_VERTICES as usize)
+            {
+                return Err(error(
+                    "collision-aware hull exceeds the hull-set vertex limit (4096)".into(),
+                ));
+            }
+            Ok(CollisionHullOutput {
+                hulls: HullSet::from_hulls(&output.hulls),
+                stats: Some(output.stats),
+            })
+        }
+    }
 }
 
-fn cache_key(importer_version: u32, payload: &[u8], settings: &CollisionHullSettings) -> [u8; 32] {
+fn cache_key(
+    importer_version: u32,
+    payload: &[u8],
+    settings: &CollisionHullSettings,
+    backend: CollisionBackend,
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"fchs");
     hasher.update(&HULL_SET_FORMAT_VERSION.to_le_bytes());
@@ -123,6 +205,18 @@ fn cache_key(importer_version: u32, payload: &[u8], settings: &CollisionHullSett
     hasher.update(&settings.max_concavity.to_le_bytes());
     hasher.update(&settings.max_depth.to_le_bytes());
     hasher.update(&settings.max_hull_vertices.to_le_bytes());
+    if let CollisionBackend::CollisionAware(p) = backend {
+        hasher.update(b"collision-aware-v1");
+        hasher.update(&p.threshold.to_le_bytes());
+        hasher.update(&p.max_hulls.to_le_bytes());
+        hasher.update(&p.resolution.to_le_bytes());
+        hasher.update(&p.seed.to_le_bytes());
+        hasher.update(&p.mcts_iterations.to_le_bytes());
+        hasher.update(&p.mcts_nodes.to_le_bytes());
+        hasher.update(&p.mcts_depth.to_le_bytes());
+        hasher.update(&p.max_depth.to_le_bytes());
+        hasher.update(&[u8::from(p.merge)]);
+    }
     hasher.update(payload);
     *hasher.finalize().as_bytes()
 }
@@ -141,12 +235,40 @@ pub fn cook_collision_sub_assets<'a>(
     settings: &CollisionHullSettings,
     sub_assets: impl Iterator<Item = (&'a str, AssetId, &'a str, &'a [u8])>,
 ) -> Result<CollisionCookOutput, CollisionCookError> {
-    params_of(settings)
-        .validate()
-        .map_err(|e| CollisionCookError::Decompose {
-            path: rel_path.to_string(),
-            reason: e.to_string(),
-        })?;
+    cook_collision_sub_assets_with_backend(
+        cache_dir,
+        rel_path,
+        importer_version,
+        parent,
+        settings,
+        CollisionBackend::default(),
+        sub_assets,
+    )
+}
+
+/// Writes cached collision sub-assets using an explicit in-memory backend choice.
+/// Cache keys include every collision-aware parameter and the backend identity.
+///
+/// # Errors
+/// As with [`cook_collision_sub_assets`], plus [`CollisionCookError::QualityUnmet`]
+/// when bounded collision-aware cooking does not meet the requested threshold.
+pub fn cook_collision_sub_assets_with_backend<'a>(
+    cache_dir: &Path,
+    rel_path: &str,
+    importer_version: u32,
+    parent: AssetId,
+    settings: &CollisionHullSettings,
+    backend: CollisionBackend,
+    sub_assets: impl Iterator<Item = (&'a str, AssetId, &'a str, &'a [u8])>,
+) -> Result<CollisionCookOutput, CollisionCookError> {
+    match backend {
+        CollisionBackend::Voxel => params_of(settings).validate().map_err(|e| e.to_string()),
+        CollisionBackend::CollisionAware(p) => p.validate().map_err(|e| e.to_string()),
+    }
+    .map_err(|e| CollisionCookError::Decompose {
+        path: rel_path.to_string(),
+        reason: e,
+    })?;
     let mut out = CollisionCookOutput::default();
     for (sub_path, mesh_id, type_path, payload) in sub_assets {
         if type_path != MESH_TYPE_PATH {
@@ -158,15 +280,18 @@ pub fn cook_collision_sub_assets<'a>(
         let id = AssetId::sub_asset(parent, &path);
         let file = cache_dir.join(cooked_file_name(id));
         let key_file = cache_dir.join(format!("{}.key", cooked_file_name(id)));
-        let key = cache_key(importer_version, payload, settings);
-        let current = file.is_file() && std::fs::read(&key_file).is_ok_and(|k| k == key);
+        let key = cache_key(importer_version, payload, settings, backend);
+        let current = regia_asset::cook_set::is_file(&file)
+            && regia_asset::cook_set::read(&key_file).is_ok_and(|k| k == key);
         if !current {
             let _span = tracing::info_span!("cook_collision", path = %path).entered();
-            let bytes = match hulls_for_cooked_mesh(&path, payload, settings) {
-                Ok(set) => set.to_bytes(),
+            let bytes = match hulls_for_cooked_mesh_with_backend(&path, payload, settings, backend) {
+                Ok(output) => output.hulls.to_bytes(),
                 // A flat or empty primitive (a plane, a decal quad) has no volume to cover; it
                 // gets no hull set and the rest of the file still imports.
-                Err(CollisionCookError::Decompose { path, reason }) => {
+                Err(CollisionCookError::Decompose { path, reason })
+                    if matches!(backend, CollisionBackend::Voxel) =>
+                {
                     tracing::warn!(target: "regia_asset_pipeline", %path, %reason, "no collision hulls for this primitive");
                     continue;
                 }
@@ -184,7 +309,7 @@ pub fn cook_collision_sub_assets<'a>(
                 encode_cooked_file(&header, &bytes).map_err(|e| CollisionCookError::Cooked(e.to_string()))?;
             // The key goes first, then the file, then the key again: a reader never sees a torn
             // file and an interrupted write is not taken for current.
-            match std::fs::remove_file(&key_file) {
+            match regia_asset::cook_set::remove(&key_file) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -245,6 +370,104 @@ mod tests {
         let cooked =
             crate::mesh_cook::pack_cooked_mesh(&crate::mesh_cook::cook_mesh(cpu), None).expect("pack");
         cooked.to_postcard().expect("postcard")
+    }
+
+    #[test]
+    fn collision_aware_cook_choice_cache_and_quality_failure() {
+        let dir = regia_test_utils::unique_temp_dir("collision-aware-cook");
+        let payload = boxes_payload(&[0.0, 3.0]);
+        let settings = CollisionHullSettings::default();
+        let p = collision_aware::Params {
+            resolution: 64,
+            mcts_iterations: 8,
+            ..Default::default()
+        };
+        let backend = CollisionBackend::CollisionAware(p);
+        let parent = AssetId::new_random();
+        let mesh_id = AssetId::sub_asset(parent, "mesh/Pair/primitive_0");
+        let subs = [(
+            "mesh/Pair/primitive_0",
+            mesh_id,
+            MESH_TYPE_PATH,
+            payload.as_slice(),
+        )];
+        let output = hulls_for_cooked_mesh_with_backend("pair", &payload, &settings, backend).expect("cook");
+        assert_eq!(output.hulls.hulls.len(), 2);
+        assert!(output.stats.expect("quality").threshold_met);
+        let cook = |backend| {
+            cook_collision_sub_assets_with_backend(
+                &dir,
+                "pair.gltf",
+                1,
+                parent,
+                &settings,
+                backend,
+                subs.iter().copied(),
+            )
+        };
+        assert_eq!(cook(backend).expect("new").built, 1);
+        let collision_id = AssetId::sub_asset(parent, "collision/Pair/primitive_0");
+        let cooked_file = dir.join(cooked_file_name(collision_id));
+        let bytes = std::fs::read(&cooked_file).expect("cooked hull file");
+        let (header, hull_payload) = regia_asset::decode_cooked_file(&bytes).expect("wrapper");
+        assert_eq!(header.asset_id, collision_id);
+        assert_eq!(header.dependencies, vec![mesh_id]);
+        assert_eq!(
+            HullSet::from_bytes(hull_payload).expect("existing hull format"),
+            output.hulls
+        );
+        assert!(output.hulls.to_collider_shape().is_some());
+        assert!(matches!(
+            cook(CollisionBackend::CollisionAware(collision_aware::Params {
+                max_hulls: 1,
+                ..p
+            })),
+            Err(CollisionCookError::QualityUnmet { .. })
+        ));
+        assert_eq!(std::fs::read(&cooked_file).expect("retained valid cook"), bytes);
+        assert_eq!(cook(backend).expect("cached").built, 0);
+        assert_eq!(cook(CollisionBackend::Voxel).expect("switch backend").built, 1);
+        let voxel = hulls_for_cooked_mesh_with_backend("pair", &payload, &settings, CollisionBackend::Voxel)
+            .expect("voxel");
+        assert_eq!(
+            voxel.hulls.to_bytes(),
+            hulls_for_cooked_mesh("pair", &payload, &settings)
+                .expect("default")
+                .to_bytes()
+        );
+        assert!(matches!(
+            hulls_for_cooked_mesh_with_backend(
+                "pair",
+                &payload,
+                &settings,
+                CollisionBackend::CollisionAware(collision_aware::Params { max_hulls: 1, ..p })
+            ),
+            Err(CollisionCookError::QualityUnmet { .. })
+        ));
+        let key = cache_key(1, &payload, &settings, backend);
+        for changed in [
+            collision_aware::Params { threshold: 0.04, ..p },
+            collision_aware::Params { max_hulls: 16, ..p },
+            collision_aware::Params { resolution: 128, ..p },
+            collision_aware::Params {
+                seed: p.seed + 1,
+                ..p
+            },
+            collision_aware::Params {
+                mcts_iterations: 9,
+                ..p
+            },
+            collision_aware::Params { mcts_nodes: 4, ..p },
+            collision_aware::Params { mcts_depth: 2, ..p },
+            collision_aware::Params { max_depth: 10, ..p },
+            collision_aware::Params { merge: false, ..p },
+        ] {
+            assert_ne!(
+                key,
+                cache_key(1, &payload, &settings, CollisionBackend::CollisionAware(changed))
+            );
+        }
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]

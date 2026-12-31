@@ -732,7 +732,8 @@ impl HoverSeam {
     }
 
     /// Add a hover hull of type `hull_type`, allocating its next deterministic [`EntityId`], and
-    /// register it as a seam controller with its real per-part hull shape.
+    /// register it as a seam controller with its real per-part hull shape. Once index `u32::MAX` is
+    /// taken there is no next id and the push is refused with the seam's error for it.
     pub fn push_hull(&mut self, body: HoverBody, hull_type: u32) -> Result<(u32, EntityId), HoverSeamError> {
         while self
             .seam
@@ -749,7 +750,11 @@ impl HoverSeam {
                 })
                 .is_some()
         {
-            self.next_entity_index = self.next_entity_index.saturating_add(1);
+            // At the last index the seam below refuses the entity it already holds.
+            let Some(next) = self.next_entity_index.checked_add(1) else {
+                break;
+            };
+            self.next_entity_index = next;
         }
         let entity = EntityId {
             index: self.next_entity_index,
@@ -1686,5 +1691,25 @@ mod slot_drive_tests {
         let z = seam.fleet().body(0).pos[2];
         assert!(z < 5.0, "hull reached z={z} through the wall");
         assert!(saw, "the wall produced no contact events");
+    }
+
+    fn reloaded(seam: &HoverSeam) -> Result<HoverSeam, crate::state::DetStateError> {
+        let bytes = crate::state::to_bytes(seam).expect("save");
+        crate::state::from_bytes(&bytes, crate::state::DetReadLimits::DEFAULT)
+    }
+
+    /// A state whose entity counter is at its end: the last id is handed out once, then a push
+    /// answers the seam's error instead of searching for a free id forever.
+    #[test]
+    fn a_push_past_the_last_entity_index_is_refused() {
+        let mut seam = one_hull();
+        seam.next_entity_index = u32::MAX;
+        let mut seam = reloaded(&seam).expect("load");
+        let body = HoverBody::at_rest([20.0, 0.0, 0.0], 0.0, &HoverParams::DEFAULT_HULL);
+        let (_, entity) = seam.push_hull(body, 0).expect("the last id");
+        assert_eq!(entity.index, u32::MAX);
+        let err = seam.push_hull(body, 0).expect_err("no id left");
+        assert_eq!(err.code(), "seam_error");
+        assert_eq!(seam.fleet().len(), 2);
     }
 }

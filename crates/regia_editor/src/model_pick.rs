@@ -431,7 +431,9 @@ fn model_pick(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         &full,
         &Arc::new(CpuMaterial::default()),
         &keep,
-        GltfLoadOptions::default(),
+        GltfLoadOptions {
+            keep_collision_nodes: true,
+        },
     )
     .map_err(|err| {
         with_reason(

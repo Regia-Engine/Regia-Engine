@@ -1,7 +1,72 @@
 # glTF as a named hierarchy and the wireframe view
 
-For tools that must address the parts of a model by name (Tincal, a turret editor, a socket
-placer) rather than place a baked prop.
+Two calls turn a glTF into named entities. `spawn_model` is the one a game uses: it spawns the
+**cooked** model at run time, from the dev cache or a package. `spawn_gltf_hierarchy` is for desktop
+tools that must open the **source** file (a turret editor, a socket placer). Both follow the same
+naming rules. Their top-level nodes differ by a half turn about +Y: the cook turns glTF's +Z front to the engine's
+−Z forward (unless the file's `.meta` says `forward: Keep`), and the editor call keeps the file's own axes.
+
+## Spawn a model in the game
+
+```rust
+use regia::prelude::*;
+use regia_framework::model_spawn::{ModelFailed, ModelReady, SpawnModelExt, SpawnedModel};
+use regia_scene::Transform;
+
+fn setup(mut commands: Commands) {
+    // The root exists now; its children appear when the file has been read.
+    commands.spawn_model("models/tank.glb", Transform::IDENTITY);
+}
+
+fn when_ready(
+    mut ready: MessageReader<ModelReady>,
+    mut failed: MessageReader<ModelFailed>,
+    models: Query<&SpawnedModel>,
+) {
+    for model in ready.read() {
+        let muzzle = models.get(model.root).ok().and_then(|m| m.node("socket_muzzle"));
+        info!("{}: {} nodes, muzzle {muzzle:?}", model.path, model.nodes);
+    }
+    for model in failed.read() {
+        warn!("{}: {} ({})", model.path, model.reason, model.code);
+    }
+}
+```
+
+`regia::DefaultPlugins` has the plugin (`ModelSpawnPlugin`). The path is the source file's, with or
+without `assets/` in front. `ModelInstance::new(path)` on any entity does the same as the call, so a
+level can hold a model: only the root is saved, and the children are spawned again when it opens.
+
+- **Status.** The root carries `ModelStatus`: `Loading`, `Ready` or `Failed { code, reason }`. A
+  failed root stays, without children. The codes are `asset_server_missing`, `model_not_found`,
+  `chunk_not_mounted` and `model_load_failed`.
+- **Hierarchy.** One entity per node with its `Name` and local `Transform`. A node's first part is on
+  the node entity; each further one is a child named `Node#Material`. A model cooked before the node
+  table existed (version 1) has no hierarchy: its parts are children of the root and
+  `ModelReady::has_nodes` is `false`. Cook it again to get the nodes.
+- **LODs.** Generated levels become the part's `MeshLodChain`. Authored levels (`Hull_LOD1`) are
+  hidden entities: the cooked model has no switch distances, so the game decides when to show them.
+- **Skins.** A skinned part is a child of the root with a `SkinnedMesh`. Its joints are the model's
+  node entities, parented joint to joint in the skeleton's bind pose. Add
+  `regia_framework::skinning::SkinnedMeshPlugin` so the mesh follows them.
+- **Animations.** `ModelAnimations` on the root holds the clips by name. Nothing plays by itself: put
+  an `Animator` with a clip on the skinned part.
+- **Morph targets.** The part gets `MeshMorphTargets`, and `MorphWeights` at zero.
+- **Sharing.** Roots of one model share its meshes, textures and materials, so the second spawn reads
+  nothing and uploads nothing. The last root to go frees them.
+- **Cancel.** Despawn the root while it loads and nothing is spawned.
+- **Lockstep.** The children appear on whichever frame the read ends, which differs between machines.
+  Keep gameplay state on the root or on your own entities, not on the spawned nodes.
+- **Hot reload.** Spawned models keep the version they were spawned from. The next spawn reads the
+  new one.
+
+The cooked model does not carry these, so `spawn_model` cannot restore them: `KHR_lights_punctual`
+lights, default morph weights, authored LOD distances, glTF node indices, the index of an unnamed
+node (it is called `Unnamed`), and `EXT_mesh_gpu_instancing` transforms (they cook to a separate
+instance asset). It has no clip list or skeleton link either; the call finds both through the asset
+manifest, where clips and skeletons are named after the source file.
+
+An agent spawns a model with [`scene.spawn_model`](../agents/runtime-gameplay.md#spawning-a-model-at-runtime).
 
 ## `spawn_gltf_hierarchy`
 

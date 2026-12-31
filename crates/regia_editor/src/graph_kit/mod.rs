@@ -25,6 +25,8 @@
 //!
 //! - `clipboard`: box selection, clipboard actions, and relative placement of graph fragments.
 //! - `tabs`: open document slots with stable targets for global undo.
+//! - [`bezier5`]: the quintic a default snarl style strokes, so a hit test follows the drawn wire.
+//! - [`interaction`]: a released Alt cut and a shift-drag that hits frames and folded points.
 //!
 //! Each panel keeps its own model and maps its node IDs and connections when a fragment is pasted.
 
@@ -41,6 +43,9 @@ pub mod overlay;
 pub mod connect_feedback;
 
 pub mod wire_gestures;
+
+pub mod bezier5;
+pub mod interaction;
 
 pub use egui_snarl as snarl;
 

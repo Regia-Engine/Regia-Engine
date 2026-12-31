@@ -79,3 +79,6 @@ change the step count and confirm the moving object changes the image.
    clock: the frame is not blank, frame N differs from frame N+10, and both runs match.
 
 See also [seeing](seeing.md) and [testing](testing.md).
+
+To render a saved scene with a camera move and no app of your own, see [headless scene
+render](scene-render.md).

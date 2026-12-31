@@ -26,6 +26,7 @@
 //!
 //! - Secondary motion: [`SpringBones`] simulates hair, tails and cloth strips after the animation
 //!   and before skinning ([`spring`], `.spring.ron`).
+//! - Hair guide dynamics for grooms, with or without a `World` ([`hair_sim`]).
 //!
 //! - Action playback: [`Montage`] (`.montage.ron`) timelines played by a [`MontagePlayer`] over
 //!   the graph, cross-node sync groups ([`SyncSetup`], `.sync.ron`) and motion warping toward a
@@ -73,7 +74,10 @@ pub mod compress;
 pub mod cooked;
 pub mod corrective;
 pub mod crowd;
+pub mod crowd_archetype;
+pub mod crowd_motion;
 pub mod curve;
+pub mod curve_tangents;
 pub mod debug;
 pub mod demo_rig;
 pub mod driver;
@@ -82,6 +86,7 @@ pub mod events;
 pub mod foot_ik;
 pub mod gaze;
 pub mod graph;
+pub mod hair_sim;
 pub mod ik;
 pub mod ik_retarget;
 pub mod inertialize;
@@ -130,6 +135,11 @@ pub mod node_driver;
 pub mod node_tracks;
 /// IK goals at retarget bake: planted feet and hands on a prop keep their place (ADR-8476).
 pub mod retarget_goals;
+/// Live retargeting: one source pose in, one target pose out per frame.
+pub mod retarget_live;
+pub(crate) mod retarget_passes;
+pub(crate) mod retarget_plant;
+pub mod retarget_solve;
 // The graph's ChainIK and BodyAim nodes (animgraph v4, ADR-8475).
 pub mod ik_nodes;
 // The graph's FullBodyIk and HandGrip nodes (animgraph v5, ADR-10498).
@@ -159,6 +169,10 @@ pub mod motion_synthesis;
 pub mod notify_window;
 // Secondary-motion animation dynamics layer on regia_phys_core (ADR-14316).
 pub mod dynamics_layer;
+// Bone naming conventions: tables from exporter joint names to retarget roles (ADR-16886).
+pub mod bone_naming;
+// First-person weapon additive layer and two-bone hand IK (ADR-16614).
+pub mod fps_layer;
 
 use regia_app::prelude::*;
 
@@ -190,6 +204,7 @@ pub use dynamics_layer::{
     JointAxisLimits, JointDriveConfig, KeyframeLayer, LayerBlendMode, LocalFrame,
 };
 pub use eval::{ClipLibrary, EvalContext, GraphInstance};
+pub use fps_layer::{FpsHandIkTarget, FpsWeaponAnimLayer, apply_fps_weapon_layer};
 pub use gaze::{Gaze, GazeMorphSink, GazeRig, GazeTarget};
 pub use graph::{
     ANIMGRAPH_FORMAT_VERSION, AnimGraph, AnimGraphError, AnimNode, IkTarget, animgraph_migration_sources,
@@ -223,9 +238,12 @@ pub use profile::{
 };
 pub use property::PropertyAnimator;
 pub use retarget::{
-    IkGoalMode, IkGoalSpec, RetargetOptions, RoleSettings, RootMotionScale, ScaleRule, TranslationMode,
+    IkGoalMode, IkGoalSpec, RetargetOptions, RetargetSolver, RoleSettings, RootMotionScale, ScaleRule,
+    TranslationMode,
 };
 pub use retarget_check::{ClipCheck, GoalCheck, MappedRole, RetargetIssue, RetargetReport};
+pub use retarget_live::{LivePose, LiveRetargetSettings, LiveRetargeter, LiveStatus};
+pub use retarget_passes::{SolverComparison, SolverQuality};
 pub use retarget_setup::{
     RETARGET_FORMAT_VERSION, RetargetSetup, RetargetSetupError, RigRoles, RoleSource, migrate_retarget,
     retarget_migration_sources, retarget_schema_fingerprint,
@@ -240,8 +258,10 @@ pub use skeleton_slots::{
     slots_schema_fingerprint,
 };
 pub use spring::{
-    ColliderShape, SPRING_FORMAT_VERSION, SpringBoneSetup, SpringBones, SpringChain, SpringCollider,
-    SpringError, SpringLod, spring_migration_sources, spring_schema_fingerprint,
+    ColliderShape, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_SIM_STEPS,
+    SPRING_FORMAT_VERSION, SpringBakeReport, SpringBoneSetup, SpringBones, SpringChain, SpringCollider,
+    SpringError, SpringJointLimit, SpringLod, SpringSeekConfig, SpringTuning, canonical_step_hz,
+    migrate_spring, spring_migration_sources, spring_schema_fingerprint, step_index_at,
 };
 pub use state_machine::TransitionBlend;
 pub use sync::{SYNC_FORMAT_VERSION, SyncError, SyncSetup, sync_migration_sources, sync_schema_fingerprint};

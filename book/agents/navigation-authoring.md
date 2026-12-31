@@ -117,7 +117,8 @@ before the region and crowd steps, the files' links and then the anchors' (by us
 navmesh's links when they changed. Until the first file link or anchor appears the plugin changes nothing; from
 then on it owns the list. The lane files, appended in order, become the lane graph.
 
-`nav.set_link_files` names the files; they are read on the next frame:
+`nav.set_link_files` names the files, relative to the project or absolute under the project or the temp directory (any
+other place is `path_outside_project`, [Request paths](safety.md#request-paths)); they are read on the next frame:
 
 ```json
 { "links": ["levels/dock.navlinks.ron"], "lanes": ["levels/dock.navlanes.ron"] }

@@ -328,7 +328,7 @@ pub fn write_photoreal_terrain(
     let payload = index.to_postcard()?;
     write_raw(out_dir, index_id, TERRAIN_INDEX_TYPE_PATH, &payload)?;
     // The loader's own checks (sizes, counts), before anything ships.
-    let written = std::fs::read(out_dir.join(cooked_file_name(index_id)))?;
+    let written = regia_asset::cook_set::read(&out_dir.join(cooked_file_name(index_id)))?;
     regia_terrain::stream::load_terrain_index_bytes(&written)?;
     manifest.insert(
         0,

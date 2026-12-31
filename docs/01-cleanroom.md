@@ -96,7 +96,9 @@ unchanged.
    comment phrasing, macro patterns, unusual constants), delete it and rewrite from the spec.
 4. Porting permissive code (ADR-086):
    - Verify the licence of every file you take: the repository's LICENSE, the file's own header and
-     the sub-crate's `Cargo.toml`. Skip anything copyleft (GPL/LGPL/AGPL, MPL) or unclear.
+     the sub-crate's `Cargo.toml`. Skip anything copyleft (GPL/LGPL/AGPL, MPL) or unclear. That
+     Regia itself is under the MPL does not open MPL code of others: it may be an unmodified dependency
+     (`docs/03` § 4f), never source here, and `cargo xtask check-mpl` (CI) fails on a copied MPL file.
    - Start each ported file with the original notice followed by the licence text, e.g.
      `// Portions ported from Fyrox (https://github.com/FyroxEngine/Fyrox, commit 0876f67), Copyright (c)
      2019-present Dmitry Stepanov and Fyrox Engine contributors, MIT licence.` and then the MIT text.

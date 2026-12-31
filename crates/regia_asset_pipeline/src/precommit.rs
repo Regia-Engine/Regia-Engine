@@ -160,7 +160,7 @@ impl StagedCheck {
 /// A `git` command with an argument vector, run in `dir`, with git's repository variables made
 /// absolute against this process's working directory.
 fn git(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = regia_core::program::command("git");
     command.current_dir(dir);
     let cwd = std::env::current_dir().ok();
     for name in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
@@ -267,6 +267,35 @@ fn parse_error(bytes: &[u8], syntax: Syntax) -> Option<String> {
             Ok(text) => ron::from_str::<ron::Value>(text).err().map(|e| e.to_string()),
         },
     }
+}
+
+/// Why [`check_file_syntax`] does not call a file good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FileSyntaxProblem {
+    /// It does not parse, or it cannot be read.
+    Error(String),
+    /// It is over [`MAX_STAGED_BYTES`] and was not parsed.
+    NotParsed(String),
+}
+
+/// Parses a RON or JSON file on disk (by its extension); any other file has no syntax to check.
+///
+/// # Errors
+///
+/// The file does not read or parse, or is too large to parse here.
+pub(crate) fn check_file_syntax(path: &Path) -> Result<(), FileSyntaxProblem> {
+    let Some(syntax) = syntax_of(&path.to_string_lossy()) else {
+        return Ok(());
+    };
+    let unreadable = |e: std::io::Error| FileSyntaxProblem::Error(e.to_string());
+    let size = std::fs::metadata(path).map_err(unreadable)?.len();
+    if size > MAX_STAGED_BYTES {
+        return Err(FileSyntaxProblem::NotParsed(format!(
+            "{size} bytes; a RON or JSON file over {MAX_STAGED_BYTES} bytes is not parsed, so its syntax was not checked"
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(unreadable)?;
+    parse_error(&bytes, syntax).map_or(Ok(()), |message| Err(FileSyntaxProblem::Error(message)))
 }
 
 /// The registry path a project-relative path names (the registry keeps `assets/...`): a `.meta`
@@ -438,7 +467,7 @@ pub fn hook_state(project: &Path) -> Result<HookState, PrecommitError> {
         // there (and not Regia's), never a free slot to write over.
         exists: std::fs::symlink_metadata(&path).is_ok(),
         regia: text.as_deref().is_some_and(|t| t.contains(HOOK_MARKER)),
-        backup: backup_path(&path).exists(),
+        backup: newest_backup(&path).is_some(),
         path,
     })
 }
@@ -494,17 +523,24 @@ fn write_temp(path: &Path, text: &str) -> Result<PathBuf, PrecommitError> {
 /// Where a foreign hook is moved aside: [`HOOK_BACKUP_SUFFIX`], or the first free numbered name
 /// after it (`.before-regia.2`, ...), so an earlier backup is never replaced.
 fn free_backup_path(hook: &Path) -> Option<PathBuf> {
+    backup_names(hook).find(|candidate| std::fs::symlink_metadata(candidate).is_err())
+}
+
+/// The names a replaced hook of `hook` can have, oldest first.
+fn backup_names(hook: &Path) -> impl Iterator<Item = PathBuf> {
     let first = backup_path(hook);
-    if std::fs::symlink_metadata(&first).is_err() {
-        return Some(first);
-    }
-    (2u32..10_000)
-        .map(|n| {
-            let mut name = first.as_os_str().to_owned();
-            name.push(format!(".{n}"));
-            PathBuf::from(name)
-        })
-        .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
+    std::iter::once(first.clone()).chain((2u32..10_000).map(move |n| {
+        let mut name = first.as_os_str().to_owned();
+        name.push(format!(".{n}"));
+        PathBuf::from(name)
+    }))
+}
+
+/// The hook that was moved aside last, which is the one an uninstall puts back.
+fn newest_backup(hook: &Path) -> Option<PathBuf> {
+    backup_names(hook)
+        .take_while(|candidate| std::fs::symlink_metadata(candidate).is_ok())
+        .last()
 }
 
 /// Installs the pre-commit hook for `project`, running `regia` (see [`hook_script`]). A hook Regia
@@ -578,8 +614,7 @@ pub fn uninstall_hook(project: &Path, force: bool) -> Result<HookChange, Precomm
         return Err(PrecommitError::ForeignHook(state.path));
     }
     std::fs::remove_file(&state.path).map_err(|e| io_error(&state.path, &e))?;
-    let backup = backup_path(&state.path);
-    if state.backup {
+    if let Some(backup) = newest_backup(&state.path) {
         std::fs::rename(&backup, &state.path).map_err(|e| io_error(&backup, &e))?;
         return Ok(HookChange {
             path: state.path,

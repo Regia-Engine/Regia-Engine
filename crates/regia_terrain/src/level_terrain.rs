@@ -147,7 +147,7 @@ impl LevelTerrainFiles {
         if let Some(l) = &layers {
             check_inside(assets, l, "layers")?;
         }
-        Ok(Self {
+        let files = Self {
             layers,
             holes: crate::holes_ron_path(&map),
             weights: layer_weights_path(&map),
@@ -155,9 +155,27 @@ impl LevelTerrainFiles {
             grass_density: grass_density_path(&map),
             meshlayers: meshlayers_cooked_path(&map),
             map,
-        })
+        };
+        // Each side file can be a symlink of its own.
+        for (path, what) in [
+            (&files.holes, "holes"),
+            (&files.weights, "weights"),
+            (&files.scatter_paint, "scatter paint"),
+            (&files.grass_density, "grass density"),
+            (&files.meshlayers, "mesh layers"),
+        ] {
+            check_inside(assets, path, what)?;
+        }
+        if let Some(l) = &files.layers {
+            check_inside(assets, &regia_asset::meta_path_for(l), "layers sidecar")?;
+        }
+        Ok(files)
     }
 }
+
+/// Named hole id reserved for missing samples from a cooked count source's valid-data mask
+/// (`TerrainIndex::source_valid_mask`, ADR-8871, ADR-16594).
+pub const SOURCE_VALID_MASK_HOLE_ID: &str = "source_valid_mask";
 
 /// What [`load_level_terrain`] read.
 #[derive(Debug, Clone)]
@@ -170,7 +188,8 @@ pub struct LevelTerrainLoad {
     pub map_id: Option<regia_asset::AssetId>,
     /// The cooked heightfield file read.
     pub cooked_heightfield: Option<PathBuf>,
-    /// The holes file's mask, when the file exists.
+    /// The holes file's mask, when the file exists (plus any cooked source valid-data mask or
+    /// mesh-layer mouth holes).
     pub holes: Option<HolesMask>,
     /// The painted layer weights, when the file exists.
     pub paint: Option<LayerWeightMap>,
@@ -179,6 +198,10 @@ pub struct LevelTerrainLoad {
     /// The cooked count mapping the terrain was built from (`None`: the level's scale, offset
     /// and width, ADR-8471).
     pub source_mapping: Option<CountMapping>,
+    /// Independent Z spacing from terrain index v3 (`None` when equal to X or legacy; ADR-16594).
+    pub source_spacing_z_m: Option<f32>,
+    /// Valid-data mask from terrain index v3 when cooked with `missing_data: "holes"` (ADR-16594).
+    pub source_valid_mask: Option<crate::stream::TerrainValidMaskIndex>,
     /// The cooked mesh layers, when `<map>.meshlayers` exists and loads. A file that does not load
     /// is logged and gives no layers (the map draws as without the file).
     pub mesh_layers: Option<crate::mesh_layer::TerrainMeshLayers>,
@@ -203,6 +226,10 @@ impl LevelTerrainLoad {
                 for v in [t.map.world_width(), t.map.height_scale(), t.map.height_offset()] {
                     h = fnv(h, &v.to_bits().to_le_bytes());
                 }
+                if t.map.world_depth().to_bits() != t.map.world_width().to_bits() {
+                    h = fnv(h, b"world-depth");
+                    h = fnv(h, &t.map.world_depth().to_bits().to_le_bytes());
+                }
                 h = fnv(h, &t.layers.count().to_le_bytes());
                 // A count source's mapping and grid origin (ADR-8471); a legacy load hashes as before.
                 if let Some(m) = &self.source_mapping {
@@ -210,6 +237,17 @@ impl LevelTerrainLoad {
                     h = fnv(h, &m.canonical_bytes());
                     for v in t.map.grid_origin() {
                         h = fnv(h, &v.to_bits().to_le_bytes());
+                    }
+                    if let Some(z) = self.source_spacing_z_m {
+                        h = fnv(h, b"spacing-z");
+                        h = fnv(h, &z.to_bits().to_le_bytes());
+                    }
+                    if let Some(mask) = &self.source_valid_mask {
+                        h = fnv(h, b"source-valid-mask");
+                        h = fnv(h, &mask.cols.to_le_bytes());
+                        h = fnv(h, &mask.rows.to_le_bytes());
+                        h = fnv(h, &mask.missing.to_le_bytes());
+                        h = fnv(h, &mask.bits);
                     }
                 }
             }
@@ -301,6 +339,8 @@ pub fn load_level_terrain(
         paint: None,
         grass_density: None,
         source_mapping: None,
+        source_spacing_z_m: None,
+        source_valid_mask: None,
         mesh_layers: None,
         files,
     };
@@ -310,21 +350,34 @@ pub fn load_level_terrain(
         let root = root_level_for(hf.width, hf.height, &config);
         let cooked_path = ground.cooked_heightfield;
         let mapping = ground.source_mapping;
-        let mut built = match mapping {
-            // A count source (ADR-8471): the cooked mapping decides heights and placement.
+        let source_spacing_z_m = ground.source_spacing_z_m;
+        let source_valid_mask = ground.source_valid_mask;
+        let (mut built, source_hole) = match mapping {
+            // A count source (ADR-8471, ADR-16594): the cooked mapping, Z spacing and mask decide
+            // heights, placement and missing-data holes.
             Some(mapping) => {
-                let map = mapping_map(&mapping, hf, block, &cooked_path)?;
+                let (map, hole) = mapping_map_and_hole(
+                    &mapping,
+                    source_spacing_z_m,
+                    source_valid_mask.as_ref(),
+                    hf,
+                    block,
+                    &cooked_path,
+                )?;
                 let minmax = crate::MinMaxPyramid::build_with_grid(&map, root, config.grid_size)
                     .map_err(|e| decode_err(&cooked_path, e))?;
-                Terrain {
-                    map,
-                    cdlod: config,
-                    root_level: root,
-                    minmax,
-                    layers: ground.layers,
-                    holes: None,
-                    water: None,
-                }
+                (
+                    Terrain {
+                        map,
+                        cdlod: config,
+                        root_level: root,
+                        minmax,
+                        layers: ground.layers,
+                        holes: None,
+                        water: None,
+                    },
+                    hole,
+                )
             }
             None => {
                 // ADR-10079: the block's layout decides where the samples sit in its width.
@@ -342,23 +395,41 @@ pub fn load_level_terrain(
                     .map_err(|e| decode_err(&cooked_path, crate::TerrainError::from(e)))?;
                 let minmax = crate::MinMaxPyramid::build_with_grid(&map, root, config.grid_size)
                     .map_err(|e| decode_err(&cooked_path, crate::TerrainError::from(e)))?;
-                Terrain {
-                    map,
-                    cdlod: config,
-                    root_level: root,
-                    minmax,
-                    layers: ground.layers,
-                    holes: None,
-                    water: None,
-                }
+                (
+                    Terrain {
+                        map,
+                        cdlod: config,
+                        root_level: root,
+                        minmax,
+                        layers: ground.layers,
+                        holes: None,
+                        water: None,
+                    },
+                    None,
+                )
             }
         };
         load.source_mapping = mapping;
+        load.source_spacing_z_m = source_spacing_z_m;
+        load.source_valid_mask = source_valid_mask;
         let map_id = ground.map_id;
         if let Some(mask) =
             crate::load_holes_ron(&load.files.holes).map_err(|e| decode_err(&load.files.holes, e))?
         {
             built.holes = Some(mask);
+        }
+        if let Some(shape) = source_hole {
+            let mask = built.holes.get_or_insert_with(HolesMask::default);
+            mask.set_named(crate::holes::NamedHole {
+                id: SOURCE_VALID_MASK_HOLE_ID.to_owned(),
+                open: true,
+                shape,
+            })
+            .map_err(|e| {
+                LevelTerrainError::Mapping(format!(
+                    "could not add the cooked source valid-data mask hole: {e}"
+                ))
+            })?;
         }
         load.terrain = Some(built);
         load.map_id = Some(map_id);
@@ -432,14 +503,18 @@ pub struct LevelGround {
     /// The cooked index's count mapping (ADR-8471): when present it, not the width, scale and offset
     /// above, decides the run-time heights ([`load_level_terrain`] builds from it).
     pub source_mapping: Option<CountMapping>,
+    /// Independent Z spacing from terrain index v3 (`None` when equal to X or legacy; ADR-16594).
+    pub source_spacing_z_m: Option<f32>,
+    /// Valid-data mask from terrain index v3 when cooked with `missing_data: "holes"` (ADR-16594).
+    pub source_valid_mask: Option<crate::stream::TerrainValidMaskIndex>,
 }
 
 impl LevelGround {
     /// The run-time map of a count-mapped ground, built exactly as [`load_level_terrain`] builds it
-    /// (the same refusals, `level_terrain_mapping`, for a `block` whose `world_width_m`
-    /// contradicts the mapping or a grid the map cannot hold); `None` without a mapping. The
-    /// mesh-layer cook builds its sim ground from it (ADR-8842), so the sim ground and the drawn
-    /// terrain take one width, one height formula and one placement.
+    /// (the same refusals, `level_terrain_mapping`, for a `block` whose `world_width_m`,
+    /// `world_depth_m` or `grid_origin_m` contradicts the mapping or a grid the map cannot hold);
+    /// `None` without a mapping. The mesh-layer cook builds its sim ground from it (ADR-8842), so
+    /// the sim ground and the drawn terrain take one width, one height formula and one placement.
     ///
     /// # Errors
     ///
@@ -448,7 +523,17 @@ impl LevelGround {
     pub fn mapped_map(&self, block: &LevelTerrain) -> Result<Option<crate::TerrainMap>, LevelTerrainError> {
         self.source_mapping
             .as_ref()
-            .map(|m| mapping_map(m, &self.heightfield, block, &self.cooked_heightfield))
+            .map(|m| {
+                mapping_map_and_hole(
+                    m,
+                    self.source_spacing_z_m,
+                    self.source_valid_mask.as_ref(),
+                    &self.heightfield,
+                    block,
+                    &self.cooked_heightfield,
+                )
+                .map(|(map, _)| map)
+            })
             .transpose()
     }
 }
@@ -499,20 +584,11 @@ fn load_level_ground_of(
     let map_id = meta.id;
     let id = crate::stream::heightfield_asset_id(map_id);
     let cooked_path = cooked.join(regia_asset::cooked_file_name(id));
-    let bytes = required(&cooked_path)?;
+    let bytes = required(&regia_asset::cook_set::resolve(&cooked_path))?;
     let tiled =
         crate::stream::decode_cooked_tiled_heightfield(&bytes).map_err(|e| decode_err(&cooked_path, e))?;
     let hf = crate::stream::stitch_tiled_heightfield(&tiled).map_err(|e| decode_err(&cooked_path, e))?;
     let index = read_index(cooked, map_id)?;
-    // A version-3 index can hold a Z spacing other than X and a valid-data mask (ADR-8871); the
-    // run-time map is built from `source_mapping` alone, so such an index is refused here rather
-    // than read with X's spacing on Z or a missing sample's count as a height.
-    if let Some(why) = index
-        .as_ref()
-        .and_then(crate::stream::TerrainIndex::source_grid_unsupported)
-    {
-        return Err(LevelTerrainError::Mapping(why));
-    }
     // ADR-10079: a cell-centered block's width is its cells' extent. The cooked index's `size_m`
     // is the span between the outer samples (what every cook writes), so it is widened by
     // `n / (n − 1)`; with neither, a cell-centered map is one metre a cell.
@@ -529,6 +605,8 @@ fn load_level_ground_of(
         }
     };
     let source_mapping = index.as_ref().and_then(|i| i.source_mapping);
+    let source_spacing_z_m = index.as_ref().and_then(|i| i.source_spacing_z_m);
+    let source_valid_mask = index.as_ref().and_then(|i| i.source_valid_mask.clone());
     Ok(Some(LevelGround {
         map_id,
         layers,
@@ -539,6 +617,8 @@ fn load_level_ground_of(
         height_scale_m: block.height_scale_m,
         height_offset_m: block.height_offset_m,
         source_mapping,
+        source_spacing_z_m,
+        source_valid_mask,
     }))
 }
 
@@ -755,7 +835,7 @@ fn read_index(
 ) -> Result<Option<crate::stream::TerrainIndex>, LevelTerrainError> {
     let id = crate::stream::terrain_index_asset_id(map_id);
     let path = cooked.join(regia_asset::cooked_file_name(id));
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = regia_asset::cook_set::read(&path) else {
         return Ok(None);
     };
     match crate::stream::load_terrain_index_bytes(&bytes) {
@@ -765,15 +845,18 @@ fn read_index(
     }
 }
 
-/// The runtime map of a count-mapped terrain ([`CountMapping::terrain_map`]). A level block that
-/// names its own world width must name the mapping's (`(cols - 1) * cell_m`); the level's height
+/// The runtime map and optional missing-data hole of a count-mapped terrain
+/// ([`CountMapping::terrain_map_with_source_grid`], ADR-8471, ADR-16594). A level block that
+/// names its own world width, depth or grid origin must match the mapping's; the level's height
 /// scale and offset do not apply to a count source.
-fn mapping_map(
+fn mapping_map_and_hole(
     mapping: &CountMapping,
+    spacing_z_m: Option<f32>,
+    valid_mask: Option<&crate::stream::TerrainValidMaskIndex>,
     hf: &regia_asset::Heightfield,
     block: &LevelTerrain,
     cooked_path: &Path,
-) -> Result<crate::TerrainMap, LevelTerrainError> {
+) -> Result<(crate::TerrainMap, Option<crate::holes::HoleShape>), LevelTerrainError> {
     if block.sample_layout != regia_scene::level::TerrainSampleLayout::VertexCentered {
         return Err(LevelTerrainError::Mapping(format!(
             "the level's sample_layout {} cannot apply to a cooked count mapping: the mapping places \
@@ -782,7 +865,7 @@ fn mapping_map(
         )));
     }
     if let Some(w) = block.world_width_m {
-        let derived = (f64::from(mapping.cols.max(mapping.rows) - 1) * f64::from(mapping.cell_m)) as f32;
+        let derived = (f64::from(mapping.cols - 1) * f64::from(mapping.cell_m)) as f32;
         if w.to_bits() != derived.to_bits() {
             return Err(LevelTerrainError::Mapping(format!(
                 "the level's world_width_m {w} differs from the cooked count mapping's {derived}; \
@@ -790,13 +873,22 @@ fn mapping_map(
             )));
         }
     }
-    let map = mapping.terrain_map(hf).map_err(|e| {
-        if e.0.starts_with("terrain_mapping_unrepresentable") {
-            LevelTerrainError::Mapping(e.0)
-        } else {
-            decode_err(cooked_path, e)
-        }
-    })?;
+    let decoded_mask = valid_mask
+        .map(crate::stream::TerrainValidMaskIndex::to_valid_mask)
+        .transpose()
+        .map_err(|e| decode_err(cooked_path, e))?;
+    let spacing_z = spacing_z_m.unwrap_or(mapping.cell_m);
+    let (map, hole) = mapping
+        .terrain_map_with_source_grid(hf, spacing_z, decoded_mask.as_ref())
+        .map_err(|e| {
+            if e.0.starts_with("terrain_mapping_unrepresentable")
+                || e.0.starts_with("terrain_raster_missing_data")
+            {
+                LevelTerrainError::Mapping(e.0)
+            } else {
+                decode_err(cooked_path, e)
+            }
+        })?;
     // A count source already places the grid. A block value that names the same origin or
     // depth is accepted (as `world_width_m` is). A different one is refused, not applied over
     // the mapping (ADR-10404).
@@ -819,17 +911,17 @@ fn mapping_map(
             )));
         }
     }
-    Ok(map)
+    Ok((map, hole))
 }
 
-/// Applies a level block's saved grid origin and world depth (ADR-10404). An absent field leaves
-/// the map as it was: origin `[0, 0]` and a depth equal to the width, unless a caller already
-/// set them. Call after [`TerrainMap::with_sample_layout`](crate::TerrainMap::with_sample_layout).
+/// Applies a level block's saved grid origin and world depth (ADR-10404, ADR-16594). An absent
+/// field leaves the map as it was: origin `[0, 0]` and a depth equal to the width, unless a caller
+/// already set them. Call after [`TerrainMap::with_sample_layout`](crate::TerrainMap::with_sample_layout).
 ///
 /// # Errors
 ///
-/// [`LevelTerrainError::Mapping`] when the origin is non-finite or unequal on the two axes, or
-/// the depth is non-finite or not positive.
+/// [`LevelTerrainError::Mapping`] when the origin is non-finite, or the depth is non-finite or
+/// not positive.
 pub fn apply_block_extent(
     mut map: crate::TerrainMap,
     block: &LevelTerrain,
@@ -837,7 +929,7 @@ pub fn apply_block_extent(
     if let Some(origin) = block.grid_origin_m {
         map = map.with_grid_origin(origin).map_err(|_| {
             LevelTerrainError::Mapping(format!(
-                "the level's grid_origin_m [{}, {}] must be finite and equal on both axes",
+                "the level's grid_origin_m [{}, {}] must be finite",
                 origin[0], origin[1]
             ))
         })?;
@@ -872,6 +964,10 @@ pub struct LevelTerrainSource {
     pub digest: u64,
     /// The cooked count mapping the terrain was built from ([`LevelTerrainLoad::source_mapping`]).
     pub source_mapping: Option<CountMapping>,
+    /// Independent Z spacing from terrain index v3 ([`LevelTerrainLoad::source_spacing_z_m`]).
+    pub source_spacing_z_m: Option<f32>,
+    /// Valid-data mask from terrain index v3 ([`LevelTerrainLoad::source_valid_mask`]).
+    pub source_valid_mask: Option<crate::stream::TerrainValidMaskIndex>,
 }
 
 /// Where [`LevelTerrainPlugin`] finds a level's files: the project's `assets/`, the cooked cache
@@ -943,6 +1039,8 @@ pub fn spawn_level_terrain(
         cooked_heightfield: load.cooked_heightfield,
         digest,
         source_mapping: load.source_mapping,
+        source_spacing_z_m: load.source_spacing_z_m,
+        source_valid_mask: load.source_valid_mask,
     };
     let mut entity = world.spawn((terrain, TerrainEdits::default(), source));
     if let Some(paint) = load.paint {
@@ -1116,8 +1214,16 @@ mod tests {
         assert_eq!(map.world_width(), 128.0);
 
         let map = TerrainMap::from_heights(4, 4, vec![0.0; 16], 128.0, 1.0, 0.0).expect("map");
-        let bad = LevelTerrain {
+        let off_axis = LevelTerrain {
             grid_origin_m: Some([1.0, 2.0]),
+            ..LevelTerrain::default()
+        };
+        let map = apply_block_extent(map, &off_axis).expect("independent X/Z origin");
+        assert_eq!(map.grid_origin(), [1.0, 2.0]);
+
+        let map = TerrainMap::from_heights(4, 4, vec![0.0; 16], 128.0, 1.0, 0.0).expect("map");
+        let bad = LevelTerrain {
+            grid_origin_m: Some([f32::NAN, 2.0]),
             ..LevelTerrain::default()
         };
         assert!(apply_block_extent(map, &bad).is_err());
@@ -1142,7 +1248,9 @@ mod tests {
             samples: vec![1000u16; 25],
         };
         let path = std::path::Path::new("cooked");
-        let map = mapping_map(&mapping, &hf, &LevelTerrain::default(), path).expect("defaults");
+        let (map, hole) = mapping_map_and_hole(&mapping, None, None, &hf, &LevelTerrain::default(), path)
+            .expect("defaults");
+        assert!(hole.is_none());
         assert_eq!(map.grid_origin(), [34.0, 34.0]);
         assert_eq!(map.world_width(), 8.0);
         assert_eq!(map.world_depth(), 8.0);
@@ -1151,14 +1259,14 @@ mod tests {
             grid_origin_m: Some([1.0, 1.0]),
             ..LevelTerrain::default()
         };
-        let err = mapping_map(&mapping, &hf, &shifted, path).expect_err("other origin");
+        let err = mapping_map_and_hole(&mapping, None, None, &hf, &shifted, path).expect_err("other origin");
         assert!(err.to_string().contains("grid_origin_m"), "{err}");
 
         let deeper = LevelTerrain {
             world_depth_m: Some(map.world_depth() + 1.0),
             ..LevelTerrain::default()
         };
-        let err = mapping_map(&mapping, &hf, &deeper, path).expect_err("other depth");
+        let err = mapping_map_and_hole(&mapping, None, None, &hf, &deeper, path).expect_err("other depth");
         assert!(err.to_string().contains("world_depth_m"), "{err}");
 
         let same = LevelTerrain {
@@ -1166,8 +1274,54 @@ mod tests {
             world_depth_m: Some(map.world_depth()),
             ..LevelTerrain::default()
         };
-        let kept = mapping_map(&mapping, &hf, &same, path).expect("matching");
+        let (kept, _) = mapping_map_and_hole(&mapping, None, None, &hf, &same, path).expect("matching");
         assert_eq!(kept.grid_origin(), map.grid_origin());
         assert_eq!(kept.world_depth(), map.world_depth());
+    }
+
+    /// Two loads with different authored holes have different digests whatever the size of the
+    /// cooked valid-data raster beside them.
+    #[test]
+    fn the_digest_covers_authored_holes_beside_a_large_source_mask() {
+        let side = crate::MAX_HOLE_RASTER_SIDE + 1;
+        let load = |ellipse: bool| {
+            let mut mask = HolesMask::default();
+            if ellipse {
+                mask.holes.push(crate::HoleEllipse {
+                    center: [1.0, 2.0],
+                    radius: [3.0, 4.0],
+                    rotation_radians: 0.0,
+                });
+            }
+            mask.set_named(crate::holes::NamedHole {
+                id: SOURCE_VALID_MASK_HOLE_ID.to_owned(),
+                open: true,
+                shape: crate::HoleShape::Raster(crate::holes::HoleRaster {
+                    center: [0.0, 0.0],
+                    half_extents: [1.0, 1.0],
+                    rotation_radians: 0.0,
+                    width: side,
+                    height: 2,
+                    coverage: vec![0; side as usize * 2],
+                }),
+            })
+            .expect("source mask");
+            LevelTerrainLoad {
+                files: LevelTerrainFiles::resolve(Path::new("assets"), "maps/a.level.ron", None)
+                    .expect("files"),
+                terrain: None,
+                map_id: None,
+                cooked_heightfield: None,
+                holes: Some(mask),
+                paint: None,
+                grass_density: None,
+                source_mapping: None,
+                source_spacing_z_m: None,
+                source_valid_mask: None,
+                mesh_layers: None,
+            }
+        };
+        assert_ne!(load(true).digest(), load(false).digest());
+        assert_eq!(load(true).digest(), load(true).digest());
     }
 }

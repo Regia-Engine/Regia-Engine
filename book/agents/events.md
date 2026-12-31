@@ -32,6 +32,8 @@ few thousand records. MCP: recent records are also readable as the resource `reg
 | `procgen.cells_changed` | Resident cells of a tiled generator changed: `{ generator, entity, added, released, resident }`, cells as `[tier, i, j]` |
 | `procgen.cleared` | A generator's output was removed |
 | `procgen.detached` | A generator's output became level content: adds `new_root` |
+| `graphics_backend_failed` | The graphics backend the user picked did not start: `{ backend, error, offer }`; `offer` is the next safer choice (a backend or `auto`) for the host or the user to accept. See [Start-up report](startup.md#a-backend-the-user-picked) |
+| `cloth.tear` | A cloth or garment tore (`{ mode: "remesh" \| "per_edge", entity, step, ... }`; see [Cloth tearing (agents)](cloth-tearing.md)) |
 
 Within one frame the `procgen.*` events of one generator come in run order (a cancelled run before
 the run that replaced it); different generators come in entity order. See [procgen](procgen.md).

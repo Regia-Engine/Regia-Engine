@@ -54,6 +54,12 @@ pub struct GrassBudget {
     pub shadow_cascades: u32,
     /// Most clumps per frame across every class and LOD (the instance buffer's size).
     pub max_instances: u32,
+    /// The ground past the blades takes the field's colour and cover from the grass set and its
+    /// mask (ADR-16655). Off in every tier: a host turns it on with [`GrassRequest::far_tint`].
+    ///
+    /// [`GrassRequest::far_tint`]: super::GrassRequest::far_tint
+    #[serde(default)]
+    pub far_tint: bool,
 }
 
 impl GrassQuality {
@@ -127,6 +133,7 @@ impl GrassQuality {
                 shadow_m: 0.0,
                 shadow_cascades: 0,
                 max_instances: 0,
+                far_tint: false,
             },
             Self::Minimal => GrassBudget {
                 density_scale: 0.3,
@@ -139,6 +146,7 @@ impl GrassQuality {
                 shadow_m: 0.0,
                 shadow_cascades: 0,
                 max_instances: 16_384,
+                far_tint: false,
             },
             Self::Low => GrassBudget {
                 density_scale: 0.45,
@@ -151,6 +159,7 @@ impl GrassQuality {
                 shadow_m: 0.0,
                 shadow_cascades: 0,
                 max_instances: 65_536,
+                far_tint: false,
             },
             Self::Medium => GrassBudget {
                 density_scale: 0.65,
@@ -163,6 +172,7 @@ impl GrassQuality {
                 shadow_m: 0.0,
                 shadow_cascades: 0,
                 max_instances: 196_608,
+                far_tint: false,
             },
             Self::High => GrassBudget {
                 density_scale: 0.85,
@@ -175,6 +185,7 @@ impl GrassQuality {
                 shadow_m: 25.0,
                 shadow_cascades: 1,
                 max_instances: 393_216,
+                far_tint: false,
             },
             Self::Ultra => GrassBudget {
                 density_scale: 1.0,
@@ -187,6 +198,7 @@ impl GrassQuality {
                 shadow_m: 40.0,
                 shadow_cascades: 2,
                 max_instances: 786_432,
+                far_tint: false,
             },
         }
     }
@@ -203,6 +215,15 @@ impl GrassBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every preset ships without the far tint (ADR-16655), so its frames keep their bytes.
+    #[test]
+    fn no_preset_tints_the_far_field() {
+        for preset in RenderProfilePreset::WITH_OFFLINE {
+            assert!(!GrassQuality::for_preset(preset).budget().far_tint, "{preset:?}");
+        }
+        assert!(GrassQuality::ALL.iter().all(|q| !q.budget().far_tint));
+    }
 
     #[test]
     fn tiers_get_cheaper_downward() {

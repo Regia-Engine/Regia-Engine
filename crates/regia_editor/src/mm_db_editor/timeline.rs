@@ -287,7 +287,7 @@ impl Geometry {
 /// frame long).
 #[must_use]
 pub fn span_frames(rate: f32, span: &SpanSource) -> (u32, u32) {
-    let a = time_frame(rate, span.range.0);
+    let a = time_frame(rate, span.range.0).min(u32::MAX - 1);
     let b = time_frame(rate, span.range.1).max(a + 1);
     (a, b)
 }
@@ -834,6 +834,25 @@ fn keyboard(
     None
 }
 
+/// The frames between ruler ticks at `step` points per frame: every frame when there is room,
+/// otherwise every 5 or 10, and tens of tens on a strip so long that those are under a point apart.
+fn tick_frames(step: f32) -> u32 {
+    if step >= 6.0 {
+        return 1;
+    }
+    if step * 5.0 >= 6.0 {
+        return 5;
+    }
+    let mut every = 10u32;
+    while step * (every as f32) < 1.0 {
+        let Some(next) = every.checked_mul(10) else {
+            break;
+        };
+        every = next;
+    }
+    every
+}
+
 fn paint(
     ui: &egui::Ui,
     g: &Geometry,
@@ -855,19 +874,11 @@ fn paint(
             egui::StrokeKind::Inside,
         );
     }
-    // Ruler ticks: every frame when there is room, otherwise every 5 or 10.
-    let step = g.step();
-    let every: u32 = if step >= 6.0 {
-        1
-    } else if step * 5.0 >= 6.0 {
-        5
-    } else {
-        10
-    };
+    let every = tick_frames(g.step());
     let font = egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS);
     for b in (0..=g.frames).step_by(every as usize) {
         let x = g.x_of(b);
-        let major = b.is_multiple_of(every * 5);
+        let major = b.is_multiple_of(every.saturating_mul(5));
         let h = if major { ROW_HEIGHT * 0.6 } else { ROW_HEIGHT * 0.3 };
         painter.line_segment(
             [
@@ -971,7 +982,7 @@ fn paint(
         );
     }
     if let Some(c) = state.cursor.filter(|c| c.entry == entry) {
-        let x = g.x_of(c.frame) + step * 0.5;
+        let x = g.x_of(c.frame) + g.step() * 0.5;
         painter.line_segment(
             [egui::pos2(x, g.top), egui::pos2(x, g.top + g.height())],
             egui::Stroke::new(1.5, tokens.accents.alert),

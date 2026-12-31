@@ -280,7 +280,8 @@ every class of the set from the primary terrain (map, layers, holes) with the cu
 changes or is removed, and queues the mask with `TerrainGrassHandle::replace_mask`; the GPU layer takes it on its next
 frame when its side and class count match (`masks_replaced` / `masks_refused`). Classes naming a density map re-bake with
 the maps the host supplies in `GrassRebake::density_maps` (ADR-7262); a map missing there fails the bake
-(`GrassRebake::last_error`) and the old mask stays.
+(`GrassRebake::last_error`) and the old mask stays. A `GrassCoverMap` resource, when the app has one, is rebuilt from the
+new mask in the same system (ADR-16717).
 
 ## 9. Import from scatter sets
 

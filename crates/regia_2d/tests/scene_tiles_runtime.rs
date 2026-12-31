@@ -50,6 +50,7 @@ fn cooked_map_with_scene_tile(raw_gid: u32, scene: &str) -> CookedTileMap {
                 scene: Some(scene.into()),
                 ..TileDef::default()
             }],
+            properties: BTreeMap::new(),
         }],
         layers: vec![MapLayer::Tiles(TileLayer {
             name: "ground".into(),

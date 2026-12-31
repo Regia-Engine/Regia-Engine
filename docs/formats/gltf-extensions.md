@@ -110,7 +110,10 @@ convention (`hull_Rem`, `hull_A52`, [gltf-conventions.md](gltf-conventions.md)) 
 | `KHR_materials_iridescence` | `MaterialAssetRon::thin_film` = `{ factor, factor_map, ior, thickness_min, thickness_max, thickness_map }` when `iridescenceFactor > 0` (ADR-1977) | thin film over the base specular (`LabMaterial::thin_film`; [the agent page](../../book/agents/thin-film.md) lists what it does not cover) |
 | `KHR_materials_ior`, `_transmission`, `_volume` | as before (ADR-069 and later); `transmissionTexture` is not read (one warning per material) | yes |
 | A transmissive material's `extras.regia_transmission_roughness` | `MaterialAssetRon::transmission_roughness`: `true` takes `roughnessFactor`, a number is that roughness clamped to 0..=1 (ADR-2732) | frosted transmission (`LabMaterial::transmission_roughness`) |
+| A material's `extras.real_size_mm` | `MaterialAssetRon::real_size_mm`: `[width_mm, height_mm]` finite positive millimeters per UV tile (ADR-15974); invalid values warn and read as `None` | carried to `StandardMaterial::real_size_mm` / `LabMaterial::real_size_mm` and `world_uv_scale()` (importer revision 1.17.0) |
 | `REGIA_materials_detail`, or the material's `extras.regia_detail` | `HardSurfaceParams::detail` (`DetailMapParams`) | the tiling detail layer |
+| The material's `extras.regia_weathering` | `MaterialAssetRon::weathering` = `{ wear, age, dirt, mask, worn }` (ADR-16670, below) | mask-placed wear, grime and dust (`LabMaterial::weathering`; [the agent page](../../book/agents/weathering.md) lists what it does not cover) |
+| The material's `extras.regia_bent_normal` | `MaterialAssetRon::bent_normal_map` (ADR-16670, below) | specular occlusion from the bent-normal cone (`LabMaterial::bent_normal_map`) |
 
 Strength, factors and roughness are clamped to their glTF ranges; a non-finite number reads as the
 glTF default. `clearcoatNormalTexture` is cooked as a normal map and is a dependency of the cooked
@@ -178,6 +181,53 @@ as its default or is clamped; a texture index that does not resolve leaves that 
 No cooked or authored format changed: `hard_surface.detail` has been part of the material since
 format 2. The glTF importer moved to 1.10.0, so glTF files recook once.
 
+## Weathering and bent normals: `extras.regia_weathering`, `extras.regia_bent_normal`
+
+Two blocks in a material's `extras`, for any writer that can attach custom properties (ADR-16670). They need no
+`extensionsUsed` entry, and a reader that does not know them still has the base material.
+
+```json
+"extras": {
+  "regia_weathering": {
+    "version": 1,
+    "wear": 0.6,
+    "age": 0.25,
+    "dirt": 0.4,
+    "mask": { "index": 3, "texCoord": 0 },
+    "worn": {
+      "metal_color": [0.56, 0.57, 0.58],
+      "grime_color": [0.03, 0.025, 0.02],
+      "dust_color": [0.35, 0.3, 0.24],
+      "worn_roughness": 0.35,
+      "grime_roughness": 0.85,
+      "dust_roughness": 0.95
+    }
+  },
+  "regia_bent_normal": { "version": 1, "index": 4, "texCoord": 0 }
+}
+```
+
+| Field | Meaning | Default |
+|---|---|---|
+| `version` | required, the integer 1 | none |
+| `wear` | edge wear, scales mask R | 0 |
+| `age` | dust, scales mask B | 0 |
+| `dirt` | cavity dirt, scales mask G | 0 |
+| `mask` | a glTF texture info: linear 8-bit, R edge wear, G cavity dirt, B dust, A reserved | required |
+| `worn` | the look of the three layers: linear RGB colors and perceptual roughness | the values above, each on its own |
+| `regia_bent_normal.index` | a glTF texture: tangent space, +Y up, linear, the normal map's convention | required |
+
+Every number is clamped to 0..=1, and one that is missing, not a number or not finite reads as its default. A
+`regia_weathering` block whose mask does not resolve to a texture is dropped. A block with all three scalars at 0 is kept,
+because a game can raise them at run time. A `version` other than 1 leaves the block unread with one warning, so a file
+from a newer writer still imports as its base material. Both maps are cooked with mips and are dependencies of the
+cooked material: the mask as linear color with all its channels, the bent normal as a normal map.
+
+`texCoord` and `KHR_texture_transform` follow the other maps: the importer bakes one stream into the
+mesh's first UV set, and these two slots take part in its compatibility check. Scene export writes both blocks back.
+
+The glTF importer moved to 1.20.0, so glTF files recook once.
+
 ## Read into the side table (the renderer ignores them for now)
 
 `GltfImportResult::extensions` (`GltfExtensionTable`) is not part of any cooked file.
@@ -187,7 +237,7 @@ format 2. The glTF importer moved to 1.10.0, so glTF files recook once.
 | `KHR_materials_sheen` | `materials[i].sheen` `{ color, roughness }`; `fabric_sheen()` gives the renderer's `FabricSheen` | Also cooked into `MaterialAssetRon::sheen` (a non-black colour) and drawn as the material's fabric lobe; a `MaterialShading::sheen` a host attaches to an entity wins over it |
 | `KHR_materials_specular` | `materials[i].specular` `{ factor, color }` | Also cooked into `MaterialAssetRon::specular` (a block that differs from the defaults) and drawn as the dielectric F0/F90 of the Khronos formula on top of `KHR_materials_ior` ([the agent page](../../book/agents/gltf-material-response.md)) |
 | `KHR_texture_transform` | `materials[i].textures[slot].transform` `{ offset, rotation, scale, tex_coord }`; `TextureTransform::apply(uv)` | baked into UV0 on open; the original block remains inspectable (above) |
-| textures of the extensions above | `materials[i].textures["clearcoat" \| "clearcoat_roughness" \| "clearcoat_normal" \| "sheen_color" \| "sheen_roughness" \| "specular" \| "specular_color" \| "anisotropy"]` as glTF image indices (the cook writes `texture/<image>`) | cooked as texture dependencies (`specular` and `sheen_roughness` read alpha; colours are sRGB) but not sampled by the shader |
+| textures of the extensions above | `materials[i].textures["clearcoat" \| "clearcoat_roughness" \| "clearcoat_normal" \| "sheen_color" \| "sheen_roughness" \| "specular" \| "specular_color" \| "anisotropy" \| "weathering_mask" \| "bent_normal"]` as glTF image indices (the cook writes `texture/<image>`) | cooked as texture dependencies (`specular` and `sheen_roughness` read alpha; colours are sRGB) but not sampled by the shader |
 
 The five core slots (`base_color`, `metallic_roughness`, `normal`, `occlusion`, `emissive`) appear in
 `textures` only when they carry a `KHR_texture_transform`. A `texCoord` in the transform block overrides
@@ -210,6 +260,43 @@ empty and the report warns, and a model never replaces the scene's sun.
 
 Nothing cooks these: there is no light in a cooked model, and a host wanting them in a pak reads
 `GltfImportResult::extensions`.
+
+## `regia_impostor`: a plant's capture atlas
+
+Not an extension but node `extras`, written by `plant.export` with `billboard: true` on the node of the last LOD. It
+describes two images of the same file: a grid of pictures of the plant from the upper hemisphere of directions.
+
+| Field | Meaning |
+|---|---|
+| `version` | `2`. A block without it is version 1. A higher number is refused |
+| `layout` | `"hemi_octahedral"`: column and row are the hemi-octahedral coordinates of the view direction. Version 2 |
+| `grid` | Captures per side, 2 to 16. The exporter writes 8, or 12 for a plant that needs it |
+| `cell` | Texels per capture side, a power of two from 8 to 128. Both images are `grid × cell` texels square |
+| `centre_y` | Height of the bounding sphere's center above the plant's base, meters |
+| `radius` | Radius of the bounding sphere, meters, above 0 |
+| `albedo_image` | Image index: half the base color (sRGB) in RGB, coverage in A |
+| `normal_depth_image` | Image index: object-space normal in RGB, depth toward the camera in A (0.5 is the center plane, 1 is one radius nearer) |
+| `switch_distance_m` | Distance at which the plant should be all impostor, meters. Version 2, optional |
+
+```json
+{ "regia_impostor": { "version": 2, "layout": "hemi_octahedral", "grid": 8, "cell": 64, "centre_y": 4.1,
+  "radius": 5.3, "albedo_image": 0, "normal_depth_image": 1, "switch_distance_m": 106.0 } }
+```
+
+The importer checks the block before it reads anything else of the scene. A field that is missing, out of range or
+not finite, an image the file does not have, or an image of another size fails the import with
+`impostor_extras_invalid`, and the message names the field.
+
+A game hands the atlas to the scatter layer with the mesh path as the key:
+
+```rust,ignore
+let bytes = std::fs::read("generated/plants/plant_broadleaf_0.glb")?;
+if let Some(atlas) = ImportedImpostor::from_glb(&bytes)? {
+    field.set_imported_impostors(HashMap::from([(mesh_path, Arc::new(atlas))]));
+}
+```
+
+The node's mesh is two crossed quads on two of the captures. Programs that do not read the block draw those.
 
 ## Everything else is kept
 

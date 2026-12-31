@@ -27,6 +27,22 @@ not fit is a warning in the cook log, never a silent skip: a flat convex proxy b
 box gets a 0.5 mm thickness, a `collision_mesh_*` node without triangles or a `collision_*` node
 without a mesh gives no shape. Format: `docs/formats/collision-set.md`.
 
+### Plants
+
+Give a tree one `collision_capsule_*` node per stretch of trunk and per limb that should stop
+something, for example `collision_capsule_trunk_0` to `_6` and `collision_capsule_branch_3_0` to
+`_2`, and leave out twigs and leaves. Make each one a low cylinder or capsule mesh modeled along its
+own longest axis, and tilt the **node** to follow the limb. Capsule nodes may sit under branch nodes
+that are turned and scaled. The radius reaches the vertex farthest from the axis, so use a round
+mesh (a box's corners make the capsule 1.41 times too thick), longer than it is wide, and overlap
+neighbors a little at the joints. Keep scale uniform on every parent of a turned node: a
+non-uniform one shears the mesh, the fit is then approximate, and the cook does not warn. The
+capsules are not drawn. Check them with `assets.collision_report { mesh }`: `counts.capsule` is
+the number you exported and `fallbacks` is 0. A placed tree uses `AuthoredCollision` on a static body.
+Physics takes no scale from the entity's `Transform`, so place such a tree at scale 1. Scattered trees
+get the same capsules at each instance's scale:
+[Scatter gameplay colliders](terrain-scatter-colliders.md#meshes-with-authored-collision).
+
 ## Attaching on spawn
 
 ```rust,wrap
@@ -67,7 +83,8 @@ same frame's fixed step. The rules:
   one gives `Failed { code, message }`.
 
 In code without an entity: `regia_physics::authored_collision::load_authored_collision(&mut server,
-"assets/props/crate.glb")` reads the set and `collider_from_set(&set, dynamic)` builds the collider.
+"assets/props/crate.glb")` reads the set and `collider_from_set(&set, dynamic)` builds the collider;
+`collider_from_set_scaled(&set, dynamic, scale)` builds it for a mesh drawn at a uniform scale.
 
 ## `assets.collision_report`
 

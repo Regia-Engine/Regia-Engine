@@ -1,0 +1,24 @@
+[package]
+name = "companion_app_android"
+description = "Android entry point of Regia Companion (GameActivity, lib name `main`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT-0"
+publish.workspace = true
+
+[lib]
+name = "main"
+doc = false
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["agent"]
+agent = ["companion_app/agent", "regia/agent"]
+
+[dependencies]
+companion_app = { path = "..", default-features = false }
+regia = { path = "../../../crates/regia", default-features = false, features = ["client", "ui", "quick"] }

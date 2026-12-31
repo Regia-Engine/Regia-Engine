@@ -166,7 +166,7 @@ fn read_raw(path: &Path, bits: u32) -> Vec<u16> {
 /// A fresh headless app showing a still shaded triangle; runs `script` against its agent with
 /// the output root and returns the project dir (removed by the caller).
 fn run(tag: &str, script: impl FnOnce(&mut Client, &Path) + Send + 'static) -> PathBuf {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-frames-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-frames-{tag}"));
     let out = project.join("out");
 
     let mut app = App::new();
@@ -440,12 +440,12 @@ fn a_cancel_leaves_every_frame_up_to_the_last_delivered_one_and_nothing_else() {
 /// Process CPU seconds (user + system) and peak resident memory in MB, from `/proc` (Linux only;
 /// `None` elsewhere).
 fn process_usage() -> Option<(f64, f64)> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let stat = regia_platform::procfs::self_stat().ok()?;
     let after = stat.rsplit_once(')')?.1;
     let fields: Vec<&str> = after.split_whitespace().collect();
     // Fields 14 and 15 of the line (utime, stime) are at 11 and 12 after the closing parenthesis.
     let ticks: f64 = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let status = regia_platform::procfs::self_status().ok()?;
     let kb: f64 = status
         .lines()
         .find_map(|l| l.strip_prefix("VmHWM:"))?

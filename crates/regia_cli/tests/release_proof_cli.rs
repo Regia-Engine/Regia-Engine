@@ -54,6 +54,28 @@ fn crash_cli_groups_two_json_bundles_and_keeps_versions_separate() {
     fs::remove_dir_all(root).expect("cleanup");
 }
 
+/// `--json` prints one object on stdout for a failure too, as `logs triage` does; the exit code of
+/// bad input stays 2.
+#[test]
+fn a_failed_crash_triage_prints_one_json_object() {
+    let root = regia_test_utils::unique_temp_dir("crash-proof-cli-error");
+    let missing = root.join("missing.json");
+    let output = run(&["logs", "crash-triage", path(&missing), "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let body = value(&output);
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(
+        body["error"]["code"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("logs_triage")),
+        "{body}"
+    );
+    let output = run(&["logs", "crash-triage", path(&missing)]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "text mode reports on stderr");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
 #[test]
 fn player_cli_distinguishes_clean_live_rules_dead_rules_and_forbidden_hits() {
     let root = regia_test_utils::unique_temp_dir("player-proof-cli");

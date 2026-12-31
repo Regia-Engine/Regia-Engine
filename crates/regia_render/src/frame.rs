@@ -33,6 +33,7 @@ mod canopy_view;
 mod frame_gen_hook;
 #[cfg(feature = "frame-gen")]
 pub use frame_gen_hook::FrameGenInputs;
+mod glass_caustics;
 mod glass_gpu;
 mod lifecycle;
 mod mask_decals_gpu;
@@ -103,8 +104,15 @@ pub use graph_buffers::FrameGraphBuffer;
 pub use sun_trace::SunTraceReport;
 // ReSTIR GI state, recorded inside the `screen_occlusion` step (ADR-3349): not a frame step of its own.
 mod restir_gi;
+// Screen-space mesh blend, recorded at the `after_opaque` slot's site ahead of the host passes
+// (ADR-16524): not a frame step of its own.
+mod mesh_blend_pass;
+// Hair strands, recorded inside the `oit_accum` step after the forward draws: not a frame step of its own.
+pub(crate) mod strand_pass;
 // Ray-traced reflections, part 1: the optional `rt_reflections` node (ADR-10115); its module is in the
 // pass list above.
+pub(crate) use glass_caustics::contract_rows as glass_caustics_contract_rows;
+pub(crate) use planar_mirror::contract_rows as planar_mirror_contract_rows;
 pub(crate) use rt_reflections::contract_rows as rt_reflections_contract_rows;
 pub use rt_reflections::{
     RT_REFLECTIONS_DEFAULT_CUTOFF, RT_REFLECTIONS_FORMAT, RT_REFLECTIONS_WGSL, RtReflectionsError,
@@ -132,6 +140,9 @@ mod mesh_cache;
 mod host_geometry;
 // Material uploads and texture streaming (ADR-1552 split).
 mod materials;
+// Cumulative per-renderer upload counters (ADR-16490).
+mod upload_stats;
+pub use upload_stats::RendererUploadStats;
 // Material samplers off the texture table and the run-time anisotropy (ADR-14590).
 #[cfg(test)]
 mod material_sampler_tests;
@@ -151,6 +162,13 @@ mod view_bindings;
 mod forward_decal_hook;
 // The frame's draw list: entries, draws and index lists (ADR-1552 split, line m).
 mod draw_list;
+// Once-per-frame mesh and material cache visits of the draw list.
+mod visit_memo;
+// The unchanged visits of a frame, found ahead on the task pool.
+mod settled;
+// Prepared draws kept when the mesh, the material and the override did not change (ADR-16440).
+mod persist;
+pub use persist::{PersistReport, UploadCpuCounters};
 // CPU masked occlusion culling of the main view's draw list (ADR-10072).
 mod masked_cull;
 pub use masked_cull::{
@@ -160,6 +178,10 @@ pub use masked_cull::{
 };
 // Shadow targets, casters, jobs and caster lists after the CPU plan (ADR-1552 split, line m).
 mod shadow_setup;
+
+mod overlay_bins;
+
+mod prev_models;
 // The radiance cache's step in the SSGI pass (ADR-2085).
 mod radiance_cache_pass;
 // The mesh occluders and the shared draw's prepare step (ADR-1552 split, line m).
@@ -176,10 +198,14 @@ mod frame_end;
 mod frame_lights;
 // The baked lightmap's receivers, `LIGHTMAP` variant and group 3 (ADR-1623).
 mod lightmap_forward;
+// Detail maps on the mesh's second UV set: the `DETAIL_UV1` forward variant (ADR-16444).
+mod detail_uv1;
 // Its GPU-driven, visibility-buffer and Mobile lite paths (ADR-2107).
 mod lightmap_paths;
 // The thin film's `THIN_FILM` variant and group 3 (ADR-1977).
 mod thin_film_gpu;
+// The runtime-weathering `WEATHERING` variant and group 3 (ADR-16670).
+mod weathering_gpu;
 // The Mobile tiers' lite forward pipelines (ADR-1874).
 mod forward_lite_gpu;
 // The setup and bookkeeping steps of `render_into`, one module each (ADR-2300).
@@ -189,6 +215,7 @@ mod forward_studio;
 // Extra directional lights, ambient volumes and the shader debug views (ADR-7211).
 mod forward_extras;
 mod lights_views;
+mod matcap_gpu;
 // Counted asset meshes drawn from their GPU upload (ADR-7284).
 mod asset_meshes;
 // Hook snapshots and the tiled still stitch (ADR-8378).
@@ -202,19 +229,20 @@ mod caster_overlay_gpu;
 mod menu_upload_hook;
 // Planar reflection views: a mirrored, obliquely clipped texture view (ADR-14607).
 mod planar_reflection;
+// Mirror composite: the reflection image replaces mirror pixels after screen-space reflections (ADR-15274).
+mod planar_mirror;
+// First-person overlay drawn after the world into a cleared depth (ADR-16445).
+mod view_model_pass;
 pub use capture::{CaptureGate, CaptureHookRefusal, CaptureHookSet};
 pub(crate) use culling::mesh_bounds;
 pub use culling::{Frustum, MeshBounds};
 use draw_list::DrawList;
 use frame_lights::FrameLights;
-pub(crate) use gpu_types::LAB_FRAME_LIGHTS_PREFIX;
 #[cfg(test)]
 pub(crate) use gpu_types::{GPU_LIGHT_BYTES, SHADOW_TILE_BYTES, lab_frame_prefix_offsets};
-use gpu_types::{
-    GpuLight, GpuMaterial, LabFrame, ObjectData, ShadowTileGpu, ShadowVp, TABLE_RECORD_BYTES, pack_light,
-    pack_material,
-};
-use gpu_upload::{build_ibl, create_probe_atlas, solid_rgba, upload_ltc_table, upload_rgba};
+use gpu_types::{GpuLight, GpuMaterial, LabFrame, ObjectData, ShadowTileGpu, ShadowVp, pack_light};
+pub(crate) use gpu_types::{LAB_FRAME_LIGHTS_PREFIX, TABLE_RECORD_BYTES};
+use gpu_upload::{build_ibl, create_probe_atlas, solid_rgba, upload_brdf_lut, upload_ltc_table};
 pub(crate) use gpu_upload::{
     sibling_view_format, upload_material_texture, upload_material_texture_views, upload_rgba8_chain,
     upload_rgba8_chain_views,
@@ -233,6 +261,7 @@ use pipelines::{
     shader_module,
 };
 pub use planar_reflection::PlanarReflectionFrame;
+pub(crate) use planar_reflection::SizedPlanarSpec;
 pub use readback::{HdrCapture, MotionField, read_rgba8};
 use readback::{HdrCopy, decode_hdr_texel, f16_to_f32, read_depth32, record_hdr_copy};
 #[cfg(test)]
@@ -252,9 +281,9 @@ use targets::{
     make_ldr, texture_binding,
 };
 use timing::{
-    AddElapsedMs, CONTACT_QUERY, DDGI_QUERY_BASE, DDGI_STAGE_QUERY_BASE, FORWARD_GLASS_QUERY_BASE,
-    FrameStamps, GpuTimer, OUTDOOR_QUERY_BASE, SHADOW_KIND_QUERY_BASE, SHARED_QUERY_BASE, SSSR_QUERY_BASE,
-    TIMESTAMP_QUERIES, outdoor_query_slot,
+    AddElapsedMs, CANOPY_QUERY_BASE, CONTACT_QUERY, DDGI_QUERY_BASE, DDGI_STAGE_QUERY_BASE,
+    FORWARD_GLASS_QUERY_BASE, FrameStamps, GpuTimer, OUTDOOR_QUERY_BASE, SHADOW_KIND_QUERY_BASE,
+    SHARED_QUERY_BASE, SSSR_QUERY_BASE, outdoor_query_slot,
 };
 pub use timing::{
     FrameCpuTimings, FrameExtent, GpuNodePass, GpuStamp, GpuStampNodes, GpuTimings, ScreenPassReport,
@@ -304,8 +333,7 @@ const MESH_BELT_FRAME_BYTES: u64 = 4 << 20;
 /// objects), so routing a mesh through the belt never makes it grow on the frame path.
 const MESH_BELT_HEADROOM: u64 = 1 << 20;
 
-/// Cached GPU entries unused for this many frames may be evicted: object slots always, meshes
-/// and materials only while the caches are over their budget ([`CacheResidency`]).
+/// Default minimum idle time before budget eviction of meshes and materials ([`CacheResidency`]).
 const EVICT_AFTER_FRAMES: u64 = 600;
 /// Default [`CacheResidency::max_idle_frames`]: ~10 minutes at 60 Hz.
 const EVICT_MAX_IDLE_FRAMES: u64 = 36_000;
@@ -342,6 +370,9 @@ const CACHE_LOW_WATER_EIGHTHS: u64 = 7;
 const PRESSURE_MIN_IDLE_FRAMES: u64 = 30;
 /// Eviction sweep interval in frames.
 const EVICT_SWEEP_EVERY: u64 = 256;
+/// Cadence (frames) for reaping materials whose owning `Arc<CpuMaterial>` was dropped,
+/// keeping GPU textures and arena slots bounded on slow frame rates without waiting 256 frames.
+const DEAD_MATERIAL_REAP_EVERY: u64 = 32;
 /// Frames between refreshes of the texture budget problems ([`FrameRenderer::texture_memory`]).
 const TEXTURE_PROBLEMS_EVERY: u64 = 60;
 /// Frames a per-size target set may go unused before it is released (window drag, dynamic
@@ -372,10 +403,11 @@ const HIZ_MIN_RIGID_CASTERS: usize = 2048;
 /// `mesh_key`/`material_key`/`object_key` name GPU resources across frames:
 /// the same key reuses the uploaded buffers and bind groups (contents are
 /// re-checked: changed material parameters are rewritten, changed mesh data is
-/// re-uploaded). Key `0` is ephemeral: each mesh submitted with a zero key gets its own
-/// fresh upload (mesh, material or object slot) every frame and no identity across frames
-/// — what a one-shot caller wants. Keys with the top byte [`EPHEMERAL_KEY`] are reserved
-/// for that.
+/// re-uploaded). Key `0` is ephemeral: a mesh submitted with a zero key gets a fresh upload
+/// (mesh, material or object slot) every frame and no identity across frames — what a one-shot
+/// caller wants. Rigid zero-key draws that borrow the same slices in one frame share that
+/// frame's mesh upload, and zero-key draws that borrow the same material share its slot. Keys
+/// with the top byte [`EPHEMERAL_KEY`] are reserved for that.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameMesh<'a> {
     /// Stable mesh identity (GPU vertex/index cache).
@@ -457,7 +489,8 @@ impl<'a> FrameMesh<'a> {
 }
 
 /// Top byte of the cache keys the renderer gives a [`FrameMesh`] submitted with key 0
-/// (`EPHEMERAL_KEY | index in FrameScene::meshes`). Callers must not use keys in this range.
+/// (`EPHEMERAL_KEY | index in FrameScene::meshes`, the index of the first draw that borrows the
+/// same mesh or material). Callers must not use keys in this range.
 pub const EPHEMERAL_KEY: u64 = 0xFE00_0000_0000_0000;
 
 /// [`FrameMesh::lod_dither`] of a mesh drawn whole.
@@ -1039,10 +1072,16 @@ struct PipelineKey {
     /// [`crate::ForwardExtras::ALL`] on every key unless the process composes per-frame variants
     /// (Adreno). The families that are not keyed by them cache under `ALL`.
     extras: crate::ForwardExtras,
+    /// The BRDF model latched for the frame that built this key (ADR-15816). A mid-frame change
+    /// does not rewrite it; the next begin stamps the new model onto new keys.
+    brdf: crate::BrdfEnergy,
 }
 
 struct Pipes {
     forward_mod: wgpu::ShaderModule,
+    /// The model [`Self::forward_mod`] was composed with (ADR-15816). A set reuses that module
+    /// only when its key carries the same model.
+    forward_mod_energy: crate::BrdfEnergy,
     shadow_mod: wgpu::ShaderModule,
     view_bgl: wgpu::BindGroupLayout,
     /// `view_bgl` carries the many-light reservoir binding 37 (ADR-2652).
@@ -1055,6 +1094,8 @@ struct Pipes {
     forward_decals: Option<crate::forward_decals::ForwardDecalBindings>,
     /// `view_bgl` carries the far-band occluder storage binding 40 (ADR-14739).
     far_occluder_storage: bool,
+    /// `view_bgl` carries the far-field canopy density clipmap bindings 41..=44 (ADR-16450).
+    canopy_medium_binding: bool,
     /// Separate layout for the froxel compute pass (all entries COMPUTE-visible).
     cluster_bgl: wgpu::BindGroupLayout,
     object_bgl: wgpu::BindGroupLayout,
@@ -1091,6 +1132,10 @@ struct Pipes {
     lightmap: lightmap_forward::LightmapPipes,
     /// `THIN_FILM` variant pipelines and their group 3 (`thin_film_gpu`, ADR-1977).
     film: thin_film_gpu::FilmPipes,
+    /// `WEATHERING` variant pipelines and their group 3 (`weathering_gpu`, ADR-16670).
+    weathering: weathering_gpu::WeatherPipes,
+    /// `DETAIL_UV1` variant pipelines (`detail_uv1`, ADR-16444).
+    detail_uv1: detail_uv1::DetailUv1Pipes,
     /// `SUBSURFACE` variant pipelines and the blur (`subsurface_gpu`, ADR-2049).
     subsurface: subsurface_gpu::SubsurfacePipes,
     /// `OIT` variant pipelines and the composite (`oit_gpu`, ADR-2065).
@@ -1122,6 +1167,8 @@ struct Pipes {
     sets: HashMap<PipelineKey, PipelineSet>,
     /// The lite forward path's modules and pipelines (ADR-1874).
     lite: forward_lite_gpu::LiteCache,
+    /// Cached silhouette-POM depth and colour pipelines, flat and curved (ADR-16683, ADR-16822).
+    silhouette: pipelines::SilhouettePipes,
 }
 
 struct IblGpu {
@@ -1153,9 +1200,14 @@ struct MeshEntry {
     /// mesh: the mesh's [`FrameMesh::uv1`], or its first set when it has none.
     uv1: Option<wgpu::Buffer>,
     index_count: u32,
-    /// Vertex/index byte counts, to re-upload when the source data changes under a stable key.
+    /// Active vertex/index byte counts for the current draw.
     vertex_bytes: usize,
     index_bytes: usize,
+    /// Allocated GPU buffer capacities in bytes (equal to active bytes for static meshes; may grow
+    /// geometrically for dynamic-topology meshes such as tearing cloth so in-capacity updates
+    /// rewrite in place without allocating buffers).
+    vertex_capacity_bytes: usize,
+    index_capacity_bytes: usize,
     /// Rest-pose object-space sphere. Stored for every mesh that has vertices. A static
     /// draw (rigid, or a folded rigid skin) culls with it; a skinned draw ignores it.
     bounds: Option<MeshBounds>,
@@ -1166,6 +1218,8 @@ struct MeshEntry {
     /// Object-space metres per UV unit ([`crate::texture_stream::uv_span`]).
     uv_span: f32,
     last_used: u64,
+    /// The last frame that settled this entry ahead of the draw list (`settled`).
+    settled_at: settled::SettledAt,
     /// Registered for dithered draws ([`FrameMesh::lod_dither`]): batches of it use the
     /// alpha-test pipeline.
     dithered: bool,
@@ -1175,9 +1229,51 @@ struct MeshEntry {
     /// [`crate::mesh_content_revision`] last written into these buffers. A later revision with
     /// the same byte size is rewritten in place; it does not count as a new upload.
     content_rev: u64,
+    /// 64-bit fingerprint of the index list in `ib`. Zero means the fingerprint was not
+    /// recorded, so the next rewrite writes the index buffer too (ADR-16440).
+    index_hash: u64,
 }
 
 impl MeshEntry {
+    /// Gives a mesh in a vertex-arena range its own vertex buffer, so that vertex 0 of every
+    /// vertex buffer slot is its first vertex.
+    ///
+    /// A draw's `base_vertex` offsets every slot, and a per-mesh stream in slot 1 (second UV set,
+    /// curvature) is a buffer from vertex 0. The mesh keeps its arena range until the entry drops:
+    /// a belt copy into the range may still be pending this frame, and freeing it now could hand
+    /// the range to a `queue.write_buffer` the copy would then overwrite.
+    fn start_at_vertex_zero(
+        &mut self,
+        d: &wgpu::Device,
+        q: &crate::device::TrackedQueue,
+        vertices: &[LabVertex],
+        label: &'static str,
+    ) {
+        if self.base_vertex == 0 {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(vertices);
+        let vb = make_buffer(
+            d,
+            label,
+            bytes.len().max(4) as u64,
+            wgpu::BufferUsages::VERTEX | crate::mesh_storage::rt_mesh_usage(d.features()),
+        );
+        crate::frame_stats::note_mesh_upload(bytes.len() as u64, 1);
+        if !bytes.is_empty() {
+            q.write_buffer(&vb, 0, bytes);
+        }
+        self.vb = vb;
+        self.base_vertex = 0;
+        // The new buffer holds exactly these vertices, without the arena range's headroom.
+        self.vertex_capacity_bytes = bytes.len();
+    }
+
+    /// The last frame that drew this mesh.
+    fn last_use(&self) -> u64 {
+        self.last_used.max(self.settled_at.frame())
+    }
+
     /// The draw's index range in [`Self::ib`].
     fn indices(&self) -> std::ops::Range<u32> {
         self.first_index..self.first_index + self.index_count
@@ -1195,7 +1291,7 @@ impl MeshArenas {
     fn new(d: &wgpu::Device) -> Self {
         let sizes = crate::mesh_storage::ArenaSizes::for_platform(crate::MOBILE_OS)
             .clamped(d.limits().max_buffer_size);
-        let blas = crate::mesh_storage::blas_input_usage(d.features());
+        let blas = crate::mesh_storage::rt_mesh_usage(d.features());
         Self {
             vertices: crate::mesh_storage::GpuArena::new(
                 "mesh vertex arena",
@@ -1307,6 +1403,9 @@ fn regroup_materials(
 }
 
 struct MaterialEntry {
+    /// A verified registry generation can never be used again after its last owner
+    /// drops. Arbitrary host keys have no such lifetime proof.
+    owner: Option<std::sync::Weak<LabMaterial>>,
     /// Parameter block (rewritten when the parameters change under a stable key).
     consts: MaterialConsts,
     bg: wgpu::BindGroup,
@@ -1349,11 +1448,18 @@ struct MaterialEntry {
     /// The material's asset name ([`crate::name_material_textures`]).
     name: Option<std::sync::Arc<str>>,
     last_used: u64,
+    /// The last frame that settled this entry ahead of the draw list (`settled`).
+    settled_at: settled::SettledAt,
     /// Key of the views a standard material's group was built with (`texture_sets`, ADR-356);
     /// `None` for a graph material. A streamed material's census reads `views` instead.
     texture_set: Option<u64>,
     /// The thin film's group 3 (`thin_film_gpu`), only on a material that draws the film.
     film: Option<thin_film_gpu::FilmBinding>,
+    /// The weathering's group 3 (`weathering_gpu`), only on a material that weathers or has a
+    /// bent-normal map.
+    weather: Option<weathering_gpu::WeatherBinding>,
+    /// Screen-space blend width in pixels (ADR-16524). `0` does not blend.
+    mesh_blend_px: u32,
     /// [`crate::texture_residency::counted_stamp`] of the material when the entry was built: the
     /// counted textures it binds and their upload serials (0: none). A new serial (a hot reload,
     /// the first upload after a load) rebuilds the entry under the same key (ADR-8610).
@@ -1361,6 +1467,11 @@ struct MaterialEntry {
 }
 
 impl MaterialEntry {
+    /// The last frame that drew this material.
+    fn last_use(&self) -> u64 {
+        self.last_used.max(self.settled_at.frame())
+    }
+
     /// The dynamic offsets to bind `bg` with: this material's record offset on the texture table
     /// path, none elsewhere (ADR-863).
     fn offsets(&self) -> &[u32] {
@@ -1434,6 +1545,9 @@ struct Draw {
     /// Transmissive with a volume thickness: bends the background when screen-space
     /// refraction is on (a third blend between the two).
     refracts: bool,
+    /// Rigid smooth glass with a volume thickness: it bends the sun into a caustic when
+    /// `FrameQuality::glass_caustics` is on ([`glass_caustics`]).
+    caustic: bool,
     model: [[f32; 4]; 4],
     joint_base: u32,
     /// Joints of this draw's palette from `joint_base` (0 = rigid or folded).
@@ -1513,9 +1627,20 @@ struct Draw {
     /// Thin film (`thin_film_gpu`, ADR-1977): drawn from the CPU colour loop with the `THIN_FILM`
     /// pipeline and its material's group 3. Cleared when that variant is not built yet.
     film: bool,
+    /// Runtime weathering or a material bent normal (`weathering_gpu`, ADR-16670): drawn from the
+    /// CPU colour loop with the `WEATHERING` pipeline and its group 3. Cleared when that variant is
+    /// not built yet.
+    weathering: bool,
     /// Subsurface scattering (`subsurface_gpu`, ADR-2049): drawn from its own pass, ahead of the
     /// forward pass; the forward loop skips it. Cleared when the frame cannot scatter.
     subsurface: bool,
+    /// Silhouette-clipped POM draw (`SILHOUETTE_POM`, ADR-16683, ADR-16822): uses the cached
+    /// displaced depth and colour pipelines (curved when the mesh carries `CURVATURE`).
+    silhouette_pom: bool,
+    /// Detail maps on the mesh's second UV set (`detail_uv1`, ADR-16444): drawn from the CPU color
+    /// loop with the `DETAIL_UV1` pipeline and its mesh's UV1 stream. Cleared when that variant is
+    /// not built yet (its detail maps then read UV0 this frame).
+    detail_uv1: bool,
     /// Viewer-inside glass seen by a camera clearly outside it (`canopy_view`): its own
     /// light takes the full shader whatever the canopy setting.
     canopy_outside: bool,
@@ -1557,6 +1682,8 @@ struct ObjectEntry {
     /// The skin palette generation `bg` binds (a grown palette rebinds it on next use).
     skin_generation: u64,
     last_used: u64,
+    /// Draw window that last bound this slot. Texture views share the main frame clock.
+    last_window: u64,
     /// Last uniform uploaded. A static object skips `write_buffer`.
     uploaded: Option<ObjectData>,
 }
@@ -1640,7 +1767,18 @@ struct InstalledSince {
     permutation_guard: bool,
     /// [`FrameRenderer::set_aerial_interiors`].
     aerial_interiors: bool,
+    /// [`FrameRenderer::set_canopy_medium`] or [`FrameRenderer::set_canopy_proxies`].
+    canopy_medium: bool,
 }
+
+/// Cached `(local_shadow_key, local_shadow_bounds)` reported by a shared draw for local-light
+/// shadow casters (terrain underside over caves, ADR-16567).
+pub(crate) type SharedLocalShadowStamp = (u64, Option<([f32; 3], [f32; 3])>);
+
+/// Uploaded `CURVATURE` vertex buffers by mesh key, each beside the stream it was filled from.
+/// Holding the stream keeps its allocation alive, so a later stream cannot reuse the address and
+/// be taken for the uploaded one.
+type CurvatureBuffers = crate::key_hash::KeyMap<u64, (std::sync::Arc<Vec<[f32; 2]>>, wgpu::Buffer)>;
 
 /// Persistent clustered-forward renderer. Owns every GPU resource a frame needs;
 /// create one, keep it alive (a resource in the app), and render
@@ -1650,9 +1788,20 @@ struct InstalledSince {
 /// stop appearing stay resident while the caches fit their budget ([`CacheResidency`]).
 #[derive(Default)]
 pub struct FrameRenderer {
+    strand_pass: Option<strand_pass::StrandPass>,
+    visible_hair_strands: u64,
     pub(crate) sparse_volumes: crate::sparse_volumes::gpu::VolumeRenderer,
+    pub(crate) splat_scene: crate::gaussian_splats::SplatScene,
+    pub(crate) gaussian_splats: crate::gaussian_splats::GpuSplatRenderer,
     weather: weather::FrameWeather,
     frame_index: u64,
+    /// Per-mesh optional `CURVATURE` streams registered for curved silhouette POM (ADR-16822).
+    mesh_curvatures: crate::key_hash::KeyMap<u64, std::sync::Arc<Vec<[f32; 2]>>>,
+    /// Uploaded GPU vertex buffers (slot 1) for [`Self::mesh_curvatures`], keyed by mesh key
+    /// beside the stream each one was filled from.
+    curvature_buffers: CurvatureBuffers,
+    /// Counts uploads into [`Self::curvature_buffers`], for the static-screen key.
+    curvature_epoch: u64,
     /// Process-unique identity ([`Self::instance_id`]); a shader-epoch rebuild keeps it.
     instance: timing::RendererInstance,
     /// The [`signal_memory_pressure`] generation this renderer last trimmed for.
@@ -1685,6 +1834,8 @@ pub struct FrameRenderer {
     /// The extra directional lights, ambient volumes and shader debug view of the following frames,
     /// as the frame uniform's tail carries them (ADR-7211, [`Self::set_lights_views`]).
     lights_views: crate::LightsViewsUniform,
+    /// Active matcap texture and sampler for [`crate::DebugViewMode::Matcap`] (ADR-15975).
+    matcap: matcap_gpu::MatcapGpuState,
     /// Shadow targets, created at the size/count the first shadowed frame needs.
     csm: Option<(u32, u32, Vec<wgpu::TextureView>)>,
     atlas: Option<(u32, wgpu::TextureView)>,
@@ -1725,6 +1876,9 @@ pub struct FrameRenderer {
     encode_probe: crate::encode_counters::EncodeProbe,
     /// Scratch key lists of [`Self::encode_counters`].
     encode_keys: crate::encode_counters::EncodeKeys,
+    /// Shared accumulator for worker-thread uploads attributed to this renderer's
+    /// [`Self::encode_counters`].
+    worker_uploads: crate::encode_counters::WorkerUploadScope,
     /// GPU textures shared by image identity (graph slots, packed maps, dynamic displays).
     shared_textures: crate::texture_residency::ResidentTextures,
     /// Material-graph pipeline sets by (target, [`crate::SurfaceGraph::key`]), built inline or
@@ -1755,6 +1909,7 @@ pub struct FrameRenderer {
     /// [`FrameRenderer::set_dynamic_caster_shadows`] (ADR-2028).
     dynamic_casters: crate::foliage_wind::DynamicCasterShadows,
     objects: crate::key_hash::KeyMap<ObjectUniformKey, ObjectEntry>,
+    object_pool: mesh_cache::ObjectPool,
     /// Mesh and material keys [`FrameRenderer::prewarm`] made resident or the host pinned
     /// ([`FrameRenderer::pin_keys`]): never evicted.
     pinned: std::collections::HashSet<u64>,
@@ -1765,6 +1920,11 @@ pub struct FrameRenderer {
     residency: CacheResidency,
     /// Upload/eviction counters and the last sweep's totals ([`FrameRenderer::cache_stats`]).
     cache_stats: CacheStats,
+    /// Mesh uploads that replaced another mesh drawn under the same key in the same frame
+    /// ([`FrameRenderer::mesh_key_conflicts`]).
+    mesh_key_conflicts: u64,
+    /// Cumulative upload bytes and CPU time ([`FrameRenderer::upload_stats`]).
+    upload_stats: RendererUploadStats,
     /// Per mesh key: whether its vertices are bound rigidly to joint 0 (the one-joint rigid
     /// skin fold), with the vertex count it was checked on.
     rigid_skin: crate::key_hash::KeyMap<u64, (usize, bool)>,
@@ -1821,6 +1981,9 @@ pub struct FrameRenderer {
     morph: morph_gpu::MorphState,
     targets: HashMap<(u32, u32), TargetPair>,
     post: Option<crate::post_pass::PostChain>,
+    /// Pipelines and tables every view's post chain draws with (ADR-16325); never swapped
+    /// with a view's state, so a texture view's first frame compiles nothing.
+    post_shared: crate::post_pass::PostShared,
     /// Motion blur and depth of field before the post stack ([`crate::lens`]).
     lens: crate::lens::LensPasses,
     /// HDR display stage: the target is linear in paper-white units and the post blit expands
@@ -1836,6 +1999,8 @@ pub struct FrameRenderer {
     /// The planar reflections drawn since the last [`Self::clear_planar_reflections`], handed to
     /// the translucent layers of the main view whose camera each was mirrored from (ADR-14835).
     planar_drawn: Vec<planar_reflection::DrawnPlanarReflection>,
+    /// Mirror composite that samples [`Self::planar_drawn`] after screen-space reflections (ADR-15274).
+    planar_mirror: planar_mirror::Pass,
     // Timing.
     gpu_timer: Option<GpuTimer>,
     /// Staging slot copied by the scene encoder, mapped after that submit.
@@ -1844,6 +2009,10 @@ pub struct FrameRenderer {
     last_cpu: FrameCpuTimings,
     /// Atmosphere, froxel fog and volumetric clouds.
     outdoor: crate::outdoor::OutdoorState,
+    /// Opaque UnlitFog cards and fog-off sky draws to put back after the outdoor composite.
+    /// The forward pass fills it and the outdoor pass consumes it. `None` when this frame
+    /// does not redraw. The `u64` is the frame index the plan was built for.
+    composite_redraw: Option<(u64, forward_pass::CompositeRedraw)>,
     /// The HDR targets this renderer's frames could composite the outdoor passes into, with
     /// the profile's froxel fog and clouds switches: what frame warms build the outdoor
     /// pipelines for (`OutdoorState::prewarm`), whatever the map shows.
@@ -1877,6 +2046,8 @@ pub struct FrameRenderer {
     /// Masked casters are alpha-tested in the instanced shadow passes
     /// ([`Self::set_alpha_tested_shadows`]).
     alpha_tested_shadows: bool,
+    /// Shadow kinds the last frame recorded on the compute pool ([`Self::parallel_encode_kinds`]).
+    parallel_encode_kinds: u32,
     /// Off: the GPU-driven colour variants compile after the forward set, not alongside it
     /// (tests compare both orders; `REGIA_FORWARD_OVERLAP=0` does the same at run time).
     serial_forward_families: bool,
@@ -1930,7 +2101,7 @@ pub struct FrameRenderer {
     /// Temporal upscaler and motion vectors.
     taau_pass: crate::taau::TaauPass,
     /// Previous model matrix per object key (velocity).
-    prev_models: crate::key_hash::KeyMap<u64, [[f32; 4]; 4]>,
+    prev_models: prev_models::PrevModels,
     /// Previous joint palette per skinned object key (velocity): `(first joint, count)` in
     /// [`Self::prev_joints`]. Same lifetime as [`Self::prev_models`].
     prev_palettes: crate::key_hash::KeyMap<u64, (u32, u32)>,
@@ -1960,6 +2131,13 @@ pub struct FrameRenderer {
     ao_sampler: Option<wgpu::Sampler>,
     /// Cached sun shadow pages. Used when [`FrameQuality::paged_sun_shadows`] is on.
     sun_pages: crate::paged_shadow::SunPageCache,
+    /// Page cache for extra directional shadow cascades (`MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES`,
+    /// ADR-16567). Recreated when the active extra cascade count or atlas changes.
+    extra_pages: crate::paged_shadow::SunPageCache,
+    /// Active extra directional shadow cascade count [`Self::extra_pages`] was sized for.
+    extra_pages_count: usize,
+    /// Last atlas rectangle `[x, y, size, size]` each extra directional cascade occupied.
+    extra_tile_rects: [Option<[u32; 4]>; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
     /// Foliage dynamics shadow drift gate (spec 141 § 8.2, ADR-10997, ADR-11748).
     foliage_drift: crate::foliage_dynamics::FoliageShadowDrift,
     atlas_tiles: crate::paged_shadow::AtlasTileCache,
@@ -1984,6 +2162,12 @@ pub struct FrameRenderer {
     caster_overlay_off: bool,
     /// The frame's reusable lists ([`Self::frame_scratch_stats`], ADR-385).
     scratch: scratch::FrameScratch,
+    /// Which shared meshes and materials the frame's draw list visited already.
+    visit_memo: visit_memo::VisitMemo,
+    /// The pass that settles unchanged visits ahead of the draw list.
+    settle: settled::SettleState,
+    /// Prepared draws and upload counters kept across frames (ADR-16440).
+    persist: persist::PersistCache,
     /// Local lights the last frame uploaded, and whether a cap dropped any.
     light_upload: crate::light_budget::LightUploadReport,
     /// This renderer's once-per-change light-cap warnings.
@@ -2031,6 +2215,8 @@ pub struct FrameRenderer {
     /// Whether the last frame had reflection occlusion on: its transmit-add entry traces panes
     /// ([`crate::ForwardExtras::PANE_TRACE`], ADR-10861). `None` before any frame has rendered.
     forward_pane_trace: Option<bool>,
+    /// The next forward variant needs baked maps or temporal hair alpha.
+    forward_card_maps: bool,
     mesh_occluder_buf: Option<wgpu::Buffer>,
     mesh_occluder_bytes: Vec<u8>,
     /// Storage-backed far-band contact blobs packed for the last frame (ADR-14739).
@@ -2049,8 +2235,22 @@ pub struct FrameRenderer {
     mesh_occluder_far_gen: u64,
     /// Last [`Self::mesh_occluder_far_gen`] baked into `view_bgs`.
     mesh_occluder_far_view_gen: u64,
+    /// Far-field canopy density clipmap compute pass and textures (ADR-16450).
+    canopy_medium: crate::canopy_medium::gpu::CanopyMediumGpu,
+    /// Last `canopy_medium.view_generation()` baked into `view_bgs`.
+    canopy_medium_view_gen: u64,
     /// Per fog-light slot: the last frame's fog tapped its spot shadow tile (ADR-1365).
     fog_light_shadowed: [bool; 4],
+    /// Whether the current frame's outdoor pass composited the physical-atmosphere aerial LUT
+    /// (ADR-15783).
+    outdoor_ran_atmo: bool,
+    /// Whether the current frame's outdoor pass composited the froxel volumetric-fog atlas
+    /// (ADR-15783).
+    outdoor_ran_fog: bool,
+    /// Whether the frame renderer itself bound extra directional light shadows to translucent
+    /// layers on the previous frame (ADR-15783). Prevents overwriting manual test bindings when
+    /// the frame has no extra directional lights.
+    frame_bound_extra_lights: bool,
     /// What broke the last frame ([`Self::frame_problems`]).
     frame_problems: Vec<crate::host_checklist::FrameProblem>,
     /// Texture budget problems, refreshed every [`TEXTURE_PROBLEMS_EVERY`] frames and added to
@@ -2064,15 +2264,23 @@ pub struct FrameRenderer {
     capability_device: Option<u64>,
     /// Output and internal size and upscaler of the last view drawn ([`Self::last_extent`]).
     last_extent: Option<FrameExtent>,
+    /// Why [`Self::last_extent`]'s internal size was chosen (ADR-16436).
+    resolution_reason: crate::resolution_policy::ResolutionReason,
     /// A frame asked for a render scale the renderer could not apply (no post stack, no TAAU) and
     /// the warning was logged (once per renderer, ADR-10913).
     scale_drop_warned: bool,
     /// Totals of the texture report built with [`Self::texture_problems`].
     texture_summary: crate::texture_budget::TextureMemorySummary,
     reflection_probes: Vec<crate::reflections::ReflectionProbe>,
-    /// World up for the next view. `[0, 0, 0]` is +Y. Probe capture sets one
-    /// cubemap face at a time; ±Y cannot use world up (it is parallel to the look).
+    /// Up direction of every view that has none of its own; `[0, 0, 0]` is +Y
+    /// ([`Self::set_camera_up`]). Probe capture sets one cubemap face at a time; ±Y cannot use
+    /// world up (it is parallel to the look).
     camera_up: [f32; 3],
+    /// Up direction of the next view only, over `camera_up` ([`Self::set_next_view_up`]). The next
+    /// [`Self::render_into`] takes it, so it never outlives one frame.
+    next_view_up: Option<[f32; 3]>,
+    /// Up direction of the view being drawn; `[0, 0, 0]` is +Y.
+    view_up: [f32; 3],
     /// CPU milliseconds of the last probe trace, recorded by the caller.
     gi_cpu_ms: f32,
     /// Installs made through the setters since this renderer was built. Read only on a
@@ -2151,8 +2359,17 @@ pub struct FrameRenderer {
     /// Per cascade: the view-projection and [`crate::SharedPassDraw::shadow_key`]
     /// of the last shared draw into it. A match on a retained cascade skips the draw.
     shared_shadow_keys: [Option<([[f32; 4]; 4], u64)>; 4],
+    /// Per extra directional cascade: view-projection and [`crate::SharedPassDraw::extra_cascade_shadow_key`]
+    /// of the last shared draw into it.
+    shared_extra_shadow_keys: [Option<([[f32; 4]; 4], u64)>; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    /// Last `(local_shadow_key, local_shadow_bounds)` reported by the shared draw for local-light
+    /// shadow casters (terrain underside over caves, ADR-16567).
+    shared_local_shadow_stamp: Option<SharedLocalShadowStamp>,
     /// Sun cascade placements kept between frames ([`crate::cascade_anchor`]).
     cascade_anchors: [Option<crate::cascade_anchor::CascadeAnchor>; 4],
+    /// Extra directional cascade placements kept between frames ([`crate::cascade_anchor`]).
+    extra_anchors:
+        [Option<crate::cascade_anchor::CascadeAnchor>; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
     /// Kept centre of the near sun tile (`CascadeSticky::near_anchor`).
     near_anchor: Option<[f32; 3]>,
     /// Cascade passes that drew the shared geometry, since the renderer was built.
@@ -2207,6 +2424,12 @@ pub struct FrameRenderer {
     render_overrides: HashMap<u64, crate::RenderOverride>,
     /// Object keys of the instances drawn unlit and fogged ([`Self::set_unlit_fog`]).
     unlit_fog: std::collections::HashSet<u64>,
+    /// Wetness of the wet instances by object key ([`Self::set_object_wetness`]).
+    object_wetness: HashMap<u64, f32>,
+    /// Motion blur limits by object key ([`Self::set_object_motion_blur`]).
+    object_blur: crate::object_motion_blur::ObjectBlurTable,
+    /// Matrices of the last velocity pass, for the motion blur of limited objects.
+    object_blur_head: crate::object_motion_blur::ObjectBlurHead,
     /// Material shading models by material key, packed for the material uniform
     /// ([`Self::set_material_shading`]).
     material_shading: HashMap<u64, [[f32; 4]; crate::shading_model::SHADING_VEC4S]>,
@@ -2227,8 +2450,15 @@ pub struct FrameRenderer {
     lightmap_forward: lightmap_forward::LightmapForwardState,
     /// The thin film's per-frame counts (ADR-1977).
     thin_film: thin_film_gpu::ThinFilmState,
+    /// Entities' own weathering, their GPU blocks and the frame's counts ([`Self::set_weathering`]).
+    weathering: weathering_gpu::WeatheringState,
     /// Subsurface scattering's per-frame state (ADR-2049): empty until a frame scatters.
     subsurface: subsurface_gpu::SubsurfaceState,
+    /// Screen-space mesh blend (ADR-16524): empty until a frame enables it.
+    mesh_blend: mesh_blend_pass::MeshBlendGpu,
+    /// Skin scatter path the blur uploads (ADR-15479). [`crate::subsurface::SkinScatterPath::PreIntegrated`]
+    /// keeps the Gaussian skin row. The profile switch still decides whether the blur runs.
+    skin_scatter: crate::subsurface::SkinScatterPath,
     /// Order-independent transparency's per-frame state (ADR-2065): empty until a frame runs it.
     oit: oit_gpu::OitState,
     /// Translucent shadow maps (colored shadow map for blended casters).
@@ -2270,6 +2500,8 @@ pub struct FrameRenderer {
     exposure_zones: crate::exposure_zones::ZoneExposure,
     /// Passes a host registered at the graph's slots ([`Self::register_pass`], ADR-1552).
     extension_passes: extension::ExtensionPasses,
+    /// Expands a host pass's resolved color into the multisampled forward target.
+    before_blended_blit: crate::frame_blit::BlitPipelines,
     /// Test hook: the scene depth as the depth passes left it, copied every frame while set
     /// ([`Self::set_prepass_depth_capture`], ADR-5953).
     #[cfg(feature = "test-hooks")]
@@ -2292,6 +2524,32 @@ pub struct FrameRenderer {
     /// LOD index lists uploaded for counted meshes' chain variants
     /// ([`Self::counted_lod_index_uploads`], ADR-7428).
     counted_lod_uploads: u64,
+    /// View-model draws for this frame. Empty records no overlay pass (ADR-16445).
+    view_model_batch: Vec<crate::view_model::ViewModelDraw>,
+    /// Camera and layer mask used the last time the batch was replaced.
+    view_model_settings: crate::view_model::ViewModelSettings,
+    /// The frame uniform written for the world pass, copied and edited for the overlay.
+    submitted_frame: Option<LabFrame>,
+    /// Overlay frame uniform. Created on the first non-empty batch.
+    view_model_frame_buf: Option<wgpu::Buffer>,
+    /// View bind group over [`Self::view_model_frame_buf`]. `None` when the batch is empty.
+    view_model_bg: Option<wgpu::BindGroup>,
+    /// Cleared depth for the overlay, with the size it was created at.
+    view_model_depth: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    /// Previous overlay unjittered view-projection. Zeros until a frame draws.
+    prev_view_model_vp: [[f32; 4]; 4],
+    /// `prev_view_model_vp` is a previous frame, not a stand-in for this one.
+    have_prev_view_model_vp: bool,
+    /// Last drawn model per entity. A camera cut clears it.
+    view_model_prev_models: HashMap<u64, [[f32; 4]; 4]>,
+    /// Motion draws built by the color overlay and consumed by the velocity overlay.
+    view_model_velocity: Vec<crate::taau::VelocityDraw>,
+    /// Instances paired with [`Self::view_model_velocity`].
+    view_model_velocity_instances: Vec<crate::taau::VelocityObject>,
+    /// Jittered, unjittered and previous view-projections the color pass actually used.
+    view_model_velocity_mats: Option<crate::taau::ViewModelVelocityMats>,
+    /// The color overlay recorded at least one draw this frame.
+    view_model_color_drew: bool,
 }
 
 /// One non-blocking readback of a texture target ([`FrameRenderer::request_texture_readback`]).
@@ -2379,6 +2637,86 @@ impl FrameRenderer {
         self.blue_noise.is_on()
     }
 
+    /// Registers or clears the optional per-vertex `CURVATURE` stream (`[k_t, k_b]` in `1/m`,
+    /// object space) for `mesh_key` (ADR-16822).
+    ///
+    /// When present on a mesh drawn with silhouette POM, the depth prepass and forward colour
+    /// pass bind the curved `SILHOUETTE_POM` + `SILHOUETTE_CURVATURE` pipeline and march against
+    /// the per-vertex quadric `z(u, v) = -0.5 * (k_t u^2 + k_b v^2)`. When absent (or cleared
+    /// with `None`), the mesh executes the exact flat Part A path.
+    pub fn set_mesh_curvature(&mut self, mesh_key: u64, curvature: Option<std::sync::Arc<Vec<[f32; 2]>>>) {
+        match curvature {
+            Some(stream) if !stream.is_empty() => {
+                self.mesh_curvatures.insert(mesh_key, stream);
+            }
+            _ => {
+                self.mesh_curvatures.remove(&mesh_key);
+                self.curvature_buffers.remove(&mesh_key);
+            }
+        }
+    }
+
+    /// Replaces the registered per-mesh `CURVATURE` table from an extracted frame's
+    /// [`crate::ExtractedFrame::mesh_curvatures`] list (ADR-16822).
+    pub fn sync_mesh_curvatures(&mut self, entries: &[(u64, std::sync::Arc<Vec<[f32; 2]>>)]) {
+        self.mesh_curvatures.clear();
+        for (key, stream) in entries {
+            if !stream.is_empty() {
+                self.mesh_curvatures.insert(*key, std::sync::Arc::clone(stream));
+            }
+        }
+        self.curvature_buffers
+            .retain(|key, _| self.mesh_curvatures.contains_key(key));
+    }
+
+    /// Uploads the GPU slot-1 vertex buffer for `mesh_key`'s `CURVATURE` stream if registered and
+    /// one entry long per vertex of `vertices`. Returns `true` when a valid curvature buffer is
+    /// resident.
+    ///
+    /// The stream is its own buffer from vertex 0, so the mesh's vertices move out of the vertex
+    /// arena ([`MeshEntry::start_at_vertex_zero`]). That is checked on every call: a mesh uploaded
+    /// again is back in the arena while its curvature buffer is still resident.
+    pub(super) fn ensure_curvature_buffer(
+        &mut self,
+        d: &wgpu::Device,
+        q: &crate::device::TrackedQueue,
+        mesh_key: u64,
+        vertices: &[LabVertex],
+    ) -> bool {
+        let Some(stream) = self.mesh_curvatures.get(&mesh_key) else {
+            self.curvature_buffers.remove(&mesh_key);
+            return false;
+        };
+        if stream.len() != vertices.len() || vertices.is_empty() {
+            self.curvature_buffers.remove(&mesh_key);
+            return false;
+        }
+        if let Some(entry) = self.meshes.get_mut(&mesh_key) {
+            entry.start_at_vertex_zero(d, q, vertices, "mesh vb (curvature)");
+        }
+        if self
+            .curvature_buffers
+            .get(&mesh_key)
+            .is_some_and(|(source, _)| std::sync::Arc::ptr_eq(source, stream))
+        {
+            return true;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(stream.as_slice());
+        let buf = make_buffer(
+            d,
+            "mesh curvature",
+            bytes.len().max(8) as u64,
+            wgpu::BufferUsages::VERTEX,
+        );
+        if !bytes.is_empty() {
+            q.write_buffer(&buf, 0, bytes);
+        }
+        let source = std::sync::Arc::clone(stream);
+        self.curvature_buffers.insert(mesh_key, (source, buf));
+        self.curvature_epoch = self.curvature_epoch.wrapping_add(1);
+        true
+    }
+
     /// Shader reload epoch this renderer's cached pipelines were built at.
     #[must_use]
     pub(crate) fn shader_epoch(&self) -> u64 {
@@ -2442,6 +2780,8 @@ impl FrameRenderer {
         fresh.interior_scene = self.interior_scene.take();
         fresh.gi_field = self.gi_field.take();
         fresh.sparse_volumes = std::mem::take(&mut self.sparse_volumes);
+        fresh.splat_scene = self.splat_scene.clone();
+        fresh.gaussian_splats = std::mem::take(&mut self.gaussian_splats);
         fresh.gi_auto = self.gi_auto.take();
         fresh.gi_fallback = self.gi_fallback;
         fresh.baked_gi = self.baked_gi.share();
@@ -2453,11 +2793,14 @@ impl FrameRenderer {
         fresh.radiance_cache.set_enabled(self.radiance_cache.enabled());
         fresh.reflection_probes = std::mem::take(&mut self.reflection_probes);
         fresh.camera_up = self.camera_up;
+        fresh.next_view_up = self.next_view_up;
+        fresh.view_up = self.view_up;
         fresh.gi_cpu_ms = self.gi_cpu_ms;
         fresh.adopt_timer(self.gpu_timer.take());
         fresh.finish_workers = std::mem::take(&mut self.finish_workers);
         fresh.submission.carry(&self.submission);
         fresh.frame_index = self.frame_index;
+        fresh.mesh_curvatures = std::mem::take(&mut self.mesh_curvatures);
         fresh.instance = self.instance;
         fresh.temporal_upscaler = self.temporal_upscaler;
         fresh.tsr_pass.set_settings(self.tsr_pass.settings());
@@ -2478,11 +2821,17 @@ impl FrameRenderer {
         fresh.glass_key = self.glass_key;
         fresh.render_overrides = std::mem::take(&mut self.render_overrides);
         fresh.unlit_fog = std::mem::take(&mut self.unlit_fog);
+        fresh.object_wetness = std::mem::take(&mut self.object_wetness);
+        fresh.object_blur = std::mem::take(&mut self.object_blur);
         fresh.mask_decals = self.mask_decals.carry_instances();
+        fresh.weathering = self.weathering.carry_instances();
         fresh.material_shading = std::mem::take(&mut self.material_shading);
+        fresh.skin_scatter = self.skin_scatter;
         fresh.skin_compute = std::mem::take(&mut self.skin_compute);
         fresh.skin_compute.forget_kernel();
         fresh.canopy_glass = self.canopy_glass;
+        self.canopy_medium
+            .copy_settings_and_proxies_to(&mut fresh.canopy_medium);
         fresh.outdoor = std::mem::take(&mut self.outdoor);
         fresh.output_dither = self.output_dither;
         fresh.sun_shadow_range = self.sun_shadow_range;
@@ -2500,6 +2849,8 @@ impl FrameRenderer {
         }
         fresh.residency = self.residency;
         fresh.cache_stats = self.cache_stats;
+        fresh.mesh_key_conflicts = self.mesh_key_conflicts;
+        fresh.upload_stats = self.upload_stats;
         fresh.rigid_skin_fold_off = self.rigid_skin_fold_off;
         fresh.load_budget.absorb(&self.load_budget);
         fresh.menu_upload = self.menu_upload.take();
@@ -2555,6 +2906,8 @@ impl FrameRenderer {
         fresh
             .culler
             .set_foliage_shadow_softness(self.culler.foliage_shadow_softness());
+        fresh.view_model_batch = std::mem::take(&mut self.view_model_batch);
+        fresh.view_model_settings = self.view_model_settings;
         // A rebuild during an offline job keeps its frames complete; the graph and sky switches
         // and the cull order are carried above (ADR-2582). The exposure wait is carried too:
         // the switch forces it while it is on, and a plain host wait survives the rebuild as
@@ -2562,6 +2915,7 @@ impl FrameRenderer {
         // map-callback metering nondeterminism the switch closes.
         fresh.wait_exposure_readback = self.wait_exposure_readback;
         fresh.complete_frames = self.complete_frames;
+        fresh.worker_uploads = self.worker_uploads.clone();
         if fresh.complete_frames.is_some() {
             fresh.emissive_cache.set_complete(true);
             fresh.highend.set_never_sleep(true);
@@ -2572,6 +2926,138 @@ impl FrameRenderer {
         true
     }
 
+    /// Builds a fresh renderer for a recovered GPU device: carries every host-applied CPU
+    /// setting and configuration while dropping all GPU resources, caches, pipelines, targets
+    /// and plugin hooks that held objects from the lost device.
+    pub(crate) fn for_device_recovery(&mut self) -> Self {
+        let mut fresh = Self::new();
+        self.sparse_volumes.copy_settings_to(&mut fresh.sparse_volumes);
+        fresh.instance = self.instance;
+        fresh.frame_index = self.frame_index;
+        fresh.worker_uploads = self.worker_uploads.clone();
+        fresh.material_anisotropy = self.material_anisotropy;
+        fresh.material_anisotropy_setting = self.material_anisotropy_setting;
+        fresh.material_lod_offset_override = self.material_lod_offset_override;
+        fresh.lights_views = self.lights_views;
+        fresh.shared_params = std::mem::take(&mut self.shared_params);
+        fresh.shared_params.mark_all_dirty();
+        fresh.material_time = self.material_time;
+        fresh.foliage_wind = self.foliage_wind;
+        fresh.foliage_wind_from_scene = self.foliage_wind_from_scene;
+        fresh.dynamic_casters = self.dynamic_casters;
+        fresh.graph_cache.set_async(self.graph_cache.is_async());
+        fresh.graph_cache.set_guard(self.graph_cache.take_guard());
+        fresh.pinned = std::mem::take(&mut self.pinned);
+        #[cfg(debug_assertions)]
+        {
+            fresh.unused_pin_watch = std::mem::take(&mut self.unused_pin_watch);
+        }
+        fresh.residency = self.residency;
+        fresh.vram_budgets_off = self.vram_budgets_off;
+        fresh.rigid_skin_fold_off = self.rigid_skin_fold_off;
+        fresh.load_budget.absorb(&self.load_budget);
+        fresh.inherit_menu_upload_config(self);
+        fresh.morph = self.morph.carry();
+        fresh.display_headroom = self.display_headroom;
+        fresh.outdoor = self.outdoor.for_device_recovery();
+        fresh.outdoor_key = self.outdoor_key;
+        fresh.hiz_occlusion_off = self.hiz_occlusion_off;
+        fresh.set_two_phase_occlusion(self.prepass_occlusion.enabled);
+        fresh.shadow_occlusion.min_casters = self.shadow_occlusion.min_casters;
+        fresh.set_shadow_occlusion(self.shadow_occlusion.enabled);
+        fresh.set_masked_occlusion(self.masked_cull.enabled());
+        fresh.wait_exposure_readback = self.wait_exposure_readback;
+        fresh.complete_frames = self.complete_frames;
+        if fresh.complete_frames.is_some() {
+            fresh.emissive_cache.set_complete(true);
+            fresh.highend.set_never_sleep(true);
+            fresh.ddgi.bake_sync = true;
+        }
+        fresh.taa_hashed_alpha = self.taa_hashed_alpha;
+        fresh.alpha_tested_shadows = self.alpha_tested_shadows;
+        fresh.serial_forward_families = self.serial_forward_families;
+        fresh.forward_lite_override = self.forward_lite_override;
+        fresh.forward_variant_override = self.forward_variant_override;
+        fresh.output_dither = self.output_dither;
+        fresh.sun_shadow_range = self.sun_shadow_range;
+        fresh.csm_splits = self.csm_splits;
+        fresh.ambient_tint = self.ambient_tint;
+        fresh.ambient_color = self.ambient_color;
+        fresh.material_scheme_level = self.material_scheme_level;
+        fresh.material_scheme_follows_shadows = self.material_scheme_follows_shadows;
+        fresh.visbuffer.settings = self.visbuffer.settings;
+        fresh.temporal_upscaler = self.temporal_upscaler;
+        fresh.tsr_pass.set_settings(self.tsr_pass.settings());
+        fresh.fsr3_pass.set_settings(self.fsr3_pass.settings());
+        fresh.caster_overlay_off = self.caster_overlay_off;
+        fresh.light_extras = std::mem::take(&mut self.light_extras);
+        fresh.gi_field = self.gi_field.take();
+        fresh.gi_auto = self.gi_auto.take();
+        fresh.gi_fallback = self.gi_fallback;
+        fresh.interior_scene = self.interior_scene.take();
+        fresh.mesh_occluders = std::mem::take(&mut self.mesh_occluders);
+        fresh.mesh_occluder_far_budget = self.mesh_occluder_far_budget;
+        fresh.capsule_occlusion = std::mem::take(&mut self.capsule_occlusion);
+        fresh.reflection_probes = std::mem::take(&mut self.reflection_probes);
+        fresh.camera_up = self.camera_up;
+        fresh.ddgi.settings = self.ddgi.settings.clone();
+        fresh.ddgi.tier = self.ddgi.tier;
+        fresh.ddgi.enabled = self.ddgi.enabled;
+        fresh.baked_gi.settings = self.baked_gi.settings;
+        fresh.baked_gi.enabled = self.baked_gi.enabled;
+        fresh.gi_lookup = self.gi_lookup;
+        fresh.ssgi_half_res = self.ssgi_half_res;
+        fresh.ssgi_relative_depth = self.ssgi_relative_depth;
+        fresh.radiance_cache.set_settings(self.radiance_cache.settings());
+        fresh.radiance_cache.set_enabled(self.radiance_cache.enabled());
+        fresh.level_graphs = std::mem::take(&mut self.level_graphs);
+        fresh.warm_materials = std::mem::take(&mut self.warm_materials);
+        fresh.warm_decals = self.warm_decals;
+        fresh.warm_probe_capture = self.warm_probe_capture;
+        fresh.probe_captured = self.probe_captured;
+        fresh.gizmos = self.gizmos.take();
+        fresh.scalar_overlays = std::mem::take(&mut self.scalar_overlays);
+        fresh.scene_export = self.scene_export.take();
+        fresh.stream_frame = std::mem::take(&mut self.stream_frame);
+        fresh.finish_workers = std::mem::take(&mut self.finish_workers);
+        fresh.submission.carry(&self.submission);
+        fresh.set_camera_cut_detection(self.camera_cut_detection());
+        fresh.glass = std::mem::take(&mut self.glass);
+        fresh.glass_key = self.glass_key;
+        fresh.render_overrides = std::mem::take(&mut self.render_overrides);
+        fresh.unlit_fog = std::mem::take(&mut self.unlit_fog);
+        fresh.material_shading = std::mem::take(&mut self.material_shading);
+        fresh.skin_compute.compute_all = self.skin_compute.compute_all;
+        fresh.skin_compute.options = std::mem::take(&mut self.skin_compute.options);
+        fresh.canopy_glass = self.canopy_glass;
+        fresh.mask_decals = self.mask_decals.carry_instances();
+        fresh.lightmap_forward = std::mem::take(&mut self.lightmap_forward).carried();
+        fresh.set_texture_set_census(self.texture_set_census());
+        fresh.exposure_zones = std::mem::take(&mut self.exposure_zones);
+        fresh.culler.set_ordered(self.culler.ordered());
+        fresh
+            .culler
+            .set_foliage_shadow_softness(self.culler.foliage_shadow_softness());
+        if let Err(err) = fresh.set_restir_gi_settings(self.restir_gi_settings()) {
+            tracing::warn!(target: "regia_render", %err, "ReSTIR GI settings not carried over device recovery");
+        }
+        if let Err(err) = fresh.set_rt_reflections(self.rt_reflections()) {
+            tracing::warn!(target: "regia_render", %err, "ray-traced reflection settings not carried over device recovery");
+        }
+        fresh.rt_reflections.profile_request = self.rt_reflections.profile_request;
+        if self.installed_since.reserved > 0 {
+            fresh.reserve_instances(self.installed_since.reserved);
+        }
+        if self
+            .registered_passes()
+            .iter()
+            .any(|name| name == crate::lens_effects::LENS_EFFECTS_PASS_NAME)
+        {
+            fresh.enable_lens_effects();
+        }
+        fresh
+    }
+
     /// Gives `stand_in` copies of what was installed on this renderer before it leaves for a
     /// warm worker ([`crate::GameFrameWarm`]): the translucent layers (VFX, shared `Arc`s), the
     /// GI field (with its interior scene and bake key) and the reflection probes. A stand-in that
@@ -2580,6 +3066,7 @@ impl FrameRenderer {
     /// warm hands it back when it returns ([`Self::salvage_shared_draw`]).
     pub(crate) fn share_installs_with(&self, stand_in: &mut FrameRenderer) {
         self.sparse_volumes.copy_settings_to(&mut stand_in.sparse_volumes);
+        stand_in.splat_scene = self.splat_scene.clone();
         stand_in.inherit_menu_upload_config(self);
         stand_in.translucent.clone_from(&self.translucent);
         stand_in.gi_field.clone_from(&self.gi_field);
@@ -2589,6 +3076,8 @@ impl FrameRenderer {
         stand_in.interior_scene.clone_from(&self.interior_scene);
         stand_in.reflection_probes.clone_from(&self.reflection_probes);
         stand_in.outdoor.set_aerial_interiors(self.aerial_interiors());
+        self.canopy_medium
+            .copy_settings_and_proxies_to(&mut stand_in.canopy_medium);
         // An abandoned warm leaves the stand-in drawing the game (ADR-2026).
         stand_in.graph_cache.set_guard(self.graph_cache.guard());
         // An offline job's frames stay complete on the stand-in, and what it would put back when
@@ -2612,6 +3101,8 @@ impl FrameRenderer {
         future.interior_scene.clone_from(&self.interior_scene);
         future.reflection_probes.clone_from(&self.reflection_probes);
         future.outdoor.set_aerial_interiors(self.aerial_interiors());
+        self.canopy_medium
+            .copy_settings_and_proxies_to(&mut future.canopy_medium);
         future.graph_cache.set_guard(self.graph_cache.guard());
         if let Some(saved) = self.complete_frames {
             future.set_complete_frames(true);
@@ -2720,6 +3211,11 @@ impl FrameRenderer {
         if set.aerial_interiors {
             self.set_aerial_interiors(stand_in.aerial_interiors());
         }
+        if set.canopy_medium {
+            stand_in
+                .canopy_medium
+                .copy_settings_and_proxies_to(&mut self.canopy_medium);
+        }
     }
 
     /// Frames between the frame whose HDR the auto-exposure meter bins and the first frame
@@ -2762,6 +3258,8 @@ impl FrameRenderer {
         self.tsr_pass.invalidate();
         self.have_prev_vp = false;
         self.prev_models.clear();
+        self.have_prev_view_model_vp = false;
+        self.view_model_prev_models.clear();
         self.prev_palettes.clear();
         self.prev_pre_exposure = 0.0;
         // The many-light reservoirs (ADR-2652).
@@ -2780,6 +3278,11 @@ impl FrameRenderer {
         let cascades = self.csm.as_ref().map_or(1, |(_, count, _)| *count);
         self.sun_pages =
             crate::paged_shadow::SunPageCache::new(cascades, crate::paged_shadow::SUN_PAGES_PER_AXIS);
+        self.extra_pages = crate::paged_shadow::SunPageCache::new(
+            self.extra_pages_count.max(1) as u32,
+            crate::paged_shadow::SUN_PAGES_PER_AXIS,
+        );
+        self.extra_tile_rects = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
         self.foliage_drift = crate::foliage_dynamics::FoliageShadowDrift::new();
         self.atlas_tiles = crate::paged_shadow::AtlasTileCache::new();
         self.caster_list_cache = CasterListCache::default();
@@ -2787,7 +3290,10 @@ impl FrameRenderer {
         self.had_unbounded_caster = false;
         self.near_tile_vp = None;
         self.shared_shadow_keys = [None; 4];
+        self.shared_extra_shadow_keys = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+        self.shared_local_shadow_stamp = None;
         self.cascade_anchors = [None; 4];
+        self.extra_anchors = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
         self.near_anchor = None;
         self.vis_set_eye = None;
         // Cluster LOD history is temporal (ADR-4631); each window view keeps its own, and a cut
@@ -2892,11 +3398,27 @@ impl FrameRenderer {
         }
     }
 
+    /// Sets the up direction of the next frame this renderer draws, whichever entry point draws it;
+    /// the frame after that uses [`Self::camera_up`] again. A zero vector is +Y.
+    ///
+    /// [`FrameScene`] names an eye and a target, which leaves the roll about the view axis open: a
+    /// host that draws a rolled camera calls this with its up axis right before the draw
+    /// ([`crate::ExtractedFrame::view_up`] for an extracted view).
+    pub fn set_next_view_up(&mut self, up: [f32; 3]) {
+        self.next_view_up = Some(up);
+    }
+
+    /// The up direction of the view about to be drawn: the one set for it alone, else the
+    /// renderer's own.
+    fn take_view_up(&mut self) -> [f32; 3] {
+        self.next_view_up.take().unwrap_or(self.camera_up)
+    }
+
     /// Renders `scene` into `target` (a window surface view or any colour attachment).
     ///
     /// On a warm worker whose [`crate::PipelineWarmQueue`] is shutting down it stops between
     /// passes with an error ([`crate::pipeline_warm::warm_cancelled`]); the frame path never
-    /// sees that.
+    /// sees that. A hand-off ([`crate::RendererWarm::request_handoff`]) never stops it.
     #[tracing::instrument(skip_all)]
     pub fn render_into(
         &mut self,
@@ -2905,8 +3427,12 @@ impl FrameRenderer {
         target: FrameTarget<'_>,
     ) -> Result<(), RenderError> {
         let _mem = regia_core::memory::enter(regia_core::memory::Subsystem::Render);
-        crate::pipeline_warm::warm_checkpoint()?;
+        self.view_up = self.take_view_up();
+        let _whole = crate::pipeline_warm::begin_whole_step()?;
+        let phase = tracing::info_span!("frame_open").entered();
         self.sync_shader_epoch();
+        self.outdoor_ran_atmo = false;
+        self.outdoor_ran_fog = false;
         let admitted_scene = self.prepare_menu_uploads(scene);
         let scene = admitted_scene.as_ref().unwrap_or(scene);
         // Every matrix below is built from these; a degenerate camera is replaced first.
@@ -2919,15 +3445,13 @@ impl FrameRenderer {
         let q = &queue;
         let width = scene.width.max(1);
         let height = scene.height.max(1);
-        // A still tile projects a window of the full camera; camera-derived lights and
-        // shader inputs must use that complete aspect, not the tile's shape.
-        let aspect = self
-            .stereo
-            .capture_size
-            .map_or(width as f32 / height as f32, |[w, h]| w as f32 / h as f32);
+        let aspect = self.camera_aspect(width, height);
         // ---- Frame clock, pools and the frame-begin poll (`steps::begin`) ----
+        drop(phase);
         let open = self.open_frame(device, d, scene, &target);
         let _encode = tracing::info_span!("encode").entered();
+        // CPU phases before recording, as spans (`render_into/encode/<phase>`).
+        let phase = tracing::info_span!("frame_modes").entered();
         self.begin_encode(d, scene);
 
         // ---- The frame's modes and matrices (`steps::modes`) ----
@@ -2944,11 +3468,19 @@ impl FrameRenderer {
                 temporal_index: open.temporal_index,
             },
         );
+        let (card_scene, strand_draws) = strand_pass::select(device, scene, &modes);
+        if strand_draws.is_empty()
+            && let Some(pass) = self.strand_pass.as_mut()
+        {
+            pass.release_instances();
+        }
+        self.visible_hair_strands = strand_draws.iter().map(|g| u64::from(g.count())).sum();
+        let scene = card_scene.as_ref().unwrap_or(scene);
         let mut cx = steps::recording::FrameRecording::new(open, modes);
         // The frame graph's built-in dispatch (ADR-4905): every built-in record site enters its node.
         let main_view = !cx.open.view_pass && !self.capturing_probe;
         self.extension_passes.dispatch.begin(self.frame_index, main_view);
-        // CPU phases before recording, as spans (`render_into/encode/<phase>`).
+        drop(phase);
         let phase = tracing::info_span!("frame_setup").entered();
         let FrameLights {
             uploaded,
@@ -2957,18 +3489,7 @@ impl FrameRenderer {
             mut plan,
             emissive_records,
             emissive_probes,
-        } = self.frame_lights(&frame_lights::FrameLightInputs {
-            scene,
-            view_pass: cx.open.view_pass,
-            now: cx.open.now,
-            fov_y: cx.modes.fov_y,
-            aspect,
-            planet_ibl: cx.modes.planet_ibl,
-            unjittered_vp: cx.modes.unjittered_vp,
-            forced_post: &cx.modes.forced_post,
-            post_exposure: cx.modes.post_exposure,
-            baked_on: cx.modes.baked_on,
-        });
+        } = self.frame_lights(&frame_lights::FrameLightInputs::new(scene, &cx, aspect));
         // Records in the light buffer: the local lights, then the fitted emitters (ADR-2652).
         let many_light_count = (uploaded.len() + emissive_records.len()) as u32;
         crate::pipeline_warm::warm_checkpoint()?;
@@ -2991,31 +3512,16 @@ impl FrameRenderer {
             d,
             frame_uniforms::FrameUniformInputs {
                 scene,
+                modes: &cx.modes,
                 plan: &plan,
                 uploaded: &uploaded,
                 emissive_records,
                 directional,
                 fill_light,
-                forward_fog: cx.modes.forward_fog,
-                view: cx.modes.view,
-                view_proj: cx.modes.view_proj,
-                unjittered_vp: cx.modes.unjittered_vp,
-                prev_vp: cx.modes.prev_vp,
-                fov_y: cx.modes.fov_y,
                 aspect,
                 width,
                 height,
-                internal_w: cx.modes.internal_w,
-                internal_h: cx.modes.internal_h,
-                linear_hdr: cx.modes.linear_hdr,
-                pre_exposure: cx.modes.pre_exposure,
-                taau_on: cx.modes.taau_on,
-                tsr_frame: cx.modes.tsr_frame,
                 temporal_index: cx.open.temporal_index,
-                texture_lod_bias: cx.modes.texture_lod_bias,
-                sssr_on: cx.modes.sssr_on,
-                bent_on: cx.modes.bent_on,
-                planet_ldr: cx.modes.planet_ldr,
             },
         );
         drop(phase);
@@ -3029,10 +3535,8 @@ impl FrameRenderer {
         let sun_variant = self.select_sun_variant(d, scene, cx.open.view_pass, cx.modes.samples_early);
         let sun_rt = sun_variant.forward_key_bit();
         self.begin_blue_noise(d, &device.queue, scene.quality.blue_noise);
-        self.culler.set_forward_sun_rt(sun_rt);
-        // The studio axis this frame (ADR-2308, `forward_studio`).
-        let studio_off = self.forward_studio_off();
-        self.culler.set_forward_studio_off(studio_off);
+        // The forward keys' sun bit and studio axis this frame (ADR-2308, `forward_studio`).
+        let studio_off = self.begin_forward_axes(sun_rt);
         // ---- Material-graph pipeline sets, mesh/material/object entries, draw lists ----
         let DrawList {
             graph_sets,
@@ -3052,19 +3556,10 @@ impl FrameRenderer {
             q,
             draw_list::DrawListInputs {
                 scene,
+                modes: &cx.modes,
                 view_pass: cx.open.view_pass,
-                linear_hdr: cx.modes.linear_hdr,
-                encode_target: cx.modes.encode_target,
                 color_format,
-                gpu_objects: cx.modes.gpu_objects,
-                samples_early: cx.modes.samples_early,
-                shadow_debug: cx.modes.shadow_debug,
-                taau_on: cx.modes.taau_on,
                 height: self.stereo.capture_size.map_or(height, |size| size[1]),
-                fov_y: cx.modes.fov_y,
-                frustum: &cx.modes.frustum,
-                view: cx.modes.view,
-                unjittered_vp: cx.modes.unjittered_vp,
                 spans,
                 rigid_skin_folded,
                 now: cx.open.now,
@@ -3090,14 +3585,11 @@ impl FrameRenderer {
             trans_info,
             vis_shadows,
             cascade_uv_lists,
-            cascade_vps,
-            vp_count,
             casters,
             caster_slot,
             mut report,
             samples,
-            mesh_full,
-            shadow_regions,
+            cascade_plan,
         } = self.plan_shadow_casters(
             d,
             shadow_setup::ShadowCasterInputs {
@@ -3110,36 +3602,22 @@ impl FrameRenderer {
                 vis_shadow_state,
             },
         );
-        let cascade_uv = cascade_uv_lists.lists();
-        let vps = &cascade_vps[..vp_count];
 
         // ---- Mesh occluders and the shared draw's prepare step ----
         let shared_info = self.prepare_shared_frame(
             d,
             shared_prepare::SharedPrepareInputs {
                 scene,
+                modes: &cx.modes,
                 plan: &plan,
                 directional: &directional,
                 fill_light,
-                forward_fog: cx.modes.forward_fog,
-                planet_ibl: cx.modes.planet_ibl,
-                view_proj: cx.modes.view_proj,
-                unjittered_vp: cx.modes.unjittered_vp,
-                prev_vp: cx.modes.prev_vp,
-                fov_y: cx.modes.fov_y,
-                internal_w: cx.modes.internal_w,
-                internal_h: cx.modes.internal_h,
                 color_format,
-                linear_hdr: cx.modes.linear_hdr,
-                pre_exposure: cx.modes.pre_exposure,
-                taau_on: cx.modes.taau_on,
-                texture_lod_bias: cx.modes.texture_lod_bias,
-                terrain_texture_lod_bias: cx.modes.terrain_texture_lod_bias,
-                sssr_on: cx.modes.sssr_on,
                 samples,
                 csm_size,
                 cascade_count,
-                shadow_regions,
+                shadow_regions: cascade_plan.shadow_regions,
+                extra_shadow_regions: cascade_plan.extra_shadow_regions,
                 dynamic_shadow_cascades: if paging {
                     report.dynamic.policy.cascade_mask
                 } else {
@@ -3160,15 +3638,14 @@ impl FrameRenderer {
                 draws: &draws,
                 shadow_ix: &shadow_ix,
                 caster_info: &caster_info,
-                cascade_uv,
-                vps,
+                cascade_uv: cascade_uv_lists.lists(),
                 csm_size,
                 cascade_count,
                 paging,
                 samples,
-                mesh_full: &mesh_full,
                 vis_shadows,
                 caster_slot: &caster_slot,
+                cascade_plan: &cascade_plan,
             },
             &mut report,
             &mut cx.shadow_cpu,
@@ -3184,6 +3661,7 @@ impl FrameRenderer {
             &instance_lists::InstanceListInputs {
                 scene,
                 draws: &draws,
+                shadow_ix: &shadow_ix,
                 job_casters: &job_casters,
                 opaque_ix: &opaque_ix,
                 gpu_objects: cx.modes.gpu_objects,
@@ -3219,9 +3697,13 @@ impl FrameRenderer {
         let restir_di = many_light_bind.is_some();
         // The GPU-driven colour pipelines take the same axis (all of them are opaque).
         self.culler.set_forward_restir_di(restir_di);
+        self.ensure_view_model_frame_buffer(d);
+        self.prepare_canopy_medium(d, q, cx.open.view_pass, &directional, scene.eye);
+        self.matcap.ensure_for_view(cx.modes.matcap_view, d, q);
         // ---- AO and visibility targets, probes and the view bind group (`steps::view_group`) ----
         let steps::view_group::ViewGroup {
             ssao_size,
+            contact_size,
             ssao_active,
             ao_bound,
             contact_active,
@@ -3237,23 +3719,18 @@ impl FrameRenderer {
             d,
             &steps::view_group::ViewGroupInputs {
                 scene,
+                modes: &cx.modes,
                 target: &target,
                 plan: &plan,
                 directional,
                 fill_light,
                 csm_views: &csm_views,
                 atlas_view: &atlas_view,
-                view_proj: cx.modes.view_proj,
-                internal_w: cx.modes.internal_w,
-                internal_h: cx.modes.internal_h,
                 samples,
-                samples_early: cx.modes.samples_early,
                 csm_size,
-                gi_quality: cx.modes.gi_quality,
                 sun_variant,
-                baked_on: cx.modes.baked_on,
                 view_pass: cx.open.view_pass,
-                linear_hdr: cx.modes.linear_hdr,
+                integrated_gpu: device.is_integrated_gpu(),
                 many_light: many_light_bind,
                 shared_pipelines: device.shared_pipelines(),
             },
@@ -3261,7 +3738,7 @@ impl FrameRenderer {
 
         // The per-frame forward blocks this frame composes (ADR-10767, `forward_extras`): after the
         // mesh-occluder block and the view group, before any forward pipeline is asked for.
-        let extras = self.select_forward_extras(baked_lit, scene.quality.reflection_occlusion);
+        let extras = self.select_forward_extras(baked_lit, scene, cx.modes.taau_on);
         self.culler.set_forward_extras(extras);
         self.visbuffer.set_forward_extras(extras);
 
@@ -3274,7 +3751,7 @@ impl FrameRenderer {
             lite_colors,
             mask_sets,
             mut lightmap_frame,
-            film_frame,
+            layer_frame,
             subsurface_frame,
             mut oit_frame,
         } = self.frame_pipelines(
@@ -3344,6 +3821,7 @@ impl FrameRenderer {
             shared_engine::SharedEngineFields {
                 shared_draw: &mut self.shared_draw,
                 outdoor: &self.outdoor,
+                canopy_medium: &self.canopy_medium,
                 ibl: &self.ibl,
                 frame_buf: &self.frame_buf,
                 lights_buf: &self.lights_buf,
@@ -3368,11 +3846,15 @@ impl FrameRenderer {
                 contact_active: visibility_active,
                 planet_ibl: cx.modes.planet_ibl,
                 ddgi_live,
+                shadow_jobs: &shadow_jobs,
+                cascade_count,
+                plan: &plan,
             },
         );
 
         drop(phase);
         crate::pipeline_warm::warm_checkpoint()?;
+        let phase = tracing::info_span!("record_begin").entered();
         // ---- Record passes ----
         // Finished segments of this frame, in recording order (`parallel_finish`): the
         // encoder is cut at a few pass boundaries and each segment is finished on a
@@ -3419,11 +3901,15 @@ impl FrameRenderer {
         let mut prepared_sky = None;
         let mut stamps = Vec::new();
         let slot_camera = extension::SlotCamera::new(&msaa_depth, &depth_view, &cx.modes, scene.eye);
+        let slot_frame = self.slot_frame();
         let (sites, site_count) = self.extension_passes.dispatch.sites();
+        drop(phase);
         for &site in &sites[..site_count] {
+            let _site = site.span().entered();
             match site {
                 FrameSite::Shadows => {
                     let shadow_phase1 = self.enter_shadow_site(cx.open.view_pass, &shadow_jobs, &instanced);
+                    self.encode_canopy_medium(&mut rec);
                     let pipes = self.pipes.as_ref().expect("pipelines");
                     let (set, set_ds) = steps::forward_pipes::frame_sets(pipes, (key, key_ds), any_cull_off);
                     // Visibility-buffer casters: one cluster cull per shadow job (`vis_shadow.wgsl`), drawn
@@ -3436,11 +3922,7 @@ impl FrameRenderer {
                         &shadow_passes::VisShadowInputs {
                             scene,
                             plan: &plan,
-                            // Overlay jobs (ADR-10118) come last and draw no clusters.
-                            shadow_jobs: &shadow_jobs[..shadow_jobs
-                                .iter()
-                                .position(|job| job.overlay)
-                                .unwrap_or(shadow_jobs.len())],
+                            shadow_jobs: shadow_passes::cluster_jobs(&shadow_jobs),
                             csm_splits: &csm_splits,
                             vis_set_eye,
                             csm_size,
@@ -3461,6 +3943,7 @@ impl FrameRenderer {
                             shadow_report: &mut self.shadow_report,
                             tile_vp_bytes: &mut self.tile_vp_bytes,
                             shared_shadow_keys: &mut self.shared_shadow_keys,
+                            shared_extra_shadow_keys: &mut self.shared_extra_shadow_keys,
                             visbuffer: &mut self.visbuffer,
                             tile_vp_bgs: &mut self.tile_vp_bgs,
                             shared_draw: &mut self.shared_draw,
@@ -3506,9 +3989,18 @@ impl FrameRenderer {
                             binds: &mut rec.binds,
                             draw_counts: &mut rec.draw_counts,
                             shadow_cpu: &mut cx.shadow_cpu,
+                            parallel_kinds: &mut self.parallel_encode_kinds,
                         },
+                        shadow_passes::ShadowFanOut::when_enabled(
+                            scene.quality.parallel_encode,
+                            &mut self.finish_workers,
+                            &mut rec.segments,
+                        ),
                     )?;
                     // Translucent casters into the translucency maps, inside the shadow bucket.
+                    let shared = device.shared_pipelines();
+                    self.translucent_maps
+                        .prepare_caustics(d, shared, &pipes.translucent)?;
                     shadow_passes::record_translucent_shadows(
                         shadow_passes::TranslucentShadowFields {
                             glass_gpu: &mut self.glass_gpu,
@@ -3535,6 +4027,8 @@ impl FrameRenderer {
                             trans_cascades,
                             trans_local,
                             table_path,
+                            csm_views: &csm_views,
+                            csm_size,
                         },
                         &mut cx.shadow_cpu,
                     );
@@ -3589,6 +4083,7 @@ impl FrameRenderer {
                         any_cull_off,
                         &lite_colors,
                         &draws,
+                        &self.curvature_buffers,
                     )?);
                 }
                 FrameSite::DepthPasses => {
@@ -3651,7 +4146,7 @@ impl FrameRenderer {
                         samples,
                         linear_hdr: cx.modes.linear_hdr,
                         sky_pass: cx.modes.sky_pass,
-                        shadow_debug: cx.modes.shadow_debug,
+                        shadow_debug: cx.modes.direct_ldr(),
                         taau_on: cx.modes.taau_on,
                         visibility_active,
                         bent_on: cx.modes.bent_on,
@@ -3659,15 +4154,7 @@ impl FrameRenderer {
                         sssr_on: cx.modes.sssr_on,
                         view_pass: cx.open.view_pass,
                     });
-                    // A capable ReSTIR GI frame must not serve a composite produced by another GI path. On
-                    // unsupported devices the exact old reuse decision is retained for a bit-identical fallback.
-                    if scene.quality.restir_gi
-                        && d.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-                        && d.features()
-                            .contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
-                    {
-                        reuse.reuse_hit = false;
-                    }
+                    reuse.keep_restir_gi_live(scene, d.features());
                     screen = Some(reuse);
                 }
                 FrameSite::ScreenOcclusion => {
@@ -3702,6 +4189,7 @@ impl FrameRenderer {
                             depth_view: &depth_view,
                             timer: &rec.timer,
                             ssao_size,
+                            contact_size,
                             ssao_mode: cx.modes.gi_quality.ssao,
                             unjittered_proj: cx.modes.unjittered_proj,
                             view_proj: cx.modes.view_proj,
@@ -3723,6 +4211,7 @@ impl FrameRenderer {
                             baked_lit,
                             reuse_hit: screen.reuse_hit,
                             gather_reuse: screen.gather_reuse,
+                            backend: device.adapter.get_info().backend,
                         },
                     )?;
                 }
@@ -3793,12 +4282,7 @@ impl FrameRenderer {
                         gpu_color.as_ref().map(|color| color.3.as_slice()),
                     );
                     forward_pass::count_forward_draws(&mut self.last_draw_stats, &draws, &gpu_color);
-                    let single_indirect =
-                        if cx.modes.strategy == crate::gpu_driven::IndirectStrategy::SingleIndirect {
-                            self.culler.indirect().cloned()
-                        } else {
-                            None
-                        };
+                    let single_indirect = self.single_indirect_args(cx.modes.strategy);
 
                     // Visibility-buffer material resolve: clears (or keeps) the colour like the forward pass
                     // would, then shades the visibility pixels with the forward fragment body per material.
@@ -3866,6 +4350,7 @@ impl FrameRenderer {
                             noise_index: temporal_noise_index(cx.modes.taau_on, cx.open.temporal_index),
                             trims: rec.trims,
                             main_view: !cx.open.view_pass,
+                            skin_scatter: self.skin_scatter,
                         },
                         &mut rec.binds,
                     )?;
@@ -3919,69 +4404,128 @@ impl FrameRenderer {
                     crate::pipeline_warm::warm_checkpoint()?;
                     // Forward colour (the transparency accumulation records in its middle).
                     self.dispatch_nodes(&[BuiltinNode::Forward]);
-                    self.dispatch_node(BuiltinNode::OitAccum, oit_pass.is_some());
-                    let opaque_replay = forward_pass::record_forward(
-                        forward_pass::ForwardFields {
-                            entries: &mut self.entries,
-                            meshes: &mut self.meshes,
-                            materials: &mut self.materials,
-                            objects: &mut self.objects,
-                            mask_decals: &mut self.mask_decals,
-                            glass: &mut self.glass,
-                            shared_draw: &mut self.shared_draw,
-                        },
-                        &mut rec.encoder,
-                        &frame_pipes.forward_pipes(&lite_colors),
-                        &forward_pass::ForwardInputs {
-                            scene,
-                            target: &target,
-                            draws: &draws,
-                            opaque_ix: &opaque_ix,
-                            blend_ix: &blend_ix,
-                            graph_sets: &graph_sets,
-                            gpu_color,
-                            glass_pipes: &frame_pipes.glass_pipes,
-                            glass_pipes_ds: &frame_pipes.glass_pipes_ds,
-                            glass_bgs: &glass_bgs,
-                            mask_sets: &mask_sets,
-                            lightmap: &lightmap_frame,
-                            film: &film_frame,
-                            single_indirect,
-                            texture_table_group: &texture_table_group,
-                            timer: &rec.timer,
-                            view_bg: &view_bg,
-                            depth_view: &depth_view,
-                            msaa_depth: &msaa_depth,
-                            msaa_color: &msaa_color,
-                            hdr_view: &hdr_view,
-                            front_views: &front_views,
-                            refract: &refract,
-                            viewport: cx.modes.viewport,
-                            strategy: cx.modes.strategy,
-                            attach_w,
-                            attach_h,
-                            internal_w: cx.modes.internal_w,
-                            internal_h: cx.modes.internal_h,
-                            samples,
-                            clear: cx.modes.clear,
-                            airless: cx.modes.airless,
-                            canopy_cheap,
-                            in_pass_stamps: rec.in_pass_stamps,
-                            linear_hdr: cx.modes.linear_hdr,
-                            sky_pass: cx.modes.sky_pass,
-                            physical_sky: prepared_sky.as_ref(),
-                            trims: rec.trims,
-                            vis_resolved,
-                            subsurface_drawn: subsurface_counts.is_some(),
-                            oit: oit_pass.as_ref(),
-                        },
-                        forward_pass::ForwardState {
-                            binds: &mut rec.binds,
-                            draw_counts: &mut rec.draw_counts,
-                            glass_stamped: &mut rec.glass_stamped,
-                            shared_color_stamped: &mut rec.shared_color_stamped,
-                        },
-                    )?;
+                    self.dispatch_node(
+                        BuiltinNode::OitAccum,
+                        oit_pass.is_some() || !strand_draws.is_empty(),
+                    );
+                    let opaque_replay = {
+                        let mut before_blended = self.extension_passes.before_blended_hook(
+                            &mut self.before_blended_blit,
+                            (d, q),
+                            slot_frame,
+                            (hdr_view.as_ref(), msaa_color.as_ref()),
+                            slot_camera,
+                        );
+                        let hook = before_blended.as_mut().map(|h| h as _);
+                        forward_pass::record_forward(
+                            forward_pass::ForwardFields {
+                                entries: &mut self.entries,
+                                meshes: &mut self.meshes,
+                                materials: &mut self.materials,
+                                objects: &mut self.objects,
+                                mask_decals: &mut self.mask_decals,
+                                glass: &mut self.glass,
+                                shared_draw: &mut self.shared_draw,
+                                outdoor: &mut self.outdoor,
+                                composite_redraw: &mut self.composite_redraw,
+                                frame_index: self.frame_index,
+                                curvature_buffers: &self.curvature_buffers,
+                            },
+                            &mut rec.encoder,
+                            &frame_pipes.forward_pipes(&lite_colors),
+                            &forward_pass::ForwardInputs {
+                                scene,
+                                target: &target,
+                                draws: &draws,
+                                opaque_ix: &opaque_ix,
+                                blend_ix: &blend_ix,
+                                graph_sets: &graph_sets,
+                                gpu_color,
+                                glass_pipes: &frame_pipes.glass_pipes,
+                                glass_pipes_ds: &frame_pipes.glass_pipes_ds,
+                                glass_bgs: &glass_bgs,
+                                mask_sets: &mask_sets,
+                                lightmap: &lightmap_frame,
+                                layers: layer_frame.layers(&self.weathering),
+                                single_indirect,
+                                texture_table_group: &texture_table_group,
+                                timer: &rec.timer,
+                                view_bg: &view_bg,
+                                depth_view: &depth_view,
+                                msaa_depth: &msaa_depth,
+                                msaa_color: &msaa_color,
+                                hdr_view: &hdr_view,
+                                front_views: &front_views,
+                                refract: &refract,
+                                viewport: cx.modes.viewport,
+                                strategy: cx.modes.strategy,
+                                attach_w,
+                                attach_h,
+                                internal_w: cx.modes.internal_w,
+                                internal_h: cx.modes.internal_h,
+                                samples,
+                                clear: cx.modes.clear,
+                                airless: cx.modes.airless,
+                                canopy_cheap,
+                                in_pass_stamps: rec.in_pass_stamps,
+                                linear_hdr: cx.modes.linear_hdr,
+                                sky_pass: cx.modes.sky_pass,
+                                physical_sky: prepared_sky.as_ref(),
+                                trims: rec.trims,
+                                vis_resolved,
+                                subsurface_drawn: subsurface_counts.is_some(),
+                                oit: oit_pass.as_ref(),
+                            },
+                            forward_pass::ForwardState {
+                                binds: &mut rec.binds,
+                                draw_counts: &mut rec.draw_counts,
+                                glass_stamped: &mut rec.glass_stamped,
+                                shared_color_stamped: &mut rec.shared_color_stamped,
+                            },
+                            hook,
+                        )?
+                    };
+                    if !strand_draws.is_empty() {
+                        if let Some((stamps, _)) = &rec.timer {
+                            stamps.write(&mut rec.encoder, timing::HAIR_QUERY_BASE);
+                        }
+                        let layer_depth = self.depth_for_output(
+                            device,
+                            &mut rec.encoder,
+                            msaa_depth.as_ref().unwrap_or(&depth_view),
+                            msaa_depth.is_some(),
+                            (attach_w, attach_h),
+                            (attach_w, attach_h),
+                        )?;
+                        let hdr = cx.modes.linear_hdr;
+                        let viewport = if hdr {
+                            [0.0, 0.0, cx.modes.internal_w as f32, cx.modes.internal_h as f32]
+                        } else {
+                            cx.modes.viewport
+                        };
+                        strand_pass::StrandPass::for_view(&mut self.strand_pass, d, color_format)?.record(
+                            device,
+                            &mut rec.encoder,
+                            &strand_draws,
+                            strand_pass::View {
+                                scene,
+                                vp: cx.modes.view_proj,
+                                color: hdr_view.as_ref().unwrap_or(target.view),
+                                depth: &layer_depth,
+                                viewport,
+                                hdr,
+                                srgb: color_format.is_srgb(),
+                                exposure: if hdr {
+                                    cx.modes.pre_exposure
+                                } else {
+                                    crate::post::exposure_from_ev100(scene.exposure_ev)
+                                },
+                            },
+                        );
+                        if let Some((stamps, _)) = &rec.timer {
+                            stamps.write(&mut rec.encoder, timing::HAIR_QUERY_BASE + 1);
+                        }
+                    }
                     self.finish_forward(
                         d,
                         &mut rec,
@@ -3999,16 +4543,28 @@ impl FrameRenderer {
                     );
                     front_layers = Some(front_views);
                 }
+                FrameSite::Slot(GraphSlot::BeforeBlended) => {}
                 FrameSite::Slot(GraphSlot::AfterOpaque) => {
+                    self.record_mesh_blend(
+                        d,
+                        &mut rec.encoder,
+                        &mesh_blend_pass::MeshBlendSite {
+                            scene,
+                            modes: &cx.modes,
+                            target: &target,
+                            draws: &draws,
+                            depth: &depth_view,
+                            hdr_view: hdr_view.as_ref(),
+                            color_format,
+                            size: (attach_w, attach_h),
+                            samples,
+                        },
+                    )?;
                     // Host passes over the lit opaque HDR image (ADR-1552 `after_opaque`).
                     if let Some(color) = hdr_view.as_ref() {
                         self.extension_passes.run_slot_view(
                             crate::GraphSlot::AfterOpaque,
-                            extension::SlotFrame {
-                                capturing_probe: self.capturing_probe,
-                                frame_index: self.frame_index,
-                                texture_view: self.view_pass,
-                            },
+                            slot_frame,
                             d,
                             q,
                             &mut rec.encoder,
@@ -4081,15 +4637,22 @@ impl FrameRenderer {
                         },
                     )?;
                     // The interval after this cut is the velocity and TAA resolve.
-                    if cx.modes.linear_hdr
-                        && (cx.modes.scaled || cx.modes.taau_on)
-                        && !cx.modes.sgsr_on
-                        && shaded.is_some()
-                    {
+                    if cx.modes.resolves_temporally() && shaded.is_some() {
                         self.finish_workers.cut(d, &mut rec.encoder, &mut rec.segments);
                     }
                 }
                 FrameSite::Temporal => {
+                    let vm_pipe = frame_pipes.as_ref().map(|pipes| pipes.color_pipe.clone());
+                    let view_model = view_model_pass::ViewModelColorInputs::new(
+                        &cx.modes,
+                        (shaded.as_ref().or(hdr_view.as_ref()), target.view),
+                        vm_pipe.as_ref(),
+                        aspect,
+                        (attach_w, attach_h),
+                        samples,
+                        self.object_blur_on(scene.post, cx.modes.taau_on, samples),
+                    );
+                    self.record_view_model_color(d, q, &mut rec.encoder, &view_model);
                     let screen = steps::recording::site_input(&screen, "screen_reuse")?;
                     crate::pipeline_warm::warm_checkpoint()?;
                     // Temporal upscale (or a bilinear upsample) into an output-sized HDR view.
@@ -4138,41 +4701,16 @@ impl FrameRenderer {
                 }
                 FrameSite::TranslucentHdr => {
                     let screen = steps::recording::site_input(&screen, "screen_reuse")?;
-                    // Translucent layers draw into the pre-tonemap HDR buffer so bloom sees cores above
-                    // 1, and decals sit under the fire. Same encoder as the scene (ADR-037): no second
-                    // submit. MSAA and Rg11b10 (no alpha) stay on the display pass. On a TAAU frame
-                    // (Desktop High) they draw after the resolve, into a copy of its output-sized
-                    // Rgba16Float result (the resolve is next frame's history, so it stays clean):
-                    // effects are not smeared by the history and still get exposure, bloom and the
-                    // tonemap. The output-sized depth comes from `depth_for_output` (ADR-041).
-                    // Layers with nothing to draw leave the frame as if none were installed (ADR-2585).
-                    let layers_live = !cx.open.view_pass
-                        && !crate::pipeline_warm::future_variants_warm()
-                        && self.translucent.iter().any(|layer| layer.is_active());
-                    hdr_particles = samples == 1
-                        && cx.modes.forced_post.is_some()
-                        // An SGSR frame (scaled, no HDR upscale) keeps its HDR image at the internal size.
-                        && (upscaled.is_some()
-                            || (color_format == wgpu::TextureFormat::Rgba16Float && shaded.is_some() && !cx.modes.scaled))
-                        && layers_live
-                        && self.translucent.iter().any(|layer| layer.participates_in_hdr());
-                    // The HDR image the layers draw over, and its format.
-                    let layer_hdr = if hdr_particles {
-                        upscaled.clone().or_else(|| shaded.clone())
-                    } else {
-                        None
-                    };
-                    let layer_hdr_format = if upscaled.is_some() {
-                        wgpu::TextureFormat::Rgba16Float
-                    } else {
-                        color_format
-                    };
-
-                    // Output-sized depth for the decal receiver and the translucent pass.
-                    // `depth_for_output` copies when a scaled frame's scene depth is smaller
-                    // (ADR-041), and resolves an MSAA depth to one sample (the colour pass wrote
-                    // only the multisampled attachment). Decals sample this view, so the copy is
-                    // recorded before simulate builds the decal bind group.
+                    // Which HDR image the translucent layers draw into, if any (`display_passes`).
+                    let layers_live = self.translucent_layers_live(cx.open.view_pass);
+                    let (layer_hdr, layer_hdr_format) = self.translucent_hdr_image(
+                        layers_live && samples == 1,
+                        &cx.modes,
+                        color_format,
+                        upscaled.as_ref(),
+                        shaded.as_ref(),
+                    );
+                    hdr_particles = layer_hdr.is_some();
                     crate::pipeline_warm::warm_checkpoint()?;
                     // ---- Translucent layers (VFX): simulate after the colour passes are recorded ----
                     // Effects simulate once per host frame, with the main camera: a texture view draws none.
@@ -4196,6 +4734,9 @@ impl FrameRenderer {
                                 msaa_depth: &msaa_depth,
                                 depth_view: &depth_view,
                                 attach: (attach_w, attach_h),
+                                forward_fog: cx.modes.forward_fog,
+                                extra_directional: plan.extra_dir_rows(&self.lights_views.extra_dir),
+                                atlas_view: &atlas_view,
                             },
                         )?);
                     }
@@ -4236,11 +4777,7 @@ impl FrameRenderer {
                     if let Some(color) = upscaled.as_ref().or(shaded.as_ref()) {
                         self.extension_passes.run_slot_view(
                             crate::GraphSlot::AfterTransparent,
-                            extension::SlotFrame {
-                                capturing_probe: self.capturing_probe,
-                                frame_index: self.frame_index,
-                                texture_view: self.view_pass,
-                            },
+                            slot_frame,
                             d,
                             q,
                             &mut rec.encoder,
@@ -4294,17 +4831,8 @@ impl FrameRenderer {
                     // scene depth for soft particles, decal projection and depth collision.
                     // The receiver stamp, the terrain receiver and the scene-colour copy are recorded
                     // on this encoder, before the pass, so the frame still submits once (ADR-037).
-                    // Depth is the output-sized view from `depth_for_output` (ADR-041). Pixels no mesh
-                    // and no heightfield cover stay the terrain clear (layer 0, world +Y). On an HDR
-                    // frame the decals and the participating layers already drew before the post stack.
-                    // On an HDR frame where every layer participates, they all drew before the post stack:
-                    // this display-referred pass would record nothing, so it is not begun (ADR-508).
-                    let ldr_layers_draw =
-                        !hdr_particles || self.translucent.iter().any(|layer| !layer.participates_in_hdr());
-                    if rec.trims && !ldr_layers_draw && output_depth.is_some() {
-                        rec.submit_stats.passes_culled += 1;
-                    }
-                    let ldr_layers = output_depth.is_some() && (!rec.trims || ldr_layers_draw);
+                    let ldr_layers =
+                        self.display_layers_draw(hdr_particles, output_depth.is_some(), &mut rec);
                     if self.dispatch_node(BuiltinNode::TranslucentLayers, ldr_layers)
                         && let Some(layer_depth) = output_depth.as_ref()
                     {
@@ -4729,7 +5257,7 @@ mod tests {
         // `interior_boxes: array<InteriorBox, 32>` (two vec3s at a 16-byte stride, 32 bytes each)
         // in lab_forward.wgsl and forward_mobile.wgsl.
         assert_eq!(crate::MAX_INTERIOR_SHADE_VOLUMES, 32);
-        assert_eq!(size_of::<GpuMaterial>(), 352);
+        assert_eq!(size_of::<GpuMaterial>(), 368);
         assert_eq!(size_of::<LabVertex>(), 96);
         assert_eq!(size_of::<ObjectData>(), 80);
         // mat4(64) + vec4(16) + vec4(16) = 96; WGSL storage-array stride matches.
@@ -5470,6 +5998,39 @@ mod tests {
                 "static={bar_static}: a caster keeps its pages below the move tolerance, Static or not"
             );
         }
+    }
+
+    /// A mesh can go undrawn while its `CURVATURE` stream is replaced more than once. The uploaded
+    /// buffer has to keep its own stream alive: a freed address can come back as a new stream's,
+    /// and the old buffer would then pass for the new data.
+    #[test]
+    fn an_uploaded_curvature_buffer_keeps_its_stream_alive() {
+        use std::sync::Arc;
+        let gpu = crate::test_device();
+        let queue = crate::device::TrackedQueue::observe(&gpu.queue);
+        let mut renderer = FrameRenderer::default();
+        let vertices = [LabVertex::from_pos_normal_uv([0.0; 3], [0.0, 0.0, 1.0], [0.0; 2]); 3];
+        let first = Arc::new(vec![[1.0_f32, 2.0]; 3]);
+        let uploaded = Arc::downgrade(&first);
+        renderer.sync_mesh_curvatures(&[(7, first)]);
+        assert!(renderer.ensure_curvature_buffer(&gpu.device, &queue, 7, &vertices));
+        let second = Arc::new(vec![[3.0_f32, 4.0]; 3]);
+        renderer.sync_mesh_curvatures(&[(7, Arc::clone(&second))]);
+        assert!(
+            uploaded.upgrade().is_some(),
+            "the buffer still holds the first stream's data, so its address must stay taken"
+        );
+        assert!(renderer.ensure_curvature_buffer(&gpu.device, &queue, 7, &vertices));
+        assert!(
+            uploaded.upgrade().is_none(),
+            "the upload of the second stream releases the first"
+        );
+        assert!(Arc::ptr_eq(&renderer.curvature_buffers[&7].0, &second));
+        renderer.sync_mesh_curvatures(&[]);
+        assert!(
+            renderer.curvature_buffers.is_empty(),
+            "a cleared stream drops its buffer"
+        );
     }
 
     /// A renderer cached on one device must transparently rebuild for another
@@ -6703,6 +7264,7 @@ mod tests {
             scene.far,
         );
         let mut anchors = [None; 4];
+        let mut extra_anchors = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
         let mut near_anchor = None;
         let warnings = crate::light_budget::LightDropWarnings::default();
         let plan = plan_shadows(
@@ -6719,6 +7281,7 @@ mod tests {
                 csm_splits: None,
                 precip: None,
                 extra_suns: [None; crate::MAX_EXTRA_DIRECTIONAL],
+                extra_anchors: &mut extra_anchors,
             },
             &warnings,
         );
@@ -6782,6 +7345,7 @@ mod tests {
         let warnings = crate::light_budget::LightDropWarnings::default();
         let plan_with = |extra_suns: [Option<[f32; 3]>; crate::MAX_EXTRA_DIRECTIONAL]| {
             let mut anchors = [None; 4];
+            let mut extra_anchors = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
             let mut near_anchor = None;
             plan_shadows(
                 &scene,
@@ -6797,6 +7361,7 @@ mod tests {
                     csm_splits: None,
                     precip: None,
                     extra_suns,
+                    extra_anchors: &mut extra_anchors,
                 },
                 &warnings,
             )
@@ -6850,6 +7415,7 @@ mod tests {
         let mut lone = scene_with_quads(FrameQuality::LAB, &[]);
         lone.far = 500.0;
         let mut anchors = [None; 4];
+        let mut extra_anchors = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
         let mut near_anchor = None;
         let alone = plan_shadows(
             &lone,
@@ -6865,6 +7431,7 @@ mod tests {
                 csm_splits: None,
                 precip: None,
                 extra_suns: [Some([1.0, -1.0, 0.0]), None, None],
+                extra_anchors: &mut extra_anchors,
             },
             &warnings,
         );
@@ -7092,5 +7659,171 @@ mod tests {
                 "warning must include the frame count: {msg}"
             );
         });
+    }
+
+    #[test]
+    fn kib_render_shadow_casters_extra_cascades_cache_unchanged_and_preserve_sun() {
+        let Ok(device) = crate::RenderDevice::headless() else {
+            eprintln!("skipping: no headless GPU (lavapipe?)");
+            return;
+        };
+        let quad = |cx: f32, cz: f32, y: f32, half: f32| crate::LabMesh {
+            vertices: vec![
+                LabVertex::from_pos_normal_uv([cx - half, y, cz + half], [0.0, 1.0, 0.0], [0.0, 1.0]),
+                LabVertex::from_pos_normal_uv([cx + half, y, cz + half], [0.0, 1.0, 0.0], [1.0, 1.0]),
+                LabVertex::from_pos_normal_uv([cx + half, y, cz - half], [0.0, 1.0, 0.0], [1.0, 0.0]),
+                LabVertex::from_pos_normal_uv([cx - half, y, cz - half], [0.0, 1.0, 0.0], [0.0, 0.0]),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..crate::LabMesh::unskinned()
+        };
+        let mut quality = FrameQuality::from_profile(&crate::RenderProfile::from_preset(
+            crate::RenderProfilePreset::DesktopHigh,
+        ));
+        quality.taau = false;
+        quality.render_scale_permille = 1000;
+        quality.gi_probes = false;
+        quality.ssao = crate::SsaoMode::Off;
+        quality.ssr = false;
+        assert!(quality.paged_sun_shadows);
+        assert_eq!(quality.extra_directional_shadows, 1);
+
+        let build_scene = |blocker_x: f32| crate::LabScene {
+            width: 128,
+            height: 96,
+            eye: [0.0, 8.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            fov_y: 0.9,
+            near: 0.1,
+            far: 200.0,
+            depth_prepass: true,
+            directional_shadows: true,
+            ibl: false,
+            exposure_ev: 12.0,
+            ambient_lux: 0.0,
+            double_sided: true,
+            post: Some(PostSettings {
+                exposure_ev: 12.0,
+                ..PostSettings::golden_deterministic()
+            }),
+            directional: DirectionalLightUniform::new([0.0, -1.0, -0.5], [1.0, 1.0, 1.0], 20_000.0),
+            local_lights: Vec::new(),
+            materials: vec![LabMaterial {
+                base_color: [0.6, 0.6, 0.6, 1.0],
+                roughness: 1.0,
+                metallic: 0.0,
+                ..LabMaterial::default()
+            }],
+            meshes: vec![quad(0.0, 0.0, 0.0, 10.0), quad(blocker_x, 0.0, 1.5, 0.75)],
+        };
+
+        let mut extra_shadows = [false; crate::MAX_EXTRA_DIRECTIONAL];
+        extra_shadows[0] = true;
+        let views = crate::LightsViews {
+            extra_directional: vec![DirectionalLightUniform::new(
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 1.0],
+                20_000.0,
+            )],
+            extra_shadows,
+            ..crate::LightsViews::default()
+        };
+
+        let mut renderer = FrameRenderer::new();
+        renderer.set_lights_views(&views);
+
+        // Frame 1: cold cache draws the extra directional cascades.
+        let s1 = build_scene(0.0);
+        let f1 = s1.as_frame_scene_with_quality(quality);
+        let px1 = renderer.render_offscreen(&device, &f1).expect("frame 1").pixels;
+        let r1 = renderer.shadow_cache_report().clone();
+        assert!(
+            r1.atlas_tiles_drawn >= 2 && r1.extra_cascades_drawn >= 2,
+            "cold frame must draw the extra directional cascades: {r1:?}"
+        );
+
+        // Frame 2: held camera and static scene must reuse cached extra cascades without redraw.
+        let px2 = renderer.render_offscreen(&device, &f1).expect("frame 2").pixels;
+        let r2 = renderer.shadow_cache_report().clone();
+        assert_eq!(
+            r2.atlas_tiles_drawn, 0,
+            "held frame must cache unchanged extra cascades: {r2:?}"
+        );
+        assert_eq!(
+            r2.extra_cascades_drawn, 0,
+            "held frame must report zero extra cascade redraws: {r2:?}"
+        );
+        assert!(
+            r2.extra_cascades_skipped >= 2,
+            "held frame must report skipped extra cascades: {r2:?}"
+        );
+        assert_eq!(
+            r2.shadow_passes, 0,
+            "held frame must record zero shadow passes when sun and extra cascades are cached: {r2:?}"
+        );
+        assert_eq!(px1, px2, "cached extra cascades must preserve rendered output");
+
+        // Small camera pan inside sticky-anchor margin keeps extra cascades cached.
+        let mut s_pan = build_scene(0.0);
+        s_pan.eye[0] += 0.25;
+        s_pan.target[0] += 0.25;
+        let f_pan = s_pan.as_frame_scene_with_quality(quality);
+        let _ = renderer.render_offscreen(&device, &f_pan).expect("small pan");
+        let r_pan = renderer.shadow_cache_report().clone();
+        assert_eq!(
+            r_pan.extra_cascades_drawn, 0,
+            "small camera pan inside sticky anchor must keep extra cascades cached: {r_pan:?}"
+        );
+
+        // Frame 3: moving the blocker invalidates and updates the extra cascade shadow.
+        let s3 = build_scene(2.5);
+        let f3 = s3.as_frame_scene_with_quality(quality);
+        let px3 = renderer.render_offscreen(&device, &f3).expect("frame 3").pixels;
+        let r3 = renderer.shadow_cache_report().clone();
+        assert!(
+            r3.extra_cascades_drawn > 0 && !r3.extra_dirty_pages.is_empty(),
+            "moving caster must dirty and redraw extra cascade pages: {r3:?}"
+        );
+        assert_ne!(px2, px3, "moving caster must move its rendered shadow");
+
+        // Frame 4: held again after the move must return to cached reuse.
+        let px4 = renderer.render_offscreen(&device, &f3).expect("frame 4").pixels;
+        let r4 = renderer.shadow_cache_report().clone();
+        assert_eq!(
+            r4.atlas_tiles_drawn, 0,
+            "settled frame after move must cache extra cascades again: {r4:?}"
+        );
+        assert_eq!(
+            r4.extra_cascades_drawn, 0,
+            "settled frame must skip extra cascade redraws: {r4:?}"
+        );
+        assert_eq!(
+            r4.shadow_passes, 0,
+            "settled frame must skip all shadow passes: {r4:?}"
+        );
+        assert_eq!(px3, px4);
+
+        // Primary sun result stays intact when an extra light casts with zero contribution
+        // compared to no extra light at all.
+        let mut sun_only = FrameRenderer::new();
+        let px_sun_only = sun_only.render_offscreen(&device, &f1).expect("sun only").pixels;
+        let mut with_dark_extra = FrameRenderer::new();
+        with_dark_extra.set_lights_views(&crate::LightsViews {
+            extra_directional: vec![DirectionalLightUniform::new(
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 1.0],
+                0.0,
+            )],
+            extra_shadows,
+            ..crate::LightsViews::default()
+        });
+        let px_dark_extra = with_dark_extra
+            .render_offscreen(&device, &f1)
+            .expect("dark extra")
+            .pixels;
+        assert_eq!(
+            px_sun_only, px_dark_extra,
+            "casting extra cascades must preserve primary sun results"
+        );
     }
 }

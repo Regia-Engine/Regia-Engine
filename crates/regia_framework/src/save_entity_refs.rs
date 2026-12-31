@@ -81,9 +81,81 @@ pub const SAVE_ENTITY_REF_CLEARED: &str = "save_entity_ref_cleared";
 pub const SAVE_ENTITY_REF_UNMAPPED: &str = "save_entity_ref_unmapped";
 /// A save holds a reference past its id table (a damaged or hostile file); the load is refused.
 pub const SAVE_ENTITY_REF_OUT_OF_RANGE: &str = "save_entity_ref_out_of_range";
-/// A save's id table is malformed (shorter than its entity list, or a runtime id among the
-/// externals); the load is refused.
+/// A save's id table is malformed (shorter than its entity list, duplicate runtime ids,
+/// or a runtime id among the externals); the load is refused.
 pub const SAVE_ENTITY_IDS_INVALID: &str = "save_entity_ids_invalid";
+/// A save's `ChildOf` hierarchy contains a cycle (an entity is its own ancestor); the load is
+/// refused and the live world is left untouched (or a re-attach that would close a cycle is
+/// skipped and reported).
+pub const SAVE_ENTITY_HIERARCHY_CYCLE: &str = "save_entity_hierarchy_cycle";
+
+/// Stable identity assigned to a runtime-spawned [`Saveable`] entity (one without an
+/// [`EntityGuid`]) so non-`Saveable` attachments re-parent to it across save and load (ADR-16582).
+///
+/// The id is recorded in [`SaveFileRaw::entity_ids`] as [`SaveEntityId::Runtime`] rather than as a
+/// serialized component inside [`SavedEntity::components`], so component maps and `save.inspect`
+/// component lists stay unchanged.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RuntimeSaveId(pub u32);
+
+impl RuntimeSaveId {
+    /// Returns the numeric runtime save identifier.
+    pub const fn id(self) -> u32 {
+        self.0
+    }
+}
+
+/// Monotonic allocator of [`RuntimeSaveId`] values for runtime-spawned [`Saveable`] entities in a
+/// world (ADR-16582).
+///
+/// IDs start at `0` and increment by `1` for each runtime `Saveable` entity that does not already
+/// carry a [`RuntimeSaveId`] or [`EntityGuid`]. The counter is persisted in
+/// [`SaveFileRaw::next_runtime_id`] (save format 3) so a despawned runtime entity's id is never
+/// reused across saves or restarts.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeSaveIds {
+    next: u32,
+}
+
+impl RuntimeSaveIds {
+    /// Returns the next unallocated runtime save identifier.
+    pub const fn next_id(&self) -> u32 {
+        self.next
+    }
+
+    /// Allocates the next monotonic runtime save identifier.
+    pub(crate) fn allocate(&mut self) -> Result<RuntimeSaveId, SaveError> {
+        let id = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| SaveError::Serialize("runtime save id space exhausted (u32::MAX)".into()))?;
+        Ok(RuntimeSaveId(id))
+    }
+
+    /// Ensures future allocations are strictly greater than `id`.
+    pub(crate) fn observe(&mut self, id: u32) {
+        self.next = self.next.max(id.saturating_add(1));
+    }
+
+    /// Advances the counter to at least `next`.
+    pub(crate) fn advance_to(&mut self, next: u32) {
+        self.next = self.next.max(next);
+    }
+}
+
+/// Computes the minimum valid `next_runtime_id` from an entity id table: one past the largest
+/// [`SaveEntityId::Runtime`] entry, or `0` when none is present.
+pub fn inferred_next_runtime_id(entity_ids: &[SaveEntityId]) -> u32 {
+    entity_ids
+        .iter()
+        .filter_map(|id| match id {
+            SaveEntityId::Runtime(n) => Some(n.saturating_add(1)),
+            SaveEntityId::Level { .. } | SaveEntityId::Lost => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
 
 /// The stable identity of an entity in a save file (one [`SaveFileRaw::entity_ids`] entry).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -497,10 +569,12 @@ fn note(
 // Save
 // ---------------------------------------------------------------------------
 
-/// The entity part of a save: the entities in file order and their id table.
+/// The entity part of a save: the entities in file order, their id table, and the runtime id
+/// allocator's high-water mark.
 pub(crate) struct SavedEntities {
     pub(crate) entities: Vec<SavedEntity>,
     pub(crate) entity_ids: Vec<SaveEntityId>,
+    pub(crate) next_runtime_id: u32,
 }
 
 /// One component waiting for the reference pass.
@@ -511,24 +585,30 @@ struct Pending {
 }
 
 /// Collects the [`Saveable`] entities in save-id order and writes their components, references
-/// as save ids. Inserts the [`SaveEntityRefReport`].
+/// as save ids. Assigns a stable [`RuntimeSaveId`] to every runtime-spawned [`Saveable`] entity
+/// that does not yet have one (or resolves duplicate live ids). Inserts the
+/// [`SaveEntityRefReport`].
 #[tracing::instrument(skip_all, target = "regia_framework", name = "save_entity_refs_write")]
 pub(crate) fn serialize_entities(
     world: &mut World,
     registry: &TypeRegistry,
     spec: &SaveSpec,
-) -> SavedEntities {
+) -> Result<SavedEntities, SaveError> {
     let op = SaveEntityRefOp::Save;
     let mut notes = Vec::new();
     let mut scans = Scans::default();
 
     // Candidates: every saveable entity with at least one registered component to write.
     let mut level: Vec<((u128, u128), Entity)> = Vec::new();
-    let mut runtime: Vec<Entity> = Vec::new();
+    let mut runtime_candidates: Vec<(Entity, Option<u32>)> = Vec::new();
     let mut candidates: HashMap<Entity, Vec<(TypeId, String)>> = HashMap::new();
-    let mut query =
-        world.query_filtered::<(Entity, Option<&EntityGuid>, Option<&LevelMember>), With<Saveable>>();
-    for (entity, guid, member) in query.iter(world) {
+    let mut query = world.query_filtered::<(
+        Entity,
+        Option<&EntityGuid>,
+        Option<&LevelMember>,
+        Option<&RuntimeSaveId>,
+    ), With<Saveable>>();
+    for (entity, guid, member, runtime_id) in query.iter(world) {
         let Ok(infos) = world.inspect_entity(entity) else {
             continue;
         };
@@ -537,7 +617,10 @@ pub(crate) fn serialize_entities(
             let Some(type_id) = info.type_id() else {
                 continue;
             };
-            if type_id == TypeId::of::<Saveable>() || type_id == TypeId::of::<Children>() {
+            if type_id == TypeId::of::<Saveable>()
+                || type_id == TypeId::of::<Children>()
+                || type_id == TypeId::of::<RuntimeSaveId>()
+            {
                 continue;
             }
             let Some(reg) = registry.get(type_id) else {
@@ -568,7 +651,7 @@ pub(crate) fn serialize_entities(
         candidates.insert(entity, types);
         match guid {
             Some(guid) => level.push(((member.map_or(0, |m| m.0), guid.0.0), entity)),
-            None => runtime.push(entity),
+            None => runtime_candidates.push((entity, runtime_id.copied().map(RuntimeSaveId::id))),
         }
     }
     let spawn_order = |e: &Entity| spawn_slot(*e);
@@ -576,7 +659,43 @@ pub(crate) fn serialize_entities(
         a.0.cmp(&b.0)
             .then_with(|| spawn_order(&a.1).cmp(&spawn_order(&b.1)))
     });
-    runtime.sort_by_key(spawn_order);
+    runtime_candidates.sort_by_key(|(entity, _)| spawn_order(entity));
+
+    // Preserve existing unique RuntimeSaveIds and allocate monotonic ids for newly saved runtime
+    // entities in deterministic spawn-slot order.
+    let mut to_stamp: Vec<(Entity, RuntimeSaveId)> = Vec::new();
+    let mut runtime: Vec<(u32, Entity)> = Vec::with_capacity(runtime_candidates.len());
+    let next_runtime_id = {
+        let mut alloc = world.get_resource_or_insert_with::<RuntimeSaveIds>(Default::default);
+        for (_, existing) in &runtime_candidates {
+            if let Some(id) = *existing {
+                alloc.observe(id);
+            }
+        }
+        let mut seen_ids: HashSet<u32> = HashSet::with_capacity(runtime_candidates.len());
+        for (entity, existing) in runtime_candidates {
+            let assigned = match existing {
+                Some(id) if seen_ids.insert(id) => id,
+                _ => {
+                    let fresh = alloc.allocate()?;
+                    seen_ids.insert(fresh.0);
+                    to_stamp.push((entity, fresh));
+                    fresh.0
+                }
+            };
+            runtime.push((assigned, entity));
+        }
+        alloc.next_id()
+    };
+    for (entity, id) in to_stamp {
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.insert(id);
+        }
+    }
+    runtime.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| spawn_order(&a.1).cmp(&spawn_order(&b.1)))
+    });
 
     let mut order: Vec<Entity> = Vec::with_capacity(level.len() + runtime.len());
     let mut entity_ids: Vec<SaveEntityId> = Vec::with_capacity(order.capacity());
@@ -587,9 +706,9 @@ pub(crate) fn serialize_entities(
             level: *level_id,
         });
     }
-    for (n, entity) in runtime.iter().enumerate() {
+    for (id, entity) in &runtime {
         order.push(*entity);
-        entity_ids.push(SaveEntityId::Runtime(u32::try_from(n).unwrap_or(u32::MAX)));
+        entity_ids.push(SaveEntityId::Runtime(*id));
     }
     let position: HashMap<Entity, usize> = order.iter().enumerate().map(|(i, e)| (*e, i)).collect();
 
@@ -718,13 +837,14 @@ pub(crate) fn serialize_entities(
     }
     notes.sort_by_key(|n| n.entity);
     world.insert_resource(SaveEntityRefReport { op, notes });
-    SavedEntities {
+    Ok(SavedEntities {
         entities: entities
             .into_iter()
             .map(|components| SavedEntity { components })
             .collect(),
         entity_ids,
-    }
+        next_runtime_id,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -759,6 +879,17 @@ impl LoadRefs {
                 ids.len()
             )));
         }
+        // Detached children match by runtime id alone, so two matches would redirect an attachment.
+        let mut runtime_ids = HashSet::new();
+        for (index, id) in ids.iter().take(n).enumerate() {
+            if let SaveEntityId::Runtime(runtime) = id
+                && !runtime_ids.insert(*runtime)
+            {
+                return Err(SaveError::Corrupt(format!(
+                    "{SAVE_ENTITY_IDS_INVALID}: saved entity {index} repeats runtime id {runtime}"
+                )));
+            }
+        }
         if let Some(bad) = ids
             .iter()
             .skip(n)
@@ -770,22 +901,34 @@ impl LoadRefs {
             )));
         }
         let mut scans = Scans::default();
+        let mut child_of: Vec<Option<usize>> = vec![None; n];
         for (entity, components) in staged.iter_mut().enumerate() {
             for (_, value) in components.iter_mut() {
-                if !scans.get(registry, value_type(value.as_ref())).refs {
+                let ty = value_type(value.as_ref());
+                if !scans.get(registry, ty).refs {
                     continue;
                 }
+                let is_child_of = ty == TypeId::of::<ChildOf>();
                 let component = value.reflect_short_type_path().to_string();
                 let mut bad: Option<String> = None;
                 let _ = walk(value.as_partial_reflect_mut(), &mut |target, field| {
-                    if bad.is_none() && !marker_id(target).is_some_and(|id| id < ids.len()) {
-                        bad = Some(format!(
-                            "{SAVE_ENTITY_REF_OUT_OF_RANGE}: saved entity {entity}, component {component}, field {field:?} \
-                             holds entity index {} (generation {:?}), the id table has {} entries",
-                            target.index_u32(),
-                            target.generation(),
-                            ids.len()
-                        ));
+                    if bad.is_none() {
+                        match marker_id(target) {
+                            Some(id) if id < ids.len() => {
+                                if is_child_of {
+                                    child_of[entity] = Some(id);
+                                }
+                            }
+                            _ => {
+                                bad = Some(format!(
+                                    "{SAVE_ENTITY_REF_OUT_OF_RANGE}: saved entity {entity}, component {component}, field {field:?} \
+                                     holds entity index {} (generation {:?}), the id table has {} entries",
+                                    target.index_u32(),
+                                    target.generation(),
+                                    ids.len()
+                                ));
+                            }
+                        }
                     }
                     Leaf::To(target)
                 });
@@ -794,6 +937,7 @@ impl LoadRefs {
                 }
             }
         }
+        check_child_of_cycles(&child_of)?;
         Ok(Self {
             entity_ids: ids.clone(),
             scans,
@@ -896,11 +1040,59 @@ impl LoadRefs {
     }
 }
 
+/// Rejects any cycle in the saved `ChildOf` parent links before the live world is mutated.
+///
+/// Iterative 3-color traversal (CLRS depth-first cycle detection on functional graphs): O(n) time,
+/// O(n) space, zero recursion.
+fn check_child_of_cycles(child_of: &[Option<usize>]) -> Result<(), SaveError> {
+    const NEW: u8 = 0;
+    const ON_PATH: u8 = 1;
+    const DONE: u8 = 2;
+    let count = child_of.len();
+    let mut state = vec![NEW; count];
+    let mut path = Vec::new();
+    for start in 0..count {
+        let mut cursor = start;
+        while state[cursor] == NEW {
+            state[cursor] = ON_PATH;
+            path.push(cursor);
+            match child_of[cursor] {
+                Some(parent) if parent < count => {
+                    if state[parent] == ON_PATH {
+                        return Err(SaveError::Corrupt(format!(
+                            "{SAVE_ENTITY_HIERARCHY_CYCLE}: saved entity {cursor} closes a ChildOf cycle through saved entity {parent}"
+                        )));
+                    }
+                    cursor = parent;
+                }
+                _ => break,
+            }
+        }
+        for index in path.drain(..) {
+            state[index] = DONE;
+        }
+    }
+    Ok(())
+}
+
+/// Extracts the parent `Entity` if `value` represents a [`ChildOf`] component.
+pub(crate) fn child_of_target(value: &mut dyn Reflect) -> Option<Entity> {
+    if value_type(value) != TypeId::of::<ChildOf>() {
+        return None;
+    }
+    let mut parent = None;
+    let _ = walk(value.as_partial_reflect_mut(), &mut |target, _| {
+        parent = Some(target);
+        Leaf::To(target)
+    });
+    parent
+}
+
 // ---------------------------------------------------------------------------
-// Format 1
+// Format 1 and Format 2
 // ---------------------------------------------------------------------------
 
-/// Format 1 payload layout: [`SaveFileRaw`] without `entity_ids`.
+/// Format 1 payload layout: [`SaveFileRaw`] without `entity_ids` or `next_runtime_id`.
 #[derive(Serialize, Deserialize)]
 struct SaveFileRawV1 {
     version: u32,
@@ -924,13 +1116,58 @@ struct SaveFileRawV1Ref<'a> {
     resources: &'a [SavedResource],
 }
 
+/// Format 2 payload layout: [`SaveFileRaw`] with `entity_ids` and without `next_runtime_id`.
+#[derive(Serialize, Deserialize)]
+struct SaveFileRawV2 {
+    version: u32,
+    game_version: String,
+    engine_version: String,
+    timestamp_secs: f64,
+    thumbnail: Option<Vec<u8>>,
+    entities: Vec<SavedEntity>,
+    resources: Vec<SavedResource>,
+    entity_ids: Vec<SaveEntityId>,
+}
+
+/// Borrowed format 2 layout, for writing.
+#[derive(Serialize)]
+struct SaveFileRawV2Ref<'a> {
+    version: u32,
+    game_version: &'a str,
+    engine_version: &'a str,
+    timestamp_secs: f64,
+    thumbnail: &'a Option<Vec<u8>>,
+    entities: &'a [SavedEntity],
+    resources: &'a [SavedResource],
+    entity_ids: &'a [SaveEntityId],
+}
+
 /// The first format whose payload carries `entity_ids`.
 pub(crate) const ENTITY_IDS_SINCE: u32 = 2;
 
-/// Decodes a payload written in format `version` (format 1 has no `entity_ids`).
+/// The first format whose payload carries `next_runtime_id` (stable runtime parent ids, ADR-16582).
+pub(crate) const RUNTIME_PARENT_IDS_SINCE: u32 = 3;
+
+/// Decodes a payload written in format `version` (format 1 lacks `entity_ids` and
+/// `next_runtime_id`; format 2 lacks `next_runtime_id`).
 pub(crate) fn decode_payload(version: u32, payload: &[u8]) -> Result<SaveFileRaw, postcard::Error> {
-    if version >= ENTITY_IDS_SINCE {
+    if version >= RUNTIME_PARENT_IDS_SINCE {
         return postcard::from_bytes(payload);
+    }
+    if version >= ENTITY_IDS_SINCE {
+        let old: SaveFileRawV2 = postcard::from_bytes(payload)?;
+        let next_runtime_id = inferred_next_runtime_id(&old.entity_ids);
+        return Ok(SaveFileRaw {
+            version: old.version,
+            game_version: old.game_version,
+            engine_version: old.engine_version,
+            timestamp_secs: old.timestamp_secs,
+            thumbnail: old.thumbnail,
+            entities: old.entities,
+            resources: old.resources,
+            entity_ids: old.entity_ids,
+            next_runtime_id,
+        });
     }
     let old: SaveFileRawV1 = postcard::from_bytes(payload)?;
     Ok(SaveFileRaw {
@@ -942,13 +1179,27 @@ pub(crate) fn decode_payload(version: u32, payload: &[u8]) -> Result<SaveFileRaw
         entities: old.entities,
         resources: old.resources,
         entity_ids: Vec::new(),
+        next_runtime_id: 0,
     })
 }
 
-/// Encodes `raw` in the layout of `raw.version` (format 1 drops `entity_ids`).
+/// Encodes `raw` in the layout of `raw.version` (format 1 drops `entity_ids` and
+/// `next_runtime_id`; format 2 drops `next_runtime_id`).
 pub(crate) fn encode_payload(raw: &SaveFileRaw) -> Result<Vec<u8>, postcard::Error> {
-    if raw.version >= ENTITY_IDS_SINCE {
+    if raw.version >= RUNTIME_PARENT_IDS_SINCE {
         return postcard::to_allocvec(raw);
+    }
+    if raw.version >= ENTITY_IDS_SINCE {
+        return postcard::to_allocvec(&SaveFileRawV2Ref {
+            version: raw.version,
+            game_version: &raw.game_version,
+            engine_version: &raw.engine_version,
+            timestamp_secs: raw.timestamp_secs,
+            thumbnail: &raw.thumbnail,
+            entities: &raw.entities,
+            resources: &raw.resources,
+            entity_ids: &raw.entity_ids,
+        });
     }
     postcard::to_allocvec(&SaveFileRawV1Ref {
         version: raw.version,
@@ -961,7 +1212,7 @@ pub(crate) fn encode_payload(raw: &SaveFileRaw) -> Result<Vec<u8>, postcard::Err
     })
 }
 
-/// The header fields every format shares (format 1's layout is a prefix of format 2's).
+/// The header fields every format shares (format 1's layout is a prefix of formats 2 and 3).
 pub(crate) fn decode_header_fields(payload: &[u8]) -> Option<(String, String, f64, bool)> {
     #[derive(Deserialize)]
     struct Prefix {
@@ -980,9 +1231,10 @@ pub(crate) fn decode_header_fields(payload: &[u8]) -> Option<(String, String, f6
     ))
 }
 
-/// Whether the engine handles the step from `version` to `version + 1` itself (format 1 → 2).
+/// Whether the engine handles the step from `version` to `version + 1` itself
+/// (format 1 → 2 entity id table, format 2 → 3 runtime id allocator high-water mark).
 pub(crate) fn engine_step(version: u32) -> bool {
-    version + 1 == ENTITY_IDS_SINCE
+    version + 1 == ENTITY_IDS_SINCE || version + 1 == RUNTIME_PARENT_IDS_SINCE
 }
 
 /// Converts the references of a payload with an empty id table: every non-placeholder `Entity`
@@ -1025,21 +1277,18 @@ pub(crate) fn convert_legacy_refs(raw: &mut SaveFileRaw, registry: &TypeRegistry
             target: "regia_framework",
             "save written before format {ENTITY_IDS_SINCE}: {converted} component(s) held entity references, now lost"
         );
-        raw.entity_ids = (0..raw.entities.len())
-            .map(|n| SaveEntityId::Runtime(u32::try_from(n).unwrap_or(u32::MAX)))
-            .chain(std::iter::once(SaveEntityId::Lost))
-            .collect();
+        raw.entity_ids = vec![SaveEntityId::Lost; raw.entities.len() + 1];
     }
 }
 
-/// Rewrites format 1 save-file bytes as format 2 with an empty id table (`regia upgrade-project`):
-/// the game converts the references on its next load, with its own types. Current bytes come back
+/// Upgrades format 1 and 2 saves to format 3. Format 1 keeps an empty id table for the game to
+/// convert references with its own types on load. Format 2 retains its id table. Current bytes come back
 /// unchanged.
 ///
 /// The layout follows the CRC-covered payload version (the payload's first field), as the loader
 /// does, never the header word, which is outside the CRC: a current payload under a damaged older
 /// header only gets its header word repaired, so its id table is kept. A payload that needs a
-/// migration step the game registers (any step but format 1 to 2) is refused and left for the
+/// migration step the game registers (a step before format 1) is refused and left for the
 /// game's own load, since the tool cannot run the game's migrations.
 ///
 /// # Errors

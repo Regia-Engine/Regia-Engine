@@ -381,6 +381,16 @@ impl AssetEdit {
 }
 
 impl EditorCommand for AssetEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::path(
+            crate::command::scope::CAMERA,
+            &self.asset,
+        )]
+    }
     fn touched(&self) -> Vec<crate::command::CommandTouch> {
         vec![crate::command::CommandTouch::asset(&self.document, None)]
     }
@@ -1442,6 +1452,17 @@ fn command_params(name: &str, state: &Session, mut params: Value) -> Value {
     params
 }
 
+/// The driver the live preview of asset `name` shows: the selected one when it runs that asset,
+/// else the first that does.
+fn live_driver_for(panel: &CameraPanel, name: &str) -> Option<Entity> {
+    let mut shown = panel.drivers.iter().filter(|driver| driver.asset == name);
+    shown
+        .clone()
+        .find(|driver| Some(driver.entity) == panel.selected_driver)
+        .or_else(|| shown.next())
+        .map(|driver| driver.entity)
+}
+
 pub(super) fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World) {
     let _span = tracing::debug_span!("camera_canvas").entered();
     let Some(name) = panel.selected_asset.clone() else {
@@ -1502,6 +1523,7 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World
     let mut pending = None;
     let mut preview_op = None;
     let mut legacy_op = None;
+    let mut step = None;
     let mut picked = panel
         .selected_node
         .as_ref()
@@ -1540,10 +1562,10 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World
             pending = Some(json!({"op":"reset_layout", "rig": state.rig}));
         }
         if ui.button(tr!("ed-camera-panel-canvas-undo", "Undo")).clicked() {
-            legacy_op = Some(json!({ "op": "undo" }));
+            step = Some(false);
         }
         if ui.button(tr!("ed-camera-panel-canvas-redo", "Redo")).clicked() {
-            legacy_op = Some(json!({ "op": "redo" }));
+            step = Some(true);
         }
         if ui.button(tr!("ed-camera-panel-canvas-save", "Save")).clicked() {
             let result = super::save_from_panel(panel, world, &name);
@@ -1663,7 +1685,7 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World
     }
     ui.horizontal_wrapped(|ui| {
         let label = ui.label(tr!("ed-camera-panel-canvas-parent", "Parent path (empty for root)"));
-        ui.text_edit_singleline(&mut state.parent_text).labelled_by(label.id);
+        ui.add(crate::controls::floor_text_line(ui, &mut state.parent_text)).labelled_by(label.id);
         let label = ui.label(tr!("ed-camera-panel-canvas-slot", "Insertion slot"));
         ui.add(egui::DragValue::new(&mut state.slot).range(0..=1_000_000)).labelled_by(label.id);
         if ui.add_enabled(picked.is_some(), egui::Button::new(tr!("ed-camera-panel-canvas-move-to-slot", "Move to slot"))).clicked() {
@@ -1919,7 +1941,7 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World
                 ui.selectable_value(&mut mode, true, tr!("ed-camera-panel-canvas-live-driver", "Live driver"));
             }).response.labelled_by(label.id);
         if mode != state.preview.live {
-            let entity = panel.selected_driver.or_else(|| panel.drivers.iter().find(|driver| driver.asset == name).map(|driver| driver.entity));
+            let entity = live_driver_for(panel, &name);
             preview_op = Some(json!({ "op":"mode", "value":if mode { "live_driver" } else { "preview" }, "entity":entity.map(Entity::to_bits) }));
         }
         for (op, label) in [
@@ -1981,6 +2003,14 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World
                 ))
             }
         }
+    }
+    if let Some(redo) = step {
+        let result = super::button_step(panel, world, &name, redo);
+        panel.last_call = Some(super::CallRecord::of(
+            "camera.canvas",
+            super::LiveSource::Edit,
+            result,
+        ));
     }
     if let Some(params) = legacy_op {
         let op = super::op_of(&params).map(str::to_owned);
@@ -2204,5 +2234,32 @@ mod tests {
                 .expect("reason")["reason"],
             "camera_canvas_bad_value"
         );
+    }
+
+    /// The live preview follows a driver of the asset on the page, not one of another asset.
+    #[test]
+    fn the_live_preview_picks_a_driver_of_the_shown_asset() {
+        let mut world = World::new();
+        let row = |world: &mut World, asset: &str| super::super::DriverRow {
+            entity: world.spawn_empty().id(),
+            name: asset.into(),
+            asset: asset.into(),
+            enabled: true,
+            bound: true,
+            primary: None,
+        };
+        let other = row(&mut world, "other");
+        let first = row(&mut world, "player");
+        let second = row(&mut world, "player");
+        let (other_id, first_id, second_id) = (other.entity, first.entity, second.entity);
+        let mut panel = CameraPanel {
+            drivers: vec![other, first, second],
+            selected_driver: Some(other_id),
+            ..CameraPanel::default()
+        };
+        assert_eq!(live_driver_for(&panel, "player"), Some(first_id));
+        panel.selected_driver = Some(second_id);
+        assert_eq!(live_driver_for(&panel, "player"), Some(second_id));
+        assert_eq!(live_driver_for(&panel, "nobody"), None);
     }
 }

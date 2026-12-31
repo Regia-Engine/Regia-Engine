@@ -590,3 +590,41 @@ fn fluid_flip_wgsl_passes_spirv_validation() {
     regia_render::validate_wgsl_modules(&[("fluid_flip.wgsl", include_str!("../src/fluid_flip.wgsl"))])
         .expect("fluid_flip.wgsl validates");
 }
+
+/// [`GpuFluid::substeps`] can be changed after the upload: a step still advances by the whole `dt`.
+/// A particle falling through empty space gains `gravity * dt` however the step is cut.
+#[test]
+fn a_changed_substep_count_keeps_the_step_length() {
+    let device = headless();
+    let mut params = FluidParams {
+        bounds_min: Vec3::ZERO,
+        bounds_max: Vec3::splat(4.0),
+        cell_size: 0.5,
+        dt: 1.0 / 60.0,
+        max_substeps: 4,
+        gravity: Vec3::new(0.0, -9.81, 0.0),
+        reseed: false,
+        separation: 0.0,
+        ..FluidParams::default()
+    };
+    params.whitewater.enabled = false;
+    let mut sim = FluidSim::new(params).expect("sim");
+    assert_eq!(sim.add_particles(&[(Vec3::splat(2.0), Vec3::ZERO)]), 1);
+    let speed_after = |substeps: u32, solids: bool| {
+        let mut gpu = GpuFluid::new(&device.device, &device.queue, &sim).expect("upload");
+        gpu.substeps = substeps;
+        if solids {
+            gpu.set_moving_solids(&[]).expect("solids");
+        }
+        gpu.step(1).expect("gpu step");
+        gpu.read_back().expect("read back").1[0].y
+    };
+    let whole = speed_after(4, false);
+    for (substeps, solids) in [(1, false), (2, true), (8, false)] {
+        let got = speed_after(substeps, solids);
+        assert!(
+            (got - whole).abs() < 0.02,
+            "{substeps} substeps: {got}, 4 substeps: {whole}"
+        );
+    }
+}

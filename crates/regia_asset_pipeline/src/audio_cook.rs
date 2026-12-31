@@ -725,7 +725,9 @@ pub fn write_loudness_table(
         if entry.importer != AUDIO_IMPORTER || !project_root.join(rel_path).is_file() {
             continue;
         }
-        match read_record(&cache_dir.join(&entry.cooked_rel)) {
+        match read_record(&regia_asset::cook_set::resolve(
+            &cache_dir.join(&entry.cooked_rel),
+        )) {
             Ok(record) => {
                 table.entries.insert(rel_path.clone(), record);
             }
@@ -733,7 +735,7 @@ pub fn write_loudness_table(
         }
     }
     let path = cache_dir.join(LOUDNESS_TABLE_FILE);
-    if table.entries.is_empty() && !path.is_file() {
+    if table.entries.is_empty() && !regia_asset::cook_set::is_file(&path) {
         return Ok((0, problems));
     }
     let text = table.to_ron_string().map_err(|e| e.to_string())?;
@@ -761,7 +763,7 @@ pub fn stage_loudness_table(
 ) -> Result<Option<std::path::PathBuf>, String> {
     let _span = tracing::debug_span!(target: "regia_asset_pipeline", "stage_loudness_table").entered();
     let cooked = regia_asset::cooked_cache_dir(project_root, platform).join(LOUDNESS_TABLE_FILE);
-    let bytes = match std::fs::read(&cooked) {
+    let bytes = match regia_asset::cook_set::read(&cooked) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("loudness_table_invalid: {}: {e}", cooked.display())),

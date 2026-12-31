@@ -1,7 +1,7 @@
 # Threaded job contract
 
 The existing [job API](jobs.md) is exercised by committed tests in
-`crates/regia_agent/src/jobs.rs`, under `jobs::tests::threaded`. The protocol thread
+`crates/regia_agent_core/src/jobs.rs`, under `jobs::tests::threaded`. The protocol thread
 owns the registry and its world; worker threads receive cloned `JobHandle`s.
 These tests add evidence for spec 23 § 4, with no new methods or job kinds.
 
@@ -86,8 +86,8 @@ Existing malformed-id coverage checks `job_id_invalid`; see [Jobs](jobs.md#reaso
 ## Run the checks
 
 ```sh
-cargo test -p regia_agent --lib jobs
-cargo test -p regia_agent --lib contract::tests
+cargo test -p regia_agent -p regia_agent_content -p regia_agent_core -p regia_agent_world --lib jobs
+cargo test -p regia_agent_content -p regia_agent_core --lib contract::tests
 cargo test -p regia_agent --lib gaps_tests
 ```
 

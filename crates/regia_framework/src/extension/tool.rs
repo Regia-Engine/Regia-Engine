@@ -118,7 +118,7 @@ fn pump(mut reader: impl Read + Send + 'static, tx: mpsc::Sender<Option<Chunk>>,
 /// system call; if that fails the direct child still dies in the caller.
 #[cfg(unix)]
 fn kill_group(child: &std::process::Child) {
-    let _ = Command::new("kill")
+    let _ = regia_core::program::command("kill")
         .args(["-KILL", "--", &format!("-{}", child.id())])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

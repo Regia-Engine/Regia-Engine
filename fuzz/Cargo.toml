@@ -16,6 +16,7 @@ blake3 = "1.8"
 libfuzzer-sys = "=0.4.13"
 postcard = { version = "1.1", features = ["use-std"] }
 regia_agent = { path = "../crates/regia_agent" }
+regia_alembic = { path = "../crates/regia_alembic" }
 regia_animation = { path = "../crates/regia_animation" }
 regia_app = { path = "../crates/regia_app" }
 regia_asset = { path = "../crates/regia_asset" }
@@ -25,6 +26,7 @@ regia_framework = { path = "../crates/regia_framework" }
 regia_scene = { path = "../crates/regia_scene" }
 regia_script_lua = { path = "../crates/regia_script_lua" }
 regia_update = { path = "../crates/regia_update", features = ["signing"] }
+serde_json = "1.0"
 
 # One binary, the target picked by name at run time (ADR-2723): one ASan build, not one link per target.
 [[bin]]
@@ -43,3 +45,14 @@ debug = "line-tables-only"
 incremental = false
 
 [workspace]
+
+# Its own build root, so the workspace's patch table does not apply: the same vendored crates here, so the fuzzer links what
+# the gate tests. `regia_render`'s build script stops a build without the first two (ADR-12561, ADR-14772); `xtask`'s
+# `the_fuzz_crate_patches_what_the_workspace_patches` compares the tables.
+[patch.crates-io]
+naga = { path = "../vendor/naga" }
+wgpu-hal = { path = "../vendor/wgpu-hal" }
+egui = { path = "../vendor/egui" }
+egui-wgpu = { path = "../vendor/egui-wgpu" }
+gilrs = { path = "../vendor/gilrs" }
+winit = { path = "../vendor/winit" }

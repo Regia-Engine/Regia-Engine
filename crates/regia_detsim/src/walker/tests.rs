@@ -729,3 +729,107 @@ fn zero_jump_buffer_fires_on_press_tick_without_double_firing() {
     }
     assert!(landed, "falling walker lands");
 }
+
+/// [`wrap_angle`]'s arithmetic with a pass count: one whole-turn reduction, then turn by turn. The
+/// bits every angle inside the limit must keep. `None` when the turn-by-turn part passes 8 turns.
+fn wrap_by_turns(a: f32) -> Option<f32> {
+    let mut a = a;
+    if a > PI || a <= -PI {
+        let turns = (a / (2.0 * PI)) as i64 as f32;
+        a -= turns * 2.0 * PI;
+    }
+    for _ in 0..8 {
+        if a > PI {
+            a -= 2.0 * PI;
+        } else if a <= -PI {
+            a += 2.0 * PI;
+        } else {
+            return Some(a);
+        }
+    }
+    None
+}
+
+/// Below the limit no angle changes a bit, and the result is in `(-π, π]`. Every power of two up
+/// to the limit is sampled, with the values next to each end.
+#[test]
+fn wrap_angle_keeps_its_bits_below_the_limit() {
+    let mut a = f32::MIN_POSITIVE;
+    let mut checked = 0_u32;
+    while a < WRAP_ANGLE_LIMIT {
+        for v in [a, a.next_down(), a.next_up(), -a, -a.next_down(), -a.next_up()] {
+            let wrapped = wrap_angle(v);
+            assert_eq!(Some(wrapped.to_bits()), wrap_by_turns(v).map(f32::to_bits), "{v}");
+            assert!(wrapped > -PI && wrapped <= PI, "{v} wraps to {wrapped}");
+            checked += 1;
+        }
+        // An odd stride, so the sampled mantissas differ from one power of two to the next.
+        a = f32::from_bits(a.to_bits() + 4_099);
+    }
+    assert!(checked > 1_000_000, "{checked}");
+    let last = WRAP_ANGLE_LIMIT.next_down();
+    assert_eq!(Some(wrap_angle(last)), wrap_by_turns(last));
+    assert_eq!(wrap_angle(PI).to_bits(), PI.to_bits());
+    assert_eq!(wrap_angle(-PI).to_bits(), PI.to_bits());
+    assert_eq!(wrap_angle(-0.0).to_bits(), (-0.0_f32).to_bits());
+}
+
+/// A finite yaw so large that one turn is below its ulp has no phase left: it reads 0 instead of
+/// looping without progress. Non-finite angles still come back as they are.
+#[test]
+fn wrap_angle_returns_for_a_huge_finite_angle() {
+    for a in [WRAP_ANGLE_LIMIT, 4.0e15, 1.0e20, f32::MAX] {
+        assert_eq!(wrap_angle(a), 0.0, "{a}");
+        assert_eq!(wrap_angle(-a), 0.0, "-{a}");
+    }
+    assert!(wrap_angle(f32::NAN).is_nan());
+    assert_eq!(wrap_angle(f32::NEG_INFINITY), f32::NEG_INFINITY);
+}
+
+/// The three ways a huge yaw reaches the tick (the look input, the turn towards movement and the
+/// recovery of a poisoned state) all finish the tick with a yaw in range.
+#[test]
+fn a_huge_finite_yaw_does_not_stall_the_tick() {
+    let mover = FlatMover::new(0.0);
+    let controller = WalkerParams {
+        facing: Facing::Controller,
+        ..WalkerParams::DEFAULT
+    };
+    let mut looking = WalkerState::standing(&controller, [0.0, 0.0]);
+    let look = WalkerInput {
+        yaw: 1.0e20,
+        ..WalkerInput::default()
+    };
+    step(&controller, &EARTH, &mover, &mut looking, &look, 1.0 / 60.0);
+    assert_eq!(looking.yaw, 0.0);
+
+    let p = WalkerParams::DEFAULT;
+    let right = WalkerInput {
+        move_x: 1.0,
+        ..WalkerInput::default()
+    };
+    let mut turning = WalkerState::standing(&p, [0.0, 0.0]);
+    turning.yaw = -1.0e20;
+    for _ in 0..60 {
+        step(&p, &EARTH, &mover, &mut turning, &right, 1.0 / 60.0);
+    }
+    assert!(
+        (turning.yaw + PI / 2.0).abs() < 1.0e-5,
+        "faces +X: {}",
+        turning.yaw
+    );
+
+    let mut poisoned = WalkerState::standing(&p, [0.0, 0.0]);
+    poisoned.yaw = 1.0e20;
+    poisoned.vel[0] = f32::NAN;
+    let report = step(
+        &p,
+        &EARTH,
+        &mover,
+        &mut poisoned,
+        &WalkerInput::default(),
+        1.0 / 60.0,
+    );
+    assert!(report.recovered);
+    assert_eq!(poisoned.yaw, 0.0);
+}

@@ -10,7 +10,11 @@ the trailer if you like), level flights for the aircraft, and rides for the bike
 [Vehicles: Vehicle Tuning panel](../../agents/vehicles.md#vehicle-tuning-panel-editor) and
 [Vehicle tuning: trailers, aircraft and tracks](../../agents/vehicle-tuning.md).
 
-Open it from the editor's tab list (**Vehicle Tuning**); it docks with the other tool tabs.
+The tab is in the group under the viewport in the default layout. If you closed it, open it with the **+**
+button on a tab group, **View ▸ Panels** or the command palette (Ctrl+Shift+P).
+
+This tab edits vehicle files and works with ordinary **▶ Play**. To change dials such as walk speed or camera
+distance in a game that runs as its own process, use [Live tuning](live-tuning.md).
 
 ## The car
 
@@ -80,20 +84,22 @@ method: `editor.vehicle_tuning_fly`.
 The **Bike (.bike.ron)** and **Hover hull (.hoverhull.ron)** sections work the same way (`asset: "bike"`,
 `asset: "hoverhull"`). The bike's fields are its wheelbase, gravity, the lean limit and lean rate, the
 upright speed and spring, the lean response and the wheel-contact reach. The hover hull's fields are its
-`params`: ride height, thrust and braking, drag, speed limits, yaw and roll rates and the cushion; the
-file's limits and flight mode are kept as written.
+`params`: ride height, thrust and braking, drag, speed limits, yaw and roll rates and the cushion. The
+form also edits the file's limits and flight mode (`air_time` or `clamped`).
 
-**Ride 1 s** rides the open bike or hull on the flat proving ground for 60 fixed steps with the held input
-beside it (the bike's steer and speed; the hull's throttle, strafe and steer). The first ride spawns it at
-rest; each later ride carries on from where the last stopped, so an edit you make between rides reaches the
-bike or hull that is already riding, without a respawn. **Respawn** starts it at rest again. The line under
-the buttons shows the step count and the lean and speed (bike) or speed, heading and altitude (hull). Agent
-method: `editor.vehicle_tuning_ride`.
+**Ride 1 s** rides the open bike or hull for 60 fixed steps with the held input beside it (the bike's
+steer and speed; the hull's throttle, strafe and steer). The hover row's **track** picker (flat, ramp,
+slope or bump strip) is the floor the next ride samples. A bike stays on the flat plane. The first ride
+spawns it at rest; each later ride carries on from where the last stopped, so an edit you make between
+rides reaches the bike or hull that is already riding, without a respawn. **Respawn** starts it at rest
+again and, for a hull, keeps the selected track. The line under the buttons shows the step count and the
+lean and speed (bike) or speed, heading and altitude (hull). The feel run measures the hull's params,
+limits and flight, so a slope limit or a clamped flight shows up in that preview. Agent method:
+`editor.vehicle_tuning_ride`.
 
 ## Limits
 
-- Trailers and aircraft have no **Apply** to a play session: try them on the proving ground or with **Fly**.
-- Bikes and hover hulls have no **Apply** either: try them with **Ride**. The hover form does not edit a
-  hull's limits or flight mode.
+- A bike ride stays on the flat plane. The track name does not give `bike_step` a floor height.
+- A bike **Apply** records the open document. It does not spawn a bike in the play world.
 
 The tab has no keyboard shortcuts of its own; every control takes focus with Tab.

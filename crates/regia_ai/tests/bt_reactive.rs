@@ -1030,3 +1030,53 @@ fn a_bridge_chain_deeper_than_the_cap_is_refused_and_one_that_fits_runs() {
     let (mut app, entity) = world(Blackboard::new());
     assert_eq!(tick(&mut app, entity, &mut tree), BtStatus::Success);
 }
+
+/// Bridges that fan out at every level stop at one total for the whole tree.
+#[test]
+fn bridges_that_fan_out_stop_at_a_total() {
+    const WIDTH: usize = 12;
+    let registry = registry();
+    let root = |target: &str| BehaviorTreeDef {
+        format_version: 2,
+        root: 0,
+        nodes: std::iter::once(DefNode {
+            name: "all".into(),
+            kind: DefKind::Sequence,
+            children: (1..=WIDTH).collect(),
+            ..DefNode::default()
+        })
+        .chain((0..WIDTH).map(|i| DefNode {
+            name: format!("b{i}"),
+            kind: DefKind::StateTree,
+            task: target.into(),
+            ..DefNode::default()
+        }))
+        .collect(),
+    };
+    let state = |task: &str| {
+        let tasks = vec![format!("\"{task}\""); WIDTH].join(", ");
+        format!("(format_version: 2, root: \"Root\", states: [(name: \"Root\", tasks: [{tasks}])])")
+    };
+    let inner = regia_ai::bt_edit::to_canonical_ron(&root("s3.statetree.ron")).expect("writes");
+    let files = files(&[
+        ("s1.statetree.ron", &state("bt:b2.bt.ron")),
+        ("b2.bt.ron", &inner),
+        ("s3.statetree.ron", &state("bt:b4.bt.ron")),
+        ("b4.bt.ron", &leaf_bt("reactive::Win")),
+    ]);
+    let loads = std::cell::Cell::new(0_usize);
+    let counted = |path: &str| {
+        loads.set(loads.get() + 1);
+        files.get(path).cloned()
+    };
+    match BehaviorTree::compile_with(&root("s1.statetree.ron"), &registry, &counted) {
+        Err(BtCompileError::BadStateTree { detail, .. }) => {
+            assert!(detail.contains("bridge_limit"), "{detail}");
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("compiled {} bridges", loads.get()),
+    }
+    assert!(loads.get() <= 1024, "{} files read", loads.get());
+    // The count starts again with the next tree.
+    assert!(BehaviorTree::compile_with(&root("s3.statetree.ron"), &registry, &counted).is_ok());
+}

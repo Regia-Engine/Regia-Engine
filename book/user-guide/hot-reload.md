@@ -7,7 +7,9 @@ state survives. It is the core of the Regia Engine iteration loop.
 
 The game is a dylib (`regia_dylib`), linked once and swapped per reload. Because Rust dylibs
 cannot be safely unloaded (TLS destructors), each reload copies the game dylib to a **unique
-filename** and never unloads the old one. The editor snapshots the reflected world state before the
+filename** and never unloads the old one. The engine itself is a second shared library, and the
+third-party platform crates (GPU, window, fonts, audio, gamepads) a third, `regia_dylib_platform`; both
+stay loaded across reloads and sit in the same directory. The editor snapshots the reflected world state before the
 swap and restores it after (`docs/specs/20-hot-reload.md`).
 
 ## Making a game reloadable
@@ -82,7 +84,8 @@ rebuilt on every reload: the editor saves each script slot's reflected fields, d
 instance, builds the script again from the new code and puts the fields back, so the next tick
 runs your edited `update` with the state it had. `start` does not run again. If you delete or stop
 registering a script type, its slots are removed and the log says how many. A script whose
-`ReflectScript` you implement by hand (without the derive) comes back with default fields.
+`ReflectScript` you implement by hand keeps its reflected fields, the same as `#[derive(Script)]`,
+unless you override `reflect_script` and `reflect_script_mut` to return `None`.
 
 ## Running
 
@@ -112,7 +115,7 @@ state survives, a small edit is back in under a second. Play-in-editor runs the 
   links `regia_dylib`, and keep its handle in an engine-owned resource
   (`docs/specs/25-sim-bridge.md` § 3). Editing that simulation means restarting the editor.
 - Changing **engine** code means restarting the editor: rebuild the editor and the game together.
-  The editor fingerprints the engine dylib when it starts and refuses every reload once that dylib
+  The editor fingerprints both engine dylibs when it starts and refuses every reload once either
   was relinked ("engine changed — restart the editor"), whether the game build or another cargo run
   on the same target directory relinked it.
 

@@ -3,7 +3,6 @@
 //! Known answers: SHA-256 and SHA-1 of the empty string and of `abc`; FNV-1a 64 of the empty
 //! string is the offset basis.
 
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -96,7 +95,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 ///
 /// `io_error` when the file cannot be read.
 pub fn sha256_file(path: &Path) -> Result<[u8; 32], ChunkError> {
-    let mut file = File::open(path).map_err(|err| ChunkError::io(path, &err))?;
+    let mut file = regia_core::regular_file::open(path).map_err(|err| ChunkError::io(path, &err))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -107,6 +106,52 @@ pub fn sha256_file(path: &Path) -> Result<[u8; 32], ChunkError> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finish())
+}
+
+/// The checksum of a release file: lowercase hex of its SHA-256.
+///
+/// The manifest writer, `regia release verify`, the manifest signature and the release evidence all call this
+/// function, so a digest in one is comparable with a digest in another.
+///
+/// # Errors
+///
+/// `io_error` when the file cannot be read.
+pub fn release_checksum(path: &Path) -> Result<String, ChunkError> {
+    let digest = sha256_file(path)?;
+    #[cfg(test)]
+    let digest = salted(digest);
+    Ok(hex_encode(&digest))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SALT: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores [`release_checksum`] when dropped.
+#[cfg(test)]
+pub(crate) struct SaltGuard;
+
+#[cfg(test)]
+impl Drop for SaltGuard {
+    fn drop(&mut self) {
+        SALT.with_borrow_mut(|salt| *salt = None);
+    }
+}
+
+/// Changes what [`release_checksum`] returns on this thread, so a test can show who calls it.
+#[cfg(test)]
+pub(crate) fn checksum_salt(salt: &'static str) -> SaltGuard {
+    SALT.with_borrow_mut(|slot| *slot = Some(salt));
+    SaltGuard
+}
+
+#[cfg(test)]
+fn salted(digest: [u8; 32]) -> [u8; 32] {
+    SALT.with_borrow(|salt| match salt {
+        Some(salt) => sha256(&[salt.as_bytes(), &digest[..]].concat()),
+        None => digest,
+    })
 }
 
 /// SHA-1 of `data`.
@@ -172,7 +217,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
     filled: usize,
@@ -180,7 +225,7 @@ struct Sha256 {
 }
 
 impl Sha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09_e667,
@@ -198,7 +243,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             let space = 64 - self.filled;
             let take = space.min(data.len());
@@ -213,7 +258,7 @@ impl Sha256 {
         }
     }
 
-    fn finish(mut self) -> [u8; 32] {
+    pub(crate) fn finish(mut self) -> [u8; 32] {
         let bits = self.bytes.wrapping_mul(8);
         self.update(&[0x80]);
         if self.filled > 56 {

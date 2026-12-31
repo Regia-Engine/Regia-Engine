@@ -7,7 +7,7 @@ The editor (`regia-editor`) is a docking UI over the engine's own ECS: a **Viewp
 $ regia-editor --project my_game
 ```
 
-Without `--project` it shows the project browser (recent projects, Blank, Open folder). With
+Without `--project` it shows the Projects screen (recent projects, New project, Import, Scan folder). With
 `--project`, it opens the startup level from `Regia.toml`.
 
 ## The edit world
@@ -16,7 +16,7 @@ The editor keeps an **edit world** (a minimal `App` with the agent protocol serv
 resources). Every panel edit is a command on a shared **undo stack** (Ctrl+Z undoes, Ctrl+Shift+Z
 or Ctrl+Y redoes; Cmd on macOS; one gizmo drag or slider scrub is one step); Play runs a **copy** of the
 world (play-in-editor), so play never writes your edit. Autosave writes
-`.regia/autosave/<stem>.level.ron` (`<stem>~<8 hex digits>.level.ron` when another level shares the stem) every five minutes while a level is dirty, and offers Restore
+`.regia/autosave/<stem>.level.ron` (`<stem>~<8 hex digits>.level.ron` when another level shares the stem) every five minutes (a preference; 0 turns it off) while a level is dirty, and offers Restore
 on the next launch.
 
 ## Panels
@@ -210,7 +210,7 @@ keeps it as a normal tab. Ctrl+Shift+Space toggles the content drawer outside pl
 (rebind it in the command palette with F2).
 
 The Output Log ends with a console line: type a command id (`edit.undo`), an agent method with JSON
-parameters (`editor.focus {"entity": 12}`) or a console variable the project registered. Tab completes
+parameters (`editor.focus {"entities": [12]}`) or a console variable the project registered. Tab completes
 names and shows a method's parameters, Up and Down walk the history (kept per project), and the result
 is printed in the log. The main toolbar's **Quick settings** gathers snapping and its steps, the realtime
 viewport, the main viewport's show flags and preview sun, and autosave. Agents use the same features

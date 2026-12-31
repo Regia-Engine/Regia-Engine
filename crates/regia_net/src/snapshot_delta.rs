@@ -31,14 +31,37 @@
 //! ```text
 //! packet  := magic u8 | version u8 | total_len u32le | crc32 u32le | body
 //! body    := schema_hash u32 | flags u8 | seq varint | tick varint
-//!            | baseline varint (0 = full snapshot) | count varint | record*
+//!            | baseline varint (0 = full snapshot) | merged? | count varint | record*
+//! merged  := (only with flag bit 2) n varint | (seq - merged seq) varint * n
 //! record  := kind u2 | id varint | payload
 //! kind    := 0 add | 1 update | 2 remove
 //! add     := every field, in schema order
 //! update  := change mask (one bit per field) | the changed fields, in schema order
 //! remove  := (nothing)
-//! flags   := bit 0 full snapshot, bit 1 complete (nothing omitted for budget)
+//! flags   := bit 0 full snapshot, bit 1 complete (nothing omitted for budget),
+//!            bit 2 merged baseline (ADR-16291)
 //! ```
+//!
+//! A deflated packet (version 3, ADR-16369) carries a version 2 packet's body compressed with raw
+//! deflate (RFC 1951), for a joining client's full state:
+//!
+//! ```text
+//! deflated := magic u8 | 3 u8 | total_len u32le | crc32 u32le | inflated_len u32le
+//!             | body_crc32 u32le | deflate(body)
+//! ```
+//!
+//! The outer CRC covers everything after it; `body_crc32` is the version 2 header's CRC of the
+//! inflated body. The decoder inflates at most `inflated_len` bytes (never above
+//! [`MAX_INFLATED_BODY_BYTES`]), refuses a stream that ends short or would grow past it, checks
+//! `body_crc32`, then decodes the body exactly as a version 2 packet's: the applied state is the
+//! same bytes. [`deflate_packet`] writes one; a decoder older than version 3 refuses it with
+//! [`SnapshotError::UnsupportedVersion`].
+//!
+//! A merged baseline is the named baseline with the records of up to [`MAX_MERGED_BASELINES`]
+//! more stored packets applied on top, in the order listed. A sender that splits one send into
+//! several packets against the same baseline ([`SnapshotEncoder::encode_sibling`]) names the
+//! packets the receiver applied, so the next send deltas against all of them. A decoder that
+//! predates the flag refuses it as reserved bits; packets without it are unchanged.
 //!
 //! The body is bit-packed with [`crate::bits::BitWriter`] (least-significant bit first). The
 //! outer header is byte-aligned: `total_len` makes every truncation a length mismatch and the
@@ -72,8 +95,19 @@ pub const PACKET_MAGIC: u8 = 0xd1;
 /// packet may carry `remove` records, naming entities the sender removed since the receiver's
 /// acknowledgment; version 1 refused them.
 pub const PACKET_VERSION: u8 = 2;
+/// The version of a deflated packet ([`deflate_packet`], ADR-16369): a [`PACKET_VERSION`]
+/// packet's body in raw deflate. The encoder itself writes only [`PACKET_VERSION`]; the decoder
+/// reads both.
+pub const DEFLATED_PACKET_VERSION: u8 = 3;
 /// Bytes of the byte-aligned outer header (`magic | version | total_len | crc32`).
 pub const OUTER_HEADER_BYTES: usize = 10;
+/// Bytes of a deflated packet's header: the outer header plus `inflated_len` and `body_crc32`.
+pub const DEFLATED_HEADER_BYTES: usize = OUTER_HEADER_BYTES + 8;
+/// Largest body a deflated packet may inflate to (1 MiB). A packet naming more is refused before
+/// anything is inflated; a stream that would grow past its `inflated_len` stops there.
+pub const MAX_INFLATED_BODY_BYTES: usize = 1 << 20;
+/// The highest deflate level [`deflate_packet`] takes (miniz levels 0..=10; 0 stores).
+pub const MAX_DEFLATE_LEVEL: u8 = 10;
 /// Most fields one [`SnapshotSchema`] may declare.
 pub const MAX_FIELDS: usize = 128;
 /// Most entities one [`WorldSnapshot`] (and one packet) may carry.
@@ -89,8 +123,12 @@ const RECORD_ADD: u64 = 0;
 const RECORD_UPDATE: u64 = 1;
 const RECORD_REMOVE: u64 = 2;
 
-const FLAG_FULL: u64 = 0b01;
-const FLAG_COMPLETE: u64 = 0b10;
+const FLAG_FULL: u64 = 0b001;
+const FLAG_COMPLETE: u64 = 0b010;
+const FLAG_MERGED: u64 = 0b100;
+
+/// Most stored packets one merged baseline may apply on top of its named baseline (ADR-16291).
+pub const MAX_MERGED_BASELINES: usize = 16;
 
 /// A snapshot packet sequence number. Assigned by [`SnapshotEncoder`], starting at 1 and
 /// increasing by one per encoded packet (`Seq(0)` is never assigned; on the wire 0 means
@@ -451,6 +489,90 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// A [`PACKET_VERSION`] packet rewritten as a [`DEFLATED_PACKET_VERSION`] packet (see the module
+/// docs), its body in raw deflate at `level` (clamped to [`MAX_DEFLATE_LEVEL`]). `None` when
+/// `level` is 0, `packet` is not a well-formed version 2 packet, its body is larger than
+/// [`MAX_INFLATED_BODY_BYTES`], or the deflated packet would not be smaller: the caller then
+/// sends `packet` as it is. Transport only: a decoder applies the same body either way.
+pub fn deflate_packet(packet: &[u8], level: u8) -> Option<Vec<u8>> {
+    if level == 0
+        || packet.len() < OUTER_HEADER_BYTES
+        || packet.first() != Some(&PACKET_MAGIC)
+        || packet.get(1) != Some(&PACKET_VERSION)
+        || header_u32(packet, 2) as usize != packet.len()
+    {
+        return None;
+    }
+    let body = packet.get(OUTER_HEADER_BYTES..)?;
+    if body.len() > MAX_INFLATED_BODY_BYTES {
+        return None;
+    }
+    let _span = tracing::trace_span!("regia_net::snapshot_deflate", bytes = packet.len()).entered();
+    let deflated = miniz_oxide::deflate::compress_to_vec(body, level.min(MAX_DEFLATE_LEVEL));
+    let total_len = DEFLATED_HEADER_BYTES + deflated.len();
+    if total_len >= packet.len() {
+        return None;
+    }
+    let total_prefix = u32::try_from(total_len).ok()?;
+    let inflated_len = u32::try_from(body.len()).ok()?;
+    let mut out = Vec::with_capacity(total_len);
+    out.push(PACKET_MAGIC);
+    out.push(DEFLATED_PACKET_VERSION);
+    out.extend_from_slice(&total_prefix.to_le_bytes());
+    // The outer CRC slot, written once the rest is in place.
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&inflated_len.to_le_bytes());
+    out.extend_from_slice(&header_u32(packet, 6).to_le_bytes());
+    out.extend_from_slice(&deflated);
+    let crc = crc32_ieee(out.get(OUTER_HEADER_BYTES..).unwrap_or(&[]));
+    if let Some(slot) = out.get_mut(6..OUTER_HEADER_BYTES) {
+        slot.copy_from_slice(&crc.to_le_bytes());
+    }
+    Some(out)
+}
+
+/// The body of a deflated packet whose outer header (magic, version, length) already checked:
+/// the outer CRC, the bounded inflate to exactly `inflated_len` bytes and the body CRC.
+pub(crate) fn inflate_body(packet: &[u8]) -> Result<Vec<u8>, SnapshotError> {
+    if packet.len() < DEFLATED_HEADER_BYTES {
+        return Err(SnapshotError::TooShort {
+            len: packet.len(),
+            minimum: DEFLATED_HEADER_BYTES,
+        });
+    }
+    let expected_crc = header_u32(packet, 6);
+    let computed_crc = crc32_ieee(packet.get(OUTER_HEADER_BYTES..).unwrap_or(&[]));
+    if computed_crc != expected_crc {
+        return Err(SnapshotError::CrcMismatch {
+            expected: expected_crc,
+            computed: computed_crc,
+        });
+    }
+    let inflated_len = header_u32(packet, OUTER_HEADER_BYTES) as usize;
+    if inflated_len > MAX_INFLATED_BODY_BYTES {
+        return Err(SnapshotError::InvalidHeader("inflated length above the limit"));
+    }
+    let body_crc = header_u32(packet, OUTER_HEADER_BYTES + 4);
+    let stream = packet.get(DEFLATED_HEADER_BYTES..).unwrap_or(&[]);
+    // The limit stops a stream that would inflate past its declared length (a decompression
+    // bomb) after `inflated_len` bytes, not after it is all in memory.
+    let body = miniz_oxide::inflate::decompress_to_vec_with_limit(stream, inflated_len)
+        .map_err(|_| SnapshotError::InvalidHeader("deflated body does not inflate to its length"))?;
+    if body.len() != inflated_len {
+        return Err(SnapshotError::InvalidHeader(
+            "deflated body does not inflate to its length",
+        ));
+    }
+    let computed = crc32_ieee(&body);
+    if computed != body_crc {
+        return Err(SnapshotError::CrcMismatch {
+            expected: body_crc,
+            computed,
+        });
+    }
+    Ok(body)
+}
+
 /// The field layout every snapshot in one codec session follows: an ordered list of named
 /// fields. Both peers must build the identical schema; the [`SnapshotSchema::layout_hash`]
 /// travels in every packet so a mismatch is an error, not silent corruption.
@@ -577,17 +699,183 @@ impl SnapshotSchema {
     /// whole world instead of allocating per entity (spec 120 § 8.1, R1). On error `out` may hold
     /// a partial entity; callers clear it.
     fn entity_keys_into(&self, entity: &EntitySnapshot, out: &mut Vec<WireKey>) -> Result<(), SnapshotError> {
-        if entity.fields.len() != self.fields.len() {
+        self.keys_into(entity.id, &entity.fields, out)
+    }
+
+    /// [`SnapshotSchema::entity_keys_into`] for an entity given as its id and field values.
+    fn keys_into(
+        &self,
+        id: NetId,
+        fields: &[FieldValue],
+        out: &mut Vec<WireKey>,
+    ) -> Result<(), SnapshotError> {
+        if fields.len() != self.fields.len() {
             return Err(SnapshotError::FieldCountMismatch {
-                entity: entity.id,
+                entity: id,
                 expected: self.fields.len(),
-                got: entity.fields.len(),
+                got: fields.len(),
             });
         }
-        for (index, (def, value)) in self.fields.iter().zip(entity.fields.iter()).enumerate() {
+        for (index, (def, value)) in self.fields.iter().zip(fields.iter()).enumerate() {
             out.push(key_of(&def.kind, index, value)?);
         }
         Ok(())
+    }
+}
+
+/// Entity wire keys quantized once and read by many encoders (spec 120 § 8.6): row `r` holds one
+/// entity's keys, `field_count` of them. A server that sends the same entity states to many
+/// clients quantizes each state once per send instead of once per client; the table is read-only
+/// while the encoders run, so they may run on several threads.
+#[derive(Debug, Default)]
+pub(crate) struct SharedKeys {
+    fields: usize,
+    keys: Vec<WireKey>,
+    /// Per row: why the row's record does not fit the schema (its keys are then placeholders).
+    errors: Vec<Option<SnapshotError>>,
+}
+
+impl SharedKeys {
+    /// Quantizes `values` (the state of entity `id`) into row `row`, growing the table as needed.
+    /// A record that does not fit the schema is stored as that error; an encode naming the row
+    /// returns it.
+    pub(crate) fn set(&mut self, schema: &SnapshotSchema, row: usize, id: NetId, values: &[FieldValue]) {
+        let fields = schema.field_count();
+        if self.fields != fields {
+            self.fields = fields;
+            self.keys.clear();
+            self.errors.clear();
+        }
+        if self.errors.len() <= row {
+            self.errors.resize(row + 1, None);
+            self.keys.resize((row + 1) * fields, WireKey::U(0));
+        }
+        let at = row * fields;
+        // Quantize at the end of the buffer, then move the keys into the row.
+        let end = self.keys.len();
+        let result = schema.keys_into(id, values, &mut self.keys);
+        let error = match result {
+            Ok(()) => {
+                self.keys.copy_within(end..end + fields, at);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        self.keys.truncate(end);
+        if let Some(slot) = self.errors.get_mut(row) {
+            *slot = error;
+        }
+    }
+
+    /// Row `row`'s keys, or why it has none (an error stored by [`SharedKeys::set`], or a row
+    /// never set: a field count mismatch naming `id`).
+    fn row(&self, row: usize, id: NetId) -> Result<&[WireKey], SnapshotError> {
+        match self.errors.get(row) {
+            Some(None) => Ok(self
+                .keys
+                .get(row * self.fields..(row + 1) * self.fields)
+                .unwrap_or(&[])),
+            Some(Some(error)) => Err(error.clone()),
+            None => Err(SnapshotError::FieldCountMismatch {
+                entity: id,
+                expected: self.fields,
+                got: 0,
+            }),
+        }
+    }
+}
+
+/// One entity of a [`SnapshotEncoder::encode_keyed`] world: its id, its packing priority and the
+/// [`SharedKeys`] row holding its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct KeyedEntity {
+    pub(crate) id: NetId,
+    pub(crate) priority: u32,
+    pub(crate) row: u32,
+}
+
+/// Checks a keyed world the way an encode of it would, in the same order: the entity count, then
+/// each entity's row in input order. `Ok` means [`SnapshotEncoder::encode_keyed`] fails only for
+/// a duplicate id or the budget.
+pub(crate) fn check_keyed(entities: &[KeyedEntity], table: &SharedKeys) -> Result<(), SnapshotError> {
+    check_keyed_rows(entities.len(), entities.iter().map(|e| (e.row, e.id)), table)
+}
+
+/// [`check_keyed`] for a world of `count` entities given as `(row, id)` in input order.
+pub(crate) fn check_keyed_rows(
+    count: usize,
+    rows: impl IntoIterator<Item = (u32, NetId)>,
+    table: &SharedKeys,
+) -> Result<(), SnapshotError> {
+    if count > MAX_ENTITIES {
+        return Err(SnapshotError::TooManyEntities {
+            count,
+            max: MAX_ENTITIES,
+        });
+    }
+    for (row, id) in rows {
+        table.row(row as usize, id)?;
+    }
+    Ok(())
+}
+
+/// What the encode core reads of a world: per entity (by input index) its id, priority and keys.
+trait EncodeInput {
+    fn len(&self) -> usize;
+    fn id(&self, index: usize) -> NetId;
+    fn priority(&self, index: usize) -> u32;
+    fn keys(&self, index: usize) -> &[WireKey];
+}
+
+/// A [`WorldSnapshot`] with its keys quantized in input order.
+struct WorldInput<'a> {
+    world: &'a WorldSnapshot,
+    keys: &'a [WireKey],
+    fields: usize,
+}
+
+impl EncodeInput for WorldInput<'_> {
+    fn len(&self) -> usize {
+        self.world.entities.len()
+    }
+    fn id(&self, index: usize) -> NetId {
+        self.world.entities.get(index).map_or(NetId(u32::MAX), |e| e.id)
+    }
+    fn priority(&self, index: usize) -> u32 {
+        self.world.entities.get(index).map_or(0, |e| e.priority)
+    }
+    fn keys(&self, index: usize) -> &[WireKey] {
+        self.keys
+            .get(index * self.fields..(index + 1) * self.fields)
+            .unwrap_or(&[])
+    }
+}
+
+/// The world of a [`SnapshotEncoder::encode_keyed`] call: keyed entities and the shared key table
+/// their rows point into. The encode checks the rows ([`check_keyed`]) before reading them.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyedInput<'a> {
+    /// The entities, in any order.
+    pub(crate) entities: &'a [KeyedEntity],
+    /// The shared key table the entities' rows index.
+    pub(crate) table: &'a SharedKeys,
+}
+
+impl EncodeInput for KeyedInput<'_> {
+    fn len(&self) -> usize {
+        self.entities.len()
+    }
+    fn id(&self, index: usize) -> NetId {
+        self.entities.get(index).map_or(NetId(u32::MAX), |e| e.id)
+    }
+    fn priority(&self, index: usize) -> u32 {
+        self.entities.get(index).map_or(0, |e| e.priority)
+    }
+    fn keys(&self, index: usize) -> &[WireKey] {
+        self.entities
+            .get(index)
+            .and_then(|e| self.table.row(e.row as usize, e.id).ok())
+            .unwrap_or(&[])
     }
 }
 
@@ -1108,6 +1396,20 @@ pub struct RecordSelection<'a> {
     pub force: &'a [NetId],
 }
 
+/// Packets of one send that share a baseline (ADR-16291): what
+/// [`SnapshotEncoder::encode_sibling`] merges into the acknowledged baseline and what it holds back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiblingPlan<'a> {
+    /// Stored packets whose records are applied on top of the acknowledged baseline, in this
+    /// order: the packets of the baseline's send that the receiver also applied. Sequences the
+    /// encoder no longer holds, the baseline itself and repeats are skipped; at most
+    /// [`MAX_MERGED_BASELINES`] are used.
+    pub merge: &'a [Seq],
+    /// Entities that get no record at all (no add, update or remove): those an earlier packet of
+    /// the same send carries. A withheld record makes the packet incomplete.
+    pub withhold: &'a [NetId],
+}
+
 /// What one encode produced, beyond the packet bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodeReport {
@@ -1131,42 +1433,128 @@ pub struct EncodeReport {
     pub bytes: usize,
 }
 
-/// One record waiting to be packed: its finished bits plus its packing metadata.
+/// Which record the encoder built. A forced refresh is an update on the wire (the narrowest field
+/// re-sent); the tag only tells a byte profile that the baseline already matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotRecordKind {
+    /// A spawn: every field is present, and there is no change mask.
+    Add,
+    /// A delta: a change mask, then the fields that differ from the baseline.
+    Update,
+    /// A despawn: the kind tag and the id, and no fields.
+    Remove,
+    /// An update written because the caller forced a record of an unchanged entity.
+    Forced,
+}
+
+impl SnapshotRecordKind {
+    /// The lowercase name a profile reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Update => "update",
+            Self::Remove => "remove",
+            Self::Forced => "forced",
+        }
+    }
+}
+
+/// One included record's bit account. The bits are what the writer stored, before the packet's
+/// byte padding. They are not on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChargedSnapshotRecord {
+    /// The entity.
+    pub id: NetId,
+    /// Add, update, remove, or a forced refresh.
+    pub kind: SnapshotRecordKind,
+    /// Kind tag and id, measured before the first field bit. Adds have no change mask, so this is
+    /// only the tag and the id.
+    pub header_bits: u32,
+    /// The record's bit length (`header_bits` plus every field slot).
+    pub total_bits: u32,
+}
+
+/// Where [`SnapshotEncoder::encode_selecting_profiled`] adds the bit account of the records that
+/// fit the budget. The caller owns the buffers and clears what it wants cleared. Filling the sink
+/// does not change the packet: the same writes run either way.
+#[derive(Debug)]
+pub struct EncodeBitSink<'a> {
+    /// One slot per schema field, added into. Value bits plus that field's change bit.
+    pub field_bits: &'a mut [u64],
+    /// One slot per schema field, added into: included records that charged the field any bits.
+    pub field_records: &'a mut [u64],
+    /// Kind tag and id bits of the included records, added into. Measured before the field bits,
+    /// not as a remainder, so a missed field fails `field bits + header bits == record bits`.
+    pub record_header_bits: &'a mut u64,
+    /// Sum of the included records' writer lengths. The pre-entropy bit count of the records.
+    pub included_record_bits: &'a mut u64,
+    /// One entry per included record. The caller clears it.
+    pub records: &'a mut Vec<ChargedSnapshotRecord>,
+}
+
+/// One record waiting to be packed: its size and packing metadata. The bits are written only if
+/// the record fits the budget ([`write_record`]), so a record the budget omits costs its size
+/// computation and nothing more.
 #[derive(Debug)]
 struct PendingRecord {
     id: NetId,
     priority: u32,
-    /// Whether the record removes the entity (otherwise it adds or updates it, leaving the client
-    /// holding the entity's current keys).
-    remove: bool,
-    /// The entity's index in the encoded world (unused for a remove): where its keys sit in the
-    /// encoder's key buffer.
+    kind: SnapshotRecordKind,
+    /// The entity's index in the encoded world (unused for a remove): where its keys sit.
     index: usize,
     /// Whether the record fit the budget.
     included: bool,
-    writer: BitWriter,
+    /// The record's size on the wire, in bits.
+    bits: usize,
 }
 
 impl PendingRecord {
     fn bits(&self) -> usize {
-        self.writer.bit_len()
+        self.bits
+    }
+
+    /// Whether the record removes the entity (otherwise it adds or updates it, leaving the client
+    /// holding the entity's current keys).
+    fn is_remove(&self) -> bool {
+        self.kind == SnapshotRecordKind::Remove
     }
 }
 
-/// A record writer sized for the schema's widest record, so building a record allocates once
-/// (spec 120 § 8.1: encode allocations follow the records sent, not the world).
-fn record_writer(schema: &SnapshotSchema) -> BitWriter {
-    // kind (2) + id varint (up to 40) + one mask bit and the widest value per field.
-    let bits: u32 = 42
-        + schema
-            .fields
-            .iter()
-            .map(|def| 1 + def.kind.wire_bits().unwrap_or(40))
-            .sum::<u32>();
-    BitWriter::with_capacity(bits.div_ceil(8) as usize)
+/// Bits [`write_key`] writes for `key` under `kind`.
+fn key_bits(kind: &FieldKind, key: WireKey) -> usize {
+    let width = |bits: u32, low: u32| bits.clamp(low, 32) as usize;
+    match kind {
+        FieldKind::Bool => 1,
+        FieldKind::U8 => 8,
+        FieldKind::U16 => 16,
+        FieldKind::U32 => 32,
+        FieldKind::I32 => {
+            let value = key.as_i64();
+            varint_bits(((value << 1) ^ (value >> 63)) as u64)
+        }
+        FieldKind::Float { bits, .. } => width(*bits, 1),
+        FieldKind::Vec3Quantised { bits, .. } => 3 * width(*bits, 1),
+        FieldKind::QuatSmallestThree { bits } => 2 + 3 * width(*bits, 2),
+        FieldKind::Enum { variants } => enum_bits(*variants) as usize,
+    }
 }
 
-/// Builds an `add` record carrying every field.
+/// The record header: its kind (2 bits) and the entity id.
+fn record_header_bits(id: NetId) -> usize {
+    2 + varint_bits(u64::from(id.0))
+}
+
+/// The schema field a forced update re-sends: the narrowest on the wire (the first of equals).
+fn narrowest_field(schema: &SnapshotSchema) -> usize {
+    schema
+        .fields
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, def)| def.kind.wire_bits().unwrap_or(u32::MAX))
+        .map_or(0, |(at, _)| at)
+}
+
+/// An `add` record carrying every field.
 fn add_record(
     schema: &SnapshotSchema,
     id: NetId,
@@ -1174,24 +1562,24 @@ fn add_record(
     index: usize,
     keys: &[WireKey],
 ) -> PendingRecord {
-    let mut writer = record_writer(schema);
-    writer.write_bits(RECORD_ADD, 2);
-    writer.write_varint(u64::from(id.0));
-    for (def, key) in schema.fields.iter().zip(keys.iter()) {
-        write_key(&def.kind, *key, &mut writer);
-    }
+    let fields: usize = schema
+        .fields
+        .iter()
+        .zip(keys.iter())
+        .map(|(def, key)| key_bits(&def.kind, *key))
+        .sum();
     PendingRecord {
         id,
         priority,
-        remove: false,
+        kind: SnapshotRecordKind::Add,
         index,
         included: false,
-        writer,
+        bits: record_header_bits(id) + fields,
     }
 }
 
-/// Builds an `update` record: a change mask then the changed fields. `None` when nothing
-/// changed at the wire level.
+/// An `update` record: a change mask then the changed fields. `None` when nothing changed at the
+/// wire level.
 fn update_record(
     schema: &SnapshotSchema,
     id: NetId,
@@ -1203,76 +1591,192 @@ fn update_record(
     if baseline == current {
         return None;
     }
-    let mut writer = record_writer(schema);
-    writer.write_bits(RECORD_UPDATE, 2);
-    writer.write_varint(u64::from(id.0));
-    for (base, cur) in baseline.iter().zip(current.iter()) {
-        writer.write_bool(base != cur);
-    }
-    for (def, (base, cur)) in schema.fields.iter().zip(baseline.iter().zip(current.iter())) {
-        if base != cur {
-            write_key(&def.kind, *cur, &mut writer);
-        }
-    }
+    let mask = baseline.len().min(current.len());
+    let changed: usize = schema
+        .fields
+        .iter()
+        .zip(baseline.iter().zip(current.iter()))
+        .filter(|(_, (base, cur))| base != cur)
+        .map(|(def, (_, cur))| key_bits(&def.kind, *cur))
+        .sum();
     Some(PendingRecord {
         id,
         priority,
-        remove: false,
+        kind: SnapshotRecordKind::Update,
         index,
         included: false,
-        writer,
+        bits: record_header_bits(id) + mask + changed,
     })
 }
 
-/// Builds an `update` record for an entity whose wire state equals its baseline's: the change mask
-/// names only the schema's narrowest field, re-sent at its current value (an update must change at
-/// least one field on the wire, spec 120 § 8.6).
+/// An `update` record for an entity whose wire state equals its baseline's: the change mask names
+/// only field `narrowest` (see [`narrowest_field`]), re-sent at its current value.
 fn forced_record(
     schema: &SnapshotSchema,
     id: NetId,
     priority: u32,
     index: usize,
     current: &[WireKey],
+    narrowest: usize,
 ) -> PendingRecord {
-    let narrowest = schema
-        .fields
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, def)| def.kind.wire_bits().unwrap_or(u32::MAX))
-        .map_or(0, |(at, _)| at);
-    let mut writer = record_writer(schema);
-    writer.write_bits(RECORD_UPDATE, 2);
-    writer.write_varint(u64::from(id.0));
-    for at in 0..current.len() {
-        writer.write_bool(at == narrowest);
-    }
-    if let (Some(def), Some(key)) = (schema.fields.get(narrowest), current.get(narrowest)) {
-        write_key(&def.kind, *key, &mut writer);
-    }
+    let value = match (schema.fields.get(narrowest), current.get(narrowest)) {
+        (Some(def), Some(key)) => key_bits(&def.kind, *key),
+        _ => 0,
+    };
     PendingRecord {
         id,
         priority,
-        remove: false,
+        kind: SnapshotRecordKind::Forced,
         index,
         included: false,
-        writer,
+        bits: record_header_bits(id) + current.len() + value,
     }
 }
 
-/// Builds a `remove` record. Removals pack ahead of everything: a stale entity left on the
-/// client is worse than a deferred update.
+/// A `remove` record. Removals pack ahead of everything: a stale entity left on the client is
+/// worse than a deferred update.
 fn remove_record(id: NetId) -> PendingRecord {
-    let mut writer = BitWriter::with_capacity(6);
-    writer.write_bits(RECORD_REMOVE, 2);
-    writer.write_varint(u64::from(id.0));
     PendingRecord {
         id,
         priority: u32::MAX,
-        remove: true,
+        kind: SnapshotRecordKind::Remove,
         index: 0,
         included: false,
-        writer,
+        bits: record_header_bits(id),
     }
+}
+
+/// Writes `record`'s bits: exactly [`PendingRecord::bits`] of them. `current` is the entity's
+/// keys, `baseline` the acknowledged baseline the record was diffed against. When `sink` is
+/// `Some`, charges the written header and per-field bits into it without changing the bits written.
+fn write_record(
+    schema: &SnapshotSchema,
+    record: &PendingRecord,
+    current: &[WireKey],
+    baseline: &KeyMap,
+    narrowest: usize,
+    w: &mut BitWriter,
+    sink: Option<&mut EncodeBitSink<'_>>,
+) {
+    let record_start = w.bit_len();
+    let kind = match record.kind {
+        SnapshotRecordKind::Add => RECORD_ADD,
+        SnapshotRecordKind::Update | SnapshotRecordKind::Forced => RECORD_UPDATE,
+        SnapshotRecordKind::Remove => RECORD_REMOVE,
+    };
+    w.write_bits(kind, 2);
+    w.write_varint(u64::from(record.id.0));
+    let Some(sink) = sink else {
+        match record.kind {
+            SnapshotRecordKind::Add => {
+                for (def, key) in schema.fields.iter().zip(current.iter()) {
+                    write_key(&def.kind, *key, w);
+                }
+            }
+            SnapshotRecordKind::Update => {
+                let base: &[WireKey] = baseline.get(record.id).map_or(&[], |keys| keys);
+                for (held, cur) in base.iter().zip(current.iter()) {
+                    w.write_bool(held != cur);
+                }
+                for (def, (held, cur)) in schema.fields.iter().zip(base.iter().zip(current.iter())) {
+                    if held != cur {
+                        write_key(&def.kind, *cur, w);
+                    }
+                }
+            }
+            SnapshotRecordKind::Forced => {
+                for at in 0..current.len() {
+                    w.write_bool(at == narrowest);
+                }
+                if let (Some(def), Some(key)) = (schema.fields.get(narrowest), current.get(narrowest)) {
+                    write_key(&def.kind, *key, w);
+                }
+            }
+            SnapshotRecordKind::Remove => {}
+        }
+        return;
+    };
+
+    let header_bits = (w.bit_len() - record_start) as u32;
+    let mut local = [0u32; MAX_FIELDS];
+    let mut n = 0usize;
+    match record.kind {
+        SnapshotRecordKind::Add => {
+            n = schema.fields.len().min(current.len()).min(MAX_FIELDS);
+            for (at, (def, key)) in schema.fields.iter().zip(current.iter()).enumerate().take(n) {
+                let before = w.bit_len();
+                write_key(&def.kind, *key, w);
+                local[at] = (w.bit_len() - before) as u32;
+            }
+            for (def, key) in schema.fields.iter().zip(current.iter()).skip(n) {
+                write_key(&def.kind, *key, w);
+            }
+        }
+        SnapshotRecordKind::Update => {
+            let base: &[WireKey] = baseline.get(record.id).map_or(&[], |keys| keys);
+            n = base.len().min(current.len()).min(MAX_FIELDS);
+            for (at, (held, cur)) in base.iter().zip(current.iter()).enumerate().take(n) {
+                let before = w.bit_len();
+                w.write_bool(held != cur);
+                local[at] = (w.bit_len() - before) as u32;
+            }
+            for (held, cur) in base.iter().zip(current.iter()).skip(n) {
+                w.write_bool(held != cur);
+            }
+            for (at, (def, (held, cur))) in schema
+                .fields
+                .iter()
+                .zip(base.iter().zip(current.iter()))
+                .enumerate()
+            {
+                if held != cur {
+                    let before = w.bit_len();
+                    write_key(&def.kind, *cur, w);
+                    if at < n {
+                        local[at] += (w.bit_len() - before) as u32;
+                    }
+                }
+            }
+        }
+        SnapshotRecordKind::Forced => {
+            n = current.len().min(MAX_FIELDS);
+            for (at, slot) in local[..n].iter_mut().enumerate() {
+                let before = w.bit_len();
+                w.write_bool(at == narrowest);
+                *slot = (w.bit_len() - before) as u32;
+            }
+            for at in n..current.len() {
+                w.write_bool(at == narrowest);
+            }
+            if let (Some(def), Some(key)) = (schema.fields.get(narrowest), current.get(narrowest)) {
+                let before = w.bit_len();
+                write_key(&def.kind, *key, w);
+                if narrowest < n {
+                    local[narrowest] += (w.bit_len() - before) as u32;
+                }
+            }
+        }
+        SnapshotRecordKind::Remove => {}
+    }
+    for (at, bits) in local[..n].iter().copied().enumerate() {
+        if let Some(slot) = sink.field_bits.get_mut(at) {
+            *slot += u64::from(bits);
+        }
+        if bits > 0
+            && let Some(slot) = sink.field_records.get_mut(at)
+        {
+            *slot += 1;
+        }
+    }
+    let total_bits = (w.bit_len() - record_start) as u32;
+    *sink.record_header_bits += u64::from(header_bits);
+    *sink.included_record_bits += u64::from(total_bits);
+    sink.records.push(ChargedSnapshotRecord {
+        id: record.id,
+        kind: record.kind,
+        header_bits,
+        total_bits,
+    });
 }
 
 /// The sending side. Holds the schema and a ring buffer, keyed by sequence number, of the state
@@ -1281,8 +1785,9 @@ fn remove_record(id: NetId) -> PendingRecord {
 #[derive(Debug)]
 pub struct SnapshotEncoder {
     schema: SnapshotSchema,
-    /// Baselines, oldest first. Each shares its unchanged leaves and values with the others.
-    ring: VecDeque<(Seq, KeyMap)>,
+    /// Baselines, oldest first, each with the ids its packet carried records for (what a merged
+    /// baseline applies of it). Each shares its unchanged leaves and values with the others.
+    ring: VecDeque<(Seq, KeyMap, Vec<NetId>)>,
     capacity: usize,
     next_seq: u32,
     last_report: Option<EncodeReport>,
@@ -1292,6 +1797,8 @@ pub struct SnapshotEncoder {
     order: Vec<usize>,
     /// Reused per encode: the records of one packet.
     records: Vec<PendingRecord>,
+    /// Reused per encode: the packet body (header and included records) the CRC covers.
+    body: BitWriter,
     /// The ids of the previous encode's world, sorted.
     last_ids: Vec<NetId>,
     /// Reused per encode: this encode's ids (becomes `last_ids` on success).
@@ -1299,6 +1806,24 @@ pub struct SnapshotEncoder {
     /// `(seq, id)`: an entity of the previous encode's world that the encode `seq` no longer had,
     /// oldest first, at most [`REMOVAL_LOG_CAPACITY`] (KI-NT-010).
     removals: VecDeque<(Seq, NetId)>,
+}
+
+/// Persistent part of one successful packet, for another encoder with exactly the same
+/// preceding history. The baseline root shares its leaves until the next write. Scratch,
+/// receiver acknowledgments and the rest of the ring stay local to the encoder.
+pub(crate) struct EncodedBaseline {
+    state: KeyMap,
+    last_ids: Vec<NetId>,
+    removals: VecDeque<(Seq, NetId)>,
+    next_seq: u32,
+}
+
+/// Per-packet parameters passed to internal encode helpers so signatures stay compact.
+#[derive(Clone, Copy)]
+pub(crate) struct EncodeTarget {
+    pub(crate) tick: NetTick,
+    pub(crate) ack: Option<Seq>,
+    pub(crate) budget_bytes: usize,
 }
 
 impl SnapshotEncoder {
@@ -1319,6 +1844,7 @@ impl SnapshotEncoder {
             keys: Vec::new(),
             order: Vec::new(),
             records: Vec::new(),
+            body: BitWriter::new(),
             last_ids: Vec::new(),
             spare_ids: Vec::new(),
             removals: VecDeque::new(),
@@ -1342,7 +1868,7 @@ impl SnapshotEncoder {
 
     /// Whether `seq` is still available as a delta baseline.
     pub fn has_baseline(&self, seq: Seq) -> bool {
-        self.ring.iter().any(|(held, _)| *held == seq)
+        self.ring.iter().any(|(held, _, _)| *held == seq)
     }
 
     /// The sequence the next successful encode will assign.
@@ -1353,6 +1879,29 @@ impl SnapshotEncoder {
     /// The report of the most recent successful encode, if any.
     pub fn last_report(&self) -> Option<&EncodeReport> {
         self.last_report.as_ref()
+    }
+
+    pub(crate) fn encoded_baseline(&self) -> Option<EncodedBaseline> {
+        let (_, state, _) = self.ring.back()?;
+        Some(EncodedBaseline {
+            state: state.clone(),
+            last_ids: self.last_ids.clone(),
+            removals: self.removals.clone(),
+            next_seq: self.next_seq,
+        })
+    }
+
+    pub(crate) fn accept_baseline(&mut self, baseline: &EncodedBaseline, report: &EncodeReport) {
+        debug_assert_eq!(self.next_seq(), report.seq);
+        self.next_seq = baseline.next_seq;
+        self.last_ids.clone_from(&baseline.last_ids);
+        self.removals.clone_from(&baseline.removals);
+        self.ring
+            .push_back((report.seq, baseline.state.clone(), report.included.clone()));
+        if self.ring.len() > self.capacity {
+            self.ring.pop_front();
+        }
+        self.last_report = Some(report.clone());
     }
 
     /// Encodes `world` at `tick` into one packet of at most `budget_bytes`.
@@ -1380,7 +1929,17 @@ impl SnapshotEncoder {
         ack: Option<Seq>,
         budget_bytes: usize,
     ) -> Result<(Vec<u8>, EncodeReport), SnapshotError> {
-        self.encode_inner(tick, world, ack, budget_bytes, RecordSelection::default())
+        self.encode_inner(
+            EncodeTarget {
+                tick,
+                ack,
+                budget_bytes,
+            },
+            world,
+            RecordSelection::default(),
+            SiblingPlan::default(),
+            None,
+        )
     }
 
     /// [`SnapshotEncoder::encode_with_report`] with a per-entity record selection (spec 120 § 8.3
@@ -1412,25 +1971,114 @@ impl SnapshotEncoder {
         };
         let (defer, force) = (sorted(selection.defer), sorted(selection.force));
         self.encode_inner(
-            tick,
+            EncodeTarget {
+                tick,
+                ack,
+                budget_bytes,
+            },
             world,
-            ack,
-            budget_bytes,
             RecordSelection {
                 defer: defer.as_deref().unwrap_or(selection.defer),
                 force: force.as_deref().unwrap_or(selection.force),
             },
+            SiblingPlan::default(),
+            None,
         )
     }
 
-    /// The encode of [`SnapshotEncoder::encode_selecting`]; both lists are sorted.
-    fn encode_inner(
+    /// [`SnapshotEncoder::encode_selecting`] that also adds each included record's bits into
+    /// `sink`. The packet bytes match [`SnapshotEncoder::encode_selecting`] for the same inputs:
+    /// the sink only reads lengths the writer already stored.
+    pub fn encode_selecting_profiled(
         &mut self,
         tick: NetTick,
         world: &WorldSnapshot,
         ack: Option<Seq>,
         budget_bytes: usize,
         selection: RecordSelection<'_>,
+        sink: &mut EncodeBitSink<'_>,
+    ) -> Result<(Vec<u8>, EncodeReport), SnapshotError> {
+        let sorted = |ids: &[NetId]| -> Option<Vec<NetId>> {
+            (!ids.is_sorted()).then(|| {
+                let mut v = ids.to_vec();
+                v.sort_unstable();
+                v
+            })
+        };
+        let (defer, force) = (sorted(selection.defer), sorted(selection.force));
+        self.encode_inner(
+            EncodeTarget {
+                tick,
+                ack,
+                budget_bytes,
+            },
+            world,
+            RecordSelection {
+                defer: defer.as_deref().unwrap_or(selection.defer),
+                force: force.as_deref().unwrap_or(selection.force),
+            },
+            SiblingPlan::default(),
+            Some(sink),
+        )
+    }
+
+    /// [`SnapshotEncoder::encode_selecting`] for one packet of a send split across several
+    /// (ADR-16291).
+    ///
+    /// Every packet of the send names the same baseline, so losing one costs only its own records.
+    /// `plan.withhold` lists what earlier packets of the send carry, so the packets stay disjoint.
+    /// `plan.merge` names the packets of the acknowledged baseline's own send that the receiver
+    /// applied: their records are applied on top of the baseline (flag bit 2, a merged baseline),
+    /// so what every applied packet carried becomes the next send's baseline. A full packet (no
+    /// usable baseline) merges nothing. With an empty plan the bytes equal
+    /// [`SnapshotEncoder::encode_selecting`]'s. Send merged packets only to a receiver whose decoder
+    /// reads flag bit 2: an older one refuses them.
+    pub fn encode_sibling(
+        &mut self,
+        tick: NetTick,
+        world: &WorldSnapshot,
+        ack: Option<Seq>,
+        budget_bytes: usize,
+        selection: RecordSelection<'_>,
+        plan: SiblingPlan<'_>,
+    ) -> Result<(Vec<u8>, EncodeReport), SnapshotError> {
+        let sorted = |ids: &[NetId]| -> Option<Vec<NetId>> {
+            (!ids.is_sorted()).then(|| {
+                let mut v = ids.to_vec();
+                v.sort_unstable();
+                v
+            })
+        };
+        let (defer, force) = (sorted(selection.defer), sorted(selection.force));
+        let withhold = sorted(plan.withhold);
+        self.encode_inner(
+            EncodeTarget {
+                tick,
+                ack,
+                budget_bytes,
+            },
+            world,
+            RecordSelection {
+                defer: defer.as_deref().unwrap_or(selection.defer),
+                force: force.as_deref().unwrap_or(selection.force),
+            },
+            SiblingPlan {
+                merge: plan.merge,
+                withhold: withhold.as_deref().unwrap_or(plan.withhold),
+            },
+            None,
+        )
+    }
+
+    /// The encode of [`SnapshotEncoder::encode_selecting`] and
+    /// [`SnapshotEncoder::encode_sibling`]; the selection lists and `plan.withhold` are sorted.
+    fn encode_inner(
+        &mut self,
+        target: EncodeTarget,
+        world: &WorldSnapshot,
+        selection: RecordSelection<'_>,
+        plan: SiblingPlan<'_>,
+        sink: Option<&mut EncodeBitSink<'_>>,
     ) -> Result<(Vec<u8>, EncodeReport), SnapshotError> {
         let _span = tracing::trace_span!("regia_net::snapshot_encode").entered();
         if world.entities.len() > MAX_ENTITIES {
@@ -1440,38 +2088,148 @@ impl SnapshotEncoder {
             });
         }
         let fields = self.schema.field_count();
-        // Validate and quantise into one reused buffer (no allocation per entity), then sort the
-        // entity indices by id: from here on, nothing depends on input order.
-        self.keys.clear();
-        self.keys.reserve(world.entities.len() * fields);
+        // Validate and quantize into one reused buffer (no allocation per entity).
+        let mut keys = std::mem::take(&mut self.keys);
+        keys.clear();
+        keys.reserve(world.entities.len() * fields);
+        let mut quantised = Ok(());
         for entity in &world.entities {
-            self.schema.entity_keys_into(entity, &mut self.keys)?;
-        }
-        self.order.clear();
-        self.order.extend(0..world.entities.len());
-        let entities = &world.entities;
-        self.order
-            .sort_unstable_by_key(|&index| entities.get(index).map_or(NetId(u32::MAX), |e| e.id));
-        for pair in self.order.windows(2) {
-            if let [a, b] = *pair
-                && let (Some(first), Some(second)) = (entities.get(a), entities.get(b))
-                && first.id == second.id
-            {
-                return Err(SnapshotError::DuplicateEntity(first.id));
+            quantised = self.schema.entity_keys_into(entity, &mut keys);
+            if quantised.is_err() {
+                break;
             }
         }
-        let keys_of = |index: usize| self.keys.get(index * fields..(index + 1) * fields).unwrap_or(&[]);
+        let result = quantised.and_then(|()| {
+            let input = WorldInput {
+                world,
+                keys: &keys,
+                fields,
+            };
+            self.encode_core(target, &input, selection, plan, sink)
+        });
+        self.keys = keys;
+        result
+    }
+
+    /// [`SnapshotEncoder::encode_selecting`] of a world whose entity states are rows of a shared
+    /// key table (quantized once for every encoder that reads it): the same packet, byte for
+    /// byte, as encoding the world those rows were quantized from; with a non-empty `plan` it is
+    /// [`SnapshotEncoder::encode_sibling`]'s packet instead. The selection lists and
+    /// `plan.withhold` must be sorted.
+    pub(crate) fn encode_keyed(
+        &mut self,
+        tick: NetTick,
+        input: KeyedInput<'_>,
+        ack: Option<Seq>,
+        budget_bytes: usize,
+        selection: RecordSelection<'_>,
+        plan: SiblingPlan<'_>,
+    ) -> Result<(Vec<u8>, EncodeReport), SnapshotError> {
+        self.encode_keyed_with_sink(
+            EncodeTarget {
+                tick,
+                ack,
+                budget_bytes,
+            },
+            input,
+            selection,
+            plan,
+            None,
+        )
+    }
+
+    /// [`SnapshotEncoder::encode_keyed`] that also records each included record's bits into `sink`.
+    pub(crate) fn encode_keyed_profiled(
+        &mut self,
+        target: EncodeTarget,
+        input: KeyedInput<'_>,
+        selection: RecordSelection<'_>,
+        plan: SiblingPlan<'_>,
+        sink: &mut EncodeBitSink<'_>,
+    ) -> Result<(Vec<u8>, EncodeReport), SnapshotError> {
+        self.encode_keyed_with_sink(target, input, selection, plan, Some(sink))
+    }
+
+    fn encode_keyed_with_sink(
+        &mut self,
+        target: EncodeTarget,
+        input: KeyedInput<'_>,
+        selection: RecordSelection<'_>,
+        plan: SiblingPlan<'_>,
+        sink: Option<&mut EncodeBitSink<'_>>,
+    ) -> Result<(Vec<u8>, EncodeReport), SnapshotError> {
+        let _span = tracing::trace_span!("regia_net::snapshot_encode").entered();
+        debug_assert!(selection.defer.is_sorted() && selection.force.is_sorted());
+        debug_assert!(plan.withhold.is_sorted());
+        check_keyed(input.entities, input.table)?;
+        self.encode_core(target, &input, selection, plan, sink)
+    }
+
+    /// The encode after quantization: sorts the entity indices by id (from here on, nothing
+    /// depends on input order), diffs against the acknowledged baseline and packs by priority.
+    fn encode_core<I: EncodeInput>(
+        &mut self,
+        target: EncodeTarget,
+        input: &I,
+        selection: RecordSelection<'_>,
+        plan: SiblingPlan<'_>,
+        mut sink: Option<&mut EncodeBitSink<'_>>,
+    ) -> Result<(Vec<u8>, EncodeReport), SnapshotError> {
+        let EncodeTarget {
+            tick,
+            ack,
+            budget_bytes,
+        } = target;
+        self.order.clear();
+        self.order.extend(0..input.len());
+        self.order.sort_unstable_by_key(|&index| input.id(index));
+        for pair in self.order.windows(2) {
+            if let [a, b] = *pair
+                && input.id(a) == input.id(b)
+            {
+                return Err(SnapshotError::DuplicateEntity(input.id(a)));
+            }
+        }
+        let keys_of = |index: usize| input.keys(index);
 
         // The acknowledged baseline, if the ring still holds it. The ring stores the exact wire
         // keys that were sent for it, so the diff below compares like with like. Cloning a
         // baseline is one reference count: its leaves stay shared.
-        let baseline: Option<(Seq, KeyMap)> = ack.and_then(|wanted| {
+        let mut baseline: Option<(Seq, KeyMap)> = ack.and_then(|wanted| {
             self.ring
                 .iter()
-                .find(|(held, _)| *held == wanted)
-                .map(|(_, keys)| (wanted, keys.clone()))
+                .find(|(held, _, _)| *held == wanted)
+                .map(|(_, keys, _)| (wanted, keys.clone()))
         });
         let is_full = baseline.is_none();
+        // A merged baseline (ADR-16291): each named packet's records applied on top, in order.
+        // The decoder applies the same records to its copies of the same states.
+        let mut merged: Vec<Seq> = Vec::new();
+        if let Some((base_seq, keys)) = baseline.as_mut() {
+            for &wanted in plan.merge {
+                if merged.len() >= MAX_MERGED_BASELINES
+                    || wanted == *base_seq
+                    || wanted.0 == self.next_seq
+                    || merged.contains(&wanted)
+                {
+                    continue;
+                }
+                let Some((_, state, touched)) = self.ring.iter().find(|(held, _, _)| *held == wanted) else {
+                    continue;
+                };
+                for &id in touched {
+                    match state.get(id) {
+                        Some(value) => keys.insert(id, Arc::clone(value)),
+                        None => {
+                            keys.remove(id);
+                        }
+                    }
+                }
+                merged.push(wanted);
+            }
+        }
+        let withheld = |id: NetId| plan.withhold.binary_search(&id).is_ok();
+        let mut withheld_any = false;
 
         // A merge of the baseline (id order) with the world (id order).
         let mut records = std::mem::take(&mut self.records);
@@ -1479,37 +2237,52 @@ impl SnapshotEncoder {
         let empty = KeyMap::default();
         let base = baseline.as_ref().map_or(&empty, |(_, keys)| keys);
         let mut held = base.iter().peekable();
+        let narrowest = narrowest_field(&self.schema);
         for &index in &self.order {
-            let Some(entity) = entities.get(index) else {
-                continue;
-            };
-            while let Some((id, _)) = held.next_if(|(id, _)| *id < entity.id) {
-                records.push(remove_record(id));
+            let entity_id = input.id(index);
+            let priority = input.priority(index);
+            while let Some((id, _)) = held.next_if(|(id, _)| *id < entity_id) {
+                if withheld(id) {
+                    withheld_any = true;
+                } else {
+                    records.push(remove_record(id));
+                }
             }
             let keys = keys_of(index);
-            match held.next_if(|(id, _)| *id == entity.id) {
-                None => records.push(add_record(&self.schema, entity.id, entity.priority, index, keys)),
+            match held.next_if(|(id, _)| *id == entity_id) {
+                None if withheld(entity_id) => withheld_any = true,
+                None => records.push(add_record(&self.schema, entity_id, priority, index, keys)),
+                // An earlier packet of the same send carries it (ADR-16291).
+                Some((_, base_keys)) if withheld(entity_id) => {
+                    withheld_any |= selection.defer.binary_search(&entity_id).is_err()
+                        && (&base_keys[..] != keys || selection.force.binary_search(&entity_id).is_ok());
+                }
                 // A deferred update stays at the baseline's state (spec 120 § 8.3).
-                Some(_) if selection.defer.binary_search(&entity.id).is_ok() => {}
+                Some(_) if selection.defer.binary_search(&entity_id).is_ok() => {}
                 Some((_, base_keys)) => {
                     if let Some(record) =
-                        update_record(&self.schema, entity.id, entity.priority, index, base_keys, keys)
+                        update_record(&self.schema, entity_id, priority, index, base_keys, keys)
                     {
                         records.push(record);
-                    } else if selection.force.binary_search(&entity.id).is_ok() {
+                    } else if selection.force.binary_search(&entity_id).is_ok() {
                         records.push(forced_record(
                             &self.schema,
-                            entity.id,
-                            entity.priority,
+                            entity_id,
+                            priority,
                             index,
                             keys,
+                            narrowest,
                         ));
                     }
                 }
             }
         }
         for (id, _) in held {
-            records.push(remove_record(id));
+            if withheld(id) {
+                withheld_any = true;
+            } else {
+                records.push(remove_record(id));
+            }
         }
         // What the previous encode's world had and this one lacks: logged with this packet's
         // sequence (KI-NT-010). A full packet sent because the receiver's acknowledged baseline
@@ -1518,11 +2291,7 @@ impl SnapshotEncoder {
         let seq_now = Seq(self.next_seq);
         let mut current_ids = std::mem::take(&mut self.spare_ids);
         current_ids.clear();
-        current_ids.extend(
-            self.order
-                .iter()
-                .filter_map(|&index| entities.get(index).map(|e| e.id)),
-        );
+        current_ids.extend(self.order.iter().map(|&index| input.id(index)));
         {
             let mut now = current_ids.iter().peekable();
             for id in &self.last_ids {
@@ -1552,11 +2321,15 @@ impl SnapshotEncoder {
                     break;
                 }
                 if current_ids.binary_search(id).is_err() {
-                    records.push(remove_record(*id));
+                    if withheld(*id) {
+                        withheld_any = true;
+                    } else {
+                        records.push(remove_record(*id));
+                    }
                 }
             }
             // The same id may have been removed twice (re-added in between): one record each.
-            records.sort_unstable_by_key(|r| (r.id, !r.remove));
+            records.sort_unstable_by_key(|r| (r.id, !r.is_remove()));
             records.dedup_by_key(|r| r.id);
         }
         // Pack the most important work first; id order settles ties (ids are unique, so the
@@ -1567,11 +2340,21 @@ impl SnapshotEncoder {
         let baseline_seq = baseline.as_ref().map(|(held, _)| *held);
         // The count varint is reserved at its largest possible width (the record total), so the
         // budget arithmetic below never underestimates the header.
+        let merged_bits: usize = if merged.is_empty() {
+            0
+        } else {
+            varint_bits(merged.len() as u64)
+                + merged
+                    .iter()
+                    .map(|m| varint_bits(u64::from(seq.0.wrapping_sub(m.0))))
+                    .sum::<usize>()
+        };
         let header_bits = 32
             + 8
             + varint_bits(u64::from(seq.0))
             + varint_bits(u64::from(tick.0))
             + varint_bits(baseline_seq.map_or(0, |s| u64::from(s.0)))
+            + merged_bits
             + varint_bits(records.len() as u64);
         let minimum = OUTER_HEADER_BYTES + header_bits.div_ceil(8);
         if budget_bytes < minimum {
@@ -1595,9 +2378,10 @@ impl SnapshotEncoder {
                 omitted.push(record.id);
             }
         }
-        let complete = omitted.is_empty();
+        let complete = omitted.is_empty() && !withheld_any;
 
-        let mut body = BitWriter::with_capacity(used_bits.div_ceil(8) + 2);
+        let body = &mut self.body;
+        body.clear();
         body.write_bits(u64::from(self.schema.layout_hash()), 32);
         let mut flags = 0u64;
         if is_full {
@@ -1606,17 +2390,41 @@ impl SnapshotEncoder {
         if complete {
             flags |= FLAG_COMPLETE;
         }
+        if !merged.is_empty() {
+            flags |= FLAG_MERGED;
+        }
         body.write_bits(flags, 8);
         body.write_varint(u64::from(seq.0));
         body.write_varint(u64::from(tick.0));
         body.write_varint(baseline_seq.map_or(0, |s| u64::from(s.0)));
+        if !merged.is_empty() {
+            body.write_varint(merged.len() as u64);
+            for m in &merged {
+                body.write_varint(u64::from(seq.0.wrapping_sub(m.0)));
+            }
+        }
         body.write_varint(included_count as u64);
         let mut included_ids: Vec<NetId> = Vec::with_capacity(included_count);
         for record in records.iter().filter(|record| record.included) {
             included_ids.push(record.id);
-            body.append(&record.writer);
+            let before = body.bit_len();
+            write_record(
+                &self.schema,
+                record,
+                keys_of(record.index),
+                base,
+                narrowest,
+                body,
+                sink.as_deref_mut(),
+            );
+            debug_assert_eq!(
+                body.bit_len() - before,
+                record.bits(),
+                "record size of {:?}",
+                record.kind
+            );
         }
-        let body = body.finish();
+        let body = self.body.as_bytes();
 
         let total_len = OUTER_HEADER_BYTES + body.len();
         let Ok(total_prefix) = u32::try_from(total_len) else {
@@ -1627,8 +2435,8 @@ impl SnapshotEncoder {
         packet.push(PACKET_MAGIC);
         packet.push(PACKET_VERSION);
         packet.extend_from_slice(&total_prefix.to_le_bytes());
-        packet.extend_from_slice(&crc32_ieee(&body).to_le_bytes());
-        packet.extend_from_slice(&body);
+        packet.extend_from_slice(&crc32_ieee(body).to_le_bytes());
+        packet.extend_from_slice(body);
 
         // Success is certain: commit the sequence and the new baseline. The baseline is what the
         // client holds after applying this packet: the acknowledged state (empty for a full
@@ -1640,9 +2448,10 @@ impl SnapshotEncoder {
             0 => 1,
             next => next,
         };
+        let _baseline = tracing::trace_span!("regia_net::snapshot_baseline").entered();
         let mut state: KeyMap = baseline.map(|(_, keys)| keys).unwrap_or_default();
         for record in records.iter().filter(|record| record.included) {
-            if record.remove {
+            if record.is_remove() {
                 state.remove(record.id);
             } else {
                 state.insert(record.id, Arc::from(keys_of(record.index)));
@@ -1651,11 +2460,11 @@ impl SnapshotEncoder {
         records.clear();
         self.records = records;
         self.spare_ids = std::mem::replace(&mut self.last_ids, current_ids);
-        self.ring.push_back((seq, state));
+        included_ids.sort_unstable();
+        self.ring.push_back((seq, state, included_ids.clone()));
         while self.ring.len() > self.capacity {
             self.ring.pop_front();
         }
-        included_ids.sort_unstable();
         omitted.sort_unstable();
         let report = EncodeReport {
             seq,
@@ -1727,9 +2536,10 @@ fn header_u32(packet: &[u8], at: usize) -> u32 {
 #[derive(Debug)]
 pub struct SnapshotDecoder {
     schema: SnapshotSchema,
-    /// Baselines in ascending sequence order (serial arithmetic). Each shares its unchanged
+    /// Baselines in ascending sequence order (serial arithmetic), each with the ids its packet
+    /// carried records for (what a merged baseline applies of it). Each shares its unchanged
     /// leaves and values with the others.
-    ring: VecDeque<(Seq, StateMap)>,
+    ring: VecDeque<(Seq, StateMap, Vec<NetId>)>,
     capacity: usize,
     /// The shown world as a map: the newest packet's state, plus, while re-basing, the entities
     /// it lacks that were shown before.
@@ -1798,13 +2608,13 @@ impl SnapshotDecoder {
 
     /// Whether `seq` is still held as a baseline.
     pub fn has_baseline(&self, seq: Seq) -> bool {
-        self.ring.iter().any(|(held, _)| *held == seq)
+        self.ring.iter().any(|(held, _, _)| *held == seq)
     }
 
     /// The newest sequence held as a baseline: the value to acknowledge to the sender. A late
     /// packet never lowers it.
     pub fn latest_baseline(&self) -> Option<Seq> {
-        self.ring.back().map(|(held, _)| *held)
+        self.ring.back().map(|(held, _, _)| *held)
     }
 
     /// The sequence of the newest successfully decoded packet, complete or not (a late packet
@@ -1855,7 +2665,7 @@ impl SnapshotDecoder {
             return Err(SnapshotError::BadMagic { got: magic });
         }
         let version = packet.get(1).copied().unwrap_or(0);
-        if version != PACKET_VERSION {
+        if version != PACKET_VERSION && version != DEFLATED_PACKET_VERSION {
             return Err(SnapshotError::UnsupportedVersion { got: version });
         }
         let declared = header_u32(packet, 2) as usize;
@@ -1865,15 +2675,22 @@ impl SnapshotDecoder {
                 actual: packet.len(),
             });
         }
-        let expected_crc = header_u32(packet, 6);
-        let body = packet.get(OUTER_HEADER_BYTES..).unwrap_or(&[]);
-        let computed_crc = crc32_ieee(body);
-        if computed_crc != expected_crc {
-            return Err(SnapshotError::CrcMismatch {
-                expected: expected_crc,
-                computed: computed_crc,
-            });
-        }
+        let inflated;
+        let body: &[u8] = if version == DEFLATED_PACKET_VERSION {
+            inflated = inflate_body(packet)?;
+            &inflated
+        } else {
+            let expected_crc = header_u32(packet, 6);
+            let body = packet.get(OUTER_HEADER_BYTES..).unwrap_or(&[]);
+            let computed_crc = crc32_ieee(body);
+            if computed_crc != expected_crc {
+                return Err(SnapshotError::CrcMismatch {
+                    expected: expected_crc,
+                    computed: computed_crc,
+                });
+            }
+            body
+        };
 
         let mut reader = BitReader::new(body);
         let packet_hash = reader.read_bits(32)? as u32;
@@ -1884,7 +2701,7 @@ impl SnapshotDecoder {
             });
         }
         let flags = reader.read_bits(8)?;
-        if flags & !(FLAG_FULL | FLAG_COMPLETE) != 0 {
+        if flags & !(FLAG_FULL | FLAG_COMPLETE | FLAG_MERGED) != 0 {
             return Err(SnapshotError::InvalidHeader("reserved flag bits set"));
         }
         let is_full = flags & FLAG_FULL != 0;
@@ -1906,6 +2723,25 @@ impl SnapshotDecoder {
         if baseline == Some(seq) {
             return Err(SnapshotError::InvalidHeader("packet is its own baseline"));
         }
+        // A merged baseline (ADR-16291): stored packets whose records apply on top of it.
+        let mut merged: Vec<Seq> = Vec::new();
+        if flags & FLAG_MERGED != 0 {
+            if is_full {
+                return Err(SnapshotError::InvalidHeader("full packet with a merged baseline"));
+            }
+            let n = reader.read_len(MAX_MERGED_BASELINES)?;
+            if n == 0 {
+                return Err(SnapshotError::InvalidHeader("empty merged baseline"));
+            }
+            for _ in 0..n {
+                let back = read_varint_u32(&mut reader, "merged baseline out of range")?;
+                let at = Seq(seq.0.wrapping_sub(back));
+                if back == 0 || at.0 == 0 || Some(at) == baseline || merged.contains(&at) {
+                    return Err(SnapshotError::InvalidHeader("invalid merged baseline"));
+                }
+                merged.push(at);
+            }
+        }
         let count = reader.read_len(MAX_ENTITIES)?;
 
         // Everything from here works on a scratch state: an error anywhere below returns with
@@ -1916,10 +2752,24 @@ impl SnapshotDecoder {
             Some(wanted) => self
                 .ring
                 .iter()
-                .find(|(held, _)| *held == wanted)
-                .map(|(_, held)| held.clone())
+                .find(|(held, _, _)| *held == wanted)
+                .map(|(_, held, _)| held.clone())
                 .ok_or(SnapshotError::BaselineMissing { seq: wanted })?,
         };
+        for &wanted in &merged {
+            let Some((_, held, touched)) = self.ring.iter().find(|(at, _, _)| *at == wanted) else {
+                return Err(SnapshotError::BaselineMissing { seq: wanted });
+            };
+            for &id in touched {
+                match held.get(id) {
+                    Some(value) => state.insert(id, Arc::clone(value)),
+                    None => {
+                        state.remove(id);
+                    }
+                }
+            }
+        }
+        let mut touched: Vec<NetId> = Vec::new();
 
         let mut added: Vec<NetId> = Vec::new();
         let mut updated: Vec<NetId> = Vec::new();
@@ -1931,6 +2781,7 @@ impl SnapshotDecoder {
             if !seen.insert(id) {
                 return Err(SnapshotError::InvalidRecord("entity appears twice in one packet"));
             }
+            touched.push(id);
             match kind {
                 RECORD_ADD => {
                     if state.contains(id) {
@@ -2020,15 +2871,17 @@ impl SnapshotDecoder {
         if !newer {
             // Late or repeated (R1): keep it as a baseline a later delta may name, in sequence
             // order (a repeat replaces its own entry), but never move the shown world back.
-            let at = self.ring.iter().position(|(held, _)| !seq_newer(seq, *held));
+            touched.sort_unstable();
+            let at = self.ring.iter().position(|(held, _, _)| !seq_newer(seq, *held));
             match at {
-                Some(at) if self.ring.get(at).is_some_and(|(held, _)| *held == seq) => {
+                Some(at) if self.ring.get(at).is_some_and(|(held, _, _)| *held == seq) => {
                     if let Some(entry) = self.ring.get_mut(at) {
                         entry.1 = state;
+                        entry.2 = touched;
                     }
                 }
-                Some(at) => self.ring.insert(at, (seq, state)),
-                None => self.ring.push_back((seq, state)),
+                Some(at) => self.ring.insert(at, (seq, state, touched)),
+                None => self.ring.push_back((seq, state, touched)),
             }
             while self.ring.len() > self.capacity {
                 self.ring.pop_front();
@@ -2097,6 +2950,12 @@ impl SnapshotDecoder {
                     (None, None) => break,
                 }
             }
+            if merged.len() > MAX_ENTITIES {
+                return Err(SnapshotError::TooManyEntities {
+                    count: merged.len(),
+                    max: MAX_ENTITIES,
+                });
+            }
             StateMap::from_sorted(merged)
         } else {
             state.clone()
@@ -2116,8 +2975,9 @@ impl SnapshotDecoder {
         // Commit: the reconstructed world becomes current and a baseline future deltas may name.
         // Incomplete packets are baselines too: the encoder stored the same state (the baseline
         // with exactly the records this packet carried).
-        self.ring.retain(|(held, _)| *held != seq);
-        self.ring.push_back((seq, state));
+        touched.sort_unstable();
+        self.ring.retain(|(held, _, _)| *held != seq);
+        self.ring.push_back((seq, state, touched));
         while self.ring.len() > self.capacity {
             self.ring.pop_front();
         }
@@ -2225,6 +3085,51 @@ mod tests {
             let pi = std::f32::consts::PI;
             Quat::from_axis_angle(axis, self.f32_range(-pi, pi))
         }
+    }
+
+    /// Full packets cut short by the budget are merged into the shown world. Two of them with
+    /// other ids are each within the limit; the merged world is held to it as well.
+    #[test]
+    fn partial_fulls_cannot_grow_the_shown_world_past_max_entities() {
+        let schema = SnapshotSchema::new(vec![FieldDef::new("alive", FieldKind::Bool)]).expect("schema");
+        let count = MAX_ENTITIES as u32;
+        // Each packet holds most of a world of the limit's size, never all of it.
+        let partial = |first: u32| {
+            let world = WorldSnapshot::new(
+                (first..first + count)
+                    .map(|id| EntitySnapshot::new(NetId(id), vec![FieldValue::Bool(true)]))
+                    .collect(),
+            );
+            let whole = SnapshotEncoder::new(schema.clone())
+                .encode(NetTick(1), &world, None, 1 << 20)
+                .expect("whole")
+                .len();
+            let mut encoder = SnapshotEncoder::new(schema.clone());
+            if first != 1 {
+                encoder
+                    .encode(NetTick(1), &WorldSnapshot::empty(), None, 1 << 20)
+                    .expect("empty full");
+            }
+            encoder
+                .encode(NetTick(2), &world, None, whole * 3 / 4)
+                .expect("partial")
+        };
+        let mut dec = SnapshotDecoder::new(schema.clone());
+        let first = dec.decode(&partial(1)).expect("the first partial decodes");
+        assert!(!first.complete);
+        let held = first.snapshot.entities.len();
+        match dec.decode(&partial(1 + count)) {
+            Err(SnapshotError::TooManyEntities { count, max }) => assert!(count > max),
+            other => panic!(
+                "a merged world past the limit must be refused, got {:?} entities",
+                other.map(|d| d.snapshot.entities.len())
+            ),
+        }
+        assert_eq!(
+            dec.current().map(|w| w.entities.len()),
+            Some(held),
+            "refused whole"
+        );
     }
 
     /// ADR-5870 § 6: the decoder capped records per packet only, so deltas from two
@@ -2665,14 +3570,147 @@ mod tests {
             dec.decode(&bad_magic),
             Err(SnapshotError::BadMagic { .. })
         ));
-        let mut bad_version = packet.clone();
-        if let Some(byte) = bad_version.get_mut(1) {
-            *byte = PACKET_VERSION.wrapping_add(1);
+        // Version 3 is the deflated wrapper; every other version is refused before the body.
+        for version in [0, 1, DEFLATED_PACKET_VERSION + 1, u8::MAX] {
+            let mut bad_version = packet.clone();
+            if let Some(byte) = bad_version.get_mut(1) {
+                *byte = version;
+            }
+            assert!(matches!(
+                dec.decode(&bad_version),
+                Err(SnapshotError::UnsupportedVersion { got }) if got == version
+            ));
+        }
+    }
+
+    /// A world of `count` entities whose fields repeat, so a full packet deflates well.
+    fn repetitive_world(count: u32) -> WorldSnapshot {
+        WorldSnapshot::new((1..=count).map(|id| fixed_entity(id, 7)).collect())
+    }
+
+    #[test]
+    fn deflated_packet_decodes_to_the_same_snapshot_as_the_raw_one() {
+        let (mut enc, mut raw_dec) = pair();
+        let (_, mut deflated_dec) = pair();
+        let packet = enc
+            .encode(NetTick(1), &repetitive_world(64), None, 64 * 1024)
+            .expect("encode");
+        let deflated = deflate_packet(&packet, 1).expect("a repetitive full packet deflates");
+        assert_eq!(deflated.get(1), Some(&DEFLATED_PACKET_VERSION));
+        assert!(deflated.len() < packet.len());
+        let raw = raw_dec.decode(&packet).expect("raw decodes");
+        let inflated = deflated_dec.decode(&deflated).expect("deflated decodes");
+        assert_eq!(raw.seq, inflated.seq);
+        assert_eq!(raw.snapshot, inflated.snapshot);
+        assert_eq!(raw.added, inflated.added);
+        assert_eq!(raw_dec.current(), deflated_dec.current());
+    }
+
+    #[test]
+    fn deflate_packet_declines_off_levels_and_malformed_input() {
+        let (mut enc, _) = pair();
+        let packet = enc
+            .encode(NetTick(1), &repetitive_world(64), None, 64 * 1024)
+            .expect("encode");
+        assert!(deflate_packet(&packet, 0).is_none());
+        assert!(deflate_packet(&[], 1).is_none());
+        assert!(deflate_packet(&packet[..packet.len() - 1], 1).is_none());
+        let deflated = deflate_packet(&packet, 1).expect("deflates");
+        // A deflated packet is not deflated again.
+        assert!(deflate_packet(&deflated, 1).is_none());
+        // Levels above the maximum clamp rather than fail.
+        assert!(deflate_packet(&packet, u8::MAX).is_some());
+    }
+
+    #[test]
+    fn deflate_packet_declines_when_the_result_is_not_smaller() {
+        let (mut enc, _) = pair();
+        let packet = enc
+            .encode(NetTick(1), &WorldSnapshot::empty(), None, 4096)
+            .expect("encode");
+        assert!(deflate_packet(&packet, 1).is_none());
+    }
+
+    /// `packet` with its outer CRC recomputed, so a test reaches the checks behind it.
+    fn reseal(mut packet: Vec<u8>) -> Vec<u8> {
+        let crc = crc32_ieee(packet.get(OUTER_HEADER_BYTES..).unwrap_or(&[]));
+        if let Some(slot) = packet.get_mut(6..OUTER_HEADER_BYTES) {
+            slot.copy_from_slice(&crc.to_le_bytes());
+        }
+        packet
+    }
+
+    /// `packet` with its declared total length set to its real length, then resealed.
+    fn relength(mut packet: Vec<u8>) -> Vec<u8> {
+        let len = u32::try_from(packet.len()).unwrap_or(u32::MAX);
+        if let Some(slot) = packet.get_mut(2..6) {
+            slot.copy_from_slice(&len.to_le_bytes());
+        }
+        reseal(packet)
+    }
+
+    #[test]
+    fn corrupt_or_truncated_deflated_packets_are_refused_without_a_panic() {
+        let (mut enc, mut dec) = pair();
+        let packet = enc
+            .encode(NetTick(1), &repetitive_world(64), None, 64 * 1024)
+            .expect("encode");
+        let deflated = deflate_packet(&packet, 1).expect("deflates");
+        let before = dec.current().cloned();
+
+        // Every truncation, with the header fixed up so the inflate itself is reached.
+        for cut in 0..deflated.len() {
+            let truncated = relength(deflated[..cut].to_vec());
+            assert!(dec.decode(&truncated).is_err(), "cut at {cut}");
+        }
+        // Every single-byte flip, raw and resealed.
+        for at in 0..deflated.len() {
+            let mut flipped = deflated.clone();
+            if let Some(byte) = flipped.get_mut(at) {
+                *byte ^= 0x5a;
+            }
+            assert!(dec.decode(&flipped).is_err(), "raw flip at {at}");
+            if at >= OUTER_HEADER_BYTES {
+                // Resealed, the flip reaches the inflate and the body CRC. A flip confined to the
+                // stream's padding bits inflates to the same body and decodes, so this runs on a
+                // scratch decoder and only has to return without a panic.
+                let (_, mut scratch) = pair();
+                let _ = scratch.decode(&reseal(flipped));
+            }
+        }
+        // An inflated length above the limit is refused before inflating.
+        let mut huge = deflated.clone();
+        if let Some(slot) = huge.get_mut(OUTER_HEADER_BYTES..OUTER_HEADER_BYTES + 4) {
+            let over = u32::try_from(MAX_INFLATED_BODY_BYTES + 1).unwrap_or(u32::MAX);
+            slot.copy_from_slice(&over.to_le_bytes());
         }
         assert!(matches!(
-            dec.decode(&bad_version),
-            Err(SnapshotError::UnsupportedVersion { .. })
+            dec.decode(&reseal(huge)),
+            Err(SnapshotError::InvalidHeader(_))
         ));
+        // A declared length shorter than the stream inflates to is refused (the bomb guard).
+        let mut short = deflated.clone();
+        if let Some(slot) = short.get_mut(OUTER_HEADER_BYTES..OUTER_HEADER_BYTES + 4) {
+            slot.copy_from_slice(&16u32.to_le_bytes());
+        }
+        assert!(matches!(
+            dec.decode(&reseal(short)),
+            Err(SnapshotError::InvalidHeader(_))
+        ));
+        // A stream of zeros that would inflate to far more than its declared length stops at it.
+        let zeros = vec![0u8; 512 * 1024];
+        let bomb_stream = miniz_oxide::deflate::compress_to_vec(&zeros, 10);
+        let mut bomb = vec![PACKET_MAGIC, DEFLATED_PACKET_VERSION, 0, 0, 0, 0, 0, 0, 0, 0];
+        bomb.extend_from_slice(&1024u32.to_le_bytes());
+        bomb.extend_from_slice(&crc32_ieee(&zeros[..1024]).to_le_bytes());
+        bomb.extend_from_slice(&bomb_stream);
+        assert!(matches!(
+            dec.decode(&relength(bomb)),
+            Err(SnapshotError::InvalidHeader(_))
+        ));
+        assert_eq!(dec.current().cloned(), before);
+        // The decoder still takes the intact packet afterwards.
+        assert!(dec.decode(&deflated).is_ok());
     }
 
     #[test]
@@ -4110,5 +5148,359 @@ mod tests {
         assert_eq!(decoded.added, vec![NetId(3)]);
         assert_eq!(decoded.updated, vec![NetId(2)]);
         assert_eq!(decoded.snapshot, expected(enc.schema(), &next));
+    }
+
+    // ---- Sibling packets and merged baselines (ADR-16291) ---------------------------
+
+    /// One send split across packets of at most `each` bytes against `ack` merged with `merge`,
+    /// each withholding what the earlier ones carried, until nothing is omitted or 8 packets.
+    fn split_send(
+        enc: &mut SnapshotEncoder,
+        tick: u32,
+        world: &WorldSnapshot,
+        ack: Option<Seq>,
+        merge: &[Seq],
+        each: usize,
+    ) -> Vec<(Vec<u8>, EncodeReport)> {
+        let mut withhold: Vec<NetId> = Vec::new();
+        let mut packets = Vec::new();
+        while packets.len() < 8 {
+            let (bytes, report) = enc
+                .encode_sibling(
+                    NetTick(tick),
+                    world,
+                    ack,
+                    each,
+                    RecordSelection::default(),
+                    SiblingPlan {
+                        merge,
+                        withhold: &withhold,
+                    },
+                )
+                .expect("sibling encodes");
+            withhold.extend_from_slice(&report.included);
+            withhold.sort_unstable();
+            let done = report.omitted.is_empty();
+            packets.push((bytes, report));
+            if done {
+                break;
+            }
+        }
+        packets
+    }
+
+    fn changed_scores(world: &WorldSnapshot, by: u32) -> WorldSnapshot {
+        let mut next = world.clone();
+        for entity in &mut next.entities {
+            if let FieldValue::U32(score) = &mut entity.fields[SCORE] {
+                *score = score.wrapping_add(by);
+            }
+        }
+        next
+    }
+
+    /// With an empty plan, `encode_sibling` writes the same bytes as `encode_selecting`, so a
+    /// send that fits one packet is unchanged on the wire.
+    #[test]
+    fn an_empty_sibling_plan_is_byte_identical_to_encode_selecting() {
+        let (mut a, _) = pair();
+        let (mut b, _) = pair();
+        let mut world = random_world(5, 30);
+        let mut ack = None;
+        for tick in 1..=6u32 {
+            world = changed_scores(&world, tick);
+            let selection = RecordSelection {
+                defer: &[world.entities[3].id],
+                force: &[world.entities[7].id],
+            };
+            let (pa, ra) = a
+                .encode_selecting(NetTick(tick), &world, ack, 600, selection)
+                .expect("selecting");
+            let (pb, rb) = b
+                .encode_sibling(NetTick(tick), &world, ack, 600, selection, SiblingPlan::default())
+                .expect("sibling");
+            assert_eq!(pa, pb, "tick {tick}");
+            assert_eq!(ra, rb, "tick {tick}");
+            ack = Some(ra.seq);
+        }
+    }
+
+    /// One send split across siblings: disjoint records, each within its budget, all against the
+    /// same baseline. The next send names the siblings as a merged baseline, so an unchanged world
+    /// is an empty delta; without the merge it re-sends what the other siblings carried.
+    #[test]
+    fn siblings_are_disjoint_and_a_merged_baseline_carries_them_all() {
+        let (mut enc, mut dec) = pair();
+        let world = random_world(9, 60);
+        let full = enc.encode(NetTick(1), &world, None, 65_536).expect("full");
+        dec.decode(&full).expect("full decodes");
+        let base = dec.latest_baseline();
+        let next = changed_scores(&world, 3);
+        let sent = split_send(&mut enc, 2, &next, base, &[], 100);
+        assert!(
+            sent.len() >= 3,
+            "100-byte packets split 60 updates, got {}",
+            sent.len()
+        );
+        let mut seen: Vec<NetId> = Vec::new();
+        for (bytes, report) in &sent {
+            assert!(bytes.len() <= 100);
+            assert!(!report.complete, "a split send's packets are incomplete");
+            assert_eq!(report.baseline, base);
+            for id in &report.included {
+                assert!(!seen.contains(id), "{id:?} in two siblings");
+                seen.push(*id);
+            }
+            dec.decode(bytes).expect("sibling decodes");
+        }
+        assert_eq!(seen.len(), 60, "the siblings carry every update");
+        let ack = dec.latest_baseline();
+        assert_eq!(ack, Some(sent[sent.len() - 1].1.seq));
+        let merge: Vec<Seq> = sent[..sent.len() - 1].iter().map(|(_, r)| r.seq).collect();
+        // Control: a second encoder in the same state, no merge, re-sends the other siblings.
+        let (bytes, report) = enc
+            .encode_sibling(
+                NetTick(3),
+                &next,
+                ack,
+                65_536,
+                RecordSelection::default(),
+                SiblingPlan {
+                    merge: &merge,
+                    withhold: &[],
+                },
+            )
+            .expect("merged delta");
+        assert!(report.included.is_empty(), "merged: nothing left to send");
+        assert!(report.complete);
+        let got = dec.decode(&bytes).expect("merged delta decodes");
+        assert_eq!(got.snapshot, expected(enc.schema(), &next));
+        let (_, unmerged) = enc
+            .encode_with_report(NetTick(4), &next, ack, 65_536)
+            .expect("unmerged delta");
+        assert_eq!(
+            unmerged.included.len(),
+            60 - sent[sent.len() - 1].1.included.len(),
+            "unmerged, the other siblings' records go again"
+        );
+    }
+
+    /// A lost sibling costs only its own records: the next send merges the siblings that arrived
+    /// and re-sends exactly what the lost one carried.
+    #[test]
+    fn a_lost_sibling_resends_only_its_records() {
+        let (mut enc, mut dec) = pair();
+        let world = random_world(13, 60);
+        let full = enc.encode(NetTick(1), &world, None, 65_536).expect("full");
+        dec.decode(&full).expect("full decodes");
+        let next = changed_scores(&world, 5);
+        let sent = split_send(&mut enc, 2, &next, dec.latest_baseline(), &[], 100);
+        assert!(sent.len() >= 3);
+        let lost = 1;
+        for (i, (bytes, _)) in sent.iter().enumerate() {
+            if i != lost {
+                dec.decode(bytes).expect("sibling decodes");
+            }
+        }
+        let ack = dec.latest_baseline();
+        let merge: Vec<Seq> = sent
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, r))| *i != lost && Some(r.seq) != ack)
+            .map(|(_, (_, r))| r.seq)
+            .collect();
+        let (bytes, report) = enc
+            .encode_sibling(
+                NetTick(3),
+                &next,
+                ack,
+                65_536,
+                RecordSelection::default(),
+                SiblingPlan {
+                    merge: &merge,
+                    withhold: &[],
+                },
+            )
+            .expect("merged delta");
+        assert_eq!(
+            report.included, sent[lost].1.included,
+            "only the lost sibling's records"
+        );
+        let got = dec.decode(&bytes).expect("decodes");
+        assert_eq!(got.snapshot, expected(enc.schema(), &next));
+    }
+
+    /// Full siblings (a join larger than one packet): each is full and incomplete, and the next
+    /// send merges them so the client converges without a second full snapshot.
+    #[test]
+    fn full_siblings_merge_into_one_baseline() {
+        let (mut enc, mut dec) = pair();
+        let world = random_world(17, 50);
+        let sent = split_send(&mut enc, 1, &world, None, &[], 600);
+        assert!(sent.len() >= 2);
+        for (bytes, report) in &sent {
+            assert!(report.is_full && !report.complete);
+            dec.decode(bytes).expect("full sibling decodes");
+        }
+        let ack = dec.latest_baseline();
+        let merge: Vec<Seq> = sent
+            .iter()
+            .map(|(_, r)| r.seq)
+            .filter(|s| Some(*s) != ack)
+            .collect();
+        let (bytes, report) = enc
+            .encode_sibling(
+                NetTick(2),
+                &world,
+                ack,
+                65_536,
+                RecordSelection::default(),
+                SiblingPlan {
+                    merge: &merge,
+                    withhold: &[],
+                },
+            )
+            .expect("merged delta");
+        assert!(report.included.is_empty() && report.complete && !report.is_full);
+        assert_eq!(
+            dec.decode(&bytes).expect("decodes").snapshot,
+            expected(enc.schema(), &world)
+        );
+    }
+
+    /// A merged baseline the decoder never received is `BaselineMissing` and changes nothing.
+    #[test]
+    fn a_missing_merged_baseline_errors_and_keeps_the_state() {
+        let (mut enc, mut dec) = pair();
+        let world = random_world(21, 40);
+        dec.decode(&enc.encode(NetTick(1), &world, None, 65_536).expect("full"))
+            .expect("full decodes");
+        let next = changed_scores(&world, 1);
+        let sent = split_send(&mut enc, 2, &next, dec.latest_baseline(), &[], 100);
+        assert!(sent.len() >= 2, "100-byte packets split 40 updates");
+        dec.decode(&sent[0].0).expect("first sibling decodes");
+        let before = dec.current().cloned();
+        let (bytes, _) = enc
+            .encode_sibling(
+                NetTick(3),
+                &next,
+                Some(sent[0].1.seq),
+                65_536,
+                RecordSelection::default(),
+                SiblingPlan {
+                    merge: &[sent[1].1.seq],
+                    withhold: &[],
+                },
+            )
+            .expect("merged delta");
+        assert_eq!(
+            dec.decode(&bytes),
+            Err(SnapshotError::BaselineMissing { seq: sent[1].1.seq })
+        );
+        assert_eq!(dec.current().cloned(), before);
+    }
+
+    /// The merged list's guards: empty, too long, zero distance, the baseline itself, sequence
+    /// zero and repeats are header errors.
+    #[test]
+    fn malformed_merged_lists_are_rejected() {
+        let schema = test_schema();
+        let body = |n: u64, backs: &[u64]| {
+            let mut w = BitWriter::new();
+            w.write_bits(u64::from(schema.layout_hash()), 32);
+            w.write_bits(FLAG_COMPLETE | FLAG_MERGED, 8);
+            w.write_varint(5);
+            w.write_varint(5);
+            w.write_varint(4);
+            w.write_varint(n);
+            for &b in backs {
+                w.write_varint(b);
+            }
+            w.write_varint(0);
+            framed(&w.finish())
+        };
+        let cases: [(u64, &[u64]); 6] = [
+            (0, &[]),
+            (MAX_MERGED_BASELINES as u64 + 1, &[]),
+            (1, &[0]),
+            (1, &[1]),
+            (1, &[5]),
+            (2, &[2, 2]),
+        ];
+        for (n, backs) in cases {
+            let mut dec = SnapshotDecoder::new(schema.clone());
+            let got = dec.decode(&body(n, backs));
+            assert!(
+                matches!(got, Err(SnapshotError::InvalidHeader(_) | SnapshotError::Bits(_))),
+                "n {n} backs {backs:?}: {got:?}"
+            );
+        }
+        // A full packet may not carry the flag.
+        let mut w = BitWriter::new();
+        w.write_bits(u64::from(schema.layout_hash()), 32);
+        w.write_bits(FLAG_FULL | FLAG_MERGED, 8);
+        w.write_varint(5);
+        w.write_varint(5);
+        w.write_varint(0);
+        w.write_varint(1);
+        w.write_varint(1);
+        w.write_varint(0);
+        let got = SnapshotDecoder::new(schema.clone()).decode(&framed(&w.finish()));
+        assert_eq!(
+            got,
+            Err(SnapshotError::InvalidHeader("full packet with a merged baseline"))
+        );
+    }
+
+    /// 300 split sends with 20 % packet loss and a changing world wrap both baseline rings many
+    /// times: no decode error, and one final unlossy send leaves the receiver exact.
+    #[test]
+    fn split_sends_under_loss_wrap_the_rings_and_stay_exact() {
+        let (mut enc, mut dec) = pair();
+        let mut rng = Rng::new(77);
+        let mut world = random_world(29, 80);
+        // seq -> send index, for the seqs the decoder applied.
+        let mut applied: Vec<(Seq, u32)> = Vec::new();
+        let mut merges = 0usize;
+        for send in 1..=300u32 {
+            for entity in &mut world.entities {
+                if rng.below(4) == 0 {
+                    entity.fields[SCORE] = FieldValue::U32(rng.next_u64() as u32);
+                }
+            }
+            let ack = dec.latest_baseline();
+            let group = ack.and_then(|a| applied.iter().find(|(s, _)| *s == a).map(|(_, g)| *g));
+            let merge: Vec<Seq> = applied
+                .iter()
+                .filter(|(s, g)| Some(*g) == group && Some(*s) != ack && enc.has_baseline(*s))
+                .map(|(s, _)| *s)
+                .collect();
+            merges += usize::from(!merge.is_empty());
+            for (bytes, report) in split_send(&mut enc, send, &world, ack, &merge, 80) {
+                if rng.below(5) == 0 {
+                    continue;
+                }
+                dec.decode(&bytes)
+                    .unwrap_or_else(|e| panic!("send {send} seq {:?}: {e:?}", report.seq));
+                applied.push((report.seq, send));
+            }
+            applied.retain(|(s, _)| dec.has_baseline(*s));
+        }
+        assert!(merges > 100, "merged baselines in use: {merges}");
+        assert!(
+            enc.next_seq().0 > 3 * DEFAULT_BASELINE_CAPACITY as u32,
+            "the rings wrapped"
+        );
+        let ack = dec.latest_baseline();
+        let group = ack.and_then(|a| applied.iter().find(|(s, _)| *s == a).map(|(_, g)| *g));
+        let merge: Vec<Seq> = applied
+            .iter()
+            .filter(|(s, g)| Some(*g) == group && Some(*s) != ack && enc.has_baseline(*s))
+            .map(|(s, _)| *s)
+            .collect();
+        let last = split_send(&mut enc, 301, &world, ack, &merge, 65_536);
+        assert_eq!(last.len(), 1);
+        let got = dec.decode(&last[0].0).expect("final decodes");
+        assert_eq!(got.snapshot, expected(enc.schema(), &world));
     }
 }

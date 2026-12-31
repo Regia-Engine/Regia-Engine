@@ -38,7 +38,7 @@ The combo box, the candidate count and **Freeze** are focusable. The tab does no
 - With no `MotionMatching` entity the character list is empty and the table has nothing to show.
 - Freeze keeps the report on screen. It does not pause the game.
 - The candidate table stops at 32 rows, which is the matcher's top-k limit.
-- The database editor window is not saved as a layout tab. Closing it leaves the **Motion Matching** tab where it was.
+- An open database editor window is saved with the layout as the tab `utility:motion_db`, beside **Motion Matching**, with its path and window rectangle (editor layout version 5, ADR-15815). An open record sets the path, and a missing path clears one already typed. An absent record leaves a path already typed. Closing the window removes that tab and leaves **Motion Matching** where it was. A layout file from an older editor leaves the window closed.
 
 ## See also
 

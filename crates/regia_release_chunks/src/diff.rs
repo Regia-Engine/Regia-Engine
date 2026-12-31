@@ -807,7 +807,7 @@ fn manifest_files(path: &Path) -> Result<Vec<PathBuf>, ChunkError> {
 }
 
 fn load_manifest_file(path: &Path) -> Result<Manifest, ChunkError> {
-    let text = fs::read_to_string(path).map_err(|err| {
+    let text = regia_core::regular_file::read_to_string(path).map_err(|err| {
         ChunkError::new(
             "release_input",
             format!("cannot read manifest {}: {err}", path.display()),

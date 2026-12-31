@@ -160,7 +160,7 @@ fn find_unused(root: &Path, set: AssetSet) -> UnusedRun {
     let _span = tracing::info_span!(target: "regia_editor", "content_unused_run").entered();
     let rules_path = root.join("config").join("validation.ron");
     let file = if rules_path.is_file() {
-        let loaded = std::fs::read_to_string(&rules_path)
+        let loaded = regia_agent::confined_fs::read_to_string(&rules_path)
             .map_err(|e| e.to_string())
             .and_then(|text| ValidationFile::from_ron(&text).map_err(|e| e.to_string()));
         match loaded {
@@ -411,9 +411,9 @@ pub fn delete_unused(world: &mut World, paths: &[String]) -> Result<Vec<String>,
             ));
         }
         let full = root.join(rel);
-        let bytes = std::fs::read(&full)
+        let bytes = regia_agent::confined_fs::read(&full)
             .map_err(|e| error("unused_read_failed", format!("cannot read {rel}: {e}")))?;
-        let meta = std::fs::read(regia_asset::meta_path_for(&full)).ok();
+        let meta = regia_agent::confined_fs::read(regia_asset::meta_path_for(&full)).ok();
         files.push(DeletedFile { full, bytes, meta });
     }
     for (done, file) in files.iter().enumerate() {
@@ -535,9 +535,7 @@ fn delete_dialog(ctx: &egui::Context, world: &mut World) {
     };
     let mut close = false;
     let mut confirmed = false;
-    egui::Window::new(tr!("ed-content-unused-confirm-title", "Delete unused assets"))
-        .collapsible(false)
-        .resizable(false)
+    crate::dialog_chrome::dialog(tr!("ed-content-unused-confirm-title", "Delete unused assets"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(tr!(
@@ -557,15 +555,13 @@ fn delete_dialog(ctx: &egui::Context, world: &mut World) {
                     ));
                 }
             });
-            ui.horizontal(|ui| {
-                if ui
-                    .button(tr!("ed-content-unused-confirm-delete", "Delete"))
+            crate::dialog_chrome::footer(ui, |ui| {
+                if crate::dialog_chrome::danger(ui, &tr!("ed-content-unused-confirm-delete", "Delete"))
                     .clicked()
                 {
                     confirmed = true;
                 }
-                if ui
-                    .button(tr!("ed-content-unused-confirm-cancel", "Cancel"))
+                if crate::dialog_chrome::secondary(ui, &tr!("ed-content-unused-confirm-cancel", "Cancel"))
                     .clicked()
                     || ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {

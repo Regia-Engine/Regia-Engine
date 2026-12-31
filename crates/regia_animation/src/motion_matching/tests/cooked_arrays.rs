@@ -48,7 +48,7 @@ fn stop_db() -> (MotionDatabase, Vec<AnimationClip>) {
 
 #[test]
 fn the_cooked_payload_carries_the_clip_speed_and_arc_length_arrays() {
-    assert_eq!(COOKED_MOTIONDB_VERSION, 4);
+    assert_eq!(COOKED_MOTIONDB_VERSION, 5);
     let db = source_db();
     let payload = db.to_cooked_payload().expect("cook");
     assert_eq!(
@@ -225,10 +225,10 @@ fn an_older_cooked_database_migrates_to_the_current_version() {
     assert!(migrate_cooked_motiondb(&[0u8; 4]).is_err());
 }
 
-/// A version-3 payload (arc lengths, no host list) loads and rewrites at version 4. A payload
-/// one version past the current one is refused.
+/// A version-3 payload (arc lengths, no host list) loads and rewrites at the current version. A
+/// payload one version past the current one is refused.
 #[test]
-fn motiondb_cooked_v3_upgrades_to_v4() {
+fn motiondb_cooked_v3_upgrades_to_the_current_version() {
     let db = source_db();
     let fresh = db.to_cooked_payload().expect("cook");
     let v3 = db.to_cooked_payload_v3().expect("v3 layout");
@@ -253,15 +253,41 @@ fn motiondb_cooked_v3_upgrades_to_v4() {
     assert!(upgraded.host_distance_clips().is_empty());
     assert_eq!(upgraded.to_cooked_payload().expect("cook"), fresh);
 
-    let future = payload_at_version(&fresh, 5);
+    let future = payload_at_version(&fresh, COOKED_MOTIONDB_VERSION as u8 + 1);
     assert_eq!(
         MotionDatabase::from_cooked_payload(&future).expect_err("refuse"),
         MotionMatchError::UnsupportedFormatVersion {
-            found: 5,
+            found: COOKED_MOTIONDB_VERSION + 1,
             supported: COOKED_MOTIONDB_VERSION
         }
     );
     assert!(migrate_cooked_motiondb(&future).is_err());
+}
+
+/// A version-4 payload loads as the same database and rewrites as a fresh cook: only the version
+/// and the hash change. Version 4 has no section after its body, so such bytes are refused.
+#[test]
+fn motiondb_cooked_v4_upgrades_by_its_version_alone() {
+    let db = source_db();
+    let fresh = db.to_cooked_payload().expect("cook");
+    let v4 = db.to_cooked_payload_v4().expect("v4 layout");
+    assert_eq!(MotionDatabase::cooked_payload_version(&v4).expect("v"), 4);
+    assert_eq!(v4.len(), fresh.len());
+    assert_eq!(v4[1..v4.len() - 8], fresh[1..fresh.len() - 8]);
+    let loaded = MotionDatabase::from_cooked_payload(&v4).expect("v4 loads");
+    assert!(loaded.schema().custom_channels.is_empty());
+    assert_eq!(migrate_cooked_motiondb(&v4).expect("migrate"), fresh);
+
+    // The same bytes with a tail behind the body and a correct hash.
+    let mut body = v4[..v4.len() - 8].to_vec();
+    body.push(0);
+    let mut hash = super::super::Fnv1a::new();
+    hash.write(&body);
+    body.extend_from_slice(&hash.finish().to_le_bytes());
+    assert!(matches!(
+        MotionDatabase::from_cooked_payload(&body),
+        Err(MotionMatchError::CorruptDatabase(_))
+    ));
 }
 
 /// Copy `payload` with its postcard version byte replaced and the content hash recomputed.

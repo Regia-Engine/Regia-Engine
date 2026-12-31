@@ -38,6 +38,8 @@ fn unique_project() -> PathBuf {
     std::fs::create_dir_all(&agent_config).expect("project dir");
     // The scripts send many mutating calls per second; the default budget is 50.
     std::fs::write(agent_config.join("agent.toml"), "rate_limit_per_second = 10000\n").expect("agent.toml");
+    // The scripts change the running game directly, which needs the drive seat.
+    std::fs::write(dir.join("Regia.toml"), "[agent]\nseat = \"drive\"\n").expect("Regia.toml");
     dir
 }
 

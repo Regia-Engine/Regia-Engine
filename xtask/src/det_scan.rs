@@ -1080,7 +1080,7 @@ fn scan_files(
 
 /// The `.rs` files of a module directory, without the files a `#[cfg(test)] mod name;` line of the
 /// same directory declares (a test-only file is not step code).
-fn collect_module_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_module_files(dir: &Path, out: &mut Vec<PathBuf>) {
     collect_module_files_in(dir, &BTreeSet::new(), out);
 }
 
@@ -1278,7 +1278,7 @@ fn check_clippy(dir: &Path, rel: &str, root_clippy: &BTreeSet<String>, problems:
     }
 }
 
-fn rel_path(root: &Path, file: &Path) -> String {
+pub(crate) fn rel_path(root: &Path, file: &Path) -> String {
     file.strip_prefix(root)
         .unwrap_or(file)
         .components()
@@ -1577,7 +1577,7 @@ fn blank_comments_and_literals(text: &str) -> String {
 }
 
 /// Retain only actual line comments for waiver parsing; literal text cannot grant a waiver.
-fn blank_source(text: &str) -> (String, BTreeMap<usize, String>) {
+pub(crate) fn blank_source(text: &str) -> (String, BTreeMap<usize, String>) {
     let c: Vec<char> = text.chars().collect();
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(
@@ -1685,7 +1685,7 @@ fn blank_source(text: &str) -> (String, BTreeMap<usize, String>) {
 }
 
 /// `blanked` without the items under `#[cfg(test)]` or `#[cfg(all(test, ..))]`, line numbers kept.
-fn without_test_items(blanked: &str) -> String {
+pub(crate) fn without_test_items(blanked: &str) -> String {
     let mut c: Vec<char> = blanked.chars().collect();
     let text: String = c.iter().collect();
     for marker in ["#[cfg(test)]", "#[cfg(all(test"] {
@@ -1776,11 +1776,25 @@ mod tests {
         assert_eq!(json["problems"], serde_json::json!([]), "{json}");
     }
 
-    /// Walks the resolved dependency closure of workspace crate `krate` (every kind, or with
+    /// Lists the dependency closure of workspace crate `krate` for every target (every kind, or with
     /// `normal_only` the normal dependencies) and fails on any ECS, app, physics, platform or GPU crate.
+    ///
+    /// `cargo tree -p` resolves the features `krate` itself asks for, as a sim build does. The graph of
+    /// `cargo metadata` unifies features over the whole workspace, where another member turns on
+    /// `regia_tune/ecs`, and would report a `bevy_ecs` that no sim build links.
     fn assert_no_ecs_in_closure(krate: &str, normal_only: bool) {
+        let kinds = if normal_only { "normal" } else { "normal,build,dev" };
         let output = std::process::Command::new(env!("CARGO"))
-            .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+            .args([
+                "tree",
+                "--locked",
+                "--offline",
+                "--target",
+                "all",
+                "--prefix",
+                "none",
+            ])
+            .args(["--format", "{p}", "-e", kinds, "-p", krate])
             .current_dir(workspace_root())
             .output()
             .expect("read the resolved Cargo dependency graph");
@@ -1789,23 +1803,20 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).expect("Cargo JSON");
-        let packages = metadata["packages"].as_array().expect("packages");
-        let root = packages
-            .iter()
-            .find(|p| p["name"] == krate)
-            .unwrap_or_else(|| panic!("{krate} must be a standalone workspace crate"));
-        let nodes = metadata["resolve"]["nodes"].as_array().expect("resolved nodes");
-        let mut pending = vec![root["id"].as_str().expect("package id")];
-        let mut visited = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let package = packages.iter().find(|p| p["id"] == id).expect("resolved package");
-            let name = package["name"].as_str().expect("package name");
+        let tree = String::from_utf8(output.stdout).expect("package names are UTF-8");
+        let names: BTreeSet<&str> = tree
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert!(
+            names.contains(krate) && names.contains("regia_detsim"),
+            "{krate}: the tree lists the crate and its math: {names:?}"
+        );
+        for name in names {
+            // The task pool of `regia_detsim::par` (ADR-16119) and its platform shim hold no ECS.
+            let task_pool = matches!(name, "bevy_tasks" | "bevy_platform");
             assert!(
-                !name.starts_with("bevy_")
+                (task_pool || !name.starts_with("bevy_"))
                     && !name.starts_with("rapier")
                     && !matches!(
                         name,
@@ -1820,32 +1831,6 @@ mod tests {
                     ),
                 "{krate} dependency closure contains {name}"
             );
-            let node = nodes.iter().find(|n| n["id"] == id).expect("resolved node");
-            if normal_only {
-                // `deps[].dep_kinds[].kind` is null for a normal dependency, "dev" or "build" otherwise.
-                pending.extend(
-                    node["deps"]
-                        .as_array()
-                        .expect("dependency rows")
-                        .iter()
-                        .filter(|dep| {
-                            dep["dep_kinds"]
-                                .as_array()
-                                .expect("dependency kinds")
-                                .iter()
-                                .any(|kind| kind["kind"].is_null())
-                        })
-                        .map(|dep| dep["pkg"].as_str().expect("dependency id")),
-                );
-            } else {
-                pending.extend(
-                    node["dependencies"]
-                        .as_array()
-                        .expect("dependency ids")
-                        .iter()
-                        .map(|dependency| dependency.as_str().expect("dependency id")),
-                );
-            }
         }
     }
 

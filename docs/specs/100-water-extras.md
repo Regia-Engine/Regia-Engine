@@ -98,6 +98,12 @@ height. Two things draw:
   water column (total internal reflection). The reflected share is Schlick's approximation at the
   incident angle.
 
+**The side of a ribbon** (ADR-17421). A fragment of a plane or outline body shows its underside when the
+eye is lower than it, and one of a mesh body when the eye is under the plane of its triangle. A ribbon can be steep, so its fragments use the side of the surface: the
+mesh winds every ribbon triangle downward and `@builtin(front_facing)` is the underside. The vertex
+`grade` (rise along the flow, 0 on other bodies) tilts the underside's rest normal, and the top's where
+the ribbon falls toward the eye. Lava is drawn from both sides (ADR-16606).
+
 Caustics and sun shafts are an opt-in pass (`WaterCaustics`, § 10, ADR-2432); off, nothing is drawn.
 Ribbons are not fogged (no `underwater_at` for them);
 a plane's rectangle ends the fog at its border. The eye test uses the authored body, so an ocean
@@ -110,15 +116,17 @@ plane answers its FFT surface (the CPU mirror), not the drawn stand-in swell.
 `WaterLayer` marks itself as a dedicated water pass (`TranslucentLayer::is_water_pass`, ADR-11579).
 When GPU timing is on, `FrameRenderer` records the water in its own `"water"` render pass inside
 `translucent_hdr` (HDR frames) or `translucent_layers` (display frames), bracketed by node-owned
-timestamps (`WATER_HDR_QUERY_BASE` 51..53 or `WATER_LDR_QUERY_BASE` 53..55). The resolved duration
+timestamps (`WATER_HDR_QUERY_BASE` 54..56 or `WATER_LDR_QUERY_BASE` 56..58). The resolved duration
 appears in `GpuTimings::water_ms` (inside `post_ms`), `GpuTimings::passes()`,
 `GpuTimings::node_passes()`, `GpuTimings::report()`, the frame profiler (`profiler.frame`,
 `profiler.capture`), `render.graph`, `play.hitch_report` (`gpu_passes.water_ms`), telemetry
 (`gpu_pass_ms.water`), `regia bench` (`gpu_passes_p50_ms.water`), and `water.state`
 (`last_frame.frame_gpu_ms`). The split keeps the layer order and draws each layer's decals before
-it, as the unsplit pass does. Only the first contiguous run of water layers in a frame is
-timestamped: a later run (water layers with another layer between them) still draws in its own
-`"water"` pass, but its time is not in `water_ms`.
+it, as the unsplit pass does. Every contiguous run of water layers in a frame is timestamped
+(the first HDR run at `54..56`, the first LDR run at `56..58`, and any later interleaved runs
+separated by non-water layers in dynamically allocated pairs past `TIMESTAMP_QUERIES` up to the
+4096-query limit, ADR-16620), and `GpuTimings::water_ms` sums all water runs while excluding
+intervening non-water passes.
 
 For isolated diagnostics without frame GPU timing enabled, `WaterGpu::time_draw` still draws the
 armed water once more into a private `Rgba16Float` target (the viewport, each side clamped to 2048)

@@ -101,11 +101,12 @@ impl MaterialRepairEffect {
 /// the strength by that same peak, not a perceptual tolerance.
 pub const EMISSIVE_PRODUCT_REL_TOLERANCE: f64 = 1e-9;
 
-/// Most findings one material can record in a single pass.
+/// Most findings a material of ordinary content records in a single pass: a figure for tests that
+/// bound the lint's work without a clock, not a limit the lint enforces.
 ///
-/// Document-level rows (`extensions_used`, `extension_nesting`, image-source
-/// indices) sit outside that per-material count. Callers assert the cap below
-/// instead of a wall-clock budget.
+/// Unknown extensions and invalid indices each add a row of their own, so a damaged or hostile
+/// material can record more. Document-level rows (`extensions_used`, `extension_nesting`,
+/// image-source indices) are not counted per material.
 pub const MAX_FINDINGS_PER_MATERIAL: usize = 24;
 
 /// Deepest extension JSON value the coverage walk enters (ADR-8392).
@@ -342,11 +343,6 @@ fn lint_materials_with_checkpoint(
     validate_document(document)?;
     let mut repaired = document.clone();
     let first = repair(&mut repaired, settings, checkpoint)?;
-    let material_count = repaired
-        .get("materials")
-        .and_then(Value::as_array)
-        .map_or(0, |materials| materials.len());
-    debug_assert!(first.findings.len() <= material_count * MAX_FINDINGS_PER_MATERIAL + 4);
     let changed = fix && repaired != *document;
     let remaining = if fix {
         repair(&mut repaired.clone(), settings, checkpoint)?.findings

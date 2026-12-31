@@ -32,7 +32,7 @@ use regia_scene::level::current_settings;
 use regia_scene::prelude::{EntityGuid, Transform};
 use serde_json::{Value, json};
 
-use crate::command::{CommandGroup, EditorCommand, SpawnEntities};
+use crate::command::{CommandGroup, SpawnEntities};
 use crate::selection::{SelectMode, Selection};
 use crate::viewport_agent::Handler;
 use crate::world_settings::SetLevelSettings;
@@ -201,7 +201,7 @@ pub fn add_to_level(world: &mut World) -> Result<AddedSun, AddSunError> {
     };
     let guid = Guid::new_random();
     let translation = crate::shapes::viewport_file_translation(world, None);
-    let mut spawn = SpawnEntities::new_entity(
+    let spawn = SpawnEntities::new_entity(
         world,
         guid,
         SUN_ENTITY_NAME,
@@ -213,14 +213,12 @@ pub fn add_to_level(world: &mut World) -> Result<AddedSun, AddSunError> {
     .and_then(|command| command.with_component(world, &light))
     .map_err(|e| AddSunError::Build(e.to_string()))?;
     let mut group = CommandGroup::new("Add preview sun and sky");
-    spawn.apply(world);
-    group.push(Box::new(spawn));
+    crate::command::apply_next(world, &mut group.commands, Box::new(spawn));
     let mut settings = current_settings(world);
     let cleared_time_of_day = settings.atmosphere.time_of_day.take().is_some();
     if cleared_time_of_day {
-        let mut clock = SetLevelSettings::capture(world, settings, "atmosphere.time_of_day", false);
-        clock.apply(world);
-        group.push(Box::new(clock));
+        let clock = SetLevelSettings::capture(world, settings, "atmosphere.time_of_day", false);
+        crate::command::apply_next(world, &mut group.commands, Box::new(clock));
     }
     crate::undo_agent::push_discrete(world, Box::new(group));
     let entity = world

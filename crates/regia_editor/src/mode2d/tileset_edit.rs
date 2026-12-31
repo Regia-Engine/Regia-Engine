@@ -344,7 +344,7 @@ pub fn edit_tile(
         what: what.clone(),
     };
     let mut boxed: Box<dyn EditorCommand> = Box::new(command);
-    boxed.apply(world);
+    boxed.apply_or_unwind(world);
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.push(boxed);
     if !coalesce {
@@ -508,6 +508,7 @@ pub fn tileset_from_image(
             spacing: grid.spacing,
             margin: grid.margin,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         },
         grid,
         cells,

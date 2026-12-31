@@ -61,7 +61,7 @@ impl FrameRenderer {
         &mut self,
         faces: impl FnOnce(&mut Self) -> Result<R, RenderError>,
     ) -> Result<R, RenderError> {
-        let saved_up = self.camera_up;
+        let saved_up = (self.camera_up, self.next_view_up.take(), self.view_up);
         // Reflections show the world, not debug lines.
         let gizmos = self.gizmos.take();
         // The probe's faces are not the frame the scene export describes.
@@ -76,6 +76,7 @@ impl FrameRenderer {
         // - the faces place their own (unpaged) cascades and clear the kept placements, which
         //   moved every shadow edge by a texel phase on the next frame.
         let anchors = self.cascade_anchors;
+        let extra_anchors = self.extra_anchors;
         let near_anchor = self.near_anchor;
         let prev_view_proj = self.prev_view_proj;
         let have_prev_vp = self.have_prev_vp;
@@ -87,6 +88,7 @@ impl FrameRenderer {
         let result = faces(self);
         self.capturing_probe = false;
         self.cascade_anchors = anchors;
+        self.extra_anchors = extra_anchors;
         self.near_anchor = near_anchor;
         self.prev_view_proj = prev_view_proj;
         self.have_prev_vp = have_prev_vp;
@@ -95,7 +97,7 @@ impl FrameRenderer {
         self.prev_joints = prev_joints;
         self.prev_pre_exposure = prev_pre_exposure;
         self.cut.suspended -= 1;
-        self.camera_up = saved_up;
+        (self.camera_up, self.next_view_up, self.view_up) = saved_up;
         self.gizmos = gizmos;
         self.scene_export = export;
         result
@@ -538,6 +540,21 @@ impl FrameRenderer {
         self.ddgi.settings != before
     }
 
+    /// Records why the internal resolution was chosen (ADR-16436). The next view copies the
+    /// token into [`crate::FrameExtent::resolution_reason`].
+    pub fn set_resolution_reason(&mut self, reason: crate::resolution_policy::ResolutionReason) {
+        self.resolution_reason = reason;
+    }
+
+    /// Settled probes traced per frame (ADR-16455).
+    ///
+    /// `None` uses the Apple-GPU hint on an Apple adapter and the authored cadence elsewhere.
+    /// `Some(0)` keeps the authored cadence on every adapter. `Some(n)` caps settled probes at
+    /// `n` on every adapter and does not turn the young-probe select on.
+    pub fn set_probe_updates_per_frame(&mut self, probes: Option<u32>) {
+        self.ddgi.probe_updates_per_frame = probes;
+    }
+
     /// The quality tier last applied by [`Self::set_dynamic_gi_tier`].
     #[must_use]
     pub fn dynamic_gi_tier(&self) -> crate::DynamicGiTier {
@@ -562,5 +579,19 @@ impl FrameRenderer {
             gpu_stages_ms: timings.gi_stages_ms,
             pyramid: self.ddgi.pyramid_stats(),
         }
+    }
+
+    /// Resident memory, high-watermark, reuse and drop counters for DDGI's bounded ray scratch
+    /// (ADR-7870, ADR-10133, ADR-10745).
+    #[must_use]
+    pub fn ddgi_ray_scratch_stats(&self) -> crate::DdgiRayScratchStats {
+        self.ddgi.ray_scratch_stats()
+    }
+
+    /// Drops the GPU irradiance probe buffers (including the bounded ray scratch) and resets
+    /// resident probe memory to zero while preserving cumulative allocation, reuse, drop and
+    /// high-watermark counters. The next active probe frame allocates fresh buffers.
+    pub fn release_ddgi_resources(&mut self) {
+        self.ddgi.release_gpu();
     }
 }

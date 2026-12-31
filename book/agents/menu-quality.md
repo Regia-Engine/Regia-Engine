@@ -103,7 +103,7 @@ subsystems or pipeline builds; keep the existing `FrameLoadBudget` for those.
 ```sh
 cargo test -p regia_framework --lib auto_quality::menu
 cargo test -p regia_render --lib menu_upload
-cargo test -p regia_agent --lib quality
+cargo test -p regia_agent_core -p regia_agent_render -p regia_agent_sim -p regia_agent_world --lib quality
 cargo test -p regia_framework --test menu_cached_ceiling
 ```
 

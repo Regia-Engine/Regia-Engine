@@ -147,9 +147,9 @@ const READ_ALLOWANCES: &[(&str, &str, &str)] = &[
     (
         "match.save_info",
         "its name says `save`",
-        "`save_info` names the `.matchsave` file it inspects (ADR-10372): `match_save::save_info` takes \
-         no world, opens the file read-only and answers its header, sections and seats; it writes \
-         nothing (`match.save` is the play method that writes) (ADR-11459)",
+        "`save_info` names the `.matchsave` file it inspects (ADR-10372): `match_save::save_info` only \
+         resolves the path against the world's allowed roots, opens the file read-only and answers its \
+         header, sections and seats; it writes nothing (`match.save` is the play method that writes) (ADR-11459)",
     ),
     (
         "agent.toolsets",
@@ -157,6 +157,12 @@ const READ_ALLOWANCES: &[(&str, &str, &str)] = &[
         "`enable` and `disable` change which method groups the MCP session lists (ADR-11271): no world, \
          project or file state changes, and no permission is granted or removed, since every call of a \
          listed method still passes its own permission class (ADR-12380)",
+    ),
+    (
+        "terrain.grass_set",
+        "its name says `set`",
+        "`grass_set` names the set of grass classes it returns (ADR-16654): the handler reads the terrain \
+         grass handle and writes nothing (`terrain.load_grass_set` is the method that changes the set)",
     ),
 ];
 

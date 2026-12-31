@@ -637,7 +637,7 @@ fn controls(ui: &mut egui::Ui, panel: &mut StateTreePanel, entity: Entity) {
         if ui.button(tr!("ed-state-tree-panel-restart", "Restart")).clicked() {
             panel.queue("statetree.control", json!({ "entity": bits, "op": "restart" }));
         }
-        ui.text_edit_singleline(&mut panel.event_text);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.event_text));
         if ui
             .button(tr!("ed-state-tree-panel-send-event", "Send event"))
             .clicked()
@@ -652,7 +652,7 @@ fn state_line(ui: &mut egui::Ui, state: &StateRow) -> Option<(String, DebugSwitc
     let mut change = None;
     ui.horizontal(|ui| {
         ui.add_space(state.depth as f32 * 14.0);
-        let mut name = egui::RichText::new(&state.name).monospace();
+        let mut name = egui::RichText::new(&state.name);
         if state.active {
             name = name.strong().color(egui::Color32::from_rgb(120, 220, 120));
         }

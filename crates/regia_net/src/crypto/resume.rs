@@ -82,8 +82,13 @@ const FLAG_PASSWORD_VERIFIED: u8 = 1;
 
 const _: () = assert!(TICKET_HEADER_BYTES + CLAIMS_BYTES + TAG_BYTES == RESUMPTION_TICKET_BYTES);
 // The largest `ResumeInit`, version stamp included, fits its padded size.
-const _: () =
-    assert!(5 + RESUME_INIT_FIELD_BYTES + MAX_RESUME_NOISE_BYTES + MAX_STAMP_BYTES <= RESUME_INIT_BYTES);
+const _: () = assert!(
+    5 + RESUME_INIT_FIELD_BYTES
+        + MAX_RESUME_NOISE_BYTES
+        + MAX_STAMP_BYTES
+        + crate::presentation::MARKER.len()
+        <= RESUME_INIT_BYTES
+);
 
 /// Why a server did not resume a `ResumeInit` (ADR-8858). Every refusal but
 /// [`ResumeRefusal::OtherBlock`] (answered [`ResumeRetry`]), [`ResumeRefusal::Psk`] and

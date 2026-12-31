@@ -6,7 +6,7 @@
 //! [`move_capsule`] for the horizontal part (walls, steps, ledges, roofs, the stick-down) and owns
 //! the vertical part the walker's integrator asks for:
 //!
-//! - standing (the feet within [`STEP_SLACK_M`] of the floor) and not rising: the capsule mover sticks
+//! - standing (the feet at most [`STEP_SLACK_M`] over the floor and at most a step under it) and not rising: the capsule mover sticks
 //!   the feet to the floor within `snap` (its `step_down_m`); a larger drop leaves the walker in the
 //!   air at its height;
 //! - in the air, or rising: the feet move by the vertical displacement; a floor above them lands
@@ -82,7 +82,10 @@ impl DetMover for GeomMover<'_> {
             .support(self.state, feet[0], feet[2], feet[1] + step_height + STEP_SLACK_M)
             .floor
             .y;
-        let standing = feet[1] <= floor_here + STEP_SLACK_M;
+        // A floor over the feet by more than a step is the rock the body is in, not one it stands on:
+        // that body takes the airborne branch below, which lands it on the floor.
+        let standing =
+            feet[1] <= floor_here + STEP_SLACK_M && floor_here <= feet[1] + step_height + STEP_SLACK_M;
         let stick = standing && delta[1] <= 0.0;
         let mv = move_capsule(self.geom, self.state, &params, feet, [delta[0], delta[2]], stick);
         let floor = mv.support.floor.y;

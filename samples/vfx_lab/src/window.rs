@@ -285,7 +285,7 @@ fn orbit_pose(state: &OrbitState) -> (Vec3, Quat) {
     );
     let eye = state.target + forward * state.distance;
     let look = (state.target - eye).normalize_or_zero();
-    let rotation = Quat::from_rotation_arc(-Vec3::Z, look);
+    let rotation = regia_render::view_math::level_look_rotation(look);
     (eye, rotation)
 }
 

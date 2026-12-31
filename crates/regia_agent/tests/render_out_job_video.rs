@@ -110,7 +110,7 @@ struct Run {
 }
 
 fn run(tag: &str, seq: &str) -> Run {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-video-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-video-{tag}"));
     std::fs::create_dir_all(project.join("cine")).expect("cine dir");
     std::fs::create_dir_all(project.join("movies")).expect("movies dir");
     std::fs::write(project.join("cine/main.seq.ron"), seq).expect("sequence");

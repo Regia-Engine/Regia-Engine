@@ -61,7 +61,7 @@ static LOADER_LIST_MOST_HOLDERS: std::sync::atomic::AtomicU32 = std::sync::atomi
 /// The OpenXR device open creates an instance and a device of its own. It takes the same lock
 /// the window and headless paths take, so those lists are not walked from two threads. Only the
 /// Vulkan targets open that device (`xr_vulkan`), so only they build this.
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub(crate) fn with_loader_list_lock<T>(body: impl FnOnce() -> T) -> T {
     let _guard = loader_list_lock();
     body()
@@ -184,6 +184,27 @@ pub fn request_device_locked(
     crate::driver_watch::watch("GPU device creation", || {
         regia_core::tasks::block_on(adapter.request_device(descriptor))
     })
+}
+
+/// Asynchronous device request: goes through [`request_device_locked`] on native targets so the
+/// Vulkan loader-list lock is held, and awaits `adapter.request_device` directly on `wasm32`
+/// where browser promises cannot be blocked on.
+///
+/// # Errors
+///
+/// wgpu's [`wgpu::RequestDeviceError`] (an unsupported feature or limit, a lost adapter).
+pub(crate) async fn request_device_async(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        request_device_locked(adapter, descriptor)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        adapter.request_device(descriptor).await
+    }
 }
 
 /// Creates a [`wgpu::Instance`] while holding a process-wide lock.
@@ -400,11 +421,26 @@ pub(crate) fn require_hardware_adapter(info: &wgpu::AdapterInfo, selection: &cra
     check_hardware_adapter_with(require_adapter_mode(), requested_name.as_deref(), info, selection);
 }
 
+/// Counts every queue submission of the process for the suspended-submit audit (spec 140 § 4
+/// rule 1): bakes, readbacks and other one-off work submit on the `wgpu::Queue` directly.
+fn observe_submits() {
+    #[cfg(regia_submit_observer)]
+    wgpu::hal::submit_observer::install(regia_platform::note_gpu_submit);
+}
+
+/// The count of a [`TrackedQueue`] submit in a build whose wgpu-hal has no submit observer
+/// (upstream wgpu-hal, the browser): there the frame path is all that can be counted.
+fn note_untracked_backend_submit() {
+    #[cfg(not(regia_submit_observer))]
+    regia_platform::note_gpu_submit();
+}
+
 /// Creates a new instance under the loader-list lock (the body of [`create_instance`]), with the
 /// vendor upscalers' creation hooks when `vendor_hooks` is set and the build has one.
 fn new_instance(descriptor: wgpu::InstanceDescriptor, vendor_hooks: bool) -> wgpu::Instance {
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::DEVICE);
     INSTANCE_CREATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    observe_submits();
     ensure_driver_shader_cache_dir();
     let _guard = loader_list_lock();
     let vulkan = descriptor.backends.contains(wgpu::Backends::VULKAN);
@@ -436,7 +472,7 @@ const NVIDIA_SHADER_CACHE_PATH_ENV: &str = "__GL_SHADER_DISK_CACHE_PATH";
 /// out of the per-user cache, which the driver cleans on every store once that cache is over its
 /// size cap. A new tree has no such directory yet.
 fn ensure_driver_shader_cache_dir() {
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
         create_driver_shader_cache_dir(std::env::var_os(NVIDIA_SHADER_CACHE_PATH_ENV).as_deref());
     }
 }
@@ -556,7 +592,11 @@ pub fn instance_backends() -> wgpu::Backends {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        crate::backend_policy::instance_backends_for_os(std::env::consts::OS)
+        // A session restarted after a device loss stays on the backend it had (ADR-16809).
+        crate::device_restart::narrow_to_pin(
+            crate::backend_policy::instance_backends_for_os(std::env::consts::OS),
+            crate::device_restart::pinned_backend(),
+        )
     }
 }
 
@@ -717,6 +757,9 @@ pub fn baseline_optional_features(adapter_features: wgpu::Features) -> wgpu::Fea
         // One pass over a two-layer target: the XR multiview strategy (ADR-1918). Costs nothing
         // on a device that does not use it.
         wgpu::Features::MULTIVIEW,
+        // 16-bit normalized textures (`R16Unorm` / `Rg16Unorm`) for lossless 16-bit material
+        // height maps (ADR-15974); falls back to `Rg16Float` when the adapter lacks it.
+        wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
     ] {
         if adapter_features.contains(feature) {
             features |= feature;
@@ -726,6 +769,13 @@ pub fn baseline_optional_features(adapter_features: wgpu::Features) -> wgpu::Fea
 }
 
 impl RenderDevice {
+    /// Whether the adapter reports an integrated / unified-memory GPU
+    /// (`wgpu::DeviceType::IntegratedGpu`).
+    #[must_use]
+    pub fn is_integrated_gpu(&self) -> bool {
+        self.adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
+    }
+
     /// Process-unique identity of this device.
     ///
     /// wgpu handle equality compares only per-instance resource ids, so two
@@ -904,6 +954,57 @@ impl RenderDevice {
         )
     }
 
+    /// A headless ray-query device that withholds `withheld` even where the adapter offers it
+    /// (for example withholding `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` to verify global-buffer hit
+    /// attributes without hit-vertex return, ADR-16043 / ADR-16679).
+    ///
+    /// # Errors
+    ///
+    /// No adapter, or the request cannot be satisfied (see [`Self::new`]).
+    pub fn headless_with_ray_queries_withholding(withheld: wgpu::Features) -> Result<Self, RenderError> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = instance_backends();
+        descriptor.flags = instance_flags();
+        let instance = create_instance(descriptor);
+        crate::boot::mark_named("instance");
+        Self::new_with_request(
+            instance,
+            None,
+            None,
+            crate::hwrt::HwrtRequest::On,
+            withheld,
+            0,
+            false,
+        )
+    }
+
+    /// The window device for one rung of the graphics start-up ladder
+    /// ([`crate::startup_ladder`]): [`StartupRung::Reduced`](crate::startup_ladder::StartupRung::Reduced)
+    /// clamps the request to the `Mobile` minimum-spec profile and
+    /// [`StartupRung::Software`](crate::startup_ladder::StartupRung::Software) asks for the
+    /// software fallback adapter only. `instance` must open the rung's backends
+    /// ([`crate::startup_ladder::StartupRung::instance_backends`]).
+    ///
+    /// # Errors
+    ///
+    /// No adapter for the rung, or the device request cannot be satisfied (see [`Self::new`]).
+    pub fn new_on_rung(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        rung: crate::startup_ladder::StartupRung,
+    ) -> Result<Self, RenderError> {
+        Self::new_with_request_on(
+            instance,
+            surface,
+            rung.profile(),
+            crate::hwrt::device_request(),
+            wgpu::Features::empty(),
+            0,
+            surface.is_some(),
+            rung.software_only(),
+        )
+    }
+
     fn new_with_request(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
@@ -913,16 +1014,58 @@ impl RenderDevice {
         minimum_bindless_level: u32,
         windowed: bool,
     ) -> Result<Self, RenderError> {
+        Self::new_with_request_on(
+            instance,
+            surface,
+            profile,
+            hwrt_request,
+            withheld,
+            minimum_bindless_level,
+            windowed,
+            false,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one private constructor behind the public entry points"
+    )]
+    fn new_with_request_on(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        profile: Option<crate::minspec::MinspecProfile>,
+        hwrt_request: crate::hwrt::HwrtRequest,
+        withheld: wgpu::Features,
+        minimum_bindless_level: u32,
+        windowed: bool,
+        software_only: bool,
+    ) -> Result<Self, RenderError> {
         let _mem = regia_core::memory::enter_owner(&crate::heap_owners::DEVICE);
         // `REGIA_GPU_*` applies to windowed devices too (shared machines must never land on
-        // another card).
-        let (chosen, selection) = crate::gpu_select::select_for_surface(&instance, surface);
+        // another card). The software rung skips the pick: the fallback adapter is the CPU.
+        let (chosen, selection) = if software_only {
+            (None, crate::AdapterSelection::Default)
+        } else {
+            crate::gpu_select::select_for_surface(&instance, surface)
+        };
         if let crate::AdapterSelection::Refused(reason) = &selection {
             return Err(require_adapter(crate::gpu_select::refused(reason)));
         }
-        let chosen = chosen.or_else(|| crate::gpu_select::default_adapter(&instance, surface));
+        let chosen = if software_only {
+            None
+        } else {
+            chosen.or_else(|| crate::gpu_select::default_adapter(&instance, surface))
+        };
         let picked = match chosen {
             Some(adapter) => Ok(adapter),
+            None if software_only => {
+                regia_core::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: true,
+                    compatible_surface: surface,
+                    ..Default::default()
+                }))
+            }
             None => regia_core::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
@@ -1061,6 +1204,7 @@ impl RenderDevice {
         let (hwrt_request, hwrt_probe, hwrt) =
             crate::hwrt::probe::plan_device_request(&adapter, profile.is_some(), hwrt_request);
         features |= hwrt.features;
+        features &= !withheld;
         let device_descriptor = wgpu::DeviceDescriptor {
             label: Some("regia device"),
             required_limits,
@@ -1090,6 +1234,8 @@ impl RenderDevice {
                 .map_err(RenderError::RequestDevice)?,
             }
         };
+        // MetalFX needs no device extension, only the device's answer (ADR-16909).
+        crate::upscaler::vendor::metalfx::probe_device(&device);
         crate::hwrt::probe::record_device_report(crate::hwrt::HwrtReport::new(
             hwrt_request,
             hwrt_probe,
@@ -1163,7 +1309,9 @@ impl RenderDevice {
     /// opened before the window so pipelines can be built ([`crate::replay_pipeline_manifest`])
     /// while the game loads. Insert it as the app's [`RenderDevice`] resource before the window
     /// opens: the window host draws on it instead of opening its own. An adapter that cannot
-    /// present to the window's surface is replaced by the host's own device (logged); the
+    /// present to the window's surface, or a backend other than the user's
+    /// [`BackendChoice`](crate::startup_ladder::BackendChoice), is replaced by the host's own
+    /// device (logged); the
     /// pipelines built here are then built again on the first frames.
     ///
     /// The device takes over the persistent pipeline cache like a window's device: set the
@@ -1225,6 +1373,8 @@ impl RenderDevice {
         queue: wgpu::Queue,
         capabilities: RenderCapabilities,
     ) -> Self {
+        // The device may come from an instance this crate did not make (an XR runtime's).
+        observe_submits();
         let compiler = dx12_compiler_in_use(capabilities.backend);
         let dxil_cache_warm = crate::pipeline_cache::dxil_cache_warm_on_start(capabilities.backend);
         let notices = crate::backend_policy::select_render_notices(
@@ -1409,8 +1559,27 @@ impl TrackedDevice {
 
     /// Creates a render pipeline and counts it, with its first colour format, depth format,
     /// sample count and the calling site (ADR-7885, [`crate::CreateDetail`]).
+    ///
+    /// A descriptor with no label, or an empty one, is created under the calling site's file
+    /// and line. The create ring and the wgpu object then name that pipeline (ADR-16432).
     #[track_caller]
     pub fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+        let site = std::panic::Location::caller();
+        let fallback = crate::compile_budget::blank_pipeline_label(desc.label, site);
+        if let Some(label) = fallback.as_deref() {
+            let owned = crate::compile_budget::relabel_render(desc, label);
+            return self.finish_render_pipeline(&owned, site);
+        }
+        self.finish_render_pipeline(desc, site)
+    }
+
+    /// Counts and compiles `desc`. `site` is the caller of [`Self::create_render_pipeline`].
+    #[track_caller]
+    fn finish_render_pipeline(
+        &self,
+        desc: &wgpu::RenderPipelineDescriptor<'_>,
+        site: &'static std::panic::Location<'static>,
+    ) -> wgpu::RenderPipeline {
         let format = desc
             .fragment
             .as_ref()
@@ -1421,7 +1590,7 @@ impl TrackedDevice {
             format,
             desc.depth_stencil.as_ref().map(|depth| depth.format),
             desc.multisample.count,
-            Some(std::panic::Location::caller()),
+            Some(site),
         );
         let _span = tracing::trace_span!("create_render_pipeline").entered();
         let _mem = regia_core::memory::enter_owner(&crate::heap_owners::PIPELINES);
@@ -1433,18 +1602,31 @@ impl TrackedDevice {
     }
 
     /// Creates a compute pipeline and counts it, with the calling site (ADR-7885).
+    ///
+    /// A descriptor with no label, or an empty one, is created under the calling site's file
+    /// and line (ADR-16432).
     #[track_caller]
     pub fn create_compute_pipeline(
         &self,
         desc: &wgpu::ComputePipelineDescriptor<'_>,
     ) -> wgpu::ComputePipeline {
-        crate::frame_stats::note_pipeline_shape(
-            desc.label,
-            None,
-            None,
-            0,
-            Some(std::panic::Location::caller()),
-        );
+        let site = std::panic::Location::caller();
+        let fallback = crate::compile_budget::blank_pipeline_label(desc.label, site);
+        if let Some(label) = fallback.as_deref() {
+            let owned = crate::compile_budget::relabel_compute(desc, label);
+            return self.finish_compute_pipeline(&owned, site);
+        }
+        self.finish_compute_pipeline(desc, site)
+    }
+
+    /// Counts and compiles `desc`. `site` is the caller of [`Self::create_compute_pipeline`].
+    #[track_caller]
+    fn finish_compute_pipeline(
+        &self,
+        desc: &wgpu::ComputePipelineDescriptor<'_>,
+        site: &'static std::panic::Location<'static>,
+    ) -> wgpu::ComputePipeline {
+        crate::frame_stats::note_pipeline_shape(desc.label, None, None, 0, Some(site));
         let _span = tracing::trace_span!("create_compute_pipeline").entered();
         let _mem = regia_core::memory::enter_owner(&crate::heap_owners::PIPELINES);
         let start = std::time::Instant::now();
@@ -1509,6 +1691,13 @@ thread_local! {
     /// ([`RenderDevice::wait_after_submit_on_this_thread`]).
     // Explicit reset drops the clone while TLS lives. A forgotten test hook must never drop
     // a device from TLS destruction (ADR-11099).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static WAIT_AFTER_SUBMIT: std::cell::RefCell<std::mem::ManuallyDrop<Option<wgpu::Device>>> =
         const { std::cell::RefCell::new(std::mem::ManuallyDrop::new(None)) };
 }
@@ -1601,8 +1790,7 @@ impl TrackedQueue {
     {
         crate::frame_stats::note_submit();
         crate::staging_flush::note_submit();
-        // Spec 140 § 4 rule 1: a submit while the app is suspended is counted by the surface audit.
-        regia_platform::note_gpu_submit();
+        note_untracked_backend_submit();
         let index = self.inner.submit(command_buffers);
         // Spec 54: the frame thread's pass markers become this submission's record, and the
         // GPU's completion of it is counted.
@@ -1651,7 +1839,7 @@ impl TrackedQueue {
         let _span = tracing::info_span!("staging_flush").entered();
         let bytes = crate::staging_flush::take_pending();
         crate::frame_stats::note_submit();
-        regia_platform::note_gpu_submit();
+        note_untracked_backend_submit();
         let index = self.inner.submit(std::iter::empty());
         let mut waited = false;
         if let Some(wait) = &self.flush_wait {
@@ -2419,7 +2607,7 @@ mod tests {
             "no GL fallback (specs/13 § 2)"
         );
         assert!(!backends.is_empty(), "at least one backend must be requested");
-        if cfg!(target_os = "windows") {
+        if cfg!(windows) {
             assert!(backends.contains(wgpu::Backends::DX12));
         } else if cfg!(target_os = "macos") {
             assert_eq!(backends, wgpu::Backends::METAL, "Metal only on macOS");
@@ -2465,7 +2653,8 @@ mod baseline_feature_tests {
             | wgpu::Features::FLOAT32_FILTERABLE
             | wgpu::Features::FLOAT32_BLENDABLE
             | wgpu::Features::SHADER_EARLY_DEPTH_TEST
-            | wgpu::Features::SHADER_F16;
+            | wgpu::Features::SHADER_F16
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         assert_eq!(
             baseline_optional_features(offered | wgpu::Features::PIPELINE_CACHE),
             offered

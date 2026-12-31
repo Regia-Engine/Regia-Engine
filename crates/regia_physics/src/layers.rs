@@ -37,6 +37,69 @@ use rapier3d::geometry::{Group, InteractionGroups, InteractionTestMode};
 use regia_ecs::prelude::*;
 use thiserror::Error;
 
+/// Bitmask pair controlling collision and query filtering across the 32 physics layers
+/// (ADR-16908).
+///
+/// Two `LayerGroups` values interact when both accept each other under pairwise AND:
+/// `(a.memberships & b.filter) != 0 && (b.memberships & a.filter) != 0`.
+#[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[reflect(Default)]
+pub struct LayerGroups {
+    /// Layer bits this collider or query belongs to.
+    pub memberships: u32,
+    /// Layer bits this collider or query can interact with.
+    pub filter: u32,
+}
+
+impl Default for LayerGroups {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl LayerGroups {
+    /// Member of every layer and interacts with every layer.
+    pub const ALL: Self = Self {
+        memberships: u32::MAX,
+        filter: u32::MAX,
+    };
+
+    /// Member of no layer and interacts with nothing.
+    pub const NONE: Self = Self {
+        memberships: 0,
+        filter: 0,
+    };
+
+    /// Creates a [`LayerGroups`] pair from membership and filter bitmasks.
+    #[must_use]
+    pub const fn new(memberships: u32, filter: u32) -> Self {
+        Self { memberships, filter }
+    }
+
+    /// Pairwise AND compatibility test: `true` when both memberships pass the other's filter.
+    #[must_use]
+    pub const fn test(self, other: Self) -> bool {
+        (self.memberships & other.filter) != 0 && (other.memberships & self.filter) != 0
+    }
+
+    /// Converts to the internal backend interaction groups (crate-private).
+    pub(crate) fn to_rapier(self) -> InteractionGroups {
+        InteractionGroups::new(
+            Group::from_bits_retain(self.memberships),
+            Group::from_bits_retain(self.filter),
+            InteractionTestMode::And,
+        )
+    }
+
+    /// Converts from the internal backend interaction groups (crate-private).
+    pub(crate) fn from_rapier(groups: InteractionGroups) -> Self {
+        Self {
+            memberships: groups.memberships.bits(),
+            filter: groups.filter.bits(),
+        }
+    }
+}
+
 /// The maximum number of collision layers (one bitmask row of 32 bits); also the bound on a
 /// layer id (ids are `0..MAX_LAYERS`).
 pub const MAX_LAYERS: usize = 32;
@@ -414,36 +477,47 @@ impl PhysicsLayers {
     }
 
     /// Interaction groups for a collider on `layer`: implements the collision matrix.
-    pub fn interaction_groups(&self, layer: &crate::components::CollisionLayer) -> InteractionGroups {
+    #[must_use]
+    pub fn interaction_groups(&self, layer: &crate::components::CollisionLayer) -> LayerGroups {
         // An index past the table has no row: it is a member of nothing and collides with nothing.
         let (member, filter) = match self.collision_rows.get(layer.index as usize) {
             Some(&row) => (1u32 << layer.index, row),
             None => (0, 0),
         };
-        InteractionGroups::new(
-            Group::from_bits_retain(member),
-            Group::from_bits_retain(filter),
-            InteractionTestMode::And,
-        )
+        LayerGroups::new(member, filter)
     }
 
-    /// Interaction groups for a query: `memberships = ALL` (a query is not a collider), the
+    /// Interaction groups for a query: `memberships = u32::MAX` (a query is not a collider), the
     /// filter is the requested layer mask intersected with the query matrix row of `from`.
+    #[must_use]
     pub fn query_groups(
         &self,
         from: Option<&crate::components::CollisionLayer>,
         requested_mask: Option<u32>,
-    ) -> InteractionGroups {
+    ) -> LayerGroups {
         let mask = match (from, requested_mask) {
             (Some(layer), Some(mask)) => mask & self.query_row(layer.index),
             (Some(layer), None) => self.query_row(layer.index),
             (None, mask) => mask.unwrap_or(u32::MAX),
         };
-        InteractionGroups::new(
-            Group::all(),
-            Group::from_bits_retain(mask),
-            InteractionTestMode::And,
-        )
+        LayerGroups::new(u32::MAX, mask)
+    }
+
+    /// Crate-private conversion of [`Self::interaction_groups`] for backend calls.
+    pub(crate) fn rapier_interaction_groups(
+        &self,
+        layer: &crate::components::CollisionLayer,
+    ) -> InteractionGroups {
+        self.interaction_groups(layer).to_rapier()
+    }
+
+    /// Crate-private conversion of [`Self::query_groups`] for backend calls.
+    pub(crate) fn rapier_query_groups(
+        &self,
+        from: Option<&crate::components::CollisionLayer>,
+        requested_mask: Option<u32>,
+    ) -> InteractionGroups {
+        self.query_groups(from, requested_mask).to_rapier()
     }
 }
 
@@ -458,13 +532,13 @@ mod tests {
         for index in [32u16, 64, 1000] {
             let layer = CollisionLayer::new(index);
             let groups = layers.interaction_groups(&layer);
-            assert_eq!(groups.memberships.bits(), 0, "index {index}");
-            assert_eq!(groups.filter.bits(), 0, "index {index}");
-            assert_eq!(layers.query_groups(Some(&layer), None).filter.bits(), 0);
-            assert_eq!(layers.query_groups(Some(&layer), Some(u32::MAX)).filter.bits(), 0);
+            assert_eq!(groups.memberships, 0, "index {index}");
+            assert_eq!(groups.filter, 0, "index {index}");
+            assert_eq!(layers.query_groups(Some(&layer), None).filter, 0);
+            assert_eq!(layers.query_groups(Some(&layer), Some(u32::MAX)).filter, 0);
         }
         let default = layers.interaction_groups(&CollisionLayer::new(0));
-        assert_eq!((default.memberships.bits(), default.filter.bits()), (1, 1));
+        assert_eq!((default.memberships, default.filter), (1, 1));
     }
 
     #[test]
@@ -641,7 +715,7 @@ mod tests {
         assert_eq!(layers.collision_rows[1], 0b101);
         assert_eq!(layers.collision_rows[2], 0b010);
         let player = layers.interaction_groups(&CollisionLayer::new(1));
-        assert_eq!((player.memberships.bits(), player.filter.bits()), (0b010, 0b101));
+        assert_eq!((player.memberships, player.filter), (0b010, 0b101));
         // An explicit version word of 1 is the same version.
         let explicit = format!("(format_version: 1, {}", V1_TEXT.trim_start_matches('('));
         assert_eq!(LayerFile::parse(&explicit).expect("explicit v1"), file);
@@ -703,7 +777,7 @@ mod tests {
         assert!(first_after.test(third_after), "world and debris still collide");
         assert!(first_after.test(first_after), "world still collides with world");
         assert!(!third_after.test(third_after), "debris still ignores debris");
-        assert_eq!(third_after.memberships.bits(), third_before.memberships.bits());
+        assert_eq!(third_after.memberships, third_before.memberships);
         // Only the removed layer's bit left the rows.
         assert_eq!(after.collision_rows[0], before.collision_rows[0] & !0b010);
         assert_eq!(after.collision_rows[2], before.collision_rows[2] & !0b010);
@@ -829,15 +903,9 @@ mod tests {
         let layers = PhysicsLayers::from_file(&file).expect("builds");
         let orphan = layers.interaction_groups(&CollisionLayer::new(1));
         let world = layers.interaction_groups(&CollisionLayer::new(0));
-        assert_eq!(orphan.filter.bits(), 0);
+        assert_eq!(orphan.filter, 0);
         assert!(!orphan.test(world) && !world.test(orphan));
-        assert_eq!(
-            layers
-                .query_groups(Some(&CollisionLayer::new(1)), None)
-                .filter
-                .bits(),
-            0
-        );
+        assert_eq!(layers.query_groups(Some(&CollisionLayer::new(1)), None).filter, 0);
     }
 
     /// The fingerprint `cargo xtask check-formats` hashes for `physics-layers` (its

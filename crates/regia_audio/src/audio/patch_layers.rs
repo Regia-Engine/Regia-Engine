@@ -27,6 +27,8 @@ pub(crate) struct OneShotRuntime {
     cooldown_until: f64,
     /// Shots played.
     fired: u64,
+    /// Successful shots in the current control tick.
+    fired_this_tick: u32,
     /// Shots skipped (cooldown, or the mixer refused the sound).
     skipped: u64,
     /// The watched parameter's smoothed value at the last tick.
@@ -46,6 +48,7 @@ impl OneShotRuntime {
             next: 0,
             cooldown_until: f64::NEG_INFINITY,
             fired: 0,
+            fired_this_tick: 0,
             skipped: 0,
             last,
         }
@@ -113,6 +116,7 @@ fn fire(
             // Fire and forget: the shot plays out (a despawn does not cut it; the filter track
             // persists until its sounds finish).
             shot.fired += 1;
+            shot.fired_this_tick = shot.fired_this_tick.saturating_add(1);
             shot.cooldown_until = clock + f64::from(def.cooldown_secs.max(0.0));
             true
         }
@@ -138,6 +142,7 @@ pub(super) fn tick_one_shot(
     let Some(shot) = layer.shot.as_mut() else {
         return;
     };
+    shot.fired_this_tick = 0;
     let Some(value) = def
         .trigger
         .parameter()
@@ -205,6 +210,8 @@ pub struct PatchParamInfo {
     /// `Component.field` for a component binding, `resource:Type.field` for a resource binding,
     /// else `None`.
     pub binding: Option<String>,
+    /// Name of the differentiated source, for a signed rate in units per second.
+    pub derivative: Option<String>,
 }
 
 /// One layer of a spawned patch (`audio.patch_state`).
@@ -220,6 +227,8 @@ pub struct PatchLayerInfo {
     pub pitch: f32,
     /// One-shot layers: shots played.
     pub fired: u64,
+    /// Shots successfully played during the latest control tick.
+    pub fired_this_tick: u32,
     /// One-shot layers: shots skipped (cooldown or a refused sound).
     pub skipped: u64,
     /// Granular layers: grains started (as of the last rendered block).
@@ -233,6 +242,10 @@ pub struct PatchLayerInfo {
 pub struct PatchInfo {
     /// The patch id from [`Audio::spawn_patch`].
     pub id: u64,
+    /// Attached body entity bits, if spatial.
+    pub entity: Option<u64>,
+    /// Listener path used by spatial layers.
+    pub hearing: Option<super::PatchHearing>,
     /// The patch name.
     pub name: String,
     /// The bus it plays on.
@@ -324,7 +337,10 @@ impl Audio {
                 "patch layer `{layer}` is not a one-shot layer"
             )));
         };
-        let out = crate::patch::layer_outputs(layer_def, &player.params);
+        let mut out = crate::patch::layer_outputs(layer_def, &player.params);
+        if let Some(space) = &player.space {
+            space.hearing.apply(&mut out);
+        }
         let Some(runtime) = player.layers.get_mut(index) else {
             return Err(AudioError::UnknownEntry(format!(
                 "patch {id} has no layer `{layer}`"
@@ -368,6 +384,8 @@ impl Audio {
             .iter()
             .map(|player| PatchInfo {
                 id: player.id,
+                entity: player.space.as_ref().map(|s| s.entity.to_bits()),
+                hearing: player.space.as_ref().map(|s| s.hearing),
                 name: player.patch.def.name.clone(),
                 bus: player.bus.clone(),
                 parameters: player
@@ -381,6 +399,7 @@ impl Audio {
                             name: def.name.clone(),
                             value: param.map_or(def.min, |p| p.value),
                             target: param.map_or(def.min, |p| p.target),
+                            derivative: def.derivative.clone(),
                             binding: def.binding.as_ref().map(|b| match b.source {
                                 PatchBindingSource::Component => {
                                     format!("{}.{}", b.component, b.field)
@@ -408,6 +427,7 @@ impl Audio {
                             volume_db: out.volume_db,
                             pitch: out.pitch,
                             fired: shot.map_or(0, |s| s.fired),
+                            fired_this_tick: shot.map_or(0, |s| s.fired_this_tick),
                             skipped: shot.map_or(0, |s| s.skipped),
                             grains: grains.map_or(0, GranularHandle::grains_started),
                             grains_dropped: grains.map_or(0, GranularHandle::grains_dropped),

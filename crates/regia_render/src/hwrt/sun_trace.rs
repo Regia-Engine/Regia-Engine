@@ -28,6 +28,19 @@ pub const SUN_TRACE_RAY_QUERY_WGSL: &str = concat!(
     include_str!("sun_trace_ray_query.wgsl")
 );
 
+/// The ray-query pass that samples cutout alpha from a texture binding array (ADR-16426).
+///
+/// The enables stay at the top of the module. Group 0 keeps bindings 0-3 of
+/// [`SUN_TRACE_RAY_QUERY_WGSL`] and the mask storage buffers at bindings 5-7. The texture array
+/// is group 1 binding 0 (ADR-16439): a bind group cannot hold both a uniform buffer and a
+/// binding array. A device that cannot compile this module keeps the fixed coverage shader.
+pub const SUN_TRACE_RAY_QUERY_MASK_WGSL: &str = concat!(
+    "enable wgpu_ray_query;\n",
+    "enable wgpu_binding_array;\n",
+    include_str!("sun_trace_main.wgsl"),
+    include_str!("sun_trace_ray_query_mask.wgsl"),
+);
+
 /// The pass with the compute BVH tracer.
 pub const SUN_TRACE_BVH_WGSL: &str = concat!(
     include_str!("sun_trace_main.wgsl"),
@@ -101,6 +114,8 @@ pub fn sun_trace_groups(width: u32, height: u32) -> (u32, u32) {
 #[derive(Clone)]
 pub(crate) struct SunTracePipeline {
     pub(crate) layout: wgpu::BindGroupLayout,
+    /// The albedo array, in its own group. `None` on the fixed shaders (ADR-16439).
+    pub(crate) mask_layout: Option<wgpu::BindGroupLayout>,
     pub(crate) pipeline: wgpu::ComputePipeline,
 }
 
@@ -211,8 +226,117 @@ pub(crate) fn sun_trace_pipeline(
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::cache_for(d).as_deref(),
         });
-        SunTracePipeline { layout, pipeline }
+        SunTracePipeline {
+            layout,
+            mask_layout: None,
+            pipeline,
+        }
     }))
+}
+
+/// Naga-check of [`SUN_TRACE_RAY_QUERY_MASK_WGSL`]. A device never sees a module that fails this.
+pub(crate) fn mask_shader_naga_error() -> Option<String> {
+    let caps = naga::valid::Capabilities::RAY_QUERY
+        | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+        | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+    let module = match naga::front::wgsl::parse_str(SUN_TRACE_RAY_QUERY_MASK_WGSL) {
+        Ok(module) => module,
+        Err(err) => return Some(err.emit_to_string(SUN_TRACE_RAY_QUERY_MASK_WGSL)),
+    };
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+        .validate(&module)
+        .err()
+        .map(|err| format!("{err:?}"))
+}
+
+/// The mask-sampling ray-query pass. The caller has already checked the binding-array tier.
+/// A validation error from the device is a fallback to the fixed coverage shader, not a frame failure.
+pub(crate) fn sun_trace_mask_pipeline(d: &crate::TrackedDevice) -> Result<SunTracePipeline, RenderError> {
+    if let Some(err) = mask_shader_naga_error() {
+        return Err(RenderError::Shader(err));
+    }
+    let label = "sun trace ray query mask";
+    let count = std::num::NonZeroU32::new(super::cutout_mask::CUTOUT_MASK_CAPACITY)
+        .unwrap_or(std::num::NonZeroU32::MIN);
+    let scope = d.push_error_scope(wgpu::ErrorFilter::Validation);
+    // Group 0 keeps the uniform. The binding array is group 1: wgpu rejects a group that
+    // holds both (ADR-16439). Storage buffers may stay beside the uniform.
+    let entries = vec![
+        entry(
+            0,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        ),
+        entry(
+            1,
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+        ),
+        entry(
+            2,
+            wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: SUN_TRACE_FORMAT,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+        ),
+        entry(
+            3,
+            wgpu::BindingType::AccelerationStructure { vertex_return: false },
+        ),
+        storage_read(5),
+        storage_read(6),
+        storage_read(7),
+    ];
+    let mask_entries = [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: Some(count),
+    }];
+    let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    });
+    let mask_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sun trace ray query mask textures"),
+        entries: &mask_entries,
+    });
+    let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(SUN_TRACE_RAY_QUERY_MASK_WGSL.into()),
+    });
+    let pipeline_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&layout), Some(&mask_layout)],
+        immediate_size: 0,
+    });
+    let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("trace_sun"),
+        compilation_options: Default::default(),
+        cache: crate::pipeline_cache::cache_for(d).as_deref(),
+    });
+    match regia_core::tasks::block_on(scope.pop()) {
+        Some(err) => Err(RenderError::Shader(err.to_string())),
+        None => Ok(SunTracePipeline {
+            layout,
+            mask_layout: Some(mask_layout),
+            pipeline,
+        }),
+    }
 }
 
 /// Rust and WGSL struct rows of this module (`shader_contract`, ADR-3002).
@@ -258,6 +382,29 @@ mod tests {
         let module = validate(SUN_TRACE_RAY_QUERY_WGSL, naga::valid::Capabilities::RAY_QUERY).expect("rq");
         assert!(module.entry_points.iter().any(|e| e.name == "trace_sun"));
         assert!(validate(SUN_TRACE_RAY_QUERY_WGSL, naga::valid::Capabilities::default()).is_err());
+    }
+
+    #[test]
+    fn the_mask_tracer_validates_with_the_binding_array_capabilities() {
+        match mask_shader_naga_error() {
+            None => {}
+            Some(err) => panic!("mask shader failed naga: {err}"),
+        }
+        let caps = naga::valid::Capabilities::RAY_QUERY
+            | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+            | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+        let module = validate(SUN_TRACE_RAY_QUERY_MASK_WGSL, caps).expect("mask");
+        assert!(module.entry_points.iter().any(|e| e.name == "trace_sun"));
+        assert!(SUN_TRACE_RAY_QUERY_MASK_WGSL.contains("enable wgpu_binding_array;"));
+        assert!(SUN_TRACE_RAY_QUERY_MASK_WGSL.contains("@group(1) @binding(0) var mask_textures"));
+        assert!(!SUN_TRACE_RAY_QUERY_MASK_WGSL.contains("@group(0) @binding(4) var mask_textures"));
+        assert!(
+            validate(
+                SUN_TRACE_RAY_QUERY_MASK_WGSL,
+                naga::valid::Capabilities::RAY_QUERY
+            )
+            .is_err()
+        );
     }
 
     /// The uniform has WGSL's layout: two matrices, four `vec4<f32>` and one `vec4<u32>`.

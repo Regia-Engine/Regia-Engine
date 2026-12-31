@@ -56,7 +56,7 @@ fn flat_height_field(cols: usize, rows: usize, origin: [f32; 2], spacing: f32) -
     let frame = GridFrame {
         origin,
         spacing,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     let grid = HeightGrid::new(

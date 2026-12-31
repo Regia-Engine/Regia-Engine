@@ -569,10 +569,25 @@ fn fill_inline(
         .filter(|r| placed.filter.passes(LayerMembership::from_record(r).as_ref()))
         .map(|r| r.guid)
         .collect();
+    // A record may hang under a child another record's prefab instance adds: it stays if that
+    // record does.
+    let mut added: HashMap<Guid, Guid> = HashMap::new();
+    for record in &scene.entities {
+        let mut stack: Vec<&SceneEntity> = vec![record];
+        while let Some(entity) = stack.pop() {
+            for child in entity.prefab_instance.iter().flat_map(|i| &i.added_children) {
+                added.insert(child.guid, record.guid);
+                stack.push(child);
+            }
+        }
+    }
     loop {
         let before = kept.len();
         for record in &scene.entities {
-            if record.parent.is_some_and(|p| !kept.contains(&p)) {
+            if record
+                .parent
+                .is_some_and(|p| !kept.contains(added.get(&p).unwrap_or(&p)))
+            {
                 kept.remove(&record.guid);
             }
         }
@@ -582,7 +597,16 @@ fn fill_inline(
     }
     let inherited = world.get::<LayerMembership>(instance).cloned();
     let host_level = world.get::<LevelMember>(instance).map(LevelMember::level);
-    let map: HashMap<Guid, Guid> = kept.iter().map(|g| (*g, derive_guid(placement, *g))).collect();
+    let map: HashMap<Guid, Guid> = kept
+        .iter()
+        .chain(
+            added
+                .iter()
+                .filter(|(_, owner)| kept.contains(*owner))
+                .map(|(child, _)| child),
+        )
+        .map(|g| (*g, derive_guid(placement, *g)))
+        .collect();
     let mut file = SceneFile::new();
     for record in scene.entities.iter().filter(|r| kept.contains(&r.guid)) {
         let mut record = record.clone();
@@ -639,7 +663,7 @@ fn fill_inline(
     let adopt = HashMap::from([(placement, instance)]);
     let opts = SpawnOptions {
         level: host_level,
-        ..Default::default()
+        ..SpawnOptions::default().in_world(world)
     };
     let spawned = crate::spawn::spawn_scene_adopting(world, &file, &opts, &adopt).map_err(|e| match e {
         crate::spawn::SceneSpawnError::PrefabNestingTooDeep(_) => {
@@ -837,6 +861,29 @@ pub fn reattach_streamed(world: &mut World, level_id: LevelId) {
     let members = attach_streamed_roots(world, instance, level_id);
     if let Some(mut spawned) = world.get_mut::<PlacedSpawned>(instance) {
         spawned.entities = members;
+    }
+}
+
+/// Drops the claims of dead instances on `level`, for an open of it by someone else: the level now
+/// belongs to that open, and [`unload_orphaned_streams`] must not take it away. A live instance keeps
+/// its claim, so a reload in place still unloads with it.
+pub(crate) fn forget_dead_streams(world: &mut World, level: LevelId) {
+    let Some(registry) = world.get_resource::<PlacedRegistry>() else {
+        return;
+    };
+    let dead: Vec<Entity> = registry
+        .streamed
+        .iter()
+        .filter(|(instance, streamed)| **streamed == level && world.get_entity(**instance).is_err())
+        .map(|(instance, _)| *instance)
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    if let Some(mut registry) = world.get_resource_mut::<PlacedRegistry>() {
+        for instance in dead {
+            registry.streamed.remove(&instance);
+        }
     }
 }
 

@@ -189,12 +189,22 @@ pub fn obj_fixture() -> String {
         .to_string()
 }
 
-/// OBJ to GLB (no `mtllib` directory: nothing outside the text is read), then the whole glTF import of the GLB. No
-/// writer, so the encoding is empty.
+/// The outcome of a mesh import whose reader keeps the part before a cut (ADR-16008): a file reported as cut is
+/// refused with its warning, so the harness checks that a cut never passes as a whole file.
+fn refuse_cut(truncated: bool, warnings: &[String]) -> Result<(), String> {
+    if truncated {
+        return Err(format!("the file was cut: {}", warnings.join("; ")));
+    }
+    Ok(())
+}
+
+/// OBJ to GLB (no `mtllib` directory: nothing outside the text is read), then the whole glTF import of the GLB. A file
+/// reported as cut is refused after its import. No writer, so the encoding is empty.
 pub fn obj_load(text: &str) -> Result<String, String> {
     let conversion = convert_obj_to_glb(text.as_bytes(), None, &ObjImportSettings::default())
         .map_err(|e| e.to_string())?;
     glb_load(&conversion.glb)?;
+    refuse_cut(conversion.report.truncated, &conversion.report.warnings)?;
     Ok(String::new())
 }
 
@@ -581,12 +591,14 @@ pub fn ply_fixture() -> Vec<u8> {
     crate::ply_import::cube_fixture(crate::ply_import::PlyEncoding::BinaryLittleEndian)
 }
 
-/// PLY to GLB, then the whole glTF import of the GLB. No writer, so the encoding is empty.
+/// PLY to GLB, then the whole glTF import of the GLB. A file reported as cut is refused after
+/// its import. No writer, so the encoding is empty.
 pub fn ply_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let conversion =
         crate::ply_import::convert_ply_to_glb(bytes, &crate::ply_import::PlyImportSettings::default())
             .map_err(|e| e.to_string())?;
     glb_load(&conversion.glb)?;
+    refuse_cut(conversion.report.truncated, &conversion.report.warnings)?;
     Ok(Vec::new())
 }
 
@@ -596,7 +608,8 @@ pub fn stl_fixture() -> String {
     crate::stl_import::cube_fixture_ascii(10.0)
 }
 
-/// STL to GLB, then the whole glTF import of the GLB. No writer, so the encoding is empty.
+/// STL to GLB, then the whole glTF import of the GLB. A file reported as cut is refused after
+/// its import. No writer, so the encoding is empty.
 pub fn stl_load(text: &str) -> Result<String, String> {
     let conversion = crate::stl_import::convert_stl_to_glb(
         text.as_bytes(),
@@ -604,6 +617,7 @@ pub fn stl_load(text: &str) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     glb_load(&conversion.glb)?;
+    refuse_cut(conversion.report.truncated, &conversion.report.warnings)?;
     Ok(String::new())
 }
 
@@ -771,6 +785,6 @@ mod tests {
                 Err(e) => panic!("{}: {e}", entry.name),
             }
         }
-        assert_eq!(entries.len(), 15);
+        assert_eq!(entries.len(), 17 + usize::from(cfg!(feature = "video_mocap")));
     }
 }

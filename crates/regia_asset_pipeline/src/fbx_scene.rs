@@ -19,7 +19,7 @@ use ufbx::{
 };
 
 use crate::fbx_import::{
-    FbxClipInfo, FbxError, FbxImportReport, FbxImportSettings, FbxTextureInfo, FbxTextureStatus,
+    FbxClipInfo, FbxError, FbxImportReport, FbxImportSettings, FbxLimits, FbxTextureInfo, FbxTextureStatus,
 };
 use crate::gltf_write::{
     GlbAnimation, GlbChannel, GlbImage, GlbMaterial, GlbMesh, GlbMorphTarget, GlbNode, GlbPath, GlbPrimitive,
@@ -283,6 +283,24 @@ fn mat4(m: &ufbx::Matrix) -> [f32; 16] {
 struct Totals {
     vertices: usize,
     indices: usize,
+    /// Control points x blend channels: the offset tables read from the file.
+    shape_offsets: usize,
+    /// Vertices x morph targets: the offsets written out.
+    target_offsets: usize,
+}
+
+/// Morph target offsets allowed per allowed vertex ([`FbxLimits::max_vertices`]). A face mesh has
+/// tens to hundreds of targets, but it is a small part of a scene's vertices.
+const MORPH_OFFSETS_PER_VERTEX: usize = 8;
+
+/// Adds `count` morph target offsets to `total`, refused past the limit `max_vertices` gives.
+fn count_morph_offsets(total: &mut usize, count: usize, limits: &FbxLimits) -> Result<(), FbxError> {
+    *total = total.saturating_add(count);
+    let limit = limits.max_vertices.saturating_mul(MORPH_OFFSETS_PER_VERTEX);
+    if *total > limit {
+        return Err(FbxError::Limit(format!("more than {limit} morph target offsets")));
+    }
+    Ok(())
 }
 
 /// What a skinned mesh needs to become a glTF skin once nodes are known.
@@ -713,6 +731,7 @@ fn convert_mesh(
                 .as_ref()
                 .or_else(|| channel.keyframes.last().map(|k| &k.shape));
             let Some(shape) = shape else { continue };
+            count_morph_offsets(&mut totals.shape_offsets, mesh.num_vertices, limits)?;
             let mut pos = vec![[0.0f32; 3]; mesh.num_vertices];
             let mut nrm = vec![[0.0f32; 3]; mesh.num_vertices];
             let has_normals = !shape.normal_offsets.is_empty();
@@ -858,6 +877,11 @@ fn convert_mesh(
         if let (Some(skin), Some(_)) = (skin_deformer, &skin_source) {
             write_skin(&mut primitive, skin, &cluster_slot, &control_points);
         }
+        count_morph_offsets(
+            &mut totals.target_offsets,
+            control_points.len().saturating_mul(shape_offsets.len()),
+            limits,
+        )?;
         for (pos, nrm, has_normals) in &shape_offsets {
             let at = |table: &Vec<[f32; 3]>, cp: &u32| table.get(*cp as usize).copied().unwrap_or([0.0; 3]);
             primitive.targets.push(GlbMorphTarget {
@@ -1085,7 +1109,16 @@ fn convert_animations(
                     .collect();
                 times.sort_by(f32::total_cmp);
                 times.dedup();
-                let mut values = Vec::with_capacity(times.len() * channels.len());
+                // Every channel gets a value at every key time of any of them.
+                let weight_keys = times.len().saturating_mul(channels.len());
+                total_keys = total_keys.saturating_add(weight_keys);
+                if total_keys > limits.max_animation_keys {
+                    return Err(FbxError::Limit(format!(
+                        "more than {} animation keys",
+                        limits.max_animation_keys
+                    )));
+                }
+                let mut values = Vec::with_capacity(weight_keys);
                 for &t in &times {
                     for channel in &channels {
                         let value = match channel_keys.get(&channel.element.element_id) {
@@ -1094,13 +1127,6 @@ fn convert_animations(
                         };
                         values.push(value);
                     }
-                }
-                total_keys = total_keys.saturating_add(values.len());
-                if total_keys > limits.max_animation_keys {
-                    return Err(FbxError::Limit(format!(
-                        "more than {} animation keys",
-                        limits.max_animation_keys
-                    )));
                 }
                 clip.channels.push(GlbChannel {
                     node: gltf_node,
@@ -1164,24 +1190,21 @@ fn push_channel<const N: usize>(
     });
 }
 
-/// Linear interpolation of `(time, value)` keys at `t` (clamped at both ends).
+/// Linear interpolation of `(time, value)` keys (in time order) at `t` (clamped at both ends).
 fn sample_linear(keys: &[(f32, f32)], t: f32) -> f32 {
-    let Some(first) = keys.first() else { return 0.0 };
-    if t <= first.0 {
-        return first.1;
-    }
-    for pair in keys.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if t <= b.0 {
+    let next = keys.partition_point(|k| k.0 < t);
+    match (next.checked_sub(1).and_then(|i| keys.get(i)), keys.get(next)) {
+        (Some(a), Some(b)) => {
             let span = b.0 - a.0;
-            return if span > 0.0 {
+            if span > 0.0 {
                 a.1 + (b.1 - a.1) * (t - a.0) / span
             } else {
                 b.1
-            };
+            }
         }
+        (None, Some(only)) | (Some(only), None) => only.1,
+        (None, None) => 0.0,
     }
-    keys.last().map_or(0.0, |k| k.1)
 }
 
 #[cfg(test)]

@@ -97,7 +97,7 @@ fn equal_z_keeps_submission_order_and_alternating_textures_do_not_merge() {
     }
     let prepared = frame.prepare();
     assert_eq!(tints(&prepared.instances), vec![0.0, 0.1, 0.2, 0.3, 0.4]);
-    let ranges: Vec<Range<u32>> = prepared.batches.iter().map(|(_, r)| r.clone()).collect();
+    let ranges: Vec<Range<u32>> = prepared.batches.iter().map(|(_, r, _)| r.clone()).collect();
     assert_eq!(ranges, vec![0..1, 1..2, 2..3, 3..4, 4..5]);
     assert_eq!(prepared.batches[0].0.key, prepared.batches[2].0.key);
     assert_ne!(prepared.batches[0].0.key, prepared.batches[1].0.key);
@@ -454,7 +454,7 @@ fn tiles_of_two_tilesets_split_into_batches_by_image() {
         4
     );
     let p = frame.prepare();
-    let ranges: Vec<Range<u32>> = p.batches.iter().map(|(_, r)| r.clone()).collect();
+    let ranges: Vec<Range<u32>> = p.batches.iter().map(|(_, r, _)| r.clone()).collect();
     assert_eq!(ranges, vec![0..1, 1..2, 2..3, 3..4]);
     assert_eq!(p.batches[0].0.key, p.batches[2].0.key);
     assert_ne!(p.batches[0].0.key, p.batches[1].0.key);

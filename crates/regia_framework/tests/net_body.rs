@@ -1037,7 +1037,7 @@ fn speed_and_distance_set_the_priority_under_a_tight_budget() {
 mod characters {
     use super::*;
     use regia_core::math::Vec2;
-    use regia_framework::character::{CharacterPlugin, CharacterState, use_rapier_character_controller};
+    use regia_framework::character::{CharacterPlugin, CharacterState, use_physics_character_controller};
     use regia_framework::net_character::{CharacterNetInput, NetCharacter, NetCharacterPlugin};
     use regia_net::NetOwner;
     use regia_net::predict::{ClientPrediction, InputCommand, NetVisualOffset, set_transport_rtt};
@@ -1067,7 +1067,7 @@ mod characters {
             .add_plugins(NetPlugin { mode })
             .add_plugins(CharacterPlugin)
             .add_plugins(NetCharacterPlugin);
-        use_rapier_character_controller(&mut app);
+        use_physics_character_controller(&mut app);
         if mode == NetMode::Client {
             app.add_plugins(NetInterpolationPlugin {
                 tick_hz: HZ,
@@ -1114,6 +1114,182 @@ mod characters {
     fn rendered(world: &World, e: Entity) -> Vec3 {
         let offset = world.get::<NetVisualOffset>(e).copied().unwrap_or_default();
         world.get::<Transform>(e).map_or(Vec3::NAN, |t| t.translation) + offset.translation
+    }
+
+    /// Two clients push opposite faces at 100 ms RTT for several seconds. Both
+    /// must agree with the server again within one second of release.
+    #[test]
+    fn two_players_one_crate() {
+        fn left(t: u32) -> CharacterNetInput {
+            walk_x(if (150..600).contains(&t) { 0.3 } else { 0.0 })
+        }
+        fn right(t: u32) -> CharacterNetInput {
+            walk_x(if (210..600).contains(&t) { -0.3 } else { 0.0 })
+        }
+        contested_push(
+            [(0.3, Script(left)), (4.2, Script(right))],
+            1.15,
+            600,
+            ConditionerConfig {
+                enabled: true,
+                seed: 7,
+                delay_ms: 50,
+                ..ConditionerConfig::default()
+            },
+        );
+    }
+
+    fn walk_x(speed: f32) -> CharacterNetInput {
+        CharacterNetInput {
+            move_dir: Vec2::new(speed, 0.0),
+            ..CharacterNetInput::default()
+        }
+    }
+
+    /// The left player releases early and the right player pushes the crate back under loss.
+    #[test]
+    fn two_players_one_crate_lossy_reversal() {
+        fn left(t: u32) -> CharacterNetInput {
+            walk_x(if (150..235).contains(&t) { 0.14 } else { 0.0 })
+        }
+        fn right(t: u32) -> CharacterNetInput {
+            walk_x(if (180..290).contains(&t) { -0.14 } else { 0.0 })
+        }
+        let back = contested_push(
+            [(-1.0, Script(left)), (1.45, Script(right))],
+            0.0,
+            290,
+            ConditionerConfig {
+                enabled: true,
+                seed: 42,
+                delay_ms: 50,
+                jitter_ms: 20,
+                loss: 0.02,
+                ..ConditionerConfig::default()
+            },
+        );
+        assert!(back > 0.1, "second player pushed the crate back {back} m");
+    }
+
+    fn contested_push(heroes: [(f32, Script); 2], x_start: f32, stop: u64, link: ConditionerConfig) -> f32 {
+        let jitter = link.jitter_ms as f64;
+        let lossy = link.loss > 0.0;
+        let mut rig = Rig::new(0, 3, link);
+        rig.server = character_app(NetMode::DedicatedServer, PeerId::SERVER);
+        for (x, script) in heroes {
+            let i = rig.join();
+            let peer = rig.peers[i];
+            let mut client = character_app(NetMode::Client, peer);
+            set_transport_rtt(client.world_mut(), 100.0, jitter);
+            client
+                .insert_resource(script)
+                .add_systems(FixedUpdate, feed.before(regia_net::NetSet::Predict));
+            rig.clients[i] = client;
+            rig.server
+                .world_mut()
+                .spawn(hero_bundle(Vec3::new(x, STAND_OFF + 0.02, 0.0)))
+                .insert(NetOwner(peer));
+        }
+        let body = rig
+            .server
+            .world_mut()
+            .spawn(body_bundle(Vec3::new(x_start, HALF + 0.01, 0.0)))
+            .insert(ReplicatedBody::with_shape(crate_shape()).with_prediction(true))
+            .id();
+        rig.run(120);
+        let id = net_id(rig.server.world(), body).expect("server crate");
+        let copies = [0, 1].map(|i| copy_of(&rig.clients[i], id).expect("replica"));
+        let mut prev = [0, 1].map(|i| pose(rig.clients[i].world(), copies[i]).expect("crate").0);
+        let mut peak = [0.0_f32; 2];
+        let mut peak_at = [0; 2];
+        let mut overlap = 0;
+        let mut furthest = x_start;
+        let mut tail = [0.0_f32; 2];
+        let mut commands = rig.server.world_mut().query::<&InputCommand<CharacterNetInput>>();
+        let mut release = 0;
+        let mut at_two_seconds = [None; 2];
+        while rig.step < stop.max(release) + 120 {
+            rig.step();
+            if commands
+                .iter(rig.server.world())
+                .any(|c| c.value.move_dir.x != 0.0)
+            {
+                assert!(rig.step < stop + 60, "server kept repeating the push");
+                release = rig.step + 1;
+            }
+            let (server_pos, server_rot) = pose(rig.server.world(), body).expect("server pose");
+            furthest = furthest.max(server_pos.x);
+            let mut predicting = 0;
+            for (i, client) in rig.clients.iter_mut().enumerate() {
+                let (shown, rot) = pose(client.world(), copies[i]).expect("shown");
+                let step = shown.distance(prev[i]);
+                assert!(step.is_finite(), "client {i} has a nonfinite displayed step");
+                if step > peak[i] {
+                    peak[i] = step;
+                    peak_at[i] = rig.step;
+                }
+                // Keep the script deadlines and also measure from the server's last
+                // consumed push. A dropped command can move the release by a tick.
+                if rig.step >= stop + 60 || (release > 0 && rig.step >= release + 60) {
+                    tail[i] = tail[i].max(shown.distance(server_pos));
+                }
+                if rig.step == stop + 120 || rig.step == release + 120 {
+                    let error = shown.distance(server_pos);
+                    let angle = server_rot.angle_between(rot).to_degrees();
+                    if rig.step == release + 120 {
+                        at_two_seconds[i] = Some((error, angle));
+                    }
+                    assert!(
+                        error < 0.005 && angle < 0.5,
+                        "client {i} diverged at {}",
+                        rig.step
+                    );
+                }
+                prev[i] = shown;
+                predicting += net_body_report(client.world_mut(), 0).predicted;
+            }
+            if predicting == 2 {
+                overlap += 1;
+            }
+        }
+        let (target, rotation) = pose(rig.server.world(), body).expect("server pose");
+        println!(
+            "contested push: right={furthest:.4} m, back={:.4} m, simultaneous={overlap} ticks, release={release}",
+            furthest - target.x
+        );
+        assert!(furthest - x_start > 0.1, "first player moved the server crate");
+        assert!(overlap > 0, "both clients predicted the same crate at once");
+        assert_eq!(net_body_report(rig.server.world_mut(), 0).predicted, 0);
+        for (i, client) in rig.clients.iter_mut().enumerate() {
+            let (pos, rot) = pose(client.world(), copies[i]).expect("settled");
+            let report = net_body_report(client.world_mut(), 1);
+            let error = target.distance(pos);
+            let angle = rotation.angle_between(rot).to_degrees();
+            let up = rig.up[i].stats().dropped;
+            let down = rig.down[i].stats().dropped;
+            let drops = up + down;
+            let (distance, degrees) = at_two_seconds[i].expect("sampled 2 s after server release");
+            println!(
+                "client {i}: peak={:.3} mm at {}, tail={:.3} mm, 2 s={:.3} mm/{degrees:.4} deg, final={:.3} mm/{angle:.4} deg, drops={drops} (up/down={up}/{down}), {:?}",
+                peak[i] * 1000.0,
+                peak_at[i],
+                tail[i] * 1000.0,
+                distance * 1000.0,
+                error * 1000.0,
+                report.prediction_stats
+            );
+            assert!(!lossy || drops > 0);
+            assert!(report.prediction_stats.rollbacks > 0);
+            assert_eq!(report.proxies, 1, "client {i} returned to interpolation");
+            assert!(peak[i] < 0.030, "client {i} jumped {} m", peak[i]);
+            assert!(
+                tail[i] < 0.010,
+                "client {i} was still {} m off after one second",
+                tail[i]
+            );
+            assert!(error < 0.005 && angle < 0.5, "client {i} diverged");
+        }
+        furthest - target.x
     }
 
     /// What one stand-then-push run measured on the client.

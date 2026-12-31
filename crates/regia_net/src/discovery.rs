@@ -857,14 +857,9 @@ mod tests {
                 SocketAddr::from(([127, 0, 0, 1], port)),
             )
             .expect("send");
-        let mut heard = Vec::new();
-        // A loopback datagram is queued before `send_to` returns; a few polls cover a slow host.
-        for _ in 0..100 {
-            heard = receiver.poll().expect("poll");
-            if !heard.is_empty() {
-                break;
-            }
-        }
+        // macOS can deliver a loopback datagram after `send_to` returns, so a burst of
+        // non-blocking polls may all come too early; wait for it like the two-socket tests do.
+        let heard = poll_until_heard(&receiver, &["host"]);
         assert_eq!(
             heard,
             vec![(from, announce.clone())],

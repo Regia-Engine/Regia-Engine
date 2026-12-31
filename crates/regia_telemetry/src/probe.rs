@@ -185,14 +185,21 @@ pub(crate) fn stop_and_join(values: &ProbeValues, handle: JoinHandle<()>, wait: 
 pub(crate) struct VramWatch {
     /// The adapter's device-local memory, MiB (`None` when unknown: no pressure signal).
     pub adapter_mib: Option<u64>,
+    /// True on integrated (shared-memory) GPUs: their device-local heap is a carve-out of system
+    /// RAM while wgpu's allocator report sums every heap (including host-visible memory), so
+    /// comparing `total_allocated_bytes` against `adapter_mib` fires false `VramHigh` trims.
+    pub integrated: bool,
 }
 
 /// Signals GPU memory pressure (`regia_render::gpu_health`, at most once per 30 s, trim only)
-/// when the allocator's live allocations exceed 85 % of the adapter's device-local VRAM.
+/// when the allocator's live allocations exceed 85 % of a discrete adapter's device-local VRAM.
 /// Allocated, not reserved: a healthy card keeps whole allocator blocks reserved near the top of
-/// VRAM. Never with less than 2 GiB of device-local VRAM (an APU carve-out; the report also
-/// counts host-visible memory).
+/// VRAM. Skipped on integrated GPUs and on heaps below 2 GiB (the report also counts host-visible
+/// memory, so comparing it to an APU carve-out causes periodic eviction storms).
 pub(crate) fn check_vram_pressure(report_allocated: u64, watch: VramWatch) -> bool {
+    if watch.integrated {
+        return false;
+    }
     watch
         .adapter_mib
         .is_some_and(|mib| regia_render::gpu_health::vram_over_threshold(report_allocated, mib))
@@ -266,5 +273,23 @@ mod tests {
             assert_eq!(rss, a, "all four slots are one generation");
         }
         writer.join().expect("writer thread");
+    }
+
+    #[test]
+    fn integrated_gpu_skips_vram_high_pressure_trim() {
+        let mib = 1024 * 1024;
+        // Discrete GPU at 90% of a 3153 MiB heap triggers VramHigh.
+        let discrete = VramWatch {
+            adapter_mib: Some(3153),
+            integrated: false,
+        };
+        assert!(check_vram_pressure(2900 * mib, discrete));
+        // Integrated GPU with the same 3153 MiB carve-out heap must not trigger false VramHigh
+        // eviction storms (total_allocated_bytes includes host-visible shared memory).
+        let integrated = VramWatch {
+            adapter_mib: Some(3153),
+            integrated: true,
+        };
+        assert!(!check_vram_pressure(2900 * mib, integrated));
     }
 }

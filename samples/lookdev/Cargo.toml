@@ -63,6 +63,10 @@ name = "hull_terms"
 path = "src/bin/hull_terms.rs"
 
 [[bin]]
+name = "unit_stress"
+path = "src/bin/unit_stress.rs"
+
+[[bin]]
 name = "vis_stress"
 path = "src/bin/vis_stress.rs"
 

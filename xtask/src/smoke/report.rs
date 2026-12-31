@@ -338,6 +338,7 @@ fn quiet_frame(frame_ms: f32) -> HitchFrame {
         cpu_ms: frame_ms,
         gpu_ms: 0.0,
         counters: FramePathCounters::default(),
+        ..HitchFrame::default()
     }
 }
 

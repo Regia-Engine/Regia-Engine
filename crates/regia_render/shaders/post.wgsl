@@ -5,7 +5,8 @@
 // params.xy = (weight or exposure, mode). params.zw = 1 / destination size.
 // extra.xy = texel size of the lower-resolution input of a bloom pass: the source of a
 // downsample, the lower level of an upsample, the bloom of the composite (0 uses params.zw).
-// extra.x on the tonemap pass is the operator (0 AgX, 1 ACES, 2 neutral).
+// extra.x on the tonemap pass is the operator (0 AgX, 1 ACES, 2 neutral, 3 none: the exposed
+// color clamped to 0..1 and encoded, without the default look).
 // extra.y = vignette, extra.z = film grain, extra.w = look saturation; wb.w = output dither
 // in code values (0 = off, ADR-2486);
 // params.x on the tonemap pass = look contrast.
@@ -32,6 +33,11 @@ struct PostParams {
     // w = log2 span of the bins (`local_exposure.wgsl`).
     local: vec4<f32>,
     local_grid: vec4<f32>,
+    // Fused composite + tonemap + blit (mode 8):
+    // fused = (bloom_blend, bloom_texel.x, bloom_texel.y, display_headroom).
+    // fused_vp = (viewport_origin.x, viewport_origin.y, decode_srgb, 0).
+    fused: vec4<f32>,
+    fused_vp: vec4<f32>,
 }
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -120,6 +126,52 @@ fn hash12(p: vec2<f32>) -> f32 {
     return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
 }
 
+fn apply_tonemap(c: vec3<f32>, uv: vec2<f32>, pos_xy: vec2<f32>) -> vec3<f32> {
+    let op = u32(post.extra.x + 0.5);
+    // AgX returns display-encoded values; the two linear-output operators encode here.
+    var color = regia::utils::tonemap_agx_vec(c);
+    if (op == 1u) {
+        color = regia::utils::encode_srgb(regia::utils::tonemap_aces_vec(c));
+    } else if (op == 2u) {
+        color = regia::utils::encode_srgb(regia::utils::tonemap_neutral_vec(c));
+    } else if (op == 3u) {
+        color = regia::utils::encode_srgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
+    if (op != 3u) {
+        color = regia::utils::display_look(color, post.params.x, post.extra.w);
+    }
+    if (post.gain.w > 0.5) {
+        // Lift / gamma / gain on the display image: (gain · (x + lift · (1 − x)))^(1/gamma).
+        let lifted = post.gain.rgb * (color + post.lift.rgb * (vec3<f32>(1.0) - color));
+        color = pow(max(lifted, vec3<f32>(0.0)), vec3<f32>(1.0) / max(post.gamma.rgb, vec3<f32>(0.05)));
+        color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (post.lift.w > 0.5) {
+        // Texel centres: the LUT's grid point i sits at (i + 0.5) / n.
+        let n = max(post.gamma.w, 2.0);
+        let uvw = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * ((n - 1.0) / n) + vec3<f32>(0.5 / n);
+        color = clamp(textureSampleLevel(lut_tex, src_samp, uvw, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (post.extra.y > 0.0) {
+        let d = length(uv - vec2<f32>(0.5));
+        let vig = mix(1.0, smoothstep(0.85, 0.35, d), post.extra.y);
+        color *= vig;
+    }
+    if (post.extra.z > 0.0) {
+        let n = hash12(pos_xy);
+        color = clamp(color + vec3<f32>(n - 0.5) * post.extra.z, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (post.wb.w > 0.0) {
+        // Opt-in output dither (ADR-2486): triangular noise of +-wb.w code values before the 8-bit
+        // store, so a smooth gradient does not quantize into bands. Two interleaved-gradient-noise
+        // samples at offset positions sum to a triangular distribution.
+        let a = output_ign(pos_xy);
+        let b = output_ign(pos_xy + vec2<f32>(5.588238, 3.1234));
+        color = clamp(color + vec3<f32>(a + b - 1.0) * (post.wb.w / 255.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return color;
+}
+
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let mode = u32(post.params.y + 0.5);
@@ -150,43 +202,26 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     if (mode == 4u) {
         let c = textureSampleLevel(src_tex, src_samp, uv, 0.0).rgb;
-        let op = u32(post.extra.x + 0.5);
-        // AgX returns display-encoded values; the two linear-output operators encode here.
-        var color = regia::utils::tonemap_agx_vec(c);
-        if (op == 1u) {
-            color = regia::utils::encode_srgb(regia::utils::tonemap_aces_vec(c));
-        } else if (op == 2u) {
-            color = regia::utils::encode_srgb(regia::utils::tonemap_neutral_vec(c));
+        return vec4<f32>(apply_tonemap(c, uv, pos.xy), 1.0);
+    }
+    if (mode == 8u) {
+        // Fused bloom composite + tonemap + output blit when FXAA, SMAA and SGSR are off.
+        let local_pos = pos.xy - post.fused_vp.xy;
+        let local_uv = local_pos * post.params.zw;
+        var c = textureSampleLevel(src_tex, src_samp, local_uv, 0.0).rgb;
+        if (post.fused.x > 0.0) {
+            let bloom = textureSampleLevel(add_tex, src_samp, local_pos * 0.5 * post.fused.yz, 0.0).rgb;
+            c = mix(c, bloom, post.fused.x);
         }
-        color = regia::utils::display_look(color, post.params.x, post.extra.w);
-        if (post.gain.w > 0.5) {
-            // Lift / gamma / gain on the display image: (gain · (x + lift · (1 − x)))^(1/gamma).
-            let lifted = post.gain.rgb * (color + post.lift.rgb * (vec3<f32>(1.0) - color));
-            color = pow(max(lifted, vec3<f32>(0.0)), vec3<f32>(1.0) / max(post.gamma.rgb, vec3<f32>(0.05)));
-            color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+        var color = apply_tonemap(c, local_uv, local_pos);
+        if (post.fused_vp.z > 0.5) {
+            color = regia::utils::decode_srgb(color);
         }
-        if (post.lift.w > 0.5) {
-            // Texel centres: the LUT's grid point i sits at (i + 0.5) / n.
-            let n = max(post.gamma.w, 2.0);
-            let uvw = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * ((n - 1.0) / n) + vec3<f32>(0.5 / n);
-            color = clamp(textureSampleLevel(lut_tex, src_samp, uvw, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-        }
-        if (post.extra.y > 0.0) {
-            let d = length(uv - vec2<f32>(0.5));
-            let vig = mix(1.0, smoothstep(0.85, 0.35, d), post.extra.y);
-            color *= vig;
-        }
-        if (post.extra.z > 0.0) {
-            let n = hash12(pos.xy);
-            color = clamp(color + vec3<f32>(n - 0.5) * post.extra.z, vec3<f32>(0.0), vec3<f32>(1.0));
-        }
-        if (post.wb.w > 0.0) {
-            // Opt-in output dither (ADR-2486): triangular noise of +-wb.w code values before the 8-bit
-            // store, so a smooth gradient does not quantize into bands. Two interleaved-gradient-noise
-            // samples at offset positions sum to a triangular distribution.
-            let a = output_ign(pos.xy);
-            let b = output_ign(pos.xy + vec2<f32>(5.588238, 3.1234));
-            color = clamp(color + vec3<f32>(a + b - 1.0) * (post.wb.w / 255.0), vec3<f32>(0.0), vec3<f32>(1.0));
+        if (post.fused.w > 1.0) {
+            let k = 0.5;
+            let t = clamp((color - vec3<f32>(k)) / (1.0 - k), vec3<f32>(0.0), vec3<f32>(1.0));
+            let expanded = vec3<f32>(k) + (1.0 - k) * t + (post.fused.w - 1.0) * t * t;
+            color = select(color, expanded, color > vec3<f32>(k));
         }
         return vec4<f32>(color, 1.0);
     }

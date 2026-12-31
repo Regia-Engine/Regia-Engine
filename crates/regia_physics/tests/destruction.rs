@@ -199,7 +199,7 @@ fn app_decides_like_the_headless_run_and_rapier_follows() {
     let mut app = app(DestructionBudget::default());
     let mut start_colliders = None;
     let ids = run_app(&mut app, SAMPLE_TICKS, |app| {
-        start_colliders.get_or_insert(app.world().resource::<PhysicsWorld>().colliders.len());
+        start_colliders.get_or_insert(app.world().resource::<PhysicsWorld>().collider_count());
     });
     let d = app.world().resource::<Destruction>();
     // Rapier never feeds back into a decision: same structure as the headless run.
@@ -293,7 +293,7 @@ fn zero_active_cap_removes_colliders_without_bodies() {
 fn removing_an_instance_clears_its_bodies_and_entities() {
     let mut app = app(DestructionBudget::default());
     let ids = run_app(&mut app, 60, |_| {});
-    let before = app.world().resource::<PhysicsWorld>().bodies.len();
+    let before = app.world().resource::<PhysicsWorld>().body_count();
     app.world_mut()
         .resource_scope(|world, mut d: regia_ecs::prelude::Mut<Destruction>| {
             let mut physics = world.resource_mut::<PhysicsWorld>();
@@ -305,7 +305,7 @@ fn removing_an_instance_clears_its_bodies_and_entities() {
     assert!(d.world.instance(ids.bridge).is_none());
     assert!(d.root_entity(ids.bridge).is_none());
     assert!(d.physics.active().all(|a| a.destructible != ids.bridge));
-    let after = app.world().resource::<PhysicsWorld>().bodies.len();
+    let after = app.world().resource::<PhysicsWorld>().body_count();
     assert!(
         after < before,
         "the bridge's fixed body left ({before} -> {after})"
@@ -459,16 +459,8 @@ fn chunk_hints_small_inertia_lifetime_fx_tag_and_compound_hulls() {
             .map(|a| a.body)
             .expect("debris body")
     };
-    let mass2 = physics
-        .bodies
-        .get(body_of(2))
-        .map(|rb| rb.mass())
-        .expect("body 2");
-    let mass3 = physics
-        .bodies
-        .get(body_of(3))
-        .map(|rb| rb.mass())
-        .expect("body 3");
+    let mass2 = physics.body_snapshot(body_of(2)).expect("body 2").mass;
+    let mass3 = physics.body_snapshot(body_of(3)).expect("body 3").mass;
     assert!((mass2 - 100.0).abs() < 1e-3, "{mass2}");
     assert!((mass3 - 100.0).abs() < 1e-3, "{mass3}");
     // Chunk 2's own 0.1 s lifetime ends long before the budget's 30 s.
@@ -511,20 +503,13 @@ fn moving_the_root_moves_the_structure_and_where_hits_land() {
     let rb = app
         .world()
         .resource::<PhysicsWorld>()
-        .bodies
-        .get(body)
+        .body_snapshot(body)
         .expect("body");
     assert!(rb.is_kinematic(), "a moved structure is kinematic");
-    assert!((rb.translation().y - 5.0).abs() < 1e-4, "{:?}", rb.translation());
+    assert!((rb.translation.y - 5.0).abs() < 1e-4, "{:?}", rb.translation);
     // The wall never moved and stays a fixed body.
     let wall = d.physics.intact_body(ids.wall).expect("wall body");
-    assert!(
-        app.world()
-            .resource::<PhysicsWorld>()
-            .bodies
-            .get(wall)
-            .is_some_and(|rb| rb.is_fixed())
-    );
+    assert!(app.world().resource::<PhysicsWorld>().body_is_fixed(wall));
     // A blast at the old deck height reaches nothing now; one at the new height breaks planks.
     for (y, expect_hit) in [(3.15, false), (5.15, true)] {
         let before = app.world().resource::<Destruction>().world.counters().hits;
@@ -598,7 +583,7 @@ fn debris_of_a_moving_structure_keeps_its_velocity() {
     let sync = bridge.sync(&mut physics, &mut world, dt);
     assert_eq!(sync.spawned, vec![(id, 1)]);
     let body = bridge.active().next().map(|a| a.body).expect("debris");
-    let v = physics.bodies.get(body).map(|rb| rb.linvel()).expect("body");
+    let v = physics.body_velocity(body).expect("body").0;
     // Carried 6 m/s along X plus the decided 10 N s / 100 kg = 0.1 m/s up.
     assert!((v.x - 6.0).abs() < 0.05, "{v:?}");
     assert!((v.y - 0.1).abs() < 1e-3, "{v:?}");
@@ -647,8 +632,7 @@ fn destruction_spawns_store_the_model_rotation_bits() {
     let expected = Quat::from_array(world.instance(id).expect("instance").pose().rotation);
     let bits = |q: Quat| [q.x.to_bits(), q.y.to_bits(), q.z.to_bits(), q.w.to_bits()];
     let intact = bridge.intact_body(id).expect("intact body");
-    let stored = physics.bodies.get(intact).expect("body").position().rotation;
-    let stored = Quat::from_xyzw(stored.x, stored.y, stored.z, stored.w);
+    let (_, stored) = physics.body_pose(intact).expect("body");
     assert_eq!(
         bits(stored),
         bits(expected),
@@ -675,8 +659,7 @@ fn destruction_spawns_store_the_model_rotation_bits() {
         .find(|a| a.chunk == 1)
         .map(|a| a.body)
         .expect("chunk 1's debris body");
-    let stored = physics.bodies.get(debris).expect("body").position().rotation;
-    let stored = Quat::from_xyzw(stored.x, stored.y, stored.z, stored.w);
+    let (_, stored) = physics.body_pose(debris).expect("body");
     assert_eq!(
         bits(stored),
         bits(expected),

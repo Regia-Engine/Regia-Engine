@@ -232,3 +232,100 @@ fn derived_accent_values_match_the_section_2_1_table() {
         );
     }
 }
+
+/// The § 3 table: the bold widget name of a row, and the theme types its default look comes from.
+const WIDGET_TYPES: [(&str, &[&str]); 19] = [
+    ("Button", &["Button"]),
+    ("Toggle (switch)", &["Toggle"]),
+    ("Checkbox", &["Checkbox"]),
+    ("Radio", &["Radio", "Radio.mark", "Radio.dot"]),
+    ("Slider", &["Slider.track"]),
+    ("Spin box / number field", &["SpinBox", "SpinBox.step"]),
+    ("Text input", &["Button.field"]),
+    ("Dropdown", &["Button"]),
+    ("List", &["List.row"]),
+    ("Tree", &["List.row"]),
+    ("Tabs", &["Tabs", "Tabs.indicator"]),
+    ("Menu / popup / context menu", &["Menu", "MenuBar", "MenuItem"]),
+    ("Tooltip", &["Tooltip"]),
+    ("Dialog (modal)", &["Panel.surface"]),
+    ("Progress", &["Progress", "Progress.fill"]),
+    ("Scroll", &["Scroll", "Scroll.thumb"]),
+    ("Split", &["Split", "Split.line"]),
+    (
+        "Foldable section",
+        &["Foldable", "Foldable.body", "Foldable.chevron"],
+    ),
+    (
+        "Toast",
+        &[
+            "Toast",
+            "Toast.bar",
+            "Toast.bar.success",
+            "Toast.bar.warning",
+            "Toast.bar.danger",
+        ],
+    ),
+];
+
+/// The bold names in the first column of the § 3 widget table, in file order.
+fn spec_widget_rows() -> Vec<String> {
+    let spec = include_str!("../../../docs/specs/ui-default-design.md");
+    let start = spec.find("## 3. Default widget set").expect("section 3");
+    let end = spec.find("## 4. Layout vocabulary").expect("section 4");
+    spec[start..end]
+        .lines()
+        .filter_map(|line| line.strip_prefix("| **")?.split_once("**"))
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
+#[test]
+fn every_default_widget_has_a_theme_type() {
+    let rows = spec_widget_rows();
+    let listed: Vec<&str> = WIDGET_TYPES.iter().map(|(row, _)| *row).collect();
+    assert_eq!(
+        rows, listed,
+        "the test table must name every widget row of section 3"
+    );
+    let mut missing = Vec::new();
+    for name in BUILTINS {
+        let t = resolve(name, Density::Comfortable);
+        for (row, types) in WIDGET_TYPES {
+            for key in types {
+                if !t.types.contains_key(*key) && !t.variations.contains_key(*key) {
+                    missing.push(format!("{name}: {row} needs `{key}`"));
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// The size, color and radius values of the new types are token references, never literals: a
+/// theme that only changes tokens restyles these widgets too.
+#[test]
+fn the_widget_types_hold_no_literal_look() {
+    let source = regia_ui::theme_file::BUILTIN_THEME_SOURCES
+        .iter()
+        .find(|(name, _)| *name == "regia-dark")
+        .map(|(_, source)| *source)
+        .expect("regia-dark source");
+    let mut inside = false;
+    let mut found = 0;
+    for line in source.lines() {
+        let text = line.trim();
+        if let Some(key) = text.strip_prefix('"').and_then(|rest| rest.split_once("\": (")) {
+            let root = key.0.split('.').next().unwrap_or_default();
+            inside = matches!(
+                root,
+                "Radio" | "SpinBox" | "Foldable" | "Split" | "Tabs" | "Toast" | "Progress" | "Scroll"
+            );
+            found += usize::from(inside);
+        }
+        if inside && text.contains('#') && !text.starts_with("//") {
+            assert!(text.contains("\"#00000000\""), "literal color: {text}");
+        }
+    }
+    assert!(found >= 8, "only {found} of the widget types are in regia-dark");
+}

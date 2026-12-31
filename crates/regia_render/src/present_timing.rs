@@ -380,13 +380,16 @@ pub fn present_with_timing(
 }
 
 /// The `wgpu` feature a windowed device asks for so its presents can carry driver times: only on
-/// Linux and Android (the platforms whose driver clock is `Instant`'s), only when the adapter has
+/// Linux, FreeBSD and Android (the platforms whose driver clock is `Instant`'s), only when the adapter has
 /// it, and never when `REGIA_PRESENT_TIMING=cpu` forces the CPU stamps.
 #[must_use]
 pub fn display_timing_feature(adapter_features: wgpu::Features) -> wgpu::Features {
     let wanted = wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
-    if !cfg!(any(target_os = "linux", target_os = "android"))
-        || cpu_forced(std::env::var("REGIA_PRESENT_TIMING").ok().as_deref())
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "android"
+    )) || cpu_forced(std::env::var("REGIA_PRESENT_TIMING").ok().as_deref())
     {
         return wgpu::Features::empty();
     }
@@ -401,9 +404,12 @@ fn cpu_forced(value: Option<&str>) -> bool {
 
 /// Asks the Vulkan devices opened from now on for `VK_KHR_present_id` and `VK_KHR_present_wait`
 /// when the adapter has them (the driver source where `VK_GOOGLE_display_timing` is missing).
-/// Only on Linux and Android with the engine's wgpu-hal, and never when `REGIA_PRESENT_TIMING=cpu`.
+/// Only on Linux, FreeBSD and Android with the engine's wgpu-hal, and never when `REGIA_PRESENT_TIMING=cpu`.
 pub(crate) fn want_present_wait() {
-    #[cfg(all(regia_present_wait, any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        regia_present_wait,
+        any(target_os = "linux", target_os = "freebsd", target_os = "android")
+    ))]
     if !cpu_forced(std::env::var("REGIA_PRESENT_TIMING").ok().as_deref()) {
         wgpu::hal::vulkan::set_present_wait_wanted(true);
     }
@@ -411,27 +417,27 @@ pub(crate) fn want_present_wait() {
 
 /// Presents the driver has not reported yet, after which a driver that never reported one is
 /// treated as not reporting at all and the CPU stamps take over for the swapchain.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 const SILENT_LIMIT: usize = 16;
 
 /// Presents waiting for a report, after which the oldest is counted as unreported.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 const IN_FLIGHT_LIMIT: usize = 64;
 
 /// A driver time further than this from now is not on the `Instant` clock: driver timing is
 /// turned off for the swapchain rather than recording a wrong time.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 const CLOCK_SANITY: Duration = Duration::from_secs(2);
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 pub(crate) use vulkan::DriverTiming;
 
 /// No driver present times on this platform: every stamp is a CPU stamp.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
 #[derive(Debug, Default)]
 pub(crate) struct DriverTiming;
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
 impl DriverTiming {
     fn active(&self) -> bool {
         false
@@ -462,7 +468,7 @@ impl DriverTiming {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 mod vulkan {
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};

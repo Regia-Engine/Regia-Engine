@@ -5,7 +5,12 @@
 //!
 //! One test in this binary, so nothing else allocates while it measures. Bytes, not clocks.
 
-use regia_script_lua::{LuaLimits, LuaMods, ModFiles, NoWorld};
+#[expect(dead_code, reason = "this file builds its own manifest and host")]
+mod common;
+
+use common::TestWorld;
+use regia_core::math::Vec3;
+use regia_script_lua::{LuaErrorCode, LuaLimits, LuaMods, ModFiles, ModStatus, NoWorld};
 
 use regia_test_utils::alloc_counter::{self, CountingAlloc};
 
@@ -30,6 +35,14 @@ fn mod_files(id: &str, main: &str) -> ModFiles {
         ("luamod.ron".to_owned(), manifest),
         ("main.lua".to_owned(), main.to_owned()),
     ])
+}
+
+/// Limits whose wall-clock watchdog a loaded test machine cannot trip.
+fn patient() -> LuaLimits {
+    LuaLimits {
+        max_call_millis: 600_000,
+        ..LuaLimits::default()
+    }
 }
 
 /// Runs `step`, then returns how far the live bytes peaked above where they started.
@@ -144,5 +157,184 @@ fn nothing_a_mod_does_copies_its_strings_past_the_rust_heap_bounds() {
         mods.drain_emitted().len(),
         1,
         "the queue works again once drained"
+    );
+    drop(mods);
+
+    tune_strings_are_measured_before_they_are_copied();
+    query_batch_bounds_its_hits();
+    spatial_indexes_share_one_bound();
+    set_props_bounds_its_copies();
+}
+
+/// `regia.tune.dial` checks the length of each string and the number of labels before it copies.
+fn tune_strings_are_measured_before_they_are_copied() {
+    let chunk = "local s, l = string.rep('a', 1048576), {}
+                 for i = 1, 200 do l[i] = s end
+                 return pcall(regia.tune.dial, { id = 'a', group = 'G', kind = 'choice', labels = l, value = 0 })";
+    let peak = peak_of(|| {
+        let outcome = LuaMods::new(1, LuaLimits::default())
+            .run_chunk(&mut NoWorld, None, chunk)
+            .expect("scratch");
+        assert!(outcome.ok, "{:?}", outcome.error);
+    });
+    assert!(peak < SLACK, "regia.tune.dial labels peak at {} MiB", peak / MIB);
+
+    let chunk = "local s = string.rep('a', 4194304)
+                 return pcall(regia.tune.dial, { id = s, group = s, kind = 'bool', value = true, label = s,
+                     unit = s, note = s, hint_low = s, hint_high = s })";
+    let peak = peak_of(|| {
+        let outcome = LuaMods::new(1, LuaLimits::default())
+            .run_chunk(&mut NoWorld, None, chunk)
+            .expect("scratch");
+        assert!(outcome.ok, "{:?}", outcome.error);
+    });
+    assert!(
+        peak < SLACK / 2,
+        "regia.tune.dial texts peak at {} MiB",
+        peak / MIB
+    );
+}
+
+/// A query batch stops storing hits once it is past what the call may still pay for.
+fn query_batch_bounds_its_hits() {
+    let chunk = "local n, xyz, from = 4096, {}, {}
+                 for i = 1, n do xyz[3 * i - 2], xyz[3 * i - 1], xyz[3 * i], from[i] = 0, 0, 0, i end
+                 local index = regia.spatial_index()
+                 index:build(n, xyz)
+                 regia.query_batch(index, { kind = 'within', from = from, radius = 1 })";
+    let peak = peak_of(|| {
+        let outcome = LuaMods::new(1, patient())
+            .run_chunk(&mut NoWorld, None, chunk)
+            .expect("scratch");
+        assert_eq!(
+            outcome.error.map(|e| e.code),
+            Some(LuaErrorCode::InstructionBudget)
+        );
+    });
+    assert!(peak < 2 * SLACK, "regia.query_batch peaks at {} MiB", peak / MIB);
+}
+
+/// The spatial indexes a mod keeps are rows on the Rust heap: together they have one bound, and an
+/// index the script dropped does not count.
+fn spatial_indexes_share_one_bound() {
+    let mut mods = LuaMods::new(1, patient());
+    let base = live();
+    mods.load(
+        mod_files(
+            "indexes",
+            "kept = {}
+             function on_tick()
+               for i = 1, 10 do
+                 local index = regia.spatial_index()
+                 index:build(1, { 0, 0, 0 })
+                 kept[#kept + 1] = index
+               end
+             end",
+        ),
+        &mut NoWorld,
+    )
+    .expect("loads");
+    for _ in 0..100 {
+        mods.call_tick(&mut NoWorld, 0.1);
+    }
+    let retained = live().saturating_sub(base);
+    let status = mods.get("indexes").expect("loaded").status().clone();
+    assert!(
+        matches!(
+            status,
+            ModStatus::Disabled {
+                code: LuaErrorCode::BadValue,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    assert!(retained < 3 * SLACK, "kept indexes hold {} MiB", retained / MIB);
+    drop(mods);
+
+    let mut mods = LuaMods::new(1, patient());
+    mods.load(
+        mod_files(
+            "churn",
+            "function on_tick()
+               for i = 1, 10 do regia.spatial_index():build(1, { 0, 0, 0 }) end
+             end",
+        ),
+        &mut NoWorld,
+    )
+    .expect("loads");
+    for _ in 0..100 {
+        mods.call_tick(&mut NoWorld, 0.1);
+    }
+    let module = mods.get("churn").expect("loaded");
+    assert_eq!(
+        module.status(),
+        &ModStatus::Active,
+        "{:?}",
+        module.errors().last()
+    );
+}
+
+/// `regia.set_props` bounds the bytes one call copies, and a property write costs its bytes.
+fn set_props_bounds_its_copies() {
+    const DECL: &str = "regia.component('blob', { props = { s = { type = 'string', default = '' } } })
+                        local big = string.rep('x', 65536)
+                        local e
+                        function on_start()
+                          e = regia.spawn('e', regia.vec3(0, 0, 0))
+                          e:add('blob')
+                        end\n";
+    let mut world = TestWorld::default();
+    world.add("ground", Vec3::ZERO);
+    let mut mods = LuaMods::new(1, patient());
+    mods.load(
+        mod_files(
+            "batch",
+            &format!(
+                "{DECL}
+                 function on_tick()
+                   local list, vals = {{}}, {{}}
+                   for i = 1, 4096 do list[i], vals[i] = e, big end
+                   assert(not pcall(regia.set_props, list, 'blob', 's', vals), 'too many bytes are refused')
+                   for i = 1, 4096 do vals[i] = 'team ' .. i end
+                   assert(regia.set_props(list, 'blob', 's', vals) == 4096, 'short strings fit')
+                 end"
+            ),
+        ),
+        &mut world,
+    )
+    .expect("loads");
+    let peak = peak_of(|| mods.call_tick(&mut world, 0.1));
+    let module = mods.get("batch").expect("loaded");
+    assert_eq!(
+        module.status(),
+        &ModStatus::Active,
+        "{:?}",
+        module.errors().last()
+    );
+    assert!(peak < SLACK, "regia.set_props peaks at {} MiB", peak / MIB);
+    drop(mods);
+
+    // One property at a time: the budget pays for the bytes, so a call cannot write without end.
+    let mut mods = LuaMods::new(1, patient());
+    mods.load(
+        mod_files(
+            "single",
+            &format!("{DECL} function on_tick() for i = 1, 5000 do e:set_prop('blob', 's', big) end end"),
+        ),
+        &mut world,
+    )
+    .expect("loads");
+    mods.call_tick(&mut world, 0.1);
+    let status = mods.get("single").expect("loaded").status().clone();
+    assert!(
+        matches!(
+            status,
+            ModStatus::Disabled {
+                code: LuaErrorCode::InstructionBudget,
+                ..
+            }
+        ),
+        "{status:?}"
     );
 }

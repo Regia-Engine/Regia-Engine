@@ -30,13 +30,14 @@ use regia_ecs::prelude::bevy_ecs;
 use crate::platform::{self, LocalStream};
 use crate::render_out::RenderOutBoard;
 use crate::server::{self, Inbound};
+use crate::transport::{ListenerRules, ListenerStats, TransportLimits};
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 mod serve;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 pub(crate) use serve::serve_connection;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) use serve::serve_connection_with_policy;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
+pub(crate) use serve::{refuse_over_cap, serve_connection_with_rules};
 
 /// Largest single frame the local transport accepts — the same cap the
 /// WebSocket path applies to one message (`server::MAX_FRAME_BYTES`). A frame over it ends
@@ -50,6 +51,24 @@ pub const MAX_HANDSHAKE_BYTES: usize = 256;
 
 /// The server's answer to a handshake with the right token; JSON-RPC frames follow.
 pub const HANDSHAKE_ACCEPTED: &str = r#"{"authenticated":true}"#;
+
+/// The answer to a handshake over the connection cap: refused like [`HANDSHAKE_REFUSED`], with the
+/// reason beside it, in at most [`MAX_HANDSHAKE_BYTES`].
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    windows,
+    test
+))]
+fn over_cap_answer(why: &str) -> String {
+    serde_json::json!({
+        "authenticated": false,
+        "code": crate::transport::TOO_MANY_CONNECTIONS,
+        "message": why,
+    })
+    .to_string()
+}
 
 /// The server's answer to a refused handshake (a wrong token, a malformed or oversized frame,
 /// or no complete frame within the handshake deadline); the server closes after it.
@@ -65,6 +84,8 @@ pub struct LocalServer {
     pub address: String,
     /// Requests from every local connection, in arrival order.
     pub inbox: Receiver<Inbound>,
+    /// The listener's live connection counters.
+    pub stats: ListenerStats,
     /// Keeps the listener registered; removes the socket file on drop where one exists and it
     /// is still this server's.
     pub(crate) _guard: platform::Guard,
@@ -93,18 +114,42 @@ impl std::fmt::Debug for LocalServer {
 /// first one's socket over) or something that is not a socket; or the listener/pipe cannot
 /// be created (on Windows also when another process already owns the pipe name).
 pub fn start(token: String, dir: &Path, board: Option<RenderOutBoard>) -> io::Result<Option<LocalServer>> {
-    start_with_policy(token, dir, board, true)
+    start_with_limits(token, dir, board, TransportLimits::default())
 }
 
-/// [`start`] with the project's fast-quit policy (`allow_fast_quit` is `false` when
-/// `.regia/agent.toml` is read-only or omits `play`, ADR-14627).
-pub(crate) fn start_with_policy(
+/// [`start`] with `limits` in place of the default [`TransportLimits`] (ADR-16022).
+///
+/// # Errors
+///
+/// As [`start`].
+pub fn start_with_limits(
     token: String,
     dir: &Path,
     board: Option<RenderOutBoard>,
-    allow_fast_quit: bool,
+    limits: TransportLimits,
 ) -> io::Result<Option<LocalServer>> {
-    platform::start_with_policy(token, dir, board, allow_fast_quit)
+    start_with_rules(token, dir, board, ListenerRules::new(limits, true))
+}
+
+/// [`start`] for a project's assistant: each connection takes the project's seat, and none may
+/// end the process with an unanswered fast quit.
+pub(crate) fn start_project(
+    token: String,
+    dir: &Path,
+    board: Option<RenderOutBoard>,
+    limits: TransportLimits,
+) -> io::Result<Option<LocalServer>> {
+    start_with_rules(token, dir, board, ListenerRules::for_assistant(limits))
+}
+
+/// [`start`] under `rules`: the limits and the project's fast-quit policy.
+pub(crate) fn start_with_rules(
+    token: String,
+    dir: &Path,
+    board: Option<RenderOutBoard>,
+    rules: ListenerRules,
+) -> io::Result<Option<LocalServer>> {
+    platform::start_with_rules(token, dir, board, rules)
 }
 
 /// The listeners this process serves, by address, with the platform's proof that the address
@@ -113,10 +158,10 @@ pub(crate) fn start_with_policy(
 static SERVED: Mutex<Vec<(u64, String, platform::Identity)>> = Mutex::new(Vec::new());
 
 /// A listener's entry in the served set; removed on drop.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 pub(crate) struct Registration(u64);
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 impl Registration {
     /// Records that this process serves `address`.
     pub(crate) fn new(address: String, identity: platform::Identity) -> Self {
@@ -129,7 +174,7 @@ impl Registration {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Ok(mut served) = SERVED.lock() {
@@ -188,9 +233,21 @@ fn read_frame_with(
     deadline: Option<Instant>,
     now: impl Fn() -> Instant,
 ) -> io::Result<Option<String>> {
+    read_frame_phased(stream, max, deadline, || deadline, now)
+}
+
+/// The frame reader with one deadline for the wait on the frame's first byte (`idle`) and
+/// another for the rest of the frame, which `started` gives once that byte arrived.
+fn read_frame_phased(
+    stream: &mut impl TimedRead,
+    max: usize,
+    idle: Option<Instant>,
+    started: impl FnOnce() -> Option<Instant>,
+    now: impl Fn() -> Instant,
+) -> io::Result<Option<String>> {
     let mut header = [0u8; HEADER_BYTES];
     let first = loop {
-        arm(stream, deadline, &now)?;
+        arm(stream, idle, &now)?;
         match stream.read(&mut header[..1]) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             other => break other?,
@@ -199,6 +256,7 @@ fn read_frame_with(
     if first == 0 {
         return Ok(None);
     }
+    let deadline = started();
     fill(stream, &mut header[1..], deadline, &now)?;
     let len = u32::from_le_bytes(header) as usize;
     if len == 0 || len > max {
@@ -224,7 +282,7 @@ fn arm(stream: &mut impl TimedRead, deadline: Option<Instant>, now: &impl Fn() -
     if left.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "handshake deadline passed",
+            "no whole frame arrived before the deadline",
         ));
     }
     stream.set_read_timeout(Some(left))
@@ -394,10 +452,137 @@ mod scripted_tests {
             let parsed: serde_json::Value = serde_json::from_str(answer).expect("JSON");
             assert!(parsed["authenticated"].is_boolean(), "{answer}");
         }
+        let longest = crate::transport::over_cap_message(usize::MAX);
+        assert!(over_cap_answer(&longest).len() <= MAX_HANDSHAKE_BYTES);
+    }
+
+    /// The wait for a frame and the frame itself have separate deadlines: a peer that says
+    /// nothing for 90 s is inside its 100 s, and from its first byte on it has 10 s.
+    #[test]
+    fn the_first_byte_starts_the_frame_deadline() {
+        let (mut stream, clock) = trickle(framed(b"{\"jsonrpc\":\"2.0\"}"), 1, Duration::from_secs(1));
+        let idle = clock.get() + Duration::from_secs(100);
+        clock.set(clock.get() + Duration::from_secs(90));
+        let (started, now) = (clock.clone(), clock.clone());
+        let err = read_frame_phased(
+            &mut stream,
+            MAX_FRAME_BYTES,
+            Some(idle),
+            move || Some(started.get() + Duration::from_secs(10)),
+            move || now.get(),
+        )
+        .expect_err("the frame takes 21 s");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert_eq!(stream.at, 11, "the first byte, then one per second for 10 s");
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows)
+))]
+mod disconnect_tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_closes_an_idle_local_os_connection() {
+        let root = regia_test_utils::unique_temp_dir("seat-local-disconnect");
+        let server = start_project("tok".into(), &root, None, TransportLimits::default())
+            .expect("local listener")
+            .expect("supported platform");
+        let mut client = LocalStream::connect(&server.address).expect("local connection");
+        write_frame(&mut client, br#"{"bearer":"tok"}"#).expect("handshake");
+        assert_eq!(
+            read_frame(&mut client, MAX_HANDSHAKE_BYTES)
+                .expect("accepted")
+                .as_deref(),
+            Some(HANDSHAKE_ACCEPTED)
+        );
+        let notice = server
+            .inbox
+            .recv_timeout(Duration::from_secs(30))
+            .expect("connection notice");
+        let lease = server::take_connection(&notice.reply).expect("authenticated lease");
+        lease.disconnect();
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("hang bound");
+        assert!(
+            matches!(read_frame(&mut client, MAX_FRAME_BYTES), Ok(None)),
+            "Disconnect must close the OS stream without another client request"
+        );
+        drop(client);
+        drop(server);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// Starts a request, disconnects while the world runs it and returns what the client reads.
+    fn disconnect_during_a_request(tag: &str, answer_now: bool) -> Vec<Option<String>> {
+        let root = regia_test_utils::unique_temp_dir(tag);
+        let server = start_project("tok".into(), &root, None, TransportLimits::default())
+            .expect("local listener")
+            .expect("supported platform");
+        let mut client = LocalStream::connect(&server.address).expect("local connection");
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("hang bound");
+        write_frame(&mut client, br#"{"bearer":"tok"}"#).expect("handshake");
+        read_frame(&mut client, MAX_HANDSHAKE_BYTES).expect("accepted");
+        let notice = server
+            .inbox
+            .recv_timeout(Duration::from_secs(30))
+            .expect("connection notice");
+        server::take_connection(&notice.reply).expect("authenticated lease");
+        write_frame(
+            &mut client,
+            br#"{"jsonrpc":"2.0","id":7,"method":"editor.new_project"}"#,
+        )
+        .expect("request");
+        let inbound = server
+            .inbox
+            .recv_timeout(Duration::from_secs(30))
+            .expect("request");
+        let lease = server::take_connection(&inbound.reply).expect("request lease");
+        lease.begin_answer();
+        lease.disconnect();
+        assert!(!lease.is_open(), "admission ends at once");
+        let mut frames = Vec::new();
+        if answer_now {
+            inbound
+                .reply
+                .send(crate::protocol::Response::ok(7.into(), serde_json::json!("made")))
+                .expect("answer");
+            frames.push(read_frame(&mut client, MAX_FRAME_BYTES).expect("answer frame"));
+        } else {
+            lease.defer_answer();
+        }
+        // The lease is still held here, as a host may keep one: the client sees the close anyway.
+        #[cfg(windows)]
+        drop(lease);
+        frames.push(read_frame(&mut client, MAX_FRAME_BYTES).expect("clean close"));
+        drop(client);
+        drop(server);
+        std::fs::remove_dir_all(root).expect("cleanup");
+        frames
+    }
+
+    #[test]
+    fn a_request_that_ends_its_own_connection_still_gets_its_answer() {
+        let frames = disconnect_during_a_request("seat-local-answer", true);
+        assert!(
+            frames[0].as_deref().is_some_and(|text| text.contains("made")),
+            "{frames:?}"
+        );
+        assert_eq!(frames[1], None, "the connection closes after the answer");
+    }
+
+    #[test]
+    fn a_disconnect_does_not_wait_for_an_answer_of_a_later_frame() {
+        assert_eq!(disconnect_during_a_request("seat-local-deferred", false), [None]);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 mod tests {
     use super::*;
 

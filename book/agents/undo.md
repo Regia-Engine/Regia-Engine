@@ -53,7 +53,7 @@ resuming unwinding. Commands may override `touched()`; its default is empty.
 ## Hosted scene and document edits
 
 The editor installs an optional `SceneEditHook` only in its edit world. Native
-`scene.spawn`, `scene.spawn_primitive`, `scene.spawn_prefab`, `scene.duplicate`,
+`scene.spawn`, `scene.spawn_primitive`, `scene.spawn_prefab`, `scene.spawn_model`, `scene.duplicate`,
 `scene.despawn`, `scene.reparent`, `scene.set_property`, `scene.add_component`,
 `scene.remove_component`, `scene.apply_edits`, `scene.season` and `scene.possess`
 then enter the same history. Season queries add no entry; its nonpersistent driver

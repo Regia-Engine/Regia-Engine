@@ -164,3 +164,6 @@ pub use join_ticket::{
     SteamJoinTicketCheck, SteamTicketSource, TableTickets, decode_steam_auth_ticket,
     encode_steam_auth_ticket,
 };
+
+// Depot upload attempt bound (`regia steam upload --retries`). Not the release uploader.
+pub mod depot_upload;

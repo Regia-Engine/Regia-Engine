@@ -18,8 +18,9 @@ use super::wire::{
     BindingState, ChatScope, DirectoryPage, HubEvent, LobbyKind, RoomState, ServerCard, ServerNotice,
 };
 use super::{
-    HubError, HubLoad, HubLobbyCard, HubPresence, HubReport, HubServerCard, HubSettings, InviteCard,
-    InviteToken, PresencePolicy, PresenceRow, clean_handle, fold, public_data,
+    HubError, HubLoad, HubLobbyCard, HubPresence, HubRefusal, HubReport, HubServerCard, HubSettings,
+    InviteCard, InviteToken, MAX_REFUSAL_LOG, PresencePolicy, PresenceRow, REFUSAL_LOG_CAPACITY,
+    clean_handle, fold, public_data,
 };
 use crate::addr_block::AddrBlock;
 use crate::crypto::{PlayerKey, ServerIdentity, ServerKey};
@@ -34,6 +35,8 @@ const PAGE_BYTES: usize = 32 * 1024;
 const REPORT_ROWS: usize = 64;
 /// Join rows a [`HubReport`] lists.
 const REPORT_JOINS: usize = 256;
+/// Newest refusals a [`HubReport`] lists.
+const REPORT_REFUSALS: usize = 64;
 /// Most player keys a hub operator may ban at once (NL-09).
 const MAX_OPERATOR_BANS: usize = 4_096;
 
@@ -251,11 +254,15 @@ pub struct HubServer {
     chat_bytes: u64,
     other_bytes: u64,
     expired: u64,
+    /// Listen lobbies closed because their owner was silent ([`HubSettings::owner_timeout_ms`]).
+    owner_timeouts: u64,
     refused: BTreeMap<String, u64>,
     /// The hub's static key, used to open binding and presence proofs.
     hub_identity: Option<ServerIdentity>,
     /// Live and expired bindings, keyed by (player, server).
     bindings: BTreeMap<([u8; 32], [u8; 32]), StoredBinding>,
+    /// Bindings stored so far.
+    binding_seq: u64,
     /// Server presence, keyed by the server's public key.
     servers: BTreeMap<[u8; 32], ServerSeat>,
     /// Revoked `(player, server, serial)` rows.
@@ -264,6 +271,8 @@ pub struct HubServer {
     revocation_dir: Option<PathBuf>,
     /// The hub is draining: new server registration and new lobbies are refused.
     draining: bool,
+    /// The operator's notice, sent to sessions on codec generation 3 (ADR-16453).
+    notice: Option<String>,
     /// Server sessions a new link replaced. The host tells them `hub_server_in_use` and drops them.
     replaced: Vec<MemberId>,
     /// Dedicated lobbies, kept after close so a wire-1 directory delta does not remove a card that
@@ -292,6 +301,22 @@ pub struct HubServer {
     list_once: u64,
     /// The cards-only snapshot `ListOnce` answers with, for one directory generation.
     once_pages: Option<(u64, Arc<Vec<DirectoryPage>>)>,
+    /// Refusals not yet taken, oldest first (ADR-16453). Never longer than `refusal_capacity`.
+    refusal_log: VecDeque<HubRefusal>,
+    /// The most entries `refusal_log` keeps; the oldest goes first.
+    refusal_capacity: usize,
+    /// Refusals the log dropped (full, or a capacity of 0).
+    refusals_dropped: u64,
+    /// Who and when the refusals noted now are about, as the host last set it.
+    refusal_source: RefusalSource,
+}
+
+/// The member, source address and hub clock the next refusals are recorded under.
+#[derive(Debug, Clone, Copy, Default)]
+struct RefusalSource {
+    member: Option<MemberId>,
+    addr: Option<IpAddr>,
+    at_ms: Option<u64>,
 }
 
 /// One owner binding the hub has verified.
@@ -299,6 +324,20 @@ struct StoredBinding {
     expiry_ms: u64,
     serial: u64,
     state: BindingState,
+    /// Serials this owner bound the server under before, oldest first, with their expiries.
+    earlier: VecDeque<(u64, u64)>,
+    /// When it was stored, counted in stored bindings.
+    seq: u64,
+}
+
+impl StoredBinding {
+    /// The expiry of the verified binding with `serial`, if the hub knows one.
+    fn expiry_of(&self, serial: u64) -> Option<u64> {
+        if self.serial == serial {
+            return Some(self.expiry_ms);
+        }
+        self.earlier.iter().find(|(s, _)| *s == serial).map(|(_, e)| *e)
+    }
 }
 
 /// One dedicated server the hub has accepted.
@@ -343,6 +382,15 @@ const REVOCATION_FORMAT: u32 = 1;
 
 /// Most revoked serials kept.
 const MAX_REVOCATIONS: usize = 4096;
+/// Most revocations one player key holds (spec 89 § 16.2).
+const MAX_REVOCATIONS_PER_OWNER: usize = 64;
+/// Most owner bindings kept: 8,192 servers with [`binding::MAX_BINDING_OWNERS`] owners each. Those
+/// of online servers stay past it.
+const MAX_BINDINGS: usize = 65_536;
+/// Room left in a directory page for the tail's own tag, flags and counts.
+const PAGE_TAIL_BYTES: usize = 64;
+/// Replaced serials remembered per owner and server.
+const MAX_EARLIER_SERIALS: usize = 8;
 
 static REVOCATION_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -392,13 +440,16 @@ impl HubServer {
             chat_bytes: 0,
             other_bytes: 0,
             expired: 0,
+            owner_timeouts: 0,
             refused: BTreeMap::new(),
             hub_identity: None,
             bindings: BTreeMap::new(),
+            binding_seq: 0,
             servers: BTreeMap::new(),
             revocations: Vec::new(),
             revocation_dir: None,
             draining: false,
+            notice: None,
             replaced: Vec::new(),
             dedicated_ids: BTreeSet::new(),
             asks: super::limits::AskWindows::default(),
@@ -414,6 +465,10 @@ impl HubServer {
             snapshots: 0,
             list_once: 0,
             once_pages: None,
+            refusal_log: VecDeque::new(),
+            refusal_capacity: REFUSAL_LOG_CAPACITY,
+            refusals_dropped: 0,
+            refusal_source: RefusalSource::default(),
         }
     }
 
@@ -497,6 +552,11 @@ impl HubServer {
     }
 
     /// Replaces the hub-operator player-key ban set.
+    ///
+    /// A banned key's `Hello` ([`HubServer::connect_player`]) and `Create` / `CreateDelegated`
+    /// are refused with [`HubError::Banned`] (`hub_banned`), and it cannot ask to join or be
+    /// approved. A session the key already holds is not ended; a keyless session is not affected
+    /// (address bans cover it, [`crate::lobby::hub::HubHost::ban_ip`]).
     ///
     /// More than 4,096 keys is [`HubError::ReachInvalid`] and the previous set stays. Address
     /// bans are not stored here.
@@ -661,6 +721,37 @@ impl HubServer {
         &self.settings
     }
 
+    /// Replaces the settings while the hub runs (ADR-16453). The new settings are sanitized as at
+    /// construction, and each field takes effect at its next use:
+    ///
+    /// - caps (`session_cap`, `lobby_cap`, `friend_cap`, `invite_cap`) gate only what is created
+    ///   after the call. Lowering one below the live count refuses new sessions, lobbies, friend
+    ///   lists or invites until the count falls under it; nothing live is dropped.
+    ///   `max_members` bounds lobbies created from now; a live lobby keeps its own member cap.
+    /// - sizes and rates (`handle_max_bytes`, `chat_max_chars`, `chat_per_sec`,
+    ///   `global_chat_per_sec`, `data_per_sec`, `lobby_data_per_sec`, the `ask_*` limits, the data
+    ///   byte caps) apply to the next request; data already stored stays.
+    /// - `chat_history` and `changelog` trim their histories at the next line or change;
+    ///   `outbox_cap` applies at the next queued event; `invite_ttl_ms` to invites made from now.
+    /// - `idle_ms`, `flush_ms` and `list_rewind_ms` apply at the next update; a session's
+    ///   `Welcome` already carried the old `idle_ms`.
+    /// - a `presence` change sends every session a fresh directory snapshot at the next flush, with
+    ///   or without presence rows as the new policy says.
+    ///
+    /// `session_cap` and `reliable_msgs_per_s` also bound the transport: [`super::HubHost`]
+    /// applies them to its endpoint in its own `set_settings`.
+    pub fn set_settings(&mut self, settings: HubSettings) {
+        let settings = settings.sanitized();
+        let presence_moved = settings.presence != self.settings.presence;
+        self.settings = settings;
+        if presence_moved {
+            for (id, s) in &mut self.sessions {
+                s.dir_sent = None;
+                self.pending_flush.insert(*id);
+            }
+        }
+    }
+
     /// Allocates a session for `handle` with no player key (a core-only session: tests, replays,
     /// operator tools). [`super::HubHost`] always uses [`HubServer::connect_player`]. The new
     /// session gets a directory snapshot at the next [`HubServer::flush`].
@@ -684,11 +775,23 @@ impl HubServer {
     ) -> Result<MemberId, HubError> {
         let result = if identity == PlayerKey::default() {
             Err(HubError::IdentityMismatch)
+        } else if self.operator_bans.contains(&identity) {
+            // An operator-banned key gets no session, a reconnect of a live one included.
+            Err(HubError::Banned)
         } else {
             self.connect_inner(Some(identity), handle, now_ms)
         };
         self.count(result.as_ref().err());
         result
+    }
+
+    /// The session that approves asks to join `lobby`: the server's seat in a dedicated lobby, the
+    /// owner in a listen lobby.
+    pub(crate) fn approver_of(&self, lobby: LobbyId) -> Option<MemberId> {
+        self.rooms.get(&lobby).map(|room| match room.kind {
+            LobbyKind::Dedicated => room.server_member,
+            LobbyKind::Listen => room.owner,
+        })
     }
 
     /// The player key of `member`'s session (`None` for a core-only session).
@@ -715,6 +818,8 @@ impl HubServer {
             }
             s.last_ms = s.last_ms.max(now_ms);
             s.dir_sent = None;
+            // The new link has announced no codec generation yet.
+            s.wire = 1;
             let (handle, lobby) = (s.handle.clone(), s.lobby);
             self.pending_flush.insert(id);
             self.push(
@@ -722,7 +827,7 @@ impl HubServer {
                 HubEvent::Welcome {
                     member: id,
                     handle,
-                    idle_ms: self.settings.idle_ms,
+                    idle_ms: self.settings.advertised_idle_ms(),
                     identity: identity.unwrap_or_default(),
                 },
             );
@@ -777,7 +882,7 @@ impl HubServer {
             HubEvent::Welcome {
                 member: id,
                 handle,
-                idle_ms: self.settings.idle_ms,
+                idle_ms: self.settings.advertised_idle_ms(),
                 identity: identity.unwrap_or_default(),
             },
         );
@@ -823,8 +928,12 @@ impl HubServer {
 
     /// Expires sessions silent for [`HubSettings::idle_ms`] or more, and slow readers whose outbox
     /// overflowed; drops invites past their TTL. Returns the expired sessions.
+    ///
+    /// With [`HubSettings::owner_timeout_ms`] set, it first closes each listen lobby whose owner
+    /// has been silent that long (before the owner's session could expire and hand the lobby off).
     pub fn expire(&mut self, now_ms: u64) -> Vec<MemberId> {
         self.expire_reach(now_ms);
+        self.expire_silent_owners(now_ms);
         let idle = self.settings.idle_ms;
         let stale: Vec<MemberId> = self
             .sessions
@@ -839,6 +948,55 @@ impl HubServer {
         self.expired += stale.len() as u64;
         self.invites.retain(|_, i| i.expires_ms > now_ms);
         stale
+    }
+
+    /// Listen lobbies closed so far because their owner was silent for
+    /// [`HubSettings::owner_timeout_ms`].
+    pub fn owner_timeouts(&self) -> u64 {
+        self.owner_timeouts
+    }
+
+    /// Closes every listen lobby whose owner has sent nothing for
+    /// [`HubSettings::owner_timeout_ms`]. A delegated, dedicated or ownerless lobby is left to
+    /// its server session and grace.
+    fn expire_silent_owners(&mut self, now_ms: u64) {
+        let Some(timeout) = self.settings.owner_timeout_ms.map(u64::from) else {
+            return;
+        };
+        let due: Vec<(LobbyId, MemberId)> = self
+            .rooms
+            .iter()
+            .filter(|(_, room)| room.kind == LobbyKind::Listen && !room.delegated && !room.ownerless)
+            .filter(|(_, room)| {
+                self.sessions
+                    .get(&room.owner)
+                    .is_none_or(|s| now_ms.saturating_sub(s.last_ms) >= timeout)
+            })
+            .map(|(id, room)| (*id, room.owner))
+            .collect();
+        for (lobby, owner) in due {
+            self.close_for_silent_owner(lobby, owner);
+        }
+    }
+
+    /// Removes a listen lobby at once. Every member, the owner included, is told `Left` with
+    /// [`LeaveReason::Lost`], returns to the menu, and the card leaves the directory. Its invites
+    /// go with it. The session itself stays until [`HubSettings::idle_ms`].
+    fn close_for_silent_owner(&mut self, lobby: LobbyId, owner: MemberId) {
+        let members: Vec<MemberId> = self
+            .rooms
+            .get(&lobby)
+            .map(|room| room.members.iter().map(|m| m.id).collect())
+            .unwrap_or_default();
+        for member in &members {
+            self.withdraw_denial(*member, lobby);
+        }
+        let closed = self.rooms.contains_key(&lobby);
+        self.close_room(lobby, LeaveReason::Lost, false);
+        if closed {
+            self.owner_timeouts += 1;
+            tracing::info!(lobby = lobby.0, owner = owner.0, "hub_owner_timeout");
+        }
     }
 
     /// Keeps a session alive.
@@ -928,6 +1086,9 @@ impl HubServer {
 
     fn create_inner(&mut self, member: MemberId, spec: &LobbySpec, now_ms: u64) -> Result<LobbyId, HubError> {
         self.touch(member, now_ms)?;
+        if self.operator_banned(member) {
+            return Err(HubError::Banned);
+        }
         if self.draining {
             return Err(HubError::Draining);
         }
@@ -1148,6 +1309,7 @@ impl HubServer {
             .flatten();
         if let Some(owner) = new_owner {
             room.owner = owner;
+            room.owner_key = self.sessions.get(&owner).and_then(|s| s.identity);
             // The old owner's game socket is not the new owner's: its offer and every plan go.
             room.offer = None;
             room.joins.clear();
@@ -1475,6 +1637,7 @@ impl HubServer {
             None => Ok(()),
         };
         self.count_policy(verdict)?;
+        self.admit_write(member, lobby, now_ms)?;
         let Some(room) = self.rooms.get_mut(&lobby) else {
             return Err(LobbyError::NotInLobby.into());
         };
@@ -2038,9 +2201,11 @@ impl HubServer {
         }
         // Rechecked here, not only at ask time: a ban or a full server that lands while the ask
         // is open must not copy the owner's candidates into a plan.
-        let server_banned = server_key
-            .and_then(|k| self.servers.get(&k.0))
-            .is_some_and(|s| s.bans.contains(&target_identity));
+        let server_banned = target_key.is_some_and(|key| {
+            server_key
+                .and_then(|k| self.servers.get(&k.0))
+                .is_some_and(|s| s.bans.contains(&key))
+        });
         let approve = approve
             && !operator_banned
             && !lobby_banned
@@ -2375,6 +2540,11 @@ impl HubServer {
                 ));
             }
         }
+        // A notice dropped at the outbox cap is not marked anywhere: the resync sends the one in
+        // force, which the client keeps only when it differs from what it holds.
+        if self.wire(member) >= super::HUB_WIRE_VERSION_V3 {
+            out.push((HubEvent::Notice(self.notice.clone()), ChatMark::None));
+        }
         out
     }
 
@@ -2598,7 +2768,11 @@ impl HubServer {
             .map(|(_, _, h, t)| h.len() + t.len() + 40)
             .sum::<usize>();
         total += (self.dir_log.len() + self.presence_log.len()) * 16;
-        total += self.bindings.len() * 80;
+        total += self
+            .bindings
+            .values()
+            .map(|b| 120 + b.earlier.len() * 16)
+            .sum::<usize>();
         total += self
             .servers
             .values()
@@ -2635,17 +2809,135 @@ impl HubServer {
             games: self.lobbies().into_iter().take(REPORT_ROWS).collect(),
             joins: self.joins().into_iter().take(REPORT_JOINS).collect(),
             servers: self.server_cards().into_iter().take(REPORT_ROWS).collect(),
-            servers_online: self.servers.len(),
+            servers_online: self.servers.values().filter(|s| s.online).count(),
             relay_allocations: 0,
             draining: self.draining,
             load: self.load(),
+            notice: self.notice.clone(),
+            session_cap: self.settings.session_cap,
+            lobby_cap: self.settings.lobby_cap,
+            recent_refusals: self
+                .refusal_log
+                .iter()
+                .rev()
+                .take(REPORT_REFUSALS)
+                .rev()
+                .map(|r| HubRefusal {
+                    // A report never carries a session address (it goes to the agent protocol and
+                    // logs); the address stays in the operator's `take_refusals` copy.
+                    addr: None,
+                    ..r.clone()
+                })
+                .collect(),
+            refusals_dropped: self.refusals_dropped,
         }
     }
 
     /// Notes a refusal that happened outside the core (a request from a peer without a session, a
     /// message that did not decode).
+    ///
+    /// Counts it under `code` in [`HubReport::refused`] and appends it to the refusal log
+    /// [`HubServer::take_refusals`] drains, tagged with the member, source address and clock the
+    /// host set for the message being handled. A full log drops its oldest entry.
     pub fn note_refused(&mut self, code: &str) {
         *self.refused.entry(code.to_owned()).or_default() += 1;
+        let source = self.refusal_source;
+        let addr = source.addr.or_else(|| {
+            source
+                .member
+                .and_then(|m| self.sessions.get(&m))
+                .and_then(|s| s.source)
+        });
+        self.log_refusal(HubRefusal {
+            code: code.to_owned(),
+            member: source.member,
+            addr,
+            at_ms: source.at_ms,
+        });
+    }
+
+    /// Takes every refusal logged since the last call, oldest first, and empties the log
+    /// (ADR-16453).
+    ///
+    /// The log holds at most [`HubServer::refusal_capacity`] entries; refusals past that drop the
+    /// oldest and count in [`HubReport::refusals_dropped`]. Entries carry the refusal code, the
+    /// member when the refused message came from a session, and the source address when the host
+    /// knew it.
+    pub fn take_refusals(&mut self) -> Vec<HubRefusal> {
+        self.refusal_log.drain(..).collect()
+    }
+
+    /// How many refusals the log keeps before it drops the oldest ([`REFUSAL_LOG_CAPACITY`] by
+    /// default).
+    pub fn refusal_capacity(&self) -> usize {
+        self.refusal_capacity
+    }
+
+    /// Sets how many refusals the log keeps, clamped to [`MAX_REFUSAL_LOG`]. Shrinking drops the
+    /// oldest entries and counts them in [`HubReport::refusals_dropped`]; 0 keeps none (every
+    /// refusal still counts in [`HubReport::refused`]).
+    pub fn set_refusal_capacity(&mut self, capacity: usize) {
+        self.refusal_capacity = capacity.min(MAX_REFUSAL_LOG);
+        while self.refusal_log.len() > self.refusal_capacity {
+            self.refusal_log.pop_front();
+            self.refusals_dropped = self.refusals_dropped.saturating_add(1);
+        }
+    }
+
+    /// Sets the member and source address the next refusals are logged under; the host calls it
+    /// around each message it handles and clears it after.
+    pub(crate) fn set_refusal_source(&mut self, member: Option<MemberId>, addr: Option<IpAddr>) {
+        self.refusal_source.member = member;
+        self.refusal_source.addr = addr;
+    }
+
+    /// Notes a refusal for `member` / `addr`, whatever source the host set for the message being
+    /// handled, which stays set after.
+    pub(crate) fn note_refused_from(&mut self, code: &str, member: Option<MemberId>, addr: Option<IpAddr>) {
+        let held = self.refusal_source;
+        self.set_refusal_source(member, addr);
+        self.note_refused(code);
+        self.refusal_source = held;
+    }
+
+    /// Sets the hub clock the next refusals are stamped with; `None` leaves them unstamped.
+    pub(crate) fn set_refusal_clock(&mut self, now_ms: Option<u64>) {
+        self.refusal_source.at_ms = now_ms;
+    }
+
+    /// Closes `lobby` for every member on the operator's word, whoever owns it (ADR-16453).
+    ///
+    /// Members get `Left { lobby, reason }` and go back to the menu; a dedicated lobby's server
+    /// seat and members also get `GraceEnded`, as when its server finishes it. The lobby leaves
+    /// the directory and its invites are dropped. Returns `false` when no such lobby exists.
+    pub fn remove_lobby(&mut self, lobby: LobbyId, reason: LeaveReason) -> bool {
+        let dedicated = match self.rooms.get(&lobby) {
+            Some(room) => room.kind == LobbyKind::Dedicated,
+            None => return false,
+        };
+        self.close_room(lobby, reason, dedicated);
+        true
+    }
+
+    /// Whether `member`'s session proved a key the operator banned.
+    fn operator_banned(&self, member: MemberId) -> bool {
+        self.sessions
+            .get(&member)
+            .and_then(|s| s.identity)
+            .is_some_and(|key| self.operator_bans.contains(&key))
+    }
+
+    /// Appends to the refusal log, dropping the oldest entry when it is full.
+    fn log_refusal(&mut self, refusal: HubRefusal) {
+        if self.refusal_capacity == 0 {
+            self.refusals_dropped = self.refusals_dropped.saturating_add(1);
+            return;
+        }
+        if self.refusal_log.len() >= self.refusal_capacity {
+            self.refusal_log.pop_front();
+            self.refusals_dropped = self.refusals_dropped.saturating_add(1);
+        }
+        self.refusal_log.push_back(refusal);
     }
 
     // ---- internals ------------------------------------------------------------------------
@@ -3056,9 +3348,15 @@ impl HubServer {
                         page.servers.clear();
                     }
                 } else if let Some(last) = pages.last_mut() {
+                    // A client takes the server list from the last page alone, so the list is cut
+                    // to what fits one message: a page past the bound would reach nobody.
+                    let used = HubEvent::Directory(last.clone()).wire_len();
+                    let room = super::wire::MAX_HUB_MESSAGE_BYTES.saturating_sub(used + PAGE_TAIL_BYTES);
+                    let fits = (room / super::wire::SERVER_CARD_MAX_BYTES).min(super::wire::MAX_PAGE_ROWS);
                     last.servers = self
                         .server_cards()
                         .into_iter()
+                        .take(fits)
                         .map(|c| ServerCard {
                             server_key: c.server_key,
                             capacity: c.capacity,
@@ -3199,16 +3497,58 @@ impl HubServer {
     }
 
     /// Sets the codec generation `member` speaks. Moving to generation 2 drops the directory
-    /// cursor so the next flush is a snapshot that may carry dedicated cards.
+    /// cursor so the next flush is a snapshot that may carry dedicated cards. Every setting of
+    /// generation [`super::HUB_WIRE_VERSION_V3`] or later queues the current operator notice
+    /// ([`HubEvent::Notice`], `None` when there is none): a link announces its generation once,
+    /// so a new link of a returning session learns the notice too.
     pub fn set_wire(&mut self, member: MemberId, wire: u32) {
-        if let Some(s) = self.sessions.get_mut(&member)
-            && s.wire != wire
-        {
+        let Some(s) = self.sessions.get_mut(&member) else {
+            return;
+        };
+        if s.wire != wire {
             s.wire = wire;
             s.dir_sent = None;
             // The flush visits only sessions a change can reach (ADR-11065): this one's cursor moved.
             self.pending_flush.insert(member);
         }
+        if wire >= super::HUB_WIRE_VERSION_V3 {
+            self.push(member, HubEvent::Notice(self.notice.clone()));
+        }
+    }
+
+    /// The operator's notice, if one is set.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Sets or clears (`None`) the operator's notice (ADR-16453). Every session on codec
+    /// generation [`super::HUB_WIRE_VERSION_V3`] is queued a [`HubEvent::Notice`] when the text
+    /// changes; sessions on an older generation are sent nothing, since their decoder does not
+    /// know the event. A session that arrives later gets it when it announces generation 3, and
+    /// a resync carries it again. Setting the same text again sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::NoticeInvalid`] for text [`super::check_notice`] refuses; the notice in force
+    /// does not change.
+    pub fn set_notice(&mut self, notice: Option<String>) -> Result<(), HubError> {
+        if let Some(text) = &notice {
+            super::check_notice(text)?;
+        }
+        if notice == self.notice {
+            return Ok(());
+        }
+        self.notice = notice;
+        let members: Vec<MemberId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.wire >= super::HUB_WIRE_VERSION_V3)
+            .map(|(id, _)| *id)
+            .collect();
+        for member in members {
+            self.push(member, HubEvent::Notice(self.notice.clone()));
+        }
+        Ok(())
     }
 
     /// The codec generation `member` speaks. `1` when the session is unknown.
@@ -3302,8 +3642,10 @@ impl HubServer {
     ///
     /// # Errors
     ///
-    /// [`HubError::NotAPlayer`] when the session has no player key, [`HubError::RevokeFull`] when
-    /// the set is at 4096 and no past-expiry row can be dropped.
+    /// [`HubError::NotAPlayer`] when the session has no player key, [`HubError::BindingUnbound`]
+    /// when the hub has verified no binding of that player and server with `serial` (it keeps the
+    /// current serial and the 8 before it), [`HubError::RevokeFull`] when the set is at 4096, or
+    /// at 64 for this player, and no past-expiry row can be dropped.
     pub fn revoke_binding(
         &mut self,
         member: MemberId,
@@ -3415,7 +3757,8 @@ impl HubServer {
             if !allowed {
                 return Err(LobbyError::NotOwner.into());
             }
-            if target == room.owner || room.owner_key == self.identity(target) {
+            let key = self.identity(target);
+            if target == room.owner || (key.is_some() && room.owner_key == key) {
                 return Err(HubError::CannotMuteOwner);
             }
             if !room.has(target) {
@@ -3479,6 +3822,14 @@ impl HubServer {
             if named && !same_owners && !(seat.owners.is_empty() && owners.is_empty()) {
                 return Err(HubError::BindingInvalid);
             }
+        }
+        // A link serves one server: registering another key takes the earlier one offline, as the
+        // end of the link would.
+        let earlier = self.sessions.get(&member).and_then(|s| s.server_key);
+        if let Some(earlier) = earlier.filter(|k| *k != server_key)
+            && self.servers.get(&earlier.0).is_some_and(|s| s.member == member)
+        {
+            self.server_offline(earlier);
         }
         let old_member = self.servers.get(&server_key.0).map(|s| s.member);
         if let Some(old) = old_member.filter(|old| *old != member && *old != MemberId(0)) {
@@ -3552,15 +3903,10 @@ impl HubServer {
             }
         }
         for (player, claims) in &owners {
-            self.bindings.insert(
-                (player.0, server_key.0),
-                StoredBinding {
-                    expiry_ms: claims.expiry_ms,
-                    serial: claims.serial,
-                    state: BindingState::Live,
-                },
-            );
+            self.store_binding(*player, claims);
         }
+        self.drop_former_owners(server_key, &owner_keys);
+        self.trim_bindings(now_ms, MAX_BINDINGS);
         self.emit_server(server_key, true);
         for (player, claims) in &owners {
             self.emit_binding(*player, server_key, claims.serial, BindingState::Live);
@@ -3597,19 +3943,24 @@ impl HubServer {
         {
             return Ok(());
         }
-        if self.revocations.len() >= MAX_REVOCATIONS {
-            self.revocations
-                .retain(|r| r.expiry_ms == 0 || r.expiry_ms > now_ms);
-            if self.revocations.len() >= MAX_REVOCATIONS {
-                return Err(HubError::RevokeFull);
-            }
-        }
+        // Only a serial the hub has verified for this owner and server takes a slot (spec 89
+        // § 16.3): a made-up one would hold it for ever, because it has no expiry.
         let expiry_ms = self
             .bindings
             .get(&(player.0, server_key.0))
-            .filter(|b| b.serial == serial)
-            .map(|b| b.expiry_ms)
-            .unwrap_or(0);
+            .and_then(|b| b.expiry_of(serial))
+            .ok_or(HubError::BindingUnbound)?;
+        let full = |rows: &[StoredRevocation]| {
+            rows.len() >= MAX_REVOCATIONS
+                || rows.iter().filter(|r| r.player == player).count() >= MAX_REVOCATIONS_PER_OWNER
+        };
+        if full(&self.revocations) {
+            self.revocations
+                .retain(|r| r.expiry_ms == 0 || r.expiry_ms > now_ms);
+            if full(&self.revocations) {
+                return Err(HubError::RevokeFull);
+            }
+        }
         self.revocations.push(StoredRevocation {
             player,
             server: server_key.0,
@@ -3641,6 +3992,9 @@ impl HubServer {
             .get(&member)
             .and_then(|s| s.identity)
             .ok_or(HubError::NotAPlayer)?;
+        if self.operator_bans.contains(&player) {
+            return Err(HubError::Banned);
+        }
         if self.draining {
             return Err(HubError::Draining);
         }
@@ -4080,6 +4434,12 @@ impl HubServer {
     }
 
     fn finish_dedicated(&mut self, lobby: LobbyId) {
+        self.close_room(lobby, LeaveReason::Left, true);
+    }
+
+    /// Removes `lobby` and tells its members: `Left { lobby, reason }` to each, plus `GraceEnded`
+    /// to each member and the server seat when `grace_ended`.
+    fn close_room(&mut self, lobby: LobbyId, reason: LeaveReason, grace_ended: bool) {
         let Some(room) = self.rooms.remove(&lobby) else {
             return;
         };
@@ -4099,17 +4459,13 @@ impl HubServer {
                 s.lobby = None;
                 s.presence = HubPresence::Menu;
             }
-            self.push(
-                *m,
-                HubEvent::Left {
-                    lobby,
-                    reason: LeaveReason::Left,
-                },
-            );
-            self.push(*m, HubEvent::GraceEnded { lobby });
+            self.push(*m, HubEvent::Left { lobby, reason });
+            if grace_ended {
+                self.push(*m, HubEvent::GraceEnded { lobby });
+            }
             self.note_presence(*m);
         }
-        if server_member != MemberId(0) && !members.contains(&server_member) {
+        if grace_ended && server_member != MemberId(0) && !members.contains(&server_member) {
             self.push(server_member, HubEvent::GraceEnded { lobby });
         }
         self.note_lobby(lobby);
@@ -4132,15 +4488,78 @@ impl HubServer {
             }
             self.finish_dedicated(lobby);
         }
-        if let Some(s) = self.sessions.iter_mut().find(|(_, s)| s.server_key == Some(key)) {
-            // The session that went quiet is cleared by the caller after this returns. Mark the
-            // seat's member empty so a late event does not target a session we are removing.
-            let _ = s;
-        }
+        // The session that went quiet is cleared by the caller after this returns. Mark the seat's
+        // member empty so a late event does not target a session we are removing.
         if let Some(seat) = self.servers.get_mut(&key.0) {
             seat.member = MemberId(0);
         }
         self.emit_server(key, false);
+        // No room names the server any more. A stored binding outlives the seat: its owner may
+        // still revoke it.
+        self.servers.remove(&key.0);
+    }
+
+    /// Stores a verified binding. A new serial keeps the last [`MAX_EARLIER_SERIALS`] ones known,
+    /// so their owner can still revoke them.
+    fn store_binding(&mut self, player: PlayerKey, claims: &BindingClaims) {
+        self.binding_seq += 1;
+        let mut earlier = VecDeque::new();
+        if let Some(held) = self.bindings.remove(&(player.0, claims.server_key.0)) {
+            earlier = held.earlier;
+            if held.serial != claims.serial {
+                earlier.retain(|(serial, _)| *serial != claims.serial);
+                earlier.push_back((held.serial, held.expiry_ms));
+                while earlier.len() > MAX_EARLIER_SERIALS {
+                    earlier.pop_front();
+                }
+            }
+        }
+        self.bindings.insert(
+            (player.0, claims.server_key.0),
+            StoredBinding {
+                expiry_ms: claims.expiry_ms,
+                serial: claims.serial,
+                state: BindingState::Live,
+                earlier,
+                seq: self.binding_seq,
+            },
+        );
+    }
+
+    /// Drops the bindings of players that `server` no longer names as owners, so a server that registers again and
+    /// again with other owners holds one set. Revoked serials are kept apart, in `revocations`.
+    fn drop_former_owners(&mut self, server: ServerKey, owners: &[PlayerKey]) {
+        self.bindings
+            .retain(|(player, of), _| *of != server.0 || owners.iter().any(|owner| owner.0 == *player));
+    }
+
+    /// Past `cap` bindings, drops those past their expiry, then the longest-stored ones of servers
+    /// that are not online, an eighth of `cap` at a time so a full table is not walked on every
+    /// registration. A binding of an online server stays; live sessions bound those.
+    fn trim_bindings(&mut self, now_ms: u64, cap: usize) {
+        if self.bindings.len() <= cap {
+            return;
+        }
+        let servers = &self.servers;
+        self.bindings.retain(|(_, server), b| {
+            servers.contains_key(server) || b.expiry_ms == 0 || b.expiry_ms > now_ms
+        });
+        if self.bindings.len() <= cap {
+            return;
+        }
+        let mut offline: Vec<u64> = self
+            .bindings
+            .iter()
+            .filter(|((_, server), _)| !self.servers.contains_key(server))
+            .map(|(_, b)| b.seq)
+            .collect();
+        offline.sort_unstable();
+        let drop = self.bindings.len() - cap + cap / 8;
+        if let Some(last) = offline.get(drop.min(offline.len()).saturating_sub(1)).copied() {
+            let servers = &self.servers;
+            self.bindings
+                .retain(|(_, server), b| servers.contains_key(server) || b.seq > last);
+        }
     }
 
     fn reattach_owner(&mut self, member: MemberId) {

@@ -355,6 +355,7 @@ mod tests {
         let camera = regia_vfx::VfxCamera {
             eye: shot.eye,
             target: shot.target,
+            up: regia_core::math::Vec3::Y,
             fov_y: shot.fov_y,
             near: 0.05,
             far: 200.0,

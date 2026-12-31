@@ -15,7 +15,7 @@
 //!
 //! [`blast_fronts_to_wind_sources`] gives every crash blast front (`vfx.blast_gust`,
 //! [`crate::crash::BlastGusts`]) a `Blast` wind source once, at its origin, with the crash's
-//! TNT equivalent and the real shock speed, so the field's front reaches each point on the
+//! TNT equivalent and its decaying front, so the field's front reaches each point on the
 //! tick the crash's own front does.
 //!
 //! Provenance: the Poisson process and its Bernoulli discretisation are textbook; the gust
@@ -27,11 +27,12 @@ use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_scene::Transform;
 use regia_scene::wind_field::{
-    GustFront, WindField, WindFieldAdvance, WindFieldPlugin, WindSource, WindSourceKind, lowbias32,
+    GustFront, WIND_BLAST_DECAYING_FRONT, WindField, WindFieldAdvance, WindFieldPlugin, WindSource,
+    WindSourceKind, lowbias32,
 };
 
 use super::{Weather, WeatherConfig};
-use crate::crash::{BlastGusts, SHOCK_FRONT_SPEED, SURFACE_BURST_FACTOR};
+use crate::crash::{BlastGusts, SURFACE_BURST_FACTOR};
 
 /// Gust fronts per second at gustiness 0.15 and an 8 m/s mean.
 pub const GUST_BASE_RATE_PER_S: f32 = 1.0 / 20.0;
@@ -156,7 +157,7 @@ pub fn blast_fronts_to_wind_sources(
             WindSource {
                 kind: WindSourceKind::Blast {
                     charge_kg,
-                    front_speed_m_per_s: SHOCK_FRONT_SPEED,
+                    front_speed_m_per_s: WIND_BLAST_DECAYING_FRONT,
                     start_tick: field.tick.saturating_sub(back),
                 },
                 gameplay: false,
@@ -277,5 +278,17 @@ mod tests {
         let g = draws(7, 100_000, [0.0, 9.0], 0.5)[0];
         let v = gust_peak_vector(&g);
         assert!(v.z > 0.0 && v.y == 0.0, "{v:?}");
+    }
+
+    /// A 6 m/s trade (gustiness 0.08) draws fronts, and fewer of them than the same speed at
+    /// the open-land gustiness 0.15. A zero mean draws none.
+    #[test]
+    fn a_trade_draws_fewer_fronts_than_the_same_speed_with_an_open_gust() {
+        let mean = [6.0, 0.0];
+        let trade = draws(7, 216_000, mean, 0.08).len();
+        let open = draws(7, 216_000, mean, 0.15).len();
+        assert!(trade > 0, "{trade}");
+        assert!(trade < open, "trade {trade} open {open}");
+        assert!(draws(7, 216_000, [0.0, 0.0], 0.08).is_empty());
     }
 }

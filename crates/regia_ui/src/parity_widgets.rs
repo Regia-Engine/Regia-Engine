@@ -14,7 +14,7 @@ use regia_app::prelude::*;
 
 use crate::color::UiColor;
 use crate::color_picker::ColorPicker;
-use crate::interaction::{UiEvent, UiEventKind, UiPointer};
+use crate::interaction::{UiEvent, UiEventKind, UiPointer, node_space};
 use crate::list::{CustomEntries, ListEntryBind, ListRow, ListSelection, SelectionMode};
 use crate::node::{
     Background, BackgroundKind, Border, Classes, ComputedNode, Interactable, NodeName, NodeStyle, UiNode,
@@ -24,6 +24,7 @@ use crate::style::{Align, Dimension, Edges, FlexDirection, Overflow, PositionTyp
 use crate::text::{Text, TextContent, TextSpan, WrapMode};
 use crate::theme::Themed;
 use crate::tree::{DataGrid, TreeError, TreeSpec, UiTree};
+use crate::world_target::UiTargetNode;
 
 /// Row height of the drawn tree and grid in UI px.
 pub const ROW_HEIGHT: f32 = 28.0;
@@ -43,7 +44,8 @@ pub const SORT_DESC: &str = "\u{25BC}";
 /// selects.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct TreeView {
-    /// Indent per depth level in UI px.
+    /// Indent per depth level in UI px; [`TreeView::THEME_INDENT`] (the default, or any negative
+    /// value) follows the theme's `size.tree-indent` at the current density.
     pub indent: f32,
     /// Rows can be dragged onto other rows (ADR-2045): a drop sends [`TreeDropped`] and, with
     /// this on, moves the node in the [`UiTree`] (before, inside or after the target row by
@@ -51,10 +53,29 @@ pub struct TreeView {
     pub reorder: bool,
 }
 
+impl TreeView {
+    /// The [`Self::indent`] that follows the theme.
+    pub const THEME_INDENT: f32 = -1.0;
+    /// The theme indent when no theme sets `size.tree-indent`.
+    const FALLBACK_INDENT: f32 = 16.0;
+
+    /// The indent per level in UI px under `themes`' active theme.
+    pub(crate) fn indent_px(&self, themes: Option<&crate::theme_resolve::ThemeResolver>) -> f32 {
+        if self.indent >= 0.0 {
+            return self.indent;
+        }
+        themes
+            .and_then(|t| t.resolved_theme())
+            .and_then(|t| t.number("size.tree-indent"))
+            .filter(|px| px.is_finite() && *px >= 0.0)
+            .unwrap_or(Self::FALLBACK_INDENT)
+    }
+}
+
 impl Default for TreeView {
     fn default() -> Self {
         Self {
-            indent: 16.0,
+            indent: Self::THEME_INDENT,
             reorder: false,
         }
     }
@@ -571,12 +592,13 @@ pub fn pick_at(picker: &mut ColorPicker, part: PickerPart, rect: [f32; 4], p: [f
 pub fn parity_widget_input(
     mut events: MessageReader<UiEvent>,
     pointer: Option<Res<UiPointer>>,
-    rows: Query<(&ListRow, &ComputedNode)>,
+    rows: Query<(&ListRow, &ComputedNode, Option<&UiTargetNode>)>,
     headers: Query<&GridHeaderCell>,
-    parts: Query<(&PickerPart, &PickerOwner, &ComputedNode)>,
+    parts: Query<(&PickerPart, &PickerOwner, &ComputedNode, Option<&UiTargetNode>)>,
     mut trees: Query<(&mut UiTree, &TreeView)>,
     mut grids: Query<&mut DataGrid, With<GridBody>>,
     mut pickers: Query<&mut ColorPicker>,
+    themes: Option<Res<crate::theme_resolve::ThemeResolver>>,
 ) {
     let cursor = pointer.as_ref().and_then(|p| p.cursor);
     for event in events.read() {
@@ -586,7 +608,7 @@ pub fn parity_widget_input(
             UiEventKind::Click | UiEventKind::DragStart | UiEventKind::Drag(_)
         );
         if (press || toggle_click)
-            && let Ok((row, computed)) = rows.get(event.target)
+            && let Ok((row, computed, tag)) = rows.get(event.target)
             && let Ok((mut tree, view)) = trees.get_mut(row.list)
         {
             let Some(r) = tree.rows().get(row.index).copied() else {
@@ -594,8 +616,11 @@ pub fn parity_widget_input(
             };
             if matches!(event.kind, UiEventKind::Click) {
                 let scale = computed.scale.max(0.001);
-                let on_chevron = cursor
-                    .is_some_and(|c| hits_chevron((c[0] - computed.rect[0]) / scale, r.depth, view.indent));
+                let indent = view.indent_px(themes.as_deref());
+                let on_chevron = cursor.is_some_and(|c| {
+                    let x = node_space(c, tag)[0] - computed.rect[0];
+                    hits_chevron(x / scale, r.depth, indent)
+                });
                 if on_chevron && r.has_children {
                     tree.toggle(r.node);
                 }
@@ -613,11 +638,11 @@ pub fn parity_widget_input(
             continue;
         }
         if press
-            && let Ok((part, owner, computed)) = parts.get(event.target)
+            && let Ok((part, owner, computed, tag)) = parts.get(event.target)
             && let Some(c) = cursor
             && let Ok(mut picker) = pickers.get_mut(owner.0)
         {
-            pick_at(&mut picker, *part, computed.rect, c);
+            pick_at(&mut picker, *part, computed.rect, node_space(c, tag));
         }
     }
 }
@@ -626,21 +651,27 @@ pub fn parity_widget_input(
 /// (marking the list for rebinding), mirrors the tree selection into the list selection, and
 /// keeps the grid header labels in step with the sort.
 pub fn sync_parity_lists(
-    mut trees: Query<
-        (
-            &mut UiTree,
-            &mut ListItems,
-            &mut ListView,
-            Option<&mut ListSelection>,
-        ),
-        With<TreeView>,
-    >,
+    mut trees: Query<(
+        &mut UiTree,
+        &mut ListItems,
+        &mut ListView,
+        Option<&mut ListSelection>,
+        &TreeView,
+    )>,
     mut grids: Query<(Ref<DataGrid>, &GridBody, &mut ListItems, &mut ListView), Without<TreeView>>,
     cells: Query<(&GridHeaderCell, Entity)>,
     mut texts: Query<&mut Text>,
+    themes: Option<Res<crate::theme_resolve::ThemeResolver>>,
+    mut theme_indent: Local<Option<f32>>,
 ) {
     let _span = tracing::trace_span!("ui_parity_lists").entered();
-    for (mut tree, mut items, mut list, selection) in &mut trees {
+    // A theme or density change moves the rows of the trees that follow the theme's indent.
+    let indent = TreeView::default().indent_px(themes.as_deref());
+    let moved = theme_indent.replace(indent).is_some_and(|last| last != indent);
+    for (mut tree, mut items, mut list, selection, view) in &mut trees {
+        if moved && view.indent < 0.0 {
+            list.dirty = true;
+        }
         if !tree.take_change() {
             continue;
         }
@@ -692,20 +723,18 @@ pub fn fill_parity_rows(
     tree_parts: Query<&TreeRowParts>,
     grid_parts: Query<&GridRowParts>,
     mut nodes: Query<(&mut NodeStyle, &mut Text)>,
+    themes: Option<Res<crate::theme_resolve::ThemeResolver>>,
 ) {
     for bind in binds.read() {
         if let Ok((tree, view)) = trees.get(bind.list) {
+            let indent = view.indent_px(themes.as_deref());
             let Some(r) = tree.rows().get(bind.index).copied() else {
                 continue;
             };
-            let left = r.depth as f32 * view.indent;
+            let left = r.depth as f32 * indent;
             let chevron = chevron_for(r.has_children, r.expanded);
             let label = tree.label(r.node).unwrap_or("");
-            let chevron_style = abs(
-                left,
-                4.0,
-                [Dimension::Points(view.indent.max(12.0)), Dimension::Auto],
-            );
+            let chevron_style = abs(left, 4.0, [Dimension::Points(indent.max(12.0)), Dimension::Auto]);
             if view.reorder {
                 // The payload follows the node the recycled row shows now.
                 commands.entity(bind.row).insert(crate::dragdrop::DragSource::new(
@@ -716,7 +745,7 @@ pub fn fill_parity_rows(
                 ));
             }
             let label_style = abs(
-                left + view.indent.max(12.0) + 4.0,
+                left + indent.max(12.0) + 4.0,
                 4.0,
                 [Dimension::Auto, Dimension::Auto],
             );
@@ -814,17 +843,26 @@ fn set_node(nodes: &mut Query<(&mut NodeStyle, &mut Text)>, e: Entity, style: St
     }
 }
 
-/// `Update`: redraws changed color pickers: the square's hue, the alpha ramp, the markers, the
-/// swatch and the hex label.
+/// `Update`: redraws color pickers whose value changed or whose parts were laid out again: the
+/// square's hue, the alpha ramp, the markers, the swatch and the hex label.
 pub fn sync_color_pickers(
-    pickers: Query<(&ColorPicker, &ColorPickerView), Changed<ColorPicker>>,
-    computed: Query<&ComputedNode>,
+    pickers: Query<(Ref<ColorPicker>, &ColorPickerView)>,
+    computed: Query<Ref<ComputedNode>>,
     mut backgrounds: Query<&mut Background>,
     mut styles: Query<&mut NodeStyle>,
     mut texts: Query<&mut Text>,
     mut commands: Commands,
 ) {
     for (picker, view) in &pickers {
+        // The markers are placed by the parts' sizes, which layout writes after the spawn frame.
+        let laid_out = || {
+            [view.square, view.hue, view.alpha]
+                .iter()
+                .any(|e| computed.get(*e).is_ok_and(|c| c.is_changed()))
+        };
+        if !picker.is_changed() && !laid_out() {
+            continue;
+        }
         let pure = ColorPicker {
             sat: 1.0,
             val: 1.0,
@@ -926,7 +964,7 @@ pub fn tree_view_drops(
     mut commands: Commands,
     mut drops: MessageReader<crate::dragdrop::DragDropEvent>,
     pointer: Option<Res<UiPointer>>,
-    rows: Query<(&ListRow, &ComputedNode, &NodeStyle)>,
+    rows: Query<(&ListRow, &ComputedNode, &NodeStyle, Option<&UiTargetNode>)>,
     hovered: Query<Entity, With<crate::dragdrop::DropHover>>,
     mut trees: Query<(&mut UiTree, &TreeView, Option<&TreeDropIndicator>)>,
     mut styles: Query<&mut NodeStyle, Without<ListRow>>,
@@ -934,7 +972,12 @@ pub fn tree_view_drops(
 ) {
     let cursor = pointer.as_ref().and_then(|p| p.cursor);
     for event in drops.read() {
-        let crate::dragdrop::DragDropEvent::Dropped { target, payload, .. } = event else {
+        let crate::dragdrop::DragDropEvent::Dropped {
+            source: dragged,
+            target,
+            payload,
+        } = event
+        else {
             continue;
         };
         let crate::interaction::UiValue::Index(source) = payload.data else {
@@ -943,9 +986,13 @@ pub fn tree_view_drops(
         if payload.kind != TREE_DRAG_KIND {
             continue;
         }
-        let Ok((row, computed, _)) = rows.get(*target) else {
+        let Ok((row, computed, _, tag)) = rows.get(*target) else {
             continue;
         };
+        // The payload is a node index of the dragged row's own tree: it names nothing in another.
+        if rows.get(*dragged).is_ok_and(|(from, ..)| from.list != row.list) {
+            continue;
+        }
         let Ok((mut tree, view, _)) = trees.get_mut(row.list) else {
             continue;
         };
@@ -953,7 +1000,7 @@ pub fn tree_view_drops(
             continue;
         };
         let position = cursor.map_or(crate::tree::DropPosition::Inside, |c| {
-            row_drop_position(computed.rect, c[1])
+            row_drop_position(computed.rect, node_space(c, tag)[1])
         });
         let moved = view.reorder && tree.move_node(source, target_node, position);
         out.write(TreeDropped {
@@ -967,7 +1014,7 @@ pub fn tree_view_drops(
     // Drop indicator: one per tree, on the hovered row of that tree.
     let hover = hovered.iter().find_map(|e| rows.get(e).ok().map(|r| (e, r)));
     let mut placed: Option<Entity> = None;
-    if let Some((_, (row, computed, row_style))) = hover
+    if let Some((_, (row, computed, row_style, tag))) = hover
         && let Ok((_, view, indicator)) = trees.get(row.list)
         && view.reorder
     {
@@ -980,7 +1027,7 @@ pub fn tree_view_drops(
             _ => ROW_HEIGHT,
         };
         let position = cursor.map_or(crate::tree::DropPosition::Inside, |c| {
-            row_drop_position(computed.rect, c[1])
+            row_drop_position(computed.rect, node_space(c, tag)[1])
         });
         let style = match position {
             crate::tree::DropPosition::Before => abs(
@@ -1073,6 +1120,13 @@ pub fn search_results(items: &[String], query: &str, limit: usize) -> Vec<usize>
 // How many times `sync_search_boxes` actually ranked. A caret blink must not move it.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SEARCH_RANKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1404,6 +1458,18 @@ mod tests {
         assert_eq!(label_of(&app, parts.label), "rock.glb");
         let style = &app.world().get::<NodeStyle>(parts.chevron).unwrap().0;
         assert_eq!(style.inset.left, Dimension::Points(16.0));
+    }
+
+    /// A set indent wins; the default follows the theme and falls back without one.
+    #[test]
+    fn a_set_tree_indent_wins_over_the_theme() {
+        let set = TreeView {
+            indent: 20.0,
+            ..Default::default()
+        };
+        assert_eq!(set.indent_px(None), 20.0);
+        assert_eq!(TreeView::default().indent, TreeView::THEME_INDENT);
+        assert_eq!(TreeView::default().indent_px(None), 16.0);
     }
 
     #[test]
@@ -1768,5 +1834,120 @@ mod tests {
         assert_eq!(size(v), [Dimension::Points(1.0), Dimension::Percent(100.0)]);
         assert!(world.get::<Separator>(v).unwrap().vertical);
         assert_eq!(world.get::<ChildOf>(h).map(|c| c.0), Some(parent));
+    }
+
+    #[test]
+    fn a_row_of_another_tree_moves_nothing() {
+        use crate::dragdrop::{DragDropEvent, DragPayload};
+        use crate::interaction::UiValue;
+        let mut app = app();
+        app.add_message::<DragDropEvent>()
+            .add_message::<TreeDropped>()
+            .add_systems(Update, tree_view_drops);
+        let [from, onto] = [spawn_tree(&mut app), spawn_tree(&mut app)];
+        for tree in [from, onto] {
+            app.world_mut().get_mut::<TreeView>(tree).unwrap().reorder = true;
+            app.world_mut().get_mut::<UiTree>(tree).unwrap().expand_all();
+        }
+        app.update();
+        let before = items(&app, onto);
+        let mut row = |list: Entity, index: usize| {
+            app.world_mut()
+                .spawn((
+                    ListRow { list, index },
+                    node([0.0, 28.0, 300.0, 28.0]),
+                    NodeStyle::default(),
+                ))
+                .id()
+        };
+        let (source, target) = (row(from, 3), row(onto, 1));
+        app.world_mut().resource_mut::<UiPointer>().cursor = Some([50.0, 30.0]);
+        app.world_mut().write_message(DragDropEvent::Dropped {
+            source,
+            target,
+            payload: DragPayload::new(TREE_DRAG_KIND, UiValue::Index(3)),
+        });
+        app.update();
+        assert_eq!(items(&app, onto), before);
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Messages<TreeDropped>>()
+                .drain()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn color_picker_markers_follow_the_layout() {
+        let mut app = app();
+        let world = app.world_mut();
+        let parent = world.spawn(UiNode).id();
+        let mut commands = world.commands();
+        let owner = spawn_color_picker(&mut commands, parent, ColorPicker::default(), 160.0);
+        world.flush();
+        // The first pass runs before layout has sized the parts.
+        app.update();
+        let view = *app.world().get::<ColorPickerView>(owner).unwrap();
+        let left = |app: &App| {
+            app.world()
+                .get::<NodeStyle>(view.alpha_marker)
+                .unwrap()
+                .0
+                .inset
+                .left
+        };
+        for width in [160.0, 320.0] {
+            for part in [view.square, view.hue, view.alpha] {
+                app.world_mut()
+                    .entity_mut(part)
+                    .insert(node([10.0, 10.0, width, 24.0]));
+            }
+            app.update();
+            assert_eq!(
+                left(&app),
+                Dimension::Points(width - PICKER_BAR * 0.5),
+                "{width} px wide"
+            );
+        }
+    }
+
+    /// Rects are in the space of the camera viewport the widget draws in; the pointer is in window
+    /// px.
+    #[test]
+    fn a_picker_and_a_tree_in_a_camera_viewport_read_the_pointer_there() {
+        let in_viewport = |root: Entity| crate::world_target::UiTargetNode {
+            root,
+            window_origin: Some([960.0, 0.0]),
+        };
+        let mut app = app();
+        let owner = app.world_mut().spawn(ColorPicker::default()).id();
+        let alpha = app
+            .world_mut()
+            .spawn((
+                PickerPart::Alpha,
+                PickerOwner(owner),
+                node([10.0, 10.0, 100.0, 10.0]),
+                in_viewport(owner),
+            ))
+            .id();
+        click(&mut app, alpha, [960.0 + 35.0, 15.0], UiEventKind::Click);
+        let color = app.world().get::<ColorPicker>(owner).unwrap().color();
+        assert!((color.0[3] - 0.25).abs() < 1.0e-3, "{color:?}");
+
+        let tree = spawn_tree(&mut app);
+        app.update();
+        let row = app
+            .world_mut()
+            .spawn((
+                ListRow { list: tree, index: 0 },
+                node([0.0, 0.0, 300.0, 28.0]),
+                in_viewport(tree),
+            ))
+            .id();
+        let rows = |app: &App| app.world().get::<UiTree>(tree).unwrap().rows().len();
+        let closed = rows(&app);
+        click(&mut app, row, [960.0 + 6.0, 14.0], UiEventKind::Click);
+        assert!(rows(&app) > closed, "the chevron as drawn opens the row");
     }
 }

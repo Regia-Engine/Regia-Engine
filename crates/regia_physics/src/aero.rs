@@ -5,7 +5,7 @@
 // integrals, worked in the ADR), a flat-plate normal-force model past the stall, the ISA troposphere
 // and isothermal lower stratosphere (barometric formula), constant-power propeller thrust and rigid-body
 // point velocity v + w x r. The blend across the stall and the gear's velocity-capped friction are this
-// crate's own design; no third-party code.
+// crate's own design; no third-party code. The optional effects are in `aero/effects.rs` (ADR-16843).
 
 //! Fixed-wing aircraft: aerodynamic surfaces, thrust and landing gear on a dynamic body (ADR-3374).
 //!
@@ -32,16 +32,21 @@
 //! [`AircraftInput::pitch`] raises the nose, positive [`AircraftInput::roll`] lowers the right
 //! wing (a right roll), positive [`AircraftInput::yaw`] turns the nose right.
 //!
-//! Limits (ADR-3374): no downwash or wing-tail interference, no ground effect, no propeller wash,
-//! torque or gyroscopic effects, no compressibility, no unsteady aerodynamics (stall has no
-//! hysteresis), spanwise flow is ignored per panel, and the stall model is a blend to a flat plate.
+//! Optional effects ([`effects`], ADR-16843), all off by default: wing downwash on the tail, ground
+//! effect, propeller slipstream, torque and gyroscopic moment, compressibility, and stall hysteresis.
+//! Without them the plain model runs, bit for bit.
+//!
+//! Limits (ADR-3374, ADR-16843): no P-factor, slipstream swirl or fuselage interference, no unsteady
+//! aerodynamics beyond the downwash delay and the stall hysteresis, spanwise flow is ignored per panel,
+//! and the stall model is a blend to a flat plate.
 //!
 //! Determinism: every sine, cosine, arc function, power and exponential here (the step, the trim
 //! solver and the reference [`trainer`]) comes from `regia_detsim::math` (the pinned pure-Rust
 //! libm), never from the platform's libm through `f32`/`f64` methods or glam's angle constructors,
 //! so one input gives the same bits on Linux, Windows, macOS and Android (ADR-10910).
 //!
-//! [`trim`] solves level flight and glides offline; [`asset`] is the `.aircraft.ron` format. The ECS
+//! [`trim`] solves level flight and glides offline; [`asset`] is the `.aircraft.ron` format;
+//! [`snapshot`] saves and restores a flying aircraft. The ECS
 //! side is [`AircraftController`], [`AircraftInput`] and [`drive_aircraft`]; the framework's
 //! `AircraftPlugin` schedules it.
 
@@ -49,6 +54,7 @@ use rapier3d::dynamics::{MassProperties, RigidBodyBuilder};
 use rapier3d::geometry::{ColliderBuilder, Ray};
 use rapier3d::pipeline::QueryFilter;
 use regia_app::prelude::*;
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3};
 use regia_detsim::math as det_math;
 use regia_scene::Transform;
@@ -57,13 +63,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug_span;
 
-use crate::components::{ColliderHandle, RigidBodyHandle};
+use crate::components::{BodyHandle, ColliderHandle};
 use crate::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
 use crate::layers::PhysicsLayers;
 use crate::vehicle::{checked_pose, ray_groups};
 use crate::world::PhysicsWorld;
 
 pub mod asset;
+pub mod effects;
+pub mod entry;
+pub mod fluid;
+pub mod shell;
+pub mod shell_body;
+pub mod snapshot;
 pub mod trim;
 
 /// The most aerodynamic surfaces one aircraft may have.
@@ -177,6 +189,15 @@ pub enum AeroError {
         /// The value the solve needed.
         value: f32,
     },
+    /// The outer shape cannot carry loads.
+    #[error("aero shell: {0}")]
+    Shell(#[from] shell::ShellError),
+    /// An [`shell_body::AeroShellBody`] names a shape that [`shell_body::AeroShapes`] does not hold.
+    #[error("no aero shape is named `{name}`")]
+    UnknownShape {
+        /// The missing name.
+        name: String,
+    },
 }
 
 impl AeroError {
@@ -196,6 +217,8 @@ impl AeroError {
             Self::TrimInvalidTarget { .. } => "aircraft_trim_invalid_target",
             Self::TrimFailed { .. } => "aircraft_trim_failed",
             Self::TrimUnreachable { .. } => "aircraft_trim_unreachable",
+            Self::Shell(error) => error.code(),
+            Self::UnknownShape { .. } => "aero_shell_unknown_shape",
         }
     }
 }
@@ -395,7 +418,6 @@ pub struct SurfaceCoefficients {
     pub stalled: bool,
 }
 
-/// Wraps an angle into −π..π.
 /// The rotation of `angle` radians about the unit `axis`, with the sine and cosine from
 /// `regia_detsim::math` rather than glam's (which calls the platform libm), so the same inputs give the
 /// same bits on every target (ADR-10910).
@@ -411,6 +433,7 @@ pub(crate) fn quat_from_rotation_x(angle: f32) -> Quat {
     Quat::from_xyzw(sin, 0.0, 0.0, cos)
 }
 
+/// Wraps an angle into −π..π.
 fn wrap_angle(angle: f32) -> f32 {
     let tau = std::f32::consts::TAU;
     let wrapped = (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
@@ -515,14 +538,7 @@ impl AeroSurface {
     /// The deflection (radians) this surface's links give for `input`, clamped to ±[`MAX_DEFLECTION_DEG`].
     #[must_use]
     pub fn deflection(&self, input: &AircraftInput) -> f32 {
-        let degrees: f32 = self
-            .controls
-            .iter()
-            .map(|link| link.max_deflection_deg * input.channel(link.channel))
-            .sum();
-        degrees
-            .clamp(-MAX_DEFLECTION_DEG, MAX_DEFLECTION_DEG)
-            .to_radians()
+        link_deflection(&self.controls, input)
     }
 
     fn validate(&self, index: usize) -> Result<(), AeroError> {
@@ -615,6 +631,9 @@ pub struct EngineConfig {
     pub static_thrust: f32,
     /// The speed lapse.
     pub model: ThrustModel,
+    /// Slipstream, torque and gyroscopic moment; `None` for thrust alone. Needs
+    /// [`ThrustModel::Propeller`].
+    pub propeller: Option<effects::PropellerEffects>,
 }
 
 impl Default for EngineConfig {
@@ -625,6 +644,7 @@ impl Default for EngineConfig {
             direction: FORWARD,
             static_thrust: 2000.0,
             model: ThrustModel::default(),
+            propeller: None,
         }
     }
 }
@@ -676,6 +696,14 @@ impl EngineConfig {
                 if !(speed_lapse.is_finite() && (0.0..=1.0).contains(&speed_lapse)) {
                     return Err(field("model.speed_lapse"));
                 }
+            }
+        }
+        if let Some(propeller) = &self.propeller {
+            if !matches!(self.model, ThrustModel::Propeller { .. }) {
+                return Err(field("propeller"));
+            }
+            if let Some(name) = propeller.bad_field() {
+                return Err(field(&format!("propeller.{name}")));
             }
         }
         Ok(())
@@ -757,6 +785,17 @@ impl GearConfig {
     }
 }
 
+/// The angle (radians) that `controls` give for `input`, clamped to ±[`MAX_DEFLECTION_DEG`].
+fn link_deflection(controls: &[ControlLink], input: &AircraftInput) -> f32 {
+    let degrees: f32 = controls
+        .iter()
+        .map(|link| link.max_deflection_deg * input.channel(link.channel))
+        .sum();
+    degrees
+        .clamp(-MAX_DEFLECTION_DEG, MAX_DEFLECTION_DEG)
+        .to_radians()
+}
+
 /// A fixed-wing aircraft: body, surfaces, engines and gear.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -783,6 +822,10 @@ pub struct AircraftConfig {
     pub ground_layers: Option<u32>,
     /// The layer the gear rays belong to (a row of the query matrix); `None` for no layer.
     pub query_layer: Option<u16>,
+    /// Optional aerodynamic effects, all off by default. The ground-effect ray uses the gear rays' layers.
+    pub effects: effects::AeroEffects,
+    /// Loads from the outer shape instead of, or together with, the surfaces (ADR-16987).
+    pub shell: shell_body::ShellConfig,
 }
 
 impl Default for AircraftConfig {
@@ -874,6 +917,7 @@ pub fn trainer() -> AircraftConfig {
                 power: 120_000.0,
                 efficiency: 0.8,
             },
+            propeller: None,
         }],
         gear: vec![
             GearConfig {
@@ -899,6 +943,8 @@ pub fn trainer() -> AircraftConfig {
         ],
         ground_layers: None,
         query_layer: None,
+        effects: effects::AeroEffects::default(),
+        shell: shell_body::ShellConfig::default(),
     }
 }
 
@@ -931,7 +977,7 @@ impl AircraftConfig {
         {
             return Err(field("query_layer"));
         }
-        if self.surfaces.is_empty() {
+        if self.surfaces.is_empty() && self.shell.source.uses_panels() {
             return Err(AeroError::NoSurfaces);
         }
         for (part, count, max) in [
@@ -952,13 +998,85 @@ impl AircraftConfig {
         for (index, gear) in self.gear.iter().enumerate() {
             gear.validate(index)?;
         }
-        Ok(())
+        self.shell.validate()?;
+        self.effects.validate(self.active_surfaces())
+    }
+
+    /// The panels that carry loads: every surface, or none when the loads come from the shape alone
+    /// ([`shell_body::LoadSource::Shell`]).
+    #[must_use]
+    pub fn active_surfaces(&self) -> &[AeroSurface] {
+        if self.shell.source.uses_panels() {
+            &self.surfaces
+        } else {
+            &[]
+        }
+    }
+
+    /// The drag area that acts at the center of mass, m²: [`AircraftConfig::parasite_drag_area`], or the
+    /// shell's own when the shape carries loads.
+    #[must_use]
+    pub fn drag_area(&self) -> f32 {
+        if self.shell.source.uses_shell() {
+            self.shell.parasite_drag_area.unwrap_or(0.0)
+        } else {
+            self.parasite_drag_area
+        }
+    }
+
+    /// Builds the shape in use, or `None` when every load comes from the panels. `outer` replaces the
+    /// configuration's boxes as the outer shape; its hinged boxes then mark which part of `outer` turns.
+    /// This scans the shape (milliseconds): keep the model, do not build one per step.
+    ///
+    /// # Errors
+    /// [`AeroError::Shell`] when the shape cannot be scanned.
+    pub fn shell_model(
+        &self,
+        outer: Option<&shell::ShellSource>,
+    ) -> Result<Option<shell_body::ShellModel>, AeroError> {
+        self.shell_model_from(outer, None)
+    }
+
+    /// [`AircraftConfig::shell_model`], taking `known` instead of a scan when it is this shape's.
+    fn shell_model_from(
+        &self,
+        outer: Option<&shell::ShellSource>,
+        known: Option<&std::sync::Arc<shell::AeroShell>>,
+    ) -> Result<Option<shell_body::ShellModel>, AeroError> {
+        if !self.shell.source.uses_shell() {
+            return Ok(None);
+        }
+        let parts = self.shell.hinged_parts();
+        let source = match outer {
+            Some(outer) => {
+                let mut source = outer.clone();
+                shell_body::split_parts(&mut source, &parts)?;
+                source
+            }
+            None => self.shell.shape(self.fuselage_half_extents)?,
+        };
+        let rest = match known.filter(|known| known.shape_hash() == source.shape_hash()) {
+            Some(known) => std::sync::Arc::clone(known),
+            None => std::sync::Arc::new(shell::AeroShell::scan(&source)?),
+        };
+        let mut model = shell_body::ShellModel::with_parts(rest, &parts, outer.is_none());
+        model.cover(self.active_surfaces());
+        Ok(Some(model))
     }
 
     /// Reference area of the lift and drag coefficients: the wing surfaces' area, or every surface's
-    /// when none is a wing, m².
+    /// when none is a wing, m². With loads from the shape, [`shell_body::ShellConfig::reference_area`]
+    /// comes first, and without panels the largest box face stands in for the wing.
     #[must_use]
     pub fn reference_area(&self) -> f32 {
+        if self.shell.source.uses_shell()
+            && let Some(area) = self.shell.reference_area
+        {
+            return area;
+        }
+        if !self.shell.source.uses_panels() {
+            return self.shell.largest_face(self.fuselage_half_extents);
+        }
         let wings: f32 = self
             .surfaces
             .iter()
@@ -1116,7 +1234,7 @@ fn air_data(kin: &Kinematics, env: &AeroEnvironment) -> AirData {
         dynamic_pressure: 0.5 * density * airspeed * airspeed,
     };
     if airspeed > STILL_AIR && airspeed.is_finite() {
-        let body = kin.rotation.inverse() * air;
+        let body = quat_rotate(kin.rotation.inverse(), air);
         // Forward speed u along −Z, downward-relative speed w along −Y (air from below = +α).
         data.alpha = det_math::atan2(-body.y, -body.z);
         data.beta = det_math::asin((body.x / airspeed).clamp(-1.0, 1.0));
@@ -1124,9 +1242,32 @@ fn air_data(kin: &Kinematics, env: &AeroEnvironment) -> AirData {
     data
 }
 
+/// Lift and drag coefficients of the whole aircraft over its reference area, 0 in still air.
+fn summed_coefficients(
+    config: &AircraftConfig,
+    rotation: Quat,
+    air_velocity: Vec3,
+    air: &AirData,
+    aero_force: Vec3,
+) -> (f32, f32) {
+    let (mut cl, mut cd) = (0.0, 0.0);
+    let qs = air.dynamic_pressure * config.reference_area();
+    if air.airspeed > STILL_AIR && qs > 0.0 && qs.is_finite() {
+        let flow = air_velocity / air.airspeed;
+        let right = quat_rotate(rotation, RIGHT);
+        let lift_dir = right.cross(flow).normalize_or(quat_rotate(rotation, UP));
+        cl = aero_force.dot(lift_dir) / qs;
+        cd = -aero_force.dot(flow) / qs;
+    }
+    (cl, cd)
+}
+
 /// Evaluates every surface, engine and the parasite drag at `kin` without touching a world. Writes
-/// one [`SurfaceState`] per surface into `surfaces` (which must hold `config.surfaces.len()`; extra
-/// entries are left alone) and one thrust (newtons) per engine into `thrusts`. Allocation-free.
+/// one [`SurfaceState`] per surface into `surfaces` (which must hold the
+/// [`active_surfaces`](AircraftConfig::active_surfaces); extra entries are left alone) and one thrust
+/// (newtons) per engine into `thrusts`. Optional effects ([`effects`]) count at their settled values in
+/// free air: the downwash delay has passed and surfaces separate at their stall angle. Allocation-free.
+/// Loads from the shape are not in here: [`evaluate_loads_with_shell`] adds them.
 #[must_use]
 pub fn evaluate_loads(
     config: &AircraftConfig,
@@ -1136,6 +1277,9 @@ pub fn evaluate_loads(
     surfaces: &mut [SurfaceState],
     thrusts: &mut [f32],
 ) -> Loads {
+    if config.has_effects() {
+        return effects::evaluate_settled(config, kin, input, env, surfaces, thrusts);
+    }
     let air = air_data(kin, env);
     let rotation = kin.rotation;
     let com_local = config.center_of_mass;
@@ -1143,10 +1287,14 @@ pub fn evaluate_loads(
     let mut thrust_force = Vec3::ZERO;
     let mut torque = Vec3::ZERO;
     let mut stalled = false;
-    for (surface, out) in config.surfaces.iter().zip(surfaces.iter_mut()) {
+    for (surface, out) in config.active_surfaces().iter().zip(surfaces.iter_mut()) {
         let (chord, normal, span) = surface.axes();
-        let (chord, normal, span) = (rotation * chord, rotation * normal, rotation * span);
-        let arm = rotation * (surface.position - com_local);
+        let (chord, normal, span) = (
+            quat_rotate(rotation, chord),
+            quat_rotate(rotation, normal),
+            quat_rotate(rotation, span),
+        );
+        let arm = quat_rotate(rotation, surface.position - com_local);
         let velocity = kin.linear_velocity + kin.angular_velocity.cross(arm) - env.wind;
         let vc = velocity.dot(chord);
         let vn = velocity.dot(normal);
@@ -1188,11 +1336,11 @@ pub fn evaluate_loads(
     }
     let air_velocity = kin.linear_velocity - env.wind;
     if air.airspeed > STILL_AIR && air.airspeed.is_finite() {
-        aero_force += -air_velocity / air.airspeed * (air.dynamic_pressure * config.parasite_drag_area);
+        aero_force += -air_velocity / air.airspeed * (air.dynamic_pressure * config.drag_area());
     }
     for (engine, out) in config.engines.iter().zip(thrusts.iter_mut()) {
-        let direction = rotation * engine.direction.normalize_or_zero();
-        let arm = rotation * (engine.position - com_local);
+        let direction = quat_rotate(rotation, engine.direction.normalize_or_zero());
+        let arm = quat_rotate(rotation, engine.position - com_local);
         let at = kin.linear_velocity + kin.angular_velocity.cross(arm) - env.wind;
         let thrust = engine.thrust(input.throttle, at.dot(direction), air.density);
         *out = thrust;
@@ -1200,15 +1348,7 @@ pub fn evaluate_loads(
         thrust_force += force;
         torque += arm.cross(force);
     }
-    let (mut cl, mut cd) = (0.0, 0.0);
-    let qs = air.dynamic_pressure * config.reference_area();
-    if air.airspeed > STILL_AIR && qs > 0.0 && qs.is_finite() {
-        let flow = air_velocity / air.airspeed;
-        let right = rotation * RIGHT;
-        let lift_dir = right.cross(flow).normalize_or(rotation * UP);
-        cl = aero_force.dot(lift_dir) / qs;
-        cd = -aero_force.dot(flow) / qs;
-    }
+    let (cl, cd) = summed_coefficients(config, rotation, air_velocity, &air, aero_force);
     Loads {
         aero_force,
         thrust_force,
@@ -1218,6 +1358,44 @@ pub fn evaluate_loads(
         cd,
         stalled,
     }
+}
+
+/// [`evaluate_loads`] plus the loads of the outer shape in `shell` (from [`AircraftConfig::shell_model`]),
+/// its hinged parts turned to `input`. The coefficients cover both. Allocation-free.
+#[must_use]
+pub fn evaluate_loads_with_shell(
+    config: &AircraftConfig,
+    shell: Option<&mut shell_body::ShellModel>,
+    kin: &Kinematics,
+    input: &AircraftInput,
+    env: &AeroEnvironment,
+    surfaces: &mut [SurfaceState],
+    thrusts: &mut [f32],
+) -> Loads {
+    let mut loads = evaluate_loads(config, kin, input, env, surfaces, thrusts);
+    if let Some(shell) = shell {
+        add_shell_loads(config, shell, kin, input, env, &mut loads);
+    }
+    loads
+}
+
+/// Turns the hinged parts to `input` and adds the shape's loads to `loads`. Returns the shape's share.
+fn add_shell_loads(
+    config: &AircraftConfig,
+    model: &mut shell_body::ShellModel,
+    kin: &Kinematics,
+    input: &AircraftInput,
+    env: &AeroEnvironment,
+    loads: &mut Loads,
+) -> shell::ShellLoads {
+    model.apply_controls(&config.shell, input);
+    let share = model.loads(kin, env, config.center_of_mass);
+    loads.aero_force += share.force;
+    loads.torque += share.torque;
+    let air_velocity = kin.linear_velocity - env.wind;
+    (loads.cl, loads.cd) =
+        summed_coefficients(config, kin.rotation, air_velocity, &loads.air, loads.aero_force);
+    share
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,8 +1458,8 @@ pub struct AircraftState {
 /// Heading, pitch and bank of a rotation in the engine's axes.
 #[must_use]
 pub fn attitude(rotation: Quat) -> (f32, f32, f32) {
-    let forward = rotation * FORWARD;
-    let right = rotation * RIGHT;
+    let forward = quat_rotate(rotation, FORWARD);
+    let right = quat_rotate(rotation, RIGHT);
     let heading = det_math::atan2(forward.x, -forward.z);
     let pitch = det_math::asin(forward.y.clamp(-1.0, 1.0));
     // Bank: the right wing's drop below the horizon, measured in the plane across the nose.
@@ -1295,7 +1473,7 @@ pub fn attitude(rotation: Quat) -> (f32, f32, f32) {
 #[derive(Debug, Clone)]
 pub struct Aircraft {
     config: AircraftConfig,
-    chassis: RigidBodyHandle,
+    chassis: BodyHandle,
     chassis_collider: Option<rapier3d::geometry::ColliderHandle>,
     surfaces: Vec<SurfaceState>,
     thrusts: Vec<f32>,
@@ -1307,6 +1485,19 @@ pub struct Aircraft {
     applied_torque: Vec3,
     input: AircraftInput,
     steps: u64,
+    effect_state: effects::EffectState,
+    effect_report: effects::EffectReport,
+    /// The outer shape in use; `None` when every load comes from the panels.
+    shell: Option<shell_body::ShellModel>,
+    /// The outer shape that replaces the configuration's boxes.
+    shell_source: Option<std::sync::Arc<shell::ShellSource>>,
+    /// The shape's share of the last loads, and the motion and air it came from.
+    shell_loads: shell::ShellLoads,
+    shell_air: Option<shell_body::ShellAir>,
+    /// Water-entry added-mass state and last-step liquid samples for shell-based aircraft.
+    fluid_state: fluid::FluidBodyState,
+    shell_samples: Vec<fluid::FluidSample>,
+    shell_gravity: Vec3,
 }
 
 impl Aircraft {
@@ -1327,6 +1518,7 @@ impl Aircraft {
         if !linear_velocity.is_finite() {
             return Err(AeroError::InvalidPose);
         }
+        let shell = config.shell_model(None)?;
         let body = RigidBodyBuilder::dynamic()
             .pose(to_rapier_pose(pose.0, pose.1))
             .linvel(to_rapier_vec3(linear_velocity))
@@ -1349,23 +1541,32 @@ impl Aircraft {
             colliders.insert_with_parent(collider, chassis, bodies)
         };
         Ok(Self {
-            surfaces: vec![SurfaceState::default(); config.surfaces.len()],
+            surfaces: vec![SurfaceState::default(); config.active_surfaces().len()],
             thrusts: vec![0.0; config.engines.len()],
             gear: vec![GearState::default(); config.gear.len()],
             config,
-            chassis: RigidBodyHandle::from_rapier(chassis),
+            chassis: BodyHandle::from_rapier(chassis),
             chassis_collider: Some(handle),
             loads: Loads::default(),
             applied_force: Vec3::ZERO,
             applied_torque: Vec3::ZERO,
             input: AircraftInput::default(),
             steps: 0,
+            effect_state: effects::EffectState::default(),
+            effect_report: effects::EffectReport::default(),
+            shell,
+            shell_source: None,
+            shell_loads: shell::ShellLoads::default(),
+            shell_air: None,
+            fluid_state: fluid::FluidBodyState::new(),
+            shell_samples: Vec::new(),
+            shell_gravity: Vec3::ZERO,
         })
     }
 
     /// The body.
     #[must_use]
-    pub fn chassis(&self) -> RigidBodyHandle {
+    pub fn chassis(&self) -> BodyHandle {
         self.chassis
     }
 
@@ -1383,7 +1584,8 @@ impl Aircraft {
 
     /// Replaces the configuration on the live aircraft. Pose and velocity stay. The fuselage
     /// collider's shape and mass properties update when the mass, extents, center of mass or
-    /// inertia change. Surface, engine and gear state arrays resize to the new counts.
+    /// inertia change. Surface, engine and gear state arrays resize to the new counts. A changed outer
+    /// shape is scanned here.
     ///
     /// # Errors
     /// [`AeroError`] from [`AircraftConfig::validate`], or [`AeroError::ChassisMissing`] when the
@@ -1403,6 +1605,8 @@ impl Aircraft {
         if !body_ok {
             return Err(AeroError::ChassisMissing);
         }
+        let known = self.shell.as_ref().map(shell_body::ShellModel::rest);
+        let shell = config.shell_model_from(self.shell_source.as_deref(), known)?;
         let shape_changed = config.fuselage_half_extents != self.config.fuselage_half_extents
             || config.mass != self.config.mass
             || config.center_of_mass != self.config.center_of_mass
@@ -1425,11 +1629,72 @@ impl Aircraft {
             }
         }
         self.surfaces
-            .resize(config.surfaces.len(), SurfaceState::default());
+            .resize(config.active_surfaces().len(), SurfaceState::default());
         self.thrusts.resize(config.engines.len(), 0.0);
         self.gear.resize(config.gear.len(), GearState::default());
+        self.effect_state.fit(&config);
+        self.effect_report = effects::EffectReport::default();
+        self.use_shell(shell);
         self.config = config;
         Ok(())
+    }
+
+    fn use_shell(&mut self, shell: Option<shell_body::ShellModel>) {
+        if shell.is_none() {
+            self.shell_loads = shell::ShellLoads::default();
+            self.shell_air = None;
+            self.shell_samples.clear();
+            self.shell_gravity = Vec3::ZERO;
+            self.fluid_state.reset();
+        }
+        self.shell = shell;
+    }
+
+    /// Sets the outer shape that carries the shell loads, in body space, instead of the configuration's
+    /// boxes; `None` goes back to the boxes. Scans the shape when the load source uses it. The hinged
+    /// boxes of the configuration then mark the parts of the shape that turn.
+    ///
+    /// # Errors
+    /// [`AeroError::Shell`] when the shape cannot be scanned; the aircraft keeps its shape then.
+    pub fn set_shell_source(&mut self, source: Option<shell::ShellSource>) -> Result<(), AeroError> {
+        let known = self.shell.as_ref().map(shell_body::ShellModel::rest);
+        let shell = self.config.shell_model_from(source.as_ref(), known)?;
+        self.shell_source = source.map(std::sync::Arc::new);
+        self.use_shell(shell);
+        Ok(())
+    }
+
+    /// The outer shape given to [`Aircraft::set_shell_source`]; `None` when the configuration's boxes are it.
+    #[must_use]
+    pub fn shell_source(&self) -> Option<&shell::ShellSource> {
+        self.shell_source.as_deref()
+    }
+
+    /// The outer shape in use, its hinged parts at the angles of the last update; `None` when every load
+    /// comes from the panels.
+    #[must_use]
+    pub fn shell(&self) -> Option<&shell_body::ShellModel> {
+        self.shell.as_ref()
+    }
+
+    /// The outer shape's share of the last update's loads. [`Aircraft::loads`] includes it.
+    #[must_use]
+    pub fn shell_loads(&self) -> &shell::ShellLoads {
+        &self.shell_loads
+    }
+
+    /// The outer shape's loads of the last update patch by patch; `None` without a shape or an update.
+    /// Allocates.
+    #[must_use]
+    pub fn shell_report(&self) -> Option<shell_body::ShellReport> {
+        let (model, at) = (self.shell.as_ref()?, self.shell_air.as_ref()?);
+        Some(model.report_with_fluid(
+            &at.kinematics,
+            &at.environment,
+            at.center_of_mass,
+            self.shell_gravity,
+            &self.shell_samples,
+        ))
     }
 
     /// Fixed steps applied so far.
@@ -1468,6 +1733,18 @@ impl Aircraft {
         self.input
     }
 
+    /// Each optional effect's contribution to the last step; all zero without effects.
+    #[must_use]
+    pub fn effect_report(&self) -> &effects::EffectReport {
+        &self.effect_report
+    }
+
+    /// The effects' memory: past downwash and the separation flags.
+    #[must_use]
+    pub fn effect_state(&self) -> &effects::EffectState {
+        &self.effect_state
+    }
+
     /// Re-expresses the gear's last contact points after a floating-origin rebase.
     pub fn shift_origin(&mut self, shift: Vec3) {
         for gear in &mut self.gear {
@@ -1493,6 +1770,37 @@ impl Aircraft {
         dt: f32,
         layers: Option<&PhysicsLayers>,
     ) -> Result<(), AeroError> {
+        self.update_with_fluid(
+            physics,
+            input,
+            env,
+            dt,
+            layers,
+            Vec3::new(0.0, -ISA_G0, 0.0),
+            None,
+        )
+    }
+
+    /// Same as [`Self::update_with_layers`] with optional per-patch liquid samples for shell-based
+    /// aircraft (seaplanes / flying boats). When `samples` is `None` or has no liquid, runs the
+    /// pure-air path bit-identically.
+    ///
+    /// # Errors
+    /// A bad `dt` or a missing body; the world is unchanged then.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends update_with_layers with explicit deterministic fluid step input"
+    )]
+    pub fn update_with_fluid(
+        &mut self,
+        physics: &mut PhysicsWorld,
+        input: AircraftInput,
+        env: &AeroEnvironment,
+        dt: f32,
+        layers: Option<&PhysicsLayers>,
+        gravity: Vec3,
+        samples: Option<&[fluid::FluidSample]>,
+    ) -> Result<(), AeroError> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(AeroError::InvalidTimeStep);
         }
@@ -1508,21 +1816,90 @@ impl Aircraft {
         };
         let input = input.sanitized();
         let (centre, rotation) = from_rapier_pose(&pose);
-        let com = centre + rotation * self.config.center_of_mass;
+        let com = centre + quat_rotate(rotation, self.config.center_of_mass);
         let kin = Kinematics {
             center_of_mass: com,
             rotation,
             linear_velocity: linvel,
             angular_velocity: angvel,
         };
-        let loads = evaluate_loads(
-            &self.config,
-            &kin,
-            &input,
-            env,
-            &mut self.surfaces,
-            &mut self.thrusts,
-        );
+        let mut loads = if self.config.has_effects() {
+            let step = effects::EffectStep {
+                dt,
+                ground_height: self.ground_height(physics, com, layers),
+            };
+            effects::evaluate_effects(
+                &self.config,
+                &kin,
+                &input,
+                env,
+                &step,
+                &mut self.effect_state,
+                &mut self.surfaces,
+                &mut self.thrusts,
+                &mut self.effect_report,
+            )
+        } else {
+            evaluate_loads(
+                &self.config,
+                &kin,
+                &input,
+                env,
+                &mut self.surfaces,
+                &mut self.thrusts,
+            )
+        };
+        let mut entry_lin = Vec3::ZERO;
+        let mut entry_ang = Vec3::ZERO;
+        if let Some(shell) = &mut self.shell {
+            let has_water =
+                samples.is_some_and(|s| !s.is_empty() && s.iter().any(fluid::FluidSample::has_liquid));
+            if has_water && let Some(slice) = samples {
+                shell.apply_controls(&self.config.shell, &input);
+                let mass_props = fluid::BodyMassProps::from_inertia(
+                    self.config.mass,
+                    self.config.center_of_mass,
+                    self.config.inertia,
+                );
+                let external_wrench = (loads.aero_force + loads.thrust_force, loads.torque);
+                let out = shell.step_fluid(
+                    &kin,
+                    &mass_props,
+                    env,
+                    gravity,
+                    dt,
+                    slice,
+                    external_wrench,
+                    &mut self.fluid_state,
+                );
+                self.shell_loads = out.loads;
+                loads.aero_force += out.loads.force;
+                loads.torque += out.loads.torque;
+                let air_velocity = kin.linear_velocity - env.wind;
+                (loads.cl, loads.cd) = summed_coefficients(
+                    &self.config,
+                    kin.rotation,
+                    air_velocity,
+                    &loads.air,
+                    loads.aero_force,
+                );
+                entry_lin = out.entry_impulse;
+                entry_ang = out.entry_torque_impulse;
+                self.shell_samples.clear();
+                self.shell_samples.extend_from_slice(slice);
+                self.shell_gravity = gravity;
+            } else {
+                self.fluid_state.advance_entry_added_mass(0.0);
+                self.shell_samples.clear();
+                self.shell_gravity = Vec3::ZERO;
+                self.shell_loads = add_shell_loads(&self.config, shell, &kin, &input, env, &mut loads);
+            }
+            self.shell_air = Some(shell_body::ShellAir {
+                kinematics: kin,
+                environment: *env,
+                center_of_mass: self.config.center_of_mass,
+            });
+        }
         self.update_gear(physics, &kin, &input, layers);
         let Some(body) = physics.bodies.get_mut(handle) else {
             return Err(AeroError::ChassisMissing);
@@ -1548,6 +1925,12 @@ impl Aircraft {
         }
         body.add_force(to_rapier_vec3(force - self.applied_force), true);
         body.add_torque(to_rapier_vec3(torque - self.applied_torque), true);
+        if entry_lin != Vec3::ZERO {
+            body.apply_impulse(to_rapier_vec3(entry_lin), true);
+        }
+        if entry_ang != Vec3::ZERO {
+            body.apply_torque_impulse(to_rapier_vec3(entry_ang), true);
+        }
         self.applied_force = force;
         self.applied_torque = torque;
         self.apply_gear_friction(physics, &kin, &input, mass, dt);
@@ -1555,6 +1938,35 @@ impl Aircraft {
         self.input = input;
         self.steps += 1;
         Ok(())
+    }
+
+    /// The filter of this aircraft's rays: solid colliders of other bodies on the gear's layers.
+    fn ray_filter(&self, layers: Option<&PhysicsLayers>) -> QueryFilter<'static> {
+        let filter = QueryFilter::default()
+            .exclude_sensors()
+            .exclude_rigid_body(self.chassis.to_handle());
+        match ray_groups(self.config.ground_layers, self.config.query_layer, layers) {
+            Some(groups) => filter.groups(groups),
+            None => filter,
+        }
+    }
+
+    /// Height of the center of mass over the ground straight below it, for the ground effect. `None`
+    /// with the effect off or no ground in its reach.
+    fn ground_height(
+        &self,
+        physics: &PhysicsWorld,
+        com: Vec3,
+        layers: Option<&PhysicsLayers>,
+    ) -> Option<f32> {
+        if !(self.config.effects.ground_effect && com.is_finite()) {
+            return None;
+        }
+        let ray = Ray::new(to_rapier_vec3(com), to_rapier_vec3(-Vec3::Y));
+        physics
+            .query_pipeline(self.ray_filter(layers))
+            .cast_ray(&ray, self.config.ground_effect_reach(), true)
+            .map(|(_, distance)| distance)
     }
 
     /// Casts every gear ray and records the spring-damper force.
@@ -1568,19 +1980,12 @@ impl Aircraft {
         if self.config.gear.is_empty() {
             return;
         }
-        let handle = self.chassis.to_handle();
-        let mut filter = QueryFilter::default()
-            .exclude_sensors()
-            .exclude_rigid_body(handle);
-        if let Some(groups) = ray_groups(self.config.ground_layers, self.config.query_layer, layers) {
-            filter = filter.groups(groups);
-        }
-        let pipeline = physics.query_pipeline(filter);
+        let pipeline = physics.query_pipeline(self.ray_filter(layers));
         let rotation = kin.rotation;
-        let up = rotation * UP;
-        let centre = kin.center_of_mass - rotation * self.config.center_of_mass;
+        let up = quat_rotate(rotation, UP);
+        let centre = kin.center_of_mass - quat_rotate(rotation, self.config.center_of_mass);
         for (config, state) in self.config.gear.iter().zip(self.gear.iter_mut()) {
-            let origin = centre + rotation * config.position;
+            let origin = centre + quat_rotate(rotation, config.position);
             let reach = config.rest_length + config.wheel_radius;
             let steer_angle = if config.steerable {
                 input.yaw * config.max_steer_deg.to_radians()
@@ -1635,7 +2040,7 @@ impl Aircraft {
         };
         let inertia = self.config.inertia;
         let rotation = kin.rotation;
-        let up = rotation * UP;
+        let up = quat_rotate(rotation, UP);
         for (config, state) in self.config.gear.iter().zip(self.gear.iter_mut()) {
             let Some(contact) = state.contact_point else {
                 continue;
@@ -1646,7 +2051,10 @@ impl Aircraft {
             let normal = state.normal;
             // The wheel's rolling direction: the body's forward turned by the steering angle about the
             // body's up, laid on the ground plane.
-            let heading = quat_from_axis_angle(up, -state.steer_angle) * (rotation * FORWARD);
+            let heading = quat_rotate(
+                quat_from_axis_angle(up, -state.steer_angle),
+                quat_rotate(rotation, FORWARD),
+            );
             let roll_dir = (heading - normal * heading.dot(normal)).normalize_or_zero();
             if roll_dir == Vec3::ZERO {
                 continue;
@@ -1666,7 +2074,7 @@ impl Aircraft {
             // mass, and the rotation they add moves the contacts too).
             let arm = contact - kin.center_of_mass;
             let stop = |direction: Vec3| {
-                let local = rotation.inverse() * arm.cross(direction);
+                let local = quat_rotate(rotation.inverse(), arm.cross(direction));
                 let angular = local.x * local.x / inertia.x
                     + local.y * local.y / inertia.y
                     + local.z * local.z / inertia.z;
@@ -1696,7 +2104,7 @@ impl Aircraft {
         let (translation, rotation) = from_rapier_pose(body.position());
         let linear_velocity = from_rapier_vec3(body.linvel());
         let angular_velocity = from_rapier_vec3(body.angvel());
-        let body_rates = rotation.inverse() * angular_velocity;
+        let body_rates = quat_rotate(rotation.inverse(), angular_velocity);
         let (heading, pitch, bank) = attitude(rotation);
         Ok(AircraftState {
             translation,
@@ -1721,7 +2129,7 @@ impl Aircraft {
         if !physics.bodies.contains(handle) {
             return false;
         }
-        physics.remove_body(handle);
+        physics.remove_body_raw(handle);
         true
     }
 }
@@ -1807,17 +2215,35 @@ pub fn spawn_aircraft(
     Ok(entity)
 }
 
+type AircraftQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut AircraftController,
+        Option<&'static AircraftInput>,
+        Option<&'static crate::ExternalForce>,
+    ),
+    Without<LayerParked>,
+>;
+
 /// Updates every [`AircraftController`] from its entity's [`AircraftInput`] plus its
 /// [`AircraftController::augment`], in spawn order (component arrival, then entity id). Errors are
 /// stored in [`AircraftController::last_error`]. An aircraft of a parked data layer is not driven.
 /// The order list is kept between runs, so a steady fleet allocates nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one ECS system reading aircraft, fluid step input, gravity, layers, and fixed step"
+)]
 pub fn drive_aircraft(
     fixed: Option<Res<FixedTime>>,
+    gravity: Option<Res<crate::world::Gravity>>,
+    fluid: Option<Res<fluid::FluidStepInput>>,
     physics: Option<ResMut<PhysicsWorld>>,
     layers: Option<Res<PhysicsLayers>>,
     env: Option<Res<AeroEnvironment>>,
     order: Option<Res<regia_ecs::spawn_order::SpawnOrder<AircraftController>>>,
-    mut aircraft: Query<(Entity, &mut AircraftController, Option<&AircraftInput>), Without<LayerParked>>,
+    mut aircraft: AircraftQuery,
     mut drive: Local<Vec<Entity>>,
 ) {
     let (Some(fixed), Some(mut physics)) = (fixed, physics) else {
@@ -1826,23 +2252,37 @@ pub fn drive_aircraft(
     let _span = debug_span!("drive_aircraft").entered();
     let env = env.as_deref().copied().unwrap_or_default();
     let dt = fixed.step().as_secs_f32();
+    let g = gravity.as_deref().map_or(Vec3::new(0.0, -ISA_G0, 0.0), |g| g.0);
+    let fluid_input = fluid.as_deref().filter(|f| f.is_active());
     drive.clear();
-    drive.extend(aircraft.iter().map(|(entity, _, _)| entity));
+    drive.extend(aircraft.iter().map(|(entity, ..)| entity));
     // Keys are unique (the entity bits are part of them), so the unstable sort is deterministic and
     // allocation-free.
     drive.sort_unstable_by_key(|entity| crate::step::spawn_key(order.as_deref(), *entity));
     for entity in drive.iter().copied() {
-        let Ok((_, mut controller, input)) = aircraft.get_mut(entity) else {
+        let Ok((_, mut controller, input, external)) = aircraft.get_mut(entity) else {
             continue;
         };
+        // Syncing an edited or removed ExternalForce replaces the entire persistent
+        // wrench, including the aircraft's last contribution. Subtracting it again
+        // would drop lift and thrust on every step a floater changes its force.
+        let (force, torque) = external.map_or((Vec3::ZERO, Vec3::ZERO), |f| (f.force, f.torque));
+        if let Some(body) = physics.bodies.get(controller.aircraft.chassis().to_handle())
+            && from_rapier_vec3(body.user_force()) == force
+            && from_rapier_vec3(body.user_torque()) == torque
+        {
+            controller.aircraft.applied_force = Vec3::ZERO;
+            controller.aircraft.applied_torque = Vec3::ZERO;
+        }
         let mut input = input.copied().unwrap_or_default();
         let augment = controller.augment;
         input.pitch += augment.pitch;
         input.roll += augment.roll;
         input.yaw += augment.yaw;
+        let samples = fluid_input.and_then(|input| input.entity_samples(entity));
         let error = controller
             .aircraft
-            .update_with_layers(&mut physics, input, &env, dt, layers.as_deref())
+            .update_with_fluid(&mut physics, input, &env, dt, layers.as_deref(), g, samples)
             .err();
         if controller.last_error != error {
             controller.last_error = error;
@@ -1901,6 +2341,16 @@ mod tests {
             src.join("aero.rs"),
             src.join("aero/trim.rs"),
             src.join("aero/asset.rs"),
+            src.join("aero/effects.rs"),
+            src.join("aero/entry.rs"),
+            src.join("aero/fluid.rs"),
+            src.join("aero/snapshot.rs"),
+            src.join("aero/shell_body.rs"),
+            src.join("aero/shell.rs"),
+            src.join("aero/shell/geometry.rs"),
+            src.join("aero/shell/loads.rs"),
+            src.join("aero/shell/scan.rs"),
+            src.join("aero/shell/sections.rs"),
         ];
         let mut found = Vec::new();
         for path in &files {

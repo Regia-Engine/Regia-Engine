@@ -838,6 +838,158 @@ fn dev_flag_probe_rejects_a_dev_build() -> Result {
     Ok(())
 }
 
+/// macOS and iOS packages hold Mach-O executables: a dev marker in one is found as in an ELF file,
+/// for the thin and universal magics in either byte order, and across the read window's edges.
+#[test]
+fn a_dev_marker_in_a_mach_o_file_is_found() -> Result {
+    for magic in [
+        0xfeed_face_u32,
+        0xcefa_edfe,
+        0xfeed_facf,
+        0xcffa_edfe,
+        0xcafe_babe,
+        0xbeba_feca,
+    ] {
+        let tree = Tree::new();
+        let mut bytes = magic.to_be_bytes().to_vec();
+        bytes.extend_from_slice(b"..regia-dev-feature");
+        tree.write("player", &bytes)?;
+        let error =
+            prepare_stage(tree.root(), &Policy::default(), &StageRules::default()).expect_err("marker");
+        let report = error.report.expect("report");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|hit| hit.rule == "dev_flag" && hit.offset == 6),
+            "{magic:x}: {report:?}"
+        );
+    }
+    for at in [64 * 1024 - 9, 1024 * 1024 - 9, 1024 * 1024, 3 * 1024 * 1024 + 5] {
+        let tree = Tree::new();
+        let mut bytes = b"\x7fELF".to_vec();
+        bytes.resize(at, b'x');
+        bytes.extend_from_slice(b"regia-cheat-hook");
+        bytes.resize(4 * 1024 * 1024, b'x');
+        bytes.extend_from_slice(b"regia-dev-feature");
+        tree.write("player", &bytes)?;
+        let error =
+            prepare_stage(tree.root(), &Policy::default(), &StageRules::default()).expect_err("marker");
+        let offsets: Vec<_> = error
+            .report
+            .expect("report")
+            .findings
+            .iter()
+            .map(|hit| hit.offset)
+            .collect();
+        assert_eq!(offsets, [at], "the first marker's offset");
+    }
+    Ok(())
+}
+
+/// A stage finding or error names a file as the content audit does: a path the policy forbids is
+/// not repeated in the report.
+#[test]
+fn stage_reports_never_repeat_a_forbidden_name() -> Result {
+    const NAME: &str = "synthetic-codename";
+    let policy = Policy {
+        forbidden_strings: vec![NAME.into()],
+        ..Policy::default()
+    };
+    let hidden = |error: AuditError, what: &str| {
+        let text = format!(
+            "{error} {error:?} {}",
+            serde_json::to_string(&error).expect("json")
+        );
+        assert!(!text.contains(NAME), "{what}: {text}");
+        text
+    };
+    let tree = Tree::new();
+    tree.write(&format!("content/{NAME}.bin"), b"x")?;
+    tree.write("content/plain.bin", b"x")?;
+    let stage = StageRules {
+        stage_allow: Some(vec!["player".into()]),
+        ..StageRules::default()
+    };
+    let error = prepare_stage(tree.root(), &policy, &stage).expect_err("allowlist");
+    let text = hidden(error, "a finding");
+    assert!(
+        text.contains("[redacted]") && text.contains("content/plain.bin"),
+        "{text}"
+    );
+
+    let small = Policy {
+        max_file_bytes: 1,
+        ..policy.clone()
+    };
+    tree.write(&format!("content/{NAME}.bin"), b"xy")?;
+    std::fs::remove_file(tree.root().join("content/plain.bin"))?;
+    let error = prepare_stage(tree.root(), &small, &StageRules::default()).expect_err("too large");
+    assert_eq!(error.code, "package_hygiene_limit");
+    hidden(error, "a size limit");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nowhere", tree.root().join(format!("{NAME}-link")))?;
+        std::fs::remove_file(tree.root().join(format!("content/{NAME}.bin")))?;
+        let error = prepare_stage(tree.root(), &policy, &StageRules::default()).expect_err("a link");
+        assert_eq!(error.code, "package_hygiene_path");
+        hidden(error, "a link");
+    }
+    Ok(())
+}
+
+/// A pak is neither text nor code, so preparing the stage reads its first bytes, not all of it.
+/// Runs alone in a child process: the peak memory is the process's.
+#[cfg(target_os = "linux")]
+#[test]
+fn preparing_a_stage_does_not_hold_a_large_pak() -> Result {
+    const CHILD: &str = "REGIA_TEST_HYGIENE_PAK_STAGE";
+    const PAK_BYTES: u64 = 256 * 1024 * 1024;
+    let peak_kib = || -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .expect("VmHWM")
+    };
+    if let Some(root) = std::env::var_os(CHILD) {
+        let before = peak_kib();
+        prepare_stage(Path::new(&root), &Policy::default(), &StageRules::default())?;
+        let grown = peak_kib().saturating_sub(before);
+        assert!(
+            grown < PAK_BYTES / 1024 / 4,
+            "{grown} KiB for a {PAK_BYTES} byte pak"
+        );
+        std::fs::write(Path::new(&root).join("checked"), b"ok")?;
+        return Ok(());
+    }
+    let tree = Tree::new();
+    std::fs::create_dir_all(tree.root().join("content"))?;
+    std::fs::File::create(tree.root().join("content/base.fpak"))?.set_len(PAK_BYTES)?;
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "package_hygiene::tests::preparing_a_stage_does_not_hold_a_large_pak",
+            "--nocapture",
+        ])
+        .env(CHILD, tree.root())
+        .output()?;
+    assert!(
+        out.status.success() && tree.root().join("checked").is_file(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
 #[test]
 fn a_stage_file_outside_the_allowlist_fails() -> Result {
     let tree = Tree::new();

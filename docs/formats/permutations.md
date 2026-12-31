@@ -5,7 +5,10 @@ Written by every cook to `.regia/cooked/<platform>/permutations.json` and shippe
 Rust type: `regia_render::PermutationManifest`; the full shape and an example are on the agent page
 [`book/agents/permutation-policy.md`](../../book/agents/permutation-policy.md).
 
-- `format_version` (1), `platform`, `graphs` (distinct graph codes), `profiles[]`.
+- `format_version` (1), `platform`, `graphs` (distinct graph codes), `profiles[]`. A cooked material
+  graph counts by the code a shipped game draws (`CookedMaterialGraph::active_code`: the selected
+  quality level's permutation for a version 2 cooked graph, ADR-15812), because that is the pipeline
+  set the runtime guard admits.
 - Each profile: `profile` (preset name), `target { format, samples, instanced }`, `entries[] { key (16 hex
   digits), name, double_sided, passes[] }`, `pipelines`, `modules`, `code_bytes`, `estimated_compile_ms`,
   `budget { max_pipelines, max_compile_ms }`, `over_budget`.

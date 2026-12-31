@@ -113,8 +113,9 @@ ADR-8891):
 | `deploy/regia-server.service` | The packaged dedicated-server binary. `ExecStart` is the install path. `REGIA_SERVER_PORT` defaults to 7777. |
 | `deploy/regia-hub.service` | The packaged `regia-lobby-hub`: `ExecStart=/opt/regia/regia-lobby-hub --config /opt/regia/hub.toml --key-file /opt/regia/hub.key`. The port (7810), caps and limits are in `hub.toml`; the key path is a setting, not a shipped secret (the key is created on first run). |
 
-No relay unit is written (v0.6.0 wrote a `regia-relay.service` template): Regia ships no standalone
-relay binary yet.
+`regia package --server --with-relay` adds `deploy/regia-relay.service`, which starts the packaged
+`regia-relay` with `--config /opt/regia/regia-relay.toml` (ADR-16839). Without the flag no relay unit
+is written.
 
 The units use `User=regia`, `Group=regia`, `WorkingDirectory=/opt/regia`, `Restart=on-failure`,
 `NoNewPrivileges=true`, and `WantedBy=multi-user.target`. UDP ports above 1024 need no extra

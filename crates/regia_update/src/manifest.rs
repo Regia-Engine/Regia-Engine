@@ -996,13 +996,18 @@ mod tests {
         );
 
         // Another platform's archive is not this platform's.
-        let other = check(&map_for(&["windows-x86_64"])).unwrap_or_else(|err| panic!("{err}"));
+        let foreign = if platform_key() == "windows-x86_64" {
+            "linux-x86_64"
+        } else {
+            "windows-x86_64"
+        };
+        let other = check(&map_for(&[foreign])).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(
             decide(&other, &current, &current, &platform_key(), None),
             Decision::NoBuild(Version::new(0, 1, 1))
         );
         assert!(matches!(
-            decide(&other, &current, &current, "windows-x86_64", None),
+            decide(&other, &current, &current, foreign, None),
             Decision::Install(..)
         ));
 

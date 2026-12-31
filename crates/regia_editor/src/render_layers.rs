@@ -28,10 +28,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::SystemTime;
 
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_core::file_stamp::FileStamp;
 use regia_ecs::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -217,7 +217,7 @@ pub fn config_path(root: &Path) -> PathBuf {
 /// The file cannot be read, does not parse, or is from a newer editor.
 pub fn load(root: &Path) -> Result<Option<RenderLayersRead>, RenderLayersError> {
     let path = config_path(root);
-    match std::fs::read_to_string(&path) {
+    match regia_agent::confined_fs::read_to_string(&path) {
         Ok(text) => parse(&text).map(Some).map_err(|e| prefixed(&path, e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(RenderLayersError::Io(format!("{}: {e}", path.display()))),
@@ -293,10 +293,10 @@ pub fn edit(root: &Path, edits: &[RenderLayerName]) -> Result<RenderLayersRead, 
     Ok(next)
 }
 
-/// The cached read of one file: its modification time when read, the names, and why the file was
+/// The cached read of one file: its stamp when read, the names, and why the file was
 /// not used.
 struct Cached {
-    modified: Option<SystemTime>,
+    stamp: FileStamp,
     read: RenderLayersRead,
     error: Option<String>,
 }
@@ -309,8 +309,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, Cached>> {
     CACHE.get_or_init(Mutex::default)
 }
 
-/// Drops the cached read of `path` (after the editor writes it, a write within the file system's
-/// time resolution keeps its modification time).
+/// Drops the cached read of `path` after the editor writes it.
 fn forget(path: &Path) {
     cache()
         .lock()
@@ -319,18 +318,18 @@ fn forget(path: &Path) {
 }
 
 /// The project's names and why the file was not used (`None`: it was, or there is none), read
-/// again only when the file's modification time changes.
+/// again only when the file changes.
 #[must_use]
 pub fn cached(root: &Path) -> (RenderLayersRead, Option<String>) {
     let path = config_path(root);
-    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let mut cache = cache().lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(hit) = cache.get(&path)
-        && hit.modified == modified
+        && hit.stamp.is_current(&path)
     {
         return (hit.read.clone(), hit.error.clone());
     }
     let _span = tracing::info_span!(target: "regia_editor", "render_layers_read").entered();
+    let stamp = FileStamp::of(&path);
     let (read, error) = match load(root) {
         Ok(read) => (read.unwrap_or_default(), None),
         Err(e) => (RenderLayersRead::default(), Some(e.to_string())),
@@ -341,7 +340,7 @@ pub fn cached(root: &Path) -> (RenderLayersRead, Option<String>) {
     cache.insert(
         path,
         Cached {
-            modified,
+            stamp,
             read: read.clone(),
             error: error.clone(),
         },
@@ -431,7 +430,7 @@ pub fn section(ui: &mut egui::Ui, root: &Path) {
             for (bit, text) in (0..RENDER_LAYER_COUNT).zip(draft.boxes.iter_mut()) {
                 ui.label(tr!("ed-render-layers-bit", "Bit { $bit }", bit = bit));
                 let response = ui.add(
-                    egui::TextEdit::singleline(text)
+                    crate::controls::floor_singleline(ui, text)
                         .hint_text(numbered(bit))
                         .desired_width(160.0),
                 );

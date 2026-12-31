@@ -21,6 +21,13 @@
 //!   [`RenderMode::Mesh`] emitter draws a registered mesh asset instead of the built-in cube.
 //! - **System inputs** (v9): [`SystemModule::parameters`] declares named effect inputs, and
 //!   [`SystemModule::param_bindings`] binds them to emitter properties.
+//! - **Art inputs** (v10): [`RenderModule::texture`] draws a host texture (or texture array) in
+//!   place of the procedural sprite, [`RenderModule::uv_rects`] lists explicit flipbook frames,
+//!   [`RenderModule::material`] shades the particle as a lit or unlit particle material, and
+//!   [`BlendMode::Premultiplied`] blends premultiplied art.
+//! - **Ground rings** (v10, ADR-16077): [`ShapeDef::Ring`] spawns on a flat ring and
+//!   [`GroundFollowDef`] keeps particles at a height over the visible surface, so a shockwave runs
+//!   along the terrain.
 //!
 //! Everything is plain `serde` + RON. The file is *frozen*: every struct uses
 //! `#[serde(deny_unknown_fields)]` and the loader rejects a newer version, so additive changes need a
@@ -35,9 +42,18 @@ use regia_core::math::Vec3;
 use regia_core::version::{self, VersionStep};
 use serde::{Deserialize, Serialize};
 
-/// Version of the `.vfx.ron` format this crate reads and writes (v9 adds named effect
-/// parameters and emitter bindings on [`SystemModule`], ADR-14432).
-pub const VFX_FORMAT_VERSION: u32 = 9;
+/// Version of the `.vfx.ron` format this crate reads and writes (v10 adds the art inputs on
+/// [`RenderModule`]: a host texture, explicit UV rects, a particle material and premultiplied
+/// blending, ADR-16083; the [`ShapeDef::Ring`] spawn shape and [`UpdateModule::ground_follow`],
+/// ADR-16077).
+pub const VFX_FORMAT_VERSION: u32 = 10;
+
+/// Most explicit flipbook frames one emitter may list in [`RenderModule::uv_rects`] (v10).
+pub const MAX_UV_RECTS: usize = 64;
+
+/// Largest flipbook grid side on a host texture ([`FlipbookDef::cols`] and [`FlipbookDef::rows`]
+/// with [`RenderModule::texture`], v10).
+pub const MAX_ART_GRID: u32 = 64;
 
 /// Most points one ribbon strip keeps ([`RibbonDef::max_points`], v7).
 pub const MAX_RIBBON_POINTS: u32 = 1024;
@@ -389,6 +405,13 @@ pub enum ShapeDef {
         /// Distance range from apex along the axis.
         length: RangeDef,
     },
+    /// A flat ring (an annulus) in the plane across local +Z, centered on the origin (v10, ADR-16077): what a
+    /// ground shockwave starts from with the instance facing up. Points are uniform over the
+    /// ring's area; with [`VelocityMode::Planar`] every particle runs straight outward.
+    Ring {
+        /// Inner and outer radius (each `>= 0`; equal values are a circle line).
+        radius: RangeDef,
+    },
     /// The surface of a mesh asset (v7): a triangle is picked with probability proportional to
     /// its area (an alias table built when the mesh is registered, not per spawn), then a
     /// uniform point on it. The mesh's object space is the instance's local frame; the spawn
@@ -550,6 +573,10 @@ pub struct UpdateModule {
     /// each step's move, like `kill_below`; a kill fires the `Death` event.
     #[serde(default)]
     pub kill_volume: Option<KillVolumeDef>,
+    /// Keeps the particles at a height over the visible surface (v10, ADR-16077). Excludes
+    /// [`Self::depth_collision`]; a [`RenderMode::Ribbon`] emitter cannot use it.
+    #[serde(default)]
+    pub ground_follow: Option<GroundFollowDef>,
 }
 
 /// A kill volume (v7): placed in the instance frame like [`AttractorDef::position`] and scaled
@@ -610,6 +637,7 @@ impl Default for UpdateModule {
             wind_drag: 1.0,
             events: Vec::new(),
             kill_volume: None,
+            ground_follow: None,
         }
     }
 }
@@ -683,6 +711,25 @@ pub struct DepthCollisionDef {
     pub offset: f32,
 }
 
+/// Ground following (v10, ADR-16077): after each step's move the GPU finds the visible surface under the
+/// particle's own `(x, z)` in the depth buffer and sets the particle `height` meters above it, so
+/// a ring of dust climbs and drops with the terrain without a CPU ray per particle.
+///
+/// The surface is what the camera sees: a particle off screen or behind nearer geometry keeps the
+/// height it had, and so does one whose surface is more than `reach` meters above or below it (a
+/// wall, a cliff edge, the top of a vehicle). A particle on the surface loses its vertical
+/// velocity. Both distances are multiplied by the effect's spawn scale, as the particle sizes are.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroundFollowDef {
+    /// Largest height change one step takes, meters (`> 0`).
+    #[serde(default = "default_one")]
+    pub reach: f32,
+    /// Height of the particle's center over the surface, meters.
+    #[serde(default)]
+    pub height: f32,
+}
+
 // ---------------------------------------------------------------------------
 // Render stage
 // ---------------------------------------------------------------------------
@@ -742,6 +789,141 @@ pub struct RenderModule {
     /// (`missing_mesh` / `bad_mesh`). Only valid with [`RenderMode::Mesh`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<String>,
+    /// A host texture drawn in place of the procedural sprite (v10): a name registered with
+    /// [`crate::scene::VfxLibrary::add_texture`]. With a [`Self::flipbook`] the texture is a
+    /// `cols × rows` sheet (frames past one layer continue on the next layer of a texture array);
+    /// with [`Self::uv_rects`] each frame is an explicit rectangle. A [`RenderMode::Mesh`]
+    /// particle maps it through the mesh's UVs. `None` keeps the procedural sprite. A name with
+    /// nothing registered draws the procedural sprite and is reported (`missing_texture`).
+    /// Not valid on a [`RenderMode::Ribbon`] or a heat-haze card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<ParticleTextureDef>,
+    /// Explicit flipbook frames on [`Self::texture`] (v10), in play order: each rectangle is
+    /// `(u, v, w, h)` in the texture's `0..=1` UV space, `v` down from the top. When not empty
+    /// these replace the flipbook's `cols × rows` grid (the flipbook still sets the frame count,
+    /// playback and blending; without a flipbook the first rectangle is shown). At most
+    /// [`MAX_UV_RECTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uv_rects: Vec<UvRectDef>,
+    /// Particle material (v10): shades a textured sprite or mesh as an unlit or lit surface,
+    /// optionally with a normal map. `None` keeps the built-in shading ([`Self::lit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<ParticleMaterialDef>,
+    /// A particle-domain material graph that shades the billboard (v10, ADR-16099): a name
+    /// registered with [`crate::scene::VfxLibrary::add_particle_graph`]. The graph reads the
+    /// particle's UV, color, normalized age and flipbook frame and writes color, alpha and
+    /// emissive; it replaces the procedural sprite and the built-in shading. `None` keeps them.
+    /// A name with nothing registered draws nothing and is reported (`missing_graph`); a
+    /// registered graph draws nothing until its pipeline is built. Only valid on a
+    /// [`RenderMode::Billboard`] or [`RenderMode::Stretched`] emitter without a texture, a
+    /// particle material, heat haze or the `Premultiplied` blend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<String>,
+    /// Motion vectors of the [`Self::flipbook`] on [`Self::texture`] (v10, ADR-17557): between two
+    /// frames each one is sampled along its own motion before the cross-fade, so slow playback
+    /// moves the image instead of ghosting it. Needs a `texture` and a flipbook of two or more
+    /// frames with `blend_frames`, on a [`RenderMode::Billboard`] or [`RenderMode::Stretched`]
+    /// emitter. `None` keeps the plain cross-fade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_vectors: Option<MotionVectorsDef>,
+}
+
+/// The motion-vector texture of a flipbook (`.vfx.ron` v10, ADR-17557).
+///
+/// The texture has the flipbook's own layout (the same grid or `uv_rects`, the same layers) and
+/// holds linear data: red is the motion along the frame's width, green along its height (down the
+/// image), 128 is no motion, 255 and 1 are full scale. A texel says how far the image there moves
+/// in one frame step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionVectorsDef {
+    /// Name the texture was registered under ([`crate::scene::VfxLibrary::add_texture`]). A
+    /// missing one keeps the plain cross-fade and is reported (`missing_texture`).
+    pub texture: String,
+    /// Motion of a full-scale texel, as a fraction of the frame's width and height per frame
+    /// step, in `(0, 1]`: the scale the vectors were baked with.
+    pub strength: f32,
+}
+
+/// A host texture input of an emitter (`.vfx.ron` v10).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticleTextureDef {
+    /// Name the texture was registered under ([`crate::scene::VfxLibrary::add_texture`]).
+    pub name: String,
+    /// Texel filter.
+    #[serde(default)]
+    pub filter: TextureFilter,
+    /// What a UV outside `0..=1` of the frame samples (applied inside the frame, so a sheet cell
+    /// never reads its neighbour).
+    #[serde(default)]
+    pub address: TextureAddress,
+    /// Sample the texture's mip chain (`false`: always the full-resolution level).
+    #[serde(default = "default_true")]
+    pub mipmaps: bool,
+}
+
+/// Texel filter of a [`ParticleTextureDef`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TextureFilter {
+    /// Bilinear (trilinear with mipmaps).
+    #[default]
+    Linear,
+    /// Nearest texel (pixel art).
+    Nearest,
+}
+
+/// Address mode of a [`ParticleTextureDef`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TextureAddress {
+    /// Clamp to the frame's edge.
+    #[default]
+    Clamp,
+    /// Repeat the frame.
+    Repeat,
+    /// Repeat the frame, mirrored every other time.
+    Mirror,
+}
+
+/// One explicit flipbook frame (`.vfx.ron` v10): a rectangle in `0..=1` texture UV space, `v`
+/// measured down from the top of the image.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UvRectDef {
+    /// Left edge.
+    pub u: f32,
+    /// Top edge.
+    pub v: f32,
+    /// Width (`> 0`).
+    pub w: f32,
+    /// Height (`> 0`).
+    pub h: f32,
+}
+
+/// A particle material (`.vfx.ron` v10).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticleMaterialDef {
+    /// Lighting model.
+    #[serde(default)]
+    pub shading: ParticleShading,
+    /// A tangent-space normal map registered like [`ParticleTextureDef::name`], sampled at the
+    /// same frame and UV as the colour texture. Only read by [`ParticleShading::Lit`]; a missing
+    /// name shades with the flat normal and is reported (`missing_texture`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_map: Option<String>,
+}
+
+/// Lighting model of a [`ParticleMaterialDef`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ParticleShading {
+    /// Colour × texture × [`RenderModule::emissive`], no lighting.
+    #[default]
+    Unlit,
+    /// Lambert from the frame's sun over its ambient (or the sky when one is bound), on the
+    /// card's (or mesh's) normal bent by the normal map; [`RenderModule::emissive`] scales the
+    /// albedo.
+    Lit,
 }
 
 /// How a [`RenderMode::Ribbon`] emitter's particles become strips (v7).
@@ -829,6 +1011,11 @@ impl Default for RenderModule {
             heat_haze: 0.0,
             ribbon: RibbonDef::default(),
             mesh: None,
+            texture: None,
+            uv_rects: Vec::new(),
+            material: None,
+            graph: None,
+            motion_vectors: None,
         }
     }
 }
@@ -912,6 +1099,19 @@ pub enum BlendMode {
     Additive,
     /// Premultiplied-alpha over.
     Alpha,
+    /// Premultiplied art over (v10): the texture's colour is already multiplied by its alpha, so
+    /// texels with alpha 0 add light and texels with alpha 1 cover the backdrop. Drawn with the
+    /// alpha emitters. On the procedural sprite it draws like [`Self::Alpha`].
+    Premultiplied,
+}
+
+impl BlendMode {
+    /// `true` for the modes drawn with the sorted alpha emitters ([`Self::Alpha`] and
+    /// [`Self::Premultiplied`]); `false` for the unsorted additive ones.
+    #[must_use]
+    pub fn is_alpha_list(self) -> bool {
+        !matches!(self, Self::Additive)
+    }
 }
 
 /// Stretched-billboard tuning.
@@ -953,6 +1153,9 @@ pub struct ParticleLightDef {
 
 fn default_one() -> f32 {
     1.0
+}
+fn default_true() -> bool {
+    true
 }
 fn default_stretch_velocity() -> f32 {
     0.05
@@ -1185,6 +1388,19 @@ impl VfxSystemDef {
             if let Some(collision) = &e.update.depth_collision {
                 validate_finite(name, "depth_collision offset", collision.offset)?;
             }
+            if let Some(follow) = &e.update.ground_follow {
+                validate_finite(name, "ground_follow height", follow.height)?;
+                if !(follow.reach.is_finite() && follow.reach > 0.0) {
+                    return invalid(&format!(
+                        "emitter '{name}': ground_follow reach must be finite and > 0"
+                    ));
+                }
+                if e.update.depth_collision.is_some() {
+                    return invalid(&format!(
+                        "emitter '{name}': ground_follow and depth_collision exclude each other"
+                    ));
+                }
+            }
             validate_curve_keys(name, "size_over_life", &e.update.size_over_life)?;
             validate_curve_keys(name, "alpha_over_life", &e.update.alpha_over_life)?;
             validate_curve_keys(name, "rotation_over_life", &e.update.rotation_over_life)?;
@@ -1194,6 +1410,10 @@ impl VfxSystemDef {
                     validate_finite3(name, "box half_extents", *half_extents)?;
                 }
                 ShapeDef::Cone { length, .. } => validate_range("cone length", *length)?,
+                ShapeDef::Ring { radius } => {
+                    validate_range("ring radius", *radius)?;
+                    validate_non_negative(name, "ring radius", radius.min)?;
+                }
                 _ => {}
             }
             match &e.init.velocity.mode {
@@ -1317,7 +1537,9 @@ impl VfxSystemDef {
                 if flip.cols == 0 || flip.rows == 0 || flip.frames == 0 {
                     return invalid(&format!("emitter '{}': flipbook counts must be > 0", e.name));
                 }
-                if flip.frames > flip.cols.saturating_mul(flip.rows) {
+                // On a host texture, frames past one layer's grid continue on the next layer of
+                // the array (or come from `uv_rects`); the procedural atlas has one grid.
+                if e.render.texture.is_none() && flip.frames > flip.cols.saturating_mul(flip.rows) {
                     return invalid(&format!(
                         "emitter '{}': flipbook frames exceed cols * rows",
                         e.name
@@ -1325,6 +1547,7 @@ impl VfxSystemDef {
                 }
             }
             validate_v7(e)?;
+            validate_v10(e)?;
         }
         self.validate_events()
     }
@@ -1554,6 +1777,36 @@ fn migrate_v8_to_v9(def: &mut VfxSystemDef) -> Result<(), String> {
     Ok(())
 }
 
+/// v9 bodies already deserialise. v10 adds `render.texture`, `render.uv_rects`,
+/// `render.material`, `render.graph`, `render.motion_vectors` (none: the procedural sprite and the built-in shading), the
+/// `Premultiplied` blend mode, the `Ring` spawn shape and `update.ground_follow` (none), which old
+/// files do not use, so a v9 effect draws and simulates bit-identically (ADR-16083, ADR-16099,
+/// ADR-16077, ADR-17557). A file that says v9 but uses one of them is refused, as the v9 reader refused it.
+fn migrate_v9_to_v10(def: &mut VfxSystemDef) -> Result<(), String> {
+    for e in &def.emitters {
+        let r = &e.render;
+        if r.texture.is_some()
+            || !r.uv_rects.is_empty()
+            || r.material.is_some()
+            || r.graph.is_some()
+            || r.motion_vectors.is_some()
+            || r.blend == BlendMode::Premultiplied
+        {
+            return Err(format!(
+                "emitter '{}': render texture, uv_rects, material, graph, motion_vectors and the Premultiplied blend need version 10",
+                e.name
+            ));
+        }
+        if matches!(e.init.shape, ShapeDef::Ring { .. }) || e.update.ground_follow.is_some() {
+            return Err(format!(
+                "emitter '{}': the Ring spawn shape and update.ground_follow need version 10",
+                e.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// v5 bodies already deserialise. v6 adds `wind_response` (default 0: the wind does not touch the
 /// particles), `wind_drag` (ignored at response 0), `events` (none) and the `Event` spawn mode,
 /// which old files do not use, so a v5 effect simulates bit-identically.
@@ -1609,6 +1862,11 @@ fn builtin_migrations() -> &'static [VersionStep<VfxSystemDef>] {
             to: 9,
             migrate: migrate_v8_to_v9,
         },
+        VersionStep {
+            from: 9,
+            to: 10,
+            migrate: migrate_v9_to_v10,
+        },
     ]
 }
 
@@ -1635,6 +1893,7 @@ pub fn vfx_schema_fingerprint() -> String {
         regia_core::schema::serde_field_names::<VortexDef>(),
         regia_core::schema::serde_field_names::<AttractorDef>(),
         regia_core::schema::serde_field_names::<DepthCollisionDef>(),
+        regia_core::schema::serde_field_names::<GroundFollowDef>(),
         regia_core::schema::serde_field_names::<RenderModule>(),
         regia_core::schema::serde_field_names::<FlipbookDef>(),
         regia_core::schema::serde_field_names::<StretchDef>(),
@@ -1661,7 +1920,102 @@ pub fn vfx_schema_fingerprint() -> String {
         regia_core::schema::serde_variant_names::<SpriteId>(),
         regia_core::schema::serde_variant_names::<FlipbookMode>(),
         regia_core::schema::serde_variant_names::<BlendMode>(),
+        regia_core::schema::serde_field_names::<ParticleTextureDef>(),
+        regia_core::schema::serde_field_names::<UvRectDef>(),
+        regia_core::schema::serde_field_names::<ParticleMaterialDef>(),
+        regia_core::schema::serde_field_names::<MotionVectorsDef>(),
+        regia_core::schema::serde_variant_names::<TextureFilter>(),
+        regia_core::schema::serde_variant_names::<TextureAddress>(),
+        regia_core::schema::serde_variant_names::<ParticleShading>(),
     ])
+}
+
+/// The v10 rules of one emitter: the host texture, explicit UV rects and the particle material.
+fn validate_v10(e: &EmitterDef) -> Result<(), VfxFormatError> {
+    let invalid = |msg: String| Err(VfxFormatError::Invalid(format!("emitter '{}': {msg}", e.name)));
+    let r = &e.render;
+    if let Some(tex) = &r.texture {
+        if tex.name.is_empty() {
+            return invalid("render texture needs a name".into());
+        }
+        if r.mode == RenderMode::Ribbon {
+            return invalid("a Ribbon emitter cannot use a render texture".into());
+        }
+        if r.heat_haze > 0.0 {
+            return invalid("a heat-haze emitter cannot use a render texture".into());
+        }
+        if let Some(flip) = r.flipbook
+            && (flip.cols > MAX_ART_GRID || flip.rows > MAX_ART_GRID)
+        {
+            return invalid(format!(
+                "flipbook cols and rows on a texture must be <= {MAX_ART_GRID}"
+            ));
+        }
+    }
+    if !r.uv_rects.is_empty() {
+        if r.texture.is_none() {
+            return invalid("uv_rects need a render texture".into());
+        }
+        if r.uv_rects.len() > MAX_UV_RECTS {
+            return invalid(format!("at most {MAX_UV_RECTS} uv_rects"));
+        }
+        for rect in &r.uv_rects {
+            let finite = rect.u.is_finite() && rect.v.is_finite() && rect.w.is_finite() && rect.h.is_finite();
+            if !finite || rect.w <= 0.0 || rect.h <= 0.0 {
+                return invalid("uv_rects must be finite with w and h > 0".into());
+            }
+        }
+    }
+    if let Some(material) = &r.material {
+        if r.mode == RenderMode::Ribbon {
+            return invalid("a Ribbon emitter cannot use a particle material".into());
+        }
+        if r.texture.is_none() && r.mode != RenderMode::Mesh {
+            return invalid("a particle material needs a render texture or mode Mesh".into());
+        }
+        if material.normal_map.as_deref() == Some("") {
+            return invalid("material normal_map must not be empty (omit it for the flat normal)".into());
+        }
+    }
+    if let Some(motion) = &r.motion_vectors {
+        if motion.texture.is_empty() {
+            return invalid("motion_vectors need a texture name".into());
+        }
+        if !matches!(r.mode, RenderMode::Billboard | RenderMode::Stretched) {
+            return invalid("motion_vectors blend Billboard and Stretched emitters only".into());
+        }
+        if r.texture.is_none() {
+            return invalid("motion_vectors need a render texture".into());
+        }
+        if !r.flipbook.is_some_and(|f| f.blend_frames && f.frames > 1) {
+            return invalid("motion_vectors need a flipbook of 2 or more frames with blend_frames".into());
+        }
+        if !(motion.strength > 0.0 && motion.strength <= 1.0) {
+            return invalid("motion_vectors strength must be above 0 and at most 1".into());
+        }
+    }
+    if let Some(graph) = &r.graph {
+        if graph.is_empty() {
+            return invalid("render graph needs a name".into());
+        }
+        if !matches!(r.mode, RenderMode::Billboard | RenderMode::Stretched) {
+            return invalid("a render graph draws Billboard and Stretched emitters only".into());
+        }
+        if r.texture.is_some() || r.material.is_some() {
+            return invalid(
+                "a render graph replaces the texture and the particle material; set one or the other".into(),
+            );
+        }
+        if r.heat_haze > 0.0 {
+            return invalid("a heat-haze emitter cannot use a render graph".into());
+        }
+        if r.blend == BlendMode::Premultiplied {
+            return invalid(
+                "a render graph blends Additive or Alpha (its output is already premultiplied)".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The v7 rules of one emitter: mesh shapes, the kill volume and ribbons.
@@ -1733,6 +2087,9 @@ fn validate_v7(e: &EmitterDef) -> Result<(), VfxFormatError> {
         }
         if e.update.curl.is_some() || e.update.depth_collision.is_some() {
             return invalid("a Ribbon emitter cannot use curl noise or depth collision".into());
+        }
+        if e.update.ground_follow.is_some() {
+            return invalid("a Ribbon emitter cannot use ground_follow".into());
         }
         if e.render.heat_haze > 0.0 || e.render.light.is_some() {
             return invalid("a Ribbon emitter cannot have heat haze or a light".into());
@@ -2034,7 +2391,7 @@ mod tests {
         assert_eq!(update.wind_response, 0.0);
         assert!(update.events.is_empty());
         assert!(!def.has_events());
-        assert_eq!(vfx_migration_sources(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(vfx_migration_sources(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]

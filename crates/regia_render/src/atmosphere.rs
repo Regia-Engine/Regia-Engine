@@ -42,6 +42,13 @@ const AERIAL_H: u32 = 16;
 const AERIAL_SLICES: u32 = 16;
 /// Aerial LUT covers this many kilometres of view distance.
 const AERIAL_RANGE_KM: f32 = 32.0;
+/// March steps of one ray, per table.
+const TRANSMITTANCE_STEPS: u32 = 40;
+const MULTI_STEPS: u32 = 20;
+const SKY_STEPS: u32 = 18;
+const AERIAL_STEPS: u32 = 12;
+/// Directions one multiple-scattering texel integrates.
+const MULTI_DIRS: u32 = 32;
 
 /// Local solar time and the map's latitude (`specs/26` § 4, atmosphere row).
 ///
@@ -200,8 +207,24 @@ impl LutImage {
         }
     }
 
-    fn put(&mut self, x: u32, y: u32, value: [f32; 4]) {
-        self.texels[(y * self.width + x) as usize] = value;
+    /// Texel row `y`, to fill in place.
+    fn row_mut(&mut self, y: u32) -> &mut [[f32; 4]] {
+        let width = self.width as usize;
+        let start = y as usize * width;
+        &mut self.texels[start..start + width]
+    }
+
+    /// Writes `a + (b − a) · t` per texel. The three images have the same size, and a bilinear
+    /// sample of the result equals the lerp of the two images' samples (both are linear).
+    fn write_lerp(&mut self, a: &Self, b: &Self, t: f32) {
+        for ((out, a), b) in self.texels.iter_mut().zip(&a.texels).zip(&b.texels) {
+            *out = lerp4(*a, *b, t);
+        }
+    }
+
+    /// Copies `from`'s texels into this image of the same size.
+    fn copy_texels(&mut self, from: &Self) {
+        self.texels.clone_from(&from.texels);
     }
 
     /// Bilinear sample. `u` and `v` are wrapped on X and clamped on Y.
@@ -521,29 +544,22 @@ pub fn build_atmosphere_luts_from(
 ) -> AtmosphereLuts {
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::ATMOSPHERE_LUTS);
     let params = base.params;
-    let sun = normalize(sun_direction);
-    let sky_view = build_sky_view(
-        &base.transmittance,
-        &base.multi_scatter,
-        sun,
-        camera_height_m,
-        params,
-    );
-    let (aerial, aerial_sun) = build_aerial(
-        &base.transmittance,
-        &base.multi_scatter,
-        sun,
-        camera_height_m,
-        params,
-    );
+    let inputs = SunInputs::new(base, sun_direction, camera_height_m);
+    let mut images = SunImages::new();
+    for y in 0..SKY_H {
+        images.fill_sky_view_row(&inputs, y);
+    }
+    for y in 0..AERIAL_H {
+        images.fill_aerial_row(&inputs, y);
+    }
     AtmosphereLuts {
         transmittance: base.transmittance.clone(),
         multi_scatter: base.multi_scatter.clone(),
-        sky_view,
-        aerial,
-        aerial_sun,
+        sky_view: images.sky_view,
+        aerial: images.aerial,
+        aerial_sun: images.aerial_sun,
         aerial_slices: AERIAL_SLICES,
-        sun_direction: sun,
+        sun_direction: inputs.sun,
         camera_height_m,
         params,
     }
@@ -1051,127 +1067,305 @@ fn sun_transmittance(luts: &AtmosphereLuts, camera_height_m: f32, sun_dir: [f32;
 fn build_transmittance(p: &AtmosphereParameters) -> LutImage {
     let mut image = LutImage::new(TRANSMITTANCE_W, TRANSMITTANCE_H);
     for y in 0..TRANSMITTANCE_H {
-        for x in 0..TRANSMITTANCE_W {
-            // Texel centres at the range ends (`LutImage::sample_clamped`).
-            let (r, mu) = r_mu_from_transmittance_uv(
-                p,
-                x as f32 / (TRANSMITTANCE_W - 1) as f32,
-                y as f32 / (TRANSMITTANCE_H - 1) as f32,
-            );
-            let t = if ray_hits_planet(p, r, mu) {
-                [0.0; 3]
-            } else {
-                let od = optical_depth(p, r, mu, 40);
-                [
-                    soft_math::exp(-od[0]),
-                    soft_math::exp(-od[1]),
-                    soft_math::exp(-od[2]),
-                ]
-            };
-            image.put(x, y, [t[0], t[1], t[2], 1.0]);
-        }
+        fill_transmittance_row(p, y, image.row_mut(y));
     }
     image
+}
+
+/// Row `y` of the transmittance table.
+fn fill_transmittance_row(p: &AtmosphereParameters, y: u32, row: &mut [[f32; 4]]) {
+    for (x, texel) in row.iter_mut().enumerate() {
+        // Texel centres at the range ends (`LutImage::sample_clamped`).
+        let (r, mu) = r_mu_from_transmittance_uv(
+            p,
+            x as f32 / (TRANSMITTANCE_W - 1) as f32,
+            y as f32 / (TRANSMITTANCE_H - 1) as f32,
+        );
+        let t = if ray_hits_planet(p, r, mu) {
+            [0.0; 3]
+        } else {
+            let od = optical_depth(p, r, mu, TRANSMITTANCE_STEPS);
+            [
+                soft_math::exp(-od[0]),
+                soft_math::exp(-od[1]),
+                soft_math::exp(-od[2]),
+            ]
+        };
+        *texel = [t[0], t[1], t[2], 1.0];
+    }
 }
 
 fn build_multi_scatter(transmittance: &LutImage, params: AtmosphereParameters) -> LutImage {
     let mut image = LutImage::new(MULTI_W, MULTI_H);
-    let dirs = 32u32;
     for y in 0..MULTI_H {
-        for x in 0..MULTI_W {
-            // Texel centres at the range ends (`multi_uv`, `LutImage::sample_clamped`). The ground
-            // row sits `MIN_CAMERA_HEIGHT_M` up: exactly on the sphere, a downward ray's ground hit
-            // at t = 0 is not counted and the march ran the planet's chord at surface density.
-            let r = params.bottom_radius_km
-                + ((params.top_radius_km - params.bottom_radius_km) * y as f32 / (MULTI_H - 1) as f32)
-                    .max(MIN_CAMERA_HEIGHT_M / 1000.0);
-            let mu_sun = 2.0 * x as f32 / (MULTI_W - 1) as f32 - 1.0;
-            let mut psi = [0.0; 3];
-            let mut factor = [0.0; 3];
-            for i in 0..dirs {
-                let dir = fibonacci(i, dirs);
-                let (l2, f) = second_order(r, dir, mu_sun, transmittance, params, 20);
-                psi = add3(psi, l2);
-                factor = add3(factor, f);
-            }
-            let inv = 1.0 / dirs as f32;
-            psi = mul3(psi, inv);
-            factor = mul3(factor, inv);
-            let mut ms = [0.0; 3];
-            for c in 0..3 {
-                let denom = (1.0 - factor[c].clamp(0.0, 0.85)).max(0.15);
-                ms[c] = (psi[c] / denom).max(0.0);
-            }
-            image.put(x, y, [ms[0], ms[1], ms[2], 1.0]);
-        }
+        fill_multi_scatter_row(transmittance, params, y, image.row_mut(y));
     }
     image
 }
 
-fn build_sky_view(
+/// Row `y` of the multiple-scattering table, over a complete transmittance table.
+fn fill_multi_scatter_row(
     transmittance: &LutImage,
-    multi: &LutImage,
+    params: AtmosphereParameters,
+    y: u32,
+    row: &mut [[f32; 4]],
+) {
+    for (x, texel) in row.iter_mut().enumerate() {
+        // Texel centres at the range ends (`multi_uv`, `LutImage::sample_clamped`). The ground
+        // row sits `MIN_CAMERA_HEIGHT_M` up: exactly on the sphere, a downward ray's ground hit
+        // at t = 0 is not counted and the march ran the planet's chord at surface density.
+        let r = params.bottom_radius_km
+            + ((params.top_radius_km - params.bottom_radius_km) * y as f32 / (MULTI_H - 1) as f32)
+                .max(MIN_CAMERA_HEIGHT_M / 1000.0);
+        let mu_sun = 2.0 * x as f32 / (MULTI_W - 1) as f32 - 1.0;
+        let mut psi = [0.0; 3];
+        let mut factor = [0.0; 3];
+        for i in 0..MULTI_DIRS {
+            let dir = fibonacci(i, MULTI_DIRS);
+            let (l2, f) = second_order(r, dir, mu_sun, transmittance, params, MULTI_STEPS);
+            psi = add3(psi, l2);
+            factor = add3(factor, f);
+        }
+        let inv = 1.0 / MULTI_DIRS as f32;
+        psi = mul3(psi, inv);
+        factor = mul3(factor, inv);
+        let mut ms = [0.0; 3];
+        for c in 0..3 {
+            let denom = (1.0 - factor[c].clamp(0.0, 0.85)).max(0.15);
+            ms[c] = (psi[c] / denom).max(0.0);
+        }
+        *texel = [ms[0], ms[1], ms[2], 1.0];
+    }
+}
+
+/// What the sky-view and aerial rows are integrated from.
+#[derive(Clone, Copy)]
+pub(crate) struct SunInputs<'a> {
+    base: &'a AtmosphereBase,
+    /// Unit vector toward the sun.
     sun: [f32; 3],
     camera_height_m: f32,
-    params: AtmosphereParameters,
-) -> LutImage {
-    let mut image = LutImage::new(SKY_W, SKY_H);
-    for y in 0..SKY_H {
-        for x in 0..SKY_W {
+}
+
+impl<'a> SunInputs<'a> {
+    /// Normalizes `sun_direction` here, so rows built one at a time and a whole build integrate
+    /// toward exactly the same sun.
+    pub(crate) fn new(base: &'a AtmosphereBase, sun_direction: [f32; 3], camera_height_m: f32) -> Self {
+        Self {
+            base,
+            sun: normalize(sun_direction),
+            camera_height_m,
+        }
+    }
+
+    /// Row `y` of the sky-view table.
+    fn fill_sky_view_row(&self, y: u32, row: &mut [[f32; 4]]) {
+        let params = self.base.params;
+        for (x, texel) in row.iter_mut().enumerate() {
             let u = (x as f32 + 0.5) / SKY_W as f32;
             let v = (y as f32 + 0.5) / SKY_H as f32;
-            let view = view_from_sky_uv(u, v, sun);
+            let view = view_from_sky_uv(u, v, self.sun);
             // RGB is the air in front of whatever the ray meets. Alpha is the
             // transmittance to the planet, and 0 when the ray leaves the atmosphere
             // instead: the visible sky adds `alpha * ground_radiance` at sample time.
             let (rgb, transmit) = march_segment(
                 view,
-                sun,
-                camera_height_m,
+                self.sun,
+                self.camera_height_m,
                 f32::MAX,
-                transmittance,
-                multi,
+                &self.base.transmittance,
+                &self.base.multi_scatter,
                 params,
-                18,
+                SKY_STEPS,
             );
-            let alpha = if ray_hits_ground(&params, camera_height_m, view) {
+            let alpha = if ray_hits_ground(&params, self.camera_height_m, view) {
                 transmit.clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            image.put(x, y, [rgb[0], rgb[1], rgb[2], alpha]);
+            *texel = [rgb[0], rgb[1], rgb[2], alpha];
         }
     }
-    image
+
+    /// Row `y` of the aerial table (every slice's row `y`, the slices lie along X) and, in the
+    /// same layout, the sun's single-scattering share of it ([`AtmosphereLuts::aerial_sun`]).
+    fn fill_aerial_row(&self, y: u32, row: &mut [[f32; 4]], sun_row: &mut [[f32; 4]]) {
+        for (i, (texel, sun_texel)) in row.iter_mut().zip(sun_row).enumerate() {
+            let (slice, x) = (i as u32 / AERIAL_W, i as u32 % AERIAL_W);
+            let dist_km = AERIAL_RANGE_KM * (slice as f32 + 1.0) / AERIAL_SLICES as f32;
+            let u = (x as f32 + 0.5) / AERIAL_W as f32;
+            let v = (y as f32 + 0.5) / AERIAL_H as f32;
+            let view = view_from_sky_uv(u, v, self.sun);
+            let (rgb, single, t) = march_aerial(
+                view,
+                self.sun,
+                self.camera_height_m,
+                dist_km,
+                &self.base.transmittance,
+                &self.base.multi_scatter,
+                self.base.params,
+            );
+            *texel = [rgb[0], rgb[1], rgb[2], t];
+            *sun_texel = [single[0], single[1], single[2], 1.0];
+        }
+    }
 }
 
-/// The aerial table and, in the same layout, the sun's single-scattering share of it
-/// ([`AtmosphereLuts::aerial_sun`]).
-fn build_aerial(
-    transmittance: &LutImage,
-    multi: &LutImage,
-    sun: [f32; 3],
-    camera_height_m: f32,
-    params: AtmosphereParameters,
-) -> (LutImage, LutImage) {
-    let width = AERIAL_W * AERIAL_SLICES;
-    let mut image = LutImage::new(width, AERIAL_H);
-    let mut sun_image = LutImage::new(width, AERIAL_H);
-    for slice in 0..AERIAL_SLICES {
-        let dist_km = AERIAL_RANGE_KM * (slice as f32 + 1.0) / AERIAL_SLICES as f32;
-        for y in 0..AERIAL_H {
-            for x in 0..AERIAL_W {
-                let u = (x as f32 + 0.5) / AERIAL_W as f32;
-                let v = (y as f32 + 0.5) / AERIAL_H as f32;
-                let view = view_from_sky_uv(u, v, sun);
-                let (rgb, single, t) =
-                    march_aerial(view, sun, camera_height_m, dist_km, transmittance, multi, params);
-                image.put(slice * AERIAL_W + x, y, [rgb[0], rgb[1], rgb[2], t]);
-                sun_image.put(slice * AERIAL_W + x, y, [single[0], single[1], single[2], 1.0]);
-            }
+/// The three tables that depend on the sun and the camera height: the images one set of an
+/// amortised sky update owns ([`crate::sky_amortised`]).
+#[derive(Clone, Debug)]
+pub(crate) struct SunImages {
+    sky_view: LutImage,
+    aerial: LutImage,
+    aerial_sun: LutImage,
+}
+
+impl SunImages {
+    pub(crate) fn new() -> Self {
+        let _mem = regia_core::memory::enter_owner(&crate::heap_owners::ATMOSPHERE_LUTS);
+        Self {
+            sky_view: LutImage::new(SKY_W, SKY_H),
+            aerial: LutImage::new(AERIAL_W * AERIAL_SLICES, AERIAL_H),
+            aerial_sun: LutImage::new(AERIAL_W * AERIAL_SLICES, AERIAL_H),
         }
     }
-    (image, sun_image)
+
+    /// The sun tables of `luts`, copied.
+    pub(crate) fn of(luts: &AtmosphereLuts) -> Self {
+        let _mem = regia_core::memory::enter_owner(&crate::heap_owners::ATMOSPHERE_LUTS);
+        Self {
+            sky_view: luts.sky_view.clone(),
+            aerial: luts.aerial.clone(),
+            aerial_sun: luts.aerial_sun.clone(),
+        }
+    }
+
+    /// Fills row `y` of the sky-view table.
+    pub(crate) fn fill_sky_view_row(&mut self, inputs: &SunInputs<'_>, y: u32) {
+        inputs.fill_sky_view_row(y, self.sky_view.row_mut(y));
+    }
+
+    /// Fills row `y` of the aerial tables.
+    pub(crate) fn fill_aerial_row(&mut self, inputs: &SunInputs<'_>, y: u32) {
+        inputs.fill_aerial_row(y, self.aerial.row_mut(y), self.aerial_sun.row_mut(y));
+    }
+}
+
+/// Rows and march steps per row of each table, in the order they are built: transmittance,
+/// multiple scattering, sky view, aerial perspective.
+pub(crate) const TABLE_ROWS: [(u32, u64); 4] = [
+    (TRANSMITTANCE_H, (TRANSMITTANCE_W * TRANSMITTANCE_STEPS) as u64),
+    (MULTI_H, (MULTI_W * MULTI_DIRS * MULTI_STEPS) as u64),
+    (SKY_H, (SKY_W * SKY_STEPS) as u64),
+    (AERIAL_H, (AERIAL_W * AERIAL_SLICES * AERIAL_STEPS) as u64),
+];
+
+impl AtmosphereBase {
+    /// The base tables of `params` with every row still to fill, transmittance first
+    /// ([`Self::fill_transmittance_row`], then [`Self::fill_multi_scatter_row`]).
+    pub(crate) fn unfilled(params: &AtmosphereParameters) -> Self {
+        let _mem = regia_core::memory::enter_owner(&crate::heap_owners::ATMOSPHERE_LUTS);
+        Self {
+            params: *params,
+            transmittance: LutImage::new(TRANSMITTANCE_W, TRANSMITTANCE_H),
+            multi_scatter: LutImage::new(MULTI_W, MULTI_H),
+        }
+    }
+
+    /// Fills row `y` of the transmittance table.
+    pub(crate) fn fill_transmittance_row(&mut self, y: u32) {
+        fill_transmittance_row(&self.params, y, self.transmittance.row_mut(y));
+    }
+
+    /// Fills row `y` of the multiple-scattering table. Every transmittance row is filled.
+    pub(crate) fn fill_multi_scatter_row(&mut self, y: u32) {
+        fill_multi_scatter_row(&self.transmittance, self.params, y, self.multi_scatter.row_mut(y));
+    }
+}
+
+impl AtmosphereLuts {
+    /// Writes the blend of two sets of tables, `t` from `a` to `b`, in place. The sun direction
+    /// is left to the caller. The planet tables are skipped when both sets share one base and
+    /// these tables already hold it (`same_base`).
+    pub(crate) fn write_blend(
+        &mut self,
+        (base_a, a, height_a): (&AtmosphereBase, &SunImages, f32),
+        (base_b, b, height_b): (&AtmosphereBase, &SunImages, f32),
+        t: f32,
+        same_base: bool,
+    ) {
+        if !same_base {
+            self.transmittance
+                .write_lerp(&base_a.transmittance, &base_b.transmittance, t);
+            self.multi_scatter
+                .write_lerp(&base_a.multi_scatter, &base_b.multi_scatter, t);
+            self.params = base_a.params.zip(&base_b.params, |a, b| a + (b - a) * t);
+        }
+        self.sky_view.write_lerp(&a.sky_view, &b.sky_view, t);
+        self.aerial.write_lerp(&a.aerial, &b.aerial, t);
+        self.aerial_sun.write_lerp(&a.aerial_sun, &b.aerial_sun, t);
+        self.camera_height_m = height_a + (height_b - height_a) * t;
+    }
+
+    /// Copies one set of tables exactly. The sun direction is left to the caller.
+    pub(crate) fn write_set(&mut self, base: &AtmosphereBase, images: &SunImages, height_m: f32) {
+        self.transmittance.copy_texels(&base.transmittance);
+        self.multi_scatter.copy_texels(&base.multi_scatter);
+        self.params = base.params;
+        self.sky_view.copy_texels(&images.sky_view);
+        self.aerial.copy_texels(&images.aerial);
+        self.aerial_sun.copy_texels(&images.aerial_sun);
+        self.camera_height_m = height_m;
+    }
+
+    /// Tables over a set, copied, for a unit vector toward the sun.
+    pub(crate) fn from_set(
+        base: &AtmosphereBase,
+        images: &SunImages,
+        sun_direction: [f32; 3],
+        camera_height_m: f32,
+    ) -> Self {
+        let _mem = regia_core::memory::enter_owner(&crate::heap_owners::ATMOSPHERE_LUTS);
+        Self {
+            transmittance: base.transmittance.clone(),
+            multi_scatter: base.multi_scatter.clone(),
+            sky_view: images.sky_view.clone(),
+            aerial: images.aerial.clone(),
+            aerial_sun: images.aerial_sun.clone(),
+            aerial_slices: AERIAL_SLICES,
+            sun_direction,
+            camera_height_m,
+            params: base.params,
+        }
+    }
+}
+
+impl AtmosphereParameters {
+    /// Combines two parameter sets field by field.
+    pub(crate) fn zip(&self, other: &Self, mut f: impl FnMut(f32, f32) -> f32) -> Self {
+        let mut three = |a: [f32; 3], b: [f32; 3]| [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])];
+        let rayleigh_scattering = three(self.rayleigh_scattering, other.rayleigh_scattering);
+        let mie_scattering = three(self.mie_scattering, other.mie_scattering);
+        let mie_extinction = three(self.mie_extinction, other.mie_extinction);
+        let mie_g = three(self.mie_g, other.mie_g);
+        let ozone_absorption = three(self.ozone_absorption, other.ozone_absorption);
+        let ground_albedo = three(self.ground_albedo, other.ground_albedo);
+        Self {
+            sun_illuminance: f(self.sun_illuminance, other.sun_illuminance),
+            sun_angular_radius: f(self.sun_angular_radius, other.sun_angular_radius),
+            bottom_radius_km: f(self.bottom_radius_km, other.bottom_radius_km),
+            top_radius_km: f(self.top_radius_km, other.top_radius_km),
+            rayleigh_scattering,
+            rayleigh_scale_height_km: f(self.rayleigh_scale_height_km, other.rayleigh_scale_height_km),
+            mie_scattering,
+            mie_extinction,
+            mie_scale_height_km: f(self.mie_scale_height_km, other.mie_scale_height_km),
+            mie_g,
+            ozone_absorption,
+            ground_albedo,
+            day_star_radiance: f(self.day_star_radiance, other.day_star_radiance),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1214,7 +1408,7 @@ fn march_aerial(
         transmittance,
         multi,
         params,
-        12,
+        AERIAL_STEPS,
     )
 }
 

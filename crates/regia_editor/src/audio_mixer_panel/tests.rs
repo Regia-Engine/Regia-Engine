@@ -1301,3 +1301,48 @@ fn a_capture_opens_a_strip_and_puts_the_users_strip_back() {
         Some("World")
     );
 }
+
+/// Every Play session starts with a fresh mixer, so each gets the dock's unsaved layout.
+#[test]
+fn a_second_play_session_gets_the_edited_layout_too() {
+    let mut world = World::new();
+    world.insert_resource(UndoStack::new());
+    let add = ChainOp::Add {
+        kind: "low_pass".into(),
+        index: None,
+    };
+    assert!(edit_chain(&mut world, "Music", &add).expect("add"));
+    for session in 1..=2 {
+        let mut play = world_with_audio();
+        let mut panel = take_panel(&mut world);
+        pump_world(&mut panel, &mut play, Source::Play);
+        world.insert_resource(panel);
+        let layout = play.resource::<Audio>().bus_layout().clone();
+        let music = layout.buses.iter().find(|b| b.name == "Music").expect("music");
+        assert!(
+            music.effects.iter().any(|e| e.kind() == "low_pass"),
+            "session {session}: {:?}",
+            music.effects
+        );
+        pump(&mut world, None);
+    }
+}
+
+#[test]
+fn a_layout_another_user_locked_is_not_overwritten() {
+    let root = regia_test_utils::unique_temp_dir("audio-mixer-locked");
+    let mut world = world_with_audio();
+    world.insert_resource(crate::agent_ext::EditorProject {
+        root: Some(root.clone()),
+    });
+    let rel = crate::creators::AUDIO_CONFIG_PATH;
+    let locks = [(rel.to_string(), "someone".to_string())];
+    crate::atomic_write::set_locked_by_others(&root, locks.into());
+    let result = save_layout(&mut world);
+    crate::atomic_write::set_locked_by_others(&root, Default::default());
+    let e = result.expect_err("locked");
+    assert_eq!(e.code, "audio_mixer_io_failed");
+    assert!(e.message.contains("locked_by_other"), "{}", e.message);
+    assert!(!root.join(rel).exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

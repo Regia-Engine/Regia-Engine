@@ -97,7 +97,7 @@ impl SignArgv {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = regia_core::program::command_at(&self.program);
         cmd.args(self.args.iter());
         cmd
     }
@@ -705,24 +705,16 @@ impl Drop for SignedTemp {
     }
 }
 
+/// Puts the signed file in place of `exe` with one rename, which replaces the old file on every host. There is no
+/// moment without an executable, and after an error `exe` is still the unsigned one.
 fn replace_with_signed(signed: &Path, exe: &Path) -> Result<(), SignError> {
-    let backup = PathBuf::from(format!("{}.unsigned", path_arg(exe)));
-    if fs::rename(exe, &backup).is_err() {
+    if let Err(err) = fs::rename(signed, exe) {
         let _ = fs::remove_file(signed);
         return Err(SignError::new(
             CODE_SIGN_FAILED,
-            "cannot move the unsigned executable aside",
+            format!("cannot replace the executable with the signed file: {err}"),
         ));
     }
-    if fs::rename(signed, exe).is_err() {
-        let _ = fs::rename(&backup, exe);
-        let _ = fs::remove_file(signed);
-        return Err(SignError::new(
-            CODE_SIGN_FAILED,
-            "cannot replace the executable with the signed file",
-        ));
-    }
-    let _ = fs::remove_file(&backup);
     Ok(())
 }
 
@@ -789,7 +781,7 @@ fn identity_from(
 
 fn export_cert_pem(material: &SignMaterial, pass: &PasswordFile) -> Option<PathBuf> {
     let pem = PathBuf::from(format!("{}.pem", path_arg(&pass.path)));
-    let ok = Command::new("openssl")
+    let ok = regia_core::program::command("openssl")
         .args([
             "pkcs12",
             "-in",
@@ -810,7 +802,7 @@ fn export_cert_pem(material: &SignMaterial, pass: &PasswordFile) -> Option<PathB
 
 fn openssl_identity(material: &SignMaterial, pass: &PasswordFile) -> Option<SignerIdentity> {
     let pem = export_cert_pem(material, pass)?;
-    let out = Command::new("openssl")
+    let out = regia_core::program::command("openssl")
         .args(["x509", "-in"])
         .arg(&pem)
         .args(["-noout", "-subject", "-fingerprint", "-sha1"])
@@ -831,13 +823,15 @@ fn openssl_identity(material: &SignMaterial, pass: &PasswordFile) -> Option<Sign
 
 fn powershell_identity(material: &SignMaterial) -> Option<SignerIdentity> {
     let script = "$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $env:REGIA_SIGN_CERT_PATH, $env:REGIA_SIGN_CERT_PASSWORD\r\nWrite-Output ('SUBJECT=' + $cert.Subject)\r\nWrite-Output ('THUMBPRINT=' + $cert.Thumbprint)\r\n";
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("REGIA_SIGN_CERT_PATH", &material.cert_path)
-        .env("REGIA_SIGN_CERT_PASSWORD", &material.password)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let out = Command::new(regia_core::program::system_program(
+        "WindowsPowerShell/v1.0/powershell.exe",
+    ))
+    .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    .env("REGIA_SIGN_CERT_PATH", &material.cert_path)
+    .env("REGIA_SIGN_CERT_PASSWORD", &material.password)
+    .stdin(Stdio::null())
+    .output()
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1006,6 +1000,25 @@ mod tests {
             !text.contains(CERT),
             "certificate path leaked into printed command: {text}"
         );
+    }
+
+    /// The signed file replaces the executable in one rename. The executable never has another name in
+    /// between, so a process killed at any point leaves either the unsigned or the signed file there.
+    #[test]
+    fn the_signed_file_replaces_the_executable_without_a_side_name() {
+        let dir = regia_test_utils::unique_temp_dir("windows-sign-replace");
+        let exe = dir.join("Game.exe");
+        let signed = dir.join("Game.exe.signed");
+        // The old side name is taken by a folder, so a swap that still moved the executable there fails.
+        fs::create_dir_all(dir.join("Game.exe.unsigned/taken")).expect("side name");
+        fs::write(&exe, b"unsigned").expect("exe");
+        assert!(replace_with_signed(&signed, &exe).is_err(), "no signed file");
+        assert_eq!(fs::read(&exe).expect("still there"), b"unsigned");
+        fs::write(&signed, b"signed").expect("signed");
+        replace_with_signed(&signed, &exe).unwrap_or_else(|err| panic!("{err:?}"));
+        assert_eq!(fs::read(&exe).expect("replaced"), b"signed");
+        assert!(!signed.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Exact argv for both signers. The printed form names the environment variables and never

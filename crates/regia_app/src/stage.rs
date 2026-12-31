@@ -55,8 +55,9 @@
 //! ```
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use regia_core::clock::Instant;
 use regia_ecs::prelude::*;
 
 use crate::{App, Last};

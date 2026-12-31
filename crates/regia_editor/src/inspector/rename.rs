@@ -61,16 +61,26 @@ pub fn field_id(world: &World, entity: Entity, window: bool) -> egui::Id {
     }
 }
 
-/// Whether the pointer is over `ui`'s whole area (and no layer above it) or the keyboard focus is on
-/// a widget inside it. The whole area, not what is drawn so far: the field is drawn first.
-fn ui_has_focus(ui: &egui::Ui) -> bool {
+/// The widget that currently has keyboard focus, when egui still has its response.
+fn focused_response(ui: &egui::Ui) -> Option<egui::Response> {
+    ui.memory(|memory| memory.focused())
+        .and_then(|id| ui.ctx().read_response(id))
+}
+
+/// Whether this inspector should take F2. Keyboard focus inside its layer and clip wins. Otherwise
+/// the pointer over the whole area takes it, unless the keyboard focus is in another layer.
+fn claims_rename_keys(ui: &egui::Ui) -> bool {
     let clip = ui.clip_rect();
     let layer = ui.layer_id();
-    ui.rect_contains_pointer(ui.max_rect())
-        || ui
-            .memory(|m| m.focused())
-            .and_then(|id| ui.ctx().read_response(id))
-            .is_some_and(|r| r.layer_id == layer && clip.contains(r.rect.center()))
+    let focused = focused_response(ui);
+    let in_this = focused
+        .as_ref()
+        .is_some_and(|response| response.layer_id == layer && clip.contains(response.rect.center()));
+    if in_this {
+        return true;
+    }
+    let in_other = focused.is_some_and(|response| response.layer_id != layer);
+    ui.rect_contains_pointer(ui.max_rect()) && !in_other
 }
 
 /// Puts the keyboard focus in field `id` with its whole text (`chars` characters) selected.
@@ -85,8 +95,8 @@ fn focus_and_select(ui: &egui::Ui, id: egui::Id, chars: usize) {
 }
 
 /// Consumes the temporary draft while holding the UI-data lock.
-fn take_draft(ui: &egui::Ui, draft_id: egui::Id) -> Option<Draft> {
-    ui.data_mut(|data| {
+fn take_draft(ctx: &egui::Context, draft_id: egui::Id) -> Option<Draft> {
+    ctx.data_mut(|data| {
         let draft = data.get_temp::<Draft>(draft_id);
         data.remove::<Draft>(draft_id);
         draft
@@ -94,16 +104,16 @@ fn take_draft(ui: &egui::Ui, draft_id: egui::Id) -> Option<Draft> {
 }
 
 /// Finishes one consumed draft without moving its target to the current selection.
-fn finish_draft(ui: &egui::Ui, world: &mut World, id: egui::Id, draft: &Draft, escape: bool) {
+fn finish_draft(ctx: &egui::Context, world: &mut World, id: egui::Id, draft: &Draft, escape: bool) {
     let refusal_id = id.with(("refusal", draft.entity.to_bits()));
     if escape {
-        ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
+        ctx.data_mut(|d| d.remove::<Refusal>(refusal_id));
         return;
     }
     match rename_checked(world, draft.entity, &draft.text) {
-        Ok(_) => ui.data_mut(|d| d.remove::<Refusal>(refusal_id)),
+        Ok(_) => ctx.data_mut(|d| d.remove::<Refusal>(refusal_id)),
         Err((code, message)) => {
-            ui.data_mut(|d| d.insert_temp(refusal_id, Refusal(code, message)));
+            ctx.data_mut(|d| d.insert_temp(refusal_id, Refusal(code, message)));
         }
     }
 }
@@ -118,7 +128,7 @@ fn finish_pending_at(ui: &egui::Ui, world: &mut World, id: egui::Id, target: Opt
     };
     ui.data_mut(|d| d.remove::<Draft>(draft_id));
     finish_draft(
-        ui,
+        ui.ctx(),
         world,
         id,
         &draft,
@@ -135,8 +145,10 @@ pub(super) fn finish_pending(ui: &egui::Ui, world: &mut World, target: Option<En
     finish_pending_at(ui, world, id, target);
 }
 
-/// Draws the name row of `entity` (nothing for an entity without a level `Name`). `window`: a
-/// pinned Inspector window (no F2; F2 belongs to the panel).
+/// Draws the name row of `entity` (nothing for an entity without a level `Name`). `window` is a
+/// pinned Inspector window: it takes F2 only while that window holds the pointer or the keyboard
+/// focus. The docked field also takes a pending [`InspectorRenameFocus`], because that request is
+/// posted for the panel a command just opened, which may not be under the pointer yet.
 pub fn name_field(ui: &mut egui::Ui, world: &mut World, entity: Entity, window: bool) {
     let id = field_id(world, entity, window);
     finish_pending_at(ui, world, id, Some(entity));
@@ -146,9 +158,10 @@ pub fn name_field(ui: &mut egui::Ui, world: &mut World, entity: Entity, window: 
     crate::agent_parity::action_note(&crate::agent_parity::INSPECTOR_RENAME);
     let draft_id = id.with("draft");
     let refusal_id = id.with(("refusal", entity.to_bits()));
-    if !window {
+    let claims = claims_rename_keys(ui);
+    if !window || claims {
         let requested = world.remove_resource::<InspectorRenameFocus>().is_some();
-        let f2 = ui_has_focus(ui)
+        let f2 = claims
             && !ui.memory(|m| m.has_focus(id))
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2));
         if requested || f2 {
@@ -164,7 +177,7 @@ pub fn name_field(ui: &mut egui::Ui, world: &mut World, entity: Entity, window: 
         .horizontal(|ui| {
             ui.label(tr!("ed-inspector-name", "Name"));
             ui.add(
-                egui::TextEdit::singleline(&mut text)
+                crate::controls::floor_singleline(ui, &mut text)
                     .id(id)
                     .desired_width(f32::INFINITY),
             )
@@ -187,11 +200,20 @@ pub fn name_field(ui: &mut egui::Ui, world: &mut World, entity: Entity, window: 
                 },
             );
         });
+        if text != current {
+            // The field keeps the focus and goes on from the new name.
+            let ctx = ui.ctx().clone();
+            crate::command::pending_text::note(world, id, move |world| {
+                if let Some(draft) = take_draft(&ctx, draft_id) {
+                    finish_draft(&ctx, world, id, &draft, false);
+                }
+            });
+        }
     } else if response.lost_focus()
-        && let Some(mut draft) = take_draft(ui, draft_id)
+        && let Some(mut draft) = take_draft(ui.ctx(), draft_id)
     {
         draft.text = text;
-        finish_draft(ui, world, id, &draft, escape);
+        finish_draft(ui.ctx(), world, id, &draft, escape);
     }
     if let Some(Refusal(code, message)) = ui.data(|d| d.get_temp::<Refusal>(refusal_id)) {
         let tokens = crate::theme::ui_tokens(ui.ctx());

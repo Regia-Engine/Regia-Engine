@@ -3,9 +3,10 @@
 //! Two-level A*: regions per 40 m cluster for the long haul, then a cell search inside the corridor
 //! of clusters the coarse route crosses.
 //!
-//! Every search finishes inside the call that starts it (no search state carries across ticks), and
-//! its work is bounded: the corridor caps the cell search, and a cap on expansions falls back to the
-//! coarse route. Ties break on `(f, h, index)` so two peers pop the same node.
+//! [`plan`] finishes inside the call that starts it. Its work is bounded: the corridor caps the cell
+//! search, and a cap on expansions falls back to the coarse route. [`SearchJob`] is the resumable
+//! cell search: it stops after a budget of expansions and continues on the next call with the same
+//! cell path as one unbudgeted run. Ties break on `(f, h, index)` so two peers pop the same node.
 //!
 //! With a [`TunnelLayer`] the graph has a second layer: tunnel nodes joined to surface cells at the
 //! portals, a tunnel meter costing a share (`tunnel_pct`) of an open one, and a fixed
@@ -119,12 +120,12 @@ pub struct Plan {
 /// Search buffers. Not part of the game state: a clone starts empty.
 #[derive(Debug, Default)]
 pub struct Scratch {
-    g: Vec<u32>,
+    g: Vec<u64>,
     parent: Vec<u32>,
     seen: Vec<u32>,
     closed: Vec<u32>,
     stamp_id: u32,
-    cg: Vec<u32>,
+    cg: Vec<u64>,
     cparent: Vec<u32>,
     cseen: Vec<u32>,
     cclosed: Vec<u32>,
@@ -265,8 +266,10 @@ pub fn plan_layered(
     goal_tunnel: Option<u32>,
     tunnel_pct: u32,
 ) -> Option<Plan> {
+    let closed = layer.map(TunnelLayer::closed_nodes);
     let args = PlanArgs {
         layer,
+        closed: closed.as_deref().map_or(&[], Vec::as_slice),
         profile,
         from,
         from_tunnel,
@@ -280,6 +283,7 @@ pub fn plan_layered(
 /// One plan request's inputs (see [`plan_layered`]).
 pub(crate) struct PlanArgs<'a> {
     pub(crate) layer: Option<&'a TunnelLayer>,
+    pub(crate) closed: &'a [u32],
     pub(crate) profile: Profile,
     pub(crate) from: [f32; 2],
     pub(crate) from_tunnel: Option<u32>,
@@ -311,6 +315,7 @@ pub(crate) fn plan_core(
 ) -> Option<(Plan, bool)> {
     let PlanArgs {
         layer,
+        closed,
         profile,
         from,
         from_tunnel,
@@ -346,6 +351,7 @@ pub(crate) fn plan_core(
         profile,
         pi: grid.settings().profile_index(profile),
         layer,
+        closed,
         n,
         m: m as u32,
         r: (clusters * mr) as u32,
@@ -469,6 +475,7 @@ struct Graph<'a> {
     /// The profile's index into the grid's per-profile tables.
     pi: usize,
     layer: Option<&'a TunnelLayer>,
+    closed: &'a [u32],
     n: u32,
     /// Tunnel node count.
     m: u32,
@@ -487,6 +494,12 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
+    /// Test the same sorted closure snapshot throughout the route search.
+    #[inline]
+    fn is_closed(&self, node: u32) -> bool {
+        self.closed.binary_search(&node).is_ok()
+    }
+
     /// Cluster and local region of a region node.
     #[inline]
     fn split(&self, node: u32) -> (usize, usize) {
@@ -579,9 +592,16 @@ impl Graph<'_> {
                     / (2 * COST_FLAT);
                 out.push((next, step));
             }
+            // A directed link is not a border step. Emit it only when the host added links, so an
+            // empty list leaves this neighbor list unchanged.
+            if !grid.directed_links().is_empty() {
+                for (dest, step) in link_region_hops(grid, profile, self.pi, node) {
+                    out.push((dest, step));
+                }
+            }
             if let Some(layer) = self.layer {
                 for (t, cell) in &layer.portals {
-                    if layer.is_closed(*t) {
+                    if self.is_closed(*t) {
                         continue;
                     }
                     if grid.passable(profile, *cell) && node_of(grid, self.pi, *cell) == node {
@@ -596,11 +616,11 @@ impl Graph<'_> {
             && let Some(layer) = self.layer
         {
             let t = node - self.r;
-            if layer.is_closed(t) {
+            if self.is_closed(t) {
                 return;
             }
             for (u, c) in &layer.adj[t as usize] {
-                if layer.is_closed(*u) {
+                if self.is_closed(*u) {
                     continue;
                 }
                 out.push((self.r + u, self.tunnel_cost(*c)));
@@ -612,6 +632,54 @@ impl Graph<'_> {
             }
         }
     }
+}
+
+/// Coarse hops for directed links that leave `node`: destination region and the cheapest link
+/// cost, in ascending region id. A link inside one region is omitted; the cell search takes it.
+fn link_region_hops(grid: &NavGrid, profile: Profile, pi: usize, node: u32) -> Vec<(u32, u32)> {
+    let mut hops: Vec<(u32, u32)> = Vec::new();
+    for link in grid.directed_links() {
+        let Some(src) = region_node(grid, profile, pi, link.from) else {
+            continue;
+        };
+        if src != node {
+            continue;
+        }
+        let Some(dest) = region_node(grid, profile, pi, link.to) else {
+            continue;
+        };
+        if dest == node {
+            continue;
+        }
+        let step = link.cost.max(1);
+        if let Some(slot) = hops.iter_mut().find(|(id, _)| *id == dest) {
+            if step < slot.1 {
+                slot.1 = step;
+            }
+        } else {
+            hops.push((dest, step));
+        }
+    }
+    hops.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    hops
+}
+
+/// Region node of a passable cell, or `None` when the cell is blocked or its label is not a region.
+fn region_node(grid: &NavGrid, profile: Profile, pi: usize, cell: u32) -> Option<u32> {
+    if !grid.passable(profile, cell) {
+        return None;
+    }
+    let labels = grid.labels_ref(pi);
+    let raw = labels.raw(cell as usize);
+    if raw == labels.blocked() {
+        return None;
+    }
+    let cluster = grid.cluster_of(cell);
+    let regions = grid.regions.get(pi)?.get(cluster)?.reps.len();
+    if raw as usize >= regions {
+        return None;
+    }
+    Some((cluster * grid.max_regions() + raw as usize) as u32)
 }
 
 /// Region node of a cell: `cluster * max_regions + raw label` (a blocked cell's raw label is
@@ -711,7 +779,7 @@ pub(crate) fn border_pair(
 /// `c = max(1, (COST_FLAT * pct + 50) / 100)` (terrain is never below `COST_FLAT`), so a diagonal
 /// step costs at least `14 * c / COST_FLAT`. `None` when that equals the flat 14, so grids without
 /// cheap areas keep every plan bit.
-fn area_diag(grid: &NavGrid) -> Option<u32> {
+pub(crate) fn area_diag(grid: &NavGrid) -> Option<u32> {
     let pct = u32::from(grid.settings().min_area_pct());
     let c = ((COST_FLAT * pct + 50) / 100).max(1);
     let diag = 14 * c / COST_FLAT;
@@ -734,12 +802,12 @@ fn coarse(
         let p = g.coarse_pos(node);
         g.scale_h(octile_m(cell_m, p[0], p[1], goal_pos[0], goal_pos[1]))
     };
-    let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<(u64, u32, u32)>> = BinaryHeap::new();
     let h0 = h_of(start);
     scratch.cg[start as usize] = 0;
     scratch.cseen[start as usize] = stamp_id;
     scratch.cparent[start as usize] = start;
-    heap.push(Reverse((h0, h0, start)));
+    heap.push(Reverse((u64::from(h0), h0, start)));
     let mut best = (h0, start);
     let mut spent = 0u32;
     let mut nbrs: Vec<u32> = Vec::with_capacity(16);
@@ -765,7 +833,7 @@ fn coarse(
             if scratch.cclosed[next as usize] == stamp_id {
                 continue;
             }
-            let ng = gc + step;
+            let ng = gc + u64::from(step);
             if scratch.cseen[next as usize] == stamp_id && scratch.cg[next as usize] <= ng {
                 continue;
             }
@@ -773,7 +841,7 @@ fn coarse(
             scratch.cg[next as usize] = ng;
             scratch.cparent[next as usize] = node;
             let nh = if next == goal { 0 } else { h_of(next) };
-            heap.push(Reverse((ng + nh, nh, next)));
+            heap.push(Reverse((ng + u64::from(nh), nh, next)));
         }
     }
     let mut path = vec![best.1];
@@ -827,33 +895,52 @@ fn mark_corridor(
     let stamp_id = scratch.next_corridor();
     let (cs, cz_n) = (g.grid.clusters_x as i32, g.grid.clusters_z as i32);
     let d = dilate as i32;
-    let mut mark = |c: usize| {
-        let (cx, cz) = ((c % cs as usize) as i32, (c / cs as usize) as i32);
-        for dz in -d..=d {
-            for dx in -d..=d {
-                let (x, z) = (cx + dx, cz + dz);
-                if x >= 0 && z >= 0 && x < cs && z < cz_n {
-                    scratch.corridor[(z * cs + x) as usize] = stamp_id;
-                }
-            }
-        }
-    };
     for id in [start, goal] {
         if id < g.n {
-            mark(g.grid.cluster_of(id));
+            paint_corridor(scratch, cs, cz_n, d, stamp_id, g.grid.cluster_of(id));
         }
     }
     for node in nodes {
         if *node < g.r {
-            mark(g.split(*node).0);
+            paint_corridor(scratch, cs, cz_n, d, stamp_id, g.split(*node).0);
         } else {
             let idx = *node - g.r;
             if let Some(cell) = g.layer.and_then(|l| l.portal_cell(idx)) {
-                mark(g.grid.cluster_of(cell));
+                paint_corridor(scratch, cs, cz_n, d, stamp_id, g.grid.cluster_of(cell));
+            }
+        }
+    }
+    // A directed link can land outside the coarse corridor. Mark those clusters only when the
+    // host has added links, so an empty list leaves the corridor stamp unchanged.
+    if !g.grid.directed_links().is_empty() {
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for link in g.grid.directed_links() {
+                let src = scratch.corridor[g.grid.cluster_of(link.from)];
+                let dest = g.grid.cluster_of(link.to);
+                let dest_stamp = scratch.corridor[dest];
+                if src == stamp_id && dest_stamp != stamp_id {
+                    paint_corridor(scratch, cs, cz_n, d, stamp_id, dest);
+                    grew = true;
+                }
             }
         }
     }
     stamp_id
+}
+
+/// Stamp `cluster` and the `dilate` ring around it.
+fn paint_corridor(scratch: &mut Scratch, cs: i32, cz_n: i32, dilate: i32, stamp_id: u32, cluster: usize) {
+    let (cx, cz) = ((cluster % cs as usize) as i32, (cluster / cs as usize) as i32);
+    for dz in -dilate..=dilate {
+        for dx in -dilate..=dilate {
+            let (x, z) = (cx + dx, cz + dz);
+            if x >= 0 && z >= 0 && x < cs && z < cz_n {
+                scratch.corridor[(z * cs + x) as usize] = stamp_id;
+            }
+        }
+    }
 }
 
 /// A* over cells (inside the corridor) and tunnel nodes. Returns the node path and expansions.
@@ -869,14 +956,13 @@ fn fine(
     let profile = g.profile;
     let stamp_id = scratch.next_gen();
     let (w, h) = (grid.width() as i32, grid.height() as i32);
-    let stride = w;
     let goal_pos = g.pos(goal);
-    let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<(u64, u32, u32)>> = BinaryHeap::new();
     let h0 = g.h(start, goal, goal_pos);
     scratch.g[start as usize] = 0;
     scratch.seen[start as usize] = stamp_id;
     scratch.parent[start as usize] = start;
-    heap.push(Reverse((h0, h0, start)));
+    heap.push(Reverse((u64::from(h0), h0, start)));
     let mut spent = 0u32;
     let mut steps: Vec<(u32, u32)> = Vec::with_capacity(12);
     while let Some(Reverse((_, _, cell))) = heap.pop() {
@@ -912,15 +998,15 @@ fn fine(
                     if nx < 0 || nz < 0 || nx >= w || nz >= h {
                         continue;
                     }
-                    let next = (nz * stride + nx) as u32;
+                    let next = grid.index(nx as usize, nz as usize);
                     if !allowed(next) || !grid.can_step(profile, cell, dx, dz) {
                         continue;
                     }
                     let diagonal = dx != 0 && dz != 0;
                     if diagonal {
                         // No corner cutting: both side cells and both side steps must be open.
-                        let a = (z * stride + nx) as u32;
-                        let b = (nz * stride + x) as u32;
+                        let a = grid.index(nx as usize, z as usize);
+                        let b = grid.index(x as usize, nz as usize);
                         if !allowed(a)
                             || !allowed(b)
                             || !grid.can_step(profile, cell, dx, 0)
@@ -932,9 +1018,18 @@ fn fine(
                     let base = if diagonal { 14 } else { 10 };
                     steps.push((next, base * grid.cost(profile, next) / COST_FLAT));
                 }
+                if !grid.directed_links().is_empty() {
+                    for link in grid.links_from(cell) {
+                        // A link is not a grid step: no corner cut, and the landing cell only has
+                        // to be passable. The corridor mark above opens the landing cluster.
+                        if grid.passable(profile, link.to) {
+                            steps.push((link.to, link.cost));
+                        }
+                    }
+                }
                 if let Some(layer) = g.layer {
                     for t in layer.portals_at(cell) {
-                        if !layer.is_closed(t) {
+                        if !g.is_closed(t) {
                             steps.push((g.n + t, g.portal_cost(cell, t)));
                         }
                     }
@@ -943,11 +1038,11 @@ fn fine(
                 && let Some(layer) = g.layer
             {
                 let t = cell - g.n;
-                if layer.is_closed(t) {
+                if g.is_closed(t) {
                     continue;
                 }
                 for (u, c) in &layer.adj[t as usize] {
-                    if layer.is_closed(*u) {
+                    if g.is_closed(*u) {
                         continue;
                     }
                     steps.push((g.n + u, g.tunnel_cost(*c)));
@@ -963,7 +1058,7 @@ fn fine(
             if scratch.closed[next as usize] == stamp_id {
                 continue;
             }
-            let ng = gc + step;
+            let ng = gc + u64::from(step);
             if scratch.seen[next as usize] == stamp_id && scratch.g[next as usize] <= ng {
                 continue;
             }
@@ -971,7 +1066,7 @@ fn fine(
             scratch.g[next as usize] = ng;
             scratch.parent[next as usize] = cell;
             let nh = g.h(next, goal, goal_pos);
-            heap.push(Reverse((ng + nh, nh, next)));
+            heap.push(Reverse((ng + u64::from(nh), nh, next)));
         }
     }
     (None, spent)
@@ -1065,5 +1160,8 @@ fn smooth(
     (out, layers)
 }
 
+mod budget;
+pub use budget::{SearchJob, SearchSnapshot, SearchStatus, SnapshotError};
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

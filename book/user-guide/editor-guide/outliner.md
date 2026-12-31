@@ -30,6 +30,7 @@ focus; a user shortcut for `outliner.delete`, `outliner.duplicate` or `outliner.
 | Undo, redo | Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y | `editor.undo`, `editor.redo` |
 | Paste next to an entity | Right-click ▸ **Paste as sibling**, or Edit ▸ **Paste as sibling** | `editor.paste` with `sibling_of` ([Outliner tree](../../agents/outliner.md)) |
 | Swap entities for the copied ones | Right-click ▸ **Paste replacing**, or Edit ▸ **Paste replacing selection**; each copy keeps the replaced entity's parent and transform | `editor.paste` with `replace` |
+| Give entities the look, physics or other settings of one entity | Select the source, Edit ▸ **Copy attributes**; select the targets, Edit ▸ **Paste attributes** and choose the categories | `editor.copy_attributes`, `editor.paste_attributes` ([Command safety](../../agents/command-safety.md)) |
 | Copy a reference for a script or agent | Right-click ▸ **Copy reference (guid)** or **Copy reference (path)**; an entity field's **Paste reference** button in the [Inspector](inspector.md) then sets it | `editor.entity_reference_copy`, `editor.entity_reference_paste` |
 
 The row's ▾ / ▸ button folds a subtree. With the selection made here, the

@@ -354,7 +354,8 @@ fn heightmap_size(path: &Path, format: HeightmapFormat) -> Result<(u32, u32), Te
     }
     match format {
         HeightmapFormat::Png => {
-            let file = std::fs::File::open(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            let file =
+                regia_agent::confined_fs::open(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             let decoder = png::Decoder::new(std::io::BufReader::new(file));
             let reader = decoder
                 .read_info()
@@ -589,7 +590,8 @@ pub fn build_sources(plan: &TerrainCreatePlan) -> Result<TerrainSources, Terrain
             samples: vec![flat_sample(plan.height_range); (plan.size as usize) * (plan.size as usize)],
         },
         Some((path, format)) => {
-            let bytes = std::fs::read(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            let bytes =
+                regia_agent::confined_fs::read(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             let hf = match format {
                 HeightmapFormat::Png => crate::terrain_panel::decode_png16(&bytes),
                 HeightmapFormat::R16(endian) => {
@@ -733,7 +735,8 @@ pub fn run_create(
         let io = |p: &Path, e: std::io::Error| failed(format!("{}: {e}", p.display()));
         std::fs::create_dir_all(&staged).map_err(|e| io(&staged, e))?;
         let layer_path = staged.join(plan.layer_file_name());
-        std::fs::write(&layer_path, sources.layers_ron.as_bytes()).map_err(|e| io(&layer_path, e))?;
+        regia_agent::confined_fs::write(&layer_path, sources.layers_ron.as_bytes())
+            .map_err(|e| io(&layer_path, e))?;
         let map_id = AssetId::new_random();
         let mut sidecar =
             regia_asset::MetaSidecar::new(regia_asset_pipeline::terrain_cook::TERRAIN_IMPORTER, map_id);
@@ -743,20 +746,20 @@ pub fn run_create(
         }
         let meta = sidecar.to_ron_string().map_err(|e| failed(e.to_string()))?;
         let meta_path = regia_asset::meta_path_for(&layer_path);
-        std::fs::write(&meta_path, meta.as_bytes()).map_err(|e| io(&meta_path, e))?;
+        regia_agent::confined_fs::write(&meta_path, meta.as_bytes()).map_err(|e| io(&meta_path, e))?;
         for (name, bytes) in [
             ("heightfield.png", &sources.heightfield_png),
             ("heightfield.json", &sources.heightfield_json),
         ] {
             let path = staged.join(name);
-            std::fs::write(&path, bytes).map_err(|e| io(&path, e))?;
+            regia_agent::confined_fs::write(&path, bytes).map_err(|e| io(&path, e))?;
         }
         for (src, rel) in &plan.detail {
             let dst = staged.join(rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
             }
-            std::fs::copy(src, &dst).map_err(|e| io(src, e))?;
+            regia_agent::confined_fs::copy(src, &dst).map_err(|e| io(src, e))?;
         }
         Ok((layer_path, map_id))
     };
@@ -824,7 +827,7 @@ pub fn run_create(
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        std::fs::rename(&staged, &target).map_err(|e| format!("{}: {e}", target.display()))
+        regia_agent::confined_fs::rename(&staged, &target).map_err(|e| format!("{}: {e}", target.display()))
     };
     if let Err(message) = commit() {
         remove_cooked(&plan.cache_dir, &cooked_ids);
@@ -855,7 +858,9 @@ pub fn run_create(
         files,
         cooked: cooked_ids
             .iter()
-            .filter(|id| plan.cache_dir.join(regia_asset::cooked_file_name(**id)).is_file())
+            .filter(|id| {
+                regia_asset::cook_set::is_file(&plan.cache_dir.join(regia_asset::cooked_file_name(**id)))
+            })
             .count(),
         warnings,
         block: plan.block.clone(),
@@ -885,6 +890,10 @@ fn set_block(world: &mut World, block: Option<LevelTerrain>) {
 }
 
 impl EditorCommand for TerrainCreateCommand {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         set_block(world, self.after.clone());
     }
@@ -1056,7 +1065,7 @@ fn finish(world: &mut World, job: &TerrainCreateJob, outcome: Result<CreateOutco
                 before,
                 after: Some(files.block.clone()),
             };
-            command.apply(world);
+            command.apply_or_unwind(world);
             world
                 .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
                 .push(Box::new(command));
@@ -1315,10 +1324,10 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label(tr!("ed-terrain-create-name", "Name"));
-                    ui.text_edit_singleline(&mut dialog.name);
+                    ui.add(crate::controls::floor_text_line(ui, &mut dialog.name));
                     ui.end_row();
                     ui.label(tr!("ed-terrain-create-folder", "Folder"));
-                    ui.text_edit_singleline(&mut dialog.folder);
+                    ui.add(crate::controls::floor_text_line(ui, &mut dialog.folder));
                     ui.end_row();
                     ui.label(tr!("ed-terrain-create-size", "Size"));
                     ui.add_enabled_ui(!dialog.from_heightmap, |ui| {
@@ -1365,7 +1374,7 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
                     });
                     ui.end_row();
                     ui.label(tr!("ed-terrain-create-layers", "Layers"));
-                    ui.text_edit_singleline(&mut dialog.layers);
+                    ui.add(crate::controls::floor_text_line(ui, &mut dialog.layers));
                     ui.end_row();
                 });
             ui.checkbox(&mut dialog.cell_centered, tr!("ed-terrain-create-samples-at-cell-centers", "Samples at cell centers"))
@@ -1376,7 +1385,7 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
             if dialog.from_heightmap {
                 ui.horizontal(|ui| {
                     ui.label(tr!("ed-terrain-create-heightmap", "Heightmap"));
-                    ui.text_edit_singleline(&mut dialog.heightmap);
+                    ui.add(crate::controls::floor_text_line(ui, &mut dialog.heightmap));
                 });
                 ui.checkbox(
                     &mut dialog.big_endian,

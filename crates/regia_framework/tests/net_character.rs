@@ -18,7 +18,7 @@ use regia_core::math::{Quat, Vec2, Vec3};
 use regia_framework::character::{
     Character, CharacterCollisionQuery, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState,
     CharacterSteppedExternally, CollisionQuery, MoveResult, MovementMode, RootMotionApply, RootMotionDriven,
-    RotationMode, SampledRootMotion, is_anchored, step_character, use_rapier_character_controller,
+    RotationMode, SampledRootMotion, is_anchored, step_character, use_physics_character_controller,
 };
 use regia_framework::net_character::{
     CharacterCommand, CharacterNetInput, NetCharacter, NetCharacterBase, NetCharacterPlugin, NetMontagePlay,
@@ -1186,7 +1186,7 @@ fn rapier_app() -> App {
         .add_plugins(MinimalPlugins)
         .add_plugins(regia_physics::PhysicsPlugin)
         .add_plugins(CharacterPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     app.world_mut().spawn((
         Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
         RigidBody::static_body(),
@@ -1289,7 +1289,7 @@ fn rapier_reports_the_ground_entity() {
             CharacterSteppedExternally,
         ))
         .id();
-    let query = regia_framework::character::RapierCharacterQuery;
+    let query = regia_framework::character::PhysicsCharacterQuery;
     let mut last = MoveResult::default();
     for _ in 0..10 {
         app.update();
@@ -1369,7 +1369,7 @@ fn a_rapier_rider_keeps_its_place_on_a_proxy_base() {
         })
         .add_plugins(CharacterPlugin)
         .add_plugins(NetCharacterPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     let raft = app
         .world_mut()
         .spawn((
@@ -1445,7 +1445,7 @@ fn a_rapier_rider_at_a_railing_keeps_its_place_on_a_moving_proxy_base() {
         })
         .add_plugins(CharacterPlugin)
         .add_plugins(NetCharacterPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     let raft = app
         .world_mut()
         .spawn((
@@ -1587,7 +1587,7 @@ fn net_app(mode: NetMode, peer: Option<PeerId>) -> App {
         .add_plugins(NetPlugin { mode })
         .add_plugins(CharacterPlugin)
         .add_plugins(NetCharacterPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     register_replicated::<Hull>(app.world_mut(), ReplicateOptions::default());
     app.world_mut().spawn((
         Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),

@@ -33,6 +33,13 @@ pub struct ResolvedKillVolume {
 }
 
 impl ResolvedKillVolume {
+    /// Moves the volume by `-shift` (the floating-origin step of spec 78 § 12.2).
+    pub(crate) fn shift_origin(&mut self, shift: Vec3) {
+        for (axis, amount) in self.volume.iter_mut().zip(shift.to_array()) {
+            *axis -= amount;
+        }
+    }
+
     /// The mode code (`KILL_*`).
     #[must_use]
     pub fn mode(&self) -> u32 {

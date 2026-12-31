@@ -169,6 +169,63 @@ fn edit_layers_load(b: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(e)
 }
 
+/// The terrain of the water-carves fixture: a 16 x 16 ramp.
+fn water_carves_map() -> Result<regia_terrain::TerrainMap, String> {
+    let heights = (0..256u32).map(|i| (i % 16) as f32 * 0.5).collect();
+    regia_terrain::TerrainMap::from_heights(16, 16, heights, 16.0, 100.0, 0.0).map_err(e)
+}
+
+/// The water-carves fixture: two carves that share samples, the upper one over the lower one's bed.
+fn water_carves_fixture() -> Vec<u8> {
+    use regia_terrain::{WaterCarve, WaterCarveBlend, WaterCarveSample, WaterCarves};
+    let Ok(map) = water_carves_map() else {
+        return Vec::new();
+    };
+    let mut ground = map.heights().to_vec();
+    let mut carves = WaterCarves::default();
+    for (owner, blend, cols, target) in [
+        (1u128, WaterCarveBlend::Lower, 3..9u32, 0.5f32),
+        (2, WaterCarveBlend::Set, 6..12, 0.25),
+    ] {
+        let rect = regia_terrain::DirtyRect {
+            col_start: cols.start,
+            col_end: cols.end,
+            row_start: 4,
+            row_end: 7,
+        };
+        let samples = (4..7u32).flat_map(|row| cols.clone().map(move |col| row * 16 + col));
+        let samples = samples
+            .map(|index| {
+                let base = ground[index as usize];
+                let written = blend.apply(base, target, 0.5);
+                ground[index as usize] = written;
+                WaterCarveSample {
+                    index,
+                    base,
+                    written,
+                    target,
+                    weight: 0.5,
+                }
+            })
+            .collect();
+        carves.carves.push(std::sync::Arc::new(WaterCarve {
+            owner,
+            source: [owner as u8; 32],
+            blend,
+            rect,
+            samples,
+        }));
+    }
+    carves.to_bytes(&map).unwrap_or_default()
+}
+
+fn water_carves_load(b: &[u8]) -> Result<Vec<u8>, String> {
+    let map = water_carves_map()?;
+    regia_terrain::WaterCarves::from_bytes(b, &map)
+        .and_then(|carves| carves.to_bytes(&map))
+        .map_err(e)
+}
+
 /// A current terrain index with every optional entry: exact heights, holes and a photoreal
 /// material (ADR-8024), a count mapping (ADR-8471), and since version 3 a Z spacing other than X
 /// and a valid-data mask with the center sample missing (ADR-8871), over a 3×3 R16 grid.
@@ -295,6 +352,26 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             || CELL_CENTERED_LEVEL_SEED.into(),
             terrain_layout_load,
         ),
+        // The `ron` argument of `terrain.load_grass_set`: the size cap, the parser, every rule and
+        // the bake limits.
+        text(
+            "terrain.load_grass_set",
+            None,
+            regia_terrain::GRASS_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/grass-ron.ron").into(),
+            |s| {
+                crate::terrain_grass::parse_grass_set(s, Some(8))
+                    .map_err(|errors| {
+                        errors
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })
+                    .and_then(|set| set.to_ron().map_err(|e| e.to_string()))
+            },
+        ),
         FuzzTarget {
             name: "terrain.edit_layers",
             format: Some("terrain-editlayers"),
@@ -303,6 +380,16 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             input: FuzzInput::Bytes {
                 fixture: edit_layers_fixture,
                 load: edit_layers_load,
+            },
+        },
+        FuzzTarget {
+            name: "terrain.water_carves",
+            format: Some("terrain-watercarves"),
+            format_version: regia_terrain::WATER_CARVES_FORMAT_VERSION,
+            round_trip: true,
+            input: FuzzInput::Bytes {
+                fixture: water_carves_fixture,
+                load: water_carves_load,
             },
         },
         FuzzTarget {

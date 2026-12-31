@@ -57,7 +57,11 @@ in model space, including parent and node transforms, so a downstream model view
 overlay. Mixed models retain their visible-only bounds and counts: hulls do not expand them.
 The node filter still does not apply to collision hulls. An unnamed node uses `node_<index>` for
 filtering and remains visible geometry. With default options, hull-only files still fail; with
-either option, a scene with no retained triangles fails (ADR-14743).
+either option, a scene with no retained triangles fails (ADR-14743). The asset viewer
+(`asset_viewer::load_asset`, `editor.view_asset`), `editor.model_preview` and `editor.model_pick`
+open glTF/GLB assets with `keep_collision_nodes: true`, so hull-only files frame, preview and pick
+their hulls without requiring a render mesh while mixed models still frame, render and pick visible
+parts only.
 
 ## `editor.capture_viewport { debug_view: "wireframe" }`
 

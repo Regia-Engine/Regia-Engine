@@ -107,7 +107,16 @@ play.expect { "assertions": [ { "condition": { "entity": 4294967301, "component"
               "path": "hp", "op": "eq", "value": 73.5 } } ] }
 ```
 
-On every platform the engine autosaves to the `"Auto"` slot once when the app enters `Suspended` (the Lifecycle edge, not every frame of the suspension). `Resumed` arms the next edge.
+On every platform the engine autosaves to the `"Auto"` slot once when the app enters `Suspended` (the Lifecycle edge, not every frame of the suspension). `Resumed` arms the next edge. A clean exit suspends the app first, so it autosaves too; `ExitMode::Fast` does not.
+
+The autosave writes only while a level is played, so a menu, an empty or a half loaded world never replaces the player's save (ADR-17810). What is loaded decides, in this order:
+
+1. A `Replace` level that waits for its data, or a first level that still loads: no write.
+2. The game has a `GameFlow`: it writes in `Playing` and `Paused`, not in `Boot`, `MainMenu` or `Loading`.
+3. No `GameFlow`, but a `LevelManager` (`ScenePlugin`): it writes when a level is current.
+4. Neither: it always writes.
+
+A region that streams in beside the current level does not stop it. Each skipped autosave logs `no autosave: <reason>`. A game that builds its world in code, with no level and no `GameFlow`, inserts `AutosaveWhen::Always` (`regia_framework::save_game`) to write on every suspend and clean exit.
 
 ## Driving `samples/third_person` (M20)
 

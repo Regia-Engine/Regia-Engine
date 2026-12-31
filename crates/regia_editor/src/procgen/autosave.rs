@@ -9,7 +9,7 @@ use regia_procgen::ProcGraph;
 use regia_procgen::graph::ProcGraphVariant;
 
 use super::doc::{self, ProcGraphDoc};
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "procgen";
@@ -29,6 +29,25 @@ fn save_target(doc: &ProcGraphDoc) -> Option<(String, String)> {
         Some(v) => (v.path.clone(), v.variant.to_ron()),
         None => (path, doc.graph.to_ron()),
     })
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    world
+        .get_resource::<ProcGraphDoc>()
+        .and_then(save_target)
+        .map(|(file, _)| OpenDoc {
+            key: DocKey::new(KIND, Some(Path::new(&file))),
+            session: None,
+        })
+        .into_iter()
+        .collect()
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {

@@ -1,6 +1,6 @@
-// A vehicle sound (`docs/formats/vehicle-audio.md`, ADR-3271): generated placeholder sounds only.
+// A vehicle sound (`docs/formats/vehicle-audio.md`, ADR-3271, ADR-17355): generated placeholder sounds only.
 (
-    format_version: 1,
+    format_version: 2,
     name: "fuzz car",
     engine: (
         on_load: [
@@ -27,4 +27,13 @@
     wind: Some((sound: "placeholder:wind", gain_curve: [(0.0, -100.0), (40.0, -14.0)])),
     smoothing: (rpm_secs: 0.03, load_secs: 0.08, gain_secs: 0.05, tire_secs: 0.06),
     emitters: (engine: (0.0, 0.3, -1.4), exhaust: (0.4, -0.25, 2.1)),
+    boost: (spool_up_secs: 0.5, spool_down_secs: 0.2, from_rpm: 1400.0, full_rpm: 3200.0),
+    turbo: Some((sound: "placeholder:turbo", gain_curve: [(0.0, -100.0), (0.2, -38.0), (1.0, -14.0)], pitch_curve: [(0.0, 0.5), (1.0, 1.5)], slot: Engine)),
+    lift: (from: 0.6, to: 0.1, within_secs: 0.25, on_shift: true),
+    crackle: Some((sounds: ["placeholder:crackle_1", "placeholder:crackle_2"], gain_db: -3.0, level_spread_db: 6.0, rate_hz: 18.0, fade_secs: 1.0, min_rpm: 2500.0, seed: 7, slot: Exhaust)),
+    blow_off: Some((sound: "placeholder:blow_off", gain_db: -6.0, min_boost: 0.25, full_boost: 0.9, cooldown_secs: 0.5, slot: Engine)),
+    rate_triggers: [
+        (input: "throttle", sound: "placeholder:punch", gain_db: -5.0, rate_per_sec: 4.0, full_rate_per_sec: 12.0, window_secs: 0.03, cooldown_secs: 0.6, slot: Engine),
+        (input: "boost", sound: "placeholder:punch", rate_per_sec: 2.0),
+    ],
 )

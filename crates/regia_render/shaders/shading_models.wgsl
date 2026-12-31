@@ -193,3 +193,37 @@ fn eye_iris_mask(rho: f32, radius: f32, width: f32) -> vec2<f32> {
     let x = (rho - radius) / w;
     return vec2<f32>(inside, exp(-x * x * 2.0));
 }
+
+// ---- Tear film (Jensen, Legakis and Dorsey, EGWR 1999) ----
+//
+// A thin water layer on the cornea and the sclera adds its own smooth dielectric specular on
+// top of the cornea clearcoat. The film covers the bulbar surface, not only the iris (Bron,
+// Tiffany, Gouveia and Yokoi, Experimental Eye Research 2004). The lower-lid meniscus is a
+// separate fluid band: extra film weight plus a darkening of the base.
+
+// Index of refraction of the tear film: water.
+const TEAR_IOR: f32 = 1.333;
+
+// How much the tear line darkens the base colour at full strength.
+const MENISCUS_DARKEN: f32 = 0.35;
+
+fn eye_tear_f0() -> f32 {
+    let r = (TEAR_IOR - 1.0) / (TEAR_IOR + 1.0);
+    return r * r;
+}
+
+// GGX lobe at the tear film's F0. The cosine factor is not included. `roughness` is perceptual.
+fn eye_tear_specular(no_v: f32, no_l: f32, no_h: f32, lo_h: f32, roughness: f32, weight: f32) -> f32 {
+    let a = max(roughness * roughness, regia::pbr::lighting::MIN_ALPHA);
+    let d = regia::pbr::lighting::d_ggx(no_h, a);
+    let vis = regia::pbr::lighting::v_smith_ggx_correlated(no_v, no_l, a);
+    let fresnel = regia::pbr::lighting::f_schlick_f32(lo_h, eye_tear_f0());
+    return weight * d * vis * fresnel;
+}
+
+// Gaussian band of half-width `width` at UV v = `center`, scaled by `strength`.
+fn eye_meniscus(v: f32, center: f32, width: f32, strength: f32) -> f32 {
+    let w = max(width, 1e-4);
+    let x = (v - center) / w;
+    return strength * exp(-x * x * 2.0);
+}

@@ -84,6 +84,13 @@ thread_local! {
     static OPEN_DRAWINGS: RefCell<OpenDrawings> = RefCell::new(HashMap::new());
     /// The next registry key. Keys are never reused on a thread: a command index is (a `reset`
     /// or a drain recycles it), which let a stale drawing edit and commit a newer one.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static NEXT_KEY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

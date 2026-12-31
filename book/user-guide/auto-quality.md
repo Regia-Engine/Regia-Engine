@@ -144,6 +144,9 @@ case-insensitively. Every row says where its tier comes from:
 | `intel_arc_bmg_g31` | Intel BMG G31 (8086:e222, "Intel(R) Graphics (BMG G31)") | Low (+ terrain VT) | measured (arc-sweep) |
 | `intel_arc_mid` / `intel_arc_low` | Arc Pro B50/B60 (BMG G21), B580, B570, A770, A750 / A580, A3xx | Low / Low | by class (from the measured G31) |
 | `steam_deck` | Van Gogh (0x163f), Sephiroth (0x1435) | Deck | measured (`vfx_lab --deck-check` on a Steam Deck OLED (APU 0932; earlier text said LCD), 2026-10-14: GPU 10.3 ms mean in a 25 ms budget; see [Steam Deck](steam-deck.md)) |
+| `apple_m5` | Apple M5 in a Mac | Low | measured: Desktop High 28.2 ms at half of 2560×1440 on a 10-core M5 |
+| `apple_m1_ultra`, `apple_m2_ultra`, `apple_m3_ultra`, `apple_m4_max`, `apple_m5_max` | the largest Apple chips in a Mac | High | by class (from the measured M5) |
+| `apple_m1` to `apple_m4`, their `_pro` rows, `apple_m1_max`, `apple_m2_max`, `apple_m3_max`, `apple_m5_pro` | other Apple chips in a Mac | Low | by class (from the measured M5) |
 | `adreno_7_8` (Adreno 730–750, 825–840), `mali_high` / `mobile_low` | phones | MobileHigh / MobileLow | guess |
 
 Measured rows come from `cargo xtask bench-partner`: a partner game's two maps, three path segments, 1800
@@ -160,6 +163,12 @@ its share, row and tier. The leaders are the RTX 5070 (6.15 %, High), RTX 5060 (
 RTX 5060 Ti (4.06 %, Medium), RTX 4060 (3.89 %, Medium) and RTX 3060 (3.66 %, Medium). The test
 `steam_survey_top_40_is_covered` pins all 40. The survey list is data in the table only; the
 engine never fetches it.
+
+**Apple GPUs in a Mac** have no rows in the RON file. The detector reads the chip from the adapter name after the
+table and before the fallback, and derives the tier from frame times measured on the M5, scaled by GPU cores and
+generation (ADR-16858). A chip newer than the list takes the newest one it knows, with evidence `by_class`. A game's own
+row for `Apple M…` wins. On a Retina display Low and Medium draw at half the physical size instead of 0.75 and 0.67; the
+player's render scale wins. iPhones and iPads follow the iOS rules instead.
 
 **Unknown GPUs** get the fallback: software rasterizers, virtual and integrated GPUs get `Low`.
 Discrete GPUs go by VRAM: 15 GB and up get `Medium` (never `High` or `Ultra`), anything less gets

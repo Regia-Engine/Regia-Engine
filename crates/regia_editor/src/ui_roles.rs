@@ -317,6 +317,12 @@ fn flatten(color: Color32, ground: Color32) -> Color32 {
     }
 }
 
+/// The color halfway between two opaque colors, per sRGB channel.
+fn midpoint(a: Color32, b: Color32) -> Color32 {
+    let half = |a: u8, b: u8| a.midpoint(b);
+    Color32::from_rgb(half(a.r(), b.r()), half(a.g(), b.g()), half(a.b(), b.b()))
+}
+
 impl ThemeTokens {
     /// The editor tokens for a UI theme's color roles (§ 7 table). Roles the map lacks come from
     /// `regia-dark`. Widget states and text accents follow the roles too (ADR-8589): a control at
@@ -439,6 +445,11 @@ impl ThemeTokens {
             *slot = flatten(*slot, panel);
         }
         tokens.on_signal = flatten(tokens.on_signal, tokens.signal);
+        if light {
+            // The default look's striped-row fill is dark; a light theme's sits between its panel
+            // and its wells, so text fitted to those two reads on it.
+            tokens.shade = midpoint(panel, tokens.well);
+        }
         fit_to_surfaces(&mut tokens);
         let mut groups: Map<String, Value> = Map::new();
         for (name, color) in &roles.colors {

@@ -82,6 +82,21 @@ fn hysteresis_cap(probe: u32) -> f32 {
     return pow(ddgi.params.x, f32(1u << min(c, 3u)));
 }
 
+// The moving-caster hold (ADR-16364, `DdgiSettings::moving_caster_frames`): `h`, or the held hysteresis
+// (`extra_dir[5].w`) when lower, while the probe's stamp (`ddgi_trace.wgsl` `trace`) is under the hold
+// (`extra_dir[3].w` frames) old. Off (`extra_dir[1].w` 0) and for a probe never stamped (word 0) it is `h`.
+fn moving_hold(probe: u32, h: f32) -> f32 {
+    let base = u32(ddgi.extra_dir[1].w) * 4u;
+    if (base == 0u) {
+        return h;
+    }
+    let stamp = ddgi_data[base + probe];
+    if (stamp == 0u || ddgi.ctrl.y - stamp >= u32(ddgi.extra_dir[3].w)) {
+        return h;
+    }
+    return min(h, ddgi.extra_dir[5].w);
+}
+
 // The blend weight of the old value: `hysteresis_cap`, or less while the probe is young.
 fn hysteresis(probe: u32) -> f32 {
     // Out of geometry this frame after being inside it (`relocate`: offset.w 2): the history
@@ -91,7 +106,7 @@ fn hysteresis(probe: u32) -> f32 {
     }
     let n = max(ddgi_probe_tag(probe).w, 1);
     let c = probe / ddgi_count();
-    let h = pow(ddgi.params.x, f32(1u << min(c, 3u)));
+    let h = moving_hold(probe, pow(ddgi.params.x, f32(1u << min(c, 3u))));
     return min(h, 1.0 - 1.0 / f32(n));
 }
 
@@ -388,10 +403,12 @@ fn opening(i: u32, s: f32) -> vec4<f32> {
 }
 
 // Fills `wg_open`, one ray an invocation (`local`); `due` = `load_rays`'s result (a probe that did not trace has no
-// rays, and every invocation reaches the barrier either way: ADR-1583).
+// rays, and every invocation reaches the barrier either way: ADR-1583). Only settled probes on a tier layout
+// (`age > DDGI_SURFACE_MIN_UPDATES`) ever read `wg_open` (`surface_point` / `crease_point` return 0 for younger
+// probes), so skip the O(64×64) opening search for young probes and non-tier layouts.
 fn find_openings(probe: u32, local: u32, due: u32) {
     var gap = vec4<f32>(0.0);
-    if (due != 0u) {
+    if (due != 0u && ddgi_tier_lookup() && ddgi_probe_tag(probe).w > DDGI_SURFACE_MIN_UPDATES) {
         gap = opening(local, ddgi_cascade(probe / ddgi_count()).origin.w);
     }
     wg_open[local] = gap;
@@ -414,7 +431,7 @@ fn hysteresis_irr(probe: u32) -> f32 {
     }
     let n = max(ddgi_probe_tag(probe).w, 1);
     let c = probe / ddgi_count();
-    let h = pow(ddgi.params.x, f32(1u << min(c, 3u)));
+    let h = moving_hold(probe, pow(ddgi.params.x, f32(1u << min(c, 3u))));
     return min(h, max(1.0 - w / (f32(n) + seed), 0.0));
 }
 
@@ -467,34 +484,53 @@ fn blend_crease_sums(probe: u32, ci: u32, s: f32) {
     let side = ddgi_crease_side(axis, ci % 4u);
     let along = cross(axis, side);
     var crease = vec4<f32>(0.0);
-    if (ddgi_probe_tag(probe).w > 1) {
+    if (ddgi_probe_tag(probe).w > DDGI_SURFACE_MIN_UPDATES) {
         crease = crease_point(probe, axis, side);
     }
+    let base = ddgi_grad_word(probe, ci);
+    if (crease.w <= 0.0) {
+        // Reset stored sums when the crease stops being estimated (KIF-0717, ADR-15791): decaying both
+        // numerator and denominator by the same hysteresis leaves the stale ratio intact while the wall
+        // remains listed in `ddgi_surface_word` and leaks the old direction into any later estimate.
+        for (var k = 0u; k < 3u; k = k + 1u) {
+            let w = base + k * 4u;
+            ddgi_data[w] = 0u;
+            ddgi_data[w + 1u] = 0u;
+            ddgi_data[w + 2u] = 0u;
+            ddgi_data[w + 3u] = 0u;
+        }
+        return;
+    }
+    let step = DDGI_GRAD_STEP * s;
+    let open_plus = blend_moments(probe, along).x > (DDGI_GRAD_STEP + 0.1) * s;
+    let open_minus = blend_moments(probe, -along).x > (DDGI_GRAD_STEP + 0.1) * s;
     var center = vec4<f32>(0.0);
     var plus = vec4<f32>(0.0);
     var minus = vec4<f32>(0.0);
-    if (crease.w > 0.0) {
-        let step = DDGI_GRAD_STEP * s;
-        let open_plus = blend_moments(probe, along).x > (DDGI_GRAD_STEP + 0.1) * s;
-        let open_minus = blend_moments(probe, -along).x > (DDGI_GRAD_STEP + 0.1) * s;
-        for (var r = 0u; r < RAYS; r = r + 1u) {
-            if (wg_rays[r].w < 0.0) {
-                continue;
-            }
-            center = center + crease_part(r, crease.xyz, axis, side, s);
-            if (open_plus) {
-                plus = plus + crease_part(r, crease.xyz + along * step, axis, side, s);
-            }
-            if (open_minus) {
-                minus = minus + crease_part(r, crease.xyz - along * step, axis, side, s);
-            }
+    for (var r = 0u; r < RAYS; r = r + 1u) {
+        if (wg_rays[r].w < 0.0) {
+            continue;
+        }
+        center = center + crease_part(r, crease.xyz, axis, side, s);
+        if (open_plus) {
+            plus = plus + crease_part(r, crease.xyz + along * step, axis, side, s);
+        }
+        if (open_minus) {
+            minus = minus + crease_part(r, crease.xyz - along * step, axis, side, s);
         }
     }
     let h = hysteresis(probe);
-    let base = ddgi_grad_word(probe, ci);
     for (var k = 0u; k < 3u; k = k + 1u) {
-        let fresh = select(select(minus, plus, k == 1u), center, k == 0u);
         let w = base + k * 4u;
+        let open_dir = (k == 0u) || (k == 1u && open_plus) || (k == 2u && open_minus);
+        if (!open_dir) {
+            ddgi_data[w] = 0u;
+            ddgi_data[w + 1u] = 0u;
+            ddgi_data[w + 2u] = 0u;
+            ddgi_data[w + 3u] = 0u;
+            continue;
+        }
+        let fresh = select(select(minus, plus, k == 1u), center, k == 0u);
         let old = ddgi_finite_or4(
             bitcast<vec4<f32>>(vec4<u32>(ddgi_data[w], ddgi_data[w + 1u], ddgi_data[w + 2u], ddgi_data[w + 3u])),
             vec4<f32>(0.0),
@@ -540,10 +576,14 @@ fn blend_irradiance(
         side = ddgi_crease_side(dir, ci % 4u);
     }
     // On a tier, an axis texel of odd parity holds the irradiance at the surface behind the probe along its axis
-    // (`surface_point`, ADR-5457): this frame's rays as that surface point sees them.
+    // (`surface_point`, ADR-5457): this frame's rays as that surface point sees them. Both `surface_point` and
+    // `crease_point` have zero lean until `age > DDGI_SURFACE_MIN_UPDATES`.
     var aim = vec4<f32>(0.0);
     var crease = vec4<f32>(0.0);
-    if (ddgi_tier_lookup() && (is_crease || (ddgi_irr_texel_on_axis(e) && ((src.x + src.y) & 1) == 1)) && ddgi_probe_tag(probe).w > 1) {
+    if (ddgi_tier_lookup()
+        && (is_crease || (ddgi_irr_texel_on_axis(e) && ((src.x + src.y) & 1) == 1))
+        && ddgi_probe_tag(probe).w > DDGI_SURFACE_MIN_UPDATES)
+    {
         aim = surface_point(probe, dir);
         if (is_crease) {
             crease = crease_point(probe, dir, side);
@@ -726,6 +766,10 @@ fn blend_irradiance(
     }
 }
 
+// Packed visibility texels computed by interior threads so the 60 octahedral border threads
+// copy their mapped interior texel instead of re-evaluating 64 ray weights.
+var<workgroup> wg_vis_tile: array<u32, 256>;
+
 @compute @workgroup_size(16, 16)
 fn blend_visibility(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -733,38 +777,50 @@ fn blend_visibility(
     @builtin(local_invocation_index) local: u32,
 ) {
     let probe = probe_index(wid);
-    if (load_rays(probe, wid.x, local, 256u) == 0u) {
+    let due = load_rays(probe, wid.x, local, 256u);
+    let interior = lid.x >= 1u && lid.x <= DDGI_VIS_RES && lid.y >= 1u && lid.y <= DDGI_VIS_RES;
+    if (due != 0u && interior) {
+        let res = i32(DDGI_VIS_RES);
+        let src = vec2<i32>(lid.xy) - vec2<i32>(1);
+        let e = (vec2<f32>(src) + vec2<f32>(0.5)) / f32(res) * 2.0 - vec2<f32>(1.0);
+        let dir = ddgi_oct_decode(e);
+        let c = probe / ddgi_count();
+        let limit = ddgi_cascade(c).origin.w * ddgi.sky.w;
+        var sum = vec2<f32>(0.0);
+        var wsum = 0.0;
+        for (var r = 0u; r < RAYS; r = r + 1u) {
+            let cosine = max(dot(dir, wg_dirs[r]), 0.0);
+            if (cosine <= 0.0) {
+                continue;
+            }
+            // Exact cosine^50 via 6 multiplies instead of transcendental `pow(cosine, 50.0)`.
+            let c2 = cosine * cosine;
+            let c4 = c2 * c2;
+            let c8 = c4 * c4;
+            let c16 = c8 * c8;
+            let c32 = c16 * c16;
+            let w = c32 * c16 * c2;
+            var dist = wg_rays[r].w;
+            // A back face counts as very close so a probe inside a wall cannot light past it.
+            if (dist < 0.0) {
+                dist = -dist * 0.2;
+            }
+            dist = min(dist, limit);
+            sum = sum + vec2<f32>(dist, dist * dist) * w;
+            wsum = wsum + w;
+        }
+        let old = ddgi_vis_load(probe, lid.xy);
+        // A non-finite ray distance keeps the history (unorm16 packing of NaN is undefined).
+        let fresh = ddgi_finite_or2(sum / max(wsum, 1e-6), old);
+        let h = hysteresis(probe);
+        let value = mix(fresh, old, h);
+        wg_vis_tile[local] = ddgi_pack_unorm16x2(vec2<f32>(value.x / limit, value.y / (limit * limit)));
+    }
+    workgroupBarrier();
+    if (due == 0u) {
         return;
     }
-    let res = i32(DDGI_VIS_RES);
-    let src = ddgi_border_source(vec2<i32>(lid.xy), res);
-    let e = (vec2<f32>(src) + vec2<f32>(0.5)) / f32(res) * 2.0 - vec2<f32>(1.0);
-    let dir = ddgi_oct_decode(e);
-    let c = probe / ddgi_count();
-    let limit = ddgi_cascade(c).origin.w * ddgi.sky.w;
-    var sum = vec2<f32>(0.0);
-    var wsum = 0.0;
-    for (var r = 0u; r < RAYS; r = r + 1u) {
-        let cosine = max(dot(dir, wg_dirs[r]), 0.0);
-        if (cosine <= 0.0) {
-            continue;
-        }
-        // Sharp lobe (exponent 50): distances are directional.
-        let w = pow(cosine, 50.0);
-        var dist = wg_rays[r].w;
-        // A back face counts as very close so a probe inside a wall cannot light past it.
-        if (dist < 0.0) {
-            dist = -dist * 0.2;
-        }
-        dist = min(dist, limit);
-        sum = sum + vec2<f32>(dist, dist * dist) * w;
-        wsum = wsum + w;
-    }
-    let word = ddgi_vis_word(probe, lid.xy);
-    let old = ddgi_vis_load(probe, lid.xy);
-    // A non-finite ray distance keeps the history (unorm16 packing of NaN is undefined).
-    let fresh = ddgi_finite_or2(sum / max(wsum, 1e-6), old);
-    let h = hysteresis(probe);
-    let value = mix(fresh, old, h);
-    ddgi_data[word] = ddgi_pack_unorm16x2(vec2<f32>(value.x / limit, value.y / (limit * limit)));
+    let src = ddgi_border_source(vec2<i32>(lid.xy), i32(DDGI_VIS_RES)) + vec2<i32>(1);
+    let packed = wg_vis_tile[u32(src.y) * DDGI_VIS_TILE + u32(src.x)];
+    ddgi_data[ddgi_vis_word(probe, lid.xy)] = packed;
 }

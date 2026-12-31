@@ -1,5 +1,5 @@
 (
-    version: 2,
+    version: 3,
     chunk_m: 64.0,
     geom: (
         index_cell_m: 16.0,

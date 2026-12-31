@@ -9,9 +9,10 @@
 //! volume ([`crate::kill_volume`]), and a flat ground
 //! plane standing in for depth collision (a particle more than the offset under it slides: it
 //! is put back at the offset above it with `v × 0.3`; or it dies). Curves are read through the same 8-sample LUT the GPU bakes
-//! ([`crate::curves::CURVE_SAMPLES`]). What the probe leaves out: curl noise, vortex and
-//! attractor forces (bounded, zero-mean wobble on the effects measured here), the screen-size
-//! floor and the soft-particle fade. The numbers are therefore a kinematic envelope, not
+//! ([`crate::curves::CURVE_SAMPLES`]). [`probe_steps`] leaves out curl noise, vortex and
+//! attractor forces (bounded, zero-mean wobble on the effects measured here).
+//! [`probe_steps_with_forces`] includes those three, matching the GPU update. Both leave out the
+//! screen-size floor and the soft-particle fade. The numbers are therefore a kinematic envelope, not
 //! pixels; the offscreen GPU tests cover the pixels.
 //!
 //! It is also the CPU reference of the v6 scene wind and event spawns: the wind term is the
@@ -176,6 +177,7 @@ pub struct ProbeEventStats {
 }
 
 /// The bounded event queue and the child ring's cursor.
+#[derive(Clone)]
 struct EventQueue {
     /// This step's fired events with their GPU compaction key `(slot ordinal, n)`, sorted and
     /// cut to `capacity` by [`EventQueue::keep_first`]; then the events `spawn_children`
@@ -302,6 +304,8 @@ struct StepWorld {
     dt: f32,
     ground: Option<f32>,
     wind: Vec3,
+    /// The instance's spawn scale, which multiplies the ground-follow distances.
+    scale: f32,
 }
 
 /// A curve read the way the GPU reads it: baked to [`CURVE_SAMPLES`] points, then linear.
@@ -394,6 +398,36 @@ pub fn probe_steps(
     steps: u32,
 ) -> (Vec<ProbeState>, ProbeEventStats) {
     let mut run = ProbeRun::for_def(def, settings, origin, forward);
+    for _ in 0..steps {
+        run.step(def, settings, origin, forward);
+    }
+    let states = run
+        .particles
+        .iter()
+        .map(|p| ProbeState {
+            emitter: p.emitter,
+            position: p.pos,
+            velocity: p.vel,
+            age: p.age,
+            life: p.life,
+        })
+        .collect();
+    (states, run.events.stats)
+}
+
+/// [`probe_steps`] plus the update kernel's curl, vortex and attractor, in that order, after
+/// gravity, wind and drag. The GPU pool and this function see the same motion. The screen-size
+/// floor and the soft-particle fade stay out: they change how a particle is drawn, not the pool.
+#[must_use]
+pub fn probe_steps_with_forces(
+    def: &VfxSystemDef,
+    origin: Vec3,
+    forward: Vec3,
+    settings: ProbeSettings,
+    steps: u32,
+) -> (Vec<ProbeState>, ProbeEventStats) {
+    let mut run = ProbeRun::for_def(def, settings, origin, forward);
+    run.forces = true;
     for _ in 0..steps {
         run.step(def, settings, origin, forward);
     }
@@ -614,7 +648,7 @@ impl ProbeRun {
                     emitter: index,
                     pos: Vec3::from_array(job.position),
                     vel: Vec3::from_array(job.velocity),
-                    age: 0.0,
+                    age: job.initial_age.max(0.0),
                     life: job.lifetime,
                     size: job.size,
                     color: job.color,
@@ -629,11 +663,16 @@ impl ProbeRun {
             if dt.is_finite() {
                 pool.time += dt;
             }
+            let death_events = def
+                .emitters
+                .iter()
+                .any(|e| events::trigger_mask(e) & events::TRIGGER_DEATH != 0);
             let window = crate::gpu::spawn_window(
                 &mut pool.history,
                 crate::gpu::SpawnClock {
                     cursor: self.cursor,
                     time: pool.time,
+                    death_step: if death_events && dt.is_finite() { dt } else { 0.0 },
                     max_lifetime: pool.max_lifetime,
                     capacity: pool.capacity,
                 },
@@ -645,6 +684,7 @@ impl ProbeRun {
             dt,
             ground: settings.ground,
             wind: settings.wind,
+            scale: self.instance.scale(),
         };
         // The kill volumes as this frame's GPU emitter records carry them.
         let axes = self.instance.axes();
@@ -670,6 +710,162 @@ impl ProbeRun {
         };
         integrate(def, &mut self.particles, world, &mut self.events, &kills, &forces);
     }
+}
+
+/// One scene instance's particles on the CPU path ([`crate::cpu_fallback`]): the probe's
+/// integrator and event queue, fed by the jobs the scene scheduled instead of a schedule of its
+/// own.
+#[derive(Clone)]
+pub(crate) struct LiveRun {
+    particles: Vec<Particle>,
+    jobs: Vec<SpawnJob>,
+    events: EventQueue,
+    cursor: u32,
+    /// The instance's kill volumes and motion forces by emitter, as of its last frame: particles
+    /// that outlive the instance keep them.
+    kills: Vec<crate::kill_volume::ResolvedKillVolume>,
+    forces: Vec<crate::bounds::MotionForces>,
+}
+
+impl LiveRun {
+    /// An empty run that queues at most `events` events and keeps at most `children` children.
+    pub(crate) fn new(events: u32, children: u32) -> Self {
+        Self {
+            particles: Vec::new(),
+            jobs: Vec::new(),
+            events: EventQueue {
+                fired: Vec::new(),
+                capacity: events as usize,
+                window: None,
+                ring: children.max(1),
+                cursor: 0,
+                step: 0,
+                stats: ProbeEventStats::default(),
+            },
+            cursor: 0,
+            kills: Vec::new(),
+            forces: Vec::new(),
+        }
+    }
+
+    /// Turns last step's events and `instance`'s pending jobs into particles, up to `room` live
+    /// ones. Returns how many found no room.
+    pub(crate) fn absorb(&mut self, def: &VfxSystemDef, instance: &mut VfxInstance, room: usize) -> usize {
+        self.events.step = self.events.step.wrapping_add(1);
+        self.events.spawn_children(def, instance, &mut self.particles);
+        let mut skipped = self.particles.len().saturating_sub(room);
+        self.particles.truncate(room);
+        for index in 0..def.emitters.len() {
+            self.jobs.clear();
+            instance.drain_emitter_jobs(index, &mut self.jobs);
+            for job in &self.jobs {
+                let identity = self.cursor;
+                self.cursor = self.cursor.wrapping_add(1);
+                if self.particles.len() >= room {
+                    skipped += 1;
+                    continue;
+                }
+                self.particles.push(Particle {
+                    emitter: index,
+                    pos: Vec3::from_array(job.position),
+                    vel: Vec3::from_array(job.velocity),
+                    age: 0.0,
+                    life: job.lifetime,
+                    size: job.size,
+                    color: job.color,
+                    identity,
+                    ring_slot: None,
+                });
+            }
+        }
+        let (origin, axes, scale) = (instance.origin(), instance.axes(), instance.scale());
+        self.kills.clear();
+        self.kills.extend(
+            def.emitters
+                .iter()
+                .map(|e| crate::kill_volume::resolve(e.update.kill_volume.as_ref(), origin, axes, scale)),
+        );
+        self.forces.clear();
+        self.forces.extend(
+            def.emitters
+                .iter()
+                .map(|e| crate::bounds::MotionForces::resolve(e, origin, axes)),
+        );
+        skipped
+    }
+
+    /// Advances every particle by `dt` seconds. There is no ground to collide with: the scene
+    /// depth the GPU kernel collides against stays on the GPU.
+    pub(crate) fn advance(&mut self, def: &VfxSystemDef, dt: f32, wind: Vec3) {
+        let world = StepWorld {
+            dt,
+            ground: None,
+            wind,
+            // Scales the ground-follow distances only, which need a ground.
+            scale: 1.0,
+        };
+        integrate(
+            def,
+            &mut self.particles,
+            world,
+            &mut self.events,
+            &self.kills,
+            &self.forces,
+        );
+    }
+
+    /// Forgets the events fired by the last step (the instance that would spawn them is gone).
+    pub(crate) fn drop_events(&mut self) {
+        self.events.fired.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.particles.len()
+    }
+
+    /// Moves every particle, pending event, kill volume and force centre by `-shift` (the
+    /// floating-origin step of spec 78 § 12.2). The volumes and forces move here too: a run whose
+    /// instance has gone is not given new ones by [`Self::absorb`].
+    pub(crate) fn shift_origin(&mut self, shift: Vec3) {
+        for p in &mut self.particles {
+            p.pos -= shift;
+        }
+        for (_, _, fired) in &mut self.events.fired {
+            fired.pos -= shift;
+        }
+        for kill in &mut self.kills {
+            kill.shift_origin(shift);
+        }
+        for force in &mut self.forces {
+            force.shift_origin(shift);
+        }
+    }
+
+    /// Each live particle's drawn attributes and velocity.
+    pub(crate) fn drawn<'a>(
+        &'a self,
+        def: &'a VfxSystemDef,
+    ) -> impl Iterator<Item = (ProbeParticle, Vec3)> + 'a {
+        self.particles
+            .iter()
+            .filter_map(move |p| drawn_particle(def, p).map(|drawn| (drawn, p.vel)))
+    }
+}
+
+/// `p`'s position, size, alpha and colour at its current age. `None` when a reloaded `def` no
+/// longer has its emitter.
+fn drawn_particle(def: &VfxSystemDef, p: &Particle) -> Option<ProbeParticle> {
+    let emitter = def.emitters.get(p.emitter)?;
+    let u = &emitter.update;
+    let life = (p.age / p.life.max(1e-6)).clamp(0.0, 1.0);
+    let tint = lut_color(&u.color_over_life, life);
+    Some(ProbeParticle {
+        emitter: p.emitter,
+        position: p.pos,
+        size: p.size * lut_scalar(&u.size_over_life, life, 1.0),
+        alpha: p.color[3] * lut_scalar(&u.alpha_over_life, life, 1.0) * emitter.render.alpha_scale,
+        rgb: [p.color[0] * tint[0], p.color[1] * tint[1], p.color[2] * tint[2]],
+    })
 }
 
 /// The step a probe runs at: the setting, or 60 Hz for a useless one.
@@ -725,7 +921,12 @@ fn integrate(
     kills: &[crate::kill_volume::ResolvedKillVolume],
     forces: &[crate::bounds::MotionForces],
 ) {
-    let StepWorld { dt, ground, wind } = world;
+    let StepWorld {
+        dt,
+        ground,
+        wind,
+        scale,
+    } = world;
     particles.retain_mut(|p| {
         let Some(emitter) = def.emitters.get(p.emitter) else {
             return false;
@@ -771,6 +972,12 @@ fn integrate(
             }
             p.pos.y = ground + collide.offset;
             p.vel *= 0.3;
+        }
+        if let (Some(follow), Some(ground)) = (u.ground_follow, ground)
+            && (ground - p.pos.y).abs() <= follow.reach * scale
+        {
+            p.pos.y = ground + follow.height * scale;
+            p.vel.y = 0.0;
         }
         true
     });
@@ -871,13 +1078,9 @@ pub fn apply_param_overrides(
     let mut out = def.clone();
     for binding in &def.system.param_bindings {
         let param_def = def.system.parameters.iter().find(|p| p.name == binding.param);
-        let float_val = float_params.get(&binding.param).copied().map(|v| {
-            if let Some(range) = param_def.and_then(|p| p.range) {
-                v.clamp(range.min, range.max)
-            } else {
-                v
-            }
-        });
+        let float_val = float_params
+            .get(&binding.param)
+            .map(|v| crate::inputs::clamp_float(param_def.and_then(|p| p.range), *v));
         let color_val = color_params.get(&binding.param).copied();
         if float_val.is_none() && color_val.is_none() {
             continue;
@@ -1070,21 +1273,7 @@ impl DeterministicEffectSim {
         self.run
             .particles
             .iter()
-            .filter_map(|p| {
-                let emitter = def.emitters.get(p.emitter)?;
-                let u = &emitter.update;
-                let life = (p.age / p.life.max(1e-6)).clamp(0.0, 1.0);
-                let tint = lut_color(&u.color_over_life, life);
-                Some(ProbeParticle {
-                    emitter: p.emitter,
-                    position: p.pos,
-                    size: p.size * lut_scalar(&u.size_over_life, life, 1.0),
-                    alpha: p.color[3]
-                        * lut_scalar(&u.alpha_over_life, life, 1.0)
-                        * emitter.render.alpha_scale,
-                    rgb: [p.color[0] * tint[0], p.color[1] * tint[1], p.color[2] * tint[2]],
-                })
-            })
+            .filter_map(|p| drawn_particle(def, p))
             .collect()
     }
 
@@ -1206,6 +1395,73 @@ mod tests {
                 render: RenderModule::default(),
             }],
         }
+    }
+
+    /// A run whose instance has gone keeps its forces and kill volume at the same place in the world
+    /// across a floating-origin rebase: the particle's path is the unshifted one minus the shift.
+    #[test]
+    fn a_rebase_moves_a_live_run_and_its_volumes() {
+        use crate::format::{AttractorDef, KillShape, KillSide, KillVolumeDef, VortexDef};
+        let def = one(
+            UpdateModule {
+                vortex: Some(VortexDef {
+                    axis: (0.0, 1.0, 0.0),
+                    strength: 2.0,
+                    radial: 0.0,
+                }),
+                attractor: Some(AttractorDef {
+                    position: (0.0, 3.0, 0.0),
+                    strength: 4.0,
+                }),
+                kill_volume: Some(KillVolumeDef {
+                    shape: KillShape::Sphere { radius: 50.0 },
+                    center: (0.0, 0.0, 0.0),
+                    kill: KillSide::Outside,
+                }),
+                ..UpdateModule::default()
+            },
+            0.0,
+            10.0,
+        );
+        let origin = Vec3::new(1024.0, 0.0, -2048.0);
+        let shift = Vec3::new(1024.0, 0.0, -2048.0);
+        let run_at = || {
+            let mut run = LiveRun::new(16, 16);
+            run.particles.push(Particle {
+                emitter: 0,
+                pos: origin + Vec3::new(2.0, 1.0, 0.0),
+                vel: Vec3::X,
+                age: 0.0,
+                life: 10.0,
+                size: 1.0,
+                color: [1.0; 4],
+                identity: 0,
+                ring_slot: None,
+            });
+            let update = &def.emitters[0].update;
+            let axes = (Vec3::X, Vec3::Y, Vec3::Z);
+            run.kills.push(crate::kill_volume::resolve(
+                update.kill_volume.as_ref(),
+                origin,
+                axes,
+                1.0,
+            ));
+            run.forces.push(crate::bounds::MotionForces::resolve(
+                &def.emitters[0],
+                origin,
+                axes,
+            ));
+            run
+        };
+        let (mut still, mut moved) = (run_at(), run_at());
+        moved.shift_origin(shift);
+        for step in 0..60 {
+            still.advance(&def, 1.0 / 60.0, Vec3::ZERO);
+            moved.advance(&def, 1.0 / 60.0, Vec3::ZERO);
+            assert_eq!((still.len(), moved.len()), (1, 1), "alive at step {step}");
+        }
+        let (want, got) = (still.particles[0].pos - shift, moved.particles[0].pos);
+        assert!(want.distance(got) < 0.01, "{got} is not {want}");
     }
 
     /// A particle launched straight up with no forces climbs at its launch speed; with drag
@@ -1371,5 +1627,32 @@ mod tests {
             .map(|slot| events::event_seed(slot, 2, events::TRIGGER_SPAWN))
             .collect();
         assert_eq!(partial, oldest);
+    }
+
+    /// A hand-built parameter range can have its ends swapped or not finite: the override is applied, not a panic.
+    #[test]
+    fn a_parameter_override_with_a_bad_range_does_not_panic() {
+        for (min, max, want) in [
+            (5.0, 20.0, 20.0),
+            (20.0, 5.0, 20.0),
+            (f32::NAN, 20.0, 30.0),
+            (5.0, f32::INFINITY, 30.0),
+        ] {
+            let mut def = one(UpdateModule::default(), 1.0, 1.0);
+            def.emitters[0].spawn.mode = SpawnMode::Rate(1.0);
+            def.system.parameters.push(crate::format::VfxParamDef {
+                name: "rate".into(),
+                default: crate::format::VfxParamValue::Float(10.0),
+                range: Some(RangeDef { min, max }),
+            });
+            def.system.param_bindings.push(crate::format::VfxParamBinding {
+                param: "rate".into(),
+                emitter: "e".into(),
+                target: "spawn.rate".into(),
+            });
+            let floats = [("rate".to_string(), 30.0)].into_iter().collect();
+            let out = apply_param_overrides(&def, &floats, &Default::default());
+            assert_eq!(out.emitters[0].spawn.mode, SpawnMode::Rate(want), "{min}..{max}");
+        }
     }
 }

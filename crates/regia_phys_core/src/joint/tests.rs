@@ -3061,3 +3061,136 @@ fn locked_anchor_projection_allows_tangential_slide_when_not_sticking_and_skips_
     );
     Ok(())
 }
+
+#[test]
+fn distance_joint_rejects_negative_spring_and_motor_params() {
+    let mut h = JointHarness::new(Vec3::ZERO, 4, Mode::Strict);
+    let a = h
+        .create_body(&HarnessBodyDef::fixed(Vec3::ZERO))
+        .expect("valid test input");
+    let b = h
+        .create_body(&HarnessBodyDef::solid_box(Vec3::X, Vec3::new(0.1, 0.1, 0.1), 1.0))
+        .expect("valid test input");
+    let bad_damp = DistanceJointDef {
+        enable_spring: true,
+        hertz: 1.0,
+        damping_ratio: -0.5 * (1.0 / 240.0) * (2.0 * PI),
+        ..DistanceJointDef::default()
+    };
+    assert_eq!(
+        h.create_distance_joint(a, b, &bad_damp),
+        Err(JointError::InvalidDef)
+    );
+    let bad_motor = DistanceJointDef {
+        enable_spring: true,
+        enable_motor: true,
+        max_motor_force: -10.0,
+        ..DistanceJointDef::default()
+    };
+    assert_eq!(
+        h.create_distance_joint(a, b, &bad_motor),
+        Err(JointError::InvalidDef)
+    );
+}
+
+#[test]
+fn harness_rejects_bad_mass_inertia_damping_and_nan_dt() {
+    let mut h = JointHarness::new(Vec3::ZERO, 4, Mode::Strict);
+    let subnormal = HarnessBodyDef {
+        mass: 1.0e-42_f32,
+        ..HarnessBodyDef::default()
+    };
+    assert_eq!(h.create_body(&subnormal), Err(JointError::InvalidDef));
+    let nan_inertia = HarnessBodyDef {
+        inertia: Mat3::diagonal(f32::NAN, 1.0, 1.0),
+        ..HarnessBodyDef::default()
+    };
+    assert_eq!(h.create_body(&nan_inertia), Err(JointError::InvalidDef));
+    let b = h
+        .create_body(&HarnessBodyDef::default())
+        .expect("valid test input");
+    h.step(f32::NAN, &PinnedLibm);
+    assert!(h.transform(b).expect("valid test input").p.is_finite());
+}
+
+#[test]
+fn spherical_twist_limit_at_180_deg_swing_stays_finite() {
+    let mut h = JointHarness::new(Vec3::ZERO, 4, Mode::Strict);
+    let a = h
+        .create_body(&HarnessBodyDef::fixed(Vec3::ZERO))
+        .expect("valid test input");
+    let b = h
+        .create_body(&HarnessBodyDef {
+            rotation: Quaternion::new(Vec3::X, 0.0),
+            ..HarnessBodyDef::default()
+        })
+        .expect("valid test input");
+    let def = SphericalJointDef {
+        enable_twist_limit: true,
+        lower_twist_angle: -0.5,
+        upper_twist_angle: 0.5,
+        ..SphericalJointDef::default()
+    };
+    h.create_spherical_joint(a, b, &def).expect("valid test input");
+    h.step(1.0 / 60.0, &PinnedLibm);
+    assert!(h.angular_velocity(b).expect("valid test input").is_finite());
+    assert!(h.transform(b).expect("valid test input").q.v.is_finite());
+}
+
+#[test]
+fn wheel_steering_near_gimbal_lock_stays_finite() {
+    let mut h = JointHarness::new(Vec3::ZERO, 4, Mode::Strict);
+    let a = h
+        .create_body(&HarnessBodyDef::fixed(Vec3::ZERO))
+        .expect("valid test input");
+    let b = h
+        .create_body(&HarnessBodyDef::default())
+        .expect("valid test input");
+    let def = WheelJointDef {
+        base: JointDef {
+            local_frame_a: Transform::new(Vec3::ZERO, Quaternion::new(Vec3::new(0.5, -0.5, 0.5), 0.5)),
+            local_frame_b: Transform::new(Vec3::ZERO, Quaternion::new(Vec3::new(1.0e-21, 0.0, 0.0), 1.0)),
+            ..JointDef::default()
+        },
+        enable_steering: true,
+        max_steering_torque: 10.0,
+        ..WheelJointDef::default()
+    };
+    h.create_wheel_joint(a, b, &def).expect("valid test input");
+    h.step(1.0 / 60.0, &PinnedLibm);
+    assert!(h.angular_velocity(b).expect("valid test input").is_finite());
+    assert!(h.transform(b).expect("valid test input").q.v.is_finite());
+}
+
+#[test]
+fn wheel_joint_rejects_negative_params_and_inverted_steering_limits() {
+    let mut h = JointHarness::new(Vec3::ZERO, 4, Mode::Strict);
+    let a = h
+        .create_body(&HarnessBodyDef::fixed(Vec3::ZERO))
+        .expect("valid test input");
+    let b = h
+        .create_body(&HarnessBodyDef::default())
+        .expect("valid test input");
+    let bad_damp = WheelJointDef {
+        suspension_damping_ratio: -0.5 * (1.0 / 240.0) * (2.0 * PI),
+        ..WheelJointDef::default()
+    };
+    assert_eq!(h.create_wheel_joint(a, b, &bad_damp), Err(JointError::InvalidDef));
+    let bad_spin = WheelJointDef {
+        enable_spin_motor: true,
+        max_spin_torque: -10.0,
+        ..WheelJointDef::default()
+    };
+    assert_eq!(h.create_wheel_joint(a, b, &bad_spin), Err(JointError::InvalidDef));
+    let bad_steer = WheelJointDef {
+        enable_steering: true,
+        enable_steering_limit: true,
+        lower_steering_limit: 0.5,
+        upper_steering_limit: -0.5,
+        ..WheelJointDef::default()
+    };
+    assert_eq!(
+        h.create_wheel_joint(a, b, &bad_steer),
+        Err(JointError::InvalidDef)
+    );
+}

@@ -192,7 +192,12 @@ impl draw::render::RenderPrimitive for Arrow {
         } = self;
         let start = line.start.unwrap_or(Vec2::new(0.0, 0.0));
         let end = line.end.unwrap_or(Vec2::new(0.0, 0.0));
-        if start == end {
+        if start == end || !start.is_finite() || !end.is_finite() {
+            return;
+        }
+        // Like a line, except that a zero weight still draws a head with a size of its own.
+        let weight = line.path.opts.line_width;
+        if !(weight.is_finite() && weight >= 0.0) || head_width.is_some_and(|w| !w.is_finite()) {
             return;
         }
 
@@ -203,7 +208,7 @@ impl draw::render::RenderPrimitive for Arrow {
         let head_length = head_length.unwrap_or(line_w_4);
         let line_dir = end - start;
         let line_dir_len = line_dir.length();
-        let tri_len = head_length.min(line_dir_len);
+        let tri_len = head_length.min(line_dir_len).max(0.0);
         let tri_dir_norm = line_dir.normalize() * tri_len;
         let tri_start = end - tri_dir_norm;
         let tri_end = end;

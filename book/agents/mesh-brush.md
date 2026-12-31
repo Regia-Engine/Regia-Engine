@@ -9,7 +9,8 @@ The method accepts 1–4,096 ordered pane-local pixel `points` as `[x, y]` pairs
 to match the pane (defaults are `perspective`, 640 and 480). Specify the moving `entity` or use the primary selection.
 The picker excludes the moving entity and its descendants. At each point it uses the nearest drawn mesh or terrain
 hit. Set `align` to turn the entity's up axis toward the normal and `offset` to lift its pivot along the normal in
-meters. Both options default to the viewport's surface-snap settings.
+meters. Set `rest` to keep the height and the turn that the entity has against the surface below it, in place of `align`.
+The three options default to the viewport's surface-snap settings.
 
 Each `hits` entry gives `entity`, `position` and `normal` in world space, or `null` for a miss. The last hit sets
 the pivot position. `applied` reports whether the pose changed. The method requires `edit_scene` permission.

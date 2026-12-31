@@ -9,7 +9,6 @@
 
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
 
 use super::aov::{Aov, AovPlanes};
 
@@ -63,13 +62,9 @@ pub fn png_samples(aov: Aov, planes: &AovPlanes, pixels: usize, sixteen: bool) -
     Ok(out)
 }
 
-/// Writes `planes` as a grayscale (one channel) or RGB (three channel) PNG at `path`.
-///
-/// # Errors
-///
-/// See [`png_samples`]; or the file could not be written.
-pub fn write_png_aov(
-    path: &Path,
+/// Writes a PNG AOV through an exclusively claimed file handle.
+pub(super) fn write_png_aov_to(
+    file: &mut File,
     width: u32,
     height: u32,
     aov: Aov,
@@ -77,7 +72,17 @@ pub fn write_png_aov(
     sixteen: bool,
 ) -> Result<(), String> {
     let bytes = png_samples(aov, planes, width as usize * height as usize, sixteen)?;
-    let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    encode(file, &bytes, width, height, aov, sixteen)
+}
+
+fn encode(
+    file: impl std::io::Write,
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    aov: Aov,
+    sixteen: bool,
+) -> Result<(), String> {
     let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
     encoder.set_color(if aov.channels().len() == 1 {
         png::ColorType::Grayscale
@@ -90,13 +95,28 @@ pub fn write_png_aov(
         png::BitDepth::Eight
     });
     encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    writer
-        .write_image_data(&bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    writer.finish().map_err(|e| format!("{}: {e}", path.display()))
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(bytes).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())
+}
+
+/// Writes `planes` as a grayscale (one channel) or RGB (three channel) PNG at `path`.
+///
+/// # Errors
+///
+/// See [`png_samples`]; or the file could not be written.
+#[cfg(test)]
+pub fn write_png_aov(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    aov: Aov,
+    planes: &AovPlanes,
+    sixteen: bool,
+) -> Result<(), String> {
+    let bytes = png_samples(aov, planes, width as usize * height as usize, sixteen)?;
+    let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    encode(file, &bytes, width, height, aov, sixteen).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]

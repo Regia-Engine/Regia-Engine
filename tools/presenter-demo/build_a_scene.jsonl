@@ -1,0 +1,18 @@
+# Builds a small scene in the editor with the presenter on: a floor, a table and a lamp.
+# One agent call per line: "method", "params" and, where a later call needs an entity, "save"
+# (a name and the JSON pointer of the value in the result). A parameter that is exactly "$name" is
+# replaced by the saved value. Guide page: book/agents/presenter.md.
+{"method":"presenter.start","params":{"speed":1.0}}
+{"method":"editor.create_entity","params":{"kind":"cuboid","translation":[0,-0.05,0],"reason":"Start with something to stand on"},"save":{"floor":"/entity"}}
+{"method":"editor.outliner_rename","params":{"entity":"$floor","name":"Floor","reason":"A clear name is easier to find later"}}
+{"method":"editor.set_transform","params":{"entity":"$floor","scale":[8,0.1,8],"reason":"Flatten the cube into a floor"}}
+{"method":"editor.create_entity","params":{"kind":"cuboid","translation":[0,0.75,0],"reason":"The table top is a second cube"},"save":{"table":"/entity"}}
+{"method":"editor.outliner_rename","params":{"entity":"$table","name":"Table"}}
+{"method":"editor.set_transform","params":{"entity":"$table","scale":[1.6,0.08,0.9],"reason":"Table height and proportions"}}
+{"method":"editor.create_entity","params":{"kind":"point_light","translation":[0,2.2,0],"reason":"Light the table from above"},"save":{"lamp":"/entity"}}
+{"method":"editor.outliner_rename","params":{"entity":"$lamp","name":"Lamp"}}
+{"method":"editor.set_transform","params":{"entity":"$lamp","translation":[0.4,2.0,0.3],"reason":"Move the lamp off center for softer shadows"}}
+{"method":"editor.undo","params":{"reason":"Compare with the lamp in the middle"}}
+{"method":"editor.redo","params":{"reason":"The off-center lamp looks better"}}
+{"method":"editor.select","params":{"entities":["$table"],"reason":"Finish on the table"}}
+{"method":"presenter.stop","params":{}}

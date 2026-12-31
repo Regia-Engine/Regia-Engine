@@ -29,6 +29,13 @@ use regia_render::{
 
 struct Counting;
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -155,6 +162,9 @@ fn compact_quad() -> CookedMesh {
         stream_color0: Vec::new(),
         morph_targets: Vec::new(),
         skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+        stream_uv1: Vec::new(),
+        deform_weights: Vec::new(),
+        stream_curvature: Vec::new(),
     };
     for (p, uv) in positions.iter().zip(uvs) {
         for c in p {
@@ -2388,6 +2398,9 @@ fn lod_pyramid(screen: [f32; 2]) -> CookedMesh {
         stream_color0: Vec::new(),
         morph_targets: Vec::new(),
         skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+        stream_uv1: Vec::new(),
+        deform_weights: Vec::new(),
+        stream_curvature: Vec::new(),
     };
     for (p, uv) in positions.iter().zip(uvs) {
         for c in p {

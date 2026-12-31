@@ -196,6 +196,7 @@ fn the_first_soft_spawn_creates_nothing() {
     let camera = regia_vfx::gpu::VfxCamera {
         eye: Vec3::new(0.0, 2.0, 12.0),
         target: Vec3::ZERO,
+        up: Vec3::Y,
         fov_y: 0.9,
         near: 0.1,
         far: 500.0,

@@ -285,17 +285,18 @@ pub fn joint_frame_rotation(this: Quat, connected: Quat, rest: Quat, basis: Quat
 
 /// Host facts written beside every run: CPU model, logical CPUs and how busy the host was.
 ///
-/// Linux and Android read `/proc`. macOS runs `sysctl` (`machdep.cpu.brand_string`,
-/// `vm.loadavg`). Windows has no load average: it runs PowerShell for the processor name and
-/// `Win32_Processor.LoadPercentage`, the share of time the CPUs were busy, and falls back to
-/// the `PROCESSOR_IDENTIFIER` variable for the name. Each command gets [`HOST_PROBE_TIMEOUT`].
+/// Linux and Android read `/proc`. FreeBSD and macOS run `sysctl` (`hw.model` or
+/// `machdep.cpu.brand_string`, and `vm.loadavg`). Windows has no load average: it runs
+/// PowerShell for the processor name and `Win32_Processor.LoadPercentage`, the share of time
+/// the CPUs were busy, and falls back to the `PROCESSOR_IDENTIFIER` variable for the name.
+/// Each command gets [`HOST_PROBE_TIMEOUT`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostLoad {
     /// CPU model name, or `unknown` where no source answered.
     pub cpu: String,
     /// Logical CPUs the process may use.
     pub logical_cpus: usize,
-    /// 1-minute load average (Linux, Android, macOS), `None` where the host has none.
+    /// 1-minute load average (Linux, Android, FreeBSD, macOS), `None` where the host has none.
     pub load1: Option<f64>,
     /// Percent of CPU time busy (Windows), `None` elsewhere.
     pub busy_pct: Option<f64>,
@@ -310,8 +311,8 @@ pub fn parse_cpuinfo_model(text: &str) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// The 1-minute load from `/proc/loadavg` text (`0.52 0.58 0.59 1/389 12345`) or from macOS
-/// `sysctl -n vm.loadavg` output (`{ 1.23 1.10 1.00 }`).
+/// The 1-minute load from `/proc/loadavg` text (`0.52 0.58 0.59 1/389 12345`) or from FreeBSD
+/// and macOS `sysctl -n vm.loadavg` output (`{ 1.23 1.10 1.00 }`).
 pub fn parse_load1(text: &str) -> Option<f64> {
     text.split_whitespace()
         .find(|word| *word != "{")

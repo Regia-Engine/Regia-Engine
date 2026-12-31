@@ -179,13 +179,18 @@ pub struct GpuFluid {
     vel: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
     uniform: Params,
+    /// Seconds per [`GpuFluid::step`]. The uniform holds the substep's share of it.
+    step_dt: f32,
+    /// Density times cell size, the pressure scale's divisor.
+    density_dx: f32,
     cellf: wgpu::Buffer,
     particles: u32,
     faces: u32,
     cells: u32,
     /// Red-black SOR sweeps per substep.
     pub iterations: u32,
-    /// Substeps per [`GpuFluid::step`] (each `dt / substeps`).
+    /// Substeps per [`GpuFluid::step`] (each `dt / substeps`; 0 runs nothing). A change counts from the
+    /// next step.
     pub substeps: u32,
 }
 
@@ -463,6 +468,8 @@ impl GpuFluid {
             vel,
             uniform_buf,
             uniform,
+            step_dt: params.dt,
+            density_dx: params.density * d.dx,
             cellf,
             particles,
             faces,
@@ -483,6 +490,13 @@ impl GpuFluid {
         let g_faces = groups(self.faces)?;
         let g_clear = groups((4 * self.faces).max(self.cells))?;
         let g_cells = groups(self.cells)?;
+        // `substeps` is public: the step length follows it, not the count at the upload.
+        let dt = self.step_dt / self.substeps.max(1) as f32;
+        let mut uniform = self.uniform;
+        uniform.accel_dt[3] = dt;
+        uniform.misc[1] = dt / self.density_dx;
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

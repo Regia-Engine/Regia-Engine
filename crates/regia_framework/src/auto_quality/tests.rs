@@ -951,3 +951,44 @@ fn a_slow_probe_smaller_than_the_fullscreen_monitor_steps_nothing_down() {
     assert_eq!(g.detected.unwrap_or_default().tier, "High");
     assert_eq!(render_tier(&app), Some(QualityTier::High));
 }
+
+#[test]
+fn player_picked_low_still_classifies_live_adapter_without_overriding_choice() {
+    let path = temp_path("player-low-live-class");
+    let mut chosen = GameSettings::default();
+    chosen.graphics.choose_preset(GraphicsPreset::Low);
+    assert!(std::fs::write(&path, chosen.to_ron().unwrap_or_default()).is_ok());
+    let mut radeon = AdapterProfile::named("AMD Radeon(TM) Graphics", 0x1002, Some(3153));
+    radeon.class = DeviceClass::Integrated;
+    radeon.total_ram_mib = Some(5877);
+    let mut app = launch(Some(path.clone()), radeon, false);
+    app.update();
+
+    let g = graphics(&app);
+    assert_eq!(
+        (g.preset, g.source()),
+        (GraphicsPreset::Low, PresetSource::Player)
+    );
+    assert!(g.detected.is_none(), "saved player settings stay untouched");
+    assert_eq!(app.world().resource::<AutoQuality>().detections_run(), 0);
+    assert_eq!(render_tier(&app), Some(QualityTier::Low));
+
+    let live = app
+        .world()
+        .resource::<AutoQuality>()
+        .live_classification()
+        .expect("live adapter classification populated even under PresetSource::Player");
+    assert_eq!(live.tier, QualityTier::VeryLow);
+    assert_ne!(live.rule, "fallback");
+    assert!(!live.reason.to_lowercase().contains("unknown gpu"));
+
+    let via_helper = current_classification(app.world()).expect("current_classification");
+    assert_eq!(via_helper.tier, QualityTier::VeryLow);
+    let startup = app
+        .world()
+        .get_resource::<regia_render::StartupAdapterClassification>()
+        .expect("startup classification resource recorded");
+    assert_eq!(startup.detection.tier, QualityTier::VeryLow);
+    assert!(!startup.applied);
+    let _ = std::fs::remove_file(&path);
+}

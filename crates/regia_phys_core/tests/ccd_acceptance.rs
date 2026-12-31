@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use regia_phys_core::constants::{LINEAR_SLOP, PI, SPECULATIVE_DISTANCE};
+use regia_phys_core::float::det_min;
 use regia_phys_core::narrow::Hull;
 use regia_phys_core::{
     BodyDef, BodyId, BodyType, DetMath, Filter, Mode, PinnedLibm, Quaternion, Shape, ShapeDef, StateHash,
@@ -1193,4 +1194,110 @@ fn bullet_scene_snapshot_resume_matches_straight_run() {
         "never observed an active CCD step to snapshot"
     );
     assert!(resumed_mid.is_some());
+}
+
+#[test]
+fn convex_hull_crossing_a_finite_face_between_contact_updates() {
+    let mut world = World::new(WorldDef {
+        gravity: Vec3::ZERO,
+        ..WorldDef::default()
+    });
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Static,
+            Vec3::new(0.0, -0.25, 0.0),
+            ShapeDef::new(Shape::cuboid(2.0, 0.25, 2.0)),
+        ))
+        .unwrap();
+    let mut falling = BodyDef::new(
+        BodyType::Dynamic,
+        Vec3::new(0.0, 0.54, 0.0),
+        ShapeDef::new(Shape::Hull(octahedron(0.5))),
+    );
+    falling.linear_velocity = Vec3::new(0.0, -4.8, 0.0);
+    let on_face = world.create_body(&falling).unwrap();
+    falling.position.x = 2.25;
+    let off_edge = world.create_body(&falling).unwrap();
+    world.step(DT);
+    assert!(
+        world.position(on_face).y - 0.5 >= -LINEAR_SLOP,
+        "{:?}",
+        world.position(on_face)
+    );
+    assert!(
+        world.position(off_edge).y - 0.5 < -LINEAR_SLOP,
+        "{:?}",
+        world.position(off_edge)
+    );
+}
+
+#[test]
+fn finite_face_recovery_follows_the_surface_normal_and_pre_solve_veto() {
+    let mut world = World::new(WorldDef {
+        gravity: Vec3::ZERO,
+        ..WorldDef::default()
+    });
+    let q = Quaternion::new(Vec3::new(0.0, 0.0, 0.382_683_43), 0.923_879_5);
+    let n = q.rotate(Vec3::Y);
+    let mut slab = BodyDef::new(
+        BodyType::Static,
+        n.scale(-0.25),
+        ShapeDef::new(Shape::cuboid(3.0, 0.25, 2.0)),
+    );
+    slab.rotation = q;
+    slab.shape.enable_pre_solve_events = true;
+    world.create_body(&slab).unwrap();
+    let mut falling = BodyDef::new(
+        BodyType::Dynamic,
+        q.rotate(Vec3::new(-1.0, 0.54, 0.0)),
+        ShapeDef::new(Shape::Hull(octahedron(0.5))),
+    );
+    falling.rotation = q;
+    falling.linear_velocity = n.scale(-4.8);
+    let solid = world.create_body(&falling).unwrap();
+    falling.position = q.rotate(Vec3::new(1.0, 0.54, 0.0));
+    let vetoed = world.create_body(&falling).unwrap();
+    world.set_pre_solve(Some(move |a: BodyId, b: BodyId, _p: Vec3, _n: Vec3| {
+        a != vetoed && b != vetoed
+    }));
+    world.step(DT);
+    assert!(n.dot(world.position(solid)) - 0.5 >= -LINEAR_SLOP);
+    assert!(n.dot(world.position(vetoed)) - 0.5 < -LINEAR_SLOP);
+}
+
+/// A light box on a slab under a box 100 times heavier settles deeper than the slop. The contact
+/// solver holds its corners there. Lifting them out of the slab every time they cross the slop
+/// drives the light box into its load until the pair slides apart.
+#[test]
+fn finite_face_recovery_leaves_a_loaded_resting_box_to_the_solver() {
+    let half = 0.25;
+    let mut world = World::new(WorldDef::default());
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Static,
+            Vec3::new(0.0, -0.5, 0.0),
+            ShapeDef::new(Shape::cuboid(10.0, 0.5, 10.0)),
+        ))
+        .unwrap();
+    let [light, heavy] = [(half, 1.0), (3.0 * half + 0.001, 100.0)].map(|(y, density)| {
+        let mut shape = ShapeDef::new(Shape::cuboid(half, half, half));
+        shape.density = density;
+        world
+            .create_body(&BodyDef::new(BodyType::Dynamic, Vec3::new(0.0, y, 0.0), shape))
+            .unwrap()
+    });
+    let mut lowest = f32::MAX;
+    for step in 1..=600 {
+        world.step(DT);
+        let (l, h) = (world.position(light), world.position(heavy));
+        lowest = det_min(lowest, l.y - half);
+        assert!(
+            h.y - l.y > 2.0 * half - 0.1 && (h.x - l.x).abs() < 0.1 && (h.z - l.z).abs() < 0.1,
+            "step {step}: the pair stayed stacked: heavy {h:?}, light {l:?}"
+        );
+    }
+    assert!(
+        lowest < -LINEAR_SLOP,
+        "the load must press past the slop: {lowest}"
+    );
 }

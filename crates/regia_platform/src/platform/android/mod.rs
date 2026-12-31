@@ -74,6 +74,56 @@ pub(crate) fn asset_pack_location(pack: &str) -> Result<Option<std::path::PathBu
     jvm::pack_location(pack)
 }
 
+/// Companion handoff JNI helpers on `RegiaActivity` (`crate::handoff`, ADR-16558).
+pub(crate) fn handoff_start_scan() -> Result<(), ServiceError> {
+    jvm::handoff_start_scan()
+}
+
+pub(crate) fn handoff_scan_state() -> Result<i32, ServiceError> {
+    jvm::handoff_scan_state()
+}
+
+pub(crate) fn handoff_take_scan_result() -> Result<Option<String>, ServiceError> {
+    jvm::handoff_take_scan_result()
+}
+
+pub(crate) fn handoff_scan_error() -> Result<Option<String>, ServiceError> {
+    jvm::handoff_scan_error()
+}
+
+pub(crate) fn handoff_reset_scan() -> Result<(), ServiceError> {
+    jvm::handoff_reset_scan()
+}
+
+pub(crate) fn handoff_take_import_intent() -> Result<Option<crate::handoff::PendingImportIntent>, ServiceError>
+{
+    jvm::handoff_take_import_intent()
+}
+
+pub(crate) fn handoff_open_content_uri(uri: &str) -> Result<std::fs::File, ServiceError> {
+    jvm::handoff_open_content_uri(uri)
+}
+
+pub(crate) fn handoff_send_bundle(
+    target_package: &str,
+    file_path: &str,
+    manifest_json: &str,
+) -> Result<(), ServiceError> {
+    jvm::handoff_send_bundle(target_package, file_path, manifest_json)
+}
+
+pub(crate) fn handoff_send_state() -> Result<i32, ServiceError> {
+    jvm::handoff_send_state()
+}
+
+pub(crate) fn handoff_send_error() -> Result<Option<String>, ServiceError> {
+    jvm::handoff_send_error()
+}
+
+pub(crate) fn handoff_reset_send() -> Result<(), ServiceError> {
+    jvm::handoff_reset_send()
+}
+
 /// `ConnectivityManager.isActiveNetworkMetered()` (`crate::network::active_network_metered`).
 pub(crate) fn active_network_metered() -> Result<Option<bool>, ServiceError> {
     jvm::active_network_metered()
@@ -203,16 +253,22 @@ pub(crate) fn system_locale() -> Option<String> {
     }
 }
 
-/// The Settings font size (`Configuration.fontScale`) through JNI; `None` on failure or a value
-/// that is not a positive finite number.
-pub(crate) fn system_font_scale() -> Option<f32> {
-    match jvm::font_scale() {
-        Ok(scale) if scale.is_finite() && scale > 0.0 => Some(scale),
-        Ok(_) => None,
+/// The accessibility settings Android reports through JNI (ADR-4932, ADR-16831): the font size
+/// (`Configuration.fontScale`), and "Remove animations", which sets the animator duration scale to
+/// 0. High contrast has no setting an app of the minimum API level can read.
+pub(crate) fn os_accessibility_settings() -> crate::OsAccessibilitySettings {
+    let read = |what: &str, value: Result<f32, _>| match value {
+        Ok(value) => Some(value),
         Err(err) => {
-            tracing::warn!(target: "regia_platform", "system_font_scale: {err}");
+            tracing::warn!(target: "regia_platform", "{what}: {err}");
             None
         }
+    };
+    crate::OsAccessibilitySettings {
+        high_contrast: None,
+        text_scale: read("font scale", jvm::font_scale()),
+        reduced_motion: read("animator duration scale", jvm::animator_duration_scale())
+            .map(|scale| scale == 0.0),
     }
 }
 
@@ -341,6 +397,47 @@ pub(crate) fn request_microphone_permission() {
     }
 }
 
+/// Shows the system document picker through the generated activity.
+pub(crate) fn start_document_pick(mimes: &str) -> Result<(), crate::services::ServiceError> {
+    jvm::start_document_pick(mimes)
+}
+
+/// Polls the generated activity's picker: `None` while it shows, then the picked document opened
+/// through the `ContentResolver` descriptor, `Ok(None)` for a cancel, or the error.
+pub(crate) fn poll_document_pick() -> Option<crate::services::PickResult> {
+    use crate::services::{PickStage, ServiceError};
+    let (state, error) = match jvm::document_pick_state() {
+        Ok(state) => state,
+        Err(err) => return Some(Err(err)),
+    };
+    match PickStage::from_code(state) {
+        PickStage::Pending => None,
+        PickStage::Cancelled => Some(Ok(None)),
+        PickStage::Failed => Some(Err(ServiceError::Os {
+            operation: "pick_document",
+            message: error,
+        })),
+        PickStage::Idle => Some(Err(ServiceError::Os {
+            operation: "pick_document",
+            message: "the pick was superseded by a newer request".to_owned(),
+        })),
+        PickStage::Picked => Some(match jvm::take_picked_document() {
+            Ok((name, fd, _)) if fd >= 0 => {
+                use std::os::fd::FromRawFd;
+                // SAFETY: `ParcelFileDescriptor.detachFd()` handed this process sole ownership of
+                // `fd`; nothing on the Java side closes or reuses it, so the `File` may own it.
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                Ok(Some((name, file)))
+            }
+            Ok((_, _, message)) => Err(ServiceError::Os {
+                operation: "pick_document",
+                message,
+            }),
+            Err(err) => Err(err),
+        }),
+    }
+}
+
 /// Android input methods draw their own candidate strip on the soft keyboard: there is no
 /// candidate window to place, so the caret rect is not passed on (ADR-7208).
 pub(crate) fn set_ime_cursor_area(_window: &winit::window::Window, _rect: [f32; 4]) {}
@@ -376,6 +473,24 @@ pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo> {
         Err(err) => {
             tracing::warn!(target: "regia_platform", "gamepad device query failed: {err}");
             Vec::new()
+        }
+    }
+}
+
+/// The latest controller axis values the generated activity recorded, one entry per device that
+/// has moved an axis since it connected (specs 11 § 6, ADR-16084).
+///
+/// The GameActivity native glue passes only touchscreen motion events to the engine, so the
+/// activity records joystick `MotionEvent`s itself and this reads its snapshot. `None` when the
+/// activity has no `regiaPadAxes()` (a project generated before it existed; checked once per
+/// process) or the call fails.
+pub fn native_pad_axes() -> Option<Vec<crate::NativePadAxes>> {
+    match jvm::pad_axes() {
+        Ok(Some(snapshot)) => Some(crate::NativePadAxes::from_snapshot(&snapshot)),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(target: "regia_platform", "controller axis query failed: {err}");
+            None
         }
     }
 }

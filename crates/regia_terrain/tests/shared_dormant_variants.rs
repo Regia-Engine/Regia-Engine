@@ -21,7 +21,7 @@
 
 use regia_terrain::gpu::{
     shader_sources, shared_source, without_aniso_footprint, without_cloud_map, without_cost_views,
-    without_ground_look, without_surface_weather,
+    without_grass_far, without_ground_look, without_surface_weather,
 };
 
 /// Every source a shared colour pipeline compiles before the footprint and cloud choices (as in
@@ -31,7 +31,9 @@ fn shared_sources() -> Vec<(String, String)> {
     for hw_height in [false, true] {
         for lights in [false, true] {
             let full = shared_source(hw_height, lights);
-            let stripped = without_surface_weather(&without_cost_views(&without_ground_look(&full)));
+            let stripped = without_surface_weather(&without_cost_views(&without_ground_look(
+                &without_grass_far(&full),
+            )));
             out.push((format!("hw height {hw_height}, lights {lights}, full"), full));
             out.push((
                 format!("hw height {hw_height}, lights {lights}, stripped"),

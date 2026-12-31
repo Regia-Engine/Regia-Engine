@@ -43,13 +43,13 @@ pub struct RegistryBuildReport {
 /// Reads the cooked header of `path` from its first bytes. `None` when the file is missing or is
 /// not a cooked file.
 pub fn read_cooked_header(path: &Path) -> Option<CookedHeader> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = regia_asset::cook_set::with_resolved(path, |p| std::fs::File::open(p)).ok()?;
     let mut prefix = Vec::with_capacity(HEADER_PREFIX);
     file.take(HEADER_PREFIX as u64).read_to_end(&mut prefix).ok()?;
     match decode_header(&prefix) {
         Some(header) => Some(header),
         // A long dependency list: the header did not fit in the prefix.
-        None if prefix.len() == HEADER_PREFIX => decode_header(&std::fs::read(path).ok()?),
+        None if prefix.len() == HEADER_PREFIX => decode_header(&regia_asset::cook_set::read(path).ok()?),
         None => None,
     }
 }
@@ -88,7 +88,7 @@ pub(crate) fn registry_entries_in(
     let records = entries
         .iter()
         .map(|entry| {
-            let file = cache_dir.join(cooked_file_name(entry.id));
+            let file = regia_asset::cook_set::resolve(&cache_dir.join(cooked_file_name(entry.id)));
             let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
             let dependencies: Vec<AssetId> = match read_cooked_header(&file) {
                 Some(header) => header

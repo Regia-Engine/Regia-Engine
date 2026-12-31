@@ -40,7 +40,7 @@ Errors:
 - `F0002`: a missing or empty `name`, both `ies` and `path`, a `path` that is absolute or uses `..`, LM-63 text that does not parse (the message names the
   field, for example `ies: unexpected end of file while reading candela values`), a profile with no light, or a
   non-numeric `scale` / `rotation`.
-- `F0003`: an unknown `name` with no `ies` or `path`, an unreadable `path`, an entity that does not exist or is
+- `F0003`: an unknown `name` with no `ies` or `path`, an unreadable `path` (or one over 256 MiB), an entity that does not exist or is
   not a point or spot light.
 
 Without `entity`, the call only fills the library. Every light whose `LightProfile.profile` names an entry is
@@ -88,8 +88,9 @@ point and spot light that has a `LightSourceSize` as if it carried a `LightSourc
 instead of the representative point (ADR-1367). A resolved glossy highlight then takes the sphere's flat-topped shape
 (`an_ltc_sphere_follows_the_resolved_highlight_closer_than_the_representative_point` in
 `regia_pt/tests/source_size_parity.rs`), and a sphere below a surface's horizon still lights it. The LTC form trades a
-few percent on rough lobes for that (the roughness table below). Lights without a size, the Mobile lite shader and
-the terrain pass are unchanged.
+few percent on rough lobes for that (the roughness table below). Lights without a size are unchanged. The terrain
+pass has no LTC binding, so it keeps the representative point. The Mobile lite shader shades a marked sphere
+through the LTC tables (below).
 
 `render.set_sized_light_ltc {enabled}` sets it (error `sized_light_ltc_bad_enabled`); `render.sized_light_ltc` reads
 `{ enabled, marked_lights, preset, applies_to }`, where `marked_lights` counts the last extracted frame's lights shaded
@@ -137,9 +138,10 @@ fields with `editor.set_property`, like any other component.
     marked light is brighter than the same unmarked light near it: by `(d² + 1) / d²`, twice at 1 m and 1 % at 10 m.
   - Under an angular radius of about 1.1° (`r / d` below 0.02), the polygon's edge sum is `f32` noise, so the
     light takes the representative point there with the same `1 / d²`.
-  - Clearcoat, sheen, anisotropic, skin and hair materials also keep the representative point, which models their
-    lobes. The terrain's shared pass keeps it too (it has no LTC binding). All of them use the magnitude of the
-    radius, so they shade the light normally.
+  - Clearcoat, sheen, anisotropic, skin and hair materials on the desktop forward also keep the representative
+    point, which models their lobes. The Mobile lite shader has none of those lobes: it shades the standard surface
+    through the tables (below). The terrain's shared pass keeps the representative point too (it has no LTC
+    binding). All of them use the magnitude of the radius, so they shade the light normally.
 
 ## Known limits
 
@@ -156,7 +158,12 @@ fields with `editor.set_property`, like any other component.
   at the luminaire's tilt, 0° (as photometered) in the plain lookups and the cooked profile, another angle through
   `IesFile::candela_tilted` and `CookedIesProfile::from_file_tilted`. A file whose factor at 0° is not 1 therefore
   cooks a different peak than before.
-- The Mobile forward has no sphere specular and ignores `LightSourceLtc`.
+- A sized light without `LightSourceLtc` keeps the punctual specular on the Mobile forward. A marked sphere
+  (negative source radius) is shaded through the LTC tables, diffuse and specular, the same 12-gon as the
+  desktop forward. Under an angular tangent of 0.02 the 12-gon is `f32` noise, so the Mobile forward uses the
+  representative point and its energy term with the physical `1/d²` falloff. A custom polynomial falloff keeps
+  the punctual specular. The form factor at the sphere's centre is finite (the clamped cosine sees the
+  hemisphere); a zero radius contributes nothing.
 - **The LTC tables under-read a glossy lobe's far tail.** On a glossy floor (perceptual roughness 0.3, metal) lit by
   a marked sphere, the highlight is within 1.4 % of a brute-force integral and the floor's total reflected energy
   within 3.1 % (the representative point: 47 %), but points far off the highlight, under a tenth of its peak, read

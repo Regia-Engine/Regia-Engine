@@ -17,6 +17,7 @@ use crate::hash::{Mix, StateHash};
 use crate::linalg::Vec3;
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 
+use super::retention::{ContactCandidate, ContactRetention, HeldRestore};
 use super::solver::{ContactQuery, DirectionFlags, PairResponse, StepParams, planar_direction};
 
 /// A body's collision layers: the layers it is in and the layers it meets.
@@ -145,6 +146,17 @@ pub struct PairOutcome {
     pub response: PairResponse,
 }
 
+impl PairOutcome {
+    /// Whether the pair touched but got no response because contact retention or
+    /// [`ContactHooks::select_contacts`] dropped it. [`Self::impulse`] and [`Self::removed_speed`]
+    /// are then the scores of [`ContactCandidate`]: what the contact would have exchanged without
+    /// bounce, not what the bodies received.
+    #[must_use]
+    pub fn dropped(&self) -> bool {
+        self.touching && !self.response.enabled
+    }
+}
+
 /// The game's hooks into [`crate::collide::step::step_contacts`]. Every method has a neutral
 /// default; [`NoHooks`] uses them all.
 pub trait ContactHooks<U>: ContactPolicy<U> {
@@ -207,6 +219,67 @@ pub trait ContactHooks<U>: ContactPolicy<U> {
     ) -> (f32, f32) {
         let _ = (a, b, contact);
         (0.0, det_max(closing, 0.0))
+    }
+
+    /// [`Self::custom_response`] with the pair's [`PairResponse::share`] flags: `share[0]` is
+    /// `false` when `a` must not move. The step calls this method; the default forwards to
+    /// [`Self::custom_response`] without the flags.
+    fn custom_response_shared(
+        &mut self,
+        a: &mut CollideBody<U>,
+        b: &mut CollideBody<U>,
+        contact: PairContact,
+        closing: f32,
+        share: [bool; 2],
+    ) -> (f32, f32) {
+        let _ = share;
+        self.custom_response(a, b, contact, closing)
+    }
+
+    /// Put `body` (index `index` of the step's slice) back to a contact the game held during its
+    /// motion, such as a terrain contact, before pairs respond.
+    ///
+    /// Asked once per moving body of a pair, in body order, after the first detection. `swept`
+    /// says whether any pair of the body had a swept contact. When a body is restored, detection
+    /// runs once more over the same pairs from the restored positions; pairs that only the
+    /// restored positions would form are not searched for. A non-finite answer is ignored. The
+    /// default restores nothing.
+    fn restore_held(&mut self, index: usize, body: &CollideBody<U>, swept: bool) -> Option<HeldRestore> {
+        let _ = (index, body, swept);
+        None
+    }
+
+    /// The step's contact retention, read once per step. The default keeps every contact.
+    fn retention(&self) -> ContactRetention {
+        ContactRetention::All
+    }
+
+    /// Whether [`ContactRetention::LastAccepted`] keeps only one contact of `body`.
+    fn single_contact(&self, body: &CollideBody<U>) -> bool {
+        let _ = body;
+        false
+    }
+
+    /// Sort key of a pair in [`ContactRetention::LastAccepted`]: lower keys are visited first, so
+    /// the highest accepted key of a body wins. It must depend only on simulation state. The
+    /// default is the pair order `[index of a, index of b, 0]`.
+    fn retention_key(&self, a: &CollideBody<U>, b: &CollideBody<U>, pair: (usize, usize)) -> [u64; 3] {
+        let _ = (a, b);
+        [pair.0 as u64, pair.1 as u64, 0]
+    }
+
+    /// Whether the step calls [`Self::select_contacts`], which makes it detect the contact of
+    /// every pair before the first response.
+    fn wants_candidates(&self) -> bool {
+        false
+    }
+
+    /// Edit the whole candidate list between detection and response, after the step's own
+    /// [`ContactRetention`]. Candidates are in pair order; only
+    /// [`ContactCandidate::accepted`], [`ContactCandidate::impulse`],
+    /// [`ContactCandidate::closing`] and [`ContactCandidate::response`] are read back.
+    fn select_contacts(&mut self, bodies: &[CollideBody<U>], candidates: &mut [ContactCandidate]) {
+        let _ = (bodies, candidates);
     }
 
     /// Called once per pair after the solver, in pair order, before the ground pass.

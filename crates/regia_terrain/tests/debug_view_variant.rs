@@ -20,7 +20,7 @@ use regia_render::{
 };
 use regia_terrain::gpu::{
     shared_source, without_aniso_footprint, without_cloud_map, without_cost_views, without_debug_views,
-    without_ground_look, without_surface_weather,
+    without_grass_far, without_ground_look, without_surface_weather,
 };
 use regia_terrain::{
     CdlodConfig, LayerDesc, LayerTextures, MaterialParams, Rgba8Image, TerrainLayers, TerrainMap,
@@ -76,7 +76,7 @@ fn without_debug_views_strips_markers_and_validates_all_shared_variants() {
         for lights in [false, true] {
             let full = shared_source(hw_height, lights);
             let stripped = without_debug_views(&without_cloud_map(&without_surface_weather(
-                &without_cost_views(&without_ground_look(&full)),
+                &without_cost_views(&without_ground_look(&without_grass_far(&full))),
             )));
             assert!(!marker_lines(&stripped, "// @debug-views"));
             assert!(!stripped.contains("sim_height_w(in_world.xz)"));
@@ -114,6 +114,10 @@ fn without_debug_views_strips_markers_and_validates_all_shared_variants() {
     assert_eq!(
         without_debug_views(&without_cloud_map(&base)),
         without_cloud_map(&without_debug_views(&base))
+    );
+    assert_eq!(
+        without_debug_views(&without_grass_far(&base)),
+        without_grass_far(&without_debug_views(&base))
     );
     assert_eq!(
         without_debug_views(&without_aniso_footprint(&base)),

@@ -716,13 +716,13 @@ pub fn poses_hash(fragments: &[Fragment], start_frame: u64, fps: f32, frame: u64
 // ---------------------------------------------------------------------------------------------
 
 /// The frame the debris poses are computed for. With `auto` the [`DebrisPlugin`] advances it by
-/// one each `Update`; a host with its own frame number (a sequence player, a render-out loop)
+/// 60 per gameplay second; a host with its own frame number (a sequence player, a render-out loop)
 /// clears `auto` and writes `frame` itself, so debris is a pure function of that number.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DebrisClock {
     /// The current frame.
     pub frame: u64,
-    /// Advance by one per `Update`.
+    /// Advance with gameplay time.
     pub auto: bool,
 }
 
@@ -864,8 +864,10 @@ impl DebrisBursts {
     ///
     /// [`DebrisError`] when too many bursts are alive or the spec holds no fragment.
     pub fn spawn(&mut self, spec: DebrisSpec, ground: &dyn Fn(f32, f32) -> f32) -> Result<u64, DebrisError> {
-        self.bursts.retain(|b| !b.removed);
-        if self.bursts.len() >= MAX_BURSTS {
+        // A removed burst with entities waits for `drive_debris` to despawn them.
+        self.bursts
+            .retain(|b| !b.removed || b.entities.iter().any(Option::is_some));
+        if self.len() >= MAX_BURSTS {
             return Err(DebrisError::TooManyBursts);
         }
         let fragments = build_fragments(&spec, ground);
@@ -953,11 +955,13 @@ impl DebrisBursts {
     }
 }
 
-/// A paused app holds the clock: its idle frames depend on how fast its clients talk to it
-/// (ADR-2633).
+/// Advances the clock with gameplay time. Held time (a pause, a suspended app) holds the clock: how
+/// many idle frames a paused app runs depends on how fast its clients talk to it (ADR-2633).
 pub(crate) fn tick_debris_clock(time: Option<Res<regia_app::Time>>, mut clock: ResMut<DebrisClock>) {
-    if clock.auto && !time.is_some_and(|time| time.paused) {
-        clock.frame += 1;
+    let frames = crate::frame_clock::frames_this_update(time.as_deref());
+    // Written only when it moves, so that a held clock is not marked as changed.
+    if clock.auto && frames > 0 {
+        clock.frame = clock.frame.saturating_add(frames);
     }
 }
 
@@ -1499,6 +1503,10 @@ mod tests {
 
     fn app_with_burst(frames_to_run: u64) -> (App, u64) {
         let mut app = App::new();
+        // One clock frame per update.
+        app.insert_resource(regia_app::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 60.0),
+        ));
         app.add_plugins(DebrisPlugin);
         *app.world_mut().resource_mut::<DebrisMeshLibrary>() = library();
         let mut s = spec();
@@ -1662,6 +1670,55 @@ mod tests {
                 now, *tick,
                 "fragment {index} rewrote Transform while its pose was unchanged"
             );
+        }
+    }
+
+    /// A burst removed and replaced within one frame still takes its fragment entities with it.
+    #[test]
+    fn a_burst_spawned_after_a_removal_does_not_leave_the_old_entities() {
+        let mut app = App::new();
+        app.add_plugins(DebrisPlugin);
+        for clear in [false, true] {
+            let entity = app.world_mut().spawn(DebrisFragment { burst: 0, index: 0 }).id();
+            let mut bursts = app.world_mut().resource_mut::<DebrisBursts>();
+            let id = bursts.spawn(spec(), &flat).expect("burst");
+            bursts.bursts.last_mut().expect("just added").entities[0] = Some(entity);
+            if clear {
+                bursts.clear();
+            } else {
+                assert!(bursts.remove(id));
+            }
+            // A removed burst does not count toward the cap while its entities wait.
+            for _ in 0..MAX_BURSTS {
+                bursts.spawn(spec(), &flat).expect("room for a full set");
+            }
+            bursts.clear();
+            app.update();
+            assert!(app.world().get_entity(entity).is_err(), "clear: {clear}");
+            assert!(app.world().resource::<DebrisBursts>().bursts.is_empty());
+        }
+    }
+
+    fn debris_frames(time: regia_app::Time, updates: u32, hz: f64) -> u64 {
+        let mut world = World::new();
+        world.insert_resource(time);
+        world.init_resource::<DebrisClock>();
+        crate::frame_clock::run_at(&mut world, tick_debris_clock, updates, hz);
+        world.resource::<DebrisClock>().frame
+    }
+
+    #[test]
+    fn the_debris_clock_runs_at_60_frames_a_second_at_any_update_rate() {
+        for hz in [30_u32, 60, 144] {
+            let frames = debris_frames(regia_app::Time::default(), 2 * hz, f64::from(hz));
+            assert_eq!(frames, 120, "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn held_gameplay_time_holds_the_debris_clock() {
+        for (case, time) in crate::frame_clock::held_times().into_iter().enumerate() {
+            assert_eq!(debris_frames(time, 5, 60.0), 0, "case {case}");
         }
     }
 }

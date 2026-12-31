@@ -899,6 +899,12 @@ pub struct AccessibilitySettings {
     /// [`regia_input::PhoneVibration`]. Missing in older files (`1`). ADR-3464.
     #[serde(default = "unit_scale")]
     pub vibration_scale: f32,
+    /// Follow the OS accessibility settings while the game runs (ADR-16831): the OS text size
+    /// multiplies [`Self::text_scale`], and OS high contrast or reduced motion turns
+    /// [`Self::high_contrast`] or [`Self::reduced_motion`] on in effect without writing them. Off:
+    /// only the choices here count. Missing in older files (on).
+    #[serde(default = "on")]
+    pub follow_os: bool,
     /// Per-player input assists, overlaid on [`Self::input_assists`]. Missing in older files.
     #[serde(default)]
     #[reflect(ignore)]
@@ -918,6 +924,10 @@ fn full_rumble() -> f32 {
 
 fn unit_scale() -> f32 {
     1.0
+}
+
+fn on() -> bool {
+    true
 }
 
 /// The player's caption choice (spec 36 § 9): nothing, spoken lines, or spoken lines and sound captions.
@@ -989,6 +999,7 @@ impl Default for AccessibilitySettings {
             text_scale: 1.0,
             reduced_motion: false,
             high_contrast: false,
+            follow_os: true,
             color_scheme: None,
             subtitle_mode: None,
             input_assists: std::collections::BTreeMap::new(),
@@ -1681,6 +1692,7 @@ fn apply_and_persist_settings(world: &mut World) {
         return;
     };
     if !settings_ref.is_changed() {
+        follow_os_motion(world);
         return;
     }
     let detector_wrote = world.remove_resource::<DetectorWrote>().is_some();
@@ -1805,7 +1817,31 @@ fn apply_accessibility(world: &mut World, settings: &GameSettings) {
     {
         *live = wanted;
     }
+    let follow = regia_ui::scale::FollowOsAccessibility(settings.accessibility.follow_os);
+    if world.get_resource::<regia_ui::scale::FollowOsAccessibility>() != Some(&follow) {
+        world.insert_resource(follow);
+    }
     publish_scene_motion(world, &settings.accessibility);
+}
+
+/// The OS reduced-motion setting changed while the settings did not: the camera scales and the
+/// motion-blur bit follow it in this frame (ADR-16831).
+fn follow_os_motion(world: &mut World) {
+    if !world.is_resource_changed::<regia_platform::OsAccessibility>() {
+        return;
+    }
+    let settings = world.resource::<GameSettings>().clone();
+    publish_scene_motion(world, &settings.accessibility);
+    apply_motion_comfort(world, &settings, false);
+}
+
+/// Whether the player, or the OS while it is followed, asks for reduced motion.
+fn reduced_motion_in_force(world: &World, settings: &AccessibilitySettings) -> bool {
+    settings.reduced_motion
+        || (settings.follow_os
+            && world
+                .get_resource::<regia_platform::OsAccessibility>()
+                .is_some_and(|os| os.current().wants_reduced_motion()))
 }
 
 /// Copies the input assists, mono audio, the color-vision filter and the rumble scale (ADR-2646)
@@ -1932,17 +1968,22 @@ impl SceneMotion {
     /// Highest gameplay field of view the override applies, degrees. Matches the rig fov node.
     pub const FOV_MAX_DEG: f32 = 170.0;
 
-    /// The scales [`AccessibilitySettings`] asks the cameras to use.
+    /// The scales [`AccessibilitySettings`] asks the cameras to use. The live resource also follows
+    /// the OS reduced-motion setting ([`AccessibilitySettings::follow_os`]).
     #[must_use]
     pub fn from_accessibility(settings: &AccessibilitySettings) -> Self {
+        Self::resolve(settings, settings.reduced_motion)
+    }
+
+    fn resolve(settings: &AccessibilitySettings, reduced_motion: bool) -> Self {
         let shake = if settings.camera_shake_scale.is_finite() {
             settings.camera_shake_scale.clamp(0.0, 1.0)
         } else {
             0.0
         };
         Self {
-            shake_scale: if settings.reduced_motion { 0.0 } else { shake },
-            bob_scale: if settings.reduced_motion { 0.0 } else { 1.0 },
+            shake_scale: if reduced_motion { 0.0 } else { shake },
+            bob_scale: if reduced_motion { 0.0 } else { 1.0 },
             fov_override_deg: settings.fov_override_deg.and_then(|degrees| {
                 if degrees.is_finite() {
                     Some(degrees.clamp(Self::FOV_MIN_DEG, Self::FOV_MAX_DEG))
@@ -1963,7 +2004,7 @@ impl SceneMotion {
 /// Writes [`SceneMotion`] from `settings` on every apply, including the defaults, so a camera
 /// system sees reduced motion even when the other accessibility fields are unchanged.
 fn publish_scene_motion(world: &mut World, settings: &AccessibilitySettings) {
-    let wanted = SceneMotion::from_accessibility(settings);
+    let wanted = SceneMotion::resolve(settings, reduced_motion_in_force(world, settings));
     if world
         .get_resource::<SceneMotion>()
         .is_none_or(|live| *live != wanted)
@@ -1985,8 +2026,8 @@ struct MotionBlurMemory {
 
 /// The motion-blur bit the player forces, if any. Reduced motion is off, and it wins over
 /// [`AccessibilitySettings::motion_blur`].
-fn forced_motion_blur(accessibility: &AccessibilitySettings) -> Option<bool> {
-    if accessibility.reduced_motion {
+fn forced_motion_blur(world: &World, accessibility: &AccessibilitySettings) -> Option<bool> {
+    if reduced_motion_in_force(world, accessibility) {
         Some(false)
     } else {
         accessibility.motion_blur
@@ -2001,7 +2042,7 @@ fn apply_motion_comfort(world: &mut World, settings: &GameSettings, rebuilt: boo
     if rebuilt {
         return;
     }
-    let forced = forced_motion_blur(&settings.accessibility);
+    let forced = forced_motion_blur(world, &settings.accessibility);
     let mut memory = world
         .get_resource::<MotionBlurMemory>()
         .copied()
@@ -2039,6 +2080,23 @@ struct AppliedOverrides(Option<u32>, Option<u32>);
 /// The finite override value, or `None`.
 fn finite(v: Option<f32>) -> Option<f32> {
     v.filter(|v| v.is_finite())
+}
+
+/// Publishes the user render scale for the resolution policy (ADR-16436).
+///
+/// `None` clears the user scale. An existing override resource keeps its other fields.
+fn publish_user_render_scale(world: &mut World, scale: Option<f32>) {
+    let user = scale
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.25, 1.0));
+    if let Some(mut overrides) = world.get_resource_mut::<regia_render::ResolutionScaleOverrides>() {
+        overrides.user = user;
+        return;
+    }
+    world.insert_resource(regia_render::ResolutionScaleOverrides {
+        user,
+        ..Default::default()
+    });
 }
 
 /// Writes the `render_scale` and `shadow_quality` overrides of `graphics` onto `profile`
@@ -2090,8 +2148,16 @@ pub(crate) fn apply_packaged_startup(world: &mut World) {
 /// the player's force overwrites it, so [`apply_motion_comfort`] can restore it later.
 fn apply_preset(world: &mut World, settings: &GameSettings) -> bool {
     let preset = if let Some(packaged) = crate::packaged_config::active_profile(world) {
+        if !world.contains_resource::<regia_render::StartupAutoTier>() {
+            world.insert_resource(regia_render::StartupAutoTier { enabled: false });
+        }
         PresetChoice::Packaged(packaged)
     } else if settings.graphics.source() != PresetSource::Unset {
+        if settings.graphics.source() == PresetSource::Player
+            && !world.contains_resource::<regia_render::StartupAutoTier>()
+        {
+            world.insert_resource(regia_render::StartupAutoTier { enabled: false });
+        }
         PresetChoice::Tier(settings.graphics.preset)
     } else {
         return false;
@@ -2103,6 +2169,7 @@ fn apply_preset(world: &mut World, settings: &GameSettings) -> bool {
     if world.get_resource::<AppliedPreset>().and_then(|a| a.0) == Some(preset)
         && world.get_resource::<AppliedOverrides>() == Some(&overrides)
     {
+        publish_user_render_scale(world, finite(settings.graphics.render_scale));
         return false;
     }
     if !world.contains_resource::<regia_render::RenderSettings>() {
@@ -2130,12 +2197,13 @@ fn apply_preset(world: &mut World, settings: &GameSettings) -> bool {
         .resource::<regia_render::RenderSettings>()
         .profile
         .motion_blur;
-    let forced = forced_motion_blur(&settings.accessibility);
+    let forced = forced_motion_blur(world, &settings.accessibility);
     apply_graphics_overrides(
         &mut world.resource_mut::<regia_render::RenderSettings>().profile,
         &settings.graphics,
         forced,
     );
+    publish_user_render_scale(world, finite(settings.graphics.render_scale));
     world.insert_resource(overrides);
     world.insert_resource(AppliedPreset(
         Some(preset),
@@ -2157,6 +2225,29 @@ fn apply_preset(world: &mut World, settings: &GameSettings) -> bool {
         PresetChoice::Packaged(preset) => {
             tracing::info!(target: "regia_framework", "packaged render profile {}", preset.name());
         }
+    }
+    // If the runtime device, surface, and warm queue are already live (e.g., player changed
+    // preset in the menu), warm the newly selected profile in the background so entering a
+    // match compiles zero pipelines on the frame thread.
+    if world.contains_resource::<regia_render::RenderDevice>()
+        && let Some(format) = world
+            .get_resource::<regia_render::WindowSurfaces>()
+            .and_then(regia_render::WindowSurfaces::primary_format)
+        && let Some(queue) = world
+            .get_resource::<regia_render::PipelineWarmQueue>()
+            .filter(|q| q.is_started() && !q.is_shutting_down() && q.engine_jobs())
+            .cloned()
+    {
+        let render_settings = world.resource::<regia_render::RenderSettings>().clone();
+        let warm_frame = regia_render::pipeline_warm::boot_warm_frame(
+            &render_settings,
+            world.get_resource::<regia_render::Environment>(),
+        );
+        queue.push(
+            regia_render::WarmTier::Menu,
+            "preset switch canonical frame",
+            regia_render::pipeline_warm::frame_job_handoff(warm_frame, format, queue.clone()),
+        );
     }
     true
 }
@@ -2586,6 +2677,77 @@ mod tests {
         assert_eq!(live.text_scale, 1.5);
         assert!(live.reduced_motion);
         assert!(live.high_contrast);
+    }
+
+    #[test]
+    fn following_the_os_is_on_in_older_files_and_reaches_the_ui() {
+        let mut settings = GameSettings::default();
+        assert!(settings.accessibility.follow_os);
+        settings.accessibility.follow_os = false;
+        let text = settings.to_ron().expect("serializes");
+        assert_eq!(GameSettings::from_ron(&text).expect("parses"), settings);
+        // A file saved before the field existed.
+        // `to_ron` writes everything on one line.
+        let older_text = text.replace(",follow_os:false", "");
+        assert_ne!(older_text, text, "the field is written: {text}");
+        let older = GameSettings::from_ron(&older_text).expect("older file parses");
+        assert!(older.accessibility.follow_os);
+
+        let mut app = make_app(None);
+        app.update();
+        assert_eq!(
+            *app.world().resource::<regia_ui::FollowOsAccessibility>(),
+            regia_ui::FollowOsAccessibility(true)
+        );
+        app.world_mut()
+            .resource_mut::<GameSettings>()
+            .accessibility
+            .follow_os = false;
+        app.update();
+        assert_eq!(
+            *app.world().resource::<regia_ui::FollowOsAccessibility>(),
+            regia_ui::FollowOsAccessibility(false)
+        );
+    }
+
+    #[test]
+    fn os_reduced_motion_calms_the_cameras_in_the_same_frame() {
+        let mut app = make_app(None);
+        app.insert_resource(regia_render::RenderSettings::default());
+        app.update();
+        app.world_mut()
+            .resource_mut::<regia_render::RenderSettings>()
+            .profile
+            .motion_blur = true;
+        app.update();
+        let shake = |app: &App| app.world().resource::<SceneMotion>().shake_scale;
+        let blur = |app: &App| {
+            app.world()
+                .resource::<regia_render::RenderSettings>()
+                .profile
+                .motion_blur
+        };
+        assert_eq!((shake(&app), blur(&app)), (1.0, true));
+        let calm = regia_platform::OsAccessibilitySettings {
+            reduced_motion: Some(true),
+            ..Default::default()
+        };
+        regia_platform::report_os_accessibility(app.world_mut(), calm);
+        app.update();
+        assert_eq!((shake(&app), blur(&app)), (0.0, false));
+        regia_platform::report_os_accessibility(app.world_mut(), Default::default());
+        app.update();
+        assert_eq!((shake(&app), blur(&app)), (1.0, true), "both come back");
+
+        // Not following the OS leaves the player's own choice.
+        regia_platform::report_os_accessibility(app.world_mut(), calm);
+        app.update();
+        app.world_mut()
+            .resource_mut::<GameSettings>()
+            .accessibility
+            .follow_os = false;
+        app.update();
+        assert_eq!((shake(&app), blur(&app)), (1.0, true));
     }
 
     #[test]

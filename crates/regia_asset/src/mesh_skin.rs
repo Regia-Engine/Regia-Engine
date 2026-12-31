@@ -16,15 +16,19 @@ use crate::cooked::{CookedMeshValidationError, MeshValidationError};
 ///
 /// Version 1 is every payload without the field (importer 1.7.0 and earlier, with or without
 /// `lod_metric`). Version 2 appends the skin, colour and morph blocks. Version 3 appends
-/// [`crate::CookedMesh::skin_influences`] (ADR-1622). A v1 payload loads with none of the v2
-/// blocks, and a v1 or v2 payload loads with four influences
-/// ([`crate::CookedMesh::from_postcard`]); `regia upgrade-project` rewrites cooked files with
-/// [`migrate_cooked_mesh_file`].
-pub const COOKED_MESH_FORMAT_VERSION: u32 = 3;
+/// [`crate::CookedMesh::skin_influences`] (ADR-1622). Version 4 appends
+/// [`crate::CookedMesh::stream_uv1`] (`TEXCOORD_1` as `f32x2` little-endian bytes per vertex,
+/// ADR-16579), [`crate::CookedMesh::deform_weights`] (ADR-15400) and an optional
+/// [`crate::CookedMesh::stream_curvature`] (`CURVATURE`, ADR-16822), all in the one version step
+/// (ADR-16983). A v1 payload loads with none of the v2 blocks, a v1 or v2 payload loads with
+/// four influences, and a v1, v2 or v3 payload loads with no UV1, no deform channel and no
+/// curvatures ([`crate::CookedMesh::from_postcard`]);
+/// `regia upgrade-project` rewrites cooked files with [`migrate_cooked_mesh_file`].
+pub const COOKED_MESH_FORMAT_VERSION: u32 = 4;
 
 /// The cooked-mesh versions a migration step reads from (`cargo xtask check-formats`).
 pub fn cooked_mesh_migration_sources() -> Vec<u32> {
-    vec![1, 2]
+    vec![1, 2, 3]
 }
 
 /// Serde shape of the cooked mesh payload, for `cargo xtask check-formats`.
@@ -571,6 +575,33 @@ pub fn unpack_colors_unorm16(bytes: &[u8]) -> Vec<[f32; 4]> {
         .collect()
 }
 
+/// Pack `[f32; 2]` UV1 (`TEXCOORD_1`) pairs to little-endian `f32x2` bytes (8 bytes per vertex).
+#[must_use]
+pub fn pack_uv1_f32(uv1: &[[f32; 2]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(uv1.len() * 8);
+    for &[u, v] in uv1 {
+        out.extend_from_slice(&u.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Unpack little-endian `f32x2` bytes to `[f32; 2]` UV1 (`TEXCOORD_1`) pairs.
+#[must_use]
+pub fn unpack_uv1_f32(bytes: &[u8]) -> Vec<[f32; 2]> {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| {
+            [
+                f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+            ]
+        })
+        .collect()
+}
+
 fn pack_joints(joints: &[[u16; 4]], width: CookedJointWidth) -> Vec<u8> {
     let mut out = Vec::with_capacity(joints.len() * 4 * width.bytes());
     for set in joints {
@@ -645,8 +676,9 @@ fn unpack_f16x3(bytes: &[u8]) -> Vec<[f32; 3]> {
 /// ([`crate::CookedMesh::from_postcard`]) and re-encoded; the header keeps every field but the
 /// payload length. Returns `Ok(None)` when the file is not a cooked mesh or is already current.
 ///
-/// A v1 mesh gains no skin, colour or morph data, and a v1 or v2 mesh gains
-/// `skin_influences` 4, so it draws exactly as it loaded before.
+/// A v1 mesh gains no skin, colour or morph data, a v1 or v2 mesh gains `skin_influences` 4,
+/// and a v1, v2 or v3 mesh gains an empty `stream_uv1` and an empty deform channel (every vertex
+/// free), so it draws and dents exactly as it loaded before.
 pub fn migrate_cooked_mesh_file(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let Some(version) = cooked_mesh_file_version(bytes)? else {
         return Ok(None);

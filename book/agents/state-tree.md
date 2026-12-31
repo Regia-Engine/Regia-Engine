@@ -76,6 +76,9 @@ StateTreeDef(
 
 - `enter_set` writes literals (`Bool`, `Int`, `Float`, `String`) to the blackboard, in key order, when the state becomes
   active and before its tasks first tick. Tasks read their settings from those keys. Leaving does not remove them.
+- `enter_bind` then copies live values: `{ "home": Blackboard("spawn_point") }` takes another key's value, and
+  `{ "height": OwnerField(component: "Transform", field: "translation.y") }` reads a reflected field of the agent (a
+  boolean, a number, a string, a `Vec3` or an entity). A binding that finds no such value leaves its key alone.
 - `hold` (seconds) makes a `Tick`, `Succeeded`, `Failed` or `Completed` transition wait until its trigger and guard
   have held for that long in a row, counted in fixed steps (0.25 s at 1/60 s is 15 steps). The transition fires on
   the step the counter reaches the count, or on a later step while trigger and guard keep holding when it was
@@ -96,7 +99,7 @@ A paused tree (`statetree.control` `pause`, `StateTree::pause`) advances nothing
 tick count stops. Queued events wait, and so do events sent to its `StateTreeInbox`: they stay in the inbox, in order,
 until the tree resumes, so a burst sent during a pause writes no `dropped` trace lines. Meanwhile the inbox keeps
 the newest 64 events (the tree's queue size): older ones are dropped, counted in `StateTreeInbox.dropped`, and the
-first drop on an inbox logs a warning. The same cap holds while a layer parks the agent. A nonzero `dropped` after a
+first drop on an inbox logs a warning. The same cap holds while a layer parks the agent, while it is disabled and while it has no tree. A nonzero `dropped` after a
 pause means the host sent more events than the tree can take; send state through the blackboard instead. A `pause_on_enter` state pauses
 the tree at the end of the tick that enters it. The pause flag and the debug lists survive a `statetree.reload`.
 

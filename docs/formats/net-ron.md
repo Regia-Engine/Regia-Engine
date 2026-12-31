@@ -1,4 +1,4 @@
-# `config/net.ron` (NetSettings, format_version 5)
+# `config/net.ron` (NetSettings, format_version 6)
 
 Project settings for the whole `regia_net` replication layer (specs 70-77). Each spec owns one section; this page
 lists the sections that are built. Parsed by `regia_net::NetSettings::from_ron` (the net layer does not read the file itself: a host reads it and inserts the resulting `NetSettings` resource before `NetPlugin`, `NetSessionPlugin` and `LobbyPlugin`, which copy their sections when it is present), which fills every missing field with
@@ -6,7 +6,7 @@ its default and refuses a newer `format_version`.
 
 ```ron
 NetSettings(
-    format_version: 5,
+    format_version: 6,
     messages: (                       // spec 70 § 7
         default_rate: (count: 120, per_ticks: 60),
         peer_cap_per_tick: 512,
@@ -55,6 +55,20 @@ NetSettings(
         max_input_packets_per_tick: 4,
         trust_client_within_m: None,
         verify_resim: false,          // tests only
+        input_delay: (                // format 6 (ADR-16447), off by default
+            min_ticks: 0,
+            max_ticks: 0,
+            max_predicted_ticks: None,
+        ),
+        tiered: (                     // format 6 (ADR-16727, folded by ADR-17213), opt-in, off by default
+            enabled: false,
+            near_radius_m: 30.0,
+            mid_radius_m: 100.0,
+            hysteresis_m: 2.0,
+            max_extrapolate_ticks: 16,
+            extrapolate_with_gravity: false,
+            mid_blend_scale: 1.0,
+        ),
     ),
     lag_compensation: (               // spec 75 § 9, spec 90 § 3.1
         enabled: true,
@@ -111,6 +125,14 @@ NetSettings(
 | `prediction.max_input_packets_per_tick` | 4 | Input packets per player per server tick; more are dropped (`flood`) |
 | `prediction.trust_client_within_m` | `None` | Opt-in: adopt the client's reported position within this many metres per second (`None` = off). The budget refills with the tick; a client cannot gain the whole distance every tick (spec 73 § 6.8) |
 | `prediction.verify_resim` | false | Tests only: run every predicted tick twice and compare (`net.predict_nondeterministic`) |
+| `prediction.input_delay` | `(min_ticks: 0, max_ticks: 0, max_predicted_ticks: None)` | Per-connection client-server input delay policy (spec 120 addendum A1, ADR-16447; format 6). Holds predicted present `d` ticks behind input stamp tick `T` so every reconcile re-runs `d` fewer ticks. Off by default |
+| `prediction.tiered.enabled` | false | Format 6 (ADR-16727, folded by ADR-17213), opt-in: enable distance-tiered prediction (Near re-simulate, Mid snap and blend, Far linear extrapolate); `false` runs classic whole-world rollback unchanged |
+| `prediction.tiered.near_radius_m` | 30.0 | Distance from local focus inside which bodies/islands re-simulate on rollback, metres |
+| `prediction.tiered.mid_radius_m` | 100.0 | Distance from local focus inside which bodies/islands snap and blend without re-simulation, metres; farther bodies linearly extrapolate |
+| `prediction.tiered.hysteresis_m` | 2.0 | Outward hysteresis band at tier boundaries, metres |
+| `prediction.tiered.max_extrapolate_ticks` | 16 | Maximum ticks a Far body extrapolates from an authoritative state |
+| `prediction.tiered.extrapolate_with_gravity` | false | Whether Far linear extrapolation adds world gravity for dynamic physics bodies |
+| `prediction.tiered.mid_blend_scale` | 1.0 | Blend duration multiplier for Mid snap-and-blend corrections (`> 0`) |
 | `lag_compensation.enabled` | true | `false` judges every shot at the present (a runtime switch; the history keeps recording) |
 | `lag_compensation.max_rewind_ms` | 250.0 | How far back a shot is judged; the history keeps `ceil(max_rewind_ms / step_ms) + 2` ticks |
 | `lag_compensation.projectile_rewind_ticks` | 6 | Ticks of flight a projectile is judged at the shooter's view (0 = never) |
@@ -145,6 +167,8 @@ session: (
     stream_idle_timeout_s: 30.0,
     max_stream_buffer_bytes: 536870912,
     dev_allow_content_mismatch: false,
+    predict_on_rules_mismatch: true,
+    rules_transfer_max_bytes: 1048576,
     encryption: Auto,
     rate_control: (                   // spec 120 § 4.2, format 3 (ADR-8301, ADR-7724)
         enabled: true,
@@ -177,6 +201,8 @@ session: (
 | `session.stream_idle_timeout_s` | 30.0 | Incoming streams fail with `stream_timeout` when together they moved less than 256 bytes per second over this long (0 = never) |
 | `session.max_stream_buffer_bytes` | 536870912 | Server: incoming stream bytes held across all peers; a chunk past it fails the sender's streams with `stream_buffer_full` (0 = no limit) |
 | `session.dev_allow_content_mismatch` | false | Dev builds: a content mismatch is a warning, not a refusal |
+| `session.predict_on_rules_mismatch` | true | Keep own-entity client prediction running with local rules when local and host gameplay rules/data hashes differ and the mismatch is safe for local prediction (server reconciliation and smoothing still apply; never silent: logs once with both hashes and reports status via `PredictionStatus` / `net.play_feel` / `net.stats` / `net.prediction`; ADR-17195) |
+| `session.rules_transfer_max_bytes` | 1048576 | Maximum byte length of a host-to-client resolved rules payload transferred during join or on mid-match rule changes (1 MiB default, capped at 16 MiB; ADR-17231) |
 | `session.encryption` | `Auto` | Transport encryption: `Off`, `Auto` (every non-loopback peer) or `Required` (ADR-1901) |
 | `session.rate_control.enabled` | true | The transport's rate controller and pacer on both ends (spec 120 § 4.2); `false` sends every due packet at once |
 | `session.rate_control.floor_up_bytes_per_second` | 16384 | The client's essential floor: inputs, acknowledgments and keepalives may always use it |
@@ -276,4 +302,41 @@ large correction, such as the one after a burst of uplink loss, is drawn over a 
 Teleports and offsets over `snap_distance_m` still snap at once. `0` (or a negative or non-finite value) turns the cap
 off. Presentation only: the simulated state, the rollback and every hash are unchanged. A v1 to v4 file has no such key
 and loads with the default cap; `migrate_net_settings` and `regia upgrade-project --write` stamp version 5 and keep every
-other setting. Version 6 and newer are refused.
+other setting.
+
+## Version 6: per-connection input delay (ADR-16447)
+
+`prediction` gains `input_delay` (`regia_net::InputDelayPolicy`, spec 120 addendum A1): `min_ticks` (default 0),
+`max_ticks` (default 0, at most 15), and `max_predicted_ticks` (default `None`; when `Some(n)`, `n >= 1`). Off by
+default. When active, a client holds its predicted present `d` ticks behind the input stamp tick `T`, so inputs for
+`(T - d, T]` wait in the input history while already sent to the server and every reconcile re-runs `d` fewer ticks.
+Stamping, wire packets and the protocol hash are unchanged. A v1 to v5 file has no such key and loads with input delay
+off; `migrate_net_settings` and `regia upgrade-project --write` stamp the current version and keep every other setting.
+
+### Version 6, continued: distance-tiered prediction (ADR-16727, ADR-17213)
+
+`prediction` also gains `tiered` (`regia_net::settings::TieredPredictionSettings`, default `enabled: false`), folded into
+the unreleased version 6 as an additive section (ADR-7724, ADR-17213: a release moves a format at most one step, and
+v0.9.1 shipped v5). When switched on, bodies and islands within `near_radius_m` (default 30 m) of the local focus
+re-simulate selectively on rollback, mid-range bodies up to `mid_radius_m` (default 100 m) snap by the authority delta
+and blend away visually without rewinding, and far bodies linearly extrapolate from the authoritative state (clamped to
+`max_extrapolate_ticks`, default 16). Outward hysteresis (`hysteresis_m`, default 2 m) prevents boundary thrashing.
+A v1 to v5 file or a pre-fold v6 file has no `tiered` section and loads with tiered prediction off;
+`migrate_net_settings` and `regia upgrade-project --write` stamp version 6 and keep every other setting.
+
+### Version 6, continued: non-silent rules-mismatch prediction (ADR-17195, ADR-17220)
+
+`session` also gains `predict_on_rules_mismatch` (`bool`, default `true`, omitted on write when `true`), folded into
+the same unreleased version 6 alongside `prediction.input_delay` and `prediction.tiered` (ADR-7724, ADR-17220: one
+version step past v0.9.1's v5). When `true`, safe gameplay rules/data-layer hash mismatches keep own-entity local
+prediction running while logging once with both hashes and exposing status on `PredictionStatus`, `net.play_feel`,
+`net.stats`, and `net.prediction`; setting it to `false` disables prediction non-silently on mismatch. A v1 to v5
+file or frozen `v6.ron` has no such key and loads with `predict_on_rules_mismatch: true`; `migrate_net_settings` and
+`regia upgrade-project --write` stamp version 6 and preserve explicit `false` values.
+
+### Version 6, continued: host-to-client rules transfer cap (ADR-17231)
+
+`session` also gains `rules_transfer_max_bytes` (`u32`, default `1048576` = 1 MiB, omitted on write when equal to the
+default, clamped at runtime to 16 MiB), folded into the same unreleased version 6 under ADR-7724. A v1 to v5 file or
+frozen `v6.ron` has no such key and loads with `1048576`; `migrate_net_settings` and `regia upgrade-project --write`
+stamp version 6 and preserve explicit non-default caps. Version 7 and newer are refused.

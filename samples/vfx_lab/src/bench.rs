@@ -255,6 +255,7 @@ pub fn run_shot(
     let camera = regia_vfx::VfxCamera {
         eye,
         target,
+        up: Vec3::Y,
         fov_y: 55.0f32.to_radians(),
         near: 0.05,
         far: 200.0,

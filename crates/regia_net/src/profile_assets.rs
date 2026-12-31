@@ -153,6 +153,12 @@ pub fn apply_net_profile_assets(world: &mut World) {
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<EngineAssets>();
     register_builtin_profile_files(&mut app.world_mut().resource_mut::<EngineAssets>());
-    app.add_systems(Startup, load_net_profile_assets)
-        .add_systems(PreUpdate, apply_net_profile_assets);
+    app.add_systems(
+        Startup,
+        load_net_profile_assets.in_set(regia_app::StartupAnchor::LoadNetProfile),
+    )
+    .add_systems(
+        PreUpdate,
+        apply_net_profile_assets.in_set(regia_app::PreAnchor::ApplyNetProfile),
+    );
 }

@@ -265,21 +265,22 @@ pub fn choose_video_mode_on(
     size: Option<(u32, u32)>,
     refresh_millihertz: Option<u32>,
 ) -> Option<usize> {
-    let landscape = |(w, h): (u32, u32)| w > h;
-    let portrait = |(w, h): (u32, u32)| w < h;
-    let turn = |m: &VideoModeInfo| {
-        let across = (landscape(desktop) && portrait(m.size)) || (portrait(desktop) && landscape(m.size));
-        if across {
-            VideoModeInfo {
-                size: (m.size.1, m.size.0),
-                ..*m
-            }
-        } else {
-            *m
-        }
+    let turn = |m: &VideoModeInfo| VideoModeInfo {
+        size: turned_to_desktop(m.size, desktop),
+        ..*m
     };
     let oriented: Vec<VideoModeInfo> = modes.iter().map(turn).collect();
     choose_video_mode(&oriented, size, refresh_millihertz)
+}
+
+/// `size` in the orientation of `desktop`: turned when one is landscape and the other portrait. A
+/// square or unknown desktop turns nothing.
+pub(crate) fn turned_to_desktop(size: (u32, u32), desktop: (u32, u32)) -> (u32, u32) {
+    use std::cmp::Ordering::{Greater, Less};
+    match (size.0.cmp(&size.1), desktop.0.cmp(&desktop.1)) {
+        (Greater, Less) | (Less, Greater) => (size.1, size.0),
+        _ => size,
+    }
 }
 
 /// What the window layer asks the OS for (ADR-10274).

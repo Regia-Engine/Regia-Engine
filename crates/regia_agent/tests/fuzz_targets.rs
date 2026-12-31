@@ -74,6 +74,22 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_asset_pipeline/tests/fuzz.rs",
         "validation_rules_never_panic",
     ),
+    // The video motion capture files (ADR-17670) live in `regia_asset_pipeline` (a dev-dependency here).
+    (
+        "mocap-keypoints",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "keypoint_file_fuzz",
+    ),
+    (
+        "mocap-weights",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "mocap_weights_manifest_never_panics",
+    ),
+    (
+        "mocap-lifter",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "mocap_lifter_weights_never_panic",
+    ),
     // `config/import_rules.ron` (ADR-3321) lives in `regia_asset_pipeline` (a dev-dependency here).
     (
         "import-rules",
@@ -147,8 +163,13 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_pt/tests/fuzz.rs",
         "lightmap_cells_index_never_panics",
     ),
-    // The editor's own files (ADR-7902): the editor crate is desktop-only, so its `baseline_fuzz` targets
-    // run there.
+    // The editor's own files (ADR-7902) and the co-editing session-log export (ADR-15621): the
+    // editor crate is desktop-only, so its `baseline_fuzz` targets run there.
+    (
+        "collab-session-log",
+        "crates/regia_editor/src/baseline_fuzz.rs",
+        "the_baseline_targets_run_clean",
+    ),
     (
         "editor-keymap",
         "crates/regia_editor/src/baseline_fuzz.rs",
@@ -186,6 +207,11 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
     ),
     (
         "editor-window-state",
+        "crates/regia_editor/src/baseline_fuzz.rs",
+        "the_baseline_targets_run_clean",
+    ),
+    (
+        "history-markers",
         "crates/regia_editor/src/baseline_fuzz.rs",
         "the_baseline_targets_run_clean",
     ),
@@ -241,6 +267,11 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "web_package_manifest_never_panics",
     ),
     (
+        "web-scene",
+        "crates/regia_cli/tests/fuzz.rs",
+        "web_scene_index_never_panics",
+    ),
+    (
         "source-lint",
         "crates/regia_asset_pipeline/tests/fuzz.rs",
         "source_lint_policy_never_panic",
@@ -255,6 +286,13 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_net/src/capture.rs",
         "every_truncation_and_bit_flip_is_a_typed_error_or_a_clean_read",
     ),
+    // Playtest telemetry (`.rgnt`, ADR-16174): `regia_agent` links `regia_net`, but the reader's
+    // tolerant tail (a cut record reads as truncated, not an error) is checked where it lives.
+    (
+        "playtest-telemetry",
+        "crates/regia_net/src/playtest/format.rs",
+        "every_truncation_and_bit_flip_is_a_typed_error_or_a_clean_read",
+    ),
     // The release-manifest signature sidecar (ADR-8687): its reader is `regia_release_chunks`, a
     // pipeline crate the runtime registry must not link (ADR-10356). `tests/fuzz.rs` there runs the
     // registry's three properties for it: syntax mutations, value mutations and the round trip.
@@ -262,6 +300,12 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "release-signature",
         "crates/regia_release_chunks/tests/fuzz.rs",
         "release_signature_never_panics",
+    ),
+    // The release evidence file (ADR-16774): the same pipeline crate, `tests/evidence_fuzz.rs`.
+    (
+        "release-evidence",
+        "crates/regia_release_chunks/tests/evidence_fuzz.rs",
+        "release_evidence_never_panics",
     ),
     // The modeling document (`.model.ron`, ADR-10789) lives in the editor-side `regia_asset_pipeline`, only a
     // dev-dependency here; `tests/fuzz.rs` there runs syntax and value mutations and the round trip.
@@ -276,6 +320,43 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "update-manifest",
         "crates/regia_update/tests/fuzz.rs",
         "update_manifest_verify_never_panics",
+    ),
+    // The `.regiabundle` transfer container (ADR-16560): its reader takes a file path and streams the payload, so
+    // the crate's own test writes each mutant to disk.
+    (
+        "regiabundle",
+        "crates/regia_handoff/src/tests.rs",
+        "regiabundle_reader_never_panics",
+    ),
+    // The mesh-map sidecar and MBK1 image live in the editor-side pipeline crate (ADR-15461).
+    (
+        "meshbake",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "meshbake_ron_never_panics",
+    ),
+    (
+        "mbk1",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "mbk1_never_panics",
+    ),
+    // The mesh-map batch manifest is JSON of the same crate (ADR-16813).
+    (
+        "meshbakebatch",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "meshbakebatch_json_never_panics",
+    ),
+    // Template descriptors (`template.ron`) live in `regia_templates`, not a dependency here; the parser's unit
+    // test runs truncations, byte flips, deep nesting and oversized input.
+    (
+        "template-descriptor",
+        "crates/regia_templates/src/descriptor.rs",
+        "template_ron_never_panics",
+    ),
+    // `.macro.ron` (ADR-15264) lives in the desktop-only editor; `baseline_fuzz` runs it.
+    (
+        "macro",
+        "crates/regia_editor/src/baseline_fuzz.rs",
+        "the_baseline_targets_run_clean",
     ),
 ];
 
@@ -294,6 +375,11 @@ const HEADERLESS: &[&str] = &[
     "net.input_bundle_budget",
     // The next sequence is a free u32; u32::MAX denotes an exhausted command log.
     "phys_world_command_log",
+    // ADR-16183: a resumption hello starts with its free u32 flight, a link feedback record with its free u64
+    // server tick, and an external-replication ack with its free u32 baseline sequence.
+    "net.resume_hello",
+    "net.link_feedback",
+    "net.external_ack",
 ];
 
 /// Targets that drive a datagram handler rather than a decoder: the relay server answers malformed requests with an
@@ -329,6 +415,10 @@ const CUT_TOLERANT: &[&str] = &[
     "agent.golden_test_source",
     // `regia cook|package --json` output is a line stream too: a cancelled run is valid input (ADR-7217).
     "agent.cook_package_output",
+    // A recorded lockstep match is a list of payloads: a script cut short is a shorter match (ADR-16183).
+    "net.lockstep_session",
+    // A roster cut where its route tail starts is the older, direct-only roster (ADR-16153).
+    "net.handoff_route",
 ];
 
 /// How a format document's format is fuzzed.
@@ -344,6 +434,7 @@ enum Doc {
 /// Every page of `docs/formats/`. A new page fails `every_format_doc_is_covered` until it is listed here, so an
 /// unfrozen format cannot ship unfuzzed either.
 const FORMAT_DOCS: &[(&str, Doc)] = &[
+    ("guarded-project-save", Doc::Target("project-save")),
     // The product viewer contracts (ADR-2535): each owned interface has a target, and one page is the overview.
     ("jewelry-build", Doc::Target("jewelry.build")),
     (
@@ -359,11 +450,13 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("ability-ron", Doc::Target("ability")),
     // `.cloth.ron`, `.soft.ron` and their cooked payloads (spec 55 § 4): each has its own target.
     ("cloth-ron", Doc::Target("cloth")),
+    ("garment", Doc::Target("garment-ron")),
     ("glossary-locglossary-ron", Doc::Target("glossary")),
     ("permutations", Doc::Target("render.permutations")),
     ("animedit-ron", Doc::Target("animedit")),
     ("asset-tags-ron", Doc::Target("asset.tag_rules")),
     ("asset-redirects-ron", Doc::Target("asset.redirects")),
+    ("media-catalog-ron", Doc::Target("asset.media_catalog")),
     ("asset-collections-ron", Doc::Target("asset.collections")),
     ("import-presets-ron", Doc::Target("asset.import_presets")),
     ("atlas-ron", Doc::Target("atlas")),
@@ -372,6 +465,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("audio-patch-v1", Doc::Target("audiopatch")),
     ("audio-patch-v2", Doc::Target("audiopatch")),
     ("audio-patch-v3", Doc::Target("audiopatch")),
+    ("audio-patch-v4", Doc::Target("audiopatch")),
     ("autotile-ron", Doc::Target("autotile")),
     (
         "bake-ron",
@@ -408,6 +502,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("data-table-ron", Doc::Target("data-table")),
     ("assetids-ron", Doc::Target("asset-ids")),
     ("opaque-blob", Doc::Target("opaque-blob")),
+    ("groom", Doc::Target("groom")),
     (
         "dcc-feed-protocol-v1",
         Doc::Test(
@@ -424,12 +519,16 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("riggraph-ron", Doc::Target("riggraph")),
     // Foliage dynamics (`.plantdyn.ron` and `.plantdyn.bin` v1, spec 141 § 11.2, ADR-10974).
     ("plantdyn", Doc::Target("plantdyn-ron")),
+    // The five crowd formats share one page (spec 146, ADR-15606, ADR-16641).
+    ("crowds", Doc::Target("crowd-brain")),
     // Foliage dynamics settings (`config/foliage.ron` v1, spec 141 § 11.2, ADR-10994).
     ("foliage-config", Doc::Target("foliage-config")),
     ("effect-ron", Doc::Target("effect")),
     ("expected-ron", Doc::Target("expected-values")),
     // Saved Tests-panel presets (`config/test_presets.ron` v1, ADR-15233).
     ("test-presets-ron", Doc::Target("test-presets")),
+    // Spline cut-and-fill corridor profiles (`<name>.corridor.ron` v1, ADR-16089).
+    ("corridor-ron", Doc::Target("corridor")),
     ("extensions-ron", Doc::Target("extension.cooked")),
     // The bundle is read back through the stored-zip reader, which rejects garbage and CRC damage.
     (
@@ -472,6 +571,24 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("kind-ron", Doc::Target("kind")),
     ("ies-profile-v1", Doc::Target("ies-profile")),
     (
+        "mocap-keypoints",
+        Doc::Test("crates/regia_asset_pipeline/tests/fuzz.rs", "keypoint_file_fuzz"),
+    ),
+    (
+        "mocap-weights",
+        Doc::Test(
+            "crates/regia_asset_pipeline/tests/fuzz.rs",
+            "mocap_weights_manifest_never_panics",
+        ),
+    ),
+    (
+        "mocap-lifter",
+        Doc::Test(
+            "crates/regia_asset_pipeline/tests/fuzz.rs",
+            "mocap_lifter_weights_never_panic",
+        ),
+    ),
+    (
         "import-rules-ron",
         Doc::Test(
             "crates/regia_asset_pipeline/tests/fuzz.rs",
@@ -490,6 +607,8 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("render-queue-ron", Doc::Target("render-queue")),
     // Finished-match records a host or the CLI reads back from a folder (audit gap GR-10.4).
     ("match-result", Doc::Target("match_result_json")),
+    // Take records beside live-captured videos (ADR-16647).
+    ("take-record", Doc::Target("take_record_json")),
     ("meta", Doc::Target("meta")),
     ("montage-ron", Doc::Target("montage")),
     ("montage-variant-ron", Doc::Target("montage-variant")),
@@ -524,9 +643,11 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("post-volume-v1", Doc::Target("post-volume")),
     ("post-volume-v2", Doc::Target("post-volume")),
     ("post-volume-v3", Doc::Target("post-volume")),
+    ("post-volume-v4", Doc::Target("post-volume")),
     ("prefab-variant-v1", Doc::Target("prefab-variant")),
     ("physical-camera-v1", Doc::Target("physical-camera")),
     ("lens-effects-v1", Doc::Target("lens-effects")),
+    ("mesh-paint-v1", Doc::Target("mesh-paint")),
     ("level-variant-v1", Doc::Target("level-variant")),
     ("physics-layers-ron", Doc::Target("physics-layers")),
     ("physmat", Doc::Target("physmat")),
@@ -575,6 +696,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("sync-ron", Doc::Target("sync")),
     ("tags-ron", Doc::Target("tags")),
     ("terrain", Doc::Target("terrain-layers")),
+    ("terrain-layer-rules", Doc::Target("terrain-layer-rules")),
     ("test-report", Doc::Target("test-report")),
     ("theme-ron", Doc::Target("theme")),
     ("tilemap-ron", Doc::Target("tilemap")),
@@ -634,6 +756,8 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("input-overrides-ron", Doc::Target("input.overrides")),
     ("lobby-keys", Doc::Target("net.lobby_keys")),
     ("version-probe", Doc::Target("net.version_probe")),
+    ("range-delta", Doc::Target("net.range_delta")),
+    ("compressed-payload", Doc::Target("net.compressed_payload")),
     (
         "session-ron",
         Doc::Test("crates/regia_cli/tests/fuzz.rs", "session_ron_never_panics"),
@@ -651,6 +775,8 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("grass-density", Doc::Target("terrain.grass_density")),
     // The terrain edit-layers sidecar (ADR-7825).
     ("terrain-editlayers", Doc::Target("terrain.edit_layers")),
+    // The water carve ownership sidecar (ADR-16677).
+    ("terrain-watercarves", Doc::Target("terrain.water_carves")),
     (
         "viewer-package",
         Doc::Test(
@@ -680,6 +806,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ),
     ("ecology-ron", Doc::Target("ecology")),
     ("voxel-far", Doc::Target("voxel-far")),
+    ("canopy-crowns", Doc::Target("canopy-crowns")),
     (
         "agent-task",
         Doc::Test("xtask/src/agent_bench.rs", "agent_task_toml_never_panics"),
@@ -716,6 +843,42 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
             "texpack_ron_never_panics",
         ),
     ),
+    // Pages of the editor, the framework, the 2D toolkit and the templates, each fuzzed beside its parser.
+    (
+        "editor-tool-manifest",
+        Doc::Test(
+            "crates/regia_editor/src/state_fuzz.rs",
+            "the_editor_state_targets_run_clean",
+        ),
+    ),
+    (
+        "installed-addons",
+        Doc::Test(
+            "crates/regia_framework/src/extension/addons.rs",
+            "mutated_records_never_panic",
+        ),
+    ),
+    (
+        "regia-toml-game2d",
+        Doc::Test(
+            "crates/regia_2d/src/game2d_config.rs",
+            "game2d_mutated_manifests_never_panic",
+        ),
+    ),
+    (
+        "template-ron",
+        Doc::Test(
+            "crates/regia_templates/src/descriptor.rs",
+            "template_ron_never_panics",
+        ),
+    ),
+    (
+        "editor-tool-view",
+        Doc::Test(
+            "crates/regia_editor/src/tools/view.rs",
+            "mutated_view_items_never_panic",
+        ),
+    ),
     // The button-prompt glyph table and the `[runtime]` table of `Regia.toml` (ADR-7070).
     ("input-glyphs-ron", Doc::Target("glyphs")),
     (
@@ -723,6 +886,22 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
         Doc::Test(
             "crates/regia_framework/tests/post05_ui_scripts.rs",
             "regia_toml_runtime_keys_set_keep_screen_on_and_pause_on_focus_loss",
+        ),
+    ),
+    // The `[profiles.<name>]` tables of `Regia.toml` (ADR-10537, ADR-15746).
+    (
+        "regia-toml-profiles",
+        Doc::Test(
+            "crates/regia_cli/src/manifest.rs",
+            "profile_texture_tier_is_optional_and_checked_by_the_cook_checker",
+        ),
+    ),
+    // The `[perf_budget]` table of `Regia.toml` (ADR-16866).
+    (
+        "regia-toml-perf-budget",
+        Doc::Test(
+            "crates/regia_framework/src/perf_budget.rs",
+            "manifest_table_reads_and_refuses",
         ),
     ),
     // Data assets (ADR-7234): the shape lives in the editor crate, which the registry must not depend on.
@@ -735,7 +914,14 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ),
     // ADR-7750: the baked procedural output page.
     ("pgout", Doc::Target("pgout")),
-    // ADR-7902: the editor's own files.
+    // ADR-7902 and ADR-15621: the editor's own files.
+    (
+        "collab-session-log",
+        Doc::Test(
+            "crates/regia_editor/src/baseline_fuzz.rs",
+            "the_baseline_targets_run_clean",
+        ),
+    ),
     (
         "editor-keymap-ron",
         Doc::Test(
@@ -787,6 +973,13 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ),
     (
         "editor-window-state-ron",
+        Doc::Test(
+            "crates/regia_editor/src/baseline_fuzz.rs",
+            "the_baseline_targets_run_clean",
+        ),
+    ),
+    (
+        "history-markers-ron",
         Doc::Test(
             "crates/regia_editor/src/baseline_fuzz.rs",
             "the_baseline_targets_run_clean",
@@ -856,6 +1049,10 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
         ),
     ),
     (
+        "web-scene",
+        Doc::Test("crates/regia_cli/tests/fuzz.rs", "web_scene_index_never_panics"),
+    ),
+    (
         "source-lint-ron",
         Doc::Test(
             "crates/regia_asset_pipeline/tests/fuzz.rs",
@@ -882,6 +1079,13 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
             "every_truncation_and_bit_flip_is_a_typed_error_or_a_clean_read",
         ),
     ),
+    (
+        "playtest-telemetry",
+        Doc::Test(
+            "crates/regia_net/src/playtest/format.rs",
+            "every_truncation_and_bit_flip_is_a_typed_error_or_a_clean_read",
+        ),
+    ),
     // Release manifest signature sidecars (`.json.sig`, ADR-8846). The reader belongs to the
     // pipeline crate `regia_release_chunks`, which `regia_agent` must not link (ADR-10356), so its
     // fuzz tests live there (`tests/fuzz.rs`) and the registry names them.
@@ -890,6 +1094,14 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
         Doc::Test(
             "crates/regia_release_chunks/tests/fuzz.rs",
             "release_signature_never_panics",
+        ),
+    ),
+    // Release evidence (`release-evidence.json`, ADR-16774): the same crate, `tests/evidence_fuzz.rs`.
+    (
+        "release-evidence",
+        Doc::Test(
+            "crates/regia_release_chunks/tests/evidence_fuzz.rs",
+            "release_evidence_never_panics",
         ),
     ),
     // Gait settings (`.gait.ron` v1, gap G7).
@@ -936,6 +1148,47 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("feel-tolerance-v1", Doc::Target("feel_tolerance_parse")),
     // Physics capture files (`.physrec` v1, ADR-15324).
     ("physrec", Doc::Target("physrec")),
+    // Vertex curvature contract (`CURVATURE` / `_CURVATURE`, ADR-16822).
+    (
+        "mesh-curvature",
+        Doc::NotParsed(
+            "vertex attribute contract on top of glTF and CookedMesh; the binary parsers are fuzzed through gltf-extensions and cooked-mesh",
+        ),
+    ),
+    // Live dial overlay (`.tune.ron` v1, ADR-16389).
+    ("live-tuning-v1", Doc::Target("tune_parse")),
+    // Host hand-off route payloads (`handoff-route` v2, ADR-16153).
+    ("handoff-route", Doc::Target("net.handoff_route")),
+    // Single-file bundle container (`.regiabundle` v1, ADR-16560).
+    (
+        "regiabundle",
+        Doc::Test(
+            "crates/regia_handoff/src/tests.rs",
+            "regiabundle_reader_never_panics",
+        ),
+    ),
+    ("geometry-graph", Doc::Target("geometry-graph")),
+    ("gaussian-splat", Doc::Target("gaussian_splat_parse")),
+    (
+        "meshbake",
+        Doc::Test(
+            "crates/regia_asset_pipeline/tests/fuzz.rs",
+            "meshbake_ron_never_panics",
+        ),
+    ),
+    (
+        "mbk1",
+        Doc::Test("crates/regia_asset_pipeline/tests/fuzz.rs", "mbk1_never_panics"),
+    ),
+    (
+        "meshbakebatch",
+        Doc::Test(
+            "crates/regia_asset_pipeline/tests/fuzz.rs",
+            "meshbakebatch_json_never_panics",
+        ),
+    ),
+    // Voxel fields (`.voxfield` v1, ADR-16833).
+    ("voxel-field", Doc::Target("voxfield_decode")),
 ];
 
 /// Mutations per target through the time-boxed harness (one thread per call).
@@ -1130,6 +1383,28 @@ fn every_target_survives_mutation() {
 }
 
 #[test]
+fn handoff_route_mutations_round_trip_when_accepted() {
+    use regia_net::handoff::migrate_handoff_route_payload;
+
+    const FIXTURES: [&[u8]; 4] = [
+        include_bytes!("fixtures/format-corpus/handoff-route/v1.bin"),
+        include_bytes!("fixtures/format-corpus/handoff-route/v2.bin"),
+        include_bytes!("fixtures/format-corpus/handoff-route/v1-roster.bin"),
+        include_bytes!("fixtures/format-corpus/handoff-route/v2-roster.bin"),
+    ];
+    for (i, fixture) in FIXTURES.into_iter().enumerate() {
+        let initial = migrate_handoff_route_payload(fixture).expect("route fixture");
+        assert_eq!(initial, fixture);
+        fuzz_loader(fixture, 0x4841_4E44 + i as u64, HARNESS_ITERATIONS, |bytes| {
+            migrate_handoff_route_payload(bytes).inspect(|canonical| {
+                let again = migrate_handoff_route_payload(canonical).expect("reload canonical route");
+                assert_eq!(&again, canonical);
+            })
+        });
+    }
+}
+
+#[test]
 fn every_text_target_survives_value_mutation() {
     for_every_target(|i, t| {
         if let FuzzInput::Text { fixture, load } = t.input {
@@ -1211,11 +1486,13 @@ fn json_numbers_parse_correctly_rounded() {
 const COPIED_FIXTURES: &[(&str, &str)] = &[
     ("meta.example.ron", "docs/formats/meta.example.ron"),
     ("material-v3.example.ron", "docs/formats/material-v3.example.ron"),
+    ("material-v9.example.ron", "docs/formats/material-v9.example.ron"),
     ("glasscrack.example.ron", "docs/formats/glasscrack.example.ron"),
     (
         "opaque-blob.example.blob.ron",
         "docs/formats/opaque-blob.example.blob.ron",
     ),
+    ("groom.example.groom.ron", "docs/formats/groom.example.groom.ron"),
     (
         "data-table.example.table.ron",
         "docs/formats/data-table.example.table.ron",
@@ -1505,6 +1782,7 @@ fn newer_foreign_bodies_name_their_version() {
         "delivery-contract",
         "asset-ids",
         "opaque-blob",
+        "groom",
         "ruleset_ron",
         "dsp_graph_ron",
         "notify_map_ron",
@@ -1650,4 +1928,25 @@ fn decal_all_versions_fuzz_round_trip_with_custom_texture() {
         assert!(report.accepted > 0, "{file} must exercise round trips");
         assert_eq!(report.accepted + report.rejected, PROPERTY_ITERATIONS);
     }
+}
+
+/// C5 (`docs/specs/147-web-virtual-geometry.md` § 3.6): `webvg-pack` fuzz target is registered,
+/// decodes the committed `v1.vgpack` corpus fixture cleanly, and survives seeded mutation without
+/// panicking.
+#[test]
+fn c5_webvg_pack_fuzz_target_and_corpus_fixture() {
+    let target = fuzz_targets::target("webvg-pack").expect("webvg-pack target registered");
+    assert_eq!(target.format, Some("webvg-pack"));
+    assert_eq!(target.format_version, 1);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/format-corpus/webvg-pack/v1.vgpack");
+    let bytes = std::fs::read(&path).expect("committed webvg-pack/v1.vgpack fixture");
+    let FuzzInput::Bytes { load, .. } = target.input else {
+        panic!("webvg-pack target must be binary");
+    };
+    let canonical = load(&bytes).expect("corpus v1.vgpack loads cleanly");
+    assert_eq!(canonical, bytes, "v1.vgpack round-trips byte-identical");
+    let report =
+        fuzz_targets::run(target, Some(&bytes), 0x5647_504B, PROPERTY_ITERATIONS).expect("fuzz webvg-pack");
+    assert!(report.is_clean(), "webvg-pack fuzz findings: {report:?}");
 }

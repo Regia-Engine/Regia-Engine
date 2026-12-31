@@ -100,6 +100,7 @@ at the first.
 | `unreachable_state` | error | The root does not reach the state. |
 | `empty_task` | error | A task path is empty. |
 | `unknown_task` | error | A task path is not registered (only checked with registered tasks). |
+| `bad_behavior_tree` | error | A `bt:` task is not `bt:<path>.bt.ron`, or that behavior tree does not load or compile. |
 | `no_next_sibling` | error | A `Next` or `NextEnterable` target on a state with no later sibling. |
 | `parent_of_root` | error | A `Parent` target on the root. |
 | `hold_on_event` | error | An `Event` transition has a `hold`. |
@@ -110,6 +111,7 @@ at the first.
 | `include_invalid` | error | An included file does not parse, or the includes cannot be merged. |
 | `include_cycle` | error | A tree includes itself, directly or through other includes. |
 | `include_depth` | error | Includes nest deeper than 4. |
+| `include_limit` | error | The includes expand to more than 1,024 files in all; a file counts once per use. |
 | `empty_selection` | warning | A `Utility` or `Weighted` state has no children. |
 
 When none of these fires but the compiler still refuses the tree, the issue carries the compiler's reason (the

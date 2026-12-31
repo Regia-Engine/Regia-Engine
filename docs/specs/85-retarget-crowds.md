@@ -64,11 +64,11 @@ used by the rest correction, and rotates translation offsets, so root motion is 
 
 ### 2.3 Per-role settings and the `.retarget.ron` asset
 
-`RetargetSetup` (`regia_animation::retarget_setup`, file `.retarget.ron`, `RETARGET_FORMAT_VERSION = 1`):
+`RetargetSetup` (`regia_animation::retarget_setup`, file `.retarget.ron`, `RETARGET_FORMAT_VERSION = 3`):
 
 ```ron
 (
-    format_version: 1,
+    format_version: 3,
     name: "mixamo-to-guard",
     source: (roles: Guess, overrides: { "leftHand": "mixamorig:LeftHand" }),
     target: (roles: Profile("generic-humanoid"), overrides: {}),
@@ -81,6 +81,7 @@ used by the rest correction, and rotates translation offsets, so root motion is 
     translation_scale: HipHeight,      // HipHeight | Fixed(f32)
     root_motion: Auto,                 // Auto (= translation scale) | Fixed(f32) | Off
     align_facing: true,
+    // Also: ik_goals (v2, ADR-8476), solver: Transfer | WholeBody and foot_plant (v3, § 2.6).
 )
 ```
 
@@ -97,8 +98,8 @@ used by the rest correction, and rotates translation offsets, so root motion is 
   drops root motion from baked clips.
 - Format rules: frozen like every content format (`specs/12` § 4a). The loader refuses an unknown `format_version`.
   `cargo xtask check-formats` hashes the serde shape (`retarget`). `regia upgrade-project` lists the extension.
-  Version 1 is the first freeze: there is no older version to migrate. A future v2 adds a migrator from v1, and
-  `retarget_migration_sources()` lists the versions it reads.
+  Version 1 is the first freeze, version 2 adds `ik_goals` and version 3 the optional `solver` and `foot_plant`.
+  `migrate_retarget` reads the older ones, which `retarget_migration_sources()` lists.
 
 ### 2.4 Quality report
 
@@ -134,6 +135,16 @@ used by the rest correction, and rotates translation offsets, so root motion is 
   | `foot_skate` | the target skates more than the source skate, scaled by the translation scale (a treadmill clip: by the stance ratio), plus 0.05 m/s |
   | `facing_turned` | the facing yaw is non-zero; informational |
 
+`Retargeter::compare_solvers(&clip) -> SolverComparison` bakes the clip with each solver of § 2.6, with the setup's
+other options, and gives the same numbers for both (`transfer`, `whole_body`):
+
+| Field | Meaning |
+| --- | --- |
+| `foot_slide` | the farthest a planted foot moves along the ground from where it landed, meters |
+| `joint_limit_hits` | joint-frames more than half a degree past the joint's range |
+| `hand_reach_error_max`, `hand_reach_error_mean` | distance of the hands from the source's hand positions relative to the hips, scaled, meters |
+| `planted_frames` | foot-frames that count as planted (the same for both) |
+
 ### 2.5 The Retarget panel (editor, ADR-7801)
 
 The editor's Retarget panel (`regia_editor::anim::retarget_panel`, agent methods `editor.retarget_*`,
@@ -150,7 +161,28 @@ The editor's Retarget panel (`regia_editor::anim::retarget_panel`, agent methods
   - "Other": custom roles.
 
   Both sides are saved as `Explicit` maps.
-- **Auto-map.** First by chain: the § 2.1 guesses on both rigs, and every role both have is paired. Then by name: an
+- **Bone naming (ADR-16886).** `regia_animation::bone_naming` holds one data table per naming convention
+  (`BONE_NAMINGS`): the prefix words, the two side words, the spine words, one row per role and the twist words. A row
+  with `*` stands for both sides, so one row cannot swap them. Names compare after the last `:` or `|`, in lower case,
+  with every run of other characters as one separator.
+
+  | Id | Example joint |
+  |---|---|
+  | `namespaced_camel` | `rig:LeftForeArm` |
+  | `snake_side_suffix` | `lowerarm_l` |
+  | `spaced_side_letter` | `Bip01 L Forearm` |
+  | `side_prefix_snake` | `left_forearm` |
+
+  - The score is the share of the required humanoid roles the table names a joint for. Detection picks the one best
+    convention that names at least half of them. Two that fit equally well are a tie: it picks neither and lists both.
+  - Roles the convention leaves open are filled by the § 2.1 guesses, from joints without a role.
+  - Twist joints never take a role. They are listed apart from the unmapped joints.
+  - Finger joints take custom roles with the VRM 1.0 names (`leftIndexProximal`).
+  - A rig file's convention is the `bone_naming` key of its `.meta` settings (`docs/formats/meta.md`), else `auto`,
+    which detects it. The panel's two pickers override it for the open rigs.
+  - An unknown id is refused with `bone_naming_unknown`.
+- **Auto-map.** First by chain: each rig's bone naming convention, then the § 2.1 guesses for the roles it leaves open,
+  and every role both rigs have is paired. Then by name: an
   unmapped target joint pairs with the source joint whose name matches without its `namespace:` prefix, case and
   punctuation. The pair is a custom role named after the target joint.
 - **Alignment.** One `rest_offset_deg` per chain, written to each of its roles. "Align to T-pose/A-pose" sets the
@@ -167,9 +199,104 @@ The editor's Retarget panel (`regia_editor::anim::retarget_panel`, agent methods
   into place only when all are baked, so a cancel writes none. A baked clip's end pose matches `retarget_pose` of the
   same setup within the compression tolerances.
 - **BVH `.meta` (`BvhRetarget.setup`).** The format field exists (`BvhRetarget.setup: Option<String>`, a project
-  path to a `.retarget.ron` setup file; `.meta` v4, ADR-14068) and `editor.retarget_write_bvh` preserves an
-  existing `setup`, but the panel does not write it and the cook does not read it yet. The shared v3 → v4 migration removes ignored
-  `lossless_clip_names` keys (ADR-13956) and updates the version. Settings without that key remain unchanged.
+  path to a `.retarget.ron` setup file; `.meta` v4, ADR-14068). `editor.retarget_write_bvh` names the panel's saved
+  file there, and the BVH cook bakes `retarget/<clip>` into the cook cache under it: rest offsets, skipped roles, scales
+  and IK goals, as `Retargeter::retarget_clip` applies them (ADR-16675). The rules:
+  - The setup decides the pairs. A non-empty `bone_map` beside it must pair the same joints; the cook refuses a
+    disagreement instead of choosing one.
+  - The setup's bytes are part of the cook key, as the target's are, so an edit of either bakes again. The live cook
+    re-cooks the BVH files that name a changed setup or target.
+  - The cook refuses (`bvh_retarget`, naming the setup) a file that is missing, outside the project or malformed, and a
+    setup that does not fit the BVH or the target skin. The last good output stays in the cache.
+  - The shared v3 → v4 migration removes ignored `lossless_clip_names` keys (ADR-13956) and updates the version.
+    Settings without that key remain unchanged.
+
+### 2.6 Whole-body solver, planted feet and live poses (ADR-16900)
+
+**Solver.** `RetargetOptions::solver` chooses how a pose is made. `Transfer` (default) is the bone-direction transfer
+of §§ 2.1–2.3. `WholeBody` (`regia_animation::retarget_solve`) starts from the transfer and minimizes one weighted
+least-squares objective over the hips' position and three rotation axes per mapped humanoid joint:
+
+- the hands and feet reach the source's positions relative to the hips, scaled by the hip-height ratio;
+- every other joint stays near its transferred place, and every joint near its transferred object-space rotation;
+- a joint past its range is pushed back, and the upper arms before they reach the end of it.
+
+The transfer it starts from differs from `Transfer` in one point, the rest correction of a joint that branches. Among
+equally near mapped descendants `Transfer` aims at the first by name, which on a chest is the left shoulder.
+`WholeBody` aims at the joint on the body's middle line (spine, chest, neck, head). Without one it aims at the middle of
+a left/right pair, or takes the parent's correction when that middle lies too close to the joint to give a direction.
+So mirrored rigs get mirrored poses even when source and target shoulders sit differently. A branching joint may
+therefore report another rest correction under each solver.
+
+It runs Levenberg-Marquardt steps in double precision from the previous frame's solution. The first frame runs several
+passes so that it does not depend on a previous one. Then the body is raised or lowered to the feet (smoothed over
+frames), two-bone IK puts each foot on its goal, and joints still past their range are clamped. Joints without a
+humanoid role keep the transfer's local rotation, and a rig without mapped hips keeps the transfer.
+
+**Planted feet.** `RetargetOptions::foot_plant` runs the planter of spec 17 (`FootPlanter`) on the retargeted feet.
+
+- A bake reads contacts from the clip's `contact.<source foot joint>` curve. A clip without one gets them from the
+  source foot's height over its lowest point and its speed (`motion_matching::contacts::next_contact`, with
+  hysteresis).
+- A foot is held along the ground where it landed. Its height stays the motion's.
+- A lifted foot eases back; a foot in the air, with nothing left to ease, is not touched. The easing starts one frame
+  after the contact ends (`PlantRelease::FollowAfterLift`): on the frame where it ends the foot already moves at swing
+  speed, and the easing on top of that would show as a pop.
+- A foot whose source travels too far while it is down (a clip that walks in place) is not held.
+
+**Live.** `LiveRetargeter::push(&LivePose, &mut Pose) -> LiveStatus` runs the same passes on poses that arrive one at
+a time.
+
+- *Latency.* 0 frames without planting. With planting, 1 frame: a foot's speed comes from the frames on both sides.
+  `LiveStatus::frame` names the pushed frame the written pose belongs to, and `LiveStatus::latency` is the lag in
+  seconds.
+- *Look-back.* The ground height is the lowest foot height of the last `look_back` seconds (default 2, at most 30). The
+  buffers are sized once; after the first frames a push does not allocate.
+- *Lost joints* hold their last good local transform, or the bind transform before the first one.
+- *Differences from a bake.* `Contacts` IK goals need the whole clip and are not solved; planting covers their legs. A
+  bake knows in advance that a foot travels too far to hold; live, the foot is held until it is pulled 15 cm (times the
+  scale) and is then free until it lifts.
+
+The bake's output is an ordinary `AnimationClip`: it cooks, compresses and blends like any other. No pose network, body
+model or motion dataset is involved, and `tests/restricted_models.rs` keeps those with non-commercial licenses out.
+
+### 2.7 Video capture (`regia_asset_pipeline::video_mocap`, ADR-17670)
+
+An offline import in the editor: the 2D body points of one camera become ordinary clips for any humanoid character.
+No game links it. The stages hand plain data to each other and touch no files:
+
+1. **Points.** A `PoseSource` gives, per frame, a time and for each person 17 image points with a confidence. One
+   source reads a keypoint file (`docs/formats/mocap-keypoints.md`), so any detector can be used. The other (feature
+   `mocap_detector`, off by default) runs a network the user supplies on each picture of a video. That one finds one
+   person.
+2. **Person.** People are followed by the ids of the file, or else by predicted position. The clip is made of the
+   largest person, of one chosen by number, or of the one at a given time and place.
+3. **Lift.** The performer's height gives the bone lengths. The torso is fitted to the shoulders, hips and face; each
+   limb bone then ends where the camera ray through its seen end meets a sphere of the bone's length. Both steps have
+   more than one answer per frame, and the cheapest path over all frames picks between them. The floor is found where
+   the feet are low and slow. A small network can replace the fit; no trained weights ship.
+4. **Time.** Frames are spaced evenly. A gap up to `max_gap` (0.25 s) is filled and listed. A longer one is listed
+   too: without a torso the clip is cut there, and a lost limb holds its pose. Motion is smoothed at `smooth_hz` and
+   each planted foot is held at one spot.
+5. **Clip.** The motion is turned to face -Z and starts at the origin, with the travel on the root joint and a
+   `contact.<foot>` curve per foot. The retargeter of § 2.6 moves it to the character with `WholeBody` and planted feet
+   unless the request says otherwise.
+
+What it assumes, and what it gets wrong when that does not hold:
+
+- One camera that does not move, with little lens distortion. A moving camera adds its motion to the performer's.
+- A flat floor. Stairs and slopes come out flattened.
+- The height that was given. A wrong height scales the clip.
+- A straight arm that points partly toward or away from the camera reads the same in both cases. The path over time
+  settles it only if the arm moves.
+- Points that a detector swaps between left and right are not swapped back.
+- Fingers, face and props are not captured.
+
+**Weights.** The engine ships no weight file. A network is loaded only when a weights manifest
+(`docs/formats/mocap-weights.md`) pins the SHA-256 of the file and lists its license and training data. Body models and
+data sets that forbid commercial use are refused by name.
+
+**Privacy.** Everything runs on the user's computer. No stage opens a network connection.
 
 ## 3. Crowds (`regia_animation::crowd`)
 
@@ -290,13 +417,24 @@ that is exactly "X and Z held".
 
 ## 4. Agent protocol (`book/agents/retarget-crowds.md`)
 
-- `anim.retarget_check { source, target, clip?, setup? }` (read).
+- `anim.retarget_check { source, target, clip?, setup?, solver?, foot_plant?, compare?, source_naming?,
+  target_naming? }` (read).
   - `source` and `target` are rig entities with `SkinnedMesh`. `clip` is a clip name in the source rig's animator
     (single clip or graph library). `setup` is `.retarget.ron` text (default: guessed humanoid profiles).
-  - Returns the `RetargetReport` as JSON.
+  - `solver` and `foot_plant` replace the setup's. With either of them, or with `compare: true`, the result has the
+    two solvers' `comparison` (§ 2.4) on `clip`.
+  - `source_naming` and `target_naming` are bone naming ids (§ 2.5). A named convention maps that side where the setup
+    says `Guess`; roles the setup spells out win. `auto`, the default, keeps the guess and only reports.
+  - Returns the `RetargetReport` as JSON, with `solver`, `foot_plant`, `comparison` and `naming: { source, target }`,
+    each `{ convention, score, tied, roles_from, twist, unmapped }`.
   - Errors: `F0003` (no such rig, or a clip the source rig does not play, message `[unknown_clip]`); `F0002`
     with `[bad_setup]`, `[no_common_roles]`, `[missing_joint]`, `[bad_skeleton]` (a skeleton whose parent list does
-    not match its joints), or `[unknown_clip]` when `clip` is not a string.
+    not match its joints), `[bad_solver]`, `[bad_foot_plant]`, `[bone_naming_unknown]`, or `[unknown_clip]` when `clip`
+    is not a string.
+- `anim.retarget_live_start`, `anim.retarget_live_push`, `anim.retarget_live_stop`: a `LiveRetargeter` (§ 2.6) between
+  two placed rigs, fed with raw poses or with frames of a clip the source rig plays. At most 4 sessions and 240 poses
+  per call. Codes `bad_solver`, `bad_foot_plant`, `bad_look_back`, `too_many_live_sessions`, `unknown_live_session`,
+  `bad_live_pose`.
 - `anim.crowd_status { agent? }` (read).
   - Returns the crowd stats: agents, archetypes, step, evaluated poses (one per unique pose key), shared hits,
     agents updated and skipped, per-tier counts, digest.
@@ -329,6 +467,13 @@ The crowd sample checks two runs, and a serial run against a chunked run, for a 
 - **Unit (setup).** RON round-trip, unknown version refused, unknown builtin profile refused, explicit role maps.
 - **Unit (report).** A clean retarget has no issues. A wrong mapping (swapped arms) raises `direction_error` or
   `large_rest_correction`. A doubled root-motion scale raises `foot_skate`.
+- **Solver and planting (`tests/retarget_solver_vectors.rs`, `tests/retarget_live.rs`, ADR-16900).**
+  - The whole-body solver matches reference poses computed by a separate double-precision program within 0.2° and 1 mm.
+  - A clip with a known 5 cm slide ends under 5 mm while planted; the flight phase does not change; an unlock has no
+    step in speed.
+  - Live output matches the bake within 1° after the look-back window, does not allocate, and survives lost joints.
+  - The default solver bakes bit for bit what it baked before (`tests/retarget_default_unchanged.rs`).
+  - `tests/restricted_models.rs` scans the tree for backends whose license forbids commercial use.
 - **Unit (crowd).**
   - Stride matching keeps the planted foot's world skate below 0.1 m/s at walk speed, mid-blend and on a 1.2×
     instance.
@@ -378,11 +523,24 @@ The crowd sample checks two runs, and a serial run against a chunked run, for a 
 
 ## 9. Out of scope
 
-Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane, a follow-up spec, or says it is built:
 
-- Full-body IK retargeting (chain IK on the target after transfer), finger curl mapping, and retargeting additive
-  clips.
-- GPU animation (vertex-animation textures).
-- Crowd-specific rendering. The palette feeds the existing skinned path and skinned instancing (ADR-1368).
-- Crowd graphs beyond the gait blend: built since (ADR-10992): a crowd agent becomes a full character near a player and returns to the crowd.
-- A crowd editor panel. The retargeting part has one: § 2.5 (ADR-7801).
+- Full-body IK retargeting (chain IK on the target after transfer), finger curl mapping: parked (ADR-12195). Face
+  retargeting and retargeting additive clips are out of scope too. The whole-body least-squares solver is built: § 2.6
+  (ADR-16900). It is not chain IK on the target after transfer.
+- GPU animation (vertex-animation textures) that stores the position of every vertex for every frame. The other form,
+  compute pose evaluation from cooked bone-matrix clip textures, is not parked: taken up in v0.9.6 by ADR-15606 and
+  ADR-15611; specified in [Spec 146: Crowd agents at runtime](146-crowd-agents.md) § 7 (work item `v096-crowd-gpu-anim`).
+- Crowd-specific rendering (animated hemi-octahedral impostors, culling, agent budgets, and ADR-15602 cloth fallback):
+  taken up in v0.9.6 by ADR-15606; specified in [Spec 146: Crowd agents at runtime](146-crowd-agents.md) §§ 8–9 (lanes
+  `v096-crowd-impostors`, `v096-crowd-integration`). Near/mid tiers continue to feed the existing skinned path and
+  skinned instancing (ADR-1368).
+- Crowd graphs beyond the gait blend: promotion to a full character near a player is built (ADR-10992); batch fuzzy
+  crowd brains, batched crowd perception, motion trees with terrain adaptation, and deterministic placement are taken
+  up in v0.9.6 by ADR-15606 and specified in [Spec 146: Crowd agents at runtime](146-crowd-agents.md) §§ 2–6.
+- A crowd editor panel: the retargeting part has one in § 2.5 (ADR-7801); the runtime crowd panel (`Panel::Crowd`) and
+  placement tool are taken up in v0.9.6 by ADR-15606 and specified in
+  [Spec 146: Crowd agents at runtime](146-crowd-agents.md) § 6.6 and § 9.6 (work item `v096-crowd-placement`,
+  `v096-crowd-integration`).
+- Video capture from several cameras, live from a webcam, or of fingers and faces. The offline import from one camera is
+  built: § 2.7 (ADR-17670).

@@ -45,7 +45,7 @@ fn read(path: &Path, tileset: &str) -> Result<TilePatternLibrary, Mode2dError> {
         }
         Ok(_) => {}
     }
-    let text = std::fs::read_to_string(path)
+    let text = regia_agent::confined_fs::read_to_string(path)
         .map_err(|e| Mode2dError::Patterns(format!("{}: {e}", path.display())))?;
     TilePatternLibrary::from_ron(&text).map_err(|e| Mode2dError::Patterns(format!("{}: {e}", path.display())))
 }
@@ -115,6 +115,13 @@ impl Mode2d {
         self.patterns.as_ref().ok_or(Mode2dError::NoMap)
     }
 
+    /// The pattern library of tileset `tileset` as its sidecar is now. A change to the library
+    /// starts from this, so patterns another editor added since it was first read are kept.
+    fn pattern_library_now(&mut self, tileset: usize) -> Result<PatternDoc, Mode2dError> {
+        self.patterns = None;
+        self.pattern_library(tileset).cloned()
+    }
+
     /// Saves the stamp as pattern `name` of its tileset and writes the sidecar.
     pub fn save_pattern(&mut self, name: &str, tileset: Option<&str>) -> Result<(), Mode2dError> {
         let index = self.pattern_tileset(tileset)?;
@@ -127,7 +134,7 @@ impl Mode2d {
             .ok_or(Mode2dError::NoMap)?;
         let pattern =
             TilePattern::from_stamp(name, &stamp, &set).map_err(|e| Mode2dError::Patterns(e.to_string()))?;
-        let mut doc = self.pattern_library(index)?.clone();
+        let mut doc = self.pattern_library_now(index)?;
         doc.library
             .put(pattern)
             .map_err(|e| Mode2dError::Patterns(e.to_string()))?;
@@ -161,7 +168,7 @@ impl Mode2d {
     /// Deletes pattern `name` and writes the sidecar.
     pub fn delete_pattern(&mut self, name: &str, tileset: Option<&str>) -> Result<(), Mode2dError> {
         let index = self.pattern_tileset(tileset)?;
-        let mut doc = self.pattern_library(index)?.clone();
+        let mut doc = self.pattern_library_now(index)?;
         if !doc.library.remove(name) {
             return Err(Mode2dError::NoPattern(name.into()));
         }

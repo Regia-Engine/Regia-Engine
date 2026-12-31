@@ -36,6 +36,8 @@ fn start_fake_server_with_schema(project_dir: &std::path::Path, token: &str, sch
         app: "regia-cli-test".into(),
     };
     endpoint::write(&agent_dir, &ep, token).expect("endpoint written");
+    regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+        .expect("assistant fixture credential");
 
     let inbox = srv.inbox.clone();
     std::thread::Builder::new()
@@ -446,6 +448,7 @@ async fn mcp_resources_list_and_read_forward_to_the_protocol() {
     let uris: Vec<String> = listed.resources.iter().map(|r| r.uri.clone()).collect();
     for expected in [
         "regia://project",
+        "regia://project/brief",
         "regia://scene/current",
         "regia://logs/recent",
         "regia://protocol/schema.json",

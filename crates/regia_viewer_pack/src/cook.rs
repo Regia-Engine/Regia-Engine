@@ -71,9 +71,11 @@ pub struct CookResult {
     pub warnings: Vec<String>,
 }
 
-fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, PackError> {
-    let meta =
-        std::fs::metadata(path).map_err(|e| PackError::new("pack_io", format!("{}: {e}", path.display())))?;
+/// Reads a regular file of at most `cap` bytes; a larger one is refused before its bytes are read.
+pub(crate) fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, PackError> {
+    use std::io::Read as _;
+    let io = |e: std::io::Error| PackError::new("pack_io", format!("{}: {e}", path.display()));
+    let meta = std::fs::metadata(path).map_err(io)?;
     if !meta.is_file() {
         return Err(PackError::new(
             "pack_io",
@@ -86,7 +88,20 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, PackError> {
             format!("{} is {} bytes", path.display(), meta.len()),
         ));
     }
-    std::fs::read(path).map_err(|e| PackError::new("pack_io", format!("{}: {e}", path.display())))
+    // At most `cap + 1` bytes: the file may have grown since its size was taken.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(io)?
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() as u64 > cap {
+        return Err(PackError::new(
+            "pack_too_large",
+            format!("{} grew past {cap} bytes while it was read", path.display()),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn read_json(path: &Path, code: &'static str) -> Result<Value, PackError> {

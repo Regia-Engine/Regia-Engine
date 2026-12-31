@@ -11,7 +11,7 @@
 //! they return exactly what the plain glam functions return.
 
 use regia_core::glam::camera::rh::view::look_to_mat4;
-use regia_core::glam::{Mat4, Vec3};
+use regia_core::glam::{Mat3, Mat4, Quat, Vec3};
 
 /// The far plane used for a camera whose `far` is `f32::INFINITY`: 100 km.
 ///
@@ -84,6 +84,57 @@ pub fn look_at_view(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
     };
     let eye = if eye.is_finite() { eye } else { Vec3::ZERO };
     look_to_mat4(eye, forward, stable_look_up(forward, up))
+}
+
+/// Below this difference between the side axes of a camera and of the level camera with the same view
+/// direction, the camera counts as level: 1e-4 rad, a fifth of a pixel at the edge of a 4K picture.
+const LEVEL_EPS: f32 = 1.0e-4;
+
+/// The up vector the view of a camera looking along `forward` with its own up axis `up` uses.
+///
+/// A level camera (its side axis is the one a +Y look-at gives, to 1e-4 rad) answers exactly
+/// +Y, so its matrices are bit for bit those of [`look_at_view`] with +Y and rounding in its rotation
+/// does not reach the picture. A rolled camera answers its own unit up axis. A degenerate or
+/// non-finite pair answers +Y.
+#[must_use]
+pub fn camera_view_up(forward: Vec3, up: Vec3) -> Vec3 {
+    if !forward.is_finite() || !up.is_finite() {
+        return Vec3::Y;
+    }
+    let forward = forward.normalize_or_zero();
+    let up = up.normalize_or_zero();
+    let side = forward.cross(up).normalize_or_zero();
+    if side == Vec3::ZERO {
+        return Vec3::Y;
+    }
+    let level = forward
+        .cross(stable_look_up(forward, Vec3::Y))
+        .normalize_or_zero();
+    if (side - level).length_squared() <= LEVEL_EPS * LEVEL_EPS {
+        Vec3::Y
+    } else {
+        up
+    }
+}
+
+/// The rotation of a level camera (−Z forward) looking along `forward`: no roll, +Y up, and
+/// [`stable_look_up`]'s frame straight up and down. The identity for a zero or non-finite direction.
+///
+/// `Quat::from_rotation_arc(-Vec3::Z, forward)` also points the camera there, but by the shortest arc,
+/// which rolls it whenever the direction has both a yaw and a pitch.
+#[must_use]
+pub fn level_look_rotation(forward: Vec3) -> Quat {
+    let forward = if forward.is_finite() {
+        forward.normalize_or_zero()
+    } else {
+        Vec3::ZERO
+    };
+    if forward == Vec3::ZERO {
+        return Quat::IDENTITY;
+    }
+    let right = forward.cross(stable_look_up(forward, Vec3::Y)).normalize();
+    let up = right.cross(forward);
+    Quat::from_mat3(&Mat3::from_cols(right, up, -forward)).normalize()
 }
 
 /// Field of view, near and far planes a perspective matrix can be built from.
@@ -177,6 +228,70 @@ mod tests {
 
     fn finite(m: Mat4) -> bool {
         m.to_cols_array().iter().all(|v| v.is_finite())
+    }
+
+    #[test]
+    fn a_level_camera_keeps_the_exact_world_up_and_a_rolled_one_its_own() {
+        for (yaw, pitch) in [
+            (0.0, 0.0),
+            (0.7, 0.4),
+            (-2.9, -1.2),
+            (3.1, 1.5),
+            (1.0, -std::f32::consts::FRAC_PI_2),
+        ] {
+            let level = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
+            let forward = level * Vec3::NEG_Z;
+            if pitch > -1.5 {
+                assert_eq!(camera_view_up(forward, level * Vec3::Y), Vec3::Y, "{yaw} {pitch}");
+            }
+            for degrees in [0.1_f32, 30.0, 90.0, 180.0, -45.0] {
+                let rolled = level * Quat::from_rotation_z(degrees.to_radians());
+                let up = camera_view_up(forward, rolled * Vec3::Y);
+                let view = look_at_view(Vec3::ZERO, forward, up);
+                // The camera's own up axis is the picture's up axis.
+                let screen = view.transform_vector3(rolled * Vec3::Y);
+                assert!(
+                    screen.abs_diff_eq(Vec3::Y, 1.0e-5),
+                    "{yaw} {pitch} {degrees}: {screen}"
+                );
+            }
+        }
+        for (forward, up) in [
+            (Vec3::ZERO, Vec3::Y),
+            (Vec3::NEG_Z, Vec3::ZERO),
+            (Vec3::NEG_Z, Vec3::Z),
+            (Vec3::NAN, Vec3::X),
+            (Vec3::NEG_Z, Vec3::NAN),
+        ] {
+            assert_eq!(camera_view_up(forward, up), Vec3::Y);
+        }
+    }
+
+    #[test]
+    fn a_level_look_rotation_has_no_roll() {
+        for forward in [
+            Vec3::NEG_Z,
+            Vec3::Z,
+            Vec3::X,
+            Vec3::new(0.6, -0.5, 0.3),
+            Vec3::new(-0.2, 0.9, -0.4),
+            Vec3::Y,
+            Vec3::NEG_Y,
+        ] {
+            let rotation = level_look_rotation(forward);
+            assert!((rotation * Vec3::NEG_Z).abs_diff_eq(forward.normalize(), 1.0e-6));
+            assert_eq!(
+                camera_view_up(rotation * Vec3::NEG_Z, rotation * Vec3::Y),
+                Vec3::Y,
+                "{forward}"
+            );
+        }
+        // The shortest arc to the same direction does roll.
+        let forward = Vec3::new(0.6, -0.5, 0.3).normalize();
+        let arc = Quat::from_rotation_arc(Vec3::NEG_Z, forward);
+        assert_ne!(camera_view_up(forward, arc * Vec3::Y), Vec3::Y);
+        assert_eq!(level_look_rotation(Vec3::ZERO), Quat::IDENTITY);
+        assert_eq!(level_look_rotation(Vec3::NAN), Quat::IDENTITY);
     }
 
     #[test]

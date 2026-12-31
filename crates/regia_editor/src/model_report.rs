@@ -1101,8 +1101,10 @@ impl ModelReport {
             );
             if permille > 0 {
                 // Expected share of LOD0 plus the tolerance.
-                let expected = lod0 * permille / 1000;
-                let allowed = expected + expected * limits.lod_ratio_tolerance_percent / 100;
+                let expected = u128::from(lod0) * u128::from(permille) / 1000;
+                let tolerance = u128::from(limits.lod_ratio_tolerance_percent);
+                let allowed = expected.saturating_add(expected.saturating_mul(tolerance) / 100);
+                let allowed = u64::try_from(allowed).unwrap_or(u64::MAX);
                 over(FlagKind::LodRatio, &subject, lod.triangles, allowed, "triangles");
             }
         }
@@ -1650,5 +1652,43 @@ mod tests {
         assert_eq!(report.totals.collision_triangles, 4);
         assert_eq!(report.totals.collision_vertices, 8);
         assert!(report.to_text().contains("collision: 1 nodes, 4 tris, 8 verts"));
+    }
+
+    /// The LOD budget of counts and limits at the top of their range saturates.
+    #[test]
+    fn lod_budgets_do_not_overflow() {
+        let gltf = gltf::Gltf::from_slice(COLLISION_GLTF.as_bytes()).expect("gltf");
+        let limits = ModelClass::Prop
+            .limits()
+            .with_overrides(&serde_json::json!({
+                "lod1_permille": u64::MAX,
+                "lod_ratio_tolerance_percent": u64::MAX,
+            }))
+            .expect("overrides");
+        let mut report =
+            ModelReport::from_document("lods.gltf", &gltf.document, &[], ModelClass::Prop, limits);
+        report.lods = [0, 1]
+            .map(|level| LodReport {
+                level,
+                triangles: 1000,
+                mesh_nodes: 1,
+            })
+            .to_vec();
+        let mut allowed = Vec::new();
+        report.lod_flags(&mut |kind, _, _, limit, _| {
+            if kind == FlagKind::LodRatio {
+                allowed.push(limit);
+            }
+        });
+        assert_eq!(allowed, [u64::MAX]);
+        report.limits.lod1_permille = 500;
+        report.limits.lod_ratio_tolerance_percent = 10;
+        allowed.clear();
+        report.lod_flags(&mut |kind, _, _, limit, _| {
+            if kind == FlagKind::LodRatio {
+                allowed.push(limit);
+            }
+        });
+        assert_eq!(allowed, [550]);
     }
 }

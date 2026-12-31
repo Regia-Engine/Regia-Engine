@@ -2,11 +2,14 @@
 //! The mod host: loading, the `regia` table, calls under budget with error isolation, events.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
 
-use mlua::{Function, Lua, MultiValue, Table, Value};
+use mlua::{Either, Function, Lua, MultiValue, Table, UserDataRef, Value};
+#[cfg(feature = "ecs")]
 use regia_app::prelude::{Resource, bevy_ecs};
 use regia_core::math::{Rng, Vec3};
+use regia_tune::TuneSet;
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
@@ -16,12 +19,24 @@ use crate::components::{ComponentDecl, LuaValue, MAX_DECLS_PER_MOD, parse_decl};
 use crate::error::{HostError, LuaErrorCode, ModError, classify};
 use crate::files::{ModFiles, StampCheck, is_safe_relative};
 use crate::manifest::{LUAMOD_FILE, LuaModManifest};
+use crate::rules_transfer::{LuaRulesApplyResult, LuaRulesPayload, decode_lua_rules_checked};
 use crate::sandbox::{self, Budget, LuaLimits};
 use crate::state::{self, LuaStateFile, ModState, SavedModEntity, StateCarry, StateTree};
-use crate::value::{MAX_VALUE_BYTES, ScriptValue, lua_type, vec3_arg};
+use crate::value::{EntityHandle, MAX_VALUE_BYTES, ScriptValue, lua_type, vec3_arg};
 use crate::world::{JournalWorld, ModWorld};
 
+mod batch;
 mod mount;
+mod parallel;
+mod query;
+mod shared;
+mod stubs;
+
+pub use parallel::TickTimes;
+pub(crate) use query::charge;
+pub use query::{MAX_INDEX_ROWS, MAX_LISTED_HITS, QueryCounters};
+pub use shared::{DEFAULT_SHARED_CELL, SharedRows, SharedStats};
+pub(crate) use stubs::{EntityMethod, install as install_stubs};
 
 /// Errors kept per mod.
 pub const MAX_ERRORS_KEPT: usize = 32;
@@ -29,8 +44,6 @@ pub const MAX_ERRORS_KEPT: usize = 32;
 const MAX_LOG_LINE: usize = 1024;
 /// Longest event name, in bytes.
 const MAX_EVENT_NAME: usize = 128;
-/// Registry key of the current call's world dispatcher.
-const HOST_KEY: &str = "regia.host";
 /// Registry key of the `regia` table (a script can overwrite the global).
 const REGIA_KEY: &str = "regia.table";
 /// Registry key of the event handler table (`name → { fn, … }`).
@@ -54,6 +67,10 @@ const FIND_ENTITIES_PER_INSTRUCTION: u64 = 8;
 /// Budget instructions one world operation costs (the scoped dispatcher and the host call),
 /// ADR-1957 § 2.
 const WORLD_OP_COST: u64 = 16;
+/// Most entities one batch call (`regia.positions` and its siblings) takes.
+pub const MAX_BATCH_ENTITIES: usize = 4096;
+/// Budget instructions each entity of a batch call costs, on top of the call's [`WORLD_OP_COST`].
+const BATCH_ENTITY_COST: u64 = 4;
 /// Instructions one per-entity component update pass costs before it runs, plus one per this
 /// many entities the world scans (like `FIND_BASE_COST`).
 const COMPONENT_BASE_COST: u64 = 64;
@@ -91,6 +108,52 @@ pub(crate) struct ModRuntime {
     budget: Arc<Budget>,
     /// The host or presentation side: the command queue and the snapshot (ADR-8466).
     pub(crate) authority: ModAuthority,
+    /// Most workers one `regia.query_batch` uses, shared with the host (0: the whole pool).
+    query_workers: Arc<AtomicUsize>,
+    /// What this state's spatial indexes and query batches did (ADR-16097).
+    query: QueryCounters,
+    /// The host's shared snapshot (`regia.shared_index`, ADR-16193).
+    shared: shared::SharedCell,
+    /// The deprecated calls this mod's log already noted, one bit per [`Deprecated`] call.
+    deprecated: u8,
+}
+
+/// Calls that still work and are on their way out: the first use by a mod leaves one line in its
+/// log naming the replacement.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Deprecated {
+    /// `regia.positions`, replaced by `regia.shared_index()` and its `position` method.
+    Positions,
+    /// `index:build`, replaced by `regia.shared_index()`.
+    IndexBuild,
+}
+
+impl Deprecated {
+    fn line(self) -> &'static str {
+        match self {
+            Self::Positions => {
+                "regia.positions is deprecated: read published rows through regia.shared_index() \
+                 (index:position, index:group_sum)"
+            }
+            Self::IndexBuild => {
+                "index:build is deprecated: ask regia.query_batch against regia.shared_index(), \
+                 which the host builds once per tick for every mod"
+            }
+        }
+    }
+}
+
+/// Leaves `call`'s deprecation line in the mod's log, once per mod.
+pub(crate) fn note_deprecated(lua: &Lua, call: Deprecated) {
+    let bit = 1u8 << (call as u8);
+    let first = lua.app_data_mut::<ModRuntime>().is_some_and(|mut rt| {
+        let first = rt.deprecated & bit == 0;
+        rt.deprecated |= bit;
+        first
+    });
+    if first {
+        push_log(lua, call.line());
+    }
 }
 
 impl ModRuntime {
@@ -108,6 +171,44 @@ pub(crate) struct HostSide {
     snapshot: Option<Arc<ScriptValue>>,
     generation: u64,
     weight: u64,
+    /// Active resolved gameplay rules shared with every mod's `regia.rules()` (ADR-17231).
+    rules_value: Option<Arc<ScriptValue>>,
+    rules_generation: u64,
+    rules_weight: u64,
+    rules_hash: Option<u64>,
+    /// Most workers one `regia.query_batch` uses (0: the whole compute pool); every mod's state
+    /// holds this same counter, so a change reaches loaded mods.
+    query_workers: Arc<AtomicUsize>,
+    /// The snapshot `regia.shared_index` reads; every mod's state holds this same cell.
+    shared: shared::SharedCell,
+    /// Dial registry every mod of this host closes over (ADR-16389).
+    tune: SharedDials,
+}
+
+/// One dial registry shared by every mod. Debug output is a fixed label.
+#[derive(Clone)]
+struct SharedDials(Arc<Mutex<TuneSet>>);
+
+impl Default for SharedDials {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(TuneSet::new())))
+    }
+}
+
+impl std::fmt::Debug for SharedDials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SharedDials")
+    }
+}
+
+impl SharedDials {
+    fn arc(&self) -> Arc<Mutex<TuneSet>> {
+        Arc::clone(&self.0)
+    }
+
+    fn replace(&mut self, tune: Arc<Mutex<TuneSet>>) {
+        self.0 = tune;
+    }
 }
 
 /// An event a mod sent to the game with `regia.emit`.
@@ -327,6 +428,8 @@ pub struct LuaMod {
     /// The lower entity cap `LuaMods::set_entity_cap` gave this mod; it survives restarts, reloads
     /// and loads (ADR-2418).
     entity_cap: Option<usize>,
+    /// How long the last `on_tick` took.
+    last_tick: std::time::Duration,
 }
 
 impl std::fmt::Debug for LuaMod {
@@ -449,6 +552,16 @@ impl LuaMod {
             .collect();
         names.sort();
         names
+    }
+
+    /// What this mod's spatial indexes and `regia.query_batch` calls did since this version was
+    /// built (ADR-16097).
+    #[must_use]
+    pub fn query_counters(&self) -> QueryCounters {
+        self.lua
+            .app_data_ref::<ModRuntime>()
+            .map(|rt| rt.query)
+            .unwrap_or_default()
     }
 
     /// The component declarations this version made with `regia.component`, in declaration order.
@@ -607,6 +720,7 @@ impl LuaMod {
             side,
         )
         .map_err(|e| ModError::new(LuaErrorCode::Runtime, format!("installing the host API: {e}")))?;
+        sandbox::engage_luau_sandbox(&sandbox.lua)?;
         sandbox::seal(&sandbox.lua, &limits)?;
         Ok(Self {
             manifest,
@@ -622,6 +736,7 @@ impl LuaMod {
             delivering: false,
             trial: false,
             entity_cap: None,
+            last_tick: std::time::Duration::ZERO,
         })
     }
 
@@ -743,18 +858,26 @@ impl LuaMod {
         // half of what a failed hook meant to ask for.
         let pending_before = self.pending_host_commands();
         let lua = &self.lua;
-        let owner = self.manifest.id.clone();
+        let owner = self.manifest.id.as_str();
+        let budget = self.budget.as_ref();
         let result = lua.scope(|scope| {
-            let dispatcher =
-                scope.create_function_mut(move |lua, (op, lo, hi, a, b): (u8, u32, u32, Value, Value)| {
-                    let entity = u64::from(lo) | (u64::from(hi) << 32);
-                    dispatch(lua, world, &owner, op, entity, &a, &b)
-                })?;
-            lua.set_named_registry_value(HOST_KEY, dispatcher)?;
+            let slot = stubs::slot(lua)?;
+            let handles = crate::value::handle_table(lua)?;
+            let dispatcher = scope.create_function_mut(move |lua, (op, target, a, b, c): WorldArgs| {
+                let call = WorldCall {
+                    lua,
+                    owner,
+                    budget,
+                    handles: &handles,
+                };
+                call.run(world, op, &target, &a, &b, &c)
+            })?;
+            slot.raw_set(1, dispatcher)?;
             let out = f(lua);
-            lua.set_named_registry_value(HOST_KEY, Value::Nil)?;
+            slot.raw_set(1, Value::Nil)?;
             out
         });
+        crate::value::flush_vec3_creates();
         if self.delivering {
             self.budget.stop_clock();
         }
@@ -1115,6 +1238,14 @@ impl LuaMod {
             .unwrap_or_default()
     }
 
+    /// Moves the events the mod emitted since the last move into `queue`. The outbox keeps its
+    /// capacity, so a mod that emits about as much every tick stops allocating it.
+    fn drain_outbox_into(&self, queue: &mut EmittedQueue) {
+        if let Some(mut rt) = self.lua.app_data_mut::<ModRuntime>() {
+            queue.hold(rt.outbox.drain(..));
+        }
+    }
+
     /// The handlers subscribed to `name`, in subscription order.
     fn handlers(&self, name: &str) -> Vec<Function> {
         let Ok(handlers) = self.lua.named_registry_value::<Table>(HANDLERS_KEY) else {
@@ -1138,7 +1269,7 @@ struct EmittedQueue {
 }
 
 impl EmittedQueue {
-    fn hold(&mut self, events: Vec<EmittedEvent>) {
+    fn hold(&mut self, events: impl IntoIterator<Item = EmittedEvent>) {
         for event in events {
             let weight = event.value.weight();
             self.bytes += weight;
@@ -1171,9 +1302,11 @@ impl EmittedQueue {
     }
 }
 
-/// Every loaded mod, in id order, plus the event queues. Insert with [`crate::LuaModsPlugin`] or
-/// by hand; calls take a [`ModWorld`].
-#[derive(Resource, Debug)]
+/// Every loaded mod, in id order, plus the event queues. With the `ecs` feature it is a resource
+/// (insert it with `LuaModsPlugin` or by hand); without it the game owns it. Calls take a
+/// [`ModWorld`].
+#[cfg_attr(feature = "ecs", derive(Resource))]
+#[derive(Debug)]
 pub struct LuaMods {
     seed: u64,
     limits: LuaLimits,
@@ -1197,6 +1330,13 @@ pub struct LuaMods {
     colon_skipped: Vec<String>,
     /// The host or presentation side, the command rules and the latest snapshot (ADR-8466).
     side: HostSide,
+    /// Mods whose manifests ask for it tick in parallel (`host/parallel.rs`).
+    parallel: bool,
+    /// Most threads a group of parallel mods uses; 0 is one per compute pool thread.
+    tick_workers: usize,
+    tick_times: TickTimes,
+    /// The rows every mod reads through `regia.shared_index` (ADR-16193).
+    shared_rows: Option<SharedRows>,
 }
 
 impl LuaMods {
@@ -1228,7 +1368,33 @@ impl LuaMods {
             held: BTreeMap::new(),
             colon_skipped: Vec::new(),
             side: HostSide::default(),
+            parallel: true,
+            tick_workers: 0,
+            tick_times: TickTimes::default(),
+            shared_rows: None,
         }
+    }
+
+    /// Shares `tune` with every mod loaded after this call.
+    ///
+    /// # Errors
+    /// `tune_already_loaded` once a mod is loaded. That mod already closed over the previous
+    /// registry.
+    pub fn with_tune(mut self, tune: Arc<Mutex<TuneSet>>) -> Result<Self, ModError> {
+        if !self.mods.is_empty() {
+            return Err(ModError::new(
+                LuaErrorCode::BadValue,
+                "tune_already_loaded: dials are already bound to loaded mods",
+            ));
+        }
+        self.side.tune.replace(tune);
+        Ok(self)
+    }
+
+    /// The dial registry every mod of this host reads and registers into.
+    #[must_use]
+    pub fn tune_set(&self) -> Arc<Mutex<TuneSet>> {
+        self.side.tune.arc()
     }
 
     /// The host seed.
@@ -1998,7 +2164,7 @@ impl LuaMods {
                         break;
                     }
                 }
-                self.emitted.hold(module.take_outbox());
+                module.drain_outbox_into(&mut self.emitted);
             }
         }
         for module in &mut self.mods {
@@ -2208,6 +2374,214 @@ impl LuaMods {
         self.side.generation
     }
 
+    fn commit_rules(&mut self, value: ScriptValue, hash: u64) {
+        let weight = value.weight();
+        let arc = Arc::new(value);
+        self.side.rules_generation += 1;
+        let generation = self.side.rules_generation;
+        self.side.rules_value = Some(Arc::clone(&arc));
+        self.side.rules_weight = weight;
+        self.side.rules_hash = Some(hash);
+        for module in &mut self.mods {
+            let (mod_val, mod_weight) = match &*arc {
+                ScriptValue::Map(map) => match map.get(&module.manifest.id) {
+                    Some(slice) => {
+                        let w = slice.weight();
+                        (Arc::new(slice.clone()), w)
+                    }
+                    None => (Arc::clone(&arc), weight),
+                },
+                _ => (Arc::clone(&arc), weight),
+            };
+            module.write_authority(move |a| {
+                a.rules_value = Some(mod_val);
+                a.rules_generation = generation;
+                a.rules_weight = mod_weight;
+            });
+        }
+    }
+
+    /// Sets the active plain-data rules value directly, encodes it canonically within `max_bytes`,
+    /// updates every loaded mod's `regia.rules()`, and returns the transferable payload
+    /// (ADR-17231).
+    ///
+    /// # Errors
+    ///
+    /// Returns `lua_bad_value` for non-plain data or `lua_too_large` past `max_bytes`.
+    pub fn set_rules(&mut self, value: ScriptValue, max_bytes: usize) -> Result<LuaRulesPayload, ModError> {
+        let payload = LuaRulesPayload::from_value(&value, max_bytes)?;
+        self.commit_rules(value, payload.hash);
+        Ok(payload)
+    }
+
+    /// Host: serializes the active resolved gameplay rules for host-to-client transfer
+    /// (ADR-17231). Calls each active mod's `on_serialize_rules()` hook in id order under its
+    /// budget, requiring plain data only (no functions, userdata, non-finite numbers, or entity
+    /// handles). When at least one mod returns a value, the combined `{ [mod_id] = value }` map
+    /// is encoded canonically within `max_bytes` and cached in `regia.rules()`. When no mod
+    /// defines `on_serialize_rules`, falls back to any rules value previously installed with
+    /// [`Self::set_rules`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `lua_bad_value` if a hook returns non-plain data or errors, or `lua_too_large` if
+    /// the canonical payload exceeds `max_bytes`.
+    pub fn serialize_rules(
+        &mut self,
+        world: &mut dyn ModWorld,
+        max_bytes: usize,
+    ) -> Result<Option<LuaRulesPayload>, ModError> {
+        let _span = tracing::debug_span!("lua_mods.serialize_rules").entered();
+        let mut combined: BTreeMap<String, ScriptValue> = BTreeMap::new();
+        let mut any_hook = false;
+        for module in &mut self.mods {
+            if !module.is_active() {
+                continue;
+            }
+            let Some(hook) = module.global_fn("on_serialize_rules") else {
+                continue;
+            };
+            any_hook = true;
+            let val = module.call(world, "on_serialize_rules", move |_| {
+                let raw: Value = hook.call(())?;
+                if matches!(raw, Value::Nil) {
+                    return Ok(None);
+                }
+                let converted = ScriptValue::from_lua(&raw).map_err(|e| {
+                    mlua::Error::runtime(format!("on_serialize_rules must return plain data: {e}"))
+                })?;
+                Ok(Some(converted))
+            })?;
+            self.emitted.hold(module.take_outbox());
+            if let Some(v) = val {
+                combined.insert(module.manifest.id.clone(), v);
+            }
+        }
+        if !any_hook {
+            if let Some(existing) = self.side.rules_value.as_deref() {
+                let payload = LuaRulesPayload::from_value(existing, max_bytes)?;
+                self.side.rules_hash = Some(payload.hash);
+                return Ok(Some(payload));
+            }
+            return Ok(None);
+        }
+        let root = ScriptValue::Map(combined);
+        let payload = LuaRulesPayload::from_value(&root, max_bytes)?;
+        self.commit_rules(root, payload.hash);
+        Ok(Some(payload))
+    }
+
+    /// Client: verifies size cap, 64-bit hash, and plain-data decoding of rules bytes received
+    /// from the joined host, then invokes each active mod's `on_apply_rules(rules, apply_tick)`
+    /// hook in id order (ADR-17231).
+    ///
+    /// A mod may refuse the rules by returning `false, "reason"` (or `false`). If verification
+    /// fails, or any mod refuses or errors, previous rules and [`Self::rules_hash`] stay
+    /// unchanged and [`LuaRulesApplyResult::Refused`] is returned. On acceptance, `regia.rules()`
+    /// and [`Self::rules_hash`] update atomically and [`LuaRulesApplyResult::Applied`] returns
+    /// the verified hash.
+    pub fn apply_rules(
+        &mut self,
+        world: &mut dyn ModWorld,
+        bytes: &[u8],
+        expected_hash: u64,
+        apply_tick: u64,
+        max_bytes: usize,
+    ) -> LuaRulesApplyResult {
+        let _span = tracing::debug_span!("lua_mods.apply_rules").entered();
+        let prev_hash = self.side.rules_hash.unwrap_or(0);
+        let decoded = match decode_lua_rules_checked(bytes, expected_hash, max_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                let reason = if err.code == LuaErrorCode::TooLarge {
+                    "oversize_transfer"
+                } else {
+                    "corrupt_transfer"
+                };
+                return LuaRulesApplyResult::Refused {
+                    local_hash: prev_hash,
+                    reason: reason.to_owned(),
+                };
+            }
+        };
+        for module in &mut self.mods {
+            if !module.is_active() {
+                continue;
+            }
+            let Some(hook) = module.global_fn("on_apply_rules") else {
+                continue;
+            };
+            let slice = match &decoded {
+                ScriptValue::Map(map) => map
+                    .get(&module.manifest.id)
+                    .cloned()
+                    .unwrap_or_else(|| decoded.clone()),
+                _ => decoded.clone(),
+            };
+            let outcome = module.call(world, "on_apply_rules", move |lua| {
+                let table = slice.to_lua(lua)?;
+                let res: MultiValue = hook.call((table, apply_tick as f64))?;
+                let mut iter = res.into_iter();
+                match iter.next() {
+                    Some(Value::Boolean(false)) => {
+                        let reason = match iter.next() {
+                            Some(Value::String(s)) => s
+                                .to_str()
+                                .map(|s| s.to_owned())
+                                .unwrap_or_else(|_| "rules_apply_refused".to_owned()),
+                            _ => "rules_apply_refused".to_owned(),
+                        };
+                        Ok(Err(reason))
+                    }
+                    _ => Ok(Ok(())),
+                }
+            });
+            self.emitted.hold(module.take_outbox());
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    let reason = if reason.trim().is_empty() {
+                        "rules_apply_refused".to_owned()
+                    } else {
+                        reason
+                    };
+                    return LuaRulesApplyResult::Refused {
+                        local_hash: prev_hash,
+                        reason,
+                    };
+                }
+                Err(_) => {
+                    return LuaRulesApplyResult::Refused {
+                        local_hash: prev_hash,
+                        reason: "lua_apply_error".to_owned(),
+                    };
+                }
+            }
+        }
+        self.commit_rules(decoded, expected_hash);
+        LuaRulesApplyResult::Applied {
+            local_hash: expected_hash,
+        }
+    }
+
+    /// The active gameplay rules value (`regia.rules()`), if set or applied.
+    #[must_use]
+    pub fn rules_value(&self) -> Option<&ScriptValue> {
+        self.side.rules_value.as_deref()
+    }
+
+    /// The 64-bit hash of the active gameplay rules, if set or applied.
+    #[must_use]
+    pub fn rules_hash(&self) -> Option<u64> {
+        self.side.rules_hash
+    }
+
+    /// Number of times the active gameplay rules changed (0 before any rules were set/applied).
+    #[must_use]
+    pub fn rules_generation(&self) -> u64 {
+        self.side.rules_generation
+    }
+
     /// Calls every active mod's `on_update(dt)`, in id order, then every declared component's
     /// per-entity `on_update(entity, dt)` hook.
     pub fn call_update(&mut self, world: &mut dyn ModWorld, dt: f64) {
@@ -2216,15 +2590,18 @@ impl LuaMods {
         for module in &mut self.mods {
             if module.is_active() {
                 module.update_components(world, dt);
-                self.emitted.hold(module.take_outbox());
+                module.drain_outbox_into(&mut self.emitted);
             }
         }
     }
 
-    /// Calls every active mod's `on_tick(dt)`, in id order, then delivers the queued events.
+    /// Calls every active mod's `on_tick(dt)`, then delivers the queued events. Mods run in id order;
+    /// neighbours in that order that set
+    /// [`parallel_tick`](crate::LuaModManifest::parallel_tick) run at the same time when `world` has a
+    /// [`view`](ModWorld::view), and their writes are applied afterwards, in id order.
     pub fn call_tick(&mut self, world: &mut dyn ModWorld, dt: f64) {
         let _span = tracing::info_span!("lua_mods.tick").entered();
-        self.call_all(world, "on_tick", dt);
+        self.tick_mods(world, dt);
         self.deliver_events(world);
     }
 
@@ -2233,7 +2610,7 @@ impl LuaMods {
             if module.is_active() {
                 // An error is recorded on the mod and disables it; the others carry on.
                 let _ = module.call_global(world, name, dt);
-                self.emitted.hold(module.take_outbox());
+                module.drain_outbox_into(&mut self.emitted);
             }
         }
     }
@@ -2306,6 +2683,7 @@ impl LuaMods {
                     api_version: crate::API_VERSION,
                     instruction_budget: None,
                     memory_limit_bytes: None,
+                    parallel_tick: false,
                 };
                 scratch = LuaMod::build(
                     manifest,
@@ -2732,9 +3110,26 @@ pub(crate) enum WorldOp {
     SetProps = 11,
     Metadata = 12,
     MetadataKeys = 13,
+    Positions = 14,
+    SetPositions = 15,
+    GetPropsOf = 16,
+    SetPropsOf = 17,
 }
 
 impl WorldOp {
+    /// The operation acts on the entity whose method the script called.
+    fn targets_entity(self) -> bool {
+        !matches!(
+            self,
+            WorldOp::Find
+                | WorldOp::Spawn
+                | WorldOp::Positions
+                | WorldOp::SetPositions
+                | WorldOp::GetPropsOf
+                | WorldOp::SetPropsOf
+        )
+    }
+
     fn from_u8(op: u8) -> Option<Self> {
         Some(match op {
             0 => WorldOp::Find,
@@ -2751,24 +3146,19 @@ impl WorldOp {
             11 => WorldOp::SetProps,
             12 => WorldOp::Metadata,
             13 => WorldOp::MetadataKeys,
+            14 => WorldOp::Positions,
+            15 => WorldOp::SetPositions,
+            16 => WorldOp::GetPropsOf,
+            17 => WorldOp::SetPropsOf,
             _ => return None,
         })
     }
 }
 
-/// Sends `op` to the running call's world. Outside a call (no dispatcher) every lookup misses.
-pub(crate) fn world_call(lua: &Lua, op: WorldOp, entity: u64, arg: Value) -> mlua::Result<Value> {
-    world_call2(lua, op, entity, arg, Value::Nil)
-}
-
-pub(crate) fn world_call2(lua: &Lua, op: WorldOp, entity: u64, a: Value, b: Value) -> mlua::Result<Value> {
-    match lua.named_registry_value::<Value>(HOST_KEY)? {
-        Value::Function(host) => {
-            let lo = (entity & 0xffff_ffff) as u32;
-            let hi = (entity >> 32) as u32;
-            host.call::<Value>((op as u8, lo, hi, a, b))
-        }
-        _ => Ok(match op {
+impl WorldOp {
+    /// What the operation answers outside a call, where there is no world.
+    fn miss(self) -> Value {
+        match self {
             WorldOp::Alive
             | WorldOp::SetPosition
             | WorldOp::Despawn
@@ -2776,30 +3166,76 @@ pub(crate) fn world_call2(lua: &Lua, op: WorldOp, entity: u64, a: Value, b: Valu
             | WorldOp::Attach
             | WorldOp::RemoveComponent
             | WorldOp::SetProps => Value::Boolean(false),
+            WorldOp::Positions | WorldOp::SetPositions | WorldOp::GetPropsOf | WorldOp::SetPropsOf => {
+                Value::Number(0.0)
+            }
             _ => Value::Nil,
-        }),
+        }
+    }
+}
+
+/// Sends `op`, which names no entity of its own, to the running call's world. Outside a call (no
+/// dispatcher) every lookup misses.
+pub(crate) fn world_call(lua: &Lua, op: WorldOp, a: Value, b: Value) -> mlua::Result<Value> {
+    match stubs::slot(lua)?.raw_get::<Value>(1)? {
+        Value::Function(host) => host.call::<Value>((op as u8, Value::Nil, a, b)),
+        _ => Ok(op.miss()),
+    }
+}
+
+/// What a stub passes the dispatcher: the operation, the entity it was called on, and its arguments.
+/// The entity is borrowed off the Lua stack when it is a handle, which every correct call has.
+type WorldArgs = (u8, Either<UserDataRef<EntityHandle>, Value>, Value, Value, Value);
+
+/// What one lifecycle or hook call lends its world operations.
+struct WorldCall<'a> {
+    lua: &'a Lua,
+    /// The calling mod's id.
+    owner: &'a str,
+    budget: &'a Budget,
+    /// The handle cache of this state.
+    handles: &'a Table,
+}
+
+impl WorldCall<'_> {
+    fn run(
+        &self,
+        world: &mut dyn ModWorld,
+        op: u8,
+        target: &Either<UserDataRef<EntityHandle>, Value>,
+        a: &Value,
+        b: &Value,
+        c: &Value,
+    ) -> mlua::Result<Value> {
+        let Some(op) = WorldOp::from_u8(op) else {
+            return Ok(Value::Nil);
+        };
+        let entity = match target {
+            Either::Left(handle) => handle.0,
+            Either::Right(other) if op.targets_entity() => crate::value::entity_arg(other)?,
+            Either::Right(_) => 0,
+        };
+        self.budget.charge(WORLD_OP_COST)?;
+        dispatch(self, world, op, entity, [a, b, c])
     }
 }
 
 fn dispatch(
-    lua: &Lua,
+    call: &WorldCall<'_>,
     world: &mut dyn ModWorld,
-    owner: &str,
-    op: u8,
+    op: WorldOp,
     entity: u64,
-    a: &Value,
-    b: &Value,
+    [a, b, c]: [&Value; 3],
 ) -> mlua::Result<Value> {
-    let Some(op) = WorldOp::from_u8(op) else {
-        return Ok(Value::Nil);
-    };
-    let budget = lua.app_data_ref::<ModRuntime>().map(|rt| Arc::clone(&rt.budget));
-    if let Some(budget) = &budget {
-        budget.charge(WORLD_OP_COST)?;
-    }
+    let WorldCall {
+        lua,
+        owner,
+        budget,
+        handles,
+    } = *call;
     let handle = |bits: Option<u64>| -> mlua::Result<Value> {
         match bits {
-            Some(bits) => crate::value::entity_value(lua, bits),
+            Some(bits) => crate::value::entity_value_in(lua, handles, bits),
             None => Ok(Value::Nil),
         }
     };
@@ -2808,14 +3244,9 @@ fn dispatch(
             let name = string_arg(a)?;
             // Charged before the lookup by the world's size, and after it by what it walked.
             let cost = FIND_BASE_COST + world.find_cost() / FIND_ENTITIES_PER_INSTRUCTION;
-            if let Some(budget) = &budget {
-                budget.charge(cost)?;
-            }
+            budget.charge(cost)?;
             let found = world.find(&name);
-            let scanned = world.take_scanned();
-            if let Some(budget) = &budget {
-                budget.charge(scanned)?;
-            }
+            budget.charge(world.take_scanned())?;
             handle(found)
         }
         WorldOp::Alive => Ok(Value::Boolean(world.alive(entity))),
@@ -2921,15 +3352,10 @@ fn dispatch(
         }
         WorldOp::SetProps => {
             let decl_name = crate::value::component_arg(a)?;
-            let Value::Table(update) = b else {
-                return Err(HostError::lua(
-                    LuaErrorCode::BadValue,
-                    "set_prop takes a property name and a value",
-                ));
-            };
-            let key = crate::value::component_arg(&update.raw_get::<Value>(1)?)?;
+            let key = crate::value::component_arg(b)?;
             let prop = decl_prop(lua, &decl_name, &key)?;
-            let value = ScriptValue::from_lua(&update.raw_get::<Value>(2)?)?;
+            let value = ScriptValue::from_lua(c)?;
+            batch::charge_copy(budget, value.weight())?;
             let coerced = prop
                 .coerce(value)
                 .map_err(|e| HostError::lua(LuaErrorCode::BadValue, e))?;
@@ -2948,6 +3374,10 @@ fn dispatch(
             let keys = world.metadata_keys(entity);
             ScriptValue::List(keys.into_iter().map(ScriptValue::String).collect()).to_lua(lua)
         }
+        WorldOp::Positions => batch::positions(lua, world, budget, a, b),
+        WorldOp::SetPositions => batch::set_positions(world, budget, a, b),
+        WorldOp::GetPropsOf => batch::get_props(lua, world, budget, a, b),
+        WorldOp::SetPropsOf => batch::set_props(lua, world, budget, a, b),
     }
 }
 
@@ -3046,6 +3476,9 @@ fn install_api(
     authority.snapshot = side.snapshot.clone();
     authority.generation = side.generation;
     authority.weight = side.weight;
+    authority.rules_value = side.rules_value.clone();
+    authority.rules_generation = side.rules_generation;
+    authority.rules_weight = side.rules_weight;
     lua.set_app_data(ModRuntime {
         id: id.to_owned(),
         limits: *limits,
@@ -3063,6 +3496,10 @@ fn install_api(
         decls: Vec::new(),
         budget: Arc::clone(budget),
         authority,
+        query_workers: Arc::clone(&side.query_workers),
+        query: QueryCounters::default(),
+        shared: Arc::clone(&side.shared),
+        deprecated: 0,
     });
     lua.set_named_registry_value(HANDLERS_KEY, lua.create_table()?)?;
     lua.set_named_registry_value(COMPONENTS_KEY, lua.create_table()?)?;
@@ -3073,6 +3510,7 @@ fn install_api(
     regia.raw_set("api_version", crate::API_VERSION)?;
     regia.raw_set("state", lua.create_table()?)?;
     lua.set_named_registry_value(REGIA_KEY, &regia)?;
+    crate::tune_host::install(lua, &regia, side.tune.arc())?;
     regia.raw_set(
         "on",
         lua.create_function(|lua, (name, handler): (mlua::LuaString, Function)| {
@@ -3134,54 +3572,36 @@ fn install_api(
     )?;
     regia.raw_set(
         "emit",
-        lua.create_function(|lua, (name, value, target): (mlua::LuaString, Value, Value)| {
-            let name = event_name(&name)?;
-            let value = ScriptValue::from_lua(&value)?;
-            // The optional third argument names the entity the event is for (spec 102 § 4.4).
-            let target = match target {
-                Value::Nil => None,
-                other => match ScriptValue::from_lua(&other)? {
-                    ScriptValue::Entity(bits) => Some(bits),
-                    _ => {
-                        return Err(HostError::lua(
-                            LuaErrorCode::BadValue,
-                            "regia.emit: the target must be an entity".to_string(),
-                        ));
-                    }
-                },
-            };
-            let Some(mut rt) = lua.app_data_mut::<ModRuntime>() else {
-                return Ok(());
-            };
-            if rt.emits_this_call >= rt.limits.max_emits_per_call {
-                return Err(HostError::lua(
-                    LuaErrorCode::Runtime,
-                    format!("a call may emit at most {} events", rt.limits.max_emits_per_call),
-                ));
-            }
-            let weight = value.weight();
-            if rt.emit_bytes_this_call + weight > rt.limits.max_emit_bytes_per_call {
-                return Err(HostError::lua(
-                    LuaErrorCode::BadValue,
-                    format!(
-                        "a call may emit at most {} bytes of event values",
-                        rt.limits.max_emit_bytes_per_call
-                    ),
-                ));
-            }
-            // Only a queued event consumes the caps: a rejected emit leaves them alone, so the
-            // script can catch the error and keep emitting what still fits.
-            rt.emits_this_call += 1;
-            rt.emit_bytes_this_call += weight;
-            let mod_id = rt.id.clone();
-            rt.outbox.push(EmittedEvent {
-                mod_id,
-                name,
-                value,
-                target,
-            });
-            Ok(())
-        })?,
+        lua.create_function(
+            |lua, (name, value, target): (mlua::LuaString, Value, EmitTarget)| {
+                let name = event_name(&name)?;
+                let value = ScriptValue::from_lua(&value)?;
+                // The optional third argument names the entity the event is for (spec 102 § 4.4).
+                let target = emit_target("regia.emit", target)?;
+                queue_emit(lua, name, value, target)
+            },
+        )?,
+    )?;
+    // The same event as `regia.emit(name, regia.vec3(x, y, z), target)` with the three numbers passed
+    // directly: no vec3 userdata is made, so a per-unit order loop leaves no garbage for the collector.
+    // A nil or missing component is 0, as in `regia.vec3`.
+    regia.raw_set(
+        "emit_vec3",
+        lua.create_function(
+            |lua,
+             (name, x, y, z, target): (
+                mlua::LuaString,
+                Option<f32>,
+                Option<f32>,
+                Option<f32>,
+                EmitTarget,
+            )| {
+                let name = event_name(&name)?;
+                let target = emit_target("regia.emit_vec3", target)?;
+                let v = [x, y, z].map(|c| c.unwrap_or(0.0));
+                queue_emit(lua, name, ScriptValue::Vec3(v), target)
+            },
+        )?,
     )?;
     regia.raw_set(
         "log",
@@ -3213,14 +3633,11 @@ fn install_api(
             Ok(())
         })?,
     )?;
-    regia.raw_set(
-        "find",
-        lua.create_function(|lua, name: Value| world_call(lua, WorldOp::Find, 0, name))?,
-    )?;
+    regia.raw_set("find", stubs::find(lua)?)?;
     regia.raw_set(
         "spawn",
         lua.create_function(|lua, (name, position): (Value, Value)| {
-            world_call2(lua, WorldOp::Spawn, 0, name, position)
+            world_call(lua, WorldOp::Spawn, name, position)
         })?,
     )?;
     regia.raw_set(
@@ -3232,6 +3649,9 @@ fn install_api(
             )
         })?,
     )?;
+    batch::install(lua, &regia)?;
+    query::install(lua, &regia)?;
+    shared::install(lua, &regia)?;
     let random_fn = lua.create_function(|lua, args: mlua::Variadic<Value>| {
         // A nil argument is an error as in Lua 5.1; only a missing one means "no argument".
         let mut bounds = [None, None];
@@ -3265,6 +3685,10 @@ fn install_api(
     regia.raw_set(
         "snapshot",
         lua.create_function(|lua, ()| authority::snapshot_table(lua))?,
+    )?;
+    regia.raw_set(
+        "rules",
+        lua.create_function(|lua, ()| authority::rules_table(lua))?,
     )?;
     if side.authority == ScriptAuthority::Host {
         regia.raw_set(
@@ -3309,6 +3733,62 @@ fn install_api(
         "require",
         lua.create_function(move |lua, name: mlua::LuaString| require(lua, &files, &mod_id, &name))?,
     )?;
+    Ok(())
+}
+
+/// An emit's optional target argument. An entity handle is read straight off the Lua stack; the
+/// generic [`Value`] conversion it skips checks every userdata for an mlua error object and copies
+/// the value into the registry, which was a quarter of a per-unit order loop's time.
+type EmitTarget = Option<Either<UserDataRef<EntityHandle>, Value>>;
+
+/// An emit's optional target argument: nil, or an entity.
+fn emit_target(what: &str, target: EmitTarget) -> mlua::Result<Option<u64>> {
+    let target = match target {
+        None | Some(Either::Right(Value::Nil)) => return Ok(None),
+        Some(Either::Left(entity)) => return Ok(Some(entity.0)),
+        Some(Either::Right(other)) => other,
+    };
+    match ScriptValue::from_lua(&target)? {
+        ScriptValue::Entity(bits) => Ok(Some(bits)),
+        _ => Err(HostError::lua(
+            LuaErrorCode::BadValue,
+            format!("{what}: the target must be an entity"),
+        )),
+    }
+}
+
+/// Queues one event on the calling mod's outbox under the per-call emit caps.
+fn queue_emit(lua: &Lua, name: String, value: ScriptValue, target: Option<u64>) -> mlua::Result<()> {
+    let Some(mut rt) = lua.app_data_mut::<ModRuntime>() else {
+        return Ok(());
+    };
+    if rt.emits_this_call >= rt.limits.max_emits_per_call {
+        return Err(HostError::lua(
+            LuaErrorCode::Runtime,
+            format!("a call may emit at most {} events", rt.limits.max_emits_per_call),
+        ));
+    }
+    let weight = value.weight();
+    if rt.emit_bytes_this_call + weight > rt.limits.max_emit_bytes_per_call {
+        return Err(HostError::lua(
+            LuaErrorCode::BadValue,
+            format!(
+                "a call may emit at most {} bytes of event values",
+                rt.limits.max_emit_bytes_per_call
+            ),
+        ));
+    }
+    // Only a queued event consumes the caps: a rejected emit leaves them alone, so the script can
+    // catch the error and keep emitting what still fits.
+    rt.emits_this_call += 1;
+    rt.emit_bytes_this_call += weight;
+    let mod_id = rt.id.clone();
+    rt.outbox.push(EmittedEvent {
+        mod_id,
+        name,
+        value,
+        target,
+    });
     Ok(())
 }
 

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Fuzz entry points for the importers beyond glTF, OBJ, BVH and fonts (ADR-3262): Radiance HDR, OpenEXR, Tiled
 //! (`.tmx`, `.tmj`, `.tsx`, `.tsj`, with the Wang sets they carry), IES photometric files, the audio cook inputs
-//! (WAV, FLAC, Ogg Vorbis), WebM, raw 16-bit heightmaps, `.atlas.ron` and FBX. Each has a valid fixture built in code
-//! (the one exception, an Ogg Vorbis tone of 5.5 KB, is a file; no encoder exists in the tree) and a loader that runs the
-//! whole import on the bytes. The loaders that read files (Tiled, the atlas) write the input into a private scratch
+//! (WAV, FLAC, Ogg Vorbis), WebM, raw 16-bit heightmaps, `.atlas.ron`, FBX, Gaussian splats as glTF
+//! (`KHR_gaussian_splatting`) and SPZ, and keypoint files of a filmed performer (ADR-17670). Each has a valid fixture
+//! built in code (the exceptions are an Ogg Vorbis tone of 5.5 KB, for which no encoder exists in the tree, and the
+//! keypoint sample) and a loader that runs the whole import on the bytes. The loaders that read files (Tiled, the atlas)
+//! write the input into a private scratch
 //! directory first, next to the fixed neighbours the format names (an external tileset, the sprite images).
 //!
 //! The entries are plain function pointers, in [`more_entries`], so the editor (which registers them in the agent's
@@ -60,7 +62,7 @@ pub fn more_entries() -> Vec<ImportEntry> {
         name,
         kind: Text { fixture, load },
     };
-    vec![
+    let entries = vec![
         bytes("import.hdr", hdr_fixture, hdr_load),
         bytes("import.exr", exr_fixture, exr_load),
         text("import.tiled_tmx", tmx_fixture, tmx_load),
@@ -80,7 +82,16 @@ pub fn more_entries() -> Vec<ImportEntry> {
             super::gltf_ext_fixture,
             super::bounded_gltf_load,
         ),
-    ]
+        bytes("import.gltf_splat", gltf_splat_fixture, gltf_splat_load),
+        bytes("import.spz", spz_fixture, spz_load),
+    ];
+    #[cfg(feature = "video_mocap")]
+    let entries = {
+        let mut entries = entries;
+        entries.push(text("import.keypoints", keypoints_fixture, keypoints_load));
+        entries
+    };
+    entries
 }
 
 /// A private scratch directory, removed when dropped (a run that aborts leaves it in the temp directory).
@@ -127,6 +138,34 @@ fn png_fixture(width: u32, height: u32) -> Vec<u8> {
         Ok(()) => out.into_inner(),
         Err(_) => Vec::new(),
     }
+}
+
+// --- Gaussian splats ------------------------------------------------------------------------------------------------
+
+/// A binary glTF with seven degree-1 splats.
+fn gltf_splat_fixture() -> Vec<u8> {
+    use crate::splat_import::fixture::{gltf, splats};
+    gltf(&splats(1), 1).glb()
+}
+
+/// The glTF splat import, with no folder to read other files from.
+fn gltf_splat_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    crate::splat_import::import_gaussian_gltf(bytes, None, None)
+        .map(|_| Vec::new())
+        .map_err(|e| e.to_string())
+}
+
+/// A version 4 SPZ file with seven degree-1 splats.
+fn spz_fixture() -> Vec<u8> {
+    use crate::splat_import::fixture::{splats, spz_streams, spz_v4};
+    spz_v4(&spz_streams(&splats(1), 1, 4), 7, 1, 0, &[])
+}
+
+/// The SPZ import; it reads the gzip versions too.
+fn spz_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    crate::splat_import::import_spz(bytes)
+        .map(|_| Vec::new())
+        .map_err(|e| e.to_string())
 }
 
 // --- Radiance HDR and OpenEXR ---------------------------------------------------------------------------------------
@@ -642,4 +681,79 @@ pub fn fbx_load(text: &str) -> Result<String, String> {
     )
     .map(|_| String::new())
     .map_err(|e| e.to_string())
+}
+
+/// How many pictures and people the keypoint loader solves; larger mutated files are read and checked, not solved.
+#[cfg(feature = "video_mocap")]
+const KEYPOINT_FUZZ_FRAMES: usize = 16;
+
+/// The first pictures of the committed keypoint sample, small enough to solve thousands of times.
+#[cfg(feature = "video_mocap")]
+pub fn keypoints_fixture() -> String {
+    use crate::video_mocap::{KeypointFile, synthetic::SAMPLE};
+    KeypointFile::parse(SAMPLE)
+        .and_then(|mut file| {
+            file.frames.truncate(KEYPOINT_FUZZ_FRAMES);
+            KeypointFile::new(file.info.image_size, file.info.focal, file.frames)?.to_json()
+        })
+        .unwrap_or_default()
+}
+
+/// The whole keypoint import up to the clip on its own skeleton: reading, tracking, lifting, smoothing and baking.
+/// A clip that comes out must hold only finite values.
+#[cfg(feature = "video_mocap")]
+pub fn keypoints_load(text: &str) -> Result<String, String> {
+    use crate::video_mocap::{Body, KeypointFile, Lifter, MocapSettings, Watch, keypoints_to_clips};
+    let mut file = KeypointFile::parse(text).map_err(|e| e.to_string())?;
+    let people = file
+        .frames
+        .iter()
+        .map(|frame| frame.people.len())
+        .max()
+        .unwrap_or(0);
+    if file.frames.len() > KEYPOINT_FUZZ_FRAMES || people > KEYPOINT_FUZZ_FRAMES {
+        return Ok(String::new());
+    }
+    let settings = MocapSettings::new(Body::from_height(1.75).map_err(|e| e.to_string())?);
+    let result = keypoints_to_clips(&mut file, &Lifter::Geometric, &settings, Watch::NONE)
+        .map_err(|e| e.to_string())?;
+    for made in &result.clips {
+        assert!(
+            crate::motiondb_cook::scan_clip_finite(&made.clip).is_ok(),
+            "a keypoint file gave a clip with a value that is not finite"
+        );
+    }
+    Ok(String::new())
+}
+
+/// The manifest of network weights that ships with the engine.
+#[cfg(feature = "video_mocap")]
+pub fn mocap_weights_fixture() -> String {
+    crate::video_mocap::weights::BUILT_IN.to_string()
+}
+
+/// Reads a weights manifest; one that is accepted must pass its own checks again.
+#[cfg(feature = "video_mocap")]
+pub fn mocap_weights_load(text: &str) -> Result<String, String> {
+    let manifest = crate::video_mocap::WeightsManifest::parse(text).map_err(|e| e.to_string())?;
+    manifest.check().map_err(|e| e.to_string())?;
+    Ok(String::new())
+}
+
+/// The smallest lifter weight file: one unit wide, no blocks, all weights zero.
+#[cfg(feature = "video_mocap")]
+pub fn mocap_lifter_fixture() -> Vec<u8> {
+    crate::video_mocap::LiftNet::zeros(1, 0).to_bytes()
+}
+
+/// Reads a lifter weight file; what is accepted is written back byte for byte.
+#[cfg(feature = "video_mocap")]
+pub fn mocap_lifter_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let net = crate::video_mocap::LiftNet::from_bytes(bytes).map_err(|e| e.to_string())?;
+    let written = net.to_bytes();
+    assert_eq!(
+        written, bytes,
+        "a lifter weight file changes when it is written back"
+    );
+    Ok(written)
 }

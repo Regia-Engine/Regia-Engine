@@ -8,7 +8,9 @@
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
-use regia_asset_pipeline::bvh_import::{BvhImportSettings, FIXTURE_BVH, convert_bvh};
+use regia_asset_pipeline::bvh_import::{
+    BvhImport, BvhImportSettings, FIXTURE_BVH, SolverChoice, bake_with_solver, convert_bvh,
+};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
@@ -24,6 +26,52 @@ fn bvh_error(message: impl Into<String>, code: &str) -> RpcError {
         data["bvh_error"] = json!(code);
     }
     error
+}
+
+/// The `solver`, `foot_plant` and `compare` options: the bake the settings' `retarget` would give
+/// and both solvers' quality on it. `None` when no option asks for it.
+fn retarget_report(
+    world: &World,
+    params: &Value,
+    settings: &BvhImportSettings,
+    import: &BvhImport,
+) -> Result<Option<Value>, RpcError> {
+    let refuse = |why: &str| bvh_error(why, "bvh_bad_params");
+    let given = |key: &str| params.get(key).filter(|v| !v.is_null());
+    let flag = |key: &str| {
+        given(key)
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| refuse(&format!("`{key}` must be true or false")))
+            })
+            .transpose()
+    };
+    let choice = SolverChoice {
+        solver: given("solver")
+            .map(|v| {
+                crate::anim::retarget_panel::solver::parse_solver(v)
+                    .map_err(|_| refuse("`solver` must be Transfer or WholeBody"))
+            })
+            .transpose()?,
+        foot_plant: flag("foot_plant")?,
+    };
+    if choice == SolverChoice::default() && flag("compare")? != Some(true) {
+        return Ok(None);
+    }
+    let retarget = settings
+        .retarget
+        .as_ref()
+        .ok_or_else(|| refuse("`solver`, `foot_plant` and `compare` need a `retarget` in `settings`"))?;
+    let root = crate::agent_ext::project_root(world)?;
+    let bake =
+        bake_with_solver(&root, import, retarget, choice).map_err(|e| bvh_error(e.to_string(), e.code()))?;
+    Ok(Some(json!({
+        "solver": crate::anim::retarget_panel::solver::solver_name(bake.solver),
+        "foot_plant": bake.foot_plant,
+        "tracks": bake.clip.tracks.len(),
+        "duration_seconds": bake.clip.duration,
+        "comparison": bake.comparison,
+    })))
 }
 
 /// `editor.bvh_inspect`.
@@ -55,7 +103,9 @@ fn bvh_inspect_method(world: &mut World, params: &Value) -> Result<Value, RpcErr
                     "bvh_too_large",
                 ));
             }
-            let bytes = std::fs::read(path).map_err(|e| bvh_error(format!("{given}: {e}"), "bvh_io"))?;
+            // A pipe or a device is refused here: reading one can block for ever.
+            let bytes = regia_agent::req_path::read_file_capped(path, settings.limits.max_file_bytes)
+                .map_err(|e| bvh_error(format!("{given}: {e}"), "bvh_io"))?;
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -81,6 +131,7 @@ fn bvh_inspect_method(world: &mut World, params: &Value) -> Result<Value, RpcErr
         }
     };
     let import = convert_bvh(&bytes, &name, &settings).map_err(|e| bvh_error(e.to_string(), e.code()))?;
+    let bake = retarget_report(world, params, &settings, &import)?;
     let roots: Vec<&str> = import
         .skeleton
         .parents
@@ -102,6 +153,8 @@ fn bvh_inspect_method(world: &mut World, params: &Value) -> Result<Value, RpcErr
         "root_motion": import.clip.root_motion.map(|r| format!("{:?}", r.mode)),
         "meters_per_unit": settings.meters_per_unit(),
         "retarget": settings.retarget.as_ref().map(|r| r.target.clone()),
+        "retarget_setup": settings.retarget.as_ref().and_then(|r| r.setup.clone()),
+        "retarget_bake": bake,
     }))
 }
 
@@ -141,9 +194,30 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     required: false,
                     description: "The `.meta` importer settings as RON, e.g. `(unit: Centimeters, root_motion: XZ)`.",
                 },
+                ParamSchema {
+                    name: "solver",
+                    kind: "string",
+                    required: false,
+                    description: "Transfer or WholeBody: bake the settings' `retarget` with this solver (over its \
+                    setup's) and return `retarget_bake`.",
+                },
+                ParamSchema {
+                    name: "foot_plant",
+                    kind: "boolean",
+                    required: false,
+                    description: "Hold planted feet in that bake (over the setup's value).",
+                },
+                ParamSchema {
+                    name: "compare",
+                    kind: "boolean",
+                    required: false,
+                    description: "Return `retarget_bake` with the setup's own solver.",
+                },
             ],
             result: "{ clip, joints, roots, joint_names, duration_seconds, sample_rate, tracks, keys_before, \
-            keys_after, root_motion, meters_per_unit, retarget }",
+            keys_after, root_motion, meters_per_unit, retarget, \
+            retarget_setup, retarget_bake: null | { solver, foot_plant, tracks, duration_seconds, \
+            comparison: { transfer, whole_body } } }",
             mutating: false,
             permission: Permission::Read,
         },
@@ -180,12 +254,35 @@ mod tests {
     }
 
     #[test]
+    fn kib_bvh_retarget_cook_inspect_reports_the_setup() {
+        let mut world = World::new();
+        for (settings, setup) in [
+            ("(retarget: Some((target: \"a.glb\")))", Value::Null),
+            (
+                "(retarget: Some((target: \"a.glb\", setup: Some(\"assets/a.retarget.ron\"))))",
+                json!("assets/a.retarget.ron"),
+            ),
+        ] {
+            let ok = bvh_inspect_method(&mut world, &json!({ "sample": "fixture", "settings": settings }))
+                .expect("fixture");
+            assert_eq!(ok["retarget"], "a.glb");
+            assert_eq!(ok.get("retarget_setup"), Some(&setup), "{settings}");
+        }
+    }
+
+    #[test]
     fn errors_carry_documented_codes() {
         let mut world = World::new();
         let cases = [
             (json!({}), "bvh_bad_params"),
             (json!({ "sample": "fixture", "text": "x" }), "bvh_bad_params"),
             (json!({ "sample": "fixture", "settings": 3 }), "bvh_bad_params"),
+            (
+                json!({ "sample": "fixture", "solver": "Magic" }),
+                "bvh_bad_params",
+            ),
+            (json!({ "sample": "fixture", "foot_plant": 1 }), "bvh_bad_params"),
+            (json!({ "sample": "fixture", "compare": true }), "bvh_bad_params"),
             (
                 json!({ "sample": "fixture", "settings": "(unit_scale: 0.0)" }),
                 "bvh_bad_settings",
@@ -212,5 +309,26 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.name, "editor.bvh_inspect");
         assert!(!rows[0].0.mutating);
+    }
+
+    /// Reading a pipe would wait for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_a_regular_file_is_refused() {
+        let dir = regia_test_utils::unique_temp_dir("bvh-pipe");
+        let pipe = dir.join("pipe.bvh");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = bvh_inspect_method(&mut World::new(), &json!({ "path": pipe }));
+            let _ = done.send(result.err().and_then(|e| code(&e)));
+        });
+        let got = answer.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(got, Ok(Some("bvh_io".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

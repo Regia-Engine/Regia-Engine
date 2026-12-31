@@ -174,18 +174,11 @@ fn joint_no_contacts_marker_toggles_contacts_on_a_live_joint() {
     });
     run(&mut app, 2);
     let contacts = |app: &App| {
-        let handle = app
-            .world()
-            .get::<JointHandle>(a)
-            .expect("joint handle")
-            .to_handle();
-        let world = app.world().resource::<PhysicsWorld>();
-        world
-            .impulse_joints
-            .get(handle)
+        let handle = *app.world().get::<JointHandle>(a).expect("joint handle");
+        app.world()
+            .resource::<PhysicsWorld>()
+            .joint_contacts_enabled(handle)
             .expect("joint")
-            .data
-            .contacts_enabled
     };
     assert!(contacts(&app), "contacts are on by default");
     app.world_mut().entity_mut(a).insert(JointNoContacts);

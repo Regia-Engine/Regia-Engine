@@ -4,10 +4,11 @@
 //! Precedence: built-in defaults < `server.toml` < environment variables < command line. Unknown
 //! keys warn (one line each) and are ignored, so newer files run on older servers. Validation
 //! failures are reported one line per field with the expected range; the host exits with code 2.
-//! `format_version = 4` adds timeout policy (ADR-7950), the optional `[net] mtu_probing` (ADR-8300) and the optional
-//! `levels.playlist` path (ADR-8345), all folded into the unreleased v4 per ADR-7724 (ADR-8529); v2 adds persistence
-//! and v3 bots/entropy. Older files still load with missing sections defaulted (persistence and bots off), and
-//! [`migrate_server_toml`] rewrites them for `regia upgrade-project`.
+//! `format_version = 5` adds `[net] port_mapping` (ADR-15967); v4 added timeout policy (ADR-7950),
+//! `[net] mtu_probing` (ADR-8300), `levels.playlist` (ADR-8345) and `[lockstep]` (ADR-8558); v2
+//! added persistence and v3 bots/entropy. Older files still load with missing keys defaulted
+//! (`port_mapping` on, persistence and bots off), and [`migrate_server_toml`] rewrites them for
+//! `regia upgrade-project`.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -15,9 +16,10 @@ use std::path::{Path, PathBuf};
 use regia_ecs::prelude::{Resource, bevy_ecs};
 use serde::Serialize;
 
-/// The `format_version` this build writes (v4: timeout policy, ADR-7950, path MTU probing,
-/// ADR-8300, and the optional `levels.playlist`, ADR-8345).
-pub const SERVER_TOML_FORMAT_VERSION: u32 = 4;
+/// The `format_version` this build writes (v5: `[net] port_mapping`, ADR-15967; v4: timeout
+/// policy, ADR-7950, path MTU probing, ADR-8300, `levels.playlist`, ADR-8345, and `[lockstep]`,
+/// ADR-8558).
+pub const SERVER_TOML_FORMAT_VERSION: u32 = 5;
 
 /// The oldest `format_version` this build still reads (v1: no `[persistence]` section).
 pub const SERVER_TOML_MIN_FORMAT_VERSION: u32 = 1;
@@ -144,6 +146,10 @@ pub struct ServerSettings {
     /// `[net] mtu_probing` (v4, optional): path MTU discovery on the game port's links (spec 120 § 4.3,
     /// ADR-8300). Off by default.
     pub mtu_probing: bool,
+    /// `[net] port_mapping` (v5, optional; ADR-15967): ask the router for a port mapping
+    /// (UPnP-IGD, NAT-PMP, PCP) when registering with a remote relay. On by default; overridden to
+    /// `false` by `--no-port-map`.
+    pub port_mapping: bool,
     /// `format_version`.
     pub format_version: u32,
     /// `[server] name`.
@@ -221,6 +227,7 @@ impl Default for ServerSettings {
             format_version: SERVER_TOML_FORMAT_VERSION,
             timeout: crate::session::TimeoutPolicy::default(),
             mtu_probing: false,
+            port_mapping: true,
             name: "Regia server".into(),
             bind: IpAddr::from([0, 0, 0, 0]),
             port: 7777,
@@ -299,16 +306,19 @@ pub struct CliOverrides {
     pub log_dir: Option<String>,
     /// `--console`.
     pub console: bool,
-    /// `--agent` (dev builds): start the agent protocol server.
+    /// `--agent` or `--agent=PORT` (dev builds): start the agent protocol server.
     pub agent: bool,
+    /// The port of `--agent=PORT` (ADR-16022); `Some(0)` takes any free one and bare `--agent`
+    /// names none. The value follows an `=`: the next argument is never taken for it.
+    pub agent_port: Option<u16>,
     /// `--relay ADDR|local|local:PORT` (ADR-2440): register with this rendezvous relay for a join
     /// code; `local` also runs a relay inside the host on `127.0.0.1` (dev runs, tests).
     pub relay: Option<String>,
     /// `--shared-port` (ADR-2665 (6)): one game port for the link and the session.
     pub shared_port: bool,
-    /// `--no-port-map` (N-19, ADR-10069): with `--relay HOST:PORT`, do not ask the router for a
-    /// port mapping (UPnP-IGD, NAT-PMP, PCP); the host check reports `port_map_disabled`. There is no
-    /// `server.toml` key for the same switch yet.
+    /// `--no-port-map` (N-19, ADR-10069; ADR-15967): with `--relay HOST:PORT`, do not ask the
+    /// router for a port mapping (UPnP-IGD, NAT-PMP, PCP); overrides `[net] port_mapping = true`
+    /// in `server.toml` and causes the host check to report `port_map_disabled`.
     pub no_port_map: bool,
     /// `--relay-only` (ADR-10399): with `--relay`, register the game port but do not publish
     /// this host's address. The registrar calls `RelayRegistrar::relay_only`. The router
@@ -352,7 +362,18 @@ impl CliOverrides {
                 "--name" => out.name = value("--name"),
                 "--log-dir" => out.log_dir = value("--log-dir"),
                 "--console" => out.console = true,
-                "--agent" => out.agent = true,
+                "--agent" => {
+                    out.agent = true;
+                    if let Some(port) = inline {
+                        match port.parse() {
+                            Ok(port) => out.agent_port = Some(port),
+                            Err(_) => errors.push(FieldError {
+                                field: "--agent".into(),
+                                expected: "a port from 0 to 65535 after the = (0 takes any free port)".into(),
+                            }),
+                        }
+                    }
+                }
                 "--relay" => out.relay = value("--relay"),
                 "--shared-port" => out.shared_port = true,
                 "--no-port-map" => out.no_port_map = true,
@@ -583,6 +604,10 @@ impl ServerSettings {
                 Some(b) => self.mtu_probing = b,
                 None => a.bad(f, "true or false"),
             },
+            ("net", "port_mapping") => match v.as_bool() {
+                Some(b) => self.port_mapping = b,
+                None => a.bad(f, "true or false"),
+            },
             ("net", "client_rate_bytes") => a.opt_u32(f, v, &mut self.client_rate_bytes),
             ("net", "server_rate_bytes") => a.opt_u32(f, v, &mut self.server_rate_bytes),
             ("net", "send_every_ticks") => a.opt_u32(f, v, &mut self.send_every_ticks),
@@ -719,6 +744,9 @@ impl ServerSettings {
         }
         self.console |= cli.console;
         self.shared_port |= cli.shared_port;
+        if cli.no_port_map {
+            self.port_mapping = false;
+        }
     }
 
     /// The validation rules of spec 76 § 4, one error per failing field.
@@ -865,6 +893,7 @@ impl ServerSettings {
         );
         check(self.encryption != new.encryption, "net.encryption");
         check(self.mtu_probing != new.mtu_probing, "net.mtu_probing");
+        check(self.port_mapping != new.port_mapping, "net.port_mapping");
         check(self.identity_file != new.identity_file, "net.identity_file");
         check(
             self.timeout.interrupt_ms != new.timeout.interrupt_ms,
@@ -1003,7 +1032,7 @@ pub fn resolve_from_process(base_dir: &Path, cli: &CliOverrides) -> Result<Resol
 }
 
 /// The commented default `server.toml` (written by `regia package --server`).
-pub const DEFAULT_SERVER_TOML: &str = r#"format_version = 4
+pub const DEFAULT_SERVER_TOML: &str = r#"format_version = 5
 
 [server]
 name = "My Game Server"           # shown in server lists and the welcome message
@@ -1026,6 +1055,7 @@ interrupt_ms = 1500              # report a connection problem without dropping 
 timeout_ms = 20000               # silence-only removal
 start_grace_ms = 30000           # admission floor before game traffic
 mtu_probing = false               # probe the path for packets over 1200 bytes (1280/1400/1452)
+port_mapping = true               # ask the router for a port mapping (UPnP-IGD, NAT-PMP, PCP) with a remote relay
 # client_rate_bytes = 49152       # per client; absent = config/net.ron decides
 # server_rate_bytes = 0           # 0 = no total cap; absent = config/net.ron decides
 # send_every_ticks = 2            # absent = config/net.ron decides
@@ -1075,10 +1105,11 @@ observer_max_backlog_ticks = 600  # an observer further behind is detached for t
 "#;
 
 /// Rewrites a `server.toml` to [`SERVER_TOML_FORMAT_VERSION`] (`regia upgrade-project`, ADR-3354).
-/// v1 → v2 adds persistence; v2 → v3 bots/entropy; v3 → v4 timeouts and the optional
-/// `levels.playlist` key (ADR-8345). All are optional, so the migrator rewrites the top-level
-/// `format_version` line (or adds one) and keeps every other byte, comments included. The text
-/// must parse as a supported source version first.
+/// v1 → v2 adds persistence; v2 → v3 bots/entropy; v3 → v4 timeouts, MTU probing, `[lockstep]`
+/// and `levels.playlist` (ADR-8345); v4 → v5 adds `[net] port_mapping` (default `true`,
+/// ADR-15967). All are optional, so the migrator rewrites the top-level `format_version` line (or
+/// adds one) and keeps every other byte, comments included. The text must parse as a supported
+/// source version first.
 pub fn migrate_server_toml(text: &str) -> Result<String, String> {
     let table: toml::Table = text
         .parse()
@@ -1301,7 +1332,7 @@ mod tests {
     fn mtu_probing_is_a_restart_only_boolean_off_by_default() {
         let default = ServerSettings::from_toml(DEFAULT_SERVER_TOML).expect("default template");
         assert!(!default.mtu_probing);
-        assert_eq!(default.format_version, 4);
+        assert_eq!(default.format_version, 5);
         let on = ServerSettings::from_toml(
             "format_version = 4\n[levels]\nrotation = [\"arena\"]\n[net]\nmtu_probing = true\n",
         )
@@ -1319,7 +1350,7 @@ mod tests {
         let up = migrate_server_toml(v3).expect("v3 migrates");
         assert_eq!(
             up,
-            "format_version = 4 # mine\n[levels]\nrotation = [\"arena\"]\n"
+            "format_version = 5 # mine\n[levels]\nrotation = [\"arena\"]\n"
         );
     }
 
@@ -1529,5 +1560,50 @@ playlist = "rows.playlist.ron"
             "{errors:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kib_net_nat_config_server_toml_v5_port_mapping_and_migration() {
+        assert_eq!(SERVER_TOML_FORMAT_VERSION, 5);
+        assert!(DEFAULT_SERVER_TOML.starts_with("format_version = 5"));
+        assert!(DEFAULT_SERVER_TOML.contains("port_mapping = true"));
+
+        let v5_disabled =
+            "format_version = 5\n[levels]\nrotation = [\"arena\"]\n[net]\nport_mapping = false\n";
+        let mut settings = ServerSettings::default();
+        let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+        settings.apply_file(v5_disabled, &mut errors, &mut warnings);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!settings.port_mapping);
+
+        // `--no-port-map` overrides `port_mapping = true` from `server.toml`.
+        let dir = regia_test_utils::unique_temp_dir("kib-net-nat-config-cli-override");
+        let v5_enabled = "format_version = 5\n[levels]\nrotation = [\"arena\"]\n[net]\nport_mapping = true\n";
+        regia_test_utils::write_atomic(&dir.join("server.toml"), v5_enabled.as_bytes()).expect("write");
+        let cli = CliOverrides::parse(&["--no-port-map".into()]).expect("cli");
+        let resolved = resolve_config(&dir, &cli, &|_| None).expect("resolved");
+        assert!(!resolved.settings.port_mapping);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let bad_type = "format_version = 5\n[levels]\nrotation = [\"arena\"]\n[net]\nport_mapping = \"no\"\n";
+        let errs = ServerSettings::from_toml(bad_type).expect_err("non-boolean refused");
+        assert!(errs.iter().any(|e| e.field == "net.port_mapping"), "{errs:?}");
+
+        let v4 = "# keep comment\nformat_version = 4 # pinned\n[levels]\nrotation = [\"arena\"]\n";
+        assert!(ServerSettings::from_toml(v4).expect("v4 loads").port_mapping);
+        let upgraded = migrate_server_toml(v4).expect("v4 migrates to v5");
+        assert!(upgraded.starts_with("# keep comment\nformat_version = 5 # pinned\n"));
+        assert!(
+            ServerSettings::from_toml(&upgraded)
+                .expect("v5 loads")
+                .port_mapping
+        );
+        assert_eq!(migrate_server_toml(&upgraded).expect("idempotent"), upgraded);
+
+        for unsupported in ["format_version = 0\n", "format_version = 6\n"] {
+            assert!(migrate_server_toml(unsupported).is_err(), "{unsupported}");
+            assert!(ServerSettings::from_toml(unsupported).is_err(), "{unsupported}");
+        }
     }
 }

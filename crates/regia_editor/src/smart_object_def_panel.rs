@@ -382,6 +382,10 @@ impl SmartObjectDefEdit {
 }
 
 impl EditorCommand for SmartObjectDefEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::set(world, &self.after);
     }
@@ -464,7 +468,7 @@ pub fn edit_def(world: &mut World, op: &SmartObjectDefOp) -> Result<bool, PanelE
         key: op.key(),
         label: op.label(),
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -626,7 +630,7 @@ fn text_row(
 ) -> Option<String> {
     let entry = scratch.entry(id.to_owned()).or_insert_with(|| current.to_owned());
     let response = ui.add(
-        egui::TextEdit::singleline(entry)
+        crate::controls::floor_singleline(ui, entry)
             .hint_text(hint)
             .desired_width(width),
     );
@@ -690,9 +694,9 @@ fn conditions_rows(
                 180.0,
             );
             let remove = ui
-                .small_button(tr!(
-                    "ed-smart-object-def-panel-remove-condition",
-                    "Remove condition"
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-smart-object-def-panel-remove-condition", "Remove condition"),
                 ))
                 .clicked();
             if path.is_some() || params.is_some() || remove {
@@ -715,7 +719,10 @@ fn conditions_rows(
         });
     }
     if ui
-        .small_button(tr!("ed-smart-object-def-panel-add-condition", "Add condition"))
+        .add(crate::controls::floor_button(
+            ui,
+            tr!("ed-smart-object-def-panel-add-condition", "Add condition"),
+        ))
         .clicked()
     {
         let mut next = conditions.to_vec();
@@ -757,9 +764,9 @@ fn behaviors_rows(
                 220.0,
             );
             let remove = ui
-                .small_button(tr!(
-                    "ed-smart-object-def-panel-remove-behavior",
-                    "Remove behavior"
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-smart-object-def-panel-remove-behavior", "Remove behavior"),
                 ))
                 .clicked();
             if family.is_some() || data.is_some() || remove {
@@ -782,7 +789,10 @@ fn behaviors_rows(
         });
     }
     if ui
-        .small_button(tr!("ed-smart-object-def-panel-add-behavior", "Add behavior"))
+        .add(crate::controls::floor_button(
+            ui,
+            tr!("ed-smart-object-def-panel-add-behavior", "Add behavior"),
+        ))
         .clicked()
     {
         let mut next = behaviors.to_vec();
@@ -888,7 +898,10 @@ fn slot_form(
             ops.push(SmartObjectDefOp::SlotEnabled { slot: i, enabled });
         }
         if ui
-            .small_button(tr!("ed-smart-object-def-panel-remove-slot", "Remove slot"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-smart-object-def-panel-remove-slot", "Remove slot"),
+            ))
             .clicked()
         {
             ops.push(SmartObjectDefOp::RemoveSlot(i));
@@ -954,9 +967,9 @@ fn slot_form(
                     });
                 }
                 if ui
-                    .small_button(tr!(
-                        "ed-smart-object-def-panel-remove-entrance",
-                        "Remove entrance"
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-smart-object-def-panel-remove-entrance", "Remove entrance"),
                     ))
                     .clicked()
                 {
@@ -976,7 +989,10 @@ fn slot_form(
         });
     }
     if ui
-        .small_button(tr!("ed-smart-object-def-panel-add-entrance", "Add entrance"))
+        .add(crate::controls::floor_button(
+            ui,
+            tr!("ed-smart-object-def-panel-add-entrance", "Add entrance"),
+        ))
         .clicked()
     {
         ops.push(SmartObjectDefOp::AddEntrance {
@@ -1010,10 +1026,12 @@ pub fn smart_object_def_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut ops: Vec<SmartObjectDefOp> = Vec::new();
     let mut do_save = save_shortcut(ui);
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
-            "ed-smart-object-def-panel-assets-props-bench-smartobject-ron",
-            "assets/props/bench.smartobject.ron"
-        )));
+        ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_input).hint_text(tr!(
+                "ed-smart-object-def-panel-assets-props-bench-smartobject-ron",
+                "assets/props/bench.smartobject.ron"
+            )),
+        );
         if ui.button(tr!("ed-smart-object-def-panel-open", "Open")).clicked() {
             open = Some(panel.path_input.trim().to_owned());
         }
@@ -1046,24 +1064,26 @@ pub fn smart_object_def_panel(ui: &mut egui::Ui, world: &mut World) {
             }
         });
         if let Some(warning) = doc.comments_warning() {
+            let kib_status_color_1 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Warn,
+                egui::Color32::from_rgb(230, 180, 60),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Warn,
-                    egui::Color32::from_rgb(230, 180, 60),
-                ),
-                warning,
+                kib_status_color_1,
+                crate::controls::status_line(crate::theme::Tone::Warn, warning),
             );
         }
         match doc.validation() {
             Some(message) => {
+                let kib_status_color_2 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 90, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 90, 90),
-                    ),
-                    message,
+                    kib_status_color_2,
+                    crate::controls::status_line(crate::theme::Tone::Error, message),
                 );
             }
             None => {
@@ -1123,7 +1143,10 @@ pub fn smart_object_def_panel(ui: &mut egui::Ui, world: &mut World) {
                 ui.horizontal(|ui| {
                     ui.strong(tr!("ed-smart-object-def-panel-slots", "Slots"));
                     if ui
-                        .small_button(tr!("ed-smart-object-def-panel-add-slot", "Add slot"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-smart-object-def-panel-add-slot", "Add slot"),
+                        ))
                         .clicked()
                     {
                         ops.push(SmartObjectDefOp::AddSlot {
@@ -1147,13 +1170,14 @@ pub fn smart_object_def_panel(ui: &mut egui::Ui, world: &mut World) {
         ui.weak(tr!("ed-smart-object-def-panel-open-a-smartobject-ron-from", "Open a .smartobject.ron from the project to edit its slots, or create one with Content ▸ New ▸ Smart object."));
     }
     if let Some(e) = &panel.last_error {
+        let kib_status_color_3 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            e,
+            kib_status_color_3,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
     world.insert_resource(panel);

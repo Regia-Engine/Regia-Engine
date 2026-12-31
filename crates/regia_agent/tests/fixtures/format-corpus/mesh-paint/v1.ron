@@ -1,0 +1,29 @@
+{
+    "regia_render::mesh_paint::MeshPaint": (
+        format_version: 1,
+        parts: [
+            (
+                vertex_count: 3,
+                colors: [
+                    4278190335,
+                    4278255360,
+                    2164195328,
+                ],
+                bounds_min: (-0.5, 0.0, 0.0),
+                bounds_max: (0.5, 1.0, 0.0),
+                samples: [
+                    0,
+                    65535,
+                    4294934528,
+                ],
+            ),
+            (
+                vertex_count: 0,
+                colors: [],
+                bounds_min: (0.0, 0.0, 0.0),
+                bounds_max: (0.0, 0.0, 0.0),
+                samples: [],
+            ),
+        ],
+    ),
+}

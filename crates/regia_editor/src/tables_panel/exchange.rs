@@ -13,19 +13,23 @@
 //!   the CSV paste box.
 //!
 //! - **Re-import** reads the file the open table was last imported from again, with the same format and
-//!   the same rules as Import. The panel remembers that file per table for the editor session (a table
-//!   closed and opened again keeps it); the link is not a table edit and stays off the undo history. The
-//!   panel compares the file's length and modification time with those read at import (at most once a
-//!   second while drawn) and offers the re-import when they differ.
+//!   the same rules as Import. The panel remembers that file per table in `.regia/table-sources.ron`
+//!   (editor state, not a content format), so a table closed and opened again, and an editor started
+//!   again on the same project, keep it. The link is not a table edit and stays off the undo history.
+//!   The panel compares a BLAKE3 digest of the bytes read at import with the file's bytes now (at most
+//!   once a second while drawn) and offers the re-import when they differ. A same-size edit is a change.
+//!   Identical bytes with a new modification time are not. Renaming the file reports it missing until
+//!   Import binds the new path.
 //!
 //! A chooser has no tabular form and refuses all three.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::data::SchemaLookup;
@@ -98,26 +102,28 @@ pub struct ExchangeOutcome {
     pub imported: bool,
 }
 
-/// The length and modification time of a file, as read at import.
+/// BLAKE3 of the bytes read at import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
+    digest: [u8; 32],
 }
 
 impl FileStamp {
-    fn of(file: &Path) -> Option<Self> {
-        std::fs::metadata(file).ok().map(|m| Self {
-            len: m.len(),
-            modified: m.modified().ok(),
-        })
+    fn of_bytes(bytes: &[u8]) -> Self {
+        Self {
+            digest: *blake3::hash(bytes).as_bytes(),
+        }
+    }
+
+    fn of_file(file: &Path) -> Option<Self> {
+        std::fs::read(file).ok().map(|bytes| Self::of_bytes(&bytes))
     }
 }
 
 /// What a check of a table's source file found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceState {
-    /// The file's length or modification time differs from the import's (or the file is gone).
+    /// The file's bytes differ from the import's (or the file is gone).
     pub changed: bool,
     /// The file no longer exists or cannot be read.
     pub missing: bool,
@@ -139,13 +145,13 @@ pub struct TableSource {
 const POLL_SECONDS: f64 = 1.0;
 
 impl TableSource {
-    /// Compares the file with the length and modification time read at import.
+    /// Compares the file's bytes with the digest of the bytes read at import.
     #[must_use]
     pub fn check(&self) -> SourceState {
         let _span = tracing::trace_span!(target: "regia_editor", "table_source_check").entered();
-        let now = FileStamp::of(&self.file);
+        let now = FileStamp::of_file(&self.file);
         SourceState {
-            changed: now != self.stamp,
+            changed: now.as_ref().map(|s| s.digest) != self.stamp.as_ref().map(|s| s.digest),
             missing: now.is_none(),
         }
     }
@@ -173,6 +179,173 @@ impl TableSource {
     }
 }
 
+/// Editor-state sidecar (`.regia/table-sources.ron`). Not a content format.
+const SOURCE_SIDECAR_VERSION: u32 = 1;
+
+/// One persisted import binding. Paths under the project are stored relative to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StoredSource {
+    file: String,
+    format: String,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceSidecar {
+    format_version: u32,
+    sources: BTreeMap<String, StoredSource>,
+}
+
+fn digest_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn parse_digest(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = [0u8; 32];
+    for (index, pair) in bytes.chunks(2).enumerate() {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out[index] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn stored_file(project: Option<&Path>, file: &Path) -> String {
+    let Some(project) = project else {
+        return file.to_string_lossy().into_owned();
+    };
+    match file.strip_prefix(project) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => file.to_string_lossy().into_owned(),
+    }
+}
+
+fn resolve_stored_file(project: &Path, stored: &str) -> Option<PathBuf> {
+    if stored.is_empty() {
+        return None;
+    }
+    let path = Path::new(stored);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(project.join(path))
+}
+
+fn sidecar_path(project: &Path) -> PathBuf {
+    project.join(".regia").join("table-sources.ron")
+}
+
+/// The bindings a later editor start should load, keyed by asset path.
+pub(super) fn source_binding_snapshot(
+    panel: &TablesPanel,
+    project: Option<&Path>,
+) -> BTreeMap<String, StoredSource> {
+    panel
+        .sources
+        .iter()
+        .filter_map(|(asset, source)| {
+            let digest = source.stamp.map(|stamp| digest_hex(&stamp.digest))?;
+            Some((
+                asset.clone(),
+                StoredSource {
+                    file: stored_file(project, &source.file),
+                    format: source.format.name().to_owned(),
+                    digest,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Writes `.regia/table-sources.ron` when the caller has seen the bindings change.
+pub(super) fn persist_sources(panel: &TablesPanel, project: &Path) -> Result<(), PanelError> {
+    let sidecar = SourceSidecar {
+        format_version: SOURCE_SIDECAR_VERSION,
+        sources: source_binding_snapshot(panel, Some(project)),
+    };
+    let text =
+        ron::to_string(&sidecar).map_err(|error| err("io_failed", format!("table sources: {error}")))?;
+    write_atomic(&sidecar_path(project), &text, PREFIX)
+}
+
+/// Fills `panel.sources` from `.regia/table-sources.ron` when that file is this version.
+/// A missing, unreadable or other-version file leaves the panel empty. The stored digest is
+/// kept; the file is not re-read to stamp it.
+pub(super) fn restore_sources(panel: &mut TablesPanel, project: &Path) {
+    let Ok(text) = std::fs::read_to_string(sidecar_path(project)) else {
+        return;
+    };
+    let Ok(sidecar) = ron::from_str::<SourceSidecar>(&text) else {
+        tracing::warn!(
+            target: "regia_editor",
+            "table source sidecar was not read: it is not the expected record"
+        );
+        return;
+    };
+    if sidecar.format_version != SOURCE_SIDECAR_VERSION {
+        tracing::warn!(
+            target: "regia_editor",
+            version = sidecar.format_version,
+            "table source sidecar version is not {SOURCE_SIDECAR_VERSION}; bindings were not loaded"
+        );
+        return;
+    }
+    for (asset, record) in sidecar.sources {
+        let Some(source) = record.into_source(project) else {
+            tracing::warn!(
+                target: "regia_editor",
+                %asset,
+                "table source sidecar skipped a binding that does not decode"
+            );
+            continue;
+        };
+        panel.sources.insert(asset, source);
+    }
+}
+
+impl StoredSource {
+    fn into_source(self, project: &Path) -> Option<TableSource> {
+        let format = ExchangeFormat::parse(&self.format).ok()?;
+        let digest = parse_digest(&self.digest)?;
+        let file = resolve_stored_file(project, &self.file)?;
+        Some(TableSource {
+            file,
+            format,
+            stamp: Some(FileStamp { digest }),
+            polled: None,
+        })
+    }
+}
+
 impl TablesPanel {
     /// The asset path of the open table of `tab`.
     fn exchange_table_path(&self, tab: TablesTab) -> Result<&str, PanelError> {
@@ -191,7 +364,8 @@ impl TablesPanel {
         }
     }
 
-    /// The file the open table of `tab` was last imported from in this editor session.
+    /// The file the open table of `tab` was last imported from, including a link restored from
+    /// `.regia/table-sources.ron`.
     #[must_use]
     pub fn table_source(&self, tab: TablesTab) -> Option<&TableSource> {
         self.exchange_table_path(tab)
@@ -290,10 +464,10 @@ impl TablesPanel {
     ) -> Result<ExchangeOutcome, PanelError> {
         let tab = tab.unwrap_or(self.tab);
         let format = Self::exchange_format(format, file)?;
-        // Stamped before the read: a write racing the read leaves the source reported changed.
-        let stamp = FileStamp::of(file);
+        // The digest is of the bytes this import read. A write after the read is a change next check.
         let text = std::fs::read_to_string(file)
             .map_err(|e| err("file_not_found", format!("{}: {e}", file.display())))?;
+        let stamp = Some(FileStamp::of_bytes(text.as_bytes()));
         let rows = match tab {
             TablesTab::Data => {
                 let doc = self
@@ -348,7 +522,7 @@ impl TablesPanel {
     ///
     /// # Errors
     ///
-    /// `tables_panel_no_source` for a table not imported from a file in this session, or an error of
+    /// `tables_panel_no_source` for a table not imported from a file, or an error of
     /// [`Self::import_table`].
     pub(super) fn reimport_table(
         &mut self,
@@ -360,7 +534,7 @@ impl TablesPanel {
         let source = self.sources.get(path).cloned().ok_or_else(|| {
             err(
                 "no_source",
-                format!("{path} was not imported from a file in this editor session; use Import… first"),
+                format!("{path} was not imported from a file; use Import… first"),
             )
         })?;
         self.import_table(Some(tab), Some(source.format), &source.file, lookup)
@@ -402,7 +576,7 @@ pub(super) fn draw_exchange(
                 "The file form of Import and Export"
             ));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.exchange_path)
+            crate::controls::floor_singleline(ui, &mut panel.exchange_path)
                 .hint_text(tr!(
                     "ed-tables-panel-file-to-import-or-export",
                     "file to import or export"
@@ -670,10 +844,12 @@ pub(super) fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.tables_panel_reimport",
                 tool: "tables_panel_reimport",
-                description: "Import the open data table or curve table again from the file it was last imported from \
-                    in this editor session, as the same format, with the rules of `editor.tables_panel_import`: one undo \
-                    step, the row type and text columns kept, a schema error refused with nothing changed. The panel's \
-                    `source` shows the file and whether it changed; a table without one is `tables_panel_no_source`.",
+                description: "Import the open data table or curve table again from the file it was last imported from, \
+                    as the same format, with the rules of `editor.tables_panel_import`: one undo \
+                    step, the row type and text columns kept, a schema error refused with nothing changed. The binding \
+                    is kept in `.regia/table-sources.ron` and loaded again when the editor opens the project. The panel's \
+                    `source` shows the file and whether its bytes differ from the import digest; a table without one is \
+                    `tables_panel_no_source`.",
                 params: REIMPORT_PARAMS,
                 result: RESULT,
                 mutating: true,

@@ -130,7 +130,7 @@ A missing entity or animator is `F0003`. Every other refusal is `F0002` with `da
 - `cargo test -p regia_editor --lib viewport_tools`: the same rows through the editor (one undo entry per
   tween, `editor.undo` restores the trail exactly, a Rig Graph effector keys its chain) and
   `anim_tools_agent_roundtrip` (the three methods answer what the Rust API computes; every code above).
-- `cargo test -p regia_agent --lib anim_trail`: `anim_tools_agent_roundtrip` for `anim.trail` (world and
+- `cargo test -p regia_agent_sim --lib anim_trail`: `anim_tools_agent_roundtrip` for `anim.trail` (world and
   model space against `motion_trails`, the refusal codes).
 
 - `cargo test -p regia_editor --test rig_graph_panel_capture animation_motion_trail`: drives the

@@ -104,6 +104,14 @@ impl ComponentActions {
             .map(|(_, action)| action)
     }
 
+    /// Who registered the action `id` of `component` (type path or short name).
+    #[must_use]
+    pub fn owner(&self, component: &str, id: &str) -> Option<&str> {
+        self.actions
+            .get(&(short(component).to_owned(), id.to_owned()))
+            .map(|(owner, _)| owner.as_str())
+    }
+
     /// The actions of `component`, by id.
     pub fn for_component<'a>(&'a self, component: &'a str) -> impl Iterator<Item = &'a ComponentAction> + 'a {
         let short = short(component);
@@ -151,10 +159,12 @@ pub fn entity_actions(world: &World, entity: Entity) -> Vec<ActionEntry> {
     let Ok(infos) = world.inspect_entity(entity) else {
         return Vec::new();
     };
-    let mut components: Vec<String> = infos.map(|(_, info)| info.name().to_string()).collect();
-    components.sort();
     let registry = world.resource::<AppTypeRegistry>().clone();
     let registry = registry.read();
+    let mut components: Vec<String> = infos
+        .map(|(_, info)| regia_ecs::describe::component_type_path(&registry, info))
+        .collect();
+    components.sort();
     let registered = world.get_resource::<ComponentActions>();
     let mut out = Vec::new();
     for component in components {
@@ -217,9 +227,11 @@ fn refuse(code: &'static str, message: impl Into<String>) -> ActionError {
 /// The full type path of `component` (type path or short name) if `entity` has it.
 fn component_on(world: &World, entity: Entity, component: &str) -> Option<String> {
     let infos = world.inspect_entity(entity).ok()?;
+    let registry = world.resource::<AppTypeRegistry>().clone();
+    let registry = registry.read();
     let mut fallback = None;
     for (_, info) in infos {
-        let name = info.name().to_string();
+        let name = regia_ecs::describe::component_type_path(&registry, info);
         if name == component {
             return Some(name);
         }
@@ -236,6 +248,26 @@ fn component_on(world: &World, entity: Entity, component: &str) -> Option<String
 ///
 /// `component_absent`, `action_unknown`, or `action_failed` (the component is restored).
 pub fn run_component_action(
+    world: &mut World,
+    entity: Entity,
+    component: &str,
+    action: &str,
+) -> Result<ActionRun, ActionError> {
+    // The edit is the registering extension's own (`crate::extension::origin`), not the game's.
+    let owner = world
+        .get_resource::<ComponentActions>()
+        .and_then(|actions| actions.owner(component, action))
+        .filter(|owner| *owner != "game")
+        .map(str::to_owned);
+    match owner {
+        Some(owner) => crate::extension::origin::with_extension(world, &owner, |world| {
+            run_registered(world, entity, component, action)
+        }),
+        None => run_registered(world, entity, component, action),
+    }
+}
+
+fn run_registered(
     world: &mut World,
     entity: Entity,
     component: &str,
@@ -270,7 +302,7 @@ pub fn run_component_action(
         if let Some(copy) = super::reflect_ui::clone_value(value)
             && let Ok(mut command) = SetProperty::capture(world, entity, name, "", copy)
         {
-            command.apply(world);
+            command.apply_or_unwind(world);
         }
     };
     if let Err(message) = run(world, entity) {
@@ -317,8 +349,7 @@ pub fn run_component_action(
         let mut command = SetProperty::capture(world, entity, &full, "", after)
             .map_err(|e| refuse("action_failed", e.to_string()))?;
         command.coalesce = false;
-        command.apply(world);
-        group.push(Box::new(command));
+        crate::command::apply_next(world, &mut group.commands, Box::new(command));
     }
     for index in changed_others {
         let (name, old) = &others[index];
@@ -328,8 +359,7 @@ pub fn run_component_action(
         restore(world, name, old.as_ref());
         if let Ok(mut command) = SetProperty::capture(world, entity, name, "", after) {
             command.coalesce = false;
-            command.apply(world);
-            group.push(Box::new(command));
+            crate::command::apply_next(world, &mut group.commands, Box::new(command));
         }
     }
     let undoable = crate::undo_agent::push_discrete(world, Box::new(group));
@@ -348,7 +378,12 @@ fn snapshot_others(
     let Ok(infos) = world.inspect_entity(entity) else {
         return Vec::new();
     };
-    let names: Vec<String> = infos.map(|(_, info)| info.name().to_string()).collect();
+    let names: Vec<String> = {
+        let registry = world.resource::<AppTypeRegistry>().read();
+        infos
+            .map(|(_, info)| regia_ecs::describe::component_type_path(&registry, info))
+            .collect()
+    };
     names
         .into_iter()
         .filter(|name| name != skip)

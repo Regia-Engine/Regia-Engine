@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/enemy_beetle.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 302,
+        params_hash: "b3:69cab60f64fcc2d6928a80af5c61e6af6914fb53fda9dad7d16759c217831b8c",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:dca60208ea7a49376e4736d6163e872ec1312d08461dd34a57d11df81f5d065b",
+)

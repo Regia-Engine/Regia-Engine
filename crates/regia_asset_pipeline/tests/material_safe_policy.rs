@@ -412,3 +412,17 @@ fn profile_json_defaults_to_standard_and_rejects_unknown_names() {
     assert_eq!(MaterialLintProfile::Standard.name(), "standard");
     assert!(serde_json::from_value::<MaterialLintSettings>(json!({"profile":"game"})).is_err());
 }
+
+/// Findings about the document do not depend on how many materials it has, and one material can
+/// have a finding for each of its texture slots.
+#[test]
+fn a_document_with_many_findings_is_reported_not_a_panic() {
+    let mut g = json!({
+        "asset":{"version":"2.0"},
+        "materials":[],
+        "extensionsUsed":[],
+        "extensionsRequired":["EXT_1","EXT_2","EXT_3","EXT_4","EXT_5"]
+    });
+    let report = lint_materials(&mut g, &MaterialLintSettings::default(), false).expect("lint");
+    assert_eq!(report.findings.len(), 5, "{:?}", report.findings);
+}

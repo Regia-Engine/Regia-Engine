@@ -608,7 +608,7 @@ fn palette_ui(
         n = (rows.name)(row)
     ));
     let field = ui
-        .add(egui::TextEdit::singleline(filter).hint_text(tr!(
+        .add(crate::controls::floor_singleline(ui, filter).hint_text(tr!(
             "ed-canvas-keys-filter-node-kinds-enter-adds",
             "filter node kinds, Enter adds the first"
         )))
@@ -650,7 +650,7 @@ fn connect_ui(
             let label = ui.label(text);
             let response = ui
                 .add(
-                    egui::TextEdit::singleline(value)
+                    crate::controls::floor_singleline(ui, value)
                         .hint_text(hint)
                         .desired_width(140.0),
                 )
@@ -794,6 +794,33 @@ pub(crate) mod test_input {
             .filter(|(_, node)| node.role() == role)
             .filter_map(|(_, node)| node.label().map(str::to_string))
             .collect()
+    }
+
+    /// Sends `action` to the control of `role` whose accessible name is `name`, as a screen reader
+    /// does, then draws one more frame so the change settles. Panics with the names of that role
+    /// when there is no such control, and when the control is disabled.
+    pub fn act(
+        ctx: &egui::Context,
+        size: [f32; 2],
+        (role, name): (egui::accesskit::Role, &str),
+        (action, data): (egui::accesskit::Action, Option<egui::accesskit::ActionData>),
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) {
+        let update = frame(ctx, size, Vec::new(), &mut draw);
+        let (id, node) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label() == Some(name))
+            .unwrap_or_else(|| panic!("no {role:?} named {name:?} in {:?}", labels_of(&update, role)));
+        assert!(!node.is_disabled(), "the {role:?} named {name:?} is disabled");
+        let request = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *id,
+            data,
+        });
+        frame(ctx, size, vec![request], &mut draw);
+        frame(ctx, size, Vec::new(), &mut draw);
     }
 
     /// The screen rect (egui points) of the first node of `update` with role `role` whose label

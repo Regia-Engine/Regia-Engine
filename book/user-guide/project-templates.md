@@ -1,7 +1,7 @@
 # Which template shows what
 
 `regia new --template <id>` offers six starting points. This page compares the three character
-templates; `blank`, `quick` and `net_game` are described in [Your first project](../getting-started.md).
+templates; `blank`, `quick` and `net-game` are described in [Your first project](../getting-started.md).
 Every character template ships `game/tests/agent_smoke.rs`, which drives the game through the agent
 protocol, and has a "Where to extend" section in its README.
 

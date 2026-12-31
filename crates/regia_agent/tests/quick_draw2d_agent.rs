@@ -87,6 +87,7 @@ fn quick_draw2d_stats_reports_the_frame() {
     assert!((glyphs..=glyphs + 1).contains(&rasterized), "{stats}");
     assert_eq!(stats["bytes_uploaded"], 0, "{stats}");
     assert_eq!(stats["layer_frames"], 0, "{stats}");
+    assert_eq!(stats["draws"], 0, "the layer has recorded no draw: {stats}");
 }
 
 #[derive(Resource)]

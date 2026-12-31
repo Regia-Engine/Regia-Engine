@@ -10,9 +10,10 @@
 //! whose world is not in play mode; the in-game agent never raises it.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use regia_app::prelude::*;
+use regia_framework::functional::expected::ExpectedStore;
 use regia_framework::functional::{
     FunctionalTest, RunOptions, Runner, RunnerStatus, Selection, TestBodyRef, TestHooks, discover,
     script::FuncTestScript,
@@ -54,7 +55,7 @@ fn write_script_file(target: &std::path::Path, text: &str) -> std::io::Result<()
         std::io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()
     })();
-    let renamed = written.and_then(|()| std::fs::rename(&tmp, target));
+    let renamed = written.and_then(|()| crate::confined_fs::rename(&tmp, target));
     if renamed.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -190,6 +191,29 @@ pub fn list(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "tests": tests }))
 }
 
+/// Checks the expected-value file beside `level`, and the temp file its store writes before the
+/// rename. A link at either name must not lead the run out of the project, and a FIFO must not
+/// block it.
+fn check_expected_files(root: &Path, level: &str) -> Result<(), RpcError> {
+    let expected = ExpectedStore::path_for_level(root, level);
+    let temp = expected.with_extension("ron.tmp");
+    for path in [&expected, &temp] {
+        crate::req_path::check_derived(root, "level", path)?;
+        if std::fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+            return Err(bad_params(format!(
+                "the expected-value file of `{level}` is not a regular file"
+            )));
+        }
+    }
+    // The store writes through a link at the temp name, into whatever project file it names.
+    if std::fs::symlink_metadata(&temp).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(bad_params(format!(
+            "the temp file beside the expected values of `{level}` is a link"
+        )));
+    }
+    Ok(())
+}
+
 /// `functest.run`: starts the selected tests; they run one at a time, one transition per frame.
 pub fn run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let selection = selection(params)?;
@@ -208,6 +232,7 @@ pub fn run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         match &opts.project_root {
             Some(root) => {
                 crate::req_path::project_path_in(root, "level", &opts.level)?;
+                check_expected_files(root, &opts.level)?;
             }
             None => {
                 regia_core::project_path::check_relative(&opts.level).map_err(|e| {
@@ -438,6 +463,7 @@ pub fn bless(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path_testing as testing;
     use regia_framework::functional::{
         FunctionalAppExt, FunctionalTestPlugin, TestBody, TestContext, Verdict as V,
     };
@@ -780,5 +806,62 @@ mod tests {
             status(app.world_mut(), &json!({})).expect("status")["state"],
             "done"
         );
+    }
+
+    /// The expected values live beside the level: a link planted at that name, or at the temp name
+    /// the store writes first, must not lead the run out of the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_expected_file_is_refused() {
+        let base = regia_test_utils::unique_temp_dir("functest-expected-link");
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::write(base.join("victim"), "keep").expect("victim");
+        for name in ["arena.expected.ron", "arena.expected.ron.tmp"] {
+            let link = project.join(name);
+            std::os::unix::fs::symlink(base.join("victim"), &link).expect("link");
+            let mut app = app();
+            app.insert_resource(crate::AgentSettings {
+                project_dir: Some(project.clone()),
+            });
+            create(
+                app.world_mut(),
+                &json!({ "name": "fine", "body": format!("rust:{}", std::any::type_name::<Fine>()) }),
+            )
+            .expect("creates");
+            let error = run(
+                app.world_mut(),
+                &json!({ "level": "arena.level.ron", "update_expected": true }),
+            )
+            .expect_err(name);
+            assert_eq!(reason_of(&error), "path_outside_project", "{name}");
+            std::fs::remove_file(&link).expect("unlink");
+        }
+        assert_eq!(std::fs::read(base.join("victim")).expect("victim"), b"keep");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The store reads the file inside the call that starts the run.
+    #[cfg(unix)]
+    #[test]
+    fn an_expected_file_that_is_a_fifo_is_refused() {
+        let project = regia_test_utils::unique_temp_dir("functest-expected-fifo");
+        testing::fifo(&project.join("arena.expected.ron"));
+        let root = project.clone();
+        let error = testing::answers(move || {
+            let mut app = app();
+            app.insert_resource(crate::AgentSettings {
+                project_dir: Some(root),
+            });
+            create(
+                app.world_mut(),
+                &json!({ "name": "fine", "body": format!("rust:{}", std::any::type_name::<Fine>()) }),
+            )
+            .expect("creates");
+            run(app.world_mut(), &json!({ "level": "arena.level.ron" })).err()
+        })
+        .expect("refused");
+        assert_eq!(reason_of(&error), "bad_params");
+        let _ = std::fs::remove_dir_all(&project);
     }
 }

@@ -13,7 +13,7 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
 use regia_framework::character::{
     Character, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState, MovementMode,
-    use_rapier_character_controller,
+    use_physics_character_controller,
 };
 use regia_framework::state_hash::fnv1a;
 use regia_framework::traversal::{
@@ -119,7 +119,7 @@ pub fn build_course_with(prepare: impl FnOnce(&mut App)) -> (App, Entity) {
         .add_plugins(PhysicsPlugin)
         .add_plugins(CharacterPlugin)
         .add_plugins(TraversalPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
 
     let z = 8.0;
     // Ground before the pool and after it.

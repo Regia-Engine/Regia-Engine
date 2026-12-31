@@ -1094,3 +1094,65 @@ fn a_node_graph_that_grows_the_walk_exponentially_stops_at_the_visit_limit() {
         "expected the visit-limit error, got {result:?}"
     );
 }
+
+/// A meshopt fallback buffer holds no bytes in the file, so the length it declares must not raise
+/// the budget of the zero-filled accessors.
+#[test]
+fn a_fallback_buffer_does_not_raise_the_viewless_budget() {
+    let mut bin = Bin::default();
+    let mut accessors = triangle(&mut bin);
+    let sparse_index = bin.view(&0u32.to_le_bytes());
+    let sparse_value = bin.view(&f32_bytes(&[1.0, 2.0, 3.0]));
+    accessors.push(json!({
+        "componentType": 5126, "count": 10_000_000, "type": "VEC3",
+        "sparse": {"count": 1,
+                   "indices": {"bufferView": sparse_index, "componentType": 5125},
+                   "values": {"bufferView": sparse_value}}
+    }));
+    let json = json!({
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["EXT_meshopt_compression"],
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": accessors,
+        "bufferViews": bin.views,
+        "buffers": [
+            {"byteLength": bin.bytes.len()},
+            {"byteLength": 100_000_000, "extensions": {"EXT_meshopt_compression": {"fallback": true}}},
+        ],
+    });
+    let result = import_bytes(&glb(&json, &bin.bytes)).map(|_| ());
+    assert!(
+        matches!(&result, Err(ImportError::Gltf(message)) if message.contains("without a buffer view")),
+        "expected the view-less budget, got {result:?}"
+    );
+}
+
+/// A converted scene (OBJ, FBX, USD, STL) decodes its images through its own loop; the image limits
+/// of a `.glb` apply there too, before any pixel is decoded.
+#[test]
+fn a_converted_scene_takes_the_image_limits() {
+    let dir = regia_test_utils::unique_temp_dir("converted_image_limits");
+    std::fs::write(dir.join("wide.png"), png_header_claiming(40_000, 1)).expect("png");
+    std::fs::write(dir.join("m.mtl"), "newmtl a\nmap_Kd wide.png\n").expect("mtl");
+    let obj = dir.join("m.obj");
+    std::fs::write(
+        &obj,
+        "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nusemtl a\nf 1/1 2/1 3/1\n",
+    )
+    .expect("obj");
+    let err = regia_asset_pipeline::obj_import::import_obj_path(
+        &obj,
+        AssetId::new_random(),
+        Forward::Keep,
+        "linux",
+        None,
+        TextureCookQuality::Low,
+    )
+    .map(|_| ())
+    .expect_err("a 40,000-texel edge");
+    assert!(err.to_string().contains("edge limit"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

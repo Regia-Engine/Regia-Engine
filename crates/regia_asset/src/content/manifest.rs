@@ -8,6 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CHUNK_ENTRY_CLONES: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -668,13 +675,14 @@ impl ContentManifest {
         for (file_name, path) in files {
             let mut sig_path = path.clone();
             sig_path.as_mut_os_string().push(".sig");
-            let Ok(sig) = std::fs::read(&sig_path) else {
-                continue;
+            let sig = match read_capped(&sig_path, super::MAX_SIGNATURE_BYTES as u64) {
+                Ok(sig) => sig,
+                Err(why @ ReadCappedError::TooLarge { .. }) => {
+                    skipped.push(format!("{file_name}: its signature file {why}"));
+                    continue;
+                }
+                Err(_) => continue,
             };
-            if sig.len() > super::MAX_SIGNATURE_BYTES {
-                skipped.push(format!("{file_name}: signature file is too large"));
-                continue;
-            }
             let bytes = match read_capped(&path, MAX_MANIFEST_FILE_BYTES) {
                 Ok(bytes) => bytes,
                 Err(why) => {
@@ -824,20 +832,26 @@ impl ContentManifest {
                 return packaged;
             }
         };
-        let Ok(signature) = std::fs::read(install_dir.join(ADOPTED_SIGNATURE_FILE)) else {
-            tracing::warn!(
-                target: "regia_asset",
-                "adopted content manifest has no signature; the packaged manifest is kept"
-            );
-            return packaged;
+        let signature = match read_capped(
+            &install_dir.join(ADOPTED_SIGNATURE_FILE),
+            super::MAX_SIGNATURE_BYTES as u64,
+        ) {
+            Ok(signature) => signature,
+            Err(ReadCappedError::TooLarge { .. }) => {
+                tracing::warn!(
+                    target: "regia_asset",
+                    "adopted content manifest signature is too large; the packaged manifest is kept"
+                );
+                return packaged;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "regia_asset",
+                    "adopted content manifest has no signature; the packaged manifest is kept"
+                );
+                return packaged;
+            }
         };
-        if signature.len() > super::MAX_SIGNATURE_BYTES {
-            tracing::warn!(
-                target: "regia_asset",
-                "adopted content manifest signature is too large; the packaged manifest is kept"
-            );
-            return packaged;
-        }
         if let Err(error) = super::check_manifest_signature(Some(trust), &bytes, Some(&signature)) {
             tracing::warn!(
                 target: "regia_asset",

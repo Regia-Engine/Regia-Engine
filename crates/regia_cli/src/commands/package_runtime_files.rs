@@ -69,7 +69,8 @@ pub(crate) struct GameFeatures {
     pub(crate) dlss: bool,
     /// `xess`: the XeSS binding.
     pub(crate) xess: bool,
-    /// `regia_steam/steamworks`: the real Steamworks backend, which loads the redistributable.
+    /// `regia/steamworks` or `regia_steam/steamworks`: the real Steamworks backend, which loads the
+    /// redistributable.
     pub(crate) steamworks: bool,
 }
 
@@ -133,7 +134,7 @@ impl GameFeatures {
             static_dxc: any(&["regia/static-dxc", "regia_render/static-dxc"]),
             dlss: any(&["regia/dlss", "regia_render/dlss"]),
             xess: any(&["regia/xess", "regia_render/xess"]),
-            steamworks: any(&["regia_steam/steamworks"]),
+            steamworks: any(&["regia/steamworks", "regia_steam/steamworks"]),
         })
     }
 }
@@ -328,6 +329,21 @@ pub(crate) fn error_code(err: &anyhow::Error, fallback: &'static str) -> String 
 mod tests {
     use super::*;
     use regia_test_utils::unique_temp_dir;
+
+    /// `regia/steamworks` turns on the Steamworks backend as `regia_steam/steamworks` does.
+    #[test]
+    fn the_facade_steamworks_feature_needs_the_redistributable() -> Result<()> {
+        for text in [
+            "[dependencies]\nregia = { path = \"x\", features = [\"steamworks\"] }\n",
+            "[dependencies]\nregia = { path = \"x\" }\n[features]\ndefault = [\"shop\"]\nshop = [\"regia/steamworks\"]\n",
+            "[dependencies]\nregia_steam = { path = \"x\", features = [\"steamworks\"] }\n",
+        ] {
+            assert!(GameFeatures::from_manifest(Some(text))?.steamworks, "{text}");
+        }
+        let plain = "[dependencies]\nregia = { path = \"x\", features = [\"steam\"] }\n";
+        assert!(!GameFeatures::from_manifest(Some(plain))?.steamworks);
+        Ok(())
+    }
 
     /// A minimal x64 PE image: `MZ`, `e_lfanew` = 0x40, `PE\0\0`, machine 0x8664.
     fn x64_pe(tag: &[u8]) -> Vec<u8> {

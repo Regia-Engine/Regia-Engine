@@ -905,6 +905,61 @@ impl TerrainEditLayers {
         Ok(region)
     }
 
+    /// Writes sparse height deltas into an `Add` layer (`id`), updating its bounds and marking the
+    /// stack unsaved. Samples absent from `deltas` keep their existing values; zero deltas are
+    /// skipped so untouched samples stay unallocated.
+    ///
+    /// # Errors
+    ///
+    /// [`EditLayerError::NotFound`], [`EditLayerError::Locked`], [`EditLayerError::Hidden`],
+    /// [`EditLayerError::Owned`], or [`EditLayerError::File`] when the layer is not an `Add` layer
+    /// or a sample index or delta is invalid.
+    pub fn set_add_deltas(
+        &mut self,
+        id: u32,
+        deltas: &[(usize, f32)],
+    ) -> Result<Option<DirtyRect>, EditLayerError> {
+        let Some(layer_idx) = self.check_target(Some(id))? else {
+            return Err(EditLayerError::NotFound(id));
+        };
+        if self.layers[layer_idx].blend != EditLayerBlend::Add {
+            return Err(EditLayerError::File(format!(
+                "layer `{}` is not an Add layer",
+                self.layers[layer_idx].name
+            )));
+        }
+        let samples = self.samples();
+        for &(index, delta) in deltas {
+            if index >= samples {
+                return Err(EditLayerError::File(format!(
+                    "sample {index} is outside the grid"
+                )));
+            }
+            if !delta.is_finite() {
+                return Err(EditLayerError::File(format!(
+                    "sample {index} delta is not finite"
+                )));
+            }
+        }
+        let width = self.width;
+        let layer = &mut self.layers[layer_idx];
+        let mut dirty = None;
+        for &(index, delta) in deltas {
+            if delta == 0.0 {
+                continue;
+            }
+            layer.values.set(index, delta);
+            let col = index as u32 % width;
+            let row = index as u32 / width;
+            dirty = union(dirty, Some(point_rect(col, row)));
+        }
+        if dirty.is_some() {
+            layer.bounds = union(layer.bounds, dirty);
+            self.unsaved = true;
+        }
+        Ok(dirty)
+    }
+
     /// Bakes every enabled layer into the base and removes them (off layers stay). The fold, and so
     /// the map, does not change by a bit.
     ///
@@ -1209,8 +1264,30 @@ impl TerrainEditLayers {
         index: usize,
         channel: usize,
     ) -> Result<[f32; MAX_LAYERS], EditLayerError> {
-        self.check_map(&terrain.map)?;
         if channel >= MAX_LAYERS {
+            return Err(EditLayerError::BadWeight);
+        }
+        let mut desired = [0.0; MAX_LAYERS];
+        desired[channel] = 1.0;
+        self.set_weight_sample(terrain, paint, index, &desired)
+    }
+
+    /// Authors a complete visible material mixture through the active edit target.
+    /// Compensates the target opacity and other enabled layers, capturing the published
+    /// baseline once. Stage a cloned stack and inspect the returned folded mix before installing.
+    ///
+    /// # Errors
+    /// As [`Self::fill_weight_sample`], or a negative, non-finite, zero-sum or overflowing mixture.
+    pub fn set_weight_sample(
+        &mut self,
+        terrain: &Terrain,
+        paint: Option<&crate::TerrainPaint>,
+        index: usize,
+        desired: &[f32; MAX_LAYERS],
+    ) -> Result<[f32; MAX_LAYERS], EditLayerError> {
+        self.check_map(&terrain.map)?;
+        let total: f32 = desired.iter().sum();
+        if desired.iter().any(|w| !w.is_finite() || *w < 0.0) || !total.is_finite() || total <= 0.0 {
             return Err(EditLayerError::BadWeight);
         }
         if index >= self.samples() {
@@ -1251,8 +1328,7 @@ impl TerrainEditLayers {
         let opacity = target.map_or(1.0, |index| self.layers[index].opacity);
         let mut authored = [0.0; MAX_LAYERS];
         for (slot, weight) in authored.iter_mut().enumerate() {
-            let desired = if slot == channel { 1.0 } else { 0.0 };
-            *weight = (desired - remaining[slot]) / opacity;
+            *weight = (desired[slot] / total - remaining[slot]) / opacity;
         }
         if authored.iter().any(|weight| !weight.is_finite()) {
             return Err(EditLayerError::BadWeight);
@@ -1463,6 +1539,8 @@ impl TerrainEditLayers {
         // Steps below and above the target, for the inversion.
         let w = self.width as usize;
         let mut changes = Vec::with_capacity(record.samples.len());
+        // Every value is checked before the first one is written: a refused stroke leaves the
+        // layers as they were.
         for s in &record.samples {
             let (c, r) = (s.position.x, s.position.y);
             if c < 0 || r < 0 || c as u32 >= self.width || r as u32 >= self.height {
@@ -1492,7 +1570,11 @@ impl TerrainEditLayers {
                     }
                 }
             };
-            self.write(target, i, after_v, after_c);
+            if !f32::is_finite(after_v) || !f32::is_finite(after_c) {
+                return Err(EditLayerError::File(format!(
+                    "sample {i} did not invert to a finite layer value"
+                )));
+            }
             changes.push(LayerSampleChange {
                 index: i as u32,
                 before: [before_v, before_c],
@@ -1500,9 +1582,14 @@ impl TerrainEditLayers {
                 composite: [s.before, s.after],
                 absorbed_base: self.base_changes.get(&i).copied().unwrap_or_default(),
             });
+        }
+        for change in &changes {
+            let i = change.index as usize;
+            self.write(target, i, change.after[0], change.after[1]);
             if let Some(t) = target {
                 let l = &mut self.layers[t];
-                l.bounds = union(l.bounds, Some(point_rect(c as u32, r as u32)));
+                let at = point_rect((i % w) as u32, (i / w) as u32);
+                l.bounds = union(l.bounds, Some(at));
             }
         }
         // The canonical fold of every touched sample, into the map and the composite record.
@@ -2300,6 +2387,18 @@ pub fn install_stack(
     }
     let Some(mut next) = next else {
         e.remove::<TerrainEditLayers>();
+        if let Some(prev_stack) = live.as_ref().or(prev)
+            && let Some(rect) = region
+        {
+            let mut query = world.query::<(&mut Terrain, &mut TerrainEdits)>();
+            if let Ok((mut terrain, mut edits)) = query.get_mut(world, entity) {
+                let mut bare = TerrainEditLayers::new(&terrain.map);
+                bare.base = prev_stack.base.clone();
+                let n = bare.recompute_terrain(&mut terrain, &mut edits, Some(rect))?;
+                publish_weights(world, entity, prev)?;
+                return Ok(n);
+            }
+        }
         publish_weights(world, entity, prev)?;
         return Ok(0);
     };
@@ -2359,6 +2458,13 @@ pub fn absorb_world_stroke(
         .is_ok_and(|e| e.contains::<TerrainEditLayers>())
     {
         return Ok((undo, None));
+    }
+    // The absorb and the revert below both record what they change.
+    if let Ok(mut e) = world.get_entity_mut(entity)
+        && e.contains::<Terrain>()
+        && !e.contains::<TerrainEdits>()
+    {
+        e.insert(TerrainEdits::default());
     }
     if let StrokeUndo::LayerWeight {
         layer: channel,

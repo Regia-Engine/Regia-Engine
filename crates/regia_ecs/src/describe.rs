@@ -5,6 +5,7 @@
 //! its widgets from it and the agent protocol turns it into JSON Schema. Doc comments come from the
 //! `reflect_documentation` feature; editor attributes from [`crate::attrs`].
 
+use bevy_ecs::component::ComponentInfo;
 use bevy_ecs::reflect::{ReflectComponent, ReflectResource};
 use bevy_reflect::std_traits::ReflectDefault;
 use bevy_reflect::{
@@ -274,11 +275,47 @@ fn variant(info: &'static VariantInfo) -> VariantDescription {
     }
 }
 
+/// The name the registry, scene files and the agent use for a component: its reflected type path,
+/// or its Rust type name when it is not registered.
+///
+/// `ComponentInfo::name` alone is the Rust path, which differs from the type path of a component
+/// whose `#[type_path]` pins it (engine types that moved to another crate keep their old path).
+#[doc(hidden)]
+#[must_use]
+pub fn component_type_path(registry: &TypeRegistry, info: &ComponentInfo) -> String {
+    info.type_id().and_then(|id| registry.get(id)).map_or_else(
+        || info.name().to_string(),
+        |registration| registration.type_info().type_path().to_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::attrs::{Range, Units};
     use crate::prelude::*;
+
+    /// Lives here, but its files say `old_crate::parts`.
+    #[derive(Component, Reflect, Default)]
+    #[reflect(Component, Default)]
+    #[type_path = "old_crate::parts"]
+    struct Moved;
+
+    #[derive(Component)]
+    struct Unregistered;
+
+    #[test]
+    fn a_moved_component_is_named_by_its_type_path_and_an_unregistered_one_by_its_rust_name() {
+        let mut world = World::new();
+        let moved = world.register_component::<Moved>();
+        let unregistered = world.register_component::<Unregistered>();
+        let mut registry = TypeRegistry::new();
+        registry.register::<Moved>();
+        let name = |id| component_type_path(&registry, world.components().get_info(id).expect("registered"));
+        assert_eq!(name(moved), "old_crate::parts::Moved");
+        assert!(registry.get_with_type_path(&name(moved)).is_some());
+        assert_eq!(name(unregistered), std::any::type_name::<Unregistered>());
+    }
 
     /// A door that swings.
     #[derive(Component, Reflect, Default)]

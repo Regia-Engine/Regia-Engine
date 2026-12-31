@@ -17,6 +17,7 @@
 //!   (`HlodFade`) draws as the LOD dither.
 //! - HLOD voxel proxies of the terrain scatter (`HlodProxyVoxels`, ADR-3253) load their cooked
 //!   `VoxelFarProxy` the same way and draw its finest level as voxel boxes, shaded by vertex color.
+//!   The same node may hold cooked [`CanopyCrowns`] instead (ADR-16649): one hull per tree.
 //! - Proxies cast no shadow unless [`HlodProxyShadows`] is on (off by default); on, each proxy casts
 //!   into the far sun cascades its own distance picks, per tier.
 
@@ -30,11 +31,12 @@ use regia_scene::GlobalTransform;
 use regia_scene::level::{LevelId, LevelMember};
 use regia_scene::stream_grid::CellCoord;
 use regia_scene::streaming::{
-    CellMember, GateId, HlodFade, HlodProxyMesh, HlodProxyResidency, HlodProxyVoxels, HlodVoxelResidency,
-    OriginOffset, OriginShifted, PrimaryStreamView, Readiness, StreamGates, StreamSet,
+    CellMember, GateId, HlodCanopySkin, HlodFade, HlodProxyMesh, HlodProxyResidency, HlodProxyVoxels,
+    HlodVoxelResidency, OriginOffset, OriginShifted, PrimaryStreamView, Readiness, StreamGates, StreamSet,
 };
 
-use crate::cooked_model::{load_cooked_material, load_cooked_mesh};
+use crate::canopy_crowns::{CanopyCrowns, CanopyCrownsFormatError};
+use crate::cooked_model::{load_cooked_material, load_cooked_mesh, load_cooked_mesh_keeping_colors};
 use crate::primitives::Primitive;
 use crate::runtime::{
     CpuMaterial, CpuMesh, MeshLodFade, MeshRenderer, MeshSource, NotShadowCaster, RuntimeRenderer,
@@ -82,6 +84,7 @@ pub(crate) fn add_to_app(app: &mut App) {
     app.insert_resource(RenderStreamGate(gate));
     app.init_resource::<ProxyLoads>();
     app.init_resource::<VoxelProxyLoads>();
+    app.init_resource::<CanopyVoxelLoads>();
     app.init_resource::<HlodProxyShadows>();
     app.init_resource::<StreamRenderResidency>();
     app.add_systems(
@@ -92,6 +95,7 @@ pub(crate) fn add_to_app(app: &mut App) {
             shift_camera_history,
             load_proxies,
             load_voxel_proxies,
+            sync_canopy_medium_proxies.after(load_voxel_proxies),
             apply_proxy_shadows.after(load_proxies).after(load_voxel_proxies),
         )
             .after(PostUpdateSet::TransformPropagate),
@@ -281,14 +285,16 @@ fn cells_not_resident(
 #[derive(Resource, Default)]
 pub(crate) struct ProxyLoads(Arc<Mutex<Vec<LoadedProxy>>>);
 
-/// A finished proxy load: the entity, the tree node, its flat color, the mesh, if it read, and its
-/// baked atlas material, if it has one and it read (ADR-2483).
+/// A finished proxy load: the entity, the tree node, its flat color, the mesh, if it read, its
+/// baked atlas material, if it has one and it read (ADR-2483), and whether the entity is a canopy
+/// skin (ADR-16415). A skin marks voxel residency instead of mesh residency.
 type LoadedProxy = (
     Entity,
     u32,
     Option<[f32; 4]>,
     Option<Arc<CpuMesh>>,
     Option<CpuMaterial>,
+    bool,
 );
 
 /// Orders finished proxy loads for insertion. IO completions arrive in finish order, which
@@ -306,18 +312,24 @@ fn sort_loaded_voxels(loaded: &mut [LoadedVoxelProxy]) {
 /// Loads each new proxy's cooked mesh off the main thread, draws it with the default material and
 /// marks it resident. A proxy that does not read logs and stays non-resident: the cut goes around it.
 fn load_proxies(
-    added: Query<(Entity, &HlodProxyMesh), Added<HlodProxyMesh>>,
-    live: Query<&HlodProxyMesh>,
+    added: Query<(Entity, &HlodProxyMesh, Has<HlodCanopySkin>), Added<HlodProxyMesh>>,
+    live: Query<(&HlodProxyMesh, Has<HlodCanopySkin>)>,
     assets: Option<Res<AssetServer>>,
     loads: Res<ProxyLoads>,
     mut residency: ResMut<HlodProxyResidency>,
+    mut voxel_residency: ResMut<HlodVoxelResidency>,
     mut commands: Commands,
 ) {
     if let Some(assets) = assets {
-        for (entity, proxy) in &added {
+        for (entity, proxy, skin) in &added {
             let reader = assets.payload_reader();
-            let (done, id, node, color) =
-                (Arc::clone(&loads.0), AssetId(proxy.mesh), proxy.node, proxy.color);
+            let (done, id, node, color, skin) = (
+                Arc::clone(&loads.0),
+                AssetId(proxy.mesh),
+                proxy.node,
+                proxy.color,
+                skin,
+            );
             let atlas = proxy.material.map(AssetId);
             // The IO pool: the load is a blocking file read, which on the 1-2 thread async pool of
             // a small CPU would hold DDGI bakes and scatter placements behind it.
@@ -330,7 +342,13 @@ fn load_proxies(
                         None
                     }
                 });
-                let mesh = match load_cooked_mesh(&reader, id) {
+                // A canopy skin's COLOR_0 is the voxel color. Other proxies stay white (ADR-7919).
+                let loaded = if skin {
+                    load_cooked_mesh_keeping_colors(&reader, id)
+                } else {
+                    load_cooked_mesh(&reader, id)
+                };
+                let mesh = match loaded {
                     Ok(mesh) => Some(Arc::new(CpuMesh {
                         vertices: mesh.vertices,
                         indices: mesh.indices,
@@ -342,17 +360,20 @@ fn load_proxies(
                 };
                 done.lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((entity, node, color, mesh, material));
+                    .push((entity, node, color, mesh, material, skin));
             })
             .detach();
         }
     }
     let mut finished = std::mem::take(&mut *loads.0.lock().unwrap_or_else(PoisonError::into_inner));
     sort_loaded_proxies(&mut finished);
-    for (entity, node, color, mesh, atlas) in finished {
+    for (entity, node, color, mesh, atlas, skin) in finished {
         // The runtime may have evicted the node while its read was in flight (despawn plus an
         // unmark): a late load must not mark a proxy resident that nothing draws.
-        if !live.get(entity).is_ok_and(|proxy| proxy.node == node) {
+        let Ok((proxy, still_skin)) = live.get(entity) else {
+            continue;
+        };
+        if proxy.node != node {
             continue;
         }
         if let Some(mesh) = mesh {
@@ -360,7 +381,11 @@ fn load_proxies(
             commands
                 .entity(entity)
                 .try_insert((MeshRenderer::new(mesh, material), NotShadowCaster));
-            residency.resident.insert(node);
+            if skin || still_skin {
+                voxel_residency.resident.insert(node);
+            } else {
+                residency.resident.insert(node);
+            }
             proxy_shadow_pending(&mut commands, entity);
         }
     }
@@ -371,17 +396,37 @@ fn load_proxies(
 #[derive(Resource, Default)]
 pub(crate) struct VoxelProxyLoads(Arc<Mutex<Vec<LoadedVoxelProxy>>>);
 
-/// A finished voxel proxy load: the entity, the tree node and the drawn surface, if it read.
-type LoadedVoxelProxy = (Entity, u32, Option<Arc<CpuMesh>>);
+/// One decoded `VoxelFarProxy` queued for the canopy density clipmap.
+type LoadedCanopyVoxel = (Entity, u32, Arc<crate::visbuffer::VoxelFarProxy>);
 
-/// Loads each new voxel proxy off the main thread and draws its finest level as voxel boxes with
-/// the default material (the voxels carry their color). One that does not read logs and stays
-/// non-resident: the cut goes around its node.
+/// Decoded `VoxelFarProxy` payloads queued alongside `VoxelProxyLoads` for the far-field canopy
+/// density clipmap (ADR-16450).
+#[derive(Resource, Default)]
+pub(crate) struct CanopyVoxelLoads(Arc<Mutex<Vec<LoadedCanopyVoxel>>>);
+
+/// Query filter for entities whose canopy proxy or transform changed.
+type ChangedCanopyProxy = Or<(
+    Added<CanopyVoxelProxy>,
+    Changed<CanopyVoxelProxy>,
+    Changed<GlobalTransform>,
+)>;
+
+/// Resident voxel far proxy attached to an HLOD voxel entity or canopy proxy entity for the
+/// far-field canopy density clipmap (ADR-16450).
+#[derive(Component, Clone, Debug)]
+pub struct CanopyVoxelProxy(pub Arc<crate::visbuffer::VoxelFarProxy>);
+
+/// A finished voxel proxy load: the entity, the tree node and the drawn surface, if it read.
+type LoadedVoxelProxy = (Entity, u32, Option<(Arc<CpuMesh>, Arc<CpuMaterial>)>);
+
+/// Loads each new voxel proxy off the main thread and draws it ([`scatter_proxy_surface`]). One that
+/// does not read logs and stays non-resident: the cut goes around its node.
 fn load_voxel_proxies(
     added: Query<(Entity, &HlodProxyVoxels), Added<HlodProxyVoxels>>,
     live: Query<&HlodProxyVoxels>,
     assets: Option<Res<AssetServer>>,
     loads: Res<VoxelProxyLoads>,
+    canopy_loads: Option<Res<CanopyVoxelLoads>>,
     mut residency: ResMut<HlodVoxelResidency>,
     mut commands: Commands,
 ) {
@@ -389,42 +434,137 @@ fn load_voxel_proxies(
         for (entity, proxy) in &added {
             let reader = assets.payload_reader();
             let (done, id, node) = (Arc::clone(&loads.0), AssetId(proxy.proxy), proxy.node);
+            let canopy_done = canopy_loads.as_ref().map(|c| Arc::clone(&c.0));
             regia_core::tasks::spawn_io(async move {
-                let mesh = match reader.read(id) {
-                    Ok((bytes, _)) => match crate::visbuffer::VoxelFarProxy::from_cooked_file(&bytes) {
-                        Ok(voxels) => hlod_voxel_mesh(&voxels).map(Arc::new),
-                        Err(error) => {
-                            tracing::warn!(target: "regia_render", "HLOD voxel proxy {node}: {error}");
-                            None
-                        }
-                    },
-                    Err(error) => {
+                let (surface, voxels) = reader
+                    .read(id)
+                    .map_err(|error| error.to_string())
+                    .and_then(|(bytes, _)| scatter_proxy_surface(&bytes))
+                    .unwrap_or_else(|error| {
                         tracing::warn!(target: "regia_render", "HLOD voxel proxy {node}: {error}");
                         None
-                    }
-                };
+                    })
+                    .map_or((None, None), |drawn| {
+                        let surface = (Arc::new(drawn.mesh), Arc::new(drawn.material));
+                        (Some(surface), drawn.voxels.map(Arc::new))
+                    });
+                if let (Some(c_done), Some(voxels)) = (canopy_done, voxels) {
+                    c_done
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((entity, node, voxels));
+                }
                 done.lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((entity, node, mesh));
+                    .push((entity, node, surface));
             })
             .detach();
         }
     }
     let mut finished = std::mem::take(&mut *loads.0.lock().unwrap_or_else(PoisonError::into_inner));
     sort_loaded_voxels(&mut finished);
-    for (entity, node, mesh) in finished {
+    for (entity, node, surface) in finished {
         // As for mesh proxies: an evicted node's late load marks nothing.
         if !live.get(entity).is_ok_and(|proxy| proxy.node == node) {
             continue;
         }
-        if let Some(mesh) = mesh {
-            commands.entity(entity).try_insert((
-                MeshRenderer::new(mesh, Arc::new(CpuMaterial::default())),
-                NotShadowCaster,
-            ));
+        if let Some((mesh, material)) = surface {
+            commands
+                .entity(entity)
+                .try_insert((MeshRenderer::new(mesh, material), NotShadowCaster));
             residency.resident.insert(node);
             proxy_shadow_pending(&mut commands, entity);
         }
+    }
+    if let Some(canopy_loads) = canopy_loads {
+        let mut ready = std::mem::take(&mut *canopy_loads.0.lock().unwrap_or_else(PoisonError::into_inner));
+        ready.sort_by_key(|(entity, ..)| entity.index_u32());
+        for (entity, node, voxels) in ready {
+            if live.get(entity).is_ok_and(|proxy| proxy.node == node) {
+                commands.entity(entity).try_insert(CanopyVoxelProxy(voxels));
+            }
+        }
+    }
+}
+
+/// Publishes resident [`CanopyVoxelProxy`] entities to [`RuntimeRenderer`] whenever the resident
+/// set or their transforms change (ADR-16450).
+fn sync_canopy_medium_proxies(
+    all: Query<(Entity, &CanopyVoxelProxy, Option<&GlobalTransform>)>,
+    changed: Query<Entity, ChangedCanopyProxy>,
+    mut removed: RemovedComponents<CanopyVoxelProxy>,
+    mut renderer: Option<ResMut<RuntimeRenderer>>,
+    mut last_count: Local<usize>,
+) {
+    let Some(renderer) = renderer.as_mut() else {
+        return;
+    };
+    let count = all.iter().count();
+    let any_removed = removed.read().next().is_some();
+    let any_changed = changed.iter().next().is_some();
+    if !any_changed && !any_removed && count == *last_count {
+        return;
+    }
+    *last_count = count;
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut entries: Vec<(u32, crate::CanopyProxyInstance)> = all
+        .iter()
+        .map(|(entity, proxy, transform)| {
+            let model = transform.map_or(identity, |t| regia_core::glam::Mat4::from(t.0).to_cols_array_2d());
+            (
+                entity.index_u32(),
+                crate::CanopyProxyInstance::from_voxel_far_proxy(&proxy.0, model),
+            )
+        })
+        .collect();
+    entries.sort_by_key(|(idx, _)| *idx);
+    let proxies = entries.into_iter().map(|(_, p)| p).collect();
+    renderer.0.set_canopy_proxies(proxies);
+}
+
+/// What a cooked scatter proxy file draws.
+struct ScatterProxySurface {
+    mesh: CpuMesh,
+    material: CpuMaterial,
+    /// The voxels behind the boxes, for the canopy density clipmap (ADR-16450). Crowns have none.
+    voxels: Option<crate::visbuffer::VoxelFarProxy>,
+}
+
+/// The surface of a cooked scatter proxy file, by the asset type its header names: [`CanopyCrowns`]
+/// as they are, anything else as a `VoxelFarProxy`'s finest level in boxes with the default
+/// material. Both carry their color per vertex. `Ok(None)` for a proxy that draws nothing.
+fn scatter_proxy_surface(bytes: &[u8]) -> Result<Option<ScatterProxySurface>, String> {
+    match CanopyCrowns::from_cooked_file(bytes) {
+        Ok(crowns) => Ok(crowns.mesh().map(|mesh| ScatterProxySurface {
+            mesh,
+            material: crown_material(),
+            voxels: None,
+        })),
+        Err(CanopyCrownsFormatError::WrongType) => crate::visbuffer::VoxelFarProxy::from_cooked_file(bytes)
+            .map(|voxels| {
+                hlod_voxel_mesh(&voxels).map(|mesh| ScatterProxySurface {
+                    mesh,
+                    material: CpuMaterial::default(),
+                    voxels: Some(voxels),
+                })
+            })
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// What canopy crowns draw with: matte, and white so that a vertex color is the drawn base color
+/// (the default material's 0.8 gray would darken every tree by a fifth).
+fn crown_material() -> CpuMaterial {
+    CpuMaterial {
+        base_color: [1.0; 4],
+        roughness: 0.8,
+        ..CpuMaterial::default()
     }
 }
 
@@ -569,6 +709,13 @@ fn apply_proxy_shadows(
 #[cfg(test)]
 thread_local! {
     /// Vertices [`mesh_radius`] walked on this thread. A test resets it before a system run.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MESH_RADIUS_VERTEX_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -717,9 +864,9 @@ mod tests {
             let loads = app.world().resource::<VoxelProxyLoads>();
             let mut queue = loads.0.lock().unwrap_or_else(PoisonError::into_inner);
             queue.extend([
-                (e3, 3, Some(Arc::clone(&mesh))),
-                (e1, 1, Some(Arc::clone(&mesh))),
-                (e2, 2, Some(Arc::clone(&mesh))),
+                (e3, 3, Some((Arc::clone(&mesh), Arc::default()))),
+                (e1, 1, Some((Arc::clone(&mesh), Arc::default()))),
+                (e2, 2, Some((Arc::clone(&mesh), Arc::default()))),
             ]);
         }
         app.add_systems(Update, load_voxel_proxies);
@@ -736,6 +883,64 @@ mod tests {
             resident.resident.iter().copied().collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+    }
+
+    /// A scatter proxy file draws by the asset type it holds: crowns with the color they were cooked
+    /// with, and a file that is neither type is an error, never an empty proxy.
+    #[test]
+    fn a_scatter_proxy_file_draws_by_its_asset_type() {
+        use crate::canopy_crowns::{
+            CANOPY_CROWNS_FORMAT_VERSION, CANOPY_CROWNS_TYPE_PATH, CrownKind, CrownPlacement, CrownVertex,
+        };
+        let cooked = |type_path: &str, format_version: u32, payload: &[u8]| {
+            let header = regia_asset::CookedHeader {
+                format_version,
+                type_tag: regia_core::id::TypePathHash::of(type_path),
+                asset_id: AssetId(regia_core::id::Guid::from_u128(7)),
+                importer_version: 1,
+                dependencies: Vec::new(),
+                payload_len: payload.len() as u64,
+            };
+            regia_asset::encode_cooked_file(&header, payload).expect("cooked file")
+        };
+        let corner = |p: [f32; 3]| CrownVertex::new(p, [0.0, 1.0, 0.0], [0.25, 0.5, 0.125]);
+        let crowns = CanopyCrowns::quantize(
+            vec![CrownKind {
+                vertices: vec![
+                    corner([0.0, 0.0, 0.0]),
+                    corner([0.0, 0.0, 1.0]),
+                    corner([1.0, 0.0, 0.0]),
+                ],
+                indices: vec![0, 1, 2],
+            }],
+            &[CrownPlacement {
+                kind: 0,
+                position: [3.0, 2.0, 1.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: 2.0,
+                tint: [1.0; 3],
+            }],
+        )
+        .expect("crowns");
+        let file = cooked(
+            CANOPY_CROWNS_TYPE_PATH,
+            CANOPY_CROWNS_FORMAT_VERSION,
+            &crowns.to_bytes(),
+        );
+        let ScatterProxySurface {
+            mesh,
+            material,
+            voxels,
+        } = scatter_proxy_surface(&file).expect("reads").expect("draws");
+        assert!(voxels.is_none(), "crowns feed no voxels to the canopy medium");
+        assert_eq!(mesh.vertices[2].position, [5.0, 2.0, 1.0]);
+        assert_eq!(mesh.vertices[0].color, [0.25, 0.5, 0.125, 1.0]);
+        assert_eq!(
+            material.base_color, [1.0; 4],
+            "the drawn color is the vertex color"
+        );
+        assert!(scatter_proxy_surface(&cooked("regia_render::Other", 1, b"RCRN")).is_err());
+        assert!(scatter_proxy_surface(b"not a cooked file").is_err());
     }
 
     fn voxel_proxy(node: u32) -> HlodProxyVoxels {
@@ -780,16 +985,16 @@ mod tests {
             let loads = app.world().resource::<ProxyLoads>();
             let mut queue = loads.0.lock().unwrap_or_else(PoisonError::into_inner);
             queue.extend([
-                (live_mesh, 1, None, Some(Arc::clone(&mesh)), None),
-                (gone_mesh, 2, None, Some(Arc::clone(&mesh)), None),
+                (live_mesh, 1, None, Some(Arc::clone(&mesh)), None, false),
+                (gone_mesh, 2, None, Some(Arc::clone(&mesh)), None, false),
             ]);
         }
         {
             let loads = app.world().resource::<VoxelProxyLoads>();
             let mut queue = loads.0.lock().unwrap_or_else(PoisonError::into_inner);
             queue.extend([
-                (live_voxels, 3, Some(Arc::clone(&mesh))),
-                (gone_voxels, 4, Some(Arc::clone(&mesh))),
+                (live_voxels, 3, Some((Arc::clone(&mesh), Arc::default()))),
+                (gone_voxels, 4, Some((Arc::clone(&mesh), Arc::default()))),
             ]);
         }
         app.add_systems(Update, (load_proxies, load_voxel_proxies));
@@ -807,9 +1012,9 @@ mod tests {
         let e2 = world.spawn_empty().id();
         let e3 = world.spawn_empty().id();
         let mut loaded: Vec<LoadedProxy> = vec![
-            (e3, 3, None, None, None),
-            (e1, 1, None, None, None),
-            (e2, 2, None, None, None),
+            (e3, 3, None, None, None, false),
+            (e1, 1, None, None, None, false),
+            (e2, 2, None, None, None, false),
         ];
         sort_loaded_proxies(&mut loaded);
         assert_eq!(
@@ -818,9 +1023,9 @@ mod tests {
         );
         // The reverse completion order lands the same insertion order.
         let mut loaded: Vec<LoadedProxy> = vec![
-            (e2, 2, None, None, None),
-            (e1, 1, None, None, None),
-            (e3, 3, None, None, None),
+            (e2, 2, None, None, None, false),
+            (e1, 1, None, None, None, false),
+            (e3, 3, None, None, None, false),
         ];
         sort_loaded_proxies(&mut loaded);
         assert_eq!(

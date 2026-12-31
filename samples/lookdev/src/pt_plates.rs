@@ -739,6 +739,7 @@ pub fn trace_capture(
         rr_start: 3,
         jitter: true,
         samples_per_submit: 4,
+        pick_light: Default::default(),
     };
     let started = std::time::Instant::now();
     let mut session = tracer

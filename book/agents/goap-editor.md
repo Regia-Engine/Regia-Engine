@@ -63,7 +63,7 @@ fact or an unknown kind is `bad_op` (`data.reason`), with `op <i>:` in the messa
 | Method | Class | Params | Result |
 |---|---|---|---|
 | `editor.goap_open` | edit_scene | `path?`, `create?` | `{ path, facts, actions, goals, valid, issue, revision, discarded_unsaved }` |
-| `editor.goap_state` | read | `ron?` | `{ path, name, dirty, revision, valid, issue, selected_action, selected_goal, pushed, facts, actions, goals, ron? }` |
+| `editor.goap_state` | read | `ron?` | `{ path, name, dirty, revision, valid, issue, selected_action, selected_goal, pushed, live, facts, actions, goals, ron? }` |
 | `editor.goap_edit` | edit_scene | `ops?`, `select_action?`, `select_goal?`, `label?` | `{ revision, valid, issue, selected_action, selected_goal }` |
 | `editor.goap_preview` | read | `start?`, `goal?`, `max_nodes?` | `{ goal, satisfied, steps: [{ name, cost, leaf }], total_cost, nodes_expanded, error }` |
 | `editor.goap_save` | edit_scene | `path?` | `{ path }` |
@@ -91,7 +91,9 @@ The open document. `facts` is `[{ name, kind }]`. Each action lists `index`, `na
 `effects`; each goal `index`, `name`, `priority`, `conditions` and `weights`. A condition is `{ fact, value, label }`
 for a `bool` fact and `{ fact, cmp, value, label }` for an `int` fact; an effect is `{ fact, value, label }` or, for an
 `int` fact, `{ fact, value, add, label }`. `label` is the chip text (`has_axe`, `!has_axe`, `wood >= 2`, `wood += 1`,
-`wood = 3`). `ron: true` adds the canonical text (`null` while the document is invalid).
+`wood = 3`). `live` is the running agents while the game plays, `[{ entity, path, action, steps, planning }]`,
+and `[]` when it is not. A pump updates `live` even when nothing was just saved; `pushed` still lists only the
+paths a save handed to the play world. `ron: true` adds the canonical text (`null` while the document is invalid).
 
 ```json
 editor.goap_state {}
@@ -159,7 +161,7 @@ needed). A file that is read but refused is an answer, not an error: `ok: false`
 `message`. A valid file answers `ok: true` with `bool_facts` and `int_facts` (in fact-index order), `actions`
 (`name`, `cost`, `leaf`) and `goals` (`name`, `priority`). Errors: `F0002` with `data.reason` `missing_param` (neither
 `path` nor `text`) or `bad_path` (absolute, `..`, or not a `.goap.ron`); `F0003` with `data.reason` `not_found` for a
-file that cannot be read.
+file that cannot be read, a pipe or a device included.
 
 ```json
 ai.goap_validate {"path": "assets/ai/woodcutter.goap.ron"}

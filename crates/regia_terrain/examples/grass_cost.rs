@@ -18,8 +18,17 @@
 //! walkers and one 2000 kg vehicle around the eye stamp it, and 8 gust fronts cross the field, so
 //! the shared-forward and frame times include the stamp pass and the blades' lean (compare with a
 //! run without it).
+//! `GRASS_COST_FAR=1` measures every tier twice, without and with the far tint (ADR-16655); repeat a
+//! tier in `GRASS_COST_TIERS` for interleaved pairs. `GRASS_COST_SET=summer` grows the green meadow
+//! set in place of the dead winter grass.
+//! `GRASS_COST_GROUNDING=1` turns the low tier's grounding on (ADR-16718; the other tiers ignore
+//! it), so a run against one without it is its cost.
 //! `GRASS_COST_PNG=<dir/stem>` also writes one frame per tier, `<dir/stem>_<tier>.png` (read back
-//! after each burst).
+//! after each burst; `_far` before the extension with the far tint).
+//! `GRASS_COST_LOAD_SET=<file.grass.ron>` adds a second burst per tier that starts with the winter set
+//! and loads the file's while frames are in flight ([`regia_terrain::TerrainGrassHandle::load_set`]):
+//! the row times the loaded set, `load frame` is the CPU time of the frame that baked its mask (beside
+//! the frame before it), and the PNG is `<dir/stem>_<tier>_loaded.png`.
 
 use std::time::Instant;
 
@@ -28,8 +37,8 @@ use regia_render::{
     RenderProfile, RenderProfilePreset, SharedPassDraw,
 };
 use regia_terrain::{
-    CdlodConfig, GrassLayer, GrassMask, GrassMaskInputs, GrassQuality, GrassRequest, GrassSet, LayerDesc,
-    TerrainLayers, TerrainMap, TerrainSharedDraw,
+    CdlodConfig, GrassLayer, GrassMask, GrassMaskInputs, GrassQuality, GrassRequest, GrassSet, GrassSetLoad,
+    LayerDesc, TerrainLayers, TerrainMap, TerrainSharedDraw,
 };
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -75,6 +84,8 @@ fn map(samples: u32) -> TerrainMap {
 }
 
 struct Sample {
+    /// CPU time of the frame before a set was loaded, and of the one that baked and took it.
+    load_frame_ms: [f32; 2],
     shared_ms: f32,
     shadows_ms: f32,
     prepass_ms: f32,
@@ -87,6 +98,7 @@ struct Sample {
 /// The bench's knobs (environment, see the module docs).
 #[derive(Clone, Copy)]
 struct Knobs {
+    grounding: bool,
     trample: bool,
     width: u32,
     height: u32,
@@ -176,13 +188,15 @@ fn trample_frame(
 fn burst(
     device: &RenderDevice,
     map: &TerrainMap,
-    mask: &GrassMask,
-    tier: GrassQuality,
+    (set, mask): (&GrassSet, &GrassMask),
+    (tier, far_tint): (GrassQuality, bool),
     knobs: &Knobs,
     png: Option<&str>,
+    load: Option<&GrassSet>,
 ) -> Sample {
     let Knobs {
         trample,
+        grounding,
         width,
         height,
         preset,
@@ -192,12 +206,13 @@ fn burst(
     let layers = layers();
     let mut draw =
         TerrainSharedDraw::new(device, map.clone(), &layers, CdlodConfig::default(), 5).expect("terrain");
-    let set = GrassSet::winter();
-    let layer = GrassLayer::new(&device.device, &device.queue, set, mask.clone()).expect("grass");
+    let layer = GrassLayer::new(&device.device, &device.queue, set.clone(), mask.clone()).expect("grass");
     let handle = layer.handle();
     handle.set_request(GrassRequest {
         enabled: tier != GrassQuality::Off,
         quality: Some(tier),
+        far_tint: Some(far_tint),
+        grounding: Some(grounding),
         ..GrassRequest::default()
     });
     draw.set_grass(Some(layer));
@@ -260,7 +275,17 @@ fn burst(
         .classes()
         .to_vec();
     let mut field = regia_terrain::grass::trample::TrampleField::new(512, 0.125, 400.0, 60.0);
+    let load_at = frames / 8;
+    let mut load_frame_ms = [0.0f32; 2];
     for k in 0..frames {
+        if k == load_at
+            && let Some(set) = load
+        {
+            handle.load_set(GrassSetLoad {
+                set: set.clone(),
+                ..GrassSetLoad::default()
+            });
+        }
         if trample {
             trample_frame(
                 &handle,
@@ -274,9 +299,13 @@ fn burst(
         let dz = -0.02 * k as f32;
         frame.eye = [eye[0], eye[1], eye[2] + dz];
         frame.target = [look[0], look[1], look[2] + dz];
+        let encode = Instant::now();
         renderer
             .render_into(device, &frame, FrameTarget::full(&target, format, width, height))
             .expect("frame");
+        if k + 1 == load_at || k == load_at {
+            load_frame_ms[usize::from(k == load_at)] = encode.elapsed().as_secs_f32() * 1000.0;
+        }
         if let Some(submission) = renderer.take_submission() {
             in_flight.push_back(submission);
         }
@@ -325,8 +354,12 @@ fn burst(
         v.sort_by(f32::total_cmp);
         v.get(v.len() / 2).copied().unwrap_or(0.0)
     };
+    if let Some(error) = handle.set_error() {
+        eprintln!("the set was refused: {error}");
+    }
     let report = handle.report();
     Sample {
+        load_frame_ms,
         shared_ms: median(0),
         shadows_ms: median(1),
         prepass_ms: median(2),
@@ -358,24 +391,39 @@ fn main() {
     let samples = env_or("GRASS_COST_SAMPLES", 4097u32).clamp(65, 4097);
     let png = regia_core::brand::env_var("GRASS_COST_PNG").ok();
     let trample = regia_core::brand::env_var("GRASS_COST_TRAMPLE").is_ok_and(|v| v == "1");
+    let grounding = regia_core::brand::env_var("GRASS_COST_GROUNDING").is_ok_and(|v| v == "1");
     let knobs = Knobs {
         trample,
+        grounding,
         width,
         height,
         preset,
         frames,
         eye_height,
     };
+    let load = regia_core::brand::env_var("GRASS_COST_LOAD_SET")
+        .ok()
+        .and_then(|path| {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|err| eprintln!("{path}: {err}"))
+                .ok()?;
+            GrassSet::from_ron_all(&text, Some(layers().count()))
+                .map_err(|errors| errors.iter().for_each(|err| eprintln!("{path}: {err}")))
+                .ok()
+        });
     let info = device.adapter.get_info();
     println!(
-        "grass cost: {} ({:?}), {width}x{height}, profile {}, {frames} frames, eye {eye_height} m, map {samples}² over 4096 m",
+        "grass cost: {} ({:?}), {width}x{height}, profile {}, {frames} frames, eye {eye_height} m, grounding {grounding}, map {samples}² over 4096 m",
         info.name,
         info.backend,
         preset.name()
     );
     let started = Instant::now();
     let map = map(samples);
-    let set = GrassSet::winter();
+    let set = match regia_core::brand::env_var("GRASS_COST_SET").as_deref() {
+        Ok("summer") => GrassSet::summer(),
+        _ => GrassSet::winter(),
+    };
     let mask = GrassMask::build(
         &set,
         &GrassMaskInputs {
@@ -390,19 +438,52 @@ fn main() {
         mask.side(),
         started.elapsed().as_secs_f32()
     );
-    for &tier in &tiers {
-        let path = png.as_ref().map(|stem| format!("{stem}_{}.png", tier.name()));
-        let s = burst(&device, &map, &mask, tier, &knobs, path.as_deref());
-        println!(
-            "  grass {:<8} shared-forward {:>7.3} ms  prepass {:>7.3} ms  shadows {:>7.3} ms  frame {:>7.3} ms  wall {:>7.3} ms/frame  patches {:>5}  candidates {:>9}",
-            tier.name(),
-            s.shared_ms,
-            s.prepass_ms,
-            s.shadows_ms,
-            s.frame_ms,
-            s.wall_ms,
-            s.patches,
-            s.candidates
+    let compare = regia_core::brand::env_var("GRASS_COST_FAR").is_ok_and(|v| v == "1");
+    let far_tints: &[bool] = if compare { &[false, true] } else { &[false] };
+    for (tier, far_tint) in tiers
+        .iter()
+        .flat_map(|&tier| far_tints.iter().map(move |&far| (tier, far)))
+    {
+        let far = if far_tint { "_far" } else { "" };
+        let label = format!("{}{far}", tier.name());
+        let path = png.as_ref().map(|stem| format!("{stem}_{label}.png"));
+        print_row(
+            &label,
+            &burst(
+                &device,
+                &map,
+                (&set, &mask),
+                (tier, far_tint),
+                &knobs,
+                path.as_deref(),
+                None,
+            ),
         );
+        if let Some(loaded) = &load {
+            let path = png.as_ref().map(|stem| format!("{stem}_{label}_loaded.png"));
+            let s = burst(
+                &device,
+                &map,
+                (&set, &mask),
+                (tier, far_tint),
+                &knobs,
+                path.as_deref(),
+                Some(loaded),
+            );
+            print_row(&label, &s);
+            println!(
+                "    loaded {} classes: load frame {:.2} ms CPU, the frame before it {:.2} ms",
+                loaded.classes.len(),
+                s.load_frame_ms[1],
+                s.load_frame_ms[0]
+            );
+        }
     }
+}
+
+fn print_row(label: &str, s: &Sample) {
+    println!(
+        "  grass {:<12} shared-forward {:>7.3} ms  prepass {:>7.3} ms  shadows {:>7.3} ms  frame {:>7.3} ms  wall {:>7.3} ms/frame  patches {:>5}  candidates {:>9}",
+        label, s.shared_ms, s.prepass_ms, s.shadows_ms, s.frame_ms, s.wall_ms, s.patches, s.candidates
+    );
 }

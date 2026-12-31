@@ -5,7 +5,7 @@
 use regia_ecs::prelude::*;
 
 use super::UiDesigner;
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "ui_design";
@@ -17,6 +17,25 @@ pub(crate) const PROVIDER: DocProvider = DocProvider {
     snapshot,
     restore,
 };
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    world
+        .get_resource::<UiDesigner>()
+        .and_then(UiDesigner::doc)
+        .map(|doc| OpenDoc {
+            key: DocKey::new(KIND, doc.path.as_deref()),
+            session: None,
+        })
+        .into_iter()
+        .collect()
+}
 
 fn dirty(world: &World) -> Vec<DocKey> {
     world

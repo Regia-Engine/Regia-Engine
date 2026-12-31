@@ -288,6 +288,10 @@ after `max_age_ticks`. For a stealth, squad or indoor game, turn on the pieces y
   visibility and how far the target sits from the center of the cone. A half-hidden or dark
   target takes more steps to notice. A target the agent already knows stays known while any
   sample is clear.
+- **Tall grass.** Insert the grass mask's `cover_map` as a resource and set
+  `GrassSight.hide_distance_m`: that many meters of dense grass, taller than the line of sight,
+  hide a target. Lower `Perceivable.aim_height` while a character crouches so shorter grass
+  hides it too ([Grass as cover](../agents/ai-perception.md#grass-as-cover)).
 - **Memory that fades.** Set a sense's `*_confidence_half_life`. Confidence falls while the
   target is unseen, and the last known position keeps moving by the last known velocity. With
   the half-life left unset, nothing moves and confidence stays 1.

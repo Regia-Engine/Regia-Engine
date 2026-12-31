@@ -19,6 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use regia_app::prelude::*;
+use regia_core::atomic_file::{HostFileOps, ReadOnlyTarget, rename_replace};
+use regia_core::file_stamp::FileStamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -514,7 +516,8 @@ impl AssetRegistry {
         Ok(Self::from_entries(entries))
     }
 
-    /// Writes the registry to `path` atomically (unique sibling temp file, then rename).
+    /// Writes the registry to `path` atomically (unique sibling temp file, then rename). While this
+    /// thread stages a cook ([`crate::cook_set`]) a registry of its cache is staged with it.
     ///
     /// # Errors
     ///
@@ -522,12 +525,16 @@ impl AssetRegistry {
     pub fn write_to(&self, path: &Path) -> Result<(), RegistryError> {
         static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let bytes = self.to_bytes()?;
+        let staged = crate::cook_set::stage(path)?;
+        let path = staged.as_deref().unwrap_or(path);
         let n = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = path
             .file_name()
             .map_or_else(|| "registry".into(), |n| n.to_string_lossy().into_owned());
         let tmp = path.with_file_name(format!("{name}.{}-{n}.tmp", std::process::id()));
-        if let Err(error) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        if let Err(error) = std::fs::write(&tmp, &bytes)
+            .and_then(|()| rename_replace(&HostFileOps, &tmp, path, ReadOnlyTarget::Refuse))
+        {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
         }
@@ -542,7 +549,7 @@ impl AssetRegistry {
     /// Encoding, the write or the rename failed.
     pub fn write_if_changed(&self, path: &Path) -> Result<bool, RegistryError> {
         let bytes = self.to_bytes()?;
-        if std::fs::read(path).is_ok_and(|old| old == bytes) {
+        if crate::cook_set::read(path).is_ok_and(|old| old == bytes) {
             return Ok(false);
         }
         self.write_to(path)?;
@@ -555,7 +562,7 @@ impl AssetRegistry {
     ///
     /// The file exists but cannot be read or decoded.
     pub fn read_from(path: &Path) -> Result<Option<Self>, RegistryError> {
-        match std::fs::read(path) {
+        match crate::cook_set::read(path) {
             Ok(bytes) => Self::from_bytes(&bytes).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -585,14 +592,6 @@ pub fn pak_registry_path(pak: &Path) -> PathBuf {
     pak.with_file_name(format!("{stem}{PAK_REGISTRY_SUFFIX}"))
 }
 
-/// Size and modification time of a file, to notice a rewrite.
-type FileStamp = (u64, Option<std::time::SystemTime>);
-
-fn stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
-}
-
 /// The registry a running app answers queries from: the cooked cache's registry in dev runs, or
 /// the registries next to the mounted paks (merged in name order) in a packaged build. Loaded on
 /// first use by the agent methods and re-read when one of its files changes on disk (the live cook
@@ -603,7 +602,7 @@ pub struct LoadedAssetRegistry {
     pub registry: AssetRegistry,
     /// The files it was read from.
     pub sources: Vec<PathBuf>,
-    stamps: Vec<Option<FileStamp>>,
+    stamps: Vec<FileStamp>,
     /// How many times the registry was (re)loaded.
     pub loads: u64,
 }
@@ -634,12 +633,17 @@ impl LoadedAssetRegistry {
             files.extend(paks);
         }
         let cache = cache_registry_path(cache_dir);
-        if cache.is_file() {
+        if crate::cook_set::is_file(&cache) {
             files.push(cache);
         }
         if files.is_empty() {
             return Ok(None);
         }
+        // Stamped before they are read, so a rewrite during the load shows at the next check.
+        let stamps = files
+            .iter()
+            .map(|f| FileStamp::of(&crate::cook_set::resolve(f)))
+            .collect();
         let mut registry = AssetRegistry::default();
         for file in &files {
             if let Some(part) = AssetRegistry::read_from(file)? {
@@ -647,7 +651,6 @@ impl LoadedAssetRegistry {
             }
         }
         registry.generation = 0;
-        let stamps = files.iter().map(|f| stamp(f.as_path())).collect();
         Ok(Some(Self {
             registry,
             sources: files,
@@ -656,12 +659,12 @@ impl LoadedAssetRegistry {
         }))
     }
 
-    /// True when a source file changed (size or modification time) or disappeared since the load.
+    /// True when a source file changed or disappeared since the load.
     pub fn is_stale(&self) -> bool {
         self.sources
             .iter()
             .zip(&self.stamps)
-            .any(|(path, old)| stamp(path) != *old)
+            .any(|(path, old)| !old.is_current(&crate::cook_set::resolve(path)))
     }
 }
 

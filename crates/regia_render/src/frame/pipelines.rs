@@ -24,6 +24,212 @@ pub(super) fn shader_module(
     ))
 }
 
+/// Vertex buffer layout for the optional slot-1 `CURVATURE` stream (`@location(7)`, `f32x2`,
+/// stride 8 bytes; ADR-16822).
+const CURVATURE_VERTEX_ATTRS: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
+    offset: 0,
+    shader_location: 7,
+    format: wgpu::VertexFormat::Float32x2,
+}];
+
+fn curvature_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: 8,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &CURVATURE_VERTEX_ATTRS,
+    }
+}
+
+/// Cached silhouette-POM shader modules and depth/colour pipelines (ADR-16683, ADR-16822).
+///
+/// Built lazily on the first displacing draw so frames without silhouette POM compile nothing and
+/// non-displacing draws keep early-Z. Flat (`curved = false`) omits `SILHOUETTE_CURVATURE` and
+/// runs the exact Part A path; curved (`curved = true`) binds the slot-1 `CURVATURE` buffer.
+#[derive(Default)]
+pub(super) struct SilhouettePipes {
+    /// Cached modules keyed by `(encode, curved)`.
+    modules: HashMap<(bool, bool), wgpu::ShaderModule>,
+    /// Cached depth pipelines keyed by `(double_sided, samples, curved)`.
+    depth: HashMap<(bool, u32, bool), wgpu::RenderPipeline>,
+    /// Cached opaque colour pipelines keyed by `(format, encode, double_sided, samples, curved)`.
+    color: HashMap<(wgpu::TextureFormat, bool, bool, u32, bool), wgpu::RenderPipeline>,
+}
+
+impl SilhouettePipes {
+    fn module(
+        &mut self,
+        device: &wgpu::Device,
+        encode: bool,
+        curved: bool,
+    ) -> Result<&wgpu::ShaderModule, RenderError> {
+        use std::collections::hash_map::Entry;
+        let slot = match self.modules.entry((encode, curved)) {
+            Entry::Occupied(module) => return Ok(module.into_mut()),
+            Entry::Vacant(slot) => slot,
+        };
+        let mut defs = HashMap::new();
+        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("SILHOUETTE_POM".to_string(), ShaderDefValue::Bool(true));
+        if !encode {
+            defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+        }
+        if curved {
+            defs.insert("SILHOUETTE_CURVATURE".to_string(), ShaderDefValue::Bool(true));
+        }
+        let label = match (encode, curved) {
+            (true, false) => "lab_forward_silhouette_pom",
+            (false, false) => "lab_forward_silhouette_pom_linear",
+            (true, true) => "lab_forward_silhouette_pom_curved",
+            (false, true) => "lab_forward_silhouette_pom_curved_linear",
+        };
+        let module = shader_module(
+            device,
+            label,
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )?;
+        Ok(slot.insert(module))
+    }
+
+    /// Cached displaced-depth pipeline (`fs_depth` returns `@builtin(frag_depth)` and discards
+    /// clipped silhouette pixels).
+    pub(super) fn depth_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        double_sided: bool,
+        samples: u32,
+        curved: bool,
+    ) -> Result<wgpu::RenderPipeline, RenderError> {
+        let samples = samples.max(1);
+        let key = (double_sided, samples, curved);
+        if let Some(pipe) = self.depth.get(&key) {
+            return Ok(pipe.clone());
+        }
+        let module = self.module(device, true, curved)?;
+        let device = &crate::device::TrackedDevice::observe(device);
+        let one = [Some(LabVertex::layout())];
+        let two = [Some(LabVertex::layout()), Some(curvature_vertex_layout())];
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(match (double_sided, curved) {
+                (false, false) => "lab depth silhouette pom",
+                (true, false) => "lab depth silhouette pom (cull none)",
+                (false, true) => "lab depth silhouette pom curved",
+                (true, true) => "lab depth silhouette pom curved (cull none)",
+            }),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_main"),
+                buffers: if curved { &two[..] } else { &one[..] },
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_depth"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: if double_sided {
+                    None
+                } else {
+                    Some(wgpu::Face::Back)
+                },
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                mask: u64::MAX,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: crate::pipeline_cache::cache_for(device).as_deref(),
+        });
+        self.depth.insert(key, pipe.clone());
+        Ok(pipe)
+    }
+
+    /// Cached silhouette-POM forward colour pipeline (`fs_main` discards clipped silhouette pixels,
+    /// writes displaced `@builtin(frag_depth)`, and samples shadows at the displaced world point).
+    pub(super) fn color_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        key: PipelineKey,
+        curved: bool,
+    ) -> Result<wgpu::RenderPipeline, RenderError> {
+        let samples = key.samples.max(1);
+        let cache_key = (key.format, key.encode, key.double_sided, samples, curved);
+        if let Some(pipe) = self.color.get(&cache_key) {
+            return Ok(pipe.clone());
+        }
+        let module = self.module(device, key.encode, curved)?;
+        let device = &crate::device::TrackedDevice::observe(device);
+        let one = [Some(LabVertex::layout())];
+        let two = [Some(LabVertex::layout()), Some(curvature_vertex_layout())];
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(match (key.double_sided, curved) {
+                (false, false) => "lab forward silhouette pom",
+                (true, false) => "lab forward silhouette pom (cull none)",
+                (false, true) => "lab forward silhouette pom curved",
+                (true, true) => "lab forward silhouette pom curved (cull none)",
+            }),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_main"),
+                buffers: if curved { &two[..] } else { &one[..] },
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: key.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: if key.double_sided {
+                    None
+                } else {
+                    Some(wgpu::Face::Back)
+                },
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                mask: u64::MAX,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: crate::pipeline_cache::cache_for(device).as_deref(),
+        });
+        self.color.insert(cache_key, pipe.clone());
+        Ok(pipe)
+    }
+}
+
 /// Anisotropy clamp of the material sampler (trilinear + 8× anisotropic).
 pub(super) const MATERIAL_ANISOTROPY: u16 = crate::material_aniso_calibration::DEFAULT_MATERIAL_ANISOTROPY;
 
@@ -51,12 +257,13 @@ impl Pipes {
     /// The switches that change the forward bind group layouts' descriptors on one device: the
     /// view group's optional bindings 37 to 40, the texture-table group and the material
     /// constants' buffer type. Two `Pipes` of one device with equal answers built equal layouts.
-    fn layout_switches(&self) -> [bool; 6] {
+    fn layout_switches(&self) -> [bool; 7] {
         [
             self.many_light_binding,
             self.blue_noise_binding,
             self.forward_decals.is_some(),
             self.far_occluder_storage,
+            self.canopy_medium_binding,
             self.table_bgl.is_some(),
             self.material_ssbo,
         ]
@@ -99,13 +306,16 @@ pub(super) fn build_pipes(
     // One module draws both opaque and mask on the CPU path. The GPU opaque
     // pipeline is a separate compile without this def, so early-Z stays on.
     forward_defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-    let forward_mod = shader_module(
-        d,
-        "lab_forward",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        forward_defs,
-    )?;
+    let forward_mod_energy = crate::brdf_energy::frame_brdf_energy();
+    let forward_mod = crate::brdf_energy::compose_with_model(forward_mod_energy, || {
+        shader_module(
+            d,
+            "lab_forward",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            forward_defs,
+        )
+    })?;
     let shadow_mod = shader_module(
         d,
         "lab_shadow",
@@ -224,6 +434,19 @@ pub(super) fn build_pipes(
             wgpu::ShaderStages::FRAGMENT,
             true,
         ));
+    }
+    // The far-field canopy density clipmap (ADR-16450): desktop devices with binding headroom.
+    let canopy_medium_binding = crate::canopy_medium::forward_binding_supported(&d.limits());
+    if canopy_medium_binding {
+        view_entries.push(storage_uniform(
+            crate::canopy_medium::CANOPY_UNIFORM_BINDING,
+            wgpu::ShaderStages::FRAGMENT,
+        ));
+        view_entries.push(super::layouts::tex_3d_entry(
+            crate::canopy_medium::CANOPY_TV_BINDING,
+        ));
+        view_entries.push(tex_array_entry(crate::canopy_medium::CANOPY_COL_BINDING));
+        view_entries.push(samp_entry(crate::canopy_medium::CANOPY_SAMP_BINDING));
     }
     let view_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("lab view bgl"),
@@ -431,6 +654,7 @@ pub(super) fn build_pipes(
         .map_err(RenderError::Shader)?;
     Ok(Pipes {
         forward_mod,
+        forward_mod_energy,
         shadow_mod,
         view_bgl,
         many_light_binding,
@@ -438,6 +662,7 @@ pub(super) fn build_pipes(
         blue_noise_binding,
         forward_decals: forward_decal_binding.then(|| crate::forward_decals::ForwardDecalBindings::new(d)),
         far_occluder_storage,
+        canopy_medium_binding,
         cluster_bgl,
         object_bgl,
         mat_bgl,
@@ -455,6 +680,8 @@ pub(super) fn build_pipes(
         mask: mask_decals_gpu::MaskPipes::default(),
         lightmap: lightmap_forward::LightmapPipes::default(),
         film: thin_film_gpu::FilmPipes::default(),
+        weathering: weathering_gpu::WeatherPipes::default(),
+        detail_uv1: detail_uv1::DetailUv1Pipes::default(),
         subsurface: subsurface_gpu::SubsurfacePipes::default(),
         oit: oit_gpu::OitPipes::default(),
         shadow_layout,
@@ -471,6 +698,7 @@ pub(super) fn build_pipes(
         translucent,
         sets: HashMap::new(),
         lite: forward_lite_gpu::LiteCache::default(),
+        silhouette: SilhouettePipes::default(),
     })
 }
 
@@ -512,6 +740,7 @@ pub(super) fn build_pipeline_set_for(
         studio_off,
         restir_di,
         extras,
+        brdf,
     } = key;
     let d = &crate::device::TrackedDevice::observe(d);
     if restir_di {
@@ -626,22 +855,31 @@ pub(super) fn build_pipeline_set_for(
         ..Default::default()
     };
     crate::forward_variants::add_extras_defs(&mut defs, extras);
-    // `forward_mod` is the process's unkeyed module: the full one unless the process composes
-    // per-frame variants (ADR-10767).
+    // `forward_mod` is the module composed when the pipe cache was built. Reuse it only for the
+    // same model (ADR-15816); a later model compiles its own.
     let full_extras = extras == crate::ForwardExtras::ALL && !crate::forward_variants::per_frame();
-    let module = if encode && !sun_rt && !studio_off && full_extras {
+    let module = if crate::brdf_energy::reuse_composed_forward_module(
+        brdf,
+        pipes.forward_mod_energy,
+        encode,
+        sun_rt,
+        studio_off,
+        full_extras,
+    ) {
         pipes.forward_mod.clone()
     } else {
         // A linear-output variant of the same shader (sRGB targets encode in hardware), the
-        // ray-traced sun's (ADR-2035), the studio-off one (ADR-2308), or a per-frame variant
-        // (ADR-10767).
-        shader_module(
-            d,
-            "lab_forward_linear",
-            include_str!("../../shaders/lab_forward.wgsl"),
-            "lab_forward.wgsl",
-            defs,
-        )
+        // ray-traced sun's (ADR-2035), the studio-off one (ADR-2308), a per-frame variant
+        // (ADR-10767), or the other BRDF model (ADR-15816).
+        crate::brdf_energy::compose_with_model(brdf, || {
+            shader_module(
+                d,
+                "lab_forward_linear",
+                include_str!("../../shaders/lab_forward.wgsl"),
+                "lab_forward.wgsl",
+                defs,
+            )
+        })
         .expect("forward linear variant")
     };
     // The opaque colour pipeline is built now; the blend modes and the glass transmission
@@ -769,13 +1007,15 @@ pub(super) fn build_pipeline_set_for(
         crate::forward_variants::add_extras_defs(&mut defs, transmit_blocks);
         let (device, layout) = (wgpu::Device::clone(d), pipes.refract_layout.clone());
         crate::pipeline_warm::DeferredPipeline::new("lab transmit add (depth)", move || {
-            let module = shader_module(
-                &device,
-                "lab_forward_transmit_fit",
-                include_str!("../../shaders/lab_forward.wgsl"),
-                "lab_forward.wgsl",
-                defs.clone(),
-            )
+            let module = crate::brdf_energy::compose_with_model(brdf, || {
+                shader_module(
+                    &device,
+                    "lab_forward_transmit_fit",
+                    include_str!("../../shaders/lab_forward.wgsl"),
+                    "lab_forward.wgsl",
+                    defs.clone(),
+                )
+            })
             .expect("forward transmit-add variant");
             lab_color_pipeline_entry(
                 &device,
@@ -958,9 +1198,10 @@ fn manifest_key(key: PipelineKey) -> String {
         studio_off,
         restir_di,
         extras,
+        brdf,
     } = key;
     format!(
-        "format={format:?};encode={encode};double_sided={double_sided};samples={samples};sun_rt={sun_rt};studio_off={studio_off};restir_di={restir_di};extras={extras:?}"
+        "format={format:?};encode={encode};double_sided={double_sided};samples={samples};sun_rt={sun_rt};studio_off={studio_off};restir_di={restir_di};extras={extras:?};brdf={brdf:?}"
     )
 }
 
@@ -1135,13 +1376,15 @@ fn restir_color_pipeline(
     crate::forward_permutations::add_studio_off_def(&mut defs, key.studio_off);
     crate::forward_variants::add_extras_defs(&mut defs, key.extras);
     crate::forward_permutations::add_restir_di_def(&mut defs, true);
-    let module = shader_module(
-        d,
-        "lab_forward_restir_di",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        defs,
-    )
+    let module = crate::brdf_energy::compose_with_model(key.brdf, || {
+        shader_module(
+            d,
+            "lab_forward_restir_di",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )
+    })
     .expect("forward many-light variant");
     lab_color_pipeline(
         d,

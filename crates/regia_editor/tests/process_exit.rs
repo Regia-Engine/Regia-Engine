@@ -26,7 +26,13 @@ struct Scratch(std::path::PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        Self(unique_temp_dir(tag))
+        let root = unique_temp_dir(tag);
+        std::fs::write(
+            root.join("Regia.toml"),
+            "[project]\nname='Process exit'\n[agent]\nseat='drive'\n",
+        )
+        .expect("Drive fixture manifest");
+        Self(root)
     }
 
     /// What the editor wrote to stdout and stderr.
@@ -85,6 +91,9 @@ fn editor(display: &PrivateDisplay, scratch: &Path) -> Command {
         .env("XDG_CONFIG_HOME", scratch.join("config"))
         .env("XDG_DATA_HOME", scratch.join("data"))
         .env("VK_LOADER_DRIVERS_SELECT", "*lvp*")
+        // A card runner pins its own adapter, which the software driver never matches.
+        .env_remove("REGIA_GPU_UUID")
+        .env_remove("REGIA_GPU_STRICT")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_again));

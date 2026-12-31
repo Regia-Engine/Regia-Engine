@@ -313,9 +313,28 @@ pub fn activate(world: &mut World, id: Option<&str>) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Runs one drag step of the active tool's `handle`; returns whether the drag pushed an undo entry
-/// (on `End`).
+/// Runs one drag step of the active tool's `handle` as code of the tool's extension; returns whether
+/// the drag pushed an undo entry (on `End`).
 fn step(world: &mut World, tool: &ViewportToolDesc, handle: usize, phase: ToolPhase, position: Vec3) -> bool {
+    let owner = world
+        .get_resource::<ExtensionRegistry>()
+        .and_then(|registry| registry.owner_of(RegistrationKind::ViewportTool, &tool.id))
+        .map(str::to_owned);
+    match owner {
+        Some(owner) => super::origin::with_extension(world, &owner, |world| {
+            run_step(world, tool, handle, phase, position)
+        }),
+        None => run_step(world, tool, handle, phase, position),
+    }
+}
+
+fn run_step(
+    world: &mut World,
+    tool: &ViewportToolDesc,
+    handle: usize,
+    phase: ToolPhase,
+    position: Vec3,
+) -> bool {
     let mut state = world
         .get_resource_or_insert_with(ExtensionToolState::default)
         .clone();
@@ -539,20 +558,22 @@ pub fn draw_overlays(ui: &mut egui::Ui, world: &mut World, rect: egui::Rect, pan
         .map(|state| state.hidden_overlays.clone())
         .unwrap_or_default();
     let inner = rect.shrink(8.0);
-    for (_, overlay) in list {
+    for (owner, overlay) in list {
         if hidden.contains(&overlay.id) {
             continue;
         }
         let align = overlay.corner.align();
         let anchor = align.pos_in_rect(&inner);
         let draw = Arc::clone(&overlay.draw);
-        egui::Area::new(ui.id().with(("extension-overlay", overlay.id.as_str(), pane)))
-            .order(egui::Order::Middle)
+        let id = ui.id().with(("extension-overlay", overlay.id.as_str(), pane));
+        crate::viewport_overlays::pane_area(ui, crate::viewport_overlays::PaneStack::Extensions, id)
             .pivot(align)
             .fixed_pos(anchor)
             .constrain_to(rect)
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| draw(ui, world));
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    super::origin::with_extension(world, &owner, |world| draw(ui, world));
+                });
             });
     }
 }
@@ -755,14 +776,17 @@ fn extension_tools(world: &mut World, params: &Value) -> Result<Value, RpcError>
         out["undo_entry"] = json!(pushed);
     }
     if let Some(id) = params.get("overlay_text").and_then(Value::as_str) {
-        let Some((_, overlay)) = overlays(world).into_iter().find(|(_, o)| o.id == id) else {
+        let Some((owner, overlay)) = overlays(world).into_iter().find(|(_, o)| o.id == id) else {
             return Err(refused(
                 protocol::NOT_FOUND,
                 "extension_overlay_not_found",
                 format!("no extension overlay `{id}`"),
             ));
         };
-        out["text"] = json!(super::actions::offscreen_text(world, &overlay.draw));
+        let text = super::origin::with_extension(world, &owner, |world| {
+            super::actions::offscreen_text(world, &overlay.draw)
+        });
+        out["text"] = json!(text);
     }
     Ok(out)
 }

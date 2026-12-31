@@ -241,6 +241,7 @@ mod tests {
             read_only: false,
             no_shared_cache: true,
             ids,
+            profile: None,
             texture_tier: Vec::new(),
             action: None,
         }

@@ -136,7 +136,7 @@ fn manifest_write(dir: &Path, manifest: &AssetPackageManifest) -> Result<(), Rpc
 
 fn meta_read(root: &Path, rel: &str) -> Result<Option<MetaSidecar>, RpcError> {
     let path = no_links(root, &meta_path_for(Path::new(rel)))?;
-    match std::fs::read(path) {
+    match regia_agent::confined_fs::read(path) {
         Ok(bytes) => MetaSidecar::from_ron(&bytes).map(Some).map_err(io),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io(e)),
@@ -188,7 +188,7 @@ fn list(dir: &Path) -> Result<Value, RpcError> {
 }
 
 fn gltf_dependencies(root: &Path, rel: &str) -> Result<Vec<String>, RpcError> {
-    let bytes = std::fs::read(no_links(root, Path::new(rel))?).map_err(io)?;
+    let bytes = regia_agent::confined_fs::read(no_links(root, Path::new(rel))?).map_err(io)?;
     let gltf = regia_asset_pipeline::parse_gltf_checked(&bytes).map_err(|e| error("library_package", e))?;
     let buffers = gltf.buffers().filter_map(|buffer| match buffer.source() {
         gltf::buffer::Source::Uri(uri) => Some(uri),
@@ -269,7 +269,7 @@ fn add(root: &Path, dir: &Path, path: &str) -> Result<Value, RpcError> {
     let known: BTreeSet<_> = index.deps.keys().cloned().collect();
     for (rel, deps) in &mut index.deps {
         if rel.ends_with(".ron") {
-            let text = match std::fs::read_to_string(no_links(root, Path::new(rel))?) {
+            let text = match regia_agent::confined_fs::read_to_string(no_links(root, Path::new(rel))?) {
                 Ok(text) => text,
                 Err(e) => {
                     source_errors.insert(rel.clone(), io(e));
@@ -320,7 +320,7 @@ fn add(root: &Path, dir: &Path, path: &str) -> Result<Value, RpcError> {
     report.manifest.roots = vec![path.to_string()];
     manifest_write(&stage.0, &report.manifest)?;
     let entry = AssetId::new_random().to_string();
-    std::fs::rename(&stage.0, dir.join(&entry)).map_err(io)?;
+    regia_agent::confined_fs::rename(&stage.0, dir.join(&entry)).map_err(io)?;
     Ok(json!({"entry": entry, "roots": report.manifest.roots, "assets": report.manifest.assets.len()}))
 }
 
@@ -514,7 +514,8 @@ fn use_entry(root: &Path, dir: &Path, entry: &str) -> Result<Value, RpcError> {
     let prefix = format!("assets/library/{}", AssetId::new_random());
     let mut seen_ids = BTreeSet::new();
     for asset in &manifest.assets {
-        let bytes = std::fs::read(no_links(&package, Path::new(&asset.path))?).map_err(io)?;
+        let bytes =
+            regia_agent::confined_fs::read(no_links(&package, Path::new(&asset.path))?).map_err(io)?;
         if bytes.len() as u64 != asset.bytes
             || package_hash(&bytes) != asset.hash
             || paths.contains_key(&asset.path)
@@ -565,7 +566,8 @@ fn use_entry(root: &Path, dir: &Path, entry: &str) -> Result<Value, RpcError> {
     let stage = Stage::new(dir)?;
     for asset in &mut manifest.assets {
         let old_path = asset.path.clone();
-        let mut bytes = std::fs::read(no_links(&package, Path::new(&old_path))?).map_err(io)?;
+        let mut bytes =
+            regia_agent::confined_fs::read(no_links(&package, Path::new(&old_path))?).map_err(io)?;
         if bytes.len() as u64 != asset.bytes || package_hash(&bytes) != asset.hash {
             return Err(error(
                 "library_package",

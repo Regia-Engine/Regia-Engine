@@ -4,17 +4,20 @@
 //!
 //! [`SeasonState`] is a resource holding the time of year as a fraction of the year. Four anchors
 //! sit on it: spring `0.0`, summer `0.25`, autumn `0.5`, winter `0.75`; the year wraps. For each
-//! [`FoliageKind`] a [`SeasonLook`] is interpolated between the anchors: a colour tint (multiplies
-//! the material's base colour, so a green leaf turns yellow or orange), a leaf density (`1` full
-//! crown, `0` bare) and the fraction of the leaves that have fallen.
+//! [`FoliageKind`] a [`SeasonLook`] is interpolated between the anchors: a colour tint, a leaf
+//! density (`1` full crown, `0` bare) and the fraction of the leaves that have fallen. A key
+//! that also stores a reference colour applies a rank-one map that keeps Rec. 709 luminance
+//! (ADR-16411). A key without one still multiplies the base colour by the tint.
 //!
-//! The renderer is not changed: [`SeasonalFoliage`] marks a mesh entity whose material the season
-//! drives. The system keeps the entity's original material, and on a season change writes a
-//! tinted copy into its [`MeshRenderer`] (shared between entities with the same original, so a
-//! forest of one tree material allocates one copy per season change). Leaf density moves the
-//! alpha of an alpha-masked material: the cards shrink as the density falls and vanish at zero,
-//! in the main pass and, with alpha-tested shadows on, in the shadows. Opaque materials (trunks
-//! and branches) only take the tint; blended materials fade.
+//! [`SeasonalFoliage`] marks a mesh entity whose material the season drives. The system keeps the
+//! entity's original material, and on a season change writes a copy into its [`MeshRenderer`]
+//! (shared between entities with the same original, so a forest of one tree material allocates
+//! one copy per season change). A flat material bakes the map into `base_color`. A material that
+//! already has a colour texture keeps that factor and carries the map for the foliage shader,
+//! which runs it on the sampled colour. Leaf density moves the alpha of an alpha-masked
+//! material: the cards shrink as the density falls and vanish at zero, in the main pass and,
+//! with alpha-tested shadows on, in the shadows. Opaque materials (trunks and branches) only
+//! take the colour change; blended materials fade.
 //!
 //! Hosts that scatter instances themselves use [`leaf_present`]: a hash of the instance against
 //! the density, so which instances drop out is the same in every run and the set shrinks
@@ -87,30 +90,74 @@ impl FoliageKind {
             ],
         }
     }
+
+    /// Reference `s` and the four authored target hues (spring, summer, autumn, winter).
+    /// Summer's target is `s`, so that anchor is an identity map. Brightness is 1.
+    fn anchor_remaps(self) -> [Option<regia_render::SeasonRemap>; 4] {
+        let (reference, targets): ([f32; 3], [[f32; 3]; 4]) = match self {
+            Self::Broadleaf => (
+                regia_render::BROADLEAF_REFERENCE,
+                [
+                    [0.22, 0.30, 0.08],
+                    regia_render::BROADLEAF_REFERENCE,
+                    regia_render::BROADLEAF_AUTUMN,
+                    [0.40, 0.24, 0.08],
+                ],
+            ),
+            Self::Evergreen => (
+                [0.07, 0.14, 0.06],
+                [
+                    [0.09, 0.16, 0.06],
+                    [0.07, 0.14, 0.06],
+                    [0.08, 0.13, 0.05],
+                    [0.06, 0.13, 0.08],
+                ],
+            ),
+            Self::Grass => (
+                [0.14, 0.24, 0.07],
+                [
+                    [0.18, 0.30, 0.08],
+                    [0.14, 0.24, 0.07],
+                    [0.55, 0.36, 0.08],
+                    [0.46, 0.40, 0.22],
+                ],
+            ),
+        };
+        targets.map(|target| regia_render::SeasonRemap::prepare(reference, target, 1.0))
+    }
 }
 
 /// What the season does to one kind of foliage.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeasonLook {
-    /// Multiplies the base colour (linear RGB).
+    /// Multiply tint (linear RGB). Used when [`Self::remap`] is absent. Still stored when a
+    /// remap is present, so a reader can see the old key.
     pub tint: [f32; 3],
     /// Leaf density `0..=1`: `1` a full crown, `0` bare.
     pub density: f32,
     /// Fraction of the leaves fallen: `1 - density`.
     pub leaf_fall: f32,
+    /// Rank-one colour map (ADR-16411). `None` keeps the per-channel multiply. An identity
+    /// map (summer) changes no colour.
+    pub remap: Option<regia_render::SeasonRemap>,
 }
 
 impl SeasonLook {
-    /// Summer: no tint, full density.
+    /// Summer: no tint, full density, no map.
     pub const NEUTRAL: Self = Self {
         tint: [1.0, 1.0, 1.0],
         density: 1.0,
         leaf_fall: 0.0,
+        remap: None,
     };
 
-    /// Whether the look changes nothing.
+    /// Whether the look changes nothing: white tint, full density, no fallen leaves, and no
+    /// active map. An identity remap counts as nothing.
     pub fn is_neutral(&self) -> bool {
-        *self == Self::NEUTRAL
+        self.tint == [1.0, 1.0, 1.0]
+            && self.density == 1.0
+            && self.leaf_fall == 0.0
+            && self.remap.is_none_or(regia_render::SeasonRemap::is_identity)
     }
 
     /// The look of `kind` at `year_fraction` (wraps; NaN reads as summer).
@@ -132,23 +179,46 @@ impl SeasonLook {
             a[2] + (b[2] - a[2]) * f,
         ];
         let density = (da + (db - da) * f).clamp(0.0, 1.0);
+        let anchors = kind.anchor_remaps();
+        // A missing reference on either side stays on the multiply path for the whole blend.
+        let remap = match (anchors[i], anchors[(i + 1) % 4]) {
+            (Some(from), Some(to)) => Some(from.lerp(to, f)),
+            _ => None,
+        };
         Self {
             tint,
             density,
             leaf_fall: 1.0 - density,
+            remap,
         }
     }
 
-    /// `material` with this look applied: the base colour tinted; an alpha-masked material's
-    /// alpha scaled so its cards shrink with the density and vanish at zero; a blended one faded.
-    /// Opaque materials only take the tint. A neutral look returns the material unchanged.
+    /// `material` with this look applied. An active map bakes into `base_color` when the
+    /// material has no colour texture, and is stored on the material when it does, so the
+    /// shader can map the sampled colour. Without a map the base colour is multiplied by
+    /// [`Self::tint`]. An alpha-masked material's alpha is scaled so its cards shrink with
+    /// the density and vanish at zero; a blended one fades. Opaque materials only take the
+    /// colour change. A neutral look returns the material unchanged.
     pub fn apply(&self, material: &CpuMaterial) -> CpuMaterial {
         let mut out = material.clone();
         if self.is_neutral() {
             return out;
         }
-        for (c, t) in out.base_color[..3].iter_mut().zip(self.tint) {
-            *c *= t;
+        if let Some(remap) = self.remap.filter(|remap| remap.is_active()) {
+            // The map is the new per-frame colour work (ADR-16411).
+            let _span = tracing::info_span!("season_remap").entered();
+            if carries_base_color_texture(&out) {
+                out.season_remap = Some(remap);
+            } else {
+                let mapped = remap.map_color([out.base_color[0], out.base_color[1], out.base_color[2]]);
+                out.base_color[0] = mapped[0];
+                out.base_color[1] = mapped[1];
+                out.base_color[2] = mapped[2];
+            }
+        } else {
+            for (c, t) in out.base_color[..3].iter_mut().zip(self.tint) {
+                *c *= t;
+            }
         }
         match out.alpha_mode {
             ALPHA_MASK => {
@@ -167,6 +237,18 @@ impl SeasonLook {
         }
         out
     }
+}
+
+/// Whether the shader, not `base_color`, supplies the leaf colour. The map has to run on the
+/// sampled product, so a textured material carries it instead of baking the factor.
+fn carries_base_color_texture(material: &CpuMaterial) -> bool {
+    material.albedo.is_some()
+        || material.images.albedo.is_some()
+        || material
+            .compressed
+            .as_ref()
+            .is_some_and(|maps| maps.albedo.is_some())
+        || material.surface_graph.is_some()
 }
 
 /// Whether the instance with hash `instance_hash` still has its leaves at `density`. The
@@ -291,6 +373,7 @@ impl SeasonalFoliage {
 fn apply_season(
     time: Res<Time>,
     state: Option<ResMut<SeasonState>>,
+    grass: Option<Res<regia_terrain::TerrainGrassHandle>>,
     mut meshes: Query<(&mut MeshRenderer, &mut SeasonalFoliage)>,
 ) {
     let Some(mut state) = state else {
@@ -299,6 +382,10 @@ fn apply_season(
     if state.rate_per_s != 0.0 {
         let dt = time.delta_secs();
         state.advance(dt);
+    }
+    if let Some(grass) = grass.as_deref() {
+        let look = state.look(FoliageKind::Grass);
+        grass.set_season_remap(look.remap.filter(|remap| remap.is_active()));
     }
     let mut shared: HashMap<(usize, FoliageKind), Arc<CpuMaterial>> = HashMap::new();
     for (mut mesh, mut seasonal) in &mut meshes {
@@ -507,5 +594,32 @@ mod tests {
             &app.world().get::<MeshRenderer>(a).expect("a").material,
             &material
         ));
+    }
+
+    #[test]
+    fn an_untextured_autumn_leaf_keeps_luminance_and_a_textured_one_carries_the_map() {
+        let leaf = leaf_material();
+        let autumn = SeasonLook::at(FoliageKind::Broadleaf, 0.5);
+        let baked = autumn.apply(&leaf);
+        let rgb = [baked.base_color[0], baked.base_color[1], baked.base_color[2]];
+        let y_in =
+            regia_render::rec709_luminance([leaf.base_color[0], leaf.base_color[1], leaf.base_color[2]]);
+        let y_out = regia_render::rec709_luminance(rgb);
+        assert!(
+            (y_out - y_in).abs() < regia_render::LUMINANCE_ABS_ERROR,
+            "{y_out} vs {y_in}"
+        );
+        assert!(rgb[0] / rgb[1] > 2.0, "autumn leaf is orange, {rgb:?}");
+        assert!(baked.season_remap.is_none());
+        let mut textured = leaf_material();
+        textured.albedo = Some(regia_render::LabTexture {
+            width: 1,
+            height: 1,
+            rgba: vec![10, 40, 10, 255],
+        });
+        let carried = autumn.apply(&textured);
+        assert_eq!(carried.base_color[..3], textured.base_color[..3]);
+        assert!(carried.season_remap.is_some_and(|remap| remap.is_active()));
+        assert!(carried.base_color[3] < 1.0);
     }
 }

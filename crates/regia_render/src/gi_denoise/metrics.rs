@@ -148,6 +148,48 @@ pub fn temporal_flicker(
     ratio(sum_d, sum_l, count)
 }
 
+/// One frame pair's flicker measured against the reference's own change:
+/// `mean(|Δout − Δref|) / mean(ref_t)`, where `Δout` and `Δref` are the luminance steps of the
+/// output and the ground truth between this frame and the last. A change the reference also made
+/// (real motion, a real light change) appears in both steps and cancels, so only output change the
+/// truth did not have — flicker and noise — remains. 0 means the output follows the truth exactly
+/// frame to frame. Unlike [`temporal_flicker`], the difference is taken in place, not through the
+/// motion vectors: what is scored is the output's stability *relative to the truth it is meant to
+/// reproduce*.
+#[must_use]
+pub fn reference_differenced_flicker(
+    previous_out: &[[f32; 3]],
+    current_out: &[[f32; 3]],
+    previous_ref: &[[f32; 3]],
+    current_ref: &[[f32; 3]],
+    mask: &[bool],
+) -> Option<f32> {
+    let n = current_out.len();
+    if previous_out.len() != n || previous_ref.len() != n || current_ref.len() != n || mask.len() != n {
+        return None;
+    }
+    let mut sum_d = 0.0f64;
+    let mut sum_ref = 0.0f64;
+    let mut count = 0usize;
+    for ((((po, co), pr), cr), m) in previous_out
+        .iter()
+        .zip(current_out)
+        .zip(previous_ref)
+        .zip(current_ref)
+        .zip(mask)
+    {
+        if !*m {
+            continue;
+        }
+        let d_out = f64::from(luminance(*co)) - f64::from(luminance(*po));
+        let d_ref = f64::from(luminance(*cr)) - f64::from(luminance(*pr));
+        sum_d += (d_out - d_ref).abs();
+        sum_ref += f64::from(luminance(*cr));
+        count += 1;
+    }
+    ratio(sum_d, sum_ref, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +260,27 @@ mod tests {
         let f = temporal_flicker(&previous, &current, &still, &mask, 4).expect("flicker");
         // |1-0| + |2-1| + |3-2| + |7-3| = 7 over 1 + 2 + 3 + 7 = 13.
         assert!((f - 7.0 / 13.0).abs() < 1e-6, "{f}");
+    }
+
+    #[test]
+    fn reference_differenced_flicker_cancels_shared_change() {
+        // The output and the reference step together (real motion): the difference is 0.
+        let mask = vec![true; 4];
+        let prev = vec![[1.0; 3]; 4];
+        let cur = vec![[2.0; 3]; 4];
+        assert_eq!(
+            reference_differenced_flicker(&prev, &cur, &prev, &cur, &mask),
+            Some(0.0)
+        );
+        // The output steps but the reference is steady: the whole step is flicker. Luminance of
+        // [1;3] is 1, of [2;3] is 2: |2 - 1| / 2 = 0.5.
+        let still_ref = vec![[2.0; 3]; 4];
+        let f = reference_differenced_flicker(&prev, &cur, &still_ref, &still_ref, &mask).expect("flicker");
+        assert!((f - 0.5).abs() < 1e-6, "{f}");
+        // Lengths must agree.
+        assert_eq!(
+            reference_differenced_flicker(&prev, &cur[..3], &prev, &cur, &mask),
+            None
+        );
     }
 }

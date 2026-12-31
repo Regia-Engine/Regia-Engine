@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `cargo xtask preflight`: the merge gate's cheap checks, in the gate's order, stopping at the first
-//! failure with a short summary (`docs/04-conventions.md` § 11).
+//! `cargo xtask preflight` stops at the first failure with a short summary
+//! (`docs/04-conventions.md` § 11). A package selection checks SPDX, format hashes and the ADR
+//! index just after book fences. Workspace runs keep the gate order below.
 //!
 //! The steps: the gate's conflict-marker refusal, `cargo fmt --all --check`, the book's fast fence
 //! pre-check, `cargo clippy ... -D warnings`, `cargo doc --no-deps` with `RUSTDOCFLAGS=-D warnings`,
@@ -9,7 +10,9 @@
 //! are current, ADR-11269), `llms-txt --check` and `onboarding-lint` (ADR-10135, ADR-10230), `check-shaders`, `check-unwraps`, `det-scan` (the lockstep scan, ADR-8013),
 //! `check-layers`, `check-server-build`, `check-net-core` (the ECS-free regia_net core, ADR-8501), `check-packaging`), `check-kinds` (the kind lint over the samples, spec 101), `api-snapshot`,
 //! `doc-examples` (the compiled doc examples of the stable crates),
-//! `agent-snapshot` (the agent protocol surface ratchet, ADR-3335), the
+//! `agent-snapshot` (the agent protocol surface ratchet, ADR-3335), `check-process-starts` and `check-supply`
+//! (how shipped code starts programs; CI downloads and installer scripts, ADR-16852), `check-mpl` (no copied
+//! third-party MPL-2.0 source, ADR-16920), the
 //! feature matrix (`check-features`: clippy over every optional
 //! Cargo feature set the default build never compiles, ADR-2322) and `cargo test --no-run`. `--changed` limits the cargo steps to the crates a branch touched (plus the
 //! workspace crates that depend on them, so a broken caller is still found, and the crates that
@@ -200,7 +203,8 @@ impl Step {
     }
 }
 
-/// The steps for `scope`, in gate order. `build` adds the final test build; `features` adds the
+/// The steps for `scope`. Package runs check repository inputs before compiling (ADR-17339).
+/// `build` adds the final test build; `features` adds the
 /// feature matrix (`check-features`, limited to the scope's crates when the scope is a crate list).
 /// `base` is forwarded to the snapshot ratchets so an integration branch diffs fragments against
 /// the same merge-base `--changed` uses.
@@ -220,6 +224,7 @@ pub fn plan(scope: &Scope, build: bool, features: bool, base: &str) -> Vec<Step>
     fmt.fix = Some("cargo fmt --all");
     steps.push(fmt);
     steps.push(Step::xtask("book fences", &["book-check", "--fences"]));
+    let mut before_compile = steps.len();
     if pkgs.is_some() {
         steps.push(Step::cargo(
             "clippy",
@@ -306,7 +311,16 @@ pub fn plan(scope: &Scope, build: bool, features: bool, base: &str) -> Vec<Step>
             // book/reference/*.md and docs/manual/manual.html are generated.
             step.fix = Some("cargo xtask manual (the lead regenerates it on the integration branch)");
         }
-        steps.push(step);
+        // These checks read files and use the running binary. A stale index can otherwise
+        // cost a full package build plus the book examples before it is reported.
+        if matches!(scope, Scope::Packages(names) if !names.is_empty())
+            && matches!(name, "spdx" | "check-formats" | "adr-index")
+        {
+            steps.insert(before_compile, step);
+            before_compile += 1;
+        } else {
+            steps.push(step);
+        }
     }
     // The agent-surface ratchet: forward `--base` so the fragment diff uses the same merge-base
     // as `--changed` (on an integration branch the merge-base with `main` is old, and fragments
@@ -334,6 +348,24 @@ pub fn plan(scope: &Scope, build: bool, features: bool, base: &str) -> Vec<Step>
         "write \"a partner game\", \"partner request R<n>\", \"partner report\" or the fixture id `partner-game`; rename the file",
     );
     steps.push(partner_names);
+    // Programs start by full path and through no script host (ADR-16852): a scan of the shipped sources, seconds.
+    let mut process_starts = Step::xtask("process-starts", &["check-process-starts"]);
+    process_starts.fix = Some(
+        "start it with `regia_core::program::command` or `system_program`, or add a row with a reason to docs/ci/process-starts.toml",
+    );
+    steps.push(process_starts);
+    // CI downloads have a digest and installers carry no script actions (ADR-16852): seconds.
+    let mut supply = Step::xtask("supply", &["check-supply"]);
+    supply.fix = Some(
+        "compare the download with its SHA-256 in the same step, or add a row with a reason to docs/ci/supply.toml",
+    );
+    steps.push(supply);
+    // Third-party MPL-2.0 code stays an unmodified dependency (ADR-16920): a scan of the tree, seconds.
+    let mut mpl = Step::xtask("mpl", &["check-mpl"]);
+    mpl.fix = Some(
+        "remove the copied source and use the registry crate, or add the new crate's row to docs/03 § 4f",
+    );
+    steps.push(mpl);
     if features {
         match scope {
             Scope::Workspace => steps.push(Step::xtask("features", &["check-features"])),
@@ -1425,6 +1457,46 @@ mod tests {
     }
 
     #[test]
+    fn scoped_preflight_rejects_stale_inputs_before_compiling() {
+        let steps = plan(&Scope::Packages(vec!["demo".into()]), true, true, "main");
+        for bad in ["spdx", "check-formats", "adr-index"] {
+            let (records, failed) = execute(&steps, false, |step| (step.name != bad, String::new()));
+            assert_eq!(failed.len(), 1);
+            assert_eq!(records[failed[0]].name, bad);
+            for name in ["clippy", "rustdoc", "book-check", "features", "test build"] {
+                let row = records.iter().find(|row| row.name == name).expect("planned step");
+                assert_eq!(row.outcome, Outcome::NotRun, "{name} ran before {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_keep_going_runs_every_global_check_once_with_the_same_arguments() {
+        let steps = plan(&Scope::Packages(vec!["demo".into()]), true, true, "topic");
+        let (records, failed) = execute(&steps, true, |step| (step.name != "spdx", String::new()));
+        assert_eq!(failed.len(), 1);
+        assert!(records.iter().all(|row| row.outcome != Outcome::NotRun));
+        let global_checks = |steps: &[Step]| {
+            let mut checks: Vec<_> = steps
+                .iter()
+                .filter(|step| {
+                    !matches!(
+                        step.name.as_str(),
+                        "clippy" | "rustdoc" | "features" | "test build"
+                    )
+                })
+                .map(|step| (step.display(), step.fix))
+                .collect();
+            checks.sort_unstable();
+            checks
+        };
+        assert_eq!(
+            global_checks(&steps),
+            global_checks(&plan(&Scope::Workspace, true, true, "topic"))
+        );
+    }
+
+    #[test]
     fn the_plan_runs_in_gate_order() {
         let steps = plan(&Scope::Workspace, true, true, "main");
         let names: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
@@ -1461,6 +1533,9 @@ mod tests {
                 "agent-snapshot",
                 "comment-lint",
                 "partner-names",
+                "process-starts",
+                "supply",
+                "mpl",
                 "features",
                 "test build",
                 "perf budget counts"
@@ -1516,10 +1591,13 @@ mod tests {
         assert_eq!(steps[27].fix, Some("cargo xtask agent-snapshot --update"));
         assert_eq!(steps[28].display(), "cargo xtask comment-lint --check");
         assert_eq!(steps[29].display(), "cargo xtask check-partner-names");
-        assert_eq!(steps[30].display(), "cargo xtask check-features");
-        assert_eq!(steps[31].display(), "cargo test --workspace --no-run");
+        assert_eq!(steps[30].display(), "cargo xtask check-process-starts");
+        assert_eq!(steps[31].display(), "cargo xtask check-supply");
+        assert_eq!(steps[32].display(), "cargo xtask check-mpl");
+        assert_eq!(steps[33].display(), "cargo xtask check-features");
+        assert_eq!(steps[34].display(), "cargo test --workspace --no-run");
         assert_eq!(
-            steps[32].display(),
+            steps[35].display(),
             "cargo xtask perf-budgets --counts-only --enforce"
         );
     }
@@ -1549,14 +1627,14 @@ mod tests {
     #[test]
     fn no_build_drops_only_the_test_build() {
         let steps = plan(&Scope::Workspace, false, true, "main");
-        assert_eq!(steps.len(), 32);
+        assert_eq!(steps.len(), 35);
         assert!(steps.iter().all(|s| s.name != "test build"));
     }
 
     #[test]
     fn no_features_drops_only_the_feature_matrix() {
         let steps = plan(&Scope::Workspace, true, false, "main");
-        assert_eq!(steps.len(), 32);
+        assert_eq!(steps.len(), 35);
         assert!(steps.iter().all(|s| s.name != "features"));
         assert_eq!(steps.last().map(|s| s.name.as_str()), Some("perf budget counts"));
     }
@@ -1587,9 +1665,16 @@ mod tests {
     #[test]
     fn a_package_scope_selects_with_dash_p_and_an_empty_scope_skips_cargo_builds() {
         let steps = plan(&Scope::Packages(vec!["a".into(), "b".into()]), true, true, "main");
+        assert_eq!(steps[3].display(), "cargo xtask spdx --check");
+        assert_eq!(steps[4].display(), "cargo xtask check-formats");
+        assert_eq!(steps[5].display(), "cargo xtask adr-index --check");
         assert_eq!(
-            steps[3].display(),
+            steps[6].display(),
             "cargo clippy -p a -p b --all-targets -- -D warnings"
+        );
+        assert_eq!(
+            steps[7].display(),
+            "RUSTDOCFLAGS=\"-D warnings\" cargo doc -p a -p b --no-deps"
         );
         assert_eq!(
             steps.get(steps.len() - 2).map(Step::display).as_deref(),
@@ -1980,12 +2065,9 @@ mod tests {
             no_build: true,
             ..args()
         };
-        let root = Path::new("/work/.claude/worktrees/lane-x");
+        let root = Path::new("/work/trees/lane-x");
         let command = wrapper_command_with(&script, root, &args).expect("script exists");
-        assert!(
-            command.starts_with("cd /work/.claude/worktrees/lane-x && "),
-            "{command}"
-        );
+        assert!(command.starts_with("cd /work/trees/lane-x && "), "{command}");
         assert!(
             command.ends_with("-- cargo xtask preflight --changed --no-build"),
             "{command}"

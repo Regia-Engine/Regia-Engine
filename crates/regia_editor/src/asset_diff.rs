@@ -1711,7 +1711,7 @@ pub fn valid_revision(rev: &str) -> bool {
 
 impl Git {
     fn command(&self, root: &Path) -> Command {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = regia_core::program::command_at(&self.program);
         cmd.arg("-C").arg(root);
         for var in [
             "GIT_DIR",
@@ -1932,11 +1932,11 @@ fn read_side(
 ) -> Result<SideText, DiffError> {
     let Some(rev) = rev else {
         let file = root.join(rel);
-        let text = std::fs::read_to_string(&file)
+        let text = regia_agent::confined_fs::read_to_string(&file)
             .map_err(|e| DiffError::new("read_failed", format!("cannot read {rel}: {e}")))?;
         let layout = kind
             .has_layout_sidecar()
-            .then(|| std::fs::read_to_string(root.join(layout_sidecar(rel))).ok())
+            .then(|| regia_agent::confined_fs::read_to_string(root.join(layout_sidecar(rel))).ok())
             .flatten();
         return Ok(SideText {
             side: DiffSide {

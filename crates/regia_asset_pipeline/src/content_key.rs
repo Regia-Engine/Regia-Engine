@@ -17,6 +17,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use regia_asset::pak_seal::ContentKey;
+use regia_core::user_config::UserConfigError;
 use zeroize::Zeroizing;
 
 /// The environment variable holding the key as 64 hex digits.
@@ -128,6 +129,9 @@ pub enum ContentKeyError {
         /// The key file.
         path: PathBuf,
     },
+    /// Neither variable holds a key, and there is no per-user settings directory to look in or write to.
+    #[error("{}: {}", .0.code(), .0)]
+    ConfigDir(#[from] UserConfigError),
 }
 
 impl ContentKeyError {
@@ -140,6 +144,7 @@ impl ContentKeyError {
             Self::InProject { .. } => "content_encryption_key_in_project",
             Self::Unreadable { .. } => "content_encryption_key_unreadable",
             Self::Exists { .. } => "content_encryption_key_exists",
+            Self::ConfigDir(error) => error.code(),
         }
     }
 }
@@ -166,16 +171,16 @@ pub fn user_key_path(config_dir: &Path, project_id: &str) -> PathBuf {
 }
 
 /// Resolves the project's content key from the process environment and the per-user
-/// configuration directory (`regia_core::user_config::user_config_dir`).
+/// configuration directory (`regia_core::user_config::resolve_user_config_dir`).
 ///
 /// # Errors
 ///
-/// [`ContentKeyError`]: no key, a malformed key, a key file inside `project_dir`, or an
-/// unreadable key file.
+/// [`ContentKeyError`]: no key, a malformed key, a key file inside `project_dir`, an unreadable key
+/// file, or no per-user directory when neither variable holds a key.
 pub fn resolve_content_key(project_dir: &Path, project_id: &str) -> Result<ResolvedKey, ContentKeyError> {
-    resolve_content_key_with(
+    resolve_content_key_in(
         |name| regia_core::brand::env_var_os(name),
-        &regia_core::user_config::user_config_dir(),
+        regia_core::user_config::resolve_user_config_dir(),
         project_dir,
         project_id,
     )
@@ -189,6 +194,21 @@ pub fn resolve_content_key(project_dir: &Path, project_id: &str) -> Result<Resol
 pub fn resolve_content_key_with(
     env: impl Fn(&str) -> Option<OsString>,
     config_dir: &Path,
+    project_dir: &Path,
+    project_id: &str,
+) -> Result<ResolvedKey, ContentKeyError> {
+    resolve_content_key_in(env, Ok(config_dir.to_path_buf()), project_dir, project_id)
+}
+
+/// [`resolve_content_key_with`] over a directory that may have failed to resolve: the variables still
+/// name a key then, and its error is the answer only when they do not.
+///
+/// # Errors
+///
+/// As [`resolve_content_key`].
+pub fn resolve_content_key_in(
+    env: impl Fn(&str) -> Option<OsString>,
+    config_dir: Result<PathBuf, UserConfigError>,
     project_dir: &Path,
     project_id: &str,
 ) -> Result<ResolvedKey, ContentKeyError> {
@@ -215,7 +235,7 @@ pub fn resolve_content_key_with(
             source: KeySource::EnvFile(path),
         });
     }
-    let path = user_key_path(config_dir, project_id);
+    let path = user_key_path(&config_dir?, project_id);
     if !path.exists() {
         return Err(ContentKeyError::NoKey { user_file: path });
     }
@@ -235,12 +255,12 @@ pub fn resolve_content_key_with(
 /// [`ContentKeyError::BadKey`].
 pub fn read_key_file(path: &Path, project_dir: &Path) -> Result<ContentKey, ContentKeyError> {
     refuse_inside_project(path, project_dir)?;
-    let text = Zeroizing::new(
-        std::fs::read_to_string(path).map_err(|e| ContentKeyError::Unreadable {
+    let text = Zeroizing::new(regia_core::regular_file::read_to_string(path).map_err(|e| {
+        ContentKeyError::Unreadable {
             path: path.to_path_buf(),
             reason: e.to_string(),
-        })?,
-    );
+        }
+    })?);
     let mut lines = text
         .lines()
         .map(str::trim)

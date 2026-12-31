@@ -19,20 +19,22 @@ pub const WINDOWS_BUILD_SCRIPT: &str = include_str!("../templates/windows_build.
 
 /// FNV-1a 64 hashes (LF line ends) of every earlier text of [`WINDOWS_BUILD_SCRIPT`], oldest
 /// first: three texts from before ADR-5181 (no main-thread stack size), the text before the
-/// error-handling fixes, and the text before the MIT-0 SPDX first line (ADR-10225).
-const EARLIER_WINDOWS_BUILD_SCRIPTS: [u64; 5] = [
+/// error-handling fixes, the text before the MIT-0 SPDX first line (ADR-10225), and the text that
+/// only warned about a configured icon it could not use.
+const EARLIER_WINDOWS_BUILD_SCRIPTS: [u64; 6] = [
     0x0968_79f7_f602_ff9b,
     0xa8a8_2ea1_d5de_0b1d,
     0x3010_1d09_5091_0090,
     0xa69b_2761_f6db_aa89,
     0x2d9c_50c1_2d81_840b,
+    0xf398_420b_d9ce_cf2f,
 ];
 
-/// FNV-1a 64 hash (LF line ends) of the current [`WINDOWS_BUILD_SCRIPT`] (ADR-10225), pinned by
+/// FNV-1a 64 hash (LF line ends) of the current [`WINDOWS_BUILD_SCRIPT`], pinned by
 /// a test: when the script changes, move this value into `EARLIER_WINDOWS_BUILD_SCRIPTS` (so
 /// projects made from today's text still plan `update`) and set it to the new text's hash.
 #[cfg(test)]
-const CURRENT_HASH: u64 = 0xf398_420b_d9ce_cf2f;
+const CURRENT_HASH: u64 = 0x2d64_f2de_df26_6c25;
 
 /// Whether `text` (CRLF or LF line ends) is an unchanged copy of an earlier engine release's
 /// [`WINDOWS_BUILD_SCRIPT`]: `regia upgrade-project` replaces such a copy with the current one
@@ -89,6 +91,7 @@ const CC_CXXFLAGS: &str = "-ffp-contract=off -UASTCENC_NO_INVARIANCE";
 pub const ENGINE_CXXFLAGS: &[(&str, &str)] = &[
     ("x86_64-unknown-linux-gnu", CC_CXXFLAGS),
     ("aarch64-unknown-linux-gnu", CC_CXXFLAGS),
+    ("x86_64-unknown-freebsd", CC_CXXFLAGS),
     ("aarch64-apple-darwin", CC_CXXFLAGS),
     ("x86_64-apple-darwin", CC_CXXFLAGS),
     ("aarch64-apple-ios", CC_CXXFLAGS),
@@ -282,6 +285,7 @@ pub const BLANK: &[(&str, &str)] = &[
         "generators/.gitkeep",
         include_str!("../templates/blank/generators/.gitkeep"),
     ),
+    ("brief.md", include_str!("../templates/blank/brief.md")),
 ];
 
 /// Files of `templates/first_person/`, path relative to the project root and the source text.
@@ -390,6 +394,7 @@ pub const FIRST_PERSON: &[(&str, &str)] = &[
         "generators/.gitkeep",
         include_str!("../templates/first_person/generators/.gitkeep"),
     ),
+    ("brief.md", include_str!("../templates/first_person/brief.md")),
 ];
 
 /// Files of `templates/third_person/` (the M20 sample stripped to a playable starter).
@@ -514,6 +519,7 @@ pub const THIRD_PERSON: &[(&str, &str)] = &[
         "generators/.gitkeep",
         include_str!("../templates/third_person/generators/.gitkeep"),
     ),
+    ("brief.md", include_str!("../templates/third_person/brief.md")),
 ];
 
 /// Files of `templates/top_down/` (spec 91): overhead camera, screen-relative movement, quicksave.
@@ -615,6 +621,7 @@ pub const TOP_DOWN: &[(&str, &str)] = &[
         "generators/.gitkeep",
         include_str!("../templates/top_down/generators/.gitkeep"),
     ),
+    ("brief.md", include_str!("../templates/top_down/brief.md")),
 ];
 
 /// Files of `templates/quick/`: one crate, one `src/main.rs`.
@@ -629,6 +636,7 @@ pub const QUICK: &[(&str, &str)] = &[
     ("README.md", include_str!("../templates/quick/README.md")),
     ("src/main.rs", include_str!("../templates/quick/src/main.rs")),
     ("build.rs", WINDOWS_BUILD_SCRIPT),
+    ("brief.md", include_str!("../templates/quick/brief.md")),
 ];
 
 /// Files of `templates/net_game/` (ADR-2039): a dedicated server and a client of one shared
@@ -701,80 +709,241 @@ pub const NET_GAME: &[(&str, &str)] = &[
         include_str!("../templates/net_game/client/src/main.rs"),
     ),
     ("client/build.rs", WINDOWS_BUILD_SCRIPT),
+    ("brief.md", include_str!("../templates/net_game/brief.md")),
 ];
 
-/// The template ids `regia new` accepts, in the order help text lists them.
-pub const TEMPLATE_IDS: &[&str] = &[
-    "blank",
-    "first_person",
-    "third_person",
-    "top_down",
-    "quick",
-    "net_game",
-];
-
-/// One line per template id of [`TEMPLATE_IDS`], in the same order: what `regia new
-/// --list-templates` prints and what an assistant reads to the user when it asks which template to
-/// start from (spec 125 § 6.3, ADR-10187).
-pub const TEMPLATE_DESCRIPTIONS: &[(&str, &str)] = &[
-    (
-        "blank",
-        "An empty 3D project: a game crate, an editor and a launcher, no gameplay yet.",
-    ),
+/// Every template's compiled-in `template.ron` (`docs/specs/143` § 3.4), keyed by its id, in the
+/// order `regia new --list-templates`, the editor gallery and help text list them. A new template
+/// appends one row here and one arm to [`template_files`]; the tests check the key equals the
+/// descriptor's own `id`.
+const DESCRIPTOR_SOURCES: &[(&str, &str)] = &[
+    ("blank", include_str!("../templates/blank/template.ron")),
     (
         "first_person",
-        "A first-person starter: WASD and mouse-look, a crosshair, a gate with a button, a pause menu and quicksave.",
+        include_str!("../templates/first_person/template.ron"),
     ),
     (
         "third_person",
-        "A third-person starter: a boom camera, a character that runs and jumps, coins, a sword combo, enemies and saves.",
+        include_str!("../templates/third_person/template.ron"),
     ),
-    (
-        "top_down",
-        "A top-down starter: click-or-stick movement, a fixed-angle camera, a navmesh enemy with a health bar, quicksave.",
-    ),
-    (
-        "quick",
-        "One crate with one main.rs: the smallest app, for experiments and tools.",
-    ),
-    (
-        "net_game",
-        "A networked game: a dedicated server and a client of one shared simulation, over encrypted UDP.",
-    ),
+    ("top_down", include_str!("../templates/top_down/template.ron")),
+    ("quick", include_str!("../templates/quick/template.ron")),
+    ("net_game", include_str!("../templates/net_game/template.ron")),
 ];
 
-/// The one-line description of a template id (any spelling [`template_files`] accepts).
-#[must_use]
-pub fn template_description(template: &str) -> Option<&'static str> {
-    let id = match template {
-        "first-person" => "first_person",
-        "third-person" => "third_person",
-        "top-down" => "top_down",
-        "net-game" => "net_game",
-        "empty" => "blank",
-        other => other,
-    };
-    TEMPLATE_DESCRIPTIONS
-        .iter()
-        .find(|(k, _)| *k == id)
-        .map(|(_, d)| *d)
+/// The keys of `sources`, as an array the const [`TEMPLATE_IDS`] can borrow.
+const fn source_ids<const N: usize>(sources: &[(&'static str, &'static str)]) -> [&'static str; N] {
+    let mut ids = [""; N];
+    let mut i = 0;
+    while i < N {
+        ids[i] = sources[i].0;
+        i += 1;
+    }
+    ids
 }
 
-/// The files of a template, by template id (`blank`, `first_person`, `third_person`, `top_down`, `quick`,
-/// `net_game`, also spelled `net-game`):
-/// each is the path relative to the project root and the source text, with `{{placeholders}}`
-/// still in place.
+/// Suggested `brief.md` for a new project. Each heading is followed by one line that includes
+/// `description`. The file is plain Markdown; the engine does not parse it for meaning.
+#[must_use]
+pub fn brief_markdown(description: &str) -> String {
+    const SECTIONS: &[(&str, &str)] = &[
+        ("Goal", ""),
+        ("How the player wins", " State how the player wins."),
+        ("How the player loses", " State how the player loses."),
+        ("Controls", " State the controls."),
+        ("Look and sound", " State the look and the sound."),
+        ("Platforms", " State the platforms."),
+        ("Limits", " For example: no online play; 60 fps on Mobile Low."),
+        ("Not now", " Ideas parked on purpose."),
+    ];
+    let mut text = String::new();
+    for (heading, rest) in SECTIONS {
+        text.push_str("## ");
+        text.push_str(heading);
+        text.push_str("\n\n");
+        text.push_str(description);
+        text.push_str(rest);
+        text.push_str("\n\n");
+    }
+    text
+}
+
+/// The template ids `regia new` accepts, in the order help text lists them: the ids of the
+/// compiled-in descriptors ([`descriptors`]).
+pub const TEMPLATE_IDS: &[&str] = &source_ids::<{ DESCRIPTOR_SOURCES.len() }>(DESCRIPTOR_SOURCES);
+
+/// The compiled-in descriptors that parse, in [`TEMPLATE_IDS`] order; a refused one is logged and
+/// left out (the crate's tests and `cargo xtask templates-check` fail on it).
+static DESCRIPTORS: std::sync::LazyLock<Vec<TemplateDescriptor>> = std::sync::LazyLock::new(|| {
+    DESCRIPTOR_SOURCES
+        .iter()
+        .filter_map(|(id, text)| match parse_template_descriptor(text) {
+            Ok(descriptor) if descriptor.id == *id => Some(descriptor),
+            Ok(descriptor) => {
+                tracing::error!(
+                    "template.ron of `{id}` names id `{}`; template left out",
+                    descriptor.id
+                );
+                None
+            }
+            Err(error) => {
+                tracing::error!("template.ron of `{id}`: {error}; template left out");
+                None
+            }
+        })
+        .collect()
+});
+
+/// Every compiled-in template descriptor, in [`TEMPLATE_IDS`] order.
+#[must_use]
+pub fn descriptors() -> &'static [TemplateDescriptor] {
+    &DESCRIPTORS
+}
+
+/// The parse result of each compiled-in `template.ron`, keyed by template id, for checks that
+/// report a refused descriptor instead of skipping it.
+#[must_use]
+pub fn descriptor_parse_results() -> Vec<(&'static str, Result<TemplateDescriptor, TemplateDescriptorError>)>
+{
+    DESCRIPTOR_SOURCES
+        .iter()
+        .map(|(id, text)| (*id, parse_template_descriptor(text)))
+        .collect()
+}
+
+/// The canonical id of a template id or alias (`first-person` gives `first_person`, `empty` gives
+/// `blank`); `None` for a spelling no descriptor claims.
+#[must_use]
+pub fn resolve_template_id(id_or_alias: &str) -> Option<&'static str> {
+    if let Some(id) = TEMPLATE_IDS.iter().find(|id| **id == id_or_alias) {
+        return Some(id);
+    }
+    descriptors()
+        .iter()
+        .find(|d| d.aliases.iter().any(|alias| alias == id_or_alias))
+        .and_then(|d| TEMPLATE_IDS.iter().find(|id| **id == d.id).copied())
+}
+
+/// The descriptor of a template id or alias.
+#[must_use]
+pub fn descriptor(id_or_alias: &str) -> Option<&'static TemplateDescriptor> {
+    let id = resolve_template_id(id_or_alias)?;
+    descriptors().iter().find(|d| d.id == id)
+}
+
+/// One line per template id of [`TEMPLATE_IDS`], in the same order: each descriptor's `summary`,
+/// what `regia new --list-templates` prints and what an assistant reads to the user when it asks
+/// which template to start from (spec 125 § 6.3, ADR-10187).
+pub static TEMPLATE_DESCRIPTIONS: std::sync::LazyLock<Vec<(&'static str, &'static str)>> =
+    std::sync::LazyLock::new(|| {
+        descriptors()
+            .iter()
+            .map(|d| (d.id.as_str(), d.summary.as_str()))
+            .collect()
+    });
+
+/// The one-line description of a template id or alias.
+#[must_use]
+pub fn template_description(template: &str) -> Option<&'static str> {
+    descriptor(template).map(|d| d.summary.as_str())
+}
+
+/// The files of a template, by template id or alias (`blank`, `first_person`, `third_person`,
+/// `top_down`, `quick`, `net_game`, and the aliases their descriptors list, such as `net-game` and
+/// `empty`): each is the path relative to the project root and the source text, with
+/// `{{placeholders}}` still in place.
 pub fn template_files(template: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    match template {
+    match resolve_template_id(template)? {
         "blank" => Some(BLANK),
-        "first_person" | "first-person" => Some(FIRST_PERSON),
-        "third_person" | "third-person" => Some(THIRD_PERSON),
-        "top_down" | "top-down" => Some(TOP_DOWN),
+        "first_person" => Some(FIRST_PERSON),
+        "third_person" => Some(THIRD_PERSON),
+        "top_down" => Some(TOP_DOWN),
         "quick" => Some(QUICK),
-        "net_game" | "net-game" => Some(NET_GAME),
-        // Spec 61 § 2.3 names the blank template `empty`; both ids give the same files.
-        "empty" => Some(BLANK),
+        "net_game" => Some(NET_GAME),
         _ => None,
+    }
+}
+
+/// One shared template media file: project path and bytes from `templates/shared/`.
+macro_rules! shared_file {
+    ($rel:literal) => {
+        (
+            $rel,
+            include_bytes!(concat!("../templates/shared/", $rel)) as &[u8],
+        )
+    };
+}
+
+/// One template's thumbnail: project path and bytes from `templates/<id>/assets/`.
+macro_rules! thumbnail_file {
+    ($id:literal) => {
+        (
+            "assets/thumbnail.png",
+            include_bytes!(concat!("../templates/", $id, "/assets/thumbnail.png")) as &[u8],
+        )
+    };
+}
+
+/// The UI files every gallery template ships (`starter::TEMPLATE_UI_ASSETS`) followed by the
+/// audio and meshes of the 3D templates (`starter::TEMPLATE_AUDIO_3D`,
+/// `starter::TEMPLATE_MESHES_3D`), path relative to the project root and the bytes.
+const SHARED_MEDIA: [(&str, &[u8]); 19] = [
+    shared_file!("assets/ui/hud_icons.png"),
+    shared_file!("assets/ui/frame_pause.png"),
+    shared_file!("assets/ui/frame_win.png"),
+    shared_file!("assets/ui/frame_lose.png"),
+    shared_file!("assets/fonts/regia_pixel.ttf"),
+    shared_file!("assets/audio/footstep.wav"),
+    shared_file!("assets/audio/pickup.wav"),
+    shared_file!("assets/audio/door.wav"),
+    shared_file!("assets/audio/hit.wav"),
+    shared_file!("assets/audio/death.wav"),
+    shared_file!("assets/audio/win.wav"),
+    shared_file!("assets/audio/lose.wav"),
+    shared_file!("assets/audio/ui_click.wav"),
+    shared_file!("assets/audio/loop_explore.wav"),
+    shared_file!("assets/meshes/key.glb"),
+    shared_file!("assets/meshes/coin.glb"),
+    shared_file!("assets/meshes/door.glb"),
+    shared_file!("assets/meshes/flag.glb"),
+    shared_file!("assets/meshes/enemy.glb"),
+];
+
+/// How many [`SHARED_MEDIA`] entries are UI files shipped by every gallery template.
+const SHARED_UI_COUNT: usize = 5;
+
+static BLANK_MEDIA: std::sync::LazyLock<Vec<(&'static str, &'static [u8])>> =
+    std::sync::LazyLock::new(|| media_list(thumbnail_file!("blank"), false));
+static FIRST_PERSON_MEDIA: std::sync::LazyLock<Vec<(&'static str, &'static [u8])>> =
+    std::sync::LazyLock::new(|| media_list(thumbnail_file!("first_person"), true));
+static THIRD_PERSON_MEDIA: std::sync::LazyLock<Vec<(&'static str, &'static [u8])>> =
+    std::sync::LazyLock::new(|| media_list(thumbnail_file!("third_person"), true));
+static TOP_DOWN_MEDIA: std::sync::LazyLock<Vec<(&'static str, &'static [u8])>> =
+    std::sync::LazyLock::new(|| media_list(thumbnail_file!("top_down"), true));
+static NET_GAME_MEDIA: std::sync::LazyLock<Vec<(&'static str, &'static [u8])>> =
+    std::sync::LazyLock::new(|| media_list(thumbnail_file!("net_game"), true));
+
+fn media_list(thumbnail: (&'static str, &'static [u8]), three_d: bool) -> Vec<(&'static str, &'static [u8])> {
+    let shared = if three_d {
+        &SHARED_MEDIA[..]
+    } else {
+        &SHARED_MEDIA[..SHARED_UI_COUNT]
+    };
+    std::iter::once(thumbnail).chain(shared.iter().copied()).collect()
+}
+
+/// The binary media files of a template (thumbnail, HUD icons, screen frames, UI font; for the 3D
+/// templates also sound effects, a music loop and pickup/door/enemy meshes), path relative to
+/// the project root and the bytes. Every file is CC0-1.0 (`starter::check_template_licenses`).
+/// Empty for `quick` and unknown ids; template ids are spelled as in [`template_files`].
+pub fn template_binary_files(template: &str) -> &'static [(&'static str, &'static [u8])] {
+    match template {
+        "blank" | "empty" => &BLANK_MEDIA,
+        "first_person" | "first-person" => &FIRST_PERSON_MEDIA,
+        "third_person" | "third-person" => &THIRD_PERSON_MEDIA,
+        "top_down" | "top-down" => &TOP_DOWN_MEDIA,
+        "net_game" | "net-game" => &NET_GAME_MEDIA,
+        _ => &[],
     }
 }
 
@@ -942,6 +1111,19 @@ pub fn project_dir_is_free(root: &std::path::Path) -> bool {
     }
 }
 
+/// One file [`write_project_dir_with_progress`] has just put on disk.
+///
+/// `relative_path` is borrowed from the file list for this callback only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectWriteProgress<'a> {
+    /// Files written so far, counting this one.
+    pub done: usize,
+    /// Files in this write.
+    pub total: usize,
+    /// Path relative to the project root.
+    pub relative_path: &'a str,
+}
+
 /// Writes a generated project into `root` (spec 61 § 2.1 `generate`), the one writer `regia new`
 /// and the editor's project browser share. `root` is claimed first: created, or taken when it is
 /// an empty real directory ([`project_dir_is_free`]); anything else is [`ProjectDirError::Exists`].
@@ -953,6 +1135,21 @@ pub fn project_dir_is_free(root: &std::path::Path) -> bool {
 ///
 /// [`ProjectDirError::Exists`] for an occupied target, [`ProjectDirError::Io`] for a failed write.
 pub fn write_project_dir(root: &std::path::Path, files: &[(&str, String)]) -> Result<(), ProjectDirError> {
+    write_project_dir_with_progress(root, files, &mut |_| {})
+}
+
+/// [`write_project_dir`] that reports each file after it is on disk (spec 61 § 6, spec 143 § 3.5).
+///
+/// A later failure still removes the partial project. Callbacks for files already written have run.
+///
+/// # Errors
+///
+/// As [`write_project_dir`].
+pub fn write_project_dir_with_progress(
+    root: &std::path::Path,
+    files: &[(&str, String)],
+    progress: &mut dyn FnMut(ProjectWriteProgress<'_>),
+) -> Result<(), ProjectDirError> {
     use std::io::ErrorKind;
     let io = |what: &str, path: &std::path::Path, err: std::io::Error| {
         ProjectDirError::Io(format!("cannot {what} {}: {err}", path.display()))
@@ -971,12 +1168,17 @@ pub fn write_project_dir(root: &std::path::Path, files: &[(&str, String)]) -> Re
         Err(err) => return Err(io("create", root, err)),
     };
     let written = (|| {
-        for (rel, body) in files {
+        for (index, (rel, body)) in files.iter().enumerate() {
             let path = root.join(rel);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| io("create", parent, err))?;
             }
             std::fs::write(&path, body).map_err(|err| io("write", &path, err))?;
+            progress(ProjectWriteProgress {
+                done: index + 1,
+                total: files.len(),
+                relative_path: rel,
+            });
         }
         Ok(())
     })();
@@ -1010,7 +1212,25 @@ fn empty_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+mod descriptor;
+pub use descriptor::{
+    ConstraintRule, Dimension, Gameplay, MAX_TEMPLATE_DESCRIPTOR_BYTES, StarterDefault,
+    TEMPLATE_DESCRIPTOR_FORMAT, TEMPLATE_DESCRIPTOR_FORMAT_VERSION, TEMPLATE_PLATFORMS, TemplateConstraint,
+    TemplateDescriptor, TemplateDescriptorError, TemplateKind, descriptor_problems,
+    parse_template_descriptor, write_template_descriptor,
+};
+pub mod creation;
 pub mod starter;
+pub use creation::{
+    AgentSeat, AppliedOptions, CreationError, CreationOptions, GameplayChoice, PlatformId, ResolvedOptions,
+    StarterChoice,
+};
+
+pub mod project_creation;
+pub use project_creation::{
+    CreatedProject, NewProjectError, NewProjectRequest, crate_name_for, create_project,
+    validate_project_request,
+};
 
 /// The game executables' Windows build script, compiled here so its helpers are tested
 /// (`main` and the `winresource` call are left out of test builds).
@@ -1022,6 +1242,10 @@ mod windows_build;
 mod windows_build_tests;
 
 #[cfg(test)]
+#[path = "generated_build/tests.rs"]
+mod generated_build_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1030,12 +1254,72 @@ mod tests {
     fn every_template_has_a_one_line_description() {
         let ids: Vec<&str> = TEMPLATE_DESCRIPTIONS.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, TEMPLATE_IDS);
-        for (id, text) in TEMPLATE_DESCRIPTIONS {
+        for (id, text) in TEMPLATE_DESCRIPTIONS.iter() {
             assert!(!text.is_empty() && !text.contains('\n'), "{id}");
             assert!(template_files(id).is_some(), "{id}");
         }
         assert_eq!(template_description("net-game"), template_description("net_game"));
         assert!(template_description("nope").is_none());
+    }
+
+    /// Spec 143 § 3.4 and § 3.3: every id of [`TEMPLATE_IDS`] has a compiled-in descriptor that
+    /// parses, with dimension, gameplay and thumbnail set; ids are unique; aliases are unique, never
+    /// equal an id, and resolve to their template.
+    #[test]
+    fn template_descriptors_parse() {
+        for (id, result) in descriptor_parse_results() {
+            match result {
+                Ok(d) => assert_eq!(d.id, id, "the registry key is the descriptor's id"),
+                Err(error) => panic!("{id}: {error}"),
+            }
+        }
+        let ids: Vec<&str> = descriptors().iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, TEMPLATE_IDS, "one descriptor per template id, in order");
+        let unique: HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "ids are unique");
+        let mut aliases = HashSet::new();
+        for d in descriptors() {
+            assert_eq!(d.format_version, TEMPLATE_DESCRIPTOR_FORMAT_VERSION, "{}", d.id);
+            assert!(!d.gameplay.is_empty(), "{}: gameplay", d.id);
+            assert_eq!(d.thumbnail, "assets/thumbnail.png", "{}: thumbnail", d.id);
+            assert!(descriptor_problems(d).is_empty(), "{}", d.id);
+            assert!(template_files(&d.id).is_some(), "{}: files", d.id);
+            if let Some(smoke) = &d.smoke {
+                let files = template_files(&d.id).unwrap_or(&[]);
+                assert!(
+                    files.iter().any(|(rel, _)| rel == smoke),
+                    "{}: smoke {smoke}",
+                    d.id
+                );
+            }
+            for alias in &d.aliases {
+                assert!(!unique.contains(alias.as_str()), "alias {alias} is an id");
+                assert!(aliases.insert(alias.clone()), "alias {alias} listed twice");
+                assert_eq!(resolve_template_id(alias), Some(d.id.as_str()), "{alias}");
+                assert_eq!(template_files(alias), template_files(&d.id), "{alias}");
+            }
+        }
+        // The § 3.3 table for the templates this crate ships today.
+        let table: Vec<(&str, Vec<&str>, Dimension, bool)> = descriptors()
+            .iter()
+            .map(|d| {
+                let aliases = d.aliases.iter().map(String::as_str).collect();
+                (d.id.as_str(), aliases, d.dimension, d.gallery)
+            })
+            .collect();
+        assert_eq!(
+            table,
+            [
+                ("blank", vec!["empty"], Dimension::ThreeD, true),
+                ("first_person", vec!["first-person"], Dimension::ThreeD, true),
+                ("third_person", vec!["third-person"], Dimension::ThreeD, true),
+                ("top_down", vec!["top-down"], Dimension::ThreeD, false),
+                ("quick", vec![], Dimension::ThreeD, false),
+                ("net_game", vec!["net-game"], Dimension::ThreeD, false),
+            ]
+        );
+        assert_eq!(resolve_template_id("nope"), None);
+        assert!(descriptor("first-person").is_some_and(|d| d.id == "first_person"));
     }
     use std::collections::{HashMap, HashSet};
 
@@ -1399,7 +1683,7 @@ mod tests {
             include_str!("../../../.cargo/config.toml"),
             "the engine .cargo/config.toml",
         );
-        assert_eq!(engine.len(), 11, "{engine:?}");
+        assert_eq!(engine.len(), 12, "{engine:?}");
         assert_eq!(engine, engine_cxxflags_pairs());
         let table = engine_cxxflags_env_table();
         assert!(table.starts_with(ENGINE_CXXFLAGS_COMMENT), "{table}");
@@ -1466,14 +1750,22 @@ mod tests {
                 .map(|(_, text)| *text)
                 .unwrap_or_else(|| panic!("{id} has a root Cargo.toml"));
             let table: toml::Table = toml::from_str(root).unwrap_or_else(|e| panic!("{id}: {e}"));
-            let opt = table
+            let every = table
                 .get("profile")
                 .and_then(|p| p.get("dev"))
                 .and_then(|d| d.get("package"))
-                .and_then(|p| p.get("*"))
+                .and_then(|p| p.get("*"));
+            let opt = every
                 .and_then(|s| s.get("opt-level"))
                 .and_then(toml::Value::as_integer);
             assert_eq!(opt, Some(2), "{id}: [profile.dev.package.\"*\"] opt-level");
+            // With full debug info one engine crate alone needs more memory than many machines have.
+            let debug = every.and_then(|s| s.get("debug")).and_then(toml::Value::as_str);
+            assert_eq!(
+                debug,
+                Some("line-tables-only"),
+                "{id}: [profile.dev.package.\"*\"] debug"
+            );
         }
     }
 
@@ -2383,7 +2675,12 @@ mod tests {
                 );
             }
         }
-        let home = std::path::Path::new("/home/player");
+        // `/home/player` has no drive, so Windows does not count it as absolute.
+        let home = std::path::Path::new(if cfg!(windows) {
+            r"C:\Users\player"
+        } else {
+            "/home/player"
+        });
         let written = with_home_path_remap(PATH_REMAP_CONFIG, home).expect("remap");
         assert_eq!(written.matches("rustflags = [").count(), targets);
         let flag = home_remap_flag(home).expect("flag");
@@ -2403,14 +2700,51 @@ mod tests {
         }
         assert!(home_remap_flag(std::path::Path::new("relative")).is_err());
         assert!(home_remap_flag(std::path::Path::new("/tmp/a\"b")).is_err());
-        assert_eq!(
-            home_remap_flag(std::path::Path::new("/tmp/player")).expect("abs"),
-            "--remap-path-prefix=/tmp/player=/builder"
-        );
+        let expected = if cfg!(windows) {
+            r"--remap-path-prefix=C:\\Users\\player=/builder"
+        } else {
+            "--remap-path-prefix=/home/player=/builder"
+        };
+        assert_eq!(flag, expected);
         assert_eq!(
             escape_toml_basic(r"C:\Users\player"),
             r"C:\\Users\\player",
             "a Windows home is escaped for a TOML basic string"
         );
     }
+
+    /// Each template's brief.md is the suggested eight headings, one line from that template's description.
+    #[test]
+    fn every_template_brief_matches_brief_markdown() {
+        const HEADS: [&str; 8] = [
+            "## Goal",
+            "## How the player wins",
+            "## How the player loses",
+            "## Controls",
+            "## Look and sound",
+            "## Platforms",
+            "## Limits",
+            "## Not now",
+        ];
+        for (id, description) in TEMPLATE_DESCRIPTIONS.iter() {
+            let files = template_files(id).expect("template");
+            let brief = files
+                .iter()
+                .find(|(path, _)| *path == "brief.md")
+                .map(|(_, text)| *text)
+                .expect("brief.md");
+            assert_eq!(brief, brief_markdown(description), "{id}");
+            for heading in HEADS {
+                assert!(brief.contains(heading), "{id} missing {heading}");
+            }
+            assert!(
+                brief.contains("no online play") && brief.contains("60 fps on Mobile Low"),
+                "{id} limits line"
+            );
+        }
+    }
 }
+
+/// Deterministic logic graph to Rust generation shared by project creation and tooling.
+#[cfg(feature = "logic-eject")]
+pub mod logic_eject;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Parametric patches: sound layers driven by game-state parameters (`docs/specs/16-audio.md`
-//! § 3a). **Format version 3** (`docs/formats/audio-patch-v3.md`); version 1 files
+//! § 3a). **Format version 4** (`docs/formats/audio-patch-v4.md`); version 1 files
 //! (`docs/formats/audio-patch-v1.md`, frozen) and version 2 files
-//! (`docs/formats/audio-patch-v2.md`) still load through the `v1 → v2 → v3` migrator
+//! (`docs/formats/audio-patch-v2.md`) still load through the `v1 → v2 → v3 → v4` migrator
 //! (ADR-7226, ADR-10469).
 //!
 //! An [`AudioPatchDef`] is the RON asset: parameters (with smoothing times) and layers. A layer
@@ -35,9 +35,8 @@ use crate::loopgen::{LoopGenCache, is_loopgen_path};
 use crate::sound::SoundAsset;
 use crate::spatial::polyline;
 
-/// The patch format version this engine reads and writes (v3: a binding may read a reflected
-/// resource; ADR-10469). Version 1 and 2 files migrate on load.
-pub const PATCH_VERSION: u32 = 3;
+/// Current audio patch version. Older patches migrate with no derived parameters.
+pub const PATCH_VERSION: u32 = 4;
 
 /// Where a [`PatchBindingDef`] reads its reflected field (`.audiopatch.ron` v3, ADR-10469).
 ///
@@ -90,6 +89,10 @@ pub struct PatchParamDef {
     /// Format v2: a reflected field that drives this parameter (`None` = set from code only).
     #[serde(default)]
     pub binding: Option<PatchBindingDef>,
+    /// Source parameter of a signed rate in units per second. Its smoothed value is
+    /// differentiated, then filtered with this declaration's `smoothing_secs` time constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivative: Option<String>,
 }
 
 impl Default for PatchParamDef {
@@ -101,6 +104,7 @@ impl Default for PatchParamDef {
             max: 1.0,
             smoothing_secs: default_smoothing(),
             binding: None,
+            derivative: None,
         }
     }
 }
@@ -352,10 +356,10 @@ impl PatchLayerDef {
     }
 }
 
-/// The RON form of a patch (`.audiopatch.ron`), version 3 (version 1 and 2 files migrate on load).
+/// The RON form of a patch (`.audiopatch.ron`), version 4 (earlier versions migrate on load).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioPatchDef {
-    /// Format version: [`PATCH_VERSION`] after loading; 1 and 2 are migrated.
+    /// Format version: [`PATCH_VERSION`] after loading; older versions migrate.
     pub version: u32,
     /// Patch name.
     pub name: String,
@@ -455,7 +459,15 @@ fn migrate_patch_v2_to_v3(def: &mut AudioPatchDef) -> Result<(), String> {
     Ok(())
 }
 
-static PATCH_MIGRATIONS: [VersionStep<AudioPatchDef>; 2] = [
+fn migrate_patch_v3_to_v4(def: &mut AudioPatchDef) -> Result<(), String> {
+    if def.parameters.iter().any(|p| p.derivative.is_some()) {
+        return Err("a derivative parameter requires version: 4".into());
+    }
+    def.version = 4;
+    Ok(())
+}
+
+static PATCH_MIGRATIONS: [VersionStep<AudioPatchDef>; 3] = [
     VersionStep {
         from: 1,
         to: 2,
@@ -466,10 +478,15 @@ static PATCH_MIGRATIONS: [VersionStep<AudioPatchDef>; 2] = [
         to: 3,
         migrate: migrate_patch_v2_to_v3,
     },
+    VersionStep {
+        from: 3,
+        to: 4,
+        migrate: migrate_patch_v3_to_v4,
+    },
 ];
 
-/// The built-in migration chain for `.audiopatch.ron`: `v1 → v2` (ADR-7226) then `v2 → v3`
-/// (ADR-10469). `regia upgrade-project` runs the same chain.
+/// The built-in patch migrations add layers and bindings in v2, resource bindings in v3,
+/// and derived rates in v4. `regia upgrade-project` runs the same chain.
 pub fn builtin_migrations() -> &'static [VersionStep<AudioPatchDef>] {
     &PATCH_MIGRATIONS
 }
@@ -514,7 +531,7 @@ pub struct SmoothedParam {
 
 impl SmoothedParam {
     pub(crate) fn new(def: PatchParamDef) -> Self {
-        let value = def.min;
+        let value = if def.derivative.is_some() { 0.0 } else { def.min };
         Self {
             def,
             value,
@@ -600,9 +617,10 @@ impl AudioPatch {
     /// `keys`, `one_shot` and `granular`.
     pub fn from_def(
         mut def: AudioPatchDef,
-        resolve: impl Fn(&str) -> Result<SoundAsset, AudioError>,
+        mut resolve: impl FnMut(&str) -> Result<SoundAsset, AudioError>,
     ) -> Result<Self, AudioError> {
         def.migrate_to_latest()?;
+        crate::patch_rate::compile(&def)?;
         let declared = |name: &str| def.parameters.iter().any(|p| p.name == name);
         for param in &def.parameters {
             if let Some(binding) = &param.binding
@@ -712,7 +730,7 @@ impl AudioPatch {
         def: AudioPatchDef,
         cache: &LoopGenCache,
         read: impl Fn(&str) -> Result<String, AudioError>,
-        resolve: impl Fn(&str) -> Result<SoundAsset, AudioError>,
+        mut resolve: impl FnMut(&str) -> Result<SoundAsset, AudioError>,
     ) -> Result<Self, AudioError> {
         Self::from_def(def, |path| {
             if is_loopgen_path(path) {
@@ -881,6 +899,7 @@ mod tests {
             max,
             smoothing_secs: smoothing,
             binding: None,
+            derivative: None,
         })
     }
 
@@ -993,16 +1012,16 @@ mod tests {
 
     #[test]
     fn version_check_rejects_other_versions() {
-        let text = "(version: 4, name: \"x\", parameters: [], layers: [])";
-        let error = AudioPatchDef::from_ron(text).expect_err("v4 is refused");
-        assert!(matches!(error, AudioError::UnsupportedPatchVersion(4)), "{error}");
+        let text = "(version: 5, name: \"x\", parameters: [], layers: [])";
+        let error = AudioPatchDef::from_ron(text).expect_err("v5 is refused");
+        assert!(matches!(error, AudioError::UnsupportedPatchVersion(5)), "{error}");
         let message = error.to_string();
-        assert!(message.contains('4'), "{message}");
+        assert!(message.contains('5'), "{message}");
         assert!(message.contains("version"), "{message}");
     }
 
     #[test]
-    fn a_v2_binding_without_source_loads_as_component_and_saves_as_v3() {
+    fn a_v2_binding_without_source_loads_as_component_and_saves_as_v4() {
         let text = r#"(
             version: 2,
             name: "rover",
@@ -1020,7 +1039,7 @@ mod tests {
         assert_eq!(binding.source, PatchBindingSource::Component);
         assert!(!def.uses_v3_fields());
         let saved = def.to_ron().expect("saves");
-        assert!(saved.contains("version: 3"), "{saved}");
+        assert!(saved.contains("version: 4"), "{saved}");
         let back = AudioPatchDef::from_ron(&saved).expect("reloads");
         assert_eq!(back, def);
     }
@@ -1114,6 +1133,7 @@ mod tests {
                 max: 1.0,
                 smoothing_secs: 0.1,
                 binding: None,
+                derivative: None,
             }],
             layers: vec![layer(parameter)],
         };

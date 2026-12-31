@@ -493,9 +493,12 @@ surfaces below them stay dry (Tatarchuk and Isidoro 2006 use the same occlusion 
   rendered depth-only.
 - **Caching:** the tile is one cached page under the paged-shadow rules (`paged_shadow.rs`). It is redrawn when the snapped
   origin moves, the tilt bucket changes, or a caster whose bounds touch the region changes bounds or pose. Spec 88's
-  dynamic casters (swaying plants) do not redraw it: a plant's rest pose is a fine shelter. On frames without paged
+  dynamic casters (swaying plants) do not redraw it: a plant's rest pose is a fine shelter. A skinned caster's pose is
+  its joint palette: a pose that changes inside an unchanged bound redraws the tile too. A morph-weight change alone
+  does not. On frames without paged
   shadows (MobileHigh, any unpaged tier) the tile keeps its own cache key instead (snapped origin, tilt bucket, and a hash
-  of the bounds and poses of the casters touching the region) and is redrawn only when the key changes. `redraws` and
+  of the bounds and poses of the casters touching the region) and is redrawn only when the key changes. No caster stands
+  for a persistent instance set in that key, so a set that comes, changes or goes drops the key. `redraws` and
   `last_redraw_frame` are reported.
 - **Atlas space:** the tile is reserved before local lights. Reserving it never drops a local light's tile: when the
   atlas has no room, it grows by the tile's size (one allocation per size change, not per frame).
@@ -563,7 +566,10 @@ Applied to the albedo, roughness, metallic and normal the material (or its `.mat
    Lagarde 2012).
 4. **Snow** (`σ_e = σ · x · snow`). Snow settles on surfaces that face up (Fearing 2000; Ohlsson and Seipel 2004 weight
    accumulation by the surface inclination and an exposure map):
-   `m = σ_e · smoothstep(0.5, 0.85, n_geo.y + 0.15 (noise(p / 0.7 m) - 0.5))`. Where `m > 0`: albedo → 0.82
+   `m = σ_e · smoothstep(0.5, 0.85, rest + 0.15 (noise(p / 0.7 m) - 0.5))` with
+   `rest = min(n.y, n_geo.y + 0.5)`: `n` is the shaded per-pixel normal (interpolated, skinned or instanced vertex
+   normals plus the normal map), so snow follows the smooth shape of a model rather than its facets. `n_geo` is
+   the smooth normal under the normal map; it bounds the bumps, so a bump on a vertical wall holds no snow. Where `m > 0`: albedo → 0.82
    (fresh snow's visible albedo is about 0.8-0.9; Warren and Wiscombe 1980), roughness → 0.8, metallic → 0, normal →
    `normalize(mix(n, n_geo_up_bent, 0.5 m))`, and the material's normal-map strength `*= 1 - m`. A thin cover
    (`σ < 0.5`) shows the ground through near the noise threshold, as the ground look's patches do. Snow suppresses
@@ -802,10 +808,12 @@ config file, and the checks an agent can run:
 - `regia_render/tests/precip_occlusion.rs`: a slab roof over half the view; drops and splashes draw no pixels in the
   screen region under the roof (a geometric mask). The tile is redrawn on an origin snap and not on a held frame. A
   swaying spec 88 caster does not redraw it. `surface_exposure` reads 0 under and 1 beside the roof.
-- `regia_render/tests/surface_weather.rs`: a lab scene (concrete plane, metal sphere, a wall, a roofed patch) with dry
+- `regia_render/tests/surface_weather.rs`: a lab scene (concrete plane, metal plate, a wall, a roofed patch) with dry
   weather renders bytes equal to the scene without the feature. `wetness = 1` lowers the concrete's mean luminance by
-  35-55 % and the metal's by less than 5 %. `snow_cover = 1` brightens the plane and not the wall. The roofed patch keeps
-  its dry statistics. Puddles plus ripples change the frame at another clock.
+  35-55 %. The metal keeps its albedo and takes the film (§ 6.3, ADR-17140). Its mean linear luminance must differ
+  by less than 1 % from a dry plate with the same albedo at roughness 0.122. The original dry plate at roughness 0.5
+  must be distinguishable from that reference. `snow_cover = 1` brightens the plane and not the wall. The roofed patch
+  keeps its dry statistics. Puddles plus ripples change the frame at another clock.
 - `regia_terrain/tests/terrain_surface_weather.rs`: rows zero → the variant is off (`variant_on` false) and the bytes
   equal; wet → darker; snow → brighter on flat ground than on a 50° slope; concave ruts pool before flats.
 - Ignored benches print the CPU frame time with the module off and at the tier budget (lavapipe numbers are for
@@ -903,7 +911,7 @@ Rows in `docs/provenance.md` (ADR-1847).
 
 Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
-- Lightning (bolts, flashes and the sky light they cast).
+- Lightning (bolts, flashes and the sky light they cast): built (ADR-16458), § 18.4.
 - Rain on the camera lens and screen droplets.
 - Rain streaks running down walls and windows.
 - Snow deformation (footprints, tire tracks) and snow geometry (displaced drifts).
@@ -1004,6 +1012,12 @@ Built by work item `sprint-weather-build`. Where the code refined the sections a
 - **§ 3.3.** The precipitation's slant already followed `SceneWind`; a test now holds it. Cloth, the fluid
   simulation and the far impostors do not follow it yet.
 
+- **§ 6.4, far scatter.** Built after the third pass. The impostor cards take the prototype material's weather
+  response, the card's baked normal and the occlusion view, through the same `weather_apply` as the meshes, so a
+  rock keeps its snow and wetness at the mesh hand-over; the rain's extinction reaches them too. Like the grass,
+  only the color pipeline has a weather variant (`impostor.wgsl`'s `@surface-weather` blocks), built on the first
+  weather frame or by the terrain's weather warm.
+
 ### 18.3 Conformance audit (ADR-5823)
 
 Recorded by the v0.5.0 spec-conformance work, where the code already refined the sections above:
@@ -1015,11 +1029,45 @@ Recorded by the v0.5.0 spec-conformance work, where the code already refined the
 - **§ 6.5, spec 98.** The visibility-buffer resolve (`vis_resolve.wgsl`) shades through `shade_surface`, which is the
   lab forward body under `VISBUFFER`, so the weather block and its uniform branch are shared and not copied.
   `regia_render/tests/visbuffer_surface_weather.rs` holds it on lavapipe: a dry resolve equals the resolve without the
-  feature byte for byte, `wetness = 1` darkens the concrete by the forward path's amount and not the metal, and snow
-  settles on the floor and not the wall.
+  feature byte for byte, `wetness = 1` darkens the concrete by the forward path's amount, the wet metal matches the
+  dry plate at the film's roughness within the § 11 limit, and snow settles on the floor and not the wall.
 - **§ 11, opt-in.** The opt-in check is split in two: `with_no_config_nothing_turns_on` holds the resources, and
   `with_no_config_the_renderer_gets_the_frame_without_the_feature` holds the extracted frame (dry surface bit for bit,
   no precipitation extinction, no scene-wind override, nothing drawn); the dry-frame bytes are held by the two
   `regia_render` surface-weather suites. A whole-app frame comparison is left to v0.5.x.
 - **§ 8.** `render.precipitation` `drawn.splashes` counts a splash as drawn only while the renderer reports an
   occlusion view (§ 5.5: the splash shader culls every splash without it); `wanted.splashes` keeps the weather's ask.
+
+### 18.4 Lightning (ADR-16458)
+
+A strike is off until something calls `Weather::strike` or `render.weather_strike`. There is no thunder.
+
+- **Bolt.** Midpoint displacement from the cloud base down to the ground point, then coarser branches. The seed is a SplitMix64 stream. The geometry uses IEEE-754 add, subtract, multiply, divide and square root only, so the same strike hashes the same on every platform (`bolt_geometry_hash`).
+- **Flash.** Up to eight return strokes. Each decays as `1 / (1 + (Δt / τ)²)`. The sum fades over the last quarter of `duration_s` and is exactly zero from then on. `drive_lightning` (PostUpdate, before transform propagation) writes `SkyFlash` and keeps one emissive bolt mesh and one point light per live strike (at most eight; the oldest ends early).
+- **Light.** The sky background (HDR path), the cloud ambient and the fog in-scatter add the flash radiance. Surfaces take a shadowless fill of `π × radiance` from the source, combined with the sky body's fill by illuminance. An airless level ignores the flash resource. The LDR sky path does not add the flash. The bolt casts no shadow and does not light rain or snow.
+- **Uniform.** `SkyGpu` gains two `vec4` rows (`flash`). With no flash those rows are zero, so the shaded sky matches the sky without the rows. `OutdoorParams` carries `sky_flash` (default none), and the outdoor debug cache key includes that field.
+- **Agent.** `render.weather_strike` starts one strike. `render.set_weather` accepts the same object as `strike` and changes nothing when that object is bad (`F0002`). `render.get_weather` lists live strikes under `lightning`.
+
+### 18.5 Dust and ash (ADR-16458)
+
+Dust, ash and `Custom(n)` are dry precipitation kinds. `Auto`, `Rain`, `Snow` and `Sleet` are unchanged and draw no motes.
+
+- **Loading.** For a particulate kind, `precipitation²` is the loading (`PrecipitationRates.particulate`, `0..1`) and the water rates stay zero. Extinction is `3.912 × precipitation² / visibility_m` of the look (Koschmieder). Surfaces stay dry.
+- **Looks.** `config/weather.ron` is format v2. `particulates.dust` defaults to visibility 500 m, tint `(0.55, 0.42, 0.28)`, fall 0.4 m/s, size 1.5 mm, opacity 0.6. `particulates.ash` defaults to 800 m, `(0.25, 0.25, 0.25)`, 0.8 m/s, 3.0 mm, 0.8. `Custom(n)` uses `particulates.custom[n]`. A handle past the list uses the dust look at run time. A preset that names `Custom(n)` past the list fails validation and the file is refused. A v1 file still loads; the migrator rewrites only `format_version` from 1 to 2.
+- **Draw.** Motes use the snow budget: `cap(budget.snow) × particulate × density_scale`. They are the instances after the flakes in the flake draw. The index is salted with `0x68e31da4` so a mote does not take a flake's place. Diameter is `size_mm × (0.6 + 0.8 × hash)`. The occlusion view uses the look's fall speed only when particulate is above 0 and no water is falling; rain, else snow, still wins when either is falling.
+- **Uniform.** `PrecipGpu` gains `motes` and `mote_tint` (32 bytes) at the end. When particulate is 0 the flake instance count is unchanged, so those bytes add no pixels. The fog tint stays the air's grey; a look's tint colors the motes only.
+- **Blend.** A volume blend keeps the look of the side that has a loading, and mixes the two looks when both do.
+- **Agent.** No new method. `render.get_weather` `rates` includes `particulate`, and `precipitation_kind` is the label (`custom:N`). `render.set_weather` rejects `custom:N` past `particulates.custom` with `F0002` and changes nothing. `render.precipitation` `drawn` and `wanted` include `particulates`. Hail stays rejected.
+
+### 18.6 Objects that come out of the water (ADR-17430)
+
+An object that was in water stays wet when it leaves it and dries over a few seconds. The value is one number per object, `regia_scene::weather::ObjectWetness`. Where on the object the water reached is not tracked.
+
+- **Model.** Each fixed step `wet = max(immersion, wet × 0.5^(dt / half_life))`. `immersion` is the submerged fraction (`0..1`) of the body's floater. A soaked object reaches 1/64 after six half-lives out of the water. The first step strictly below 1/64 sets the value to 0. The half-life is `WaterSettings::dry_half_life_s`, 4.5 s by default. With 0 (or a non-finite value) no object is wetted and every wet value is 0.
+- **Source.** `regia_framework::buoyancy::update_object_wetness` runs in `FixedUpdate` after the two buoyancy systems. A dynamic body reuses the fraction those systems stored in the same step. A kinematic body gets no buoyancy, so its fraction is computed from its pose with the same functions. A static body stays dry. A body without a `Floater` or `HullFloater` has no fraction; a game may write `ObjectWetness` on it, and it dries by the same rule.
+- **Shading.** The object and its descendants take the rule of § 6.5 with `max(weather wetness × exposure, object wetness)`. Cover (§ 6.4) lowers only the weather's part: a roof does not dry a boat. Puddles and snow stay the weather's. A descendant with an `ObjectWetness` of its own keeps its own.
+- **Instance data.** The value is 8 bits in the coverage byte of the object block's override lanes (`skin.z`), with bit 64 of `skin.w` as the flag. A ghost or x-ray override needs that byte, so such an instance shows no object wetness. There is no new bind group or uniform.
+- **Cost.** A dry instance keeps zero lanes and its usual path. A wet instance draws like one with a render override: in the forward pass and not in the visibility buffer, without draw-list reuse, and not as a masked-culling occluder. On a tier with traced sun shadows it keeps the sun's shadow map rendered. A floating object is wet all the time, so this holds for as long as it floats. On the lite path one wet object switches the frame to the `LITE_SURFACE_WEATHER` variant, which is built ahead of time as soon as some entity has an `ObjectWetness`.
+- **Not in the simulation.** Physics and netcode never read the value. It is not in a state hash and not replicated: each client derives it from the body it simulates or receives.
+- **Agent.** `water.wetness { entity? }` reads the values. `water.set { dry_half_life_s }` and the settings panel's `panel.water.dry_half_life_s` set the half-life, and `water.state` reports it.
+- **Limits.** The full forward shader on Adreno leaves surface weather out (`FORWARD_TRIM`, ADR-3145), so objects stay dry there. On those GPUs an instance with a render override (a tint or a glow) shows no object wetness in the lite forward either: the trimmed shaders have no room for the wet bit and read the byte as coverage. The whole object is wetted, also when only its lower part was in the water.

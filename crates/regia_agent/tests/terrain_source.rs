@@ -455,13 +455,24 @@ fn inspect_with_a_cook_mapping_previews_world_bounds_before_apply() {
         app.world_mut(),
         &json!({"path":"heightfield.png","png":png,"mapping":"skew.json"}),
     )
-    .expect("preview of an unloadable mapping");
-    assert_eq!(skew["runtime_map"]["loadable"], false);
+    .expect("preview of an off-center mapping with distinct X/Z center");
+    assert_eq!(skew["runtime_map"]["loadable"], true);
+    assert_eq!(skew["runtime_map"]["grid_origin"], json!([14.0, 15.0]));
+    let far = json!({"schema":2,
+        "grid":{"cols":3,"rows":3,"cell_m":0.04,"sample0_x_m":1000000.0,"sample0_z_m":1000000.0},
+        "units":{"kind":"counts","meters_per_count":0.125,"zero_counts":1000}});
+    regia_agent::bake_export::write_atomic(&root.join("far.json"), far.to_string().as_bytes()).expect("far");
+    let unrep = inspect(
+        app.world_mut(),
+        &json!({"path":"heightfield.png","png":png,"mapping":"far.json"}),
+    )
+    .expect("preview of an unrepresentable mapping");
+    assert_eq!(unrep["runtime_map"]["loadable"], false);
     assert!(
-        skew["runtime_map"]["reason"]
+        unrep["runtime_map"]["reason"]
             .as_str()
             .expect("reason")
-            .contains("differs on X and Z")
+            .contains("terrain_mapping_unrepresentable")
     );
     let legacy_root = root.join("legacy.json");
     regia_agent::bake_export::write_atomic(&legacy_root, br#"{"size_m": 8}"#).expect("legacy");

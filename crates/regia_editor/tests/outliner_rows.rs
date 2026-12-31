@@ -157,7 +157,8 @@ fn prefab_rows_show_the_link_icon_and_overridden_ones_the_override_dot() {
     let mut harness = Harness::new();
     let update = harness.settle(world);
     let labels = labels(&update);
-    let link = labels.iter().filter(|l| l.as_str() == "\u{1f517}").count();
+    // The link is a line icon whose spoken name is what it marks.
+    let link = labels.iter().filter(|l| l.as_str() == "Prefab instance").count();
     assert_eq!(link, 2, "one link icon per instance row: {labels:?}");
     // The override dot is a button (it opens the Overrides window, ADR-7790) whose spoken name is
     // "Overrides" (a reader never speaks the "\u{25cf}" glyph), so it is a widget, not a label.
@@ -759,4 +760,52 @@ fn a_script_badge_finds_a_mod_loaded_from_outside_the_projects_mods_folder() {
         "the file is the mod's own, outside mods/: {reply}"
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Acceptance: `editor.scroll_view` moves the Outliner and leaves the selection identical, both the
+/// entities and their order.
+#[test]
+fn scrolling_the_outliner_leaves_the_selection_identical() {
+    use regia_editor::selection::Selection;
+
+    let mut app = app();
+    let world = app.world_mut();
+    let rows: Vec<Entity> = (0..200).map(|i| spawn(world, &format!("Row {i:03}"))).collect();
+    let mut panel = Harness::new();
+    panel.settle(world);
+    ok(
+        world,
+        "editor.select",
+        json!({ "entities": [rows[2].to_bits(), rows[1].to_bits()] }),
+    );
+    panel.settle(world);
+    let selected = format!("{:?}", world.resource::<Selection>());
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let before = ok(world, "editor.scroll_view", json!({ "view": "outliner" }));
+    assert!(before["max_y"].as_f64() > Some(1000.0), "{before}");
+
+    let asked = ok(
+        world,
+        "editor.scroll_view",
+        json!({ "view": "outliner", "y": 900 }),
+    );
+    assert_eq!(asked["queued"], true);
+    panel.settle(world);
+    let after = ok(world, "editor.scroll_view", json!({ "view": "outliner" }));
+    assert_eq!(after["queued"], false, "applied");
+    assert!((after["y"].as_f64().expect("y") - 900.0).abs() < 0.5, "{after}");
+    assert_eq!(format!("{:?}", world.resource::<Selection>()), selected);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+
+    // A position past the end stops at the end.
+    ok(
+        world,
+        "editor.scroll_view",
+        json!({ "view": "outliner", "y": 1e9 }),
+    );
+    panel.settle(world);
+    let end = ok(world, "editor.scroll_view", json!({ "view": "outliner" }));
+    let (y, max) = (end["y"].as_f64().expect("y"), end["max_y"].as_f64().expect("max"));
+    assert!((y - max).abs() < 0.5, "{end}");
+    assert_eq!(format!("{:?}", world.resource::<Selection>()), selected);
 }

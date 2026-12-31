@@ -5,8 +5,8 @@ into a folder you choose. It works offline: every template is built from sources
 samples and extension examples come from the engine checkout the editor runs from (`REGIA_ENGINE_DIR`, or the
 checkout around the executable; ADR-10544). Without a checkout (an installed or downloaded editor) only the project
 templates are listed, and a template's copy pins the published engine: every engine dependency is the public
-repository at the tag of the editor's version (`git:<repository>#v<version>`), the source `regia new` pins outside a
-checkout, and no `Cargo.lock` is seeded (ADR-13129). The same holds for New Project in the project browser and for
+repository at the tag the editor was released with (`git:<repository>#2026.12.24` for a weekly, `#v<version>` for a
+build without a release tag; ADR-16875), the source `regia new` pins outside a checkout, and no `Cargo.lock` is seeded (ADR-13129). The same holds for New Project in the project browser and for
 `editor.new_project`. Set `REGIA_ENGINE_DIR` to an engine checkout to list its samples and point new projects at it.
 
 A copy never edits the sample in place. **Open** copies the selected entry into `<folder>/<name>` and, when the copy

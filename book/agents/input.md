@@ -27,10 +27,10 @@ Raw event types and their fields (absent numbers read as 0):
 
 | `type` | Fields |
 |---|---|
-| `key` | `key` (physical key name, e.g. `KeyW`), `text` (logical key, defaults to `key`), `state` (`pressed`, or `released`/`up`) |
+| `key` | `key` (physical key name, e.g. `KeyW`), `text` (logical key, defaults to `key`), `state` (`pressed`, or `released`/`up`), `typed` (the text the press typed, sent as `TextTyped` after the key; a release or synthetic key types nothing), `synthetic` (`true`: a key already down when the window gained focus, marked with `KeySynthetic`; it gives no press until released and pressed again) |
 | `mouse_button` | `button` (`left`, `right`, `middle`, `back`, `forward`), `state` |
 | `cursor` | `x`, `y` (window pixels, y down) |
-| `wheel` | `dx`, `dy` (lines) |
+| `wheel` | `dx`, `dy` (lines by default), optional `unit` (`line` or `pixel`) |
 | `touch` | `id`, `phase` (`started`, `moved`, `ended`, `cancelled`), `x`, `y` |
 | `back` | none (sends `BackPressed`, the Android back button or gesture; unless `ClosePolicy::back_closes_primary` is off it closes the primary window) |
 
@@ -57,12 +57,62 @@ a malformed action value.
 | Rumble and phone vibration intensity | `input.haptics` | [Input assists](input-assists.md#rumble-intensity) |
 | On-screen touch zones, sticks and gestures | `input.touch_controls` | [Mobile lifecycle](mobile-lifecycle.md), [Android](../user-guide/android.md) |
 | SpaceMouse (desktop 6-DoF) | `input.spacemouse_status`, `input.spacemouse_inject`, `input.spacemouse_nav_defaults` | [SpaceMouse](spacemouse.md) |
+| Which OS device backends the app opened | `input.devices` | [Device backends](#device-backends) |
 | UI focus, layers and keyboard navigation | `ui.*` | [UI input and layers](ui-input.md) |
 | The prompt glyph for an action on a device | `input.glyph` | [Button-prompt glyphs](#button-prompt-glyphs) |
+| Keys held, just pressed, just released, or held across focus | `input.state` | [Keyboard state](#keyboard-state) |
 | What malformed input never does | — | [Hostile input](hostile-input.md) |
 
 To check what gameplay did with an input, assert on its effect with `play.wait_until` / `play.expect` (a component
 moved, a state changed), not on the action itself.
+
+## Keyboard state
+
+`input.state` reads the keys the `Keyboard` is reporting (ADR-14498). With no `keys` parameter it
+lists every key that is held, just pressed, just released, or held since before focus. Pass `keys`
+(at most 64 names, each at most 64 bytes) to ask about those keys even when every flag is false.
+Each row is `key`, `pressed`, `just_pressed`, `just_released`, `held_before_focus`.
+`os_gamepad_backend_opens` is how many times this process attempted to open the desktop gamepad
+backend. Read-only; permission `read`. An app with no `Keyboard` answers `input_not_installed`.
+
+```json
+{"method": "input.state", "params": {"keys": ["Space"]}}
+→ {"os_gamepad_backend_opens": 0, "keys": [{"key": "Space", "pressed": false, "just_pressed": false, "just_released": false, "held_before_focus": true}]}
+```
+
+## Mouse wheel
+
+`InputSource::MouseWheel { axis, direction }` is a button: each whole notch is one press that lasts
+one fixed step, with a released step between two pulses of the same direction (ADR-16514).
+`InputSource::wheel_up` is vertical positive and `wheel_down` is vertical negative.
+`InputSource::MouseWheelAxis` reads this frame's wheel in lines (positive is up on Y), once, on the
+frame's last fixed step. A button binding of the axis reads any motion as pressed.
+
+`play.inject_input` already accepts `type: "wheel"`. `dx` and `dy` are lines unless `unit` is
+`pixel` (40 pixels is one line). Omit `unit`, or set `line`. Any other string is error code `wheel_unit`
+and the batch writes nothing.
+
+```json
+play.inject_input {"events": [{"type": "wheel", "dy": 1}]}
+play.inject_input {"events": [{"type": "wheel", "dy": 40, "unit": "pixel"}]}
+```
+
+<!-- ignore-reason: an excerpt of a binding: the action set comes from the reader's input setup -->
+```rust,ignore
+InputConfig::new()
+    .action("NextWeapon", ActionKind::Button)
+    .action("Zoom", ActionKind::Axis1D)
+    .binding(Binding::new("NextWeapon", InputSource::wheel_up()))
+    .binding(Binding::new("Zoom", InputSource::mouse_wheel_axis(WheelAxis::Y)))
+```
+
+Rebinding a button action while the player scrolls stores one direction ("Mouse Wheel Up",
+"Mouse Wheel Down", "Mouse Wheel X+", "Mouse Wheel X-"). Rebinding an analog action stores the
+axis ("Mouse Wheel" or "Mouse Wheel X"). A chord can use the wheel only as its last step, because
+a notch cannot be held. Saved overrides are `format_version` 5. A wheel source is valid from
+version 4. Files from versions 1 through 4 load unchanged and the next save writes version 5.
+
+Error code: `wheel_unit`.
 
 ## Button-prompt glyphs
 
@@ -100,6 +150,30 @@ These resources are game-side Rust APIs; the connected-device inventory is also 
   dropped first. `PhoneVibration` is the matching scale for phone vibration.
 - On Android the D-pad of a gamepad arrives as arrow keys, not as pad buttons, so bind both when an
   action should follow the D-pad on every platform.
+
+## Android gamepads (ADR-16084)
+
+Buttons come from the numeric keycode of each key event (`NativeKeyInput`, written by the runner
+next to `KeyboardInput`); the right stick, analog triggers and hat come from the generated
+activity's controller-motion snapshot (`regia_platform::native_pad_axes`, mapped by
+`regia_input::pad_axes_from_native`). To check a build on a phone without a pad, register a
+virtual one with Android's shell `uinput` tool, which reads JSON commands (`register`, `inject`,
+`delay`) from stdin and keeps the device alive until its input ends:
+
+```text
+adb -s <device> shell uinput - < pad.jsonl   # Android sees a USB gamepad; logcat: "gamepad N connected"
+input.haptics                                # gamepads: [{ device, name }]
+```
+
+`pad.jsonl` registers Linux event codes (`BTN_A` 304 … `BTN_THUMBR` 318, `ABS_X`/`ABS_Y`/`ABS_Z`/
+`ABS_RZ` sticks, `ABS_GAS`/`ABS_BRAKE` triggers, `ABS_HAT0X`/`ABS_HAT0Y`) with each axis's range and
+`flat`, waits a few seconds for the app to see the device, then injects `[type, code, value]`
+triplets. Android maps them through `Generic.kl`, so buttons arrive as `KEYCODE_BUTTON_*`, sticks as
+`AXIS_X`/`Y`/`Z`/`RZ`, and triggers as `AXIS_GAS`/`AXIS_BRAKE` (Right/LeftTrigger). `BTN_B` arrives as
+East, not Back. `adb shell input` cannot move axes, and its `KEYCODE_BUTTON_*` key events are held until a pad is
+connected. The agent protocol has no new method: pads, buttons and axes read the same as on desktop.
+Android's default focus highlight is turned off by the activity, so a screenshot after a key or D-pad
+press shows the game, not a grey box.
 
 ## Independent Hold bindings (v0.5.1)
 
@@ -183,4 +257,36 @@ Read the pad's last reading from `Gamepads::pad(device).gyro` and the action fro
 the action's phase, not its value: aim only while `Actions::pressed("Look")` is true. A rate out of
 range, a non-number, or an `up` that is not three finite numbers (or is all zero) is `F0002` and the batch writes
 nothing; `play_inject_no_gamepads` in an app without `regia_input::InputPlugin`. Rebinding labels the source `Gyro`
-or `Gyro (World)`, and saved overrides that hold one are `format_version: 3` (older files load unchanged).
+or `Gyro (World)`. A gyro binding in saved overrides needs `format_version` 3 or later (older files load unchanged; the current file is version 4).
+
+## Fixed-step press frames
+
+`Actions::fixed_press_frames(name)` and `fixed_press_frames_for(player, name)` are the render-frame
+numbers of the device down edges the latest fixed steps of this frame delivered, in order
+(ADR-16432). A stepless frame leaves the list empty. Two downs of one button inside one step are
+both listed: down at frame 6, up at 7, down at 8, with four render frames per step, delivers
+`[6, 8]` on the step at frame 8, and `just_pressed_this_frame` is true on both 6 and 8. Hold, tap,
+release, pulse and chord triggers do not add a frame. `input.assists` reports the same list for
+player 0 as `fixed_press_frames`, omitting actions that have none.
+
+## Device backends
+
+`input.devices {}` reads `regia_input::InputDeviceStatus`: which OS device backends `InputPlugin` opened when the
+app was built (ADR-16463). Read-only; permission `read`.
+
+```json
+input.devices {}
+→ {"devices": false, "gamepad_backend": "none", "spacemouse": false}
+```
+
+| Field | Meaning |
+|---|---|
+| `devices` | `false` when the app was built with `InputPlugin::without_devices(config)` (or `InputPlugin::new(config).with_devices(false)`) |
+| `gamepad_backend` | `none` (no devices, or a build without the `devices` feature), `gilrs`, `gilrs_unavailable` (gilrs failed to start), `env_off` (`REGIA_GAMEPADS=off`), `gilrs_carried` (a stage carry kept the previous context), on FreeBSD `evdev`, `evdev_unavailable` and `evdev_carried` (the same three states of its evdev reader), `android`, `ios` or `web` |
+| `spacemouse` | whether the app has the SpaceMouse plugin (added by `InputPlugin` with devices, or by the app itself) |
+
+An app without devices still has every input message, resource, set and schedule: keyboard, mouse, touch and
+`play.inject_input` (raw `events` and `actions`) all work, and gamepad messages written by a test or the agent still
+fold into `Gamepads`. Use it for headless apps built many times in one process (test harnesses, batch tools): on
+Linux each gilrs context starts a hotplug thread with descriptors that outlive the app. Without `InputPlugin` the
+call answers `F0013`.

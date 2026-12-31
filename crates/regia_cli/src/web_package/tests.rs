@@ -771,3 +771,157 @@ fn nginx_direct_compressed_packs_keep_encoding_and_mime() {
         }
     }
 }
+
+/// A page pack's chunk is served as it is on disk; every other file by its encoded size.
+#[test]
+fn chunk_files_transfer_at_their_size_on_disk() {
+    let chunk = file(
+        "packs/beach-0123456789abcdef.fpak.c00000",
+        FileRole::EagerPack,
+        1000,
+        10,
+    );
+    assert_eq!(chunk.transfer_bytes(), 1000);
+    assert_eq!(
+        file("regia-web-scene.json", FileRole::EagerPack, 1000, 10).transfer_bytes(),
+        10
+    );
+    for other in ["packs/a.fpak", "packs/a.c0", "packs/a.c0000x", "host/a.c00000"] {
+        assert!(!is_chunk_file(other), "{other}");
+    }
+}
+
+#[test]
+fn page_header_rules_isolate_every_file_and_the_check_finds_a_gap() -> Result<(), WebPackageError> {
+    let files = [
+        file("index.html", FileRole::Bootstrap, 1, 1),
+        file(
+            "single/game.wasm.br",
+            FileRole::Encoded {
+                of: "single/game.wasm".into(),
+                encoding: "br".into(),
+            },
+            1,
+            1,
+        ),
+        file("packs/a-0.fpak.c00000", FileRole::LazyPack, 1, 1),
+        file("LICENSE", FileRole::Notice, 1, 1),
+    ];
+    let rules = page_header_rules();
+    check_header_rules(&rules, &files)?;
+    check_isolation(&rules, &files)?;
+    assert_eq!(parse_headers_file(&render_headers_file(&rules))?, rules);
+    assert!(is_isolated(&rules) && !is_isolated(&header_rules()));
+
+    let error = check_isolation(&header_rules(), &files).expect_err("no isolation headers");
+    assert_eq!(error.code, "web_headers_invalid");
+    for path in ["/index.html", "/packs/a-0.fpak.c00000", "/LICENSE"] {
+        assert!(
+            error
+                .detail
+                .contains(&format!("{path}: Cross-Origin-Resource-Policy")),
+            "{error}"
+        );
+    }
+
+    // nginx drops inherited headers in a location that adds its own, so each one repeats them.
+    let nginx = render_nginx(&rules);
+    let locations = nginx
+        .lines()
+        .filter(|line| line.trim_start().starts_with("location "))
+        .count();
+    for (name, value) in ISOLATION_HEADERS {
+        assert_eq!(
+            nginx
+                .matches(&format!("add_header {name} \"{value}\" always;"))
+                .count(),
+            locations
+        );
+        assert!(nginx.contains(&format!("\nadd_header {name} {value} always;")));
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_diagnostics_check_the_isolation_headers() {
+    let page = isolated_diagnostics_html();
+    for want in [
+        "'false WRONG (see the rows below)'",
+        "['cross-origin-resource-policy', 'same-origin']",
+        "'../regia-web-scene.json': 'application/json'",
+        "WRONG (want ${n}: ${v})",
+        "needs the three Cross-Origin headers",
+    ] {
+        assert!(page.contains(want), "{want}");
+    }
+    assert!(!page.contains("matter only for the threaded variant"));
+}
+
+/// The scene index, the chunk files and the manifest have to agree.
+#[test]
+fn scene_check_finds_missing_changed_and_extra_chunks() -> Result<(), WebPackageError> {
+    const ROCKS: &str = "cooked/rocks.vgpack";
+    let config = PageConfig {
+        name: "rocks".into(),
+        scene: ROCKS.into(),
+        packs: Vec::new(),
+        geometry: vec![ROCKS.into()],
+        startup: Vec::new(),
+    };
+    let source = PageSource {
+        path: ROCKS.into(),
+        stem: "rocks".into(),
+        geometry: true,
+    };
+    let mut bytes = b"VGPK".to_vec();
+    bytes.resize(300_000, 7);
+    let pack = config.pack(&[(source.clone(), bytes)])?;
+    let error = config
+        .pack(&[(source, b"junk".to_vec())])
+        .expect_err("not a geometry pack");
+    assert_eq!(error.code, "web_page_invalid");
+
+    let mut shipped = pack.chunks.clone();
+    let index = pack.scene.to_json().expect("encode").into_bytes();
+    shipped.insert("regia-web-scene.json".into(), index);
+    let records = |shipped: &BTreeMap<String, Vec<u8>>| -> Vec<FileRecord> {
+        shipped
+            .iter()
+            .map(|(path, bytes)| FileRecord {
+                blake3: blake3_hex(bytes),
+                ..file(path, FileRole::EagerPack, bytes.len() as u64, 1)
+            })
+            .collect()
+    };
+    let problems = |shipped: &BTreeMap<String, Vec<u8>>, files: &[FileRecord]| {
+        page::scene_problems(files, &[], &|p| {
+            shipped
+                .get(p)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        })
+    };
+    let files = records(&shipped);
+    assert_eq!(files.len(), 3, "the index and two chunks");
+    assert_eq!(problems(&shipped, &files), Vec::<String>::new());
+
+    let last = pack.chunks.keys().next_back().expect("a chunk").clone();
+    let mut missing = shipped.clone();
+    missing.remove(&last);
+    assert!(problems(&missing, &records(&missing))[0].contains(&last));
+    let mut changed = shipped.clone();
+    changed.insert(last.clone(), b"other".to_vec());
+    assert!(problems(&changed, &records(&changed))[0].contains(&last));
+    let mut extra = shipped.clone();
+    extra.insert("packs/stale.fpak.c00000".into(), b"old".to_vec());
+    assert!(problems(&extra, &records(&extra))[0].contains("packs/stale.fpak.c00000: not named"));
+
+    let wrong = PackRef {
+        path: last,
+        blake3: blake3_hex(b"other"),
+        bytes: 5,
+    };
+    let found = page::scene_problems(&files, &[wrong], &|p| Ok(shipped[p].clone()));
+    assert!(found[0].contains("differs from its file record"), "{found:?}");
+    Ok(())
+}

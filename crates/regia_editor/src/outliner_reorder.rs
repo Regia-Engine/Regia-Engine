@@ -242,7 +242,7 @@ pub fn insert_entities(
 ) -> Result<InsertPlan, ReorderError> {
     let mut plan = plan_insert(world, entities, parent, index, keep_world)?;
     if let Some(mut command) = plan.command.take() {
-        command.apply(world);
+        command.apply_or_unwind(world);
         push_undo(world, command);
     }
     Ok(plan)
@@ -349,7 +349,7 @@ pub fn plan_move(world: &World, entities: &[Entity], up: bool) -> Result<MovePla
 pub fn move_siblings(world: &mut World, entities: &[Entity], up: bool) -> Result<MovePlan, ReorderError> {
     let mut plan = plan_move(world, entities, up)?;
     if let Some(mut command) = plan.command.take() {
-        command.apply(world);
+        command.apply_or_unwind(world);
         push_undo(world, command);
     }
     Ok(plan)

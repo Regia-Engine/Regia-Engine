@@ -27,8 +27,9 @@ changes, not every frame.
   `LightmapSurface::density_scale`. Its memory is one square rect of those texels in the bake's texel
   encoding (`rgb9e5`: 4 bytes a texel; `bc6h`, `astc_hdr`: 16 bytes per 4 × 4 block). Atlas padding and
   packing waste are not counted.
-- **GI.** The volume's probes are `x × y × z` at the probe spacing. Each probe takes 152 bytes in the runtime: an
-  8-byte meta record, five 16-byte SH records and a 4 × 4 moment map of 4-byte texels. The volume adds one
+- **GI.** A box's probes are `x × y × z` at its probe spacing; the volume's are the sum over the Bake panel's boxes.
+  Each probe takes 152 bytes in the runtime: an
+  8-byte meta record, five 16-byte SH records and a 4 × 4 moment map of 4-byte texels. Each box adds one
   48-byte brick. GI has no per-object texels. An object's row instead counts the probes inside its world
   bounds: the part of the volume it fills. Built-in shapes are left out, as the GI bake leaves them out.
 

@@ -95,6 +95,7 @@ fn counts_follow_the_baker_layout_rule() {
         center: [0.0; 3],
         size: [10.0, 4.0, 10.0],
         spacing: 2.0,
+        ..BakeVolume::default()
     };
     assert_eq!(v.counts(), [6, 3, 6]);
     assert_eq!(v.probe_count(), 108);
@@ -231,6 +232,7 @@ fn desc_text_is_deterministic_and_matches_the_v1_shape() {
         center: [1.0, 2.0, 3.0],
         size: [8.0, 4.0, 6.0],
         spacing: 1.5,
+        ..BakeVolume::default()
     };
     let settings = BakeSettings::from_quality(BakeQuality::High);
     let sun = BakeSun::default();
@@ -245,8 +247,8 @@ fn desc_text_is_deterministic_and_matches_the_v1_shape() {
         source: "/proj/assets/wall.gltf".to_string(),
         transform,
     }];
-    let text = desc_ron(&volume, &settings, &sun, &meshes);
-    assert_eq!(text, desc_ron(&volume, &settings, &sun, &meshes));
+    let text = desc_ron(&[volume], &settings, &sun, &meshes);
+    assert_eq!(text, desc_ron(&[volume], &settings, &sun, &meshes));
     let desc: Desc = ron::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     assert_eq!(desc.format_version, 1);
     let parsed_sun = desc.sun.expect("sun");
@@ -269,7 +271,7 @@ fn desc_text_is_deterministic_and_matches_the_v1_shape() {
     assert!(desc.bake.filter);
 
     // No meshes is a valid description too.
-    let bare = desc_ron(&volume, &settings, &sun, &[]);
+    let bare = desc_ron(&[volume], &settings, &sun, &[]);
     let desc: Desc = ron::from_str(&bare).unwrap_or_else(|e| panic!("{e}\n{bare}"));
     assert!(desc.meshes.is_empty());
 }
@@ -280,6 +282,7 @@ fn the_gizmo_is_a_box_with_a_lattice_and_follows_the_flags() {
         center: [0.0; 3],
         size: [4.0, 2.0, 4.0],
         spacing: 2.0,
+        ..BakeVolume::default()
     };
     let segments = volume_segments(&volume);
     let edges = segments.iter().filter(|s| s.2 == BAKE_VOLUME).count();
@@ -298,7 +301,7 @@ fn the_gizmo_is_a_box_with_a_lattice_and_follows_the_flags() {
     let mut world = World::new();
     assert!(bake_gizmo_segments(&world).is_empty(), "no state, no gizmo");
     world.insert_resource(BakePanelState {
-        volume,
+        volumes: vec![volume],
         ..BakePanelState::default()
     });
     assert_eq!(bake_gizmo_segments(&world).len(), 18);
@@ -307,7 +310,7 @@ fn the_gizmo_is_a_box_with_a_lattice_and_follows_the_flags() {
     {
         let mut state = world.resource_mut::<BakePanelState>();
         state.show_gizmo = true;
-        state.volume.size = [0.0, 1.0, 1.0];
+        state.volume_mut().size = [0.0, 1.0, 1.0];
     }
     assert!(
         bake_gizmo_segments(&world).is_empty(),
@@ -535,10 +538,10 @@ fn start_is_refused_without_a_project_or_with_a_bad_volume() {
 
     let (mut world, root) = world_with_project("start-bad");
     world.insert_resource(BakePanelState {
-        volume: BakeVolume {
+        volumes: vec![BakeVolume {
             size: [0.0, 1.0, 1.0],
             ..BakeVolume::default()
-        },
+        }],
         ..BakePanelState::default()
     });
     let err = call(&mut world, "editor.bake_start", &json!({})).expect_err("bad volume");
@@ -840,7 +843,7 @@ fn the_bake_panel_and_the_level_export_bake_the_frames_suns() {
     assert_eq!(extra[0].color, [1.0, 0.75, 0.5]);
     let volume = BakeVolume::default();
     let settings = BakeSettings::from_quality(BakeQuality::Normal);
-    let text = desc_ron_with_suns(&volume, &settings, &panel_sun, &extra, &[]);
+    let text = desc_ron_with_suns(&[volume], &settings, &panel_sun, &extra, &[]);
     let (desc, version) = regia_pt::bake_desc::GiBakeDescription::parse_versioned(&text)
         .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
     assert_eq!(version, 3, "{text}");
@@ -849,8 +852,8 @@ fn the_bake_panel_and_the_level_export_bake_the_frames_suns() {
     assert_eq!(desc.suns[0].color, [1.0, 0.75, 0.5]);
     assert_eq!(desc.suns[1].color, [1.0, 0.75, 0.5]);
     assert_eq!(
-        desc_ron_with_suns(&volume, &settings, &panel_sun, &[], &[]),
-        desc_ron(&volume, &settings, &panel_sun, &[]),
+        desc_ron_with_suns(&[volume], &settings, &panel_sun, &[], &[]),
+        desc_ron(&[volume], &settings, &panel_sun, &[]),
         "without extra lights the panel writes its v1 text"
     );
 
@@ -908,7 +911,7 @@ fn panel_and_export_v3_suns_agree_including_color() {
     assert_eq!(extra.len(), 1);
     let volume = BakeVolume::default();
     let settings = BakeSettings::from_quality(BakeQuality::Normal);
-    let panel_text = desc_ron_with_suns(&volume, &settings, &panel_sun, &extra, &[]);
+    let panel_text = desc_ron_with_suns(&[volume], &settings, &panel_sun, &extra, &[]);
     let (panel, v) = regia_pt::bake_desc::GiBakeDescription::parse_versioned(&panel_text)
         .unwrap_or_else(|e| panic!("{e:?}\n{panel_text}"));
     assert_eq!(v, 3, "{panel_text}");
@@ -949,4 +952,528 @@ fn panel_and_export_v3_suns_agree_including_color() {
         "both writers write the same suns, color included (ADR-10204)"
     );
     let _ = std::fs::remove_dir_all(&project);
+}
+
+/// The boxes of a saved description, as `regia bake-gi` reads them.
+fn described_boxes(desc: &Path) -> Vec<([f32; 3], [f32; 3], f32)> {
+    let text = std::fs::read_to_string(desc).expect("description");
+    let parsed = regia_pt::bake_desc::GiBakeDescription::from_ron(&text)
+        .unwrap_or_else(|e| panic!("the command refuses the description: {e}\n{text}"));
+    parsed
+        .validate()
+        .unwrap_or_else(|e| panic!("the command refuses the description: {e}\n{text}"));
+    parsed
+        .layout
+        .bricks
+        .iter()
+        .map(|b| (b.min, b.max, b.spacing))
+        .collect()
+}
+
+/// The boxes `editor.bake_get` reports, in the same form.
+fn reported_boxes(state: &Value) -> Vec<([f32; 3], [f32; 3], f32)> {
+    let corner = |v: &Value| -> [f32; 3] {
+        std::array::from_fn(|a| v[a].as_f64().unwrap_or_else(|| panic!("no corner in {state}")) as f32)
+    };
+    state["volumes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the state lists no volumes: {state}"))
+        .iter()
+        .map(|v| {
+            (
+                corner(&v["min"]),
+                corner(&v["max"]),
+                v["spacing"].as_f64().expect("spacing") as f32,
+            )
+        })
+        .collect()
+}
+
+fn three_boxes() -> Value {
+    json!([
+        { "center": [0, 4, 0], "size": [64, 8, 64], "spacing": 4 },
+        { "min": [-10.3, 0.1, -7.7], "max": [-2.6, 3.4, 5.9], "spacing": 0.7 },
+        { "min": [20, 0, 20], "max": [28, 6, 28], "spacing": 1 }
+    ])
+}
+
+/// A `regia` stand-in that writes the volume and reports success.
+#[cfg(unix)]
+const BAKE_OK: &str = r#"printf 'volume' > "$4"; echo '{"ok": true}'"#;
+
+/// Whole-level authoring: every box set on the tab is in the description the command gets, with
+/// the bounds and spacing the state reports.
+#[cfg(unix)]
+#[test]
+fn kib_editor_terrain_authoring_bake_describes_every_box() {
+    let (mut world, root) = world_with_project("many");
+    world.insert_resource(fake_regia(BAKE_OK));
+    call(
+        &mut world,
+        "editor.bake_set",
+        &json!({ "volumes": three_boxes() }),
+    )
+    .expect("set");
+    let done = call(&mut world, "editor.bake_start", &json!({ "wait": true })).expect("start");
+    assert_eq!(done["last"]["phase"], "succeeded", "{done}");
+    let boxes = described_boxes(&root.join("bake/level.editor.bake.ron"));
+    assert_eq!(boxes.len(), 3, "one brick for each box");
+    assert_eq!(boxes, reported_boxes(&done));
+    assert_eq!(boxes[1], ([-10.3, 0.1, -7.7], [-2.6, 3.4, 5.9], 0.7));
+    let probes: u64 = done["volumes"]
+        .as_array()
+        .expect("volumes")
+        .iter()
+        .map(|v| v["probes"].as_u64().expect("probes"))
+        .sum();
+    assert_eq!(done["probes"], probes);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Saved boxes come back in a new session with the bounds of the file, bit for bit, and a bake
+/// from there writes the same boxes.
+#[cfg(unix)]
+#[test]
+fn kib_editor_terrain_authoring_bake_boxes_survive_a_reload() {
+    let (mut world, root) = world_with_project("reload");
+    let desc = root.join("bake/level.editor.bake.ron");
+    let set = call(
+        &mut world,
+        "editor.bake_set",
+        &json!({ "volumes": three_boxes(), "save": true }),
+    )
+    .expect("set");
+    assert_eq!(set["saved"], true, "{set}");
+    let written = described_boxes(&desc);
+    assert_eq!(written.len(), 3);
+
+    let mut second = World::new();
+    second.insert_resource(EditorProject {
+        root: Some(root.clone()),
+    });
+    second.insert_resource(fake_regia(BAKE_OK));
+    let got = call(&mut second, "editor.bake_get", &json!({})).expect("get");
+    assert_eq!(reported_boxes(&got), written);
+    assert_eq!(got["saved"], true);
+    call(&mut second, "editor.bake_start", &json!({ "wait": true })).expect("start");
+    assert_eq!(described_boxes(&desc), written, "a bake keeps the saved boxes");
+
+    // An edit is not saved until it is asked for.
+    let edited = call(
+        &mut second,
+        "editor.bake_set",
+        &json!({ "select": 2, "spacing": 2 }),
+    )
+    .expect("edit");
+    assert_eq!(edited["saved"], false);
+    assert_eq!(edited["selected"], 2);
+    assert_eq!(edited["volume"]["spacing"], 2.0);
+    assert_eq!(described_boxes(&desc), written);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The boxes belong to the level: another level has its own, and going back finds unsaved ones.
+#[test]
+fn kib_editor_terrain_authoring_bake_boxes_follow_the_open_level() {
+    let (mut world, root) = world_with_project("levels");
+    let open = |world: &mut World, name: &str| {
+        world.insert_resource(crate::level_io::OpenLevel {
+            id: regia_scene::level::LevelId::default(),
+            path: Some(root.join(format!("assets/maps/{name}.level.ron"))),
+        });
+    };
+    open(&mut world, "harbor");
+    let set = call(
+        &mut world,
+        "editor.bake_set",
+        &json!({ "volumes": three_boxes() }),
+    )
+    .expect("set");
+    let harbor = reported_boxes(&set);
+    assert_eq!(harbor.len(), 3);
+    open(&mut world, "ridge");
+    let ridge = call(&mut world, "editor.bake_get", &json!({})).expect("get");
+    assert_eq!(reported_boxes(&ridge).len(), 1, "a new level starts with one box");
+    open(&mut world, "harbor");
+    let back = call(&mut world, "editor.bake_get", &json!({})).expect("get");
+    assert_eq!(reported_boxes(&back), harbor);
+    assert_eq!(back["saved"], false);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A description the editor cannot read is somebody's work: it is reported and never replaced.
+#[cfg(unix)]
+#[test]
+fn kib_editor_terrain_authoring_bake_keeps_an_unreadable_description() {
+    let (mut world, root) = world_with_project("unreadable");
+    let desc = root.join("bake/level.editor.bake.ron");
+    std::fs::create_dir_all(root.join("bake")).expect("dir");
+    std::fs::write(&desc, "(format_version: 1, layout: (bricks: [(min:").expect("write");
+    let before = std::fs::read(&desc).expect("read");
+    world.insert_resource(fake_regia(BAKE_OK));
+    for (method, params) in [
+        ("editor.bake_start", json!({ "wait": true })),
+        ("editor.bake_start", json!({ "dry_run": true, "wait": true })),
+        (
+            "editor.bake_set",
+            json!({ "volumes": three_boxes(), "save": true }),
+        ),
+    ] {
+        let err = call(&mut world, method, &params).expect_err(method);
+        assert_eq!(bake_error(&err), "bake_volumes_unreadable");
+        assert!(err.message.contains("level.editor.bake.ron"), "{}", err.message);
+        assert_eq!(
+            std::fs::read(&desc).expect("read"),
+            before,
+            "{method} replaced the file"
+        );
+    }
+    assert!(!root.join("assets/maps/level.fgiv").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A list with one bad box, a list that is too large or a bad index changes nothing.
+#[test]
+fn kib_editor_terrain_authoring_bake_refuses_bad_lists_whole() {
+    let (mut world, root) = world_with_project("refuse");
+    let set = call(
+        &mut world,
+        "editor.bake_set",
+        &json!({ "volumes": three_boxes(), "select": 1 }),
+    )
+    .expect("set");
+    let kept = reported_boxes(&set);
+    let good = json!({ "center": [0, 0, 0], "size": [4, 4, 4], "spacing": 1 });
+    // Each of the two boxes is inside the probe limit; together they are not.
+    let large = json!({ "center": [0, 0, 0], "size": [150, 150, 150], "spacing": 1 });
+    let refused = [
+        (
+            json!({ "volumes": [good, { "center": [0, 0, 0], "size": [4, 0, 4], "spacing": 1 }] }),
+            "volume 1",
+        ),
+        (json!({ "volumes": [] }), "at least one"),
+        (json!({ "volumes": [large, large] }), "probes"),
+        (json!({ "select": 3 }), "select"),
+        (json!({ "volumes": [good], "select": 1 }), "select"),
+    ];
+    for (params, says) in refused {
+        let err = call(&mut world, "editor.bake_set", &params).expect_err("refused");
+        assert_eq!(bake_error(&err), "bake_volume_invalid", "{params}");
+        assert!(err.message.contains(says), "{params}: {}", err.message);
+        let after = call(&mut world, "editor.bake_get", &json!({})).expect("get");
+        assert_eq!(reported_boxes(&after), kept);
+        assert_eq!(after["selected"], 1);
+    }
+    assert!(!root.join("bake").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The panel itself authors the list: add, pick, edit, remove and save, with accessible names.
+#[test]
+fn kib_editor_terrain_authoring_bake_panel_edits_the_box_list() {
+    use egui::accesskit::{Action, ActionData, Role};
+    let (mut world, root) = world_with_project("list-ui");
+    let ctx = egui::Context::default();
+    fn act(ctx: &egui::Context, world: &mut World, what: (Role, &str), how: (Action, Option<ActionData>)) {
+        crate::canvas_keys::test_input::act(ctx, [700.0, 1200.0], what, how, |ui| bake_panel(ui, world));
+    }
+    act(&ctx, &mut world, (Role::Button, "Add box"), (Action::Click, None));
+    act(&ctx, &mut world, (Role::Button, "Add box"), (Action::Click, None));
+    let got = call(&mut world, "editor.bake_get", &json!({})).expect("get");
+    assert_eq!(reported_boxes(&got).len(), 3);
+    assert_eq!(got["selected"], 2, "a new box is selected");
+
+    act(
+        &ctx,
+        &mut world,
+        (Role::RadioButton, "Box 2"),
+        (Action::Click, None),
+    );
+    act(
+        &ctx,
+        &mut world,
+        (Role::SpinButton, "Probe spacing"),
+        (Action::SetValue, Some(ActionData::NumericValue(1.25))),
+    );
+    let got = call(&mut world, "editor.bake_get", &json!({})).expect("get");
+    let spacings: Vec<f32> = reported_boxes(&got).iter().map(|b| b.2).collect();
+    assert_eq!(spacings, [2.0, 1.25, 2.0]);
+
+    act(
+        &ctx,
+        &mut world,
+        (Role::RadioButton, "Box 1"),
+        (Action::Click, None),
+    );
+    act(
+        &ctx,
+        &mut world,
+        (Role::Button, "Remove box"),
+        (Action::Click, None),
+    );
+    act(
+        &ctx,
+        &mut world,
+        (Role::Button, "Save boxes"),
+        (Action::Click, None),
+    );
+    let got = call(&mut world, "editor.bake_get", &json!({})).expect("get");
+    assert_eq!(got["saved"], true, "{got}");
+    let boxes = described_boxes(&root.join("bake/level.editor.bake.ron"));
+    assert_eq!(boxes, reported_boxes(&got));
+    assert_eq!(boxes.iter().map(|b| b.2).collect::<Vec<_>>(), [1.25, 2.0]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The viewport box, the memory estimate and the budget refusal cover the whole list.
+#[test]
+fn kib_editor_terrain_authoring_bake_gizmo_and_estimate_cover_every_box() {
+    let (mut world, root) = world_with_project("cover");
+    let set = call(
+        &mut world,
+        "editor.bake_set",
+        &json!({ "volumes": three_boxes() }),
+    )
+    .expect("set");
+    let edges = bake_gizmo_segments(&world)
+        .iter()
+        .filter(|s| s.2 != BAKE_LATTICE)
+        .count();
+    assert_eq!(edges, 36, "twelve edges for each box");
+    let (_, estimate) = crate::bake_estimate::methods().remove(0);
+    let estimate = estimate(&mut world, &json!({ "kind": "gi" })).expect("estimate");
+    assert_eq!(estimate["gi"]["probes"], set["probes"]);
+    assert!(
+        set["probes"].as_u64().is_some_and(|n| n > 867),
+        "more than the first box: {set}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A static mesh of the level: a box of half extents `half`, loaded as the editor loads one.
+fn static_box(world: &mut World, file: &str, half: [f32; 3], place: Affine3A) -> Entity {
+    use crate::mesh_source::{LoadedModel, ModelPart, ResolvedMesh};
+    let source = MeshSource::new(file, "");
+    let (vertices, indices) = regia_render::box_mesh(half);
+    let model = LoadedModel {
+        parts: vec![ModelPart {
+            mesh: Arc::new(regia_render::CpuMesh { vertices, indices }),
+            material: Arc::new(regia_render::CpuMaterial::default()),
+            material_name: "default".to_string(),
+        }],
+        collision_parts: Vec::new(),
+        aabb_min: -Vec3::from_array(half),
+        aabb_max: Vec3::from_array(half),
+    };
+    world
+        .spawn((
+            source.clone(),
+            GiMobility::Static,
+            GlobalTransform(place),
+            ResolvedMesh {
+                source,
+                model: Some(Arc::new(model)),
+                material: None,
+                parts: Vec::new(),
+                error: None,
+            },
+        ))
+        .id()
+}
+
+/// The bake command's view of the same files: `<x>_<y>_<z>.gltf` is a box of those half extents.
+struct BoxLoader;
+
+impl regia_pt::bake_meshes::BakeMeshLoader for BoxLoader {
+    fn load(&mut self, path: &Path) -> Result<regia_pt::bake_meshes::BakeMeshSource, String> {
+        let stem = path.file_stem().and_then(|s| s.to_str()).ok_or("no name")?;
+        let half: Vec<f32> = stem.split('_').filter_map(|n| n.parse().ok()).collect();
+        let half: [f32; 3] = half.try_into().map_err(|_| format!("{stem} is no box"))?;
+        let (vertices, indices) = regia_render::box_mesh(half);
+        let mesh = regia_pt::PtMesh {
+            positions: vertices.iter().map(|v| v.position).collect(),
+            normals: vertices.iter().map(|v| v.normal).collect(),
+            indices,
+            ..Default::default()
+        };
+        Ok(regia_pt::bake_meshes::BakeMeshSource {
+            parts: vec![regia_pt::bake_meshes::BakeMeshPart::plain(mesh, [0.5; 3])],
+        })
+    }
+}
+
+/// Two houses 2.5 m apart, a turned crate far away and a tower: three groups at the default margin.
+fn small_town(world: &mut World) {
+    use regia_core::math::Quat;
+    let at = |x: f32, y: f32, z: f32| Affine3A::from_translation(Vec3::new(x, y, z));
+    static_box(world, "4_3_4.gltf", [4.0, 3.0, 4.0], at(0.0, 3.0, 0.0));
+    static_box(world, "4_3_4.gltf", [4.0, 3.0, 4.0], at(10.5, 3.0, 1.3));
+    let turned = Affine3A::from_rotation_translation(Quat::from_rotation_y(0.6), Vec3::new(-60.2, 1.0, 40.7));
+    static_box(world, "1_1_2.gltf", [1.0, 1.0, 2.0], turned);
+    static_box(world, "2_9_2.gltf", [2.0, 9.0, 2.0], at(70.0, 9.0, -35.0));
+    // Left out by the bake, so by the boxes too: a movable mesh and a built-in shape.
+    let cart = static_box(world, "1_1_1.gltf", [1.0; 3], at(300.0, 1.0, 0.0));
+    world.entity_mut(cart).insert(GiMobility::Dynamic);
+    static_box(world, "builtin:cube", [0.5; 3], at(-300.0, 0.0, 0.0));
+}
+
+/// The boxes `regia bake-gi` places by itself for the description at `desc`: the file's own bricks,
+/// then the ones of `layout.auto_bricks`.
+fn command_boxes(desc: &Path, auto: &str) -> (Vec<regia_asset::baked_gi::DetailBrick>, usize) {
+    let text = std::fs::read_to_string(desc).expect("description");
+    let own = described_boxes(desc).len();
+    let with_auto = text.replacen(
+        "        ],\n    ),\n",
+        &format!("        ],\n        auto_bricks: Some({auto}),\n    ),\n"),
+        1,
+    );
+    assert_ne!(with_auto, text, "the layout block moved:\n{text}");
+    let job = regia_pt::bake_desc::GiBakeDescription::from_ron(&with_auto)
+        .unwrap_or_else(|e| panic!("{e}\n{with_auto}"))
+        .build_with(desc.parent().expect("dir"), &mut BoxLoader)
+        .unwrap_or_else(|e| panic!("{e}\n{with_auto}"));
+    (job.layout.bricks, own)
+}
+
+/// Whole-level placement is the bake command's own: the saved boxes are the bricks
+/// `layout.auto_bricks` lays over the same level.
+#[test]
+fn kib_editor_terrain_authoring_bake_fits_the_whole_level_like_the_command() {
+    for (params, auto, groups) in [
+        (json!({ "fit_level": true, "save": true }), "(spacing: 2.0)", 3),
+        // The houses stand 2.5 m apart, so this margin leaves each its own box.
+        (
+            json!({ "fit_level": true, "spacing": 0.75, "margin": 0.5, "save": true }),
+            "(spacing: 0.75, margin: 0.5)",
+            4,
+        ),
+        // Finer than the probe budget allows: both coarsen by the same factor.
+        (
+            json!({ "fit_level": true, "spacing": 0.1, "save": true }),
+            "(spacing: 0.1)",
+            3,
+        ),
+    ] {
+        let (mut world, root) = world_with_project("level");
+        small_town(&mut world);
+        let set = call(&mut world, "editor.bake_set", &params).expect("set");
+        assert_eq!(
+            reported_boxes(&set).len(),
+            groups,
+            "one box for each group: {set}"
+        );
+        assert_eq!(set["selected"], 0);
+        assert_eq!(set["saved"], true);
+        let desc = root.join("bake/level.editor.bake.ron");
+        assert_eq!(described_boxes(&desc), reported_boxes(&set));
+        let (bricks, own) = command_boxes(&desc, auto);
+        assert_eq!((own, bricks.len()), (groups, 2 * groups));
+        // `first_probe` counts on from brick to brick, so it differs by the probes of the file's own.
+        let placed = |bricks: &[regia_asset::baked_gi::DetailBrick]| {
+            let lattice = |b: &regia_asset::baked_gi::DetailBrick| (b.origin, b.spacing, b.counts, b.flags);
+            bricks.iter().map(lattice).collect::<Vec<_>>()
+        };
+        assert_eq!(placed(&bricks[..own]), placed(&bricks[own..]), "{auto}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// A level the boxes cannot be placed over changes nothing, on the tab or in the file.
+#[test]
+fn kib_editor_terrain_authoring_bake_refuses_to_fit_a_level_whole() {
+    let (mut world, root) = world_with_project("level-refuse");
+    let set = call(
+        &mut world,
+        "editor.bake_set",
+        &json!({ "volumes": three_boxes(), "select": 1, "save": true }),
+    )
+    .expect("set");
+    let desc = root.join("bake/level.editor.bake.ron");
+    let file = std::fs::read(&desc).expect("read");
+    let check = |world: &mut World, params: Value, code: Option<&str>, says: &str| {
+        let err = call(world, "editor.bake_set", &params).expect_err("refused");
+        match code {
+            Some(code) => assert_eq!(bake_error(&err), code, "{params}"),
+            None => {
+                let data = err.data.as_ref().expect("data");
+                assert!(data.get("bake_error").is_none(), "{params}: {err:?}");
+            }
+        }
+        assert!(err.message.contains(says), "{params}: {}", err.message);
+        let after = call(world, "editor.bake_get", &json!({})).expect("get");
+        assert_eq!(reported_boxes(&after), reported_boxes(&set), "{params}");
+        assert_eq!(after["selected"], 1, "{params}");
+        assert_eq!(std::fs::read(&desc).expect("read"), file, "{params}");
+    };
+    let fit = json!({ "fit_level": true, "save": true });
+    check(&mut world, fit.clone(), Some("bake_level_empty"), "static mesh");
+
+    small_town(&mut world);
+    for (key, value) in [
+        ("volumes", three_boxes()),
+        ("select", json!(0)),
+        ("fit_selection", json!(true)),
+        ("center", json!([0, 0, 0])),
+        ("size", json!([4, 4, 4])),
+    ] {
+        let mut params = fit.clone();
+        params[key] = value;
+        check(&mut world, params, None, key);
+    }
+    check(
+        &mut world,
+        json!({ "fit_level": true, "margin": -1, "save": true }),
+        Some("bake_volume_invalid"),
+        "margin",
+    );
+    check(
+        &mut world,
+        json!({ "fit_level": true, "spacing": 0, "save": true }),
+        Some("bake_volume_invalid"),
+        "spacing",
+    );
+
+    // A mesh that did not load has no size: a list without it would leave it unlit.
+    let lost = static_box(&mut world, "1_1_1.gltf", [1.0; 3], Affine3A::IDENTITY);
+    world
+        .entity_mut(lost)
+        .remove::<crate::mesh_source::ResolvedMesh>();
+    check(&mut world, fit, Some("bake_level_not_loaded"), "1_1_1.gltf");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The button does what the method does, with the selected box's spacing.
+#[test]
+fn kib_editor_terrain_authoring_bake_panel_fits_the_level() {
+    use egui::accesskit::{Action, Role};
+    let (mut world, root) = world_with_project("level-ui");
+    let ctx = egui::Context::default();
+    let press = |world: &mut World| {
+        crate::canvas_keys::test_input::act(
+            &ctx,
+            [700.0, 1200.0],
+            (Role::Button, "Boxes from level"),
+            (Action::Click, None),
+            |ui| bake_panel(ui, world),
+        );
+    };
+    call(&mut world, "editor.bake_set", &json!({ "spacing": 1.5 })).expect("set");
+    press(&mut world);
+    let got = call(&mut world, "editor.bake_get", &json!({})).expect("get");
+    assert_eq!(reported_boxes(&got).len(), 1, "an empty level keeps the list");
+    assert_eq!(got["last"]["code"], "bake_level_empty", "{got}");
+
+    small_town(&mut world);
+    press(&mut world);
+    let pressed = call(&mut world, "editor.bake_get", &json!({})).expect("get");
+    assert_eq!(reported_boxes(&pressed).len(), 3);
+    assert_eq!(pressed["volume"]["spacing"], 1.5);
+    let method = call(
+        &mut world,
+        "editor.bake_set",
+        &json!({ "fit_level": true, "spacing": 1.5 }),
+    )
+    .expect("set");
+    assert_eq!(reported_boxes(&pressed), reported_boxes(&method));
+    let _ = std::fs::remove_dir_all(root);
 }

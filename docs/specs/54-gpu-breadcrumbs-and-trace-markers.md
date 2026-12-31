@@ -44,6 +44,8 @@ is one `queue.submit` call.
 - `regia_render::gpu_health` (ADR-171): process-wide device-lost flag, `DeviceLostInfo { reason, message }`
   with `kind()` and `exit_code()`, uncaptured-error and out-of-memory counters, `note_exiting()` so a destroy
   during shutdown is not a loss (`counts_as_loss(reason, exiting)`), `DEVICE_LOST_EXIT_CODE = 3`.
+- `regia_render::gpu_health::on_device_lost` (ADR-16867): process-wide listeners that run inside the device-lost
+  callback, before the recovery and before the `DeviceLostHooks`.
 - `regia_render::DeviceLostHooks`: run once on a loss. The feedback plugin's hook calls
   `regia_framework::feedback::crash::write_device_lost_bundle(&DeviceLostInfo)`, which writes a feedback bundle
   (`.zip`, `BUNDLE_FORMAT = 1`) with `crash.txt` and `host.json` entries. `regia_crash` only uploads reports;

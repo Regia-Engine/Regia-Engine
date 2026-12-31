@@ -441,6 +441,10 @@ pub type StatsCache = (
 pub struct ParityState {
     /// The render profile the preview draws with (`None`: the editor's own quality).
     pub profile: Option<regia_render::RenderProfilePreset>,
+    /// Quality level the preview labels (`None`: the saved scheme's selected level).
+    pub quality_level: Option<String>,
+    /// Render tier named by [`Self::quality_level`] (or the scheme's selected level).
+    pub quality_tier: String,
     /// The node pinned in the preview (its value drawn on the shape instead of the material).
     pub pinned: Option<String>,
     /// The Stats strip: (code key, profile name) it was counted for, and the count.
@@ -471,6 +475,7 @@ impl ParityState {
         self.profile
             .map(regia_render::RenderProfilePreset::name)
             .hash(&mut h);
+        self.quality_level.hash(&mut h);
         self.pinned.hash(&mut h);
         h.finish()
     }
@@ -543,7 +548,7 @@ pub fn params_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor, pending: &mut V
     }
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.parity.add_name)
+            crate::controls::floor_singleline(ui, &mut editor.ui.parity.add_name)
                 .hint_text(tr!("ed-matgraph-editor-name-2", "name"))
                 .desired_width(110.0),
         );
@@ -646,7 +651,10 @@ fn decl_row_ui(
                 pending.push(reorder_edit(kind, &row.name, to));
             }
             let remove_button = crate::a11y_audit::name(
-                ui.small_button(tr!("ed-matgraph-editor-remove", "Remove")),
+                ui.add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-matgraph-editor-remove", "Remove"),
+                )),
                 egui::WidgetType::Button,
                 &tr!("ed-matgraph-editor-remove-2", "Remove { $name }", name = row.name),
             );
@@ -717,7 +725,7 @@ fn meta_ui(ui: &mut egui::Ui, row: &DeclRow, pending: &mut Vec<PendingEdit>) {
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-matgraph-editor-category", "Category"));
             let field = ui
-                .add(egui::TextEdit::singleline(&mut draft.category).desired_width(140.0))
+                .add(crate::controls::floor_singleline(ui, &mut draft.category).desired_width(140.0))
                 .labelled_by(label.id);
             let field = crate::a11y_audit::name(
                 field,
@@ -738,7 +746,7 @@ fn meta_ui(ui: &mut egui::Ui, row: &DeclRow, pending: &mut Vec<PendingEdit>) {
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-matgraph-editor-tooltip", "Tooltip"));
             let field = ui
-                .add(egui::TextEdit::singleline(&mut draft.tooltip).desired_width(200.0))
+                .add(crate::controls::floor_singleline(ui, &mut draft.tooltip).desired_width(200.0))
                 .labelled_by(label.id);
             let field = crate::a11y_audit::name(
                 field,
@@ -997,16 +1005,22 @@ fn row_value_ui(ui: &mut egui::Ui, editor: &MatGraphEditor, row: &DeclRow, pendi
             }
         }
         DeclKind::Texture => {
-            let Some(mut path) = graph.textures.get(row.index).map(|t| t.path.clone()) else {
+            let Some(texture) = graph.textures.get(row.index) else {
                 return;
             };
-            let before = path.clone();
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut path)
-                    .hint_text(tr!("ed-matgraph-editor-assets-png", "assets/….png"))
-                    .desired_width(140.0),
+            let (response, typed) = super::panel::draft_text(
+                ui,
+                ("declared-texture", &row.name),
+                editor.revision,
+                &texture.path,
+                true,
+                |field| {
+                    field
+                        .hint_text(tr!("ed-matgraph-editor-assets-png", "assets/….png"))
+                        .desired_width(140.0)
+                },
             );
-            let response = crate::a11y_audit::name(
+            crate::a11y_audit::name(
                 response,
                 egui::WidgetType::TextEdit,
                 &tr!(
@@ -1015,7 +1029,7 @@ fn row_value_ui(ui: &mut egui::Ui, editor: &MatGraphEditor, row: &DeclRow, pendi
                     name = row.name
                 ),
             );
-            if response.lost_focus() && path != before {
+            if let Some(path) = typed {
                 pending.push(set_edit(row.name.clone(), DeclValue::Texture(path), None));
             }
         }
@@ -1120,5 +1134,38 @@ mod tests {
         assert_eq!(before[2][0], 0.9);
         assert_eq!(after[1][0], 0.9);
         assert!(super::super::model::diagnose(&g, None, None).ok);
+    }
+
+    /// A texture declaration's path is typed over several frames and committed once on Enter.
+    #[test]
+    fn texture_path_edit_survives_frames_and_commits() {
+        use crate::canvas_keys::test_input::{frame, key, text};
+        use egui::{Key, Modifiers};
+        let mut editor = MatGraphEditor::default();
+        editor.new_graph(None);
+        editor.doc.graph = graph();
+        let row = rows(&editor.doc.graph)
+            .into_iter()
+            .find(|r| r.kind == DeclKind::Texture)
+            .expect("texture row");
+        let ctx = egui::Context::default();
+        let mut pending = Vec::new();
+        let mut run = |events| {
+            frame(&ctx, [400.0, 120.0], events, |ui| {
+                row_value_ui(ui, &editor, &row, &mut pending);
+            });
+        };
+        run(vec![]);
+        run(vec![key(Key::Tab, Modifiers::NONE)]);
+        run(vec![]);
+        run(vec![key(Key::A, Modifiers::COMMAND)]);
+        run(vec![text("assets/")]);
+        run(vec![]);
+        run(vec![text("b.png")]);
+        run(vec![key(Key::Enter, Modifiers::NONE)]);
+        run(vec![]);
+        assert_eq!(pending.len(), 1, "one committed edit");
+        (pending.pop().expect("edit").change)(&mut editor.doc).expect("apply");
+        assert_eq!(editor.doc.graph.textures[0].path, "assets/b.png");
     }
 }

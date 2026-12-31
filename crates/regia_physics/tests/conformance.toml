@@ -53,7 +53,7 @@ run = "--test backend_parity"
 tag = "alpha"
 needs = ["bodies", "shapes-convex", "mesh", "heightfield", "queries", "events", "sensors", "ccd", "joints-core"]
 owner_lane = "phys2-facade-seam"
-notes = "Reference against candidate backend through the public facade; 13 scenes."
+notes = "Both sides step the Regia solver. The rapier stepper reference is retired (ADR-15726); the 13 scene asserts stay."
 
 [[row]]
 path = "crates/regia_physics/tests/bike_fixture_copy.rs"
@@ -130,6 +130,16 @@ path = "crates/regia_physics/tests/cloth_formats.rs"
 kind = "physics"
 package = "regia_physics"
 run = "--test cloth_formats"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/garment_format.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test garment_format"
 tag = "later"
 needs = ["bodies"]
 owner_lane = "S9b"
@@ -428,6 +438,16 @@ needs = ["bodies", "heightfield"]
 owner_lane = "S9a"
 
 [[row]]
+path = "crates/regia_physics/tests/textbook.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test textbook"
+tag = "later"
+needs = ["bodies", "shapes-convex"]
+owner_lane = "S9b"
+notes = "uses cloth; the rolling-ball check alone stays inside the alpha set"
+
+[[row]]
 path = "crates/regia_physics/tests/tqs2_sweep.rs"
 kind = "physics"
 package = "regia_physics"
@@ -675,7 +695,7 @@ run = "--test suite physics2d_removal::"
 features = ["physics2d"]
 tag = "2d"
 needs = ["bodies"]
-owner_lane = "none (2d stays on rapier2d)"
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
 
 [[row]]
 path = "crates/regia_physics/tests/suite/post05_api.rs"
@@ -715,7 +735,7 @@ run = "--test suite spawn_order_2d::"
 features = ["physics2d"]
 tag = "2d"
 needs = ["bodies"]
-owner_lane = "none (2d stays on rapier2d)"
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
 
 [[row]]
 path = "crates/regia_physics/tests/suite/spec15_conformance.rs"
@@ -745,7 +765,7 @@ run = "--test suite stack2d::"
 features = ["physics2d"]
 tag = "2d"
 needs = ["bodies", "queries", "sleeping"]
-owner_lane = "none (2d stays on rapier2d)"
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
 
 [[row]]
 path = "crates/regia_physics/tests/suite/swept_ccd.rs"
@@ -1795,7 +1815,7 @@ run = "--test solver_bench_scenes"
 tag = "rapier-only"
 needs = ["bodies", "shapes-convex", "queries", "sensors", "ccd", "joints-core", "joints-d6", "vehicle"]
 owner_lane = "phys2 baseline bench (ADR-14148)"
-notes = "builds the solver_baseline bench scenes on the rapier backend and reads rapier handles and poses"
+notes = "Scenes step the Regia solver. solver_baseline --engine rapier times a raw rapier3d box grid and is not this test."
 
 [[row]]
 path = "crates/regia_physics/tests/event_step_order.rs"
@@ -1873,10 +1893,10 @@ path = "crates/regia_physics/tests/multibody_joints.rs"
 kind = "physics"
 package = "regia_physics"
 run = "--test multibody_joints"
-tag = "rapier-only"
+tag = "alpha"
 needs = ["bodies", "joints-core"]
 owner_lane = "phys2-v090-facade-vehicles-joints"
-notes = "reads the raw multibody joint set (FixedJointBuilder); the phys_v2 backend mirrors multibody joints into core joints, so the fixed-joint hold runs green on both backends"
+notes = "fixed, revolute and prismatic multibody joints created through PhysicsWorld::create_multibody_joint, a kinematic root and body despawn; joint removal and kinematic links are unit tests of the crate (src/backend/multibody_tests.rs)"
 
 [[row]]
 path = "crates/regia_physics/tests/vehicle_backend.rs"
@@ -1898,6 +1918,17 @@ needs = ["bodies", "shapes-convex", "ccd", "joints-core", "joints-d6"]
 owner_lane = "phys2 jointed wall CCD (ADR-15123)"
 features = ["phys_v2"]
 notes = "twenty ragdolls into a 0.2 m wall at 50 m/s and at 100 m/s; zero segment centers finish behind the wall. Poses come from PhysicsPose. Beyond alpha: joints-d6"
+
+[[row]]
+path = "crates/regia_physics/tests/joints_gear_pulley_path.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test joints_gear_pulley_path"
+tag = "later"
+needs = ["bodies", "joints-core", "joints-d6"]
+owner_lane = "phys2 gear, pulley and path joints (ADR-16716)"
+features = ["phys_v2"]
+notes = "gear, rack-and-pinion, pulley and path joints through the ECS: one digest across runs, and an origin rebase keeps a pulley's points and rope length. Beyond alpha: joints-d6"
 
 [[row]]
 path = "crates/regia_physics/tests/feel_parity.rs"
@@ -1958,3 +1989,319 @@ tag = "later"
 needs = ["bodies", "vehicle"]
 owner_lane = "v091-veh-facade-vehicles"
 notes = "two scripted server runs of a networked facade vehicle match on physics digest and encoded NetVehicleState bytes (ADR-15624)"
+
+[[row]]
+path = "crates/regia_physics/tests/contact_manifold_queries.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test contact_manifold_queries"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "mesh", "heightfield", "queries", "events"]
+owner_lane = "CONTACTQ"
+features = ["phys_v2"]
+notes = "phys_v2-only: geometry-only contact manifolds, sweeps with time of impact, signed distance, batch forms equal to serial calls, and report-only pairs (ADR-16082); the file is empty without the feature"
+
+[[row]]
+path = "crates/regia_physics/tests/execution_settings.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test execution_settings"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound", "heightfield"]
+owner_lane = "MANYBODIES2"
+features = ["phys_v2"]
+notes = "phys_v2-only: strict and fast mode at 1, 2, 4 and 8 workers end on one core state hash and facade digest (ADR-16071); compound shapes put it outside the alpha set; the file is empty without the feature"
+
+[[row]]
+path = "crates/regia_physics/tests/query_batch.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test query_batch"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound", "heightfield", "queries", "sensors"]
+owner_lane = "SPATIALBATCH"
+notes = "raycast, shapecast and overlap batches return the single calls' bits in input order at every worker count, after edits and from several threads (ADR-16072); compound shapes put it outside the alpha set"
+
+[[row]]
+path = "crates/regia_physics/tests/contact_batch_reuse.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test contact_batch_reuse"
+tag = "alpha"
+needs = ["bodies", "queries"]
+owner_lane = "CONTACTBATCH"
+features = ["phys_v2"]
+notes = "phys_v2-only: contact batches retain output, geometry and broad-phase buffers across repeated queries without changing simulation"
+
+[[row]]
+path = "crates/regia_physics/tests/debris_ground.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test debris_ground"
+tag = "alpha"
+needs = ["bodies", "heightfield", "ccd", "snapshot"]
+owner_lane = "PHYSDEBRIS"
+features = ["phys_v2"]
+notes = "a nine-point fracture hull stays above a slab, a height field and a triangle mesh"
+
+[[row]]
+path = "crates/regia_physics/tests/crossarch_probe.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test crossarch_probe"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound", "heightfield"]
+owner_lane = "CROSSARCHPROBE"
+notes = "cross-target digest probe of the default phys_v2 step through the ECS facade; compound shapes put it outside the alpha set"
+
+[[row]]
+path = "crates/regia_physics/tests/mass_removal_probe.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test mass_removal_probe"
+tag = "alpha"
+needs = ["bodies", "sensors"]
+owner_lane = "ITEMREMOVE5"
+notes = "mass removal measurement probe for static sensor bodies (ignored by default)"
+
+[[row]]
+path = "crates/regia_physics/tests/ordered_ray_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test ordered_ray_alloc"
+tag = "alpha"
+needs = ["bodies", "queries"]
+owner_lane = "ORDEREDRAY"
+notes = "warm caller-owned ray buffers allocate nothing on the serial ordered executor"
+
+[[row]]
+path = "crates/regia_physics/tests/resting_sensor_field.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test resting_sensor_field"
+tag = "alpha"
+needs = ["bodies", "sensors"]
+owner_lane = "ITEMREMOVE5"
+notes = "sensor overlap parity between dynamic-side and sensor-side sweeps in a resting sensor field"
+
+[[row]]
+path = "crates/regia_physics/tests/beach_pebble_cost.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test beach_pebble_cost"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "BEACHLAB"
+notes = "spaced dynamic pebble sphere step-cost proof on rapier pipeline (ADR-16534)"
+
+[[row]]
+path = "crates/regia_physics/tests/physics2d_core.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test physics2d_core"
+features = ["physics2d"]
+tag = "2d"
+needs = ["bodies", "shapes-convex", "mesh", "compound", "queries", "events", "sensors", "joints-core", "character"]
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
+notes = "end-to-end 2D shapes, chunked tilemap colliders, joints, triggers/events, spatial queries, and 2D character controller on regia_phys_core"
+
+[[row]]
+path = "crates/regia_physics/tests/physics2d_determinism.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test physics2d_determinism"
+features = ["physics2d"]
+tag = "2d"
+needs = ["bodies", "shapes-convex", "mesh", "compound", "queries", "events", "sensors", "joints-core", "character", "snapshot"]
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
+notes = "300-step Strict 2D mixed scene with snapshot rollback parity and pinned cross-architecture digests"
+
+[[row]]
+path = "crates/regia_physics/tests/multirotor.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test multirotor"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "FILMDRONE (multirotor flight, ADR-15927)"
+notes = "hover, flip-and-burn, chase speed, tumble recovery and bit-identical runs through the public facade; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/own_queries_bvh.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test own_queries_bvh"
+tag = "later"
+needs = ["bodies", "shapes-convex", "queries", "character"]
+owner_lane = "OWNQUERIES (indexed phys_v2 queries)"
+notes = "beyond alpha: character; dynamic steps, teleports, despawns, half-spaces, inside-start rays and character sweeps through the typed calls"
+
+[[row]]
+path = "crates/regia_physics/tests/aero_shell_scan.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aero_shell_scan"
+tag = "alpha"
+needs = ["bodies", "shapes-convex"]
+owner_lane = "aerodynamic shell (ADR-16960)"
+notes = "the scan of a shape: which surface counts, the thickness behind it, and a result that depends on the shape alone; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/aero_shell_loads.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aero_shell_loads"
+tag = "alpha"
+needs = ["bodies", "shapes-convex"]
+owner_lane = "aerodynamic shell (ADR-16960)"
+notes = "forces and torques against published values, energy and stability; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/aero_shell_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aero_shell_alloc"
+tag = "alpha"
+needs = ["bodies", "shapes-convex"]
+owner_lane = "aerodynamic shell (ADR-16960)"
+notes = "counting allocator: a warm load step of the shell allocates nothing; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/aero_invariance.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aero_invariance"
+tag = "alpha"
+needs = ["bodies", "shapes-convex"]
+owner_lane = "aerodynamic shell (ADR-17001)"
+notes = "seeded random bodies: splitting, order, rigid motion, mirroring and material leave the loads alone or change them in a known way; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/aircraft_shell.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aircraft_shell"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "snapshot"]
+owner_lane = "aerodynamic shell bodies (ADR-16987)"
+notes = "aircraft and plain bodies that take their loads from their shape: trim, hinged parts, rollback, file format; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/aero_fluid_loads.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aero_fluid_loads"
+tag = "alpha"
+needs = ["bodies", "shapes-convex"]
+owner_lane = "aerodynamic shell in water (ADR-17126)"
+notes = "air fallback, hydrostatics, surface continuity, hydrofoil lift, wedge entry, energy and thread-count parity; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/aero_fluid_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aero_fluid_alloc"
+tag = "alpha"
+needs = ["bodies", "shapes-convex"]
+owner_lane = "aerodynamic shell in water (ADR-17126)"
+notes = "counting allocator: a fluid load and step evaluation allocates nothing; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/phys_v2_own_store.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test phys_v2_own_store"
+tag = "later"
+needs = ["bodies", "shapes-convex", "queries", "snapshot", "debug-draw"]
+owner_lane = "OwnStore (ADR-15736)"
+notes = "beyond alpha: debug-draw; handle reuse, counts and membership, ECS edits, contacts, debug lines, bit-exact save and restore on the body store"
+
+[[row]]
+path = "crates/regia_physics/tests/coacd.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test coacd"
+tag = "alpha"
+needs = ["shapes-convex", "mesh"]
+owner_lane = "COACDFIN"
+notes = "collision-aware convex decomposition acceptance and exterior-union A/B metric (ADR-15487, ADR-17335)"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_fabric.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_fabric"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth; fabric presets in real units and sewn garments"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_garment.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_garment"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth; `.garment.ron` through the XPBD solver and the preview"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_garment_levels.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_garment_levels"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth; garment level changes, faults and mesh hand-over on the CPU reference"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_learned_contact.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_learned_contact"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth; learned contact on the CPU reference (the GPU module needs `cloth-gpu`)"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_learned_energy.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_learned_energy"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth; learned energies and gradients on the CPU reference (the GPU module needs `cloth-gpu`)"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_learned_net.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_learned_net"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth; learned network, solver loop and guard on the CPU reference (the GPU module needs `cloth-gpu`)"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_remesh_tear.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_remesh_tear"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth; stress-guided re-meshed tearing (ADR-17299)"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_remesh_tear_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_remesh_tear_alloc"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth; tearing steady state allocates nothing (ADR-17299)"

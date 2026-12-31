@@ -18,11 +18,13 @@
 //! - [`pops`]: a pop meter over the emitted draws (hard LOD switches, pop-ins and vanishes on
 //!   screen);
 //! - [`stress`]: a synthetic dense forest and a scripted flythrough with per-frame counters;
-//! - [`flight`]: the [`flight::ForestFlight`] resource the agent methods `terrain.forest_*` read.
+//! - [`flight`]: the [`flight::ForestFlight`] resource the agent methods `terrain.forest_*` read;
+//! - [`horizon`]: a fixed forest out to the horizon, quality tiers, and scatter LOD colors.
 
 pub mod corridor;
 pub mod flight;
 pub mod gaps;
+pub mod horizon;
 pub mod motion;
 pub mod pops;
 pub mod query;

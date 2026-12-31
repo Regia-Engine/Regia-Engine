@@ -2,8 +2,8 @@
 
 Cut a texture in the project into sprite images, either by a grid or by the islands of opaque
 pixels, and make a frame animation from the chosen sprites (ADR-13237). Editor-only: runtime hosts
-do not register this method. The cut writes existing formats only (PNG images and one
-`.atlas.ron`); no content format changes.
+do not register this method. The cut writes existing formats only: PNG images, one `.atlas.ron`,
+and, when an animation is requested, one `.spriteclip.data.ron`. No content format version changes.
 
 In the editor, open a texture in the asset viewer and expand **Cut into sprites**. Pick **By grid**
 (cell size, padding between cells, offset of the first cell; the cell count updates as you type) or
@@ -50,7 +50,12 @@ of the current row starts the next row, and each row runs left to right.
   right, each frame the size of the largest frame cell with smaller cells bottom-centered (the row
   layout `AnimatedSprite` plays from atlas page 0);
 - `assets/chars/hero.sprites.atlas.ron`, an atlas source listing every sprite (`hero_<i>`) and the
-  strip (`<animation>`), with image paths relative to the atlas.
+  strip (`<animation>`), with image paths relative to the atlas;
+- `assets/chars/hero.spriteclip.data.ron`, when an animation was requested: a sprite clip whose
+  sheet is the strip, whose cells are frame `i` at column `i` of row 0, whose `duration_ms` is
+  `1000 / fps` rounded into the legal range, and whose `fps` is the requested rate. A clip file
+  that omits `fps` loads as `0`, which means playback uses each frame's `duration_ms`. No clip
+  file is written when `animation` is empty.
 
 `sprites[].rect` is `[x, y, width, height]` in the sheet. `animation` is null when no animation was
 made, else `{name, image, frames, cells, frame_size, fps, row}`: `frames` is the frame count,

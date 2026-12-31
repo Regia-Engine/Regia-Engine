@@ -10,10 +10,11 @@
 //! here blocks the caller. TLS is the browser-trusted certificate the operator configures; the
 //! sealed Noise session inside the datagrams still runs end to end.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -22,13 +23,23 @@ use wtransport::tls::{Certificate, CertificateChain, PrivateKey};
 use wtransport::{Connection, Endpoint, Identity, ServerConfig};
 
 use super::{MAX_GRANT_ROUTE_BYTES, MAX_WEB_HELLO_BYTES, WebNetError};
+use crate::addr_block::AddrBlock;
 use crate::socket::MAX_DATAGRAM_BYTES;
 
 /// URL path prefix of a WebTransport route: `https://host/regia/<route>` (the same prefix as the
 /// WebSocket endpoint's).
 const ROUTE_PREFIX: &str = "/regia/";
 
+/// Most connections between their first packet and their hello, over all sources. A connection past
+/// it is refused before any TLS work.
+const MAX_OPENING_SESSIONS: usize = 2_048;
+/// Most of those from one address block (one IPv4 address or one IPv6 /64).
+const MAX_OPENING_PER_BLOCK: usize = 256;
+
 /// What the WebTransport endpoint accepts.
+///
+/// At most 2,048 connections, 256 of them from one IPv4 address or IPv6 /64, may be between their
+/// first packet and their hello; one past that is refused.
 #[derive(Clone)]
 pub struct WtEndpointConfig {
     /// UDP address to bind.
@@ -43,7 +54,8 @@ pub struct WtEndpointConfig {
     pub queue_records: usize,
     /// Accepted sessions waiting for the caller.
     pub pending_sessions: usize,
-    /// Seconds a session may take to send its hello stream.
+    /// Seconds a session may take to send its hello stream. Twice this bounds the time from its
+    /// first packet to the end of the hello.
     pub hello_timeout_s: u64,
 }
 
@@ -57,6 +69,47 @@ impl std::fmt::Debug for WtEndpointConfig {
             .field("pending_sessions", &self.pending_sessions)
             .field("hello_timeout_s", &self.hello_timeout_s)
             .finish_non_exhaustive()
+    }
+}
+
+/// Connections that have not sent their hello yet, by address block.
+#[derive(Debug, Default)]
+struct Opening {
+    blocks: Mutex<HashMap<AddrBlock, usize>>,
+}
+
+/// One connection's place in [`Opening`]; dropping it frees the place.
+struct OpeningSlot {
+    opening: Arc<Opening>,
+    block: AddrBlock,
+}
+
+impl Opening {
+    fn take(self: &Arc<Self>, from: SocketAddr) -> Option<OpeningSlot> {
+        let block = AddrBlock::of(from.ip());
+        let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        let all: usize = blocks.values().sum();
+        let own = blocks.get(&block).copied().unwrap_or(0);
+        if all >= MAX_OPENING_SESSIONS || own >= MAX_OPENING_PER_BLOCK {
+            return None;
+        }
+        blocks.insert(block, own + 1);
+        Some(OpeningSlot {
+            opening: self.clone(),
+            block,
+        })
+    }
+}
+
+impl Drop for OpeningSlot {
+    fn drop(&mut self) {
+        let mut blocks = self.opening.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = blocks.get_mut(&self.block) {
+            *n -= 1;
+            if *n == 0 {
+                blocks.remove(&self.block);
+            }
+        }
     }
 }
 
@@ -223,13 +276,21 @@ impl WtEndpoint {
             .name("regia-web-transport".into())
             .spawn(move || {
                 runtime.block_on(async move {
+                    let opening = Arc::new(Opening::default());
                     loop {
                         tokio::select! {
                             _ = &mut stop_rx => break,
                             incoming = endpoint.accept() => {
+                                let from = incoming.remote_address();
+                                let Some(slot) = opening.take(from) else {
+                                    tracing::debug!(target: "regia_net", %from, "web transport: too many connections opening");
+                                    incoming.refuse();
+                                    continue;
+                                };
                                 // Each session runs as its own task until it ends; nothing awaits it.
                                 drop(tokio::spawn(session(
                                     incoming,
+                                    slot,
                                     config.clone(),
                                     session_tx.clone(),
                                     thread_counters.clone(),
@@ -300,15 +361,19 @@ async fn read_hello(connection: &Connection) -> Option<Vec<u8>> {
     Some(hello)
 }
 
-async fn session(
-    incoming: IncomingSession,
-    config: Arc<WtEndpointConfig>,
-    sessions: SyncSender<(WtPeer, WtUpgrade)>,
-    counters: Arc<Counters>,
-) {
-    let Ok(request) = incoming.await else {
-        return;
-    };
+/// A connection whose request was accepted and whose hello is in.
+struct Opened {
+    connection: Connection,
+    origin: String,
+    route: String,
+    max_datagram: usize,
+    hello: Vec<u8>,
+}
+
+/// Everything before the hello is in: the QUIC and HTTP/3 handshakes, the request's checks and the
+/// hello stream. `None` when the session was refused or ended.
+async fn open(incoming: IncomingSession, config: &WtEndpointConfig, counters: &Counters) -> Option<Opened> {
+    let request = incoming.await.ok()?;
     let Some(origin) = request
         .origin()
         .filter(|o| config.allowed_origins.iter().any(|a| a == o))
@@ -316,7 +381,7 @@ async fn session(
     else {
         counters.refused_origin.fetch_add(1, Ordering::Relaxed);
         request.forbidden().await;
-        return;
+        return None;
     };
     // No query string: grants travel in the hello, never in a URL that access logs keep.
     let Some(route) = (!request.path().contains('?'))
@@ -325,17 +390,14 @@ async fn session(
     else {
         counters.refused_route.fetch_add(1, Ordering::Relaxed);
         request.not_found().await;
-        return;
+        return None;
     };
-    let Ok(connection) = request.accept().await else {
-        return;
-    };
+    let connection = request.accept().await.ok()?;
     let Some(max_datagram) = connection.max_datagram_size() else {
         counters.no_datagrams.fetch_add(1, Ordering::Relaxed);
         connection.close(1u32.into(), b"datagrams required");
-        return;
+        return None;
     };
-    let max_datagram = max_datagram.min(MAX_DATAGRAM_BYTES);
     let hello = tokio::time::timeout(
         Duration::from_secs(config.hello_timeout_s),
         read_hello(&connection),
@@ -344,8 +406,39 @@ async fn session(
     let Ok(Some(hello)) = hello else {
         counters.hello_failed.fetch_add(1, Ordering::Relaxed);
         connection.close(2u32.into(), b"hello required");
+        return None;
+    };
+    Some(Opened {
+        connection,
+        origin,
+        route,
+        max_datagram: max_datagram.min(MAX_DATAGRAM_BYTES),
+        hello,
+    })
+}
+
+async fn session(
+    incoming: IncomingSession,
+    slot: OpeningSlot,
+    config: Arc<WtEndpointConfig>,
+    sessions: SyncSender<(WtPeer, WtUpgrade)>,
+    counters: Arc<Counters>,
+) {
+    // The hello has its own timeout, with its own close code; twice it bounds the steps before
+    // the hello too, which a connection could otherwise hold open for as long as it answers pings.
+    let limit = Duration::from_secs(config.hello_timeout_s.saturating_mul(2));
+    let opened = tokio::time::timeout(limit, open(incoming, &config, &counters)).await;
+    drop(slot);
+    let Ok(Some(opened)) = opened else {
         return;
     };
+    let Opened {
+        connection,
+        origin,
+        route,
+        max_datagram,
+        hello,
+    } = opened;
     let (in_tx, inbound) = sync_channel(config.queue_records.max(1));
     let (outbound, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(config.queue_records.max(1));
     let closed = Arc::new(AtomicBool::new(false));

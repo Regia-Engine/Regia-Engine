@@ -375,3 +375,15 @@ path = "crates/regia_editor/src/inspector/number_steps.rs"
 rule = "sha"
 text = "commit ed1daf0bf001b61586d9930840f2f1394092c079,"
 reason = "the upstream Godot Engine commit on the continuation line of the \"Portions ported from\" header (docs/ported-sources.toml)"
+
+[[allow]]
+path = "crates/regia_core/src/windows_tz.rs"
+rule = "date"
+text = "2026-03-08 07:00Z starts daylight time; 2026-11-01 06:00Z ends it."
+reason = "the US Eastern transition instants the test checks the offset at"
+
+[[allow]]
+path = "crates/regia_core/src/windows_tz.rs"
+rule = "date"
+text = "2026-03-08 10:00Z is the Sunday rule's start (Pacific)."
+reason = "the US Pacific transition instant the test checks the offset at"

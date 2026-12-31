@@ -186,3 +186,43 @@ fn a_bad_config_or_collider_is_refused_with_its_code() {
     assert_eq!(fleet.bodies(), &before[..]);
     assert!(contacts.is_empty());
 }
+
+/// The lightest mass a collider may have still has a finite inverse: two such hulls at rest push
+/// apart to finite places. Anything lighter is refused before a body moves.
+#[test]
+fn a_mass_without_a_finite_inverse_is_refused() {
+    let resolve = |mass_kg: f32| {
+        let (mut fleet, _) = crossing();
+        let hull = HoverBody::at_rest([0.0, 0.0, 0.0], 0.0, &HoverParams::DEFAULT_HULL);
+        fleet.bodies_mut()[0] = hull;
+        fleet.bodies_mut()[1] = HoverBody {
+            pos: [0.5, 0.0, 0.0],
+            ..hull
+        };
+        let colliders = [HullCollider {
+            mass_kg,
+            ..HullCollider::DEFAULT
+        }];
+        let setup = HullContactSetup {
+            colliders: &colliders,
+            ..HullContactSetup::default()
+        };
+        let result = fleet.resolve_contacts(&setup, &mut Vec::new());
+        assert!(
+            fleet
+                .bodies()
+                .iter()
+                .all(|b| b.pos.iter().all(|v| v.is_finite()) && b.state.yaw_rate.is_finite()),
+            "mass {mass_kg}: {:?}",
+            fleet.bodies()
+        );
+        result
+    };
+    for mass in [1.0e-6, 1.0, 1.0e7] {
+        assert!(resolve(mass).expect("valid") > 0, "mass {mass}");
+    }
+    for mass in [1.0e-40, 1.0e-38, 9.0e-7] {
+        let err = resolve(mass).expect_err("refused");
+        assert_eq!((err.code(), err.field()), ("bad_collider", "mass_kg"));
+    }
+}

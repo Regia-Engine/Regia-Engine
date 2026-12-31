@@ -150,9 +150,12 @@ Give at most one of `into`/`at_original`, `sibling_of` and `replace`; more than 
 `Edit/Paste as sibling` (answers `{ pasted, parent }`) and `Edit/Paste replacing selection` (answers
 `{ pasted, replaced }`), both acting on the selection.
 
+To give entities part of the clipboard's source instead of a copy of it, use
+`editor.paste_attributes` ([Command safety](command-safety.md)).
+
 ## Entity references
 
-The row menu's Copy reference (guid) and Copy reference (path) put a text reference to the entity on
+The row menu's Copy reference (guid), Copy reference (path) and Copy link put a text reference to the entity on
 the system clipboard, for scripts and agents, and remember it for the Inspector: an entity field's
 Paste reference button sets the field to the copied entity (one undo step).
 
@@ -162,10 +165,12 @@ Paste reference button sets the field to the copied entity (one undo step).
   `[` inside a name is escaped with `\`. When earlier siblings (in Outliner order) share the name, the
   segment ends in `[n]` for the n-th such entity, counting from 0; `[0]` is never written. A path
   follows renames and moves, so it is for reading the hierarchy, not for long-lived links.
+- **link**: `regia://entity/<guid>`, for chat and issue text. Pasting any of the three into the command
+  palette jumps to the entity ([Keyboard layouts, mouse shortcuts and object jump](keyboard-and-palette.md)).
 
 | Method | Params | Answer |
 |---|---|---|
-| `editor.entity_reference_copy` | `entity`, `form` (`"guid"`, the default, or `"path"`) | `{ reference, form, entity }` |
+| `editor.entity_reference_copy` | `entity`, `form` (`"guid"`, the default, `"path"` or `"link"`) | `{ reference, form, entity }` |
 | `editor.entity_reference_resolve` | `reference` (a leading `/` means a path) | `{ entity, form }` |
 | `editor.entity_reference_paste` | `entity`, `component`, `field`, `reference` (absent = the last copied reference) | `{ before, after, changed, undoable }` |
 
@@ -186,7 +191,7 @@ already holds the entity). Refusals carry the code in `data.reason`:
 | `reference_no_path` | the entity has no hierarchy path |
 | `reference_malformed` | the reference is neither a guid nor a well-formed path |
 | `reference_not_found` | no entity has this guid or path (`F0003`) |
-| `reference_bad_form` | `form` is not `guid` or `path` |
+| `reference_bad_form` | `form` is not `guid`, `path` or `link` |
 | `reference_none_copied` | no `reference` given and nothing copied yet |
 | `reference_field_unknown` | the component or field does not exist on the entity |
 | `reference_field_not_entity` | the field does not hold an entity |

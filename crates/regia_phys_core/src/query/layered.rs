@@ -1274,6 +1274,26 @@ impl<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> LayeredGround<'a, T, I
         }
     }
 
+    /// The height of [`LayeredGround::floor_after_motion`] alone, bit for bit: the same floor
+    /// selection and terrain carry without the gradient or footprint-tilt samples.
+    #[must_use]
+    pub fn floor_height_after_motion(&self, from: [f32; 3], to: [f32; 3]) -> f32 {
+        let sel = self.select_floor(to);
+        let floor = sel.hit.height;
+        if self
+            .policy
+            .free_fall
+            .decision
+            .is_free_fall(sel.free_fall, sel.hit.height, to[1])
+            && let Some(height) = self.terrain_after_motion(from, to)
+            && height > floor
+        {
+            height
+        } else {
+            floor
+        }
+    }
+
     /// [`LayeredGround::floor_and_tilt`] at `to`, applying post-motion terrain carry if `to` fell
     /// into free fall (by `policy.free_fall.decision`) after moving from above-terrain `from`.
     #[must_use]

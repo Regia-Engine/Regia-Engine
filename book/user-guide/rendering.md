@@ -331,9 +331,12 @@ Limits:
 - It combines with `RenderOverride` (a tint still multiplies the base color).
 - A material with `fog: false` stays unfogged.
 - On Desktop High and Ultra HDR frames the outdoor composite (the physical atmosphere's aerial
-  perspective and froxel volumetric fog) runs after the forward pass and hazes the surface by its
-  depth, as it hazes a lit one. It leaves a `ClearMode::Color` background alone, so there a far
-  card reads bluer than a clear of the fog color.
+  perspective and froxel volumetric fog) runs after the forward pass. An opaque `UnlitFog` card
+  is drawn again after that composite, with the opaque colour pipeline, so it keeps the
+  forward result. A far card then matches a `ClearMode::Color` of the fog color. The solid clear
+  itself is left alone. A sky-layer draw with `fog: false` is issued after the froxel composite
+  when that pass runs, so the froxel haze does not cover it. An airless planet does not run the
+  froxel composite.
 - The entity draws in the forward pass (not the visibility buffer) and without subsurface.
 - On an HDR frame the near end goes through exposure and the tonemapper, as every unlit
   material does there.
@@ -431,6 +434,10 @@ allow each (Desktop High, Ultra and Deck). What the passes guarantee (ADR-1152):
   A long blur takes more samples than `samples` asks for (up to `MotionBlur::MAX_SAMPLES` per
   direction), so its taps stay about 4 px apart and the trail is continuous. Motion vectors that
   are NaN or infinite read as no motion.
+  To keep one object sharp while the rest blurs, add `ObjectMotionBlur` to it and set `scale` to 0.
+  With `scope: OwnMotion` the blur of a camera move stays on it, and `keep_spin: 1.0` on a wheel
+  keeps the blur of its turning. The limit also covers the meshes below the entity. See
+  [Object motion blur](../agents/object-motion-blur.md).
 - **Depth of field** caps the largest circle of confusion at
   `DepthOfField::MAX_CIRCLE_OF_CONFUSION_DIAMETER` (128 px): the blur loops are as long as the
   radius, so an unbounded value hung the GPU. A blurred foreground spreads its full radius over
@@ -483,6 +490,11 @@ submission and settlement belong outside this call. To hold the loading screen u
 prewarm the scene's required material graphs and settle them, then check the expected ready
 count, zero pending and zero failures. A frame can be presented while materials are pending.
 After settlement, the cumulative fallback-draw counter should stop increasing.
+
+A compile on the frame thread (a pipeline a frame needs at once) never waits behind warm
+workers: while they hold every slot it takes one more, so plan for one 256 MiB lane above the
+budget during a warm. Frame-thread compiles still wait for each other. Each thread's waits are in
+`regia_render::shared_build_waits()`.
 
 Each active compile reserves an estimated 256 MiB. Driver memory varies with the shader and backend.
 Compare observed process RSS growth with the OS peak for a representative cold load when sizing the budget.

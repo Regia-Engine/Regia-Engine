@@ -14,7 +14,8 @@
 //! trapped thread's Rust state is not trusted; its stack and TLS stay allocated). The main thread then
 //! retires that worker: the job it was running finishes as [`crate::JobError::Faulted`], jobs still parked
 //! for it go back to the queue, and later jobs go to the remaining workers (or run on the main thread once
-//! every worker retired), so installation order never stalls behind a faulted job.
+//! every worker retired), so installation order never stalls behind a faulted job. A worker of a ready pool
+//! that raises an `error` event is retired the same way.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -42,6 +43,18 @@ static TABLE: [Cell; CELLS] = [const {
     }
 }; CELLS];
 
+/// Free `cell` if `slot` is still parked in it. Its worker must be gone; the lock is then uncontended, unless
+/// that worker died holding it, and such a cell stays taken because nobody can use it again.
+fn unpark(cell: usize, slot: &Arc<JobSlot>) {
+    if let Some(c) = TABLE.get(cell)
+        && let Ok(mut g) = c.slot.try_lock()
+        && g.as_ref().is_some_and(|s| Arc::ptr_eq(s, slot))
+    {
+        *g = None;
+        c.busy.store(false, Ordering::Release);
+    }
+}
+
 /// Worker side: run the job parked in `cell`, as executor `worker`. Called by the generated worker module.
 #[wasm_bindgen]
 pub fn regia_web_jobs_worker_run(cell: u32, worker: u32) {
@@ -63,7 +76,7 @@ pub enum Bootstrap {
     Starting,
     /// Every worker instantiated the shared module.
     Ready,
-    /// A worker failed to load or instantiate.
+    /// A worker failed before every worker was ready.
     Failed,
 }
 
@@ -75,8 +88,43 @@ struct PoolState {
     failed: bool,
     failure: Option<String>,
     fault: Option<String>,
-    /// Workers that answered `fault` and are not retired yet (indices into `WorkerExecutor::workers`).
+    /// Workers in the pool.
+    total: u32,
+    /// Workers that gave their last answer (`closed`, or a fault): each counts once, whatever it sends later.
+    gone: Vec<usize>,
+    /// Workers that faulted and are not retired yet (indices into `WorkerExecutor::workers`).
     to_retire: Vec<usize>,
+}
+
+impl PoolState {
+    /// Whether this is `worker`'s last answer: true the first time.
+    fn last_answer(&mut self, worker: usize) -> bool {
+        let first = !self.gone.contains(&worker);
+        if first {
+            self.gone.push(worker);
+        }
+        first
+    }
+
+    /// `worker` can run no more jobs.
+    fn faulted(&mut self, worker: usize, why: Option<String>) {
+        if self.last_answer(worker) {
+            self.faulted += 1;
+            self.to_retire.push(worker);
+            self.fault = self.fault.take().or(why);
+        }
+    }
+
+    /// `worker` broke outside a job. While the pool starts that fails the pool, and the page can still fall
+    /// back to the single artifact; once it is ready the page is committed to it, so only the worker goes.
+    fn broke(&mut self, worker: usize, why: Option<String>) {
+        if self.total > 0 && self.ready >= self.total {
+            self.faulted(worker, why);
+        } else {
+            self.failed = true;
+            self.failure = self.failure.take().or(why);
+        }
+    }
 }
 
 /// Jobs the main thread runs per pump once every worker retired after faults.
@@ -93,7 +141,8 @@ pub struct PoolCounters {
     pub closed: u32,
     /// Workers terminated by the main thread.
     pub terminated: u32,
-    /// Workers retired because a job trapped their instance (they answer `fault`, not `closed`).
+    /// Workers retired because a job trapped their instance (they answer `fault`, not `closed`) or because
+    /// they raised an `error` event after the pool was ready.
     pub faulted: u32,
     /// Jobs posted to workers.
     pub posted: u64,
@@ -118,7 +167,10 @@ pub struct WorkerExecutor {
 impl WorkerExecutor {
     /// Start `n` (at least one) module workers from `worker_url` and post them the module and memory.
     pub fn spawn(worker_url: &str, n: u32) -> Result<Self, JsValue> {
-        let state = Rc::new(RefCell::new(PoolState::default()));
+        let state = Rc::new(RefCell::new(PoolState {
+            total: n.max(1),
+            ..PoolState::default()
+        }));
         let opts = web_sys::WorkerOptions::new();
         opts.set_type(web_sys::WorkerType::Module);
         let mut ex = WorkerExecutor {
@@ -142,27 +194,19 @@ impl WorkerExecutor {
                     let mut s = st.borrow_mut();
                     match msg.get(0).as_string().as_deref() {
                         Some("ready") => s.ready += 1,
-                        Some("closed") => s.closed += 1,
-                        Some("fault") => {
-                            s.faulted += 1;
-                            s.to_retire.push(index);
-                            if s.fault.is_none() {
-                                s.fault = msg.get(1).as_string();
+                        Some("closed") => {
+                            if s.last_answer(index) {
+                                s.closed += 1;
                             }
                         }
-                        _ => {
-                            s.failed = true;
-                            s.failure = msg.get(1).as_string();
-                        }
+                        Some("fault") => s.faulted(index, msg.get(1).as_string()),
+                        _ => s.broke(index, msg.get(1).as_string()),
                     }
                 });
             let st = Rc::clone(&state);
             let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
-                let mut s = st.borrow_mut();
-                s.failed = true;
-                if s.failure.is_none() {
-                    s.failure = Some("worker error event".to_owned());
-                }
+                st.borrow_mut()
+                    .broke(index, Some("worker error event".to_owned()));
             });
             w.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
             w.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -196,7 +240,7 @@ impl WorkerExecutor {
         self.state.borrow().failure.clone()
     }
 
-    /// The first fault a worker reported (the text of the trap that retired it).
+    /// The first fault that retired a worker (the text of the trap, or that it raised an `error` event).
     pub fn fault(&self) -> Option<String> {
         self.state.borrow().fault.clone()
     }
@@ -224,11 +268,16 @@ impl WorkerExecutor {
         )
     }
 
-    /// Terminate every worker now (after an orderly shutdown, or at once after a failed bootstrap).
+    /// Terminate every worker now (after an orderly shutdown, or at once after a failed bootstrap). Jobs
+    /// parked for them that they did not take never run; their cells are free again for a later pool of
+    /// this module.
     pub fn terminate(&mut self) -> u32 {
         for w in self.workers.drain(..) {
             w.terminate();
             self.counters.terminated += 1;
+        }
+        for (_, cell, slot) in self.posted.drain(..) {
+            unpark(cell, &slot);
         }
         self.counters.terminated
     }
@@ -244,14 +293,18 @@ impl WorkerExecutor {
         }
     }
 
-    /// Retire workers that answered `fault`: the job each was running finishes as faulted, and jobs still
-    /// parked for it go back to the front of the queue in submission order. The worker closed itself in the
-    /// same task that posted `fault`, so it takes no more cells.
+    /// Retire workers that faulted: the job each was running finishes as faulted, and jobs still parked for it
+    /// go back to the front of the queue in submission order. A worker that posted `fault` closed itself in the
+    /// same task; one that raised an `error` event may live on, so it is terminated first and takes no more
+    /// cells either way.
     fn retire_faulted(&mut self) {
         let retired = std::mem::take(&mut self.state.borrow_mut().to_retire);
         for worker in retired {
             if let Some(l) = self.live.get_mut(worker) {
                 *l = false;
+            }
+            if let Some(w) = self.workers.get(worker) {
+                w.terminate();
             }
             let mut back = Vec::new();
             self.posted.retain(|(w, cell, slot)| {
@@ -262,15 +315,8 @@ impl WorkerExecutor {
                 if slot.finished() || slot.fault() {
                     return false;
                 }
-                // Still queued: parked in its cell and never taken. Clear the cell (uncontended: its worker is
-                // gone) and run the job elsewhere.
-                if let Some(c) = TABLE.get(*cell)
-                    && let Ok(mut g) = c.slot.try_lock()
-                    && g.as_ref().is_some_and(|s| Arc::ptr_eq(s, slot))
-                {
-                    *g = None;
-                    c.busy.store(false, Ordering::Release);
-                }
+                // Still queued: parked in its cell and never taken. Run the job elsewhere.
+                unpark(*cell, slot);
                 back.push(Arc::clone(slot));
                 false
             });

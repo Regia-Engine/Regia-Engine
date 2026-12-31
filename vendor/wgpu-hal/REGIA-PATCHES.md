@@ -121,7 +121,7 @@ on `x86_64-pc-windows-msvc`). `Cargo.toml` now declares `links = "regia_wgpu_hal
 `cargo:api=1`; Cargo passes that to the build scripts of direct dependents as `DEP_REGIA_WGPU_HAL_API`. Upstream
 wgpu-hal has no `links` key, so the variable is absent there. `regia_render` depends on wgpu-hal directly (no new crate
 in the graph) only to read it, and sets `cfg(regia_vendored_wgpu_hal)` when the level is 1 or more; the DX12 disk cache
-calls compile only under that cfg. Level 2 adds the pipeline descriptor observer. Level 3 adds Vulkan present id and present wait (ADR-14604). Level 1 is the DXIL disk cache API (ADR-10973, ADR-11044); a patch that adds API
+calls compile only under that cfg. Level 2 adds the pipeline descriptor observer. Level 3 adds Vulkan present id and present wait (ADR-14604). Level 4 adds the queue submission observer. Level 1 is the DXIL disk cache API (ADR-10973, ADR-11044); a patch that adds API
 a dependent calls raises the level. At the next wgpu bump drop the key with the patches it describes.
 
 ## Pipeline descriptor observation (ADR-13206)
@@ -135,3 +135,31 @@ When a render pass attaches depth/stencil read-only (`depth_ops: None`), `wgpu-c
 ## Vulkan present id and present wait (ADR-14604)
 
 Upstream wgpu-hal exposes `VK_GOOGLE_display_timing` for present times but neither `VK_KHR_present_id` nor `VK_KHR_present_wait`, the only present-time interface desktop NVIDIA and Mesa drivers offer. `src/vulkan/regia_present_wait.rs` (original Regia code) holds a process-wide request, `vulkan::set_present_wait_wanted`, that `regia_render` turns on before it opens a windowed device. With it on, `Adapter::open_with_callback` (`src/vulkan/adapter.rs`) enables both extensions and chains `VkPhysicalDevicePresentIdFeaturesKHR` and `VkPhysicalDevicePresentWaitFeaturesKHR` when the device enables `VK_KHR_swapchain`, the adapter lists both extensions and `vkGetPhysicalDeviceFeatures2` reports both features. The native swapchain (`src/vulkan/swapchain/native.rs`) loads `vkWaitForPresentKHR` on such a device, chains a `VkPresentIdKHR` to a present the host tagged with `vulkan::Surface::regia_set_next_present_id`, and `vulkan::Surface::regia_wait_for_present` calls `vkWaitForPresentKHR` under the surface's swapchain lock, which acquire and present also take (the specification makes the swapchain externally synchronized for the call). `vulkan::Surface::regia_present_wait_enabled` tells the host whether a surface can be timed this way. The API level is 3. Portable tests: `cargo test -p regia_core --test vulkan_present_wait`. At the next wgpu bump: drop the patch if upstream wgpu exposes present id and present wait (or the newer `VK_EXT_present_timing`), otherwise re-apply it.
+
+## Mesa buffer size cap on FreeBSD (ADR-16069)
+
+Upstream caps `max_buffer_size` at `i32::MAX` on Linux and Android for every vendor but NVIDIA, because of Mesa. FreeBSD runs the same Mesa drivers, so `src/vulkan/adapter.rs` applies the cap to `target_os = "freebsd"` too. No other target changes. At the next wgpu bump: drop the patch if upstream covers FreeBSD, otherwise re-apply it.
+
+## Shutdown-stage timing and the opt-in GPU leak (ADR-16433)
+
+`src/regia_exit.rs` (original Regia code) wraps every `DynDevice` destroy, `DynQueue::wait_for_idle`,
+`DynSurface::unconfigure` and `DynSurface::discard_texture`. Each call adds its driver time to one of
+four stages (`surface`, `pipelines`, `buffers/textures`, `device/queue`). When
+`regia_exit::set_skip_gpu_teardown(true)` is set, those calls `mem::forget` the native object and do
+not enter the driver. The engine forgets the whole device afterwards, because the device's allocator
+would otherwise free memory blocks that still back the leaked objects. The default is off: destroys
+run as upstream wrote them. A browser build counts the calls without timing them, because
+`std::time::Instant::now` traps there. Portable tests: `cargo test --manifest-path vendor/wgpu-hal/Cargo.toml --lib regia_exit`.
+Re-evaluate at the coupled wgpu bump; upstream has no equivalent skip, so re-apply the wrappers.
+
+## Linux Vulkan acquire poll (ADR-15942)
+
+API level 4 adds `vulkan::Surface::regia_poll_next_acquire` on Linux. The configured native
+swapchain consumes the request once. It uses zero nanoseconds for both the previous submission's
+fence and `vkAcquireNextImageKHR`. A busy image may return `VK_NOT_READY` for a zero timeout.
+The HAL reports a timeout and keeps the acquire semaphore index for the next attempt. Revisit
+this patch when wgpu exposes a per-call timeout on its safe surface API.
+
+## Queue submission observer (spec 140 § 4 rule 1)
+
+iOS ends an app that submits GPU work in the background, so the engine counts submits made while it is suspended. The renderer's own queue wrapper cannot see a bake or a readback that submits on the `wgpu::Queue` directly. `src/submit_observer.rs` (original Regia code) holds one process-wide `fn()`, and the blanket `DynQueue::submit` in `src/dynamic/queue.rs`, which wgpu-core calls for every submission of every native backend, calls it first. `regia_render` installs the counter when it creates an instance. The API level is 5. Test: `cargo test -p regia_render --test kib_ios_lifecycle_platform_submits`. At the next wgpu bump: re-apply it unless wgpu offers a submission callback.

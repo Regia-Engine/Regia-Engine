@@ -350,9 +350,10 @@ fn x1_condensation_shell_is_150_to_300_m_and_gone_within_1_s() {
     assert!(!CrashBurst::default().shell, "humid air only: off by default");
 }
 
-/// X2: the blast ring runs at 343 m/s ± 10 % beyond 150 m and reaches 2 km at about 6 s.
+/// X2: the blast ring stays within 10 % of the front beyond 150 m (its middle half runs near sound)
+/// and reaches 2 km.
 #[test]
-fn x2_blast_ring_runs_at_343_m_s_to_2_km() {
+fn x2_blast_ring_runs_with_the_front_to_2_km() {
     let m = measure_crash_effect(&crash_dust(GroundClass::Snow, SHOW, CrashTier::Full, &earth()));
     band("front speed", m.front_speed, 0.9 * 343.0, 1.1 * 343.0);
     band("front error beyond 150 m", m.front_error, 0.0, 0.1);
@@ -609,7 +610,7 @@ fn library_scene() -> VfxScene {
 /// hook comes with it, and the blast reaches shot 4's camera `distance / 343` s later (± 1
 /// frame), not before.
 #[test]
-fn the_sequence_leads_with_contact_and_the_blast_arrives_at_the_speed_of_sound() {
+fn the_sequence_leads_with_contact_and_the_blast_arrives_with_the_front() {
     let mut scene = library_scene();
     let crash = CrashBurst {
         position: SITE,
@@ -636,7 +637,7 @@ fn the_sequence_leads_with_contact_and_the_blast_arrives_at_the_speed_of_sound()
             .iter()
             .any(|(f, k)| *f == detonation && *k == CrashEventKind::Crater(SHOW.crater()))
     );
-    let expected = blast_arrival_time(SITE, SHOT4) * 60.0;
+    let expected = blast_arrival_time(SHOW, SITE, SHOT4) * 60.0;
     let got = (arrival - detonation) as f32;
     assert!(
         (got - expected).abs() <= 1.0,
@@ -1301,7 +1302,7 @@ fn x2_the_dust_wall_runs_with_the_front_to_300_to_500_m_and_never_leads() {
                 1.15
             };
             // One ring ratio plus two frames of the front at 150 m.
-            let bound = 1.0 - 1.0 / ratio + 2.0 * 343.0 / 60.0 / 150.0;
+            let bound = 1.0 - 1.0 / ratio + 2.0 * SHOW.front().speed_at(150.0) as f32 / 60.0 / 150.0;
             assert!(lag <= bound, "{what}: wall lag {lag} over {bound}");
             band(&format!("{what} wall height"), m.wall_height, 10.0, 90.0);
             println!("{what}: {m:?}");
@@ -1325,7 +1326,7 @@ fn the_dust_wall_stays_behind_the_front_at_30_and_120_hz() {
         };
         let times: Vec<f32> = (1..=(2.0 * hz) as u32).map(|i| i as f32 / hz).collect();
         for snap in probe_effect(&def, Vec3::ZERO, Vec3::Y, settings, &times) {
-            let front = blast_front_radius(snap.time);
+            let front = blast_front_radius(SHOW, snap.time);
             for e in snap
                 .emitters
                 .iter()
@@ -1359,7 +1360,7 @@ fn the_wall_rings_spawn_on_the_fronts_clock() {
                 panic!("{}: planar", e.name);
             };
             assert!((speed.max / e.update.drag - r).abs() < 1e-2, "{}", e.name);
-            let lead = blast_arrival_seconds(r) as f32 - e.delay;
+            let lead = blast_arrival_seconds(SHOW, r) as f32 - e.delay;
             assert!((0.0..=0.03).contains(&lead), "{}: lead {lead}", e.name);
         }
     }
@@ -1415,7 +1416,7 @@ fn one_clock_run(listener: Vec3, sites: Vec<Vec3>) -> OneClock {
 
 /// ADR-1497: the camera shake (`BlastArrived`), the gust at the camera and
 /// the front radius all come from one clock. At shot 4's 3.3 km camera they land on one frame,
-/// the frame `distance / 343` after the detonation rounds up to (the framework's shock-shake rule).
+/// the frame the front's arrival rounds up to (the framework's shock-shake rule).
 #[test]
 fn the_shake_the_gust_and_the_front_reach_the_camera_on_one_frame() {
     let OneClock {
@@ -1428,17 +1429,17 @@ fn the_shake_the_gust_and_the_front_reach_the_camera_on_one_frame() {
     assert!((3_300.0..3_320.0).contains(&distance), "{distance}");
     assert_eq!(
         u64::from(arrival - detonation),
-        blast_arrival_step(distance, 60.0),
+        blast_arrival_step(SHOW, distance, 60.0),
         "the shake frame is the front's"
     );
-    assert_eq!(arrival - detonation, 579, "9.65 s at 60 Hz");
+    assert_eq!(arrival - detonation, 542, "9.02 s at 60 Hz");
     assert_eq!(
         gust_frames.first().copied(),
         Some(arrival),
         "the gust reaches the camera with the shake"
     );
     // The front is past the camera on that frame and short of it the frame before.
-    let at = |frame: u32| blast_front_radius((frame - detonation) as f32 / 60.0);
+    let at = |frame: u32| blast_front_radius(SHOW, (frame - detonation) as f32 / 60.0);
     assert!(at(arrival) + 0.01 >= distance && at(arrival - 1) < distance);
 }
 
@@ -1482,7 +1483,7 @@ fn gust_puffs_fire_as_the_front_passes_each_site() {
     // A site fires on the frame the front reaches it (the shake's rounding rule).
     let expect: Vec<u32> = sites
         .iter()
-        .map(|site| detonation + blast_arrival_step(SITE.distance(*site), 60.0) as u32)
+        .map(|site| detonation + blast_arrival_step(SHOW, SITE.distance(*site), 60.0) as u32)
         .collect();
     assert_eq!(puff_frames, expect);
     // More sites than the cap: the nearest to the camera fire.
@@ -1552,7 +1553,7 @@ fn the_grass_gust_follows_the_front_at_the_camera() {
         elapsed,
         prev_elapsed: elapsed - 1.0 / 60.0,
     };
-    let arrive = blast_arrival_seconds(d);
+    let arrive = blast_arrival_seconds(SHOW, d);
     let gust = grass_gust_for(&[front(arrive)], SHOT4).expect("gust");
     assert_eq!(gust.center, [SITE.x, SITE.z]);
     assert!((gust.radius - d).abs() < 0.5);
@@ -1616,4 +1617,32 @@ fn the_gust_puff_does_not_glow() {
             assert!(e.render.emissive <= 1.0, "{}", def.name);
         }
     }
+}
+
+/// A parked sequence's blast front stops bending the grass; it comes back when the layer resumes.
+#[test]
+fn a_parked_sequence_publishes_no_blast_front() {
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<BlastGusts>()
+        .add_systems(Update, publish_blast_gusts);
+    let mut sequence = CrashSequence::new(CrashBurst::default(), 0.05);
+    sequence.frame_elapsed = Some(1.0);
+    let entity = app.world_mut().spawn(sequence).id();
+    let fronts = |app: &App| app.world().resource::<BlastGusts>().fronts().len();
+    app.update();
+    assert_eq!(fronts(&app), 1, "the front runs");
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(regia_scene::layers::LayerParked {
+            restore: regia_scene::components::Visibility::default(),
+            inherited: false,
+        });
+    app.update();
+    assert_eq!(fronts(&app), 0);
+    app.world_mut()
+        .entity_mut(entity)
+        .remove::<regia_scene::layers::LayerParked>();
+    app.update();
+    assert_eq!(fronts(&app), 1);
 }

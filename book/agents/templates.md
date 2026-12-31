@@ -1,7 +1,8 @@
 # Starter content (agents)
 
-The engine ships one starter content pack, `core`, in `<engine>/starter-content/core/`
-(`docs/specs/61` § 4, ADR-12508). The engine's own generators made every asset in it:
+The engine ships two starter content packs in `<engine>/starter-content/<id>/`: `core` for 3D
+(`docs/specs/61` § 4, ADR-12508) and `core_2d` for 2D (`docs/specs/143` § 7, ADR-15291). The
+engine's own generators made every asset in `core`:
 
 - procedural textures and the materials built from them
 - the terrain layers
@@ -17,16 +18,48 @@ comes from a third-party pack, scanned data, or an image or mesh generator model
 | `terrain` | 1 | `terrain/core.terrain.layers.ron` v5: soil, grass, rock, sand, gravel and snow |
 | `meshes` | 8 | glTF primitives: cube, sphere, capsule, cylinder, plane, stairs, ramp and arch |
 
+### `core_2d`
+
+Every image is 16 px pixel art drawn by `regia_templates::starter::pixelgen`; the sounds and
+music come from the seeded synthesizer in `audiogen`, and the font from `fontgen`. The pack is
+CC0-1.0 only: any other license in it is `starter_license_rejected`, and so is a missing record.
+
+| Class | What |
+|---|---|
+| `sprites` | player sheets for side view and 8 directions (`idle`, `run`, `jump`, `fall`, `hurt`, `attack`; 8-direction sheets hold one row per direction, south first, clockwise), `enemy_slime`, `enemy_bat`, `enemy_beetle`, and `pickup_coin`, `pickup_key`, `pickup_heart`, `pickup_chest`, `pickup_flag`, all named in `sprites/sprites.atlas.ron` |
+| `tiles` | `tiles/terrain.png` with `tiles/terrain.atlas.ron` and `tiles/terrain.autotile.ron` v2: terrain `grass` (Blob47, two variants of the fill tile) and `stone` (Edge16), plus one-way platform and hazard tiles (spikes, lava, water) |
+| `backgrounds` | three 320x180 parallax layers: `parallax_far`, `parallax_mid`, `parallax_near` |
+| `props` | `props_small.png` (16x16 cells) and `props_tall.png` (16x32 cells), named in `props/props.atlas.ron` |
+| `ui` | `hud_icons.png` (heart, coin, key, timer) and the `frame_pause`, `frame_win` and `frame_lose` nine-slice frames, named in `ui/ui.atlas.ron` |
+| `fonts` | `regia_pixel.ttf`, a 5x7 pixel font covering printable ASCII |
+| `sfx` | `jump`, `land`, `coin`, `hit`, `hurt`, `death`, `door`, `checkpoint`, `win`, `lose`, `ui_click` (22050 Hz mono WAV) |
+| `music` | `loop_bright` and `loop_calm`, each a whole number of sequencer steps so it loops without a seam |
+
+The budget is 8 MB of source and 4 MB cooked. `cargo run -p regia_templates --example
+gen_starter_2d` rebuilds the pack and the template media below, byte-identical on every host.
+
+### Template media
+
+The gallery templates share HUD icons, the three frames and the UI font; the 3D templates
+(`first_person`, `third_person`, `top_down`, `net_game`) also share nine sounds and a music loop
+under `assets/audio/` and five meshes (`key`, `coin`, `door`, `flag`, `enemy`) under
+`assets/meshes/`. The files live once under `crates/regia_templates/templates/shared/`, each
+template's 512x288 `assets/thumbnail.png` under its own folder, and
+`regia_templates::template_binary_files(id)` lists the bytes a template ships. Every media file
+under a template's `assets/` folder needs a CC0-1.0 provenance record beside it in the engine
+tree; `cargo xtask check-provenance` fails otherwise.
+
 ## Pack files
 
 | File | Format | What it holds |
 |---|---|---|
 | `pack.ron` | `PackManifest` v1 | `id`, `version`, `min_engine`, `budget` (`source_mb`, `cooked_mb`, `per_class`), `classes` (class to asset ids), `locales_covered` |
-| `<asset>.provenance.ron` | `Provenance` v1 | `asset`, `origin` (`Generated { generator, seed, params_hash }`, `Authored`, `Imported`), `license`, `attribution_required`, `attribution_text`, `copyright_holder`, `created`, `content_hash` (`b3:<64 hex>` BLAKE3 of the asset bytes) |
+| `<asset>.provenance.ron` | `Provenance` v1 | `asset`, `origin` (`Generated { generator, seed, params_hash }`, `Authored`, `Assisted { author, process }`, `Imported`), `license`, `attribution_required`, `attribution_text`, `copyright_holder`, `created`, `content_hash` (`b3:<64 hex>` BLAKE3 of the asset bytes) |
 | `licenses.ron` | `LicenseManifest` v1 | every provenance record, the full text of each license used, and the asset count per license |
 | `ATTRIBUTION.md` | generated text | the credits page `regia_templates::starter::render_attribution` renders from `licenses.ron` |
 
-The license allow list is `CC0-1.0`, `MIT-0` and `OFL-1.1`. A file with a newer
+The license allow list is `CC0-1.0`, `MIT-0` and `OFL-1.1`; `core_2d` allows only `CC0-1.0`.
+`Assisted` is for content a person made with tool help; it is credited like `Authored`. A file with a newer
 `format_version` than the engine reads is refused as `starter_pack_corrupt`.
 
 ## Methods
@@ -114,7 +147,7 @@ These codes appear in `problems`:
 
 | Code | When |
 |---|---|
-| `starter_license_rejected` | a record is missing or unreadable, its license is off the allow list, it requires attribution but has no attribution text, or `licenses.ron` is unreadable, holds other records, miscounts them or lacks a license's text |
+| `starter_license_rejected` | a record is missing or unreadable, its license is off the allow list (CC0-1.0 only in `core_2d`), it requires attribution but has no attribution text, or `licenses.ron` is unreadable, holds other records, miscounts them or lacks a license's text |
 | `starter_pack_corrupt` | an asset is missing or listed twice, its hash differs from its record, a record names another asset, an asset id leaves the pack folder, or `ATTRIBUTION.md` is missing or differs from what `licenses.ron` renders |
 | `starter_budget_exceeded` | the source, cooked or a per-class budget is exceeded |
 | `starter_credit_missing` | a file has no credit line: a file in the pack folder that is not a listed asset, its provenance record or a pack record file; a listed asset whose record does not read (`content.starter_credits` only); a template `.rs` file without the MIT-0 SPDX first line; or a file with no row on the credits page |

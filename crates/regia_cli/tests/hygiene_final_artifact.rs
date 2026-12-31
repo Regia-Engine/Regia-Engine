@@ -1409,3 +1409,43 @@ fn sealed_fpak_is_audited_with_key_and_marked_uninspected_without_key() -> anyho
     assert_eq!(tampered_err.code, "package_hygiene_pak");
     Ok(())
 }
+
+/// A page pack ships a cooked file as chunk files (ADR-17446). The audit reads the joined file, so a
+/// string inside a compressed entry is found, and a chunk that starts like a container is not
+/// opened on its own.
+#[test]
+fn chunk_files_are_audited_as_the_file_they_split() -> anyhow::Result<()> {
+    let package = |label: &str, content: &[u8]| -> anyhow::Result<Dir> {
+        let dir = Dir::new(label)?;
+        let pak = fpak(content)?;
+        for (i, chunk) in pak.chunks(pak.len().div_ceil(3)).enumerate() {
+            dir.write(&format!("site/packs/beach-01.fpak.c{i:05}"), chunk)?;
+        }
+        dir.write("site/packs/rocks-02.vgpack.c00000", b"VGPK first chunk")?;
+        dir.write("site/packs/rocks-02.vgpack.c00001", &[0x1f, 0x8b, 8, 0, 1, 2, 3])?;
+        Ok(dir)
+    };
+    let clean = package("final-artifact-chunks", b"cooked level bytes")?;
+    let before = clean.listing();
+    let receipt = check_artifact(&clean.0.join("site"), &policy(), &options())?;
+    assert_eq!(receipt.hygiene.pak_entries_scanned, 1);
+    assert_eq!(clean.listing(), before, "the joined copy is removed");
+
+    let mut planted = vec![b'a'; 20_000];
+    planted.extend_from_slice(FORBIDDEN.as_bytes());
+    let planted = package("final-artifact-chunks-planted", &planted)?;
+    let error = check_artifact(&planted.0.join("site"), &policy(), &options()).expect_err("planted");
+    assert_eq!(error.code, "package_hygiene_failed");
+
+    // A lost chunk leaves a pak that cannot be read.
+    std::fs::remove_file(clean.0.join("site/packs/beach-01.fpak.c00001"))?;
+    let error = check_artifact(&clean.0.join("site"), &policy(), &options()).expect_err("gap");
+    assert_eq!(error.code, "package_hygiene_pak");
+
+    // Chunks with no first chunk are scanned as ordinary files.
+    let stray = Dir::new("final-artifact-chunks-stray")?;
+    stray.write("site/a.c00001", &gzip(FORBIDDEN.as_bytes()))?;
+    let error = check_artifact(&stray.0.join("site"), &policy(), &options()).expect_err("stray");
+    assert_eq!(error.code, "package_hygiene_failed");
+    Ok(())
+}

@@ -404,7 +404,32 @@ impl Mesh {
     /// This is the index-level entry point consumed by `TriIndex` adapters without re-implementing
     /// the BVH traversal.
     pub fn visit_overlap_ids(&self, local_aabb: Aabb, visit: &mut dyn FnMut(u32) -> bool) {
-        self.visit_overlap_impl(local_aabb, &mut |tri_idx, _a, _b, _c| visit(tri_idx as u32));
+        self.visit_overlap_ids_generic(local_aabb, |tri_idx| visit(tri_idx as u32));
+    }
+
+    /// Returns only the scaled counter-clockwise vertices of triangle `id`, skipping edge flags
+    /// and material lookup.
+    #[inline]
+    #[must_use]
+    pub fn triangle_vertices(&self, id: u32) -> Option<[Vec3; 3]> {
+        let idx = id as usize;
+        let tri = *self.data.triangles.get(idx)?;
+        let vertices = &self.data.vertices;
+        let v1 = vertices[tri.index1 as usize];
+        let v2 = vertices[tri.index2 as usize];
+        let v3 = vertices[tri.index3 as usize];
+        let s = self.scale;
+        if s.x == 1.0 && s.y == 1.0 && s.z == 1.0 {
+            return Some([v1, v2, v3]);
+        }
+        let ccw = s.x * s.y * s.z > 0.0;
+        let a = mul_vv(s, v1);
+        let (b, c) = if ccw {
+            (mul_vv(s, v2), mul_vv(s, v3))
+        } else {
+            (mul_vv(s, v3), mul_vv(s, v2))
+        };
+        Some([a, b, c])
     }
 
     /// Ray cast in mesh local space (`b3RayCastMesh`). Ties at the exact same fraction go to the
@@ -513,14 +538,13 @@ impl Mesh {
         best
     }
 
-    fn visit_overlap_impl(&self, bounds: Aabb, visit: &mut dyn FnMut(usize, Vec3, Vec3, Vec3) -> bool) {
+    #[inline]
+    fn visit_overlap_ids_generic<F: FnMut(usize) -> bool>(&self, bounds: Aabb, mut visit: F) {
         if self.data.nodes.is_empty() {
             return;
         }
-        let mesh_scale = self.scale;
-        let ccw = mesh_scale.x * mesh_scale.y * mesh_scale.z > 0.0;
         let Some((lo, hi)) = unscale_query_box(
-            mesh_scale,
+            self.scale,
             [bounds.lower.x, bounds.lower.y, bounds.lower.z],
             [bounds.upper.x, bounds.upper.y, bounds.upper.z],
         ) else {
@@ -544,7 +568,7 @@ impl Mesh {
         let mut node_idx = 0usize;
 
         loop {
-            let node = nodes[node_idx];
+            let node = &nodes[node_idx];
             if node.is_leaf() {
                 let tri_count = node.triangle_count();
                 let tri_offset = node.triangle_offset as usize;
@@ -559,16 +583,9 @@ impl Mesh {
                     let tri_max = max_v(v1, max_v(v2, v3));
                     if test_bounds_overlap(tri_min, tri_max, inv_min, inv_max)
                         && test_bounds_triangle_overlap(inv_center, inv_extent, v1, v2, v3)
+                        && !visit(tri_idx)
                     {
-                        let a = mul_vv(mesh_scale, v1);
-                        let (b, c) = if ccw {
-                            (mul_vv(mesh_scale, v2), mul_vv(mesh_scale, v3))
-                        } else {
-                            (mul_vv(mesh_scale, v3), mul_vv(mesh_scale, v2))
-                        };
-                        if !visit(tri_idx, a, b, c) {
-                            return;
-                        }
+                        return;
                     }
                 }
             } else {
@@ -600,6 +617,26 @@ impl Mesh {
             sp -= 1;
             node_idx = stack[sp];
         }
+    }
+
+    fn visit_overlap_impl(&self, bounds: Aabb, visit: &mut dyn FnMut(usize, Vec3, Vec3, Vec3) -> bool) {
+        let mesh_scale = self.scale;
+        let ccw = mesh_scale.x * mesh_scale.y * mesh_scale.z > 0.0;
+        let triangles = &self.data.triangles;
+        let vertices = &self.data.vertices;
+        self.visit_overlap_ids_generic(bounds, |tri_idx| {
+            let tri = triangles[tri_idx];
+            let v1 = vertices[tri.index1 as usize];
+            let v2 = vertices[tri.index2 as usize];
+            let v3 = vertices[tri.index3 as usize];
+            let a = mul_vv(mesh_scale, v1);
+            let (b, c) = if ccw {
+                (mul_vv(mesh_scale, v2), mul_vv(mesh_scale, v3))
+            } else {
+                (mul_vv(mesh_scale, v3), mul_vv(mesh_scale, v2))
+            };
+            visit(tri_idx, a, b, c)
+        });
     }
 
     /// Triangle `id` in scaled local space with its edge flags and material.
@@ -822,8 +859,16 @@ impl TriangleSource for Mesh {
         });
     }
 
+    fn visit_overlap_ids(&self, aabb: Aabb, visit: &mut dyn FnMut(u32) -> bool) {
+        self.visit_overlap_ids_generic(aabb, |tri_idx| visit(tri_idx as u32));
+    }
+
     fn triangle_by_id(&self, id: u32) -> Option<SourceTriangle> {
         self.scaled_triangle(id)
+    }
+
+    fn triangle_vertices_by_id(&self, id: u32) -> Option<[Vec3; 3]> {
+        self.triangle_vertices(id)
     }
 
     fn bounds(&self) -> Aabb {
@@ -1081,7 +1126,7 @@ impl BvhTriIndex {
             let aabb = Aabb { lower, upper };
             primitives.push(Primitive {
                 aabb,
-                center: aabb_center(aabb),
+                center: finite_aabb_center(aabb),
                 triangle_index: i,
                 bin_index: [0; 3],
             });
@@ -1105,7 +1150,7 @@ impl BvhTriIndex {
             }
             primitives.push(Primitive {
                 aabb,
-                center: aabb_center(aabb),
+                center: finite_aabb_center(aabb),
                 triangle_index: i,
                 bin_index: [0; 3],
             });
@@ -1346,6 +1391,18 @@ fn aabb_center(a: Aabb) -> Vec3 {
     (a.lower + a.upper).scale(0.5)
 }
 
+/// [`aabb_center`] for the index builders, which take any finite bounds: finite when the sum of the
+/// corners overflows. Mesh data keeps refusing such bounds.
+#[inline]
+fn finite_aabb_center(a: Aabb) -> Vec3 {
+    let c = aabb_center(a);
+    if c.is_finite() {
+        c
+    } else {
+        a.lower.scale(0.5) + a.upper.scale(0.5)
+    }
+}
+
 #[inline]
 fn aabb_area(a: Aabb) -> f32 {
     let d = a.upper - a.lower;
@@ -1555,7 +1612,7 @@ fn split_median(primitives: &mut [Primitive]) -> Split {
 
     let center_bounds = primitive_center_bounds(primitives);
     let d = center_bounds.upper - center_bounds.lower;
-    let c = (center_bounds.lower + center_bounds.upper).scale(0.5);
+    let c = finite_aabb_center(center_bounds);
 
     let (axis, pivot) = if d.x >= d.y && d.x >= d.z {
         (0usize, c.x)
@@ -2807,7 +2864,22 @@ impl DetState for MeshData {
                 &mut normals,
             )
             .ok_or_else(bad)?;
-            if derived_flags != flags || angles != edge_angles || derived_vertex_flags != vertex_flags {
+            if (derived_flags != flags || angles != edge_angles || derived_vertex_flags != vertex_flags)
+                && !planar_outline_ghost_patch_valid(
+                    &vertices,
+                    &triangles,
+                    MeshAdjacencyView {
+                        flags: &derived_flags,
+                        edge_angles: &angles,
+                        vertex_flags: &derived_vertex_flags,
+                    },
+                    MeshAdjacencyView {
+                        flags: &flags,
+                        edge_angles: &edge_angles,
+                        vertex_flags: &vertex_flags,
+                    },
+                )
+            {
                 return Err(bad());
             }
             let (starts, cliffs, entries) =
@@ -2852,6 +2924,77 @@ impl DetState for MeshData {
             vertex_ring_entries,
         })
     }
+}
+
+struct MeshAdjacencyView<'a> {
+    flags: &'a [u8],
+    edge_angles: &'a [i8],
+    vertex_flags: &'a [u8],
+}
+
+/// Validates that any difference between `derived` and `stored` adjacency comes strictly from
+/// planar-outline ghost boundary patches on vertical boundary edges (ADR-15433, ADR-15739).
+fn planar_outline_ghost_patch_valid(
+    vertices: &[Vec3],
+    triangles: &[MeshTriangle],
+    derived: MeshAdjacencyView<'_>,
+    stored: MeshAdjacencyView<'_>,
+) -> bool {
+    let mut expected_flags = derived.flags.to_vec();
+    let mut expected_vflags = derived.vertex_flags.to_vec();
+    for (tri_idx, tri) in triangles.iter().enumerate() {
+        let a = vertices[tri.index1 as usize];
+        let b = vertices[tri.index2 as usize];
+        let c = vertices[tri.index3 as usize];
+        let is_lower =
+            a.z < 0.0 && b.z < 0.0 && c.z > 0.0 && a.z == b.z && c.z == -a.z && b.x == c.x && b.y == c.y;
+        let is_upper =
+            a.z < 0.0 && b.z > 0.0 && c.z > 0.0 && b.z == c.z && b.z == -a.z && a.x == c.x && a.y == c.y;
+        if !is_lower && !is_upper {
+            return false;
+        }
+        let (ghost_edge, va, vb, concave_bit, inv_bit) = if is_lower {
+            (
+                1usize,
+                tri.index2 as usize,
+                tri.index3 as usize,
+                CONCAVE_EDGE_2,
+                INVERSE_CONCAVE_EDGE_2,
+            )
+        } else {
+            (
+                2usize,
+                tri.index1 as usize,
+                tri.index3 as usize,
+                CONCAVE_EDGE_3,
+                INVERSE_CONCAVE_EDGE_3,
+            )
+        };
+        let base = 3 * tri_idx;
+        for e in 0..3 {
+            if e != ghost_edge && stored.edge_angles[base + e] != derived.edge_angles[base + e] {
+                return false;
+            }
+        }
+        let stored_q = stored.edge_angles[base + ghost_edge];
+        let derived_q = derived.edge_angles[base + ghost_edge];
+        if stored_q != derived_q {
+            if derived_q != BOUNDARY_EDGE_ANGLE || stored_q == BOUNDARY_EDGE_ANGLE {
+                return false;
+            }
+            let flat_bits = concave_bit | inv_bit;
+            if (stored.flags[tri_idx] & flat_bits) == flat_bits && stored_q.unsigned_abs() <= 4 {
+                expected_flags[tri_idx] |= flat_bits;
+                expected_vflags[va] |= VERTEX_FLAT;
+                expected_vflags[vb] |= VERTEX_FLAT;
+            } else if stored_q < 0 {
+                expected_flags[tri_idx] |= concave_bit;
+                expected_vflags[va] |= VERTEX_CONCAVE;
+                expected_vflags[vb] |= VERTEX_CONCAVE;
+            }
+        }
+    }
+    expected_flags == stored.flags && expected_vflags == stored.vertex_flags
 }
 
 impl DetState for Mesh {
@@ -3142,5 +3285,24 @@ mod admission_tests {
                 "bad_value"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod split_range_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn bvh_tri_index_median_split_handles_large_finite_bounds() {
+        let bounds = [
+            ([-2.0e38, 0.0, 0.0], [-2.0e38, 0.0, 0.0]),
+            ([2.0e38, 0.0, 0.0], [2.0e38, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 2.0, 0.0], [0.0, 2.0, 0.0]),
+        ];
+        let index = BvhTriIndex::from_aabbs(&bounds, true);
+        assert_eq!(index.len(), 5);
     }
 }

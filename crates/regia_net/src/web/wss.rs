@@ -32,6 +32,11 @@ pub struct WssEndpointConfig {
     pub max_message_bytes: usize,
 }
 
+/// Bytes written but not yet taken by a socket that one [`WssPeer`] buffers, past which
+/// [`WssPeer::send_record`] refuses with `web_outbound_full` (a stalled browser): 1 MiB, about 16 s
+/// of a 64 KiB/s session. A message cap over 64 KiB raises it to 16 messages.
+const MAX_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+
 impl Default for WssEndpointConfig {
     /// No origins (accepts nothing); messages up to the native datagram cap.
     fn default() -> Self {
@@ -120,7 +125,8 @@ pub fn accept_wss<S: Read + Write>(
     };
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(config.max_message_bytes))
-        .max_frame_size(Some(config.max_message_bytes));
+        .max_frame_size(Some(config.max_message_bytes))
+        .max_write_buffer_size(MAX_WRITE_BUFFER_BYTES.max(config.max_message_bytes.saturating_mul(16)));
     let ws = accept_hdr_with_config(stream, callback, Some(ws_config)).ok();
     let accepted = upgrade.borrow_mut().take();
     match (ws, accepted) {
@@ -184,7 +190,7 @@ impl<S: Read + Write> WssPeer<S> {
     }
 
     /// Sends one record as a binary message. A message the socket buffered but could not flush yet
-    /// is sent; a full write buffer is `web_outbound_full`.
+    /// is sent; a full write buffer (1 MiB the browser has not taken) is `web_outbound_full`.
     pub fn send_record(&mut self, record: &[u8]) -> Result<(), WebNetError> {
         if record.len() > self.budget {
             return Err(WebNetError::Oversize {

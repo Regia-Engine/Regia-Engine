@@ -9,7 +9,7 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
 use regia_framework::character::{
     Character, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState, MovementMode,
-    use_rapier_character_controller,
+    use_physics_character_controller,
 };
 use regia_framework::traversal::nav::{TraversalCrowdAgent, TraversalNavPlugin};
 use regia_framework::traversal::{
@@ -60,7 +60,7 @@ fn app() -> App {
         .add_plugins(NavAuthoredLinksPlugin)
         .add_plugins(NavCrowdPlugin)
         .add_plugins(TraversalNavPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     app.insert_resource(two_floors());
     app.insert_resource(
         NavCrowd::new(NavCrowdConfig {

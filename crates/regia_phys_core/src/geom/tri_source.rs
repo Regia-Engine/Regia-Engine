@@ -38,9 +38,9 @@ use crate::constants::{FLT_MAX, PI};
 use crate::field::{DirtyCell, HeightDeltaEdit, HeightDeltaField, HeightDeltaHook};
 use crate::float::{det_max, det_min};
 use crate::geom::height::{
-    Diagonal, EdgeRule, GridConvention, GridFrame, HeightGrid, HeightHookResolver, HeightInterp, HeightPatch,
-    NoHeightHooks, PatchRule, PeakBound, TriangleForm, load_edge_rule_v2, load_edge_rule_with_hooks,
-    load_interp_v2, load_interp_with_hooks, load_patch_rule_v2, load_patch_rule_with_hooks, save_edge_rule,
+    Diagonal, EdgeRule, HeightGrid, HeightHookResolver, HeightInterp, HeightPatch, NoHeightHooks, PatchRule,
+    PeakBound, TriangleForm, load_edge_rule_v2, load_edge_rule_with_hooks, load_grid_head, load_interp_v2,
+    load_interp_with_hooks, load_patch_rule_v2, load_patch_rule_with_hooks, save_edge_rule, save_grid_head,
     save_interp, save_patch_rule,
 };
 use crate::hash::{Mix, StateHash};
@@ -117,8 +117,20 @@ pub trait TriangleSource {
     /// order. Stops early if `visit` returns `false`.
     fn visit_overlaps(&self, aabb: Aabb, visit: &mut dyn FnMut(SourceTriangle) -> bool);
 
+    /// Call `visit` for the stable id of every triangle overlapping `aabb` in local space, in the
+    /// same order as [`Self::visit_overlaps`]. Stops early if `visit` returns `false`.
+    fn visit_overlap_ids(&self, aabb: Aabb, visit: &mut dyn FnMut(u32) -> bool) {
+        self.visit_overlaps(aabb, &mut |tri| visit(tri.id));
+    }
+
     /// Return the triangle with the given stable `id`, or `None` if out of range or a hole.
     fn triangle_by_id(&self, id: u32) -> Option<SourceTriangle>;
+
+    /// Return only the counter-clockwise vertices of triangle `id` in local space, or `None` if
+    /// out of range or a hole.
+    fn triangle_vertices_by_id(&self, id: u32) -> Option<[Vec3; 3]> {
+        self.triangle_by_id(id).map(|tri| tri.vertices)
+    }
 
     /// Local-space bounding box of all triangles in this source.
     fn bounds(&self) -> Aabb;
@@ -450,6 +462,17 @@ fn grid_vertex_pos(grid: &HeightGrid, disp: Option<&HeightDeltaField>, c: usize,
     Vec3::new(x, y, z)
 }
 
+/// Center of `aabb`, also when the sum of its corners overflows.
+#[inline]
+fn box_center(aabb: Aabb) -> Vec3 {
+    let c = (aabb.lower + aabb.upper).scale(0.5);
+    if c.is_finite() {
+        c
+    } else {
+        aabb.lower.scale(0.5) + aabb.upper.scale(0.5)
+    }
+}
+
 /// Whether cell `(ix, iz)` is a hole, given the grid's cell mask and an optional per-cell material slice.
 #[inline]
 fn cell_is_hole(surf: HeightSurface<'_>, ix: usize, iz: usize) -> bool {
@@ -732,7 +755,7 @@ fn grid_vertex_flags(surf: HeightSurface<'_>, vx: usize, vz: usize) -> u8 {
                 vflag &= !VERTEX_FLAT;
             }
             if quantized < 0 {
-                vflag |= VERTEX_CONCAVE;
+                return vflag | VERTEX_CONCAVE;
             }
         }
     }
@@ -768,19 +791,35 @@ pub(crate) fn height_visit_overlaps(
     // Pad by one cell on each side so floating-point rounding on cell borders never misses a
     // touching triangle; the exact triangle-AABB test below filters precisely.
     let inv_s = 1.0 / f.spacing;
-    let min_col = (((aabb.lower.x - f.origin[0]) * inv_s).floor() as isize - 1).max(0) as usize;
-    let max_col = (((aabb.upper.x - f.origin[0]) * inv_s).floor() as isize + 1)
+    let min_col = (((aabb.lower.x - f.origin[0]) * inv_s).floor() as isize)
+        .saturating_sub(1)
+        .max(0) as usize;
+    let max_col = (((aabb.upper.x - f.origin[0]) * inv_s).floor() as isize)
+        .saturating_add(1)
         .clamp(0, (cell_cols - 1) as isize) as usize;
-    let min_row = (((aabb.lower.z - f.origin[1]) * inv_s).floor() as isize - 1).max(0) as usize;
-    let max_row = (((aabb.upper.z - f.origin[1]) * inv_s).floor() as isize + 1)
+    let min_row = (((aabb.lower.z - f.origin[1]) * inv_s).floor() as isize)
+        .saturating_sub(1)
+        .max(0) as usize;
+    let max_row = (((aabb.upper.z - f.origin[1]) * inv_s).floor() as isize)
+        .saturating_add(1)
         .clamp(0, (cell_rows - 1) as isize) as usize;
 
-    let box_center = (aabb.lower + aabb.upper).scale(0.5);
+    let box_center = box_center(aabb);
     let box_extent = aabb.upper - box_center;
 
     // Outer loop on rows (iz), inner loop on columns (ix) for strictly ascending cell index.
     for iz in min_row..=max_row {
+        let z0 = f.origin[1] + iz as f32 * f.spacing;
+        let z1 = f.origin[1] + (iz + 1) as f32 * f.spacing;
+        if aabb.lower.z - z1 > 0.0 || z0 - aabb.upper.z > 0.0 {
+            continue;
+        }
         for ix in min_col..=max_col {
+            let x0 = f.origin[0] + ix as f32 * f.spacing;
+            let x1 = f.origin[0] + (ix + 1) as f32 * f.spacing;
+            if aabb.lower.x - x1 > 0.0 || x0 - aabb.upper.x > 0.0 {
+                continue;
+            }
             if cell_is_hole(surf, ix, iz) {
                 continue;
             }
@@ -817,6 +856,110 @@ pub(crate) fn height_visit_overlaps(
             }
         }
     }
+}
+
+/// Visits overlapping triangle ids on a height surface without computing edge flags or materials.
+pub(crate) fn height_visit_overlap_ids(
+    surf: HeightSurface<'_>,
+    aabb: Aabb,
+    visit: &mut dyn FnMut(u32) -> bool,
+) {
+    let grid = surf.grid;
+    let f = grid.frame();
+    let cell_cols = grid.cols() - 1;
+    let cell_rows = grid.rows() - 1;
+    let diag = grid_diagonal(grid);
+
+    let grid_min_x = f.origin[0];
+    let grid_min_z = f.origin[1];
+    let grid_max_x = f.origin[0] + cell_cols as f32 * f.spacing;
+    let grid_max_z = f.origin[1] + cell_rows as f32 * f.spacing;
+    if aabb.upper.x < grid_min_x
+        || aabb.lower.x > grid_max_x
+        || aabb.upper.z < grid_min_z
+        || aabb.lower.z > grid_max_z
+    {
+        return;
+    }
+
+    let inv_s = 1.0 / f.spacing;
+    let min_col = (((aabb.lower.x - f.origin[0]) * inv_s).floor() as isize)
+        .saturating_sub(1)
+        .max(0) as usize;
+    let max_col = (((aabb.upper.x - f.origin[0]) * inv_s).floor() as isize)
+        .saturating_add(1)
+        .clamp(0, (cell_cols - 1) as isize) as usize;
+    let min_row = (((aabb.lower.z - f.origin[1]) * inv_s).floor() as isize)
+        .saturating_sub(1)
+        .max(0) as usize;
+    let max_row = (((aabb.upper.z - f.origin[1]) * inv_s).floor() as isize)
+        .saturating_add(1)
+        .clamp(0, (cell_rows - 1) as isize) as usize;
+
+    let box_center = box_center(aabb);
+    let box_extent = aabb.upper - box_center;
+
+    for iz in min_row..=max_row {
+        let z0 = f.origin[1] + iz as f32 * f.spacing;
+        let z1 = f.origin[1] + (iz + 1) as f32 * f.spacing;
+        if aabb.lower.z - z1 > 0.0 || z0 - aabb.upper.z > 0.0 {
+            continue;
+        }
+        for ix in min_col..=max_col {
+            let x0 = f.origin[0] + ix as f32 * f.spacing;
+            let x1 = f.origin[0] + (ix + 1) as f32 * f.spacing;
+            if aabb.lower.x - x1 > 0.0 || x0 - aabb.upper.x > 0.0 {
+                continue;
+            }
+            if cell_is_hole(surf, ix, iz) {
+                continue;
+            }
+            let rising = cell_is_rising(diag, ix, iz);
+            let cell_index = iz * cell_cols + ix;
+
+            for tri_in_cell in 0..2 {
+                let (verts, _) = cell_triangle_vertices(grid, surf.disp, ix, iz, rising, tri_in_cell);
+                let tri_min = Vec3::new(
+                    min_f(verts[0].x, min_f(verts[1].x, verts[2].x)),
+                    min_f(verts[0].y, min_f(verts[1].y, verts[2].y)),
+                    min_f(verts[0].z, min_f(verts[1].z, verts[2].z)),
+                );
+                let tri_max = Vec3::new(
+                    max_f(verts[0].x, max_f(verts[1].x, verts[2].x)),
+                    max_f(verts[0].y, max_f(verts[1].y, verts[2].y)),
+                    max_f(verts[0].z, max_f(verts[1].z, verts[2].z)),
+                );
+                if test_bounds_overlap(tri_min, tri_max, aabb.lower, aabb.upper)
+                    && test_bounds_triangle_overlap(box_center, box_extent, verts[0], verts[1], verts[2])
+                    && !visit((2 * cell_index + tri_in_cell) as u32)
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Returns only the vertices of triangle `id` on a height surface, skipping edge flags and material.
+pub(crate) fn height_triangle_vertices_by_id(surf: HeightSurface<'_>, id: u32) -> Option<[Vec3; 3]> {
+    let grid = surf.grid;
+    let cell_cols = grid.cols() - 1;
+    let cell_rows = grid.rows() - 1;
+    let tri_count = 2 * cell_cols * cell_rows;
+    let idx = id as usize;
+    if idx >= tri_count {
+        return None;
+    }
+    let cell_index = idx / 2;
+    let tri_in_cell = idx & 1;
+    let iz = cell_index / cell_cols;
+    let ix = cell_index - iz * cell_cols;
+    if cell_is_hole(surf, ix, iz) {
+        return None;
+    }
+    let rising = cell_is_rising(grid_diagonal(grid), ix, iz);
+    let (verts, _) = cell_triangle_vertices(grid, surf.disp, ix, iz, rising, tri_in_cell);
+    Some(verts)
 }
 
 pub(crate) fn height_triangle_by_id(surf: HeightSurface<'_>, id: u32) -> Option<SourceTriangle> {
@@ -1106,11 +1249,21 @@ pub fn eval_source_triangle_height(
             let dv = v2.y - v0.y;
             (v0.y + du * (u - 1.0)) + dv * v
         }
+        (true, 0, TriangleForm::Origin) => {
+            let du = v0.y - v1.y;
+            let dv = v2.y - v0.y;
+            (v1.y + u * du) + v * dv
+        }
         (true, _, TriangleForm::Barycentric) => v2.y * (1.0 - v) + v0.y * (v - u) + v1.y * u,
         (true, _, TriangleForm::Corner) => {
             let du = v1.y - v0.y;
             let dv = v0.y - v2.y;
             (v0.y + du * u) + dv * (v - 1.0)
+        }
+        (true, _, TriangleForm::Origin) => {
+            let du = v1.y - v0.y;
+            let dv = v0.y - v2.y;
+            (v2.y + u * du) + v * dv
         }
         (false, 0, TriangleForm::Barycentric) => v0.y * ((1.0 - u) - v) + v2.y * u + v1.y * v,
         (false, 0, TriangleForm::Corner) => {
@@ -1118,8 +1271,13 @@ pub fn eval_source_triangle_height(
             let dv = v1.y - v0.y;
             (v0.y + du * u) + dv * v
         }
+        (false, 0, TriangleForm::Origin) => {
+            let du = v2.y - v0.y;
+            let dv = v1.y - v0.y;
+            (v0.y + u * du) + v * dv
+        }
         (false, _, TriangleForm::Barycentric) => v0.y * ((u + v) - 1.0) + v1.y * (1.0 - v) + v2.y * (1.0 - u),
-        (false, _, TriangleForm::Corner) => {
+        (false, _, TriangleForm::Corner | TriangleForm::Origin) => {
             let du = v0.y - v2.y;
             let dv = v0.y - v1.y;
             (v0.y + du * (u - 1.0)) + dv * (v - 1.0)
@@ -1146,11 +1304,42 @@ impl TriangleSource for HeightGrid {
         );
     }
 
+    fn visit_overlap_ids(&self, aabb: Aabb, visit: &mut dyn FnMut(u32) -> bool) {
+        if !collision_grid_supported(self) {
+            return;
+        }
+        height_visit_overlap_ids(
+            HeightSurface {
+                hole_policy: None,
+                grid: self,
+                disp: None,
+                cell_materials: &[],
+            },
+            aabb,
+            visit,
+        );
+    }
+
     fn triangle_by_id(&self, id: u32) -> Option<SourceTriangle> {
         if !collision_grid_supported(self) {
             return None;
         }
         height_triangle_by_id(
+            HeightSurface {
+                hole_policy: None,
+                grid: self,
+                disp: None,
+                cell_materials: &[],
+            },
+            id,
+        )
+    }
+
+    fn triangle_vertices_by_id(&self, id: u32) -> Option<[Vec3; 3]> {
+        if !collision_grid_supported(self) {
+            return None;
+        }
+        height_triangle_vertices_by_id(
             HeightSurface {
                 hole_policy: None,
                 grid: self,
@@ -1423,6 +1612,98 @@ impl HeightField {
         let wake = self.wake_aabb_for_dirty(&dirty, (0.0, 0.0), Some(prev_tick));
         (dirty, wake)
     }
+
+    /// Patch a world-ordered sample rectangle `[col_start, col_start + width) × [row_start,
+    /// row_start + height)` directly in integer millimeters (ADR-16495), updating only the
+    /// affected peak tiles and widening the collider's vertical AABB in `O(width * height)`.
+    ///
+    /// `heights_mm` is row-major (`row * width + col`) in millimeters. Returns the strictly
+    /// ascending [`DirtyCell`] list and local wake [`Aabb`] covering the pre- and post-edit
+    /// elevations of every touched cell. Out-of-bounds rectangles, length mismatches, or grids
+    /// with a zero/non-finite `height_scale` leave the field untouched and return empty results.
+    pub fn patch_heights_mm(
+        &mut self,
+        col_start: u32,
+        row_start: u32,
+        width: u32,
+        height: u32,
+        heights_mm: &[i32],
+    ) -> (Vec<DirtyCell>, Option<Aabb>) {
+        let cols = self.grid.cols();
+        let rows = self.grid.rows();
+        let scale = self.grid.frame().height_scale;
+        if width == 0
+            || height == 0
+            || !scale.is_usable()
+            || heights_mm.len() != width as usize * height as usize
+        {
+            return (Vec::new(), None);
+        }
+        let c0 = col_start as usize;
+        let r0 = row_start as usize;
+        let c1 = c0.saturating_add(width as usize);
+        let r1 = r0.saturating_add(height as usize);
+        if c1 > cols || r1 > rows || cols < 2 || rows < 2 {
+            return (Vec::new(), None);
+        }
+        let mirror_x = self.grid.frame().mirror_x;
+        // With displacement or grid patches the surface is not at the stored samples.
+        let layered = !self.displacement.is_empty() || !self.grid.patches().is_empty();
+        let mut lo_y = FLT_MAX;
+        let mut hi_y = -FLT_MAX;
+        let mut s_c0 = cols;
+        let mut s_c1 = 0usize;
+        for dr in 0..height as usize {
+            let wr = r0 + dr;
+            for dc in 0..width as usize {
+                let wc = c0 + dc;
+                let sc = if mirror_x { cols - 1 - wc } else { wc };
+                s_c0 = s_c0.min(sc);
+                s_c1 = s_c1.max(sc + 1);
+                let mut old_y = self.grid.sample(sc, wr);
+                let mut new_y = crate::debris::fixed::mm_to_m(heights_mm[dr * width as usize + dc]);
+                if layered {
+                    old_y = grid_vertex_pos(&self.grid, Some(&self.displacement), wc, wr).y;
+                }
+                self.grid.set_raw_sample(sc, wr, scale.invert(new_y));
+                if layered {
+                    new_y = grid_vertex_pos(&self.grid, Some(&self.displacement), wc, wr).y;
+                }
+                lo_y = det_min(lo_y, det_min(old_y, new_y));
+                hi_y = det_max(hi_y, det_max(old_y, new_y));
+                self.bounds.lower.y = det_min(self.bounds.lower.y, new_y);
+                self.bounds.upper.y = det_max(self.bounds.upper.y, new_y);
+            }
+        }
+        self.grid.rebuild_peaks_rect(s_c0, s_c1, r0, r1);
+        let cell_c0 = c0.saturating_sub(1);
+        let cell_c1 = (c1 - 1).min(cols - 2);
+        let cell_r0 = r0.saturating_sub(1);
+        let cell_r1 = (r1 - 1).min(rows - 2);
+        let mut dirty = Vec::with_capacity((cell_c1 - cell_c0 + 1) * (cell_r1 - cell_r0 + 1));
+        for row in cell_r0..=cell_r1 {
+            for col in cell_c0..=cell_c1 {
+                dirty.push(DirtyCell {
+                    col: col as u32,
+                    row: row as u32,
+                });
+            }
+        }
+        let f = self.grid.frame();
+        let wake = Aabb {
+            lower: Vec3::new(
+                f.origin[0] + cell_c0 as f32 * f.spacing,
+                lo_y,
+                f.origin[1] + cell_r0 as f32 * f.spacing,
+            ),
+            upper: Vec3::new(
+                f.origin[0] + (cell_c1 + 1) as f32 * f.spacing,
+                hi_y,
+                f.origin[1] + (cell_r1 + 1) as f32 * f.spacing,
+            ),
+        };
+        (dirty, Some(wake))
+    }
 }
 
 impl TriangleSource for HeightField {
@@ -1430,8 +1711,16 @@ impl TriangleSource for HeightField {
         height_visit_overlaps(self.surface(), aabb, visit);
     }
 
+    fn visit_overlap_ids(&self, aabb: Aabb, visit: &mut dyn FnMut(u32) -> bool) {
+        height_visit_overlap_ids(self.surface(), aabb, visit);
+    }
+
     fn triangle_by_id(&self, id: u32) -> Option<SourceTriangle> {
         height_triangle_by_id(self.surface(), id)
+    }
+
+    fn triangle_vertices_by_id(&self, id: u32) -> Option<[Vec3; 3]> {
+        height_triangle_vertices_by_id(self.surface(), id)
     }
 
     fn bounds(&self) -> Aabb {
@@ -1468,6 +1757,7 @@ impl HeightField {
     ) -> Result<Self, DetStateError> {
         Self::load_body(
             r,
+            true,
             |r| load_interp_with_hooks(r, resolver),
             |r| load_edge_rule_with_hooks(r, resolver),
             |r| load_patch_rule_with_hooks(r, resolver),
@@ -1475,31 +1765,25 @@ impl HeightField {
     }
 
     fn load_v2(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
-        Self::load_body(r, load_interp_v2, load_edge_rule_v2, load_patch_rule_v2)
+        Self::load_body(r, false, load_interp_v2, load_edge_rule_v2, load_patch_rule_v2)
     }
 
     fn load_body(
         r: &mut DetReader<'_>,
+        extensions: bool,
         read_interp: impl FnOnce(&mut DetReader<'_>) -> Result<HeightInterp, DetStateError>,
         read_edge: impl FnOnce(&mut DetReader<'_>) -> Result<EdgeRule, DetStateError>,
         read_patch: impl FnOnce(&mut DetReader<'_>) -> Result<PatchRule, DetStateError>,
     ) -> Result<Self, DetStateError> {
-        let ox = r.f32()?;
-        let oz = r.f32()?;
-        let spacing = r.f32()?;
-        let mirror_x = r.bool()?;
-        let height_scale = r.f32()?;
-        let convention = match r.u8()? {
-            0 => GridConvention::SpanNMinus1,
-            1 => GridConvention::SpanN,
-            v => return Err(DetStateError::bad_value(format_args!("grid convention {v}"))),
-        };
+        let head = load_grid_head(r, extensions)?;
         let interp = read_interp(r)?;
         let pb = PeakBound {
             tile_cells: r.u32()? as usize,
             pad_cells: r.u32()? as usize,
             relative: r.f32()?,
             absolute: r.f32()?,
+            margin: head.margin,
+            negative_side_scale: head.negative_side_scale,
         };
         let cols = r.u32()? as usize;
         let rows = r.u32()? as usize;
@@ -1528,17 +1812,11 @@ impl HeightField {
             patches.push(HeightPatch::load(r)?);
         }
         let displacement = HeightDeltaField::load(r)?;
-        let frame = GridFrame {
-            origin: [ox, oz],
-            spacing,
-            mirror_x,
-            height_scale,
-            convention,
-        };
-        let grid = HeightGrid::new(frame, interp, cols, rows, samples)
+        let grid = HeightGrid::new(head.frame, interp, cols, rows, samples)
             .map_err(|e| DetStateError::bad_value(format_args!("height grid: {e}")))?
             .with_peak_bound(pb)
             .with_edge_rule(edge_rule)
+            .with_cell_rule(head.cell_rule)
             .with_hole_mask(cell_holes)
             .map_err(|e| DetStateError::bad_value(format_args!("height grid holes: {e}")))?
             .with_patches(patches, patch_rule);
@@ -1648,16 +1926,7 @@ impl DetState for HeightField {
     const STATE_VERSION: u32 = HEIGHT_FIELD_SNAPSHOT_VERSION;
 
     fn save(&self, w: &mut DetWriter) {
-        let f = self.grid.frame();
-        w.f32(f.origin[0]);
-        w.f32(f.origin[1]);
-        w.f32(f.spacing);
-        w.bool(f.mirror_x);
-        w.f32(f.height_scale);
-        w.u8(match f.convention {
-            GridConvention::SpanNMinus1 => 0,
-            GridConvention::SpanN => 1,
-        });
+        save_grid_head(&self.grid, w);
         save_interp(self.grid.interp(), w);
         let pb = self.grid.peak_bound();
         w.u32(pb.tile_cells as u32);
@@ -1685,5 +1954,170 @@ impl DetState for HeightField {
 
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
         Self::load_with_hooks(r, &NoHeightHooks)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::geom::height::GridFrame;
+    use crate::geom::mesh::{Mesh, MeshData};
+    use crate::geom::terrain::LayeredTerrain;
+    use crate::geom::tris::StaticTriSet;
+    use std::sync::Arc;
+
+    fn assert_id_and_vertex_parity(source: &dyn TriangleSource, queries: &[Aabb]) {
+        for &query in queries {
+            let mut full_ids = Vec::new();
+            let mut full_verts = Vec::new();
+            source.visit_overlaps(query, &mut |tri| {
+                full_ids.push(tri.id);
+                full_verts.push(tri.vertices);
+                true
+            });
+
+            let mut fast_ids = Vec::new();
+            source.visit_overlap_ids(query, &mut |id| {
+                fast_ids.push(id);
+                true
+            });
+
+            assert_eq!(full_ids, fast_ids, "visit_overlap_ids mismatch for {query:?}");
+            for (&id, &expected_verts) in fast_ids.iter().zip(full_verts.iter()) {
+                let got = source
+                    .triangle_vertices_by_id(id)
+                    .expect("valid id must return vertices");
+                let full = source
+                    .triangle_by_id(id)
+                    .expect("valid id must return SourceTriangle");
+                assert_eq!(got, full.vertices, "triangle_vertices_by_id mismatch for id {id}");
+                for k in 0..3 {
+                    assert_eq!(got[k].x.to_bits(), expected_verts[k].x.to_bits());
+                    assert_eq!(got[k].y.to_bits(), expected_verts[k].y.to_bits());
+                    assert_eq!(got[k].z.to_bits(), expected_verts[k].z.to_bits());
+                }
+            }
+
+            // Early-stop parity after 2 items.
+            if fast_ids.len() > 2 {
+                let mut stop_full = Vec::new();
+                source.visit_overlaps(query, &mut |tri| {
+                    stop_full.push(tri.id);
+                    stop_full.len() < 2
+                });
+                let mut stop_fast = Vec::new();
+                source.visit_overlap_ids(query, &mut |id| {
+                    stop_fast.push(id);
+                    stop_fast.len() < 2
+                });
+                assert_eq!(stop_full, stop_fast);
+            }
+        }
+        assert!(source.triangle_vertices_by_id(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn fast_id_and_vertex_queries_match_full_across_sources() {
+        let queries = [
+            Aabb {
+                lower: Vec3::new(-1.5, -1.0, -1.5),
+                upper: Vec3::new(1.5, 2.0, 1.5),
+            },
+            Aabb {
+                lower: Vec3::new(0.25, -0.5, 0.25),
+                upper: Vec3::new(2.75, 1.5, 2.75),
+            },
+            Aabb {
+                lower: Vec3::new(-50.0, -50.0, -50.0),
+                upper: Vec3::new(-40.0, -40.0, -40.0),
+            },
+        ];
+
+        // Mesh with unit, non-unit, and reflected scales.
+        let grid_data = Arc::new(MeshData::create_grid(8, 8, 0.5, 1, true).expect("grid mesh"));
+        for scale in [
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(2.0, 1.5, 0.5),
+            Vec3::new(-1.0, 1.0, 1.0),
+        ] {
+            let mesh = Mesh::with_scale(Arc::clone(&grid_data), scale).expect("scaled mesh");
+            assert_id_and_vertex_parity(&mesh, &queries);
+        }
+
+        // HeightGrid, HeightField (with hole), and LayeredTerrain.
+        let mut samples = Vec::with_capacity(25);
+        for r in 0..5 {
+            for c in 0..5 {
+                samples.push(0.2 * ((r * 3 + c * 5) % 4) as f32);
+            }
+        }
+        let grid = HeightGrid::new(
+            GridFrame::default(),
+            HeightInterp::two_triangle(Diagonal::CheckerRising),
+            5,
+            5,
+            samples,
+        )
+        .expect("height grid");
+        assert_id_and_vertex_parity(&grid, &queries);
+
+        let mut mats = vec![0u8; 16];
+        mats[5] = HEIGHT_FIELD_HOLE;
+        let hf = HeightField::with_materials(grid.clone(), mats).expect("height field");
+        assert_id_and_vertex_parity(&hf, &queries);
+        assert!(hf.triangle_vertices_by_id(10).is_none());
+
+        let layer_tris = vec![[[0.0, 1.0, 0.0], [0.0, 1.0, 2.0], [2.0, 1.0, 0.0]]];
+        let terrain = LayeredTerrain::new(grid, StaticTriSet::new(&layer_tris, &[]).expect("layer tris"));
+        assert_id_and_vertex_parity(&terrain, &queries);
+    }
+}
+
+#[cfg(test)]
+mod overlap_range_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::geom::height::{GridFrame, HeightGrid, HeightInterp};
+
+    #[test]
+    fn height_field_visit_overlaps_handles_huge_aabb_without_overflow() {
+        let grid =
+            HeightGrid::new(GridFrame::default(), HeightInterp::Bilinear, 4, 4, vec![0.0; 16]).unwrap();
+        let hf = HeightField::from_grid(grid).unwrap();
+        let huge = Aabb {
+            lower: Vec3::new(-1.0e20, -10.0, -1.0e20),
+            upper: Vec3::new(1.0e20, 10.0, 1.0e20),
+        };
+        let mut count = 0usize;
+        hf.visit_overlaps(huge, &mut |_| {
+            count += 1;
+            true
+        });
+        assert_eq!(count, 3 * 3 * 2);
+    }
+}
+
+#[cfg(test)]
+mod patched_bounds_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::field::HeightDeltaEdit;
+    use crate::geom::height::{GridFrame, HeightGrid, HeightInterp};
+
+    #[test]
+    fn patch_heights_mm_updates_bounds_with_active_displacement() {
+        let grid =
+            HeightGrid::new(GridFrame::default(), HeightInterp::Bilinear, 4, 4, vec![0.0; 16]).unwrap();
+        let mut hf = HeightField::from_grid(grid).unwrap();
+        hf.apply_displacement_edit(&HeightDeltaEdit::VertexSet(vec![(1, 1, 10_000)]));
+        hf.patch_heights_mm(1, 1, 1, 1, &[5_000]);
+        let actual_y = hf.height_at(1.0, 1.0).unwrap();
+        assert!((actual_y - 15.0).abs() < 1e-4);
+        assert!(
+            hf.bounds().upper.y >= actual_y,
+            "bounds upper.y={} < actual vertex y={actual_y}",
+            hf.bounds().upper.y
+        );
     }
 }

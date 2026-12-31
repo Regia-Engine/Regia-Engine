@@ -6,11 +6,11 @@ use super::HostFacts;
 
 pub(super) fn probe() -> HostFacts {
     HostFacts {
-        cpu: std::fs::read_to_string("/proc/cpuinfo")
+        cpu: regia_test_utils::regia::platform::procfs::cpu_info()
             .ok()
             .as_deref()
             .and_then(parse_cpuinfo_model),
-        load1: std::fs::read_to_string("/proc/loadavg")
+        load1: regia_test_utils::regia::platform::procfs::load_average()
             .ok()
             .as_deref()
             .and_then(parse_load1),

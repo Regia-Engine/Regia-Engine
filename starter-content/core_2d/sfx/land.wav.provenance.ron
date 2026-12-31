@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sfx/land.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 901,
+        params_hash: "b3:6f446ae77d7e1d76c736e993e190590806f39704d3b4c9fea498b1b5a2761fc9",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:0ddb1049c6a241b928dea5fbca4ee86923312355962401b868ee76cd1800098c",
+)

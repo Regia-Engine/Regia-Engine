@@ -15,6 +15,7 @@ use super::audio::AudioRequest;
 use super::shutter::{DEFAULT_SHUTTER_DEG, MAX_SUBFRAMES, Shutter};
 use super::time_map::TimeMap;
 use crate::protocol::RpcError;
+pub use crate::render_out_values::MAX_CUTS;
 
 /// Longest output side, pixels.
 pub const MAX_OUTPUT_SIDE: u32 = 8192;
@@ -219,9 +220,6 @@ pub(crate) fn encode_refused(e: &regia_media::encode::EncodeError) -> RpcError {
     }
     error
 }
-
-/// Most `cuts` entries a render-out request may carry.
-pub const MAX_CUTS: usize = 4096;
 
 fn invalid(message: impl Into<String>) -> RpcError {
     RpcError::invalid_params(message)

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/fonts/regia_pixel.ttf",
+    origin: Generated(
+        generator: "regia_templates:fontgen",
+        seed: 0,
+        params_hash: "b3:de2b65adb18f3105415aed65510a39aa9f91739866bbfcee1a32b396251e46a1",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:b74f09676bed17c931e0705d515935f1e8a24dedced8bda992f04af22829df55",
+)

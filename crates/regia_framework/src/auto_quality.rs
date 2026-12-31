@@ -51,6 +51,7 @@ pub struct AutoQuality {
     redetect: bool,
     phase: Phase,
     last: Option<Detection>,
+    live_classification: Option<Detection>,
     verdict: Option<ProbeVerdict>,
     runs: u32,
     /// The last probe drew smaller than the monitor while fullscreen was asked for: probe again
@@ -83,6 +84,7 @@ impl Default for AutoQuality {
             redetect: false,
             phase: Phase::Idle,
             last: None,
+            live_classification: None,
             verdict: None,
             runs: 0,
             reprobe: None,
@@ -144,6 +146,14 @@ impl AutoQuality {
     #[must_use]
     pub fn last_detection(&self) -> Option<&Detection> {
         self.last.as_ref()
+    }
+
+    /// Live GPU adapter classification cached once an adapter is available, even when a player
+    /// choice or packaged profile prevented auto-detection from overwriting `graphics.preset`
+    /// or `graphics.detected`.
+    #[must_use]
+    pub fn live_classification(&self) -> Option<&Detection> {
+        self.last.as_ref().or(self.live_classification.as_ref())
     }
 
     /// The probe's verdict in this process, if it ran.
@@ -290,10 +300,63 @@ pub fn current_adapter(world: &World) -> Option<AdapterProfile> {
         })
 }
 
+/// The live GPU classification for `world`: cached in [`AutoQuality`], recorded in
+/// [`regia_render::StartupAdapterClassification`], or computed directly from [`current_adapter`].
+/// Available even when the player chose a preset by hand so settings UI never reports an unknown GPU.
+#[must_use]
+pub fn current_classification(world: &World) -> Option<Detection> {
+    if let Some(det) = world
+        .get_resource::<AutoQuality>()
+        .and_then(AutoQuality::live_classification)
+    {
+        return Some(det.clone());
+    }
+    if let Some(startup) = world.get_resource::<regia_render::StartupAdapterClassification>() {
+        return Some(startup.detection.clone());
+    }
+    let adapter = current_adapter(world)?;
+    Some(match world.get_resource::<AutoQuality>() {
+        Some(auto) => auto.detect(&adapter),
+        None => detect(&adapter, &GpuTierTable::builtin()),
+    })
+}
+
+/// Refreshes [`AutoQuality::live_classification`] and records [`regia_render::StartupAdapterClassification`]
+/// when an adapter is available, without mutating `GameSettings` or `RenderSettings`.
+fn observe_live_adapter(world: &mut World) {
+    let Some(adapter) = current_adapter(world) else {
+        return;
+    };
+    let needs_live = world.get_resource::<AutoQuality>().is_some_and(|a| {
+        a.live_classification
+            .as_ref()
+            .is_none_or(|d| d.adapter != adapter)
+    });
+    let needs_startup = !world.contains_resource::<regia_render::StartupAdapterClassification>();
+    if !needs_live && !needs_startup {
+        return;
+    }
+    let detection = match world.get_resource::<AutoQuality>() {
+        Some(auto) => auto.detect(&adapter),
+        None => detect(&adapter, &GpuTierTable::builtin()),
+    };
+    if needs_live && let Some(mut auto) = world.get_resource_mut::<AutoQuality>() {
+        auto.live_classification = Some(detection.clone());
+    }
+    if needs_startup {
+        world.insert_resource(regia_render::StartupAdapterClassification {
+            detection,
+            applied: false,
+            outcome: "observed".to_string(),
+        });
+    }
+}
+
 /// `Update`, before the settings apply: detect on a first launch or a re-detect, then judge the
 /// probe when its result arrives.
 #[tracing::instrument(skip_all, target = "regia_framework", name = "auto_quality")]
 fn auto_detect_quality(world: &mut World) {
+    observe_live_adapter(world);
     let Some(auto) = world.get_resource::<AutoQuality>() else {
         return;
     };

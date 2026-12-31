@@ -320,14 +320,16 @@ pub fn hanging_overrides(lattice: &LatticeConstants, counts: &[u16], levels: &[u
 }
 
 /// The sim-ground bytes of a canonical section (spec 121 § 11), as the run time holds them: 2 bytes
-/// per distinct lattice vertex (each tile owns its vertices but its east and north borders, plus
+/// per distinct lattice vertex (each tile owns its vertices except its east and north borders, plus
 /// the map's own east and north edges at full pitch; the cooked count blocks repeat the borders,
-/// which the run time does not), 8 per override and pin, the cut bitmap words, the canonical
-/// triangles and one byte per tile level. A `Full` map holds `2 * n^2` bytes of counts. With
-/// `stage_b` this also counts the query index, the segment tables and the height pyramid
-/// (ADR-10448). The ground-coordinate axis is not counted: the load does not keep it.
+/// which the run time does not) plus the per-tile block table, overrides and pins, cut bitmaps,
+/// canonical tiles and triangles, tile levels, sections, portals, zones, plugs, packed support
+/// pages, the query index, the segment tables and the height pyramid through
+/// `QueryTableBytes::of_cooked` (ADR-10448, ADR-16111). A `Full` map holds `2 * n^2` bytes of
+/// counts. The ground-coordinate axis is not counted: the load does not keep it.
 #[must_use]
 pub fn sim_ground_bytes(c: &WorldGeomCooked) -> u64 {
+    use std::mem::size_of;
     let l = &c.lattice;
     let per_side = l.tiles_per_side();
     let mut vertices = 2 * u64::from(l.lattice_n) - 1;
@@ -337,19 +339,26 @@ pub fn sim_ground_bytes(c: &WorldGeomCooked) -> u64 {
         let s = 1u32 << level;
         vertices += u64::from((x1 - x0) / s) * u64::from((z1 - z0) / s);
     }
-    let counts = vertices * 2;
-    let overrides = (c.hanging_overrides.len() + c.ring_pins.len()) as u64 * 8;
-    let cuts: u64 = c.cut_bitmaps.iter().map(|b| b.bits.len() as u64 * 8 + 4).sum();
-    let tris: u64 = c.tiles.iter().map(|t| t.triangles.len() as u64).sum::<u64>()
-        * std::mem::size_of::<crate::cooked::CookedTriangle>() as u64;
+    let counts = vertices * 2 + c.tile_levels.len() as u64 * size_of::<Vec<u16>>() as u64;
+    let overrides = (c.hanging_overrides.len() + c.ring_pins.len()) as u64
+        * size_of::<crate::cooked::VertexHeightMm>() as u64;
+    let cuts = c.cut_bitmaps.len() as u64 * size_of::<crate::cooked::CutBitmap>() as u64
+        + c.cut_bitmaps
+            .iter()
+            .map(|b| b.bits.len() as u64 * size_of::<u64>() as u64)
+            .sum::<u64>();
+    let tris = c.tiles.len() as u64 * size_of::<crate::cooked::CookedTile>() as u64
+        + c.tiles.iter().map(|t| t.triangles.len() as u64).sum::<u64>()
+            * size_of::<crate::cooked::CookedTriangle>() as u64;
+    let levels = c.tile_levels.len() as u64 * size_of::<u8>() as u64;
+    let metadata = c.metadata_len_bytes();
     // The packed support pages (ADR-10407): the same heap the load keeps, so the 1 % rule is
     // arithmetic. `heap_bytes_of` builds the pages the cook writes.
     let pages = crate::pages::heap_bytes_of(c);
-    #[cfg(feature = "stage_b")]
-    let accounted = crate::geom::stage_b_accounted_bytes(c);
-    #[cfg(not(feature = "stage_b"))]
-    let accounted = 0u64;
-    counts + overrides + cuts + tris + c.tile_levels.len() as u64 + pages + accounted
+    // The query tables as the load builds them, table by table (ADR-16111). A section whose
+    // tables do not build is refused by the load with the same error, so it holds none of them.
+    let query_structures = crate::geom::QueryTableBytes::of_cooked(c).map_or(0, |q| q.total());
+    counts + overrides + cuts + tris + levels + metadata + pages + query_structures
 }
 
 /// Why the `ground_pitch_seam` check failed.
@@ -504,4 +513,350 @@ pub fn check_ground_pitch_seam(
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod kib_terrain_memory_accounting_tests {
+    use super::*;
+    use crate::checks::GROUND_BUDGET_SMALL;
+    use crate::cook::{CookError, CookInputs, GroundInput, cook};
+    use crate::cooked::{
+        CookedPlug, CookedPortal, CookedSection, CookedTile, CookedTriangle, CookedZone, CookedZoneShape,
+        CutBitmap, TriKind, TriRange, encode_canonical,
+    };
+    use crate::{GroundMode, WorldGeom};
+    use std::mem::size_of;
+
+    fn sample_ground(n: u32, width_m: f32) -> GroundInput {
+        GroundInput {
+            lattice_n: n,
+            width_m,
+            offset_m: -40.0,
+            step_m: 1.0 / 32.0,
+            counts: (0..n * n)
+                .map(|k| {
+                    let (i, j) = (k % n, k / n);
+                    ((i * 17 + j * 31) % 4_000) as u16
+                })
+                .collect(),
+        }
+    }
+
+    fn cook_flat_or_rough(ground: &GroundInput, doc: &str) -> WorldGeomCooked {
+        cook(&CookInputs {
+            document: doc.as_bytes(),
+            ground,
+            terrain: None,
+            read_file: &|_| Err("no external files".into()),
+        })
+        .unwrap()
+        .file
+        .canonical
+    }
+
+    fn bare_lattice_plus_pages_bytes(c: &WorldGeomCooked) -> u64 {
+        let l = &c.lattice;
+        let per_side = l.tiles_per_side();
+        let mut vertices = 2 * u64::from(l.lattice_n) - 1;
+        for (t, &level) in c.tile_levels.iter().enumerate() {
+            let (a, b) = (t as u32 % per_side, t as u32 / per_side);
+            let ((x0, x1), (z0, z1)) = (l.tile_cells(a), l.tile_cells(b));
+            let s = 1u32 << level;
+            vertices += u64::from((x1 - x0) / s) * u64::from((z1 - z0) / s);
+        }
+        let counts = vertices * 2;
+        let overrides = (c.hanging_overrides.len() + c.ring_pins.len()) as u64 * 8;
+        let cuts: u64 = c.cut_bitmaps.iter().map(|b| b.bits.len() as u64 * 8 + 4).sum();
+        let tris: u64 = c.tiles.iter().map(|t| t.triangles.len() as u64).sum::<u64>()
+            * size_of::<CookedTriangle>() as u64;
+        let pages = crate::pages::heap_bytes_of(c);
+        counts + overrides + cuts + tris + c.tile_levels.len() as u64 + pages
+    }
+
+    fn attach_canonical_triangles(c: &mut WorldGeomCooked) {
+        let mut triangles = Vec::new();
+        for k in 0..8u32 {
+            let x = (k as i32) * 2_000;
+            triangles.push(CookedTriangle {
+                v: [[x, -2_000, 0], [x + 2_000, -2_000, 0], [x, -2_000, 2_000]],
+                kind: TriKind::Floor,
+                flags: 0,
+                section: None,
+                material: 0,
+                layer: 0,
+                index: k * 3,
+            });
+            triangles.push(CookedTriangle {
+                v: [[x, -2_000, 0], [x, 1_000, 0], [x + 2_000, -2_000, 0]],
+                kind: TriKind::Wall,
+                flags: 0,
+                section: None,
+                material: 0,
+                layer: 0,
+                index: k * 3 + 1,
+            });
+            triangles.push(CookedTriangle {
+                v: [[x, 1_000, 0], [x, 1_000, 2_000], [x + 2_000, 1_000, 0]],
+                kind: TriKind::Roof,
+                flags: 0,
+                section: None,
+                material: 0,
+                layer: 0,
+                index: k * 3 + 2,
+            });
+        }
+        c.tiles.push(CookedTile {
+            origin_mm: [0, 0],
+            triangles,
+        });
+    }
+
+    fn attach_sections_portals_zones_plugs(c: &mut WorldGeomCooked) -> u64 {
+        let mut expected = 0u64;
+        for i in 0..4u16 {
+            let source = format!("tunnel_section_with_long_name_{i:02}_for_memory_accounting");
+            let triangles = vec![
+                TriRange {
+                    layer: 0,
+                    start: u32::from(i) * 6,
+                    end: u32::from(i) * 6 + 6,
+                },
+                TriRange {
+                    layer: 0,
+                    start: 24 + u32::from(i) * 2,
+                    end: 24 + u32::from(i) * 2 + 2,
+                },
+            ];
+            let portals = vec![i];
+            expected += size_of::<CookedSection>() as u64
+                + source.len() as u64
+                + (triangles.len() * size_of::<TriRange>()) as u64
+                + (portals.len() * size_of::<u16>()) as u64;
+            c.sections.push(CookedSection {
+                id: i,
+                source,
+                covered: true,
+                bounds_mm: [[-4_000, -3_000, -4_000], [4_000, 2_000, 4_000]],
+                triangles,
+                portals,
+                blocker: Some(i),
+            });
+
+            let polygon_mm = vec![
+                [-1_000, -2_000, 0],
+                [1_000, -2_000, 0],
+                [1_000, 1_000, 0],
+                [-1_000, 1_000, 0],
+            ];
+            let mouth = Some(format!("mouth_portal_{i:02}_accounting_identifier"));
+            expected += size_of::<CookedPortal>() as u64
+                + (polygon_mm.len() * size_of::<[i32; 3]>()) as u64
+                + mouth.as_ref().map_or(0, |m| m.len() as u64);
+            c.portals.push(CookedPortal {
+                id: i,
+                sides: [Some(i), None],
+                polygon_mm,
+                nav_mm: [0, -2_000, 0],
+                mouth,
+                blocker: Some(i),
+            });
+
+            let reverb_preset = format!("cavern_reverb_preset_{i:02}_accounting");
+            expected += size_of::<CookedZone>() as u64 + reverb_preset.len() as u64;
+            c.zones.push(CookedZone {
+                section: i,
+                shape: CookedZoneShape::OrientedBox {
+                    center_mm: [0, -500, 0],
+                    half_mm: [4_000, 2_500, 4_000],
+                    yaw: 0.0,
+                },
+                exposure: [-2.0, 0.0, 2.0],
+                reverb_preset,
+                reverb_size_m: 12.0,
+            });
+
+            expected += size_of::<CookedPlug>() as u64;
+            c.plugs.push(CookedPlug {
+                id: i,
+                section: i,
+                initially_active: false,
+                triangles: TriRange {
+                    layer: 0,
+                    start: 0,
+                    end: 1,
+                },
+            });
+        }
+        expected
+    }
+
+    #[test]
+    fn kib_terrain_memory_accounting_sim_ground_bytes_includes_query_structures() {
+        let ground = sample_ground(65, 64.0);
+        let mut cooked = cook_flat_or_rough(&ground, "(version:1, ground_tile_cells:16, layers:[])");
+        attach_canonical_triangles(&mut cooked);
+        let bare_plus_pages = bare_lattice_plus_pages_bytes(&cooked);
+        let accounted = sim_ground_bytes(&cooked);
+        assert!(
+            accounted > bare_plus_pages,
+            "sim_ground_bytes ({accounted}) must include query structures beyond bare lattice + pages ({bare_plus_pages})"
+        );
+
+        let encoded = encode_canonical(&cooked).unwrap();
+        let geom = WorldGeom::from_canonical_bytes(&encoded).unwrap();
+        let parts = geom.resident_parts();
+        assert!(
+            parts[3] > 0 && parts[4] > 0,
+            "WorldGeom::resident_parts must count query index/segment tables ({}) and height pyramid ({})",
+            parts[3],
+            parts[4]
+        );
+    }
+
+    #[test]
+    fn kib_terrain_memory_accounting_cook_budget_refuses_when_query_structures_tip_over() {
+        // 2 * 4183^2 + 66^2 = 34,999,334 <= 35,000,000, so bare lattice + tile levels fits,
+        // while query structures (height pyramid, segment axis/plain tables) and tile containers
+        // push the true sim-geometry footprint over the 35 MB budget.
+        let n = 4183u32;
+        let ground = GroundInput {
+            lattice_n: n,
+            width_m: 1280.0,
+            offset_m: -512.0,
+            step_m: 1.0 / 32.0,
+            counts: vec![16_384; (n * n) as usize],
+        };
+        let err = match cook(&CookInputs {
+            document: b"(version:1, ground_tile_cells:64, layers:[])",
+            ground: &ground,
+            terrain: None,
+            read_file: &|_| Err("no external files".into()),
+        }) {
+            Ok(out) => panic!(
+                "Full map whose bare lattice fits but query structures tip over 35 MB must refuse (got memory_bytes={})",
+                out.bake_report.memory_bytes
+            ),
+            Err(e) => e,
+        };
+        let CookError::Checks(report) = err else {
+            panic!(
+                "expected ground_over_budget Checks refusal, got {err} ({})",
+                err.code()
+            );
+        };
+        assert_eq!(report.failure_code(), "ground_over_budget");
+        assert_eq!(report.ground_mode, "Full");
+        assert!(
+            report.memory_bytes > GROUND_BUDGET_SMALL,
+            "memory_bytes ({}) must exceed budget ({GROUND_BUDGET_SMALL})",
+            report.memory_bytes
+        );
+        let found = report
+            .checks
+            .iter()
+            .find(|c| c.code == "ground_over_budget" && !c.passed)
+            .expect("missing ground_over_budget finding");
+        assert_eq!(found.fits, Some(GroundMode::Nested { max_level: 1 }));
+
+        let nested = cook(&CookInputs {
+            document: b"(version:1, ground_tile_cells:64, ground: Nested(max_level: 1), layers:[])",
+            ground: &ground,
+            terrain: None,
+            read_file: &|_| Err("no external files".into()),
+        })
+        .expect("suggested Nested(max_level: 1) must fit within budget");
+        assert_eq!(nested.bake_report.memory_bytes, nested.report.ground.sim_bytes);
+        assert!(nested.report.ground.sim_bytes <= nested.report.ground.budget_bytes);
+    }
+
+    #[test]
+    fn kib_terrain_memory_accounting_counts_sections_portals_zones_plugs_and_containers() {
+        let ground = sample_ground(33, 32.0);
+        let mut without_meta = cook_flat_or_rough(&ground, "(version:1, ground_tile_cells:16, layers:[])");
+        attach_canonical_triangles(&mut without_meta);
+        without_meta.cut_bitmaps.push(CutBitmap {
+            tile: 0,
+            bits: vec![0u64; (2 * 16 * 16usize).div_ceil(64)],
+        });
+        let mut with_meta = without_meta.clone();
+        let meta_bytes = attach_sections_portals_zones_plugs(&mut with_meta);
+        assert!(meta_bytes > 0);
+
+        let est_without = sim_ground_bytes(&without_meta);
+        let est_with = sim_ground_bytes(&with_meta);
+        assert!(
+            est_with >= est_without + meta_bytes,
+            "sim_ground_bytes undercounted metadata: without={est_without}, with={est_with}, expected delta >= {meta_bytes}"
+        );
+
+        let geom_without =
+            WorldGeom::from_canonical_bytes(&encode_canonical(&without_meta).unwrap()).unwrap();
+        let geom_with = WorldGeom::from_canonical_bytes(&encode_canonical(&with_meta).unwrap()).unwrap();
+        let res_without = geom_without.resident_bytes();
+        let res_with = geom_with.resident_bytes();
+        assert!(
+            res_with >= res_without + meta_bytes,
+            "WorldGeom::resident_bytes undercounted metadata: without={res_without}, with={res_with}, expected delta >= {meta_bytes}"
+        );
+    }
+
+    #[test]
+    fn kib_terrain_memory_accounting_cook_report_matches_resident_bytes_without_double_count() {
+        let ground = sample_ground(65, 64.0);
+        let out = cook(&CookInputs {
+            document: b"(version:1, ground_tile_cells:16, layers:[])",
+            ground: &ground,
+            terrain: None,
+            read_file: &|_| Err("no external files".into()),
+        })
+        .unwrap();
+        assert_eq!(out.bake_report.memory_bytes, out.report.ground.sim_bytes);
+
+        let mut canonical = out.file.canonical;
+        attach_canonical_triangles(&mut canonical);
+        attach_sections_portals_zones_plugs(&mut canonical);
+        let estimate = sim_ground_bytes(&canonical);
+        let geom = WorldGeom::from_canonical_bytes(&encode_canonical(&canonical).unwrap()).unwrap();
+        let resident = geom.resident_bytes();
+        let delta = estimate.abs_diff(resident);
+        // Cook estimate and loaded resident bytes must agree closely (only struct size and minor
+        // allocator capacity rounding), proving query structures are counted once on both sides.
+        let slack = size_of::<WorldGeom>() as u64 + 1024;
+        assert!(
+            delta <= slack,
+            "cook sim_ground_bytes ({estimate}) and WorldGeom::resident_bytes ({resident}) disagree by {delta} B (limit {slack} B)"
+        );
+    }
+
+    #[test]
+    fn kib_terrain_memory_accounting_shared_resident_bytes_counts_shared_geom_once() {
+        use std::sync::Arc;
+        let ground = sample_ground(33, 32.0);
+        let mut c1 = cook_flat_or_rough(&ground, "(version:1, ground_tile_cells:16, layers:[])");
+        attach_canonical_triangles(&mut c1);
+        attach_sections_portals_zones_plugs(&mut c1);
+        let mut c2 = cook_flat_or_rough(
+            &sample_ground(65, 64.0),
+            "(version:1, ground_tile_cells:16, layers:[])",
+        );
+        attach_canonical_triangles(&mut c2);
+
+        let g1 = Arc::new(WorldGeom::from_canonical_bytes(&encode_canonical(&c1).unwrap()).unwrap());
+        let g1_clone = Arc::clone(&g1);
+        let g2 = Arc::new(WorldGeom::from_canonical_bytes(&encode_canonical(&c2).unwrap()).unwrap());
+
+        assert_eq!(
+            WorldGeom::shared_resident_bytes([g1.as_ref(), g1_clone.as_ref()]),
+            g1.resident_bytes()
+        );
+        assert_eq!(
+            WorldGeom::shared_resident_bytes([g1.as_ref(), g1_clone.as_ref(), g2.as_ref()]),
+            g1.resident_bytes() + g2.resident_bytes()
+        );
+        assert_eq!(
+            WorldGeom::shared_resident_bytes([g2.as_ref()]),
+            g2.resident_bytes()
+        );
+    }
 }

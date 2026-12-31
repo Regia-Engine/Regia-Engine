@@ -32,9 +32,23 @@ thread_local! {
     /// covers several cells is examined once per query after the generation stamp skips the
     /// repeats. Tests read this through `query_box_visits`. Per thread so that tests running in
     /// parallel never count each other's queries (ADR-5517).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static QUERY_BOX_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Times `NavMesh::carved` built a mesh on this thread. Tests read this through
     /// `carve_builds`; per thread for the same reason.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CARVE_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

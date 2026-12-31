@@ -1623,7 +1623,8 @@ pub fn cook_voxel_far_sub_assets_from<'a>(
         let file = cache_dir.join(cooked_file_name(id));
         let key_file = cache_dir.join(format!("{}.key", cooked_file_name(id)));
         let key = cache_key(payload, settings, mask);
-        let current = file.is_file() && std::fs::read(&key_file).is_ok_and(|k| k == key);
+        let current = regia_asset::cook_set::is_file(&file)
+            && regia_asset::cook_set::read(&key_file).is_ok_and(|k| k == key);
         if !current {
             let _span = tracing::info_span!("cook_voxel_far", path = %path).entered();
             let coverage = mask.map(MaskedMaterial::coverage);
@@ -1666,8 +1667,8 @@ pub fn cook_voxel_far_sub_assets_from<'a>(
             };
             let cooked =
                 encode_cooked_file(&header, &bytes).map_err(|e| VoxelFarCookError::Cooked(e.to_string()))?;
-            write_atomic(&file, &cooked)?;
-            write_atomic(&key_file, &key)?;
+            crate::cook_ledger::write_atomic(&file, &cooked)?;
+            crate::cook_ledger::write_atomic(&key_file, &key)?;
             out.built += 1;
         }
         out.manifest.push(ManifestEntry {
@@ -1686,18 +1687,10 @@ pub fn cook_voxel_far_sub_assets_from<'a>(
 
 /// Removes `path`; a file that is not there is not an error.
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
+    match regia_asset::cook_set::remove(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp{}", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

@@ -349,6 +349,11 @@ fn grass_blade(inst: GrassInst, vi: u32, time: f32, front: f32, sway_on: bool) -
     }
     let jitter = 1.0 + cls.green_tip.w * (grass_unit(grass_pcg(inst.hash ^ 0xa511e9b3u)) * 2.0 - 1.0);
     albedo = clamp(albedo * jitter * mix(0.85, 1.15, look.z), vec3<f32>(0.0), vec3<f32>(1.0));
+    // The map runs on the mixed blade colour. Mode 0 (the zero words) leaves it as mixed.
+    if (cls.season_axis.w > 0.5) {
+        let season_w = dot(cls.season_axis.xyz, albedo);
+        albedo = cls.season_delta.w * max(albedo + cls.season_delta.xyz * season_w, vec3<f32>(0.0));
+    }
     let ao = mix(cls.green.w, 1.0, smoothstep(0.0, 0.7, s));
     var debug = vec3<f32>(0.0);
     let view = u32(grass_params.lod.w + 0.5);
@@ -385,14 +390,35 @@ struct GrassOut {
     @location(7) canopy: vec2<f32>,
 }
 
+// The world displacement under a clump (ADR-16462): `(lift, dh/dx, dh/dz)` at its center, the
+// field the ground draws at the drawn tick (`prev` the previous one). A clump spans well under a
+// bell's width, so its blades rise together; zero at rest.
+fn grass_world(inst: GrassInst, prev: bool) -> vec3<f32> {
+    if (frame.world_head.x == 0u) {
+        return vec3<f32>(0.0);
+    }
+    return world_field(inst.pos.xz, prev);
+}
+
+// The ground normal tilted by the field's gradient, as the terrain's shading normal is.
+fn grass_world_ground(ground: vec3<f32>, wf: vec3<f32>) -> vec3<f32> {
+    if (frame.world_head.x == 0u) {
+        return ground;
+    }
+    return normalize(vec3<f32>(ground.x - wf.y * ground.y, ground.y, ground.z - wf.z * ground.y));
+}
+
 @vertex
 fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> GrassOut {
-    let v = grass_blade(grass_instance(ii), vi, grass_params.eye.w, grass_params.gust.z, true);
+    let inst = grass_instance(ii);
+    let v = grass_blade(inst, vi, grass_params.eye.w, grass_params.gust.z, true);
+    let wf = grass_world(inst, false);
+    let world = v.world + vec3<f32>(0.0, wf.x, 0.0);
     var position = GRASS_DEAD;
     if (v.alive) {
-        position = frame.view_proj * vec4<f32>(v.world, 1.0);
+        position = frame.view_proj * vec4<f32>(world, 1.0);
     }
-    return GrassOut(position, v.world, v.normal, v.ground, v.albedo, vec2<f32>(v.s, v.ao), v.kind, v.debug, v.canopy);
+    return GrassOut(position, world, v.normal, grass_world_ground(v.ground, wf), v.albedo, vec2<f32>(v.s, v.ao), v.kind, v.debug, v.canopy);
 }
 
 struct GrassPos {
@@ -401,33 +427,39 @@ struct GrassPos {
 
 @vertex
 fn vs_grass_depth(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> GrassPos {
-    let v = grass_blade(grass_instance(ii), vi, grass_params.eye.w, grass_params.gust.z, true);
+    let inst = grass_instance(ii);
+    let v = grass_blade(inst, vi, grass_params.eye.w, grass_params.gust.z, true);
     if (!v.alive) {
         return GrassPos(GRASS_DEAD);
     }
-    return GrassPos(frame.view_proj * vec4<f32>(v.world, 1.0));
+    let world = v.world + vec3<f32>(0.0, grass_world(inst, false).x, 0.0);
+    return GrassPos(frame.view_proj * vec4<f32>(world, 1.0));
 }
 
 // Sun cascades: the rest pose (no sway), so a retained cascade stays valid while the grass
 // sways a few centimetres.
 @vertex
 fn vs_grass_shadow(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> GrassPos {
-    let v = grass_blade(grass_instance(ii), vi, 0.0, 0.0, false);
+    let inst = grass_instance(ii);
+    let v = grass_blade(inst, vi, 0.0, 0.0, false);
     if (!v.alive) {
         return GrassPos(GRASS_DEAD);
     }
-    return GrassPos(cascade_vp.light_view_proj * vec4<f32>(v.world, 1.0));
+    let world = v.world + vec3<f32>(0.0, grass_world(inst, false).x, 0.0);
+    return GrassPos(cascade_vp.light_view_proj * vec4<f32>(world, 1.0));
 }
 
 // Sun cascades the dynamic-caster class refreshes (spec 88 § 2.4, ADR-2028): the swayed blade,
 // as the colour pass draws it. The renderer redraws these cascades' grass pages every frame.
 @vertex
 fn vs_grass_shadow_sway(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> GrassPos {
-    let v = grass_blade(grass_instance(ii), vi, grass_params.eye.w, grass_params.gust.z, true);
+    let inst = grass_instance(ii);
+    let v = grass_blade(inst, vi, grass_params.eye.w, grass_params.gust.z, true);
     if (!v.alive) {
         return GrassPos(GRASS_DEAD);
     }
-    return GrassPos(cascade_vp.light_view_proj * vec4<f32>(v.world, 1.0));
+    let world = v.world + vec3<f32>(0.0, grass_world(inst, false).x, 0.0);
+    return GrassPos(cascade_vp.light_view_proj * vec4<f32>(world, 1.0));
 }
 
 struct GrassVelOut {
@@ -443,9 +475,12 @@ fn vs_grass_velocity(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii
         return GrassVelOut(GRASS_DEAD, vec2<f32>(0.0));
     }
     let prev = grass_blade(inst, vi, grass_params.heights.w, grass_params.gust2.x, true);
-    let current_uv = clip_uv(frame.unjittered_view_proj * vec4<f32>(v.world, 1.0));
-    let prev_uv = clip_uv(frame.prev_view_proj * vec4<f32>(prev.world, 1.0));
-    return GrassVelOut(frame.view_proj * vec4<f32>(v.world, 1.0), prev_uv - current_uv);
+    // The world displacement moves the blades with the ground, from the previous tick's lift.
+    let world = v.world + vec3<f32>(0.0, grass_world(inst, false).x, 0.0);
+    let prev_world = prev.world + vec3<f32>(0.0, grass_world(inst, true).x, 0.0);
+    let current_uv = clip_uv(frame.unjittered_view_proj * vec4<f32>(world, 1.0));
+    let prev_uv = clip_uv(frame.prev_view_proj * vec4<f32>(prev_world, 1.0));
+    return GrassVelOut(frame.view_proj * vec4<f32>(world, 1.0), prev_uv - current_uv);
 }
 
 @fragment
@@ -457,7 +492,10 @@ fn fs_grass_velocity(in: GrassVelOut) -> @location(0) vec4<f32> {
 // The weather response of the ground layer under a blade (`terrain_weather_response`'s porosity,
 // wet scale and snow scale): the layers' roughness blended by the same weights the ground uses
 // (authored coverage when `layers.count.w < 0`, else procedural bands times cooked splat packs
-// on the photoreal path), at the ground normal's slope. The layers' textures are not read, so a
+// on the photoreal path), at the ground normal's slope. The call passes `ground.x` and `ground.z`,
+// that unit normal's xz: the downhill horizontal component the response uses for aspect
+// (unnormalised, the same pair the colour pass passes from `n_geo`). The layers' textures are not
+// read, so a
 // textured layer's porosity comes from its authored roughness.
 fn grass_ground_response(world: vec3<f32>, ground: vec3<f32>, footprint: f32) -> vec4<f32> {
     let slope = acos(clamp(ground.y, -1.0, 1.0));
@@ -516,7 +554,7 @@ fn grass_ground_response(world: vec3<f32>, ground: vec3<f32>, footprint: f32) ->
         rough = layers.slots[0].albedo_roughness.a;
         rough_w = 1.0;
     }
-    return terrain_weather_response(world, slope, rough / rough_w, footprint, photoreal);
+    return terrain_weather_response(world, slope, rough / rough_w, footprint, photoreal, ground.x, ground.z);
 }
 
 // A blade under the weather (spec 99 § 6.4, grass stage 3): wetness darkens and glosses it by
@@ -605,6 +643,23 @@ fn grass_shade(in: GrassOut) -> vec4<f32> {
     if (frame.output_mode.w > 0.0) {
         ambient = textureSampleLevel(sky_irradiance, sky_samp, sky_equirect_uv(n_shade), 0.0).rgb * frame.output_mode.w;
     }
+    // @canopy-medium-begin
+    if (engine_canopy.ctrl.w > 0.5) {
+        let probe_a = engine_gi_unless_timed(in.position.xy, world, n_shade, view_dir, eye, 0.8).diffuse.a;
+        let cm_w = max(1.0 - probe_a, canopy_far_w);
+        if (cm_w > 0.0) {
+            let cm = canopy_medium_sample(
+                engine_canopy_tv,
+                engine_canopy_col,
+                engine_canopy_samp,
+                engine_canopy,
+                world - engine_csm.origin.xyz,
+            );
+            let cm_amb = canopy_medium_indirect(ambient, sun_radiance, max(sun_dir.y, 0.0), cm);
+            ambient = mix(ambient, cm_amb, cm_w);
+        }
+    }
+    // @canopy-medium-end
     // @surface-weather-off let albedo = in.albedo;
     // @surface-weather-begin
     // Wet and snowy blades (spec 99 § 6.4, grass stage 3, ADR-3249): only the weather variant
@@ -651,7 +706,12 @@ fn grass_shade(in: GrassOut) -> vec4<f32> {
         // The haze and the rain in front of the blade are under the cloud layer too (ADR-5944):
         // 1, and no load of the map, without the map or with neither of the two.
         let haze_sun = shared_haze_sun(world);
-        if (params.w > 0.5 && params.x > 0.0) {
+        if (params.w > 3.5) {
+            let distance = length(world - eye);
+            let t = exp(-max(params.xyz, vec3<f32>(0.0)) * max(distance, 0.0));
+            let inscatter = frame.fog_color.rgb * max(frame.output_mode.z, 1.0);
+            rgb = mix(inscatter, rgb, t);
+        } else if (params.w > 0.5 && params.x > 0.0) {
             if (frame.fog_color.a > 0.5) {
                 let tint = frame.fog_color.rgb / max(luma3(frame.fog_color.rgb), 1.0e-3);
                 if (haze_sun < 1.0) {

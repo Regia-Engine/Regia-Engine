@@ -209,40 +209,56 @@ impl JoinRecord {
 /// The join-critical entities of `peer`, in `NetId` order: replicated entities owned by `peer`
 /// (the owner the last replication gather resolved), else those whose profile is `sent_to_all`.
 pub fn join_records_for(world: &World, peer: PeerId) -> Vec<JoinRecord> {
-    let mut by_peer = join_records_by_peer(world, &[peer]);
-    by_peer.remove(&peer).unwrap_or_default()
+    JoinCapture::gather(world).records(peer).collect()
 }
 
-/// [`join_records_for`] for several peers in one pass over the replicated entities.
-fn join_records_by_peer(world: &World, peers: &[PeerId]) -> BTreeMap<PeerId, Vec<JoinRecord>> {
-    let mut out: BTreeMap<PeerId, Vec<JoinRecord>> = peers.iter().map(|p| (*p, Vec::new())).collect();
-    let Some(rep) = world.get_resource::<ServerReplication>() else {
-        return out;
-    };
-    let profiles = world.get_resource::<NetProfiles>();
-    let default_profile = profiles.and_then(|p| p.get(p.default_key()));
-    for (net_id, entity, owner) in rep.entity_owners() {
-        let state = world.get_entity(entity).is_ok_and(|e| {
-            e.get::<NetProfileRef>()
-                .and_then(|r| profiles.and_then(|p| p.get(&r.0)))
-                .or(default_profile)
-                .is_some_and(|p| p.sent_to_all)
-        });
-        for (peer, records) in &mut out {
-            let kind = if *peer == owner {
+/// One sorted view for all loading peers. The small wire records are allocated only for
+/// peers dispatched this tick, after resolving the owner override on public entities.
+#[derive(Debug, Default)]
+pub(super) struct JoinCapture(Vec<(NetId, PeerId, bool)>);
+
+impl JoinCapture {
+    pub(super) fn gather(world: &World) -> Self {
+        let _span = tracing::trace_span!("regia_net::session_join_capture").entered();
+        let Some(rep) = world.get_resource::<ServerReplication>() else {
+            return Self::default();
+        };
+        let profiles = world.get_resource::<NetProfiles>();
+        let default_profile = profiles.and_then(|p| p.get(p.default_key()));
+        let mut entries = Vec::new();
+        for (net_id, entity, owner) in rep.entity_owners() {
+            let public = world.get_entity(entity).is_ok_and(|e| {
+                e.get::<NetProfileRef>()
+                    .and_then(|r| profiles.and_then(|p| p.get(&r.0)))
+                    .or(default_profile)
+                    .is_some_and(|p| p.sent_to_all)
+            });
+            entries.push((net_id, owner, public));
+        }
+        entries.sort_unstable_by_key(|entry| entry.0);
+        Self(entries)
+    }
+
+    fn records(&self, peer: PeerId) -> impl Iterator<Item = JoinRecord> + '_ {
+        self.0.iter().filter_map(move |&(net_id, owner, public)| {
+            let kind = if peer == owner {
                 JoinRecordKind::Own
-            } else if state {
+            } else if public {
                 JoinRecordKind::GameState
             } else {
-                continue;
+                return None;
             };
-            records.push(JoinRecord { net_id, kind });
+            Some(JoinRecord { net_id, kind })
+        })
+    }
+
+    pub(super) fn snapshot(&self, peer: PeerId, removed: &[u128], tick: u64) -> JoinSnapshot {
+        JoinSnapshot {
+            removed: removed.to_vec(),
+            records: self.records(peer).map(|record| record.encode()).collect(),
+            tick,
         }
     }
-    for records in out.values_mut() {
-        records.sort_by_key(|r| r.net_id.0);
-    }
-    out
 }
 
 /// The join snapshot of `peer` from the server's replication state (spec 77 § 6.1), captured at
@@ -254,26 +270,17 @@ pub fn join_snapshot_for(world: &World, peer: PeerId, tick: u64) -> JoinSnapshot
         .unwrap_or_default()
 }
 
-/// [`join_snapshot_for`] for several peers in one pass (what `NetSession` captures each step for
-/// the peers still loading).
+/// [`join_snapshot_for`] for several peers in one pass over the replication state.
 pub fn join_snapshots_for(world: &World, peers: &[PeerId], tick: u64) -> BTreeMap<PeerId, JoinSnapshot> {
     let _span = tracing::debug_span!(target: "net", "net_join_snapshot", peers = peers.len()).entered();
     let removed = world
         .get_resource::<ServerReplication>()
         .map(ServerReplication::level_removed_guids)
         .unwrap_or_default();
-    join_records_by_peer(world, peers)
-        .into_iter()
-        .map(|(peer, records)| {
-            (
-                peer,
-                JoinSnapshot {
-                    removed: removed.clone(),
-                    records: records.iter().map(JoinRecord::encode).collect(),
-                    tick,
-                },
-            )
-        })
+    let capture = JoinCapture::gather(world);
+    peers
+        .iter()
+        .map(|&peer| (peer, capture.snapshot(peer, &removed, tick)))
         .collect()
 }
 
@@ -296,6 +303,38 @@ pub struct JoinSnapshotCounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_capture_keeps_ownership_private_and_overrides_public_kind() {
+        let capture = JoinCapture(vec![
+            (NetId(1), PeerId(1), true),
+            (NetId(2), PeerId(1), false),
+            (NetId(3), PeerId(2), false),
+        ]);
+        for (peer, kind) in [
+            (PeerId(1), JoinRecordKind::Own),
+            (PeerId(2), JoinRecordKind::GameState),
+        ] {
+            let snapshot = capture.snapshot(peer, &[12, 13], 100);
+            assert_eq!(snapshot.removed, [12, 13]);
+            assert_eq!(snapshot.tick, 100);
+            assert_eq!(
+                snapshot.records,
+                [
+                    JoinRecord {
+                        net_id: NetId(1),
+                        kind
+                    }
+                    .encode(),
+                    JoinRecord {
+                        net_id: NetId(peer.0 + 1),
+                        kind: JoinRecordKind::Own
+                    }
+                    .encode(),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn join_records_round_trip_and_refuse_other_shapes() {

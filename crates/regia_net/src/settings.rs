@@ -10,7 +10,15 @@
 //! `session.rate_control.first_flight` (ADR-10156; opt-in, off by default, ADR-10231); a v1 to v3 file
 //! reads with its default and migrates by a version step. Version 5 adds
 //! `prediction.max_correction_speed_mps` (ADR-10900, presentation only); a v1 to v4 file reads with the
-//! default cap and migrates by a version step. See `docs/formats/net-ron.md`.
+//! default cap and migrates by a version step. Version 6 adds `prediction.input_delay`
+//! (spec 120 addendum A1, ADR-16447, off by default), `prediction.tiered` (ADR-16727, opt-in,
+//! off by default, folded into the unreleased v6 under ADR-7724 and ADR-17213),
+//! `session.predict_on_rules_mismatch` (ADR-17195, default `true`, folded into the same
+//! unreleased v6 under ADR-7724 and ADR-17220), and `session.rules_transfer_max_bytes`
+//! (ADR-17231, default `1_048_576`, folded into the same unreleased v6 under ADR-7724); a v1 to
+//! v5 file reads with `input_delay` and `tiered` off, `predict_on_rules_mismatch` on, and
+//! `rules_transfer_max_bytes` at 1 MiB, and migrates by a version step. See
+//! `docs/formats/net-ron.md`.
 
 #[cfg(feature = "ecs")]
 use regia_ecs::prelude::{Resource, bevy_ecs};
@@ -18,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// The `format_version` this build writes and the newest it reads.
-pub const NET_SETTINGS_FORMAT_VERSION: u32 = 5;
+pub const NET_SETTINGS_FORMAT_VERSION: u32 = 6;
 
 /// [`PredictionSettings::max_correction_speed_mps`]'s default (ADR-10900): 5 m/s, about 0.083 m
 /// a step at 60 Hz, under a running character's speed, so a correction never draws faster than
@@ -31,8 +39,15 @@ pub const DEFAULT_MAX_CORRECTION_SPEED_MPS: f32 = 5.0;
 /// entropy stage for state frames (spec 72 § 18, ADR-3315); protocol 2 peers connect with entropy
 /// off. Version 4 is the quantized transform record with deltas against the acknowledged baseline
 /// (spec 120 § 8.2, ADR-8467): a build of protocol 3 or older has another transform record, and its
-/// protocol hash refuses it at the handshake (`protocol_mismatch`), so it is never misread.
-pub const NET_PROTOCOL_VERSION: u32 = 4;
+/// protocol hash refuses it at the handshake (`protocol_mismatch`), so it is never misread. Version 5
+/// adds the compact removal record (the `TICK_RUNS` frame, ADR-16163): a server sends it only to a
+/// connection whose acknowledgment names 5 or newer, so a protocol 4 client keeps the per-id list.
+/// Version 6 adds negotiated presentation reports on the live control stream (ADR-17438).
+pub const NET_PROTOCOL_VERSION: u32 = 6;
+
+/// The oldest [`NET_PROTOCOL_VERSION`] whose net demos this build replays: protocol 5 only added a
+/// frame tag, so a protocol 4 demo holds no frame this build cannot read (ADR-16163).
+pub const OLDEST_REPLAYABLE_NET_PROTOCOL: u32 = 4;
 
 /// The oldest protocol this build still speaks: a peer between this and
 /// [`NET_PROTOCOL_VERSION`] joins, and its connection falls back to what it speaks (ADR-1950).
@@ -105,20 +120,23 @@ pub enum NetSettingsError {
     },
 }
 
-/// Upgrades v1 to v4 `config/net.ron` to v5 while retaining settings (ADR-7950, ADR-8301,
-/// ADR-10200, ADR-10231, ADR-10900).
+/// Upgrades v1 to v5 `config/net.ron` to v6 while retaining settings (ADR-7950, ADR-8301,
+/// ADR-10200, ADR-10231, ADR-10900, ADR-16447, ADR-16727, ADR-17195, ADR-17213, ADR-17220).
 ///
-/// Missing entropy defaults to off, and so does a missing `session.rate_control.first_flight`
-/// (a v1 to v3 project keeps the start it had). A missing `prediction.max_correction_speed_mps`
-/// takes the default cap (presentation only, ADR-10900). The
-/// output uses LF and includes the current settings; a file already at v5 is returned unchanged,
-/// including comments.
+/// Missing entropy defaults to off, and so do a missing `session.rate_control.first_flight`
+/// (a v1 to v3 project keeps the start it had), a missing `prediction.input_delay`
+/// (`min_ticks: 0, max_ticks: 0, max_predicted_ticks: None`, ADR-16447), and a missing
+/// `prediction.tiered` (a v1 to v5 or pre-fold v6 project keeps tiered prediction off, ADR-16727,
+/// ADR-17213). A missing `session.predict_on_rules_mismatch` defaults to `true` (omitted on write
+/// at its default, ADR-17195, ADR-17220). A missing `prediction.max_correction_speed_mps` takes
+/// the default cap (presentation only, ADR-10900). The output uses LF and includes the current
+/// settings; a file already at v6 is returned unchanged, including comments.
 pub fn migrate_net_settings(text: &str) -> Result<String, NetSettingsError> {
     let mut settings = NetSettings::from_ron(text)?;
     if settings.format_version == NET_SETTINGS_FORMAT_VERSION {
         return Ok(text.to_owned());
     }
-    if !matches!(settings.format_version, 1..=4) {
+    if !matches!(settings.format_version, 1..=5) {
         return Err(NetSettingsError::Parse(format!(
             "no migrator from config/net.ron v{}",
             settings.format_version
@@ -303,6 +321,9 @@ impl NetSettings {
                 MIN_STATE_MTU_BYTES
             )));
         }
+        if let Err(e) = settings.prediction.input_delay.validate() {
+            return Err(NetSettingsError::Parse(e.to_string()));
+        }
         if let Some(named) = session_names_timeout_ms(text) {
             settings.session.resolve_loaded_timeout(named);
         }
@@ -386,6 +407,47 @@ impl Default for InterpolationSettings {
     }
 }
 
+/// Distance-tiered prediction settings (`prediction.tiered`, ADR-16727).
+///
+/// Off by default (`enabled: false`): whole-world rewind remains the default until enabled.
+/// When enabled, bodies and islands near the local focus re-simulate on rollback, mid-range ones
+/// snap and blend visually without rewinding, and far ones linearly extrapolate from the
+/// authoritative state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TieredPredictionSettings {
+    /// Master switch. `false` (default) disables tiered prediction.
+    pub enabled: bool,
+    /// Maximum distance (meters) from the local focus for full rewind and re-simulation.
+    pub near_radius_m: f32,
+    /// Maximum distance (meters) from the local focus for snap-and-blend reconciliation. Bodies
+    /// beyond this radius linearly extrapolate from the authoritative state.
+    pub mid_radius_m: f32,
+    /// Outward hysteresis margin (meters) applied when transitioning from a closer tier to a
+    /// farther tier so bodies on a boundary do not thrash.
+    pub hysteresis_m: f32,
+    /// Maximum ticks a far body may be linearly extrapolated from an authoritative state.
+    pub max_extrapolate_ticks: u32,
+    /// Whether far-tier linear extrapolation includes world gravity for dynamic bodies.
+    pub extrapolate_with_gravity: bool,
+    /// Blend duration multiplier for mid-tier snap-and-blend corrections (`> 0.0`).
+    pub mid_blend_scale: f32,
+}
+
+impl Default for TieredPredictionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            near_radius_m: 30.0,
+            mid_radius_m: 100.0,
+            hysteresis_m: 2.0,
+            max_extrapolate_ticks: 16,
+            extrapolate_with_gravity: false,
+            mid_blend_scale: 1.0,
+        }
+    }
+}
+
 /// The `prediction` section (spec 73 § 10): the owning client's input stream, lead, history,
 /// rollback and correction smoothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -431,6 +493,11 @@ pub struct PredictionSettings {
     pub trust_client_within_m: Option<f32>,
     /// Tests only: re-run every predicted tick twice from the same start and compare.
     pub verify_resim: bool,
+    /// Per-connection client-server input delay policy (spec 120 addendum A1, ADR-16447). Off by
+    /// default (`min_ticks = 0`, `max_ticks = 0`, `max_predicted_ticks = None`).
+    pub input_delay: crate::input_delay::InputDelayPolicy,
+    /// Opt-in distance-tiered prediction (ADR-16727); off by default.
+    pub tiered: TieredPredictionSettings,
 }
 
 impl Default for PredictionSettings {
@@ -450,6 +517,8 @@ impl Default for PredictionSettings {
             max_input_packets_per_tick: 4,
             trust_client_within_m: None,
             verify_resim: false,
+            input_delay: crate::input_delay::InputDelayPolicy::off(),
+            tiered: TieredPredictionSettings::default(),
         }
     }
 }
@@ -609,16 +678,27 @@ mod tests {
         assert_eq!(s.messages.peer_cap_per_tick, 512);
         assert!(NetSettings::from_ron("(format_version: 2)").is_ok());
         assert!(NetSettings::from_ron("(format_version: 4)").is_ok());
-        // Version 5 is current since ADR-10900 (`prediction.max_correction_speed_mps`).
+        // Version 6 is current since ADR-16447 (`prediction.input_delay`) with `prediction.tiered`
+        // (ADR-16727) folded into the unreleased v6 under ADR-7724 and ADR-17213.
         assert!(NetSettings::from_ron("(format_version: 5)").is_ok());
+        assert!(NetSettings::from_ron("(format_version: 6)").is_ok());
         assert!(matches!(
-            NetSettings::from_ron("(format_version: 6)"),
+            NetSettings::from_ron("(format_version: 7)"),
             Err(NetSettingsError::TooNew {
-                found: 6,
-                supported: 5
+                found: 7,
+                supported: 6
             })
         ));
         assert!(NetSettings::from_ron("(messages: 5)").is_err());
+        // Out-of-range input delay policies are rejected at load time.
+        assert!(NetSettings::from_ron("(prediction: (input_delay: (min_ticks: 0, max_ticks: 16)))").is_err());
+        assert!(NetSettings::from_ron("(prediction: (input_delay: (min_ticks: 5, max_ticks: 2)))").is_err());
+        assert!(
+            NetSettings::from_ron(
+                "(prediction: (input_delay: (min_ticks: 0, max_ticks: 4, max_predicted_ticks: Some(0))))"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -36,6 +36,7 @@ use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
 use super::{Mode2d, param, read_limited, resolve_path};
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::command::{EditorCommand, UndoStack};
 use crate::viewport_agent::{Handler, str_param};
 
@@ -64,6 +65,10 @@ pub enum AutotileEditError {
     /// The file could not be written.
     #[error("cannot save the rule set: {0}")]
     Save(String),
+    /// The file is no longer what the rule set was opened from or last saved as; nothing was
+    /// written.
+    #[error("cannot save the rule set: {0}")]
+    DiskChanged(String),
     /// The open rule set has unsaved edits.
     #[error("the open rule set has unsaved edits (save it, or pass `discard: true`)")]
     Unsaved,
@@ -82,6 +87,7 @@ impl AutotileEditError {
             Self::Invalid(_) => "autotile_invalid",
             Self::Load(_) => "autotile_load_failed",
             Self::Save(_) => "autotile_save_failed",
+            Self::DiskChanged(_) => "autotile_disk_changed",
             Self::Unsaved => "autotile_unsaved",
             Self::Preview(_) => "autotile_preview_failed",
         }
@@ -97,6 +103,10 @@ pub struct AutotileDoc {
     pub set: AutoTileSet,
     /// Edited since open or the last save.
     pub dirty: bool,
+    /// The file as it was opened or last saved (a new document's: no file yet).
+    disk: DiskBase,
+    /// The last save was refused because the file changed on disk: the section offers Keep mine.
+    disk_conflict: bool,
 }
 
 /// The scratch preview: a grid and the cells painted with the selected terrain.
@@ -545,6 +555,7 @@ pub fn scratch_map(set: &AutoTileSet, tileset: Option<&TilesetDef>, size: [u32; 
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             }
         },
         |mut t| {
@@ -747,7 +758,7 @@ pub fn edit(world: &mut World, op: &AutotileOp) -> Result<String, AutotileEditEr
         what: what.clone(),
     };
     let mut boxed: Box<dyn EditorCommand> = Box::new(command);
-    boxed.apply(world);
+    boxed.apply_or_unwind(world);
     if let Some(mut editor) = world.get_resource_mut::<AutotileEditor>() {
         match op {
             AutotileOp::AddRule { terrain, at, .. } => {
@@ -826,6 +837,8 @@ pub fn open(world: &mut World, path: &Path, discard: bool) -> Result<(), Autotil
             path: path.to_path_buf(),
             set,
             dirty: false,
+            disk: DiskBase::new(path, text.into_bytes()),
+            disk_conflict: false,
         },
     );
     Ok(())
@@ -867,6 +880,11 @@ pub fn new_document(
             path: path.to_path_buf(),
             set: new_rule_set(tileset),
             dirty: true,
+            disk: DiskBase {
+                path: path.to_path_buf(),
+                bytes: None,
+            },
+            disk_conflict: false,
         },
     );
     Ok(())
@@ -877,9 +895,19 @@ pub fn new_document(
 ///
 /// # Errors
 ///
-/// [`AutotileEditError::NoDocument`], [`AutotileEditError::BadParams`] (not an `.autotile.ron`)
-/// or [`AutotileEditError::Save`].
+/// [`AutotileEditError::NoDocument`], [`AutotileEditError::BadParams`] (not an `.autotile.ron`),
+/// [`AutotileEditError::Save`], or [`AutotileEditError::DiskChanged`] when the document's file
+/// changed on disk since it was opened or saved.
 pub fn save(world: &mut World, path: Option<&Path>) -> Result<(PathBuf, usize), AutotileEditError> {
+    save_with(world, path, false)
+}
+
+/// [`save`]; with `overwrite` ("keep mine") a file that changed on disk is replaced too.
+fn save_with(
+    world: &mut World,
+    path: Option<&Path>,
+    overwrite: bool,
+) -> Result<(PathBuf, usize), AutotileEditError> {
     let mut editor = world
         .get_resource_mut::<AutotileEditor>()
         .ok_or(AutotileEditError::NoDocument)?;
@@ -891,27 +919,24 @@ pub fn save(world: &mut World, path: Option<&Path>) -> Result<(PathBuf, usize), 
             target.display()
         )));
     }
+    crate::atomic_write::guard_direct_write(&target).map_err(AutotileEditError::Save)?;
     let text = doc
         .set
         .to_ron()
         .map_err(|e| AutotileEditError::Save(e.to_string()))?;
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| AutotileEditError::Save("the path has no file name".into()))?;
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| AutotileEditError::Save(format!("{}: {e}", parent.display())))?;
     }
-    let tmp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text.as_bytes())
-        .map_err(|e| AutotileEditError::Save(format!("{}: {e}", tmp.display())))?;
-    if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(AutotileEditError::Save(format!("{}: {e}", target.display())));
-    }
+    let saved = save_checked(&target, Some(&doc.disk), Some(text.as_bytes()), overwrite);
+    doc.disk_conflict = matches!(saved, Err(CheckedSaveError::Conflict { .. }));
+    let saved = saved.map_err(|e| match e {
+        CheckedSaveError::Conflict { .. } => AutotileEditError::DiskChanged(e.to_string()),
+        _ => AutotileEditError::Save(e.to_string()),
+    })?;
     if crate::path_norm::same_file(&target, &doc.path, crate::path_norm::FOLD_CASE) {
         doc.dirty = false;
+        doc.disk = saved.base;
     }
     Ok((target, text.len()))
 }
@@ -1175,7 +1200,8 @@ fn autotile_save(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let path = str_param(params, "path")
         .map(|p| resolve_path(world, "path", p))
         .transpose()?;
-    let (path, bytes) = save(world, path.as_deref()).map_err(|e| rpc(&e))?;
+    let overwrite = params.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let (path, bytes) = save_with(world, path.as_deref(), overwrite).map_err(|e| rpc(&e))?;
     Ok(json!({ "path": path.display().to_string(), "bytes": bytes }))
 }
 
@@ -1442,12 +1468,15 @@ const EDIT_PARAMS: &[ParamSchema] = &[
     param("tileset", "string", false, "set_tileset: the tileset name."),
 ];
 
-const SAVE_PARAMS: &[ParamSchema] = &[param(
-    "path",
-    "string",
-    false,
-    "Another .autotile.ron to write instead.",
-)];
+const SAVE_PARAMS: &[ParamSchema] = &[
+    param("path", "string", false, "Another .autotile.ron to write instead."),
+    param(
+        "overwrite",
+        "boolean",
+        false,
+        "Keep mine: write even though the file changed on disk (default false).",
+    ),
+];
 
 const PREVIEW_PARAMS: &[ParamSchema] = &[
     param(
@@ -1540,7 +1569,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.autotile_save",
                 tool: "autotile_save",
                 description: "Writes the open rule set (or to `path`) atomically through the format's writer. Errors \
-                    in data.mode2d_error: autotile_no_document, autotile_bad_params, autotile_save_failed.",
+                    in data.mode2d_error: autotile_no_document, autotile_bad_params, autotile_save_failed, \
+                    autotile_disk_changed (the file changed on disk since it was opened or saved; nothing was \
+                    written).",
                 params: SAVE_PARAMS,
                 result: "{ path, bytes }",
                 mutating: true,
@@ -1590,6 +1621,7 @@ enum RuleAction {
     Open,
     EditBrushRules,
     Save,
+    KeepMine,
     Op(AutotileOp),
     Terrain(usize),
     Rule(usize),
@@ -1615,7 +1647,13 @@ fn rules_list(
     }
     let r = editor.rule.min(rules.len().saturating_sub(1));
     ui.horizontal(|ui| {
-        if ui.small_button(tr!("ed-mode2d-add-rule", "Add rule")).clicked() {
+        if ui
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-mode2d-add-rule", "Add rule"),
+            ))
+            .clicked()
+        {
             actions.push(RuleAction::Op(AutotileOp::AddRule {
                 terrain,
                 at: Some(r + 1),
@@ -1761,7 +1799,10 @@ fn preview_grid(ui: &mut egui::Ui, world: &World, editor: &AutotileEditor, actio
             "Preview: click cells to paint the terrain"
         ));
         if ui
-            .small_button(tr!("ed-mode2d-clear-preview", "Clear preview"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-mode2d-clear-preview", "Clear preview"),
+            ))
             .clicked()
         {
             actions.push(RuleAction::ClearPreview);
@@ -1837,13 +1878,19 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
             let editor = world.resource::<AutotileEditor>();
             ui.horizontal(|ui| {
                 if ui
-                    .small_button(tr!("ed-mode2d-new-rules", "New rules…"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-mode2d-new-rules", "New rules…"),
+                    ))
                     .clicked()
                 {
                     actions.push(RuleAction::New);
                 }
                 if ui
-                    .small_button(tr!("ed-mode2d-open-rules-file", "Open rules file…"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-mode2d-open-rules-file", "Open rules file…"),
+                    ))
                     .clicked()
                 {
                     actions.push(RuleAction::Open);
@@ -1873,6 +1920,9 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
                 ui.weak(tr!("ed-mode2d-no-rule-set-open", "No rule set open."));
                 return;
             };
+            if doc.disk_conflict && crate::file_swap::keep_mine_prompt(ui) {
+                actions.push(RuleAction::KeepMine);
+            }
             let name = doc.path.file_name().and_then(|n| n.to_str()).unwrap_or("rules");
             ui.label(tr!(
                 "ed-mode2d-tileset",
@@ -1891,7 +1941,10 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
                     }
                 }
                 if ui
-                    .small_button(tr!("ed-mode2d-add-terrain", "Add terrain"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-mode2d-add-terrain", "Add terrain"),
+                    ))
                     .clicked()
                 {
                     let mut n = doc.set.terrains.len() + 1;
@@ -1987,6 +2040,7 @@ fn apply_section(world: &mut World, action: RuleAction) -> Result<(), String> {
             open(world, &path, false).map_err(err)
         }
         RuleAction::Save => save(world, None).map(|_| ()).map_err(err),
+        RuleAction::KeepMine => save_with(world, None, true).map(|_| ()).map_err(err),
         RuleAction::Op(op) => edit(world, &op).map(|_| ()).map_err(err),
         RuleAction::Terrain(t) => {
             let mut editor = world.resource_mut::<AutotileEditor>();
@@ -2395,6 +2449,50 @@ mod tests {
         let err =
             call(&mut world, "editor.autotile_select", json!({ "cells": [[9, 9]] })).expect_err("outside");
         assert_eq!(code(&err), "autotile_bad_params");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Rules changed on disk since they were opened are not overwritten, nor is a file that
+    /// appeared at a new document's path; the document keeps its edit.
+    #[test]
+    fn a_save_never_overwrites_rules_changed_on_disk() {
+        let dir = project();
+        let path = dir.join("path.autotile.ron");
+        let mut world = agent_world(&dir);
+        let tile = |world: &mut World, tile: u32| {
+            call(
+                world,
+                "editor.autotile_edit",
+                json!({ "op": "set_tile", "terrain": "path", "rule": 0, "tile": tile }),
+            )
+            .expect("edits");
+        };
+        let dirty = |world: &World| {
+            let editor = world.resource::<AutotileEditor>();
+            editor.doc.as_ref().is_some_and(|d| d.dirty)
+        };
+        open(&mut world, &path, false).expect("opens");
+        tile(&mut world, 5);
+        save(&mut world, None).expect("the file is as it was opened");
+        tile(&mut world, 6);
+        save(&mut world, None).expect("the file is as it was last saved");
+        tile(&mut world, 7);
+        let other = RULES.replace("tile: 0", "tile: 3");
+        std::fs::write(&path, &other).expect("outside change");
+        let error = save(&mut world, None).expect_err("the file changed on disk");
+        assert!(error.to_string().contains("changed on disk"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), other);
+        assert!(dirty(&world), "the edit is kept");
+        save(&mut world, Some(&dir.join("copy.autotile.ron"))).expect("save as");
+
+        let fresh = dir.join("fresh.autotile.ron");
+        new_document(&mut world, &fresh, "t", true).expect("new");
+        std::fs::write(&fresh, &other).expect("outside create");
+        save(&mut world, None).expect_err("the file appeared");
+        assert_eq!(std::fs::read_to_string(&fresh).expect("file"), other);
+        std::fs::remove_file(&fresh).expect("gone again");
+        save(&mut world, None).expect("saves the new file");
+        assert!(!dirty(&world));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

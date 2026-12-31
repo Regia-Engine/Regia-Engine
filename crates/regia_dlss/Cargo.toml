@@ -33,11 +33,13 @@ regia_core = { workspace = true }
 [build-dependencies]
 bindgen = { workspace = true, optional = true }
 cc = { workspace = true, optional = true }
+# Checks the vendor library against its pinned digest before it is linked (ADR-16774).
+regia_pins = { workspace = true, optional = true }
 
 [features]
 # Link the NGX SDK named by the DLSS_SDK environment variable (an absolute path to NVIDIA's DLSS
 # SDK checkout, never committed). Without DLSS_SDK the crate still builds, as the stub.
-sdk = ["dep:bindgen", "dep:cc"]
+sdk = ["dep:bindgen", "dep:cc", "dep:regia_pins"]
 
 # Renders frames through DLSS on a real NVIDIA GPU and compares them with the native frame.
 # Skips unless REGIA_DLSS_SMOKE=1 (then it fails when DLSS cannot run).

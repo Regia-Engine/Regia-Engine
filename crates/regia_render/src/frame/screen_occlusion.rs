@@ -37,8 +37,10 @@ pub(super) struct OcclusionInputs<'a> {
     pub(super) depth_view: &'a wgpu::TextureView,
     /// The frame's timestamp query set, when GPU timing is on.
     pub(super) timer: &'a Option<(super::FrameStamps, f32)>,
-    /// The SSAO and contact-shadow target size.
+    /// The SSAO and visibility target size.
     pub(super) ssao_size: (u32, u32),
+    /// The contact-shadow target size (may be half of `ssao_size` on integrated GPUs).
+    pub(super) contact_size: (u32, u32),
     /// The SSAO kernel of the frame's GI quality.
     pub(super) ssao_mode: crate::profile::SsaoMode,
     /// The projection without TAAU jitter (the SSAO reconstructs view positions with it).
@@ -79,6 +81,8 @@ pub(super) struct OcclusionInputs<'a> {
     pub(super) baked_lit: bool,
     /// The screen passes reuse last frame's results (converged held camera).
     pub(super) reuse_hit: bool,
+    /// Adapter backend. The mask array stays off on GL and browser WebGPU.
+    pub(super) backend: wgpu::Backend,
     /// The SSGI gather reuses its history, so the SSAO is skipped.
     pub(super) gather_reuse: bool,
 }
@@ -112,6 +116,7 @@ pub(super) fn record_screen_occlusion(
         depth_view,
         timer,
         ssao_size,
+        contact_size,
         ssao_mode,
         unjittered_proj,
         view_proj,
@@ -133,6 +138,7 @@ pub(super) fn record_screen_occlusion(
         baked_lit,
         reuse_hit,
         gather_reuse,
+        backend,
     } = *inputs;
     // Probe irradiance at the visible surfaces, for the forward and terrain passes (both
     // stamps are written every frame so an idle frame reads 0 ms). Recorded before the SSAO:
@@ -190,18 +196,25 @@ pub(super) fn record_screen_occlusion(
         // jitter included): its xy/w is the rays' vanishing point on screen.
         let to_sun = -regia_core::glam::Vec3::from_array(scene.directional.direction).normalize_or_zero();
         let clip_sun = view_proj * to_sun.extend(0.0);
+        let sx = contact_size.0 as f32 / ssao_size.0.max(1) as f32;
+        let sy = contact_size.1 as f32 / ssao_size.1.max(1) as f32;
         let contact_viewport = if linear_hdr {
-            [0.0, 0.0, internal_w as f32, internal_h as f32]
+            [0.0, 0.0, contact_size.0 as f32, contact_size.1 as f32]
         } else {
-            viewport
+            [
+                viewport[0] * sx,
+                viewport[1] * sy,
+                viewport[2] * sx,
+                viewport[3] * sy,
+            ]
         };
         contact_pass.dispatch(
             d,
             belt,
             encoder,
             depth_view,
-            ssao_size.0,
-            ssao_size.1,
+            contact_size.0,
+            contact_size.1,
             clip_sun.to_array(),
             contact_viewport,
             scene.near,
@@ -214,6 +227,7 @@ pub(super) fn record_screen_occlusion(
         } else {
             viewport
         };
+        sun_trace.note_mask_backend(backend);
         sun_trace.record(
             d,
             q,
@@ -243,6 +257,7 @@ pub(super) fn record_screen_occlusion(
         sun_trace,
         &super::restir_gi::RestirGiRecord {
             scene,
+            timer: timer.as_ref().map(|(stamps, _)| stamps),
             view_pass,
             linear_hdr,
             depth_view,

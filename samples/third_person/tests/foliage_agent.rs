@@ -242,7 +242,7 @@ fn the_character_brushes_through_the_shrub_row() {
     if let Some(dir) = &capture {
         std::fs::create_dir_all(dir).expect("capture dir");
     }
-    let project = regia_test_utils::unique_temp_dir("regia-third-person-foliage");
+    let project = regia_test_utils::unique_drive_project("regia-third-person-foliage");
     let _ = std::fs::create_dir_all(&project);
     let script_ok = Arc::new(AtomicBool::new(false));
     let flag = script_ok.clone();

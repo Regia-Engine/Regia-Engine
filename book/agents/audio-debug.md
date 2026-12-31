@@ -9,11 +9,14 @@ step, and its mutes never change an authored volume.
 
 ## What it records
 
-- **Events.** Every editor frame the section compares the mixer's voice list (`regia_audio::Audio::voice_list`)
-  with the previous frame's and logs a `start` for each new voice and a `stop` for each voice that left, stamped with
-  the session second. Voices already playing when capture starts are logged as starts at that second. The log keeps
-  the newest 4096 events; `events_total` counts every event of the session. A voice that starts and ends inside one
-  editor frame is not seen.
+- **Events.** While capture is on, `regia_audio::Audio` records every voice start and stop directly at the voice
+  registry (`Audio::set_voice_event_log` / `Audio::drain_voice_events`) in a bounded FIFO ring
+  (`VOICE_EVENT_LOG_CAP`, 4096 events, zero cost when capture is off), and the editor drains it each frame in exact
+  order of host observation. The editor timestamps drained events together at the current pump time. Voices already
+  playing when capture starts are logged as starts at `0.0` s. Short-lived voices that
+  start and finish between two editor frames are still captured with both `start` and `stop`. The panel log keeps the
+  newest 4096 events; `events_total` counts every event of the session (including overflows) and `dropped_events`
+  counts events dropped by the bounded source ring if the editor fell behind (ADR-16590).
 - **Live voices.** Each voice's kind (`one_shot`, `emitter`, `music`, `announcer`, `voice_chat`, `patch_layer`, `protected_speech`), bus, cue, label, volume, whether it is
   real or virtual, its age, whether the filter matches it and whether the section has muted it.
 - **Final mix.** The mixer's analysis tap (`Audio::set_analysis_tap`) copies the master output, after the limiter,
@@ -53,11 +56,12 @@ slider. Controls follow `appearance.ui_scale`.
 | `editor.audio_debug_set` | `capture?`, `filter?` (at most 256 bytes), `mode?` (`off`, `mute`, `solo`), `cursor_secs?` (a number scrubs, `null` follows live), `clear?` | the session state below, with no events |
 
 The session state: `{ capture, source, now_secs, cursor_secs, filter, mode, sample_rate, dropped_samples, voices: [{
-id, kind, bus, cue, label, volume_db, real, age_secs, debug_muted, matches }], muted_voices, events_total, events: [{
-t, kind, voice, voice_kind, bus, cue, label }], alive_at: { t, voices } | null, scope: { samples, peak, rms },
-spectrum: [{ hz, db }], loudness: { momentary_lufs, short_term_lufs, integrated_lufs, true_peak_db, history: [[t,
-momentary, short_term]] } }`. `source` is `play`, `edit` or `none` (no mixer). A loudness figure that is silent reads
-`null`. Outside play both methods analyze the edit world before they answer; while playing the editor frame does it.
+id, kind, bus, cue, label, volume_db, real, age_secs, debug_muted, matches }], muted_voices, events_total,
+dropped_events, events: [{ t, kind, voice, voice_kind, bus, cue, label }], alive_at: { t, voices } | null, scope: {
+samples, peak, rms }, spectrum: [{ hz, db }], loudness: { momentary_lufs, short_term_lufs, integrated_lufs,
+true_peak_db, history: [[t, momentary, short_term]] } }`. `source` is `play`, `edit` or `none` (no mixer). A loudness
+figure that is silent reads `null`. Outside play both methods analyze the edit world before they answer; while playing
+the editor frame does it.
 
 ```json
 { "method": "editor.audio_debug_set", "params": { "capture": true, "filter": "footstep", "mode": "solo" } }

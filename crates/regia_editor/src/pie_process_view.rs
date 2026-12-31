@@ -559,6 +559,19 @@ pub struct PadForward {
     moved: std::collections::BTreeSet<(u64, String)>,
 }
 
+/// Keep the shortest decimal that round-trips to the pad's `f32`. Building a JSON value by
+/// widening first can put extra digits on the wire (e.g. -0.4000000059604645 for -0.4).
+fn pad_value(value: f32, low: f32) -> f64 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let value = value.clamp(low, 1.0);
+    if value == 0.0 || value.abs() == 1.0 {
+        return f64::from(value);
+    }
+    value.to_string().parse().unwrap_or(f64::from(value))
+}
+
 impl PadForward {
     /// The pad index `device` maps to (a free one is taken for a new device; `None` when all are
     /// taken).
@@ -596,12 +609,11 @@ impl PadForward {
             }
             PadEvent::Button(b) => {
                 let pad = self.slot(b.device, "gamepad")?;
-                let name = format!("{:?}", b.button);
-                let value = if b.value.is_finite() {
-                    b.value.clamp(0.0, 1.0)
-                } else {
-                    0.0
+                let name = match b.button {
+                    regia_platform::GamepadButton::Raw(code) => format!("raw:{code:#x}"),
+                    other => format!("{other:?}"),
                 };
+                let value = pad_value(b.value, 0.0);
                 let pressed = b.state == regia_platform::ButtonState::Pressed;
                 if forwarding {
                     if pressed {
@@ -620,18 +632,17 @@ impl PadForward {
             }
             PadEvent::Axis(a) => {
                 let pad = self.slot(a.device, "gamepad")?;
-                let name = format!("{:?}", a.axis);
+                let name = match a.axis {
+                    regia_platform::GamepadAxis::Raw(code) => format!("raw:{code:#x}"),
+                    other => format!("{other:?}"),
+                };
                 let low = match a.axis {
                     regia_platform::GamepadAxis::LeftTrigger | regia_platform::GamepadAxis::RightTrigger => {
                         0.0
                     }
                     _ => -1.0,
                 };
-                let value = if a.value.is_finite() {
-                    a.value.clamp(low, 1.0)
-                } else {
-                    0.0
-                };
+                let value = pad_value(a.value, low);
                 if forwarding {
                     if value == 0.0 {
                         self.moved.remove(&(pad, name.clone()));
@@ -1652,6 +1663,65 @@ mod tests {
             ]
         );
         assert!(pads.releases().is_empty(), "releases are sent once");
+    }
+
+    #[test]
+    fn fractional_pad_values_keep_their_wire_precision_and_round_trip() {
+        let mut pads = PadForward::default();
+        let mut pressure = button(7, GamepadButton::Raw(0x2c), true);
+        if let PadEvent::Button(change) = &mut pressure {
+            change.value = 0.3;
+        }
+        let event = pads.translate(&pressure, true).expect("pressure");
+        assert_eq!(event["value"], json!(0.3));
+        let decoded: f32 = serde_json::from_value(event["value"].clone()).expect("button pressure");
+        assert_eq!(decoded.to_bits(), 0.3_f32.to_bits());
+
+        for value in [
+            f32::from_bits(1),
+            -0.4,
+            -0.7,
+            1.0 / 3.0,
+            f32::from_bits(1.0_f32.to_bits() - 1),
+        ] {
+            let event = pads
+                .translate(&axis(7, GamepadAxis::Raw(0x23), value), true)
+                .expect("axis");
+            let decoded: f32 = serde_json::from_str(&event["value"].to_string()).expect("number");
+            assert_eq!(decoded.to_bits(), value.to_bits(), "{event}");
+        }
+        for value in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            let event = pads
+                .translate(&axis(7, GamepadAxis::Raw(0x23), value), true)
+                .expect("invalid axis sample");
+            assert_eq!(event["value"], json!(0.0));
+        }
+        assert!(pads.moved.is_empty());
+    }
+
+    #[test]
+    fn raw_joystick_elements_forward_under_their_native_code() {
+        let mut pads = PadForward::default();
+        pads.translate(&connected(7, "test stick"), false);
+        assert_eq!(
+            pads.translate(&button(7, GamepadButton::Raw(0x2c), true), true),
+            Some(json!({
+                "type": "gamepad_button",
+                "pad": 0,
+                "button": "raw:0x2c",
+                "state": "pressed",
+                "value": 1.0,
+            }))
+        );
+        assert_eq!(
+            pads.translate(&axis(7, GamepadAxis::Raw(0x23), -0.4), true),
+            Some(json!({
+                "type": "gamepad_axis",
+                "pad": 0,
+                "axis": "raw:0x23",
+                "value": -0.4,
+            }))
+        );
     }
 
     fn views_with(roles: &[ProcessRole]) -> GameViews {

@@ -76,6 +76,8 @@ mod residency;
 pub(crate) mod single_pass;
 pub mod sway;
 mod voxel_far;
+mod webvg_codec;
+mod webvg_pack;
 
 use std::sync::Arc;
 
@@ -106,6 +108,26 @@ pub use voxel_far::{
 pub use voxel_far::{
     VOXEL_EXTENT_FULL, VOXEL_EXTENT_INEXACT, VOXEL_EXTENT_STEPS, VoxelShape, migrate_cooked_voxel_far_file,
     pack_voxel_extent, unpack_voxel_extent, voxel_cube_error, voxel_extent_error,
+};
+pub use webvg_codec::{
+    DecodedVmz8Cluster, DecodedVmz8Page, EdgebreakerDecoded, EdgebreakerEncoded, QuantGrid, RANS1_ALPHA,
+    RANS1_BITS, RANS1_L, RANS1_M, RANS4_BITS, RANS4_L, RANS4_M, RANS4_MASK, VGS1_R4_CHUNKS,
+    VMZ8_FLAG_BITPACKED, VMZ8_FLAG_HAS_UVS, VMZ8_FLAG_POS15, VMZ8_FLAG_RANS_REGIA, VMZ8_MAGIC, VgsCodebook,
+    VgsDecodeLuts, Vmz8ClusterInput, Vmz8EncodedStreams, decode_edgebreaker, decode_vgs_page_streams,
+    decode_vmz8_from_chunks, decode_vmz8_raw_page, encode_edgebreaker, encode_vgs_page_streams,
+    encode_vmz8_streams, pack_oct_deterministic, quantize_uv_linear,
+};
+pub use webvg_pack::{
+    DecodedWebvgPack, DecodedWebvgPage, WEBVG_MAX_PAGE_DECODED_BYTES, WEBVG_MIN_PAGE_DECODED_BYTES,
+    WEBVG_PACK_DIR_ENTRY_BYTES, WEBVG_PACK_EXTENSION, WEBVG_PACK_FLAG_STREAMING_ORDER,
+    WEBVG_PACK_FORMAT_NAME, WEBVG_PACK_FORMAT_VERSION, WEBVG_PACK_HEADER_BYTES, WEBVG_PACK_HILBERT_ORDER,
+    WEBVG_PACK_MAGIC, WEBVG_PAGE_FLAG_ROOT, WEBVG_PAGE_HEADER_BYTES, WEBVG_PAGE_MAGIC, WebvgDirectoryEntry,
+    WebvgEncodeOptions, WebvgError, WebvgPackAttributes, WebvgPackHeader, WebvgPageHeader,
+    canonical_webvg_pack_fixture, cluster_decoded_bytes, decode_webvg_pack, decode_webvg_page,
+    encode_decoded_webvg_pack, encode_webvg_pack, encode_webvg_pack_with_options, hilbert_cell, hilbert3d,
+    partition_band_clusters_into_pages, read_webvg_pack_directory, read_webvg_pack_header,
+    sort_directory_streaming_order, webvg_pack_file_version, webvg_pack_migration_sources,
+    webvg_pack_schema_fingerprint,
 };
 
 /// Builds the cluster hierarchy of a mesh from its vertices and triangle indices, or `None`
@@ -401,6 +423,9 @@ pub struct CountedVisStats {
     /// Shared with the host when it holds the same `Arc` (the meshlet bridge's loaded payload).
     pub kept_meshlet_bytes: u64,
 }
+
+pub mod webvg_stream;
+pub mod webvg_web;
 
 #[cfg(test)]
 mod tests;

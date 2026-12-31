@@ -234,6 +234,7 @@ pub fn machine_canvas(
 
     // State boxes.
     let mut hovered_state: Option<String> = None;
+    let mut state_rects: Vec<(String, egui::Rect)> = Vec::new();
     let font = egui::FontId::proportional(13.0);
     let any_rect = egui::Rect::from_min_size(to_screen(ANY_POS), STATE_SIZE);
     painter.rect(
@@ -257,6 +258,7 @@ pub fn machine_canvas(
         let r = egui::Rect::from_min_size(to_screen(state.pos), STATE_SIZE);
         let current = activity.current.as_deref() == Some(state.name.as_str());
         let selected = ui_state.selected_state.as_deref() == Some(state.name.as_str());
+        state_rects.push((state.name.clone(), r));
         if pointer.is_some_and(|p| r.contains(p)) {
             hovered_state = Some(state.name.clone());
         }
@@ -306,13 +308,50 @@ pub fn machine_canvas(
     );
 
     // Interaction: drag a state (or pan), click to select, double-click to open.
+    // Alt + click on a transition deletes it. Command + drag of a transition end relinks that end.
     let drag_id = egui::Id::new(("anim-sm-drag", machine_id));
+    let relink_id = egui::Id::new(("anim-sm-relink", machine_id));
     if response.drag_started() {
-        let grabbed = hovered_state.clone();
-        ui.data_mut(|d| d.insert_temp(drag_id, grabbed));
+        let command = ui.input(|input| input.modifiers.command);
+        if command
+            && let Some(index) = hovered_transition
+            && let Some(at) = pointer
+            && let Some(transition) = machine.transitions.get(index)
+            && let Some((from, to)) = transition_segment(machine, transition, &to_screen)
+        {
+            let end_is_to = at.distance(to) <= at.distance(from);
+            ui.data_mut(|data| {
+                data.insert_temp(relink_id, (index, end_is_to));
+                data.insert_temp(drag_id, None::<String>);
+            });
+        } else {
+            ui.data_mut(|data| {
+                data.remove::<(usize, bool)>(relink_id);
+                data.insert_temp(drag_id, hovered_state.clone());
+            });
+        }
     }
     let dragging: Option<String> = ui.data(|d| d.get_temp::<Option<String>>(drag_id)).flatten();
-    if response.dragged() {
+    let relinking: Option<(usize, bool)> = ui.data(|d| d.get_temp(relink_id));
+    if response.dragged()
+        && let Some((index, end_is_to)) = relinking
+        && let Some(transition) = machine.transitions.get(index)
+    {
+        for (name, rect) in &state_rects {
+            let (from, to) = if end_is_to {
+                (transition.from.as_deref(), name.as_str())
+            } else {
+                (Some(name.as_str()), transition.to.as_str())
+            };
+            let ok = transition_verdict(machine, from, to, Some(index)).is_ok();
+            let color = if ok {
+                egui::Color32::from_rgb(80, 170, 90)
+            } else {
+                egui::Color32::from_rgb(180, 70, 70)
+            };
+            painter.circle_stroke(rect.center(), 8.0, egui::Stroke::new(2.0, color));
+        }
+    } else if response.dragged() && relinking.is_none() {
         let delta = response.drag_delta();
         match &dragging {
             Some(name) => {
@@ -336,10 +375,23 @@ pub fn machine_canvas(
         }
     }
     if response.drag_stopped() {
-        ui.data_mut(|d| d.remove::<Option<String>>(drag_id));
+        if let Some((index, end_is_to)) = relinking
+            && let Some(target) = hovered_state.clone()
+        {
+            pending.push(relink_transition_edit(machine_id, index, end_is_to, target));
+        }
+        ui.data_mut(|data| {
+            data.remove::<Option<String>>(drag_id);
+            data.remove::<(usize, bool)>(relink_id);
+        });
     }
     ui.data_mut(|d| d.insert_temp(pan_id, pan));
-    if response.clicked() {
+    if response.clicked()
+        && ui.input(|input| input.modifiers.alt)
+        && let Some(index) = hovered_transition
+    {
+        pending.push(delete_transition_edit(machine_id, index));
+    } else if response.clicked() {
         ui_state.selected_state = hovered_state.clone();
         ui_state.selected_transition = if hovered_state.is_none() {
             hovered_transition
@@ -357,10 +409,17 @@ pub fn machine_canvas(
         });
         ui_state.machine_view = None;
     }
-    let menu_state = hovered_state.clone();
-    let click_pos = pointer.map(to_canvas);
+    // The menu acts on what was under the pointer when it opened: the pointer is over the menu
+    // itself by the time an item is picked.
+    let menu_id = egui::Id::new(("anim-sm-menu", machine_id));
+    if response.secondary_clicked() {
+        let at = response.interact_pointer_pos().or(pointer).map(to_canvas);
+        let target: MenuTarget = (hovered_state.clone(), hovered_transition, at);
+        ui.data_mut(|d| d.insert_temp(menu_id, target));
+    }
+    let (menu_state, selected_transition, click_pos): MenuTarget =
+        ui.data(|d| d.get_temp(menu_id)).unwrap_or_default();
     let states: Vec<String> = machine.states.iter().map(|s| s.name.clone()).collect();
-    let selected_transition = hovered_transition;
     response.context_menu(|ui| {
         if let Some(name) = &menu_state {
             ui.label(tr!("ed-anim-state", "State { $name }", name = name));
@@ -410,9 +469,7 @@ pub fn machine_canvas(
                 .button(tr!("ed-anim-delete-transition", "Delete transition"))
                 .clicked()
             {
-                pending.push(PendingEdit::new("delete transition", None, move |docs| {
-                    docs.graph.remove_transition(machine_id, index).map(|_| ())
-                }));
+                pending.push(delete_transition_edit(machine_id, index));
                 ui.close();
             }
         } else {
@@ -438,6 +495,10 @@ pub fn machine_canvas(
         }
     });
 }
+
+/// What a context menu of the canvas acts on: the state, else the transition, and the canvas point
+/// that were under the pointer when it opened.
+type MenuTarget = (Option<String>, Option<usize>, Option<[f32; 2]>);
 
 /// A row of the States list: a state, the "Any state" source, or a transition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -578,9 +639,7 @@ pub(crate) fn states_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, pending: &mu
                 Some(SmRow::Transition(index)) => {
                     let index = *index;
                     // The transition menu's Delete transition.
-                    pending.push(PendingEdit::new("delete transition", None, move |docs| {
-                        docs.graph.remove_transition(machine_id, index).map(|_| ())
-                    }));
+                    pending.push(delete_transition_edit(machine_id, index));
                     editor.ui.selected_transition = None;
                 }
                 Some(SmRow::Any) | None => {}
@@ -671,6 +730,78 @@ pub fn add_transition_edit(machine: NodeId, from: Option<String>, to: String) ->
     )
 }
 
+/// Whether a transition from `from` (`None` is Any) to `to` may be added or retargeted.
+///
+/// `except` is the transition being retargeted, so it is not a duplicate of itself.
+///
+/// # Errors
+///
+/// `missing_state` (an end names no state), `same_state` (both ends are the same state),
+/// `duplicate` (the machine already has that pair).
+pub fn transition_verdict(
+    machine: &MachineModel,
+    from: Option<&str>,
+    to: &str,
+    except: Option<usize>,
+) -> Result<(), &'static str> {
+    if machine.states.iter().all(|state| state.name != to) {
+        return Err("missing_state");
+    }
+    if let Some(from) = from {
+        if machine.states.iter().all(|state| state.name != from) {
+            return Err("missing_state");
+        }
+        if from == to {
+            return Err("same_state");
+        }
+    }
+    let duplicate = machine.transitions.iter().enumerate().any(|(index, transition)| {
+        except != Some(index) && transition.to == to && transition.from.as_deref() == from
+    });
+    if duplicate {
+        return Err("duplicate");
+    }
+    Ok(())
+}
+
+/// The edit that removes transition `index`. The context menu, the States list and Alt + click
+/// share it, so each removal is one undo step.
+#[must_use]
+pub fn delete_transition_edit(machine: NodeId, index: usize) -> PendingEdit {
+    PendingEdit::new("delete transition", None, move |docs| {
+        docs.graph.remove_transition(machine, index).map(|_| ())
+    })
+}
+
+/// The edit that moves one end of transition `index` onto `target`. `end_is_to` moves the target
+/// end; otherwise the source end becomes `target`. The verdict is checked when the edit applies,
+/// so a stale name refuses and the machine stays as it was.
+#[must_use]
+pub fn relink_transition_edit(machine: NodeId, index: usize, end_is_to: bool, target: String) -> PendingEdit {
+    PendingEdit::new("relink transition", None, move |docs| {
+        let model = docs.graph.machine_mut(machine)?;
+        let (from, to) = {
+            let current = model
+                .transitions
+                .get(index)
+                .ok_or_else(|| format!("no transition {index}"))?;
+            if end_is_to {
+                (current.from.clone(), target)
+            } else {
+                (Some(target), current.to.clone())
+            }
+        };
+        transition_verdict(model, from.as_deref(), &to, Some(index)).map_err(|code| code.to_string())?;
+        let transition = model
+            .transitions
+            .get_mut(index)
+            .ok_or_else(|| format!("no transition {index}"))?;
+        transition.from = from;
+        transition.to = to;
+        Ok(())
+    })
+}
+
 /// `State`, `State2`, … not in `taken`.
 #[must_use]
 pub fn unique_state_name(taken: &[String]) -> String {
@@ -697,5 +828,138 @@ mod tests {
         assert!((exit.x - 60.0).abs() < 1e-4 && exit.y.abs() < 1e-4);
         assert!((segment_distance(egui::pos2(5.0, 3.0), c, egui::pos2(10.0, 0.0)) - 3.0).abs() < 1e-5);
         assert_eq!(unique_state_name(&["State".into()]), "State2");
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_transition_verdict_refuses_same_missing_and_duplicate() {
+        use super::super::model::StateModel;
+
+        let machine = MachineModel {
+            initial: "A".into(),
+            states: vec![
+                StateModel {
+                    name: "A".into(),
+                    pos: [0.0, 0.0],
+                    output: None,
+                },
+                StateModel {
+                    name: "B".into(),
+                    pos: [200.0, 0.0],
+                    output: None,
+                },
+            ],
+            transitions: vec![TransitionDef {
+                from: Some("A".into()),
+                to: "B".into(),
+                conditions: Vec::new(),
+                duration: 0.2,
+                curve: TransitionCurve::Smooth,
+                interruptible: true,
+                blend: Default::default(),
+            }],
+        };
+        assert_eq!(
+            transition_verdict(&machine, Some("A"), "B", None),
+            Err("duplicate")
+        );
+        assert_eq!(
+            transition_verdict(&machine, Some("A"), "A", None),
+            Err("same_state")
+        );
+        assert_eq!(
+            transition_verdict(&machine, Some("A"), "C", None),
+            Err("missing_state")
+        );
+        assert_eq!(
+            transition_verdict(&machine, Some("Z"), "B", None),
+            Err("missing_state")
+        );
+        assert_eq!(transition_verdict(&machine, Some("A"), "B", Some(0)), Ok(()));
+        assert_eq!(transition_verdict(&machine, None, "A", None), Ok(()));
+    }
+
+    /// The canvas menu stays about what was right-clicked while the pointer is on the menu.
+    #[test]
+    fn the_context_menu_keeps_its_target_when_the_pointer_enters_it() {
+        use super::super::model::{NodeKind, Scope};
+        use crate::canvas_keys::test_input::{bounds_of, frame, labels_of};
+        use egui::accesskit::Role;
+        use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+        const SIZE: [f32; 2] = [900.0, 700.0];
+        let mut docs = super::super::AnimDocs::default();
+        let kind = NodeKind::default_of("state_machine").expect("kind");
+        let id = docs.graph.add_node(kind, Scope::Root, [0.0, 0.0]).expect("node");
+        docs.graph.machine_mut(id).expect("machine").states.clear();
+        docs.graph.add_state(id, "A", [0.0, 0.0]).expect("state");
+        docs.graph.add_state(id, "B", [300.0, 0.0]).expect("state");
+        let link = add_transition_edit(id, Some("A".into()), "B".into());
+        (link.change)(&mut docs).expect("transition");
+
+        let button = |pos: Pos2, button: PointerButton, pressed: bool| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let origin = egui::pos2(SIZE[0] * 0.5, SIZE[1] * 0.5);
+        let on_state = origin + STATE_SIZE * 0.5;
+        let on_link = {
+            let machine = docs.graph.machine(id).expect("machine");
+            let to_screen = |p: [f32; 2]| origin + vec2(p[0], p[1]);
+            let (a, b) = transition_segment(machine, &machine.transitions[0], &to_screen).expect("segment");
+            a + (b - a) * 0.5
+        };
+        let on_nothing = origin + vec2(-200.0, 100.0);
+        for (at, wanted) in [
+            (on_state, "Delete state"),
+            (on_link, "Delete transition"),
+            (on_nothing, "Add state"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut ui_state = AnimUi::default();
+            let mut pending = Vec::new();
+            let machine = docs.graph.machine(id).expect("machine").clone();
+            let mut run = |events: Vec<Event>| {
+                frame(&ctx, SIZE, events, |ui| {
+                    let activity = MachineActivity::default();
+                    machine_canvas(ui, id, &machine, &activity, &mut ui_state, &mut pending);
+                })
+            };
+            run(vec![]);
+            run(vec![Event::PointerMoved(at)]);
+            run(vec![button(at, PointerButton::Secondary, true)]);
+            run(vec![button(at, PointerButton::Secondary, false)]);
+            let open = run(vec![]);
+            assert!(
+                labels_of(&open, Role::Button).iter().any(|l| l == wanted),
+                "{wanted}: {:?}",
+                labels_of(&open, Role::Button)
+            );
+            let item = bounds_of(&open, Role::Button, wanted).expect("item").center();
+            run(vec![Event::PointerMoved(item)]);
+            let over = run(vec![]);
+            assert!(
+                labels_of(&over, Role::Button).iter().any(|l| l == wanted),
+                "{wanted} with the pointer on the menu: {:?}",
+                labels_of(&over, Role::Button)
+            );
+            run(vec![button(item, PointerButton::Primary, true)]);
+            run(vec![button(item, PointerButton::Primary, false)]);
+            assert_eq!(pending.len(), 1, "{wanted}");
+            let mut after = docs.clone();
+            (pending.remove(0).change)(&mut after).expect(wanted);
+            let after = after.graph.machine(id).expect("machine");
+            match wanted {
+                "Delete state" => assert!(after.states.iter().all(|s| s.name != "A")),
+                "Delete transition" => assert!(after.transitions.is_empty()),
+                _ => {
+                    let pos = after.states.last().expect("new state").pos;
+                    assert!(
+                        (pos[0] + 200.0).abs() < 1.0 && (pos[1] - 100.0).abs() < 1.0,
+                        "added where the menu opened: {pos:?}"
+                    );
+                }
+            }
+        }
     }
 }

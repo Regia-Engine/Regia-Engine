@@ -514,11 +514,27 @@ struct Reader<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    /// A position already counted by [`Reader::advance_line`] and its line.
+    counted: (usize, usize),
     limits: XliffLimits,
     nodes: usize,
 }
 
 impl Reader<'_> {
+    /// The line of `pos`, counted on from the last call: `pos` never moves back, so a document is
+    /// scanned once however many elements ask.
+    fn advance_line(&mut self) -> usize {
+        let end = self.pos.min(self.bytes.len());
+        let (from, line) = self.counted;
+        let passed = self.bytes[from.min(end)..end]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        self.counted = (end, line + passed);
+        line + passed
+    }
+
+    /// The line of `pos` for an error, counted from the start.
     fn line(&self) -> usize {
         self.bytes[..self.pos.min(self.bytes.len())]
             .iter()
@@ -680,7 +696,7 @@ impl Reader<'_> {
         }
         self.count()?;
         let src = self.src;
-        let line = self.line();
+        let line = self.advance_line();
         self.pos += 1; // `<`
         let qname = self.name()?;
         let mut raw_attrs: Vec<(String, String)> = Vec::new();
@@ -868,6 +884,7 @@ fn parse_xml(text: &str, limits: XliffLimits) -> Result<Element, XliffError> {
         src: text,
         bytes: text.as_bytes(),
         pos: 0,
+        counted: (0, 1),
         limits,
         nodes: 0,
     };
@@ -1027,13 +1044,28 @@ fn read_unit(unit: &Element, po: &mut PoFile, skipped: &mut Vec<ImportNote>) {
             }
         }
     }
+    // Whether a `<target>` holds text, and not only the source text of an `<ignorable>`.
+    let mut translated = false;
     for part in &parts_list {
+        // XLIFF 2.0 lets an `<ignorable>` (the text between segments) leave out its `<target>`:
+        // its source text stands in the translation too.
+        if part.local == "ignorable" && part.elements("target").next().is_none() {
+            for src in part.elements("source") {
+                if let Ok(t) = content_text(src, &mut codes, false, &mut used, &mut unknown) {
+                    target.push_str(&t);
+                }
+            }
+            continue;
+        }
         parts += 1;
         let mut found = false;
         for tgt in part.elements("target") {
             found = true;
             match content_text(tgt, &mut codes, false, &mut used, &mut unknown) {
-                Ok(t) => target.push_str(&t),
+                Ok(t) => {
+                    translated |= !t.trim().is_empty();
+                    target.push_str(&t);
+                }
                 Err(ContentError::Unsupported(what)) => {
                     skipped.push(note(
                         "loc_xliff_unsupported_inline",
@@ -1051,6 +1083,9 @@ fn read_unit(unit: &Element, po: &mut PoFile, skipped: &mut Vec<ImportNote>) {
         if found {
             with_target += 1;
         }
+    }
+    if !translated {
+        target.clear();
     }
     if with_target > 0 && with_target < parts && !target.trim().is_empty() {
         skipped.push(note(
@@ -1567,6 +1602,7 @@ tags = a < b & \"c\"
             pos: 0,
             limits: XliffLimits::default(),
             nodes: 0,
+            counted: (0, 1),
         };
         assert_eq!(
             r.decode("a\r\nb\rc &amp; &#65;", false).expect("text"),
@@ -1581,5 +1617,51 @@ tags = a < b & \"c\"
     fn looks_like_xliff_tells_it_from_po() {
         assert!(looks_like_xliff("\u{FEFF}  <?xml version=\"1.0\"?>"));
         assert!(!looks_like_xliff("msgid \"\"\nmsgstr \"\"\n"));
+    }
+
+    #[test]
+    fn many_elements_read_in_linear_time() {
+        use std::fmt::Write as _;
+        let mut xlf = String::from(
+            "<?xml version=\"1.0\"?><xliff xmlns=\"urn:oasis:names:tc:xliff:document:2.0\" \
+             version=\"2.0\" srcLang=\"en\" trgLang=\"fr\"><file id=\"f\">",
+        );
+        for i in 0..40_000 {
+            let _ = writeln!(
+                xlf,
+                "<unit id=\"k{i}\"><segment><source>a</source><target>b</target></segment></unit>"
+            );
+        }
+        xlf.push_str("</file></xliff>");
+        let start = std::time::Instant::now();
+        let import = read_xliff(&xlf).expect("reads");
+        assert_eq!(import.po.entries.len(), 40_000);
+        // Under a second in a debug build; counting lines from the start for each element scans
+        // hundreds of gigabytes.
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+    }
+
+    #[test]
+    fn an_ignorable_without_a_target_keeps_its_source_text() {
+        let doc = |first: &str, second: &str| {
+            format!(
+                "<?xml version=\"1.0\"?><xliff xmlns=\"urn:oasis:names:tc:xliff:document:2.0\" \
+                 version=\"2.0\" srcLang=\"en\" trgLang=\"fr\"><file id=\"f\"><unit id=\"u\">\
+                 <segment><source>Hello.</source>{first}</segment>\
+                 <ignorable><source> - </source></ignorable>\
+                 <segment><source>World.</source>{second}</segment></unit></file></xliff>"
+            )
+        };
+        let read = read_xliff(&doc("<target>Bonjour.</target>", "<target>Monde.</target>")).expect("reads");
+        assert!(read.skipped.is_empty(), "{:?}", read.skipped);
+        assert_eq!(read.po.entries[0].msgstr, "Bonjour. - Monde.");
+        // The untranslated text between segments is no translation by itself.
+        let read = read_xliff(&doc("", "")).expect("reads");
+        assert!(read.skipped.is_empty(), "{:?}", read.skipped);
+        assert_eq!(read.po.entries[0].msgstr, "");
+        // A segment without a translation is still reported.
+        let read = read_xliff(&doc("<target>Bonjour.</target>", "")).expect("reads");
+        assert_eq!(read.skipped[0].code, "loc_xliff_incomplete_segment");
     }
 }

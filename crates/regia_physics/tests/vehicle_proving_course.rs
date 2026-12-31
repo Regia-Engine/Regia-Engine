@@ -156,3 +156,18 @@ fn vehicle_course_tows_the_edited_trailer() {
     assert_ne!(a.run.digest, b.run.digest);
     assert_eq!(run(&light), a, "deterministic");
 }
+
+/// The distance is what the car drove, not how far it ended from its start: on the skid pad it
+/// circles, so the two differ by far.
+#[test]
+fn a_circling_run_counts_the_distance_driven() {
+    let run = run_proving(&VehicleConfig::default(), ProvingScript::Skidpad, 25.0).expect("run");
+    // The samples give the forward speed ten times a second.
+    let driven: f32 = run.samples.iter().map(|s| s.speed_kmh.abs() / 3.6 * 0.1).sum();
+    assert!(driven > 100.0, "the car drove {driven} m");
+    assert!(
+        (run.distance_m - driven).abs() < 0.1 * driven,
+        "distance {} m, speed integral {driven} m",
+        run.distance_m
+    );
+}

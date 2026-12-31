@@ -37,6 +37,7 @@ fn camera() -> LayerCamera {
     LayerCamera {
         eye: [0.0, 6.0, -10.0],
         target: [0.0, 0.0, 10.0],
+        up: [0.0, 1.0, 0.0],
         fov_y: 1.0,
         near: 0.1,
         far: 500.0,
@@ -118,7 +119,7 @@ fn follow(device: &RenderDevice) -> (World, Entity, Vec<f32>) {
     let query = state.get(&world).expect("query");
     let heights = [(3.0, 4.0), (-17.5, 22.0), (40.0, -8.25)]
         .iter()
-        .map(|&(x, z)| query.surface(x, z).expect("wet").1.height)
+        .map(|&(x, z)| query.surface(x, z, None).expect("wet").1.height)
         .collect();
     (world, body, heights)
 }

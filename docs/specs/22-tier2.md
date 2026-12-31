@@ -38,6 +38,8 @@ Recommended order is the numbering.
   checked on every entry and re-checked on a key change while it runs; trees at most 256 nodes deep, ADR-7559); a node that runs a state tree and
   a state-tree task that runs a behavior tree, ADR-4543; leaf tasks implemented in Rust via `#[derive(BtTask)]`), blackboard, perception
   (sight cone + line of sight, hearing events, team affiliation), editor BT graph with live debugging.
+  *Grass cover (2026-12-21, ADR-16717):* an opt-in `GrassSight` distance lets the grass on a CPU `GrassCoverMap` hide
+  targets from sight; off by default.
 
 ## T2.3 Multiplayer (`regia_net`)
 *Status (2026-11-01, ADR-2033):* built across v0.2.5 to v0.2.10 as the `regia_net` crate: transport with reliability channels and encryption, replication with delta and relevance, prediction and reconciliation (b31, net-character), lag compensation (n2), lobbies and matchmaking (n1), sessions (b17), the dedicated-server package (server-package) and the network conditioner. Built after that note (gap audit 2026-11-05): Steam sockets and lobbies (mock-tested only), and PIE with N clients in one process (`pie_worlds`, on the v0.2.15 candidate line; `book/agents/pie-net.md`). Not built or not verified: a QUIC transport, PIE as separate processes (work item `pie-separate-processes`, own tests green, unmerged), public-network and two-machine measurements, a real Steam run with two accounts. Book: `book/user-guide/networking.md` and the `net-*` agent pages.

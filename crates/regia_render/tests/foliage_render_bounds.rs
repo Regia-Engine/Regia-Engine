@@ -13,15 +13,20 @@
 //!   pixel of a swaying T1 plant, a T0 plant and a plant cross-fading a tier change equals the
 //!   exact motion of the surface point under that pixel (ray cast on the CPU through the drawn
 //!   palette, then posed with last frame's palette), mean error under 0.05 px.
+//! - `real_frame_probe_sees_every_pass_reach_the_drawn_frame` (headless GPU): with a gusting wind
+//!   and a walker in the plant, the per-pass frame probe shows wind, pushers, modal, bones,
+//!   contact and bounds each ran in the frame that was then rendered, the drawn palette changed,
+//!   the velocity pass reprojects the plant's motion, and the shadow class counts it as moving.
 
 use std::sync::Arc;
 
 use regia_app::prelude::*;
+use regia_render::foliage_dynamics::contact::{FoliagePusher, FoliagePushers, PusherCapsule, PusherDrive};
 use regia_render::foliage_dynamics::system::{FoliageDynamicsRuntime, bind_plant_lod_mesh, bind_plant_mesh};
 use regia_render::foliage_dynamics::{
-    ClusterGroupBounds, FoliageDynamics, FoliageDynamicsPlugin, FoliageDynamicsState, FoliagePlantModel,
-    NO_PARENT, PlantBone, PlantCylinder, PlantDynamics, PlantMode, PlantRuntimeParams, VertexBinding,
-    perpendicular_axes,
+    ClusterGroupBounds, FoliageDynamics, FoliageDynamicsPlugin, FoliageDynamicsState, FoliagePassProbe,
+    FoliagePlantModel, NO_PARENT, PlantBone, PlantCylinder, PlantDynamics, PlantMode, PlantRuntimeParams,
+    VertexBinding, perpendicular_axes,
 };
 use regia_render::{
     Camera, CpuMaterial, CpuMesh, ExtractedFrame, FrameQuality, FrameRenderer, JointMatrix, LabVertex,
@@ -933,4 +938,142 @@ fn lod_binding_edge_cases() {
         (top - 1.0).abs() < 1e-5,
         "a far vertex above the plant rides the top bone: {j:?} {w:?}"
     );
+}
+
+/// A walker's capsule at frame `f`, walking along X at 1 m/s: clear of the stem at frame 0, its
+/// 0.2 m radius reaching the stem from about frame 20 (a capsule spawned inside the plant would
+/// part it in one frame).
+fn walker_at(f: usize) -> FoliagePusher {
+    let x = -0.65 + f as f32 / 60.0;
+    let at = regia_core::math::Vec3::new(x, ROOT[1], ROOT[2]);
+    let up = regia_core::math::Vec3::Y;
+    FoliagePusher {
+        key: 1,
+        drive: PusherDrive::Driven,
+        capsules: vec![PusherCapsule::new(at + up * 0.3, at + up * 1.5, 0.2)],
+        velocity: regia_core::math::Vec3::new(1.0, 0.0, 0.0),
+        center: at + up * 0.9,
+        mass_kg: 70.0,
+        strength: 1.0,
+        gameplay: true,
+        ..FoliagePusher::default()
+    }
+}
+
+/// Spec 141 § 15 item 2: the passes run in the real frame and what they produce is drawn. Each
+/// rendered frame, the probe must show wind, pushers, modal, bones, contact and bounds stamped
+/// with this frame; the palette must differ from the last drawn one; the velocity pass must carry
+/// the plant's motion (reprojected against the CPU palettes); and the paged sun shadows must
+/// count the plant as a moving dynamics caster that redraws pages.
+#[test]
+fn real_frame_probe_sees_every_pass_reach_the_drawn_frame() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(device) = device() else {
+        return;
+    };
+    let (mut app, plant, mesh) = plant_app(gust(0), false, 16);
+    // A CPU-only warm-up so the sway is under way and the walker reaches the stem.
+    for f in 0..30 {
+        drive_wind(&mut app, f);
+        app.world_mut().resource_mut::<FoliagePushers>().pushers = vec![walker_at(f)];
+        app.update();
+    }
+    let post = PostSettings::golden_deterministic();
+    let mut renderer = FrameRenderer::new();
+    renderer.set_dynamic_caster_shadows(regia_render::DynamicCasterShadows::On {
+        cascades: 4,
+        local_lights: false,
+    });
+    let mut previous: Option<Vec<JointMatrix>> = None;
+    let mut contacts = 0u32;
+    let mut foliage_pages = 0u32;
+    for frame in 0..5 {
+        let f = 30 + frame;
+        drive_wind(&mut app, f);
+        app.world_mut().resource_mut::<FoliagePushers>().pushers = vec![walker_at(f)];
+        app.update();
+        let probe = *app.world().resource::<FoliagePassProbe>();
+        for (name, pass) in probe.passes() {
+            if name == "trample" {
+                // The grass trample pass belongs to regia_terrain (its own probe test).
+                continue;
+            }
+            assert!(
+                pass.ran_in(probe.frame) && pass.items > 0,
+                "frame {frame}: pass {name} ran in probe frame {} with work: {pass:?}",
+                probe.frame
+            );
+        }
+        assert!(
+            probe.bones.changed > 0,
+            "frame {frame}: the palette changed: {:?}",
+            probe.bones
+        );
+        assert!(
+            probe.bounds.changed > 0,
+            "frame {frame}: the shadow track has a motion bound: {:?}",
+            probe.bounds
+        );
+        contacts += probe.contact.changed;
+        let current = palette(&app, plant);
+        if let Some(prev) = previous.as_deref() {
+            assert_ne!(
+                bytemuck::cast_slice::<JointMatrix, u8>(&current),
+                bytemuck::cast_slice::<JointMatrix, u8>(prev),
+                "frame {frame}: the drawn palette moved"
+            );
+        }
+        let mut extracted = app.world_mut().resource_mut::<ExtractedFrame>();
+        extracted.directional = Some(regia_render::DirectionalLightUniform::new(
+            [0.8, -0.6, 0.1],
+            [1.0; 3],
+            40_000.0,
+        ));
+        extracted.directional_shadows = true;
+        let mut scene = extracted.frame_scene(0, 256, 192);
+        let mut quality = FrameQuality::LAB;
+        quality.taau = true;
+        quality.depth_velocity = false;
+        quality.paged_sun_shadows = true;
+        scene.quality = quality;
+        scene.post = Some(&post);
+        renderer.render_offscreen(&device, &scene).expect("frame");
+        let report = renderer.dynamic_caster_report();
+        let field = renderer
+            .read_motion(&device)
+            .expect("read motion")
+            .expect("velocity target");
+        if let Some(prev) = previous.as_deref() {
+            let (mean, worst, motion, count) = reprojection_error(&field, &mesh, &current, prev);
+            println!(
+                "probe frame {}: {count} interior px, motion {motion:.3} px, velocity error mean \
+                 {mean:.4} px max {worst:.4} px, contacts {}, shadow {report:?}",
+                probe.frame, probe.contact.changed
+            );
+            assert!(
+                count > 200,
+                "frame {frame}: the plant covers {count} interior pixels"
+            );
+            assert!(motion > 0.02, "frame {frame}: the plant moves ({motion:.4} px)");
+            // `motion_vectors_reproject_foliage`'s 0.05 px floor is for sub-pixel sway; the error
+            // grows with the motion (1.1 to 1.2 % of it there, from interpolating vertex velocities
+            // across a bending triangle), so a contact's faster frames are held to 2 % of their
+            // motion instead. A velocity pass that missed the plant's motion would be off by ~100 %.
+            assert!(
+                mean < 0.05f64.max(0.02 * motion),
+                "frame {frame}: the velocity pass carries the drawn motion (error {mean:.4} px \
+                 against {motion:.4} px)"
+            );
+            assert_eq!(
+                report.foliage_moving, 1,
+                "frame {frame}: the moving plant is in the shadow class: {report:?}"
+            );
+            foliage_pages += report.foliage_pages;
+        }
+        previous = Some(current);
+    }
+    assert!(contacts > 0, "the walker's contact produced records");
+    assert!(foliage_pages > 0, "the moving plant redrew sun shadow pages");
 }

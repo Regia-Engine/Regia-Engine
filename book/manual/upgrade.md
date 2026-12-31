@@ -2,6 +2,10 @@
 
 <!-- index: regia upgrade-project -->
 
+The weekly releases follow v0.9.1 and are tagged by date; the first is `2026.12.31`. Run `regia upgrade-project --write` once: 14 project formats move one step and need no other edits. Then cook again, and rebuild clients and servers together. [Upgrading from v0.9.1 to the weekly releases](../../docs/guide/upgrade-weekly.md) lists every format step, every public API change by crate with old and new code, and the behavior that changed.
+
+The same releases replace every third-party physics type in the public API of `regia_physics` and `regia_framework` with Regia-owned handles, descriptors, snapshots and `Vec3`/`Quat` math (ADR-16908). The change moves no content format. See [Physics typed API migration](physics-typed-api-migration.md), [Deprecations](../../docs/deprecations.md) and [the release notes](../../docs/releases/v0.9-v096-phys-typed-api.md#upgrade).
+
 v0.9.1 folds optional placed effect-input overrides into scene format v16, which is already one step past the v0.8.1 scene v15 (ADR-15125, ADR-7724). A v15 level, and a v16 level with no `LevelEffectInputs` resource, loads with no overrides. `regia upgrade-project` resaves `.level.ron` and `.prefab.ron` and does not invent overrides. A placed override now marks the level dirty until that level is saved. See [the release notes](../../docs/releases/v0.1.28-rv2-v09-edui-184-effect-parameters-fin.md#upgrade).
 
 v0.9.0 opens the 0.9 line. Run `regia upgrade-project --write` once: eleven content formats move one step

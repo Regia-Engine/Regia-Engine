@@ -81,6 +81,10 @@ pub(super) struct FrameWeather {
     /// A lite frame also builds the lite surface-weather variant while dry, so the first wet
     /// frame compiles nothing (`FrameRenderer::set_warm_surface_weather`).
     pub(super) warm_lite: bool,
+    /// Some instance of the frame is wet on its own (`FrameRenderer::set_object_wetness`).
+    pub(super) wet_objects: bool,
+    /// An instance may become wet on its own: a dry lite frame builds the wet variant too.
+    pub(super) warm_objects: bool,
     /// The one-shot copy of the tile `render.surface_exposure` asked for.
     readback: Readback,
 }
@@ -110,10 +114,11 @@ struct CopiedTile {
 
 impl FrameWeather {
     /// Whether the lite forward path draws this frame with its surface-weather variant
-    /// (`forward_lite::LITE_SURFACE_WEATHER_DEF`): the surface is wet or snowy, or the
-    /// precipitation has an extinction. A dry frame keeps the variant-free pipelines.
+    /// (`forward_lite::LITE_SURFACE_WEATHER_DEF`): the surface is wet or snowy, an
+    /// object is wet on its own, or the precipitation has an extinction. A dry frame keeps the
+    /// variant-free pipelines.
     pub(super) fn lite_variant(&self) -> bool {
-        !self.surface.is_dry() || self.extinction_per_m > 0.0
+        !self.surface.is_dry() || self.wet_objects || self.extinction_per_m > 0.0
     }
 
     /// The frame uniform's `weather2` row.
@@ -431,22 +436,37 @@ pub(super) fn caster_touches_tile(aabb: &crate::paged_shadow::Aabb3, plan: &Prec
         && aabb.min[2] <= plan.center[2] + reach
 }
 
+/// One step of the tile key's hash.
+fn mix(hash: u64, word: u64) -> u64 {
+    (hash ^ word).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(23)
+}
+
+/// The hash of a skinned draw's joint palette for [`precip_tile_key`]; 0 without joints.
+pub(super) fn palette_words(joints: &[crate::JointMatrix]) -> u64 {
+    joints
+        .iter()
+        .take(crate::MAX_JOINTS_PER_SKIN)
+        .flat_map(|joint| joint.m.into_iter().flatten())
+        .fold(0, |h, v| mix(h, u64::from(v.to_bits()) + 1))
+}
+
 /// The tile's cache key: the place, the tilt, the atlas, the ground's content key and the casters
 /// over the square. The same
 /// key means the stored depth is still the view's (spec 99 § 5.6). A caster that `moving(id,
 /// exact)` reports as moving joins by its cell at the square's snap instead of its exact bounds
 /// and pose, so a vehicle under the eye redraws the tile about once per snap (ADR-2585).
+/// `palette(index)` is the hash of a skinned caster's joint palette ([`palette_words`]), 0 for a
+/// rigid one: it joins the exact pose, so a pose that changes inside the caster's bounds redraws
+/// the tile when the caster settles.
 pub(super) fn precip_tile_key(
     plan: &PrecipTilePlan,
     rect: [u32; 3],
     atlas_size: u32,
     casters: &[crate::paged_shadow::ShadowCaster],
     ground: u64,
+    palette: impl Fn(usize) -> u64,
     mut moving: impl FnMut(u64, u64) -> bool,
 ) -> u64 {
-    fn mix(hash: u64, word: u64) -> u64 {
-        (hash ^ word).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(23)
-    }
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for v in plan.center {
         hash = mix(hash, u64::from(v.to_bits()));
@@ -459,7 +479,7 @@ pub(super) fn precip_tile_key(
     }
     hash = mix(hash, u64::from(atlas_size));
     hash = mix(hash, ground);
-    for caster in casters {
+    for (index, caster) in casters.iter().enumerate() {
         if !caster_touches_tile(&caster.aabb, plan) {
             continue;
         }
@@ -470,6 +490,10 @@ pub(super) fn precip_tile_key(
             .chain(max)
             .chain(caster.pose.model.into_iter().flatten())
             .fold(caster.id, |h, v| mix(h, u64::from(v.to_bits())));
+        let exact = match palette(index) {
+            0 => exact,
+            pose => mix(exact, pose),
+        };
         hash = if moving(caster.id, exact) {
             let cells = crate::surface_weather::PrecipCasterMotion::cell_words(min, max, plan.extent_m / 8.0);
             cells.into_iter().fold(hash, mix)
@@ -695,6 +719,7 @@ impl FrameRenderer {
         casters: &[crate::paged_shadow::ShadowCaster],
         unbounded: bool,
         paging: bool,
+        palette: impl Fn(usize) -> u64,
     ) -> bool {
         let (Some(index), Some(view)) = (plan.precip_tile, plan.precip_plan) else {
             return false;
@@ -709,6 +734,7 @@ impl FrameRenderer {
             plan.atlas_size,
             casters,
             ground,
+            palette,
             |id, exact| motion.moving(id, exact, frame),
         );
         let dirty = self.weather.cached_key != Some(key) || (paging && !self.atlas_valid) || unbounded;
@@ -993,7 +1019,7 @@ mod tests {
         };
         let plan = plan_precip_tile(&request, (512, 64.0), [0.0, 0.0, 0.0]);
         let key = |plan: &PrecipTilePlan, casters: &[_]| {
-            precip_tile_key(plan, [0, 0, 512], 1024, casters, 7, |_, _| false)
+            precip_tile_key(plan, [0, 0, 512], 1024, casters, 7, |_| 0, |_, _| false)
         };
         let near = caster(1, 4.0);
         let far = caster(2, 900.0);
@@ -1009,11 +1035,27 @@ mod tests {
         assert_ne!(base, key(&plan, &[moved_near, far]), "a caster on it redraws");
         let snapped = plan_precip_tile(&request, (512, 64.0), [20.0, 0.0, 0.0]);
         assert_ne!(base, key(&snapped, &[near, far]), "a snap redraws");
-        let edited = precip_tile_key(&plan, [0, 0, 512], 1024, &[near, far], 8, |_, _| false);
+        let edited = precip_tile_key(&plan, [0, 0, 512], 1024, &[near, far], 8, |_| 0, |_, _| false);
         assert_ne!(base, edited, "edited ground redraws");
         // A moving caster keys by its snapped cell: a step inside it holds, a cell away redraws.
-        let moving = |casters: &[_]| precip_tile_key(&plan, [0, 0, 512], 1024, casters, 7, |_, _| true);
+        let moving =
+            |casters: &[_]| precip_tile_key(&plan, [0, 0, 512], 1024, casters, 7, |_| 0, |_, _| true);
         assert_eq!(moving(&[caster(1, 4.5), far]), moving(&[caster(1, 6.5), far]));
         assert_ne!(moving(&[caster(1, 4.5), far]), moving(&[caster(1, 12.5), far]));
+        // A skinned caster keys by its palette too, but only once it settles.
+        let joints = [crate::JointMatrix::identity()];
+        let bent = [crate::JointMatrix::from_mat4(
+            regia_core::glam::Mat4::from_rotation_y(0.5),
+        )];
+        assert_eq!(palette_words(&[]), 0);
+        assert_ne!(palette_words(&joints), palette_words(&bent));
+        let posed = |joints: &[crate::JointMatrix], moves: bool| {
+            let words = palette_words(joints);
+            let palette = |index: usize| if index == 0 { words } else { 0 };
+            precip_tile_key(&plan, [0, 0, 512], 1024, &[near, far], 7, palette, |_, _| moves)
+        };
+        assert_eq!(posed(&[], false), base);
+        assert_ne!(posed(&joints, false), posed(&bent, false));
+        assert_eq!(posed(&joints, true), posed(&bent, true));
     }
 }

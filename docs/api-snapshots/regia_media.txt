@@ -43,6 +43,37 @@ CueStore::dropped	pub fn dropped(&self) -> u64
 CueStore::is_empty	pub fn is_empty(&self) -> bool
 CueStore::len	pub fn len(&self) -> usize
 CueStore::push	pub fn push(&self, _: u32, _: i64, _: Option<u64>, _: &[u8])
+DropCause	pub enum DropCause { ReadbackRing, EncoderQueue, ReadbackError, PacingGap, AudioRing }
+DropCause impl Clone	derive(Clone)
+DropCause impl Copy	derive(Copy)
+DropCause impl Debug	derive(Debug)
+DropCause impl Deserialize	derive(Deserialize)
+DropCause impl Eq	derive(Eq)
+DropCause impl PartialEq	derive(PartialEq)
+DropCause impl Serialize	derive(Serialize)
+DropCounts	pub struct DropCounts { pub readback_ring: u64, pub encoder_queue: u64, pub readback_error: u64, pub pacing: u64, pub audio_samples: u64 }
+DropCounts impl Clone	derive(Clone)
+DropCounts impl Copy	derive(Copy)
+DropCounts impl Debug	derive(Debug)
+DropCounts impl Default	derive(Default)
+DropCounts impl Deserialize	derive(Deserialize)
+DropCounts impl Eq	derive(Eq)
+DropCounts impl PartialEq	derive(PartialEq)
+DropCounts impl Serialize	derive(Serialize)
+DropCounts::any_drops	pub const fn any_drops(self) -> bool
+DropCounts::total_video_drops	pub const fn total_video_drops(self) -> u64
+DropEvent	pub struct DropEvent { pub frame_index: u64, pub pts_ms: f64, pub cause: DropCause, pub detail: String }
+DropEvent impl Clone	derive(Clone)
+DropEvent impl Debug	derive(Debug)
+DropEvent impl Deserialize	derive(Deserialize)
+DropEvent impl PartialEq	derive(PartialEq)
+DropEvent impl Serialize	derive(Serialize)
+DropFailureReport	pub struct DropFailureReport { pub code: String, pub summary: String, pub dropped_frames: u64, pub dropped_audio_samples: u64, pub drops: DropCounts, pub events: Vec<DropEvent>, pub events_truncated: bool, pub hint: String }
+DropFailureReport impl Clone	derive(Clone)
+DropFailureReport impl Debug	derive(Debug)
+DropFailureReport impl Deserialize	derive(Deserialize)
+DropFailureReport impl PartialEq	derive(PartialEq)
+DropFailureReport impl Serialize	derive(Serialize)
 Fit	pub enum Fit { Letterbox, Fill, Stretch }
 Fit impl Clone	derive(Clone)
 Fit impl Copy	derive(Copy)
@@ -53,6 +84,73 @@ Fit impl Eq	derive(Eq)
 Fit impl PartialEq	derive(PartialEq)
 Fit impl Reflect	derive(Reflect)
 Fit impl Serialize	derive(Serialize)
+LiveCaptureCodec	pub enum LiveCaptureCodec { Auto, RawMkv, Ffv1, Vp9, Av1Nvenc, Av1Sw }
+LiveCaptureCodec impl Clone	derive(Clone)
+LiveCaptureCodec impl Copy	derive(Copy)
+LiveCaptureCodec impl Debug	derive(Debug)
+LiveCaptureCodec impl Default	derive(Default)
+LiveCaptureCodec impl Deserialize	derive(Deserialize)
+LiveCaptureCodec impl Eq	derive(Eq)
+LiveCaptureCodec impl PartialEq	derive(PartialEq)
+LiveCaptureCodec impl Serialize	derive(Serialize)
+LiveCaptureCodec::audio_codec_name	pub const fn audio_codec_name(self) -> &'static str
+LiveCaptureCodec::backend_name	pub const fn backend_name(self) -> &'static str
+LiveCaptureCodec::container	pub const fn container(self) -> &'static str
+LiveCaptureCodec::extension	pub const fn extension(self) -> &'static str
+LiveCaptureCodec::name	pub const fn name(self) -> &'static str
+LiveCaptureCodec::parse	pub fn parse(_: &str) -> Result<Self, LiveCaptureError>
+LiveCaptureConfig	pub struct LiveCaptureConfig { pub output_path: PathBuf, pub width: u32, pub height: u32, pub fps_num: u32, pub fps_den: u32, pub codec: LiveCaptureCodec, pub audio: bool, pub audio_sample_rate: u32, pub queue_depth: usize, pub pacing: LiveCapturePacing, pub fail_on_drop: bool, pub encode_settings: EncodeSettings }
+LiveCaptureConfig impl Clone	derive(Clone)
+LiveCaptureConfig impl Debug	derive(Debug)
+LiveCaptureConfig::validate	pub fn validate(&self) -> Result<(), LiveCaptureError>
+LiveCaptureError	pub struct LiveCaptureError { pub code: &'static str, pub message: String }
+LiveCaptureError impl Clone	derive(Clone)
+LiveCaptureError impl Debug	derive(Debug)
+LiveCaptureError impl Eq	derive(Eq)
+LiveCaptureError impl Error	derive(Error)
+LiveCaptureError impl PartialEq	derive(PartialEq)
+LiveCaptureError::new	pub fn new(_: &'static str, _: impl Into<String>) -> Self
+LiveCapturePacing	pub enum LiveCapturePacing { Realtime, Fixed }
+LiveCapturePacing impl Clone	derive(Clone)
+LiveCapturePacing impl Copy	derive(Copy)
+LiveCapturePacing impl Debug	derive(Debug)
+LiveCapturePacing impl Default	derive(Default)
+LiveCapturePacing impl Deserialize	derive(Deserialize)
+LiveCapturePacing impl Eq	derive(Eq)
+LiveCapturePacing impl PartialEq	derive(PartialEq)
+LiveCapturePacing impl Serialize	derive(Serialize)
+LiveCapturePacing::name	pub const fn name(self) -> &'static str
+LiveCapturePacing::parse	pub fn parse(_: &str) -> Option<Self>
+LiveCaptureProducer	pub struct LiveCaptureProducer { .. }
+LiveCaptureProducer impl Clone	derive(Clone)
+LiveCaptureProducer::note_frame_captured	pub fn note_frame_captured(&self)
+LiveCaptureProducer::record_drop	pub fn record_drop(&self, _: DropCause, _: u64, _: i64, _: String)
+LiveCaptureProducer::record_pacing_drops	pub fn record_pacing_drops(&self, _: u64, _: u64, _: i64, _: String)
+LiveCaptureProducer::try_push_video	pub fn try_push_video(&self, _: CapturedFrame, _: Option<Arc<FrameBufferPool>>) -> PushVideoResult
+LiveCaptureReport	pub struct LiveCaptureReport { pub ok: bool, pub status: String, pub error_code: Option<String>, pub stats: LiveCaptureSnapshot, pub ring_depth: usize, pub ring_peak: usize, pub capture_cpu_ms_avg: f64, pub capture_cpu_ms_max: f64, pub failure_report: Option<DropFailureReport> }
+LiveCaptureReport impl Clone	derive(Clone)
+LiveCaptureReport impl Debug	derive(Debug)
+LiveCaptureReport impl Deserialize	derive(Deserialize)
+LiveCaptureReport impl PartialEq	derive(PartialEq)
+LiveCaptureReport impl Serialize	derive(Serialize)
+LiveCaptureSession	pub struct LiveCaptureSession { .. }
+LiveCaptureSession::codec	pub fn codec(&self) -> LiveCaptureCodec
+LiveCaptureSession::note_frame_captured	pub fn note_frame_captured(&self)
+LiveCaptureSession::output_path	pub fn output_path(&self) -> &Path
+LiveCaptureSession::producer	pub fn producer(&self) -> Option<LiveCaptureProducer>
+LiveCaptureSession::push_audio	pub fn push_audio(&self, _: u32, _: Vec<f32>, _: u64, _: u64, _: i64)
+LiveCaptureSession::record_drop	pub fn record_drop(&self, _: DropCause, _: u64, _: i64, _: String)
+LiveCaptureSession::record_pacing_drops	pub fn record_pacing_drops(&self, _: u64, _: u64, _: i64, _: String)
+LiveCaptureSession::start	pub fn start(_: LiveCaptureConfig) -> Result<Self, LiveCaptureError>
+LiveCaptureSession::status	pub fn status(&self) -> LiveCaptureSnapshot
+LiveCaptureSession::stop	pub fn stop(mut self, _: Option<RingStats>) -> LiveCaptureReport
+LiveCaptureSession::try_push_video	pub fn try_push_video(&self, _: CapturedFrame, _: Option<Arc<FrameBufferPool>>) -> PushVideoResult
+LiveCaptureSnapshot	pub struct LiveCaptureSnapshot { pub path: String, pub codec: String, pub container: String, pub backend: String, pub audio_codec: String, pub width: u32, pub height: u32, pub fps_num: u32, pub fps_den: u32, pub pacing: String, pub frames_captured: u64, pub frames_encoded: u64, pub dropped_frames: u64, pub drops: DropCounts, pub encoder_queue_depth: usize, pub encoder_queue_peak: usize, pub encoder_queue_capacity: usize, pub audio_samples_captured: u64, pub audio_sample_rate: u32, pub av_sync_offset_ms: f64, pub max_av_sync_offset_ms: f64, pub encode_ms_avg: f64, pub encode_ms_max: f64, pub bytes_written: u64, pub duration_ms: f64, pub encoder_error: Option<String> }
+LiveCaptureSnapshot impl Clone	derive(Clone)
+LiveCaptureSnapshot impl Debug	derive(Debug)
+LiveCaptureSnapshot impl Deserialize	derive(Deserialize)
+LiveCaptureSnapshot impl PartialEq	derive(PartialEq)
+LiveCaptureSnapshot impl Serialize	derive(Serialize)
 LoopMode	pub enum LoopMode { Off, Loop, Count(u32) }
 LoopMode impl Clone	derive(Clone)
 LoopMode impl Copy	derive(Copy)
@@ -179,6 +277,12 @@ PlayerCore::step_frames	pub fn step_frames(&mut self, _: u32) -> Result<(), Medi
 PlayerCore::take_slow_warning	pub fn take_slow_warning(&mut self) -> bool
 PlayerCore::tick	pub fn tick(&mut self, _: ClockInput)
 PlayerCore::video_latency_ns	pub fn video_latency_ns(&self) -> u64
+PushVideoResult	pub enum PushVideoResult { Queued, DroppedQueueFull, EncoderFailed }
+PushVideoResult impl Clone	derive(Clone)
+PushVideoResult impl Copy	derive(Copy)
+PushVideoResult impl Debug	derive(Debug)
+PushVideoResult impl Eq	derive(Eq)
+PushVideoResult impl PartialEq	derive(PartialEq)
 RingBudget	pub struct RingBudget { pub max_frames: usize, pub max_bytes: usize }
 RingBudget impl Clone	derive(Clone)
 RingBudget impl Copy	derive(Copy)
@@ -827,7 +931,44 @@ list::ListCursor::new	pub fn new(_: usize, _: bool, _: Option<u64>) -> Self
 list::ListCursor::next_entry	pub fn next_entry(&mut self) -> Option<usize>
 list::ListCursor::opened	pub fn opened(&mut self)
 list::MAX_ENTRIES	pub const MAX_ENTRIES: usize
+live_capture	pub mod live_capture
+live_capture::DEFAULT_ENCODER_QUEUE_DEPTH	pub const DEFAULT_ENCODER_QUEUE_DEPTH: usize
+live_capture::DropCause	pub use DropCause
+live_capture::DropCounts	pub use DropCounts
+live_capture::DropEvent	pub use DropEvent
+live_capture::DropFailureReport	pub use DropFailureReport
+live_capture::LiveCaptureCodec	pub use LiveCaptureCodec
+live_capture::LiveCaptureConfig	pub use LiveCaptureConfig
+live_capture::LiveCaptureError	pub use LiveCaptureError
+live_capture::LiveCapturePacing	pub use LiveCapturePacing
+live_capture::LiveCaptureProducer	pub use LiveCaptureProducer
+live_capture::LiveCaptureReport	pub use LiveCaptureReport
+live_capture::LiveCaptureSession	pub use LiveCaptureSession
+live_capture::LiveCaptureSnapshot	pub use LiveCaptureSnapshot
+live_capture::MAX_DROP_EVENTS	pub const MAX_DROP_EVENTS: usize
+live_capture::MAX_ENCODER_QUEUE_DEPTH	pub const MAX_ENCODER_QUEUE_DEPTH: usize
+live_capture::MIN_ENCODER_QUEUE_DEPTH	pub const MIN_ENCODER_QUEUE_DEPTH: usize
+live_capture::PushVideoResult	pub use PushVideoResult
+live_capture::build_ffmpeg_live_args	pub fn build_ffmpeg_live_args(_: LiveCaptureCodec, _: bool, _: &Path) -> Vec<String>
+live_capture::resolve_output_path	pub fn resolve_output_path(_: &Path, _: LiveCaptureCodec) -> Result<PathBuf, LiveCaptureError>
 mux	pub mod mux
+mux::LiveMkvFileWriter	pub struct LiveMkvFileWriter<W: Write + Seek> { .. }
+mux::LiveMkvFileWriter::finish	impl<W: Write + Seek> LiveMkvFileWriter<W>: pub fn finish(mut self, _: u64) -> std::io::Result<(W, WebmStats)>
+mux::LiveMkvFileWriter::new	impl<W: Write + Seek> LiveMkvFileWriter<W>: pub fn new(_: W, _: &str, _: &str, _: &[MatroskaTrack]) -> std::io::Result<Self>
+mux::LiveMkvFileWriter::stats	impl<W: Write + Seek> LiveMkvFileWriter<W>: pub fn stats(&self) -> WebmStats
+mux::LiveMkvFileWriter::write	impl<W: Write + Seek> LiveMkvFileWriter<W>: pub fn write(&mut self, _: &WebmBlock) -> std::io::Result<()>
+mux::LiveMkvFileWriter::write_borrowed	impl<W: Write + Seek> LiveMkvFileWriter<W>: pub fn write_borrowed(&mut self, _: u64, _: i64, _: bool, _: &[u8]) -> std::io::Result<()>
+mux::LiveMkvWriter	pub struct LiveMkvWriter<W: Write> { .. }
+mux::LiveMkvWriter::finish	impl<W: Write> LiveMkvWriter<W>: pub fn finish(mut self) -> std::io::Result<(W, WebmStats)>
+mux::LiveMkvWriter::new	impl<W: Write> LiveMkvWriter<W>: pub fn new(_: W, _: &str, _: &[MatroskaTrack], _: bool) -> std::io::Result<Self>
+mux::LiveMkvWriter::stats	impl<W: Write> LiveMkvWriter<W>: pub fn stats(&self) -> WebmStats
+mux::LiveMkvWriter::write	impl<W: Write> LiveMkvWriter<W>: pub fn write(&mut self, _: &WebmBlock) -> std::io::Result<()>
+mux::LiveMkvWriter::write_borrowed	impl<W: Write> LiveMkvWriter<W>: pub fn write_borrowed(&mut self, _: u64, _: i64, _: bool, _: &[u8]) -> std::io::Result<()>
+mux::MatroskaTrack	pub struct MatroskaTrack { pub number: u64, pub kind: TrackKind, pub codec_id: String, pub codec_private: Vec<u8>, pub codec_delay_ns: u64, pub seek_pre_roll_ns: u64, pub default_duration_ns: Option<u64>, pub language: String, pub video: Option<MatroskaVideoParams>, pub audio: Option<(f64, u8, Option<u8>)> }
+mux::MatroskaTrack impl Clone	derive(Clone)
+mux::MatroskaTrack impl Debug	derive(Debug)
+mux::MatroskaTrack impl PartialEq	derive(PartialEq)
+mux::MatroskaVideoParams	pub type MatroskaVideoParams = (u32, u32, Option<[u8; 4]>, Option<WebmColour>)
 mux::MuxCue	pub struct MuxCue { pub track: u64, pub pts_ns: i64, pub duration_ns: Option<u64>, pub text: String }
 mux::MuxCue impl Clone	derive(Clone)
 mux::MuxCue impl Debug	derive(Debug)
@@ -1119,6 +1260,46 @@ source::platform_key	pub fn platform_key() -> &'static str
 source::video_list_schema_fingerprint	pub fn video_list_schema_fingerprint() -> String
 source::video_migration_sources	pub fn video_migration_sources() -> Vec<u32>
 source::video_source_schema_fingerprint	pub fn video_source_schema_fingerprint() -> String
+take_record	pub mod take_record
+take_record::MAX_TAKE_RECORD_BYTES	pub const MAX_TAKE_RECORD_BYTES: u64
+take_record::TAKE_RECORD_SUFFIX	pub const TAKE_RECORD_SUFFIX: &str
+take_record::TAKE_RECORD_VERSION	pub const TAKE_RECORD_VERSION: u32
+take_record::TakeColor	pub struct TakeColor { pub primaries: String, pub transfer: String, pub matrix: String, pub range: String }
+take_record::TakeColor impl Clone	derive(Clone)
+take_record::TakeColor impl Debug	derive(Debug)
+take_record::TakeColor impl Deserialize	derive(Deserialize)
+take_record::TakeColor impl Eq	derive(Eq)
+take_record::TakeColor impl PartialEq	derive(PartialEq)
+take_record::TakeColor impl Serialize	derive(Serialize)
+take_record::TakeColor::srgb_bt709_limited	pub fn srgb_bt709_limited() -> Self
+take_record::TakeInputRecording	pub struct TakeInputRecording { pub path: String, pub sha256: String, pub steps: u64, pub tick_rate_hz: u32, pub seed: u64, pub has_world_snapshots: bool }
+take_record::TakeInputRecording impl Clone	derive(Clone)
+take_record::TakeInputRecording impl Debug	derive(Debug)
+take_record::TakeInputRecording impl Deserialize	derive(Deserialize)
+take_record::TakeInputRecording impl Eq	derive(Eq)
+take_record::TakeInputRecording impl PartialEq	derive(PartialEq)
+take_record::TakeInputRecording impl Serialize	derive(Serialize)
+take_record::TakeRecord	pub struct TakeRecord { pub record_version: u32, pub engine_version: String, pub project_id: String, pub scene: String, pub started_utc: String, pub duration_ms: f64, pub path: String, pub bytes: u64, pub sha256: String, pub status: String, pub error_code: Option<String>, pub container: String, pub codec: String, pub backend: String, pub width: u32, pub height: u32, pub fps_num: u32, pub fps_den: u32, pub pacing: String, pub color: TakeColor, pub hud: bool, pub frames_captured: u64, pub frames_encoded: u64, pub dropped_frames: u64, pub drops: DropCounts, pub failure_report: Option<DropFailureReport>, pub audio: bool, pub audio_codec: String, pub audio_mode: String, pub audio_sample_rate: u32, pub audio_channels: u32, pub av_sync_offset_ms: f64, pub max_av_sync_offset_ms: f64, pub input_recording: Option<TakeInputRecording> }
+take_record::TakeRecord impl Clone	derive(Clone)
+take_record::TakeRecord impl Debug	derive(Debug)
+take_record::TakeRecord impl Deserialize	derive(Deserialize)
+take_record::TakeRecord impl PartialEq	derive(PartialEq)
+take_record::TakeRecord impl Serialize	derive(Serialize)
+take_record::TakeRecord::example	pub fn example() -> Self
+take_record::TakeRecord::from_json	pub fn from_json(_: &[u8]) -> Result<Self, TakeRecordError>
+take_record::TakeRecord::to_json	pub fn to_json(&self) -> Result<String, TakeRecordError>
+take_record::TakeRecordError	pub enum TakeRecordError { TooLarge(u64), Malformed(String), UnsupportedVersion(u32), TooManyEvents(usize) }
+take_record::TakeRecordError impl Clone	derive(Clone)
+take_record::TakeRecordError impl Debug	derive(Debug)
+take_record::TakeRecordError impl Eq	derive(Eq)
+take_record::TakeRecordError impl Error	derive(Error)
+take_record::TakeRecordError impl PartialEq	derive(PartialEq)
+take_record::migrate_take_record	pub fn migrate_take_record(_: &[u8], _: u32) -> Result<Vec<u8>, String>
+take_record::path_beside_record	pub fn path_beside_record(_: &Path, _: &Path) -> String
+take_record::probe_version	pub fn probe_version(_: &[u8]) -> Result<Option<u32>, String>
+take_record::take_record_migration_sources	pub fn take_record_migration_sources() -> Vec<u32>
+take_record::take_record_path	pub fn take_record_path(_: &Path) -> PathBuf
+take_record::take_record_schema_fingerprint	pub fn take_record_schema_fingerprint() -> String
 validate	pub fn validate<R: Read + Seek + Send>(_: R) -> Result<ClipReport, MediaError>
 validate	pub mod validate
 validate	pub use validate::validate

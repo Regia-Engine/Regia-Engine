@@ -200,11 +200,13 @@ impl Matchmaker {
         }
     }
 
-    /// Starts (or restarts) matchmaking: the first list request goes out now.
+    /// Starts (or restarts) matchmaking: the first list request goes out now. A restart gives up
+    /// the last run first, as [`Matchmaker::cancel`] does: its lobby is left, and so is one that
+    /// still lands for it.
     pub fn start(&mut self, backend: &dyn LobbyBackend, request: MatchmakingRequest) {
+        self.cancel(backend);
         self.request = request;
         self.round = 0;
-        self.candidates.clear();
         self.list(backend);
     }
 
@@ -514,6 +516,48 @@ mod tests {
         );
         assert!(me.lobby(full).is_none(), "the full lobby was never listed");
         assert!(!mm.ready_to_launch(&me), "only owners launch");
+    }
+
+    /// A restart gives up what the last run held: the lobby it is in, and a join or create still on
+    /// its way.
+    #[test]
+    fn a_restart_leaves_the_lobby_of_the_last_run() {
+        let hub = LocalLobbyHub::new();
+        let first = open_lobby(&hub, 10, "duel", 2);
+        let me = hub.member(1, "me");
+        let members = |hub: &LocalLobbyHub| hub.member(10, "host").lobby(first).map(|l| l.member_count);
+        let mut mm = Matchmaker::default();
+        mm.start(&me, duel());
+        run(&mut mm, &me, 3);
+        assert_eq!(mm.state().lobby(), Some(first));
+        assert_eq!(members(&hub), Some(2));
+        mm.start(&me, duel());
+        assert_eq!(members(&hub), Some(1), "the seat is free again");
+
+        // While a join is on its way.
+        let mut mm = Matchmaker::default();
+        mm.start(&me, duel());
+        run(&mut mm, &me, 1);
+        let MatchState::Joining { request, .. } = *mm.state() else {
+            panic!("{:?}", mm.state());
+        };
+        mm.start(&me, duel());
+        assert_eq!(mm.abandoned(), vec![request], "the late answer is left at once");
+
+        // While a create is on its way.
+        let solo = hub.member(2, "solo");
+        let mut mm = Matchmaker::default();
+        let other = || MatchmakingRequest {
+            query: LobbyQuery::default().with_string("mode", Compare::Eq, "none"),
+            ..MatchmakingRequest::default()
+        };
+        mm.start(&solo, other());
+        run(&mut mm, &solo, 4);
+        let MatchState::Creating { request } = *mm.state() else {
+            panic!("{:?}", mm.state());
+        };
+        mm.start(&solo, other());
+        assert_eq!(mm.abandoned(), vec![request]);
     }
 
     #[test]

@@ -469,7 +469,14 @@ fn measure_tier_in(ctx: &Ctx<'_>, tier: &Tier, stamp: &mut Stamp, project: &Path
         args.timeout_seconds,
         tier,
     );
-    command.stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
+    // The run's calls change render state, which the ordinary project token may not do under the
+    // assist seat: the host gets a grant that ends with this process.
+    let grant = regia_agent::endpoint::new_token();
+    command
+        .env("REGIA_AUTOMATION_TOKEN", &grant)
+        .env("REGIA_AUTOMATION_METHODS", "*")
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
     let child = command.spawn().with_context(|| {
         format!(
             "cannot launch the showcase host {} (is {} installed?)",
@@ -480,6 +487,7 @@ fn measure_tier_in(ctx: &Ctx<'_>, tier: &Tier, stamp: &mut Stamp, project: &Path
     let mut host = Host(child);
     let mut client = connect(
         project,
+        &grant,
         &mut host.0,
         Duration::from_secs(args.timeout_seconds.min(900)),
     )?;
@@ -602,10 +610,19 @@ fn machine_from_caps(caps: &Value) -> Machine {
     }
 }
 
-fn connect(project: &Path, child: &mut Child, limit: Duration) -> Result<regia_agent::client::Client> {
+/// Connects with the run's grant once the host has written its endpoint file.
+fn connect(
+    project: &Path,
+    grant: &str,
+    child: &mut Child,
+    limit: Duration,
+) -> Result<regia_agent::client::Client> {
     let start = Instant::now();
+    let dir = regia_agent::endpoint::agent_dir(project);
     loop {
-        if let Ok(client) = regia_agent::client::Client::connect_project(project) {
+        if let Ok((endpoint, _)) = regia_agent::endpoint::read(&dir)
+            && let Ok(client) = regia_agent::client::Client::connect(&endpoint.url, grant)
+        {
             return Ok(client);
         }
         if let Some(status) = child.try_wait()? {

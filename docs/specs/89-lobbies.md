@@ -839,8 +839,9 @@ candidate bytes and does not substitute a seen address.
 
 ### 16.8 NL-11 — one process for the hub and the relay
 
-Extend `regia-lobby-hub`. Do not add a second binary. `hub.toml` `format_version` becomes 2. A v1 file
-migrates by appending the defaults below (the build change adds the migrator, `regia upgrade-project`
+Extend `regia-lobby-hub`. Do not add a second binary for the hub's relay. (`regia-relay`, ADR-16839, is
+for an operator who runs a relay without a hub; it shares the hub's poll loop and `[relay]` section.)
+`hub.toml` `format_version` becomes 2. A v1 file migrates by appending the defaults below (the build change adds the migrator, `regia upgrade-project`
 support, and the format doc; this spec lane does not edit the frozen file). Unknown keys remain a named
 field error and exit 2.
 
@@ -860,7 +861,7 @@ enabled = true
 bind = "0.0.0.0"
 port = 7812
 allocation_cap = 256
-per_address_per_sec = 30
+per_address_per_sec = 128
 
 [bans]
 path = "hub-bans.txt"

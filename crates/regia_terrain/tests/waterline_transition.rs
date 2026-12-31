@@ -69,6 +69,7 @@ fn banked_plane(level: f32) -> (WaterBody, Arc<ShoreField>) {
             min: [-10.0, -10.0],
             max: [10.0, 10.0],
             cell: 0.5,
+            period: 8.0,
         },
         |x, _z| if x < 0.0 { level + 2.0 } else { level - 4.0 },
     )

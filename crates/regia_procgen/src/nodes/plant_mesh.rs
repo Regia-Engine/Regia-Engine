@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use regia_core::math::hash::mix;
 
+use crate::botanic::{CardParams, CardShape, build_card};
 use crate::data::{Bundle, DataItem, DataKind, KindSet, Payload};
 use crate::detmath;
 use crate::exec::NodeCtx;
@@ -70,6 +71,25 @@ pub(crate) const NODES: &[BuiltinNode] = &[
             num("orient_jitter_deg", T::Float, "15.0", 0.0, 180.0, "Random orientation jitter"),
             set("size_to_tip", T::Curve, "[]", "Size factor by distance from the branch tip (empty = 1)"),
             num("keep_clear_m", T::Float, "0.0", 0.0, 100.0, "Distance kept from leaves of earlier passes"),
+            set(
+                "card_shape",
+                T::Enum(&["quad", "bough", "frond", "grass"]),
+                "quad",
+                "Card built at each site. quad is the flat four-vertex card",
+            ),
+            num("fold", T::Float, "0.0", -4.0, 4.0, "Fold of a shaped card about its length. 0 stays flat"),
+            num("curl", T::Float, "0.0", -4.0, 4.0, "Curl of a shaped card along its length. 0 stays straight"),
+            num("twist", T::Float, "0.0", -4.0, 4.0, "Twist of a shaped card about its length, radians at the tip"),
+            num("cross_plane", T::Float, "0.0", -4.0, 4.0, "Cross-plane height of a bough. 0 omits the plane"),
+            num(
+                "face_out",
+                T::Float,
+                "0.0",
+                -4.0,
+                4.0,
+                "Blend a shaped card's face toward the outside of the plant. 0 keeps the orientation",
+            ),
+            num("card_segments", T::Int, "0", 0.0, 8.0, "Length segments of a shaped card. 0 uses the shape default"),
         ],
         |_| {
             PinSpec::new(
@@ -94,6 +114,12 @@ pub(crate) const NODES: &[BuiltinNode] = &[
             set("collision", T::Enum(&["none", "capsules"]), "none", "Capsules per trunk and order-1 branch over 5 cm"),
             set("out", T::Asset, "\"\"", "Output .glb path (empty = <name>.glb)"),
             set("name", T::Name, "\"plant\"", "Asset stem (<name>_LOD<n> nodes)"),
+            set(
+                "crown_light",
+                T::Bool,
+                "false",
+                "Bake per-vertex sky visibility and crown normals into the vertex color",
+            ),
         ],
         |_| PinSpec::new(vec![pin_req("in", SKEL_OR_MESH)], vec![pin_out("out", kind(DataKind::PlantMesh))]),
         eval_export,
@@ -640,6 +666,16 @@ fn eval_leaves(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result
     let jitter = s.f("orient_jitter_deg");
     let size_curve = s.curve("size_to_tip");
     let keep_clear = s.f("keep_clear_m");
+    let card_shape = CardShape::parse(s.text("card_shape"));
+    let card_params = CardParams {
+        shape: card_shape,
+        fold: s.f("fold") as f32,
+        curl: s.f("curl") as f32,
+        twist: s.f("twist") as f32,
+        cross_plane: s.f("cross_plane") as f32,
+        segments: u32::try_from(s.i("card_segments").clamp(0, 8)).unwrap_or(0),
+    };
+    let face_out = s.f("face_out");
     let mask_b = input(inputs, 1);
     let mask = if mask_b.0.is_empty() {
         None
@@ -669,7 +705,7 @@ fn eval_leaves(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result
         let earlier = ClearGrid::new(keep_clear, &mesh.leaf_sites);
         let mut placed: Vec<[f32; 3]> = Vec::new();
         let skeleton = mesh.skeleton.clone();
-        for p in &skeleton.plants {
+        for (plant_i, p) in skeleton.plants.iter().enumerate() {
             ctx.check_cancel()?;
             for (k, site) in sites(p, &where_, orders, spacing, per_branch_max)
                 .into_iter()
@@ -736,6 +772,7 @@ fn eval_leaves(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result
                 let wind = [3.0, phase, stiff, 1.0];
                 let pivot = site.pivot.map(|x| x as f32);
                 let side = norm_or(cross(face, length_axis), perp_basis(length_axis).0);
+                let bounds = mesh.plant_bounds.get(plant_i).copied();
                 let slot = mesh.slot_mut(&choice.material, SlotKind::Leaf);
                 match &choice.mesh {
                     Some(path) => {
@@ -763,7 +800,7 @@ fn eval_leaves(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result
                         }
                         slot.indices.extend(m.indices.iter().map(|i| base + i));
                     }
-                    None => {
+                    None if card_shape == CardShape::Quad => {
                         let base = slot.positions.len() as u32;
                         let w = mul(side, 0.25 * size);
                         let tip = add(site.pos, mul(length_axis, size));
@@ -782,6 +819,23 @@ fn eval_leaves(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result
                         slot.indices
                             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
                     }
+                    None => {
+                        let (face, side) =
+                            face_toward_crown(length_axis, face, side, site.pos, bounds, face_out);
+                        append_shaped_card(
+                            slot,
+                            &card_params,
+                            &ShapedCardPlace {
+                                site_pos: site.pos,
+                                length_axis,
+                                face,
+                                side,
+                                size,
+                                wind,
+                                pivot,
+                            },
+                        );
+                    }
                 }
                 placed.push(center.map(|x| x as f32));
             }
@@ -791,6 +845,110 @@ fn eval_leaves(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result
         out.0.push(item.with_payload(Payload::PlantMesh(Arc::new(mesh))));
     }
     Ok(vec![out])
+}
+
+/// Pull a shaped card's face toward the direction from the plant bounds center to the site.
+/// `face_out` of 0, or a missing bound, leaves the frame alone. The quad path does not call this.
+fn face_toward_crown(
+    length_axis: V3,
+    face: V3,
+    side: V3,
+    site_pos: V3,
+    bounds: Option<([f32; 3], [f32; 3])>,
+    face_out: f64,
+) -> (V3, V3) {
+    if !(face_out.is_finite() && face_out > 0.0) {
+        return (face, side);
+    }
+    let Some((lo, hi)) = bounds else {
+        return (face, side);
+    };
+    let center = [
+        f64::from(lo[0] + hi[0]) * 0.5,
+        f64::from(lo[1] + hi[1]) * 0.5,
+        f64::from(lo[2] + hi[2]) * 0.5,
+    ];
+    let away = norm_or(sub(site_pos, center), face);
+    let k = face_out.clamp(0.0, 1.0);
+    let blended = norm_or(add(mul(face, 1.0 - k), mul(away, k)), face);
+    let side = norm_or(cross(blended, length_axis), side);
+    (blended, side)
+}
+
+/// Where one shaped card sits in the plant, and the wind sample written on its vertices.
+#[derive(Clone, Copy)]
+struct ShapedCardPlace {
+    site_pos: V3,
+    length_axis: V3,
+    face: V3,
+    side: V3,
+    size: f64,
+    wind: [f32; 4],
+    pivot: [f32; 3],
+}
+
+/// Append one shaped card and record its index span so leaf LOD does not split it.
+/// A slot that already holds quad indices and an empty group list is backfilled as groups of six
+/// first, so the older cards stay one card each.
+fn append_shaped_card(slot: &mut PlantMeshSlot, params: &CardParams, place: &ShapedCardPlace) {
+    let ShapedCardPlace {
+        site_pos,
+        length_axis,
+        face,
+        side,
+        size,
+        wind,
+        pivot,
+    } = *place;
+    let card = build_card(params);
+    let base = slot.positions.len() as u32;
+    let index_before = slot.indices.len();
+    for (i, local) in card.positions.iter().enumerate() {
+        let placed = add(
+            site_pos,
+            mul(
+                add(
+                    add(
+                        mul(side, f64::from(local[0])),
+                        mul(length_axis, f64::from(local[1])),
+                    ),
+                    mul(face, f64::from(local[2])),
+                ),
+                size,
+            ),
+        );
+        slot.positions.push(placed.map(|x| x as f32));
+        let nrm = card.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+        let wn = add(
+            add(mul(side, f64::from(nrm[0])), mul(length_axis, f64::from(nrm[1]))),
+            mul(face, f64::from(nrm[2])),
+        );
+        slot.normals.push(norm_or(wn, face).map(|x| x as f32));
+        slot.uvs.push(card.uvs.get(i).copied().unwrap_or([0.0, 0.0]));
+        let flutter = card.flutter.get(i).copied().unwrap_or(1.0);
+        slot.wind.push([wind[0], wind[1], wind[2], flutter]);
+        slot.wind_pivot.push(pivot);
+    }
+    slot.indices.extend(card.indices.iter().map(|i| base + i));
+    record_leaf_group(slot, index_before);
+}
+
+fn record_leaf_group(slot: &mut PlantMeshSlot, index_before: usize) {
+    let added = slot.indices.len().saturating_sub(index_before);
+    if added == 0 {
+        return;
+    }
+    if slot.leaf_groups.is_empty() && index_before > 0 {
+        let mut left = index_before;
+        while left >= 6 {
+            slot.leaf_groups.push(6);
+            left -= 6;
+        }
+        if left > 0 {
+            slot.leaf_groups.push(left as u32);
+        }
+    }
+    slot.leaf_groups.push(added as u32);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -841,6 +999,7 @@ fn eval_export(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result
             ExportCollision::None
         },
         name,
+        crown_light: s.b("crown_light"),
     };
     let mut out = Bundle::empty();
     for item in &input(inputs, 0).0 {
@@ -856,14 +1015,29 @@ fn eval_export(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result
                 "the plant mesh has no triangles",
             ));
         }
+        let mesh_for_job = if settings.crown_light {
+            let mut baked = (**m).clone();
+            crate::botanic::bake_crown_light(
+                &mut baked,
+                crate::botanic::CROWN_AO_STRENGTH,
+                crate::botanic::CROWN_NORMAL_BLEND,
+            );
+            Arc::new(baked)
+        } else {
+            Arc::clone(m)
+        };
         let job = ExportJob {
             node: ctx.node_id,
-            mesh: m.clone(),
+            mesh: Arc::clone(&mesh_for_job),
             settings: settings.clone(),
             out: out_path.clone(),
         };
         ctx.output().exports.push(job);
-        out.0.push(DataItem::clone(item));
+        if settings.crown_light {
+            out.0.push(item.with_payload(Payload::PlantMesh(mesh_for_job)));
+        } else {
+            out.0.push(DataItem::clone(item));
+        }
     }
     Ok(vec![out])
 }
@@ -961,5 +1135,39 @@ mod tests {
                 "triangle faces away from the axis"
             );
         }
+    }
+
+    #[test]
+    fn a_shaped_card_is_one_group_and_older_quads_stay_groups_of_six() {
+        let mut slot = PlantMeshSlot::new("leaf", SlotKind::Leaf);
+        slot.indices
+            .extend_from_slice(&[0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+        let params = CardParams {
+            shape: CardShape::Bough,
+            ..CardParams::default()
+        };
+        append_shaped_card(
+            &mut slot,
+            &params,
+            &ShapedCardPlace {
+                site_pos: [0.0, 0.0, 0.0],
+                length_axis: [0.0, 1.0, 0.0],
+                face: [0.0, 0.0, 1.0],
+                side: [1.0, 0.0, 0.0],
+                size: 1.0,
+                wind: [3.0, 0.0, 1.0, 1.0],
+                pivot: [0.0; 3],
+            },
+        );
+        assert_eq!(slot.leaf_groups[0], 6);
+        assert_eq!(slot.leaf_groups[1], 6);
+        assert!(
+            slot.leaf_groups[2] > 6,
+            "a bough is more than one quad: {:?}",
+            slot.leaf_groups
+        );
+        assert_eq!(slot.leaf_groups.iter().sum::<u32>() as usize, slot.indices.len());
+        assert!(slot.wind.iter().any(|w| w[3] == 0.0), "the base does not flutter");
+        assert!(slot.wind.iter().any(|w| w[3] == 1.0), "the tip flutters");
     }
 }

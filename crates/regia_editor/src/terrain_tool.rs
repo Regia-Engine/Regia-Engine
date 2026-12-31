@@ -1046,6 +1046,195 @@ fn thread<V: BrushValue>(slot: &mut Option<Mutex<BrushThread<V>>>) -> Option<&Mu
     slot.as_ref()
 }
 
+fn quality_segments(world: &mut World, brush: &str, at: Vec2, pressure: f32) -> Option<Vec<(Vec2, Vec2)>> {
+    match crate::brush_stroke::take_advance(world, brush, at, pressure) {
+        crate::brush_stroke::PathStep::Legacy => None,
+        crate::brush_stroke::PathStep::Resampled { segments } => Some(segments),
+    }
+}
+
+fn seed_stroke_quality(world: &mut World, at: Vec2) {
+    let Some((id, pressure, radius)) = world.get_resource::<TerrainTool>().map(|tool| {
+        let id = if tool.density_drag.is_some() {
+            crate::brush_stroke::BRUSH_GRASS
+        } else if tool.scatter_drag.is_some() {
+            crate::brush_stroke::BRUSH_SCATTER
+        } else {
+            crate::brush_stroke::BRUSH_TERRAIN
+        };
+        (
+            id,
+            tool.pen_pressure.unwrap_or(1.0),
+            half_extent(&tool.brush.shape),
+        )
+    }) else {
+        return;
+    };
+    crate::brush_stroke::begin_live(world, id, at, pressure, radius, radius * 0.25);
+}
+
+fn paint_mask_segments(world: &mut World, segments: &[(Vec2, Vec2)], cursor: Vec2, pen: Option<f32>) {
+    let Some(mut drag) = world
+        .get_resource_mut::<TerrainTool>()
+        .and_then(|mut tool| tool.mask_drag.take())
+    else {
+        return;
+    };
+    let info = world.get::<Terrain>(drag.entity).map(|terrain| {
+        let scale = map_scale(&terrain.map);
+        let samples: Vec<(Vec2, Vec2)> = segments
+            .iter()
+            .map(|(from, to)| {
+                (
+                    world_to_sample(&terrain.map, from.x, from.y),
+                    world_to_sample(&terrain.map, to.x, to.y),
+                )
+            })
+            .collect();
+        let at = world_to_sample(&terrain.map, cursor.x, cursor.y);
+        (scale, samples, at)
+    });
+    if let Some((scale, samples, at)) = info {
+        for (from, to) in samples {
+            paint_mask_piece(world, &mut drag, Some(from), to, scale, pen);
+        }
+        drag.last = at;
+    }
+    world.resource_mut::<TerrainTool>().mask_drag = Some(drag);
+}
+
+fn paint_density_segments(world: &mut World, segments: &[(Vec2, Vec2)], cursor: Vec2) {
+    let Some(mut drag) = world
+        .get_resource_mut::<TerrainTool>()
+        .and_then(|mut tool| tool.density_drag.take())
+    else {
+        return;
+    };
+    if segments.is_empty() {
+        drag.last = cursor;
+    } else {
+        for (from, to) in segments {
+            paint_density_piece(world, &mut drag, &[*from, *to]);
+        }
+        drag.last = cursor;
+    }
+    world.resource_mut::<TerrainTool>().density_drag = Some(drag);
+}
+
+fn paint_scatter_segments(world: &mut World, segments: &[(Vec2, Vec2)], cursor: Vec2) {
+    let Some(mut drag) = world
+        .get_resource_mut::<TerrainTool>()
+        .and_then(|mut tool| tool.scatter_drag.take())
+    else {
+        return;
+    };
+    if segments.is_empty() {
+        drag.last = cursor;
+    } else {
+        for (from, to) in segments {
+            paint_scatter_piece(world, &mut drag, &[*from, *to]);
+        }
+        drag.last = cursor;
+    }
+    world.resource_mut::<TerrainTool>().scatter_drag = Some(drag);
+}
+
+fn paint_height_segments(world: &mut World, segments: &[(Vec2, Vec2)], cursor: Vec2) {
+    let Some(stroke) = world
+        .get_resource::<TerrainTool>()
+        .and_then(|tool| tool.stroke)
+        .filter(|stroke| !stroke.ended)
+    else {
+        return;
+    };
+    let settings = crate::brush_stroke::settings_for(world, crate::brush_stroke::BRUSH_TERRAIN);
+    let Some(terrain) = world.get::<Terrain>(stroke.entity) else {
+        return;
+    };
+    let scale = map_scale(&terrain.map);
+    let samples: Vec<(Vec2, Vec2)> = segments
+        .iter()
+        .map(|(from, to)| {
+            (
+                world_to_sample(&terrain.map, from.x, from.y),
+                world_to_sample(&terrain.map, to.x, to.y),
+            )
+        })
+        .collect();
+    let cursor_sample = world_to_sample(&terrain.map, cursor.x, cursor.y);
+    let _ = terrain;
+    let Some(mut tool) = world.get_resource_mut::<TerrainTool>() else {
+        return;
+    };
+    let pen = tool.pen_pressure;
+    let mut brush = stroke.brush;
+    if settings.pressure_size && !tool.pressure.size {
+        brush
+            .shape
+            .scale(crate::brush_stroke::size_factor(settings, pen.unwrap_or(1.0)));
+    }
+    for (from, to) in samples {
+        let path = (Some(from), to);
+        match stroke.brush.target {
+            BrushTarget::Height => {
+                if let Some(thread) = &tool.heights {
+                    let thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
+                    match &tool.shaping {
+                        Some(shaping) => {
+                            send_shaped(thread.sender(), &brush, shaping, pen, path, scale, stroke.value);
+                        }
+                        None => send_brush(thread.sender(), &brush, Some(from), to, scale, stroke.value),
+                    }
+                }
+            }
+            BrushTarget::LayerWeight { .. } => {
+                if let Some(thread) = &tool.weights {
+                    let thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
+                    match &tool.shaping {
+                        Some(shaping) => {
+                            send_shaped_values(thread.sender(), &brush, shaping, pen, path, scale, |_| {
+                                Some(stroke.value)
+                            });
+                        }
+                        None => send_brush(thread.sender(), &brush, Some(from), to, scale, stroke.value),
+                    }
+                }
+            }
+        }
+    }
+    if let Some(active) = tool.stroke.as_mut() {
+        active.last = cursor_sample;
+    }
+}
+
+fn catch_up_quality(world: &mut World) {
+    let Some(id) = crate::brush_stroke::live_brush_id(world).map(str::to_owned) else {
+        return;
+    };
+    let segments = crate::brush_stroke::finish_live(world, &id);
+    if segments.is_empty() {
+        return;
+    }
+    let cursor = segments.last().map(|(_, to)| *to).unwrap_or(Vec2::ZERO);
+    match id.as_str() {
+        crate::brush_stroke::BRUSH_GRASS => paint_density_segments(world, &segments, cursor),
+        crate::brush_stroke::BRUSH_SCATTER => paint_scatter_segments(world, &segments, cursor),
+        _ => {
+            let mask = world
+                .get_resource::<TerrainTool>()
+                .is_some_and(|tool| tool.mask_drag.is_some());
+            if mask {
+                let pen = world
+                    .get_resource::<TerrainTool>()
+                    .and_then(|tool| tool.pen_pressure);
+                paint_mask_segments(world, &segments, cursor, pen);
+            } else {
+                paint_height_segments(world, &segments, cursor);
+            }
+        }
+    }
+}
+
 /// Starts a stroke on `entity` at world XZ `at`. `invert` is the Shift modifier.
 /// Returns `false` (and does nothing) when the terrain or the painted layer is missing.
 pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -> bool {
@@ -1059,7 +1248,7 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
     {
         e.insert(TerrainEdits::default());
     }
-    world.resource_scope::<TerrainTool, bool>(|world, mut tool| {
+    let started = world.resource_scope::<TerrainTool, bool>(|world, mut tool| {
         if tool.stroke.is_some()
             || tool.scatter_drag.is_some()
             || tool.density_drag.is_some()
@@ -1232,7 +1421,11 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
             orphaned: false,
         });
         true
-    })
+    });
+    if started {
+        seed_stroke_quality(world, at);
+    }
+    started
 }
 
 /// Starts a Region mask paint/subtract drag (`invert == true` subtracts).
@@ -1423,6 +1616,20 @@ fn paint_scatter_piece(world: &mut World, drag: &mut ScatterDrag, path: &[Vec2])
 
 /// Drags the active stroke to world XZ `at`.
 pub fn continue_stroke(world: &mut World, at: Vec2) {
+    if world
+        .get_resource::<TerrainTool>()
+        .is_some_and(|tool| tool.mask_drag.is_some())
+    {
+        let pen = world
+            .get_resource::<TerrainTool>()
+            .and_then(|tool| tool.pen_pressure);
+        if let Some(segments) =
+            quality_segments(world, crate::brush_stroke::BRUSH_TERRAIN, at, pen.unwrap_or(1.0))
+        {
+            paint_mask_segments(world, &segments, at, pen);
+            return;
+        }
+    }
     let mask_drag = world
         .get_resource_mut::<TerrainTool>()
         .and_then(|mut t| t.mask_drag.take());
@@ -1441,6 +1648,19 @@ pub fn continue_stroke(world: &mut World, at: Vec2) {
         world.resource_mut::<TerrainTool>().mask_drag = Some(drag);
         return;
     }
+    if world
+        .get_resource::<TerrainTool>()
+        .is_some_and(|tool| tool.density_drag.is_some())
+    {
+        let pen = world
+            .get_resource::<TerrainTool>()
+            .and_then(|tool| tool.pen_pressure)
+            .unwrap_or(1.0);
+        if let Some(segments) = quality_segments(world, crate::brush_stroke::BRUSH_GRASS, at, pen) {
+            paint_density_segments(world, &segments, at);
+            return;
+        }
+    }
     let density = world
         .get_resource_mut::<TerrainTool>()
         .and_then(|mut t| t.density_drag.take());
@@ -1452,6 +1672,19 @@ pub fn continue_stroke(world: &mut World, at: Vec2) {
         }
         world.resource_mut::<TerrainTool>().density_drag = Some(drag);
         return;
+    }
+    if world
+        .get_resource::<TerrainTool>()
+        .is_some_and(|tool| tool.scatter_drag.is_some())
+    {
+        let pen = world
+            .get_resource::<TerrainTool>()
+            .and_then(|tool| tool.pen_pressure)
+            .unwrap_or(1.0);
+        if let Some(segments) = quality_segments(world, crate::brush_stroke::BRUSH_SCATTER, at, pen) {
+            paint_scatter_segments(world, &segments, at);
+            return;
+        }
     }
     let scatter = world
         .get_resource_mut::<TerrainTool>()
@@ -1478,6 +1711,14 @@ pub fn continue_stroke(world: &mut World, at: Vec2) {
     else {
         return;
     };
+    let pen_now = world
+        .get_resource::<TerrainTool>()
+        .and_then(|tool| tool.pen_pressure)
+        .unwrap_or(1.0);
+    if let Some(segments) = quality_segments(world, crate::brush_stroke::BRUSH_TERRAIN, at, pen_now) {
+        paint_height_segments(world, &segments, at);
+        return;
+    }
     let Some(terrain) = world.get::<Terrain>(stroke.entity) else {
         return;
     };
@@ -1539,6 +1780,7 @@ pub fn continue_stroke(world: &mut World, at: Vec2) {
 /// Ends the active stroke (its undo entry arrives with a later [`pump`]; a Ramp or a Hole is
 /// applied here, as one undo entry).
 pub fn end_stroke(world: &mut World) {
+    catch_up_quality(world);
     let mask_drag = world
         .get_resource_mut::<TerrainTool>()
         .and_then(|mut t| t.mask_drag.take());
@@ -1693,6 +1935,10 @@ impl TerrainHoleCommand {
 }
 
 impl EditorCommand for TerrainHoleCommand {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         write_hole(world, self.entity, &self.id, self.after.as_ref());
     }
@@ -1723,7 +1969,7 @@ fn linked_holes(world: &World) -> Option<TerrainHoles> {
 
 /// The mask `entity` cuts now: the linked draw's next one (pending edits included), else the
 /// terrain's own.
-fn current_holes(world: &World, entity: Entity) -> HolesMask {
+pub(crate) fn current_holes(world: &World, entity: Entity) -> HolesMask {
     if let Some(handle) = linked_holes(world) {
         let state = handle.state();
         return state.requested.unwrap_or(state.applied);
@@ -1979,10 +2225,8 @@ fn save_terrain_paint_inner(
     if let Some(paint) = paint {
         let bytes = paint.0.to_bytes().map_err(|e| e.to_string())?;
         crate::level_io::write_atomic(&file, &bytes)?;
-    } else if let Err(error) = std::fs::remove_file(&file)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(format!("cannot remove {}: {error}", file.display()));
+    } else {
+        crate::guarded_save::remove_file(&file)?;
     }
     if commit && let Some(mut edits) = world.get_mut::<TerrainEdits>(entity) {
         edits.take_unsaved_paint();
@@ -2146,6 +2390,8 @@ struct TerrainSavePending {
     grass: Option<Entity>,
     /// The edit-layers sidecar was written (ADR-7825).
     layers: bool,
+    /// The water carve record that was written (ADR-16677).
+    carves: Option<crate::water_spline::carves::SavedCarves>,
 }
 
 /// Saves what the terrain tool edited for the level at `level`: the re-cooked tiles
@@ -2167,6 +2413,9 @@ pub fn save_terrain_files(world: &mut World, level: &Path) -> Result<TerrainFile
 }
 
 fn write_terrain_files(world: &mut World, level: &Path) -> Result<TerrainFilesSaved, String> {
+    // First: a water that changed since the last frame is carved now, and its tiles save below.
+    let carves = crate::water_spline::carves::save_water_carves(world, level)
+        .map_err(|err| format!("water carve save failed: {err}"))?;
     let saves =
         save_terrain_edits_inner(world, false).map_err(|err| format!("terrain re-cook failed: {err}"))?;
     let holes_file = save_terrain_holes_inner(world, level, false)
@@ -2195,6 +2444,7 @@ fn write_terrain_files(world: &mut World, level: &Path) -> Result<TerrainFilesSa
         scatter_level: level.to_path_buf(),
         grass: grass.as_ref().map(|(_, entity)| *entity),
         layers: layers.is_some(),
+        carves,
     });
     Ok(TerrainFilesSaved {
         tiles_recooked: saves.iter().map(|s| s.tiles_recooked).sum(),
@@ -2244,6 +2494,9 @@ pub fn commit_terrain_save(world: &mut World) {
     }
     if pending.layers {
         crate::terrain_layers::commit_edit_layers_save(world);
+    }
+    if let Some(carves) = pending.carves {
+        crate::water_spline::carves::commit_water_carves_save(world, carves);
     }
 }
 
@@ -2793,10 +3046,17 @@ pub fn viewport_input(
             }),
         )
     });
+    let device_pose = world
+        .get_resource::<crate::brush_stroke::PenPose>()
+        .copied()
+        .filter(|pose| pose.from_device);
     {
         let mut tool = world.resource_mut::<TerrainTool>();
         if let Some(force) = force.filter(|f| f.is_finite()) {
             tool.pen_pressure = Some(force.clamp(0.0, 1.0));
+            tool.pen_from_device = true;
+        } else if let Some(pose) = device_pose {
+            tool.pen_pressure = Some(pose.pressure);
             tool.pen_from_device = true;
         } else if primary_pressed && tool.pen_from_device {
             // A press with no force after a pen is a mouse: its strokes use full size and strength.
@@ -3142,6 +3402,9 @@ fn save_one(
 ) -> Result<TerrainSave, String> {
     let id = regia_asset_pipeline::terrain_data::heightfield_asset_id(target.map_id);
     let path = target.cache_dir.join(regia_asset::cooked_file_name(id));
+    // The save replaces the file at its usual place, where a set still to be moved would cover it.
+    regia_asset_pipeline::settle_cooked_cache(&target.cache_dir)
+        .map_err(|e| format!("{}: {e}", target.cache_dir.display()))?;
     let (cooked, recooked) = match std::fs::read(&path) {
         Ok(bytes) => {
             let mut cooked = regia_terrain::decode_cooked_tiled_heightfield(&bytes)
@@ -3173,7 +3436,7 @@ fn write_cooked(
     dir: &Path,
 ) -> Result<(), String> {
     use regia_asset_pipeline::terrain_data::{
-        HeightfieldTile, TiledHeightfield, write_tiled_heightfield_cooked,
+        HeightfieldTile, TiledHeightfield, encode_tiled_heightfield_cooked,
     };
     let tiled = TiledHeightfield {
         version: cooked.version,
@@ -3192,9 +3455,9 @@ fn write_cooked(
             })
             .collect(),
     };
-    write_tiled_heightfield_cooked(map_id, &tiled, dir)
-        .map(|_| ())
-        .map_err(|e| format!("writing the cooked heightfield: {e}"))
+    let (id, bytes) = encode_tiled_heightfield_cooked(map_id, &tiled)
+        .map_err(|e| format!("encoding the cooked heightfield: {e}"))?;
+    crate::atomic_write::write_atomic(&dir.join(regia_asset::cooked_file_name(id)), &bytes)
 }
 
 /// A preview mesh of a terrain for the viewport: at most `max_side` vertices per side, world

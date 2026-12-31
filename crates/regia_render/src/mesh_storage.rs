@@ -167,6 +167,16 @@ pub(crate) fn blas_input_usage(features: wgpu::Features) -> wgpu::BufferUsages {
     }
 }
 
+/// Extra usage for traceable mesh buffers: `BLAS_INPUT | COPY_SRC` on a ray-query device so the
+/// global RT hit-attribute buffers (ADR-16043, ADR-16679) can pack geometry with GPU copies.
+pub(crate) fn rt_mesh_usage(features: wgpu::Features) -> wgpu::BufferUsages {
+    if features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC
+    } else {
+        wgpu::BufferUsages::empty()
+    }
+}
+
 /// Ranges whose lease was dropped, waiting for [`GpuArena::reclaim`].
 type Released = Arc<Mutex<Vec<ArenaRange>>>;
 

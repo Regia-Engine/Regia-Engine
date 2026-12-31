@@ -179,6 +179,7 @@ fn macos_release_and_shipping_binaries_have_no_debug_map() {
             name: "Debug Map Check".into(),
             template: "quick".into(),
             parent: parent.clone(),
+            ..Default::default()
         },
         &engine.to_string_lossy(),
     )
@@ -219,6 +220,7 @@ fn macos_release_and_shipping_binaries_have_no_debug_map() {
             name: "Debug Map Ship".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         },
         &engine.to_string_lossy(),
     )

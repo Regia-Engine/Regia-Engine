@@ -177,7 +177,7 @@ fn prefab_ids(world: &World, pieces: &[String]) -> Result<BTreeSet<u128>, String
     let mut ids = BTreeSet::new();
     for piece in pieces.iter().filter(|p| is_prefab(p)) {
         let path = regia_asset::meta_path_for(&resolve(world, piece)?);
-        match std::fs::read(path) {
+        match regia_agent::confined_fs::read(path) {
             Ok(bytes) => {
                 ids.insert(
                     regia_asset::MetaSidecar::from_ron(&bytes)
@@ -252,11 +252,8 @@ fn stroke(world: &mut World, state: &KitPaint, cells: &[[i32; 2]], erase: bool) 
     if erase {
         let changed = erase_ids.len();
         if changed > 0 {
-            let mut command = DespawnEntities {
-                entities: erase_ids,
-                snapshot: None,
-            };
-            command.apply(world);
+            let mut command = DespawnEntities::prepared(world, erase_ids).map_err(|err| err.reason)?;
+            command.apply_or_unwind(world);
             world
                 .get_resource_or_insert_with(UndoStack::new)
                 .push(Box::new(command));
@@ -281,7 +278,7 @@ fn stroke(world: &mut World, state: &KitPaint, cells: &[[i32; 2]], erase: bool) 
             let entity = if is_prefab(&state.piece) {
                 let root = crate::content::spawn_prefab_asset(world, &full, position)?;
                 let mut rotate = SetTransform::capture(world, root, transform);
-                rotate.apply(world);
+                rotate.apply_or_unwind(world);
                 world.resource_mut::<UndoStack>().push(Box::new(rotate));
                 root
             } else {
@@ -294,7 +291,7 @@ fn stroke(world: &mut World, state: &KitPaint, cells: &[[i32; 2]], erase: bool) 
                 let mut command = SpawnEntities::new_entity(world, guid, name, transform)
                     .and_then(|c| c.with_component(world, mesh.as_partial_reflect()))
                     .map_err(|e| e.to_string())?;
-                command.apply(world);
+                command.apply_or_unwind(world);
                 world.resource_mut::<UndoStack>().push(Box::new(command));
                 world
                     .iter_entities()
@@ -510,7 +507,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     use crate::agent_parity::{self as parity, action_button, action_button_text};
     let mut state = world.get_resource_or_insert_with(KitPaint::default).clone();
     let folder_label = ui.label(tr!("ed-kit-paint-kit-folder", "Kit folder"));
-    ui.text_edit_singleline(&mut state.folder)
+    ui.add(crate::controls::floor_text_line(ui, &mut state.folder))
         .labelled_by(folder_label.id);
     let refresh = action_button(ui, &parity::KIT_PAINT_REFRESH).clicked();
     ui.add(

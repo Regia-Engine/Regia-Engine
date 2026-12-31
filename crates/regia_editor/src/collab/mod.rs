@@ -11,8 +11,10 @@ mod indicators;
 mod transport;
 mod ui;
 
+pub(crate) use agent::copy_participant_camera;
 pub use agent::methods;
-pub use indicators::{outliner_indicator, paint};
+pub(crate) use indicators::slot_color;
+pub use indicators::{inspector_lock_notice, outliner_indicator, paint};
 pub use ui::{show_window, toggle_window};
 
 use std::collections::BTreeMap;
@@ -260,6 +262,15 @@ enum Role {
     Off,
     Host(Host),
     Client(Client),
+}
+
+/// Returns `true` when the editor is currently joined to a live co-editing session as a guest
+/// (not the host). Guests may create local history markers but cannot restore markers.
+#[must_use]
+pub(crate) fn is_coedit_guest(world: &World) -> bool {
+    world
+        .get_resource::<Session>()
+        .is_some_and(|session| matches!(session.role, Role::Client(_)))
 }
 
 #[derive(Resource)]

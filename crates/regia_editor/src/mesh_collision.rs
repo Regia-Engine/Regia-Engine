@@ -474,7 +474,7 @@ pub fn apply(world: &mut World) -> Result<usize, MeshCollisionError> {
     }
     let count = entries.len();
     let mut command = SetMeshColliders { fit, entries };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));

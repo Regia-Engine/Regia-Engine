@@ -17,7 +17,13 @@
             version: 3,
             file: "v3.ron",
             origin: "the v2 hover fixture with the version stamped to 3 (binding stays None, so source is absent)",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "v3 keeps component and resource binding sources",
+        ),
+        (
+            version: 4,
+            file: "v4.ron",
+            origin: "authored rate fixture",
+            exercises: "signed filtered derivative of a declared parameter",
         ),
     ],
 )

@@ -388,7 +388,10 @@ pub fn usages_ui(ui: &mut egui::Ui, editor: &mut super::MatGraphEditor, open: &m
             name2 = query.name
         ));
         close = ui
-            .small_button(tr!("ed-matgraph-editor-close", "Close"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-matgraph-editor-close", "Close"),
+            ))
             .clicked();
     });
     match result {
@@ -425,7 +428,7 @@ pub fn usages_ui(ui: &mut egui::Ui, editor: &mut super::MatGraphEditor, open: &m
                         ui.horizontal_wrapped(|ui| {
                             for node in &usage.nodes {
                                 let button = crate::a11y_audit::name(
-                                    ui.small_button(node),
+                                    ui.add(crate::controls::floor_button(ui, node)),
                                     egui::WidgetType::Button,
                                     &tr!(
                                         "ed-matgraph-editor-usage-open-node",

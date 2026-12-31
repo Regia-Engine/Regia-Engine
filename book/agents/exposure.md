@@ -22,7 +22,7 @@ The exposure the eye actually applied (the meter, exposure zones, the exposure l
 | `exposure_ev` | The fixed EV100 used when auto exposure is off (-20 to 30). |
 | `exposure_compensation` | EV added on top of auto or fixed exposure; positive brightens (-16 to 16). |
 | `min_ev100`, `max_ev100` | The EV100 range auto exposure may pick (-20 to 30). `min_ev100` must not exceed `max_ev100`. |
-| `tonemap` | `agx` (default), `aces_fitted` or `neutral`. Case and `-` / `_` do not matter. |
+| `tonemap` | `agx` (default), `aces_fitted`, `neutral` or `none`. Case and `-` / `_` do not matter. `none` clamps the exposed linear color to 0..1 and encodes it, and skips the default look (`contrast`, `saturation`). The grade, LUT, vignette, grain and dither still apply. |
 | `use_physical_camera` | Derive EV100 from `aperture`, `shutter_seconds` and `iso` instead of `exposure_ev`. |
 | `aperture` | Aperture in f-stops (0.5 to 128). |
 | `shutter_seconds` | Shutter time in seconds (1e-6 to 3600). |
@@ -63,7 +63,7 @@ Captured on lavapipe (llvmpipe Vulkan): an unsupported tonemap name is rejected 
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"render.set_exposure_settings","params":{"tonemap":"film"}}
-{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"`tonemap` must be one of agx, aces_fitted, neutral","data":{"code":"F0002","hint":"check the method's parameters in the agent guide"}}}
+{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"`tonemap` must be one of agx, aces_fitted, neutral, none","data":{"code":"F0002","hint":"check the method's parameters in the agent guide"}}}
 ```
 
 Judge a change by eye with `seeing.screenshot` (target `offscreen`) after a few frames, and pin

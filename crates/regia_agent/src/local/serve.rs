@@ -3,17 +3,25 @@
 //! per-connection JSON-RPC loop. Only platforms with a local transport run this (Linux, macOS,
 //! Windows); Android has no local connections to serve.
 
+use std::cell::Cell;
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde::Deserialize;
 
+use crate::frame_watch::FrameWatch;
 use crate::local::{
-    HANDSHAKE_ACCEPTED, HANDSHAKE_REFUSED, MAX_FRAME_BYTES, MAX_HANDSHAKE_BYTES, read_frame,
-    read_frame_before, write_frame,
+    HANDSHAKE_ACCEPTED, HANDSHAKE_REFUSED, MAX_FRAME_BYTES, MAX_HANDSHAKE_BYTES, over_cap_answer,
+    read_frame_before, read_frame_phased, write_frame,
 };
 use crate::platform::LocalStream;
 use crate::protocol::Response;
 use crate::render_out::RenderOutBoard;
 use crate::server::{self, Inbound};
+use crate::transport::{
+    Expired, FAREWELL_TIMEOUT, ListenerRules, TransportLimits, deadline_after, is_timeout, time_left,
+};
 
 /// The client's bearer-token handshake: the first frame of every local connection must be
 /// exactly this object, with the token the endpoint's `token` file holds, in at most
@@ -27,18 +35,97 @@ struct BearerHandshake {
 
 /// Serves one local connection with the default fast-quit policy. Only the Unix-socket tests
 /// in `local::tests` call it, so it carries their cfg: on Windows it would be dead code.
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 pub(crate) fn serve_connection(
     stream: LocalStream,
     token: &str,
     inbox: &Sender<Inbound>,
     board: Option<&RenderOutBoard>,
 ) {
-    serve_connection_with_policy(stream, token, inbox, board, true);
+    let rules = ListenerRules::new(TransportLimits::default(), true);
+    serve_connection_with_rules(stream, token, inbox, board, &rules);
+}
+
+/// Answers the handshake of a client over the cap with the reason, whatever token it presents,
+/// then closes. The handshake is read first: a socket closed with unread bytes drops the answer.
+pub(crate) fn refuse_over_cap(mut stream: LocalStream, why: &str) {
+    let deadline = deadline_after(Instant::now(), FAREWELL_TIMEOUT);
+    if let Ok(Some(_)) = read_frame_before(&mut stream, MAX_HANDSHAKE_BYTES, deadline) {
+        // Best effort: the peer may be gone already.
+        let _ = write_frame_within(&mut stream, over_cap_answer(why).as_bytes(), FAREWELL_TIMEOUT);
+    }
+}
+
+/// Writes one frame within `limit` in total, however many writes it takes; a peer that does not
+/// take it in time is [`io::ErrorKind::TimedOut`].
+fn write_frame_within(stream: &mut LocalStream, payload: &[u8], limit: Duration) -> io::Result<()> {
+    struct Within<'a> {
+        stream: &'a mut LocalStream,
+        deadline: Instant,
+    }
+    impl Write for Within<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let left = time_left(self.deadline, Instant::now())?;
+            self.stream.set_write_timeout(Some(left))?;
+            match self.stream.write(buf) {
+                Err(err) if is_timeout(&err) => Err(io::ErrorKind::TimedOut.into()),
+                other => other,
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.stream.flush()
+        }
+    }
+    let deadline = deadline_after(Instant::now(), limit);
+    write_frame(&mut Within { stream, deadline }, payload)
+}
+
+/// What the wait for the next request came to.
+enum Incoming {
+    Request(String),
+    /// The client idled past the limit, or stopped inside a request.
+    Expired(Expired),
+    /// A clean close or a violation.
+    Ended,
+}
+
+/// Reads the next request: the idle limit until its first byte, then the request's own deadline.
+fn read_request(stream: &mut LocalStream, limits: &TransportLimits) -> Incoming {
+    let phase = Cell::new(Expired::Idle);
+    let started = || {
+        phase.set(Expired::Request);
+        Some(deadline_after(Instant::now(), limits.request_read))
+    };
+    let idle = deadline_after(Instant::now(), limits.idle);
+    match read_frame_phased(stream, MAX_FRAME_BYTES, Some(idle), started, Instant::now) {
+        Ok(Some(text)) => Incoming::Request(text),
+        Err(err) if is_timeout(&err) => Incoming::Expired(phase.get()),
+        Ok(None) | Err(_) => Incoming::Ended,
+    }
+}
+
+/// Ends a connection whose client ran out of time. A half-sent request is answered with a
+/// JSON-RPC error without an id; an idle client just finds the connection closed, since a frame it
+/// did not ask for would be read as the answer to its next request.
+fn close_expired(stream: &mut LocalStream, rules: &ListenerRules, expired: Expired) {
+    rules.stats.expired(expired, "local");
+    if expired == Expired::Request {
+        let error = crate::protocol::RpcError::new(
+            crate::protocol::INVALID_REQUEST,
+            expired.code(),
+            expired.why(),
+            "send each request whole; the connection is closed",
+        );
+        if let Ok(text) = serde_json::to_string(&Response::err(serde_json::Value::Null, error)) {
+            // Best effort: the peer may be gone already.
+            let _ = write_frame_within(stream, text.as_bytes(), FAREWELL_TIMEOUT);
+        }
+    }
 }
 
 /// Serves one local connection: the bearer-token handshake, then JSON-RPC frames until the
-/// peer disconnects or a violation ends the connection. Mirrors `server::serve_connection_with_policy`:
+/// peer disconnects or a violation ends the connection. Mirrors `server::serve_connection_with_rules`:
 /// requests queue for the world with the request's own timeout, notifications are bounded by
 /// `server::MAX_QUEUED_NOTIFICATIONS`, a request the world does not take in time is
 /// answered F0006 and marked abandoned so the world skips it later, and an unanswered
@@ -47,16 +134,19 @@ pub(crate) fn serve_connection(
 /// A queued `render.out_cancel` or `agent.job_cancel` wakes an app thread waiting on a stalled
 /// render-out output (ADR-2396), as it does over the WebSocket.
 ///
-/// The handshake must arrive whole within `server::HANDSHAKE_TIMEOUT` in total (each read gets
-/// only the time left), so a silent or trickling peer cannot hold a connection slot.
-pub(crate) fn serve_connection_with_policy(
+/// Every wait on the peer is bounded by the rules' [`TransportLimits`] (ADR-16022): the handshake
+/// and each request must arrive whole within their deadline in total (each read gets only the time
+/// left), a reply must be taken within its own, and a connection without a request ends at the idle
+/// limit, so a silent or trickling peer cannot hold a connection slot.
+pub(crate) fn serve_connection_with_rules(
     mut stream: LocalStream,
     token: &str,
     inbox: &Sender<Inbound>,
     board: Option<&RenderOutBoard>,
-    allow_fast_quit: bool,
+    rules: &ListenerRules,
 ) {
-    let deadline = std::time::Instant::now() + server::HANDSHAKE_TIMEOUT;
+    let limits = &rules.limits;
+    let deadline = deadline_after(Instant::now(), limits.handshake);
     let handshake = match read_frame_before(&mut stream, MAX_HANDSHAKE_BYTES, deadline) {
         Ok(Some(frame)) => Some(frame),
         // A clean close before any frame (a liveness probe): nothing to answer.
@@ -70,23 +160,55 @@ pub(crate) fn serve_connection_with_policy(
     if !accepted {
         tracing::warn!(target: "regia_agent", "rejected unauthorized local connection");
         // Best effort: the peer may be gone already.
-        let _ = write_frame(&mut stream, HANDSHAKE_REFUSED.as_bytes());
+        let _ = write_frame_within(&mut stream, HANDSHAKE_REFUSED.as_bytes(), FAREWELL_TIMEOUT);
         return;
     }
-    // An authenticated local client may idle as long as it likes, as on the WebSocket path.
-    if stream.set_read_timeout(None).is_err()
-        || write_frame(&mut stream, HANDSHAKE_ACCEPTED.as_bytes()).is_err()
-    {
+    if write_frame_within(&mut stream, HANDSHAKE_ACCEPTED.as_bytes(), limits.reply_write).is_err() {
         return;
     }
     let mut connection = server::ConnectionGuard::new();
+    if connection.local_stream(&stream).is_err() {
+        return;
+    }
+    if rules.assistant {
+        connection.assistant();
+        let (reply, _answer) = crossbeam_channel::bounded(1);
+        let request = crate::protocol::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "project.seat".into(),
+            params: serde_json::json!({}),
+        };
+        if !connection.track(&reply, &request.method) {
+            return;
+        }
+        let tracked = reply.clone();
+        if inbox
+            .send_timeout(Inbound { request, reply }, server::HANDSHAKE_TIMEOUT)
+            .is_err()
+        {
+            server::take_connection(&tracked);
+            return;
+        }
+        server::wake_app();
+    }
     let mut queued_notes: std::collections::VecDeque<Receiver<Response>> = std::collections::VecDeque::new();
-    // A clean close and a violation both end the connection, as the match did before.
-    while let Ok(Some(text)) = read_frame(&mut stream, MAX_FRAME_BYTES) {
+    while connection.next_request() {
+        let text = match read_request(&mut stream, limits) {
+            Incoming::Request(text) => text,
+            Incoming::Expired(expired) => {
+                close_expired(&mut stream, rules, expired);
+                break;
+            }
+            Incoming::Ended => break,
+        };
+        if !connection.is_open() {
+            break;
+        }
         let request = match server::parse_request(&text) {
             Ok(request) => request,
             Err(response) => {
-                if send_response(&mut stream, &response).is_err() {
+                if send_response(&mut stream, rules, &response).is_err() {
                     break;
                 }
                 continue;
@@ -94,7 +216,7 @@ pub(crate) fn serve_connection_with_policy(
         };
         let id = request.id.clone();
         let timeout = server::timeout_for(&request);
-        let fast_quit = allow_fast_quit && server::is_fast_quit(&request);
+        let fast_quit = rules.allow_fast_quit && server::is_fast_quit(&request);
         // A request that may cancel a render-out also wakes an app thread waiting on a stalled
         // render-out output, once it is queued, as on the WebSocket path (ADR-2396).
         let wakes = server::may_cancel(&request.method);
@@ -107,6 +229,14 @@ pub(crate) fn serve_connection_with_policy(
                 )
             })
             .map(|board| (board, request.params.clone()));
+        let watch = FrameWatch::new(
+            board.map(RenderOutBoard::frames),
+            &request.method,
+            &request.params,
+            false,
+            std::time::Instant::now(),
+        );
+        let method = watch.as_ref().map(|_| request.method.clone());
         let (reply_tx, reply_rx) = bounded(1);
         let kept = id.as_ref().map(|_| reply_tx.clone());
         if fast_quit {
@@ -142,6 +272,7 @@ pub(crate) fn serve_connection_with_policy(
             server::Forwarded::Refused(error) => {
                 if send_response(
                     &mut stream,
+                    rules,
                     &Response::err(id.unwrap_or(serde_json::Value::Null), error),
                 )
                 .is_err()
@@ -161,7 +292,7 @@ pub(crate) fn serve_connection_with_policy(
                         Some(answer) => Response::ok(id, answer),
                         None => Response::err(id, error),
                     };
-                    if send_response(&mut stream, &response).is_err() {
+                    if send_response(&mut stream, rules, &response).is_err() {
                         break;
                     }
                 }
@@ -182,10 +313,9 @@ pub(crate) fn serve_connection_with_policy(
             continue;
         };
         let answered = match &board_params {
-            Some((board, params)) => server::await_progress(&reply_rx, board, params, timeout, kept.as_ref()),
-            None => reply_rx
-                .recv_timeout(timeout)
-                .ok()
+            Some((board, params)) => server::await_progress(&reply_rx, board, params, timeout, kept.as_ref())
+                .ok_or(server::NoAnswer::TimedOut),
+            None => server::await_answer(&reply_rx, timeout, kept.as_ref(), watch.as_ref())
                 .map(server::ProgressAnswer::App),
         };
         if let Some(kept) = &kept {
@@ -193,13 +323,16 @@ pub(crate) fn serve_connection_with_policy(
         }
         let mut ends_process = false;
         let response = match answered {
-            Some(answer) => {
+            Ok(answer) => {
                 if fast_quit && let Some(kept) = &kept {
                     server::clear_fast_quit(kept);
                 }
                 answer.with_id(&id)
             }
-            None => {
+            Err(server::NoAnswer::NoFrame(stall)) => {
+                Response::err(id.clone(), stall.error(method.as_deref().unwrap_or_default()))
+            }
+            Err(server::NoAnswer::TimedOut) => {
                 ends_process = if fast_quit {
                     kept.is_some_and(server::abandon_fast_quit_timeout)
                 } else {
@@ -221,7 +354,7 @@ pub(crate) fn serve_connection_with_policy(
                 Response::err(id.clone(), error)
             }
         };
-        let sent = send_response(&mut stream, &response);
+        let sent = send_response(&mut stream, rules, &response);
         if ends_process {
             server::end_unanswered_fast_quit(timeout);
         }
@@ -231,7 +364,11 @@ pub(crate) fn serve_connection_with_policy(
     }
 }
 
-fn send_response(stream: &mut LocalStream, response: &Response) -> Result<(), ()> {
+fn send_response(stream: &mut LocalStream, rules: &ListenerRules, response: &Response) -> Result<(), ()> {
     let text = serde_json::to_string(response).map_err(|_| ())?;
-    write_frame(stream, text.as_bytes()).map_err(|_| ())
+    write_frame_within(stream, text.as_bytes(), rules.limits.reply_write).map_err(|err| {
+        if is_timeout(&err) {
+            rules.stats.expired(Expired::Reply, "local");
+        }
+    })
 }

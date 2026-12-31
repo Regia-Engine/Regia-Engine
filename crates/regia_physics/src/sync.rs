@@ -15,7 +15,7 @@ use regia_ecs::prelude::*;
 use regia_scene::GlobalTransform;
 use tracing::instrument;
 
-use crate::components::{DebrisTag, NoInterpolation, PhysicsPose, PreviousPhysicsPose, RigidBodyHandle};
+use crate::components::{BodyHandle, DebrisTag, NoInterpolation, PhysicsPose, PreviousPhysicsPose};
 use crate::world::{BodyBudget, PhysicsSettings, PhysicsWorld};
 
 /// Whether a chunk stamped at `spawn` (physics clock) is past `lifetime` seconds at `now`. The
@@ -38,7 +38,7 @@ pub(crate) fn debris_expired(now: f64, spawn: f64, lifetime: f64) -> bool {
 pub fn init_debris_spawn_times(
     fixed: Option<Res<FixedTime>>,
     physics: Option<Res<PhysicsWorld>>,
-    mut query: Query<&mut DebrisTag, (With<RigidBodyHandle>, Added<DebrisTag>)>,
+    mut query: Query<&mut DebrisTag, (With<BodyHandle>, Added<DebrisTag>)>,
 ) {
     let _span = tracing::debug_span!("init_debris_spawn_times").entered();
     let Some(physics) = physics else {
@@ -58,7 +58,7 @@ pub fn init_debris_spawn_times(
 /// chunks on the step their lifetime ends; this catches chunks it does not see.
 #[instrument(skip_all, target = "regia_physics")]
 pub fn despawn_expired_debris(
-    query: Query<(Entity, &RigidBodyHandle, &DebrisTag)>,
+    query: Query<(Entity, &BodyHandle, &DebrisTag)>,
     mut physics: Option<ResMut<PhysicsWorld>>,
     mut budget: ResMut<BodyBudget>,
     mut commands: Commands,
@@ -83,7 +83,7 @@ pub fn despawn_expired_debris(
     // nor entity ids: handle order is insertion order (ADR-2396).
     expired.sort_by_key(|row| row.1.into_raw_parts());
     for (entity, handle) in expired {
-        pw.remove_body(handle);
+        pw.remove_body_raw(handle);
         commands.entity(entity).despawn();
     }
 }
@@ -94,7 +94,7 @@ pub fn enforce_body_budget(
     settings: Res<PhysicsSettings>,
     mut budget: ResMut<BodyBudget>,
     mut physics: Option<ResMut<PhysicsWorld>>,
-    debris_query: Query<&RigidBodyHandle, With<DebrisTag>>,
+    debris_query: Query<&BodyHandle, With<DebrisTag>>,
     mut commands: Commands,
 ) {
     let _span = tracing::debug_span!("enforce_body_budget").entered();
@@ -105,7 +105,7 @@ pub fn enforce_body_budget(
     if let Some(ref mut pw) = physics {
         for entity in &overflow {
             if let Ok(marker) = debris_query.get(*entity) {
-                pw.remove_body(marker.to_handle());
+                pw.remove_body(*marker);
             }
         }
     }

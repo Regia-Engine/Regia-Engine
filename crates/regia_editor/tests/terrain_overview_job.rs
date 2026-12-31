@@ -338,7 +338,7 @@ fn the_panel_builds_the_agent_request() {
         output: "assets/maps/ov.png".into(),
         preserve_aspect: true,
         size: [256, 128],
-        message: String::new(),
+        ..Default::default()
     };
     assert_eq!(
         panel.params(&source),

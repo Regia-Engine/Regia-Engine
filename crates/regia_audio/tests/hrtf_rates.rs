@@ -27,7 +27,21 @@ use regia_scene::{ScenePlugin, Transform};
 struct CountingAlloc;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -309,9 +323,16 @@ fn base_hashes() -> Option<(u64, Option<u64>)> {
     None
 }
 
-/// `(48 kHz, 44.1 kHz)` hashes on x86_64 with AVX and FMA.
-#[cfg(target_arch = "x86_64")]
+/// `(48 kHz, 44.1 kHz)` hashes on x86_64 with AVX and FMA. The HRIR resample and the ear delays
+/// call the system math library, so each operating system has its own hashes.
+#[cfg(all(target_arch = "x86_64", not(any(windows, target_os = "freebsd"))))]
 const BASE_X86_AVX: (u64, Option<u64>) = (0x0037_fbc2_c80f_a105, Some(0xd62b_2ded_5a73_5dd7));
+/// The same on Windows (MSVC); two machines gave the same pair.
+#[cfg(all(target_arch = "x86_64", windows))]
+const BASE_X86_AVX: (u64, Option<u64>) = (0x79fa_cd1d_3e78_5219, Some(0x1dab_ee8f_2fb6_21d1));
+/// The same on FreeBSD.
+#[cfg(all(target_arch = "x86_64", target_os = "freebsd"))]
+const BASE_X86_AVX: (u64, Option<u64>) = (0xae7a_1a52_5cc0_96dc, Some(0x5f49_af38_b9b1_af8c));
 /// `(48 kHz, 44.1 kHz)` hashes on x86_64 with SSE4.1 but no AVX.
 #[cfg(target_arch = "x86_64")]
 /// (44.1 kHz before the DC-gain resample: `0x64a4_ac96_348d_9097`; to re-measure.)

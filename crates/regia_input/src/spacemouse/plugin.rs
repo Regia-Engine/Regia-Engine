@@ -88,6 +88,8 @@ pub struct SpaceMouseDevices {
     pub backend: Option<&'static str>,
     states: BTreeMap<u64, SpaceMouseState>,
     warned_permission: bool,
+    /// The error code of each unavailable device, by its reason.
+    codes: BTreeMap<String, &'static str>,
 }
 
 impl SpaceMouseDevices {
@@ -97,6 +99,15 @@ impl SpaceMouseDevices {
             .iter()
             .filter(|d| d.status == SpaceMouseDeviceStatus::Connected)
             .count()
+    }
+
+    /// Why `device` is unavailable, as a stable code (`hid_permission_denied`,
+    /// `hid_device_busy`, ...); `None` for a connected device or a backend without codes.
+    pub fn unavailable_code(&self, device: &SpaceMouseDevice) -> Option<&'static str> {
+        match &device.status {
+            SpaceMouseDeviceStatus::Unavailable(reason) => self.codes.get(reason).copied(),
+            SpaceMouseDeviceStatus::Connected => None,
+        }
     }
 }
 
@@ -232,6 +243,13 @@ pub fn update_spacemouse(
         if let Some(backend) = backend.as_mut() {
             devices.backend = Some(backend.name());
             backend.poll(&mut events);
+            for event in &events {
+                if let BackendEvent::Unavailable { reason, .. } = event
+                    && let Some(code) = backend.unavailable_code(reason)
+                {
+                    devices.codes.insert(reason.clone(), code);
+                }
+            }
         }
     }
     // Button edges: each device's sample is diffed against that device's own previous sample
@@ -342,6 +360,22 @@ fn emit_button_edges(
     }
 }
 
+/// What the user does about a refused device, on this OS. Empty when `reason` already says it.
+fn permission_hint(reason: &str) -> String {
+    if cfg!(target_os = "macos") {
+        if reason.contains("Input Monitoring") {
+            return String::new();
+        }
+        "Allow this app in System Settings > Privacy & Security > Input Monitoring, then restart it"
+            .to_string()
+    } else {
+        format!(
+            "Install this udev rule, then run `sudo udevadm control --reload-rules && sudo udevadm \
+             trigger` and replug:\n{LINUX_UDEV_RULE}"
+        )
+    }
+}
+
 fn apply_event(
     devices: &mut SpaceMouseDevices,
     event: BackendEvent,
@@ -392,8 +426,7 @@ fn apply_event(
                 devices.warned_permission = true;
                 tracing::warn!(
                     target: "regia_input",
-                    "SpaceMouse {name:?} found but not readable ({reason}). Install this udev rule, then \
-                     run `sudo udevadm control --reload-rules && sudo udevadm trigger` and replug:\n{LINUX_UDEV_RULE}"
+                    "SpaceMouse {name:?} found but not readable ({reason}). {}", permission_hint(&reason)
                 );
             } else {
                 tracing::debug!(target: "regia_input", "SpaceMouse {name:?} unavailable: {reason}");
@@ -429,6 +462,36 @@ mod tests {
 
     fn drain<M: Message + Clone>(app: &mut App) -> Vec<M> {
         app.world_mut().resource_mut::<Messages<M>>().drain().collect()
+    }
+
+    /// Each refused device keeps the code of its own failure, and none once it opens.
+    #[test]
+    fn an_unavailable_device_has_the_code_of_its_error() {
+        use regia_platform::hid::HidError;
+
+        let fake = FakeSpaceMouse::default();
+        let mut app = app(&fake);
+        fake.open_failed("Compact", &HidError::PermissionDenied("a".into()));
+        fake.open_failed("Wireless", &HidError::Busy("b".into()));
+        fake.unavailable("Pro", "no code given", false);
+        app.update();
+        let codes = |app: &App| -> Vec<(String, Option<&'static str>)> {
+            let devices = app.world().resource::<SpaceMouseDevices>();
+            let code = |d: &SpaceMouseDevice| (d.info.name.clone(), devices.unavailable_code(d));
+            devices.devices.iter().map(code).collect()
+        };
+        assert_eq!(
+            codes(&app),
+            [
+                ("Compact".to_string(), Some("hid_permission_denied")),
+                ("Wireless".to_string(), Some("hid_device_busy")),
+                ("Pro".to_string(), None),
+            ]
+        );
+        fake.connect(1, "Compact");
+        app.update();
+        assert_eq!(codes(&app)[0], ("Compact".to_string(), None));
+        assert_eq!(codes(&app).len(), 3);
     }
 
     /// A button tap that starts and ends between two frames (a hitch, a slow frame) still

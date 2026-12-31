@@ -1226,5 +1226,5 @@ fn degenerate_and_zero_dt_steps_stay_finite() {
 }
 
 // Strict hashes include the debris world, its contact loads and the chunk states.
-const LOCKED_RIGID_QUANTIZED_HASH: u64 = 0xa0cc_7e00_edae_d710;
-const LOCKED_MIXED_HASH: u64 = 0xd138_070b_ce38_89ec;
+const LOCKED_RIGID_QUANTIZED_HASH: u64 = 0x435d_a130_4fb6_47b8;
+const LOCKED_MIXED_HASH: u64 = 0x12ac_6fc3_468e_da6c;

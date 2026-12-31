@@ -51,6 +51,9 @@ fn cinematic_row_is_ultra_with_the_offline_changes() {
     assert_eq!(cine.upscale_quality, None);
     assert_eq!(cine.frame_cap_fps, None);
     assert_eq!(cine.texture_streaming, TextureStreaming::DESKTOP_ULTRA);
+    // The sky tables: an offline frame shows its own sun's, an interactive one follows it.
+    assert_eq!(cine.sky_update_hz, 0);
+    assert!(ultra.sky_update_hz > 0);
     // Everything else is Ultra's.
     let back_to_ultra = RenderProfile {
         csm_resolution: ultra.csm_resolution,
@@ -62,6 +65,7 @@ fn cinematic_row_is_ultra_with_the_offline_changes() {
         mesh_lod_bias: ultra.mesh_lod_bias,
         mesh_lod_distance_scale: ultra.mesh_lod_distance_scale,
         mesh_lod_shadow_scale: ultra.mesh_lod_shadow_scale,
+        sky_update_hz: ultra.sky_update_hz,
         ..cine.clone()
     };
     assert_eq!(back_to_ultra, ultra);

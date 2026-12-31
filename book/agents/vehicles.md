@@ -648,8 +648,77 @@ something to change mid-match.
 | `not_finite`, `negative`, `zero_rate`, `out_of_range`, `inverted_range`, `bad_flight`, `bad_name` | The hull refused the value (`data.field` names it). |
 
 `physics.vehicles`, `physics.vehicle_telemetry` and `physics.hovercraft` include `backend`:
-`"rapier"` on the default build, `"phys_v2"` when the crate is built with that feature. The value
-is the backend that steps the world (ADR-15624). The example objects above omit it.
+always `"phys_v2"`, including when the process has no `PhysicsWorld` (ADR-15624, ADR-15726).
+The example objects above omit it.
+
+## Soft-soil contact model (not yet reachable)
+
+The physics core holds a soft-soil contact model (`regia_phys_core::soft_soil`, ADR-16973): a wheel, a track pad or a
+flat plate pressed into mud, sand or snow sinks, leaves a rut, pushes soil to the rut's borders and gets its grip from
+the soil's shear strength. **No agent method, vehicle file field or editor panel reaches it yet.** Vehicles still drive
+on the wheel and tire models above. This section records the model and its parameters so that the methods that will
+expose it have one table to point at.
+
+How the model works, per step:
+
+1. Each footprint (wheel cylinder, track pad strip, convex plate) is laid over a grid of soil cells. A cell is in
+   contact when the footprint's underside is below the cell's surface.
+2. The pressure on a cell follows the Bekker relation `p = (k_c / b + k_phi) * z^n`, where `z` is the sinkage and `b`
+   is taken from the contact patch (twice its area over its perimeter, which is the short side for a long patch).
+3. Sinkage past the deepest load so far is permanent. Lifting the load follows a stiff elastic line, and a later load
+   follows the same line back until it passes the old pressure. That is why a second pass over a rut sinks less and
+   costs less.
+4. Shear stress follows the Janosi-Hanamoto relation `tau = (c + p * tan(phi)) * (1 - exp(-j / K))`, where `j` is the
+   slip the cell has seen since the footprint reached it. The stress never passes `c + p * tan(phi)`.
+5. Soil pressed out of a rut is laid on the cells around the patch and then slides until no slope is steeper than the
+   bulldozing angle. The soil volume is kept. This is by far the most expensive part of a step;
+   `SoilGridConfig::displacement` turns it off, and ruts then only sink.
+
+The result per footprint is a force and a torque about the footprint's position, the contact area, the mean and the
+deepest sinkage, the motion resistance (the force that compacting the soil costs along the direction of travel), the
+slip ratio and the slip speed. It also carries two stiffness values and a damping value for a suspension solve that is
+implicit in the soil: the stiffness while the footprint moves further in (soft while the soil yields) and the stiffness
+while it moves out (always the stiff elastic line). A solve that uses only the first one throws a settling wheel back
+off the ground.
+
+The pressure pushes along the footprint's own surface: through the axle on a wheel's tread, and along the up axis of a
+track pad or a plate. So the pressure never turns a wheel about its axle. A wheel that rolls meets the motion
+resistance as a force against its travel, already part of the force above, and a wheel at rest is held in its rut by
+the rut's walls. Those walls are as stiff as the elastic line, so a light body needs short steps, or a solve that is
+implicit along the ground as well.
+
+Soil parameters (`SoilParams`), all in SI units:
+
+| Field | Symbol | Unit | Meaning |
+|---|---|---|---|
+| `cohesive_modulus` | `k_c` | N/m^(n+1) | Bekker cohesive modulus |
+| `frictional_modulus` | `k_phi` | N/m^(n+2) | Bekker frictional modulus |
+| `sinkage_exponent` | `n` | none | Bekker sinkage exponent, 0.05 to 3 |
+| `cohesion` | `c` | Pa | Mohr-Coulomb cohesion |
+| `friction_angle` | `phi` | rad | Mohr-Coulomb internal friction angle, 0 to 1.4 |
+| `shear_modulus` | `K` | m | Janosi-Hanamoto shear deformation modulus, 0.0001 to 1 |
+| `elastic_stiffness` | | Pa/m | stiffness of the unload and reload line, 1e4 to 1e12 |
+| `damping` | | Pa·s/m | resistance to the speed of the footprint surface, 0 to 1e9 |
+| `bulldozing_angle` | | rad | steepest slope displaced soil holds, 0.02 to 1.4 |
+
+Presets (pressure-sinkage and strength values from the table of mean terrain values in J. Y. Wong, *Theory of Ground
+Vehicles*; stiffness, damping and most bulldozing angles are tuning values):
+
+| Preset | `k_c` (kN/m^(n+1)) | `k_phi` (kN/m^(n+2)) | `n` | `c` (kPa) | `phi` (deg) | `K` (cm) | bulldozing (deg) |
+|---|---|---|---|---|---|---|---|
+| `DRY_SAND` | 0.99 | 1528.43 | 1.1 | 1.04 | 28 | 2.5 | 34 |
+| `WET_SAND` | 102 | 5301 | 0.79 | 1.3 | 31.1 | 1.0 | 42 |
+| `LOAM` | 0.06 | 5880 | 1.01 | 3.1 | 29.8 | 1.0 | 36 |
+| `CLAY_MUD` | 1.84 | 103.27 | 0.11 | 20.69 | 6 | 0.6 | 20 |
+| `SNOW` | 4.37 | 196.72 | 1.6 | 1.03 | 19.7 | 4.0 | 38 |
+
+Grid settings (`SoilGridConfig`): `cell_size` in meters (0.005 to 1, default 0.05), `max_tiles` (a tile is 16 by 16
+cells; default 1024; when the budget is full the tile that has been idle longest is dropped and its ruts are lost),
+`displacement` (side displacement on or off), `relax_rounds` (slide rounds per step, default 3) and `max_active` (cap
+on the cells still sliding).
+
+The soil grid is part of the deterministic state: it saves and loads with the rest of the simulation, and its digest
+does not depend on the worker count or on the order footprints are handed in.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

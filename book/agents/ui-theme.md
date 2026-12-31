@@ -95,7 +95,7 @@ Returns `{ previous, selected, generation, applies_at_generation }`; `previous` 
 |---|---|---|
 | `theme` | string | Theme to show. |
 | `tokens`, `types`, `variations` | object | Overrides for the preview only, same shape as `ui.theme_set`. |
-| `page` | string | `"theme-sheet"` (default), an `assets://` path or a file path of a `.ui.ron`. |
+| `page` | string | `"theme-sheet"` (default), an `assets://` path or a file path of a `.ui.ron` (a regular file of at most 2 MiB). |
 | `size` | `[w, h]` | Pixels, 1 to 4096 each (default `[1280, 720]`). |
 | `scheme` | string | `dark` or `light`: shows the theme's `-dark`/`-light` sibling, else the built-in of that scheme. |
 | `density` | string | `comfortable` or `compact`. |
@@ -169,7 +169,7 @@ Errors carry `data.reason`:
 | `ui_theme_no_original` | `reset` on a theme that came from neither a file nor the built-ins. |
 | `ui_theme_not_persistable` | `persist` on a theme without a file (built-ins, themes set in code). |
 | `ui_theme_write_failed` | The file could not be written; nothing was applied. |
-| `ui_theme_page_not_found` | `ui.theme_preview` `page` cannot be read. |
+| `ui_theme_page_not_found` | `ui.theme_preview` `page` cannot be read, or its path is not a `.ui.ron` file of at most 2 MiB. |
 | `ui_theme_page_invalid` | The page is not a loadable `.ui.ron`. |
 | `ui_theme_preview_no_gpu` | No GPU adapter for the offscreen preview (install lavapipe). |
 | `ui_theme_preview_failed` | The offscreen readback failed. |
@@ -255,6 +255,9 @@ types: { "Card": (props: { "padding": [12, 16], "min_width": 240, "max_width": 4
 
 | Slot | Kind | Read by | When unset |
 |---|---|---|---|
+| `color.accent-seed` | color | the accent derivation: `color.accent`, its hover, pressed, selection and focus shades and their inks (ADR-16753) | the roles as the theme writes them (also with the text `none`) |
+| `color.on-accent-hover` | color | themes that style ink on the hovered accent; derived when a seed is set | `color.on-accent` |
+| `color.on-accent-pressed` | color | themes that style ink on the pressed accent; derived when a seed is set | `color.on-accent` |
 | `color.scrollbar-track` | color | `Scrollbars` presets with a track (classic) | `color.text` at the preset alpha |
 | `color.scrollbar-thumb` | color | the scroll view's built-in thumb; `Scrollbars` preset thumbs | white at 35 % (built-in); `color.text` tint |
 | `color.scrollbar-thumb-hover` | color | preset thumb under the pointer | `color.text` tint |
@@ -266,6 +269,10 @@ types: { "Card": (props: { "padding": [12, 16], "min_width": 240, "max_width": 4
 | `subtitle.size` | number | multiplies the caption text size on top of the player's text scale (0.25 to 4) | 1 |
 | `subtitle.outline` | color | the stroke around caption glyphs with the `Outline` background | black |
 | `subtitle.outline-width` | number | the outline width in UI px (at most 8 physical px) | 2 |
+
+The accent slots are optional too. `ui.theme_set { tokens: { "color.accent-seed": "#e8793a" } }` restyles every accent
+role at once and keeps each ink at 4.5:1 on its fill; a seed wins over roles written by hand
+([the full rules](design-tokens.md#accent-seed)).
 
 The scrollbar slots are optional: no built-in theme sets them, so the default look is unchanged, and a custom
 `Scrollbars` config (not a preset) is painted as stored. `regia-dark` (and so every built-in theme) sets

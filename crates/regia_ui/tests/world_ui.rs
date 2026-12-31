@@ -751,3 +751,23 @@ fn the_plugin_registers_the_passes_only_while_targets_exist() {
     );
     assert_eq!(pass.slot(), regia_render::GraphSlot::AfterPost);
 }
+
+/// A panel without a depth test is drawn over the scene, so nothing in the scene hides it.
+#[test]
+fn a_panel_drawn_over_the_scene_is_clicked_through_it() {
+    let mut app = ui_app();
+    let (root, _, cancel) = panel_with_buttons(&mut app);
+    app.world_mut().entity_mut(root).insert(WorldPanel {
+        depth_test: false,
+        ..WorldPanel::default()
+    });
+    let hit = regia_ui::agent_bridge::call(
+        app.world_mut(),
+        "ui.world_click",
+        &json!({ "origin": [0.5, 1.0, 0.0], "direction": [0.0, 0.0, -1.0], "occluder_distance": 1.0 }),
+    )
+    .expect("world click");
+    assert_eq!(hit["occluded"], false);
+    assert_eq!(hit["clicked"], true);
+    assert_eq!(clicks(&mut app), vec![(cancel, UiEventKind::Click)]);
+}

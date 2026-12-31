@@ -5,7 +5,13 @@
             version: 1,
             file: "v1.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "v1 baseline: engine loops, whine, tires, wind, smoothing and emitters (v2 adds boost and the transients)",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "v2: boost, the turbo layer, the throttle lift, crackle, blow-off and rate-of-change triggers",
         ),
     ],
 )

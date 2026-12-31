@@ -87,6 +87,77 @@ async function perf(viewer, canvas) {
   return out;
 }
 
+// Fetches of a package under /packages/late/ answer after a moment (that package does not exist).
+function delay_late_packages() {
+  const fetch_now = window.fetch;
+  window.fetch = (what, ...rest) => {
+    const answer = () => fetch_now.call(window, what, ...rest);
+    const url = typeof what === "string" ? what : what.url;
+    return url.includes("/packages/late/") ? new Promise((done) => setTimeout(() => done(answer()), 200)) : answer();
+  };
+}
+
+// What a page sees when an open() fails after something else happened to the player.
+async function late_opens(RegiaViewer, canvas, backend, product) {
+  delay_late_packages();
+  const errors = [];
+  const viewer = await RegiaViewer.create(canvas, { backend });
+  viewer.on("error", (e) => errors.push(e.code));
+  const late = rejected(viewer.open("/packages/late/"));
+  await viewer.open(product);
+  const got = await late;
+  check("late_failure_of_a_replaced_open_is_superseded", got === "open_superseded" && errors.join() === "open_superseded", { got, errors });
+  check("late_failure_shows_no_overlay", !document.querySelector("[data-regia-startup-error]"));
+  const waiting = rejected(viewer.open("/packages/late/"));
+  viewer.destroy();
+  const after = await waiting;
+  check("late_failure_after_destroy_is_destroyed", after === "destroyed", after);
+}
+
+// Each failure reaches the page once, and none after destroy().
+async function error_events(RegiaViewer, canvas, backend, product, refused) {
+  const viewer = await RegiaViewer.create(canvas, { backend });
+  let errors = [];
+  canvas.addEventListener("regia-error", (e) => errors.push(e.detail.code));
+  const missing = await rejected(viewer.open("/packages/nope/"));
+  check("missing_package_is_reported_once", errors.join() === missing && missing === "package_fetch_failed", { missing, errors });
+  errors = [];
+  const got = await rejected(viewer.open(refused));
+  check("refused_product_is_reported_once", errors.join() === got && got === "render_failed", { got, errors });
+  errors = [];
+  viewer.destroy();
+  check("calls_after_destroy_throw", code(() => viewer.options()) === "destroyed" && code(() => viewer.setPick("Material", () => 1)) === "bad_argument");
+  check("no_event_after_destroy", errors.length === 0, errors);
+}
+
+// A press whose release the page never saw ends with the page's visibility or with the next press.
+async function lost_releases(RegiaViewer, canvas, backend, product) {
+  const viewer = await RegiaViewer.create(canvas, { backend });
+  await viewer.open(product);
+  const settle = async () => { for (let i = 0; i < 400 && (i < 3 || viewer.stats().pending); i++) await frames(1); };
+  const hide = (hidden) => { Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden }); document.dispatchEvent(new Event("visibilitychange")); };
+  const hover = async (id) => {
+    await settle();
+    const [requests, view] = [viewer.stats().requests, JSON.stringify(viewer.view())];
+    pointer(canvas, "pointermove", id, 200, 128);
+    await frames(3);
+    return { woke: viewer.stats().requests - requests, moved: JSON.stringify(viewer.view()) !== view };
+  };
+  pointer(canvas, "pointerdown", 61, 128, 128);
+  hide(true);
+  check("hiding_with_a_press_asks_for_no_frame", viewer.stats().pending === false, viewer.stats());
+  hide(false);
+  const shown = await hover(61);
+  check("a_press_ends_when_the_page_hides", shown.woke === 0 && !shown.moved, shown);
+  delete document.hidden;
+  pointer(canvas, "pointerdown", 62, 128, 128);
+  pointer(canvas, "pointerdown", 62, 128, 128);
+  pointer(canvas, "pointerup", 62, 128, 128);
+  const again = await hover(62);
+  check("a_second_press_of_a_pointer_replaces_the_first", again.woke === 0 && !again.moved, again);
+  viewer.destroy();
+}
+
 async function run() {
   const want = q.get("backend");
   const expect = q.get("expect") || want;
@@ -120,6 +191,9 @@ async function run() {
     check("viewer_overlay_no_gpu_event_once", errors.length === 1 && errors[0].code === "no_webgpu_or_webgl2", errors);
     return;
   }
+
+  const flow = { late_opens, error_events, lost_releases }[q.get("flow")];
+  if (flow) return flow(RegiaViewer, canvas, want, q.get("product"), q.get("refused"));
 
   check("bad_options_reject", (await rejected(RegiaViewer.create(canvas, { msaa: 2 }))) === "bad_argument");
   const spare = () => document.createElement("canvas");

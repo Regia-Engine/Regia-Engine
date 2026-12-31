@@ -32,9 +32,11 @@
   sessions; compression is off by default and needs an installed executable. Archived sessions count
   toward retention. Live leased files are preserved even above the retention cap.
 - `regia_core::log::flush()` drains accepted queued output within a bound before process exit.
-  `init` also registers it as a C-runtime exit hook, so `std::process::exit` keeps the log's tail on
-  Linux, Android, macOS and iOS; on Windows `process::exit` skips that hook and the host calls `flush()`
-  first. Abrupt termination may lose queued events. The standalone synchronous `FileSink` keeps its explicit
+  `init` registers it as a C-runtime exit hook (covering `std::process::exit` on Linux, Android,
+  macOS and iOS), and on Windows also registers a PE TLS `DLL_PROCESS_DETACH` callback that drains
+  queued session-file records directly on `ExitProcess` without waiting on terminated worker threads
+  (ADR-17128); a Windows host that also needs piped console stderr drained before `process::exit`
+  calls `flush()` first. Abrupt termination may lose queued events. The standalone synchronous `FileSink` keeps its explicit
   immediate-write-through contract. A process with another global subscriber keeps it and its new
   file starts with `FOREIGN_SUBSCRIBER_NOTE` (ADR-10961). `logs.read` exposes `file_writer` counters;
   the ring stays independent of file drops, caps and collapse. See [the agent guide](../../book/agents/log-file-worker.md).

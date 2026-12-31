@@ -276,6 +276,7 @@ pub fn scene_for(world: &mut World, settings: &LookDevSettings) -> Result<(PtSce
                     camera: regia_render::ExtractedCamera {
                         eye: view.eye.to_array(),
                         target: view.target.to_array(),
+                        up: [0.0, 1.0, 0.0],
                         fov_y: view.fov_y,
                         near: view.near,
                         far: view.far,
@@ -1026,10 +1027,12 @@ fn draw(ui: &mut egui::Ui, panel: &mut LookDevPanel, action: &mut Option<Action>
             ui.add(egui::DragValue::new(&mut panel.settings.seed));
             ui.end_row();
             ui.label(tr!("ed-lookdev-panel-output-dir", "Output dir"));
-            ui.add(egui::TextEdit::singleline(&mut panel.out).hint_text(tr!(
-                "ed-lookdev-panel-regia-lookdev-trace-pid-n",
-                ".regia/lookdev/trace-<pid>-<n>"
-            )));
+            ui.add(
+                crate::controls::floor_singleline(ui, &mut panel.out).hint_text(tr!(
+                    "ed-lookdev-panel-regia-lookdev-trace-pid-n",
+                    ".regia/lookdev/trace-<pid>-<n>"
+                )),
+            );
             ui.end_row();
         });
     });
@@ -1054,9 +1057,13 @@ fn draw(ui: &mut egui::Ui, panel: &mut LookDevPanel, action: &mut Option<Action>
         }
     });
     if let Some(error) = &panel.last_error {
+        let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-            format!("{}: {}", error.code, error.message),
+            kib_status_color_1,
+            crate::controls::status_line(
+                crate::theme::Tone::Error,
+                format!("{}: {}", error.code, error.message),
+            ),
         );
     }
     let Some(job) = panel.job.as_ref() else {
@@ -1078,25 +1085,33 @@ fn draw(ui: &mut egui::Ui, panel: &mut LookDevPanel, action: &mut Option<Action>
     }
     match job.state() {
         "failed" => {
+            let kib_status_color_2 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-                tr!(
-                    "ed-lookdev-panel-failed",
-                    "failed: { $n }",
-                    n = status["error"].as_str().unwrap_or("")
+                kib_status_color_2,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    tr!(
+                        "ed-lookdev-panel-failed",
+                        "failed: { $n }",
+                        n = status["error"].as_str().unwrap_or("")
+                    ),
                 ),
             );
         }
         state => {
             let wall = status["wall_ms"].as_f64().unwrap_or(0.0);
+            let kib_status_color_3 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Ok, GOOD);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Ok, GOOD),
-                tr!(
-                    "ed-lookdev-panel-spp-in-s",
-                    "{ $state }: { $spp_done } spp in { $n } s",
-                    state = state,
-                    spp_done = job.spp_done(),
-                    n = format!("{:.1}", wall / 1000.0)
+                kib_status_color_3,
+                crate::controls::status_line(
+                    crate::theme::Tone::Ok,
+                    tr!(
+                        "ed-lookdev-panel-spp-in-s",
+                        "{ $state }: { $spp_done } spp in { $n } s",
+                        state = state,
+                        spp_done = job.spp_done(),
+                        n = format!("{:.1}", wall / 1000.0)
+                    ),
                 ),
             );
         }
@@ -1130,9 +1145,13 @@ fn draw(ui: &mut egui::Ui, panel: &mut LookDevPanel, action: &mut Option<Action>
                 panel.preview = Some((png, texture));
             }
             Err(error) => {
+                let kib_status_color_4 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-                    tr!("ed-lookdev-panel-preview", "preview: { $error }", error = error),
+                    kib_status_color_4,
+                    crate::controls::status_line(
+                        crate::theme::Tone::Error,
+                        tr!("ed-lookdev-panel-preview", "preview: { $error }", error = error),
+                    ),
                 );
                 return;
             }

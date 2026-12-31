@@ -23,7 +23,7 @@
 //! and with `--plates DIR` writes the plates as PNGs (traced, raster, FLIP map) at one exposure.
 //! `--deck` and `--fog` add the deck-bounce and fog-under-cloud lines. `--rows-rs FILE` writes
 //! the ground rows as the Rust table `render.get_clouds` reports
-//! (`crates/regia_agent/src/clouds_pt_rows.rs`).
+//! (`crates/regia_agent_render/src/clouds_pt_rows.rs`).
 
 use std::process::ExitCode;
 

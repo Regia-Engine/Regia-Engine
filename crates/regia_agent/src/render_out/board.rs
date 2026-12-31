@@ -27,7 +27,11 @@ pub const BOARD_ANSWER_AFTER: Duration = Duration::from_millis(250);
 /// The progress board of one agent server (see the module docs). Cloning shares the board: the
 /// server's connection threads hold one clone, the world holds another as a resource.
 #[derive(Resource, Clone, Default)]
-pub struct RenderOutBoard(Arc<Mutex<BoardState>>);
+pub struct RenderOutBoard {
+    state: Arc<Mutex<BoardState>>,
+    /// The app's frame progress, for the same connections (ADR-16903).
+    frames: crate::frame_watch::FrameClock,
+}
 
 #[derive(Default)]
 struct BoardState {
@@ -48,8 +52,15 @@ struct BoardState {
 }
 
 impl RenderOutBoard {
+    /// The app's frame progress as this server's connections see it (ADR-16903). A host that draws
+    /// outside `App::update` marks its frames here.
+    #[must_use]
+    pub fn frames(&self) -> &crate::frame_watch::FrameClock {
+        &self.frames
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BoardState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The app thread enters a step of `job`: `answer` is what a poll would get now.

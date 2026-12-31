@@ -37,7 +37,11 @@ engine = "0.2"      # or "0.2.5": that line, at least that patch
 
 Patch releases may add a content-format version with its migrator: run `regia upgrade-project --write` after every
 engine update (it is a no-op when nothing changed). Read the release notes of every line in `lines_crossed`
-(`release_notes` lists their files): they name every host-visible API change.
+(`release_notes` lists their files): they name every host-visible API change. `release_notes` also lists the date-named
+note of every weekly between the project's engine and this one, also when both are on one line. The project's engine is
+the git tag it pins, else its `engine` requirement. A weekly's version is the one its note states; a note that states
+none is listed only for a project that pins a date tag. The notes are read from the engine checkout `regia` runs from;
+without one, only the note of the running weekly is listed.
 
 Run `upgrade-project` with the `regia` of the engine you upgrade **to**: its migrators are the new ones. Build it from
 the release: `cargo install --path regia-engine-<version>/crates/regia_cli`.
@@ -49,7 +53,13 @@ the release: `cargo install --path regia-engine-<version>/crates/regia_cli`.
 | `path:/abs/regia-engine-0.2.5` (a release or a checkout) | `path = "/abs/regia-engine-0.2.5/crates/<crate>"` |
 | `path:vendor/regia-engine-0.2.5` (a copy inside the project) | `path = "../vendor/…/crates/<crate>"`, relative to each manifest |
 | `git:https://host/regia.git#v0.2.5` | `git = "…", tag = "v0.2.5"` |
+| `git:https://host/regia.git#2026.12.24` (a weekly) | `git = "…", tag = "2026.12.24"` |
 | `registry:studio@0.2.5` (`@version` defaults to this engine) | `version = "=0.2.5", registry = "studio"` |
+
+A weekly is tagged by date only, so `regia new` and the editor pin the tag their own build was released with
+(ADR-16875); `regia --version` shows it in parentheses. A date names no version: `upgrade-project` accepts the date tag
+of the weekly whose `regia` runs it, refuses the date tag of another weekly (`engine_source_version_mismatch`), and
+only warns when this `regia` was built without a tag and so cannot tell (`engine_tag_unverified`).
 
 Engine dependencies are the keys `regia` and `regia_*` (except packages the project defines itself, such as a game
 called `regia_arena`) in any `*dependencies` table, including
@@ -60,29 +70,54 @@ table carries the source). Directories that hold an engine (a `regia-engine.rele
 `crates/regia/Cargo.toml`), `target/` and `.git*` are never read or rewritten, and `upgrade-project` does not scan
 them for content files either.
 
+### Upgrading without `--engine`
+
+After an upgrade the content, `Regia.toml` and the Cargo files name one engine (ADR-17811). For a project that pins the
+engine by git, `upgrade-project` without `--engine`, and **Upgrade and open** in the editor, do this:
+
+| The engine lines name | What happens |
+|---|---|
+| the tag this `regia` was released with, or `v<its version>` | they stay; missing root patch lines are added at that tag |
+| an older release tag of `https://github.com/Regia-Engine/Regia-Engine` | every engine line and the root patch lines move to this release, with the same URL |
+| a branch, a commit, no tag, or a tag that names no release | refused (`engine_pin_unmovable`), nothing written |
+| an older tag of another repository (a fork or a mirror) | refused: that repository may not have this release |
+| a newer release | refused: use the `regia` of that engine |
+| an older tag, and this `regia` was built from source | refused: it has no release tag to move to |
+
+When the lines move to another git tag (`--engine git:` too), `Cargo.lock` loses the packages of the old engine and all
+they depend on, with a `.bak`: Cargo would otherwise hold them at versions the new engine refuses. The next build locks
+them again; your other dependencies stay as locked.
+
+A refusal ends with the command to run: the same upgrade with an `--engine` source. A path or registry engine is not
+moved, only reported (`engine_pin_stale`). `pin.target` and `pin.edits` of the JSON document show the move.
+
 ### The root `[patch.crates-io]` table
 
 Cargo applies `[patch]` only from the root manifest of a build, so the engine's own patch table never reaches a game.
-Every `regia new` template's root `Cargo.toml` therefore carries the engine's copies of `naga` and `wgpu-hal`
+Every `regia new` template's root `Cargo.toml` therefore carries the engine's patched copies of `egui`, `egui-wgpu`,
+`naga`, `wgpu-hal` and `winit`
 (`regia_cli::distribution::ENGINE_PATCHES`, ADR-12561):
 
 ```toml
 [patch.crates-io]
+egui = { path = "/abs/regia-engine-0.8.1/vendor/egui" }
+egui-wgpu = { path = "/abs/regia-engine-0.8.1/vendor/egui-wgpu" }
 naga = { path = "/abs/regia-engine-0.8.1/vendor/naga" }
 wgpu-hal = { path = "/abs/regia-engine-0.8.1/vendor/wgpu-hal" }
+winit = { path = "/abs/regia-engine-0.8.1/vendor/winit" }
 ```
 
 `--engine-source` rewrites those lines with the engine dependencies: a `path:` engine gives `<engine>/vendor/<crate>`
 (relative to the manifest, as above), a `git:` engine gives the same `git = "…", tag = "…"` as the dependencies (Cargo
 finds the crate by name in the repository), and a `registry:` engine, or a `path:` engine without that `vendor/`
-directory, removes the line. Only `naga` and `wgpu-hal` lines whose path ends in `vendor/<crate>`, or that name any
+directory, removes the line. Only lines for those crates whose path ends in `vendor/<crate>`, or that name any
 git source, are touched: a path patch to a copy of your own elsewhere stays, a git patch to a fork does not.
 
-`upgrade-project --write` adds the table, or its missing `naga` and `wgpu-hal` lines, to a game's root `Cargo.toml`
+`upgrade-project --write` adds the table, or its missing lines, to a game's root `Cargo.toml`
 that lacks them (ADR-14451). The source is `--engine` when given, else the project's own engine dependencies: a path
 engine gets `path = "<engine>/vendor/<crate>"` (relative to the project, and only for a `vendor/` copy that exists),
-a git engine gets `git = "…"` with the same `tag`, `branch` or `rev` as the dependencies, and a registry engine gets
-nothing and the warning `engine_patch_registry`. Engine dependencies that name more than one source add nothing. A
+a git engine gets `git = "…"` with the tag of this engine (another tag may lack some of the copies, and a line for a
+crate the tag lacks fails every cargo command), and a registry engine gets nothing and the warning `engine_patch_registry`. Engine dependencies that name more than one source add nothing. A
 crate the table already patches, from any source (a fork) or under another name (`package = "naga"`), keeps its line. The plan entry is `engine_patch_table`.
 
 Without the table a native build of the game stops in `regia_render`'s build script (ADR-14772): the vendored
@@ -111,8 +146,8 @@ It runs `regia new` (`--template`, `blank` by default) into a scratch directory 
 
 | Step | Passes when |
 |---|---|
-| `generate` | `regia new` succeeds. A probe binary is added to the game crate (`src/bin/regia_vendored_probe.rs`) whose constant assertion compiles only when `vendored_wgpu_hal()` is true. |
-| `check` | `cargo check -p <game>` succeeds in its own target directory (`cargo xwin check` for a `*-windows-msvc` `--target`). A build on upstream wgpu-hal fails here, also on cross targets, and the line says `vendored_wgpu_hal_missing`. |
+| `generate` | `regia new` succeeds. A probe binary is added to the game crate (`src/bin/regia_vendored_probe.rs`) whose constant assertion compiles only when `vendored_wgpu_hal()` and `vendored_naga()` are true. |
+| `check` | `cargo check -p <game>` succeeds in its own target directory (`cargo xwin check` for a `*-windows-msvc` `--target`). A build on upstream wgpu-hal or naga fails here, also on cross targets, and the line says `vendored_wgpu_hal_missing` or `vendored_naga_missing`. |
 | `doctor` | `regia doctor --platform project --json` lists no failed check. |
 | `upgrade` | On a copy without the root `[patch.crates-io]` and without the `.cargo/config.toml` `[env]` table, `regia upgrade-project --write` puts both back and `check` passes again. |
 
@@ -182,15 +217,16 @@ an existing destination.
 Every document has `schema`, `kind`, `ok` and `problems` (`[{ code, severity, message }]`, severity `error` or
 `warning`).
 
-- `regia_engine_info`: `engine { version, line, oldest_upgradable_line, release_lines, release }` (`release` is the
+- `regia_engine_info`: `engine { version, snapshot_tag, line, oldest_upgradable_line, release_lines, release }` (`snapshot_tag` is
+  the tag this `regia` was released with, `null` in a build from source; `release` is the
   manifest's `{ version, commit }` when this `regia` was built from a release), `project` (`null` outside a project,
   else `{ dir, engine, pin }`; `engine` is `null` for a quick project without `Regia.toml`).
   `project.engine`: `{ requirement, line, status, lines_crossed, release_notes }`. `project.pin`: `{ sources, sites:
   [{ file, line, crate, source }] }`.
 - `regia_engine_package`: `dir`, `version`, `commit`, `files`, `bytes`, `crates`.
 - `regia_engine_verify`: `dir`, `version`, `commit`, `checked`.
-- `regia_upgrade_project`: `write`, `engine { version, line }`, `project` (as in info), `pin` (as in info plus
-  `target`, the `--engine` source, `edits: [{ file, changed_lines }]` and, for a `path:` source, `lock_drift`: the
+- `regia_upgrade_project`: `write`, `engine { version, snapshot_tag, line }`, `project` (as in info), `pin` (as in info plus
+  `target`, the `--engine` source or the release the lines move to, `edits: [{ file, changed_lines }]` and, for a `path:` source, `lock_drift`: the
   count of drifted packages, `null` without a project or engine lock), `stamp` (the line `--write` writes, or
   `null`), `files: [{ path, format, found, current, status }]` (`migrate`, `current`, `newer`), `renames`,
   `build_scripts: [{ path, manifest, status }]`: each game executable crate (`launcher`, `client`, the net game's `server` (ADR-5617) or the quick crate)
@@ -220,12 +256,14 @@ Lowercase ASCII, digits and `_`; stable.
 | `engine_requirement_invalid` | error | `[project] engine` is not `N.N`, `N.N.N` or `N` (or not a string). |
 | `manifest_missing`, `manifest_invalid` | error | No readable `Regia.toml` where one was needed. |
 | `engine_source_invalid` | error | `--engine` / `--engine-source` is not one of the forms above. |
-| `engine_source_version_mismatch` | error | The `--engine` path, registry version or git tag names another engine than this `regia`. |
+| `engine_source_version_mismatch` | error | The `--engine` path, registry version or git tag names another engine than this `regia`. A date tag (`YYYY.MM.DD`, `YYYY.MM.DD.N`) must be the date tag this `regia` was released under. |
 | `engine_source_missing` | error | The `--engine` path holds no engine (copy the release there first). |
-| `engine_tag_unverified` | warning | The git tag names no engine version; it cannot be fetched to check. A tag that names another version is `engine_source_version_mismatch`. |
+| `engine_tag_unverified` | warning | The git tag names no engine version, or it is a date tag and this `regia` was built without one (`REGIA_SNAPSHOT_TAG`); it cannot be fetched to check. A tag that names another version is `engine_source_version_mismatch`. |
+| `engine_tag_invalid` | error (warning for a tag already in the project) | The git tag starts like a date and is not a valid date tag: `2026.13.40`, `2026.1.2`, `v2026.12.24`. |
 | `engine_crate_missing` | error | A path source lacks `crates/<crate>` for a pinned dependency. |
-| `engine_dep_layout` | error (warning without `--engine`) | An engine dependency is a `[dependencies.x]` table, a dotted key or spans lines; the message names `file:line`. |
-| `engine_pin_stale` | warning | The pinned source names another engine version than this `regia`. |
+| `engine_pin_unmovable` | error | Without `--engine`: the project pins the engine by git and the lines cannot move to this release ([Upgrading without `--engine`](#upgrading-without---engine)). |
+| `engine_dep_layout` | error (warning without `--engine`, unless the engine comes from git) | An engine dependency is a `[dependencies.x]` table, a dotted key or spans lines; the message names `file:line`. |
+| `engine_pin_stale` | warning | The pinned source names another engine version than this `regia`, or an older date tag than the one this `regia` was released under. |
 | `engine_pin_empty` | warning | `--engine` was given, but the project has no engine dependency. |
 | `engine_lock_differs` | warning | The project's `Cargo.lock` locks third-party packages to versions the `--engine` path's lock does not have. |
 | `engine_sources_mixed` | warning | Engine crates come from more than one source. |
@@ -236,6 +274,8 @@ Lowercase ASCII, digits and `_`; stable.
 | `engine_root_invalid` | error | `--engine` for `package` has no `[workspace.package] version`. |
 | `release_dirty` | error | The checkout has uncommitted changes to tracked files. |
 | `release_exists` | error | The release directory already exists. |
+| `release_lock_stale` | error | `package`: the engine's `Cargo.lock` does not match its manifests, so the first build of the release would change it. Run `cargo update --workspace`, commit the lock and package again. |
+| `cargo_failed` | error | `package`: `cargo metadata --locked` could not check the lock; the message is cargo's. |
 | `release_manifest_missing`, `release_manifest_invalid` | error | No `regia-engine.release.ron`, or it is not a regular file, or it lists a path that is absolute or leaves the release. One that is there but cannot be read (permissions) is `io_error`. |
 | `release_format_newer` | error | The manifest's `format_version` is newer than this `regia` reads. |
 | `release_file_missing`, `release_file_changed` | error | A listed file is gone, or its size or BLAKE3 differs. |

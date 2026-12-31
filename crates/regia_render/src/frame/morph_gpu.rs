@@ -287,6 +287,11 @@ impl MorphState {
         self.content_key
     }
 
+    /// True if `object_key` draws a deformed copy of its mesh.
+    pub(super) fn deforms(&self, object_key: u64) -> bool {
+        self.instances.contains_key(&object_key)
+    }
+
     /// Cull-bound growth of `object_key`'s deformed copy, metres.
     pub fn inflate(&self, object_key: u64) -> f32 {
         self.instances.get(&object_key).map_or(0.0, |i| i.inflate)

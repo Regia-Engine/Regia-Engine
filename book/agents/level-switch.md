@@ -96,4 +96,4 @@ Errors:
 - `cargo test -p regia_core --lib load_switch`: cancel mid-load, a load skipped before its turn, a
   load that ignores its token, twenty switches, failures and panics, unload and retire.
 - `cargo test -p regia_framework --lib level_switch` and
-  `cargo test -p regia_agent --lib switch_opens_cancels_and_reports`.
+  `cargo test -p regia_agent_world --lib switch_opens_cancels_and_reports`.

@@ -41,6 +41,10 @@ Just before it exits, the editor prints the exit line:
 `cause` is `agent.shutdown`, `quit.request`, `signal`, `exit_after_frames` or `parent_exit`. The exit status is 0,
 or 1 when a document with edits could not be saved (`failed` says which and why).
 
+With `--render-job FILE [--level LEVEL]` the editor renders one job and exits by itself: `cause` is `render_job`, the
+exit line has a `render` block, the host saves nothing, and the exit codes are those of the
+[path-shot host](path-shot-host.md).
+
 A `--project` that does not open (it needs an upgrade, needs a newer engine, or is refused) ends the editor before
 the ready line with exit status 2 and `regia-editor: --project did not open: <code>: …` on stderr, where `<code>` is
 one of the upgrade error codes in [editor-autosave.md](editor-autosave.md) (`upgrade_required` when the project only

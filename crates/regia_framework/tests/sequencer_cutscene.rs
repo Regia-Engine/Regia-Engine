@@ -1021,3 +1021,31 @@ fn a_skip_button_held_from_before_the_cutscene_does_not_skip_it() {
     assert!(state.skipped, "a fresh press skips");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The lock releases the toggles of the players it locks, and nobody else's.
+#[test]
+fn a_cutscene_keeps_the_toggles_of_players_it_does_not_lock() {
+    let root = project();
+    let mut rig = rig(&root);
+    let world = rig.app.world_mut();
+    world.resource_mut::<InputContexts>().push(1, "Gameplay");
+    world.resource_mut::<InputAssists>().set(
+        "Jump",
+        ActionAssist {
+            mode: PressMode::Toggle,
+            ..Default::default()
+        },
+    );
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        key(&mut rig.app, "Space", state);
+        rig.app.update();
+    }
+    let latched =
+        |app: &App, player: u8| app.world().resource::<Actions>().player(player).states["Jump"].toggled_on();
+    assert!(latched(&rig.app, 0) && latched(&rig.app, 1), "both latched on");
+    start_cutscene(rig.app.world_mut(), rig.player, CutsceneSettings::default()).expect("start");
+    rig.app.update();
+    assert!(!latched(&rig.app, 0), "the locked player lets go");
+    assert!(latched(&rig.app, 1), "the other player keeps its toggle");
+    let _ = std::fs::remove_dir_all(root);
+}

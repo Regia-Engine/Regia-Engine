@@ -236,7 +236,7 @@ impl SkipBinding {
     #[must_use]
     pub fn check(root: &Path) -> Self {
         let path = root.join("config/input.ron");
-        let text = match std::fs::read_to_string(&path) {
+        let text = match regia_agent::confined_fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::Default,
             Err(_) => return Self::Unreadable,
@@ -371,7 +371,7 @@ impl BootListModel {
         }
         let path = regia_core::brand::project_manifest(root)
             .ok_or_else(|| err("no_manifest", "the project has no Regia.toml"))?;
-        let text = std::fs::read_to_string(&path)
+        let text = regia_agent::confined_fs::read_to_string(&path)
             .map_err(|e| err("io_failed", format!("{}: {e}", path.display())))?;
         let mut doc: toml::Table =
             toml::from_str(&text).map_err(|e| err("manifest_invalid", format!("{}: {e}", path.display())))?;
@@ -742,7 +742,7 @@ impl VideoPanel {
         }
     }
 
-    fn texture_for(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    pub(crate) fn texture_for(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
         let _span = tracing::debug_span!("video_panel_frame").entered();
         let count = self.state.core().stats().frames_presented;
         if let Some((generation, seen, handle)) = &self.texture
@@ -801,7 +801,7 @@ impl VideoPanel {
 }
 
 /// Sessions elsewhere in the world: `(open players, players holding a decoder)`.
-fn others(world: &mut World) -> (usize, usize) {
+pub(crate) fn others(world: &mut World) -> (usize, usize) {
     let mut open = 0;
     let mut decoding = 0;
     let mut query = world.query::<&VideoPlayerState>();
@@ -817,7 +817,8 @@ fn others(world: &mut World) -> (usize, usize) {
     (open, decoding)
 }
 
-fn settings_of(world: &World) -> MediaSettings {
+/// The world's media settings, or the defaults.
+pub(crate) fn settings_of(world: &World) -> MediaSettings {
     world.get_resource::<MediaSettings>().cloned().unwrap_or_default()
 }
 
@@ -867,7 +868,7 @@ pub fn video_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut open: Option<String> = None;
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.path_input)
+            crate::controls::floor_singleline(ui, &mut panel.path_input)
                 .hint_text(tr!("ed-video-panel-movies-intro-webm", "movies/intro.webm")),
         );
         if ui.button(tr!("ed-video-panel-open", "Open")).clicked() {
@@ -1038,11 +1039,16 @@ fn boot_ui(ui: &mut egui::Ui, panel: &mut VideoPanel, root: Option<&Path>) {
                 ui.label(format!("{}.", i + 1));
                 ui.label(movie);
                 if let Some(code) = checks.get(i).and_then(|c| c.problem.as_ref()) {
+                    let kib_status_color_1 =
+                        crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                     ui.colored_label(
-                        crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                        tr!(
-                            "ed-video-panel-does-not-pass-the-check",
-                            "Does not pass the check"
+                        kib_status_color_1,
+                        crate::controls::status_line(
+                            crate::theme::Tone::Error,
+                            tr!(
+                                "ed-video-panel-does-not-pass-the-check",
+                                "Does not pass the check"
+                            ),
                         ),
                     )
                     .on_hover_text(tr!(
@@ -1066,7 +1072,13 @@ fn boot_ui(ui: &mut egui::Ui, panel: &mut VideoPanel, root: Option<&Path>) {
                 {
                     action = Some((i, i + 1));
                 }
-                if ui.small_button(tr!("ed-video-panel-remove", "Remove")).clicked() {
+                if ui
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-video-panel-remove", "Remove"),
+                    ))
+                    .clicked()
+                {
                     remove = Some(i);
                 }
             });
@@ -1083,17 +1095,21 @@ fn boot_ui(ui: &mut egui::Ui, panel: &mut VideoPanel, root: Option<&Path>) {
             if skip.ok() {
                 ui.weak(text);
             } else {
+                let kib_status_color_2 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                    text,
+                    kib_status_color_2,
+                    crate::controls::status_line(crate::theme::Tone::Error, text),
                 );
             }
         }
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut panel.boot_input).hint_text(tr!(
-                "ed-video-panel-movies-studio-video-ron",
-                "movies/studio.video.ron"
-            )));
+            ui.add(
+                crate::controls::floor_singleline(ui, &mut panel.boot_input).hint_text(tr!(
+                    "ed-video-panel-movies-studio-video-ron",
+                    "movies/studio.video.ron"
+                )),
+            );
             if ui.button(tr!("ed-video-panel-add", "Add")).clicked() && !panel.boot_input.trim().is_empty() {
                 add = Some(panel.boot_input.trim().to_owned());
             }

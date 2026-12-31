@@ -98,15 +98,17 @@ impl Drawing3d<'_> {
     /// Rotates the drawing about its own centre.
     pub fn rotation(self, rotation: Quat) -> Self {
         self.map(|i| {
-            let (scale, r, t) = i.model.to_scale_rotation_translation();
             // A cylinder mesh stands on its origin; pivot about its mid-height instead.
             let local_centre = match i.shape {
                 Shape3d::Cylinder { .. } => Vec3::new(0.0, 0.5, 0.0),
                 _ => Vec3::ZERO,
             };
-            let centre = t + r * (scale * local_centre);
-            let r = rotation * r;
-            i.model = Mat4::from_scale_rotation_translation(scale, r, centre - r * (scale * local_centre));
+            let centre = i.model.transform_point3(local_centre);
+            // The matrix itself turns: taking it apart into scale and rotation loses a shear.
+            i.model = Mat4::from_translation(centre)
+                * Mat4::from_quat(rotation)
+                * Mat4::from_translation(-centre)
+                * i.model;
         })
     }
 
@@ -243,11 +245,12 @@ impl Draw3d {
         };
         // The unit mesh stands on the origin and winds outward. A negative height would scale
         // Y below zero and flip that winding, so the forward pass would cull the primitive.
-        // Place the same mesh below `base` with a positive Y scale instead.
-        let (y_scale, origin) = if height.is_sign_negative() {
-            (-height, base + Vec3::Y * height)
+        // Place the mesh below `base` with a positive Y scale instead, its ends swapped so that
+        // `radius_bottom` stays on `base`.
+        let (y_scale, origin, top, bottom) = if height.is_sign_negative() {
+            (-height, base + Vec3::Y * height, bottom, top)
         } else {
-            (height, base)
+            (height, base, top, bottom)
         };
         self.begin(
             Shape3d::Cylinder {
@@ -650,6 +653,55 @@ mod tests {
         assert!((base - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5, "{base:?}");
         let cube = items[1].model.transform_point3(Vec3::ZERO);
         assert!((cube - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5, "{cube:?}");
+    }
+
+    #[test]
+    fn rotation_keeps_the_shear_and_mirror_of_an_earlier_transform() {
+        let spin = Quat::from_rotation_z(0.7);
+        let shear = Mat4::from_rotation_z(0.4) * Mat4::from_scale(Vec3::new(3.0, 1.0, 1.0));
+        let mirror = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        for parent in [
+            shear,
+            mirror,
+            Mat4::from_translation(Vec3::new(4.0, 5.0, 6.0)) * shear,
+        ] {
+            let draw = Draw3d::default();
+            for turned in [false, true] {
+                let cube = draw
+                    .cube(Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 1.0))
+                    .rotation(Quat::from_rotation_z(0.3))
+                    .transform(parent);
+                if turned {
+                    cube.rotation(spin);
+                }
+            }
+            let (items, _) = draw.drain();
+            let centre = items[0].model.transform_point3(Vec3::ZERO);
+            for corner in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::splat(-0.5)] {
+                let before = items[0].model.transform_point3(corner);
+                let after = items[1].model.transform_point3(corner);
+                let expected = centre + spin * (before - centre);
+                assert!((after - expected).length() < 1e-4, "{after} is not {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_negative_height_keeps_each_radius_at_its_end() {
+        let draw = Draw3d::default();
+        let base = Vec3::new(1.0, 2.0, 3.0);
+        draw.cylinder(base, 0.5, 1.0, -2.0);
+        draw.cone(base, 1.0, -2.0);
+        let (items, _) = draw.drain();
+        for (item, far) in items.iter().zip([0.5, 0.0]) {
+            let Shape3d::Cylinder { top, bottom, .. } = item.shape else {
+                panic!("expected a cylinder, got {:?}", item.shape);
+            };
+            // The mesh stands on its origin, which is the far (lower) end here.
+            let origin = item.model.transform_point3(Vec3::ZERO);
+            assert!((origin - (base - Vec3::Y * 2.0)).length() < 1e-5, "{origin}");
+            assert_eq!((bottom, top), (far, 1.0), "the wide end stays on the base");
+        }
     }
 
     #[test]

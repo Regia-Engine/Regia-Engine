@@ -92,6 +92,22 @@ pub fn steps_for_height(height: u32) -> u32 {
     (scaled as u32).clamp(MIN_STEPS, STEPS)
 }
 
+/// Resolution of the contact-shadow pass for a `width × height` depth target (ADR-16465).
+///
+/// Integrated / unified-memory GPUs run contact shadows at half resolution on HD+ targets
+/// (`1280 × 720` and larger), where [`steps_for_height`] halves the march length to cover the
+/// same screen fraction at one-eighth the work; discrete GPUs, software adapters, and smaller
+/// targets keep full resolution.
+#[must_use]
+pub(crate) fn contact_shadow_size(width: u32, height: u32, integrated_gpu: bool) -> (u32, u32) {
+    let (w, h) = (width.max(1), height.max(1));
+    if integrated_gpu && w >= 1280 && h >= 720 {
+        (w.div_ceil(2).max(1), h.div_ceil(2).max(1))
+    } else {
+        (w, h)
+    }
+}
+
 /// The light point is clamped to this many screen spans (width + height) from the
 /// viewport centre: rays stay within a fraction of a degree of the true direction and the
 /// line arithmetic stays in range when the sun is almost parallel to the view plane.
@@ -389,6 +405,24 @@ pub(crate) struct ContactShadowPass {
 }
 
 impl ContactShadowPass {
+    /// Moves `other`'s march pipeline, with its layout and parameter buffer, into a pass that has
+    /// none yet (`FrameRenderer::adopt_warm_pipelines`). The target and the chunk list stay where
+    /// they are, and the parameter mirrors start empty, so the next dispatch of either pass writes
+    /// its buffer.
+    pub(crate) fn adopt_pipelines(&mut self, other: &mut Self) -> bool {
+        if self.pipeline.is_some() || other.pipeline.is_none() {
+            return false;
+        }
+        self.pipeline = other.pipeline.take();
+        self.bgl = other.bgl.take();
+        self.params = other.params.take();
+        // Both mirrors describe a buffer their pass no longer has.
+        self.param_bytes.clear();
+        other.param_bytes.clear();
+        self.bg_cache.clear();
+        true
+    }
+
     /// Ensures the pipeline and the `width × height` target exist and returns the view the
     /// forward pass samples. [`Self::dispatch`] writes it.
     pub(crate) fn prepare(
@@ -777,6 +811,16 @@ mod tests {
         // times four.
         assert_eq!(steps_for_height(90), MIN_STEPS);
         assert_eq!(steps_for_height(0), MIN_STEPS);
+    }
+
+    #[test]
+    fn contact_shadow_size_halves_hd_targets_on_integrated_gpus() {
+        assert_eq!(contact_shadow_size(2560, 1440, false), (2560, 1440));
+        assert_eq!(contact_shadow_size(2560, 1440, true), (1280, 720));
+        assert_eq!(contact_shadow_size(1280, 720, true), (640, 360));
+        // Small test/golden targets stay full resolution on every adapter.
+        assert_eq!(contact_shadow_size(640, 360, true), (640, 360));
+        assert_eq!(contact_shadow_size(160, 90, true), (160, 90));
     }
 
     /// The shader's fade weight of a hit at step `i` of a `steps`-step march (`cs_main`).

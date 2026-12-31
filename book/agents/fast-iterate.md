@@ -2,8 +2,8 @@
 
 Fast iterate (P-300 part 1, ADR-10223) is the one-keypress loop for content on a launched game: cook
 what changed, send only the cooked files whose content changed, and let the game swap them in. It
-works for a standalone launch and for an Android launch (**Launch on device**), where it is meant to
-be used: the APK is installed once, and every later material, texture or mesh change reaches the
+works for a standalone launch and for an Android or iOS launch (**Launch on device**), where it is
+meant to be used: the app is installed once, and every later material, texture or mesh change reaches the
 device without packaging or installing again.
 
 - **Keyboard:** **Ctrl+Alt+U** (palette command `launch.fast_iterate_push`, "Fast iterate: push
@@ -16,8 +16,8 @@ transfer 190, reload 4)`.
 
 ## What one push does
 
-1. **Cook.** The project is cooked for the launch's platform: `android` for a device launch, the
-   host's for a standalone launch. The cook is incremental, so only sources that changed since the
+1. **Cook.** The project is cooked for the launch's platform: `android` or `ios` for a device
+   launch, the host's for a standalone launch. The cook is incremental, so only sources that changed since the
    last cook are cooked again (the same cooker the launch's asset pusher uses,
    `Launcher::push_cooker`).
 2. **Hash.** The platform's cooked cache (`<id>.fckd` files) is listed. A file whose size and
@@ -27,8 +27,9 @@ transfer 190, reload 4)`.
    game does not have it. A recook that wrote the same bytes is not sent. A deleted cooked file is not
    sent either: the game keeps its copy until it restarts.
 4. **Send and reload.** Each changed file goes over the game's agent connection as `assets.push
-   { asset, data }` (`book/agents/asset-push.md`). A device game is reached through the launch's adb
-   forward (`book/agents/editor-launch.md`, "Device transport"). The game writes the file into its
+   { asset, data }` (`book/agents/asset-push.md`). An Android game is reached through the launch's adb
+   forward (`book/agents/editor-launch.md`, "Device transport"), an iOS game over the Mac's loopback
+   (Simulator) or the LAN (device). The game writes the file into its
    cooked cache, serves the id from there over its packaged content, and hot-reloads the asset before
    it answers: handles stay valid, GPU copies rebuild, and the next frame shows the change.
 
@@ -81,7 +82,7 @@ pushes ran in this session, the launch whose game is tracked, the baseline state
 |---|---|
 | `fast_iterate_no_project` | No project is open. |
 | `fast_iterate_no_launch` | No launch is running. Start one with `editor.launch`. |
-| `fast_iterate_no_transport` | The running Android launch has no agent transport (its adb forward did not open). Launch a dev build again. |
+| `fast_iterate_no_transport` | The running launch has no agent transport: the adb forward did not open (Android), or the app has not said where it listens (iOS). Wait until `editor.launch_status` shows `agent`, or launch a dev build again. |
 | `fast_iterate_busy` | A push is already running. |
 | `fast_iterate_spawn_failed` | The worker thread could not start. |
 

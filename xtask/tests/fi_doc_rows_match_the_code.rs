@@ -24,8 +24,8 @@
 //! * **Voxel** (catalog rows FI-30, SP-05). Spec 122's status is the park-or-signature note
 //!   (O-VOXEL, ADR-10625 point 4), now resolved by the signature that § 18 records. The note
 //!   names the voxel-named code that is not the core (the cooked far proxy, the HLOD volumes) and
-//!   says that only V-01, `crates/regia_voxel_core`, is built. The crate may exist only while
-//!   § 18 records a signature, no frozen `voxel-field` format may appear before V-02 registers it,
+//!   says that only V-01 and V-02, `crates/regia_voxel_core`, are built. The crate may exist only
+//!   while § 18 records a signature, `voxel-field` is a frozen format and no longer a proposed one,
 //!   and the volume-mesh page documents the dual-contouring mesher and says the rest of spec 122
 //!   is not built.
 //!
@@ -728,12 +728,12 @@ const VOXEL_CORE: &str = "crates/regia_voxel_core";
 
 /// What is wrong with the voxel status note: it resolves the park-or-signature item by the
 /// signature § 18 records, it names the voxel-named code that is not the core, the core crate
-/// exists only with that signature, and no frozen `voxel-field` format appears.
+/// exists only with that signature, and `voxel-field` is a frozen format, not a proposed one.
 fn voxel_problems(root: &Path) -> Vec<String> {
     let spec = read(root, VOXEL_SPEC);
     let status = status_block(&spec);
     let mut problems = Vec::new();
-    for said in ["Status: proposed", "V-01 is built", "is not."] {
+    for said in ["Status: proposed", "V-01 and V-02 are built", "are not."] {
         if !status.contains(said) {
             problems.push(format!("{VOXEL_SPEC}: the status no longer says {said:?}"));
         }
@@ -774,21 +774,21 @@ fn voxel_problems(root: &Path) -> Vec<String> {
     }
     if !core_built {
         problems.push(format!(
-            "{VOXEL_SPEC}: the status says V-01 is built, but {VOXEL_CORE} is not a crate in the tree"
+            "{VOXEL_SPEC}: the status says V-01 and V-02 are built, but {VOXEL_CORE} is not a crate in the tree"
         ));
     }
     if !status.contains(&format!("`{VOXEL_CORE}`")) {
         problems.push(format!("{VOXEL_SPEC}: the status does not name `{VOXEL_CORE}`"));
     }
     let hashes = read(root, FORMAT_HASHES);
-    if hashes.contains("\"voxel-field\"") {
+    if !hashes.contains("\"voxel-field\"") {
         problems.push(format!(
-            "{FORMAT_HASHES} holds a `voxel-field` row: the format is frozen"
+            "{FORMAT_HASHES} holds no `voxel-field` row: the built format is not frozen"
         ));
     }
     let register = read(root, "docs/formats/proposed-formats.ron");
-    if !register.contains("name: \"voxel-field\"") {
-        problems.push("docs/formats/proposed-formats.ron no longer lists `voxel-field`".to_owned());
+    if register.contains("name: \"voxel-field\"") {
+        problems.push("docs/formats/proposed-formats.ron still lists the built `voxel-field`".to_owned());
     }
     // The volume-mesh page documents the dual-contouring mesher, which is built, and says only
     // the core crate of spec 122 is; voxel terrain stays partial on that page until the rest exists.
@@ -810,9 +810,9 @@ fn voxel_problems(root: &Path) -> Vec<String> {
     let spec = read(root, ASSETS_SPEC);
     let row = one_line(&spec, ASSETS_SPEC, "`voxel-field`: `<map>.voxfield`")
         .unwrap_or_else(|problem| panic!("{problem}"));
-    if !last_cell(row).contains("proposed") {
+    if !last_cell(row).starts_with("live") {
         problems.push(format!(
-            "{ASSETS_SPEC}: the `voxel-field` row no longer says proposed: {:?}",
+            "{ASSETS_SPEC}: the `voxel-field` row does not say live: {:?}",
             last_cell(row)
         ));
     }

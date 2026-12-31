@@ -34,6 +34,10 @@ Set `DLSS_SDK` at build time and `REGIA_DLSS_PATH` at run time to the matching
 release runtime directory. `VULKAN_SDK` is needed when system Vulkan headers are
 absent. The SDK and generated bindings stay outside the repository.
 
+The build checks the vendor library it links against its pinned SHA-256 in
+`crates/regia_pins/pins/native-pins.sha256` (`dlss/<SDK version>/lib/<platform>/<file>`). A library that differs fails
+the build. An SDK version with no pinned digest builds with a warning that names the missing entry.
+
 ```sh
 cargo test -p regia_dlss --features sdk --test gpu_smoke --no-run
 # Run through the assigned GPU/card wrapper, with REGIA_DLSS_SMOKE=1:

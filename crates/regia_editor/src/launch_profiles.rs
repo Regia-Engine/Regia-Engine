@@ -9,7 +9,9 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use crate::viewport_agent::Handler;
-pub use regia_asset_pipeline::launch_profiles::{FILE, FORMAT_VERSION, LaunchProfile, LaunchProfiles};
+pub use regia_asset_pipeline::launch_profiles::{
+    FILE, FORMAT_VERSION, LaunchEnv, LaunchProfile, LaunchProfiles,
+};
 
 /// Launch Profiles dialog and the launch bar's selected profile.
 #[derive(Resource, Default)]
@@ -169,7 +171,8 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
 fn text(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.horizontal(|ui| {
         let name = ui.label(label);
-        ui.text_edit_singleline(value).labelled_by(name.id);
+        ui.add(crate::controls::floor_text_line(ui, value))
+            .labelled_by(name.id);
     });
 }
 
@@ -214,6 +217,21 @@ fn controls(ui: &mut egui::Ui, panel: &mut ProfilesPanel) -> (egui::Response, bo
                 &mut draft.target,
                 "android".into(),
                 tr!("ed-launch-profiles-android-device", "Android device"),
+            );
+            ui.selectable_value(
+                &mut draft.target,
+                "external".into(),
+                tr!("ed-launch-profiles-external", "External program"),
+            );
+            ui.selectable_value(
+                &mut draft.target,
+                "ios-simulator".into(),
+                tr!("ed-launch-profiles-ios-simulator", "iOS Simulator"),
+            );
+            ui.selectable_value(
+                &mut draft.target,
+                "ios-device".into(),
+                tr!("ed-launch-profiles-ios-device", "iOS device"),
             );
         });
     text(ui, "Build profile", &mut draft.build_profile);
@@ -267,6 +285,51 @@ fn controls(ui: &mut egui::Ui, panel: &mut ProfilesPanel) -> (egui::Response, bo
         ui.weak(
             tr!("ed-launch-profiles-android-dev-apk-reuse", "Dev profiles can turn Package off to reuse an installed --no-content APK with host-served cooked assets. Other build profiles require Package."),
         );
+    }
+    if draft.target == "external" {
+        ui.weak(tr!(
+            "ed-launch-profiles-external-skips-cook",
+            "An external program is not cooked or built. Cook and Package are stored and ignored."
+        ));
+        optional_text(ui, "Program", &mut draft.program);
+        optional_text(
+            ui,
+            "Working directory (blank: project)",
+            &mut draft.working_directory,
+        );
+        ui.label(tr!(
+            "ed-launch-profiles-environment",
+            "Environment (name and value; REGIA_AGENT_DIR is set by the launch)"
+        ));
+        let mut drop_env = None;
+        for (index, pair) in draft.environment.iter_mut().enumerate() {
+            ui.push_id(("env", index), |ui| {
+                ui.horizontal(|ui| {
+                    text(ui, "Name", &mut pair.key);
+                    text(ui, "Value", &mut pair.value);
+                    if crate::agent_parity::action_button(ui, &crate::agent_parity::LAUNCH_PROFILE_REMOVE_ARG)
+                        .clicked()
+                    {
+                        drop_env = Some(index);
+                    }
+                });
+            });
+        }
+        if let Some(index) = drop_env
+            && fresh
+        {
+            draft_action = true;
+            draft.environment.remove(index);
+        }
+        if crate::agent_parity::action_button(ui, &crate::agent_parity::LAUNCH_PROFILE_ADD_ARG).clicked()
+            && fresh
+        {
+            draft_action = true;
+            draft.environment.push(LaunchEnv {
+                key: String::new(),
+                value: String::new(),
+            });
+        }
     }
     let save = crate::agent_parity::action_button(ui, &crate::agent_parity::LAUNCH_PROFILE_SAVE);
     let delete = crate::agent_parity::action_enabled(
@@ -422,7 +485,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.launch_profiles",
             tool: "launch_profiles",
-            description: "List, save or delete named project launch profiles in config/launch_profiles.ron v1. Save replaces the exact name atomically. Errors: launch_profiles_no_project, launch_profiles_invalid, launch_profiles_io, launch_profile_not_found, launch_profiles_bad_op.",
+            description: "List, save or delete named project launch profiles in config/launch_profiles.ron v2. A v1 file loads with the external-program fields empty and is written back as v2. Save replaces the exact name atomically. target external needs program (a path, not shell text), and may set working_directory and environment. Errors: launch_profiles_no_project, launch_profiles_invalid, launch_profiles_io, launch_profile_not_found, launch_profiles_bad_op.",
             params: &[
                 ParamSchema {
                     name: "op",
@@ -434,7 +497,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "profile",
                     kind: "object",
                     required: false,
-                    description: "For save: name, target, build_profile, cook, package, device, start_level, extra_arguments.",
+                    description: "For save: name, target (standalone, android, external, ios-simulator or ios-device; iOS needs package true), build_profile, cook, package, device, start_level, extra_arguments, program, working_directory, environment (key and value).",
                 },
                 ParamSchema {
                     name: "name",
@@ -464,7 +527,7 @@ mod tests {
     #[test]
     fn launch_profiles_save_is_keyboard_operable() {
         use crate::canvas_keys::test_input::{frame, key, tab_to};
-        for target in ["standalone", "android"] {
+        for target in ["standalone", "android", "ios-simulator", "ios-device"] {
             for scale in [1.0, 1.5] {
                 let ctx = egui::Context::default();
                 ctx.set_zoom_factor(scale);
@@ -504,8 +567,8 @@ mod tests {
             open: true,
             ..ProfilesPanel::default()
         });
-        // Stands in for a viewport overlay toolbar (`viewport_overlays`: a Foreground area) that
-        // covers the whole screen and existed before the dialog opened.
+        // A Foreground area that covers the whole screen and existed before the dialog opened: a
+        // stricter stand-in for a viewport overlay toolbar, which draws below every window.
         let overlay = egui::Id::new("test-viewport-overlay");
         let size = [1000.0, 800.0];
         for _ in 0..3 {

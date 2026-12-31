@@ -581,10 +581,24 @@ type Candidate = (u64, u32, usize);
 /// One channel's carry-over queue (sim state) plus its last report.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct ChannelQueue {
-    /// Waiting units, ascending entity id, one entry per id.
+    /// Waiting units, ascending entity id, one entry per id. Searched by id, so a save that breaks
+    /// the order is refused.
+    #[serde(deserialize_with = "ascending_queue")]
     pub(super) pending: Vec<QueuedUnit>,
     #[serde(skip)]
     pub(super) last: Option<CadenceReport>,
+}
+
+/// Reads [`ChannelQueue::pending`], refusing entity ids that do not ascend.
+fn ascending_queue<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<QueuedUnit>, D::Error> {
+    let pending = Vec::<QueuedUnit>::deserialize(deserializer)?;
+    if pending.windows(2).all(|pair| pair[0].entity < pair[1].entity) {
+        Ok(pending)
+    } else {
+        Err(serde::de::Error::custom(
+            "queued units are not in ascending entity id order",
+        ))
+    }
 }
 
 /// Reused buffers for [`due_into`].
@@ -727,4 +741,32 @@ pub(super) fn due_into<U: super::AiAgent>(
     report.carried = queue.pending.len() as u32;
     queue.last = Some(report);
     Ok(report)
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    /// The queue is searched by entity id: a save that lists it out of order, or an id twice, is
+    /// refused, because a unit the search misses would lose its place.
+    #[test]
+    fn a_saved_queue_out_of_order_is_refused() {
+        let queue = |ids: &[u32]| ChannelQueue {
+            pending: ids
+                .iter()
+                .map(|&entity| QueuedUnit { entity, since: 1 })
+                .collect(),
+            last: None,
+        };
+        for (ids, ok) in [
+            (&[][..], true),
+            (&[3, 9], true),
+            (&[9, 3], false),
+            (&[3, 3], false),
+        ] {
+            let saved = serde_json::to_string(&queue(ids)).expect("save");
+            let loaded = serde_json::from_str::<ChannelQueue>(&saved);
+            assert_eq!(loaded.is_ok(), ok, "{ids:?}");
+        }
+    }
 }

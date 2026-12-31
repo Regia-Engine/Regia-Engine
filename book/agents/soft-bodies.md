@@ -25,6 +25,10 @@ body's name as `target`.
 - **A tet body is not inverted:** `inverted_tets` is 0 once it is at rest.
 - **It is deterministic:** `physics.cloth_reset`, `physics.cloth_step N`, compare `digest` across runs.
 
+- **Its shape does not depend on `substeps`:** the height and width at rest on a floor agree within 1.5 % between 8
+  and 16 substeps for every model. `stiffness` of a `shape_match` body applies per substep, so more substeps make a
+  loose body react stiffer while it moves, not at rest.
+
 ## Errors
 
 Building a soft body in game code can fail with `soft_not_closed`, `soft_inverted_rest`, `soft_bad_cluster` or

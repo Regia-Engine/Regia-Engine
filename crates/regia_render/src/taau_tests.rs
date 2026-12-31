@@ -217,7 +217,7 @@ impl Rig {
                 vp,
                 vp,
                 view_proj(prev_cam_x),
-                &[],
+                Vec::new(),
                 &[],
                 &[],
                 Some(&self.depth_view),
@@ -863,7 +863,7 @@ fn sky_velocity(
         cur.to_cols_array_2d(),
         cur.to_cols_array_2d(),
         prev.to_cols_array_2d(),
-        &[],
+        Vec::new(),
         &[],
         &[],
         Some(depth_view),
@@ -1136,7 +1136,7 @@ fn gpu_resolve_matches_the_cpu_model(render_w: u32, render_h: u32) {
             cur,
             cur,
             prev,
-            &[],
+            Vec::new(),
             &[],
             &[],
             Some(&depth_view),
@@ -1225,17 +1225,14 @@ fn a_steady_velocity_pack_is_not_allocated_again() {
     let Some(mut rig) = Rig::new() else {
         return;
     };
-    let instance = VelocityInstance {
-        model: Mat4::IDENTITY.to_cols_array_2d(),
-        prev_model: Mat4::IDENTITY.to_cols_array_2d(),
-        skin: None,
-        order: 0,
-    };
+    let identity = Mat4::IDENTITY.to_cols_array_2d();
     let d = rig.device.device.clone();
     let record = |rig: &mut Rig| {
         rig.belt.begin_frame();
         let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let vp = view_proj(0.0);
+        let mut objects = rig.taau.take_velocity_objects();
+        objects.push(VelocityObject::new(identity, identity, None, 0));
         rig.taau
             .record_velocity(
                 &d,
@@ -1246,7 +1243,7 @@ fn a_steady_velocity_pack_is_not_allocated_again() {
                 vp,
                 vp,
                 vp,
-                &[instance],
+                objects,
                 &[],
                 &[],
                 Some(&rig.depth_view),

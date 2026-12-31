@@ -1,0 +1,11 @@
+(
+    format: "template-descriptor",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "frozen copy of crates/regia_templates/templates/first_person/template.ron at format version 1",
+            exercises: "the current version: aliases, a Game kind, the quoted 3d tag, one gameplay variant, a Pack starter default, an empty constraint list and a Some smoke path",
+        ),
+    ],
+)

@@ -33,7 +33,7 @@ fn make_project(tag: &str) -> (PathBuf, String, String, String) {
     std::fs::create_dir_all(root.join("config")).expect("config dir");
     write_atomic(
         &root.join("Regia.toml"),
-        b"[project]\nname = \"ContentExtras\"\nid = \"com.example.contentextras\"\n",
+        b"[project]\nname = \"ContentExtras\"\nid = \"com.example.contentextras\"\n[agent]\nseat = \"drive\"\n",
     )
     .expect("manifest");
     write_atomic(

@@ -223,7 +223,7 @@ thread_local! {
     /// The stop flag of the job this worker (or its [`join`] helper) runs now
     /// ([`RendererWarm::stop`], ADR-12296); unset between jobs and on every other thread.
     #[allow(clippy::missing_const_for_thread_local)]
-    static JOB_STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    static JOB_STOP: std::cell::RefCell<Option<Arc<JobStop>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether the job running on this thread was stopped by its owner ([`RendererWarm::stop`]).
@@ -231,9 +231,20 @@ fn job_stopped() -> bool {
     JOB_STOP.with(|s| {
         s.borrow()
             .as_ref()
-            .is_some_and(|stop| stop.load(Ordering::Acquire))
+            .is_some_and(|stop| stop.cancel.load(Ordering::Acquire))
     })
 }
+
+/// Whether the maintainers asked for the job running on this thread back
+/// ([`RendererWarm::request_handoff`]) and nothing on it has to finish whole first ([`whole_step`]).
+fn job_handed_off() -> bool {
+    JOB_STOP.with(|s| s.borrow().as_ref().is_some_and(|stop| stop.hand_off_now()))
+}
+
+mod handoff;
+pub(crate) use handoff::begin_whole_step;
+use handoff::{HandoffCounts, JobStop, whole_step};
+pub use handoff::{RendererHandoff, WarmHandoff, WarmHandoffStats};
 
 /// A queue's cancel state, shared with its worker threads and their [`join`] helpers.
 struct Cancel {
@@ -343,19 +354,40 @@ const STOPPED_BY_OWNER: &str = "canceled";
 /// warm job that builds many pipelines itself (a loop over materials, several frame
 /// configurations) should check it between them too.
 ///
+/// Also `true` once the job's owner asked for its renderer back
+/// ([`RendererWarm::request_handoff`]), but never inside a frame the renderer is drawing: that
+/// frame finishes whole.
+///
 /// Always `false` off warm worker threads: on the frame thread, in inline warms
 /// ([`PipelineWarmQueue::run_inline`]) and before shutdown.
 #[must_use]
 pub fn warm_cancelled() -> bool {
+    warm_abandoned() || job_handed_off()
+}
+
+/// The part of [`warm_cancelled`] that gives the renderer up: a shutdown or
+/// [`RendererWarm::stop`]. It stops a warm anywhere, also inside a frame.
+fn warm_abandoned() -> bool {
     WARM_CANCEL.with(|c| c.borrow().as_ref().is_some_and(|cancel| cancel.is_set())) || job_stopped()
 }
 
-/// `Err` once [`warm_cancelled`]: a frame warm stops here, between pipeline compiles. The
-/// renderer is left mid-frame (the warm is being abandoned at exit); the frame's segments
+/// `Err` once [`warm_cancelled`]: a frame warm stops here, between pipeline compiles. On a
+/// shutdown the renderer is left mid-frame (the warm is being abandoned at exit); a hand-off
+/// never stops inside a frame ([`whole_step`]). The frame's segments
 /// already on encode workers are finished or waited for when the early return drops them
 /// (`parallel_finish::Segments`), so no encoder outlives the cancelled job.
 pub(crate) fn warm_checkpoint() -> Result<(), crate::RenderError> {
-    if warm_cancelled() {
+    abandoned_checkpoint()?;
+    if job_handed_off() {
+        return Err(crate::RenderError::Encode(handoff::HANDED_OFF.into()));
+    }
+    Ok(())
+}
+
+/// [`warm_checkpoint`] for a shutdown or [`RendererWarm::stop`] only: a step after which the
+/// warm is complete does not turn a late hand-off into a partial one.
+fn abandoned_checkpoint() -> Result<(), crate::RenderError> {
+    if warm_abandoned() {
         Err(crate::RenderError::Encode(CANCELLED_AT_SHUTDOWN.into()))
     } else {
         Ok(())
@@ -696,7 +728,8 @@ fn join_at<A: Send, B: Send>(
     let manifest = crate::pipeline_manifest::current_scope();
     // A traced frame path (`frame_stats::trace`) keeps the helper's creations too (ADR-10800).
     let traced = crate::frame_stats::tracing();
-    let (ra, (rb, job, creates, created, events)) = std::thread::scope(|s| {
+    let worker_uploads = crate::encode_counters::current_worker_scope();
+    let (ra, (rb, job, creates, created, events, uploads)) = std::thread::scope(|s| {
         let helper = s.spawn(move || {
             let _reservation = reservation;
             let _budget = JoinBudgetScope::enter(b_budget);
@@ -705,6 +738,9 @@ fn join_at<A: Send, B: Send>(
             // The helper's pipelines belong to the same forward set (ADR-7885).
             let _axes = crate::frame_stats::key_axes_scope(axes);
             let _manifest = crate::pipeline_manifest::enter(manifest);
+            let _worker_uploads = worker_uploads
+                .as_ref()
+                .map(crate::encode_counters::WorkerUploadScope::enter);
             WARM_CANCEL.with(|c| *c.borrow_mut() = cancel);
             JOB_STOP.with(|s| *s.borrow_mut() = stop);
             let _others = JoinOthersScope::enter(others);
@@ -714,6 +750,7 @@ fn join_at<A: Send, B: Send>(
             let job0 = JOB_PIPELINES.with(std::cell::Cell::get);
             let creates0 = crate::frame_stats::thread_pipeline_creates();
             let created0 = crate::pipeline_cache::pipelines_created_on_this_thread();
+            let uploads0 = crate::encode_counters::thread_upload_snapshot();
             let rb = b();
             close_site(Instant::now());
             (
@@ -722,6 +759,7 @@ fn join_at<A: Send, B: Send>(
                 crate::frame_stats::thread_pipeline_creates() - creates0,
                 crate::pipeline_cache::pipelines_created_on_this_thread() - created0,
                 crate::frame_stats::take_events(),
+                crate::encode_counters::thread_upload_snapshot().since(uploads0),
             )
         });
         let ra = {
@@ -739,6 +777,7 @@ fn join_at<A: Send, B: Send>(
     crate::frame_stats::adopt_pipeline_creates(creates);
     crate::pipeline_cache::adopt_thread_created(created);
     crate::frame_stats::adopt_events(events);
+    crate::encode_counters::adopt_worker_uploads(uploads);
     (ra, rb)
 }
 
@@ -978,7 +1017,7 @@ impl<P: Send + Sync + 'static> DeferredPipeline<P> {
     /// The pipeline, built now if neither a frame nor the background built it yet (another
     /// thread building it is waited for, never duplicated).
     pub fn get(&self) -> &P {
-        self.0.cell.get_or_init(|| (self.0.build)())
+        crate::frame_stats::init_or_wait(&self.0.cell, self.0.label, || (self.0.build)())
     }
 
     /// The pipeline if it is built, or built now where this thread may wait for a compile
@@ -1297,7 +1336,7 @@ struct Queued {
     job: WarmJob,
     queued_at: Instant,
     /// Set by [`PipelineWarmQueue::stop_running`] once a worker runs the job.
-    stop: Arc<AtomicBool>,
+    stop: Arc<JobStop>,
 }
 
 /// A job a worker is running (for [`PipelineWarmQueue::describe`]).
@@ -1307,7 +1346,7 @@ struct Running {
     label: String,
     since: Instant,
     /// The job's stop flag ([`PipelineWarmQueue::stop_running`]).
-    stop: Arc<AtomicBool>,
+    stop: Arc<JobStop>,
 }
 
 #[derive(Default)]
@@ -1368,6 +1407,8 @@ struct Shared {
     /// ([`warm_cancelled`]), or where panics unwind before its next pipeline compile
     /// ([`cancel_point`]).
     cancel: Arc<Cancel>,
+    /// The hand-offs asked of this queue's jobs and how they ended ([`PipelineWarmQueue::handoffs`]).
+    handoffs: Arc<HandoffCounts>,
     /// Tests: how long a worker sleeps between seeing the shutdown and returning (a worker the
     /// scheduler leaves off-CPU under load, ms).
     #[cfg(test)]
@@ -1498,6 +1539,7 @@ impl PipelineWarmQueue {
                 scene_seen: AtomicBool::new(false),
                 handles: Mutex::new(Vec::new()),
                 cancel: Arc::new(Cancel::new()),
+                handoffs: Arc::default(),
                 #[cfg(test)]
                 exit_delay_ms: AtomicU64::new(0),
                 #[cfg(test)]
@@ -1520,11 +1562,12 @@ impl PipelineWarmQueue {
         label: impl Into<String>,
         job: impl FnOnce(&RenderDevice) -> Result<(), String> + Send + 'static,
     ) {
-        self.push_job(tier, label.into(), Box::new(job));
+        let stop = Arc::new(JobStop::new(&self.shared.handoffs));
+        self.push_job(tier, label.into(), Box::new(job), stop);
     }
 
     /// [`Self::push`], returning the job's id ([`Self::cancel_queued`]).
-    fn push_job(&self, tier: WarmTier, label: String, job: WarmJob) -> u64 {
+    fn push_job(&self, tier: WarmTier, label: String, job: WarmJob, stop: Arc<JobStop>) -> u64 {
         let mut state = self.lock();
         let id = state.next_id;
         state.next_id += 1;
@@ -1533,7 +1576,7 @@ impl PipelineWarmQueue {
             label,
             job,
             queued_at: Instant::now(),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop,
         });
         state.stats[tier as usize].total += 1;
         state.stats[tier as usize].ready_after = None;
@@ -1579,7 +1622,7 @@ impl PipelineWarmQueue {
         let Some(running) = state.running.iter().find(|r| r.id == id) else {
             return false;
         };
-        running.stop.store(true, Ordering::Release);
+        running.stop.cancel.store(true, Ordering::Release);
         true
     }
 
@@ -2218,17 +2261,12 @@ pub fn join_leftover_workers(timeout: Duration) -> usize {
 }
 
 /// Starts the exit helper thread and registers [`process_exit_hook`], once per process (on the
-/// first [`PipelineWarmQueue::start`]; Linux, Android, macOS and Windows). The GPU driver
+/// first [`PipelineWarmQueue::start`]; every target but iOS and the web). The GPU driver
 /// registered its own exit handlers when it loaded, before this, and exit handlers run in reverse
 /// order, so the hook runs before the driver tears down.
 fn register_exit_hook() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
-    if !cfg!(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        windows
-    )) {
+    if cfg!(any(target_os = "ios", target_arch = "wasm32")) {
         return;
     }
     REGISTERED.call_once(|| {
@@ -2621,7 +2659,9 @@ fn run_job(shared: &Arc<Shared>, device: &RenderDevice, tier: WarmTier, queued: 
     // as what it is.
     let result = match result {
         Err(_) if shared.cancel.is_set() => Err(CANCELLED_AT_SHUTDOWN.to_string()),
-        Err(_) if stop.load(Ordering::Acquire) => Err(STOPPED_BY_OWNER.to_string()),
+        Err(_) if stop.cancel.load(Ordering::Acquire) => Err(STOPPED_BY_OWNER.to_string()),
+        // Ended early on request with everything it built whole: not a failure.
+        Err(_) if stop.ended_by_handoff() => Ok(()),
         other => other,
     };
     JOB_STOP.with(|s| *s.borrow_mut() = None);
@@ -2936,6 +2976,7 @@ impl crate::FrameRenderer {
         format: wgpu::TextureFormat,
         readable: bool,
     ) -> Result<(), crate::RenderError> {
+        handoff::not_served_yet()?;
         // A warm may wait for every deferred variant its frame's materials can draw.
         let _blocking = blocking_scope();
         let target = WarmTarget::new(device, format, readable);
@@ -2954,15 +2995,45 @@ impl crate::FrameRenderer {
         ));
         // Twice: passes that only run with a temporal history (TAA sharpen) are built by the
         // second frame, not the second game frame.
-        for _ in 0..2 {
-            self.render_into(device, &small, target.frame_target(false))?;
+        {
+            let _whole = whole_step();
+            for _ in 0..2 {
+                self.render_into(device, &small, target.frame_target(false))?;
+            }
         }
+        let rest = self.warm_scene_rest(device, scene, &small, format);
+        let handed = handoff::split(rest)?;
+        // The next frame starts without the warm frame's history, like a fresh renderer's.
+        self.camera_cut();
+        abandoned_checkpoint()?;
+        let _span = tracing::info_span!("warm_wait_idle").entered();
+        device.wait_idle()?;
+        handoff::finish(handed)
+    }
+
+    /// What [`Self::warm_scene`] builds after its frames: nothing the frame itself draws with, so
+    /// a hand-off drops what is left of it.
+    fn warm_scene_rest(
+        &mut self,
+        device: &RenderDevice,
+        scene: &crate::FrameScene<'_>,
+        small: &crate::FrameScene<'_>,
+        format: wgpu::TextureFormat,
+    ) -> Result<(), crate::RenderError> {
+        warm_checkpoint()?;
         // The host's other targets (ADR-7885).
         self.warm_registered_targets(
             device,
             (format, scene.quality.msaa_samples),
-            std::slice::from_ref(&small),
+            std::slice::from_ref(small),
         )?;
+        // Post and gizmo variants the warm frame's settings left off.
+        optional_warm_step(
+            "prewarm_display_variants",
+            self.prewarm_display_variants(device, format, scene.quality.msaa_samples > 1),
+        )?;
+        // Registered host passes (such as fog-of-war overlay) and GPU-driven cull pipelines.
+        self.prewarm_extensions_and_culler(device)?;
         // Variants the shared draw (terrain) can switch to mid-play (a hole cut).
         self.warm_shared_draw();
         self.prewarm_double_sided_sets(device)?;
@@ -2970,12 +3041,94 @@ impl crate::FrameRenderer {
         // Materials of content that streams in after the warm (mesh-layer chunks, ADR-10738).
         optional_warm_step("prewarm_warm_materials", self.prewarm_warm_materials(device))?;
         self.settle_graphs_unless_cancelled(None)?;
-        self.prewarm_lightmap(device)?;
-        // The next frame starts without the warm frame's history, like a fresh renderer's.
+        optional_warm_step("prewarm_deferred_variants", self.prewarm_deferred_variants())?;
+        self.prewarm_lightmap(device).map(drop)
+    }
+
+    /// Renders `frame` into the requested `targets` (64×64 warm size) so a copy renderer can warm
+    /// targets registered after the initial game-frame warm (KI-RN-019) without holding the live
+    /// renderer off the frame thread. Returns the number of targets rendered.
+    ///
+    /// # Errors
+    ///
+    /// The frame has no window view, a target failed to render, or the warm queue shut down.
+    #[tracing::instrument(skip_all)]
+    pub fn warm_target_keys(
+        &mut self,
+        device: &RenderDevice,
+        frame: &crate::ExtractedFrame,
+        targets: &[WarmTargetKey],
+    ) -> Result<usize, crate::RenderError> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let _blocking = blocking_scope();
+        self.set_outdoor(frame.outdoor.clone());
+        self.set_valley_mist(frame.valley_mist.clone());
+        self.set_sparse_volumes(&frame.sparse_volumes, frame.volume_quality);
+        self.set_dynamic_gi_tier(frame.dynamic_gi_tier);
+        self.set_radiance_cache(frame.radiance_cache);
+        self.set_two_phase_occlusion(frame.two_phase_occlusion);
+        self.set_glass(frame.glass.clone());
+        self.set_mask_decals(&frame.mask_decals);
+        self.set_mesh_occluders(frame.mesh_occluders.clone());
+        self.set_capsule_occlusion_enabled(frame.capsule_occlusion);
+        self.set_occlusion_characters(&frame.occlusion_characters);
+        self.set_temporal_upscaler(frame.temporal_upscaler);
+        self.set_gizmos(Some(frame.gizmos.clone()));
+        self.set_gi_proxy_disabled(frame.gi_proxy_disabled_keys());
+        self.set_morph_instances(&frame.morphs);
+        // Extra lights before any draw, so the forward set matches a live frame of the same
+        // `ExtractedFrame` (ADR-16432).
+        self.set_lights_views(&frame.lights_views);
+        let views = frame.window_views();
+        if views.is_empty() {
+            return Err(crate::RenderError::Encode("frame has no window view".into()));
+        }
+        let warm_list = self.warm_material_list();
+        let stand_in_vertices = Self::warm_stand_in_vertices();
+        let stand_in_indices = [0u32, 1, 2];
+        let mut scenes: Vec<crate::FrameScene<'_>> = views
+            .iter()
+            .map(|(view_index, _)| {
+                let mut scene = frame.frame_scene(*view_index, WARM_FRAME_SIZE, WARM_FRAME_SIZE);
+                let at = scene.target;
+                scene.meshes.extend(Self::warm_stand_ins(
+                    &warm_list,
+                    &stand_in_vertices,
+                    &stand_in_indices,
+                    at,
+                ));
+                scene
+            })
+            .collect();
+        let mut warmed = 0;
+        for key in targets {
+            let samples = key.samples.max(1);
+            let _span = tracing::info_span!("warm_late_target", format = ?key.format, samples).entered();
+            warm_checkpoint()?;
+            let target = WarmTarget::new(device, key.format, false);
+            for with_post in [true, true, false] {
+                for (index, scene) in scenes.iter().enumerate() {
+                    let mut scene = scene.clone();
+                    scene.quality.msaa_samples = samples;
+                    if !with_post {
+                        scene.post = None;
+                    }
+                    self.render_into(device, &scene, target.frame_target(index > 0))?;
+                }
+            }
+            warmed += 1;
+        }
+        scenes.clear();
+        self.prewarm_double_sided_sets(device)?;
+        self.prewarm_level_graphs(device)?;
+        optional_warm_step("prewarm_warm_materials", self.prewarm_warm_materials(device))?;
+        self.settle_graphs_unless_cancelled(None)?;
         self.camera_cut();
         warm_checkpoint()?;
-        let _span = tracing::info_span!("warm_wait_idle").entered();
-        device.wait_idle()
+        device.wait_idle()?;
+        Ok(warmed)
     }
 
     /// Renders the warm frame `scenes` (one per window view, warm-frame sized) into every
@@ -3066,6 +3219,9 @@ impl crate::FrameRenderer {
             ));
         }
         let default_settings = crate::TextureViewSettings::default();
+        // The same extra-light rows the live frame uploads, before any view is drawn, so the
+        // warm compiles the forward set those lights select (ADR-16432).
+        self.set_lights_views(&frame.lights_views);
         // Twice, as the window warm: the passes that need a temporal history are built too.
         for _ in 0..2 {
             for (view_index, view) in &views {
@@ -3189,6 +3345,7 @@ impl crate::FrameRenderer {
         scope: WarmScope,
     ) -> Result<(), crate::RenderError> {
         let later = scope.later();
+        handoff::not_served_yet()?;
         // A warm may wait for every deferred variant its frame's materials can draw.
         let _blocking = blocking_scope();
         let _future_guard = (scope == WarmScope::FutureVariants).then(FutureVariantsWarmGuard::enter);
@@ -3198,11 +3355,13 @@ impl crate::FrameRenderer {
         // the probe volume, so a warm at the default tier left an Ultra frame to rebuild the probes.
         self.set_valley_mist(frame.valley_mist.clone());
         self.set_sparse_volumes(&frame.sparse_volumes, frame.volume_quality);
+        self.set_gaussian_splats(frame.splat_scene.clone());
         self.set_dynamic_gi_tier(frame.dynamic_gi_tier);
         self.set_radiance_cache(frame.radiance_cache);
         self.set_two_phase_occlusion(frame.two_phase_occlusion);
         self.set_glass(frame.glass.clone());
         self.set_mask_decals(&frame.mask_decals);
+        self.set_weathering(&frame.weathering);
         self.set_mesh_occluders(frame.mesh_occluders.clone());
         self.set_capsule_occlusion_enabled(frame.capsule_occlusion);
         self.set_occlusion_characters(&frame.occlusion_characters);
@@ -3211,6 +3370,10 @@ impl crate::FrameRenderer {
         self.set_gi_proxy_disabled(frame.gi_proxy_disabled_keys());
         // Morphed instances: the warm builds the morph pre-pass pipeline.
         self.set_morph_instances(&frame.morphs);
+        // Extra lights before the warm frames render, so the forward set matches a live frame
+        // of the same `ExtractedFrame` (ADR-16432). Setting them after `render_into` compiles
+        // the set for no extra lights.
+        self.set_lights_views(&frame.lights_views);
         let views = frame.window_views();
         if views.is_empty() {
             return Err(crate::RenderError::Encode("frame has no window view".into()));
@@ -3227,6 +3390,7 @@ impl crate::FrameRenderer {
         let stand_in_indices = [0u32, 1, 2];
         // Twice: passes that only run with a temporal history (TAA sharpen) are built by the
         // second frame, not the second game frame.
+        let whole = whole_step();
         for _ in 0..2 {
             for (index, (view_index, _)) in views.iter().enumerate() {
                 let mut scene = frame.frame_scene(*view_index, WARM_FRAME_SIZE, WARM_FRAME_SIZE);
@@ -3240,21 +3404,7 @@ impl crate::FrameRenderer {
                 self.render_into(device, &scene, target.frame_target(index > 0))?;
             }
         }
-        // The host's other targets (render-to-texture cameras, a second window; ADR-7885): before
-        // the effects below, which build glass and double-sided twins for every set it made.
-        let scenes: Vec<crate::FrameScene<'_>> = views
-            .iter()
-            .map(|(view_index, _)| frame.frame_scene(*view_index, WARM_FRAME_SIZE, WARM_FRAME_SIZE))
-            .collect();
-        let samples = scenes.first().map_or(1, |scene| scene.quality.msaa_samples);
-        self.warm_registered_targets(device, (format, samples), &scenes)?;
-        drop(scenes);
-        // A reflection-probe capture's configuration (no post stack, the readback target) when
-        // this renderer captures probes: the host's next capture compiles nothing (ADR-210).
-        if let Some((view_index, _)) = views.first() {
-            let scene = frame.frame_scene(*view_index, WARM_FRAME_SIZE, WARM_FRAME_SIZE);
-            self.warm_probe_face(device, &scene)?;
-        }
+        drop(whole);
         // Effects the map can start mid-play compile here, not on their first frame: the decal
         // receiver when effect layers are installed, the glass-instance sets when a transmissive
         // standard material can carry one (an own canopy entered, a pane cracked). A game-frame
@@ -3268,56 +3418,24 @@ impl crate::FrameRenderer {
                 .meshes
                 .iter()
                 .any(|mesh| mesh.material.transmission > 0.0 && mesh.material.surface_graph.is_none());
-        // The split boot warm's first-scene job leaves them to its later job (ADR-10551).
-        if later {
-            self.prewarm_frame_effects(device, glass)?;
-            // Materials of content that streams in after the warm (mesh-layer chunks, ADR-10738).
-            optional_warm_step("prewarm_warm_materials", self.prewarm_warm_materials(device))?;
-        } else if scope == WarmScope::ActiveFrame {
-            // The installed shared pass draw (terrain) is part of the frame: its pipelines are
-            // built completely, as in a full warm (ADR-11035).
-            crate::pipeline_warm::warm_checkpoint()?;
-            self.warm_shared_draw();
-            // The frame's own glass: its window-size refraction copy below needs the sets.
-            if glass {
-                self.prewarm_glass_instances(device)?;
-            }
-        }
-        // What play can switch on after a game-frame warm: TSR, the depth match, the outdoor
-        // passes of a map with clouds or fog (ADR-220).
-        if scope.mid_play(window.is_some()) {
-            // Optional: a failure here must not skip the window-size frame, the level graphs or
-            // the camera cut, so the renderer never comes back with a warm frame's history.
-            optional_warm_step("prewarm_mid_play", self.prewarm_mid_play(device))?;
-            // The blended and transmission variants of every set the warm built (ADR-7885): the
-            // first glass, blended or additive draw of play finds them built, instead of a warm
-            // worker building them after warm-up while the frame skips the draw.
-            optional_warm_step("prewarm_deferred_variants", self.prewarm_deferred_variants())?;
-        }
-        // The level's other graphs (spawned mid-play) start building next to the frame's; an
-        // active-frame warm leaves them to its background tier (ADR-11035).
-        if scope != WarmScope::ActiveFrame {
-            self.prewarm_level_graphs(device)?;
-        }
-        // The graph sets have been building on their workers since the frame met them; wait
-        // until the budget (counted from the warm's start) is spent, then leave the rest async.
-        let left = warm_graph_budget().saturating_sub(started.elapsed());
-        if !self.settle_graphs_unless_cancelled(Some(left))? {
-            let stats = self.material_graph_stats();
-            tracing::info!(
-                target: "regia_render",
-                "warm frame: {} material-graph sets ready, {} still building (async, standard surface until they land)",
-                stats.ready,
-                stats.pending
-            );
-        }
-        // The visibility path's targets and lists at the window size (ADR-2689): after the frames
-        // above noted the profile's selection (the lists' reserve), before the window-size frame,
-        // which leaves the path's active flag and the LOD hand-off as they were.
-        self.warm_visibility_targets(device, frame, (format, readable), window)?;
+        let rest = self.warm_extracted_rest(
+            device,
+            frame,
+            &views,
+            &WarmRest {
+                target: (format, readable),
+                window,
+                scope,
+                glass,
+                started,
+            },
+        );
+        let handed = handoff::split(rest)?;
+        // Also after a hand-off: the frame the host draws next allocates nothing.
         if let Some((width, height)) = window.filter(|(w, h)| *w > 0 && *h > 0) {
             // One frame at the window's size: allocations only (the pipelines are built).
             let _span = tracing::info_span!("warm_window_size_frame").entered();
+            let _whole = whole_step();
             let target = WarmTarget::sized(device, format, readable, (width, height));
             for (index, (view_index, view)) in views.iter().enumerate() {
                 let rect = crate::surface::pixel_viewport(view.viewport, width, height);
@@ -3331,10 +3449,109 @@ impl crate::FrameRenderer {
         }
         // The next frame starts without the warm frame's history, like a fresh renderer's.
         self.camera_cut();
-        warm_checkpoint()?;
+        abandoned_checkpoint()?;
         let _span = tracing::info_span!("warm_wait_idle").entered();
-        device.wait_idle()
+        device.wait_idle()?;
+        handoff::finish(handed)
     }
+
+    /// What a frame warm builds between its frames and its window-size frame: the host's other
+    /// targets and the variants play can switch on later, nothing `frame` itself draws with. A
+    /// hand-off ([`RendererWarm::request_handoff`]) drops what is left of it between two steps.
+    fn warm_extracted_rest(
+        &mut self,
+        device: &RenderDevice,
+        frame: &crate::ExtractedFrame,
+        views: &[(usize, crate::ExtractedView)],
+        plan: &WarmRest,
+    ) -> Result<(), crate::RenderError> {
+        let scope = plan.scope;
+        warm_checkpoint()?;
+        // The host's other targets (render-to-texture cameras, a second window; ADR-7885): before
+        // the effects below, which build glass and double-sided twins for every set it made.
+        let scenes: Vec<crate::FrameScene<'_>> = views
+            .iter()
+            .map(|(view_index, _)| frame.frame_scene(*view_index, WARM_FRAME_SIZE, WARM_FRAME_SIZE))
+            .collect();
+        let samples = scenes.first().map_or(1, |scene| scene.quality.msaa_samples);
+        self.warm_registered_targets(device, (plan.target.0, samples), &scenes)?;
+        drop(scenes);
+        // A reflection-probe capture's configuration (no post stack, the readback target) when
+        // this renderer captures probes: the host's next capture compiles nothing (ADR-210).
+        if let Some((view_index, _)) = views.first() {
+            let scene = frame.frame_scene(*view_index, WARM_FRAME_SIZE, WARM_FRAME_SIZE);
+            self.warm_probe_face(device, &scene)?;
+        }
+        // The split boot warm's first-scene job leaves them to its later job (ADR-10551).
+        if scope.later() {
+            self.prewarm_frame_effects(device, plan.glass)?;
+            // Materials of content that streams in after the warm (mesh-layer chunks, ADR-10738).
+            optional_warm_step("prewarm_warm_materials", self.prewarm_warm_materials(device))?;
+            // Pre-warm registered extension passes (e.g. fog-of-war overlay) and GPU-driven
+            // culling compute pipelines even on window-less warms (boot warm / prewarm_passes)
+            // so adopting the warmed renderer leaves zero pipelines to compile at match start.
+            self.prewarm_extensions_and_culler(device)?;
+        } else if scope == WarmScope::ActiveFrame {
+            // The installed shared pass draw (terrain) is part of the frame: its pipelines are
+            // built completely, as in a full warm (ADR-11035).
+            crate::pipeline_warm::warm_checkpoint()?;
+            self.warm_shared_draw();
+            // The frame's own glass: its window-size refraction copy below needs the sets.
+            if plan.glass {
+                self.prewarm_glass_instances(device)?;
+            }
+        }
+        // What play can switch on after a game-frame warm: TSR, the depth match, the outdoor
+        // passes of a map with clouds or fog (ADR-220).
+        if scope.mid_play(plan.window.is_some()) {
+            // Optional: a failure here must not skip the window-size frame, the level graphs or
+            // the camera cut, so the renderer never comes back with a warm frame's history.
+            optional_warm_step("prewarm_mid_play", self.prewarm_mid_play(device))?;
+            // Post and gizmo variants the frame's settings left off: post switched on after a
+            // menu warm, bloom or auto exposure from a stage's post volume, the first gizmos.
+            optional_warm_step(
+                "prewarm_display_variants",
+                self.prewarm_display_variants(device, plan.target.0, samples > 1),
+            )?;
+            // The blended and transmission variants of every set the warm built (ADR-7885): the
+            // first glass, blended or additive draw of play finds them built, instead of a warm
+            // worker building them after warm-up while the frame skips the draw.
+            optional_warm_step("prewarm_deferred_variants", self.prewarm_deferred_variants())?;
+        }
+        // The level's other graphs (spawned mid-play) start building next to the frame's; an
+        // active-frame warm leaves them to its background tier (ADR-11035).
+        if scope != WarmScope::ActiveFrame {
+            self.prewarm_level_graphs(device)?;
+        }
+        // The graph sets have been building on their workers since the frame met them; wait
+        // until the budget (counted from the warm's start) is spent, then leave the rest async.
+        let left = warm_graph_budget().saturating_sub(plan.started.elapsed());
+        if !self.settle_graphs_unless_cancelled(Some(left))? {
+            let stats = self.material_graph_stats();
+            tracing::info!(
+                target: "regia_render",
+                "warm frame: {} material-graph sets ready, {} still building (async, standard surface until they land)",
+                stats.ready,
+                stats.pending
+            );
+        }
+        // The visibility path's targets and lists at the window size (ADR-2689): after the frames
+        // above noted the profile's selection (the lists' reserve), before the window-size frame,
+        // which leaves the path's active flag and the LOD hand-off as they were.
+        self.warm_visibility_targets(device, frame, plan.target, plan.window)
+    }
+}
+
+/// How [`crate::FrameRenderer::warm_extracted_rest`] was asked for.
+struct WarmRest {
+    /// The frames' color format, and whether their target is readable.
+    target: (wgpu::TextureFormat, bool),
+    window: Option<(u32, u32)>,
+    scope: WarmScope,
+    /// The frame, or play after it, can draw glass instances.
+    glass: bool,
+    /// When the warm started (the material-graph budget counts from it).
+    started: Instant,
 }
 
 /// The target a pipeline manifest replay draws a frame recipe into (`pipeline_replay`): the
@@ -3391,7 +3608,7 @@ pub(crate) fn optional_warm_step(
 ) -> Result<usize, crate::RenderError> {
     match result {
         Ok(n) => Ok(n),
-        Err(err) if warm_cancelled() => Err(err),
+        Err(err) if warm_abandoned() || handoff::is_handed_off(&err) => Err(err),
         Err(err) => {
             tracing::warn!(
                 target: "regia_render",
@@ -3621,6 +3838,8 @@ pub struct RendererWarm {
     slot: Arc<Mutex<Option<WarmedRenderer>>>,
     /// The queue job's id ([`Self::cancel`]).
     job: u64,
+    /// The job's stop flags and how it ended ([`Self::request_handoff`]).
+    stop: Arc<JobStop>,
 }
 
 impl RendererWarm {
@@ -3635,7 +3854,7 @@ impl RendererWarm {
 
     /// Cancels the job if no worker has started it: the renderer comes back unwarmed through
     /// [`Self::take`] (with the error "cancelled"). Returns false once the job is running or
-    /// done; a running job keeps going (the crate's `RendererWarm::stop` also stops that).
+    /// done; a running job keeps going ([`Self::request_handoff`] also ends that early).
     pub fn cancel(&self, queue: &PipelineWarmQueue) -> bool {
         queue.cancel_queued(self.job)
     }
@@ -3671,24 +3890,44 @@ struct ReturnGuard {
     error: Option<String>,
     start: Instant,
     pipelines_before: u64,
+    stop: Arc<JobStop>,
+    /// The warm closure ran (`None`: dropped unrun), and whether it returned `Ok`.
+    ran: Option<bool>,
 }
 
 impl Drop for ReturnGuard {
     fn drop(&mut self) {
         let panicked = std::thread::panicking();
+        let outcome = self.stop.outcome(self.ran, panicked);
+        let mut renderer = self.renderer.take();
+        if panicked || self.stop.was_abandoned_mid_handoff(outcome) {
+            // Its state is unknown, or it may be mid-frame: dropped whole.
+            renderer = None;
+        } else if outcome == WarmHandoff::Partial
+            && let Some(renderer) = renderer.as_mut()
+        {
+            // The frames the host draws start without the warm frames' history.
+            renderer.camera_cut();
+        }
         let warmed = WarmedRenderer {
-            renderer: if panicked { None } else { self.renderer.take() },
+            renderer,
             error: if panicked {
                 Some("warm job panicked".into())
+            } else if outcome == WarmHandoff::FrameReady {
+                None
             } else {
                 self.error.take()
             },
             ms: self.start.elapsed().as_secs_f32() * 1000.0,
             pipelines: JOB_PIPELINES.with(std::cell::Cell::get) - self.pipelines_before,
         };
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = Some(warmed);
-        }
+        // Under the slot's lock: a host that takes the renderer finds its outcome.
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(warmed);
+        self.stop.settle(outcome);
     }
 }
 
@@ -3791,6 +4030,7 @@ impl PipelineWarmQueue {
         warm: impl FnOnce(&mut crate::FrameRenderer, &RenderDevice) -> Result<(), String> + Send + 'static,
     ) -> RendererWarm {
         let slot = Arc::new(Mutex::new(None));
+        let stop = Arc::new(JobStop::new(&self.shared.handoffs));
         let mut guard = ReturnGuard {
             slot: slot.clone(),
             renderer: Some(renderer),
@@ -3798,6 +4038,8 @@ impl PipelineWarmQueue {
             error: Some("canceled".into()),
             start: Instant::now(),
             pipelines_before: 0,
+            stop: Arc::clone(&stop),
+            ran: None,
         };
         let job = self.push_job(
             tier,
@@ -3805,16 +4047,20 @@ impl PipelineWarmQueue {
             Box::new(move |device: &RenderDevice| {
                 guard.start = Instant::now();
                 guard.pipelines_before = JOB_PIPELINES.with(std::cell::Cell::get);
+                // A warm that unwinds out of its closure counts as run and failed.
+                guard.ran = Some(false);
                 let result = match guard.renderer.as_mut() {
                     Some(renderer) => warm(renderer, device),
                     None => Ok(()),
                 };
                 guard.error = result.as_ref().err().cloned();
+                guard.ran = Some(result.is_ok());
                 drop(guard);
                 result
             }),
+            Arc::clone(&stop),
         );
-        RendererWarm { slot, job }
+        RendererWarm { slot, job, stop }
     }
 }
 
@@ -3953,6 +4199,9 @@ pub struct GameFrameWarm {
     requested_at: Option<Instant>,
     /// The pending request came from the splash finishing (it expires with the splash).
     request_from_splash: bool,
+    /// The pending request warms pipelines only through [`crate::ExtractedFrame::pipeline_warm_proxy`]
+    /// (shared-memory integrated GPUs: pre-compiles match pipelines without bulk mesh uploads).
+    pipeline_only_request: bool,
     splash_requested: bool,
     in_flight: Option<InFlight>,
     /// The watchdog logged that it waits for a slow, progressing warm (once per warm).
@@ -3982,6 +4231,45 @@ pub struct GameFrameWarm {
     offscreen_frames: u64,
     /// A headless prepare turned resident: the offscreen frame count then and when (ADR-8122).
     headless_resident_at: Option<(u64, Instant)>,
+    /// Targets snapshotted when the active full warm started: `(device_id, shader_epoch, keys)`.
+    pending_covered_targets: Option<(u64, u64, Vec<WarmTargetKey>)>,
+    /// Targets already warmed for `(target, device_id, shader_epoch)` so late target detection
+    /// warms only newly registered targets.
+    warmed_targets: std::collections::HashSet<(WarmTargetKey, u64, u64)>,
+    /// Late targets whose background warm failed for `(target, device_id, shader_epoch)` so a
+    /// broken worker does not loop infinitely; cleared by [`Self::retry_late_targets`].
+    failed_targets: std::collections::HashSet<(WarmTargetKey, u64, u64)>,
+    /// Active background copy warm for targets registered after the initial game-frame warm.
+    late_target_warm: Option<LateTargetWarm>,
+    /// Superseded late-target copy warms waiting to finish so they can be dropped off-thread.
+    stale_late_warms: Vec<RendererWarm>,
+    /// Number of late-target copy warms adopted into the runtime renderer.
+    late_target_adopted: u64,
+    /// Number of stale or mismatched late-target copy warms discarded off-thread.
+    late_target_discarded: u64,
+    /// Last late-target warm error, if any.
+    late_target_error: Option<String>,
+}
+
+/// Active background copy warm for targets registered after the initial game-frame warm.
+struct LateTargetWarm {
+    keys: Vec<WarmTargetKey>,
+    device_id: u64,
+    shader_epoch: u64,
+    handle: RendererWarm,
+}
+
+/// Observable status of automatic late-target warming on [`GameFrameWarm`] (KI-RN-019).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LateTargetWarmStatus {
+    /// Whether a background copy warm for newly registered targets is currently running.
+    pub pending: bool,
+    /// Number of late-target copy warms adopted into the runtime renderer.
+    pub adopted: u64,
+    /// Number of stale or mismatched late-target copy warms discarded off-thread.
+    pub discarded: u64,
+    /// Last late-target warm error, if any.
+    pub last_error: Option<String>,
 }
 
 /// A started [`GameFrameWarm`].
@@ -4096,6 +4384,7 @@ impl Default for GameFrameWarm {
             requested: false,
             requested_at: None,
             request_from_splash: false,
+            pipeline_only_request: false,
             splash_requested: false,
             in_flight: None,
             noted_slow: false,
@@ -4112,6 +4401,14 @@ impl Default for GameFrameWarm {
             ticks: 0,
             offscreen_frames: 0,
             headless_resident_at: None,
+            pending_covered_targets: None,
+            warmed_targets: std::collections::HashSet::new(),
+            failed_targets: std::collections::HashSet::new(),
+            late_target_warm: None,
+            stale_late_warms: Vec::new(),
+            late_target_adopted: 0,
+            late_target_discarded: 0,
+            late_target_error: None,
         }
     }
 }
@@ -4175,6 +4472,7 @@ impl GameFrameWarm {
         self.requested = false;
         self.requested_at = None;
         self.request_from_splash = false;
+        self.pipeline_only_request = false;
         self.prepare_request = false;
     }
 
@@ -4266,6 +4564,14 @@ impl GameFrameWarm {
             // hitch otherwise; the abandoned-warm path above already did this).
             drop_off_thread(stand_in);
             STAND_INS_DROPPED_OFF_THREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let finished_targets = self.pending_covered_targets.take();
+        if done.error.is_none()
+            && let Some((device_id, epoch, keys)) = finished_targets
+        {
+            for key in keys {
+                self.warmed_targets.insert((key, device_id, epoch));
+            }
         }
         if let Some(err) = &done.error {
             tracing::warn!(target: "regia_render", "game frame warm failed: {err}");
@@ -4571,6 +4877,148 @@ impl GameFrameWarm {
         }
     }
 
+    /// Observable status of automatic background warming for targets registered after the initial
+    /// game-frame warm (KI-RN-019).
+    #[must_use]
+    pub fn late_target_status(&self) -> LateTargetWarmStatus {
+        LateTargetWarmStatus {
+            pending: self.late_target_warm.is_some(),
+            adopted: self.late_target_adopted,
+            discarded: self.late_target_discarded,
+            last_error: self.late_target_error.clone(),
+        }
+    }
+
+    /// Clears latched late-target failures so the next [`Self::poll_late_targets`] retries them.
+    pub fn retry_late_targets(&mut self) {
+        self.failed_targets.clear();
+        self.late_target_error = None;
+    }
+
+    /// Polls any in-flight late-target warm and, when targets were registered via
+    /// [`register_warm_target`] after the initial warm, starts a non-blocking background copy warm
+    /// on `queue` and adopts its keyed pipelines into `runtime` once ready.
+    ///
+    /// Never holds or blanks the scene ([`Self::holds_scene`] stays `false`) and never compiles on
+    /// the frame thread. Returns how many late-target copy warms were adopted on this tick.
+    #[tracing::instrument(skip_all)]
+    pub fn poll_late_targets(
+        &mut self,
+        queue: &PipelineWarmQueue,
+        runtime: &mut crate::FrameRenderer,
+        frame: &crate::ExtractedFrame,
+        device_id: u64,
+    ) -> usize {
+        let current_epoch = crate::shader_reload::shader_epoch();
+        let renderer_epoch = runtime.shader_epoch();
+        let mut adopted = 0usize;
+
+        // Drain completed superseded warms off-thread without adopting them.
+        let mut still_stale = Vec::new();
+        for handle in self.stale_late_warms.drain(..) {
+            if let Some(done) = handle.take() {
+                self.late_target_discarded = self.late_target_discarded.saturating_add(1);
+                if let Some(renderer) = done.renderer {
+                    drop_off_thread(renderer);
+                }
+            } else {
+                still_stale.push(handle);
+            }
+        }
+        self.stale_late_warms = still_stale;
+
+        if let Some(done) = self.late_target_warm.as_ref().and_then(|f| f.handle.take())
+            && let Some(flight) = self.late_target_warm.take()
+        {
+            if flight.device_id != device_id {
+                self.late_target_discarded = self.late_target_discarded.saturating_add(1);
+                self.late_target_error = Some("device changed while warming late targets".into());
+                if let Some(renderer) = done.renderer {
+                    drop_off_thread(renderer);
+                }
+            } else if flight.shader_epoch != current_epoch || flight.shader_epoch != renderer_epoch {
+                self.late_target_discarded = self.late_target_discarded.saturating_add(1);
+                self.late_target_error = Some("shader epoch changed while warming late targets".into());
+                if let Some(renderer) = done.renderer {
+                    drop_off_thread(renderer);
+                }
+            } else if let Some(err) = done.error {
+                self.late_target_error = Some(err);
+                for key in flight.keys {
+                    self.failed_targets
+                        .insert((key, flight.device_id, flight.shader_epoch));
+                }
+                if let Some(renderer) = done.renderer {
+                    drop_off_thread(renderer);
+                }
+            } else if let Some(mut warmed) = done.renderer {
+                let _ = runtime.adopt_warm_pipelines(&mut warmed);
+                drop_off_thread(warmed);
+                for key in flight.keys {
+                    self.warmed_targets
+                        .insert((key, flight.device_id, flight.shader_epoch));
+                }
+                self.late_target_adopted = self.late_target_adopted.saturating_add(1);
+                self.late_target_error = None;
+                adopted += 1;
+            } else {
+                self.late_target_error = Some("late target warm returned no renderer".into());
+                for key in flight.keys {
+                    self.failed_targets
+                        .insert((key, flight.device_id, flight.shader_epoch));
+                }
+            }
+        }
+
+        // Start a background copy warm for any newly registered targets not yet covered.
+        if self.in_flight.is_some()
+            || self.late_target_warm.is_some()
+            || !frame.is_renderable()
+            || !queue.is_started()
+            || queue.is_shutting_down()
+            || queue.device_id() != Some(device_id)
+        {
+            return adopted;
+        }
+        let missing: Vec<WarmTargetKey> = registered_warm_targets()
+            .into_iter()
+            .map(|key| WarmTargetKey {
+                format: key.format,
+                samples: key.samples.max(1),
+            })
+            .filter(|key| {
+                !self.warmed_targets.contains(&(*key, device_id, current_epoch))
+                    && !self.failed_targets.contains(&(*key, device_id, current_epoch))
+            })
+            .collect();
+        if missing.is_empty() {
+            return adopted;
+        }
+        let mut copy = crate::FrameRenderer::new();
+        runtime.share_installs_with(&mut copy);
+        copy.force_material_anisotropy(runtime.material_anisotropy());
+        let frame_clone = frame.clone();
+        let keys_for_job = missing.clone();
+        let handle = queue.warm_renderer(
+            WarmTier::Map,
+            "late warm targets",
+            copy,
+            move |renderer, device| {
+                renderer
+                    .warm_target_keys(device, &frame_clone, &keys_for_job)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            },
+        );
+        self.late_target_warm = Some(LateTargetWarm {
+            keys: missing,
+            device_id,
+            shader_epoch: current_epoch,
+            handle,
+        });
+        adopted
+    }
+
     /// `Render` (window path): starts a requested warm on `frame`, moving `runtime` to a worker
     /// and leaving a stand-in.
     ///
@@ -4589,7 +5037,11 @@ impl GameFrameWarm {
         device_id: u64,
         window: Option<(u32, u32)>,
     ) {
-        if !self.requested || self.in_flight.is_some() || !frame.is_renderable() {
+        if !self.requested {
+            self.poll_late_targets(queue, runtime, frame, device_id);
+            return;
+        }
+        if self.in_flight.is_some() || !frame.is_renderable() {
             return;
         }
         let Some(queue_device) = queue.device_id() else {
@@ -4616,6 +5068,7 @@ impl GameFrameWarm {
         self.requested = false;
         self.requested_at = None;
         self.request_from_splash = false;
+        let pipeline_only = std::mem::take(&mut self.pipeline_only_request);
         // An older abandoned warm's terrain belongs to the map it warmed, not to this one.
         self.abandoned = None;
         crate::boot::mark_named("game_warm_start");
@@ -4643,12 +5096,32 @@ impl GameFrameWarm {
             }
             (p.seq, p.map_id.clone())
         });
-        let uploads = runtime.pending_mesh_uploads(frame, (u64::MAX, usize::MAX));
+        let mut covered = registered_warm_targets();
+        let window_key = WarmTargetKey {
+            format,
+            samples: frame.quality.msaa_samples.max(1),
+        };
+        if !covered.contains(&window_key) {
+            covered.push(window_key);
+        }
+        self.pending_covered_targets = Some((device_id, crate::shader_reload::shader_epoch(), covered));
+        if let Some(late) = self.late_target_warm.take() {
+            self.stale_late_warms.push(late.handle);
+        }
+        let uploads = if pipeline_only {
+            (0, 0)
+        } else {
+            runtime.pending_mesh_uploads(frame, (u64::MAX, usize::MAX))
+        };
         self.started += 1;
         let mut stand_in = crate::RuntimeRenderer::default().0;
         runtime.share_installs_with(&mut stand_in);
         let renderer = std::mem::replace(runtime, stand_in);
-        let frame = frame.clone();
+        let frame = if pipeline_only {
+            frame.pipeline_warm_proxy()
+        } else {
+            frame.clone()
+        };
         let handle = queue.warm_renderer(WarmTier::Map, "game frame", renderer, move |renderer, device| {
             if frame.window_views().is_empty() {
                 // A headless host's render-to-texture cameras (ADR-8122).
@@ -4714,17 +5187,26 @@ impl GameFrameWarm {
         self.scene_warms
     }
 
-    /// Whether a new scene would be warmed on a device whose integrated-GPU defaults are
-    /// `integrated` ([`crate::low_memory::integrated_limits_apply`]): [`Self::on_new_scene`], and
-    /// on an integrated GPU only with `REGIA_SCENE_WARM=1`.
+    /// Whether a new scene would run the full mesh-uploading warm on a device whose
+    /// integrated-GPU defaults are `integrated` ([`crate::low_memory::integrated_limits_apply`]):
+    /// [`Self::on_new_scene`], and on an integrated GPU only with `REGIA_SCENE_WARM=1`.
     #[must_use]
     pub fn new_scene_warm_on(&self, integrated: bool) -> bool {
         self.on_new_scene && (!integrated || self.scene_warm_forced)
     }
 
-    /// [`Self::new_scene_warm_on`] for the started `queue`'s device (read once), logging the
-    /// integrated-GPU skip once.
-    fn new_scene_warm_allowed(&mut self, queue: &PipelineWarmQueue) -> (bool, bool) {
+    /// Whether a new scene on an integrated GPU runs a lightweight pipeline-only warm
+    /// ([`crate::ExtractedFrame::pipeline_warm_proxy`]) instead of uploading the full map:
+    /// `true` when [`Self::on_new_scene`] is on, `integrated` is true, and `REGIA_SCENE_WARM=1`
+    /// did not force the full mesh-uploading warm.
+    #[must_use]
+    pub fn pipeline_only_new_scene_warm(&self, integrated: bool) -> bool {
+        self.on_new_scene && integrated && !self.scene_warm_forced
+    }
+
+    /// [`Self::new_scene_warm_on`] and [`Self::pipeline_only_new_scene_warm`] for the started
+    /// `queue`'s device (read once), logging the integrated-GPU policy once.
+    fn new_scene_warm_allowed(&mut self, queue: &PipelineWarmQueue) -> (bool, bool, bool) {
         let info = queue
             .lock()
             .device
@@ -4748,15 +5230,24 @@ impl GameFrameWarm {
             },
         };
         let on = self.new_scene_warm_on(integrated);
+        let pipeline_only = self.pipeline_only_new_scene_warm(integrated);
         if !on && !self.noted_integrated {
             self.noted_integrated = true;
-            tracing::info!(
-                target: "regia_render",
-                "integrated GPU: the new-scene warm is off (it uploads a whole map at once); \
-                 REGIA_SCENE_WARM=1 turns it on"
-            );
+            if pipeline_only {
+                tracing::info!(
+                    target: "regia_render",
+                    "integrated GPU: warming new-scene pipelines without bulk mesh uploads \
+                     (REGIA_SCENE_WARM=1 enables full mesh warm)"
+                );
+            } else {
+                tracing::info!(
+                    target: "regia_render",
+                    "integrated GPU: the new-scene warm is off (it uploads a whole map at once); \
+                     REGIA_SCENE_WARM=1 turns it on"
+                );
+            }
         }
-        (on, dx12)
+        (on, pipeline_only, dx12)
     }
 
     /// The pending uploads that make a new scene worth a warm: [`Self::new_scene_min_bytes`] and
@@ -4825,8 +5316,22 @@ impl GameFrameWarm {
         if !queue.is_started() || queue.is_shutting_down() || !frame.is_renderable() {
             return;
         }
-        let (allowed, dx12) = self.new_scene_warm_allowed(queue);
+        let (allowed, pipeline_only, dx12) = self.new_scene_warm_allowed(queue);
         if !allowed {
+            if !pipeline_only || frame.meshes.is_empty() {
+                return;
+            }
+            self.scene_warm_spent = true;
+            self.scene_warms += 1;
+            self.requested = true;
+            self.pipeline_only_request = true;
+            self.requested_at = Some(Instant::now());
+            self.request_from_splash = false;
+            tracing::info!(
+                target: "regia_render",
+                "new scene on integrated GPU: warming pipelines off the frame thread without bulk mesh uploads"
+            );
+            crate::boot::mark_named("scene_warm_request");
             return;
         }
         let stop = self.new_scene_thresholds(dx12);
@@ -4837,6 +5342,7 @@ impl GameFrameWarm {
         self.scene_warm_spent = true;
         self.scene_warms += 1;
         self.requested = true;
+        self.pipeline_only_request = false;
         self.requested_at = Some(Instant::now());
         self.request_from_splash = false;
         tracing::info!(
@@ -5291,6 +5797,7 @@ pub fn canonical_frame() -> crate::ExtractedFrame {
         camera: ExtractedCamera {
             eye: [0.0, 3.0, 4.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 100.0,
@@ -7501,6 +8008,102 @@ mod tests {
         );
         assert!(!warm(false, true).new_scene_warm_on(false), "off everywhere");
         assert!(!warm(false, true).new_scene_warm_on(true));
+        assert!(
+            warm(true, false).pipeline_only_new_scene_warm(true),
+            "integrated falls back to pipeline-only warm without bulk mesh uploads"
+        );
+        assert!(
+            !warm(true, false).pipeline_only_new_scene_warm(false),
+            "discrete uses full warm, not pipeline-only"
+        );
+        assert!(
+            !warm(true, true).pipeline_only_new_scene_warm(true),
+            "REGIA_SCENE_WARM=1 uses full warm"
+        );
+        assert!(!warm(false, false).pipeline_only_new_scene_warm(true));
+    }
+
+    #[test]
+    fn pipeline_warm_proxy_strips_bulk_meshes_and_textures_while_keeping_signatures() {
+        let mut frame = map_scene(16, 4);
+        let big_tex = crate::LabTexture {
+            width: 32,
+            height: 32,
+            rgba: vec![255u8; 32 * 32 * 4],
+        };
+        let ds_mat = Arc::new(crate::CpuMaterial {
+            double_sided: true,
+            alpha_mode: crate::ALPHA_BLEND,
+            albedo: Some(big_tex),
+            ..Default::default()
+        });
+        for m in frame.meshes.iter_mut().take(8) {
+            m.material = Arc::clone(&ds_mat);
+        }
+        let proxy = frame.pipeline_warm_proxy();
+        assert_eq!(
+            proxy.meshes.len(),
+            2,
+            "16 meshes collapsed to 2 unique signatures"
+        );
+        for m in &proxy.meshes {
+            assert_eq!(m.mesh.vertices.len(), 3, "stand-in triangle only");
+            assert_eq!(m.mesh.indices.len(), 3);
+            assert!(m.material.albedo.is_none(), "CPU pixel textures stripped");
+        }
+        assert!(
+            proxy
+                .meshes
+                .iter()
+                .any(|m| m.material.double_sided && m.material.alpha_mode == crate::ALPHA_BLEND)
+        );
+        assert!(
+            proxy
+                .meshes
+                .iter()
+                .any(|m| !m.material.double_sided && m.material.alpha_mode == crate::ALPHA_OPAQUE)
+        );
+    }
+
+    /// Silhouette parallax draws with its own pipelines, so a mesh that uses it needs its own
+    /// stand-in even when every other switch equals that of an earlier mesh.
+    #[test]
+    fn pipeline_warm_proxy_keeps_a_stand_in_for_silhouette_parallax() {
+        let mut frame = map_scene(4, 1);
+        frame.quality.silhouette_pom = false;
+        let plain = frame.pipeline_warm_proxy().meshes.len();
+        let last = frame.meshes.len() - 1;
+        let mut material = (*frame.meshes[last].material).clone();
+        material.hard_surface.pom_scale = 0.05;
+        material.hard_surface.pom_opt_in = true;
+        frame.meshes[last].material = Arc::new(material);
+        let proxy = frame.pipeline_warm_proxy();
+        assert_eq!(proxy.meshes.len(), plain + 1);
+        assert!(
+            proxy
+                .meshes
+                .iter()
+                .any(|m| m.material.hard_surface.pom_opt_in && m.material.hard_surface.pom_scale > 0.0)
+        );
+    }
+
+    /// A weathering mask or a bent-normal map draws with its own pipelines, so it needs its own
+    /// stand-in, and the stand-in still binds a map.
+    #[test]
+    fn pipeline_warm_proxy_keeps_a_stand_in_for_weathering() {
+        let mut frame = map_scene(4, 1);
+        let plain = frame.pipeline_warm_proxy().meshes.len();
+        let last = frame.meshes.len() - 1;
+        let mut material = (*frame.meshes[last].material).clone();
+        material.bent_normal_map = Some(crate::LabTexture {
+            width: 2,
+            height: 2,
+            rgba: vec![128; 16],
+        });
+        frame.meshes[last].material = Arc::new(material);
+        let proxy = frame.pipeline_warm_proxy();
+        assert_eq!(proxy.meshes.len(), plain + 1);
+        assert!(proxy.meshes.iter().any(|m| m.material.has_weathering()));
     }
 
     #[test]
@@ -8676,6 +9279,13 @@ mod shutdown_context_tests {
             }
         }
         thread_local! {
+            #[cfg_attr(
+                target_os = "android",
+                expect(
+                    clippy::missing_const_for_thread_local,
+                    reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+                )
+            )]
             static EXIT: TlsExit = const { TlsExit };
         }
         std::thread::spawn(|| EXIT.with(|_| {}))
@@ -8688,5 +9298,106 @@ mod shutdown_context_tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         queue.shutdown();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// KI-RN-019: a target registered after the initial game-frame warm finishes is warmed
+    /// automatically on a background copy renderer without `GameFrameWarm::request()` or holding
+    /// the scene, so drawing into the new target compiles 0 pipelines on the frame thread.
+    #[test]
+    fn kib_scene_prewarm_content_ki_rn_019_late_registered_target_warms_without_request() {
+        let _guard = warm_targets_test_lock();
+        clear_warm_targets();
+        let device = crate::device::test_device();
+        let queue = PipelineWarmQueue::new(1);
+        queue.start(&device);
+        let mut runtime = crate::FrameRenderer::new();
+        let mut gw = GameFrameWarm::default();
+        let frame = canonical_frame();
+
+        // 1. Complete the initial game-frame warm with no extra targets registered.
+        gw.request();
+        gw.start(
+            &queue,
+            &mut runtime,
+            &frame,
+            (wgpu::TextureFormat::Rgba8Unorm, true),
+            device.device_id(),
+            None,
+        );
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while gw.is_warming() {
+            assert!(Instant::now() < deadline, "initial warm timed out");
+            gw.poll(&mut runtime);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!gw.holds_scene(), "initial warm finished and released scene");
+
+        // 2. Register a brand-new target AFTER the initial game-frame warm (no `gw.request()`).
+        let late_format = wgpu::TextureFormat::Rgba16Float;
+        let late_samples = 4;
+        assert!(register_warm_target(late_format, late_samples));
+        assert!(
+            !gw.holds_scene(),
+            "late target registration must not blank or hold the scene"
+        );
+
+        // Drive post-warm ticks without `GameFrameWarm::request()`: starts background copy warm
+        // and adopts keyed sets once finished, without holding the scene.
+        gw.start(
+            &queue,
+            &mut runtime,
+            &frame,
+            (wgpu::TextureFormat::Rgba8Unorm, true),
+            device.device_id(),
+            None,
+        );
+        assert!(
+            gw.late_target_status().pending,
+            "late target registration should start a background copy warm"
+        );
+        assert!(
+            !gw.holds_scene(),
+            "background late target warm must not hold or blank the scene"
+        );
+        let late_deadline = Instant::now() + Duration::from_secs(120);
+        while gw.late_target_status().pending {
+            assert!(Instant::now() < late_deadline, "late target warm timed out");
+            gw.poll_late_targets(&queue, &mut runtime, &frame, device.device_id());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(gw.late_target_status().adopted, 1);
+
+        // 3. Draw into the late-registered target on the frame thread: 0 pipelines may compile.
+        let target = WarmTarget::new(&device, late_format, false);
+        let mut scene = frame.frame_scene(0, WARM_FRAME_SIZE, WARM_FRAME_SIZE);
+        scene.quality.msaa_samples = late_samples;
+        let before = crate::pipeline_cache::pipelines_created_on_this_thread();
+        runtime
+            .render_into(&device, &scene, target.frame_target(false))
+            .expect("draw into late target");
+        let created = crate::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before);
+
+        // 4. Refusal/rollback: a mismatched device or shut-down queue refuses to start a late
+        // target warm without compiling synchronously on the frame thread.
+        assert!(register_warm_target(wgpu::TextureFormat::Rgb10a2Unorm, 1));
+        let wrong_device_adopted =
+            gw.poll_late_targets(&queue, &mut runtime, &frame, device.device_id().wrapping_add(1));
+        assert_eq!(wrong_device_adopted, 0);
+        assert!(!gw.late_target_status().pending);
+        queue.shutdown();
+        let after_shutdown_adopted = gw.poll_late_targets(&queue, &mut runtime, &frame, device.device_id());
+        assert_eq!(after_shutdown_adopted, 0);
+        assert!(!gw.late_target_status().pending);
+
+        clear_warm_targets();
+        assert_eq!(
+            created, 0,
+            "drawing into a target registered after the warm compiled {created} pipeline(s) on the frame thread"
+        );
+    }
+
+    fn warm_targets_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

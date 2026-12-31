@@ -15,7 +15,10 @@ use regia_ui::icons::{ICON_IMAGE_BASE, IconAtlas, IconPage, IconSheet};
 use regia_ui::prelude::*;
 use regia_ui::style::{Align, FlexDirection};
 use regia_ui::theme_file::{BUILTIN_THEME_SOURCES, parse_theme_ron};
-use regia_ui::{check_theme_schema, resolve_markup_icons};
+use regia_ui::{
+    Split, SplitAxis, SplitDivider, Toast, ToastHost, ToastQueue, check_theme_schema, resolve_markup_icons,
+    spawn_split,
+};
 
 fn app() -> App {
     let mut app = App::new();
@@ -323,6 +326,181 @@ fn theme_schema_rejects_an_unknown_key() {
         assert!(
             schema.contains(&format!("\"{key}\"")),
             "{key} missing from the schema"
+        );
+    }
+}
+
+/// The JSON schema names every widget type and variation of the built-in theme and every property
+/// a type may set, so an editor completes them; other type names stay allowed.
+#[test]
+fn theme_schema_matches_the_types() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/formats/theme.schema.json"))
+            .expect("schema is JSON");
+    let (_, source) = BUILTIN_THEME_SOURCES
+        .iter()
+        .find(|(name, _)| *name == "regia-dark")
+        .expect("regia-dark");
+    let theme = parse_theme_ron(source, "regia-dark.theme.ron").expect("regia-dark parses");
+    for (section, names) in [
+        ("types", theme.types.keys().collect::<Vec<_>>()),
+        ("variations", theme.variations.keys().collect()),
+    ] {
+        let listed = schema["properties"][section]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{section} lists no names"));
+        let names: Vec<&String> = names.into_iter().collect();
+        let mut listed: Vec<&String> = listed.keys().collect();
+        listed.sort();
+        assert_eq!(listed, names, "{section}");
+        assert!(
+            schema["properties"][section]["additionalProperties"].is_object(),
+            "{section} stays open to a game's own names"
+        );
+    }
+}
+
+fn toast_app() -> (App, Entity) {
+    let mut app = app();
+    let root = column(&mut app);
+    // One physical pixel per UI pixel, so the computed rects are the theme's sizes.
+    app.world_mut().get_mut::<UiRoot>(root).unwrap().scale_mode = ScaleMode::ConstantPixelSize;
+    let host = app.world_mut().spawn((UiNode, ToastHost::default())).id();
+    app.world_mut().entity_mut(root).add_child(host);
+    app.world_mut().resource_mut::<ToastQueue>().push("Saved", 4.0);
+    settle(&mut app);
+    let world = app.world_mut();
+    let mut q = world.query_filtered::<Entity, With<Toast>>();
+    let toast = q.iter(world).next().expect("the toast is shown");
+    (app, toast)
+}
+
+#[test]
+fn toast_draws_its_role_bar() {
+    let (app, toast) = toast_app();
+    let world = app.world();
+    let bar = world
+        .get::<Children>(toast)
+        .unwrap()
+        .iter()
+        .find(|e| {
+            world
+                .get::<Classes>(*e)
+                .is_some_and(|c| c.0.iter().any(|c| c == "Toast.bar"))
+        })
+        .expect("the toast has a role bar");
+    let outer = world.get::<ComputedNode>(toast).unwrap().rect;
+    let rect = world.get::<ComputedNode>(bar).unwrap().rect;
+    assert_eq!(rect[2], 3.0, "3 px wide");
+    assert_eq!(rect[0], outer[0], "at the leading edge");
+    assert_eq!([rect[1], rect[3]], [outer[1], outer[3]], "over the full height");
+    let resolver = world.resource::<regia_ui::ThemeResolver>();
+    assert_eq!(
+        world.get::<Themed>(bar).unwrap().background,
+        resolver.resolved_theme().unwrap().color("color.info"),
+        "an unmarked toast is an info toast"
+    );
+}
+
+#[test]
+fn toast_hover_pauses_the_timeout() {
+    let (mut app, toast) = toast_app();
+    let remaining = |app: &App| app.world().get::<Toast>(toast).expect("still shown").remaining;
+    let step = |app: &mut App, frames: usize| {
+        let before = app.world().get::<Toast>(toast).expect("still shown").remaining;
+        for _ in 0..frames {
+            app.update();
+        }
+        before - app.world().get::<Toast>(toast).expect("still shown").remaining
+    };
+    assert!((step(&mut app, 10) - 0.16).abs() < 1e-4, "ages at 16 ms a frame");
+    let rect = app.world().get::<ComputedNode>(toast).unwrap().rect;
+    let point_at = |app: &mut App, x: f32, y: f32| {
+        app.world_mut().write_message(regia_platform::CursorMoved {
+            window: Entity::PLACEHOLDER,
+            position: (f64::from(x), f64::from(y)),
+            timestamp: Default::default(),
+        });
+        settle(app);
+    };
+    point_at(&mut app, rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    // Longer than the whole time-out.
+    let held = remaining(&app);
+    step(&mut app, 400);
+    assert_eq!(remaining(&app), held, "no time passes under the pointer");
+    point_at(&mut app, rect[0] + rect[2] + 300.0, rect[1] + rect[3] + 300.0);
+    assert!(
+        (step(&mut app, 10) - 0.16).abs() < 1e-4,
+        "resumes where it stopped"
+    );
+    // Focus on something inside the toast holds it the same way.
+    let action = tile(&mut app, toast, None);
+    settle(&mut app);
+    app.world_mut().resource_mut::<FocusState>().focused = Some(action);
+    settle(&mut app);
+    let held = remaining(&app);
+    step(&mut app, 400);
+    assert_eq!(remaining(&app), held, "no time passes while it has focus");
+    app.world_mut().resource_mut::<FocusState>().focused = None;
+    for _ in 0..300 {
+        app.update();
+    }
+    assert!(app.world().get_entity(toast).is_err(), "then it times out");
+}
+
+#[test]
+fn split_key_step_is_five_percent() {
+    for (axis, back, forward, cross) in [
+        (SplitAxis::Horizontal, "ArrowLeft", "ArrowRight", "ArrowDown"),
+        (SplitAxis::Vertical, "ArrowUp", "ArrowDown", "ArrowRight"),
+    ] {
+        let mut app = app();
+        let root = column(&mut app);
+        let (split, _, _) = spawn_split(&mut app.world_mut().commands(), root, axis, 0.5);
+        app.world_mut().flush();
+        {
+            let world = app.world_mut();
+            let mut style = world.get_mut::<NodeStyle>(split).unwrap();
+            style.0.size = [Dimension::Points(408.0), Dimension::Points(408.0)];
+            style.0.flex_shrink = 0.0;
+            let mut s = world.get_mut::<Split>(split).unwrap();
+            s.min_ratio = 0.4;
+        }
+        settle(&mut app);
+        let divider = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<Entity, With<SplitDivider>>();
+            q.iter(world).next().unwrap()
+        };
+        app.world_mut().resource_mut::<FocusState>().focused = Some(divider);
+        settle(&mut app);
+        let ratio = |app: &App| app.world().get::<Split>(split).unwrap().ratio;
+        key(&mut app, forward);
+        assert!(
+            (ratio(&app) - 0.55).abs() < 1e-5,
+            "{axis:?} forward: {}",
+            ratio(&app)
+        );
+        key(&mut app, back);
+        key(&mut app, back);
+        assert!(
+            (ratio(&app) - 0.45).abs() < 1e-5,
+            "{axis:?} back: {}",
+            ratio(&app)
+        );
+        assert_eq!(focused(&app), Some(divider), "the divider keeps focus");
+        for _ in 0..8 {
+            key(&mut app, back);
+        }
+        assert!(
+            (ratio(&app) - 0.4).abs() < 1e-5,
+            "{axis:?} minimum: {}",
+            ratio(&app)
+        );
+        key(&mut app, cross);
+        assert!(
+            (ratio(&app) - 0.4).abs() < 1e-5,
+            "{axis:?}: the other axis does nothing"
         );
     }
 }

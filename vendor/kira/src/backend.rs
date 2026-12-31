@@ -5,8 +5,10 @@ pub mod cpal;
 pub mod mock;
 mod renderer;
 pub(crate) mod resources;
+mod rt_hook;
 
 pub use renderer::*;
+pub use rt_hook::{Guard as RtGuard, install_rt_hook, rt_hook_entries};
 
 #[cfg(feature = "cpal")]
 /// The default backend used by [`AudioManager`](crate::AudioManager)s.

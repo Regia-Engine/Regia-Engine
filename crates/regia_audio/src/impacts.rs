@@ -14,6 +14,9 @@
 //! per-step cap on new impacts and the loop fade; `regia_framework::physics_audio` applies them to
 //! physics contacts.
 //!
+//! A prefab can name its recordings with [`ImpactSetRef`]. Contacts try the struck side's entry
+//! for the requested kind, then the other side's, then the usual material resolution (ADR-15953).
+//!
 //! The bank is a `.impactbank.ron` file (v1, `docs/formats/impactbank.md`): an [`ImpactBankDef`].
 //!
 //! Provenance: the curves are original design (levels in dB per doubling, like the footstep bank of
@@ -22,6 +25,7 @@
 //! power `μ N v` (textbook dry friction).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 use regia_core::math::{Rng, Vec3};
 use regia_ecs::prelude::*;
@@ -81,6 +85,23 @@ impl ImpactBankError {
             Self::Sounds(_) => "impactbank_sounds",
         }
     }
+}
+
+/// A prefab or entity's contact-sound set in the active bank's `materials` table.
+#[derive(Component, Reflect, Default, Debug, Clone, PartialEq, Eq)]
+#[reflect(Component, Default)]
+pub struct ImpactSetRef {
+    /// Bank key for this asset's recordings.
+    pub set: String,
+}
+
+/// Stable name of a selected set, retained across bank edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImpactSetName {
+    /// A key in the bank's `materials` table.
+    Named(Arc<str>),
+    /// The authored material names of an unordered pair.
+    Pair([Arc<str>; 2]),
 }
 
 /// The sounds of one material (or one material pair).
@@ -459,6 +480,8 @@ pub fn impactbank_schema_fingerprint() -> String {
 /// Where a contact's set came from (the fallback chain of [`ImpactBank::resolve`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ImpactSource {
+    /// A prefab or entity reference, with the role that won selection.
+    Asset(ImpactAssetRole),
     /// The pair's own entry.
     Pair,
     /// The first material's set.
@@ -469,11 +492,35 @@ pub enum ImpactSource {
     Default,
 }
 
+/// Role of the entity supplying a contact sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ImpactAssetRole {
+    /// The slower body, or lower collider bits for equal speeds.
+    Struck,
+    /// The other body when the struck body lacks this sound kind.
+    Other,
+    /// The destructible that emitted a break.
+    Destructible,
+}
+
+impl ImpactAssetRole {
+    /// Stable agent protocol name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Struck => "struck",
+            Self::Other => "other",
+            Self::Destructible => "destructible",
+        }
+    }
+}
+
 impl ImpactSource {
     /// Lowercase name for logs and the agent protocol.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Asset(_) => "asset",
             Self::Pair => "pair",
             Self::First => "first",
             Self::Second => "second",
@@ -501,6 +548,13 @@ pub enum ContactLoop {
 }
 
 impl ContactLoop {
+    fn sound(self, set: &ImpactSet) -> Option<&str> {
+        match self {
+            Self::Scrape => set.scrape.as_deref(),
+            Self::Roll => set.roll.as_deref(),
+        }
+    }
+
     /// Lowercase name for logs and the agent protocol.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -509,6 +563,28 @@ impl ContactLoop {
             Self::Roll => "roll",
         }
     }
+}
+
+/// A selected loop, with its mix settings and diagnostic identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedImpactLoop<'a> {
+    /// Registered clip name.
+    pub sound: &'a str,
+    /// Base level of the selected set.
+    pub volume_db: f32,
+    /// Base pitch ratio.
+    pub pitch: f32,
+    /// Resolution rule that selected this set.
+    pub source: ImpactSource,
+    /// Retainable set name.
+    pub set: ImpactSetName,
+}
+
+fn contact_roles(assets: [Option<&str>; 2]) -> [(Option<&str>, ImpactAssetRole); 2] {
+    [
+        (assets[0], ImpactAssetRole::Struck),
+        (assets[1], ImpactAssetRole::Other),
+    ]
 }
 
 /// One contact the bank turns into an impact (borrowed names, no allocation).
@@ -540,6 +616,8 @@ pub struct ImpactPlay {
     pub materials: (String, String),
     /// Where the set came from.
     pub source: ImpactSource,
+    /// Name of the set at playback time.
+    pub set: ImpactSetName,
     /// The variant index in the list.
     pub variant: usize,
     /// The variant's sound name.
@@ -560,6 +638,22 @@ pub struct ImpactPlay {
     pub started: bool,
 }
 
+/// String buffers from the oldest log record, reused when the next contact is logged.
+#[derive(Clone, Debug, Default)]
+struct ContactStrings {
+    materials: (String, String),
+    sound: String,
+}
+
+impl From<ImpactPlay> for ContactStrings {
+    fn from(old: ImpactPlay) -> Self {
+        Self {
+            materials: old.materials,
+            sound: old.sound,
+        }
+    }
+}
+
 /// A loop's level and pitch for one step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoopLevel {
@@ -577,7 +671,8 @@ pub struct LoopLevel {
 pub struct ImpactBank {
     def: ImpactBankDef,
     /// Material names in order (index = [`SetKey::Material`]).
-    material_index: Vec<String>,
+    material_index: Vec<Arc<str>>,
+    pair_names: Vec<[Arc<str>; 2]>,
     /// The emitter contact sounds play through (range, rolloff, bus).
     pub emitter: AudioEmitter,
     /// The last variant per `(body, set, breaking)` key (breaks never store one), each with its
@@ -589,6 +684,7 @@ pub struct ImpactBank {
     history_seq: u64,
     rng: Rng,
     recent: VecDeque<ImpactPlay>,
+    recycled: ContactStrings,
     played: u64,
     breaks: u64,
 }
@@ -627,7 +723,12 @@ impl ImpactBank {
     /// [`ImpactBankDef::validate`] for authored data).
     #[must_use]
     pub fn new(def: ImpactBankDef) -> Self {
-        let material_index = def.materials.keys().cloned().collect();
+        let material_index = def.materials.keys().map(|s| Arc::from(s.as_str())).collect();
+        let pair_names = def
+            .pairs
+            .iter()
+            .map(|p| [Arc::from(p.a.as_str()), Arc::from(p.b.as_str())])
+            .collect();
         let emitter = AudioEmitter {
             min_distance: 1.0,
             max_distance: def.max_distance_m,
@@ -640,11 +741,13 @@ impl ImpactBank {
         Self {
             def,
             material_index,
+            pair_names,
             emitter,
             history: HashMap::new(),
             history_seq: 0,
             rng: Rng::new(IMPACT_SEED),
             recent: VecDeque::with_capacity(IMPACT_LOG_LEN),
+            recycled: ContactStrings::default(),
             played: 0,
             breaks: 0,
         }
@@ -714,13 +817,55 @@ impl ImpactBank {
             (b, ImpactSource::Second),
             (self.def.default_material.as_str(), ImpactSource::Default),
         ] {
-            if let Ok(i) = self.material_index.binary_search_by(|m| m.as_str().cmp(name))
-                && let Some(set) = self.def.materials.get(name)
-            {
+            if let Some((i, set)) = self.named_set(name) {
                 return Some((SetKey::Material(i), source, set));
             }
         }
         None
+    }
+
+    /// Resolves the impact entry without allocating or advancing the variant history.
+    /// Asset names are ordered struck side first, other side second.
+    #[must_use]
+    pub fn resolve_impact(
+        &self,
+        a: &str,
+        b: &str,
+        assets: [Option<&str>; 2],
+    ) -> Option<(SetKey, ImpactSource, &ImpactSet)> {
+        self.resolve_kind(a, b, contact_roles(assets), |s| !s.impacts.is_empty())
+    }
+
+    fn named_set(&self, name: &str) -> Option<(usize, &ImpactSet)> {
+        let i = self
+            .material_index
+            .binary_search_by(|m| m.as_ref().cmp(name))
+            .ok()?;
+        Some((i, self.def.materials.get(name)?))
+    }
+
+    fn set_name(&self, key: SetKey) -> ImpactSetName {
+        match key {
+            SetKey::Material(i) => ImpactSetName::Named(self.material_index[i].clone()),
+            SetKey::Pair(i) => ImpactSetName::Pair(self.pair_names[i].clone()),
+        }
+    }
+
+    fn resolve_kind<const N: usize>(
+        &self,
+        a: &str,
+        b: &str,
+        assets: [(Option<&str>, ImpactAssetRole); N],
+        supplies: impl Fn(&ImpactSet) -> bool,
+    ) -> Option<(SetKey, ImpactSource, &ImpactSet)> {
+        for (name, role) in assets {
+            if let Some((i, set)) = name.and_then(|name| self.named_set(name))
+                && supplies(set)
+            {
+                return Some((SetKey::Material(i), ImpactSource::Asset(role), set));
+            }
+        }
+        self.resolve(a, b)
     }
 
     /// The impact level of an impulse and approach speed, dB relative to the set, within the
@@ -822,21 +967,57 @@ impl ImpactBank {
     #[must_use]
     pub fn loop_sound(&self, a: &str, b: &str, kind: ContactLoop) -> Option<(&str, f32, f32)> {
         let (_, _, set) = self.resolve(a, b)?;
-        let sound = match kind {
-            ContactLoop::Scrape => set.scrape.as_deref(),
-            ContactLoop::Roll => set.roll.as_deref(),
-        }?;
+        let sound = kind.sound(set)?;
         Some((sound, set.volume_db, set.pitch.max(0.01)))
+    }
+
+    /// Resolves a loop for optional asset sets in struck-body then other-body order.
+    /// Returned names share the bank's storage and require no heap allocation.
+    #[must_use]
+    pub fn loop_with_assets(
+        &self,
+        a: &str,
+        b: &str,
+        assets: [Option<&str>; 2],
+        kind: ContactLoop,
+    ) -> Option<ResolvedImpactLoop<'_>> {
+        let (key, source, set) =
+            self.resolve_kind(a, b, contact_roles(assets), |s| kind.sound(s).is_some())?;
+        Some(ResolvedImpactLoop {
+            sound: kind.sound(set)?,
+            volume_db: set.volume_db,
+            pitch: set.pitch.max(0.01),
+            source,
+            set: self.set_name(key),
+        })
     }
 
     /// Picks the variant, level and pitch of an impact without playing it; advances the body's
     /// history (its next impact on that set will not repeat the variant). `None` below the
     /// curve minimums or when no set (or no variant) resolves.
     pub fn plan_impact(&mut self, contact: &ImpactContact<'_>) -> Option<ImpactPlay> {
+        self.plan_impact_with_assets(contact, [None; 2])
+    }
+
+    /// Plans an impact, trying the struck and other entity's named sets before the materials.
+    pub fn plan_impact_with_assets(
+        &mut self,
+        contact: &ImpactContact<'_>,
+        assets: [Option<&str>; 2],
+    ) -> Option<ImpactPlay> {
+        self.plan_contact_into(contact, assets, &mut ContactStrings::default())
+    }
+
+    fn plan_contact_into(
+        &mut self,
+        contact: &ImpactContact<'_>,
+        assets: [Option<&str>; 2],
+        buffers: &mut ContactStrings,
+    ) -> Option<ImpactPlay> {
         let curve_db = self.impact_db(contact.impulse_ns, contact.normal_speed_m_s)?;
         let pitch_curve = self.impact_pitch(contact.normal_speed_m_s);
         let (key, source, list_len, levels) = {
-            let (key, source, set) = self.resolve(contact.material_a, contact.material_b)?;
+            let (key, source, set) = self.resolve_impact(contact.material_a, contact.material_b, assets)?;
             (key, source, set.impacts.len(), SetLevels::from_set(set))
         };
         let (variant, volume_db, pitch) = self.pick_levels(
@@ -845,12 +1026,17 @@ impl ImpactBank {
             &levels,
             (curve_db, pitch_curve),
         )?;
-        let sound = self.variant_sound(contact.material_a, contact.material_b, variant, false)?;
+        self.variant_sound(key, variant, false)?
+            .clone_into(&mut buffers.sound);
+        contact.material_a.clone_into(&mut buffers.materials.0);
+        contact.material_b.clone_into(&mut buffers.materials.1);
+        let ContactStrings { materials, sound } = std::mem::take(buffers);
         Some(ImpactPlay {
             body: contact.body,
             kind: "impact",
-            materials: (contact.material_a.to_string(), contact.material_b.to_string()),
+            materials,
             source,
+            set: self.set_name(key),
             variant,
             sound,
             curve_db,
@@ -885,6 +1071,18 @@ impl ImpactBank {
         position: Vec3,
         seed: u64,
     ) -> Option<ImpactPlay> {
+        self.plan_break_with_asset(fx_tag, magnitude, position, seed, None)
+    }
+
+    /// Plans a break, preferring explicit break recordings from the destructible's set.
+    pub fn plan_break_with_asset(
+        &mut self,
+        fx_tag: &str,
+        magnitude: f32,
+        position: Vec3,
+        seed: u64,
+        asset: Option<&str>,
+    ) -> Option<ImpactPlay> {
         // A non-finite magnitude is not an impulse. `f32::max` turns NaN into the floor and
         // `impact_db` turns infinity into "no curve", and the old `unwrap_or(0.0)` still played.
         if !magnitude.is_finite() {
@@ -904,7 +1102,12 @@ impl ImpactBank {
         let curve_db = if raw.is_nan() { 0.0 } else { clamp_curve_db(raw, c) };
         let (material, key, source, list_len, levels) = {
             let material = self.destruction_material(fx_tag).to_string();
-            let (key, source, set) = self.resolve(&material, &material)?;
+            let (key, source, set) = self.resolve_kind(
+                &material,
+                &material,
+                [(asset, ImpactAssetRole::Destructible)],
+                |s| !s.breaks.is_empty(),
+            )?;
             let list_len = if set.breaks.is_empty() {
                 set.impacts.len()
             } else {
@@ -918,12 +1121,13 @@ impl ImpactBank {
         let picked = self.pick_levels((0, key, true), list_len, &levels, (curve_db, 1.0));
         self.rng = bank_rng;
         let (variant, volume_db, pitch) = picked?;
-        let sound = self.variant_sound(&material, &material, variant, true)?;
+        let sound = self.variant_sound(key, variant, true)?.to_owned();
         Some(ImpactPlay {
             body: 0,
             kind: "break",
             materials: (fx_tag.to_string(), material),
             source,
+            set: self.set_name(key),
             variant,
             sound,
             curve_db,
@@ -1002,14 +1206,17 @@ impl ImpactBank {
     }
 
     /// The chosen variant's name. `breaks` uses the break list when it is not empty.
-    fn variant_sound(&self, a: &str, b: &str, variant: usize, breaks: bool) -> Option<String> {
-        let (_, _, set) = self.resolve(a, b)?;
+    fn variant_sound(&self, key: SetKey, variant: usize, breaks: bool) -> Option<&str> {
+        let set = match key {
+            SetKey::Material(i) => self.def.materials.get(self.material_index[i].as_ref())?,
+            SetKey::Pair(i) => &self.def.pairs[i].set,
+        };
         let list = if breaks && !set.breaks.is_empty() {
             &set.breaks
         } else {
             &set.impacts
         };
-        list.get(variant).cloned()
+        list.get(variant).map(String::as_str)
     }
 
     /// Plays a planned impact or break at its position through the emitter pipeline and logs it.
@@ -1024,6 +1231,17 @@ impl ImpactBank {
         sounds: Option<&SoundAssets>,
         mut play: ImpactPlay,
     ) -> Result<ImpactPlay, AudioError> {
+        self.start_play(audio, sounds, &mut play)?;
+        self.log(play.clone());
+        Ok(play)
+    }
+
+    fn start_play(
+        &self,
+        audio: &mut Audio,
+        sounds: Option<&SoundAssets>,
+        play: &mut ImpactPlay,
+    ) -> Result<(), AudioError> {
         let _span = tracing::trace_span!("impact_play").entered();
         if let Some(asset) = sounds.and_then(|s| s.by_name(&play.sound)) {
             let params = PlaybackParams {
@@ -1035,6 +1253,10 @@ impl ImpactBank {
             let started = audio.start_asset_at(asset, params, play.position, &self.emitter)?;
             play.started = started.is_some();
         }
+        Ok(())
+    }
+
+    fn log(&mut self, play: ImpactPlay) {
         if play.started {
             if play.kind == "break" {
                 self.breaks += 1;
@@ -1042,11 +1264,39 @@ impl ImpactBank {
                 self.played += 1;
             }
         }
-        if self.recent.len() == IMPACT_LOG_LEN {
-            self.recent.pop_front();
+        if self.recent.len() == IMPACT_LOG_LEN
+            && let Some(old) = self.recent.pop_front()
+        {
+            self.recycled = old.into();
         }
-        self.recent.push_back(play.clone());
-        Ok(play)
+        self.recent.push_back(play);
+    }
+
+    /// Plays a physics contact and borrows the resulting log entry. Reuses the evicted entry's
+    /// strings after warm-up. The selection and log allocate only when history or string storage
+    /// needs to grow. Mixer voice setup is separate. Asset names are ordered struck side first.
+    ///
+    /// # Errors
+    /// The mixer's error when the voice cannot start.
+    pub fn play_contact(
+        &mut self,
+        audio: &mut Audio,
+        sounds: Option<&SoundAssets>,
+        contact: &ImpactContact<'_>,
+        assets: [Option<&str>; 2],
+    ) -> Result<Option<&ImpactPlay>, AudioError> {
+        let mut buffers = std::mem::take(&mut self.recycled);
+        let plan = self.plan_contact_into(contact, assets, &mut buffers);
+        self.recycled = buffers;
+        let Some(mut play) = plan else {
+            return Ok(None);
+        };
+        if let Err(error) = self.start_play(audio, sounds, &mut play) {
+            self.recycled = play.into();
+            return Err(error);
+        }
+        self.log(play);
+        Ok(self.recent.back())
     }
 
     /// Plans and plays an impact. `Ok(None)` when nothing resolves or it is below the minimums.
@@ -1199,6 +1449,70 @@ mod tests {
             normal_speed_m_s: speed,
             position: Vec3::ZERO,
         }
+    }
+
+    #[test]
+    fn asset_overrides_resolve_independently_for_each_kind() {
+        use ImpactAssetRole::{Destructible, Other, Struck};
+
+        let mut def = def();
+        def.pairs[0].set.roll = Some("pair_roll".into());
+        def.materials.insert(
+            "door".into(),
+            ImpactSet {
+                breaks: vec!["hinge".into()],
+                ..ImpactSet::new(vec!["door_hit".into()])
+            },
+        );
+        def.materials.insert(
+            "wheel".into(),
+            ImpactSet {
+                roll: Some("wheel_roll".into()),
+                ..ImpactSet::default()
+            },
+        );
+        let mut bank = ImpactBank::new(def);
+        let hit = contact("metal", "wood", 5.0, 5.0);
+        let both = [Some("door"), Some("wood")];
+        for (assets, expected_source) in [
+            (both, ImpactSource::Asset(Struck)),
+            ([None, Some("door")], ImpactSource::Asset(Other)),
+            ([Some("missing"), Some("door")], ImpactSource::Asset(Other)),
+            ([Some("missing"), None], ImpactSource::Pair),
+            ([Some("wheel"), None], ImpactSource::Pair),
+            ([Some("wheel"), Some("door")], ImpactSource::Asset(Other)),
+        ] {
+            let play = bank.plan_impact_with_assets(&hit, assets).expect("hit");
+            assert_eq!(play.source, expected_source);
+            if matches!(expected_source, ImpactSource::Asset(_)) {
+                assert_eq!(play.sound, "door_hit");
+                assert_eq!(play.set, ImpactSetName::Named("door".into()));
+            } else {
+                assert!(play.sound.starts_with("clank_"));
+            }
+        }
+        let scrape = bank
+            .loop_with_assets("metal", "wood", both, ContactLoop::Scrape)
+            .expect("scrape");
+        assert_eq!(
+            (scrape.source, scrape.sound),
+            (ImpactSource::Asset(Other), "wood_scrape")
+        );
+        let roll = bank
+            .loop_with_assets("wood", "metal", [Some("door"), None], ContactLoop::Roll)
+            .expect("roll");
+        assert_eq!((roll.source, roll.sound), (ImpactSource::Pair, "pair_roll"));
+        assert_eq!(roll.set, ImpactSetName::Pair(["metal".into(), "wood".into()]));
+        let explicit = bank
+            .plan_break_with_asset("concrete_chunks", 8.0, Vec3::ZERO, 7, Some("door"))
+            .expect("break");
+        assert_eq!(explicit.source, ImpactSource::Asset(Destructible));
+        assert_eq!(explicit.sound, "hinge");
+        let inherited = bank
+            .plan_break_with_asset("concrete_chunks", 8.0, Vec3::ZERO, 7, Some("wood"))
+            .expect("break");
+        assert!(inherited.sound.starts_with("metal_"));
+        assert_eq!(inherited.source, ImpactSource::First);
     }
 
     #[test]

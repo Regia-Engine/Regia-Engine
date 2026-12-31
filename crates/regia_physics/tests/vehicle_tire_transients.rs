@@ -8,79 +8,27 @@
 //! carries them: no low-speed oscillation, released steering that comes back, the thrust of a fixed
 //! camber on flat ground, and a pinned trajectory.
 
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
-use rapier3d::dynamics::RigidBodyBuilder;
-use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
-use regia_physics::PhysicsWorld;
-use regia_physics::convert::to_rapier_vec3;
 use regia_physics::vehicle::{Vehicle, VehicleConfig, VehicleInput};
 use regia_physics::vehicle_drivetrain::{Drivetrain, DrivetrainConfig};
 use regia_physics::vehicle_tire::{
     CombinedSlip, LateralCurve, SlipTire, TireModel, steering_torques_into, total_steering_torque,
 };
+use regia_physics::{BodyDescriptor, ColliderDescriptor, PhysicsWorld};
 
 const DT: f32 = 1.0 / 60.0;
 
-/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
+/// Steps the selected backend once.
 fn step(physics: &mut PhysicsWorld) {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-    {
-        physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt: DT,
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
+    physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
 }
-
 /// A world with a flat plane at y = 0, 4 km across.
 fn flat_world() -> PhysicsWorld {
     let mut physics = PhysicsWorld::default();
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -0.5, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    colliders.insert_with_parent(ColliderBuilder::cuboid(2000.0, 0.5, 2000.0).build(), body, bodies);
+    let body = physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -0.5, 0.0)));
+    physics.spawn_collider(&ColliderDescriptor::cuboid(2000.0, 0.5, 2000.0), Some(body));
     physics
 }
-
 /// The default car with these tires front and rear, no rolling resistance.
 fn slip_car(front: SlipTire, rear: SlipTire) -> VehicleConfig {
     let mut config = VehicleConfig {
@@ -92,7 +40,6 @@ fn slip_car(front: SlipTire, rear: SlipTire) -> VehicleConfig {
     }
     config
 }
-
 /// A car settled on its springs, then pushed to `speed` m/s straight ahead (−Z).
 fn rolling(config: VehicleConfig, speed: f32) -> (PhysicsWorld, Vehicle) {
     let mut physics = flat_world();
@@ -104,9 +51,7 @@ fn rolling(config: VehicleConfig, speed: f32) -> (PhysicsWorld, Vehicle) {
             .expect("update");
         step(&mut physics);
     }
-    if let Some(body) = physics.bodies.get_mut(vehicle.chassis().to_handle()) {
-        body.set_linvel(to_rapier_vec3(Vec3::new(0.0, 0.0, -speed)), true);
-    }
+    physics.set_body_linear_velocity(vehicle.chassis(), Vec3::new(0.0, 0.0, -speed), true);
     (physics, vehicle)
 }
 
@@ -114,7 +59,6 @@ fn drive(physics: &mut PhysicsWorld, vehicle: &mut Vehicle, input: VehicleInput)
     vehicle.update(physics, input, DT).expect("update");
     step(physics);
 }
-
 /// How often the step-to-step change of `values` reverses: a ringing signal reverses nearly every
 /// step, a settling one a few times. Changes under `floor` are noise and skipped.
 fn reversals(values: &[f32], floor: f32) -> usize {
@@ -132,7 +76,6 @@ fn reversals(values: &[f32], floor: f32) -> usize {
     }
     count
 }
-
 /// The front-left lateral force and the yaw rate of a car rolling at 0.5 m/s with the wheels
 /// turned, over 600 steps.
 fn walking_turn(tire: SlipTire) -> (Vec<f32>, Vec<f32>) {
@@ -152,7 +95,6 @@ fn walking_turn(tire: SlipTire) -> (Vec<f32>, Vec<f32>) {
     }
     (force, yaw)
 }
-
 #[test]
 fn a_relaxed_car_turning_at_walking_speed_neither_rings_nor_grows() {
     let no_lag = SlipTire {
@@ -192,7 +134,6 @@ fn a_relaxed_car_turning_at_walking_speed_neither_rings_nor_grows() {
         );
     }
 }
-
 #[test]
 fn released_steering_returns_toward_center() {
     for curve in [
@@ -245,7 +186,6 @@ fn released_steering_returns_toward_center() {
         }
     }
 }
-
 #[test]
 fn camber_thrust_on_flat_ground_matches_the_closed_form() {
     let tire = SlipTire {
@@ -282,7 +222,6 @@ fn camber_thrust_on_flat_ground_matches_the_closed_form() {
     let state = vehicle.state(&physics).expect("state");
     assert!(state.translation.x.abs() < 0.05, "{}", state.translation);
 }
-
 #[test]
 fn every_transient_at_its_default_changes_no_bit() {
     let explicit = SlipTire {
@@ -324,7 +263,6 @@ fn every_transient_at_its_default_changes_no_bit() {
     let base = run(SlipTire::default());
     assert_eq!(run(readout_only), base);
 }
-
 /// The transient trajectory digest: a scripted run of a geared car whose tires use every
 /// transient (relaxation, trail, camber, the slip-weighted rear).
 fn transient_trace() -> u64 {
@@ -393,56 +331,7 @@ fn transient_trace() -> u64 {
     }
     hash
 }
-
 #[test]
 fn two_transient_runs_give_the_same_trajectory() {
     assert_eq!(transient_trace(), transient_trace());
-}
-
-/// Linux x86_64 with deterministic math (ADR-4773).
-///
-/// The v4 tire path's `tan`, `atan`, `cos`, `asin` and `exp` go through the deterministic kernels
-/// (with the platform calls it was `0x7b6a_597b_8cb2_230d`), and the relaxation gain is
-/// `1 − e^(−x)` in f64 (ADR-5128). A grip-clamped side force scales its camber part with the
-/// clamp, and a slow sliding tire uses the brush trail at its slip angle; with those two tire
-/// changes reverted the run gives `0xd8f4_e36a_0659_a01e` (ADR-7298).
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism"),
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-const PIN_TRANSIENT: u64 = 0xdbbe_45de_a132_27b8;
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism"),
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-#[test]
-fn the_transient_trajectory_keeps_its_pinned_bits() {
-    let trace = transient_trace();
-    assert_eq!(trace, PIN_TRANSIENT, "transient trajectory digest {trace:#018x}");
-}
-
-/// `PIN_TRANSIENT` with `physics-cross-platform-determinism` on (rapier's `enhanced-determinism`
-/// float path): one value for every target (ADR-10139).
-#[cfg(all(
-    feature = "physics-cross-platform-determinism",
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-const PIN_TRANSIENT_ENHANCED: u64 = 0x9031_b0b3_3a86_7c10;
-
-#[cfg(all(
-    feature = "physics-cross-platform-determinism",
-    any(not(feature = "phys_v2"), feature = "rapier")
-))]
-#[test]
-fn the_transient_trajectory_keeps_its_enhanced_determinism_bits() {
-    let trace = transient_trace();
-    assert_eq!(
-        trace, PIN_TRANSIENT_ENHANCED,
-        "enhanced-determinism transient trajectory digest {trace:#018x}"
-    );
 }

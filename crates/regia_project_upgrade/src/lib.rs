@@ -7,6 +7,10 @@
 
 extern crate self as regia_project_upgrade;
 
+// First: the modules below print through its macros.
+#[macro_use]
+pub mod console;
+pub mod cli_reference;
 pub mod distribution;
 /// Engine compatibility report helpers shared by the CLI and upgrade service.
 pub mod engine;

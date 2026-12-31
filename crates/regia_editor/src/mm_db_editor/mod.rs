@@ -36,11 +36,13 @@ mod tests_b;
 pub mod timeline;
 
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 use regia_animation::motion_matching::{MotionDatabaseSource, SchemaSource};
 use regia_asset_pipeline::motiondb_cook::{MemoryInputs, MotionDbInputs, ProjectInputs};
 use regia_ecs::prelude::*;
 
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::command::{EditorCommand, UndoStack};
 use crate::editor_jobs::WorkerJob;
 use model::{RebuildError, RebuildReport};
@@ -57,7 +59,7 @@ pub const COMMENTS_WARNING: &str = crate::ron_comments::MOVED_WARNING;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MmDbError {
     /// `no_database_open`, `bad_path`, `not_found`, `bad_source`, `unsaved_changes`,
-    /// `save_failed`, `no_project`, `rebuild_running`, `no_rebuild`, `job_start_failed`, or an
+    /// `save_failed`, `disk_changed`, `no_project`, `rebuild_running`, `no_rebuild`, `job_start_failed`, or an
     /// op code (`bad_value`, `bad_index`, `unknown_group`, `unknown_tag`, `duplicate`, `too_many`).
     pub code: &'static str,
     /// What is wrong.
@@ -98,6 +100,12 @@ pub struct MmDbEditor {
     pub doc: Option<MotionDatabaseSource>,
     /// The document as opened or last saved.
     saved: Option<MotionDatabaseSource>,
+    /// The file as the document was opened from or last saved to it.
+    disk: Option<DiskBase>,
+    /// The last save was refused because the file changed on disk: the window offers Keep mine.
+    pub(super) disk_conflict: bool,
+    /// [`Self::comments_moved`] of a revision, so drawing the window does not work it out again.
+    moved: std::sync::Mutex<Option<(u64, usize)>>,
     /// Which document is open: undo entries of another document do nothing.
     session: u64,
     /// Bumped by every document change (edit, undo, redo, open).
@@ -110,6 +118,9 @@ pub struct MmDbEditor {
     pub rebuild: Option<RebuildView>,
     /// Window state.
     pub ui: panel::PanelState,
+    /// Last drawn window rectangle `[x, y, width, height]` in points. `None` until the window
+    /// has been shown at a finite positive size, or when a layout without a record is applied.
+    pub placed_rect: Option<[f32; 4]>,
 }
 
 impl MmDbEditor {
@@ -135,6 +146,10 @@ impl MmDbEditor {
     fn recover(&mut self, path: Option<PathBuf>, doc: MotionDatabaseSource) {
         self.session += 1;
         self.revision += 1;
+        // The recovered text may be older than the file, which nothing has read since: the file
+        // as it is now is what a save replaces.
+        self.disk = path.as_deref().and_then(|path| DiskBase::read(path).ok());
+        self.disk_conflict = false;
         self.path = path;
         self.saved = None;
         self.doc = Some(doc);
@@ -152,21 +167,41 @@ impl MmDbEditor {
         if !self.comments_warning {
             return 0;
         }
-        match (&self.path, &self.doc) {
-            (Some(path), Some(doc)) => {
-                canonical_text(doc).map_or(0, |text| crate::ron_comments::pending_moved(path, &text))
-            }
-            _ => 0,
+        let mut known = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((revision, moved)) = *known
+            && revision == self.revision
+        {
+            return moved;
         }
+        let moved = self
+            .doc
+            .as_ref()
+            .and_then(|doc| canonical_text(doc).ok())
+            .map_or(0, |text| {
+                crate::ron_comments::carry_comments(self.disk_text(), &text).moved
+            });
+        *known = Some((self.revision, moved));
+        moved
     }
 
-    fn load(&mut self, path: PathBuf, doc: MotionDatabaseSource, comments: bool) {
+    /// The text of the file as the document was opened from or last saved to it.
+    fn disk_text(&self) -> &str {
+        self.disk
+            .as_ref()
+            .and_then(|disk| disk.bytes.as_deref())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn load(&mut self, path: PathBuf, doc: MotionDatabaseSource, text: String) {
         self.session += 1;
         self.revision += 1;
+        self.comments_warning = crate::abilities_panel::form::has_comments(&text);
+        self.disk = Some(DiskBase::new(&path, text.into_bytes()));
+        self.disk_conflict = false;
         self.path = Some(path);
         self.saved = Some(doc.clone());
         self.doc = Some(doc);
-        self.comments_warning = comments;
         self.rebuild = None;
         self.ui.reset();
     }
@@ -241,13 +276,12 @@ pub fn open(world: &mut World, path: &Path, discard: bool) -> Result<(), MmDbErr
             "the open database has unsaved changes: save it, or open with discard",
         ));
     }
-    let text = std::fs::read_to_string(path)
+    let text = regia_agent::confined_fs::read_to_string(path)
         .map_err(|e| MmDbError::new("not_found", format!("cannot read {}: {e}", path.display())))?;
     let doc =
         MotionDatabaseSource::from_ron_str(&text).map_err(|e| MmDbError::new("bad_source", e.to_string()))?;
-    let comments = crate::abilities_panel::form::has_comments(&text);
     let mut editor = world.get_resource_or_insert_with(MmDbEditor::default);
-    editor.load(path.to_path_buf(), doc, comments);
+    editor.load(path.to_path_buf(), doc, text);
     editor.toast = format!("opened {}", path.display());
     Ok(())
 }
@@ -258,8 +292,18 @@ pub fn open(world: &mut World, path: &Path, discard: bool) -> Result<(), MmDbErr
 ///
 /// # Errors
 ///
-/// `no_database_open`, `bad_path`, `bad_source`, `save_failed`.
+/// `no_database_open`, `bad_path`, `bad_source`, `save_failed`, or `disk_changed`: the file is no
+/// longer what the document was opened from or last saved as, and nothing is written.
 pub fn save(world: &mut World, path: Option<&Path>) -> Result<PathBuf, MmDbError> {
+    save_with(world, path, false)
+}
+
+/// [`save`]; with `overwrite` ("keep mine") a file that changed on disk is replaced too.
+///
+/// # Errors
+///
+/// As [`save`], without `disk_changed` when `overwrite` is set.
+pub fn save_with(world: &mut World, path: Option<&Path>, overwrite: bool) -> Result<PathBuf, MmDbError> {
     let mut editor = world
         .get_resource_mut::<MmDbEditor>()
         .filter(|e| e.is_open())
@@ -274,26 +318,33 @@ pub fn save(world: &mut World, path: Option<&Path>) -> Result<PathBuf, MmDbError
     // Saving over the file the document was opened from keeps that file's comments (ADR-10209); a
     // save to another path writes the canonical text.
     let text = if editor.path.as_deref() == Some(path.as_path()) {
-        crate::ron_comments::carry_over_file(&path, &canonical).text
+        if overwrite {
+            crate::ron_comments::carry_over_file(&path, &canonical).text
+        } else {
+            crate::ron_comments::carry_comments(editor.disk_text(), &canonical).text
+        }
     } else {
         canonical
     };
-    write_atomic(&path, &text).map_err(|e| MmDbError::new("save_failed", e))?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| MmDbError::new("save_failed", format!("cannot create {}: {e}", parent.display())))?;
+    }
+    let saved = match save_checked(&path, editor.disk.as_ref(), Some(text.as_bytes()), overwrite) {
+        Ok(saved) => saved,
+        Err(e) => {
+            editor.disk_conflict = matches!(e, CheckedSaveError::Conflict { .. });
+            return Err(MmDbError::new(e.code(), e.to_string()));
+        }
+    };
     editor.path = Some(path.clone());
     editor.saved = Some(doc);
+    editor.disk = Some(saved.base);
+    editor.disk_conflict = false;
+    editor.moved = std::sync::Mutex::default();
     editor.comments_warning = crate::ron_comments::comment_count(&text) > 0;
     editor.toast = format!("saved {}", path.display());
     Ok(path)
-}
-
-/// Writes `text` to `path` through a temp file and a rename (a reader never sees half a file).
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("ron.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
 /// A snapshot edit of the document on the shared undo stack. It belongs to the document it was
@@ -319,6 +370,16 @@ impl MmDbEdit {
 }
 
 impl EditorCommand for MmDbEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::session(
+            crate::command::scope::MOTION_DATABASE,
+            self.session,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(world, self.session, &self.after);
     }
@@ -377,7 +438,7 @@ pub fn edit(
         before,
         after,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     let mut stack = world.get_resource_or_insert_with(UndoStack::new);
     stack.push(Box::new(command));
     Ok(true)

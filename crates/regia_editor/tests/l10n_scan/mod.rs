@@ -246,6 +246,11 @@ const PATHS: &[(&str, usize)] = &[
     ("a11y_audit::spoken_only", 2),
     ("a11y_audit::warning_glyph", 2),
     ("a11y_audit::named_drag_value", 1),
+    // The themed controls of `icons` and `controls`.
+    ("icon_button", 3),
+    ("icon_only_button", 3),
+    ("controls::button", 2),
+    ("controls::text_field", 2),
     // The `agent_parity` action helpers that take display text (spec 126 § 13.1, ADR-10810).
     ("action_button_text", 2),
     ("action_selectable", 2),

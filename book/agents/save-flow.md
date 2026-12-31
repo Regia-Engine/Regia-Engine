@@ -41,7 +41,8 @@ app.insert_resource(SaveStore::new(SteamRemoteStorage::new(&steam)));
   files `save.save` always wrote. `regia_steam` ships `SteamRemoteStorage` (`steam_remote`, files
   `saves/<slot>.frts`) and `LocalSaveBackend` (`user_dir`). The bytes are the unchanged save
   container (magic `FRTS`, version, payload, CRC-32), so a slot moves between stores as is. The
-  autosave on suspend goes to the store too.
+  autosave on suspend goes to the store too; it writes only while a level is played
+  ([Gameplay](gameplay.md), `AutosaveWhen`).
 - **Requests.** `SaveRequest::{Save, Load, Delete, QuickSave, QuickLoad}` are drained once per
   frame in `Last`, in the order they were written; each gets one `SaveOutcome`.
 - **Quicksave.** `QuickSaveConfig { slot: "Quick", save_action: "QuickSave", load_action:

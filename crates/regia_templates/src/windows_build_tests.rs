@@ -432,7 +432,7 @@ fn the_manifest_and_the_icon_are_found_where_the_templates_put_them() {
     assert_eq!(
         icon_path(&root, Some("art/app.png")),
         Some(root.join("art/app.png")),
-        "the configured path wins, existing or not (a missing one warns at build time)"
+        "the configured path wins, existing or not (a missing one fails the build)"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -500,22 +500,32 @@ const ICON_CAP_BLOCKS: [&str; 2] = [
      \x20   };\n",
 ];
 
-/// The SPDX first line the script gained with ADR-10225 (MIT-0, template code). Removing it gives
-/// the f46515d58 text back.
+/// The script as it was before a configured icon it could not use failed the build. The blocks
+/// above and below are cut from this text, so they stay valid when the current script changes.
+const BEFORE_ICON_ERROR: &str = include_str!("windows_build_before_icon_error.rs.txt");
+
+/// The SPDX first line the script gained with ADR-10225 (MIT-0, template code). Removing it from
+/// [`BEFORE_ICON_ERROR`] gives the text before it back.
 const SPDX_BLOCKS: [&str; 1] = ["// SPDX-License-Identifier: MIT-0\n"];
 
 #[test]
 fn an_unchanged_earlier_script_is_recognised_and_an_edited_one_is_not() {
     let current = crate::WINDOWS_BUILD_SCRIPT;
+    for script in [current, BEFORE_ICON_ERROR] {
+        assert!(
+            script.starts_with(SPDX_BLOCKS[0]),
+            "the script starts with its SPDX line"
+        );
+    }
     assert!(
-        current.starts_with(SPDX_BLOCKS[0]),
-        "the script starts with its SPDX line"
+        crate::is_earlier_windows_build_script(BEFORE_ICON_ERROR),
+        "the script that only warned about an unusable configured icon"
     );
     assert!(
-        crate::is_earlier_windows_build_script(&current.replacen(SPDX_BLOCKS[0], "", 1)),
-        "the f46515d58 script (before the SPDX line)"
+        crate::is_earlier_windows_build_script(&BEFORE_ICON_ERROR.replacen(SPDX_BLOCKS[0], "", 1)),
+        "the script before the SPDX line"
     );
-    let mut earlier = current.to_owned();
+    let mut earlier = BEFORE_ICON_ERROR.to_owned();
     for block in SPDX_BLOCKS
         .into_iter()
         .chain(ADR_5181_BLOCKS)

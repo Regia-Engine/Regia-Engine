@@ -194,6 +194,8 @@ async fn mcp_disabled_tool_call_is_refused() {
         app: "toolset-test".into(),
     };
     regia_agent::endpoint::write(&agent_dir, &endpoint, token).expect("endpoint");
+    regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+        .expect("assistant fixture credential");
     let worker = std::thread::spawn(move || {
         while let Ok(inbound) = server.inbox.recv() {
             let method = inbound.request.method;
@@ -252,7 +254,7 @@ fn new_project_core_mcp_entry_requires_explicit_flag() {
     for (name, opt_in) in [("Default Tools", false), ("Core Tools", true)] {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_regia"));
         command
-            .args(["new", name, "--template", "quick", "--path"])
+            .args(["new", name, "--template", "quick", "--no-fetch", "--path"])
             .arg(&root);
         if opt_in {
             command.arg("--mcp-core-toolsets");
@@ -344,6 +346,8 @@ async fn mcp_tools_list_ignores_unknown_toolset_and_reports_it() {
         app: "toolset-live-ns".into(),
     };
     regia_agent::endpoint::write(&agent_dir, &endpoint, token).expect("endpoint");
+    regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+        .expect("assistant fixture credential");
     let register_plugin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = std::sync::Arc::clone(&register_plugin);
     let worker = std::thread::spawn(move || {

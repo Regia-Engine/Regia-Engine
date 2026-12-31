@@ -6,7 +6,7 @@
 //! `regia_physics` (cosmetic-only subset, `docs/specs/15-physics.md` § 1); this crate spawns
 //! everything else.
 //!
-//! - [`format`](mod@format): the frozen `.vfx.ron` v6 asset (`docs/formats/vfx-ron.md`). Older versions
+//! - [`format`](mod@format): the versioned `.vfx.ron` asset (`docs/formats/vfx-ron.md`). Older versions
 //!   migrate on load.
 //! - [`sim`]: CPU spawn scheduling — deterministic counts, budgets, LOD.
 //! - [`gpu`]: compute simulation (ring pool, curl noise, depth collision), bitonic sort,
@@ -72,6 +72,8 @@ pub mod ambient;
 pub mod atlas;
 pub mod atmos_presets;
 pub mod combat;
+pub mod coverage;
+pub mod cpu_fallback;
 pub mod crash;
 pub mod curves;
 pub mod debris_mesh;
@@ -87,6 +89,7 @@ pub mod events;
 pub mod evidence;
 pub mod fire_light;
 pub mod format;
+mod frame_clock;
 pub mod glass;
 pub mod gpu;
 pub mod hover;
@@ -150,7 +153,7 @@ pub use hover::{HoverSurface, HoverWash, hover_intensity};
 pub use impact_site::{DamageSwap, ImpactDetail, ImpactSitePlugin, ImpactSiteSpec, ImpactSites};
 pub use measure::{EffectMetrics, assert_effect_plausible, measure_effect};
 pub use medium::{VfxAtmosphere, VfxMedium};
-pub use plugin::{SpawnEffect, VfxLook, VfxPlugin, VfxSettings, VfxView};
+pub use plugin::{SpawnEffect, VfxCrowdCaps, VfxLook, VfxPlugin, VfxSettings, VfxView};
 pub use plume::{PlumeKind, ThrusterPlume};
 pub use precip::PrecipResolution;
 pub use precip::{
@@ -167,8 +170,9 @@ pub use showcase::showcase_effects;
 pub use timing::GpuTimer;
 pub use trails::{TrailRig, TrailStyle};
 pub use weather::{
-    CloudLookOverride, PrecipitationKind, PrecipitationRates, WEATHER_PRESETS, Weather, WeatherClock,
-    WeatherConfig, WeatherConfigError, WeatherPlugin, WeatherState, drive_cloud_weather, level_clouds,
+    CloudLookOverride, ParticulateConfig, ParticulateLook, PrecipitationKind, PrecipitationRates, VfxHandle,
+    WEATHER_PRESETS, Weather, WeatherClock, WeatherConfig, WeatherConfigError, WeatherPlugin, WeatherState,
+    drive_cloud_weather, level_clouds, migrate_weather_config_ron,
 };
 
 /// Rust and WGSL struct rows of the particle harness and precipitation shaders: the host type of each
@@ -178,6 +182,7 @@ pub fn shader_contract_rows() -> Vec<regia_render::ContractRow> {
     let mut rows = offscreen::contract_rows();
     rows.extend(precip::contract_rows());
     rows.extend(ambient::contract_rows());
+    rows.extend(gpu::layout::water_surface_contract_rows());
     rows
 }
 // Forward decals: which path shades each decal and the forward pass's copy (ADR-3255).
@@ -200,6 +205,9 @@ pub use damage_atlas::{damage_decal_cell_image, damage_decal_cell_key};
 pub use decal::DECAL_FOOTSTEP_NAMES_MAX;
 pub use decal_format::{DECAL_SURFACE_NAME_MAX, validate_surface_name};
 pub use probe::{DeterministicEffectSim, apply_param_overrides};
+// Effects sized for many explosions at once.
+pub mod blasts;
+pub use blasts::{blast, blast_effects, ground_ring};
 // Named effect inputs: three layers over the v9 parameter list (ADR-15107).
 pub mod inputs;
 pub use inputs::{
@@ -207,3 +215,20 @@ pub use inputs::{
     load_saved_overrides, sample_track, saved_overrides,
 };
 pub use probe::ParticleReadback;
+// Host art for particles: textures, texture arrays, UV rects and particle materials (ADR-16083).
+pub mod art;
+pub use art::{ArtImage, VfxArtError, VfxTexture};
+/// CPU and GPU particle state for the same seeded effect (ADR-16460).
+pub mod parity;
+// High-speed velocity-inheriting trails, far flashes, shock-front rings and persistent fire (ADR-15935).
+pub mod impact_fx;
+pub use fire_light::FIRE_LIGHT_PERSISTENT;
+pub use impact_fx::{
+    AttachedEmitter, AttachedEmitterLinks, AttachedEmitterStatus, AttachedHeatHaze, FarFlashExposure,
+    FarFlashSnapshot, FarFlashSpec, FarFlashes, HighSpeedTrailSpec, ImpactDebrisSpec, ImpactEffectHandle,
+    ImpactEffectSetSpec, ImpactEjectaSpec, ImpactFxPlugin, MAX_FAR_FLASH_RADIANCE, MAX_PERSISTENT_FIRE_SEATS,
+    PersistentFireBand, PersistentFireLod, PersistentFireSite, PersistentFireSiteReport,
+    PersistentFireSiteSpec, PersistentFireSites, ShockFrontRingSpec, ShockFrontRingState, ShockFrontRings,
+    attached_heat_haze_def, high_speed_trail_def, spawn_impact_effect_set,
+};
+pub use sim::DistortionMode;

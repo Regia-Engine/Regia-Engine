@@ -200,9 +200,12 @@ pub fn scrub_report_with(text: &str, homes: &[String]) -> String {
     redact_local_network(&redact_emails(&redact_secrets(&scrub_with(text, homes))))
 }
 
-/// `text` with email addresses (`ann@example.com`, percent-encoded `ann%40example.com`) replaced
-/// by `[email]`. An address needs a dot in its domain and a final label of at least two letters,
-/// so `user@localhost` and `crate@1.2.3` stay. Borrows `text` when nothing matched.
+/// `text` with email addresses (`ann@example.com`, `zoë@bücher.example`, percent-encoded
+/// `ann%40example.com`) replaced by `[email]`. An address needs a dot in its domain and a final
+/// label of at least two letters (of any script, or an `xn--` label), so `user@localhost` and
+/// `crate@1.2.3` stay. Letters that touch the address are taken as part of it, except after a
+/// final label in ASCII letters (`ann@example.com谢谢` keeps `谢谢`). Borrows `text` when nothing
+/// matched.
 #[must_use]
 pub fn redact_emails(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
@@ -212,39 +215,18 @@ pub fn redact_emails(text: &str) -> Cow<'_, str> {
     while at < bytes.len() {
         let sep = if bytes[at] == b'@' {
             1
-        } else if bytes[at] == b'%'
-            && bytes
-                .get(at + 1..at + 3)
-                .is_some_and(|h| h.eq_ignore_ascii_case(b"40"))
-        {
+        } else if escape_at(bytes, at, b"40") {
             3
         } else {
             at += 1;
             continue;
         };
-        let local_start = {
-            let mut i = at;
-            while i > copied && is_email_local_byte(bytes[i - 1]) {
-                i -= 1;
-            }
-            i
-        };
+        // `@` and `%` are whole characters, so every offset here is a char boundary.
         let domain_start = at + sep;
-        let mut domain_end = domain_start;
-        while domain_end < bytes.len()
-            && (bytes[domain_end].is_ascii_alphanumeric() || matches!(bytes[domain_end], b'.' | b'-'))
-        {
-            domain_end += 1;
-        }
-        // Sentence punctuation after the address is not part of it.
-        while domain_end > domain_start && matches!(bytes[domain_end - 1], b'.' | b'-') {
-            domain_end -= 1;
-        }
-        let domain = &text[domain_start..domain_end];
-        let tld_ok = domain.rsplit_once('.').is_some_and(|(host, tld)| {
-            !host.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
-        });
-        if local_start < at && tld_ok {
+        let found = email_domain_end(text, domain_start)
+            .map(|end| (email_local_start(text, copied, at), end))
+            .filter(|(start, _)| *start < at);
+        if let Some((local_start, domain_end)) = found {
             out.push_str(&text[copied..local_start]);
             out.push_str(REDACTED_EMAIL);
             copied = domain_end;
@@ -260,9 +242,104 @@ pub fn redact_emails(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Whether `b` may be part of an email's local part (`ann.lee+tag`, percent escapes).
-fn is_email_local_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+/// Where the local part that ends at `at` starts, not before `from`: `ann.lee+tag`, letters of any
+/// script, percent escapes, and an apostrophe between two letters or digits (`sean.o'neil`; a
+/// quote that opens the address is not part of it).
+fn email_local_start(text: &str, from: usize, at: usize) -> usize {
+    let mut start = at;
+    let mut chars = text[from..at].char_indices().rev().peekable();
+    // The character after the one looked at.
+    let mut next = None;
+    while let Some((i, c)) = chars.next() {
+        let inside = is_email_letter(c)
+            || matches!(c, '.' | '_' | '%' | '+' | '-')
+            || (c == '\''
+                && next.is_some_and(is_email_letter)
+                && chars.peek().is_some_and(|&(_, before)| is_email_letter(before)));
+        if !inside {
+            break;
+        }
+        start = from + i;
+        next = Some(c);
+    }
+    start
+}
+
+/// Where the email domain that starts at `start` ends, `None` when the text there is no domain
+/// with a dot and a final label of letters. Letters may be percent-encoded UTF-8 (`b%C3%BCcher`).
+fn email_domain_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    // The length of the domain character at `i`, 0 when there is none.
+    let step = |i: usize| -> usize {
+        // An escaped byte of a character that is not ASCII: `%80` to `%FF`.
+        if bytes.get(i) == Some(&b'%')
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| matches!(b, b'8' | b'9' | b'a'..=b'f' | b'A'..=b'F'))
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        {
+            return 3;
+        }
+        text[i..]
+            .chars()
+            .next()
+            .filter(|&c| is_email_letter(c) || matches!(c, '.' | '-'))
+            .map_or(0, char::len_utf8)
+    };
+    let mut end = start;
+    while step(end) > 0 {
+        end += step(end);
+    }
+    // Sentence punctuation after the address is not part of it.
+    end = start + text[start..end].trim_end_matches(['.', '-']).len();
+    let (host, last) = text[start..end].rsplit_once('.')?;
+    if host.is_empty() {
+        return None;
+    }
+    // A final label is in one script: other letters right after an ASCII one are the text going on.
+    let ascii = last.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let after = last.as_bytes().get(ascii);
+    if ascii >= 2 && after.is_none_or(|b| !b.is_ascii() || *b == b'%') {
+        return Some(end - last.len() + ascii);
+    }
+    let punycode = last
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--") && last.len() > 4);
+    // Letters of another script, each a character or an escaped byte.
+    let label = end - last.len();
+    let (mut i, mut letters) = (label, 0);
+    while i < end {
+        if bytes[i] != b'%' && !text[i..].starts_with(|c: char| c.is_alphabetic() || is_mark(c)) {
+            break;
+        }
+        letters += 1;
+        i += step(i);
+    }
+    (punycode || (i == end && letters >= 2)).then_some(end)
+}
+
+/// Whether `c` may be part of a word in an email address: a letter or digit of any script, or a
+/// mark on one.
+fn is_email_letter(c: char) -> bool {
+    c.is_alphanumeric() || is_mark(c)
+}
+
+/// Whether `c` is a combining mark of a common script: a decomposed `ë` is `e` and U+0308.
+fn is_mark(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0300..=0x036f
+            | 0x0483..=0x0487
+            | 0x0591..=0x05bd
+            | 0x064b..=0x065f
+            | 0x0900..=0x0963
+            | 0x0981..=0x0dff
+            | 0x0e31..=0x0e4e
+            | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20ff
+            | 0xfe20..=0xfe2f
+    )
 }
 
 /// Whether `b` may be part of a key name: ASCII letters, digits and the separators `_`, `-`, `.`.
@@ -507,6 +584,10 @@ pub use secrets::{
     hold_registry_for_test, log_snapshot, registered_secrets, scrub_args, scrub_crash, scrub_log,
     scrub_settings, set_code_prefixes,
 };
+
+#[path = "privacy_share.rs"]
+mod share;
+pub use share::{HIDDEN_HOST, HIDDEN_PATH, HIDDEN_PROJECT, ShareNames};
 
 #[cfg(test)]
 mod tests {

@@ -21,7 +21,21 @@ use regia_audio::{
 struct CountingAlloc;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -383,4 +397,92 @@ fn refused_irs_carry_documented_codes_and_never_panic() {
         .expect_err("2 s is over the 1.5 s mobile cap");
     assert_eq!(long.code(), "ir_too_long");
     assert!(audio.impulse_responses().is_empty());
+}
+
+/// The output device can change its rate in the middle of a crossfade. The slots then stay silent, the fade still
+/// ends, and the kernel prepared for the new rate is taken.
+#[test]
+fn a_rate_change_during_a_crossfade_still_takes_the_next_kernel() {
+    let other_rate = 44_100;
+    let ir = room(0.2, 3);
+    let old = kernel(&ir);
+    let new = ConvolutionKernel::prepare(&ir, other_rate, ConvolutionTier::Desktop).expect("kernel");
+    for clears in [false, true] {
+        let (builder, mut handle) =
+            ConvolutionEffectBuilder::new(RATE, Some(ConvolutionSlot::new(Arc::clone(&old), 0.0)), 1.0, None);
+        let mut effect = builder.into_effect();
+        let info = kira::info::MockInfoBuilder::new().build();
+        let run = |effect: &mut Box<dyn kira::effect::Effect>, rate: u32, blocks: usize| {
+            let mut energy = 0.0;
+            for block in 0..blocks {
+                let mut buffer = sine_block(block * CONVOLUTION_PARTITION, CONVOLUTION_PARTITION, 440.0);
+                effect.process(&mut buffer, 1.0 / f64::from(rate), &info);
+                energy += buffer.iter().map(|f| f64::from(f.left).powi(2)).sum::<f64>();
+            }
+            energy
+        };
+        let next = (!clears).then(|| Arc::clone(&old));
+        handle.set_kernel(None, next, 0.0, 1.0).expect("swap queued");
+        assert!(run(&mut effect, RATE, 4) > 0.0);
+        assert!(handle.stats().crossfading);
+        effect.on_change_sample_rate(other_rate);
+        run(&mut effect, other_rate, 4);
+        handle.collect();
+        handle
+            .set_kernel(None, Some(Arc::clone(&new)), 0.0, 0.05)
+            .expect("swap queued");
+        run(&mut effect, other_rate, 100);
+        let stats = handle.stats();
+        assert!(
+            !stats.crossfading && !stats.rate_mismatch,
+            "clears {clears}: {stats:?}"
+        );
+        assert_eq!((stats.swaps, stats.crossfades_done), (2, 2), "clears {clears}");
+        assert!(
+            run(&mut effect, other_rate, 20) > 0.0,
+            "clears {clears}: the new kernel is heard"
+        );
+    }
+}
+
+/// A damaged impulse response is an error for both loaders, never a panic or an unbounded decode.
+#[test]
+fn a_damaged_encoded_ir_is_refused_like_any_sound() {
+    let wav = |channels: u16, rate: u32, data: &[u8]| -> Vec<u8> {
+        [
+            b"RIFF".as_slice(),
+            &(36 + data.len() as u32).to_le_bytes(),
+            b"WAVEfmt ",
+            &16u32.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &channels.to_le_bytes(),
+            &rate.to_le_bytes(),
+            &rate.wrapping_mul(2).to_le_bytes(),
+            &2u16.to_le_bytes(),
+            &16u16.to_le_bytes(),
+            b"data",
+            &(data.len() as u32).to_le_bytes(),
+            data,
+        ]
+        .concat()
+    };
+    let data = [1u8; 64];
+    for (channels, rate) in [(0xf601, 48_000), (1, 0), (1, u32::MAX)] {
+        let bytes = wav(channels, rate, &data);
+        let plain = ImpulseResponse::from_encoded_bytes(&bytes).expect_err("refused");
+        let tier = ImpulseResponse::from_encoded_bytes_for_tier(&bytes, ConvolutionTier::Desktop, RATE)
+            .expect_err("refused");
+        assert_eq!(
+            plain.code(),
+            "ir_truncated",
+            "{channels} channels, {rate} Hz: {plain}"
+        );
+        assert_eq!(plain, tier, "{channels} channels, {rate} Hz");
+    }
+    // A chunk that declares more than the address space of a 32-bit target.
+    let mut huge = wav(1, 48_000, &data)[..12].to_vec();
+    huge.extend_from_slice(b"JUNK");
+    huge.extend_from_slice(&u32::MAX.to_le_bytes());
+    let error = ImpulseResponse::from_encoded_bytes(&huge).expect_err("no data chunk");
+    assert_eq!(error.code(), "ir_truncated");
 }

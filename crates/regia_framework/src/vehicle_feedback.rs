@@ -225,8 +225,14 @@ pub struct VehicleFeedbackPlugin;
 
 impl Plugin for VehicleFeedbackPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<RumbleRequest>()
-            .add_systems(FixedUpdate, update_vehicle_feedback.after(drive_vehicles));
+        crate::impact_dials::install(app.world_mut());
+        app.add_message::<RumbleRequest>().add_systems(
+            FixedUpdate,
+            (
+                crate::impact_dials::apply_impact_dials.before(update_vehicle_feedback),
+                update_vehicle_feedback.after(drive_vehicles),
+            ),
+        );
     }
 }
 

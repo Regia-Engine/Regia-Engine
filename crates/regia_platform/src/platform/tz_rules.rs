@@ -55,24 +55,13 @@ impl Transition {
             minute: minute as u8,
         })
     }
-
-    /// The rule's local wall time in `year`, as seconds since the Unix epoch read as if the local
-    /// clock were UTC.
-    fn local_seconds(self, year: i64) -> i64 {
-        let first = days_from_civil(year, i64::from(self.month), 1);
-        // Day of week of the first of the month: 1970-01-01 was a Thursday (4).
-        let first_dow = (first + 4).rem_euclid(7);
-        let delta = (i64::from(self.day_of_week) - first_dow).rem_euclid(7);
-        let mut day = 1 + delta + (i64::from(self.week) - 1) * 7;
-        let length = days_in_month(year, i64::from(self.month));
-        while day > length {
-            day -= 7;
-        }
-        (first + day - 1) * 86_400 + i64::from(self.hour) * 3_600 + i64::from(self.minute) * 60
-    }
 }
 
 /// A Windows zone: the bias values in minutes west of UTC and the two rules.
+///
+/// Tests use this wrapper. The Windows reader builds `WindowsZoneRules` from the registry
+/// itself, so a non-test Windows build does not construct this type.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ZoneRules {
     pub(crate) bias: i32,
@@ -84,36 +73,42 @@ pub(crate) struct ZoneRules {
     pub(crate) daylight: Option<Transition>,
 }
 
+#[cfg(test)]
 impl ZoneRules {
     /// The local UTC offset in seconds (east positive) at `unix_secs`.
+    ///
+    /// The calendar arithmetic lives in `regia_core::windows_tz`, so a historical table and this
+    /// one recurring rule share one evaluation.
     pub(crate) fn offset_seconds(&self, unix_secs: i64) -> i32 {
-        let standard_offset = -(self.bias + self.standard_bias) * 60;
-        let (Some(standard), Some(daylight)) = (self.standard, self.daylight) else {
-            return standard_offset;
+        let nth = |rule: Transition| {
+            regia_core::windows_tz::WindowsDstTransition::nth_weekday(
+                rule.month,
+                rule.week,
+                rule.day_of_week,
+                rule.hour,
+                rule.minute,
+            )
         };
-        let daylight_offset = -(self.bias + self.daylight_bias) * 60;
-        let year = civil_year(unix_secs + i64::from(standard_offset));
-        // The daylight rule is in standard local time, the standard rule in daylight local time.
-        let starts = daylight.local_seconds(year) - i64::from(standard_offset);
-        let ends = standard.local_seconds(year) - i64::from(daylight_offset);
-        let in_daylight = if starts < ends {
-            (starts..ends).contains(&unix_secs)
-        } else {
-            // Southern hemisphere: daylight time spans the new year.
-            unix_secs >= starts || unix_secs < ends
-        };
-        if in_daylight {
-            daylight_offset
-        } else {
-            standard_offset
+        if let Some(rules) = regia_core::windows_tz::WindowsZoneRules::try_new(
+            self.bias,
+            self.standard_bias,
+            self.daylight_bias,
+            self.standard.and_then(nth),
+            self.daylight.and_then(nth),
+        ) {
+            return rules.offset_seconds(unix_secs);
         }
+        let minutes = self.bias.saturating_add(self.standard_bias);
+        minutes.saturating_neg().saturating_mul(60)
     }
 }
 
+#[cfg(test)]
 fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
+#[cfg(test)]
 fn days_in_month(year: i64, month: i64) -> i64 {
     match month {
         2 if is_leap(year) => 29,
@@ -124,6 +119,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 }
 
 /// Days from 1970-01-01 to the civil date (proleptic Gregorian).
+#[cfg(test)]
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -135,6 +131,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// The civil year of `secs` since the Unix epoch.
+#[cfg(test)]
 fn civil_year(secs: i64) -> i64 {
     let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);

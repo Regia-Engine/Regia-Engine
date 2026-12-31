@@ -107,7 +107,7 @@ fn perf_step_time_20000_bodies() {
 
     let first = measure(&mut app, "first frame (create 20k)", 1);
     assert_eq!(
-        app.world().resource::<PhysicsWorld>().bodies.len(),
+        app.world().resource::<PhysicsWorld>().body_count(),
         COUNT + 1,
         "every body exists"
     );

@@ -266,11 +266,12 @@ impl LegacyCanvas {
     }
 
     /// The node moves the grips asked for since the layout was read: a note follows a header drag
-    /// ([`LayoutEvent::FrameMoved`]) and a folded reroute follows its point (document edits, one
-    /// per node). Any frame resize — including left and top grips that shift `min` — goes to
-    /// `note_boxes` as view state instead, and returning a frame to its default fit clears its
-    /// entry. A point added or removed on a guided wire is put back: the points are the document's
-    /// reroutes, which the grips do not add or delete.
+    /// ([`LayoutEvent::FrameMoved`]) and every other node whose position lies inside the frame
+    /// before that drag (including a folded reroute) moves by the same delta. A point drag already
+    /// in `moves` wins over that carry. Any frame resize — including left and top grips that shift
+    /// `min` — goes to `note_boxes` as view state instead, and returning a frame to its default fit
+    /// clears its entry. A point added or removed on a guided wire is put back: the points are the
+    /// document's reroutes, which the grips do not add or delete.
     pub fn moves(
         &mut self,
         graph: &ProcGraph,
@@ -288,8 +289,23 @@ impl LegacyCanvas {
             if header_moved {
                 let offset = note_boxes.get(note).map_or([0.0, 0.0], |v| v.offset);
                 let target = [f.min[0] - offset[0], f.min[1] - offset[1]];
-                if moved([n.at.0 as f32, n.at.1 as f32], target) {
+                let old = [n.at.0 as f32, n.at.1 as f32];
+                if moved(old, target) {
+                    let delta = [target[0] - old[0], target[1] - old[1]];
                     moves.insert(*note, (f64::from(target[0]), f64::from(target[1])));
+                    // The frame in `layout` is already at the dragged position. Shift it back by
+                    // the note's delta to recover the rectangle that contained the other nodes.
+                    let old_min = [f.min[0] - delta[0], f.min[1] - delta[1]];
+                    let old_max = [f.max[0] - delta[0], f.max[1] - delta[1]];
+                    for (&id, node) in &graph.nodes {
+                        if id == *note || moves.contains_key(&id) {
+                            continue;
+                        }
+                        let at = [node.at.0 as f32, node.at.1 as f32];
+                        if crate::graph_kit::frames::holds(old_min, old_max, at) {
+                            moves.insert(id, (f64::from(at[0] + delta[0]), f64::from(at[1] + delta[1])));
+                        }
+                    }
                 }
             } else {
                 let offset = [f.min[0] - n.at.0 as f32, f.min[1] - n.at.1 as f32];
@@ -523,7 +539,21 @@ mod tests {
             travel: egui::vec2(10.0, 20.0),
         }];
         let moves = canvas.moves(&g, &events, &mut note_boxes);
-        assert_eq!(moves, vec![(11, (210.0, 30.0)), (20, (-30.0, 20.0))]);
+        // The widened frame holds nodes 1, 10, 13, 14, 15 and 16. Reroute 11 is inside too,
+        // but its point drag is the move that sticks. 2, 3 and 12 sit outside the frame.
+        assert_eq!(
+            moves,
+            vec![
+                (1, (10.0, 20.0)),
+                (10, (110.0, 20.0)),
+                (11, (210.0, 30.0)),
+                (13, (60.0, 20.0)),
+                (14, (70.0, 20.0)),
+                (15, (80.0, 20.0)),
+                (16, (90.0, 20.0)),
+                (20, (-30.0, 20.0)),
+            ]
+        );
         assert_eq!(
             note_boxes.get(&20).map(|b| b.size[0]),
             Some(NOTE_MIN_WIDTH + 50.0)
@@ -615,10 +645,24 @@ mod tests {
         canvas.layout.set_frame(frame, moved_frame.clone()).expect("set");
         let events = [LayoutEvent::FrameMoved { frame, travel }];
         let moves = canvas.moves(&g, &events, &mut note_boxes);
-        assert_eq!(moves, vec![(20, (0.0, 15.0))]);
+        // The resized frame, shifted back by the header travel, holds 1, 10, 13, 14, 15 and 16.
+        // Reroute 11 at x = 200 is outside that rectangle.
+        assert_eq!(
+            moves,
+            vec![
+                (1, (40.0, 15.0)),
+                (10, (140.0, 15.0)),
+                (13, (90.0, 15.0)),
+                (14, (100.0, 15.0)),
+                (15, (110.0, 15.0)),
+                (16, (120.0, 15.0)),
+                (20, (0.0, 15.0)),
+            ]
+        );
 
         let old_at = g.nodes.get(&20).expect("note").at;
-        g.nodes.get_mut(&20).expect("note").at = moves[0].1;
+        let note_at = moves.iter().find(|(id, _)| *id == 20).expect("note move").1;
+        g.nodes.get_mut(&20).expect("note").at = note_at;
         let after_move = LegacyCanvas::new(&g, 9, &note_boxes);
         let after_f = after_move.layout.frame(after_move.frames[0].0).expect("frame");
         assert_eq!(after_f.min, moved_frame.min);
@@ -630,6 +674,35 @@ mod tests {
         let undo_f = after_undo.layout.frame(after_undo.frames[0].0).expect("frame");
         assert_eq!(undo_f.min, left_top.min);
         assert_eq!(undo_f.max, left_top.max);
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_note_drag_carries_contained_nodes() {
+        let g = sample();
+        let mut note_boxes = BTreeMap::new();
+        let mut canvas = LegacyCanvas::new(&g, 1, &note_boxes);
+        let (frame, _) = canvas.frames[0];
+        let f = canvas.layout.frame(frame).cloned().expect("frame");
+        let moved_frame = CommentFrame {
+            title: f.title.clone(),
+            min: [f.min[0] + 10.0, f.min[1] + 20.0],
+            max: [f.max[0] + 10.0, f.max[1] + 20.0],
+        };
+        canvas.layout.set_frame(frame, moved_frame).expect("set");
+        let moves = canvas.moves(
+            &g,
+            &[LayoutEvent::FrameMoved {
+                frame,
+                travel: egui::vec2(10.0, 20.0),
+            }],
+            &mut note_boxes,
+        );
+        let at = |id| moves.iter().find(|(n, _)| *n == id).map(|(_, p)| *p);
+        assert_eq!(at(1), Some((10.0, 20.0)), "a node inside the frame travels");
+        assert_eq!(at(10), Some((110.0, 20.0)), "a folded reroute inside travels");
+        assert_eq!(at(11), None, "a node outside the frame stays");
+        assert_eq!(at(2), None, "a node outside the frame stays");
+        assert_eq!(at(20), Some((-30.0, 20.0)));
     }
 
     #[test]

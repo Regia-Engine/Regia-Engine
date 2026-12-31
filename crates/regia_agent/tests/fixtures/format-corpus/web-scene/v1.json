@@ -1,0 +1,104 @@
+{
+  "schema": "regia.web_scene/1",
+  "format_version": 1,
+  "name": "beach",
+  "scene": "assets/levels/beach.level.ron",
+  "range_mode": "chunk_files",
+  "packs": [
+    {
+      "version": 1,
+      "file": "beach.fpak",
+      "size": 929018,
+      "hash": "d4f828fb32b6f65159b9c661b9948495f2c4c7046cfa2670d47634de87aac60d",
+      "chunk_size": 262144,
+      "chunks": [
+        "efb0f448bd4b242a4e057a8841750b4665904ecebbcd7d98e43cfa97dcdf0cce",
+        "ca5f66a693411c390c696517cb8bf4a4a3a9dd0fb543b565ffcc3cd12a271af1",
+        "bfee2e75b517d59c8378f30d8f5a282fd32bdd530e579781b84e734bc957c0f8",
+        "ea43fe11185eaad683c719b86ee31529a6e74982ee3a970abfc7c36955909dda"
+      ]
+    },
+    {
+      "version": 1,
+      "file": "rocks.vgpack",
+      "size": 300004,
+      "hash": "c40adc50318bb8fa84af97cd5e841dffe9d0c9e4587da3ef8e75426b76d298af",
+      "chunk_size": 262144,
+      "chunks": [
+        "894ab52b4d2b487847fb0381e94e3328c4b52ff443204a6d956f72ba024a3ce1",
+        "921cc0e59a315fff267c0131b9dd1bf52e2ef21c45835c754a8e608330244fe0"
+      ]
+    }
+  ],
+  "assets": [
+    {
+      "pack": "beach.fpak",
+      "role": "gameplay",
+      "deps": [],
+      "low_variant": null,
+      "entry": {
+        "id": "ba637364-f99f-7094-1e4b-60f7ae1a8713",
+        "path": "assets/levels/beach.level.ron",
+        "type_path": "regia_scene::Level",
+        "offset": 4096,
+        "compressed_size": 14,
+        "uncompressed_size": 14,
+        "compressed": false,
+        "entry_hash": 10223864125398867949
+      }
+    },
+    {
+      "pack": "beach.fpak",
+      "role": "visual",
+      "deps": [],
+      "low_variant": null,
+      "entry": {
+        "id": "5f48e298-2b9e-689b-3341-933f17b326cb",
+        "path": "assets/meshes/far.glb#Mesh0",
+        "type_path": "regia_render::Mesh",
+        "offset": 28672,
+        "compressed_size": 900000,
+        "uncompressed_size": 900000,
+        "compressed": false,
+        "entry_hash": 13079089762322582632
+      }
+    },
+    {
+      "pack": "beach.fpak",
+      "role": "visual",
+      "deps": [],
+      "low_variant": null,
+      "entry": {
+        "id": "18ff518f-5e00-f384-9142-f2e0e616d8e0",
+        "path": "assets/textures/sand.ktx2",
+        "type_path": "regia_asset::CookedTexture",
+        "offset": 8192,
+        "compressed_size": 20000,
+        "uncompressed_size": 20000,
+        "compressed": false,
+        "entry_hash": 815646340970457433
+      }
+    },
+    {
+      "pack": "rocks.vgpack",
+      "role": "visual",
+      "deps": [],
+      "low_variant": null,
+      "entry": {
+        "id": "3a3e2f30-fd96-1d87-4249-c219c61a9705",
+        "path": "cooked/rocks.vgpack",
+        "type_path": "webvg-pack",
+        "offset": 0,
+        "compressed_size": 300004,
+        "uncompressed_size": 300004,
+        "compressed": false,
+        "entry_hash": 18066342949123001028
+      }
+    }
+  ],
+  "startup": [
+    "assets/levels/beach.level.ron",
+    "assets/textures/sand.ktx2"
+  ],
+  "cells": []
+}

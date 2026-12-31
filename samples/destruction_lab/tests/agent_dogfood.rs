@@ -516,3 +516,82 @@ fn host_chunk_capture_shows_cooling_faces_and_socket_effects() {
     assert!(red[0] > red[1] && red[1] > red[2], "cut faces must cool: {red:?}");
     assert!(spark_pixels > 0, "an attached effect must reach the upper strip");
 }
+
+#[test]
+fn detached_wall_and_tower_chunks_remain_above_the_ground() {
+    use destruction_lab::{tower_blast, wall_blast};
+    use regia::agent::{LocalReply, call_local};
+
+    let kit = kit::fracture_kit().expect("fracture kit");
+    let mut app = lab_app(&kit, Vec::new()).expect("lab");
+    install_lab_methods(app.world_mut());
+    app.finish_plugins();
+    for _ in 0..10 {
+        app.update();
+    }
+    for (structure, blast) in [wall_blast(), tower_blast()].into_iter().enumerate() {
+        let fire = call_local(
+            app.world_mut(),
+            "lab.fire",
+            json!({ "center": blast.center.to_array(), "preset": "barrel", "radius": blast.radius,
+                    "impulse": blast.impulse, "fx": false }),
+            None,
+        );
+        assert!(matches!(fire, LocalReply::Done(Ok(_))), "blast {structure}");
+        for _ in 0..90 {
+            app.update();
+        }
+        assert_chunks_above_ground(&app, structure);
+    }
+}
+
+#[test]
+fn scripted_impacts_keep_detached_chunks_above_the_ground() {
+    let kit = kit::fracture_kit().expect("fracture kit");
+    let mut app = lab_app(&kit, destruction_lab::default_script()).expect("lab");
+    for tick in 1..=300 {
+        app.update();
+        if tick >= 31 {
+            assert_chunks_above_ground(&app, usize::from(tick > 60));
+        }
+    }
+}
+
+fn assert_chunks_above_ground(app: &App, structure: usize) {
+    use destruction_lab::{GROUND_Y, LabSession};
+    use regia::core::math::Vec3;
+    use regia::physics::{PhysicsWorld, destruction::Destruction};
+    let lab = app.world().get_non_send::<LabSession>().expect("lab session");
+    for (role, world) in [
+        ("host", app.world()),
+        ("server", lab.server_world()),
+        ("peer", lab.other_world()),
+    ] {
+        let physics = world.resource::<PhysicsWorld>();
+        let destruction = world.resource::<Destruction>();
+        let mut checked_structure = false;
+        for active in destruction.physics.active() {
+            let instance = destruction.world.instance(active.destructible).expect("instance");
+            let chunk = &instance.asset().chunks[active.chunk as usize];
+            let (position, rotation) = destruction
+                .physics
+                .debris_pose(physics, active.destructible, active.chunk)
+                .expect("active chunk pose");
+            for &point in chunk.hulls.iter().flatten() {
+                let y = (position + rotation * Vec3::from_array(point)).y;
+                assert!(
+                    y >= GROUND_Y - 0.005,
+                    "tick {} {role} {:?}/{} vertex y={y}",
+                    lab.ticks(),
+                    active.destructible,
+                    active.chunk
+                );
+            }
+            checked_structure |= active.destructible.0 as usize == structure;
+        }
+        assert!(
+            checked_structure,
+            "{role} must have live debris from structure {structure}"
+        );
+    }
+}

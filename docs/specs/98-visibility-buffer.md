@@ -95,13 +95,15 @@ Per main-view frame, when the cull runs:
    the depth is rasterized with the temporal jitter (up to half a pixel) and the test projects
    without it. The output is one `DrawIndexedIndirect` per instance with an instance
    count of 0 or 1.
-3. **Phase 1 depth pass.** The instanced batches draw with one `multi_draw_indexed_indirect` per
-   batch over that batch's commands, so instance order within a batch is the direct draw's. The
+3. **Phase 1 depth pass.** The instanced batches draw with `multi_draw_indexed_indirect` over
+   their commands, so instance order within a batch is the direct draw's. Opaque standard batches
+   whose commands follow each other and whose meshes share a vertex and index buffer are one
+   multi-draw (ADR-16094); any other batch has its own. A captured frame keeps one per batch. The
    shared draw (terrain) also draws here, so it occludes in phase 2.
 4. **Pyramid** from phase 1's depth (the existing builder).
 5. **Phase 2 (compute).** Instances phase 1 did not draw take the frustum and Hi-Z tests against
    the new pyramid with this frame's matrix.
-6. **Phase 2 depth pass** (depth loaded), one multi-draw per batch.
+6. **Phase 2 depth pass** (depth loaded), with the multi-draws of phase 1.
 
 The colour cull then rebuilds the pyramid from the complete depth as before. That pyramid, and the
 matrix, become the next frame's phase-1 history. Without history (first frame, resize, new

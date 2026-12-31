@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `regia test` and `regia test session` (`docs/specs/41-functional-tests-and-session-harness.md` § 2.7, § 2.8).
+//! `regia test`, `regia test session` and `regia test fleet` (`docs/specs/41-functional-tests-and-session-harness.md` § 2.7, § 2.8, § 14.5).
 //!
 //! `regia test` starts the project's game on one level (a one-process session) with
-//! `REGIA_SESSION_RENDER=0`. That variable is advisory: a desktop build still opens its window
-//! (spec 41 § 2.8). The command runs the functional tests placed in the level through the agent's
+//! `REGIA_SESSION_RENDER=0`. A game that starts through `regia::run_with` (or `run`, `run_stages`,
+//! `run_android`, `run_android_stages`) then opens no window, no surface and no GPU device
+//! (spec 41 § 2.8, ADR-16423). Any other value, including unset, keeps the window. The command runs the functional tests placed in the level through the agent's
 //! `functest.*` methods, writes the JSON report and optional JUnit XML, and exits 0 (all passed),
 //! 1 (a failure), 2 (aborted or undecided), 3 (no tests ran) or 4 (harness or launch failure).
 //! `regia test session FILE` runs a multi-process session. `regia test --platform android` starts
@@ -80,7 +81,7 @@ pub struct TestArgs {
     /// Folder for process logs (default: a `test-artifacts` folder under the project's state directory).
     #[arg(long)]
     pub artifacts: Option<PathBuf>,
-    /// Where the game runs: `desktop` (default; this machine, and the game still opens its window)
+    /// Where the game runs: `desktop` (default; this machine, with `REGIA_SESSION_RENDER=0`)
     /// or `android` (the game already running on the attached device; run
     /// `regia install-android --attach` first).
     #[arg(long, value_enum, default_value_t = TestPlatform::Desktop)]
@@ -94,7 +95,7 @@ pub struct TestArgs {
 /// Where `regia test` runs the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TestPlatform {
-    /// Started on this machine. `REGIA_SESSION_RENDER=0` is set; the desktop game still opens its window.
+    /// Started on this machine. `REGIA_SESSION_RENDER=0` is set. A `regia::run_with` game opens no window.
     Desktop,
     /// Already running on an attached Android device.
     Android,
@@ -105,6 +106,47 @@ pub enum TestPlatform {
 pub enum TestSubcommand {
     /// Launch the processes of a `.session.ron`, drive them and decide from verdicts and logs.
     Session(SessionArgs),
+    /// Start N copies of the game, each with its own agent directory.
+    Fleet(FleetArgs),
+}
+
+/// Arguments of `regia test fleet`.
+///
+/// Each copy is started with `REGIA_SESSION_RENDER=0` and its own `REGIA_AGENT_DIR`. A game that
+/// starts through `regia::run_with` then has no window, no surface and no GPU device. A
+/// `server`-feature build has no window either way. Unset, the same game opens its window.
+#[derive(Debug, Clone, Args)]
+pub struct FleetArgs {
+    /// How many copies to start (1 to 64). A larger set stays a `.session.ron`.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub copies: u32,
+    /// Project directory.
+    #[arg(default_value = ".")]
+    pub project: PathBuf,
+    /// Level to load (`.level.ron` under the project).
+    #[arg(long)]
+    pub level: Option<PathBuf>,
+    /// `SessionDriver` name (`REGIA_SESSION_DRIVER`).
+    #[arg(long)]
+    pub driver: Option<String>,
+    /// Comma-separated detector kinds: `dead_control`, `soft_lock`, `script_error`, `silent_audio`.
+    #[arg(long, value_name = "KINDS")]
+    pub detect: Option<String>,
+    /// Frame hint (`REGIA_SESSION_LIMIT_FRAMES`). Above 0, sample that many frames of advancement from the first hello, or stop on exit or the poll budget.
+    #[arg(long, default_value_t = 0)]
+    pub frames: u64,
+    /// Write the JSON report here. The human lines are still printed.
+    #[arg(long, value_name = "PATH")]
+    pub json: Option<PathBuf>,
+    /// A built game executable to run instead of building the project's launcher.
+    #[arg(long)]
+    pub exe: Option<PathBuf>,
+    /// Folder for `fleet/game-N/` (default: `test-artifacts` under the project's state directory).
+    #[arg(long)]
+    pub artifacts: Option<PathBuf>,
+    /// Extra argument for every copy. Repeat for each argument.
+    #[arg(long = "arg", value_name = "ARG")]
+    pub extra_args: Vec<String>,
 }
 
 /// Arguments of `regia test session`.
@@ -140,6 +182,7 @@ fn parse_param(text: &str) -> Result<(String, String), String> {
 pub fn run(args: &TestArgs) -> ExitCode {
     let result = match &args.session {
         Some(TestSubcommand::Session(s)) => run_session(s),
+        Some(TestSubcommand::Fleet(s)) => run_fleet(s),
         None => run_level(args),
     };
     match result {
@@ -181,6 +224,62 @@ fn run_session(args: &SessionArgs) -> Result<u8> {
     }
     println!("artifacts: {}", outcome.artifacts.display());
     Ok(outcome.exit_code() as u8)
+}
+
+fn run_fleet(args: &FleetArgs) -> Result<u8> {
+    let detect = regia_cli::test_fleet::parse_kinds(args.detect.as_deref().unwrap_or(""))?;
+    let project = args
+        .project
+        .canonicalize()
+        .with_context(|| format!("project directory {} not found", args.project.display()))?;
+    let level = args
+        .level
+        .as_deref()
+        .map(|level| crate::commands::run::resolve_level(&project, level))
+        .transpose()?;
+    let exe = match &args.exe {
+        Some(exe) => exe.clone(),
+        None => {
+            if !regia_core::brand::is_project_root(&project) {
+                bail!(
+                    "{} is not a Regia Engine project (no Regia.toml)",
+                    project.display()
+                );
+            }
+            let package = crate::commands::run::launcher_package(&project)?;
+            build_launcher(&project, &package)?
+        }
+    };
+    let artifacts = args
+        .artifacts
+        .clone()
+        .unwrap_or_else(|| regia_core::brand::project_state_dir(&project).join("test-artifacts"));
+    let mut poll = Poll::default();
+    if args.frames > 0 {
+        poll = poll.with_budget((args.frames / 30).max(60));
+    }
+    let request = regia_cli::test_fleet::FleetRequest {
+        copies: args.copies,
+        exe,
+        args: args.extra_args.clone(),
+        level,
+        project,
+        driver: args.driver.clone(),
+        detect,
+        frames: args.frames,
+        artifacts_dir: artifacts,
+        session_name: "fleet".to_owned(),
+        poll,
+        env: Vec::new(),
+    };
+    let report = regia_cli::test_fleet::run(&request)?;
+    for line in report.lines() {
+        println!("{line}");
+    }
+    if let Some(path) = &args.json {
+        report.write_json(path)?;
+    }
+    Ok(report.exit_code())
 }
 
 /// What `--platform android` refuses, or `None`: the device game is already running, so nothing
@@ -328,7 +427,7 @@ fn process_stopped_ok(exit: Option<i32>) -> bool {
 }
 
 fn build_launcher(project: &Path, package: &str) -> Result<PathBuf> {
-    let output = std::process::Command::new("cargo")
+    let output = regia_core::program::command("cargo")
         .args(["build", "--manifest-path"])
         .arg(project.join("Cargo.toml"))
         .args(["-p", package, "--message-format=json-render-diagnostics"])

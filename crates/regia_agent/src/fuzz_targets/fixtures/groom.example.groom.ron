@@ -1,0 +1,57 @@
+(
+    format_version: 1,
+    name: "hero_hair",
+    binding_mesh: Some("assets/characters/hero.glb"),
+    guides: [
+        (
+            group: "hair",
+            points: [
+                (0.0, 1.65, 0.0),
+                (0.0, 1.55, -0.04),
+                (0.0, 1.4, -0.09),
+            ],
+            widths: [
+                0.0012,
+                0.0008,
+                0.0003,
+            ],
+            root_binding: Some((
+                triangle_id: 0,
+                barycentric: (0.5, 0.25, 0.25),
+                submesh: 0,
+            )),
+        ),
+        (
+            group: "bangs",
+            points: [
+                (0.04, 1.66, -0.05),
+                (0.04, 1.57, -0.09),
+            ],
+            widths: [
+                0.001,
+                0.00025,
+            ],
+            root_binding: Some((
+                triangle_id: 1,
+                barycentric: (0.25, 0.25, 0.5),
+                submesh: 0,
+            )),
+        ),
+    ],
+    interpolation: (
+        strands_per_guide: 16,
+        clumping: 0.35,
+        seed: 1,
+        root_radius_m: 0.005,
+    ),
+    shading: (
+        melanin: 0.5,
+        red_melanin: 0.15,
+        roughness: 0.3,
+        azimuthal_roughness: 0.3,
+        cuticle_tilt: 0.05,
+        per_strand_variation: 0.15,
+        root_color: (1.0, 1.0, 1.0),
+        tip_color: (1.0, 1.0, 1.0),
+    ),
+)

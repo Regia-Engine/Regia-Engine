@@ -1158,7 +1158,7 @@ pub fn installed() -> Option<Arc<PersistentPipelineCache>> {
 /// for example when a display session is present. Only the device that owns this cache
 /// can supply its implementation UUID.
 pub(crate) fn installed_vulkan_uuid(key: &PipelineCacheKey) -> Option<[u8; 16]> {
-    #[cfg(any(target_os = "linux", windows, target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows))]
     {
         let slot = INSTALLED.read().ok()?;
         let (device, _) = slot.as_ref().filter(|(_, cache)| cache.key() == key)?;
@@ -1175,7 +1175,7 @@ pub(crate) fn installed_vulkan_uuid(key: &PipelineCacheKey) -> Option<[u8; 16]> 
             )
         }
     }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows)))]
     {
         let _ = key;
         None
@@ -1196,7 +1196,7 @@ pub(crate) fn held_by_live_device() -> bool {
 /// Headless devices of one descriptor share one instance (ADR-7557), where `==` alone would do,
 /// but a window's instance and a headless instance with other flags are separate instances whose
 /// first devices still compare equal in wgpu 30, so the raw check stays (ADR-7643).
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows))]
 fn same_device(a: &wgpu::Device, b: &wgpu::Device) -> bool {
     if a != b {
         return false;
@@ -1217,7 +1217,7 @@ fn same_device(a: &wgpu::Device, b: &wgpu::Device) -> bool {
 }
 
 /// No Vulkan backend is built here, so no cache is ever installed.
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows)))]
 fn same_device(_: &wgpu::Device, _: &wgpu::Device) -> bool {
     false
 }

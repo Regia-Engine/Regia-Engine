@@ -13,7 +13,7 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::*;
 use tracing::instrument;
 
-use crate::components::{BodyKind, ColliderHandle, ColliderShape, DebrisTag, RigidBodyHandle};
+use crate::components::{BodyHandle, BodyKind, ColliderHandle, ColliderShape, DebrisTag};
 use crate::convert::to_rapier_vec3;
 use crate::step::shape_to_shared_shape;
 use crate::world::{BodyBudget, PhysicsSettings, PhysicsWorld};
@@ -173,7 +173,7 @@ impl DebrisSpawner {
 
             let entity = commands
                 .spawn((
-                    RigidBodyHandle::from_rapier(body_handle),
+                    BodyHandle::from_rapier(body_handle),
                     regia_scene::Transform {
                         translation: world_pos,
                         rotation: world_rot,

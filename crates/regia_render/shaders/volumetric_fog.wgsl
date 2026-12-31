@@ -27,6 +27,8 @@ struct FogGpu {
     // light is (0, 0, 0, 1)). FogCone::gpu in volumetrics.rs.
     lights: array<vec4<f32>, 12>,
     // Sky radiance in-scattered isotropically (rgb, cd/m²): shadowed fog still sees the sky.
+    // w = 1 while the scene moves (a fog light, fog volume or the sun changed in the last 30
+    // frames): the history blend then rejects history far from this frame's neighborhood.
     ambient: vec4<f32>,
     // Up to four interior boxes: centre (xyz, w = 1 used), half extents (xyz).
     interiors: array<vec4<f32>, 8>,
@@ -39,6 +41,9 @@ struct FogGpu {
     light_shadow: array<vec4<f32>, 24>,
     // Valley mist rows (`regia::mist`, `ValleyMist::gpu_rows`); row 2's w = 0 leaves it off.
     valley: array<vec4<f32>, 4>,
+    // x: froxel span cap in metres (VolumetricFogSettings::max_distance_m). <= 0 uses the
+    // camera far plane. A pixel past the cap keeps the last slice.
+    range: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: FogGpu;
@@ -181,10 +186,21 @@ fn shadow_at(world: vec3<f32>) -> f32 {
     return 1.0;
 }
 
+// Far distance the exponential slices span. `range.x <= 0` is the camera far plane.
+// A positive cap stops the span at min(camera far, cap); pixels past it keep the last slice.
+fn distribution_far() -> f32 {
+    let near = max(u.camera.w, 0.05);
+    let camera_far = max(u.prev_camera.w, near + 0.05);
+    if (u.range.x <= 0.0) {
+        return camera_far;
+    }
+    return max(min(camera_far, u.range.x), near + 0.05);
+}
+
 fn slice_center(s: i32) -> f32 {
     let count = max(u.grid.z, 1.0);
     let near = max(u.camera.w, 0.05);
-    let far = max(u.prev_camera.w, near + 0.05);
+    let far = distribution_far();
     let t = (f32(s) + 0.5) / count;
     return near * pow(far / near, t);
 }
@@ -192,14 +208,14 @@ fn slice_center(s: i32) -> f32 {
 fn slice_start(s: i32) -> f32 {
     let count = max(u.grid.z, 1.0);
     let near = max(u.camera.w, 0.05);
-    let far = max(u.prev_camera.w, near + 0.05);
+    let far = distribution_far();
     return near * pow(far / near, f32(s) / count);
 }
 
 fn slice_length(s: i32) -> f32 {
     let count = max(u.grid.z, 1.0);
     let near = max(u.camera.w, 0.05);
-    let far = max(u.prev_camera.w, near + 0.05);
+    let far = distribution_far();
     let a = near * pow(far / near, f32(s) / count);
     let b = near * pow(far / near, f32(s + 1) / count);
     return max(b - a, 0.01);
@@ -383,29 +399,6 @@ fn fs_scatter(in: VsOut) -> @location(0) vec4<f32> {
     return acc / seen;
 }
 
-fn integrate_column(x: i32, y: i32, up_to: i32) -> vec4<f32> {
-    var lit = vec3<f32>(0.0);
-    var transmit = 1.0;
-    let limit = min(up_to, 15);
-    for (var s = 0; s < 16; s++) {
-        if (s > limit) {
-            break;
-        }
-        let texel = textureLoad(scatter_tex, vec2<i32>(x + s * i32(u.grid.x), y), 0);
-        let ext = texel.a;
-        let len = slice_length(s);
-        let optical = ext * len;
-        let step_t = exp(-optical);
-        // (1 − e^(−σL)) / σ, the CPU mirror's `integrate_segment`. A floor of 1e-4 /m on σ here
-        // (it only guards the branch `select` discards) scaled a thin haze's in-scatter by σ/1e-4:
-        // Mars dust at 2e-5 /m lost 80 % of its light at every distance.
-        let integ = select((1.0 - step_t) / max(ext, 1e-20), len, optical < 1e-4);
-        lit += texel.rgb * integ * transmit;
-        transmit *= step_t;
-    }
-    return vec4<f32>(lit, transmit);
-}
-
 // `v` with each NaN or ±∞ component replaced by `fallback`'s (exponent bits all ones; SPIR-V
 // leaves `max`/`clamp`/`mix` of a NaN undefined, so they do not remove it).
 fn finite_or4(v: vec4<f32>, fallback: vec4<f32>) -> vec4<f32> {
@@ -414,48 +407,192 @@ fn finite_or4(v: vec4<f32>, fallback: vec4<f32>) -> vec4<f32> {
     return select(v, fallback, bad);
 }
 
-fn history_blend(current: vec4<f32>, world: vec3<f32>) -> vec4<f32> {
-    if (u.misc.z < 0.5) {
-        return current;
+// History rejection (ADR-16236; CPU mirror in volumetrics.rs). History this many standard
+// deviations from this frame is suspect (the three-sigma rule); at the second it is stale light
+// and the blend takes FOG_HISTORY_REJECT_RATE of this frame. The z-score's deviation is floored at
+// FOG_HISTORY_NOISE_FLOOR of the luminance, about four half-float steps, so storage rounding in a
+// flat fog never reads as a moving light.
+const FOG_HISTORY_REJECT_START_SIGMA: f32 = 3.0;
+const FOG_HISTORY_REJECT_FULL_SIGMA: f32 = 8.0;
+const FOG_HISTORY_REJECT_RATE: f32 = 0.5;
+const FOG_HISTORY_NOISE_FLOOR: f32 = 2.0e-3;
+
+fn fog_luminance(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// One axis of the 3x3 tent: 1/2 at offset 0, 1/4 at +-1.
+fn tent_weight(d: i32) -> f32 {
+    return select(0.25, 0.5, d == 0);
+}
+
+// This frame's share of the blend for history `z_score` deviations away: `rate` up to the start
+// sigma, rising linearly to FOG_HISTORY_REJECT_RATE at the full sigma; a larger `rate` is kept.
+fn fog_history_rate(rate: f32, z_score: f32) -> f32 {
+    let ramp = clamp(
+        (z_score - FOG_HISTORY_REJECT_START_SIGMA) / (FOG_HISTORY_REJECT_FULL_SIGMA - FOG_HISTORY_REJECT_START_SIGMA),
+        0.0,
+        1.0,
+    );
+    return mix(rate, max(rate, FOG_HISTORY_REJECT_RATE), ramp);
+}
+
+// Catmull-Rom as a reconstruction kernel (Keys' cubic convolution, a = -1/2): the weight of a
+// texel `d` texels from the sample point.
+fn catmull_rom_kernel(d_in: f32) -> f32 {
+    let d = abs(d_in);
+    if (d < 1.0) {
+        return (1.5 * d - 2.5) * d * d + 1.0;
     }
+    if (d < 2.0) {
+        return ((-0.5 * d + 2.5) * d - 4.0) * d + 2.0;
+    }
+    return 0.0;
+}
+
+// History froxel (x, y, slice), clamped to the grid (clamp-to-edge addressing).
+fn history_froxel(x: i32, y: i32, s: i32) -> vec4<f32> {
+    let gx = i32(max(u.grid.x, 1.0));
+    let gy = i32(max(u.grid.y, 1.0));
+    let gz = i32(max(u.grid.z, 1.0));
+    let xi = clamp(x, 0, gx - 1);
+    let yi = clamp(y, 0, gy - 1);
+    let si = clamp(s, 0, gz - 1);
+    return textureLoad(history_tex, vec2<i32>(xi + si * gx, yi), 0);
+}
+
+// Last frame's integrated fog at grid coordinate `uvw` (0..1 per axis, slice axis exponential):
+// a Catmull-Rom read over the 4x4x4 texels around it, kept inside the range of the 8 nearest
+// texels so the kernel's negative lobes add no ring. The atlas holds the slices side by side, so
+// the read loads texels (each index clamped to its own axis) instead of sampling: a hardware
+// bilinear tap would blend across a slice's edge into its neighbor slice (ADR-16236).
+fn sample_history(uvw: vec3<f32>) -> vec4<f32> {
+    // Continuous texel coordinate (centers at integers) and the texel just below it.
+    let p = uvw * max(u.grid.xyz, vec3<f32>(1.0)) - 0.5;
+    let low = vec3<i32>(floor(p));
+    var sum = vec4<f32>(0.0);
+    var lo = vec4<f32>(3.0e38);
+    var hi = vec4<f32>(-3.0e38);
+    for (var dz = -1; dz <= 2; dz++) {
+        let wz = catmull_rom_kernel(p.z - f32(low.z + dz));
+        for (var dy = -1; dy <= 2; dy++) {
+            let wyz = wz * catmull_rom_kernel(p.y - f32(low.y + dy));
+            for (var dx = -1; dx <= 2; dx++) {
+                let w = wyz * catmull_rom_kernel(p.x - f32(low.x + dx));
+                let texel = history_froxel(low.x + dx, low.y + dy, low.z + dz);
+                sum += texel * w;
+                if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1 && dz >= 0 && dz <= 1) {
+                    lo = min(lo, texel);
+                    hi = max(hi, texel);
+                }
+            }
+        }
+    }
+    return min(max(sum, lo), hi);
+}
+
+// Where `world` sat in last frame's grid (0..1 per axis), or w = 0 when it was outside it.
+fn history_uvw(world: vec3<f32>) -> vec4<f32> {
     let clip = u.prev_view_proj * vec4<f32>(world, 1.0);
     if (abs(clip.w) < 1e-4) {
-        return current;
+        return vec4<f32>(0.0);
     }
     let ndc = clip.xyz / clip.w;
     if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
-        return current;
+        return vec4<f32>(0.0);
     }
-    let uu = ndc.x * 0.5 + 0.5;
-    let vv = 1.0 - (ndc.y * 0.5 + 0.5);
-    let gx = u.grid.x;
-    let gy = u.grid.y;
-    let hx = i32(clamp(uu, 0.0, 0.999) * gx);
-    let hy = i32(clamp(vv, 0.0, 0.999) * gy);
     let dist = length(world - u.prev_camera.xyz);
     let near = max(u.camera.w, 0.05);
-    let far = max(u.prev_camera.w, near + 0.05);
-    let slice = clamp(log(clamp(dist, near, far) / near) / log(far / near), 0.0, 0.999);
-    let hs = i32(slice * u.grid.z);
-    let past = textureLoad(history_tex, vec2<i32>(hx + hs * i32(gx), hy), 0);
-    let w = clamp(u.albedo.w, 0.0, 0.95);
-    return mix(current, past, w);
+    let far = distribution_far();
+    let slice = clamp(log(clamp(dist, near, far) / near) / log(far / near), 0.0, 1.0);
+    return vec4<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, slice, 1.0);
 }
 
 @fragment
 fn fs_integrate(in: VsOut) -> @location(0) vec4<f32> {
     let gx = i32(u.grid.x);
+    let gy = i32(u.grid.y);
+    let gz = i32(u.grid.z);
     let px = i32(in.pos.x);
     let py = i32(in.pos.y);
     let z = px / max(gx, 1);
     let x = px - z * gx;
-    // The output is next frame's history (ADR-869): a non-finite froxel is clear air
-    // (in-scatter 0, transmittance 1), and a non-finite history texel is replaced by this
-    // frame's value instead of being blended into every later frame.
-    let current = finite_or4(integrate_column(x, py, z), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    let clear = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    // This frame's integrated fog softened with its neighbors' at the same depth (a 3x3 tent
+    // across the slice), so a froxel's few sub-ray taps average over 9 columns each frame instead
+    // of over one column for many frames. Taps past the grid's edges are left out. The depth axis
+    // is left out: an integrated value grows with depth, so mixing in the slices in front and
+    // behind would bias it (the far slice lost about 15 % of its in-scatter in thin haze). Each
+    // column's walk also gives the tent-weighted luminance moments the history rejection below
+    // needs: (sum w, sum w^2, sum w*L, sum w*L^2).
+    var sum = vec4<f32>(0.0);
+    var moments = vec4<f32>(0.0);
+    let last = min(z, 15);
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let cx = x + dx;
+            let cy = py + dy;
+            if (cx < 0 || cy < 0 || cx >= gx || cy >= gy) {
+                continue;
+            }
+            let w_xy = tent_weight(dx) * tent_weight(dy);
+            var lit = vec3<f32>(0.0);
+            var transmit = 1.0;
+            for (var s = 0; s < 16; s++) {
+                if (s > last) {
+                    break;
+                }
+                let texel = textureLoad(scatter_tex, vec2<i32>(cx + s * gx, cy), 0);
+                let ext = texel.a;
+                let len = slice_length(s);
+                let optical = ext * len;
+                let step_t = exp(-optical);
+                // (1 − e^(−σL)) / σ, the CPU mirror's `integrate_segment`. A floor of 1e-4 /m on σ
+                // here (it only guards the branch `select` discards) scaled a thin haze's
+                // in-scatter by σ/1e-4: Mars dust at 2e-5 /m lost 80 % of its light at every
+                // distance.
+                let integ = select((1.0 - step_t) / max(ext, 1e-20), len, optical < 1e-4);
+                lit += texel.rgb * integ * transmit;
+                transmit *= step_t;
+            }
+            // The output is next frame's history (ADR-869): a non-finite froxel is clear air
+            // (in-scatter 0, transmittance 1).
+            let v = finite_or4(vec4<f32>(lit, transmit), clear);
+            let l = fog_luminance(v.rgb);
+            sum += v * w_xy;
+            moments += vec4<f32>(w_xy, w_xy * w_xy, w_xy * l, w_xy * l * l);
+        }
+    }
+    if (moments.x <= 0.0) {
+        return clear;
+    }
+    let current = sum / moments.x;
+    if (u.misc.z < 0.5) {
+        return current;
+    }
     let dir = ray_at(x, py);
-    let world = u.camera.xyz + dir * slice_center(z);
-    return finite_or4(history_blend(current, world), current);
+    let uvw = history_uvw(u.camera.xyz + dir * slice_center(z));
+    if (uvw.w < 0.5) {
+        return current;
+    }
+    let past = sample_history(uvw.xyz);
+    // `history_weight` is the history's share; the blend below takes this frame's.
+    var rate = 1.0 - clamp(u.albedo.w, 0.0, 0.95);
+    if (u.ambient.w > 0.5) {
+        // Something in the scene moved: history further from this frame than its own frame-to-
+        // frame wander is stale light, and the blend follows this frame faster. The softened
+        // value is a weighted mean of the cells, so it wanders by the cells' deviation times
+        // sqrt(sum w^2) / sum w.
+        let luminance = moments.z / moments.x;
+        let deviation = sqrt(max(moments.w / moments.x - luminance * luminance, 0.0));
+        let spread = deviation * sqrt(moments.y) / moments.x;
+        let floor_dev = FOG_HISTORY_NOISE_FLOOR * abs(luminance) + 1e-6;
+        let z_score = abs(fog_luminance(past.rgb) - luminance) / max(spread, floor_dev);
+        rate = fog_history_rate(rate, z_score);
+    }
+    // A non-finite history texel is replaced by this frame's value instead of being blended
+    // into every later frame (ADR-869).
+    return finite_or4(mix(past, current, rate), current);
 }
 
 fn froxel_at(x: i32, y: i32, s: i32) -> vec4<f32> {
@@ -479,7 +616,7 @@ fn accumulated(uv: vec2<f32>, dist: f32) -> vec4<f32> {
     let tx = fract(fx);
     let ty = fract(fy);
     let near = max(u.camera.w, 0.05);
-    let far = max(u.prev_camera.w, near + 0.05);
+    let far = distribution_far();
     let slice = clamp(log(clamp(dist, near, far) / near) / log(far / near), 0.0, 1.0);
     // Integrated slice s holds the fog from the eye to its far edge, so a surface
     // at the far edge of slice s reads slice s and one at its near edge reads

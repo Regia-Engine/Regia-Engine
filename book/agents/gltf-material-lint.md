@@ -203,8 +203,9 @@ outside the editor has no undo; keep authored sources in version control.
 Rust hosts use `regia_asset_pipeline::gltf_material_lint::{lint_materials,
 lint_material_file, MaterialLintSettings, MaterialLintProfile, MaterialNameRule,
 MaterialLintReport, MaterialFinding, MaterialRepairEffect, MaterialLintError}`.
-`EMISSIVE_PRODUCT_REL_TOLERANCE` and `MAX_FINDINGS_PER_MATERIAL` bound the
-emissive product check and the finding count. This desktop pipeline API does not
+`EMISSIVE_PRODUCT_REL_TOLERANCE` bounds the emissive product check.
+`MAX_FINDINGS_PER_MATERIAL` is what a material of ordinary content stays under; a
+damaged one (unknown extensions, bad indices) can report more. This desktop pipeline API does not
 enter runtime or simulation dependencies. No cooked format or migrator changes.
 
 ## Shared input budgets (ADR-8226)

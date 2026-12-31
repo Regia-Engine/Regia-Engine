@@ -321,6 +321,10 @@ impl SetLocalCapture {
 }
 
 impl EditorCommand for SetLocalCapture {
+    fn changes_nothing(&self) -> bool {
+        self.old == self.new
+    }
+
     fn apply(&mut self, world: &mut World) {
         self.write(world, self.new);
     }

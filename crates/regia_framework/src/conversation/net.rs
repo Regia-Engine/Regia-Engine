@@ -26,7 +26,6 @@
 //! after the server reaches it, so the message arrives before the start on a normal link.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
 
 use regia_app::FixedTime;
 use regia_app::caption::{CaptionId, CaptionIds, CaptionSource, CaptionStart, CaptionStop, CaptionTime};
@@ -43,7 +42,6 @@ use regia_net::plugin::NetSet;
 use regia_net::relevance::NetInterest;
 use regia_net::runtime::{NetEntities, NetNode};
 use regia_net::settings::RateLimit;
-use regia_platform::{Vfs, VfsPath};
 use regia_ui::captions::CaptionClock;
 use regia_ui::localization::Localization;
 use serde::Serialize;
@@ -52,7 +50,7 @@ use super::asset::{ConversationAsset, Step};
 use super::runner::{ConditionSource, ConversationRunner, FlagSet, RunnerEnv, SayRequest, VoiceStart};
 use super::voice::{VoiceContext, plan_duration, resolve_voice};
 use super::{
-    ConversationError, ConversationLibrary, ConversationVoice, NullVoicePlayer, WorldEnv, assets_host_root,
+    ConversationError, ConversationLibrary, ConversationVoice, NullVoicePlayer, VoiceSeekResult, WorldEnv,
     with_localization, with_voice_player,
 };
 
@@ -2383,6 +2381,48 @@ enum UiEvent {
     Ended(NetConversationEnded),
 }
 
+/// Outcome of starting a networked conversation line's voice clip (including late-join seeks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum NetVoiceSeekOutcome {
+    /// Started at the requested offset (including offset 0).
+    Started,
+    /// Offset was at or past the clip's end; nothing was started.
+    PastEnd,
+    /// The active [`ConversationVoice`] override does not support seeking (`offset_us > 0`);
+    /// nothing was started (the clip was not restarted from 0).
+    Unsupported,
+    /// The voice player could not load or start the clip.
+    Failed,
+}
+
+impl NetVoiceSeekOutcome {
+    /// Lowercase name (`started`, `past_end`, `unsupported`, `failed`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::PastEnd => "past_end",
+            Self::Unsupported => "unsupported",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Record of a networked conversation voice start/seek attempt on [`NetConversationClient`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NetVoiceSeekRecord {
+    /// The run id.
+    pub run: u32,
+    /// The clip path.
+    pub clip: String,
+    /// Requested offset in microseconds.
+    pub offset_us: u64,
+    /// Precise outcome of the attempt.
+    pub outcome: NetVoiceSeekOutcome,
+}
+
 /// The presenting side, on every process the plugin is on: a client, or the host of a listen server
 /// or an offline game. Picks go through [`Self::pick`].
 #[derive(Resource, Default)]
@@ -2398,6 +2438,10 @@ pub struct NetConversationClient {
     tick_us: u64,
     showing: BTreeMap<u32, (CaptionId, Option<u64>)>,
     last_refusal: Option<WireRefused>,
+    last_voice_seek: Option<NetVoiceSeekRecord>,
+    voice_seek_unsupported: u64,
+    voice_seek_past_end: u64,
+    voice_seek_failed: u64,
     stats: NetConversationClientStats,
 }
 
@@ -2479,6 +2523,31 @@ impl NetConversationClient {
     #[must_use]
     pub fn stats(&self) -> &NetConversationClientStats {
         &self.stats
+    }
+
+    /// Outcome of the most recent voice start/seek attempt on this peer.
+    #[must_use]
+    pub fn last_voice_seek(&self) -> Option<&NetVoiceSeekRecord> {
+        self.last_voice_seek.as_ref()
+    }
+
+    /// Late-join voice starts that returned [`NetVoiceSeekOutcome::Unsupported`] (override player
+    /// does not support seeking; clip was not restarted from 0).
+    #[must_use]
+    pub fn voice_seek_unsupported(&self) -> u64 {
+        self.voice_seek_unsupported
+    }
+
+    /// Late-join voice starts skipped because the offset was at or past the clip's end.
+    #[must_use]
+    pub fn voice_seek_past_end(&self) -> u64 {
+        self.voice_seek_past_end
+    }
+
+    /// Voice starts where the active player reported failure to load or start the clip.
+    #[must_use]
+    pub fn voice_seek_failed(&self) -> u64 {
+        self.voice_seek_failed
     }
 
     /// Applies one server message (the host applies its own directly).
@@ -2871,51 +2940,41 @@ fn build_caption(
     })
 }
 
-/// Plays a clip from `offset_us`: through the [`ConversationVoice`] override or the engine audio.
-/// An override player starts the clip from its beginning (the trait has no offset) and is told the
-/// remaining length; the engine audio seeks.
-fn play_voice_from(world: &mut World, clock_us: u64, clip: &str, offset_us: u64) -> Option<u64> {
+/// Plays a clip from `offset_us` through the active voice player's seek capability contract
+/// (`VoicePlayer::supports_seek` and `VoicePlayer::play_from`), whether it is a
+/// [`ConversationVoice`] override or the engine audio (`AudioVoicePlayer`).
+///
+/// Returns `None` when neither an override player nor `regia_audio::Audio` is installed.
+/// When `offset_us > 0` and the active player does not support seeking, returns
+/// `NetVoiceSeekOutcome::Unsupported` without calling `play()` (never restarting from 0).
+fn play_voice_from(
+    world: &mut World,
+    clock_us: u64,
+    clip: &str,
+    offset_us: u64,
+) -> Option<(Option<u64>, NetVoiceSeekOutcome)> {
     if !world.contains_resource::<ConversationVoice>() {
+        return None;
+    }
+    let has_override = world.resource::<ConversationVoice>().0.is_some();
+    let has_audio = world.contains_resource::<regia_audio::Audio>();
+    if !has_override && !has_audio {
         return None;
     }
     let duration = world
         .get_resource::<ConversationLibrary>()
         .and_then(|l| l.clips.get(clip).copied().flatten());
-    let overridden = world.resource::<ConversationVoice>().0.is_some();
-    if offset_us == 0 || overridden || !world.contains_resource::<regia_audio::Audio>() {
-        let remaining = duration.map(|d| d.saturating_sub(offset_us));
-        return with_voice_player(world, clock_us, |voice| voice.play(clip, remaining)).map(|v| v.handle);
-    }
-    world.resource_scope(|world, mut audio: Mut<regia_audio::Audio>| {
-        let vfs = world.get_resource::<Vfs>();
-        let dir = assets_host_root(vfs).unwrap_or_else(|| PathBuf::from("assets"));
-        let path = dir.join(clip);
-        let packed = vfs.filter(|_| !path.is_file()).and_then(|vfs| {
-            vfs.read_sync(&VfsPath::parse(&format!("assets://{clip}")).ok()?)
-                .ok()
-        });
-        let asset = match packed {
-            Some(bytes) => {
-                regia_audio::SoundAsset::streaming_from_bytes(std::sync::Arc::new(bytes.to_vec()), clip)
-            }
-            None => regia_audio::SoundAsset::from_file_streaming(path.to_string_lossy().into_owned()),
-        };
-        let asset = match asset {
-            Ok(asset) => asset,
-            Err(error) => {
-                tracing::warn!(%error, clip, "net conversation: cannot load the voice clip");
-                return None;
-            }
-        };
-        let mut params = regia_audio::PlaybackParams::on_bus("Voice");
-        params.start_offset_secs = offset_us as f64 / 1_000_000.0;
-        match audio.start_asset(&asset, params) {
-            Ok(id) => Some(id.0),
-            Err(error) => {
-                tracing::warn!(%error, clip, "net conversation: cannot start the voice clip");
-                None
-            }
+    let result = with_voice_player(world, clock_us, |voice| {
+        if offset_us > 0 && !voice.supports_seek() {
+            return VoiceSeekResult::Unsupported;
         }
+        voice.play_from(clip, duration, offset_us)
+    });
+    Some(match result {
+        VoiceSeekResult::Started(start) => (Some(start.handle), NetVoiceSeekOutcome::Started),
+        VoiceSeekResult::PastEnd => (None, NetVoiceSeekOutcome::PastEnd),
+        VoiceSeekResult::Unsupported => (None, NetVoiceSeekOutcome::Unsupported),
+        VoiceSeekResult::Failed => (None, NetVoiceSeekOutcome::Failed),
     })
 }
 
@@ -2989,8 +3048,25 @@ pub fn net_conversation_present(world: &mut World) {
                 if world.contains_resource::<Messages<CaptionStart>>() {
                     world.write_message(caption);
                 }
-                let voice = clip.and_then(|clip| play_voice_from(world, clock, &clip, offset_us));
+                let voice_result = clip
+                    .as_deref()
+                    .and_then(|clip| play_voice_from(world, clock, clip, offset_us));
+                let voice = voice_result.and_then(|(handle, _)| handle);
                 if let Some(mut c) = world.get_resource_mut::<NetConversationClient>() {
+                    if let (Some(clip), Some((_, outcome))) = (clip, voice_result) {
+                        match outcome {
+                            NetVoiceSeekOutcome::Started => {}
+                            NetVoiceSeekOutcome::PastEnd => c.voice_seek_past_end += 1,
+                            NetVoiceSeekOutcome::Unsupported => c.voice_seek_unsupported += 1,
+                            NetVoiceSeekOutcome::Failed => c.voice_seek_failed += 1,
+                        }
+                        c.last_voice_seek = Some(NetVoiceSeekRecord {
+                            run,
+                            clip,
+                            offset_us,
+                            outcome,
+                        });
+                    }
                     c.showing.insert(run, (id, voice));
                 }
             }

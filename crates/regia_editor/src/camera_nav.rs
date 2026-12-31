@@ -610,7 +610,7 @@ pub fn camera_to_selection(world: &World, camera: &EditorCamera) -> Result<Edito
     if world.get::<Transform>(primary).is_none() {
         return Err(CameraMoveError::NoTransform);
     }
-    let (_, rotation, translation) = world_affine(world, primary).to_scale_rotation_translation();
+    let (rotation, translation) = world_pose(world, primary);
     let mut moved = camera_looking(camera, translation, rotation * Vec3::NEG_Z);
     if let Some(scene) = world.get::<regia_render::Camera>(primary)
         && scene.fov_y.is_finite()
@@ -622,10 +622,34 @@ pub fn camera_to_selection(world: &World, camera: &EditorCamera) -> Result<Edito
     Ok(moved)
 }
 
-/// The world pose (rotation, translation) of `entity`, scale dropped.
-fn world_pose(world: &World, entity: Entity) -> (Quat, Vec3) {
-    let (_, rotation, translation) = world_affine(world, entity).to_scale_rotation_translation();
+/// The world pose (rotation, translation) of `entity`, scale dropped. A zero scale on the way up
+/// leaves no rotation in the matrix, so the rotation is then the product of the local ones.
+pub(crate) fn world_pose(world: &World, entity: Entity) -> (Quat, Vec3) {
+    let affine = world_affine(world, entity);
+    let translation = Vec3::from(affine.translation);
+    if affine.matrix3.determinant().abs() > 1e-12 {
+        let (_, rotation, _) = affine.to_scale_rotation_translation();
+        let rotation = rotation.normalize();
+        if rotation.is_finite() {
+            return (rotation, translation);
+        }
+    }
+    let local = |e: Entity| world.get::<Transform>(e).map_or(Quat::IDENTITY, |t| t.rotation);
+    let rotation = crate::hierarchy_ops::ancestors(world, entity)
+        .into_iter()
+        .fold(local(entity), |rotation, ancestor| local(ancestor) * rotation);
     (rotation.normalize(), translation)
+}
+
+/// The selected entities a group move writes: those with a transform and no selected ancestor with
+/// one. A folder without a transform carries nothing, so its selected children move themselves.
+pub(crate) fn moving_roots(world: &World, selected: &[Entity]) -> Vec<Entity> {
+    let placed: Vec<Entity> = selected
+        .iter()
+        .copied()
+        .filter(|e| world.get::<Transform>(*e).is_some())
+        .collect();
+    crate::hierarchy_ops::top_level(world, &placed)
 }
 
 /// The local translation and rotation that put `entity` at the world pose (`translation`,
@@ -679,7 +703,7 @@ pub fn selection_to_camera(world: &mut World, camera: &EditorCamera) -> Result<T
     let delta_rotation = (target_rotation * old_rotation.inverse()).normalize();
     // Every top-level member moves by the delta (a member under a selected parent follows that
     // parent). The primary is always moved: it is top-level, or its selected ancestor carries it.
-    let roots = crate::hierarchy_ops::top_level(world, selection.entities());
+    let roots = moving_roots(world, selection.entities());
     let mut planned = Vec::new();
     for entity in roots {
         let Some(current) = world.get::<Transform>(entity).copied() else {
@@ -716,7 +740,7 @@ pub fn selection_to_camera(world: &mut World, camera: &EditorCamera) -> Result<T
             commands,
         }),
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(command);
@@ -1384,5 +1408,63 @@ mod tests {
         digits.press(7);
         digits.press(12);
         assert!(digits.has(7) && !digits.has(1) && !digits.has(12));
+    }
+
+    fn select(world: &mut World, entities: &[Entity]) {
+        let mut selection = crate::selection::Selection::default();
+        for entity in entities {
+            selection.select(*entity, crate::selection::SelectMode::Add);
+        }
+        world.insert_resource(selection);
+    }
+
+    /// A flattened entity still has a direction: its own and its parents' rotations.
+    #[test]
+    fn a_selection_with_a_zero_scale_primary_moves_to_finite_poses() {
+        let turn = Quat::from_rotation_y(0.5);
+        for scale in [Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0)] {
+            let mut world = World::new();
+            let flat = world
+                .spawn(Transform {
+                    translation: Vec3::ONE,
+                    rotation: turn,
+                    scale,
+                })
+                .id();
+            let other = world
+                .spawn(Transform::from_translation(Vec3::new(3.0, 1.0, 1.0)))
+                .id();
+            select(&mut world, &[flat]);
+            let moved = camera_to_selection(&world, &cam()).expect("camera");
+            assert!(
+                (moved.forward() - turn * Vec3::NEG_Z).length() < 1e-4,
+                "{scale}: {:?}",
+                moved.forward()
+            );
+            select(&mut world, &[other, flat]);
+            selection_to_camera(&mut world, &cam()).expect("moved");
+            for entity in [flat, other] {
+                let t = *world.get::<Transform>(entity).expect("transform");
+                assert!(
+                    t.translation.is_finite() && t.rotation.is_finite(),
+                    "{scale}: {t:?}"
+                );
+            }
+            let at = world.get::<Transform>(other).expect("transform").translation;
+            assert!((at.distance(cam().eye()) - 2.0).abs() < 1e-3, "{scale}: {at}");
+        }
+    }
+
+    /// A selected folder without a transform does not carry its children, so they move themselves.
+    #[test]
+    fn a_child_of_a_selected_folder_without_a_transform_moves() {
+        let mut world = World::new();
+        let folder = world.spawn_empty().id();
+        let child = world.spawn((Transform::default(), ChildOf(folder))).id();
+        select(&mut world, &[folder, child]);
+        let camera = cam();
+        let moved = selection_to_camera(&mut world, &camera).expect("moved");
+        assert!(moved.translation.distance(camera.eye()) < 1e-4, "{moved:?}");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
     }
 }

@@ -585,7 +585,15 @@ impl ThemeResolver {
                 ease = o.0.transition_ease.or(ease);
             }
         }
-        let accent = self.slots[slot].accent;
+        // A progress bar's chrome fills with `Themed::accent`: the `Progress.fill` type sets it.
+        let fill = if classes.iter().any(|c| c == PROGRESS_TYPE) {
+            self.style(slot, progress_fill(), &input.state, inside, &themes.classes)
+                .visuals
+                .background
+        } else {
+            None
+        };
+        let accent = fill.or(self.slots[slot].accent);
         // Reduced motion: a state change jumps to its end value.
         let transition = motion::reduced_duration(
             transition,
@@ -605,7 +613,7 @@ impl ThemeResolver {
             border_width: v.border_width,
             radius: v.radius,
             focus_ring: v.focus_ring,
-            opacity: v.opacity,
+            opacity: v.opacity.filter(|_| !input.part),
             height: v.height.or_else(|| size_token(&CONTROL_HEIGHT)),
             padding_x: v.padding_x.or_else(|| size_token(&PAD_X)),
             layout_height: v.height,
@@ -630,8 +638,8 @@ impl ThemeResolver {
                     .copied()
                     .flatten()
             }),
-            focused: input.state.focused,
-            focus_visible: input.ring && input.state.focused,
+            focused: input.state.focused && !input.part,
+            focus_visible: input.ring && input.state.focused && !input.part,
             accent,
             generation: self.generation,
             ..*current
@@ -668,6 +676,25 @@ impl ThemeResolver {
     }
 }
 
+/// On a node a widget draws inside itself (a radio's mark, a split's line, a toast's bar): the
+/// node's theme type resolves with the state of `owner`, the widget entity that takes the pointer
+/// and focus. So `Radio.mark` has a `hover` look while its radio is hovered. The part shows no focus
+/// ring of its own, and it takes the owner's opacity by inheritance instead of applying it twice.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StylePart {
+    /// The widget whose state this node's look follows.
+    pub owner: Entity,
+}
+
+/// The class a progress bar draws with; its fill color comes from the type `Progress.fill`.
+const PROGRESS_TYPE: &str = "Progress";
+
+/// `["Progress.fill"]` as a class list.
+fn progress_fill() -> &'static [String] {
+    static FILL: std::sync::OnceLock<[String; 1]> = std::sync::OnceLock::new();
+    FILL.get_or_init(|| ["Progress.fill".to_owned()])
+}
+
 /// Everything resolution reads from one node.
 struct NodeInputs<'a> {
     entity: Entity,
@@ -678,6 +705,19 @@ struct NodeInputs<'a> {
     state: StyleState,
     /// Whether a focused node shows its ring this frame.
     ring: bool,
+    /// A [`StylePart`]: `state` is the owner's.
+    part: bool,
+}
+
+impl NodeInputs<'_> {
+    /// This node as a part of a widget with this state, size and ring mode.
+    fn into_part_of(mut self, state: StyleState, size: Option<WidgetSize>, ring: bool) -> Self {
+        self.state = state;
+        self.size = self.size.or(size);
+        self.ring = ring;
+        self.part = true;
+        self
+    }
 }
 
 fn node_inputs<'a>(
@@ -720,6 +760,7 @@ fn node_inputs<'a>(
             focus_visible: show_ring && focused.is_some(),
         },
         ring: show_ring,
+        part: false,
     }
 }
 
@@ -750,6 +791,30 @@ fn resolve_node(
     if next != current {
         *themed = next;
     }
+}
+
+/// Resolves the [`StylePart`] `part` with the state of `owner`. A part whose owner is gone (or is
+/// not themed yet) resolves with its own state.
+fn resolve_part(
+    r: &mut ThemeResolver,
+    themes: &UiThemes,
+    tree: (&Query<&ChildOf>, &Query<&ThemeScope>, &Query<&Classes>),
+    nodes: &mut Query<NodeQueryData>,
+    (part, owner): (Entity, Entity),
+    modes: (bool, bool),
+) {
+    let owner_state = nodes.get(owner).ok().map(|(e, _, _, markers, extra, _)| {
+        let n = node_inputs(e, None, None, modes, markers, extra);
+        (n.state, n.size, n.ring)
+    });
+    let Ok((entity, classes, background, markers, extra, themed)) = nodes.get_mut(part) else {
+        return;
+    };
+    let mut input = node_inputs(entity, classes, background, modes, markers, extra);
+    if let Some((state, size, ring)) = owner_state {
+        input = input.into_part_of(state, size, ring);
+    }
+    resolve_node(r, themes, tree, &input, themed);
 }
 
 /// The theme properties layout reads (ADR-7208, ADR-9340): padding, min and max size, and the
@@ -842,6 +907,7 @@ pub fn apply_themes(
         Query<&Children>,
         Query<&ThemeScope>,
         Query<&Classes>,
+        Query<(Entity, &StylePart)>,
     ),
     unthemed: Query<
         Entity,
@@ -878,8 +944,8 @@ pub fn apply_themes(
     if full {
         follow_legacy_selection(&mut themes, &mut active, r);
         r.rebuild(&themes, &active, density_now);
-        // The player's reduced-motion setting also skips the swap cross-fade (ADR-522).
-        if crate::motion::reduced_motion(None, access.as_deref()) {
+        // Reduced motion, the player's or the OS's, also skips the swap cross-fade (ADR-522).
+        if crate::motion::reduced_motion(Some(&active), access.as_deref()) {
             r.fade = 0.0;
             r.swap_remaining = 0.0;
         }
@@ -974,14 +1040,40 @@ pub fn apply_themes(
     if !r.slots.is_empty() {
         if full {
             for (entity, classes, background, markers, extra, themed) in &mut q {
-                let input = node_inputs(entity, classes, background, (touch, ring), markers, extra);
-                resolve_node(r, &themes, tree_reads, &input, themed);
+                // Parts read their owner's state, so they resolve in a pass of their own below.
+                if !tree.4.contains(entity) {
+                    let input = node_inputs(entity, classes, background, (touch, ring), markers, extra);
+                    resolve_node(r, &themes, tree_reads, &input, themed);
+                }
+            }
+            for (entity, part) in &tree.4 {
+                resolve_part(
+                    r,
+                    &themes,
+                    tree_reads,
+                    &mut q,
+                    (entity, part.owner),
+                    (touch, ring),
+                );
             }
         } else if !dirty.is_empty() {
             dirty.sort_unstable();
             dirty.dedup();
+            // A part follows its owner's state.
+            let changed = dirty.len();
+            for (entity, part) in &tree.4 {
+                if dirty[..changed].binary_search(&part.owner).is_ok() {
+                    dirty.push(entity);
+                }
+            }
+            if dirty.len() > changed {
+                dirty.sort_unstable();
+                dirty.dedup();
+            }
             for &e in &dirty {
-                if let Ok((entity, classes, background, markers, extra, themed)) = q.get_mut(e) {
+                if let Ok((_, part)) = tree.4.get(e) {
+                    resolve_part(r, &themes, tree_reads, &mut q, (e, part.owner), (touch, ring));
+                } else if let Ok((entity, classes, background, markers, extra, themed)) = q.get_mut(e) {
                     let input = node_inputs(entity, classes, background, (touch, ring), markers, extra);
                     resolve_node(r, &themes, tree_reads, &input, themed);
                 }
@@ -1903,5 +1995,36 @@ mod tests {
         assert_eq!(t.background, Some(b));
         assert!(retarget(&mut t, [Some(a), Some(a), Some(a)], 0.1, true));
         assert_eq!(t.border_color, Some(b), "a swap fades every colour");
+    }
+
+    /// A theme that is compact by default is checked at its comfortable density as well.
+    #[test]
+    fn a_theme_is_checked_at_both_densities() {
+        use crate::theme_file::{ThemeFile, TokenValue};
+        for density in [Density::Comfortable, Density::Compact] {
+            for broken in ["comfortable", "compact"] {
+                let mut set = builtin_theme_set();
+                let file = ThemeFile {
+                    name: "game".to_owned(),
+                    extends: Some(DEFAULT_THEME.to_owned()),
+                    density: Some(density),
+                    densities: [(
+                        broken.to_owned(),
+                        [(
+                            "color.bad".to_owned(),
+                            TokenValue::Text("@no.such-token".to_owned()),
+                        )]
+                        .into(),
+                    )]
+                    .into(),
+                    ..ThemeFile::default()
+                };
+                assert!(
+                    set.insert(file).is_err(),
+                    "{broken} overlay of a {density:?} theme"
+                );
+                assert!(set.get("game").is_none());
+            }
+        }
     }
 }

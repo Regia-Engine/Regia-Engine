@@ -36,9 +36,11 @@ The settings live in the shared allocation. They apply to every clone and every 
 the image keeps its identity (`SharedImage::identity`, `generation`), so no material rebuilds and none binds a
 placeholder.
 
-Without a reload source, `AfterUpload` still drops the bytes after the first upload. A later upload then has nothing
-to sample, logs a warning, and that slot draws its placeholder. Use it so only when the image is drawn by one
-renderer on one device for its whole life.
+Without a reload source, `AfterUpload` retains its CPU bytes so a second renderer or a recreated
+device still uploads the valid image instead of falling back to a placeholder. Attach
+`with_reload` (or use `from_reload`) whenever the bytes should be dropped after upload. If a
+reload source fails on a later upload, the renderer logs a warning and that slot draws its
+placeholder.
 
 ## Checking it
 

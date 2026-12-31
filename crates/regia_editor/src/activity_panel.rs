@@ -7,9 +7,10 @@ use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_agent::{AuditEntry, AuditLog, AuditObserver};
 use regia_ecs::prelude::*;
+use regia_ecs::reflect::AppTypeRegistry;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CAP: usize = 2000;
@@ -34,6 +35,11 @@ pub struct ActivityEntry {
     pub assets: Vec<String>,
     /// `ok`, `error`, `expired`, `deferred`, or `board`.
     pub outcome: String,
+    /// True when this row's edit still has a before/after snapshot in this process.
+    ///
+    /// The snapshot itself is not part of the activity JSON. `editor.activity_diff` reads it.
+    /// Rows loaded from an older audit file stay false.
+    pub has_diff: bool,
 }
 
 impl ActivityEntry {
@@ -47,6 +53,7 @@ impl ActivityEntry {
             entities: Vec::new(),
             assets: Vec::new(),
             outcome: "ok".to_owned(),
+            has_diff: false,
         }
     }
 }
@@ -58,6 +65,12 @@ pub(crate) struct CommandActivity {
     agent_call: bool,
     pending_entities: Vec<u64>,
     pending_assets: Vec<String>,
+    /// Sequence of the edit row that still needs its undo id.
+    awaiting: Option<u64>,
+    /// Undo entry id for a row whose snapshot is pending or ready.
+    undo_ids: HashMap<u64, u64>,
+    /// Before/after snapshots keyed by activity sequence.
+    diffs: HashMap<u64, crate::activity_diff::Snap>,
 }
 
 impl CommandActivity {
@@ -75,14 +88,101 @@ impl CommandActivity {
         entry.assets.sort();
         entry.assets.dedup();
         if self.agent_call {
+            // The agent row is the call, not a second user edit of the same command.
             self.pending_entities.extend(entry.entities);
             self.pending_assets.extend(entry.assets);
         } else {
-            if self.entries.len() == CAP {
-                self.entries.pop_front();
+            let seq = entry.seq;
+            self.push_row(entry);
+            // Only the edit row keeps a diff. Undo and redo rows name the same command
+            // without a second snapshot.
+            if operation == "edit" {
+                self.awaiting = Some(seq);
             }
-            self.entries.push_back(entry);
         }
+    }
+
+    /// Attaches `id` to the edit row `record` just pushed. A later stamp does not move
+    /// an id onto an older row.
+    pub(crate) fn stamp_undo(&mut self, id: u64) {
+        let Some(seq) = self.awaiting.take() else {
+            return;
+        };
+        if self.entries.back().is_some_and(|entry| entry.seq == seq) {
+            self.undo_ids.insert(seq, id);
+        }
+    }
+
+    /// Moves the rows of undo entry `from` to entry `to` (`from` became part of it).
+    pub(crate) fn restamp_undo(&mut self, from: u64, to: u64) {
+        for id in self.undo_ids.values_mut().filter(|id| **id == from) {
+            *id = to;
+        }
+    }
+
+    /// Drops the rows of undo entry `id`: its command turned out to change nothing.
+    pub(crate) fn forget_undo(&mut self, id: u64) {
+        let (entries, diffs) = (&mut self.entries, &mut self.diffs);
+        self.undo_ids.retain(|seq, undo| {
+            let keep = *undo != id;
+            if !keep {
+                entries.retain(|entry| entry.seq != *seq);
+                diffs.remove(seq);
+            }
+            keep
+        });
+    }
+
+    /// The newest row, for [`forget_after`](Self::forget_after).
+    pub(crate) fn mark(&self) -> Option<u64> {
+        self.entries.back().map(|entry| entry.seq)
+    }
+
+    /// Drops the rows recorded after `mark`: what they describe did not happen.
+    pub(crate) fn forget_after(&mut self, mark: Option<u64>) {
+        while let Some(entry) = self
+            .entries
+            .pop_back_if(|entry| mark.is_none_or(|mark| entry.seq > mark))
+        {
+            self.diffs.remove(&entry.seq);
+            self.undo_ids.remove(&entry.seq);
+        }
+    }
+
+    /// Sequences whose command is known and whose snapshot is not stored yet.
+    pub(crate) fn pending_ids(&self) -> Vec<(u64, u64)> {
+        self.undo_ids
+            .iter()
+            .filter(|(seq, _)| !self.diffs.contains_key(seq))
+            .map(|(seq, id)| (*seq, *id))
+            .collect()
+    }
+
+    /// Stores `snap` for `seq`, or clears the pending id when the command recorded nothing.
+    pub(crate) fn finish(&mut self, seq: u64, snap: crate::activity_diff::Snap) {
+        let kept = if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq) {
+            let kept = !snap.is_empty();
+            entry.has_diff = kept;
+            kept
+        } else {
+            false
+        };
+        if kept {
+            self.diffs.insert(seq, snap);
+        } else {
+            self.undo_ids.remove(&seq);
+            self.diffs.remove(&seq);
+        }
+    }
+
+    fn push_row(&mut self, entry: ActivityEntry) {
+        if self.entries.len() == CAP
+            && let Some(old) = self.entries.pop_front()
+        {
+            self.diffs.remove(&old.seq);
+            self.undo_ids.remove(&old.seq);
+        }
+        self.entries.push_back(entry);
     }
 }
 
@@ -149,6 +249,14 @@ struct ActivityPanel {
     source: String,
     method: String,
     last_action: Option<u64>,
+    /// Activity sequence whose diff is open in the detail pane. `None` skips the diff.
+    open_diff: Option<u64>,
+    undo_ids: HashMap<u64, u64>,
+    diffs: HashMap<u64, crate::activity_diff::Snap>,
+    /// Frame of the last Session archives request (egui runs the UI twice per frame).
+    archive_action: Option<u64>,
+    /// Refusal message of the last Session archives request.
+    archive_error: Option<String>,
 }
 
 fn begin(world: &mut World) {
@@ -166,10 +274,13 @@ fn recorded(world: &mut World, audit: &AuditEntry<'_>, params: &Value) {
     };
     let mut entry = ActivityEntry::new("agent", who, audit.method.to_owned(), audit.unix_ms);
     entry.outcome = audit.outcome.to_owned();
-    if let Some(mut stack) = world.get_resource_mut::<UndoStack>() {
-        stack.activity.agent_call = false;
-        entry.entities = std::mem::take(&mut stack.activity.pending_entities);
-        entry.assets = std::mem::take(&mut stack.activity.pending_assets);
+    // The command sits inside the stack resource. Take the stack out so the snapshot
+    // can read the world (names, the type registry) without borrowing it twice.
+    let mut stack = world.remove_resource::<UndoStack>();
+    if let Some(held) = stack.as_mut() {
+        held.activity.agent_call = false;
+        entry.entities = std::mem::take(&mut held.activity.pending_entities);
+        entry.assets = std::mem::take(&mut held.activity.pending_assets);
     }
     // Refused requests are observed too; the bounded extraction never keeps a client-supplied list whole.
     let (entities, assets) = regia_agent::audit_targets(params);
@@ -189,11 +300,32 @@ fn recorded(world: &mut World, audit: &AuditEntry<'_>, params: &Value) {
     entry.entities.dedup();
     entry.assets.sort();
     entry.assets.dedup();
-    let mut panel = world.get_resource_or_insert_with(ActivityPanel::default);
-    if panel.entries.len() == CAP {
-        panel.entries.pop_front();
+    // Key off this call's undo link. The stack's audit id stays set for later reads,
+    // and a read must not inherit the previous edit.
+    let undo_id = audit.undo_entry;
+    let snap = undo_id.and_then(|id| {
+        let held = stack.as_ref()?;
+        let registry = world.get_resource::<AppTypeRegistry>()?.clone();
+        let registry = registry.read();
+        held.command(id)
+            .map(|command| crate::activity_diff::capture(world, &registry, command))
+    });
+    if let Some(held) = stack {
+        world.insert_resource(held);
     }
-    panel.entries.push_back(entry);
+    crate::agent_presence::note_agent_touch(world, &entry.entities, audit.method, audit.outcome);
+    let mut panel = world.get_resource_or_insert_with(ActivityPanel::default);
+    let seq = entry.seq;
+    push_panel(&mut panel, entry);
+    if let Some(snap) = snap.filter(|snap| !snap.is_empty()) {
+        if let Some(row) = panel.entries.iter_mut().find(|row| row.seq == seq) {
+            row.has_diff = true;
+        }
+        if let Some(id) = undo_id {
+            panel.undo_ids.insert(seq, id);
+        }
+        panel.diffs.insert(seq, snap);
+    }
 }
 
 /// Installs the optional audit observer and reads the existing, bounded JSONL log once.
@@ -273,10 +405,7 @@ fn load_history(world: &mut World) {
                             .map(str::to_owned)
                             .collect();
                     }
-                    if panel.entries.len() == CAP {
-                        panel.entries.pop_front();
-                    }
-                    panel.entries.push_back(entry);
+                    push_panel(&mut panel, entry);
                 }
             }
         }
@@ -286,19 +415,128 @@ fn load_history(world: &mut World) {
 
 /// Keeps session activity when a level/prefab switch replaces its undo stack.
 pub(crate) fn retain_commands(world: &mut World) {
-    let entries = world
-        .get_resource_mut::<UndoStack>()
-        .map(|mut stack| std::mem::take(&mut stack.activity.entries))
-        .unwrap_or_default();
-    if entries.is_empty() {
+    // Snapshot while the commands are still on the stack. The replacement stack is empty,
+    // so a later lookup of the live command would drop `has_diff`.
+    ensure_diffs(world);
+    let taken = world.get_resource_mut::<UndoStack>().map(|mut stack| {
+        (
+            std::mem::take(&mut stack.activity.entries),
+            std::mem::take(&mut stack.activity.diffs),
+            std::mem::take(&mut stack.activity.undo_ids),
+        )
+    });
+    let Some((entries, diffs, undo_ids)) = taken else {
+        return;
+    };
+    if entries.is_empty() && diffs.is_empty() {
         return;
     }
     let mut panel = world.get_resource_or_insert_with(ActivityPanel::default);
+    panel.diffs.extend(diffs);
+    panel.undo_ids.extend(undo_ids);
     panel.entries.extend(entries);
     panel.entries.make_contiguous().sort_by_key(|entry| entry.seq);
     while panel.entries.len() > CAP {
-        panel.entries.pop_front();
+        if let Some(old) = panel.entries.pop_front() {
+            panel.diffs.remove(&old.seq);
+            panel.undo_ids.remove(&old.seq);
+            if panel.open_diff == Some(old.seq) {
+                panel.open_diff = None;
+            }
+        }
     }
+}
+
+/// Fills user-edit snapshots whose undo id is known and whose JSON is not stored yet.
+pub(crate) fn ensure_diffs(world: &mut World) {
+    let Some(mut stack) = world.remove_resource::<UndoStack>() else {
+        return;
+    };
+    let pending = stack.activity.pending_ids();
+    if pending.is_empty() {
+        world.insert_resource(stack);
+        return;
+    }
+    let Some(registry) = world.get_resource::<AppTypeRegistry>().cloned() else {
+        world.insert_resource(stack);
+        return;
+    };
+    let registry = registry.read();
+    let mut finished = Vec::with_capacity(pending.len());
+    for (seq, id) in pending {
+        let snap = stack
+            .command(id)
+            .map(|command| crate::activity_diff::capture(world, &registry, command))
+            .unwrap_or_default();
+        finished.push((seq, snap));
+    }
+    drop(registry);
+    for (seq, snap) in finished {
+        stack.activity.finish(seq, snap);
+    }
+    world.insert_resource(stack);
+}
+
+/// One activity row and its snapshot, copied so the caller can keep using the world.
+pub(crate) struct ActivityHit {
+    /// RPC method or edit/undo/redo description.
+    pub method: String,
+    /// Connection name or `User`.
+    pub who: String,
+    /// Whether a non-empty snapshot is stored for this row.
+    pub has_diff: bool,
+    /// The stored snapshot, when this row has one.
+    pub snap: Option<crate::activity_diff::Snap>,
+    /// Undo entry id this row was stamped with.
+    pub undo_id: Option<u64>,
+}
+
+/// The activity row `seq` from the panel or the live undo journal.
+pub(crate) fn find_activity(world: &World, seq: u64) -> Option<ActivityHit> {
+    if let Some(hit) = world
+        .get_resource::<ActivityPanel>()
+        .and_then(|panel| hit_from(panel, seq))
+    {
+        return Some(hit);
+    }
+    world
+        .get_resource::<UndoStack>()
+        .and_then(|stack| hit_from_command(&stack.activity, seq))
+}
+
+fn hit_from(panel: &ActivityPanel, seq: u64) -> Option<ActivityHit> {
+    let entry = panel.entries.iter().find(|entry| entry.seq == seq)?;
+    Some(ActivityHit {
+        method: entry.method.clone(),
+        who: entry.who.clone(),
+        has_diff: entry.has_diff,
+        snap: panel.diffs.get(&seq).cloned(),
+        undo_id: panel.undo_ids.get(&seq).copied(),
+    })
+}
+
+fn hit_from_command(activity: &CommandActivity, seq: u64) -> Option<ActivityHit> {
+    let entry = activity.entries.iter().find(|entry| entry.seq == seq)?;
+    Some(ActivityHit {
+        method: entry.method.clone(),
+        who: entry.who.clone(),
+        has_diff: entry.has_diff,
+        snap: activity.diffs.get(&seq).cloned(),
+        undo_id: activity.undo_ids.get(&seq).copied(),
+    })
+}
+
+fn push_panel(panel: &mut ActivityPanel, entry: ActivityEntry) {
+    if panel.entries.len() == CAP
+        && let Some(old) = panel.entries.pop_front()
+    {
+        panel.diffs.remove(&old.seq);
+        panel.undo_ids.remove(&old.seq);
+        if panel.open_diff == Some(old.seq) {
+            panel.open_diff = None;
+        }
+    }
+    panel.entries.push_back(entry);
 }
 
 fn activity(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -325,6 +563,7 @@ fn activity(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         None => "",
         Some(value) => value.as_str().ok_or_else(|| invalid("method must be text"))?,
     };
+    ensure_diffs(world);
     let mut entries: Vec<_> = world
         .get_resource::<ActivityPanel>()
         .into_iter()
@@ -372,7 +611,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "Method/command substring filter.",
                 },
             ],
-            result: "{entries: [{seq, unix_ms, source, who, method, entities, assets, outcome}], next}",
+            result: "{entries: [{seq, unix_ms, source, who, method, entities, assets, outcome, has_diff}], next}",
             mutating: false,
             permission: Permission::Read,
         },
@@ -422,17 +661,18 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     });
     let label = ui.label(tr!("ed-activity-panel-method-filter", "Method filter"));
     ui.add(
-        egui::TextEdit::singleline(&mut panel.method)
+        crate::controls::floor_singleline(ui, &mut panel.method)
             .hint_text(tr!("ed-activity-panel-method-or-command", "Method or command")),
     )
     .labelled_by(label.id);
     let params = json!({"source": panel.source, "method": panel.method});
     world.insert_resource(panel);
+    archives(ui, world);
     let entries = activity(world, &params).unwrap_or_else(|_| json!({"entries": []}));
     let frame = ui.ctx().cumulative_frame_nr();
     // Rows show local wall time, each with the offset in force at its own instant (ADR-8586,
-    // KI-ED-070). The offsets of a quarter hour are remembered for a few hundred frames: the
-    // Windows zone rules are read from the registry.
+    // KI-ED-070). On Windows that is the Dynamic DST rule for the instant's local year. The
+    // offsets of a quarter hour are remembered for a few hundred frames.
     let offsets_id = egui::Id::new("activity-row-offsets");
     let mut offsets: std::collections::HashMap<i64, i32> = if frame.is_multiple_of(OFFSET_CACHE_FRAMES) {
         std::collections::HashMap::new()
@@ -458,6 +698,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                     .flatten()
                     .filter_map(Value::as_u64)
                 {
+                    crate::agent_presence::activity_dot(ui, world, bits);
                     let entity = crate::command::resolve_entity(world, bits);
                     if crate::agent_parity::action_enabled(
                         ui,
@@ -475,13 +716,197 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                         world.resource_mut::<ActivityPanel>().last_action = Some(frame);
                     }
                 }
+                if entry["has_diff"].as_bool() == Some(true) {
+                    let seq = entry["seq"].as_u64().unwrap_or(0);
+                    // After the row's entity buttons, so Tab still reaches "Select entity" first.
+                    let label = format!("{} {seq}", tr!("ed-activity-panel-diff", "Diff"));
+                    if ui.button(label).clicked()
+                        && world.resource::<ActivityPanel>().last_action != Some(frame)
+                    {
+                        world.resource_mut::<ActivityPanel>().open_diff = Some(seq);
+                        world.resource_mut::<ActivityPanel>().last_action = Some(frame);
+                    }
+                }
                 for asset in entry["assets"].as_array().into_iter().flatten() {
                     ui.label(asset.as_str().unwrap_or(""));
                 }
             });
         }
     });
+    // The detail is outside the scroll and only when a row is open, so a closed panel does no diff work.
+    let open = world
+        .get_resource::<ActivityPanel>()
+        .and_then(|panel| panel.open_diff);
+    if let Some(seq) = open {
+        draw_diff(ui, world, seq, frame);
+    }
     ui.ctx().data_mut(|d| d.insert_temp(offsets_id, offsets));
+}
+
+/// The open row's before/after, using the same `editor.activity_diff` result as the agent.
+fn draw_diff(ui: &mut egui::Ui, world: &mut World, seq: u64, frame: u64) {
+    let sentence = match crate::activity_diff::later_undo(world, seq) {
+        crate::activity_diff::LaterUndo::Only => {
+            tr!(
+                "ed-activity-panel-diff-only",
+                "editor.undo_to undoes this entry only"
+            )
+        }
+        crate::activity_diff::LaterUndo::Later(count) => tr!(
+            "ed-activity-panel-diff-later",
+            "editor.undo_to also undoes { $count } later entries",
+            count = count
+        ),
+        crate::activity_diff::LaterUndo::Unapplied => tr!(
+            "ed-activity-panel-diff-unapplied",
+            "This entry is on the redo branch. editor.undo_to only restores applied history, linearly."
+        ),
+    };
+    match crate::activity_diff::activity_diff(world, &json!({"seq": seq})) {
+        Ok(value) => {
+            ui.label(sentence);
+            for entity in value["entities"].as_array().into_iter().flatten() {
+                ui.label(entity["change"].as_str().unwrap_or(""));
+                let bits = entity["id"].as_u64().unwrap_or(0);
+                let resolved = crate::command::resolve_entity(world, bits);
+                if crate::agent_parity::action_enabled(
+                    ui,
+                    resolved.is_some(),
+                    &crate::agent_parity::ACTIVITY_SELECT,
+                    Some(format!("Select entity {bits}")),
+                )
+                .clicked()
+                    && world.resource::<ActivityPanel>().last_action != Some(frame)
+                    && let Some(entity) = resolved
+                {
+                    world
+                        .get_resource_or_insert_with(crate::selection::Selection::default)
+                        .select(entity, crate::selection::SelectMode::Replace);
+                    world.resource_mut::<ActivityPanel>().last_action = Some(frame);
+                }
+            }
+        }
+        Err(error) => {
+            let code = error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("activity_no_diff");
+            ui.label(code);
+        }
+    }
+}
+
+/// Rows the Session archives section draws at most; agents page the rest.
+const ARCHIVE_PANEL_ROWS: usize = 64;
+
+/// The Session archives section (spec 127 § 11.1): the listing (read when the section first draws
+/// and on Refresh archives, never per frame), Open archive per entry, and the open archive's
+/// summary, first rows and Close archive. Every control calls `editor.collab_archive`.
+#[tracing::instrument(skip_all)]
+fn archives(ui: &mut egui::Ui, world: &mut World) {
+    use crate::agent_parity::{ACTIVITY_ARCHIVE_CLOSE, ACTIVITY_ARCHIVE_OPEN, ACTIVITY_ARCHIVE_REFRESH};
+    use crate::collab::coedit::archive::{self, ArchiveView};
+    ui.separator();
+    ui.label(tr!("ed-activity-panel-archives", "Session archives"));
+    let has_project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .is_some_and(|project| project.root.is_some());
+    if !has_project {
+        ui.label(tr!(
+            "ed-activity-panel-archive-no-project",
+            "Open a project to see session archives."
+        ));
+        return;
+    }
+    let mut request = None;
+    // A failed first listing waits for Refresh archives instead of reading the directory again
+    // every frame.
+    let failed = world
+        .get_resource::<ActivityPanel>()
+        .is_some_and(|panel| panel.archive_error.is_some());
+    if !failed
+        && !world
+            .get_resource::<ArchiveView>()
+            .is_some_and(|view| view.listed)
+    {
+        request = Some(json!({"action": "list"}));
+    }
+    if crate::agent_parity::action_button(ui, &ACTIVITY_ARCHIVE_REFRESH).clicked() {
+        request = Some(json!({"action": "list"}));
+    }
+    let view = world.get_resource::<ArchiveView>();
+    let listing = view.map(|view| view.listing.as_slice()).unwrap_or_default();
+    if listing.is_empty() && view.is_some_and(|view| view.listed) {
+        ui.label(tr!("ed-activity-panel-archive-none", "No session archives."));
+    }
+    if view.is_some_and(|view| view.truncated) {
+        ui.label(tr!(
+            "ed-activity-panel-archive-truncated",
+            "Only the newest 256 archives are listed."
+        ));
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("activity-archive-list")
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for entry in listing {
+                let text = tr!(
+                    "ed-activity-panel-archive-open-epoch",
+                    "Open archive { $epoch }",
+                    epoch = entry.epoch
+                );
+                if crate::agent_parity::action_enabled(ui, true, &ACTIVITY_ARCHIVE_OPEN, Some(text)).clicked()
+                {
+                    request = Some(json!({"action": "open", "epoch": entry.epoch}));
+                }
+            }
+        });
+    if let Some(open) = view.and_then(|view| view.open.as_ref()) {
+        let header = &open.header;
+        ui.label(tr!(
+            "ed-activity-panel-archive-summary",
+            "{ $level } · epoch { $epoch } · sequence { $seq } · { $rows } rows",
+            level = header.level,
+            epoch = header.epoch,
+            seq = header.seq,
+            rows = open.rows.len()
+        ));
+        if crate::agent_parity::action_button(ui, &ACTIVITY_ARCHIVE_CLOSE).clicked() {
+            request = Some(json!({"action": "close"}));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("activity-archive-rows")
+            .max_height(200.0)
+            .show(ui, |ui| {
+                for row in open.rows.iter().take(ARCHIVE_PANEL_ROWS) {
+                    ui.label(format!(
+                        "{} · #{} · {} · {}",
+                        row.seq, row.author, row.method, row.outcome
+                    ));
+                }
+            });
+        if open.rows.len() > ARCHIVE_PANEL_ROWS {
+            ui.label(tr!(
+                "ed-activity-panel-archive-more",
+                "{ $more } more rows are not shown here.",
+                more = open.rows.len() - ARCHIVE_PANEL_ROWS
+            ));
+        }
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut panel = world.remove_resource::<ActivityPanel>().unwrap_or_default();
+    if let Some(params) = request
+        && panel.archive_action != Some(frame)
+    {
+        panel.archive_action = Some(frame);
+        panel.archive_error = archive::archive(world, &params).err().map(|error| error.message);
+    }
+    if let Some(error) = panel.archive_error.as_deref() {
+        ui.colored_label(crate::theme::tokens(world).error, error);
+    }
+    world.insert_resource(panel);
 }
 
 /// Frames after which the panel forgets its remembered offsets (a time zone change is picked up).
@@ -650,7 +1075,11 @@ not json
             .expect("entity");
         let world = agent.app.world_mut();
         let entity = crate::command::resolve_entity(world, bits).expect("entity");
-        let mut edit = SetTransform::capture(world, entity, Default::default());
+        let mut edit = SetTransform::capture(
+            world,
+            entity,
+            regia_scene::prelude::Transform::from_translation(glam::Vec3::X),
+        );
         edit.apply(world);
         world.resource_mut::<UndoStack>().push(Box::new(edit));
         let before = super::activity(world, &json!({"source":"user"})).expect("history");
@@ -705,6 +1134,83 @@ not json
         let rows = super::activity(world, &json!({"source":"user"})).expect("history");
         assert_eq!(rows["entries"].as_array().expect("rows").len(), 3);
         assert_eq!(rows["entries"][2]["entities"], json!([entity.to_bits()]));
+    }
+
+    fn us_transition(month: u8, week: u8) -> regia_core::windows_tz::WindowsDstTransition {
+        regia_core::windows_tz::WindowsDstTransition::nth_weekday(month, week, 0, 2, 0).expect("transition")
+    }
+
+    fn us_rules(
+        daylight_month: u8,
+        daylight_week: u8,
+        standard_month: u8,
+        standard_week: u8,
+    ) -> regia_core::windows_tz::WindowsZoneRules {
+        regia_core::windows_tz::WindowsZoneRules::try_new(
+            300,
+            0,
+            -60,
+            Some(us_transition(standard_month, standard_week)),
+            Some(us_transition(daylight_month, daylight_week)),
+        )
+        .expect("rules")
+    }
+
+    /// KI-ED-070: an activity row from before a Windows rules change shows that year's offset.
+    /// 2006-03-15 17:00:00Z is 12:00 EST. The post-2007 rule would show 13:00 EDT.
+    #[test]
+    fn kib_windows_historical_tz_activity_row_shows_the_years_offset() {
+        let through_2006 = us_rules(4, 1, 10, 5);
+        let from_2007 = us_rules(3, 2, 11, 1);
+        let history = regia_core::windows_tz::WindowsZoneHistory::from_years(
+            [(2006, through_2006), (2007, from_2007)],
+            from_2007,
+        );
+        let march_2006 = 1_142_442_000_u64;
+        let offset = history.offset_seconds(i64::try_from(march_2006).expect("secs"));
+        assert_eq!(
+            super::wall_time(march_2006 * 1000, offset),
+            (
+                "12:00:00".to_owned(),
+                "2006-03-15 12:00:00.000 UTC-05:00".to_owned()
+            )
+        );
+        let march_2007 = 1_173_978_000_u64;
+        let offset = history.offset_seconds(i64::try_from(march_2007).expect("secs"));
+        assert_eq!(
+            super::wall_time(march_2007 * 1000, offset),
+            (
+                "13:00:00".to_owned(),
+                "2007-03-15 13:00:00.000 UTC-04:00".to_owned()
+            )
+        );
+    }
+
+    /// A year with no rule of its own rolls back to the fallback offset on the row.
+    #[test]
+    fn kib_windows_historical_tz_activity_row_rolls_back_when_the_year_is_refused() {
+        let through_2006 = us_rules(4, 1, 10, 5);
+        let fallback =
+            regia_core::windows_tz::WindowsZoneRules::try_new(300, 0, 0, None, None).expect("fallback");
+        let history =
+            regia_core::windows_tz::WindowsZoneHistory::from_years([(2006, through_2006)], fallback);
+        // 2007 is outside the table, so it clamps to 2006: July is daylight, 16:00Z is 12:00 EDT.
+        let july_2007 = 1_184_515_200_u64;
+        let offset = history.offset_seconds(i64::try_from(july_2007).expect("secs"));
+        assert_eq!(super::wall_time(july_2007 * 1000, offset).0, "12:00:00");
+        // A hole inside the table refuses that year and shows the fallback standard offset.
+        let history = regia_core::windows_tz::WindowsZoneHistory::from_years(
+            [(2006, through_2006), (2008, us_rules(3, 2, 11, 1))],
+            fallback,
+        );
+        let offset = history.offset_seconds(i64::try_from(july_2007).expect("secs"));
+        assert_eq!(
+            super::wall_time(july_2007 * 1000, offset),
+            (
+                "11:00:00".to_owned(),
+                "2007-07-15 11:00:00.000 UTC-05:00".to_owned()
+            )
+        );
     }
 }
 
@@ -769,6 +1275,123 @@ mod keyboard_tests {
         assert_eq!(agent.app.world().resource::<Selection>().primary(), Some(target));
     }
 
+    /// COL-04 / VCS-11: the Activity panel lists session archives, Tab reaches a named Open archive
+    /// button, Enter opens it (the same state `editor.collab_archive` reads), its rows show, and
+    /// Close archive closes it. Nothing reaches the undo stack.
+    #[test]
+    fn activity_panel_opens_a_session_archive_by_keyboard() {
+        use crate::collab::coedit::files;
+        use crate::collab::coedit::host::LogRow;
+        let mut agent = crate::review_notes::acceptance::Agent::new();
+        let project = regia_test_utils::unique_temp_dir("activity-archive");
+        let header = files::ExportHeader {
+            format_version: files::COLLAB_SESSION_LOG_FORMAT_VERSION,
+            kind: files::EXPORT_KIND.to_owned(),
+            epoch: 41,
+            project: "p".into(),
+            level: "levels/yard.level.ron".into(),
+            seq: 1,
+            first: Some(1),
+            rows: 1,
+        };
+        let rows = [LogRow {
+            seq: 1,
+            author: 3,
+            method: "editor.reparent".into(),
+            affected: vec![],
+            outcome: "committed".into(),
+            undo_of: None,
+        }];
+        let path = files::export_path(&project, 41);
+        std::fs::create_dir_all(path.parent().expect("sessions")).expect("sessions dir");
+        std::fs::write(&path, files::format_export(&header, &rows)).expect("archive");
+        agent
+            .app
+            .world_mut()
+            .insert_resource(crate::agent_ext::EditorProject {
+                root: Some(project.clone()),
+            });
+        let undo_before = agent.app.world().resource::<UndoStack>().revision();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |world: &mut World, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| panel(ui, world));
+                },
+            );
+            output.textures_delta.clear();
+            let update = output.platform_output.accesskit_update.expect("accessible tree");
+            assert!(crate::a11y_audit::unnamed_widgets(&update).is_empty());
+            let focused = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == update.focus)
+                .and_then(|(_, node)| node.label())
+                .unwrap_or_default()
+                .to_owned();
+            let texts: Vec<String> = update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()).map(str::to_owned))
+                .collect();
+            (focused, texts)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let tab_to = |world: &mut World, label: &str| {
+            for _ in 0..24 {
+                let (focused, _) = draw(world, vec![key(egui::Key::Tab)]);
+                if focused == label {
+                    return true;
+                }
+            }
+            false
+        };
+        draw(agent.app.world_mut(), vec![]);
+        assert!(
+            tab_to(agent.app.world_mut(), "Open archive 41"),
+            "Tab reaches the named Open archive button"
+        );
+        draw(agent.app.world_mut(), vec![key(egui::Key::Enter)]);
+        let (_, texts) = draw(agent.app.world_mut(), vec![]);
+        assert!(
+            texts.iter().any(|text| text.contains("editor.reparent")),
+            "the archive's rows show: {texts:?}"
+        );
+        let page = agent.call("editor.collab_archive", json!({"action": "rows"}));
+        assert_eq!(page["epoch"], json!(41), "{page}");
+        assert_eq!(page["rows"][0]["author"], json!(3), "{page}");
+        assert!(
+            tab_to(agent.app.world_mut(), "Close archive"),
+            "Tab reaches Close archive"
+        );
+        draw(agent.app.world_mut(), vec![key(egui::Key::Enter)]);
+        let closed = agent
+            .try_call("editor.collab_archive", json!({"action": "rows"}))
+            .expect_err("closed");
+        assert_eq!(closed.data.expect("data")["code"], "collab_archive_closed");
+        assert_eq!(
+            agent.app.world().resource::<UndoStack>().revision(),
+            undo_before,
+            "opening an archive is view state"
+        );
+        std::fs::remove_dir_all(project).ok();
+    }
+
     #[test]
     fn activity_panel_same_clock_tick_keeps_call_and_edit_order() {
         use crate::command::{EditorCommand, SetTransform};
@@ -778,7 +1401,11 @@ mod keyboard_tests {
             .expect("entity");
         let world = agent.app.world_mut();
         let entity = crate::command::resolve_entity(world, bits).expect("entity");
-        let mut edit = SetTransform::capture(world, entity, Default::default());
+        let mut edit = SetTransform::capture(
+            world,
+            entity,
+            regia_scene::prelude::Transform::from_translation(glam::Vec3::X),
+        );
         edit.apply(world);
         world.resource_mut::<UndoStack>().push(Box::new(edit));
         // Force all displayed clocks equal; sequence order must be unchanged.

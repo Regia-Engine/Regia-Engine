@@ -987,3 +987,121 @@ fn a_return_without_the_resume_token_releases_the_dormant_hold() {
         "the new peer holds the store session"
     );
 }
+
+/// Admits every ticket, the empty one included.
+struct AdmitAll;
+
+impl JoinTicketCheck for AdmitAll {
+    fn check_ticket(&self, _ticket: &[u8]) -> Result<(), TicketRefused> {
+        Ok(())
+    }
+}
+
+/// Runs `first` until it is in, drops its link without a goodbye and waits until the server holds it dormant.
+fn go_dormant(
+    server: &mut NetServer<TicketGame, LoopbackSocket>,
+    net: &LoopbackNet,
+    port: u16,
+    ticket: &[u8],
+) -> (u64, PeerId) {
+    let mut now = 0u64;
+    let mut first = NetClient::<TicketGame, _>::connect(
+        net.bind(addr(0)).expect("bind first"),
+        addr(port),
+        ClientConfig {
+            name: "ada".into(),
+            ..ClientConfig::default()
+        },
+        &ticket.to_vec(),
+    )
+    .expect("join fits");
+    drive(&mut now, 100, server, &mut [&mut first]);
+    assert!(first.is_connected(), "state {:?}", first.state());
+    drop(first);
+    for _ in 0..6_000 {
+        drive(&mut now, 1, server, &mut []);
+        if let Some((peer, _)) = server.dormant_peers().next() {
+            return (now, peer);
+        }
+    }
+    panic!("the silent peer never went dormant");
+}
+
+fn grace_server(
+    net: &LoopbackNet,
+    port: u16,
+    max_spectators: usize,
+) -> NetServer<TicketGame, LoopbackSocket> {
+    let mut server = NetServer::<TicketGame, _>::with_secret(
+        net.bind(addr(port)).expect("bind server"),
+        ServerConfig {
+            max_peers: 4,
+            max_spectators,
+            resume_grace_ms: 600_000,
+            ..ServerConfig::default()
+        },
+        [15; 32],
+    );
+    server.set_ticket_check(AdmitAll);
+    server
+}
+
+/// An empty ticket names nobody: a player without a store ticket who joins does not end the hold of another one.
+#[test]
+fn a_join_without_a_ticket_keeps_the_holds_of_other_players_without_one() {
+    let net = LoopbackNet::new();
+    let mut server = grace_server(&net, 7791, 0);
+    let (mut now, held) = go_dormant(&mut server, &net, 7791, b"");
+    let mut other = NetClient::<TicketGame, _>::connect(
+        net.bind(addr(0)).expect("bind other"),
+        addr(7791),
+        ClientConfig {
+            name: "bob".into(),
+            ..ClientConfig::default()
+        },
+        &Vec::new(),
+    )
+    .expect("join fits");
+    drive(&mut now, 100, &mut server, &mut [&mut other]);
+    assert!(other.is_connected(), "state {:?}", other.state());
+    assert!(
+        server.dormant_peers().any(|(peer, _)| peer == held),
+        "a stranger's join ended the hold"
+    );
+}
+
+/// A returning player's ticket ends its old hold because that frees the slot the return takes. A spectator join
+/// refused for want of a spectator slot frees and takes nothing, so the hold stays.
+#[test]
+fn a_join_refused_for_a_full_role_keeps_the_hold_of_its_ticket() {
+    let net = LoopbackNet::new();
+    let mut server = grace_server(&net, 7792, 1);
+    let spectator = |name: &str, ticket: &[u8]| {
+        NetClient::<TicketGame, _>::connect(
+            net.bind(addr(0)).expect("bind spectator"),
+            addr(7792),
+            ClientConfig {
+                name: name.into(),
+                role: PeerRole::Spectator,
+                ..ClientConfig::default()
+            },
+            &ticket.to_vec(),
+        )
+        .expect("join fits")
+    };
+    let (mut now, held) = go_dormant(&mut server, &net, 7792, b"ada");
+    let mut watcher = spectator("eve", b"eve");
+    drive(&mut now, 100, &mut server, &mut [&mut watcher]);
+    assert!(watcher.is_connected(), "state {:?}", watcher.state());
+    let mut late = spectator("ada", b"ada");
+    drive(&mut now, 100, &mut server, &mut [&mut watcher, &mut late]);
+    assert!(
+        matches!(late.state(), ClientState::Ended(end) if end.as_str() == "full"),
+        "state {:?}",
+        late.state()
+    );
+    assert!(
+        server.dormant_peers().any(|(peer, _)| peer == held),
+        "a refused join ended the hold"
+    );
+}

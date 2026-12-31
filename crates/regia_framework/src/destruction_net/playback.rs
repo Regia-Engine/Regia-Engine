@@ -5,7 +5,6 @@
 //! everywhere. Debris motion is each process's own: it matches only while the processes run the same
 //! steps from the same stream, which is what a lockstep test wants to know.
 
-use regia_physics::convert::from_rapier_pose;
 use regia_physics::destruction::{ChunkState, DestructibleId, Destruction};
 use regia_physics::world::PhysicsWorld;
 use serde::{Serialize, Serializer};
@@ -136,10 +135,9 @@ fn debris_of(
     };
     let mut count = 0;
     for a in debris.iter().filter(|a| a.destructible == id) {
-        let Some(rb) = physics.bodies.get(a.body) else {
+        let Some((translation, rotation)) = physics.body_pose(a.body) else {
             continue;
         };
-        let (translation, rotation) = from_rapier_pose(rb.position());
         fnv(digest, &a.chunk.to_le_bytes());
         for c in translation.to_array().into_iter().chain(rotation.to_array()) {
             fnv(digest, &c.to_bits().to_le_bytes());
@@ -244,10 +242,9 @@ mod tests {
         assert_eq!(first, destruction_playback(&b, Some(&pb)));
         // One debris body a hair off: the set of bonds is the same, the pose digest is not.
         let chunk = b.physics.active().next().copied().expect("debris");
-        let rb = pb.bodies.get_mut(chunk.body).expect("body");
-        let mut at = *rb.position();
-        at.translation.x += 1e-4;
-        rb.set_position(at, true);
+        let (mut translation, rotation) = pb.body_pose(chunk.body).expect("body");
+        translation.x += 1e-4;
+        assert!(pb.set_body_pose(chunk.body, translation, rotation, true));
         let nudged = destruction_playback(&b, Some(&pb));
         assert_eq!(first.broken_bond_digest, nudged.broken_bond_digest);
         assert_eq!(first.structure_hash, nudged.structure_hash);

@@ -61,7 +61,7 @@ fn tie_break_golden(mode: Mode, rule: FloatRule) -> u64 {
         origin: [-16.0, -16.0],
         spacing: 4.0,
         mirror_x: false,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     let grid =
@@ -216,7 +216,7 @@ fn mixed_world_queries_golden(mode: Mode, rule: FloatRule) -> u64 {
             origin: [-16.0, -16.0],
             spacing: 2.0,
             mirror_x: false,
-            height_scale: 1.0,
+            height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
             ..GridFrame::default()
         },
         HeightInterp::Bilinear,
@@ -299,7 +299,7 @@ fn floor_rule_family_golden(mode: Mode, rule: FloatRule) -> u64 {
             origin: [-16.0, -16.0],
             spacing: 2.0,
             mirror_x: false,
-            height_scale: 1.0,
+            height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
             ..GridFrame::default()
         },
         HeightInterp::Bilinear,

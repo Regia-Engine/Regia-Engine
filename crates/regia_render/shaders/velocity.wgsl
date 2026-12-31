@@ -26,8 +26,9 @@ struct VelocityFrame {
 struct MdiObject {
     model: mat4x4<f32>,
     prev_model: mat4x4<f32>,
+    // First joint of this frame's palette and of last frame's, the draw-order key (f32 bits), the
+    // motion blur code (0 for none).
     skin: vec4<u32>,
-    pad: vec4<u32>,
 }
 
 struct VertexInput {
@@ -46,13 +47,16 @@ struct VertexInput {
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) motion: vec2<f32>,
-    // The object's draw-order key (`pad.x`, f32 bits), written as fragment depth: the
+    // The object's draw-order key (`skin.z`, f32 bits), written as fragment depth: the
     // pass keeps the latest draw at each pixel, so one mesh's objects draw as a batch.
     @location(1) @interpolate(flat) order: f32,
     // View depth (clip w) of the surface that wrote this motion. TAAU reads only
     // `xy`; the TSR upscaler compares `z` with the scene depth, because this pass
     // keeps the latest draw, not the nearest surface.
     @location(2) view_depth: f32,
+    // Velocity alpha: 1, plus the code of the object's motion blur limit (`motion_blur.wgsl`).
+    // Readers that only want "a surface" test it against 0.5.
+    @location(3) @interpolate(flat) tag: f32,
 }
 
 struct FragmentOutput {
@@ -71,7 +75,7 @@ struct FragmentOutput {
 // A material graph's world position offset moves the surface: the vector is the difference of
 // the displaced positions, this frame's offset at `graph[0].x` and last frame's at `graph[0].y`.
 struct GraphMaterial {
-    standard: array<vec4<f32>, 22>,
+    standard: array<vec4<f32>, 23>,
     graph: array<vec4<f32>, 16>,
     shared_bases: vec4<u32>,
 }
@@ -141,7 +145,7 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32) -> VertexOut
     var motion = prev_uv - current_uv;
     let _keep = in.normal.x + in.uv.x + in.tangent.x + in.color.x + f32(in.joints.x) + in.weights.x + f32(object.skin.x);
     motion = motion + vec2<f32>(_keep * 0.0);
-    return VertexOutput(clip, motion, bitcast<f32>(object.pad.x), clip.w);
+    return VertexOutput(clip, motion, bitcast<f32>(object.skin.z), clip.w, 1.0 + f32(object.skin.w));
 }
 
 #ifndef MATERIAL_GRAPH_VERTEX
@@ -176,7 +180,7 @@ fn vs_skinned(in: VertexInput, @builtin(instance_index) instance: u32) -> Vertex
     var motion = prev_uv - current_uv;
     let _keep = in.normal.x + in.uv.x + in.tangent.x + in.color.x;
     motion = motion + vec2<f32>(_keep * 0.0);
-    return VertexOutput(clip, motion, bitcast<f32>(object.pad.x), clip.w);
+    return VertexOutput(clip, motion, bitcast<f32>(object.skin.z), clip.w, 1.0 + f32(object.skin.w));
 }
 
 // A mesh skinned by the compute pass (`skin_compute.wgsl`): this frame's skinned vertices in
@@ -197,7 +201,7 @@ fn vs_preskinned(
     var motion = prev_uv - current_uv;
     let _keep = in.normal.x + in.uv.x + in.tangent.x + in.color.x + f32(in.joints.x) + in.weights.x;
     motion = motion + vec2<f32>(_keep * 0.0);
-    return VertexOutput(clip, motion, bitcast<f32>(object.pad.x), clip.w);
+    return VertexOutput(clip, motion, bitcast<f32>(object.skin.z), clip.w, 1.0 + f32(object.skin.w));
 }
 #endif
 
@@ -228,7 +232,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             discard;
         }
     }
-    return FragmentOutput(vec4<f32>(in.motion, in.view_depth, 1.0), in.order);
+    return FragmentOutput(vec4<f32>(in.motion, in.view_depth, in.tag), in.order);
 }
 
 // Camera motion of static geometry from the depth buffer (`RenderProfile::depth_velocity`):

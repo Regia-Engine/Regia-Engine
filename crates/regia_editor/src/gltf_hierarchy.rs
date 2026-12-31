@@ -61,9 +61,12 @@ use regia_asset_pipeline::gltf_anim::{
     GltfAnimSettings, ImportedSkin, import_gltf_animation, skin_slot_joints,
 };
 use regia_asset_pipeline::gltf_extensions::{GltfLightKind, GltfPunctualLight};
-use regia_core::math::{Mat4, Quat, Vec3, Vec4};
+use regia_core::math::{Mat4, Vec3, Vec4};
 use regia_ecs::ecs::entity::Entity;
 use regia_ecs::prelude::*;
+use regia_render::cooked_model::{
+    instance_entity_name, is_socket_node, node_entity_name, node_rotation, part_entity_name,
+};
 use regia_render::{
     CpuMaterial, CpuMesh, DirectionalLight, JointMatrix, LabVertex, MAX_JOINTS_PER_SKIN, MeshRenderer,
     PointLight, SkinJoints, SpotLight,
@@ -73,17 +76,10 @@ use regia_scene::prelude::Transform;
 
 use crate::mesh_source::{PrimitiveData, gltf_lab_material, read_primitive};
 
-/// Normalizes a glTF node rotation; a zero-length, non-finite or too-short-to-normalize
-/// quaternion becomes identity.
-fn safe_rotation(rotation: [f32; 4]) -> Quat {
-    Vec4::from_array(rotation)
-        .try_normalize()
-        .map_or(Quat::IDENTITY, Quat::from_vec4)
-}
-
 /// Marks every entity [`spawn_gltf_hierarchy`] created when [`GltfSpawnOptions::editor_only`] is
 /// set: tool-owned scaffolding that a level save or a game export should skip.
 #[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[require(regia_scene::layers::KeepLayerResident)]
 pub struct GltfEditorOnly;
 
 /// Marks the entity of a `collision_*` node ([`regia_asset::is_collision_node_name`]):
@@ -284,7 +280,7 @@ fn spawn_instances(
             let (scale, rotation, translation) = Mat4::from_cols_array(local).to_scale_rotation_translation();
             let child = world
                 .spawn((
-                    Name::new(format!("{name}#instance_{i}")),
+                    Name::new(instance_entity_name(name, i)),
                     Transform {
                         translation,
                         rotation,
@@ -474,11 +470,8 @@ pub fn spawn_gltf_hierarchy(
         .collect();
     while let Some((node, parent, parent_world)) = stack.pop() {
         let index = node.index();
-        let name = node
-            .name()
-            .filter(|n| !n.is_empty())
-            .map_or_else(|| format!("node_{index}"), str::to_string);
-        let is_socket = node.mesh().is_none() && name.starts_with("socket_");
+        let name = node_entity_name(node.name(), index);
+        let is_socket = is_socket_node(&name, node.mesh().is_some());
         if is_socket && !opts.keep_sockets {
             continue;
         }
@@ -491,7 +484,7 @@ pub fn spawn_gltf_hierarchy(
                 "node `{name}`: invalid rotation quaternion, using identity"
             ));
         }
-        let rotation = safe_rotation(rotation);
+        let rotation = node_rotation(rotation);
         let entity = world
             .spawn((
                 Name::new(name.clone()),
@@ -610,20 +603,23 @@ pub fn spawn_gltf_hierarchy(
                     material_names.push(material_name.clone());
                 }
                 let morphs = morph_components(&group, mesh.weights(), &mut report);
-                let renderer = MeshRenderer::new(
-                    Arc::new(CpuMesh {
-                        vertices: group.vertices,
-                        indices: group.indices,
-                    }),
-                    material,
-                );
+                let cpu_mesh = Arc::new(CpuMesh {
+                    vertices: group.vertices,
+                    indices: group.indices,
+                });
+                let lod_chain = if !is_collision {
+                    crate::mesh_source::build_mesh_lod_chain(&cpu_mesh)
+                } else {
+                    None
+                };
+                let renderer = MeshRenderer::new(cpu_mesh, material);
                 let target = if first {
                     first = false;
                     entity
                 } else {
                     let part = world
                         .spawn((
-                            Name::new(format!("{name}#{material_name}")),
+                            Name::new(part_entity_name(&name, &material_name)),
                             Transform::IDENTITY,
                             ChildOf(entity),
                         ))
@@ -634,6 +630,9 @@ pub fn spawn_gltf_hierarchy(
                 world
                     .entity_mut(target)
                     .insert((renderer, regia_render::MaterialLabel(material_name.clone())));
+                if let Some(chain) = lod_chain {
+                    world.entity_mut(target).insert(chain);
+                }
                 if let Some(morphs) = morphs {
                     // The source node, so per-node morph tracks find this entity (ADR-297).
                     let source = regia_animation::SourceNode {
@@ -914,14 +913,16 @@ fn morph_components(
 }
 
 #[cfg(test)]
-mod safe_rotation_tests {
+mod node_rotation_tests {
+    use regia_core::math::Quat;
+
     use super::*;
 
     #[test]
     fn degenerate_rotations_become_identity() {
-        assert_eq!(safe_rotation([0.0; 4]), Quat::IDENTITY);
-        assert_eq!(safe_rotation([f32::NAN, 0.0, 0.0, 1.0]), Quat::IDENTITY);
-        let q = safe_rotation([0.0, 0.0, 0.0, 2.0]);
+        assert_eq!(node_rotation([0.0; 4]), Quat::IDENTITY);
+        assert_eq!(node_rotation([f32::NAN, 0.0, 0.0, 1.0]), Quat::IDENTITY);
+        let q = node_rotation([0.0, 0.0, 0.0, 2.0]);
         assert!((q.length() - 1.0).abs() < 1e-6);
     }
 }

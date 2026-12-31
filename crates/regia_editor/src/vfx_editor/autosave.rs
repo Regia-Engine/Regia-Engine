@@ -16,7 +16,7 @@ use regia_vfx::format::VfxSystemDef;
 use serde::{Deserialize, Serialize};
 
 use super::{Disabled, VfxEditorPanel};
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "vfx";
@@ -41,6 +41,29 @@ struct Envelope {
     effect: String,
     /// Disabled modules (by emitter name), kept out of the effect.
     disabled: Vec<Disabled>,
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: Some(file_text),
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    world
+        .get_resource::<VfxEditorPanel>()
+        .and_then(VfxEditorPanel::doc)
+        .map(|doc| OpenDoc {
+            key: DocKey::new(KIND, Some(Path::new(&doc.path))),
+            session: None,
+        })
+        .into_iter()
+        .collect()
+}
+
+fn file_text(snapshot: &str) -> Result<String, String> {
+    split(snapshot.as_bytes()).map(|(effect, _)| effect)
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {

@@ -37,10 +37,10 @@ plays, shows what a running agent decided. Depth: [Utility AI editor (agents)](.
 | Action | Control / key | Agent method |
 |---|---|---|
 | Open a file, start a new one | Path box and **Open**, **New .utility.ron**, **New .detutility.ron** | `editor.utility_open` |
-| Add, move, rename or remove options and considerations, change curves and numbers | **Add option**, **Move up**, **Move down**, **Remove option**, **Add consideration**, **Up**, **Down**, **Remove**, the number fields, the curve box | `editor.utility_edit` |
+| Add, move, rename or remove options and considerations, change curves and numbers, edit piecewise points | **Add option**, **Move up**, **Move down**, **Remove option**, **Add consideration**, **Up**, **Down**, **Remove**, **Add point**, **Delete**, the number fields, the curve box | `editor.utility_edit` |
 | Read the file, its plots and its error | The option list, the plots, the red line | `editor.utility_state` (`samples`) |
 | Score typed-in inputs | **Preview** | `editor.utility_state` (`preview`) |
-| Watch a running agent | **Live decision** | `editor.utility_state` (`live`), `ai.utility_explain` |
+| Watch a running agent | **Live decision** (a `.utility.ron` reasoner while playing, or a `.detutility.ron` catalogue explain of the typed inputs) | `editor.utility_state` (`live`, `catalogue_live`) |
 | Save | **Save**, **Save as** | `editor.utility_save` |
 | Undo, redo | **Undo**, **Redo**, Ctrl+Z, Ctrl+Y | `editor.undo`, `editor.redo` |
 
@@ -51,8 +51,10 @@ button ([Editor guide](index.md)).
 
 ## Known limits
 
-- The points of a `Piecewise` curve are set through `editor.utility_edit` (`set_curve` with `points`); the panel shows
-  how many there are.
-- A `.detutility.ron` catalogue has no live view in the editor (it runs inside the game's lockstep simulation); use the
-  preview.
+- The points of a `Piecewise` curve are **x** and **y** fields with **Add point**, **Up**, **Down** and **Delete**.
+  Fewer than two points, a non-finite coordinate, or an x order that is not strictly increasing is refused and the
+  file stays as it was. `editor.utility_edit` `set_curve` `points` is the same edit.
+- A `.detutility.ron` **Live decision** section shows the catalogue explain of the typed inputs (each consideration's
+  input, raw value and curve output). That is the editor's score of those numbers. The lockstep sim's explain call is
+  separate and is not wired here.
 - The game reports one error at a time, so the panel shows the first one; fix it and the next one shows.

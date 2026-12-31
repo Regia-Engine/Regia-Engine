@@ -229,6 +229,13 @@ fn rect_distance(eye: [f32; 3], lo: [f32; 2], size: f32) -> f32 {
 // process-wide counter would count their samples.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PATCH_HEIGHTS_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 

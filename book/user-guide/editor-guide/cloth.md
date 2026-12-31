@@ -2,11 +2,12 @@
 
 Panel id: `cloth`.
 
-The **Cloth** tab opens a `.cloth.ron` (or a `.soft.ron` soft body) from the project, edits its
+The **Cloth** tab opens a `.cloth.ron`, a `.garment.ron` or a `.soft.ron` soft body from the project, edits its
 simulation parameters, and paints per-vertex maps on the simulation mesh in the viewport. It edits
 the file through its own types and saves it atomically; the level is only touched when you change an
-instance's blend or LOD distances. Depth: [Cloth (agents)](../../agents/cloth.md); the solver itself
-is described in [Cloth and ropes](../cloth.md).
+instance's blend or LOD distances. Depth: [Cloth (agents)](../../agents/cloth.md) and
+[Garments (agents)](../../agents/garments.md); the solver itself is described in
+[Cloth and ropes](../cloth.md).
 
 ## Open it
 
@@ -33,6 +34,24 @@ for this tab.
    shapes, and `reach` and `standoff` for selected vertices).
 7. Press **Save** (enabled while there are changes). A file you did not change is never rewritten.
 
+## Edit and preview a garment
+
+1. Type the path of a `.garment.ron` and press **Open**. Its meshes, skeleton and model are read from
+   the paths in the file. If they do not load, the parameters stay editable and the tab shows why
+   there is no sim mesh.
+2. Pick the **layer** to edit. The grid and the paint controls work on that layer.
+3. Choose the **solver**: Auto, Learned GPU, XPBD or Skinned. **DAT** limits the steps of the learned
+   solver so that layers do not pass through each other.
+4. Pick a trained **model** from the project, or none. The garment stores the file's hash. When the
+   file changes later, pick it again to accept the new version.
+5. **Paint** and **Simulate preview** work as they do for a cloth. The preview follows no character: it
+   shows the garment in its rest pose without the body shapes of the level.
+6. The line under the preview shows the level that runs, its GPU time, the solver residual, the
+   intersections and the faults. When the garment does not run on the chosen solver, a second line gives
+   the reason.
+
+An entity with a `GarmentSimSource` uses the file in the level. Press Play to see it on its character.
+
 ## Actions and agent methods
 
 | Action | Control / key | Agent method |
@@ -41,6 +60,7 @@ for this tab.
 | Read the panel | The tab | `editor.cloth_panel_state` |
 | Parameters, preset, self-collision, wind model | The grid and drop-downs | `editor.cloth_panel_edit` |
 | Instance blend and LOD distances | **blend**, **LOD m** | `editor.cloth_panel_edit` (`blend`, `lod_distances`) |
+| Garment layer, solver, truncation and model | **layer**, **solver**, **DAT**, **model** | `editor.cloth_panel_edit` (`layer`, `solver`, `dat`, `model`) |
 | Paint mode and brush | **Paint**, **map**, **value**, **r**, **str**, falloff | `editor.cloth_panel_edit` (`paint`) |
 | Paint a stroke | Drag in the viewport | `editor.cloth_paint_stroke` |
 | Select vertices | Ctrl-click (Cmd on macOS) in paint mode | `editor.cloth_panel_edit` (`selected`) |
@@ -58,7 +78,7 @@ has no other keys of its own.
 
 - Paint needs a sim mesh: the cooked asset of a cloth simulation in the level with the file's name,
   else the file cooked from the project. Without one the tab shows `no sim mesh` and the reason.
-- Paint works on cloth files; a soft body has the parameter grid but no paint controls.
+- Paint works on cloth and garment files; a soft body has the parameter grid but no paint controls.
 - One stroke holds a limited number of points; past the limit the tab says so and the release paints
   the points kept.
 - The preview never changes the level.

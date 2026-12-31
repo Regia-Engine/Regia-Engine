@@ -42,8 +42,10 @@ impl std::fmt::Debug for DevicePipelines {
 impl DevicePipelines {
     /// The object stored under `key`, built by `build` (on this thread) if nothing is stored
     /// yet. A build of the same key running on another thread is waited for, never repeated.
+    /// Waiting for that build is counted in [`crate::shared_build_waits`].
     pub fn get_or_create<T: Clone + Send + Sync + 'static>(&self, key: u64, build: impl FnOnce() -> T) -> T {
-        self.cell::<T>(key).get_or_init(build).clone()
+        let cell = self.cell::<T>(key);
+        crate::frame_stats::init_or_wait(&cell, std::any::type_name::<T>(), build).clone()
     }
 
     /// The object stored under `key`, if it has been built.

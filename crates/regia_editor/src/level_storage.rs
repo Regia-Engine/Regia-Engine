@@ -588,7 +588,7 @@ fn move_meta_sidecar(
     if !old_meta.is_file() || old_meta == new_meta {
         return Ok((None, None));
     }
-    std::fs::rename(&old_meta, &new_meta).map_err(|err| {
+    regia_agent::confined_fs::rename(&old_meta, &new_meta).map_err(|err| {
         LevelStorageError::new(
             "level_io_error",
             format!("moving {} to {}: {err}", old_meta.display(), new_meta.display()),
@@ -597,8 +597,24 @@ fn move_meta_sidecar(
     Ok((Some(new_meta), Some(old_meta)))
 }
 
+/// Removes the layer files a conversion folded into its output and lists them in `deleted`: they
+/// belong to the level's stem, which the output now occupies, so the next read would fold their
+/// records in a second time.
+fn remove_folded_layer_files(
+    layer_files: Vec<PathBuf>,
+    deleted: &mut Vec<PathBuf>,
+) -> Result<(), LevelStorageError> {
+    for path in layer_files {
+        std::fs::remove_file(&path)
+            .map_err(|err| LevelStorageError::new("level_io_error", format!("{}: {err}", path.display())))?;
+        deleted.push(path);
+    }
+    Ok(())
+}
+
 /// Converts a saved level between single-file `.level.ron`, readable per-entity `.level.d/`, and
-/// bare-GUID `.level.d/` layouts losslessly.
+/// bare-GUID `.level.d/` layouts losslessly. Between a file and a directory, the level's layer files
+/// are folded into the output and removed with the source form.
 ///
 /// Refuses levels with unsaved editor edits (`level_dirty`) or while a prefab is open
 /// (`prefab_open` / `prefab_in_place`). When the converted level is the open level, updates
@@ -684,6 +700,23 @@ pub fn convert_level_storage(
         });
     }
 
+    // A conversion replaces every file of the old form, so a lock on one entity file blocks it too.
+    crate::atomic_write::guard_remove(current_path)
+        .map_err(|message| LevelStorageError::new("locked_by_other", message))?;
+    // Listed before the conversion: these are the files it folds into its output.
+    let layer_files: Vec<PathBuf> = regia_scene::layer_file::list_layer_files(&target)
+        .map_err(|e| map_level_dir_error(&e))?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    // They are deleted after the fold, so a lock on one of them blocks the conversion as well.
+    if form != LevelForm::Dir || mode == LevelStorageMode::File {
+        for path in &layer_files {
+            crate::atomic_write::guard_remove(path)
+                .map_err(|message| LevelStorageError::new("locked_by_other", message))?;
+        }
+    }
+
     let (new_path, written_paths, deleted_paths, unchanged) = match (form, mode) {
         (LevelForm::File, LevelStorageMode::DirReadable | LevelStorageMode::DirGuid) => {
             let naming = mode.entity_naming().unwrap_or(EntityNaming::Guid);
@@ -702,6 +735,7 @@ pub fn convert_level_storage(
             if let Some(meta) = meta_deleted {
                 deleted.push(meta);
             }
+            remove_folded_layer_files(layer_files, &mut deleted)?;
             (dir.clone(), written, deleted, report.unchanged)
         }
         (LevelForm::Dir, LevelStorageMode::DirReadable | LevelStorageMode::DirGuid) => {
@@ -725,6 +759,7 @@ pub fn convert_level_storage(
             if let Some(meta) = meta_deleted {
                 deleted.push(meta);
             }
+            remove_folded_layer_files(layer_files, &mut deleted)?;
             (file.clone(), written, deleted, 0)
         }
         (LevelForm::File, LevelStorageMode::File) => (file.clone(), Vec::new(), Vec::new(), 0),

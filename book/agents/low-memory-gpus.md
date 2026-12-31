@@ -17,6 +17,7 @@ Read-only, no parameters. Works without a renderer (the process-wide fields are 
 {
   "signals": 2, "texture_budget_steps": 1, "oom_uncaught": 0, "oom_caught": 3,
   "mips_held": false, "mip_drops": 0, "device_lost": false,
+  "device_lost_listeners": 0,
   "integrated_limits": true, "new_scene_warm": false,
   "stream": { "resident_bytes": 201326592, "budget_bytes": 201326592, "held": false, "backing_off": true },
   "categories": { "meshes": 211812352, "textures": 201326592, "virtual_texture": 0, "terrain": 157286400,
@@ -33,6 +34,8 @@ Read-only, no parameters. Works without a renderer (the process-wide fields are 
 | `oom_caught` | Streamed texture allocations that failed and were handled (retried smaller or dropped). |
 | `mips_held` | Streamed textures are held one mip lower (an error came soon after a trim; lasts 60 s). |
 | `mip_drops` | How many times every streamed set gave up a level. |
+| `device_lost` | The GPU device is lost: nothing is drawn, and the app recovers the device or ends. |
+| `device_lost_listeners` | Functions registered with `gpu_health::on_device_lost` ([device-lost listeners](device-recovery.md#saving-from-a-host-device-lost-listeners)). |
 | `integrated_limits` | The integrated-GPU defaults apply (384 MiB budget at most, low mips first, no new-scene warm): a desktop integrated GPU under 15,000 MiB of RAM and 8 GiB of device-local heap. |
 | `new_scene_warm` | Whether a large new scene on a scene-less window would be warmed on this device. |
 | `stream.backing_off` | Streaming is paused after a failed allocation (5 s, doubling to 60 s). |

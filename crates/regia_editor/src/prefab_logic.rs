@@ -66,7 +66,7 @@ pub struct PrefabLogic {
 
 /// Registers the component's types in the edit world (the editor's edit world runs no
 /// `regia_ai::AiPlugin`, so they are not there unless the host added them).
-fn ensure_registered(world: &mut World) {
+pub(crate) fn ensure_registered(world: &mut World) {
     let registry = world
         .get_resource_or_insert_with(AppTypeRegistry::default)
         .clone();
@@ -244,7 +244,7 @@ pub fn prefab_logic(world: &mut World, op: PrefabLogicOp, discard: bool) -> Resu
                 let _ = std::fs::remove_file(&file);
                 PanelError::new("prefab_logic_io", e.to_string())
             })?;
-            command.apply(world);
+            command.apply_or_unwind(world);
             world
                 .get_resource_or_insert_with(UndoStack::new)
                 .push(Box::new(command));

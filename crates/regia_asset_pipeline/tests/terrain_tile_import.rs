@@ -621,3 +621,104 @@ fn cancel_leaves_the_old_map_and_recook_touches_only_changed_tiles() {
     );
     assert_eq!(idle.source_tiles_decoded, 0);
 }
+
+/// The ground hash reads the tile files under the same rules as the cook: a tile that resolves
+/// outside the descriptor's folder, or is larger than the importer takes, is refused unread.
+#[test]
+fn the_ground_hash_refuses_a_tile_outside_the_folder_or_over_the_limit() {
+    use regia_asset_pipeline::terrain_cook::{terrain_ground_hash, terrain_settings_hash};
+    let root = regia_test_utils::unique_temp_dir("terrain-tiles-hash-bounds");
+    write_layer(&root);
+    let dir = root.join(DIR);
+    let tiles = [tile(0, 0, 21, 30), tile(20, 0, 21, 30)];
+    write_tile_set(&dir, 41, 30, &tiles, &count);
+    let layer = root.join(LAYER);
+    terrain_ground_hash(&layer).expect("good tiles hash");
+    let file = dir.join(tile_name(&tiles[0]));
+    let good = std::fs::read(&file).expect("tile");
+    let refused = |code: &str| {
+        for hash in [terrain_ground_hash, terrain_settings_hash] {
+            let err = hash(&layer).expect_err(code).to_string();
+            assert!(err.contains(code), "{err}");
+        }
+    };
+
+    std::fs::File::create(&file)
+        .and_then(|f| f.set_len(ImportLimits::default().max_bytes as u64 + 1))
+        .expect("sparse tile");
+    refused("height_source_limit_bytes");
+
+    #[cfg(unix)]
+    {
+        std::fs::write(root.join("outside.json"), &good).expect("outside");
+        std::fs::remove_file(&file).expect("remove");
+        std::os::unix::fs::symlink(root.join("outside.json"), &file).expect("link");
+        refused("terrain_tiles_path");
+        // A link that stays inside the folder is an ordinary tile.
+        std::fs::remove_file(&file).expect("remove");
+        std::fs::write(dir.join("tiles/real.json"), &good).expect("inside");
+        std::os::unix::fs::symlink(dir.join("tiles/real.json"), &file).expect("link");
+        terrain_ground_hash(&layer).expect("an inside link hashes");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The files a tile set names are hashed under the rules they are read under: inside the
+/// descriptor's folder, a regular file, at most the import byte limit. The hash of the inputs
+/// (which `regia_cli` asks for without a cook) followed a link out of the project and read a file
+/// of any size.
+#[cfg(unix)]
+#[test]
+fn a_tile_that_may_not_be_read_is_not_hashed_either() {
+    use regia_asset_pipeline::terrain_cook::terrain_settings_hash;
+    let outside = regia_test_utils::unique_temp_dir("terrain-tile-outside");
+    let tiles = [tile(0, 0, 9, 9)];
+    let name = tile_name(&tiles[0]);
+    for case in ["link", "size", "fifo"] {
+        let root = regia_test_utils::unique_temp_dir("terrain-tile-rules");
+        write_layer(&root);
+        let dir = root.join(DIR);
+        write_tile_set(&dir, 9, 9, &tiles, &count);
+        terrain_settings_hash(&root.join(LAYER)).expect("control: a plain tile hashes");
+        let path = dir.join(&name);
+        let code = match case {
+            "link" => {
+                let target = outside.join("tile.json");
+                std::fs::rename(&path, &target).expect("move out");
+                std::os::unix::fs::symlink(&target, &path).expect("link");
+                "terrain_tiles_path"
+            }
+            "size" => {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_len(ImportLimits::default().max_bytes as u64 + 1))
+                    .expect("grow");
+                "height_source_limit_bytes"
+            }
+            _ => {
+                std::fs::remove_file(&path).expect("remove");
+                let made = std::process::Command::new("mkfifo").arg(&path).status();
+                assert!(made.expect("mkfifo").success());
+                "height_io_read"
+            }
+        };
+        // A FIFO is no input file for the hash; the cook refuses it. Neither may wait for a writer.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let project = root.clone();
+        std::thread::spawn(move || {
+            let hashed = terrain_settings_hash(&project.join(LAYER)).map_err(|e| e.to_string());
+            let _ = tx.send((hashed.err(), cook(&project).errors));
+        });
+        let (hashed, errors) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{case}: the cook waits on the tile"));
+        if case != "fifo" {
+            let error = hashed.unwrap_or_else(|| panic!("{case}: the tile was hashed"));
+            assert!(error.contains(code), "{case}: {error}");
+        }
+        assert!(errors.iter().any(|(_, e)| e.contains(code)), "{case}: {errors:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    let _ = std::fs::remove_dir_all(&outside);
+}

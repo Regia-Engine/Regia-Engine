@@ -16,9 +16,11 @@ pub mod assets_validate;
 pub mod atlas;
 pub mod bake_gi;
 pub mod bake_lightmaps;
+pub mod bake_mesh_maps;
 pub mod bench;
 pub mod build_profile;
 pub mod clean;
+pub mod completions;
 pub mod content;
 pub mod cook;
 pub use regia_cli::dcc_feed;
@@ -36,6 +38,10 @@ pub mod loc_vo;
 pub mod mcp;
 // `regia mcp --http` (ADR-2346).
 pub mod mcp_http;
+// Resource subscription state for `regia mcp` (specs/23 § 3.7, ADR-16399).
+pub(crate) mod mcp_diag;
+
+pub(crate) mod mcp_reply;
 // `regia net desync-replay` (spec 120 § 7.6, ADR-8455).
 pub mod net;
 pub mod new_project;
@@ -111,6 +117,8 @@ pub mod release_chunk;
 pub mod contact_sheet;
 // `regia rules check`: `.rules.ron` rule sets, checked and resolved (ADR-8694).
 pub mod rules;
+// `regia crowd check`: crowd files, checked by the engine's loaders (ADR-16641).
+pub mod crowd;
 // `regia assets provenance-import`: pack provenance records into `.meta` provenance (ADR-8834).
 pub mod assets_provenance_import;
 // `GLIBC_` version needs read from ELF bytes, the binutils-free glibc floor check (ADR-8835).
@@ -152,3 +160,57 @@ pub mod update_sign;
 pub mod feel;
 // Headless sequence and render-queue execution for `regia render --sequence | --queue` (ADR-14896).
 pub mod render_queue;
+
+pub mod project;
+// `regia update --from DIR [--verify-only] | --rollback`: the engine updates itself from a signed release (ADR-15344).
+pub mod engine_update;
+// `regia assets texture-pack|texture-effects`: channel packs and effects as PNG files (ADR-16020).
+pub mod assets_textures;
+// `regia assets kit-check`: import a drop folder in a scratch project and report every file.
+pub mod assets_kit_check;
+// `regia voxel hash | replay`: `.voxfield` files and `VXOL` op logs (spec 122 § 15, ADR-16833).
+pub mod voxel;
+// One scene and one camera move to frames or a video: `regia render --camera | --request | --serve` (ADR-16819).
+pub mod render_scene;
+// The meshes a level names, for the renders of `render_scene` (ADR-16819).
+pub mod scene_meshes;
+
+/// The cooked cache of `project` for `platform`, for commands that open its files by path. A set that a
+/// stopped cook published is moved into place first ([`regia_asset_pipeline::settle_cooked_cache`]).
+pub(crate) fn settled_cache_dir(project: &std::path::Path, platform: &str) -> std::path::PathBuf {
+    let cache_dir = regia_asset::cooked_cache_dir(project, platform);
+    match regia_asset_pipeline::settle_cooked_cache(&cache_dir) {
+        Ok(true) => {
+            tracing::info!(cache = %cache_dir.display(), "moved the set of a stopped cook into place")
+        }
+        Ok(false) => {}
+        // The command reads what it can and names the file it cannot; cooking again repairs the cache.
+        Err(error) => {
+            tracing::warn!(cache = %cache_dir.display(), %error, "the last cook is not in place yet; close what holds its files and cook again");
+        }
+    }
+    cache_dir
+}
+
+// `regia walkthrough`: published tutorials run again against an installed release (ADR-16989).
+pub mod walkthrough;
+
+/// Prints what clap answered instead of a command: help and the version on stdout with exit code 0,
+/// a refused command line on stderr with [`regia_cli::exit_code::USAGE`].
+pub fn usage_error(err: &clap::Error) -> std::process::ExitCode {
+    use regia_cli::{console, exit_code};
+
+    if !console::captured() {
+        // Colors the text when the stream is a terminal. A closed stream leaves the exit code.
+        let _ = err.print();
+    } else if err.use_stderr() {
+        eprint!("{}", err.render());
+    } else {
+        print!("{}", err.render());
+    }
+    std::process::ExitCode::from(if err.use_stderr() {
+        exit_code::USAGE
+    } else {
+        exit_code::SUCCESS
+    })
+}

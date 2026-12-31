@@ -10,7 +10,7 @@
             slope_min: 0.0,
             slope_max: 0.55,
             altitude_min: -10.0,
-            altitude_max: 70.0,
+            altitude_max: 86.0,
             blend_sharpness: 0.15,
             triplanar: false,
             albedo_texture: None,

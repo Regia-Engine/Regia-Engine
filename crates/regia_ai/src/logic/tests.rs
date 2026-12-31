@@ -1173,3 +1173,82 @@ fn the_schema_fingerprint_lists_every_arm() {
     }
     assert_eq!(logic_migration_sources(), vec![1, 2]);
 }
+
+/// `append` stops growing a string key at a limit; the action that would pass it fails.
+#[test]
+fn append_does_not_grow_a_key_without_end() {
+    let double = r#"(task: "logic::SetBlackboard", set: { "key": Literal(String("local/s")), "op": Literal(String("append")), "value": BbRef("local/s") })"#;
+    let text = format!(
+        "(format_version: 1, locals: [(name: \"s\", default: String(\"ab\"))], rules: [(name: \"grow\", event: Start, actions: [{}])])",
+        vec![double; 16].join(",")
+    );
+    let mut world = World::new();
+    let e = spawn(&mut world, &text);
+    step(&mut world);
+    let Some(BbValue::String(s)) = local(&world, e, "s") else {
+        panic!("the local is a string");
+    };
+    assert_eq!(s.len(), 64 * 1024);
+    assert_eq!(trace_lines(&world, e, "action_failed").len(), 1);
+}
+
+/// An inbox no graph drains keeps the newest `MAX_PENDING_EVENTS` events, and each payload stays with
+/// its event: a paused graph, a disabled or parked entity, and an entity without a graph.
+#[test]
+fn a_waiting_inbox_keeps_the_newest_events() {
+    use bevy_ecs::entity_disabling::Disabled;
+    let mut world = World::new();
+    let graph = rules_text("(name: \"r\", event: EntityEvent(\"go\"))");
+    let paused = spawn(&mut world, &graph);
+    world.get_mut::<LogicGraph>(paused).expect("graph").pause();
+    let disabled = spawn(&mut world, &graph);
+    world.entity_mut(disabled).insert(Disabled);
+    let parked = spawn(&mut world, &graph);
+    world.entity_mut(parked).insert(LayerParked {
+        restore: regia_scene::prelude::Visibility::Inherited,
+        inherited: false,
+    });
+    let bare = world.spawn(LogicInbox::default()).id();
+    let total = MAX_PENDING_EVENTS * 2 + 3;
+    for e in [paused, disabled, parked, bare] {
+        let mut inbox = world.get_mut::<LogicInbox>(e).expect("inbox");
+        for i in 0..total {
+            let amount = Some(BbValue::Int(i as i64));
+            inbox.push_with(
+                format!("e{i}"),
+                LogicEventPayload {
+                    amount,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    step(&mut world);
+    for (what, e) in [
+        ("paused", paused),
+        ("disabled", disabled),
+        ("parked", parked),
+        ("bare", bare),
+    ] {
+        let inbox = world.get::<LogicInbox>(e).expect("inbox");
+        let first = total - MAX_PENDING_EVENTS;
+        assert_eq!(inbox.events.len(), MAX_PENDING_EVENTS, "{what}");
+        assert_eq!(inbox.payloads.len(), MAX_PENDING_EVENTS, "{what}");
+        assert_eq!(inbox.events[0], format!("e{first}"), "{what}");
+        for i in 0..MAX_PENDING_EVENTS {
+            assert_eq!(
+                inbox.payload(i).and_then(|p| p.amount.clone()),
+                Some(BbValue::Int((first + i) as i64)),
+                "{what}"
+            );
+        }
+    }
+    // Under the cap the inbox is not written.
+    world.clear_trackers();
+    let before = world.change_tick();
+    step(&mut world);
+    for e in [paused, disabled, parked, bare] {
+        let inbox = world.entity(e).get_ref::<LogicInbox>().expect("inbox");
+        assert!(!inbox.last_changed().is_newer_than(before, world.change_tick()));
+    }
+}

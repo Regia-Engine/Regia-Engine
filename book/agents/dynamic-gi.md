@@ -168,7 +168,8 @@ budget (`renderer.budget` for your layout) says which applies.
               "finest_below_m": 3.5, "room_rule": true, "screen_bytes": 16588800,
               "seed_updates": 4, "visibility_blend": true, "screen_max": [960, 540],
               "recent_weight": 3, "front_weights": true, "edge_visibility": false,
-              "irradiance_gradients": 1.0,
+              "irradiance_gradients": 1.0, "moving_caster_frames": 0,
+              "moving_caster_hysteresis": 0.6,
               "young_budget": 3072, "young_settle_frames": 116 }, "..."],
   "renderer": { "tier": "low", "custom": false, "active": false, "enabled_override": null,
                 "budget": { "probes": 19200, "...": "..." }, "settled_frames": null,
@@ -223,6 +224,13 @@ budget (`renderer.budget` for your layout) says which applies.
   lookup time (`gpu_stages_ms.irradiance`, `lookup`). If a crease near a sun patch's edge looks smeared, check
   that it is 1: a 0 where the tier sets 1 means a host replaced the tier's settings
   (`renderer.custom` is then true).
+- Per tier (ADR-16364): `moving_caster_frames` and `moving_caster_hysteresis` are the moving-caster hold, 0 (off)
+  and 0.6 on every tier. A host that sets `DdgiSettings::moving_caster_frames` above 0 makes a probe whose rays
+  meet a rigid mesh whose matrix changed since the last frame blend at `moving_caster_hysteresis` instead of its
+  own (0.97 on the finest cascade) for that many frames after the last such hit, so the bounce light near a
+  moving door or vehicle follows it instead of trailing it for a second or more. It costs one word of probe
+  memory per probe (counted in `probe_bytes`) and no ray; probes away from moving meshes keep their long
+  average. A host value makes `renderer.custom` true.
 
 ### render.set_dynamic_gi
 
@@ -265,12 +273,15 @@ probe new at once, so those sixteen frames trace the whole field. On a large fie
 hitch: High's 1 m grid on the Steam Deck spent about 62 ms a frame in the probe update for sixteen
 frames, where Low's old 2 m grid spent 23 ms (ADR-5938).
 
-`young_budget` caps how many of those young probes one frame traces (ADR-7870). Past the cap a young
-probe waits for a later frame, in this order:
+`young_budget` caps how many of those young probes one frame traces (ADR-7870, ADR-15791). Past the cap a
+young probe waits for a later frame, in this order:
 
-1. nearest to the eye first (in rings one finest probe spacing wide),
-2. then probes in view before probes behind the camera,
-3. then the one that has waited longest.
+1. aged young probes that have waited at least 16 frames without a trace (longest waiting first, then unlit
+   probes before partially traced, then nearest ring, then in view) — preventing far probes from starving
+   under a tight budget while the camera moves,
+2. non-aged young probes nearest to the eye first (in rings one finest probe spacing wide),
+3. then probes in view before probes behind the camera,
+4. then the one that has waited longest.
 
 Settled probes keep their own re-trace cadence and do not count against the cap. The choice is
 exact and the same on every run: the GPU finds the cap-th probe in that order with four counting passes.
@@ -304,7 +315,11 @@ for `high`'s 60.1 MB before the crease gradients (the tier table's 49.2, 49.4 an
 for bit: the rays are only read on the frame that traced them. A new `young_budget` resizes the ray
 buffer and keeps the field. A host that reads every probe's last rays back
 (`FrameRenderer::ddgi_read_back`) sets `DdgiSettings::ray_scratch` to `false`; with the scratch only the
-probes of the last update have rays in the readback.
+probes of the last update have rays in the readback. `FrameRenderer::ddgi_ray_scratch_stats()`
+(`DdgiRayScratchStats`) reports the live ray-scratch resident bytes, total resident probe bytes
+(agreeing with `DynamicGiBudget::probe_bytes`), peak high-watermark bytes, allocations, repeated-update
+reuses and drops; `FrameRenderer::release_ddgi_resources()` drops the resident probe buffers and resets
+resident bytes to zero while preserving cumulative counters and the high-watermark.
 
 ## Measuring the cost
 

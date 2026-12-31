@@ -10,14 +10,15 @@ use regia_phys_core::geom::TerrainHeight;
 use regia_phys_core::geom::tris::{LayeredGroundParams, StaticTriSet};
 use regia_phys_core::hash::{Mix, StateHash};
 use regia_phys_core::hover::{
-    HoverClass, HoverGround, HoverInput, HoverParams, HoverRules, HoverState, step_hover,
+    HoverClass, HoverClassRange, HoverGround, HoverInput, HoverNonFinite, HoverParams, HoverPolicy,
+    HoverRules, HoverState, VectorHoverParams, VectorHoverState, ZeroTie, step_hover,
 };
 use regia_phys_core::linalg::{Transform, Vec3};
 use regia_phys_core::query::floor::{FloorBodyPolicy, FloorUnderParams, FloorUnderRule, SurfaceTag};
 use regia_phys_core::query::layered::LayeredGround;
 use regia_phys_core::query::unified::BruteForceBodyBackend;
 use regia_phys_core::{BodyDef, BodyType, Mode, Shape, ShapeDef, World, WorldDef};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{bad_input, bad_params, f32_of};
 use crate::protocol::RpcError;
@@ -26,8 +27,35 @@ use crate::protocol::RpcError;
 pub(crate) const MAX_LAYERED_STEPS: u64 = 240;
 
 const GUIDE_PAGE: &str = "book/agents/hover-layered.md";
-const KNOWN: &[&str] = &["kind", "steps", "mode", "dt"];
+const KNOWN: &[&str] = &[
+    "kind",
+    "steps",
+    "mode",
+    "dt",
+    "law",
+    "zero_tie",
+    "class_range",
+    "non_finite",
+    "class",
+    "forward",
+];
 const PLATFORM_VY: f32 = 2.0;
+const LAWS: [(&str, HoverRules); 2] = [
+    ("axis_spring", HoverRules::AxisSpringLaw),
+    ("vector_thrust", HoverRules::VectorThrustLaw),
+];
+const ZERO_TIES: [(&str, ZeroTie); 2] = [
+    ("positive", ZeroTie::Positive),
+    ("second_operand", ZeroTie::SecondOperand),
+];
+const CLASS_RANGES: [(&str, HoverClassRange); 2] = [
+    ("non_negative", HoverClassRange::NonNegative),
+    ("any_finite", HoverClassRange::AnyFinite),
+];
+const NON_FINITES: [(&str, HoverNonFinite); 2] = [
+    ("recover", HoverNonFinite::Recover),
+    ("pass_through", HoverNonFinite::PassThrough),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -118,16 +146,118 @@ fn build(floors: &[[[f32; 3]; 3]], solid: &[[[f32; 3]; 3]]) -> Result<StaticTriS
         .map_err(|err| RpcError::internal(format!("layered triangles: {err}")))
 }
 
-fn tuning(mode: Mode, dt: Option<f32>, jump_impulse: f32) -> HoverParams {
-    let mut params = HoverParams {
-        mode,
-        jump_impulse,
-        ..HoverParams::default()
-    };
-    if let Some(dt) = dt {
-        params.tick_hz = 1.0 / dt;
+/// The run settings every scene shares.
+#[derive(Clone, Copy)]
+struct Rules {
+    mode: Mode,
+    dt: Option<f32>,
+    law: HoverRules,
+    policy: HoverPolicy,
+    class: HoverClass,
+    forward: f32,
+}
+
+impl Rules {
+    fn tuning(self, jump_impulse: f32) -> HoverParams {
+        let mut params = HoverParams {
+            mode: self.mode,
+            jump_impulse,
+            policy: self.policy,
+            ..HoverParams::default()
+        };
+        if let Some(dt) = self.dt {
+            params.tick_hz = 1.0 / dt;
+        }
+        params
     }
-    params
+
+    fn vector_tuning(self) -> VectorHoverParams {
+        let mut params = VectorHoverParams {
+            mode: self.mode,
+            class_range: self.policy.class_range,
+            ..VectorHoverParams::default()
+        };
+        if let Some(dt) = self.dt {
+            params.tick_hz = 1.0 / dt;
+        }
+        params
+    }
+
+    fn input(self, jump: bool) -> HoverInput {
+        HoverInput {
+            throttle: self.forward,
+            jump,
+            ..HoverInput::default()
+        }
+    }
+}
+
+/// The scene craft under the law the call selects.
+enum Craft {
+    Axis(Box<HoverState>),
+    Vector(Box<VectorHoverState>),
+}
+
+impl Craft {
+    fn new(rules: Rules, start: Vec3, jump: bool) -> Self {
+        let mut class = rules.class;
+        if jump && class.accel_jump == 0.0 {
+            class.accel_jump = 8.0;
+        }
+        if rules.law == HoverRules::VectorThrustLaw {
+            // The shared default class has no attitude acceleration, which this law needs to lean.
+            class.alpha_track = VectorHoverState::neutral_class().alpha_track;
+            return Self::Vector(Box::new(VectorHoverState::new(class, start)));
+        }
+        let mut state = HoverState::new(class);
+        state.pose.position = start;
+        Self::Axis(Box::new(state))
+    }
+
+    /// Step one tick and return the surface tag from its start.
+    fn step(
+        &mut self,
+        rules: Rules,
+        input: &HoverInput,
+        ground: &impl HoverGround,
+        jump_impulse: f32,
+    ) -> Result<SurfaceTag, RpcError> {
+        match self {
+            Self::Axis(state) => step_hover(
+                state.as_mut(),
+                input,
+                ground,
+                &rules.tuning(jump_impulse),
+                rules.law,
+            ),
+            Self::Vector(state) => {
+                step_hover(state.as_mut(), input, ground, &rules.vector_tuning(), rules.law)
+            }
+        }
+        .map(|outcome| outcome.surface)
+        .map_err(|err| RpcError::internal(err.to_string()))
+    }
+
+    fn position(&self) -> Vec3 {
+        match self {
+            Self::Axis(state) => state.pose.position,
+            Self::Vector(state) => state.position,
+        }
+    }
+
+    fn velocity(&self) -> Vec3 {
+        match self {
+            Self::Axis(state) => state.velocity,
+            Self::Vector(state) => state.velocity,
+        }
+    }
+
+    fn state_hash(&self) -> u64 {
+        match self {
+            Self::Axis(state) => state.state_hash(),
+            Self::Vector(state) => state.state_hash(),
+        }
+    }
 }
 
 fn tag_json(tag: SurfaceTag) -> Value {
@@ -175,50 +305,41 @@ fn craft_json(end: &CraftEnd) -> Value {
 
 fn drive(
     ground: &impl HoverGround,
-    mode: Mode,
-    dt: Option<f32>,
+    rules: Rules,
     start: Vec3,
     steps: u32,
     jump: bool,
     name: &'static str,
 ) -> Result<CraftEnd, RpcError> {
-    let mut state = HoverState::new(HoverClass::default());
-    state.pose.position = start;
-    if jump {
-        state.params.accel_jump = 8.0;
-    }
-    let tuning = tuning(mode, dt, if jump { 15.0 } else { 0.0 });
+    let mut craft = Craft::new(rules, start, jump);
+    let jump_impulse = if jump { 15.0 } else { 0.0 };
     let mut max_y = start.y;
     let mut tag = SurfaceTag::Ground(0);
     let mut ceiling = None;
     let mut rise = 0.0;
     for i in 0..steps {
-        let input = HoverInput {
-            jump: jump && i == 0,
-            ..HoverInput::default()
-        };
-        let outcome = step_hover(&mut state, &input, ground, &tuning, HoverRules::AxisSpringLaw)
-            .map_err(|err| RpcError::internal(err.to_string()))?;
+        let input = rules.input(jump && i == 0);
+        let surface = craft.step(rules, &input, ground, jump_impulse)?;
         if i == 0 {
-            tag = outcome.surface;
+            tag = surface;
             if let Some(sample) = ground.hover_sample(start) {
                 ceiling = sample.ceiling;
                 rise = sample.rise;
             }
         }
-        if state.pose.position.y > max_y {
-            max_y = state.pose.position.y;
+        if craft.position().y > max_y {
+            max_y = craft.position().y;
         }
     }
     Ok(CraftEnd {
         name,
-        position: state.pose.position,
-        velocity: state.velocity,
+        position: craft.position(),
+        velocity: craft.velocity(),
         tag,
         ceiling,
         rise,
         max_y,
-        state_hash: state.state_hash(),
+        state_hash: craft.state_hash(),
     })
 }
 
@@ -234,21 +355,22 @@ fn scene_from(primary: CraftEnd, probes: Vec<CraftEnd>) -> SceneResult {
     }
 }
 
-fn run_ramp(mode: Mode, dt: Option<f32>, steps: u32) -> Result<SceneResult, RpcError> {
+fn run_ramp(rules: Rules, steps: u32) -> Result<SceneResult, RpcError> {
     let set = build(&ramp_quad(), &[])?;
     let terrain = Flat(0.0);
-    let ground = LayeredGround::new(&terrain, Some(&set), LayeredGroundParams::default()).with_mode(mode);
-    let end = drive(&ground, mode, dt, Vec3::new(0.0, 3.0, 1.0), steps, false, "ramp")?;
+    let ground =
+        LayeredGround::new(&terrain, Some(&set), LayeredGroundParams::default()).with_mode(rules.mode);
+    let end = drive(&ground, rules, Vec3::new(0.0, 3.0, 1.0), steps, false, "ramp")?;
     Ok(scene_from(end, vec![end]))
 }
 
-fn run_tunnel(mode: Mode, dt: Option<f32>, steps: u32) -> Result<SceneResult, RpcError> {
+fn run_tunnel(rules: Rules, steps: u32) -> Result<SceneResult, RpcError> {
     let set = build(&[], &ceiling_quad(4.0))?;
     let terrain = Flat(0.0);
     let ground = LayeredGround::new(&terrain, Some(&set), LayeredGroundParams::default())
-        .with_mode(mode)
+        .with_mode(rules.mode)
         .with_ceiling_gap(0.5);
-    let end = drive(&ground, mode, dt, Vec3::new(0.0, 1.0, 1.0), steps, true, "tunnel")?;
+    let end = drive(&ground, rules, Vec3::new(0.0, 1.0, 1.0), steps, true, "tunnel")?;
     Ok(scene_from(end, vec![end]))
 }
 
@@ -260,9 +382,9 @@ fn body_rule() -> FloorUnderRule {
     })
 }
 
-fn run_platform(mode: Mode, dt: Option<f32>, steps: u32) -> Result<SceneResult, RpcError> {
+fn run_platform(rules: Rules, steps: u32) -> Result<SceneResult, RpcError> {
     let mut world = World::new(WorldDef {
-        mode,
+        mode: rules.mode,
         enable_sleep: false,
         ..WorldDef::default()
     });
@@ -276,43 +398,34 @@ fn run_platform(mode: Mode, dt: Option<f32>, steps: u32) -> Result<SceneResult, 
         .create_body(&def)
         .map_err(|err| RpcError::internal(format!("platform body: {err}")))?;
     world.set_linear_velocity(id, Vec3::new(0.0, PLATFORM_VY, 0.0));
-    let mut state = HoverState::new(HoverClass::default());
     let start = Vec3::new(0.0, 3.0, 0.0);
-    state.pose.position = start;
-    let tuning = tuning(mode, dt, 0.0);
-    let step_dt = tuning.dt();
+    let mut craft = Craft::new(rules, start, false);
+    let step_dt = rules.tuning(0.0).dt();
     let mut max_y = start.y;
     let mut tag = SurfaceTag::Ground(0);
     let mut ceiling = None;
     let mut rise = 0.0;
     for i in 0..steps {
-        let outcome = {
+        let surface = {
             let backend = BruteForceBodyBackend::new(&world);
             let terrain = Flat(0.0);
             let ground = LayeredGround::new(&terrain, None, LayeredGroundParams::default())
                 .with_floor_rule(body_rule())
                 .with_bodies(&backend)
-                .with_mode(mode);
+                .with_mode(rules.mode);
             if i == 0
                 && let Some(sample) = ground.hover_sample(start)
             {
                 ceiling = sample.ceiling;
                 rise = sample.rise;
             }
-            step_hover(
-                &mut state,
-                &HoverInput::default(),
-                &ground,
-                &tuning,
-                HoverRules::AxisSpringLaw,
-            )
-            .map_err(|err| RpcError::internal(err.to_string()))?
+            craft.step(rules, &rules.input(false), &ground, 0.0)?
         };
         if i == 0 {
-            tag = outcome.surface;
+            tag = surface;
         }
-        if state.pose.position.y > max_y {
-            max_y = state.pose.position.y;
+        if craft.position().y > max_y {
+            max_y = craft.position().y;
         }
         let xf = world.transform(id);
         let mut p = xf.p;
@@ -322,66 +435,107 @@ fn run_platform(mode: Mode, dt: Option<f32>, steps: u32) -> Result<SceneResult, 
     }
     let end = CraftEnd {
         name: "platform",
-        position: state.pose.position,
-        velocity: state.velocity,
+        position: craft.position(),
+        velocity: craft.velocity(),
         tag,
         ceiling,
         rise,
         max_y,
-        state_hash: state.state_hash(),
+        state_hash: craft.state_hash(),
     };
     Ok(scene_from(end, vec![end]))
 }
 
-fn run_tags(mode: Mode, dt: Option<f32>, steps: u32) -> Result<SceneResult, RpcError> {
+fn run_tags(rules: Rules, steps: u32) -> Result<SceneResult, RpcError> {
     let terrain = Flat(0.0);
     let deck = build(&flat_quad(2.0), &[])?;
     let ground_tags = [SurfaceTag::Ground(4), SurfaceTag::Ground(4)];
     let hazard_tags = [SurfaceTag::Hazard(7), SurfaceTag::Hazard(7)];
     let ground = LayeredGround::new(&terrain, Some(&deck), LayeredGroundParams::default())
-        .with_mode(mode)
+        .with_mode(rules.mode)
         .with_surface_tags(&ground_tags);
     let hazard = LayeredGround::new(&terrain, Some(&deck), LayeredGroundParams::default())
-        .with_mode(mode)
+        .with_mode(rules.mode)
         .with_surface_tags(&hazard_tags);
     let hole_set = build(&flat_quad(5.0), &[])?;
     let hole_tags = [SurfaceTag::Opening, SurfaceTag::Opening];
     let hole = LayeredGround::new(&VoidTerrain, Some(&hole_set), LayeredGroundParams::default())
-        .with_mode(mode)
+        .with_mode(rules.mode)
         .with_surface_tags(&hole_tags);
-    let ground_end = drive(
-        &ground,
-        mode,
-        dt,
-        Vec3::new(0.0, 3.0, 1.0),
-        steps,
-        false,
-        "ground",
-    )?;
-    let hazard_end = drive(
-        &hazard,
-        mode,
-        dt,
-        Vec3::new(0.0, 3.0, 1.0),
-        steps,
-        false,
-        "hazard",
-    )?;
-    let opening_end = drive(&hole, mode, dt, Vec3::new(0.0, 6.0, 1.0), steps, false, "opening")?;
+    let ground_end = drive(&ground, rules, Vec3::new(0.0, 3.0, 1.0), steps, false, "ground")?;
+    let hazard_end = drive(&hazard, rules, Vec3::new(0.0, 3.0, 1.0), steps, false, "hazard")?;
+    let opening_end = drive(&hole, rules, Vec3::new(0.0, 6.0, 1.0), steps, false, "opening")?;
     let probes = vec![ground_end, hazard_end, opening_end];
     Ok(scene_from(hazard_end, probes))
 }
 
-fn run_scene(kind: Kind, mode: Mode, dt: Option<f32>, steps: u32) -> Result<SceneResult, RpcError> {
+fn run_scene(kind: Kind, rules: Rules, steps: u32) -> Result<SceneResult, RpcError> {
     match kind {
-        Kind::Ramp => run_ramp(mode, dt, steps),
-        Kind::Tunnel => run_tunnel(mode, dt, steps),
-        Kind::Platform => run_platform(mode, dt, steps),
-        Kind::Tags => run_tags(mode, dt, steps),
+        Kind::Ramp => run_ramp(rules, steps),
+        Kind::Tunnel => run_tunnel(rules, steps),
+        Kind::Platform => run_platform(rules, steps),
+        Kind::Tags => run_tags(rules, steps),
     }
 }
 
-fn parse(params: &Value) -> Result<(Kind, u32, Mode, Option<f32>), RpcError> {
+/// An optional string option: absent is the first choice, any other text is refused.
+fn choice<T: Copy>(map: &Map<String, Value>, key: &str, choices: [(&str, T); 2]) -> Result<T, RpcError> {
+    match map.get(key).filter(|v| !v.is_null()) {
+        None => Ok(choices[0].1),
+        Some(v) => choices
+            .iter()
+            .find(|choice| v.as_str() == Some(choice.0))
+            .map(|(_, value)| *value)
+            .ok_or_else(|| {
+                bad_params(
+                    key,
+                    "out_of_range",
+                    format!("`{key}` must be \"{}\" or \"{}\"", choices[0].0, choices[1].0),
+                )
+            }),
+    }
+}
+
+/// `class`: overrides of the class numbers whose sign [`HoverClassRange`] decides.
+fn class_of(map: &Map<String, Value>, range: HoverClassRange) -> Result<HoverClass, RpcError> {
+    let mut class = HoverClass::default();
+    let Some(value) = map.get("class").filter(|v| !v.is_null()) else {
+        return Ok(class);
+    };
+    let fields = value
+        .as_object()
+        .ok_or_else(|| bad_params("class", "wrong_type", "`class` must be an object"))?;
+    for (key, value) in fields {
+        let field = format!("class.{key}");
+        let slot = match key.as_str() {
+            "veloc_forward" => &mut class.veloc_forward,
+            "veloc_reverse" => &mut class.veloc_reverse,
+            "veloc_strafe" => &mut class.veloc_strafe,
+            "accel_thrust" => &mut class.accel_thrust,
+            "accel_brake" => &mut class.accel_brake,
+            "accel_jump" => &mut class.accel_jump,
+            _ => {
+                return Err(bad_params(
+                    &field,
+                    "unknown_field",
+                    format!("`{field}` is not a class number of detsim.hover_layered"),
+                ));
+            }
+        };
+        let number = f32_of(value, &field)?;
+        if number < 0.0 && range == HoverClassRange::NonNegative {
+            return Err(bad_params(
+                &field,
+                "out_of_range",
+                format!("`{field}` = {number} needs `class_range`: \"any_finite\""),
+            ));
+        }
+        *slot = number;
+    }
+    Ok(class)
+}
+
+fn parse(params: &Value) -> Result<(Kind, u32, Rules), RpcError> {
     let map = params
         .as_object()
         .ok_or_else(|| bad_params("params", "wrong_type", "`params` must be an object"))?;
@@ -442,7 +596,54 @@ fn parse(params: &Value) -> Result<(Kind, u32, Mode, Option<f32>), RpcError> {
             Some(d)
         }
     };
-    Ok((kind, steps, mode, dt))
+    let law = choice(map, "law", LAWS)?;
+    let policy = HoverPolicy {
+        zero_tie: choice(map, "zero_tie", ZERO_TIES)?,
+        class_range: choice(map, "class_range", CLASS_RANGES)?,
+        non_finite: choice(map, "non_finite", NON_FINITES)?,
+    };
+    if law == HoverRules::VectorThrustLaw {
+        let defaults = HoverPolicy::default();
+        for (key, set) in [
+            ("zero_tie", policy.zero_tie != defaults.zero_tie),
+            ("non_finite", policy.non_finite != defaults.non_finite),
+        ] {
+            if set {
+                return Err(bad_params(
+                    key,
+                    "out_of_range",
+                    format!("`{key}` is a policy of the axis_spring law; `law` is vector_thrust"),
+                ));
+            }
+        }
+    }
+    let forward = match map.get("forward").filter(|v| !v.is_null()) {
+        None => 0.0,
+        Some(v) => {
+            let f = f32_of(v, "forward")?;
+            if !(-1.0..=1.0).contains(&f) {
+                return Err(bad_params(
+                    "forward",
+                    "out_of_range",
+                    "`forward` must be in [-1, 1]",
+                ));
+            }
+            f
+        }
+    };
+    let class = class_of(map, policy.class_range)?;
+    Ok((
+        kind,
+        steps,
+        Rules {
+            mode,
+            dt,
+            law,
+            policy,
+            class,
+            forward,
+        },
+    ))
 }
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -451,6 +652,14 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Tunnel => "tunnel",
         Kind::Platform => "platform",
         Kind::Tags => "tags",
+    }
+}
+
+fn name_of<T: PartialEq>(value: T, choices: [(&'static str, T); 2]) -> &'static str {
+    if value == choices[0].1 {
+        choices[0].0
+    } else {
+        choices[1].0
     }
 }
 
@@ -472,16 +681,26 @@ pub(crate) fn hover_layered(params: &Value) -> Result<Value, RpcError> {
 }
 
 fn hover_layered_inner(params: &Value) -> Result<Value, RpcError> {
-    let (kind, steps, mode, dt) = parse(params)?;
-    let strict = run_scene(kind, Mode::Strict, dt, steps)?;
-    let fast = run_scene(kind, Mode::Fast, dt, steps)?;
-    let chosen = if mode == Mode::Strict { &strict } else { &fast };
+    let (kind, steps, rules) = parse(params)?;
+    let with = |mode| run_scene(kind, Rules { mode, ..rules }, steps);
+    let (strict, fast) = (with(Mode::Strict)?, with(Mode::Fast)?);
+    let chosen = if rules.mode == Mode::Strict {
+        &strict
+    } else {
+        &fast
+    };
     let primary = &chosen.primary;
     Ok(json!({
         "kind": kind_name(kind),
         "steps": steps,
-        "dt": dt.unwrap_or(1.0 / 60.0),
-        "mode": mode_name(mode),
+        "dt": rules.dt.unwrap_or(1.0 / 60.0),
+        "mode": mode_name(rules.mode),
+        "law": name_of(rules.law, LAWS),
+        "policy": {
+            "zero_tie": name_of(rules.policy.zero_tie, ZERO_TIES),
+            "class_range": name_of(rules.policy.class_range, CLASS_RANGES),
+            "non_finite": name_of(rules.policy.non_finite, NON_FINITES),
+        },
         "pose": { "x": primary.position.x, "y": primary.position.y, "z": primary.position.z },
         "velocity": [primary.velocity.x, primary.velocity.y, primary.velocity.z],
         "tag": tag_json(primary.tag),
@@ -528,6 +747,69 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or("");
         assert!(hint.contains(GUIDE_PAGE), "hint must name the guide: {hint}");
+    }
+
+    #[test]
+    fn hover_layered_policies_are_opt_in() {
+        let run = |extra: Value| {
+            let mut call = json!({"kind": "ramp", "steps": 30, "forward": 1.0});
+            if let (Some(call), Value::Object(extra)) = (call.as_object_mut(), extra) {
+                call.extend(extra);
+            }
+            hover_layered(&call)
+        };
+        let base = run(json!({})).expect("defaults");
+        assert_eq!(base["policy"]["zero_tie"], "positive");
+        assert_eq!(base["policy"]["class_range"], "non_negative");
+        assert_eq!(base["policy"]["non_finite"], "recover");
+        let named = json!({"zero_tie": "positive", "class_range": "non_negative", "non_finite": "recover"});
+        assert_eq!(run(named).expect("named defaults"), base);
+
+        let refused = run(json!({"class": {"accel_thrust": -4.0}})).expect_err("negative thrust");
+        assert_eq!(regia_code(&refused), "hover_bad_params");
+        let taken =
+            run(json!({"class": {"accel_thrust": -4.0}, "class_range": "any_finite"})).expect("taken");
+        crate::contract::assert_result_named("detsim.hover_layered", &taken);
+        assert_eq!(taken["policy"]["class_range"], "any_finite");
+        assert_ne!(taken["state_hash"], base["state_hash"]);
+        assert_eq!(taken["strict_hash"], taken["fast_hash"]);
+
+        for bad in [
+            json!({"zero_tie": "negative"}),
+            json!({"non_finite": 1}),
+            json!({"class": {"altitude": 2.0}}),
+            json!({"class": []}),
+            json!({"forward": 1.5}),
+        ] {
+            let err = run(bad.clone()).expect_err("refused");
+            assert_eq!(regia_code(&err), "hover_bad_params", "{bad}");
+        }
+    }
+
+    #[test]
+    fn hover_layered_runs_the_vector_thrust_law_in_every_scene() {
+        for kind in ["ramp", "tunnel", "platform", "tags"] {
+            let base = hover_layered(&json!({"kind": kind, "steps": 40})).expect("axis");
+            assert_eq!(base["law"], "axis_spring");
+            let out =
+                hover_layered(&json!({"kind": kind, "steps": 40, "law": "vector_thrust"})).expect("vector");
+            crate::contract::assert_result_named("detsim.hover_layered", &out);
+            assert_eq!(out["law"], "vector_thrust");
+            assert_eq!(out["strict_hash"], out["fast_hash"], "{kind}");
+            assert_ne!(out["state_hash"], base["state_hash"], "{kind}");
+            assert_eq!(out["tag"], base["tag"], "{kind}");
+            if kind == "platform" {
+                assert!(out["pose"]["y"].as_f64().unwrap_or(0.0) > 3.4, "{out}");
+            }
+        }
+        for bad in [
+            json!({"kind": "ramp", "law": "other"}),
+            json!({"kind": "ramp", "law": "vector_thrust", "zero_tie": "second_operand"}),
+            json!({"kind": "ramp", "law": "vector_thrust", "non_finite": "pass_through"}),
+        ] {
+            let err = hover_layered(&bad).expect_err("refused");
+            assert_eq!(regia_code(&err), "hover_bad_params", "{bad}");
+        }
     }
 
     #[test]

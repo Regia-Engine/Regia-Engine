@@ -463,3 +463,7 @@ reorders). Each change: docs-only spec citations re-checked against its base bef
 | Q3 | True boolean union/subtract in the modeling tools? | No for v0.8: brush CSG (ADR-7809) plus plane cut and convex intersect cover the blockout cases; a solid boolean is its own spec |
 | Q4 | Automatic UV unwrap? | Not in v0.8; projection UVs first, unwrap when a per-genre need is named (it needs a seam/pack algorithm and a quality bar) |
 | Q5 | Default keymap for tools (E extrude, B bevel, Ctrl+R loop cut) | Follow the editor keymap file (`editor_keymap.ron`) with industry-standard letters; no fixed global shortcuts |
+
+## 21. Catmull-Clark addition (ADR-15483)
+
+Spec 152 adds the session subdivision modifier and supersedes this document's subdivision exclusion for that feature. The authored EditMesh and saved modeling-document shape remain unchanged. Uniform levels, semi-sharp edge and vertex assignments, boundary behavior, face-varying UV0, limit frames, the modeling toolbar and the `editor.model_subdivision`, `editor.model_crease` and `editor.model_subdivision_preview` contracts are defined in [152-subdivision-creases.md](152-subdivision-creases.md).

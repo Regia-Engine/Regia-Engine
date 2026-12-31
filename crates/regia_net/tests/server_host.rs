@@ -1381,3 +1381,79 @@ fn a_release_that_never_clears_is_capped_per_tick() {
         assert!(n <= cap, "{n} wakes between {pair:?}");
     }
 }
+
+/// Everything a recorder could disturb, read after a run: each simulated link's traffic counters
+/// (bytes and packets both ways), every client's state, the session's server events and how the
+/// simulated clients ended.
+#[derive(Debug, PartialEq)]
+struct Observed {
+    meters: Vec<regia_net::session::meter::LinkMeter>,
+    states: Vec<String>,
+    events: Vec<ServerSessionEvent>,
+    endings: Vec<DisconnectReason>,
+}
+
+fn observed_run(record: bool) -> (Observed, Option<regia_net::playtest::RecorderStatus>) {
+    let mut b = bench();
+    if record {
+        b.host
+            .playtest()
+            .start(regia_net::playtest::RingConfig::new(b.dir.join("playtest")));
+    }
+    b.game
+        .session
+        .add_simulated_clients(8, SimInput::Random { seed: 11 })
+        .expect("sims");
+    b.ticks(240);
+    b.game.session.simulated_mut().expect("sims").cut(3);
+    b.ticks(60 * 20);
+    let status = b.host.playtest().stop();
+    let sims = b.game.session.simulated().expect("sims");
+    let observed = Observed {
+        meters: sims.clients().iter().map(|c| c.meter().clone()).collect(),
+        states: sims
+            .clients()
+            .iter()
+            .map(|c| format!("{:?}", c.state()))
+            .collect(),
+        events: b.game.session.take_server_events(),
+        endings: b.game.session.simulated_endings().cloned().collect(),
+    };
+    (observed, status)
+}
+
+// ADR-16174: the playtest recorder reads counters the host already keeps; with it on, every
+// link carries the same bytes and packets and the session reports the same events as with it off.
+#[test]
+fn recorder_on_and_off_give_the_same_wire_bytes() {
+    let (off, none) = observed_run(false);
+    let (on, status) = observed_run(true);
+    assert!(none.is_none(), "no recorder ran");
+    let status = status.expect("the recorder ran");
+    assert_eq!(status.error, None);
+    assert!(status.records >= 20, "rows were written: {status:?}");
+    assert!(status.events >= 8, "the eight joins were tapped: {status:?}");
+    assert!(on.meters.iter().all(|m| m.down.bytes > 0), "traffic flowed");
+    assert_eq!(on, off);
+}
+
+/// `--agent=PORT` names the agent server's port (ADR-16022). Bare `--agent` names none, and the
+/// argument after it keeps its own meaning.
+#[test]
+fn the_agent_flag_takes_a_port_after_an_equals_sign() {
+    let agent = |list: &[&str]| {
+        let cli = args(list);
+        (cli.agent, cli.agent_port)
+    };
+    assert_eq!(agent(&[]), (false, None));
+    assert_eq!(agent(&["--agent"]), (true, None));
+    assert_eq!(agent(&["--agent=0"]), (true, Some(0)));
+    assert_eq!(agent(&["--agent=7001"]), (true, Some(7001)));
+    let both = args(&["--agent", "--port", "7777"]);
+    assert_eq!((both.agent_port, both.port.as_deref()), (None, Some("7777")));
+    for bad in ["--agent=", "--agent=x", "--agent=65536", "--agent=-1"] {
+        let errors = CliOverrides::parse(&[bad.to_owned()]).expect_err(bad);
+        assert_eq!(errors.len(), 1, "{bad}: {errors:?}");
+        assert_eq!(errors[0].field, "--agent", "{bad}");
+    }
+}

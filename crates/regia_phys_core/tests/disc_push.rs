@@ -386,6 +386,25 @@ fn contact_solver_seam_runs_the_pass() {
     assert_eq!(events.len(), 1);
 }
 
+/// The pass reads [`DiscBody::layer`] as given and never writes it. Two hulls overlap in plan, one
+/// 30 m under the other: with the layer of open ground they meet, with the lower one marked as under
+/// cover they do not, so a caller that keeps a layer from an earlier position gets the wrong pairs.
+#[test]
+fn a_pass_reads_the_layer_it_is_given() {
+    let params = DiscPushParams::compat_fixture();
+    let mut lower = hull(11, HULL_R, 0.0);
+    lower.pos[1] = -30.0;
+    let mut stale = [hull(10, 0.0, 5.0), lower];
+    assert_eq!(step(&params, &mut stale).len(), 1);
+    assert_eq!([stale[0].layer, stale[1].layer], [0, 0]);
+
+    lower.layer = 1;
+    let mut refreshed = [hull(10, 0.0, 5.0), lower];
+    let before = refreshed;
+    assert!(step(&params, &mut refreshed).is_empty());
+    assert_eq!(refreshed, before);
+}
+
 /// The two parameter sets hash differently and each hashes the same twice.
 #[test]
 fn params_hash() {

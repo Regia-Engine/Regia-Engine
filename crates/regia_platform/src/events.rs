@@ -102,11 +102,38 @@ pub struct WindowFocused {
     pub focused: bool,
 }
 
+/// The OS reports the window hidden from view (`occluded: true`: minimized, on another virtual
+/// desktop, fully covered where the OS tells) or visible again. Written once per change of winit's
+/// `Occluded` state; a window starts visible, so the first report is written only when it says
+/// occluded. macOS, iOS, X11 and the web report occlusion; Windows, Wayland and Android send none.
+/// A minimized window is [`WindowMinimized`](crate::WindowMinimized) where the OS answers. The
+/// current occlusion state is on the window's [`WindowOcclusion`](crate::WindowOcclusion).
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowOccluded {
+    /// Window entity.
+    pub window: Entity,
+    /// True when the OS says the window cannot be seen.
+    pub occluded: bool,
+}
+
+/// Write this to ask the OS to bring the window to the front and give it keyboard focus (winit
+/// `focus_window`). The OS may refuse: Windows only lets the foreground process take focus and
+/// flashes the taskbar entry otherwise, and Wayland ignores the request. A [`WindowFocused`]
+/// follows when the OS grants it. Several requests for one window in a frame make one OS call.
+/// Headless runs and Android ignore it.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusWindow {
+    /// Window entity.
+    pub window: Entity,
+}
+
 /// The OS light/dark appearance: written when the window is created (if the OS says) and whenever
 /// it changes. Windows and macOS report live changes through winit; Android reads the night-mode
 /// bit of the activity configuration at window creation, on every resume and on every
-/// configuration change; Linux reports none yet. Only a change from the last report is written. `regia_ui` follows it with
-/// `ThemeMode { follow: System }`.
+/// configuration change; Linux reads and watches the XDG Desktop Portal Settings interface
+/// (`org.freedesktop.appearance` `color-scheme`) over the session D-Bus and emits nothing when no
+/// portal or preference is present. Only a change from the last report is written. `regia_ui`
+/// follows it with `ThemeMode { follow: System }`.
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemThemeChanged {
     /// Window entity.
@@ -249,6 +276,82 @@ pub struct KeyboardInput {
     pub timestamp: InputTimestamp,
 }
 
+/// The OS scancode or keycode of a key the platform layer has no layout-independent name for, as
+/// a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeKeyCode {
+    /// An Android `KeyEvent` keycode (`AKEYCODE_*`, e.g. 96 for `KEYCODE_BUTTON_A`).
+    Android(u32),
+    /// A macOS virtual keycode.
+    MacOs(u16),
+    /// A Windows scancode.
+    Windows(u16),
+    /// An XKB keycode (Linux, BSD).
+    Xkb(u32),
+    /// The OS gave no code at all.
+    Unidentified,
+}
+
+/// A key event whose physical key has no layout-independent name, carrying the OS code as a
+/// number. Written next to the matching [`KeyboardInput`] (same state, repeat flag and timestamp),
+/// whose `physical_key` holds the same code as text. Android gamepad buttons arrive this way.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeKeyInput {
+    /// Window entity.
+    pub window: Entity,
+    /// The OS code of the key.
+    pub code: NativeKeyCode,
+    /// Down or up.
+    pub state: ButtonState,
+    /// Auto-repeat.
+    pub repeat: bool,
+    /// When the event reached the engine ([`InputTimestamp`]).
+    pub timestamp: InputTimestamp,
+}
+
+/// Text produced by a key press (ADR-14498).
+///
+/// Written right after the [`KeyboardInput`] it came from. IME composition stays on [`ImeEvent`];
+/// this message is only the characters a key event itself carried. A release, a synthetic key
+/// (one the platform reports as already down), and a string that is empty after control
+/// characters are removed produce no message.
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub struct TextTyped {
+    /// Window entity.
+    pub window: Entity,
+    /// Characters to insert. Control characters are already removed.
+    pub text: String,
+}
+
+impl TextTyped {
+    /// The text a key event inserts, or `None` when the event types nothing.
+    ///
+    /// Presses only. `synthetic` types nothing: a key that was already down did not go down
+    /// here. Control characters (`is_control`) are stripped; an empty remainder types nothing.
+    #[must_use]
+    pub fn from_key(window: Entity, text: Option<&str>, state: ButtonState, synthetic: bool) -> Option<Self> {
+        if state != ButtonState::Pressed || synthetic {
+            return None;
+        }
+        let text: String = text?.chars().filter(|c| !c.is_control()).collect();
+        (!text.is_empty()).then_some(Self { window, text })
+    }
+}
+
+/// Marks one [`KeyboardInput`] as synthetic (ADR-14498).
+///
+/// The platform sets this when the OS reports a key that is already down without a press in
+/// this app (a key held across focus gain, or a synthesized event). Written right after that
+/// input and linked by [`Self::input`], the same way [`TouchForce`] names its touch. Without
+/// the mark, the input layer treats the event as a real press or release.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySynthetic {
+    /// Window entity.
+    pub window: Entity,
+    /// The [`KeyboardInput`] this mark belongs to: the id `write_message` returned for it.
+    pub input: bevy_ecs::message::MessageId<KeyboardInput>,
+}
+
 /// Mouse buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MouseButton {
@@ -372,19 +475,26 @@ pub(crate) fn register(app: &mut App) {
     app.add_message::<WindowResized>()
         .add_message::<WindowScaleFactorChanged>()
         .add_message::<WindowFocused>()
+        .add_message::<WindowOccluded>()
+        .add_message::<FocusWindow>()
         .add_message::<SystemThemeChanged>()
         .add_message::<WindowCloseRequested>()
         .add_message::<FileDropped>()
         .add_message::<ImeEvent>()
         .add_message::<BackPressed>()
         .add_message::<KeyboardInput>()
+        .add_message::<NativeKeyInput>()
+        .add_message::<KeySynthetic>()
+        .add_message::<TextTyped>()
         .add_message::<MouseButtonInput>()
         .add_message::<CursorMoved>()
         .add_message::<MouseMotion>()
         .add_message::<MouseWheel>()
         .add_message::<TouchInput>()
         .add_message::<TouchForce>()
+        .add_message::<crate::OsAccessibilityChanged>()
         .init_resource::<ClosePolicy>()
+        .init_resource::<crate::OsAccessibility>()
         .add_plugins(InputTimingPlugin);
 }
 
@@ -397,6 +507,9 @@ impl Plugin for InputTimingPlugin {
     fn build(&self, app: &mut App) {
         input_epoch();
         app.add_message::<KeyboardInput>()
+            .add_message::<NativeKeyInput>()
+            .add_message::<KeySynthetic>()
+            .add_message::<TextTyped>()
             .add_message::<MouseButtonInput>()
             .add_message::<CursorMoved>()
             .add_message::<MouseMotion>()
@@ -473,5 +586,40 @@ pub(crate) fn handle_close_requests(
         }
         tracing::info!(target: "regia_platform", "primary window close requested; exiting");
         exit.write(AppExit::Success);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_with_text_types_it() {
+        let typed = TextTyped::from_key(Entity::PLACEHOLDER, Some("ab"), ButtonState::Pressed, false);
+        assert_eq!(
+            typed,
+            Some(TextTyped {
+                window: Entity::PLACEHOLDER,
+                text: "ab".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn releases_synthetic_presses_and_control_text_type_nothing() {
+        assert!(TextTyped::from_key(Entity::PLACEHOLDER, Some("a"), ButtonState::Released, false).is_none());
+        assert!(TextTyped::from_key(Entity::PLACEHOLDER, Some("a"), ButtonState::Pressed, true).is_none());
+        assert!(TextTyped::from_key(Entity::PLACEHOLDER, None, ButtonState::Pressed, false).is_none());
+        assert!(
+            TextTyped::from_key(
+                Entity::PLACEHOLDER,
+                Some("\u{1}\n\t"),
+                ButtonState::Pressed,
+                false
+            )
+            .is_none()
+        );
+        let kept = TextTyped::from_key(Entity::PLACEHOLDER, Some("a\nb"), ButtonState::Pressed, false);
+        assert_eq!(kept.map(|typed| typed.text), Some("ab".into()));
     }
 }

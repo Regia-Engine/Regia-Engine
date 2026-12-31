@@ -8,13 +8,15 @@
 //!    pass renders the shadow casters into the two fixed cascades of one 2D depth atlas
 //!    (cascade 0 left half, cascade 1 right half, the layout `sun_visibility` samples). Casters
 //!    are opaque and alpha-tested draws with [`LowDraw::casts_shadow`], culled against each
-//!    cascade's frustum. Each caster's pipeline is [`LowPipelineKind::shadow_for`]: opaque
+//!    cascade's frustum (non-finite or negative-radius spheres stay unbounded, matching
+//!    [`build_low_draw_list`]). Each caster's pipeline is [`LowPipelineKind::shadow_for`]: opaque
 //!    casters draw with [`LowPipelineKind::Shadow`], palette-skinned opaque casters with
-//!    [`LowPipelineKind::ShadowSkinned`] and their palette (the forward pose), alpha-tested
-//!    casters with [`LowPipelineKind::ShadowMasked`] and their material, so they cast only the
-//!    texels the forward pass keeps. An alpha-tested caster with a palette has no pipeline (the
-//!    forward pass refuses it too); it is counted once in
-//!    [`LowFrameStats::shadow_palette_refused`].
+//!    [`LowPipelineKind::ShadowSkinned`] and their palette (the forward pose), static/CPU-skinned
+//!    alpha-tested casters with [`LowPipelineKind::ShadowMasked`] and their material, and
+//!    palette-skinned alpha-tested casters with [`LowPipelineKind::ShadowSkinnedMasked`] (both
+//!    material and palette), so animated cut-out casters project only their kept texels at their
+//!    skinned pose. [`LowFrameStats::shadow_palette_refused`] stays in the counter schema and
+//!    remains zero for all shadow-casting classes.
 //! 2. **Forward.** [`build_low_draw_list`] culls and orders the draws for the view's frustum
 //!    (from `LowFrameUniform::view_proj`) and eye; the opaque and alpha-tested list is drawn
 //!    first (grouped by pipeline, front to back), then the blended list (transparent and water,
@@ -143,7 +145,9 @@ pub struct LowFrameStats {
     pub shadows: bool,
     /// Caster draws recorded per cascade.
     pub shadow_draws: [u32; LOW_SHADOW_CASCADES as usize],
-    /// Alpha-tested casters skipped because they carry a palette (no pipeline; CPU-skin them).
+    /// Palette-skinned casters skipped because no shadow pipeline existed for their class
+    /// (retained for status-schema stability; both opaque and alpha-tested palette casters now
+    /// cast shadows).
     pub shadow_palette_refused: u32,
     /// Opaque and alpha-tested draws recorded in the forward pass.
     pub opaque_draws: u32,
@@ -296,7 +300,7 @@ fn forward_kind(class: LowDrawClass, has_palette: bool) -> Option<LowPipelineKin
 enum Caster {
     /// Not a caster: transparent, water, or `casts_shadow` off.
     No,
-    /// An alpha-tested caster with a palette: no pipeline, refused and counted.
+    /// A caster with no matching shadow pipeline: refused and counted.
     Refused,
     /// Drawn with this shadow pipeline.
     Draw(LowPipelineKind),
@@ -780,7 +784,9 @@ impl LowFrame {
                         }
                         Caster::Draw(kind) => kind,
                     };
-                    let bounded = item.center.iter().all(|c| c.is_finite()) && item.radius.is_finite();
+                    let bounded = item.center.iter().all(|c| c.is_finite())
+                        && item.radius.is_finite()
+                        && item.radius >= 0.0;
                     if bounded && !frustum.intersects_sphere(item.center, item.radius) {
                         continue;
                     }
@@ -789,11 +795,14 @@ impl LowFrame {
                             continue;
                         };
                         pass.set_pipeline(pipeline);
-                        // Rebound with each pipeline: the three layouts differ at groups 1 and 2.
+                        // Rebound with each pipeline: the four layouts differ at groups 1 and 2.
                         pass.set_bind_group(3, group, &[]);
                         bound = Some(kind);
                     }
-                    if kind == LowPipelineKind::ShadowMasked {
+                    if matches!(
+                        kind,
+                        LowPipelineKind::ShadowMasked | LowPipelineKind::ShadowSkinnedMasked
+                    ) {
                         pass.set_bind_group(1, draw.material, &[]);
                     }
                     record_draw(&mut pass, draw, kind.is_skinned());
@@ -945,7 +954,10 @@ mod tests {
             shadow_caster(Opaque, true, true),
             Caster::Draw(LowPipelineKind::ShadowSkinned)
         );
-        assert_eq!(shadow_caster(Masked, true, true), Caster::Refused);
+        assert_eq!(
+            shadow_caster(Masked, true, true),
+            Caster::Draw(LowPipelineKind::ShadowSkinnedMasked)
+        );
         for palette in [false, true] {
             assert_eq!(shadow_caster(Opaque, false, palette), Caster::No);
             assert_eq!(shadow_caster(Masked, false, palette), Caster::No);
@@ -1011,5 +1023,26 @@ mod tests {
             detail: "x".to_owned(),
         };
         assert_eq!(e.to_string(), "web_low_frame_target_format: x");
+    }
+
+    #[test]
+    fn kib_web_low_skin_shadows_caster_policy_and_refusals() {
+        use LowDrawClass::{Masked, Opaque, Transparent, Water};
+        let Caster::Draw(kind) = shadow_caster(Masked, true, true) else {
+            panic!("alpha-tested palette-skinned caster must draw into the Low shadow atlas");
+        };
+        assert!(kind.is_depth_only() && kind.is_skinned());
+        assert_eq!(
+            shadow_caster(Masked, true, false),
+            Caster::Draw(LowPipelineKind::ShadowMasked)
+        );
+        assert_eq!(
+            shadow_caster(Opaque, true, true),
+            Caster::Draw(LowPipelineKind::ShadowSkinned)
+        );
+        // Refusal: casts_shadow = false and non-casting classes never draw.
+        assert_eq!(shadow_caster(Masked, false, true), Caster::No);
+        assert_eq!(shadow_caster(Transparent, true, true), Caster::No);
+        assert_eq!(shadow_caster(Water, true, true), Caster::No);
     }
 }

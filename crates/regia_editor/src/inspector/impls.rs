@@ -396,7 +396,11 @@ pub fn display_number<T: egui::emath::Numeric>(
             if !options.prefix.is_empty() {
                 widget = widget.prefix(&options.prefix);
             }
-            if !options.suffix.is_empty() {
+            // A narrow vector lane leaves its unit out; a typed value still reads in that unit.
+            let unit_hidden = ui
+                .data_mut(|data| data.remove_temp::<bool>(lane_unit_hidden_id()))
+                .unwrap_or(false);
+            if !options.suffix.is_empty() && !unit_hidden {
                 widget = widget.suffix(&options.suffix);
             }
             match (options.min, options.max) {
@@ -407,6 +411,12 @@ pub fn display_number<T: egui::emath::Numeric>(
             }
             widget = widget.speed(modified_speed(base_speed, modifiers));
             let mut response = ui.add(widget);
+            // A vector lane wears its axis color down its left edge; every drag field shows the
+            // scrub track that says it can be dragged.
+            if let Some(color) = crate::section_chrome::take_axis_tag(ui) {
+                crate::section_chrome::paint_axis_tag(ui, response.rect, color);
+            }
+            crate::section_chrome::paint_scrub_track(ui, &response);
             super::number_steps::after_field(ui, &response);
             // A vector lane or an Euler axis says which one it is (KI-ED-108); a reader hears
             // `translation x`, not an unnamed spin button.
@@ -525,6 +535,146 @@ pub fn display_number<T: egui::emath::Numeric>(
 /// ([`display_number`] takes it).
 fn lane_name_id() -> egui::Id {
     egui::Id::new("regia_inspector_lane_name")
+}
+
+/// The memory slot a vector row marks a lane in when the lane is too narrow for its unit
+/// ([`display_number`] takes it).
+fn lane_unit_hidden_id() -> egui::Id {
+    egui::Id::new("regia_inspector_lane_unit_hidden")
+}
+
+/// Whether `lanes` fields side by side in `ui` have room for `suffix` (the unit) after their
+/// numbers. The measure is a number of fixed length, not the lane's own value, so the unit does not
+/// come and go while the value is scrubbed.
+///
+/// A mirrored row's value cell is the grid's first column, and its width follows its content, so
+/// `available_width` says nothing about the pane there: the row counts on half the pane.
+fn lanes_show_unit(ui: &egui::Ui, lanes: usize, suffix: &str, mirrored: bool) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    let count = lanes.max(1) as f32;
+    let spacing = ui.spacing();
+    let room = (lane_row_width(ui, mirrored) - spacing.item_spacing.x * (count - 1.0)) / count
+        - 2.0 * spacing.button_padding.x;
+    let font = ui.style().drag_value_text_style.resolve(ui.style());
+    let sample = format!("x 000.00{suffix}");
+    let text = ui
+        .painter()
+        .layout_no_wrap(sample, font, egui::Color32::PLACEHOLDER);
+    text.size().x <= room
+}
+
+/// The width a vector row's lanes share. A mirrored row's value cell is the grid's first column,
+/// sized by its content, so there the row counts on half the clip width ([`lanes_show_unit`]).
+fn lane_row_width(ui: &egui::Ui, mirrored: bool) -> f32 {
+    if mirrored {
+        ui.clip_rect().width() * 0.5
+    } else {
+        ui.available_width()
+    }
+}
+
+/// `ui.horizontal(add)` with its items aligned to the top of the line rather than its center: a
+/// stacked vector row is taller than the line, and centering would draw it over the row above.
+fn hang_from_top(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let size = egui::vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Min), add);
+}
+
+/// The space between the lines of a vector row whose lanes are stacked.
+const STACKED_LANE_SPACING: f32 = 2.0;
+
+/// The number text a drag value shows for `value` at drag speed `speed`: the decimal range egui
+/// derives from the speed and the pointer's aim radius (none for a whole number), through the
+/// style's number formatter.
+fn drag_value_text(ui: &egui::Ui, value: f64, speed: f64, integral: bool) -> String {
+    let decimals = if integral || speed == 0.0 {
+        0..=0
+    } else {
+        let aim = f64::from(ui.input(|i| i.aim_radius()));
+        let auto = (aim / speed.abs()).log10().ceil().clamp(0.0, 15.0) as usize;
+        auto..=auto + 2
+    };
+    ui.style().number_formatter.format(value, decimals)
+}
+
+/// The width a drag value takes for `parts` (its prefix, number and unit; empty parts are left
+/// out): each part at the font egui draws it with, the button padding on both sides, and at least
+/// the interact width every drag value keeps. The number is the DragValue's own atom (the
+/// drag-value style); the prefix and unit are plain atoms, which fall back to the button style.
+/// egui's DragValue button lays its atoms out with no gap (`gap(0.0)`), the prefix's trailing
+/// space carrying the separation, so the parts are measured with no gap between them too.
+fn drag_value_width(ui: &egui::Ui, parts: &[&str]) -> f32 {
+    let spacing = ui.spacing();
+    let value_font = ui.style().drag_value_text_style.resolve(ui.style());
+    let atom_font = egui::TextStyle::Button.resolve(ui.style());
+    let mut width = 2.0 * spacing.button_padding.x;
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        let font = if index == 1 { &value_font } else { &atom_font };
+        width += ui
+            .painter()
+            .layout_no_wrap((*part).to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x;
+    }
+    width.max(spacing.interact_size.x)
+}
+
+/// What a vector row remembers between frames: whether its lanes were stacked, and the ids of its
+/// fields, so a row a field of which is being dragged or typed in keeps its layout.
+#[derive(Clone, Default)]
+struct LaneRowState {
+    stacked: bool,
+    fields: Vec<egui::Id>,
+}
+
+/// The memory slot of the vector row drawn with id `row`.
+fn lane_row_state_id(row: egui::Id) -> egui::Id {
+    row.with("regia_inspector_lane_row")
+}
+
+/// Whether the vector row `row` stacked its lanes the last time it was drawn.
+fn lane_row_stacked(ui: &egui::Ui, row: egui::Id) -> bool {
+    ui.data(|data| data.get_temp::<LaneRowState>(lane_row_state_id(row)))
+        .is_some_and(|state| state.stacked)
+}
+
+/// Whether the vector row `row` draws its lanes one per line: `fits` says whether the drawn texts
+/// fit side by side. While one of the row's fields is dragged or has keyboard focus, the row keeps
+/// the layout it had, so the field does not move under the pointer or the caret.
+fn lanes_stacked(ui: &egui::Ui, row: egui::Id, fits: bool) -> bool {
+    let state: Option<LaneRowState> = ui.data(|data| data.get_temp(lane_row_state_id(row)));
+    if let Some(state) = state {
+        let held = ui.ctx().dragged_id();
+        let focused = ui.memory(|memory| memory.focused());
+        if state
+            .fields
+            .iter()
+            .any(|field| Some(*field) == held || Some(*field) == focused)
+        {
+            return state.stacked;
+        }
+    }
+    !fits
+}
+
+/// Stores the layout the vector row `row` drew with its fields' ids. A row whose layout changed
+/// asks egui to discard the pass: the grid and the row wrapped around it (the scale row's link
+/// toggle) lay out from the previous layout, and the repeated pass draws them with the new one.
+fn store_lane_row(ui: &egui::Ui, row: egui::Id, stacked: bool, fields: Vec<egui::Id>) {
+    let id = lane_row_state_id(row);
+    let was = ui
+        .data(|data| data.get_temp::<LaneRowState>(id))
+        .map(|state| state.stacked);
+    ui.data_mut(|data| data.insert_temp(id, LaneRowState { stacked, fields }));
+    if was.is_some_and(|was| was != stacked) {
+        ui.ctx()
+            .request_discard("inspector vector row changed its lane layout");
+    }
 }
 
 /// The spoken name of lane `lane` of the field `env` draws: `translation x`, `rotation rx`.
@@ -763,7 +913,7 @@ impl InspectorPrimitive for String {
         let response = if field.is_some_and(|f| f.attrs.multiline) || self.contains('\n') {
             ui.text_edit_multiline(self)
         } else {
-            ui.text_edit_singleline(self)
+            ui.add(crate::controls::floor_text_line(ui, self))
         };
         crate::a11y_bridge::name_node(&response, &spoken);
         super::field_doc::attach(ui, &response);
@@ -880,7 +1030,7 @@ fn path_picker(
             PathPick::Dir => "folder",
         };
         let response = ui.add(
-            egui::TextEdit::singleline(value)
+            crate::controls::floor_singleline(ui, value)
                 .hint_text(hint)
                 .desired_width(180.0),
         );
@@ -899,8 +1049,10 @@ fn path_picker(
                 return;
             };
             let mut search = ui.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
-            let field_box = ui
-                .add(egui::TextEdit::singleline(&mut search).hint_text(tr!("ed-inspector-search", "search")));
+            let field_box = ui.add(
+                crate::controls::floor_singleline(ui, &mut search)
+                    .hint_text(tr!("ed-inspector-search", "search")),
+            );
             crate::a11y_audit::name(
                 field_box,
                 egui::WidgetType::TextEdit,
@@ -1182,7 +1334,7 @@ fn asset_picker(
             }
             let before = value.clone();
             let response = ui.add(
-                egui::TextEdit::singleline(value)
+                crate::controls::floor_singleline(ui, value)
                     .hint_text(filter)
                     .desired_width(180.0),
             );
@@ -1241,7 +1393,8 @@ fn asset_picker(
                     .data(|data| data.get_temp::<String>(search_id))
                     .unwrap_or_default();
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut search).hint_text(tr!("ed-inspector-search", "search")),
+                    crate::controls::floor_singleline(ui, &mut search)
+                        .hint_text(tr!("ed-inspector-search", "search")),
                 );
                 crate::a11y_audit::name(
                     field,
@@ -1675,15 +1828,118 @@ fn link_toggle(ui: &mut egui::Ui, env: &mut InspectorUi<'_>) {
     }
 }
 
+/// `ui.columns(count, add)` for vector lanes, with each lane at least one point wide. A grid cell
+/// that is not the row's last column starts at its minimum cell width, which can be narrower than
+/// the gaps between the lanes; egui's split would then give a negative column width, which its
+/// layout asserts against. As in egui, the row reports the width its lanes really used, so the
+/// cell grows to fit them on the next pass.
+fn lane_columns(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut [egui::Ui])) {
+    let lanes = count.max(1) as f32;
+    let spacing = ui.spacing().item_spacing.x;
+    let total_spacing = spacing * (lanes - 1.0);
+    let column_width = ((ui.available_width() - total_spacing) / lanes).max(1.0);
+    let top_left = ui.cursor().min;
+    let bottom = ui.max_rect().bottom();
+    let mut columns: Vec<egui::Ui> = (0..count)
+        .map(|index| {
+            let pos = top_left + egui::vec2(index as f32 * (column_width + spacing), 0.0);
+            let rect = egui::Rect::from_min_max(pos, egui::pos2(pos.x + column_width, bottom.max(pos.y)));
+            let mut column = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down_justified(egui::Align::LEFT)),
+            );
+            column.set_width(column_width);
+            column
+        })
+        .collect();
+    add(&mut columns);
+    let mut widest = column_width;
+    let mut height = 0.0_f32;
+    for column in &columns {
+        widest = widest.max(column.min_rect().width());
+        height = height.max(column.min_size().y);
+    }
+    let required = total_spacing + widest * lanes;
+    let size = egui::vec2(ui.available_width().max(required), height);
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(top_left, size));
+}
+
+/// The width lane `$component` of a vector row draws: its prefix, its value as the drag value
+/// formats it (in degrees for an angle field) and, when `show_unit`, its unit. A slider lane is
+/// left out (it keeps its own width).
+macro_rules! vec_lane_width {
+    ($ui:expr, $value:expr, $options:expr, $show_unit:expr, $ty:ty, $elem:ty, $component:ident) => {{
+        let (component_options, degrees) = vector_component_options::<$ty, $elem>($options, |v| v.$component);
+        if matches!(component_options.display, NumberDisplay::Slider) {
+            0.0
+        } else {
+            let raw = egui::emath::Numeric::to_f64($value.$component);
+            let shown = if degrees { raw.to_degrees() } else { raw };
+            let integral = <$elem as egui::emath::Numeric>::INTEGRAL && !degrees;
+            let speed = if component_options.speed != 0.0 {
+                f64::from(component_options.speed)
+            } else if integral {
+                0.25
+            } else {
+                0.05
+            };
+            let speed = modified_speed(speed, $ui.input(|i| i.modifiers));
+            let number = drag_value_text($ui, shown, speed, integral);
+            let unit = if $show_unit {
+                component_options.suffix.as_str()
+            } else {
+                ""
+            };
+            drag_value_width($ui, &[concat!(stringify!($component), " "), &number, unit])
+        }
+    }};
+}
+
+/// Draws lane `$component` of a vector row in `$lane` (a column of the row): the mixed marker,
+/// then the component's number with its `x `-style prefix, named for screen readers, its edit
+/// recorded as that lane alone. Adds the field's id to `$fields`.
+macro_rules! vec_lane {
+    (
+        $lane:expr, $value:expr, $options:expr, $env:expr, $show_unit:expr, $changed:expr, $fields:expr,
+        $ty:ty, $elem:ty, $component:ident
+    ) => {{
+        let lane: &mut egui::Ui = $lane;
+        let (mut component_options, degrees) =
+            vector_component_options::<$ty, $elem>($options, |v| v.$component);
+        component_options.prefix = concat!(stringify!($component), " ").to_string();
+        mixed_marker(lane, $env.context.lane_mixed(stringify!($component)));
+        let spoken = lane_spoken_name(&$env, stringify!($component));
+        lane.data_mut(|data| {
+            data.insert_temp(lane_name_id(), spoken);
+            data.insert_temp(lane_unit_hidden_id(), !$show_unit);
+        });
+        let axis = crate::section_chrome::axis_color(lane, stringify!($component));
+        crate::section_chrome::set_axis_tag(lane, axis);
+        $fields.push(lane.next_auto_id());
+        let lane_changed = number_with_options(&mut $value.$component, &component_options, degrees, lane);
+        lane.data_mut(|data| {
+            data.remove_temp::<String>(lane_name_id());
+            data.remove_temp::<bool>(lane_unit_hidden_id());
+        });
+        crate::section_chrome::set_axis_tag(lane, None);
+        if lane_changed {
+            $env.context.record_lane(stringify!($component));
+        }
+        $changed |= lane_changed;
+    }};
+}
+
 macro_rules! vec_ui {
     ($name:ident $ty:ty, $elem:ty: $count:literal $($component:ident)*) => {
-        /// Edits the vector's components side by side. A lane that differs across the selection
-        /// shows the mixed marker, and editing that lane records only that lane.
+        /// Edits the vector's components side by side, or one per line when their drawn values do
+        /// not fit the row side by side. A lane that differs across the selection shows the mixed
+        /// marker, and editing that lane records only that lane.
         pub fn $name(
             value: &mut dyn Any,
             ui: &mut egui::Ui,
             options: &dyn Any,
-            _: egui::Id,
+            id: egui::Id,
             env: InspectorUi<'_>,
         ) -> bool {
             let Some(value) = value.downcast_mut::<$ty>() else {
@@ -1692,29 +1948,51 @@ macro_rules! vec_ui {
             let mut changed = false;
             ui.scope(|ui| {
                 ui.style_mut().spacing.item_spacing = egui::Vec2::new(4.0, 0.0);
-                ui.columns($count, |columns| {
-                    if let [$($component),*] = columns {
-                        $(
-                            let (mut component_options, degrees) =
-                                vector_component_options::<$ty, $elem>(options, |v| v.$component);
-                            component_options.prefix = concat!(stringify!($component), " ").to_string();
-                            mixed_marker($component, env.context.lane_mixed(stringify!($component)));
-                            let spoken = lane_spoken_name(&env, stringify!($component));
-                            $component.data_mut(|data| data.insert_temp(lane_name_id(), spoken));
-                            let lane_changed = number_with_options(
-                                &mut value.$component,
-                                &component_options,
-                                degrees,
-                                $component,
-                            );
-                            $component.data_mut(|data| data.remove_temp::<String>(lane_name_id()));
-                            if lane_changed {
-                                env.context.record_lane(stringify!($component));
-                            }
-                            changed |= lane_changed;
-                        )*
-                    }
-                });
+                // A component's field is as wide as its text plus twice the button padding. The
+                // smaller padding keeps three components inside a narrow Inspector: a mirrored
+                // row's value cell is not the grid's last column, so it takes the full width of
+                // its fields and a wider row runs past the pane's left edge.
+                let padding = &mut ui.style_mut().spacing.button_padding;
+                padding.x = padding.x.min(4.0);
+                let mirrored = crate::l10n::mirrored();
+                let suffix = vector_component_options::<$ty, $elem>(options, |v| v.x).0.suffix;
+                let show_unit = lanes_show_unit(ui, $count, &suffix, mirrored);
+                // The widest lane as it is drawn, against an equal share of the row.
+                let widest = [$(vec_lane_width!(ui, value, options, show_unit, $ty, $elem, $component)),*]
+                    .into_iter()
+                    .fold(0.0_f32, f32::max);
+                let lanes = [$(stringify!($component)),*].len() as f32;
+                let share = (lane_row_width(ui, mirrored) - ui.spacing().item_spacing.x * (lanes - 1.0)) / lanes;
+                let stacked = lanes_stacked(ui, id, widest <= share);
+                let mut fields = Vec::with_capacity($count);
+                if stacked {
+                    // One component per line, each the row's full width: the lanes do not
+                    // share the row, so the unit gets the whole width to fit in.
+                    let show_unit = lanes_show_unit(ui, 1, &suffix, mirrored);
+                    lane_columns(ui, 1, |columns| {
+                        if let [column] = columns {
+                            column.spacing_mut().item_spacing.y = STACKED_LANE_SPACING;
+                            $(
+                                vec_lane!(
+                                    &mut *column, value, options, env, show_unit, changed, fields,
+                                    $ty, $elem, $component
+                                );
+                            )*
+                        }
+                    });
+                } else {
+                    lane_columns(ui, $count, |columns| {
+                        if let [$($component),*] = columns {
+                            $(
+                                vec_lane!(
+                                    $component, value, options, env, show_unit, changed, fields,
+                                    $ty, $elem, $component
+                                );
+                            )*
+                        }
+                    });
+                }
+                store_lane_row(ui, id, stacked, fields);
             });
             changed
         }
@@ -1742,10 +2020,21 @@ macro_rules! linkable_vec_ui {
             }
             let before = [$(egui::emath::Numeric::to_f64(vector.$component)),*];
             let mut changed = false;
-            ui.horizontal(|ui| {
+            let row = |ui: &mut egui::Ui| {
+                // As compact as the lanes beside it, so the row fits a narrow Inspector.
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing.x = spacing.item_spacing.x.min(4.0);
+                spacing.button_padding.x = spacing.button_padding.x.min(4.0);
                 link_toggle(ui, &mut env);
                 changed = $lanes(&mut *vector, ui, options, id, env.reborrow());
-            });
+            };
+            // Stacked lanes are taller than the toggle's line: a row centered on that line would
+            // lift them over the row above, so they hang from its top instead.
+            if lane_row_stacked(ui, id) {
+                hang_from_top(ui, row);
+            } else {
+                ui.horizontal(row);
+            }
             if changed && env.context.is_linked() {
                 let mut after = [$(egui::emath::Numeric::to_f64(vector.$component)),*];
                 if let Some(edited) = (0..after.len()).find(|&lane| after[lane] != before[lane]) {
@@ -1860,7 +2149,8 @@ mat_ui!(dmat4_ui DMat4: x_axis y_axis z_axis w_axis);
 trait RotationEdit: Copy + Send + Sync + 'static {
     fn from_quat(quat: Quat) -> Self;
     fn to_quat(self) -> Quat;
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool;
+    /// Draws the controls. `field` is the inspector path's spoken name (`rotation`).
+    fn ui(&mut self, ui: &mut egui::Ui, field: &str) -> bool;
 }
 
 /// Yaw, pitch, roll (YXZ), edited in degrees.
@@ -1877,14 +2167,17 @@ impl RotationEdit for YawPitchRoll {
         Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll)
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    fn ui(&mut self, ui: &mut egui::Ui, field: &str) -> bool {
         let (yaw, pitch, roll) = &mut self.0;
         let mut changed = false;
         let mirrored = crate::l10n::mirrored();
         egui::Grid::new("ypr grid").show(ui, |ui| {
             for (label, angle) in [("Yaw", yaw), ("Pitch", pitch), ("Roll", roll)] {
+                let spoken = format!("{field} {}", label.to_ascii_lowercase());
                 let mut draw_angle = |ui: &mut egui::Ui| {
-                    changed |= ui.drag_angle(angle).changed();
+                    let response = ui.drag_angle(angle);
+                    let shown = f64::from(*angle);
+                    changed |= crate::a11y_audit::named_drag_value(response, &spoken, shown).changed();
                 };
                 if mirrored {
                     draw_angle(ui);
@@ -1919,7 +2212,7 @@ impl RotationEdit for AxisAngle {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    fn ui(&mut self, ui: &mut egui::Ui, field: &str) -> bool {
         let (axis, angle) = &mut self.0;
         let mut changed = false;
         let mirrored = crate::l10n::mirrored();
@@ -1927,10 +2220,12 @@ impl RotationEdit for AxisAngle {
             let mut draw_axis = |ui: &mut egui::Ui, changed: &mut bool| {
                 ui.horizontal(|ui| {
                     for (i, prefix) in ["x ", "y ", "z "].into_iter().enumerate() {
-                        *changed |= super::number_steps::drag(ui, &mut axis[i], 0.01, |ui, v| {
+                        let spoken = format!("{field} axis {}", prefix.trim());
+                        let response = super::number_steps::drag(ui, &mut axis[i], 0.01, |ui, v| {
                             ui.add(egui::DragValue::new(v).speed(0.01).prefix(prefix))
-                        })
-                        .changed();
+                        });
+                        let shown = f64::from(axis[i]);
+                        *changed |= crate::a11y_audit::named_drag_value(response, &spoken, shown).changed();
                     }
                 });
             };
@@ -1942,8 +2237,11 @@ impl RotationEdit for AxisAngle {
                 draw_axis(ui, &mut changed);
             }
             ui.end_row();
+            let spoken = format!("{field} angle");
             let mut draw_angle = |ui: &mut egui::Ui| {
-                changed |= ui.drag_angle(angle).changed();
+                let response = ui.drag_angle(angle);
+                let shown = f64::from(*angle);
+                changed |= crate::a11y_audit::named_drag_value(response, &spoken, shown).changed();
             };
             if mirrored {
                 draw_angle(ui);
@@ -1958,7 +2256,7 @@ impl RotationEdit for AxisAngle {
     }
 }
 
-fn quat_ui_kind<T: RotationEdit>(value: &mut Quat, ui: &mut egui::Ui) -> bool {
+fn quat_ui_kind<T: RotationEdit>(value: &mut Quat, ui: &mut egui::Ui, field: &str) -> bool {
     let id = ui.id();
     let mut intermediate = ui.memory_mut(|memory| {
         *memory
@@ -1970,7 +2268,7 @@ fn quat_ui_kind<T: RotationEdit>(value: &mut Quat, ui: &mut egui::Ui) -> bool {
     if externally_changed {
         intermediate = T::from_quat(*value);
     }
-    let mut changed = intermediate.ui(ui);
+    let mut changed = intermediate.ui(ui, field);
     if changed {
         let edited = intermediate.to_quat();
         if edited.is_finite() {
@@ -2004,20 +2302,45 @@ fn euler_axes_ui(value: &mut Quat, ui: &mut egui::Ui, env: &mut InspectorUi<'_>)
     let mut changed = false;
     let mut touched = [false; 3];
     let lanes = ["rx", "ry", "rz"];
-    ui.horizontal(|ui| {
+    // Compact lanes, as in the vector rows, so the three angles fit a narrow Inspector. `ui` holds
+    // this row alone (`quat_ui`'s column), so the spacing does not reach other rows.
+    let spacing = ui.spacing_mut();
+    spacing.item_spacing.x = spacing.item_spacing.x.min(4.0);
+    spacing.button_padding.x = spacing.button_padding.x.min(4.0);
+    let prefixes = lanes.map(|lane| format!("{lane} "));
+    // The three angles as drawn, side by side with the spacing between them, against the row.
+    let drawn: f32 = prefixes
+        .iter()
+        .zip(euler)
+        .map(|(prefix, angle)| {
+            drag_value_width(
+                ui,
+                &[prefix, &drag_value_text(ui, f64::from(angle), 1.0, false), "°"],
+            )
+        })
+        .sum::<f32>()
+        + ui.spacing().item_spacing.x * (lanes.len() - 1) as f32;
+    let row = id.with("regia_inspector_euler_lanes");
+    let stacked = lanes_stacked(ui, row, drawn <= lane_row_width(ui, crate::l10n::mirrored()));
+    let mut fields = Vec::with_capacity(lanes.len());
+    let mut axes = |ui: &mut egui::Ui| {
         for (index, lane) in lanes.iter().enumerate() {
             mixed_marker(ui, env.context.lane_mixed(lane));
             let before = euler[index];
-            let drag = super::number_steps::drag(ui, &mut euler[index], 1.0, |ui, v| {
-                ui.add(
-                    egui::DragValue::new(v)
-                        .speed(1.0)
-                        .prefix(format!("{lane} "))
-                        .suffix("°"),
-                )
+            // The same number field as a vector lane: it edits the degrees and names
+            // the axis for the screen reader.
+            let field_id = ui.next_auto_id();
+            let options = NumberOptions {
+                speed: 1.0,
+                prefix: prefixes[index].clone(),
+                suffix: "°".to_owned(),
+                ..NumberOptions::default()
+            };
+            ui.data_mut(|data| {
+                data.insert_temp(lane_name_id(), lane_spoken_name(env, lane));
             });
-            crate::a11y_bridge::name_node(&drag, &lane_spoken_name(env, lane));
-            let lane_changed = drag.changed();
+            let lane_changed = display_number(&mut euler[index], &options, ui);
+            fields.push(field_id);
             // The raw drag accepts `inf` / `nan` / `1e40`. Yaw-pitch-roll and axis-angle already
             // drop those (ADR-3290); this is the default Euler view and used to write them.
             if !euler[index].is_finite() {
@@ -2029,7 +2352,19 @@ fn euler_axes_ui(value: &mut Quat, ui: &mut egui::Ui, env: &mut InspectorUi<'_>)
                 changed = true;
             }
         }
-    });
+    };
+    if stacked {
+        // One angle per line, each the row's full width.
+        lane_columns(ui, 1, |columns| {
+            if let [column] = columns {
+                column.spacing_mut().item_spacing.y = STACKED_LANE_SPACING;
+                axes(column);
+            }
+        });
+    } else {
+        ui.horizontal(axes);
+    }
+    store_lane_row(ui, row, stacked, fields);
     if changed {
         let edited = super::euler_deg_to_quat(euler);
         if edited.is_finite() {
@@ -2085,8 +2420,14 @@ pub fn quat_ui(
             }
         }
         QuatDisplay::Euler => euler_axes_ui(value, ui, &mut env),
-        QuatDisplay::YawPitchRoll => quat_ui_kind::<YawPitchRoll>(value, ui),
-        QuatDisplay::AxisAngle => quat_ui_kind::<AxisAngle>(value, ui),
+        QuatDisplay::YawPitchRoll => {
+            let field = env.field_name();
+            quat_ui_kind::<YawPitchRoll>(value, ui, &field)
+        }
+        QuatDisplay::AxisAngle => {
+            let field = env.field_name();
+            quat_ui_kind::<AxisAngle>(value, ui, &field)
+        }
     })
     .inner
 }
@@ -2372,6 +2713,40 @@ mod tests {
         frame(vec![enter(true), enter(false)], &mut value, &mut rect);
         frame(Vec::new(), &mut value, &mut rect);
         value
+    }
+
+    #[test]
+    fn vector_lanes_leave_the_unit_out_only_when_they_are_narrow() {
+        let ctx = egui::Context::default();
+        let shows = |width: f32, suffix: &str, mirrored: bool| {
+            let mut shown = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 200.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                shown = Some(lanes_show_unit(ui, 3, suffix, mirrored));
+            });
+            output.textures_delta.clear();
+            shown.expect("the pass ran")
+        };
+        assert!(
+            !shows(150.0, " m", false),
+            "three narrow lanes have no room for a unit"
+        );
+        assert!(
+            shows(150.0, "", false),
+            "a field without a unit has nothing to leave out"
+        );
+        assert!(shows(600.0, " m", false), "wide lanes show the unit");
+        assert!(
+            !shows(300.0, " m", true),
+            "a mirrored row counts on half the pane"
+        );
+        assert!(shows(1200.0, " m", true), "a wide mirrored pane shows the unit");
     }
 
     /// Types `text` into the default Euler `rx` drag the way a user does.

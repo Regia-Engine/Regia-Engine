@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 use regia_looks::Studio;
 use regia_viewer::{
-    BakedEnv, ContactShadow, DrawHandle, LutHandle, MaterialHandle, MeshHandle, ShaderFamily, ViewerCamera,
-    ViewerConfig, ViewerMaterial, ViewerMeshData, ViewerRenderer, ViewerStyle, ViewerVertex,
+    BakedEnv, ContactShadow, DrawHandle, LUT_ROWS, LutHandle, MaterialHandle, MeshHandle, ShaderFamily,
+    ViewerCamera, ViewerConfig, ViewerError, ViewerMaterial, ViewerMeshData, ViewerRenderer, ViewerStyle,
+    ViewerVertex,
 };
 use regia_viewer_pack::MeshData;
 
@@ -64,6 +65,13 @@ struct FacetIds {
 #[cfg(test)]
 thread_local! {
     /// Facet normals compared, for the test that pins the numbering as linear.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static FACET_COMPARES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -162,6 +170,25 @@ fn morph_key(weights: &BTreeMap<String, f32>) -> Vec<(String, u32)> {
         .collect()
 }
 
+/// `base` with its morph targets blended in at `weights`.
+fn morphed(base: &MeshData, weights: &BTreeMap<String, f32>) -> MeshData {
+    let pairs: Vec<(&str, f32)> = weights.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    base.apply_morphs(&pairs)
+}
+
+/// An anodize table's identity: its entries as bit patterns.
+fn lut_key(entries: &[[f32; 3]]) -> Vec<[u32; 3]> {
+    entries.iter().map(|e| e.map(f32::to_bits)).collect()
+}
+
+fn no_mesh(name: &str) -> WebError {
+    WebError::new("package_invalid", format!("no mesh {name}"))
+}
+
+fn no_material(zone: &str) -> WebError {
+    WebError::new("package_invalid", format!("no material for {zone}"))
+}
+
 /// The renderer plus what it holds for the open product.
 pub struct ViewerScene<T: FrameTarget> {
     renderer: ViewerRenderer,
@@ -241,6 +268,59 @@ impl<T: FrameTarget> ViewerScene<T> {
         Ok(())
     }
 
+    /// Refuses a plan that [`Self::sync_materials`] or [`Self::sync_draws`] would fail on for a newly opened
+    /// product with these uploaded meshes, with the error they would give. Changes nothing, so a product
+    /// is refused while the one shown is still loaded.
+    fn check_plan(
+        &self,
+        plan: &crate::seams::ScenePlan,
+        meshes: &BTreeMap<String, MeshHandle>,
+        morphable: &BTreeMap<String, MeshData>,
+    ) -> Result<(), WebError> {
+        let slots = self.renderer.max_material_slots();
+        if plan.materials.len() > slots as usize {
+            return Err(WebError::new(
+                "render_failed",
+                format!(
+                    "{} materials do not fit the renderer's {slots} slots",
+                    plan.materials.len()
+                ),
+            ));
+        }
+        let mut tables = std::collections::BTreeSet::new();
+        for entries in plan.materials.values().filter_map(|m| m.look.anodize_lut()) {
+            if entries.len() < 2 {
+                return Err(render_error(ViewerError::BadLut(entries.len())));
+            }
+            tables.insert(lut_key(entries));
+        }
+        if tables.len() > LUT_ROWS as usize {
+            return Err(render_error(ViewerError::LutFull(LUT_ROWS)));
+        }
+        for draw in &plan.draws {
+            if !plan.materials.contains_key(&draw.zone) {
+                return Err(no_material(&draw.zone));
+            }
+            if !meshes.contains_key(&draw.mesh) {
+                return Err(no_mesh(&draw.mesh));
+            }
+            if draw.transforms.is_empty() || draw.transforms.iter().any(|t| !t.is_finite()) {
+                return Err(WebError::new(
+                    "render_failed",
+                    format!("the draw of {} has no usable transform", draw.mesh),
+                ));
+            }
+            if !morph_key(&draw.morph_weights).is_empty()
+                && let Some(base) = morphable.get(&draw.mesh)
+            {
+                viewer_mesh(&morphed(base, &draw.morph_weights))
+                    .validate()
+                    .map_err(render_error)?;
+            }
+        }
+        Ok(())
+    }
+
     fn sync_materials(&mut self, plan: &crate::seams::ScenePlan) -> Result<(), WebError> {
         for (zone, planned) in &plan.materials {
             if self
@@ -252,7 +332,7 @@ impl<T: FrameTarget> ViewerScene<T> {
             }
             let lut = match planned.look.anodize_lut() {
                 Some(entries) => {
-                    let bits: Vec<[u32; 3]> = entries.iter().map(|e| e.map(f32::to_bits)).collect();
+                    let bits = lut_key(entries);
                     let handle = match self.luts.get(&bits) {
                         Some(h) => *h,
                         None => {
@@ -291,26 +371,24 @@ impl<T: FrameTarget> ViewerScene<T> {
         if !key.is_empty()
             && let Some(base) = self.morphable_meshes.get(mesh_name)
         {
-            let pairs: Vec<(&str, f32)> = weights.iter().map(|(k, &v)| (k.as_str(), v)).collect();
-            let blended = base.apply_morphs(&pairs);
+            let blended = morphed(base, weights);
             let handle = self
                 .renderer
                 .upload_mesh(&viewer_mesh(&blended))
                 .map_err(render_error)?;
             return Ok((handle, Some(handle)));
         }
-        let base = *self
-            .meshes
-            .get(mesh_name)
-            .ok_or_else(|| WebError::new("package_invalid", format!("no mesh {mesh_name}")))?;
+        let base = *self.meshes.get(mesh_name).ok_or_else(|| no_mesh(mesh_name))?;
         Ok((base, None))
     }
 
     fn sync_draws(&mut self, plan: &crate::seams::ScenePlan) -> Result<(), WebError> {
         for (i, wanted) in plan.draws.iter().enumerate() {
-            let material = self.materials.get(&wanted.zone).map(|(h, _)| *h).ok_or_else(|| {
-                WebError::new("package_invalid", format!("no material for {}", wanted.zone))
-            })?;
+            let material = self
+                .materials
+                .get(&wanted.zone)
+                .map(|(h, _)| *h)
+                .ok_or_else(|| no_material(&wanted.zone))?;
             let key = morph_key(&wanted.morph_weights);
             if i < self.draws.len() {
                 let needs_mesh = self.draws[i].mesh != wanted.mesh || self.draws[i].morph_key != key;
@@ -386,12 +464,14 @@ impl<T: FrameTarget> SceneBackend for ViewerScene<T> {
     fn sync_product(&mut self, product: &dyn ProductModel, geometry: bool) -> Result<(), WebError> {
         let _span = tracing::info_span!("web_scene_sync").entered();
         let fresh = self.serial != Some(product.serial());
-        // The plan and every upload come first: a product that fails either leaves the one shown intact (the
-        // player keeps showing it), instead of a scene emptied for a product that never arrived.
+        // The plan, every upload and the check of the plan against them come first: a product that fails one
+        // leaves the one shown intact (the player keeps showing it), instead of a scene emptied for a product
+        // that never arrived.
         let plan = product.plan()?;
         if fresh {
             let mut uploaded: BTreeMap<String, MeshHandle> = BTreeMap::new();
             let mut morphable: BTreeMap<String, MeshData> = BTreeMap::new();
+            let mut ready = Ok(());
             for mesh in product.meshes() {
                 // A repeated name: the first mesh wins, as the product's own lookup finds it (a second upload
                 // under the name would also orphan the first handle).
@@ -406,13 +486,17 @@ impl<T: FrameTarget> SceneBackend for ViewerScene<T> {
                         }
                     }
                     Err(e) => {
-                        for (_, handle) in uploaded {
-                            // Freshly made handles; a failure here leaves nothing worse than the error below.
-                            let _ = self.renderer.remove_mesh(handle);
-                        }
-                        return Err(render_error(e));
+                        ready = Err(render_error(e));
+                        break;
                     }
                 }
+            }
+            if let Err(e) = ready.and_then(|()| self.check_plan(&plan, &uploaded, &morphable)) {
+                for (_, handle) in uploaded {
+                    // Freshly made handles; a failure here leaves nothing worse than the error below.
+                    let _ = self.renderer.remove_mesh(handle);
+                }
+                return Err(e);
             }
             let unloaded = self.unload();
             self.meshes = uploaded;

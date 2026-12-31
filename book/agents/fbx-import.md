@@ -70,7 +70,8 @@ The C parser sees untrusted bytes, so the importer checks the file before and af
   the same cap.
 - The parse runs with memory and allocation limits (`max_memory_bytes`, `max_allocations`), a node-depth limit
   (`max_node_depth`), external file loading off and the format forced to FBX.
-- After the parse: `max_nodes`, `max_vertices`, `max_indices`, `max_textures` and `max_animation_keys`.
+- After the parse: `max_nodes`, `max_vertices`, `max_indices`, `max_textures` and `max_animation_keys`. The
+  morph target offsets of all meshes are limited to eight times `max_vertices`.
 
 No `ufbx` type leaves the reader module, and every index read from the parsed scene is bounds-checked.
 
@@ -185,7 +186,7 @@ Caps: `max_file_bytes` (each `.obj` and `.mtl`), `max_vertices`, `max_indices`, 
 
 Runs the OBJ reader and returns its report; read-only. Params: `path` (an `.obj` file; `mtllib` files and
 textures are looked up beside it) or `text` (inline OBJ, at most 16 MiB, no `mtllib`), and `scale`. Result:
-`{ objects, vertices, triangles, materials, textures, warnings, glb_bytes }`.
+`{ objects, vertices, triangles, materials, textures, truncated, warnings, glb_bytes }`.
 
 ```json
 {"method": "editor.obj_inspect", "params": {"path": "assets/crate.obj"}}
@@ -193,7 +194,12 @@ textures are looked up beside it) or `text` (inline OBJ, at most 16 MiB, no `mtl
 
 Errors are `invalid_params` with `data.obj_error`: `obj_bad_params` (missing or conflicting `path` / `text`,
 a bad `scale`), `obj_io`, `obj_too_large`, `obj_parse` (with the line number), `obj_limit`,
-`obj_bad_settings`, `obj_no_mesh`. The cook reports the same codes. `regia import file.obj [--out GLB]
+`obj_bad_settings`, `obj_no_mesh`, `obj_truncated`. The cook reports the same codes.
+
+A file cut short imports what was read before the cut. If the last line has no line break and its `v`, `vt`, `vn` or `f`
+statement does not parse, that line is dropped, `truncated` is `true` and `warnings` holds exactly one entry for it. If
+no mesh is left, the import fails with `obj_truncated` (with the line number). A malformed line anywhere else is still
+`obj_parse`. A cut exactly at a line break leaves a valid file and imports with no warning. `regia import file.obj [--out GLB]
 [--scale F] [--json]` prints the same report.
 
 ## USD
@@ -301,6 +307,9 @@ Errors are `invalid_params` with `data.usd_error`:
 
 The cook reports the same codes. `regia import file.usdz [--out GLB] [--scale F] [--json]` prints the same report;
 `--out` writes the converted GLB.
+
+Binary crate export, UsdSkel, time samples and the MaterialX `standard_surface` subset are
+[`editor.usd_export`](usd-export.md) and [`editor.usd_import_report`](usd-export.md).
 
 ### Fuzzing
 

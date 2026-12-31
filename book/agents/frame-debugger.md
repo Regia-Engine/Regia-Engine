@@ -127,8 +127,8 @@ draws, and `forward`'s `draw_count` subtracts those recorded draws per bucket
 remain `null`, while `forward` keeps the folded switch counters. GPU timing is from the
 captured frame after the offscreen readback; unsupported or untimed rows are null.
 
-Checkpoint copies happen at the public after-opaque, after-transparent, before-post,
-after-post and overlay slots (`checkpoint` starts with `frame_capture_`). They are
+Checkpoint copies happen at the public before-blended, after-opaque, after-transparent,
+before-post, after-post and overlay slots (`checkpoint` starts with `frame_capture_`). They are
 associated only with the last recorded pass before that checkpoint, never with an
 earlier resource writer.
 
@@ -190,7 +190,7 @@ attachments, then the resolve image when the pass resolves, then depth when stor
 `["oit_accum", "oit_revealage"]`, or `["glass_front_transmittance", "glass_front_depth"]`),
 `target_intermediate` (boolean: true when the draw targets an intermediate image rather than
 only the display `output`), `target_after_slot` and `target_before_slot` (the public
-`GraphSlot` extension checkpoints bracketing the draw's pass, e.g. `null` and `"after_opaque"`),
+`GraphSlot` extension checkpoints bracketing the draw's pass, e.g. `null` and `"before_blended"`),
 and `partial_image` with `partial_image_unavailable` (see
 [Single-draw replay](#single-draw-replay)).
 

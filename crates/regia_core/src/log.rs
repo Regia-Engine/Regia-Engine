@@ -61,11 +61,13 @@ where
 
 /// Default filter: engine at `info`, chatty GPU crates at `warn`, the font database at `error`
 /// (v0.5.1: its per-file "malformed font" warnings name a user's font paths; `regia_ui` counts
-/// them into one `debug` line per launch instead), and winit's UIKit event-loop state machine at
+/// them into one `debug` line per launch instead), winit's UIKit event-loop state machine at
 /// `error` (ADR-10753: winit 0.30.13 warns on every frame on iOS, because it sends `AboutToWait`
-/// after its own redraw pass, which floods the log ring and the log file).
-pub const DEFAULT_FILTER: &str =
-    "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,fontdb=error,winit::platform_impl::ios::app_state=error";
+/// after its own redraw pass, which floods the log ring and the log file), and calloop's
+/// `loop_logic` at `error` (ADR-16334: under KDE Wayland, calloop 0.13 in winit's event loop warns
+/// "Received an event for non-existence source" when a source it removed within its own callback
+/// still has an event queued, 27 to 80 harmless lines per session).
+pub const DEFAULT_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,fontdb=error,winit::platform_impl::ios::app_state=error,calloop::loop_logic=error";
 
 /// Whether the process subscriber keeps a callsite (ADR-4933).
 ///
@@ -107,12 +109,31 @@ pub struct LogConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
-            filter: DEFAULT_FILTER.into(),
+            // Windows logs `audio_thread_priority` at info when MMCSS registration is off.
+            // `DEFAULT_FILTER` stays the cross-platform string; only this Windows default
+            // appends a directive that drops that target.
+            filter: default_filter(),
             file_dir: None,
             max_files: 10,
             panic_hook: true,
             profiler: None,
         }
+    }
+}
+
+/// The filter [`LogConfig::default`] installs. On Windows it also drops the
+/// `audio_thread_priority` target.
+#[must_use]
+pub fn default_filter() -> String {
+    #[cfg(windows)]
+    {
+        let mut filter = String::from(DEFAULT_FILTER);
+        filter.push_str(",audio_thread_priority=off");
+        filter
+    }
+    #[cfg(not(windows))]
+    {
+        String::from(DEFAULT_FILTER)
     }
 }
 
@@ -206,10 +227,13 @@ pub const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Flushes the logging [`init`] installed in this process (the console queue and the session
 /// file, each bounded by [`EXIT_FLUSH_TIMEOUT`]). No destructor runs on `std::process::exit`, so the
-/// guard's drop never flushes there: [`init`] registers this as a C-runtime exit hook, which covers
-/// `process::exit` everywhere but Windows (`ExitProcess` skips the hook), where a host calls it first. The engine's own immediate exits
-/// (the fast exit, the exit watchdog, a deliberate exit) call it. Returns `true` when both sinks
-/// are drained, or when logging was never installed.
+/// guard's drop never flushes there: [`init`] registers this as a C-runtime exit hook (covering
+/// `process::exit` on Linux, Android, macOS and iOS) and on Windows also registers a PE TLS
+/// `DLL_PROCESS_DETACH` callback that drains queued session-file records during `ExitProcess`
+/// without waiting on terminated worker threads. A Windows host that also needs piped console
+/// stderr drained before `process::exit` calls this first. The engine's own immediate exits (the
+/// fast exit, the exit watchdog, a deliberate exit) call it. Returns `true` when both sinks are
+/// drained, or when logging was never installed.
 ///
 /// Session-file and piped-console lines are queued. This call drains earlier accepted events;
 /// a process killed without a flush may lose queued events.
@@ -222,6 +246,18 @@ pub fn flush() -> bool {
 /// runtime.
 extern "C" fn flush_at_exit() {
     let _ = std::panic::catch_unwind(flush);
+}
+
+/// Windows `DLL_PROCESS_DETACH` drain: writes queued session-file records directly to the
+/// duplicated OS file handle without waiting on background threads `ExitProcess` has already
+/// terminated.
+#[cfg(windows)]
+fn drain_on_process_detach() {
+    if let Some(guard) = INSTALLED.get()
+        && let Some(file) = &guard.file
+    {
+        file.emergency_drain();
+    }
 }
 
 /// [`flush`] with another bound per sink (the exit watchdog, which runs because something is
@@ -378,6 +414,8 @@ fn init_configured(
     let guard = INSTALLED.get_or_init(|| guard).clone();
     // The session file and a piped console are queues: `std::process::exit` runs no destructor, so
     // without this the queued tail of the log is lost (no-op where the guard already drained them).
+    #[cfg(windows)]
+    let _ = crate::platform::windows::register_process_detach(drain_on_process_detach);
     if !crate::platform::at_exit(flush_at_exit) {
         tracing::warn!(target: "regia_core", "no exit hook: call regia_core::log::flush() before process::exit");
     }
@@ -540,6 +578,52 @@ mod tests {
         );
     }
 
+    /// ADR-16334: calloop's Wayland loop logs a harmless "non-existence source" warning on KDE
+    /// (a source removed within its own callback still has a stale poll event); the default
+    /// filter drops that warning and keeps calloop errors and everything else at `info`.
+    #[test]
+    fn default_filter_drops_the_calloop_non_existence_warning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::SubscriberExt;
+        #[derive(Clone, Default)]
+        struct Count(std::sync::Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for Count {
+            fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Count::default();
+        let filter = EnvFilter::builder()
+            .parse(DEFAULT_FILTER)
+            .expect("default filter");
+        let subscriber = tracing_subscriber::registry().with(count.clone().with_filter(filter));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "calloop::loop_logic",
+                "[calloop] Received an event for non-existence source: TokenInner {{ .. }}"
+            );
+            tracing::info!(target: "calloop::loop_logic", "dispatching");
+        });
+        assert_eq!(
+            count.0.load(Ordering::Relaxed),
+            0,
+            "the non-existence warning and info are dropped"
+        );
+        let filter = EnvFilter::builder()
+            .parse(DEFAULT_FILTER)
+            .expect("default filter");
+        let subscriber = tracing_subscriber::registry().with(count.clone().with_filter(filter));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(target: "calloop::loop_logic", "kept");
+            tracing::info!(target: "regia_core", "kept");
+        });
+        assert_eq!(
+            count.0.load(Ordering::Relaxed),
+            2,
+            "calloop errors and engine info are kept"
+        );
+    }
+
     /// v0.5.1: the default filter drops the font database's warnings and keeps its errors and
     /// everything else at `info`.
     #[test]
@@ -597,5 +681,51 @@ mod tests {
         if INSTALLED.get().is_none() && crate::brand::env_var(FILTER_ENV).is_err() {
             assert!(matches!(init(config), Err(LogError::Filter { .. })));
         }
+    }
+
+    /// The Windows default drops `audio_thread_priority`. The shared constant does not change,
+    /// so a non-Windows default stays equal to it.
+    #[test]
+    fn the_windows_default_filter_drops_audio_thread_priority() {
+        let windows = format!("{DEFAULT_FILTER},audio_thread_priority=off");
+        assert!(
+            EnvFilter::builder().parse(&windows).is_ok(),
+            "the Windows filter string parses"
+        );
+        if cfg!(windows) {
+            assert_eq!(default_filter(), windows);
+            assert_eq!(LogConfig::default().filter, windows);
+        } else {
+            assert_eq!(default_filter(), DEFAULT_FILTER);
+            assert_eq!(LogConfig::default().filter, DEFAULT_FILTER);
+            assert!(
+                !default_filter().contains("audio_thread_priority"),
+                "non-Windows defaults do not name that target"
+            );
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::SubscriberExt;
+        #[derive(Clone, Default)]
+        struct Count(std::sync::Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for Count {
+            fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Count::default();
+        let filter = EnvFilter::builder().parse(&windows).expect("windows filter");
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(count.clone().with_filter(filter)),
+            || {
+                tracing::info!(target: "audio_thread_priority", "MMCSS registration failed");
+                tracing::warn!(target: "audio_thread_priority", "still dropped");
+                tracing::info!(target: "regia_audio", "kept");
+            },
+        );
+        assert_eq!(
+            count.0.load(Ordering::Relaxed),
+            1,
+            "audio_thread_priority is off; other info remains"
+        );
     }
 }

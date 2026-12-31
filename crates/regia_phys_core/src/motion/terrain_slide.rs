@@ -240,7 +240,7 @@ pub fn terrain_wall_slide<G: SlideGround + ?Sized>(
             for _ in 0..params.bisect[0] {
                 let t = (lo + hi) * 0.5;
                 let q = [start.x + dx * t, pos.y, start.z + dz * t];
-                if ground.floor_after_motion(from, q).0 <= floor_limit {
+                if ground.floor_height_after_motion(from, q) <= floor_limit {
                     lo = t;
                 } else {
                     hi = t;
@@ -276,13 +276,15 @@ pub fn terrain_wall_slide<G: SlideGround + ?Sized>(
             let slide_limit = floor_limit + params.limit_slack + params.limit_rel * floor_limit.abs();
             let len = sqrt(tx * tx + tz * tz);
             let climb = params.slide_rise * len;
-            let fits =
-                |q: Vec3, t: f32| ground.floor_after_motion(from, q.to_array()).0 <= slide_limit + climb * t;
+            let fits = |q: Vec3, t: f32| {
+                ground.floor_height_after_motion(from, q.to_array()) <= slide_limit + climb * t
+            };
             let ground_limit = floor_here + params.limit_slack;
             let fits_ground = |q: Vec3| {
                 let (sx, sz) = (q.x - base.x, q.z - base.z);
                 let travel = sqrt(sx * sx + sz * sz);
-                ground.floor_after_motion(from, q.to_array()).0 <= ground_limit + params.slide_rise * travel
+                ground.floor_height_after_motion(from, q.to_array())
+                    <= ground_limit + params.slide_rise * travel
             };
             let turned_motion = |k: f32| {
                 let out = k * params.slide_turn;

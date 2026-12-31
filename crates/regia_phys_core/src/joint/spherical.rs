@@ -12,7 +12,7 @@ use super::{
 };
 use crate::constants::PI;
 use crate::float::{det_clamp, det_max, det_min};
-use crate::linalg::{Mat3, Quaternion, Vec3, mul_add, mul_sub};
+use crate::linalg::{Mat3, Quaternion, TINY_SQ, Vec3, mul_add, mul_sub};
 use crate::solver::{BodyState, Softness, make_soft};
 
 /// A spherical joint (Box3D's `b3SphericalJointDef`). The cone limit bounds the angle between the two
@@ -175,11 +175,16 @@ impl SphericalJoint {
         if self.enable_twist_limit {
             let rel_q = p.frame_a.q.inv_mul(p.frame_b.q);
             let v = rel_q.v;
-            let tan_half_swing =
-                crate::linalg::sqrt((v.x * v.x + v.y * v.y) / (v.z * v.z + rel_q.s * rel_q.s));
-            let swing_axis = cone_axis.cross(twist_axis).normalize();
-            let perp = swing_axis.cross(cone_axis);
-            self.twist_jacobian = mul_add(cone_axis, tan_half_swing, perp);
+            let cos_half_sq = v.z * v.z + rel_q.s * rel_q.s;
+            self.twist_jacobian = if cos_half_sq > TINY_SQ {
+                let tan_half_swing = crate::linalg::sqrt((v.x * v.x + v.y * v.y) / cos_half_sq);
+                let swing_axis = cone_axis.cross(twist_axis).normalize();
+                let perp = swing_axis.cross(cone_axis);
+                mul_add(cone_axis, tan_half_swing, perp)
+            } else {
+                // Swung by half a turn, no twist angle is defined: the limit does nothing.
+                Vec3::ZERO
+            };
             let k = self.twist_jacobian.dot(inv_sum.mul_v(self.twist_jacobian));
             self.twist_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
         }

@@ -104,15 +104,10 @@ fn pids(state: &Value) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// No process with this pid runs any more (Linux: gone from `/proc`, or a zombie nobody reaped).
-#[cfg(target_os = "linux")]
+/// No process with this pid runs any more (gone, or a zombie nobody reaped).
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn pid_dead(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
-    }
+    !regia_test_utils::process::process_running(pid)
 }
 
 /// Waits until `done` holds for the `editor.pie_processes` state; panics with it otherwise.
@@ -198,7 +193,7 @@ fn a_dedicated_server_and_two_client_processes_join_and_stop_leaves_nothing_runn
         assert_eq!(p["stopped_by_editor"], true, "{p:#}");
         assert_eq!(p["crashed"], false, "{p:#}");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     for pid in running {
         assert!(pid_dead(pid), "pid {pid} still runs after stop");
     }
@@ -245,7 +240,7 @@ fn a_client_that_exits_with_code_70_is_reported_with_its_code_and_last_lines() {
         find(s, "[client 0]").is_some_and(|p| tail_has(p, "client0 state in_game"))
     });
     assert_eq!(process(&state, "[client 0]")["state"], "running");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let running = pids(&state);
     call(world, "editor.pie_net_run", json!({ "action": "stop" }));
     let stopped = processes(world);
@@ -255,7 +250,7 @@ fn a_client_that_exits_with_code_70_is_reported_with_its_code_and_last_lines() {
         70,
         "the crash stays reported"
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     for pid in running {
         assert!(pid_dead(pid), "pid {pid} still runs after stop");
     }
@@ -355,13 +350,13 @@ fn listen_mode_follows_play_and_the_editor_exit_kills_the_children() {
     // Started again, then the resource is dropped without a stop.
     pie_net::sync_with_play(world, true);
     let state = wait_for(world, "two clients started", |s| s["alive"] == 2);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let running = pids(&state);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let _ = &state;
     assert_eq!(world.resource::<PieProcesses>().state(), ProcessState::Running);
     drop(world.remove_resource::<PieProcesses>());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     for pid in running {
         assert!(pid_dead(pid), "pid {pid} outlived the editor's session");
     }

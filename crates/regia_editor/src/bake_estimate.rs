@@ -27,7 +27,7 @@ use regia_scene::components::LightmapSurface;
 use regia_scene::prelude::GiMobility;
 use serde_json::{Value, json};
 
-use crate::bake_panel::BakeVolume;
+use crate::bake_panel::{BakeVolume, MAX_SPACING};
 use crate::editor_prefs::EditorPreferences;
 use crate::viewport_agent::Handler;
 
@@ -131,7 +131,7 @@ impl BakeEstimate {
                 self.fitting_setting()
             ),
             EstimateKind::Gi => format!(
-                "The GI volume is estimated at {} MiB, above the {} MiB budget. Raise the probe spacing to {} m, shrink the volume, or raise the budget ({PREF_GI_BUDGET_MB}).{largest}",
+                "The GI volume is estimated at {} MiB, above the {} MiB budget. Raise the probe spacing to {} m in every finer box, shrink the boxes, or raise the budget ({PREF_GI_BUDGET_MB}).{largest}",
                 mib(self.bytes),
                 mib(self.budget_bytes),
                 self.fitting_setting()
@@ -250,6 +250,11 @@ fn fitting_setting(
             // Rounded up to 5 cm; each step adds at least 5 cm.
             let step = |s: f64| ((s * 20.0).ceil() / 20.0) as f32;
             let mut spacing = step(f64::from(setting) / ratio.cbrt());
+            // Boxes coarser than the spacing cost the same until it reaches them, so the guess can
+            // be far too fine: grow by half while even that does not fit.
+            while spacing < MAX_SPACING && cost(spacing * 1.5) > budget {
+                spacing = step(f64::from(spacing) * 1.5);
+            }
             for _ in 0..FIT_STEPS {
                 if cost(spacing) <= budget {
                     break;
@@ -375,26 +380,36 @@ fn probes_in(start: f32, len: f32, count: u32, lo: f32, hi: f32) -> u64 {
     }
 }
 
-/// The GI estimate of `volume` over the open level's static meshes.
+/// The GI estimate of `boxes` over the open level's static meshes: the boxes' probes and bytes
+/// together. Its `setting` is the finest spacing, and the fitting spacing is the one that fits when
+/// every finer box is raised to it.
 #[must_use]
-pub fn gi_estimate(world: &World, volume: &BakeVolume) -> BakeEstimate {
+pub fn gi_estimate(world: &World, boxes: &[BakeVolume]) -> BakeEstimate {
     let _span = tracing::debug_span!(target: "regia_editor", "gi_estimate").entered();
     let per_probe = probe_bytes();
     let cost = |spacing: f32| {
-        BakeVolume { spacing, ..*volume }
-            .probe_count()
-            .saturating_mul(per_probe)
-            .saturating_add(RUNTIME_BRICK_BYTES)
+        boxes.iter().fold(0u64, |sum, b| {
+            let spacing = b.spacing.max(spacing);
+            let probes = BakeVolume { spacing, ..*b }.probe_count();
+            sum.saturating_add(probes.saturating_mul(per_probe))
+                .saturating_add(RUNTIME_BRICK_BYTES)
+        })
     };
-    let probes = volume.probe_count();
-    let bytes = cost(volume.spacing);
-    let counts = volume.counts();
-    let start: [f32; 3] = std::array::from_fn(|a| volume.center[a] - volume.size[a] * 0.5);
+    let finest = boxes.iter().map(|b| b.spacing).reduce(f32::min).unwrap_or(0.0);
+    let grids: Vec<([f32; 3], [f32; 3], [u32; 3])> = boxes
+        .iter()
+        .map(|b| {
+            let (min, max) = (b.min(), b.max());
+            (min, std::array::from_fn(|a| max[a] - min[a]), b.counts())
+        })
+        .collect();
     let objects = static_meshes(world, false)
         .into_iter()
         .map(|(entity, min, max, _)| {
-            let count = (0..3).fold(1u64, |n, a| {
-                n.saturating_mul(probes_in(start[a], volume.size[a], counts[a], min[a], max[a]))
+            let count = grids.iter().fold(0u64, |sum, (start, len, counts)| {
+                sum.saturating_add((0..3).fold(1u64, |n, a| {
+                    n.saturating_mul(probes_in(start[a], len[a], counts[a], min[a], max[a]))
+                }))
             });
             ObjectEstimate {
                 entity,
@@ -408,42 +423,41 @@ pub fn gi_estimate(world: &World, volume: &BakeVolume) -> BakeEstimate {
         world,
         EstimateKind::Gi,
         objects,
-        probes,
-        bytes,
-        volume.spacing,
+        crate::bake_panel::boxes::total_probes(boxes),
+        cost(finest),
+        finest,
         cost,
     )
 }
 
-/// The Bake panel's last GI estimate and what it was computed for: the undo revision, the volume
-/// and the budget.
+/// What a GI estimate depends on: the undo revision, the boxes' corners and spacings as bits, and
+/// the budget.
+type GiEstimateKey = (u64, Vec<[u32; 7]>, i64);
+
+/// The Bake panel's last GI estimate and what it was computed for.
 #[derive(Resource, Default)]
 struct GiEstimateCache {
-    key: Option<(u64, [u32; 7], i64)>,
+    key: Option<GiEstimateKey>,
     estimate: Option<BakeEstimate>,
 }
 
-/// [`gi_estimate`], computed again only when an edit, the volume or the budget changed since the
+/// [`gi_estimate`], computed again only when an edit, a box or the budget changed since the
 /// last call, so the panel does not walk the level every frame.
 #[must_use]
-pub fn cached_gi_estimate(world: &mut World, volume: &BakeVolume) -> BakeEstimate {
+pub fn cached_gi_estimate(world: &mut World, boxes: &[BakeVolume]) -> BakeEstimate {
     let revision = world
         .get_resource::<crate::command::UndoStack>()
         .map_or(0, crate::command::UndoStack::revision);
     let budget = world
         .get_resource::<EditorPreferences>()
         .map_or(0, |prefs| prefs.int(PREF_GI_BUDGET_MB));
-    let v = volume;
-    let bits = [
-        v.center[0],
-        v.center[1],
-        v.center[2],
-        v.size[0],
-        v.size[1],
-        v.size[2],
-        v.spacing,
-    ]
-    .map(f32::to_bits);
+    let bits = boxes
+        .iter()
+        .map(|b| {
+            let (min, max) = (b.min(), b.max());
+            [min[0], min[1], min[2], max[0], max[1], max[2], b.spacing].map(f32::to_bits)
+        })
+        .collect();
     let key = Some((revision, bits, budget));
     if let Some(cache) = world.get_resource::<GiEstimateCache>()
         && cache.key == key
@@ -451,7 +465,7 @@ pub fn cached_gi_estimate(world: &mut World, volume: &BakeVolume) -> BakeEstimat
     {
         return estimate.clone();
     }
-    let estimate = gi_estimate(world, volume);
+    let estimate = gi_estimate(world, boxes);
     world.insert_resource(GiEstimateCache {
         key,
         estimate: Some(estimate.clone()),
@@ -490,9 +504,14 @@ pub fn draw_estimate(ui: &mut egui::Ui, estimate: &BakeEstimate) {
         .default_open(over)
         .show(ui, |ui| {
             if over {
+                let kib_status_color_1 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ui.visuals().error_fg_color);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ui.visuals().error_fg_color),
-                    tr!("ed-bake-estimate-over-budget", "Over budget: Bake is refused."),
+                    kib_status_color_1,
+                    crate::controls::status_line(
+                        crate::theme::Tone::Error,
+                        tr!("ed-bake-estimate-over-budget", "Over budget: Bake is refused."),
+                    ),
                 );
                 if let Some(advice) = estimate.advice() {
                     ui.label(advice);
@@ -577,14 +596,13 @@ fn bake_estimate_method(world: &mut World, params: &Value) -> Result<Value, RpcE
             lightmap_estimate(world, density.unwrap_or(fields.density), fields.encoding).to_json();
     }
     if kind != Some(EstimateKind::Lightmap) {
-        let mut volume = world
-            .get_resource::<crate::bake_panel::BakePanelState>()
-            .map(|state| state.volume)
-            .unwrap_or_default();
+        let mut boxes = crate::bake_panel::boxes::level_boxes(world);
         if let Some(spacing) = spacing {
-            volume.spacing = spacing;
+            for volume in &mut boxes {
+                volume.spacing = spacing;
+            }
         }
-        out["gi"] = gi_estimate(world, &volume).to_json();
+        out["gi"] = gi_estimate(world, &boxes).to_json();
     }
     Ok(out)
 }
@@ -596,7 +614,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.bake_estimate",
             tool: "bake_estimate",
-            description: "Estimated texels, probes and memory of a lightmap or GI bake of the open level, per static mesh, before baking (ADR-13247). The lightmap estimate is at the Lightmaps panel's density and encoding (or density); the GI estimate at the Bake panel's volume (or spacing). Each part has bytes, budget_bytes (the bake.lightmap_budget_mb or bake.gi_budget_mb preference), over_budget, advice (null when it fits) and objects largest first. editor.lightmap_bake and editor.bake_start refuse a bake over budget (lightmap_over_budget, bake_over_budget). Refusal: bake_estimate_bad_params.",
+            description: "Estimated texels, probes and memory of a lightmap or GI bake of the open level, per static mesh, before baking (ADR-13247). The lightmap estimate is at the Lightmaps panel's density and encoding (or density); the GI estimate covers every box of the Bake panel (at spacing, when given); its spacing is the finest box's, and fitting_spacing fits when every finer box is raised to it. Each part has bytes, budget_bytes (the bake.lightmap_budget_mb or bake.gi_budget_mb preference), over_budget, advice (null when it fits) and objects largest first. editor.lightmap_bake and editor.bake_start refuse a bake over budget (lightmap_over_budget, bake_over_budget). Refusal: bake_estimate_bad_params.",
             params: &[
                 ParamSchema {
                     name: "kind",
@@ -614,7 +632,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "spacing",
                     kind: "number",
                     required: false,
-                    description: "GI probe spacing, metres, in place of the panel's.",
+                    description: "GI probe spacing of every box, metres, in place of the panel's.",
                 },
             ],
             result: "{ lightmap?: { texels, bytes, budget_bytes, over_budget, advice, density, fitting_density, object_count, truncated, objects: [{ entity, name, texels, bytes }] }, gi?: { probes, bytes, budget_bytes, over_budget, advice, spacing, fitting_spacing, object_count, truncated, objects: [{ entity, name, probes, bytes }] } }",
@@ -756,6 +774,7 @@ mod tests {
             center: [0.0, 0.0, 0.0],
             size: [10.0, 10.0, 10.0],
             spacing: 1.0,
+            ..BakeVolume::default()
         };
         // A static mesh asset inside: its bounds hold probes 0..=2 on x (-5, -4, -3) and 5..=5 on y, z.
         let entity = world
@@ -772,7 +791,7 @@ mod tests {
                 ),
             ))
             .id();
-        let estimate = gi_estimate(&world, &volume);
+        let estimate = gi_estimate(&world, &[volume]);
         assert_eq!(estimate.count, 11 * 11 * 11);
         assert_eq!(probe_bytes(), 8 + 5 * 16 + 16 * 4);
         assert_eq!(estimate.bytes, 11 * 11 * 11 * probe_bytes() + RUNTIME_BRICK_BYTES);
@@ -792,12 +811,12 @@ mod tests {
             size: [40.0, 40.0, 40.0],
             ..volume
         };
-        let estimate = gi_estimate(&world, &big);
+        let estimate = gi_estimate(&world, &[big]);
         assert!(estimate.over_budget(), "{} bytes", estimate.bytes);
         let spacing = estimate.fitting_setting();
         assert!(spacing > 1.0, "{spacing}");
         let fits = BakeVolume { spacing, ..big };
-        assert!(!gi_estimate(&world, &fits).over_budget(), "{spacing}");
+        assert!(!gi_estimate(&world, &[fits]).over_budget(), "{spacing}");
         assert!(
             estimate
                 .advice()
@@ -812,11 +831,12 @@ mod tests {
         let mut world = World::new();
         set_budget(&mut world, PREF_GI_BUDGET_MB, 1);
         let mut state = crate::bake_panel::BakePanelState {
-            volume: BakeVolume {
+            volumes: vec![BakeVolume {
                 center: [0.0, 0.0, 0.0],
                 size: [20.0, 20.0, 20.0],
                 spacing: 1.0,
-            },
+                ..BakeVolume::default()
+            }],
             ..Default::default()
         };
         // 21³ probes at 152 bytes: about 1.3 MiB.
@@ -839,10 +859,10 @@ mod tests {
             assert_ne!(err.code, "bake_over_budget", "{}", err.message);
         }
         // The panel's cache recomputes when the budget changes.
-        let cached = cached_gi_estimate(&mut world, &state.volume);
+        let cached = cached_gi_estimate(&mut world, &state.volumes);
         assert!(!cached.over_budget());
         set_budget(&mut world, PREF_GI_BUDGET_MB, 1);
-        assert!(cached_gi_estimate(&mut world, &state.volume).over_budget());
+        assert!(cached_gi_estimate(&mut world, &state.volumes).over_budget());
     }
 
     #[test]

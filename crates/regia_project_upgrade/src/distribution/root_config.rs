@@ -186,7 +186,7 @@ fn remap_sections(home: &Path) -> Result<(String, TargetTables), String> {
 #[must_use]
 pub fn plan_cargo_config(project: &Path, home: Option<&Path>) -> ConfigPlan {
     let legacy = project.join(LEGACY_CARGO_CONFIG).is_file();
-    match std::fs::read(project.join(CARGO_CONFIG)) {
+    match regia_core::regular_file::read(project.join(CARGO_CONFIG)) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => plan_config_text(Some(&text), legacy, home),
             Err(_) => manual_plan(format!(

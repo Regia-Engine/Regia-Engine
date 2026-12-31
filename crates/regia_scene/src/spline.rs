@@ -1098,8 +1098,17 @@ impl SplineCurve {
     }
 
     /// The sample at a distance along the curve, clamped to `[0, length]`.
+    ///
+    /// A distance at or past [`SplineCurve::length`] is the end of the curve. That `f32` length can
+    /// round below the `f64` one, and widening it back would land a few micrometers before the last
+    /// control point instead of on it.
     pub fn at_distance(&self, d: f32) -> SplineSample {
-        self.at_distance_f64(f64::from(d))
+        let d = if d >= self.length() {
+            self.length
+        } else {
+            f64::from(d)
+        };
+        self.at_distance_f64(d)
     }
 
     /// [`SplineCurve::at_distance`] with an `f64` distance.
@@ -1433,6 +1442,13 @@ mod closest_rows {
     use std::cell::Cell;
 
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static ROWS: Cell<usize> = const { Cell::new(0) };
     }
 

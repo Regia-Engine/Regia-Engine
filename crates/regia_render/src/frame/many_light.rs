@@ -221,6 +221,7 @@ impl ManyLightState {
     /// Decides whether this frame samples and sizes the per-size buffers. Returns the buffer
     /// the view group binds at 37 and its key bits (0 = the stand-in, 1 + parity otherwise);
     /// `None` binds the stand-in.
+    #[tracing::instrument(skip_all)]
     pub(super) fn begin(
         &mut self,
         d: &TrackedDevice,

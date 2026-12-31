@@ -80,10 +80,14 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_set(SET)
+    }
+
+    fn with_set(set: &str) -> Self {
         let device = RenderDevice::headless().unwrap_or_else(|err| panic!("no GPU: {err}"));
         let map = map();
         let layers = layers();
-        let set = ScatterSet::from_ron(SET, Some(&layers)).expect("scatter set");
+        let set = ScatterSet::from_ron(set, Some(&layers)).expect("scatter set");
         let mut density = DensityMaps::new();
         let mut values = Vec::new();
         for _ in 0..64 {
@@ -428,19 +432,25 @@ fn bounded_rock_shadows_match_full_shadows() {
     let (bounded, _) = rig.frame(true, false);
     write_evidence("shadows_full.png", &full);
     write_evidence("shadows_bounded.png", &bounded);
-    let changed = (0..(W * H) as usize)
-        .filter(|&i| (luma(&full[i * 4..i * 4 + 4]) - luma(&bounded[i * 4..i * 4 + 4])).abs() > 6.0)
-        .count();
+    let changed = |a: &[u8], b: &[u8]| {
+        (0..(W * H) as usize)
+            .filter(|&i| (luma(&a[i * 4..i * 4 + 4]) - luma(&b[i * 4..i * 4 + 4])).abs() > 6.0)
+            .count()
+    };
+    let allowed = (W * H) as usize * 3 / 1000;
+    let lost = changed(&full, &bounded);
     assert!(
-        changed * 1000 <= (W * H) as usize * 3,
-        "{changed} pixels differ between bounded and full rock shadows"
+        lost <= allowed,
+        "{lost} pixels differ between bounded and full rock shadows"
     );
-    // And the rocks do cast: with shadows off for every class the frame changes.
-    let mut off = Rig::new();
-    off.field.set_full_shadows(false);
-    let (_, _) = off.frame(true, false);
-    let (with_shadows, _) = off.frame(true, false);
-    assert_eq!(with_shadows.len(), bounded.len());
+    // The rocks do cast in this view: without their shadows the frame changes by far more than
+    // the comparison above lets through.
+    let mut off = Rig::with_set(&SET.replace("contact_ao: 0.6,", "contact_ao: 0.6, cast_shadows: false,"));
+    off.frame(true, false);
+    let (without, _) = off.frame(true, false);
+    write_evidence("shadows_off.png", &without);
+    let cast = changed(&bounded, &without);
+    assert!(cast > allowed * 4, "only {cast} pixels hold a rock shadow");
 }
 
 /// Sun shadow pages that mesh casters dirtied last frame, per cascade (cascades redrawn whole

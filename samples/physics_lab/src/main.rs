@@ -8,6 +8,17 @@ fn main() -> ExitCode {
         Ok(report) => {
             println!("{report}");
             println!("traversal course: {:?}", physics_lab::course::run_course());
+            println!(
+                "mechanisms: {:?}",
+                physics_lab::mechanisms::run_mechanisms(&physics_lab::mechanisms::MechanismsConfig::default())
+            );
+            match physics_lab::crew::run_crew(&physics_lab::crew::CrewConfig::default()) {
+                Ok(crew) => println!("crew clothing: {crew:#?}"),
+                Err(e) => {
+                    eprintln!("physics_lab: crew clothing: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

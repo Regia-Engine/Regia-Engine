@@ -19,7 +19,7 @@ panel and the methods share one state.
 | `editor.vehicle_tuning_run { script, seconds, label?, track?, tow? }` | The car's run (**Run accel** / **Run skidpad**). `track` picks the proving ground (the **track** picker); `tow: true` hitches the open trailer behind the car (**tow the open trailer**). Both are kept for later runs. |
 | `editor.vehicle_tuning_fly { speed?, altitude?, seconds?, label? }` | **Fly**: trims the open aircraft for level flight at `speed` m/s (default 50) and `altitude` m (default 1000), flies that trim for `seconds` (default 10, at most 120) of fixed 60 Hz steps and records the flight. |
 | `editor.vehicle_tuning_state` | Adds `track`, `tow`, `trailer` and `aircraft` (each `{ path, open, name, dirty, config, validation, undo_depth, redo_depth, error, notice, comments_kept, apply_pending, last_apply }`) and `flights`; then `bike` (the same shape, including `apply_pending` and `last_apply`) and `hoverhull` (the document shape) and `rides: { bike, hoverhull }` (each a ride, or `null` before the first). |
-| `editor.vehicle_tuning_ride { asset, steps?, steer?, speed?, drive?, throttle?, strafe?, respawn? }` | **Ride 1 s** / **Respawn** of the bike or hover-hull section: rides the open `asset` (`bike` or `hoverhull`) on the proving ground for `steps` fixed steps (default 60, 1 to 7200) with the input held. Answers the ride: `{ asset, steps, spawned, total_steps, config, state, digest? , recoveries? }`. |
+| `editor.vehicle_tuning_ride { asset, steps?, steer?, speed?, drive?, throttle?, strafe?, respawn?, track? }` | **Ride 1 s** / **Respawn** of the bike or hover-hull section: rides the open `asset` (`bike` or `hoverhull`) on the proving ground for `steps` fixed steps (default 60, 1 to 7200) with the input held. `track` (`flat`, `ramp`, `slope` or `bump_strip`) is the hover ride's proving feature; omitted keeps the current ride's track (flat when nothing is riding). A bike stays on the plane. An unknown name is `vehicle_tuning_bad_track` and changes nothing. Answers the ride: `{ asset, steps, spawned, total_steps, config, state, digest? , recoveries? , track? }`. |
 
 ### Fields
 
@@ -66,7 +66,9 @@ that speed. Flights are fixed steps with no clock: the same configuration gives 
 **Apply** (`editor.vehicle_tuning_apply { asset, entity? }`) sends the open trailer to a play `Trailer`
 through `Trailer::set_config` and the open aircraft to a play `Aircraft` through `Aircraft::set_config`.
 Pose and velocity stay. A coupled trailer keeps its joint, and the stand collider is rebuilt only when
-`stand` changes. A bike has no body: Apply checks the open document and records it. The proving-ground
+`stand` changes. A bike has no body: Apply checks the open document and records it. A hover hull's **Apply**
+(`asset: "hoverhull"`) writes `params`, and `limits` and `flight` when the file names them, into a
+running hull. The proving-ground
 ride already steps that document, so the ride and Apply are the same bytes. Apply needs a play session
 (`vehicle_tuning_not_playing` otherwise). `entity` names the play trailer or aircraft when several exist
 (`vehicle_tuning_no_target` when none match, or when more than one exists and `entity` is omitted). The
@@ -84,10 +86,13 @@ file saves as `BikeAsset::to_ron` / `HoverHullAsset::to_ron` writes it. A refuse
 
 `editor.vehicle_tuning_ride` is the proving ground for both. The first ride (or one with `respawn: true`)
 spawns the open asset at rest: the bike upright with both wheel rays at 0.3 m (in contact) on the flat
-ground, the hull at its `ride_height` over a flat floor at height 0. Each later ride carries on from where the
-last stopped and steps the document as it is at that step, so a `vehicle_tuning_set`, an undo or a redo
-since the last ride reaches the riding bike or hover craft at its next step, without a respawn. Steps are
-fixed (1/60 s) and there is no clock: the same configuration, inputs and step counts give the same state.
+plane, the hull at its `ride_height` over the selected proving track (flat when none is chosen) with the
+lane cursor at 0. Each later ride carries on from where the last stopped and steps the document as it is
+at that step, so a `vehicle_tuning_set`, an undo or a redo since the last ride reaches the riding bike or
+hover craft at its next step, without a respawn. A respawn keeps the hover ride's track (the argument,
+or the previous track when `track` is omitted) and returns the lane cursor to 0. A continue that names
+`track` switches the feature without resetting the cursor. Steps are fixed (1/60 s) and there is no
+clock: the same configuration, inputs, track and step counts give the same state.
 
 - Bike: `regia_physics::vehicle_bike::bike_step` at `FIXED_STEP_S` with `steer` (radians, default 0),
   `speed` (m/s, default 8) and `drive` (default 1) held. `state` is `{ lean, steer, speed, drive,
@@ -96,9 +101,16 @@ fixed (1/60 s) and there is no clock: the same configuration, inputs and step co
   and a refused first ride spawns nothing.
 - Hover hull: `regia_detsim::hover::step_with` at `tick_dt()` on Earth (`WorldPhysics::EARTH`) with the
   sanitized hull, the file's `limits` (or `HoverLimits::DEFAULT`) and its `flight` mode (or the default),
-  and `[throttle, strafe, steer]` held (each -1 to 1, default 0). `state` is `{ velocity, yaw, yaw_rate,
-  altitude, airborne, roll, pitch }`; `recoveries` counts ticks the step had to reset a poisoned state (0 for
-  a valid hull).
+  and `[throttle, strafe, steer]` held (each -1 to 1, default 0). The floor is the analytic top of the
+  named proving feature at x = 0, sampled along a lane cursor that starts at 0 and decreases by the
+  forward speed each tick (the hull faces +Z; the features lie toward −Z from `TRACK_START_Z`). Flat is
+  height 0, so a flat ride matches a ride that never names a track. `state` is `{ velocity, yaw, yaw_rate,
+  altitude, airborne, roll, pitch }`; the ride also names `track`. `recoveries` counts ticks the step had
+  to reset a poisoned state (0 for a valid hull).
+- Feel (`editor.vehicle_tuning_run { asset: "hoverhull", script: "feel" }`) measures with
+  `regia_detsim::handling::measure_hull`: sanitized `params`, the file's limits or `HoverLimits::DEFAULT`,
+  and the file's flight mode or air time, on Earth gravity. The pinned side stays on `handling::measure`
+  (default limits and air-time flight). `handling::measure` and `handling::fly` are unchanged.
 
 ## Check your work
 
@@ -123,7 +135,9 @@ editor.vehicle_tuning_ride { "asset": "bike", "steps": 60, "steer": 0.15, "speed
 → { "spawned": false, "total_steps": 120, "config": { "lean_response": 9.0, … }, … }
 editor.vehicle_tuning_open { "path": "assets/scout.hoverhull.ron", "create": true }
 editor.vehicle_tuning_ride { "asset": "hoverhull", "steps": 120, "throttle": 1.0 }
-→ { "state": { "velocity": [0.0, …, …], "altitude": …, … }, "recoveries": 0, … }
+→ { "state": { "velocity": [0.0, …, …], "altitude": …, … }, "recoveries": 0, "track": "flat", … }
+editor.vehicle_tuning_ride { "asset": "hoverhull", "steps": 180, "throttle": 1.0, "respawn": true, "track": "slope" }
+→ { "spawned": true, "track": "slope", "state": { "velocity": […], "altitude": … }, … }
 ```
 
 ## Error codes
@@ -136,7 +150,7 @@ These add to the [Vehicle Tuning panel's codes](vehicles.md#error-codes):
 | `vehicle_tuning_bad_path` | Also: the path does not end in the document's ending (`.trailer.ron`, `.aircraft.ron`, `.bike.ron`, `.hoverhull.ron`), or an open names none of the five. |
 | `vehicle_tuning_bad_steps` | A ride's `steps` is not 1 to 7200. |
 | `vehicle_tuning_bad_value` | Also: a ride's `steer`, `speed`, `drive`, `throttle` or `strafe` is not finite. |
-| `vehicle_tuning_bad_track` | `track` is not `flat`, `ramp`, `slope` or `bump_strip`. |
+| `vehicle_tuning_bad_track` | `track` is not `flat`, `ramp`, `slope` or `bump_strip`. The ride is left as it was. |
 | `vehicle_tuning_no_trailer` | `tow` is on and no `.trailer.ron` is open. |
 | `vehicle_tuning_bad_seconds` | Also: a flight's `seconds` is not above 0 and at most 120. |
 | `vehicle_tuning_nothing_open` | Also: the `asset` document is not open (a flight with no aircraft open). |
@@ -150,6 +164,6 @@ These add to the [Vehicle Tuning panel's codes](vehicles.md#error-codes):
 
 ## Not covered
 
-- The proving ground's ground is flat: no bike or hover track picker. A bike **Apply** records the open
-  document; it does not spawn a bike in the play world. A hover hull's **Apply** is the hull section's
-  (`asset: "hoverhull"`), including `limits` and `flight` when the file names them.
+- A bike ride stays on the flat plane: `bike_step` has no floor height, so a track name does not change
+  its step. A bad name is still `vehicle_tuning_bad_track` and changes nothing. A bike **Apply** records
+  the open document; it does not spawn a bike in the play world.

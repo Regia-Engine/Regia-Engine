@@ -195,6 +195,12 @@ The stages:
   remains.
 - **Spawn budget.** At most `spawns_per_send` (default 24) spawn records per connection per send tick, highest priority first, so a client
   joining a busy area fills in over a few ticks instead of in one burst.
+  As built (ADR-16196, protocol 5): a spawn or repeat record in a state frame may reference the frame's latest spawn
+  record written in full (spawn-kind code 3): it takes that record's spawn kind, parent, ownership and transform mode,
+  sends its transform as a delta of the template's, and its entries as one bit when they equal the template's. The
+  template never outlives its frame; the server writes references only to protocol 5 clients, only when the host offers
+  them (on by default, ADR-16214; `ServerReplication::set_offer_spawn_templates(false)` before clients join keeps full
+  records), and only when shorter.
 - **Assembly order** of one connection's packets in a send tick:
   1. Transport control and acknowledgments; input acknowledgment for spec 73 (latest input tick processed, server tick).
   2. Despawns and out-of-scope notices (small; they free client memory).
@@ -466,3 +472,66 @@ entropy` records per-frame encode/decode cost.
 5. **Negotiation.** Protocol 2/3 × server off/range decide the per-connection mode on the first `ACK` (unit test);
    v3↔v3 replicates correctly under the conditioner (integration test).
 6. **Harness.** The table above; at least two workloads must show a saving.
+
+## 19. Bytes sent beside a game-owned replication, and relevance for a point (ADR-16219)
+
+`regia_net::external_replication` (the replication for a game that owns its simulation) budgets each client's state
+packets as § 7 does. A game that sends its own messages to a client beside it (spawn events for projectiles, chat, a
+reliable message in its own frame) uses two methods so those bytes and that relevance follow the same rules:
+
+- **`ExternalReplication::charge_bytes(peer, bytes)`** takes the bytes from the client's budget carry. The next sends
+  have that much less room, so the budget defers more entity records. It never culls: a relevant entity stays held
+  and its priority keeps growing until it is sent (§ 6). A debt is repaid at the client's per-send budget. While the
+  budget is below a packet header the send is skipped and counted in `budget_skips`. The debt is clamped at
+  `MAX_CHARGE_DEBT_SENDS` (4) sends of budget. The bytes past the clamp are counted in `charge_clamped_bytes` and not
+  taken, so one huge message cannot silence a client for seconds. Charging an unknown or removed client is
+  `ExternalError::UnknownClient` and charges nothing. A client added again under the same id starts with no debt.
+  Counters: `charged_bytes`, `charge_clamped_bytes` per client (`net.external_stats`).
+- **`ExternalReplication::relevant_clients(position, class, &mut Vec<PeerId>)`** fills the list, in client id order,
+  with the clients that an entity of `class` at `position` would reach on the next `send_tick`. A world class names
+  every client. A spatial class names a client when one of its viewpoints has the point in its grid query (§ 5.3) and
+  within `spatial_limit(radius, hysteresis, false)`. A point has no history, so it uses the entry radius, the
+  smaller one. An entity already held by a client keeps the larger exit radius. The query reuses the replication's
+  interest grid and allocates nothing when the list has capacity. Unknown class or a non-finite position is an error
+  and leaves the list empty.
+
+Neither method changes the wire format, adds a channel, or touches the deterministic simulation.
+Tests:
+- an unknown or departed client
+- a charge past the whole budget (clamped; exactly `MAX_CHARGE_DEBT_SENDS` empty sends; every entity still arrives)
+- charged bytes coming off the state bytes at the configured rate
+- `relevant_clients` matching the next send over 600 points on cell edges and at the radius
+- the entry radius against a held entity
+- zero allocations over 1000 calls (`tests/relevant_clients_alloc.rs`)
+
+The `encode_trace` example's burst table measures a 300-shot burst with and without charging.
+
+## 20. Several packets per send for a game-owned replication (ADR-16291)
+
+A client enabled with `ExternalReplication::set_multi_datagram(peer, true)` gets more than one packet per send while
+the budget has room: one packet is at most `min(remaining budget, max_packet_bytes)` bytes, a further packet starts
+only while the previous one left records out for budget and at least `MIN_EXTRA_DATAGRAM_BYTES` (128) remain, and a
+send has at most `MAX_DATAGRAMS_PER_SEND` (8) packets. The carry (§ 7, § 19) is the budget minus the send's total.
+
+- **One baseline per packet.** Every packet of a send is its own sequence, deltas against the same acknowledged
+  baseline and carries only ids the send's earlier packets did not (`SnapshotEncoder::encode_sibling` with
+  `SiblingPlan::withhold`). Each such packet is incomplete. A lost packet costs only its own records.
+- **Merged baseline.** The next send's baseline is the acknowledged packet with the records of the other packets of
+  its send that the client applied (and the encoder still holds) applied on top, at most `MAX_MERGED_BASELINES`
+  (16). On the wire: flag bit 2, then `n varint | (seq - merged seq) varint × n` after the baseline varint. A
+  decoder that lacks a named packet returns `BaselineMissing` and keeps its state. Malformed lists (empty, too long,
+  zero distance, sequence 0, the baseline, repeats, on a full packet) are header errors.
+- **Negotiated.** Older decoders refuse flag bit 2 as reserved, so it is off by default and the host enables it per
+  client from its own handshake. A send that fits one packet is byte-identical either way.
+- **Counters.** `multi_sends` (sends of more than one packet) and `merged_baselines` (packets with a merged
+  baseline) per client in `net.external_stats`. `last_bytes` is the send's total and `last_budget` its first
+  packet's budget.
+
+Tests (`external_replication/tests.rs`, `snapshot_delta.rs`):
+- packing to the budget (each packet within `max_packet_bytes`, the send within its budget, a join in under half
+  the sends, every add exactly once on a lossless link)
+- one packet of a send lost (only its records go again)
+- a send that fits one packet unchanged with the capability on
+- 900 ticks on bad-wifi wrapping the baseline rings and the ack window, then convergence
+- codec round trips: disjoint siblings, a merged baseline that leaves nothing to send, full siblings merged, a lost
+  sibling, a missing merged baseline, malformed lists, 300 split sends under 20 % loss

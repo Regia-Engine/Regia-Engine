@@ -59,7 +59,7 @@ Focus moving to a node inside a scroll view scrolls the node into view on both a
 - `ui.scroll_to { entity, index? | reveal? | x?, y? | fraction?, align? }` scrolls a list or any scroll view. `index`
   is a list item (queued, as above). `reveal` is a node id to bring into view. `x` and `y` are absolute offsets in
   physical pixels; `fraction` is the vertical position from 0 (top) to 1 (end). Offsets clamp to the content. Returns
-  `{ entity, offset: [x, y], max: [x, y] }` and applies at once.
+  `{ entity, offset: [x, y], max: [x, y] }` and applies at once. It leaves the list's selection as it is.
 
 Both are mutating (permission `edit_scene`).
 

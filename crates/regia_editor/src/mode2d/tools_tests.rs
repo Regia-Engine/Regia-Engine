@@ -1014,3 +1014,45 @@ fn dragging_an_object_snaps_to_its_neighbor_alt_drags_free_and_one_drag_is_one_e
     assert_eq!(pane.mode().selected_object, None);
     assert!(ground(pane.mode()).iter().all(|&g| g == 0));
 }
+
+/// A pattern another editor (or a pull) put in the sidecar since it was read survives a save and a
+/// delete here: both start from the file as it is now.
+#[test]
+fn saving_and_deleting_patterns_keep_the_ones_added_on_disk() {
+    let dir = project();
+    let open = || {
+        let mut m = Mode2d::default();
+        m.load_map(&dir.join("level.tilemap.ron"), false).expect("loads");
+        m.brush = Brush2d::Tile(3);
+        m.paint_now(&[(0, 0)], false).expect("paints");
+        m.copy_stamp((0, 0), (0, 0)).expect("copies");
+        m
+    };
+    let on_disk = || {
+        let text = std::fs::read_to_string(dir.join("t.tilepatterns.ron")).expect("sidecar");
+        let library = regia_2d::tilepatterns::TilePatternLibrary::from_ron(&text).expect("parses");
+        let mut names: Vec<String> = library.patterns.into_iter().map(|p| p.name).collect();
+        names.sort();
+        names
+    };
+    let (mut here, mut elsewhere) = (open(), open());
+    here.save_pattern("fence", None).expect("saves");
+    elsewhere.save_pattern("gate", None).expect("saves");
+    assert_eq!(on_disk(), ["fence", "gate"]);
+    here.save_pattern("wall", None).expect("saves");
+    assert_eq!(on_disk(), ["fence", "gate", "wall"]);
+    elsewhere.delete_pattern("wall", None).expect("the file has it");
+    here.delete_pattern("fence", None).expect("deletes");
+    assert_eq!(on_disk(), ["gate"]);
+
+    // A sidecar that broke since it was read is reported, not replaced.
+    std::fs::write(dir.join("t.tilepatterns.ron"), "not ron").expect("write");
+    assert!(here.save_pattern("fence", None).is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("t.tilepatterns.ron"))
+            .ok()
+            .as_deref(),
+        Some("not ron")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

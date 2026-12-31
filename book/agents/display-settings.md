@@ -119,5 +119,5 @@ players.list {}
 - `cargo test -p regia_platform --lib window::tests`: the clamp and the refusal codes.
 - `cargo test -p regia_render --lib swapchain::tests::a_vsync_toggle`: the swapchain's effective
   mode and the FIFO fallback.
-- `cargo test -p regia_agent --lib framework::tests::settings_get_reports` and
+- `cargo test -p regia_agent_play --lib framework::tests::settings_get_reports` and
   `players_list_reports`.

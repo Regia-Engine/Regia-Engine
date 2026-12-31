@@ -12,7 +12,7 @@
 
 use regia_ecs::prelude::*;
 
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 use crate::prefab_edit::{PrefabEditMode, enter_prefab_edit_with_text, in_prefab_mode, is_dirty};
 
 /// The provider kind.
@@ -34,6 +34,20 @@ pub(crate) fn prepare(world: &mut World) {
 fn key(world: &World) -> Option<DocKey> {
     let mode = world.get_resource::<PrefabEditMode>()?;
     mode.editing().map(|path| DocKey::new(KIND, Some(path)))
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    key(world)
+        .map(|key| OpenDoc { key, session: None })
+        .into_iter()
+        .collect()
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {

@@ -6,13 +6,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use regia_core::atomic_file::{HostFileOps, ReadOnlyTarget, rename_replace};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::id::AssetId;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MANIFEST_PATH_COMPARES: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MANIFEST_NEGATIVE_HITS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -76,6 +91,10 @@ enum PathCache {
     Found(AssetId),
     Missing,
 }
+
+/// The most misses one index remembers. Past it they are forgotten and start again: a miss costs one
+/// more walk then, while a game that asks for ever new paths would grow the set for good.
+const MAX_REMEMBERED_MISSES: usize = 4096;
 
 struct PathIndex {
     len: usize,
@@ -317,6 +336,9 @@ impl AssetManifest {
         }
         if let Some(index) = lookup.by_entries.get_mut(&ptr) {
             index.last_used = tick;
+            if index.missing.len() >= MAX_REMEMBERED_MISSES {
+                index.missing.clear();
+            }
             index.missing.insert(path.to_string());
         }
         PathCache::Missing
@@ -389,14 +411,18 @@ impl AssetManifest {
     ///
     /// The write goes through a uniquely named sibling file and a rename: a running dev game or
     /// agent reading the manifest while a cook rewrites it sees the old manifest or the new one,
-    /// never a torn one, and a cook killed mid-write leaves the old one in place.
+    /// never a torn one, and a cook killed mid-write leaves the old one in place. While this thread
+    /// stages a cook ([`crate::cook_set`]) the manifest is staged with it.
     pub fn write_to_cache(&self, cache_dir: &Path) -> Result<(), ManifestError> {
         static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let bytes = self.to_postcard()?;
         let path = cache_dir.join("asset_manifest.bin");
+        let path = crate::cook_set::stage(&path)?.unwrap_or(path);
         let n = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = cache_dir.join(format!("asset_manifest.bin.{}-{n}.tmp", std::process::id()));
-        if let Err(error) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let tmp = path.with_file_name(format!("asset_manifest.bin.{}-{n}.tmp", std::process::id()));
+        if let Err(error) = std::fs::write(&tmp, &bytes)
+            .and_then(|()| rename_replace(&HostFileOps, &tmp, &path, ReadOnlyTarget::Refuse))
+        {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
         }
@@ -406,10 +432,10 @@ impl AssetManifest {
     /// Read manifest from a cache directory if present.
     pub fn read_from_cache(cache_dir: &Path) -> Result<Option<Self>, ManifestError> {
         let path = cache_dir.join("asset_manifest.bin");
-        if !path.is_file() {
+        if !crate::cook_set::is_file(&path) {
             return Ok(None);
         }
-        let read = std::fs::read(&path);
+        let read = crate::cook_set::read(&path);
         crate::access_trace::note_manifest(&path, &read);
         let bytes = read?;
         Ok(Some(Self::from_postcard(&bytes)?))
@@ -621,6 +647,32 @@ mod tests {
             lookup.owners.len(),
             4 * MAX_INDEXED_MANIFESTS
         );
+    }
+
+    /// The misses remembered for one live manifest are bounded, and a lookup past the bound still
+    /// answers right.
+    #[test]
+    fn remembered_misses_of_one_manifest_are_bounded() {
+        let _index = index_filling_test();
+        let manifest = AssetManifest {
+            entries: vec![ManifestEntry {
+                path: "assets/a.png".into(),
+                id: AssetId::new_random(),
+                type_path: "t".into(),
+            }],
+        };
+        for i in 0..10_000 {
+            assert_eq!(manifest.id_for_path(&format!("assets/missing{i}.png")), None);
+        }
+        assert_eq!(manifest.id_for_path("assets/a.png"), Some(manifest.entries[0].id));
+        let ptr = manifest.entries.as_ptr() as usize;
+        let remembered = manifest_lookup()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_entries[&ptr]
+            .missing
+            .len();
+        assert!((1..=4096).contains(&remembered), "{remembered} misses remembered");
     }
 
     /// Reaching `MAX_INDEXED_MANIFESTS` evicts the least-recently-used index; it must not clear

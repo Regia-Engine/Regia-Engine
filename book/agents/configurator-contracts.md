@@ -46,8 +46,8 @@ the shipped schema of a Regia interface (to test a draft).
 `package_dir` (optional, with a product package manifest) is a folder relative to the project root under the
 project-relative rule of [request paths](safety.md#request-paths): no `..`, drive, `:`, NUL or device name, and no
 symlink leading out. After the manifest passes, each file it lists must exist with its size and BLAKE3 hash, and no
-`.json` file may hold a cost, price or markup field. A listed file that leaves the folder or is not a regular file
-counts as absent. Those refusals come back in `errors` like the others.
+`.json` file may hold a cost, price or markup field. A listed file that leaves the folder, is not a regular file
+or is over 1 GiB counts as absent. Those refusals come back in `errors` like the others.
 
 ## Read the schemas
 

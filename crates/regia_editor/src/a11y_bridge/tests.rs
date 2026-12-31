@@ -31,6 +31,8 @@ struct Harness {
     rock: Entity,
     dir: std::path::PathBuf,
     frame: u32,
+    /// The editor window's size in points.
+    screen: egui::Vec2,
 }
 
 impl Harness {
@@ -91,6 +93,7 @@ impl Harness {
             rock,
             dir,
             frame: 0,
+            screen: egui::vec2(1600.0, 1000.0),
         }
     }
 
@@ -103,10 +106,7 @@ impl Harness {
     fn frame_with(&mut self, events: Vec<egui::Event>) {
         let mut raw = egui::RawInput {
             events,
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1600.0, 1000.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
             time: Some(f64::from(self.frame) / 60.0),
             focused: true,
             ..Default::default()
@@ -380,6 +380,9 @@ const UNSPOKEN_ALLOWED: &[(&str, &str, &str)] = &[];
 #[test]
 fn a11y_bridge_toolbars_and_outliner_rows_have_spoken_names() {
     let mut h = Harness::new("names");
+    // Wide enough that the viewport pane shows its View controls instead of folding them into
+    // the group's header menu.
+    h.screen.x = 2560.0;
     h.frames(3);
     let tree = h.tree();
     let areas = [

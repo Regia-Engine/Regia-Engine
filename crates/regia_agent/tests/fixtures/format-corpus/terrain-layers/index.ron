@@ -31,5 +31,11 @@
             origin: "registry fixture (version 1) loaded and re-encoded by the loader at version 5",
             exercises: "the current version: what the loader writes today must stay readable",
         ),
+        (
+            version: 6,
+            file: "v6.ron",
+            origin: "v5.ron with aspect: None and curvature: None, the defaults the 5 to 6 migrator writes",
+            exercises: "the current version: optional aspect and curvature, both unset, so a v5 file renders the same",
+        ),
     ],
 )

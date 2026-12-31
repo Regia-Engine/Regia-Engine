@@ -184,7 +184,7 @@ fn project_asset_ids(root: &Path) -> BTreeSet<Guid> {
                 stack.push(entry.path());
             } else if kind.is_file()
                 && name.ends_with(".meta")
-                && let Ok(bytes) = std::fs::read(entry.path())
+                && let Ok(bytes) = regia_agent::confined_fs::read(entry.path())
                 && let Ok(meta) = regia_asset::MetaSidecar::from_ron(&bytes)
             {
                 ids.insert(meta.id.0);
@@ -210,7 +210,7 @@ fn document_text(full: &Path) -> Result<String, String> {
         let scene = regia_scene::level_dir::read_level_as_stored(full).map_err(|e| e.to_string())?;
         return ron::ser::to_string(&scene).map_err(|e| e.to_string());
     }
-    std::fs::read_to_string(full).map_err(|e| format!("cannot read {}: {e}", full.display()))
+    regia_agent::confined_fs::read_to_string(full).map_err(|e| format!("cannot read {}: {e}", full.display()))
 }
 
 /// Every string of the document `text` (see [`walk`]), owned by `document` outside entities.
@@ -663,7 +663,7 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) -> Option<String> {
                 reference = reference
             ));
             let label = ui.label(tr!("ed-missing-refs-filter", "Filter"));
-            let field = ui.text_edit_singleline(&mut dialog.filter).labelled_by(label.id);
+            let field = ui.add(crate::controls::floor_text_line(ui, &mut dialog.filter)).labelled_by(label.id);
             if !dialog.focus_asked {
                 field.request_focus();
                 dialog.focus_asked = true;

@@ -1373,3 +1373,52 @@ fn the_curve_keys_list_edits_the_selected_curve_by_keyboard() {
     assert_eq!(curve_keys_of(&mut world, "falloff").len(), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Save all names each unsaved table, the open ones and the ones another file replaced on their tab.
+/// Saving a replaced one writes that table and leaves the open one alone.
+#[test]
+fn saving_a_table_behind_the_open_one_writes_that_table() {
+    let dir = project("tables-panel-retained-save");
+    let mut world = world_with(&dir);
+    world.insert_resource(crate::command::UndoStack::new());
+    crate::doc_autosave::install(&mut world);
+    let on_disk = |file: &str| std::fs::read_to_string(dir.join("assets/tables").join(file)).expect("read");
+    let ramp_before = on_disk("ramp.curves.csv");
+    for (path, name) in [
+        ("tables/damage.curves.ron", "falloff"),
+        ("tables/ramp.curves.csv", "ramp"),
+    ] {
+        call(&mut world, "editor.tables_panel_open", json!({ "path": path })).expect("open");
+        call(
+            &mut world,
+            "editor.tables_panel_curve_edit",
+            json!({ "op": "set_key", "name": name, "x": 20.0, "y": 0.5 }),
+        )
+        .expect("edit");
+    }
+    let dirty = crate::doc_autosave::dirty_documents(&world);
+    assert_eq!(dirty.len(), 2, "{dirty:?}");
+    let damage = dirty
+        .iter()
+        .find(|key| {
+            key.original
+                .as_ref()
+                .is_some_and(|p| p.ends_with("damage.curves.ron"))
+        })
+        .expect("the replaced table is listed");
+    crate::doc_autosave::save_doc(&mut world, damage).expect("saves");
+    let saved = CurveTable::from_ron_str(&on_disk("damage.curves.ron")).expect("parses");
+    assert_eq!(saved.sample_named("falloff", 20.0), Some(0.5));
+    assert_eq!(
+        on_disk("ramp.curves.csv"),
+        ramp_before,
+        "the open table was not asked for"
+    );
+
+    let dirty = crate::doc_autosave::dirty_documents(&world);
+    assert_eq!(dirty.len(), 1, "the saved table is clean: {dirty:?}");
+    crate::doc_autosave::save_doc(&mut world, &dirty[0]).expect("saves");
+    assert_ne!(on_disk("ramp.curves.csv"), ramp_before);
+    assert!(crate::doc_autosave::dirty_documents(&world).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

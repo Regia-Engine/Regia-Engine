@@ -390,7 +390,9 @@ fn decode_meshopt_views(
             format!("the compressed views decode to {total} bytes, more than {MAX_TOTAL_DECODED_BYTES}"),
         ));
     }
+    // What the views may add to the buffers together, whichever buffers they name.
     let growth_limit = total.saturating_mul(2).saturating_add(1 << 16);
+    let mut grown = 0_u64;
     for (i, block) in &blocks {
         checkpoint()?;
         let i = *i;
@@ -429,7 +431,8 @@ fn decode_meshopt_views(
             .get_mut(view.buffer.value())
             .ok_or_else(|| meshopt_error(i, "the view's buffer does not exist"))?;
         if (target.len() as u64) < end {
-            if end > growth_limit {
+            grown = grown.saturating_add(end - target.len() as u64);
+            if grown > growth_limit {
                 return Err(meshopt_error(
                     i,
                     format!("the view ends at byte {end}, far past the {total} bytes decoded"),
@@ -478,7 +481,9 @@ fn component_to_f32(kind: ComponentType, normalized: bool, bytes: &[u8]) -> f32 
 }
 
 /// `component` and `kind` of an accessor the validation accepted.
-fn accessor_layout(accessor: &gltf::json::Accessor) -> Option<(ComponentType, gltf::json::accessor::Type)> {
+pub(crate) fn accessor_layout(
+    accessor: &gltf::json::Accessor,
+) -> Option<(ComponentType, gltf::json::accessor::Type)> {
     match (&accessor.component_type, &accessor.type_) {
         (Checked::Valid(GenericComponentType(component)), Checked::Valid(kind)) => Some((*component, *kind)),
         _ => None,
@@ -517,7 +522,7 @@ fn elements<'a>(
 }
 
 /// Every component of accessor `index` as floats, sparse edits applied, in element order.
-fn read_floats(json: &Root, buffers: &[Vec<u8>], index: usize) -> Result<Vec<f32>, String> {
+pub(crate) fn read_floats(json: &Root, buffers: &[Vec<u8>], index: usize) -> Result<Vec<f32>, String> {
     let accessor = json
         .accessors
         .get(index)
@@ -816,6 +821,8 @@ const TEXTURE_INFOS: &[&str] = &[
     "/extras/regia_detail/normalTexture",
     "/extras/regia_detail/roughnessTexture",
     "/extras/regia_detail/maskTexture",
+    "/extras/regia_weathering/mask",
+    "/extras/regia_bent_normal",
 ];
 
 fn material_texture_infos(material: &Value) -> impl Iterator<Item = &Value> {

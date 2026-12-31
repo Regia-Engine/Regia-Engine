@@ -279,6 +279,7 @@ fn derives_compile_and_run_in_isolated_rustc_crates() {
 
 #[test]
 fn derives_reject_bad_inputs_with_stable_diagnostic_fragments() {
+    let mut wrong = Vec::new();
     for (name, fragment) in [
         ("script_duplicate", "duplicate `#[script]` attribute"),
         ("script_misplaced", "`#[script]` applies to the struct"),
@@ -291,9 +292,56 @@ fn derives_reject_bad_inputs_with_stable_diagnostic_fragments() {
         ("net_message_duplicate", "duplicate `version`"),
         ("net_message_unsupported", "expected `skip`"),
         ("net_message_bad_number", "`version` is a u32"),
+        ("net_message_field_attr", "`#[net]` applies to the type"),
+        ("net_message_variant_attr", "`#[net]` applies to the type"),
+        (
+            "tunable_struct_bare",
+            "expected attribute arguments in parentheses",
+        ),
+        ("input_action_enum_attr", "`#[action]` applies to a variant"),
+        ("net_message_version_suffix", "`version` must be a u32 literal"),
+        ("tunable_struct_key", "only accepts group and prefix"),
+        ("tunable_bad_scale", "unknown scale"),
+        ("tunable_bad_kind", "does not match f32"),
+        ("tunable_labels_on_f32", "labels belong on a choice dial"),
+        ("tunable_empty_label", "a choice label is empty"),
+        ("tunable_lone_min", "min and max are set together"),
+        ("tunable_bool_step", "do not take step"),
+        ("tunable_bool_scale", "do not take scale"),
+        ("tunable_bool_max", "do not take min or max"),
     ] {
-        compile_fixture(name, Expectation::Failure(fragment)).unwrap_or_else(|err| panic!("{err}"));
+        if let Err(err) = compile_fixture(name, Expectation::Failure(fragment)) {
+            wrong.push(err);
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The compiler points at the wrong attribute, not at the type or the derive.
+#[test]
+fn derive_errors_point_at_the_wrong_attribute() {
+    let mut wrong = Vec::new();
+    for (name, position) in [
+        ("net_message_field_attr", "net_message_field_attr.rs:6:5"),
+        ("net_message_variant_attr", "net_message_variant_attr.rs:6:5"),
+        ("tunable_struct_bare", "tunable_struct_bare.rs:4:3"),
+        ("input_action_enum_attr", "input_action_enum_attr.rs:4:1"),
+        ("net_message_version_suffix", "net_message_version_suffix.rs:4:42"),
+        ("tunable_struct_key", "tunable_struct_key.rs:4:23"),
+        ("tunable_bad_scale", "tunable_bad_scale.rs:6:20"),
+        ("tunable_bad_kind", "tunable_bad_kind.rs:6:19"),
+        ("tunable_labels_on_f32", "tunable_labels_on_f32.rs:6:12"),
+        ("tunable_empty_label", "tunable_empty_label.rs:6:38"),
+        ("tunable_lone_min", "tunable_lone_min.rs:6:25"),
+        ("tunable_bool_step", "tunable_bool_step.rs:6:12"),
+        ("tunable_bool_scale", "tunable_bool_scale.rs:6:12"),
+        ("tunable_bool_max", "tunable_bool_max.rs:6:25"),
+    ] {
+        if let Err(err) = compile_fixture(name, Expectation::Failure(position)) {
+            wrong.push(err);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]

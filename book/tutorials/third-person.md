@@ -469,7 +469,7 @@ fn setup(app: &mut App) {
 
 Saves are written atomically to `user://saves/` with a CRC check; a corrupt or truncated file
 fails to load with an error instead of crashing. `SavePlugin` also autosaves to the `Auto` slot
-when the app is suspended (Android going to the background). Entities marked `Saveable` are saved
+when the app is suspended (Android going to the background) or closed while a level is played. Entities marked `Saveable` are saved
 with all their reflected components; this game only needs the resource. In a larger game, bind
 `Save` and `Load` actions instead of reading keys ([Input](../user-guide/input.md)). The save system is described
 in [Gameplay framework](../user-guide/gameplay.md) and `docs/formats/save-format.md`.

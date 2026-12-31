@@ -232,6 +232,7 @@ fn shadow_trace_gpu_cost_on_this_adapter() {
         index_buffer: None,
         first_index: 0,
         opaque: true,
+        geometries: &[],
     }];
     let instances: Vec<AccelInstance> = transforms
         .iter()

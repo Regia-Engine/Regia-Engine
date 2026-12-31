@@ -1,0 +1,31 @@
+[package]
+name = "regia_style"
+description = "Regia's visual style for applications: design tokens, type scale, line icons and brand fonts, with optional egui controls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Layer 0a (Foundation). ADR-16640: no other workspace crate, with any feature, and no UI library without the
+# `egui` feature; `cargo xtask check-layers` reads both resolved trees.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+ron = { workspace = true }
+tracing = { workspace = true }
+egui = { workspace = true, optional = true }
+# Draws the SVG icons at their size in physical pixels.
+resvg = { workspace = true, optional = true }
+
+[features]
+default = ["icons", "fonts"]
+# The line icons as SVG text and the brand faces as TrueType bytes. `regia_ui` takes neither, so a game build
+# carries no editor icon or brand face.
+icons = []
+fonts = []
+# The egui side: icon textures, buttons, text field, banner, text styles and font table.
+egui = ["dep:egui", "dep:resvg", "icons", "fonts"]

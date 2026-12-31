@@ -31,14 +31,25 @@ impl FrameRenderer {
             if let Some(timer_state) = self.gpu_timer.as_mut() {
                 timer_state.write_end(&mut encoder);
                 // Which node wrote each stamp travels with the slot to its readback (ADR-5386).
-                timer_state.slots[index].nodes = timer_state.log.snapshot(recorded);
-                encoder.resolve_query_set(&timer_state.set, 0..TIMESTAMP_QUERIES, &timer_state.resolve, 0);
+                let staging_cap =
+                    u32::try_from(timer_state.slots[index].staging.size() / 8).unwrap_or(u32::MAX);
+                let used_queries = timer_state
+                    .log
+                    .used_queries()
+                    .min(timer_state.query_capacity)
+                    .min(staging_cap);
+                let slot = &mut timer_state.slots[index];
+                timer_state.log.copy_extra_water(&mut slot.extra_water);
+                slot.extra_water.retain(|run| run.end < used_queries);
+                slot.used_queries = used_queries;
+                slot.nodes = timer_state.log.snapshot_with_extra(recorded, &slot.extra_water);
+                encoder.resolve_query_set(&timer_state.set, 0..used_queries, &timer_state.resolve, 0);
                 encoder.copy_buffer_to_buffer(
                     &timer_state.resolve,
                     0,
                     &timer_state.slots[index].staging,
                     0,
-                    u64::from(TIMESTAMP_QUERIES) * 8,
+                    u64::from(used_queries) * 8,
                 );
             }
             self.pending_timer_slot = Some(index);
@@ -47,7 +58,10 @@ impl FrameRenderer {
             self.belt.pending_is_empty(),
             "a defer after flush was not copied into the frame encoder"
         );
-        self.belt.upload(q);
+        {
+            let _upload = tracing::info_span!("belt_upload").entered();
+            self.belt.upload(q);
+        }
         let submits_before = crate::frame_stats::submits();
         {
             let _submit = tracing::info_span!("submit").entered();

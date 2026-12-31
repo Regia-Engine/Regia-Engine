@@ -23,6 +23,7 @@ use regia_scene::prefab_variant::{
 use regia_scene::prelude::{PrefabLibrary, PrefabOverride, SceneFile};
 use serde_json::{Value, json};
 
+use crate::file_swap::FileSwap;
 use crate::viewport_agent::Handler;
 
 /// The `.meta` kind of a variant file.
@@ -101,7 +102,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VariantEditError> {
 ///
 /// `variant_missing` when the file cannot be read, `bad_variant` when it does not parse.
 pub fn read_variant_file(path: &Path) -> Result<PrefabVariantFile, VariantEditError> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
+    let text = regia_agent::confined_fs::read_to_string(path).map_err(|e| {
         VariantEditError::new("variant_missing", format!("cannot read {}: {e}", path.display()))
     })?;
     PrefabVariantFile::from_ron_str(&text).map_err(|e| VariantEditError::new("bad_variant", e.to_string()))
@@ -133,7 +134,7 @@ pub fn find_prefab_by_id(project_root: &Path, id: Guid) -> Option<PathBuf> {
                 continue;
             }
             let meta = regia_asset::meta_path_for(&path);
-            let Ok(bytes) = std::fs::read(&meta) else {
+            let Ok(bytes) = regia_agent::confined_fs::read(&meta) else {
                 continue;
             };
             if regia_asset::MetaSidecar::from_ron(&bytes).is_ok_and(|meta| meta.id.0 == id) {
@@ -218,7 +219,7 @@ fn register_with_chain(
             ),
         ));
     }
-    let text = std::fs::read_to_string(path)
+    let text = regia_agent::confined_fs::read_to_string(path)
         .map_err(|e| VariantEditError::new("not_a_prefab", format!("cannot read {}: {e}", path.display())))?;
     let file =
         SceneFile::from_ron_str(&text).map_err(|e| VariantEditError::new("not_a_prefab", e.to_string()))?;
@@ -314,42 +315,66 @@ pub fn create_prefab_variant(
     let asset = register_prefab_file(world, variant)?;
     // One undo step (ADR-7614): the undo removes the new file and its `.meta`, a redo writes them
     // back with the same id.
-    let meta = std::fs::read(regia_asset::meta_path_for(variant)).unwrap_or_default();
+    let meta_path = regia_asset::meta_path_for(variant);
+    let meta = regia_agent::confined_fs::read(&meta_path).ok();
     if let Some(mut history) = world.get_resource_mut::<crate::command::UndoStack>() {
         history.push(Box::new(VariantFileCreate {
-            path: variant.to_path_buf(),
-            bytes: text.into_bytes(),
-            meta,
+            file: FileSwap::new(variant, None, Some(text.into_bytes())),
+            meta: FileSwap::new(&meta_path, None, meta),
         }));
     }
     Ok(asset)
 }
 
-/// The undo entry of a created variant file: exact bytes of the file and its `.meta`.
+/// The undo entry of a created variant file: exact bytes of the file and its `.meta`. A step
+/// refuses when either changed on disk since.
 struct VariantFileCreate {
-    path: PathBuf,
-    bytes: Vec<u8>,
-    meta: Vec<u8>,
+    file: FileSwap,
+    meta: FileSwap,
+}
+
+impl VariantFileCreate {
+    fn prepare(&mut self, undo: bool) -> Result<(), crate::command::StepFailure> {
+        self.meta.prepare(undo)?;
+        self.file.prepare(undo).inspect_err(|_| self.meta.cancel())
+    }
+
+    fn step(&mut self, undo: bool) -> Result<(), String> {
+        if undo {
+            // The variant and its `.meta` stay together when someone else locks the variant.
+            crate::atomic_write::guard_remove(self.file.path())?;
+        }
+        self.meta.step(undo)?;
+        self.file.step(undo)
+    }
 }
 
 impl crate::command::EditorCommand for VariantFileCreate {
+    fn prepare_apply(&mut self, _world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.prepare(false)
+    }
+
+    fn prepare_revert(&mut self, _world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.prepare(true)
+    }
+
+    fn unprepare(&mut self) {
+        self.file.cancel();
+        self.meta.cancel();
+    }
+
     fn apply(&mut self, world: &mut World) {
-        let meta = regia_asset::meta_path_for(&self.path);
-        let written = write_atomic(&meta, &self.meta)
-            .and_then(|()| write_atomic(&self.path, &self.bytes))
-            .and_then(|()| register_prefab_file(world, &self.path));
+        let written = self
+            .step(false)
+            .and_then(|()| register_prefab_file(world, self.file.path()).map_err(|e| e.to_string()));
         if let Err(error) = written {
-            tracing::error!(target: "regia_editor", path = %self.path.display(), "redo create variant: {error}");
+            tracing::error!(target: "regia_editor", path = %self.file.path().display(), "redo create variant: {error}");
         }
     }
 
     fn revert(&mut self, _world: &mut World) {
-        for path in [self.path.clone(), regia_asset::meta_path_for(&self.path)] {
-            if let Err(error) = std::fs::remove_file(&path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::error!(target: "regia_editor", path = %path.display(), "undo create variant: {error}");
-            }
+        if let Err(error) = self.step(true) {
+            tracing::error!(target: "regia_editor", path = %self.file.path().display(), "undo create variant: {error}");
         }
     }
 
@@ -364,7 +389,7 @@ impl crate::command::EditorCommand for VariantFileCreate {
     }
 
     fn description(&self) -> String {
-        format!("Create prefab variant {}", self.path.display())
+        format!("Create prefab variant {}", self.file.path().display())
     }
 }
 
@@ -525,7 +550,8 @@ pub fn variant_dialog(ctx: &egui::Context, world: &mut World) {
         });
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-prefab-variant-edit-file-assets", "File assets/"));
-            ui.text_edit_singleline(&mut dialog.path).labelled_by(label.id);
+            ui.add(crate::controls::floor_text_line(ui, &mut dialog.path))
+                .labelled_by(label.id);
         });
         if let Some(error) = &dialog.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -595,7 +621,7 @@ pub fn set_variant_override_via(
             "target and component are required",
         ));
     }
-    let before = std::fs::read(variant).map_err(|e| {
+    let before = regia_agent::confined_fs::read(variant).map_err(|e| {
         VariantEditError::new(
             "variant_missing",
             format!("cannot read {}: {e}", variant.display()),
@@ -635,46 +661,53 @@ pub fn set_variant_override_via(
     if before != text.as_bytes()
         && let Some(mut history) = world.get_resource_mut::<crate::command::UndoStack>()
     {
-        history.push(Box::new(VariantFileEdit {
-            path: variant.to_path_buf(),
-            before,
-            after: text.into_bytes(),
-        }));
+        history.push(Box::new(VariantFileEdit(FileSwap::new(
+            variant,
+            Some(before),
+            Some(text.into_bytes()),
+        ))));
     }
     Ok(updated)
 }
 
-/// Exact file snapshots keep formatting and every independent override intact across history.
-struct VariantFileEdit {
-    path: PathBuf,
-    before: Vec<u8>,
-    after: Vec<u8>,
-}
+/// Exact file snapshots keep formatting and every independent override intact across history. A step
+/// refuses when the file changed on disk since.
+struct VariantFileEdit(FileSwap);
 
 impl VariantFileEdit {
-    fn restore(&self, world: &mut World, bytes: &[u8]) {
+    fn restore(&mut self, world: &mut World, undo: bool) {
         let library = crate::prefab_edit::library_checkpoint(world);
-        let result = write_atomic(&self.path, bytes).and_then(|()| register_prefab_file(world, &self.path));
-        match result {
-            Ok(asset) => {
-                if let Err(error) = respawn_with_dependents(world, asset, &library) {
-                    tracing::error!(target: "regia_editor", path = %self.path.display(),
-                        "variant history: {error}");
-                }
-            }
-            Err(error) => tracing::error!(target: "regia_editor", path = %self.path.display(),
-                "variant history: {error}"),
+        let result = self
+            .0
+            .step(undo)
+            .and_then(|()| register_prefab_file(world, self.0.path()).map_err(|e| e.to_string()))
+            .and_then(|asset| respawn_with_dependents(world, asset, &library));
+        if let Err(error) = result {
+            tracing::error!(target: "regia_editor", path = %self.0.path().display(),
+                "variant history: {error}");
         }
     }
 }
 
 impl crate::command::EditorCommand for VariantFileEdit {
+    fn prepare_apply(&mut self, _world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.0.prepare(false)
+    }
+
+    fn prepare_revert(&mut self, _world: &mut World) -> Result<(), crate::command::StepFailure> {
+        self.0.prepare(true)
+    }
+
+    fn unprepare(&mut self) {
+        self.0.cancel();
+    }
+
     fn apply(&mut self, world: &mut World) {
-        self.restore(world, &self.after);
+        self.restore(world, false);
     }
 
     fn revert(&mut self, world: &mut World) {
-        self.restore(world, &self.before);
+        self.restore(world, true);
     }
 
     fn merge(&mut self, _next: &dyn crate::command::EditorCommand) -> bool {
@@ -682,7 +715,7 @@ impl crate::command::EditorCommand for VariantFileEdit {
     }
 
     fn description(&self) -> String {
-        format!("Edit prefab variant {}", self.path.display())
+        format!("Edit prefab variant {}", self.0.path().display())
     }
 }
 
@@ -787,8 +820,8 @@ fn project_path(world: &World, params: &Value, key: &str) -> Result<PathBuf, Var
             format!("`{key}` must stay inside the project"),
         ));
     }
-    let rel = rel.strip_prefix("assets/").map(str::to_string).unwrap_or(rel);
-    Ok(root.join("assets").join(rel))
+    crate::prefab_create::confined_prefab_path(&root, &rel)
+        .map_err(|e| VariantEditError::new("bad_path", e.message))
 }
 
 fn editor_create_prefab_variant(world: &mut World, params: &Value) -> Result<Value, RpcError> {

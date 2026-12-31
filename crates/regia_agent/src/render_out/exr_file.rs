@@ -6,7 +6,7 @@
 //! given (`f32` or `u32`; no conversion to half floats, so depth and ids keep every bit). The
 //! encoder is deterministic: the same planes give the same file bytes.
 
-use std::path::Path;
+use std::fs::File;
 
 use exr::prelude::{
     AnyChannel, AnyChannels, Encoding, FlatSamples, Image, Layer, LayerAttributes, SmallVec, WritableImage,
@@ -14,19 +14,26 @@ use exr::prelude::{
 
 use super::aov::AovPlanes;
 
-/// Writes `planes` (one per name in `names`, each `width * height` samples, row-major, top row
-/// first) as a single-layer EXR file at `path`.
-///
-/// # Errors
-///
-/// The plane count or a plane's length does not match, or the file could not be written.
-pub fn write_planes(
-    path: &Path,
+/// Writes EXR bytes through the already claimed file handle without reopening its name.
+pub(super) fn write_planes_to(
+    file: &mut File,
     width: u32,
     height: u32,
     names: &[&str],
     planes: &AovPlanes,
 ) -> Result<(), String> {
+    image(width, height, names, planes)?
+        .write()
+        .to_unbuffered(file)
+        .map_err(|e| e.to_string())
+}
+
+fn image(
+    width: u32,
+    height: u32,
+    names: &[&str],
+    planes: &AovPlanes,
+) -> Result<Image<Layer<AnyChannels<FlatSamples>>>, String> {
     let pixels = width as usize * height as usize;
     let mut channels: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
     match planes {
@@ -49,10 +56,7 @@ pub fn write_planes(
         Encoding::SMALL_LOSSLESS,
         AnyChannels::sort(channels),
     );
-    Image::from_layer(layer)
-        .write()
-        .to_file(path)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    Ok(Image::from_layer(layer))
 }
 
 fn check(names: &[&str], lens: impl ExactSizeIterator<Item = usize>, pixels: usize) -> Result<(), String> {
@@ -127,8 +131,30 @@ pub fn resample_rgb(source: &[[f32; 3]], sw: u32, sh: u32, width: u32, height: u
     out
 }
 
+/// Writes `planes` (one per name in `names`, each `width * height` samples, row-major, top row
+/// first) as a single-layer EXR file at `path`.
+///
+/// # Errors
+///
+/// The plane count or a plane's length does not match, or the file could not be written.
+#[cfg(test)]
+pub fn write_planes(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    names: &[&str],
+    planes: &AovPlanes,
+) -> Result<(), String> {
+    image(width, height, names, planes)?
+        .write()
+        .to_file(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use exr::prelude::read_first_flat_layer_from_file;
 

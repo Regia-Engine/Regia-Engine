@@ -42,7 +42,8 @@ pub const SHAFT_SHADOW_BIAS: f32 = 1.0e-3;
 pub struct WaterSunShadow {
     /// The shadow map.
     pub view: wgpu::TextureView,
-    /// World to the map's clip space (column-major).
+    /// The frame's space (the one [`regia_render::LayerCamera`] is in) to the map's clip space
+    /// (column-major).
     pub light_view_proj: [[f32; 4]; 4],
     /// Depth bias (0: [`SHAFT_SHADOW_BIAS`]).
     pub bias: f32,
@@ -136,16 +137,24 @@ struct Target {
     size: [u32; 2],
 }
 
+/// The extra directional lights' caustic tile array (3 layers of `CAUSTIC_TILE_SIZE²`, ADR-15783).
+struct ExtraTiles {
+    array_view: wgpu::TextureView,
+    layer_views: [wgpu::TextureView; regia_render::MAX_EXTRA_DIRECTIONAL],
+}
+
 /// Pipelines, layouts and textures of the caustic passes.
 pub(super) struct CausticsGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     module: wgpu::ShaderModule,
+    /// Whether the device allows read-only storage buffers in the water shader (ADR-10495).
+    fragment_storage: bool,
     /// Group 0 of the compute passes: frame, bodies, depth and the ripple sampler.
     layout_g0: wgpu::BindGroupLayout,
-    /// Group 1 of the shaft pass: the tile.
+    /// Group 1 of the shaft pass: primary tile and extra-light tile array.
     layout_g1_compute: wgpu::BindGroupLayout,
-    /// Group 1 of the water draw: the tile and the shafts.
+    /// Group 1 of the water draw: primary tile, shafts, shaft uniform and extra-light tile array.
     pub(super) layout_g1: wgpu::BindGroupLayout,
     layout_tile: wgpu::BindGroupLayout,
     layout_shaft: wgpu::BindGroupLayout,
@@ -154,14 +163,21 @@ pub(super) struct CausticsGpu {
     shaft_pipeline: Option<wgpu::ComputePipeline>,
     resolve_pipeline: Option<wgpu::ComputePipeline>,
     tile_uniform: wgpu::Buffer,
+    /// Per-slot tile uniforms for extra directional lights so multiple dispatches in one encoder
+    /// do not overwrite one another (ADR-15783).
+    extra_tile_uniforms: [wgpu::Buffer; regia_render::MAX_EXTRA_DIRECTIONAL],
     /// `ShaftParams` (binding 4 of the passes, binding 2 of the draw's group 1).
     shaft_uniform: wgpu::Buffer,
     stand_in: wgpu::TextureView,
+    /// 1 x 1 x 3 zeroed `Rgba16Float` array bound until an extra directional light dispatches a
+    /// caustic tile (ADR-15783).
+    extra_stand_in: wgpu::TextureView,
     /// A 1 x 1 `R32Float` at depth 1 (nothing casts) bound while the host gave no shadow.
     shadow_stand_in: wgpu::TextureView,
     /// The host's sun shadow ([`super::WaterRenderer::set_sun_shadow`]).
     pub(super) sun_shadow: Option<WaterSunShadow>,
     tile: Option<Target>,
+    extra_tiles: Option<ExtraTiles>,
     shaft: Option<Target>,
     /// The two accumulation targets (ping-pong) of the resolve.
     history: Option<[Target; 2]>,
@@ -190,6 +206,19 @@ fn texture_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn texture_array_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
             multisampled: false,
         },
         count: None,
@@ -244,7 +273,12 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
 }
 
 impl CausticsGpu {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, module: wgpu::ShaderModule) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        module: wgpu::ShaderModule,
+        fragment_storage: bool,
+    ) -> Self {
         let cs = wgpu::ShaderStages::COMPUTE;
         let layout = |label: &'static str, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -275,23 +309,38 @@ impl CausticsGpu {
                 },
             ],
         );
-        let layout_g1_compute = layout("water caustics tile (compute)", &[texture_entry(0, cs)]);
+        let layout_g1_compute = layout(
+            "water caustics tile (compute)",
+            &[texture_entry(0, cs), texture_array_entry(3, cs)],
+        );
         let layout_g1 = layout(
             "water caustics tile (draw)",
             &[
                 texture_entry(0, wgpu::ShaderStages::FRAGMENT | cs),
                 texture_entry(1, wgpu::ShaderStages::FRAGMENT),
                 uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
+                texture_array_entry(3, wgpu::ShaderStages::FRAGMENT | cs),
             ],
         );
         let layout_tile = layout(
             "water caustics tile pass",
             &[uniform_entry(0, cs), storage_entry(1), texture_entry(2, cs)],
         );
-        let layout_shaft = layout(
-            "water caustics shaft pass",
-            &[storage_entry(3), uniform_entry(4, cs), unfilterable_entry(5)],
-        );
+        let mut shaft_entries = vec![storage_entry(3), uniform_entry(4, cs), unfilterable_entry(5)];
+        if fragment_storage {
+            shaft_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 16,
+                visibility: cs,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        shaft_entries.push(unfilterable_entry(17));
+        let layout_shaft = layout("water caustics shaft pass", &shaft_entries);
         let layout_resolve = layout(
             "water shaft resolve",
             &[
@@ -306,6 +355,14 @@ impl CausticsGpu {
             size: size_of::<TileUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        });
+        let extra_tile_uniforms = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("water extra caustics tile params"),
+                size: size_of::<TileUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         // Zero: no shadow, the fixed jitter, the eye under the surface (the draw adds nothing).
         let shaft_uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -370,10 +427,43 @@ impl CausticsGpu {
                 depth_or_array_layers: 1,
             },
         );
+        let extra_stand_in = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("water extra caustics stand-in"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: regia_render::MAX_EXTRA_DIRECTIONAL as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            extra_stand_in.as_image_copy(),
+            &[0u8; 8 * regia_render::MAX_EXTRA_DIRECTIONAL],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: regia_render::MAX_EXTRA_DIRECTIONAL as u32,
+            },
+        );
+        let extra_stand_in = extra_stand_in.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         Self {
             device: device.clone(),
             queue: queue.clone(),
             module,
+            fragment_storage,
             layout_g0,
             layout_g1_compute,
             layout_g1,
@@ -384,11 +474,14 @@ impl CausticsGpu {
             shaft_pipeline: None,
             resolve_pipeline: None,
             tile_uniform,
+            extra_tile_uniforms,
             shaft_uniform,
             stand_in: stand_in.create_view(&wgpu::TextureViewDescriptor::default()),
+            extra_stand_in,
             shadow_stand_in: shadow_stand_in.create_view(&wgpu::TextureViewDescriptor::default()),
             sun_shadow: None,
             tile: None,
+            extra_tiles: None,
             shaft: None,
             history: None,
             history_out: None,
@@ -463,6 +556,10 @@ impl CausticsGpu {
             return group.clone();
         }
         let tile = self.tile.as_ref().map_or(&self.stand_in, |t| &t.view);
+        let extra = self
+            .extra_tiles
+            .as_ref()
+            .map_or(&self.extra_stand_in, |t| &t.array_view);
         let shaft = match (self.history_out, &self.history) {
             (Some(i), Some(history)) => &history[i].view,
             _ => self.shaft.as_ref().map_or(&self.stand_in, |t| &t.view),
@@ -482,6 +579,10 @@ impl CausticsGpu {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.shaft_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(extra),
                 },
             ],
         });
@@ -585,13 +686,114 @@ impl CausticsGpu {
         self.stats.tile_passes += 1;
     }
 
+    /// Records the caustic tile pass for extra directional light `slot` into its layer of
+    /// `extra_tiles` (ADR-15783). Allocated lazily so frames with no extra lights allocate nothing.
+    pub(super) fn record_extra_tile(
+        &mut self,
+        slot: usize,
+        encoder: &mut wgpu::CommandEncoder,
+        compute0: &wgpu::BindGroup,
+        ripple: &wgpu::TextureView,
+        params: &TileParams,
+    ) {
+        if slot >= regia_render::MAX_EXTRA_DIRECTIONAL {
+            return;
+        }
+        let _span = tracing::info_span!("water_extra_caustic_tile", slot).entered();
+        if self.extra_tiles.is_none() {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("water extra caustic tiles"),
+                size: wgpu::Extent3d {
+                    width: CAUSTIC_TILE_SIZE,
+                    height: CAUSTIC_TILE_SIZE,
+                    depth_or_array_layers: regia_render::MAX_EXTRA_DIRECTIONAL as u32,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let layer_views = std::array::from_fn(|layer| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            });
+            self.extra_tiles = Some(ExtraTiles {
+                array_view,
+                layer_views,
+            });
+            self.drop_groups();
+        }
+        if self.tile_pipeline.is_none() {
+            self.tile_pipeline = self.compute(
+                "water caustic tile",
+                TILE_ENTRY,
+                &[Some(&self.layout_g0), None, Some(&self.layout_tile)],
+            );
+        }
+        let (Some(extra), Some(pipeline)) = (&self.extra_tiles, &self.tile_pipeline) else {
+            return;
+        };
+        let uniform = TileUniform {
+            sun: [params.to_sun[0], params.to_sun[1], params.to_sun[2], 1.0],
+            scroll: [
+                params.scroll_a[0],
+                params.scroll_a[1],
+                params.scroll_b[0],
+                params.scroll_b[1],
+            ],
+        };
+        self.queue
+            .write_buffer(&self.extra_tile_uniforms[slot], 0, bytemuck::bytes_of(&uniform));
+        let group2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water extra caustic tile bind"),
+            layout: &self.layout_tile,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.extra_tile_uniforms[slot].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&extra.layer_views[slot]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(ripple),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("water extra caustic tile"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, compute0, &[]);
+        pass.set_bind_group(2, &group2, &[]);
+        pass.dispatch_workgroups(CAUSTIC_TILE_SIZE / 8, CAUSTIC_TILE_SIZE / 8, 1);
+        drop(pass);
+        self.stats.tile_size = CAUSTIC_TILE_SIZE;
+        self.stats.tile_passes += 1;
+    }
+
     /// Records the half-resolution shaft pass for `shaft` (and, with accumulation on, its
-    /// resolve). The tile pass of the same frame must already be recorded.
+    /// resolve). The tile pass(es) of the same frame must already be recorded.
     pub(super) fn record_shafts(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         compute0: &wgpu::BindGroup,
         shaft: &ShaftFrame,
+        recv_tiles: &wgpu::Buffer,
+        recv_atlas: &wgpu::TextureView,
     ) {
         let steps = shaft.steps;
         let _span = tracing::info_span!("water_caustic_shafts", steps).entered();
@@ -679,10 +881,14 @@ impl CausticsGpu {
             .write_buffer(&self.shaft_uniform, 0, bytemuck::bytes_of(&uniform));
         self.above_written = shaft.from_above.is_some();
         self.prev_view_proj = Some(shaft.view_proj);
-        let (Some(tile), Some(target), Some(pipeline)) = (&self.tile, &self.shaft, &self.shaft_pipeline)
-        else {
+        let (Some(target), Some(pipeline)) = (&self.shaft, &self.shaft_pipeline) else {
             return;
         };
+        let tile_view = self.tile.as_ref().map_or(&self.stand_in, |t| &t.view);
+        let extra_view = self
+            .extra_tiles
+            .as_ref()
+            .map_or(&self.extra_stand_in, |t| &t.array_view);
         let shadow_view = self
             .sun_shadow
             .as_ref()
@@ -690,28 +896,45 @@ impl CausticsGpu {
         let group1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water shaft tile bind"),
             layout: &self.layout_g1_compute,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&tile.view),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(tile_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(extra_view),
+                },
+            ],
+        });
+        let mut group2_entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&target.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: self.shaft_uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+        ];
+        if self.fragment_storage {
+            group2_entries.push(wgpu::BindGroupEntry {
+                binding: 16,
+                resource: recv_tiles.as_entire_binding(),
+            });
+        }
+        group2_entries.push(wgpu::BindGroupEntry {
+            binding: 17,
+            resource: wgpu::BindingResource::TextureView(recv_atlas),
         });
         let group2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water shaft out bind"),
             layout: &self.layout_shaft,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&target.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.shaft_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(shadow_view),
-                },
-            ],
+            entries: &group2_entries,
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("water caustic shafts"),

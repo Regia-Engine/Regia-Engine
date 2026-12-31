@@ -82,13 +82,17 @@ fn linear_depth(d: f32) -> f32 {
     return n * f / max(f - d * (f - n), 1e-6);
 }
 
-fn view_position(coord: vec2<i32>) -> vec3<f32> {
-    let size = vec2<i32>(i32(params.screen.x), i32(params.screen.y));
-    let c = clamp(coord, vec2<i32>(0), size - vec2<i32>(1));
-    let z = linear_depth(textureLoad(depth_tex, c, 0));
+fn view_position_at(c: vec2<i32>, size: vec2<i32>, d: f32) -> vec3<f32> {
+    let z = linear_depth(d);
     let uv = (vec2<f32>(c) + vec2<f32>(0.5)) / vec2<f32>(size);
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     return vec3<f32>(ndc.x * z / params.proj.x, ndc.y * z / params.proj.y, -z);
+}
+
+fn view_position(coord: vec2<i32>) -> vec3<f32> {
+    let size = vec2<i32>(i32(params.screen.x), i32(params.screen.y));
+    let c = clamp(coord, vec2<i32>(0), size - vec2<i32>(1));
+    return view_position_at(c, size, textureLoad(depth_tex, c, 0));
 }
 
 fn ign(p: vec2<f32>) -> f32 {
@@ -118,15 +122,22 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let pix = clamp(frag_i * i32(scale) + i32(scale) / 2, vec2<i32>(0), size - vec2<i32>(1));
     // At step 2 or 4 the gather is the bounce alone; the upsample adds the colour.
     let half = scale > 1.5;
-    var base = textureLoad(hdr_tex, pix, 0);
-    if (half) {
-        base = vec4<f32>(0.0);
+    var base = vec4<f32>(0.0);
+    if (!half) {
+        base = textureLoad(hdr_tex, pix, 0);
     }
     let depth = textureLoad(depth_tex, pix, 0);
     if (depth >= 1.0 || params.screen.w <= 0.0) {
         return vec4<f32>(max(base.rgb, vec3<f32>(0.0)), base.a);
     }
-    let p = view_position(pix);
+    let p = view_position_at(pix, size, depth);
+    let radius = params.screen.z;
+    let projected_px = radius * params.proj.y * 0.5 * params.screen.y / max(-p.z, 1e-3);
+    // Far receivers: the gather radius is a couple of pixels and only picks up depth
+    // noise on their own surface. Probe GI covers that scale.
+    if (projected_px < 3.0) {
+        return vec4<f32>(max(base.rgb, vec3<f32>(0.0)), base.a);
+    }
     let px0 = view_position(pix - vec2<i32>(1, 0));
     let px1 = view_position(pix + vec2<i32>(1, 0));
     let py0 = view_position(pix - vec2<i32>(0, 1));
@@ -142,38 +153,36 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (dot(n, -p) < 0.0) {
         n = -n;
     }
-    let radius = params.screen.z;
-    let projected_px = radius * params.proj.y * 0.5 * params.screen.y / max(-p.z, 1e-3);
-    // Far receivers: the gather radius is a couple of pixels and only picks up depth
-    // noise on their own surface. Probe GI covers that scale.
-    if (projected_px < 3.0) {
-        return vec4<f32>(max(base.rgb, vec3<f32>(0.0)), base.a);
-    }
     let radius_px = min(projected_px, params.screen.y * 0.08);
+    let inv_radius2 = 1.0 / (radius * radius);
 #ifdef BLUE_NOISE
     let rotation = regia::blue_noise::scalar(blue_noise_table, vec2<u32>(frag.xy), u32(params.noise.x)) * 6.2831853;
 #else
     let rotation = ign(frag.xy + 5.588238 * params.noise.x) * 6.2831853;
 #endif
+    let max_coord = size - vec2<i32>(1);
     var sum = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < SAMPLES; i = i + 1u) {
         let t = (f32(i) + 0.5) / f32(SAMPLES);
         let angle = f32(i) * 2.399963 + rotation;
         let offset = vec2<f32>(cos(angle), sin(angle)) * radius_px * sqrt(t);
-        let sc = pix + vec2<i32>(offset);
-        if (textureLoad(depth_tex, clamp(sc, vec2<i32>(0), vec2<i32>(i32(params.screen.x) - 1, i32(params.screen.y) - 1)), 0) >= 1.0) {
+        let sc = clamp(pix + vec2<i32>(offset), vec2<i32>(0), max_coord);
+        let sd = textureLoad(depth_tex, sc, 0);
+        if (sd >= 1.0) {
             continue;
         }
-        let s = view_position(sc);
+        let s = view_position_at(sc, size, sd);
         let v = s - p;
         let dist2 = dot(v, v);
+        let falloff = 1.0 - dist2 * inv_radius2;
+        if (falloff <= 0.0) {
+            continue;
+        }
         let cos_r = dot(n, v) * inverseSqrt(max(dist2, 1e-6));
         if (cos_r <= 0.05) {
             continue;
         }
-        let falloff = clamp(1.0 - dist2 / (radius * radius), 0.0, 1.0);
-        let size = vec2<i32>(i32(params.screen.x), i32(params.screen.y));
-        let texel = textureLoad(hdr_tex, clamp(sc, vec2<i32>(0), size - vec2<i32>(1)), 0);
+        let texel = textureLoad(hdr_tex, sc, 0);
         // An emitter whose light a fitted area light already carries (`lab_forward.wgsl`
         // `EMITTER_ALPHA`, 8) is not gathered twice.
         if (texel.a > 7.0) {
@@ -201,12 +210,16 @@ fn fs_upsample(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let full_size = vec2<i32>(i32(params.screen.x), i32(params.screen.y));
     let full_c = clamp(full, vec2<i32>(0), full_size - vec2<i32>(1));
     let depth = textureLoad(depth_tex, full_c, 0);
+    let sky_self = depth >= 1.0;
+    if (sky_self) {
+        let base = textureLoad(base_tex, full_c, 0);
+        return vec4<f32>(max(base.rgb, vec3<f32>(0.0)), base.a);
+    }
     let scale = gather_scale();
     let low_f = (vec2<f32>(full_c) + vec2<f32>(0.5)) / scale - vec2<f32>(0.5);
     let low_size = vec2<i32>(max(i32(params.noise.z), 1), max(i32(params.noise.w), 1));
     let base_x = i32(floor(low_f.x));
     let base_y = i32(floor(low_f.y));
-    let sky_self = depth >= 1.0;
     // The relative linear-depth variant (`up.x`): a tap counts while its surface lies within
     // 2 % + 5 cm of this pixel's (the probe lookup's band, `ddgi_screen_irradiance`); none
     // within it takes the tap nearest in depth. exp(−80 |Δd|) on raw standard-Z depth barely

@@ -595,6 +595,7 @@ after its lane. Names are exact.
 | `set_language_errors_are_coded` | `tests/l10n_runtime.rs` (agent) | 8048 | § 12.1 codes |
 | `unkeyed_literals_are_zero` | `tests/l10n_ratchet.rs` | 8048 | § 13.4 |
 | `command_palette_reindexes_on_switch` | `command_palette::tests` | 8048 | § 7.5 |
+| `side_panels_fit_their_minimum_width_in_every_language` | `tests/l10n_runtime.rs` | ADR-16755 | § 8.1 at the narrowest pane: both side panels at the dock's minimum pane width, in every shipped catalog and `en-XA`, leave nothing past the pane's edge and need no sideways scroll bar; offenders are listed by language, panel and state |
 
 ## 15. The build split
 

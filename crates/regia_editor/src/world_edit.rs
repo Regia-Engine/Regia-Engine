@@ -228,7 +228,7 @@ fn cache_file(cache_dir: &Path, id: regia_asset::AssetId) -> PathBuf {
 /// The cooked world index of `level` in `cache_dir`.
 fn read_index(cache_dir: &Path, level: LevelId) -> Result<WorldIndex, WorldEditError> {
     let index_path = cache_file(cache_dir, world_index_id(level));
-    let bytes = std::fs::read(&index_path).map_err(|e| {
+    let bytes = regia_asset::cook_set::read(&index_path).map_err(|e| {
         let code = if e.kind() == std::io::ErrorKind::NotFound {
             "world_not_cooked"
         } else {
@@ -287,7 +287,10 @@ impl OpenWorld {
             .iter()
             .map(|record| {
                 // The map marks a cell whose file is gone; the hash is checked when it loads.
-                let status = match std::fs::metadata(cache_file(cache_dir, record.blob)) {
+                let status = match std::fs::metadata(regia_asset::cook_set::resolve(&cache_file(
+                    cache_dir,
+                    record.blob,
+                ))) {
                     Ok(meta) if meta.is_file() => CellStatus::Ready,
                     Ok(_) => CellStatus::Error("cell_corrupt"),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => CellStatus::Error("cell_missing"),
@@ -342,7 +345,7 @@ fn read_cell(
     cx: &WorkerContext,
 ) -> Result<Option<ReadCell>, WorldEditError> {
     let id = cell_blob_id(level, cell);
-    let bytes = std::fs::read(cache_file(cache_dir, id)).map_err(|e| {
+    let bytes = regia_asset::cook_set::read(&cache_file(cache_dir, id)).map_err(|e| {
         let code = if e.kind() == std::io::ErrorKind::NotFound {
             "cell_missing"
         } else {
@@ -358,7 +361,7 @@ fn read_cell(
             return Ok(None);
         }
         let path = dir.join(entity_rel_path(member.guid));
-        let text = std::fs::read_to_string(&path).map_err(|e| {
+        let text = regia_agent::confined_fs::read_to_string(&path).map_err(|e| {
             WorldEditError::new(
                 "world_entity_file_missing",
                 format!("cell {cell}: entity {}: {}: {e}", member.guid, path.display()),
@@ -1268,7 +1271,7 @@ pub fn unload(
                 }
                 for guid in &change.deleted {
                     let rel = entity_rel_path(*guid);
-                    match std::fs::remove_file(dir.join(&rel)) {
+                    match crate::atomic_write::remove_file(&dir.join(&rel)) {
                         Ok(()) => report.deleted.push(rel),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => {

@@ -28,7 +28,14 @@ pub const TARGETS: &[&str] = &["desktop", "android", "windows_cross", "deck"];
 /// The values of `mode`.
 pub const MODES: &[&str] = &["local", "copilot", "orchestrate"];
 /// The values of `client`.
-pub const CLIENTS: &[&str] = &["claude-code", "generic-stdio", "generic-http"];
+pub const CLIENTS: &[&str] = &[
+    "claude-code",
+    "generic-stdio",
+    "generic-http",
+    "codex",
+    "gemini-cli",
+    "vscode",
+];
 
 /// The answers in force for one plan or run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +111,8 @@ pub fn default_engine_dir(host: &dyn Host, version: &str) -> Option<PathBuf> {
         _ => host
             .env("XDG_DATA_HOME")
             .map(PathBuf::from)
+            // The base directory specification says to ignore a relative value.
+            .filter(|d| d.is_absolute())
             .or_else(|| home(host).map(|h| h.join(".local").join("share")))
             .map(|d| d.join("regia").join(format!("engine-{version}"))),
     }

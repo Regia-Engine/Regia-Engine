@@ -3,7 +3,7 @@
 //! (`editor_prefs.ron`), `editor.keymap` (`editor_keymap.ron`) and `editor.layout`
 //! (`editor_layout.ron`); since ADR-7902 also `editor.window_state` (`editor_window_state.ron`),
 //! `editor.inspector_pins` (`inspector_pins.ron`), `editor.profile` (`.editor_profile.ron`),
-//! `editor.view_state` (`.regia/editor_view.ron`), `editor.snap_steps` (`.regia/viewport_snap.ron`), `editor.saved_searches` (`saved_searches.ron`), `editor.render_layers` (`config/render_layers.ron`, ADR-13580), `editor.theme` (`themes/<name>.editor_theme.ron`) and `editor.panel` (`*.editorpanel.ron`, ADR-8189),
+//! `editor.view_state` (`.regia/editor_view.ron`), `editor.snap_steps` (`.regia/viewport_snap.ron`), `editor.saved_searches` (`saved_searches.ron`), `editor.render_layers` (`config/render_layers.ron`, ADR-13580), `editor.theme` (`themes/<name>.editor_theme.ron`), `editor.panel` (`*.editorpanel.ron`, ADR-8189) and `editor.macro` (`.macro.ron`, ADR-15264),
 //! the fuzz coverage of those frozen formats (`COVERED_ELSEWHERE` in `regia_agent`'s fuzz test). Each loader parses, consumes (validates every value; builds the dock for a
 //! layout) and re-encodes, so `fuzz.run` checks the round-trip property on them. The editor adds
 //! them to the agent's `FuzzTargetExtensions` beside the importer targets (`crate::import_fuzz`).
@@ -37,12 +37,17 @@ fn prefs_load(text: &str) -> Result<String, String> {
 
 fn keymap_fixture() -> String {
     r#"(
-    format_version: 1,
+    format_version: 2,
     bindings: {
         "view.toggle_grid": "Ctrl+G",
         "view.frame_selection": "Alt+F",
         "layout.reset": "Ctrl+Alt+Shift+R",
         "future.command": "F9",
+    },
+    mouse: {
+        "view.frame_selection": "MouseMiddle",
+        "view.toggle_grid": "Ctrl+MouseBack",
+        "future.command": "Alt+MouseForward",
     },
 )"#
     .to_owned()
@@ -235,6 +240,111 @@ fn editor_panel_load(text: &str) -> Result<String, String> {
     Ok(def.to_text())
 }
 
+fn history_markers_fixture() -> String {
+    r#"(
+    format_version: 1,
+    markers: [
+        (
+            id: "m-1734700000000-1",
+            name: "Before lighting pass",
+            note: Some("Warm sun baseline"),
+            utc_unix_ms: 1734700000000,
+            undo_entry: Some(12),
+            author: (
+                kind: user,
+                client: None,
+                session: None,
+                turn: None,
+                participant: None,
+            ),
+            versions: [
+                "0123456789abcdef/1734700000000-000001-marker.version",
+            ],
+        ),
+    ],
+)"#
+    .to_owned()
+}
+
+fn history_markers_load(text: &str) -> Result<String, String> {
+    let file = crate::history_markers::parse_markers_text(text).map_err(|e| e.to_string())?;
+    crate::history_markers::markers_to_text(&file)
+}
+
+fn collab_session_log_fixture() -> String {
+    concat!(
+        r#"{"format_version":1,"kind":"regia.collab.session_log","epoch":7,"project":"arena","level":"main","seq":1,"first":1,"rows":1}"#,
+        "\n",
+        r#"{"seq":1,"author":1,"method":"editor.spawn","affected":["00000000-0000-0000-0000-000000000001"],"outcome":"committed","undo_of":null}"#,
+        "\n"
+    )
+    .to_owned()
+}
+
+fn collab_session_log_load(text: &str) -> Result<String, String> {
+    let (header, rows) = crate::collab::coedit::files::parse_export(text)?;
+    Ok(crate::collab::coedit::files::format_export(&header, &rows))
+}
+
+fn collab_frame_fixture() -> Vec<u8> {
+    use crate::collab::coedit::frame::{Capability, Document, Frame, encode_frame};
+    let frame = Frame::Welcome {
+        epoch: 7,
+        participant: 2,
+        seq: 12,
+        scope: vec![Capability::Observe, Capability::Edit],
+        lease_digest: "000000000000002a".into(),
+        document: Document {
+            project: "arena".into(),
+            level: "main".into(),
+        },
+    };
+    encode_frame(&frame).unwrap_or_default()
+}
+
+fn collab_frame_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::collab::coedit::frame::{FrameReader, encode_frame};
+    let mut reader = FrameReader::new();
+    reader.push(bytes).map_err(|e| e.detail)?;
+    let mut out = Vec::new();
+    while let Some(frame) = reader.next_frame().map_err(|e| e.detail)? {
+        let reencoded = encode_frame(&frame).map_err(|e| e.detail)?;
+        out.extend_from_slice(&reencoded);
+    }
+    reader.finish().map_err(|e| e.detail)?;
+    Ok(out)
+}
+
+fn macro_fixture() -> String {
+    r#"(
+    format_version: 1,
+    name: "demo",
+    parameters: [
+        (
+            name: "height",
+            step: 0,
+            arg: "translation",
+            default: [0.0, 1.0, 0.0],
+        ),
+    ],
+    steps: [
+        (
+            command: "editor.spawn",
+            args: {
+                "name": "A",
+                "translation": [0.0, 1.0, 0.0],
+            },
+        ),
+    ],
+)"#
+    .to_owned()
+}
+
+fn macro_load(text: &str) -> Result<String, String> {
+    let mac = crate::macros::Macro::from_ron_str(text).map_err(|e| e.to_string())?;
+    mac.to_ron_string().map_err(|e| e.to_string())
+}
+
 /// A round-trip text target.
 fn text_target(
     name: &'static str,
@@ -251,8 +361,8 @@ fn text_target(
     }
 }
 
-/// The twelve targets.
-pub fn targets() -> [FuzzTarget; 12] {
+/// The sixteen targets.
+pub fn targets() -> [FuzzTarget; 16] {
     [
         FuzzTarget {
             name: "editor.prefs",
@@ -337,6 +447,34 @@ pub fn targets() -> [FuzzTarget; 12] {
             crate::utility_panel::format::EDITOR_PANEL_FORMAT_VERSION,
             editor_panel_fixture,
             editor_panel_load,
+        ),
+        text_target(
+            "editor.history_markers",
+            crate::history_markers::HISTORY_MARKERS_FORMAT_VERSION,
+            history_markers_fixture,
+            history_markers_load,
+        ),
+        text_target(
+            "editor.collab_session_log",
+            crate::collab::coedit::files::COLLAB_SESSION_LOG_FORMAT_VERSION,
+            collab_session_log_fixture,
+            collab_session_log_load,
+        ),
+        FuzzTarget {
+            name: "editor.collab_frame",
+            format: None,
+            format_version: crate::collab::coedit::frame::FRAME_VERSION as u32,
+            round_trip: true,
+            input: FuzzInput::Bytes {
+                fixture: collab_frame_fixture,
+                load: collab_frame_load,
+            },
+        },
+        text_target(
+            "editor.macro",
+            crate::macros::MACRO_FORMAT_VERSION,
+            macro_fixture,
+            macro_load,
         ),
     ]
 }

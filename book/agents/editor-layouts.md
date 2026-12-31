@@ -13,9 +13,9 @@ person's route run one code path. Queued changes apply on the editor's next fram
 
 | What | Where | Shape |
 |---|---|---|
-| A named layout | `<user config>/regia/layouts/<name>.editor_layout.ron` | `editor_layout.ron` version 4 (utility panel tabs `utility:<id>` and panel instances; version 1 to 3 files read as version 4) |
+| A named layout | `<user config>/regia/layouts/<name>.editor_layout.ron` | `editor_layout.ron` version 5 (closed tabs, the grid, the motion-database window and pinned Inspectors, plus utility panel tabs `utility:<id>` and panel instances; version 1 to 4 files read as version 5) |
 | A named layout flagged as a workspace | `<user config>/regia/layouts/<name>.workspace.editor_layout.ron` | the same |
-| A per-mode layout override | `<user config>/regia/layouts/modes/<mode>.editor_layout.ron` | the same (`editor_layout.ron` version 4; ADR-14111) |
+| A per-mode layout override | `<user config>/regia/layouts/modes/<mode>.editor_layout.ron` | the same (`editor_layout.ron` version 5; ADR-14111, ADR-15815) |
 | A built-in World-mode workspace's layout override (every one but `level`) | `<user config>/regia/layouts/modes/ws_<workspace>.editor_layout.ron` | the same (ADR-14111) |
 | A saved feature profile | `<user config>/regia/profiles/<name>.editor_profile.ron` | `.editor_profile.ron` version 1 |
 | The project's active profile | `<project>/.regia/editor_profile.ron` (absent: Full) | `.editor_profile.ron` version 1 |
@@ -73,7 +73,7 @@ must be one of the ids above, never null. Workspace mode overrides persist in
 
 **Per-mode layout overrides** (ADR-14111, ADR-14298). Only the built-in workspace that declares a
 mode (`animation`, `ui`, `terrain`, `tiles2d`) owns new writes to its layout override file,
-`<user config>/regia/layouts/modes/<mode>.editor_layout.ron` (version 4, no new format). It is written
+`<user config>/regia/layouts/modes/<mode>.editor_layout.ron` (version 5, the same file as a named layout). It is written
 when a layout of that workspace was edited and the editor switches away from the workspace or
 exits, or when `editor.layout_save { scope: "mode" }` asks for it. A layout edit is a change to the
 tabs a layout saves or to their tree (a panel opened, closed or moved, a split resized). A feature
@@ -339,10 +339,11 @@ stack; `edit_scene` permission is required.
 ## Layout files
 
 ADR-13290. View ▸ Layouts has **Export…** beside each saved layout and **Import…** under Save. Export writes the named
-layout to a file of your choice in the current `editor_layout.ron` shape (format version 4, panel instances included);
+layout to a file of your choice in the current `editor_layout.ron` shape (format version 5: panel instances,
+closed-tab slots, the grid, the motion-database window and pinned Inspectors when those records exist);
 the suggested file name is the layout's own file name, `<name>.editor_layout.ron` or
 `<name>.workspace.editor_layout.ron`. Import reads such a file on another machine and saves it as a named layout.
-Nothing about the file format changes.
+A version 1 to 4 file still imports; `regia upgrade-project` rewrites only its version number (ADR-15815).
 
 | Method | Params | Does |
 |---|---|---|

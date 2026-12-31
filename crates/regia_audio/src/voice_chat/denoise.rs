@@ -16,9 +16,13 @@
 //!   estimator", IEEE TASSP 1984), floored at [`NS_GAIN_FLOOR_DB`] so the residual noise stays
 //!   natural instead of "musical".
 //!
-//! `strong` (a recurrent network, feature `voice-denoise-rnn`) is not built; the session runs
-//! this stage for it and reports `noise_suppression_light`.
+//! `strong` is a recurrent network behind the feature `voice-denoise-rnn` (`denoise_rnn.rs`,
+//! ADR-16837). Without the feature the chain runs this stage for it and reports
+//! `noise_suppression_light`.
 
+#[cfg(feature = "voice-denoise-rnn")]
+use super::denoise_rnn::StrongNoiseSuppressor;
+use super::settings::NoiseSuppression;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
@@ -38,7 +42,7 @@ const DD_WEIGHT: f32 = 0.98;
 /// Power floor that keeps digital silence finite.
 const POWER_FLOOR: f32 = 1e-20;
 
-/// Counters of a [`NoiseSuppressor`].
+/// Counters of the active noise suppressor.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NoiseSuppressorStats {
     /// Hops processed (two per 20 ms frame).
@@ -46,9 +50,101 @@ pub struct NoiseSuppressorStats {
     /// FFTs run (a deterministic cost counter).
     pub ffts: u64,
     /// Mean estimated noise power over bins at the last hop, dB relative to full scale per bin.
+    /// `strong` does not estimate one and reports -120.
     pub noise_floor_db: f32,
-    /// Mean gain over bins at the last hop, dB.
+    /// Mean gain over bins at the last hop, dB. For `strong`, the level change over the last hop.
     pub mean_gain_db: f32,
+}
+
+/// The noise suppressor a chain runs.
+#[derive(Debug)]
+pub(super) enum ActiveSuppressor {
+    /// The spectral gain.
+    Light(Box<NoiseSuppressor>),
+    /// The recurrent network.
+    #[cfg(feature = "voice-denoise-rnn")]
+    Strong(Box<StrongNoiseSuppressor>),
+}
+
+impl ActiveSuppressor {
+    /// The level that runs for a request at `sample_rate`: `Strong` falls back to `Light` when the
+    /// network is not built or cannot run at that rate.
+    pub(super) fn resolve(requested: NoiseSuppression, sample_rate: u32) -> NoiseSuppression {
+        match requested {
+            NoiseSuppression::Strong if !strong_available(sample_rate) => NoiseSuppression::Light,
+            other => other,
+        }
+    }
+
+    /// A fresh suppressor for a request, or `None` for `Off`.
+    pub(super) fn new(requested: NoiseSuppression, sample_rate: u32) -> Option<Self> {
+        let light = || Self::Light(Box::new(NoiseSuppressor::new(sample_rate)));
+        match requested {
+            NoiseSuppression::Off => None,
+            #[cfg(feature = "voice-denoise-rnn")]
+            NoiseSuppression::Strong => Some(
+                StrongNoiseSuppressor::new(sample_rate).map_or_else(light, |s| Self::Strong(Box::new(s))),
+            ),
+            _ => Some(light()),
+        }
+    }
+
+    /// Which level this is.
+    pub(super) fn level(&self) -> NoiseSuppression {
+        match self {
+            Self::Light(_) => NoiseSuppression::Light,
+            #[cfg(feature = "voice-denoise-rnn")]
+            Self::Strong(_) => NoiseSuppression::Strong,
+        }
+    }
+
+    /// Samples the stage delays its input by.
+    pub(super) fn latency_samples(&self) -> usize {
+        match self {
+            Self::Light(s) => s.latency_samples(),
+            #[cfg(feature = "voice-denoise-rnn")]
+            Self::Strong(s) => s.latency_samples(),
+        }
+    }
+
+    /// The counters.
+    pub(super) fn stats(&self) -> NoiseSuppressorStats {
+        match self {
+            Self::Light(s) => s.stats(),
+            #[cfg(feature = "voice-denoise-rnn")]
+            Self::Strong(s) => s.stats(),
+        }
+    }
+
+    /// Clears the counters.
+    pub(super) fn reset_stats(&mut self) {
+        match self {
+            Self::Light(s) => s.reset_stats(),
+            #[cfg(feature = "voice-denoise-rnn")]
+            Self::Strong(s) => s.reset_stats(),
+        }
+    }
+
+    /// Suppresses noise in `samples`, in place.
+    pub(super) fn process(&mut self, samples: &mut [f32]) {
+        match self {
+            Self::Light(s) => s.process(samples),
+            #[cfg(feature = "voice-denoise-rnn")]
+            Self::Strong(s) => s.process(samples),
+        }
+    }
+}
+
+/// Whether the recurrent network is built and runs at `sample_rate`.
+pub(super) fn strong_available(sample_rate: u32) -> bool {
+    #[cfg(feature = "voice-denoise-rnn")]
+    let available = StrongNoiseSuppressor::supports(sample_rate);
+    #[cfg(not(feature = "voice-denoise-rnn"))]
+    let available = {
+        let _ = sample_rate;
+        false
+    };
+    available
 }
 
 /// The `light` spectral noise suppressor.

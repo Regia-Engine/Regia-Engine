@@ -13,6 +13,19 @@ use super::EventLoopSetupError;
 use crate::services::{DisplayLuminance, SafeArea, ServiceError};
 use crate::vfs::Vfs;
 
+/// The browser has no file identity or link count.
+pub(crate) fn file_facts(_file: &std::fs::File) -> std::io::Result<crate::file_facts::FileFacts> {
+    Ok(crate::file_facts::FileFacts::UNKNOWN)
+}
+
+/// The browser has no file identity or link count.
+pub(crate) fn path_facts(_path: &std::path::Path) -> std::io::Result<crate::file_facts::FileFacts> {
+    Ok(crate::file_facts::FileFacts::UNKNOWN)
+}
+
+/// The browser opens no files.
+pub(crate) fn refuse_final_link(_options: &mut std::fs::OpenOptions) {}
+
 /// Opens a browser tab only if the current user activation permits it.
 pub(crate) fn open_url(url: &str) -> Result<(), ServiceError> {
     let window = web_sys::window().ok_or(ServiceError::Unsupported("browser window unavailable"))?;
@@ -102,6 +115,18 @@ pub(crate) fn microphone_permission() -> crate::services::MicrophonePermission {
 
 pub(crate) fn request_microphone_permission() {}
 
+/// The system document picker is Android only.
+pub(crate) fn start_document_pick(_mimes: &str) -> Result<(), crate::services::ServiceError> {
+    Err(crate::services::ServiceError::Unsupported(
+        "pick_document: the system document picker is Android only",
+    ))
+}
+
+/// Never reached: [`start_document_pick`] always fails here.
+pub(crate) fn poll_document_pick() -> Option<crate::services::PickResult> {
+    None
+}
+
 /// Browser text input overlays are not installed yet.
 #[cfg(has_window)]
 pub(crate) fn set_soft_input_visible(_visible: bool) {}
@@ -122,6 +147,11 @@ pub struct GamepadDeviceInfo {
 /// Gamepad discovery is delegated to the input backend.
 pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo> {
     Vec::new()
+}
+
+/// `None` in the browser: controller axes belong to the input backend.
+pub fn native_pad_axes() -> Option<Vec<crate::NativePadAxes>> {
+    None
 }
 
 /// Rumble requires a browser input backend with actuator support.
@@ -283,7 +313,14 @@ pub(crate) fn notify_web_loop_stopped() -> Result<(), ServiceError> {
 
 #[path = "web_fetch.rs"]
 mod fetch;
-pub use fetch::{WebFetchError, preload_web_assets};
+pub use fetch::{WebFetchError, preload_web_assets, web_same_origin_dir};
+
+#[path = "web_content.rs"]
+mod content;
+pub use content::{
+    WebContentEvent, WebContentFailure, WebContentSink, WebContentStore, WebFetchAbort, web_fetch_content,
+    web_page_origin,
+};
 
 #[path = "web_page.rs"]
 mod page;

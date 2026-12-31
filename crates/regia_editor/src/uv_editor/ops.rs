@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use regia_asset_pipeline::atlas::AtlasBackend;
 use regia_core::glam::{DVec2, DVec3, Vec2, Vec3};
 use regia_core::math::det;
 use regia_gen::MAX_VERTICES;
@@ -1245,15 +1246,20 @@ pub fn run_auto_unwrap(
         list.dedup();
     }
 
-    if method == UnwrapMethod::Fast {
-        return super::tools::run_auto_unwrap_fast(mesh, uv_data, channel, margin);
+    let backend = match method {
+        UnwrapMethod::Fast => Some(AtlasBackend::Xatlas),
+        UnwrapMethod::Foil => Some(AtlasBackend::Foil),
+        UnwrapMethod::AngleBased | UnwrapMethod::Conformal => None,
+    };
+    if let Some(backend) = backend {
+        return super::tools::run_auto_unwrap_fast(mesh, uv_data, channel, margin, backend);
     }
     let cos_max = angle_limit_deg.to_radians().cos();
     let all_tris: Vec<usize> = (0..mesh.triangles.len()).collect();
 
     // Segment into charts.
     let charts: Vec<(Vec<usize>, Vec3)> = match method {
-        UnwrapMethod::Fast => unreachable!(),
+        UnwrapMethod::Fast | UnwrapMethod::Foil => unreachable!(),
         UnwrapMethod::AngleBased => segment_angle_based(&all_tris, &adj, &normals, &areas, cos_max),
         UnwrapMethod::Conformal => {
             // Find connected components separated solely by seams; closed components without
@@ -1314,7 +1320,7 @@ pub fn run_auto_unwrap(
             group_of_tri[t] = cid;
         }
         let mut local_map = match method {
-            UnwrapMethod::Fast => unreachable!(),
+            UnwrapMethod::Fast | UnwrapMethod::Foil => unreachable!(),
             UnwrapMethod::AngleBased => project_chart_planar(mesh, tris, *avg_n, &welded),
             UnwrapMethod::Conformal => solve_chart_lscm(mesh, tris, &welded)
                 .unwrap_or_else(|| project_chart_planar(mesh, tris, *avg_n, &welded)),

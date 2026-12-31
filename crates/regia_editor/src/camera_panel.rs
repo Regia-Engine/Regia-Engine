@@ -42,6 +42,7 @@ use regia_framework::camera::driver::{CameraAssets, CameraDriver};
 use regia_framework::camera::load::{self, CameraFiles};
 use serde_json::{Value, json};
 
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::camera_graph;
 use crate::gameplay_panel::{
     CallRecord, LiveSource, PanelCall, entity_param, header, play_running, reason_error,
@@ -176,13 +177,14 @@ fn param_from_json(like: &ParamValue, value: &Value) -> Option<ParamValue> {
         ParamValue::Int(_) => value.as_i64().map(ParamValue::Int),
         ParamValue::Float(_) => value
             .as_f64()
+            .map(|v| v as f32)
             .filter(|v| v.is_finite())
-            .map(|v| ParamValue::Float(v as f32)),
+            .map(ParamValue::Float),
         ParamValue::Vec3(_) => {
             let items = value.as_array().filter(|a| a.len() == 3)?;
             let mut out = [0.0f32; 3];
             for (slot, item) in out.iter_mut().zip(items) {
-                *slot = item.as_f64().filter(|v| v.is_finite())? as f32;
+                *slot = item.as_f64().map(|v| v as f32).filter(|v| v.is_finite())?;
             }
             Some(ParamValue::Vec3(out))
         }
@@ -337,6 +339,16 @@ fn ensure_registry(world: &mut World) {
     }
 }
 
+/// The bytes of each project camera file (by its asset path) as this editor last read or wrote
+/// them: a save refuses to replace any others.
+#[derive(Resource, Default)]
+struct CameraDisk(BTreeMap<String, DiskBase>);
+
+/// The project file of the asset path `rel`, which no link may lead out of the project.
+fn camera_file(root: &Path, rel: &str) -> Result<PathBuf, RpcError> {
+    regia_agent::req_path::project_path_in(root, "path", &format!("assets/{rel}"))
+}
+
 /// Reads the file `path` of the open project into the edit world's registry.
 fn load_project_file(world: &mut World, path: &str) -> Result<CameraBuildStatus, RpcError> {
     ensure_registry(world);
@@ -345,10 +357,16 @@ fn load_project_file(world: &mut World, path: &str) -> Result<CameraBuildStatus,
         // No project: the VFS or the asset server may still know the file.
         return load::load_camera_file(world, &rel).map_err(|e| reason_error(e.reason, e.detail));
     };
-    let file = root.join("assets").join(&rel);
-    let text = std::fs::read_to_string(&file)
+    let file = camera_file(&root, &rel)?;
+    let text = regia_agent::confined_fs::read_to_string(&file)
         .map_err(|e| reason_error(load::FILE_NOT_FOUND, format!("{}: {e}", file.display())))?;
-    load::load_camera_text(world, &rel, &text, false).map_err(|e| reason_error(e.reason, e.detail))
+    let status =
+        load::load_camera_text(world, &rel, &text, false).map_err(|e| reason_error(e.reason, e.detail))?;
+    world
+        .get_resource_or_insert_with(CameraDisk::default)
+        .0
+        .insert(rel, DiskBase::new(&file, text.into_bytes()));
+    Ok(status)
 }
 
 /// Loads every `.camera.ron` of the project the registry has no record of. Returns how many it read
@@ -535,7 +553,7 @@ fn file_has_comments(world: &World, name: &str) -> bool {
     let (Some(path), Some(root)) = (path, crate::mesh_source::project_root(world)) else {
         return false;
     };
-    std::fs::read_to_string(root.join("assets").join(path))
+    regia_agent::confined_fs::read_to_string(root.join("assets").join(path))
         .is_ok_and(|text| crate::abilities_panel::form::has_comments(&text))
 }
 
@@ -629,21 +647,53 @@ fn commit_impl<T>(
     Ok(out)
 }
 
-/// Undoes (or redoes) the last step of `name`'s history.
+/// Undoes (or redoes) the newest step of the whole history (the `undo` and `redo` edit ops).
 fn history_step(
     panel: &mut CameraPanel,
     world: &mut World,
     name: &str,
     redo: bool,
 ) -> Result<Value, RpcError> {
+    step_history(panel, world, name, redo, |world| {
+        if redo {
+            crate::command::redo_world(world)
+        } else {
+            crate::command::undo_world(world)
+        }
+    })
+}
+
+/// The panel's Undo and Redo buttons: step the camera asset it shows.
+fn button_step(
+    panel: &mut CameraPanel,
+    world: &mut World,
+    name: &str,
+    redo: bool,
+) -> Result<Value, RpcError> {
+    use crate::command::HistoryDirection;
+    let direction = if redo {
+        HistoryDirection::Redo
+    } else {
+        HistoryDirection::Undo
+    };
+    step_history(panel, world, name, redo, |world| {
+        let outcome = crate::command::step_panel(world, crate::shell::Panel::Cameras, direction);
+        matches!(outcome, crate::command::HistoryOutcome::Stepped(_))
+    })
+}
+
+/// Runs one history step with the panel's state in the world, then shows the asset as it is now.
+fn step_history(
+    panel: &mut CameraPanel,
+    world: &mut World,
+    name: &str,
+    redo: bool,
+    step: impl FnOnce(&mut World) -> bool,
+) -> Result<Value, RpcError> {
     require_asset(world, name)?;
     sync_doc(panel, world, name);
     world.insert_resource(std::mem::take(panel));
-    let done = if redo {
-        crate::command::redo_world(world)
-    } else {
-        crate::command::undo_world(world)
-    };
+    let done = step(world);
     *panel = world.remove_resource::<CameraPanel>().unwrap_or_default();
     if !done {
         return Err(reason_error(
@@ -652,7 +702,7 @@ fn history_step(
             } else {
                 "camera_panel_nothing_to_undo"
             },
-            "Global history has no step.",
+            "The history has no step to run.",
         ));
     }
     if let Some(working) = world.resource::<CameraAssets>().working(name)
@@ -764,7 +814,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World) {
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-camera-panel-load", "Load"));
-        ui.text_edit_singleline(&mut panel.load_path);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.load_path));
         if ui.button(tr!("ed-camera-panel-load", "Load")).clicked() {
             let path = panel.load_path.clone();
             let result = load_project_file(world, &path).map(|status| json!({ "status": status.name() }));
@@ -840,7 +890,7 @@ fn asset_page(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World) {
             record = Some(CallRecord::of(
                 "undo",
                 LiveSource::Edit,
-                history_step(panel, world, &name, false),
+                button_step(panel, world, &name, false),
             ));
         }
         if ui
@@ -850,7 +900,7 @@ fn asset_page(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World) {
             record = Some(CallRecord::of(
                 "redo",
                 LiveSource::Edit,
-                history_step(panel, world, &name, true),
+                button_step(panel, world, &name, true),
             ));
         }
         if ui.button(tr!("ed-camera-panel-apply", "Apply")).clicked() {
@@ -920,13 +970,14 @@ fn asset_page(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World) {
         n = page["director"].as_str().unwrap_or("?")
     ));
     if let Some(detail) = row["file_error"]["detail"].as_str() {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            detail,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, detail),
         );
     }
     egui::ScrollArea::vertical()
@@ -1056,7 +1107,7 @@ fn params_editor(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World, 
                     });
                     any
                 }
-                ParamValue::Name(v) => ui.text_edit_singleline(v).changed(),
+                ParamValue::Name(v) => ui.add(crate::controls::floor_text_line(ui, v)).changed(),
             };
             if edited {
                 changed = Some((key, value));
@@ -1139,7 +1190,7 @@ fn rigs_editor(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World, na
                     Some((rig, text)) if *rig == rig_name => text.clone(),
                     _ => rig_name.clone(),
                 };
-                if ui.text_edit_singleline(&mut text).changed() {
+                if ui.add(crate::controls::floor_text_line(ui, &mut text)).changed() {
                     panel.rename = Some((rig_name.clone(), text.clone()));
                 }
                 if ui
@@ -1481,13 +1532,14 @@ fn node_details(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World, n
                 }
             }
             Err(e) => {
+                let kib_status_color_2 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 90, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 90, 90),
-                    ),
-                    e.message,
+                    kib_status_color_2,
+                    crate::controls::status_line(crate::theme::Tone::Error, e.message),
                 );
             }
         });
@@ -1623,7 +1675,8 @@ fn apply_asset(world: &mut World, name: &str) -> Result<Value, RpcError> {
 
 /// Applies the working copy and writes it to its file through a temporary file and a rename.
 /// The text is the canonical form of the working copy with the old file's comments carried over
-/// (`crate::ron_comments`, ADR-10209); its formatting is not kept.
+/// (`crate::ron_comments`, ADR-10209); its formatting is not kept. A file that changed on disk since
+/// the editor read or wrote it is not written.
 fn save_asset(world: &mut World, name: &str) -> Result<Value, RpcError> {
     let applied = apply_asset(world, name)?;
     if applied["status"] == CameraBuildStatus::Errors.name() {
@@ -1645,22 +1698,27 @@ fn save_asset(world: &mut World, name: &str) -> Result<Value, RpcError> {
         .ok_or_else(|| reason_error("camera_unknown_asset", name.to_owned()))?
         .to_ron()
         .map_err(|e| reason_error("camera_panel_io", e.to_string()))?;
-    let file = root.join("assets").join(&rel);
+    let file = camera_file(&root, &rel)?;
+    let base = world
+        .get_resource::<CameraDisk>()
+        .and_then(|disk| disk.0.get(&rel));
     let text = crate::ron_comments::carry_over_file(&file, &text).text;
-    write_atomic(&file, &text)
-        .map_err(|e| reason_error("camera_panel_io", format!("{}: {e}", file.display())))?;
+    let written = save_checked(&file, base, Some(text.as_bytes()), false).map_err(|e| {
+        let detail = match e {
+            CheckedSaveError::Conflict { path } => format!(
+                "{} changed on disk since it was loaded or saved; nothing was written: load it again to take \
+                 the disk copy",
+                path.display()
+            ),
+            e => e.to_string(),
+        };
+        reason_error("camera_panel_io", detail)
+    })?;
+    world
+        .get_resource_or_insert_with(CameraDisk::default)
+        .0
+        .insert(rel.clone(), written.base);
     Ok(json!({ "path": rel, "status": applied["status"], "revision": applied["revision"] }))
-}
-
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
 }
 
 /// The ops of `editor.camera_panel_edit` (`op`; with none, `param` or `rig` + `node` + `enabled` pick
@@ -2987,5 +3045,66 @@ mod tests {
             }
             self.resource_mut::<CameraPanel>()
         }
+    }
+
+    #[test]
+    fn a_parameter_value_outside_f32_is_refused() {
+        for (like, value) in [
+            (ParamValue::Float(1.0), json!(1e300)),
+            (ParamValue::Vec3([0.0; 3]), json!([1e300, 0.0, 0.0])),
+        ] {
+            assert!(param_from_json(&like, &value).is_none(), "{value}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_behind_a_link_out_of_the_project_are_refused() {
+        let (mut world, dir) = project("camera-panel-link");
+        let outside = regia_test_utils::unique_temp_dir("camera-panel-link-outside");
+        std::fs::write(outside.join("p.camera.ron"), GOOD).expect("outside");
+        write(&dir, "in/p.camera.ron", GOOD);
+        std::os::unix::fs::symlink(&outside, dir.join("assets/linked")).expect("link");
+        panel_load(&mut world, &json!({ "path": "linked/p.camera.ron" })).expect_err("leads out");
+        // Loaded from inside, then the folder is replaced by the link.
+        panel_load(&mut world, &json!({ "path": "in/p.camera.ron" })).expect("load");
+        panel_edit(&mut world, &json!({ "param": "len", "value": 9.5 })).expect("edit");
+        std::fs::remove_dir_all(dir.join("assets/in")).expect("remove");
+        std::os::unix::fs::symlink(&outside, dir.join("assets/in")).expect("link");
+        panel_save(&mut world, &json!({})).expect_err("leads out");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("p.camera.ron")).expect("outside"),
+            GOOD
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_save_never_overwrites_a_locked_or_externally_changed_file() {
+        let (mut world, dir) = project("camera-panel-external");
+        write(&dir, "p.camera.ron", GOOD);
+        let disk = || std::fs::read_to_string(dir.join("assets/p.camera.ron")).expect("disk");
+        panel_load(&mut world, &json!({ "path": "p.camera.ron" })).expect("load");
+        panel_edit(&mut world, &json!({ "param": "len", "value": 9.5 })).expect("edit");
+        let locks = [("assets/p.camera.ron".to_string(), "someone".to_string())];
+        crate::atomic_write::set_locked_by_others(&dir, locks.into());
+        let result = panel_save(&mut world, &json!({}));
+        crate::atomic_write::set_locked_by_others(&dir, Default::default());
+        let error = result.expect_err("locked");
+        assert!(error.message.contains("locked_by_other"), "{}", error.message);
+        assert_eq!(disk(), GOOD);
+
+        panel_save(&mut world, &json!({})).expect("unlocked");
+        panel_edit(&mut world, &json!({ "param": "len", "value": 8.5 })).expect("edit");
+        panel_save(&mut world, &json!({})).expect("over the panel's own file");
+        panel_edit(&mut world, &json!({ "param": "len", "value": 7.5 })).expect("edit");
+        let external = GOOD.replace("4.0", "5.0");
+        write(&dir, "p.camera.ron", &external);
+        let error = panel_save(&mut world, &json!({})).expect_err("changed on disk");
+        assert_eq!(reason_of(&error).as_deref(), Some("camera_panel_io"));
+        assert!(error.message.contains("changed on disk"), "{}", error.message);
+        assert_eq!(disk(), external);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

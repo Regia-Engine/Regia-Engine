@@ -29,6 +29,8 @@ and the Revision Control panel name the changed entities directly.
   status.
 - **Metadata sidecars:** converting between `.level.ron` and `.level.d/` moves `<name>.level.ron.meta`
   to `<name>.level.d.meta` (and back), keeping the level's asset GUID intact.
+- **Layer files:** converting between the two forms folds the level's `<name>.<layer>.layer.ron` files
+  into the output and removes them; they are listed in `deleted`.
 
 ## `editor.level_storage`
 
@@ -109,7 +111,7 @@ Result: `{ path, form, entity_naming, mode, default_mode, changed, written, dele
 | `invalid_mode` | `mode` is missing or not one of `file`, `dir_readable`, `dir_guid`, or an optional parameter has the wrong type. |
 | `path_outside_project` | `path` is absolute, uses `..`, or escapes the project root through a symlink. |
 | `level_io_error` | Reading, writing, or moving files failed; the source form is left untouched on write failure. |
-| `locked_by_other` | Another user holds a git LFS lock on the level path. |
+| `locked_by_other` | Another user holds a git LFS lock on the level path or, for a conversion, on a file inside the level folder. |
 
 ## Editor UI and accessibility
 

@@ -35,7 +35,9 @@ Neither method downloads or installs anything. Staging and the swap run only whe
 
 This method starts one check on a thread of its own and returns at once. `started` is `false` (and nothing new
 starts) while a check is already running. The `Update` schedule polls the check once per frame without blocking. To
-see the answer, call `update.status` until `checking` is `false`, then read `decision` or `error`.
+see the answer, call `update.status` until `checking` is `false`, then read `decision` or `error`. In a run started
+with `--no-update-check` (or `REGIA_NO_UPDATE_CHECK=1`), no check starts and `started` is `false`
+([Start-up report](startup.md)).
 
 ```json
 {"method": "update.check", "params": {}}

@@ -54,9 +54,11 @@ fn read_line<R: BufRead>(input: &mut R) -> Result<Option<String>, EncodeError> {
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    String::from_utf8(line)
-        .map(Some)
-        .map_err(|_| bad("header is not ASCII"))
+    // The parser splits words by bytes, which only ASCII allows at every position.
+    match String::from_utf8(line) {
+        Ok(line) if line.is_ascii() => Ok(Some(line)),
+        _ => Err(bad("header is not ASCII")),
+    }
 }
 
 impl<R: BufRead> Y4mReader<R> {
@@ -206,6 +208,11 @@ mod tests {
         assert_eq!(code(b"YUV4MPEG2 W4 H2 C444\n"), Some("encode_bad_input"));
         assert_eq!(code(b"YUV4MPEG2 W4 H2 It\n"), Some("encode_bad_input"));
         assert_eq!(code(b"YUV4MPEG2 W4\n"), Some("encode_bad_input"));
+        // A tag that is not ASCII, where a one-byte tag would end inside a character.
+        assert_eq!(
+            code("YUV4MPEG2 W4 H2 \u{e9}\n".as_bytes()),
+            Some("encode_bad_input")
+        );
         assert_eq!(code(b"YUV4MPEG2 W99999999 H2\n"), Some("encode_bad_size"));
         assert_eq!(code(b"YUV4MPEG2 W0 H2\n"), Some("encode_bad_size"));
         let long = format!("YUV4MPEG2 {}\n", "X".repeat(MAX_LINE * 2));

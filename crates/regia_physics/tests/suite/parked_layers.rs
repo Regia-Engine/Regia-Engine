@@ -7,8 +7,8 @@ use regia_app::prelude::*;
 use regia_core::math::{Quat, Vec3};
 use regia_physics::vehicle::{VehicleConfig, VehicleController, VehiclePlugin, spawn_vehicle};
 use regia_physics::{
-    BodyKind, Collider, ColliderHandle, ColliderShape, Joint, JointKind, PhysicsPlugin, PhysicsWorld,
-    RigidBody, RigidBodyHandle, Velocity,
+    BodyHandle, BodyKind, Collider, ColliderHandle, ColliderShape, Joint, JointKind, PhysicsPlugin,
+    PhysicsWorld, RigidBody, Velocity,
 };
 use regia_scene::Transform;
 use regia_scene::layers::LayerParked;
@@ -61,8 +61,8 @@ fn a_body_spawned_parked_is_not_inserted_until_live() {
     let mut app = app();
     let entity = app.world_mut().spawn((ball(), parked())).id();
     step(&mut app, 3);
-    assert_eq!(app.world().resource::<PhysicsWorld>().bodies.len(), 0);
-    assert!(app.world().get::<RigidBodyHandle>(entity).is_none());
+    assert_eq!(app.world().resource::<PhysicsWorld>().body_count(), 0);
+    assert!(app.world().get::<BodyHandle>(entity).is_none());
     assert_eq!(
         app.world().get::<Transform>(entity).expect("t").translation.y,
         10.0
@@ -70,8 +70,8 @@ fn a_body_spawned_parked_is_not_inserted_until_live() {
 
     app.world_mut().entity_mut(entity).remove::<LayerParked>();
     step(&mut app, 3);
-    assert_eq!(app.world().resource::<PhysicsWorld>().bodies.len(), 1);
-    assert!(app.world().get::<RigidBodyHandle>(entity).is_some());
+    assert_eq!(app.world().resource::<PhysicsWorld>().body_count(), 1);
+    assert!(app.world().get::<BodyHandle>(entity).is_some());
     assert!(app.world().get::<Transform>(entity).expect("t").translation.y < 10.0);
 }
 
@@ -83,26 +83,21 @@ fn a_parked_body_leaves_the_world_and_returns_with_its_velocity() {
     let before = *app.world().get::<Transform>(entity).expect("t");
     // `ball()` has no `Velocity`: the motion is only in rapier when it parks.
     assert!(app.world().get::<Velocity>(entity).is_none());
-    let handle = app
-        .world()
-        .get::<RigidBodyHandle>(entity)
-        .expect("handle")
-        .to_handle();
+    let handle = *app.world().get::<BodyHandle>(entity).expect("handle");
     let velocity = app
         .world()
         .resource::<PhysicsWorld>()
-        .bodies
-        .get(handle)
+        .body_velocity(handle)
         .expect("body")
-        .linvel();
+        .0;
     assert!(velocity.y < 0.0, "it fell: {velocity:?}");
 
     app.world_mut().entity_mut(entity).insert(parked());
     step(&mut app, 10);
     let world = app.world();
-    assert_eq!(world.resource::<PhysicsWorld>().bodies.len(), 0, "no rapier body");
+    assert_eq!(world.resource::<PhysicsWorld>().body_count(), 0, "no rapier body");
     assert_eq!(
-        world.resource::<PhysicsWorld>().colliders.len(),
+        world.resource::<PhysicsWorld>().collider_count(),
         0,
         "no rapier collider"
     );
@@ -115,15 +110,14 @@ fn a_parked_body_leaves_the_world_and_returns_with_its_velocity() {
     app.world_mut().entity_mut(entity).remove::<LayerParked>();
     step(&mut app, 1);
     let world = app.world();
-    assert_eq!(world.resource::<PhysicsWorld>().bodies.len(), 1);
-    assert_eq!(world.resource::<PhysicsWorld>().colliders.len(), 1);
-    let handle = world.get::<RigidBodyHandle>(entity).expect("handle").to_handle();
+    assert_eq!(world.resource::<PhysicsWorld>().body_count(), 1);
+    assert_eq!(world.resource::<PhysicsWorld>().collider_count(), 1);
+    let handle = *world.get::<BodyHandle>(entity).expect("handle");
     let speed = world
         .resource::<PhysicsWorld>()
-        .bodies
-        .get(handle)
+        .body_velocity(handle)
         .expect("body")
-        .linvel()
+        .0
         .y;
     assert!(speed <= velocity.y, "resumes at {velocity:?}, moves at {speed}");
 }
@@ -143,7 +137,7 @@ fn a_body_parked_before_it_reached_rapier_starts_with_its_authored_velocity() {
         ))
         .id();
     step(&mut app, 3);
-    assert_eq!(app.world().resource::<PhysicsWorld>().bodies.len(), 0);
+    assert_eq!(app.world().resource::<PhysicsWorld>().body_count(), 0);
 
     app.world_mut().entity_mut(entity).remove::<LayerParked>();
     step(&mut app, 2);
@@ -172,16 +166,16 @@ fn a_collider_on_a_parked_child_leaves_while_the_body_stays() {
         ))
         .id();
     step(&mut app, 2);
-    assert_eq!(app.world().resource::<PhysicsWorld>().colliders.len(), 2);
+    assert_eq!(app.world().resource::<PhysicsWorld>().collider_count(), 2);
 
     app.world_mut().entity_mut(child).insert(parked());
     step(&mut app, 2);
-    assert_eq!(app.world().resource::<PhysicsWorld>().colliders.len(), 1);
+    assert_eq!(app.world().resource::<PhysicsWorld>().collider_count(), 1);
     assert!(app.world().get::<ColliderHandle>(child).is_none());
 
     app.world_mut().entity_mut(child).remove::<LayerParked>();
     step(&mut app, 2);
-    assert_eq!(app.world().resource::<PhysicsWorld>().colliders.len(), 2);
+    assert_eq!(app.world().resource::<PhysicsWorld>().collider_count(), 2);
     assert!(app.world().get::<ColliderHandle>(child).is_some());
 }
 
@@ -210,15 +204,15 @@ fn a_joint_comes_back_with_its_parked_body() {
         ))
         .id();
     step(&mut app, 2);
-    assert_eq!(app.world().resource::<PhysicsWorld>().impulse_joints.len(), 1);
+    assert_eq!(app.world().resource::<PhysicsWorld>().joint_count(), 1);
 
     app.world_mut().entity_mut(swinging).insert(parked());
     step(&mut app, 2);
-    assert_eq!(app.world().resource::<PhysicsWorld>().impulse_joints.len(), 0);
+    assert_eq!(app.world().resource::<PhysicsWorld>().joint_count(), 0);
 
     app.world_mut().entity_mut(swinging).remove::<LayerParked>();
     step(&mut app, 2);
-    assert_eq!(app.world().resource::<PhysicsWorld>().impulse_joints.len(), 1);
+    assert_eq!(app.world().resource::<PhysicsWorld>().joint_count(), 1);
 }
 
 #[test]
@@ -232,19 +226,14 @@ fn a_parked_vehicle_keeps_its_chassis_disabled() {
         Quat::IDENTITY,
     )
     .expect("vehicle");
-    let chassis = app
-        .world()
-        .get::<RigidBodyHandle>(entity)
-        .expect("handle")
-        .to_handle();
+    let chassis = *app.world().get::<BodyHandle>(entity).expect("handle");
     step(&mut app, 2);
     let height = |app: &App| {
         app.world()
             .resource::<PhysicsWorld>()
-            .bodies
-            .get(chassis)
+            .body_pose(chassis)
             .expect("chassis")
-            .translation()
+            .0
             .y
     };
     let before = height(&app);
@@ -254,16 +243,15 @@ fn a_parked_vehicle_keeps_its_chassis_disabled() {
     let world = app.world();
     assert!(world.get::<VehicleController>(entity).is_some());
     assert!(
-        world.get::<RigidBodyHandle>(entity).is_some(),
+        world.get::<BodyHandle>(entity).is_some(),
         "the vehicle owns the handle"
     );
     assert!(
         !world
             .resource::<PhysicsWorld>()
-            .bodies
-            .get(chassis)
+            .body_snapshot(chassis)
             .expect("chassis")
-            .is_enabled()
+            .enabled
     );
     assert_eq!(height(&app), before, "disabled bodies do not move");
 
@@ -272,10 +260,9 @@ fn a_parked_vehicle_keeps_its_chassis_disabled() {
     assert!(
         app.world()
             .resource::<PhysicsWorld>()
-            .bodies
-            .get(chassis)
+            .body_snapshot(chassis)
             .expect("chassis")
-            .is_enabled()
+            .enabled
     );
     assert!(height(&app) < before, "it falls again");
 }
@@ -316,4 +303,103 @@ fn parked_2d_bodies_leave_the_world_and_return() {
     app.world_mut().entity_mut(entity).remove::<LayerParked>();
     step(&mut app, 2);
     assert_eq!(app.world().resource::<PhysicsWorld2d>().body_count(), 1);
+}
+
+/// Parks and unparks a controller-owned chassis: the body stays, disabled, and drives again.
+fn park_and_resume(app: &mut App, entity: Entity, error: impl Fn(&World) -> Option<String>) {
+    let chassis = *app.world().get::<BodyHandle>(entity).expect("handle");
+    let enabled = |app: &App| {
+        app.world()
+            .resource::<PhysicsWorld>()
+            .body_snapshot(chassis)
+            .map(|b| b.enabled)
+    };
+    step(app, 2);
+    assert_eq!(enabled(app), Some(true));
+    app.world_mut().entity_mut(entity).insert(parked());
+    step(app, 5);
+    assert_eq!(enabled(app), Some(false), "parked: the chassis stays, disabled");
+    assert!(app.world().get::<BodyHandle>(entity).is_some());
+    app.world_mut().entity_mut(entity).remove::<LayerParked>();
+    step(app, 5);
+    assert_eq!(enabled(app), Some(true), "live again");
+    assert_eq!(app.world().get::<BodyHandle>(entity), Some(&chassis));
+    assert_eq!(error(app.world()), None);
+}
+
+#[test]
+fn a_parked_aircraft_keeps_its_chassis_disabled() {
+    use regia_physics::aero::{AircraftConfig, AircraftController, drive_aircraft, spawn_aircraft};
+    let mut app = app();
+    app.add_systems(
+        FixedUpdate,
+        drive_aircraft
+            .after(regia_physics::sync_velocity_and_forces)
+            .before(regia_physics::step_physics),
+    );
+    let plane = spawn_aircraft(
+        app.world_mut(),
+        AircraftConfig::default(),
+        Vec3::new(0.0, 500.0, 0.0),
+        Quat::IDENTITY,
+        Vec3::new(0.0, 0.0, -60.0),
+    )
+    .expect("aircraft");
+    park_and_resume(&mut app, plane, |w| {
+        w.get::<AircraftController>(plane)
+            .expect("controller")
+            .last_error
+            .as_ref()
+            .map(ToString::to_string)
+    });
+}
+
+#[test]
+fn a_parked_multirotor_keeps_its_chassis_disabled() {
+    use regia_physics::multirotor::{
+        MultirotorConfig, MultirotorController, drive_multirotors, spawn_multirotor,
+    };
+    let mut app = app();
+    app.add_systems(
+        FixedUpdate,
+        drive_multirotors
+            .after(regia_physics::sync_velocity_and_forces)
+            .before(regia_physics::step_physics),
+    );
+    let drone = spawn_multirotor(
+        app.world_mut(),
+        MultirotorConfig::quad_x(),
+        Vec3::new(0.0, 50.0, 0.0),
+        Quat::IDENTITY,
+        Vec3::ZERO,
+    )
+    .expect("multirotor");
+    park_and_resume(&mut app, drone, |w| {
+        w.get::<MultirotorController>(drone)
+            .expect("controller")
+            .last_error
+            .as_ref()
+            .map(ToString::to_string)
+    });
+}
+
+#[test]
+fn a_parked_trailer_keeps_its_chassis_disabled() {
+    use regia_physics::vehicle_trailer::{TrailerConfig, TrailerController, TrailerPlugin, spawn_trailer};
+    let mut app = app();
+    app.add_plugins((VehiclePlugin, TrailerPlugin));
+    let trailer = spawn_trailer(
+        app.world_mut(),
+        TrailerConfig::car_trailer(),
+        Vec3::new(0.0, 5.0, 0.0),
+        Quat::IDENTITY,
+    )
+    .expect("trailer");
+    park_and_resume(&mut app, trailer, |w| {
+        w.get::<TrailerController>(trailer)
+            .expect("controller")
+            .last_error
+            .as_ref()
+            .map(ToString::to_string)
+    });
 }

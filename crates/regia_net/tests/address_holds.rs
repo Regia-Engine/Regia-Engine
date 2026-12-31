@@ -231,3 +231,37 @@ fn a_live_takeover_at_a_full_address_is_not_a_new_peer() {
     assert_eq!(again.peer_id(), Some(peer), "the same peer, resumed");
     assert_eq!(s.session().len(), 1);
 }
+
+/// A player that came back to its held slot and vanished before it confirmed goes dormant with the claim. Forgetting
+/// that dormant peer frees the claim and the hold with it, as an expired hold does.
+#[test]
+fn forgetting_a_dormant_return_frees_the_held_slot_it_claimed() {
+    let net = LoopbackNet::new();
+    let mut s = server(&net, 2, GRACE_MS);
+    let mut a = client(&net, "ada", None);
+    let mut now = settle(&mut s, &mut a, 0);
+    let ticket = a.resume_ticket().expect("the server keeps tickets");
+    now = leave(&mut s, &mut a, now);
+    assert_eq!(s.table_sizes().address_holds, 1);
+
+    // The return is admitted, but its client never hears so and never confirms.
+    let mut back = client(&net, "ada", Some(ticket));
+    while s.session().is_empty() {
+        now += STEP_MS;
+        back.update(now);
+        s.update(now);
+        assert!(now < 10_000, "the return was never admitted");
+    }
+    assert_eq!(s.table_sizes().hold_claims, 1);
+    let mut held = None;
+    while held.is_none() {
+        now += STEP_MS;
+        s.update(now);
+        held = s.dormant_peers().map(|(peer, _)| peer).next();
+        assert!(now < 60_000, "the silent return never went dormant");
+    }
+
+    assert!(s.forget_dormant(held.expect("dormant")));
+    assert_eq!(s.table_sizes().hold_claims, 0, "the claim outlived its peer");
+    assert_eq!(s.table_sizes().address_holds, 0, "the claimed slot stayed held");
+}

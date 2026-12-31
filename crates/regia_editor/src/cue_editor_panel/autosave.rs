@@ -8,7 +8,7 @@ use regia_audio::SoundCueDef;
 use regia_ecs::prelude::*;
 
 use super::CueEditorPanel;
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "sound_cue";
@@ -20,6 +20,25 @@ pub(crate) const PROVIDER: DocProvider = DocProvider {
     snapshot,
     restore,
 };
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    world
+        .get_resource::<CueEditorPanel>()
+        .and_then(CueEditorPanel::doc)
+        .map(|doc| OpenDoc {
+            key: DocKey::new(KIND, Some(Path::new(&doc.path))),
+            session: None,
+        })
+        .into_iter()
+        .collect()
+}
 
 fn dirty(world: &World) -> Vec<DocKey> {
     world

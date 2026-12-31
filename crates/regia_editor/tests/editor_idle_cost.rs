@@ -321,6 +321,70 @@ fn perf_count_editor_shell_idle_frame() {
     }
 }
 
+/// A settled pass of the shell's per-frame token watch and theme sync allocates nothing.
+/// Both run on every editor frame; the first pass may join paths and install fonts.
+#[test]
+fn settled_token_watch_and_theme_sync_allocate_nothing() {
+    let root = regia_test_utils::unique_temp_dir("idle-token-root");
+    let config = regia_test_utils::unique_temp_dir("idle-token-config");
+    std::fs::create_dir_all(root.join("assets/ui/themes")).expect("themes dir");
+    let mut world = World::new();
+    world.insert_resource(regia_editor::agent_ext::EditorProject { root: Some(root) });
+    world.insert_resource(regia_editor::editor_prefs::EditorConfigPaths::at(&config));
+    regia_editor::design_tokens::sync_hot_reload(&mut world);
+    let (_, token_stats) =
+        alloc_counter::measure(|| regia_editor::design_tokens::sync_hot_reload(&mut world));
+    assert_eq!(
+        token_stats.allocs, 0,
+        "a second token sync with the same roots allocated {}",
+        token_stats.allocs
+    );
+
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    for n in 0..6 {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(rect),
+            time: Some(f64::from(n) / 60.0),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                inner_rect: Some(rect),
+                ..Default::default()
+            },
+        );
+        // A font install queues a texture update. Dropping that update unapplied fails a debug
+        // assertion in epaint; this test does not own a renderer, so it discards the update.
+        let mut output = ctx.run_ui(raw, |_| {});
+        output.textures_delta.clear();
+        regia_editor::theme::sync(&ctx, &world);
+    }
+    let (_, theme_stats) = alloc_counter::measure(|| regia_editor::theme::sync(&ctx, &world));
+    assert_eq!(
+        theme_stats.allocs, 0,
+        "a settled theme sync allocated {}",
+        theme_stats.allocs
+    );
+    let mut raw = egui::RawInput {
+        screen_rect: Some(rect),
+        time: Some(6.0 / 60.0),
+        predicted_dt: 1.0 / 60.0,
+        ..Default::default()
+    };
+    raw.viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            inner_rect: Some(rect),
+            ..Default::default()
+        },
+    );
+    let mut output = ctx.run_ui(raw, |_| {});
+    output.textures_delta.clear();
+}
+
 /// The text of one `budgets.ron` entry, from its `name` line through the entry's closing.
 fn budget_entry<'a>(text: &'a str, name: &str) -> &'a str {
     let marker = format!("name: \"{name}\"");
@@ -384,6 +448,53 @@ fn unchanged_preferences_allocate_nothing() {
     let (changed, stats) = alloc_counter::measure(|| apply_prefs(None, &mut world));
     assert!(changed.is_empty());
     assert_eq!(stats.allocs, 0, "the changed generation settles too");
+}
+
+/// The macOS menu bar refreshes every native menu entry's enabled state each frame. A refresh
+/// resolves no paths and clones nothing, so it allocates nothing; the table is built for the Mac
+/// menu layout on every host so the cost is checked everywhere.
+#[test]
+fn native_menu_refresh_allocates_nothing() {
+    use regia_editor::os_input::{KeyOs, NativeMenuStates, native_menus};
+    let items = regia_editor::menus::menu_tree();
+    let menus = native_menus(&items, KeyOs::Mac, "Regia Engine");
+    let states = NativeMenuStates::new(&menus, items);
+    let mut world = World::new();
+    world.insert_resource(regia_editor::agent_ext::EditorProject {
+        root: Some(std::path::PathBuf::from("project")),
+    });
+    let mut flags = Vec::new();
+    states.fill(&world, &mut flags);
+    assert_eq!(flags.len(), states.len());
+    assert!(!states.is_empty(), "the Mac menu bar lists the editor's items");
+    let (_, stats) = alloc_counter::measure(|| states.fill(&world, &mut flags));
+    assert_eq!(
+        stats.allocs,
+        0,
+        "a refresh of {} entries allocated {} times",
+        states.len(),
+        stats.allocs
+    );
+}
+
+/// The shell calls `sync_native_menu_enabled` every frame. On macOS it refreshes the native menu
+/// bar; once its lookup table and flag buffers exist, a refresh allocates nothing. On other hosts
+/// the call does nothing.
+#[test]
+fn warm_native_menu_sync_allocates_nothing() {
+    use regia_editor::os_input::sync_native_menu_enabled;
+    let mut world = World::new();
+    world.insert_resource(regia_editor::agent_ext::EditorProject {
+        root: Some(std::path::PathBuf::from("project")),
+    });
+    sync_native_menu_enabled(&world);
+    sync_native_menu_enabled(&world);
+    let (_, stats) = alloc_counter::measure(|| sync_native_menu_enabled(&world));
+    assert_eq!(
+        stats.allocs, 0,
+        "a warm menu bar refresh allocated {} times ({} bytes)",
+        stats.allocs, stats.bytes
+    );
 }
 
 /// Panel keys are immutable metadata; a settled title lookup only owns its returned text.

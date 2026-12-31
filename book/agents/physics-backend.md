@@ -1,10 +1,8 @@
 # Physics backend
 
-`regia_physics` steps its world through one of two backends, chosen when the crate is compiled
-(ADR-14796, ADR-15623). The default build uses the engine's own solver (`phys_v2`, backed by
-`regia_phys_core`). Building `regia_physics` with `--no-default-features --features rapier` selects
-the legacy rapier3d pipeline for one release as a migration fallback. The facade API, the ECS
-components and the agent methods are the same on both builds.
+`regia_physics` steps its world on the Regia solver (`phys_v2`, backed by `regia_phys_core`;
+ADR-14796, ADR-15623, ADR-15726). The `rapier` stepping feature is removed. The facade API, the ECS
+components and the agent methods are unchanged.
 
 Query `physics.backend` in the running build to check which solver is active. The
 `phys_v2` backend uses snapshot version 5. A snapshot taken while bodies are in
@@ -13,27 +11,22 @@ Older physics recordings need to be captured again.
 
 ## Selecting a backend
 
-`phys_v2` is enabled by default on `regia_physics`:
+The facade always steps the Regia solver. `phys_v2` remains a cargo feature so
+`--features regia_physics/phys_v2` still resolves, and the solver is not gated on it.
+`--no-default-features` steps the same solver. `--features rapier` does not compile.
 
 ```text
 cargo run -p <game>
+cargo test -p regia_physics --no-default-features
 ```
 
-To fall back to the legacy rapier3d pipeline for one release:
+rapier3d stays linked. It keeps the body, collider and joint sets and answers scene queries
+(ray casts, shape casts, overlaps). A build that does not link that crate is not supported in
+alpha. 2D physics still uses rapier2d behind `physics2d`.
 
-```text
-cargo test -p regia_physics --no-default-features --features rapier
-cargo run -p <game> --features regia_physics/rapier
-```
-
-Enabling `rapier` takes precedence over `phys_v2`, so games depending on umbrella crates (which
-leave `regia_physics` default features on) can still select the legacy rapier3d pipeline with a
-single feature flag.
-
-The rapier crate is still linked on a `phys_v2` build. It keeps the body, collider and joint sets and
-answers scene queries (ray casts, shape casts, overlaps). Only stepping moves to the new solver.
-A `phys_v2` build that does not link that crate is not supported in alpha. The `rapier` cargo
-feature is a separate switch: it selects rapier's stepping pipeline and does not remove the crate.
+`solver_baseline --engine rapier` times a raw rapier3d `PhysicsPipeline::step` of a box grid
+for the speed gate. That path is bench-only. It does not select a product stepper. The `simd8`
+and `parallel` flags of rapier3d are a separate feature-flag build, named with `--label`.
 
 For a dynamic body with CCD enabled, the facade sweeps its full linear displacement.
 Ordinary dynamic bodies use the core world's velocity limit. Physics recordings replay
@@ -46,10 +39,10 @@ with the same stepping policy as the original facade.
 | Key | Meaning |
 |---|---|
 | `present` | `true` when the world has a `PhysicsWorld` resource. When it is `false` the other keys describe the compiled default. |
-| `name` | `"rapier"` or `"phys_v2"`. |
-| `mode` | The determinism mode: `"Strict"` or `"Fast"` on `phys_v2` (the default; the facade steps single-threaded), `"rapier"` on the rapier fallback build. |
+| `name` | `"phys_v2"`. |
+| `mode` | `"Strict"` or `"Fast"`. The facade steps single-threaded. |
 | `core_version` | The `regia_physics` crate version. |
-| `unsupported` | Feature names the backend does not implement. Empty on rapier. |
+| `unsupported` | Capability names the solver does not implement: locked-axes, combine-rules, dynamic-mesh, joint-friction, compound-children, soft-bodies. |
 | `unsupported_hits` | Object from a feature name to how many times the running world asked for it. |
 
 A facade call that `phys_v2` does not implement never panics and never silently does nothing. Calls
@@ -63,11 +56,11 @@ This call needs the `read` permission.
 
 ## Save and restore
 
-On `phys_v2`, `PhysicsWorld::save_backend_state` and `restore_backend_state` capture and restore the
-solver state, and `backend_state_hash` returns its state hash. On rapier they return the
-"not supported by this backend" error and `None`. The same scene stepped the same number of times
-gives the same hash, and a run that saves, steps on, restores and steps again gives the same hash
-as a straight run.
+`PhysicsWorld::save_backend_state` and `restore_backend_state` capture and restore the solver
+state, and `backend_state_hash` returns its state hash. The Regia solver does not return
+`BackendSnapshotError::Unsupported`. That variant stays so existing matches still compile. The
+same scene stepped the same number of times gives the same hash, and a run that saves, steps on,
+restores and steps again gives the same hash as a straight run.
 
 ## Known issues
 
@@ -75,7 +68,8 @@ as a straight run.
 - A joint whose structure changes (bodies, axes, frames, limits) is rebuilt, which drops its warm start for one step; a motor tune keeps the joint and its warm start (ADR-15067).
 
 `physics.vehicles`, `physics.vehicle_telemetry`, `physics.hovercraft` and `net.vehicles` include
-`backend`, the same `"rapier"` or `"phys_v2"` string as `name` here (ADR-15624).
+`backend`, always `"phys_v2"` (ADR-15624, ADR-15726). A process with no `PhysicsWorld` reports
+`"phys_v2"`.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls
@@ -91,3 +85,7 @@ physics.backend
 Under `phys_v2`, ECS pose and velocity write-back reads the committed core body through the facade handle's index and generation (ADR-15468). Pending body edits remain visible before the next step, including a swept-CCD correction applied after the solve. Bodies staged before their first step use their staged state. Reading a body does not advance the simulation or drain edits.
 
 The existing `physics.backend` method identifies the compiled backend; no new agent method or parameter is required. Raw Rapier body/collider compatibility copies and the Rapier query tree still refresh each step during this migration. Direct reads alone do not remove that mirror cost or establish the default-backend performance threshold.
+
+## 2D physics (ADR-15739)
+
+When the `physics2d` cargo feature is enabled, `regia_physics::physics2d` steps `regia_phys_core::World` in planar XY mode (`WorldDef::planar = Some(PlanarDef::new(slab))`, `Mode::Strict` by default) with zero `rapier2d` runtime calls. All 2D shapes (circle, box, capsule, convex and concave polygons, two-sided segment/polyline, one-sided `PlanarOutline`), chunked `TilemapCollider2d` grids with cross-chunk ghost continuations, 2D joints (`Revolute`, `Prismatic`, `Distance`, `Weld`, `Mouse`), `Collision2d` and `Trigger2d` events, unified spatial queries (`raycast*`, `shape_cast*`, `*_overlaps`, `closest_point`), and the 2D character controller (`CharacterBody2d`, `move_character_2d`, `capsule_has_headroom_2d`) run on the planar core. `PhysicsWorld2d::{state_hash, save_snapshot, restore_snapshot}` expose deterministic rollback/replay state directly; no new agent JSON-RPC method is added.

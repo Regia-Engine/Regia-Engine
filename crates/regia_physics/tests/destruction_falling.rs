@@ -108,13 +108,13 @@ fn a_falling_section_is_one_body_with_the_chunks_mass_and_centre() {
             *m += f64::from(chunk.mass) * f64::from(wk);
         }
     }
-    let rb = s.physics.bodies.get(sec.body).expect("body");
+    let rb = s.physics.body_snapshot(sec.body).expect("body");
     assert!(
-        (f64::from(rb.mass()) - mass).abs() <= 1e-4 * mass,
+        (f64::from(rb.mass) - mass).abs() <= 1e-4 * mass,
         "{} vs {mass}",
-        rb.mass()
+        rb.mass
     );
-    let com = rb.center_of_mass();
+    let com = rb.center_of_mass;
     for (k, got) in [com.x, com.y, com.z].into_iter().enumerate() {
         let want = moment[k] / mass;
         assert!((f64::from(got) - want).abs() <= 1e-4, "axis {k}: {got} vs {want}");
@@ -293,13 +293,7 @@ fn section_cost_against_one_body_per_chunk() {
             step_standalone(&mut s.physics, DT, GRAVITY);
             step_us += t.elapsed().as_micros();
             max_bodies = max_bodies.max(s.bridge.stats().active as usize);
-            max_pairs = max_pairs.max(
-                s.physics
-                    .narrow_phase
-                    .contact_pairs()
-                    .filter(|p| p.has_any_active_contact())
-                    .count(),
-            );
+            max_pairs = max_pairs.max(s.physics.active_contact_pair_count());
         }
         println!(
             "falling={falling}: debris bodies (max) {max_bodies}, active contact pairs (max) {max_pairs}, sync {sync_us} us, rapier step {step_us} us over 180 ticks, splits {}",
@@ -505,9 +499,9 @@ fn a_section_with_an_unbuildable_hull_keeps_its_colliders_aligned() {
             .debris_collider(s.id, chunk)
             .expect("a built hull has a collider");
         assert_eq!(sec.colliders[slot], Some(handle));
-        let collider = s.physics.colliders.get(handle).expect("collider");
-        assert_eq!(collider.parent(), Some(sec.body));
-        let offset = collider.position_wrt_parent().expect("attached").translation;
+        let collider = s.physics.collider_snapshot(handle).expect("collider");
+        assert_eq!(collider.parent, Some(sec.body));
+        let offset = collider.local_translation.expect("attached");
         let want = inst.asset().chunks[chunk as usize].centroid;
         assert!(
             (offset.x - want[0]).abs() < 1e-5

@@ -319,7 +319,7 @@ pub fn tween(
         before,
         after: Arc::new(after),
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
@@ -617,12 +617,15 @@ pub fn tools_row(ui: &mut egui::Ui, world: &mut World) {
                 if ui.add(egui::Button::new(label)).clicked() {
                     action = Some(ToolAction::SelectSet(set.name.clone()));
                 }
-                if ui.small_button(tr!("ed-anim-delete", "Delete")).clicked() {
+                if ui
+                    .add(crate::controls::floor_button(ui, tr!("ed-anim-delete", "Delete")))
+                    .clicked()
+                {
                     action = Some(ToolAction::DeleteSet(set.name.clone()));
                 }
             }
             ui.add(
-                egui::TextEdit::singleline(&mut tools.new_set_name)
+                crate::controls::floor_singleline(ui, &mut tools.new_set_name)
                     .hint_text(tr!("ed-anim-set-name", "set name"))
                     .desired_width(90.0),
             );

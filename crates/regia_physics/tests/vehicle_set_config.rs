@@ -168,7 +168,7 @@ fn chassis_mass_and_wheel_count_follow_the_rules() {
     let change = vehicle.set_config(&mut physics, heavy).expect("heavier");
     assert!(change.chassis_updated);
     assert_eq!(motion_bits(&physics, &vehicle), before);
-    let mass = physics.bodies.get(handle.to_handle()).expect("body").mass();
+    let mass = physics.body_snapshot(handle).expect("body").mass;
     assert!(
         (mass - 1800.0).abs() < 1e-2,
         "the body's mass is the new one: {mass}"

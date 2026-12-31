@@ -122,6 +122,8 @@ pub(crate) struct QuadBatch {
     pub(crate) quads: Vec<UiQuad>,
     /// True when `quads` changed since the instance buffer was last filled.
     quads_dirty: bool,
+    /// The largest layer texture side `instances` were written for.
+    effect_side: u32,
     /// Incremented every time a new quad list is installed.
     pub(crate) quads_generation: u64,
     /// Instances currently in `instance_buf` (draw order).
@@ -252,6 +254,8 @@ pub struct UiRenderer {
     layers: crate::group_layer::LayerPool,
     /// What the layers did in the last window draw.
     layer_stats: crate::group_layer::LayerStats,
+    /// [`Self::set_max_effect_side`].
+    max_effect_side: Option<u32>,
     /// The destination-in pipeline of layer masks.
     mask_pipeline: Option<wgpu::RenderPipeline>,
     /// CPU alpha copies of registered images, for mask hit testing.
@@ -280,9 +284,14 @@ pub struct UiRenderer {
     /// Keep a CPU copy of every uploaded image so a device recovery can upload it again
     /// ([`Self::set_keep_images_for_recovery`], ADR-11054).
     keep_for_recovery: bool,
-    /// Bytes of uploaded static images, while [`Self::keep_for_recovery`] is on.
+    /// Explicitly opted out of retaining CPU upload sources ([`Self::set_keep_images_for_recovery`]
+    /// called with `false`). Off by default so images uploaded before `DeviceRecovery` is enabled
+    /// remain restorable when recovery turns on late.
+    discard_image_sources: bool,
+    /// Bytes of uploaded static images, retained unless [`Self::discard_image_sources`] is set.
     kept_static: HashMap<u64, (u32, u32, Vec<u8>)>,
-    /// The last picture of each uploaded dynamic image (shared, not copied), while it is on.
+    /// The last picture of each uploaded dynamic image (shared, not copied), retained unless
+    /// [`Self::discard_image_sources`] is set.
     kept_dynamic: HashMap<u64, (u32, u32, Arc<[u8]>)>,
     /// Ids registered as GPU views ([`Self::add_image_view`]): their owner registers them again.
     view_ids: HashSet<u64>,
@@ -323,8 +332,10 @@ pub(crate) fn reset_overlay_for_device_recovery(world: &mut World) {
     );
 }
 
-/// Turns [`UiRenderer::set_keep_images_for_recovery`] on while the app opts in to device
-/// recovery (`regia_render::DeviceRecovery::max_attempts > 0`).
+/// Updates the recovery-active flag on [`UiRenderer`] from `regia_render::DeviceRecovery`.
+/// Turning `DeviceRecovery` on late still restores previously uploaded images because upload
+/// sources are retained unless the host explicitly opted out via
+/// [`UiRenderer::set_keep_images_for_recovery`]`(false)`.
 pub(crate) fn apply_image_keeping(world: &World) {
     let (Some(shared), Some(recovery)) = (
         world.get_resource::<SharedUiRenderer>(),
@@ -335,7 +346,7 @@ pub(crate) fn apply_image_keeping(world: &World) {
     let keep = recovery.max_attempts > 0;
     let mut ui = shared.lock();
     if ui.keeps_images_for_recovery() != keep {
-        ui.set_keep_images_for_recovery(keep);
+        ui.set_recovery_active(keep);
     }
 }
 
@@ -354,7 +365,7 @@ pub(crate) fn sync_image_keeping(
     let keep = recovery.max_attempts > 0;
     let mut ui = ui.lock();
     if ui.keeps_images_for_recovery() != keep {
-        ui.set_keep_images_for_recovery(keep);
+        ui.set_recovery_active(keep);
     }
 }
 
@@ -377,15 +388,30 @@ impl UiRenderer {
         Arc::new(Mutex::new(Self::default()))
     }
 
-    /// Keeps a CPU copy of every image uploaded from now on (static images: their bytes; dynamic
-    /// ones: the last picture, shared), so [`Self::reset_gpu_for_device_recovery`] can upload
-    /// them again on a new device. [`crate::UiPlugin`] turns it on when the app opts in to
-    /// device recovery (`regia_render::DeviceRecovery::max_attempts > 0`). Off drops the copies.
+    /// Controls whether CPU copies of uploaded images are retained for device recovery (static
+    /// images: their bytes; dynamic ones: the last picture, shared), so
+    /// [`Self::reset_gpu_for_device_recovery`] can upload them again on a new device.
+    ///
+    /// By default a fresh [`UiRenderer`] retains uploaded static and dynamic image sources even
+    /// before `DeviceRecovery` is enabled so late-enabled recovery succeeds without blocking.
+    /// Calling `set_keep_images_for_recovery(false)` explicitly drops the retained copies and
+    /// stops retaining future uploads until turned back on.
     pub fn set_keep_images_for_recovery(&mut self, keep: bool) {
         self.keep_for_recovery = keep;
+        self.discard_image_sources = !keep;
         if !keep {
             self.kept_static.clear();
             self.kept_dynamic.clear();
+        }
+    }
+
+    /// Follows `DeviceRecovery::max_attempts > 0` without discarding retained upload sources when
+    /// recovery is inactive, so enabling recovery later still restores earlier UI images.
+    pub(crate) fn set_recovery_active(&mut self, active: bool) {
+        if active {
+            self.set_keep_images_for_recovery(true);
+        } else {
+            self.keep_for_recovery = false;
         }
     }
 
@@ -783,10 +809,10 @@ impl UiRenderer {
     }
 
     /// Registers an RGBA8 image under `id` (call before the first frame that uses it). Row data
-    /// is sRGB-encoded RGBA, tightly packed. With [`Self::set_keep_images_for_recovery`] on, a
-    /// copy of `data` is kept.
+    /// is sRGB-encoded RGBA, tightly packed. A CPU copy of `data` is retained for device recovery
+    /// unless explicitly disabled with [`Self::set_keep_images_for_recovery`]`(false)`.
     pub fn add_image_rgba(&mut self, device: &RenderDevice, id: u64, width: u32, height: u32, data: &[u8]) {
-        if self.add_static_image(device, id, width, height, data) && self.keep_for_recovery {
+        if self.add_static_image(device, id, width, height, data) && !self.discard_image_sources {
             self.kept_static.insert(id, (width, height, data.to_vec()));
         }
     }
@@ -811,7 +837,7 @@ impl UiRenderer {
         // Counted (pipelines, bind groups): the hitch accounting sees UI creates too.
         let dev = &regia_render::TrackedDevice::observe(&device.device);
         let (w, h) = (width.max(1), height.max(1));
-        let Some(levels) = image_mip_chain(w, h, data) else {
+        let Some(mut levels) = image_mip_chain(w, h, data) else {
             tracing::warn!(
                 target: "regia_ui",
                 "ui image {id}: {} bytes for {w}x{h} RGBA8; not registered",
@@ -819,11 +845,25 @@ impl UiRenderer {
             );
             return false;
         };
+        // An image over the device's limit starts at the first mip that fits. It is sampled by
+        // normalized coordinates and laid out by `image_sizes`, so only detail is lost.
+        let max_side = device.device.limits().max_texture_dimension_2d;
+        let fits = levels.iter().position(|(w, h, _)| *w.max(h) <= max_side);
+        levels.drain(..fits.unwrap_or(0));
+        let Some(&(tw, th, _)) = levels.first() else {
+            return false;
+        };
+        if (tw, th) != (w, h) {
+            tracing::warn!(
+                target: "regia_ui",
+                "ui image {id}: {w}x{h} is over this device's {max_side} px limit; drawn from {tw}x{th}"
+            );
+        }
         let texture = dev.create_texture(&wgpu::TextureDescriptor {
             label: Some("ui image"),
             size: wgpu::Extent3d {
-                width: w,
-                height: h,
+                width: tw,
+                height: th,
                 depth_or_array_layers: 1,
             },
             mip_level_count: u32::try_from(levels.len()).unwrap_or(1),
@@ -889,6 +929,14 @@ impl UiRenderer {
             return false;
         };
         let (w, h) = (width.max(1), height.max(1));
+        let max_side = device.device.limits().max_texture_dimension_2d;
+        if w > max_side || h > max_side {
+            tracing::warn!(
+                target: "regia_ui",
+                "ui dynamic image {id}: {w}x{h} is over the device limit of {max_side}; not registered"
+            );
+            return false;
+        }
         if !premultiply_level0(w, h, data, &mut self.level0_scratch) {
             tracing::warn!(
                 target: "regia_ui",
@@ -1501,9 +1549,12 @@ impl UiRenderer {
             batch.screen_key = Some(key);
         }
 
-        if batch.quads_dirty || batch.instance_buf.is_none() {
+        let max_side = self.effect_side(device);
+        if batch.quads_dirty || batch.instance_buf.is_none() || batch.effect_side != max_side {
             let _span = tracing::trace_span!("ui_upload_instances").entered();
             batch_ranges(&batch.quads, &mut batch.next_instances, &mut batch.ranges);
+            crate::group_layer::write_layer_scales(&mut batch.next_instances, max_side);
+            batch.effect_side = max_side;
             let bytes = (batch.next_instances.len().max(1) as u64) * u64::from(QuadInstance::SIZE);
             let mut full = false;
             if batch.instance_buf.is_none() || batch.instance_cap < bytes {
@@ -1718,7 +1769,11 @@ impl UiRenderer {
                         ];
                         let _span =
                             tracing::trace_span!("ui_group_layer", w = need[0], h = need[1]).entered();
-                        let slot = self.layers.acquire(device, need, &inputs);
+                        let scale = crate::group_layer::layer_scale(inst.size, max_side);
+                        if scale > 1.0 {
+                            layer_stats.reduced += 1;
+                        }
+                        let slot = self.layers.acquire(device, need, scale, max_side, &inputs);
                         stack.push(slot);
                         layer_stats.max_depth = layer_stats.max_depth.max(stack.len() as u32);
                         clear_next = true;
@@ -1766,6 +1821,20 @@ impl UiRenderer {
     /// groups that needed none (opaque, single primitive, empty) and groups over the budget.
     pub fn layer_plan(&self) -> crate::group_layer::LayerPlan {
         self.layer_plan
+    }
+
+    /// The largest texture side a group layer may use on `device`.
+    fn effect_side(&self, device: &RenderDevice) -> u32 {
+        let limit = device.device.limits().max_texture_dimension_2d;
+        self.max_effect_side.map_or(limit, |side| side.min(limit)).max(1)
+    }
+
+    /// Limits the texture side of offscreen group layers to `side` texels (`None`, the default: the
+    /// device's own limit, which also bounds a larger `side`). A layer over it is drawn at a
+    /// reduced scale and stretched back, so its blur and soft shadows lose detail and nothing is
+    /// cut off ([`crate::LayerStats::reduced`], ADR-16019). Use it on devices short of memory.
+    pub fn set_max_effect_side(&mut self, side: Option<u32>) {
+        self.max_effect_side = side;
     }
 
     /// The device objects a new layer slot needs, once the base GPU state exists.
@@ -1883,19 +1952,19 @@ impl UiRenderer {
     fn upload_pending_images(&mut self, device: &RenderDevice) {
         for (id, w, h, data) in std::mem::take(&mut self.pending_images) {
             // The queued bytes become the kept copy: no second copy (ADR-11054).
-            if self.add_static_image(device, id, w, h, &data) && self.keep_for_recovery {
+            if self.add_static_image(device, id, w, h, &data) && !self.discard_image_sources {
                 self.kept_static.insert(id, (w, h, data));
             }
         }
         for (id, w, h, data) in std::mem::take(&mut self.pending_dynamic) {
-            if self.add_dynamic_image(device, id, w, h, &data) && self.keep_for_recovery {
+            if self.add_dynamic_image(device, id, w, h, &data) && !self.discard_image_sources {
                 self.kept_dynamic.insert(id, (w, h, data));
             }
         }
         for (id, w, h, data) in std::mem::take(&mut self.pending_level0) {
             let written = self.write_dynamic_level0(device, id, w, h, &data)
                 || self.add_dynamic_image(device, id, w, h, &data);
-            if written && self.keep_for_recovery {
+            if written && !self.discard_image_sources {
                 self.kept_dynamic.insert(id, (w, h, data));
             }
         }
@@ -2157,12 +2226,13 @@ impl regia_render::OverlayDraw for OverlayShim {
     fn warm(&mut self, device: &RenderDevice, format: wgpu::TextureFormat) {
         // The shader compile can take long: hold the renderer's lock only to read the inputs and
         // to store the result, so a frame that extracts or draws meanwhile does not wait for it.
-        let (inputs, blur_inputs, layer_inputs) = {
+        let (resets, inputs, blur_inputs, layer_inputs) = {
             let mut renderer = match self.renderer.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
             (
+                renderer.device_resets,
                 renderer.warm_inputs(device, format),
                 renderer.backdrop_warm_inputs(device, format),
                 renderer.layer_warm_inputs(),
@@ -2202,6 +2272,11 @@ impl regia_render::OverlayDraw for OverlayShim {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        // A device reset during the compile: these pipelines belong to the lost device, and drawing
+        // with them on the new one is a validation error. The new device compiles its own.
+        if renderer.device_resets != resets {
+            return;
+        }
         if let Some(pipeline) = pipeline {
             renderer.install_pipeline(format, pipeline);
         }
@@ -2267,6 +2342,23 @@ mod dynamic_image_tests {
         let _ = device.device.poll(wgpu::PollType::wait_indefinitely());
         assert_eq!(ui.images[&7].texture.width(), 8);
         assert_eq!(ui.images[&7].texture.height(), 8);
+    }
+
+    /// A picture wider or higher than the device allows is refused instead of being a wgpu
+    /// validation error, which ends the process.
+    #[test]
+    fn a_picture_over_the_device_limit_is_refused() {
+        let device = RenderDevice::shared_headless()
+            .unwrap_or_else(|err| panic!("no headless GPU (install Mesa lavapipe): {err}"));
+        let over = device.device.limits().max_texture_dimension_2d + 1;
+        let handle = UiRenderer::new_handle();
+        let mut ui = handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, w, h) in [(7, over, 1), (8, 1, over)] {
+            ui.queue_dynamic_image(id, w, h, Arc::from(vec![255u8; over as usize * 4]));
+        }
+        ui.warm(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert!(!ui.images.contains_key(&7));
+        assert!(!ui.images.contains_key(&8));
     }
 }
 
@@ -2420,10 +2512,16 @@ mod device_reset_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let a = device();
         let mut ui = UiRenderer::default();
+        // Explicitly opt out of retaining CPU upload sources.
+        ui.set_keep_images_for_recovery(false);
         ui.queue_image_rgba(7, 4, 4, solid([255, 0, 0, 255], 4, 4));
         ui.set_quads(quads());
         let _ = frame(&a, &mut ui);
-        assert_eq!(ui.unrestorable_images(), 1, "keeping was off at the upload");
+        assert_eq!(
+            ui.unrestorable_images(),
+            1,
+            "keeping was explicitly disabled at the upload"
+        );
         // A render-to-texture view of the game's.
         let view_target = OffscreenTarget::new(&a, 4, 4);
         ui.add_image_view(&a, 9, view_target.view());
@@ -2432,7 +2530,7 @@ mod device_reset_tests {
             1,
             "a view is its owner's to register again"
         );
-        // Keeping turned on later does not cover images already uploaded.
+        // Re-enabling keeping later does not recover an image whose copy was explicitly dropped.
         ui.set_keep_images_for_recovery(true);
         assert_eq!(ui.unrestorable_images(), 1);
         let reset = ui.reset_gpu_for_device_recovery();
@@ -2447,5 +2545,92 @@ mod device_reset_tests {
         ui.queue_image_rgba(7, 4, 4, solid([255, 0, 0, 255], 4, 4));
         let _ = frame(&b, &mut ui);
         assert_eq!(ui.unrestorable_images(), 0);
+    }
+
+    #[test]
+    fn kib_render_upload_recovery_late_enabled_ui_overlay_restores_without_blocking() {
+        let _serial = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let a = device();
+        let mut ui = UiRenderer::default();
+        assert!(
+            !ui.keeps_images_for_recovery(),
+            "recovery keeping starts off before DeviceRecovery is enabled"
+        );
+        // Upload static and dynamic UI images before DeviceRecovery is turned on.
+        ui.queue_image_rgba(7, 4, 4, solid([255, 0, 0, 255], 4, 4));
+        ui.queue_dynamic_image(8, 4, 4, Arc::from(solid([0, 0, 255, 255], 4, 4)));
+        ui.set_quads(quads());
+        assert_picture(&frame(&a, &mut ui), "device A before late recovery opt-in");
+
+        // Now turn DeviceRecovery on late (after UI has already drawn).
+        let mut world = regia_app::prelude::World::new();
+        let shared = super::SharedUiRenderer(Arc::new(std::sync::Mutex::new(ui)));
+        world.insert_resource(shared.clone());
+        world.insert_resource(regia_render::DeviceRecovery { max_attempts: 1 });
+        super::apply_image_keeping(&world);
+
+        assert!(
+            !super::overlay_cannot_follow_new_device(&world),
+            "late-enabled DeviceRecovery must not be blocked by regia_ui.overlay"
+        );
+        {
+            let guard = shared.lock();
+            assert!(guard.keeps_images_for_recovery());
+            assert_eq!(guard.unrestorable_images(), 0);
+        }
+
+        let reset = shared.lock().reset_gpu_for_device_recovery();
+        assert_eq!(reset.images_restored, 2);
+        assert!(reset.images_lost.is_empty());
+
+        let b = device();
+        assert_ne!(a.device_id(), b.device_id());
+        drop(a);
+        assert_picture(
+            &frame(&b, &mut shared.lock()),
+            "device B after late-enabled recovery",
+        );
+
+        // Refusal control: explicitly disabling image keeping drops copies and blocks recovery.
+        {
+            let mut guard = shared.lock();
+            guard.set_keep_images_for_recovery(false);
+            assert_eq!(guard.unrestorable_images(), 2);
+        }
+        assert!(super::overlay_cannot_follow_new_device(&world));
+    }
+
+    /// A reset while [`OverlayShim::warm`] compiles off the lock: the pipelines it finishes belong
+    /// to the old device and are dropped.
+    #[test]
+    fn a_warm_that_a_reset_overtakes_installs_nothing() {
+        use regia_render::OverlayDraw as _;
+        let _serial = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let a = device();
+        let handle = UiRenderer::new_handle();
+        let lock = || handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::thread::scope(|scope| {
+            let warm =
+                scope.spawn(|| super::OverlayShim::new(handle.clone()).warm(&a, OffscreenTarget::FORMAT));
+            // The warm makes the shader module on the lock, then compiles without it.
+            while lock().shader.is_none() {
+                std::thread::yield_now();
+            }
+            let _ = lock().reset_gpu_for_device_recovery();
+            assert!(warm.join().is_ok(), "the warm finishes");
+        });
+        assert!(!lock().is_warm(OffscreenTarget::FORMAT));
+        assert!(!lock().is_warm(crate::group_layer::LAYER_FORMAT));
+        assert!(lock().mask_pipeline.is_none());
+        // The renderer draws on the new device.
+        let b = device();
+        let mut ui = lock();
+        ui.queue_image_rgba(7, 4, 4, solid([255, 0, 0, 255], 4, 4));
+        ui.set_quads(quads());
+        let _ = frame(&b, &mut ui);
     }
 }

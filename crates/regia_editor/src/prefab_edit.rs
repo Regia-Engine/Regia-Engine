@@ -35,6 +35,7 @@ use regia_scene::prelude::{
 };
 use regia_scene::spawn::UnknownTypePolicyOption;
 
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::command::UndoStack;
 use crate::content::prefab_asset_id;
 use crate::level_io::{self, OpenLevel};
@@ -46,6 +47,10 @@ pub struct PrefabEditMode {
     pub path: Option<PathBuf>,
     /// The file's stable asset id (instances reference it).
     asset: Option<Guid>,
+    /// The file as it was opened or last saved (`None` for a generated prefab).
+    disk: Option<DiskBase>,
+    /// The last save was refused because the file changed on disk: the toolbar offers Keep mine.
+    pub(crate) disk_conflict: bool,
     /// The edit level's contents and open state, restored on close.
     stash: Option<StashedLevel>,
     /// Status line for the shell / agent replies.
@@ -240,6 +245,14 @@ impl PrefabEditMode {
     #[must_use]
     pub fn has_dirty_stashed_level(&self) -> bool {
         self.stash.as_ref().is_some_and(|stash| stash.dirty)
+    }
+
+    /// A copy of the level parked during prefab editing.
+    #[must_use]
+    pub fn stashed_level(&self) -> Option<Level> {
+        self.stash
+            .as_ref()
+            .map(|stash| Level::from_scene_file(stash.open.id, stash.scene.clone()))
     }
 
     /// The level parked during prefab editing, without cloning its scene.
@@ -598,9 +611,17 @@ fn enter_prefab_edit_with(
     }
     let text = match recovered {
         Some(text) => text.to_string(),
-        None => std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+        None => regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
     };
     let file = SceneFile::from_ron_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+    let disk = match (generated, recovered) {
+        (Some(_), _) => None,
+        (None, None) => Some(DiskBase::new(path, text.into_bytes())),
+        // The recovered text may be older than the file, which nothing has read since: the file as
+        // it is now is what a save replaces.
+        (None, Some(_)) => Some(DiskBase::read(path)?),
+    };
     let asset = match generated {
         Some(asset) => asset,
         None => prefab_asset_id(path)?.0,
@@ -622,6 +643,8 @@ fn enter_prefab_edit_with(
     world.insert_resource(PrefabEditMode {
         path: Some(path.to_path_buf()),
         asset: Some(asset),
+        disk,
+        disk_conflict: false,
         stash: Some(StashedLevel { scene, open, dirty }),
         toast: if generated.is_some() {
             format!(
@@ -745,8 +768,18 @@ fn enter_prefab_edit_with(
 ///
 /// When not in prefab mode, the contents are not a single-root scene, or IO fails. When the file
 /// was written but the live instances cannot spawn from the new template (it nests itself), the
-/// instances keep the previous template and the error says the file was saved.
+/// instances keep the previous template and the error says the file was saved. When the file
+/// changed on disk since it was opened or saved, nothing is written and the edits stay open.
 pub fn save_prefab(world: &mut World) -> Result<usize, String> {
+    save_prefab_with(world, false)
+}
+
+/// [`save_prefab`]; with `overwrite` ("keep mine") a file that changed on disk is replaced too.
+///
+/// # Errors
+///
+/// As [`save_prefab`].
+pub fn save_prefab_with(world: &mut World, overwrite: bool) -> Result<usize, String> {
     let mode = world.get_resource::<PrefabEditMode>().cloned();
     let Some(mode) = mode.filter(|mode| mode.path.is_some()) else {
         return Err("not editing a prefab".to_string());
@@ -772,7 +805,21 @@ pub fn save_prefab(world: &mut World) -> Result<usize, String> {
         ));
     }
     // The editor's shared atomic write: the temp file never outlives a failed save (ADR-7412).
-    crate::atomic_write::write_atomic(&path, text.as_bytes())?;
+    let saved = save_checked(&path, mode.disk.as_ref(), Some(text.as_bytes()), overwrite);
+    if let Some(mut mode) = world.get_resource_mut::<PrefabEditMode>() {
+        mode.disk_conflict = matches!(saved, Err(CheckedSaveError::Conflict { .. }));
+        if let Ok(saved) = &saved {
+            mode.disk = Some(saved.base.clone());
+        }
+    }
+    saved.map_err(|e| match e {
+        CheckedSaveError::Conflict { path } => format!(
+            "{} changed on disk since it was opened or saved; nothing was written (keep mine overwrites it, \
+             a close without saving drops the edits)",
+            path.display()
+        ),
+        e => e.to_string(),
+    })?;
     // The file holds the edit: the prefab is clean until the next one.
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
@@ -787,9 +834,9 @@ pub fn save_prefab(world: &mut World) -> Result<usize, String> {
         .get_resource_or_insert_with::<PrefabLibrary>(PrefabLibrary::default)
         .insert(template);
 
-    // Re-instantiate every live instance of this prefab (instances update). When they cannot
-    // spawn from the saved template, they keep the previous one and the save says so.
-    let respawned = respawn_instances(world, &[asset], &before);
+    // Re-instantiate every live instance of this prefab and of the variants built on it. When they
+    // cannot spawn from the saved template, they keep the previous one and the save says so.
+    let respawned = crate::prefab_variant_edit::respawn_with_dependents(world, asset, &before);
     // Edit in place: the rebuilt context instances are context again (pass or fail).
     refresh_context(world);
     let updated = respawned.map_err(|e| format!("saved {}, but {e}", path.display()))?;
@@ -978,7 +1025,11 @@ pub(crate) fn reload_session_from_disk(world: &mut World) -> Result<bool, String
     };
     let stack = world.remove_resource::<UndoStack>();
     let result = exit_prefab_edit(world, false).and_then(|()| enter_prefab_edit(world, &path));
-    if let Some(stack) = stack {
+    // When the prefab did not open again, the level is back with a history of its own, which says
+    // whether the level has unsaved edits; the session's history has nothing left to undo.
+    if let Some(stack) = stack
+        && (in_prefab_mode(world) || !world.contains_resource::<UndoStack>())
+    {
         world.insert_resource(stack);
     }
     result.map(|()| true)
@@ -1003,7 +1054,7 @@ pub fn reload_prefab_file(world: &mut World, path: &Path) -> Result<usize, Strin
     }
     // The editor's own Apply-override write (ADR-7203): the instances already match it.
     if let Some(echo) = world.get_resource::<crate::prefab_link::PrefabWriteEcho>()
-        && std::fs::read_to_string(path).is_ok_and(|text| echo.is_echo(path, &text))
+        && regia_agent::confined_fs::read_to_string(path).is_ok_and(|text| echo.is_echo(path, &text))
     {
         return Ok(0);
     }
@@ -1015,7 +1066,8 @@ pub fn reload_prefab_file(world: &mut World, path: &Path) -> Result<usize, Strin
             crate::prefab_variant_edit::register_prefab_file(world, path).map_err(|e| e.to_string())?;
         return crate::prefab_variant_edit::respawn_with_dependents(world, asset, &before);
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = regia_agent::confined_fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let file = regia_scene::prelude::SceneFile::from_ron_str(&text).map_err(|e| format!("{e}"))?;
     let asset = prefab_asset_id(path)?.0;
     let registry = world.resource::<regia_ecs::reflect::AppTypeRegistry>().clone();
@@ -2176,6 +2228,123 @@ mod tests {
             world.get::<regia_scene::prelude::Visibility>(instance).copied(),
             Some(regia_scene::prelude::Visibility::Hidden),
             "other-level instance becomes visible again after exit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Moves the entity named `name` to height `y`.
+    fn raise(world: &mut World, name: &str, y: f32) {
+        let entity = entity_of(world, name);
+        world.entity_mut(entity).insert(Transform {
+            translation: regia_core::math::Vec3::new(0.0, y, 0.0),
+            ..Transform::default()
+        });
+        world.resource_mut::<UndoStack>().mark_dirty();
+    }
+
+    /// A prefab file changed on disk since it was opened or saved is not overwritten: the save is
+    /// refused, the file and the open edits stay. That holds for a recovered autosave too.
+    #[test]
+    fn a_prefab_save_never_overwrites_a_file_changed_on_disk() {
+        let dir = temp_project("prefab-save-changed");
+        let mut app = app_with_level(&dir);
+        let world = app.world_mut();
+        let path = write_prefab(&dir, "crate");
+        let original = std::fs::read_to_string(&path).expect("text");
+        let other = original.replace("(0.0, 1.0, 0.0)", "(0.0, 9.0, 0.0)");
+        assert_ne!(other, original);
+
+        enter_prefab_edit(world, &path).expect("enter");
+        for y in [2.0, 3.0] {
+            raise(world, "Child", y);
+            save_prefab(world).expect("the file is as last seen");
+        }
+        raise(world, "Child", 4.0);
+        std::fs::write(&path, &other).expect("outside change");
+        let err = save_prefab(world).expect_err("the file changed on disk");
+        assert!(err.contains("changed on disk"), "{err}");
+        exit_prefab_edit(world, true).expect_err("save and close is refused too");
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), other);
+        assert!(is_dirty(world) && in_prefab_mode(world), "the edits stay open");
+        exit_prefab_edit(world, false).expect("exit");
+
+        enter_prefab_edit_with_text(world, &path, &original).expect("recover");
+        save_prefab(world).expect("a recovered edit saves over the file it was opened on");
+        raise(world, "Child", 5.0);
+        std::fs::remove_file(&path).expect("outside delete");
+        save_prefab(world).expect_err("the file is gone");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving a prefab open in place updates the instances of the variants built on it as well.
+    #[test]
+    fn a_save_in_place_updates_the_instances_of_variants() {
+        let dir = temp_project("prefab-save-variants");
+        let mut app = app_with_level(&dir);
+        let world = app.world_mut();
+        let path = write_prefab(&dir, "crate");
+        let variant = dir.join("assets/props/red.variant.ron");
+        let asset =
+            crate::prefab_variant_edit::create_prefab_variant(world, &path, &variant, None).expect("variant");
+        let at = regia_core::math::Vec3::ZERO;
+        let plain = crate::content::spawn_prefab_asset(world, &path, at).expect("instance");
+        crate::content::spawn_prefab_asset(world, &variant, at).expect("variant instance");
+        enter_prefab_edit_in_context(world, plain).expect("in place");
+        let child_guid = Guid::from_u128(0x8b6f_2a11_0000_4000_8000_0000_0000_0002u128);
+        let child = world
+            .query_filtered::<(Entity, &regia_scene::prelude::EntityGuid), Without<regia_scene::prefab::PrefabLink>>()
+            .iter(world)
+            .find(|(_, guid)| guid.0 == child_guid)
+            .map(|(entity, _)| entity)
+            .expect("the open prefab's child");
+        world
+            .get_mut::<Transform>(child)
+            .expect("transform")
+            .translation
+            .y = 2.5;
+        save_prefab(world).expect("save");
+
+        let of_variant: Vec<Entity> = world
+            .query::<(Entity, &PrefabInstance)>()
+            .iter(world)
+            .filter(|(_, instance)| instance.prefab_guid() == asset)
+            .map(|(entity, _)| entity)
+            .collect();
+        assert_eq!(of_variant.len(), 1);
+        let links: Vec<(Entity, f32)> = world
+            .query::<(Entity, &regia_scene::prefab::PrefabLink, &Transform)>()
+            .iter(world)
+            .filter(|(_, link, _)| link.guid() == child_guid)
+            .map(|(entity, _, transform)| (entity, transform.translation.y))
+            .collect();
+        let heights: Vec<f32> = links
+            .into_iter()
+            .filter(|(entity, _)| is_under(world, *entity, of_variant[0]))
+            .map(|(_, y)| y)
+            .collect();
+        assert_eq!(heights, [2.5]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session whose file no longer loads ends in the level, with the level's own unsaved edits
+    /// marked, not with the closed prefab's clean history.
+    #[test]
+    fn a_failed_session_reload_keeps_the_level_dirty() {
+        let dir = temp_project("prefab-reload-fail");
+        let mut app = app_with_level(&dir);
+        let world = app.world_mut();
+        let path = write_prefab(&dir, "crate");
+        world.resource_mut::<UndoStack>().mark_dirty();
+        enter_prefab_edit(world, &path).expect("enter");
+        assert!(!world.resource::<UndoStack>().is_dirty(), "the prefab is clean");
+        assert!(reload_session_from_disk(world).expect("reload"));
+        std::fs::write(&path, "not a prefab").expect("break it");
+        reload_session_from_disk(world).expect_err("the file does not load");
+        assert!(!in_prefab_mode(world));
+        assert!(
+            world.resource::<UndoStack>().is_dirty(),
+            "the level still has its unsaved edits"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

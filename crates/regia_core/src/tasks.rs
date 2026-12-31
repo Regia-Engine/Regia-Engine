@@ -145,6 +145,15 @@ pub fn init(options: TaskPoolOptions) -> TaskPoolSizes {
     sizes
 }
 
+/// Builds a pool of `threads` worker threads named `name`, separate from the three global pools.
+///
+/// For work that needs a fixed thread count regardless of the global pool sizes, such as a schedule
+/// executor measured at a chosen width. The threads stop when the last handle to the pool drops.
+#[must_use]
+pub fn dedicated_pool(threads: usize, name: &str) -> TaskPool {
+    build(threads, name)
+}
+
 /// The pool sizes, or `None` before [`init`].
 pub fn sizes() -> Option<TaskPoolSizes> {
     SIZES.get().copied()

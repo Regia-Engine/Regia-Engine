@@ -114,14 +114,32 @@ spatial cloud transmittance map; sky light follows its separate overcast rule. G
 defaults remain off. `render.set_clouds` can override these switches after startup; the demo
 does not reset them each frame.
 
+## Dusk and night (ADR-14787)
+
+The scene's `sky.ron` authors one sky body, the Earth's moon: 0.52° across, albedo 0.12, 25° up in the east, with no
+authored fill. On Medium, High and Ultra (the physical-atmosphere tiers) its reflected sunlight lights the ground
+(about 0.3 lux at full phase, `render.lights` `night_light.fill_lux`) and the night air around the horizon
+(`NIGHT_AIR_HORIZON` × its lux / π, `night_light.night_air_cd_m2`, cd/m²). The
+twilight tables carry the light through civil and nautical dusk; the moonlit air and the stars fade in as the sun
+sinks from -1.15° to -6.9°, so the sunset crossing does not step. A level without a light-giving sky body has a dark
+night sky with stars and no glow. The fixed-sky tiers (Low, Deck, phones) do not draw the moon and keep a fixed
+daylight sky light at night, a known issue.
+
+`samples/showcase/tests/dusk_agent.rs` sweeps the clock at day 80, latitude 46° and the scene's camera on Low and High
+(`demo.set_quality`, `play.pause`, `demo.set_time_of_day`, 120 `play.step` frames, `seeing.screenshot` offscreen with
+neutral calibration) and records, per hour, the sun elevation, `render.get_exposure`, `render.lights`,
+`render.get_gi_mode`, the weather and the ground and sky luma of the frame. Set `REGIA_DUMP_DIR` to keep the frames and
+the table; the `#[ignore]`d `dusk_continuous_sweep_captures` writes 17:00 to 22:00 in quarter hours.
+
 ## The player's range (ADR-5419)
 
 The panel keeps the player where the forest looks right; agent calls keep the whole range.
 
 - **Hour:** held between sunrise and sunset of the chosen day and latitude (`showcase::demo::sun::daylight_hours`, the
   sun at least `PLAYER_MIN_SUN_ELEVATION` = 0 rad high; solar noon in a polar night). Moving the day slider pulls the
-  hour into that day's daylight. About half an hour after sunset the ground renders black on every tier (the scene
-  has no night lighting), so the slider stops at sunset.
+  hour into that day's daylight. The slider still stops at sunset: on the physical-atmosphere tiers the scene's moon
+  (below) lights the dusk and night ground, but the fixed-sky tiers keep their daylight sky light at every hour.
+  Agent calls (`demo.set_time_of_day`) reach the whole day.
 - **Sky:** cloud cover up to `PLAYER_MAX_COVERAGE` = 1.0, including a fully obscuring deck,
   and the dry preset buttons clear, fair and cloudy (`PLAYER_WEATHER_PRESETS`).
 

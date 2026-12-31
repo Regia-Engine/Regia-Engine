@@ -239,6 +239,18 @@ ed-action-abilities-asset-redo = Wiederholen
 ed-action-abilities-asset-undo = Rückgängig
 
 # agent_parity.rs
+# regia-source: a4c7686ee6d5b2f1
+ed-action-activity-archive-close = Archiv schließen
+
+# agent_parity.rs
+# regia-source: a082035cf722b5d3
+ed-action-activity-archive-open = Archiv öffnen
+
+# agent_parity.rs
+# regia-source: e5f11ae418809ae3
+ed-action-activity-archive-refresh = Archive aktualisieren
+
+# agent_parity.rs
 # regia-source: 845f555b5db7d4f0
 ed-action-activity-select = Entität auswählen
 
@@ -251,8 +263,32 @@ ed-action-agent-acknowledge = Bestätigen
 ed-action-agent-approve = Plan genehmigen
 
 # agent_parity.rs
+# regia-source: 938ac344e7b37d6e
+ed-action-agent-changes-save-level = Level speichern
+
+# agent_parity.rs
+# regia-source: 13be1af9766661e9
+ed-action-agent-changes-session-accept = Annehmen
+
+# agent_parity.rs
+# regia-source: 123da0f92f97dd86
+ed-action-agent-changes-session-reject = Ablehnen
+
+# agent_parity.rs
+# regia-source: 81ecf2d4386b8e84
+ed-action-agent-continue-budget = Fortfahren
+
+# agent_parity.rs
+# regia-source: 8e9b7363d30ce411
+ed-action-agent-create-brief = Kurzbeschreibung anlegen
+
+# agent_parity.rs
 # regia-source: b9590516976f1ba2
 ed-action-agent-mode = Sitzungsmodus
+
+# agent_parity.rs
+# regia-source: 7c07ec031cfd675d
+ed-action-agent-open-brief = Kurzbeschreibung öffnen
 
 # agent_parity.rs
 # regia-source: 3696d74a4150d1e1
@@ -271,6 +307,22 @@ ed-action-agent-preferences = Einstellungen öffnen
 ed-action-agent-reject = Plan ablehnen
 
 # agent_parity.rs
+# regia-source: e2b52dcfef37bb90
+ed-action-agent-retry-turn = Schritt wiederholen
+
+# agent_parity.rs
+# regia-source: c5b9ddbbb4128d67
+ed-action-agent-seat-allow = Für diese Sitzung erlauben
+
+# agent_parity.rs
+# regia-source: d2208cd1a767644b
+ed-action-agent-seat-disconnect = Trennen
+
+# agent_parity.rs
+# regia-source: d9ad53251f2330a5
+ed-action-agent-seat-stop = Stoppen
+
+# agent_parity.rs
 # regia-source: 57adf424d57c8a0f
 ed-action-agent-send = Senden
 
@@ -287,6 +339,10 @@ ed-action-agent-staged-approve-all = Alle vorgemerkten Aufrufe genehmigen
 ed-action-agent-staged-check = Vorgemerkten Aufruf einbeziehen
 
 # agent_parity.rs
+# regia-source: 712f23767812156f
+ed-action-agent-staged-preview = Vorschau geprüfter Aufrufe
+
+# agent_parity.rs
 # regia-source: 97e1fb9eefd0cdea
 ed-action-agent-staged-reject = Markierte Aufrufe ablehnen
 
@@ -301,6 +357,18 @@ ed-action-agent-start = Starten
 # agent_parity.rs
 # regia-source: d9ad53251f2330a5
 ed-action-agent-stop = Stoppen
+
+# agent_parity.rs
+# regia-source: 61bd58c0eb01daf6
+ed-action-agent-task-session = Neue Sitzung für eine Aufgabe…
+
+# agent_parity.rs
+# regia-source: 42abee23b3694242
+ed-action-agent-undo-turn = Schritt rückgängig machen
+
+# agent_parity.rs
+# regia-source: fcd46f4530a33863
+ed-action-agent-undo-turn-force = Diese ebenfalls rückgängig machen
 
 # agent_parity.rs
 # regia-source: c16e00a7a8b2fde2
@@ -359,6 +427,18 @@ ed-action-asset-panels-show-field = Feld anzeigen
 ed-action-asset-viewer-add-collision = Einfache Kollision hinzufügen
 
 # agent_parity.rs
+# regia-source: a7434d46fb6b474b
+ed-action-asset-viewer-attach-add = Befestigungspunkt hinzufügen
+
+# agent_parity.rs
+# regia-source: ea4f08110bb8f15d
+ed-action-asset-viewer-attach-remove = Entfernen
+
+# agent_parity.rs
+# regia-source: 60320a18282b2b33
+ed-action-asset-viewer-attach-rename = Umbenennen
+
+# agent_parity.rs
 # regia-source: 6e80f12c3626ba37
 ed-action-asset-viewer-lightmap-uv = Lightmap-UV erzeugen
 
@@ -387,6 +467,98 @@ ed-action-asset-viewer-overlay-uv1 = UV1
 ed-action-blockout-bake = In Mesh backen
 
 # agent_parity.rs
+# regia-source: 5c041bce4833e5c8
+ed-action-blockout-grid-cell-back = Zelle hinten
+
+# agent_parity.rs
+# regia-source: 69f272bca59d39fb
+ed-action-blockout-grid-cell-down = Zelle runter
+
+# agent_parity.rs
+# regia-source: 6a04c40cf620093c
+ed-action-blockout-grid-cell-forward = Zelle vorn
+
+# agent_parity.rs
+# regia-source: 3e02507afcfeaae6
+ed-action-blockout-grid-cell-left = Zelle links
+
+# agent_parity.rs
+# regia-source: 54a02042f59ef93b
+ed-action-blockout-grid-cell-right = Zelle rechts
+
+# agent_parity.rs
+# regia-source: 5776024e4d7cd45a
+ed-action-blockout-grid-cell-up = Zelle hoch
+
+# agent_parity.rs
+# regia-source: dcdef8432ea90c17
+ed-action-blockout-grid-coarser = Gröbere Zellen
+
+# agent_parity.rs
+# regia-source: fec92af1e4c416a7
+ed-action-blockout-grid-face-neg-i = Fläche minus I
+
+# agent_parity.rs
+# regia-source: fec92bf1e4c4185a
+ed-action-blockout-grid-face-neg-j = Fläche minus J
+
+# agent_parity.rs
+# regia-source: fec92cf1e4c41a0d
+ed-action-blockout-grid-face-neg-k = Fläche minus K
+
+# agent_parity.rs
+# regia-source: fe9871ada745022f
+ed-action-blockout-grid-face-pos-i = Fläche plus I
+
+# agent_parity.rs
+# regia-source: fe9872ada74503e2
+ed-action-blockout-grid-face-pos-j = Fläche plus J
+
+# agent_parity.rs
+# regia-source: fe9873ada7450595
+ed-action-blockout-grid-face-pos-k = Fläche plus K
+
+# agent_parity.rs
+# regia-source: 0d7a34c848b2dce0
+ed-action-blockout-grid-fewer = Weniger Blöcke
+
+# agent_parity.rs
+# regia-source: b42005c6fb9dd218
+ed-action-blockout-grid-finer = Feinere Zellen
+
+# agent_parity.rs
+# regia-source: 00589ee71157321a
+ed-action-blockout-grid-front = Frontenebene
+
+# agent_parity.rs
+# regia-source: 7bcef84299d2432c
+ed-action-blockout-grid-ground = Bodenebene
+
+# agent_parity.rs
+# regia-source: 574271baaa500ea6
+ed-action-blockout-grid-more = Mehr Blöcke
+
+# agent_parity.rs
+# regia-source: e7bd89c54b0dd3e8
+ed-action-blockout-grid-plane-back = Ebene zurück
+
+# agent_parity.rs
+# regia-source: d5d551d9e30872dc
+ed-action-blockout-grid-plane-forward = Ebene vor
+
+# agent_parity.rs
+# regia-source: b1dd7b5be59537e4
+ed-action-blockout-grid-pull = Blöcke ziehen
+
+# agent_parity.rs
+# regia-source: ef2e1fb5cc3fe011
+ed-action-blockout-grid-push = Blöcke schieben
+
+# agent_parity.rs
+# regia-source: eaf6616e2228a36c
+ed-action-blockout-grid-side = Seitenebene
+
+# agent_parity.rs
 # regia-source: 2ceb11be2290bb1b
 ed-action-close-cancel = Abbrechen
 
@@ -401,6 +573,10 @@ ed-action-close-save-and-exit = Speichern und beenden
 # agent_parity.rs
 # regia-source: 13be1af9766661e9
 ed-action-collab-accept = Annehmen
+
+# agent_parity.rs
+# regia-source: d9add8f4736a63ed
+ed-action-collab-export-log = Sitzungsprotokoll exportieren
 
 # agent_parity.rs
 # regia-source: 6b05f9d8801fc14f
@@ -419,8 +595,16 @@ ed-action-collab-jump = Springen zu
 ed-action-collab-leave = Verlassen
 
 # agent_parity.rs
+# regia-source: f66b4c2f9298ab0c
+ed-action-collab-log-author = Autor im Protokoll
+
+# agent_parity.rs
 # regia-source: 123da0f92f97dd86
 ed-action-collab-reject = Ablehnen
+
+# agent_parity.rs
+# regia-source: 7d61376257220dab
+ed-action-collab-scope = Berechtigungen
 
 # agent_parity.rs
 # regia-source: b233557012dcb328
@@ -495,56 +679,16 @@ ed-action-content-clash-replace = Ersetzen
 ed-action-content-clash-skip = Überspringen
 
 # agent_parity.rs
-# regia-source: af0421dcb5ed8014
-ed-action-content-create-variant = Variante erstellen …
-
-# agent_parity.rs
 # regia-source: b0f3327210fe18fc
 ed-action-content-columns = Spalten
 
 # agent_parity.rs
-# regia-source: 35371cf754b708ad
-ed-action-content-export-csv = CSV exportieren …
+# regia-source: c20ce6928467ab31
+ed-action-content-convert-level-dir = In eine Datei pro Entität umwandeln
 
 # agent_parity.rs
-# regia-source: 11bae62fc7a31175
-ed-action-content-extension-columns = Erweiterungsspalten
-
-# agent_parity.rs
-# regia-source: 8f87b6ade6959c2f
-ed-action-content-flat-view = Flache Ansicht
-
-# agent_parity.rs
-# regia-source: a7245d06cdc19d76
-ed-action-content-lock-folder = Ordner sperren
-
-# agent_parity.rs
-# regia-source: 9ade9d924d5ec508
-ed-action-content-make-material = Material erstellen
-
-# agent_parity.rs
-# regia-source: 2ceb11be2290bb1b
-ed-action-content-make-material-cancel = Abbrechen
-
-# agent_parity.rs
-# regia-source: 452a74ca1cbd42f4
-ed-action-content-new-browser = Neuer Inhaltsbrowser
-
-# agent_parity.rs
-# regia-source: bcab2bdd0b2f4c52
-ed-action-content-place-at-click = Hier platzieren
-
-# agent_parity.rs
-# regia-source: 6be570d977049e98
-ed-action-content-replace-selected = Auswahl ersetzen
-
-# agent_parity.rs
-# regia-source: 8a7bee24f1eeaff1
-ed-action-content-sort = Sortieren
-
-# agent_parity.rs
-# regia-source: 32052f8d1685196c
-ed-action-content-sort-direction = Sortierrichtung
+# regia-source: af0421dcb5ed8014
+ed-action-content-create-variant = Variante erstellen …
 
 # agent_parity.rs
 # regia-source: ff3fc581003789d7
@@ -575,6 +719,22 @@ ed-action-content-duplicate = Duplizieren
 ed-action-content-edit-in-grid = Im Raster bearbeiten
 
 # agent_parity.rs
+# regia-source: e77a9c214a8e803a
+ed-action-content-edit-uv-layout = UV-Layout bearbeiten
+
+# agent_parity.rs
+# regia-source: 35371cf754b708ad
+ed-action-content-export-csv = CSV exportieren …
+
+# agent_parity.rs
+# regia-source: 11bae62fc7a31175
+ed-action-content-extension-columns = Erweiterungsspalten
+
+# agent_parity.rs
+# regia-source: 8f87b6ade6959c2f
+ed-action-content-flat-view = Flache Ansicht
+
+# agent_parity.rs
 # regia-source: 43c3f6ab9d5650ed
 ed-action-content-folder-audit = Als CSV prüfen
 
@@ -599,12 +759,32 @@ ed-action-content-import-settings = Importeinstellungen …
 ed-action-content-lightmap-uv = Lightmap-UV erzeugen
 
 # agent_parity.rs
+# regia-source: a7245d06cdc19d76
+ed-action-content-lock-folder = Ordner sperren
+
+# agent_parity.rs
+# regia-source: 9ade9d924d5ec508
+ed-action-content-make-material = Material erstellen
+
+# agent_parity.rs
+# regia-source: 2ceb11be2290bb1b
+ed-action-content-make-material-cancel = Abbrechen
+
+# agent_parity.rs
 # regia-source: aa43fab6f8d0bfa4
 ed-action-content-nav-preview = Navigationsvorschau hier erzeugen
 
 # agent_parity.rs
+# regia-source: 452a74ca1cbd42f4
+ed-action-content-new-browser = Neuer Inhaltsbrowser
+
+# agent_parity.rs
 # regia-source: da86da270b6c37b2
 ed-action-content-open-model-prefab = Generiertes Prefab öffnen
+
+# agent_parity.rs
+# regia-source: bcab2bdd0b2f4c52
+ed-action-content-place-at-click = Hier platzieren
 
 # agent_parity.rs
 # regia-source: 530be3201966eae2
@@ -613,6 +793,18 @@ ed-action-content-prefab-from-model = Prefab aus Modell erstellen
 # agent_parity.rs
 # regia-source: 5d30a25b86233720
 ed-action-content-reimport-with-options = Mit Optionen erneut importieren …
+
+# agent_parity.rs
+# regia-source: 6be570d977049e98
+ed-action-content-replace-selected = Auswahl ersetzen
+
+# agent_parity.rs
+# regia-source: 8a7bee24f1eeaff1
+ed-action-content-sort = Sortieren
+
+# agent_parity.rs
+# regia-source: 32052f8d1685196c
+ed-action-content-sort-direction = Sortierrichtung
 
 # agent_parity.rs
 # regia-source: 86ad80163fad282b
@@ -639,8 +831,16 @@ ed-action-create-directional-light = Richtungslicht
 ed-action-create-fog-volume = Nebelvolumen
 
 # agent_parity.rs
+# regia-source: 821ed2b4a6fdadbe
+ed-action-create-lake = See
+
+# agent_parity.rs
 # regia-source: 63f8876c5793aaee
 ed-action-create-nav-link = Navigationsverbindung
+
+# agent_parity.rs
+# regia-source: 47be77550ba08f6e
+ed-action-create-ocean-edge = Meeresküste
 
 # agent_parity.rs
 # regia-source: 25c6c6f0b3de44bc
@@ -661,6 +861,10 @@ ed-action-create-rect-light = Rechtecklicht
 # agent_parity.rs
 # regia-source: 347236d3cdaeca7e
 ed-action-create-reflection-capture = Reflexionsaufnahme
+
+# agent_parity.rs
+# regia-source: a25fe2b975163031
+ed-action-create-river = Fluss
 
 # agent_parity.rs
 # regia-source: 2de969afacdaa7a6
@@ -703,6 +907,10 @@ ed-action-drawer-dock = Andocken
 ed-action-edit-copy = Kopieren
 
 # agent_parity.rs
+# regia-source: 93cf6083224b70cd
+ed-action-edit-copy-attributes = Attribute kopieren
+
+# agent_parity.rs
 # regia-source: 0bc31719aa7a8f43
 ed-action-edit-cut = Ausschneiden
 
@@ -723,8 +931,20 @@ ed-action-edit-paste = Einfügen
 ed-action-edit-paste-as-child = Als Kind einfügen
 
 # agent_parity.rs
+# regia-source: 4d059eeeb765efca
+ed-action-edit-paste-as-sibling = Als Geschwister einfügen
+
+# agent_parity.rs
 # regia-source: 5488090ca1528897
 ed-action-edit-paste-at-original = An ursprünglicher Position einfügen
+
+# agent_parity.rs
+# regia-source: a29a2a16a1a4d877
+ed-action-edit-paste-attributes = Attribute einfügen…
+
+# agent_parity.rs
+# regia-source: 7895085c009b1509
+ed-action-edit-paste-replacing = Einfügen und Auswahl ersetzen
 
 # agent_parity.rs
 # regia-source: f11875f28939b99f
@@ -911,12 +1131,52 @@ ed-action-game-pick-cancel = Abbrechen
 ed-action-game-pick-choice = Entität auswählen
 
 # agent_parity.rs
+# regia-source: 3fdd4cd9de347fc5
+ed-action-generative-accept = Als neues Asset übernehmen
+
+# agent_parity.rs
+# regia-source: 80b3a2768cac5b03
+ed-action-generative-clear-provider = Anbieter entfernen
+
+# agent_parity.rs
+# regia-source: dce919bbdc89eb6b
+ed-action-generative-configure = Konfigurieren
+
+# agent_parity.rs
+# regia-source: fc5f9ffd638fa254
+ed-action-generative-copy-digest = Digest kopieren
+
+# agent_parity.rs
+# regia-source: 527d7cf73dbd5238
+ed-action-generative-discard = Anfrage/Ergebnis verwerfen
+
+# agent_parity.rs
+# regia-source: 0d877a752cac9f54
+ed-action-generative-open-tools = Tools-Panel öffnen
+
+# agent_parity.rs
+# regia-source: 70a5d875c5467e57
+ed-action-generative-quote = Kostenvoranschlag
+
+# agent_parity.rs
+# regia-source: d637482635416022
+ed-action-generative-reveal = Im Content Browser anzeigen
+
+# agent_parity.rs
+# regia-source: e87c6961351451f9
+ed-action-generative-start = Textur generieren
+
+# agent_parity.rs
 # regia-source: 2ceb11be2290bb1b
 ed-action-go-to-position-cancel = Abbrechen
 
 # agent_parity.rs
 # regia-source: 09023907b59c38eb
 ed-action-go-to-position-go = Los
+
+# agent_parity.rs
+# regia-source: 90fafe08ade0c896
+ed-action-graph-auto-arrange = Nodes automatisch anordnen
 
 # agent_parity.rs
 # regia-source: f55361716f9d9a78
@@ -957,6 +1217,22 @@ ed-action-graph-select-all = Alle Nodes auswählen
 # agent_parity.rs
 # regia-source: 62fb2416ec309f5a
 ed-action-graph-switch-tab = Graph-Tab wechseln
+
+# agent_parity.rs
+# regia-source: bf6a446e73d3a0d9
+ed-action-grow-clear = Gruppe aufheben
+
+# agent_parity.rs
+# regia-source: 9dadda67e09afcff
+ed-action-grow-copy = Gruppe kopieren
+
+# agent_parity.rs
+# regia-source: 0724fd2fe941e476
+ed-action-grow-mode = Wachsende Auswahl
+
+# agent_parity.rs
+# regia-source: 254c13780e21c0af
+ed-action-grow-move = Gruppe verschieben
 
 # agent_parity.rs
 # regia-source: 8bde7a82339da0a0
@@ -1005,6 +1281,22 @@ ed-action-help-samples = Beispiele …
 # agent_parity.rs
 # regia-source: 3d6741de24645cc2
 ed-action-history-jump = Zu Verlaufseintrag springen
+
+# agent_parity.rs
+# regia-source: 99f16f07d0530545
+ed-action-history-mark = Markierung erstellen
+
+# agent_parity.rs
+# regia-source: 3e4a035ee1cd7ee4
+ed-action-history-marker-delete = Markierung löschen
+
+# agent_parity.rs
+# regia-source: 2aacf78d635b812b
+ed-action-history-marker-rename = Markierung umbenennen
+
+# agent_parity.rs
+# regia-source: d24fa259cb64bb81
+ed-action-history-marker-restore = Markierung wiederherstellen
 
 # agent_parity.rs
 # regia-source: 3c93edfa699d1b53
@@ -1073,6 +1365,10 @@ ed-action-import-settings-revert = Verwerfen
 # agent_parity.rs
 # regia-source: c3f8ce4f016657a5
 ed-action-inspector-add-component = Komponente hinzufügen …
+
+# agent_parity.rs
+# regia-source: e1a98d36cdc0cd88
+ed-action-inspector-add-rule = + Regel
 
 # agent_parity.rs
 # regia-source: 1bfb813f405fc248
@@ -1267,6 +1563,10 @@ ed-action-launch-android = Auf Gerät starten
 ed-action-launch-auto-reload-code = Code automatisch neu laden
 
 # agent_parity.rs
+# regia-source: fd02f2613369f51e
+ed-action-launch-external = Externes Programm
+
+# agent_parity.rs
 # regia-source: 281f1ee484f612ba
 ed-action-launch-mirror-start = Spiegelung starten
 
@@ -1391,6 +1691,14 @@ ed-action-layers-refresh-defs = Aktualisieren
 ed-action-layers-unbind = Lösen
 
 # agent_parity.rs
+# regia-source: 2ceb11be2290bb1b
+ed-action-level-storage-cancel-convert = Abbrechen
+
+# agent_parity.rs
+# regia-source: a37bdfa5f2d61c9e
+ed-action-level-storage-save-and-convert = Speichern und umwandeln
+
+# agent_parity.rs
 # regia-source: a45a194b58837e4f
 ed-action-levels-active = Aktiv
 
@@ -1417,6 +1725,54 @@ ed-action-library-list = Bibliothek aktualisieren
 # agent_parity.rs
 # regia-source: 59c9cc058a1b1a82
 ed-action-library-use = Im Projekt verwenden
+
+# agent_parity.rs
+# regia-source: 41431c2bbdc5f824
+ed-action-live-tuning-attach = Verbinden
+
+# agent_parity.rs
+# regia-source: f48ac77358c2843a
+ed-action-live-tuning-diff = Unterschiede
+
+# agent_parity.rs
+# regia-source: c00a88b90cd60661
+ed-action-live-tuning-discard = Verwerfen
+
+# agent_parity.rs
+# regia-source: 0e8ed66827fb264d
+ed-action-live-tuning-export = Patch exportieren
+
+# agent_parity.rs
+# regia-source: 5d8b4ca459b9a978
+ed-action-live-tuning-journal = Journal
+
+# agent_parity.rs
+# regia-source: d60a7dde73859828
+ed-action-live-tuning-keep = Behalten
+
+# agent_parity.rs
+# regia-source: c7aa978d471f097c
+ed-action-live-tuning-open = Live-Tuning
+
+# agent_parity.rs
+# regia-source: 5160ea8e455c137a
+ed-action-live-tuning-pin-field = An Live-Tuning anheften
+
+# agent_parity.rs
+# regia-source: c62bf7298fcf87d7
+ed-action-live-tuning-preset = Als Preset speichern
+
+# agent_parity.rs
+# regia-source: 7b7163270e57e8b4
+ed-action-live-tuning-refresh = Aktualisieren
+
+# agent_parity.rs
+# regia-source: 255e1cf3384c21a7
+ed-action-live-tuning-revert = Auf ausgelieferte Werte zurücksetzen
+
+# agent_parity.rs
+# regia-source: a3408f88fcae908b
+ed-action-live-tuning-save = In Daten speichern
 
 # agent_parity.rs
 # regia-source: b4f1dffbb6be6302
@@ -1449,6 +1805,14 @@ ed-action-material-reload = Von Festplatte neu laden
 # agent_parity.rs
 # regia-source: 8f4be9f086eb530f
 ed-action-material-undo = Rückgängig
+
+# agent_parity.rs
+# regia-source: 559cd9bd170f0975
+ed-action-matgraph-add-shared = Gemeinsamer Wert
+
+# agent_parity.rs
+# regia-source: 324cf5326428dc19
+ed-action-matgraph-open-shared = Satz öffnen
 
 # agent_parity.rs
 # regia-source: b8f855b49234b81b
@@ -1551,8 +1915,24 @@ ed-action-notifications-silence = Stummschalten
 ed-action-object-enable-virtual-geometry = Virtuelle Geometrie aktivieren
 
 # agent_parity.rs
+# regia-source: d6b18c3a5b832b9b
+ed-action-outliner-auto-name = Nach Inhalt benennen
+
+# agent_parity.rs
 # regia-source: 9f07e94a3af5a7e7
 ed-action-outliner-break-placed = Platziertes Level auflösen
+
+# agent_parity.rs
+# regia-source: 4d00afc36e7fd46b
+ed-action-outliner-copy-reference-guid = Referenz kopieren (GUID)
+
+# agent_parity.rs
+# regia-source: f28d45bcb98874a9
+ed-action-outliner-copy-reference-path = Referenz kopieren (Pfad)
+
+# agent_parity.rs
+# regia-source: 19172ed3838854fc
+ed-action-outliner-copy-link = Link kopieren
 
 # agent_parity.rs
 # regia-source: 253fed17913dacd3
@@ -1605,6 +1985,14 @@ ed-action-outliner-move-up = Nach oben verschieben
 # agent_parity.rs
 # regia-source: bf988d3aa932ce4a
 ed-action-outliner-open-overrides = Überschreibungen
+
+# agent_parity.rs
+# regia-source: 4d059eeeb765efca
+ed-action-outliner-paste-as-sibling = Als Geschwister einfügen
+
+# agent_parity.rs
+# regia-source: 68d3984ba7fcbe6b
+ed-action-outliner-paste-replacing = Ersetzend einfügen
 
 # agent_parity.rs
 # regia-source: ea128c036a601c4e
@@ -1665,6 +2053,14 @@ ed-action-package-show-output = Im Ordner anzeigen
 # agent_parity.rs
 # regia-source: 75ed09a809d91f7b
 ed-action-package-start = Paketieren
+
+# agent_parity.rs
+# regia-source: d374c80e17e18808
+ed-action-paste-attributes-apply = Einfügen
+
+# agent_parity.rs
+# regia-source: 2ceb11be2290bb1b
+ed-action-paste-attributes-cancel = Abbrechen
 
 # agent_parity.rs
 # regia-source: 7c54f95c59141594
@@ -1737,6 +2133,14 @@ ed-action-platforms-open = Plattformen
 # agent_parity.rs
 # regia-source: 748e8bf275c635a9
 ed-action-platforms-recheck = Erneut prüfen
+
+# agent_parity.rs
+# regia-source: 2ceb11be2290bb1b
+ed-action-play-check-cancel = Abbrechen
+
+# agent_parity.rs
+# regia-source: aba9ef521139e6f0
+ed-action-play-check-play-anyway = Trotzdem abspielen
 
 # agent_parity.rs
 # regia-source: 64af1bfa36fb9f41
@@ -1837,6 +2241,34 @@ ed-action-play-view-client = Client
 # agent_parity.rs
 # regia-source: 5afcaa918bbb91b2
 ed-action-play-view-server = Server
+
+# agent_parity.rs
+# regia-source: ccc0d895616d2688
+ed-action-playtest-attach = Screenshot anhängen
+
+# agent_parity.rs
+# regia-source: ecec3939c0c93840
+ed-action-playtest-broken = Defekt
+
+# agent_parity.rs
+# regia-source: 50d6e768ea550115
+ed-action-playtest-choice-checklist = Gib mir eine Checkliste
+
+# agent_parity.rs
+# regia-source: 36d3a1eea001aebb
+ed-action-playtest-choice-self = Teste es selbst
+
+# agent_parity.rs
+# regia-source: 66413c24dcf680e2
+ed-action-playtest-choice-skip = Überspringen
+
+# agent_parity.rs
+# regia-source: 5e8250fb85d64c23
+ed-action-playtest-close = Schließen
+
+# agent_parity.rs
+# regia-source: 0f01f3c4e50d6189
+ed-action-playtest-works = Funktioniert
 
 # agent_parity.rs
 # regia-source: 5e8250fb85d64c23
@@ -1951,6 +2383,78 @@ ed-action-preview-sun-open = Vorschau-Sonne und -Himmel…
 ed-action-preview-sun-reset = Zurücksetzen
 
 # agent_parity.rs
+# regia-source: 18c30b5704aefce0
+ed-action-profiler-callees = Aufgerufene
+
+# agent_parity.rs
+# regia-source: 190b0b5704ecb283
+ed-action-profiler-callers = Aufrufer
+
+# agent_parity.rs
+# regia-source: dbacf34fc010d6d9
+ed-action-profiler-capture-bookmark = Lesezeichen
+
+# agent_parity.rs
+# regia-source: bf9f3c45d67a8cdc
+ed-action-profiler-capture-delete = Aufnahme löschen
+
+# agent_parity.rs
+# regia-source: d3823065c233a611
+ed-action-profiler-capture-list = Letzte Aufnahmen
+
+# agent_parity.rs
+# regia-source: ae0eab64f2cb9413
+ed-action-profiler-capture-open = Aufnahme öffnen
+
+# agent_parity.rs
+# regia-source: 7f0aab502beae255
+ed-action-profiler-capture-rename = Aufnahme umbenennen
+
+# agent_parity.rs
+# regia-source: c1f00f7dc7395ff2
+ed-action-profiler-capture-reveal = Aufnahme im Ordner zeigen
+
+# agent_parity.rs
+# regia-source: 12e9c9d9d9b94cf1
+ed-action-profiler-capture-screenshot = Bildschirmfoto
+
+# agent_parity.rs
+# regia-source: ce256a8918a7f18d
+ed-action-profiler-capture-snapshot = Momentaufnahme
+
+# agent_parity.rs
+# regia-source: 2ddc3274eca04b55
+ed-action-profiler-clip-range = Auf Bereich beschneiden
+
+# agent_parity.rs
+# regia-source: 4806662bc6da3b3b
+ed-action-profiler-color-duration = Farbe nach Dauer
+
+# agent_parity.rs
+# regia-source: 5a1a17fe487d473c
+ed-action-profiler-color-name = Farbe nach Name
+
+# agent_parity.rs
+# regia-source: 053bb8ed0afd8188
+ed-action-profiler-copy-row = Zeile kopieren
+
+# agent_parity.rs
+# regia-source: d7fb85f8fd6cb420
+ed-action-profiler-copy-tsv = Tabelle kopieren
+
+# agent_parity.rs
+# regia-source: 777d144a5b163bc4
+ed-action-profiler-depth-compact = Tiefe 2
+
+# agent_parity.rs
+# regia-source: 0dabb3ef92ef4fb6
+ed-action-profiler-depth-full = Alle Tiefen
+
+# agent_parity.rs
+# regia-source: 777d0e4a5b163192
+ed-action-profiler-depth-normal = Tiefe 8
+
+# agent_parity.rs
 # regia-source: e45642d3a8f8bb40
 ed-action-profiler-export-confirm = Trotzdem exportieren
 
@@ -1981,6 +2485,38 @@ ed-action-profiler-gpu-mip-up = Nächstes Mip
 # agent_parity.rs
 # regia-source: 68fe43baedc49318
 ed-action-profiler-gpu-refresh = Vorschau aktualisieren
+
+# agent_parity.rs
+# regia-source: e853512291edafc7
+ed-action-profiler-group-category = Nach Kategorie gruppieren
+
+# agent_parity.rs
+# regia-source: dea0f18aee682f22
+ed-action-profiler-group-decade = Nach Anzahl gruppieren
+
+# agent_parity.rs
+# regia-source: 1f0f40e5dd2be47b
+ed-action-profiler-group-flat = Flach gruppieren
+
+# agent_parity.rs
+# regia-source: f56b736020b0d64b
+ed-action-profiler-group-thread = Nach Thread gruppieren
+
+# agent_parity.rs
+# regia-source: 49dd5cd3427265b8
+ed-action-profiler-include-empty = Leere Frames einschließen
+
+# agent_parity.rs
+# regia-source: ba5f4bd79c8a3eee
+ed-action-profiler-isolate = Span isolieren
+
+# agent_parity.rs
+# regia-source: bb499151446115c0
+ed-action-profiler-jump-longest = Zum längsten springen
+
+# agent_parity.rs
+# regia-source: 574b90a8dd3a0960
+ed-action-profiler-jump-shortest = Zum kürzesten springen
 
 # agent_parity.rs
 # regia-source: 81983e8e3023c94b
@@ -2061,6 +2597,98 @@ ed-action-profiler-memory-trace = Allokationen aufzeichnen
 # agent_parity.rs
 # regia-source: dd574550dbb85763
 ed-action-profiler-memory-view = Speicheransicht
+
+# agent_parity.rs
+# regia-source: 34c68887939aa2e9
+ed-action-profiler-mode-frame = Pro Frame
+
+# agent_parity.rs
+# regia-source: 893074020724eb37
+ed-action-profiler-mode-instance = Pro Instanz
+
+# agent_parity.rs
+# regia-source: 3920a64c4e7b6739
+ed-action-profiler-plot-span = Auf Streifen zeichnen
+
+# agent_parity.rs
+# regia-source: ee03c65ec2ef00f1
+ed-action-profiler-range-auto-fit = Automatisch einpassen
+
+# agent_parity.rs
+# regia-source: 8337090a25e39153
+ed-action-profiler-range-clear = Bereich löschen
+
+# agent_parity.rs
+# regia-source: fde33a97a7ee7af2
+ed-action-profiler-range-clear-isolation = Isolierung aufheben
+
+# agent_parity.rs
+# regia-source: b075bb846261f75e
+ed-action-profiler-range-follow = Auswahl folgen
+
+# agent_parity.rs
+# regia-source: eaf9dc1cbab7929f
+ed-action-profiler-search = Spans suchen
+
+# agent_parity.rs
+# regia-source: 3b9b817e6143b0ae
+ed-action-profiler-search-case = Groß-/Kleinschreibung
+
+# agent_parity.rs
+# regia-source: 9a53b4c12e4276a7
+ed-action-profiler-search-exact = Genauer Name
+
+# agent_parity.rs
+# regia-source: be78ae0cfa3a41ac
+ed-action-profiler-search-in-range = Im Bereich
+
+# agent_parity.rs
+# regia-source: 8fd484e7d2993569
+ed-action-profiler-search-next = Nächster Treffer
+
+# agent_parity.rs
+# regia-source: ab9147a198f2bb89
+ed-action-profiler-search-prev = Vorheriger Treffer
+
+# agent_parity.rs
+# regia-source: 997e671d11276d6f
+ed-action-profiler-search-wrap = Suche umbrechen
+
+# agent_parity.rs
+# regia-source: a9f9cf4cbbfde7d1
+ed-action-profiler-sort-count = Nach Anzahl sortieren
+
+# agent_parity.rs
+# regia-source: 95596318ff908e8a
+ed-action-profiler-sort-exclusive = Nach exklusiv sortieren
+
+# agent_parity.rs
+# regia-source: 84c6baf59e344ba8
+ed-action-profiler-sort-inclusive = Nach inklusiv sortieren
+
+# agent_parity.rs
+# regia-source: bf524ec6c123b67c
+ed-action-profiler-sort-max = Nach Maximum sortieren
+
+# agent_parity.rs
+# regia-source: 9f3af8b2e1188437
+ed-action-profiler-sort-mean = Nach Mittelwert sortieren
+
+# agent_parity.rs
+# regia-source: 59efeb888172220c
+ed-action-profiler-sort-median = Nach Median sortieren
+
+# agent_parity.rs
+# regia-source: 7f7e2cb9dabcd8ae
+ed-action-profiler-sort-min = Nach Minimum sortieren
+
+# agent_parity.rs
+# regia-source: 1da9559b35eca181
+ed-action-profiler-sort-name = Nach Name sortieren
+
+# agent_parity.rs
+# regia-source: 53b50bb4653b0557
+ed-action-project-seat = Agentenplatz
 
 # agent_parity.rs
 # regia-source: 7f5291cd13740de7
@@ -2255,8 +2883,96 @@ ed-action-screenshot-open-folder = Ordner öffnen
 ed-action-screenshot-take = Screenshot aufnehmen
 
 # agent_parity.rs
+# regia-source: 53222e9b60396c78
+ed-action-seq-path-add-track = Pfadspur hinzufügen
+
+# agent_parity.rs
+# regia-source: ac1470c64bba2c37
+ed-action-seq-path-cue-add = Cue hinzufügen
+
+# agent_parity.rs
+# regia-source: e375ec938c0b0a5a
+ed-action-seq-path-cue-remove = Cue entfernen
+
+# agent_parity.rs
+# regia-source: 88536e36e5b3d241
+ed-action-seq-path-load-constraint = Randbedingungen laden
+
+# agent_parity.rs
+# regia-source: f64aff14dda05c89
+ed-action-seq-path-preview = Synthese-Vorschau
+
+# agent_parity.rs
+# regia-source: e5f4d0c433175bd4
+ed-action-seq-path-save-constraint = Randbedingungen speichern
+
+# agent_parity.rs
+# regia-source: 203cb4b11d39867a
+ed-action-seq-path-speed-add = Knoten hinzufügen
+
+# agent_parity.rs
+# regia-source: 836b7edb6cc001f9
+ed-action-seq-path-speed-clear = Geschwindigkeit leeren
+
+# agent_parity.rs
+# regia-source: 242f6ff84b315c15
+ed-action-seq-path-speed-remove = Knoten entfernen
+
+# agent_parity.rs
+# regia-source: 4bd10bb5b6da4fd1
+ed-action-seq-path-synthesize = Clip synthetisieren
+
+# agent_parity.rs
+# regia-source: 2bba8b21ece981c6
+ed-action-seq-path-verb-remove = Verb entfernen
+
+# agent_parity.rs
+# regia-source: 83830561dec873b2
+ed-action-seq-path-verb-reset = Verben zurücksetzen
+
+# agent_parity.rs
+# regia-source: 4c2261f750607104
+ed-action-seq-path-verb-set = Verb setzen
+
+# agent_parity.rs
 # regia-source: 9b3648ff418a4422
 ed-action-seq-restore-on-stop = Beim Stoppen wiederherstellen
+
+# agent_parity.rs
+# regia-source: 813673024b57f07d
+ed-action-seq-shot-thumbs-pin-frame = Abspielkopf-Frame anheften
+
+# agent_parity.rs
+# regia-source: b97b2ff850807e21
+ed-action-seq-shot-thumbs-refresh-all = Vorschaubilder aktualisieren
+
+# agent_parity.rs
+# regia-source: a12bf21239dbcea8
+ed-action-seq-shot-thumbs-refresh-one = Vorschaubild aktualisieren
+
+# agent_parity.rs
+# regia-source: 45b9b1c602ea84af
+ed-action-seq-shot-thumbs-refresh-playhead = Am Abspielkopf aktualisieren
+
+# agent_parity.rs
+# regia-source: 6bdb38b3ca780cb1
+ed-action-seq-shot-thumbs-reset-frame = Vorschaubild-Frame zurücksetzen
+
+# agent_parity.rs
+# regia-source: c8736ef79380e634
+ed-action-seq-shot-thumbs-size-large = Groß
+
+# agent_parity.rs
+# regia-source: ac6bdc71f750ac96
+ed-action-seq-shot-thumbs-size-medium = Mittel
+
+# agent_parity.rs
+# regia-source: 3d2cc8d952adebec
+ed-action-seq-shot-thumbs-size-small = Klein
+
+# agent_parity.rs
+# regia-source: 84703dd42f9217c2
+ed-action-seq-shot-thumbs-toggle = Shot-Vorschaubilder
 
 # agent_parity.rs
 # regia-source: 9888ea3f6d163f7b
@@ -2329,6 +3045,66 @@ ed-action-sessions-release = Freigeben
 # agent_parity.rs
 # regia-source: 36728dc1520077c4
 ed-action-sessions-select = Instanz auswählen
+
+# agent_parity.rs
+# regia-source: 50c322a3e7252623
+ed-action-shared-add-color = Farbe hinzufügen
+
+# agent_parity.rs
+# regia-source: 7f453bcc06be75d0
+ed-action-shared-add-scalar = Skalar hinzufügen
+
+# agent_parity.rs
+# regia-source: 30bb5740e00b5cbc
+ed-action-shared-add-vec2 = Vec2 hinzufügen
+
+# agent_parity.rs
+# regia-source: 30bb5840e00b5e6f
+ed-action-shared-add-vec3 = Vec3 hinzufügen
+
+# agent_parity.rs
+# regia-source: 30bb5540e00b5956
+ed-action-shared-add-vec4 = Vec4 hinzufügen
+
+# agent_parity.rs
+# regia-source: 26c33718bdfd3bcc
+ed-action-shared-confirm-delete = In Konstanten umwandeln
+
+# agent_parity.rs
+# regia-source: 2ceb11be2290bb1b
+ed-action-shared-delete-cancel = Abbrechen
+
+# agent_parity.rs
+# regia-source: 74cf4c70316d4686
+ed-action-shared-delete-entry = Eintrag löschen
+
+# agent_parity.rs
+# regia-source: b233557012dcb328
+ed-action-shared-move-down = Nach unten
+
+# agent_parity.rs
+# regia-source: 4ea0f21fc2a338a1
+ed-action-shared-move-up = Nach oben
+
+# agent_parity.rs
+# regia-source: 2b836444e5071bac
+ed-action-shared-refresh-refs = Verwendungen aktualisieren
+
+# agent_parity.rs
+# regia-source: 33f85f24c0f5f008
+ed-action-shared-save = Speichern
+
+# agent_parity.rs
+# regia-source: aa8aa81ad6f055fd
+ed-action-shared-scope-level = Level
+
+# agent_parity.rs
+# regia-source: 282049f502eac1de
+ed-action-shared-scope-project = Projekt
+
+# agent_parity.rs
+# regia-source: c1af4a38b4a0e2f1
+ed-action-shared-select-entry = Eintrag auswählen
 
 # agent_parity.rs
 # regia-source: b37c524d8121c3bd
@@ -2445,6 +3221,34 @@ ed-action-terrain-edit-layer-up = Nach oben
 # agent_parity.rs
 # regia-source: 9df212d89cab196d
 ed-action-terrain-edit-layer-visible = Ausblenden
+
+# agent_parity.rs
+# regia-source: 146e88444e602b38
+ed-action-terrain-erode = Erodieren
+
+# agent_parity.rs
+# regia-source: f4fe5712df1fe202
+ed-action-terrain-erode-cancel = Erosion abbrechen
+
+# agent_parity.rs
+# regia-source: 57bf7caf6881a679
+ed-action-terrain-erosion-save = Masken speichern
+
+# agent_parity.rs
+# regia-source: 444ac7df6c146b16
+ed-action-terrain-mask-clear = Maske leeren
+
+# agent_parity.rs
+# regia-source: 2bfae383a30213c7
+ed-action-terrain-mask-invert = Maske umkehren
+
+# agent_parity.rs
+# regia-source: 623059c0e5598ba5
+ed-action-terrain-mask-mode = Maske malen
+
+# agent_parity.rs
+# regia-source: e8d46b2d53a82584
+ed-action-terrain-mask-visible = Maske anzeigen
 
 # agent_parity.rs
 # regia-source: d1f81984eeb7c0e8
@@ -2583,6 +3387,10 @@ ed-action-tools-clear-caches-confirm = Caches leeren
 ed-action-tools-convert-scene-virtual-geometry = Szene in virtuelle Geometrie umwandeln
 
 # agent_parity.rs
+# regia-source: 80b07fec0264efac
+ed-action-tools-ide-files = IDE-Debugdateien schreiben
+
+# agent_parity.rs
 # regia-source: 785ff7045f79bad7
 ed-action-tools-open-code-editor = Code-Editor öffnen
 
@@ -2609,6 +3417,98 @@ ed-action-universal-search-grid-cell = Asset
 # agent_parity.rs
 # regia-source: abe96c37ee4ea70b
 ed-action-universal-search-recent = Zuletzt gewählt
+
+# agent_parity.rs
+# regia-source: 854a074c8cd13466
+ed-action-uv-align = UVs ausrichten
+
+# agent_parity.rs
+# regia-source: bb01d03d761d9c89
+ed-action-uv-auto-unwrap = Automatisch abwickeln
+
+# agent_parity.rs
+# regia-source: 61b3b57e7ea5cc3f
+ed-action-uv-channel-add = Kanal hinzufügen
+
+# agent_parity.rs
+# regia-source: 615fdc24b13d044f
+ed-action-uv-channel-copy = Kanal kopieren
+
+# agent_parity.rs
+# regia-source: 00f50aafd4434069
+ed-action-uv-channel-delete = Kanal löschen
+
+# agent_parity.rs
+# regia-source: 646b08ab33751d9b
+ed-action-uv-channel-select = UV-Kanal auswählen
+
+# agent_parity.rs
+# regia-source: 94d08e92c0bb5241
+ed-action-uv-channel-set-render = Als Render setzen
+
+# agent_parity.rs
+# regia-source: 5ff7af5d2e274899
+ed-action-uv-convert-model = In Modelldokument umwandeln
+
+# agent_parity.rs
+# regia-source: 5c57adeb99650ce6
+ed-action-uv-distribute = UVs verteilen
+
+# agent_parity.rs
+# regia-source: fd1ef1a96c0ecf1a
+ed-action-uv-pack = Inseln packen
+
+# agent_parity.rs
+# regia-source: 7268ff49c51bdcab
+ed-action-uv-preview-clear = Vorschauen löschen
+
+# agent_parity.rs
+# regia-source: e0b99da18f90a3c6
+ed-action-uv-project = UVs projizieren
+
+# agent_parity.rs
+# regia-source: 1a15cb94dc77ae1e
+ed-action-uv-save = .model.ron speichern
+
+# agent_parity.rs
+# regia-source: ed2def2eec4b6349
+ed-action-uv-seam-clear = Nähte löschen
+
+# agent_parity.rs
+# regia-source: 4b8712cc11a0234c
+ed-action-uv-seam-cut = Nähte schneiden
+
+# agent_parity.rs
+# regia-source: a6b6a55e5a418a8a
+ed-action-uv-seam-from-islands = Nähte aus Inseln
+
+# agent_parity.rs
+# regia-source: dd35d6e2d2f1809f
+ed-action-uv-seam-mark = Nähte markieren
+
+# agent_parity.rs
+# regia-source: 32938f763e402bad
+ed-action-uv-seam-sew = Nähte nähen
+
+# agent_parity.rs
+# regia-source: 0079ec1a12600504
+ed-action-uv-split-bowties = Bowties teilen
+
+# agent_parity.rs
+# regia-source: f1e706bf8c4c21c6
+ed-action-uv-split-triangles = Dreiecke teilen
+
+# agent_parity.rs
+# regia-source: b05d2935d8299f07
+ed-action-uv-transform-apply = Transformation anwenden
+
+# agent_parity.rs
+# regia-source: 8d83e4b6c429d874
+ed-action-uv-unwrap-islands = Inseln abwickeln
+
+# agent_parity.rs
+# regia-source: 1bf3144382724034
+ed-action-uv-view-toggle = UV-Ansichtsoption
 
 # agent_parity.rs
 # regia-source: 417b90913e05bc17
@@ -2643,6 +3543,10 @@ ed-action-view-diagnostics = Diagnose
 ed-action-view-feature-profile = Funktionsprofil
 
 # agent_parity.rs
+# regia-source: 4fd78d90908a11f0
+ed-action-view-follow = Folgen
+
+# agent_parity.rs
 # regia-source: 8d18b2f9b24cdb01
 ed-action-view-frame-debugger = Frame-Debugger
 
@@ -2669,6 +3573,14 @@ ed-action-view-layout-export = Exportieren…
 # agent_parity.rs
 # regia-source: 133c06b49f122880
 ed-action-view-layout-import = Importieren…
+
+# agent_parity.rs
+# regia-source: d650cc1b4bbeac43
+ed-action-view-layout-2d = 2D-Layout
+
+# agent_parity.rs
+# regia-source: 5885d252c4c10f70
+ed-action-view-layout-3d = 3D-Layout
 
 # agent_parity.rs
 # regia-source: b527763ec611e3e6
@@ -2717,6 +3629,14 @@ ed-action-view-revision-control = Versionskontrolle
 # agent_parity.rs
 # regia-source: 3190a09c4855b6da
 ed-action-view-selection-to-camera = Auswahl zur Kamera bewegen
+
+# agent_parity.rs
+# regia-source: 0c6325e1d0ba6cef
+ed-action-view-show-agent-changes = Agent-Änderungen
+
+# agent_parity.rs
+# regia-source: 4b8f2a12298bbf5e
+ed-action-view-stop-following = Nicht mehr folgen
 
 # agent_parity.rs
 # regia-source: 3cb20b3450cbe796
@@ -2951,6 +3871,10 @@ ed-action-viewport-speed-with-distance = Geschwindigkeit skaliert mit Entfernung
 ed-action-viewport-surface-align = Beim Einrasten an Oberfläche ausrichten
 
 # agent_parity.rs
+# regia-source: edc41d2c5a0fadcf
+ed-action-viewport-surface-rest = Ruheversatz beim Einrasten beibehalten
+
+# agent_parity.rs
 # regia-source: 4cc8dc1b1d8f0e42
 ed-action-viewport-surface-snap = Beim Ziehen an Oberfläche einrasten
 
@@ -2959,12 +3883,28 @@ ed-action-viewport-surface-snap = Beim Ziehen an Oberfläche einrasten
 ed-action-viewport-zoom-to-cursor = Zum Cursor zoomen
 
 # agent_parity.rs
+# regia-source: 85721dd77fad8234
+ed-action-water-spline-carve = Aushub anwenden
+
+# agent_parity.rs
+# regia-source: ae34c59aaf7daf7b
+ed-action-water-spline-reverse = Fließrichtung umkehren
+
+# agent_parity.rs
+# regia-source: f5d4a3975d130dfd
+ed-action-water-spline-set-point = Punkt anwenden
+
+# agent_parity.rs
 # regia-source: 6c76b294d740446c
 ed-action-window-activity = Aktivität
 
 # agent_parity.rs
 # regia-source: 95416925fd51a346
 ed-action-window-agent = Agent
+
+# agent_parity.rs
+# regia-source: dcd4e85f27194c84
+ed-action-window-generative-assets = Generative Assets…
 
 # agent_parity.rs
 # regia-source: 308bd4affcf243fc
@@ -2986,6 +3926,9 @@ ed-action-window-new-outliner = Neue Gliederung
 # regia-source: 005053d82b712e0a
 ed-action-window-notes = Notizen
 
+# agent_parity.rs
+# regia-source: 4e5f716802b9f298
+ed-action-window-tool-view = Werkzeugansicht
 # agent_parity.rs
 # regia-source: 1a734c2d683d3207
 ed-action-window-undo-history = Verlauf der Änderungen
@@ -3059,6 +4002,50 @@ ed-action-world-map-unload-selected = Auswahl entladen
 ed-action-world-settings-match-rules = Regeln bearbeiten …
 
 # activity_panel.rs
+# regia-source: 132ca6b1bed69744
+ed-activity-panel-archive-more = { $more } weitere Zeilen werden hier nicht angezeigt.
+
+# activity_panel.rs
+# regia-source: 8e969f0914b2cd20
+ed-activity-panel-archive-no-project = Öffnen Sie ein Projekt, um Sitzungsarchive zu sehen.
+
+# activity_panel.rs
+# regia-source: 34e245a0f450c351
+ed-activity-panel-archive-none = Keine Sitzungsarchive.
+
+# activity_panel.rs
+# regia-source: 01cdc3e4a3f50ffc
+ed-activity-panel-archive-open-epoch = Archiv { $epoch } öffnen
+
+# activity_panel.rs
+# regia-source: b39c4c15db123976
+ed-activity-panel-archive-summary = { $level } · Epoche { $epoch } · Sequenz { $seq } · { $rows } Zeilen
+
+# activity_panel.rs
+# regia-source: 27814ca25a00f2d5
+ed-activity-panel-archive-truncated = Nur die neuesten 256 Archive werden aufgelistet.
+
+# activity_panel.rs
+# regia-source: 76c5d1a8b0936252
+ed-activity-panel-archives = Sitzungsarchive
+
+# activity_panel.rs
+# regia-source: f48ac77358c2843a
+ed-activity-panel-diff = Diff
+
+# activity_panel.rs
+# regia-source: 7a71a0764da64fa8
+ed-activity-panel-diff-later = editor.undo_to macht auch { $count } spätere Einträge rückgängig
+
+# activity_panel.rs
+# regia-source: ccd665350e58f5e0
+ed-activity-panel-diff-only = editor.undo_to macht nur diesen Eintrag rückgängig
+
+# activity_panel.rs
+# regia-source: 52c2bc15f65ab594
+ed-activity-panel-diff-unapplied = Dieser Eintrag liegt auf dem Redo-Zweig. editor.undo_to stellt nur die angewendete Historie linear wieder her.
+
+# activity_panel.rs
 # regia-source: 28398722f61bd282
 ed-activity-panel-method-filter = Methodenfilter
 
@@ -3089,6 +4076,10 @@ ed-agent-changes-accept = Annehmen
 # agent_changes.rs
 # regia-source: af0ce5951a2b2f39
 ed-agent-changes-accept-set = Satz annehmen
+
+# agent_changes.rs
+# regia-source: db8be6321ebdde17
+ed-agent-changes-applied = Angewendet: { $method }
 
 # agent_changes.rs
 # regia-source: d628db2b87901683
@@ -3135,8 +4126,28 @@ ed-agent-panel-active-mode = Aktiver Modus: { $label }
 ed-agent-panel-agent-command = Agent-Befehl
 
 # agent_panel.rs
+# regia-source: 56f3d214382ce992
+ed-agent-panel-brief = Projektkurzbeschreibung
+
+# agent_panel.rs
+# regia-source: e6bfc492d3e78290
+ed-agent-panel-brief-created = brief.md wurde angelegt.
+
+# agent_panel.rs
+# regia-source: f6bb7fff809f5d02
+ed-agent-panel-brief-exists = brief.md ist bereits vorhanden.
+
+# agent_panel.rs
+# regia-source: 20c873aaa9252747
+ed-agent-panel-budget = Die gemeldeten Kosten haben das Sitzungsbudget erreicht. Der Editor funktioniert weiter. „Fortfahren“ erlaubt weitere Änderungen, oder stoppe den Agenten. Ausgaben außerhalb des Protokolls werden nicht gestoppt.
+
+# agent_panel.rs
 # regia-source: aad9d630f92ade7d
 ed-agent-panel-configure-agent-commands-in-preferences = Konfigurieren Sie Agent-Befehle in den Einstellungen, um diesen Bereich zu aktivieren.
+
+# agent_panel.rs
+# regia-source: d0eabfe73447dac7
+ed-agent-panel-enter-task-title = Geben Sie zuerst einen Aufgabentitel ein.
 
 # agent_panel.rs
 # regia-source: 3a3b1acfa280248d
@@ -3147,8 +4158,20 @@ ed-agent-panel-file-proposals-appear-in-agent = Dateivorschläge erscheinen unte
 ed-agent-panel-history-could-not-be-saved = Der Verlauf oder die vorgemerkten Aufrufe konnten nicht vollständig gespeichert werden.
 
 # agent_panel.rs
+# regia-source: 116ba134b2d75ff7
+ed-agent-panel-later-edits-would-be-undone = Spätere Änderungen von dir oder einer anderen Sitzung würden ebenfalls rückgängig gemacht
+
+# agent_panel.rs
 # regia-source: 8ae1b734f5f3c944
 ed-agent-panel-message-to-agent = Nachricht an Agent
+
+# agent_panel.rs
+# regia-source: b8567a7b5204d74b
+ed-agent-panel-no-brief = Dieses Projekt hat keine brief.md. Drücken Sie Kurzbeschreibung anlegen, oder legen Sie die Datei im Projektordner an.
+
+# agent_panel.rs
+# regia-source: aadc336960995505
+ed-agent-panel-no-task-title = Kein Aufgabentitel
 
 # agent_panel.rs
 # regia-source: 46d45686602c9cfb
@@ -3171,12 +4194,56 @@ ed-agent-panel-staged-editor-calls = Vorgemerkte Editor-Aufrufe ({ $len })
 ed-agent-panel-staged-restored = Nach einem Neustart wiederhergestellt: prüfen, dann genehmigen oder ablehnen
 
 # agent_panel.rs
+# regia-source: 49a84348961c8b72
+ed-agent-panel-task-title = Aufgabentitel
+
+# agent_panel.rs
 # regia-source: d0e2872a5b97fde3
 ed-agent-panel-touches = { $call_id }. { $unwrap_or_default } { $params }: { $unwrap_or_default2 }. Betrifft { $touches }
+
+# agent_panel.rs
+# regia-source: 074f9bdcdeaf4019
+ed-agent-panel-undo-interrupted-turn = Unterbrochenen Schritt rückgängig machen
+
+# agent_panel.rs
+# regia-source: 42abee23b3694242
+ed-agent-panel-undo-turn = Schritt rückgängig machen
+
+# agent_panel.rs
+# regia-source: 4923ed866e36db7c
+ed-agent-panel-usage = Gemeldet von { $name }. { $summary }
+
+# agent_presence.rs
+# regia-source: 9ba6bbc8631d441a
+ed-agent-presence-changed-by-agent = Vom Agenten geändert
 
 # agent_sessions.rs
 # regia-source: 7deedb538fb46546
 ed-agent-sessions-attention = Agent { $name } braucht Aufmerksamkeit (Sitzung { $id })
+
+# agent_staged_preview.rs
+# regia-source: 0598ab8a5de4beec
+ed-agent-staged-preview-added = { $name } hinzugefügt
+
+# agent_staged_preview.rs
+# regia-source: d7b3e01ac0e72549
+ed-agent-staged-preview-after = Nachher
+
+# agent_staged_preview.rs
+# regia-source: 1788737137ec6d9e
+ed-agent-staged-preview-before = Vorher
+
+# agent_staged_preview.rs
+# regia-source: 5b425251e1044ddb
+ed-agent-staged-preview-changed = Geändert
+
+# agent_staged_preview.rs
+# regia-source: faedff70ff71885a
+ed-agent-staged-preview-removed = { $name } entfernt
+
+# agent_staged_preview.rs
+# regia-source: 61598aa314dfcc49
+ed-agent-staged-preview-truncated = Gekürzt
 
 # ai_history.rs
 # regia-source: 38cbffa14b6dd94e
@@ -3346,6 +4413,22 @@ ed-anim-blend = Blend
 # regia-source: 4b8920f82d776b69
 ed-anim-bone-map = Knochenzuordnung
 
+# anim/retarget_panel.rs
+# regia-source: b14badb52cf33352
+ed-anim-bone-naming-auto = Erkennen
+
+# anim/retarget_panel.rs
+# regia-source: a06d64a6316a2da6
+ed-anim-bone-naming-fit = Knochenbenennung { $name }, { $percent } % der benötigten Knochen
+
+# anim/retarget_panel.rs
+# regia-source: 29f22f8fd1735090
+ed-anim-bone-naming-none = Knochenbenennung nicht erkannt
+
+# anim/retarget_panel.rs
+# regia-source: 972bcafe87a8d349
+ed-anim-bone-naming-tie = Knochenbenennung unklar: { $names } passen gleich gut
+
 # anim/blend_tools.rs
 # regia-source: 9bdb29bea2c9b550
 ed-anim-bs-auto-place = Automatisch platzieren
@@ -3378,11 +4461,11 @@ ed-anim-bs-axes-velocity = Seitwärts- und Vorwärtsgeschwindigkeit
 # regia-source: ba2fd911a871a553
 ed-anim-bs-dropped = { $clip } als Sample { $n } hinzugefügt
 
-# anim/blend_tools.rs
+# anim/blendspace_view.rs
 # regia-source: e1cbe8619e53c474
 ed-anim-bs-invalid-count = , { $n } ungültig
 
-# anim/blend_tools.rs
+# anim/blendspace_view.rs
 # regia-source: 2bb9f0cf732cc599
 ed-anim-bs-invalid-label = { $label } (ungültig: { $reason })
 
@@ -3390,7 +4473,7 @@ ed-anim-bs-invalid-label = { $label } (ungültig: { $reason })
 # regia-source: e89a07a42eea8fcc
 ed-anim-bs-invalid-reason = Ungültig: { $reason }
 
-# anim/blend_tools.rs
+# anim/blendspace_view.rs
 # regia-source: 57e688e8fda5c32c
 ed-anim-bs-invalid-row = { $row }, ungültig: { $reason }
 
@@ -3421,6 +4504,10 @@ ed-anim-bs-smoothing = Vorschauglättung
 # anim/blend_tools.rs
 # regia-source: 8660c41d888462af
 ed-anim-bs-smoothing-name = Halbwertszeit der Vorschauglättung in Sekunden (0 = aus)
+
+# anim/retarget_panel/bvh_write.rs
+# regia-source: 8717c24cdf071274
+ed-anim-bvh-map-unsaved = Das Panel hat ungespeicherte Änderungen: Zuordnung speichern und erneut schreiben, um sie zu backen.
 
 # anim/retarget_panel/bvh_write.rs
 # regia-source: d03159afb25efa4f
@@ -3469,6 +4556,10 @@ ed-anim-clip-loop-ping-pong = Ping-Pong
 # anim/graph_panel.rs
 # regia-source: cd78fb26b517171d
 ed-anim-clipboard-anim-canvas = Animationsgraph-Canvas, { $count } Nodes
+
+# anim/retarget_panel/solver.rs
+# regia-source: 66a7aad147072824
+ed-anim-compare-solvers = Löser vergleichen
 
 # anim/graph_inspector.rs
 # regia-source: c307a0def26206ff
@@ -3726,6 +4817,10 @@ ed-anim-follow-the-running-session-again = Der laufenden Sitzung wieder folgen
 # regia-source: 458b3e3f695fc6af
 ed-anim-foot-placement-authoring = Fußplatzierung erstellen
 
+# anim/retarget_panel/solver.rs
+# regia-source: 7676a849bc0a7d5c
+ed-anim-foot-slide = Fußrutschen
+
 # anim/recorder.rs
 # regia-source: d8d4335628b35226
 ed-anim-frame = Frame
@@ -3757,6 +4852,10 @@ ed-anim-frame-row-x = X von Frame { $id }
 # anim/graph_panel.rs
 # regia-source: e1685585c429eb7e
 ed-anim-frame-row-y = Y von Frame { $id }
+
+# anim/clip_panel.rs
+# regia-source: f4df73eea1605c1b
+ed-anim-frame-selected = Auswahl einpassen
 
 # anim/graph_panel.rs
 # regia-source: 0f46657bfb26f224
@@ -3814,6 +4913,14 @@ ed-anim-graphs-x-animgraph-ron = graphs/x.animgraph.ron
 # regia-source: 9f71713287fb245e
 ed-anim-ground = Boden
 
+# anim/retarget_panel/solver.rs
+# regia-source: 9b712258f2168715
+ed-anim-hand-reach-error = Handabweichung
+
+# anim/retarget_panel/solver.rs
+# regia-source: 65d13a57fef307c8
+ed-anim-hold-planted-feet = Aufgesetzte Füße halten
+
 # anim/skeleton_panel.rs
 # regia-source: 29a601b8f68e163d
 ed-anim-ik-chains = IK-Ketten
@@ -3857,6 +4964,10 @@ ed-anim-iterations = Iterationen
 # anim/skeleton_panel.rs
 # regia-source: 55ff309637289694
 ed-anim-joint = Gelenk { $name } (#{ $j })
+
+# anim/retarget_panel/solver.rs
+# regia-source: 42067c8849592806
+ed-anim-joint-limit-hits = Gelenkgrenzen erreicht
 
 # anim/skeleton_panel.rs
 # regia-source: 31bb881f0b7980b8
@@ -3973,6 +5084,214 @@ ed-anim-min-speed-m-s = Min. Geschwindigkeit (m/s)
 # anim/graph_inspector.rs
 # regia-source: 5bae000903f73790
 ed-anim-min-twist = Min. Twist
+
+# anim/video_mocap/ui.rs
+# regia-source: 2ceb11be2290bb1b
+ed-anim-mocap-cancel = Abbrechen
+
+# anim/video_mocap/ui.rs
+# regia-source: abfe23c45dfe3050
+ed-anim-mocap-character = Charakter
+
+# anim/video_mocap/ui.rs
+# regia-source: 57714fe3b0bf1cca
+ed-anim-mocap-clip = { $name }: { $seconds } s, aufgesetzte Füße rutschen { $slide } cm
+
+# anim/video_mocap/ui.rs
+# regia-source: 7f3a3236501fbc72
+ed-anim-mocap-column-points = Erkannte Punkte
+
+# anim/video_mocap/ui.rs
+# regia-source: 890e983a7be64da4
+ed-anim-mocap-column-result = Ergebnis
+
+# anim/video_mocap/ui.rs
+# regia-source: 85186a61e0d55bac
+ed-anim-mocap-column-video = Video
+
+# anim/video_mocap/ui.rs
+# regia-source: 3fdaa48bd67c3d15
+ed-anim-mocap-confidence = Niedrigste Konfidenz
+
+# anim/video_mocap/ui.rs
+# regia-source: 65d13a57fef307c8
+ed-anim-mocap-foot-plant = Aufgesetzte Füße halten
+
+# anim/video_mocap/ui.rs
+# regia-source: 0f5332409cdc1060
+ed-anim-mocap-from-file = Keypoint-Datei
+
+# anim/video_mocap/ui.rs
+# regia-source: 55ef6a3546e16970
+ed-anim-mocap-from-sample = Beispielgang
+
+# anim/video_mocap/ui.rs
+# regia-source: 9adca3b9470f20b8
+ed-anim-mocap-from-video = Detektor auf dem Video
+
+# anim/video_mocap/ui.rs
+# regia-source: edf0e3fdf7027117
+ed-anim-mocap-gap = Längste zu füllende Lücke
+
+# anim/video_mocap/ui.rs
+# regia-source: 94c14287759964c8
+ed-anim-mocap-gaps = { $filled } Lücken gefüllt, { $long } zu lang zum Füllen, { $contacts } Schritte
+
+# anim/video_mocap/ui.rs
+# regia-source: b67ad3a26e3afcda
+ed-anim-mocap-height = Körpergröße der gefilmten Person
+
+# anim/video_mocap/ui.rs
+# regia-source: 3914cb410fca44d4
+ed-anim-mocap-import = Importieren
+
+# anim/video_mocap/ui.rs
+# regia-source: 0f5332409cdc1060
+ed-anim-mocap-keypoints = Keypoint-Datei
+
+# anim/video_mocap/ui.rs
+# regia-source: 6266ea73b8642123
+ed-anim-mocap-largest = Größte
+
+# anim/video_mocap/ui.rs
+# regia-source: 7fe8c943e4e9cc8f
+ed-anim-mocap-lifter = Gewichte des Lifting-Netzes
+
+# anim/video_mocap/ui.rs
+# regia-source: 54f1926660ce1885
+ed-anim-mocap-lifter-hint = leer: geometrischer Lifter
+
+# anim/video_mocap/ui.rs
+# regia-source: 6356c19b47918943
+ed-anim-mocap-local = Alles läuft auf diesem Computer. Das Video und die Punkte werden nirgendwohin hochgeladen.
+
+# anim/video_mocap/ui.rs
+# regia-source: 890b228b25854e69
+ed-anim-mocap-long-gap = Lücke: { $part }, { $from } bis { $to } s
+
+# anim/video_mocap/ui.rs
+# regia-source: 07e315171fcf9ecb
+ed-anim-mocap-manifest = Gewichte-Manifest
+
+# anim/video_mocap/ui.rs
+# regia-source: 256aa264735063a5
+ed-anim-mocap-manifest-hint = leer: das der Engine
+
+# anim/video_mocap/ui.rs
+# regia-source: 1a071fc5095ffb1a
+ed-anim-mocap-name = Clip-Name
+
+# anim/video_mocap/ui.rs
+# regia-source: b0686c2beb162deb
+ed-anim-mocap-name-hint = Name der Eingabedatei
+
+# anim/video_mocap/ui.rs
+# regia-source: b7a03ba8e7b1f644
+ed-anim-mocap-needs-folder = Geben Sie einen Ausgabeordner für die Clips ein
+
+# anim/video_mocap/ui.rs
+# regia-source: 5bb24ec63fdc99ef
+ed-anim-mocap-network = Detektor
+
+# anim/video_mocap/ui.rs
+# regia-source: 7bc803ecb51c028d
+ed-anim-mocap-no-video = Kein Video
+
+# anim/video_mocap/ui.rs
+# regia-source: bbb97b1c63507dc0
+ed-anim-mocap-numbered = Nummer
+
+# anim/retarget_panel.rs
+# regia-source: 271108816aaf51a7
+ed-anim-mocap-open = Videoaufnahme importieren…
+
+# anim/retarget_panel.rs
+# regia-source: 80741306cd25d6c0
+ed-anim-mocap-open-hint = Clips aus dem Video einer Person oder aus einer Keypoint-Datei erstellen
+
+# anim/video_mocap/ui.rs
+# regia-source: 85e5ee08806e2b38
+ed-anim-mocap-out-dir = Ausgabeordner
+
+# anim/video_mocap/ui.rs
+# regia-source: 40d76f1f51639ec0
+ed-anim-mocap-person = Person
+
+# anim/video_mocap/ui.rs
+# regia-source: a5cb92bc2ca0d4f5
+ed-anim-mocap-person-number = Nummer der Person, nach Größe
+
+# anim/video_mocap/ui.rs
+# regia-source: 1f99373815da8acf
+ed-anim-mocap-picked = Gewählt bei { $time } s, { $x } × { $y } px
+
+# anim/video_mocap/ui.rs
+# regia-source: cd105819b5a10243
+ed-anim-mocap-play = Abspielen
+
+# anim/video_mocap/ui.rs
+# regia-source: 195f64230b0c5d16
+ed-anim-mocap-points-from = Punkte aus
+
+# anim/video_mocap/ui.rs
+# regia-source: e73e33641ffbb46f
+ed-anim-mocap-points-spoken = Erkannte Punkte von { $people } Personen. Klicken Sie auf eine Person, um sie für den nächsten Lauf zu wählen.
+
+# anim/video_mocap/ui.rs
+# regia-source: 417b90913e05bc17
+ed-anim-mocap-preview = Vorschau
+
+# anim/video_mocap/ui.rs
+# regia-source: ab751d08a9d05faa
+ed-anim-mocap-preview-hint = Clips erstellen und hier zeigen, ohne eine Datei zu schreiben
+
+# anim/video_mocap/ui.rs
+# regia-source: 0a2bbe931c602369
+ed-anim-mocap-report = { $used } von { $frames } Frames verwendet, Person { $person } von { $people }, Konfidenz { $confidence } %
+
+# anim/video_mocap/ui.rs
+# regia-source: 9d8b8aa2b404c2c8
+ed-anim-mocap-settings = Einstellungen
+
+# anim/video_mocap/ui.rs
+# regia-source: abc8a19cd6a8c9c1
+ed-anim-mocap-smooth = Grenzfrequenz der Glättung
+
+# anim/video_mocap/ui.rs
+# regia-source: bfe530b5082aa22c
+ed-anim-mocap-solver = Retarget-Solver
+
+# anim/video_mocap/ui.rs
+# regia-source: 48e186fb300e5464
+ed-anim-mocap-time = Zeit
+
+# anim/video_mocap/ui.rs
+# regia-source: cd0e378ed9b31d41
+ed-anim-mocap-title = Videoaufnahme importieren
+
+# anim/video_mocap/ui.rs
+# regia-source: 30a8e41782bc06c6
+ed-anim-mocap-transfer = Übertragung
+
+# anim/video_mocap/ui.rs
+# regia-source: 85186a61e0d55bac
+ed-anim-mocap-video = Video
+
+# anim/video_mocap/ui.rs
+# regia-source: b9a83284f4788d37
+ed-anim-mocap-video-frame = Videobild am Abspielkopf
+
+# anim/video_mocap/ui.rs
+# regia-source: 2374d3b626c04946
+ed-anim-mocap-weights = Detektor-Gewichte
+
+# anim/video_mocap/ui.rs
+# regia-source: 718493643dc75a98
+ed-anim-mocap-whole-body = Ganzer Körper
+
+# anim/video_mocap/ui.rs
+# regia-source: d2795070e83225dd
+ed-anim-mocap-wrote = { $files } geschrieben
 
 # anim/graph_inspector.rs
 # regia-source: 37cbecaec58e2192
@@ -4513,6 +5832,18 @@ ed-anim-preview-mesh-unweighted = Das Vorschau-Mesh hat keine gewichteten Dreiec
 ed-anim-preview-mesh-weights = Das Vorschau-Mesh hat ungültige Positionen oder Gewichte.
 
 # anim/preview_mesh.rs
+# regia-source: b915add1544d0eb1
+ed-anim-preview-morph-weight = Gewicht des Morph-Targets { $name }
+
+# anim/preview_mesh.rs
+# regia-source: 26fcd61d35ddc6f7
+ed-anim-preview-morphs = Morph-Targets ({ $count })
+
+# anim/preview_mesh.rs
+# regia-source: 28e8c9d5e6151f3b
+ed-anim-preview-morphs-reset = Morph-Gewichte zurücksetzen
+
+# anim/preview_mesh.rs
 # regia-source: 96719dee31e74047
 ed-anim-preview-orbit = Charaktervorschau. Pfeiltasten kreisen, Plus und Minus zoomen.
 
@@ -4660,6 +5991,10 @@ ed-anim-retarget-clips = Clips retargeten
 # regia-source: 6519f9ea89a1456a
 ed-anim-retarget-clips-2 = Clips retargeten …
 
+# anim/retarget_panel/solver.rs
+# regia-source: 43165b06fb629386
+ed-anim-retarget-solver = Löser
+
 # anim/graph_panel.rs
 # regia-source: dcd2122bf9fcd8c9
 ed-anim-rig = Rig:
@@ -4772,6 +6107,10 @@ ed-anim-show-this-curve = Diese Kurve anzeigen
 # regia-source: 73c6ad85b7235b4e
 ed-anim-skeleton = Skelett
 
+# anim/clip_panel.rs
+# regia-source: 82ecc924edf6cb1d
+ed-anim-snap = Einrasten
+
 # anim/graph_inspector.rs
 # regia-source: 10f2dcb841372d0c
 ed-anim-socket = Socket
@@ -4780,9 +6119,25 @@ ed-anim-socket = Socket
 # regia-source: 944bd2ac742dbe62
 ed-anim-sockets-authored = Sockets (erstellt)
 
+# anim/clip_panel.rs
+# regia-source: 6038d218f0bdf9aa
+ed-anim-solo = solo
+
+# anim/clip_panel.rs
+# regia-source: 75b2f321d620dd77
+ed-anim-solo-2 = { $name } solo
+
 # anim/graph_inspector.rs
 # regia-source: 43165b06fb629386
 ed-anim-solver = Solver
+
+# anim/retarget_panel/solver.rs
+# regia-source: d0e0b48967ab03ef
+ed-anim-solver-transfer = Posenübertragung
+
+# anim/retarget_panel/solver.rs
+# regia-source: 718493643dc75a98
+ed-anim-solver-whole-body = Ganzkörper
 
 # anim/clip_panel.rs
 # regia-source: 8a7bee24f1eeaff1
@@ -4803,6 +6158,10 @@ ed-anim-source-joint = Quellgelenk
 # anim/retarget_panel.rs
 # regia-source: 73be1582c90517e6
 ed-anim-source-rig = Quell-Rig
+
+# anim/retarget_panel.rs
+# regia-source: 0ce5584d6125253a
+ed-anim-source-bone-naming = Knochenbenennung der Quelle
 
 # anim/clip_panel.rs
 # regia-source: 2281498aa0200e40
@@ -4859,6 +6218,10 @@ ed-anim-target-joint = Zielgelenk
 # anim/retarget_panel.rs
 # regia-source: b9071094586fb4f6
 ed-anim-target-rig = Ziel-Rig
+
+# anim/retarget_panel.rs
+# regia-source: ba26a105b1a50eaa
+ed-anim-target-bone-naming = Knochenbenennung des Ziels
 
 # anim/locomotion_panel.rs
 # regia-source: 83bf33c0cf369132
@@ -5289,6 +6652,14 @@ ed-asset-panels-copy-selected = Auswahl kopieren
 ed-asset-panels-dependencies = Abhängigkeiten
 
 # asset_panels.rs
+# regia-source: 8179e6b0e98ee4cc
+ed-asset-panels-dim-filtered = Gefilterte abblenden
+
+# asset_panels.rs
+# regia-source: dc49a8cad4493ea6
+ed-asset-panels-dim-filtered-tip = Die von den Filtern verborgenen Knoten abgeblendet anzeigen
+
+# asset_panels.rs
 # regia-source: 21d4515699256540
 ed-asset-panels-entity = Entity { $n }
 
@@ -5319,6 +6690,46 @@ ed-asset-panels-material-graphs-error-s = Material-Graphen ({ $len ->
         [one] { $len } Fehler
        *[other] { $len } Fehler
     })
+
+# asset_panels.rs
+# regia-source: d85358356fce2836
+ed-asset-panels-menu-collection-dependencies = Neue Sammlung aus Abhängigkeiten
+
+# asset_panels.rs
+# regia-source: d1464859d5fc4399
+ed-asset-panels-menu-collection-referrers = Neue Sammlung aus Verweisern
+
+# asset_panels.rs
+# regia-source: 71bec1c3819059e9
+ed-asset-panels-menu-copy-dependencies = Abhängigkeiten kopieren
+
+# asset_panels.rs
+# regia-source: fd20fd7aa322fbc4
+ed-asset-panels-menu-copy-referrers = Verweiser kopieren
+
+# asset_panels.rs
+# regia-source: c2510c3850c29809
+ed-asset-panels-menu-dim = Gefilterte Knoten abblenden
+
+# asset_panels.rs
+# regia-source: cc70a93427e85a16
+ed-asset-panels-menu-pick = Für gemeinsame Verweise auswählen
+
+# asset_panels.rs
+# regia-source: 9f623cbcadf2cf10
+ed-asset-panels-menu-re-center = Hier neu zentrieren
+
+# asset_panels.rs
+# regia-source: a261aac4ff6d8286
+ed-asset-panels-menu-shared = Gemeinsame Verweise von { $count } Assets anzeigen
+
+# asset_panels.rs
+# regia-source: 81658f57c9e7d8fe
+ed-asset-panels-menu-shared-tip = Zuerst einen weiteren Knoten auswählen (Strg-Klick oder Für gemeinsame Verweise auswählen)
+
+# asset_panels.rs
+# regia-source: ea112cb2e4e7c339
+ed-asset-panels-menu-unpick = Auswahl für gemeinsame Verweise aufheben
 
 # asset_panels.rs
 # regia-source: 2b0aca1952d238e7
@@ -5430,6 +6841,18 @@ ed-asset-viewer-joints-clip-s = { $len } Gelenke · { $len2 ->
         [one] { $len2 } Clip
        *[other] { $len2 } Clips
     }
+
+# asset_viewer.rs
+# regia-source: 18f7da74452c1128
+ed-asset-viewer-lod-compare = LODs vergleichen
+
+# asset_viewer.rs
+# regia-source: 900f25b9232efa5e
+ed-asset-viewer-lod-thumb = LOD{ $index } · { $triangles } Dreiecke
+
+# asset_viewer.rs
+# regia-source: 3a536252b0b2a301
+ed-asset-viewer-lod-thumb-name = LOD { $index } anzeigen, { $triangles } Dreiecke
 
 # asset_viewer.rs
 # regia-source: 8df442db3ec270ed
@@ -5900,6 +7323,10 @@ ed-bake-estimate-probes = Probes
 ed-bake-estimate-texels = Texel
 
 # bake_panel.rs
+# regia-source: a18158c64531fed5
+ed-bake-panel-add-box = Box hinzufügen
+
+# bake_panel.rs
 # regia-source: 21b06c38fc4164db
 ed-bake-panel-advanced = Erweitert
 
@@ -5918,6 +7345,30 @@ ed-bake-panel-baked-light = Gebackenes Licht
 # bake_panel.rs
 # regia-source: 3620a1092b82bbca
 ed-bake-panel-bounces = Bounces
+
+# bake_panel.rs
+# regia-source: 4dccda2a300dc618
+ed-bake-panel-box = Box { $n }
+
+# bake_panel.rs
+# regia-source: 20f4e86693536ee1
+ed-bake-panel-box-probes = { $probes } Probes
+
+# bake_panel.rs
+# regia-source: b7072718d7c9aa32
+ed-bake-panel-boxes = Boxen
+
+# bake_panel.rs
+# regia-source: 452aaf2467288b64
+ed-bake-panel-boxes-from-level = Boxen aus Level
+
+# bake_panel.rs
+# regia-source: 939138570b3cfda9
+ed-bake-panel-boxes-from-level-tip = Ersetzt die Liste durch je eine Box um jede Gruppe statischer Meshes, mit dem Sondenabstand der ausgewählten Box
+
+# bake_panel.rs
+# regia-source: 0d0a1b5a06cb89cd
+ed-bake-panel-boxes-not-saved = Nicht gespeichert
 
 # bake_panel.rs
 # regia-source: 2ceb11be2290bb1b
@@ -5972,8 +7423,16 @@ ed-bake-panel-quality-normal = Normal
 ed-bake-panel-rays = Strahlen
 
 # bake_panel.rs
+# regia-source: eae6f4938fe9c058
+ed-bake-panel-remove-box = Box entfernen
+
+# bake_panel.rs
 # regia-source: 093695260e37663c
 ed-bake-panel-samples = Samples
+
+# bake_panel.rs
+# regia-source: d069e31bb12310bd
+ed-bake-panel-save-boxes = Boxen speichern
 
 # bake_panel.rs
 # regia-source: 5788d224d55d340c
@@ -5986,10 +7445,6 @@ ed-bake-panel-show-the-volume-in-the = Das Volumen im Viewport anzeigen
 # bake_panel.rs
 # regia-source: d3720d70cbdca410
 ed-bake-panel-the-level-now-names-this = Das Level benennt dieses Volumen jetzt. Speichern Sie das Level.
-
-# bake_panel.rs
-# regia-source: 5b528a7f6c0c40af
-ed-bake-panel-volume = Volumen
 
 # bake_panel.rs
 # regia-source: b38d497d992ab4a4
@@ -6228,6 +7683,86 @@ ed-blockout-selected-brush = Ausgewählter Brush
 # blockout.rs
 # regia-source: d2023813cc70bf74
 ed-blockout-steps = Stufen
+
+# brush_stroke.rs
+# regia-source: af64154c86024d67
+ed-brush-stroke-axis-x = X
+
+# brush_stroke.rs
+# regia-source: af64144c86024bb4
+ed-brush-stroke-axis-y = Y
+
+# brush_stroke.rs
+# regia-source: af64174c860250cd
+ed-brush-stroke-axis-z = Z
+
+# brush_stroke.rs
+# regia-source: 16d7f19d81e4bfb3
+ed-brush-stroke-jitter = Streuung
+
+# brush_stroke.rs
+# regia-source: ec7f560e5cfb2424
+ed-brush-stroke-jitter-hint = Zufälliger Versatz jedes Tupfers als Bruchteil des Radius. Derselbe Strich wiederholt sich deterministisch.
+
+# brush_stroke.rs
+# regia-source: 9cff0e0bd592f78c
+ed-brush-stroke-lazy = Nachziehender Pinsel
+
+# brush_stroke.rs
+# regia-source: 59f863bebaacc509
+ed-brush-stroke-lazy-hint = Seillänge. Der Pinsel folgt dem Zeiger, bis das Seil gespannt ist. 0 ist aus.
+
+# brush_stroke.rs
+# regia-source: 43bd9e320baf3b5a
+ed-brush-stroke-mirror-x = X spiegeln
+
+# brush_stroke.rs
+# regia-source: 43bd9f320baf3d0d
+ed-brush-stroke-mirror-y = Y spiegeln
+
+# brush_stroke.rs
+# regia-source: 43bd9c320baf37f4
+ed-brush-stroke-mirror-z = Z spiegeln
+
+# brush_stroke.rs
+# regia-source: d036686c64f887d5
+ed-brush-stroke-pressure-size = Druck beeinflusst Größe
+
+# brush_stroke.rs
+# regia-source: d38dbdc07a29db93
+ed-brush-stroke-pressure-size-hint = Ein leichter Stiftdruck zeichnet einen kleineren Tupfer. Eine Maus bleibt bei voller Größe.
+
+# brush_stroke.rs
+# regia-source: f00818490a7c99c1
+ed-brush-stroke-radial = Radiale Anzahl
+
+# brush_stroke.rs
+# regia-source: 92aeadb21ce9532f
+ed-brush-stroke-radial-axis = Radiale Achse
+
+# brush_stroke.rs
+# regia-source: 7216f71069e03ac2
+ed-brush-stroke-radial-hint = Kopien um die radiale Achse. 1 ist aus.
+
+# brush_stroke.rs
+# regia-source: e5dc1e97fb743ade
+ed-brush-stroke-spacing = Abstand
+
+# brush_stroke.rs
+# regia-source: 52262c1c4ac919e4
+ed-brush-stroke-spacing-hint = Abstand zwischen Tupfern als Bruchteil des Radius. 0.25 behält den eigenen Abstand des Pinsels bei.
+
+# brush_stroke.rs
+# regia-source: da6529a178d531c4
+ed-brush-stroke-stabilizer = Stabilisator
+
+# brush_stroke.rs
+# regia-source: c3123ea7f36f2650
+ed-brush-stroke-stabilizer-hint = Glättet eine unruhige Zeigerbewegung. 0 folgt dem Zeiger direkt.
+
+# brush_stroke.rs
+# regia-source: 8e5cbbecf3c94675
+ed-brush-stroke-stroke = Strich
 
 # bt_editor/panel.rs
 # regia-source: 3f7f062d618bda39
@@ -6579,9 +8114,17 @@ ed-bulk-edit-panel-copy-the-top-row-of = Die oberste Zeile des Bereichs in die d
 # regia-source: eaf6256bcb82b170
 ed-bulk-edit-panel-discard-and-close = Verwerfen und schließen
 
+# bulk_edit_panel/exchange.rs
+# regia-source: 12d6dde9b30c3093
+ed-bulk-edit-panel-dismiss = Ausblenden
+
 # bulk_edit_panel.rs
 # regia-source: ee68308b2cd3820c
 ed-bulk-edit-panel-edit = { $path } bearbeiten
+
+# bulk_edit_panel/exchange.rs
+# regia-source: 33257986a22e21cd
+ed-bulk-edit-panel-export = Exportieren…
 
 # bulk_edit_panel.rs
 # regia-source: b4c979fb693914e4
@@ -6595,9 +8138,17 @@ ed-bulk-edit-panel-filter-rows = Zeilen filtern
 # regia-source: 9df212d89cab196d
 ed-bulk-edit-panel-hide = Ausblenden
 
+# bulk_edit_panel/exchange.rs
+# regia-source: 133c06b49f122880
+ed-bulk-edit-panel-import = Importieren…
+
 # bulk_edit_panel.rs
 # regia-source: fa3c0cd826ce9883
 ed-bulk-edit-panel-no-columns-pick-some-under = Keine Spalten: Wählen Sie unter Spalten welche aus.
+
+# bulk_edit_panel/exchange.rs
+# regia-source: 40f64421a3e0de13
+ed-bulk-edit-panel-not-imported = Nicht importiert: { $len }
 
 # bulk_edit_panel.rs
 # regia-source: f9fc33cab9f60d1d
@@ -6610,6 +8161,10 @@ ed-bulk-edit-panel-pin = Anheften
 # bulk_edit_panel.rs
 # regia-source: f0610b53156c9522
 ed-bulk-edit-panel-pin-2 = { $label } anheften
+
+# bulk_edit_panel/exchange.rs
+# regia-source: 970d553bc751808e
+ed-bulk-edit-panel-read-an-edited-export-back = Einen bearbeiteten Export in seine Zeilen zurücklesen (ein Rückgängig-Schritt)
 
 # bulk_edit_panel.rs
 # regia-source: a013e119fec906fb
@@ -6634,6 +8189,10 @@ ed-bulk-edit-panel-sort-by-this-column-click = Nach dieser Spalte sortieren (ern
 # bulk_edit_panel.rs
 # regia-source: 969bec3e5785407b
 ed-bulk-edit-panel-the-type-registry-is-not = Die Typ-Registry ist nicht verfügbar.
+
+# bulk_edit_panel/exchange.rs
+# regia-source: 1e3c8493d8f62249
+ed-bulk-edit-panel-write-the-shown-rows-and = Die angezeigten Zeilen und Spalten in eine tabulatorgetrennte Datei schreiben, um sie in einer Tabellenkalkulation zu bearbeiten
 
 # camera_graph.rs
 # regia-source: 1899434c494c1494
@@ -6739,6 +8298,370 @@ ed-camera-panel-blend-of-s = Blend { $n } -> { $n2 }: { $n3 } von { $n4 } s
 # regia-source: 8835ed89a2875707
 ed-camera-panel-cameras = Kameras
 
+# camera_panel/canvas.rs
+# regia-source: 48b4a260e21ab81c
+ed-camera-panel-canvas-accessible = Knotengrafik für Kamera-Rigs
+
+# camera_panel/canvas.rs
+# regia-source: 7c0808dc1b585f2f
+ed-camera-panel-canvas-add = Kamera-Knoten hinzufügen…
+
+# camera_panel/canvas.rs
+# regia-source: 3b715eafd7214722
+ed-camera-panel-canvas-after = Danach einfügen
+
+# camera_panel/canvas.rs
+# regia-source: 93c7c12160fedbe3
+ed-camera-panel-canvas-before = Davor einfügen
+
+# camera_panel/canvas.rs
+# regia-source: da089c51d16412d6
+ed-camera-panel-canvas-card-title = { $kind } · { $index }
+
+# camera_panel/canvas.rs
+# regia-source: 731271d2d6f0b592
+ed-camera-panel-canvas-children = Unterknoten
+
+# camera_panel/canvas.rs
+# regia-source: 8a2eaad2b7de86d9
+ed-camera-panel-canvas-collapse = Einklappen / ausklappen
+
+# camera_panel/canvas.rs
+# regia-source: 715fe9da1b5b38c0
+ed-camera-panel-canvas-disabled = Diese Gruppe ist ausgeschaltet.
+
+# camera_panel/canvas.rs
+# regia-source: 34d18c7f58c6cf8c
+ed-camera-panel-canvas-error-a-live-driver-entity-is-required = Eine Entität mit einem Live-Treiber ist erforderlich.
+
+# camera_panel/canvas_model.rs
+# regia-source: 01e5ad2ee7bbde9c
+ed-camera-panel-canvas-error-a-node-path-is-required = Ein Knotenpfad ist erforderlich.
+
+# camera_panel/canvas_model.rs
+# regia-source: 147f5dcf72076552
+ed-camera-panel-canvas-error-a-subtree-cannot-contain-itself = Ein Teilbaum kann sich nicht selbst enthalten.
+
+# camera_panel/canvas.rs
+# regia-source: 3e732009dfe1162a
+ed-camera-panel-canvas-error-asset-name = asset muss ein nicht leerer Name mit höchstens 256 Bytes sein.
+
+# camera_panel/canvas.rs
+# regia-source: 8fc15b8fa75ccc26
+ed-camera-panel-canvas-error-collapsed-must-be-boolean = collapsed muss ein boolescher Wert sein.
+
+# camera_panel/canvas.rs
+# regia-source: 5a2a9ade8bb45901
+ed-camera-panel-canvas-error-edit-must-be-an-object = edit muss ein Objekt sein.
+
+# camera_panel/canvas.rs
+# regia-source: 24ded40955c2839b
+ed-camera-panel-canvas-error-expected-an-object = Ein Objekt wird erwartet.
+
+# camera_panel/canvas.rs
+# regia-source: f3c6583f58237fd9
+ed-camera-panel-canvas-error-get-fields = camera_canvas_get akzeptiert nur asset.
+
+# camera_panel/canvas.rs
+# regia-source: 5c230b43666d518e
+ed-camera-panel-canvas-error-index-must-be-a-nonnegative-integer = index muss eine nicht negative ganze Zahl sein.
+
+# camera_panel/canvas.rs
+# regia-source: ebb4b348158111e1
+ed-camera-panel-canvas-error-input-requires-two-numbers = Für die Eingabe sind zwei Zahlen erforderlich.
+
+# camera_panel/canvas.rs
+# regia-source: 627870ab0fe14f14
+ed-camera-panel-canvas-error-invalid-parameter-value = Ungültiger Parameterwert.
+
+# camera_panel/canvas.rs
+# regia-source: 6d40f8f822d35503
+ed-camera-panel-canvas-error-invalid-preview-mode = Ungültiger Vorschaumodus.
+
+# camera_panel/canvas.rs
+# regia-source: 9871af280fd035bd
+ed-camera-panel-canvas-error-invalid-variable-value = Ungültiger Variablenwert.
+
+# camera_panel/canvas.rs
+# regia-source: b29e0ce5d2e72f16
+ed-camera-panel-canvas-error-live-driver = Ein passender Kameratreiber aus der Spielwelt ist erforderlich.
+
+# camera_panel/canvas.rs
+# regia-source: 132b5ec0129f6694
+ed-camera-panel-canvas-error-name = { $field } muss ein nicht leerer Name mit höchstens 256 Bytes sein.
+
+# camera_panel/canvas.rs
+# regia-source: 96d55a72be2b40db
+ed-camera-panel-canvas-error-nested-asset-is-forbidden = Ein verschachteltes asset ist nicht zulässig.
+
+# camera_panel/canvas.rs
+# regia-source: 01089452772a6a42
+ed-camera-panel-canvas-error-only-a-container-can-collapse = Nur ein Container kann eingeklappt werden.
+
+# camera_panel/canvas.rs
+# regia-source: ae6ad07217f3bae3
+ed-camera-panel-canvas-error-op-is-required = op ist erforderlich.
+
+# camera_panel/canvas_preview.rs
+# regia-source: 6293834dc50af05d
+ed-camera-panel-canvas-error-overrides-unbound = Vor dem Überschreiben von Werten eine gültige Vorschau zurücksetzen.
+
+# camera_panel/canvas.rs
+# regia-source: 15a38bf3e861c2f1
+ed-camera-panel-canvas-error-parent-path = Der übergeordnete Pfad muss durch Kommas getrennte Indizes enthalten.
+
+# camera_panel/canvas.rs
+# regia-source: ba2e417e43f0eb3b
+ed-camera-panel-canvas-error-path-index = Pfadindizes müssen begrenzte, nicht negative ganze Zahlen sein.
+
+# camera_panel/canvas.rs
+# regia-source: b5f65159cd19391a
+ed-camera-panel-canvas-error-position-bounds = position benötigt zwei begrenzte, endliche Koordinaten.
+
+# camera_panel/canvas.rs
+# regia-source: 19927d91ba4a6980
+ed-camera-panel-canvas-error-position-finite = position benötigt begrenzte, endliche Koordinaten.
+
+# camera_panel/canvas.rs
+# regia-source: 7473a6b2738e4dfc
+ed-camera-panel-canvas-error-position-needs-two-coordinates = position benötigt zwei Koordinaten.
+
+# camera_panel/canvas.rs
+# regia-source: 477b01e0e2b4c55f
+ed-camera-panel-canvas-error-position-pair = position benötigt zwei endliche Koordinaten.
+
+# camera_panel/canvas_preview.rs
+# regia-source: e693ae58c2dbe4cb
+ed-camera-panel-canvas-error-preview-inactive = Die Vorschau ist veraltet oder im Live-Treiber-Modus.
+
+# camera_panel/canvas_preview.rs
+# regia-source: 9d7e6362abad6fde
+ed-camera-panel-canvas-error-reset-the-preview-before-stepping = Vor dem schrittweisen Auswerten die Vorschau zurücksetzen.
+
+# camera_panel/canvas_preview.rs
+# regia-source: 8c461a8483682861
+ed-camera-panel-canvas-error-reset-the-preview-first = Die Vorschau zunächst zurücksetzen.
+
+# camera_panel/canvas.rs
+# regia-source: e08a090dab892eb5
+ed-camera-panel-canvas-error-rig-must-be-a-string = rig muss eine Zeichenfolge sein.
+
+# camera_panel/canvas.rs
+# regia-source: 21f70206b825612c
+ed-camera-panel-canvas-error-seed-must-be-an-unsigned-integer = seed muss eine vorzeichenlose ganze Zahl sein.
+
+# camera_panel/canvas.rs
+# regia-source: cd21594522401940
+ed-camera-panel-canvas-error-stale-revision = Vor einem weiteren Versuch die Canvas-Sitzung und Revision aktualisieren.
+
+# camera_panel/canvas.rs
+# regia-source: b8c8488156960681
+ed-camera-panel-canvas-error-steps-must-be-in-1-600 = steps muss im Bereich 1..=600 liegen.
+
+# camera_panel/canvas.rs
+# regia-source: 71028173be805eaa
+ed-camera-panel-canvas-error-switch-to-preview-to-reset = Zum Zurücksetzen in die Vorschau wechseln.
+
+# camera_panel/canvas_model.rs
+# regia-source: c58ca3efebc36a42
+ed-camera-panel-canvas-error-the-insertion-slot-is-past-the-list = Die Einfügeposition liegt hinter dem Listenende.
+
+# camera_panel/canvas.rs
+# regia-source: a484ae0fff3b48d4
+ed-camera-panel-canvas-error-the-node-path-does-not-exist = Der Knotenpfad ist nicht vorhanden.
+
+# camera_panel/canvas_model.rs
+# regia-source: 08b83ceb5ad17358
+ed-camera-panel-canvas-error-the-source-node-does-not-exist = Der Quellknoten ist nicht vorhanden.
+
+# camera_panel/canvas.rs
+# regia-source: b93ea12b825da446
+ed-camera-panel-canvas-error-unknown-canvas-edit-op = Unbekannter Bearbeitungsvorgang für die Knotengrafik.
+
+# camera_panel/canvas.rs
+# regia-source: 6639328c5acdc332
+ed-camera-panel-canvas-error-unknown-preview-op = Unbekannter Vorschauvorgang.
+
+# camera_panel/canvas.rs
+# regia-source: a8687d4c16aefe77
+ed-camera-panel-canvas-error-visible-preview = Eine sichtbare Vorschau-Knotengrafik ist erforderlich.
+
+# camera_panel/canvas.rs
+# regia-source: feb0781dba0470ea
+ed-camera-panel-canvas-evaluated = Ausgewertet
+
+# camera_panel/canvas.rs
+# regia-source: 91f99338e5e05a49
+ed-camera-panel-canvas-frame-all = Alles einpassen
+
+# camera_panel/canvas_preview.rs
+# regia-source: 7bb6987cd137ff3c
+ed-camera-panel-canvas-hook-unavailable = Nicht aufgelöster Vorschau-Hook: { $hook }
+
+# camera_panel/canvas.rs
+# regia-source: 901d9391215f5e10
+ed-camera-panel-canvas-incompatible-socket = Verbinden Sie den Teilbaumgriff mit einem Einfügeanschluss.
+
+# camera_panel/canvas.rs
+# regia-source: 944fbead0c1472cc
+ed-camera-panel-canvas-inside = Innerhalb einfügen
+
+# camera_panel/canvas.rs
+# regia-source: 57930c60b34cfb25
+ed-camera-panel-canvas-list-row = { $kind } bei { $path }
+
+# camera_panel/canvas.rs
+# regia-source: ae4560a499d005e7
+ed-camera-panel-canvas-live-driver = Live-Treiber
+
+# camera_panel/canvas.rs
+# regia-source: 46356ab743f429ad
+ed-camera-panel-canvas-live-missing = Für den ausgewählten Live-Treiber ist kein passender Schnappschuss vorhanden.
+
+# camera_panel/canvas.rs
+# regia-source: 81541c02677a8e07
+ed-camera-panel-canvas-live-pose = Live-Kamera: { $pose }
+
+# camera_panel/canvas_preview.rs
+# regia-source: 5a0f881fea7dfa06
+ed-camera-panel-canvas-missing-rail = Vorschaubahn fehlt in der erfassten Szene: { $name }
+
+# camera_panel/canvas_preview.rs
+# regia-source: f8cf87874be58be1
+ed-camera-panel-canvas-missing-target = Vorschauziel fehlt in der erfassten Szene: { $name }
+
+# camera_panel/canvas.rs
+# regia-source: 126e194c5bcdbcc9
+ed-camera-panel-canvas-move = Kamera-Teilbaum verschieben
+
+# camera_panel/canvas.rs
+# regia-source: 2ff093c8e9fce103
+ed-camera-panel-canvas-move-to-slot = An Einfügeposition verschieben
+
+# camera_panel/canvas_preview.rs
+# regia-source: 82de9d7b735b262d
+ed-camera-panel-canvas-no-physics = Die Vorschau hat keinen Physik-Schnappschuss; Kollisionen verwenden das Verhalten des Kamerasystems ohne Physik.
+
+# camera_panel/canvas_preview.rs
+# regia-source: fcc7ed11505c6a47
+ed-camera-panel-canvas-no-target = Ein Szenenziel auswählen und Zurücksetzen wählen, um seine Pose zu übernehmen.
+
+# camera_panel/canvas.rs
+# regia-source: 3c2f1bbad18642ad
+ed-camera-panel-canvas-node = Knoten
+
+# camera_panel/canvas.rs
+# regia-source: 2325e0a758e4f2ef
+ed-camera-panel-canvas-nodes = Kamera-Knoten
+
+# camera_panel/canvas_preview.rs
+# regia-source: ab0d9a8030cee5ec
+ed-camera-panel-canvas-override-axis = { $name }, Achse { $axis }
+
+# camera_panel/canvas_preview.rs
+# regia-source: 3ba4827c9235091a
+ed-camera-panel-canvas-overrides = Vorschauwerte überschreiben
+
+# camera_panel/canvas.rs
+# regia-source: 0ad9b842b6757655
+ed-camera-panel-canvas-parent = Übergeordneter Pfad (leer für Wurzel)
+
+# camera_panel/canvas.rs
+# regia-source: e9e3cc26d4b6785b
+ed-camera-panel-canvas-path-limit = { $field } muss ein Pfad mit höchstens 64 Indizes sein.
+
+# camera_panel/canvas.rs
+# regia-source: 061cc20e3432dead
+ed-camera-panel-canvas-pause = Pause
+
+# camera_panel/canvas_preview.rs
+# regia-source: 1ee24c3ae7128472
+ed-camera-panel-canvas-pose = Schritt { $tick }, Position { $position }, Sichtfeld { $fov }°
+
+# camera_panel/canvas.rs
+# regia-source: 417b90913e05bc17
+ed-camera-panel-canvas-preview = Vorschau
+
+# camera_panel/canvas.rs
+# regia-source: 8c945383584af102
+ed-camera-panel-canvas-preview-mode = Vorschaumodus
+
+# camera_panel/canvas_preview.rs
+# regia-source: 733a53d23205eb45
+ed-camera-panel-canvas-preview-no-picture = Ein Vorschaubild benötigt ein Rendergerät und eine gebundene Vorschau.
+
+# camera_panel/canvas.rs
+# regia-source: 7417792bbe720149
+ed-camera-panel-canvas-redo = Wiederholen
+
+# camera_panel/canvas.rs
+# regia-source: 7147c6940fcfc874
+ed-camera-panel-canvas-refresh = Szene aktualisieren
+
+# camera_panel/canvas.rs
+# regia-source: 255857544a9d5ec0
+ed-camera-panel-canvas-reset = Zurücksetzen
+
+# camera_panel/canvas.rs
+# regia-source: b527763ec611e3e6
+ed-camera-panel-canvas-reset-layout = Anordnung zurücksetzen
+
+# camera_panel/canvas.rs
+# regia-source: a01ae119fecf25a9
+ed-camera-panel-canvas-rig = Rig
+
+# camera_panel/canvas.rs
+# regia-source: 9fbbc819fe7e66aa
+ed-camera-panel-canvas-run = Ausführen
+
+# camera_panel/canvas.rs
+# regia-source: 33f85f24c0f5f008
+ed-camera-panel-canvas-save = Speichern
+
+# camera_panel/canvas.rs
+# regia-source: d321d5c601339593
+ed-camera-panel-canvas-search = Kamera-Knotenarten suchen
+
+# camera_panel/canvas.rs
+# regia-source: 105139cc0b74de92
+ed-camera-panel-canvas-settings = Einstellungen · { $path }
+
+# camera_panel/canvas.rs
+# regia-source: c15ad44c7902a717
+ed-camera-panel-canvas-skipped = Übersprungen
+
+# camera_panel/canvas.rs
+# regia-source: b75bf133a5b425ee
+ed-camera-panel-canvas-slot = Einfügeposition
+
+# camera_panel/canvas.rs
+# regia-source: d9994f251f1280cf
+ed-camera-panel-canvas-step = Einzelschritt
+
+# camera_panel/canvas.rs
+# regia-source: a42c294838a540d2
+ed-camera-panel-canvas-subtree = Teilbaum verschieben
+
+# camera_panel/canvas_overview.rs
+# regia-source: 7d0de7c44b765c76
+ed-camera-panel-canvas-transition-row = { $from } nach { $to }, { $blend }
+
+# camera_panel/canvas.rs
+# regia-source: 8f4be9f086eb530f
+ed-camera-panel-canvas-undo = Rückgängig
+
+# camera_panel/canvas.rs
+# regia-source: 506ea5ba977b9479
+ed-camera-panel-canvas-unknown-edit-field = Unbekanntes Bearbeitungsfeld: { $field }
+
+# camera_panel/canvas.rs
+# regia-source: 27b21126aaedc233
+ed-camera-panel-canvas-unknown-field = Unbekanntes Feld: { $field }
+
+# camera_panel/canvas_preview.rs
+# regia-source: 753a01963be505a6
+ed-camera-panel-canvas-warming = Vorschau-Renderer wird vorbereitet…
+
 # camera_panel.rs
 # regia-source: 99c1b85e6dbe3f48
 ed-camera-panel-click-a-node-for-its = Klicken Sie auf einen Node, um seine Einstellungen zu sehen.
@@ -6758,6 +8681,10 @@ ed-camera-panel-down = Nach unten
 # camera_panel.rs
 # regia-source: fac15b89e0668996
 ed-camera-panel-duplicate = Duplizieren
+
+# camera_panel/clipboard.rs
+# regia-source: c2fa0db433e80319
+ed-camera-panel-fixed-layout = Das Kameradiagramm verwendet ein festes Layout gemäß der Pipeline-Reihenfolge.
 
 # camera_panel.rs
 # regia-source: e426ceea6ca6032d
@@ -6787,7 +8714,7 @@ ed-camera-panel-load = Laden
 # regia-source: bae89db1399fdbf3
 ed-camera-panel-no-camera-asset-is-loaded = Kein Kamera-Asset geladen. Laden Sie eine .camera.ron, durchsuchen Sie das Projekt oder erstellen Sie eines mit Content > Neu > Kamera-Rig.
 
-# camera_panel.rs
+# camera_panel/canvas.rs
 # regia-source: f47d4120ee0026fa
 ed-camera-panel-no-camera-asset-is-loaded-2 = Kein Kamera-Asset geladen.
 
@@ -6924,6 +8851,30 @@ ed-canvas-keys-delete = { $noun } löschen
 ed-canvas-keys-filter-node-kinds-enter-adds = Node-Arten filtern, Enter fügt die erste hinzu
 
 # canvas_keys.rs
+# regia-source: f9aee319a006c9b4
+ed-canvas-keys-placement-add = Addieren
+
+# canvas_keys.rs
+# regia-source: d250ef8870d7a105
+ed-canvas-keys-placement-constant = Konstante
+
+# canvas_keys.rs
+# regia-source: 032fd8679a4943a4
+ed-canvas-keys-placement-keys = Platzierungstasten
+
+# canvas_keys.rs
+# regia-source: f9929e2d356260c5
+ed-canvas-keys-placement-multiply = Multiplizieren
+
+# canvas_keys.rs
+# regia-source: 85e73ba980ff88c6
+ed-canvas-keys-placement-texture = Textur-Sample
+
+# canvas_keys.rs
+# regia-source: e7a38a6492965c7a
+ed-canvas-keys-placement-unbound = Nicht belegt
+
+# canvas_keys.rs
 # regia-source: a8faf37e8969d869
 ed-canvas-keys-remove-the-focused-delete = Das fokussierte { $noun } entfernen (Delete)
 
@@ -7036,6 +8987,10 @@ ed-chunks-panel-references-out-in = Referenzen ({ $len } ausgehend, { $len2 } ei
 ed-chunks-panel-refresh = Aktualisieren
 
 # chunks_panel.rs
+# regia-source: dc9fd76d7c3cb543
+ed-chunks-panel-refresh-canceled = Aktualisierung abgebrochen.
+
+# chunks_panel.rs
 # regia-source: ae5d9ee99fe0a8f5
 ed-chunks-panel-requires = Benötigt
 
@@ -7059,6 +9014,10 @@ ed-chunks-panel-unshipped-asset-s-no-root = Nicht ausgeliefert: { $len ->
     }, das keine Wurzel erreicht
 
 # chunks_panel.rs
+# regia-source: 8369107981409c69
+ed-chunks-panel-validating-paks = Paks werden geprüft...
+
+# chunks_panel.rs
 # regia-source: c08b45c4432dc093
 ed-chunks-panel-via = über { $n }
 
@@ -7078,6 +9037,26 @@ ed-cloth-panel-cloth-cape-cloth-ron = cloth/cape.cloth.ron
 # regia-source: 55363a53d7b9266b
 ed-cloth-panel-computing-stroke = Cloth-Strich wird gemalt
 
+# cloth_panel/garment.rs
+# regia-source: e0292c1991b37d26
+ed-cloth-panel-dat = DAT
+
+# cloth_panel/garment.rs
+# regia-source: b8365aa227a56004
+ed-cloth-panel-dat-hint = Teilen und begrenzen: Jeder Schritt des gelernten Lösers wird begrenzt, damit Lagen einander nicht durchdringen.
+
+# cloth_panel/garment.rs
+# regia-source: ffe08e0f85c91971
+ed-cloth-panel-fabric = Stoff: { $fabric }
+
+# cloth_panel/garment.rs
+# regia-source: c3379722e691935f
+ed-cloth-panel-fabric-hint = Gewicht, Dehnung und Biegung dieser Lage auf die Werte eines Stoffs setzen.
+
+# cloth_panel/garment.rs
+# regia-source: 6097eee1fd9304b3
+ed-cloth-panel-fabric-own = eigene Werte
+
 # cloth_panel.rs
 # regia-source: 2190e5160547984a
 ed-cloth-panel-gizmo-group-cloth = Gizmo-Gruppe `cloth`
@@ -7086,6 +9065,10 @@ ed-cloth-panel-gizmo-group-cloth = Gizmo-Gruppe `cloth`
 # regia-source: 33df7ff513657f92
 ed-cloth-panel-gizmos = Gizmos
 
+# cloth_panel/garment.rs
+# regia-source: cbd64e50acab02f9
+ed-cloth-panel-layer = Lage: { $layer }
+
 # cloth_panel.rs
 # regia-source: ebf6e1d3ab5feedf
 ed-cloth-panel-lod-m = LOD m
@@ -7093,6 +9076,10 @@ ed-cloth-panel-lod-m = LOD m
 # cloth_panel.rs
 # regia-source: c7facbae00cb2909
 ed-cloth-panel-map = Map: { $map }
+
+# cloth_panel/garment.rs
+# regia-source: bac20d32c0af2039
+ed-cloth-panel-model = Modell: { $model }
 
 # cloth_panel.rs
 # regia-source: fafdbc61f4f7f0a2
@@ -7107,8 +9094,8 @@ ed-cloth-panel-none = keine
 ed-cloth-panel-open = Öffnen
 
 # cloth_panel.rs
-# regia-source: ed823f164ec0de4a
-ed-cloth-panel-open-a-cloth-ron-or = Öffnen Sie eine .cloth.ron oder .soft.ron aus dem Projekt, um sie zu bearbeiten und zu bemalen.
+# regia-source: 0dafc1a40d9142df
+ed-cloth-panel-open-a-cloth-ron-or = Öffnen Sie eine .cloth.ron, .soft.ron oder .garment.ron aus dem Projekt, um sie zu bearbeiten und zu bemalen.
 
 # cloth_panel.rs
 # regia-source: 142c230dab54c7b3
@@ -7146,6 +9133,26 @@ ed-cloth-panel-sim-mesh-vertices-triangles-selected = Sim-Mesh ({ $sim_from }): 
 # regia-source: dc95005c33f234ef
 ed-cloth-panel-simulate-preview = Vorschau simulieren
 
+# cloth_panel/garment.rs
+# regia-source: 6c522ff03b3249b1
+ed-cloth-panel-solver = Löser: { $solver }
+
+# cloth_panel/garment.rs
+# regia-source: db73788b3c975f16
+ed-cloth-panel-solver-auto = Automatisch
+
+# cloth_panel/garment.rs
+# regia-source: d7d6538a4f35ef8a
+ed-cloth-panel-solver-learned = Gelernt (GPU)
+
+# cloth_panel/garment.rs
+# regia-source: e4f2eddb17d9c153
+ed-cloth-panel-solver-skinned = Nur Skinning
+
+# cloth_panel/garment.rs
+# regia-source: aab6915c5413ae43
+ed-cloth-panel-solver-xpbd = XPBD
+
 # cloth_panel.rs
 # regia-source: f61f85bb5f14863b
 ed-cloth-panel-starting-point = Startpunkt: { $n }
@@ -7157,6 +9164,10 @@ ed-cloth-panel-stroke-point-limit = Ein Strich hat höchstens { $limit } Punkte.
 # cloth_panel.rs
 # regia-source: ba073f5e6864b6f8
 ed-cloth-panel-stroke-stale = Cloth hat sich geändert, während der Strich vorbereitet wurde.
+
+# cloth_panel/garment.rs
+# regia-source: 96417c34f00038d0
+ed-cloth-panel-telemetry = { $level }: GPU { $ms } ms, Residuum { $residual }, { $crossings } Durchdringungen, { $faults } Fehler
 
 # code_reload.rs
 # regia-source: 05c033eed85885e0
@@ -7183,8 +9194,36 @@ ed-collab-accept = { $id } akzeptieren
 ed-collab-address = Adresse
 
 # collab/ui.rs
+# regia-source: 40e0cf93472da859
+ed-collab-assets-summary = Asset-Manifest v{ $counter } ({ $rows } Dateien)
+
+# collab/ui.rs
+# regia-source: d989f9493ad646fe
+ed-collab-co-editing = Gemeinsames Bearbeiten
+
+# collab/ui.rs
 # regia-source: 9aa73ae46dcc23b6
 ed-collab-collaboration = Zusammenarbeit
+
+# collab/ui.rs
+# regia-source: 4539abfeedaf1665
+ed-collab-edit-sequence = Epoche { $epoch }, Sequenz { $seq }
+
+# collab/ui.rs
+# regia-source: 9bdb36df5998171d
+ed-collab-follow = { $name } folgen
+
+# collab/ui.rs
+# regia-source: 7bb58e6e50005422
+ed-collab-host-fingerprint = Fingerabdruck des Host-Schlüssels: { $fingerprint }
+
+# collab/ui.rs
+# regia-source: b28d73525b034b8e
+ed-collab-host-key-error = Host-Schlüssel nicht verfügbar: { $error }
+
+# collab/indicators.rs
+# regia-source: 0d5c745cdb117faf
+ed-collab-inspector-locked = Gesperrt von { $name } ({ $id }): schreibgeschützt, bis die Sperre abläuft.
 
 # collab/ui.rs
 # regia-source: 29d0e45ef1bc0c95
@@ -7195,24 +9234,104 @@ ed-collab-jump-to = Zu { $name } springen ({ $id })
 ed-collab-lan-presence-only-each-join = Nur LAN-Präsenz. Jeder Beitritt braucht die Zustimmung des Hosts.
 
 # collab/ui.rs
+# regia-source: b65c930f0813d7a7
+ed-collab-lease-row = ● { $target }: { $holder }, noch { $steps } Schritte
+
+# collab/ui.rs
+# regia-source: 47254928a175ace3
+ed-collab-leases = Sperren ({ $n })
+
+# collab/ui.rs
 # regia-source: 3a681d50772f850e
 ed-collab-local-address = Lokale Adresse: { $address }
+
+# collab/indicators.rs
+# regia-source: ad44c6a13ec91d0f
+ed-collab-locked-by = Gesperrt von { $name } ({ $id })
+
+# collab/ui.rs
+# regia-source: cf196624c40afe9c
+ed-collab-log-all-authors = Alle Autoren
+
+# collab/ui.rs
+# regia-source: 667a93001e9c23d8
+ed-collab-log-empty = Keine Commits vorhanden.
+
+# collab/ui.rs
+# regia-source: 92d2c4bd69f1803d
+ed-collab-log-row = #{ $seq } { $author }: { $method } ({ $outcome }, { $n } Entitäten)
+
+# collab/ui.rs
+# regia-source: 23df887a9f78a29d
+ed-collab-more-leases = { $n } weitere Sperren werden hier nicht angezeigt.
 
 # collab/ui.rs
 # regia-source: ef49aec68fd1dc66
 ed-collab-name = Name
 
 # collab/ui.rs
+# regia-source: b42e98ed35a523b9
+ed-collab-no-leases = Niemand hält eine Sperre.
+
+# collab/ui.rs
 # regia-source: 18d9277a5ac87167
 ed-collab-participants = Teilnehmer
+
+# collab/ui.rs
+# regia-source: eea8ea171f81bab8
+ed-collab-pin-state = Gemerkter Host-Schlüssel: { $state }
 
 # collab/ui.rs
 # regia-source: 836a48bb22ec60e1
 ed-collab-reject = { $id } ablehnen
 
 # collab/ui.rs
+# regia-source: 7d61376257220dab
+ed-collab-scope = Berechtigungen
+
+# collab/ui.rs
+# regia-source: 64ef2a6c2dd1d3d1
+ed-collab-scope-edit = Bearbeiten
+
+# collab/ui.rs
+# regia-source: 0bd703b2a8308369
+ed-collab-scope-edit-for = Bearbeiten für { $name } ({ $id })
+
+# collab/ui.rs
+# regia-source: fb94d91841f1da9f
+ed-collab-scope-observe = Beobachten
+
+# collab/ui.rs
+# regia-source: fb6154a44dcf0e3e
+ed-collab-scope-read-assets = Assets lesen
+
+# collab/ui.rs
+# regia-source: e7403263cb4e74fa
+ed-collab-scope-read-assets-for = Assets lesen für { $name } ({ $id })
+
+# collab/ui.rs
+# regia-source: 204ccc4eb059509c
+ed-collab-scope-row = Berechtigungen: { $caps }
+
+# collab/ui.rs
+# regia-source: 869ee96bbd87fabd
+ed-collab-scope-write-assets = Assets schreiben
+
+# collab/ui.rs
+# regia-source: ec3bac3f3921a725
+ed-collab-scope-write-assets-for = Assets schreiben für { $name } ({ $id })
+
+# collab/ui.rs
+# regia-source: fa696eb4c025e681
+ed-collab-session-log = Sitzungsprotokoll
+
+# collab/ui.rs
 # regia-source: 8bb4ff4e28188b1e
 ed-collab-state = Status: { $n }
+
+# collab/ui.rs
+# regia-source: 9d32461bd355057a
+ed-collab-syncing = Synchronisierung mit dem Host …
 
 # collab/ui.rs
 # regia-source: a02d60781ecebb24
@@ -7335,6 +9454,10 @@ ed-command-category-lightmaps = Lightmaps
 ed-command-category-logic-graph = Logic Graph
 
 # command_palette.rs
+# regia-source: d2881f0b9d72c513
+ed-command-category-macro = Makro
+
+# command_palette.rs
 # regia-source: b19c9290038389c0
 ed-command-category-material = Material
 
@@ -7431,6 +9554,14 @@ ed-command-create-cylinder = Zylinderform
 ed-command-create-fog-volume = Nebelvolumen
 
 # command_palette.rs
+# regia-source: 821ed2b4a6fdadbe
+ed-command-create-lake = See
+
+# command_palette.rs
+# regia-source: 47be77550ba08f6e
+ed-command-create-ocean-edge = Meeresküste
+
+# command_palette.rs
 # regia-source: 19341105b7408f98
 ed-command-create-plane = Ebenenform
 
@@ -7441,6 +9572,10 @@ ed-command-create-prism = Prismenform
 # command_palette.rs
 # regia-source: 9ab3a4a2750abbb4
 ed-command-create-ramp = Rampenform
+
+# command_palette.rs
+# regia-source: a25fe2b975163031
+ed-command-create-river = Fluss
 
 # command_palette.rs
 # regia-source: 6ce04ec56e91953d
@@ -7639,6 +9774,18 @@ ed-command-lightmap-discard-checkpoint = Den Bake-Checkpoint verwerfen (der näc
 ed-command-logic-toggle-breakpoint = Den Breakpoint der Regel des ausgewählten Nodes umschalten
 
 # command_palette.rs
+# regia-source: 86a12f72ab6c9916
+ed-command-macro-discard-recording = Makroaufzeichnung verwerfen
+
+# command_palette.rs
+# regia-source: 797b8212206fc02f
+ed-command-macro-toggle-record = Makro aufzeichnen (zum Beenden und Speichern erneut ausführen)
+
+# command_palette.rs
+# regia-source: 449e0de2d43a5ce3
+ed-command-macro-toggle-record-deletes = Löschbefehle in Makros aufzeichnen (ein/aus)
+
+# command_palette.rs
 # regia-source: f0aa2518d14d7b5a
 ed-command-material-redo = Wiederholen im Material-Panel
 
@@ -7663,8 +9810,100 @@ ed-command-menu-create-blockout-bake-to-mesh = Blockout ▸ In Mesh backen
 ed-command-menu-create-blockout-box = Blockout ▸ Box
 
 # command_palette.rs
+# regia-source: 0eb4b64f2d9ea26d
+ed-command-menu-create-blockout-cell-back = Blockout ▸ Zelle hinten
+
+# command_palette.rs
+# regia-source: 55bec73e3cbd4436
+ed-command-menu-create-blockout-cell-down = Blockout ▸ Zelle runter
+
+# command_palette.rs
+# regia-source: ec37f771c688add3
+ed-command-menu-create-blockout-cell-forward = Blockout ▸ Zelle vorn
+
+# command_palette.rs
+# regia-source: ab88a8fbbb45a47b
+ed-command-menu-create-blockout-cell-left = Blockout ▸ Zelle links
+
+# command_palette.rs
+# regia-source: 451c7c5f6a1a76c4
+ed-command-menu-create-blockout-cell-right = Blockout ▸ Zelle rechts
+
+# command_palette.rs
+# regia-source: 8c9c8b32ad18de83
+ed-command-menu-create-blockout-cell-up = Blockout ▸ Zelle hoch
+
+# command_palette.rs
+# regia-source: 77e9626e576ab3d6
+ed-command-menu-create-blockout-coarser-cells = Blockout ▸ Gröbere Zellen
+
+# command_palette.rs
 # regia-source: 74e6e50a266562c4
 ed-command-menu-create-blockout-cylinder = Blockout ▸ Zylinder
+
+# command_palette.rs
+# regia-source: 2f5c84847d302e20
+ed-command-menu-create-blockout-face-minus-i = Blockout ▸ Fläche minus I
+
+# command_palette.rs
+# regia-source: 2f5c87847d303339
+ed-command-menu-create-blockout-face-minus-j = Blockout ▸ Fläche minus J
+
+# command_palette.rs
+# regia-source: 2f5c86847d303186
+ed-command-menu-create-blockout-face-minus-k = Blockout ▸ Fläche minus K
+
+# command_palette.rs
+# regia-source: 83f314644b745bd6
+ed-command-menu-create-blockout-face-plus-i = Blockout ▸ Fläche plus I
+
+# command_palette.rs
+# regia-source: 83f313644b745a23
+ed-command-menu-create-blockout-face-plus-j = Blockout ▸ Fläche plus J
+
+# command_palette.rs
+# regia-source: 83f312644b745870
+ed-command-menu-create-blockout-face-plus-k = Blockout ▸ Fläche plus K
+
+# command_palette.rs
+# regia-source: dd46ee127a39fc9f
+ed-command-menu-create-blockout-fewer-blocks = Blockout ▸ Weniger Blöcke
+
+# command_palette.rs
+# regia-source: 7f82bc85588ab985
+ed-command-menu-create-blockout-finer-cells = Blockout ▸ Feinere Zellen
+
+# command_palette.rs
+# regia-source: 41224970697b095f
+ed-command-menu-create-blockout-front-plane = Blockout ▸ Frontenebene
+
+# command_palette.rs
+# regia-source: 5e35657a891a40a7
+ed-command-menu-create-blockout-ground-plane = Blockout ▸ Bodenebene
+
+# command_palette.rs
+# regia-source: de126c2b89b93dd7
+ed-command-menu-create-blockout-more-blocks = Blockout ▸ Mehr Blöcke
+
+# command_palette.rs
+# regia-source: b8fad84411857fdf
+ed-command-menu-create-blockout-plane-back = Blockout ▸ Ebene zurück
+
+# command_palette.rs
+# regia-source: daf32f5cd4026a59
+ed-command-menu-create-blockout-plane-forward = Blockout ▸ Ebene vor
+
+# command_palette.rs
+# regia-source: 88ef155246376c6d
+ed-command-menu-create-blockout-pull-blocks = Blockout ▸ Blöcke ziehen
+
+# command_palette.rs
+# regia-source: a44d9d8945a452e8
+ed-command-menu-create-blockout-push-blocks = Blockout ▸ Blöcke schieben
+
+# command_palette.rs
+# regia-source: 2c99afbddc405333
+ed-command-menu-create-blockout-side-plane = Blockout ▸ Seitenebene
 
 # command_palette.rs
 # regia-source: ae8bd4e5fa8de647
@@ -7739,6 +9978,10 @@ ed-command-menu-create-tube-light = Röhrenlicht
 ed-command-menu-edit-copy = Kopieren
 
 # command_palette.rs
+# regia-source: 93cf6083224b70cd
+ed-command-menu-edit-copy-attributes = Attribute kopieren
+
+# command_palette.rs
 # regia-source: 0bc31719aa7a8f43
 ed-command-menu-edit-cut = Ausschneiden
 
@@ -7759,8 +10002,20 @@ ed-command-menu-edit-paste = Einfügen
 ed-command-menu-edit-paste-as-child = Als Kind einfügen
 
 # command_palette.rs
+# regia-source: 4d059eeeb765efca
+ed-command-menu-edit-paste-as-sibling = Als Geschwister einfügen
+
+# command_palette.rs
 # regia-source: 5488090ca1528897
 ed-command-menu-edit-paste-at-original-position = An ursprünglicher Position einfügen
+
+# command_palette.rs
+# regia-source: a29a2a16a1a4d877
+ed-command-menu-edit-paste-attributes = Attribute einfügen…
+
+# command_palette.rs
+# regia-source: 7895085c009b1509
+ed-command-menu-edit-paste-replacing-selection = Einfügen und Auswahl ersetzen
 
 # command_palette.rs
 # regia-source: d0b6082239185272
@@ -7830,7 +10085,7 @@ ed-command-menu-help-about-regia-engine = Über Regia Engine
 # regia-source: da601519e34bf382
 ed-command-menu-help-agent-guide = Agent-Leitfaden
 
-# menus.rs
+# command_palette.rs
 # regia-source: 7164ef2d41a13853
 ed-command-menu-help-copy-system-information = Systeminformationen kopieren
 
@@ -7842,7 +10097,7 @@ ed-command-menu-help-documentation = Dokumentation
 # regia-source: a283d983368f73b5
 ed-command-menu-help-glossary = Glossar
 
-# menus.rs
+# command_palette.rs
 # regia-source: 9421efc21386251a
 ed-command-menu-help-report-a-bug = Fehler melden…
 
@@ -7921,6 +10176,18 @@ ed-command-menu-tools-rebuild-asset-database = Asset-Datenbank neu aufbauen
 # command_palette.rs
 # regia-source: 039607c79ae62dbe
 ed-command-menu-tools-rendering-convert-scene-to-virtual-38d30a = Rendering ▸ Szene in virtuelle Geometrie umwandeln
+
+# command_palette.rs
+# regia-source: 80b07fec0264efac
+ed-command-menu-tools-write-ide-debug-files = IDE-Debugdateien schreiben
+
+# command_palette.rs
+# regia-source: d650cc1b4bbeac43
+ed-command-menu-view-2d-layout = 2D-Layout
+
+# command_palette.rs
+# regia-source: 5885d252c4c10f70
+ed-command-menu-view-3d-layout = 3D-Layout
 
 # command_palette.rs
 # regia-source: 41cb4006238ebd3b
@@ -8103,6 +10370,10 @@ ed-command-menu-view-panels-layers = Panels ▸ Ebenen
 ed-command-menu-view-panels-lightmaps = Panels ▸ Lightmaps
 
 # command_palette.rs
+# regia-source: c4dc6283ec837a5d
+ed-command-menu-view-panels-live-tuning = Panels ▸ Live-Tuning
+
+# command_palette.rs
 # regia-source: b29169e5b9924253
 ed-command-menu-view-panels-localization = Panels ▸ Lokalisierung
 
@@ -8125,6 +10396,10 @@ ed-command-menu-view-panels-material = Panels ▸ Material
 # command_palette.rs
 # regia-source: a6925cba74dad8a3
 ed-command-menu-view-panels-material-graph = Panels ▸ Material-Graph
+
+# command_palette.rs
+# regia-source: ee4d4a68b756c4ae
+ed-command-menu-view-panels-mesh-maps = Panels ▸ Mesh-Maps
 
 # command_palette.rs
 # regia-source: 9a0aad8ecc95c803
@@ -8207,6 +10482,10 @@ ed-command-menu-view-panels-sequence-curves = Panels ▸ Sequenzkurven
 ed-command-menu-view-panels-sessions = Panels ▸ Sitzungen
 
 # command_palette.rs
+# regia-source: bd37566d39f33a5a
+ed-command-menu-view-panels-shared-material-values = Panels ▸ Gemeinsame Materialwerte
+
+# command_palette.rs
 # regia-source: b9874c1842c36577
 ed-command-menu-view-panels-shots = Panels ▸ Shots
 
@@ -8243,6 +10522,10 @@ ed-command-menu-view-panels-state-trees = Panels ▸ State Trees
 ed-command-menu-view-panels-tables = Panels ▸ Tabellen
 
 # command_palette.rs
+# regia-source: 8c8554393ba66899
+ed-command-menu-view-panels-tag-manager = Panels ▸ Tag-Manager
+
+# command_palette.rs
 # regia-source: 90ffad85ecf885b7
 ed-command-menu-view-panels-terrain = Panels ▸ Terrain
 
@@ -8277,6 +10560,10 @@ ed-command-menu-view-panels-undo-history = Panels ▸ Änderungsverlauf
 # command_palette.rs
 # regia-source: 9d3dbe97def4b764
 ed-command-menu-view-panels-utility-ai = Panels ▸ Utility AI
+
+# command_palette.rs
+# regia-source: 8ee713ad1d2921aa
+ed-command-menu-view-panels-uv-editor = Bereiche ▸ UV-Editor
 
 # command_palette.rs
 # regia-source: 5bede0a46269bc53
@@ -8347,6 +10634,10 @@ ed-command-menu-view-workspace-world = Arbeitsbereich ▸ Welt
 ed-command-menu-window-launch-profiles = Startprofile
 
 # command_palette.rs
+# regia-source: c7aa978d471f097c
+ed-command-menu-window-live-tuning = Live-Tuning
+
+# command_palette.rs
 # regia-source: 2e215415673166f3
 ed-command-menu-window-platforms = Plattformen
 
@@ -8383,8 +10674,20 @@ ed-command-mode2d-toggle-grid = Tile-Raster umschalten
 ed-command-nothing-to-redo = Nichts zu wiederholen
 
 # command.rs
+# regia-source: 127909bda845e0b1
+ed-command-nothing-to-redo-here = In diesem Dokument gibt es nichts zu wiederholen
+
+# command.rs
 # regia-source: 2a772c54b5f4c613
 ed-command-nothing-to-undo = Nichts rückgängig zu machen
+
+# command.rs
+# regia-source: 9e9fbf66e37223cf
+ed-command-nothing-to-undo-here = In diesem Dokument gibt es nichts rückgängig zu machen
+
+# command_palette.rs
+# regia-source: 570332005fc84c15
+ed-command-outliner-auto-name = Auswahl nach Mesh, Material oder Komponente benennen
 
 # command_palette.rs
 # regia-source: 3eca5a034978754b
@@ -8419,12 +10722,24 @@ ed-command-palette-f2-change-the-highlighted-command = F2: Tastenkürzel des mar
 ed-command-palette-favorites = Favoriten
 
 # command_palette.rs
+# regia-source: 1b56cc387ea311dd
+ed-command-palette-go-to-object = Gehe zu { $name }
+
+# command_palette.rs
+# regia-source: e49950a65d28c716
+ed-command-palette-held-command = { $id } wirkt, solange die Taste gehalten wird, und nimmt kein Mauskürzel an
+
+# command_palette.rs
 # regia-source: e73eb1d0351e7826
 ed-command-palette-no-command-matches = Kein Befehl passt
 
 # command_palette.rs
 # regia-source: 12a51b284114f032
 ed-command-palette-no-favorites-press-f4-on = Keine Favoriten: Drücken Sie F4 auf einer Zeile der Palette (Ctrl+Shift+P), um sie anzuheften
+
+# command_palette.rs
+# regia-source: 46c8a82749369ad7
+ed-command-palette-no-object-has-that-id = Kein Objekt hat diese ID
 
 # command_palette.rs
 # regia-source: 0a90f3741ddca387
@@ -8437,6 +10752,10 @@ ed-command-placement-toggle-align-normal = Ausrichtung an der Oberflächennormal
 # command_palette.rs
 # regia-source: c992a39ddf9bfe4d
 ed-command-placement-toggle-surface-align = Ausrichtung an der Oberfläche beim Einrasten umschalten
+
+# command_palette.rs
+# regia-source: 59a393357a16f25d
+ed-command-placement-toggle-surface-rest = Beibehalten des Ruheversatzes beim Einrasten umschalten
 
 # command_palette.rs
 # regia-source: 8824291537e64c58
@@ -8533,6 +10852,14 @@ ed-command-selection-lasso = Lasso-Auswahl (beim Ziehen halten; die Palette scha
 # command_palette.rs
 # regia-source: 664e46f97478c6b7
 ed-command-selection-pick-stack = Die Objekte unter dem Cursor auflisten (auch Alt+Klick)
+
+# command_palette.rs
+# regia-source: 6758872e2dd22c40
+ed-command-selection-separate = Überlappungen trennen
+
+# command_palette.rs
+# regia-source: de14a10636858966
+ed-command-selection-settle = Absetzen (fallen lassen, bis alles ruht)
 
 # command_palette.rs
 # regia-source: a2dfc38557a8e065
@@ -8855,6 +11182,10 @@ ed-command-window-asset-jobs = Fenster Asset-Jobs umschalten
 ed-command-window-collaboration = Zusammenarbeit
 
 # command_palette.rs
+# regia-source: 764d1320619b6ad8
+ed-command-window-generative-assets = Generative Assets
+
+# command_palette.rs
 # regia-source: 308bd4affcf243fc
 ed-command-window-nav-bake = Navigations-Bake
 
@@ -8999,6 +11330,10 @@ ed-command-window-open-layers = Tab Ebenen öffnen
 ed-command-window-open-lightmaps = Tab Lightmaps öffnen
 
 # command_palette.rs
+# regia-source: c9f36c848fdb21f2
+ed-command-window-open-live-tuning = Tab „Live-Tuning“ öffnen
+
+# command_palette.rs
 # regia-source: c05ebe81e2ffc95c
 ed-command-window-open-localization = Tab Lokalisierung öffnen
 
@@ -9021,6 +11356,10 @@ ed-command-window-open-material = Tab Material öffnen
 # command_palette.rs
 # regia-source: 90d489213af54ea4
 ed-command-window-open-material-graph = Tab Material-Graph öffnen
+
+# command_palette.rs
+# regia-source: 4aac0b8b642e4fb5
+ed-command-window-open-mesh-maps = Tab Mesh-Maps öffnen
 
 # command_palette.rs
 # regia-source: bdae230c4294724b
@@ -9107,6 +11446,10 @@ ed-command-window-open-seq-curves = Tab Sequenzkurven öffnen
 ed-command-window-open-sessions = Tab Sitzungen öffnen
 
 # command_palette.rs
+# regia-source: a2e338751372be09
+ed-command-window-open-shared-material-values = Tab Gemeinsame Materialwerte öffnen
+
+# command_palette.rs
 # regia-source: 0e6de32f8de7dad0
 ed-command-window-open-shots = Tab Shots öffnen
 
@@ -9137,6 +11480,10 @@ ed-command-window-open-state-trees = Tab State Trees öffnen
 # command_palette.rs
 # regia-source: f609d80803f2f57c
 ed-command-window-open-tables = Tab Tabellen öffnen
+
+# command_palette.rs
+# regia-source: bb5ab9f0e0bf99e6
+ed-command-window-open-tag-manager = Tab Tag-Manager öffnen
 
 # command_palette.rs
 # regia-source: 0a164c5043a5a498
@@ -9173,6 +11520,10 @@ ed-command-window-open-undo-history = Tab „Rückgängig-Verlauf“ öffnen
 # command_palette.rs
 # regia-source: 8ac4632976156a87
 ed-command-window-open-utility-ai = Tab „Utility-KI“ öffnen
+
+# command_palette.rs
+# regia-source: aef27808d4430781
+ed-command-window-open-uv-editor = UV-Editor-Tab öffnen
 
 # command_palette.rs
 # regia-source: 7bc25fe43b5c08d4
@@ -9398,40 +11749,6 @@ ed-content-chips-toggle-name = Filter-Chip { $name }
 # regia-source: e253299d8c90f409
 ed-content-clear-filters = Filter zurücksetzen
 
-# content.rs
-# regia-source: 642a4070f6bcfee2
-ed-content-content = Inhalt
-
-# content_copy.rs
-# regia-source: a83667ad3dd271c2
-ed-content-copy-and-more = und { $count } weitere
-
-# content_copy.rs
-# regia-source: 82577b53e830c506
-ed-content-copy-into-folder = { $count ->
-    [one] { $count } Asset in { $folder }
-   *[other] { $count } Assets in { $folder }
-}
-
-# content_copy.rs
-# regia-source: 34b3f8bc8cb7371a
-ed-content-copy-move-or-copy = Verschieben oder kopieren
-
-# content_copy.rs
-# regia-source: d7565172a4a2bfc0
-ed-content-copy-names-taken = Namen bereits vergeben
-
-# content.rs
-# regia-source: 544d26bccb164fab
-ed-content-copy-path = Pfad kopieren
-
-# content_copy.rs
-# regia-source: f6abbf7487240474
-ed-content-copy-taken-in-folder = { $count ->
-    [one] { $count } Name bereits vergeben in { $folder }:
-   *[other] { $count } Namen bereits vergeben in { $folder }:
-}
-
 # content_columns.rs
 # regia-source: 70af97de3ad8fb23
 ed-content-columns-col-kind = Typ
@@ -9463,9 +11780,9 @@ ed-content-columns-col-triangles = Dreiecke
 # content_columns.rs
 # regia-source: b1e60cc4df58ed2a
 ed-content-columns-csv-exported = { $count ->
-    [one] { $count } Asset nach { $path } exportiert
-   *[other] { $count } Assets nach { $path } exportiert
-}
+        [one] { $count } Asset nach { $path } exportiert
+       *[other] { $count } Assets nach { $path } exportiert
+    }
 
 # content_columns.rs
 # regia-source: c20fc68991385b1c
@@ -9510,6 +11827,71 @@ ed-content-columns-sort-descending = Absteigend
 # content_columns.rs
 # regia-source: 7d1e6240fb4ac654
 ed-content-columns-unlock-folder-a11y = Ordnersperre des Inhaltsbrowsers aufheben
+
+# content.rs
+# regia-source: 642a4070f6bcfee2
+ed-content-content = Inhalt
+
+# content.rs
+# regia-source: baa32e499339595b
+ed-content-converted-level-storage = { $from } in { $to } umgewandelt
+
+# content.rs
+# regia-source: c3f66d2ae1292de2
+ed-content-copied-lines = { $count ->
+        [one] { $count } Zeile
+       *[other] { $count } Zeilen
+    } kopiert
+
+# content.rs
+# regia-source: 3687049d1af562c4
+ed-content-copy = Kopieren
+
+# content_copy.rs
+# regia-source: a83667ad3dd271c2
+ed-content-copy-and-more = und { $count } weitere
+
+# content_copy_forms.rs
+# regia-source: f49f842918904ee1
+ed-content-copy-forms-asset-id = Asset-ID kopieren
+
+# content_copy_forms.rs
+# regia-source: ca7e5d62912edc94
+ed-content-copy-forms-disk-path = Datenträgerpfad kopieren
+
+# content_copy_forms.rs
+# regia-source: c0485759a01c64f4
+ed-content-copy-forms-project-path = Projektpfad kopieren
+
+# content_copy_forms.rs
+# regia-source: b21e5e2e1897f221
+ed-content-copy-forms-reference = Referenz kopieren
+
+# content_copy.rs
+# regia-source: 82577b53e830c506
+ed-content-copy-into-folder = { $count ->
+        [one] { $count } Asset in { $folder }
+       *[other] { $count } Assets in { $folder }
+    }
+
+# content_copy.rs
+# regia-source: 34b3f8bc8cb7371a
+ed-content-copy-move-or-copy = Verschieben oder kopieren
+
+# content_copy.rs
+# regia-source: d7565172a4a2bfc0
+ed-content-copy-names-taken = Namen bereits vergeben
+
+# content.rs
+# regia-source: 544d26bccb164fab
+ed-content-copy-path = Pfad kopieren
+
+# content_copy.rs
+# regia-source: f6abbf7487240474
+ed-content-copy-taken-in-folder = { $count ->
+        [one] { $count } Name bereits vergeben in { $folder }:
+       *[other] { $count } Namen bereits vergeben in { $folder }:
+    }
 
 # content.rs
 # regia-source: 3600ec61fd56f45a
@@ -9700,12 +12082,20 @@ ed-content-favorites-cancel = Abbrechen
 ed-content-favorites-collection = Sammlung: { $name }
 
 # content_favorites.rs
+# regia-source: 344ea8f4939cdc98
+ed-content-favorites-collection-color = Farbe
+
+# content_favorites.rs
 # regia-source: 3f5390ecd7d14626
 ed-content-favorites-collections = Sammlungen
 
 # content_favorites.rs
 # regia-source: 3a50ce43adbf9daf
 ed-content-favorites-color-of = Farbe von { $folder }
+
+# content_favorites.rs
+# regia-source: c7d4ae282da8b7aa
+ed-content-favorites-create-at-top-level = Stattdessen auf oberster Ebene anlegen
 
 # content_favorites.rs
 # regia-source: 732c41b95ee213de
@@ -9722,6 +12112,14 @@ ed-content-favorites-delete-collection = Sammlung löschen
 # content_favorites.rs
 # regia-source: 06c7b6c6d7152ea6
 ed-content-favorites-delete-the-collection = Sammlung { $name } löschen
+
+# content_favorites.rs
+# regia-source: 8c72be82f040d861
+ed-content-favorites-delete-with-children = Mit untergeordneten Sammlungen löschen
+
+# content_favorites.rs
+# regia-source: 027663b2e03c57b3
+ed-content-favorites-drop-for-top-level = Hier ablegen für die oberste Ebene
 
 # content_favorites.rs
 # regia-source: 20a500234e838dda
@@ -9742,6 +12140,22 @@ ed-content-favorites-forward-alt-right = Vorwärts (Alt+Right)
 # content_favorites.rs
 # regia-source: 9a62e25f6595d911
 ed-content-favorites-hide-empty-folders = Leere Ordner ausblenden
+
+# content_favorites.rs
+# regia-source: 2445c9a69fa0e01c
+ed-content-favorites-include-child-collections = Untergeordnete Sammlungen einbeziehen
+
+# content_favorites.rs
+# regia-source: f5029b02605e3e0b
+ed-content-favorites-move-to-top-level = Auf die oberste Ebene verschieben
+
+# content_favorites.rs
+# regia-source: 59371815f13967b5
+ed-content-favorites-new-child-collection = Neue untergeordnete Sammlung
+
+# content_favorites.rs
+# regia-source: e1699d1b5e1c7ebf
+ed-content-favorites-new-child-under = Unter { $parent }
 
 # content_favorites.rs
 # regia-source: eff011adc92f5ebb
@@ -9766,6 +12180,14 @@ ed-content-favorites-shared-with-the-project = Mit dem Projekt geteilt
 # content_favorites.rs
 # regia-source: 10d0692a13ea1791
 ed-content-favorites-star-a-folder-to-add = Einen Ordner mit einem Stern markieren, um ihn hier hinzuzufügen
+
+# content_favorites.rs
+# regia-source: 6a55ee13f27fe0c3
+ed-content-favorites-star-folder = Ordner zu den Favoriten hinzufügen
+
+# content_favorites.rs
+# regia-source: e0f2fcd51d3c1bc7
+ed-content-favorites-unstar-folder = Ordner aus den Favoriten entfernen
 
 # content_favorites.rs
 # regia-source: 7f59f507e02a2f38
@@ -9873,6 +12295,14 @@ ed-content-one-row-per-asset = Eine Zeile pro Asset
 # content.rs
 # regia-source: 0ca124f6231d1dcb
 ed-content-open-a-project-directory-to = Ein Projektverzeichnis öffnen, um assets/ zu durchsuchen
+
+# content.rs
+# regia-source: 26c6424daa8ba063
+ed-content-open-in-external-program = In externem Programm öffnen
+
+# content.rs
+# regia-source: c0ab145d4e68919a
+ed-content-open-in-terminal = Ordner im Terminal öffnen
 
 # content_place.rs
 # regia-source: 270a4b1dfd364165
@@ -10005,6 +12435,14 @@ ed-content-reading-asset-details = Asset-Details werden gelesen …
 # content.rs
 # regia-source: cea481bd6a2c9a5d
 ed-content-reimport-forget-cache = Neu importieren (Cache verwerfen)
+
+# content.rs
+# regia-source: e1e8646d9a93fd71
+ed-content-reimport-pending-hint = Das Panel Importeinstellungen enthält Änderungen an dieser Quelle, die noch nicht übernommen sind. Dieser erneute Import geht von ihnen aus und schreibt sie.
+
+# content.rs
+# regia-source: 5ec17bf720008978
+ed-content-reimport-pending-mark = (Einstellungen ausstehend)
 
 # content.rs
 # regia-source: 1279baec39f5a675
@@ -11586,6 +14024,10 @@ ed-extension-diagnostics = Diagnose
 # regia-source: 10c8e4cae4e11503
 ed-extension-disable = Deaktivieren
 
+# regia-source: 45ef6d2db8084413
+ed-extension-editor-tools-label = Editor-Werkzeuge
+# regia-source: 9078ee819c18df6e
+ed-extension-enable = Aktivieren
 # extension/actions.rs
 # regia-source: f05692d1612afe24
 ed-extension-extension-commands = Erweiterungsbefehle
@@ -11813,6 +14255,10 @@ ed-extension-set = Setzen
 # regia-source: 3c3102d986836026
 ed-extension-shortcut-for = Kürzel für { $title }
 
+# regia-source: 5f43af3669b1e098
+ed-extension-source-label = Quelle
+# regia-source: 77babe126135a92b
+ed-extension-start-on-open = Beim Projektöffnen starten
 # extension/actions.rs
 # regia-source: e7747d67e23482df
 ed-extension-the-extension-s-own-shortcut = Das eigene Kürzel der Erweiterung
@@ -11861,6 +14307,13 @@ ed-extension-ui-kit-search-name = { $name } durchsuchen
 # regia-source: cb489a1a173ac3f0
 ed-extension-ui-kit-yes = Ja
 
+# regia-source: 8b0432eecbd8b034
+ed-extension-update = Aktualisieren
+
+# regia-source: 0bdf613ce0e22259
+ed-extension-update-heading = Lokale Aktualisierung
+# regia-source: 8a780ac6b38fb761
+ed-extension-update-hint = Lokales Paketverzeichnis oder Archivpfad
 # extension/validators.rs
 # regia-source: 6e6095898ce649cf
 ed-extension-validator-switch-runs = Führt den Asset-Validator { $id } zusammen mit den eingebauten Validatoren aus.
@@ -11873,9 +14326,28 @@ ed-extension-validator-switch-runs-described = Führt den Asset-Validator { $id 
 # regia-source: aff40a3ac96e6d80
 ed-extension-validator-switch-title = Validator: { $name }
 
+# regia-source: c59f858d0c255fb3
+ed-extension-version-check-compatible = Kompatibel
+# regia-source: 6456f1caecad5497
+ed-extension-version-check-label = Versionsprüfung
+# regia-source: 0112d22be48e3c1b
+ed-extension-version-check-unchecked = Nicht geprüft
+# extension/panel.rs
+# regia-source: a31c039d01c25c74
+ed-extension-version-compatible = Kompatibel mit dieser Editor-Version
+# regia-source: d100b56cead05050
+ed-extension-version-incompatible-badge = inkompatibel
 # first_hour_guide.rs
 # regia-source: b2d05478c9777759
 ed-first-hour-guide-back-a11y = Zurück: vorheriger Schritt (Alt+B)
+
+# file_swap.rs
+# regia-source: 6fb8d8a859a512a3
+ed-file-swap-keep-mine = Meine behalten
+
+# file_swap.rs
+# regia-source: db3b7ab31ddfae73
+ed-file-swap-the-file-changed-on-disk = Die Datei hat sich auf der Festplatte geändert, seit sie geöffnet oder gespeichert wurde.
 
 # first_hour_guide.rs
 # regia-source: 45dae346c2afaf09
@@ -12338,10 +14810,6 @@ ed-frame-debugger-not-copied = { $resource }: nicht kopiert
 ed-frame-debugger-outputs = Ausgaben: { $n }
 
 # frame_debugger.rs
-# regia-source: 2e3bae80d069c7fd
-ed-frame-debugger-pass = Pass: { $n } ({ $n2 })
-
-# frame_debugger.rs
 # regia-source: f2434be889407e71
 ed-frame-debugger-partial-image = Teilbild ({ $resource }, { $encoding })
 
@@ -12352,6 +14820,10 @@ ed-frame-debugger-partial-image-preview = Teilbild dieses Draws
 # frame_debugger.rs
 # regia-source: cdcd87165c255123
 ed-frame-debugger-partial-image-unavailable = Teilbild nicht verfügbar: { $reason }
+
+# frame_debugger.rs
+# regia-source: 2e3bae80d069c7fd
+ed-frame-debugger-pass = Pass: { $n } ({ $n2 })
 
 # frame_debugger.rs
 # regia-source: 3ad2a9244326cf7b
@@ -12390,9 +14862,57 @@ ed-frame-debugger-waiting-for-the-next-viewport = Warten auf den nächsten Viewp
 ed-gameplay-panel-agent-agent-error-code = Agent: { $method }
     Agent-Fehlercode: { $reason }
 
+# gameplay_panel.rs
+# regia-source: 11f030ec3d351c69
+ed-gameplay-panel-edit-world = Bearbeitungswelt
+
+# gameplay_panel.rs
+# regia-source: ceb9c514bdc2f6a4
+ed-gameplay-panel-play-world-live = Spielwelt (live)
+
+# generative_asset.rs
+# regia-source: 45cdcd8421746d5e
+ed-generative-asset-actual-pixels = 1:1-Pixel
+
+# generative_asset.rs
+# regia-source: e6860d3fef7a9cb1
+ed-generative-asset-digest = Digest { $digest }…
+
 # generative_asset.rs
 # regia-source: 025e0f5fdc9e8e0a
 ed-generative-asset-dimensions = { $width } × { $height } Pixel; { $bytes } Bytes
+
+# generative_asset.rs
+# regia-source: b25b8c44111ed22a
+ed-generative-asset-error-code = Fehler: { $code }
+
+# generative_asset.rs
+# regia-source: 009e31198e623705
+ed-generative-asset-estimate = Der Anbieter schätzt { $amount } { $currency }.
+
+# generative_asset.rs
+# regia-source: 87c203ad6ebbef2b
+ed-generative-asset-estimate-note = Der Anbieter schätzt { $amount } { $currency }. { $note }
+
+# generative_asset.rs
+# regia-source: 57783e9409342ca2
+ed-generative-asset-history = Verlauf (neueste zuerst)
+
+# generative_asset.rs
+# regia-source: 2febd53c8da0ace7
+ed-generative-asset-history-failed = Startwert { $seed }; { $code }
+
+# generative_asset.rs
+# regia-source: dfff6b210ae44e47
+ed-generative-asset-history-image = Startwert { $seed }; { $width } × { $height }
+
+# generative_asset.rs
+# regia-source: ee69147c0d6f6101
+ed-generative-asset-history-row = #{ $seq } · { $model }
+
+# generative_asset.rs
+# regia-source: 352952dbf7e6e4ff
+ed-generative-asset-history-seed = Startwert { $seed }
 
 # generative_asset.rs
 # regia-source: f2a9e293421ab252
@@ -12411,16 +14931,152 @@ ed-generative-asset-model = Modell
 ed-generative-asset-new-name = Neuer Asset-Name
 
 # generative_asset.rs
+# regia-source: d254d0dde7413af4
+ed-generative-asset-notice-accepted = Generierte Textur { $path } veröffentlicht.
+
+# generative_asset.rs
+# regia-source: 97236be90df51ce5
+ed-generative-asset-notice-failed = Anfrage für generatives Asset fehlgeschlagen ({ $code }).
+
+# generative_asset.rs
+# regia-source: 3299112937b56c6e
+ed-generative-asset-notice-redo-blocked = Generierte Textur { $path } konnte nicht wiederhergestellt werden: Ziel existiert bereits.
+
+# generative_asset.rs
+# regia-source: d6373f754916c50b
+ed-generative-asset-notice-redone = Generierte Textur { $path } wiederhergestellt (Wiederholen).
+
+# generative_asset.rs
+# regia-source: 9584825f4dd08e75
+ed-generative-asset-notice-staged = Generierte Textur zur Prüfung bereit ({ $width } × { $height }).
+
+# generative_asset.rs
+# regia-source: 207cc2241ff9f999
+ed-generative-asset-notice-undone = Generierte Textur { $path } entfernt (Rückgängig).
+
+# generative_asset.rs
+# regia-source: e0d1d6bd81fc1980
+ed-generative-asset-outcome-accepted = Übernommen
+
+# generative_asset.rs
+# regia-source: 82cf89b0e1a44578
+ed-generative-asset-outcome-discarded = Verworfen
+
+# generative_asset.rs
+# regia-source: bf9c5c5a8e5efad4
+ed-generative-asset-outcome-failed = Fehlgeschlagen
+
+# generative_asset.rs
+# regia-source: bf9c5c5a8e5efad4
+ed-generative-asset-phase-failed = Fehlgeschlagen
+
+# generative_asset.rs
+# regia-source: c92905d14a9421f3
+ed-generative-asset-phase-idle = Bereit
+
+# generative_asset.rs
+# regia-source: 2ee449d0f9ee51bc
+ed-generative-asset-phase-provider = Warte auf Anbieter
+
+# generative_asset.rs
+# regia-source: be81814516593640
+ed-generative-asset-phase-staged = Zur Prüfung bereitgestellt
+
+# generative_asset.rs
+# regia-source: 3bad8efebbed61c3
+ed-generative-asset-phase-validating = PNG wird geprüft
+
+# generative_asset.rs
+# regia-source: a9321237e0070dd4
+ed-generative-asset-picker = Gefundener Anbieter
+
+# generative_asset.rs
+# regia-source: 7063c764c3c2865c
+ed-generative-asset-picker-empty = Kein Tool in .regia/tools/ deklariert eine Anbieter-Methode.
+
+# generative_asset.rs
+# regia-source: 75a93616fc9f18aa
+ed-generative-asset-picker-none = Anbieter-Tool wählen…
+
+# generative_asset.rs
 # regia-source: 79727c5eb6f0050f
 ed-generative-asset-prompt = Prompt (an den konfigurierten Anbieter gesendet)
+
+# generative_asset.rs
+# regia-source: 06662d6458ea7006
+ed-generative-asset-provider-item = { $title } — { $method } ({ $state })
 
 # generative_asset.rs
 # regia-source: d73fb17a5a5414bd
 ed-generative-asset-provider-trust = Verwenden Sie ein vertrauenswürdiges Modellanbieter-Werkzeug. Zugangsdaten bleiben bei diesem Werkzeug.
 
 # generative_asset.rs
+# regia-source: 20458e6c5efdcd9a
+ed-generative-asset-recover-bad-output = Die Ausgabe des Anbieters ist kein statisches PNG innerhalb der Größengrenzen. Versuchen Sie es erneut oder prüfen Sie das Anbieter-Tool.
+
+# generative_asset.rs
+# regia-source: 66dc1508934806ee
+ed-generative-asset-recover-bad-params = Prüfen Sie die Felder: Tool, Methode und Modell brauchen 1–128 druckbare Bytes, der Prompt 1–4096 Bytes und der Name einen portablen Ordnernamen.
+
+# generative_asset.rs
+# regia-source: 61d2d81ee3a35d47
+ed-generative-asset-recover-bad-path = Der Anbieter hat außerhalb von .regia/generative/ geschrieben oder einen Link verwendet. Korrigieren Sie das Anbieter-Tool und versuchen Sie es dann erneut.
+
+# generative_asset.rs
+# regia-source: 6d9781bd81b9aa0d
+ed-generative-asset-recover-busy = Eine Anfrage oder ein bereitgestelltes Ergebnis ist noch aktiv. Übernehmen oder verwerfen Sie es zuerst.
+
+# generative_asset.rs
+# regia-source: 6eba1fbae17bb4c1
+ed-generative-asset-recover-confirm = Prüfen Sie das Bild und seine Rechte und übernehmen Sie es dann.
+
+# generative_asset.rs
+# regia-source: d9d37059d72886b5
+ed-generative-asset-recover-exists = Ein Asset-Ordner mit diesem Namen existiert bereits. Wählen Sie einen anderen Namen.
+
+# generative_asset.rs
+# regia-source: fb44485042eb693e
+ed-generative-asset-recover-io = Die Projektdateien konnten nicht gelesen oder geschrieben werden. Prüfen Sie freien Speicher und Berechtigungen und versuchen Sie es dann erneut.
+
+# generative_asset.rs
+# regia-source: bf83221ccc7b2a34
+ed-generative-asset-recover-no-project = Öffnen Sie zuerst ein Projekt; erzeugte Assets werden darin gespeichert.
+
+# generative_asset.rs
+# regia-source: 378d4d4d3503a9a6
+ed-generative-asset-recover-no-provider = Wählen Sie ein Anbieter-Tool und eine Methode und drücken Sie dann „Konfigurieren“.
+
+# generative_asset.rs
+# regia-source: 152275489ea42f99
+ed-generative-asset-recover-not-found = Dieser Verlaufseintrag existiert nicht mehr oder wurde nicht übernommen.
+
+# generative_asset.rs
+# regia-source: e48017f54b9a2fb8
+ed-generative-asset-recover-not-staged = Es gibt kein bereitgestelltes Ergebnis. Erzeugen Sie zuerst eine Textur.
+
+# generative_asset.rs
+# regia-source: 7ebf97238a0e2c12
+ed-generative-asset-recover-provider = Das Anbieter-Tool hat einen Fehler gemeldet oder nicht rechtzeitig geantwortet. Prüfen Sie das Tool im Tools-Panel und versuchen Sie es dann erneut.
+
+# generative_asset.rs
+# regia-source: cb3e43566562b0e3
+ed-generative-asset-recover-quote = Der Anbieter hat keinen Dezimalbetrag mit einer Währung aus 3 Buchstaben zurückgegeben. Die Generierung wurde nicht gestartet.
+
+# generative_asset.rs
 # regia-source: 61ff830d6828d338
 ed-generative-asset-review = Prüfen Sie das Bild und seine Rechte vor der Übernahme. Die Herkunft bleibt ausstehend.
+
+# generative_asset.rs
+# regia-source: fc53e352afbca881
+ed-generative-asset-review-heading = Prüfung
+
+# generative_asset.rs
+# regia-source: 383781ad6cc25e5a
+ed-generative-asset-review-source = { $tool } — { $method }; Modell { $model }; Startwert { $seed }
+
+# generative_asset.rs
+# regia-source: d572adf691ab00a0
+ed-generative-asset-reviewed = Ich habe dieses Bild und seine Rechte geprüft
 
 # generative_asset.rs
 # regia-source: 5788d224d55d340c
@@ -12438,14 +15094,158 @@ ed-generative-asset-title = Generative Assets
 # regia-source: 6ab27108257bf78e
 ed-generative-asset-tool = Anbieter-Werkzeug
 
+# generative_asset.rs
+# regia-source: 3019028927b6264c
+ed-generative-asset-tool-badge-running = Tool läuft
 
-# gameplay_panel.rs
-# regia-source: 11f030ec3d351c69
-ed-gameplay-panel-edit-world = Bearbeitungswelt
+# geometry_processing.rs
+# regia-source: d7acd832df54a466
+ed-geometry-processing-anchor-hint = Bei einer geschlossenen Fläche Ankerpunkte auswählen.
 
-# gameplay_panel.rs
-# regia-source: ceb9c514bdc2f6a4
-ed-gameplay-panel-play-world-live = Spielwelt (live)
+# geometry_processing.rs
+# regia-source: 94a4f4f5bd6bfb56
+ed-geometry-processing-approximation-error = Näherungsfehler
+
+# geometry_processing.rs
+# regia-source: b96cf3913d445c98
+ed-geometry-processing-edge-length = Kantenlänge
+
+# geometry_processing.rs
+# regia-source: 39a81cdcb8b71bfe
+ed-geometry-processing-edge-lengths = Kantenlängen: { $min } bis { $max }
+
+# geometry_processing.rs
+# regia-source: 6c079ac835ea4b20
+ed-geometry-processing-edges-in-band = { $in_band } / { $edges } Kanten im Zielbereich
+
+# geometry_processing.rs
+# regia-source: c566f289dfd8f050
+ed-geometry-processing-holes-filled = { $holes ->
+        [one] { $holes } Loch gefüllt
+       *[other] { $holes } Löcher gefüllt
+    }
+
+# geometry_processing.rs
+# regia-source: 3082c9e9fd08366d
+ed-geometry-processing-iterations = Iterationen
+
+# geometry_processing.rs
+# regia-source: e7f75db18a0d511e
+ed-geometry-processing-max-edge-length = Maximale Kantenlänge
+
+# geometry_processing.rs
+# regia-source: 4c35e751bf0b095b
+ed-geometry-processing-max-hole-edges = Maximale Lochkanten
+
+# geometry_processing.rs
+# regia-source: 4288455fbb00d0c7
+ed-geometry-processing-menu = Mesh-Werkzeuge
+
+# geometry_processing.rs
+# regia-source: 8bb6c80c44fb85e9
+ed-geometry-processing-mesh-counts = { $vertices ->
+        [one] { $vertices } Vertex
+       *[other] { $vertices } Vertices
+    }, { $triangles ->
+        [one] { $triangles } Dreieck
+       *[other] { $triangles } Dreiecke
+    }
+
+# geometry_processing.rs
+# regia-source: de948e95eac4cfe8
+ed-geometry-processing-min-edge-length = Minimale Kantenlänge
+
+# geometry_processing.rs
+# regia-source: 5340a3109c0bdd51
+ed-geometry-processing-minimize-curvature = Krümmung minimieren (aus: Fläche)
+
+# geometry_processing.rs
+# regia-source: 7c04c593058afdf8
+ed-geometry-processing-new-material = Material der neuen Dreiecke
+
+# geometry_processing.rs
+# regia-source: eb351085fc33c702
+ed-geometry-processing-op-curvature = Krümmung
+
+# geometry_processing.rs
+# regia-source: 14b56fc4dae87de3
+ed-geometry-processing-op-decimate = Dezimieren
+
+# geometry_processing.rs
+# regia-source: 4b6508fa0f2e05d0
+ed-geometry-processing-op-fair = Fläche glätten
+
+# geometry_processing.rs
+# regia-source: de0df4b9e06f9003
+ed-geometry-processing-op-fill-holes = Löcher füllen
+
+# geometry_processing.rs
+# regia-source: 19ed562a0b6e3779
+ed-geometry-processing-op-geodesic = Geodätischer Abstand
+
+# geometry_processing.rs
+# regia-source: f7f84b4750031689
+ed-geometry-processing-op-remesh-adaptive = Adaptiv neu vernetzen
+
+# geometry_processing.rs
+# regia-source: 49215f9ea5f77371
+ed-geometry-processing-op-remesh-uniform = Gleichmäßig neu vernetzen
+
+# geometry_processing.rs
+# regia-source: 530e91911e3437ad
+ed-geometry-processing-project = Auf die Originalfläche projizieren
+
+# geometry_processing.rs
+# regia-source: a4b898624ce0ea77
+ed-geometry-processing-refine-patch = Füllung verfeinern und glätten
+
+# geometry_processing.rs
+# regia-source: a846f7f0fc8d0b61
+ed-geometry-processing-refinement-passes = Verfeinerungsdurchläufe
+
+# geometry_processing.rs
+# regia-source: 49e026f7c4f50a27
+ed-geometry-processing-run = Mesh-Werkzeug ausführen
+
+# geometry_processing.rs
+# regia-source: c5ef227fa689cb26
+ed-geometry-processing-source-vertex = Start-Vertex
+
+# geometry_processing.rs
+# regia-source: 3a76245178a2a206
+ed-geometry-processing-target-prevented = Die Vorgaben haben das Dreiecksziel verhindert
+
+# geometry_processing.rs
+# regia-source: 4dc4307745175414
+ed-geometry-processing-target-reached = Dreiecksziel erreicht
+
+# geometry_processing.rs
+# regia-source: a8e80154c52f8ddd
+ed-geometry-processing-target-triangles = Zielanzahl Dreiecke
+
+# geometry_processing.rs
+# regia-source: 757aaa4605e43846
+ed-geometry-processing-vertices-analyzed = { $vertices ->
+        [one] { $vertices } Vertex analysiert
+       *[other] { $vertices } Vertices analysiert
+    }
+
+# generative_asset.rs
+# regia-source: d81713e71e33a60e
+ed-generative-asset-tool-badge-stopped = Tool gestoppt
+
+# generative_asset.rs
+# regia-source: 60147fb4fa4a8e0c
+ed-generative-asset-tool-running = läuft
+
+# generative_asset.rs
+# regia-source: a3deee7949f9fece
+ed-generative-asset-tool-stopped = gestoppt
+
+# generative_asset.rs
+# regia-source: 74a79fe8f27c0694
+ed-generative-asset-validating = PNG wird geprüft ({ $percent } %)…
+
 # go_to_position.rs
 # regia-source: 3086d0ce0e349b51
 ed-go-to-position-distance = Entfernung (optional)
@@ -12485,6 +15285,10 @@ ed-go-to-position-z = Z
 # goap_editor/panel.rs
 # regia-source: d43df7d7b7f9f1f2
 ed-goap-editor-actions = Aktionen ({ $len })
+
+# goap_editor/panel.rs
+# regia-source: 6b074efdce8f6e13
+ed-goap-editor-agent-line = Agent { $entity }  { $path }  { $action }  { $steps }
 
 # goap_editor/panel.rs
 # regia-source: bbea3156d6537c1e
@@ -12543,6 +15347,10 @@ ed-goap-editor-invalid = ungültig
 ed-goap-editor-leaf = Blatt
 
 # goap_editor/panel.rs
+# regia-source: 9697b35dc13ff283
+ed-goap-editor-live = Live ({ $len })
+
+# goap_editor/panel.rs
 # regia-source: ef49aec68fd1dc66
 ed-goap-editor-name = Name
 
@@ -12569,6 +15377,10 @@ ed-goap-editor-plan-from-state = Plan ab Zustand
 # goap_editor/panel.rs
 # regia-source: 68b8069082d85950
 ed-goap-editor-preconditions = Voraussetzungen
+
+# goap_editor/panel.rs
+# regia-source: b7b7e2950a0c3b02
+ed-goap-editor-press-play-a-running-goap = Play drücken: ein laufender GOAP-Agent zeigt hier Pfad, Aktion und Planschritte.
 
 # goap_editor/panel.rs
 # regia-source: 7417792bbe720149
@@ -12630,6 +15442,82 @@ ed-gpu-browser-usage-owner = { $label } · { $n } · Nutzung { $n2 } · Besitzer
 # regia-source: 343d04b1be0336b8
 ed-gpu-browser-x-shown-of-x-mip = { $width }x{ $height } angezeigt von { $source_width }x{ $source_height } (Mip { $n }, { $label })
 
+# gpu_recovery.rs
+# regia-source: 9fb1a20b1a117801
+ed-gpu-recovery-clean = Das Grafikgerät ging verloren. Kein ungespeichertes Dokument wurde kopiert.
+
+# gpu_recovery.rs
+# regia-source: 1288f938a55685c5
+ed-gpu-recovery-failed = Nicht gespeichert: { $documents }
+
+# gpu_recovery.rs
+# regia-source: 25d9aa419b03f10f
+ed-gpu-recovery-open = Ordner öffnen
+
+# gpu_recovery.rs
+# regia-source: 642c8cd7b21aace8
+ed-gpu-recovery-saved = Das Grafikgerät ging verloren. Kopien der ungespeicherten Dokumente liegen in { $folder }
+
+# graph_kit/clipboard.rs
+# regia-source: e33db5be363aaeb5
+ed-graph-kit-arrange-refused = Der Graph kann nicht angeordnet werden: Prüfen Sie Größe, Auswahl und Node-Abmessungen.
+
+# graph_kit/authoring.rs
+# regia-source: ff259916f4cfaa2b
+ed-graph-kit-authoring-board = Wählen Sie eine Variable innerhalb eines Welt-Boards
+
+# graph_kit/authoring.rs
+# regia-source: c160d65de9765864
+ed-graph-kit-authoring-data-only = Nur Dateneingänge von Aktionen können zu Variablen werden
+
+# graph_kit/authoring.rs
+# regia-source: 8f95b2e06d268c61
+ed-graph-kit-authoring-duplicate-local = Eine lokale Variable namens { $name } existiert bereits
+
+# graph_kit/authoring.rs
+# regia-source: 5a08aa2b61910d06
+ed-graph-kit-authoring-local-limit = Der Graph hat sein Limit für lokale Variablen erreicht
+
+# graph_kit/authoring.rs
+# regia-source: 41db36df2c40e863
+ed-graph-kit-authoring-no-default = Die referenzierte Variable hat keinen deklarierten Standardwert
+
+# graph_kit/authoring.rs
+# regia-source: eb5ebb2a3de52238
+ed-graph-kit-authoring-no-logic = Kein Logik-Graph geöffnet
+
+# graph_kit/authoring.rs
+# regia-source: 14f86bfc7be626b3
+ed-graph-kit-authoring-no-name = Kein freier Variablenname verfügbar
+
+# graph_kit/authoring.rs
+# regia-source: 96b63a0a0b749aa8
+ed-graph-kit-authoring-not-created = Der Variablen-Node wurde nicht erstellt
+
+# graph_kit/authoring.rs
+# regia-source: 529af16d4c715640
+ed-graph-kit-authoring-place-variable = Variablen-Node platzieren
+
+# graph_kit/authoring.rs
+# regia-source: 321f0efaff9a51f4
+ed-graph-kit-authoring-promote-input = Eingang zu Variable machen
+
+# graph_kit/authoring.rs
+# regia-source: 1897917b2c103ef6
+ed-graph-kit-authoring-unknown-input = Kein Dateneingang { $input }
+
+# graph_kit/authoring.rs
+# regia-source: 05d89f5928ad81c4
+ed-graph-kit-authoring-unknown-node = Kein Node { $node }
+
+# graph_kit/authoring.rs
+# regia-source: b22d55dc1053aea7
+ed-graph-kit-authoring-unknown-variable = Keine { $scope }-Variable { $name }
+
+# graph_kit/clipboard.rs
+# regia-source: 90fafe08ade0c896
+ed-graph-kit-auto-arrange = Nodes automatisch anordnen
+
 # graph_kit/clipboard.rs
 # regia-source: a708566bb8354640
 ed-graph-kit-clipboard-bad-selection = Die Node-IDs passen nicht zur Graph-Art.
@@ -12686,6 +15574,74 @@ ed-graph-kit-clipboard-too-large = Die Graph-Zwischenablage überschreitet 4 MiB
 # regia-source: 4fd801b2156fbaea
 ed-graph-kit-clipboard-wrong-kind = Die Zwischenablage enthält ein inkompatibles Graph-Fragment.
 
+# graph_kit/connect_feedback.rs
+# regia-source: a1608083f04fef62
+ed-graph-kit-connect-cycle = Diese Verbindung würde einen Zyklus bilden
+
+# graph_kit/connect_feedback.rs
+# regia-source: df6ec425bbbae8f6
+ed-graph-kit-connect-pin-busy = Dieser Pin hat bereits eine Verbindung
+
+# graph_kit/connect_feedback.rs
+# regia-source: ec2b4b7f88bc74ca
+ed-graph-kit-connect-read-only = Dieser Graph ist schreibgeschützt
+
+# graph_kit/connect_feedback.rs
+# regia-source: 97bee6c9b43ad523
+ed-graph-kit-connect-refused = Diese Verbindung ist hier nicht möglich
+
+# graph_kit/connect_feedback.rs
+# regia-source: 0b3b2005c789f519
+ed-graph-kit-connect-same-node = Ein Node kann nicht mit sich selbst verbunden werden
+
+# graph_kit/connect_feedback.rs
+# regia-source: 8acebb261303bf7c
+ed-graph-kit-connect-same-node-detail = Einen Ausgang mit einem Eingang eines anderen Nodes verbinden.
+
+# graph_kit/connect_feedback.rs
+# regia-source: 161635bbf6e3e983
+ed-graph-kit-connect-type-mismatch = Typen passen nicht zusammen
+
+# graph_kit/connect_feedback.rs
+# regia-source: c90255341fc01771
+ed-graph-kit-connect-wrong-direction = Falsche Richtung: einen Ausgang mit einem Eingang verbinden
+
+# graph_kit/connect_feedback.rs
+# regia-source: c0b3c3b68b94858d
+ed-graph-kit-connect-wrong-direction-detail = Beide Enden sind Pins derselben Art.
+
+# graph_kit/frames.rs
+# regia-source: ecf3d3a7c1693e2d
+ed-graph-kit-frame-tint-blue = Blau
+
+# graph_kit/frames.rs
+# regia-source: 5f343a43e7ea9f91
+ed-graph-kit-frame-tint-error = Fehler
+
+# graph_kit/frames.rs
+# regia-source: cf00d78fd5953f1c
+ed-graph-kit-frame-tint-green = Grün
+
+# graph_kit/frames.rs
+# regia-source: c3e93c5b2fd1e0d8
+ed-graph-kit-frame-tint-neutral = Neutral
+
+# graph_kit/frames.rs
+# regia-source: 92a0d19a28995530
+ed-graph-kit-frame-tint-ok = Erfolg
+
+# graph_kit/frames.rs
+# regia-source: 9ff1de19feac1b7c
+ed-graph-kit-frame-tint-red = Rot
+
+# graph_kit/frames.rs
+# regia-source: 136526f9761a4d77
+ed-graph-kit-frame-tint-signal = Akzent
+
+# graph_kit/frames.rs
+# regia-source: 34be76c6b1eadbef
+ed-graph-kit-frame-tint-warn = Warnung
+
 # graph_kit/preview.rs
 # regia-source: c1517ae64f5a8ee2
 ed-graph-kit-no-preview = keine Vorschau
@@ -12736,6 +15692,26 @@ ed-graph-usages-none = Keine Datei dieser Art verwendet es.
 # regia-source: 7e847f0099bc37e0
 ed-graph-usages-open-hint = Am Node öffnen
 
+# grid_block.rs
+# regia-source: c6b24eec2d8bea0b
+ed-grid-block-cursor = Zelle { $i }, { $j }, { $k } · { $count } · { $step } m
+
+# grid_block.rs
+# regia-source: 46ed96a5e33c76c7
+ed-grid-block-group = Gruppe { $group }
+
+# grid_block.rs
+# regia-source: 9af1edcdd7c6995d
+ed-grid-block-heading = Rasterblöcke
+
+# grid_block.rs
+# regia-source: 07da39a4e83e2615
+ed-grid-block-pulled = Rasterblöcke gezogen
+
+# grid_block.rs
+# regia-source: e706c3b608c6043a
+ed-grid-block-pushed = Rasterblöcke geschoben
+
 # grid_display.rs
 # regia-source: 8831ec91ab269d56
 ed-grid-display-cells-suffix = {" "}Zellen
@@ -12768,6 +15744,98 @@ ed-grid-display-plane-xz = XZ (Boden)
 # regia-source: dedc3d7b2e142008
 ed-grid-display-plane-yz = YZ (Seite)
 
+# grow_select/ui.rs
+# regia-source: 3687049d1af562c4
+ed-grow-select-copy = Kopieren
+
+# grow_select/ui.rs
+# regia-source: 849dbd38a47dc9d1
+ed-grow-select-count = { $count } in der Gruppe
+
+# grow_select/ui.rs
+# regia-source: 1c0eb772de2902a3
+ed-grow-select-drag = Ziehen
+
+# grow_select/ui.rs
+# regia-source: 379c18aec5654894
+ed-grow-select-drag-move = Verschieben
+
+# grow_select/ui.rs
+# regia-source: f5197db2d5f2926a
+ed-grow-select-drag-rotate = Drehen
+
+# grow_select/ui.rs
+# regia-source: 2706a162264c46f1
+ed-grow-select-drag-scale = Skalieren
+
+# grow_select/ui.rs
+# regia-source: 9718703e1015266e
+ed-grow-select-hint = Klick: wachsen lassen. Ziehen: Gruppe bearbeiten (Umschalt: auf und ab, Strg: 15-Grad-Schritte). Escape: abbrechen.
+
+# grow_select/ui.rs
+# regia-source: cbf1877c149bf9e1
+ed-grow-select-kind-scatter = Streuobjekte
+
+# grow_select/ui.rs
+# regia-source: 76cf54d89203a8a8
+ed-grow-select-kind-splat = Splats
+
+# grow_select/ui.rs
+# regia-source: 6a63c902245f5e0e
+ed-grow-select-kind-terrain = Gelände
+
+# grow_select/ui.rs
+# regia-source: 215e0fd8d761edac
+ed-grow-select-kind-voxel = Voxel
+
+# grow_select/ui.rs
+# regia-source: a4e0b52877060608
+ed-grow-select-link = Nachbarabstand (m)
+
+# grow_select/ui.rs
+# regia-source: aaa50c576fbfdb92
+ed-grow-select-miss = Unter dem Zeiger wächst nichts
+
+# grow_select/ui.rs
+# regia-source: 35f8bccf79dd4fff
+ed-grow-select-move-by = Verschieben um (m)
+
+# grow_select/ui.rs
+# regia-source: e22ff6dd514487dd
+ed-grow-select-rule-angle = Normalenwinkel (Grad)
+
+# grow_select/ui.rs
+# regia-source: a608d99e30f94f0d
+ed-grow-select-rule-distance = Abstand vom Startpunkt (m)
+
+# grow_select/ui.rs
+# regia-source: b8d14596880648de
+ed-grow-select-rule-height = Höhenstufe (m)
+
+# grow_select/ui.rs
+# regia-source: 1cae782fbe15a8a3
+ed-grow-select-rule-label = An anderem Label anhalten
+
+# grow_select/ui.rs
+# regia-source: 1c3726af842d60d2
+ed-grow-select-rule-material = An anderem Material anhalten
+
+# grow_select/ui.rs
+# regia-source: b4ac7209a439d24e
+ed-grow-select-rule-mesh = An anderem Mesh anhalten
+
+# grow_select/ui.rs
+# regia-source: bc1be47e6e2397fe
+ed-grow-select-scale-by = Skalieren um
+
+# grow_select/ui.rs
+# regia-source: 0724fd2fe941e476
+ed-grow-select-title = Wachsende Auswahl
+
+# grow_select/ui.rs
+# regia-source: ea642dd348413763
+ed-grow-select-turn-by = Drehen um (Grad)
+
 # history_panel.rs
 # regia-source: 3abbe3bc35f8b186
 ed-history-panel-applied-available-to-redo = { $current } angewendet · { $n } zum Wiederholen verfügbar
@@ -12777,12 +15845,32 @@ ed-history-panel-applied-available-to-redo = { $current } angewendet · { $n } z
 ed-history-panel-asset = Asset: { $asset }
 
 # history_panel.rs
+# regia-source: 7d1426d2fd861f9f
+ed-history-panel-author = Autor: { $author } · { $time }
+
+# history_panel.rs
 # regia-source: 541c79b029777127
 ed-history-panel-before-retained-history = 0 · Vor dem aufbewahrten Verlauf
 
 # history_panel.rs
+# regia-source: 2ceb11be2290bb1b
+ed-history-panel-cancel = Abbrechen
+
+# history_panel.rs
 # regia-source: 38d2abebda6db18f
 ed-history-panel-change-details = Änderungsdetails
+
+# history_panel.rs
+# regia-source: 64a6e2a36f36399b
+ed-history-panel-collab-author = Autor: { $name } ({ $id })
+
+# history_panel.rs
+# regia-source: 0008738d9ef451c1
+ed-history-panel-collab-cleared = Der Verlauf wurde geleert, weil das gemeinsame Bearbeiten einen neuen Snapshot geladen hat.
+
+# history_panel.rs
+# regia-source: 19cae2358f4a5e09
+ed-history-panel-confirm-restore = Wiederherstellung bestätigen
 
 # history_panel.rs
 # regia-source: a99c917bfee5b015
@@ -12797,8 +15885,32 @@ ed-history-panel-entity = Entity: { $entity }
 ed-history-panel-entity-guid = Entity-GUID: { $guid }
 
 # history_panel.rs
+# regia-source: 05e4a5b34587bc96
+ed-history-panel-marker-name-hint = Name der Markierung
+
+# history_panel.rs
+# regia-source: 26b2d556751f03e4
+ed-history-panel-markers = Verlaufsmarkierungen
+
+# history_panel.rs
+# regia-source: 54f9fc0e9b34979c
+ed-history-panel-markers-skipped = Die Datei der Verlaufsmarkierungen hat Version { $version } (neuer als dieser Editor) und wurde übersprungen.
+
+# history_panel.rs
+# regia-source: a39b69dd68587af5
+ed-history-panel-no-longer-undoable = Nicht mehr rückgängig zu machen: Ein anderer Commit hat diese Entitäten geändert.
+
+# history_panel.rs
 # regia-source: b37f8b3c8b47ad15
 ed-history-panel-property = Eigenschaft: { $property }
+
+# history_panel.rs
+# regia-source: bafb5e8b69c70f19
+ed-history-panel-restore-warning = Wiederherstellen ersetzt geöffnete Dokumente (ein Rückgängig-Schritt macht alles rückgängig):
+
+# history_panel.rs
+# regia-source: a2d9a2a247421c1b
+ed-history-panel-save-name = Namen speichern
 
 # history_panel.rs
 # regia-source: 3c9e8a22905d7878
@@ -12949,6 +16061,62 @@ ed-import-dialog-preset = Voreinstellung
 # import_dialog.rs
 # regia-source: 5ca89e18f792fcad
 ed-import-dialog-skipped = { $text } (übersprungen)
+
+# import_dialog.rs
+# regia-source: 2138d5192571b731
+ed-import-dialog-structure-added = neu
+
+# import_dialog.rs
+# regia-source: d7b3e01ac0e72549
+ed-import-dialog-structure-after = Danach
+
+# import_dialog.rs
+# regia-source: 7181a5504472e856
+ed-import-dialog-structure-apply = Änderungen übernehmen
+
+# import_dialog.rs
+# regia-source: 103003c9cad56089
+ed-import-dialog-structure-apply-hint = Mit den oben aufgeführten Teilen erneut importieren
+
+# import_dialog.rs
+# regia-source: 1788737137ec6d9e
+ed-import-dialog-structure-before = Vorher
+
+# import_dialog.rs
+# regia-source: 0b3d7108b01644f2
+ed-import-dialog-structure-cancel = Erneuten Import abbrechen
+
+# import_dialog.rs
+# regia-source: a881844dd9b16666
+ed-import-dialog-structure-cancel-hint = Nichts schreiben: das Modell und seine Einstellungen bleiben unverändert
+
+# import_dialog.rs
+# regia-source: 3e092e9d1ee2c5bb
+ed-import-dialog-structure-clip = Clip
+
+# import_dialog.rs
+# regia-source: 31c78a1c3d1bb1c3
+ed-import-dialog-structure-heading = Dieser erneute Import ändert die Teile des Modells
+
+# import_dialog.rs
+# regia-source: 754d20b3babc306a
+ed-import-dialog-structure-hint = Verglichen mit dem letzten Import. Übernehmen importiert mit diesen Änderungen erneut; Abbrechen behält das Modell.
+
+# import_dialog.rs
+# regia-source: b19c9290038389c0
+ed-import-dialog-structure-material = Material
+
+# import_dialog.rs
+# regia-source: 6db209aee4a18a9c
+ed-import-dialog-structure-mesh = Mesh
+
+# import_dialog.rs
+# regia-source: 2e3f2619ed36c3b4
+ed-import-dialog-structure-part = Teil
+
+# import_dialog.rs
+# regia-source: 10154dbd4fbc697b
+ed-import-dialog-structure-removed = entfernt
 
 # import_dialog.rs
 # regia-source: 08c83907b56ac0a4
@@ -13304,7 +16472,7 @@ ed-inspector-empty-map = (leere Map)
 # regia-source: 38a74ecfdf6d4337
 ed-inspector-empty-set = (leeres Set)
 
-# inspector/mod.rs
+# inspector/compare.rs
 # regia-source: 5c2f217622b5f94d
 ed-inspector-entity = Entity: { $name }
 
@@ -13336,7 +16504,7 @@ ed-inspector-eyedropper-for = Pipette für { $name }
 # regia-source: d633fe592443c7ce
 ed-inspector-feed-one-or-more-selected = FEED: Eine oder mehrere ausgewählte Entities gehören dem DCC-Feed. Baken, um sie hier zu bearbeiten.
 
-# inspector/mod.rs
+# inspector/compare.rs
 # regia-source: 93891d0a6876d1b2
 ed-inspector-feed-owned-by-the-dcc = FEED: gehört dem DCC-Feed-Element { $key }. Baken, um es hier zu bearbeiten.
 
@@ -13395,6 +16563,190 @@ ed-inspector-first-page = Erste Seite
 # inspector/reflect_ui.rs
 # regia-source: 09023907b59c38eb
 ed-inspector-go = Los
+
+# inspector/grade.rs
+# regia-source: b8a3d4df7d1c5e6b
+ed-inspector-grade-balance = Balance
+
+# inspector/grade.rs
+# regia-source: ff411a8b5132a115
+ed-inspector-grade-band-aqua = Aquamarin
+
+# inspector/grade.rs
+# regia-source: ecf3d3a7c1693e2d
+ed-inspector-grade-band-blue = Blau
+
+# inspector/grade.rs
+# regia-source: cf00d78fd5953f1c
+ed-inspector-grade-band-green = Grün
+
+# inspector/grade.rs
+# regia-source: 8eafb22ebdc7e668
+ed-inspector-grade-band-magenta = Magenta
+
+# inspector/grade.rs
+# regia-source: 8f450dd0b7bdb8cb
+ed-inspector-grade-band-orange = Orange
+
+# inspector/grade.rs
+# regia-source: 05f6e2fd9831623f
+ed-inspector-grade-band-purple = Lila
+
+# inspector/grade.rs
+# regia-source: 9ff1de19feac1b7c
+ed-inspector-grade-band-red = Rot
+
+# inspector/grade.rs
+# regia-source: 6baf78886c99db89
+ed-inspector-grade-band-yellow = Gelb
+
+# inspector/grade.rs
+# regia-source: c46cf589ee661d75
+ed-inspector-grade-blacks = Schwarz
+
+# inspector/grade.rs
+# regia-source: e25d54a8943385b0
+ed-inspector-grade-blending = Überblendung
+
+# inspector/grade.rs
+# regia-source: ecf3d3a7c1693e2d
+ed-inspector-grade-blue = Blau
+
+# inspector/grade.rs
+# regia-source: d3eac79f739323df
+ed-inspector-grade-clarity = Klarheit
+
+# inspector/grade.rs
+# regia-source: c91d043cb1c3a67c
+ed-inspector-grade-curve-canvas = { $curve }-Kurve, 8 Stützpunkte
+
+# inspector/grade.rs
+# regia-source: 6272cdb937213342
+ed-inspector-grade-darks = Dunkle Töne
+
+# inspector/grade.rs
+# regia-source: 96ec5baa01879034
+ed-inspector-grade-follow-tier = Stufe folgen
+
+# inspector/grade.rs
+# regia-source: cf00d78fd5953f1c
+ed-inspector-grade-green = Grün
+
+# inspector/grade.rs
+# regia-source: 8654133f4227b6dc
+ed-inspector-grade-highlights = Lichter
+
+# inspector/grade.rs
+# regia-source: 491d2919cd6ec3d9
+ed-inspector-grade-hue = Farbton
+
+# inspector/grade.rs
+# regia-source: e052ea808da7e837
+ed-inspector-grade-knot = Stützpunkt { $index }: Eingang { $input }, Ausgang { $output }
+
+# inspector/grade.rs
+# regia-source: e0311629f0f528e7
+ed-inspector-grade-knot-keys = Alt+Auf / Ab: Stützpunkt anheben oder absenken · Umschalt: grob · Entf: zurücksetzen
+
+# inspector/grade.rs
+# regia-source: 79622bcab9e57294
+ed-inspector-grade-lights = Helle Töne
+
+# inspector/grade.rs
+# regia-source: af8a790d2d4c1531
+ed-inspector-grade-local-highlights = Lokale Lichter
+
+# inspector/grade.rs
+# regia-source: 652f351a0566e13d
+ed-inspector-grade-local-shadows = Lokale Tiefen
+
+# inspector/grade.rs
+# regia-source: d3fdfae310257758
+ed-inspector-grade-local-tone = Lokaler Ton
+
+# inspector/grade.rs
+# regia-source: 1bcb5191fe8c11c1
+ed-inspector-grade-lum = Luminanz
+
+# inspector/grade.rs
+# regia-source: d7ef73341f974cd3
+ed-inspector-grade-master = Gesamt
+
+# inspector/grade.rs
+# regia-source: bb86dcc96f59b11a
+ed-inspector-grade-mixer = Mischer
+
+# inspector/grade.rs
+# regia-source: 302cbb19bf9a174a
+ed-inspector-grade-off = Aus
+
+# inspector/grade.rs
+# regia-source: 091d5807b5b33550
+ed-inspector-grade-on = Ein
+
+# inspector/grade.rs
+# regia-source: 9ff1de19feac1b7c
+ed-inspector-grade-red = Rot
+
+# inspector/grade.rs
+# regia-source: 086e6c267ade2609
+ed-inspector-grade-sat = Sättigung
+
+# inspector/grade.rs
+# regia-source: ef02828fe6f6b434
+ed-inspector-grade-section = Farbkorrektur
+
+# inspector/grade.rs
+# regia-source: acc775771c3791b6
+ed-inspector-grade-shadows = Tiefen
+
+# inspector/grade.rs
+# regia-source: 924bedd43300bd78
+ed-inspector-grade-split-compare = Geteilter Vergleich
+
+# inspector/grade.rs
+# regia-source: 0fc9c4076a882f46
+ed-inspector-grade-split-darks = Teilung Dunkle Töne
+
+# inspector/grade.rs
+# regia-source: b94c1b1243996050
+ed-inspector-grade-split-lights = Teilung Helle Töne
+
+# inspector/grade.rs
+# regia-source: 400f139f09c9efca
+ed-inspector-grade-split-shadows = Teilung Tiefen
+
+# inspector/grade.rs
+# regia-source: 7e5ca11fb8963347
+ed-inspector-grade-vibrance = Dynamik
+
+# inspector/grade.rs
+# regia-source: d83efb08cfbbdb1c
+ed-inspector-grade-wheel-highlights = Lichter-Farbrad
+
+# inspector/grade.rs
+# regia-source: 491d2919cd6ec3d9
+ed-inspector-grade-wheel-hue = Farbton
+
+# inspector/grade.rs
+# regia-source: 1bcb5191fe8c11c1
+ed-inspector-grade-wheel-lum = Luminanz
+
+# inspector/grade.rs
+# regia-source: ab73f9197e5a2f72
+ed-inspector-grade-wheel-midtones = Mitteltöne-Farbrad
+
+# inspector/grade.rs
+# regia-source: 086e6c267ade2609
+ed-inspector-grade-wheel-sat = Sättigung
+
+# inspector/grade.rs
+# regia-source: 548aa5d76c76e552
+ed-inspector-grade-wheel-shadows = Tiefen-Farbrad
+
+# inspector/grade.rs
+# regia-source: b76398c1f2f956af
+ed-inspector-grade-whites = Weiß
 
 # inspector/curve_drawer.rs
 # regia-source: 39c30a33312b1c48
@@ -13536,11 +16888,11 @@ ed-inspector-metadata-value-of = Wert von { $key }
 # regia-source: 8d31d11dfd7a83e3
 ed-inspector-mode = { $name } { $label }-Modus
 
-# inspector/pinned.rs
+# inspector/compare.rs
 # regia-source: 68d855c7a33aa496
 ed-inspector-move-into-the-editor-window = In das Editorfenster verschieben
 
-# inspector/pinned.rs
+# inspector/compare.rs
 # regia-source: 01e7bf47cd19458b
 ed-inspector-move-to-own-window = In eigenes Fenster verschieben
 
@@ -13608,15 +16960,15 @@ ed-inspector-of = { $start }..={ $n } von { $len }
 # regia-source: 72c9e290af742b93
 ed-inspector-open-a-project-to-browse = Ein Projekt öffnen, um seine Dateien zu durchsuchen.
 
-# inspector/mod.rs
+# inspector/status.rs
 # regia-source: 3cc688b83249ecdc
 ed-inspector-open-manual = ? Handbuch
 
-# inspector/mod.rs
+# inspector/status.rs
 # regia-source: 153195cae1a0283b
 ed-inspector-open-manual-menu = Handbuch für { $short } öffnen
 
-# inspector/mod.rs
+# inspector/status.rs
 # regia-source: 153195cae1a0283b
 ed-inspector-open-manual-spoken = Handbuch für { $short } öffnen
 
@@ -13652,6 +17004,74 @@ ed-inspector-parent-0-root = Elternobjekt 0 = Wurzel
 # regia-source: 21575d4fceb22243
 ed-inspector-paste-as-new-component = { $short } als neue Komponente einfügen
 
+# inspector/paste_attributes.rs
+# regia-source: 4771bd3f7bbcd680
+ed-inspector-paste-attributes-ai = KI und Navigation
+
+# inspector/paste_attributes.rs
+# regia-source: a602e3fd3f2d98fd
+ed-inspector-paste-attributes-animation = Animation
+
+# inspector/paste_attributes.rs
+# regia-source: 08e6bd98452e6bb9
+ed-inspector-paste-attributes-audio = Audio
+
+# inspector/paste_attributes.rs
+# regia-source: 326817deb041b45c
+ed-inspector-paste-attributes-done = Attribute eingefügt. Geänderte Werte: { $count }
+
+# inspector/paste_attributes.rs
+# regia-source: d004bbafa47097e5
+ed-inspector-paste-attributes-effects = Effekte
+
+# inspector/paste_attributes.rs
+# regia-source: 7be3c48b23057af0
+ed-inspector-paste-attributes-from-to = Von { $source } auf die Auswahl. Ausgewählt: { $count }
+
+# inspector/paste_attributes.rs
+# regia-source: 33492dd7610e092a
+ed-inspector-paste-attributes-gameplay = Gameplay und Sonstiges
+
+# inspector/paste_attributes.rs
+# regia-source: da843b18b409bfa9
+ed-inspector-paste-attributes-lighting = Beleuchtung
+
+# inspector/paste_attributes.rs
+# regia-source: b19c9290038389c0
+ed-inspector-paste-attributes-material = Material
+
+# inspector/paste_attributes.rs
+# regia-source: 6db209aee4a18a9c
+ed-inspector-paste-attributes-mesh = Mesh
+
+# inspector/paste_attributes.rs
+# regia-source: 15c8b14c4891b962
+ed-inspector-paste-attributes-physics = Physik
+
+# inspector/paste_attributes.rs
+# regia-source: 16c7c91074561213
+ed-inspector-paste-attributes-rendering = Rendering
+
+# inspector/paste_attributes.rs
+# regia-source: 9e046a4a80cff7f1
+ed-inspector-paste-attributes-title = Attribute einfügen
+
+# inspector/paste_attributes.rs
+# regia-source: c1fff4f356dfb2fb
+ed-inspector-paste-attributes-transform = Transformation
+
+# inspector/impls.rs
+# regia-source: a14348416da58af5
+ed-inspector-paste-reference = Referenz einfügen
+
+# inspector/impls.rs
+# regia-source: 853898d379e1e2f0
+ed-inspector-paste-reference-for = Die kopierte Entitätsreferenz in { $name } einfügen
+
+# inspector/impls.rs
+# regia-source: bb0c2f096f3bf443
+ed-inspector-paste-reference-hint = Setzt dieses Feld auf die Entität der letzten kopierten Referenz aus der Gliederung
+
 # inspector/impls.rs
 # regia-source: 716578f71fcc9aac
 ed-inspector-pick = 💧 Wählen
@@ -13660,7 +17080,7 @@ ed-inspector-pick = 💧 Wählen
 # regia-source: 013486e60755fa17
 ed-inspector-pick-a-asset = Ein { $filter }-Asset wählen
 
-# inspector/reflect_ui.rs
+# inspector/pinned.rs
 # regia-source: ea128c036a601c4e
 ed-inspector-pin-to-top = Oben anheften
 
@@ -13833,7 +17253,7 @@ ed-inspector-status-tag-experimental = experimentell
 # regia-source: c53ca0e12972719f
 ed-inspector-status-tag-spoken = { $field } ist { $status }
 
-# inspector/mod.rs
+# inspector/compare.rs
 # regia-source: 274b356d7d3ff944
 ed-inspector-structural-read-only = { $short } (strukturell, schreibgeschützt)
 
@@ -13872,6 +17292,58 @@ ed-inspector-use-selected-asset-for = Ausgewähltes Asset für { $name } verwend
 # inspector/color.rs
 # regia-source: 3fb0755a2ddbecd0
 ed-inspector-x = x{ $exp2 }
+
+# joint_inspector.rs
+# regia-source: 62224dae97e0c720
+ed-joint-inspector-add-waypoint = + Wegpunkt hinzufügen
+
+# joint_inspector.rs
+# regia-source: 8ab0133850e30a76
+ed-joint-inspector-gear-summary = Übersicht Zahnradgetriebe
+
+# joint_inspector.rs
+# regia-source: 4538b3a04c8cac73
+ed-joint-inspector-gear-values = Übersetzung: { $ratio }  |  Abtriebsdrehzahl: { $speed }x  |  Drehmoment: { $torque }x
+
+# joint_inspector.rs
+# regia-source: 93b38b71b79d98c1
+ed-joint-inspector-invert = Umkehren
+
+# joint_inspector.rs
+# regia-source: 677752db17b9abd7
+ed-joint-inspector-match-max-length = Aktuelle Länge als Maximum übernehmen
+
+# joint_inspector.rs
+# regia-source: 4d480d496fbf40c7
+ed-joint-inspector-path-summary = Übersicht Pfadkurve
+
+# joint_inspector.rs
+# regia-source: 8187d19609f51cc8
+ed-joint-inspector-path-values-looped = Punkte: { $count } (geschlossen)  |  Länge: { $length } m  |  Anteil: { $fraction }
+
+# joint_inspector.rs
+# regia-source: 2457f5126e879141
+ed-joint-inspector-path-values-open = Punkte: { $count } (offen)  |  Länge: { $length } m  |  Anteil: { $fraction }
+
+# joint_inspector.rs
+# regia-source: d60a4ec81680d650
+ed-joint-inspector-pulley-summary = Übersicht Seilzug
+
+# joint_inspector.rs
+# regia-source: db07026d668df43a
+ed-joint-inspector-pulley-values = Kraftvorteil: { $ratio }x  |  Wirksame Länge: { $current }  |  Bereich: [{ $min }, { $max }]
+
+# joint_inspector.rs
+# regia-source: 2ac7c4cbf80a0cc6
+ed-joint-inspector-rack-summary = Übersicht Zahnstangengetriebe
+
+# joint_inspector.rs
+# regia-source: acd6c4ab2f4e0a7b
+ed-joint-inspector-rack-values = Übersetzung: { $ratio } rad/m  |  Weg pro Umdrehung: { $travel } m
+
+# joint_inspector.rs
+# regia-source: 12ddb2ddf633a41b
+ed-joint-inspector-smooth-tangents = Tangenten glätten
 
 # kit_paint.rs
 # regia-source: b67f5c0accf1eb1d
@@ -14023,6 +17495,10 @@ ed-launch-code-watch-auto-reload-off = Code des gestarteten Spiels automatisch n
 ed-launch-code-watch-auto-reload-on = Code des gestarteten Spiels automatisch neu laden: an
 
 # launch.rs
+# regia-source: fd02f2613369f51e
+ed-launch-external = Externes Programm
+
+# launch.rs
 # regia-source: 630cc7c7fbdf87a7
 ed-launch-ios-auto-device = (automatisch)
 
@@ -14087,8 +17563,28 @@ ed-launch-profiles-android-device = Android-Gerät
 ed-launch-profiles-cook = Cooken
 
 # launch_profiles.rs
+# regia-source: 88c85728f7466d88
+ed-launch-profiles-environment = Umgebung (Name und Wert; REGIA_AGENT_DIR wird beim Start gesetzt)
+
+# launch_profiles.rs
+# regia-source: fd02f2613369f51e
+ed-launch-profiles-external = Externes Programm
+
+# launch_profiles.rs
+# regia-source: e6cdc12c56fe33d7
+ed-launch-profiles-external-skips-cook = Ein externes Programm wird weder gecookt noch gebaut. Cook und Package werden gespeichert und ignoriert.
+
+# launch_profiles.rs
 # regia-source: 8fd15a6e08ed96b2
 ed-launch-profiles-extra-arguments-one-field-per = Zusätzliche Argumente (ein Feld pro Argument)
+
+# launch_profiles.rs
+# regia-source: 68e3a420494c1134
+ed-launch-profiles-ios-device = iOS-Gerät
+
+# launch_profiles.rs
+# regia-source: fb7781b921d1538c
+ed-launch-profiles-ios-simulator = iOS-Simulator
 
 # launch_profiles.rs
 # regia-source: c9cef5697bfbf3f4
@@ -14221,6 +17717,43 @@ ed-layers-panel-placed-level = Platziertes Level { $level }
 # layers_panel.rs
 # regia-source: ab26d9ff59281e83
 ed-layers-panel-remove-selection = Auswahl entfernen
+
+# level_storage.rs
+# regia-source: 5aacf73e158215b4
+ed-level-storage-converted = Level-Speicherung auf { $mode } umgestellt
+
+# level_storage.rs
+# regia-source: 8af5a0039b8e9e36
+ed-level-storage-dirty-prompt = Dieses Level hat ungespeicherte Änderungen. Vor der Umwandlung in { $mode } speichern?
+
+# level_storage.rs
+# regia-source: 5c665ebf817ea37c
+ed-level-storage-label = Level-Speicherung
+
+# level_storage.rs
+# regia-source: 88e731a91377705d
+ed-level-storage-mode-dir-guid = Eine Datei pro Entität (GUID-Namen)
+
+# level_storage.rs
+# regia-source: 8f460427d65e2ab6
+ed-level-storage-mode-dir-readable = Eine Datei pro Entität (lesbare Namen)
+
+# level_storage.rs
+# regia-source: 0ddbad40a0e3c34b
+ed-level-storage-mode-file = Einzelne Datei (.level.ron)
+
+# level_storage.rs
+# regia-source: e8984fd17243ba3a
+ed-level-storage-save-first = Speichern Sie das Level zuerst, um das Speicherlayout zu ändern (neue Levels verwenden standardmäßig { $mode }).
+
+# level_storage.rs
+# regia-source: 722b58220c906746
+ed-level-storage-vcs-entity-tooltip = { $name } [{ $guid }]
+    { $path }
+
+# level_storage.rs
+# regia-source: eb93b5045924483f
+ed-level-storage-vcs-header-row = Level-Kopfdatei ({ $level })
 
 # level_templates.rs
 # regia-source: 2ceb11be2290bb1b
@@ -14359,6 +17892,14 @@ ed-lightmap-panel-entries-pass-the-seam-budget = { $len } Einträge bestehen das
 ed-lightmap-panel-entry = Eintrag
 
 # lightmap_panel.rs
+# regia-source: 460b482403616a48
+ed-lightmap-panel-foil-charts = Foil-Charts
+
+# lightmap_panel.rs
+# regia-source: 000235cb1bf4ca21
+ed-lightmap-panel-foil-charts-hint = Die Charts entlang von Knicken und verdeckten Kanten schneiden, statt sie wachsen zu lassen
+
+# lightmap_panel.rs
 # regia-source: e72077131c81ae1e
 ed-lightmap-panel-fully-static-sun-light-a = Vollständig statisches Sonnenlicht: Ein Empfänger behält dann nur die Spekularität der Live-Sonne
 
@@ -14478,6 +18019,70 @@ ed-live-link-mirror-edits-made-in-the = Änderungen aus der Bearbeitungswelt per
 # regia-source: 5119ac6322fff38b
 ed-live-link-not-mirrored = { $conflicts } nicht gespiegelt
 
+# live_tuning.rs
+# regia-source: f993bb199fefbe04
+ed-live-tuning-all = Alle
+
+# live_tuning.rs
+# regia-source: d200028b9f6015e4
+ed-live-tuning-auto = Automatisch
+
+# live_tuning.rs
+# regia-source: 5b425251e1044ddb
+ed-live-tuning-changed = Geändert
+
+# live_tuning.rs
+# regia-source: f3383dec1b5f98c2
+ed-live-tuning-exported = Patch exportiert.
+
+# live_tuning.rs
+# regia-source: 4629090d76eb88bc
+ed-live-tuning-journal-line = { $id } { $old } -> { $new } von { $source } um { $when }
+
+# live_tuning.rs
+# regia-source: d53319c2369b4c64
+ed-live-tuning-many-games = Mehr als ein Spiel läuft.
+
+# live_tuning.rs
+# regia-source: 88c1afa9a0c6d01d
+ed-live-tuning-no-game = Kein laufendes Spiel ist verbunden.
+
+# live_tuning.rs
+# regia-source: 68e5f9fd9865d706
+ed-live-tuning-no-project = Öffne vor dem Speichern ein Projekt.
+
+# live_tuning.rs
+# regia-source: a5e8570db713b763
+ed-live-tuning-play-dot = Play
+
+# live_tuning.rs
+# regia-source: 281f653cc0727615
+ed-live-tuning-preset-saved = Preset gespeichert.
+
+# live_tuning.rs
+# regia-source: 9e8f045a8735e852
+ed-live-tuning-reverted = Auf ausgelieferte Werte zurückgesetzt.
+
+# live_tuning.rs
+# regia-source: d67521037b30ecdd
+ed-live-tuning-saved = Gespeichert. Rückgängig stellt die vorherige Datei wieder her.
+
+# live_tuning.rs
+# regia-source: 5d929ff1619ac0c9
+ed-live-tuning-search = Suchen
+
+# live_tuning.rs
+# regia-source: abae6a716b5fa7aa
+ed-live-tuning-shipped-in-code = Ausgelieferte Werte stehen im Code.
+
+# live_tuning.rs
+# regia-source: c7aa978d471f097c
+ed-live-tuning-title = Live-Tuning
+
+# live_tuning.rs
+# regia-source: 08ba272bb7eaf9f5
+ed-live-tuning-tuned = ANGEPASST
+
 # loc_panel/mod.rs
 # regia-source: 4de2620194d89789
 ed-loc-panel-added = hinzugefügt ({ $len }): { $n }
@@ -14542,6 +18147,26 @@ ed-loc-panel-context = Kontext
 ed-loc-panel-context-for-translators = Kontext für Übersetzer
 
 # loc_panel/mod.rs
+# regia-source: 768c0381da569bfe
+ed-loc-panel-discard-draft = Entwurf verwerfen
+
+# loc_panel/mod.rs
+# regia-source: 8b89e5d642f1b74a
+ed-loc-panel-discard-draft-hint = Den Entwurf entfernen; die geprüfte Übersetzung bleibt erhalten, falls es eine gibt
+
+# loc_panel/mod.rs
+# regia-source: c2878a1efa27ec20
+ed-loc-panel-draft-not-shipped = Entwurf, wird erst nach der Übernahme ausgeliefert ({ $origin }): { $text }
+
+# loc_panel/mod.rs
+# regia-source: b82b815d91f3feab
+ed-loc-panel-draft-origin-human = von einer Person verfasst
+
+# loc_panel/mod.rs
+# regia-source: ffb2a7d844d702b5
+ed-loc-panel-draft-origin-machine = maschinelle Übersetzung
+
+# loc_panel/mod.rs
 # regia-source: b615852c88da76f6
 ed-loc-panel-every-locale = jede Locale
 
@@ -14571,6 +18196,10 @@ ed-loc-panel-filter = Filter
 # loc_panel/exchange.rs
 # regia-source: e6f09b190519daa4
 ed-loc-panel-filter-all = alle
+
+# loc_panel/mod.rs
+# regia-source: 1641a1c90d9840ec
+ed-loc-panel-filter-draft = Entwurf
 
 # loc_panel/mod.rs
 # regia-source: cde8c9ad70d16733
@@ -14641,6 +18270,9 @@ ed-loc-panel-imported-entr-ies-for = { $imported ->
        *[other] { $imported } Einträge
     } für { $locale } importiert{ $n }
 
+# loc_panel/script_fonts.rs
+# regia-source: def40a5deb0ccffd
+ed-loc-panel-install-script-pack = Schriftsatzpaket installieren
 # loc_panel/mod.rs
 # regia-source: 3dc94a19365b10ec
 ed-loc-panel-key = Schlüssel
@@ -14745,6 +18377,22 @@ ed-loc-panel-pick-where-export-writes-the = Auswählen, wohin „Exportieren“ 
 ed-loc-panel-preview-language = Vorschausprache
 
 # loc_panel/mod.rs
+# regia-source: 456d40d85f35f7c8
+ed-loc-panel-promote-draft = Entwurf übernehmen
+
+# loc_panel/mod.rs
+# regia-source: 658e3139b34df567
+ed-loc-panel-promote-draft-hint = Den gespeicherten Entwurf zur geprüften Übersetzung machen. Für einen korrigierten Text oben bearbeiten und Anwenden wählen.
+
+# loc_panel/mod.rs
+# regia-source: f22c7e43c461d54d
+ed-loc-panel-promote-stale-draft = Veralteten Entwurf übernehmen
+
+# loc_panel/mod.rs
+# regia-source: e66ff521b253cf66
+ed-loc-panel-promote-stale-draft-hint = Der Ausgangstext wurde nach diesem Entwurf geändert. Den Entwurf prüfen und dann als geprüfte Übersetzung übernehmen.
+
+# loc_panel/mod.rs
 # regia-source: 7ac71009cc07a6dc
 ed-loc-panel-pseudo-viewport = Pseudo (Viewport)
 
@@ -14776,6 +18424,15 @@ ed-loc-panel-scan-variants = Varianten durchsuchen
 # regia-source: 2425a89253b14395
 ed-loc-panel-scan-variants-hint = Die Assets unter assets/localized/<locale>/ auflisten und die Ziel-Locales, die jedem fehlen
 
+# loc_panel/script_fonts.rs
+# regia-source: 1642b8faf90e8718
+ed-loc-panel-script-font-pack = Schriftsatzpaket
+# loc_panel/script_fonts.rs
+# regia-source: a2aee88e79265597
+ed-loc-panel-script-pack-installed = Installiert (v{ $version } · { $count } Schriften · OFL-1.1)
+# loc_panel/script_fonts.rs
+# regia-source: ba5e0a4cea02e8fa
+ed-loc-panel-script-pack-not-installed = Nicht installiert (optionales CJK- & indisches OFL-Paket)
 # loc_panel/mod.rs
 # regia-source: 5d929ff1619ac0c9
 ed-loc-panel-search = Suchen
@@ -14852,6 +18509,9 @@ ed-loc-panel-translated-placeholder-stale = { $translated }/{ $messages } übers
 # regia-source: e6aa2fe40f593098
 ed-loc-panel-translator-context-the-comment-above = Übersetzerkontext (der Kommentar über der Nachricht); zum Bearbeiten unten klicken
 
+# loc_panel/script_fonts.rs
+# regia-source: bc5bb5bb74d141b9
+ed-loc-panel-uninstall-script-pack = Deinstallieren
 # loc_panel/mod.rs
 # regia-source: 9159b39b153db85e
 ed-loc-panel-usage-s-of = { $len ->
@@ -14976,6 +18636,10 @@ ed-log-panel-identical-consecutive-lines-show-once = Identische aufeinanderfolge
 ed-log-panel-identical-lines-in-a-row = { $count } identische Zeilen in Folge
 
 # log_panel.rs
+# regia-source: 8813277358b2c9ce
+ed-log-panel-level-chip-hint = { $level }-Zeilen und alle schwerwiegenderen Stufen anzeigen
+
+# log_panel.rs
 # regia-source: 83115584f2634fe6
 ed-log-panel-no-records-match-the-filters = (keine Einträge entsprechen den Filtern)
 
@@ -15031,9 +18695,17 @@ ed-log-panel-source = Quelle
 # regia-source: 490384fb302b3764
 ed-log-panel-tick = Tick
 
+# logic_graph_editor/attach.rs
+# regia-source: b1a029d082ef2733
+ed-logic-graph-editor-add-a-rule-on = Eine Regel für { $event } zum Logikgraphen dieser Entität hinzufügen (legt den Graphen an, falls keiner existiert)
+
 # logic_graph_editor/panel.rs
 # regia-source: 2efd6c2ca867862b
 ed-logic-graph-editor-add-and-connect = Hinzufügen und verbinden
+
+# logic_graph_editor/panel.rs
+# regia-source: a72e24aad277f340
+ed-logic-graph-editor-add-documented-param = + { $name } ({ $kind })
 
 # logic_graph_editor/panel.rs
 # regia-source: e63c78875f5b2178
@@ -15231,6 +18903,10 @@ ed-logic-graph-editor-cooldown-ticks = Abklingzeit in Ticks
 ed-logic-graph-editor-create = Erstellen
 
 # logic_graph_editor/panel.rs
+# regia-source: 3aa3837f9d074232
+ed-logic-graph-editor-data-input = Eingang: { $name }
+
+# logic_graph_editor/panel.rs
 # regia-source: 6b9fd89fcf5cdf08
 ed-logic-graph-editor-debug-attached = Mit dem gestarteten Spiel verbunden ({ $graphs } Graphen)
 
@@ -15263,8 +18939,16 @@ ed-logic-graph-editor-delete = Löschen
 ed-logic-graph-editor-delete-node = Node löschen
 
 # logic_graph_editor/panel.rs
+# regia-source: 31f147d3e154d27b
+ed-logic-graph-editor-drop-refused = Ablegen abgelehnt: { $message } ({ $code })
+
+# logic_graph_editor/panel.rs
 # regia-source: 0a3188408e6fa6e0
 ed-logic-graph-editor-entity = Entität { $bits }
+
+# logic_graph_editor/panel.rs
+# regia-source: 29de0e6de4019524
+ed-logic-graph-editor-entity-unresolved = Keine Entity mit GUID { $guid } in der offenen Szene; die Aktion schlägt fehl, bis eine existiert.
 
 # logic_graph_editor/panel.rs
 # regia-source: 6c64e9705fcf0d56
@@ -15379,6 +19063,10 @@ ed-logic-graph-editor-play-the-game-to-see = Spielen Sie das Spiel, um laufende 
 ed-logic-graph-editor-priority = Priorität
 
 # logic_graph_editor/panel.rs
+# regia-source: f3e91ca788e38efe
+ed-logic-graph-editor-promote-input = Eingang { $name } zu Variable machen
+
+# logic_graph_editor/panel.rs
 # regia-source: 3fb4ab248fc12c9b
 ed-logic-graph-editor-refresh-every-frame-while-playing = Bei laufendem Spiel in jedem Frame aktualisieren (aus: nur wenn der Graph pausiert)
 
@@ -15442,6 +19130,42 @@ ed-logic-graph-editor-select-a-node = Einen Node auswählen.
 # regia-source: 3eed820ccb4d2510
 ed-logic-graph-editor-select-and-frame-node = Node #{ $node } auswählen und einrahmen
 
+# logic_graph_editor/starters.rs
+# regia-source: 2cb1d7cfbdb7d404
+ed-logic-graph-editor-starter-id-limit = Node-Kennungen sind aufgebraucht
+
+# logic_graph_editor/starters.rs
+# regia-source: eb5ebb2a3de52238
+ed-logic-graph-editor-starter-no-graph = Kein Logik-Graph geöffnet
+
+# logic_graph_editor/starters.rs
+# regia-source: 2a77be5a1c765f11
+ed-logic-graph-editor-starter-no-name = Kein freier Regelname verfügbar
+
+# logic_graph_editor/starters.rs
+# regia-source: 497381537c5f17ac
+ed-logic-graph-editor-starter-start = Beim Start
+
+# logic_graph_editor/starters.rs
+# regia-source: 7984322cec7de05b
+ed-logic-graph-editor-starter-target = Ein Starter-Ausgang verbindet sich mit einer Bedingung oder Aktion
+
+# logic_graph_editor/starters.rs
+# regia-source: 2e332636f7733035
+ed-logic-graph-editor-starter-tick = Jeden Tick
+
+# logic_graph_editor/starters.rs
+# regia-source: 1624fdbc6872c7b5
+ed-logic-graph-editor-starter-unavailable = Dieser Graph hat keinen unbenutzten Hinweis für dieses Ereignis
+
+# logic_graph_editor/panel.rs
+# regia-source: a3676ddb383af494
+ed-logic-graph-editor-starter-use = Ereignis verwenden
+
+# logic_graph_editor/starters.rs
+# regia-source: b435f5e0bf58ff3f
+ed-logic-graph-editor-starter-use-label = Starter-Ereignis verwenden
+
 # logic_graph_editor/panel.rs
 # regia-source: d9994f251f1280cf
 ed-logic-graph-editor-step = Schritt
@@ -15496,6 +19220,22 @@ ed-logic-graph-editor-use-s-of = { $len ->
 # logic_graph_editor/panel.rs
 # regia-source: f7fb612c37da919f
 ed-logic-graph-editor-uses = { $uses } Verwendungen
+
+# logic_graph_editor/panel.rs
+# regia-source: 75cb2d750e0e9a18
+ed-logic-graph-editor-variable-next = Nächste Variable
+
+# logic_graph_editor/panel.rs
+# regia-source: ea51db93c8d2feb8
+ed-logic-graph-editor-variable-previous = Vorherige Variable
+
+# logic_graph_editor/panel.rs
+# regia-source: e4a672d5e55bd42c
+ed-logic-graph-editor-variable-read = { $name } lesen
+
+# logic_graph_editor/panel.rs
+# regia-source: 7e86504319c451b1
+ed-logic-graph-editor-variable-write = { $name } schreiben
 
 # logic_graph_editor/panel.rs
 # regia-source: 9375cab2f4e8da28
@@ -15878,6 +19618,10 @@ ed-material-editor-double-click-a-material-ron = Doppelklicken Sie im Content Br
 ed-material-editor-emissive = Emissive
 
 # material_editor.rs
+# regia-source: ffdadf0a576fd802
+ed-material-editor-height = Höhe
+
+# material_editor.rs
 # regia-source: e3aea949380b223d
 ed-material-editor-linear-base-color-factor = Linearer Basisfarbfaktor
 
@@ -15890,8 +19634,20 @@ ed-material-editor-material = Material
 ed-material-editor-no-material-open = (kein Material geöffnet)
 
 # material_editor.rs
+# regia-source: d3052cd9dcc27a51
+ed-material-editor-physical-size = Physische Größe
+
+# material_editor.rs
 # regia-source: ec4c1c7bf2dacc6c
 ed-material-editor-preview-needs-a-gpu-device = (Vorschau benötigt ein GPU-Gerät)
+
+# material_editor.rs
+# regia-source: dc34f715401ae897
+ed-material-editor-real-size = Reale Größe (mm)
+
+# material_editor.rs
+# regia-source: aae5c9276a052dd4
+ed-material-editor-real-size-hint = Physische Breite und Höhe einer UV-Kachel in Millimetern
 
 # material_editor.rs
 # regia-source: 5c18870a4ac59bd8
@@ -15912,6 +19668,18 @@ ed-material-editor-shader-layers = Shader { $shader } · { $len } Layer
 # material_editor.rs
 # regia-source: 66c605e007529810
 ed-material-editor-unsaved = · ungespeichert
+
+# material_editor.rs
+# regia-source: 6a163cada2eb0805
+ed-material-editor-weathering = Verwitterung
+
+# material_editor.rs
+# regia-source: f21fb4f4b9e8911f
+ed-material-editor-width = Breite
+
+# material_editor.rs
+# regia-source: 671e7549a6098d88
+ed-material-editor-world-uv-scale = Welt-UV-Skalierung: { $u } × { $v } Kacheln/m
 
 # matgraph_editor/panel.rs
 # regia-source: 514fdffa0dbf03c5
@@ -16086,6 +19854,14 @@ ed-matgraph-editor-compiled-wgsl = Kompilierter WGSL-Code
 ed-matgraph-editor-compiles = kompiliert
 
 # matgraph_editor/panel.rs
+# regia-source: 2df7bbc8e2c1c918
+ed-matgraph-editor-connect-cycle = Diese Verbindung würde einen Zyklus schließen.
+
+# matgraph_editor/panel.rs
+# regia-source: ff679ba1bddab2de
+ed-matgraph-editor-connect-read-only = Eine Instanz kann den Graphen ihres Eltern-Materials nicht neu verbinden.
+
+# matgraph_editor/panel.rs
 # regia-source: 3687049d1af562c4
 ed-matgraph-editor-copy = Kopieren
 
@@ -16173,6 +19949,30 @@ ed-matgraph-editor-find-usages = Verwendungen suchen
 # regia-source: 0d2580d4b04ea322
 ed-matgraph-editor-fix-signature = Signatur korrigieren
 
+# matgraph_editor/model.rs
+# regia-source: dcc8393ce1d7648c
+ed-matgraph-editor-frame-missing = Kein Kommentarrahmen { $index }.
+
+# matgraph_editor/model.rs
+# regia-source: 7071e5f486bafc4b
+ed-matgraph-editor-frame-move-nonfinite = Die Rahmenbewegung muss endlich bleiben.
+
+# matgraph_editor/panel.rs
+# regia-source: fb1c6d28e6404db9
+ed-matgraph-editor-frame-pin = Rahmen fixieren
+
+# matgraph_editor/panel.rs
+# regia-source: 3fb88e9833ebd8df
+ed-matgraph-editor-frame-properties = Rahmeneigenschaften
+
+# matgraph_editor/panel.rs
+# regia-source: ec088691637ebb21
+ed-matgraph-editor-frame-set-tint = Rahmenfarbe ändern
+
+# matgraph_editor/panel.rs
+# regia-source: 773bf7a954576cc3
+ed-matgraph-editor-frame-tint = Rahmenfarbe: { $title }
+
 # matgraph_editor/panel.rs
 # regia-source: 07da69ddbc0d4c69
 ed-matgraph-editor-function = Funktion
@@ -16252,6 +20052,234 @@ ed-matgraph-editor-is-not-declared-textures-below = `{ $texture }` ist nicht dek
 # matgraph_editor/panel.rs
 # regia-source: 481d5ff9645cd773
 ed-matgraph-editor-its-only-output = (sein einziger Ausgang)
+
+# matgraph_editor/layer_panel.rs
+# regia-source: b546e48af5e5c359
+ed-matgraph-editor-layer-add = Ebene hinzufügen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: c0c1a028aa84b158
+ed-matgraph-editor-layer-add-full = Ein Stapel fasst höchstens { $max } Ebenen.
+
+# matgraph_editor/layer_panel.rs
+# regia-source: fe533b7f13516a89
+ed-matgraph-editor-layer-add-hint = assets/…/name.matlayer.ron
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 44f35c797e1ddc28
+ed-matgraph-editor-layer-add-needs-path = Geben Sie zuerst den Pfad eines Ebenen-Assets ein.
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 7ed754b1dc908653
+ed-matgraph-editor-layer-add-path = Pfad des neuen Ebenen-Assets
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 2e1d93fdc4bcd1c6
+ed-matgraph-editor-layer-base-name = { $name } (Basis)
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 7ace12714f0c7233
+ed-matgraph-editor-layer-bindings = Textur-Bindungen: { $used } von { $limit }
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 032c13736048bf35
+ed-matgraph-editor-layer-down = Nach unten
+
+# matgraph_editor/layer_panel.rs
+# regia-source: d30e98c5cdbb9908
+ed-matgraph-editor-layer-drag-hint = Auf eine andere Ebene ziehen, um die Reihenfolge zu ändern; die Basisebene bleibt unten.
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 9a85920d3459dcf6
+ed-matgraph-editor-layer-empty = Keine Ebenen. Fügen Sie eine Basisebene hinzu, um dieses Material aus Ebenen-Assets aufzubauen.
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 85d53d79a98d7946
+ed-matgraph-editor-layer-field-asset = Ebenen-Asset
+
+# matgraph_editor/layer_panel.rs
+# regia-source: f0a5b35ba80f1491
+ed-matgraph-editor-layer-field-asset-named = Pfad des Ebenen-Assets
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 81ab5d0d57edf2d8
+ed-matgraph-editor-layer-field-blend = Überblendung
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 6c1b343417a413db
+ed-matgraph-editor-layer-field-blend-named = Überblendfunktion oder Asset-Pfad (leer: ersetzt die Ebenen darunter)
+
+# matgraph_editor/layer_panel.rs
+# regia-source: b1c4fdfeda697c9b
+ed-matgraph-editor-layer-field-mask = Maskenknoten
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 4f8d9613a1925491
+ed-matgraph-editor-layer-field-mask-named = Maskenknoten dieses Materials (leer: keiner)
+
+# matgraph_editor/layer_panel.rs
+# regia-source: ef49aec68fd1dc66
+ed-matgraph-editor-layer-field-name = Name
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 6d743d5904211b1d
+ed-matgraph-editor-layer-field-name-named = Name des Ebeneneintrags
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 517acbf1f96324f9
+ed-matgraph-editor-layer-field-weight = Gewicht
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 13616631c17d8d0e
+ed-matgraph-editor-layer-field-weight-named = Gewicht der Ebene { $name }
+
+# matgraph_editor/layer_panel.rs
+# regia-source: a000c4df231528b9
+ed-matgraph-editor-layer-hidden = ausgeblendet
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 45228ea14dc64581
+ed-matgraph-editor-layer-inherited = geerbt
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 4cee332304a7fbdc
+ed-matgraph-editor-layer-instance-note = Die Einträge kommen vom Elternmaterial; öffnen Sie es, um Ebenen hinzuzufügen, zu entfernen oder umzuordnen.
+
+# matgraph_editor/layer_panel.rs
+# regia-source: e8d46b2d53a82584
+ed-matgraph-editor-layer-mask = Maske zeigen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: f46dd4194efc0095
+ed-matgraph-editor-layer-mask-named = Vorschau der Maske der Ebene { $name }
+
+# matgraph_editor/layer_panel.rs
+# regia-source: b159fbb1fa0c7b36
+ed-matgraph-editor-layer-missing = fehlende Ebene
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 7027b303bcd89e24
+ed-matgraph-editor-layer-move-down = Ebene { $name } nach unten verschieben
+
+# matgraph_editor/layer_panel.rs
+# regia-source: aec6b16fef9438a5
+ed-matgraph-editor-layer-move-up = Ebene { $name } nach oben verschieben
+
+# matgraph_editor/layer_panel.rs
+# regia-source: a713be1a0d95c7ee
+ed-matgraph-editor-layer-new-shader = Neuer Shader
+
+# matgraph_editor/layer_panel.rs
+# regia-source: b420fea8189c7f4a
+ed-matgraph-editor-layer-new-shader-hint = Die letzte Änderung kompiliert eine neue Shader-Permutation.
+
+# matgraph_editor/layer_panel.rs
+# regia-source: a7be03216c49a845
+ed-matgraph-editor-layer-no-params = Diese Ebene deklariert keine Parameter oder Texturen.
+
+# matgraph_editor/layer_panel.rs
+# regia-source: bed25f3a290105f3
+ed-matgraph-editor-layer-override = { $param } auf Ebene { $name } überschreiben
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 9841e75edfb98221
+ed-matgraph-editor-layer-param-value = { $param } der Ebene { $name }
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 8f93b67b6dec47e3
+ed-matgraph-editor-layer-params = Parameter von { $name }
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 417b90913e05bc17
+ed-matgraph-editor-layer-preview = Vorschau
+
+# matgraph_editor/layer_panel.rs
+# regia-source: fe2c425e7287d83c
+ed-matgraph-editor-layer-preview-full = Ganzer Stapel
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 7f638faee0b80afd
+ed-matgraph-editor-layer-preview-full-named = Vorschau des ganzen Stapels
+
+# matgraph_editor/layer_panel.rs
+# regia-source: ea4f08110bb8f15d
+ed-matgraph-editor-layer-remove = Entfernen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 558931d3318d5487
+ed-matgraph-editor-layer-remove-base-hint = Die Basisebene bleibt, solange andere Ebenen darüber liegen.
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 1b0ab5f9c76aa255
+ed-matgraph-editor-layer-remove-named = Ebene { $name } entfernen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 0f7d3f96cd30ba05
+ed-matgraph-editor-layer-reset-entry = Ebene zurücksetzen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 59029315a64f16d6
+ed-matgraph-editor-layer-reset-entry-named = Ebene { $name } auf das Elternmaterial zurücksetzen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 5b09d0d3cf9e54db
+ed-matgraph-editor-layer-reset-stack = Stapel auf Elternmaterial zurücksetzen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 674db4996c7c8ffc
+ed-matgraph-editor-layer-reset-stack-named = Alle Ebenen-Überschreibungen auf das Elternmaterial zurücksetzen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: d74aef9d21390565
+ed-matgraph-editor-layer-select = Ebene { $name } auswählen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 8ac6d324f22e6d8a
+ed-matgraph-editor-layer-solo = Solo
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 3cee0837522fbd78
+ed-matgraph-editor-layer-solo-named = Vorschau nur der Ebene { $name }
+
+# matgraph_editor/layer_panel.rs
+# regia-source: d47b4501dc9f3797
+ed-matgraph-editor-layer-stack-heading = Ebenenstapel ({ $count } von { $max })
+
+# matgraph_editor/layer_panel.rs
+# regia-source: b2ece497ffa2cb84
+ed-matgraph-editor-layer-texture = Textur { $texture } der Ebene { $name }
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 1412ba501b7b6ea0
+ed-matgraph-editor-layer-undo-add = Materialebene hinzufügen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: ae9181254fb2dee3
+ed-matgraph-editor-layer-undo-edit = Materialebene bearbeiten
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 9bb8f019a8a46df1
+ed-matgraph-editor-layer-undo-instance = Ebenen-Überschreibung der Instanz
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 9cd22179e9117897
+ed-matgraph-editor-layer-undo-remove = Materialebene entfernen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 5e9a7a9f282f975c
+ed-matgraph-editor-layer-undo-reorder = Materialebene umordnen
+
+# matgraph_editor/layer_panel.rs
+# regia-source: acb22fe8309b25ca
+ed-matgraph-editor-layer-undo-visibility = Ebenensichtbarkeit
+
+# matgraph_editor/layer_panel.rs
+# regia-source: 09313a07b5c3ab60
+ed-matgraph-editor-layer-up = Nach oben
+
+# matgraph_editor/layer_panel.rs
+# regia-source: c17a3a6889a8aa50
+ed-matgraph-editor-layer-visible = Ebene { $name } anzeigen
 
 # matgraph_editor/library_ui.rs
 # regia-source: af82e394ef5e3051
@@ -16509,6 +20537,10 @@ ed-matgraph-editor-point-s = { $to }.{ $slot }: { $len ->
 ed-matgraph-editor-preview = Vorschau
 
 # matgraph_editor/panel.rs
+# regia-source: 8800431c094e29bf
+ed-matgraph-editor-preview-compiling = wird kompiliert…
+
+# matgraph_editor/panel.rs
 # regia-source: 70c2aa697e14bf56
 ed-matgraph-editor-preview-on-this-project-mesh = Vorschau auf diesem Projekt-Mesh (sein erster Teil)
 
@@ -16664,6 +20696,142 @@ ed-matgraph-editor-scan-project = Projekt durchsuchen
 # regia-source: 0d348a2f192eb7d4
 ed-matgraph-editor-scan-the-project-s-graphs = Die Graphen und Instanzen des Projekts durchsuchen
 
+# matgraph_editor/search.rs
+# regia-source: 559cd9bd170f0975
+ed-matgraph-editor-shared-value = Gemeinsamer Wert
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 079a052719914d71
+ed-matgraph-editor-shared-values-category = Kategorie
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: cca8d2499a6565dd
+ed-matgraph-editor-shared-values-component = Standard { $name } { $index }
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 99869f84533ce7d3
+ed-matgraph-editor-shared-values-default = Standard { $name }
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 519b998460bac0e0
+ed-matgraph-editor-shared-values-delete-title = { $name } löschen? { $count } Materialien lesen den Eintrag. Sie werden Konstanten mit dem aktuellen Standard.
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 63d894b1ddb06289
+ed-matgraph-editor-shared-values-description = Beschreibung
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 7dea6d25be21fb73
+ed-matgraph-editor-shared-values-entry = Eintrag
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 74bc612c2b6b9d01
+ed-matgraph-editor-shared-values-full = Dieser Satz hat { $count } Einträge, das Maximum.
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 5c7bdd9aaddbd295
+ed-matgraph-editor-shared-values-heading = Gemeinsame Materialwerte
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 6350f26210774699
+ed-matgraph-editor-shared-values-level-note = Der Level-Bereich wird beim Laden eines Levels zurückgesetzt. Die Datei speichert den Bereich nicht.
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 98fcb31a7efb7382
+ed-matgraph-editor-shared-values-live-value = Aktueller Wert
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 00decbd8fed4f501
+ed-matgraph-editor-shared-values-max = Maximum
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 6c3171684f11fa30
+ed-matgraph-editor-shared-values-max-value = Maximum { $name }
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: eb4eae68d45315b7
+ed-matgraph-editor-shared-values-min = Minimum
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: da9275c0e9a7b53e
+ed-matgraph-editor-shared-values-min-value = Minimum { $name }
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 384300387f649e1d
+ed-matgraph-editor-shared-values-missing-set = Dieser Satz gemeinsamer Werte ist nicht geladen.
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: ef0a653dc4cb31d2
+ed-matgraph-editor-shared-values-name = Satzname
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: f29d3eb7a7cbd584
+ed-matgraph-editor-shared-values-none-open = Kein Satz gemeinsamer Materialwerte ist geöffnet.
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 324cf5326428dc19
+ed-matgraph-editor-shared-values-open-set = Satz öffnen
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 07116b86f913139f
+ed-matgraph-editor-shared-values-over-budget = Dieses Material liest mehr als { $count } Sätze gemeinsamer Werte.
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 13b62e362eb42cc8
+ed-matgraph-editor-shared-values-path = Pfad des gemeinsamen Werts
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: d93d0cd79a495ed9
+ed-matgraph-editor-shared-values-pick = (wählen)
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 60320a18282b2b33
+ed-matgraph-editor-shared-values-rename = Umbenennen
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: d0e8680285abf0a7
+ed-matgraph-editor-shared-values-rename-entry = Eintrag umbenennen
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 7d61376257220dab
+ed-matgraph-editor-shared-values-scope = Bereich
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: aa8aa81ad6f055fd
+ed-matgraph-editor-shared-values-scope-level = Level
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 282049f502eac1de
+ed-matgraph-editor-shared-values-scope-project = Projekt
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 3e0ddbdc18d4b972
+ed-matgraph-editor-shared-values-select-entry = Eintrag { $name }
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 9844a719fa9b1a83
+ed-matgraph-editor-shared-values-set = Satz
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: d9994f251f1280cf
+ed-matgraph-editor-shared-values-step = Schritt
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 968ff42b34e2c0d6
+ed-matgraph-editor-shared-values-step-value = Schritt { $name }
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 9ec7d37b2130ad70
+ed-matgraph-editor-shared-values-tooltip = Tooltip
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 417627cc7d8ac256
+ed-matgraph-editor-shared-values-used-by = Von { $count } Materialien verwendet
+
+# matgraph_editor/shared_values_panel.rs
+# regia-source: 57d7acd067f1f3bf
+ed-matgraph-editor-shared-values-used-heading = Verwendete gemeinsame Werte
+
 # matgraph_editor/panel.rs
 # regia-source: 7f26ec1b5af610cc
 ed-matgraph-editor-show-the-material-again = Das Material wieder anzeigen
@@ -16703,6 +20871,10 @@ ed-matgraph-editor-switch = Switch { $name }
 # matgraph_editor/panel.rs
 # regia-source: 1a249b1921e2bdea
 ed-matgraph-editor-switch-off = aus
+
+# matgraph_editor/panel.rs
+# regia-source: 2492f5fb1b05b45e
+ed-matgraph-editor-text = Text
 
 # matgraph_editor/panel.rs
 # regia-source: 3f74d72840623f29
@@ -16748,6 +20920,12 @@ ed-matgraph-editor-the-project-s-graphs-that = Die Graphen des Projekts, die die
 # matgraph_editor/panel.rs
 # regia-source: 48fd85fb3026cd69
 ed-matgraph-editor-tier = Stufe
+# regia-source: f675f879b1c892c6
+ed-matgraph-editor-quality = Qualität
+# regia-source: 5df4ef1350802162
+ed-matgraph-editor-scheme = Schema
+# regia-source: 5cf505262ab9f500
+ed-matgraph-editor-quality-level = Qualitätsstufe
 
 # matgraph_editor/params_panel.rs
 # regia-source: 9ec7d37b2130ad70
@@ -17113,6 +21291,38 @@ ed-menus-one-player = 1 Spieler
 # regia-source: 3df5fa1db5e2ec13
 ed-menus-report-bug-tip = Fehlerbericht mit Systeminformationen und aktuellem Protokoll in eine lokale Datei schreiben und öffnen; es wird nichts gesendet
 
+# mesh_attach_points.rs
+# regia-source: d1d0f54e027bf93e
+ed-mesh-attach-points-component-target = Mesh-Befestigungsziel
+
+# mesh_attach_points.rs
+# regia-source: f14ee4a24e0d1349
+ed-mesh-attach-points-pick = Befestigungspunkt wählen…
+
+# mesh_attach_points.rs
+# regia-source: c1611c0558728a2a
+ed-mesh-attach-points-position = Position
+
+# mesh_attach_points.rs
+# regia-source: f4271e5ac12fff95
+ed-mesh-attach-points-rotation = Drehung°
+
+# mesh_attach_points.rs
+# regia-source: a6201ce084e7ec1f
+ed-mesh-attach-points-snap = An Befestigungspunkt einrasten…
+
+# mesh_attach_points.rs
+# regia-source: 4de363fae4c646d5
+ed-mesh-attach-points-target = Befestigungsziel
+
+# mesh_attach_points.rs
+# regia-source: b9e6fe84bf6e0494
+ed-mesh-attach-points-targets = Befestigungsziele ({ $count })
+
+# mesh_attach_points.rs
+# regia-source: b4ddd1092d43b303
+ed-mesh-attach-points-title = Befestigungspunkte ({ $count })
+
 # mesh_collision.rs
 # regia-source: f2a69a199c808e4c
 ed-mesh-collision-fit = Anpassen
@@ -17141,13 +21351,129 @@ ed-mesh-collision-targets = Entitäten: { $count }
 # regia-source: b0685a5ff41e386a
 ed-mesh-collision-title = Kollision aus Mesh
 
+# mesh_map_panel.rs
+# regia-source: dc4f17290c428341
+ed-mesh-map-panel-averaged-rays = Gemittelte Strahlen
+
+# mesh_map_panel.rs
+# regia-source: c152d2a7a89be800
+ed-mesh-map-panel-bake = Backen
+
+# mesh_map_panel.rs
+# regia-source: 2ceb11be2290bb1b
+ed-mesh-map-panel-cancel = Abbrechen
+
+# mesh_map_panel.rs
+# regia-source: 0b453a19aa0f85a9
+ed-mesh-map-panel-cpu = CPU
+
+# mesh_map_panel.rs
+# regia-source: d62665e4d5fee014
+ed-mesh-map-panel-format-16-bit = 16 Bit
+
+# mesh_map_panel.rs
+# regia-source: 8d51a7aad1aff9e9
+ed-mesh-map-panel-format-8-bit = 8 Bit
+
+# mesh_map_panel.rs
+# regia-source: b64f4a0accc8a8c5
+ed-mesh-map-panel-format-float = Gleitkomma
+
+# mesh_map_panel.rs
+# regia-source: 666973b7f5d01698
+ed-mesh-map-panel-front = Vorne
+
+# mesh_map_panel.rs
+# regia-source: eabf9619983e6bb5
+ed-mesh-map-panel-gpu = GPU
+
+# mesh_map_panel.rs
+# regia-source: 3f8f7c9c42fa7c12
+ed-mesh-map-panel-high-mesh = High-Mesh (OBJ)
+
+# mesh_map_panel.rs
+# regia-source: f6fd78e6481a2f36
+ed-mesh-map-panel-low-mesh = Low-Mesh (OBJ)
+
+# mesh_map_panel.rs
+# regia-source: 1a004bf0d4b76e7e
+ed-mesh-map-panel-map-ambient-occlusion = Umgebungsverdeckung
+
+# mesh_map_panel.rs
+# regia-source: 2b499bfbc5acc17d
+ed-mesh-map-panel-map-bent-normal = Gebogene Normale
+
+# mesh_map_panel.rs
+# regia-source: eb351085fc33c702
+ed-mesh-map-panel-map-curvature = Krümmung
+
+# mesh_map_panel.rs
+# regia-source: ffdadf0a576fd802
+ed-mesh-map-panel-map-height = Höhe
+
+# mesh_map_panel.rs
+# regia-source: b5ac5d87c540641d
+ed-mesh-map-panel-map-material-id = Material-ID
+
+# mesh_map_panel.rs
+# regia-source: 9ff3121d30f88d52
+ed-mesh-map-panel-map-normal = Normale
+
+# mesh_map_panel.rs
+# regia-source: 8b6caa87325370e9
+ed-mesh-map-panel-map-object-position = Objektposition
+
+# mesh_map_panel.rs
+# regia-source: 289be54832e4be75
+ed-mesh-map-panel-map-thickness = Dicke
+
+# mesh_map_panel.rs
+# regia-source: 0ba393628b148c18
+ed-mesh-map-panel-map-vertex-color = Vertexfarbe
+
+# mesh_map_panel.rs
+# regia-source: 3472ae9bd876d91e
+ed-mesh-map-panel-map-world-position = Weltposition
+
+# mesh_map_panel.rs
+# regia-source: c404664195558184
+ed-mesh-map-panel-match-by-name = Teile nach Namen zuordnen
+
+# mesh_map_panel.rs
+# regia-source: 92aa5138fbebc7e5
+ed-mesh-map-panel-max-ray = Max. Strahl
+
+# mesh_map_panel.rs
+# regia-source: 19fe8008aaa37197
+ed-mesh-map-panel-output-directory = Ausgabeverzeichnis
+
+# mesh_map_panel.rs
+# regia-source: 7d8103f6f06f83d6
+ed-mesh-map-panel-padding = Randabstand
+
+# mesh_map_panel.rs
+# regia-source: 740d5e2bbe697ee3
+ed-mesh-map-panel-rear = Hinten
+
+# mesh_map_panel.rs
+# regia-source: f74160a9dc86ab8f
+ed-mesh-map-panel-resolution = Auflösung
+
+# mesh_map_panel.rs
+# regia-source: f00968d4dafae351
+ed-mesh-map-panel-skew-correction = Verzerrte Details begradigen
+
+# mesh_map_panel.rs
+# regia-source: 3d157bc46977a98b
+ed-mesh-map-panel-title = Mesh-Maps
+
 # missing_refs.rs
 # regia-source: 7c95876637f6a9d7
 ed-missing-refs-filter = Filter
 
 # missing_refs.rs
 # regia-source: 235be1fee26d2125
-ed-missing-refs-fixed =
+ed-missing-refs-fixed = 
     { $count ->
         [one] 1 fehlende Referenz
        *[other] { $count } fehlende Referenzen
@@ -17158,7 +21484,7 @@ ed-missing-refs-fixed =
 
 # missing_refs.rs
 # regia-source: 147fcda2fe0f32ff
-ed-missing-refs-intro =
+ed-missing-refs-intro = 
     { $file } verweist auf { $count ->
         [one] 1 Datei, die nicht im Projekt vorhanden ist
        *[other] { $count } Dateien, die nicht im Projekt vorhanden sind
@@ -17174,7 +21500,7 @@ ed-missing-refs-no-asset-of-this-kind = Kein Asset dieser Art passt
 
 # missing_refs.rs
 # regia-source: 265bee7ac470d1b7
-ed-missing-refs-opened-anyway =
+ed-missing-refs-opened-anyway = 
     { $file } mit { $count ->
         [one] 1 fehlender Referenz
        *[other] { $count } fehlenden Referenzen
@@ -17772,99 +22098,129 @@ ed-mode2d-lower = Tiefer
 # regia-source: ad489663eaa69cc2
 ed-mode2d-maintenance-add-rule = Regel hinzufügen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 382a12781a6982e8
 ed-mode2d-maintenance-apply-merge = Atlanten zusammenführen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 583941d10861406a
 ed-mode2d-maintenance-apply-remap = Zuordnung anwenden
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 4e100efc5e97eba8
 ed-mode2d-maintenance-by-tileset = Nach Kachelsatz
 
+# mode2d/tileset_maintenance.rs
 # regia-source: ceba68634b760ca9
 ed-mode2d-maintenance-clear-rules = Regeln leeren
 
+# mode2d/tileset_maintenance.rs
 # regia-source: ba1746ec1e692cb9
 ed-mode2d-maintenance-columns = Spalten (0 = automatisch)
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 02014a4443a02bd5
 ed-mode2d-maintenance-erase = Löschen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: a6ab5184d6315895
 ed-mode2d-maintenance-from = Von
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 890ce436d16b7845
 ed-mode2d-maintenance-from-gid = Von GID
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 8bb488245ba9e9e9
 ed-mode2d-maintenance-from-merge = Aus letzter Zusammenführung laden
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 382a12781a6982e8
 ed-mode2d-maintenance-merge = Atlanten zusammenführen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 3e5af6275699f2d6
 ed-mode2d-maintenance-merge-applied-summary = Zusammengeführt: { $tiles } Kacheln ({ $w }x{ $h } px, { $cols } Spalten), { $cells } Zellen / { $objects } Objekte neu zugeordnet
 
+# mode2d/tileset_maintenance.rs
 # regia-source: efd6f2568b4df560
 ed-mode2d-maintenance-merge-name = Zusammengeführter Name
 
+# mode2d/tileset_maintenance.rs
 # regia-source: f30bce5023d92c25
 ed-mode2d-maintenance-merge-need-two = Fügen Sie mindestens zwei Kachelsätze zur Karte hinzu, um sie in einen Atlas zusammenzuführen.
 
+# mode2d/tileset_maintenance.rs
 # regia-source: ea75d134de5e1d58
 ed-mode2d-maintenance-merge-preview-summary = Vorschau: { $tiles } Kacheln ({ $w }x{ $h } px, { $cols } Spalten), { $cells } Zellen / { $objects } Objekte neu zugeordnet
 
+# mode2d/tileset_maintenance.rs
 # regia-source: d02331a2aa4eb372
 ed-mode2d-maintenance-merge-set = { $name } ({ $count } Kacheln, { $w }x{ $h })
 
+# mode2d/tileset_maintenance.rs
 # regia-source: e7d822ac645f5754
 ed-mode2d-maintenance-open-map = Aktuell geöffnete Karte
 
+# mode2d/tileset_maintenance.rs
 # regia-source: c2b0b4e59fe5eeeb
 ed-mode2d-maintenance-output-png = Ausgabe-PNG
 
+# mode2d/tileset_maintenance.rs
 # regia-source: dcfcc1d4da3e18a9
 ed-mode2d-maintenance-overwrite = PNG überschreiben
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 4488e15f8ba2ed77
 ed-mode2d-maintenance-preview-merge = Zusammenführung prüfen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: bbdfe528956e98d6
 ed-mode2d-maintenance-preview-remap = Zuordnung prüfen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 9cbad8ba6b609b47
 ed-mode2d-maintenance-remap = Kachel-ID-Zuordnungstabelle
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 643c4f2991455181
 ed-mode2d-maintenance-remap-applied-summary = Neu zugeordnet: { $cells } Zellen, { $objects } Objekte in { $maps ->
         [one] { $maps } Karte
        *[other] { $maps } Karten
     }
 
+# mode2d/tileset_maintenance.rs
 # regia-source: d8ddb10882956a35
 ed-mode2d-maintenance-remap-preview-summary = Vorschau: { $cells } Zellen, { $objects } Objekte in { $maps ->
         [one] { $maps } Karte
        *[other] { $maps } Karten
     }
 
+# mode2d/tileset_maintenance.rs
 # regia-source: ea4f08110bb8f15d
 ed-mode2d-maintenance-remove-rule = Entfernen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 51959670ce72f171
 ed-mode2d-maintenance-remove-sources = Quell-Kachelsätze ersetzen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 219186aa054e534c
 ed-mode2d-maintenance-scan-maps = Projektkarten suchen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 0b3f5c6a709c872a
 ed-mode2d-maintenance-skip-empty = Leere Kacheln überspringen
 
+# mode2d/tileset_maintenance.rs
 # regia-source: b52ca5d7c14b35a8
 ed-mode2d-maintenance-title = Kachelsatz-Wartung
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 09353907b5c79284
 ed-mode2d-maintenance-to = Nach
 
+# mode2d/tileset_maintenance.rs
 # regia-source: 0cb25b1d1493b29a
 ed-mode2d-maintenance-to-gid = Nach GID (0=löschen)
 
@@ -18056,6 +22412,7 @@ ed-mode2d-tile-2 = Tile { $gid }
 # regia-source: b905e543457b1347
 ed-mode2d-tile-gid = { $name } Tile { $local }, gid { $n }
 
+# mode2d/panel.rs
 # regia-source: 5ec01f3f7106234b
 ed-mode2d-tile-gid-scene = { $name } Kachel { $local }, GID { $n } — Szene { $scene }
 
@@ -18163,9 +22520,11 @@ ed-mode2d-tileset-editor-cell-height = Höhe
 # regia-source: cae3a376d44803dd
 ed-mode2d-tileset-editor-cell-hover = { $name } Kachel { $local }, GID { $gid }
 
+# mode2d/tileset_editor.rs
 # regia-source: 5ef607a995d9326d
 ed-mode2d-tileset-editor-cell-hover-scene = { $name } Kachel { $local }, GID { $gid } — Szene { $scene }
 
+# mode2d/tileset_editor.rs
 # regia-source: 4f95b98101a83c7c
 ed-mode2d-tileset-editor-cell-scene = Atlaskachel { $local } (Szene)
 
@@ -18361,48 +22720,63 @@ ed-mode2d-tileset-editor-remove-property-hint = Diese Eigenschaft entfernen
 # regia-source: d4dbce81091c3502
 ed-mode2d-tileset-editor-replace-named = { $name } ersetzen
 
+# mode2d/tileset_editor.rs
 # regia-source: bee314d3ef244924
 ed-mode2d-tileset-editor-scene = Szene / Prefab
 
+# mode2d/tileset_editor.rs
 # regia-source: 679697aa6fad7dd1
 ed-mode2d-tileset-editor-scene-browse = Durchsuchen…
 
+# mode2d/tileset_editor.rs
 # regia-source: b756d974e8c2914c
 ed-mode2d-tileset-editor-scene-browse-hint = Eine Prefab- oder Szenendatei wählen, die an jeder gemalten Zelle platziert wird
 
+# mode2d/tileset_editor.rs
 # regia-source: b7d29de89e50d8f2
 ed-mode2d-tileset-editor-scene-browse-title = Szenen- oder Prefab-Kachel
 
+# mode2d/tileset_editor.rs
 # regia-source: b4f1dffbb6be6302
 ed-mode2d-tileset-editor-scene-clear = Leeren
 
+# mode2d/tileset_editor.rs
 # regia-source: 142c230dab54c7b3
 ed-mode2d-tileset-editor-scene-paint = Malen
 
+# mode2d/tileset_editor.rs
 # regia-source: bd7a07c6a0bfa9b5
 ed-mode2d-tileset-editor-scene-paint-hint = Kachel { $local } (GID { $gid }) als aktiven Pinsel wählen
 
+# mode2d/tileset_editor.rs
 # regia-source: ea4f08110bb8f15d
 ed-mode2d-tileset-editor-scene-remove = Entfernen
 
+# mode2d/tileset_editor.rs
 # regia-source: f6167f1ad1c8844c
 ed-mode2d-tileset-editor-scene-remove-hint = Szenenpfad von Kachel { $local } entfernen (ein Rückgängig-Schritt)
 
+# mode2d/tileset_editor.rs
 # regia-source: fc63e31ac7c956ed
 ed-mode2d-tileset-editor-scene-select = Auswählen
 
+# mode2d/tileset_editor.rs
 # regia-source: ccb666c05233ab69
 ed-mode2d-tileset-editor-scene-select-hint = Kachel { $local } im Kachelsatz-Editor prüfen
 
+# mode2d/tileset_editor.rs
 # regia-source: 79b0a8997bc2ff4e
 ed-mode2d-tileset-editor-scene-tile-row = Kachel { $local }: { $scene }
 
+# mode2d/tileset_editor.rs
 # regia-source: d718602cc58a8d11
 ed-mode2d-tileset-editor-scene-tiles = Szenen- / Prefab-Kacheln
 
+# mode2d/tileset_editor.rs
 # regia-source: 87ee2c16267f4262
 ed-mode2d-tileset-editor-scene-tiles-empty = Wählen Sie oben eine Kachel aus und weisen Sie einen Szenen-/Prefab-Pfad zu, um eine Szenenkachel zu erstellen.
 
+# mode2d/tileset_editor.rs
 # regia-source: 7e922fe59e2cfbdd
 ed-mode2d-tileset-editor-scene-tiles-summary = { $defined } Szenenkacheln im Kachelsatz, { $painted } in der Karte gemalt
 
@@ -18494,6 +22868,38 @@ ed-mode2d-weight-of-tile = Gewicht von Tile { $gid }
 # regia-source: af63f54c86021707
 ed-mode2d-x = x
 
+# model_subdivision.rs
+# regia-source: 38192aa3983601aa
+ed-model-subdivision-crease = Falte
+
+# model_subdivision.rs
+# regia-source: 4d909b15f4e6a4d6
+ed-model-subdivision-enabled = Unterteilung
+
+# model_subdivision.rs
+# regia-source: 0c024c0024360a2d
+ed-model-subdivision-infinite = Unendlich
+
+# model_subdivision.rs
+# regia-source: aa8aa81ad6f055fd
+ed-model-subdivision-level = Stufe
+
+# model_subdivision.rs
+# regia-source: b2972f20b01b4a24
+ed-model-subdivision-pin-corners = Randecken fixieren
+
+# model_subdivision.rs
+# regia-source: e4879fa05ceb64eb
+ed-model-subdivision-session-only = Vorschau und Falten gelten nur für diese Sitzung. Speichern und Export behalten den Kontrollkäfig.
+
+# model_subdivision.rs
+# regia-source: 7620d869650943e3
+ed-model-subdivision-set-crease = Falte der Auswahl setzen
+
+# model_subdivision.rs
+# regia-source: e0abb8f6274d4827
+ed-model-subdivision-smooth-uv = UV-Innenbereiche glätten
+
 # modeling.rs
 # regia-source: b8f855b49234b81b
 ed-modeling-apply = Anwenden
@@ -18510,35 +22916,35 @@ ed-modeling-cuts = Schnitte
 # regia-source: 30d8afddc9716922
 ed-modeling-distance = Abstand
 
-# modeling_export.rs
+# modeling.rs
 # regia-source: 293aa6a6446fb153
 ed-modeling-export = Exportieren
 
-# modeling_export.rs
+# modeling.rs
 # regia-source: 54404f6e7c01a777
 ed-modeling-export-busy = Ein Export läuft
 
-# modeling_export.rs
+# modeling.rs
 # regia-source: cc25fb8dd6f1481d
 ed-modeling-export-collider = Collider
 
-# modeling_export.rs
+# modeling.rs
 # regia-source: 1acaa2857294fcf8
 ed-modeling-export-path = Exportieren nach
 
-# modeling_export.rs
+# modeling.rs
 # regia-source: fb9130f4ed2a1d59
 ed-modeling-export-path-hint = assets/models/<new>.glb
 
-# modeling_export.rs
+# modeling.rs
 # regia-source: 45e76657582bc2e1
 ed-modeling-export-replace = Verknüpftes Mesh ersetzen
 
-# modeling_export.rs
+# modeling.rs
 # regia-source: 86979a16f8d1beb3
 ed-modeling-export-replace-none = Das Dokument von einer Entity öffnen, um ihr Mesh zu ersetzen
 
-# modeling_export.rs
+# modeling.rs
 # regia-source: 22432d4aaa3b2b3c
 ed-modeling-export-started = Export gestartet ({ $job })
 
@@ -19013,9 +23419,21 @@ ed-notifications-status-silenced-tip = Benachrichtigungsverlauf (Toasts stummges
 # regia-source: e0cc2dbd16690112
 ed-notifications-status-tip = Benachrichtigungsverlauf
 
+# object_jump.rs
+# regia-source: 2de564ac9549d9e9
+ed-object-jump-selected = { $name } ausgewählt
+
 # os_windows.rs
 # regia-source: 127c3e5e0a35b86d
 ed-os-windows-dock-back = Wieder andocken
+
+# os_windows.rs
+# regia-source: b64f4a0accc8a8c5
+ed-os-windows-float = Abdocken
+
+# os_windows.rs
+# regia-source: a48be10bacbd5438
+ed-os-windows-float-own = In eigenem Fenster abdocken
 
 # outliner.rs
 # regia-source: 43df2386f0a8ac82
@@ -19246,6 +23664,10 @@ ed-outliner-overrides = Überschreibungen
 ed-outliner-paste-as-child = Als Kind einfügen
 
 # outliner.rs
+# regia-source: 7ffc9f2fc945f6be
+ed-outliner-paste-replacing = Ersetzend einfügen{ $suffix }
+
+# outliner.rs
 # regia-source: 3473a88f9f68180f
 ed-outliner-pinned-to-top-click-to-unpin = Oben angeheftet; zum Lösen klicken
 
@@ -19256,6 +23678,10 @@ ed-outliner-prefab-instance = Prefab-Instanz
 # outliner_prefab_source.rs
 # regia-source: 53c99f45fd3c7a3e
 ed-outliner-prefab-source-clean = unverändert
+
+# outliner_prefab_source.rs
+# regia-source: 31e1ac30c420a344
+ed-outliner-prefab-source-entity-file-and-prefab = In Entitätsdatei gespeichert: { $state }; { $prefab }
 
 # outliner_prefab_source.rs
 # regia-source: f56f9531ee1c48f2
@@ -19276,6 +23702,10 @@ ed-outliner-prefab-source-prefab-asset-unknown = Prefab-ID { $id }: keine Datei
 # outliner_prefab_source.rs
 # regia-source: bc401a597282f357
 ed-outliner-prefab-source-prefab-path-id = Prefab { $path } (ID { $id })
+
+# outliner_prefab_source.rs
+# regia-source: 7d47c484780d83a3
+ed-outliner-prefab-source-saved-in-entity-file = In Entitätsdatei gespeichert: { $state }
 
 # outliner_prefab_source.rs
 # regia-source: c95a7abcb125c799
@@ -19582,6 +24012,10 @@ ed-panel-layers = Ebenen
 ed-panel-lightmaps = Lightmaps
 
 # shell.rs
+# regia-source: c7aa978d471f097c
+ed-panel-live-tuning = Live-Tuning
+
+# shell.rs
 # regia-source: 36785a0de2193360
 ed-panel-localization = Lokalisierung
 
@@ -19604,6 +24038,10 @@ ed-panel-material = Material
 # shell.rs
 # regia-source: 1bb691816e07ba24
 ed-panel-material-graph = Materialgraph
+
+# shell.rs
+# regia-source: 3d157bc46977a98b
+ed-panel-mesh-maps = Mesh-Maps
 
 # shell.rs
 # regia-source: 08033007b4c369a3
@@ -19718,6 +24156,10 @@ ed-panel-seq-curves = Sequenzkurven
 ed-panel-sessions = Sitzungen
 
 # shell.rs
+# regia-source: 9de99bd189107815
+ed-panel-shared-material-values = Gemeinsame Materialwerte
+
+# shell.rs
 # regia-source: b6653daf69a7ca72
 ed-panel-shots = Shots
 
@@ -19748,6 +24190,10 @@ ed-panel-state-trees = State Trees
 # shell.rs
 # regia-source: 2153daeae4dcb404
 ed-panel-tables = Tabellen
+
+# shell.rs
+# regia-source: e256c7755721f228
+ed-panel-tag-manager = Tag-Manager
 
 # shell.rs
 # regia-source: 6a63c902245f5e0e
@@ -19784,6 +24230,10 @@ ed-panel-undo-history = Rückgängig-Verlauf
 # shell.rs
 # regia-source: d2f55fa9419f8e57
 ed-panel-utility-ai = Utility AI
+
+# shell.rs
+# regia-source: 092888be75492637
+ed-panel-uv-editor = UV-Editor
 
 # shell.rs
 # regia-source: 78377a7e4f8fce5c
@@ -20136,6 +24586,54 @@ ed-pie-net-clients-prefix = Clients
 # pie_net.rs
 # regia-source: 83b64afbf7b2a257
 ed-pie-net-conditions = Bedingungen
+
+# pie_net.rs
+# regia-source: 096528a7d237b0f9
+ed-pie-net-ext-bits = Bits
+
+# pie_net.rs
+# regia-source: 09134b07b5aacab4
+ed-pie-net-ext-by = Nach
+
+# pie_net.rs
+# regia-source: eeeea7adc131a244
+ed-pie-net-ext-bytes = Bytes
+
+# pie_net.rs
+# regia-source: d11655952fcbab9f
+ed-pie-net-ext-class = Klasse
+
+# pie_net.rs
+# regia-source: 2c5d047ff4e6ffc7
+ed-pie-net-ext-field = Feld
+
+# pie_net.rs
+# regia-source: 506b6a19d12f414c
+ed-pie-net-ext-key = Schlüssel
+
+# pie_net.rs
+# regia-source: ef9c96d721673243
+ed-pie-net-ext-kind = Art
+
+# pie_net.rs
+# regia-source: 5590dbf7e425789d
+ed-pie-net-ext-label = Bezeichnung
+
+# pie_net.rs
+# regia-source: 0a857219d8ac0c29
+ed-pie-net-ext-peer = Peer
+
+# pie_net.rs
+# regia-source: 1923773034c6bc4d
+ed-pie-net-ext-records = Einträge
+
+# pie_net.rs
+# regia-source: 2df075aface0dab8
+ed-pie-net-ext-share = Anteil
+
+# pie_net.rs
+# regia-source: 2d1e0da8368da758
+ed-pie-net-ext-title = Externe Replikation
 
 # pie_net.rs
 # regia-source: 37cbecaec58e2192
@@ -20609,6 +25107,14 @@ ed-play-target-pick = Level auswählen
 # regia-source: 7f19abcd23f609cf
 ed-play-target-pick-heading = Ein Level von der Festplatte spielen:
 
+# playtest_checklist.rs
+# regia-source: efa58fa7be1cb994
+ed-playtest-checklist-changed = Die Szene oder der laufende Code hat sich geändert.
+
+# playtest_checklist.rs
+# regia-source: c9e95dbc1de4bcf7
+ed-playtest-checklist-title = Spieltest
+
 # editor_prefs.rs
 # regia-source: 51e419c704c9b79b
 ed-pref-agents-commands-description = JSON-Liste benannter Befehle: [{"{"}"name":"Local","command":["agent","--stdio"]{"}"}]. Keine Shell-Expansion. Zugangsdaten gehören in die Umgebung des externen Agenten, niemals in diese Einstellung.
@@ -20616,6 +25122,22 @@ ed-pref-agents-commands-description = JSON-Liste benannter Befehle: [{"{"}"name"
 # editor_prefs.rs
 # regia-source: 572e894b3a46b9a0
 ed-pref-agents-commands-label = Agent-Befehle
+
+# editor_prefs.rs
+# regia-source: 70d1952060642943
+ed-pref-agents-mark-before-plan-description = Erstellt beim Genehmigen eines gehosteten Agentenplans automatisch eine Markierung im Projektverlauf, benannt nach dem ersten Schritt des Plans.
+
+# editor_prefs.rs
+# regia-source: 11e90a3825a43261
+ed-pref-agents-mark-before-plan-label = Verlauf vor der Plangenehmigung markieren
+
+# editor_prefs.rs
+# regia-source: 872660ac6c9f6b78
+ed-pref-agents-session-budget-description = Obergrenzen der gemeldeten Kosten pro Sitzung, ein Dezimalbetrag je Währung aus 3 Buchstaben. Leer bedeutet keine Obergrenze. Erreichen die gemeldeten Kosten einer Sitzung eine Obergrenze, werden die Änderungen dieser Sitzung angehalten, bis du „Fortfahren“ wählst. Der Editor funktioniert weiter. Ausgaben außerhalb des Protokolls werden nicht gestoppt, und es wird kein Guthaben gespeichert.
+
+# editor_prefs.rs
+# regia-source: 98a9f9d6178ef198
+ed-pref-agents-session-budget-label = Sitzungsbudget
 
 # editor_prefs.rs
 # regia-source: 135e29b565da507b
@@ -20754,24 +25276,24 @@ ed-pref-appearance-overlay-blur-description = Fenster, Menüs, Popups und Toolti
 ed-pref-appearance-overlay-blur-label = Hintergrund von Overlays weichzeichnen
 
 # editor_prefs.rs
-# regia-source: 2dc9127ff5d4b940
-ed-pref-appearance-reduced-motion-description = Keine Overlay-Einblendungen, ein statisches … statt des Spinners und ein angehaltener Fortschrittsblock.
+# regia-source: 1e19e0543b3ff130
+ed-pref-appearance-reduced-motion-description = Keine Overlay-Einblendungen, ein statisches … statt des Spinners und ein angehaltener Fortschrittsblock. Bis Sie sie festlegen, folgt sie der Systemeinstellung.
 
 # editor_prefs.rs
 # regia-source: 34db396535bfbde7
 ed-pref-appearance-reduced-motion-label = Bewegung reduzieren
 
 # editor_prefs.rs
-# regia-source: a16a58d77b4b0529
-ed-pref-appearance-text-scale-description = Größe des Editor-Texts, getrennt von der UI-Skalierung (die auch Abstände und Symbole vergrößert).
+# regia-source: f68dc9b2725e0aa3
+ed-pref-appearance-text-scale-description = Größe des Editor-Texts, getrennt von der UI-Skalierung (die auch Abstände und Symbole vergrößert). Bis Sie sie festlegen, folgt sie der Textgröße des Systems.
 
 # editor_prefs.rs
 # regia-source: b94c1dc83027dbf0
 ed-pref-appearance-text-scale-label = Textskalierung
 
 # editor_prefs.rs
-# regia-source: 4ef68bd762347539
-ed-pref-appearance-theme-description = Die Farben des Editors: Piercing Graphite (Standard), AMOLED Night, Paper, hoher Kontrast oder eines der integrierten UI-Designs.
+# regia-source: 0dc0f34054c0874f
+ed-pref-appearance-theme-description = Die Farben des Editors: Piercing Graphite (Standard), AMOLED Night, Paper, hoher Kontrast oder eines der integrierten UI-Designs. Bis Sie eines wählen, aktiviert die Systemeinstellung für hohen Kontrast das kontrastreiche Design.
 
 # editor_prefs.rs
 # regia-source: aab875d8cfcfe712
@@ -20816,6 +25338,14 @@ ed-pref-bake-lightmap-budget-mb-description = Ein Lightmap-Bake des geöffneten 
 # editor_prefs.rs
 # regia-source: 19ff00cfb13424c8
 ed-pref-bake-lightmap-budget-mb-label = Speicherbudget für Lightmaps (MiB)
+
+# editor_prefs.rs
+# regia-source: ac354466c62900d8
+ed-pref-brushes-stroke-settings-description = Strich-Einstellungen pro Pinsel (Abstand, Stabilisator, nachziehender Pinsel, Streuung, Symmetrie und Druck) als einzelnes JSON-Objekt. Leer behält die bisherige Tupfer-Platzierung jedes Pinsels bei.
+
+# editor_prefs.rs
+# regia-source: 370da6f533a656c2
+ed-pref-brushes-stroke-settings-label = Strich-Einstellungen
 
 # editor_prefs.rs
 # regia-source: fbb5ed9c72404e8b
@@ -20978,6 +25508,10 @@ ed-pref-category-autosave = Automatisches Speichern
 ed-pref-category-baking = Baking
 
 # editor_prefs.rs
+# regia-source: cc37c1d33b2fdbe3
+ed-pref-category-brushes = Pinsel
+
+# editor_prefs.rs
 # regia-source: 54d1b2a64667e32e
 ed-pref-category-camera = Kamera
 
@@ -21034,6 +25568,10 @@ ed-pref-category-revision-control = Versionskontrolle
 ed-pref-category-search = Suche
 
 # editor_prefs.rs
+# regia-source: 5eb9c175b78abf88
+ed-pref-category-sequence = Sequenz
+
+# editor_prefs.rs
 # regia-source: afebfdf2495fa963
 ed-pref-category-viewport = Viewport
 
@@ -21070,6 +25608,22 @@ ed-pref-choice-auto = Automatisch
 ed-pref-choice-both = Beide
 
 # window_session.rs
+# regia-source: 4d6fc380c2bdb517
+ed-pref-choice-ceramic = Keramik
+
+# window_session.rs
+# regia-source: d160366ec53e9213
+ed-pref-choice-chrome = Chrom
+
+# window_session.rs
+# regia-source: 139624911d890a48
+ed-pref-choice-clay = Ton
+
+# window_session.rs
+# regia-source: 55292087a57fa0b5
+ed-pref-choice-centered = Zentriert
+
+# window_session.rs
 # regia-source: 5e4e81e5ba74e6af
 ed-pref-choice-comfortable = Komfortabel
 
@@ -21092,6 +25646,10 @@ ed-pref-choice-compensate-protanopia = Protanopie ausgleichen
 # window_session.rs
 # regia-source: 08403b215b780984
 ed-pref-choice-compensate-tritanopia = Tritanopie ausgleichen
+
+# window_session.rs
+# regia-source: 420c75b526b35282
+ed-pref-choice-content = Inhalt
 
 # window_session.rs
 # regia-source: 0862df34652cf74e
@@ -21118,6 +25676,10 @@ ed-pref-choice-dir-readable = Verzeichnis (lesbare Dateinamen)
 ed-pref-choice-direction = Nach Richtung
 
 # window_session.rs
+# regia-source: 470ffb670ce21876
+ed-pref-choice-dx12 = dx12
+
+# window_session.rs
 # regia-source: 1d0c7e27ee5c2876
 ed-pref-choice-enclosed = Vollständig umschlossen
 
@@ -21138,6 +25700,10 @@ ed-pref-choice-file = Datei
 ed-pref-choice-fixed = Fest
 
 # window_session.rs
+# regia-source: 64bb044fbf03f9ca
+ed-pref-choice-grey-clay = Grauer Ton
+
+# window_session.rs
 # regia-source: 2b87a1e7ebab13eb
 ed-pref-choice-hd-1080 = HD 1080
 
@@ -21156,6 +25722,10 @@ ed-pref-choice-icon = Symbol
 # window_session.rs
 # regia-source: 2422ea1fe5d6748b
 ed-pref-choice-in-window = Im Fenster
+
+# window_session.rs
+# regia-source: 0cc92237c44490ce
+ed-pref-choice-inspector = Inspektor
 
 # window_session.rs
 # regia-source: b0408fec4209f8d4
@@ -21182,8 +25752,16 @@ ed-pref-choice-long = Lang
 ed-pref-choice-medium = Mittel
 
 # window_session.rs
+# regia-source: 3f9953c8084ed2bc
+ed-pref-choice-metal = metal
+
+# window_session.rs
 # regia-source: 5bfeda8d7d497c78
 ed-pref-choice-middle = Mittlere Taste
+
+# window_session.rs
+# regia-source: 2138d2192571b218
+ed-pref-choice-net = Netz
 
 # window_session.rs
 # regia-source: cbd8031e3d026dc9
@@ -21208,6 +25786,14 @@ ed-pref-choice-off = Aus
 # window_session.rs
 # regia-source: 08b05507b5565e57
 ed-pref-choice-os = Betriebssystem
+
+# window_session.rs
+# regia-source: 593203c643b81a5d
+ed-pref-choice-outliner = Gliederung
+
+# window_session.rs
+# regia-source: 43c4453ac023c8bd
+ed-pref-choice-output-log = Ausgabeprotokoll
 
 # window_session.rs
 # regia-source: 77ca561956769cac
@@ -21238,6 +25824,10 @@ ed-pref-choice-platform = Plattform
 ed-pref-choice-primary = Primär
 
 # window_session.rs
+# regia-source: 5f3ea07875bdf7dd
+ed-pref-choice-problems = Probleme
+
+# window_session.rs
 # regia-source: 6e160b09533f7b8a
 ed-pref-choice-protanopia = Protanopie
 
@@ -21252,6 +25842,10 @@ ed-pref-choice-regia-default = Regia Standard
 # window_session.rs
 # regia-source: 248c73f2fcf376ea
 ed-pref-choice-regia-light = Regia Hell
+
+# window_session.rs
+# regia-source: 43769a02425eab53
+ed-pref-choice-remembered = Gemerkt
 
 # window_session.rs
 # regia-source: d7fbc18fbdaa00d1
@@ -21272,6 +25866,10 @@ ed-pref-choice-simulate = Simulieren
 # window_session.rs
 # regia-source: 7d6ce172e098998c
 ed-pref-choice-small = Klein
+
+# window_session.rs
+# regia-source: bfb559c71c56b4fc
+ed-pref-choice-system = System
 
 # window_session.rs
 # regia-source: df3272a741a633e2
@@ -21300,6 +25898,10 @@ ed-pref-choice-tritanopia = Tritanopie
 # window_session.rs
 # regia-source: 56a16b1cb4c53883
 ed-pref-choice-viewport = Viewport
+
+# window_session.rs
+# regia-source: c163ac65141c06d2
+ed-pref-choice-vulkan = vulkan
 
 # window_session.rs
 # regia-source: 71f304ea62c01cbd
@@ -21334,12 +25936,34 @@ ed-pref-color-swatches-description = Die gespeicherten Farbfelder des Farbwähle
 ed-pref-color-swatches-label = Gespeicherte Farbfelder
 
 # editor_prefs.rs
+# regia-source: de5eca354b128e24
+ed-pref-content-external-programs-description = Was „In externem Programm öffnen“ nach Dateierweiterung ausführt: Einträge wie png,jpg=gimp {"{"}file{"}"}, getrennt durch Semikolons ({"{"}file{"}"} steht für die Datei, sonst wird sie angehängt). Andere Erweiterungen öffnen mit dem Standardprogramm des Systems. Agenten können es nicht ändern.
+
+# editor_prefs.rs
+# regia-source: 55f7482a5d0c0837
+ed-pref-content-external-programs-label = Externe Programme
+
+# editor_prefs.rs
 # regia-source: 1d86586a9bd72aad
 ed-pref-content-filter-chips-description = Die eigenen Filter-Chips des Inhaltsbrowsers: eine JSON-Liste von {"{"} name, query, color {"}"} (Filter > Suche als Chip speichern fügt einen hinzu; color ist signal, warn, error, strong oder muted).
 
 # editor_prefs.rs
 # regia-source: 19f9c7a103a6ffc4
 ed-pref-content-filter-chips-label = Filter-Chips
+
+# editor_prefs.rs
+# regia-source: 6a80f801f622c61f
+ed-pref-content-terminal-command-description = Was „Im Terminal öffnen“ für einen Ordner ausführt: ein Befehl, in dem {"{"}dir{"}"} für den Ordner steht (der Ordner ist zugleich das Arbeitsverzeichnis). Leer verwendet $TERMINAL oder ein Terminal aus PATH unter Linux, Windows Terminal oder eine Konsole unter Windows, Terminal unter macOS. Agenten können es nicht ändern.
+
+# editor_prefs.rs
+# regia-source: 0eeb7d6becc21450
+ed-pref-content-terminal-command-label = Terminal-Befehl
+# regia-source: 39b0f11b6bb22439
+ed-pref-graphics-backend-description = Die Grafik-API, mit der der Editor beim nächsten Start läuft: auto (die Vorgabe der Plattform, mit sichereren Stufen, wenn sie scheitert), vulkan, dx12 (Windows) oder metal (macOS). Ein gewähltes Backend wird nie von selbst ersetzt: Scheitert es, meldet der Editor das und beendet sich, und --graphics-backend auto startet ihn wieder.
+
+# editor_prefs.rs
+# regia-source: f5ad175cc341ebd0
+ed-pref-graphics-backend-label = Grafik-Backend
 
 # editor_prefs.rs
 # regia-source: 95744080869eb909
@@ -21380,6 +26004,14 @@ ed-pref-inspector-show-advanced-description = Erweiterte Felder direkt in jeder 
 # editor_prefs.rs
 # regia-source: 2ee25c092bc5ca9a
 ed-pref-inspector-show-advanced-label = Erweiterte Felder immer anzeigen
+
+# editor_prefs.rs
+# regia-source: 4bd7aaea35c4d6eb
+ed-pref-keymap-letter-positions-description = Auf AZERTY, QWERTZ, Dvorak und anderen Layouts Buchstabenkürzel ohne Strg oder Cmd (W/A/S/D, Q/W/E/R) nach der Position der Taste abgleichen, sodass sie unter denselben Fingern liegen wie auf einer US-Tastatur. Menüs nennen die Taste, die das Layout aufdruckt. Kürzel mit Strg und Cmd folgen dem aufgedruckten Buchstaben.
+
+# editor_prefs.rs
+# regia-source: e32f530f9b7327fc
+ed-pref-keymap-letter-positions-label = Buchstabenkürzel nach Tastenposition abgleichen
 
 # editor_prefs.rs
 # regia-source: 365d9a2e54e923db
@@ -21470,6 +26102,14 @@ ed-pref-nav-rebuild-delay-ms-description = Wie lange das Level unbearbeitet blei
 ed-pref-nav-rebuild-delay-ms-label = Verzögerung der Navigationsneuerstellung (ms)
 
 # editor_prefs.rs
+# regia-source: 747fb9da88535d92
+ed-pref-play-clear-log-on-play-description = Die Zeilen des Ausgabeprotokolls leeren, wenn eine Spielsitzung startet, damit nur die Ausgabe der Sitzung erscheint.
+
+# editor_prefs.rs
+# regia-source: d5ae7848bb22d0fd
+ed-pref-play-clear-log-on-play-label = Ausgabeprotokoll beim Spielstart leeren
+
+# editor_prefs.rs
 # regia-source: 67849484a9b6e42e
 ed-pref-play-default-mode-description = Wie die Play-Schaltfläche das Spiel startet, bis eine Sitzung gestartet wurde (danach wiederholt sie den letzten Spielmodus): im Viewport, in einem separaten Fenster oder als Simulate.
 
@@ -21502,6 +26142,22 @@ ed-pref-play-resolution-width-description = Breite der benutzerdefinierten Spiel
 ed-pref-play-resolution-width-label = Benutzerdefinierte Spielbreite
 
 # editor_prefs.rs
+# regia-source: eb9fc0670c0fc8fd
+ed-pref-play-tab-on-play-description = Dock-Tab, der beim Start einer Spielsitzung nach vorn geholt wird (Keine lässt das Dock unverändert).
+
+# editor_prefs.rs
+# regia-source: 81939da33a9f0853
+ed-pref-play-tab-on-play-label = Tab bei Spielstart zeigen
+
+# editor_prefs.rs
+# regia-source: eddf69ed4d7645f4
+ed-pref-play-tab-on-stop-description = Dock-Tab, der am Ende einer Spielsitzung nach vorn geholt wird (Keine lässt das Dock unverändert).
+
+# editor_prefs.rs
+# regia-source: cf8578a91f217015
+ed-pref-play-tab-on-stop-label = Tab bei Spielende zeigen
+
+# editor_prefs.rs
 # regia-source: 1fe39a81fc2b58a1
 ed-pref-play-tint-description = Solange eine Spielsitzung läuft, den Spiel-Viewport umranden und die Spiel-Werkzeugleiste mit der Spielfarbe des Designs tönen (accents.play_mode; pro Netzwerkrolle bei Client-Welten), damit Änderungen im Spiel offensichtlich sind.
 
@@ -21518,12 +26174,36 @@ ed-pref-play-window-height-description = Höhe des separaten Spielfensters in ph
 ed-pref-play-window-height-label = Höhe des Spielfensters
 
 # editor_prefs.rs
+# regia-source: a787130b01dc72cf
+ed-pref-play-window-monitor-description = Monitor, auf dem das Spielfenster zentriert wird: -1 für den Monitor des Editorfensters, sonst die Monitornummer ab 0 (eine Nummer hinter dem letzten Monitor verwendet den des Editors).
+
+# editor_prefs.rs
+# regia-source: ba61665f6d352dcb
+ed-pref-play-window-monitor-label = Monitor des Spielfensters
+
+# editor_prefs.rs
+# regia-source: ffda44cfeb26c1e9
+ed-pref-play-window-on-top-description = Das Spielfenster über anderen Fenstern halten, den Editor eingeschlossen, solange es offen ist.
+
+# editor_prefs.rs
+# regia-source: cba514e65de87e2c
+ed-pref-play-window-on-top-label = Spielfenster immer im Vordergrund
+
+# editor_prefs.rs
 # regia-source: 6d215843c7fbe912
 ed-pref-play-window-placed-description = Das Spielfenster dort öffnen, wo das letzte war; aus überlässt die Platzierung dem Fenstersystem (Wayland tut das immer).
 
 # editor_prefs.rs
 # regia-source: 1de8461055a72bff
 ed-pref-play-window-placed-label = Position des Spielfensters merken
+
+# editor_prefs.rs
+# regia-source: aa2f40fc08f4984f
+ed-pref-play-window-placement-description = Wo das Spielfenster geöffnet wird: gemerkt (wo es zuletzt geschlossen wurde, zentriert wenn diese Stelle jetzt auf keinem Monitor liegt), zentriert auf dem gewählten Monitor, oder System (der Fenstermanager entscheidet).
+
+# editor_prefs.rs
+# regia-source: a37d3698dc34ce92
+ed-pref-play-window-placement-label = Platzierung des Spielfensters
 
 # editor_prefs.rs
 # regia-source: bc5b223d4d78065b
@@ -21742,6 +26422,22 @@ ed-pref-search-meaning-provider-description = Was Beschreibungen und Asset-Namen
 ed-pref-search-meaning-provider-label = Anbieter der Bedeutungssuche
 
 # editor_prefs.rs
+# regia-source: 56abe0ce9b86ab40
+ed-pref-seq-shot-thumb-size-description = Höhe und Auflösung der Shot-Vorschaubilder in der Schnittzeile der Sequenz-Zeitleiste (klein, mittel oder groß).
+
+# editor_prefs.rs
+# regia-source: dc2e60b94580e776
+ed-pref-seq-shot-thumb-size-label = Größe der Shot-Vorschaubilder
+
+# editor_prefs.rs
+# regia-source: e4657bfac41f100b
+ed-pref-seq-shot-thumbs-description = Gerenderte Kamera-Vorschaubilder auf Shot-Abschnitten der Sequenz-Zeitleiste anzeigen. Ausgeschaltet wird die Schnittzeile kompakter.
+
+# editor_prefs.rs
+# regia-source: 84703dd42f9217c2
+ed-pref-seq-shot-thumbs-label = Shot-Vorschaubilder
+
+# editor_prefs.rs
 # regia-source: 1ede1828cb9a16e9
 ed-pref-ui-dialog-button-order-description = Die Reihenfolge der Plattform verwenden oder die bestätigende Aktion vor oder nach den anderen Bestätigungsschaltflächen platzieren. Gilt für die nächste Editor-Bestätigung.
 
@@ -21764,6 +26460,14 @@ ed-pref-vcs-git-command-description = Das git-Programm, das das Fenster Versions
 # editor_prefs.rs
 # regia-source: 8a7284fea55a1ab7
 ed-pref-vcs-git-command-label = Git-Programm
+
+# editor_prefs.rs
+# regia-source: b5d7606ea97e044a
+ed-pref-vcs-level-entity-files-description = Standard-Speicherlayout für neue Levels: file (.level.ron), dir_readable (.level.d/ mit lesbaren <name>-<guid>.entity.ron-Dateien) oder dir_guid (.level.d/ mit reinen GUID-Dateinamen).
+
+# editor_prefs.rs
+# regia-source: fe47e45429438b49
+ed-pref-vcs-level-entity-files-label = Standard-Level-Speicherung
 
 # editor_prefs.rs
 # regia-source: 2271747715469f8f
@@ -21812,6 +26516,14 @@ ed-pref-viewport-grid-description = Ob das Viewport-Raster beim Start des Editor
 # editor_prefs.rs
 # regia-source: f6f1d2fce4cc2014
 ed-pref-viewport-grid-label = Raster anzeigen
+
+# editor_prefs.rs
+# regia-source: 7c69f79bbe341c5c
+ed-pref-viewport-matcap-description = Eingebaute Matcap-Voreinstellung, wenn ein Viewport-Panel in den Matcap-Modus wechselt (ADR-15975).
+
+# editor_prefs.rs
+# regia-source: d55cefe05220cf3a
+ed-pref-viewport-matcap-label = Matcap-Voreinstellung
 
 # editor_prefs.rs
 # regia-source: dddea0386221cb00
@@ -21982,6 +26694,10 @@ ed-prefs-panel-find-every-command-a-key = Jeden Befehl finden, den eine Tastenko
 ed-prefs-panel-fixed = { $n }: { $f } (fest)
 
 # prefs_panel.rs
+# regia-source: c9c19eb93f904ca3
+ed-prefs-panel-follows-system = folgt dem System
+
+# prefs_panel.rs
 # regia-source: 7ff07bc0796fd770
 ed-prefs-panel-gizmo-hover-color = Gizmo-Hover-Farbe
 
@@ -22098,6 +26814,10 @@ ed-prefs-panel-press-a-key = Taste drücken…
 ed-prefs-panel-press-a-key-escape-cancels = Taste drücken… (Escape bricht ab)
 
 # prefs_panel.rs
+# regia-source: 2e28e7f9e7c5f460
+ed-prefs-panel-press-a-mouse-button = Maustaste drücken (Esc entfernt)
+
+# prefs_panel.rs
 # regia-source: d5b6130b4937488c
 ed-prefs-panel-reload = Neu laden
 
@@ -22164,6 +26884,14 @@ ed-prefs-panel-selection-color = Auswahlfarbe
 # prefs_panel.rs
 # regia-source: fa06345e99dd625d
 ed-prefs-panel-set = Festlegen …
+
+# prefs_panel.rs
+# regia-source: c268ad69e9d479fc
+ed-prefs-panel-set-mouse = Maus festlegen…
+
+# prefs_panel.rs
+# regia-source: 2d9c395e889b7489
+ed-prefs-panel-set-mouse-tip = Führt den Befehl mit der mittleren, Zurück- oder Vorwärts-Maustaste aus, mit Strg, Alt oder Umschalt, wenn sie gehalten werden
 
 # prefs_panel.rs
 # regia-source: 599fd35fdac03f1e
@@ -22281,6 +27009,14 @@ ed-preview-sun-the-preview-is-turned-off = Die Vorschau ist ausgeschaltet (Anzei
 # regia-source: e7b2fe4392471935
 ed-preview-sun-the-viewport-shows-the-preview = Der Viewport zeigt die Vorschau-Sonne.
 
+# preview_worker.rs
+# regia-source: 2c8189544e3ea679
+ed-preview-worker-retry = Erneut versuchen
+
+# preview_worker.rs
+# regia-source: 28e63149c2864fe6
+ed-preview-worker-retry-hint = Die Vorschau erneut rendern
+
 # procgen/params_tab.rs
 # regia-source: f9aee319a006c9b4
 ed-procgen-add = Hinzufügen
@@ -22351,6 +27087,18 @@ ed-procgen-compile-error-s = { $len ->
         [one] { $len } Kompilierfehler
        *[other] { $len } Kompilierfehler
     }
+
+# procgen/panel.rs
+# regia-source: 2df7bbc8e2c1c918
+ed-procgen-connect-cycle = Diese Verbindung würde einen Zyklus schließen.
+
+# procgen/panel.rs
+# regia-source: c6c2af8fc50cccf4
+ed-procgen-connect-kind-mismatch = Der Ausgang liefert { $produced }, der Eingang akzeptiert aber { $accepted }.
+
+# procgen/panel.rs
+# regia-source: afd04c5d014cec07
+ed-procgen-connect-read-only = Eine Variante ist geöffnet: Der Eltern-Graph ist schreibgeschützt.
 
 # procgen/panel.rs
 # regia-source: 382a2aa3984474dd
@@ -22814,6 +27562,22 @@ ed-procgen-visualize-v = Visualisieren (V)
 # regia-source: 1d4e6c1c4f671f84
 ed-procgen-visualized-in-the-viewport-v = im Viewport visualisiert (V)
 
+# profiler_advise_list.rs
+# regia-source: ecef0ad6887c6eb2
+ed-profiler-advise-list-heading = Was zuerst ändern
+
+# profiler_advise_list.rs
+# regia-source: f901a5feb282df15
+ed-profiler-advise-list-none = Keine Ursache passt zu diesem Fenster.
+
+# profiler_captures.rs
+# regia-source: 4c2e5df73ff92d76
+ed-profiler-captures-menu = Aufnahmen
+
+# profiler_captures.rs
+# regia-source: 0381af116df0cc7e
+ed-profiler-captures-stopped = Gestoppt bei { $path }
+
 # profiler_csv.rs
 # regia-source: 14399fd4aef5e605
 ed-profiler-csv-estimate = { $rows } Zeilen, etwa { $kib } KiB. Diese Datei exportieren?
@@ -23156,6 +27920,10 @@ ed-profiler-panel-spans = Spans ({ $len })
 ed-profiler-panel-tick-ms-slowest-ms = Tick { $tick }: { $total_ms } ms, langsamster { $n } { $n2 } ms
 
 # profiler_panel.rs
+# regia-source: 7a3356d3f848ef28
+ed-profiler-panel-timeline-canvas = Zeitleiste, { $frames } Frames
+
+# profiler_panel.rs
 # regia-source: 3db82cdb49194851
 ed-profiler-panel-to-ms = { $what }
     { $frame_of }{ $thread } · { $duration } · { $n } bis { $n2 } ms
@@ -23172,17 +27940,333 @@ ed-profiler-panel-unfreeze = Auftauen
 # regia-source: ab0d0301718c6c27
 ed-profiler-panel-ws-127-0-0-1 = ws://127.0.0.1:<port>
 
+# profiler_task_graph_ui.rs
+# regia-source: 6bbd34d5cd1d84fc
+ed-profiler-task-graph-ui-canvas = Aufgabengraph, { $links } Verknüpfungen
+
+# profiler_task_graph_ui.rs
+# regia-source: 206fa6f1a96a971b
+ed-profiler-task-graph-ui-core = Kern { $core }
+
+# profiler_task_graph_ui.rs
+# regia-source: a941b421845274cd
+ed-profiler-task-graph-ui-cores = Zeitplan pro Kern
+
+# profiler_task_graph_ui.rs
+# regia-source: afb33459c57a099b
+ed-profiler-task-graph-ui-critical-mark = , kritischer Pfad
+
+# profiler_task_graph_ui.rs
+# regia-source: 879cdea0ae01e80f
+ed-profiler-task-graph-ui-critical-only = Nur kritischer Pfad
+
+# profiler_task_graph_ui.rs
+# regia-source: c7ca6dddc41bd2be
+ed-profiler-task-graph-ui-cycle = Ein Wartezyklus hat keinen kritischen Pfad
+
+# profiler_task_graph_ui.rs
+# regia-source: 4e585eeea351a038
+ed-profiler-task-graph-ui-kind-contains = enthält
+
+# profiler_task_graph_ui.rs
+# regia-source: 0fd344e9c7aeec39
+ed-profiler-task-graph-ui-kind-follows = folgt
+
+# profiler_task_graph_ui.rs
+# regia-source: be36214d07d40489
+ed-profiler-task-graph-ui-kind-waits = wartet
+
+# profiler_task_graph_ui.rs
+# regia-source: 11ab2e268fc53d04
+ed-profiler-task-graph-ui-link = { $kind } { $from } nach { $to }{ $mark }
+
+# profiler_task_graph_ui.rs
+# regia-source: d39d19d4ec73cb5e
+ed-profiler-task-graph-ui-no-schedule = Kein Kernplan für diesen Frame
+
+# profiler_task_graph_ui.rs
+# regia-source: c8d65d1aed98acc2
+ed-profiler-task-graph-ui-none = Keine Aufgabenverknüpfungen in diesem Frame
+
+# profiler_task_graph_ui.rs
+# regia-source: c0ef2595a10a1ccd
+ed-profiler-task-graph-ui-show-contains = Enthält anzeigen
+
+# profiler_task_graph_ui.rs
+# regia-source: 54553e282f1a4ae6
+ed-profiler-task-graph-ui-show-follows = Folgt anzeigen
+
+# profiler_task_graph_ui.rs
+# regia-source: 19affb9c295942a2
+ed-profiler-task-graph-ui-show-waits = Wartet anzeigen
+
+# profiler_task_graph_ui.rs
+# regia-source: 52c6038b451d5723
+ed-profiler-task-graph-ui-summary = Aufgabenverknüpfungen, Frame { $frame }, { $links } Verknüpfungen
+
+# profiler_task_graph_ui.rs
+# regia-source: e6f3339c92bd1a37
+ed-profiler-task-graph-ui-switch = Kontextwechsel auf Kern { $core }, Thread { $from } nach Thread { $to }
+
+# profiler_task_graph_ui.rs
+# regia-source: 196e9f20c4824eba
+ed-profiler-task-graph-ui-truncated = Der Frame wurde an der Knotengrenze abgeschnitten
+
+# profiler_timeline_ui.rs
+# regia-source: d5c4029edd531d29
+ed-profiler-timeline-ui-bookmark = Lesezeichen { $label }
+
+# profiler_timeline_ui.rs
+# regia-source: 11999069b987ec9d
+ed-profiler-timeline-ui-busy = Bereichstabelle wird aktualisiert
+
+# profiler_timeline_ui.rs
+# regia-source: 783de51197bd2732
+ed-profiler-timeline-ui-callee-path = Pfad der Aufgerufenen
+
+# profiler_timeline_ui.rs
+# regia-source: 033fcb68d939549d
+ed-profiler-timeline-ui-callee-row = { $pad }Aufgerufener { $name }, Anzahl { $count }, inklusiv { $ms } ms
+
+# profiler_timeline_ui.rs
+# regia-source: c8ed1555ec1bb74d
+ed-profiler-timeline-ui-caller-path = Aufruferpfad
+
+# profiler_timeline_ui.rs
+# regia-source: af37db002a3be368
+ed-profiler-timeline-ui-caller-row = { $pad }Aufrufer { $name }, Anzahl { $count }, inklusiv { $ms } ms
+
+# profiler_timeline_ui.rs
+# regia-source: 8d5e72ba2915fbd8
+ed-profiler-timeline-ui-clipped = Der Bereich wurde auf den behaltenen Verlauf beschnitten
+
+# profiler_timeline_ui.rs
+# regia-source: 71a5c9f4b68ef4d4
+ed-profiler-timeline-ui-col-count = Anzahl
+
+# profiler_timeline_ui.rs
+# regia-source: d8987bd299637b5b
+ed-profiler-timeline-ui-col-exclusive = Exklusiv
+
+# profiler_timeline_ui.rs
+# regia-source: 800ab4b4cffeef31
+ed-profiler-timeline-ui-col-inclusive = Inklusiv
+
+# profiler_timeline_ui.rs
+# regia-source: 1e187119b5262c59
+ed-profiler-timeline-ui-col-max = Max
+
+# profiler_timeline_ui.rs
+# regia-source: 6d8207aee4786374
+ed-profiler-timeline-ui-col-mean = Mittel
+
+# profiler_timeline_ui.rs
+# regia-source: ac94bb71f7737997
+ed-profiler-timeline-ui-col-median = Median
+
+# profiler_timeline_ui.rs
+# regia-source: 1dfd6319b50f4cd7
+ed-profiler-timeline-ui-col-min = Min
+
+# profiler_timeline_ui.rs
+# regia-source: ef49aec68fd1dc66
+ed-profiler-timeline-ui-col-name = Name
+
+# profiler_timeline_ui.rs
+# regia-source: 2477bc971415f258
+ed-profiler-timeline-ui-empty = Keine Spans im Bereich
+
+# profiler_timeline_ui.rs
+# regia-source: 4b16fbec9a6c8d68
+ed-profiler-timeline-ui-filter = Zeilen filtern
+
+# profiler_timeline_ui.rs
+# regia-source: 50621565b40b124d
+ed-profiler-timeline-ui-frame-hover = Frame { $frame }, { $ms } ms
+
+# profiler_timeline_ui.rs
+# regia-source: 778f3f3f6895dc49
+ed-profiler-timeline-ui-grouped-row = { $group }, { $name }, Anzahl { $count }
+
+# profiler_timeline_ui.rs
+# regia-source: f2656d37575dce25
+ed-profiler-timeline-ui-match-count = { $k } von { $n }
+
+# profiler_timeline_ui.rs
+# regia-source: 25d888c73972f36b
+ed-profiler-timeline-ui-max-ms = Maximum ms
+
+# profiler_timeline_ui.rs
+# regia-source: 27e217ff1b4993e1
+ed-profiler-timeline-ui-min-ms = Minimum ms
+
+# profiler_timeline_ui.rs
+# regia-source: cd61a2959d227dab
+ed-profiler-timeline-ui-none = Kein Span ausgewählt
+
+# profiler_timeline_ui.rs
+# regia-source: 0ae62377e06bf91c
+ed-profiler-timeline-ui-row = { $name }, Anzahl { $count }
+
+# profiler_timeline_ui.rs
+# regia-source: 6eb324b4f736db31
+ed-profiler-timeline-ui-screenshot = Bildschirmfoto { $label }
+
+# profiler_timeline_ui.rs
+# regia-source: eaf9dc1cbab7929f
+ed-profiler-timeline-ui-search-hint = Spans suchen
+
+# profiler_timeline_ui.rs
+# regia-source: a3e59d0aaef28eb7
+ed-profiler-timeline-ui-selected = Ausgewählt { $name }, { $ms } ms
+
+# profiler_timeline_ui.rs
+# regia-source: c5cb64a395d6688a
+ed-profiler-timeline-ui-strip = Frame-Streifen, { $frames } Frames
+
+# profiler_timeline_ui.rs
+# regia-source: 9843eeda70cff191
+ed-profiler-timeline-ui-thread = Thread
+
+# project.rs
+# regia-source: c16e00a7a8b2fde2
+ed-project-back = Zurück
+
+# project.rs
+# regia-source: 716a6024e3fe999c
+ed-project-dimension = Anzeigen
+
+# project.rs
+# regia-source: 463ae9377d454723
+ed-project-doctor-missing = Einrichtung nötig
+
+# project.rs
+# regia-source: 8935baf305f374b4
+ed-project-doctor-ok = bereit
+
+# project.rs
+# regia-source: 878eb0536a44064f
+ed-project-doctor-unchecked = nicht geprüft
+
+# project.rs
+# regia-source: 28235c3f4dd70e95
+ed-project-gameplay = Gameplay
+
+# project.rs
+# regia-source: da0bc0544b5e7349
+ed-project-gameplay-help = Wie die Spielregeln geschrieben werden. Bei Vorlagen, die nur Rust anbieten, ist Visuell ausgegraut.
+
+# project.rs
+# regia-source: ea8ce02b70d73b07
+ed-project-gameplay-rust = Rust
+
+# project.rs
+# regia-source: 993760018f2ee479
+ed-project-gameplay-visual = Visuell (Logikgraphen)
+
+# project.rs
+# regia-source: 31f1afc1bfe1cb3a
+ed-project-learn-more = Mehr erfahren
+
+# project.rs
+# regia-source: 37a9e8aec5713460
+ed-project-more = Mehr
+
+# project.rs
+# regia-source: 0fbf6dc6a1966408
+ed-project-next = Weiter
+
+# project.rs
+# regia-source: a5dc0d98738c1fcc
+ed-project-no-templates = Noch keine Vorlagen dieser Art. Aktivieren Sie Mehr oder wechseln Sie zwischen 2D und 3D.
+
+# project.rs
+# regia-source: 106d9ee56c2f58e0
+ed-project-platforms = Zielplattformen
+
+# project.rs
+# regia-source: 56d1b4975782e76f
+ed-project-platforms-help = Die Plattformen, für die das Projekt gebaut wird. `regia doctor --platform <name>` prüft die Werkzeuge einer Plattform.
+
+# project.rs
+# regia-source: 53b50bb4653b0557
+ed-project-seat = Agentenplatz
+
+# project.rs
+# regia-source: c95534540371530e
+ed-project-seat-assist = Assistieren
+
+# project.rs
+# regia-source: 1aa9d22fa6623457
+ed-project-seat-drive = Steuern
+
+# project.rs
+# regia-source: cb24d4938a160ceb
+ed-project-seat-help = Wie weit ein Assistent handeln darf: Steuern bearbeitet direkt, Assistieren schlägt Änderungen zur Prüfung vor, Aus hat keinen Assistenten.
+
+# project.rs
+# regia-source: 302cbb19bf9a174a
+ed-project-seat-off = Aus
+
+# project_settings.rs
+# regia-source: 95416925fd51a346
+ed-project-settings-agent = Agent
+
+# project_settings.rs
+# regia-source: ab6352ee3621af4d
+ed-project-settings-seat-help = Steuern wendet Änderungen an. Assistieren schlägt Änderungen zur Prüfung vor. Aus blendet die Assistentenwerkzeuge aus.
+
+# project.rs
+# regia-source: 5c5a204c61fb9569
+ed-project-starter = Startinhalte
+
+# project.rs
+# regia-source: 7ddadaa623cae579
+ed-project-starter-help = Hinterlegt das Startpaket der Vorlage (Materialien, Meshes, Sounds) zur Verwendung im Projekt.
+
+# project.rs
+# regia-source: ef74b44427bc471d
+ed-project-step-options = 2 von 3: Optionen
+
+# project.rs
+# regia-source: 986f2c6a9f16145e
+ed-project-step-place = 3 von 3: Name und Ordner
+
+# project.rs
+# regia-source: 1e883fcb36c40980
+ed-project-step-template = 1 von 3: Vorlage
+
+# project.rs
+# regia-source: 718ab6dc88c3fa28
+ed-project-unknown-template = unbekannte Vorlage `{ $id }`
+
 # project.rs
 # regia-source: 679697aa6fad7dd1
 ed-project-browse = Durchsuchen …
+
+# project.rs
+# regia-source: 2ceb11be2290bb1b
+ed-project-cancel = Abbrechen
 
 # project.rs
 # regia-source: fb43be2359ccab14
 ed-project-create-project = Projekt erstellen
 
 # project.rs
+# regia-source: 0379fc73608ab971
+ed-project-done = Fertig
+
+# project.rs
 # regia-source: 9434ea90b6fee97d
 ed-project-folder = Ordner
+
+# project.rs
+# regia-source: 3ff7011622375ee2
+ed-project-folder-missing = Der Ordner { $path } existiert nicht.
+
+# project.rs
+# regia-source: bbf9253449cc0cb5
+ed-project-folder-taken = { $path } existiert bereits und ist nicht leer.
 
 # project_health.rs
 # regia-source: 9384327e92d28d07
@@ -23274,20 +28358,28 @@ ed-project-icon-no-icon-packages-use-the = kein Symbol ({ $ICON_REL }); Pakete v
 ed-project-icon-replace-the-project-icon = Projektsymbol ersetzen?
 
 # project.rs
+# regia-source: 3914cb410fca44d4
+ed-project-import = Importieren
+
+# project.rs
 # regia-source: ef49aec68fd1dc66
 ed-project-name = Name
+
+# project.rs
+# regia-source: c8dbc107e169de8d
+ed-project-name-invalid = Verwenden Sie Buchstaben, Ziffern, Leerzeichen, Bindestriche oder Unterstriche, beginnend mit einem Buchstaben.
+
+# project.rs
+# regia-source: 08d66fafa85262c2
+ed-project-name-required = Geben Sie dem Projekt einen Namen.
 
 # project.rs
 # regia-source: f28d171a302d2b60
 ed-project-new-project = Neues Projekt
 
 # project.rs
-# regia-source: 610688b1deff6c31
-ed-project-open-a-project-or-create = Öffnen Sie ein Projekt oder erstellen Sie eines aus einer Vorlage.
-
-# project.rs
-# regia-source: e7effef77515ca89
-ed-project-open-folder = Ordner öffnen …
+# regia-source: b4681bb94dbdfe80
+ed-project-not-a-project = { $path } enthält kein Projekt. Mit „Ordner durchsuchen“ finden Sie die Projekte darin.
 
 # project.rs
 # regia-source: ea33ed2fa2f963a2
@@ -23300,6 +28392,34 @@ ed-project-project-name = Projektname
 # project.rs
 # regia-source: 199f5853f4e718f7
 ed-project-projects = Projekte
+
+# project.rs
+# regia-source: abab0db9e9d6d3cb
+ed-project-revision-control-hover = Ein Git-Repository mit Ignorierregeln für Build-Ausgaben und den benutzerspezifischen Editor-Zustand anlegen, Binär-Assets mit Git LFS (sperrbar) speichern und das neue Projekt committen
+
+# project.rs
+# regia-source: f2b475b952779c4e
+ed-project-revision-control-was-not-set-up = Versionsverwaltung wurde nicht eingerichtet: { $reason }
+
+# project.rs
+# regia-source: e211c1305d7a6a07
+ed-project-scan-added = Projekte aus { $path } hinzugefügt: { $count }.
+
+# project.rs
+# regia-source: 99db251c5f6b7dfc
+ed-project-scan-folder = Ordner durchsuchen
+
+# project.rs
+# regia-source: 7f82553b39970256
+ed-project-scan-found-none = Keine neuen Projekte in { $path }.
+
+# project.rs
+# regia-source: bf9d6cdd02d3509f
+ed-project-set-up-revision-control = Versionsverwaltung einrichten (Git)
+
+# project.rs
+# regia-source: 9d8b8aa2b404c2c8
+ed-project-settings = Einstellungen
 
 # project_settings.rs
 # regia-source: 54920154dc176ba4
@@ -23363,6 +28483,170 @@ ed-project-settings-delivery = Auslieferung:
 # project_settings.rs
 # regia-source: 4ff7c1b6ed26a795
 ed-project-settings-every-target = jedes Ziel
+
+# project_upgrade.rs
+# regia-source: 5e8250fb85d64c23
+ed-project-upgrade-close = Schließen
+
+# project_upgrade.rs
+# regia-source: 9e3a477a08997772
+ed-project-upgrade-done = Projekt aktualisiert
+
+# project_upgrade.rs
+# regia-source: a9f629cd2ce4a33e
+ed-project-upgrade-done-backup = Sicherung: { $path }
+
+# project_upgrade.rs
+# regia-source: 32e09711f041c719
+ed-project-upgrade-done-engine = Die Engine-Abhängigkeiten sind jetzt { $to }. Der nächste Build lädt sie herunter.
+
+# project_upgrade.rs
+# regia-source: 65f69daff00d40fc
+ed-project-upgrade-done-no-backup = Es wurde kein Sicherungsarchiv erstellt. Neben migrierten Dateien liegt eine .bak-Kopie.
+
+# project_upgrade.rs
+# regia-source: f1dc1f89673087de
+ed-project-upgrade-done-notes = Versionshinweise zum Lesen, im Repository der Engine:
+
+# project_upgrade.rs
+# regia-source: 4fb14e4b6170cefa
+ed-project-upgrade-engine = Die Engine-Abhängigkeiten wechseln von { $from } zu { $to }.
+
+# project_upgrade.rs
+# regia-source: 52324937ba9344f4
+ed-project-upgrade-files = Projektdateien, die sich ändern:
+
+# project2d_panel.rs
+# regia-source: b8f855b49234b81b
+ed-project2d-panel-apply = Anwenden
+
+# project2d_panel.rs
+# regia-source: 40e0939b73c66cf0
+ed-project2d-panel-audio-range = Audioreichweite
+
+# project2d_panel.rs
+# regia-source: 45854008d5486989
+ed-project2d-panel-clear-color = Löschfarbe
+
+# project2d_panel.rs
+# regia-source: 3a004f2b0edb88f6
+ed-project2d-panel-derived = Abgeleitet
+
+# project2d_panel.rs
+# regia-source: 7c95876637f6a9d7
+ed-project2d-panel-filter = Filter
+
+# project2d_panel.rs
+# regia-source: d9c5b4cf55ada1de
+ed-project2d-panel-fractional = Gebrochen
+
+# project2d_panel.rs
+# regia-source: 50696e3742f689e5
+ed-project2d-panel-gravity = Schwerkraft
+
+# project2d_panel.rs
+# regia-source: 25e1a07e454c2c11
+ed-project2d-panel-grid = Raster
+
+# project2d_panel.rs
+# regia-source: 61d49062aaedbf65
+ed-project2d-panel-integer = Ganzzahlig
+
+# project2d_panel.rs
+# regia-source: d28f5b072b82ce87
+ed-project2d-panel-light-bands = Lichtstufen
+
+# project2d_panel.rs
+# regia-source: f9cc20ea727ce1b5
+ed-project2d-panel-lighting = 2D-Beleuchtung
+
+# project2d_panel.rs
+# regia-source: e7a532063ef7b740
+ed-project2d-panel-linear = Linear
+
+# project2d_panel.rs
+# regia-source: 73545ba503411c81
+ed-project2d-panel-make-2d = Zu einem 2D-Projekt machen
+
+# project2d_panel.rs
+# regia-source: 388fae7a824c60b9
+ed-project2d-panel-nearest = Nächster Nachbar
+
+# project2d_panel.rs
+# regia-source: 3b2b07a9ca968105
+ed-project2d-panel-not-2d = Dieses Projekt hat keine [game2d]-Tabelle und läuft daher als 3D-Projekt.
+
+# project2d_panel.rs
+# regia-source: 302cbb19bf9a174a
+ed-project2d-panel-off = Aus
+
+# project2d_panel.rs
+# regia-source: 091d5807b5b33550
+ed-project2d-panel-on = Ein
+
+# project2d_panel.rs
+# regia-source: 8a7f86f6501cc17a
+ed-project2d-panel-pixel-art = Pixel-Art
+
+# project2d_panel.rs
+# regia-source: 2ed972812665033b
+ed-project2d-panel-pixel-perfect = Pixelgenau
+
+# project2d_panel.rs
+# regia-source: 9045af778221826b
+ed-project2d-panel-pixels-per-unit = Pixel pro Einheit
+
+# project2d_panel.rs
+# regia-source: 32c0784c812f1adf
+ed-project2d-panel-remove = [game2d]-Tabelle entfernen
+
+# project2d_panel.rs
+# regia-source: d89a2e529b31ef43
+ed-project2d-panel-revert = Zurücksetzen
+
+# project2d_panel.rs
+# regia-source: e15c9db5676217e5
+ed-project2d-panel-saved = In Regia.toml gespeichert.
+
+# project2d_panel.rs
+# regia-source: 5e4fb7a086d96aec
+ed-project2d-panel-scale-mode = Skalierungsmodus
+
+# project2d_panel.rs
+# regia-source: 9844a719fa9b1a83
+ed-project2d-panel-set = Setzen
+
+# project2d_panel.rs
+# regia-source: 624e31cd4f1b89d4
+ed-project2d-panel-smooth-scroll = Weiches Scrollen
+
+# project2d_panel.rs
+# regia-source: 4c08eb2899f68407
+ed-project2d-panel-snap-sprites = Sprites einrasten
+
+# project2d_panel.rs
+# regia-source: e6294705b8c0f727
+ed-project2d-panel-sort-layers = Sortierebenen (hinten nach vorn)
+
+# project2d_panel.rs
+# regia-source: c8b22143ac361303
+ed-project2d-panel-ui-resolution = UI-Auflösung
+
+# project2d_panel.rs
+# regia-source: c9ac73a6c2a3d2bc
+ed-project2d-panel-virtual = Virtuell
+
+# project2d_panel.rs
+# regia-source: 2d6a31ee18313e2e
+ed-project2d-panel-virtual-resolution = Virtuelle Auflösung
+
+# project2d_panel.rs
+# regia-source: 5c49cfa8045bc89d
+ed-project2d-panel-window = Fenster
+
+# project_settings_ext.rs
+# regia-source: 345a084ba8e43e2a
+ed-project-settings-ext-2d-game2d = 2D (game2d)
 
 # project_settings_ext.rs
 # regia-source: 6568640b035a56df
@@ -23617,6 +28901,10 @@ ed-project-settings-remove-rule = Regel entfernen
 ed-project-settings-save = Speichern
 
 # project_settings.rs
+# regia-source: c69d6f70eb06a21d
+ed-project-settings-save-project-as = Projekt speichern unter …
+
+# project_settings.rs
 # regia-source: 116fac6708f87d36
 ed-project-settings-target = Ziel:
 
@@ -23637,8 +28925,20 @@ ed-project-settings-will-not-save = wird nicht gespeichert: { $code }: { $messag
 ed-project-settings-xr = XR
 
 # project.rs
-# regia-source: e47baf2fd16b9d2b
-ed-project-template = Vorlage
+# regia-source: 47026117117c8aa0
+ed-project-template-blank = Ein leeres Level und das Spiel-Crate, sonst nichts.
+
+# project.rs
+# regia-source: 1e62238d85d1737a
+ed-project-template-first-person = Ein Level aus den Augen der Spielfigur erkunden.
+
+# project.rs
+# regia-source: 63d588c767dee99a
+ed-project-template-third-person = Eine Figur mit einer Kamera, die ihr folgt.
+
+# project.rs
+# regia-source: 407bb6bea72144a3
+ed-project-template-top-down = Eine Sicht von oben für Taktik und Arenen.
 
 # project_upgrade.rs
 # regia-source: b869ba22f7523fb9
@@ -23865,12 +29165,56 @@ ed-recent-meta-add-a-tag = Tag hinzufügen
 ed-recent-meta-add-tag = Tag hinzufügen
 
 # recent_meta.rs
+# regia-source: 4819cb5e903c9996
+ed-recent-meta-all-missing-notice = Keines der zuletzt verwendeten Projekte existiert mehr.
+
+# recent_meta.rs
+# regia-source: 2ceb11be2290bb1b
+ed-recent-meta-cancel-rename = Abbrechen
+
+# recent_meta.rs
+# regia-source: fac15b89e0668996
+ed-recent-meta-duplicate = Duplizieren
+
+# recent_meta.rs
+# regia-source: 8f2a1f9bf4a2bd3b
+ed-recent-meta-duplicated = Kopiert nach { $path }
+
+# recent_meta.rs
+# regia-source: 3914cb410fca44d4
+ed-recent-meta-empty-import = Importieren
+
+# recent_meta.rs
+# regia-source: f28d171a302d2b60
+ed-recent-meta-empty-new-project = Neues Projekt
+
+# recent_meta.rs
+# regia-source: 01cea3a7198c7aed
+ed-recent-meta-engine-version = Engine { $version }
+
+# recent_meta.rs
 # regia-source: 7dcf7ad36fc549e8
 ed-recent-meta-filter-by-tag = Nach Tag { $tag } filtern
 
 # recent_meta.rs
+# regia-source: 7ef8856731209a97
+ed-recent-meta-folder-gone = Der Ordner dieses Projekts fehlt. Entfernen Sie es aus der Liste, oder stellen Sie den Ordner wieder her.
+
+# recent_meta.rs
+# regia-source: d94fbc69d0029aa4
+ed-recent-meta-last-opened = Zuletzt geöffnet { $date }
+
+# recent_meta.rs
+# regia-source: 98ce297c72f5b04b
+ed-recent-meta-manage-tags = Tags verwalten
+
+# recent_meta.rs
 # regia-source: b52f6b2e5a4bc127
 ed-recent-meta-missing = Fehlt
+
+# recent_meta.rs
+# regia-source: f85c7eae7194cbce
+ed-recent-meta-new-name-for = Neuer Name für { $name }
 
 # recent_meta.rs
 # regia-source: 81ccbd7e2899a62b
@@ -23885,6 +29229,10 @@ ed-recent-meta-no-project-matches = Kein Projekt gefunden.
 ed-recent-meta-no-recent-projects = Keine zuletzt verwendeten Projekte.
 
 # recent_meta.rs
+# regia-source: 1f7698c061c208c9
+ed-recent-meta-open = Öffnen
+
+# recent_meta.rs
 # regia-source: 8db89619f41917b4
 ed-recent-meta-pin = Anheften
 
@@ -23893,8 +29241,8 @@ ed-recent-meta-pin = Anheften
 ed-recent-meta-pin-spoken = { $name } oben anheften
 
 # recent_meta.rs
-# regia-source: bce70cbdb856635e
-ed-recent-meta-recent = Zuletzt verwendet
+# regia-source: 446c46bc623ccce1
+ed-recent-meta-project-name-hint = Projektname
 
 # recent_meta.rs
 # regia-source: e54d5a33026ab30d
@@ -23917,6 +29265,18 @@ ed-recent-meta-remove-missing-projects-spoken = Alle fehlenden Projekte aus der 
 ed-recent-meta-remove-tag-from = Tag { $tag } von { $name } entfernen
 
 # recent_meta.rs
+# regia-source: 60320a18282b2b33
+ed-recent-meta-rename = Umbenennen
+
+# recent_meta.rs
+# regia-source: 9fbbc819fe7e66aa
+ed-recent-meta-run = Starten
+
+# recent_meta.rs
+# regia-source: a2d9a2a247421c1b
+ed-recent-meta-save-name = Namen speichern
+
+# recent_meta.rs
 # regia-source: c1f0b4a3410b60c1
 ed-recent-meta-search-projects-or-tag-name = Projekte suchen oder tag:Name
 
@@ -23931,6 +29291,26 @@ ed-recent-meta-show-in-file-manager = Im Dateimanager anzeigen
 # recent_meta.rs
 # regia-source: a8f028ae87a18769
 ed-recent-meta-show-in-file-manager-2 = { $name } im Dateimanager anzeigen
+
+# recent_meta.rs
+# regia-source: 6b516791ce138962
+ed-recent-meta-some-missing-notice = { $missing } von { $total } zuletzt verwendeten Projekten existieren nicht mehr.
+
+# recent_meta.rs
+# regia-source: 1b73d93966e88d86
+ed-recent-meta-sort-last-opened = Zuletzt geöffnet
+
+# recent_meta.rs
+# regia-source: ef49aec68fd1dc66
+ed-recent-meta-sort-name = Name
+
+# recent_meta.rs
+# regia-source: 2e532e19ed477a56
+ed-recent-meta-sort-path = Pfad
+
+# recent_meta.rs
+# regia-source: 8cc1310e9f4280a9
+ed-recent-meta-sort-projects = Projekte sortieren
 
 # recent_meta.rs
 # regia-source: 03aa3cfb08dff960
@@ -24163,6 +29543,14 @@ ed-render-debug-panel-pass-timings = Pass-Zeiten
 # render_debug_panel.rs
 # regia-source: 08b221a48ba0c924
 ed-render-debug-panel-rendering-debug = Rendering-Debug
+
+# render_debug_panel.rs
+# regia-source: 13585ea2c430e506
+ed-render-debug-panel-scatter-lod = Streu-LOD
+
+# render_debug_panel.rs
+# regia-source: 5a79a6aec4504239
+ed-render-debug-panel-scatter-lod-legend = Netz-LOD 0 grün, LOD 1 gelb, LOD 2 orange, LOD 3+ rot, Überblendung magenta, Impostor cyan
 
 # render_debug_panel.rs
 # regia-source: 3e62e489f85c3f6b
@@ -25197,6 +30585,10 @@ ed-seq-timeline-delete-marker = Marker löschen
 ed-seq-timeline-drop = Verwerfen
 
 # seq_timeline.rs
+# regia-source: 0bec2319aa9da8bb
+ed-seq-timeline-effect-capped = Begrenzt
+
+# seq_timeline.rs
 # regia-source: 664f50323f1a3759
 ed-seq-timeline-end = Abschnittsende
 
@@ -25211,6 +30603,98 @@ ed-seq-timeline-enter-selects-left-right-one = Enter wählt aus · Left / Right:
 # seq_timeline.rs
 # regia-source: 8b409dc1f261b173
 ed-seq-timeline-export-csv = CSV exportieren
+
+# seq_timeline/filter.rs
+# regia-source: b4f1dffbb6be6302
+ed-seq-timeline-filter-clear = Leeren
+
+# seq_timeline/filter.rs
+# regia-source: 8bedfefde9ab07bd
+ed-seq-timeline-filter-keyed = Mit Keys
+
+# seq_timeline/filter.rs
+# regia-source: c2bb9d4dc73ccdde
+ed-seq-timeline-filter-keyed-help = Zeigt nur Spuren mit mindestens einem Key oder Abschnitt
+
+# seq_timeline/filter.rs
+# regia-source: 08e6bd98452e6bb9
+ed-seq-timeline-filter-kind-audio = Audio
+
+# seq_timeline/filter.rs
+# regia-source: f7bdd5a7c820889d
+ed-seq-timeline-filter-kind-bool = Bool
+
+# seq_timeline/filter.rs
+# regia-source: 3e092e9d1ee2c5bb
+ed-seq-timeline-filter-kind-clip = Clip
+
+# seq_timeline/filter.rs
+# regia-source: 779d92f40b8f4474
+ed-seq-timeline-filter-kind-effect = Effekt
+
+# seq_timeline/filter.rs
+# regia-source: d0ea7366ebc403ff
+ed-seq-timeline-filter-kind-event = Ereignis
+
+# seq_timeline/filter.rs
+# regia-source: 19b53a85180aefd3
+ed-seq-timeline-filter-kind-fade = Überblendung
+
+# seq_timeline/filter.rs
+# regia-source: b64f4a0accc8a8c5
+ed-seq-timeline-filter-kind-float = Float
+
+# seq_timeline/filter.rs
+# regia-source: 199372d7b39c518d
+ed-seq-timeline-filter-kind-spatial-audio = Räumliches Audio
+
+# seq_timeline/filter.rs
+# regia-source: fa28654ca3e9cf95
+ed-seq-timeline-filter-kind-sub = Untersequenz
+
+# seq_timeline/filter.rs
+# regia-source: c1fff4f356dfb2fb
+ed-seq-timeline-filter-kind-transform = Transformation
+
+# seq_timeline/filter.rs
+# regia-source: e4b8150818d964a2
+ed-seq-timeline-filter-kind-vec3 = Vec3
+
+# seq_timeline/filter.rs
+# regia-source: 85186a61e0d55bac
+ed-seq-timeline-filter-kind-video = Video
+
+# seq_timeline/filter.rs
+# regia-source: 759e157d060bc0f5
+ed-seq-timeline-filter-kinds = Arten (keine an: jede Art)
+
+# seq_timeline/filter.rs
+# regia-source: d44e3ad56934ec15
+ed-seq-timeline-filter-options = Filteroptionen
+
+# seq_timeline/filter.rs
+# regia-source: 16bbd4dbafc85e0d
+ed-seq-timeline-filter-options-active = Filteroptionen ({ $shown } von { $total } Spuren sichtbar)
+
+# seq_timeline/filter.rs
+# regia-source: 547f3b0e9e8bda2d
+ed-seq-timeline-filter-search = Spuren filtern
+
+# seq_timeline/filter.rs
+# regia-source: f61bdb011738dad3
+ed-seq-timeline-filter-search-help = Zeigt die Spuren, deren Name oder Bindung diesen Text enthält
+
+# seq_timeline/filter.rs
+# regia-source: 00a84204340a1db4
+ed-seq-timeline-filter-selected = Ausgewählt
+
+# seq_timeline/filter.rs
+# regia-source: 7d616e734e6d7478
+ed-seq-timeline-filter-selected-help = Zeigt nur Spuren, die an die ausgewählten Entitäten gebunden sind oder ausgewählte Keys enthalten
+
+# seq_timeline/filter.rs
+# regia-source: 3f12fd98d68ea607
+ed-seq-timeline-filter-shown = { $shown } von { $total } Spuren
 
 # seq_timeline.rs
 # regia-source: 4fd78d90908a11f0
@@ -25255,6 +30739,10 @@ ed-seq-timeline-j-play-in-reverse = J: rückwärts abspielen
 # seq_timeline.rs
 # regia-source: 62c8865c5019adc5
 ed-seq-timeline-key = Key-Zeit
+
+# seq_timeline.rs
+# regia-source: 1a56eca79ad8657d
+ed-seq-timeline-key-row = { $track } Timeline-Key { $index } bei { $time } s
 
 # seq_timeline.rs
 # regia-source: 41ed743c6284d16f
@@ -25303,6 +30791,78 @@ ed-seq-timeline-out = Aus
 # regia-source: d374c80e17e18808
 ed-seq-timeline-paste = Einfügen
 
+# seq_timeline/path_lane.rs
+# regia-source: 2b671b6be1cdf4a2
+ed-seq-timeline-path-binding-hint = Bindung
+
+# seq_timeline/path_lane.rs
+# regia-source: 3e092e9d1ee2c5bb
+ed-seq-timeline-path-clip-name = Clip
+
+# seq_timeline/path_lane.rs
+# regia-source: 7fa352d7352940b9
+ed-seq-timeline-path-clip-name-hint = synth
+
+# seq_timeline/path_lane.rs
+# regia-source: b0e1e07bdbcc9bea
+ed-seq-timeline-path-constraint-file = Randbedingungs-Asset
+
+# seq_timeline/path_lane.rs
+# regia-source: dc063158cda3e760
+ed-seq-timeline-path-constraint-hint = anim/synth/path.synth.ron
+
+# seq_timeline/path_lane.rs
+# regia-source: 8935793dda14500b
+ed-seq-timeline-path-cue-verb-hint = crouch
+
+# seq_timeline/path_lane.rs
+# regia-source: cc72649256137438
+ed-seq-timeline-path-database = Datenbank
+
+# seq_timeline/path_lane.rs
+# regia-source: 1888eac3c1256e20
+ed-seq-timeline-path-database-hint = anim/hero.motiondb.ron
+
+# seq_timeline/path_lane.rs
+# regia-source: 627260251f3698ad
+ed-seq-timeline-path-last-report = Letzte Synthese: { $duration } s, Pfadfehler { $err } m, Rutschen { $skate } cm
+
+# seq_timeline/path_lane.rs
+# regia-source: ea288fd5df4d4db1
+ed-seq-timeline-path-new-track = Pfadspur
+
+# seq_timeline/path_lane.rs
+# regia-source: 2a490be519696aab
+ed-seq-timeline-path-no-lane = Pfadspur hinzufügen, um Geschwindigkeitsprofile, Verben und gespeicherte Randbedingungen zu konfigurieren.
+
+# seq_timeline/path_lane.rs
+# regia-source: 63505e9a88da2a50
+ed-seq-timeline-path-section-title = Pfadsynthese
+
+# seq_timeline/path_lane.rs
+# regia-source: 82cdb3eecc3af2d5
+ed-seq-timeline-path-speed-profile = Geschwindigkeitsprofil ({ $count })
+
+# seq_timeline/path_lane.rs
+# regia-source: 56d7ab194448a4f3
+ed-seq-timeline-path-tag-hint = Tag
+
+# seq_timeline/path_lane.rs
+# regia-source: fbe70b3f3ded8ccf
+ed-seq-timeline-path-track-name-hint = Spurname
+
+# seq_timeline/path_lane.rs
+# regia-source: 29216ab5e08cf636
+ed-seq-timeline-path-verb-cues = Verb-Cues ({ $count })
+
+# seq_timeline/path_lane.rs
+# regia-source: 673ebb0102773a20
+ed-seq-timeline-path-verb-hint = Verb
+
+# seq_timeline/path_lane.rs
+# regia-source: d7ca40936a115762
+ed-seq-timeline-path-verb-table = Verbtabelle ({ $count })
+
 # seq_timeline.rs
 # regia-source: cfb8a9d063b5e9e5
 ed-seq-timeline-payload = Payload
@@ -25330,6 +30890,10 @@ ed-seq-timeline-set-the-play-range-s = Anfang des Abspielbereichs auf den Abspie
 # seq_timeline.rs
 # regia-source: 89005bfaaebcbbce
 ed-seq-timeline-set-the-play-range-s-2 = Ende des Abspielbereichs auf den Abspielkopf setzen
+
+# seq_timeline.rs
+# regia-source: ae3e8213b7ddaffe
+ed-seq-timeline-shot-thumb-stale = Veraltet
 
 # seq_timeline.rs
 # regia-source: 82ecc924edf6cb1d
@@ -25579,6 +31143,14 @@ ed-seq-tracks-track-2 = Spur { $name }
 ed-seq-tracks-tracks = Spuren ({ $len })
 
 # seq_tracks.rs
+# regia-source: fb5c1126c185736d
+ed-seq-tracks-tracks-filtered = Spuren ({ $shown } von { $len }, auf der Zeitleiste gefiltert)
+
+# seq_tracks.rs
+# regia-source: ae49e01e1eae8893
+ed-seq-tracks-undo-bind-drop = Abgelegtes Element binden
+
+# seq_tracks.rs
 # regia-source: 360937d9d1bf6fba
 ed-seq-tracks-undo-key = Sequenzspur keyen
 
@@ -25750,6 +31322,14 @@ ed-shell-nothing-to-redo = Nichts zum Wiederholen
 ed-shell-nothing-to-undo = Nichts zum Rückgängigmachen
 
 # shell.rs
+# regia-source: 69921f1caf7b25d5
+ed-shell-open-level = Level öffnen …
+
+# shell.rs
+# regia-source: 6881033c3e83ab24
+ed-shell-open-project = Projekt öffnen …
+
+# shell.rs
 # regia-source: b6cfdfeef3d8da06
 ed-shell-opened = { $display } geöffnet
 
@@ -25760,6 +31340,10 @@ ed-shell-panel-already-floats = { $panel } schwebt bereits
 # shell.rs
 # regia-source: a8895c07565713d2
 ed-shell-panel-docked-back = { $panel } wieder angedockt
+
+# shell.rs
+# regia-source: 485011f750b28844
+ed-shell-panel-docked-to = { $panel } neben { $target } angedockt
 
 # shell.rs
 # regia-source: 3cc569c4cbcfe0a9
@@ -25826,6 +31410,10 @@ ed-shell-prefab-saved-instance-s-updated = Prefab gespeichert · { $updated ->
     } aktualisiert
 
 # shell.rs
+# regia-source: 5bbcf9b215bffe51
+ed-shell-read-only = Schreibgeschützt — { $user } auf { $host } (PID { $pid }), Revision { $revision }
+
+# shell.rs
 # regia-source: cd295b071cd3526f
 ed-shell-redo-description = Wiederholen — { $description }
 
@@ -25836,6 +31424,10 @@ ed-shell-redone = Wiederholt
 # shell.rs
 # regia-source: 6800114ba96b1fc3
 ed-shell-regia-engine = Regia Engine
+
+# shell.rs
+# regia-source: 488350658b98bc69
+ed-shell-regia-version = Regia { $version }
 
 # shell.rs
 # regia-source: d8f982b54da65cd9
@@ -25880,6 +31472,10 @@ ed-shell-status-canceling = { $label } wird abgebrochen
 # shell_status.rs
 # regia-source: 642a4070f6bcfee2
 ed-shell-status-content = Inhalt
+
+# shell_status.rs
+# regia-source: d3bbb1eee6f904e0
+ed-shell-status-driving = Steuert
 
 # shell_status.rs
 # regia-source: f1c26b3d4e9a7649
@@ -25984,6 +31580,10 @@ ed-shell-text = { $toast }; { $id }: { $err }
 # shell.rs
 # regia-source: 6e82ea52d278d403
 ed-shell-the-size-the-play-window = Die Größe, in der das Spielfenster rendert (wird eingepasst, Klicks werden zurückgerechnet)
+
+# shell.rs
+# regia-source: b80b245cb2612fa8
+ed-shell-toolbar-more = Weitere Spieloptionen
 
 # shell.rs
 # regia-source: 1455a5f9be1312dd
@@ -26256,6 +31856,14 @@ ed-smart-object-panel-recent-messages = Letzte Meldungen
 # smart_object_panel.rs
 # regia-source: 1cdeecda0baf365e
 ed-smart-object-panel-release = Freigeben
+
+# smart_object_panel.rs
+# regia-source: 346c8661a69da015
+ed-smart-object-panel-slot-counts = { $total } Slots: { $free } frei, { $claimed } beansprucht, { $in_use } in Benutzung, { $off } aus
+
+# smart_object_panel.rs
+# regia-source: 612f1843b384a652
+ed-smart-object-panel-smart-objects = Smart Objects
 
 # sprite_clip_editor/panel.rs
 # regia-source: 17c2c9c5f76a3cf8
@@ -26533,14 +32141,6 @@ ed-sprite-clip-editor-timeline-total = Gesamt { $ms } ms
 # regia-source: ecee18dcd3c92bc9
 ed-sprite-clip-editor-timeline-zoom = Zeitleisten-Zoom
 
-
-# smart_object_panel.rs
-# regia-source: 346c8661a69da015
-ed-smart-object-panel-slot-counts = { $total } Slots: { $free } frei, { $claimed } beansprucht, { $in_use } in Benutzung, { $off } aus
-
-# smart_object_panel.rs
-# regia-source: 612f1843b384a652
-ed-smart-object-panel-smart-objects = Smart Objects
 # sprite_cut.rs
 # regia-source: d51f8bc1211edee4
 ed-sprite-cut-alpha = Alpha-Schwellenwert
@@ -26996,6 +32596,46 @@ ed-state-tree-panel-this-entity-has-no-blackboard = Diese Entity hat kein Blackb
 # regia-source: 9e85860d3700ed4e
 ed-state-tree-panel-trace = Trace
 
+# state_tree_panel.rs
+# regia-source: 3c62da1818d0f5cf
+ed-state-tree-panel-trees-count = { $count } Bäume
+
+# status_chrome.rs
+# regia-source: f2fbc9199cc91e28
+ed-status-chrome-fps = FPS
+
+# status_chrome.rs
+# regia-source: 149263d5ac854287
+ed-status-chrome-fps-hint = Pro Sekunde gezeichnete Editor-Frames; ein untätiger Editor zeichnet nur bei Eingaben neu
+
+# status_chrome.rs
+# regia-source: ef191ab7b2c9f986
+ed-status-chrome-frame = Frame
+
+# status_chrome.rs
+# regia-source: 580718841dae8b2d
+ed-status-chrome-frame-hint = Mittlere Zeit zwischen Editor-Frames in der letzten Sekunde
+
+# status_chrome.rs
+# regia-source: 81423a9789f2e00f
+ed-status-chrome-frame-value = { $ms } ms
+
+# status_chrome.rs
+# regia-source: 16e1bead7b9c95ce
+ed-status-chrome-memory = Speicher
+
+# status_chrome.rs
+# regia-source: 6b63bbf207d30015
+ed-status-chrome-memory-gb = { $value } GB
+
+# status_chrome.rs
+# regia-source: 63c66a5c8b62279d
+ed-status-chrome-memory-hint = Belegter Arbeitsspeicher des Editor-Prozesses
+
+# status_chrome.rs
+# regia-source: 6b789bf207e525bf
+ed-status-chrome-memory-mb = { $value } MB
+
 # system_info.rs
 # regia-source: 47dd1fd632f51073
 ed-system-info-bug-report-failed = Fehlerbericht nicht geschrieben: { $error }
@@ -27036,10 +32676,6 @@ ed-system-info-bug-report-written = Fehlerbericht nach { $path } geschrieben (ni
 # regia-source: 6254422b64819a86
 ed-system-info-copied = Systeminformationen in die Zwischenablage kopiert
 
-
-# state_tree_panel.rs
-# regia-source: 3c62da1818d0f5cf
-ed-state-tree-panel-trees-count = { $count } Bäume
 # tables_panel.rs
 # regia-source: 23b08df6d1882349
 ed-tables-panel-a-circular-range-angles-the = Ein zirkulärer Bereich (Winkel): Der Abstand ist der kürzere Weg um den Kreis
@@ -27375,9 +33011,493 @@ ed-tables-panel-wrap = Umbruch
 # regia-source: d8890d68b8a7d275
 ed-tables-panel-write-the-open-table-to = Die geöffnete Tabelle in die Datei schreiben (regia table to-csv, to-json, to-ron)
 
+# tag_manager/panel.rs
+# regia-source: e591e3c5db7e2eb4
+ed-tag-manager-add = Tag hinzufügen
+
+# tag_manager/panel.rs
+# regia-source: c06d13bcaa46f7ea
+ed-tag-manager-add-child = Kind hinzufügen
+
+# tag_manager/panel.rs
+# regia-source: e591e3c5db7e2eb4
+ed-tag-manager-add-tag = Tag hinzufügen
+
+# tag_manager/panel.rs
+# regia-source: 672a3e1d8bb023a6
+ed-tag-manager-added = { $name } hinzugefügt.
+
+# tag_manager/panel.rs
+# regia-source: 3ff9a30218c292fa
+ed-tag-manager-child = Name des neuen Kindes
+
+# tag_manager/panel.rs
+# regia-source: 21e31bdc9713e7fd
+ed-tag-manager-child-hint = Kind
+
+# tag_manager/panel.rs
+# regia-source: 029f2c178d06a902
+ed-tag-manager-cleaned = Die Tags von { $count } Entitäten bereinigt.
+
+# tag_manager/panel.rs
+# regia-source: 5f8a2f67e834a377
+ed-tag-manager-cleanup = Bereinigen
+
+# tag_manager/panel.rs
+# regia-source: f8e304cd82c857d3
+ed-tag-manager-collapse = { $name } einklappen
+
+# tag_manager/panel.rs
+# regia-source: 2e6a68f4ff27b75a
+ed-tag-manager-comment = Tag-Kommentar
+
+# tag_manager/panel.rs
+# regia-source: d5121819fa346922
+ed-tag-manager-comment-hint = Was der Tag bedeutet
+
+# tag_manager/panel.rs
+# regia-source: 5ea6f28f29002504
+ed-tag-manager-commented = Kommentar von { $name } gespeichert.
+
+# tag_manager/panel.rs
+# regia-source: dc673e73b5c13aea
+ed-tag-manager-delete = Löschen
+
+# tag_manager/panel.rs
+# regia-source: d502aa201cacdc5f
+ed-tag-manager-delete-anyway = Trotzdem löschen
+
+# tag_manager/panel.rs
+# regia-source: a00550fd1e111821
+ed-tag-manager-delete-anyway-tip = Level-Entitäten verlieren den Tag; Datendateien behalten ihn und laden ihn als unbekannten Tag.
+
+# tag_manager/panel.rs
+# regia-source: b04243055067838d
+ed-tag-manager-delete-needs-usages = Zuerst die Verwendungen suchen.
+
+# tag_manager/panel.rs
+# regia-source: 803aa516c9ca8d7b
+ed-tag-manager-deleted = { $name } gelöscht.
+
+# tag_manager/panel.rs
+# regia-source: 2d5175d8b790d253
+ed-tag-manager-duplicate = In mehr als einer Tabelle deklariert: { $files }
+
+# tag_manager/panel.rs
+# regia-source: 7bc0df006c3051f0
+ed-tag-manager-expand = { $name } ausklappen
+
+# tag_manager/panel.rs
+# regia-source: befa0611ad0f9d05
+ed-tag-manager-find-unknown = Unbekannte Tags suchen
+
+# tag_manager/panel.rs
+# regia-source: f1bff44a7d46c66e
+ed-tag-manager-find-usages = Verwendungen suchen
+
+# tag_manager/panel.rs
+# regia-source: f531d6854cc092d4
+ed-tag-manager-fix-references = Verweise in Datendateien korrigieren
+
+# tag_manager/panel.rs
+# regia-source: 4971ac9098b9f5ba
+ed-tag-manager-implicit = (übergeordnet)
+
+# tag_manager/panel.rs
+# regia-source: 1a12032d27ff3cf1
+ed-tag-manager-job-failed = Die Hintergrundsuche wurde abgebrochen.
+
+# tag_manager/panel.rs
+# regia-source: ea8e272721cff610
+ed-tag-manager-keep-redirect = Den alten Namen als Weiterleitung behalten
+
+# tag_manager/panel.rs
+# regia-source: 7e1b0efaab15678c
+ed-tag-manager-loading = Tags werden geladen…
+
+# tag_manager/panel.rs
+# regia-source: 5816125eb2f42278
+ed-tag-manager-new-tag = Name des neuen Tags
+
+# tag_manager/panel.rs
+# regia-source: 4b341105318b16fc
+ed-tag-manager-new-tag-hint = Neu.Tag.Name
+
+# tag_manager/panel.rs
+# regia-source: 249acbd592629f60
+ed-tag-manager-no-project = Öffnen Sie ein Projekt, um seine Tags zu verwalten.
+
+# tag_manager/panel.rs
+# regia-source: 4bd255e76fcff70c
+ed-tag-manager-no-unknown = Das Level enthält keine unbekannten Tags.
+
+# tag_manager/panel.rs
+# regia-source: 28002b3a8b33b100
+ed-tag-manager-pick = Wählen Sie einen Tag aus, um ihn zu bearbeiten.
+
+# tag_manager/panel.rs
+# regia-source: f44247f83a4c7fb0
+ed-tag-manager-redirected-from = Umbenannt von { $old }
+
+# tag_manager/panel.rs
+# regia-source: dff94f07edfb39c4
+ed-tag-manager-remove-tag = { $name } entfernen
+
+# tag_manager/panel.rs
+# regia-source: 60320a18282b2b33
+ed-tag-manager-rename = Umbenennen
+
+# tag_manager/panel.rs
+# regia-source: 1b38c2d6b9b9f248
+ed-tag-manager-rename-to = Neuer Name
+
+# tag_manager/panel.rs
+# regia-source: 3d18ccb0cc8a7673
+ed-tag-manager-renamed = { $old } in { $new } umbenannt.
+
+# tag_manager/panel.rs
+# regia-source: 0095e23abf1b93a9
+ed-tag-manager-rescan = Erneut einlesen
+
+# tag_manager/panel.rs
+# regia-source: cb16cb633860f1ed
+ed-tag-manager-save-comment = Kommentar speichern
+
+# tag_manager/panel.rs
+# regia-source: f367ba77201d21de
+ed-tag-manager-search = Tags suchen
+
+# tag_manager/panel.rs
+# regia-source: f367ba77201d21de
+ed-tag-manager-search-hint = Tags suchen
+
+# tag_manager/panel.rs
+# regia-source: 1e90cf04d40ab980
+ed-tag-manager-summary = { $tags } Tags in { $tables } Tabellen
+
+# tag_manager/panel.rs
+# regia-source: 31ecc67a42509f22
+ed-tag-manager-title = Gameplay-Tags
+
+# tag_manager/panel.rs
+# regia-source: 9c85064e61f0ab1c
+ed-tag-manager-unknown-row = Entität { $entity }: { $tags }
+
+# tag_manager/panel.rs
+# regia-source: fa4d841e9e1f9173
+ed-tag-manager-unknown-tag = { $name } ist nicht deklariert
+
+# tag_manager/panel.rs
+# regia-source: baa533582bda0da2
+ed-tag-manager-usage-count = { $files } Verwendungen in Datendateien, { $entities } Level-Entitäten
+
 # tasks.rs
 # regia-source: 2ceb11be2290bb1b
 ed-tasks-cancel = Abbrechen
+
+# terrain_cover.rs
+# regia-source: 75da9cdbcbff5139
+ed-terrain-cover-altitude-fade = Höhenübergang (m)
+
+# terrain_cover.rs
+# regia-source: 80e934989600beb1
+ed-terrain-cover-bake-to-paint = In Bemalung backen
+
+# terrain_cover.rs
+# regia-source: ed3fb0796f7d1dcb
+ed-terrain-cover-cancel-generation = Erzeugung abbrechen
+
+# terrain_cover.rs
+# regia-source: d3ca4b86d0d4df27
+ed-terrain-cover-capillary-rise = Kapillaraufstieg (m)
+
+# terrain_cover.rs
+# regia-source: 8613c2086898e665
+ed-terrain-cover-clear-cover = Bedeckung löschen
+
+# terrain_cover.rs
+# regia-source: 58724857d70352bf
+ed-terrain-cover-cover-maps = Bedeckungskarten
+
+# terrain_cover.rs
+# regia-source: a4ac82bb75e26729
+ed-terrain-cover-curvature-response = Krümmungsreaktion
+
+# terrain_cover.rs
+# regia-source: 0d5443c23c1979b8
+ed-terrain-cover-export-png = PNG exportieren
+
+# terrain_cover.rs
+# regia-source: 10cd948269a40751
+ed-terrain-cover-full-coverage-depth = Tiefe für volle Bedeckung (m)
+
+# terrain_cover.rs
+# regia-source: 8cefa4d7151b7308
+ed-terrain-cover-generate-sand = Sand erzeugen
+
+# terrain_cover.rs
+# regia-source: 1c8772d6d57ef409
+ed-terrain-cover-generate-snow = Schnee erzeugen
+
+# terrain_cover.rs
+# regia-source: d1c5ceb282201229
+ed-terrain-cover-generate-wetness = Nässe erzeugen
+
+# terrain_cover.rs
+# regia-source: a13940463aa11916
+ed-terrain-cover-generating = Bedeckung wird erzeugt…
+
+# terrain_cover.rs
+# regia-source: 58b565fe48f4905c
+ed-terrain-cover-generation-state = Erzeugung: { $state }
+
+# terrain_cover.rs
+# regia-source: 1e187919b52639f1
+ed-terrain-cover-map = Karte
+
+# terrain_cover.rs
+# regia-source: fc2a125d59ca3e80
+ed-terrain-cover-paint-channel = Malkanal
+
+# terrain_cover.rs
+# regia-source: a3626df60dcbd676
+ed-terrain-cover-png-path = PNG-Pfad der Bedeckung
+
+# terrain_cover.rs
+# regia-source: 296d4cf1003a4aa1
+ed-terrain-cover-preview-map = Kartenvorschau
+
+# terrain_cover.rs
+# regia-source: a1fe501f99a4e85e
+ed-terrain-cover-recent-swash = Letzter Wellenauflauf (m)
+
+# terrain_cover.rs
+# regia-source: b52f215bc12bc1d2
+ed-terrain-cover-repose-angle = Schüttwinkel (Grad)
+
+# terrain_cover.rs
+# regia-source: 82e34f8b6dcbab18
+ed-terrain-cover-sand-depth = Sandtiefe (m)
+
+# terrain_cover.rs
+# regia-source: 41e33b2403405d84
+ed-terrain-cover-sand-settings = Sand-Einstellungen
+
+# terrain_cover.rs
+# regia-source: fc0daa66915ede01
+ed-terrain-cover-sculpt-hides-cover = Schalten Sie den Modellierpinsel aus, um die Bedeckungsschattierung auf dem Terrain zu sehen.
+
+# terrain_cover.rs
+# regia-source: 6fe79c546d58cb3b
+ed-terrain-cover-shore-reach = Uferreichweite (m)
+
+# terrain_cover.rs
+# regia-source: c94b53b4cf514379
+ed-terrain-cover-slide-limit = Rutschgrenze (Grad)
+
+# terrain_cover.rs
+# regia-source: a07fba3a11b47cbd
+ed-terrain-cover-snow-depth = Schneetiefe (m)
+
+# terrain_cover.rs
+# regia-source: 1b68f1ffe07a4896
+ed-terrain-cover-snow-line = Schneegrenze (m)
+
+# terrain_cover.rs
+# regia-source: 9bb455b8d6c1f563
+ed-terrain-cover-snow-settings = Schnee-Einstellungen
+
+# terrain_cover.rs
+# regia-source: 2bad8dca9a401325
+ed-terrain-cover-summary = Schnee- und Sandtiefe, Bedeckung und Uferfeuchte
+
+# terrain_cover.rs
+# regia-source: eb749aecdaecf425
+ed-terrain-cover-sun-melt = Sonnenschmelze
+
+# terrain_cover.rs
+# regia-source: 4e5e8a1aebef8851
+ed-terrain-cover-sun-x = Sonne X
+
+# terrain_cover.rs
+# regia-source: 4e5e891aebef869e
+ed-terrain-cover-sun-y = Sonne Y
+
+# terrain_cover.rs
+# regia-source: 4e5e881aebef84eb
+ed-terrain-cover-sun-z = Sonne Z
+
+# terrain_cover.rs
+# regia-source: 6ba0ea4d040c14e2
+ed-terrain-cover-value-at-white = Wert bei Weiß
+
+# terrain_cover.rs
+# regia-source: b95e76a9cd7f0199
+ed-terrain-cover-water-body-id = Gewässer-ID
+
+# terrain_cover.rs
+# regia-source: ac5648e3a4d137e6
+ed-terrain-cover-water-body-id-auto = Gewässer-ID (0 = automatisch)
+
+# terrain_cover.rs
+# regia-source: 3bf736dbbf094b77
+ed-terrain-cover-wet-band-settings = Einstellungen des Nassstreifens
+
+# terrain_cover.rs
+# regia-source: 4140117a0fb8ff50
+ed-terrain-cover-wind-strength = Windstärke
+
+# terrain_cover.rs
+# regia-source: 5d1feaa80511b167
+ed-terrain-cover-wind-x = Wind X
+
+# terrain_cover.rs
+# regia-source: 5d1feca80511b4cd
+ed-terrain-cover-wind-z = Wind Z
+
+# terrain_corridor.rs
+# regia-source: cdf9f31a8700d97b
+ed-terrain-corridor-apply = Korridor anwenden
+
+# terrain_corridor.rs
+# regia-source: adbe011c51083bb7
+ed-terrain-corridor-bed-left = Linkes Bett
+
+# terrain_corridor.rs
+# regia-source: c0b4558f1b026e06
+ed-terrain-corridor-bed-right = Rechtes Bett
+
+# terrain_corridor.rs
+# regia-source: 62a79d0d6aff91f0
+ed-terrain-corridor-clamped-warning = { $count } begrenzte Stationen (max. Abtrag/Auftrag erreicht)
+
+# terrain_corridor.rs
+# regia-source: 57fd15cbd479d5a8
+ed-terrain-corridor-col-cum-cut = Kum. Abtrag
+
+# terrain_corridor.rs
+# regia-source: 90898b76d9a01a99
+ed-terrain-corridor-col-cum-fill = Kum. Auftrag
+
+# terrain_corridor.rs
+# regia-source: 1bdb842486d20a3a
+ed-terrain-corridor-col-cut-a = Abtrag A (m²)
+
+# terrain_corridor.rs
+# regia-source: 0bb0c9a751cb8f7d
+ed-terrain-corridor-col-fill-a = Auftrag A (m²)
+
+# terrain_corridor.rs
+# regia-source: a424c243253289e6
+ed-terrain-corridor-col-mass = Massenbilanz
+
+# terrain_corridor.rs
+# regia-source: 50720cfa5d4163bf
+ed-terrain-corridor-col-sta = Sta (m)
+
+# terrain_corridor.rs
+# regia-source: 1f0739009122bdb0
+ed-terrain-corridor-crown = Dachneigung
+
+# terrain_corridor.rs
+# regia-source: 6baf835f95920697
+ed-terrain-corridor-cut-slope = Abtrag H:V
+
+# terrain_corridor.rs
+# regia-source: 07638ea6df6126f8
+ed-terrain-corridor-fill-slope = Auftrag H:V
+
+# terrain_corridor.rs
+# regia-source: a96508ff4e53a8eb
+ed-terrain-corridor-follow-ground = Gelände folgen
+
+# terrain_corridor.rs
+# regia-source: 89127386f192207f
+ed-terrain-corridor-heading = Einschnitt- und Dammkorridor
+
+# terrain_corridor.rs
+# regia-source: 0284834b887d18d6
+ed-terrain-corridor-include-connected = Verbundene Straßen einbeziehen (Kreuzungen angleichen)
+
+# terrain_corridor.rs
+# regia-source: aac11be60db6dea8
+ed-terrain-corridor-junction-summary = { $count } Kreuzungen angeglichen (max. Kernstufe { $step } m)
+
+# terrain_corridor.rs
+# regia-source: 9d167ef77aed79b6
+ed-terrain-corridor-layer = Ebene
+
+# terrain_corridor.rs
+# regia-source: 911baae4b4c8333e
+ed-terrain-corridor-live-road-sync = Live-Vorschau bei Straßenänderung
+
+# terrain_corridor.rs
+# regia-source: 4f20edb48a6287c9
+ed-terrain-corridor-load = Laden
+
+# terrain_corridor.rs
+# regia-source: 14e3ad3945c3e1a9
+ed-terrain-corridor-max-cut = Max. Abtrag
+
+# terrain_corridor.rs
+# regia-source: e92baf7af607b89a
+ed-terrain-corridor-max-fill = Max. Auftrag
+
+# terrain_corridor.rs
+# regia-source: 0d2cde4077440916
+ed-terrain-corridor-max-grade = Max. Steigung
+
+# terrain_corridor.rs
+# regia-source: e40ef60820c42593
+ed-terrain-corridor-none-spline = Keine (Auswahl verwenden)
+
+# terrain_corridor.rs
+# regia-source: f0257bb5b7130aaa
+ed-terrain-corridor-offset = Versatz
+
+# terrain_corridor.rs
+# regia-source: 417b90913e05bc17
+ed-terrain-corridor-preview = Vorschau
+
+# terrain_corridor.rs
+# regia-source: b061ff5a347a296e
+ed-terrain-corridor-profile = Profil
+
+# terrain_corridor.rs
+# regia-source: 87943f6ba2712b3f
+ed-terrain-corridor-road-asset = Straßen-Asset
+
+# terrain_corridor.rs
+# regia-source: 7b1e60b2847f5b7d
+ed-terrain-corridor-rounding = Abrundung
+
+# terrain_corridor.rs
+# regia-source: 33f85f24c0f5f008
+ed-terrain-corridor-save = Speichern
+
+# terrain_corridor.rs
+# regia-source: 59f11423fb8837e2
+ed-terrain-corridor-show-preview = Grundriss und Böschungslinien anzeigen
+
+# terrain_corridor.rs
+# regia-source: 31dc0ed86b0f213c
+ed-terrain-corridor-spline = Spline
+
+# terrain_corridor.rs
+# regia-source: a59e7eb5d2008257
+ed-terrain-corridor-spline-y = Spline-Y
+
+# terrain_corridor.rs
+# regia-source: 2fba71bd651bdbfb
+ed-terrain-corridor-vertical-mode = Vertikal
+
+# terrain_corridor.rs
+# regia-source: c7f8b5029c49dd54
+ed-terrain-corridor-volume-summary = Zell-Abtrag { $cell_cut } m³, Auftrag { $cell_fill } m³ | AEA-Abtrag { $aea_cut } m³, Auftrag { $aea_fill } m³ (Schranke ±{ $bound } m³)
+
+# terrain_corridor.rs
+# regia-source: 0435082c15eb0973
+ed-terrain-corridor-volume-table = Stationsvolumentabelle
 
 # terrain_create.rs
 # regia-source: 2ceb11be2290bb1b
@@ -27471,6 +33591,174 @@ ed-terrain-create-the-file-s-size-sets = Die Größe der Datei legt die Größe 
 # regia-source: 08c83907b56ac0a4
 ed-terrain-create-to = bis
 
+# terrain_erosion_job.rs
+# regia-source: a09b3eb0920e796e
+ed-terrain-erosion-job-canceled = Abgebrochen: Das Gelände ist unverändert
+
+# terrain_erosion_job.rs
+# regia-source: f109fc9308965bc6
+ed-terrain-erosion-job-capacity = Sedimentkapazität
+
+# terrain_erosion_job.rs
+# regia-source: 904dae7a6c959ab7
+ed-terrain-erosion-job-channel-depth = Rinnentiefe (m)
+
+# terrain_erosion_job.rs
+# regia-source: 35f0556872563435
+ed-terrain-erosion-job-deposit-rate = Ablagerungsrate
+
+# terrain_erosion_job.rs
+# regia-source: 69606ce33ee62d1c
+ed-terrain-erosion-job-dissolve-rate = Löserate
+
+# terrain_erosion_job.rs
+# regia-source: b4f4ebc2b051e26d
+ed-terrain-erosion-job-done = { $n } Höhenpunkte in { $seconds } s geändert
+
+# terrain_erosion_job.rs
+# regia-source: 3ad4a26cb28ad97e
+ed-terrain-erosion-job-erosion = Erosion
+
+# terrain_erosion_job.rs
+# regia-source: d1eb4e372d3079cb
+ed-terrain-erosion-job-evaporation = Verdunstung
+
+# terrain_erosion_job.rs
+# regia-source: 920d345b2da6d6b8
+ed-terrain-erosion-job-failed = Fehlgeschlagen: { $why }
+
+# terrain_erosion_job.rs
+# regia-source: 0ce07b65174493a6
+ed-terrain-erosion-job-layer-angles = Böschungswinkel nach Ebenennamen
+
+# terrain_erosion_job.rs
+# regia-source: 0c4fb2feea14bb8d
+ed-terrain-erosion-job-light-weathering = Leichte Verwitterung
+
+# terrain_erosion_job.rs
+# regia-source: 1e187919b52639f1
+ed-terrain-erosion-job-map = Karte
+
+# terrain_erosion_job.rs
+# regia-source: c6cd278bac7af2c3
+ed-terrain-erosion-job-map-deposit = Abgelagertes Sediment
+
+# terrain_erosion_job.rs
+# regia-source: fcebd18506f1e535
+ed-terrain-erosion-job-map-flow = Abfluss
+
+# terrain_erosion_job.rs
+# regia-source: 21fc4cff95f98aaa
+ed-terrain-erosion-job-map-loose = Lockeres Material
+
+# terrain_erosion_job.rs
+# regia-source: 54b170dd54b9b23e
+ed-terrain-erosion-job-map-numbers = Höchstwert { $max } { $unit }, Mittel { $mean }, { $coverage } % bedeckt
+
+# terrain_erosion_job.rs
+# regia-source: 55c2d3e7771f94dd
+ed-terrain-erosion-job-map-preview = Vorschau der Karte { $map }
+
+# terrain_erosion_job.rs
+# regia-source: a550fc23e2fea13a
+ed-terrain-erosion-job-map-slope-failure = Hangrutsch
+
+# terrain_erosion_job.rs
+# regia-source: 69e72290422df6c6
+ed-terrain-erosion-job-map-talus = Hangschutt
+
+# terrain_erosion_job.rs
+# regia-source: 5088ba1c842b5fd2
+ed-terrain-erosion-job-map-wear = Abgetragener Boden
+
+# terrain_erosion_job.rs
+# regia-source: d50438a4da2233d8
+ed-terrain-erosion-job-map-wetness = Nässe
+
+# terrain_erosion_job.rs
+# regia-source: f29376806281276f
+ed-terrain-erosion-job-mask-folder = Maskenordner
+
+# terrain_erosion_job.rs
+# regia-source: ffa8d86a4f49b58d
+ed-terrain-erosion-job-no-rectangle = Zuerst unter Terrain-Region ein Rechteck wählen
+
+# terrain_erosion_job.rs
+# regia-source: bc682fd6b7e18e6a
+ed-terrain-erosion-job-not-settled = Hänge sind noch bis zu { $excess } m zu steil: Setzdurchläufe erhöhen oder erneut ausführen.
+
+# terrain_erosion_job.rs
+# regia-source: 86ed3c7c3d093ced
+ed-terrain-erosion-job-only-region = Nur das Regionsrechteck
+
+# terrain_erosion_job.rs
+# regia-source: 4fe863d6e422c3dc
+ed-terrain-erosion-job-patch-size = Fleckengröße (m)
+
+# terrain_erosion_job.rs
+# regia-source: 57ce5bc9b2b4287e
+ed-terrain-erosion-job-preset = Voreinstellung
+
+# terrain_erosion_job.rs
+# regia-source: 984afe2bd363c533
+ed-terrain-erosion-job-rain = Regen
+
+# terrain_erosion_job.rs
+# regia-source: 20d72f9b48b6a70b
+ed-terrain-erosion-job-rain-highland = Regen auf den Höhen
+
+# terrain_erosion_job.rs
+# regia-source: 91570651f1f4f85e
+ed-terrain-erosion-job-rain-patches = Fleckiger Regen
+
+# terrain_erosion_job.rs
+# regia-source: 362e1c55f1395d15
+ed-terrain-erosion-job-rain-pattern = Regenmuster
+
+# terrain_erosion_job.rs
+# regia-source: e1eaba71448a5c89
+ed-terrain-erosion-job-rain-uniform = Gleichmäßiger Regen
+
+# terrain_erosion_job.rs
+# regia-source: d89640205f0f88b9
+ed-terrain-erosion-job-river-carving = Flusseinschnitte
+
+# terrain_erosion_job.rs
+# regia-source: db3e9f914337ba36
+ed-terrain-erosion-job-sand-settle = Sand setzen
+
+# terrain_erosion_job.rs
+# regia-source: 0130b7c9783ac0a9
+ed-terrain-erosion-job-saved = { $n } Masken in { $dir } gespeichert
+
+# terrain_erosion_job.rs
+# regia-source: 5788d224d55d340c
+ed-terrain-erosion-job-seed = Startwert
+
+# terrain_erosion_job.rs
+# regia-source: 66af4218b2ac2e46
+ed-terrain-erosion-job-settling-sweeps = Setzdurchläufe
+
+# terrain_erosion_job.rs
+# regia-source: d6553be8221610a1
+ed-terrain-erosion-job-talus-angle = Böschungswinkel
+
+# terrain_erosion_job.rs
+# regia-source: fa26866b14269366
+ed-terrain-erosion-job-use-mask = Regionsmaske beachten
+
+# terrain_erosion_job.rs
+# regia-source: 5f26e94135f41e33
+ed-terrain-erosion-job-water-steps = Wasserschritte
+
+# terrain_erosion_job.rs
+# regia-source: 6786b620bfc418ba
+ed-terrain-erosion-job-wet-reach = Nässereichweite (m)
+
+# terrain_erosion_job.rs
+# regia-source: 661e4eefd12b0212
+ed-terrain-erosion-job-wet-rise = Nässehöhe (m)
+
 # terrain_layers.rs
 # regia-source: 2dfffe5615e3c3d1
 ed-terrain-layers-a-set-height-layer-replaces = Eine Ebene vom Typ „Höhe setzen“ ersetzt die darunterliegende Höhe; die Ebenenreihenfolge ist dafür relevant
@@ -27563,6 +33851,18 @@ ed-terrain-layers-strokes-write-this-layer = Striche schreiben diese Ebene
 # regia-source: 8a74d6c04b3f80f7
 ed-terrain-layers-weights-at-0-0-sum = Gewichte bei (0, 0): { $n } { $n2 } { $n3 } (Summe { $n4 })
 
+# terrain_mask.rs
+# regia-source: a4b5445066905a66
+ed-terrain-mask-active-count = Aktive Maske: { $masked } / { $total } Samples (Umschalt subtrahiert).
+
+# terrain_mask.rs
+# regia-source: 268f79c76cdf2f83
+ed-terrain-mask-heading = Regionsmaske
+
+# terrain_mask.rs
+# regia-source: 061752909b393a6a
+ed-terrain-mask-inactive = Keine Maske aktiv: Modellieren und Malen wirken auf das gesamte Gelände.
+
 # terrain_overview_job.rs
 # regia-source: 1aa0ec4917976c83
 ed-terrain-overview-job-bake-overview = Übersicht backen
@@ -27572,8 +33872,28 @@ ed-terrain-overview-job-bake-overview = Übersicht backen
 ed-terrain-overview-job-cancel-overview = Übersicht abbrechen
 
 # terrain_overview_job.rs
+# regia-source: 5df1a2fff64d4b38
+ed-terrain-overview-job-hatch-impassable-slopes = Unpassierbare Hänge schraffieren
+
+# terrain_overview_job.rs
 # regia-source: ef8b91383145b27b
 ed-terrain-overview-job-keep-aspect-ratio-letterbox = Seitenverhältnis beibehalten (Letterbox)
+
+# terrain_overview_job.rs
+# regia-source: 9d167ef77aed79b6
+ed-terrain-overview-job-layer = Ebene
+
+# terrain_overview_job.rs
+# regia-source: 312433825582bcea
+ed-terrain-overview-job-layer-shaded = Schattiert
+
+# terrain_overview_job.rs
+# regia-source: f97837cd392c98c8
+ed-terrain-overview-job-layer-slope = Neigung
+
+# terrain_overview_job.rs
+# regia-source: b2a882ad3047905e
+ed-terrain-overview-job-maximum-passable-slope-degrees = Maximale passierbare Neigung, Grad
 
 # terrain_overview_job.rs
 # regia-source: 929197775554d53a
@@ -27684,6 +34004,10 @@ ed-terrain-panel-brush-image-filter = Bild
 ed-terrain-panel-brush-image-none = Kein Bild: Striche verwenden die einfache Form, bis eines geladen wird.
 
 # terrain_panel.rs
+# regia-source: 37cbecaec58e2192
+ed-terrain-panel-brush-mode = Modus
+
+# terrain_panel.rs
 # regia-source: cb4fd83706c8dd6a
 ed-terrain-panel-brush-pattern-scale = Mustergröße
 
@@ -27698,6 +34022,14 @@ ed-terrain-panel-brush-rotation = Drehung
 # terrain_panel.rs
 # regia-source: 61d6ef5b2d6750b4
 ed-terrain-panel-brush-source = Pinselquelle
+
+# terrain_panel.rs
+# regia-source: 18a7838d97ce9e68
+ed-terrain-panel-brush-stroke-foliage = Vegetation
+
+# terrain_panel.rs
+# regia-source: d331ac6687321a18
+ed-terrain-panel-brush-stroke-mesh-paint = Mesh-Bemalung
 
 # terrain_panel.rs
 # regia-source: 4ee570ee49f05d9a
@@ -27730,6 +34062,38 @@ ed-terrain-panel-channel-luminance = Helligkeit
 # terrain_panel.rs
 # regia-source: 9ff1de19feac1b7c
 ed-terrain-panel-channel-red = Rot
+
+# terrain_panel.rs
+# regia-source: 3082c9e9fd08366d
+ed-terrain-panel-erosion-iterations = Durchläufe
+
+# terrain_panel.rs
+# regia-source: afd9e77fac82ca35
+ed-terrain-panel-erosion-iterations-hint = Anzahl der Erosionsdurchläufe pro Pinselstrich.
+
+# terrain_panel.rs
+# regia-source: 984afe2bd363c533
+ed-terrain-panel-erosion-rain = Regen
+
+# terrain_panel.rs
+# regia-source: bc388bc4d2cef58f
+ed-terrain-panel-erosion-rain-hint = Anfängliches Wasservolumen pro Tropfen.
+
+# terrain_panel.rs
+# regia-source: a5b2828d77c9ca4e
+ed-terrain-panel-erosion-sediment = Sediment
+
+# terrain_panel.rs
+# regia-source: 7e6ff321d89f62a2
+ed-terrain-panel-erosion-sediment-hint = Faktor für die Sediment-Tragfähigkeit.
+
+# terrain_panel.rs
+# regia-source: 400e25743509e645
+ed-terrain-panel-erosion-talus = Böschungswinkel
+
+# terrain_panel.rs
+# regia-source: 833f15291510cff8
+ed-terrain-panel-erosion-talus-hint = Höhendifferenz pro Zelle, ab der Material hangabwärts rutscht.
 
 # terrain_panel.rs
 # regia-source: 293aa6a6446fb153
@@ -27810,6 +34174,66 @@ ed-terrain-panel-length = Länge
 # terrain_panel.rs
 # regia-source: 4de22853e497a270
 ed-terrain-panel-level-terrain = Level-Terrain
+
+# terrain_panel.rs
+# regia-source: 4db559409704e66c
+ed-terrain-panel-mask-strength-hint = Deckkraft des Regionsmasken-Pinsels; Umschalt gedrückt halten, um von der Maske abzuziehen.
+
+# terrain_panel.rs
+# regia-source: c92c1a54034e21cc
+ed-terrain-panel-mode-assign = Zuweisen
+
+# terrain_panel.rs
+# regia-source: 975087a831353889
+ed-terrain-panel-mode-flatten = Einebnen
+
+# terrain_panel.rs
+# regia-source: 243d4288d9909e79
+ed-terrain-panel-mode-grass-density = Grasdichte
+
+# terrain_panel.rs
+# regia-source: 6ab6f8d87fdbeb4b
+ed-terrain-panel-mode-hole = Loch
+
+# terrain_panel.rs
+# regia-source: b2257338b48dc9e3
+ed-terrain-panel-mode-hydraulic-erosion = Hydraulische Erosion
+
+# terrain_panel.rs
+# regia-source: 51b1e8c76ae9fd3a
+ed-terrain-panel-mode-lower = Absenken
+
+# terrain_panel.rs
+# regia-source: 268f79c76cdf2f83
+ed-terrain-panel-mode-mask = Regionsmaske
+
+# terrain_panel.rs
+# regia-source: 2bc80ed8441b0831
+ed-terrain-panel-mode-noise = Rauschen
+
+# terrain_panel.rs
+# regia-source: db8546c9e5a32bd2
+ed-terrain-panel-mode-paint = Ebene malen
+
+# terrain_panel.rs
+# regia-source: 2b8f367832d6a903
+ed-terrain-panel-mode-raise = Anheben
+
+# terrain_panel.rs
+# regia-source: 983e042bd3594509
+ed-terrain-panel-mode-ramp = Rampe
+
+# terrain_panel.rs
+# regia-source: cbf1877c149bf9e1
+ed-terrain-panel-mode-scatter = Streuung
+
+# terrain_panel.rs
+# regia-source: 579c69f419b6caef
+ed-terrain-panel-mode-smooth = Glätten
+
+# terrain_panel.rs
+# regia-source: 81091c81acb303c1
+ed-terrain-panel-mode-thermal-erosion = Thermische Erosion
 
 # terrain_panel.rs
 # regia-source: 36b6c5e2a2669b68
@@ -27918,6 +34342,165 @@ ed-terrain-region-region-file = Regionsdatei
 # terrain_region.rs
 # regia-source: 8774e99777c5a916
 ed-terrain-region-terrain-region = Terrain-Region
+
+# terrain_rules/panel.rs
+# regia-source: 805bba0799b02c05
+ed-terrain-rules-add-input-range = Eingabebereich hinzufügen
+
+# terrain_rules/panel.rs
+# regia-source: ad489663eaa69cc2
+ed-terrain-rules-add-rule = Regel hinzufügen
+
+# terrain_rules/panel.rs
+# regia-source: 2b7ac7388e923817
+ed-terrain-rules-bake-rules = Regeln backen
+
+# terrain_rules/panel.rs
+# regia-source: 86800ce589da46dd
+ed-terrain-rules-baked-result = Gebackenes Ergebnis
+
+# terrain_rules/panel.rs
+# regia-source: fdc957e649d0e217
+ed-terrain-rules-baking = Terrain-Regeln werden gebacken…
+
+# terrain_rules/panel.rs
+# regia-source: 43062ddec04922b0
+ed-terrain-rules-cancel-rule-bake = Backen der Regeln abbrechen
+
+# terrain_rules/panel.rs
+# regia-source: 26addfc0d7faa251
+ed-terrain-rules-contribution-weight = Beitragsgewicht
+
+# terrain_rules/panel.rs
+# regia-source: ba681eb2ed9e3528
+ed-terrain-rules-density = Dichte (0 bis 1)
+
+# terrain_rules/panel.rs
+# regia-source: 9c04e9613ee07dad
+ed-terrain-rules-exclusion-radius = Ausschlussradius (m)
+
+# terrain_rules/panel.rs
+# regia-source: 14a0dbeea2fc95a6
+ed-terrain-rules-existing-scatter-class = Vorhandene Streuklasse
+
+# terrain_rules/panel.rs
+# regia-source: e853c0f437f1a81a
+ed-terrain-rules-fallback-layer = Ersatzebene
+
+# terrain_rules/panel.rs
+# regia-source: db1595f5c742dfbb
+ed-terrain-rules-input = Eingabe
+
+# terrain_rules/panel.rs
+# regia-source: 8e40ca320a91a413
+ed-terrain-rules-inside-falloff = Innerer Abfall
+
+# terrain_rules/panel.rs
+# regia-source: 025439da8b547ed8
+ed-terrain-rules-instances = { $count ->
+        [one] { $count } Instanz
+       *[other] { $count } Instanzen
+    }
+
+# terrain_rules/panel.rs
+# regia-source: 1102c6a37e20dbd6
+ed-terrain-rules-layer-and-scatter-rules = Ebenen- und Streuregeln
+
+# terrain_rules/panel.rs
+# regia-source: 137c0761c2a03127
+ed-terrain-rules-layer-rule-name = Name der Ebenenregel
+
+# terrain_rules/panel.rs
+# regia-source: d26d0be3e1eb3def
+ed-terrain-rules-live-preview = Live-Vorschau
+
+# terrain_rules/panel.rs
+# regia-source: ffdf9e28249a0772
+ed-terrain-rules-load-rules = Regeln laden
+
+# terrain_rules/panel.rs
+# regia-source: 39f9945316f99f82
+ed-terrain-rules-material-layers = Materialebenen
+
+# terrain_rules/panel.rs
+# regia-source: 00decbd8fed4f501
+ed-terrain-rules-maximum = Maximum
+
+# terrain_rules/panel.rs
+# regia-source: eb4eae68d45315b7
+ed-terrain-rules-minimum = Minimum
+
+# terrain_rules/panel.rs
+# regia-source: a5d3e54353c86708
+ed-terrain-rules-minimum-spacing = Mindestabstand (m)
+
+# terrain_rules/panel.rs
+# regia-source: 7404a91c04ce88ae
+ed-terrain-rules-move-rule-down = Regel nach unten
+
+# terrain_rules/panel.rs
+# regia-source: 928225377e04dcdb
+ed-terrain-rules-move-rule-up = Regel nach oben
+
+# terrain_rules/panel.rs
+# regia-source: b53a7f18147d9d77
+ed-terrain-rules-no-terrain = Kein Terrain im Level.
+
+# terrain_rules/panel.rs
+# regia-source: 242ea6b3d24e758f
+ed-terrain-rules-preview-rule-and-result = Regel und Ergebnis als Vorschau
+
+# terrain_rules/panel.rs
+# regia-source: 7910065abc2ae5bc
+ed-terrain-rules-remove-range = Bereich entfernen
+
+# terrain_rules/panel.rs
+# regia-source: 440fb245df9f0819
+ed-terrain-rules-remove-rule = Regel entfernen
+
+# terrain_rules/panel.rs
+# regia-source: aadefcee9af58322
+ed-terrain-rules-rule-file = Terrain-Regeldatei
+
+# terrain_rules/panel.rs
+# regia-source: 644a03ccfe6e3e5b
+ed-terrain-rules-rule-order = Regelreihenfolge
+
+# terrain_rules/panel.rs
+# regia-source: bb9cddb88ec4be88
+ed-terrain-rules-rule-seed = Regel-Seed
+
+# terrain_rules/panel.rs
+# regia-source: 4aff6c1992cd3ecf
+ed-terrain-rules-save-rules = Regeln speichern
+
+# terrain_rules/panel.rs
+# regia-source: cbf1877c149bf9e1
+ed-terrain-rules-scatter = Streuung
+
+# terrain_rules/panel.rs
+# regia-source: 55f16f50ca4028a5
+ed-terrain-rules-scatter-class = Streuklasse
+
+# terrain_rules/panel.rs
+# regia-source: d8c36352c383be94
+ed-terrain-rules-scatter-rule-name = Name der Streuregel
+
+# terrain_rules/panel.rs
+# regia-source: 5788d224d55d340c
+ed-terrain-rules-seed = Seed
+
+# terrain_rules/panel.rs
+# regia-source: d796c7c1c7789556
+ed-terrain-rules-selected-rule-mask = Maske der ausgewählten Regel
+
+# terrain_rules/panel.rs
+# regia-source: 8d3b67721fb36596
+ed-terrain-rules-skipped-rules = Übersprungene Regeln: { $missing }
+
+# terrain_rules/panel.rs
+# regia-source: 5def54fb2cc0e40d
+ed-terrain-rules-target-layer = Zielebene
 
 # terrain_source_import.rs
 # regia-source: b8f855b49234b81b
@@ -28409,13 +34992,65 @@ ed-thumb-cache-refresh-thumbnail = Vorschaubild aktualisieren
 # regia-source: 252e19cf60a748e0
 ed-thumb-cache-use-the-active-viewport-s = Ansicht des aktiven Viewports, quadratisch zugeschnitten, als Bild dieses Assets verwenden
 
+# toolbar_chrome.rs
+# regia-source: 066b0883816157a1
+ed-toolbar-chrome-snapping = Einrasten
+
+# toolbar_chrome.rs
+# regia-source: ebbaf0c200abdca7
+ed-toolbar-chrome-snapping-hint = Gizmo-Ziehen an Raster-, Winkel- und Skalierungsschritten einrasten; Strg gedrückt halten kehrt es um
+
+# toolbar_chrome.rs
+# regia-source: 88fbb890e9d6ae03
+ed-toolbar-chrome-space-hint = Das Gizmo zwischen Welt- und lokalen Achsen umschalten
+
+# toolbar_chrome.rs
+# regia-source: c68209c14262ed1e
+ed-toolbar-chrome-space-local = Lokale Koordinaten
+
+# toolbar_chrome.rs
+# regia-source: ef4d13e0b687a429
+ed-toolbar-chrome-space-name = Transformationsbezug: { $space }
+
+# toolbar_chrome.rs
+# regia-source: b08e2bde46ed14d9
+ed-toolbar-chrome-space-world = Weltkoordinaten
+
+# toolbar_chrome.rs
+# regia-source: f327349ea98d39cf
+ed-toolbar-chrome-tool-name = Werkzeug { $tool }
+
+# tools/panel.rs
+# regia-source: d297842fb97d4be8
+ed-tools-cancel-restart = Neustart abbrechen
+
 # tools/panel.rs
 # regia-source: 2cd6d7922ac3a57e
 ed-tools-found = { $len } gefunden
 
 # tools/panel.rs
+# regia-source: 2ee366cbb0141712
+ed-tools-grant-allow = Zulassen
+
+# tools/panel.rs
+# regia-source: 0fceb1d5da7cf2f5
+ed-tools-grant-refuse = Ablehnen
+
+# tools/images.rs
+# regia-source: 2b71ebd4732fd0ea
+ed-tools-image-loading = Bild wird geladen…
+
+# tools/images.rs
+# regia-source: 2c330276a0294f88
+ed-tools-image-unavailable = Bild nicht verfügbar: { $error }
+
+# tools/panel.rs
 # regia-source: 70a883de3ad2ba79
 ed-tools-kill = Beenden erzwingen
+
+# tools/panel.rs
+# regia-source: abf2ab4ffd8eee85
+ed-tools-last-crash = Letzter Absturz (Start { $launch }): { $reason }
 
 # tools/panel.rs
 # regia-source: 512957aa09384646
@@ -28434,12 +35069,35 @@ ed-tools-methods = Methoden ({ $len })
 ed-tools-no-tool-manifests-put-an = Keine Werkzeug-Manifeste. Legen Sie eine <id>.tool.toml in <project>/.regia/tools/, im Werkzeugordner des Benutzers oder in einem REGIA_TOOL_PATH-Ordner ab.
 
 # tools/panel.rs
+# regia-source: d6038295ac476918
+ed-tools-no-tools-installed = (keine Werkzeuge installiert)
+# regia-source: 2eb8a231dea23b59
+ed-tools-not-installed = Werkzeug „{ $id }“ ist nicht installiert.
+# regia-source: cfc05efe1daf94c1
+ed-tools-not-installed-hint = Installieren Sie dieses Out-of-Process-Add-on oder legen Sie { $id }.tool.toml im Werkzeugordner ab und aktualisieren Sie.
+# regia-source: 956e0667b23c9e4d
+ed-tools-open-extensions = Erweiterungen öffnen
+# tools/panel.rs
 # regia-source: 9caf8ba4e28a64b0
 ed-tools-open-in-browser = Im Browser öffnen
 
+# regia-source: ad3733ac0782ce37
+ed-tools-open-tab = In Tab öffnen
 # tools/panel.rs
 # regia-source: 7b7163270e57e8b4
 ed-tools-refresh = Aktualisieren
+
+# tools/panel.rs
+# regia-source: 8866381b335bf4d9
+ed-tools-restart-gave-up = Kein Neustart: Das Werkzeug ist nach { $max } Neustarts in Folge abgestürzt. Nach der Behebung erneut starten.
+
+# tools/panel.rs
+# regia-source: 60f482eb38de55cb
+ed-tools-restart-in = Neustart in { $secs } s (Neustart { $n } von { $max })
+
+# tools/panel.rs
+# regia-source: eafa35edffed5f5a
+ed-tools-restart-off = Automatischer Neustart ist aus; in einem Manifest im Format 2 schaltet restart = on-crash unter launch ihn ein.
 
 # tools/panel.rs
 # regia-source: 021cac5f5314343a
@@ -28524,6 +35182,13 @@ ed-transform-reset-reset-scale = Skalierung zurücksetzen
 # transform_reset.rs
 # regia-source: 6b9b56d565525561
 ed-transform-reset-status = { $what }: { $count } Entities
+
+# tune_pins.rs
+# regia-source: 9c28fb27d96cd63d
+ed-tune-pins-stop-offer = { $count ->
+        [one] { $count } Tuning-Änderung. Behalte sie oder stoppe erneut, um sie zu verwerfen.
+       *[other] { $count } Tuning-Änderungen. Behalte sie oder stoppe erneut, um sie zu verwerfen.
+    }
 
 # ui_anim_panel.rs
 # regia-source: 04007461e7cca6b4
@@ -29712,8 +36377,8 @@ ed-universal-search-type-to-search-or-start = Tippen, um zu suchen, oder mit a: 
 ed-universal-search-up-down-preview-enter-open-alt = Up/Down: Vorschau   Enter: öffnen   Esc: schließen und wiederherstellen   Tab: vervollständigen   Alt+A: beim Durchblättern anwenden   Alt+G: Raster
 
 # utility_editor/panel.rs
-# regia-source: 73b7bef802029b5a
-ed-utility-editor-a-detutility-ron-catalogue-runs = Ein .detutility.ron-Katalog läuft in der Lockstep-Simulation des Hosts; seine Live-Ansicht stammt aus dem Explain-Aufruf der Simulation. Nutzen Sie die Vorschau, um eingegebene Eingaben zu bewerten.
+# regia-source: 22a103482130637c
+ed-utility-editor-a-detutility-ron-catalogue-runs = Diese Zeilen sind die Katalog-Erklärung der eingegebenen Werte (Eingabe, Rohwert, Kurvenausgabe). Der Explain-Aufruf der Lockstep-Simulation ist davon getrennt.
 
 # utility_editor/panel.rs
 # regia-source: d3ae53600644110c
@@ -29907,9 +36572,429 @@ ed-utility-panel-agent-error-code = Agent-Fehlercode: { $n }
 # regia-source: d5862fafbeac89e6
 ed-utility-panel-click-the-panel-or-press = Klicken Sie auf das Panel oder drücken Sie Tab, um es zu erreichen; Escape kehrt zum Editor zurück.
 
+# uv_editor/panel.rs
+# regia-source: c980855a000b76ea
+ed-uv-editor-align-bottom = Unten
+
+# uv_editor/panel.rs
+# regia-source: 41456e35a36d30d8
+ed-uv-editor-align-ch = Mitte H
+
+# uv_editor/panel.rs
+# regia-source: 41457c35a36d48a2
+ed-uv-editor-align-cv = Mitte V
+
+# uv_editor/panel.rs
+# regia-source: a5c371b4bb75e590
+ed-uv-editor-align-left = Links
+
+# uv_editor/panel.rs
+# regia-source: 366991b9c9287765
+ed-uv-editor-align-right = Rechts
+
+# uv_editor/panel.rs
+# regia-source: 6d02dc19e21eb49c
+ed-uv-editor-align-top = Oben
+
+# uv_editor/panel.rs
+# regia-source: 44319359c5b137b2
+ed-uv-editor-anchor-last = Anker: Letzter
+
+# uv_editor/panel.rs
+# regia-source: 2224d075691a1148
+ed-uv-editor-anchor-sel = Anker: Auswahl
+
+# uv_editor/panel.rs
+# regia-source: 810efc133fb5639a
+ed-uv-editor-anchor-tile = Anker: Kachel
+
+# uv_editor/panel.rs
+# regia-source: 82360c106b880180
+ed-uv-editor-angle-label = Winkel°:
+
+# uv_editor/panel.rs
+# regia-source: 25a330020907d5a9
+ed-uv-editor-auto-unwrap = Automatisch abwickeln
+
+# uv_editor/panel.rs
+# regia-source: 1ea20aaf710ba3de
+ed-uv-editor-auto-unwrap-bg = Automatisch abwickeln (asynchron)
+
+# uv_editor/panel.rs
+# regia-source: 2ceb11be2290bb1b
+ed-uv-editor-cancel-unwrap = Abbrechen
+
+# uv_editor/panel.rs
+# regia-source: fca6d4f8326f0340
+ed-uv-editor-canvas-name = 2D-UV-Layout-Fläche
+
+# uv_editor/panel.rs
+# regia-source: f9aee319a006c9b4
+ed-uv-editor-channel-add = Hinzufügen
+
+# uv_editor/panel.rs
+# regia-source: 3687049d1af562c4
+ed-uv-editor-channel-copy = Kopieren
+
+# uv_editor/panel.rs
+# regia-source: dc673e73b5c13aea
+ed-uv-editor-channel-delete = Löschen
+
+# uv_editor/panel.rs
+# regia-source: 0899e89151d901d5
+ed-uv-editor-channel-nth = UV{ $idx }
+
+# uv_editor/panel.rs
+# regia-source: 624b31e8020a1471
+ed-uv-editor-channel-render = UV0 (Render)
+
+# uv_editor/panel.rs
+# regia-source: 7d3961a69af6b821
+ed-uv-editor-channel-set-render = Als Render setzen
+
+# uv_editor/panel.rs
+# regia-source: fb75b91ce186497d
+ed-uv-editor-channels-heading = Kanäle:
+
+# uv_editor/panel.rs
+# regia-source: ec54ab38203684b3
+ed-uv-editor-checker-density = Dichte:
+
+# uv_editor/panel.rs
+# regia-source: 12a2136a914dfb41
+ed-uv-editor-checker-preview = 3D-Schachbrett
+
+# uv_editor/panel.rs
+# regia-source: 6cb6e22741c85fcb
+ed-uv-editor-clear-previews = Vorschauen löschen
+
+# uv_editor/panel.rs
+# regia-source: b4f1dffbb6be6302
+ed-uv-editor-clear-seams = Löschen
+
+# uv_editor/panel.rs
+# regia-source: 5ff7af5d2e274899
+ed-uv-editor-convert-model = In Modelldokument umwandeln
+
+# uv_editor/panel.rs
+# regia-source: 0bc31719aa7a8f43
+ed-uv-editor-cut = Schneiden
+
+# uv_editor/panel.rs
+# regia-source: d490fd5f770fa079
+ed-uv-editor-dist-h = Verteilen H
+
+# uv_editor/panel.rs
+# regia-source: 41456e35a36d30d8
+ed-uv-editor-dist-hc = Mitte H
+
+# uv_editor/panel.rs
+# regia-source: d491175f770fcca7
+ed-uv-editor-dist-v = Verteilen V
+
+# uv_editor/panel.rs
+# regia-source: 41457c35a36d48a2
+ed-uv-editor-dist-vc = Mitte V
+
+# uv_editor/panel.rs
+# regia-source: aec8427b8c862ea2
+ed-uv-editor-empty-hint = Öffnen Sie eine .model.ron oder ein Mesh über UV-Layout bearbeiten im Content-Browser, oder legen Sie im Modellmodus ein Modell an.
+
+# uv_editor/panel.rs
+# regia-source: 9303971aa5271c3a
+ed-uv-editor-empty-title = Im UV-Editor ist kein Modelldokument geöffnet.
+
+# uv_editor/panel.rs
+# regia-source: 15c80ed612343733
+ed-uv-editor-frame-all = Alles einrahmen (A)
+
+# uv_editor/panel.rs
+# regia-source: 793d5681aef18e1f
+ed-uv-editor-frame-sel = Auswahl einrahmen (F)
+
+# uv_editor/panel.rs
+# regia-source: f7ed522573335d4d
+ed-uv-editor-lightmap-note = (Lightmap-UV2 gehört zum Baker und wird hier nicht bearbeitet)
+
+# uv_editor/panel.rs
+# regia-source: 6906ba56555fa8b3
+ed-uv-editor-margin-label = Rand:
+
+# uv_editor/panel.rs
+# regia-source: 49c940aecfef3ea0
+ed-uv-editor-mark-seams = Markieren
+
+# uv_editor/panel.rs
+# regia-source: 6503256c2de2745c
+ed-uv-editor-mode-edge = Kante
+
+# uv_editor/panel.rs
+# regia-source: 427b795d28c19eec
+ed-uv-editor-mode-island = Insel
+
+# uv_editor/panel.rs
+# regia-source: 6db209aee4a18a9c
+ed-uv-editor-mode-mesh = Mesh
+
+# uv_editor/panel.rs
+# regia-source: 6d13d119e22d151e
+ed-uv-editor-mode-triangle = Dreieck
+
+# uv_editor/panel.rs
+# regia-source: 204885836927e7c7
+ed-uv-editor-mode-vertex = Eckpunkt
+
+# uv_editor/panel.rs
+# regia-source: 6dfe59db8ae67fba
+ed-uv-editor-pack-apply = Inseln packen
+
+# uv_editor/panel.rs
+# regia-source: f2a69a199c808e4c
+ed-uv-editor-pack-fit = Einpassen
+
+# uv_editor/panel.rs
+# regia-source: 951513541bd6282c
+ed-uv-editor-pack-keep-tile = Kachel behalten
+
+# uv_editor/panel.rs
+# regia-source: 1e5ff0f50c741122
+ed-uv-editor-pack-mirror = Spiegeln
+
+# uv_editor/panel.rs
+# regia-source: 2098db21bc6fce81
+ed-uv-editor-pack-repack = Neu packen
+
+# uv_editor/panel.rs
+# regia-source: 1a3c29d2bbd5f092
+ed-uv-editor-pack-rescale = Skalieren
+
+# uv_editor/panel.rs
+# regia-source: f5197db2d5f2926a
+ed-uv-editor-pack-rotate = Drehen
+
+# uv_editor/panel.rs
+# regia-source: ae4f7c13b7ec18ff
+ed-uv-editor-pack-stack = Stapeln
+
+# uv_editor/panel.rs
+# regia-source: 1dcd8abcbdbe83de
+ed-uv-editor-pivot-custom = Pivot: Benutzerdefiniert
+
+# uv_editor/panel.rs
+# regia-source: b6c0dae373b4cd9d
+ed-uv-editor-pivot-island = Pivot: Inseln
+
+# uv_editor/panel.rs
+# regia-source: e301719233eb181f
+ed-uv-editor-pivot-origin = Pivot: Ursprung
+
+# uv_editor/panel.rs
+# regia-source: 1fec4bd91685ee3b
+ed-uv-editor-pivot-sel = Pivot: Auswahl
+
+# uv_editor/panel.rs
+# regia-source: 16564e19b102f152
+ed-uv-editor-proj-box = Quader
+
+# uv_editor/panel.rs
+# regia-source: 508151e60612c66f
+ed-uv-editor-proj-cylinder = Zylinder
+
+# uv_editor/panel.rs
+# regia-source: f2a69a199c808e4c
+ed-uv-editor-proj-fit = Einpassen
+
+# uv_editor/panel.rs
+# regia-source: 2ad10257c6ad8294
+ed-uv-editor-proj-gizmo = 3D-Gizmo
+
+# uv_editor/panel.rs
+# regia-source: d5a1146dab706261
+ed-uv-editor-proj-planar = Planar
+
+# uv_editor/panel.rs
+# regia-source: 282049f502eac1de
+ed-uv-editor-project-apply = Projizieren
+
+# uv_editor/panel.rs
+# regia-source: 2996d3f140d810cf
+ed-uv-editor-readonly-banner = Schreibgeschützte Vorschau eines importierten Meshes. Wandeln Sie sie in ein Modelldokument um, um UVs zu bearbeiten und zu speichern.
+
+# uv_editor/panel.rs
+# regia-source: 33f85f24c0f5f008
+ed-uv-editor-save = Speichern
+
+# uv_editor/panel.rs
+# regia-source: 1b961fe8dba6add6
+ed-uv-editor-save-dirty = Speichern *
+
+# uv_editor/panel.rs
+# regia-source: 30081f846ed37f4d
+ed-uv-editor-save-path-label = Modellpfad:
+
+# uv_editor/panel.rs
+# regia-source: 90fbe44f745f7107
+ed-uv-editor-seams-from-islands = Aus Inseln
+
+# uv_editor/panel.rs
+# regia-source: 59e22d3fc5047b27
+ed-uv-editor-section-align = Ausrichten und verteilen
+
+# uv_editor/panel.rs
+# regia-source: 2e0c0d19ed0b3fa0
+ed-uv-editor-section-pack = Packen
+
+# uv_editor/panel.rs
+# regia-source: 537800fc7398be3e
+ed-uv-editor-section-seams = Nähte und Teilen
+
+# uv_editor/panel.rs
+# regia-source: c1fff4f356dfb2fb
+ed-uv-editor-section-transform = Transformation
+
+# uv_editor/panel.rs
+# regia-source: 70a1d909da11b2b1
+ed-uv-editor-section-unwrap = Abwickeln und projizieren
+
+# uv_editor/panel.rs
+# regia-source: a711bd817b1e8f55
+ed-uv-editor-select-label = Auswahl:
+
+# uv_editor/panel.rs
+# regia-source: 9844a819fa9b1c36
+ed-uv-editor-sew = Nähen
+
+# uv_editor/panel.rs
+# regia-source: 84702163277027a4
+ed-uv-editor-split-bowties = Bowties teilen
+
+# uv_editor/panel.rs
+# regia-source: dad755fa78ff3d03
+ed-uv-editor-split-tris = Dreiecke teilen
+
+# uv_editor/panel.rs
+# regia-source: 9dac9497c336f089
+ed-uv-editor-stats-line = Inseln: { $islands } | Nähte: { $seams } | Dehnung: { $stretch } | Überlappung: { $overlap } | Bowties: { $bowties }
+
+# uv_editor/panel.rs
+# regia-source: 0e996d089bab2dc1
+ed-uv-editor-tiles-line = Kacheln: { $tiles }
+
+# uv_editor/panel.rs
+# regia-source: 25e1a07e454c2c11
+ed-uv-editor-toggle-grid = Raster
+
+# uv_editor/panel.rs
+# regia-source: 7ed143cddb1bffa8
+ed-uv-editor-toggle-overlap = Überlappung
+
+# uv_editor/panel.rs
+# regia-source: 5ddc77765c6ed4e0
+ed-uv-editor-toggle-rulers = Lineale
+
+# uv_editor/panel.rs
+# regia-source: 3b711f969f629d40
+ed-uv-editor-toggle-seams = Nähte
+
+# uv_editor/panel.rs
+# regia-source: 82ecc924edf6cb1d
+ed-uv-editor-toggle-snap = Einrasten
+
+# uv_editor/panel.rs
+# regia-source: 1749014f3f87fa6a
+ed-uv-editor-toggle-stretch = Dehnung
+
+# uv_editor/panel.rs
+# regia-source: f9c2d219a01755db
+ed-uv-editor-tx-abs = Abs
+
+# uv_editor/panel.rs
+# regia-source: b8f855b49234b81b
+ed-uv-editor-tx-apply = Anwenden
+
+# uv_editor/panel.rs
+# regia-source: 09318407b5c4291e
+ed-uv-editor-tx-du = U:
+
+# uv_editor/panel.rs
+# regia-source: 093b8607b5cc8109
+ed-uv-editor-tx-dv = V:
+
+# uv_editor/panel.rs
+# regia-source: 9a55ebb0ef30dc52
+ed-uv-editor-tx-rot = Dreh°:
+
+# uv_editor/panel.rs
+# regia-source: 82de55195d6c1a7d
+ed-uv-editor-tx-su = sU:
+
+# uv_editor/panel.rs
+# regia-source: 82d453195d63c292
+ed-uv-editor-tx-sv = sV:
+
+# uv_editor/panel.rs
+# regia-source: 5bb297d85a6de998
+ed-uv-editor-unwrap-angle = Winkel
+
+# uv_editor/panel.rs
+# regia-source: da63104ca6120bac
+ed-uv-editor-unwrap-conformal = Konform
+
+# uv_editor/panel.rs
+# regia-source: 19e84b851836664f
+ed-uv-editor-unwrap-fast = Schnell
+
+# uv_editor/panel.rs
+# regia-source: 079911850d8f6b47
+ed-uv-editor-unwrap-foil = Foil
+
+# uv_editor/panel.rs
+# regia-source: 329cc34e41569017
+ed-uv-editor-unwrap-keep-seams = Abwickeln (Nähte behalten)
+
 # vcs/panel.rs
 # regia-source: 5d515a04f8d33a5c
 ed-vcs-all-history = Gesamter Verlauf
+
+# vcs/panel.rs
+# regia-source: bfffa922156fc35b
+ed-vcs-already-up-to-date-with = Bereits auf dem Stand von { $branch }
+
+# vcs/panel.rs
+# regia-source: 55baf8d29f728cc0
+ed-vcs-amend = Amend
+
+# vcs/panel.rs
+# regia-source: 1423122c55767143
+ed-vcs-amend-keeping-its-message = Den letzten Commit durch seine Änderungen plus die vorgemerkten ersetzen und seine Nachricht behalten?
+
+# vcs/panel.rs
+# regia-source: ef5a272ad3c51c53
+ed-vcs-amend-last-commit = Letzten Commit ändern …
+
+# vcs/panel.rs
+# regia-source: 653e69ec6f7f21ee
+ed-vcs-amend-with-the-message-above = Den letzten Commit durch seine Änderungen plus die vorgemerkten ersetzen, mit der Nachricht oben?
+
+# vcs/panel.rs
+# regia-source: e641f546e47a5294
+ed-vcs-amended-the-last-commit = Letzter Commit geändert: { $id }
+
+# vcs/panel.rs
+# regia-source: fbb1ced7bd142879
+ed-vcs-applied-stash-entry = Stash-Eintrag { $index } angewendet
+
+# vcs/panel.rs
+# regia-source: b8f855b49234b81b
+ed-vcs-apply = Anwenden
+
+# vcs/panel.rs
+# regia-source: f3e06950bfb470ae
+ed-vcs-author-email = Autor-E-Mail
+
+# vcs/panel.rs
+# regia-source: d37c2d17004883a9
+ed-vcs-author-name = Autorname
 
 # vcs/panel.rs
 # regia-source: 5713ea38ac0c2583
@@ -29918,6 +37003,10 @@ ed-vcs-binary-file-changed-before-after = Binärdatei geändert: { $n } vorher, 
 # vcs/panel.rs
 # regia-source: 7a07940a2b62f185
 ed-vcs-branch = Branch
+
+# vcs/panel.rs
+# regia-source: f40f6942533e27a9
+ed-vcs-bring-back-stash-entry = Stash-Eintrag { $index } zurückholen; er bleibt in der Liste
 
 # vcs/locks.rs
 # regia-source: 2ceb11be2290bb1b
@@ -29956,6 +37045,30 @@ ed-vcs-committed-and-still-locked-by = Committet und weiterhin von Ihnen gesperr
 ed-vcs-create-branch = Branch erstellen
 
 # vcs/panel.rs
+# regia-source: dc673e73b5c13aea
+ed-vcs-delete = Löschen
+
+# vcs/panel.rs
+# regia-source: d502aa201cacdc5f
+ed-vcs-delete-anyway = Trotzdem löschen
+
+# vcs/panel.rs
+# regia-source: d65ea2be3d777c3e
+ed-vcs-delete-branch = Branch löschen …
+
+# vcs/panel.rs
+# regia-source: 336346e6bbfd80a0
+ed-vcs-delete-branch-this-cannot-be = Branch { $branch } löschen? Dies kann nicht rückgängig gemacht werden.
+
+# vcs/panel.rs
+# regia-source: 9bf403a6e535ca39
+ed-vcs-delete-stash-entry = Stash-Eintrag { $index } löschen
+
+# vcs/panel.rs
+# regia-source: bc6c2c62cfebb8b8
+ed-vcs-deleted-branch = Branch { $branch } gelöscht
+
+# vcs/panel.rs
 # regia-source: f48ac77358c2843a
 ed-vcs-diff = Diff
 
@@ -29978,6 +37091,30 @@ ed-vcs-discard-the-unstaged-changes-to = Die nicht vorgemerkten Änderungen an {
        *[other] { $len } Dateien
     } verwerfen? Nicht verfolgte Dateien werden gelöscht. Dies kann nicht rückgängig gemacht werden.
 
+# vcs/panel.rs
+# regia-source: 12b427464794ca03
+ed-vcs-fetch = Abrufen
+
+# vcs/panel.rs
+# regia-source: cf57997f9f4223a8
+ed-vcs-drop = Entfernen …
+
+# vcs/panel.rs
+# regia-source: 1c30a872de45cf8c
+ed-vcs-drop-confirm = Entfernen
+
+# vcs/panel.rs
+# regia-source: 17daf9b6cc78a5c0
+ed-vcs-drop-stash-entry-this-cannot = Stash-Eintrag { $index } entfernen? Seine Änderungen gehen verloren. Dies kann nicht rückgängig gemacht werden.
+
+# vcs/panel.rs
+# regia-source: 4a0ae1f8934857e0
+ed-vcs-dropped-stash-entry = Stash-Eintrag { $index } entfernt
+
+# vcs/panel.rs
+# regia-source: c579197273ff9559
+ed-vcs-fast-forwarded-to = Per Fast-Forward auf { $branch } aktualisiert
+
 # vcs/locks.rs
 # regia-source: 70ae55e004ee6096
 ed-vcs-file-lock = Dateisperre
@@ -29985,6 +37122,14 @@ ed-vcs-file-lock = Dateisperre
 # vcs/locks.rs
 # regia-source: 265bb80ed322447f
 ed-vcs-file-locks = Dateisperren
+
+# vcs/panel.rs
+# regia-source: bd6732c0b8ce250d
+ed-vcs-give-both-the-author-name = Geben Sie sowohl den Autornamen als auch die E-Mail an, oder keines von beiden.
+
+# vcs/panel.rs
+# regia-source: 740c5f652e6c90a5
+ed-vcs-has-commits-that-are-not = { $branch } hat Commits, die nicht in { $current } sind. Trotzdem löschen und sie verlieren?
 
 # vcs/panel.rs
 # regia-source: 58c754018ec47b5f
@@ -30031,6 +37176,22 @@ ed-vcs-locked-by = { $path }: gesperrt von { $who }
 ed-vcs-locked-by-someone-else = Von jemand anderem gesperrt
 
 # vcs/panel.rs
+# regia-source: 0e0a962e81f739c7
+ed-vcs-merge = Zusammenführen
+
+# vcs/panel.rs
+# regia-source: c6b04dbe0135b63d
+ed-vcs-merge-into-conflicts-undo-the = { $branch } in { $current } zusammenführen? Ein Merge mit Konflikten wird rückgängig gemacht und ändert nichts.
+
+# vcs/panel.rs
+# regia-source: a34b5d3809ce8376
+ed-vcs-merge-into-current = In den aktuellen zusammenführen …
+
+# vcs/panel.rs
+# regia-source: 94206d2e22ed3533
+ed-vcs-merged = { $branch } zusammengeführt
+
+# vcs/panel.rs
 # regia-source: f3a026d0ffa5d49b
 ed-vcs-new-branch = Neuer Branch
 
@@ -30046,6 +37207,14 @@ ed-vcs-no-commits = Keine Commits.
 # regia-source: 627c70c9c5699608
 ed-vcs-no-file-is-locked = Keine Datei ist gesperrt.
 
+# vcs/panel.rs
+# regia-source: 9a577d2cfb01447f
+ed-vcs-no-stashed-changes = Keine zurückgestellten Änderungen.
+
+# vcs/panel.rs
+# regia-source: 8c36545f724b9460
+ed-vcs-none = (keine)
+
 # vcs/locks.rs
 # regia-source: 275772c501fb3b2e
 ed-vcs-not-now = Nicht jetzt
@@ -30058,6 +37227,22 @@ ed-vcs-ok = OK
 # regia-source: acf2ab6960f220bb
 ed-vcs-open-problems = Probleme öffnen
 
+# vcs/panel.rs
+# regia-source: 96b1fe1a2884509e
+ed-vcs-pull = Pull
+
+# vcs/panel.rs
+# regia-source: 970d041a28d1067d
+ed-vcs-push = Push
+
+# vcs/panel.rs
+# regia-source: cc7a3682dd25ae19
+ed-vcs-optional = Optional
+
+# vcs/panel.rs
+# regia-source: 205433316916fe9f
+ed-vcs-other-branch = Anderer Branch
+
 # vcs/locks.rs
 # regia-source: 7416a1c745d0f49a
 ed-vcs-reading-the-file-locks = Dateisperren werden gelesen …
@@ -30067,8 +37252,16 @@ ed-vcs-reading-the-file-locks = Dateisperren werden gelesen …
 ed-vcs-refresh = Aktualisieren
 
 # vcs/panel.rs
+# regia-source: eba2447f904155a8
+ed-vcs-replace-the-last-commit-with = Den letzten Commit durch seine Änderungen plus die vorgemerkten ersetzen
+
+# vcs/panel.rs
 # regia-source: 290abf0ec71473dd
 ed-vcs-revision-control = Versionsverwaltung
+
+# vcs/panel.rs
+# regia-source: 04a0f977dd56e859
+ed-vcs-revision-control-is-set-up = Versionsverwaltung ist eingerichtet: { $count } Dateien im ersten Commit
 
 # vcs/mod.rs
 # regia-source: adfe8e0dff96249d
@@ -30081,6 +37274,18 @@ ed-vcs-revision-control-view-revision-control = Versionsverwaltung (Ansicht ▸ 
 # vcs/locks.rs
 # regia-source: e6f927e031be6539
 ed-vcs-save-anyway-as-a-copy = Trotzdem als Kopie speichern
+
+# vcs/panel.rs
+# regia-source: 79f6798577a807a2
+ed-vcs-set-the-uncommitted-changes-aside = Die nicht committeten Änderungen des Projekts beiseitelegen, neue Dateien eingeschlossen; die Dateien kehren zum letzten Commit zurück
+
+# vcs/panel.rs
+# regia-source: 58705f696cdee70c
+ed-vcs-set-up-revision-control = Versionsverwaltung einrichten
+
+# vcs/panel.rs
+# regia-source: a909d5a43c63976d
+ed-vcs-setup-creates-a-git-repository = Das Einrichten legt ein Git-Repository im Projektordner an, ignoriert Build-Ausgaben und den benutzerspezifischen Editor-Zustand, speichert Binär-Assets mit Git LFS (sperrbar) und committet das Projekt.
 
 # vcs/panel.rs
 # regia-source: 8a70f528f4c2fd0e
@@ -30099,12 +37304,32 @@ ed-vcs-stage = Vormerken
 ed-vcs-staged = Vorgemerkt ({ $len })
 
 # vcs/panel.rs
+# regia-source: 3278da57dfcb17b3
+ed-vcs-stash-changes = Änderungen stashen
+
+# vcs/panel.rs
+# regia-source: 13199c61e3b67245
+ed-vcs-stash-message = Stash-Nachricht
+
+# vcs/panel.rs
+# regia-source: f963ae936353cedd
+ed-vcs-stashed-the-changes-as = Änderungen als Eintrag { $index } gestasht
+
+# vcs/panel.rs
+# regia-source: 19148e9416eed122
+ed-vcs-stashes = Stashes
+
+# vcs/panel.rs
 # regia-source: c7684b8eb654a37a
 ed-vcs-structural = Strukturell
 
 # vcs/panel.rs
 # regia-source: 2492f5fb1b05b45e
 ed-vcs-text = Text
+
+# vcs/panel.rs
+# regia-source: edad9ba285565580
+ed-vcs-the-author-is-needed-only = Der Autor wird nur benötigt, wenn Git keinen Benutzernamen und keine E-Mail konfiguriert hat
 
 # vcs/panel.rs
 # regia-source: db5dceb070e2b518
@@ -30133,6 +37358,10 @@ ed-vcs-unlock-committed-files = Committete Dateien entsperren
 # vcs/panel.rs
 # regia-source: 8c12d8939e4e4834
 ed-vcs-unstage = Vormerkung aufheben
+
+# vcs/panel.rs
+# regia-source: 013c214733267410
+ed-vcs-upstream-counts = { $upstream }: { $ahead } voraus, { $behind } zurück
 
 # vcs/panel.rs
 # regia-source: 3339a496d940adf8
@@ -30378,8 +37607,8 @@ ed-vehicle-tuning-panel-none = keine
 ed-vehicle-tuning-panel-not-riding-ride-spawns-the = nicht in Fahrt: Fahren setzt das Motorrad aufrecht auf das ebene Testgelände
 
 # vehicle_tuning_panel.rs
-# regia-source: ac415342bddfb5fb
-ed-vehicle-tuning-panel-not-riding-ride-spawns-the-2 = nicht in Fahrt: Fahren setzt den Rumpf in seiner Fahrhöhe auf das ebene Testgelände
+# regia-source: 64b0cf61319d3fb4
+ed-vehicle-tuning-panel-not-riding-ride-spawns-the-2 = nicht in Fahrt: Fahren setzt den Rumpf in seiner Fahrhöhe auf die gewählte Teststrecke
 
 # vehicle_tuning_panel.rs
 # regia-source: 1f7698c061c208c9
@@ -31410,6 +38639,26 @@ ed-viewport-lod-hint = Jedes Mesh mit Detailstufen im aktiven Panel auf einer St
 ed-viewport-lod-level = Stufe { $level }
 
 # viewport.rs
+# regia-source: d3ab206ff59b3223
+ed-viewport-matcap = Matcap
+
+# viewport.rs
+# regia-source: 2cd0e0182b224b7a
+ed-viewport-matcap-custom-active = Benutzerdefiniert: { $label }
+
+# viewport.rs
+# regia-source: a0b106b35b1b1c3e
+ed-viewport-matcap-image = Matcap-Bild
+
+# viewport.rs
+# regia-source: d3ff35fa0c8a1f69
+ed-viewport-matcap-load-custom = Benutzerdefiniertes Bild laden...
+
+# viewport.rs
+# regia-source: 951b70e82d10c69a
+ed-viewport-matcap-reset = Auf Ton zurücksetzen
+
+# viewport.rs
 # regia-source: e193b510c9e2e1b3
 ed-viewport-offset-along-the-normal = Versatz entlang der Normale
 
@@ -31442,12 +38691,20 @@ ed-viewport-overlays-delete-overlay-preset = Overlay-Voreinstellung löschen
 ed-viewport-overlays-dock = Andocken: { $name }
 
 # viewport_overlays.rs
+# regia-source: 70f5507e3f6a061b
+ed-viewport-overlays-drag-name = Overlay { $label } ziehen
+
+# viewport_overlays.rs
 # regia-source: 8ac0edbf013a1d92
 ed-viewport-overlays-drag-overlay-keyboard-overlays-layout = Overlay { $label } ziehen; Tastatur: Overlays → { $label } → Layout
 
 # viewport_overlays.rs
 # regia-source: 54d1b2a64667e32e
 ed-viewport-overlays-group-camera = Kamera
+
+# viewport_overlays.rs
+# regia-source: cf473a214e173b7f
+ed-viewport-overlays-group-name = Overlay { $label }
 
 # viewport_overlays.rs
 # regia-source: fc63e31ac7c956ed
@@ -31476,6 +38733,14 @@ ed-viewport-overlays-lasso = Lasso
 # viewport_overlays.rs
 # regia-source: 2e4818861000b13f
 ed-viewport-overlays-layout = Layout
+
+# viewport_overlays.rs
+# regia-source: f0dabdf30bbd7717
+ed-viewport-overlays-overflow-button = { $glyph } …
+
+# viewport_overlays.rs
+# regia-source: 8daa1fcc43ab0b97
+ed-viewport-overlays-overflow-name = Weitere Einträge: { $label }
 
 # viewport_overlays.rs
 # regia-source: cf473a214e173b7f
@@ -31594,12 +38859,36 @@ ed-viewport-scale = Skalierung: { $screen_percentage } %
 ed-viewport-scale-snap-cue = Einrasten { $step }
 
 # viewport.rs
+# regia-source: 13585ea2c430e506
+ed-viewport-scatter-lod = Streu-LOD
+
+# viewport.rs
+# regia-source: 5a79a6aec4504239
+ed-viewport-scatter-lod-legend = Netz-LOD 0 grün, LOD 1 gelb, LOD 2 orange, LOD 3+ rot, Überblendung magenta, Impostor cyan
+
+# viewport.rs
 # regia-source: a4ee9c4b8003bcab
 ed-viewport-screen-percentage = Bildschirmprozent
 
 # viewport.rs
 # regia-source: d762b119e01d3d1b
 ed-viewport-selection-outline = Auswahlumriss
+
+# viewport.rs
+# regia-source: 6758872e2dd22c40
+ed-viewport-separate = Überlappungen trennen
+
+# viewport.rs
+# regia-source: 679472083824c1d6
+ed-viewport-separate-hint = Schiebt überlappende ausgewählte Requisiten auf dem kürzesten Weg auseinander, ohne sie zu drehen (ein Rückgängig-Schritt)
+
+# viewport.rs
+# regia-source: 0f811b617ba5423a
+ed-viewport-settle = Absetzen
+
+# viewport.rs
+# regia-source: dbbd55c025a123ee
+ed-viewport-settle-hint = Lässt die Auswahl fallen, bis sie auf Kollisionsformen, Gelände und sich selbst ruht (ein Rückgängig-Schritt)
 
 # viewport.rs
 # regia-source: 716a6024e3fe999c
@@ -31626,12 +38915,20 @@ ed-viewport-snap-angle = Winkel
 ed-viewport-snap-gizmo-drags-to-the = Gizmo-Ziehen an Raster-, Winkel- und Skalierungsschritten einrasten; Ctrl halten zum Umkehren
 
 # viewport.rs
+# regia-source: 25e1a07e454c2c11
+ed-viewport-snap-grid = Raster
+
+# viewport.rs
 # regia-source: 050d6c90c38483f3
 ed-viewport-snap-options = Einrast-Optionen
 
 # viewport.rs
 # regia-source: 53e62fd4dbe8ec07
 ed-viewport-snap-options-hint = Einrast-Schalter je Werkzeug und die Stufenleiter des Rasterschritts
+
+# viewport.rs
+# regia-source: 2706a162264c46f1
+ed-viewport-snap-scale = Skalierung
 
 # viewport.rs
 # regia-source: 92da11e9377d1c60
@@ -31642,21 +38939,14 @@ ed-viewport-snap-step-off = { $name }: { $step } (aus)
 ed-viewport-snap-step-on = { $name }: { $step }
 
 # viewport.rs
+# regia-source: 66f7e0554013a748
+ed-viewport-snap-step-spoken = Schrittweite { $name }
+
+# viewport.rs
 # regia-source: 7f1a755d82b41e4e
 ed-viewport-snap-to-the-step = Am { $to_lowercase }-Schritt einrasten
 
 # viewport.rs
-
-# regia-source: 25e1a07e454c2c11
-ed-viewport-snap-grid = Raster
-
-# viewport.rs
-# regia-source: 2706a162264c46f1
-ed-viewport-snap-scale = Skalierung
-
-# viewport.rs
-# regia-source: 66f7e0554013a748
-ed-viewport-snap-step-spoken = Schrittweite { $name }
 # regia-source: 84c70913024df9dd
 ed-viewport-space = Raum: { $label }
 
@@ -31671,6 +38961,10 @@ ed-viewport-spacemouse-object-tool-the-cap = SpaceMouse-Objektwerkzeug: Die Kapp
 # viewport.rs
 # regia-source: ae238413b7c6ebac
 ed-viewport-stats = Statistik
+
+# viewport.rs
+# regia-source: 3867429a64f0784b
+ed-viewport-surface-rest-hint = Oberflächen-Einrasten behält Höhe und Drehung der Auswahl gegenüber der Oberfläche darunter bei, statt sie auszurichten
 
 # viewport.rs
 # regia-source: 5c4bb64b71491f6a
@@ -31851,6 +39145,174 @@ ed-visual-log-panel-this-frame-is-not-retained = Dieser Frame wird nicht aufbewa
 # visual_log_panel.rs
 # regia-source: 762bebe67ba26ecb
 ed-visual-log-panel-visual-log = Visuelles Protokoll
+
+# voice_chat_panel.rs
+# regia-source: 7efbf1594f60e733
+ed-voice-chat-panel-blocked = blockiert
+
+# voice_chat_panel.rs
+# regia-source: 16d7f19d81e4bfb3
+ed-voice-chat-panel-col-jitter = Jitter
+
+# voice_chat_panel.rs
+# regia-source: aa8aa81ad6f055fd
+ed-voice-chat-panel-col-level = Pegel
+
+# voice_chat_panel.rs
+# regia-source: 4f5eeeb48a97ea9a
+ed-voice-chat-panel-col-loss = Verlust
+
+# voice_chat_panel.rs
+# regia-source: e0f67eae944f8f94
+ed-voice-chat-panel-col-mute = Stumm
+
+# voice_chat_panel.rs
+# regia-source: 41f721f1b93aea80
+ed-voice-chat-panel-col-placement = Platzierung
+
+# voice_chat_panel.rs
+# regia-source: 2176770969da5882
+ed-voice-chat-panel-col-speaker = Sprecher
+
+# voice_chat_panel.rs
+# regia-source: ae239213b7c70376
+ed-voice-chat-panel-col-state = Zustand
+
+# voice_chat_panel.rs
+# regia-source: 700b9b4e67189ca8
+ed-voice-chat-panel-gate-closed = Gate: geschlossen
+
+# voice_chat_panel.rs
+# regia-source: 859fd66ec654d881
+ed-voice-chat-panel-gate-levels = öffnet bei { $on } dB, schließt bei { $off } dB
+
+# voice_chat_panel.rs
+# regia-source: f019d60f269b82be
+ed-voice-chat-panel-gate-open = Gate: Sprache
+
+# voice_chat_panel.rs
+# regia-source: f20c0fc273cf44a4
+ed-voice-chat-panel-loss-tip = { $received } Pakete empfangen, { $late } verspätet, { $underruns } Unterläufe
+
+# voice_chat_panel.rs
+# regia-source: cf80f2840253c54a
+ed-voice-chat-panel-mute-speaker = Sprecher { $sender } stummschalten
+
+# voice_chat_panel.rs
+# regia-source: ebe7d43719661204
+ed-voice-chat-panel-no-speakers = Keine entfernten Sprecher.
+
+# voice_chat_panel.rs
+# regia-source: df97b84fc458e3c9
+ed-voice-chat-panel-none = Kein Voice-Chat in dieser Welt (regia_audio::voice_chat::VoiceChatPlugin hinzufügen und abspielen).
+
+# voice_chat_panel.rs
+# regia-source: daaf40d8bf1987f5
+ed-voice-chat-panel-placement-hrtf = HRTF
+
+# voice_chat_panel.rs
+# regia-source: 740be39093afe44d
+ed-voice-chat-panel-placement-stereo = Stereo
+
+# voice_chat_panel.rs
+# regia-source: 6efffbc7732228d2
+ed-voice-chat-panel-suppression = Rauschunterdrückung: { $active }, { $latency } ms
+
+# voice_chat_panel.rs
+# regia-source: c05b7a6c8253f15f
+ed-voice-chat-panel-suppression-fallback = { $requested } ist in diesem Build nicht enthalten
+
+# voice_chat_panel.rs
+# regia-source: 7d35a10eeac3d9c5
+ed-voice-chat-panel-title = Voice-Chat
+
+# voice_chat_panel.rs
+# regia-source: 2dbc738263d56022
+ed-voice-chat-panel-transmit = Senden: { $state } ({ $mode }), Mikrofon: { $microphone }
+
+# water_spline.rs
+# regia-source: b2b80c0ec80cd1b8
+ed-water-spline-blend-lower = Nur absenken
+
+# water_spline.rs
+# regia-source: 08824b206d5ece15
+ed-water-spline-blend-off = Kein Aushub
+
+# water_spline.rs
+# regia-source: 25bde6dfd6184653
+ed-water-spline-blend-raise = Nur anheben
+
+# water_spline.rs
+# regia-source: 9844a719fa9b1a83
+ed-water-spline-blend-set = Setzen
+
+# water_spline.rs
+# regia-source: ba08f5993027c633
+ed-water-spline-carve-applied = Aushub: angewendet
+
+# water_spline.rs
+# regia-source: f95ad14db9d78ed7
+ed-water-spline-carve-off = Aushub: aus
+
+# water_spline.rs
+# regia-source: 7803e423c5d29a3c
+ed-water-spline-carve-previewing = Aushub: folgt beim Loslassen
+
+# water_spline.rs
+# regia-source: c03c5b4caa922a54
+ed-water-spline-carve-refused = Aushub abgelehnt: { $reason }
+
+# water_spline.rs
+# regia-source: f5a6d5a5711eed68
+ed-water-spline-carve-stale = Aushub: wartet, bis die Form ruht
+
+# water_spline.rs
+# regia-source: 3231d0dc6fe30d4a
+ed-water-spline-depth = Tiefe
+
+# water_spline.rs
+# regia-source: 6503256c2de2745c
+ed-water-spline-edge = Kante
+
+# water_spline.rs
+# regia-source: f211fc307a7d1f67
+ed-water-spline-error = Kein Wasser: { $reason }
+
+# water_spline.rs
+# regia-source: cb90668223a1ad85
+ed-water-spline-falloff = Übergang
+
+# water_spline.rs
+# regia-source: b1287c012bbc4941
+ed-water-spline-heading = Wasser-Spline
+
+# water_spline.rs
+# regia-source: 821ed2b4a6fdadbe
+ed-water-spline-kind-lake = See
+
+# water_spline.rs
+# regia-source: 47be77550ba08f6e
+ed-water-spline-kind-ocean-edge = Meeresküste
+
+# water_spline.rs
+# regia-source: a25fe2b975163031
+ed-water-spline-kind-river = Fluss
+
+# water_spline.rs
+# regia-source: 8a439296ced9ed11
+ed-water-spline-point = Punkt
+
+# water_spline.rs
+# regia-source: e24130f1123560a0
+ed-water-spline-speed = Geschwindigkeit
+
+# water_spline.rs
+# regia-source: def1d2e909230fc3
+ed-water-spline-summary = { $kind }, { $points } Punkte
+
+# water_spline.rs
+# regia-source: f21fb4f4b9e8911f
+ed-water-spline-width = Breite
 
 # window_session.rs
 # regia-source: 9191ab8d78ecf0ec
@@ -32576,6 +40038,33 @@ ed-world-settings-unsaved-level = (ungespeichertes Level)
 # regia-source: 6f071a856d072394
 ed-world-settings-world-settings = Welteinstellungen
 
+# write_check.rs
+# regia-source: 45a0f1c62711fa68
+ed-write-check-dialog-body = Offene Befunde blockieren Play gemäß config/validation.ron (write_check.mode: Block).
+
+# write_check.rs
+# regia-source: 2ceb11be2290bb1b
+ed-write-check-dialog-cancel = Abbrechen
+
+# write_check.rs
+# regia-source: aba9ef521139e6f0
+ed-write-check-dialog-play-anyway = Trotzdem abspielen
+
+# write_check.rs
+# regia-source: 22b14b3ecb38f317
+ed-write-check-dialog-title = Play durch Validierungsprüfungen angehalten
+
+# write_check.rs
+# regia-source: e7508a121b7029c5
+ed-write-check-hint = Hinweis: { $hint }
+
+# write_check.rs
+# regia-source: 81e4f23e19c448af
+ed-write-check-more-findings = ... und { $count ->
+        [one] { $count } weiterer Befund
+       *[other] { $count } weitere Befunde
+    } im Bereich „Probleme“
+
 # xr_settings.rs
 # regia-source: 191a2c927ae855d3
 ed-xr-settings-eye-height-m = Augenhöhe (m)
@@ -32688,3379 +40177,79 @@ ed-zoom2d-zoom-spoken = Zoom { $label }, auf 100 % zurückgesetzt
 # regia-source: c0a79ce055615b70
 ed-zoom2d-zoom-status = 2D-Zoom { $label }
 
-
-# agent_parity.rs
-# regia-source: dcd4e85f27194c84
-ed-action-window-generative-assets = Generative Assets…
-
-# agent_parity.rs
-# regia-source: dce919bbdc89eb6b
-ed-action-generative-configure = Konfigurieren
-
-# agent_parity.rs
-# regia-source: 80b3a2768cac5b03
-ed-action-generative-clear-provider = Anbieter entfernen
-
-# agent_parity.rs
-# regia-source: e87c6961351451f9
-ed-action-generative-start = Textur generieren
-
-# agent_parity.rs
-# regia-source: 3fdd4cd9de347fc5
-ed-action-generative-accept = Als neues Asset übernehmen
-
-# agent_parity.rs
-# regia-source: 527d7cf73dbd5238
-ed-action-generative-discard = Anfrage/Ergebnis verwerfen
-
-# agent_parity.rs
-# regia-source: 0d877a752cac9f54
-ed-action-generative-open-tools = Tools-Panel öffnen
-
-# agent_parity.rs
-# regia-source: fc5f9ffd638fa254
-ed-action-generative-copy-digest = Digest kopieren
-
-# agent_parity.rs
-# regia-source: d637482635416022
-ed-action-generative-reveal = Im Content Browser anzeigen
-
-# command_palette.rs
-# regia-source: 764d1320619b6ad8
-ed-command-window-generative-assets = Generative Assets
-
-# generative_asset.rs
-# regia-source: b25b8c44111ed22a
-ed-generative-asset-error-code = Fehler: { $code }
-
-# generative_asset.rs
-# regia-source: d254d0dde7413af4
-ed-generative-asset-notice-accepted = Generierte Textur { $path } veröffentlicht.
-
-# generative_asset.rs
-# regia-source: 97236be90df51ce5
-ed-generative-asset-notice-failed = Anfrage für generatives Asset fehlgeschlagen ({ $code }).
-
-# generative_asset.rs
-# regia-source: 3299112937b56c6e
-ed-generative-asset-notice-redo-blocked = Generierte Textur { $path } konnte nicht wiederhergestellt werden: Ziel existiert bereits.
-
-# generative_asset.rs
-# regia-source: d6373f754916c50b
-ed-generative-asset-notice-redone = Generierte Textur { $path } wiederhergestellt (Wiederholen).
-
-# generative_asset.rs
-# regia-source: 9584825f4dd08e75
-ed-generative-asset-notice-staged = Generierte Textur zur Prüfung bereit ({ $width } × { $height }).
-
-# generative_asset.rs
-# regia-source: 207cc2241ff9f999
-ed-generative-asset-notice-undone = Generierte Textur { $path } entfernt (Rückgängig).
-
-# generative_asset.rs
-# regia-source: bf9c5c5a8e5efad4
-ed-generative-asset-phase-failed = Fehlgeschlagen
-
-# generative_asset.rs
-# regia-source: c92905d14a9421f3
-ed-generative-asset-phase-idle = Bereit
-
-# generative_asset.rs
-# regia-source: 2ee449d0f9ee51bc
-ed-generative-asset-phase-provider = Warte auf Anbieter
-
-# generative_asset.rs
-# regia-source: be81814516593640
-ed-generative-asset-phase-staged = Zur Prüfung bereitgestellt
-
-# generative_asset.rs
-# regia-source: 3bad8efebbed61c3
-ed-generative-asset-phase-validating = PNG wird geprüft
-
-# generative_asset.rs
-# regia-source: 74a79fe8f27c0694
-ed-generative-asset-validating = PNG wird geprüft ({ $percent } %)…
-
-# generative_asset.rs
-# regia-source: 66dc1508934806ee
-ed-generative-asset-recover-bad-params = Prüfen Sie die Felder: Tool, Methode und Modell brauchen 1–128 druckbare Bytes, der Prompt 1–4096 Bytes und der Name einen portablen Ordnernamen.
-
-# generative_asset.rs
-# regia-source: 6d9781bd81b9aa0d
-ed-generative-asset-recover-busy = Eine Anfrage oder ein bereitgestelltes Ergebnis ist noch aktiv. Übernehmen oder verwerfen Sie es zuerst.
-
-# generative_asset.rs
-# regia-source: 378d4d4d3503a9a6
-ed-generative-asset-recover-no-provider = Wählen Sie ein Anbieter-Tool und eine Methode und drücken Sie dann „Konfigurieren“.
-
-# generative_asset.rs
-# regia-source: bf83221ccc7b2a34
-ed-generative-asset-recover-no-project = Öffnen Sie zuerst ein Projekt; erzeugte Assets werden darin gespeichert.
-
-# generative_asset.rs
-# regia-source: 6eba1fbae17bb4c1
-ed-generative-asset-recover-confirm = Prüfen Sie das Bild und seine Rechte und übernehmen Sie es dann.
-
-# generative_asset.rs
-# regia-source: e48017f54b9a2fb8
-ed-generative-asset-recover-not-staged = Es gibt kein bereitgestelltes Ergebnis. Erzeugen Sie zuerst eine Textur.
-
-# generative_asset.rs
-# regia-source: 61d2d81ee3a35d47
-ed-generative-asset-recover-bad-path = Der Anbieter hat außerhalb von .regia/generative/ geschrieben oder einen Link verwendet. Korrigieren Sie das Anbieter-Tool und versuchen Sie es dann erneut.
-
-# generative_asset.rs
-# regia-source: 20458e6c5efdcd9a
-ed-generative-asset-recover-bad-output = Die Ausgabe des Anbieters ist kein statisches PNG innerhalb der Größengrenzen. Versuchen Sie es erneut oder prüfen Sie das Anbieter-Tool.
-
-# generative_asset.rs
-# regia-source: d9d37059d72886b5
-ed-generative-asset-recover-exists = Ein Asset-Ordner mit diesem Namen existiert bereits. Wählen Sie einen anderen Namen.
-
-# generative_asset.rs
-# regia-source: fb44485042eb693e
-ed-generative-asset-recover-io = Die Projektdateien konnten nicht gelesen oder geschrieben werden. Prüfen Sie freien Speicher und Berechtigungen und versuchen Sie es dann erneut.
-
-# generative_asset.rs
-# regia-source: 152275489ea42f99
-ed-generative-asset-recover-not-found = Dieser Verlaufseintrag existiert nicht mehr oder wurde nicht übernommen.
-
-# generative_asset.rs
-# regia-source: 7ebf97238a0e2c12
-ed-generative-asset-recover-provider = Das Anbieter-Tool hat einen Fehler gemeldet oder nicht rechtzeitig geantwortet. Prüfen Sie das Tool im Tools-Panel und versuchen Sie es dann erneut.
-
-# generative_asset.rs
-# regia-source: 60147fb4fa4a8e0c
-ed-generative-asset-tool-running = läuft
-
-# generative_asset.rs
-# regia-source: a3deee7949f9fece
-ed-generative-asset-tool-stopped = gestoppt
-
-# generative_asset.rs
-# regia-source: 06662d6458ea7006
-ed-generative-asset-provider-item = { $title } — { $method } ({ $state })
-
-# generative_asset.rs
-# regia-source: e0d1d6bd81fc1980
-ed-generative-asset-outcome-accepted = Übernommen
-
-# generative_asset.rs
-# regia-source: 82cf89b0e1a44578
-ed-generative-asset-outcome-discarded = Verworfen
-
-# generative_asset.rs
-# regia-source: bf9c5c5a8e5efad4
-ed-generative-asset-outcome-failed = Fehlgeschlagen
-
-# generative_asset.rs
-# regia-source: ee69147c0d6f6101
-ed-generative-asset-history-row = #{ $seq } · { $model }
-
-# generative_asset.rs
-# regia-source: 2febd53c8da0ace7
-ed-generative-asset-history-failed = Startwert { $seed }; { $code }
-
-# generative_asset.rs
-# regia-source: dfff6b210ae44e47
-ed-generative-asset-history-image = Startwert { $seed }; { $width } × { $height }
-
-# generative_asset.rs
-# regia-source: 352952dbf7e6e4ff
-ed-generative-asset-history-seed = Startwert { $seed }
-
-# generative_asset.rs
-# regia-source: a9321237e0070dd4
-ed-generative-asset-picker = Gefundener Anbieter
-
-# generative_asset.rs
-# regia-source: 75a93616fc9f18aa
-ed-generative-asset-picker-none = Anbieter-Tool wählen…
-
-# generative_asset.rs
-# regia-source: 7063c764c3c2865c
-ed-generative-asset-picker-empty = Kein Tool in .regia/tools/ deklariert eine Anbieter-Methode.
-
-# generative_asset.rs
-# regia-source: 3019028927b6264c
-ed-generative-asset-tool-badge-running = Tool läuft
-
-# generative_asset.rs
-# regia-source: d81713e71e33a60e
-ed-generative-asset-tool-badge-stopped = Tool gestoppt
-
-# generative_asset.rs
-# regia-source: fc53e352afbca881
-ed-generative-asset-review-heading = Prüfung
-
-# generative_asset.rs
-# regia-source: 383781ad6cc25e5a
-ed-generative-asset-review-source = { $tool } — { $method }; Modell { $model }; Startwert { $seed }
-
-# generative_asset.rs
-# regia-source: e6860d3fef7a9cb1
-ed-generative-asset-digest = Digest { $digest }…
-
-# generative_asset.rs
-# regia-source: 45cdcd8421746d5e
-ed-generative-asset-actual-pixels = 1:1-Pixel
-
-# generative_asset.rs
-# regia-source: d572adf691ab00a0
-ed-generative-asset-reviewed = Ich habe dieses Bild und seine Rechte geprüft
-
-# generative_asset.rs
-# regia-source: 57783e9409342ca2
-ed-generative-asset-history = Verlauf (neueste zuerst)
 # l10n.rs
 # The language's own name, shown in the language picker. A translation writes its own name.
 # regia-source: 4caed5b7a7e5d89b
 locale-name = Deutsch
 
-# seq_timeline/filter.rs
-# regia-source: b4f1dffbb6be6302
-ed-seq-timeline-filter-clear = Leeren
-
-# seq_timeline/filter.rs
-# regia-source: 8bedfefde9ab07bd
-ed-seq-timeline-filter-keyed = Mit Keys
-
-# seq_timeline/filter.rs
-# regia-source: c2bb9d4dc73ccdde
-ed-seq-timeline-filter-keyed-help = Zeigt nur Spuren mit mindestens einem Key oder Abschnitt
-
-# seq_timeline/filter.rs
-# regia-source: 08e6bd98452e6bb9
-ed-seq-timeline-filter-kind-audio = Audio
-
-# seq_timeline/filter.rs
-# regia-source: f7bdd5a7c820889d
-ed-seq-timeline-filter-kind-bool = Bool
-
-# seq_timeline/filter.rs
-# regia-source: 3e092e9d1ee2c5bb
-ed-seq-timeline-filter-kind-clip = Clip
-
-# seq_timeline/filter.rs
-# regia-source: d0ea7366ebc403ff
-ed-seq-timeline-filter-kind-event = Ereignis
-
-# seq_timeline/filter.rs
-# regia-source: 19b53a85180aefd3
-ed-seq-timeline-filter-kind-fade = Überblendung
-
-# seq_timeline/filter.rs
-# regia-source: b64f4a0accc8a8c5
-ed-seq-timeline-filter-kind-float = Float
-
-# seq_timeline/filter.rs
-# regia-source: 199372d7b39c518d
-ed-seq-timeline-filter-kind-spatial-audio = Räumliches Audio
-
-# seq_timeline/filter.rs
-# regia-source: fa28654ca3e9cf95
-ed-seq-timeline-filter-kind-sub = Untersequenz
-
-# seq_timeline/filter.rs
-# regia-source: c1fff4f356dfb2fb
-ed-seq-timeline-filter-kind-transform = Transformation
-
-# seq_timeline/filter.rs
-# regia-source: e4b8150818d964a2
-ed-seq-timeline-filter-kind-vec3 = Vec3
-
-# seq_timeline/filter.rs
-# regia-source: 85186a61e0d55bac
-ed-seq-timeline-filter-kind-video = Video
-
-# seq_timeline/filter.rs
-# regia-source: 759e157d060bc0f5
-ed-seq-timeline-filter-kinds = Arten (keine an: jede Art)
-
-# seq_timeline/filter.rs
-# regia-source: d44e3ad56934ec15
-ed-seq-timeline-filter-options = Filteroptionen
-
-# seq_timeline/filter.rs
-# regia-source: 16bbd4dbafc85e0d
-ed-seq-timeline-filter-options-active = Filteroptionen ({ $shown } von { $total } Spuren sichtbar)
-
-# seq_timeline/filter.rs
-# regia-source: 547f3b0e9e8bda2d
-ed-seq-timeline-filter-search = Spuren filtern
-
-# seq_timeline/filter.rs
-# regia-source: f61bdb011738dad3
-ed-seq-timeline-filter-search-help = Zeigt die Spuren, deren Name oder Bindung diesen Text enthält
-
-# seq_timeline/filter.rs
-# regia-source: 00a84204340a1db4
-ed-seq-timeline-filter-selected = Ausgewählt
-
-# seq_timeline/filter.rs
-# regia-source: 7d616e734e6d7478
-ed-seq-timeline-filter-selected-help = Zeigt nur Spuren, die an die ausgewählten Entitäten gebunden sind oder ausgewählte Keys enthalten
-
-# seq_timeline/filter.rs
-# regia-source: 3f12fd98d68ea607
-ed-seq-timeline-filter-shown = { $shown } von { $total } Spuren
-
-# seq_tracks.rs
-# regia-source: fb5c1126c185736d
-ed-seq-tracks-tracks-filtered = Spuren ({ $shown } von { $len }, auf der Zeitleiste gefiltert)
-
-# seq_tracks.rs
-# regia-source: ae49e01e1eae8893
-ed-seq-tracks-undo-bind-drop = Abgelegtes Element binden
-
-# agent_parity.rs
-# regia-source: 623059c0e5598ba5
-ed-action-terrain-mask-mode = Maske malen
-
-# agent_parity.rs
-# regia-source: e8d46b2d53a82584
-ed-action-terrain-mask-visible = Maske anzeigen
-
-# agent_parity.rs
-# regia-source: 2bfae383a30213c7
-ed-action-terrain-mask-invert = Maske umkehren
-
-# agent_parity.rs
-# regia-source: 444ac7df6c146b16
-ed-action-terrain-mask-clear = Maske leeren
-
-# terrain_mask.rs
-# regia-source: 268f79c76cdf2f83
-ed-terrain-mask-heading = Regionsmaske
-
-# terrain_mask.rs
-# regia-source: 061752909b393a6a
-ed-terrain-mask-inactive = Keine Maske aktiv: Modellieren und Malen wirken auf das gesamte Gelände.
-
-# terrain_mask.rs
-# regia-source: a4b5445066905a66
-ed-terrain-mask-active-count = Aktive Maske: { $masked } / { $total } Samples (Umschalt subtrahiert).
-
-# terrain_panel.rs
-# regia-source: 4db559409704e66c
-ed-terrain-panel-mask-strength-hint = Deckkraft des Regionsmasken-Pinsels; Umschalt gedrückt halten, um von der Maske abzuziehen.
-
-# terrain_panel.rs
-# regia-source: 37cbecaec58e2192
-ed-terrain-panel-brush-mode = Modus
-
-# terrain_panel.rs
-# regia-source: 2b8f367832d6a903
-ed-terrain-panel-mode-raise = Anheben
-
-# terrain_panel.rs
-# regia-source: 51b1e8c76ae9fd3a
-ed-terrain-panel-mode-lower = Absenken
-
-# terrain_panel.rs
-# regia-source: 975087a831353889
-ed-terrain-panel-mode-flatten = Einebnen
-
-# terrain_panel.rs
-# regia-source: 579c69f419b6caef
-ed-terrain-panel-mode-smooth = Glätten
-
-# terrain_panel.rs
-# regia-source: 2bc80ed8441b0831
-ed-terrain-panel-mode-noise = Rauschen
-
-# terrain_panel.rs
-# regia-source: 983e042bd3594509
-ed-terrain-panel-mode-ramp = Rampe
-
-# terrain_panel.rs
-# regia-source: 81091c81acb303c1
-ed-terrain-panel-mode-thermal-erosion = Thermische Erosion
-
-# terrain_panel.rs
-# regia-source: b2257338b48dc9e3
-ed-terrain-panel-mode-hydraulic-erosion = Hydraulische Erosion
-
-# terrain_panel.rs
-# regia-source: db8546c9e5a32bd2
-ed-terrain-panel-mode-paint = Ebene malen
-
-# terrain_panel.rs
-# regia-source: 268f79c76cdf2f83
-ed-terrain-panel-mode-mask = Regionsmaske
-
-# terrain_panel.rs
-# regia-source: 6ab6f8d87fdbeb4b
-ed-terrain-panel-mode-hole = Loch
-
-# terrain_panel.rs
-# regia-source: cbf1877c149bf9e1
-ed-terrain-panel-mode-scatter = Streuung
-
-# terrain_panel.rs
-# regia-source: 243d4288d9909e79
-ed-terrain-panel-mode-grass-density = Grasdichte
-
-# terrain_panel.rs
-# regia-source: c92c1a54034e21cc
-ed-terrain-panel-mode-assign = Zuweisen
-
-# terrain_panel.rs
-# regia-source: 400e25743509e645
-ed-terrain-panel-erosion-talus = Böschungswinkel
-
-# terrain_panel.rs
-# regia-source: 833f15291510cff8
-ed-terrain-panel-erosion-talus-hint = Höhendifferenz pro Zelle, ab der Material hangabwärts rutscht.
-
-# terrain_panel.rs
-# regia-source: 3082c9e9fd08366d
-ed-terrain-panel-erosion-iterations = Durchläufe
-
-# terrain_panel.rs
-# regia-source: afd9e77fac82ca35
-ed-terrain-panel-erosion-iterations-hint = Anzahl der Erosionsdurchläufe pro Pinselstrich.
-
-# terrain_panel.rs
-# regia-source: 984afe2bd363c533
-ed-terrain-panel-erosion-rain = Regen
-
-# terrain_panel.rs
-# regia-source: bc388bc4d2cef58f
-ed-terrain-panel-erosion-rain-hint = Anfängliches Wasservolumen pro Tropfen.
-
-# terrain_panel.rs
-# regia-source: a5b2828d77c9ca4e
-ed-terrain-panel-erosion-sediment = Sediment
-
-# terrain_panel.rs
-# regia-source: 7e6ff321d89f62a2
-ed-terrain-panel-erosion-sediment-hint = Faktor für die Sediment-Tragfähigkeit.
-
-# regia-source: b915add1544d0eb1
-ed-anim-preview-morph-weight = Gewicht des Morph-Targets { $name }
-
-# regia-source: 26fcd61d35ddc6f7
-ed-anim-preview-morphs = Morph-Targets ({ $count })
-
-# regia-source: 28e8c9d5e6151f3b
-ed-anim-preview-morphs-reset = Morph-Gewichte zurücksetzen
-
-# regia-source: 18f7da74452c1128
-ed-asset-viewer-lod-compare = LODs vergleichen
-
-# regia-source: 900f25b9232efa5e
-ed-asset-viewer-lod-thumb = LOD{ $index } · { $triangles } Dreiecke
-
-# regia-source: 3a536252b0b2a301
-ed-asset-viewer-lod-thumb-name = LOD { $index } anzeigen, { $triangles } Dreiecke
-
-# camera_panel canvas
-# regia-source: 48b4a260e21ab81c
-ed-camera-panel-canvas-accessible = Knotengrafik für Kamera-Rigs
-
-# camera_panel canvas
-# regia-source: 7c0808dc1b585f2f
-ed-camera-panel-canvas-add = Kamera-Knoten hinzufügen…
-
-# camera_panel canvas
-# regia-source: 3b715eafd7214722
-ed-camera-panel-canvas-after = Danach einfügen
-
-# camera_panel canvas
-# regia-source: 93c7c12160fedbe3
-ed-camera-panel-canvas-before = Davor einfügen
-
-# camera_panel canvas
-# regia-source: da089c51d16412d6
-ed-camera-panel-canvas-card-title = { $kind } · { $index }
-
-# camera_panel canvas
-# regia-source: 731271d2d6f0b592
-ed-camera-panel-canvas-children = Unterknoten
-
-# camera_panel canvas
-# regia-source: 8a2eaad2b7de86d9
-ed-camera-panel-canvas-collapse = Einklappen / ausklappen
-
-# camera_panel canvas
-# regia-source: 715fe9da1b5b38c0
-ed-camera-panel-canvas-disabled = Diese Gruppe ist ausgeschaltet.
-
-# camera_panel canvas
-# regia-source: 34d18c7f58c6cf8c
-ed-camera-panel-canvas-error-a-live-driver-entity-is-required = Eine Entität mit einem Live-Treiber ist erforderlich.
-
-# camera_panel canvas
-# regia-source: 01e5ad2ee7bbde9c
-ed-camera-panel-canvas-error-a-node-path-is-required = Ein Knotenpfad ist erforderlich.
-
-# camera_panel canvas
-# regia-source: 147f5dcf72076552
-ed-camera-panel-canvas-error-a-subtree-cannot-contain-itself = Ein Teilbaum kann sich nicht selbst enthalten.
-
-# camera_panel canvas
-# regia-source: 3e732009dfe1162a
-ed-camera-panel-canvas-error-asset-name = asset muss ein nicht leerer Name mit höchstens 256 Bytes sein.
-
-# camera_panel canvas
-# regia-source: 8fc15b8fa75ccc26
-ed-camera-panel-canvas-error-collapsed-must-be-boolean = collapsed muss ein boolescher Wert sein.
-
-# camera_panel canvas
-# regia-source: 5a2a9ade8bb45901
-ed-camera-panel-canvas-error-edit-must-be-an-object = edit muss ein Objekt sein.
-
-# camera_panel canvas
-# regia-source: 24ded40955c2839b
-ed-camera-panel-canvas-error-expected-an-object = Ein Objekt wird erwartet.
-
-# camera_panel canvas
-# regia-source: f3c6583f58237fd9
-ed-camera-panel-canvas-error-get-fields = camera_canvas_get akzeptiert nur asset.
-
-# camera_panel canvas
-# regia-source: 5c230b43666d518e
-ed-camera-panel-canvas-error-index-must-be-a-nonnegative-integer = index muss eine nicht negative ganze Zahl sein.
-
-# camera_panel canvas
-# regia-source: ebb4b348158111e1
-ed-camera-panel-canvas-error-input-requires-two-numbers = Für die Eingabe sind zwei Zahlen erforderlich.
-
-# camera_panel canvas
-# regia-source: 627870ab0fe14f14
-ed-camera-panel-canvas-error-invalid-parameter-value = Ungültiger Parameterwert.
-
-# camera_panel canvas
-# regia-source: 6d40f8f822d35503
-ed-camera-panel-canvas-error-invalid-preview-mode = Ungültiger Vorschaumodus.
-
-# camera_panel canvas
-# regia-source: 9871af280fd035bd
-ed-camera-panel-canvas-error-invalid-variable-value = Ungültiger Variablenwert.
-
-# camera_panel canvas
-# regia-source: b29e0ce5d2e72f16
-ed-camera-panel-canvas-error-live-driver = Ein passender Kameratreiber aus der Spielwelt ist erforderlich.
-
-# camera_panel canvas
-# regia-source: 132b5ec0129f6694
-ed-camera-panel-canvas-error-name = { $field } muss ein nicht leerer Name mit höchstens 256 Bytes sein.
-
-# camera_panel canvas
-# regia-source: 96d55a72be2b40db
-ed-camera-panel-canvas-error-nested-asset-is-forbidden = Ein verschachteltes asset ist nicht zulässig.
-
-# camera_panel canvas
-# regia-source: 01089452772a6a42
-ed-camera-panel-canvas-error-only-a-container-can-collapse = Nur ein Container kann eingeklappt werden.
-
-# camera_panel canvas
-# regia-source: ae6ad07217f3bae3
-ed-camera-panel-canvas-error-op-is-required = op ist erforderlich.
-
-# camera_panel canvas
-# regia-source: 6293834dc50af05d
-ed-camera-panel-canvas-error-overrides-unbound = Vor dem Überschreiben von Werten eine gültige Vorschau zurücksetzen.
-
-# camera_panel canvas
-# regia-source: 15a38bf3e861c2f1
-ed-camera-panel-canvas-error-parent-path = Der übergeordnete Pfad muss durch Kommas getrennte Indizes enthalten.
-
-# camera_panel canvas
-# regia-source: ba2e417e43f0eb3b
-ed-camera-panel-canvas-error-path-index = Pfadindizes müssen begrenzte, nicht negative ganze Zahlen sein.
-
-# camera_panel canvas
-# regia-source: b5f65159cd19391a
-ed-camera-panel-canvas-error-position-bounds = position benötigt zwei begrenzte, endliche Koordinaten.
-
-# camera_panel canvas
-# regia-source: 19927d91ba4a6980
-ed-camera-panel-canvas-error-position-finite = position benötigt begrenzte, endliche Koordinaten.
-
-# camera_panel canvas
-# regia-source: 7473a6b2738e4dfc
-ed-camera-panel-canvas-error-position-needs-two-coordinates = position benötigt zwei Koordinaten.
-
-# camera_panel canvas
-# regia-source: 477b01e0e2b4c55f
-ed-camera-panel-canvas-error-position-pair = position benötigt zwei endliche Koordinaten.
-
-# camera_panel canvas
-# regia-source: e693ae58c2dbe4cb
-ed-camera-panel-canvas-error-preview-inactive = Die Vorschau ist veraltet oder im Live-Treiber-Modus.
-
-# camera_panel canvas
-# regia-source: 9d7e6362abad6fde
-ed-camera-panel-canvas-error-reset-the-preview-before-stepping = Vor dem schrittweisen Auswerten die Vorschau zurücksetzen.
-
-# camera_panel canvas
-# regia-source: 8c461a8483682861
-ed-camera-panel-canvas-error-reset-the-preview-first = Die Vorschau zunächst zurücksetzen.
-
-# camera_panel canvas
-# regia-source: e08a090dab892eb5
-ed-camera-panel-canvas-error-rig-must-be-a-string = rig muss eine Zeichenfolge sein.
-
-# camera_panel canvas
-# regia-source: 21f70206b825612c
-ed-camera-panel-canvas-error-seed-must-be-an-unsigned-integer = seed muss eine vorzeichenlose ganze Zahl sein.
-
-# camera_panel canvas
-# regia-source: cd21594522401940
-ed-camera-panel-canvas-error-stale-revision = Vor einem weiteren Versuch die Canvas-Sitzung und Revision aktualisieren.
-
-# camera_panel canvas
-# regia-source: b8c8488156960681
-ed-camera-panel-canvas-error-steps-must-be-in-1-600 = steps muss im Bereich 1..=600 liegen.
-
-# camera_panel canvas
-# regia-source: 71028173be805eaa
-ed-camera-panel-canvas-error-switch-to-preview-to-reset = Zum Zurücksetzen in die Vorschau wechseln.
-
-# camera_panel canvas
-# regia-source: c58ca3efebc36a42
-ed-camera-panel-canvas-error-the-insertion-slot-is-past-the-list = Die Einfügeposition liegt hinter dem Listenende.
-
-# camera_panel canvas
-# regia-source: a484ae0fff3b48d4
-ed-camera-panel-canvas-error-the-node-path-does-not-exist = Der Knotenpfad ist nicht vorhanden.
-
-# camera_panel canvas
-# regia-source: 08b83ceb5ad17358
-ed-camera-panel-canvas-error-the-source-node-does-not-exist = Der Quellknoten ist nicht vorhanden.
-
-# camera_panel canvas
-# regia-source: b93ea12b825da446
-ed-camera-panel-canvas-error-unknown-canvas-edit-op = Unbekannter Bearbeitungsvorgang für die Knotengrafik.
-
-# camera_panel canvas
-# regia-source: 6639328c5acdc332
-ed-camera-panel-canvas-error-unknown-preview-op = Unbekannter Vorschauvorgang.
-
-# camera_panel canvas
-# regia-source: a8687d4c16aefe77
-ed-camera-panel-canvas-error-visible-preview = Eine sichtbare Vorschau-Knotengrafik ist erforderlich.
-
-# camera_panel canvas
-# regia-source: feb0781dba0470ea
-ed-camera-panel-canvas-evaluated = Ausgewertet
-
-# camera_panel canvas
-# regia-source: 91f99338e5e05a49
-ed-camera-panel-canvas-frame-all = Alles einpassen
-
-# camera_panel canvas
-# regia-source: 7bb6987cd137ff3c
-ed-camera-panel-canvas-hook-unavailable = Nicht aufgelöster Vorschau-Hook: { $hook }
-
-# camera_panel canvas
-# regia-source: 901d9391215f5e10
-ed-camera-panel-canvas-incompatible-socket = Verbinden Sie den Teilbaumgriff mit einem Einfügeanschluss.
-
-# camera_panel canvas
-# regia-source: 944fbead0c1472cc
-ed-camera-panel-canvas-inside = Innerhalb einfügen
-
-# camera_panel canvas
-# regia-source: 57930c60b34cfb25
-ed-camera-panel-canvas-list-row = { $kind } bei { $path }
-
-# camera_panel canvas
-# regia-source: ae4560a499d005e7
-ed-camera-panel-canvas-live-driver = Live-Treiber
-
-# camera_panel canvas
-# regia-source: 46356ab743f429ad
-ed-camera-panel-canvas-live-missing = Für den ausgewählten Live-Treiber ist kein passender Schnappschuss vorhanden.
-
-# camera_panel canvas
-# regia-source: 81541c02677a8e07
-ed-camera-panel-canvas-live-pose = Live-Kamera: { $pose }
-
-# camera_panel canvas
-# regia-source: 5a0f881fea7dfa06
-ed-camera-panel-canvas-missing-rail = Vorschaubahn fehlt in der erfassten Szene: { $name }
-
-# camera_panel canvas
-# regia-source: f8cf87874be58be1
-ed-camera-panel-canvas-missing-target = Vorschauziel fehlt in der erfassten Szene: { $name }
-
-# camera_panel canvas
-# regia-source: 126e194c5bcdbcc9
-ed-camera-panel-canvas-move = Kamera-Teilbaum verschieben
-
-# camera_panel canvas
-# regia-source: 2ff093c8e9fce103
-ed-camera-panel-canvas-move-to-slot = An Einfügeposition verschieben
-
-# camera_panel canvas
-# regia-source: 82de9d7b735b262d
-ed-camera-panel-canvas-no-physics = Die Vorschau hat keinen Physik-Schnappschuss; Kollisionen verwenden das Verhalten des Kamerasystems ohne Physik.
-
-# camera_panel canvas
-# regia-source: fcc7ed11505c6a47
-ed-camera-panel-canvas-no-target = Ein Szenenziel auswählen und Zurücksetzen wählen, um seine Pose zu übernehmen.
-
-# camera_panel canvas
-# regia-source: 3c2f1bbad18642ad
-ed-camera-panel-canvas-node = Knoten
-
-# camera_panel canvas
-# regia-source: 2325e0a758e4f2ef
-ed-camera-panel-canvas-nodes = Kamera-Knoten
-
-# camera_panel canvas
-# regia-source: ab0d9a8030cee5ec
-ed-camera-panel-canvas-override-axis = { $name }, Achse { $axis }
-
-# camera_panel canvas
-# regia-source: 3ba4827c9235091a
-ed-camera-panel-canvas-overrides = Vorschauwerte überschreiben
-
-# camera_panel canvas
-# regia-source: 0ad9b842b6757655
-ed-camera-panel-canvas-parent = Übergeordneter Pfad (leer für Wurzel)
-
-# camera_panel canvas
-# regia-source: e9e3cc26d4b6785b
-ed-camera-panel-canvas-path-limit = { $field } muss ein Pfad mit höchstens 64 Indizes sein.
-
-# camera_panel canvas
-# regia-source: 061cc20e3432dead
-ed-camera-panel-canvas-pause = Pause
-
-# camera_panel canvas
-# regia-source: 1ee24c3ae7128472
-ed-camera-panel-canvas-pose = Schritt { $tick }, Position { $position }, Sichtfeld { $fov }°
-
-# camera_panel canvas
-# regia-source: 417b90913e05bc17
-ed-camera-panel-canvas-preview = Vorschau
-
-# camera_panel canvas
-# regia-source: 8c945383584af102
-ed-camera-panel-canvas-preview-mode = Vorschaumodus
-
-# camera_panel canvas
-# regia-source: 733a53d23205eb45
-ed-camera-panel-canvas-preview-no-picture = Ein Vorschaubild benötigt ein Rendergerät und eine gebundene Vorschau.
-
-# camera_panel canvas
-# regia-source: 7417792bbe720149
-ed-camera-panel-canvas-redo = Wiederholen
-
-# camera_panel canvas
-# regia-source: 7147c6940fcfc874
-ed-camera-panel-canvas-refresh = Szene aktualisieren
-
-# camera_panel canvas
-# regia-source: 255857544a9d5ec0
-ed-camera-panel-canvas-reset = Zurücksetzen
-
-# camera_panel canvas
-# regia-source: b527763ec611e3e6
-ed-camera-panel-canvas-reset-layout = Anordnung zurücksetzen
-
-# camera_panel canvas
-# regia-source: a01ae119fecf25a9
-ed-camera-panel-canvas-rig = Rig
-
-# camera_panel canvas
-# regia-source: 9fbbc819fe7e66aa
-ed-camera-panel-canvas-run = Ausführen
-
-# camera_panel canvas
+# geometry_nodes/panel.rs
+# regia-source: e63c78875f5b2178
+ed-geometry-nodes-add = Knoten hinzufügen
+
+# geometry_nodes/panel.rs
+# regia-source: 2c03f3ccf621d495
+ed-geometry-nodes-apply-parameters = Parameter anwenden
+
+# geometry_nodes/panel.rs
+# regia-source: f6d8ca0bb4f7ae58
+ed-geometry-nodes-eval-summary = { $executed } ausgeführt, { $cached } zwischengespeichert · { $hash }
+
+# geometry_nodes/panel.rs
+# regia-source: e3544c876cb6720a
+ed-geometry-nodes-evaluate = Auswerten
+
+# geometry_nodes/mod.rs
+# regia-source: 632a37d69319f2c0
+ed-geometry-nodes-geometry = Geometrieknoten
+
+# geometry_nodes/panel.rs
+# regia-source: 4f20edb48a6287c9
+ed-geometry-nodes-load = Laden
+
+# geometry_nodes/panel.rs
+# regia-source: 08fdedbf4fff3aa0
+ed-geometry-nodes-mesh-counts = { $vertices } Scheitelpunkte · { $triangles } Dreiecke
+
+# geometry_nodes/panel.rs
+# regia-source: 54f6692aead51a71
+ed-geometry-nodes-new = Neuer Graph
+
+# geometry_nodes/panel.rs
+# regia-source: 89191dfe2628e759
+ed-geometry-nodes-parameters-json = Parameter-JSON
+
+# geometry_nodes/mod.rs
+# regia-source: 41f721f1b93aea80
+ed-geometry-nodes-placement = Platzierung
+
+# geometry_nodes/panel.rs
+# regia-source: d22a00dfa0c00dc9
+ed-geometry-nodes-preview = Drahtgittervorschau
+
+# geometry_nodes/panel.rs
+# regia-source: 589198335553629e
+ed-geometry-nodes-preview-limit = Vorschau zeigt die ersten 2.000 Dreiecke; die Auswertung umfasst die gesamte Geometrie.
+
+# geometry_nodes/panel.rs
+# regia-source: ffd4b3e04453c6a7
+ed-geometry-nodes-remove = Knoten entfernen
+
+# geometry_nodes/panel.rs
+# regia-source: 7a60543a53f58118
+ed-geometry-nodes-sample = Beispiel: Verstreute Felsen
+
+# geometry_nodes/panel.rs
 # regia-source: 33f85f24c0f5f008
-ed-camera-panel-canvas-save = Speichern
-
-# camera_panel canvas
-# regia-source: d321d5c601339593
-ed-camera-panel-canvas-search = Kamera-Knotenarten suchen
-
-# camera_panel canvas
-# regia-source: 105139cc0b74de92
-ed-camera-panel-canvas-settings = Einstellungen · { $path }
-
-# camera_panel canvas
-# regia-source: c15ad44c7902a717
-ed-camera-panel-canvas-skipped = Übersprungen
-
-# camera_panel canvas
-# regia-source: b75bf133a5b425ee
-ed-camera-panel-canvas-slot = Einfügeposition
-
-# camera_panel canvas
-# regia-source: d9994f251f1280cf
-ed-camera-panel-canvas-step = Einzelschritt
-
-# camera_panel canvas
-# regia-source: a42c294838a540d2
-ed-camera-panel-canvas-subtree = Teilbaum verschieben
-
-# camera_panel canvas
-# regia-source: 7d0de7c44b765c76
-ed-camera-panel-canvas-transition-row = { $from } nach { $to }, { $blend }
-
-# camera_panel canvas
-# regia-source: 8f4be9f086eb530f
-ed-camera-panel-canvas-undo = Rückgängig
-
-# camera_panel canvas
-# regia-source: 506ea5ba977b9479
-ed-camera-panel-canvas-unknown-edit-field = Unbekanntes Bearbeitungsfeld: { $field }
-
-# camera_panel canvas
-# regia-source: 27b21126aaedc233
-ed-camera-panel-canvas-unknown-field = Unbekanntes Feld: { $field }
-
-# camera_panel canvas
-# regia-source: 753a01963be505a6
-ed-camera-panel-canvas-warming = Vorschau-Renderer wird vorbereitet…
-
-# graph_kit/connect_feedback.rs
-# regia-source: a1608083f04fef62
-ed-graph-kit-connect-cycle = Diese Verbindung würde einen Zyklus bilden
-
-# graph_kit/connect_feedback.rs
-# regia-source: df6ec425bbbae8f6
-ed-graph-kit-connect-pin-busy = Dieser Pin hat bereits eine Verbindung
-
-# graph_kit/connect_feedback.rs
-# regia-source: ec2b4b7f88bc74ca
-ed-graph-kit-connect-read-only = Dieser Graph ist schreibgeschützt
-
-# graph_kit/connect_feedback.rs
-# regia-source: 97bee6c9b43ad523
-ed-graph-kit-connect-refused = Diese Verbindung ist hier nicht möglich
-
-# graph_kit/connect_feedback.rs
-# regia-source: 0b3b2005c789f519
-ed-graph-kit-connect-same-node = Ein Node kann nicht mit sich selbst verbunden werden
-
-# graph_kit/connect_feedback.rs
-# regia-source: 8acebb261303bf7c
-ed-graph-kit-connect-same-node-detail = Einen Ausgang mit einem Eingang eines anderen Nodes verbinden.
-
-# graph_kit/connect_feedback.rs
-# regia-source: 161635bbf6e3e983
-ed-graph-kit-connect-type-mismatch = Typen passen nicht zusammen
-
-# graph_kit/connect_feedback.rs
-# regia-source: c90255341fc01771
-ed-graph-kit-connect-wrong-direction = Falsche Richtung: einen Ausgang mit einem Eingang verbinden
-
-# graph_kit/connect_feedback.rs
-# regia-source: c0b3c3b68b94858d
-ed-graph-kit-connect-wrong-direction-detail = Beide Enden sind Pins derselben Art.
-
-# logic_graph_editor/panel.rs
-# regia-source: 31f147d3e154d27b
-ed-logic-graph-editor-drop-refused = Ablegen abgelehnt: { $message } ({ $code })
-
-# logic_graph_editor/panel.rs
-# regia-source: 29de0e6de4019524
-ed-logic-graph-editor-entity-unresolved = Keine Entity mit GUID { $guid } in der offenen Szene; die Aktion schlägt fehl, bis eine existiert.
-
-# matgraph_editor/panel.rs
-# regia-source: 2df7bbc8e2c1c918
-ed-matgraph-editor-connect-cycle = Diese Verbindung würde einen Zyklus schließen.
-
-# matgraph_editor/panel.rs
-# regia-source: ff679ba1bddab2de
-ed-matgraph-editor-connect-read-only = Eine Instanz kann den Graphen ihres Eltern-Materials nicht neu verbinden.
-
-# procgen/panel.rs
-# regia-source: 2df7bbc8e2c1c918
-ed-procgen-connect-cycle = Diese Verbindung würde einen Zyklus schließen.
-
-# procgen/panel.rs
-# regia-source: c6c2af8fc50cccf4
-ed-procgen-connect-kind-mismatch = Der Ausgang liefert { $produced }, der Eingang akzeptiert aber { $accepted }.
-
-# procgen/panel.rs
-# regia-source: afd04c5d014cec07
-ed-procgen-connect-read-only = Eine Variante ist geöffnet: Der Eltern-Graph ist schreibgeschützt.
-
-# regia-source: 90fafe08ade0c896
-ed-action-graph-auto-arrange = Nodes automatisch anordnen
-# regia-source: 90fafe08ade0c896
-ed-graph-kit-auto-arrange = Nodes automatisch anordnen
-# regia-source: e33db5be363aaeb5
-ed-graph-kit-arrange-refused = Der Graph kann nicht angeordnet werden: Prüfen Sie Größe, Auswahl und Node-Abmessungen.
-# regia-source: c2fa0db433e80319
-ed-camera-panel-fixed-layout = Das Kameradiagramm verwendet ein festes Layout gemäß der Pipeline-Reihenfolge.
-# regia-source: 136526f9761a4d77
-ed-graph-kit-frame-tint-signal = Akzent
-# regia-source: 92a0d19a28995530
-ed-graph-kit-frame-tint-ok = Erfolg
-# regia-source: 34be76c6b1eadbef
-ed-graph-kit-frame-tint-warn = Warnung
-# regia-source: 5f343a43e7ea9f91
-ed-graph-kit-frame-tint-error = Fehler
-# regia-source: c3e93c5b2fd1e0d8
-ed-graph-kit-frame-tint-neutral = Neutral
-# regia-source: 9ff1de19feac1b7c
-ed-graph-kit-frame-tint-red = Rot
-# regia-source: cf00d78fd5953f1c
-ed-graph-kit-frame-tint-green = Grün
-# regia-source: ecf3d3a7c1693e2d
-ed-graph-kit-frame-tint-blue = Blau
-# regia-source: 3fb88e9833ebd8df
-ed-matgraph-editor-frame-properties = Rahmeneigenschaften
-# regia-source: 773bf7a954576cc3
-ed-matgraph-editor-frame-tint = Rahmenfarbe: { $title }
-# regia-source: ec088691637ebb21
-ed-matgraph-editor-frame-set-tint = Rahmenfarbe ändern
-# regia-source: fb1c6d28e6404db9
-ed-matgraph-editor-frame-pin = Rahmen fixieren
-# regia-source: dcc8393ce1d7648c
-ed-matgraph-editor-frame-missing = Kein Kommentarrahmen { $index }.
-# regia-source: 7071e5f486bafc4b
-ed-matgraph-editor-frame-move-nonfinite = Die Rahmenbewegung muss endlich bleiben.
-
-
-# agent_parity.rs
-# regia-source: a25fe2b975163031
-ed-action-create-river = Fluss
-
-# agent_parity.rs
-# regia-source: 821ed2b4a6fdadbe
-ed-action-create-lake = See
-
-# agent_parity.rs
-# regia-source: 47be77550ba08f6e
-ed-action-create-ocean-edge = Meeresküste
-
-# agent_parity.rs
-# regia-source: f5d4a3975d130dfd
-ed-action-water-spline-set-point = Punkt anwenden
-
-# agent_parity.rs
-# regia-source: ae34c59aaf7daf7b
-ed-action-water-spline-reverse = Fließrichtung umkehren
-
-# agent_parity.rs
-# regia-source: 85721dd77fad8234
-ed-action-water-spline-carve = Aushub anwenden
-
-# command_palette.rs
-# regia-source: a25fe2b975163031
-ed-command-create-river = Fluss
-
-# command_palette.rs
-# regia-source: 821ed2b4a6fdadbe
-ed-command-create-lake = See
-
-# command_palette.rs
-# regia-source: 47be77550ba08f6e
-ed-command-create-ocean-edge = Meeresküste
-
-# water_spline.rs
-# regia-source: b1287c012bbc4941
-ed-water-spline-heading = Wasser-Spline
-
-# water_spline.rs
-# regia-source: a25fe2b975163031
-ed-water-spline-kind-river = Fluss
-
-# water_spline.rs
-# regia-source: 821ed2b4a6fdadbe
-ed-water-spline-kind-lake = See
-
-# water_spline.rs
-# regia-source: 47be77550ba08f6e
-ed-water-spline-kind-ocean-edge = Meeresküste
-
-# water_spline.rs
-# regia-source: def1d2e909230fc3
-ed-water-spline-summary = { $kind }, { $points } Punkte
-
-# water_spline.rs
-# regia-source: f211fc307a7d1f67
-ed-water-spline-error = Kein Wasser: { $reason }
-
-# water_spline.rs
-# regia-source: 8a439296ced9ed11
-ed-water-spline-point = Punkt
-
-# water_spline.rs
-# regia-source: f21fb4f4b9e8911f
-ed-water-spline-width = Breite
-
-# water_spline.rs
-# regia-source: 3231d0dc6fe30d4a
-ed-water-spline-depth = Tiefe
-
-# water_spline.rs
-# regia-source: e24130f1123560a0
-ed-water-spline-speed = Geschwindigkeit
-
-# water_spline.rs
-# regia-source: cb90668223a1ad85
-ed-water-spline-falloff = Übergang
-
-# water_spline.rs
-# regia-source: 6503256c2de2745c
-ed-water-spline-edge = Kante
-
-# water_spline.rs
-# regia-source: f95ad14db9d78ed7
-ed-water-spline-carve-off = Aushub: aus
-
-# water_spline.rs
-# regia-source: ba08f5993027c633
-ed-water-spline-carve-applied = Aushub: angewendet
-
-# water_spline.rs
-# regia-source: f5a6d5a5711eed68
-ed-water-spline-carve-stale = Aushub: wartet, bis die Form ruht
-
-# water_spline.rs
-# regia-source: 7803e423c5d29a3c
-ed-water-spline-carve-previewing = Aushub: folgt beim Loslassen
-
-# water_spline.rs
-# regia-source: c03c5b4caa922a54
-ed-water-spline-carve-refused = Aushub abgelehnt: { $reason }
-
-# water_spline.rs
-# regia-source: 08824b206d5ece15
-ed-water-spline-blend-off = Kein Aushub
-
-# water_spline.rs
-# regia-source: b2b80c0ec80cd1b8
-ed-water-spline-blend-lower = Nur absenken
-
-# water_spline.rs
-# regia-source: 9844a719fa9b1a83
-ed-water-spline-blend-set = Setzen
-
-# water_spline.rs
-# regia-source: 25bde6dfd6184653
-ed-water-spline-blend-raise = Nur anheben
-
-# content.rs
-# regia-source: 3687049d1af562c4
-ed-content-copy = Kopieren
-
-# content.rs
-# regia-source: c3f66d2ae1292de2
-ed-content-copied-lines = { $count ->
-        [one] { $count } Zeile
-       *[other] { $count } Zeilen
-    } kopiert
-
-# content_copy_forms.rs
-# regia-source: c0485759a01c64f4
-ed-content-copy-forms-project-path = Projektpfad kopieren
-
-# content_copy_forms.rs
-# regia-source: ca7e5d62912edc94
-ed-content-copy-forms-disk-path = Datenträgerpfad kopieren
-
-# content_copy_forms.rs
-# regia-source: f49f842918904ee1
-ed-content-copy-forms-asset-id = Asset-ID kopieren
-
-# content_copy_forms.rs
-# regia-source: b21e5e2e1897f221
-ed-content-copy-forms-reference = Referenz kopieren
-
-# content.rs
-# regia-source: c0ab145d4e68919a
-ed-content-open-in-terminal = Ordner im Terminal öffnen
-
-# content.rs
-# regia-source: 26c6424daa8ba063
-ed-content-open-in-external-program = In externem Programm öffnen
-
-# content_favorites.rs
-# regia-source: 344ea8f4939cdc98
-ed-content-favorites-collection-color = Farbe
-
-# content_favorites.rs
-# regia-source: c7d4ae282da8b7aa
-ed-content-favorites-create-at-top-level = Stattdessen auf oberster Ebene anlegen
-
-# content_favorites.rs
-# regia-source: 8c72be82f040d861
-ed-content-favorites-delete-with-children = Mit untergeordneten Sammlungen löschen
-
-# content_favorites.rs
-# regia-source: 027663b2e03c57b3
-ed-content-favorites-drop-for-top-level = Hier ablegen für die oberste Ebene
-
-# content_favorites.rs
-# regia-source: 2445c9a69fa0e01c
-ed-content-favorites-include-child-collections = Untergeordnete Sammlungen einbeziehen
-
-# content_favorites.rs
-# regia-source: f5029b02605e3e0b
-ed-content-favorites-move-to-top-level = Auf die oberste Ebene verschieben
-
-# content_favorites.rs
-# regia-source: 59371815f13967b5
-ed-content-favorites-new-child-collection = Neue untergeordnete Sammlung
-
-# content_favorites.rs
-# regia-source: e1699d1b5e1c7ebf
-ed-content-favorites-new-child-under = Unter { $parent }
-
-# editor_prefs.rs
-# regia-source: de5eca354b128e24
-ed-pref-content-external-programs-description = Was „In externem Programm öffnen“ nach Dateierweiterung ausführt: Einträge wie png,jpg=gimp {"{"}file{"}"}, getrennt durch Semikolons ({"{"}file{"}"} steht für die Datei, sonst wird sie angehängt). Andere Erweiterungen öffnen mit dem Standardprogramm des Systems. Agenten können es nicht ändern.
-
-# editor_prefs.rs
-# regia-source: 55f7482a5d0c0837
-ed-pref-content-external-programs-label = Externe Programme
-
-# editor_prefs.rs
-# regia-source: 6a80f801f622c61f
-ed-pref-content-terminal-command-description = Was „Im Terminal öffnen“ für einen Ordner ausführt: ein Befehl, in dem {"{"}dir{"}"} für den Ordner steht (der Ordner ist zugleich das Arbeitsverzeichnis). Leer verwendet $TERMINAL oder ein Terminal aus PATH unter Linux, Windows Terminal oder eine Konsole unter Windows, Terminal unter macOS. Agenten können es nicht ändern.
-
-# editor_prefs.rs
-# regia-source: 0eeb7d6becc21450
-ed-pref-content-terminal-command-label = Terminal-Befehl
-
-# agent_parity.rs
-# regia-source: c20ce6928467ab31
-ed-action-content-convert-level-dir = In eine Datei pro Entität umwandeln
-
-# agent_parity.rs
-# regia-source: 2ceb11be2290bb1b
-ed-action-level-storage-cancel-convert = Abbrechen
-
-# agent_parity.rs
-# regia-source: a37bdfa5f2d61c9e
-ed-action-level-storage-save-and-convert = Speichern und umwandeln
-
-# content.rs
-# regia-source: baa32e499339595b
-ed-content-converted-level-storage = { $from } in { $to } umgewandelt
-
-# level_storage.rs
-# regia-source: 5aacf73e158215b4
-ed-level-storage-converted = Level-Speicherung auf { $mode } umgestellt
-
-# level_storage.rs
-# regia-source: 8af5a0039b8e9e36
-ed-level-storage-dirty-prompt = Dieses Level hat ungespeicherte Änderungen. Vor der Umwandlung in { $mode } speichern?
-
-# level_storage.rs
-# regia-source: 5c665ebf817ea37c
-ed-level-storage-label = Level-Speicherung
-
-# level_storage.rs
-# regia-source: 88e731a91377705d
-ed-level-storage-mode-dir-guid = Eine Datei pro Entität (GUID-Namen)
-
-# level_storage.rs
-# regia-source: 8f460427d65e2ab6
-ed-level-storage-mode-dir-readable = Eine Datei pro Entität (lesbare Namen)
-
-# level_storage.rs
-# regia-source: 0ddbad40a0e3c34b
-ed-level-storage-mode-file = Einzelne Datei (.level.ron)
-
-# level_storage.rs
-# regia-source: e8984fd17243ba3a
-ed-level-storage-save-first = Speichern Sie das Level zuerst, um das Speicherlayout zu ändern (neue Levels verwenden standardmäßig { $mode }).
-
-# level_storage.rs
-# regia-source: 722b58220c906746
-ed-level-storage-vcs-entity-tooltip = { $name } [{ $guid }]
-    { $path }
-
-# level_storage.rs
-# regia-source: eb93b5045924483f
-ed-level-storage-vcs-header-row = Level-Kopfdatei ({ $level })
-
-# outliner_prefab_source.rs
-# regia-source: 31e1ac30c420a344
-ed-outliner-prefab-source-entity-file-and-prefab = In Entitätsdatei gespeichert: { $state }; { $prefab }
-
-# outliner_prefab_source.rs
-# regia-source: 7d47c484780d83a3
-ed-outliner-prefab-source-saved-in-entity-file = In Entitätsdatei gespeichert: { $state }
-
-# editor_prefs.rs
-# regia-source: b5d7606ea97e044a
-ed-pref-vcs-level-entity-files-description = Standard-Speicherlayout für neue Levels: file (.level.ron), dir_readable (.level.d/ mit lesbaren <name>-<guid>.entity.ron-Dateien) oder dir_guid (.level.d/ mit reinen GUID-Dateinamen).
-
-# editor_prefs.rs
-# regia-source: fe47e45429438b49
-ed-pref-vcs-level-entity-files-label = Standard-Level-Speicherung
-
-# profiler_panel.rs
-# regia-source: 7a3356d3f848ef28
-ed-profiler-panel-timeline-canvas = Zeitleiste, { $frames } Frames
-
-# profiler_timeline_ui.rs
-# regia-source: eaf9dc1cbab7929f
-ed-profiler-timeline-ui-search-hint = Spans suchen
-
-# regia-source: 4b16fbec9a6c8d68
-ed-profiler-timeline-ui-filter = Zeilen filtern
-
-# regia-source: 9843eeda70cff191
-ed-profiler-timeline-ui-thread = Thread
-
-# regia-source: 27e217ff1b4993e1
-ed-profiler-timeline-ui-min-ms = Minimum ms
-
-# regia-source: 25d888c73972f36b
-ed-profiler-timeline-ui-max-ms = Maximum ms
-
-# regia-source: f2656d37575dce25
-ed-profiler-timeline-ui-match-count = { $k } von { $n }
-
-# regia-source: 11999069b987ec9d
-ed-profiler-timeline-ui-busy = Bereichstabelle wird aktualisiert
-
-# regia-source: 8d5e72ba2915fbd8
-ed-profiler-timeline-ui-clipped = Der Bereich wurde auf den behaltenen Verlauf beschnitten
-
-# regia-source: c5cb64a395d6688a
-ed-profiler-timeline-ui-strip = Frame-Streifen, { $frames } Frames
-
-# regia-source: 0ae62377e06bf91c
-ed-profiler-timeline-ui-row = { $name }, Anzahl { $count }
-
-# regia-source: 778f3f3f6895dc49
-ed-profiler-timeline-ui-grouped-row = { $group }, { $name }, Anzahl { $count }
-
-# regia-source: a3e59d0aaef28eb7
-ed-profiler-timeline-ui-selected = Ausgewählt { $name }, { $ms } ms
-
-# regia-source: cd61a2959d227dab
-ed-profiler-timeline-ui-none = Kein Span ausgewählt
-
-# regia-source: 2477bc971415f258
-ed-profiler-timeline-ui-empty = Keine Spans im Bereich
-
-# regia-source: 50621565b40b124d
-ed-profiler-timeline-ui-frame-hover = Frame { $frame }, { $ms } ms
-
-# regia-source: ef49aec68fd1dc66
-ed-profiler-timeline-ui-col-name = Name
-
-# regia-source: 71a5c9f4b68ef4d4
-ed-profiler-timeline-ui-col-count = Anzahl
-
-# regia-source: 800ab4b4cffeef31
-ed-profiler-timeline-ui-col-inclusive = Inklusiv
-
-# regia-source: d8987bd299637b5b
-ed-profiler-timeline-ui-col-exclusive = Exklusiv
-
-# regia-source: 1dfd6319b50f4cd7
-ed-profiler-timeline-ui-col-min = Min
-
-# regia-source: 1e187119b5262c59
-ed-profiler-timeline-ui-col-max = Max
-
-# regia-source: 6d8207aee4786374
-ed-profiler-timeline-ui-col-mean = Mittel
-
-# regia-source: ac94bb71f7737997
-ed-profiler-timeline-ui-col-median = Median
-
-# agent_parity.rs profiler timeline actions
-# regia-source: ee03c65ec2ef00f1
-ed-action-profiler-range-auto-fit = Automatisch einpassen
-
-# regia-source: b075bb846261f75e
-ed-action-profiler-range-follow = Auswahl folgen
-
-# regia-source: 8337090a25e39153
-ed-action-profiler-range-clear = Bereich löschen
-
-# regia-source: fde33a97a7ee7af2
-ed-action-profiler-range-clear-isolation = Isolierung aufheben
-
-# regia-source: 777d144a5b163bc4
-ed-action-profiler-depth-compact = Tiefe 2
-
-# regia-source: 777d0e4a5b163192
-ed-action-profiler-depth-normal = Tiefe 8
-
-# regia-source: 0dabb3ef92ef4fb6
-ed-action-profiler-depth-full = Alle Tiefen
-
-# regia-source: 5a1a17fe487d473c
-ed-action-profiler-color-name = Farbe nach Name
-
-# regia-source: 4806662bc6da3b3b
-ed-action-profiler-color-duration = Farbe nach Dauer
-
-# regia-source: 893074020724eb37
-ed-action-profiler-mode-instance = Pro Instanz
-
-# regia-source: 34c68887939aa2e9
-ed-action-profiler-mode-frame = Pro Frame
-
-# regia-source: 49dd5cd3427265b8
-ed-action-profiler-include-empty = Leere Frames einschließen
-
-# regia-source: 2ddc3274eca04b55
-ed-action-profiler-clip-range = Auf Bereich beschneiden
-
-# regia-source: 1f0f40e5dd2be47b
-ed-action-profiler-group-flat = Flach gruppieren
-
-# regia-source: f56b736020b0d64b
-ed-action-profiler-group-thread = Nach Thread gruppieren
-
-# regia-source: e853512291edafc7
-ed-action-profiler-group-category = Nach Kategorie gruppieren
-
-# regia-source: dea0f18aee682f22
-ed-action-profiler-group-decade = Nach Anzahl gruppieren
-
-# regia-source: d7fb85f8fd6cb420
-ed-action-profiler-copy-tsv = Tabelle kopieren
-
-# regia-source: 053bb8ed0afd8188
-ed-action-profiler-copy-row = Zeile kopieren
-
-# regia-source: eaf9dc1cbab7929f
-ed-action-profiler-search = Spans suchen
-
-# regia-source: 8fd484e7d2993569
-ed-action-profiler-search-next = Nächster Treffer
-
-# regia-source: ab9147a198f2bb89
-ed-action-profiler-search-prev = Vorheriger Treffer
-
-# regia-source: 9a53b4c12e4276a7
-ed-action-profiler-search-exact = Genauer Name
-
-# regia-source: 3b9b817e6143b0ae
-ed-action-profiler-search-case = Groß-/Kleinschreibung
-
-# regia-source: be78ae0cfa3a41ac
-ed-action-profiler-search-in-range = Im Bereich
-
-# regia-source: 997e671d11276d6f
-ed-action-profiler-search-wrap = Suche umbrechen
-
-# regia-source: bb499151446115c0
-ed-action-profiler-jump-longest = Zum längsten springen
-
-# regia-source: 574b90a8dd3a0960
-ed-action-profiler-jump-shortest = Zum kürzesten springen
-
-# regia-source: ba5f4bd79c8a3eee
-ed-action-profiler-isolate = Span isolieren
-
-# regia-source: 3920a64c4e7b6739
-ed-action-profiler-plot-span = Auf Streifen zeichnen
-
-# regia-source: 1da9559b35eca181
-ed-action-profiler-sort-name = Nach Name sortieren
-
-# regia-source: a9f9cf4cbbfde7d1
-ed-action-profiler-sort-count = Nach Anzahl sortieren
-
-# regia-source: 84c6baf59e344ba8
-ed-action-profiler-sort-inclusive = Nach inklusiv sortieren
-
-# regia-source: 95596318ff908e8a
-ed-action-profiler-sort-exclusive = Nach exklusiv sortieren
-
-# regia-source: 7f7e2cb9dabcd8ae
-ed-action-profiler-sort-min = Nach Minimum sortieren
-
-# regia-source: bf524ec6c123b67c
-ed-action-profiler-sort-max = Nach Maximum sortieren
-
-# regia-source: 9f3af8b2e1188437
-ed-action-profiler-sort-mean = Nach Mittelwert sortieren
-
-# regia-source: 59efeb888172220c
-ed-action-profiler-sort-median = Nach Median sortieren
-
-# regia-source: 6bbd34d5cd1d84fc
-ed-profiler-task-graph-ui-canvas = Aufgabengraph, { $links } Verknüpfungen
-
-# regia-source: 206fa6f1a96a971b
-ed-profiler-task-graph-ui-core = Kern { $core }
-
-# regia-source: a941b421845274cd
-ed-profiler-task-graph-ui-cores = Zeitplan pro Kern
-
-# regia-source: afb33459c57a099b
-ed-profiler-task-graph-ui-critical-mark = , kritischer Pfad
-
-# regia-source: 879cdea0ae01e80f
-ed-profiler-task-graph-ui-critical-only = Nur kritischer Pfad
-
-# regia-source: c7ca6dddc41bd2be
-ed-profiler-task-graph-ui-cycle = Ein Wartezyklus hat keinen kritischen Pfad
-
-# regia-source: 4e585eeea351a038
-ed-profiler-task-graph-ui-kind-contains = enthält
-
-# regia-source: 0fd344e9c7aeec39
-ed-profiler-task-graph-ui-kind-follows = folgt
-
-# regia-source: be36214d07d40489
-ed-profiler-task-graph-ui-kind-waits = wartet
-
-# regia-source: 11ab2e268fc53d04
-ed-profiler-task-graph-ui-link = { $kind } { $from } nach { $to }{ $mark }
-
-# regia-source: d39d19d4ec73cb5e
-ed-profiler-task-graph-ui-no-schedule = Kein Kernplan für diesen Frame
-
-# regia-source: c8d65d1aed98acc2
-ed-profiler-task-graph-ui-none = Keine Aufgabenverknüpfungen in diesem Frame
-
-# regia-source: c0ef2595a10a1ccd
-ed-profiler-task-graph-ui-show-contains = Enthält anzeigen
-
-# regia-source: 54553e282f1a4ae6
-ed-profiler-task-graph-ui-show-follows = Folgt anzeigen
-
-# regia-source: 19affb9c295942a2
-ed-profiler-task-graph-ui-show-waits = Wartet anzeigen
-
-# regia-source: 52c6038b451d5723
-ed-profiler-task-graph-ui-summary = Aufgabenverknüpfungen, Frame { $frame }, { $links } Verknüpfungen
-
-# regia-source: e6f3339c92bd1a37
-ed-profiler-task-graph-ui-switch = Kontextwechsel auf Kern { $core }, Thread { $from } nach Thread { $to }
-
-# regia-source: 196e9f20c4824eba
-ed-profiler-task-graph-ui-truncated = Der Frame wurde an der Knotengrenze abgeschnitten
-
-# agent_parity.rs
-# regia-source: 18c30b5704aefce0
-ed-action-profiler-callees = Aufgerufene
-
-# regia-source: 190b0b5704ecb283
-ed-action-profiler-callers = Aufrufer
-
-# regia-source: dbacf34fc010d6d9
-ed-action-profiler-capture-bookmark = Lesezeichen
-
-# regia-source: bf9f3c45d67a8cdc
-ed-action-profiler-capture-delete = Aufnahme löschen
-
-# regia-source: d3823065c233a611
-ed-action-profiler-capture-list = Letzte Aufnahmen
-
-# regia-source: ae0eab64f2cb9413
-ed-action-profiler-capture-open = Aufnahme öffnen
-
-# regia-source: 7f0aab502beae255
-ed-action-profiler-capture-rename = Aufnahme umbenennen
-
-# regia-source: c1f00f7dc7395ff2
-ed-action-profiler-capture-reveal = Aufnahme im Ordner zeigen
-
-# regia-source: 12e9c9d9d9b94cf1
-ed-action-profiler-capture-screenshot = Bildschirmfoto
-
-# regia-source: ce256a8918a7f18d
-ed-action-profiler-capture-snapshot = Momentaufnahme
-
-# profiler_captures.rs
-# regia-source: 4c2e5df73ff92d76
-ed-profiler-captures-menu = Aufnahmen
-
-# regia-source: 0381af116df0cc7e
-ed-profiler-captures-stopped = Gestoppt bei { $path }
-
-# profiler_timeline_ui.rs
-# regia-source: d5c4029edd531d29
-ed-profiler-timeline-ui-bookmark = Lesezeichen { $label }
-
-# regia-source: 783de51197bd2732
-ed-profiler-timeline-ui-callee-path = Pfad der Aufgerufenen
-
-# regia-source: 033fcb68d939549d
-ed-profiler-timeline-ui-callee-row = { $pad }Aufgerufener { $name }, Anzahl { $count }, inklusiv { $ms } ms
-
-# regia-source: c8ed1555ec1bb74d
-ed-profiler-timeline-ui-caller-path = Aufruferpfad
-
-# regia-source: af37db002a3be368
-ed-profiler-timeline-ui-caller-row = { $pad }Aufrufer { $name }, Anzahl { $count }, inklusiv { $ms } ms
-
-# regia-source: 6eb324b4f736db31
-ed-profiler-timeline-ui-screenshot = Bildschirmfoto { $label }
-
-# agent_parity.rs
-# regia-source: 559cd9bd170f0975
-ed-action-matgraph-add-shared = Gemeinsamer Wert
-
-# agent_parity.rs
-# regia-source: 324cf5326428dc19
-ed-action-matgraph-open-shared = Satz öffnen
-
-# agent_parity.rs
-# regia-source: 50c322a3e7252623
-ed-action-shared-add-color = Farbe hinzufügen
-
-# agent_parity.rs
-# regia-source: 7f453bcc06be75d0
-ed-action-shared-add-scalar = Skalar hinzufügen
-
-# agent_parity.rs
-# regia-source: 30bb5740e00b5cbc
-ed-action-shared-add-vec2 = Vec2 hinzufügen
-
-# agent_parity.rs
-# regia-source: 30bb5840e00b5e6f
-ed-action-shared-add-vec3 = Vec3 hinzufügen
-
-# agent_parity.rs
-# regia-source: 30bb5540e00b5956
-ed-action-shared-add-vec4 = Vec4 hinzufügen
-
-# agent_parity.rs
-# regia-source: 26c33718bdfd3bcc
-ed-action-shared-confirm-delete = In Konstanten umwandeln
-
-# agent_parity.rs
-# regia-source: 2ceb11be2290bb1b
-ed-action-shared-delete-cancel = Abbrechen
-
-# agent_parity.rs
-# regia-source: 74cf4c70316d4686
-ed-action-shared-delete-entry = Eintrag löschen
-
-# agent_parity.rs
-# regia-source: b233557012dcb328
-ed-action-shared-move-down = Nach unten
-
-# agent_parity.rs
-# regia-source: 4ea0f21fc2a338a1
-ed-action-shared-move-up = Nach oben
-
-# agent_parity.rs
-# regia-source: 2b836444e5071bac
-ed-action-shared-refresh-refs = Verwendungen aktualisieren
-
-# agent_parity.rs
-# regia-source: 33f85f24c0f5f008
-ed-action-shared-save = Speichern
-
-# agent_parity.rs
-# regia-source: aa8aa81ad6f055fd
-ed-action-shared-scope-level = Level
-
-# agent_parity.rs
-# regia-source: 282049f502eac1de
-ed-action-shared-scope-project = Projekt
-
-# agent_parity.rs
-# regia-source: c1af4a38b4a0e2f1
-ed-action-shared-select-entry = Eintrag auswählen
-
-# command_palette.rs
-# regia-source: bd37566d39f33a5a
-ed-command-menu-view-panels-shared-material-values = Panels ▸ Gemeinsame Materialwerte
-
-# command_palette.rs
-# regia-source: a2e338751372be09
-ed-command-window-open-shared-material-values = Tab Gemeinsame Materialwerte öffnen
-
-# matgraph_editor/panel.rs
-# regia-source: 2492f5fb1b05b45e
-ed-matgraph-editor-text = Text
-
-# matgraph_editor/search.rs
-# regia-source: 559cd9bd170f0975
-ed-matgraph-editor-shared-value = Gemeinsamer Wert
-
-# shell.rs
-# regia-source: 9de99bd189107815
-ed-panel-shared-material-values = Gemeinsame Materialwerte
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 079a052719914d71
-ed-matgraph-editor-shared-values-category = Kategorie
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: cca8d2499a6565dd
-ed-matgraph-editor-shared-values-component = Standard { $name } { $index }
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 99869f84533ce7d3
-ed-matgraph-editor-shared-values-default = Standard { $name }
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 519b998460bac0e0
-ed-matgraph-editor-shared-values-delete-title = { $name } löschen? { $count } Materialien lesen den Eintrag. Sie werden Konstanten mit dem aktuellen Standard.
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 63d894b1ddb06289
-ed-matgraph-editor-shared-values-description = Beschreibung
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 7dea6d25be21fb73
-ed-matgraph-editor-shared-values-entry = Eintrag
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 74bc612c2b6b9d01
-ed-matgraph-editor-shared-values-full = Dieser Satz hat { $count } Einträge, das Maximum.
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 5c7bdd9aaddbd295
-ed-matgraph-editor-shared-values-heading = Gemeinsame Materialwerte
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 6350f26210774699
-ed-matgraph-editor-shared-values-level-note = Der Level-Bereich wird beim Laden eines Levels zurückgesetzt. Die Datei speichert den Bereich nicht.
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 98fcb31a7efb7382
-ed-matgraph-editor-shared-values-live-value = Aktueller Wert
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 00decbd8fed4f501
-ed-matgraph-editor-shared-values-max = Maximum
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 6c3171684f11fa30
-ed-matgraph-editor-shared-values-max-value = Maximum { $name }
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: eb4eae68d45315b7
-ed-matgraph-editor-shared-values-min = Minimum
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: da9275c0e9a7b53e
-ed-matgraph-editor-shared-values-min-value = Minimum { $name }
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 384300387f649e1d
-ed-matgraph-editor-shared-values-missing-set = Dieser Satz gemeinsamer Werte ist nicht geladen.
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: ef0a653dc4cb31d2
-ed-matgraph-editor-shared-values-name = Satzname
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: f29d3eb7a7cbd584
-ed-matgraph-editor-shared-values-none-open = Kein Satz gemeinsamer Materialwerte ist geöffnet.
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 324cf5326428dc19
-ed-matgraph-editor-shared-values-open-set = Satz öffnen
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 07116b86f913139f
-ed-matgraph-editor-shared-values-over-budget = Dieses Material liest mehr als { $count } Sätze gemeinsamer Werte.
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 13b62e362eb42cc8
-ed-matgraph-editor-shared-values-path = Pfad des gemeinsamen Werts
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: d93d0cd79a495ed9
-ed-matgraph-editor-shared-values-pick = (wählen)
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 60320a18282b2b33
-ed-matgraph-editor-shared-values-rename = Umbenennen
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: d0e8680285abf0a7
-ed-matgraph-editor-shared-values-rename-entry = Eintrag umbenennen
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 7d61376257220dab
-ed-matgraph-editor-shared-values-scope = Bereich
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: aa8aa81ad6f055fd
-ed-matgraph-editor-shared-values-scope-level = Level
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 282049f502eac1de
-ed-matgraph-editor-shared-values-scope-project = Projekt
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 3e0ddbdc18d4b972
-ed-matgraph-editor-shared-values-select-entry = Eintrag { $name }
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 9844a719fa9b1a83
-ed-matgraph-editor-shared-values-set = Satz
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: d9994f251f1280cf
-ed-matgraph-editor-shared-values-step = Schritt
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 968ff42b34e2c0d6
-ed-matgraph-editor-shared-values-step-value = Schritt { $name }
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 9ec7d37b2130ad70
-ed-matgraph-editor-shared-values-tooltip = Tooltip
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 417627cc7d8ac256
-ed-matgraph-editor-shared-values-used-by = Von { $count } Materialien verwendet
-
-# matgraph_editor/shared_values_panel.rs
-# regia-source: 57d7acd067f1f3bf
-ed-matgraph-editor-shared-values-used-heading = Verwendete gemeinsame Werte
-
-# UV editor panel (WLD-19, ADR-14893)
-# regia-source: 092888be75492637
-ed-panel-uv-editor = UV-Editor
-
-# agent_parity.rs
-# regia-source: 5c041bce4833e5c8
-ed-action-blockout-grid-cell-back = Zelle hinten
-
-# agent_parity.rs
-# regia-source: 69f272bca59d39fb
-ed-action-blockout-grid-cell-down = Zelle runter
-
-# agent_parity.rs
-# regia-source: 6a04c40cf620093c
-ed-action-blockout-grid-cell-forward = Zelle vorn
-
-# agent_parity.rs
-# regia-source: 3e02507afcfeaae6
-ed-action-blockout-grid-cell-left = Zelle links
-
-# agent_parity.rs
-# regia-source: 54a02042f59ef93b
-ed-action-blockout-grid-cell-right = Zelle rechts
-
-# agent_parity.rs
-# regia-source: 5776024e4d7cd45a
-ed-action-blockout-grid-cell-up = Zelle hoch
-
-# agent_parity.rs
-# regia-source: dcdef8432ea90c17
-ed-action-blockout-grid-coarser = Gröbere Zellen
-
-# agent_parity.rs
-# regia-source: fec92af1e4c416a7
-ed-action-blockout-grid-face-neg-i = Fläche minus I
-
-# agent_parity.rs
-# regia-source: fec92bf1e4c4185a
-ed-action-blockout-grid-face-neg-j = Fläche minus J
-
-# agent_parity.rs
-# regia-source: fec92cf1e4c41a0d
-ed-action-blockout-grid-face-neg-k = Fläche minus K
-
-# agent_parity.rs
-# regia-source: fe9871ada745022f
-ed-action-blockout-grid-face-pos-i = Fläche plus I
-
-# agent_parity.rs
-# regia-source: fe9872ada74503e2
-ed-action-blockout-grid-face-pos-j = Fläche plus J
-
-# agent_parity.rs
-# regia-source: fe9873ada7450595
-ed-action-blockout-grid-face-pos-k = Fläche plus K
-
-# agent_parity.rs
-# regia-source: 0d7a34c848b2dce0
-ed-action-blockout-grid-fewer = Weniger Blöcke
-
-# agent_parity.rs
-# regia-source: b42005c6fb9dd218
-ed-action-blockout-grid-finer = Feinere Zellen
-
-# agent_parity.rs
-# regia-source: 00589ee71157321a
-ed-action-blockout-grid-front = Frontenebene
-
-# agent_parity.rs
-# regia-source: 7bcef84299d2432c
-ed-action-blockout-grid-ground = Bodenebene
-
-# agent_parity.rs
-# regia-source: 574271baaa500ea6
-ed-action-blockout-grid-more = Mehr Blöcke
-
-# agent_parity.rs
-# regia-source: e7bd89c54b0dd3e8
-ed-action-blockout-grid-plane-back = Ebene zurück
-
-# agent_parity.rs
-# regia-source: d5d551d9e30872dc
-ed-action-blockout-grid-plane-forward = Ebene vor
-
-# agent_parity.rs
-# regia-source: b1dd7b5be59537e4
-ed-action-blockout-grid-pull = Blöcke ziehen
-
-# agent_parity.rs
-# regia-source: ef2e1fb5cc3fe011
-ed-action-blockout-grid-push = Blöcke schieben
-
-# agent_parity.rs
-# regia-source: eaf6616e2228a36c
-ed-action-blockout-grid-side = Seitenebene
-
-# agent_parity.rs
-# regia-source: e77a9c214a8e803a
-ed-action-content-edit-uv-layout = UV-Layout bearbeiten
-
-# agent_parity.rs
-# regia-source: 854a074c8cd13466
-ed-action-uv-align = UVs ausrichten
-
-# agent_parity.rs
-# regia-source: bb01d03d761d9c89
-ed-action-uv-auto-unwrap = Automatisch abwickeln
-
-# agent_parity.rs
-# regia-source: 61b3b57e7ea5cc3f
-ed-action-uv-channel-add = Kanal hinzufügen
-
-# agent_parity.rs
-# regia-source: 615fdc24b13d044f
-ed-action-uv-channel-copy = Kanal kopieren
-
-# agent_parity.rs
-# regia-source: 00f50aafd4434069
-ed-action-uv-channel-delete = Kanal löschen
-
-# agent_parity.rs
-# regia-source: 646b08ab33751d9b
-ed-action-uv-channel-select = UV-Kanal auswählen
-
-# agent_parity.rs
-# regia-source: 94d08e92c0bb5241
-ed-action-uv-channel-set-render = Als Render setzen
-
-# agent_parity.rs
-# regia-source: 5ff7af5d2e274899
-ed-action-uv-convert-model = In Modelldokument umwandeln
-
-# agent_parity.rs
-# regia-source: 5c57adeb99650ce6
-ed-action-uv-distribute = UVs verteilen
-
-# agent_parity.rs
-# regia-source: fd1ef1a96c0ecf1a
-ed-action-uv-pack = Inseln packen
-
-# agent_parity.rs
-# regia-source: 7268ff49c51bdcab
-ed-action-uv-preview-clear = Vorschauen löschen
-
-# agent_parity.rs
-# regia-source: e0b99da18f90a3c6
-ed-action-uv-project = UVs projizieren
-
-# agent_parity.rs
-# regia-source: 1a15cb94dc77ae1e
-ed-action-uv-save = .model.ron speichern
-
-# agent_parity.rs
-# regia-source: ed2def2eec4b6349
-ed-action-uv-seam-clear = Nähte löschen
-
-# agent_parity.rs
-# regia-source: 4b8712cc11a0234c
-ed-action-uv-seam-cut = Nähte schneiden
-
-# agent_parity.rs
-# regia-source: a6b6a55e5a418a8a
-ed-action-uv-seam-from-islands = Nähte aus Inseln
-
-# agent_parity.rs
-# regia-source: dd35d6e2d2f1809f
-ed-action-uv-seam-mark = Nähte markieren
-
-# agent_parity.rs
-# regia-source: 32938f763e402bad
-ed-action-uv-seam-sew = Nähte nähen
-
-# agent_parity.rs
-# regia-source: 0079ec1a12600504
-ed-action-uv-split-bowties = Bowties teilen
-
-# agent_parity.rs
-# regia-source: f1e706bf8c4c21c6
-ed-action-uv-split-triangles = Dreiecke teilen
-
-# agent_parity.rs
-# regia-source: b05d2935d8299f07
-ed-action-uv-transform-apply = Transformation anwenden
-
-# agent_parity.rs
-# regia-source: 8d83e4b6c429d874
-ed-action-uv-unwrap-islands = Inseln abwickeln
-
-# agent_parity.rs
-# regia-source: 1bf3144382724034
-ed-action-uv-view-toggle = UV-Ansichtsoption
-
-# command_palette.rs
-# regia-source: 0eb4b64f2d9ea26d
-ed-command-menu-create-blockout-cell-back = Blockout ▸ Zelle hinten
-
-# command_palette.rs
-# regia-source: 55bec73e3cbd4436
-ed-command-menu-create-blockout-cell-down = Blockout ▸ Zelle runter
-
-# command_palette.rs
-# regia-source: ec37f771c688add3
-ed-command-menu-create-blockout-cell-forward = Blockout ▸ Zelle vorn
-
-# command_palette.rs
-# regia-source: ab88a8fbbb45a47b
-ed-command-menu-create-blockout-cell-left = Blockout ▸ Zelle links
-
-# command_palette.rs
-# regia-source: 451c7c5f6a1a76c4
-ed-command-menu-create-blockout-cell-right = Blockout ▸ Zelle rechts
-
-# command_palette.rs
-# regia-source: 8c9c8b32ad18de83
-ed-command-menu-create-blockout-cell-up = Blockout ▸ Zelle hoch
-
-# command_palette.rs
-# regia-source: 77e9626e576ab3d6
-ed-command-menu-create-blockout-coarser-cells = Blockout ▸ Gröbere Zellen
-
-# command_palette.rs
-# regia-source: 2f5c84847d302e20
-ed-command-menu-create-blockout-face-minus-i = Blockout ▸ Fläche minus I
-
-# command_palette.rs
-# regia-source: 2f5c87847d303339
-ed-command-menu-create-blockout-face-minus-j = Blockout ▸ Fläche minus J
-
-# command_palette.rs
-# regia-source: 2f5c86847d303186
-ed-command-menu-create-blockout-face-minus-k = Blockout ▸ Fläche minus K
-
-# command_palette.rs
-# regia-source: 83f314644b745bd6
-ed-command-menu-create-blockout-face-plus-i = Blockout ▸ Fläche plus I
-
-# command_palette.rs
-# regia-source: 83f313644b745a23
-ed-command-menu-create-blockout-face-plus-j = Blockout ▸ Fläche plus J
-
-# command_palette.rs
-# regia-source: 83f312644b745870
-ed-command-menu-create-blockout-face-plus-k = Blockout ▸ Fläche plus K
-
-# command_palette.rs
-# regia-source: dd46ee127a39fc9f
-ed-command-menu-create-blockout-fewer-blocks = Blockout ▸ Weniger Blöcke
-
-# command_palette.rs
-# regia-source: 7f82bc85588ab985
-ed-command-menu-create-blockout-finer-cells = Blockout ▸ Feinere Zellen
-
-# command_palette.rs
-# regia-source: 41224970697b095f
-ed-command-menu-create-blockout-front-plane = Blockout ▸ Frontenebene
-
-# command_palette.rs
-# regia-source: 5e35657a891a40a7
-ed-command-menu-create-blockout-ground-plane = Blockout ▸ Bodenebene
-
-# command_palette.rs
-# regia-source: de126c2b89b93dd7
-ed-command-menu-create-blockout-more-blocks = Blockout ▸ Mehr Blöcke
-
-# command_palette.rs
-# regia-source: b8fad84411857fdf
-ed-command-menu-create-blockout-plane-back = Blockout ▸ Ebene zurück
-
-# command_palette.rs
-# regia-source: daf32f5cd4026a59
-ed-command-menu-create-blockout-plane-forward = Blockout ▸ Ebene vor
-
-# command_palette.rs
-# regia-source: 88ef155246376c6d
-ed-command-menu-create-blockout-pull-blocks = Blockout ▸ Blöcke ziehen
-
-# command_palette.rs
-# regia-source: a44d9d8945a452e8
-ed-command-menu-create-blockout-push-blocks = Blockout ▸ Blöcke schieben
-
-# command_palette.rs
-# regia-source: 2c99afbddc405333
-ed-command-menu-create-blockout-side-plane = Blockout ▸ Seitenebene
-
-# command_palette.rs
-# regia-source: 8ee713ad1d2921aa
-ed-command-menu-view-panels-uv-editor = Bereiche ▸ UV-Editor
-
-# command_palette.rs
-# regia-source: aef27808d4430781
-ed-command-window-open-uv-editor = UV-Editor-Tab öffnen
-
-# grid_block.rs
-# regia-source: c6b24eec2d8bea0b
-ed-grid-block-cursor = Zelle { $i }, { $j }, { $k } · { $count } · { $step } m
-
-# grid_block.rs
-# regia-source: 46ed96a5e33c76c7
-ed-grid-block-group = Gruppe { $group }
-
-# grid_block.rs
-# regia-source: 9af1edcdd7c6995d
-ed-grid-block-heading = Rasterblöcke
-
-# grid_block.rs
-# regia-source: 07da39a4e83e2615
-ed-grid-block-pulled = Rasterblöcke gezogen
-
-# grid_block.rs
-# regia-source: e706c3b608c6043a
-ed-grid-block-pushed = Rasterblöcke geschoben
-
-# uv_editor/panel.rs
-# regia-source: c980855a000b76ea
-ed-uv-editor-align-bottom = Unten
-
-# uv_editor/panel.rs
-# regia-source: 41456e35a36d30d8
-ed-uv-editor-align-ch = Mitte H
-
-# uv_editor/panel.rs
-# regia-source: 41457c35a36d48a2
-ed-uv-editor-align-cv = Mitte V
-
-# uv_editor/panel.rs
-# regia-source: a5c371b4bb75e590
-ed-uv-editor-align-left = Links
-
-# uv_editor/panel.rs
-# regia-source: 366991b9c9287765
-ed-uv-editor-align-right = Rechts
-
-# uv_editor/panel.rs
-# regia-source: 6d02dc19e21eb49c
-ed-uv-editor-align-top = Oben
-
-# uv_editor/panel.rs
-# regia-source: 44319359c5b137b2
-ed-uv-editor-anchor-last = Anker: Letzter
-
-# uv_editor/panel.rs
-# regia-source: 2224d075691a1148
-ed-uv-editor-anchor-sel = Anker: Auswahl
-
-# uv_editor/panel.rs
-# regia-source: 810efc133fb5639a
-ed-uv-editor-anchor-tile = Anker: Kachel
-
-# uv_editor/panel.rs
-# regia-source: 82360c106b880180
-ed-uv-editor-angle-label = Winkel°:
-
-# uv_editor/panel.rs
-# regia-source: 25a330020907d5a9
-ed-uv-editor-auto-unwrap = Automatisch abwickeln
-
-# uv_editor/panel.rs
-# regia-source: 1ea20aaf710ba3de
-ed-uv-editor-auto-unwrap-bg = Automatisch abwickeln (asynchron)
-
-# uv_editor/panel.rs
-# regia-source: 2ceb11be2290bb1b
-ed-uv-editor-cancel-unwrap = Abbrechen
-
-# uv_editor/panel.rs
-# regia-source: fca6d4f8326f0340
-ed-uv-editor-canvas-name = 2D-UV-Layout-Fläche
-
-# uv_editor/panel.rs
-# regia-source: f9aee319a006c9b4
-ed-uv-editor-channel-add = Hinzufügen
-
-# uv_editor/panel.rs
-# regia-source: 3687049d1af562c4
-ed-uv-editor-channel-copy = Kopieren
-
-# uv_editor/panel.rs
-# regia-source: dc673e73b5c13aea
-ed-uv-editor-channel-delete = Löschen
-
-# uv_editor/panel.rs
-# regia-source: 0899e89151d901d5
-ed-uv-editor-channel-nth = UV{ $idx }
-
-# uv_editor/panel.rs
-# regia-source: 624b31e8020a1471
-ed-uv-editor-channel-render = UV0 (Render)
-
-# uv_editor/panel.rs
-# regia-source: 7d3961a69af6b821
-ed-uv-editor-channel-set-render = Als Render setzen
-
-# uv_editor/panel.rs
-# regia-source: fb75b91ce186497d
-ed-uv-editor-channels-heading = Kanäle:
-
-# uv_editor/panel.rs
-# regia-source: ec54ab38203684b3
-ed-uv-editor-checker-density = Dichte:
-
-# uv_editor/panel.rs
-# regia-source: 12a2136a914dfb41
-ed-uv-editor-checker-preview = 3D-Schachbrett
-
-# uv_editor/panel.rs
-# regia-source: 6cb6e22741c85fcb
-ed-uv-editor-clear-previews = Vorschauen löschen
-
-# uv_editor/panel.rs
-# regia-source: b4f1dffbb6be6302
-ed-uv-editor-clear-seams = Löschen
-
-# uv_editor/panel.rs
-# regia-source: 5ff7af5d2e274899
-ed-uv-editor-convert-model = In Modelldokument umwandeln
-
-# uv_editor/panel.rs
-# regia-source: 0bc31719aa7a8f43
-ed-uv-editor-cut = Schneiden
-
-# uv_editor/panel.rs
-# regia-source: d490fd5f770fa079
-ed-uv-editor-dist-h = Verteilen H
-
-# uv_editor/panel.rs
-# regia-source: 41456e35a36d30d8
-ed-uv-editor-dist-hc = Mitte H
-
-# uv_editor/panel.rs
-# regia-source: d491175f770fcca7
-ed-uv-editor-dist-v = Verteilen V
-
-# uv_editor/panel.rs
-# regia-source: 41457c35a36d48a2
-ed-uv-editor-dist-vc = Mitte V
-
-# uv_editor/panel.rs
-# regia-source: aec8427b8c862ea2
-ed-uv-editor-empty-hint = Öffnen Sie eine .model.ron oder ein Mesh über UV-Layout bearbeiten im Content-Browser, oder legen Sie im Modellmodus ein Modell an.
-
-# uv_editor/panel.rs
-# regia-source: 9303971aa5271c3a
-ed-uv-editor-empty-title = Im UV-Editor ist kein Modelldokument geöffnet.
-
-# uv_editor/panel.rs
-# regia-source: 15c80ed612343733
-ed-uv-editor-frame-all = Alles einrahmen (A)
-
-# uv_editor/panel.rs
-# regia-source: 793d5681aef18e1f
-ed-uv-editor-frame-sel = Auswahl einrahmen (F)
-
-# uv_editor/panel.rs
-# regia-source: f7ed522573335d4d
-ed-uv-editor-lightmap-note = (Lightmap-UV2 gehört zum Baker und wird hier nicht bearbeitet)
-
-# uv_editor/panel.rs
-# regia-source: 6906ba56555fa8b3
-ed-uv-editor-margin-label = Rand:
-
-# uv_editor/panel.rs
-# regia-source: 49c940aecfef3ea0
-ed-uv-editor-mark-seams = Markieren
-
-# uv_editor/panel.rs
-# regia-source: 6503256c2de2745c
-ed-uv-editor-mode-edge = Kante
-
-# uv_editor/panel.rs
-# regia-source: 427b795d28c19eec
-ed-uv-editor-mode-island = Insel
-
-# uv_editor/panel.rs
-# regia-source: 6db209aee4a18a9c
-ed-uv-editor-mode-mesh = Mesh
-
-# uv_editor/panel.rs
-# regia-source: 6d13d119e22d151e
-ed-uv-editor-mode-triangle = Dreieck
-
-# uv_editor/panel.rs
-# regia-source: 204885836927e7c7
-ed-uv-editor-mode-vertex = Eckpunkt
-
-# uv_editor/panel.rs
-# regia-source: 6dfe59db8ae67fba
-ed-uv-editor-pack-apply = Inseln packen
-
-# uv_editor/panel.rs
-# regia-source: f2a69a199c808e4c
-ed-uv-editor-pack-fit = Einpassen
-
-# uv_editor/panel.rs
-# regia-source: 951513541bd6282c
-ed-uv-editor-pack-keep-tile = Kachel behalten
-
-# uv_editor/panel.rs
-# regia-source: 1e5ff0f50c741122
-ed-uv-editor-pack-mirror = Spiegeln
-
-# uv_editor/panel.rs
-# regia-source: 2098db21bc6fce81
-ed-uv-editor-pack-repack = Neu packen
-
-# uv_editor/panel.rs
-# regia-source: 1a3c29d2bbd5f092
-ed-uv-editor-pack-rescale = Skalieren
-
-# uv_editor/panel.rs
-# regia-source: f5197db2d5f2926a
-ed-uv-editor-pack-rotate = Drehen
-
-# uv_editor/panel.rs
-# regia-source: ae4f7c13b7ec18ff
-ed-uv-editor-pack-stack = Stapeln
-
-# uv_editor/panel.rs
-# regia-source: 1dcd8abcbdbe83de
-ed-uv-editor-pivot-custom = Pivot: Benutzerdefiniert
-
-# uv_editor/panel.rs
-# regia-source: b6c0dae373b4cd9d
-ed-uv-editor-pivot-island = Pivot: Inseln
-
-# uv_editor/panel.rs
-# regia-source: e301719233eb181f
-ed-uv-editor-pivot-origin = Pivot: Ursprung
-
-# uv_editor/panel.rs
-# regia-source: 1fec4bd91685ee3b
-ed-uv-editor-pivot-sel = Pivot: Auswahl
-
-# uv_editor/panel.rs
-# regia-source: 16564e19b102f152
-ed-uv-editor-proj-box = Quader
-
-# uv_editor/panel.rs
-# regia-source: 508151e60612c66f
-ed-uv-editor-proj-cylinder = Zylinder
-
-# uv_editor/panel.rs
-# regia-source: f2a69a199c808e4c
-ed-uv-editor-proj-fit = Einpassen
-
-# uv_editor/panel.rs
-# regia-source: d5a1146dab706261
-ed-uv-editor-proj-planar = Planar
-
-# uv_editor/panel.rs
-# regia-source: 282049f502eac1de
-ed-uv-editor-project-apply = Projizieren
-
-# uv_editor/panel.rs
-# regia-source: 2996d3f140d810cf
-ed-uv-editor-readonly-banner = Schreibgeschützte Vorschau eines importierten Meshes. Wandeln Sie sie in ein Modelldokument um, um UVs zu bearbeiten und zu speichern.
-
-# uv_editor/panel.rs
-# regia-source: 33f85f24c0f5f008
-ed-uv-editor-save = Speichern
-
-# uv_editor/panel.rs
-# regia-source: 1b961fe8dba6add6
-ed-uv-editor-save-dirty = Speichern *
-
-# uv_editor/panel.rs
-# regia-source: 30081f846ed37f4d
-ed-uv-editor-save-path-label = Modellpfad:
-
-# uv_editor/panel.rs
-# regia-source: 90fbe44f745f7107
-ed-uv-editor-seams-from-islands = Aus Inseln
-
-# uv_editor/panel.rs
-# regia-source: 59e22d3fc5047b27
-ed-uv-editor-section-align = Ausrichten und verteilen
-
-# uv_editor/panel.rs
-# regia-source: 2e0c0d19ed0b3fa0
-ed-uv-editor-section-pack = Packen
-
-# uv_editor/panel.rs
-# regia-source: 537800fc7398be3e
-ed-uv-editor-section-seams = Nähte und Teilen
-
-# uv_editor/panel.rs
-# regia-source: c1fff4f356dfb2fb
-ed-uv-editor-section-transform = Transformation
-
-# uv_editor/panel.rs
-# regia-source: 70a1d909da11b2b1
-ed-uv-editor-section-unwrap = Abwickeln und projizieren
-
-# uv_editor/panel.rs
-# regia-source: a711bd817b1e8f55
-ed-uv-editor-select-label = Auswahl:
-
-# uv_editor/panel.rs
-# regia-source: 9844a819fa9b1c36
-ed-uv-editor-sew = Nähen
-
-# uv_editor/panel.rs
-# regia-source: 84702163277027a4
-ed-uv-editor-split-bowties = Bowties teilen
-
-# uv_editor/panel.rs
-# regia-source: dad755fa78ff3d03
-ed-uv-editor-split-tris = Dreiecke teilen
-
-# uv_editor/panel.rs
-# regia-source: 9dac9497c336f089
-ed-uv-editor-stats-line = Inseln: { $islands } | Nähte: { $seams } | Dehnung: { $stretch } | Überlappung: { $overlap } | Bowties: { $bowties }
-
-# uv_editor/panel.rs
-# regia-source: 0e996d089bab2dc1
-ed-uv-editor-tiles-line = Kacheln: { $tiles }
-
-# uv_editor/panel.rs
-# regia-source: 25e1a07e454c2c11
-ed-uv-editor-toggle-grid = Raster
-
-# uv_editor/panel.rs
-# regia-source: 7ed143cddb1bffa8
-ed-uv-editor-toggle-overlap = Überlappung
-
-# uv_editor/panel.rs
-# regia-source: 5ddc77765c6ed4e0
-ed-uv-editor-toggle-rulers = Lineale
-
-# uv_editor/panel.rs
-# regia-source: 3b711f969f629d40
-ed-uv-editor-toggle-seams = Nähte
-
-# uv_editor/panel.rs
-# regia-source: 82ecc924edf6cb1d
-ed-uv-editor-toggle-snap = Einrasten
-
-# uv_editor/panel.rs
-# regia-source: 1749014f3f87fa6a
-ed-uv-editor-toggle-stretch = Dehnung
-
-# uv_editor/panel.rs
-# regia-source: f9c2d219a01755db
-ed-uv-editor-tx-abs = Abs
-
-# uv_editor/panel.rs
-# regia-source: b8f855b49234b81b
-ed-uv-editor-tx-apply = Anwenden
-
-# uv_editor/panel.rs
-# regia-source: 09318407b5c4291e
-ed-uv-editor-tx-du = U:
-
-# uv_editor/panel.rs
-# regia-source: 093b8607b5cc8109
-ed-uv-editor-tx-dv = V:
-
-# uv_editor/panel.rs
-# regia-source: 9a55ebb0ef30dc52
-ed-uv-editor-tx-rot = Dreh°:
-
-# uv_editor/panel.rs
-# regia-source: 82de55195d6c1a7d
-ed-uv-editor-tx-su = sU:
-
-# uv_editor/panel.rs
-# regia-source: 82d453195d63c292
-ed-uv-editor-tx-sv = sV:
-
-# uv_editor/panel.rs
-# regia-source: 5bb297d85a6de998
-ed-uv-editor-unwrap-angle = Winkel
-
-# uv_editor/panel.rs
-# regia-source: da63104ca6120bac
-ed-uv-editor-unwrap-conformal = Konform
-
-# uv_editor/panel.rs
-# regia-source: 19e84b851836664f
-ed-uv-editor-unwrap-fast = Schnell
-
-# uv_editor/panel.rs
-# regia-source: 329cc34e41569017
-ed-uv-editor-unwrap-keep-seams = Abwickeln (Nähte behalten)
-
-# agent_parity.rs
-# regia-source: 813673024b57f07d
-ed-action-seq-shot-thumbs-pin-frame = Abspielkopf-Frame anheften
-
-# agent_parity.rs
-# regia-source: b97b2ff850807e21
-ed-action-seq-shot-thumbs-refresh-all = Vorschaubilder aktualisieren
-
-# agent_parity.rs
-# regia-source: a12bf21239dbcea8
-ed-action-seq-shot-thumbs-refresh-one = Vorschaubild aktualisieren
-
-# agent_parity.rs
-# regia-source: 45b9b1c602ea84af
-ed-action-seq-shot-thumbs-refresh-playhead = Am Abspielkopf aktualisieren
-
-# agent_parity.rs
-# regia-source: 6bdb38b3ca780cb1
-ed-action-seq-shot-thumbs-reset-frame = Vorschaubild-Frame zurücksetzen
-
-# agent_parity.rs
-# regia-source: c8736ef79380e634
-ed-action-seq-shot-thumbs-size-large = Groß
-
-# agent_parity.rs
-# regia-source: ac6bdc71f750ac96
-ed-action-seq-shot-thumbs-size-medium = Mittel
-
-# agent_parity.rs
-# regia-source: 3d2cc8d952adebec
-ed-action-seq-shot-thumbs-size-small = Klein
-
-# agent_parity.rs
-# regia-source: 84703dd42f9217c2
-ed-action-seq-shot-thumbs-toggle = Shot-Vorschaubilder
-
-# editor_prefs.rs
-# regia-source: 5eb9c175b78abf88
-ed-pref-category-sequence = Sequenz
-
-# editor_prefs.rs
-# regia-source: 56abe0ce9b86ab40
-ed-pref-seq-shot-thumb-size-description = Höhe und Auflösung der Shot-Vorschaubilder in der Schnittzeile der Sequenz-Zeitleiste (klein, mittel oder groß).
-
-# editor_prefs.rs
-# regia-source: dc2e60b94580e776
-ed-pref-seq-shot-thumb-size-label = Größe der Shot-Vorschaubilder
-
-# editor_prefs.rs
-# regia-source: e4657bfac41f100b
-ed-pref-seq-shot-thumbs-description = Gerenderte Kamera-Vorschaubilder auf Shot-Abschnitten der Sequenz-Zeitleiste anzeigen. Ausgeschaltet wird die Schnittzeile kompakter.
-
-# editor_prefs.rs
-# regia-source: 84703dd42f9217c2
-ed-pref-seq-shot-thumbs-label = Shot-Vorschaubilder
-
-# seq_timeline.rs
-# regia-source: 0bec2319aa9da8bb
-ed-seq-timeline-effect-capped = Begrenzt
-
-# seq_timeline/filter.rs
-# regia-source: 779d92f40b8f4474
-ed-seq-timeline-filter-kind-effect = Effekt
-
-# seq_timeline.rs
-# regia-source: ae3e8213b7ddaffe
-ed-seq-timeline-shot-thumb-stale = Veraltet
-
-# asset_panels.rs
-# regia-source: 8179e6b0e98ee4cc
-ed-asset-panels-dim-filtered = Gefilterte abblenden
-
-# asset_panels.rs
-# regia-source: dc49a8cad4493ea6
-ed-asset-panels-dim-filtered-tip = Die von den Filtern verborgenen Knoten abgeblendet anzeigen
-
-# asset_panels.rs
-# regia-source: d85358356fce2836
-ed-asset-panels-menu-collection-dependencies = Neue Sammlung aus Abhängigkeiten
-
-# asset_panels.rs
-# regia-source: d1464859d5fc4399
-ed-asset-panels-menu-collection-referrers = Neue Sammlung aus Verweisern
-
-# asset_panels.rs
-# regia-source: 71bec1c3819059e9
-ed-asset-panels-menu-copy-dependencies = Abhängigkeiten kopieren
-
-# asset_panels.rs
-# regia-source: fd20fd7aa322fbc4
-ed-asset-panels-menu-copy-referrers = Verweiser kopieren
-
-# asset_panels.rs
-# regia-source: c2510c3850c29809
-ed-asset-panels-menu-dim = Gefilterte Knoten abblenden
-
-# asset_panels.rs
-# regia-source: cc70a93427e85a16
-ed-asset-panels-menu-pick = Für gemeinsame Verweise auswählen
-
-# asset_panels.rs
-# regia-source: 9f623cbcadf2cf10
-ed-asset-panels-menu-re-center = Hier neu zentrieren
-
-# asset_panels.rs
-# regia-source: a261aac4ff6d8286
-ed-asset-panels-menu-shared = Gemeinsame Verweise von { $count } Assets anzeigen
-
-# asset_panels.rs
-# regia-source: 81658f57c9e7d8fe
-ed-asset-panels-menu-shared-tip = Zuerst einen weiteren Knoten auswählen (Strg-Klick oder Für gemeinsame Verweise auswählen)
-
-# asset_panels.rs
-# regia-source: ea112cb2e4e7c339
-ed-asset-panels-menu-unpick = Auswahl für gemeinsame Verweise aufheben
-
-# content.rs
-# regia-source: e1e8646d9a93fd71
-ed-content-reimport-pending-hint = Das Panel Importeinstellungen enthält Änderungen an dieser Quelle, die noch nicht übernommen sind. Dieser erneute Import geht von ihnen aus und schreibt sie.
-
-# content.rs
-# regia-source: 5ec17bf720008978
-ed-content-reimport-pending-mark = (Einstellungen ausstehend)
-
-# import_dialog.rs
-# regia-source: 2138d5192571b731
-ed-import-dialog-structure-added = neu
-
-# import_dialog.rs
-# regia-source: d7b3e01ac0e72549
-ed-import-dialog-structure-after = Danach
-
-# import_dialog.rs
-# regia-source: 7181a5504472e856
-ed-import-dialog-structure-apply = Änderungen übernehmen
-
-# import_dialog.rs
-# regia-source: 103003c9cad56089
-ed-import-dialog-structure-apply-hint = Mit den oben aufgeführten Teilen erneut importieren
-
-# import_dialog.rs
-# regia-source: 1788737137ec6d9e
-ed-import-dialog-structure-before = Vorher
-
-# import_dialog.rs
-# regia-source: 0b3d7108b01644f2
-ed-import-dialog-structure-cancel = Erneuten Import abbrechen
-
-# import_dialog.rs
-# regia-source: a881844dd9b16666
-ed-import-dialog-structure-cancel-hint = Nichts schreiben: das Modell und seine Einstellungen bleiben unverändert
-
-# import_dialog.rs
-# regia-source: 3e092e9d1ee2c5bb
-ed-import-dialog-structure-clip = Clip
-
-# import_dialog.rs
-# regia-source: 31c78a1c3d1bb1c3
-ed-import-dialog-structure-heading = Dieser erneute Import ändert die Teile des Modells
-
-# import_dialog.rs
-# regia-source: 754d20b3babc306a
-ed-import-dialog-structure-hint = Verglichen mit dem letzten Import. Übernehmen importiert mit diesen Änderungen erneut; Abbrechen behält das Modell.
-
-# import_dialog.rs
-# regia-source: b19c9290038389c0
-ed-import-dialog-structure-material = Material
-
-# import_dialog.rs
-# regia-source: 6db209aee4a18a9c
-ed-import-dialog-structure-mesh = Mesh
-
-# import_dialog.rs
-# regia-source: 2e3f2619ed36c3b4
-ed-import-dialog-structure-part = Teil
-
-# import_dialog.rs
-# regia-source: 10154dbd4fbc697b
-ed-import-dialog-structure-removed = entfernt
-
-# agent_parity.rs
-# regia-source: 4d059eeeb765efca
-ed-action-edit-paste-as-sibling = Als Geschwister einfügen
-
-# agent_parity.rs
-# regia-source: 7895085c009b1509
-ed-action-edit-paste-replacing = Einfügen und Auswahl ersetzen
-
-# agent_parity.rs
-# regia-source: 4d00afc36e7fd46b
-ed-action-outliner-copy-reference-guid = Referenz kopieren (GUID)
-
-# agent_parity.rs
-# regia-source: f28d45bcb98874a9
-ed-action-outliner-copy-reference-path = Referenz kopieren (Pfad)
-
-# agent_parity.rs
-# regia-source: 4d059eeeb765efca
-ed-action-outliner-paste-as-sibling = Als Geschwister einfügen
-
-# agent_parity.rs
-# regia-source: 68d3984ba7fcbe6b
-ed-action-outliner-paste-replacing = Ersetzend einfügen
-
-# command_palette.rs
-# regia-source: 4d059eeeb765efca
-ed-command-menu-edit-paste-as-sibling = Als Geschwister einfügen
-
-# command_palette.rs
-# regia-source: 7895085c009b1509
-ed-command-menu-edit-paste-replacing-selection = Einfügen und Auswahl ersetzen
-
-# inspector/impls.rs
-# regia-source: a14348416da58af5
-ed-inspector-paste-reference = Referenz einfügen
-
-# inspector/impls.rs
-# regia-source: 853898d379e1e2f0
-ed-inspector-paste-reference-for = Die kopierte Entitätsreferenz in { $name } einfügen
-
-# inspector/impls.rs
-# regia-source: bb0c2f096f3bf443
-ed-inspector-paste-reference-hint = Setzt dieses Feld auf die Entität der letzten kopierten Referenz aus der Gliederung
-
-# outliner.rs
-# regia-source: 7ffc9f2fc945f6be
-ed-outliner-paste-replacing = Ersetzend einfügen{ $suffix }
-
-# project.rs
-# regia-source: abab0db9e9d6d3cb
-ed-project-revision-control-hover = Ein Git-Repository mit Ignorierregeln für Build-Ausgaben und den benutzerspezifischen Editor-Zustand anlegen, Binär-Assets mit Git LFS (sperrbar) speichern und das neue Projekt committen
-
-# project.rs
-# regia-source: f2b475b952779c4e
-ed-project-revision-control-was-not-set-up = Versionsverwaltung wurde nicht eingerichtet: { $reason }
-
-# project.rs
-# regia-source: bf9d6cdd02d3509f
-ed-project-set-up-revision-control = Versionsverwaltung einrichten (Git)
-
-# vcs/panel.rs
-# regia-source: bfffa922156fc35b
-ed-vcs-already-up-to-date-with = Bereits auf dem Stand von { $branch }
-
-# vcs/panel.rs
-# regia-source: 55baf8d29f728cc0
-ed-vcs-amend = Amend
-
-# vcs/panel.rs
-# regia-source: 1423122c55767143
-ed-vcs-amend-keeping-its-message = Den letzten Commit durch seine Änderungen plus die vorgemerkten ersetzen und seine Nachricht behalten?
-
-# vcs/panel.rs
-# regia-source: ef5a272ad3c51c53
-ed-vcs-amend-last-commit = Letzten Commit ändern …
-
-# vcs/panel.rs
-# regia-source: 653e69ec6f7f21ee
-ed-vcs-amend-with-the-message-above = Den letzten Commit durch seine Änderungen plus die vorgemerkten ersetzen, mit der Nachricht oben?
-
-# vcs/panel.rs
-# regia-source: e641f546e47a5294
-ed-vcs-amended-the-last-commit = Letzter Commit geändert: { $id }
-
-# vcs/panel.rs
-# regia-source: fbb1ced7bd142879
-ed-vcs-applied-stash-entry = Stash-Eintrag { $index } angewendet
-
-# vcs/panel.rs
-# regia-source: b8f855b49234b81b
-ed-vcs-apply = Anwenden
-
-# vcs/panel.rs
-# regia-source: f3e06950bfb470ae
-ed-vcs-author-email = Autor-E-Mail
-
-# vcs/panel.rs
-# regia-source: d37c2d17004883a9
-ed-vcs-author-name = Autorname
-
-# vcs/panel.rs
-# regia-source: f40f6942533e27a9
-ed-vcs-bring-back-stash-entry = Stash-Eintrag { $index } zurückholen; er bleibt in der Liste
-
-# vcs/panel.rs
-# regia-source: dc673e73b5c13aea
-ed-vcs-delete = Löschen
-
-# vcs/panel.rs
-# regia-source: d502aa201cacdc5f
-ed-vcs-delete-anyway = Trotzdem löschen
-
-# vcs/panel.rs
-# regia-source: d65ea2be3d777c3e
-ed-vcs-delete-branch = Branch löschen …
-
-# vcs/panel.rs
-# regia-source: 336346e6bbfd80a0
-ed-vcs-delete-branch-this-cannot-be = Branch { $branch } löschen? Dies kann nicht rückgängig gemacht werden.
-
-# vcs/panel.rs
-# regia-source: 9bf403a6e535ca39
-ed-vcs-delete-stash-entry = Stash-Eintrag { $index } löschen
-
-# vcs/panel.rs
-# regia-source: bc6c2c62cfebb8b8
-ed-vcs-deleted-branch = Branch { $branch } gelöscht
-
-# vcs/panel.rs
-# regia-source: cf57997f9f4223a8
-ed-vcs-drop = Entfernen …
-
-# vcs/panel.rs
-# regia-source: 1c30a872de45cf8c
-ed-vcs-drop-confirm = Entfernen
-
-# vcs/panel.rs
-# regia-source: 17daf9b6cc78a5c0
-ed-vcs-drop-stash-entry-this-cannot = Stash-Eintrag { $index } entfernen? Seine Änderungen gehen verloren. Dies kann nicht rückgängig gemacht werden.
-
-# vcs/panel.rs
-# regia-source: 4a0ae1f8934857e0
-ed-vcs-dropped-stash-entry = Stash-Eintrag { $index } entfernt
-
-# vcs/panel.rs
-# regia-source: c579197273ff9559
-ed-vcs-fast-forwarded-to = Per Fast-Forward auf { $branch } aktualisiert
-
-# vcs/panel.rs
-# regia-source: bd6732c0b8ce250d
-ed-vcs-give-both-the-author-name = Geben Sie sowohl den Autornamen als auch die E-Mail an, oder keines von beiden.
-
-# vcs/panel.rs
-# regia-source: 740c5f652e6c90a5
-ed-vcs-has-commits-that-are-not = { $branch } hat Commits, die nicht in { $current } sind. Trotzdem löschen und sie verlieren?
-
-# vcs/panel.rs
-# regia-source: 0e0a962e81f739c7
-ed-vcs-merge = Zusammenführen
-
-# vcs/panel.rs
-# regia-source: c6b04dbe0135b63d
-ed-vcs-merge-into-conflicts-undo-the = { $branch } in { $current } zusammenführen? Ein Merge mit Konflikten wird rückgängig gemacht und ändert nichts.
-
-# vcs/panel.rs
-# regia-source: a34b5d3809ce8376
-ed-vcs-merge-into-current = In den aktuellen zusammenführen …
-
-# vcs/panel.rs
-# regia-source: 94206d2e22ed3533
-ed-vcs-merged = { $branch } zusammengeführt
-
-# vcs/panel.rs
-# regia-source: 9a577d2cfb01447f
-ed-vcs-no-stashed-changes = Keine zurückgestellten Änderungen.
-
-# vcs/panel.rs
-# regia-source: 8c36545f724b9460
-ed-vcs-none = (keine)
-
-# vcs/panel.rs
-# regia-source: cc7a3682dd25ae19
-ed-vcs-optional = Optional
-
-# vcs/panel.rs
-# regia-source: 205433316916fe9f
-ed-vcs-other-branch = Anderer Branch
-
-# vcs/panel.rs
-# regia-source: eba2447f904155a8
-ed-vcs-replace-the-last-commit-with = Den letzten Commit durch seine Änderungen plus die vorgemerkten ersetzen
-
-# vcs/panel.rs
-# regia-source: 04a0f977dd56e859
-ed-vcs-revision-control-is-set-up = Versionsverwaltung ist eingerichtet: { $count } Dateien im ersten Commit
-
-# vcs/panel.rs
-# regia-source: 79f6798577a807a2
-ed-vcs-set-the-uncommitted-changes-aside = Die nicht committeten Änderungen des Projekts beiseitelegen, neue Dateien eingeschlossen; die Dateien kehren zum letzten Commit zurück
-
-# vcs/panel.rs
-# regia-source: 58705f696cdee70c
-ed-vcs-set-up-revision-control = Versionsverwaltung einrichten
-
-# vcs/panel.rs
-# regia-source: a909d5a43c63976d
-ed-vcs-setup-creates-a-git-repository = Das Einrichten legt ein Git-Repository im Projektordner an, ignoriert Build-Ausgaben und den benutzerspezifischen Editor-Zustand, speichert Binär-Assets mit Git LFS (sperrbar) und committet das Projekt.
-
-# vcs/panel.rs
-# regia-source: 3278da57dfcb17b3
-ed-vcs-stash-changes = Änderungen stashen
-
-# vcs/panel.rs
-# regia-source: 13199c61e3b67245
-ed-vcs-stash-message = Stash-Nachricht
-
-# vcs/panel.rs
-# regia-source: f963ae936353cedd
-ed-vcs-stashed-the-changes-as = Änderungen als Eintrag { $index } gestasht
-
-# vcs/panel.rs
-# regia-source: 19148e9416eed122
-ed-vcs-stashes = Stashes
-
-# vcs/panel.rs
-# regia-source: edad9ba285565580
-ed-vcs-the-author-is-needed-only = Der Autor wird nur benötigt, wenn Git keinen Benutzernamen und keine E-Mail konfiguriert hat
-
-# command_palette.rs
-# regia-source: 8c8554393ba66899
-ed-command-menu-view-panels-tag-manager = Panels ▸ Tag-Manager
-
-# command_palette.rs
-# regia-source: bb5ab9f0e0bf99e6
-ed-command-window-open-tag-manager = Tab Tag-Manager öffnen
-
-# shell.rs
-# regia-source: e256c7755721f228
-ed-panel-tag-manager = Tag-Manager
-
-# tag_manager/panel.rs
-# regia-source: e591e3c5db7e2eb4
-ed-tag-manager-add = Tag hinzufügen
-
-# tag_manager/panel.rs
-# regia-source: c06d13bcaa46f7ea
-ed-tag-manager-add-child = Kind hinzufügen
-
-# tag_manager/panel.rs
-# regia-source: e591e3c5db7e2eb4
-ed-tag-manager-add-tag = Tag hinzufügen
-
-# tag_manager/panel.rs
-# regia-source: 672a3e1d8bb023a6
-ed-tag-manager-added = { $name } hinzugefügt.
-
-# tag_manager/panel.rs
-# regia-source: 3ff9a30218c292fa
-ed-tag-manager-child = Name des neuen Kindes
-
-# tag_manager/panel.rs
-# regia-source: 21e31bdc9713e7fd
-ed-tag-manager-child-hint = Kind
-
-# tag_manager/panel.rs
-# regia-source: 029f2c178d06a902
-ed-tag-manager-cleaned = Die Tags von { $count } Entitäten bereinigt.
-
-# tag_manager/panel.rs
-# regia-source: 5f8a2f67e834a377
-ed-tag-manager-cleanup = Bereinigen
-
-# tag_manager/panel.rs
-# regia-source: f8e304cd82c857d3
-ed-tag-manager-collapse = { $name } einklappen
-
-# tag_manager/panel.rs
-# regia-source: 2e6a68f4ff27b75a
-ed-tag-manager-comment = Tag-Kommentar
-
-# tag_manager/panel.rs
-# regia-source: d5121819fa346922
-ed-tag-manager-comment-hint = Was der Tag bedeutet
-
-# tag_manager/panel.rs
-# regia-source: 5ea6f28f29002504
-ed-tag-manager-commented = Kommentar von { $name } gespeichert.
-
-# tag_manager/panel.rs
-# regia-source: dc673e73b5c13aea
-ed-tag-manager-delete = Löschen
-
-# tag_manager/panel.rs
-# regia-source: d502aa201cacdc5f
-ed-tag-manager-delete-anyway = Trotzdem löschen
-
-# tag_manager/panel.rs
-# regia-source: a00550fd1e111821
-ed-tag-manager-delete-anyway-tip = Level-Entitäten verlieren den Tag; Datendateien behalten ihn und laden ihn als unbekannten Tag.
-
-# tag_manager/panel.rs
-# regia-source: b04243055067838d
-ed-tag-manager-delete-needs-usages = Zuerst die Verwendungen suchen.
-
-# tag_manager/panel.rs
-# regia-source: 803aa516c9ca8d7b
-ed-tag-manager-deleted = { $name } gelöscht.
-
-# tag_manager/panel.rs
-# regia-source: 2d5175d8b790d253
-ed-tag-manager-duplicate = In mehr als einer Tabelle deklariert: { $files }
-
-# tag_manager/panel.rs
-# regia-source: 7bc0df006c3051f0
-ed-tag-manager-expand = { $name } ausklappen
-
-# tag_manager/panel.rs
-# regia-source: befa0611ad0f9d05
-ed-tag-manager-find-unknown = Unbekannte Tags suchen
-
-# tag_manager/panel.rs
-# regia-source: f1bff44a7d46c66e
-ed-tag-manager-find-usages = Verwendungen suchen
-
-# tag_manager/panel.rs
-# regia-source: f531d6854cc092d4
-ed-tag-manager-fix-references = Verweise in Datendateien korrigieren
-
-# tag_manager/panel.rs
-# regia-source: 4971ac9098b9f5ba
-ed-tag-manager-implicit = (übergeordnet)
-
-# tag_manager/panel.rs
-# regia-source: 1a12032d27ff3cf1
-ed-tag-manager-job-failed = Die Hintergrundsuche wurde abgebrochen.
-
-# tag_manager/panel.rs
-# regia-source: ea8e272721cff610
-ed-tag-manager-keep-redirect = Den alten Namen als Weiterleitung behalten
-
-# tag_manager/panel.rs
-# regia-source: 7e1b0efaab15678c
-ed-tag-manager-loading = Tags werden geladen…
-
-# tag_manager/panel.rs
-# regia-source: 5816125eb2f42278
-ed-tag-manager-new-tag = Name des neuen Tags
-
-# tag_manager/panel.rs
-# regia-source: 4b341105318b16fc
-ed-tag-manager-new-tag-hint = Neu.Tag.Name
-
-# tag_manager/panel.rs
-# regia-source: 249acbd592629f60
-ed-tag-manager-no-project = Öffnen Sie ein Projekt, um seine Tags zu verwalten.
-
-# tag_manager/panel.rs
-# regia-source: 4bd255e76fcff70c
-ed-tag-manager-no-unknown = Das Level enthält keine unbekannten Tags.
-
-# tag_manager/panel.rs
-# regia-source: 28002b3a8b33b100
-ed-tag-manager-pick = Wählen Sie einen Tag aus, um ihn zu bearbeiten.
-
-# tag_manager/panel.rs
-# regia-source: f44247f83a4c7fb0
-ed-tag-manager-redirected-from = Umbenannt von { $old }
-
-# tag_manager/panel.rs
-# regia-source: dff94f07edfb39c4
-ed-tag-manager-remove-tag = { $name } entfernen
-
-# tag_manager/panel.rs
-# regia-source: 60320a18282b2b33
-ed-tag-manager-rename = Umbenennen
-
-# tag_manager/panel.rs
-# regia-source: 1b38c2d6b9b9f248
-ed-tag-manager-rename-to = Neuer Name
-
-# tag_manager/panel.rs
-# regia-source: 3d18ccb0cc8a7673
-ed-tag-manager-renamed = { $old } in { $new } umbenannt.
-
-# tag_manager/panel.rs
-# regia-source: 0095e23abf1b93a9
-ed-tag-manager-rescan = Erneut einlesen
-
-# tag_manager/panel.rs
-# regia-source: cb16cb633860f1ed
-ed-tag-manager-save-comment = Kommentar speichern
-
-# tag_manager/panel.rs
-# regia-source: f367ba77201d21de
-ed-tag-manager-search = Tags suchen
-
-# tag_manager/panel.rs
-# regia-source: f367ba77201d21de
-ed-tag-manager-search-hint = Tags suchen
-
-# tag_manager/panel.rs
-# regia-source: 1e90cf04d40ab980
-ed-tag-manager-summary = { $tags } Tags in { $tables } Tabellen
-
-# tag_manager/panel.rs
-# regia-source: 31ecc67a42509f22
-ed-tag-manager-title = Gameplay-Tags
-
-# tag_manager/panel.rs
-# regia-source: 9c85064e61f0ab1c
-ed-tag-manager-unknown-row = Entität { $entity }: { $tags }
-
-# tag_manager/panel.rs
-# regia-source: fa4d841e9e1f9173
-ed-tag-manager-unknown-tag = { $name } ist nicht deklariert
-
-# tag_manager/panel.rs
-# regia-source: baa533582bda0da2
-ed-tag-manager-usage-count = { $files } Verwendungen in Datendateien, { $entities } Level-Entitäten
-
-# matgraph_editor/layer_panel.rs
-# regia-source: d47b4501dc9f3797
-ed-matgraph-editor-layer-stack-heading = Ebenenstapel ({ $count } von { $max })
-
-# matgraph_editor/layer_panel.rs
-# regia-source: a713be1a0d95c7ee
-ed-matgraph-editor-layer-new-shader = Neuer Shader
-
-# matgraph_editor/layer_panel.rs
-# regia-source: b420fea8189c7f4a
-ed-matgraph-editor-layer-new-shader-hint = Die letzte Änderung kompiliert eine neue Shader-Permutation.
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 7ace12714f0c7233
-ed-matgraph-editor-layer-bindings = Textur-Bindungen: { $used } von { $limit }
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 9a85920d3459dcf6
-ed-matgraph-editor-layer-empty = Keine Ebenen. Fügen Sie eine Basisebene hinzu, um dieses Material aus Ebenen-Assets aufzubauen.
-
-# matgraph_editor/layer_panel.rs
-# regia-source: d30e98c5cdbb9908
-ed-matgraph-editor-layer-drag-hint = Auf eine andere Ebene ziehen, um die Reihenfolge zu ändern; die Basisebene bleibt unten.
-
-# matgraph_editor/layer_panel.rs
-# regia-source: c17a3a6889a8aa50
-ed-matgraph-editor-layer-visible = Ebene { $name } anzeigen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: acb22fe8309b25ca
-ed-matgraph-editor-layer-undo-visibility = Ebenensichtbarkeit
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 2e1d93fdc4bcd1c6
-ed-matgraph-editor-layer-base-name = { $name } (Basis)
-
-# matgraph_editor/layer_panel.rs
-# regia-source: d74aef9d21390565
-ed-matgraph-editor-layer-select = Ebene { $name } auswählen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: b159fbb1fa0c7b36
-ed-matgraph-editor-layer-missing = fehlende Ebene
-
-# matgraph_editor/layer_panel.rs
-# regia-source: a000c4df231528b9
-ed-matgraph-editor-layer-hidden = ausgeblendet
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 09313a07b5c3ab60
-ed-matgraph-editor-layer-up = Nach oben
-
-# matgraph_editor/layer_panel.rs
-# regia-source: aec6b16fef9438a5
-ed-matgraph-editor-layer-move-up = Ebene { $name } nach oben verschieben
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 032c13736048bf35
-ed-matgraph-editor-layer-down = Nach unten
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 7027b303bcd89e24
-ed-matgraph-editor-layer-move-down = Ebene { $name } nach unten verschieben
-
-# matgraph_editor/layer_panel.rs
-# regia-source: ea4f08110bb8f15d
-ed-matgraph-editor-layer-remove = Entfernen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 558931d3318d5487
-ed-matgraph-editor-layer-remove-base-hint = Die Basisebene bleibt, solange andere Ebenen darüber liegen.
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 1b0ab5f9c76aa255
-ed-matgraph-editor-layer-remove-named = Ebene { $name } entfernen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 9cd22179e9117897
-ed-matgraph-editor-layer-undo-remove = Materialebene entfernen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 5e9a7a9f282f975c
-ed-matgraph-editor-layer-undo-reorder = Materialebene umordnen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: fe533b7f13516a89
-ed-matgraph-editor-layer-add-hint = assets/…/name.matlayer.ron
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 7ed754b1dc908653
-ed-matgraph-editor-layer-add-path = Pfad des neuen Ebenen-Assets
-
-# matgraph_editor/layer_panel.rs
-# regia-source: b546e48af5e5c359
-ed-matgraph-editor-layer-add = Ebene hinzufügen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: c0c1a028aa84b158
-ed-matgraph-editor-layer-add-full = Ein Stapel fasst höchstens { $max } Ebenen.
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 44f35c797e1ddc28
-ed-matgraph-editor-layer-add-needs-path = Geben Sie zuerst den Pfad eines Ebenen-Assets ein.
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 1412ba501b7b6ea0
-ed-matgraph-editor-layer-undo-add = Materialebene hinzufügen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 417b90913e05bc17
-ed-matgraph-editor-layer-preview = Vorschau
-
-# matgraph_editor/layer_panel.rs
-# regia-source: fe2c425e7287d83c
-ed-matgraph-editor-layer-preview-full = Ganzer Stapel
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 7f638faee0b80afd
-ed-matgraph-editor-layer-preview-full-named = Vorschau des ganzen Stapels
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 8ac6d324f22e6d8a
-ed-matgraph-editor-layer-solo = Solo
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 3cee0837522fbd78
-ed-matgraph-editor-layer-solo-named = Vorschau nur der Ebene { $name }
-
-# matgraph_editor/layer_panel.rs
-# regia-source: e8d46b2d53a82584
-ed-matgraph-editor-layer-mask = Maske zeigen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: f46dd4194efc0095
-ed-matgraph-editor-layer-mask-named = Vorschau der Maske der Ebene { $name }
-
-# matgraph_editor/layer_panel.rs
-# regia-source: ae9181254fb2dee3
-ed-matgraph-editor-layer-undo-edit = Materialebene bearbeiten
-
-# matgraph_editor/layer_panel.rs
-# regia-source: ef49aec68fd1dc66
-ed-matgraph-editor-layer-field-name = Name
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 6d743d5904211b1d
-ed-matgraph-editor-layer-field-name-named = Name des Ebeneneintrags
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 85d53d79a98d7946
-ed-matgraph-editor-layer-field-asset = Ebenen-Asset
-
-# matgraph_editor/layer_panel.rs
-# regia-source: f0a5b35ba80f1491
-ed-matgraph-editor-layer-field-asset-named = Pfad des Ebenen-Assets
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 81ab5d0d57edf2d8
-ed-matgraph-editor-layer-field-blend = Überblendung
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 6c1b343417a413db
-ed-matgraph-editor-layer-field-blend-named = Überblendfunktion oder Asset-Pfad (leer: ersetzt die Ebenen darunter)
-
-# matgraph_editor/layer_panel.rs
-# regia-source: b1c4fdfeda697c9b
-ed-matgraph-editor-layer-field-mask = Maskenknoten
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 4f8d9613a1925491
-ed-matgraph-editor-layer-field-mask-named = Maskenknoten dieses Materials (leer: keiner)
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 517acbf1f96324f9
-ed-matgraph-editor-layer-field-weight = Gewicht
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 13616631c17d8d0e
-ed-matgraph-editor-layer-field-weight-named = Gewicht der Ebene { $name }
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 8f93b67b6dec47e3
-ed-matgraph-editor-layer-params = Parameter von { $name }
-
-# matgraph_editor/layer_panel.rs
-# regia-source: a7be03216c49a845
-ed-matgraph-editor-layer-no-params = Diese Ebene deklariert keine Parameter oder Texturen.
-
-# matgraph_editor/layer_panel.rs
-# regia-source: bed25f3a290105f3
-ed-matgraph-editor-layer-override = { $param } auf Ebene { $name } überschreiben
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 9841e75edfb98221
-ed-matgraph-editor-layer-param-value = { $param } der Ebene { $name }
-
-# matgraph_editor/layer_panel.rs
-# regia-source: b2ece497ffa2cb84
-ed-matgraph-editor-layer-texture = Textur { $texture } der Ebene { $name }
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 9bb8f019a8a46df1
-ed-matgraph-editor-layer-undo-instance = Ebenen-Überschreibung der Instanz
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 45228ea14dc64581
-ed-matgraph-editor-layer-inherited = geerbt
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 0f7d3f96cd30ba05
-ed-matgraph-editor-layer-reset-entry = Ebene zurücksetzen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 59029315a64f16d6
-ed-matgraph-editor-layer-reset-entry-named = Ebene { $name } auf das Elternmaterial zurücksetzen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 4cee332304a7fbdc
-ed-matgraph-editor-layer-instance-note = Die Einträge kommen vom Elternmaterial; öffnen Sie es, um Ebenen hinzuzufügen, zu entfernen oder umzuordnen.
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 5b09d0d3cf9e54db
-ed-matgraph-editor-layer-reset-stack = Stapel auf Elternmaterial zurücksetzen
-
-# matgraph_editor/layer_panel.rs
-# regia-source: 674db4996c7c8ffc
-ed-matgraph-editor-layer-reset-stack-named = Alle Ebenen-Überschreibungen auf das Elternmaterial zurücksetzen
-
-# matgraph_editor/panel.rs
-# regia-source: 8800431c094e29bf
-ed-matgraph-editor-preview-compiling = wird kompiliert…
-
-# canvas_keys.rs
-# regia-source: f9aee319a006c9b4
-ed-canvas-keys-placement-add = Addieren
-
-# canvas_keys.rs
-# regia-source: d250ef8870d7a105
-ed-canvas-keys-placement-constant = Konstante
-
-# canvas_keys.rs
-# regia-source: 032fd8679a4943a4
-ed-canvas-keys-placement-keys = Platzierungstasten
-
-# canvas_keys.rs
-# regia-source: f9929e2d356260c5
-ed-canvas-keys-placement-multiply = Multiplizieren
-
-# canvas_keys.rs
-# regia-source: 85e73ba980ff88c6
-ed-canvas-keys-placement-texture = Textur-Sample
-
-# canvas_keys.rs
-# regia-source: e7a38a6492965c7a
-ed-canvas-keys-placement-unbound = Nicht belegt
-
-# graph_kit/authoring.rs
-# regia-source: ff259916f4cfaa2b
-ed-graph-kit-authoring-board = Wählen Sie eine Variable innerhalb eines Welt-Boards
-
-# graph_kit/authoring.rs
-# regia-source: c160d65de9765864
-ed-graph-kit-authoring-data-only = Nur Dateneingänge von Aktionen können zu Variablen werden
-
-# graph_kit/authoring.rs
-# regia-source: 8f95b2e06d268c61
-ed-graph-kit-authoring-duplicate-local = Eine lokale Variable namens { $name } existiert bereits
-
-# graph_kit/authoring.rs
-# regia-source: 5a08aa2b61910d06
-ed-graph-kit-authoring-local-limit = Der Graph hat sein Limit für lokale Variablen erreicht
-
-# graph_kit/authoring.rs
-# regia-source: 41db36df2c40e863
-ed-graph-kit-authoring-no-default = Die referenzierte Variable hat keinen deklarierten Standardwert
-
-# graph_kit/authoring.rs
-# regia-source: eb5ebb2a3de52238
-ed-graph-kit-authoring-no-logic = Kein Logik-Graph geöffnet
-
-# graph_kit/authoring.rs
-# regia-source: 14f86bfc7be626b3
-ed-graph-kit-authoring-no-name = Kein freier Variablenname verfügbar
-
-# graph_kit/authoring.rs
-# regia-source: 96b63a0a0b749aa8
-ed-graph-kit-authoring-not-created = Der Variablen-Node wurde nicht erstellt
-
-# graph_kit/authoring.rs
-# regia-source: 529af16d4c715640
-ed-graph-kit-authoring-place-variable = Variablen-Node platzieren
-
-# graph_kit/authoring.rs
-# regia-source: 321f0efaff9a51f4
-ed-graph-kit-authoring-promote-input = Eingang zu Variable machen
-
-# graph_kit/authoring.rs
-# regia-source: 1897917b2c103ef6
-ed-graph-kit-authoring-unknown-input = Kein Dateneingang { $input }
-
-# graph_kit/authoring.rs
-# regia-source: 05d89f5928ad81c4
-ed-graph-kit-authoring-unknown-node = Kein Node { $node }
-
-# graph_kit/authoring.rs
-# regia-source: b22d55dc1053aea7
-ed-graph-kit-authoring-unknown-variable = Keine { $scope }-Variable { $name }
-
-# logic_graph_editor/panel.rs
-# regia-source: 3aa3837f9d074232
-ed-logic-graph-editor-data-input = Eingang: { $name }
-
-# logic_graph_editor/panel.rs
-# regia-source: f3e91ca788e38efe
-ed-logic-graph-editor-promote-input = Eingang { $name } zu Variable machen
-
-# logic_graph_editor/starters.rs
-# regia-source: 2cb1d7cfbdb7d404
-ed-logic-graph-editor-starter-id-limit = Node-Kennungen sind aufgebraucht
-
-# logic_graph_editor/starters.rs
-# regia-source: eb5ebb2a3de52238
-ed-logic-graph-editor-starter-no-graph = Kein Logik-Graph geöffnet
-
-# logic_graph_editor/starters.rs
-# regia-source: 2a77be5a1c765f11
-ed-logic-graph-editor-starter-no-name = Kein freier Regelname verfügbar
-
-# logic_graph_editor/starters.rs
-# regia-source: 497381537c5f17ac
-ed-logic-graph-editor-starter-start = Beim Start
-
-# logic_graph_editor/starters.rs
-# regia-source: 7984322cec7de05b
-ed-logic-graph-editor-starter-target = Ein Starter-Ausgang verbindet sich mit einer Bedingung oder Aktion
-
-# logic_graph_editor/starters.rs
-# regia-source: 2e332636f7733035
-ed-logic-graph-editor-starter-tick = Jeden Tick
-
-# logic_graph_editor/starters.rs
-# regia-source: 1624fdbc6872c7b5
-ed-logic-graph-editor-starter-unavailable = Dieser Graph hat keinen unbenutzten Hinweis für dieses Ereignis
-
-# logic_graph_editor/panel.rs
-# regia-source: a3676ddb383af494
-ed-logic-graph-editor-starter-use = Ereignis verwenden
-
-# logic_graph_editor/starters.rs
-# regia-source: b435f5e0bf58ff3f
-ed-logic-graph-editor-starter-use-label = Starter-Ereignis verwenden
-
-# logic_graph_editor/panel.rs
-# regia-source: 75cb2d750e0e9a18
-ed-logic-graph-editor-variable-next = Nächste Variable
-
-# logic_graph_editor/panel.rs
-# regia-source: ea51db93c8d2feb8
-ed-logic-graph-editor-variable-previous = Vorherige Variable
-
-# logic_graph_editor/panel.rs
-# regia-source: e4a672d5e55bd42c
-ed-logic-graph-editor-variable-read = { $name } lesen
-
-# logic_graph_editor/panel.rs
-# regia-source: 7e86504319c451b1
-ed-logic-graph-editor-variable-write = { $name } schreiben
+ed-geometry-nodes-save = Speichern
+
+# geometry_nodes/panel.rs
+# regia-source: 56f88b35d178091a
+ed-geometry-nodes-search = Knoten suchen
+
+# geometry_nodes/panel.rs
+# regia-source: 8987cf57191bc057
+ed-geometry-nodes-selection-all = Leere Auswahl bedeutet alle Flächen
+
+# geometry_nodes/panel.rs
+# regia-source: 5620bd95cd287699
+ed-geometry-nodes-use-output = Als Ausgabe verwenden

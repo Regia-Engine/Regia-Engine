@@ -67,8 +67,8 @@ impl Collider {
             } => {
                 // `FluidSim::with_colliders` refuses these; a hand-built field still answers.
                 let samples = columns.checked_mul(*rows);
-                if *columns == 0 || *rows == 0 || samples.is_none_or(|n| heights.len() < n) || *spacing <= 0.0
-                {
+                let spaced = spacing.is_finite() && *spacing > 0.0;
+                if *columns == 0 || *rows == 0 || samples.is_none_or(|n| heights.len() < n) || !spaced {
                     return f32::MAX;
                 }
                 let fx = ((p.x - origin[0]) / spacing).clamp(0.0, (*columns - 1) as f32);
@@ -1463,5 +1463,20 @@ mod tests {
         let mut carried = unit;
         carried.rotation = Quat::from_xyzw(0.1, 0.2, 0.3, 0.9).normalize();
         assert!(carried.is_valid());
+    }
+
+    /// A spacing no field can have means no collider, as the other malformed fields do.
+    #[test]
+    fn a_heightfield_with_an_unusable_spacing_is_no_collider() {
+        for spacing in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+            let field = Collider::Heightfield {
+                origin: [0.0, 0.0],
+                spacing,
+                columns: 2,
+                rows: 2,
+                heights: vec![1.0; 4],
+            };
+            assert_eq!(field.distance(Vec3::ZERO), f32::MAX, "{spacing}");
+        }
     }
 }

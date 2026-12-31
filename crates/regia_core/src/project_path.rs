@@ -24,12 +24,17 @@
 //! checked folder for a symlink between the check and the caller's open can still redirect that
 //! open; returning the canonical path would not close that window (its folders can be swapped as
 //! well). The threat these functions answer is a hostile *path string* from a request or a content
-//! file; a hostile concurrent writer inside the project needs handle-relative opens.
+//! file. A caller that also has to notice the swap keeps a [`ResolveScope`] open and calls [`recheck`]
+//! when it opens the file, as `regia_agent::confined_fs` does for agent calls (ADR-16773).
 //!
 //! The table `crates/regia_core/tests/windows_path_rules.rs` runs these rules as pure logic on every
 //! host, because a level written on Linux gets opened on Windows.
 
 use std::path::{Path, PathBuf};
+
+mod scope;
+
+pub use scope::{ResolveScope, recheck, recheck_folder};
 
 /// Why a relative path was refused. [`ProjectPathError::code`] is a stable lowercase code.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -162,9 +167,10 @@ pub fn check_relative(rel: &str) -> Result<PathBuf, ProjectPathError> {
 
 /// Reads `path`, which must be a regular file of at most `max` bytes. A link, a FIFO or a device in
 /// its place is an error, and the read cannot block on one or run past `max`: this is for a file
-/// whose name a project or a mirror controls (a token, a manifest). On Linux and Android the open
-/// itself refuses a link and does not wait for a FIFO's writer, so a swap after the check gains
-/// nothing; elsewhere the check before the open is the guard.
+/// whose name a project or a mirror controls (a token, a manifest). On Unix the open itself
+/// refuses a link and does not wait for a FIFO's writer, so a swap after the check gains nothing; on
+/// Windows the check before the open is the guard against a link. A file that may be a link is read
+/// through [`crate::regular_file`].
 ///
 /// # Errors
 /// [`std::io::ErrorKind::InvalidData`] for the wrong kind of file or a file over `max`, or the IO
@@ -172,21 +178,24 @@ pub fn check_relative(rel: &str) -> Result<PathBuf, ProjectPathError> {
 pub fn read_regular_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+    // Windows cannot answer the metadata of a device name, so the name is checked first.
+    if crate::regular_file::check_name(path).is_err() {
+        return Err(refuse("not a regular file"));
+    }
     if !path.symlink_metadata()?.file_type().is_file() {
+        return Err(refuse("not a regular file"));
+    }
+    if crate::regular_file::check_path(path).is_err() {
         return Err(refuse("not a regular file"));
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
+    crate::platform::open_without_waiting_or_link(&mut options);
     let file = options.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
+    if crate::regular_file::check_open(&file).is_err() {
         return Err(refuse("not a regular file"));
     }
+    let meta = file.metadata()?;
     if meta.len() > max {
         return Err(refuse("the file is larger than its limit"));
     }
@@ -196,6 +205,18 @@ pub fn read_regular_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
         return Err(refuse("the file is larger than its limit"));
     }
     Ok(bytes)
+}
+
+/// Whether `error`, from opening a path with `O_NOFOLLOW`, says the last component is a symbolic
+/// link: `EMLINK` on FreeBSD (`open(2)`, STANDARDS), `ELOOP` everywhere else.
+#[cfg(unix)]
+pub fn is_nofollow_refusal(error: &std::io::Error) -> bool {
+    let code = if cfg!(target_os = "freebsd") {
+        libc::EMLINK
+    } else {
+        libc::ELOOP
+    };
+    error.raw_os_error() == Some(code)
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, ProjectPathError> {
@@ -220,6 +241,7 @@ pub fn resolve_read(root: &Path, rel: &str) -> Result<PathBuf, ProjectPathError>
     if !resolved.starts_with(&croot) {
         return Err(ProjectPathError::Escapes);
     }
+    scope::accept(&joined, &[root.to_path_buf()]);
     Ok(joined)
 }
 
@@ -243,7 +265,14 @@ pub fn resolve_write(root: &Path, rel: &str) -> Result<PathBuf, ProjectPathError
 /// # Errors
 /// [`ProjectPathError::Escapes`], or [`ProjectPathError::Io`] when the root cannot be resolved.
 pub fn check_under_root(root: &Path, path: &Path) -> Result<(), ProjectPathError> {
-    let croot = canonical_root(root)?;
+    under_canonical(&[canonical_root(root)?], path)?;
+    scope::accept(path, &[root.to_path_buf()]);
+    Ok(())
+}
+
+/// The canonical form of `path`'s deepest existing ancestor (the path itself when it exists), which
+/// must lie under one of the canonical roots `croots`.
+fn under_canonical(croots: &[PathBuf], path: &Path) -> Result<PathBuf, ProjectPathError> {
     // `symlink_metadata` sees a dangling symlink as existing; `canonicalize` then fails on it,
     // which refuses a link whose target cannot be checked.
     let mut probe = path;
@@ -254,11 +283,26 @@ pub fn check_under_root(root: &Path, path: &Path) -> Result<(), ProjectPathError
         }
     }
     let resolved = probe.canonicalize().map_err(|_| ProjectPathError::Escapes)?;
-    if resolved.starts_with(&croot) {
-        Ok(())
+    if croots.iter().any(|croot| resolved.starts_with(croot)) {
+        Ok(resolved)
     } else {
         Err(ProjectPathError::Escapes)
     }
+}
+
+/// The filesystem half of [`resolve_in_roots`] for a path that already passed the rest: the canonical
+/// form of its deepest existing ancestor (the path itself when it exists), which must lie under one of
+/// `roots`. Creates nothing.
+///
+/// # Errors
+/// [`ProjectPathError::Escapes`] (outside every root, or a dangling symlink), or
+/// [`ProjectPathError::Io`] when no root can be resolved.
+pub fn check_under_roots(roots: &[PathBuf], path: &Path) -> Result<PathBuf, ProjectPathError> {
+    let canonical = canonical_roots(roots);
+    if canonical.is_empty() {
+        return Err(ProjectPathError::Io("no allowed root exists".to_string()));
+    }
+    under_canonical(&canonical, path)
 }
 
 /// The roots a path may lie under, canonicalised. The first root is the project and is taken as
@@ -326,17 +370,8 @@ pub fn resolve_in_roots(roots: &[PathBuf], path: &str) -> Result<PathBuf, Projec
     } else {
         first.join(check_relative(path)?)
     };
-    let mut probe = joined.as_path();
-    while probe.symlink_metadata().is_err() {
-        match probe.parent() {
-            Some(parent) => probe = parent,
-            None => break,
-        }
-    }
-    let resolved = probe.canonicalize().map_err(|_| ProjectPathError::Escapes)?;
-    if !canonical.iter().any(|r| resolved.starts_with(r)) {
-        return Err(ProjectPathError::Escapes);
-    }
+    under_canonical(&canonical, &joined)?;
+    scope::accept(&joined, roots);
     Ok(joined)
 }
 
@@ -363,6 +398,42 @@ pub fn strip_verbatim(path: &Path) -> PathBuf {
 /// As [`std::fs::canonicalize`]: the path does not exist or cannot be resolved.
 pub fn canonicalize_plain(path: &Path) -> std::io::Result<PathBuf> {
     path.canonicalize().map(|path| strip_verbatim(&path))
+}
+
+/// The one absolute spelling of a Windows install folder that every step of an update uses: `C:\x`
+/// becomes `\\?\C:\x` and `\\server\share` becomes `\\?\UNC\server\share` (ADR-16830). On other
+/// systems, and for a device name or a path that is not Unicode, `path` is returned unchanged.
+///
+/// Windows reads the plain and the verbatim spelling of a path by different rules: the plain one is
+/// cut at `MAX_PATH` by some calls and loses a trailing dot or space. A file that is checked under one
+/// spelling and written under the other need not be the same file, so an update converts the folder
+/// once and derives every path from the result. [`strip_verbatim`] gives the spelling to show.
+#[must_use]
+pub fn verbatim(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.to_path_buf();
+    }
+    std::path::absolute(path)
+        .ok()
+        .and_then(|full| full.to_str().and_then(verbatim_text))
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
+/// [`verbatim`] on the text of an absolute Windows path, as plain string logic that every host tests.
+/// `None` for a device name and for a path that is not absolute.
+fn verbatim_text(full: &str) -> Option<String> {
+    if crate::regular_file::names_a_device(full) {
+        return None;
+    }
+    if full.starts_with(r"\\?\") {
+        return Some(full.to_owned());
+    }
+    let full = full.replace('/', "\\");
+    if let Some(share) = full.strip_prefix(r"\\") {
+        return Some(format!(r"\\?\UNC\{share}"));
+    }
+    matches!(full.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
+        .then(|| format!(r"\\?\{full}"))
 }
 
 #[cfg(test)]
@@ -412,6 +483,39 @@ mod tests {
         );
         assert!(canonicalize_plain(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_install_folder_has_one_verbatim_spelling() {
+        let long = format!(r"C:\{}\bin", "d".repeat(300));
+        for (plain, verbatim) in [
+            (r"C:\x\y", r"\\?\C:\x\y".to_owned()),
+            ("C:/x/y", r"\\?\C:\x\y".to_owned()),
+            (long.as_str(), format!(r"\\?\{long}")),
+            (r"\\server\share\x", r"\\?\UNC\server\share\x".to_owned()),
+            (r"\\?\C:\x", r"\\?\C:\x".to_owned()),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share".to_owned()),
+        ] {
+            assert_eq!(verbatim_text(plain).as_ref(), Some(&verbatim), "{plain}");
+            assert_eq!(verbatim_text(&verbatim).as_ref(), Some(&verbatim), "{verbatim}");
+        }
+        for other in [
+            r"\\.\C:\x",
+            r"\\?\GLOBALROOT\x",
+            r"\\server\pipe\x",
+            "C:x",
+            r"\x",
+            "x",
+            "",
+        ] {
+            assert_eq!(verbatim_text(other), None, "{other}");
+        }
+        if cfg!(windows) {
+            let here = std::env::current_dir().expect("the working folder");
+            assert_eq!(verbatim(Path::new("x")), verbatim(&here).join("x"));
+        } else {
+            assert_eq!(verbatim(Path::new(r"C:\x")), Path::new(r"C:\x"));
+        }
     }
 
     #[cfg(unix)]
@@ -591,5 +695,28 @@ mod tests {
         assert!(resolve_write(&root, "alias/x.txt").is_ok());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// The open's own refusal of a link is recognized on every Unix, whichever code the kernel
+    /// gives it, and a missing file is not taken for one.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_link_is_told_from_other_open_errors() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = temp_root("nofollow");
+        std::fs::write(root.join("real.txt"), "x").expect("file");
+        std::os::unix::fs::symlink(root.join("real.txt"), root.join("link.txt")).expect("link");
+        let open = |name: &str| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(root.join(name))
+        };
+        assert!(open("real.txt").is_ok());
+        let refused = open("link.txt").expect_err("a link is refused");
+        assert!(is_nofollow_refusal(&refused), "{refused}");
+        let missing = open("gone.txt").expect_err("no such file");
+        assert!(!is_nofollow_refusal(&missing), "{missing}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

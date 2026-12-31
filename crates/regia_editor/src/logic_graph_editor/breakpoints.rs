@@ -190,7 +190,7 @@ impl Breakpoints {
         self.file = BreakpointFile::default();
         self.error = None;
         self.keep_file = false;
-        match std::fs::read_to_string(&path) {
+        match regia_agent::confined_fs::read_to_string(&path) {
             Ok(text) => match ron::from_str::<BreakpointFile>(&text) {
                 Ok(file) if file.format_version == BREAKPOINTS_VERSION => self.file = file,
                 Ok(file) => {

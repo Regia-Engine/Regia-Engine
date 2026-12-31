@@ -20,6 +20,7 @@ pub mod agent;
 pub mod ops;
 pub mod panel;
 pub mod preview;
+pub mod projection_gizmo;
 #[cfg(test)]
 mod tests;
 pub mod tools;
@@ -27,8 +28,15 @@ pub mod tools;
 pub use preview::{
     ASYNC_UNWRAP_TRIANGLE_THRESHOLD, EntityUvPreviewMode, EntityUvPreviewOverride, LevelUvPreviews,
     UvAsyncJob, apply_level_uv_previews, build_numbered_checker_texture, clear_all_level_previews,
-    default_preview_density, numbered_checker_material, poll_async_unwrap, set_entity_uv_preview,
-    start_async_auto_unwrap,
+    default_preview_density, numbered_checker_material, poll_async_unwrap, sample_entity_uv_preview,
+    set_entity_multi_tile_preview, set_entity_uv_preview, start_async_auto_unwrap,
+};
+pub use projection_gizmo::{
+    MIN_PROJECTION_SCALE, PROJECTION_GIZMO_PICK_RADIUS_PX, ProjectionFrame, ProjectionGizmoDrawReport,
+    ProjectionGizmoHandle, UvProjectionGizmo, cancel_projection_gizmo_drag, close_projection_gizmo,
+    drag_projection_gizmo_handle, handle_projection_gizmo_pointer, is_projection_gizmo_live,
+    open_projection_gizmo, paint_projection_gizmo_overlay, pick_projection_gizmo_handle, project_with_frame,
+    run_project_with_frame, viewport_projection_gizmo_input,
 };
 pub use tools::{
     PackExtendedOptions, PackExtendedReport, PackMode, SewReport, UnwrapIslandsReport, UvAlignAnchor,
@@ -489,6 +497,8 @@ pub struct UvEditorState {
     pub read_only_source_asset: Option<String>,
     /// True while the 2D UV canvas holds keyboard focus (suppresses 3D level-viewport hotkeys).
     pub canvas_focused: bool,
+    /// Interactive 3D UV projection gizmo state (ADR-16593).
+    pub projection_gizmo: UvProjectionGizmo,
     /// Most recent non-fatal warning (e.g. border edge on sew or tangent flip on mirror).
     pub last_warning: Option<String>,
     /// Most recent refusal, for panel status display.
@@ -507,6 +517,7 @@ impl Default for UvEditorState {
             read_only: false,
             read_only_source_asset: None,
             canvas_focused: false,
+            projection_gizmo: UvProjectionGizmo::default(),
             last_warning: None,
             last_error: None,
         }
@@ -596,27 +607,31 @@ pub enum UnwrapMethod {
     /// Fast automatic unwrap delegating to the existing atlas generator
     /// (`regia_asset_pipeline::atlas::generate`).
     Fast,
+    /// The atlas generator with its `foil` backend: charts cut along creases and hidden edges.
+    Foil,
 }
 
 impl UnwrapMethod {
-    /// Parses an unwrap method id (`angle`, `conformal`, `fast`).
+    /// Parses an unwrap method id (`angle`, `conformal`, `fast`, `foil`).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "angle" => Some(Self::AngleBased),
             "conformal" => Some(Self::Conformal),
             "fast" => Some(Self::Fast),
+            "foil" => Some(Self::Foil),
             _ => None,
         }
     }
 
-    /// Stable lowercase id (`angle`, `conformal`, `fast`).
+    /// Stable lowercase id (`angle`, `conformal`, `fast`, `foil`).
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::AngleBased => "angle",
             Self::Conformal => "conformal",
             Self::Fast => "fast",
+            Self::Foil => "foil",
         }
     }
 }
@@ -2156,6 +2171,24 @@ fn model_doc_key(world: &World, doc: &ModelingDocument) -> crate::doc_autosave::
     crate::doc_autosave::DocKey::new(MODEL_DOC_KIND, original.as_deref())
 }
 
+/// The open modeling document, clean or dirty (`editor.documents`).
+pub(crate) const MODEL_OPEN: crate::doc_autosave::OpenProvider = crate::doc_autosave::OpenProvider {
+    kind: MODEL_DOC_KIND,
+    open: model_open,
+    file_text: None,
+};
+
+fn model_open(world: &World) -> Vec<crate::doc_autosave::OpenDoc> {
+    world
+        .get_resource::<ModelingDocument>()
+        .map(|doc| crate::doc_autosave::OpenDoc {
+            key: model_doc_key(world, doc),
+            session: None,
+        })
+        .into_iter()
+        .collect()
+}
+
 fn model_autosave_dirty(world: &World) -> Vec<crate::doc_autosave::DocKey> {
     let Some(doc) = world.get_resource::<ModelingDocument>() else {
         return Vec::new();
@@ -2198,6 +2231,8 @@ fn model_autosave_restore(
             .unwrap_or_else(|| orig.to_string_lossy().into_owned());
         doc.set_document_path(Some(rel));
     }
+    // The recovered mesh is not in its file yet.
+    doc.mark_unsaved();
     crate::modeling::open_document(world, doc);
     Ok(())
 }

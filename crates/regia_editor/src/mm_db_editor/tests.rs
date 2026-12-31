@@ -142,6 +142,7 @@ fn ops_write_the_canonical_bytes_of_the_expected_asset() {
         trim: (0.0, 0.0),
         spans: Vec::new(),
         distance_matched: false,
+        custom_features: Vec::new(),
     });
     let moved = expected.entries.remove(0);
     expected.entries.insert(2, moved);
@@ -330,6 +331,7 @@ fn rebuild_warnings_match_the_runtime_builder() {
         trim: (0.0, 0.0),
         spans: Vec::new(),
         distance_matched: false,
+        custom_features: Vec::new(),
     });
     let dir = temp("rebuild");
     let path = write_source(&dir, &source);
@@ -719,6 +721,13 @@ fn agent_methods_through_the_dispatcher() {
         MotionDatabaseSource::from_ron_str(&text).expect("loads"),
         new_document("")
     );
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        1,
+        "creating the fixture is one undo step"
+    );
+    // Asset creation has its own entry; isolate the database edit history.
+    world.insert_resource(UndoStack::new());
 
     for method in ["editor.mm_db_edit", "editor.mm_db_save"] {
         let err = call(
@@ -883,4 +892,67 @@ fn the_palette_toggles_the_window() {
     )
     .expect("command");
     assert!(!world.resource::<MmDbEditor>().ui.window_open, "{out}");
+}
+
+/// A source changed on disk since it was opened is not overwritten: the save is refused with
+/// `disk_changed`, the file keeps the other bytes and the document stays open with its edit. A
+/// save to another path still works, and so does a save over the file's own last saved bytes.
+#[test]
+fn a_save_never_overwrites_a_file_changed_on_disk() {
+    let set = procedural_locomotion();
+    let dir = temp("disk-changed");
+    let path = write_source(&dir, &set.source);
+    let mut world = world();
+    open(&mut world, &path, false).expect("open");
+    let rate = |rate: f32| [MmDbOp::SetSampleRate { rate }];
+    edit(&mut world, "rate", None, &rate(60.0)).expect("edit");
+    save(&mut world, None).expect("the file is as it was opened");
+    edit(&mut world, "rate", None, &rate(45.0)).expect("edit");
+    save(&mut world, None).expect("the file is as it was last saved");
+
+    edit(&mut world, "rate", None, &rate(20.0)).expect("edit");
+    let mut other = set.source.clone();
+    other.tags.push("from_elsewhere".into());
+    let other = other.to_ron_string().expect("ron");
+    std::fs::write(&path, &other).expect("outside change");
+    let error = save(&mut world, None).expect_err("the file changed on disk");
+    assert_eq!(error.code, "disk_changed", "{error:?}");
+    assert_eq!(std::fs::read_to_string(&path).expect("file"), other);
+    assert!(world.resource::<MmDbEditor>().is_dirty(), "the edit is kept");
+    assert_eq!(doc(&world).schema.sample_rate, 20.0);
+
+    std::fs::remove_file(&path).expect("outside delete");
+    let error = save(&mut world, None).expect_err("the file is gone");
+    assert_eq!(error.code, "disk_changed", "{error:?}");
+    assert!(!path.exists());
+
+    let copy = dir.join("copy.motiondb.ron");
+    save(&mut world, Some(&copy)).expect("save as");
+    assert!(copy.is_file());
+    assert!(!world.resource::<MmDbEditor>().is_dirty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The comment warning answers from the text the document was opened from: drawing the window does
+/// not read the file again.
+#[test]
+fn the_comment_warning_does_not_read_the_file_again() {
+    let set = procedural_locomotion();
+    let dir = temp("comment-reads");
+    let path = write_source(&dir, &set.source);
+    let text = std::fs::read_to_string(&path).expect("text");
+    let clip = format!("\"{}\"", set.source.entries[0].clip);
+    let commented = text.replacen(&clip, &format!("/* the first clip */ {clip}"), 1);
+    assert_ne!(commented, text, "the fixture names its first clip");
+    std::fs::write(&path, commented).expect("write");
+    let mut world = world();
+    open(&mut world, &path, false).expect("open");
+    assert_eq!(world.resource::<MmDbEditor>().comments_moved(), 0);
+    edit(&mut world, "remove", None, &[MmDbOp::RemoveClip { index: 0 }]).expect("remove");
+    assert_eq!(world.resource::<MmDbEditor>().comments_moved(), 1);
+    std::fs::remove_file(&path).expect("remove");
+    assert_eq!(world.resource::<MmDbEditor>().comments_moved(), 1);
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(world.resource::<MmDbEditor>().comments_moved(), 0);
+    let _ = std::fs::remove_dir_all(dir);
 }

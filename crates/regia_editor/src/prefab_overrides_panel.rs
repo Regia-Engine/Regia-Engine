@@ -597,6 +597,14 @@ fn undo_depth(world: &World) -> usize {
     world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth)
 }
 
+/// The id of the newest undo entry. A push changes it even when the history is full and its depth
+/// stays the same.
+fn top_entry(world: &World) -> Option<u64> {
+    world
+        .get_resource::<UndoStack>()
+        .and_then(UndoStack::top_entry_id)
+}
+
 /// Takes the top `count` entries off the undo stack, in apply order.
 fn take_entries(world: &mut World, count: usize) -> Vec<Box<dyn EditorCommand>> {
     let mut taken = Vec::with_capacity(count);
@@ -636,11 +644,11 @@ fn batch(
             continue;
         }
         seen.push(key);
-        let before = undo_depth(world);
+        let before = top_entry(world);
         match each(world, row) {
             Ok(file) => {
                 // An Apply or Revert pushes one entry (a no-op pushes none).
-                done += usize::from(undo_depth(world) > before);
+                done += usize::from(top_entry(world) != before);
                 if let Some(file) = file
                     && !files.contains(&file)
                 {
@@ -707,9 +715,9 @@ pub fn revert_rows(world: &mut World, rows: &[RowRef]) -> Result<BatchReport, Ed
     if rows.is_empty() {
         return Err(edit_error("rows_empty", "no rows to apply or revert"));
     }
-    let depth_before = undo_depth(world);
-    let undo_all = |world: &mut World| {
-        let pushed = undo_depth(world).saturating_sub(depth_before);
+    // The entries this call pushed so far (a revert pushes one, or none when it changes nothing).
+    let mut pushed = 0usize;
+    let undo_all = |world: &mut World, pushed: usize| {
         for mut command in take_entries(world, pushed).into_iter().rev() {
             command.revert(world);
         }
@@ -746,10 +754,12 @@ pub fn revert_rows(world: &mut World, rows: &[RowRef]) -> Result<BatchReport, Ed
         let mut progressed = false;
         for (row, governs) in queue.iter().zip(governed) {
             if first_pass && let Some(kind) = structural::classify(world, row) {
+                let top = top_entry(world);
                 if let Err(err) = structural::revert_row(world, kind) {
-                    undo_all(world);
+                    undo_all(world, pushed);
                     return Err(err);
                 }
+                pushed += usize::from(top_entry(world) != top);
                 done += 1;
                 continue;
             }
@@ -764,7 +774,7 @@ pub fn revert_rows(world: &mut World, rows: &[RowRef]) -> Result<BatchReport, Ed
                         .unwrap_or_else(|| {
                             edit_error("override_absent", "that field has no override on this instance")
                         });
-                undo_all(world);
+                undo_all(world, pushed);
                 return Err(err);
             };
             // A row of an entry this pass already dropped: its copy was restored with it.
@@ -773,12 +783,14 @@ pub fn revert_rows(world: &mut World, rows: &[RowRef]) -> Result<BatchReport, Ed
                 again.push(row.clone());
                 continue;
             }
+            let top = top_entry(world);
             if let Err(err) =
                 crate::inspector::revert_prefab_override(world, row.entity, &row.component, &row.path)
             {
-                undo_all(world);
+                undo_all(world, pushed);
                 return Err(err);
             }
+            pushed += usize::from(top_entry(world) != top);
             dropped.push(governs);
             done += 1;
             progressed = true;
@@ -790,7 +802,6 @@ pub fn revert_rows(world: &mut World, rows: &[RowRef]) -> Result<BatchReport, Ed
         queue = again;
         first_pass = false;
     }
-    let pushed = undo_depth(world).saturating_sub(depth_before);
     if pushed > 1 {
         let mut group = CommandGroup::new(format!("Revert {pushed} overrides"));
         for command in take_entries(world, pushed) {

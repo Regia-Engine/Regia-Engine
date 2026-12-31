@@ -18,7 +18,7 @@ use regia_test_utils::process::wait_within;
 use regia_test_utils::unique_temp_dir;
 use rmcp::ClientHandler;
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::process::Command as AsyncCommand;
 
 /// The longest wait for a process that stopped making progress (a loaded gate is slow).
@@ -32,9 +32,17 @@ impl Fixture {
         let dir = unique_temp_dir(tag);
         std::fs::write(
             dir.join("Regia.toml"),
-            "[project]\nname = \"Mcp\"\nid = \"com.example.mcp\"\n",
+            "[project]\nname = \"Mcp\"\nid = \"com.example.mcp\"\n[agent]\nseat = \"drive\"\n",
         )
         .expect("manifest");
+        let agent_dir = regia_agent::endpoint::agent_dir(&dir);
+        regia_agent::endpoint::prepare_dir(&agent_dir).expect("agent directory");
+        regia_agent::endpoint::write_owner_only(
+            &agent_dir,
+            "assistant-token",
+            regia_agent::endpoint::new_token().as_bytes(),
+        )
+        .expect("assistant fixture credential");
         Self(dir.canonicalize().expect("canonical"))
     }
 
@@ -103,13 +111,7 @@ fn wait_for_file(path: &Path) {
     }
 }
 
-/// Whether a process still runs (a zombie has ended).
-#[cfg(target_os = "linux")]
-fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn pid_in(path: &Path) -> u32 {
     wait_for_file(path);
     let deadline = Instant::now() + HANG_BOUND;
@@ -146,7 +148,7 @@ fn an_editor_that_exits_early_is_a_named_failure_with_its_status() {
 }
 
 /// The timeout is the point of this test: the fake never prints a ready line, whatever the load.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn no_ready_line_times_out_and_kills_the_editor() {
     let fixture = Fixture::new("mcp-headless-timeout");
@@ -161,7 +163,10 @@ fn no_ready_line_times_out_and_kills_the_editor() {
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("mcp_editor_ready_timeout"), "{stderr}");
     let pid = pid_in(&editor.with_extension("sh.pid"));
-    assert!(!alive(pid), "the editor {pid} outlived its failed start");
+    assert!(
+        !regia_test_utils::process::process_running(pid),
+        "the editor {pid} outlived its failed start"
+    );
 }
 
 /// A fake that waits for a ready-gated client: prints ready, then ends when its stdin does and
@@ -265,7 +270,7 @@ fn the_editor_ends_when_the_adapter_is_killed() {
 }
 
 /// An editor that ignores the end of its stdin is killed when the adapter ends normally.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn an_editor_ignoring_the_end_of_stdin_is_killed_at_the_end() {
     let fixture = Fixture::new("mcp-headless-stubborn");
@@ -281,7 +286,10 @@ fn an_editor_ignoring_the_end_of_stdin_is_killed_at_the_end() {
     );
     assert!(stderr.contains("did not exit in time"), "{stderr}");
     let pid = pid_in(&editor.with_extension("sh.pid"));
-    assert!(!alive(pid), "the editor {pid} outlived the adapter");
+    assert!(
+        !regia_test_utils::process::process_running(pid),
+        "the editor {pid} outlived the adapter"
+    );
 }
 
 /// A running app is attached to: nothing is started, and that app is left alone.
@@ -300,6 +308,8 @@ fn a_live_endpoint_is_attached_to_and_no_editor_starts() {
         app: "live".into(),
     };
     endpoint::write(&agent_dir, &advert, &token).expect("endpoint");
+    regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+        .expect("assistant fixture credential");
     let missing = fixture.file("no-such-editor");
     let (_, stderr) = run_to_end(adapter(&fixture).arg("--editor-bin").arg(&missing));
     assert!(stderr.contains("attaching"), "{stderr}");
@@ -353,6 +363,42 @@ fn editor_home(command: &mut AsyncCommand, fixture: &Fixture) {
         .env("APPDATA", fixture.file("appdata"));
 }
 
+/// The text of a tool's reply. Follows `next_offset` through `reply_page` when the reply is over the
+/// adapter's cap.
+async fn whole_reply(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, TestClient>,
+    tool: &str,
+) -> String {
+    let mut request = CallToolRequestParams::new(tool.to_owned());
+    let mut whole = String::new();
+    loop {
+        let result = client.call_tool(request).await.expect("tool call");
+        let texts: Vec<&str> = result
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(text) => text.text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let (notice, part) = match texts[..] {
+            [only] => return only.to_owned(),
+            [notice, part] => (notice, part),
+            _ => panic!("one block, or a notice and a part: {texts:?}"),
+        };
+        let notice: Value = serde_json::from_str(notice).expect("the notice is JSON");
+        assert_eq!(notice["capped"], true, "{notice}");
+        whole.push_str(part);
+        let Some(next) = notice["next_offset"].as_u64() else {
+            return whole;
+        };
+        assert_eq!(next, whole.len() as u64, "the parts follow each other");
+        let page = json!({ "reply": notice["reply"], "offset": next });
+        request = CallToolRequestParams::new("reply_page")
+            .with_arguments(page.as_object().expect("object").clone());
+    }
+}
+
 /// MCP client, adapter and a real headless editor: a tool call reaches the editor, and the client
 /// leaving ends the adapter and the editor, which saves its dirty level and removes its endpoint.
 #[tokio::test]
@@ -384,18 +430,16 @@ async fn a_client_drives_a_real_editor_and_leaving_ends_it() {
         "the adapter serves only once the editor is ready"
     );
 
-    // A built-in tool reaches the editor through the adapter.
-    let hello = running
-        .call_tool(CallToolRequestParams::new("hello"))
-        .await
-        .expect("hello");
-    let text = match hello.content.first() {
-        Some(ContentBlock::Text(block)) => block.text.clone(),
-        other => panic!("{other:?}"),
-    };
+    // A built-in tool reaches the editor through the adapter. The reply lists every method, so it is
+    // over the reply cap and comes in parts (ADR-16775).
+    let hello = whole_reply(&running, "hello").await;
+    let hello: Value = serde_json::from_str(&hello).expect("the parts join to one JSON document");
     assert!(
-        text.contains("editor_headless"),
-        "the capabilities are the editor's: {text}"
+        hello["capabilities"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|name| name == "editor_headless")),
+        "the capabilities are the editor's: {}",
+        hello["capabilities"]
     );
     // An edit through the protocol, for the exit to save.
     let mut direct = regia_agent::client::Client::connect_project(&fixture.0).expect("the editor listens");

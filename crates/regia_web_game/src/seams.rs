@@ -83,6 +83,10 @@ pub trait ByteSource {
 }
 
 /// Checks a package-relative path: non-empty, relative, no `..`, no backslash, no scheme or query.
+///
+/// Also refused, because a browser's URL parser rewrites them and could turn a checked path into one
+/// that leaves the package: `%` (`%2e%2e` is parsed as `..`), ASCII control characters (tab and newline
+/// are removed wherever they are) and a space at either end (it is trimmed).
 pub fn check_path(path: &str) -> Result<(), SourceError> {
     let bad = path.is_empty()
         || path.starts_with('/')
@@ -90,6 +94,10 @@ pub fn check_path(path: &str) -> Result<(), SourceError> {
         || path.contains(':')
         || path.contains('?')
         || path.contains('#')
+        || path.contains('%')
+        || path.contains(|c: char| c.is_ascii_control())
+        || path.starts_with(' ')
+        || path.ends_with(' ')
         || path
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..");
@@ -297,10 +305,24 @@ mod tests {
             "a\\b",
             "a?b",
             "a#b",
+            // A URL parser drops tabs and line breaks anywhere, and spaces and control characters
+            // at the ends; it reads an escaped dot as a dot.
+            "\t/x",
+            ".\t./a",
+            ".\n./a",
+            "a\r/b",
+            "\0/x",
+            " /x",
+            "a/.. ",
+            "%2e%2e/a",
+            ".%2E/a",
+            "a%2fb",
         ] {
             assert!(matches!(check_path(bad), Err(SourceError::Denied(_))), "{bad:?}");
         }
-        assert_eq!(check_path("packs/startup.pack"), Ok(()));
+        for good in ["packs/startup.pack", "packs/été 1/a+b.pack", "..a/b.."] {
+            assert_eq!(check_path(good), Ok(()), "{good:?}");
+        }
     }
 
     #[test]

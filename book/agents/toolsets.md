@@ -1,7 +1,8 @@
 # Agent toolsets
 
 Toolsets control which tools an MCP client loads. They do not grant permissions.
-Without settings, `regia mcp` lists every tool, preserving existing projects.
+Without settings, `regia mcp` lists every tool, each as a short entry
+([Agent tool list](agent-tools.md)).
 
 ```sh
 regia mcp --project . --toolsets core,rendering
@@ -57,7 +58,8 @@ Search returns `{methods:[{name,summary,toolset,toolsets}]}` from the complete
 schema, including disabled and live host methods. Names outrank summary-only
 matches; exact names and namespaces rank ahead of substring matches. Results
 break ties by method name; default limit is 20, capped at 100. Search changes
-no selection. `toolset` suggests a curated profile where available;
+no selection. `agent.find_tool` searches the same methods with toolset, tag and
+read-only filters ([Agent tool list](agent-tools.md)). `toolset` suggests a curated profile where available;
 `toolsets` includes every matching group.
 
 Changes affect the current MCP session, send one

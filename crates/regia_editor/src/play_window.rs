@@ -12,6 +12,14 @@
 //! ([`crate::play_input`]). Closing the window ends play; the edit world was never touched. The
 //! window's size and position persist in the editor preferences (`play.window_*`).
 //!
+//! **Placement** (ADR-13414): `play.window_placement` opens the window where it was last closed
+//! (`remembered`, centered when that spot is on no monitor now), centered on a chosen monitor
+//! (`centered`, `play.window_monitor`), or where the window system puts it (`system`); [`place`]
+//! is the rule, over the monitors [`PlayWindowPlatform::monitors`] reports. `play.window_on_top`
+//! keeps the window above other windows, applied at open and again whenever the preference
+//! changes while it is open. A window system that does not let a client read monitors or place
+//! windows (Wayland) gets the window system's spot whatever the placement.
+//!
 //! The logic is [`PlayWindow`], a plain state machine over a [`PlayWindowPlatform`]: the windowed
 //! editor implements the platform over a real winit window and surface and translates winit events
 //! into [`PlayWindowEvent`]s, and tests drive [`PlayWindow::on_event`] and [`PlayWindow::sync`] with
@@ -75,6 +83,24 @@ pub const PREF_RESOLUTION: &str = "play.resolution";
 pub const PREF_RESOLUTION_WIDTH: &str = "play.resolution_width";
 /// Preference key: the custom play resolution's height, pixels.
 pub const PREF_RESOLUTION_HEIGHT: &str = "play.resolution_height";
+/// Preference key: where the play window opens, one of [`PLACEMENT_CHOICES`] ([`place`]).
+pub const PREF_PLACEMENT: &str = "play.window_placement";
+/// Preference key: the monitor a centered play window opens on, an index into the window
+/// system's monitor list; `-1` (or an index past the last monitor) is the editor window's monitor.
+pub const PREF_MONITOR: &str = "play.window_monitor";
+/// Preference key: whether the play window stays above other windows while it is open.
+pub const PREF_ON_TOP: &str = "play.window_on_top";
+/// Placement: where the window was last closed, centered when that spot is on no monitor now.
+pub const PLACEMENT_REMEMBERED: &str = "remembered";
+/// Placement: centered on the chosen monitor.
+pub const PLACEMENT_CENTERED: &str = "centered";
+/// Placement: the window system decides.
+pub const PLACEMENT_SYSTEM: &str = "system";
+/// The values of [`PREF_PLACEMENT`].
+pub const PLACEMENT_CHOICES: &[&str] = &[PLACEMENT_REMEMBERED, PLACEMENT_CENTERED, PLACEMENT_SYSTEM];
+/// The error reason of an `editor.play_window_placement` `placement` that is not one of
+/// [`PLACEMENT_CHOICES`].
+pub const PLACEMENT_INVALID: &str = "play_window_placement_invalid";
 /// The smallest play resolution side, pixels.
 pub const MIN_RESOLUTION: u32 = 16;
 /// The largest play resolution side, pixels.
@@ -478,6 +504,119 @@ impl PlayWindowGeometry {
     }
 }
 
+/// One monitor's rectangle on the desktop, physical pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorRect {
+    /// Left edge.
+    pub x: i32,
+    /// Top edge.
+    pub y: i32,
+    /// Width.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+}
+
+impl MonitorRect {
+    /// Whether the desktop point `[x, y]` lies on this monitor.
+    #[must_use]
+    pub fn contains(&self, [x, y]: [i32; 2]) -> bool {
+        let (left, top) = (i64::from(self.x), i64::from(self.y));
+        let (x, y) = (i64::from(x), i64::from(y));
+        x >= left && y >= top && x < left + i64::from(self.width) && y < top + i64::from(self.height)
+    }
+}
+
+/// The monitors the window system reports and which of them holds the editor window. Empty
+/// where the window system does not tell a client where its monitors are (Wayland).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MonitorLayout {
+    /// The monitors, in the window system's order (the [`PREF_MONITOR`] index).
+    pub monitors: Vec<MonitorRect>,
+    /// The index of the editor window's monitor, when known.
+    pub editor: Option<usize>,
+}
+
+/// Where a play window of `size` opens under `placement` (a [`PLACEMENT_CHOICES`] value):
+/// `None` lets the window system place it.
+///
+/// - `system`: `None`.
+/// - `remembered`: the `remembered` corner when it lies on a monitor (or the layout is unknown);
+///   centered when it lies on none, so a window closed on an unplugged monitor comes back on a
+///   present one; `None` when the window was never placed.
+/// - `centered`: the middle of monitor `monitor` (an index into `layout.monitors`), else of the
+///   editor's monitor, else of the first; the corner never leaves the monitor's top-left, so a
+///   window larger than the monitor starts at its corner. `None` with no monitors known.
+///
+/// An unknown `placement` is read as `remembered`, the default.
+#[must_use]
+pub fn place(
+    placement: &str,
+    layout: &MonitorLayout,
+    monitor: i64,
+    size: [u32; 2],
+    remembered: Option<[i32; 2]>,
+) -> Option<[i32; 2]> {
+    match placement {
+        PLACEMENT_SYSTEM => None,
+        PLACEMENT_CENTERED => centered(layout, monitor, size),
+        _ => match remembered {
+            Some(corner)
+                if layout.monitors.is_empty() || layout.monitors.iter().any(|m| m.contains(corner)) =>
+            {
+                Some(corner)
+            }
+            Some(_) => centered(layout, monitor, size),
+            None => None,
+        },
+    }
+}
+
+/// The monitor a centered window opens on (see [`place`]): `monitor` when it indexes a monitor,
+/// else the editor's, else the first; `None` with no monitors known.
+#[must_use]
+pub fn placement_monitor(layout: &MonitorLayout, monitor: i64) -> Option<usize> {
+    let count = layout.monitors.len();
+    if count == 0 {
+        return None;
+    }
+    usize::try_from(monitor)
+        .ok()
+        .filter(|index| *index < count)
+        .or(layout.editor.filter(|index| *index < count))
+        .or(Some(0))
+}
+
+fn centered(layout: &MonitorLayout, monitor: i64, [width, height]: [u32; 2]) -> Option<[i32; 2]> {
+    let rect = layout.monitors.get(placement_monitor(layout, monitor)?)?;
+    let offset = |outer: u32, inner: u32| i64::from(outer.saturating_sub(inner) / 2);
+    let x = i64::from(rect.x) + offset(rect.width, width);
+    let y = i64::from(rect.y) + offset(rect.height, height);
+    Some([
+        i32::try_from(x).unwrap_or(rect.x),
+        i32::try_from(y).unwrap_or(rect.y),
+    ])
+}
+
+/// Where the last play window opened and what the window system reported then
+/// (`editor.play_window_placement`'s answer), in the edit world.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayWindowPlacementStatus {
+    /// The monitors at the last open.
+    pub layout: MonitorLayout,
+    /// The placement the last open used.
+    pub placement: Option<String>,
+    /// The monitor the last window was centered on, when it was.
+    pub monitor: Option<usize>,
+    /// The corner the last window was asked to open at (`None`: the window system's choice).
+    pub position: Option<[i32; 2]>,
+    /// Whether the open window was last asked to stay on top.
+    pub on_top: bool,
+    /// Times a play window was asked to stay on top or to stop (each open, and each change of
+    /// the preference while one is open).
+    pub on_top_requests: u64,
+}
+
 /// One event of a window, in the engine's terms (the windowed editor translates winit's).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlayWindowEvent {
@@ -571,6 +710,15 @@ pub trait PlayWindowPlatform {
     fn set_capture(&mut self, captured: bool);
     /// Closes the play window (its surface goes first).
     fn close(&mut self);
+    /// The monitors and the editor window's one ([`place`]); empty where the window system does
+    /// not report them.
+    fn monitors(&self) -> MonitorLayout {
+        MonitorLayout::default()
+    }
+    /// Keeps the open play window above other windows (`true`) or lets it stack normally.
+    fn set_on_top(&mut self, on_top: bool) {
+        let _ = on_top;
+    }
 }
 
 /// How many times the play window did what (`editor.play_state`'s `play_window.counters`).
@@ -663,6 +811,9 @@ pub struct PlayWindow {
     pad_key: Option<String>,
     pad_consumed_keys: Vec<String>,
     last_device: crate::play_device::DeviceSim,
+    /// The open window's always-on-top request and the preference generation it was read at
+    /// (read again only after a preference change).
+    on_top: Option<(u64, bool)>,
 }
 
 impl PlayWindow {
@@ -794,6 +945,7 @@ impl PlayWindow {
                 }
                 self.sync_device(edit, session);
                 self.sync_pad_controls(edit, session);
+                self.sync_on_top(edit, platform);
             }
             _ => {
                 if self.id.is_some() {
@@ -994,12 +1146,24 @@ impl PlayWindow {
     }
 
     fn open(&mut self, edit: &mut World, session: &mut PieSession, platform: &mut dyn PlayWindowPlatform) {
-        let geometry = edit
+        let mut geometry = edit
             .get_resource::<EditorPreferences>()
             .map(PlayWindowGeometry::from_prefs)
             .unwrap_or_default();
+        let placement = self.placement(edit, &mut geometry, &*platform);
         match platform.open(geometry) {
             Ok(id) => {
+                self.on_top = None;
+                if let Some(mut status) = edit.get_resource_mut::<PlayWindowPlacementStatus>() {
+                    *status = PlayWindowPlacementStatus {
+                        on_top: false,
+                        on_top_requests: status.on_top_requests,
+                        ..placement
+                    };
+                } else {
+                    edit.insert_resource(placement);
+                }
+                self.sync_on_top(edit, platform);
                 self.resolution = self.chosen_resolution(edit, session);
                 let [rw, rh] = self.resolution.render_size([geometry.width, geometry.height]);
                 tracing::info!(target: "regia_editor", width = geometry.width, height = geometry.height, render_width = rw, render_height = rh, "play window opened");
@@ -1018,6 +1182,78 @@ impl PlayWindow {
                 self.error = Some(err);
             }
         }
+    }
+
+    /// Resolves where the window opens (the placement preferences over the platform's monitors,
+    /// [`place`]) into `geometry.position`; the placement the status will report.
+    fn placement(
+        &self,
+        edit: &World,
+        geometry: &mut PlayWindowGeometry,
+        platform: &dyn PlayWindowPlatform,
+    ) -> PlayWindowPlacementStatus {
+        let (placement, monitor) = edit
+            .get_resource::<EditorPreferences>()
+            .map(|prefs| (prefs.text(PREF_PLACEMENT), prefs.int(PREF_MONITOR)))
+            .unwrap_or_else(|| (PLACEMENT_REMEMBERED.to_owned(), -1));
+        let layout = if placement == PLACEMENT_SYSTEM {
+            MonitorLayout::default()
+        } else {
+            platform.monitors()
+        };
+        let remembered = geometry.position;
+        geometry.position = place(
+            &placement,
+            &layout,
+            monitor,
+            [geometry.width, geometry.height],
+            remembered,
+        );
+        // The window was centered when asked to be, or when its remembered spot is on no monitor.
+        let was_centered = match placement.as_str() {
+            PLACEMENT_CENTERED => true,
+            PLACEMENT_SYSTEM => false,
+            _ => remembered.is_some() && geometry.position != remembered,
+        };
+        let centered_on = if was_centered {
+            placement_monitor(&layout, monitor)
+        } else {
+            None
+        };
+        PlayWindowPlacementStatus {
+            layout,
+            placement: Some(placement),
+            monitor: centered_on,
+            position: geometry.position,
+            on_top: false,
+            on_top_requests: 0,
+        }
+    }
+
+    /// Asks the open window to stay on top (or stop) when the preference differs from what it was
+    /// last asked; reads the preference again only after a preference change.
+    fn sync_on_top(&mut self, edit: &mut World, platform: &mut dyn PlayWindowPlatform) {
+        if self.id.is_none() {
+            return;
+        }
+        let Some(prefs) = edit.get_resource::<EditorPreferences>() else {
+            return;
+        };
+        let generation = prefs.generation();
+        if self.on_top.is_some_and(|(seen, _)| seen == generation) {
+            return;
+        }
+        let wanted = prefs.bool(PREF_ON_TOP);
+        // A new window stacks normally: ask only for on-top, or for a change.
+        let before = self.on_top.is_some_and(|(_, on)| on);
+        self.on_top = Some((generation, wanted));
+        if before == wanted {
+            return;
+        }
+        platform.set_on_top(wanted);
+        let mut status = edit.get_resource_or_insert_with(PlayWindowPlacementStatus::default);
+        status.on_top = wanted;
+        status.on_top_requests += 1;
     }
 
     /// Gives the session's play world a primary window entity sized like the play window and the
@@ -1075,6 +1311,10 @@ impl PlayWindow {
             platform.set_capture(false);
         }
         platform.close();
+        self.on_top = None;
+        if let Some(mut status) = edit.get_resource_mut::<PlayWindowPlacementStatus>() {
+            status.on_top = false;
+        }
         crate::render::release_instance_renderers(PLAY_WINDOW_VIEW_ID);
         tracing::info!(target: "regia_editor", "play window closed");
         edit.remove_resource::<crate::play_device::DeviceControlQueue>();
@@ -1581,6 +1821,105 @@ mod tests {
         let tiny = PlayWindowGeometry { width: 4, ..unplaced };
         assert!(!tiny.store(&mut prefs));
         assert_eq!(PlayWindowGeometry::from_prefs(&prefs).width, 640);
+    }
+
+    fn two_monitors() -> MonitorLayout {
+        MonitorLayout {
+            monitors: vec![
+                MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                MonitorRect {
+                    x: 1920,
+                    y: -200,
+                    width: 2560,
+                    height: 1440,
+                },
+            ],
+            editor: Some(1),
+        }
+    }
+
+    #[test]
+    fn pie11_centered_uses_the_chosen_monitor_else_the_editors_else_the_first() {
+        let layout = two_monitors();
+        assert_eq!(
+            place(PLACEMENT_CENTERED, &layout, 0, [1280, 720], None),
+            Some([320, 180])
+        );
+        assert_eq!(
+            place(PLACEMENT_CENTERED, &layout, 1, [1280, 720], Some([5, 5])),
+            Some([1920 + 640, -200 + 360]),
+            "centered ignores the remembered spot"
+        );
+        // -1 and a monitor past the last both mean the editor's.
+        for monitor in [-1, 7] {
+            assert_eq!(placement_monitor(&layout, monitor), Some(1), "{monitor}");
+        }
+        let no_editor = MonitorLayout {
+            editor: None,
+            ..two_monitors()
+        };
+        assert_eq!(placement_monitor(&no_editor, -1), Some(0));
+        // A window larger than the monitor starts at its corner.
+        assert_eq!(
+            place(PLACEMENT_CENTERED, &layout, 0, [4000, 3000], None),
+            Some([0, 0])
+        );
+        // No monitors known (Wayland): the window system places it.
+        assert_eq!(
+            place(
+                PLACEMENT_CENTERED,
+                &MonitorLayout::default(),
+                0,
+                [1280, 720],
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pie11_remembered_keeps_an_on_screen_spot_and_recenters_an_off_screen_one() {
+        let layout = two_monitors();
+        assert_eq!(
+            place(PLACEMENT_REMEMBERED, &layout, -1, [800, 600], Some([2000, 100])),
+            Some([2000, 100])
+        );
+        // The monitor it was closed on is gone: centered on the editor's monitor.
+        assert_eq!(
+            place(PLACEMENT_REMEMBERED, &layout, -1, [800, 600], Some([9000, 100])),
+            Some([1920 + 880, -200 + 420])
+        );
+        // Never placed: the window system's spot.
+        assert_eq!(place(PLACEMENT_REMEMBERED, &layout, -1, [800, 600], None), None);
+        // Unknown monitors: the remembered spot as it is.
+        assert_eq!(
+            place(
+                PLACEMENT_REMEMBERED,
+                &MonitorLayout::default(),
+                -1,
+                [800, 600],
+                Some([-5, 30])
+            ),
+            Some([-5, 30])
+        );
+        // System never positions; an unknown value reads as the default.
+        assert_eq!(
+            place(PLACEMENT_SYSTEM, &layout, 0, [800, 600], Some([10, 10])),
+            None
+        );
+        assert_eq!(
+            place("diagonal", &layout, 0, [800, 600], Some([10, 10])),
+            Some([10, 10])
+        );
+        let prefs = EditorPreferences::default();
+        assert_eq!(prefs.text(PREF_PLACEMENT), PLACEMENT_REMEMBERED);
+        assert_eq!(prefs.int(PREF_MONITOR), -1);
+        assert!(!prefs.bool(PREF_ON_TOP));
     }
 
     #[test]

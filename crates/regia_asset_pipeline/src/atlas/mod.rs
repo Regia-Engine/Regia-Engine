@@ -21,10 +21,11 @@
 // SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 //! UV atlas generation for lightmap UVs (UV2): a Rust port of the xatlas chart, parametrization and
-//! packing pipeline (ADR-1483, `book/agents/atlas.md`). Editor and pipeline side only; no runtime
+//! packing pipeline (ADR-1483, `book/agents/atlas.md`), with a second backend for the first two
+//! stages ([`AtlasBackend::Foil`], ADR-16899). Editor and pipeline side only; no runtime
 //! crate may depend on it.
 //!
-//! [`generate`] runs three stages on one triangle mesh:
+//! [`generate`] runs three stages on one triangle mesh, here with the default backend:
 //!
 //! 1. **Charts** (`segment`). Faces are welded by position into an edge-adjacent surface. Regions
 //!    of connected coplanar faces whose every outer edge bends by 90° or more become planar charts
@@ -43,11 +44,18 @@
 //!    `resolution` texels where it does not touch any placed chart (optional 90° turns). With
 //!    `texels_per_unit == 0` the largest density that fits is searched.
 //!
+//! The `foil` backend replaces stages 1 and 2: it cuts along creases and along edges that little can
+//! see, and flattens with a solver that keeps lengths and angles alike. The checks on the input, the
+//! packing and the output are the same code for both.
+//!
 //! The result is deterministic: no stage depends on thread timing or hash order, and the parallel
 //! parts (parametrization, rasterization) compute each chart with the same sequential code whatever
 //! [`AtlasOptions::threads`] is. Output vertices are split at chart seams; [`AtlasVertex::xref`]
 //! names the source vertex.
 
+#[cfg(test)]
+mod backend_tests;
+mod foil;
 mod mesh;
 mod pack;
 mod param;
@@ -55,6 +63,7 @@ mod segment;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Largest accepted [`AtlasOptions::resolution`].
@@ -92,9 +101,56 @@ impl<'a> AtlasMesh<'a> {
     }
 }
 
-/// Chart, parametrization and packing settings. The chart weights and defaults are xatlas's.
+/// Which charting and flattening an atlas is made with. Checks, packing and output are shared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AtlasBackend {
+    /// Greedy charts by a weighted cost, projected or mapped with least squares conformal maps.
+    #[default]
+    Xatlas,
+    /// Charts cut along creases and hidden edges, flattened with low symmetric Dirichlet energy.
+    Foil,
+}
+
+impl AtlasBackend {
+    /// Every backend, the default one first.
+    pub const ALL: [Self; 2] = [Self::Xatlas, Self::Foil];
+
+    /// Lowercase protocol name (`xatlas`, `foil`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Xatlas => "xatlas",
+            Self::Foil => "foil",
+        }
+    }
+}
+
+impl std::fmt::Display for AtlasBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for AtlasBackend {
+    type Err = AtlasError;
+
+    fn from_str(name: &str) -> Result<Self, AtlasError> {
+        Self::ALL
+            .into_iter()
+            .find(|backend| backend.name() == name)
+            .ok_or_else(|| AtlasError::BackendUnknown {
+                name: name.to_owned(),
+            })
+    }
+}
+
+/// Chart, parametrization and packing settings. The chart weights and defaults are xatlas's; the
+/// weights, `max_iterations`, `max_chart_area` and `max_boundary_length` do nothing with
+/// [`AtlasBackend::Foil`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AtlasOptions {
+    /// Charting and flattening to use.
+    pub backend: AtlasBackend,
     /// Weight of the angle between a face and its chart's average normal.
     pub normal_deviation_weight: f32,
     /// Weight of the chart's roundness (boundary length² over area) getting worse.
@@ -140,6 +196,7 @@ pub struct AtlasOptions {
 impl Default for AtlasOptions {
     fn default() -> Self {
         Self {
+            backend: AtlasBackend::default(),
             normal_deviation_weight: 2.0,
             roundness_weight: 0.01,
             straightness_weight: 6.0,
@@ -169,7 +226,8 @@ pub enum ChartKind {
     Planar,
     /// Projected onto the chart's average plane (little stretch, no fold).
     Ortho,
-    /// Least squares conformal map.
+    /// Solved map with a free outline: least squares conformal with [`AtlasBackend::Xatlas`],
+    /// lowest symmetric Dirichlet energy with [`AtlasBackend::Foil`].
     Lscm,
     /// A piece of a chart that neither projection nor LSCM could flatten without a fold.
     Piecewise,
@@ -295,6 +353,12 @@ pub enum AtlasError {
         /// What is wrong with it.
         reason: String,
     },
+    /// No [`AtlasBackend`] has this name.
+    #[error("unknown atlas backend {name:?}; use xatlas or foil")]
+    BackendUnknown {
+        /// The name given.
+        name: String,
+    },
     /// Every face is degenerate (or there are none).
     #[error("the mesh has no non-degenerate triangle")]
     NoTriangles,
@@ -308,7 +372,8 @@ pub enum AtlasError {
 
 impl AtlasError {
     /// Protocol code: `atlas_index_count`, `atlas_index_out_of_range`, `atlas_non_finite`,
-    /// `atlas_attribute_length`, `atlas_invalid_option`, `atlas_no_triangles`, `atlas_does_not_fit`.
+    /// `atlas_attribute_length`, `atlas_invalid_option`, `atlas_backend_unknown`, `atlas_no_triangles`,
+    /// `atlas_does_not_fit`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -317,6 +382,7 @@ impl AtlasError {
             Self::NonFinitePosition { .. } => "atlas_non_finite",
             Self::AttributeLength { .. } => "atlas_attribute_length",
             Self::InvalidOption { .. } => "atlas_invalid_option",
+            Self::BackendUnknown { .. } => "atlas_backend_unknown",
             Self::NoTriangles => "atlas_no_triangles",
             Self::DoesNotFit { .. } => "atlas_does_not_fit",
         }
@@ -537,8 +603,13 @@ pub fn flatten<'a>(mesh: &AtlasMesh<'a>, options: &AtlasOptions) -> Result<Flatt
     let threads = worker_count(options.threads);
     let mut warnings = Vec::new();
     let prepared = mesh::Prepared::new(mesh, &mut warnings)?;
-    let charts = segment::compute_charts(&prepared, options);
-    let flat = param::parameterize_all(&prepared, &charts, threads);
+    let flat = match options.backend {
+        AtlasBackend::Xatlas => {
+            let charts = segment::compute_charts(&prepared, options);
+            param::parameterize_all(&prepared, &charts, threads)
+        }
+        AtlasBackend::Foil => foil::flatten(&prepared, threads),
+    };
     Ok(FlattenedMesh {
         mesh: *mesh,
         options: *options,
@@ -565,22 +636,33 @@ fn build_result(
     // Output vertex of a source vertex in the current chart (reset per chart via `touched`).
     let mut local_out = vec![u32::MAX; mesh.positions.len()];
     let mut touched = Vec::new();
+    // Chart-local vertex of each output vertex, and the further output vertices of source vertices
+    // on a slit, where one chart maps the same vertex to several places.
+    let mut out_local = Vec::new();
+    let mut slit_out = BTreeMap::new();
     for (c, chart) in flat.iter().enumerate() {
         let placed = &packed.charts[c];
         for &v in &touched {
             local_out[v as usize] = u32::MAX;
         }
         touched.clear();
+        slit_out.clear();
         let mut faces = Vec::with_capacity(chart.faces.len());
         for (local_face, &face) in chart.faces.iter().enumerate() {
             let source_face = prepared.face_source[face as usize] as usize;
             faces.push(source_face as u32);
             for corner in 0..3 {
                 let source_vertex = prepared.faces[face as usize][corner];
-                let mut out = local_out[source_vertex as usize];
+                let local = chart.local_faces[local_face][corner];
+                let first = local_out[source_vertex as usize];
+                let on_slit = first != u32::MAX && out_local[first as usize] != local;
+                let mut out = if on_slit {
+                    slit_out.get(&(source_vertex, local)).copied().unwrap_or(u32::MAX)
+                } else {
+                    first
+                };
                 if out == u32::MAX {
-                    let local = chart.local_faces[local_face][corner] as usize;
-                    let uv = placed.uvs[local];
+                    let uv = placed.uvs[local as usize];
                     out = vertices.len() as u32;
                     vertices.push(AtlasVertex {
                         uv: [
@@ -590,8 +672,13 @@ fn build_result(
                         xref: source_vertex,
                         chart: Some(c as u32),
                     });
-                    local_out[source_vertex as usize] = out;
-                    touched.push(source_vertex);
+                    out_local.push(local);
+                    if on_slit {
+                        slit_out.insert((source_vertex, local), out);
+                    } else {
+                        local_out[source_vertex as usize] = out;
+                        touched.push(source_vertex);
+                    }
                 }
                 indices[source_face * 3 + corner] = out;
             }

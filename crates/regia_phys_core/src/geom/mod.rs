@@ -55,6 +55,7 @@ pub mod hull;
 pub mod mesh;
 pub mod model;
 pub mod params;
+pub mod planar;
 pub mod poly2;
 pub mod shape;
 pub mod terrain;
@@ -68,5 +69,11 @@ pub use model::{
     collision_model_migration_sources, collision_model_schema_fingerprint, fnv1a,
 };
 pub use params::{HullParams, MAX_VERTEX_BUDGET};
+pub use planar::{
+    DEFAULT_PLANAR_SLAB, MAX_PLANAR_COORD, MAX_PLANAR_POLYGON_VERTICES, PLANAR_DECOMPOSE_QUANTUM,
+    PlanarChain, PlanarDef, PlanarPolygonError, build_planar_outline_mesh, build_planar_prism,
+    decompose_planar_polygon, decompose_planar_polygon_2d, decompose_planar_polygon_with_limit,
+    planar_capsule_mass, planar_circle_mass, planar_polygon_area, planar_polygon_mass, planar_shape_mass,
+};
 pub use shape::{CollisionModelShapeError, MassData, Shape, ShapeKind};
 pub use terrain::TerrainHeight;

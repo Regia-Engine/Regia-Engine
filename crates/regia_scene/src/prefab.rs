@@ -24,7 +24,7 @@ use regia_ecs::serialize::ReflectCodec;
 use crate::components::EntityGuid;
 use crate::format::{PrefabInstanceData, SceneFile};
 use crate::level::{LevelId, LevelMember, Persistent};
-use crate::spawn::{SceneSpawnError, SpawnOptions};
+use crate::spawn::{SceneSpawnError, SpawnOptions, UnknownTypePolicyOption, UnregisteredComponents};
 use crate::transform::Transform;
 
 /// Safety limit for prefab nesting; a chain this deep is a cycle.
@@ -605,11 +605,12 @@ pub fn instantiate_prefab(
     depth: u32,
 ) -> Result<Instantiation, SceneSpawnError> {
     let mut budget = MAX_INSTANTIATION_WORK;
+    let options = opts.in_world(world);
     instantiate_prefab_all(
         world,
         instance,
         root,
-        opts,
+        &options,
         depth,
         RecordOwner::Scene,
         &mut budget,
@@ -798,6 +799,7 @@ fn instantiate_prefab_body(
         // Components (registry guard scoped; recursion below must not hold it).
         {
             let registry = registry_handle.read();
+            let mut kept = UnregisteredComponents::default();
             for (type_path, value) in &entity_template.components {
                 match value {
                     BakedValue::Reflected(value) => {
@@ -812,32 +814,21 @@ fn instantiate_prefab_body(
                     }
                     BakedValue::Raw(raw, note) => {
                         // Retry: the type may have been registered since baking.
-                        let parsed = regia_core::brand::lookup_type_path(type_path.as_str(), |p| {
-                            registry.get_with_type_path(p)
-                        })
-                        .map(|registration| {
-                            ReflectCodec::new(&registry).from_ron_typed(raw.as_str(), registration)
-                        });
-                        match parsed {
-                            Some(Ok(value)) => insert_reflected(
-                                world,
-                                entity_id,
-                                type_path,
-                                value.as_ref(),
-                                &registry,
-                                &mut result.warnings,
-                            ),
-                            Some(Err(err)) => result.warnings.push(format!(
+                        if let Err(err) = apply_override(world, entity_id, type_path, "", raw, &registry) {
+                            if opts.unknown_types == UnknownTypePolicyOption::Preserve {
+                                // Unpacking the instance turns template members into ordinary level entities.
+                                kept.0.insert(type_path.clone(), raw.clone());
+                            }
+                            result.warnings.push(format!(
                                 "prefab {asset}: component {type_path} on {} failed to load: {err} (bake note: {note})",
                                 entity_template.local_id
-                            )),
-                            None => result.warnings.push(format!(
-                                "prefab {asset}: component {type_path} on {} is still unregistered (bake note: {note})",
-                                entity_template.local_id
-                            )),
+                            ));
                         }
                     }
                 }
+            }
+            if !kept.0.is_empty() {
+                crate::spawn::keep_unreadable(world, entity_id, &registry, kept);
             }
         }
 
@@ -1018,13 +1009,13 @@ fn apply_record_overrides(
             continue;
         }
         for target in targets {
-            if let Err(err) = apply_override(
+            if let Err(err) = apply_instance_value(
                 world,
                 target,
                 &entry.component,
                 &entry.path,
                 entry.value.get_ron(),
-                ctx.registry,
+                ctx,
             ) {
                 ctx.warnings
                     .push(format!("prefab {asset}: override failed: {err}"));
@@ -1310,6 +1301,44 @@ struct OverrideCtx<'a> {
     budget: &'a mut usize,
 }
 
+/// A whole value supersedes the template even when the type cannot be decoded until
+/// the next open. A field patch alone is never a complete replacement.
+fn apply_instance_value(
+    world: &mut World,
+    target: Entity,
+    component: &str,
+    path: &str,
+    text: &str,
+    ctx: &OverrideCtx<'_>,
+) -> Result<(), String> {
+    let result = apply_override(world, target, component, path, text, ctx.registry);
+    if ctx.opts.unknown_types == UnknownTypePolicyOption::Preserve
+        && normalize_path(path).is_empty()
+        && let Ok(mut entity) = world.get_entity_mut(target)
+    {
+        if result.is_err() {
+            // A live template value would mask the replacement after unpacking.
+            if let Some(data) =
+                regia_core::brand::lookup_type_path(component, |p| ctx.registry.get_with_type_path(p))
+                    .and_then(|registration| registration.data::<ReflectComponent>())
+            {
+                data.remove(&mut entity);
+            }
+            if !entity.contains::<UnregisteredComponents>() {
+                entity.insert(UnregisteredComponents::default());
+            }
+        }
+        if let Some(mut raw) = entity.get_mut::<UnregisteredComponents>() {
+            if result.is_err() {
+                raw.0.insert(component.to_owned(), text.to_owned());
+            } else {
+                raw.0.remove(component);
+            }
+        }
+    }
+    result
+}
+
 /// Applies `added_components`, `removed_components` and `added_children` of an instance record.
 /// Returns the added children's entities by their record guid.
 fn apply_structural_edits(
@@ -1328,14 +1357,9 @@ fn apply_structural_edits(
             continue;
         }
         for target in targets {
-            if let Err(err) = apply_override(
-                world,
-                target,
-                &add.component,
-                "",
-                add.value.get_ron(),
-                ctx.registry,
-            ) {
+            if let Err(err) =
+                apply_instance_value(world, target, &add.component, "", add.value.get_ron(), ctx)
+            {
                 ctx.warnings.push(format!("added component failed: {err}"));
             }
         }
@@ -1352,16 +1376,20 @@ fn apply_structural_edits(
             ctx.registry.get_with_type_path(p)
         })
         .and_then(|registration| registration.data::<ReflectComponent>());
-        let Some(reflect_component) = reflect_component else {
+        if reflect_component.is_none() {
             ctx.warnings.push(format!(
                 "removed component: type {} is not registered or has no ReflectComponent",
                 remove.component
             ));
-            continue;
-        };
+        }
         for target in targets {
             if let Ok(mut entity) = world.get_entity_mut(target) {
-                reflect_component.remove(&mut entity);
+                if let Some(mut raw) = entity.get_mut::<UnregisteredComponents>() {
+                    raw.0.remove(&remove.component);
+                }
+                if let Some(data) = reflect_component {
+                    data.remove(&mut entity);
+                }
             }
         }
     }
@@ -1485,38 +1513,17 @@ fn spawn_added_child(
         builder.insert(Persistent);
     }
     let entity_id = builder.id();
-    let mut entity_mut = world.get_entity_mut(entity_id).expect("spawned above"); // invariant: spawned above
-    for (type_path, raw) in &record.components {
-        let Some(registration) =
-            regia_core::brand::lookup_type_path(type_path.as_str(), |p| ctx.registry.get_with_type_path(p))
-        else {
-            ctx.warnings
-                .push(format!("added child: type {type_path} not registered"));
-            continue;
-        };
-        let Some(reflect_component) = registration.data::<ReflectComponent>() else {
-            ctx.warnings
-                .push(format!("added child: type {type_path} has no ReflectComponent"));
-            continue;
-        };
-        let decoded = ReflectCodec::new(ctx.registry)
-            .from_ron_typed(raw.get_ron(), registration)
-            .map_err(|err| err.to_string())
-            .and_then(|value| {
-                crate::spawn::check_format_version(registration, value.as_partial_reflect())?;
-                Ok(value)
-            });
-        // A component that fails to decode (or was written by a newer build) is skipped with a
-        // warning, exactly like a top-level entity's component: one bad component must not abort
-        // the whole spawn. The hard failure stays for a spent work budget (above and for nested
-        // prefabs below).
-        match decoded {
-            Ok(value) => reflect_component.insert(&mut entity_mut, &*value, ctx.registry),
-            Err(err) => ctx.warnings.push(format!(
-                "added child {}: component {type_path} failed to load: {err}; skipped",
-                record.guid
-            )),
-        }
+    for problem in crate::spawn::spawn_components(
+        world,
+        entity_id,
+        &record.components,
+        ctx.registry,
+        ctx.opts.unknown_types,
+    ) {
+        ctx.warnings.push(format!(
+            "added child {}: component failed to load: {problem}",
+            record.guid
+        ));
     }
 
     if let Some(instance) = &record.prefab_instance {
@@ -1858,6 +1865,31 @@ mod tests {
 )
 "#
         )
+    }
+
+    #[test]
+    fn pending_prefab_members_keep_unknown_values_for_unpacking() {
+        let (mut world, local, ..) = registry_with();
+        world.insert_resource(UnknownTypePolicyOption::Preserve);
+        let asset = Guid::new_random();
+        let root = world
+            .spawn_prefab(asset, None, &SpawnOptions::default(), Guid::new_random())
+            .expect("pending");
+        assert!(world.get::<PendingPrefab>(root).is_some());
+        let file = SceneFile::from_ron_str(&format!(
+            r#"(format_version: 1, entities: [(guid: "{local}", components: {{ "game::Lens": (size: 3) }})])"#
+        ))
+        .expect("parse");
+        let registry = world.resource::<AppTypeRegistry>().clone();
+        let template = PrefabTemplate::from_scene_file(asset, &file, &registry.read()).expect("bake");
+        world.resource_mut::<PrefabLibrary>().insert(template);
+        resolve_pending_prefabs(&mut world);
+        assert!(world.get::<PrefabInstance>(root).is_some());
+        let member = world.get::<Children>(root).expect("template root")[0];
+        assert_eq!(
+            world.get::<UnregisteredComponents>(member).expect("raw").0["game::Lens"],
+            "(size: 3)"
+        );
     }
 
     #[test]

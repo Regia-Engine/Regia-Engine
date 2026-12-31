@@ -12,6 +12,19 @@ use std::collections::VecDeque;
 /// Frames without a packet (and without `end_of_talk`) before a speaker times out (1 s).
 pub const SPEAKER_TIMEOUT_FRAMES: u64 = 50;
 
+/// Minimum voice frames between parked-speaker energy samples (100 ms).
+/// Crowded sessions can lengthen this interval to keep the per-frame probe budget available.
+pub const PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES: u64 = 5;
+
+/// Extracts the newest single-frame payload slice from `packet` (handling `MULTI` packets).
+pub(crate) fn packet_energy_payload<'a>(packet: &VoicePacket<'a>) -> Option<&'a [u8]> {
+    if packet.flags.contains(VoiceFlags::MULTI) {
+        parse_multi(packet.payload).ok().map(|frames| frames.second)
+    } else {
+        Some(packet.payload)
+    }
+}
+
 /// Frames between two time-scaling steps, so a correction stays inaudible.
 const SCALE_SPACING_FRAMES: u32 = 4;
 
@@ -100,6 +113,8 @@ pub struct VoiceSpeaker {
     codec_failed: bool,
     /// Outside the audible set: packets are not buffered or decoded ([`Self::park`]).
     parked: bool,
+    /// Voice frame on which this speaker's energy was last sampled while parked.
+    last_parked_sample_frame: Option<u64>,
 }
 
 impl VoiceSpeaker {
@@ -143,6 +158,7 @@ impl VoiceSpeaker {
             concealing: false,
             codec_failed: false,
             parked: false,
+            last_parked_sample_frame: None,
         }
     }
 
@@ -202,6 +218,7 @@ impl VoiceSpeaker {
         self.fifo.clear();
         self.concealing = false;
         self.parked = false;
+        self.last_parked_sample_frame = None;
     }
 
     /// Takes the speaker out of the mix (spec 59 § 2.4: it lost the audible-set ranking): drops
@@ -230,18 +247,71 @@ impl VoiceSpeaker {
         self.parked
     }
 
-    /// A packet from a parked speaker: nothing is buffered or decoded; it only keeps the speaker
-    /// `buffering` (an `end_of_talk` makes it `silent`) so the next ranking sees it talking.
-    pub fn note_parked_packet(&mut self, packet: &VoicePacket<'_>, now_frame: u64) {
+    /// Whether a parked speaker is due for an energy sample on `now_frame`.
+    #[must_use]
+    pub(crate) fn needs_parked_energy_sample(&self, now_frame: u64, interval_frames: u64) -> bool {
+        if self.muted {
+            return false;
+        }
+        self.last_parked_sample_frame
+            .is_none_or(|last| now_frame.saturating_sub(last) >= interval_frames)
+    }
+
+    /// Records a sampled energy level (dBFS) for a parked speaker on `now_frame`.
+    pub(crate) fn record_parked_energy(&mut self, level_db: f32, now_frame: u64) {
+        self.level_db = if level_db.is_finite() {
+            level_db.clamp(-120.0, 0.0)
+        } else {
+            -120.0
+        };
+        self.last_parked_sample_frame = Some(now_frame);
+    }
+
+    /// Updates parked liveness state without buffering in the jitter buffer or running a stream
+    /// decoder; applies `sampled_db` when energy was sampled on `now_frame`.
+    pub(crate) fn note_parked_packet_with_energy(
+        &mut self,
+        packet: &VoicePacket<'_>,
+        now_frame: u64,
+        sampled_db: Option<f32>,
+    ) {
         if self.muted {
             return;
         }
         self.last_packet_frame = now_frame;
-        self.state = if packet.flags.contains(VoiceFlags::END_OF_TALK) {
-            SpeakerState::Silent
+        if packet.flags.contains(VoiceFlags::END_OF_TALK) {
+            self.state = SpeakerState::Silent;
+            self.level_db = -120.0;
+            self.last_parked_sample_frame = None;
+            return;
+        }
+        self.state = SpeakerState::Buffering;
+        if let Some(db) = sampled_db {
+            self.record_parked_energy(db, now_frame);
+        }
+    }
+
+    /// A packet from a parked speaker: nothing is buffered in the jitter buffer or decoded into a
+    /// stream decoder; it keeps the speaker `buffering` (an `end_of_talk` makes it `silent` and
+    /// clears its level) and samples PCM energy on the bounded cadence so a louder parked speaker
+    /// can displace a quieter heard speaker at equal priority.
+    pub fn note_parked_packet(&mut self, packet: &VoicePacket<'_>, now_frame: u64) {
+        if self.muted {
+            return;
+        }
+        if packet.flags.contains(VoiceFlags::END_OF_TALK) {
+            self.note_parked_packet_with_energy(packet, now_frame, None);
+            return;
+        }
+        let sampled = if packet.codec == VoiceCodecId::Pcm
+            && self.needs_parked_energy_sample(now_frame, PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES)
+        {
+            packet_energy_payload(packet)
+                .and_then(|frame| super::codec::pcm_payload_rms_db(frame, packet.quality, self.gain))
         } else {
-            SpeakerState::Buffering
+            None
         };
+        self.note_parked_packet_with_energy(packet, now_frame, sampled);
     }
 
     /// Times the speaker out when no packet came for [`SPEAKER_TIMEOUT_FRAMES`]; returns whether
@@ -263,6 +333,7 @@ impl VoiceSpeaker {
         }
         // Let back into the mix: everything from here on is buffered and decoded afresh.
         self.parked = false;
+        self.last_parked_sample_frame = None;
         if packet.flags.contains(VoiceFlags::RESET) {
             self.reset();
         }
@@ -351,7 +422,11 @@ impl VoiceSpeaker {
                 0.0
             };
         }
-        self.level_db = frame_rms_db(out);
+        // While prefilling the jitter buffer after promotion, `out` is silence; preserve the
+        // sampled energy level until real decoded audio starts playing (or the speaker goes silent).
+        if self.state != SpeakerState::Buffering || !self.was_silent {
+            self.level_db = frame_rms_db(out);
+        }
     }
 
     /// Renders one frame into [`Self::rendered`] and reports a speaking-state edge.

@@ -268,3 +268,24 @@ fn ordered_codeword_lengths_stop_at_32() {
     let (result, _) = open_measured(&ident, &comment, &setup.bytes);
     assert_eq!(result, Err("container_invalid".to_string()));
 }
+
+/// The identification header's rate has the limit of the container's own (768 kHz): it sizes silence and the PCM ring.
+#[test]
+fn a_rate_above_the_track_limit_is_refused() {
+    let _guard = measuring();
+    let track = vorbis_track();
+    let [ident, comment, setup] = split_headers(&track.codec_private);
+    let with_rate = |rate: u32| {
+        let mut ident = ident.clone();
+        ident[12..16].copy_from_slice(&rate.to_le_bytes());
+        ident
+    };
+    for rate in [768_001, u32::MAX] {
+        let (result, _) = open_measured(&with_rate(rate), &comment, &setup);
+        assert_eq!(result, Err("container_invalid".to_string()), "{rate} Hz");
+    }
+    for rate in [8_000, 48_000, 768_000] {
+        let (result, _) = open_measured(&with_rate(rate), &comment, &setup);
+        assert_eq!(result, Ok(()), "{rate} Hz");
+    }
+}

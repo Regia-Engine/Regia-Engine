@@ -10,6 +10,8 @@
 //! - On covers the ground near the camera, casts shadows where the tier allows, and a density
 //!   edit (a burnt patch) clears the grass it covers.
 //! - The cheap tiers walk fewer candidates than the full ones.
+//! - A set loaded at runtime draws the bytes a layer made with that set draws, whatever its class
+//!   count; one the bake refuses leaves the frame as it was.
 //!
 //! `REGIA_WRITE_EVIDENCE=<dir>` writes the frames as PNGs under `<dir>/grass_field/`.
 
@@ -18,8 +20,8 @@ use regia_render::{
     RenderProfile, RenderProfilePreset, SharedPassDraw,
 };
 use regia_terrain::{
-    CdlodConfig, GrassLayer, GrassMask, GrassMaskInputs, GrassQuality, GrassRequest, GrassSet,
-    TerrainGrassHandle, TerrainLayers, TerrainMap, TerrainSharedDraw,
+    CdlodConfig, GrassClass, GrassLayer, GrassLayerRule, GrassMask, GrassMaskInputs, GrassQuality,
+    GrassRequest, GrassSet, GrassSetLoad, TerrainGrassHandle, TerrainLayers, TerrainMap, TerrainSharedDraw,
 };
 
 const W: u32 = 320;
@@ -98,13 +100,16 @@ struct Rig {
 
 impl Rig {
     fn new(device: RenderDevice, bind: Bind) -> Self {
+        Self::with_set(device, bind, GrassSet::winter())
+    }
+
+    fn with_set(device: RenderDevice, bind: Bind, set: GrassSet) -> Self {
         let map = map();
         let layers = layers();
         let mut draw = TerrainSharedDraw::new(&device, map.clone(), &layers, CdlodConfig::default(), 4)
             .expect("terrain");
         let mut handle = None;
         if let Bind::Layer(quality, enabled) = bind {
-            let set = GrassSet::winter();
             let mask = GrassMask::build(
                 &set,
                 &GrassMaskInputs {
@@ -150,6 +155,16 @@ impl Rig {
     }
 
     fn frame(&mut self) -> Vec<u8> {
+        self.render(false)
+    }
+
+    /// The frame without the effects that carry history from earlier frames (screen AO, GI,
+    /// reflections): equal inputs make equal bytes whatever was drawn before.
+    fn still(&mut self) -> Vec<u8> {
+        self.render(true)
+    }
+
+    fn render(&mut self, still: bool) -> Vec<u8> {
         let (eye, target) = self.camera();
         let lab = LabScene {
             width: W,
@@ -178,10 +193,13 @@ impl Rig {
         quality.render_scale_permille = 1000;
         let mut scene = lab.as_frame_scene_with_quality(quality);
         scene.post = Some(&self.post);
-        self.renderer
-            .render_offscreen(&self.device, &scene)
-            .unwrap_or_else(|err| panic!("frame: {err}"))
-            .pixels
+        let frame = if still {
+            self.renderer
+                .render_camera_window(&self.device, &scene, [0, 0, W, H])
+        } else {
+            self.renderer.render_offscreen(&self.device, &scene)
+        };
+        frame.unwrap_or_else(|err| panic!("frame: {err}")).pixels
     }
 }
 
@@ -402,4 +420,110 @@ fn the_profile_picks_the_tier_when_the_request_does_not() {
     assert!(report.quality_auto);
     // Desktop High's terrain budget implies the High tier.
     assert_eq!(report.quality, "high", "{report:?}");
+}
+
+/// Two classes that look nothing like [`GrassSet::winter`]'s one.
+fn reeds_and_moss() -> GrassSet {
+    let mut reed = GrassClass::summer();
+    reed.name = "reed".into();
+    reed.density = 6.0;
+    reed.blade_height = [0.7, 1.1];
+    reed.base_color = [0.30, 0.05, 0.02];
+    reed.tip_color = [0.75, 0.20, 0.05];
+    let mut moss = GrassClass::summer();
+    moss.name = "moss".into();
+    moss.density = 18.0;
+    moss.blade_height = [0.06, 0.12];
+    GrassSet {
+        seed: 11,
+        classes: vec![reed, moss],
+        ..GrassSet::winter()
+    }
+}
+
+#[test]
+fn a_loaded_set_draws_what_a_layer_made_with_it_draws() {
+    let _serial = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bind = Bind::Layer(Some(GrassQuality::High), true);
+    let mut fresh = Rig::with_set(device(), bind, reeds_and_moss());
+    let _ = fresh.still();
+    let want = fresh.still();
+    drop(fresh);
+
+    let mut rig = Rig::new(device(), bind);
+    let handle = rig.handle.clone().expect("grass bound");
+    let _ = rig.still();
+    let before = rig.still();
+    assert_eq!(handle.report().classes, ["dead_grass"]);
+    assert_eq!(handle.terrain_layers(), Some(1));
+    write_evidence("load_set_before.png", &before);
+
+    let mask = (handle.report().mask_side, handle.report().mask_generation);
+    handle.load_set(GrassSetLoad {
+        set: reeds_and_moss(),
+        ..GrassSetLoad::default()
+    });
+    let first = rig.still();
+    let report = handle.report();
+    assert_eq!(report.classes, ["reed", "moss"], "in effect on the next frame");
+    assert_eq!(report.mask_side, mask.0, "the drawn mask's resolution is kept");
+    assert!(
+        report.mask_generation > mask.1,
+        "the caches keyed on the mask see the change"
+    );
+    assert_eq!(handle.set().as_deref(), Some(&reeds_and_moss()));
+    let second = rig.still();
+    write_evidence("load_set_after.png", &second);
+    assert!(
+        changed_fraction(&before, &first, H / 2..H) > 0.05,
+        "the loaded classes are visible"
+    );
+    assert_eq!(
+        fnv(&second),
+        fnv(&want),
+        "as if the layer had been made with the set"
+    );
+
+    // Back to one class: the mask texture shrinks again.
+    handle.load_set(GrassSetLoad {
+        set: GrassSet::winter(),
+        ..GrassSetLoad::default()
+    });
+    let _ = rig.still();
+    assert_eq!(fnv(&rig.still()), fnv(&before));
+    assert_eq!((handle.sets_loaded(), handle.sets_refused()), (2, 0));
+}
+
+#[test]
+fn a_set_the_bake_refuses_leaves_the_field_as_it_was() {
+    let _serial = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut rig = Rig::new(device(), Bind::Layer(Some(GrassQuality::High), true));
+    let handle = rig.handle.clone().expect("grass bound");
+    let _ = rig.still();
+    let before = rig.still();
+    let generation = handle.report().mask_generation;
+
+    // The rig's terrain has one material layer.
+    let mut set = reeds_and_moss();
+    set.classes[0].layers = vec![GrassLayerRule {
+        layer: 5,
+        density: 1.0,
+        green: 0.0,
+        height: 1.0,
+    }];
+    handle.load_set(GrassSetLoad {
+        set,
+        ..GrassSetLoad::default()
+    });
+    assert_eq!(fnv(&rig.still()), fnv(&before));
+    let report = handle.report();
+    assert_eq!(report.classes, ["dead_grass"]);
+    assert_eq!(report.mask_generation, generation);
+    assert_eq!((handle.sets_loaded(), handle.sets_refused()), (0, 1));
+    let error = handle.set_error().expect("the reason is kept");
+    assert!(error.contains("layer 5 exceeds the 1-layer stack"), "{error}");
 }

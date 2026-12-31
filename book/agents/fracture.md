@@ -241,6 +241,7 @@ Errors are `F0002` with a stable `data.reason`:
 | `fracture_tangents` | The tangent generator refused a chunk. |
 | `fracture_format` | A `.fracture.ron` is malformed (library only). |
 | `fracture_unsupported_version` | A `.fracture.ron` has another `format_version` (library only). |
+| `fracture_deform_unsupported` | The source mesh carries a `_DEFORM` weight channel ([Marking rigid zones for dents](../user-guide/marking-rigid-zones-for-dents.md)); chunks add cut faces with no source vertex, so the channel cannot follow them. Remove the attribute from the destructible mesh (cook). |
 
 A parameter of the wrong type is plain `F0002` without a reason.
 

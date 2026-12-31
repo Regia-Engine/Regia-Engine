@@ -1,0 +1,2 @@
+# cargo fmt --all reaches path dependencies. This tree stays in the form it was vendored.
+disable_all_formatting = true

@@ -270,6 +270,10 @@ fn seg_dist_xz(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> (f32, f32) {
     (dist_xz(p, q), t)
 }
 
+/// Most segments one passage is sampled to: the sample limit of a whole baked map
+/// ([`crate::compat::pack::MAX_TUNNEL_SAMPLES`]). A longer line is sampled wider than its step.
+const MAX_CENTRELINE_SEGMENTS: usize = crate::compat::pack::MAX_TUNNEL_SAMPLES;
+
 /// Dense polyline of the spline, then resampled to equal arc lengths.
 fn centreline(points: &[[f32; 3]], step: f32) -> Vec<Sample> {
     let n = points.len();
@@ -314,7 +318,7 @@ fn centreline(points: &[[f32; 3]], step: f32) -> Vec<Sample> {
         cum[i] = cum[i - 1] + dist3(dense[i - 1], dense[i]);
     }
     let total = cum[dense.len() - 1];
-    let segs = ((total / step).ceil() as usize).max(1);
+    let segs = ((total / step).ceil() as usize).clamp(1, MAX_CENTRELINE_SEGMENTS);
     let mut pts: Vec<([f32; 3], f32)> = Vec::with_capacity(segs + 1);
     let mut j = 0usize;
     for k in 0..=segs {

@@ -948,7 +948,7 @@ pub fn ensure_snap_steps(world: &mut World) {
     let Some(root) = root else {
         return;
     };
-    let Ok(text) = std::fs::read_to_string(root.join(SNAP_STEPS_FILE)) else {
+    let Ok(text) = regia_agent::confined_fs::read_to_string(root.join(SNAP_STEPS_FILE)) else {
         return;
     };
     let (distance, angle_deg, scale) = match parse_snap_steps(&text) {
@@ -1111,12 +1111,13 @@ pub fn set_grid_power_of_two(
 
 /// Writes `text` to `path` through a temporary file and a rename, creating the directory.
 fn write_text_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    crate::atomic_write::guard_direct_write_io(path)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension(format!("ron.tmp{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    regia_agent::confined_fs::write(&tmp, text)?;
+    regia_agent::confined_fs::rename(&tmp, path)
 }
 
 /// The fixed-step rotate (`gizmo.rotate_step`, `gizmo.rotate_step_back`): turns the selection by
@@ -1165,6 +1166,24 @@ impl GizmoEdit {
 }
 
 impl EditorCommand for GizmoEdit {
+    fn changes_nothing(&self) -> bool {
+        self.duplicate.is_none() && self.entries.iter().all(|(_, before, after)| before == after)
+    }
+
+    fn touched(&self) -> Vec<crate::command::CommandTouch> {
+        let mut touched = self
+            .duplicate
+            .as_ref()
+            .map(|duplicate| duplicate.touched())
+            .unwrap_or_default();
+        touched.extend(
+            self.entries
+                .iter()
+                .map(|(bits, ..)| crate::command::CommandTouch::entity(*bits, Some("Transform".into()))),
+        );
+        touched
+    }
+
     fn apply(&mut self, world: &mut World) {
         if let Some(duplicate) = &mut self.duplicate {
             duplicate.apply(world);
@@ -1463,7 +1482,7 @@ fn spawn_clipboard_copy(
         spawned_guids: Vec::new(),
         spawned_entities: Vec::new(),
     };
-    spawn.apply(world);
+    spawn.apply_or_unwind(world);
     let pasted: Vec<Entity> = roots
         .iter()
         .filter_map(|guid| hierarchy_ops::guid_entity(world, *guid))
@@ -1474,9 +1493,7 @@ fn spawn_clipboard_copy(
         // else their copied local transform.
         match hierarchy_ops::plan_reparent(world, &pasted, Some(parent), keep_world) {
             Ok(plan) => {
-                let mut command = plan.command;
-                command.apply(world);
-                commands.push(Box::new(command));
+                crate::command::apply_next(world, &mut commands, Box::new(plan.command));
             }
             Err(err) => {
                 for mut command in commands.into_iter().rev() {
@@ -1539,6 +1556,11 @@ pub fn paste_replacing(world: &mut World, entities: &[Entity]) -> Result<PasteRe
     hierarchy_ops::validate_entities(world, entities)?;
     hierarchy_ops::refuse_parent_cycles(world, entities)?;
     let replaced = hierarchy_ops::top_level(world, entities);
+    // The undo stack's own delete: undo brings each replaced entity back under its parent at
+    // its sibling place.
+    let bits = replaced.iter().map(|e| e.to_bits()).collect();
+    let delete = crate::command::DespawnEntities::prepared(world, bits)
+        .map_err(|err| HierarchyError::Scene(err.reason))?;
     // Where each copy goes, read before anything changes.
     let slots: Vec<(Option<Entity>, Option<Transform>)> = replaced
         .iter()
@@ -1580,14 +1602,7 @@ pub fn paste_replacing(world: &mut World, entities: &[Entity]) -> Result<PasteRe
             }
         }
     }
-    // The undo stack's own delete: undo brings each replaced entity back under its parent at
-    // its sibling place.
-    let mut delete = crate::command::DespawnEntities {
-        entities: replaced.iter().map(|e| e.to_bits()).collect(),
-        snapshot: None,
-    };
-    delete.apply(world);
-    commands.push(Box::new(delete));
+    crate::command::apply_next(world, &mut commands, Box::new(delete));
     push_paste(world, commands, "Paste replacing selection");
     select_exactly(world, &pasted);
     Ok(PasteReplaced { pasted, replaced })
@@ -1681,6 +1696,8 @@ pub const MENU_PATHS: &[&str] = &[
     "Edit/Paste at original position",
     "Edit/Paste as sibling",
     "Edit/Paste replacing selection",
+    "Edit/Copy attributes",
+    "Edit/Paste attributes",
 ];
 
 /// Why [`invoke_menu`] did nothing.
@@ -1696,6 +1713,8 @@ pub enum MenuError {
     NoRecent(String),
     /// The item ran and failed.
     Failed(String),
+    /// The project is read-only, or the item panicked and its edits were rolled back.
+    Refused(crate::command::CommandRefused),
 }
 
 impl MenuError {
@@ -1708,6 +1727,8 @@ impl MenuError {
             Self::ClipboardEmpty => "menu_clipboard_empty",
             Self::NoRecent(_) => "menu_no_recent",
             Self::Failed(_) => "menu_failed",
+            Self::Refused(crate::command::CommandRefused::ReadOnly(_)) => "project_read_only",
+            Self::Refused(crate::command::CommandRefused::Failed(_)) => "command_panicked",
         }
     }
 }
@@ -1720,11 +1741,18 @@ impl std::fmt::Display for MenuError {
             Self::ClipboardEmpty => write!(f, "the clipboard is empty"),
             Self::NoRecent(what) => write!(f, "no recent level {what}"),
             Self::Failed(why) => write!(f, "{why}"),
+            Self::Refused(refused) => write!(f, "{refused}"),
         }
     }
 }
 
 impl std::error::Error for MenuError {}
+
+impl From<crate::command::CommandRefused> for MenuError {
+    fn from(refused: crate::command::CommandRefused) -> Self {
+        Self::Refused(refused)
+    }
+}
 
 fn bits_json(entities: &[Entity]) -> serde_json::Value {
     serde_json::json!(entities.iter().map(|e| e.to_bits()).collect::<Vec<_>>())
@@ -1744,10 +1772,32 @@ fn bits_json(entities: &[Entity]) -> serde_json::Value {
 /// - `Edit/Paste as sibling` pastes under the primary selection's parent ([`paste_as_sibling`]);
 ///   `Edit/Paste replacing selection` replaces each selected entity with a copy
 ///   ([`paste_replacing`]). One undo step each.
+/// - `Edit/Copy attributes` copies the primary selection's components, and `Edit/Paste attributes`
+///   opens the dialog that writes chosen categories of them
+///   ([`paste_attributes`](crate::inspector::paste_attributes)).
 ///
 /// # Errors
 /// [`MenuError`]: an unknown path, a missing selection or clipboard, or a failed item.
 pub fn invoke_menu(world: &mut World, path: &str) -> Result<serde_json::Value, MenuError> {
+    crate::command::pending_text::flush(world);
+    if menu_writes(path) {
+        crate::command::write_check(world).map_err(MenuError::from)?;
+    }
+    crate::command::guarded_write(world, path, |world| run_menu(world, path))
+        .map_err(MenuError::from)
+        .and_then(|done| done)
+}
+
+/// Whether the menu item at `path` changes the project ([`MENU_PATHS`]).
+pub(crate) fn menu_writes(path: &str) -> bool {
+    !(path.starts_with("File/Recent")
+        || matches!(
+            path,
+            "File/Exit" | "Edit/Copy" | "Edit/Select all" | "Edit/Copy attributes" | "Edit/Paste attributes"
+        ))
+}
+
+fn run_menu(world: &mut World, path: &str) -> Result<serde_json::Value, MenuError> {
     use serde_json::json;
     let failed = |e: HierarchyError| MenuError::Failed(e.to_string());
     let selection = selected_entities(world);
@@ -1815,14 +1865,14 @@ pub fn invoke_menu(world: &mut World, path: &str) -> Result<serde_json::Value, M
             Ok(json!({ "exiting": request.will_exit }))
         }
         "Edit/Undo" | "Edit/Redo" => {
-            use crate::command::{HistoryDirection, HistoryOutcome, step_world_with_feedback};
+            use crate::command::{HistoryDirection, HistoryOutcome, step_focused_with_feedback};
             let undo = path == "Edit/Undo";
             let direction = if undo {
                 HistoryDirection::Undo
             } else {
                 HistoryDirection::Redo
             };
-            let outcome = step_world_with_feedback(world, direction);
+            let outcome = step_focused_with_feedback(world, direction);
             let stepped = matches!(outcome, HistoryOutcome::Stepped(_));
             let refused = outcome.refusal();
             Ok(if undo {
@@ -1904,6 +1954,21 @@ pub fn invoke_menu(world: &mut World, path: &str) -> Result<serde_json::Value, M
             })?;
             Ok(json!({ "pasted": bits_json(&done.pasted), "replaced": bits_json(&done.replaced) }))
         }
+        "Edit/Copy attributes" => {
+            let Some(primary) = world.get_resource::<Selection>().and_then(Selection::primary) else {
+                return Err(MenuError::NothingSelected);
+            };
+            crate::inspector::paste_attributes::copy(world, primary)
+                .map_err(|e| MenuError::Failed(e.message))?;
+            Ok(json!({ "copied": primary.to_bits() }))
+        }
+        "Edit/Paste attributes" => {
+            need_selection()?;
+            let categories = crate::inspector::paste_attributes::open_dialog(world)
+                .map_err(|_| MenuError::ClipboardEmpty)?;
+            let categories: Vec<&str> = categories.iter().map(|category| category.id()).collect();
+            Ok(json!({ "open": true, "categories": categories }))
+        }
         other => Err(MenuError::UnknownPath(other.to_string())),
     }
 }
@@ -1939,6 +2004,10 @@ impl SetVisibility {
 }
 
 impl EditorCommand for SetVisibility {
+    fn changes_nothing(&self) -> bool {
+        self.old == Some(self.new)
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::write(world, self.entity, Some(self.new));
     }
@@ -1982,7 +2051,7 @@ pub fn set_visible(world: &mut World, entity: Entity, visible: bool) -> bool {
         old,
         new,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.push(Box::new(command));
     stack.seal();

@@ -15,6 +15,7 @@
 //! with a fixed operation order, so every machine bakes the same bytes.
 
 use regia_app::prelude::*;
+use regia_scene::grass_cover::{GrassCoverClass, GrassCoverDesc, GrassCoverMap};
 
 use super::{GrassClass, GrassError, GrassSet};
 use crate::holes::HolesMask;
@@ -144,8 +145,6 @@ impl GrassMask {
     ///
     /// [`GrassError`] when the set is invalid or names a density map `inputs` lacks.
     pub fn build(set: &GrassSet, inputs: &GrassMaskInputs<'_>) -> Result<Self, GrassError> {
-        let _span = tracing::info_span!("grass_mask_build", classes = set.classes.len()).entered();
-        set.validate(inputs.layers.map(TerrainLayers::count))?;
         let span = inputs.map.world_width().max(inputs.map.world_depth());
         let texel = if inputs.texel_m.is_finite() && inputs.texel_m > 0.0 {
             inputs.texel_m
@@ -153,6 +152,18 @@ impl GrassMask {
             1.0
         };
         let side = ((span / texel).ceil() as u32).clamp(2, MAX_MASK_SIDE);
+        Self::build_with_side(set, inputs, side)
+    }
+
+    /// [`Self::build`] at a given `side` (`inputs.texel_m` is not read): a set that replaces a
+    /// drawn one keeps the drawn mask's resolution.
+    pub(crate) fn build_with_side(
+        set: &GrassSet,
+        inputs: &GrassMaskInputs<'_>,
+        side: u32,
+    ) -> Result<Self, GrassError> {
+        let _span = tracing::info_span!("grass_mask_build", classes = set.classes.len()).entered();
+        set.validate(inputs.layers.map(TerrainLayers::count))?;
         let mut bakes = Vec::with_capacity(set.classes.len());
         for class in &set.classes {
             let density_map =
@@ -326,6 +337,57 @@ impl GrassMask {
         self.scale_density_extent(x, z, radius, factor, [world, world])
     }
 
+    /// The mask as gameplay reads it (ADR-16717): a CPU copy of each class's density and height
+    /// with the ground height at every texel, placed in the world by the map's grid origin. `set`
+    /// and `map` are the ones this mask was baked from. Insert the result as a resource for grass
+    /// cover in `regia_ai` and for `terrain.grass_at`.
+    ///
+    /// The mask bake calls the platform's `acos`, so two platforms can round a texel differently.
+    /// Peers that must agree bit for bit share one copy of the map instead of baking their own.
+    ///
+    /// # Errors
+    ///
+    /// [`GrassError::Invalid`] when `set` has another class count than the mask, or a height or a
+    /// blade height is not usable.
+    pub fn cover_map(&self, set: &GrassSet, map: &TerrainMap) -> Result<GrassCoverMap, GrassError> {
+        if set.classes.len() != self.images.len() {
+            return Err(GrassError::Invalid(format!(
+                "the set has {} classes, the mask {}",
+                set.classes.len(),
+                self.images.len()
+            )));
+        }
+        let side = self.side as usize;
+        let extent = [map.world_width(), map.world_depth()];
+        let origin = map.grid_origin();
+        let mut ground = Vec::with_capacity(side * side);
+        for r in 0..side {
+            let z = (r as f32 + 0.5) * (extent[1] / side as f32) - extent[1] * 0.5;
+            for c in 0..side {
+                let x = (c as f32 + 0.5) * (extent[0] / side as f32) - extent[0] * 0.5;
+                ground.push(map.sample_bilinear(x + origin[0], z + origin[1]));
+            }
+        }
+        let classes = set
+            .classes
+            .iter()
+            .zip(&self.images)
+            .map(|(class, image)| GrassCoverClass {
+                name: class.name.clone(),
+                blade_height: class.blade_height,
+                texels: image.as_chunks::<4>().0.iter().map(|t| [t[0], t[2]]).collect(),
+            })
+            .collect();
+        GrassCoverMap::new(GrassCoverDesc {
+            side: self.side,
+            origin,
+            extent,
+            ground,
+            classes,
+        })
+        .map_err(|e| GrassError::Invalid(e.0))
+    }
+
     /// Clears every class within `radius` of `(x, z)` ([`Self::scale_density`] with 0).
     pub fn clear_disc(&mut self, x: f32, z: f32, radius: f32, world: f32) -> u32 {
         self.scale_density(x, z, radius, 0.0, world)
@@ -342,7 +404,8 @@ fn bake_row(bake: &ClassBake<'_>, inputs: &GrassMaskInputs<'_>, side: u32, row: 
     let texel_x = width / side as f32;
     let texel_z = depth / side as f32;
     let z = (row as f32 + 0.5) * texel_z - half_z;
-    // The mask is in the map's own frame; the map reads world XZ (its grid origin, ADR-8179).
+    // The mask and the images over it are in the map's own frame; the map, the holes and the
+    // exclusions read world XZ (its grid origin, ADR-8179).
     let [ox, oz] = map.grid_origin();
     let noise_seed = bake.seed;
     let range = {
@@ -393,17 +456,17 @@ fn bake_row(bake: &ClassBake<'_>, inputs: &GrassMaskInputs<'_>, side: u32, row: 
         density *= soft_range(slope, class.slope_min, class.slope_max, 0.08);
         density *= soft_range(altitude, class.height_min, class.height_max, 2.0);
         if let Some(dmap) = bake.density_map {
-            density *= dmap.sample(x, z, width);
+            density *= dmap.sample_over(x, z, [-half_x, -half_z], [width, depth]);
         }
         if class.noise_amount > 0.0 {
             let s = 1.0 / class.noise_scale;
             let v = crate::noise::fbm2(x * s, z * s, noise_seed);
             density *= 1.0 - class.noise_amount * (1.0 - smoothstep(0.25, 0.7, v));
         }
-        if class.avoid_holes && inputs.holes.is_some_and(|h| h.contains(x, z)) {
+        if class.avoid_holes && inputs.holes.is_some_and(|h| h.contains(x + ox, z + oz)) {
             density = 0.0;
         }
-        if class.exclusions.iter().any(|e| e.contains(x, z)) {
+        if class.exclusions.iter().any(|e| e.contains(x + ox, z + oz)) {
             density = 0.0;
         }
         if let Some(m) = bake.multiplier {
@@ -531,6 +594,58 @@ mod tests {
             "height {}",
             image[i + 2]
         );
+    }
+
+    /// On a map with a grid origin and a depth of its own, holes and exclusions stay world XZ (as
+    /// scatter placement reads them) and the density map covers the whole map on both axes.
+    #[test]
+    fn holes_exclusions_and_the_density_map_follow_the_maps_rectangle() {
+        let origin = [1000.0f32, -500.0];
+        let map = TerrainMap::from_heights(65, 65, vec![0.0; 65 * 65], 128.0, 1.0, 0.0)
+            .expect("map")
+            .with_world_depth(64.0)
+            .expect("depth")
+            .with_grid_origin(origin)
+            .expect("origin");
+        // Grass only on the +Z half of the image.
+        let half = crate::DensityMap::new(2, 2, vec![0.0, 0.0, 1.0, 1.0]).expect("density map");
+        let maps: DensityMaps = [("half".to_string(), half)].into_iter().collect();
+        let mut bare = class();
+        bare.exclusions = vec![ScatterExclusion {
+            points: vec![[origin[0] - 40.0, origin[1]]],
+            radius: 6.0,
+        }];
+        let mut mapped = class();
+        mapped.name = "mapped".into();
+        mapped.density_map = Some("half".into());
+        let holes = crate::HolesMask::from_shapes(vec![crate::HoleShape::Rect {
+            center: [origin[0] + 40.0, origin[1]],
+            half_extents: [6.0, 6.0],
+            rotation_radians: 0.0,
+        }])
+        .expect("holes");
+        let set = GrassSet {
+            classes: vec![bare, mapped],
+            ..GrassSet::default()
+        };
+        let inputs = GrassMaskInputs {
+            texel_m: 1.0,
+            holes: Some(&holes),
+            density_maps: Some(&maps),
+            ..GrassMaskInputs::new(&map)
+        };
+        let mask = GrassMask::build(&set, &inputs).expect("mask");
+        let side = mask.side();
+        let density = |class: usize, x: f32, z: f32| {
+            let col = ((x / 128.0 + 0.5) * side as f32) as usize;
+            let row = ((z / 64.0 + 0.5) * side as f32) as usize;
+            mask.image(class).expect("image")[(row * side as usize + col) * 4]
+        };
+        assert_eq!(density(0, -40.0, 0.0), 0, "the exclusion clears its world place");
+        assert_eq!(density(0, 40.0, 0.0), 0, "the hole clears its world place");
+        assert!(density(0, 0.0, 0.0) > 200, "grass between them");
+        assert!(density(1, 0.0, -31.0) < 10, "the image's -Z edge is the map's");
+        assert!(density(1, 0.0, 31.0) > 240, "the image's +Z edge is the map's");
     }
 
     #[test]

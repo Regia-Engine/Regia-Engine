@@ -2440,7 +2440,7 @@ fn extras_fingerprint_tracks_transient_split_geometry() {
     dock.main_surface_mut().split_right(
         egui_dock::NodeIndex::root(),
         0.3,
-        vec![Panel::ExtensionPanel("test.tools", "Tools")],
+        vec![Panel::GameView(regia_editor::pie_process::ProcessRole::Server)],
     );
     let saved = editor_layout::dock_fingerprint(&dock);
     let extra = editor_layout::dock_extras_fingerprint(&dock);

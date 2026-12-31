@@ -1214,3 +1214,71 @@ fn vcs_12_corrupt_header_save_keeps_readable_entity_layout() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Writes a level of two records whose `props` member sits in a layer file; `dir` picks the form of
+/// the level. Returns the level, the layer file and the guids the level reads as.
+fn write_level_with_layer_file(levels: &Path, dir: bool) -> (PathBuf, PathBuf, Vec<regia_core::id::Guid>) {
+    use regia_scene::layer_file::{layer_file_path, split_layers};
+    let text = format!(
+        "SceneFile(format_version: {}, entities: [
+            (guid: \"00000000-0000-0000-0000-0000000000b2\", name: \"Yard\", components: {{}}),
+            (guid: \"00000000-0000-0000-0000-0000000000c3\", name: \"Barrel\", components: {{
+                \"regia_scene::layers::LayerMembership\": (layers: [\"props\"]) }}),
+        ])",
+        regia_scene::format::SCENE_FORMAT_VERSION
+    );
+    let scene = regia_scene::format::SceneFile::from_ron_str(&text).expect("scene");
+    let (rest, layers) = split_layers(&scene, &std::collections::BTreeSet::from(["props".to_string()]));
+    std::fs::create_dir_all(levels).expect("levels folder");
+    let level = if dir {
+        let level = levels.join("yard.level.d");
+        level_dir::write_level_dir(&level, &rest).expect("level directory");
+        level
+    } else {
+        let level = levels.join("yard.level.ron");
+        std::fs::write(&level, rest.to_ron_string().expect("ron")).expect("level file");
+        level
+    };
+    let layer = layer_file_path(&level, "props");
+    std::fs::write(&layer, layers["props"].to_ron_string().expect("ron")).expect("layer file");
+    let guids = stored_guids(&level);
+    assert_eq!(guids.len(), 2);
+    (level, layer, guids)
+}
+
+fn stored_guids(level: &Path) -> Vec<regia_core::id::Guid> {
+    let scene = level_dir::read_level_as_stored(level).expect("the level reads");
+    let mut guids: Vec<_> = scene.entities.iter().map(|e| e.guid).collect();
+    guids.sort();
+    guids
+}
+
+/// A conversion folds the layer files into its output and removes them with the source form: left
+/// beside it, the next read would fold their records in a second time and refuse the level.
+fn converts_with_its_layer_file(dir: bool, mode: &str, out: &str) {
+    let root = unique_temp_dir("level-storage-layer-file");
+    let project = root.join("project");
+    let levels = project.join("assets/levels");
+    let (level, layer, guids) = write_level_with_layer_file(&levels, dir);
+    let mut editor = EditorHarness::new(&project, &root.join("config"));
+    let rel = level.strip_prefix(&project).expect("inside").to_path_buf();
+    let report = editor.call("editor.level_storage_set", json!({ "path": rel, "mode": mode }));
+    assert_eq!(stored_guids(&levels.join(out)), guids);
+    assert!(!layer.exists() && !level.exists());
+    let deleted = report["deleted"].as_array().expect("deleted");
+    assert!(
+        deleted.contains(&json!("assets/levels/yard.props.layer.ron")),
+        "{deleted:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_file_level_with_a_layer_file_converts_to_a_directory_that_reads() {
+    converts_with_its_layer_file(false, "dir_readable", "yard.level.d");
+}
+
+#[test]
+fn a_directory_level_with_a_layer_file_converts_to_a_file_that_reads() {
+    converts_with_its_layer_file(true, "file", "yard.level.ron");
+}

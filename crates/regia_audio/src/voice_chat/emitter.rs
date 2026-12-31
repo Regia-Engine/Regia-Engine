@@ -7,11 +7,15 @@
 //! PCM feed on the `Voice` bus ([`crate::media_feed`]): the gains ramp across each frame, so a moving
 //! speaker has no zipper noise and the output of a fixed set of frames is reproducible
 //! (spec § 7). ADR-1911 explains why this is not a kira voice on an emitter track.
+//!
+//! For a listener with HRTF on, a placed speaker is convolved here with the engine's HRIR sphere
+//! ([`crate::hrtf`]), at the voice's own rate (ADR-16837). Flat speakers never are.
 
 use super::processing::EchoReference;
 use super::session::{VoiceChatResource, VoiceChatSession};
 use super::speaker::SpeakerState;
 use crate::audio::Audio;
+use crate::hrtf::{BinauralBlocks, SphereSpectra};
 use crate::media_feed::{MediaStreamHandle, PcmFeed, PcmProducer};
 use crate::occlusion::{AudioOcclusion, OcclusionRay};
 use crate::spatial::{
@@ -21,6 +25,7 @@ use regia_core::math::Vec3;
 use regia_ecs::prelude::*;
 use regia_scene::GlobalTransform;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Level of a speaker on a spatial channel whose entity is not resolved yet (spec § 2.12).
 pub const FLAT_UNRESOLVED_DB: f32 = -6.0;
@@ -146,12 +151,24 @@ pub(crate) fn pan_gains(gain: f32, pan: f32) -> [f32; 2] {
     [gain * (1.0 - x).sqrt() * root_two, gain * x.sqrt() * root_two]
 }
 
+/// [`SpeakerMixer`]'s placement kind of a convolved speaker (the others are in
+/// [`SpeakerMixer::target`]).
+const KIND_BINAURAL: u8 = 4;
+
 /// Renders one speaker's mono frames to stereo. Pure: no device and no clock, so tests read the
 /// exact samples.
 #[derive(Clone, Debug)]
 pub struct SpeakerMixer {
     rate: f32,
+    /// Gains of the unconvolved voice.
     gains: [f32; 2],
+    /// Gain of the binaural rendering. A speaker has one of the two; both are heard only during a
+    /// crossfade.
+    wet: f32,
+    binaural: Option<BinauralBlocks>,
+    /// The low-passed input of the frame being rendered, and its convolved `(left, right)` pairs.
+    filtered: Vec<f32>,
+    convolved: Vec<(f32, f32)>,
     kind: u8,
     fade_left: u32,
     low_pass: f32,
@@ -165,6 +182,10 @@ impl SpeakerMixer {
         Self {
             rate: rate.max(1) as f32,
             gains: [0.0; 2],
+            wet: 0.0,
+            binaural: None,
+            filtered: Vec::new(),
+            convolved: Vec::new(),
             kind: 0,
             fade_left: 0,
             low_pass: 0.0,
@@ -183,10 +204,55 @@ impl SpeakerMixer {
     /// Appends the stereo rendering of `mono` to `out`. The gains ramp over the frame; a change
     /// between flat and spatial takes [`SPATIAL_CROSSFADE_FRAMES`] frames.
     pub fn render(&mut self, mono: &[f32], placement: VoicePlacement, out: &mut Vec<f32>) {
-        let (target, kind, cutoff_hz) = Self::target(placement);
+        self.render_placed(mono, placement, None, out);
+    }
+
+    /// [`Self::render`], binaural when `head` gives the HRIR spectra at this mixer's rate and the
+    /// speaker's direction in the listener's head frame. Only a [`VoicePlacement::Spatial`] speaker
+    /// is convolved: a flat one ignores `head`. A change to or from binaural crossfades like any
+    /// other placement change.
+    pub(crate) fn render_placed(
+        &mut self,
+        mono: &[f32],
+        placement: VoicePlacement,
+        head: Option<(&Arc<SphereSpectra>, Vec3)>,
+        out: &mut Vec<f32>,
+    ) {
+        let (mut target, mut kind, cutoff_hz) = Self::target(placement);
+        let mut wet_target = 0.0;
+        let head = head.filter(|_| matches!(placement, VoicePlacement::Spatial { .. }));
+        if let (Some((spectra, direction)), VoicePlacement::Spatial { gain, .. }) = (head, placement) {
+            (target, wet_target, kind) = ([0.0; 2], gain, KIND_BINAURAL);
+            let empty = match &mut self.binaural {
+                Some(blocks) if Arc::ptr_eq(blocks.spectra(), spectra) => {
+                    if self.wet == 0.0 {
+                        blocks.reset(direction);
+                    }
+                    self.wet == 0.0
+                }
+                slot => {
+                    *slot = Some(BinauralBlocks::new(Arc::clone(spectra), direction));
+                    true
+                }
+            };
+            // The convolver answers one chunk late, so from an empty history the voice would jump in
+            // after the fade began. `filtered` still holds the previous frame: run it through first.
+            if empty
+                && wet_target != 0.0
+                && let Some(blocks) = &mut self.binaural
+            {
+                blocks.render(
+                    self.filtered.iter().copied(),
+                    self.filtered.len(),
+                    direction,
+                    |_| {},
+                );
+            }
+        }
         if !self.started {
             self.started = true;
             self.gains = target;
+            self.wet = wet_target;
         } else if kind != self.kind {
             self.fade_left = SPATIAL_CROSSFADE_FRAMES;
         }
@@ -198,14 +264,15 @@ impl SpeakerMixer {
             (target[0] - self.gains[0]) / (frames * n),
             (target[1] - self.gains[1]) / (frames * n),
         ];
+        let wet_step = (wet_target - self.wet) / (frames * n);
         // One-pole low-pass: a = 1 - e^(-2 pi fc / rate).
         let alpha = cutoff_hz
-            .filter(|fc| *fc < f64::from(self.rate) * 0.5)
+            .filter(|fc| *fc > 0.0 && *fc < f64::from(self.rate) * 0.5)
             .map(|fc| 1.0 - (-std::f32::consts::TAU * fc as f32 / self.rate).exp());
-        out.reserve(mono.len() * 2);
-        for s in mono {
+        self.filtered.clear();
+        self.filtered.extend(mono.iter().map(|s| {
             let dry = if s.is_finite() { *s } else { 0.0 };
-            let wet = match alpha {
+            match alpha {
                 Some(a) => {
                     self.low_pass += a * (dry - self.low_pass);
                     self.low_pass
@@ -214,18 +281,47 @@ impl SpeakerMixer {
                     self.low_pass = dry;
                     dry
                 }
-            };
+            }
+        }));
+        // The convolution is the cost of a binaural speaker: an inaudible one skips it.
+        self.convolved.clear();
+        if let Some(blocks) = self
+            .binaural
+            .as_mut()
+            .filter(|_| self.wet != 0.0 || wet_target != 0.0)
+        {
+            let to = head.map_or(blocks.direction(), |(_, direction)| direction);
+            let convolved = &mut self.convolved;
+            blocks.render(self.filtered.iter().copied(), mono.len(), to, |pair| {
+                convolved.push(pair);
+            });
+        }
+        out.reserve(mono.len() * 2);
+        for (i, voice) in self.filtered.iter().enumerate() {
             self.gains[0] += step[0];
             self.gains[1] += step[1];
-            out.push((wet * self.gains[0]).clamp(-1.0, 1.0));
-            out.push((wet * self.gains[1]).clamp(-1.0, 1.0));
+            self.wet += wet_step;
+            let (left, right) = self.convolved.get(i).copied().unwrap_or_default();
+            out.push((voice * self.gains[0] + left * self.wet).clamp(-1.0, 1.0));
+            out.push((voice * self.gains[1] + right * self.wet).clamp(-1.0, 1.0));
+        }
+        if self.fade_left == 0 {
+            // Exact, so that rounding in the ramp does not keep a finished convolution running.
+            self.wet = wet_target;
         }
     }
 
-    /// The current `(left, right)` gains.
+    /// The current `(left, right)` gains. A binaural speaker's are equal, its distance gain: the
+    /// convolution makes the difference between the ears.
     #[must_use]
     pub fn gains(&self) -> [f32; 2] {
-        self.gains
+        self.gains.map(|gain| gain + self.wet)
+    }
+
+    /// Whether the last frame was placed through the listener's HRTF.
+    #[must_use]
+    pub fn is_binaural(&self) -> bool {
+        self.kind == KIND_BINAURAL
     }
 }
 
@@ -272,6 +368,10 @@ pub struct VoiceChatOutput {
     stereo: Vec<f32>,
     /// Senders that produced a frame this tick. Reused so a silent frame does not allocate a set.
     heard: Vec<u16>,
+    /// The engine's HRIR sphere at each voice rate in use.
+    hrir: Vec<(u32, Arc<SphereSpectra>)>,
+    /// Whether a listener had HRTF on in the last update.
+    hrtf: bool,
     /// Scratch for draining the main-track echo reference tap (spec 59 § 2.7, ADR-11571).
     tap_scratch: Vec<f32>,
 }
@@ -299,6 +399,34 @@ impl VoiceChatOutput {
     #[must_use]
     pub fn is_placed(&self, sender: u16) -> bool {
         self.streams.get(&sender).is_some_and(|s| s.entity_seen)
+    }
+
+    /// Whether a listener has HRTF on, so speakers placed in the world are rendered binaurally.
+    #[must_use]
+    pub fn hrtf(&self) -> bool {
+        self.hrtf
+    }
+
+    /// Whether a speaker is rendered through the listener's HRTF now. Always false for a speaker of
+    /// a channel that is not spatial, and for one whose entity is not known.
+    #[must_use]
+    pub fn is_binaural(&self, sender: u16) -> bool {
+        self.streams.get(&sender).is_some_and(|s| s.mixer.is_binaural())
+    }
+
+    /// `base`'s sphere at the voice `rate`. A newly loaded sphere replaces the tables of the old one.
+    fn hrir_at(
+        tables: &mut Vec<(u32, Arc<SphereSpectra>)>,
+        base: &SphereSpectra,
+        rate: u32,
+    ) -> Arc<SphereSpectra> {
+        tables.retain(|(_, table)| table.same_sphere(base));
+        if let Some((_, table)) = tables.iter().find(|(r, _)| *r == rate) {
+            return Arc::clone(table);
+        }
+        let table = base.single_rate(rate);
+        tables.push((rate, Arc::clone(&table)));
+        table
     }
 
     fn open(audio: &mut Audio, rate: u32, stats: &mut VoiceChatOutputStats) -> Option<LiveStream> {
@@ -377,7 +505,17 @@ pub(super) fn voice_chat_output(
         session.acknowledge_output();
         return;
     }
-    let places = placements(&session, audio, output, occlusion.as_deref_mut(), &emitters);
+    output.hrtf = audio.listeners().iter().any(|(_, l)| l.hrtf);
+    // `None` with HRTF on: the sphere is unusable, and speakers are panned instead.
+    let sphere = if output.hrtf { audio.hrir_spectra() } else { None };
+    let places = placements(
+        &session,
+        audio,
+        output,
+        sphere.is_some(),
+        occlusion.as_deref_mut(),
+        &emitters,
+    );
     output.heard.clear();
     for frame in session.played() {
         let sender = frame.0;
@@ -399,11 +537,21 @@ pub(super) fn voice_chat_output(
         let Some(stream) = output.streams.get_mut(&sender) else {
             continue;
         };
-        let placement = places.get(&sender).copied().unwrap_or(VoicePlacement::Center);
+        let (placement, direction) = places
+            .get(&sender)
+            .copied()
+            .unwrap_or((VoicePlacement::Center, None));
+        let table = sphere
+            .as_deref()
+            .zip(direction)
+            .map(|(base, direction)| (VoiceChatOutput::hrir_at(&mut output.hrir, base, rate), direction));
         stream.idle_frames = 0;
         stream.entity_seen |= matches!(placement, VoicePlacement::Spatial { .. });
         output.stereo.clear();
-        stream.mixer.render(&frame.2, placement, &mut output.stereo);
+        let head = table.as_ref().map(|(table, direction)| (table, *direction));
+        stream
+            .mixer
+            .render_placed(&frame.2, placement, head, &mut output.stereo);
         if frames_queued(&stream.producer, stream.rate) >= MAX_QUEUED_FRAMES {
             output.stats.dropped_frames += 1;
             continue;
@@ -454,11 +602,14 @@ fn update_speaking(
     }
 }
 
-/// Where each active speaker goes this frame. Speakers ascend by sender (spec § 7).
+/// Where each active speaker goes this frame, with its direction in the listener's head frame when
+/// it is to be rendered binaurally (`hrtf_ready`, and its listener has HRTF on). Speakers ascend by
+/// sender (spec § 7).
 fn placements(
     session: &VoiceChatSession,
     audio: &Audio,
     output: &mut VoiceChatOutput,
+    hrtf_ready: bool,
     occlusion: Option<&mut AudioOcclusion>,
     emitters: &Query<(
         Entity,
@@ -466,7 +617,7 @@ fn placements(
         &GlobalTransform,
         Option<&VoiceChatSpeaking>,
     )>,
-) -> BTreeMap<u16, VoicePlacement> {
+) -> BTreeMap<u16, (VoicePlacement, Option<Vec3>)> {
     let mut places = BTreeMap::new();
     let mut rays = Vec::new();
     let listeners: Vec<ListenerFrame> = audio.listeners().iter().map(|(_, f)| *f).collect();
@@ -476,7 +627,7 @@ fn placements(
             .speaker_channel(sender)
             .and_then(|id| session.settings().channels.iter().find(|c| c.id == id));
         let Some(channel) = channel.filter(|c| c.spatial) else {
-            places.insert(sender, VoicePlacement::Center);
+            places.insert(sender, (VoicePlacement::Center, None));
             continue;
         };
         let found = emitters
@@ -484,7 +635,7 @@ fn placements(
             .filter(|(_, e, ..)| e.sender == sender)
             .min_by_key(|(entity, ..)| *entity);
         let Some((entity, emitter, global, _)) = found else {
-            places.insert(sender, VoicePlacement::Unresolved);
+            places.insert(sender, (VoicePlacement::Unresolved, None));
             continue;
         };
         let params = voice_emitter_params(emitter, channel.radius);
@@ -494,7 +645,16 @@ fn placements(
             forward: Vec3::ZERO,
         };
         let index = nearest_listener(&listeners, frame.position);
-        let listener = index.and_then(|i| listeners.get(i)).copied().unwrap_or_default();
+        let mut listener = index.and_then(|i| listeners.get(i)).copied().unwrap_or_default();
+        // Without a usable sphere the direction must come from the pan, which `spatialize` leaves
+        // centered for an HRTF listener.
+        listener.hrtf &= hrtf_ready;
+        let head = listener.hrtf.then(|| {
+            // A speaker exactly at the listener has no direction: straight ahead.
+            Some(listener.head_direction(frame.position))
+                .filter(|d| d.is_finite() && *d != Vec3::ZERO)
+                .unwrap_or(Vec3::NEG_Z)
+        });
         let reported = occlusion
             .as_ref()
             .filter(|_| emitter.occlusion)
@@ -508,7 +668,7 @@ fn placements(
         };
         let cutoff = (smoothed > 0.0).then(|| tuning.cutoff_hz(smoothed));
         let placed = voice_placement(&listener, &frame, &params, tuning.gain(smoothed), cutoff);
-        places.insert(sender, placed);
+        places.insert(sender, (placed, head));
         if emitter.occlusion && (frame.position - listener.position).length() < params.max_distance {
             rays.push(OcclusionRay {
                 emitter: entity,
@@ -575,5 +735,225 @@ mod tests {
             released.abs() < 1e-3,
             "the dropped stream releases the duck, got {released}"
         );
+    }
+
+    fn voice_app(spatial_channel: bool, hrtf: bool) -> regia_app::App {
+        use crate::voice_chat::{TestSource, VoiceChatPlugin, VoiceChatSettings, VoiceQuality};
+        let mut app = regia_app::App::new();
+        app.insert_resource(crate::settings::AudioSettings {
+            headless: true,
+            ..crate::settings::AudioSettings::default()
+        });
+        app.insert_resource(VoiceChatSettings {
+            quality: VoiceQuality::Narrow,
+            deterministic: true,
+            ..VoiceChatSettings::default()
+        });
+        app.add_plugins((
+            crate::plugin::AudioPlugin,
+            VoiceChatPlugin { ticks_per_second: 50 },
+        ));
+        {
+            let mut session = app.world().resource::<VoiceChatResource>().lock_session();
+            let channel = if spatial_channel { 2 } else { 1 };
+            session
+                .set_channel(channel, Some(true), Some(true), None)
+                .expect("a default channel");
+            session.set_fake_speaker(7, Some(TestSource::sine(440.0, -12.0)));
+        }
+        app.world_mut()
+            .spawn((crate::spatial::AudioListener { hrtf }, GlobalTransform::IDENTITY));
+        app
+    }
+
+    fn speaker_at(app: &mut regia_app::App, position: Vec3) -> Entity {
+        app.world_mut()
+            .spawn((
+                VoiceChatEmitter {
+                    sender: 7,
+                    ..VoiceChatEmitter::default()
+                },
+                GlobalTransform(regia_core::math::Affine3A::from_translation(position)),
+            ))
+            .id()
+    }
+
+    /// The stereo output of `frames` updates after `settle` ones, as `(left, right)`.
+    fn hear(app: &mut regia_app::App, settle: usize, frames: usize) -> (Vec<f32>, Vec<f32>) {
+        for _ in 0..settle {
+            app.update();
+        }
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for _ in 0..frames {
+            app.update();
+            let output = app.world().resource::<VoiceChatOutput>();
+            for pair in output.stereo.as_chunks::<2>().0 {
+                left.push(pair[0]);
+                right.push(pair[1]);
+            }
+        }
+        (left, right)
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    /// Samples (at most `max`) by which `late` lags `early`, by cross-correlation.
+    fn lag(early: &[f32], late: &[f32], max: usize) -> usize {
+        let score = |by: usize| -> f32 { early.iter().zip(&late[by..]).map(|(a, b)| a * b).sum() };
+        (0..=max)
+            .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+            .unwrap_or(0)
+    }
+
+    /// A speaker at the left ear of an HRTF listener reaches the right ear later and quieter, but
+    /// reaches it. A pan has no delay and nothing in the far ear, and the centered path has equal
+    /// ears.
+    #[test]
+    fn positional_voice_uses_hrtf() {
+        for (x, near_is_left) in [(-2.0, true), (2.0, false)] {
+            let mut app = voice_app(true, true);
+            speaker_at(&mut app, Vec3::new(x, 0.0, 0.0));
+            let (left, right) = hear(&mut app, 15, 10);
+            let output = app.world().resource::<VoiceChatOutput>();
+            assert!(output.hrtf());
+            assert!(output.is_placed(7));
+            assert!(output.is_binaural(7));
+            let (near, far) = if near_is_left {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let (near_level, far_level) = (rms(&near), rms(&far));
+            assert!(near_level > 0.05, "the speaker is heard: {near_level}");
+            assert!(far_level < near_level * 0.95, "{far_level} vs {near_level}");
+            assert!(far_level > near_level * 0.2, "{far_level} vs {near_level}");
+            // Head radius over the speed of sound times (1 + pi/2) is about 0.65 ms, 10 samples.
+            let delay = lag(&near, &far, 17);
+            assert!((7..=14).contains(&delay), "interaural delay of {delay} samples");
+        }
+    }
+
+    /// Turning the listener's HRTF off (loudspeakers) brings the pan back.
+    #[test]
+    fn a_listener_without_hrtf_hears_the_pan() {
+        let mut app = voice_app(true, true);
+        speaker_at(&mut app, Vec3::new(-2.0, 0.0, 0.0));
+        hear(&mut app, 15, 1);
+        let mut listeners = app.world_mut().query::<&mut crate::spatial::AudioListener>();
+        for mut listener in listeners.iter_mut(app.world_mut()) {
+            listener.hrtf = false;
+        }
+        let (left, right) = hear(&mut app, 10, 5);
+        let output = app.world().resource::<VoiceChatOutput>();
+        assert!(!output.hrtf() && !output.is_binaural(7));
+        assert!(rms(&right) < rms(&left) * 0.01, "panned hard left");
+    }
+
+    /// A channel that is not spatial (party, radio) and a spatial speaker without an entity play the
+    /// same samples in both ears, HRTF or not.
+    #[test]
+    fn radio_voice_stays_flat() {
+        for hrtf in [false, true] {
+            let mut app = voice_app(false, hrtf);
+            speaker_at(&mut app, Vec3::new(-2.0, 0.0, 0.0));
+            let (left, right) = hear(&mut app, 15, 10);
+            assert!(rms(&left) > 0.05);
+            assert_eq!(left, right, "hrtf {hrtf}");
+            let output = app.world().resource::<VoiceChatOutput>();
+            assert_eq!(output.hrtf(), hrtf);
+            assert!(!output.is_binaural(7));
+            assert_eq!(output.gains(7), Some([1.0, 1.0]));
+        }
+        let mut app = voice_app(true, true);
+        let (left, right) = hear(&mut app, 15, 5);
+        assert_eq!(left, right, "no entity: flat");
+        assert!(!app.world().resource::<VoiceChatOutput>().is_binaural(7));
+    }
+
+    /// Between flat and binaural the output crossfades, and an inaudible speaker is not convolved.
+    #[test]
+    fn a_change_to_binaural_crossfades() {
+        let spectra = crate::hrtf::HrirSphere::synthesized()
+            .spectra()
+            .single_rate(16_000);
+        let near = VoicePlacement::Spatial {
+            gain: 1.0,
+            pan: 0.0,
+            cutoff_hz: None,
+        };
+        let mut mixer = SpeakerMixer::new(16_000);
+        let voice = vec![0.25f32; 320];
+        let mut out = Vec::new();
+        mixer.render(&voice, VoicePlacement::Center, &mut out);
+        for _ in 0..SPATIAL_CROSSFADE_FRAMES + 2 {
+            mixer.render_placed(&voice, near, Some((&spectra, Vec3::NEG_X)), &mut out);
+        }
+        assert!(mixer.is_binaural());
+        assert_eq!((mixer.gains[0], mixer.wet), (mixer.gains[1], 1.0));
+        assert!(mixer.gains[0].abs() < 1e-4);
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        let step = left.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.02, "a step of {step} in a constant signal");
+        for _ in 0..SPATIAL_CROSSFADE_FRAMES + 1 {
+            mixer.render(&voice, VoicePlacement::Center, &mut out);
+        }
+        assert_eq!(mixer.wet, 0.0, "the convolution stops after the crossfade");
+        assert!(!mixer.is_binaural());
+    }
+
+    /// Prints the cost of placing one and eight speakers, per 10 ms of voice: stereo and binaural.
+    #[test]
+    #[ignore = "cost probe: prints a timing, asserts none"]
+    fn placement_cost_per_10_ms() {
+        const FRAMES: u32 = 4_000;
+        let base = crate::hrtf::HrirSphere::synthesized().spectra();
+        for rate in [16_000u32, 48_000] {
+            let spectra = base.single_rate(rate);
+            let voice: Vec<f32> = (0..rate / 50).map(|i| (i as f32 * 0.17).sin() * 0.25).collect();
+            for speakers in [1usize, 8] {
+                for binaural in [false, true] {
+                    let mut mixers = vec![SpeakerMixer::new(rate); speakers];
+                    let mut out = Vec::new();
+                    let start = regia_core::clock::Instant::now();
+                    for frame in 0..FRAMES {
+                        // The speakers circle the listener, so the head responses keep changing.
+                        let angle = frame as f32 * 0.02;
+                        let direction = Vec3::new(angle.sin(), 0.0, -angle.cos());
+                        let placement = VoicePlacement::Spatial {
+                            gain: 0.5,
+                            pan: direction.x,
+                            cutoff_hz: None,
+                        };
+                        for mixer in &mut mixers {
+                            out.clear();
+                            let head = binaural.then_some((&spectra, direction));
+                            mixer.render_placed(&voice, placement, head, &mut out);
+                            std::hint::black_box(&out);
+                        }
+                    }
+                    let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(FRAMES) / 2.0;
+                    println!("{rate} Hz, {speakers} speakers, binaural {binaural}: {us:.2} us per 10 ms");
+                }
+            }
+        }
+    }
+
+    /// One table per voice rate, shared by the speakers, and replaced when another sphere is loaded.
+    #[test]
+    fn hrir_tables_follow_the_loaded_sphere() {
+        let base = crate::hrtf::HrirSphere::synthesized().spectra();
+        let mut tables = Vec::new();
+        let first = VoiceChatOutput::hrir_at(&mut tables, &base, 16_000);
+        let again = VoiceChatOutput::hrir_at(&mut tables, &base, 16_000);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(first.rates(), vec![16_000]);
+        VoiceChatOutput::hrir_at(&mut tables, &base, 48_000);
+        assert_eq!(tables.len(), 2);
+        let other = crate::hrtf::HrirSphere::synthesized().spectra();
+        let replaced = VoiceChatOutput::hrir_at(&mut tables, &other, 16_000);
+        assert!(!Arc::ptr_eq(&first, &replaced));
+        assert_eq!(tables.len(), 1);
     }
 }

@@ -108,7 +108,12 @@ pub fn ground_hit<Q: FloorQuery + ?Sized>(
                 hit: true,
             };
         }
-        t += params.step_m;
+        let next = t + params.step_m;
+        if next <= t {
+            // A step of zero, or one below the rounding of `t`, never reaches the range.
+            break;
+        }
+        t = next;
     }
     GroundHit {
         point: [

@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Bridge between [`crate::hover::HoverState`] (`AxisSpringLaw`) and [`crate::seam::Seam`]
-//! (ADR-15574): converts orthonormal [`Basis3`] frames to solver [`Quaternion`]s and drives
-//! axis-spring hover controllers inside [`crate::seam::Seam::step_with_driver`].
+//! Bridge between hover controllers and [`crate::seam::Seam`] (ADR-15574): converts orthonormal
+//! [`Basis3`] frames to solver [`Quaternion`]s and drives the controllers of any hover law inside
+//! [`crate::seam::Seam::step_with_driver`].
 
 use crate::arena::EntityId;
-use crate::hover::{
-    HoverError, HoverGround, HoverInput, HoverOutcome, HoverParams, HoverRules, HoverState, step_hover,
-};
+use crate::hover::{HoverError, HoverIntegratorOn, HoverRules, HoverState, step_hover_on};
 use crate::linalg::{Quaternion, Vec3, sqrt};
 use crate::seam::{Controller, ControllerDriver, ControllerProposal};
 use crate::types::Basis3;
@@ -80,34 +78,73 @@ pub fn basis_to_quaternion(b: &Basis3) -> Quaternion {
     q.normalize()
 }
 
-/// [`ControllerDriver`] that steps [`HoverState`] (`AxisSpringLaw`) controllers inside
+/// Pose and velocity access a hover state gives [`HoverSeamDriver`].
+///
+/// The seam's contact pipeline works on a world position, a unit [`Quaternion`] and a world
+/// velocity. A state with another attitude representation converts it in
+/// [`Self::seam_rotation`]; contacts never write the attitude back.
+pub trait HoverSeamBody {
+    /// World position of the body origin, metres.
+    fn seam_position(&self) -> Vec3;
+    /// World rotation as a unit quaternion.
+    fn seam_rotation(&self) -> Quaternion;
+    /// World velocity, metres per second.
+    fn seam_velocity(&self) -> Vec3;
+    /// Store a contact-resolved position.
+    fn set_seam_position(&mut self, position: Vec3);
+    /// Store a velocity changed by a push reaction or a contact.
+    fn set_seam_velocity(&mut self, velocity: Vec3);
+}
+
+impl HoverSeamBody for HoverState {
+    fn seam_position(&self) -> Vec3 {
+        self.pose.position
+    }
+    fn seam_rotation(&self) -> Quaternion {
+        basis_to_quaternion(&self.pose.rotation)
+    }
+    fn seam_velocity(&self) -> Vec3 {
+        self.velocity
+    }
+    fn set_seam_position(&mut self, position: Vec3) {
+        self.pose.position = position;
+    }
+    fn set_seam_velocity(&mut self, velocity: Vec3) {
+        self.velocity = velocity;
+    }
+}
+
+/// [`HoverSeamDriver`] over [`HoverState`], the axis-spring law.
+pub type AxisHoverSeamDriver<'a, G> = HoverSeamDriver<'a, HoverState, G>;
+
+/// [`ControllerDriver`] that steps hover controllers of any law `S` over ground `G` inside
 /// [`crate::seam::Seam::step_with_driver`] (ADR-15574).
 ///
 /// For each seam controller whose [`EntityId`] matches an entry in `states`:
-/// 1. Adds the previous tick's Push reaction (`reaction_dv`) to `state.velocity` when non-zero;
-/// 2. Steps [`step_hover`] with [`HoverRules::AxisSpringLaw`] using the matching input (or
-///    [`HoverInput::default`] when omitted);
-/// 3. Proposes the new pose (`pose.position`, [`basis_to_quaternion`] of `pose.rotation`) and
-///    `velocity` to the seam's contact pipeline;
-/// 4. Writes any contact-resolved position/velocity change back into `state` in
+/// 1. Adds the previous tick's Push reaction (`reaction_dv`) to the state's velocity when non-zero;
+/// 2. Steps [`step_hover_on`] with the matching input (or the input type's default when omitted);
+/// 3. Proposes the new pose and velocity to the seam's contact pipeline;
+/// 4. Writes any contact-resolved position/velocity change back into the state in
 ///    [`ControllerDriver::after_controller_contacts`].
-pub struct AxisHoverSeamDriver<'a, G: HoverGround + ?Sized> {
-    states: &'a mut [(EntityId, HoverState)],
-    inputs: &'a [(EntityId, HoverInput)],
+pub struct HoverSeamDriver<'a, S: HoverIntegratorOn<G>, G: ?Sized> {
+    states: &'a mut [(EntityId, S)],
+    inputs: &'a [(EntityId, S::Input)],
     ground: &'a G,
-    params: &'a HoverParams,
+    params: &'a S::Params,
+    rules: HoverRules,
     proposed: Vec<(EntityId, Vec3, Vec3)>,
-    outcomes: Vec<(EntityId, Result<HoverOutcome, HoverError>)>,
+    outcomes: Vec<(EntityId, Result<S::Report, HoverError>)>,
 }
 
-impl<'a, G: HoverGround + ?Sized> AxisHoverSeamDriver<'a, G> {
-    /// Create a driver for one tick over `states`, `inputs`, `ground` and `params`.
+impl<'a, S: HoverIntegratorOn<G>, G: ?Sized> HoverSeamDriver<'a, S, G> {
+    /// Create a driver for one tick over `states`, `inputs`, `ground` and `params`, running the
+    /// law of `S`.
     #[must_use]
     pub fn new(
-        states: &'a mut [(EntityId, HoverState)],
-        inputs: &'a [(EntityId, HoverInput)],
+        states: &'a mut [(EntityId, S)],
+        inputs: &'a [(EntityId, S::Input)],
         ground: &'a G,
-        params: &'a HoverParams,
+        params: &'a S::Params,
     ) -> Self {
         let cap = states.len();
         Self {
@@ -115,19 +152,33 @@ impl<'a, G: HoverGround + ?Sized> AxisHoverSeamDriver<'a, G> {
             inputs,
             ground,
             params,
+            rules: S::RULES,
             proposed: Vec::with_capacity(cap),
             outcomes: Vec::with_capacity(cap),
         }
     }
 
-    /// Outcomes returned by [`step_hover`] during this tick, in controller step order.
+    /// Require the law the host saved with its session. A law other than the one of `S` makes
+    /// every step report [`HoverError::LawMismatch`] and leaves the states unstepped.
     #[must_use]
-    pub fn outcomes(&self) -> &[(EntityId, Result<HoverOutcome, HoverError>)] {
+    pub fn with_rules(mut self, rules: HoverRules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    /// Outcomes returned by [`step_hover_on`] during this tick, in controller step order.
+    #[must_use]
+    pub fn outcomes(&self) -> &[(EntityId, Result<S::Report, HoverError>)] {
         &self.outcomes
     }
 }
 
-impl<G: HoverGround + ?Sized> ControllerDriver for AxisHoverSeamDriver<'_, G> {
+impl<S, G> ControllerDriver for HoverSeamDriver<'_, S, G>
+where
+    S: HoverIntegratorOn<G> + HoverSeamBody,
+    S::Input: Default,
+    G: ?Sized,
+{
     fn drive_controller(
         &mut self,
         controller: &Controller,
@@ -136,23 +187,24 @@ impl<G: HoverGround + ?Sized> ControllerDriver for AxisHoverSeamDriver<'_, G> {
     ) -> Option<ControllerProposal> {
         let entity = controller.entity();
         let (_, state) = self.states.iter_mut().find(|(id, _)| *id == entity)?;
+        let idle = S::Input::default();
         let input = self
             .inputs
             .iter()
             .find(|(id, _)| *id == entity)
-            .map_or_else(HoverInput::default, |(_, inp)| *inp);
+            .map_or(&idle, |(_, input)| input);
         if reaction_dv != Vec3::ZERO {
-            state.velocity += reaction_dv;
+            state.set_seam_velocity(state.seam_velocity() + reaction_dv);
         }
-        let outcome = step_hover(state, &input, self.ground, self.params, HoverRules::AxisSpringLaw);
+        let outcome = step_hover_on(state, input, self.ground, self.params, self.rules);
         self.outcomes.push((entity, outcome));
-        let pos = state.pose.position;
-        let vel = state.velocity;
-        self.proposed.push((entity, pos, vel));
+        let position = state.seam_position();
+        let velocity = state.seam_velocity();
+        self.proposed.push((entity, position, velocity));
         Some(ControllerProposal {
-            position: pos,
-            rotation: basis_to_quaternion(&state.pose.rotation),
-            velocity: vel,
+            position,
+            rotation: state.seam_rotation(),
+            velocity,
         })
     }
 
@@ -175,10 +227,10 @@ impl<G: HoverGround + ?Sized> ControllerDriver for AxisHoverSeamDriver<'_, G> {
         }
         if let Some((_, state)) = self.states.iter_mut().find(|(id, _)| *id == entity) {
             if pos_changed {
-                state.pose.position = resolved_position;
+                state.set_seam_position(resolved_position);
             }
             if vel_changed {
-                state.velocity = resolved_velocity;
+                state.set_seam_velocity(resolved_velocity);
             }
         }
     }

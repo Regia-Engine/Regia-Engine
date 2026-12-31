@@ -406,8 +406,8 @@ pub fn planar_direction<U>(
 /// 3. `push = clamp(c.push - slop, 0, max_push)`; `pa -= dir · (push·wa / total)`,
 ///    `pb += dir · (push·wb / total)`.
 /// 4. `rel = va - vb`, `closing = rel · dir`. A [`PairResponse::custom`] pair returns
-///    [`ContactHooks::custom_response`] of its two bodies here (`(0, max(closing, 0))` when
-///    `ia == ib`).
+///    [`ContactHooks::custom_response_shared`] of its two bodies here (`(0, max(closing, 0))`
+///    when `ia == ib`).
 /// 5. If `closing > 0`: `e = restitution` when `closing > rest_speed` else `0`;
 ///    `j = (1 + e)·closing / total`; `va -= dir · (j·wa)`, `vb += dir · (j·wb)`.
 /// 6. Then, for a side contact (`!c.vertical`): `t` = the in-plane part of `rel - dir·closing`,
@@ -440,7 +440,7 @@ pub fn resolve_contact<U, H: ContactHooks<U> + ?Sized>(
     if response.custom {
         // A pair of one body (`ia == ib`) has no relative motion to respond to.
         return match bodies.get_disjoint_mut([ia, ib]) {
-            Ok([a, b]) => hooks.custom_response(a, b, c, closing),
+            Ok([a, b]) => hooks.custom_response_shared(a, b, c, closing, response.share),
             Err(_) => (0.0, det_max(closing, 0.0)),
         };
     }

@@ -144,13 +144,39 @@ pub async fn start_fixture(exit_after_frames: u32) -> Result<WebGame, JsValue> {
 }
 
 /// Destroys `game`, then waits one browser macrotask and one animation frame so callbacks scheduled
-/// before teardown have run (and been refused). Resolves to the final [`WebGame::status`].
+/// before teardown have run (and been refused). A hidden page gets no animation frames, so there the
+/// wait ends without one. Resolves to the final [`WebGame::status`].
 #[wasm_bindgen]
 pub async fn teardown(game: WebGame) -> Result<String, JsValue> {
     game.destroy();
     macrotask(0)?.await?;
-    animation_frame()?.await?;
+    frame_or_hidden().await?;
     Ok(game.status())
+}
+
+/// How often [`frame_or_hidden`] looks whether the page is hidden while no frame comes.
+const HIDDEN_CHECK_MS: i32 = 100;
+
+/// Waits for one animation frame, or until the page is hidden: the browser calls no frame callback
+/// then, for as long as the page stays hidden.
+async fn frame_or_hidden() -> Result<(), JsValue> {
+    let window = window()?;
+    let mut request = Err(JsValue::UNDEFINED);
+    let frame = js_sys::Promise::new(&mut |resolve, _reject| {
+        request = window.request_animation_frame(&resolve);
+    });
+    let request = request?;
+    loop {
+        let check = timer(HIDDEN_CHECK_MS)?;
+        let first = js_sys::Promise::race(&js_sys::Array::of2(&frame, &check));
+        // A frame resolves with its timestamp, the timer with `undefined`.
+        if !JsFuture::from(first).await?.is_undefined() {
+            return Ok(());
+        }
+        if window.document().is_some_and(|document| document.hidden()) {
+            return window.cancel_animation_frame(request);
+        }
+    }
 }
 
 fn animation_frame() -> Result<JsFuture, JsValue> {
@@ -168,6 +194,11 @@ fn animation_frame() -> Result<JsFuture, JsValue> {
 }
 
 fn macrotask(ms: i32) -> Result<JsFuture, JsValue> {
+    timer(ms).map(JsFuture::from)
+}
+
+/// A promise the browser resolves with `undefined` after `ms` milliseconds.
+fn timer(ms: i32) -> Result<js_sys::Promise, JsValue> {
     let window = window()?;
     let mut failure = None;
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
@@ -177,7 +208,7 @@ fn macrotask(ms: i32) -> Result<JsFuture, JsValue> {
     });
     match failure {
         Some(error) => Err(error),
-        None => Ok(JsFuture::from(promise)),
+        None => Ok(promise),
     }
 }
 

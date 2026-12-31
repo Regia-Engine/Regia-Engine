@@ -298,6 +298,7 @@ pub(crate) fn frame(world: &mut World, params: &Value, id: Value, reply: Sender<
         encode_and_reply(picture, id, reply);
         return Outcome::Deferred;
     }
+    let limit = crate::seeing::capture_limit(params);
     let Some(mut requests) = world.get_resource_mut::<regia_render::ScreenshotRequests>() else {
         return Outcome::Done(Err(RpcError::new(
             protocol::UNSUPPORTED,
@@ -306,8 +307,10 @@ pub(crate) fn frame(world: &mut World, params: &Value, id: Value, reply: Sender<
             "add regia_render::RenderPlugin, or fill regia_agent::play_view::FrameFeed",
         )));
     };
-    requests.request(
+    requests.request_within(
         None,
+        regia_render::ScreenshotOptions::default(),
+        limit,
         Box::new(move |result| {
             if crate::server::take_abandoned(&reply) {
                 return;
@@ -326,10 +329,8 @@ pub(crate) fn frame(world: &mut World, params: &Value, id: Value, reply: Sender<
                     reply,
                 ),
                 Err(e) => {
-                    let _ = reply.send(Response::err(
-                        id,
-                        RpcError::internal(format!("capture failed: {e}")),
-                    ));
+                    let other = RpcError::internal(format!("capture failed: {e}"));
+                    let _ = reply.send(Response::err(id, crate::seeing::capture_error(&e, other)));
                 }
             }
         }),

@@ -47,5 +47,5 @@ fields are not tested.
 cargo test -p regia_phys_core --lib query::sphere_entry
 cargo test -p regia_phys_core --lib history::tests
 cargo test -p regia_detsim --lib projectile::hull_scan
-cargo test -p regia_agent --lib det_projectile_hull
+cargo test -p regia_agent_sim --lib det_projectile_hull
 ```

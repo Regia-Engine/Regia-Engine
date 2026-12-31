@@ -272,14 +272,9 @@ fn alive(pid: u32) -> bool {
 
 /// Whether `pid` is gone or a zombie (an orphan the launcher does not own is reaped by init on its
 /// own time; it must not still be *running*).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn not_running(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(stat) => stat
-            .rsplit_once(") ")
-            .is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X')),
-    }
+    !regia_test_utils::process::process_running(pid)
 }
 
 fn status(world: &mut World) -> Value {
@@ -452,7 +447,7 @@ fn standalone_launch_cooks_builds_streams_the_game_and_stop_kills_its_tree() {
     let stopped = call(&mut world, "editor.launch_stop", json!({})).expect("launch_stop");
     assert_eq!(stopped["stopped"], true);
     assert!(!alive(game), "Stop killed and reaped the game");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     assert!(not_running(grandchild), "Stop killed the game's process group");
     assert_eq!(status(&mut world)["state"], "stopped");
     drop(world);
@@ -597,9 +592,9 @@ fn step_tree_gone(root: &Path, name: &str) -> bool {
     if alive(child) {
         return false;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let gone = || not_running(grandchild);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let gone = || !alive(grandchild);
     let guard = std::time::Instant::now() + HANG_GUARD;
     while !gone() {

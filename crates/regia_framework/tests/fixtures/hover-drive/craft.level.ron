@@ -1,0 +1,18 @@
+SceneFile(
+    format_version: 16,
+    entities: [(
+        guid: "66773f4c-e7ce-4a00-b177-64cc91c7d490",
+        name: "Survey craft",
+        components: {
+            "regia_framework::det_hover::SceneHoverHull": (),
+            "regia_framework::det_hover::DetHoverId": (17),
+            "regia_framework::hover_drive_audio::HoverDriveSound": (
+                patch: "audio/hover-drive.audiopatch.ron",
+                energy: 0.8,
+                spool_up_secs: 0.2,
+                spool_down_secs: 0.6,
+                range_m: 300.0,
+            ),
+        },
+    )],
+)

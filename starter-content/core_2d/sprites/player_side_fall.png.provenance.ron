@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_side_fall.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 103,
+        params_hash: "b3:c68e4028b924f8db1a425595e28f4e8588d954ceedb31379a0ba404f97e815ab",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:f4bf20e636a4c94bdcbf291aae96e0f933df61502efeb39b8647ef7c946ef45c",
+)

@@ -147,7 +147,7 @@ Returns `{ remaining_layers, clip, key_frame_count, simulated_steps, canonical_k
 
 - `cargo test -p regia_animation --test dynamics_layer_acceptance` (disabled zero-world check, kinematic push & velocity caps, anchored locked-by-default & hinged drive, FK articulation shape guess / extend / first-joint limits, directional wind turbulence, body-to-body & attractor joints, stack polish & flatten modes, Strict canonical key-byte golden, runtime ECS order alongside spring bones).
 - `cargo test -p regia_animation --release --test dynamics_layer_acceptance bench_32_link_chain_60hz_4_substeps -- --ignored --nocapture` (32-link chain cost measurement, recorded in `docs/perf-log.md`).
-- `cargo test -p regia_agent --lib anim_dynamics` (`anim.dynamics_list`, `anim.dynamics_set_enabled`, `anim.dynamics_bake`).
+- `cargo test -p regia_agent_sim --lib anim_dynamics` (`anim.dynamics_list`, `anim.dynamics_set_enabled`, `anim.dynamics_bake`).
 - `cargo test -p regia_editor --lib anim::dynamics_panel` (full editor authoring, gizmo visibility, flatten, and undo round-trip).
 
 ## Editor request examples

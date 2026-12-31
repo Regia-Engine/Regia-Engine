@@ -294,7 +294,7 @@ Errors carry the protocol code (`F0002` bad parameters, `F0003` not found) and a
 | `root_route_unknown` | `route` is not one of the four route names. |
 | `bad_number`, `bad_string`, `bad_bool`, `bad_id` | A parameter has the wrong type. |
 | `bad_path` | An asset path is absolute, has `..` or `:`, names a Windows reserved device (`NUL`, `CON`, …), has the wrong suffix, or resolves outside the project. |
-| `montage_unknown_asset` | The montage, child montage or parent file cannot be read. |
+| `montage_unknown_asset` | The montage, child montage or parent file cannot be read, is not a regular file or is over 16 MiB. |
 | `montage_bad_edit` | The edit is wrong: unknown `op`, index out of range, unknown name, nothing to undo, a clip length the edit needs but cannot know, a timing edit on a child montage. |
 | `montage_read_only` | The edit would rewrite a read-only file (the table, or a referencing montage or anim graph); nothing changed. |
 | `slot_in_use` | Delete of a slot montages or graph `Slot` nodes still name (pass `force`). |

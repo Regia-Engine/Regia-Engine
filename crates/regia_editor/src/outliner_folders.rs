@@ -281,13 +281,68 @@ fn set_command(
     .map_err(|e| FolderError::Command(e.to_string()))
 }
 
-/// Applies `commands` and pushes them as one undo entry named `label` (nothing when empty).
-fn push_batch(world: &mut World, label: String, mut commands: Vec<Box<dyn EditorCommand>>) {
-    if commands.is_empty() {
+/// The empty folders of the session.
+fn session_folders(world: &World) -> BTreeSet<String> {
+    world
+        .get_resource::<OutlinerFolders>()
+        .map(|folders| folders.empty.clone())
+        .unwrap_or_default()
+}
+
+/// The change a folder edit makes to the list of empty folders. Only the difference is kept: an
+/// undo leaves the folders made in between alone.
+struct EmptyFolders {
+    removed: BTreeSet<String>,
+    added: BTreeSet<String>,
+}
+
+impl EmptyFolders {
+    fn swap(world: &mut World, out: &BTreeSet<String>, back: &BTreeSet<String>) {
+        let mut session = world.get_resource_or_insert_with(OutlinerFolders::default);
+        session.empty.retain(|path| !out.contains(path));
+        session.empty.extend(back.iter().cloned());
+    }
+}
+
+impl EditorCommand for EmptyFolders {
+    fn apply(&mut self, world: &mut World) {
+        Self::swap(world, &self.removed, &self.added);
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        Self::swap(world, &self.added, &self.removed);
+    }
+
+    fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+        false
+    }
+
+    fn description(&self) -> String {
+        "Change empty folders".to_string()
+    }
+}
+
+/// Applies `planned` and the list of empty folders `empty`, and pushes them as one undo entry
+/// named `label` (nothing when neither changes anything).
+fn push_batch(
+    world: &mut World,
+    label: String,
+    mut planned: Vec<Box<dyn EditorCommand>>,
+    empty: &BTreeSet<String>,
+) {
+    let before = session_folders(world);
+    if before != *empty {
+        planned.push(Box::new(EmptyFolders {
+            removed: before.difference(empty).cloned().collect(),
+            added: empty.difference(&before).cloned().collect(),
+        }));
+    }
+    if planned.is_empty() {
         return;
     }
-    for command in &mut commands {
-        command.apply(world);
+    let mut commands = Vec::with_capacity(planned.len());
+    for command in planned {
+        crate::command::apply_next(world, &mut commands, command);
     }
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.push(Box::new(CommandBatch { label, commands }));
@@ -373,12 +428,12 @@ pub fn move_to_folder(
         (None, 1) => "Move out of folder".to_string(),
         (None, n) => format!("Move {n} entities out of folders"),
     };
-    push_batch(world, label, commands);
-    let mut session = world.get_resource_or_insert_with(OutlinerFolders::default);
-    session.empty.extend(left);
+    let mut empty = session_folders(world);
+    empty.extend(left);
     if let Some(path) = &folder {
-        session.empty.retain(|p| !is_within(path, p));
+        empty.retain(|p| !is_within(path, p));
     }
+    push_batch(world, label, commands, &empty);
     Ok(moved)
 }
 
@@ -409,10 +464,7 @@ pub fn rename_folder(world: &mut World, from: &str, to: &str) -> Result<usize, F
         commands.push(set_command(world, entity, Some(&renamed(&path)))?);
         count += 1;
     }
-    push_batch(world, format!("Rename folder {from} to {to}"), commands);
-    let mut session = world.get_resource_or_insert_with(OutlinerFolders::default);
-    let empty: Vec<String> = session.empty.iter().cloned().collect();
-    session.empty = empty
+    let empty = session_folders(world)
         .into_iter()
         .map(|path| {
             if is_within(&path, &from) {
@@ -422,6 +474,7 @@ pub fn rename_folder(world: &mut World, from: &str, to: &str) -> Result<usize, F
             }
         })
         .collect();
+    push_batch(world, format!("Rename folder {from} to {to}"), commands, &empty);
     Ok(count)
 }
 
@@ -452,14 +505,12 @@ pub fn delete_folder(world: &mut World, path: &str) -> Result<usize, FolderError
         commands.push(set_command(world, entity, lifted(&member).as_deref())?);
         count += 1;
     }
-    push_batch(world, format!("Delete folder {path}"), commands);
-    let mut session = world.get_resource_or_insert_with(OutlinerFolders::default);
-    let empty: Vec<String> = session.empty.iter().cloned().collect();
-    session.empty = empty
+    let empty = session_folders(world)
         .into_iter()
         .filter(|p| *p != path)
         .filter_map(|p| if is_within(&p, &path) { lifted(&p) } else { Some(p) })
         .collect();
+    push_batch(world, format!("Delete folder {path}"), commands, &empty);
     Ok(count)
 }
 
@@ -745,5 +796,51 @@ mod tests {
         let text = file.to_ron_string().expect("ron");
         assert!(text.contains("EditorFolder"), "{text}");
         assert!(text.contains("\"Lights\""), "{text}");
+    }
+
+    /// Moving out of a folder, renaming and deleting one change the list of empty folders in the
+    /// same undo step, an empty folder's included; undo and redo keep a folder made in between.
+    #[test]
+    fn undo_puts_the_empty_folders_back() {
+        use crate::command::{redo_world, undo_world};
+        let list = |world: &World| all_folders(world).into_iter().collect::<Vec<_>>();
+        let mut app = app();
+        let world = app.world_mut();
+        let lamp = spawn(world, "Lamp");
+        create_folder(world, "Lights/Spare").expect("create");
+        move_to_folder(world, &[lamp], Some("Lights/Street")).expect("move");
+
+        rename_folder(world, "Lights", "Lamps").expect("rename");
+        assert_eq!(list(world), ["Lamps", "Lamps/Spare", "Lamps/Street"]);
+        assert!(undo_world(world));
+        assert_eq!(list(world), ["Lights", "Lights/Spare", "Lights/Street"]);
+        assert!(redo_world(world));
+        assert_eq!(list(world), ["Lamps", "Lamps/Spare", "Lamps/Street"]);
+
+        delete_folder(world, "Lamps").expect("delete");
+        assert_eq!(list(world), ["Spare", "Street"]);
+        create_folder(world, "Between").expect("create");
+        assert!(undo_world(world));
+        assert_eq!(list(world), ["Between", "Lamps", "Lamps/Spare", "Lamps/Street"]);
+
+        // Leaving a folder keeps it listed; undoing that leaves no empty copy behind.
+        move_to_folder(world, &[lamp], None).expect("move out");
+        assert!(list(world).contains(&"Lamps/Street".to_string()));
+        assert!(undo_world(world));
+        assert!(
+            world
+                .resource::<OutlinerFolders>()
+                .empty
+                .iter()
+                .all(|p| p != "Lamps/Street")
+        );
+
+        // A folder with no entities: its rename and its delete are steps of their own.
+        let depth = world.resource::<UndoStack>().undo_depth();
+        delete_folder(world, "Between").expect("delete");
+        rename_folder(world, "Lamps/Spare", "Lamps/Old").expect("rename");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 2);
+        assert!(undo_world(world) && undo_world(world));
+        assert_eq!(list(world), ["Between", "Lamps", "Lamps/Spare", "Lamps/Street"]);
     }
 }

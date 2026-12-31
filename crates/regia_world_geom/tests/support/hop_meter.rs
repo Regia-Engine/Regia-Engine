@@ -72,7 +72,7 @@ pub struct Meter {
     pub ticks: u32,
     /// Ticks [`TunnelsState::underground`] was true for the body's position.
     pub underground: u32,
-    /// Waypoints the polyline finished (the whole route, for this kinematic drive).
+    /// Waypoints the body stood on, the start included.
     pub reached: usize,
     /// Waypoints in the route.
     pub len: usize,
@@ -86,7 +86,8 @@ pub struct Meter {
 ///
 /// `surface(x, z, y)` is the floor under a body at that point (the Stage A mouth test passes
 /// `sample_move_floor`). `underground` is the tunnel arm's covered-gallery test at `[x, y, z]`.
-/// The body stands on the surface it just read. The route is finished; `reached` equals `len`.
+/// The body stands on the surface it just read. A waypoint is reached when a leg ends on it (within
+/// 1 mm) over a surface with a finite height.
 pub fn drive(
     surface: &dyn Fn(f32, f32, f32) -> f32,
     underground: &dyn Fn([f32; 3]) -> bool,
@@ -97,18 +98,17 @@ pub fn drive(
     let step = speed / TICK_HZ;
     let mut m = Meter {
         len: route.len(),
-        reached: route.len(),
         low: f32::INFINITY,
         high: f32::NEG_INFINITY,
         ..Meter::default()
     };
     if route.is_empty() {
-        m.reached = 0;
         return m;
     }
     let mut feet = surface(route[0][0], route[0][1], start_y);
     m.low = feet;
     m.high = feet;
+    m.reached = usize::from(feet.is_finite());
     let mut pos = route[0];
     for leg in route.windows(2) {
         let (a, b) = (leg[0], leg[1]);
@@ -144,6 +144,10 @@ pub fn drive(
             }
             pos = next;
             feet = next_feet;
+        }
+        let miss = [pos[0] - b[0], pos[1] - b[1]];
+        if feet.is_finite() && math::sqrt(miss[0] * miss[0] + miss[1] * miss[1]) < 0.001 {
+            m.reached += 1;
         }
     }
     m

@@ -24,45 +24,55 @@
 //! Provenance: rapier3d public API (Apache-2.0), rapier.rs/docs — rigid-body/collider
 //! builders and setters, the step pipeline; the sync layout is Regia Engine's per the spec.
 
-use rapier3d::dynamics::{MassProperties, RigidBodyActivation, RigidBodyType};
-use rapier3d::geometry::{InteractionGroups, SharedShape};
+use rapier3d::geometry::SharedShape;
 use regia_app::FixedTime;
+use regia_core::math::det::quat_mul;
 use regia_core::math::{Affine3A, Quat, Vec3};
+use regia_ecs::ecs::lifecycle::HookContext;
+use regia_ecs::ecs::world::DeferredWorld;
 use regia_ecs::prelude::*;
-use regia_ecs::spawn_order::{SpawnKey, SpawnOrder};
+use regia_ecs::spawn_order::{SpawnKey, SpawnOrder, SpawnOrderRemoval};
 use regia_scene::layers::LayerParked;
 use regia_scene::level::LevelSettings;
 use regia_scene::{GlobalTransform, Transform};
 use tracing::{debug_span, instrument};
 
+use crate::aero::AircraftController;
 use crate::backend::{BodyDesc, BodyOps, EventSource, ImpulseOutcome, ShapeOps, StepParams, WorldBackend};
 use crate::components::{
-    BodyKind, Collider as ColliderComp, ColliderHandle, ColliderShape, DebrisTag, ExternalForce,
+    BodyHandle, BodyKind, Collider as ColliderComp, ColliderHandle, ColliderShape, DebrisTag, ExternalForce,
     ExternalImpulse, Joint, JointHandle, Mass, PhysicsPose, PreviousPhysicsPose, RigidBody as BodyComp,
-    RigidBodyHandle, Teleport, Velocity,
+    Teleport, Velocity,
 };
-use crate::convert::{from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
+use crate::convert::{to_rapier_pose, to_rapier_vec3};
 use crate::events::{
     BodySlept, BodyWoke, CollisionEnded, CollisionStarted, ContactForce, JointBroken, PhysicsEvent,
     TriggerEnter, TriggerExit,
 };
 use crate::hover::HoverController;
 use crate::layers::PhysicsLayers;
+use crate::multirotor::MultirotorController;
 use crate::vehicle::VehicleController;
-use crate::world::{BodyBudget, Gravity, PhysicsSettings, PhysicsWorld};
+use crate::vehicle_trailer::TrailerController;
+use crate::world::{BodyBudget, BodyRemovalBatch, Gravity, PhysicsSettings, PhysicsWorld};
 
 // ---------------------------------------------------------------------------
 // Shape conversion (spec 15 § 2 ColliderShape)
 // ---------------------------------------------------------------------------
-
+/// Returns `true` when `shape` has valid parameters and can be built by the physics backend
+/// (ADR-16908).
+#[must_use]
+pub fn validate_shape(shape: &ColliderShape) -> bool {
+    shape_to_shared_shape(shape).is_some()
+}
 /// Converts a [`ColliderShape`] to a rapier [`SharedShape`]. Returns `None` if the shape is
-/// empty or invalid.
+/// empty or invalid (crate-private).
 ///
 /// Capsule/cylinder/cone are built +Y-aligned; pair with [`shape_axis_rotation`] to place
 /// them on their configured axis.
 ///
 /// Provenance: rapier3d public API (Apache-2.0), rapier.rs/docs.
-pub fn shape_to_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
+pub(crate) fn shape_to_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
     if !shape_params_valid(shape) {
         return None;
     }
@@ -143,14 +153,16 @@ pub fn shape_to_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
                     tracing::warn!(index, "compound collider child is invalid");
                     return None;
                 };
-                let pose = to_rapier_pose(offset.translation, offset.rotation * shape_axis_rotation(child));
+                let pose = to_rapier_pose(
+                    offset.translation,
+                    quat_mul(offset.rotation, shape_axis_rotation(child)),
+                );
                 rapier_shapes.push((pose, shared));
             }
             Some(SharedShape::compound(rapier_shapes))
         }
     }
 }
-
 /// Whether a shape's numbers can build a collider: sizes finite and not negative (zero is a legal,
 /// if useless, size), points and offsets finite, trimesh indices inside the vertex list. A
 /// heightfield may hold NaN (a hole) but not infinity.
@@ -182,7 +194,6 @@ fn shape_params_valid(shape: &ColliderShape) -> bool {
         }),
     }
 }
-
 /// The local rotation that turns a +Y-aligned shape into its configured axis.
 pub fn shape_axis_rotation(shape: &ColliderShape) -> Quat {
     match shape {
@@ -196,7 +207,6 @@ pub fn shape_axis_rotation(shape: &ColliderShape) -> Quat {
 // ---------------------------------------------------------------------------
 // Helpers shared by the sync systems
 // ---------------------------------------------------------------------------
-
 /// The world pose of `transform`, composed with `parent`'s global transform when set.
 fn world_pose(transform: &Transform, parent: Option<&GlobalTransform>) -> (Vec3, Quat) {
     let Some(parent) = parent else {
@@ -205,7 +215,6 @@ fn world_pose(transform: &Transform, parent: Option<&GlobalTransform>) -> (Vec3,
     let global = parent.mul_transform(transform).to_transform();
     (global.translation, global.rotation)
 }
-
 /// Whether a world pose is safe to hand rapier: every translation and rotation component
 /// finite (ADR-1507, the body-pose half of ADR-383's "not done"). A non-finite pose is
 /// dropped at this seam — rapier would spread it through contacts into every body it
@@ -213,14 +222,12 @@ fn world_pose(transform: &Transform, parent: Option<&GlobalTransform>) -> (Vec3,
 fn finite_pose(pose: &(Vec3, Quat)) -> bool {
     pose.0.is_finite() && pose.1.is_finite()
 }
-
 /// The identity pose a body falls back to when its spawn `Transform` was non-finite: the
 /// body must still exist (colliders and joints reference its handle), but it starts parked
 /// at the origin instead of poisoning the solver.
 fn origin_pose() -> (Vec3, Quat) {
     (Vec3::ZERO, Quat::IDENTITY)
 }
-
 /// The pose a new body hands rapier, and whether a bad input was dropped (counted once,
 /// ADR-1507). A non-finite pose parks the body at the origin; a finite rotation goes through
 /// `solver_rotation`, so a non-unit quaternion is normalized and a zero one becomes the identity
@@ -236,7 +243,6 @@ fn spawn_pose(pose: (Vec3, Quat)) -> ((Vec3, Quat), bool) {
         None => ((pose.0, Quat::IDENTITY), true),
     }
 }
-
 /// `q` scaled to unit length, or `None` when its length is zero or not finite (glam 0.33's `Quat`
 /// has no `try_normalize`). It is `Quat::normalize` itself, checked afterwards: `Vec4::try_normalize`
 /// multiplies by the reciprocal length and rounds differently, which moved the determinism pins.
@@ -244,7 +250,6 @@ fn unit_quat(q: Quat) -> Option<Quat> {
     let unit = q.normalize();
     unit.is_finite().then_some(unit)
 }
-
 /// A rotation rapier may take as a body's pose: unit length within rendering tolerance passes
 /// bit for bit (renormalizing a unit quaternion would round it and move the determinism pins),
 /// a finite non-unit one is normalized, and a zero or non-finite one is `None` (the caller drops
@@ -259,7 +264,6 @@ fn solver_rotation(q: Quat) -> Option<Quat> {
     }
     unit_quat(q)
 }
-
 /// A world pose converted back to the entity's local `Transform` when it has a parent.
 ///
 /// Physics bodies are recommended to be hierarchy roots (spec 15 § 1); parented bodies use
@@ -280,7 +284,6 @@ pub(crate) fn local_pose(world: (Vec3, Quat), parent: Option<&GlobalTransform>) 
     let rotation = unit_quat(rotation)?;
     (translation.is_finite() && rotation.is_finite()).then_some((translation, rotation))
 }
-
 /// An explicit mass the solver may take.
 ///
 /// Parry stores `1/x` for every non-zero component and `0` for zero. A negative mass makes
@@ -300,7 +303,6 @@ pub(crate) fn explicit_mass_usable(mass: f32, center_of_mass: Vec3, principal_in
 // ---------------------------------------------------------------------------
 // ECS → rapier: additions
 // ---------------------------------------------------------------------------
-
 /// Query for new `RigidBody` components (spec 15 § 1 sync step 1).
 type NewBodiesQuery<'w, 's> = Query<
     'w,
@@ -312,9 +314,8 @@ type NewBodiesQuery<'w, 's> = Query<
         Option<&'static Transform>,
         Option<&'static ChildOf>,
     ),
-    (Without<RigidBodyHandle>, Without<LayerParked>),
+    (Without<BodyHandle>, Without<LayerParked>),
 >;
-
 /// Query for legacy M14 debris bodies (`BodyKind` without the new `RigidBody`).
 type LegacyBodiesQuery<'w, 's> = Query<
     'w,
@@ -325,15 +326,13 @@ type LegacyBodiesQuery<'w, 's> = Query<
         Option<&'static Transform>,
         Option<&'static ChildOf>,
     ),
-    (Without<RigidBodyHandle>, Without<BodyComp>, Without<LayerParked>),
+    (Without<BodyHandle>, Without<BodyComp>, Without<LayerParked>),
 >;
-
 /// Sort key that puts entities in spawn (index) order. `Entity`'s own `Ord` is not index
 /// order (the index is stored inverted), so sort on the index explicitly.
 pub(crate) fn entity_order(entity: Entity) -> (u32, u64) {
     (entity.index().index(), entity.to_bits())
 }
-
 /// Sort key for rapier insertion: the order `C` arrived in the world ([`SpawnOrder`], kept by
 /// the hooks `PhysicsPlugin` installs), then `entity_order`. Entity ids alone are not
 /// repeatable: `Commands::spawn` reserves them when the command is recorded, so two spawning
@@ -347,19 +346,16 @@ pub(crate) fn spawn_key<C: Component>(order: Option<&SpawnOrder<C>>, entity: Ent
         }
     }
 }
-
 /// Arrival order of `RigidBody` and legacy `BodyKind` (ADR-1347).
 type BodySpawnOrders<'w> = (
     Option<Res<'w, SpawnOrder<BodyComp>>>,
     Option<Res<'w, SpawnOrder<BodyKind>>>,
 );
-
 /// Arrival order of `Collider` and legacy `ColliderShape` (ADR-1347).
 type ColliderSpawnOrders<'w> = (
     Option<Res<'w, SpawnOrder<ColliderComp>>>,
     Option<Res<'w, SpawnOrder<ColliderShape>>>,
 );
-
 /// Creates rapier bodies for new `RigidBody` (and legacy M14 `BodyKind`) components.
 #[instrument(skip_all, target = "regia_physics")]
 pub fn sync_added_bodies(
@@ -370,7 +366,6 @@ pub fn sync_added_bodies(
     (body_order, legacy_order): BodySpawnOrders,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_added_bodies").entered();
     // Non-finite inputs dropped in this pass (poses fallen back to the origin, body fields
     // substituted with defaults); added to the world's counter once the field borrows end.
     let mut non_finite = 0u64;
@@ -419,12 +414,11 @@ pub fn sync_added_bodies(
     }
     physics.non_finite_inputs += non_finite;
 }
-
 /// Query for new user `Collider` components.
 type NewCollidersQuery<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static ColliderComp, Option<&'static RigidBodyHandle>),
+    (Entity, &'static ColliderComp, Option<&'static BodyHandle>),
     (
         Without<ColliderHandle>,
         Without<LayerParked>,
@@ -432,15 +426,13 @@ type NewCollidersQuery<'w, 's> = Query<
         Without<regia_scene::streaming::TerrainTileCollision>,
     ),
 >;
-
 /// Query for legacy M14 debris colliders (`ColliderShape` on a body entity).
 type LegacyCollidersQuery<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static ColliderShape, &'static RigidBodyHandle),
+    (Entity, &'static ColliderShape, &'static BodyHandle),
     (Without<ColliderHandle>, Without<ColliderComp>),
 >;
-
 /// Creates rapier colliders for new `Collider` components, attaching child-entity colliders
 /// to the nearest ancestor body (compound, spec 15 § 2).
 #[instrument(skip_all, target = "regia_physics")]
@@ -450,13 +442,12 @@ pub fn sync_added_colliders(
     layers: Res<PhysicsLayers>,
     new_colliders: NewCollidersQuery,
     legacy_colliders: LegacyCollidersQuery,
-    handles: Query<&'static RigidBodyHandle>,
+    handles: Query<&'static BodyHandle>,
     child_of: Query<&'static ChildOf>,
     transforms: Query<&'static Transform>,
     (collider_order, legacy_order): ColliderSpawnOrders,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_added_colliders").entered();
     let mut non_finite = 0u64;
 
     // Spawn order (see `sync_added_bodies`): collider handles and broad-phase order follow it.
@@ -515,7 +506,6 @@ pub fn sync_added_colliders(
     }
     physics.non_finite_inputs += non_finite;
 }
-
 /// The collider's offset from its body: the user offset composed with the chain of local
 /// transforms between the collider entity and the body entity (compound colliders).
 ///
@@ -526,7 +516,7 @@ pub fn sync_added_colliders(
 fn composed_collider_offset(
     entity: Entity,
     collider: &ColliderComp,
-    handles: &Query<&'static RigidBodyHandle>,
+    handles: &Query<&'static BodyHandle>,
     child_of: &Query<&'static ChildOf>,
     transforms: &Query<&'static Transform>,
 ) -> (Transform, bool) {
@@ -550,20 +540,18 @@ fn composed_collider_offset(
     }
     (offset, skipped_non_finite)
 }
-
 /// Whether `shape` is a triangle mesh and `body` is a dynamic body: spec 15 § 2 allows
 /// triangle meshes on static and kinematic bodies only.
-fn is_dynamic_trimesh(physics: &PhysicsWorld, body: RigidBodyHandle, shape: &ColliderShape) -> bool {
+fn is_dynamic_trimesh(physics: &PhysicsWorld, body: BodyHandle, shape: &ColliderShape) -> bool {
     matches!(shape, ColliderShape::TriMesh { .. }) && physics.body_is_dynamic(body)
 }
-
 /// Walks the `ChildOf` chain from `entity` (exclusive) up to the nearest ancestor with a
 /// rapier body.
 fn find_ancestor_body(
     entity: Entity,
-    handles: &Query<&'static RigidBodyHandle>,
+    handles: &Query<&'static BodyHandle>,
     child_of: &Query<&'static ChildOf>,
-) -> Option<RigidBodyHandle> {
+) -> Option<BodyHandle> {
     let mut current = child_of.get(entity).ok().map(|p| p.parent());
     let mut guard = 0;
     while let Some(ancestor) = current {
@@ -578,7 +566,6 @@ fn find_ancestor_body(
     }
     None
 }
-
 /// Re-applies the interaction groups of every existing rapier collider when the
 /// [`PhysicsLayers`] table is replaced mid-run (the editor's collision-matrix write, a
 /// scripted layer flip). Colliders created before the new table kept the groups they were
@@ -598,57 +585,13 @@ pub fn sync_layer_table_changes(
     if !layers.is_changed() {
         return;
     }
-    let _span = debug_span!("sync_layer_table_changes").entered();
 
-    // Compute every new group first, in handle order, so the write sequence below is
-    // deterministic run to run.
-    let mut updates: Vec<(rapier3d::geometry::ColliderHandle, InteractionGroups)> = Vec::new();
-    let mut categories: Vec<(rapier3d::geometry::ColliderHandle, u32)> = Vec::new();
-    for (handle, collider) in physics.colliders.iter() {
-        let Some(&entity) = physics.collider_entities.get(&handle) else {
-            continue;
-        };
-        let Ok(comp) = collider_comps.get(entity) else {
-            // A rapier collider without the ECS component (legacy `ColliderShape` debris
-            // shapes): built with rapier's default groups, never carried layer groups.
-            continue;
-        };
-        let groups = layers.interaction_groups(&comp.layer);
-        if physics.query_only.contains_key(&handle) {
-            // A query-only collider keeps empty groups; only its query category follows the
-            // layer table.
-            categories.push((handle, groups.memberships.bits()));
-            continue;
-        }
-        if collider.collision_groups() != groups || collider.solver_groups() != groups {
-            updates.push((handle, groups));
-        }
-    }
-    for (handle, category) in categories {
-        physics.query_only.insert(handle, category);
-    }
-
-    for (handle, groups) in updates {
-        // The parent body is woken: rapier does not wake a sleeping body when its collider's
-        // groups change, and a pair switched off must drop the contact that held the body
-        // asleep (the same reasoning as the gravity-change wake in `step_physics`).
-        let PhysicsWorld {
-            colliders,
-            islands,
-            bodies,
-            ..
-        } = &mut *physics;
-        let Some(collider) = colliders.get_mut(handle) else {
-            continue;
-        };
-        collider.set_collision_groups(groups);
-        collider.set_solver_groups(groups);
-        if let Some(body) = collider.parent() {
-            islands.wake_up(bodies, body, true);
-        }
+    {
+        crate::backend::phys_v2::apply_layer_table_changes_own(&mut physics, &layers, |entity| {
+            collider_comps.get(entity).ok().map(|comp| comp.layer)
+        });
     }
 }
-
 /// Pushes changed `Collider` fields (shape, offset, material, sensor, layer, events) by
 /// rebuilding the rapier collider (spec 15 § 1).
 #[instrument(skip_all, target = "regia_physics")]
@@ -658,12 +601,11 @@ pub fn sync_collider_changes(
     layers: Res<PhysicsLayers>,
     changed: Query<(Entity, &'static ColliderComp, &'static ColliderHandle), Changed<ColliderComp>>,
     added: Query<(), Added<ColliderComp>>,
-    handles: Query<&'static RigidBodyHandle>,
+    handles: Query<&'static BodyHandle>,
     child_of: Query<&'static ChildOf>,
     transforms: Query<&'static Transform>,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_collider_changes").entered();
     let mut non_finite = 0u64;
     // Not archetype order, and not entity ids (thread timing under parallel `Commands::spawn`):
     // each rebuild hands out a fresh rapier handle, and the order decides the broad phase and
@@ -718,40 +660,44 @@ pub fn sync_collider_changes(
 // ---------------------------------------------------------------------------
 // ECS → rapier: parked data layers
 // ---------------------------------------------------------------------------
-
 /// Left on an entity whose rapier objects went away because it was parked, so the entity's
 /// [`Velocity`] goes back into the rebuilt body when it is live again.
 #[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ParkedPhysics;
-
-/// Entities that leave the rapier world because they were parked. A vehicle or hover craft stays:
-/// its controller owns the chassis handle and would not rebuild it.
+/// Entities that leave the rapier world because they were parked. A craft with a controller stays:
+/// the controller owns the chassis handle and would not rebuild it.
 type ParkingQuery<'w, 's> = Query<
     'w,
     's,
-    (Entity, Option<&'static RigidBodyHandle>),
+    (Entity, Option<&'static BodyHandle>),
     (
         With<LayerParked>,
-        Or<(With<RigidBodyHandle>, With<ColliderHandle>, With<BodyComp>)>,
+        Or<(With<BodyHandle>, With<ColliderHandle>, With<BodyComp>)>,
         Without<VehicleController>,
         Without<HoverController>,
+        Without<AircraftController>,
+        Without<MultirotorController>,
+        Without<TrailerController>,
         Without<ParkedPhysics>,
     ),
 >;
-
 /// Entities back from a parked layer, with the velocity they left with.
 type ResumingQuery<'w, 's> =
     Query<'w, 's, (Entity, Option<&'static mut Velocity>), (With<ParkedPhysics>, Without<LayerParked>)>;
-
-/// Vehicle and hover chassis handles with whether their layer is parked: `sync_parked` disables
+/// Chassis handles of the craft that own their body, with whether their layer is parked: `sync_parked` disables
 /// them instead of removing them.
 type ParkedChassisQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static RigidBodyHandle, Has<LayerParked>),
-    Or<(With<VehicleController>, With<HoverController>)>,
+    (&'static BodyHandle, Has<LayerParked>),
+    Or<(
+        With<VehicleController>,
+        With<HoverController>,
+        With<AircraftController>,
+        With<MultirotorController>,
+        With<TrailerController>,
+    )>,
 >;
-
 /// Takes the entities of a parked data layer out of the rapier world and lets the add-sync
 /// rebuild them once they are live (spec 37 § 13: parked rigid bodies are not in the physics
 /// world). Removing the handle components goes through the usual removal records, so
@@ -762,7 +708,8 @@ type ParkedChassisQuery<'w, 's> = Query<
 /// holding its motion at the moment it left. A body parked before it ever reached rapier is marked
 /// too, so the `Velocity` it was authored with still applies on its first live step.
 ///
-/// A [`VehicleController`] or [`HoverController`] keeps its chassis, which is disabled instead:
+/// A [`VehicleController`], [`HoverController`], [`AircraftController`], [`MultirotorController`] or
+/// [`TrailerController`] keeps its chassis, which is disabled instead:
 /// the controller's suspension or thruster data is built around that handle and has no rebuild
 /// path.
 #[instrument(skip_all, target = "regia_physics")]
@@ -773,18 +720,17 @@ pub fn sync_parked(
     vehicles: ParkedChassisQuery,
     mut commands: Commands,
 ) {
-    let _span = tracing::debug_span!("sync_parked").entered();
     for (entity, handle) in &parking {
         // The motion leaves with the body, so it comes back even if nothing tracked it in ECS.
-        if let Some(rb) = handle.and_then(|handle| physics.bodies.get(handle.to_handle())) {
+        if let Some(state) = handle.and_then(|handle| physics.body_state(*handle)) {
             commands.entity(entity).insert_if_new(Velocity {
-                linear: crate::convert::from_rapier_vec3(rb.linvel()),
-                angular: crate::convert::from_rapier_vec3(rb.angvel()),
+                linear: state.linear,
+                angular: state.angular,
             });
         }
         commands
             .entity(entity)
-            .remove::<(RigidBodyHandle, ColliderHandle, PhysicsPose, PreviousPhysicsPose)>()
+            .remove::<(BodyHandle, ColliderHandle, PhysicsPose, PreviousPhysicsPose)>()
             .insert(ParkedPhysics);
     }
     for (entity, velocity) in &mut resuming {
@@ -794,10 +740,8 @@ pub fn sync_parked(
         commands.entity(entity).remove::<ParkedPhysics>();
     }
     for (handle, parked) in &vehicles {
-        if let Some(rb) = physics.bodies.get_mut(handle.to_handle())
-            && rb.is_enabled() == parked
         {
-            rb.set_enabled(!parked);
+            crate::backend::phys_v2::set_body_enabled_own(&mut physics, handle.to_handle(), !parked);
         }
     }
 }
@@ -805,10 +749,9 @@ pub fn sync_parked(
 // ---------------------------------------------------------------------------
 // ECS → rapier: removals
 // ---------------------------------------------------------------------------
-
 /// Removes rapier objects for removed components and despawned entities (spec 15 § 1).
 ///
-/// Works from the records the plugin's `Remove` observers keep in [`PhysicsWorld`] (see
+/// Works from the removal records the plugin's `on_remove` hooks keep in [`PhysicsWorld`] (see
 /// `PendingRemovals`), not from `RemovedComponents`: those messages are cleared every frame,
 /// and a frame without a fixed step would lose them. A body removed with its `RigidBody`
 /// component also strips the `ColliderHandle` of every collider that went with it, so the
@@ -816,27 +759,35 @@ pub fn sync_parked(
 #[instrument(skip_all, target = "regia_physics")]
 pub fn sync_removed(
     mut physics: ResMut<PhysicsWorld>,
-    live_handles: Query<&'static RigidBodyHandle>,
+    live_handles: Query<&'static BodyHandle>,
     live_collider_handles: Query<&'static ColliderHandle>,
     live_joint_handles: Query<(), With<JointHandle>>,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_removed").entered();
     let mut pending = std::mem::take(&mut physics.pending_removals);
     // Marker removals are `sync_joints`' to apply (it runs after this system).
     physics.pending_removals.joint_no_contacts = std::mem::take(&mut pending.joint_no_contacts);
 
     // A handle component left its entity (despawn, or physics removed it): drop the rapier
     // object it named, unless that entity has been given a different one since.
+    // A mass despawn removes its bodies as one batch: the backend takes them in one submission.
+    let bodies_span = debug_span!("sync_removed_bodies", count = pending.body_handles.len()).entered();
+    let mut batch = BodyRemovalBatch::default();
     for (entity, handle) in pending.body_handles {
         if physics.body_handle_of(entity) == Some(handle) {
-            let owners = physics.remove_body_listing_colliders(handle);
-            strip_collider_handles(owners, &live_collider_handles, &mut commands);
+            physics.remove_body_batched(handle, &mut batch);
         }
     }
+    physics.finish_body_removals(&mut batch);
+    strip_collider_handles(
+        std::mem::take(&mut batch.owners),
+        &live_collider_handles,
+        &mut commands,
+    );
+    drop(bodies_span);
     for (entity, handle) in pending.collider_handles {
         if physics.collider_handle_of(entity) == Some(handle) {
-            physics.remove_collider(handle);
+            physics.remove_collider_raw(handle);
         }
     }
     // The user removed the component while the entity lives: drop the rapier object too.
@@ -847,12 +798,12 @@ pub fn sync_removed(
             // The interpolation poses go too: the `Transform` belongs to gameplay again.
             commands
                 .entity(entity)
-                .remove::<(RigidBodyHandle, PhysicsPose, PreviousPhysicsPose)>();
+                .remove::<(BodyHandle, PhysicsPose, PreviousPhysicsPose)>();
         }
     }
     for entity in pending.colliders {
         if let Ok(handle) = live_collider_handles.get(entity) {
-            physics.remove_collider(handle.to_handle());
+            physics.remove_collider(*handle);
             commands.entity(entity).remove::<ColliderHandle>();
         }
     }
@@ -870,7 +821,6 @@ pub fn sync_removed(
         }
     }
 }
-
 /// Strips the `ColliderHandle` of each live entity whose collider left with a body, so the
 /// add-sync rebuilds the collider when a body is there again.
 fn strip_collider_handles(
@@ -884,11 +834,75 @@ fn strip_collider_handles(
         }
     }
 }
+// The removal records of bodies and colliders are component hooks, not observers: an observer
+// runs as a system (parameter fetch, resource access checks) once per removed component per
+// entity, which on a mass despawn of thousands of items costs milliseconds. A hook is one
+// function call. Both see the removals in the same order and while the component is still on
+// the entity, so the `PendingRemovals` vectors fill identically. The observers below stay as
+// the fallback when a hook slot belongs to someone else.
 
-/// Observer: a `RigidBodyHandle` is leaving its entity (removal or despawn).
+/// `on_remove` hook of `BodyHandle`: records the handle leaving its entity.
+pub(crate) fn body_handle_removed(mut world: DeferredWorld<'_>, context: HookContext) {
+    let Some(handle) = world
+        .get::<BodyHandle>(context.entity)
+        .map(|handle| handle.to_handle())
+    else {
+        return;
+    };
+    if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
+        physics
+            .pending_removals
+            .body_handles
+            .push((context.entity, handle));
+        physics.field_body_membership_dirty = true;
+    }
+}
+
+/// `on_remove` hook of `ColliderHandle`: records the handle leaving its entity.
+pub(crate) fn collider_handle_removed(mut world: DeferredWorld<'_>, context: HookContext) {
+    let Some(handle) = world
+        .get::<ColliderHandle>(context.entity)
+        .map(|handle| handle.to_handle())
+    else {
+        return;
+    };
+    if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
+        physics
+            .pending_removals
+            .collider_handles
+            .push((context.entity, handle));
+    }
+}
+
+/// Spawn-order removal callback of `RigidBody`: records the component leaving its entity.
+pub(crate) struct BodyRemovalRecord;
+
+impl SpawnOrderRemoval for BodyRemovalRecord {
+    fn removed(mut world: DeferredWorld<'_>, context: HookContext) {
+        if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
+            physics.pending_removals.bodies.push(context.entity);
+        }
+    }
+}
+
+/// Spawn-order removal callback of `Collider`: records the component leaving its entity.
+pub(crate) struct ColliderRemovalRecord;
+
+impl SpawnOrderRemoval for ColliderRemovalRecord {
+    fn removed(mut world: DeferredWorld<'_>, context: HookContext) {
+        if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
+            physics.pending_removals.colliders.push(context.entity);
+            physics.field_body_membership_dirty = true;
+        }
+    }
+}
+
+/// Observer: a `BodyHandle` is leaving its entity (removal or despawn). Used only when the
+/// component's `on_remove` hook slot was taken before the plugin could install
+/// [`body_handle_removed`].
 pub(crate) fn record_body_handle_removal(
-    on: On<Remove<RigidBodyHandle>>,
-    handles: Query<&'static RigidBodyHandle>,
+    on: On<Remove<BodyHandle>>,
+    handles: Query<&'static BodyHandle>,
     physics: Option<ResMut<PhysicsWorld>>,
 ) {
     let entity = on.event().entity;
@@ -897,10 +911,12 @@ pub(crate) fn record_body_handle_removal(
             .pending_removals
             .body_handles
             .push((entity, handle.to_handle()));
+        physics.field_body_membership_dirty = true;
     }
 }
-
-/// Observer: a `ColliderHandle` is leaving its entity (removal or despawn).
+/// Observer: a `ColliderHandle` is leaving its entity (removal or despawn). Used only when the
+/// component's `on_remove` hook slot was taken before the plugin could install
+/// [`collider_handle_removed`].
 pub(crate) fn record_collider_handle_removal(
     on: On<Remove<ColliderHandle>>,
     handles: Query<&'static ColliderHandle>,
@@ -914,28 +930,27 @@ pub(crate) fn record_collider_handle_removal(
             .push((entity, handle.to_handle()));
     }
 }
-
-/// Observer: a `RigidBody` component is leaving its entity.
+/// Observer: a `RigidBody` component is leaving its entity. Used only when spawn-order tracking
+/// of `RigidBody` was started without [`BodyRemovalRecord`].
 pub(crate) fn record_body_removal(on: On<Remove<BodyComp>>, physics: Option<ResMut<PhysicsWorld>>) {
     if let Some(mut physics) = physics {
         physics.pending_removals.bodies.push(on.event().entity);
     }
 }
-
-/// Observer: a `Collider` component is leaving its entity.
+/// Observer: a `Collider` component is leaving its entity. Used only when spawn-order tracking
+/// of `Collider` was started without [`ColliderRemovalRecord`].
 pub(crate) fn record_collider_removal(on: On<Remove<ColliderComp>>, physics: Option<ResMut<PhysicsWorld>>) {
     if let Some(mut physics) = physics {
         physics.pending_removals.colliders.push(on.event().entity);
+        physics.field_body_membership_dirty = true;
     }
 }
-
 /// Observer: a `Joint` component is leaving its entity.
 pub(crate) fn record_joint_removal(on: On<Remove<Joint>>, physics: Option<ResMut<PhysicsWorld>>) {
     if let Some(mut physics) = physics {
         physics.pending_removals.joints.push(on.event().entity);
     }
 }
-
 /// Observer: a `JointNoContacts` marker is leaving its entity. Recorded here because
 /// `sync_joints` runs on the fixed step and `RemovedComponents` loses a removal made on a frame
 /// without one (audit 11-03 ecs H1, ADR-2396).
@@ -947,7 +962,6 @@ pub(crate) fn record_joint_no_contacts_removal(
         physics.pending_removals.joint_no_contacts.push(on.event().entity);
     }
 }
-
 /// Observer: an `ExternalForce` component is leaving its entity.
 pub(crate) fn record_force_removal(on: On<Remove<ExternalForce>>, physics: Option<ResMut<PhysicsWorld>>) {
     if let Some(mut physics) = physics {
@@ -958,20 +972,18 @@ pub(crate) fn record_force_removal(on: On<Remove<ExternalForce>>, physics: Optio
 // ---------------------------------------------------------------------------
 // ECS → rapier: property changes, kinematic poses, velocity and forces
 // ---------------------------------------------------------------------------
-
 /// Query for bodies whose `RigidBody`/`Mass` components changed.
 type ChangedBodiesQuery<'w, 's> = Query<
     'w,
     's,
     (
         Entity,
-        &'static RigidBodyHandle,
+        &'static BodyHandle,
         &'static BodyComp,
         Option<&'static Mass>,
     ),
     Or<(Changed<BodyComp>, Changed<Mass>)>,
 >;
-
 /// Pushes changed `RigidBody`/`Mass` fields and applies `Teleport` markers (spec 15 § 1).
 #[instrument(skip_all, target = "regia_physics")]
 pub fn sync_body_properties(
@@ -980,7 +992,7 @@ pub fn sync_body_properties(
     teleports: Query<
         (
             Entity,
-            &'static RigidBodyHandle,
+            &'static BodyHandle,
             &'static Transform,
             Option<&'static ChildOf>,
         ),
@@ -989,124 +1001,18 @@ pub fn sync_body_properties(
     parents: Query<&'static GlobalTransform>,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_body_properties").entered();
     // Non-finite field pushes dropped in this pass, added to the world's counter after the
     // rapier body borrows end.
     let mut non_finite = 0u64;
 
     for (entity, handle, body, mass) in &changed {
-        let kind = match body.kind {
-            BodyKind::Dynamic => RigidBodyType::Dynamic,
-            BodyKind::Kinematic => RigidBodyType::KinematicPositionBased,
-            BodyKind::Static => RigidBodyType::Fixed,
-        };
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        if mass.is_none() {
-            let already_matches = physics.bodies.with_untracked(|store| {
-                let Some(rb) = store.set.get(handle.to_handle()) else {
-                    return true;
-                };
-                if rb.body_type() != kind {
-                    return false;
-                }
-                if kind != RigidBodyType::Dynamic {
-                    return true;
-                }
-                let can_sleep_matches = if !body.can_sleep {
-                    rb.activation().normalized_linear_threshold < 0.0
-                } else {
-                    rb.activation().normalized_linear_threshold >= 0.0
-                };
-                let lin_ok = !body.linear_damping.is_finite()
-                    || rb.linear_damping().to_bits() == body.linear_damping.to_bits();
-                let ang_ok = !body.angular_damping.is_finite()
-                    || rb.angular_damping().to_bits() == body.angular_damping.to_bits();
-                let grav_ok = !body.gravity_scale.is_finite()
-                    || rb.gravity_scale().to_bits() == body.gravity_scale.to_bits();
-                let no_non_finite = body.linear_damping.is_finite()
-                    && body.angular_damping.is_finite()
-                    && body.gravity_scale.is_finite();
-                no_non_finite
-                    && lin_ok
-                    && ang_ok
-                    && grav_ok
-                    && rb.is_ccd_enabled() == body.ccd
-                    && rb.locked_axes() == body.locked_axes.to_rapier()
-                    && rb.dominance_group() == body.dominance_group
-                    && can_sleep_matches
-            });
-            if already_matches {
-                continue;
-            }
-        }
-        let Some(rb) = physics.bodies.get_mut(handle.to_handle()) else {
-            continue;
-        };
-        // A kind change at runtime (a ragdoll going limp, a prop picked up) switches the
-        // rapier body type in place; the body keeps its colliders, joints and pose.
-        if rb.body_type() != kind {
-            rb.set_body_type(kind, true);
-            if kind != RigidBodyType::Dynamic {
-                // Only dynamic bodies are interpolated: stale poses would make
-                // `interpolate_transforms` overwrite the gameplay-driven `Transform` of a
-                // kinematic or static body every frame. Becoming dynamic again re-pins them.
-                commands
-                    .entity(entity)
-                    .remove::<(PhysicsPose, PreviousPhysicsPose)>();
-            }
-        }
-        if rb.body_type() == RigidBodyType::Dynamic {
-            // Non-finite values are not pushed: the body keeps its last valid damping and
-            // gravity scale instead of handing rapier a NaN (ADR-1507).
-            if body.linear_damping.is_finite() {
-                rb.set_linear_damping(body.linear_damping);
-            } else {
-                non_finite += 1;
-            }
-            if body.angular_damping.is_finite() {
-                rb.set_angular_damping(body.angular_damping);
-            } else {
-                non_finite += 1;
-            }
-            if body.gravity_scale.is_finite() {
-                rb.set_gravity_scale(body.gravity_scale, true);
-            } else {
-                non_finite += 1;
-            }
-            rb.enable_ccd(body.ccd);
-            rb.set_locked_axes(body.locked_axes.to_rapier(), true);
-            rb.set_dominance_group(body.dominance_group);
-            if !body.can_sleep {
-                // Negative thresholds keep the body awake for good (a one-off wake-up
-                // would let it fall asleep again once idle).
-                *rb.activation_mut() = RigidBodyActivation::cannot_sleep();
-            } else if rb.activation().normalized_linear_threshold < 0.0 {
-                *rb.activation_mut() = RigidBodyActivation::active();
-            }
-        }
-        if let Some(Mass::Explicit {
-            mass,
-            center_of_mass,
-            principal_inertia,
-        }) = mass
-        {
-            if explicit_mass_usable(*mass, *center_of_mass, *principal_inertia) {
-                rb.set_additional_mass_properties(
-                    MassProperties::new(
-                        to_rapier_vec3(*center_of_mass),
-                        *mass,
-                        to_rapier_vec3(*principal_inertia),
-                    ),
-                    true,
-                );
-            } else {
-                // A non-finite or non-positive explicit mass is not pushed; the body
-                // keeps the mass it already has (ADR-1507).
-                non_finite += 1;
-            }
-        } else if let Some(Mass::Auto) = mass {
-            // Back to density-derived mass: drop an explicit mass applied earlier.
-            rb.set_additional_mass_properties(MassProperties::default(), true);
+        let (switched_non_dynamic, nf) =
+            crate::backend::phys_v2::apply_ecs_body_properties(&mut physics, handle.to_handle(), body, mass);
+        non_finite += nf;
+        if switched_non_dynamic {
+            commands
+                .entity(entity)
+                .remove::<(PhysicsPose, PreviousPhysicsPose)>();
         }
     }
     physics.non_finite_inputs += non_finite;
@@ -1126,14 +1032,15 @@ pub fn sync_body_properties(
             continue;
         };
         let pose = (pose.0, rotation);
-        let Some(rb) = physics.bodies.get_mut(handle.to_handle()) else {
+        let Some(is_dynamic) =
+            crate::backend::phys_v2::apply_ecs_teleport(&mut physics, handle.to_handle(), pose.0, pose.1)
+        else {
             continue;
         };
-        rb.set_position(to_rapier_pose(pose.0, pose.1), true);
         // No interpolation blending across a teleport: pin both poses to the target. Only
         // dynamic bodies are interpolated; poses on a kinematic or static body would never
         // be updated again and would overwrite its `Transform` every frame.
-        if rb.is_dynamic() {
+        if is_dynamic {
             entity_commands.insert((
                 PhysicsPose {
                     translation: pose.0,
@@ -1147,20 +1054,18 @@ pub fn sync_body_properties(
         }
     }
 }
-
 /// Pushes Kinematic bodies' `Transform`s as their next poses (spec 15 § 1).
 #[instrument(skip_all, target = "regia_physics")]
 pub fn sync_kinematic_poses(
     mut physics: ResMut<PhysicsWorld>,
     kinematic: Query<(
-        &'static RigidBodyHandle,
+        &'static BodyHandle,
         &'static BodyComp,
         &'static Transform,
         Option<&'static ChildOf>,
     )>,
     parents: Query<&'static GlobalTransform>,
 ) {
-    let _span = debug_span!("sync_kinematic_poses").entered();
     for (handle, body, transform, parent) in &kinematic {
         if body.kind != BodyKind::Kinematic {
             continue;
@@ -1177,16 +1082,14 @@ pub fn sync_kinematic_poses(
         physics.set_next_kinematic_pose(*handle, pose.0, rotation);
     }
 }
-
 /// Query for `ExternalForce`s that must be (re)pushed to rapier: the force changed, the body
 /// changed (a kind switch to Dynamic re-enables forces) or the body was just created.
 type ChangedForcesQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static RigidBodyHandle, &'static ExternalForce),
-    Or<(Changed<ExternalForce>, Changed<BodyComp>, Added<RigidBodyHandle>)>,
+    (&'static BodyHandle, &'static ExternalForce),
+    Or<(Changed<ExternalForce>, Changed<BodyComp>, Added<BodyHandle>)>,
 >;
-
 /// Pushes `Velocity` edits and applies `ExternalForce`/`ExternalImpulse` before the
 /// step (spec 15 §§ 1–2).
 ///
@@ -1201,13 +1104,11 @@ type ChangedForcesQuery<'w, 's> = Query<
 #[instrument(skip_all, target = "regia_physics")]
 pub fn sync_velocity_and_forces(
     mut physics: ResMut<PhysicsWorld>,
-    velocities: Query<(&'static RigidBodyHandle, &'static BodyComp, &'static Velocity), Changed<Velocity>>,
+    velocities: Query<(&'static BodyHandle, &'static BodyComp, &'static Velocity), Changed<Velocity>>,
     forces: ChangedForcesQuery,
-    impulses: Query<(Entity, &'static RigidBodyHandle, &'static ExternalImpulse)>,
+    impulses: Query<(Entity, &'static BodyHandle, &'static ExternalImpulse)>,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_velocity_and_forces").entered();
-
     for (handle, body, velocity) in &velocities {
         if body.kind != BodyKind::Dynamic {
             continue; // kinematic velocity comes from the next pose; static never moves
@@ -1260,7 +1161,6 @@ pub fn sync_velocity_and_forces(
 // ---------------------------------------------------------------------------
 // The step
 // ---------------------------------------------------------------------------
-
 /// Write-back query: dynamic bodies receive `Transform`/`Velocity` updates and the
 /// interpolation poses.
 type StepQuery<'w, 's> = Query<
@@ -1268,7 +1168,7 @@ type StepQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static RigidBodyHandle,
+        &'static BodyHandle,
         Option<&'static mut Transform>,
         Option<&'static mut Velocity>,
         Option<&'static mut PhysicsPose>,
@@ -1277,7 +1177,37 @@ type StepQuery<'w, 's> = Query<
         Option<&'static mut DebrisTag>,
     ),
 >;
-
+/// Resolves the step execution settings for [`step_physics`].
+///
+/// When the host left `PhysicsSettings::execution` at its default (`Strict`) and opted into
+/// `ScheduleExecutor::DeterministicParallel` with more than one thread, promotes the step to
+/// bit-identical `Fast` parallel execution unless the build is locked to `Strict`.
+fn effective_step_execution(
+    configured: crate::execution::PhysicsExecution,
+    executor: Option<&regia_app::ScheduleExecutorSetting>,
+) -> crate::execution::PhysicsExecution {
+    if configured != crate::execution::PhysicsExecution::default()
+        || crate::execution::LOCKSTEP_REFUSES_FAST_MODE
+    {
+        return configured;
+    }
+    let Some(setting) = executor else {
+        return configured;
+    };
+    if setting.applied() != regia_app::ScheduleExecutor::DeterministicParallel {
+        return configured;
+    }
+    let threads = setting.applied_deterministic_threads();
+    if threads == 1 {
+        return configured;
+    }
+    crate::execution::PhysicsExecution {
+        mode: crate::execution::PhysicsMode::Fast,
+        workers: threads,
+        min_parallel_collisions: 64,
+        min_parallel_contacts: 256,
+    }
+}
 /// Steps the rapier world once per `FixedUpdate` run and writes dynamic poses back to the
 /// ECS (spec 15 § 1). Events are buffered by the [`crate::events`] bridge and flushed by
 /// [`flush_physics_events`].
@@ -1285,6 +1215,7 @@ type StepQuery<'w, 's> = Query<
 #[allow(clippy::too_many_arguments)]
 pub fn step_physics(
     settings: Res<PhysicsSettings>,
+    executor: Option<Res<regia_app::ScheduleExecutorSetting>>,
     level: Option<Res<LevelSettings>>,
     fixed: Res<FixedTime>,
     mut gravity: ResMut<Gravity>,
@@ -1295,7 +1226,6 @@ pub fn step_physics(
     mut commands: Commands,
     mut swept: crate::ccd_step::SweptQuery,
 ) {
-    let _span = debug_span!("step_physics").entered();
     let _mem = regia_core::memory::enter(regia_core::memory::Subsystem::Physics);
 
     // Gravity: the level's when a level is loaded, else the settings' (specs/15 § 1).
@@ -1305,11 +1235,11 @@ pub fn step_physics(
     // fixed: the step keeps the last finite gravity instead and counts the drop (ADR-1507,
     // audit-v035-numerics H1).
     let gravity_vec = if requested.is_finite() {
-        to_rapier_vec3(requested)
+        requested
     } else {
         physics.non_finite_inputs += 1;
         let last = gravity.0;
-        if last.x.is_finite() && last.y.is_finite() && last.z.is_finite() {
+        if last.is_finite() {
             last
         } else {
             Gravity::default().0
@@ -1340,8 +1270,11 @@ pub fn step_physics(
         world.removed_stepped.extend(world.removed_awaiting_step.drain());
     }
     physics.wake_start_asleep();
-    let outcome = physics.step_world(from_rapier_vec3(gravity_vec), params);
+    physics.execution = effective_step_execution(settings.execution, executor.as_deref());
+    let outcome = physics.step_world(gravity_vec, params);
+    let stepped = std::time::Instant::now();
     physics.last_step_secs = outcome.elapsed_secs;
+    physics.last_step_times = outcome.times;
     physics.step_count += 1;
     physics.settle_start_asleep();
     physics.push_sleep_transitions();
@@ -1360,51 +1293,22 @@ pub fn step_physics(
     let mut to_despawn = Vec::new();
     let mut extra_non_finite = 0u64;
 
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    let write_back_span = debug_span!("step_write_back").entered();
     let v2_has_raw = physics.bodies.has_pending_changes();
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
     let v2_guard = (!v2_has_raw).then(|| physics.backend.v2.clone());
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+
     let v2_reader = v2_guard.as_ref().map(|g| g.read());
 
-    for (entity, handle, mut transform, mut velocity, mut pose, mut previous_pose, parent, debris_tag) in
-        &mut bodies
-    {
-        // Snapshot everything needed in one lookup, before any mutable access.
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        let state_opt = if let Some(ref v2) = v2_reader {
-            let rapier_handle = handle.to_handle();
-            v2.body_state_with_raw(*handle, None).or_else(|| {
-                physics.bodies.with_untracked(|store| {
-                    let rb = store.set.get(rapier_handle)?;
-                    let ov = v2.pending_overlay(rapier_handle);
-                    let (translation, rotation) = ov
-                        .and_then(|o| o.pose)
-                        .unwrap_or_else(|| crate::convert::from_rapier_pose(rb.position()));
-                    let linear = ov
-                        .and_then(|o| o.linear)
-                        .unwrap_or_else(|| from_rapier_vec3(rb.linvel()));
-                    let angular = ov
-                        .and_then(|o| o.angular)
-                        .unwrap_or_else(|| from_rapier_vec3(rb.angvel()));
-                    Some(crate::backend::BodyState {
-                        is_dynamic: rb.is_dynamic(),
-                        is_kinematic: rb.is_kinematic(),
-                        translation,
-                        rotation,
-                        linear,
-                        angular,
-                    })
-                })
-            })
-        } else {
-            physics.body_state(*handle)
-        };
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        let state_opt = physics.body_state(*handle);
-        let Some(state) = state_opt else {
-            continue;
-        };
+    let mut process_body = |state: crate::backend::BodyState,
+                            entity: Entity,
+                            handle: BodyHandle,
+                            mut transform: Option<Mut<'_, Transform>>,
+                            mut velocity: Option<Mut<'_, Velocity>>,
+                            mut pose: Option<Mut<'_, PhysicsPose>>,
+                            mut previous_pose: Option<Mut<'_, PreviousPhysicsPose>>,
+                            parent: Option<&ChildOf>,
+                            debris_tag: Option<Mut<'_, DebrisTag>>| {
         let (is_dynamic, is_kinematic) = (state.is_dynamic, state.is_kinematic);
         let (world_t, world_r) = (state.translation, state.rotation);
         let (linvel, angvel) = (state.linear, state.angular);
@@ -1491,12 +1395,45 @@ pub fn step_physics(
             };
             if crate::sync::debris_expired(current_time, spawn_time, tag.lifetime_secs) {
                 budget.remove(entity);
-                to_despawn.push((entity, *handle));
+                to_despawn.push((entity, handle));
+            }
+        }
+    };
+
+    if let Some(ref v2) = v2_reader {
+        for (entity, handle, transform, velocity, pose, previous_pose, parent, debris_tag) in &mut bodies {
+            if let Some(state) = v2.body_state_own(*handle) {
+                process_body(
+                    state,
+                    entity,
+                    *handle,
+                    transform,
+                    velocity,
+                    pose,
+                    previous_pose,
+                    parent,
+                    debris_tag,
+                );
+            }
+        }
+    } else {
+        for (entity, handle, transform, velocity, pose, previous_pose, parent, debris_tag) in &mut bodies {
+            if let Some(state) = physics.body_state(*handle) {
+                process_body(
+                    state,
+                    entity,
+                    *handle,
+                    transform,
+                    velocity,
+                    pose,
+                    previous_pose,
+                    parent,
+                    debris_tag,
+                );
             }
         }
     }
 
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     drop(v2_reader);
     physics.non_finite_inputs += extra_non_finite;
 
@@ -1508,12 +1445,13 @@ pub fn step_physics(
         physics.remove_body_id(handle);
         commands.entity(entity).despawn();
     }
+    drop(write_back_span);
+    physics.last_step_times.write_back_ms = stepped.elapsed().as_secs_f64() * 1.0e3;
 }
 
 // ---------------------------------------------------------------------------
 // rapier → ECS: event flush
 // ---------------------------------------------------------------------------
-
 /// The sleep and wake message queues [`flush_physics_events`] writes.
 #[derive(regia_ecs::ecs::system::SystemParam)]
 pub struct SleepMessages<'w> {
@@ -1521,7 +1459,6 @@ pub struct SleepMessages<'w> {
     woke: ResMut<'w, Messages<BodyWoke>>,
     log: ResMut<'w, crate::events::SleepEventLog>,
 }
-
 /// Drains the step's buffered events into ECS messages (specs/15 § 3).
 ///
 /// Sensor pairs become trigger events — the sensor side is the trigger; if both are
@@ -1550,8 +1487,6 @@ pub fn flush_physics_events(
     mut joint_broken: ResMut<Messages<JointBroken>>,
     mut sleep: SleepMessages,
 ) {
-    let _span = debug_span!("flush_physics_events").entered();
-
     let step = physics.step_count;
     let dt = fixed.step().as_secs_f32();
     let mut seq: u32 = 0;
@@ -1677,7 +1612,6 @@ pub fn flush_physics_events(
     // Removed colliders' pairs were reported by the step that just ran.
     physics.removed_stepped.clear();
 }
-
 /// A heightfield whose non-finite samples are holes: each cell touching one is removed
 /// (`CELL_REMOVED`), and the sample itself takes the lowest finite height so the bounds
 /// stay finite. `None` when no sample is finite.
@@ -1713,11 +1647,9 @@ fn holed_heightfield(
     }
     Some(field)
 }
-
 #[cfg(test)]
 mod non_finite_tests {
     use super::*;
-
     #[test]
     fn finite_pose_accepts_finite_and_rejects_non_finite() {
         assert!(finite_pose(&(Vec3::new(1.0, -2.0, 3.0), Quat::IDENTITY)));
@@ -1731,7 +1663,6 @@ mod non_finite_tests {
             "NaN rotation"
         );
     }
-
     #[test]
     fn a_zero_scale_parent_gives_no_local_pose() {
         // The write-back and the interpolation both keep the old `Transform` when there is no
@@ -1744,7 +1675,6 @@ mod non_finite_tests {
         assert!(t.is_finite() && r.is_finite());
     }
 }
-
 #[cfg(test)]
 mod debris_sleep_tests {
     use std::time::Duration;
@@ -1753,10 +1683,9 @@ mod debris_sleep_tests {
     use regia_core::math::Vec3;
     use regia_scene::Transform;
 
-    use super::{BodyComp, ColliderComp, ColliderShape, DebrisTag, RigidBodyHandle, Velocity};
+    use super::{BodyComp, BodyHandle, ColliderComp, ColliderShape, DebrisTag, Velocity};
     use crate::plugin::PhysicsPlugin;
     use crate::world::PhysicsWorld;
-
     #[test]
     fn settled_debris_stays_asleep() {
         let mut app = App::new();
@@ -1797,7 +1726,7 @@ mod debris_sleep_tests {
         let sleeping = |app: &App| {
             let handle = app
                 .world()
-                .get::<RigidBodyHandle>(chunk)
+                .get::<BodyHandle>(chunk)
                 .expect("debris body")
                 .to_handle();
             app.world()
@@ -1851,7 +1780,7 @@ mod debris_sleep_tests {
         let mut handle = None;
         for _ in 0..10 {
             app.update();
-            handle = app.world().get::<RigidBodyHandle>(body).map(|h| h.to_handle());
+            handle = app.world().get::<BodyHandle>(body).map(|h| h.to_handle());
             if handle.is_some() {
                 break;
             }
@@ -1870,20 +1799,17 @@ mod debris_sleep_tests {
         );
     }
 }
-
 #[cfg(test)]
 mod non_finite_tests_rest {
     use super::*;
     use crate::backend::rapier::build_rapier_body;
     use rapier3d::dynamics::RigidBodyAdditionalMassProps;
-
     #[test]
     fn origin_pose_is_the_identity() {
         let (translation, rotation) = origin_pose();
         assert_eq!(translation, Vec3::ZERO);
         assert_eq!(rotation, Quat::IDENTITY);
     }
-
     #[test]
     fn build_rapier_body_substitutes_non_finite_fields_and_counts_them() {
         let body = BodyComp {
@@ -1909,7 +1835,6 @@ mod non_finite_tests_rest {
             "pose stays finite"
         );
     }
-
     #[test]
     fn spawn_pose_keeps_unit_rotations_and_repairs_bad_ones() {
         // Regression: spawning copied the quaternion bits into rapier, which never
@@ -1925,14 +1850,12 @@ mod non_finite_tests_rest {
         assert_eq!((t, q), (Vec3::Y, Quat::IDENTITY));
         assert_eq!(spawn_pose((Vec3::NAN, Quat::IDENTITY)), (origin_pose(), true));
     }
-
     #[test]
     fn build_rapier_body_passes_finite_fields_through() {
         let (rb, substituted) = build_rapier_body(&BodyComp::dynamic(), None, origin_pose());
         assert_eq!(substituted, 0);
         assert_eq!(rb.gravity_scale(), 1.0);
     }
-
     #[test]
     fn build_rapier_body_drops_a_non_positive_explicit_mass() {
         let dropped = [
@@ -1977,7 +1900,6 @@ mod non_finite_tests_rest {
             "{inertia:?}"
         );
     }
-
     /// Parry 0.31 `SharedShape::convex_hull` returns `Some` for a coplanar quad: the hull
     /// builder treats dimension 2 as a double-sided flat mesh (`try_get_initial_mesh`), and
     /// `from_convex_mesh` accepts that mesh. A collinear set is the case that returns `None`
@@ -2021,5 +1943,69 @@ mod non_finite_tests_rest {
             gap.as_ref().is_none_or(|c| c.dist > 0.0),
             "a box clear of the quad must not penetrate, got {gap:?}"
         );
+    }
+
+    #[test]
+    fn effective_step_execution_promotes_only_multi_thread_det_parallel_default() {
+        use crate::execution::{LOCKSTEP_REFUSES_FAST_MODE, PhysicsExecution, PhysicsMode};
+        use regia_app::{App, ScheduleExecutor, ScheduleExecutorSetting};
+
+        let mut app = App::new();
+        app.set_schedule_executor(ScheduleExecutor::SingleThreaded);
+        app.update();
+        let single = app.world().resource::<ScheduleExecutorSetting>();
+        assert_eq!(
+            effective_step_execution(PhysicsExecution::default(), Some(single)),
+            PhysicsExecution::default()
+        );
+
+        app.set_schedule_executor(ScheduleExecutor::DeterministicParallel);
+        app.world_mut()
+            .resource_mut::<ScheduleExecutorSetting>()
+            .deterministic_threads = 1;
+        app.update();
+        let det1 = app.world().resource::<ScheduleExecutorSetting>();
+        assert_eq!(
+            effective_step_execution(PhysicsExecution::default(), Some(det1)),
+            PhysicsExecution::default()
+        );
+
+        app.world_mut()
+            .resource_mut::<ScheduleExecutorSetting>()
+            .deterministic_threads = 4;
+        app.update();
+        let det4 = app.world().resource::<ScheduleExecutorSetting>();
+        let promoted = effective_step_execution(PhysicsExecution::default(), Some(det4));
+        if LOCKSTEP_REFUSES_FAST_MODE {
+            assert_eq!(promoted, PhysicsExecution::default());
+        } else {
+            assert_eq!(promoted.mode, PhysicsMode::Fast);
+            assert_eq!(promoted.workers, 4);
+            assert_eq!(promoted.min_parallel_collisions, 64);
+            assert_eq!(promoted.min_parallel_contacts, 256);
+        }
+
+        // An explicit host override is preserved unchanged.
+        let custom = PhysicsExecution {
+            mode: PhysicsMode::Strict,
+            workers: 2,
+            ..PhysicsExecution::default()
+        };
+        assert_eq!(effective_step_execution(custom, Some(det4)), custom);
+    }
+
+    #[test]
+    fn non_square_heightfield_nx_is_the_row_count_along_z() {
+        // 5 rows along Z, 3 columns along X: parry reports cells (one fewer than samples).
+        let shape = ColliderShape::HeightField {
+            nx: 5,
+            nz: 3,
+            heights: vec![0.0; 15],
+            scale: Vec3::new(20.0, 1.0, 40.0),
+        };
+        let shared = shape_to_shared_shape(&shape).expect("valid heightfield");
+        let field = shared.as_heightfield().expect("heightfield shape");
+        assert_eq!(field.nrows(), 4, "nx samples run along Z");
+        assert_eq!(field.ncols(), 2, "nz samples run along X");
     }
 }

@@ -14,6 +14,13 @@ use regia_audio::{ONE_SHOT_CAPACITY, VehicleAudioDef, VehicleAudioInputs, Vehicl
 struct Counting;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -46,7 +53,8 @@ fn allocations() -> usize {
 
 #[test]
 fn stepping_allocates_nothing_after_the_model_is_built() {
-    let mut model = VehicleAudioModel::new(VehicleAudioDef::placeholder(), 4).expect("valid");
+    let def = VehicleAudioDef::placeholder_turbo();
+    let mut model = VehicleAudioModel::new(def, 4).expect("valid");
     let gravel = model.surface_index(Some("gravel"));
     let mut shots = Vec::with_capacity(ONE_SHOT_CAPACITY);
     let mut inputs = VehicleAudioInputs {
@@ -90,7 +98,11 @@ fn stepping_allocates_nothing_after_the_model_is_built() {
     let after = allocations();
     assert_eq!(after - before, 0, "steps allocated {} times", after - before);
     assert!(
-        model.shifts_fired() > 10 && model.bumps_fired() > 10,
+        model.shifts_fired() > 10
+            && model.bumps_fired() > 10
+            && model.crackles_fired() > 5
+            && model.blow_offs_fired() > 0
+            && model.rate_triggers_fired() > 5,
         "the run exercised one-shots"
     );
 }

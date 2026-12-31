@@ -45,7 +45,10 @@ use crate::known_hosts::{FirstUsePin, KnownHostsError};
 use crate::model::PeerId;
 use crate::payload::NetGame;
 use crate::plugin::NetSet;
-use crate::predict::{ClientPrediction, expect_transport_rtt, set_transport_loss, set_transport_rtt};
+use crate::predict::{
+    ClientPrediction, expect_transport_rtt, set_handshake_rtt, set_input_send_interval, set_transport_loss,
+    set_transport_rtt,
+};
 use crate::reconnect::{ReconnectPolicy, ReconnectStep, Reconnector, seed_from};
 use crate::runtime::ensure_resources;
 use crate::server::{NetServer, ServerConfig, ServerEvent};
@@ -164,6 +167,11 @@ pub struct LinkOptions {
     /// window's end, [`LinkEvent::ReconnectFailed`] and [`LinkEvent::Ended`].
     /// [`ReconnectPolicy::off`] keeps the old behavior (a timeout ends the client).
     pub reconnect: ReconnectPolicy,
+    /// Fixed cadence in milliseconds for the frame-independent background network I/O pump on
+    /// native [`LinkClock::Wall`] links (ADR-17190). Default [`crate::io_pump::DEFAULT_IO_PUMP_INTERVAL_MS`]
+    /// (16 ms, ~60 Hz). Set to `0` to disable background pumping. Ignored on [`LinkClock::Manual`],
+    /// `wasm32`, and capture replays (manual-clock harnesses call [`NetLink::pump_io_at`] explicitly).
+    pub io_pump_interval_ms: u64,
 }
 
 /// Default [`LinkOptions::resume_grace_ms`]: 60 s, the session's reconnect grace (spec 77 § 7.4).
@@ -192,6 +200,7 @@ impl Default for LinkOptions {
                 window_ms: DEFAULT_RESUME_GRACE_MS,
                 ..ReconnectPolicy::default()
             },
+            io_pump_interval_ms: crate::io_pump::DEFAULT_IO_PUMP_INTERVAL_MS,
         }
     }
 }
@@ -361,10 +370,7 @@ trait LinkEnd: Send {
     fn comeback_opener(&self) -> Option<ClientOpener> {
         None
     }
-    fn idle_tick(&mut self, _tick: u64) {}
-    fn simulation_tick(&self) -> u64 {
-        0
-    }
+    fn reanchor_clients(&mut self) {}
     fn flush(&mut self, world: &mut World, now_ms: u64);
     fn publish(&mut self, label: &str, state: &mut NetAgentState);
     fn status(&self) -> NetStatus;
@@ -478,9 +484,40 @@ trait LinkEnd: Send {
         false
     }
 
+    /// Server: overrides one peer's silence timeout (ADR-16453). False when unknown or a client.
+    fn set_peer_timeout(&mut self, peer: PeerId, timeout: crate::session::PeerTimeout) -> bool {
+        let _ = (peer, timeout);
+        false
+    }
+
+    /// Server: one peer's silence override. A client: the default.
+    fn peer_timeout(&self, peer: PeerId) -> crate::session::PeerTimeout {
+        let _ = peer;
+        crate::session::PeerTimeout::Default
+    }
+
+    /// Client: overrides the silence timeout toward the server (ADR-16453). False on a server.
+    fn set_server_timeout(&mut self, timeout: crate::session::PeerTimeout) -> bool {
+        let _ = timeout;
+        false
+    }
+
+    /// Client: this connection's peer id once accepted. A server: none.
+    fn own_peer(&self) -> Option<PeerId> {
+        None
+    }
+
     /// Client made by [`NetLink::replay`]: how far the captured session got.
     fn replay_progress(&self) -> Option<ReplayProgress> {
         None
+    }
+
+    /// Frame-independent I/O pump iteration at `now_ms` without touching `&mut World` (ADR-17190).
+    fn io_pump(&mut self, _now_ms: u64) {}
+
+    /// Counters from the frame-independent I/O pump (ADR-17190).
+    fn io_pump_stats(&self) -> crate::io_pump::IoPumpStats {
+        crate::io_pump::IoPumpStats::default()
     }
 }
 
@@ -489,6 +526,11 @@ struct ServerEnd<G: NetGame<Message = NetFrame>> {
     bridge: ServerBridge,
     /// [`LinkOptions::content_hash`], until the first update folds it in with the app's schema.
     content: Option<u64>,
+    /// Events pulled during frame-independent `io_pump`, delivered in order on the next `receive`.
+    pending_events: Vec<ServerEvent<G>>,
+    /// What `pending_events` holds, against [`MAX_PENDING_IO_BYTES`].
+    pending_bytes: usize,
+    pump_stats: crate::io_pump::IoPumpStats,
 }
 
 /// The content hash a link endpoint declares: the app's replicated schema with the game's
@@ -496,6 +538,15 @@ struct ServerEnd<G: NetGame<Message = NetFrame>> {
 fn link_content_hash(world: &World, game_content: u64) -> u64 {
     crate::payload::combined_content_hash(crate::runtime::protocol_hash(world), game_content)
 }
+
+/// Bytes the I/O pump holds for a stalled main thread, per link end (events and frames, each with
+/// [`PENDING_IO_OVERHEAD_BYTES`]). Seconds of a full server's traffic. Past it the pump leaves
+/// datagrams in the socket until the app runs again: a reliable sender then waits for its credit
+/// and resends, so nothing it sent is lost. One read can pass the limit by what one read holds.
+const MAX_PENDING_IO_BYTES: usize = if cfg!(test) { 1 << 18 } else { 64 << 20 };
+
+/// What one held event or frame counts besides its payload.
+const PENDING_IO_OVERHEAD_BYTES: usize = 128;
 
 impl<G: NetGame<Message = NetFrame>> LinkEnd for ServerEnd<G> {
     fn all_peers_silent(&self) -> bool {
@@ -508,15 +559,11 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ServerEnd<G> {
     fn prepare_protocol(&mut self, world: &World) {
         if let Some(content) = self.content.take() {
             self.server.set_content_hash(link_content_hash(world, content));
+            self.server.set_schema_hash(crate::runtime::protocol_hash(world));
         }
     }
-    fn idle_tick(&mut self, tick: u64) {
-        while self.server.driver().tick() < tick {
-            self.server.advance_tick(|_, _| {});
-        }
-    }
-    fn simulation_tick(&self) -> u64 {
-        self.server.driver().tick()
+    fn reanchor_clients(&mut self) {
+        self.server.skip_ticks(0);
     }
 
     fn set_ticket_check(&mut self, check: std::sync::Arc<dyn crate::ticket::JoinTicketCheck>) -> bool {
@@ -546,15 +593,43 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ServerEnd<G> {
         true
     }
 
-    fn receive(&mut self, world: &mut World, now_ms: u64, events: &mut Vec<LinkEvent>) {
-        if let Some(content) = self.content.take() {
-            self.server.set_content_hash(link_content_hash(world, content));
+    fn io_pump(&mut self, now_ms: u64) {
+        // A worker can wake before the first ECS update. Leave requests in the socket until
+        // the host can check them against the world's schema and content.
+        if self.content.is_some() {
+            return;
         }
+        self.server.set_unix_now_s(crate::session::unix_now_s());
+        if self.pending_bytes < MAX_PENDING_IO_BYTES {
+            self.server.receive(now_ms);
+            while let Some(ev) = self.server.poll_event() {
+                let payload = match &ev {
+                    ServerEvent::Message { message, .. } => message.bytes.len(),
+                    _ => 0,
+                };
+                self.pending_bytes += payload + PENDING_IO_OVERHEAD_BYTES;
+                self.pending_events.push(ev);
+            }
+        }
+        self.server.flush(now_ms);
+        self.pump_stats.pumps = self.pump_stats.pumps.saturating_add(1);
+    }
+
+    fn io_pump_stats(&self) -> crate::io_pump::IoPumpStats {
+        self.pump_stats
+    }
+
+    fn receive(&mut self, world: &mut World, now_ms: u64, events: &mut Vec<LinkEvent>) {
+        self.prepare_protocol(world);
         // This link's clock is the host wall clock; ban decisions read it through the injected
         // value (ADR-4772), never the system clock inside the server.
         self.server.set_unix_now_s(crate::session::unix_now_s());
         self.server.receive(now_ms);
-        for event in self.bridge.pump_in(world, &mut self.server) {
+        self.pending_bytes = 0;
+        for event in self
+            .bridge
+            .pump_in_with_buffered(world, &mut self.server, &mut self.pending_events)
+        {
             match event {
                 ServerEvent::PeerInterrupted { peer } => events.push(LinkEvent::PeerInterrupted { peer }),
                 ServerEvent::PeerRestored { peer } => events.push(LinkEvent::PeerRestored { peer }),
@@ -573,15 +648,14 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ServerEnd<G> {
                 }
                 ServerEvent::Message { .. }
                 | ServerEvent::Rejected { .. }
-                | ServerEvent::PasswordRefused { .. } => {}
+                | ServerEvent::PasswordRefused { .. }
+                | ServerEvent::AbuseBanned { .. } => {}
             }
         }
     }
 
     fn flush(&mut self, world: &mut World, now_ms: u64) {
-        if let Some(content) = self.content.take() {
-            self.server.set_content_hash(link_content_hash(world, content));
-        }
+        self.prepare_protocol(world);
         self.server.set_unix_now_s(crate::session::unix_now_s());
         self.bridge.pump_out(world, &mut self.server);
         migration::pump_server(world, now_ms, &mut self.server);
@@ -622,6 +696,14 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ServerEnd<G> {
 
     fn kick(&mut self, peer: PeerId) -> bool {
         self.server.kick(peer, crate::handshake::DisconnectReason::Kicked)
+    }
+
+    fn set_peer_timeout(&mut self, peer: PeerId, timeout: crate::session::PeerTimeout) -> bool {
+        self.server.set_peer_timeout(peer, timeout)
+    }
+
+    fn peer_timeout(&self, peer: PeerId) -> crate::session::PeerTimeout {
+        self.server.peer_timeout(peer)
     }
 
     fn goodbye(&mut self, now_ms: u64) {
@@ -672,6 +754,27 @@ fn expiry_to_seconds(expires_unix_s: u64) -> u64 {
     }
 }
 
+/// Cached unacknowledged input frame re-emitted with bounded redundancy during render stalls.
+#[derive(Debug, Clone)]
+struct StallInput {
+    tick: u32,
+    bytes: Vec<u8>,
+    last_sent_ms: u64,
+    resends: u32,
+}
+
+/// Client-side state shared between the frame-independent I/O pump and the ECS frame systems
+/// (ADR-17190).
+#[derive(Debug, Default)]
+struct ClientPumpState {
+    applied_tick: Option<crate::model::NetTick>,
+    newest_seen_tick: Option<crate::model::NetTick>,
+    acks: crate::replication::StateAcks,
+    ack_dirty: bool,
+    last_input: Option<StallInput>,
+    last_frame_flush_ms: u64,
+}
+
 struct ClientEndpoint<G: NetGame<Message = NetFrame>> {
     client: NetClient<G, LinkSocket>,
     bridge: ClientBridge,
@@ -679,6 +782,68 @@ struct ClientEndpoint<G: NetGame<Message = NetFrame>> {
     /// [`LinkOptions::content_hash`], until the first update folds it in with the app's schema
     /// (before the connect request goes out).
     content: Option<u64>,
+    /// Events pulled during frame-independent `io_pump`, delivered on the next `receive`.
+    pending_events: Vec<ClientEvent<G>>,
+    /// Reassembled frames pulled during frame-independent `io_pump`, drained into `NetNode::inbox`.
+    pending_inbox: VecDeque<crate::runtime::Datagram>,
+    /// What `pending_events` and `pending_inbox` hold, against [`MAX_PENDING_IO_BYTES`].
+    pending_bytes: usize,
+    /// Count of unreliable state frames currently queued in `pending_inbox`.
+    pending_state_in_inbox: usize,
+    /// Protocol error seen during reassembly in `io_pump`.
+    pending_protocol_error: bool,
+    pump: ClientPumpState,
+    pump_config: crate::io_pump::IoPumpConfig,
+    pump_stats: crate::io_pump::IoPumpStats,
+}
+
+fn peek_state_header(bytes: &[u8]) -> Option<(crate::model::NetTick, u32)> {
+    let tag = *bytes.first()?;
+    if tag != crate::runtime::TAG_STATE && tag != crate::entropy::TAG_STATE_ENTROPY {
+        return None;
+    }
+    let mut r = crate::bits::BitReader::new(bytes);
+    let _tag = r.read_bits(8).ok()?;
+    crate::replication::read_state_header(&mut r).ok()
+}
+
+fn peek_input_ack_covers(bytes: &[u8], target_tick: u32) -> bool {
+    if bytes.first().copied() != Some(crate::predict::TAG_INPUT_ACK) {
+        return false;
+    }
+    let mut r = crate::bits::BitReader::new(bytes);
+    if r.read_bits(8).is_err() || r.read_varint().is_err() {
+        return false;
+    }
+    let Ok(n) = r.read_len(usize::from(crate::model::MAX_LOCAL_PLAYERS)) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    for _ in 0..n {
+        if r.read_bits(3).is_err() {
+            return false;
+        }
+        let Ok(acked) = r.read_varint() else {
+            return false;
+        };
+        if acked < u64::from(target_tick) {
+            return false;
+        }
+        if r.read_zigzag().is_err() || r.read_varint().is_err() {
+            return false;
+        }
+        let Ok(k) = r.read_len(crate::predict::INPUT_BUFFER_AHEAD as usize + 1) else {
+            return false;
+        };
+        for _ in 0..k {
+            if r.read_varint().is_err() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Trust on first use for one client connection (ADR-2416).
@@ -705,6 +870,7 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ClientEndpoint<G> {
     fn prepare_protocol(&mut self, world: &World) {
         if let Some(content) = self.content.take() {
             self.client.set_content_hash(link_content_hash(world, content));
+            self.client.set_schema_hash(crate::runtime::protocol_hash(world));
         }
     }
     fn host_link(&self) -> crate::handoff::HostLink {
@@ -724,9 +890,15 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ClientEndpoint<G> {
             health: crate::session::HealthPolicy::default().with_timeouts(opts.timeout.sanitized()),
             max_peers: opts.max_peers,
             tick_rate_hz: opts.tick_rate_hz,
+            // The password this player joined with: a private match stays private on its new host.
+            password: opts.password.clone(),
             conditioner: opts.conditioner.clone(),
             crypto: CryptoMode::Required,
             resume_grace_ms: opts.resume_grace_ms,
+            link: crate::connection::LinkConfig {
+                mtu_probing: opts.mtu_probing,
+                ..crate::connection::LinkConfig::default()
+            },
             ..ServerConfig::default()
         });
         let mut server = NetServer::<G, LinkSocket>::new(socket, config);
@@ -738,22 +910,160 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ClientEndpoint<G> {
             server,
             bridge: ServerBridge::new(),
             content: Some(opts.content_hash),
+            pending_events: Vec::new(),
+            pending_bytes: 0,
+            pump_stats: crate::io_pump::IoPumpStats::default(),
         }))
     }
 
+    fn io_pump(&mut self, now_ms: u64) {
+        // The first flush sends the connect request. Only the ECS world can supply its
+        // version stamp, even when the worker runs before the first frame (ADR-17466).
+        if self.content.is_some() || self.client.replay_feed().is_some() {
+            return;
+        }
+        if self.pending_bytes < MAX_PENDING_IO_BYTES {
+            self.client.receive(now_ms);
+        }
+        let sealed = self.client.is_sealed();
+        while let Some(event) = self.client.poll_event() {
+            match event {
+                ClientEvent::Connected { .. } => {
+                    // Before any part of the new connection is taken.
+                    self.bridge.begin_connection();
+                    self.pending_bytes += PENDING_IO_OVERHEAD_BYTES;
+                    self.pending_events.push(event);
+                }
+                ClientEvent::Message { channel, message } => {
+                    let maybe_migration = sealed
+                        && matches!(
+                            channel,
+                            crate::connection::Channel::GAME_RPC
+                                | crate::connection::Channel::Stream(crate::connection::StreamId::BULK)
+                        );
+                    if maybe_migration {
+                        self.pending_bytes += message.bytes.len() + PENDING_IO_OVERHEAD_BYTES;
+                        self.pending_events
+                            .push(ClientEvent::Message { channel, message });
+                        continue;
+                    }
+                    match self.bridge.receive_part(channel, message) {
+                        Ok(Some(datagram)) => {
+                            let tag = datagram.bytes.first().copied();
+                            if matches!(
+                                tag,
+                                Some(crate::runtime::TAG_STATE | crate::entropy::TAG_STATE_ENTROPY)
+                            ) {
+                                // Retain the frame first so a dropped frame at the inbox cap is
+                                // never pre-acknowledged to the server (ADR-17190, ADR-17220).
+                                if self.pending_state_in_inbox < crate::runtime::MAX_PENDING_STATE_FRAMES {
+                                    // Pre-ack only in-order state frames within the bounded
+                                    // lookahead after initial join applied: late/out-of-order
+                                    // frames may still call `StateAcks::forget` if their baseline
+                                    // was pruned, so they wait for `client_apply_state_frame`.
+                                    if let (Some(applied), Some((tick, seq))) =
+                                        (self.pump.applied_tick, peek_state_header(&datagram.bytes))
+                                        && self.pump.newest_seen_tick.is_none_or(|t| tick >= t)
+                                        && tick.0.saturating_sub(applied.0)
+                                            <= self.pump_config.max_ack_ahead_ticks
+                                    {
+                                        self.pump.newest_seen_tick = Some(tick);
+                                        if self.pump.acks.note(seq) {
+                                            self.pump.ack_dirty = true;
+                                        }
+                                    }
+                                    self.pending_state_in_inbox += 1;
+                                    self.pending_bytes += datagram.bytes.len() + PENDING_IO_OVERHEAD_BYTES;
+                                    self.pending_inbox.push_back(datagram);
+                                }
+                            } else {
+                                if tag == Some(crate::predict::TAG_INPUT_ACK)
+                                    && let Some(ref pending) = self.pump.last_input
+                                    && peek_input_ack_covers(&datagram.bytes, pending.tick)
+                                {
+                                    self.pump.last_input = None;
+                                }
+                                self.pending_bytes += datagram.bytes.len() + PENDING_IO_OVERHEAD_BYTES;
+                                self.pending_inbox.push_back(datagram);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            tracing::warn!(target: "regia_net", "the server sent a frame over the size limit or split on the unordered stream; ending the connection");
+                            self.pending_protocol_error = true;
+                            self.client.disconnect();
+                        }
+                    }
+                }
+                other => {
+                    self.pending_bytes += PENDING_IO_OVERHEAD_BYTES;
+                    self.pending_events.push(other);
+                }
+            }
+        }
+        if self.client.is_connected() && self.pump.ack_dirty {
+            if let Some(ack_tick) = self.pump.newest_seen_tick.max(self.pump.applied_tick) {
+                let mut w = crate::bits::BitWriter::new();
+                w.write_bits(u64::from(crate::runtime::TAG_ACK), 8);
+                w.write_varint(u64::from(ack_tick.0));
+                self.pump.acks.snapshot().write(&mut w);
+                if self.bridge.send_pumped_ack(&mut self.client, w.finish()) {
+                    self.pump_stats.state_acks_sent = self.pump_stats.state_acks_sent.saturating_add(1);
+                }
+            }
+            self.pump.ack_dirty = false;
+        }
+        if self.client.is_connected()
+            && let Some(ref mut pending) = self.pump.last_input
+        {
+            let stall_gap = self.pump_config.interval_ms.max(16).saturating_mul(2);
+            if pending.resends < self.pump_config.max_stall_input_resends
+                && now_ms.saturating_sub(self.pump.last_frame_flush_ms) >= stall_gap
+                && now_ms.saturating_sub(pending.last_sent_ms) >= stall_gap
+                && self
+                    .bridge
+                    .send_pumped_input(&mut self.client, pending.bytes.clone())
+            {
+                pending.last_sent_ms = now_ms;
+                pending.resends += 1;
+                self.pump_stats.input_resends = self.pump_stats.input_resends.saturating_add(1);
+            }
+        }
+        self.client.flush(now_ms);
+        self.pump_stats.pumps = self.pump_stats.pumps.saturating_add(1);
+    }
+
+    fn io_pump_stats(&self) -> crate::io_pump::IoPumpStats {
+        self.pump_stats
+    }
+
     fn receive(&mut self, world: &mut World, now_ms: u64, events: &mut Vec<LinkEvent>) {
-        if let Some(content) = self.content.take() {
-            self.client.set_content_hash(link_content_hash(world, content));
+        self.prepare_protocol(world);
+        self.pending_bytes = 0;
+        if !self.pending_inbox.is_empty() {
+            ensure_resources(world);
+            let mut node = world.resource_mut::<crate::runtime::NetNode>();
+            node.inbox.extend(self.pending_inbox.drain(..));
+            self.pending_state_in_inbox = 0;
+        }
+        if std::mem::take(&mut self.pending_protocol_error) {
+            ensure_resources(world);
+            world.resource_mut::<crate::runtime::NetNode>().closed =
+                Some(crate::handshake::DisconnectReason::ProtocolError);
         }
         self.client.receive(now_ms);
         let sealed = self.client.is_sealed();
-        for event in self.bridge.pump_in(world, &mut self.client) {
+        for event in self
+            .bridge
+            .pump_in_with_buffered(world, &mut self.client, &mut self.pending_events)
+        {
             match event {
                 ClientEvent::PeerInterrupted => {
                     events.push(LinkEvent::PeerInterrupted { peer: PeerId::SERVER })
                 }
                 ClientEvent::PeerRestored => events.push(LinkEvent::PeerRestored { peer: PeerId::SERVER }),
                 ClientEvent::Connected { peer, .. } => {
+                    self.pump = ClientPumpState::default();
                     let key = self.client.server_key();
                     match (self.tofu.as_mut(), key) {
                         (Some(tofu), Some(key)) => match tofu.on_connected(key) {
@@ -781,6 +1091,9 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ClientEndpoint<G> {
                 // The store already ended this connection and said why.
                 ClientEvent::Ended(_) if self.tofu.as_ref().is_some_and(|t| t.refused) => {}
                 ClientEvent::Ended(end) => {
+                    if world.contains_resource::<ClientPrediction>() {
+                        crate::predict::clear_rules_hashes(world);
+                    }
                     let pinned_by_store = self.tofu.as_ref().is_some_and(|t| t.pin.pinned_by_store());
                     let reason = if pinned_by_store && end == crate::client::ClientEnd::ServerKeyMismatch {
                         // The key pinned on an earlier visit is not the one the server proved.
@@ -811,31 +1124,72 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ClientEndpoint<G> {
                 ClientEvent::Message { .. } | ClientEvent::InputsLate { .. } => {}
             }
         }
-        // Spec 73's lead control reads the transport's RTT when a game predicts. `rtt_ms` is 0
-        // until the transport's first sample: that is "unknown", not a 0 ms round trip, so the
-        // lead keeps its own estimate until then (ADR-4915).
+        // Spec 73's lead control reads the transport's RTT when a game predicts. `link.rtt_ms` is
+        // 0 until the transport's first post-connect sample; seed the prediction clock's handshake
+        // RTT fallback (ADR-10096, ADR-17231) whenever the handshake measured a positive round trip
+        // so clients joining mid-match on WAN links arm prediction on the first server state
+        // instead of stalling an extra round trip, while leaving `transport_rtt` unset until a live
+        // post-connect sample arrives.
         if self.client.is_connected() && world.contains_resource::<ClientPrediction>() {
             expect_transport_rtt(world);
-        }
-        if self.client.is_connected()
-            && world.contains_resource::<ClientPrediction>()
-            && let Some(link) = self.client.status().link
-        {
-            if link.rtt_ms > 0.0 {
+            let link = self.client.status().link;
+            if let Some(link) = link
+                && link.rtt_ms > 0.0
+            {
                 set_transport_rtt(world, link.rtt_ms, link.jitter_ms);
+            } else if let Some(rtt_ms) = self.client.handshake_rtt_ms()
+                && rtt_ms > 0
+            {
+                // Only what a session capture holds (`CaptureRecord::Handshake`) may seed the lead:
+                // a replay runs no handshake and must start prediction on the same tick.
+                set_handshake_rtt(world, rtt_ms as f64, 0.0);
             }
-            // KI-NT-003 (ADR-10605): the prediction path's input frames take the loss-aware copy
-            // count, from the same loss `NetClient`'s own input bundles use.
-            let upstream = self.client.link_feedback().map_or(0.0, |f| f.upstream_loss);
-            set_transport_loss(world, f64::from(link.loss_fraction.max(upstream)));
+            if let Some(link) = link {
+                // KI-NT-003 (ADR-10605): the prediction path's input frames take the loss-aware copy
+                // count, from the same loss `NetClient`'s own input bundles use.
+                let upstream = self.client.link_feedback().map_or(0.0, |f| f.upstream_loss);
+                set_transport_loss(world, f64::from(link.loss_fraction.max(upstream)));
+                // ADR-11160 (1): the prediction path's input frames follow the thin-uplink cadence
+                // `NetClient::send_input` applies to its own input bundles.
+                let interval = self.client.update_essential_input_cadence();
+                set_input_send_interval(world, interval);
+            }
         }
     }
 
     fn flush(&mut self, world: &mut World, now_ms: u64) {
-        if let Some(content) = self.content.take() {
-            self.client.set_content_hash(link_content_hash(world, content));
+        self.prepare_protocol(world);
+        let out = self.bridge.pump_out_with_stats(world, &mut self.client);
+        self.pump_stats.catchup_acks_coalesced = self
+            .pump_stats
+            .catchup_acks_coalesced
+            .saturating_add(out.acks_coalesced);
+        if let Some((tick, bytes)) = out.last_input {
+            self.pump.last_input = Some(StallInput {
+                tick,
+                bytes,
+                last_sent_ms: now_ms,
+                resends: 0,
+            });
         }
-        self.bridge.pump_out(world, &mut self.client);
+        if let Some(rep) = world.get_resource::<crate::replication::ClientReplication>() {
+            match rep.applied {
+                None => {
+                    self.pump.applied_tick = None;
+                    self.pump.newest_seen_tick = None;
+                    self.pump.acks = crate::replication::StateAcks::default();
+                    self.pump.ack_dirty = false;
+                }
+                Some(applied) => {
+                    self.pump.applied_tick = Some(applied);
+                    if self.pump.newest_seen_tick.is_none_or(|seen| applied >= seen) {
+                        self.pump.newest_seen_tick = Some(applied);
+                        self.pump.acks = rep.state.acks.clone();
+                    }
+                }
+            }
+        }
+        self.pump.last_frame_flush_ms = now_ms;
         migration::pump_client(world, &mut self.client);
         self.client.flush(now_ms);
     }
@@ -874,6 +1228,15 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ClientEndpoint<G> {
 
     fn kick(&mut self, _peer: PeerId) -> bool {
         false
+    }
+
+    fn set_server_timeout(&mut self, timeout: crate::session::PeerTimeout) -> bool {
+        self.client.set_server_timeout(timeout);
+        true
+    }
+
+    fn own_peer(&self) -> Option<PeerId> {
+        self.client.peer_id()
     }
 
     fn goodbye(&mut self, now_ms: u64) {
@@ -1009,6 +1372,17 @@ fn open_client<G: NetGame<Message = NetFrame>>(
         bridge: ClientBridge::new(),
         tofu,
         content: Some(opts.content_hash),
+        pending_events: Vec::new(),
+        pending_inbox: VecDeque::new(),
+        pending_bytes: 0,
+        pending_state_in_inbox: 0,
+        pending_protocol_error: false,
+        pump: ClientPumpState::default(),
+        pump_config: crate::io_pump::IoPumpConfig {
+            interval_ms: opts.io_pump_interval_ms,
+            ..crate::io_pump::IoPumpConfig::default()
+        },
+        pump_stats: crate::io_pump::IoPumpStats::default(),
     }))
 }
 
@@ -1060,11 +1434,17 @@ fn client_udp_io(server: SocketAddr) -> std::io::Result<LinkSocket> {
     Ok(Box::new(UdpTransport::bind(bind)?))
 }
 
+/// Shared handle to the active endpoint, allowing the frame-independent I/O thread to run
+/// `io_pump` between rendered frames without touching `&mut World`.
+type SharedEnd = std::sync::Arc<Mutex<Box<dyn LinkEnd>>>;
+
 /// The app's transport: idle, a server, or a client. Insert it with [`NetLinkPlugin`]; start it
 /// with [`NetLink::host`], [`NetLink::host_udp`], [`NetLink::connect`] or [`NetLink::connect_udp`].
 #[derive(Resource)]
 pub struct NetLink {
-    end: Option<Mutex<Box<dyn LinkEnd>>>,
+    end: Option<SharedEnd>,
+    #[cfg(not(target_arch = "wasm32"))]
+    io_thread: Option<crate::io_pump::IoPumpThread>,
     label: String,
     clock: LinkClock,
     /// When the current [`LinkClock::Wall`] link started: `None` until the first wall-clock start
@@ -1100,12 +1480,17 @@ pub struct NetLink {
     options: LinkOptions,
     migration_stopped: bool,
     generation: u64,
+    /// Client: the silence override every client endpoint of this link gets, across reconnects
+    /// and resumes (ADR-16453).
+    server_timeout: crate::session::PeerTimeout,
 }
 
 impl Default for NetLink {
     fn default() -> Self {
         Self {
             end: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            io_thread: None,
             label: String::new(),
             clock: LinkClock::Wall,
             started: None,
@@ -1124,7 +1509,14 @@ impl Default for NetLink {
             options: LinkOptions::default(),
             migration_stopped: false,
             generation: 0,
+            server_timeout: crate::session::PeerTimeout::Default,
         }
+    }
+}
+
+impl Drop for NetLink {
+    fn drop(&mut self) {
+        self.stop_io_thread();
     }
 }
 
@@ -1208,6 +1600,9 @@ impl NetLink {
                 server,
                 bridge: ServerBridge::new(),
                 content: Some(opts.content_hash),
+                pending_events: Vec::new(),
+                pending_bytes: 0,
+                pump_stats: crate::io_pump::IoPumpStats::default(),
             }),
             opts,
         );
@@ -1257,13 +1652,98 @@ impl NetLink {
         opts: &LinkOptions,
         join: G::JoinData,
     ) -> Result<(), LinkError> {
+        self.connect_inner::<G>(socket, server, opts, join, None)
+    }
+
+    /// Client: [`Self::connect`] from a fresh process that kept the resume ticket of an earlier
+    /// run ([`Self::resume_ticket`], saved by the game before the process ended). The first join
+    /// presents `ticket`: while the server still holds that peer (live or dormant, within
+    /// [`LinkOptions::resume_grace_ms`]) it comes back as the same `PeerId` with its entities,
+    /// ownership and interest, and the first frame is the full state. A spent, stale, foreign or
+    /// garbage ticket matches no held peer and the join is a fresh one (a new `PeerId`); the
+    /// seat's holder is not disturbed. The game compares [`LinkEvent::Connected`]'s `peer` with
+    /// the one it saved to know which happened.
+    ///
+    /// The ticket is a bearer secret: whoever presents it takes the seat. Store it where only
+    /// this user can read it, write it atomically, and replace it with [`Self::resume_ticket`]
+    /// after every accept (each accept rotates it, and the old one is spent once the client
+    /// confirms).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`].
+    pub fn connect_resuming<G: NetGame<Message = NetFrame, JoinData = ()>>(
+        &mut self,
+        socket: LinkSocket,
+        server: SocketAddr,
+        opts: &LinkOptions,
+        ticket: [u8; RESUME_TICKET_BYTES],
+    ) -> Result<(), LinkError> {
+        self.connect_inner::<G>(socket, server, opts, (), Some(ticket))
+    }
+
+    /// [`Self::connect_resuming`] for a game whose join request carries data (see
+    /// [`Self::connect_with_join`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`].
+    pub fn connect_with_join_resuming<G: NetGame<Message = NetFrame>>(
+        &mut self,
+        socket: LinkSocket,
+        server: SocketAddr,
+        opts: &LinkOptions,
+        join: G::JoinData,
+        ticket: [u8; RESUME_TICKET_BYTES],
+    ) -> Result<(), LinkError> {
+        self.connect_inner::<G>(socket, server, opts, join, Some(ticket))
+    }
+
+    /// [`Self::connect_udp`] that presents a saved resume ticket ([`Self::connect_resuming`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect_udp`].
+    pub fn connect_udp_resuming<G: NetGame<Message = NetFrame, JoinData = ()>>(
+        &mut self,
+        server: SocketAddr,
+        opts: &LinkOptions,
+        ticket: [u8; RESUME_TICKET_BYTES],
+    ) -> Result<(), LinkError> {
+        if self.end.is_some() {
+            return Err(LinkError::AlreadyRunning);
+        }
+        let opener: LinkSocketOpener = std::sync::Arc::new(move || client_udp_io(server));
+        let socket = opener().map_err(|e| LinkError::Bind(e.to_string()))?;
+        self.connect_resuming::<G>(socket, server, opts, ticket)?;
+        self.set_socket_opener(Some(opener));
+        Ok(())
+    }
+
+    /// The client connect behind every public variant: `saved` is a resume ticket from an earlier
+    /// process, presented by the first join and kept in the plan so a timeout before the first
+    /// accept still reconnects with it.
+    fn connect_inner<G: NetGame<Message = NetFrame>>(
+        &mut self,
+        socket: LinkSocket,
+        server: SocketAddr,
+        opts: &LinkOptions,
+        join: G::JoinData,
+        saved: Option<[u8; RESUME_TICKET_BYTES]>,
+    ) -> Result<(), LinkError> {
         if self.end.is_some() {
             return Err(LinkError::AlreadyRunning);
         }
         if has_password(opts) && secret_would_be_plain(opts.crypto, server) {
             return Err(LinkError::PasswordNeedsEncryption);
         }
-        let end = open_client::<G>(socket, server, opts, None, None, &join)?;
+        // A saved ticket carries no resumption credential (the credential holds a secret and is
+        // never serialized), so the join is the full handshake that presents the ticket.
+        let rejoin = saved.map(|ticket| Rejoin {
+            ticket,
+            credential: None,
+        });
+        let end = open_client::<G>(socket, server, opts, rejoin, None, &join)?;
         self.start(end, opts);
         // `JoinData` need not be `Sync`; the lock makes the opener shareable.
         let join = std::sync::Mutex::new(join);
@@ -1278,7 +1758,7 @@ impl NetLink {
             server,
             opts: opts.clone(),
             open,
-            ticket: None,
+            ticket: saved,
             credential: None,
             opener: None,
         });
@@ -1503,7 +1983,16 @@ impl NetLink {
             ReconnectStep::GiveUp => {
                 let attempts = self.reconnecting.take().map_or(0, |r| r.timeline.attempts());
                 tracing::warn!(target: "regia_net", attempts, "client reconnect window ended");
-                self.reconnect_gave_up = self.end.as_ref().is_some_and(|end| !lock(end).ended());
+                // The last attempt ends with the window: left running it could still connect after
+                // the game was told `Ended`. Its own `Ended` is swallowed on a later update.
+                self.reconnect_gave_up = self.end.as_ref().is_some_and(|end| {
+                    let mut end = lock(end);
+                    let running = !end.ended();
+                    if running {
+                        end.goodbye(now);
+                    }
+                    running
+                });
                 events.push(LinkEvent::ReconnectFailed {
                     attempts,
                     reason: "timeout".into(),
@@ -1538,10 +2027,7 @@ impl NetLink {
             handshake_resend_ms: None,
         });
         // The old endpoint goes first: a Steam channel holds one socket.
-        let old = self.end.take().map(|end| {
-            end.into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+        let old = self.take_end_owned();
         let socket = match (&plan.opener, old) {
             (Some(open), old) => {
                 drop(old);
@@ -1579,14 +2065,69 @@ impl NetLink {
         }
     }
 
-    /// Makes `end` the endpoint; a client endpoint gets the link's capture.
+    /// Makes `end` the endpoint; a client endpoint gets the link's capture and silence override.
     fn install(&mut self, mut end: Box<dyn LinkEnd>) {
+        self.stop_io_thread();
         if let Some(tap) = &self.capture
             && !end.is_server()
         {
             end.set_capture(Some(tap.clone()));
         }
-        self.end = Some(Mutex::new(end));
+        if !end.is_server() && self.server_timeout != crate::session::PeerTimeout::Default {
+            end.set_server_timeout(self.server_timeout);
+        }
+        self.end = Some(std::sync::Arc::new(Mutex::new(end)));
+        self.maybe_start_io_thread();
+    }
+
+    fn clear_end(&mut self) {
+        self.stop_io_thread();
+        self.end = None;
+    }
+
+    fn replace_end(&mut self, end: SharedEnd) {
+        self.stop_io_thread();
+        self.end = Some(end);
+        self.maybe_start_io_thread();
+    }
+
+    fn take_end_owned(&mut self) -> Option<Box<dyn LinkEnd>> {
+        self.stop_io_thread();
+        self.end.take().and_then(|arc| {
+            std::sync::Arc::into_inner(arc)
+                .map(|m| m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+        })
+    }
+
+    fn stop_io_thread(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mut thread) = self.io_thread.take() {
+            thread.stop();
+        }
+    }
+
+    fn maybe_start_io_thread(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.stop_io_thread();
+            if self.clock != LinkClock::Wall || self.options.io_pump_interval_ms == 0 {
+                return;
+            }
+            let (Some(started), Some(end)) = (self.started, self.end.as_ref()) else {
+                return;
+            };
+            if lock(end).replay_progress().is_some() {
+                return;
+            }
+            let worker_end = std::sync::Arc::clone(end);
+            self.io_thread = crate::io_pump::IoPumpThread::spawn(
+                self.options.io_pump_interval_ms,
+                started,
+                move |now_ms| {
+                    lock(&worker_end).io_pump(now_ms);
+                },
+            );
+        }
     }
 
     /// Client: captures every packet the client receives (after decryption), its receive and
@@ -1669,6 +2210,14 @@ impl NetLink {
                 bridge: ClientBridge::new(),
                 tofu: None,
                 content: Some(opts.content_hash),
+                pending_events: Vec::new(),
+                pending_inbox: VecDeque::new(),
+                pending_bytes: 0,
+                pending_state_in_inbox: 0,
+                pending_protocol_error: false,
+                pump: ClientPumpState::default(),
+                pump_config: crate::io_pump::IoPumpConfig::default(),
+                pump_stats: crate::io_pump::IoPumpStats::default(),
             }),
             opts,
         );
@@ -1685,12 +2234,49 @@ impl NetLink {
     /// Drops the endpoint (no goodbye is sent; peers time out). The next flush removes its report
     /// from [`NetAgentState`].
     pub fn stop(&mut self) {
+        self.stop_io_thread();
         self.migration_stopped = true;
         self.reconnecting = None;
         self.interrupted_errors = None;
         if self.end.take().is_some() {
             self.retired = Some(self.label.clone());
         }
+    }
+
+    /// Runs one frame-independent network I/O pump iteration at the link's current clock time
+    /// (receive, transport ACKs, `MAX_STREAM_DATA` flow-control credits, bounded in-order state
+    /// ACKs, stall input redundancy, and flush; ADR-17190). No-op while idle.
+    pub fn pump_io(&mut self) {
+        let now = self.now_ms();
+        self.pump_io_at(now);
+    }
+
+    /// Runs one frame-independent network I/O pump iteration at `now_ms` (ADR-17190).
+    ///
+    /// Deterministic headless tests and [`LinkClock::Manual`] harnesses use this to pump network
+    /// I/O on a fixed cadence independently of slow or uneven render frames.
+    pub fn pump_io_at(&mut self, now_ms: u64) {
+        if let Some(end) = self.end.as_mut() {
+            lock_mut(end).io_pump(now_ms);
+        }
+    }
+
+    /// Sets the manual clock timestamp in milliseconds on a [`LinkClock::Manual`] link. No-op on
+    /// [`LinkClock::Wall`].
+    pub fn set_manual_ms(&mut self, now_ms: u64) {
+        if matches!(self.clock, LinkClock::Manual { .. }) {
+            self.manual_us = now_ms.saturating_mul(1000);
+        }
+    }
+
+    /// Counters recorded by the frame-independent network I/O pump (ADR-17190).
+    #[must_use]
+    pub fn io_pump_stats(&self) -> crate::io_pump::IoPumpStats {
+        self.end
+            .as_ref()
+            .map_or_else(crate::io_pump::IoPumpStats::default, |end| {
+                lock(end).io_pump_stats()
+            })
     }
 
     /// Says goodbye, then drops the endpoint (ADR-2440): a server tells every peer it closes
@@ -1767,6 +2353,93 @@ impl NetLink {
     /// this link is not a server.
     pub fn kick(&mut self, peer: PeerId) -> bool {
         self.end.as_mut().is_some_and(|end| lock_mut(end).kick(peer))
+    }
+
+    /// Server: overrides the silence timeout of the live peer `peer`
+    /// ([`crate::NetServer::set_peer_timeout`], ADR-16453). Other peers keep
+    /// [`LinkOptions::timeout`]. False when the peer is unknown or this link is not a server.
+    /// The override ends when the peer leaves; a resumed peer starts at the default again.
+    pub fn set_peer_timeout(&mut self, peer: PeerId, timeout: crate::session::PeerTimeout) -> bool {
+        self.end
+            .as_mut()
+            .is_some_and(|end| lock_mut(end).set_peer_timeout(peer, timeout))
+    }
+
+    /// Server: the silence override of `peer`; [`crate::session::PeerTimeout::Default`] for a
+    /// peer without one, an unknown peer, or a link that is not a server.
+    #[must_use]
+    pub fn peer_timeout(&self, peer: PeerId) -> crate::session::PeerTimeout {
+        self.end
+            .as_ref()
+            .map_or(crate::session::PeerTimeout::Default, |end| {
+                lock(end).peer_timeout(peer)
+            })
+    }
+
+    /// Client: overrides the silence timeout toward the server
+    /// ([`crate::NetClient::set_server_timeout`], ADR-16453). The link keeps it: the current
+    /// connection and every reconnect or resume after it use it. May be set before
+    /// [`NetLink::connect`]. On a server or idle link it is only stored for a later client.
+    pub fn set_server_timeout(&mut self, timeout: crate::session::PeerTimeout) {
+        self.server_timeout = timeout;
+        if let Some(end) = self.end.as_mut() {
+            lock_mut(end).set_server_timeout(timeout);
+        }
+    }
+
+    /// Client: the silence override toward the server ([`NetLink::set_server_timeout`]).
+    #[must_use]
+    pub fn server_timeout(&self) -> crate::session::PeerTimeout {
+        self.server_timeout
+    }
+
+    /// Marks the link between this listen server and its own in-process player as local
+    /// (ADR-16453): [`crate::session::PeerTimeout::Never`] for `client`'s peer on this server and
+    /// for `client` toward this server, so a long frame of the host process (a level load) that
+    /// stalls both ends does not end that player. Call it once `client` is connected (after its
+    /// [`LinkEvent::Connected`]), and again after a resume, which gives the server side a fresh
+    /// peer. Not applied by default; never call it for a remote player. A goodbye, a kick, a ban
+    /// or a protocol failure still ends the link. False, and nothing changes, when this link is not
+    /// a server, `client` is not a connected client, or the endpoint addresses do not match.
+    /// An unspecified bind address matches a concrete loopback address at the same port only;
+    /// ambiguous non-loopback wildcard bindings require the explicit endpoint setters.
+    pub fn mark_local_client(&mut self, client: &mut NetLink) -> bool {
+        let Some(peer) = client.end.as_ref().and_then(|end| lock(end).own_peer()) else {
+            return false;
+        };
+        // Peer ids are scoped to a server; the same id on another server is not this player.
+        let Some(client_addr) = client.local_addr() else {
+            return false;
+        };
+        let Some(server_addr) = self.local_addr() else {
+            return false;
+        };
+        let Some(remote) = client
+            .status()
+            .and_then(|s| s.remote_addr)
+            .and_then(|s| s.parse().ok())
+        else {
+            return false;
+        };
+        // An unspecified UDP bind reports no interface; a loopback destination is still local.
+        let bound_matches = |bound: SocketAddr, observed: SocketAddr| {
+            bound.port() == observed.port()
+                && (bound.ip() == observed.ip()
+                    || (bound.ip().is_unspecified() && observed.ip().is_loopback()))
+        };
+        if !bound_matches(server_addr, remote)
+            || !self
+                .peer_addrs()
+                .iter()
+                .any(|(id, address)| *id == peer && bound_matches(client_addr, *address))
+        {
+            return false;
+        }
+        if !self.set_peer_timeout(peer, crate::session::PeerTimeout::Never) {
+            return false;
+        }
+        client.set_server_timeout(crate::session::PeerTimeout::Never);
+        true
     }
 
     /// Server: each peer and its source address (ADR-2665 (4)); empty while idle or on a client.
@@ -1872,6 +2545,25 @@ impl NetLink {
         }
     }
 
+    /// The link's current time in fractional milliseconds, preserving sub-millisecond precision
+    /// for proxy interpolation (matching `NetInterpolationPlugin`'s `RealTime` clock, ADR-17195).
+    pub fn now_ms_f64(&self) -> f64 {
+        match self.clock {
+            LinkClock::Wall => self
+                .started
+                .map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0),
+            LinkClock::Manual { .. } => self.manual_us as f64 / 1000.0,
+        }
+    }
+
+    /// Sets the manual clock reading in microseconds (`LinkClock::Manual` only). Lets tests with
+    /// uneven render-frame intervals or stalls keep a manual link aligned to virtual time.
+    pub fn set_manual_time_us(&mut self, us: u64) {
+        if matches!(self.clock, LinkClock::Manual { .. }) {
+            self.manual_us = us;
+        }
+    }
+
     /// App updates the link has flushed since it started.
     pub fn frames(&self) -> u64 {
         self.frames
@@ -1907,12 +2599,12 @@ fn has_password(opts: &LinkOptions) -> bool {
     opts.password.as_deref().is_some_and(|p| !p.is_empty())
 }
 
-fn lock(end: &Mutex<Box<dyn LinkEnd>>) -> std::sync::MutexGuard<'_, Box<dyn LinkEnd>> {
+fn lock(end: &SharedEnd) -> std::sync::MutexGuard<'_, Box<dyn LinkEnd>> {
     end.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn lock_mut(end: &mut Mutex<Box<dyn LinkEnd>>) -> &mut Box<dyn LinkEnd> {
-    end.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)
+fn lock_mut(end: &mut SharedEnd) -> std::sync::MutexGuard<'_, Box<dyn LinkEnd>> {
+    end.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `PreUpdate`, before [`NetSet::Receive`]: the endpoint reads its socket and the bridge fills the
@@ -1955,10 +2647,31 @@ pub fn net_link_flush(world: &mut World) {
         }
         let now = link.now_ms();
         let label = link.label.clone();
+        let mut is_server = false;
         if let Some(end) = link.end.as_mut() {
-            let end = lock_mut(end);
+            let mut end = lock_mut(end);
+            is_server = end.is_server();
             end.flush(world, now);
             end.publish(&label, &mut world.resource_mut::<NetAgentState>());
+        }
+        if is_server && let Some(rep) = world.get_resource::<crate::replication::ServerReplication>() {
+            let health_rows = rep.all_seat_health();
+            if !health_rows.is_empty() {
+                let mut state = world.resource_mut::<NetAgentState>();
+                if let Some(mut report) = state.reports().get(&label).cloned() {
+                    for peer in &mut report.peers {
+                        if let Some((_, h)) = health_rows.iter().find(|(p, _)| p.0 == peer.id) {
+                            peer.seat_health = crate::slow_seat::SeatHealth {
+                                ack_interval_ms: peer.seat_health.ack_interval_ms,
+                                ack_interval_max_ms: peer.seat_health.ack_interval_max_ms,
+                                credit_limited_ms: peer.seat_health.credit_limited_ms,
+                                ..*h
+                            };
+                        }
+                    }
+                    state.publish(&label, report);
+                }
+            }
         }
         if let Some(reconnect) = link.reconnect_status() {
             // `net.status` shows the outage, not the attempt's own handshake state.
@@ -1995,7 +2708,7 @@ impl Plugin for NetLinkPlugin {
 /// `PreUpdate`, after the link read its socket and before [`NetSet::Receive`]: stamps the arrival
 /// time of this frame's server states on the link's clock.
 fn link_stamp_arrival(world: &mut World) {
-    let Some(now) = world.get_resource::<NetLink>().map(|l| l.now_ms() as f64) else {
+    let Some(now) = world.get_resource::<NetLink>().map(NetLink::now_ms_f64) else {
         return;
     };
     if let Some(mut ni) = world.get_resource_mut::<crate::interp::NetInterpolation>() {
@@ -2006,7 +2719,7 @@ fn link_stamp_arrival(world: &mut World) {
 /// `PostUpdate`, in [`NetSet::Interpolate`]: shows the proxies at the link's clock.
 fn link_interpolate(world: &mut World) {
     let _span = tracing::trace_span!("net_link_interpolate").entered();
-    let Some(now) = world.get_resource::<NetLink>().map(|l| l.now_ms() as f64) else {
+    let Some(now) = world.get_resource::<NetLink>().map(NetLink::now_ms_f64) else {
         return;
     };
     if world.contains_resource::<crate::interp::NetInterpolation>() {
@@ -2068,6 +2781,175 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// The host's main thread stalls while a peer keeps sending. The I/O pump holds a bounded
+    /// amount and leaves the rest to the transport, so nothing reliable is lost: every message
+    /// arrives in order once the host runs again.
+    #[test]
+    fn a_stalled_host_holds_a_bounded_amount_of_pumped_traffic() {
+        const MESSAGES: u32 = 4_000;
+        const BODY: usize = 1_000;
+        let net = LoopbackNet::new();
+        let socket: LinkSocket = Box::new(net.bind(addr(7190)).expect("bind"));
+        let mut end = ServerEnd::<Game> {
+            server: NetServer::new(socket, ServerConfig::default()),
+            bridge: ServerBridge::new(),
+            content: None,
+            pending_events: Vec::new(),
+            pending_bytes: 0,
+            pump_stats: crate::io_pump::IoPumpStats::default(),
+        };
+        let mut client: NetClient<Game, _> = NetClient::connect(
+            net.bind(addr(0)).expect("bind"),
+            addr(7190),
+            crate::client::ClientConfig::default(),
+            &(),
+        )
+        .expect("join");
+        let mut world = World::new();
+        let mut events = Vec::new();
+        let mut now = 0;
+        while !client.is_connected() {
+            client.update(now);
+            end.receive(&mut world, now, &mut events);
+            end.server.flush(now);
+            now += 1;
+            assert!(now < 1_000, "the client joins");
+        }
+        let mut sent = 0u32;
+        let mut feed = |client: &mut NetClient<Game, _>, now: u64| {
+            while sent < MESSAGES {
+                let mut bytes = vec![0xEE; BODY];
+                bytes[1..5].copy_from_slice(&sent.to_le_bytes());
+                let part = NetFrame { last: true, bytes };
+                if client.send(crate::bridge::BRIDGE_RELIABLE, &part).is_err() {
+                    break;
+                }
+                sent += 1;
+            }
+            client.update(now);
+            sent
+        };
+        // The stall: only the pump runs.
+        for _ in 0..4_000 {
+            now += 1;
+            feed(&mut client, now);
+            end.io_pump(now);
+        }
+        let held: usize = end
+            .pending_events
+            .iter()
+            .map(|e| match e {
+                ServerEvent::Message { message, .. } => message.bytes.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            held > MAX_PENDING_IO_BYTES / 2,
+            "the flood reached the pump: {held}"
+        );
+        assert!(
+            held <= 2 * MAX_PENDING_IO_BYTES,
+            "{held} bytes held for a stalled host"
+        );
+        // The host runs again.
+        let mut got: Vec<u32> = Vec::new();
+        for _ in 0..60_000 {
+            if got.len() == MESSAGES as usize {
+                break;
+            }
+            now += 1;
+            feed(&mut client, now);
+            end.receive(&mut world, now, &mut events);
+            let inbox = std::mem::take(&mut world.resource_mut::<NetNode>().inbox);
+            got.extend(
+                inbox
+                    .iter()
+                    .map(|d| u32::from_le_bytes([d.bytes[1], d.bytes[2], d.bytes[3], d.bytes[4]])),
+            );
+            end.server.flush(now);
+        }
+        assert_eq!(got, (0..MESSAGES).collect::<Vec<_>>());
+    }
+
+    fn fast_link() -> crate::connection::LinkConfig {
+        let mut link = crate::connection::LinkConfig::default();
+        link.rate.enabled = false;
+        link
+    }
+
+    fn pumped_client(net: &LoopbackNet, port: u16) -> ClientEndpoint<Game> {
+        let socket: LinkSocket = Box::new(net.bind(addr(0)).expect("bind"));
+        let config = ClientConfig {
+            link: fast_link(),
+            ..ClientConfig::default()
+        };
+        ClientEndpoint {
+            client: NetClient::connect(socket, addr(port), config, &()).expect("connect"),
+            bridge: ClientBridge::new(),
+            tofu: None,
+            content: None,
+            pending_events: Vec::new(),
+            pending_inbox: VecDeque::new(),
+            pending_bytes: 0,
+            pending_state_in_inbox: 0,
+            pending_protocol_error: false,
+            pump: ClientPumpState::default(),
+            pump_config: crate::io_pump::IoPumpConfig::default(),
+            pump_stats: crate::io_pump::IoPumpStats::default(),
+        }
+    }
+
+    /// The pump ends a connection whose frames the bridge refuses, as the frame path does, and
+    /// keeps the reason.
+    #[test]
+    fn the_pump_ends_the_connection_on_a_refused_frame() {
+        let net = LoopbackNet::new();
+        let mut server: NetServer<Game, _> = NetServer::with_secret(
+            net.bind(addr(7183)).expect("bind"),
+            ServerConfig::default(),
+            [5; 32],
+        );
+        let mut end = pumped_client(&net, 7183);
+        let mut app = app(NetMode::Client);
+        let world = app.world_mut();
+        let (mut now, mut events) = (0u64, Vec::new());
+        while !end.client.is_connected() {
+            now += 16;
+            server.update(now);
+            end.receive(world, now, &mut events);
+            end.flush(world, now);
+            assert!(now < 2_000, "no join");
+        }
+        let peer = end.client.peer_id().expect("peer");
+        server
+            .send(
+                peer,
+                crate::bridge::BRIDGE_UNORDERED,
+                &NetFrame {
+                    last: false,
+                    bytes: vec![1; 10],
+                },
+            )
+            .expect("queued");
+        for _ in 0..5 {
+            now += 16;
+            server.update(now);
+            end.io_pump(now);
+        }
+        assert!(!end.client.is_connected(), "the pump ended it");
+        for _ in 0..3 {
+            now += 16;
+            server.update(now);
+            end.receive(world, now, &mut events);
+            end.flush(world, now);
+        }
+        assert_eq!(
+            world.resource::<NetNode>().closed,
+            Some(crate::handshake::DisconnectReason::ProtocolError)
+        );
+        assert!(server.session().peer(peer).is_none(), "the server was told");
     }
 
     #[test]
@@ -2655,6 +3537,191 @@ mod tests {
         if let Some(dir) = store.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn peer_timeout_local_link_survives_stall_and_resume_resets_only_server_override() {
+        use crate::PeerTimeout;
+        let net = LoopbackNet::new();
+        let mut server = app(NetMode::DedicatedServer);
+        let mut client = app(NetMode::Client);
+        let opts = LinkOptions {
+            crypto: CryptoMode::Required,
+            ..manual()
+        };
+        server
+            .world_mut()
+            .resource_mut::<NetLink>()
+            .host::<Game>(Box::new(net.bind(addr(7120)).expect("bind")), &opts)
+            .expect("host");
+        client
+            .world_mut()
+            .resource_mut::<NetLink>()
+            .connect::<Game>(Box::new(net.bind(addr(0)).expect("bind")), addr(7120), &opts)
+            .expect("connect");
+        assert!(
+            !server
+                .world_mut()
+                .resource_mut::<NetLink>()
+                .mark_local_client(&mut client.world_mut().resource_mut::<NetLink>())
+        );
+        for _ in 0..30 {
+            server.update();
+            client.update();
+        }
+        let peer = server.world().resource::<NetLink>().peer_addrs()[0].0;
+        assert_eq!(
+            server.world().resource::<NetLink>().peer_timeout(peer),
+            PeerTimeout::Default
+        );
+        assert!(
+            server
+                .world_mut()
+                .resource_mut::<NetLink>()
+                .mark_local_client(&mut client.world_mut().resource_mut::<NetLink>())
+        );
+        for app in [&mut server, &mut client] {
+            app.world_mut().resource_mut::<NetLink>().manual_us += 25_000_000;
+        }
+        for _ in 0..30 {
+            server.update();
+            client.update();
+        }
+        assert!(client.world().resource::<NetLink>().is_connected());
+        assert_eq!(
+            server.world().resource::<NetLink>().peer_timeout(peer),
+            PeerTimeout::Never
+        );
+        assert!(
+            client
+                .world_mut()
+                .resource_mut::<NetLink>()
+                .resume_on(Box::new(net.bind(addr(0)).expect("fresh socket")))
+                .expect("resume")
+        );
+        for _ in 0..60 {
+            server.update();
+            client.update();
+        }
+        assert!(client.world().resource::<NetLink>().is_connected());
+        assert_eq!(server.world().resource::<NetLink>().peer_addrs()[0].0, peer);
+        assert_eq!(
+            server.world().resource::<NetLink>().peer_timeout(peer),
+            PeerTimeout::Default
+        );
+        assert_eq!(
+            client.world().resource::<NetLink>().server_timeout(),
+            PeerTimeout::Never
+        );
+        assert!(
+            server
+                .world_mut()
+                .resource_mut::<NetLink>()
+                .mark_local_client(&mut client.world_mut().resource_mut::<NetLink>())
+        );
+        assert!(server.world_mut().resource_mut::<NetLink>().kick(peer));
+        for _ in 0..10 {
+            server.update();
+            client.update();
+        }
+        assert!(!client.world().resource::<NetLink>().is_connected());
+    }
+
+    /// A loopback transport reporting the wildcard bind that a UDP socket exposes.
+    struct WildcardSocket(crate::socket::LoopbackSocket);
+
+    impl DatagramSocket for WildcardSocket {
+        fn send_to(&mut self, bytes: &[u8], destination: SocketAddr) -> std::io::Result<()> {
+            self.0.send_to(bytes, destination)
+        }
+
+        fn recv_from(&mut self, bytes: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+            self.0.recv_from(bytes)
+        }
+
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([0, 0, 0, 0], self.0.local_addr()?.port())))
+        }
+    }
+
+    #[test]
+    fn peer_timeout_local_marker_accepts_wildcard_binds_over_loopback() {
+        let net = LoopbackNet::new();
+        let mut server = app(NetMode::DedicatedServer);
+        let mut client = app(NetMode::Client);
+        server
+            .world_mut()
+            .resource_mut::<NetLink>()
+            .host::<Game>(
+                Box::new(WildcardSocket(net.bind(addr(7140)).expect("server"))),
+                &manual(),
+            )
+            .expect("host");
+        client
+            .world_mut()
+            .resource_mut::<NetLink>()
+            .connect::<Game>(
+                Box::new(WildcardSocket(net.bind(addr(0)).expect("client"))),
+                addr(7140),
+                &manual(),
+            )
+            .expect("connect");
+        for _ in 0..30 {
+            server.update();
+            client.update();
+        }
+        assert!(client.world().resource::<NetLink>().is_connected());
+        assert!(
+            server
+                .world_mut()
+                .resource_mut::<NetLink>()
+                .mark_local_client(&mut client.world_mut().resource_mut::<NetLink>())
+        );
+        assert_eq!(
+            client.world().resource::<NetLink>().server_timeout(),
+            crate::PeerTimeout::Never
+        );
+    }
+
+    #[test]
+    fn peer_timeout_local_marker_rejects_another_servers_peer_id() {
+        use crate::PeerTimeout;
+        let net = LoopbackNet::new();
+        let mut servers = [app(NetMode::DedicatedServer), app(NetMode::DedicatedServer)];
+        let mut clients = [app(NetMode::Client), app(NetMode::Client)];
+        for (index, (server, client)) in servers.iter_mut().zip(&mut clients).enumerate() {
+            let address = addr(7130 + u16::try_from(index).expect("index"));
+            server
+                .world_mut()
+                .resource_mut::<NetLink>()
+                .host::<Game>(Box::new(net.bind(address).expect("bind")), &manual())
+                .expect("host");
+            client
+                .world_mut()
+                .resource_mut::<NetLink>()
+                .connect::<Game>(Box::new(net.bind(addr(0)).expect("bind")), address, &manual())
+                .expect("connect");
+            for _ in 0..30 {
+                server.update();
+                client.update();
+            }
+        }
+        let peer = servers[0].world().resource::<NetLink>().peer_addrs()[0].0;
+        assert_eq!(peer, servers[1].world().resource::<NetLink>().peer_addrs()[0].0);
+        assert!(
+            !servers[0]
+                .world_mut()
+                .resource_mut::<NetLink>()
+                .mark_local_client(&mut clients[1].world_mut().resource_mut::<NetLink>())
+        );
+        assert_eq!(
+            servers[0].world().resource::<NetLink>().peer_timeout(peer),
+            PeerTimeout::Default
+        );
+        assert_eq!(
+            clients[1].world().resource::<NetLink>().server_timeout(),
+            PeerTimeout::Default
+        );
     }
 }
 

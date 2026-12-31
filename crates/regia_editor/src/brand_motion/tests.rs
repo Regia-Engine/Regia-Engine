@@ -991,3 +991,17 @@ fn the_overlay_motion_method_reports_open_and_closing_overlays() {
     );
     assert_eq!(out["backdrops"][0]["blur_points"], 8.0, "{out}");
 }
+
+/// The reported blur radius is the theme's, the one the backdrops are drawn with.
+#[test]
+fn the_overlay_status_reports_the_themes_blur_radius() {
+    let ctx = egui::Context::default();
+    apply_style(&ctx, MotionSettings::default());
+    let mut tokens = (*crate::theme::ui_tokens(&ctx)).clone();
+    tokens.metrics.backdrop_blur_points = 12.0;
+    crate::theme::apply(&ctx, &tokens);
+    open_popup(&ctx);
+    let status = overlay_status(&ctx);
+    assert_eq!(status.backdrops.len(), 1, "{status:?}");
+    assert_eq!(status.backdrops[0].blur_points, 12.0);
+}

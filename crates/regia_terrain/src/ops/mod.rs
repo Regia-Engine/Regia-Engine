@@ -155,15 +155,18 @@ impl GridFrame {
         Self::new(cols, rows, [cell_m, cell_m], [0.0, 0.0])
     }
 
-    /// The frame of a whole terrain map: its sample grid, spacing and centered placement.
+    /// The frame of a whole terrain map: its sample grid, spacing and world placement.
     #[must_use]
     pub fn of_map(map: &TerrainMap) -> Self {
-        let half = f64::from(map.world_width()) * 0.5;
+        let [x, z] = map.grid_origin().map(f64::from);
         Self {
             cols: map.width(),
             rows: map.height(),
             cell_m: [f64::from(map.sample_spacing()), f64::from(map.sample_spacing_z())],
-            origin: [-half, -half],
+            origin: [
+                x - f64::from(map.world_width()) * 0.5,
+                z - f64::from(map.world_depth()) * 0.5,
+            ],
             first: [0, 0],
         }
     }
@@ -323,6 +326,35 @@ pub fn changed_rect(frame: &GridFrame, before: &[f32], after: &[f32]) -> Option<
         }
     }
     rect
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    /// A frame's sample positions are the map's, on a rectangular map off the world origin too.
+    #[test]
+    fn a_map_frame_places_samples_where_the_map_does() {
+        let square = TerrainMap::from_heights(5, 5, vec![0.0; 25], 40.0, 1.0, 0.0).expect("map");
+        assert_eq!(GridFrame::of_map(&square).position(0, 0), [-20.0, -20.0]);
+        let map = TerrainMap::from_heights(5, 9, vec![0.0; 45], 40.0, 1.0, 0.0)
+            .expect("map")
+            .with_grid_origin([100.0, -30.0])
+            .expect("origin")
+            .with_world_depth(16.0)
+            .expect("depth");
+        for m in [&square, &map] {
+            let frame = GridFrame::of_map(m);
+            for (col, row) in [(0, 0), (4, 0), (0, m.height() - 1), (2, 3)] {
+                let [x, z] = m.sample_to_world(col, row);
+                assert_eq!(
+                    frame.position(col, row),
+                    [f64::from(x), f64::from(z)],
+                    "({col}, {row})"
+                );
+            }
+        }
+    }
 }
 
 // Offline grid comparison, resampling and pad ranking (ADR-12145).

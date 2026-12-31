@@ -5,8 +5,9 @@
 //!
 //! [`ThemeTokens::regia_default`] is Piercing Graphite, the editor brand's dark look (ADR-8585):
 //! graphite surfaces, Signal white reserved for the one strong action, links, focus and the
-//! inverted selection, the brand's functional colors and its fonts (JetBrains Mono, Space Mono for
-//! headings, Geist for prose; [`BRAND_FONTS`]). The other built-in looks are
+//! inverted selection, the brand's functional colors and its fonts (Geist for labels, headings and
+//! prose, Geist Medium for headings and titles, JetBrains Mono for values, code, paths and logs;
+//! [`BRAND_FONTS`], ADR-16115). The other built-in looks are
 //! [`ThemeTokens::amoled_night`], [`ThemeTokens::paper`] and [`ThemeTokens::high_contrast`].
 //! [`ThemeTokens::regia_classic`] keeps the look the editor had before the brand (egui's dark
 //! visuals plus the accents that were inline `Color32::from_rgb` calls; a test checks that
@@ -31,6 +32,13 @@ use serde_json::{Map, Value, json};
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
+pub use regia_style::fonts::{
+    BRAND_FONTS, GEIST, GEIST_MEDIUM, GEIST_MEDIUM_WEIGHT, HOUSE_GLYPHS, JETBRAINS_MONO, PXX_GLYPHS,
+    PXX_GLYPHS_KEY, SPACE_MONO, brand_font,
+};
+use regia_style::metrics::ThemeMetrics;
+use regia_style::text_styles::brand_font_data;
+pub use regia_style::text_styles::{CAPTION_STYLE, LABEL_STYLE, TITLE_STYLE, type_scale};
 
 use crate::ui_roles::{ThemeSource, resolve_ui_theme};
 
@@ -76,6 +84,9 @@ pub struct OverlayTokens {
     /// The transform gizmo's hovered or dragged handle. Fully transparent draws the handle in its
     /// own axis color at full opacity instead.
     pub gizmo_hover: Color32,
+    /// Agent focus marker and the current-turn changes outline. A theme file that omits the key
+    /// keeps this default (a missing key cannot be told from a value equal to the default).
+    pub agent_presence: Color32,
     /// The transform gizmo's size in points (its axis length); [`GIZMO_SIZE_RANGE`].
     pub gizmo_size: f32,
     /// The opacity of the transform gizmo's handles the pointer is not on, 0..=1
@@ -117,6 +128,7 @@ impl OverlayTokens {
             selection_hover: Color32::from_rgb(255, 150, 20),
             selection_locked: Color32::from_rgb(150, 150, 165),
             gizmo_hover: Color32::TRANSPARENT,
+            agent_presence: Color32::from_rgb(64, 196, 255),
             gizmo_size: DEFAULT_GIZMO_SIZE,
             gizmo_opacity: DEFAULT_GIZMO_OPACITY,
         }
@@ -124,7 +136,7 @@ impl OverlayTokens {
 
     /// Every color the overlays paint, so captures can skip them when measuring the picture.
     #[must_use]
-    pub fn colors(&self) -> [Color32; 19] {
+    pub fn colors(&self) -> [Color32; 20] {
         [
             self.grid_major,
             self.grid_minor,
@@ -145,6 +157,7 @@ impl OverlayTokens {
             self.selection_hover,
             self.selection_locked,
             self.gizmo_hover,
+            self.agent_presence,
         ]
     }
 }
@@ -272,45 +285,17 @@ impl Default for AccentTokens {
     }
 }
 
-/// The brand's Warn on dark grounds (BRAND-GUIDE 3.5).
-pub const BRAND_WARN: Color32 = Color32::from_rgb(0xfd, 0xba, 0x74);
-/// The brand's Error on dark grounds.
-pub const BRAND_ERROR: Color32 = Color32::from_rgb(0xff, 0x67, 0x67);
-/// The brand's Success on dark grounds.
-pub const BRAND_SUCCESS: Color32 = Color32::from_rgb(0x61, 0xff, 0xca);
-/// The brand's Info on dark grounds.
-pub const BRAND_INFO: Color32 = Color32::from_rgb(0x7a, 0xa2, 0xff);
-
-/// An opaque color from `0xRRGGBB`.
-const fn hex_rgb(rgb: u32) -> Color32 {
-    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
-}
-
 impl AccentTokens {
-    /// The accents of the dark brand looks: Signal white for the active and selected item, the
-    /// functional colors (BRAND-GUIDE 3.5) for states, and the people colors (3.9: warm and purple
-    /// hues only) for the play-session tints; play mode itself is Warn.
+    /// The accents of the dark brand looks, read from the token file's `"dark"` mode: Signal white
+    /// for the active and selected item, the functional colors (BRAND-GUIDE 3.5) for states, and the
+    /// people colors (3.9: warm and purple hues only) for the play-session tints; play mode itself
+    /// is Warn.
     #[must_use]
-    pub const fn brand_dark() -> Self {
-        Self {
-            active: Color32::WHITE,
-            select: Color32::WHITE,
-            alert: BRAND_ERROR,
-            ok: BRAND_SUCCESS,
-            unsaved: BRAND_WARN,
-            error_text: BRAND_ERROR,
-            log_error: BRAND_ERROR,
-            log_warn: BRAND_WARN,
-            log_info: BRAND_INFO,
-            play_mode: BRAND_WARN,
-            play_server: hex_rgb(0xff_8f_b1),
-            play_clients: [
-                hex_rgb(0xb6_9c_ff),
-                hex_rgb(0xff_9e_80),
-                hex_rgb(0xf5_8a_e6),
-                hex_rgb(0xd9_b3_8c),
-            ],
-        }
+    pub fn brand_dark() -> Self {
+        // `tone` asks for these per label and frame, so they are kept apart from the full token set,
+        // whose clone allocates its font names.
+        static ACCENTS: OnceLock<AccentTokens> = OnceLock::new();
+        *ACCENTS.get_or_init(|| crate::design_tokens::resolve_brand_mode("dark").accents)
     }
 }
 
@@ -351,15 +336,16 @@ pub struct FontSet {
 }
 
 impl FontSet {
-    /// The brand fonts (BRAND-GUIDE section 4): JetBrains Mono for labels, values and code
-    /// (also the proportional family, as the brand kit's editor themes set it), Space Mono for
-    /// headings, Geist for prose.
+    /// The editor's brand fonts (ADR-16115): Geist for UI labels, menus, buttons, tabs and body
+    /// text (the proportional family), Geist Medium for headings and titles (the display family),
+    /// Geist for prose, and JetBrains Mono for numbers in value fields, code, file paths, logs and
+    /// the console (the monospace family).
     #[must_use]
     pub fn brand() -> Self {
         Self {
-            proportional: Some(FontToken::named(JETBRAINS_MONO)),
+            proportional: Some(FontToken::named(GEIST)),
             monospace: Some(FontToken::named(JETBRAINS_MONO)),
-            display: Some(FontToken::named(SPACE_MONO)),
+            display: Some(FontToken::named(GEIST_MEDIUM)),
             prose: Some(FontToken::named(GEIST)),
         }
     }
@@ -372,53 +358,6 @@ pub const DISPLAY_FAMILY: &str = "display";
 /// Name of the prose font family (`egui::FontFamily::Name`); falls back to proportional when the
 /// theme sets no prose font.
 pub const PROSE_FAMILY: &str = "prose";
-
-/// JetBrains Mono (variable, rendered at its default weight 400).
-pub const JETBRAINS_MONO: &str = "JetBrains Mono";
-/// Space Mono Regular.
-pub const SPACE_MONO: &str = "Space Mono";
-/// Geist (variable, rendered at its default weight 400).
-pub const GEIST: &str = "Geist";
-
-/// The brand faces compiled into the editor (`crates/regia_editor/assets/fonts`, SIL OFL 1.1;
-/// the licence texts ship beside them): a [`FontToken`] with one of these names and no file uses
-/// these bytes.
-pub const BRAND_FONTS: [(&str, &[u8]); 3] = [
-    (
-        JETBRAINS_MONO,
-        include_bytes!("../assets/fonts/JetBrainsMono-wght.ttf"),
-    ),
-    (
-        SPACE_MONO,
-        include_bytes!("../assets/fonts/SpaceMono-Regular.ttf"),
-    ),
-    (GEIST, include_bytes!("../assets/fonts/Geist-wght.ttf")),
-];
-
-/// The key of PXX Glyphs in the editor's font table.
-pub const PXX_GLYPHS_KEY: &str = "brand:PXX Glyphs";
-
-/// PXX Glyphs 1.000 (`crates/regia_editor/assets/fonts/PXXGlyphs-Regular.ttf`, SIL OFL 1.1, a
-/// Modified Version of JetBrains Mono; licence `OFL-PXXGlyphs.txt` beside it): the brand's status
-/// glyphs `✓ ✗ → ⚠` (JetBrains Mono's outlines), `✦` and the braille block U+2800-28FF the spinner
-/// draws with (ADR-8705). It sits second in the proportional and monospace families (after the
-/// family's primary face, whose metrics set the row height) and behind every theme font.
-pub const PXX_GLYPHS: &[u8] = include_bytes!("../assets/fonts/PXXGlyphs-Regular.ttf");
-
-/// The house glyphs (BRAND-GUIDE 8.6, the kit's tone set) and the braille spinner frames: every
-/// built-in brand look draws them with a brand face (JetBrains Mono or [`PXX_GLYPHS`]).
-pub const HOUSE_GLYPHS: [char; 15] = [
-    '✓', '✗', '→', '⚠', '✦', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏',
-];
-
-/// The bytes of a brand face by name.
-#[must_use]
-pub fn brand_font(name: &str) -> Option<&'static [u8]> {
-    BRAND_FONTS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, bytes)| *bytes)
-}
 
 /// Every color and switch of the editor's look. Also a world resource (see [`tokens`]).
 #[derive(Resource, Debug, Clone, PartialEq)]
@@ -466,6 +405,9 @@ pub struct ThemeTokens {
     /// Procedural graph pin colors, one per data kind in `regia_procgen::DataKind::ALL` order
     /// (spec 67 § 2.2). JSON key `data_kinds`, an object keyed by [`DATA_KIND_KEYS`].
     pub data_kinds: [Color32; 10],
+    /// Non-color design tokens: radii, spacing, target sizes, focus ring width and type sizes
+    /// (ADR-15346).
+    pub metrics: ThemeMetrics,
 }
 
 /// The JSON keys of [`ThemeTokens::data_kinds`], in `regia_procgen::DataKind::ALL` order.
@@ -504,157 +446,25 @@ impl ThemeTokens {
         Self::piercing_graphite()
     }
 
-    /// Piercing Graphite (BRAND-GUIDE 3.8, the kit's `piercingxx-graphite`): ground `#131316`,
-    /// panels `#18181B`, windows and menus `#1F1F23`, fields `#0F0F12`, hover `#26262B`, hairlines
-    /// `#2B2B30`, control outlines `#7C7C84`, text `#E7E7E8`, secondary text `#A8A8B0`. Signal
-    /// white is the selection (inverted: white block, ground-colored text), links, focus and the
-    /// active item; the functional colors mark states only. Flat, with the lit top edge.
+    /// Piercing Graphite (BRAND-GUIDE 3.8, the kit's `piercingxx-graphite`): resolved from the
+    /// `"dark"` mode of `crates/regia_style/assets/themes/regia-brand.tokens.ron` (ADR-15346).
     #[must_use]
     pub fn piercing_graphite() -> Self {
-        let signal = Color32::WHITE;
-        Self {
-            ground: hex_rgb(0x131316),
-            raised: hex_rgb(0x1f_1f_23),
-            panel: hex_rgb(0x18_18_1b),
-            well: hex_rgb(0x0f_0f_12),
-            line: hex_rgb(0x2b_2b_30),
-            shade: hex_rgb(0x1d_1d_21),
-            muted: hex_rgb(0xa8_a8_b0),
-            strong: hex_rgb(0xd0_d0_d1),
-            text: hex_rgb(0xe7_e7_e8),
-            signal,
-            on_signal: hex_rgb(0x131316),
-            warn: BRAND_WARN,
-            error: BRAND_ERROR,
-            lit_edge: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
-            overlay: OverlayTokens::regia_default(),
-            widgets: WidgetTokens {
-                idle: hex_rgb(0x1f_1f_23),
-                hover: hex_rgb(0x26_26_2b),
-                pressed: hex_rgb(0x2e_2e_33),
-                open: hex_rgb(0x26_26_2b),
-                button_text: hex_rgb(0xe7_e7_e8),
-                hover_text: hex_rgb(0xe7_e7_e8),
-                open_text: hex_rgb(0xe7_e7_e8),
-                hover_line: hex_rgb(0xa8_a8_b0),
-                link: signal,
-                code: hex_rgb(0x0f_0f_12),
-                edge: hex_rgb(0x7c_7c_84),
-            },
-            accents: AccentTokens::brand_dark(),
-            fonts: FontSet::brand(),
-            flat: true,
-            data_kinds: DATA_KIND_DEFAULTS,
-        }
+        crate::design_tokens::resolve_brand_mode("dark")
     }
 
-    /// AMOLED Night (BRAND-GUIDE 3.1-3.3): Ink `#000000` ground with the brand's neutral ramp
-    /// (`#09090B` panels, `#131316` windows, `#18181B` fields) and white text at the opacity
-    /// stops, flattened to opaque colors. Otherwise as [`Self::piercing_graphite`].
+    /// AMOLED Night (BRAND-GUIDE 3.1-3.3): resolved from the `"amoled"` mode of
+    /// `crates/regia_style/assets/themes/regia-brand.tokens.ron` (ADR-15346).
     #[must_use]
     pub fn amoled_night() -> Self {
-        let signal = Color32::WHITE;
-        let text = hex_rgb(0xe6_e6_e6);
-        let muted = hex_rgb(0x95_95_97);
-        Self {
-            ground: Color32::BLACK,
-            raised: hex_rgb(0x131316),
-            panel: hex_rgb(0x09_09_0b),
-            well: hex_rgb(0x18_18_1b),
-            line: hex_rgb(0x1a_1a_1c),
-            shade: hex_rgb(0x10_10_12),
-            muted,
-            strong: hex_rgb(0xcd_cd_ce),
-            text,
-            signal,
-            on_signal: Color32::BLACK,
-            warn: BRAND_WARN,
-            error: BRAND_ERROR,
-            lit_edge: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
-            overlay: OverlayTokens::regia_default(),
-            widgets: WidgetTokens {
-                idle: hex_rgb(0x131316),
-                hover: hex_rgb(0x20_20_23),
-                pressed: hex_rgb(0x29_29_2c),
-                open: hex_rgb(0x20_20_23),
-                button_text: text,
-                hover_text: text,
-                open_text: text,
-                hover_line: muted,
-                link: signal,
-                code: hex_rgb(0x18_18_1b),
-                edge: hex_rgb(0x6c_6c_6e),
-            },
-            accents: AccentTokens::brand_dark(),
-            fonts: FontSet::brand(),
-            flat: true,
-            data_kinds: DATA_KIND_DEFAULTS,
-        }
+        crate::design_tokens::resolve_brand_mode("amoled")
     }
 
-    /// Paper (BRAND-GUIDE 3.3, the light look): ground `#F3EEE2`, ink text at the opacity stops
-    /// flattened to opaque colors, Ink `#000000` as the Signal (inverted: black block, paper text),
-    /// the light functional colors (3.5) and the lit edge at white 60 %.
+    /// Paper (BRAND-GUIDE 3.3, the light look): resolved from the `"light"` mode of
+    /// `crates/regia_style/assets/themes/regia-brand.tokens.ron` (ADR-15346).
     #[must_use]
     pub fn paper() -> Self {
-        let signal = Color32::BLACK;
-        let text = hex_rgb(0x18_18_17);
-        let muted = hex_rgb(0x58_56_52);
-        let warn = hex_rgb(0x6d5032);
-        let error = hex_rgb(0x8f_39_39);
-        Self {
-            ground: hex_rgb(0xf3_ee_e2),
-            raised: hex_rgb(0xe6_e1_d6),
-            panel: hex_rgb(0xec_e7_db),
-            well: hex_rgb(0xe1_dc_d1),
-            line: hex_rgb(0xd6_d1_c7),
-            shade: hex_rgb(0xe8_e3_d7),
-            muted,
-            strong: hex_rgb(0x2c_2b_29),
-            text,
-            signal,
-            on_signal: hex_rgb(0xf3_ee_e2),
-            warn,
-            error,
-            lit_edge: Color32::from_rgba_unmultiplied(255, 255, 255, 153),
-            overlay: OverlayTokens::regia_default(),
-            widgets: WidgetTokens {
-                idle: hex_rgb(0xe6_e1_d6),
-                hover: hex_rgb(0xdf_da_ce),
-                pressed: hex_rgb(0xd6_d1_c5),
-                open: hex_rgb(0xdf_da_ce),
-                button_text: text,
-                hover_text: text,
-                open_text: text,
-                hover_line: muted,
-                link: signal,
-                code: hex_rgb(0xe1_dc_d1),
-                edge: hex_rgb(0x7a_77_6f),
-            },
-            accents: AccentTokens {
-                active: signal,
-                select: signal,
-                alert: error,
-                ok: hex_rgb(0x25_5f_4c),
-                unsaved: warn,
-                error_text: error,
-                log_error: error,
-                log_warn: warn,
-                log_info: hex_rgb(0x3f_54_85),
-                play_mode: warn,
-                // The people colors (BRAND-GUIDE 3.9) darkened to 3:1 on Paper.
-                play_server: hex_rgb(0xa3_38_5c),
-                play_clients: [
-                    hex_rgb(0x6b_4f_c4),
-                    hex_rgb(0xa3_48_2c),
-                    hex_rgb(0x9a_3a_8c),
-                    hex_rgb(0x7a_5a_36),
-                ],
-            },
-            fonts: FontSet::brand(),
-            flat: true,
-            data_kinds: DATA_KIND_DEFAULTS,
-        }
+        crate::design_tokens::resolve_brand_mode("light")
     }
 
     /// The editor's look before the brand theme (ADR-229): egui's dark visuals and the
@@ -685,6 +495,7 @@ impl ThemeTokens {
             fonts: FontSet::default(),
             flat: false,
             data_kinds: DATA_KIND_DEFAULTS,
+            metrics: ThemeMetrics::egui_stock(),
         }
     }
 
@@ -717,7 +528,17 @@ impl ThemeTokens {
         {
             return Err("theme key `flat`: expected a bool".to_string());
         }
-        for key in ["colors", "overlay", "widgets", "accents", "fonts", "data_kinds"] {
+        for key in [
+            "colors",
+            "overlay",
+            "widgets",
+            "accents",
+            "fonts",
+            "data_kinds",
+            "radii",
+            "spacing",
+            "typography",
+        ] {
             if let Some(value) = object.get(key)
                 && !matches!(value, Value::Object(_))
             {
@@ -747,6 +568,7 @@ impl ThemeTokens {
         if let Some(Value::Object(kinds)) = object.get("data_kinds") {
             merge_slots(&DATA_KIND_KEYS, next.data_kinds.each_mut(), kinds)?;
         }
+        next.metrics.merge_json(object)?;
         *self = next;
         Ok(())
     }
@@ -782,6 +604,7 @@ impl ThemeTokens {
     /// The tokens as JSON in the shape [`Self::from_json`] reads.
     #[must_use]
     pub fn to_json(&self) -> Value {
+        let metrics = self.metrics.to_json();
         json!({
             "ground": hex(self.ground),
             "raised": hex(self.raised),
@@ -802,6 +625,9 @@ impl ThemeTokens {
             "widgets": colors_json(&WIDGET_KEYS, &self.widgets.colors()),
             "accents": colors_json(&ACCENT_KEYS, &self.accents.colors()),
             "data_kinds": colors_json(&DATA_KIND_KEYS, &self.data_kinds),
+            "radii": metrics["radii"],
+            "spacing": metrics["spacing"],
+            "typography": metrics["typography"],
             "fonts": {
                 "proportional": font_json(self.fonts.proportional.as_ref()),
                 "monospace": font_json(self.fonts.monospace.as_ref()),
@@ -818,7 +644,7 @@ impl Default for ThemeTokens {
     }
 }
 
-const OVERLAY_KEYS: [&str; 19] = [
+const OVERLAY_KEYS: [&str; 20] = [
     "grid_major",
     "grid_minor",
     "selection_outline",
@@ -838,6 +664,7 @@ const OVERLAY_KEYS: [&str; 19] = [
     "selection_hover",
     "selection_locked",
     "gizmo_hover",
+    "agent_presence",
 ];
 const WIDGET_KEYS: [&str; 11] = [
     "idle",
@@ -871,7 +698,7 @@ const ACCENT_KEYS: [&str; 15] = [
 ];
 
 impl OverlayTokens {
-    fn slots(&mut self) -> [&mut Color32; 19] {
+    fn slots(&mut self) -> [&mut Color32; 20] {
         [
             &mut self.grid_major,
             &mut self.grid_minor,
@@ -892,6 +719,7 @@ impl OverlayTokens {
             &mut self.selection_hover,
             &mut self.selection_locked,
             &mut self.gizmo_hover,
+            &mut self.agent_presence,
         ]
     }
 
@@ -1210,11 +1038,18 @@ pub fn visuals(tokens: &ThemeTokens) -> egui::Visuals {
         // focus ring is drawn separately, only for keyboard focus (`focus_visible`).
         widgets.inactive.bg_stroke = Stroke::new(1.0, w.edge);
         v.text_cursor.stroke.color = tokens.text;
+        // Text fields sit recessed in the `well` color, so an empty field reads as an input and
+        // not as a button. Hovered and pressed controls keep their size (egui grows them by one
+        // point by default, which makes rows of controls shift under the pointer).
+        v.text_edit_bg_color = Some(tokens.well);
+        widgets.hovered.expansion = 0.0;
+        widgets.active.expansion = 0.0;
+        v.slider_trailing_fill = true;
     }
     if tokens.flat {
         v.window_shadow = Shadow::NONE;
         v.popup_shadow = Shadow::NONE;
-        // Flat looks use the brand's radii: 2 on controls, 4 on containers.
+        // Flat looks use the token radii: default 4 on controls, 6 on containers.
         for slot in [
             &mut widgets.noninteractive,
             &mut widgets.inactive,
@@ -1222,10 +1057,10 @@ pub fn visuals(tokens: &ThemeTokens) -> egui::Visuals {
             &mut widgets.active,
             &mut widgets.open,
         ] {
-            slot.corner_radius = egui::CornerRadius::same(CONTROL_RADIUS);
+            slot.corner_radius = egui::CornerRadius::same(tokens.metrics.control_radius);
         }
-        v.window_corner_radius = egui::CornerRadius::same(CONTAINER_RADIUS);
-        v.menu_corner_radius = egui::CornerRadius::same(CONTAINER_RADIUS);
+        v.window_corner_radius = egui::CornerRadius::same(tokens.metrics.container_radius);
+        v.menu_corner_radius = egui::CornerRadius::same(tokens.metrics.container_radius);
     }
     if tokens.lit_edge.a() > 0 {
         // The lit edge (BRAND-GUIDE 3.7) is not a shadow: a 1 px band of `lit_edge` right above
@@ -1244,7 +1079,7 @@ pub fn visuals(tokens: &ThemeTokens) -> egui::Visuals {
 }
 
 /// Width of the keyboard focus ring, points (the brand's 2 px).
-pub const FOCUS_RING_WIDTH: f32 = 2.0;
+pub const FOCUS_RING_WIDTH: f32 = ThemeMetrics::egui_stock().focus_ring_width;
 
 /// The color of the keyboard focus ring (`focus_visible`): Signal in a look with control
 /// outlines (`widgets.edge` visible), else the pressed outline `strong`. The contrast audit
@@ -1258,13 +1093,13 @@ pub fn focus_ring_color(tokens: &ThemeTokens) -> Color32 {
     }
 }
 /// Corner radius of controls in the flat looks (`radius.control`).
-pub const CONTROL_RADIUS: u8 = 2;
+pub const CONTROL_RADIUS: u8 = ThemeMetrics::egui_stock().control_radius;
 /// Corner radius of windows, menus and popups in the flat looks (`radius.container`).
-pub const CONTAINER_RADIUS: u8 = 4;
+pub const CONTAINER_RADIUS: u8 = ThemeMetrics::egui_stock().container_radius;
 /// Opacity (of 255) of an overlay's fill while the backdrop blur shows through it
 /// (`appearance.overlay_blur`): the theme's window fill at 80 %, so the blurred frame only tints
 /// the panel and text stays close to its contrast on the opaque fill.
-pub const FROSTED_OVERLAY_ALPHA: u8 = 204;
+pub const FROSTED_OVERLAY_ALPHA: u8 = ThemeMetrics::egui_stock().frosted_alpha;
 
 /// The window fill ([`ThemeTokens::raised`]) made translucent for the backdrop blur:
 /// the same color at [`FROSTED_OVERLAY_ALPHA`].
@@ -1301,8 +1136,8 @@ pub fn paint_focus_ring(ctx: &egui::Context) {
     }
     ctx.layer_painter(response.layer_id).rect_stroke(
         rect,
-        egui::CornerRadius::same(CONTROL_RADIUS),
-        egui::Stroke::new(FOCUS_RING_WIDTH, tokens.signal),
+        egui::CornerRadius::same(tokens.metrics.control_radius),
+        egui::Stroke::new(tokens.metrics.focus_ring_width, tokens.signal),
         egui::StrokeKind::Outside,
     );
 }
@@ -1329,7 +1164,7 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
 fn font_data(font: &FontToken) -> Option<egui::FontData> {
     let Some(path) = font.file.as_ref() else {
         // A name only: one of the faces compiled into the editor, or nothing (egui's default).
-        return brand_font(&font.name).map(egui::FontData::from_static);
+        return brand_font_data(&font.name);
     };
     match std::fs::read(path) {
         Ok(bytes) => Some(egui::FontData::from_owned(bytes)),
@@ -1393,6 +1228,10 @@ const THEME_FONT_KEY: &str = "theme:";
 
 /// Prefix of the font-table keys of the script and symbol fallbacks (`regia_ui:<file>`).
 const FALLBACK_FONT_KEY: &str = "regia_ui:";
+
+/// Prefix of the font-table keys loaded from the optional CJK/Indic script font pack
+/// (`script_pack:<family>`, ADR-15348).
+pub const SCRIPT_PACK_FONT_KEY: &str = "script_pack:";
 
 /// Prefix of the keys under which `font_inserts` re-lists a face the live table already holds
 /// (`theme:alias:<key>`): egui's `add_font` ignores a name the live table has. They start with
@@ -1462,7 +1301,115 @@ pub fn font_definitions_over(base: egui::FontDefinitions, fonts: &FontSet) -> eg
     install(&fonts.monospace, &[egui::FontFamily::Monospace]);
     install(&fonts.display, &[named(DISPLAY_FAMILY)]);
     install(&fonts.prose, &[named(PROSE_FAMILY)]);
+    // The theme's monospace face also closes the proportional, display and prose chains: a symbol
+    // the proportional faces and the stock fallbacks lack (`✕` U+2715) draws from it instead of as
+    // the replacement box.
+    if let Some(mono) = &fonts.monospace {
+        let key = format!("{THEME_FONT_KEY}{}", mono.name);
+        if defs.font_data.contains_key(&key) {
+            for family in [
+                egui::FontFamily::Proportional,
+                named(DISPLAY_FAMILY),
+                named(PROSE_FAMILY),
+            ] {
+                let list = defs.families.entry(family).or_default();
+                if !list.contains(&key) {
+                    list.push(key.clone());
+                }
+            }
+        }
+    }
     defs
+}
+
+/// Inserts optional CJK/Indic script pack fonts from `pack_dir` into `defs`, ordered with
+/// `locale`'s regional fonts first (ADR-15348).
+///
+/// The pack faces are placed immediately ahead of the smaller `regia_ui:` base subsets in
+/// `Proportional`, `Monospace`, [`DISPLAY_FAMILY`], and [`PROSE_FAMILY`] so the full pack
+/// glyphs win for CJK and Indic scripts while keeping the theme's own Latin/mono primary face
+/// first. Returns how many pack faces were installed (`0` when `pack_dir` is absent or empty).
+pub fn add_script_pack_fonts(
+    defs: &mut egui::FontDefinitions,
+    pack_dir: &std::path::Path,
+    locale: &str,
+) -> usize {
+    defs.font_data
+        .retain(|key, _| !key.starts_with(SCRIPT_PACK_FONT_KEY));
+    for list in defs.families.values_mut() {
+        list.retain(|key| !key.starts_with(SCRIPT_PACK_FONT_KEY));
+    }
+    let Ok(fonts) = regia::ui::script_pack::read_pack_fonts_for_locale(pack_dir, locale) else {
+        return 0;
+    };
+    if fonts.is_empty() {
+        return 0;
+    }
+    let mut keys = Vec::with_capacity(fonts.len());
+    for (family, bytes) in fonts {
+        let key = format!("{SCRIPT_PACK_FONT_KEY}{family}");
+        defs.font_data.insert(
+            key.clone(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        keys.push(key);
+    }
+    let families = [
+        egui::FontFamily::Proportional,
+        egui::FontFamily::Monospace,
+        egui::FontFamily::Name(DISPLAY_FAMILY.into()),
+        egui::FontFamily::Name(PROSE_FAMILY.into()),
+    ];
+    for family in families {
+        let list = defs.families.entry(family).or_default();
+        let insert_at = list
+            .iter()
+            .position(|k| k.starts_with(FALLBACK_FONT_KEY))
+            .unwrap_or(list.len());
+        for (offset, key) in keys.iter().enumerate() {
+            list.insert(insert_at + offset, key.clone());
+        }
+    }
+    keys.len()
+}
+
+/// Builds the editor theme's font table over `base` with optional CJK/Indic script pack fonts
+/// from `pack_dir` prioritized for `locale` (ADR-15348).
+#[must_use]
+pub fn font_definitions_with_script_pack(
+    base: egui::FontDefinitions,
+    fonts: &FontSet,
+    pack_dir: &std::path::Path,
+    locale: &str,
+) -> egui::FontDefinitions {
+    let mut defs = font_definitions_over(base, fonts);
+    add_script_pack_fonts(&mut defs, pack_dir, locale);
+    defs
+}
+
+/// Refreshes `ctx`'s font table with the optional script font pack at `pack_dir` (or strips any
+/// previously installed `script_pack:` faces when `pack_dir` is `None`). Returns how many pack
+/// faces are active after the refresh.
+pub fn apply_script_pack_fonts(
+    ctx: &egui::Context,
+    fonts: &FontSet,
+    pack_dir: Option<&std::path::Path>,
+    locale: &str,
+) -> usize {
+    let mut defs = font_definitions_over(font_base(ctx), fonts);
+    let count = match pack_dir {
+        Some(dir) => add_script_pack_fonts(&mut defs, dir, locale),
+        None => {
+            defs.font_data
+                .retain(|key, _| !key.starts_with(SCRIPT_PACK_FONT_KEY));
+            for list in defs.families.values_mut() {
+                list.retain(|key| !key.starts_with(SCRIPT_PACK_FONT_KEY));
+            }
+            0
+        }
+    };
+    ctx.set_fonts(defs);
+    count
 }
 
 /// Id of the tokens mirrored into an egui context.
@@ -1483,8 +1430,22 @@ pub fn apply(ctx: &egui::Context, tokens: &ThemeTokens) {
     } else {
         keep_theme_fonts(ctx, &tokens.fonts);
     }
+    // egui's stock measurements (the classic look) leave the style alone; any other metrics, the
+    // brand type scale and density included, set spacing and every text style.
+    let stock = ThemeMetrics::egui_stock();
+    let prev_metrics = previous.as_deref().map(|p| p.metrics);
+    if tokens.metrics != stock || prev_metrics.is_some_and(|m| m != stock) {
+        apply_metrics(ctx, &tokens.metrics);
+    }
     heading_family(ctx, tokens);
     ctx.data_mut(|d| d.insert_temp(ctx_key(), std::sync::Arc::new(tokens.clone())));
+}
+
+/// Applies `m` with [`regia_style::text_styles::apply_metrics`], then the editor's text scale over
+/// the new sizes ([`heading_family`] moves `title` to the display family once that is installed).
+fn apply_metrics(ctx: &egui::Context, m: &ThemeMetrics) {
+    regia_style::text_styles::apply_metrics(ctx, m);
+    crate::editor_prefs::rebase_text_scale(ctx);
 }
 
 /// Installs the theme's font table for `fonts` over [`font_base`].
@@ -1571,10 +1532,8 @@ fn keep_theme_fonts(ctx: &egui::Context, fonts: &FontSet) {
     let themed = ctx.fonts(|f| {
         let defs = f.definitions();
         check.keys.iter().all(|key| defs.font_data.contains_key(key))
-            && [DISPLAY_FAMILY, PROSE_FAMILY].iter().all(|name| {
-                defs.families
-                    .contains_key(&egui::FontFamily::Name((*name).into()))
-            })
+            && defs.families.contains_key(display_family_key())
+            && defs.families.contains_key(prose_family_key())
     });
     if !themed {
         install_fonts(ctx, fonts);
@@ -1734,30 +1693,64 @@ fn fonts_pass_key() -> egui::Id {
     egui::Id::new("regia_editor::theme::fonts_pass")
 }
 
-/// Points egui's heading text style at the display face (Space Mono in the brand looks, regular
-/// weight: egui draws no synthetic bold) once the theme's font table is live, or back at the
+/// `FontFamily::Name` for [`DISPLAY_FAMILY`], built once. A settled frame looks the family up
+/// in the live font table and compares the heading style against it; building the key each pass
+/// allocated a fresh `Arc<str>` that the comparison then dropped.
+fn display_family_key() -> &'static egui::FontFamily {
+    static KEY: OnceLock<egui::FontFamily> = OnceLock::new();
+    KEY.get_or_init(|| egui::FontFamily::Name(std::sync::Arc::from(DISPLAY_FAMILY)))
+}
+
+/// `FontFamily::Name` for [`PROSE_FAMILY`], built once. Same reason as [`display_family_key`].
+fn prose_family_key() -> &'static egui::FontFamily {
+    static KEY: OnceLock<egui::FontFamily> = OnceLock::new();
+    KEY.get_or_init(|| egui::FontFamily::Name(std::sync::Arc::from(PROSE_FAMILY)))
+}
+
+/// `TextStyle::Name` for [`TITLE_STYLE`], built once so settled frames allocate nothing.
+fn title_style_key() -> &'static egui::TextStyle {
+    static KEY: OnceLock<egui::TextStyle> = OnceLock::new();
+    KEY.get_or_init(|| egui::TextStyle::Name(std::sync::Arc::from(TITLE_STYLE)))
+}
+
+/// Points egui's heading and the `title` text style at the display face (Geist Medium in the brand
+/// looks, a weight-500 instance: egui draws no synthetic bold) once the theme's font table is live, or back at the
 /// proportional family when the theme has no display font. egui panics on a family its active font
 /// table lacks, so the display family is used only from the pass after [`apply`] installed it.
 fn heading_family(ctx: &egui::Context, tokens: &ThemeTokens) {
     let installed: Option<u64> = ctx.data(|d| d.get_temp(fonts_pass_key()));
-    let want = match installed {
-        Some(pass) if tokens.fonts.display.is_some() && ctx.cumulative_pass_nr() > pass => {
-            egui::FontFamily::Name(DISPLAY_FAMILY.into())
-        }
-        _ => egui::FontFamily::Proportional,
+    let want_display = matches!(
+        installed,
+        Some(pass) if tokens.fonts.display.is_some() && ctx.cumulative_pass_nr() > pass
+    );
+    let styles = [&egui::TextStyle::Heading, title_style_key()];
+    let stale = {
+        let style = ctx.global_style();
+        styles.iter().any(|text_style| {
+            style.text_styles.get(text_style).is_some_and(|font| {
+                if want_display {
+                    !matches!(&font.family, egui::FontFamily::Name(name) if name.as_ref() == DISPLAY_FAMILY)
+                } else {
+                    !matches!(&font.family, egui::FontFamily::Proportional)
+                }
+            })
+        })
     };
-    let current = ctx
-        .global_style()
-        .text_styles
-        .get(&egui::TextStyle::Heading)
-        .map(|font| font.family.clone());
-    if current.is_some_and(|family| family != want) {
-        ctx.all_styles_mut(|style| {
-            if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Heading) {
+    if !stale {
+        return;
+    }
+    let want = if want_display {
+        display_family_key().clone()
+    } else {
+        egui::FontFamily::Proportional
+    };
+    ctx.all_styles_mut(|style| {
+        for text_style in styles {
+            if let Some(font) = style.text_styles.get_mut(text_style) {
                 font.family = want.clone();
             }
-        });
-    }
+        }
+    });
 }
 
 /// The family prose (help text, tooltip descriptions) is set in: the theme's `prose` face (Geist in
@@ -1769,7 +1762,7 @@ pub fn prose_family(ctx: &egui::Context) -> egui::FontFamily {
     let installed: Option<u64> = ctx.data(|d| d.get_temp(fonts_pass_key()));
     match installed {
         Some(pass) if ui_tokens(ctx).fonts.prose.is_some() && ctx.cumulative_pass_nr() > pass => {
-            egui::FontFamily::Name(PROSE_FAMILY.into())
+            prose_family_key().clone()
         }
         _ => egui::FontFamily::Proportional,
     }
@@ -1779,11 +1772,12 @@ pub fn prose_family(ctx: &egui::Context) -> egui::FontFamily {
 /// and tooltip descriptions, not for controls or labels.
 #[must_use]
 pub fn prose(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
+    let fallback = ui_tokens(ui.ctx()).metrics.type_body;
     let size = ui
         .style()
         .text_styles
         .get(&egui::TextStyle::Body)
-        .map_or(14.0, |font| font.size);
+        .map_or(fallback, |font| font.size);
     egui::RichText::new(text).font(egui::FontId::new(size, prose_family(ui.ctx())))
 }
 
@@ -1806,8 +1800,14 @@ fn default_tokens() -> &'static ThemeTokens {
 /// `egui::Ui` but no `World`.
 #[must_use]
 pub fn ui_tokens(ctx: &egui::Context) -> std::sync::Arc<ThemeTokens> {
-    ctx.data(|d| d.get_temp(ctx_key()))
-        .unwrap_or_else(|| std::sync::Arc::new(ThemeTokens::regia_default()))
+    // Resolving the defaults reads the whole brand token table, so a context without a theme
+    // shares one copy: list rows ask once per row, every frame.
+    static DEFAULT: OnceLock<std::sync::Arc<ThemeTokens>> = OnceLock::new();
+    ctx.data(|d| d.get_temp(ctx_key())).unwrap_or_else(|| {
+        DEFAULT
+            .get_or_init(|| std::sync::Arc::new(ThemeTokens::regia_default()))
+            .clone()
+    })
 }
 
 /// The status meaning of a label color a panel used to fix inline (KI-ED-110, E-10): see [`tone`].
@@ -1918,6 +1918,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     ];
     methods.extend(theme_file_methods());
     methods.extend(crate::chrome_color_vision::methods());
+    methods.extend(crate::design_tokens::methods());
     methods
 }
 
@@ -1985,76 +1986,13 @@ fn editor_set_theme(world: &mut World, params: &Value) -> Result<Value, RpcError
 /// The name of the built-in high-contrast editor theme (an `appearance.theme` choice).
 pub const HIGH_CONTRAST: &str = "high-contrast";
 
-/// The single accent of [`ThemeTokens::high_contrast`]: pure yellow, 19.6:1 on black.
-pub const HIGH_CONTRAST_ACCENT: Color32 = Color32::from_rgb(255, 255, 0);
-
 impl ThemeTokens {
-    /// The built-in high-contrast editor theme. Its colors follow one mechanical rule: pure black
-    /// surfaces, pure white text and lines, and one accent ([`HIGH_CONTRAST_ACCENT`]) for the
-    /// selection, hover, links and warning-level text; every text pair is far above WCAG AAA (7:1).
-    /// Controls at rest are black with a white outline (see [`visuals`]), a hovered control is black
-    /// with accent text and an accent outline, and keyboard focus is a 2 px accent ring; the lit
-    /// edge above windows is white. It uses the brand fonts. Viewport overlay colors
-    /// and graph pin colors keep the default set: they carry meaning over the 3D view, not over
-    /// the chrome.
+    /// The built-in high-contrast editor theme: resolved from the `"high-contrast"` mode of
+    /// `crates/regia_style/assets/themes/regia-brand.tokens.ron` (ADR-15346). Every text pair
+    /// meets WCAG AAA (7:1).
     #[must_use]
     pub fn high_contrast() -> Self {
-        let black = Color32::BLACK;
-        let white = Color32::WHITE;
-        let accent = HIGH_CONTRAST_ACCENT;
-        Self {
-            ground: black,
-            raised: black,
-            panel: black,
-            well: black,
-            line: white,
-            shade: black,
-            muted: white,
-            strong: white,
-            text: white,
-            signal: accent,
-            on_signal: black,
-            warn: accent,
-            error: accent,
-            // The lit edge is a white line like every other edge here (ADR-8679), drawn above the
-            // windows' own white outline.
-            lit_edge: white,
-            overlay: OverlayTokens::regia_default(),
-            widgets: WidgetTokens {
-                // A hovered control stays black with accent text and an accent outline: egui draws
-                // the hovered text of frameless buttons, links and headers straight on the black
-                // panel, where black text on an accent block would vanish (ADR-8679).
-                idle: black,
-                hover: black,
-                pressed: black,
-                open: black,
-                button_text: white,
-                hover_text: accent,
-                open_text: white,
-                hover_line: accent,
-                link: accent,
-                code: black,
-                edge: white,
-            },
-            accents: AccentTokens {
-                active: accent,
-                select: accent,
-                alert: accent,
-                ok: white,
-                unsaved: accent,
-                error_text: accent,
-                log_error: accent,
-                log_warn: accent,
-                log_info: white,
-                // The play tints of 3247 (ADR-7829): the one high-contrast accent.
-                play_mode: accent,
-                play_server: accent,
-                play_clients: [accent; 4],
-            },
-            fonts: FontSet::brand(),
-            flat: true,
-            data_kinds: DATA_KIND_DEFAULTS,
-        }
+        crate::design_tokens::resolve_brand_mode("high-contrast")
     }
 }
 
@@ -2737,7 +2675,7 @@ fn editor_theme_list(world: &mut World, _params: &Value) -> Result<Value, RpcErr
     let dir = config_dir(world);
     Ok(json!({
         "builtin": crate::editor_prefs::THEME_CHOICES,
-        "theme": prefs.text("appearance.theme"), // l10n: verbatim
+        "theme": crate::os_accessibility::theme_choice(&prefs, &crate::os_accessibility::current(world)),
         "custom_theme": prefs.text(crate::editor_prefs::CUSTOM_THEME_PREF),
         "themes": dir.as_deref().map(list_custom_themes).unwrap_or_default(),
         "dir": dir.map(|d| d.join(THEMES_DIR).display().to_string()),
@@ -2844,6 +2782,21 @@ fn theme_file_methods() -> Vec<(MethodSchema, Handler)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An opaque color from `0xRRGGBB`.
+    const fn hex_rgb(rgb: u32) -> Color32 {
+        Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+    }
+
+    /// A context without a theme shares one copy of the defaults: resolving them per call would cost
+    /// a list thousands of allocations per row.
+    #[test]
+    fn unthemed_contexts_share_the_default_tokens() {
+        let first = ui_tokens(&egui::Context::default());
+        let second = ui_tokens(&egui::Context::default());
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(*first, ThemeTokens::regia_default());
+    }
 
     #[test]
     fn classic_tokens_leave_egui_dark_untouched() {
@@ -3362,7 +3315,9 @@ mod tests {
     #[test]
     fn high_contrast_chrome_is_black_white_and_one_accent() {
         let mut t = ThemeTokens::high_contrast();
-        let allowed = [Color32::BLACK, Color32::WHITE, HIGH_CONTRAST_ACCENT];
+        // Pure yellow, 19.6:1 on black.
+        let accent = Color32::from_rgb(255, 255, 0);
+        let allowed = [Color32::BLACK, Color32::WHITE, accent];
         for (key, slot) in t.color_slots_mut() {
             if key.starts_with("overlay.") || key.starts_with("data_kinds.") {
                 continue;
@@ -3390,7 +3345,7 @@ mod tests {
     fn color_slots_cover_every_color_key_of_the_json_shape() {
         let mut t = ThemeTokens::regia_default();
         let keys: Vec<String> = t.color_slots_mut().into_iter().map(|(k, _)| k).collect();
-        assert_eq!(keys.len(), 14 + 11 + 9 + 19 + 10);
+        assert_eq!(keys.len(), 14 + 11 + 9 + 20 + 10);
         let json = ThemeTokens::regia_default().to_json();
         for key in &keys {
             let found = match key.split_once('.') {
@@ -3556,9 +3511,9 @@ mod tests {
             "the 2 px ring is drawn for keyboard focus only (focus_visible), not by a press"
         );
         assert_eq!(focus_ring_color(&t), Color32::WHITE, "the ring is Signal");
-        assert_eq!(v.widgets.inactive.corner_radius, egui::CornerRadius::same(2));
-        assert_eq!(v.window_corner_radius, egui::CornerRadius::same(4));
-        assert_eq!(v.menu_corner_radius, egui::CornerRadius::same(4));
+        assert_eq!(v.widgets.inactive.corner_radius, egui::CornerRadius::same(4));
+        assert_eq!(v.window_corner_radius, egui::CornerRadius::same(6));
+        assert_eq!(v.menu_corner_radius, egui::CornerRadius::same(6));
         assert_eq!(v.window_shadow.blur, 0, "no drop shadow");
         assert_eq!(
             v.window_shadow.color,
@@ -3633,27 +3588,27 @@ mod tests {
         let defs = font_definitions(&FontSet::brand());
         let family = |f: egui::FontFamily| defs.families.get(&f).cloned().unwrap_or_default();
         let proportional = family(egui::FontFamily::Proportional);
-        assert_eq!(
-            proportional.first().map(String::as_str),
-            Some("theme:JetBrains Mono")
-        );
+        assert_eq!(proportional.first().map(String::as_str), Some("theme:Geist"));
         let stock_chain = stock
             .families
             .get(&egui::FontFamily::Proportional)
             .cloned()
             .unwrap_or_default();
-        assert!(proportional.ends_with(&stock_chain), "{proportional:?}");
+        // The stock chain, then the monospace face as the last symbol fallback.
+        let mut tail = stock_chain.clone();
+        tail.push("theme:JetBrains Mono".to_owned());
+        assert!(proportional.ends_with(&tail), "{proportional:?}");
         let mono = family(egui::FontFamily::Monospace);
         assert_eq!(mono.first().map(String::as_str), Some("theme:JetBrains Mono"));
         let display = family(egui::FontFamily::Name(DISPLAY_FAMILY.into()));
         assert_eq!(
             display.iter().take(2).map(String::as_str).collect::<Vec<_>>(),
-            ["theme:Space Mono", "theme:JetBrains Mono"]
+            ["theme:Geist Medium", "theme:Geist"]
         );
-        assert!(display.ends_with(&stock_chain));
+        assert!(display.ends_with(&tail));
         let prose = family(egui::FontFamily::Name(PROSE_FAMILY.into()));
         assert_eq!(prose.first().map(String::as_str), Some("theme:Geist"));
-        assert!(prose.ends_with(&stock_chain));
+        assert!(prose.ends_with(&tail));
         let unknown = font_definitions(&FontSet {
             proportional: Some(FontToken::named("Not A Brand Face")),
             ..FontSet::default()
@@ -3723,14 +3678,14 @@ mod tests {
                 .take(2)
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["theme:JetBrains Mono", "host-face"]
+            ["theme:Geist", "host-face"]
         );
         let display = merged
             .families
             .get(&egui::FontFamily::Name(DISPLAY_FAMILY.into()))
             .cloned()
             .unwrap_or_default();
-        assert_eq!(display.first().map(String::as_str), Some("theme:Space Mono"));
+        assert_eq!(display.first().map(String::as_str), Some("theme:Geist Medium"));
         assert!(display.ends_with(&proportional[1..]), "{display:?}");
 
         let again = font_definitions_over(merged, &FontSet::default());
@@ -3903,7 +3858,7 @@ mod tests {
             for pass in 0..3 {
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     apply(ui.ctx(), tokens);
-                    let response = ui.add(egui::TextEdit::singleline(&mut text).id(id));
+                    let response = ui.add(crate::controls::floor_singleline(ui, &mut text).id(id));
                     if pass == 0 {
                         response.request_focus();
                     }
@@ -4115,5 +4070,97 @@ mod tests {
             Some(egui::FontFamily::Proportional),
             "no prose font: proportional"
         );
+    }
+
+    /// Runs one pass of `ctx` with no renderer and drops its texture uploads (the font atlas),
+    /// which egui otherwise reports as unapplied when the output is dropped.
+    fn headless_pass(ctx: &egui::Context, add: impl FnMut(&mut egui::Ui)) {
+        let mut out = ctx.run_ui(egui::RawInput::default(), add);
+        out.textures_delta.clear();
+    }
+
+    /// The brand type scale reaches every egui text style (caption, body, label, monospace,
+    /// heading and the named caption, label and title styles), value fields use the monospace
+    /// style, and switching to the classic look restores egui's sizes and button-style values.
+    #[test]
+    fn the_brand_type_scale_maps_every_text_style() {
+        let ctx = egui::Context::default();
+        let brand = ThemeTokens::regia_default();
+        let m = brand.metrics;
+        headless_pass(&ctx, |ui| apply(ui.ctx(), &brand));
+        let style = ctx.global_style();
+        let size = |s: egui::TextStyle| style.text_styles.get(&s).map(|f| f.size);
+        assert_eq!(size(egui::TextStyle::Small), Some(m.type_small));
+        assert_eq!(size(egui::TextStyle::Body), Some(m.type_body));
+        assert_eq!(size(egui::TextStyle::Button), Some(m.type_button));
+        assert_eq!(size(egui::TextStyle::Monospace), Some(m.type_monospace));
+        assert_eq!(size(egui::TextStyle::Heading), Some(m.type_heading));
+        assert_eq!(
+            size(egui::TextStyle::Name(CAPTION_STYLE.into())),
+            Some(m.type_small)
+        );
+        assert_eq!(
+            size(egui::TextStyle::Name(LABEL_STYLE.into())),
+            Some(m.type_button)
+        );
+        assert_eq!(
+            size(egui::TextStyle::Name(TITLE_STYLE.into())),
+            Some(m.type_title)
+        );
+        assert!(m.type_title > m.type_heading && m.type_heading > m.type_body);
+        assert!(m.type_small >= crate::brand_motion::MIN_TEXT_POINTS);
+        assert_eq!(style.drag_value_text_style, egui::TextStyle::Monospace);
+        assert_eq!(
+            style.spacing.button_padding,
+            egui::vec2(m.button_padding_x, m.button_padding_y)
+        );
+
+        let classic = ThemeTokens::regia_classic();
+        headless_pass(&ctx, |ui| apply(ui.ctx(), &classic));
+        let style = ctx.global_style();
+        let stock = egui::Style::default();
+        assert_eq!(style.drag_value_text_style, egui::TextStyle::Button);
+        assert_eq!(style.spacing.item_spacing, stock.spacing.item_spacing);
+        assert_eq!(
+            style.text_styles.get(&egui::TextStyle::Body).map(|f| f.size),
+            stock.text_styles.get(&egui::TextStyle::Body).map(|f| f.size)
+        );
+    }
+
+    /// The editor sets labels in Geist and values in JetBrains Mono; headings use the Geist
+    /// variable face at its medium weight, not a separate display face.
+    #[test]
+    fn labels_are_geist_values_are_mono_and_headings_geist_medium() {
+        let brand = FontSet::brand();
+        assert_eq!(brand.proportional, Some(FontToken::named(GEIST)));
+        assert_eq!(brand.monospace, Some(FontToken::named(JETBRAINS_MONO)));
+        assert_eq!(brand.display, Some(FontToken::named(GEIST_MEDIUM)));
+        assert_eq!(ThemeTokens::regia_default().fonts, brand);
+        let face = brand_font_data(GEIST_MEDIUM).expect("Geist Medium is a brand face");
+        assert_eq!(
+            face.tweak.coords,
+            egui::epaint::text::VariationCoords::new([(*b"wght", GEIST_MEDIUM_WEIGHT)])
+        );
+        let regular = brand_font_data(GEIST).expect("Geist is a brand face");
+        assert_eq!(
+            regular.tweak.coords,
+            egui::epaint::text::VariationCoords::default()
+        );
+    }
+
+    /// A text scale set before a theme switch stays applied over the new theme's type scale.
+    #[test]
+    fn the_text_scale_survives_a_type_scale_change() {
+        let ctx = egui::Context::default();
+        headless_pass(&ctx, |ui| apply(ui.ctx(), &ThemeTokens::regia_classic()));
+        crate::editor_prefs::apply_text_scale(&ctx, 1.5);
+        let brand = ThemeTokens::regia_default();
+        headless_pass(&ctx, |ui| apply(ui.ctx(), &brand));
+        let body = ctx
+            .global_style()
+            .text_styles
+            .get(&egui::TextStyle::Body)
+            .map(|f| f.size);
+        assert_eq!(body, Some(brand.metrics.type_body * 1.5));
     }
 }

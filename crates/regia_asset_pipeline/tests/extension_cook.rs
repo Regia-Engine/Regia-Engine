@@ -244,3 +244,105 @@ fn list(dir: &Path) -> Vec<PathBuf> {
     out.sort();
     out
 }
+
+/// A mesh deleted from an extension's model leaves the manifest and the cache, as one of the
+/// project does.
+#[test]
+fn a_mesh_deleted_from_an_extension_model_leaves_the_cook() {
+    let p = Project::new("ext-cook-sub-assets");
+    let ext = p.0.join("extensions/dialogue/content");
+    let bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    std::fs::write(ext.join("tri.bin"), &bin).expect("bin");
+    let model = |second: &str, node: &str, scene: &str| {
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0{scene}]}}],
+               "nodes":[{{"name":"Body","mesh":0}}{node}],
+               "meshes":[{{"name":"Body","primitives":[{{"attributes":{{"POSITION":0}}}}]}}{second}],
+               "buffers":[{{"uri":"tri.bin","byteLength":36}}],"bufferViews":[{{"buffer":0,"byteLength":36}}],
+               "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}]}}"#
+        )
+    };
+    write(
+        &ext.join("m.gltf"),
+        &model(
+            r#",{"name":"Wheel","primitives":[{"attributes":{"POSITION":0}}]}"#,
+            r#",{"name":"Wheel","mesh":1}"#,
+            ",1",
+        ),
+    );
+    write(
+        &p.0.join("src/model.rs"),
+        "const M: &str = \"ext://dialogue/m.gltf\";\n",
+    );
+    let report = p.cook();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let wheel = || -> Vec<PathBuf> {
+        p.manifest()
+            .entries
+            .iter()
+            .filter(|e| e.path.starts_with("ext://dialogue/m.gltf#") && e.path.contains("Wheel"))
+            .map(|e| cooked_cache_dir(&p.0, host_platform()).join(regia_asset::cooked_file_name(e.id)))
+            .collect()
+    };
+    let old = wheel();
+    assert!(
+        !old.is_empty() && old.iter().all(|file| file.is_file()),
+        "{old:?}"
+    );
+    write(&ext.join("m.gltf"), &model("", "", ""));
+    let report = cook_extension_content(&p.options()).expect("extension cook");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(wheel(), Vec::<PathBuf>::new(), "the deleted mesh stays listed");
+    assert!(
+        old.iter().all(|file| !file.exists()),
+        "the deleted mesh's file stays"
+    );
+}
+
+/// A bad cook table in `Regia.toml` stops the extension cook of a source as it stops the project's.
+#[test]
+fn an_extension_cook_refuses_a_bad_cook_table() {
+    let p = Project::new("ext-cook-bad-table");
+    p.cook();
+    write(&p.0.join("Regia.toml"), "[cook]\ntexture_quality = \"nope\"\n");
+    write(
+        &p.0.join("extensions/dialogue/content/rock.material.ron"),
+        &material("changed"),
+    );
+    let report = cook_extension_content(&p.options()).expect("extension cook");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|(path, e)| path == "ext://dialogue/rock.material.ron" && e.contains("Regia.toml")),
+        "{:?}",
+        report.errors
+    );
+}
+
+/// The extension cook lists extension content only, so it never writes a manifest over a damaged or
+/// missing one while the cache holds a cooked project.
+#[test]
+fn an_extension_cook_never_replaces_a_lost_manifest() {
+    for damaged in [true, false] {
+        let p = Project::new("ext-cook-lost-manifest");
+        p.cook();
+        let manifest = cooked_cache_dir(&p.0, host_platform()).join("asset_manifest.bin");
+        if damaged {
+            std::fs::write(&manifest, [0xff; 7]).expect("damage");
+        } else {
+            std::fs::remove_file(&manifest).expect("remove");
+        }
+        let before = std::fs::read(&manifest).ok();
+        let error = cook_extension_content(&p.options())
+            .expect_err("cooked over a lost manifest")
+            .to_string();
+        assert!(error.contains("regia cook"), "{error}");
+        assert_eq!(std::fs::read(&manifest).ok(), before, "the manifest was replaced");
+        assert!(p.cook().errors.is_empty());
+        assert!(p.manifest().id_for_path("assets/shadowed.material.ron").is_some());
+    }
+}

@@ -22,6 +22,11 @@
 //!   volume: [`HitWindow::cast_hulls`] tests caller-supplied plane slabs at the rewound pose, with
 //!   the same entry rule as a projectile swept sphere. The saved part kinds stay sphere, capsule
 //!   and box.
+//! - **Hit bits.** [`HitHistory::set_hit_bits`] stores one `u32` per entity per tick beside the
+//!   poses (4 bytes per entry, server memory only). [`HitHistory::raycast_bits`] and
+//!   [`HitWindow::raycast_bits`] pass that word, from the tick nearest the query time, to the
+//!   filter. [`HitHistory::raycast`] still filters by id alone. The words are not part of
+//!   [`DetState`] or [`StateHash`].
 //! - **Saved only on request.** [`HitHistory`] implements [`DetState`] and [`StateHash`], but nothing
 //!   saves it unless the game writes it into its container ([`crate::container`]): it is part of the
 //!   simulation state only for a game whose hit results feed back into the simulation.
@@ -275,6 +280,9 @@ pub struct HitResult {
     pub point: Vec3,
     /// The outward surface normal at the hit (the reversed ray direction when it starts inside).
     pub normal: Vec3,
+    /// Game-defined hit bits at the rewound time (nearest tick; an entity missing from the later
+    /// frame keeps the earlier word). 0 until [`HitHistory::set_hit_bits`].
+    pub bits: u32,
 }
 
 /// Why a history call failed. Each variant has a stable code ([`HitHistoryError::code`]).
@@ -371,6 +379,8 @@ struct Frame {
     tick: u64,
     entries: Vec<Entry>,
     parts: Vec<HitPart>,
+    /// One word per entry, same order. Not written by [`DetState`] and not mixed into [`StateHash`].
+    bits: Vec<u32>,
 }
 
 impl Frame {
@@ -384,6 +394,12 @@ impl Frame {
     fn parts_of(&self, e: &Entry) -> &[HitPart] {
         let start = e.first_part as usize;
         &self.parts[start..start + e.part_count as usize]
+    }
+
+    /// The recorded word for `id`, if that id is in this frame.
+    fn word(&self, id: u64) -> Option<u32> {
+        let i = self.entries.binary_search_by_key(&id, |e| e.id).ok()?;
+        Some(self.bits.get(i).copied().unwrap_or(0))
     }
 }
 
@@ -479,6 +495,7 @@ impl HitHistory {
         frame.tick = tick;
         frame.entries.clear();
         frame.parts.clear();
+        frame.bits.clear();
         // `first_part` holds the sample index until the entries are sorted; the parts are then
         // packed in id order so a frame's layout depends only on its content (a loaded frame
         // compares equal to the recorded one).
@@ -501,6 +518,9 @@ impl HitHistory {
             e.first_part = frame.parts.len() as u32;
             frame.parts.extend_from_slice(parts);
         }
+        frame.bits.resize(frame.entries.len(), 0);
+        // Capacity equals length, so the bit vector is 4 bytes per recorded entry.
+        frame.bits.shrink_to_fit();
         self.rewind_to(tick);
         while self.frames.len() >= s.capacity_ticks as usize {
             if let Some(old) = self.frames.pop_front() {
@@ -509,6 +529,33 @@ impl HitHistory {
         }
         self.frames.push_back(frame);
         Ok(())
+    }
+
+    /// Writes game-defined hit bits for entities already recorded on `tick`.
+    ///
+    /// Unknown ids are ignored. `missing_tick` when that tick is not in the ring. A later
+    /// [`Self::record`] of the same tick replaces the frame and clears the words back to 0.
+    /// The words are server memory: [`DetState`] does not write them and [`StateHash`] ignores them.
+    pub fn set_hit_bits(&mut self, tick: u64, rows: &[(u64, u32)]) -> Result<(), HitHistoryError> {
+        let frame = self
+            .frame_mut(tick)
+            .ok_or(HitHistoryError::MissingTick { tick })?;
+        for &(id, word) in rows {
+            if let Ok(i) = frame.entries.binary_search_by_key(&id, |e| e.id)
+                && let Some(slot) = frame.bits.get_mut(i)
+            {
+                *slot = word;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes of recorded hit-bit words: 4 per entry. Spare frames kept for reuse are not counted.
+    pub fn hit_bits_bytes(&self) -> usize {
+        self.frames
+            .iter()
+            .map(|f| f.bits.capacity() * std::mem::size_of::<u32>())
+            .sum()
     }
 
     fn frame(&self, tick: u64) -> Option<&Frame> {
@@ -521,6 +568,15 @@ impl HitHistory {
         let (a, b) = self.frames.as_slices();
         let find = |s: &[Frame]| s.binary_search_by_key(&tick, |f| f.tick).ok();
         find(a).map(|i| &a[i]).or_else(|| find(b).map(|i| &b[i]))
+    }
+
+    fn frame_mut(&mut self, tick: u64) -> Option<&mut Frame> {
+        let first = self.frames.front()?.tick;
+        let guess = usize::try_from(tick.checked_sub(first)?).ok()?;
+        if self.frames.get(guess).is_some_and(|f| f.tick == tick) {
+            return self.frames.get_mut(guess);
+        }
+        self.frames.iter_mut().find(|f| f.tick == tick)
     }
 
     /// The frames bracketing `time`: `too_old`, `in_future`, `missing_tick` or `empty` when the ring
@@ -569,6 +625,17 @@ impl HitHistory {
         Ok(self.window_for(time)?.raycast(ray, filter))
     }
 
+    /// [`Self::raycast`] whose filter also sees the recorded bits at `time`.
+    pub fn raycast_bits(
+        &self,
+        time: HitTime,
+        ray: HitRay,
+        filter: impl FnMut(u64, u32) -> bool,
+    ) -> Result<Option<HitResult>, HitHistoryError> {
+        let _span = tracing::trace_span!("hit_history_raycast_bits", tick = time.tick).entered();
+        Ok(self.window_for(time)?.raycast_bits(ray, filter))
+    }
+
     /// Swept-sphere cast of `hulls` at `time`. See [`HitWindow::cast_hulls`].
     pub fn cast_hulls(
         &self,
@@ -593,6 +660,56 @@ impl HitHistory {
     ) -> Result<Option<HitResult>, HitHistoryError> {
         let _span = tracing::trace_span!("hit_history_raycast_hulls", tick = time.tick).entered();
         Ok(self.window_for(time)?.raycast_hulls(ray, hulls, filter))
+    }
+
+    /// The nearest hit of `ray` against `targets`, each entity posed at its own time.
+    ///
+    /// A client shows each replicated target at the time of the samples it holds for it: most at
+    /// the shared playback time, but a target whose newest update was lost or deferred is held at
+    /// that update's tick. A shot carries the view time of each target it may hit, and this rewinds
+    /// every one to the pose the shooter saw, rotation included. Each target is found by binary
+    /// search in its own window, so the cost grows with `targets`, not with the frame's entity
+    /// count. A target not recorded at its time is skipped; a target whose time the ring cannot
+    /// answer is skipped too, and the first such error is returned only when no target could be
+    /// posed. Equal distances keep the earlier target in `targets`. Invalid rays return `Ok(None)`.
+    ///
+    /// The times are taken as given and only checked against the ring. When they come from a
+    /// client, bound each one to the shot's rewind window first: otherwise a modified client can
+    /// pick, per target, the tick at which that target crossed the ray.
+    pub fn raycast_targets(
+        &self,
+        ray: HitRay,
+        targets: &[(u64, HitTime)],
+    ) -> Result<Option<HitResult>, HitHistoryError> {
+        let _span = tracing::trace_span!("hit_history_raycast_targets", targets = targets.len()).entered();
+        if !ray_is_valid(ray) {
+            return Ok(None);
+        }
+        let mut best: Option<HitResult> = None;
+        let mut first_error = None;
+        let mut posed_any = false;
+        for &(id, time) in targets {
+            let window = match self.window_for(time) {
+                Ok(w) => w,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                    continue;
+                }
+            };
+            posed_any = true;
+            let Ok(idx) = window.a.entries.binary_search_by_key(&id, |e| e.id) else {
+                continue;
+            };
+            let e = &window.a.entries[idx];
+            let bits = nearest_word(window.a, window.b, window.frac, idx, id);
+            if let Some(hit) = window.ray_entry(e, bits, ray, best.map(|b| b.distance)) {
+                best = Some(hit);
+            }
+        }
+        match first_error {
+            Some(e) if !posed_any => Err(e),
+            _ => Ok(best),
+        }
     }
 
     /// [`HitHistory::raycast`] for ids with no hull, and [`HitWindow::raycast_hulls`] for ids that
@@ -680,48 +797,77 @@ impl<'a> HitWindow<'a> {
         Some((self.posed(e), self.a.parts_of(e)))
     }
 
+    /// Recorded hit bits of entity `id` at this time, if it was recorded on the earlier tick.
+    ///
+    /// The word is the nearer tick's: a fraction above one half uses the later frame when the
+    /// entity is in it, otherwise the earlier word. An entity missing from the later frame keeps
+    /// the earlier word, the same rule as a held pose.
+    pub fn hit_bits(&self, id: u64) -> Option<u32> {
+        let index = self.a.entries.binary_search_by_key(&id, |e| e.id).ok()?;
+        Some(nearest_word(self.a, self.b, self.frac, index, id))
+    }
+
     /// The nearest hit of `ray` against every entity `filter` accepts.
     /// Invalid rays (including non-unit directions supplied through public fields) return `None`.
     pub fn raycast(&self, ray: HitRay, mut filter: impl FnMut(u64) -> bool) -> Option<HitResult> {
+        self.raycast_bits(ray, |id, _bits| filter(id))
+    }
+
+    /// The nearest hit of `ray`. `filter` receives the entity id and the recorded bits at this
+    /// time. Returning false skips that entity, so the ray can hit what is behind it.
+    ///
+    /// Invalid rays (including non-unit directions supplied through public fields) return `None`.
+    pub fn raycast_bits(&self, ray: HitRay, mut filter: impl FnMut(u64, u32) -> bool) -> Option<HitResult> {
         let _span = tracing::trace_span!(
             "hit_window_raycast",
             tick = self.a.tick,
             entities = self.a.entries.len()
         )
         .entered();
-        let unit = ray.dir.length_squared();
-        if !vec_is_valid(ray.origin)
-            || !ray.dir.is_finite()
-            || (unit - 1.0).abs() > UNIT_TOLERANCE
-            || !unit.is_finite()
-            || !ray.max_distance.is_finite()
-            || ray.max_distance < 0.0
-        {
+        if !ray_is_valid(ray) {
             return None;
         }
         let mut best: Option<HitResult> = None;
-        for e in &self.a.entries {
-            if !filter(e.id) {
+        let mut i = 0;
+        while i < self.a.entries.len() {
+            let id = self.a.entries[i].id;
+            let bits = nearest_word(self.a, self.b, self.frac, i, id);
+            if !filter(id, bits) {
+                i += 1;
                 continue;
             }
-            let pose = self.posed(e);
-            for (i, part) in self.a.parts_of(e).iter().enumerate() {
-                let world = compose(pose, part.offset);
-                let Some((t, normal)) = ray_part(world, part.volume, ray) else {
-                    continue;
-                };
-                if t > ray.max_distance || best.is_some_and(|b| t >= b.distance) {
-                    continue;
-                }
-                best = Some(HitResult {
-                    id: e.id,
-                    part: i as u32,
-                    tag: part.tag,
-                    distance: t,
-                    point: ray.origin + ray.dir.scale(t),
-                    normal,
-                });
+            let e = &self.a.entries[i];
+            if let Some(hit) = self.ray_entry(e, bits, ray, best.map(|b| b.distance)) {
+                best = Some(hit);
             }
+            i += 1;
+        }
+        best
+    }
+
+    /// The nearest hit of a valid `ray` on entry `e`'s parts posed at this window's time, nearer
+    /// than `nearer_than` when given.
+    fn ray_entry(&self, e: &Entry, bits: u32, ray: HitRay, nearer_than: Option<f32>) -> Option<HitResult> {
+        let pose = self.posed(e);
+        let mut best: Option<HitResult> = None;
+        for (i, part) in self.a.parts_of(e).iter().enumerate() {
+            let world = compose(pose, part.offset);
+            let Some((t, normal)) = ray_part(world, part.volume, ray) else {
+                continue;
+            };
+            let bar = best.map(|b| b.distance).or(nearer_than);
+            if t > ray.max_distance || bar.is_some_and(|d| t >= d) {
+                continue;
+            }
+            best = Some(HitResult {
+                id: e.id,
+                part: i as u32,
+                tag: part.tag,
+                distance: t,
+                point: ray.origin + ray.dir.scale(t),
+                normal,
+                bits,
+            });
         }
         best
     }
@@ -750,10 +896,15 @@ impl<'a> HitWindow<'a> {
         let translation = to - from;
         let span = translation.length();
         let mut best: Option<HitResult> = None;
-        for e in &self.a.entries {
-            if !filter(e.id) {
+        let mut i = 0;
+        while i < self.a.entries.len() {
+            let id = self.a.entries[i].id;
+            if !filter(id) {
+                i += 1;
                 continue;
             }
+            let bits = nearest_word(self.a, self.b, self.frac, i, id);
+            let e = &self.a.entries[i];
             let pose = self.posed(e);
             for hull in hulls.iter().filter(|h| h.id == e.id) {
                 let Some((t, normal)) = hull_contact(pose, hull, from, translation, radius) else {
@@ -770,8 +921,10 @@ impl<'a> HitWindow<'a> {
                     distance,
                     point: from + translation.scale(t),
                     normal,
+                    bits,
                 });
             }
+            i += 1;
         }
         best
     }
@@ -840,10 +993,15 @@ impl<'a> HitWindow<'a> {
         }
         let translation = ray.dir.scale(ray.max_distance);
         let mut best: Option<HitResult> = None;
-        for e in &self.a.entries {
-            if !filter(e.id) {
+        let mut i = 0;
+        while i < self.a.entries.len() {
+            let id = self.a.entries[i].id;
+            if !filter(id) {
+                i += 1;
                 continue;
             }
+            let bits = nearest_word(self.a, self.b, self.frac, i, id);
+            let e = &self.a.entries[i];
             let pose = self.posed(e);
             let mut saw_hull = false;
             for hull in hulls.iter().filter(|h| h.id == e.id) {
@@ -865,12 +1023,14 @@ impl<'a> HitWindow<'a> {
                     distance,
                     point: ray.origin + ray.dir.scale(distance),
                     normal,
+                    bits,
                 });
             }
             if saw_hull || !recorded {
+                i += 1;
                 continue;
             }
-            for (i, part) in self.a.parts_of(e).iter().enumerate() {
+            for (part_index, part) in self.a.parts_of(e).iter().enumerate() {
                 let world = compose(pose, part.offset);
                 let Some((t, normal)) = ray_part(world, part.volume, ray) else {
                     continue;
@@ -880,18 +1040,40 @@ impl<'a> HitWindow<'a> {
                 }
                 best = Some(HitResult {
                     id: e.id,
-                    part: i as u32,
+                    part: part_index as u32,
                     tag: part.tag,
                     distance: t,
                     point: ray.origin + ray.dir.scale(t),
                     normal,
+                    bits,
                 });
             }
+            i += 1;
         }
         best
     }
 }
 
+/// Whether `ray` has a finite origin, a unit direction and a finite non-negative length.
+fn ray_is_valid(ray: HitRay) -> bool {
+    let unit = ray.dir.length_squared();
+    vec_is_valid(ray.origin)
+        && ray.dir.is_finite()
+        && (unit - 1.0).abs() <= UNIT_TOLERANCE
+        && unit.is_finite()
+        && ray.max_distance.is_finite()
+        && ray.max_distance >= 0.0
+}
+
+/// Recorded word at `index` of frame A, or the later frame's word for `id` when `frac` is past
+/// one half and that id was recorded there. A missing later entry keeps the earlier word.
+fn nearest_word(a: &Frame, b: Option<&Frame>, frac: f32, index: usize, id: u64) -> u32 {
+    let earlier = a.bits.get(index).copied().unwrap_or(0);
+    match b.and_then(|frame| frame.word(id)) {
+        Some(later) if frac > 0.5 => later,
+        _ => earlier,
+    }
+}
 fn transform_is_valid(t: Transform) -> bool {
     vec_is_valid(t.p)
         && vec_is_valid(t.q.v)
@@ -1182,6 +1364,7 @@ impl DetState for HitHistory {
                 tick,
                 entries: Vec::new(),
                 parts: Vec::new(),
+                bits: Vec::new(),
             };
             for _ in 0..n {
                 let id = r.u64()?;
@@ -1211,6 +1394,9 @@ impl DetState for HitHistory {
                     part_count: parts as u32,
                 });
             }
+            // Hit bits are not in the saved body. A loaded frame reads them as 0.
+            frame.bits.resize(frame.entries.len(), 0);
+            frame.bits.shrink_to_fit();
             h.frames.push_back(frame);
         }
         Ok(h)

@@ -122,22 +122,110 @@ impl ConsoleFlags {
     }
 }
 
+#[cfg(any(windows, test))]
+struct ConsoleCtrlRegistry {
+    /// Serializes installation attempts so concurrent callers cannot race into the OS registrar
+    /// or observe uncommitted state.
+    install_gate: std::sync::Mutex<()>,
+    /// Set to `true` only after the OS registrar succeeds.
+    installed: AtomicBool,
+    /// Flags read by the OS handler. Published before the OS call so a control event arriving
+    /// immediately before `SetConsoleCtrlHandler` returns is still handled, and rolled back to
+    /// `None` if registration fails or unwinds.
+    active: std::sync::RwLock<Option<ConsoleFlags>>,
+}
+
+#[cfg(any(windows, test))]
+impl ConsoleCtrlRegistry {
+    const fn new() -> Self {
+        Self {
+            install_gate: std::sync::Mutex::new(()),
+            installed: AtomicBool::new(false),
+            active: std::sync::RwLock::new(None),
+        }
+    }
+
+    fn active_flags(&self) -> Option<ConsoleFlags> {
+        self.active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn is_installed(&self) -> bool {
+        self.installed.load(Ordering::Acquire)
+    }
+
+    fn install_with<F>(&self, flags: ConsoleFlags, register_os: F) -> std::io::Result<()>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        struct RollbackGuard<'a> {
+            active: &'a std::sync::RwLock<Option<ConsoleFlags>>,
+            committed: bool,
+        }
+
+        impl Drop for RollbackGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let mut slot = self
+                        .active
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *slot = None;
+                }
+            }
+        }
+
+        let _gate = self
+            .install_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.installed.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("console control handler already installed"));
+        }
+        {
+            let mut slot = self
+                .active
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(flags);
+        }
+        let mut rollback = RollbackGuard {
+            active: &self.active,
+            committed: false,
+        };
+        register_os()?;
+        rollback.committed = true;
+        self.installed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn dispatch_event(&self, ctrl_type: u32) -> Option<ConsoleAction> {
+        let flags = self.active_flags()?;
+        let event = ConsoleEvent::from_ctrl_type(ctrl_type)?;
+        Some(flags.on_event(event))
+    }
+}
+
 #[cfg(windows)]
 mod imp {
-    use std::sync::OnceLock;
-
     use windows_sys::Win32::Foundation::{FALSE, TRUE};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::Threading::ExitProcess;
     use windows_sys::core::BOOL;
 
-    use super::{CLOSE_WAIT, ConsoleAction, ConsoleEvent, ConsoleFlags};
+    use super::{CLOSE_WAIT, ConsoleAction, ConsoleCtrlRegistry, ConsoleEvent, ConsoleFlags};
 
-    static FLAGS: OnceLock<ConsoleFlags> = OnceLock::new();
+    static REGISTRY: ConsoleCtrlRegistry = ConsoleCtrlRegistry::new();
 
-    /// Runs on a thread the OS creates for the event, so it may wait; it touches atomics only.
+    /// Runs on a thread the OS creates for the event. It copies the shared flags before it may
+    /// wait for shutdown, so the wait holds no registry lock.
     extern "system" fn handler(ctrl_type: u32) -> BOOL {
-        let (Some(flags), Some(event)) = (FLAGS.get(), ConsoleEvent::from_ctrl_type(ctrl_type)) else {
+        let (Some(flags), Some(event)) = (REGISTRY.active_flags(), ConsoleEvent::from_ctrl_type(ctrl_type))
+        else {
             return FALSE;
         };
         match flags.on_event(event) {
@@ -152,19 +240,19 @@ mod imp {
     }
 
     pub(super) fn install(flags: ConsoleFlags) -> std::io::Result<()> {
-        if FLAGS.set(flags).is_err() {
-            return Err(std::io::Error::other("console control handler already installed"));
-        }
-        // SAFETY: `handler` is a `'static` function with the `HandlerRoutine` signature, and it
-        // stays valid for the life of the process.
-        if unsafe { SetConsoleCtrlHandler(Some(handler), TRUE) } == FALSE {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        REGISTRY.install_with(flags, || {
+            // SAFETY: `handler` is a `'static` function with the `HandlerRoutine` signature, and it
+            // stays valid for the life of the process.
+            if unsafe { SetConsoleCtrlHandler(Some(handler), TRUE) } == FALSE {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 }
 
-/// Registers the process's console control handler. Once per process; a second call fails.
+/// Registers the process's console control handler. Succeeds at most once per process; if the OS
+/// refuses registration, no installed state is recorded and a later call may retry.
 ///
 /// # Errors
 ///
@@ -219,6 +307,222 @@ mod tests {
     fn a_host_that_never_stops_does_not_hold_the_handler() {
         let flags = ConsoleFlags::default();
         assert!(!flags.wait_stopped(Duration::ZERO));
+    }
+
+    /// A refused OS installation must not record installed state; a later retry succeeds,
+    /// routes control events to the retry's flags, and rejects subsequent duplicate installs
+    /// without re-invoking the OS registrar.
+    #[test]
+    fn kib_platform_async_lifetime_console_ctrl_refused_then_retry_succeeds() {
+        use std::sync::atomic::AtomicUsize;
+
+        let registry = ConsoleCtrlRegistry::new();
+        let os_calls = AtomicUsize::new(0);
+        let first_flags = ConsoleFlags::default();
+
+        let refused = registry.install_with(first_flags.clone(), || {
+            os_calls.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated SetConsoleCtrlHandler refusal",
+            ))
+        });
+        assert!(refused.is_err());
+        assert_eq!(os_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !registry.is_installed(),
+            "refused OS registration must not mark handler installed"
+        );
+        assert_eq!(
+            registry.dispatch_event(CTRL_C),
+            None,
+            "refused registration must not leave active flags installed"
+        );
+
+        let retry_flags = ConsoleFlags::default();
+        let installed = registry.install_with(retry_flags.clone(), || {
+            os_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(
+            installed.is_ok(),
+            "retry after OS refusal must succeed, got: {installed:?}"
+        );
+        assert_eq!(os_calls.load(Ordering::SeqCst), 2);
+        assert!(registry.is_installed());
+
+        assert_eq!(registry.dispatch_event(CTRL_C), Some(ConsoleAction::Return));
+        assert!(!first_flags.shutdown.load(Ordering::SeqCst));
+        assert!(retry_flags.shutdown.load(Ordering::SeqCst));
+
+        let duplicate_flags = ConsoleFlags::default();
+        let duplicate = registry.install_with(duplicate_flags, || {
+            os_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(duplicate.is_err(), "second successful install must be rejected");
+        assert_eq!(
+            os_calls.load(Ordering::SeqCst),
+            2,
+            "already-installed rejection must not invoke OS registrar again"
+        );
+    }
+
+    /// When two threads race to install and the first OS call is refused, the second
+    /// caller can succeed instead of observing a permanently poisoned installed state.
+    #[test]
+    fn kib_platform_async_lifetime_console_ctrl_concurrent_first_refused_second_succeeds() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let registry = Arc::new(ConsoleCtrlRegistry::new());
+        let start = Arc::new(Barrier::new(2));
+        let os_calls = Arc::new(AtomicUsize::new(0));
+        let flags_a = ConsoleFlags::default();
+        let flags_b = ConsoleFlags::default();
+
+        let run = |reg: Arc<ConsoleCtrlRegistry>,
+                   bar: Arc<Barrier>,
+                   calls: Arc<AtomicUsize>,
+                   flags: ConsoleFlags| {
+            std::thread::spawn(move || {
+                bar.wait();
+                let res = reg.install_with(flags.clone(), || {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "first OS attempt refused",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                });
+                (res, flags)
+            })
+        };
+
+        let t1 = run(
+            Arc::clone(&registry),
+            Arc::clone(&start),
+            Arc::clone(&os_calls),
+            flags_a,
+        );
+        let t2 = run(
+            Arc::clone(&registry),
+            Arc::clone(&start),
+            Arc::clone(&os_calls),
+            flags_b,
+        );
+
+        let (res1, f1) = t1.join().expect("thread 1");
+        let (res2, f2) = t2.join().expect("thread 2");
+
+        let ok_count = usize::from(res1.is_ok()) + usize::from(res2.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "exactly one concurrent caller must succeed after first refusal (res1={res1:?}, res2={res2:?})"
+        );
+        assert_eq!(os_calls.load(Ordering::SeqCst), 2);
+        assert!(registry.is_installed());
+
+        assert_eq!(registry.dispatch_event(CTRL_C), Some(ConsoleAction::Return));
+        let winner = if res1.is_ok() { &f1 } else { &f2 };
+        let loser = if res1.is_ok() { &f2 } else { &f1 };
+        assert!(winner.shutdown.load(Ordering::SeqCst));
+        assert!(!loser.shutdown.load(Ordering::SeqCst));
+    }
+
+    /// Under concurrent callers when the OS accepts, exactly one installation succeeds
+    /// and the OS registrar is invoked exactly once.
+    #[test]
+    fn kib_platform_async_lifetime_console_ctrl_concurrent_single_success() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        const THREADS: usize = 8;
+        let registry = Arc::new(ConsoleCtrlRegistry::new());
+        let start = Arc::new(Barrier::new(THREADS));
+        let os_calls = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let reg = Arc::clone(&registry);
+                let bar = Arc::clone(&start);
+                let calls = Arc::clone(&os_calls);
+                std::thread::spawn(move || {
+                    let flags = ConsoleFlags::default();
+                    bar.wait();
+                    let res = reg.install_with(flags.clone(), || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    });
+                    (res, flags)
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().expect("worker")).collect();
+        let successes: Vec<_> = results.iter().filter(|(r, _)| r.is_ok()).collect();
+        assert_eq!(successes.len(), 1, "exactly one caller must succeed");
+        assert_eq!(
+            os_calls.load(Ordering::SeqCst),
+            1,
+            "OS registrar must be called once across concurrent callers"
+        );
+        assert!(registry.is_installed());
+
+        assert_eq!(registry.dispatch_event(CTRL_C), Some(ConsoleAction::Return));
+        let shutdown_set = results
+            .iter()
+            .filter(|(_, f)| f.shutdown.load(Ordering::SeqCst))
+            .count();
+        assert_eq!(shutdown_set, 1);
+        assert!(successes[0].1.shutdown.load(Ordering::SeqCst));
+    }
+
+    /// If the OS invokes the handler callback during a successful `SetConsoleCtrlHandler`
+    /// call (before it returns), the event is delivered to the installing flags without deadlock.
+    #[test]
+    fn kib_platform_async_lifetime_console_ctrl_event_during_registration_is_delivered() {
+        let registry = ConsoleCtrlRegistry::new();
+        let flags = ConsoleFlags::default();
+
+        let result = registry.install_with(flags.clone(), || {
+            assert!(
+                !registry.is_installed(),
+                "installed state must not be committed before the OS registrar returns Ok"
+            );
+            assert_eq!(
+                registry.dispatch_event(CTRL_C),
+                Some(ConsoleAction::Return),
+                "in-flight OS callback must observe the registering flags without deadlocking"
+            );
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert!(registry.is_installed());
+        assert!(flags.shutdown.load(Ordering::SeqCst));
+    }
+
+    /// A panic inside the OS registrar rolls back candidate state so a later call can retry.
+    #[test]
+    fn kib_platform_async_lifetime_console_ctrl_panic_during_registration_rolls_back() {
+        let registry = ConsoleCtrlRegistry::new();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = registry.install_with(ConsoleFlags::default(), || -> std::io::Result<()> {
+                panic!("simulated registrar panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(!registry.is_installed());
+        assert_eq!(registry.dispatch_event(CTRL_C), None);
+
+        let retry = ConsoleFlags::default();
+        assert!(registry.install_with(retry.clone(), || Ok(())).is_ok());
+        assert!(registry.is_installed());
+        assert_eq!(registry.dispatch_event(CTRL_C), Some(ConsoleAction::Return));
+        assert!(retry.shutdown.load(Ordering::SeqCst));
     }
 
     /// KI-PL-013 (ADR-10244): the Windows console path through the OS, not only the mapping. A

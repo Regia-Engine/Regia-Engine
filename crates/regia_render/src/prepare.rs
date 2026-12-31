@@ -372,6 +372,204 @@ impl PrepareMap {
     }
 }
 
+/// Code-spawned content registered for [`run`] and [`run_on`] (KI-RN-019, KI-RN-020).
+///
+/// Games that spawn materials, skinned/morphed meshes, terrain or effects from code register
+/// entries via [`register_spawned_content`]; every subsequent prepare folds their names and
+/// fingerprints into the stamp's unit list and warms their material stand-ins and jobs before
+/// saving the pipeline cache.
+#[derive(Clone)]
+pub struct SpawnedWarmContent {
+    /// Stable identifier for this spawned-content group (deduplicated on registration).
+    pub name: String,
+    /// Content hash for stamp invalidation whenever the spawned content changes.
+    pub fingerprint: String,
+    /// Distinct materials spawned from code that should be warmed on stand-in quads.
+    pub materials: Vec<std::sync::Arc<crate::LabMaterial>>,
+    /// Whether any spawned mesh using [`Self::materials`] is skinned.
+    pub skinned: bool,
+    /// Whether any spawned mesh using [`Self::materials`] uses morph targets.
+    pub morphed: bool,
+    /// Optional host warm jobs (non-level terrain, effects, custom renderers).
+    pub jobs: Vec<(String, PrepareJob)>,
+}
+
+impl std::fmt::Debug for SpawnedWarmContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpawnedWarmContent")
+            .field("name", &self.name)
+            .field("fingerprint", &self.fingerprint)
+            .field("materials", &self.materials.len())
+            .field("skinned", &self.skinned)
+            .field("morphed", &self.morphed)
+            .field("jobs", &self.jobs.iter().map(|(l, _)| l).collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+static SPAWNED_CONTENT: std::sync::Mutex<Vec<SpawnedWarmContent>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers code-spawned content (materials, skinned/morphed flags, terrain/effect jobs) so
+/// [`run`] and [`run_on`] warm it automatically and fold its fingerprint into the prepare stamp.
+///
+/// Replaces any existing entry with the same [`SpawnedWarmContent::name`]. Returns `true` when
+/// the entry was newly inserted, `false` when an existing entry was updated.
+pub fn register_spawned_content(entry: SpawnedWarmContent) -> bool {
+    let mut entries = SPAWNED_CONTENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = entries.iter_mut().find(|known| known.name == entry.name) {
+        *existing = entry;
+        return false;
+    }
+    entries.push(entry);
+    true
+}
+
+/// Returns a snapshot of every [`SpawnedWarmContent`] registered via [`register_spawned_content`],
+/// sorted by name for deterministic stamping and warming.
+#[must_use]
+pub fn registered_spawned_content() -> Vec<SpawnedWarmContent> {
+    let mut entries = SPAWNED_CONTENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// Clears all entries registered via [`register_spawned_content`] (teardown, tests).
+pub fn clear_spawned_content() {
+    SPAWNED_CONTENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+/// Builds a synthetic [`crate::ExtractedFrame`] drawing every material in `entry` on a stand-in
+/// quad in front of a window camera, plus skinned and morphed stand-ins when requested.
+fn spawned_content_frame(entry: &SpawnedWarmContent) -> Option<crate::ExtractedFrame> {
+    if entry.materials.is_empty() {
+        return None;
+    }
+    let mut frame = canonical_for(None);
+    frame.meshes.clear();
+    frame.morphs.clear();
+    let quad = std::sync::Arc::new(stand_in_quad_mesh(false));
+    let skinned_quad = std::sync::Arc::new(stand_in_quad_mesh(true));
+    let morph_targets = entry
+        .morphed
+        .then(|| {
+            let target = regia_asset::CpuMorphTarget {
+                name: "spawned_stand_in".into(),
+                vertex_indices: vec![0],
+                position_deltas: vec![[0.0, 0.1, 0.0]],
+                normal_deltas: Vec::new(),
+                tangent_deltas: Vec::new(),
+            };
+            crate::MorphTargets::new(&quad.vertices, &[target])
+                .ok()
+                .map(std::sync::Arc::new)
+        })
+        .flatten();
+    let mut entity_bits = 1u64;
+    let mut next_entity = || {
+        let e = regia_app::prelude::Entity::from_bits(entity_bits);
+        entity_bits += 1;
+        e
+    };
+    let mut index = 0usize;
+    let place = |idx: usize| {
+        let mut m = regia_core::glam::Mat4::IDENTITY;
+        m.w_axis = regia_core::glam::Vec4::new(idx as f32 * 0.1, 0.0, 0.0, 1.0);
+        m.to_cols_array_2d()
+    };
+    let make_mesh = |entity, mesh, material, model, joints| crate::ExtractedMesh {
+        entity,
+        mesh,
+        material,
+        layer: 0,
+        model,
+        joints,
+        decal_layer: 0,
+        uv1: None,
+        shadow: crate::ShadowCast::All,
+        draw_indices: None,
+        lod_key: 0,
+        object_key_xor: 0,
+        gi_proxy: true,
+        lod_dither: crate::LOD_DITHER_NONE,
+        is_static: false,
+    };
+    for material in &entry.materials {
+        let entity = next_entity();
+        frame.meshes.push(make_mesh(
+            entity,
+            std::sync::Arc::clone(&quad),
+            std::sync::Arc::clone(material),
+            place(index),
+            Vec::new(),
+        ));
+        index += 1;
+        if entry.skinned {
+            let skin_entity = next_entity();
+            frame.meshes.push(make_mesh(
+                skin_entity,
+                std::sync::Arc::clone(&skinned_quad),
+                std::sync::Arc::clone(material),
+                place(index),
+                vec![crate::JointMatrix::identity()],
+            ));
+            index += 1;
+        }
+        if let Some(targets) = &morph_targets {
+            let morph_entity = next_entity();
+            let object_key = morph_entity.to_bits();
+            frame.meshes.push(make_mesh(
+                morph_entity,
+                std::sync::Arc::clone(&quad),
+                std::sync::Arc::clone(material),
+                place(index),
+                Vec::new(),
+            ));
+            frame.morphs.push(crate::MorphInstance {
+                object_key,
+                targets: std::sync::Arc::clone(targets),
+                weights: vec![1.0],
+                mode: crate::MorphMode::default(),
+            });
+            index += 1;
+        }
+    }
+    Some(frame)
+}
+
+fn stand_in_quad_mesh(skinned: bool) -> crate::CpuMesh {
+    let corners = [
+        [-1.0, 0.0, -1.0],
+        [1.0, 0.0, -1.0],
+        [1.0, 0.0, 1.0],
+        [-1.0, 0.0, 1.0],
+    ];
+    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let vertices = corners
+        .into_iter()
+        .zip(uvs)
+        .map(|(position, uv)| {
+            let mut v = crate::LabVertex::from_pos_normal_uv(position, [0.0, 1.0, 0.0], uv);
+            if skinned {
+                v.joints = [0; 4];
+                v.weights = [1.0, 0.0, 0.0, 0.0];
+            }
+            v
+        })
+        .collect();
+    crate::CpuMesh {
+        vertices,
+        indices: vec![0, 2, 1, 0, 3, 2],
+    }
+}
+
 /// Arguments of [`run`].
 #[derive(Clone, Debug)]
 pub struct PrepareRequest {
@@ -436,10 +634,26 @@ impl PrepareRequest {
         self.units_with_records(&[])
     }
 
-    /// Unit list including the exact bytes of each selected scene recording.
+    /// Unit list including the exact bytes of each selected scene recording and any process-wide
+    /// registered spawned content ([`register_spawned_content`]).
     #[must_use]
     pub fn units_with_records(&self, records: &[PrepareRecord]) -> String {
         let mut units = unit_list(self.profile, &self.maps, &self.warm_targets());
+        let spawned = registered_spawned_content();
+        if !spawned.is_empty() {
+            let mut hasher = blake3::Hasher::new();
+            for entry in &spawned {
+                hasher.update(entry.name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(entry.fingerprint.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&[u8::from(entry.skinned), u8::from(entry.morphed)]);
+                hasher.update(&(entry.materials.len() as u64).to_le_bytes());
+                hasher.update(&(entry.jobs.len() as u64).to_le_bytes());
+            }
+            units.push_str(",spawned:");
+            units.push_str(&hasher.finalize().to_hex()[..16]);
+        }
         for record in records {
             units.push_str(",record:");
             units.push_str(&record.fingerprint);
@@ -659,6 +873,28 @@ fn cache_file_present() -> bool {
     }
 }
 
+/// Whether the cache file that the stamp in `dir` names is still there. This is the check of a
+/// process that has no cache installed (a status query). A stamp that names none (a backend with no
+/// pipeline cache, or an older stamp) has no file to lose.
+fn stamped_cache_present(dir: &Path) -> bool {
+    let named = json_str(&read_if_any(&stamp_path(dir)), "cache_file").unwrap_or_default();
+    // Only a file of this folder counts, whatever the stamp says.
+    match Path::new(&named).file_name() {
+        Some(name) => std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.len() > 0),
+        None => true,
+    }
+}
+
+/// The name of the installed pipeline cache's file when it lies in `dir`, else empty.
+fn installed_cache_file(dir: &Path) -> String {
+    pipeline_cache::status()
+        .path
+        .map(PathBuf::from)
+        .filter(|path| path.parent() == Some(dir))
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
 /// Warms the shipped units and writes the stamp.
 ///
 /// `on_progress` is called at the start, about every 200 ms during the warm, and once
@@ -781,7 +1017,8 @@ fn check_record_profiles(request: &PrepareRequest, records: &[PrepareRecord]) ->
 /// A record stamp requires a persistent cache on this adapter.
 fn cache_present_for(records: &[PrepareRecord], adapter: &wgpu::AdapterInfo, dir: &Path) -> bool {
     if records.is_empty() {
-        return cache_file_present();
+        return cache_file_present()
+            && (pipeline_cache::status().path.is_some() || stamped_cache_present(dir));
     }
     if let Some(key) = PipelineCacheKey::for_adapter(adapter) {
         let path = dir.join(key.file_name());
@@ -1019,7 +1256,7 @@ fn run_opened(
         backend: progress.backend.clone(),
         finished_unix: unix_now(),
     };
-    if let Err(err) = write_stamp(&stamp_file, &stamp) {
+    if let Err(err) = write_stamp(&stamp_file, &stamp, &installed_cache_file(&cache_dir)) {
         queue.shutdown();
         return Err(fail(&status_file, &mut progress, err, &mut on_progress));
     }
@@ -1146,6 +1383,38 @@ fn push_map_jobs(queue: &PipelineWarmQueue, request: &PrepareRequest) {
                     format!("map:{name}:{}:{}", unit_name(label), format_label(format)),
                     move |device: &RenderDevice| {
                         let _span = tracing::info_span!("prepare_map_job").entered();
+                        job(device, format)
+                    },
+                );
+            }
+        }
+    }
+    for entry in registered_spawned_content() {
+        let name = unit_name(&entry.name);
+        if let Some(frame) = spawned_content_frame(&entry) {
+            for format in WINDOW_FORMATS {
+                queue.push(
+                    WarmTier::Map,
+                    format!("spawned:{name}:{}", format_label(format)),
+                    map_job(frame.clone(), format),
+                );
+                if let Some(preset) = request.profile {
+                    queue.push(
+                        WarmTier::Map,
+                        format!("spawned:{name}:{}:{}", preset.name(), format_label(format)),
+                        map_job(with_profile(frame.clone(), preset), format),
+                    );
+                }
+            }
+        }
+        for (label, job) in &entry.jobs {
+            for format in WINDOW_FORMATS {
+                let job = std::sync::Arc::clone(job);
+                queue.push(
+                    WarmTier::Map,
+                    format!("spawned:{name}:{}:{}", unit_name(label), format_label(format)),
+                    move |device: &RenderDevice| {
+                        let _span = tracing::info_span!("prepare_spawned_job").entered();
                         job(device, format)
                     },
                 );
@@ -1510,9 +1779,10 @@ fn cache_key_text(info: &wgpu::AdapterInfo) -> String {
     )
 }
 
-fn write_stamp(path: &Path, stamp: &PrepareStamp) -> Result<(), PrepareError> {
+/// Writes `stamp`, naming the pipeline cache file it was made with ([`stamped_cache_present`]).
+fn write_stamp(path: &Path, stamp: &PrepareStamp, cache_file: &str) -> Result<(), PrepareError> {
     let body = format!(
-        "{{\n  \"version\": {},\n  \"ok\": {},\n  \"key\": \"{}\",\n  \"units\": \"{}\",\n  \"pipelines\": {},\n  \"threads\": {},\n  \"backend\": \"{}\",\n  \"finished_unix\": {}\n}}\n",
+        "{{\n  \"version\": {},\n  \"ok\": {},\n  \"key\": \"{}\",\n  \"units\": \"{}\",\n  \"pipelines\": {},\n  \"threads\": {},\n  \"backend\": \"{}\",\n  \"cache_file\": \"{}\",\n  \"finished_unix\": {}\n}}\n",
         stamp.version,
         if stamp.ok { "true" } else { "false" },
         json_escape(&stamp.key),
@@ -1520,6 +1790,7 @@ fn write_stamp(path: &Path, stamp: &PrepareStamp) -> Result<(), PrepareError> {
         stamp.pipelines,
         stamp.threads,
         json_escape(&stamp.backend),
+        json_escape(cache_file),
         stamp.finished_unix,
     );
     pipeline_cache::write_atomic(path, body.as_bytes()).map_err(|err| io_err(path, err))
@@ -1527,7 +1798,12 @@ fn write_stamp(path: &Path, stamp: &PrepareStamp) -> Result<(), PrepareError> {
 
 fn write_status(path: &Path, progress: &PrepareProgress) -> Result<(), PrepareError> {
     let now = unix_now();
-    let started = json_u64(&read_if_any(path), "started_unix").unwrap_or(now);
+    // The first status of a run starts the clock; the later ones keep it.
+    let started = if progress.state == PrepareState::Starting {
+        now
+    } else {
+        json_u64(&read_if_any(path), "started_unix").unwrap_or(now)
+    };
     let body = format!(
         "{{\n  \"version\": {STATUS_VERSION},\n  \"state\": \"{}\",\n  \"pid\": {},\n  \"started_unix\": {started},\n  \"updated_unix\": {now},\n  \"phase\": \"{}\",\n  \"done\": {},\n  \"total\": {},\n  \"fraction\": {:.4},\n  \"pipelines\": {},\n  \"threads\": {},\n  \"backend\": \"{}\",\n  \"error\": {},\n  \"skipped\": {}\n}}\n",
         progress.state.name(),
@@ -1743,11 +2019,64 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = stamp_path(&dir);
         let stamp = sample_stamp();
-        write_stamp(&path, &stamp).expect("write");
+        write_stamp(&path, &stamp, "").expect("write");
         let read = read_stamp(&path).expect("read").expect("present");
         assert!(read.is_current(&stamp.key, &stamp.units));
         assert!(!read.is_current("backend=Vulkan\n", &stamp.units));
         assert!(!read.is_current(&stamp.key, "other"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stamp_without_its_cache_file_is_not_present() {
+        let dir = std::env::temp_dir().join(format!("regia-prepare-cachefile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = stamp_path(&dir);
+        write_stamp(&path, &sample_stamp(), "blob.fpc").expect("write");
+        assert!(
+            read_stamp(&path).expect("read").is_some(),
+            "the stamp still parses"
+        );
+        assert!(!stamped_cache_present(&dir), "the file was never there");
+        std::fs::write(dir.join("blob.fpc"), b"").expect("empty");
+        assert!(!stamped_cache_present(&dir), "an empty file is no cache");
+        std::fs::write(dir.join("blob.fpc"), b"x").expect("blob");
+        assert!(stamped_cache_present(&dir));
+        // A stamp that names no file has none to lose.
+        write_stamp(&path, &sample_stamp(), "").expect("write");
+        assert!(stamped_cache_present(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_run_starts_its_own_clock() {
+        let dir = std::env::temp_dir().join(format!("regia-prepare-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = status_path(&dir);
+        std::fs::write(&path, "{\"version\":1,\"started_unix\":1000}\n").expect("an older run");
+        let mut progress = PrepareProgress {
+            state: PrepareState::Starting,
+            phase: "start".to_string(),
+            done: 0,
+            total: 3,
+            fraction: 0.0,
+            pipelines: 0,
+            threads: 1,
+            backend: "Vulkan".to_string(),
+            message: String::new(),
+            error: None,
+            skipped: false,
+        };
+        write_status(&path, &progress).expect("write");
+        let started = json_u64(&read_if_any(&path), "started_unix").expect("started");
+        assert!(started > 1000, "{started}");
+        // A later status of the same run keeps the start it finds.
+        std::fs::write(&path, "{\"version\":1,\"started_unix\":2000}\n").expect("this run's start");
+        progress.state = PrepareState::Running;
+        write_status(&path, &progress).expect("write");
+        assert_eq!(json_u64(&read_if_any(&path), "started_unix"), Some(2000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1957,5 +2286,54 @@ mod tests {
         assert!(!bare.contains("profile:"));
         assert!(high.starts_with(&bare));
         assert!(high.contains("profile:DesktopHigh:bgra8-srgb"));
+    }
+
+    #[test]
+    fn kib_scene_prewarm_content_registered_spawned_content_folds_into_units_and_frame() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_spawned_content();
+
+        let req = PrepareRequest::new("/nowhere");
+        let baseline = req.units();
+        assert!(!baseline.contains(",spawned:"), "{baseline}");
+
+        let mat = std::sync::Arc::new(crate::LabMaterial {
+            alpha_mode: crate::ALPHA_BLEND,
+            double_sided: true,
+            ..Default::default()
+        });
+        assert!(register_spawned_content(SpawnedWarmContent {
+            name: "code_units".into(),
+            fingerprint: "fp-v1".into(),
+            materials: vec![std::sync::Arc::clone(&mat)],
+            skinned: true,
+            morphed: true,
+            jobs: Vec::new(),
+        }));
+        let with_v1 = req.units();
+        assert!(with_v1.contains(",spawned:"), "{with_v1}");
+        assert_ne!(with_v1, baseline);
+
+        // Replacing an entry with a new fingerprint invalidates the unit list.
+        assert!(!register_spawned_content(SpawnedWarmContent {
+            name: "code_units".into(),
+            fingerprint: "fp-v2".into(),
+            materials: vec![mat],
+            skinned: true,
+            morphed: true,
+            jobs: Vec::new(),
+        }));
+        let with_v2 = req.units();
+        assert_ne!(with_v2, with_v1);
+
+        let entries = registered_spawned_content();
+        assert_eq!(entries.len(), 1);
+        let frame = spawned_content_frame(&entries[0]).expect("spawned frame");
+        assert_eq!(frame.meshes.len(), 3, "rigid, skinned, and morphed stand-ins");
+        assert_eq!(frame.meshes.iter().filter(|m| !m.joints.is_empty()).count(), 1);
+        assert_eq!(frame.morphs.len(), 1);
+
+        clear_spawned_content();
     }
 }

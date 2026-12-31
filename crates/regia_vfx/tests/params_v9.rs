@@ -25,11 +25,11 @@ const V8_EFFECT: &str = r##"(
 
 #[test]
 fn vfx_v8_migrates_to_v9_and_v9_params_round_trip() {
-    assert_eq!(VFX_FORMAT_VERSION, 9);
-    assert_eq!(vfx_migration_sources(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(VFX_FORMAT_VERSION, 10);
+    assert_eq!(vfx_migration_sources(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
-    let mut def = VfxSystemDef::from_ron(V8_EFFECT).expect("v8 migrates to v9");
-    assert_eq!(def.version, 9);
+    let mut def = VfxSystemDef::from_ron(V8_EFFECT).expect("v8 migrates through v9 to v10");
+    assert_eq!(def.version, VFX_FORMAT_VERSION);
     assert!(def.system.parameters.is_empty());
     assert!(def.system.param_bindings.is_empty());
 

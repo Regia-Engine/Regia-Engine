@@ -640,8 +640,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
+    regia_agent::confined_fs::write(&temp, bytes)?;
+    regia_agent::confined_fs::rename(&temp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&temp);
     })
 }
@@ -718,10 +718,15 @@ pub fn take(
         Some(name) => file_name(name)?,
         None => next_name(&dir),
     };
-    let tiles = gate_tiled(world, size, Some(device))?
-        .map(|plan| plan.count())
-        .unwrap_or(1);
-    let image = render(device, world, size, helpers)?;
+    // The 2D scene view draws one sprite pass at the requested size (spec 86 § 17.8).
+    let (image, tiles) = if crate::mode2d::scene_view::is_active(world) {
+        (crate::mode2d::scene_view::render_image(device, world, size)?, 1)
+    } else {
+        let tiles = gate_tiled(world, size, Some(device))?
+            .map(|plan| plan.count())
+            .unwrap_or(1);
+        (render(device, world, size, helpers)?, tiles)
+    };
     let bytes = png_bytes(&image).map_err(ShotError::Write)?;
     std::fs::create_dir_all(&dir).map_err(|err| ShotError::Write(err.to_string()))?;
     let path = dir.join(name);
@@ -730,14 +735,18 @@ pub fn take(
 }
 
 /// Opens the OS file manager at `folder` (Linux `xdg-open`, Windows `explorer`, macOS `open`).
-fn open_folder(folder: &Path) {
-    #[cfg(target_os = "windows")]
+pub(crate) fn open_folder(folder: &Path) {
+    #[cfg(windows)]
     let program = "explorer";
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let program = "xdg-open";
-    if std::process::Command::new(program).arg(folder).spawn().is_err() {
+    if regia_core::program::command_at(program)
+        .arg(folder)
+        .spawn()
+        .is_err()
+    {
         tracing::warn!(target: "regia_editor", "cannot open a file manager at {}", folder.display());
     }
 }
@@ -746,6 +755,11 @@ fn open_folder(folder: &Path) {
 /// 1280x720.
 #[must_use]
 pub fn pane_size(world: &World) -> [u32; 2] {
+    if let Some(view) = world.get_resource::<crate::mode2d::scene_view::SceneView2d>()
+        && view.active
+    {
+        return view.pane;
+    }
     world
         .get_resource::<ScreenshotDialog>()
         .and_then(|d| d.pane)
@@ -791,6 +805,122 @@ impl Default for ScreenshotDialog {
 /// Opens the dialog (File ▸ Screenshot…, the `file.screenshot` command).
 pub fn open_dialog(world: &mut World) {
     world.get_resource_or_insert_with(ScreenshotDialog::default).open = true;
+}
+
+/// Pixel sizes of drawn panes, keyed by `(is_instance, instance id, pane)`.
+///
+/// Kept off [`ScreenshotDialog`] so existing dialog literals stay valid. `pane` on the dialog
+/// remains the main perspective pane 0 (and the `editor.screenshot` `pane` pixel override).
+#[derive(Resource, Default)]
+pub(crate) struct AddressedPaneSizes {
+    sizes: std::collections::BTreeMap<(bool, u64, u8), [u32; 2]>,
+    /// Instances whose size was noted, including one that was never published.
+    noted_instances: std::collections::BTreeSet<u64>,
+    /// Last focused viewport pane `(instance, pane_index)`, used by the Screenshot dialog.
+    focused: Option<(Option<u64>, u8)>,
+}
+
+/// The pixel size a screenshot multiplier uses for `instance` pane `pane`.
+///
+/// `instance` `None` is the main viewport. An unnoted main pane 0 uses [`pane_size`]. Any other
+/// unnoted pane is 1280×720. An instance that was never noted and is not in
+/// [`crate::viewport_instance::ViewportInstances`] is not found (`no viewport instance {id}`).
+pub fn addressed_shot_base(
+    world: &World,
+    instance: Option<u64>,
+    pane: usize,
+) -> Result<[u32; 2], regia_agent::protocol::RpcError> {
+    let Some(index) = u8::try_from(pane).ok().filter(|index| *index <= 3) else {
+        return Ok([1280, 720]);
+    };
+    let stored = |key: (bool, u64, u8)| {
+        world
+            .get_resource::<AddressedPaneSizes>()
+            .and_then(|sizes| sizes.sizes.get(&key).copied())
+    };
+    match instance {
+        None => {
+            if pane == 0 {
+                if let Some(size) = stored((false, 0, 0)) {
+                    return Ok(size);
+                }
+                return Ok(pane_size(world));
+            }
+            Ok(stored((false, 0, index)).unwrap_or([1280, 720]))
+        }
+        Some(id) => {
+            let noted = world
+                .get_resource::<AddressedPaneSizes>()
+                .is_some_and(|sizes| sizes.noted_instances.contains(&id));
+            let published = world
+                .get_resource::<crate::viewport_instance::ViewportInstances>()
+                .is_some_and(|registry| registry.get(id).is_some());
+            if !noted && !published {
+                return Err(RpcError::not_found(
+                    format!("no viewport instance {id}"),
+                    "list them with editor.viewport_instances",
+                ));
+            }
+            Ok(stored((true, id, index)).unwrap_or([1280, 720]))
+        }
+    }
+}
+
+/// Records the pixel size of one drawn pane for [`addressed_shot_base`].
+///
+/// Does not write [`ScreenshotDialog::pane`]. The main perspective pane 0 still calls
+/// [`note_pane_size`] itself.
+pub fn note_addressed_pane_size(world: &mut World, instance: Option<u64>, pane: usize, size: [u32; 2]) {
+    let Some(index) = u8::try_from(pane).ok() else {
+        return;
+    };
+    let mut map = world.get_resource_or_insert_with(AddressedPaneSizes::default);
+    match instance {
+        None => {
+            map.sizes.insert((false, 0, index), size);
+        }
+        Some(id) => {
+            map.noted_instances.insert(id);
+            map.sizes.insert((true, id, index), size);
+        }
+    }
+}
+
+/// Records the focused viewport pane whose size the Screenshot dialog should follow.
+pub fn note_focused_pane(world: &mut World, instance: Option<u64>, pane: usize) {
+    let Some(index) = u8::try_from(pane).ok().filter(|index| *index <= 3) else {
+        return;
+    };
+    let mut map = world.get_resource_or_insert_with(AddressedPaneSizes::default);
+    map.focused = Some((instance, index));
+}
+
+/// The pane size the Screenshot dialog's multiplier applies to: the last focused pane's noted
+/// size, else [`ScreenshotDialog::pane`], else main pane 0's noted size (including orthographic
+/// pane 0), else 1280×720.
+#[must_use]
+pub fn dialog_pane_size(world: &World) -> [u32; 2] {
+    if let Some(sizes) = world.get_resource::<AddressedPaneSizes>()
+        && let Some((instance, index)) = sizes.focused
+    {
+        let key = match instance {
+            None => (false, 0, index),
+            Some(id) => (true, id, index),
+        };
+        if let Some(&size) = sizes.sizes.get(&key) {
+            return size;
+        }
+    }
+    if let Some(size) = world.get_resource::<ScreenshotDialog>().and_then(|d| d.pane) {
+        return size;
+    }
+    if let Some(&size) = world
+        .get_resource::<AddressedPaneSizes>()
+        .and_then(|sizes| sizes.sizes.get(&(false, 0, 0)))
+    {
+        return size;
+    }
+    [1280, 720]
 }
 
 /// Notes the main viewport's perspective pane size, in pixels (multipliers apply to it).
@@ -915,13 +1045,82 @@ fn start_async_capture(
     Ok(())
 }
 
-/// Draws the Screenshot dialog and the result toast (the shell calls it every frame through
-/// `crate::menus::windows`). Every control is a focusable widget: Tab walks the dialog, Enter on
-/// **Take screenshot** captures, Esc closes. Esc or **Cancel** during a tiled capture sets the
-/// cancel flag and leaves the dialog open.
+/// Tracks the notification posted for [`ScreenshotDialog::toast`] so repeated frames never
+/// duplicate it and `"open_folder"` actions open the saved folder.
+#[derive(Resource, Default)]
+struct ScreenshotNotificationState {
+    last_posted: Option<(String, Option<PathBuf>)>,
+    id: Option<crate::notifications::NotificationId>,
+    folder: Option<PathBuf>,
+}
+
+/// Syncs [`ScreenshotDialog::toast`] into the shared notification center once per distinct
+/// message and executes triggered `"open_folder"` actions.
+pub(crate) fn sync_notifications(world: &mut World) {
+    let triggered = world
+        .get_resource_mut::<crate::notifications::Notifications>()
+        .map(|mut center| center.take_triggered("screenshot"))
+        .unwrap_or_default();
+    if triggered.iter().any(|t| t.action == "open_folder")
+        && let Some(folder) = world
+            .get_resource::<ScreenshotNotificationState>()
+            .and_then(|s| s.folder.clone())
+    {
+        open_folder(&folder);
+    }
+
+    let current = world
+        .get_resource::<ScreenshotDialog>()
+        .and_then(|d| d.toast.clone());
+    let Some((text, folder)) = current else {
+        if let Some(mut state) = world.get_resource_mut::<ScreenshotNotificationState>() {
+            state.last_posted = None;
+        }
+        return;
+    };
+    let already_posted = world
+        .get_resource::<ScreenshotNotificationState>()
+        .is_some_and(|state| {
+            state
+                .last_posted
+                .as_ref()
+                .is_some_and(|(last_text, last_folder)| last_text == &text && last_folder == &folder)
+        });
+    if already_posted {
+        return;
+    }
+
+    let level = if folder.is_some() {
+        crate::notifications::NotificationLevel::Info
+    } else {
+        crate::notifications::NotificationLevel::infer(&text)
+    };
+    let id = {
+        let mut center = world.get_resource_or_insert_with(crate::notifications::Notifications::default);
+        let id = center.post(level, "screenshot", &text);
+        if folder.is_some() {
+            center.add_action(
+                id,
+                "open_folder",
+                crate::agent_parity::SCREENSHOT_OPEN_FOLDER.label,
+            );
+        }
+        id
+    };
+    let mut state = world.get_resource_or_insert_with(ScreenshotNotificationState::default);
+    state.last_posted = Some((text, folder.clone()));
+    state.id = Some(id);
+    state.folder = folder;
+}
+
+/// Draws the Screenshot dialog (the shell calls it every frame through `crate::menus::windows`)
+/// and routes result messages to the shared notification center. Every control is a focusable
+/// widget: Tab walks the dialog, Enter on **Take screenshot** captures, Esc closes. Esc or
+/// **Cancel** during a tiled capture sets the cancel flag and leaves the dialog open.
 pub fn window(ctx: &egui::Context, world: &mut World) {
     poll_capture(world);
     let Some(mut dialog) = world.get_resource::<ScreenshotDialog>().cloned() else {
+        sync_notifications(world);
         return;
     };
     if dialog.open {
@@ -933,13 +1132,14 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 Arc::clone(&job.cancel),
             )
         });
+        let dialog_base = dialog_pane_size(world);
         egui::Window::new(tr!("ed-screenshot-screenshot", "Screenshot"))
             .default_pos(crate::tool_windows::default_pos(ctx, "Screenshot"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                let base = dialog.pane.unwrap_or([1280, 720]);
+                let base = dialog_base;
                 ui.horizontal(|ui| {
                     let mut by = dialog.by_multiplier;
                     crate::agent_parity::action_toggle(
@@ -984,7 +1184,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 ui.horizontal(|ui| {
                     ui.label(tr!("ed-screenshot-file-name", "File name"));
                     let field = ui.add(
-                        egui::TextEdit::singleline(&mut dialog.name)
+                        crate::controls::floor_singleline(ui, &mut dialog.name)
                             .hint_text(tr!("ed-screenshot-screenshot-nnnn-png", "screenshot-NNNN.png")),
                     );
                     crate::a11y_audit::spoken_only(
@@ -1024,7 +1224,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
         dialog.open = open;
         world.insert_resource(dialog.clone());
         if take_now && running.is_none() {
-            let base = dialog.pane.unwrap_or([1280, 720]);
+            let base = dialog_pane_size(world);
             let size = if dialog.by_multiplier {
                 ShotSize::Multiplier(dialog.multiplier)
             } else {
@@ -1067,39 +1267,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
             world.get_resource_or_insert_with(ScreenshotDialog::default).toast = Some(toast);
         }
     }
-    let Some((text, folder)) = world
-        .get_resource::<ScreenshotDialog>()
-        .and_then(|d| d.toast.clone())
-    else {
-        return;
-    };
-    let mut dismiss = false;
-    egui::Area::new(egui::Id::new("regia_editor::screenshot-toast"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -40.0))
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(text);
-                    if let Some(folder) = folder.as_ref()
-                        && crate::agent_parity::action_button(
-                            ui,
-                            &crate::agent_parity::SCREENSHOT_OPEN_FOLDER,
-                        )
-                        .clicked()
-                    {
-                        open_folder(folder);
-                    }
-                    if crate::agent_parity::action_button(ui, &crate::agent_parity::SCREENSHOT_DISMISS)
-                        .clicked()
-                    {
-                        dismiss = true;
-                    }
-                });
-            });
-        });
-    if dismiss && let Some(mut dialog) = world.get_resource_mut::<ScreenshotDialog>() {
-        dialog.toast = None;
-    }
+    sync_notifications(world);
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,7 +1284,7 @@ fn screenshot_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
         if others {
             return Err(RpcError::invalid_params("`close` takes no other parameters"));
         }
-        let closed = world
+        let dialog_was = world
             .get_resource_mut::<ScreenshotDialog>()
             .is_some_and(|mut dialog| {
                 let was = dialog.open || dialog.toast.is_some();
@@ -1124,7 +1292,24 @@ fn screenshot_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
                 dialog.toast = None;
                 was
             });
-        return Ok(json!({ "closed": closed }));
+        let active_id = world
+            .get_resource_mut::<ScreenshotNotificationState>()
+            .and_then(|mut state| {
+                state.last_posted = None;
+                state.id.take()
+            });
+        let toast_was = active_id.is_some_and(|id| {
+            world
+                .get_resource_mut::<crate::notifications::Notifications>()
+                .is_some_and(|mut center| {
+                    let showing = center
+                        .get(id)
+                        .is_some_and(crate::notifications::Notification::toast);
+                    center.dismiss(id);
+                    showing
+                })
+        });
+        return Ok(json!({ "closed": dialog_was || toast_was }));
     }
     // `size: [width, height]` is the same as `width` and `height`.
     let pair = params.get("size").and_then(Value::as_array).cloned();
@@ -1172,7 +1357,8 @@ fn screenshot_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
     }
     let helpers = params.get("helpers").and_then(Value::as_bool).unwrap_or(false);
     let name = params.get("name").and_then(Value::as_str);
-    let size = resolve_size(size, pane_size(world)).map_err(|err| err.to_rpc())?;
+    let base = shot_base(world, params)?;
+    let size = resolve_size(size, base).map_err(|err| err.to_rpc())?;
     let device = crate::agent_ext::viewport_device(world)?;
     let shot = take(&device, world, size, helpers, name).map_err(|err| err.to_rpc())?;
     let relative = world
@@ -1200,6 +1386,44 @@ fn screenshot_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
     }))
 }
 
+/// The pane size a shot multiplies, after `pane` has been applied when present.
+fn shot_base(world: &mut World, params: &Value) -> Result<[u32; 2], RpcError> {
+    if params.get("pane").is_some() {
+        return Ok(pane_size(world));
+    }
+    let instance_present = params.get("instance").is_some_and(|value| !value.is_null());
+    let index_present = params.get("pane_index").is_some_and(|value| !value.is_null());
+    if !instance_present && !index_present {
+        return Ok(pane_size(world));
+    }
+    let instance = match params.get("instance") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .ok_or_else(|| RpcError::wrong_type("instance", "a viewport instance id"))?,
+        ),
+    };
+    let pane = match params.get("pane_index") {
+        None | Some(Value::Null) => 0,
+        Some(value) => {
+            let index = value
+                .as_u64()
+                .ok_or_else(|| RpcError::wrong_type("pane_index", "an integer 0..=3"))?;
+            if index > 3 {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    "bad_pane",
+                    "`pane_index` must be an integer 0..=3",
+                    "see book/agents/viewport-tools.md",
+                ));
+            }
+            index as usize
+        }
+    };
+    addressed_shot_base(world, instance, pane)
+}
+
 /// The agent method of the screenshot (`book/agents/viewport-tools.md`).
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
@@ -1207,7 +1431,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.screenshot",
             tool: "editor_screenshot",
-            description: "File ▸ Screenshot… (ADR-7768): render the main viewport's perspective view at a multiple of the pane size or an explicit size (up to 16384 a side) and write a PNG to the project's Saved/Screenshots folder, atomically.",
+            description: "File ▸ Screenshot… (ADR-7768): render a viewport pane at a multiple of that pane's size or an explicit size (up to 16384 a side) and write a PNG to the project's Saved/Screenshots folder, atomically. `instance` and `pane_index` choose the pane (omitted: the main viewport's perspective pane). `pane` is still a pixel size override, not a pane index.",
             params: &[
                 ParamSchema {
                     name: "multiplier",
@@ -1237,7 +1461,19 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "pane",
                     kind: "array",
                     required: false,
-                    description: "[width, height] the multiplier applies to (default: the perspective pane as last drawn, else 1280x720).",
+                    description: "[width, height] the multiplier applies to (default: the addressed pane as last drawn, else the main perspective pane, else 1280x720). This is a pixel size, not a pane index.",
+                },
+                ParamSchema {
+                    name: "instance",
+                    kind: "integer",
+                    required: false,
+                    description: "Viewport instance id whose pane size the multiplier uses. Omit for the main viewport. An unknown id is not found (`no viewport instance {id}`) and takes no shot.",
+                },
+                ParamSchema {
+                    name: "pane_index",
+                    kind: "integer",
+                    required: false,
+                    description: "Pane index 0..=3 on `instance` (or the main viewport). 0 may be orthographic. Outside 0..=3 is `bad_pane`.",
                 },
                 ParamSchema {
                     name: "helpers",
@@ -1269,6 +1505,65 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KIF-1823: each pane of each viewport instance keeps the size the screenshot dialog uses.
+    #[test]
+    fn kib_editor_layout_state_screenshot_sizes_follow_the_addressed_pane() {
+        let mut world = World::new();
+        note_addressed_pane_size(&mut world, None, 0, [111, 222]);
+        note_addressed_pane_size(&mut world, Some(4), 2, [640, 480]);
+        note_addressed_pane_size(&mut world, Some(4), 0, [320, 240]);
+        assert_eq!(
+            addressed_shot_base(&world, None, 0).expect("main pane 0"),
+            [111, 222],
+            "noting another pane must not replace the main pane's size"
+        );
+        assert_eq!(
+            addressed_shot_base(&world, Some(4), 2).expect("instance pane 2"),
+            [640, 480]
+        );
+        assert_eq!(
+            addressed_shot_base(&world, Some(4), 0).expect("instance ortho pane 0"),
+            [320, 240],
+            "an orthographic pane 0 has its own size"
+        );
+    }
+
+    /// KIF-1822: an instance id the widget does not have is refused, and is not the main pane.
+    #[test]
+    fn kib_editor_layout_state_screenshot_refuses_an_unknown_instance() {
+        let mut world = World::new();
+        note_addressed_pane_size(&mut world, None, 0, [111, 222]);
+        let err = addressed_shot_base(&world, Some(99), 0).expect_err("unknown instance");
+        assert!(
+            err.message.contains("no viewport instance"),
+            "invalid id must match the widget, got {err:?}"
+        );
+        assert_eq!(addressed_shot_base(&world, None, 0).expect("main"), [111, 222]);
+    }
+
+    /// KIF-1823: the Screenshot dialog's pane size follows the focused pane across main panes
+    /// (including orthographic pane 0) and independent viewport instances.
+    #[test]
+    fn kib_editor_layout_state_screenshot_dialog_follows_focused_pane() {
+        let mut world = World::new();
+        note_addressed_pane_size(&mut world, None, 0, [111, 222]);
+        assert_eq!(
+            dialog_pane_size(&world),
+            [111, 222],
+            "an orthographic main pane 0 feeds the dialog even without note_pane_size"
+        );
+        note_addressed_pane_size(&mut world, None, 2, [500, 400]);
+        note_addressed_pane_size(&mut world, Some(4), 0, [320, 240]);
+        note_focused_pane(&mut world, None, 2);
+        assert_eq!(dialog_pane_size(&world), [500, 400]);
+        note_focused_pane(&mut world, Some(4), 0);
+        assert_eq!(dialog_pane_size(&world), [320, 240]);
+        assert_eq!(
+            addressed_shot_base(&world, None, 0).expect("main pane 0"),
+            [111, 222]
+        );
+    }
 
     #[test]
     fn sizes_resolve_from_the_multiplier_or_exactly_and_refuse_outside_the_ranges() {

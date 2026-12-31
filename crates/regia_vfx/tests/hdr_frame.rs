@@ -56,6 +56,7 @@ fn camera() -> VfxCamera {
     VfxCamera {
         eye: Vec3::from_array(EYE),
         target: Vec3::from_array(LOOK),
+        up: Vec3::Y,
         fov_y: FOV,
         near: 0.1,
         far: 60.0,

@@ -11,8 +11,19 @@ use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DEDUPE_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// Most pairs of anchor values one test compares for one item. The pairs are the product of two
+/// anchor lists, so the lists alone do not bound them.
+const MAX_PAIRS: usize = 65_536;
 
 /// Position comparisons the last generate-stage dedupe performed, then resets the counter.
 #[cfg(test)]
@@ -22,6 +33,13 @@ pub(crate) fn take_dedupe_compares() -> usize {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SCAN_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -982,6 +1000,16 @@ impl Run {
         Ok(())
     }
 
+    /// Refuses a pairing of `a` by `b` values past [`MAX_PAIRS`], before it is built.
+    fn check_pairs(a: usize, b: usize) -> Result<(), RunError> {
+        if a.saturating_mul(b) > MAX_PAIRS {
+            return Err(RunError::TooManyItems(format!(
+                "a test pairs {a} by {b} anchor values (at most {MAX_PAIRS} pairs)"
+            )));
+        }
+        Ok(())
+    }
+
     fn directions(
         &self,
         env: &Env<'_>,
@@ -997,6 +1025,7 @@ impl Run {
             Direction::Between(a, b) => {
                 let from = self.resolve(env, a, candidate)?;
                 let to = self.resolve(env, b, candidate)?;
+                Self::check_pairs(from.len(), to.len())?;
                 from.iter()
                     .flat_map(|f| to.iter().map(move |t| t.pos - f.pos))
                     .collect()
@@ -1566,6 +1595,7 @@ impl Run {
                 let mut to_values = Vec::new();
                 self.push_anchor(env, &ctx.fixed_from, from, item, &mut from_values)?;
                 self.push_anchor(env, &ctx.fixed_to, to, item, &mut to_values)?;
+                Self::check_pairs(from_values.len(), to_values.len())?;
                 for from_value in &from_values {
                     for to_value in &to_values {
                         out.push(Pair::Two(*from_value, *to_value));
@@ -1574,6 +1604,7 @@ impl Run {
             }
             Test::Facing { a, b, .. } => match &ctx.fixed_dirs {
                 Some((da, db)) => {
+                    Self::check_pairs(da.len(), db.len())?;
                     for x in da {
                         for y in db {
                             out.push(Pair::Dirs(*x, *y));
@@ -1583,6 +1614,7 @@ impl Run {
                 None => {
                     let da = self.directions(env, a, Some(item))?;
                     let db = self.directions(env, b, Some(item))?;
+                    Self::check_pairs(da.len(), db.len())?;
                     for x in &da {
                         for y in &db {
                             out.push(Pair::Dirs(*x, *y));

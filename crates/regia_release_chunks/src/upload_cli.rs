@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -180,7 +180,8 @@ impl UploadCliConfig {
                 path.display()
             )));
         }
-        let text = fs::read_to_string(path).map_err(|err| ChunkError::io(path, &err))?;
+        let text =
+            regia_core::regular_file::read_to_string(path).map_err(|err| ChunkError::io(path, &err))?;
         Self::parse(&text)
     }
 
@@ -445,7 +446,7 @@ impl CliBackend {
         let Some((program, args)) = argv.split_first() else {
             return Err(config_error("empty command line"));
         };
-        let mut command = Command::new(program);
+        let mut command = regia_core::program::command_at(program);
         command
             .args(args)
             .stdin(Stdio::null())

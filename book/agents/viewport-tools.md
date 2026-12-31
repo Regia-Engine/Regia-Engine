@@ -14,6 +14,7 @@ Each key is a palette command, so `editor.keymap_bind` moves it. A user shortcut
 | `gizmo.toggle_vertex_snap_colliders` | | Flips vertex snap onto collision-shape vertices |
 | `selection.drop_to_floor` | End | Drops the selection |
 | `selection.slide_to_contact` | | Slides the selection along the last move (else the view) until its collider touches a surface |
+| `selection.settle`, `selection.separate` | | Drops the selection and lets it come to rest; pushes overlapping selected props apart ([Physics placement](#physics-placement-settle-and-separate)) |
 | `gizmo.toggle_grid_snap`, `_angle_snap`, `_scale_snap` | | Flips one tool's snap under the master Snap switch |
 | `gizmo.toggle_grid_power_of_two` | | Flips power-of-two grid steps |
 | `gizmo.grid_step_double`, `gizmo.grid_step_halve` | Ctrl+], Ctrl+[ | Moves the grid step one rung up or down its ladder |
@@ -234,12 +235,16 @@ Reads or sets the gizmo pivot: `mode` = `median`, `individual` or `active`. Retu
 Reads or sets the Snap toggle and its steps: `enabled`, `distance` (metres), `angle_deg`, `scale` (each > 0). Returns
 `{ enabled, distance, angle_deg, scale }`. `editor.set_gizmo`'s `snap` is the same toggle.
 
+The 2D view adds `pixel` (snap to whole virtual pixels), `grid2d` (snap to the `[game2d]` grid instead) and
+`rotation2d_deg` (the rotation step). See [The 2D editor](editor-2d.md).
+
 ## `editor.gizmo_drag`
 
 One gizmo drag, as one undo step, over `entities` (default the selection; only the top-level ones move) about the pivot
 mode's point. Params: `translate` `[x, y, z]`, `rotate_deg` `[x, y, z]` (applied yaw Y, then X, then Z), `scale`
 `[x, y, z]`, `active` (the active entity for pivot `active`; default the selection's primary), `duplicate` (the Alt+drag:
-duplicate in place, move the copies, leave the originals).
+duplicate in place, move the copies, leave the originals). In the 2D view, `axis` limits the move, `shift` snaps the
+rotation to 90° and `invert_grid` inverts the grid snap for this drag ([The 2D editor](editor-2d.md)).
 
 ```json
 { "method": "editor.gizmo_drag", "params": { "entities": [4294967297, 4294967298], "rotate_deg": [0, 180, 0] } }
@@ -264,6 +269,8 @@ Runs a File or Edit menu item by path. Params: `path` (required).
 | `Edit/Paste` | Spawns the clipboard with fresh guids at the level root, children under their pasted parents (one undo step); the pasted roots become the selection | `{ pasted }` |
 | `Edit/Duplicate` | Ctrl+D | `{ copies }` |
 | `Edit/Delete` | Deletes the selection | `{ deleted }` |
+| `Edit/Copy attributes` | Copies the primary selection's components for a paste by category | `{ copied }` |
+| `Edit/Paste attributes` | Opens the dialog that writes chosen categories onto the selection (see [command safety](command-safety.md)) | `{ open, categories }` |
 | `Edit/Select all` | Selects every unlocked entity the Outliner lists | `{ selected }` |
 
 Every result also echoes `path`. Refusals carry `data.menu_error`.
@@ -385,11 +392,14 @@ primary's new local one). Check it worked: the distances between the moved entit
 
 ## `editor.viewport_layout`
 
-The main viewport's panes: `preset` (`single`, `side_by_side`, `stacked`, `one_large_two`, `quad`), `kinds` (per pane
-index, `null` keeps one: pane 0 is `perspective`, panes 1-3 one of `top`, `front`, `side`, `bottom`, `back`,
-`opposite_side`) and `active` (0-3: focus that pane; must be visible in a multi-pane preset, else `bad_pane`). Each
-pane keeps its own camera, view mode, quality preset and show flags (ADR-14089). Without params it reads. Returns
-`{ layout, active, panes: [{ index, kind }], pane_states: [{ index, kind, camera, view_mode, quality, show }] }`.
+One viewport's panes: `instance` (a viewport instance id, including 0; omit it for the main viewport), `preset`
+(`single`, `side_by_side`, `stacked`, `one_large_two`, `quad`), `kinds` (per pane index, `null` keeps one: any pane,
+including pane 0, may be `perspective`, `top`, `front`, `side`, `bottom`, `back` or `opposite_side`) and `active`
+(0-3: focus that pane; must be visible in a multi-pane preset, else `bad_pane`). Each pane keeps its own camera, view
+mode, quality preset and show flags (ADR-14089). An unknown `instance` is not found (`no viewport instance {id}`) and
+changes nothing, including the main layout and every other instance (ADR-15815). Without params it reads the main
+viewport. A read that names `instance` reports that instance's cameras: perspective pane 0 is that instance's own
+camera, not the main viewport's. Returns `{ layout, active, panes: [{ index, kind }], pane_states: [{ index, kind, camera, view_mode, quality, show }] }`.
 
 ```json
 { "method": "editor.viewport_layout", "params": { "preset": "one_large_two", "kinds": [null, "top", "back"], "active": 1 } }
@@ -486,7 +496,9 @@ stored per pane and sync the world-level `AiDebugDraw` overlay from the active p
   toolbar's **LOD** menu): a fixed level draws every mesh that has a level-of-detail chain at that level in
   this pane (a chain with fewer levels draws its last one), so you can inspect a far level up close. The
   `lod_color` view mode colors those meshes with the forced level. In `auto` the editor panes draw full
-  detail. Meshes without a chain (level models whose parts were imported as one mesh) are not affected, and
+  detail. Imported glTF level models (`MeshSource` and `editor.spawn_gltf_hierarchy`) automatically
+  attach a generated `MeshLodChain` on parts that simplify to two or more levels (excluding lightmap
+  receivers, which draw LOD 0 only); meshes that cannot simplify remain unaffected, and
   picking still tests the full mesh. View state: never saved, never on the undo stack. The pane shows an
   **LOD N forced** warning badge while set; clicking it returns the pane to automatic.
 
@@ -734,6 +746,7 @@ it):
 | `gizmo.rotate_step`, `gizmo.rotate_step_back` | U, Shift+U | Turns the selection by the angle step about the world up axis through the pivot, one undo step a press |
 | `gizmo.toggle_snap` | | Flips the Snap toggle |
 | `placement.toggle_surface_snap`, `placement.toggle_surface_align` | | Flip surface snap and its normal alignment |
+| `placement.toggle_surface_rest` | | Flips keeping the resting offset while surface snap is on |
 
 The toolbar has **Space** (World, Local, Parent, View), **Pivot** (now with Bounds center), the **Snap** toggle and the
 **Grid**, **Angle** and **Scale** step menus beside it: presets (grid 0.01 to 100 m in powers of two and tens; angle 5, 10,
@@ -816,7 +829,8 @@ the other way. Returns `{ moved: [{ entity, translation, rotation }], degrees, p
 
 ### `editor.placement_options` (ADR-7756 additions)
 
-`surface_snap`, `surface_align` (booleans) and `surface_offset` (meters along the normal); all three are in the result.
+`surface_snap`, `surface_align`, `surface_rest` (booleans) and `surface_offset` (meters along the normal); all four are in
+the result.
 
 ### Error codes (ADR-7756)
 
@@ -835,7 +849,7 @@ the other way. Returns `{ moved: [{ entity, translation, rotation }], degrees, p
 | `bad_fov` | `editor.set_viewport` | `fov` outside 20..120 degrees |
 | `bad_preset` | `editor.set_viewport` | Unknown `navigation_preset` |
 | `bad_layout` | `editor.viewport_layout` | Unknown `preset` |
-| `bad_view` | `editor.viewport_layout` | Unknown view name, or pane 0 not perspective / panes 1-3 not orthographic |
+| `bad_view` | `editor.viewport_layout` | Unknown view name |
 | `bad_pane` | `editor.viewport_layout` | `active` is outside 0..=3 or names a hidden pane in the active multi-pane preset |
 
 ## Pilot, look through, camera preview, screenshots and guides
@@ -871,8 +885,13 @@ pilots it. **Editor camera** returns to the pose saved when looking through bega
 one more small render through its own renderer, at most once per frame, and none while no camera is selected
 (`requests` counts them).
 
-**Screenshot.** File ▸ Screenshot… (`file.screenshot`) opens a dialog: a multiplier of the perspective pane's pixel
-size (1x to 8x) or an explicit size (16 to 16384 a side), editor helpers on or off, a file name. The PNG goes to the
+**Screenshot.** File ▸ Screenshot… (`file.screenshot`) opens a dialog: a multiplier of the addressed pane's pixel
+size (1x to 8x) or an explicit size (16 to 16384 a side), editor helpers on or off, a file name. `editor.screenshot`
+takes `instance` (a viewport instance id; omit it for the main viewport) and `pane_index` (0 to 3, including an
+orthographic pane 0). `pane` is still `[width, height]` pixels the multiplier applies to, not a pane index. Each drawn
+pane keeps its own size. An instance that was never drawn and is not published is not found
+(`no viewport instance {id}`) and takes no shot. An unnoted main pane 0 uses the dialog's perspective-pane size, else
+1280×720; any other unnoted pane is 1280×720 (ADR-15815). The PNG goes to the
 project's `Saved/Screenshots` folder, written atomically, and a toast offers **Open folder**. The window's close
 button (or Esc, when no stitch is running) and the toast's **Dismiss** are `editor.screenshot { close: true }` (alone):
 it closes the window and the toast without taking a shot and answers `{ closed }` (false when neither showed). One
@@ -907,7 +926,7 @@ boxes sit inside the letterboxed picture.
 | `editor.cameras` | `query` | `{ cameras: [{ entity, name, fov_deg, viewing }], session, sessions }` (`session`: the main viewport's pane 0; `sessions`: every pane's running session) |
 | `editor.look_through` | `entity` (camera id, or null for the editor camera), `instance`, `pane` | `{ mode, entity, name, eye, fov_deg, pane: { instance, pane } }` |
 | `editor.camera_preview` | `size` (`off`, `small`, `medium`, `large`) | `{ size, camera, requests, pane }` (`pane`: the pane the inset last drew in, or null) |
-| `editor.screenshot` | `multiplier`, or `width` + `height` (or `size: [w, h]`), `pane`, `helpers`, `name`; or `close: true` alone | `{ path, width, height, tiles, multiple, helpers, pixels_per_point }` (`pixels_per_point`: the window's scale, 2 on a Retina display, where the pane size is in pixels; `null` headless; ADR-10152); `{ closed }` with `close` |
+| `editor.screenshot` | `multiplier`, or `width` + `height` (or `size: [w, h]`), `pane` (`[width, height]` pixels), `instance`, `pane_index` (0 to 3), `helpers`, `name`; or `close: true` alone | `{ path, width, height, tiles, multiple, helpers, pixels_per_point }` (`pixels_per_point`: the window's scale, 2 on a Retina display, where the pane size is in pixels; `null` headless; ADR-10152); `{ closed }` with `close` |
 | `editor.set_viewport` | `guides` `{ thirds, center, safe_areas, letterbox }` | adds `guides` |
 
 Example: pilot a light 10 steps forward, eject, check the history.
@@ -1027,6 +1046,10 @@ normalized horizontal/vertical position, and reset. A collapsed icon has an
 accessible name and opens all the group's controls. The persistent **Overlays**
 menu also exposes every group, even if groups overlap or the pane is small.
 Select provides **Box** and **Lasso**, using the existing selection shape.
+
+The groups draw above their pane and below every dialog, tool window and floating
+dock window, also after a click on a group (ADR-16355). The menus a group opens
+draw above all of them.
 
 `editor.viewport_overlays` requires `edit_scene` permission. A read method cannot change state, and this call saves per-user overlay layout and presets. It does not edit scene entities. It is available in the
 editor; runtime-only hosts return `editor_not_running`. Parameters:
@@ -1222,6 +1245,72 @@ Errors are JSON-RPC `-32602` (invalid params) with the code in `data.code`:
 Acceptance: `cargo test -p regia_editor --lib giz_11 giz_12 giz_20` and
 `cargo test -p regia_editor --test viewport_tools giz_11`.
 
+## Physics placement: settle and separate
+
+For set dressing: drop props and let them come to rest, or push props that overlap apart. Both work on collision
+shapes, never on drawn meshes, and both are one undo step. **Tools ▸ Settle** and **Tools ▸ Separate overlaps** (palette:
+`selection.settle`, `selection.separate`) run them on the selection.
+
+Neither one runs physics on the scene. Settle copies the solid colliders into a temporary physics world, steps that
+world and writes the final transforms back; nothing outside the named props moves.
+
+### `editor.placement_settle`
+
+Drops the props under the project's gravity until each has been slower than `rest_speed` for 15 steps in a row (a
+quarter of a second). They land on every other solid collider in the scene (sensors are left out, and other dynamic
+bodies hold still), on terrain within 64 m of a prop, and on each other. Params: `entities` (default the selection; a
+child of another named entity moves with it), `max_steps` (60 steps are one second; 1 to 6000, default 1200),
+`rest_speed` (m/s and rad/s, above 0 and at most 10, default 0.02).
+
+```json
+{ "method": "editor.placement_settle", "params": { "entities": [4294967297, 4294967298], "max_steps": 1200 } }
+```
+
+Returns `{ moved: [{ entity, before, after }], steps, settled }`. `before` and `after` are local transforms
+(`{ translation, rotation, scale }`); the scale never changes. A prop whose pose did not change at all is left out of
+`moved`. Check it worked: `settled` is true, and one `editor.undo` restores every prop exactly.
+
+- The same scene and the same call give the same bits on one platform. The order of `entities` does not matter.
+- A prop with a triangle-mesh collider falls as the convex hull of that mesh. A height field cannot be a prop.
+- The call returns when the props are at rest, so a large `max_steps` on props that never rest holds the editor for that
+  long. Every solid collider in the scene is copied for each call, also the distant ones.
+- A prop with nothing below it falls until the step limit: put a floor under it first.
+
+### `editor.placement_separate`
+
+Pushes the named props apart along the shortest way out of each overlap, without turning them, and repeats until none
+overlap (at most 256 passes). Each of a pair moves half the way. Only overlaps between the named props count: a prop that
+sinks into the floor stays there, so run settle afterwards. Params: `entities` (default the selection).
+
+```json
+{ "method": "editor.placement_separate", "params": { "entities": [4294967297, 4294967298] } }
+```
+
+Returns `{ moved: [{ entity, before, after }], iterations, separated }`. `separated: false` means that some props still
+overlap at the pass limit; the moves made so far are kept, and calling it again continues from there. Check it worked:
+`separated` is true and every `after.rotation` equals `before.rotation`.
+
+### Keep the resting offset while dragging
+
+With surface snap on, a translate drag puts the pivot on the surface under the pointer. **Tools ▸ Keep the resting offset
+while snapping** (`placement.toggle_surface_rest`, `editor.placement_options { "surface_rest": true }`) keeps the height
+and the turn that the entity had against the surface below it when the drag started, so a crate that rests on a table
+still rests on its base when it is dragged onto a slope. It takes the place of *Align to surface while snapping*. With no
+surface below the entity at the start, the drag snaps as usual. `editor.surface_snap_stroke` takes the same choice as
+[`rest`](mesh-brush.md#editorsurface_snap_stroke).
+
+### Error codes (physics placement)
+
+The code is in `data.code`. The scene is unchanged after each of them.
+
+| Code | Method | Meaning |
+|---|---|---|
+| `placement_no_entities` | both | No `entities` and no selection, or none of them has a `Transform` |
+| `placement_no_collider` | both | A named prop has no solid collision shape; `data.entities` lists them |
+| `placement_not_settled` | `editor.placement_settle` | Something still moved at `max_steps`. `data.moved`, `data.steps` and `data.settled` (false) hold the poses reached, in the result's form; raise `max_steps` or `rest_speed`, or apply those poses yourself |
+
+Acceptance: `cargo test -p regia_editor --lib placement_settle`.
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
@@ -1241,6 +1330,8 @@ editor.look_through {"entity": 4294967301}
 editor.menu_invoke {"path": "<path>"}
 editor.outliner_set {"entity": 4294967301}
 editor.placement_options
+editor.placement_separate {"entities": [4294967301, 4294967302]}
+editor.placement_settle {"entities": [4294967301]}
 editor.rotate_step
 editor.screenshot
 editor.selection_root {"entity": 4294967301}
@@ -1251,3 +1342,24 @@ editor.set_snap {"distance": 5.0, "scale": 1.0}
 editor.world_settings_get
 editor.world_settings_panel
 ```
+
+### Responsive overlay controls and floating windows (ADR-13202)
+
+A control group wider than its active pane folds into its named overflow button.
+Tab reaches names such as **View / Show overflow** and **Snap overflow**;
+Enter/Space opens the vertical, scrollable menu containing the same controls.
+Widening the pane restores inline controls without changing saved layout settings.
+The existing `editor.viewport_overlays` get/set/reset operations still describe
+the persistent layout; overflow is a presentation choice. The **Overlays** menu
+also keeps every group reachable, including explicitly collapsed groups.
+`editor.set_viewport`, `editor.set_snap`, and the other controls' existing methods
+apply equally to inline and overflow presentation.
+
+A floating editor window covers the pane's overlay controls for paint and pointer
+input. An overlay inside a floated viewport stays with that pane's layer. Popup
+menus use the normal menu layer. Check this through `editor.a11y_tree` and the
+headless egui regression tests in `viewport_overlays` without re-blessing images.
+
+Saved project snap steps load before the viewport's gizmo runs, even while the
+Snap group is folded or the toolbar is hidden. Opening an overflow menu is not
+required to activate those saved values.

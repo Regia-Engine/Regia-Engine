@@ -238,6 +238,10 @@ fn loc_recovery_restores_an_unapplied_translation() {
     let panel = app.world_mut().resource::<crate::loc_panel::LocPanel>();
     assert_eq!(panel.selected, Some(("hello".into(), "fr".into())));
     assert_eq!(panel.edit_text, "Salut");
+    // The recovered text is unsaved work before the panel is drawn: a second crash keeps it too.
+    let dirty = crate::doc_autosave::dirty_documents(app.world_mut());
+    assert_eq!(dirty.len(), 1, "{dirty:?}");
+    assert_eq!(dirty[0].kind, "loc");
     // Nothing was written: the file still holds the applied text.
     assert_eq!(
         std::fs::read_to_string(root.join("assets/localization/fr/main.ftl")).expect("read"),
@@ -319,4 +323,80 @@ fn vehicle_tuning_documents_beside_the_car_recover_an_unsaved_edit() {
         |t| &t.others.hoverhull,
         |t| &mut t.others.hoverhull,
     );
+}
+
+/// Save all names each unsaved vehicle, the open one and the ones behind it. Saving one kept behind
+/// the open file writes that vehicle and leaves the open one alone.
+#[test]
+fn saving_a_vehicle_behind_the_open_one_writes_that_vehicle() {
+    use crate::vehicle_tuning::{VehicleTuning, with_panel};
+    use regia::physics::vehicle_asset::VehicleAsset;
+
+    let root = project("vehicle-retained-save");
+    for name in ["car", "van"] {
+        let asset = VehicleAsset::new(name, Default::default());
+        write(
+            &root,
+            &format!("vehicles/{name}.vehicle.ron"),
+            &asset.to_ron().expect("ron"),
+        );
+    }
+    let mut app = editor_world(&root);
+    let world = app.world_mut();
+    world.insert_resource(crate::command::UndoStack::new());
+    for name in ["car", "van"] {
+        with_panel(world, |panel, project| {
+            panel.open(project, &format!("vehicles/{name}.vehicle.ron"), false)
+        })
+        .expect("opens");
+        with_panel(world, |panel, _| {
+            if let Some(asset) = panel.asset.as_mut() {
+                asset.name = format!("fast {name}");
+            }
+        });
+    }
+    let name_on_disk = |name: &str| {
+        let text = std::fs::read_to_string(root.join(format!("vehicles/{name}.vehicle.ron"))).expect("read");
+        VehicleAsset::from_ron(&text).expect("parses").name
+    };
+    let dirty = crate::doc_autosave::dirty_documents(world);
+    assert_eq!(dirty.len(), 2, "{dirty:?}");
+    let car = dirty
+        .iter()
+        .find(|key| {
+            key.original
+                .as_ref()
+                .is_some_and(|p| p.ends_with("car.vehicle.ron"))
+        })
+        .expect("the car is listed");
+    crate::doc_autosave::save_doc(world, car).expect("saves");
+    assert_eq!(name_on_disk("car"), "fast car");
+    assert_eq!(name_on_disk("van"), "van", "the open vehicle was not asked for");
+    assert!(world.resource::<VehicleTuning>().is_dirty());
+
+    let dirty = crate::doc_autosave::dirty_documents(world);
+    assert_eq!(dirty.len(), 1, "the saved car is clean: {dirty:?}");
+    crate::doc_autosave::save_doc(world, &dirty[0]).expect("saves");
+    assert_eq!(name_on_disk("van"), "fast van");
+    assert!(crate::doc_autosave::dirty_documents(world).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A recovered mesh is not in its file yet, so it stays unsaved until it is saved.
+#[test]
+fn model_recovery_leaves_the_mesh_unsaved() {
+    use crate::modeling::ModelingDocument;
+    use regia_asset_pipeline::modeling_document::PrimitiveShape;
+
+    let root = project("model");
+    let mut first = editor_world(&root);
+    let mut doc = ModelingDocument::seed(PrimitiveShape::Box, [1.0, 2.0, 1.0]).expect("box");
+    doc.set_document_path(Some("models/box.model.ron".into()));
+    doc.mark_unsaved();
+    crate::modeling::open_document(first.world_mut(), doc);
+    let mut app = crash_and_recover(&root, first, "model", None);
+    let dirty = crate::doc_autosave::dirty_documents(app.world_mut());
+    assert_eq!(dirty.len(), 1, "{dirty:?}");
+    assert_eq!(dirty[0].kind, "model");
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -2,8 +2,8 @@
 //! Water bodies as extended sound sources (ADR-11235 § 1, `docs/specs/16-audio.md` § 3g).
 //!
 //! An entity with a `regia_terrain` `WaterBody`, an `AudioEmitter` and the [`WaterSound`] marker
-//! plays as a line source: along the ribbon's centreline for a stream or river, around the
-//! rectangle's edge (a closed line) for a lake or the sea, where the water meets the land. The
+//! plays as a line source along the ribbon's centerline for a river, around a plane or outline,
+//! or along the longest 3D boundary of an imported mesh. The
 //! [`regia_audio::AudioExtendedSource`] is built from the body and rebuilt whenever the body (or the
 //! marker's tuning) changes, so editing a creek's points moves its sound with it. The variation seed
 //! comes from the entity, so two creeks never vary in step.
@@ -36,7 +36,8 @@ impl Default for WaterSound {
 }
 
 /// The line source a water body sounds as: its ribbon centreline (a stream), the closed edge of
-/// its plane (a lake or the sea) or outline, or the edge of a mesh body's plan box. `None` for a
+/// its plane (a lake or the sea) or outline, or the edge of a mesh body's plan box.
+/// For the actual boundary, use [`water_boundary_source`] as the runtime does. `None` for a
 /// ribbon with fewer than two points or an empty mesh.
 pub fn water_source(body: &WaterBody, sound: &WaterSound, seed: u64) -> Option<ExtendedSource> {
     let shape = match &body.shape {
@@ -89,6 +90,22 @@ pub fn water_source(body: &WaterBody, sound: &WaterSound, seed: u64) -> Option<E
             }
         }
     };
+    Some(tune_source(shape, sound, seed))
+}
+
+/// The runtime line source, following the longest mesh boundary including changes in elevation.
+/// A mesh without a boundary falls back to the plan box used by [`water_source`].
+pub fn water_boundary_source(body: &WaterBody, sound: &WaterSound, seed: u64) -> Option<ExtendedSource> {
+    if let WaterShape::Mesh { vertices, indices } = &body.shape
+        && let Some((points, closed)) =
+            regia_terrain::water_body::mesh_shape::primary_boundary(vertices, indices)
+    {
+        return Some(tune_source(ExtendedShape::Line { points, closed }, sound, seed));
+    }
+    water_source(body, sound, seed)
+}
+
+fn tune_source(shape: ExtendedShape, sound: &WaterSound, seed: u64) -> ExtendedSource {
     let mut source = ExtendedSource::with_shape(shape).seeded(seed);
     if sound.reference_m.is_finite() && sound.reference_m > 0.01 {
         source.reference_m = sound.reference_m;
@@ -96,7 +113,7 @@ pub fn water_source(body: &WaterBody, sound: &WaterSound, seed: u64) -> Option<E
     if sound.variation_db.is_finite() {
         source.variation_db = sound.variation_db.clamp(0.0, 24.0);
     }
-    Some(source)
+    source
 }
 
 type WaterSoundQuery<'w, 's> = Query<
@@ -104,18 +121,21 @@ type WaterSoundQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static WaterBody,
-        &'static WaterSound,
-        Option<&'static AudioExtendedSource>,
+        Ref<'static, WaterBody>,
+        Ref<'static, WaterSound>,
+        Option<Ref<'static, AudioExtendedSource>>,
     ),
     With<AudioEmitter>,
 >;
 
 /// `Update` system (added by [`WaterAudioPlugin`]): keeps each marked water body's
-/// [`AudioExtendedSource`] equal to [`water_source`] of the body.
+/// [`AudioExtendedSource`] equal to [`water_boundary_source`] of the body.
 pub fn water_sound_sync(mut commands: Commands, bodies: WaterSoundQuery) {
     for (entity, body, sound, current) in &bodies {
-        match water_source(body, sound, entity.to_bits()) {
+        if current.as_ref().is_some_and(|c| !c.is_changed()) && !body.is_changed() && !sound.is_changed() {
+            continue;
+        }
+        match water_boundary_source(&body, &sound, entity.to_bits()) {
             Some(source) => {
                 if current.is_none_or(|c| c.0 != source) {
                     commands.entity(entity).insert(AudioExtendedSource(source));
@@ -242,5 +262,91 @@ mod tests {
         let other = app.world_mut().spawn((creek(), AudioEmitter::default())).id();
         app.update();
         assert!(app.world().get::<AudioExtendedSource>(other).is_none());
+    }
+
+    #[test]
+    fn water_sound_resynchronizes_a_replaced_source_on_an_unchanged_body() {
+        let mut app = App::new();
+        app.add_plugins(WaterAudioPlugin);
+        let entity = app
+            .world_mut()
+            .spawn((creek(), WaterSound::default(), AudioEmitter::default()))
+            .id();
+        app.update();
+        app.update();
+        let expected = app
+            .world()
+            .get::<AudioExtendedSource>(entity)
+            .expect("source")
+            .clone();
+        let mut stale = expected.clone();
+        stale.0.reference_m += 1.0;
+        app.world_mut().entity_mut(entity).insert(stale);
+        app.update();
+        assert_eq!(app.world().get::<AudioExtendedSource>(entity), Some(&expected));
+    }
+
+    #[test]
+    fn shore_swell_mesh_audio_follows_boundary_loop() {
+        use regia_terrain::water_body::WaterMeshVertex;
+        // Sloped L-shape with reversed winding on the west arm: gap is [0, 6] x [0, 6].
+        let vertices = [
+            [-6.0, 0.4, -6.0],
+            [0.0, 1.0, -6.0],
+            [6.0, 1.6, -6.0],
+            [6.0, 1.6, 0.0],
+            [0.0, 1.0, 0.0],
+            [-6.0, 0.4, 0.0],
+            [0.0, 1.0, 6.0],
+            [-6.0, 0.4, 6.0],
+        ]
+        .map(WaterMeshVertex::at)
+        .to_vec();
+        let indices = vec![
+            0, 1, 4, 0, 4, 5, // SW
+            1, 2, 3, 1, 3, 4, // SE
+            5, 6, 4, 5, 7, 6, // W (reversed winding)
+        ];
+        let body = WaterBody::mesh(
+            vertices,
+            indices,
+            regia_core::glam::Mat4::IDENTITY,
+            WaterLook::default(),
+        )
+        .expect("L mesh");
+        let mut app = App::new();
+        app.add_plugins(WaterAudioPlugin);
+        let entity = app
+            .world_mut()
+            .spawn((body, WaterSound::default(), AudioEmitter::default()))
+            .id();
+        app.update();
+        let source = &app
+            .world()
+            .get::<AudioExtendedSource>(entity)
+            .expect("boundary loop")
+            .0;
+        match &source.shape {
+            ExtendedShape::Line { points, closed } => {
+                assert!(*closed, "closed L shoreline loop");
+                assert!(
+                    points.len() >= 6,
+                    "L boundary loop must have at least 6 corners, not a 4-point bbox: {points:?}"
+                );
+                assert!(
+                    !points
+                        .iter()
+                        .any(|p| (p[0] - 6.0).abs() < 0.01 && (p[2] - 6.0).abs() < 0.01),
+                    "boundary loop must not cut through the dry gap corner (6, 6): {points:?}"
+                );
+                let min_y = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+                let max_y = points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+                assert!(
+                    max_y - min_y > 1.0,
+                    "boundary loop must preserve true 3D vertex heights (not flat mid-height): min={min_y}, max={max_y}"
+                );
+            }
+            ExtendedShape::Area { .. } => panic!("a mesh body is a boundary line"),
+        }
     }
 }

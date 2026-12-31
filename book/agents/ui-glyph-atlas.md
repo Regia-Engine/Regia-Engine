@@ -34,5 +34,5 @@ Errors: `ui_not_installed` (`F0013`): the app has no UI renderer (`regia_ui::UiP
 
 ```bash
 cargo test -p regia_ui --lib atlas
-cargo test -p regia_agent --lib ui_glyph_atlas
+cargo test -p regia_agent_play --lib ui_glyph_atlas
 ```

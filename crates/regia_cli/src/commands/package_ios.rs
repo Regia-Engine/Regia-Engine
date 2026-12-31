@@ -5,7 +5,7 @@
 //! Everything here is target-independent Rust that the Linux tests cover: the XML property-list
 //! writer and reader, the `Info.plist` keys per mode, the app icons, the provisioning-profile
 //! reader and its refusals, the entitlements derived from a profile, the flat bundle assembly and
-//! check, the `.ipa` (ZIP) writer and reader, and the command lines of `codesign`, `vtool` and
+//! check, the `.ipa` (ZIP) writer and reader, and the command lines of `codesign` and
 //! `plutil`. Only running those commands (and the iOS build) needs a Mac; `package.rs` refuses other
 //! hosts with `ios_needs_macos` before it cooks or builds anything.
 //!
@@ -30,10 +30,10 @@ pub const IOS_SIM_TARGET: &str = "aarch64-apple-ios-sim";
 /// `IPHONEOS_DEPLOYMENT_TARGET` (spec 140 § 2).
 pub const MIN_IOS: &str = "16.0";
 
-/// The linked-SDK version written into the executable's build-version load command until winit
-/// gains the UIScene life cycle (ADR-10753 § 1): UIKit refuses a scene-less app linked against
-/// SDK 27 or later, and takes the legacy app-delegate path for an SDK of 26.
-pub const SDK_STAMP: &str = "26.0";
+/// The class winit's iOS backend registers as the window scene's delegate (`vendor/winit`,
+/// ADR-10753). UIKit creates it by this name from the scene manifest, and refuses an app linked
+/// against SDK 27 or later that has none.
+pub const SCENE_DELEGATE: &str = "RegiaWindowSceneDelegate";
 
 /// The provisioning profile's file name inside a device bundle.
 pub const PROFILE_FILE: &str = "embedded.mobileprovision";
@@ -41,9 +41,26 @@ pub const PROFILE_FILE: &str = "embedded.mobileprovision";
 /// The Bonjour service the device agent listener advertises (spec 140 § 6.5).
 pub const BONJOUR_SERVICE: &str = "_regia-agent._tcp";
 
+/// The Bonjour service the companion handoff desktop server advertises (spec 146 § 7, ADR-16560).
+pub const HANDOFF_BONJOUR_SERVICE: &str = "_regia-handoff._tcp";
+
+/// Uniform Type Identifier exported by every Regia game for share-sheet bundle imports (ADR-16560).
+pub const BUNDLE_UTTYPE: &str = "org.regiaengine.bundle";
+
+/// Filename extension associated with [`BUNDLE_UTTYPE`] (without the leading dot).
+pub const BUNDLE_EXTENSION: &str = "regiabundle";
+
 /// `NSLocalNetworkUsageDescription` when `[platforms.ios] local_network_usage` names none.
 pub const DEFAULT_LOCAL_NETWORK_USAGE: &str =
     "Development builds accept the Regia Engine agent connection from your Mac on the local network.";
+
+/// `NSLocalNetworkUsageDescription` when companion handoff is enabled and no custom text is set.
+pub const DEFAULT_HANDOFF_LOCAL_NETWORK_USAGE: &str =
+    "Connect to your computer on the local network to transfer player-owned game bundles.";
+
+/// `NSCameraUsageDescription` when companion handoff QR scanning is enabled and no custom text is set.
+pub const DEFAULT_CAMERA_USAGE: &str =
+    "Scan a pairing QR code on your computer to transfer player-owned game bundles over the local network.";
 
 /// `PkgInfo`: the package type and creator code.
 pub const PKG_INFO: &[u8] = b"APPL????";
@@ -82,15 +99,6 @@ impl IosTarget {
         match self {
             Self::Simulator => "iPhoneSimulator",
             Self::Device => "iPhoneOS",
-        }
-    }
-
-    /// The `vtool -set-build-version` platform name.
-    #[must_use]
-    pub fn vtool_platform(self) -> &'static str {
-        match self {
-            Self::Simulator => "iossim",
-            Self::Device => "ios",
         }
     }
 
@@ -472,6 +480,41 @@ pub struct BundleInfo {
     pub local_network_usage: Option<String>,
     /// `NSMicrophoneUsageDescription`, present only when the game enables voice chat.
     pub microphone_usage: Option<String>,
+    /// `NSCameraUsageDescription`, present when companion handoff QR scanning is enabled.
+    pub camera_usage: Option<String>,
+    /// Include [`HANDOFF_BONJOUR_SERVICE`] in `NSBonjourServices` alongside (or instead of) the
+    /// agent service when `local_network_usage` is present.
+    pub handoff_bonjour: bool,
+    /// Include [`BONJOUR_SERVICE`] (`_regia-agent._tcp`) in `NSBonjourServices` when
+    /// `local_network_usage` is present. Defaults to `true` when `handoff_bonjour` is `false`.
+    pub agent_bonjour: bool,
+}
+
+/// Whether companion handoff (`regia_handoff`) is enabled for an iOS project: honors an explicit
+/// `[platforms.ios] handoff` flag, else detects a `regia_handoff` dependency in `Cargo.toml` or
+/// `launcher/Cargo.toml`.
+#[must_use]
+pub fn handoff_enabled(project_dir: &Path, configured: Option<bool>) -> bool {
+    if let Some(explicit) = configured {
+        return explicit;
+    }
+    [
+        project_dir.join("Cargo.toml"),
+        project_dir.join("launcher").join("Cargo.toml"),
+    ]
+    .iter()
+    .filter_map(|path| std::fs::read_to_string(path).ok())
+    .any(|text| text.contains("regia_handoff"))
+}
+
+/// The camera prompt's text: the project's `camera_usage`, or [`DEFAULT_CAMERA_USAGE`] when it is
+/// unset or blank.
+#[must_use]
+pub fn camera_usage_text(configured: Option<&str>) -> &str {
+    configured
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(DEFAULT_CAMERA_USAGE)
 }
 
 fn strings(items: &[&str]) -> PlistValue {
@@ -514,6 +557,27 @@ pub fn icon_files(devices: IosDevices) -> Vec<(&'static str, u32)> {
     }
 }
 
+/// `UIApplicationSceneManifest`: the one window scene and its delegate ([`SCENE_DELEGATE`]).
+fn scene_manifest() -> PlistValue {
+    let scene = dict(vec![
+        ("UISceneConfigurationName", PlistValue::String("Default".into())),
+        (
+            "UISceneDelegateClassName",
+            PlistValue::String(SCENE_DELEGATE.into()),
+        ),
+    ]);
+    dict(vec![
+        ("UIApplicationSupportsMultipleScenes", PlistValue::Bool(false)),
+        (
+            "UISceneConfigurations",
+            dict(vec![(
+                "UIWindowSceneSessionRoleApplication",
+                PlistValue::Array(vec![scene]),
+            )]),
+        ),
+    ])
+}
+
 /// The bundle's `Info.plist` as an XML property list (spec 140 § 5.1).
 ///
 /// # Errors
@@ -551,7 +615,30 @@ pub fn info_plist(info: &BundleInfo) -> Result<String> {
         ),
         ("CADisableMinimumFrameDurationOnPhone", PlistValue::Bool(true)),
         ("LSRequiresIPhoneOS", PlistValue::Bool(true)),
+        ("LSSupportsOpeningDocumentsInPlace", PlistValue::Bool(false)),
         ("MinimumOSVersion", text(MIN_IOS)),
+        (
+            "CFBundleDocumentTypes",
+            PlistValue::Array(vec![dict(vec![
+                ("CFBundleTypeName", text("Regia Game Bundle")),
+                ("CFBundleTypeRole", text("Viewer")),
+                ("LSHandlerRank", text("Owner")),
+                ("LSItemContentTypes", strings(&[BUNDLE_UTTYPE])),
+            ])]),
+        ),
+        (
+            "UTExportedTypeDeclarations",
+            PlistValue::Array(vec![dict(vec![
+                ("UTTypeConformsTo", strings(&["public.data"])),
+                ("UTTypeDescription", text("Regia Game Bundle")),
+                ("UTTypeIdentifier", text(BUNDLE_UTTYPE)),
+                (
+                    "UTTypeTagSpecification",
+                    dict(vec![("public.filename-extension", strings(&[BUNDLE_EXTENSION]))]),
+                ),
+            ])]),
+        ),
+        ("UIApplicationSceneManifest", scene_manifest()),
         ("UIApplicationSupportsIndirectInputEvents", PlistValue::Bool(true)),
         ("UIDeviceFamily", PlistValue::Array(families)),
         ("UILaunchScreen", PlistValue::Dict(BTreeMap::new())),
@@ -597,7 +684,17 @@ pub fn info_plist(info: &BundleInfo) -> Result<String> {
     }
     if let Some(usage) = &info.local_network_usage {
         keys.push(("NSLocalNetworkUsageDescription", text(usage)));
-        keys.push(("NSBonjourServices", strings(&[BONJOUR_SERVICE])));
+        let mut services: Vec<&str> = Vec::new();
+        if info.agent_bonjour || !info.handoff_bonjour {
+            services.push(BONJOUR_SERVICE);
+        }
+        if info.handoff_bonjour {
+            services.push(HANDOFF_BONJOUR_SERVICE);
+        }
+        keys.push(("NSBonjourServices", strings(&services)));
+    }
+    if let Some(usage) = &info.camera_usage {
+        keys.push(("NSCameraUsageDescription", text(usage)));
     }
     if let Some(usage) = &info.microphone_usage {
         keys.push(("NSMicrophoneUsageDescription", text(usage)));
@@ -1088,24 +1185,6 @@ fn path_arg(path: &Path) -> String {
     path.display().to_string()
 }
 
-/// The SDK stamp (ADR-10753 § 1, [`SDK_STAMP`]): rewrites the executable's build-version load
-/// command in place to `<platform> 16.0 26.0`. Run before signing (it invalidates a signature).
-#[must_use]
-pub fn sdk_stamp_command(exe: &Path, target: IosTarget) -> Vec<String> {
-    vec![
-        "xcrun".into(),
-        "vtool".into(),
-        "-set-build-version".into(),
-        target.vtool_platform().into(),
-        MIN_IOS.into(),
-        SDK_STAMP.into(),
-        "-replace".into(),
-        "-output".into(),
-        path_arg(exe),
-        path_arg(exe),
-    ]
-}
-
 /// `plutil -lint` of a property list.
 #[must_use]
 pub fn plutil_lint_command(plist: &Path) -> Vec<String> {
@@ -1409,7 +1488,11 @@ pub fn read_ipa(bytes: &[u8]) -> Result<Vec<IpaEntry>> {
         if le32(bytes, at) != Some(ZIP_CENTRAL) {
             return Err(corrupt());
         }
+        let version_needed = le16(bytes, at + 6).ok_or_else(corrupt)?;
+        let flags = le16(bytes, at + 8).ok_or_else(corrupt)?;
         let method = le16(bytes, at + 10).ok_or_else(corrupt)?;
+        let time = le16(bytes, at + 12).ok_or_else(corrupt)?;
+        let date = le16(bytes, at + 14).ok_or_else(corrupt)?;
         let crc = le32(bytes, at + 16).ok_or_else(corrupt)?;
         let compressed = le32(bytes, at + 20).ok_or_else(corrupt)? as usize;
         let size = le32(bytes, at + 24).ok_or_else(corrupt)? as usize;
@@ -1426,6 +1509,19 @@ pub fn read_ipa(bytes: &[u8]) -> Result<Vec<IpaEntry>> {
         }
         let local_name = usize::from(le16(bytes, local + 26).ok_or_else(corrupt)?);
         let local_extra = usize::from(le16(bytes, local + 28).ok_or_else(corrupt)?);
+        if le16(bytes, local + 4) != Some(version_needed)
+            || le16(bytes, local + 6) != Some(flags)
+            || le16(bytes, local + 8) != Some(method)
+            || le16(bytes, local + 10) != Some(time)
+            || le16(bytes, local + 12) != Some(date)
+            || le32(bytes, local + 14) != Some(crc)
+            || le32(bytes, local + 18) != Some(u32::try_from(compressed).unwrap_or(u32::MAX))
+            || le32(bytes, local + 22) != Some(u32::try_from(size).unwrap_or(u32::MAX))
+            || local_name != name_len
+            || bytes.get(local + 30..local + 30 + local_name) != Some(name)
+        {
+            return Err(corrupt());
+        }
         let start = local + 30 + local_name + local_extra;
         let body = bytes.get(start..start + compressed).ok_or_else(corrupt)?;
         let data = match method {
@@ -1469,5 +1565,5 @@ pub fn write_ipa(app: &Path, executable: &str, ipa: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "package_ios_tests.rs"]
+#[path = "package_ios/tests.rs"]
 mod tests;

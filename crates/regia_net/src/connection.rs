@@ -525,6 +525,9 @@ pub const MAX_PROBE_PACKETS: usize = 2;
 pub const REDUNDANT_COPY_MAX_BYTES: usize = 256;
 /// See [`REDUNDANT_COPY_MAX_BYTES`].
 pub const REDUNDANT_COPY_WINDOW_MS: u64 = 20;
+/// Upper bound on the cadence-adapted redundant copy window (milliseconds): covers 20–30 Hz state
+/// send cadences (`send_every_ticks = 2..=3`) without stretching across idle gaps (ADR-17195).
+const MAX_FRESH_COPY_WINDOW_MS: u64 = 60;
 /// Redundant copies one packet carries.
 const MAX_COPIES_PER_PACKET: usize = 4;
 /// A packet declared lost stays acknowledgeable until the newest acknowledged packet is this many
@@ -757,6 +760,12 @@ impl ReassemblyBudget {
         self.limit
     }
 
+    /// Replaces the limit. Bytes already stored stay; a lower limit refuses new out-of-order
+    /// fragments until enough are released.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     /// Bytes stored now by the connections that use it.
     pub fn used(&self) -> usize {
         self.used
@@ -798,6 +807,88 @@ pub enum SendError {
     /// The per-second reliable message cap for this peer is used up.
     #[error("reliable message rate limit reached")]
     RateLimited,
+}
+
+/// A send limit the application sets on one link ([`Connection::set_peer_pacing`], ADR-16453): a
+/// token bucket of packet-body bytes, filled at `bytes_per_second` up to `burst_bytes`. It applies
+/// whether or not the rate controller is on; with the controller on, the tighter of the two paces
+/// the link.
+///
+/// It counts packet bodies (endpoint header excluded), the unit of [`LinkStats::bytes_sent`] and
+/// [`LinkStats::paced_bytes`]. New data and loss repairs leave only when the bucket holds a whole
+/// packet, so over any interval from the moment the limit is set they stay within
+/// `burst_bytes + bytes_per_second x elapsed`. Essential records (inputs, tick sync, flow-control
+/// credit) leave while the bucket is not in debt, so they keep priority over a held backlog, and
+/// are charged to it; acknowledgment-only packets and probe-timeout probes always leave and are
+/// charged too. The depth is never below one packet of the link, so a packet always fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPacing {
+    /// The fill rate, packet-body bytes per second (0 counts as 1).
+    pub bytes_per_second: u32,
+    /// The bucket depth, bytes: what may leave at once after the link was idle (never below one
+    /// packet of the link).
+    pub burst_bytes: u32,
+}
+
+/// The token bucket of a [`PeerPacing`] limit (a single-rate token bucket, RFC 2697 § 3 without
+/// the excess bucket): tokens are packet-body bytes, filled at the limit's rate up to its depth.
+#[derive(Debug, Clone)]
+struct AppPacer {
+    limit: PeerPacing,
+    tokens: f64,
+    last_ms: Option<u64>,
+}
+
+impl AppPacer {
+    /// A full bucket for `limit` on a link whose packets are `packet` bytes of body.
+    fn new(limit: PeerPacing, packet: usize) -> Self {
+        let mut pacer = Self {
+            limit,
+            tokens: 0.0,
+            last_ms: None,
+        };
+        pacer.tokens = pacer.depth(packet);
+        pacer
+    }
+
+    fn rate(&self) -> f64 {
+        f64::from(self.limit.bytes_per_second.max(1))
+    }
+
+    /// The bucket depth: the burst, and at least one packet so a packet always fits.
+    fn depth(&self, packet: usize) -> f64 {
+        (self.limit.burst_bytes as usize).max(packet) as f64
+    }
+
+    /// Adds the tokens of the time since the last refill, up to the depth.
+    fn refill(&mut self, now_ms: u64, packet: usize) {
+        let dt = self.last_ms.map_or(0, |t| now_ms.saturating_sub(t));
+        self.last_ms = Some(now_ms);
+        let depth = self.depth(packet);
+        if self.tokens < depth {
+            self.tokens = (self.tokens + self.rate() * dt as f64 / 1000.0).min(depth);
+        }
+    }
+
+    /// Whether the bucket holds `bytes` whole.
+    fn covers(&self, bytes: usize) -> bool {
+        self.tokens >= bytes as f64
+    }
+
+    /// Whether the bucket is out of debt.
+    fn ready(&self) -> bool {
+        self.tokens > 0.0
+    }
+
+    /// When the bucket holds `bytes` again; `now_ms` when it does now.
+    fn covers_at_ms(&self, now_ms: u64, bytes: usize) -> u64 {
+        let need = bytes as f64 - self.tokens;
+        if need <= 0.0 {
+            return now_ms;
+        }
+        let wait = (need * 1000.0 / self.rate()).ceil() as u64;
+        self.last_ms.unwrap_or(now_ms).saturating_add(wait).max(now_ms)
+    }
 }
 
 /// Counters and estimates for one connection.
@@ -988,6 +1079,30 @@ pub struct LinkStats {
     /// send interval while it sends its inputs every second tick on a thin uplink.
     #[serde(default)]
     pub ack_ride_ms: u64,
+    /// The application's send limit on this link now ([`Connection::set_peer_pacing`],
+    /// ADR-16453); `None` without one.
+    #[serde(default)]
+    pub pacing: Option<PeerPacing>,
+    /// Packet-body bytes charged to the application's send limit while one was set: the unit the
+    /// limit counts, the same as [`Self::bytes_sent`].
+    #[serde(default)]
+    pub paced_bytes: u64,
+    /// Milliseconds data waited on the application's send limit (summed from one poll to the next
+    /// while the limit held a packet back).
+    #[serde(default)]
+    pub pacing_delay_ms: u64,
+    /// Smoothed interval between consecutive transport acknowledgments from the peer while
+    /// ack-eliciting packets are in flight, milliseconds (ADR-17190).
+    #[serde(default)]
+    pub ack_interval_ms: f64,
+    /// Longest transport acknowledgment interval observed over the recent quality window,
+    /// milliseconds (ADR-17190).
+    #[serde(default)]
+    pub ack_interval_max_ms: u64,
+    /// Cumulative milliseconds a reliable stream had new data held back by the peer's
+    /// `MAX_STREAM_DATA` flow-control credit (ADR-17190).
+    #[serde(default)]
+    pub credit_limited_ms: u64,
 }
 
 /// One receive timestamp the peer reported for a packet this side sent (spec 120 § 4.1 item 3):
@@ -1058,6 +1173,8 @@ struct SentPacket {
     bytes: usize,
     /// Where its ordinary unreliable data stood in its poll (ADR-12283).
     place: crate::spread::BurstPlace,
+    /// Payload size bucket for per-size repair loss tracking (ADR-15593).
+    size_class: crate::spread::PacketSizeClass,
 }
 
 /// What the rate controller's current feedback round has seen so far.
@@ -1076,6 +1193,8 @@ struct RateRound {
     min_one_way: f64,
     /// Delay samples the round took.
     delay_samples: u32,
+    /// Largest peer acknowledgment delay observed in the round, milliseconds (ADR-15593).
+    max_ack_delay_ms: f64,
     /// Polls in which the pacer held data back.
     held: u64,
     /// Bytes of the essential class and of acknowledgment-only packets.
@@ -1393,6 +1512,8 @@ pub struct Connection {
     stall_deadline_peak_ms: u64,
     /// Spreading a poll's ordinary unreliable datagrams over their lifetime (ADR-12283).
     spread: crate::spread::BurstSpread,
+    /// Per-size loss observer distinguishing size-blind loss from byte-queue loss (ADR-15593).
+    size_loss: crate::spread::RepairSizeLoss,
     unreliable_out: VecDeque<OutUnreliable>,
     /// Essential unreliable data (inputs, tick sync, state acknowledgments): packed first.
     essential_out: VecDeque<OutUnreliable>,
@@ -1472,6 +1593,15 @@ pub struct Connection {
     ack_epoch: u64,
     /// When a packet was last newly acknowledged.
     last_ack_ms: Option<u64>,
+    /// Smoothed interval between consecutive transport acknowledgments while ack-eliciting
+    /// packets remain in flight, milliseconds (ADR-17190).
+    ack_interval_ewma_ms: Option<f64>,
+    /// Recent `(at_ms, gap_ms)` acknowledgment intervals over `QUALITY_WINDOW_MS`.
+    ack_interval_window: VecDeque<(u64, u64)>,
+    /// True when unacknowledged ack-eliciting packets remained in flight right after `last_ack_ms`.
+    had_in_flight_at_last_ack: bool,
+    /// Timestamp of the previous poll or credit receipt while a stream was flow-control blocked.
+    credit_blocked_since_ms: Option<u64>,
     /// Reliable bytes sent and neither acknowledged nor declared lost.
     in_flight_bytes: usize,
     window: Window,
@@ -1489,6 +1619,10 @@ pub struct Connection {
     /// When ordinary unreliable data last left: a spread repair wants the poll before it quiet
     /// (ADR-10125).
     ordinary_sent_ms: Option<u64>,
+    /// Observed spacing between consecutive ordinary unreliable sends (`STATE` packets), in ms,
+    /// capped to [`MAX_FRESH_COPY_WINDOW_MS`] so small reliable frames ride the next state packet
+    /// at 20–30 Hz send cadences (ADR-17195).
+    ordinary_interval_ms: u64,
     /// Packets ahead that mean loss: [`LOSS_PACKET_THRESHOLD`], widened by observed reordering.
     reorder_threshold: u64,
     /// Acknowledgment frames that carried receive timestamps.
@@ -1534,6 +1668,11 @@ pub struct Connection {
     shortfall: crate::tick::ShortfallMeter,
     /// A shared uplink's fair share for this peer (bytes per second), if lower than the target.
     rate_cap: Option<f64>,
+    /// The application's send limit and its bucket ([`Connection::set_peer_pacing`], ADR-16453).
+    app_pacing: Option<AppPacer>,
+    /// The poll at which the application's limit last held a packet back: the next poll adds the
+    /// time since to [`LinkStats::pacing_delay_ms`].
+    app_held_ms: Option<u64>,
     /// This sender splits a shared uplink among its peers (`set_shared_uplink`): whether or not a
     /// share is in force, its unused target belongs to the aggregate, so it earns no excess
     /// allowance (ADR-10063).
@@ -1603,6 +1742,8 @@ impl Connection {
             round: RateRound::default(),
             shortfall: crate::tick::ShortfallMeter::default(),
             rate_cap: None,
+            app_pacing: None,
+            app_held_ms: None,
             shared_uplink: false,
             trendline: crate::cc::TrendlineFilter::new(),
             one_way: crate::cc::OneWayDelay::new(),
@@ -1612,6 +1753,10 @@ impl Connection {
             failure: None,
             ack_epoch: 0,
             last_ack_ms: None,
+            ack_interval_ewma_ms: None,
+            ack_interval_window: VecDeque::new(),
+            had_in_flight_at_last_ack: false,
+            credit_blocked_since_ms: None,
             in_flight_bytes: 0,
             window,
             recovery: None,
@@ -1620,6 +1765,7 @@ impl Connection {
             repair_ms: VecDeque::new(),
             flight_ms: VecDeque::new(),
             ordinary_sent_ms: None,
+            ordinary_interval_ms: 0,
             reorder_threshold: u64::from(LOSS_PACKET_THRESHOLD),
             timestamp_reports: 0,
             reorder_window_ms: 0,
@@ -1686,6 +1832,7 @@ impl Connection {
             unparseable_in_stall: false,
             stall_deadline_peak_ms: 0,
             spread: crate::spread::BurstSpread::default(),
+            size_loss: crate::spread::RepairSizeLoss::default(),
             unreliable_out: VecDeque::new(),
             essential_out: VecDeque::new(),
             unreliable_bytes: [0; 2],
@@ -1739,6 +1886,7 @@ impl Connection {
         self.srtt = None;
         self.rttvar = 0.0;
         self.loss_window.clear();
+        self.size_loss = crate::spread::RepairSizeLoss::default();
     }
 
     /// True when packet `body` (endpoint header stripped) carries a packet number above every one
@@ -1953,6 +2101,25 @@ impl Connection {
         })
     }
 
+    /// The size limits a connection with `config` applies before path MTU probing moves its
+    /// packet size, behind an endpoint header of `header_bytes`: the largest unreliable message and
+    /// the largest reliable one (the message cap, or the in-flight window's worth of fragments).
+    /// A listen server's local seat (ADR-16182) checks against them so it refuses what a remote
+    /// peer's connection refuses.
+    pub(crate) fn base_send_limits(config: &LinkConfig, header_bytes: usize) -> (usize, usize) {
+        let unreliable = config
+            .max_packet_bytes
+            .saturating_sub(header_bytes + PACKET_HEADER_BYTES + UNRELIABLE_OVERHEAD);
+        let fragment = config
+            .max_packet_bytes
+            .saturating_sub(header_bytes + PACKET_HEADER_BYTES + RELIABLE_OVERHEAD)
+            .max(1);
+        let reliable = config
+            .max_reliable_message_bytes
+            .min(fragment.saturating_mul(config.max_reliable_in_flight));
+        (unreliable, reliable)
+    }
+
     /// Largest unreliable message that fits one packet behind an endpoint header of
     /// `header_bytes`.
     /// With `LinkConfig::mtu_probing` on this follows the probed path MTU: callers that size
@@ -1964,7 +2131,7 @@ impl Connection {
 
     /// The datagram size data packets use now: the probed path MTU with `mtu_probing` on (the
     /// base while a loss has put it in doubt), else `max_packet_bytes`.
-    fn packet_bytes(&self) -> usize {
+    pub(crate) fn packet_bytes(&self) -> usize {
         if self.pmtu.enabled() {
             self.pmtu.packet_size().min(crate::socket::MAX_DATAGRAM_BYTES)
         } else {
@@ -2052,7 +2219,8 @@ impl Connection {
         }
         let small = self.small_fragment_bytes(header_bytes);
         if len > small
-            && (len > full
+            && ((len > full
+                && len >= len.div_ceil(small).saturating_mul(REDUNDANT_COPY_MAX_BYTES + 1))
                 || (len <= small * SMALL_FRAGMENT_DIVISOR
                     && len - small > REDUNDANT_COPY_MAX_BYTES))
             // A half that small would take a redundant copy every time it is sent (ADR-8400).
@@ -2067,11 +2235,71 @@ impl Connection {
         }
     }
 
+    /// Computes `(head_len, tail_lens)` for splitting a payload of `len` bytes into fragments of
+    /// at most `max_frag` bytes. When `balanced` is set, spreads bytes evenly across all
+    /// fragments; otherwise balances the final two fragments (or all fragments at small MTUs)
+    /// whenever a greedy cut would leave a tail of at most [`REDUNDANT_COPY_MAX_BYTES`]
+    /// (ADR-15593).
+    fn fragment_cut_sizes(len: usize, max_frag: usize, balanced: bool) -> (usize, Vec<usize>) {
+        if len <= max_frag {
+            return (len, Vec::new());
+        }
+        let count = len.div_ceil(max_frag);
+        let min_safe = REDUNDANT_COPY_MAX_BYTES + 1;
+        let rem = len % max_frag;
+        let balance_all = balanced
+            || (rem > 0
+                && rem <= REDUNDANT_COPY_MAX_BYTES
+                && max_frag + rem < 2 * min_safe
+                && len >= count * min_safe);
+        if balance_all {
+            let head_len = len.div_ceil(count);
+            let mut remaining = len - head_len;
+            let mut tails = Vec::with_capacity(count - 1);
+            for parts_left in (1..count).rev() {
+                let take = remaining.div_ceil(parts_left);
+                tails.push(take);
+                remaining -= take;
+            }
+            return (head_len, tails);
+        }
+        if rem > 0 && rem <= REDUNDANT_COPY_MAX_BYTES && max_frag + rem >= 2 * min_safe {
+            let last_two = max_frag + rem;
+            let penult = last_two.div_ceil(2);
+            let last = last_two - penult;
+            if count == 2 {
+                return (penult, vec![last]);
+            }
+            let mut tails = Vec::with_capacity(count - 1);
+            for _ in 1..count - 2 {
+                tails.push(max_frag);
+            }
+            tails.push(penult);
+            tails.push(last);
+            return (max_frag, tails);
+        }
+        let mut remaining = len - max_frag;
+        let mut tails = Vec::with_capacity(count - 1);
+        for _ in 1..count {
+            let take = max_frag.min(remaining);
+            tails.push(take);
+            remaining -= take;
+        }
+        (max_frag, tails)
+    }
+
     fn wire_burst_ms(&self) -> f64 {
         (self.unreliable_lifetime_ms * 5).min(200) as f64
     }
 
+    /// Charges a packet that left to the wire deadline and, when one is set, to the application's
+    /// send limit (ADR-16453): every packet that leaves passes here, so the limit counts all of
+    /// them, acknowledgment-only packets and probes included.
     fn charge_wire(&mut self, now_ms: u64, body_len: usize, header_len: usize) -> usize {
+        if let Some(app) = self.app_pacing.as_mut() {
+            app.tokens -= body_len as f64;
+            self.stats.paced_bytes += body_len as u64;
+        }
         let bytes = body_len + header_len + crate::cc::DATAGRAM_OVERHEAD_BYTES;
         self.delivery_probe.charge(now_ms, bytes, self.wire_burst_ms());
         bytes
@@ -2157,23 +2385,30 @@ impl Connection {
                 if bytes.len() <= frag {
                     self.push_fragment(s, bytes, true, false);
                 } else {
-                    let mut head = bytes;
-                    let mut remaining = &head[frag..];
                     let balanced = self.delivery_probe.rate().is_some();
-                    let tails: Vec<_> = (1..head.len().div_ceil(frag))
-                        .rev()
-                        .map(|parts_left| {
-                            let take = if balanced {
-                                remaining.len().div_ceil(parts_left)
-                            } else {
-                                frag.min(remaining.len())
-                            };
-                            let (piece, rest) = remaining.split_at(take);
-                            remaining = rest;
-                            piece.to_vec()
-                        })
-                        .collect();
-                    head.truncate(frag);
+                    let avoid_copy_tail = balanced || self.cuts_small_fragments();
+                    let (head_len, tail_lens) = if avoid_copy_tail {
+                        Self::fragment_cut_sizes(bytes.len(), frag, balanced)
+                    } else {
+                        let count = bytes.len().div_ceil(frag);
+                        let mut remaining = bytes.len() - frag;
+                        let mut tails = Vec::with_capacity(count - 1);
+                        for _ in 1..count {
+                            let take = frag.min(remaining);
+                            tails.push(take);
+                            remaining -= take;
+                        }
+                        (frag, tails)
+                    };
+                    let mut head = bytes;
+                    let mut remaining = &head[head_len..];
+                    let mut tails = Vec::with_capacity(tail_lens.len());
+                    for take in tail_lens {
+                        let (piece, rest) = remaining.split_at(take);
+                        remaining = rest;
+                        tails.push(piece.to_vec());
+                    }
+                    head.truncate(head_len);
                     let last = tails.len();
                     self.push_fragment(s, head, true, true);
                     for (i, tail) in tails.into_iter().enumerate() {
@@ -2339,12 +2574,20 @@ impl Connection {
         self.one_way.queue_ms()
     }
 
+    /// Whether [`Connection::path_capacity_bytes_per_second`] is a packet train's narrow-path
+    /// rate (ADR-13198) rather than passive packet-pair samples (ADR-16164).
+    pub(crate) fn narrow_path_measured(&self) -> bool {
+        self.delivery_probe.rate().is_some()
+    }
+
     /// Outbound wire bytes per second, including IP and UDP headers, estimated from
     /// the peer's packet arrival times (ADR-11160, ADR-13198). A connected packet train
-    /// measures a narrow path directly. On other paths this uses the largest passive
-    /// packet-pair sample in the latest [`DISPERSION_WINDOW_MS`]. Only acknowledged wire
-    /// bytes between the two arrivals enter a sample. The client's input cadence uses
-    /// this direction's estimate. Returns `None` until a sample exists.
+    /// measures a narrow path directly. On other paths this uses the largest of the passive
+    /// packet-pair samples in the latest [`DISPERSION_WINDOW_MS`] and the latest train's own
+    /// dispersion rate (ADR-16242): a pair of small datagrams on a jittery path measures the
+    /// jitter, not the path, and the train of full datagrams spreads over the path's rate.
+    /// Only acknowledged wire bytes between the two arrivals enter a sample. The client's
+    /// input cadence uses this direction's estimate. Returns `None` until a sample exists.
     pub fn path_capacity_bytes_per_second(&self, now_ms: u64) -> Option<f64> {
         if let Some(rate) = self.delivery_probe.rate() {
             return Some(rate);
@@ -2353,6 +2596,7 @@ impl Connection {
             .iter()
             .filter(|(at, _)| now_ms.saturating_sub(*at) <= DISPERSION_WINDOW_MS)
             .map(|(_, rate)| *rate)
+            .chain(self.delivery_probe.train_rate())
             .reduce(f64::max)
     }
 
@@ -2368,6 +2612,11 @@ impl Connection {
     /// Whether the latest poll packed the unreliable message `id`.
     pub(crate) fn was_packed(&self, id: u64) -> bool {
         self.packed_unreliable.contains(&id)
+    }
+
+    /// Whether the essential unreliable message `id` is still waiting unsent in the outbound queue.
+    pub(crate) fn is_essential_queued(&self, id: u64) -> bool {
+        self.essential_out.iter().any(|m| m.id == id)
     }
 
     pub(crate) fn cancel_essential(&mut self, id: u64) {
@@ -2401,10 +2650,23 @@ impl Connection {
         }
     }
 
-    /// How long after a repair its redundant copy may still leave: [`REDUNDANT_COPY_WINDOW_MS`],
-    /// or one tick when ticks are longer (a host polls once per tick, ADR-8400).
+    /// Allow a repair copy at the next poll even when ticks are longer than the ordinary
+    /// copy window (ADR-8400).
     fn repair_copy_window_ms(&self) -> u64 {
         REDUNDANT_COPY_WINDOW_MS.max(self.unreliable_lifetime_ms)
+    }
+
+    /// A small replication control can ride the next 20–30 Hz state packet (ADR-17195).
+    /// Under a rate cap the extra bytes would displace fresh state (ADR-17466).
+    fn control_cadence_window_ms(&self) -> u64 {
+        if self.rate_cap.is_some() {
+            return REDUNDANT_COPY_WINDOW_MS;
+        }
+        let cadence = self
+            .ordinary_interval_ms
+            .saturating_add(4)
+            .min(MAX_FRESH_COPY_WINDOW_MS);
+        REDUNDANT_COPY_WINDOW_MS.max(cadence)
     }
 
     /// A repair made after a loss verdict still owes its redundant copy, and no packet of an
@@ -2474,6 +2736,10 @@ impl Connection {
     }
 
     fn push_fragment(&mut self, stream: usize, bytes: Vec<u8>, first: bool, more: bool) {
+        self.push_fragment_cut(stream, bytes, first, more, false);
+    }
+
+    fn push_fragment_cut(&mut self, stream: usize, bytes: Vec<u8>, first: bool, more: bool, small_cut: bool) {
         let st = &mut self.send_streams[stream];
         st.queued_end += bytes.len() as u64;
         let (id, end_offset) = (st.next_id, st.queued_end);
@@ -2498,7 +2764,7 @@ impl Connection {
             first_sent_ms: None,
             copied: false,
             losses: 0,
-            small_cut: false,
+            small_cut,
         });
     }
 
@@ -2649,7 +2915,7 @@ impl Connection {
 
     /// The round trip the path is known to take: the larger of the smoothed and the latest
     /// sample (RFC 9002 § 6.1.2), `None` before the first sample.
-    fn round_trip_ms(&self) -> Option<f64> {
+    pub(crate) fn round_trip_ms(&self) -> Option<f64> {
         self.srtt.map(|srtt| srtt.max(self.latest_rtt))
     }
 
@@ -2762,6 +3028,12 @@ impl Connection {
             .is_some_and(|_| self.repair_packets_per_poll() < MAX_RESEND_PACKETS_PER_POLL)
     }
 
+    /// True when the per-size loss observer shows size-blind loss and burst-tail loss is not
+    /// active, allowing a spread poll to send a second half-size repair packet (ADR-15593).
+    fn allows_second_half_repair(&self) -> bool {
+        self.size_loss.size_blind() && !self.spread.active()
+    }
+
     /// [`Self::repair_packets_per_poll`] for a round trip of `rtt` milliseconds.
     fn repair_packets_at(&self, rtt: f64) -> usize {
         let tick = self.unreliable_lifetime_ms.max(1);
@@ -2871,11 +3143,12 @@ impl Connection {
 
     /// A packet did not leave (spec 120 § 4.3): nothing of it is committed and its packet number
     /// is not spent. Too large shrinks the packet size; a socket drop is counted, and the poll
-    /// ends because the socket is full.
+    /// ends because the socket is full. A packet the flush budget put off ends the poll too.
     fn refused(&mut self, refused: crate::socket::TxRefused, header_bytes: usize) {
         match refused {
             crate::socket::TxRefused::TooLarge(max) => self.limit_packet_bytes(max, header_bytes),
             crate::socket::TxRefused::SocketDrop => self.stats.socket_drops += 1,
+            crate::socket::TxRefused::Deferred => {}
         }
     }
 
@@ -3048,11 +3321,11 @@ impl Connection {
         self.config.max_packet_bytes = max;
         self.pmtu.set_base(max);
         let fragment_bytes = self.fragment_bytes(header_bytes);
-        if !self
-            .reliable_out
-            .iter()
-            .any(|f| f.last_sent_ms.is_none() && f.bytes.len() > fragment_bytes)
-        {
+        let small_bytes = self.small_fragment_bytes(header_bytes);
+        let small_allowed = small_bytes > REDUNDANT_COPY_MAX_BYTES;
+        if !self.reliable_out.iter().any(|f| {
+            f.last_sent_ms.is_none() && (f.bytes.len() > fragment_bytes || (f.small_cut && !small_allowed))
+        }) {
             return;
         }
         // A stream sends in id order, so its never-sent fragments are its newest ids: each stream
@@ -3066,23 +3339,84 @@ impl Connection {
             st.next_id = f.id;
             st.queued_end = f.end_offset - f.bytes.len() as u64;
         }
-        for fragment in unsent {
+        let mut iter = unsent.into_iter().peekable();
+        while let Some(fragment) = iter.next() {
             let s = usize::from(fragment.stream);
-            if fragment.bytes.len() <= fragment_bytes {
-                self.push_fragment(s, fragment.bytes, fragment.first, fragment.more);
-            } else {
-                let count = fragment.bytes.len().div_ceil(fragment_bytes);
-                for (index, chunk) in fragment.bytes.chunks(fragment_bytes).enumerate() {
-                    self.push_fragment(
+            if !fragment.small_cut {
+                if fragment.bytes.len() <= fragment_bytes {
+                    self.push_fragment_cut(s, fragment.bytes, fragment.first, fragment.more, false);
+                } else {
+                    self.push_recut_run(
                         s,
-                        chunk.to_vec(),
-                        fragment.first && index == 0,
-                        index + 1 < count || fragment.more,
+                        fragment.bytes,
+                        fragment.first,
+                        fragment.more,
+                        fragment_bytes,
+                        false,
                     );
                 }
+                continue;
+            }
+            if small_allowed && fragment.bytes.len() <= small_bytes {
+                self.push_fragment_cut(s, fragment.bytes, fragment.first, fragment.more, true);
+                continue;
+            }
+            // Coalesce contiguous never-sent half fragments belonging to the same message so
+            // shrinking the MTU re-cuts cleanly without per-fragment copy slivers (ADR-15593).
+            let run_first = fragment.first;
+            let mut run_more = fragment.more;
+            let mut run_bytes = fragment.bytes;
+            while run_more
+                && iter
+                    .peek()
+                    .is_some_and(|next| usize::from(next.stream) == s && next.small_cut && !next.first)
+            {
+                if let Some(next) = iter.next() {
+                    run_bytes.extend_from_slice(&next.bytes);
+                    run_more = next.more;
+                }
+            }
+            let min_safe = REDUNDANT_COPY_MAX_BYTES + 1;
+            let small_count = run_bytes.len().div_ceil(small_bytes).max(1);
+            let keep_small = small_allowed && run_bytes.len() >= small_count.saturating_mul(min_safe);
+            if keep_small {
+                self.push_recut_run(s, run_bytes, run_first, run_more, small_bytes, true);
+            } else if run_bytes.len() <= fragment_bytes {
+                self.push_fragment_cut(s, run_bytes, run_first, run_more, false);
+            } else {
+                self.push_recut_run(s, run_bytes, run_first, run_more, fragment_bytes, false);
             }
         }
         self.recompute_floors();
+    }
+
+    fn push_recut_run(
+        &mut self,
+        stream: usize,
+        mut bytes: Vec<u8>,
+        first: bool,
+        more: bool,
+        max_frag: usize,
+        small_cut: bool,
+    ) {
+        if bytes.len() <= max_frag {
+            self.push_fragment_cut(stream, bytes, first, more, small_cut);
+            return;
+        }
+        let (head_len, tail_lens) = Self::fragment_cut_sizes(bytes.len(), max_frag, false);
+        let mut remaining = &bytes[head_len..];
+        let mut tails = Vec::with_capacity(tail_lens.len());
+        for take in tail_lens {
+            let (piece, rest) = remaining.split_at(take);
+            remaining = rest;
+            tails.push(piece.to_vec());
+        }
+        bytes.truncate(head_len);
+        let last = tails.len();
+        self.push_fragment_cut(stream, bytes, first, true, small_cut);
+        for (i, tail) in tails.into_iter().enumerate() {
+            self.push_fragment_cut(stream, tail, false, i + 1 < last || more, small_cut);
+        }
     }
 
     /// Counts a poll that could send nothing because the transport cannot carry this protocol.
@@ -3307,6 +3641,7 @@ impl Connection {
         } else {
             REDUNDANT_COPY_WINDOW_MS
         };
+        let control_copy_window = fresh_copy_window.max(self.control_cadence_window_ms());
         self.recent_repairs
             .retain(|(_, at, _)| now_ms.saturating_sub(*at) <= repair_window);
         self.update_recovery(now_ms);
@@ -3345,6 +3680,17 @@ impl Connection {
             let floor = f64::from(self.config.rate.floor_bytes_per_second);
             let depth = self.essential_pacer.depth(floor, tick, 1, packet);
             self.essential_pacer.refill(now_ms, floor, depth);
+        }
+        // The application's send limit (ADR-16453) has a bucket of its own, refilled whether or
+        // not the controller is on. New data and repairs need a whole packet of it; essential
+        // records need it out of debt. The time a held packet waited counts from the poll that
+        // held it.
+        let app_packet = self.packet_bytes().saturating_sub(header.len());
+        if let Some(held_at) = self.app_held_ms.take() {
+            self.stats.pacing_delay_ms += now_ms.saturating_sub(held_at);
+        }
+        if let Some(app) = self.app_pacing.as_mut() {
+            app.refill(now_ms, app_packet);
         }
         // Credit covers a short gap between game ticks; a path's idle time cannot
         // accumulate enough credit to release a whole queued message at once.
@@ -3507,6 +3853,9 @@ impl Connection {
         // previous tick carried state waits one poll, which is then the quiet one.
         let (mut quiet, mut hold_repairs) = (false, false);
         let mut window_closed = false;
+        // When a spread poll on a size-blind path leads with a lost half fragment, allow one
+        // second half-size repair packet ahead of the tick's records (ADR-15593).
+        let mut second_half_repair = false;
         // The foreground message that started in this poll and is not finished: its stream, the
         // id of its next fragment and the packets it may still take (ADR-8859).
         let mut message_burst: Option<(u8, u16, usize)> = None;
@@ -3533,7 +3882,10 @@ impl Connection {
             let waiting = waiting_for_join && !live_state;
             let wire_clear = (sampling && self.delivery_probe.refreshing())
                 || self.delivery_probe.next_send_ms(now_ms, burst_ms) <= now_ms;
-            let buckets_ready = !rate_on || (self.pacer.ready() && self.budget.ready());
+            // The application's limit holds a whole packet (or none is set).
+            let app_open = self.app_pacing.as_ref().is_none_or(|p| p.covers(app_packet));
+            let app_ready = self.app_pacing.as_ref().is_none_or(AppPacer::ready);
+            let buckets_ready = (!rate_on || (self.pacer.ready() && self.budget.ready())) && app_open;
             let paced = !waiting && wire_clear && buckets_ready;
             // Application acknowledgments have a one-tick lifetime. On a bulk replication
             // join, reserve the startup window for the sample, then allow a paced live update
@@ -3547,7 +3899,12 @@ impl Connection {
                         self.config.keepalive_ms.max(tick),
                         self.recv.largest().is_some(),
                     ));
-            let essential_ok = paced || self.essential_pacer.ready();
+            // The join window does not hold the essential class (ADR-16146): it lives one tick, so a
+            // window that waits several ticks for acknowledgments expired each held input bundle
+            // unsent, and the next carries only the newest few inputs. The wire deadline and both
+            // buckets still pace it; the essential floor lets it out when they do not.
+            // Essential records stay bounded by the application's send limit (ADR-16453).
+            let essential_ok = ((wire_clear && buckets_ready) || self.essential_pacer.ready()) && app_ready;
             // A message's burst is the message's (ADR-8859): the pacer let a foreground reliable
             // message start in this poll, the buckets are spent, and the sender has left allowance
             // unused. The rest of that message leaves now, up to `PACING_BURST_PACKETS` packets
@@ -3557,7 +3914,11 @@ impl Connection {
             // 4 KiB command trickled out at 1.25x the target.
             let finishing = message_burst
                 .filter(|_| {
-                    !waiting && !paced && self.message_credit > 0.0 && self.delivery_probe.rate().is_none()
+                    !waiting
+                        && !paced
+                        && app_open
+                        && self.message_credit > 0.0
+                        && self.delivery_probe.rate().is_none()
                 })
                 .map(|(stream, id, _)| (stream, id));
             // The fragment the burst takes next (they leave in id order).
@@ -3595,8 +3956,10 @@ impl Connection {
             };
             // A short tail or an overdue order can ride a packet already carrying fresh input.
             // Its bytes are charged to the wire deadline just like a full datagram.
-            let tail_room =
-                self.delivery_probe.rate().is_some() && self.rate_cap.is_none() && body.len() > credit_len;
+            let tail_room = self.delivery_probe.rate().is_some()
+                && self.rate_cap.is_none()
+                && app_open
+                && body.len() > credit_len;
             let closing_order_due = tail_room
                 && !self.shared_uplink
                 && self.delivery_probe.closing_order_due(
@@ -3670,10 +4033,50 @@ impl Connection {
                 && lead_paid
                 && self.config.max_packets_per_poll >= 2
                 && reliable_packets_left > 0;
-            if leads
-                && !body.is_empty()
+            // On a proven size-blind, burst-tail-free path, a spread poll that leads with a lost
+            // half fragment may send a second half-size repair packet ahead of the tick's records
+            // (ADR-15593).
+            if packet_count == 0
+                && leads
+                && repair_budget == 1
+                && lead_small
+                && let Some((size1, Due::Lost)) = lead
+                && self.allows_second_half_repair()
+                && self.repair_ms.is_empty()
+                && self.config.max_packets_per_poll >= 3
+                && reliable_packets_left >= 2
+                && let Some(&(idx2, Due::Lost)) = candidates.get(1)
+                && self.reliable_out[idx2].small_cut
+            {
+                let size2 = self.reliable_out[idx2].wire_bytes();
+                let pair = (header.len() + PACKET_HEADER_BYTES + size1)
+                    + (header.len() + PACKET_HEADER_BYTES + size2);
+                if !rate_on || (self.pacer.covers(pair + 1) && self.budget.covers(pair + 1)) {
+                    second_half_repair = true;
+                    resend_packets_left = resend_packets_left.max(2);
+                }
+            }
+            let second_half_leads = if packet_count == 1 && second_half_repair {
+                second_half_repair = false;
+                let next_lead = self.lead_repair(candidates, paced, false, resend_packets_left > 0);
+                let next_small = next_lead.is_some_and(|(_, due)| due == Due::Lost)
+                    && candidates
+                        .first()
+                        .is_some_and(|&(idx, _)| self.reliable_out[idx].small_cut);
+                let next_paid = !rate_on
+                    || next_lead.is_some_and(|(size, _)| {
+                        let packet = header.len() + PACKET_HEADER_BYTES + size;
+                        self.pacer.covers(packet + 1) && self.budget.covers(packet + 1)
+                    });
+                next_small && next_paid && reliable_packets_left > 0
+            } else {
+                false
+            };
+            if ((leads
                 && ((lead_small && body.len() + full_record > budget)
-                    || Self::repair_leads(lead, body.len(), budget))
+                    || Self::repair_leads(lead, body.len(), budget)))
+                || second_half_leads)
+                && !body.is_empty()
             {
                 body = WireWriter::with_capacity(budget);
                 records = 0;
@@ -3687,7 +4090,8 @@ impl Connection {
             // one, and a repair lost there waits a whole round trip for its next turn. The half
             // fragment that leads such a poll leaves alone: its pair, the tick's records and new
             // data ride the packets behind it.
-            let small_repair = leads && repair_budget == 1 && lead.is_some_and(|(_, due)| due == Due::Lost);
+            let small_repair = (leads && repair_budget == 1 && lead.is_some_and(|(_, due)| due == Due::Lost))
+                || second_half_leads;
             let small_room = budget / SMALL_FRAGMENT_DIVISOR;
             let mut small_planned = false;
             // The length of the body up to the end of its run of half fragments.
@@ -3705,6 +4109,7 @@ impl Connection {
                     // first, stopping at the first one past the window: first transmissions go out in
                     // id order).
                     if !small_planned
+                        && app_ready
                         && (!plan.is_empty()
                             || essential_taken > 0
                             || (paced && !spread_wait && !self.unreliable_out.is_empty())
@@ -3740,14 +4145,22 @@ impl Connection {
                             let Some(first) = frag.first_sent_ms else {
                                 continue;
                             };
-                            if now_ms.saturating_sub(first) > fresh_copy_window
+                            let age = now_ms.saturating_sub(first);
+                            if age > control_copy_window
                                 || copies.len() >= MAX_COPIES_PER_PACKET
                                 || records >= MAX_RECORDS_PER_PACKET
                             {
                                 break;
                             }
+                            let control = frag.first && !frag.more && frag.stream == StreamId::REPLICATION.0;
+                            let window = if control {
+                                control_copy_window
+                            } else {
+                                fresh_copy_window
+                            };
                             // Not in the same poll: back-to-back datagrams are lost together.
-                            if first == now_ms
+                            if age > window
+                                || first == now_ms
                                 || frag.copied
                                 || !frag.in_flight
                                 || frag.acked
@@ -4013,7 +4426,11 @@ impl Connection {
                     frame_older = !self.frame_is_current();
                     // Receive timestamps are relative to the newest arrival: a frame whose largest
                     // is an older number leaves them for the next current frame (ADR-8423).
-                    carried_timestamps = self.peer_wants_timestamps && !frame_older;
+                    // `min_encoded_len` does not count the section's own count byte: without room
+                    // for it the frame goes without timestamps, or the packet would pass
+                    // `packet_bytes` by that byte.
+                    carried_timestamps =
+                        self.peer_wants_timestamps && !frame_older && ack.min_encoded_len() < room;
                     let (_, named) = ack.encode_counted(&mut frame, carried_timestamps, room);
                     named_from = named
                         .checked_sub(1)
@@ -4057,8 +4474,7 @@ impl Connection {
                 // Leave MTU margin for outer transport protection. The first packet is
                 // the timing marker, so its length does not enter the dispersion sample.
                 let mtu = self.packet_bytes().min(self.config.max_packet_bytes);
-                let target = mtu - mtu.div_ceil(4);
-                out.pad_to(target, RECORD_PADDING);
+                out.pad_to(self.delivery_probe.pad_target(mtu), RECORD_PADDING);
             }
             let body_len = out.len() - header.len();
             if let Err(refused) = transmit(out.finish()) {
@@ -4104,6 +4520,12 @@ impl Connection {
                 (left > 0 && continues).then_some((stream, next, left))
             });
             if ordinary_taken > 0 {
+                if let Some(prev) = self.ordinary_sent_ms {
+                    let gap = now_ms.saturating_sub(prev);
+                    if gap > 0 && gap <= MAX_FRESH_COPY_WINDOW_MS {
+                        self.ordinary_interval_ms = gap;
+                    }
+                }
                 self.ordinary_sent_ms = Some(now_ms);
             }
             if rate_on {
@@ -4224,6 +4646,15 @@ impl Connection {
             self.note_frame_sent(seq, span, frame.len());
             if let Some(sent) = self.sent.back_mut() {
                 sent.credits = packet_credits;
+                if ack_eliciting && !ping {
+                    sent.size_class = if body.len() > small_room {
+                        crate::spread::PacketSizeClass::Large
+                    } else if body.len() > REDUNDANT_COPY_MAX_BYTES {
+                        crate::spread::PacketSizeClass::Small
+                    } else {
+                        crate::spread::PacketSizeClass::Ignore
+                    };
+                }
             }
             if ordinary_taken > 0 {
                 use crate::spread::BurstPlace;
@@ -4261,10 +4692,26 @@ impl Connection {
         }
         self.body_scratch = body.finish();
         self.stats.stream_blocked += u64::from(flow_blocked);
+        if flow_blocked {
+            if let Some(since) = self.credit_blocked_since_ms {
+                self.stats.credit_limited_ms = self
+                    .stats
+                    .credit_limited_ms
+                    .saturating_add(now_ms.saturating_sub(since));
+            }
+            self.credit_blocked_since_ms = Some(now_ms);
+        } else {
+            self.credit_blocked_since_ms = None;
+        }
         self.stats.background_held += u64::from(background_held);
         if held {
             self.stats.paced_holds += 1;
             self.round.held += 1;
+        }
+        // A limit the application chose is not the path's: it holds data without marking the
+        // round as one the path limited (`held`), so the controller does not read it as a queue.
+        if self.app_pacing.as_ref().is_some_and(|p| !p.covers(app_packet)) && self.data_waiting() {
+            self.app_held_ms = Some(now_ms);
         }
         self.send_mtu_probe(now_ms, header, rto, &mut transmit);
     }
@@ -4287,6 +4734,14 @@ impl Connection {
         };
         let pn_len = crate::ack::packet_number_len(self.local_seq, self.largest_acked);
         if request.size < header.len() + 2 + pn_len {
+            return;
+        }
+        // The application's send limit (ADR-16453) holds the padded probe whole; it stays due.
+        if self
+            .app_pacing
+            .as_ref()
+            .is_some_and(|p| !p.covers(request.size.saturating_sub(header.len())))
+        {
             return;
         }
         let mut out = WireWriter::with_capacity(request.size);
@@ -4425,6 +4880,7 @@ impl Connection {
             ack_named: None,
             bytes: body_len,
             place: crate::spread::BurstPlace::None,
+            size_class: crate::spread::PacketSizeClass::Ignore,
         });
         if ack_eliciting {
             self.wire_share.sent(now_ms, body_len, self.header_len);
@@ -4705,6 +5161,15 @@ impl Connection {
                 } => self.accept_reliable(usize::from(stream), id, first, more, bytes)?,
                 Record::Credit { stream, max } => {
                     if let Some(st) = self.send_streams.get_mut(usize::from(stream)) {
+                        if max > st.max_data
+                            && let Some(since) = self.credit_blocked_since_ms
+                        {
+                            self.stats.credit_limited_ms = self
+                                .stats
+                                .credit_limited_ms
+                                .saturating_add(now_ms.saturating_sub(since));
+                            self.credit_blocked_since_ms = Some(now_ms);
+                        }
                         st.max_data = st.max_data.max(max);
                     }
                 }
@@ -4717,57 +5182,82 @@ impl Connection {
 
     /// Net change of `buffered_bytes` if `records` were accepted: what they would store ahead of
     /// a gap, less what they would let drain, summed over the streams; and the first stream whose
-    /// own stored bytes would pass its window, as (bytes, window). Allocation-free past one small
-    /// sort.
+    /// own stored bytes would pass its window, as (bytes, window).
+    ///
+    /// The records are played through in packet order, as [`Self::accept_reliable`] takes them: a
+    /// record that fills a gap moves the stream's window for the records after it. Records that
+    /// arrive in order allocate nothing here past one entry per stream.
     fn stored_growth(&self, records: &[Record<'_>]) -> (usize, Option<(usize, usize)>) {
-        let mut fresh: Vec<(u8, usize, usize)> = records
-            .iter()
-            .filter_map(|record| match record {
-                Record::Reliable {
-                    stream, id, bytes, ..
-                } => {
-                    let st = self.recv_streams.get(usize::from(*stream))?;
-                    let ahead = usize::from(id.wrapping_sub(st.next_expected));
-                    (ahead < RELIABLE_WINDOW && !st.stored.contains_key(id)).then_some((
-                        *stream,
-                        ahead,
-                        bytes.len(),
-                    ))
-                }
-                Record::Unreliable(_) | Record::Ping | Record::Credit { .. } => None,
-            })
-            .collect();
-        if fresh.is_empty() {
-            return (0, None);
+        struct Played {
+            stream: u8,
+            next_expected: u16,
+            stored: usize,
+            freed: usize,
         }
-        // The first copy of an id in a packet is the one stored (`or_insert_with`).
-        fresh.sort_by_key(|&(stream, ahead, _)| (stream, ahead));
-        fresh.dedup_by_key(|&mut (stream, ahead, _)| (stream, ahead));
-        let mut total = 0usize;
-        let mut over = None;
-        for group in fresh.chunk_by(|a, b| a.0 == b.0) {
-            let s = usize::from(group[0].0);
-            let st = &self.recv_streams[s];
-            // How far the in-order drain would run: through every offset present in the packet or
-            // already stored.
-            let mut drain = 0usize;
-            let mut freed = 0usize;
-            let mut next = group.iter().peekable();
-            while drain < RELIABLE_WINDOW {
-                if next.peek().is_some_and(|&&(_, ahead, _)| ahead == drain) {
-                    next.next();
-                } else if let Some(frag) = st.stored.get(&st.next_expected.wrapping_add(drain as u16)) {
-                    freed += frag.bytes.len();
+        let mut streams: Vec<Played> = Vec::new();
+        // The packet's own fragments waiting behind a gap: `(stream, id, bytes)`, sorted.
+        let mut held: Vec<(u8, u16, usize)> = Vec::new();
+        for record in records {
+            let Record::Reliable {
+                stream, id, bytes, ..
+            } = record
+            else {
+                continue;
+            };
+            let Some(st) = self.recv_streams.get(usize::from(*stream)) else {
+                continue;
+            };
+            let at = match streams.iter().position(|p| p.stream == *stream) {
+                Some(at) => at,
+                None => {
+                    streams.push(Played {
+                        stream: *stream,
+                        next_expected: st.next_expected,
+                        stored: 0,
+                        freed: 0,
+                    });
+                    streams.len() - 1
+                }
+            };
+            let played = &mut streams[at];
+            let ahead = usize::from(id.wrapping_sub(played.next_expected));
+            if ahead >= RELIABLE_WINDOW || st.stored.contains_key(id) {
+                continue;
+            }
+            // The first copy of an id is the one stored.
+            let Err(place) = held.binary_search_by_key(&(*stream, *id), |&(s, i, _)| (s, i)) else {
+                continue;
+            };
+            if ahead > 0 {
+                held.insert(place, (*stream, *id, bytes.len()));
+                played.stored += bytes.len();
+                continue;
+            }
+            // In order: it drains at once, with every fragment that now follows it.
+            played.next_expected = played.next_expected.wrapping_add(1);
+            loop {
+                let next = played.next_expected;
+                if let Ok(i) = held.binary_search_by_key(&(*stream, next), |&(s, i, _)| (s, i)) {
+                    played.stored -= held.remove(i).2;
+                } else if let Some(frag) = st.stored.get(&next) {
+                    played.freed += frag.bytes.len();
                 } else {
                     break;
                 }
-                drain += 1;
+                played.next_expected = next.wrapping_add(1);
             }
-            let stored: usize = next.map(|&(_, _, len)| len).sum();
-            let growth = stored.saturating_sub(freed);
+        }
+        streams.sort_unstable_by_key(|p| p.stream);
+        let mut total = 0usize;
+        let mut over = None;
+        for played in &streams {
+            let s = usize::from(played.stream);
+            let growth = played.stored.saturating_sub(played.freed);
             let window = self.stream_table[s].window_bytes;
-            if over.is_none() && st.buffered + growth > window {
-                over = Some((st.buffered + growth, window));
+            let buffered = self.recv_streams[s].buffered + growth;
+            // Only a record that adds bytes can break the window.
+            if growth > 0 && over.is_none() && buffered > window {
+                over = Some((buffered, window));
             }
             total += growth;
         }
@@ -5129,6 +5619,7 @@ impl Connection {
         // under the minimum round trip (§ 5.3).
         if let Some((latest, sent_ms)) = sample {
             let delay = (frame.delay_us as f64 / 1_000.0).min(MAX_ACK_DELAY_MS as f64);
+            self.round.max_ack_delay_ms = self.round.max_ack_delay_ms.max(delay);
             self.note_min_rtt(latest, now_ms);
             let min = self.min_rtt.front().map_or(latest, |(_, m)| *m);
             let adjusted = if latest - delay >= min {
@@ -5173,10 +5664,43 @@ impl Connection {
         }
         // Any acknowledgment of a new packet resets the probe backoff (RFC 9002 § 6.2.1).
         self.pto_count = 0;
+        let oldest_unanswered = self.unanswered_since_ms;
         self.first_ack_ms.get_or_insert(now_ms);
         self.unanswered_since_ms = None;
         self.ack_epoch = self.ack_epoch.wrapping_add(1);
+        let ack_gap = if self.had_in_flight_at_last_ack
+            && let Some(prev) = self.last_ack_ms
+        {
+            Some(now_ms.saturating_sub(prev))
+        } else if let Some(since) = oldest_unanswered {
+            let wait = now_ms.saturating_sub(since);
+            let srtt = self.srtt.unwrap_or(0.0).ceil() as u64;
+            // Capture delayed ACKs even across idle send gaps when a peer holds ACKs well past RTT.
+            (wait > srtt.saturating_add(30)).then_some(wait)
+        } else {
+            None
+        };
+        if let Some(gap) = ack_gap
+            && gap > 0
+        {
+            self.ack_interval_ewma_ms = Some(match self.ack_interval_ewma_ms {
+                None => gap as f64,
+                Some(ewma) => 0.875 * ewma + 0.125 * (gap as f64),
+            });
+            if self.ack_interval_window.len() >= 256 {
+                self.ack_interval_window.pop_front();
+            }
+            self.ack_interval_window.push_back((now_ms, gap));
+        }
+        while self
+            .ack_interval_window
+            .front()
+            .is_some_and(|(at, _)| now_ms.saturating_sub(*at) > crate::quality::QUALITY_WINDOW_MS)
+        {
+            self.ack_interval_window.pop_front();
+        }
         self.last_ack_ms = Some(now_ms);
+        self.had_in_flight_at_last_ack = self.sent.iter().any(|p| p.ack_eliciting && !p.acked);
         self.retire_fragments();
         self.note_delivery(&outcome);
         let rto = self.resend_timeout_ms();
@@ -5243,6 +5767,7 @@ impl Connection {
             &sample,
             r.acked_bytes - r.initial_acked_bytes,
             self.shared_uplink,
+            r.max_ack_delay_ms,
         );
         self.shortfall
             .on_round(now_ms, interval, length, r.eliciting_sent, r.eliciting_acked);
@@ -5396,21 +5921,77 @@ impl Connection {
         self.rate.set_max_bytes_per_second(bytes_per_second);
     }
 
-    /// When the pacer lets the next packet that is waiting leave (spec 120 § 4.2 item 7): `None`
-    /// when nothing waits for it or the controller is off; the endpoint polls again then.
+    /// Sets the application's send limit on this link ([`PeerPacing`], ADR-16453); `None` clears
+    /// it, and the next poll sends under the ordinary policy again. A new limit starts with a full
+    /// bucket; replacing a limit keeps the tokens the bucket holds (up to the new depth), so
+    /// setting the same limit again never lets an extra burst out. The limit works with the rate
+    /// controller off; with it on, the tighter of the two holds the link. The queue, window and
+    /// flow-control limits stay as they are.
+    pub fn set_peer_pacing(&mut self, pacing: Option<PeerPacing>) {
+        let packet = self.app_packet_bytes();
+        self.app_pacing = match (pacing, self.app_pacing.take()) {
+            (None, _) => {
+                self.app_held_ms = None;
+                None
+            }
+            (Some(limit), Some(mut pacer)) => {
+                pacer.limit = limit;
+                pacer.tokens = pacer.tokens.min(pacer.depth(packet));
+                Some(pacer)
+            }
+            (Some(limit), None) => Some(AppPacer::new(limit, packet)),
+        };
+    }
+
+    /// The application's send limit set by [`Self::set_peer_pacing`], if any.
+    #[must_use]
+    pub fn peer_pacing(&self) -> Option<PeerPacing> {
+        self.app_pacing.as_ref().map(|p| p.limit)
+    }
+
+    /// The largest packet body this side sends now: what the application's limit must hold
+    /// before a packet of new data or a repair leaves.
+    fn app_packet_bytes(&self) -> usize {
+        self.packet_bytes().saturating_sub(self.header_len)
+    }
+
+    /// Whether new data, a repair, or an essential record waits to be sent.
+    fn data_waiting(&self) -> bool {
+        !self.unreliable_out.is_empty()
+            || !self.essential_out.is_empty()
+            || self
+                .reliable_out
+                .iter()
+                .any(|f| f.last_sent_ms.is_none() || f.lost)
+    }
+
+    /// When the pacer lets the next packet that is waiting leave (spec 120 § 4.2 item 7), and the
+    /// application's send limit ([`Self::set_peer_pacing`]) too when one is set: `None` when
+    /// nothing waits, or neither the controller nor such a limit is on; the endpoint polls again
+    /// then.
     pub fn next_send_at_ms(&self, now_ms: u64) -> Option<u64> {
-        let rate = f64::from(self.pacing_rate_bytes_per_second()?);
         let waiting = !self.unreliable_out.is_empty()
             || self
                 .reliable_out
                 .iter()
                 .any(|f| f.last_sent_ms.is_none() || f.lost);
-        waiting.then(|| {
+        if !waiting {
+            return None;
+        }
+        let controller = self.pacing_rate_bytes_per_second().map(|rate| {
+            let rate = f64::from(rate);
             self.pacer
                 .next_send_at_ms(now_ms, rate)
                 .max(self.budget.next_send_at_ms(now_ms, rate))
                 .max(self.delivery_probe.next_send_ms(now_ms, self.wire_burst_ms()))
-        })
+        });
+        // The application's limit (ADR-16453) lets the next packet out once it holds a whole one.
+        let app = self
+            .app_pacing
+            .as_ref()
+            .map(|p| p.covers_at_ms(now_ms, self.app_packet_bytes()));
+        // `None` orders below every time: the later of the limits in force.
+        controller.max(app)
     }
 
     /// When the ordinary unreliable data this side holds back may leave (ADR-12283,
@@ -5487,10 +6068,14 @@ impl Connection {
         let named = packet.ack_named.take();
         let bytes = packet.bytes;
         let place = packet.place;
+        let size_class = packet.size_class;
         let credits = std::mem::take(&mut packet.credits);
         outcome.newly_acked += 1;
         if !late {
             self.spread.note(place, false);
+            if !mtu_probe && !path_probe {
+                self.size_loss.note(size_class, false);
+            }
         }
         for id in essential {
             if self.acked_essential.len() >= MAX_ACKED_ESSENTIAL {
@@ -5812,8 +6397,17 @@ impl Connection {
             }
             packet.lost = true;
             packet.loss_sample = sample;
-            let (seq, sent_ms, place) = (packet.seq, packet.sent_ms, packet.place);
+            let (seq, sent_ms, place, size_class, path_probe) = (
+                packet.seq,
+                packet.sent_ms,
+                packet.place,
+                packet.size_class,
+                packet.path_probe,
+            );
             self.spread.note(place, true);
+            if !path_probe {
+                self.size_loss.note(size_class, true);
+            }
             // Lost credit is sent again (RFC 9000 § 13.3) unless newer credit already left.
             for (stream, max) in &packet.credits {
                 if let Some(st) = self.recv_streams.get_mut(usize::from(*stream))
@@ -5969,6 +6563,7 @@ impl Connection {
         stats.rate_min_target_yielded = self.rate.min_target_yielded();
         stats.uplink_overfilled = self.shortfall.overfilled().is_some();
         stats.ack_ride_ms = self.ack_ride_ms;
+        stats.pacing = self.peer_pacing();
         stats.reliable_buffered_bytes = self.buffered_bytes;
         // As the latest stall check enforced it: before the first round-trip sample the bound of
         // the oldest unanswered packet's wait is part of the deadline (ADR-8658, ADR-8859).
@@ -5976,6 +6571,13 @@ impl Connection {
         stats.failure = self.failure;
         stats.reliable_assembling_bytes = self.recv_streams.iter().map(|st| st.assembling.len()).sum();
         stats.reassembly_stall_ms = self.recv_streams.iter().map(|st| st.stall_ms).max().unwrap_or(0);
+        stats.ack_interval_ms = self.ack_interval_ewma_ms.unwrap_or(0.0);
+        stats.ack_interval_max_ms = self
+            .ack_interval_window
+            .iter()
+            .map(|(_, gap)| *gap)
+            .max()
+            .unwrap_or(0);
         stats
     }
 
@@ -6249,6 +6851,53 @@ mod tests {
 
     fn drain(c: &mut Connection) -> Vec<(Channel, Vec<u8>)> {
         std::iter::from_fn(|| c.next_message()).collect()
+    }
+
+    /// A fragment outside the window when the packet arrives can be inside it by the time its
+    /// record is applied, because an earlier record of the same packet moved the window. Its bytes
+    /// count against the shared budget like any other stored fragment's.
+    #[test]
+    fn a_fragment_the_same_packet_brings_into_the_window_counts_against_the_budget() {
+        let mut b = Connection::new(blind_link());
+        let mut budget = ReassemblyBudget::new(4096);
+        for k in 0..10u16 {
+            let mut w = WireWriter::new();
+            w.u8(RECORD_RELIABLE | RECORD_MORE);
+            w.u16(k);
+            w.u16(0);
+            w.u8(RECORD_RELIABLE | RECORD_MORE);
+            w.u16(k + RELIABLE_WINDOW as u16);
+            w.u16(1000);
+            w.raw(&[7; 1000]);
+            let packet = forged(u64::from(k), None, &w.finish());
+            // A packet over the budget is refused; what matters is what is held afterwards.
+            let _ = b.receive_within(&packet, u64::from(k), &mut budget);
+            assert!(
+                budget.used() <= budget.limit(),
+                "packet {k}: {} bytes held, limit {}",
+                budget.used(),
+                budget.limit()
+            );
+        }
+    }
+
+    /// An honest packet whose records arrive in any order and drain each other stores nothing, so
+    /// a budget with no room left still takes it.
+    #[test]
+    fn a_packet_that_drains_itself_needs_no_budget() {
+        let mut b = Connection::new(blind_link());
+        let mut budget = ReassemblyBudget::new(0);
+        let mut w = WireWriter::new();
+        for (id, more) in [(1u16, true), (2, false), (0, true)] {
+            w.u8(RECORD_RELIABLE | if more { RECORD_MORE } else { 0 });
+            w.u16(id);
+            w.u16(1);
+            w.raw(&[id as u8]);
+        }
+        b.receive_within(&forged(0, None, &w.finish()), 0, &mut budget)
+            .expect("nothing stays stored");
+        assert_eq!(drain(&mut b), vec![(Channel::GAME_RPC, vec![0, 1, 2])]);
+        assert_eq!(budget.used(), 0);
     }
 
     /// One reliable message whose only packet is lost, then a stream of unreliable sends while
@@ -6997,11 +7646,17 @@ mod tests {
         assert!(
             c.reliable_out
                 .iter()
-                .take(count - 1)
+                .take(count - 2)
                 .all(|f| f.bytes.len() == small && f.more)
         );
-        assert_eq!(c.reliable_out[count - 1].bytes.len(), len - (count - 1) * small);
-        assert!(!c.reliable_out[count - 1].more);
+        // ADR-15593 balances the last two half fragments when the greedy remainder would be
+        // at most `REDUNDANT_COPY_MAX_BYTES`, avoiding a copy-sized tail.
+        let tail_total = len - (count - 2) * small;
+        assert_eq!(c.reliable_out[count - 2].bytes.len(), tail_total.div_ceil(2));
+        assert_eq!(c.reliable_out[count - 1].bytes.len(), tail_total / 2);
+        assert!(c.reliable_out[count - 2].bytes.len() > REDUNDANT_COPY_MAX_BYTES);
+        assert!(c.reliable_out[count - 1].bytes.len() > REDUNDANT_COPY_MAX_BYTES);
+        assert!(c.reliable_out[count - 2].more && !c.reliable_out[count - 1].more);
         assert!(c.reliable_out[0].first && c.reliable_out.iter().skip(1).all(|f| !f.first));
         assert_eq!(
             c.reliable_out[0].bytes.as_ptr(),
@@ -7416,6 +8071,42 @@ mod mtu_edge_tests {
         });
         assert_eq!(sequences, vec![0, 1]);
         assert_eq!(receiver.next_message(), Some((Channel::GAME_RPC, message)));
+    }
+
+    /// The acknowledgment frame takes the room the records leave, its timestamp section included:
+    /// a packet never passes `max_packet_bytes`. One byte more is refused by a socket of exactly
+    /// that size, and the same packet would be built again on every poll.
+    #[test]
+    fn an_acknowledgment_with_timestamps_stays_inside_the_packet_size() {
+        let full = Connection::new(LinkConfig::default()).fragment_bytes(0);
+        for channel in [Channel::GAME_RPC, Channel::Unreliable] {
+            for size in full - 24..=full {
+                let mut sender = Connection::new(LinkConfig::default());
+                let mut receiver = Connection::new(LinkConfig::default());
+                let max = sender.config.max_packet_bytes;
+                // The peer's first packet asks for receive timestamps.
+                sender
+                    .receive(&[FLAG_WANT_TIMESTAMPS, 0, RECORD_PING], 0)
+                    .expect("ping");
+                assert!(sender.peer_wants_timestamps);
+                let message = vec![0x42; size];
+                sender.send(channel, message.clone(), 0).expect("queue");
+                for now in 1..40 {
+                    sender.poll_transmit(now, &[], |packet| {
+                        if packet.len() > max {
+                            return Err(crate::socket::TxRefused::TooLarge(max));
+                        }
+                        receiver.receive(&packet, now).expect("receive");
+                        Ok(())
+                    });
+                }
+                assert!(
+                    sender.stats().packets_sent > 0,
+                    "{channel:?} {size}: every packet was refused"
+                );
+                assert_eq!(receiver.next_message(), Some((channel, message)), "{size}");
+            }
+        }
     }
 
     #[test]
@@ -8583,6 +9274,96 @@ mod v2_tests {
         let carried = read.expect("overfilled behind the cap");
         assert!(carried > 2_000.0 && carried < 4_400.0, "{carried}");
         assert!(a.stats().uplink_overfilled);
+    }
+
+    /// ADR-16165: the periodic refresh of a measured access rate fits a thin uplink. A 64 kbit/s
+    /// drop-tail uplink with a 2,000-byte queue carries an input every two 60 Hz ticks. The
+    /// refresh train a minute after the first sample neither overflows the queue nor holds an
+    /// input behind it for more than a few ticks, and the path keeps a measured rate.
+    #[test]
+    fn a_rate_refresh_train_fits_a_thin_uplink_queue() {
+        let (dropped, worst_wait, worst_at, measured) = refresh_on_a_thin_uplink();
+        assert!(
+            dropped.is_empty() && worst_wait <= 120.0,
+            "dropped at the uplink queue at {dropped:?} ms; longest wait {worst_wait} ms (sent at {worst_at} ms)"
+        );
+        let measured = measured.expect("the path keeps a measured rate");
+        assert!((6_000.0..=10_000.0).contains(&measured), "{measured}");
+    }
+
+    /// Known limit (ADR-16165): at the thin-uplink cadence the oldest command of an input frame
+    /// reaches the server about two ticks (33 ms) before its tick, but a refresh train holds
+    /// the input behind it for about 67 ms (half an MTU at 8 KB/s), so a few commands arrive
+    /// late once a minute. The sampler keeps a rate only from a train spanning at least
+    /// 48 ms, so a train short enough to stay under two ticks needs a different refresh
+    /// measurement.
+    #[test]
+    #[ignore = "known limit: a slow-path rate refresh holds an input for more than two ticks"]
+    fn a_rate_refresh_train_holds_an_input_under_two_ticks() {
+        let (dropped, worst_wait, worst_at, measured) = refresh_on_a_thin_uplink();
+        assert!(
+            dropped.is_empty() && worst_wait <= 1_000.0 / 30.0,
+            "dropped at the uplink queue at {dropped:?} ms; longest wait {worst_wait} ms (sent at {worst_at} ms)"
+        );
+        assert!(measured.is_some(), "the path keeps a measured rate");
+    }
+
+    /// A 64 kbit/s drop-tail uplink with a 2,000-byte queue and 30 ms one-way delay carries a
+    /// 40-byte input every 33 ms for 75 s. Returns the times of queue drops and the longest
+    /// queue wait (with its send time) after the first sample, and the rate the probe ends with.
+    fn refresh_on_a_thin_uplink() -> (Vec<u64>, f64, u64, Option<f64>) {
+        let mut a = Connection::new(LinkConfig::default());
+        let mut b = Connection::new(LinkConfig::default());
+        a.set_tick_rate(60);
+        b.set_tick_rate(60);
+        a.begin_delivery_measurement();
+        let (mut to_b, mut to_a) = (
+            VecDeque::<(u64, Vec<u8>)>::new(),
+            VecDeque::<(u64, Vec<u8>)>::new(),
+        );
+        // Bytes per ms, queue bytes, one-way delay in ms.
+        let (rate, queue_bytes, delay) = (8.0f64, 2_000.0f64, 30u64);
+        // The first train meets an unmeasured path and may overflow the queue; only what
+        // follows its sample is checked.
+        let settled = 5_000u64;
+        let mut link_free_at = 0.0f64;
+        let (mut dropped, mut worst_wait, mut worst_at) = (Vec::new(), 0.0f64, 0u64);
+        for now in 0..75_000u64 {
+            while to_b.front().is_some_and(|(t, _)| *t <= now) {
+                if let Some((_, p)) = to_b.pop_front() {
+                    b.receive(&p, now).expect("packet");
+                }
+            }
+            while to_a.front().is_some_and(|(t, _)| *t <= now) {
+                if let Some((_, p)) = to_a.pop_front() {
+                    a.receive(&p, now).expect("packet");
+                }
+            }
+            if now % 33 == 0 {
+                a.send_essential(vec![1; 40], 0).expect("input queued");
+            }
+            for p in a.poll(now, &[]) {
+                let start = link_free_at.max(now as f64);
+                let wait = start - now as f64;
+                let wire = (p.len() + crate::cc::DATAGRAM_OVERHEAD_BYTES) as f64;
+                if wait * rate + wire > queue_bytes {
+                    if now >= settled {
+                        dropped.push(now);
+                    }
+                    continue;
+                }
+                if now >= settled && wait > worst_wait {
+                    (worst_wait, worst_at) = (wait, now);
+                }
+                link_free_at = start + wire / rate;
+                to_b.push_back((link_free_at.ceil() as u64 + delay, p));
+            }
+            for p in b.poll(now, &[]) {
+                to_a.push_back((now + delay, p));
+            }
+            while b.next_message().is_some() {}
+        }
+        (dropped, worst_wait, worst_at, a.delivery_probe.rate())
     }
 
     /// Item 3: the side that asks gets receive timestamps, relative within one report; the side
@@ -11213,5 +11994,881 @@ mod repair_lead_tests {
             0,
             "a {len}-byte message's short tail was copied inside the redundant-copy window"
         );
+    }
+
+    /// Multi-fragment reliable messages must not end in a copy-sized tail (`1..=REDUNDANT_COPY_MAX_BYTES`)
+    /// when balancing avoids it: the last fragment must stay above `REDUNDANT_COPY_MAX_BYTES`, take
+    /// zero redundant copies inside the copy window, and reassemble intact under deterministic loss.
+    #[test]
+    fn kib_reliable_fragment_repair_multi_fragment_tail_avoids_copy_sliver() {
+        for max_packet_bytes in [576, 1_200, 1_400] {
+            for header_bytes in [0, 32] {
+                let probe = Connection::new(LinkConfig {
+                    max_packet_bytes,
+                    ..LinkConfig::default()
+                });
+                let full = probe.fragment_bytes(header_bytes);
+                let small = probe.small_fragment_bytes(header_bytes);
+                let lengths = [
+                    full + 1,
+                    full + 10,
+                    full + REDUNDANT_COPY_MAX_BYTES,
+                    4 * small + 1,
+                    4 * small + REDUNDANT_COPY_MAX_BYTES,
+                ];
+                for len in lengths {
+                    let mut c = Connection::new(LinkConfig {
+                        max_packet_bytes,
+                        ..LinkConfig::default()
+                    });
+                    assert!(c.cuts_small_fragments());
+                    let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                    c.send(Channel::GAME_RPC, payload.clone(), header_bytes)
+                        .expect("queued");
+                    let sizes: Vec<usize> = c.reliable_out.iter().map(|f| f.bytes.len()).collect();
+                    assert!(
+                        sizes.iter().all(|&n| n > REDUNDANT_COPY_MAX_BYTES),
+                        "packet {max_packet_bytes}, header {header_bytes}, \
+                         len {len}: produced copy-sized fragment <= {REDUNDANT_COPY_MAX_BYTES}: {sizes:?}"
+                    );
+                    let cap = if c.reliable_out.iter().all(|f| f.small_cut) {
+                        small
+                    } else {
+                        full
+                    };
+                    assert!(
+                        sizes.iter().all(|&n| n <= cap),
+                        "packet {max_packet_bytes}, header {header_bytes}, len {len}: \
+                         fragment exceeded cut cap {cap}: {sizes:?}"
+                    );
+                    let header = vec![0u8; header_bytes];
+                    let first_poll = c.poll(0, &header);
+                    assert!(!first_poll.is_empty());
+                    assert_eq!(c.stats().redundant_copies, 0);
+                    c.send(Channel::Unreliable, vec![9; 8], header_bytes)
+                        .expect("follow-up packet");
+                    let _ = c.poll(REDUNDANT_COPY_WINDOW_MS / 2, &header);
+                    assert_eq!(
+                        c.stats().redundant_copies,
+                        0,
+                        "packet {max_packet_bytes}, header {header_bytes}, \
+                         len {len}: copy-sized tail triggered a redundant copy ({sizes:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// KIF-1030: `limit_packet_bytes` preserves `small_cut` on never-sent half fragments when
+    /// rewinding, re-cuts oversized never-sent half fragments cleanly without copy-sized slivers,
+    /// demotes only when the shrunk MTU cannot hold safe half fragments, refuses unusable MTUs
+    /// without mutating queued fragments, and delivers exact message bytes end to end.
+    #[test]
+    fn kib_reliable_fragment_repair_limit_packet_bytes_preserves_half_fragments() {
+        // Case 1: An unrelated oversized fragment on another stream triggers a rewind while
+        // stream GAME_RPC holds never-sent half fragments that still fit the new half size.
+        let mut c = Connection::new(LinkConfig {
+            max_packet_bytes: 1_400,
+            ..LinkConfig::default()
+        });
+        assert!(c.cuts_small_fragments(), "unmeasured path cuts small");
+        let small_1400 = c.small_fragment_bytes(0);
+        let msg_a: Vec<u8> = (0..2 * small_1400).map(|i| (i % 239) as u8).collect();
+        c.send(Channel::GAME_RPC, msg_a.clone(), 0).expect("queued");
+        assert!(c.reliable_out.iter().all(|f| f.small_cut));
+
+        // Force an ordinary full-size fragment on BULK by temporarily marking a short RTT.
+        c.note_min_rtt(20.0, 0);
+        c.srtt = Some(20.0);
+        c.latest_rtt = 20.0;
+        let full_1400 = c.fragment_bytes(0);
+        let msg_bulk: Vec<u8> = (0..full_1400).map(|i| ((i + 17) % 241) as u8).collect();
+        c.send(Channel::Stream(StreamId::BULK), msg_bulk.clone(), 0)
+            .expect("queued bulk");
+        assert!(!c.reliable_out.back().expect("bulk").small_cut);
+
+        // Shrink MTU from 1,400 to 1,200: BULK exceeds 1,186 so `limit_packet_bytes` rewinds
+        // all unsent fragments, and GAME_RPC's 690-byte half fragments exceed 1,200's 590-byte
+        // half size so they must be cleanly re-cut as `small_cut = true` without copy slivers.
+        c.limit_packet_bytes(1_200, 0);
+        let small_1200 = c.small_fragment_bytes(0);
+        let rpc_frags: Vec<_> = c
+            .reliable_out
+            .iter()
+            .filter(|f| f.stream == StreamId::GAME_RPC.0)
+            .collect();
+        assert!(
+            rpc_frags.iter().all(|f| f.small_cut),
+            "never-sent half fragments must remain small_cut after limit_packet_bytes: {:?}",
+            rpc_frags
+                .iter()
+                .map(|f| (f.bytes.len(), f.small_cut))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            rpc_frags
+                .iter()
+                .all(|f| f.bytes.len() <= small_1200 && f.bytes.len() > REDUNDANT_COPY_MAX_BYTES),
+            "re-cut half fragments must fit <= {small_1200} and avoid copy slivers: {:?}",
+            rpc_frags.iter().map(|f| f.bytes.len()).collect::<Vec<_>>()
+        );
+
+        // Case 2: Shrinking MTU from 1,400 -> 600 (where fragment_bytes = 586 < 690 so rewind
+        // must re-cut, while small_600 = 290 > REDUNDANT_COPY_MAX_BYTES) must re-cut to <= 290
+        // and preserve `small_cut = true` without copy-sized slivers.
+        let mut only_halves = Connection::new(LinkConfig {
+            max_packet_bytes: 1_400,
+            ..LinkConfig::default()
+        });
+        let msg_b: Vec<u8> = (0..4 * small_1400).map(|i| ((i + 3) % 251) as u8).collect();
+        only_halves
+            .send(Channel::GAME_RPC, msg_b.clone(), 0)
+            .expect("queued");
+        assert!(only_halves.reliable_out.iter().all(|f| f.small_cut));
+
+        // Refusal/rollback: an unusable MTU (< 256) stalls without altering fragments or cap.
+        let before_snapshot: Vec<(usize, bool)> = only_halves
+            .reliable_out
+            .iter()
+            .map(|f| (f.bytes.len(), f.small_cut))
+            .collect();
+        only_halves.limit_packet_bytes(100, 0);
+        assert!(only_halves.poll(0, &[]).is_empty());
+        assert_eq!(only_halves.stats().transport_stalls, 1);
+        assert_eq!(only_halves.config().max_packet_bytes, 1_400);
+        assert_eq!(
+            only_halves
+                .reliable_out
+                .iter()
+                .map(|f| (f.bytes.len(), f.small_cut))
+                .collect::<Vec<_>>(),
+            before_snapshot
+        );
+
+        // Now shrink to 600 and verify delivery end to end.
+        only_halves.limit_packet_bytes(600, 0);
+        let small_600 = only_halves.small_fragment_bytes(0);
+        assert!(small_600 > REDUNDANT_COPY_MAX_BYTES);
+        assert!(
+            only_halves.reliable_out.iter().all(|f| f.small_cut
+                && f.bytes.len() <= small_600
+                && f.bytes.len() > REDUNDANT_COPY_MAX_BYTES),
+            "shrunk half fragments must stay small_cut and <= {small_600}: {:?}",
+            only_halves
+                .reliable_out
+                .iter()
+                .map(|f| (f.bytes.len(), f.small_cut))
+                .collect::<Vec<_>>()
+        );
+        let mut peer = Connection::new(LinkConfig::default());
+        for step in 0..32u64 {
+            let now = step * 34;
+            for pkt in only_halves.poll(now, &[]) {
+                assert!(pkt.len() <= 600);
+                peer.receive(&pkt, now).expect("receive");
+            }
+            for ack in peer.poll(now, &[]) {
+                only_halves.receive(&ack, now).expect("ack");
+            }
+        }
+        assert_eq!(peer.next_message(), Some((Channel::GAME_RPC, msg_b)));
+        assert!(!only_halves.has_unacked_reliable());
+
+        // Case 3: Shrinking to a tiny MTU (500 bytes, where small <= 256) cleanly demotes
+        // half fragments to ordinary fragments instead of creating copy-sized half fragments.
+        let mut tiny = Connection::new(LinkConfig::default());
+        let msg_c: Vec<u8> = (0..2_000).map(|i| (i % 199) as u8).collect();
+        tiny.send(Channel::GAME_RPC, msg_c.clone(), 0).expect("queued");
+        assert!(tiny.reliable_out.iter().all(|f| f.small_cut));
+        tiny.limit_packet_bytes(500, 0);
+        let full_500 = tiny.fragment_bytes(0);
+        assert!(tiny.small_fragment_bytes(0) <= REDUNDANT_COPY_MAX_BYTES);
+        assert!(
+            tiny.reliable_out
+                .iter()
+                .all(|f| !f.small_cut && f.bytes.len() <= full_500),
+            "tiny MTU must demote small_cut to ordinary fragments"
+        );
+        let mut peer_tiny = Connection::new(LinkConfig::default());
+        for step in 0..32u64 {
+            let now = step * 34;
+            for pkt in tiny.poll(now, &[]) {
+                assert!(pkt.len() <= 500);
+                peer_tiny.receive(&pkt, now).expect("receive");
+            }
+            for ack in peer_tiny.poll(now, &[]) {
+                tiny.receive(&ack, now).expect("ack");
+            }
+        }
+        assert_eq!(peer_tiny.next_message(), Some((Channel::GAME_RPC, msg_c)));
+    }
+
+    /// KIF-1029: On a long path with proven size-blind random loss (large and small packets lose
+    /// at the same moderate rate), a spread poll repairs two half fragments in two half-size
+    /// packets ahead of the tick's records; on a size-biased drop-tail path (large packets lose
+    /// much more than small packets) or after a rollback to size-biased loss, it stays at one
+    /// half-size repair packet per spread poll.
+    #[test]
+    fn kib_reliable_fragment_repair_second_half_packet_on_size_blind_loss() {
+        let mut sim = Sim::unpaced(500, 30);
+        sim.run(4_000);
+        assert_eq!(sim.a.repair_packets_per_poll(), 1, "long path spreads repairs");
+        let small = sim.a.small_fragment_bytes(0);
+        let half_packet = sim.a.config().max_packet_bytes / 2 + 64;
+
+        // Warm up the per-size loss observer with deterministic size-blind 15% loss across
+        // both large (state/first-flight) and small (half-repair) packets.
+        let mut rng: u64 = 0x51A7_E117_0001;
+        let mut next_drop = |per_mille: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % 1_000 < per_mille
+        };
+        let warm_msg = vec![5u8; 8 * small];
+        for round in 0..3 {
+            sim.a
+                .send(Channel::GAME_RPC, warm_msg.clone(), 0)
+                .expect("warmup");
+            let end = sim.now + 3_500;
+            while sim.now < end {
+                sim.now += 1;
+                let now = sim.now;
+                while sim.to_b.front().is_some_and(|(at, _)| *at <= now) {
+                    if let Some((_, p)) = sim.to_b.pop_front() {
+                        sim.b.receive(&p, now).expect("a->b");
+                    }
+                }
+                while sim.to_a.front().is_some_and(|(at, _)| *at <= now) {
+                    if let Some((_, p)) = sim.to_a.pop_front() {
+                        sim.a.receive(&p, now).expect("b->a");
+                    }
+                }
+                if now.is_multiple_of(sim.tick_ms) {
+                    sim.a.send_essential(vec![9; 40], 0).expect("essential");
+                    // Alternate half-packet-scale (400 B + 40 B <= small_room) and full-packet-scale
+                    // (600 B + 40 B > small_room) records so both size buckets observe the same
+                    // 15% size-blind random loss rate alongside half-fragment repairs.
+                    let state_len = if (now / sim.tick_ms + round).is_multiple_of(2) {
+                        400
+                    } else {
+                        600
+                    };
+                    sim.a
+                        .send(Channel::Unreliable, vec![1; state_len], 0)
+                        .expect("state");
+                    let packets = sim.a.poll(now, &[]);
+                    for p in packets {
+                        if next_drop(150) {
+                            continue;
+                        }
+                        sim.to_b.push_back((now + sim.delay_ms, p));
+                    }
+                }
+                for p in sim.b.poll(now, &[]) {
+                    sim.to_a.push_back((now + sim.delay_ms, p));
+                }
+            }
+            let _ = sim.delivered();
+        }
+        // Drain any remaining unacked warmup data cleanly.
+        sim.run(3_000);
+        let _ = sim.delivered();
+
+        // Now lose a 12-half-fragment message's first flight and inspect the repair polls.
+        sim.reliable_polls.clear();
+        sim.reliable_poll_bytes.clear();
+        let probe_msg: Vec<u8> = (0..12 * small).map(|i| (i % 251) as u8).collect();
+        sim.a
+            .send(Channel::GAME_RPC, probe_msg.clone(), 0)
+            .expect("probe msg");
+        sim.lose_reliable = true;
+        sim.run(6 * sim.tick_ms);
+        // Stop dropping so the repairs themselves arrive and we observe the first repair round.
+        sim.lose_reliable = false;
+        sim.run(3_000);
+
+        let repair_polls: Vec<_> = sim
+            .reliable_polls
+            .iter()
+            .zip(&sim.reliable_poll_bytes)
+            .skip(6)
+            .collect();
+        assert!(
+            repair_polls.iter().any(|((_, records), bytes)| {
+                records.len() >= 3
+                    && records[0] == (1, 0)
+                    && records[1] == (1, 0)
+                    && records[2] == (0, 2)
+                    && bytes[0] <= half_packet
+                    && bytes[1] <= half_packet
+            }),
+            "proven size-blind loss must allow a second half-size repair packet per spread poll: {:?}",
+            repair_polls
+        );
+        assert_eq!(sim.delivered(), vec![probe_msg]);
+
+        // Rollback check: switch to strongly size-biased loss (65% drop on large packets, 5% on
+        // small packets) and verify spread polls drop back to one half-size repair packet.
+        let bias_end = sim.now + 120 * sim.tick_ms;
+        while sim.now < bias_end {
+            sim.now += 1;
+            let now = sim.now;
+            while sim.to_b.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((_, p)) = sim.to_b.pop_front() {
+                    sim.b.receive(&p, now).expect("a->b");
+                }
+            }
+            while sim.to_a.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((_, p)) = sim.to_a.pop_front() {
+                    sim.a.receive(&p, now).expect("b->a");
+                }
+            }
+            if now.is_multiple_of(sim.tick_ms) {
+                sim.a.send_essential(vec![9; 40], 0).expect("essential");
+                let state_len = if (now / sim.tick_ms).is_multiple_of(2) {
+                    800
+                } else {
+                    400
+                };
+                sim.a
+                    .send(Channel::Unreliable, vec![1; state_len], 0)
+                    .expect("state");
+                for p in sim.a.poll(now, &[]) {
+                    let drop_rate = if p.len() > half_packet { 650 } else { 50 };
+                    if next_drop(drop_rate) {
+                        continue;
+                    }
+                    sim.to_b.push_back((now + sim.delay_ms, p));
+                }
+            }
+            for p in sim.b.poll(now, &[]) {
+                sim.to_a.push_back((now + sim.delay_ms, p));
+            }
+        }
+        // Let in-flight ACKs settle without flooding 64+ zero-loss large packets into the window.
+        let drain_end = sim.now + 1_200;
+        while sim.now < drain_end {
+            sim.now += 1;
+            let now = sim.now;
+            while sim.to_b.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((_, p)) = sim.to_b.pop_front() {
+                    sim.b.receive(&p, now).expect("a->b");
+                }
+            }
+            while sim.to_a.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((_, p)) = sim.to_a.pop_front() {
+                    sim.a.receive(&p, now).expect("b->a");
+                }
+            }
+            for p in sim.b.poll(now, &[]) {
+                sim.to_a.push_back((now + sim.delay_ms, p));
+            }
+        }
+        assert!(
+            !sim.a.allows_second_half_repair(),
+            "size-biased loss must disable second half repair"
+        );
+        sim.reliable_polls.clear();
+        sim.reliable_poll_bytes.clear();
+        let biased_msg: Vec<u8> = (0..12 * small).map(|i| ((i + 9) % 251) as u8).collect();
+        sim.a
+            .send(Channel::GAME_RPC, biased_msg.clone(), 0)
+            .expect("biased msg");
+        sim.lose_reliable = true;
+        sim.run(6 * sim.tick_ms);
+        sim.lose_reliable = false;
+        sim.run(3_000);
+        let biased_repairs: Vec<_> = sim
+            .reliable_polls
+            .iter()
+            .zip(&sim.reliable_poll_bytes)
+            .skip(6)
+            .collect();
+        assert!(!biased_repairs.is_empty(), "repairs ran");
+        for ((at, records), bytes) in &biased_repairs {
+            let rel_pkts = records.iter().filter(|(r, _)| *r > 0).count();
+            assert_eq!(
+                rel_pkts, 1,
+                "at {at} ms size-biased path must roll back to 1 half-size repair packet: {records:?} ({bytes:?})"
+            );
+        }
+        assert_eq!(sim.delivered(), vec![biased_msg]);
+    }
+
+    /// ADR-10156 opt-in first flight: receiver acknowledgment delay must be accounted for in
+    /// the first round's due-bytes calculation so a fast path whose peer ticks at 30 Hz (25 ms
+    /// ack delay) is not falsely classified as having fallen behind its floor-rate first flight.
+    #[test]
+    fn kib_reliable_fragment_repair_first_flight_ack_delay_verdict() {
+        let mut cfg = LinkConfig::default();
+        cfg.rate.first_flight = true;
+        let mut sender = Connection::new(cfg.clone());
+        let mut receiver = Connection::new(cfg);
+        sender.set_tick_rate(30);
+        receiver.set_tick_rate(30);
+
+        // Queue a 16 KiB join payload on the first flight.
+        sender
+            .send(Channel::GAME_RPC, vec![0xAB; 16 * 1024], 0)
+            .expect("queued");
+        assert!(sender.rate_controller().first_flight());
+
+        // Fast link (40 ms RTT = 20 ms each way), 30 Hz ticks (so receiver holds ACKs up to
+        // ~25 ms before its tick poll), and 1 lost packet out of the opening flight (5% random
+        // loss on a fast link).
+        let mut to_rx: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+        let mut to_tx: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+        let mut tx_count = 0u64;
+        for now in 0..=400u64 {
+            while to_rx.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((_, p)) = to_rx.pop_front() {
+                    receiver.receive(&p, now).expect("rx");
+                }
+            }
+            while to_tx.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((_, p)) = to_tx.pop_front() {
+                    sender.receive(&p, now).expect("tx");
+                }
+            }
+            if now.is_multiple_of(34) {
+                sender.send(Channel::Unreliable, vec![1; 600], 0).expect("state");
+                for p in sender.poll(now, &[]) {
+                    tx_count += 1;
+                    // Drop a single packet in the opening flight (deterministic 5-10% loss).
+                    if tx_count == 5 {
+                        continue;
+                    }
+                    to_rx.push_back((now + 20, p));
+                }
+            }
+            // Receiver polls at 30 Hz offset by 25 ms from arrival so ACK delay is ~25 ms.
+            if now >= 11 && (now - 11).is_multiple_of(34) {
+                for p in receiver.poll(now, &[]) {
+                    to_tx.push_back((now + 20, p));
+                }
+            }
+            if !sender.rate_controller().first_flight() {
+                break;
+            }
+        }
+        assert!(
+            !sender.rate_controller().first_flight(),
+            "first flight completed on fast link"
+        );
+        assert_eq!(
+            sender.rate_controller().target_bytes_per_second(),
+            sender.config().rate.start_bytes_per_second,
+            "a fast link with 25 ms receiver ack delay must keep its start rate after the first flight, \
+             not be falsely cut to the floor delivery rate"
+        );
+    }
+
+    /// Producer-to-consumer end-to-end verification under deterministic loss, packet reordering,
+    /// mid-flight MTU shrink, and mixed foreground/bulk/unreliable traffic: every reliable message
+    /// arrives intact once in stream order, no copy-sized slivers appear, and API refusals leave
+    /// queue state clean.
+    #[test]
+    fn kib_reliable_fragment_repair_deterministic_loss_reorder_preserves_delivery() {
+        let mut cfg = LinkConfig {
+            max_packet_bytes: 1_400,
+            ..LinkConfig::default()
+        };
+        cfg.rate.enabled = false;
+        let mut sender = Connection::new(cfg.clone());
+        let mut receiver = Connection::new(LinkConfig::default());
+        sender.set_tick_rate(30);
+
+        // API refusal check: oversized unreliable message and unknown stream refuse cleanly.
+        assert!(matches!(
+            sender.send(Channel::Unreliable, vec![0; 2_000], 0),
+            Err(SendError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            sender.send(Channel::Stream(StreamId(200)), vec![1; 16], 0),
+            Err(SendError::UnknownStream(200))
+        ));
+
+        let full = sender.fragment_bytes(0);
+        let small = sender.small_fragment_bytes(0);
+        let rpc_1: Vec<u8> = (0..full + 7).map(|i| (i % 251) as u8).collect();
+        let rpc_2: Vec<u8> = (0..4 * small + 13).map(|i| ((i + 31) % 241) as u8).collect();
+        let bulk_1: Vec<u8> = (0..3 * full + 5).map(|i| ((i + 73) % 233) as u8).collect();
+        sender.send(Channel::GAME_RPC, rpc_1.clone(), 0).expect("rpc1");
+        sender.send(Channel::GAME_RPC, rpc_2.clone(), 0).expect("rpc2");
+        sender
+            .send(Channel::Stream(StreamId::BULK), bulk_1.clone(), 0)
+            .expect("bulk1");
+
+        // Shrink MTU before polling to exercise `limit_packet_bytes` on queued half fragments.
+        sender.limit_packet_bytes(1_200, 0);
+        assert!(
+            sender
+                .reliable_out
+                .iter()
+                .all(|f| f.bytes.len() > REDUNDANT_COPY_MAX_BYTES),
+            "no copy-sized tails after cut + MTU shrink"
+        );
+
+        let mut in_flight_rx: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut in_flight_tx: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut seq_out = 0u64;
+        let mut got_rpc = Vec::new();
+        let mut got_bulk = Vec::new();
+        for now in 0..=15_000u64 {
+            let mut due_rx = Vec::new();
+            let mut keep_rx = Vec::new();
+            for item in in_flight_rx.drain(..) {
+                if item.0 <= now {
+                    due_rx.push(item.1);
+                } else {
+                    keep_rx.push(item);
+                }
+            }
+            in_flight_rx = keep_rx;
+            for p in due_rx {
+                receiver.receive(&p, now).expect("rx");
+            }
+            let mut due_tx = Vec::new();
+            let mut keep_tx = Vec::new();
+            for item in in_flight_tx.drain(..) {
+                if item.0 <= now {
+                    due_tx.push(item.1);
+                } else {
+                    keep_tx.push(item);
+                }
+            }
+            in_flight_tx = keep_tx;
+            for p in due_tx {
+                sender.receive(&p, now).expect("tx");
+            }
+            if now.is_multiple_of(34) {
+                sender.send_essential(vec![9; 40], 0).expect("ess");
+                sender.send(Channel::Unreliable, vec![2; 500], 0).expect("state");
+                for p in sender.poll(now, &[]) {
+                    assert!(p.len() <= 1_200);
+                    seq_out += 1;
+                    // Deterministic loss (every 7th packet) + deterministic reorder (even packets
+                    // delayed 20 ms longer than odd packets).
+                    if seq_out.is_multiple_of(7) {
+                        continue;
+                    }
+                    let delay = if seq_out.is_multiple_of(2) { 160 } else { 140 };
+                    in_flight_rx.push((now + delay, p));
+                }
+            }
+            if now.is_multiple_of(10) {
+                for p in receiver.poll(now, &[]) {
+                    in_flight_tx.push((now + 140, p));
+                }
+            }
+            while let Some((ch, bytes)) = receiver.next_message() {
+                if ch == Channel::GAME_RPC {
+                    got_rpc.push(bytes);
+                } else if ch == Channel::Stream(StreamId::BULK) {
+                    got_bulk.push(bytes);
+                }
+            }
+            if got_rpc.len() == 2 && got_bulk.len() == 1 && !sender.has_unacked_reliable() {
+                break;
+            }
+        }
+        assert_eq!(got_rpc, vec![rpc_1, rpc_2]);
+        assert_eq!(got_bulk, vec![bulk_1]);
+        assert!(!sender.has_unacked_reliable());
+        assert_eq!(
+            sender.stats().redundant_copies,
+            0,
+            "no copy-sized tails should have triggered redundant copies"
+        );
+    }
+
+    /// ADR-17195: at 30 Hz state cadence (`send_every_ticks = 2`, 33-34 ms between `STATE`
+    /// packets), a small reliable control frame (`TAG_TICK` despawn / ownership change) rides one
+    /// redundant copy inside the very next state packet so a single drop recovers in one state
+    /// interval instead of 1.5 RTT.
+    #[test]
+    fn small_reliable_fragment_rides_next_30hz_state_packet() {
+        let mut a = Connection::new(LinkConfig::default());
+        let mut b = Connection::new(LinkConfig::default());
+        // Establish 30 Hz (33/34 ms) ordinary state cadence.
+        for t in [0u64, 33, 67] {
+            a.send(Channel::Unreliable, vec![1; 40], 0).expect("state");
+            for p in a.poll(t, &[]) {
+                b.receive(&p, t).expect("rx");
+            }
+        }
+        // Send a 12-byte reliable despawn alongside the 100 ms state packet and drop that datagram.
+        let despawn = vec![0xD5; 12];
+        a.send(Channel::Stream(StreamId::REPLICATION), despawn.clone(), 0)
+            .expect("despawn");
+        a.send(Channel::Unreliable, vec![2; 40], 0).expect("state");
+        let dropped = a.poll(100, &[]);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(test_reliable_records(&dropped[0]), 1);
+        // The next 30 Hz state packet 34 ms later carries the redundant copy and delivers it once.
+        a.send(Channel::Unreliable, vec![3; 40], 0).expect("next state");
+        let next = a.poll(134, &[]);
+        assert_eq!(next.len(), 1);
+        assert_eq!(
+            test_reliable_records(&next[0]),
+            1,
+            "small reliable frame rides next 30 Hz state packet"
+        );
+        assert_eq!(a.stats().redundant_copies, 1);
+        assert_eq!(a.stats().reliable_resends, 0);
+        b.receive(&next[0], 134).expect("deliver");
+        let mut got = Vec::new();
+        while let Some((ch, bytes)) = b.next_message() {
+            if ch == Channel::Stream(StreamId::REPLICATION) {
+                got.push(bytes);
+            }
+        }
+        assert_eq!(got, vec![despawn]);
+    }
+
+    #[test]
+    fn cadence_copy_window_scopes_to_uncapped_single_fragment_replication() {
+        for (channel, cap) in [
+            (Channel::GAME_RPC, None),
+            (Channel::Stream(StreamId::REPLICATION), Some(50_000.0)),
+        ] {
+            let mut a = Connection::new(LinkConfig::default());
+            a.set_shared_uplink(cap.is_some());
+            a.set_rate_cap(cap);
+            for t in [0, 33, 67] {
+                a.send(Channel::Unreliable, vec![1; 40], 0).expect("state");
+                assert_eq!(a.poll(t, &[]).len(), 1);
+            }
+            a.send(channel, vec![0xA1; 12], 0).expect("reliable message");
+            a.send(Channel::Unreliable, vec![2; 40], 0).expect("state");
+            let dropped = a.poll(100, &[]);
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(test_reliable_records(&dropped[0]), 1);
+
+            a.send(Channel::Unreliable, vec![3; 40], 0).expect("next state");
+            let next = a.poll(134, &[]);
+            assert_eq!(next.len(), 1);
+            assert_eq!(test_reliable_records(&next[0]), 0, "{channel:?}, cap {cap:?}");
+            assert_eq!(a.stats().redundant_copies, 0);
+        }
+    }
+}
+
+/// The application's per-link send limit (ADR-16453).
+#[cfg(test)]
+mod peer_pacing_tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    /// One-way delay of the test link, milliseconds.
+    const DELAY_MS: u64 = 10;
+
+    fn config(rate: bool) -> LinkConfig {
+        let mut config = LinkConfig::default();
+        config.rate.enabled = rate;
+        config
+    }
+
+    /// Two connections over a fixed-delay link, polled every millisecond.
+    struct Sim {
+        a: Connection,
+        b: Connection,
+        to_b: VecDeque<(u64, Vec<u8>)>,
+        to_a: VecDeque<(u64, Vec<u8>)>,
+        now: u64,
+    }
+
+    impl Sim {
+        fn new(rate: bool) -> Self {
+            Self {
+                a: Connection::new(config(rate)),
+                b: Connection::new(config(rate)),
+                to_b: VecDeque::new(),
+                to_a: VecDeque::new(),
+                now: 0,
+            }
+        }
+
+        fn step(&mut self) {
+            self.now += 1;
+            let now = self.now;
+            while self.to_b.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((_, p)) = self.to_b.pop_front() {
+                    self.b.receive(&p, now).expect("a's packet");
+                }
+            }
+            while self.to_a.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((_, p)) = self.to_a.pop_front() {
+                    self.a.receive(&p, now).expect("b's packet");
+                }
+            }
+            for p in self.a.poll(now, &[]) {
+                self.to_b.push_back((now + DELAY_MS, p));
+            }
+            for p in self.b.poll(now, &[]) {
+                self.to_a.push_back((now + DELAY_MS, p));
+            }
+        }
+    }
+
+    /// Queues `count` reliable messages of 8 KiB on `a` and runs until they are all
+    /// acknowledged (or 10 s pass), checking at every millisecond that what `a` sent since the
+    /// limit was set stays within `burst + rate x elapsed` plus one packet of essential debt.
+    /// Returns when the last one was acknowledged.
+    fn run_bounded(sim: &mut Sim, limit: PeerPacing, count: usize) -> u64 {
+        let _ = sim.a.poll(0, &[]);
+        sim.a.set_peer_pacing(Some(limit));
+        let start = sim.a.stats().bytes_sent;
+        for _ in 0..count {
+            sim.a
+                .send(Channel::GAME_RPC, vec![5; 8 * 1024], 0)
+                .expect("queued");
+        }
+        let packet = sim.a.config.max_packet_bytes as f64;
+        while sim.now < 10_000 {
+            sim.step();
+            let sent = (sim.a.stats().bytes_sent - start) as f64;
+            let bound = f64::from(limit.burst_bytes).max(packet)
+                + f64::from(limit.bytes_per_second) * sim.now as f64 / 1000.0
+                + packet;
+            assert!(
+                sent <= bound,
+                "{sent} bytes left by {} ms, over the {bound}-byte bound",
+                sim.now
+            );
+            if sim.a.reliable_out.is_empty() {
+                return sim.now;
+            }
+        }
+        panic!("the messages were not acknowledged in 10 s");
+    }
+
+    /// With the controller off, 48 KiB under a 16 kB/s limit with a 4 kB burst take about
+    /// (48 KiB - 4 kB) / 16 kB/s = 2.8 s, never more than the bucket allows at any moment, and
+    /// the link counts every byte it charged.
+    #[test]
+    fn the_limit_bounds_what_leaves_with_the_controller_off() {
+        let mut sim = Sim::new(false);
+        let limit = PeerPacing {
+            bytes_per_second: 16_000,
+            burst_bytes: 4_000,
+        };
+        let done = run_bounded(&mut sim, limit, 6);
+        assert!(
+            (2_600..=3_600).contains(&done),
+            "48 KiB at 16 kB/s took {done} ms"
+        );
+        let stats = sim.a.stats();
+        assert_eq!(stats.pacing, Some(limit));
+        assert!(
+            stats.paced_bytes >= 6 * 8 * 1024,
+            "{} paced bytes",
+            stats.paced_bytes
+        );
+        assert!(
+            stats.pacing_delay_ms > 2_000,
+            "{} ms of pacing delay",
+            stats.pacing_delay_ms
+        );
+    }
+
+    /// With the controller on and a far higher project rate, the application's limit is the
+    /// tighter one and paces the link the same way.
+    #[test]
+    fn the_tighter_of_the_controller_and_the_limit_paces_the_link() {
+        let mut sim = Sim::new(true);
+        sim.a.set_max_rate(1_000_000);
+        let limit = PeerPacing {
+            bytes_per_second: 16_000,
+            burst_bytes: 4_000,
+        };
+        let done = run_bounded(&mut sim, limit, 6);
+        assert!(done >= 2_600, "48 KiB at 16 kB/s took {done} ms");
+    }
+
+    /// Clearing the limit lets the held backlog out at the next poll, and the link reports no
+    /// limit again.
+    #[test]
+    fn clearing_the_limit_lets_the_held_backlog_out() {
+        let mut c = Connection::new(config(false));
+        let _ = c.poll(0, &[]);
+        c.set_peer_pacing(Some(PeerPacing {
+            bytes_per_second: 1_000,
+            burst_bytes: 1_000,
+        }));
+        c.send(Channel::GAME_RPC, vec![5; 16 * 1024], 0).expect("queued");
+        let first: usize = c.poll(1, &[]).iter().map(Vec::len).sum();
+        assert!(first > 0, "the full bucket lets one packet out");
+        let held: usize = c.poll(2, &[]).iter().map(Vec::len).sum();
+        assert_eq!(held, 0, "the spent bucket holds the backlog");
+        c.set_peer_pacing(None);
+        assert_eq!(c.peer_pacing(), None);
+        assert_eq!(c.stats().pacing, None);
+        let released: usize = c.poll(3, &[]).iter().map(Vec::len).sum();
+        assert!(
+            released > 4 * first,
+            "{released} bytes left after the limit was cleared"
+        );
+    }
+
+    /// Setting a limit again keeps what the bucket holds: re-applying the same limit every
+    /// frame lets no extra burst out. A new depth caps the tokens.
+    #[test]
+    fn replacing_the_limit_keeps_the_tokens() {
+        let mut c = Connection::new(config(false));
+        let _ = c.poll(0, &[]);
+        let limit = PeerPacing {
+            bytes_per_second: 1_000,
+            burst_bytes: 8_000,
+        };
+        c.set_peer_pacing(Some(limit));
+        c.send(Channel::GAME_RPC, vec![5; 16 * 1024], 0).expect("queued");
+        let _ = c.poll(1, &[]);
+        let tokens = c.app_pacing.as_ref().map(|p| p.tokens).expect("a limit");
+        assert!(tokens < 8_000.0, "the poll spent tokens: {tokens}");
+        c.set_peer_pacing(Some(limit));
+        assert_eq!(c.app_pacing.as_ref().map(|p| p.tokens), Some(tokens));
+        c.set_peer_pacing(Some(PeerPacing {
+            bytes_per_second: 1_000,
+            burst_bytes: 0,
+        }));
+        let packet = c.app_packet_bytes() as f64;
+        let capped = c.app_pacing.as_ref().map(|p| p.tokens).expect("a limit");
+        assert!(
+            capped <= packet.min(tokens),
+            "{capped} tokens past a one-packet depth"
+        );
+    }
+
+    /// Essential records keep their priority over a held backlog while the bucket is out of
+    /// debt, are charged to it, and wait once it is in debt.
+    #[test]
+    fn essential_records_leave_while_the_bucket_is_out_of_debt() {
+        let mut c = Connection::new(config(false));
+        let _ = c.poll(0, &[]);
+        c.set_peer_pacing(Some(PeerPacing {
+            bytes_per_second: 1_000,
+            burst_bytes: 0,
+        }));
+        c.send(Channel::GAME_RPC, vec![5; 16 * 1024], 0).expect("queued");
+        let _ = c.poll(1, &[]);
+        if let Some(p) = c.app_pacing.as_mut() {
+            p.tokens = 10.0;
+        }
+        let before = c.stats().paced_bytes;
+        c.send_essential(vec![1; 100], 2).expect("queued");
+        let sent: usize = c.poll(2, &[]).iter().map(Vec::len).sum();
+        assert!(sent > 0, "the essential record left");
+        let charged = c.stats().paced_bytes - before;
+        assert!(
+            (100..600).contains(&charged),
+            "{charged} bytes charged: the record, not the backlog"
+        );
+        assert!(c.app_pacing.as_ref().is_some_and(|p| p.tokens < 0.0));
+        c.send_essential(vec![1; 100], 2).expect("queued");
+        let held: usize = c.poll(2, &[]).iter().map(Vec::len).sum();
+        assert_eq!(held, 0, "a bucket in debt holds essential records too");
     }
 }

@@ -11,7 +11,8 @@
 //!   cross-fade included).
 //! - **Hot reload.** [`ThemeFiles`] remembers every `.theme.ron` read from disk. While the asset
 //!   watcher runs (the editor, `regia run --dev`) or [`ThemeFiles::watch`] says so,
-//!   [`watch_theme_files`] re-reads a file whose size or modification time changed (and any file
+//!   [`watch_theme_files`] re-reads a file that changed on disk (`FileStamp`, so also one replaced
+//!   without a new modification time; and any file
 //!   named by a `SourceAssetChanged` message). A good file swaps in; a broken one keeps the last
 //!   good theme, logs one warning with the key path and is reported by `ui.theme_reload` and
 //!   `ui.theme_list`. Shipping builds run no watcher, so they read themes once.
@@ -130,21 +131,6 @@ impl ThemeLoadIssue {
     }
 }
 
-/// Size and modification time of a file, to notice edits without reading it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-}
-
-fn stamp_of(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(FileStamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-    })
-}
-
 /// One `.theme.ron` read from disk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeSource {
@@ -158,7 +144,7 @@ pub struct ThemeSource {
     pub loads: u32,
     /// The last version that loaded (what `ui.theme_set { reset: true }` goes back to).
     pub last_good: Option<ThemeFile>,
-    stamp: Option<FileStamp>,
+    stamp: regia_core::file_stamp::FileStamp,
 }
 
 /// The theme files read from disk and how they are watched (spec § 6.5).
@@ -226,7 +212,7 @@ impl ThemeFiles {
             error: None,
             loads: 0,
             last_good: None,
-            stamp: None,
+            stamp: regia_core::file_stamp::FileStamp::default(),
         });
         self.sources.len() - 1
     }
@@ -263,7 +249,7 @@ fn reload_source(
 ) -> (ReloadOutcome, Option<ThemeSet>) {
     let shown = files.shown(&files.sources[index].path);
     let source = &mut files.sources[index];
-    source.stamp = stamp_of(&source.path);
+    source.stamp = regia_core::file_stamp::FileStamp::of(&source.path);
     let mut replacement = None;
     let outcome = match read_theme(&source.path, &shown, set) {
         Ok((theme, file, next)) => {
@@ -424,8 +410,8 @@ fn watching(files: &ThemeFiles, status: Option<&regia_asset::AssetWatchStatus>) 
 }
 
 /// `PreUpdate`, before `apply_themes`: re-reads changed theme files (spec § 6.5). Idle cost is a
-/// frame counter; while watching it looks at each file's size and modification time every
-/// [`ThemeFiles::poll_frames`] frames, and reads only files that changed.
+/// frame counter; while watching it checks each file's stamp every [`ThemeFiles::poll_frames`]
+/// frames, and loads only files that changed.
 pub fn watch_theme_files(
     mut files: ResMut<ThemeFiles>,
     mut themes: ResMut<UiThemes>,
@@ -459,7 +445,7 @@ pub fn watch_theme_files(
     }
     if poll {
         for (i, source) in files.sources.iter().enumerate() {
-            if stamp_of(&source.path) != source.stamp {
+            if !source.stamp.is_current(&source.path) {
                 todo.push(i);
             }
         }
@@ -1416,15 +1402,17 @@ fn original_of(world: &World, name: &str) -> Option<ThemeFile> {
 
 /// Writes `text` next to `path` and renames it into place.
 fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    use regia_core::atomic_file::{HostFileOps, ReadOnlyTarget, rename_replace};
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("theme.theme.ron");
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    std::fs::write(&tmp, text)
+        .and_then(|()| rename_replace(&HostFileOps, &tmp, path, ReadOnlyTarget::Refuse))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// `ui.theme_set`.
@@ -1495,7 +1483,7 @@ fn theme_set(world: &mut World, params: &Json) -> Result<Json, UiBridgeError> {
         })?;
         let mut files = world.resource_mut::<ThemeFiles>();
         if let Some(source) = files.sources.iter_mut().find(|s| s.path == path) {
-            source.stamp = stamp_of(&path);
+            source.stamp = regia_core::file_stamp::FileStamp::of(&path);
             source.last_good = Some(next_file.clone());
             source.error = None;
         }
@@ -1801,7 +1789,12 @@ fn preview_request(world: &World, params: &Json) -> Result<PreviewRequest, UiBri
     })
 }
 
-/// Reads a `.ui.ron` page: an `assets://` path through the app's VFS, else a file path.
+/// The largest page file a preview reads.
+const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads a `.ui.ron` page: an `assets://` path through the app's VFS, else a file path. A path that
+/// is not a regular `.ui.ron` file of at most [`MAX_PAGE_BYTES`] is refused: the caller of a preview
+/// names the path, and an error of a page that does not parse can quote its text.
 fn read_page(world: &World, page: &str) -> Result<String, UiBridgeError> {
     let not_found = |why: String| {
         error(
@@ -1819,6 +1812,16 @@ fn read_page(world: &World, page: &str) -> Result<String, UiBridgeError> {
         let bytes = vfs.read_sync(&path).map_err(|e| not_found(e.to_string()))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     } else {
+        if !page.ends_with(".ui.ron") {
+            return Err(not_found("not a .ui.ron file".to_owned()));
+        }
+        let meta = std::fs::metadata(page).map_err(|e| not_found(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(not_found("not a regular file".to_owned()));
+        }
+        if meta.len() > MAX_PAGE_BYTES {
+            return Err(not_found(format!("larger than {MAX_PAGE_BYTES} bytes")));
+        }
         std::fs::read_to_string(page).map_err(|e| not_found(e.to_string()))
     }
 }
@@ -2644,6 +2647,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Fast saves, and tools that restore a file's time, replace a theme by one of the same size and
+    /// modification time. The poll must still see each of them.
+    #[test]
+    fn two_replaces_with_one_modification_time_both_hot_reload() {
+        let mut app = app();
+        let dir = regia_test_utils::unique_temp_dir("theme-same-mtime");
+        let path = dir.join("mine.theme.ron");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let save = |accent: &str| {
+            let tmp = dir.join("mine.saving");
+            let body = format!(
+                r##"(format_version: 1, name: "mine", extends: "regia-dark", tokens: {{"color.accent": "{accent}"}})"##
+            );
+            std::fs::write(&tmp, body).expect("write");
+            std::fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .and_then(|f| f.set_modified(when))
+                .expect("time");
+            std::fs::rename(&tmp, &path).expect("replace");
+        };
+        let accent = |app: &mut App| {
+            let out = call(
+                app.world_mut(),
+                "ui.theme_get",
+                &json!({ "theme": "mine", "keys": ["color.accent"] }),
+            )
+            .expect("get");
+            out["tokens"]["color.accent"]["value"].clone()
+        };
+        save("#112233");
+        load_theme_file(app.world_mut(), &path).expect("load");
+        {
+            let mut files = app.world_mut().resource_mut::<ThemeFiles>();
+            files.watch = ThemeWatch::On;
+            files.poll_frames = 1;
+        }
+        app.update();
+        assert_eq!(accent(&mut app), "#112233");
+        for next in ["#445566", "#778899"] {
+            save(next);
+            app.update();
+            assert_eq!(accent(&mut app), next, "the replace was seen");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reload_of_a_built_in_is_skipped_not_an_error() {
         let mut app = app();
@@ -2681,5 +2731,41 @@ mod tests {
             chain: "types.Button.props.radius: tokens.a -> tokens.b -> tokens.a".into(),
         };
         assert_eq!(ThemeLoadIssue::of(&e).key, "types.Button.props.radius");
+    }
+
+    /// The temporary file is a link to `/dev/full`, so opening it works and writing fails, like a disk
+    /// that fills up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = regia_test_utils::TempDir::new("theme-full");
+        let tmp = dir
+            .path()
+            .join(format!(".a.theme.ron.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &tmp).expect("link");
+        assert!(write_atomically(&dir.path().join("a.theme.ron"), "()").is_err());
+        assert!(tmp.symlink_metadata().is_err(), "the temporary file is removed");
+    }
+
+    #[test]
+    fn a_preview_page_is_a_ui_ron_file_of_bounded_size() {
+        let dir = regia_test_utils::TempDir::new("theme-page");
+        let world = World::new();
+        let file = |name: &str, len: u64| {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path)
+                .and_then(|f| f.set_len(len))
+                .expect("file");
+            path.to_string_lossy().into_owned()
+        };
+        assert!(read_page(&world, &file("page.ui.ron", 64)).is_ok());
+        for page in [
+            file("notes.txt", 64),
+            file("big.ui.ron", 3 * 1024 * 1024),
+            dir.path().to_string_lossy().into_owned(),
+        ] {
+            let err = read_page(&world, &page).expect_err("refused");
+            assert_eq!(err.reason, "ui_theme_page_not_found", "{page}");
+        }
     }
 }

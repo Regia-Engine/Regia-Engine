@@ -504,7 +504,7 @@ pub fn review(
     crate::atomic_write::write_atomic(&candidate_path, &candidate.to_png()?)?;
     let mut closest: Option<(PathBuf, Comparison)> = None;
     for path in find_references(project_root, test, backend) {
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = regia_agent::confined_fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let reference = Picture::from_png(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let cmp = compare(&reference, candidate, opts);
         if cmp.passed {
@@ -516,10 +516,10 @@ pub fn review(
                 diff: None,
             });
         }
-        if closest
-            .as_ref()
-            .is_none_or(|(_, best)| cmp.mismatched < best.mismatched && !cmp.size_mismatch)
-        {
+        // A reference of the candidate's size beats any of another size, whose count means nothing.
+        if closest.as_ref().is_none_or(|(_, best)| {
+            !cmp.size_mismatch && (best.size_mismatch || cmp.mismatched < best.mismatched)
+        }) {
             closest = Some((path, cmp));
         }
     }
@@ -713,6 +713,33 @@ mod tests {
             Verdict::Passed(_)
         ));
         assert!(review(&root, &run, "../escape", "vulkan-amd", &shot, &opts).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A failing candidate is reported against the closest reference of its own size, whatever
+    /// order the files come in, and gets a difference picture.
+    #[test]
+    fn a_reference_of_another_size_does_not_hide_the_closest_same_size_one() {
+        let root = regia_test_utils::unique_temp_dir("screenshot-sizes");
+        let run = root.join("run");
+        let dir = root.join("tests/screenshots/door");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let small = Picture::filled(32, 32, BLACK);
+        for (name, picture) in [
+            ("lavapipe.png", &small),
+            ("lavapipe.v2.png", &square(8)),
+            ("lavapipe.v3.png", &small),
+        ] {
+            std::fs::write(dir.join(name), picture.to_png().expect("png")).expect("writes");
+        }
+        let opts = CompareOptions::default();
+        let out = review(&root, &run, "door", "lavapipe", &square(40), &opts).expect("reviews");
+        let Verdict::Failed(path, cmp) = &out.verdict else {
+            panic!("{:?}", out.verdict)
+        };
+        assert!(path.ends_with("lavapipe.v2.png"), "{}", path.display());
+        assert!(!cmp.size_mismatch);
+        assert!(out.diff.as_ref().is_some_and(|d| d.is_file()));
         let _ = std::fs::remove_dir_all(root);
     }
 }

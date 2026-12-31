@@ -67,12 +67,17 @@ pub fn ambience_file_sync(
 pub fn ambience_bed_sync(
     time: Res<regia_app::Time>,
     mut audio: ResMut<Audio>,
-    mut bed: ResMut<AmbienceBed>,
+    bed: Option<ResMut<AmbienceBed>>,
     sounds: Option<Res<SoundAssets>>,
     wind: Option<Res<SceneWind>>,
     surface: Option<Res<SurfaceWeather>>,
     field: Option<Res<WindField>>,
 ) {
+    // No bed: nothing to step, and no write. A run condition here would put every `PostUpdate`
+    // system on one thread.
+    let Some(mut bed) = bed else {
+        return;
+    };
     let _span = tracing::trace_span!("ambience_bed_sync", layers = bed.layers.len()).entered();
     // A render-out mixdown holds the bed until its frame 0 (ADR-14742): no voice, no level change.
     let hold = audio.mixdown_ambience();
@@ -207,6 +212,11 @@ pub fn ambient_spot_sync(
     mut calls: Query<(Entity, &mut AmbientCall)>,
 ) {
     let _span = tracing::trace_span!("ambient_spot_sync").entered();
+    // No spot and no call: nothing to fade or spawn. Return before a timer, a command or the
+    // schedules change. A run condition here would put every `PostUpdate` system on one thread.
+    if spots.is_empty() && calls.is_empty() {
+        return;
+    }
     let dt = time.delta_secs().max(0.0);
     let inputs = inputs_of(wind.as_deref(), surface.as_deref());
     let listeners: Vec<_> = audio.listeners().iter().map(|(_, f)| *f).collect();

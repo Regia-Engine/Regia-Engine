@@ -1017,7 +1017,21 @@ pub(crate) mod sample_counts {
     use std::cell::Cell;
 
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static ENDS: Cell<u64> = const { Cell::new(0) };
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static SAMPLES: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -1147,7 +1161,7 @@ fn duration_stamp(sequence: &Sequence) -> u64 {
             Channel::Video(sections) => pack(
                 sections.len(),
                 sections.first().map(|s| s.end),
-                sections.last().map(|s| s.end),
+                latest_end(sections.iter().map(|s| s.end)),
             ),
             Channel::Event(keys) => pack(
                 keys.len(),
@@ -1529,7 +1543,7 @@ impl Sequence {
             let Channel::Sub(sections) = &track.keys else {
                 continue;
             };
-            if !track.enabled {
+            if !self.track_is_active(track) {
                 continue;
             }
             for (i, s) in sections.iter().enumerate() {
@@ -1627,7 +1641,7 @@ impl Sequence {
         if walk.stack.len() >= MAX_SUB_DEPTH {
             return;
         }
-        for track in self.tracks.iter().filter(|t| t.enabled) {
+        for track in self.tracks.iter().filter(|t| self.track_is_active(t)) {
             let Channel::Sub(sections) = &track.keys else {
                 continue;
             };
@@ -1685,7 +1699,7 @@ impl Sequence {
                 };
                 walk.renames.push(&s.bindings);
                 if walk.want_events {
-                    for track in sub.tracks.iter().filter(|t| t.enabled) {
+                    for track in sub.tracks.iter().filter(|t| sub.track_is_active(t)) {
                         let Channel::Event(keys) = &track.keys else {
                             continue;
                         };
@@ -1736,7 +1750,8 @@ impl Sequence {
         }
     }
 
-    /// Every key of this sequence's enabled event tracks and of the enabled event tracks of the
+    /// Every key of this sequence's active event tracks (enabled, and neither muted nor left out of a
+    /// solo by their [folder](Self::track_is_active)) and of the active event tracks of the
     /// sub-sequences it plays (through `library`), on this sequence's clock, sorted by time (this
     /// sequence's own keys first at equal times, in track then file order, then the sub-sequences'
     /// in walk order). A sub-sequence key counts when its time falls inside its section, like
@@ -1747,7 +1762,7 @@ impl Sequence {
     #[must_use]
     pub fn flat_events(&self, library: Option<&SequenceLibrary>) -> Vec<FlatEvent> {
         let mut own: Vec<FlatEvent> = Vec::new();
-        for track in self.tracks.iter().filter(|t| t.enabled) {
+        for track in self.tracks.iter().filter(|t| self.track_is_active(t)) {
             let Channel::Event(keys) = &track.keys else {
                 continue;
             };
@@ -1943,6 +1958,8 @@ impl Sequence {
                         renames.pop();
                     }
                 }
+                // An event or effect track without a target binds nothing.
+                Channel::Event(_) | Channel::Effect(_) if track.target.is_empty() => {}
                 _ => {
                     out.insert(renamed(&track.target, renames).to_string());
                 }
@@ -3380,5 +3397,98 @@ mod tests {
         assert_eq!(first.values[0].value, ChannelValue::Float(1.0));
         assert_eq!(second.values[0].value, ChannelValue::Float(1.0));
         assert!((seq.duration() - 49.99).abs() < 1.0e-3, "{}", seq.duration());
+    }
+
+    #[test]
+    fn editing_a_middle_video_section_end_updates_the_cached_duration() {
+        let video = |end: f32| super::super::asset::VideoSection::new("a.webm", 0.0, end);
+        let seq = sequence(
+            vec![section_track(
+                "v",
+                "",
+                Channel::Video(vec![video(1.0), video(10.0), video(2.0)]),
+            )],
+            vec![],
+        );
+        assert_eq!(seq.duration(), 10.0);
+        for (end, want) in [(20.0, 20.0), (1.5, 2.0)] {
+            let mut edited = seq.clone();
+            if let Channel::Video(sections) = &mut edited.tracks[0].keys {
+                sections[1].end = end;
+            }
+            assert_eq!(edited.duration(), want);
+        }
+    }
+
+    /// An event or effect track may have no target: that is no binding to resolve or report.
+    #[test]
+    fn a_track_without_a_target_names_no_binding() {
+        use super::super::asset::{EffectSection, EventKey};
+        let event = Channel::Event(vec![EventKey::new(0.5, "boom")]);
+        let effect = Channel::Effect(vec![EffectSection::new("sparks", 0.0, 1.0)]);
+        let inner = sequence(
+            vec![
+                section_track("beats", "", event.clone()),
+                section_track("sparks", "", effect.clone()),
+                section_track("bound", "door", event),
+            ],
+            vec![],
+        );
+        assert_eq!(inner.target_names(None), ["door"]);
+        let mut library = SequenceLibrary::default();
+        library.insert("inner", inner);
+        let sub = Channel::Sub(vec![sub_section("inner", 0.0, 1.0, 0.0, 1.0)]);
+        let root = sequence(vec![section_track("fx", "", sub)], vec![]);
+        assert_eq!(root.target_names(Some(&library)), ["door"]);
+    }
+
+    /// Muting or soloing a folder silences the events, markers and passes of its tracks, as it does
+    /// their values.
+    #[test]
+    fn folder_mute_and_solo_reach_events_markers_and_passes() {
+        use super::super::asset::{EventKey, TrackFolder};
+        let in_folder = |mut track: Track, folder: &str| {
+            track.folder = Some(folder.into());
+            track
+        };
+        let beats = || section_track("beats", "", Channel::Event(vec![EventKey::new(0.5, "boom")]));
+        let mut library = SequenceLibrary::default();
+        let mut inner = sequence(vec![in_folder(beats(), "a")], vec![marker("hit", 0.25)]);
+        inner.folders = vec![TrackFolder::new("a")];
+        library.insert("inner", inner.clone());
+        let sub = Channel::Sub(vec![sub_section("inner", 0.0, 1.0, 0.0, 1.0)]);
+        let mut root = sequence(
+            vec![
+                in_folder(beats(), "a"),
+                in_folder(section_track("fx", "", sub), "a"),
+                in_folder(float_track("fade", "ui", "opacity", 1.0), "b"),
+            ],
+            vec![],
+        );
+        root.folders = vec![TrackFolder::new("a"), TrackFolder::new("b")];
+        let counts = |root: &Sequence, library: &SequenceLibrary| {
+            (
+                root.flat_events(Some(library)).len(),
+                root.flat_markers(Some(library)).len(),
+                root.sub_passes(0.5, library).len(),
+            )
+        };
+        assert_eq!(counts(&root, &library), (2, 1, 1));
+        assert_eq!(root.flat_events(None).len(), 1);
+        let mut muted = root.clone();
+        muted.folders[0].muted = true;
+        assert_eq!(counts(&muted, &library), (0, 0, 0), "muted");
+        assert!(muted.flat_events(None).is_empty());
+        let mut soloed = root.clone();
+        soloed.folders[1].solo = true;
+        assert_eq!(counts(&soloed, &library), (0, 0, 0), "another folder is soloed");
+        // A folder of the sub-sequence mutes its own event track. Markers sit on no track.
+        inner.folders[0].muted = true;
+        library.insert("inner", inner);
+        assert_eq!(
+            counts(&root, &library),
+            (1, 1, 1),
+            "muted inside the sub-sequence"
+        );
     }
 }

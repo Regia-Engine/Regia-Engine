@@ -180,7 +180,15 @@ pub struct SoundHeader {
 /// [`AudioError::LoadFailed`] when the container is not recognised or has no audio track or
 /// rate, [`AudioError::SampleRateTooHigh`] past [`MAX_SOUND_SAMPLE_RATE`].
 pub fn probe_sound_header(bytes: &[u8], label: &str) -> Result<SoundHeader, AudioError> {
-    unwind_guard(label, || probe_header(bytes, label))
+    let source = Box::new(std::io::Cursor::new(bytes.to_vec()));
+    unwind_guard(label, || probe_header(source, label))
+}
+
+/// [`probe_sound_header`] of a file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_sound_file(path: &str) -> Result<SoundHeader, AudioError> {
+    let file = std::fs::File::open(path).map_err(|e| load_err(path, e))?;
+    unwind_guard(path, || probe_header(Box::new(file), path))
 }
 
 /// Runs a third-party decoder call, turning a panic in it into [`AudioError::LoadFailed`].
@@ -199,8 +207,8 @@ fn unwind_guard<T>(label: &str, f: impl FnOnce() -> Result<T, AudioError>) -> Re
     })
 }
 
-fn probe_header(bytes: &[u8], label: &str) -> Result<SoundHeader, AudioError> {
-    let stream = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes.to_vec())), Default::default());
+fn probe_header(source: Box<dyn MediaSource>, label: &str) -> Result<SoundHeader, AudioError> {
+    let stream = MediaSourceStream::new(source, Default::default());
     let reader = symphonia::default::get_probe()
         .probe(
             &Default::default(),

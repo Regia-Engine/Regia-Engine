@@ -23,10 +23,17 @@
 //! - C11 [`wall_push`]: [`regia_world_geom::compat::wall_push::DiscWallPush`] under its fixture
 //!   values against reference copies of the hull ground step, passage confine, kinematic ground pass,
 //!   hull slide and pace clamp (`wall_push_*`), on the trait route too, with the bounds applied last.
+//! - C12 [`grid_foot`]: [`regia_world_geom::grid_foot::GridFootStep`],
+//!   [`regia_world_geom::grid_foot::SphereBuckets`] and [`regia_phys_core::query::free_spot`] under
+//!   their fixture values against reference copies of the stamped support grid, `resolve_feet`,
+//!   `slide_move`, `push_circle_out`, `push_out_of_hull_box`, `collide_on_foot`, `floor_y` and
+//!   free-spot selection (`grid_foot_matches_oracle`, `foot_*`, `sphere_buckets_*`,
+//!   `foot_character_is_stopped_by_hull_wreck_and_set_piece`).
 
 mod column_floor;
 mod float_token_roundtrip;
 mod gallery_floor;
+mod grid_foot;
 mod landing_rays;
 mod los;
 mod wall_push;

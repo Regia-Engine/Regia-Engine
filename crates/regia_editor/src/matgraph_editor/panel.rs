@@ -38,6 +38,49 @@ pub enum CanvasNode {
     Surface,
 }
 
+/// The text being typed into a [`draft_text`] field.
+#[derive(Clone, Default)]
+struct TextDraft {
+    revision: u64,
+    current: String,
+    text: String,
+}
+
+/// A single-line text field over `current`, a value the document holds: the typed text is kept
+/// between frames and returned once, when the field loses the focus holding something else.
+///
+/// The text is dropped when `current` or the document `revision` changes under it (an undo, an
+/// agent edit, another tab). `salt` tells the fields of one `ui` apart; `build` finishes the
+/// widget (width, hint).
+pub(super) fn draft_text(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    revision: u64,
+    current: &str,
+    enabled: bool,
+    build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+) -> (egui::Response, Option<String>) {
+    let id = ui.id().with(("matgraph-draft", salt));
+    let mut text = ui
+        .data(|d| d.get_temp::<TextDraft>(id))
+        .filter(|d| d.revision == revision && d.current == current)
+        .map_or_else(|| current.to_string(), |d| d.text);
+    let field = build(crate::controls::floor_singleline(ui, &mut text));
+    let response = ui.add_enabled(enabled, field);
+    if response.has_focus() {
+        let draft = TextDraft {
+            revision,
+            current: current.to_string(),
+            text,
+        };
+        ui.data_mut(|d| d.insert_temp(id, draft));
+        return (response, None);
+    }
+    ui.data_mut(|d| d.remove_temp::<TextDraft>(id));
+    let committed = (response.lost_focus() && text != current).then_some(text);
+    (response, committed)
+}
+
 /// The panel's own state (not part of the document; not undone).
 #[derive(Default)]
 pub struct PanelState {
@@ -67,6 +110,8 @@ pub struct PanelState {
     pub(crate) preview: Option<(PreviewKey, egui::TextureHandle)>,
     /// Why the preview of the current revision could not render.
     pub preview_error: Option<String>,
+    /// The failed preview's Retry was clicked: the next frame asks for the render again.
+    preview_retry: bool,
     /// The revision at which New or Open warned about unsaved work; the same button again at
     /// that revision discards it.
     discard_armed: Option<u64>,
@@ -313,6 +358,19 @@ pub(crate) enum Action {
         pos: [f32; 2],
         /// The wire it takes.
         from: Option<WireFrom>,
+    },
+    /// Splice `kind` into the wire from `source` into `slot` of `target` (`None` is the surface).
+    SpliceAdd {
+        /// Node kind.
+        kind: String,
+        /// Graph position.
+        pos: [f32; 2],
+        /// The wire's output node.
+        source: String,
+        /// The wire's input node. `None` is the surface sink.
+        target: Option<String>,
+        /// The input slot the wire lands on.
+        slot: String,
     },
     /// Set a typed row of a node.
     SetField {
@@ -770,11 +828,18 @@ impl Viewer<'_> {
     }
 
     /// The node search inside a canvas menu: a filter field and the matching kinds; a pick
-    /// (or Enter) adds the first match at `pos`, wired to `from`.
-    fn search_menu(&mut self, ui: &mut egui::Ui, pos: egui::Pos2, from: Option<WireFrom>) {
-        ui.label(match &from {
-            Some(_) => "Add a node on this wire",
-            None => "Add node",
+    /// (or Enter) adds the first match at `pos`, wired to `from`. `splice` inserts the node
+    /// into an existing wire instead.
+    fn search_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        pos: egui::Pos2,
+        from: Option<WireFrom>,
+        splice: Option<(String, Option<String>, String)>,
+    ) {
+        ui.label(match (&from, &splice) {
+            (Some(_), _) | (_, Some(_)) => "Add a node on this wire",
+            _ => "Add node",
         });
         let function = matches!(self.doc.mode, DocMode::Function(_));
         let list = crate::graph_kit::search::SearchList {
@@ -785,13 +850,27 @@ impl Viewer<'_> {
             empty: Some("no kind matches"),
             width: Some(180.0),
         };
-        let kinds = |query: &str| super::search::search_kinds(query, from.as_ref(), function);
+        let filter = match &splice {
+            Some((source, _, _)) => Some(WireFrom::Output(source.clone())),
+            None => from.clone(),
+        };
+        let kinds = |query: &str| super::search::search_kinds(query, filter.as_ref(), function);
         if let Some(kind) = list.show(ui, &mut *self.wire_query, kinds, |k| (*k).to_string()) {
-            self.actions.push(Action::SearchAdd {
-                kind: kind.to_string(),
-                pos: [pos.x, pos.y],
-                from: from.clone(),
-            });
+            if let Some((source, target, slot)) = splice {
+                self.actions.push(Action::SpliceAdd {
+                    kind: kind.to_string(),
+                    pos: [pos.x, pos.y],
+                    source,
+                    target,
+                    slot,
+                });
+            } else {
+                self.actions.push(Action::SearchAdd {
+                    kind: kind.to_string(),
+                    pos: [pos.x, pos.y],
+                    from,
+                });
+            }
             ui.close();
         }
     }
@@ -1269,7 +1348,10 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
                     let mut edited = value;
                     let changed = param_value_ui(ui, &mut edited);
                     let clear = ui
-                        .small_button(tr!("ed-matgraph-editor-clear-override", "Clear override"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-matgraph-editor-clear-override", "Clear override"),
+                        ))
                         .clicked();
                     if changed && edited.is_finite() {
                         self.pending.push(PendingEdit::new(
@@ -1286,7 +1368,10 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
                 }
                 (None, Some(default)) => {
                     if ui
-                        .small_button(tr!("ed-matgraph-editor-override", "Override"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-matgraph-editor-override", "Override"),
+                        ))
                         .clicked()
                     {
                         let param = param.clone();
@@ -1302,7 +1387,10 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
         if let Some(stale) = self.diag.stale.iter().find(|s| s.node == name) {
             ui.colored_label(self.accents.log_warn, stale.message());
             if ui
-                .small_button(tr!("ed-matgraph-editor-fix-signature", "Fix signature"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-matgraph-editor-fix-signature", "Fix signature"),
+                ))
                 .clicked()
             {
                 self.actions.push(Action::Fix(Some(name.clone())));
@@ -1423,9 +1511,11 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
         !self.read_only() && !on_rerouted
     }
 
-    fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut egui::Ui, _snarl: &mut Snarl<CanvasNode>) {
+    fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut egui::Ui, snarl: &mut Snarl<CanvasNode>) {
+        // `pos` is graph space. A node placed on a drawn wire is spliced into that wire.
         // `Input` only exists inside material functions (the search leaves it out elsewhere).
-        self.search_menu(ui, pos, None);
+        let splice = material_wire_under(self.doc, &self.diag.signatures, snarl, &self.pins, pos);
+        self.search_menu(ui, pos, None, splice);
         ui.separator();
         if ui.button(tr!("ed-matgraph-editor-paste", "Paste")).clicked() {
             self.actions.push(Action::Paste([pos.x, pos.y]));
@@ -1465,7 +1555,7 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
                 })
             }),
         };
-        self.search_menu(ui, pos, from);
+        self.search_menu(ui, pos, from, None);
     }
 
     fn current_transform(
@@ -1688,18 +1778,32 @@ pub fn matgraph_editor_panel(ui: &mut egui::Ui, world: &mut World, device: Optio
         world.init_resource::<MatGraphEditor>();
     }
     let root = super::project_root(world);
-    let (undo, redo) = world
-        .get_resource::<crate::command::UndoStack>()
-        .map(|s| (s.next_undo(), s.next_redo()))
-        .unwrap_or_default();
+    let (undo, redo) = crate::command::next_in_panel(world, crate::shell::Panel::MaterialGraph);
     let mut pending = Vec::new();
     let mut actions = Vec::new();
     world.resource_scope(|world, mut editor: Mut<MatGraphEditor>| {
         let editor = &mut *editor;
+        let tier = {
+            let scheme = world
+                .get_resource::<regia_matgraph::MaterialQualityScheme>()
+                .cloned()
+                .unwrap_or_default();
+            let level = editor
+                .ui
+                .parity
+                .quality_level
+                .clone()
+                .unwrap_or_else(|| scheme.selected.clone());
+            scheme
+                .tier_for_level(&level)
+                .unwrap_or(regia_matgraph::HIGH_BRANCH_TIER)
+                .to_string()
+        };
+        editor.ui.parity.quality_tier = tier;
         if editor.root.is_none() {
             editor.root = root;
         }
-        let shared = super::shared_values_panel::snapshot(world, &editor.doc.graph);
+        let shared = super::shared_values_panel::snapshot(world, &editor.doc.graph, editor.revision);
         let sets = world
             .get_resource::<regia_matgraph::SharedMaterialValues>()
             .map(|values| values.param_sets_map())
@@ -1734,8 +1838,8 @@ pub fn matgraph_editor_panel(ui: &mut egui::Ui, world: &mut World, device: Optio
     }
 }
 
-/// New and Open replace the document: with unsaved work the first press warns and the second
-/// goes ahead. An edit in between takes the warning back.
+/// New and Open replace the document and Close tab drops it: with unsaved work the first press
+/// warns and the second goes ahead. An edit in between takes the warning back.
 fn may_replace_document(editor: &mut MatGraphEditor) -> bool {
     if !editor.has_unsaved_work() || editor.ui.discard_armed == Some(editor.revision) {
         return true;
@@ -1848,7 +1952,7 @@ fn select_only(world: &mut World, nodes: Vec<String>) {
 
 fn perform(world: &mut World, action: Action) {
     let replaces = match &action {
-        Action::New => true,
+        Action::New | Action::CloseTab => true,
         Action::Open(p) => p.ends_with(".matgraph.ron") || !p.ends_with(".ron"),
         _ => false,
     };
@@ -1857,11 +1961,19 @@ fn perform(world: &mut World, action: Action) {
     }
     let result = match action {
         Action::Undo => {
-            crate::command::undo_world(world);
+            crate::command::step_panel(
+                world,
+                crate::shell::Panel::MaterialGraph,
+                crate::command::HistoryDirection::Undo,
+            );
             Ok(())
         }
         Action::Redo => {
-            crate::command::redo_world(world);
+            crate::command::step_panel(
+                world,
+                crate::shell::Panel::MaterialGraph,
+                crate::command::HistoryDirection::Redo,
+            );
             Ok(())
         }
         Action::New => {
@@ -1917,6 +2029,18 @@ fn perform(world: &mut World, action: Action) {
                 .map(|_| ())
         }
         Action::SearchAdd { kind, pos, from } => super::search_add(world, &kind, pos, from).map(|name| {
+            let mut editor = world.resource_mut::<MatGraphEditor>();
+            editor.ui.multi.clear();
+            editor.ui.selected = Some(name);
+            editor.ui.search = None;
+        }),
+        Action::SpliceAdd {
+            kind,
+            pos,
+            source,
+            target,
+            slot,
+        } => super::splice_add(world, &kind, pos, &source, target.as_deref(), &slot).map(|name| {
             let mut editor = world.resource_mut::<MatGraphEditor>();
             editor.ui.multi.clear();
             editor.ui.selected = Some(name);
@@ -2138,7 +2262,10 @@ fn draw(
                 }
             }
             if ui
-                .small_button(tr!("ed-matgraph-editor-close-tab", "Close tab"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-matgraph-editor-close-tab", "Close tab"),
+                ))
                 .on_hover_text(tr!(
                     "ed-matgraph-editor-close-the-active-tab-unsaved",
                     "Close the active tab (unsaved edits are dropped)"
@@ -2156,7 +2283,7 @@ fn draw(
             actions.push(Action::New);
         }
         let field = ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.path_field)
+            crate::controls::floor_singleline(ui, &mut editor.ui.path_field)
                 .hint_text(tr!(
                     "ed-matgraph-editor-assets-matgraph-ron-matfunc-ron",
                     "assets/….matgraph.ron / .matfunc.ron / .matinst.ron"
@@ -2648,7 +2775,7 @@ fn canvas_ui(
     comment_text_ui(ui, editor, comment_text, pending);
     editor.ui.wire_query = wire_query;
     editor.ui.to_global = to_global;
-    wire_feedback(
+    if wire_feedback(
         ui.ctx(),
         editor,
         &snarl,
@@ -2656,8 +2783,20 @@ fn canvas_ui(
         &pins,
         pending,
         canvas_edits,
-    );
+    ) {
+        // A relink replaces snarl's surface connect, which would otherwise be its own undo.
+        actions.retain(|action| !matches!(action, Action::SetOutput { from: Some(_), .. }));
+    }
     wire_clicks(ui, editor, &response, pending);
+    if let Some(payload) = response.dnd_release_payload::<crate::dnd::ContentDrag>()
+        && crate::inspector::impls::asset_drop_verdict("texture, *.matfunc.ron", &payload.path, payload.kind)
+            .is_ok()
+    {
+        let path = payload.path.clone();
+        pending.push(PendingEdit::new("drop asset", None, move |d| {
+            super::drop_asset(d, &path)
+        }));
+    }
     if let Some(at) = clip::cursor(&response, editor.ui.to_global.unwrap_or_default()) {
         editor.ui.clipboard_at = at;
     }
@@ -2779,6 +2918,102 @@ fn input_pins(
         }
     }
     out
+}
+
+/// The document wire under `at` (graph space): `(source node, input node or the surface, slot)`.
+fn material_wire_under(
+    doc: &MatGraphDoc,
+    sigs: &BTreeMap<String, Signature>,
+    snarl: &Snarl<CanvasNode>,
+    pins: &Mutex<PinMap>,
+    at: egui::Pos2,
+) -> Option<(String, Option<String>, String)> {
+    // The material canvas records pins in its own map. The graph kit's lock takes the shared map.
+    let recorded = {
+        let map = pins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inputs: Vec<_> = map.inputs.iter().map(|(id, (at, _))| (*id, *at)).collect();
+        inputs.sort_by_key(|(id, _)| (id.node.0, id.input));
+        let mut outputs: Vec<_> = map.outputs.iter().map(|(id, (at, _))| (*id, *at)).collect();
+        outputs.sort_by_key(|(id, _)| (id.node.0, id.output));
+        inputs
+            .into_iter()
+            .map(|(id, at)| (overlay::PinKey::In(id), at))
+            .chain(outputs.into_iter().map(|(id, at)| (overlay::PinKey::Out(id), at)))
+            .collect::<Vec<_>>()
+    };
+    let wires = doc_wires(doc, sigs, snarl)
+        .into_iter()
+        .filter_map(|(out, inp, target, slot)| {
+            let source = match snarl.get_node(out.node)? {
+                CanvasNode::Node(name) => name.clone(),
+                CanvasNode::Surface => return None,
+            };
+            let a = crate::graph_kit::interaction::recorded_pos(&recorded, overlay::PinKey::Out(out))?;
+            let b = crate::graph_kit::interaction::recorded_pos(&recorded, overlay::PinKey::In(inp))?;
+            let target = match target {
+                CanvasNode::Node(name) => Some(name),
+                CanvasNode::Surface => None,
+            };
+            Some(((source, target, slot), a, b))
+        });
+    crate::graph_kit::interaction::wire_under(at, wires)
+}
+
+/// The input pin's owner and slot name. The surface sink has no node name.
+fn pin_slot(
+    doc: &MatGraphDoc,
+    sigs: &BTreeMap<String, Signature>,
+    snarl: &Snarl<CanvasNode>,
+    pin: InPinId,
+) -> Option<(CanvasNode, String)> {
+    let value = snarl.get_node(pin.node)?.clone();
+    let slot = match &value {
+        CanvasNode::Node(name) => {
+            let node = doc.graph.nodes.get(name)?;
+            slot_names_with(doc, sigs, node).get(pin.input).cloned()?
+        }
+        CanvasNode::Surface => doc.sink_slots().get(pin.input).cloned()?,
+    };
+    Some((value, slot))
+}
+
+/// The node that owns an output pin. The surface sink has no output.
+fn output_name(snarl: &Snarl<CanvasNode>, pin: OutPinId) -> Option<String> {
+    match snarl.get_node(pin.node)? {
+        CanvasNode::Node(name) => Some(name.clone()),
+        CanvasNode::Surface => None,
+    }
+}
+
+/// One undo step that moves the wire `old` onto `new`.
+fn material_relink_edit(
+    doc: &MatGraphDoc,
+    sigs: &BTreeMap<String, Signature>,
+    snarl: &Snarl<CanvasNode>,
+    old: (OutPinId, InPinId),
+    new: (OutPinId, InPinId),
+) -> Option<PendingEdit> {
+    let (old_owner, old_slot) = pin_slot(doc, sigs, snarl, old.1)?;
+    let new_source = output_name(snarl, new.0)?;
+    let (new_owner, new_slot) = pin_slot(doc, sigs, snarl, new.1)?;
+    let old_target = match old_owner {
+        CanvasNode::Node(name) => Some(name),
+        CanvasNode::Surface => None,
+    };
+    let new_target = match new_owner {
+        CanvasNode::Node(name) => Some(name),
+        CanvasNode::Surface => None,
+    };
+    Some(PendingEdit::new("relink wire", None, move |d| {
+        super::search::relink_wired(
+            d,
+            old_target.as_deref(),
+            &old_slot,
+            &new_source,
+            new_target.as_deref(),
+            &new_slot,
+        )
+    }))
 }
 
 /// One document wire on the canvas: its two pins, the input's owner and the input's slot.
@@ -2934,7 +3169,7 @@ fn wire_feedback(
     pins: &Mutex<PinMap>,
     pending: &mut Vec<PendingEdit>,
     canvas_edits: usize,
-) {
+) -> bool {
     use crate::graph_kit::connect_feedback::PointerRead;
     let to_global = editor.ui.to_global.unwrap_or_default();
     let recorded: Vec<(overlay::PinKey, egui::Pos2)> = {
@@ -2956,27 +3191,47 @@ fn wire_feedback(
     let mut memo = BTreeMap::new();
     let doc = &editor.doc;
     let feedback = &mut editor.ui.feedback;
+    let read_only = matches!(doc.mode, DocMode::Instance(_));
+    let remotes = |pin: overlay::PinKey| -> Vec<overlay::PinKey> {
+        wires_on(wires(), pin)
+            .into_iter()
+            .map(|(out, inp, ..)| match pin {
+                overlay::PinKey::In(_) => overlay::PinKey::Out(out),
+                overlay::PinKey::Out(_) => overlay::PinKey::In(inp),
+            })
+            .collect()
+    };
+    if let Some(stroke) = crate::graph_kit::interaction::take_released_stroke(
+        ctx,
+        egui::Id::new("material-wire-cut"),
+        &read,
+        to_global,
+        &recorded,
+        remotes,
+    ) && !read_only
+    {
+        let ends = wires().iter().filter_map(|wire| {
+            let a = crate::graph_kit::interaction::recorded_pos(&recorded, overlay::PinKey::Out(wire.0))?;
+            let b = crate::graph_kit::interaction::recorded_pos(&recorded, overlay::PinKey::In(wire.1))?;
+            Some((wire.clone(), a, b))
+        });
+        let cut = crate::graph_kit::interaction::plan_cut(&stroke, ends);
+        if !cut.is_empty() {
+            pending.push(unwire_edit("cut wires", cut));
+        }
+    }
     feedback.update(
         &read,
         to_global,
         editor.revision,
         &recorded,
-        |pin| {
-            wires_on(wires(), pin)
-                .into_iter()
-                .map(|(out, inp, ..)| match pin {
-                    overlay::PinKey::In(_) => overlay::PinKey::Out(out),
-                    overlay::PinKey::Out(_) => overlay::PinKey::In(inp),
-                })
-                .collect()
-        },
+        remotes,
         |out, inp| match (snarl.get_node(out.node), snarl.get_node(inp.node)) {
             (Some(CanvasNode::Node(from)), Some(to)) => mat_verdict(doc, &mut memo, from, to),
             _ => Ok(()),
         },
     );
     feedback.paint(ctx, to_global, &recorded);
-    let read_only = matches!(doc.mode, DocMode::Instance(_));
     if let Some(pin) = feedback.take_break(&read, to_global, &recorded)
         && !read_only
     {
@@ -2985,8 +3240,25 @@ fn wire_feedback(
             pending.push(unwire_edit("break wires", on_pin));
         }
     }
+    if !read_only
+        && let Some(relink) = crate::graph_kit::interaction::take_released_relink(
+            ctx,
+            egui::Id::new("material-wire-cut"),
+            &read,
+        )
+        && let Some((old, new)) = crate::graph_kit::interaction::relink_pair(&relink)
+        && let Some(edit) = material_relink_edit(doc, sigs, snarl, old, new)
+    {
+        // Snarl's connect (or a surface `SetOutput`) is its own undo. A relink replaces it
+        // with one disconnect-and-connect. A release off a pin leaves the existing yank.
+        let tail = pending.split_off(canvas_edits);
+        pending.extend(tail.into_iter().filter(|edit| edit.label != "connect"));
+        pending.push(edit);
+        editor.ui.invalidate_canvas();
+        return true;
+    }
     let Some((yank, _)) = feedback.take_yank_release(&read, to_global, &recorded) else {
-        return;
+        return false;
     };
     // Snarl dropped an output's wires itself as the drag started; a release on another output
     // rewires their inputs ("connect" replaces each input's source), a release elsewhere unwires them.
@@ -3000,6 +3272,7 @@ fn wire_feedback(
         }
         editor.ui.invalidate_canvas();
     }
+    false
 }
 
 /// Pointer distance (canvas points) within which a press is on an input pin.
@@ -3316,7 +3589,7 @@ fn comment_text_ui(
         .fixed_pos(at)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(width));
+            let field = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(width));
             if !field.has_focus() && !field.lost_focus() {
                 field.request_focus();
             }
@@ -3576,7 +3849,10 @@ fn comments_ui(
     .id_salt("matgraph-comments")
     .show(ui, |ui| {
         if ui
-            .small_button(tr!("ed-matgraph-editor-add-comment", "Add comment"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-matgraph-editor-add-comment", "Add comment"),
+            ))
             .clicked()
         {
             actions.push(Action::AddComment);
@@ -3594,7 +3870,7 @@ fn comments_ui(
                         ui.horizontal(|ui| {
                             let mut text = comment.text.clone();
                             if ui
-                                .add(egui::TextEdit::singleline(&mut text).desired_width(120.0))
+                                .add(crate::controls::floor_singleline(ui, &mut text).desired_width(120.0))
                                 .changed()
                             {
                                 pending.push(PendingEdit::new(
@@ -3616,7 +3892,7 @@ fn comments_ui(
                                 ));
                             }
                             if ui
-                                .small_button("\u{1f5d9}")
+                                .add(crate::controls::floor_button(ui, "\u{1f5d9}"))
                                 .on_hover_text(tr!(
                                     "ed-matgraph-editor-remove-the-comment",
                                     "Remove the comment"
@@ -3685,7 +3961,10 @@ fn comments_ui(
                     len = reroute.points.len()
                 ));
                 if ui
-                    .small_button(tr!("ed-matgraph-editor-clear", "Clear"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-matgraph-editor-clear", "Clear"),
+                    ))
                     .clicked()
                 {
                     let (to, slot) = (reroute.to.clone(), reroute.slot.clone());
@@ -3763,7 +4042,7 @@ fn signature_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor, pending: &mut Ve
     );
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-matgraph-editor-outputs", "Outputs"));
-        ui.add(egui::TextEdit::singleline(outputs).desired_width(f32::INFINITY))
+        ui.add(crate::controls::floor_singleline(ui, outputs).desired_width(f32::INFINITY))
             .labelled_by(label.id);
     });
     if ui
@@ -3836,16 +4115,17 @@ fn instance_ui(
                     d.set_texture_override(&name, path.as_deref())
                 }));
             }
-            let mut text = instance
-                .textures
-                .get(&decl.name)
-                .cloned()
-                .unwrap_or_else(|| decl.path.clone());
-            let response = crate::a11y_audit::name(
-                ui.add_enabled(
-                    instance.textures.contains_key(&decl.name),
-                    egui::TextEdit::singleline(&mut text).desired_width(160.0),
-                ),
+            let overridden = instance.textures.get(&decl.name);
+            let (response, typed) = draft_text(
+                ui,
+                ("instance-texture", &decl.name),
+                editor.revision,
+                overridden.unwrap_or(&decl.path),
+                overridden.is_some(),
+                |field| field.desired_width(160.0),
+            );
+            crate::a11y_audit::name(
+                response,
                 egui::WidgetType::TextEdit,
                 &tr!(
                     "ed-matgraph-editor-texture-2",
@@ -3853,7 +4133,7 @@ fn instance_ui(
                     name = decl.name
                 ),
             );
-            if response.lost_focus() && instance.textures.get(&decl.name) != Some(&text) {
+            if let Some(text) = typed {
                 let name = decl.name.clone();
                 pending.push(PendingEdit::new("instance texture", None, move |d| {
                     d.set_texture_override(&name, Some(&text))
@@ -3927,13 +4207,13 @@ fn collapse_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor, actions: &mut Vec
         .get_or_insert_with(|| ("collapsed".to_string(), String::new()));
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-matgraph-editor-name", "Name"));
-        ui.add(egui::TextEdit::singleline(&mut form.0).desired_width(140.0))
+        ui.add(crate::controls::floor_singleline(ui, &mut form.0).desired_width(140.0))
             .labelled_by(label.id);
     });
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-matgraph-editor-file", "File"));
         ui.add(
-            egui::TextEdit::singleline(&mut form.1)
+            crate::controls::floor_singleline(ui, &mut form.1)
                 .hint_text(tr!(
                     "ed-matgraph-editor-inline-or-assets-matfunc-ron",
                     "inline, or assets/….matfunc.ron"
@@ -4019,7 +4299,7 @@ fn preview_ui(
             }
         }
     }
-    let stale = editor.ui.preview.as_ref().is_none_or(|(have, _)| *have != want);
+    let stale = editor.ui.preview_retry || editor.ui.preview.as_ref().is_none_or(|(have, _)| *have != want);
     let job_key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4101,6 +4381,7 @@ fn preview_ui(
     } else if stale && !diag.ok {
         editor.ui.preview_error = Some("fix the errors to update the preview".into());
     }
+    editor.ui.preview_retry = false;
     if let Some((_, texture)) = &editor.ui.preview {
         let response =
             ui.add(egui::Image::new((texture.id(), egui::vec2(side, side))).sense(egui::Sense::drag()));
@@ -4115,7 +4396,15 @@ fn preview_ui(
         });
     }
     if let Some(err) = &editor.ui.preview_error {
-        ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.log_warn, err);
+        let color = crate::theme::ui_tokens(ui.ctx()).accents.log_warn;
+        // A render that failed offers Retry (ADR-16010); a graph with errors needs a fix first.
+        if !diag.ok {
+            ui.colored_label(color, err);
+        } else if crate::preview_worker::failure_row(ui, err, color) {
+            editor.ui.preview_job.forget();
+            editor.ui.preview_error = None;
+            editor.ui.preview_retry = true;
+        }
     }
     super::cost::stats_strip_ui(ui, editor, diag.key);
 }
@@ -4150,6 +4439,38 @@ fn tier_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor) {
         );
         // The badge: which tier the image shows.
         ui.colored_label(accents.active, format!("[{shown}]"));
+        ui.label(tr!("ed-matgraph-editor-quality", "Quality"));
+        let shown_level = editor
+            .ui
+            .parity
+            .quality_level
+            .clone()
+            .unwrap_or_else(|| tr!("ed-matgraph-editor-scheme", "Scheme"));
+        let quality = egui::ComboBox::from_id_salt("matgraph-preview-quality")
+            .selected_text(shown_level.as_str())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut editor.ui.parity.quality_level,
+                    None,
+                    tr!("ed-matgraph-editor-scheme", "Scheme"),
+                );
+                for level in regia_matgraph::QUALITY_LEVEL_NAMES {
+                    ui.selectable_value(
+                        &mut editor.ui.parity.quality_level,
+                        Some(level.to_string()),
+                        level,
+                    );
+                }
+            })
+            .response;
+        crate::a11y_audit::name(
+            quality,
+            egui::WidgetType::ComboBox,
+            &tr!("ed-matgraph-editor-quality-level", "Quality level"),
+        );
+        if !editor.ui.parity.quality_tier.is_empty() {
+            ui.weak(editor.ui.parity.quality_tier.as_str());
+        }
     });
     if let Some(node) = editor.ui.parity.pinned.clone() {
         ui.horizontal(|ui| {
@@ -4162,7 +4483,10 @@ fn tier_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor) {
                 ),
             );
             let unpin = crate::a11y_audit::name(
-                ui.small_button(tr!("ed-matgraph-editor-unpin", "Unpin")),
+                ui.add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-matgraph-editor-unpin", "Unpin"),
+                )),
                 egui::WidgetType::Button,
                 &tr!(
                     "ed-matgraph-editor-show-the-material-again",
@@ -4230,7 +4554,10 @@ pub fn preview_controls_ui(
             }
         }
         if ui
-            .small_button(tr!("ed-matgraph-editor-reset-view", "reset view"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-matgraph-editor-reset-view", "reset view"),
+            ))
             .clicked()
         {
             *view = crate::material_editor::PreviewView::default();
@@ -4238,7 +4565,7 @@ pub fn preview_controls_ui(
     });
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(mesh_field)
+            crate::controls::floor_singleline(ui, mesh_field)
                 .hint_text(tr!("ed-matgraph-editor-assets-glb-gltf", "assets/….glb / .gltf"))
                 .desired_width(150.0),
         );
@@ -4295,7 +4622,7 @@ fn inspector_ui(
     }
     ui.horizontal(|ui| {
         ui.label(node.kind());
-        let field = ui.add(egui::TextEdit::singleline(&mut editor.ui.rename).desired_width(140.0));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut editor.ui.rename).desired_width(140.0));
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -4463,9 +4790,15 @@ fn typed_rows_ui(
                     }
                 }
                 (FieldKind::Channels, FieldValue::Text(current)) => {
-                    let mut letters = current.clone();
-                    let response = ui.add(egui::TextEdit::singleline(&mut letters).desired_width(60.0));
-                    if response.lost_focus() && letters != *current {
+                    let (_, typed) = draft_text(
+                        ui,
+                        ("channels", name, row.name),
+                        editor.revision,
+                        current,
+                        true,
+                        |field| field.desired_width(60.0),
+                    );
+                    if let Some(letters) = typed {
                         if super::inspector::valid_channels(&letters) {
                             actions.push(Action::SetField {
                                 node: name.to_string(),
@@ -4483,7 +4816,7 @@ fn typed_rows_ui(
                         .typed_text
                         .entry(row.name)
                         .or_insert_with(|| current.clone());
-                    let response = ui.add(egui::TextEdit::singleline(text).desired_width(160.0));
+                    let response = ui.add(crate::controls::floor_singleline(ui, text).desired_width(160.0));
                     let response = crate::a11y_audit::name(
                         response,
                         egui::WidgetType::TextEdit,
@@ -4601,21 +4934,31 @@ fn param_default_ui(ui: &mut egui::Ui, editor: &MatGraphEditor, param: &str, pen
 }
 
 /// The image files under the project's `assets/` (project-relative, at most 400), for the
-/// texture picker.
+/// texture picker. Linked folders are followed, each folder once whatever links lead to it, and
+/// folders before links, so a link back into `assets/` adds nothing.
 fn project_images(root: Option<&std::path::Path>) -> Vec<String> {
     let Some(root) = root else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut stack = vec![root.join("assets")];
-    while let Some(dir) = stack.pop() {
+    let mut links = Vec::new();
+    let mut entered = BTreeSet::new();
+    while let Some(dir) = stack.pop().or_else(|| links.pop()) {
+        if !dir.canonicalize().is_ok_and(|real| entered.insert(real)) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                if path.is_symlink() {
+                    links.push(path);
+                } else {
+                    stack.push(path);
+                }
             } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
                 && ["png", "jpg", "jpeg", "tga", "bmp", "hdr", "exr", "ktx2", "dds"]
                     .contains(&ext.to_ascii_lowercase().as_str())
@@ -4750,7 +5093,10 @@ fn reroute_buttons_ui(
     ui.horizontal_wrapped(|ui| {
         ui.weak(tr!("ed-matgraph-editor-reroute", "reroute:"));
         for (slot, from) in wired {
-            if ui.small_button(format!("+ {slot}")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(ui, format!("+ {slot}")))
+                .clicked()
+            {
                 let a = positions.get(&from).copied().unwrap_or([0.0, 0.0]);
                 let b = positions.get(name).copied().unwrap_or([0.0, 0.0]);
                 let mut points = editor
@@ -6450,5 +6796,145 @@ mod tests {
         );
         crate::command::undo_world(&mut world);
         assert_eq!(world.resource::<MatGraphEditor>().doc, d, "undo wires it again");
+    }
+
+    /// Close tab asks once before it drops unsaved edits, as New and Open do.
+    #[test]
+    fn close_tab_warns_before_dropping_unsaved_work() {
+        let mut world = World::new();
+        world.insert_resource(crate::command::UndoStack::new());
+        let mut editor = MatGraphEditor::default();
+        editor.new_graph(None);
+        world.insert_resource(editor);
+        super::super::edit(&mut world, "add", None, |d| {
+            d.add_node(Some("t"), Node::Time, None).map(|_| ())
+        })
+        .expect("edit");
+        perform(&mut world, Action::CloseTab);
+        {
+            let editor = world.resource::<MatGraphEditor>();
+            assert!(editor.doc.graph.nodes.contains_key("t"));
+            assert!(editor.toast.contains("unsaved"), "{}", editor.toast);
+            assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 1);
+        }
+        perform(&mut world, Action::CloseTab);
+        assert!(
+            !world.resource::<MatGraphEditor>().is_open(),
+            "the second press closes"
+        );
+    }
+
+    /// A swizzle's channels are typed over several frames and committed once on Enter; bad letters
+    /// are refused and the field shows the stored value again.
+    #[test]
+    fn swizzle_channels_edit_survives_frames_and_commits() {
+        use crate::canvas_keys::test_input::{frame, key, text};
+        use egui::{Key, Modifiers};
+        let mut world = World::new();
+        world.insert_resource(crate::command::UndoStack::new());
+        let mut editor = MatGraphEditor::default();
+        editor.new_graph(None);
+        let swizzle = |channels: &str| Node::Swizzle {
+            input: "v".into(),
+            channels: channels.into(),
+        };
+        editor.doc.graph.nodes.insert("sw".into(), swizzle("rgb"));
+        world.insert_resource(editor);
+        for (typed, stored) in [("zyx", "zyx"), ("q!", "zyx")] {
+            let ctx = egui::Context::default();
+            let mut draw = |events| {
+                let mut editor = world.remove_resource::<MatGraphEditor>().expect("editor");
+                let node = editor.doc.graph.nodes["sw"].clone();
+                let mut actions = Vec::new();
+                frame(&ctx, [400.0, 120.0], events, |ui| {
+                    typed_rows_ui(ui, &mut editor, "sw", &node, &mut Vec::new(), &mut actions);
+                });
+                world.insert_resource(editor);
+                for action in actions {
+                    perform(&mut world, action);
+                }
+            };
+            draw(vec![]);
+            draw(vec![key(Key::Tab, Modifiers::NONE)]);
+            draw(vec![]);
+            assert!(ctx.memory(|m| m.focused().is_some()), "the field is focused");
+            draw(vec![key(Key::A, Modifiers::COMMAND)]);
+            draw(vec![text(typed)]);
+            draw(vec![]);
+            draw(vec![key(Key::Enter, Modifiers::NONE)]);
+            draw(vec![]);
+            assert_eq!(
+                world.resource::<MatGraphEditor>().doc.graph.nodes["sw"],
+                swizzle(stored),
+                "typed {typed}"
+            );
+        }
+        assert!(
+            world
+                .resource::<MatGraphEditor>()
+                .toast
+                .contains("bad swizzle `q!`")
+        );
+    }
+
+    /// An instance's texture override path is typed over several frames and committed on Enter.
+    #[test]
+    fn instance_texture_path_edit_survives_frames_and_commits() {
+        use crate::canvas_keys::test_input::{frame, key, tab_to, text};
+        use egui::{Key, Modifiers};
+        let dir = regia_test_utils::unique_temp_dir("matgraph-inst-texture");
+        let parent = dir.join("p.matgraph.ron");
+        let mut graph = regia_matgraph::MaterialGraph::new("p");
+        graph.textures.push(regia_matgraph::TextureDecl {
+            name: "albedo".into(),
+            path: "a.png".into(),
+            color_space: regia_matgraph::ColorSpace::Srgb,
+        });
+        std::fs::write(&parent, graph.to_ron().expect("ron")).expect("parent");
+        let mut editor = MatGraphEditor::default();
+        editor
+            .new_instance(None, &parent, "p.matgraph.ron")
+            .expect("instance");
+        editor
+            .doc
+            .set_texture_override("albedo", Some("a.png"))
+            .expect("override");
+        let ctx = egui::Context::default();
+        let size = [900.0, 500.0];
+        let mut pending = Vec::new();
+        let mut draw = |ui: &mut egui::Ui| instance_ui(ui, &mut editor, &mut pending, &mut Vec::new());
+        tab_to(&ctx, size, "Texture albedo", false, 20, &mut draw);
+        frame(&ctx, size, vec![key(Key::A, Modifiers::COMMAND)], &mut draw);
+        frame(&ctx, size, vec![text("b")], &mut draw);
+        frame(&ctx, size, vec![], &mut draw);
+        frame(&ctx, size, vec![text(".png")], &mut draw);
+        frame(&ctx, size, vec![key(Key::Enter, Modifiers::NONE)], &mut draw);
+        frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(pending.len(), 1, "one committed edit");
+        let edit = pending.pop().expect("edit");
+        (edit.change)(&mut editor.doc).expect("apply");
+        let instance = editor.doc.instance_meta().expect("instance");
+        assert_eq!(instance.textures["albedo"], "b.png");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The texture picker's scan lists each image once when a folder links back to its parent, and
+    /// still lists a linked folder outside `assets/`.
+    #[cfg(unix)]
+    #[test]
+    fn project_images_enters_each_folder_once() {
+        let dir = regia_test_utils::unique_temp_dir("matgraph-symlink-loop");
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(assets.join("tex")).expect("dirs");
+        std::fs::write(assets.join("tex/a.png"), b"").expect("image");
+        std::os::unix::fs::symlink(&assets, assets.join("loop")).expect("loop");
+        std::fs::create_dir_all(dir.join("shared")).expect("shared");
+        std::fs::write(dir.join("shared/b.png"), b"").expect("image");
+        std::os::unix::fs::symlink(dir.join("shared"), assets.join("linked")).expect("link");
+        assert_eq!(
+            project_images(Some(&dir)),
+            ["assets/linked/b.png", "assets/tex/a.png"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

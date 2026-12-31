@@ -6,15 +6,17 @@ A frame draws more than its sun and its point and spot lights (`specs/13` § 6, 
   the cascaded shadow map when its `cast_shadows` is on. The next
   three, in entity order, shade with the sun's BRDF. A fifth light is refused:
   it is counted, and the engine logs one warning per process.
-- **Extra-light shadows** (ADR-10214). On Desktop High and Ultra the first extra light whose
-  `cast_shadows` is on gets its own shadows: two orthographic cascades of 2048² texels in the shared
-  shadow atlas (to 30 m and to 200 m from the camera, or the shadow distance when that is shorter).
-  The forward pass, the visibility-buffer resolve, the terrain ground, its grass and the scatter
-  impostors read them. Other extra lights, and every extra light on Desktop Low, the Deck, the Mobile
-  tiers and the lab baseline, stay unshadowed. The tier knob is
-  `RenderProfile::extra_directional_shadows` (at most 3). Only engine meshes cast into these
-  cascades; the terrain, the grass and the scatter fields cast into the sun's cascades only. Water
-  still sees only the sun.
+- **Extra-light shadows** (ADR-10214, ADR-16567). On Desktop High and Ultra the first extra light
+  whose `cast_shadows` is on gets its own shadows: two orthographic cascades of 2048² texels in the
+  shared shadow atlas (to 30 m and to 200 m from the camera, or the shadow distance when that is
+  shorter). The forward pass, the visibility-buffer resolve, the terrain ground, its grass and the
+  scatter impostors read them. Other extra lights, and every extra light on Desktop Low, the Deck,
+  the Mobile tiers and the lab baseline, stay unshadowed. The tier knob is
+  `RenderProfile::extra_directional_shadows` (at most 3). Engine meshes, terrain, grass and scatter
+  fields all cast into these cascades. On frames with paged sun shadows, extra directional cascades
+  are also page-cached and sticky-anchored across held frames and small camera pans, redrawing only
+  dirty pages when casters move (`ShadowCacheReport::extra_cascades_drawn`,
+  `extra_cascades_skipped`, `extra_dirty_pages`). Water still sees only the sun.
 - **Ambient volumes.** An `AmbientVolume` component is a box centered on the entity's transform and
   turned by its rotation: the box's own axes bound it, so a volume turned 45 degrees covers a diagonal
   band (ADR-7275). The transform's scale multiplies `half_extents` along those axes. Every surface
@@ -74,6 +76,7 @@ per-mesh test. The GPU light passes do not apply the mask yet: a masked light st
 | `debug_view_code` | the forward shader's debug view (0 = lit), see the table below |
 | `extra_directional_paths` | the paths that shade the extra lights (`forward`, `visibility_buffer`, `mobile_forward`, `terrain`, `grass`, `scatter_impostors` (ADR-10214), `ddgi_probes`, `path_tracer`, `probe_bake_gpu`, `probe_bake_cpu`, `lightmap_bake_cpu`, `lightmap_bake_gpu`; ADR-7254; `bake_description`: a `.bake.ron` v3's `suns`, ADR-7818; `level_bake_export` and `editor_bake_panel`: the level export and the editor's bake panel write the frame's suns, ADR-10204) |
 | `sun_only_paths` | the paths that still see only the sun (`water`) |
+| `night_light` | the sky body's night light (ADR-14787): `body` = the level has a `sky_body`; `fill_lux` = the illuminance it throws on a surface facing it, lux (its authored `fill_lux`, else planet shine from the sun's direction and the body's phase; 0 without a body); `night_air_cd_m2` = the horizon luminance of the air it lights, cd/m² (`NIGHT_AIR_HORIZON` × `fill_lux` / π), the only night glow the physical sky draws; 0 when `physical_atmosphere` is false, on an airless world or without a body |
 
 On a Qualcomm Adreno phone (the `fallback_sun_shadow_pcf_only` workaround, `render.get_capabilities`) the forward
 shader is composed with `FORWARD_TRIM`, which compiles out the extra directional lights, the ambient volumes and

@@ -307,6 +307,13 @@ pub(crate) mod tests {
         );
         let script = std::fs::read_to_string(&hook).expect("hook");
         assert!(script.contains(precommit::HOOK_MARKER), "{script}");
+        // Uninstall puts back the hook that was replaced last; the older backup stays.
+        output(&HooksCommand::Uninstall(args(&dir, false))).expect("uninstalled");
+        assert_eq!(std::fs::read_to_string(&hook).expect("restored"), second);
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("first backup kept"),
+            first
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1137,3 +1137,68 @@ fn lockstep_repair_restates_the_pause_phase() {
         node.peer.pause_events
     );
 }
+
+/// An input only a host may issue is refused before it reaches a frame: from a seat it is outside
+/// the rate limit, and it would take the frame slots of the other seats' inputs.
+#[test]
+fn a_seats_host_only_inputs_reach_no_frame() {
+    let mut host = bare_host(2);
+    let mut now = 0;
+    let stamped = stamp_frames(&mut host, &mut now, 10, |host, frame, now| {
+        for k in 0..4 {
+            let sequence = frame as u64 * 4 + k + 1;
+            let issued = regia_rules::pause::IssuedCtl::seat(1, sequence, PauseCtl::SetAdmins(vec![1; 32]));
+            let record = pause::encode_record(&pause::PauseRecord::Ctl(issued)).expect("encodes");
+            let bytes = wire::encode_seat_stream(&wire::SeatStream::PauseCtl(record));
+            host.receive(SeatId(1), Lane::Stream, &bytes, now)
+                .expect("the host reads the input");
+        }
+    });
+    assert_eq!(stamped, vec![], "nothing of it is in a frame");
+    let refused = host
+        .outgoing(now)
+        .into_iter()
+        .filter(|(to, out)| *to == SeatId(1) && out.lane == Lane::Stream)
+        .filter(|(_, out)| {
+            let Ok(wire::SeatStream::PauseCtl(record)) = wire::decode_seat_stream(&out.bytes) else {
+                return false;
+            };
+            matches!(
+                pause::decode_record(&record),
+                Ok(pause::PauseRecord::Refusal {
+                    code: "pause_no_right",
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!(refused, 40, "each is answered");
+}
+
+/// The ledgers kept at the frame log's base and at the migration cache's base raise no events
+/// themselves, so they hold none however long the match runs.
+#[test]
+fn the_ledgers_behind_the_frame_log_hold_no_events() {
+    let mut rig = Rig::new(2, Wifi::Good, Some(PausePolicy::network_default()), 77, false);
+    rig.run_ticks(400);
+    rig.host
+        .pause_ctl(PauseCtl::Pause { name: "host".into() })
+        .expect("the host may pause");
+    rig.run_ticks(500);
+    rig.host.pause_ctl(PauseCtl::Resume).expect("the host may resume");
+    // Both inputs' frames have left the log and the seats' caches.
+    rig.run_ticks(600 + rig.host.config().frame_log_ticks as u64);
+    rig.settle();
+    assert!(
+        !rig.host_peer.pause_events.is_empty(),
+        "the live ledger raised them"
+    );
+    assert_eq!(rig.host.pause_base_events(), 0, "the host's base");
+    for (seat, node) in &rig.nodes {
+        let held = node
+            .seat
+            .pause_cache_clone()
+            .map_or(0, |mut p| p.drain_events().len());
+        assert_eq!(held, 0, "seat {}'s cache base", seat.0);
+    }
+}

@@ -242,7 +242,7 @@ fn new_tokens_are_64_hex_chars_and_distinct() {
 
 /// Calls `method` and answers it from a fake world on a thread (the connection thread waits
 /// for the world's answer, so the answer must run concurrently with `call`).
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 fn call_answered_by_a_thread(
     inbox: &crossbeam_channel::Receiver<regia_agent::server::Inbound>,
     client: &mut Client,
@@ -269,7 +269,7 @@ fn call_answered_by_a_thread(
 
 /// spec 23 § 2: the local socket answers a call end to end, carrying the same JSON-RPC text
 /// messages as the WebSocket path.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 #[test]
 fn spec23_sec2_local_socket_round_trips_a_call_end_to_end() {
     let dir = regia_test_utils::unique_temp_dir("agent-local-transport");
@@ -294,7 +294,7 @@ fn spec23_sec2_local_socket_round_trips_a_call_end_to_end() {
 /// JSON-RPC message is accepted. The server acknowledges every handshake (ADR-5878), so the
 /// refusal surfaces at `connect_local` itself, where `connect_project` can still fall back to
 /// the WebSocket URL.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 #[test]
 fn spec23_sec2_local_socket_refuses_a_wrong_bearer_token() {
     let dir = regia_test_utils::unique_temp_dir("agent-local-transport-token");
@@ -324,7 +324,7 @@ fn spec23_sec2_local_socket_refuses_a_wrong_bearer_token() {
 /// included), and a call the app never answers ends with `ClientError::TimedOut` instead of
 /// blocking. Two servers in one process get distinct addresses where the platform allows it
 /// (Windows pipe names carry a serial).
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 #[test]
 fn spec23_sec2_local_client_read_timeout_fires() {
     let dir = regia_test_utils::unique_temp_dir("agent-local-transport-timeout");
@@ -359,7 +359,7 @@ fn spec23_sec2_local_client_read_timeout_fires() {
 /// A live local listener holding another token (a second app in the project, or an older
 /// WebSocket-only build started after a newer one) must not lock clients out: `connect_project`
 /// falls back to the WebSocket URL the endpoint advertises.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 #[test]
 fn spec23_sec2_connect_project_falls_back_when_the_local_listener_refuses_the_token() {
     let project = regia_test_utils::unique_temp_dir("agent-local-transport-fallback");
@@ -391,7 +391,7 @@ fn spec23_sec2_connect_project_falls_back_when_the_local_listener_refuses_the_to
 
 /// A second app in the same project never unlinks the first app's live socket; its start fails
 /// (`AddrInUse`) and the first app keeps serving.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn spec23_sec2_a_second_server_never_unlinks_a_live_socket() {
     let dir = regia_test_utils::unique_temp_dir("agent-local-transport-live");
@@ -411,7 +411,7 @@ fn spec23_sec2_a_second_server_never_unlinks_a_live_socket() {
 
 /// spec 23 § 2: a dead socket file a crashed run left behind (nothing listens on it) is
 /// still replaced; the live-socket probe must not lock a restarted app out.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn spec23_sec2_a_dead_socket_file_is_replaced() {
     let dir = regia_test_utils::unique_temp_dir("agent-local-transport-dead");
@@ -432,7 +432,7 @@ fn spec23_sec2_a_dead_socket_file_is_replaced() {
 /// A server's cleanup removes only its own socket. When the path already holds a successor's
 /// socket (the first one was unlinked and the path re-bound), dropping the first server leaves
 /// the successor's socket in place and reachable.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn spec23_sec2_dropping_a_server_keeps_a_successors_socket() {
     let dir = regia_test_utils::unique_temp_dir("agent-local-transport-successor");
@@ -459,7 +459,7 @@ fn spec23_sec2_dropping_a_server_keeps_a_successors_socket() {
 
 /// Exit cleanup (`endpoint::remove`) removes the `socket` advertisement only when this process
 /// serves the address it names; another app's advertisement stays.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn spec23_sec2_endpoint_remove_keeps_another_apps_socket_advertisement() {
     // A short tag: the other app binds `<dir>/agent.sock` itself, and macOS's `sun_path` takes 104
@@ -481,7 +481,7 @@ fn spec23_sec2_endpoint_remove_keeps_another_apps_socket_advertisement() {
 /// The pre-auth handshake frame is capped far below the post-auth message cap. A handshake
 /// padded past 256 bytes (still valid JSON with the right token) is refused, and nothing it
 /// sends after reaches the world.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn spec23_sec2_an_oversized_handshake_is_refused() {
     use std::io::Read;
@@ -528,7 +528,12 @@ fn spec23_sec2_an_oversized_handshake_is_refused() {
 /// like the token it guards. The transport prepares the dir the way the plugin does, so an
 /// existing dir keeps its mode (a shared rule with `endpoint::prepare_dir`) — the test sets
 /// 0700 first to model that.
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "ios"
+))]
 #[test]
 fn spec23_sec2_local_socket_permissions_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
@@ -550,7 +555,7 @@ fn spec23_sec2_local_socket_permissions_are_owner_only() {
 
 /// spec 23 § 2: dropping the server removes the socket file, so the next start binds cleanly;
 /// a symlink planted at the socket path is refused, never followed.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn spec23_sec2_a_stale_socket_file_is_removed_and_a_symlink_is_refused() {
     let dir = regia_test_utils::unique_temp_dir("agent-local-transport-stale");
@@ -576,7 +581,7 @@ fn spec23_sec2_a_stale_socket_file_is_removed_and_a_symlink_is_refused() {
 
 /// spec 23 § 2 / ADR-5708: a frame over the cap ends that connection; the listener goes on
 /// serving the next one.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn spec23_sec2_an_oversized_frame_closes_that_connection_only() {
     use std::io::Write;
@@ -605,7 +610,7 @@ fn spec23_sec2_an_oversized_frame_closes_that_connection_only() {
 }
 
 /// Writes one length-prefixed frame (the local transport's framing, ADR-5708).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn write_frame(stream: &mut impl std::io::Write, payload: &[u8]) {
     stream
         .write_all(&(payload.len() as u32).to_le_bytes())
@@ -616,7 +621,7 @@ fn write_frame(stream: &mut impl std::io::Write, payload: &[u8]) {
 
 /// spec 23 § 2: `Client::connect_project` prefers the advertised local socket; here the
 /// WebSocket URL in `endpoint.json` names a dead port, so only the local transport can answer.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 #[test]
 fn spec23_sec2_connect_project_prefers_the_local_socket() {
     let project = regia_test_utils::unique_temp_dir("agent-local-transport-project");

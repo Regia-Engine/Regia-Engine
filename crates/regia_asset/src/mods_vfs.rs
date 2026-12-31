@@ -905,8 +905,15 @@ fn build_mod(id: &str, source: ModSource, limits: &ModsLimits) -> Result<Mounted
             }
             let mut found = Vec::new();
             walk(&canonical, "", 0, limits, &mut found)?;
+            // What is left of the mod's budget bounds each read; `add` keeps the exact total.
+            let mut left = limits.max_mod_bytes;
             for (rel, host, seen) in found {
-                let Hashed { size, hash, identity } = hash_file(&host, seen)?;
+                let Hashed { size, hash, identity } = hash_file(&host, seen, limits.max_file_bytes.min(left))
+                    .map_err(|e| ModsError {
+                        code: e.code,
+                        message: format!("mods://{rel} (mod `{id}`): {}", e.message),
+                    })?;
+                left = left.saturating_sub(size);
                 add(rel, size, hash, identity, &mut files)?;
             }
             (Store::Dir(canonical.clone()), canonical.display().to_string())
@@ -1163,7 +1170,7 @@ fn open_regular(
     }
     let file = options.open(path).map_err(|e| {
         #[cfg(unix)]
-        if e.raw_os_error() == Some(libc::ELOOP) {
+        if regia_core::project_path::is_nofollow_refusal(&e) {
             return ModsError::new(
                 ModsErrorCode::Symlink,
                 format!("{}: a link is not allowed inside a mod", path.display()),
@@ -1201,10 +1208,26 @@ struct Hashed {
     identity: Option<(u64, u64)>,
 }
 
-fn hash_file(path: &Path, seen: Option<(u64, u64)>) -> Result<Hashed, ModsError> {
-    let (mut file, identity) = open_regular(path, seen)?;
+/// Hashes the file at `path`, refused when it is longer than `max_bytes`: by its length before the
+/// read, and by a bound on the read itself in case the file grows in between.
+fn hash_file(path: &Path, seen: Option<(u64, u64)>, max_bytes: u64) -> Result<Hashed, ModsError> {
+    let too_large = |size: u64| {
+        ModsError::new(
+            ModsErrorCode::TooLarge,
+            format!("{} is {size} bytes, more than {max_bytes}", path.display()),
+        )
+    };
+    let (file, identity) = open_regular(path, seen)?;
+    let length = file.metadata().map_err(|e| io_error(path, &e))?.len();
+    if length > max_bytes {
+        return Err(too_large(length));
+    }
     let mut hasher = blake3::Hasher::new();
-    let size = io::copy(&mut file, &mut hasher).map_err(|e| io_error(path, &e))?;
+    let size =
+        io::copy(&mut file.take(max_bytes.saturating_add(1)), &mut hasher).map_err(|e| io_error(path, &e))?;
+    if size > max_bytes {
+        return Err(too_large(size));
+    }
     Ok(Hashed {
         size,
         hash: *hasher.finalize().as_bytes(),
@@ -1293,6 +1316,57 @@ mod tests {
                 .map(|(p, t)| ((*p).to_owned(), t.as_bytes().to_vec()))
                 .collect(),
         )
+    }
+
+    /// Bytes this thread has read so far.
+    #[cfg(target_os = "linux")]
+    fn thread_bytes_read() -> u64 {
+        fs::read_to_string("/proc/thread-self/io")
+            .expect("thread io counters")
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: ")?.parse().ok())
+            .expect("rchar")
+    }
+
+    /// A folder mod's file over the per-file or the remaining per-mod budget is refused without
+    /// being read through: it was hashed to its end first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_oversized_file_of_a_folder_mod_is_refused_unread() {
+        let dir = regia_test_utils::unique_temp_dir("mods-oversized");
+        fs::write(dir.join("a.bin"), [1u8; 100]).expect("small file");
+        fs::File::create(dir.join("b.bin"))
+            .and_then(|file| file.set_len(256 << 20))
+            .expect("sparse file");
+        for (max_file_bytes, max_mod_bytes) in [(1024, 1 << 40), (1 << 40, 1024)] {
+            let mut vfs = ModsVfs::with_limits(ModsLimits {
+                max_file_bytes,
+                max_mod_bytes,
+                ..ModsLimits::default()
+            });
+            let before = thread_bytes_read();
+            let error = vfs
+                .mount("m", ModSource::Dir(dir.clone()))
+                .expect_err("too large");
+            let read = thread_bytes_read() - before;
+            assert_eq!(error.code, ModsErrorCode::TooLarge, "{error}");
+            assert!(read < 1 << 20, "read {read} bytes of a file over the limit");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file that holds more than its length said (one that grows between the check and the read;
+    /// `/proc` files report length 0) stops at the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hashing_stops_at_the_limit_of_a_file_longer_than_it_said() {
+        let path = Path::new("/proc/self/maps");
+        assert_eq!(fs::metadata(path).expect("maps").len(), 0);
+        let Err(error) = hash_file(path, None, 16) else {
+            panic!("a file over the limit was hashed");
+        };
+        assert_eq!(error.code, ModsErrorCode::TooLarge, "{error}");
+        assert!(error.message.contains("17 bytes"), "{error}");
     }
 
     #[test]

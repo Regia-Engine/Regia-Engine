@@ -8,13 +8,13 @@ Each tier is a complete directory under `build/paks/<platform>/texture_tiers/<NA
 same chunk names, asset IDs and existing content formats as the ordinary output. `textures.fpak`
 in LOW contains reduced textures; a small texture's cooked bytes are unchanged. `ULTRA=0` copies
 every original pak byte for byte, and an omitted flag changes no ordinary output. Registry records keep their tags/dependencies and report reduced cooked sizes. Reduced tier manifests
-have distinct build IDs and updated file/resume-block hashes; `ULTRA=0` preserves the ordinary manifest too. Only `CookedTexture` entries are
+have distinct build IDs and updated file/resume-block hashes; `ULTRA=0` preserves the ordinary manifest too. Both `CookedTexture` (KTX2 mip chains, trimmed without re-encoding) and `CookedImage` (RGBA8 images, box-filtered down to the tier edge) entries are
 reduced when a cooked standard material references them from a capped base color, normal,
 ORM, emissive or packed detail albedo/normal slot (ADR-8144). References resolve across chunks,
 by asset id or manifest path. Unreferenced textures and other material slots remain full size.
 UI usage, HDR/float textures, cubes/arrays/volumes, terrain VT tiles and tails, HLOD atlases,
 and voxel assets always keep their full cooked bytes, even if a material references them.
-Raw images and embedded terrain/material/lightmap data stay as cooked. Author UI textures with
+Embedded terrain/lightmap data stays as cooked. Author UI textures with
 `usage: Some(ui)` in their import settings; a color texture shared with a capped material is
 otherwise eligible. No new per-texture setting or source-format migration is required.
 
@@ -41,9 +41,11 @@ otherwise eligible. No new per-texture setting or source-format migration is req
 
 `--lightmap-tiers` can be combined with texture tiers, but remains a separate derivation in
 `lightmap_tiers/<tier>/` in the cooked cache plus `lightmap_tiers.json`. It does not pack those
-lightmap variants into these directories. Regenerate every tier you intend to publish: omitted
-old tier directories remain on disk. Each requested directory replaces its old version only
-after it has been completely written; a failure leaves that tier's previous version intact.
+lightmap variants into these directories. A cook that writes at least one tier removes a
+`texture_tiers/<NAME>/` directory whose stamp is missing or names another source, when that name
+was not requested. A directory whose stamp still matches the ordinary chunk set is left in place.
+Each requested directory replaces its old version only after it has been completely written; a
+failure leaves that tier's previous version intact and does not remove the others.
 
 ## Incremental cooks and stale tiers (ADR-10205)
 
@@ -51,17 +53,17 @@ Every finished tier directory holds a small `texture_tier.stamp` text file: the 
 hash of the ordinary content manifest it was cut from (so of every chunk's size and hash and of
 the copied map, why, host and trust files), and the tier's name, cap and pak options. A later
 cook with the same `--texture-tier` flags over an unchanged source finds a matching stamp, the
-manifest, the expected file set and each chunk's size, and leaves the tier alone (`texture tier
-is current` at info level; its paks are still reported). Any recook of the source, a changed
-cap or compression, an unexpected file in the directory, or a missing or short chunk rebuilds it.
-The skip does not re-hash the tier's chunks, so it cannot see a same-size edit of a tier pak:
-delete the tier directory to force a rebuild. Source chunks are still hashed against their
-manifest only when a tier is built.
+manifest, the expected file set and each chunk's length and content digest, and leaves the tier
+alone (`texture tier is current` at info level; its paks are still reported). Any recook of the
+source, a changed cap or compression, an unexpected file in the directory, a missing or short
+chunk, or a chunk whose bytes differ from its digest rebuilds it. Source chunks are hashed when
+a tier is built; the skip hashes each tier chunk the same way, so a same-size edit of a tier pak
+is rebuilt.
 
-A tier directory you did not ask for in this cook is never changed, but if its stamp names a
-different source than the ordinary chunk set beside it, or it has no stamp (written by an older
-Regia), the cook warns `texture_tier_stale` once per directory. Cook it again or delete it
-before shipping: its textures and manifest belong to an older build.
+A tier directory you did not ask for in this cook is left alone when its stamp names the ordinary
+chunk set beside it. If its stamp names a different source, or it has no stamp (written by an
+older Regia), the cook warns `texture_tier_stale` and removes that directory after the requested
+tiers have been written. An empty tier list does no I/O and removes nothing.
 
 ## Capped sizes, VT tiles and trust
 
@@ -86,8 +88,9 @@ before shipping: its textures and manifest belong to an older build.
 | `texture_tier_missing_mip` | Warning: no authored mip meets the edge cap. The entire cooked texture stays byte-identical, and other textures still reduce. Warns once per asset id per cook, across requested tiers and duplicate chunks. Supply a longer source chain to reduce that asset; no strict flag is needed. |
 | `texture_tier_supercompressed` | A texture needing reduction has BasisLZ/Zstd/ZLIB or no concrete format. Recook its source to a runtime-supported format. |
 | `texture_tier_ktx2` | Invalid container, dimensions, DFD or mip payload. Restore or recook the cached asset. |
+| `texture_tier_image` | Invalid cooked RGBA8 image payload (`CookedImage`). Restore or recook the cached asset. |
 | `texture_tier_manifest` | Ordinary paks are missing or differ from their manifest. Finish a successful ordinary cook. |
-| `texture_tier_stale` | Warning: a `texture_tiers/<NAME>/` directory was not cut from the chunk set beside it (older build id, or no stamp). It is not changed. Cook it again with the flag or delete it. |
+| `texture_tier_stale` | Warning: a `texture_tiers/<NAME>/` directory was not cut from the chunk set beside it (older build id, or no stamp). After the requested tiers are written, that directory is removed. A directory still cut from this source is left in place. |
 
 An eligible texture can therefore exceed the requested cap when its authored chain is too short.
 Invalid containers and unsupported supercompression remain errors; they are never treated as a
@@ -111,7 +114,7 @@ retain an incomplete authored chain.
 
 ## A build profile that ships a tier (ADR-10537)
 
-A `[profiles.<name>]` table in `Regia.toml` can name the texture tier its package ships:
+A `[profiles.<name>]` table in `Regia.toml` can name the texture tier its cook or package ships:
 
 ```toml
 [profiles.low]
@@ -119,17 +122,41 @@ entry_levels = ["levels/main.level.ron"]
 texture_tier = "LOW=1024"   # same NAME=MAX_EDGE_PX as --texture-tier
 ```
 
-`regia package --profile low` (or `agent.package {"profile": "low"}`) writes the profile's
-ordinary `build/profiles/low/paks/<platform>/base.fpak`, derives the LOW chunk set from it into
-`texture_tiers/LOW/` beside it with the same tier cook as `regia cook --texture-tier` (same
-eligibility, codes and warnings as above), and stages that tier's `base.fpak` and registry into
-the package instead of the ordinary pak. Without the key the profile pak is byte for byte what it
-was before the key existed, and a tier directory an earlier run left is removed. A server profile
-(`target = "server"`) ignores the key. A profile ships one tier; for several downloads, use one
-profile per tier. No new agent method: check the staged package with the inspection recipe
-above.
+### Build profile serialization and CLI override precedence (ADR-15746)
 
-A bad value fails the manifest load (and `agent.package`) with `texture_tier_invalid` and the
-context `[profiles.<name>] texture_tier`. Test: `cargo test -p regia_cli --bin regia texture_tier`
-(the LOW chunk set, the staged tier pak, the bad value, and the pinned v0.7.0 bytes of a
-profile without the key).
+`regia_cli::manifest::BuildProfile` derives both `Serialize` and `Deserialize` (omitting `target`,
+`lightmap_tier` and `texture_tier` when `None` so default and pre-existing manifests stay compact
+and unchanged). `Manifest::save_profile` validates the profile and updated manifest before
+atomically replacing `Regia.toml`, so a malformed `texture_tier` fails with `texture_tier_invalid`
+without modifying the file on disk. `regia upgrade-project` preserves `[profiles.<name>] texture_tier`
+verbatim across engine-pin updates.
+
+- **`regia cook --profile <name> [--texture-tier NAME=MAX_EDGE_PX...]`**: resolves `[profiles.<name>]`
+  before cooking and passes its `texture_tier` to the tier cook when no CLI `--texture-tier` flag is
+  given. Passing one or more `--texture-tier` flags on the CLI overrides the profile's `texture_tier`.
+  A profile without `texture_tier` (legacy default) and a server profile emit no tier paks; an
+  explicit `--texture-tier` on a server profile or with a `cache` action is refused with
+  `texture_tier_invalid` before touching the cache or paks.
+- **`regia package --profile <name> [--texture-tier NAME=MAX_EDGE_PX]`** (or `agent.package {"profile": "low"}`):
+  writes the profile's ordinary `build/profiles/low/paks/<platform>/base.fpak`, derives the effective
+  tier chunk set from it into `texture_tiers/<NAME>/` beside it with the same tier cook as
+  `regia cook --texture-tier` (same eligibility, codes and warnings as above), and stages that tier's
+  `base.fpak` and registry into the package instead of the ordinary pak. Passing `--texture-tier` on
+  the CLI overrides `[profiles.<name>] texture_tier` (cleaning any stale tier directory from an
+  earlier run) and also applies to built-in client profiles (`dev`, `shipping`). `regia package --dry-run`
+  prints `texture tier: <NAME>=<MAX_EDGE_PX> (profile)` or `(cli override)`. Without a tier the
+  profile pak is byte for byte what it was before the key existed, and a tier directory an earlier
+  run left is removed. A server profile (`target = "server"`) ignores `[profiles.<name>] texture_tier`
+  and refuses an explicit CLI `--texture-tier` with `texture_tier_invalid` before clearing staged
+  content. A profile stores one tier; for several downloads, use one profile per tier or pass
+  multiple `--texture-tier` flags to `regia cook`. No new agent method: check the staged package
+  with the inspection recipe above.
+
+A bad value fails the manifest load (and `agent.package` / `regia cook --profile`) with
+`texture_tier_invalid` and the context `[profiles.<name>] texture_tier`. Tests:
+`cargo test -p regia_cli --lib kib_build_profile_tier`,
+`cargo test -p regia_cli --bin regia kib_build_profile_tier`,
+`cargo test -p regia_cli --test texture_tiers kib_build_profile_tier`,
+`cargo test -p regia_project_upgrade --lib kib_build_profile_tier`, and
+`cargo test -p regia_cli --bin regia texture_tier` (the LOW chunk set, save/load round-trip,
+CLI override precedence, refusals/rollback, and the pinned v0.7.0 bytes of a profile without the key).

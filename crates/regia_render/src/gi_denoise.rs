@@ -31,7 +31,26 @@
 //!    local depth gradient), normal and luminance. The luminance weight is scaled by the
 //!    standard deviation of the pixel, blurred 3×3 over its own surface: where the estimate is
 //!    noisy the filter blurs wide, where it has converged it keeps edges. Variance is filtered with the squared
-//!    weights so the next pass sees the reduced noise.
+//!    weights so the next pass sees the reduced noise. At pixels whose
+//!    history confidence is below 1 the variance prefilter uses the center and four axial
+//!    neighbors at spacings below eight pixels, and wider scales use the propagated variance
+//!    directly. Full confidence changes nothing (ADR-17127).
+//!
+//! **History confidence from retraced samples** ([`confidence`], ADR-16976). Where the source of
+//! the signal can trace a previous frame's sample again in the current scene, the `denoise_retraced`
+//! calls take one such sample per [`GiDenoiseSettings::confidence_divisor`]-pixel cell. The
+//! relative difference between the stored and the retraced radiance, spread and smoothed over the
+//! cells of the same surface, becomes a confidence in 0..1 that shortens the history in step 1
+//! before the new sample is blended in: the light moved, so the old frames are wrong whatever the
+//! noise says. The anti-lag above reads the same change out of noisy block means and stays as the
+//! fallback, and as the only detector for signals with nothing to retrace.
+//!
+//! **Signals that hold the surface color.** The filter averages light, not texture: a signal with
+//! the surface color multiplied in would lose the texture's contrast. The `denoise_demodulated`
+//! calls take the surface's reflectance as well, divide the input by it before step 1 and
+//! multiply the output by it after step 3 (Schied et al. 2017; [`demodulate`]). The history and the
+//! variance then belong to the divided signal. The plain calls do no division at all.
+//! [`grid`] shows every stage of a frame side by side.
 //!
 //! [`metrics`] scores a sequence (noise against the ground truth, frame-to-frame flicker,
 //! bias, edge leak, shadow-edge error, disocclusion error, lag after a lighting change) and
@@ -52,12 +71,33 @@
 //! means and their standard error instead of re-shaded gradient samples). Written from the
 //! papers; the parameter values are the papers' defaults except where ADR-864 records a
 //! measured change.
+//!
+//! The per-pixel short-average change detector ([`GiDenoiseSettings::fast_frames`]) compares a
+//! fast exponential average of the input luminance against the long history's mean, as in an
+//! exponentially-weighted moving-average control chart: Yang, Greenfield and Blake, "Fast
+//! bilateral filtering for natural images" (and its temporal extension), 2009, and the Shewhart
+//! / EWMA control-chart detection rules. Written from those public sources; the parameter values
+//! are the defaults of the `GiDenoiseSettings` `fast_*` fields.
+//!
+//! The history confidence ([`confidence`]) is the temporal-gradient idea of Schied, Peters and
+//! Dachsbacher 2018 at a fifth of the resolution: a previous sample evaluated again in the current
+//! scene, the relative difference filtered over the sparse grid, the history shortened by it.
+//! Written from the paper; the filter (a maximum pass, then means, both stopped by the
+//! reprojection's depth and normal tests) and the shortening rule are recorded in ADR-16976.
 
+pub mod confidence;
+pub mod demodulate;
 pub(crate) mod gpu;
+pub mod grid;
+pub(crate) mod grid_gpu;
 pub mod metrics;
 pub mod scenario;
 
-pub use gpu::GiDenoiseGpu;
+pub use confidence::{GiConfidence, GiRetraceSample};
+pub use gpu::{GiDenoiseGpu, GiDenoiseGpuTime};
+pub use grid::{GiDenoiseGrid, GiDenoiseStages};
+
+use demodulate::Reflectance;
 
 /// Most à-trous passes [`GiDenoiseSettings::atrous_iterations`] accepts (step 32 px).
 pub const MAX_ATROUS_ITERATIONS: u32 = 6;
@@ -130,6 +170,45 @@ pub struct GiDenoiseSettings {
     pub antilag_sigma: f32,
     /// Side of the anti-lag squares, pixels (2..=[`MAX_ANTILAG_BLOCK`]).
     pub antilag_block: u32,
+    /// Short-average change detector (rule (a)): a fast exponential average of the input
+    /// luminance over this many frames, kept per pixel beside the long history. Where the short
+    /// mean and the reprojected history's luminance mean differ by more than `fast_band` standard
+    /// errors of the short mean plus `fast_floor` of the value, the pixel's light has changed and
+    /// its history is cut to `fast_restart` frames, so the new sample takes over in three or four
+    /// frames. Per-pixel where [`Self::antilag_sigma`] acts per square, so it follows a thin
+    /// moving shadow edge a block average misses. The short average must be shorter than the long
+    /// history (`1 / alpha_moments` frames: 5 at the defaults), or it trails instead of leading the
+    /// change. 0 turns it off. (Yang et al. 2009: two exponential averages compared, as in an EWMA
+    /// control chart.)
+    pub fast_frames: f32,
+    /// The change threshold in standard errors of the short mean (default 3, the usual limit of
+    /// an EWMA control chart). At 1 the threshold sits inside the noise and still pixels trip about
+    /// one frame in ten, which raises the still-area error; at 3 the moving-shadow scenario keeps
+    /// the still error at or below the detector-off value while the trail still falls.
+    pub fast_band: f32,
+    /// The change threshold's floor, as a fraction of the value, so a steady light never trips on
+    /// noise.
+    pub fast_floor: f32,
+    /// The history length a detected change cuts to, frames (at least 1).
+    pub fast_restart: f32,
+    /// History confidence from retraced samples ([`confidence`], ADR-16976): the `denoise_retraced`
+    /// calls shorten the history where a previous sample, traced again in the current scene,
+    /// returns a different radiance. Off by default; with it off, or on a call without retraced
+    /// samples, the filter is the same bit for bit as without the feature.
+    pub confidence: bool,
+    /// Side of a confidence cell, pixels
+    /// ([`confidence::MIN_CONFIDENCE_DIVISOR`]..=[`confidence::MAX_CONFIDENCE_DIVISOR`]): one
+    /// retraced sample per cell, so at 5 a frame retraces at most one ray per 25 pixels.
+    pub confidence_divisor: u32,
+    /// 5×5 passes over the cells, at most [`confidence::MAX_CONFIDENCE_PASSES`]. The first takes
+    /// the largest difference among the cells of the same surface, so one sample that caught a thin
+    /// moving shadow edge covers the neighbors that sampled beside it; the rest are weighted means
+    /// that soften the border of the shortened region. 0 uses each cell's own sample alone.
+    pub confidence_passes: u32,
+    /// How much relative difference empties the confidence: confidence is
+    /// `1 - clamp(sensitivity × difference, 0, 1)`. At 4 a quarter of the light changing restarts
+    /// the history; lower keeps more history through a small change.
+    pub confidence_sensitivity: f32,
 }
 
 impl Default for GiDenoiseSettings {
@@ -150,6 +229,14 @@ impl Default for GiDenoiseSettings {
             history_from_first_pass: false,
             antilag_sigma: 5.0,
             antilag_block: 8,
+            fast_frames: 0.0,
+            fast_band: 3.0,
+            fast_floor: 0.05,
+            fast_restart: 1.0,
+            confidence: false,
+            confidence_divisor: 5,
+            confidence_passes: 2,
+            confidence_sensitivity: 4.0,
         }
     }
 }
@@ -227,6 +314,56 @@ impl GiDenoiseSettings {
                 format!("{} is not in 2..={MAX_ANTILAG_BLOCK}", self.antilag_block),
             ));
         }
+        if !(self.fast_frames.is_finite() && self.fast_frames >= 0.0) {
+            return Err(GiDenoiseError::invalid(
+                "fast_frames",
+                format!(
+                    "{} is not a finite count of frames of at least 0",
+                    self.fast_frames
+                ),
+            ));
+        }
+        if !(self.fast_band.is_finite() && self.fast_band > 0.0) {
+            return Err(GiDenoiseError::invalid(
+                "fast_band",
+                format!("{} is not a finite value above 0", self.fast_band),
+            ));
+        }
+        if !(self.fast_floor.is_finite() && self.fast_floor >= 0.0) {
+            return Err(GiDenoiseError::invalid(
+                "fast_floor",
+                format!("{} is not a finite value of at least 0", self.fast_floor),
+            ));
+        }
+        if !(self.fast_restart.is_finite() && self.fast_restart >= 1.0) {
+            return Err(GiDenoiseError::invalid(
+                "fast_restart",
+                format!("{} is below 1 frame", self.fast_restart),
+            ));
+        }
+        let divisors = confidence::MIN_CONFIDENCE_DIVISOR..=confidence::MAX_CONFIDENCE_DIVISOR;
+        if !divisors.contains(&self.confidence_divisor) {
+            return Err(GiDenoiseError::invalid(
+                "confidence_divisor",
+                format!(
+                    "{} is not in {}..={}",
+                    self.confidence_divisor,
+                    confidence::MIN_CONFIDENCE_DIVISOR,
+                    confidence::MAX_CONFIDENCE_DIVISOR
+                ),
+            ));
+        }
+        if self.confidence_passes > confidence::MAX_CONFIDENCE_PASSES {
+            return Err(GiDenoiseError::invalid(
+                "confidence_passes",
+                format!(
+                    "{} is above {}",
+                    self.confidence_passes,
+                    confidence::MAX_CONFIDENCE_PASSES
+                ),
+            ));
+        }
+        positive("confidence_sensitivity", self.confidence_sensitivity)?;
         Ok(())
     }
 }
@@ -245,7 +382,7 @@ pub enum GiDenoiseError {
     /// An input buffer's length is not `width × height`.
     #[error("GI denoise input `{buffer}` has {got} pixels, the frame is {width}×{height}")]
     SizeMismatch {
-        /// The buffer (`noisy`, `guide` or `motion`).
+        /// The buffer (`noisy`, `guide`, `motion`, `reflectance` or `retrace`).
         buffer: &'static str,
         /// Its length.
         got: usize,
@@ -265,6 +402,10 @@ pub enum GiDenoiseError {
     /// The GPU path could not run (no adapter, a failed readback).
     #[error("GI denoise GPU: {0}")]
     Gpu(String),
+    /// History confidence was asked of a signal source that cannot trace a previous sample again
+    /// (no ray tracing on the device, or a signal with no sample to reproduce).
+    #[error("GI history confidence is not supported here: {0}")]
+    ConfidenceUnsupported(String),
 }
 
 impl GiDenoiseError {
@@ -280,6 +421,7 @@ impl GiDenoiseError {
             Self::SizeMismatch { .. } => "gi_denoise_size_mismatch",
             Self::EmptyFrame { .. } => "gi_denoise_empty_frame",
             Self::Gpu(_) => "gi_denoise_gpu",
+            Self::ConfidenceUnsupported(_) => "gi_confidence_unsupported",
         }
     }
 }
@@ -328,6 +470,18 @@ impl GiDenoiseInput<'_> {
         }
         Ok(pixels)
     }
+
+    fn check_reflectance(&self, reflectance: Reflectance<'_>) -> Result<(), GiDenoiseError> {
+        match reflectance {
+            Some(r) if r.len() != self.noisy.len() => Err(GiDenoiseError::SizeMismatch {
+                buffer: "reflectance",
+                got: r.len(),
+                width: self.width,
+                height: self.height,
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// One frame of output.
@@ -338,7 +492,8 @@ pub struct GiDenoiseOutput {
     /// Frames of history behind each pixel after this frame (1 = no usable history, 0 = no
     /// surface). Fractional where the history was read across a bilinear footprint.
     pub history_len: Vec<f32>,
-    /// The remaining luminance variance estimate after the last pass.
+    /// The remaining luminance variance estimate after the last pass. For a demodulated signal
+    /// it is the variance of the divided signal, the one the filter works on.
     pub variance: Vec<f32>,
 }
 
@@ -351,17 +506,116 @@ pub trait GiDenoise {
     ///
     /// As [`GiDenoiser::denoise`] and [`GiDenoiseGpu::denoise`].
     fn denoise_frame(&mut self, input: &GiDenoiseInput<'_>) -> Result<GiDenoiseOutput, GiDenoiseError>;
+
+    /// Filters one frame of a signal that holds the surface color: `reflectance` (linear RGB,
+    /// one per pixel) is divided out before the filter and multiplied back after
+    /// ([`demodulate`]). The history belongs to one kind of signal: the first call after a
+    /// [`Self::denoise_frame`] starts a new one, and the other way round.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::denoise_frame`]; [`GiDenoiseError::SizeMismatch`] when `reflectance` does not
+    /// have one entry per pixel.
+    fn denoise_demodulated_frame(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        reflectance: &[[f32; 3]],
+    ) -> Result<GiDenoiseOutput, GiDenoiseError>;
+
+    /// The settings in use.
+    fn denoise_settings(&self) -> &GiDenoiseSettings;
+
+    /// Filters one frame as [`Self::denoise_frame`] does, with the previous frame's retraced
+    /// samples: one per confidence cell, row-major
+    /// ([`confidence::confidence_cells`]). With [`GiDenoiseSettings::confidence`] off the samples
+    /// are ignored.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::denoise_frame`]; [`GiDenoiseError::SizeMismatch`] when `retrace` does not have
+    /// one entry per cell.
+    fn denoise_retraced_frame(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        retrace: &[GiRetraceSample],
+    ) -> Result<GiDenoiseOutput, GiDenoiseError>;
+
+    /// The confidence the last frame used: `None` when it ran without retraced samples or with
+    /// [`GiDenoiseSettings::confidence`] off.
+    ///
+    /// # Errors
+    ///
+    /// [`GiDenoiseError::Gpu`] when the GPU path's readback fails.
+    fn last_confidence(&mut self) -> Result<Option<GiConfidence>, GiDenoiseError>;
+
+    /// GPU time of the last frame's passes: `None` for the CPU reference, on a device without
+    /// timestamp queries and before the first frame.
+    fn last_gpu_time(&self) -> Option<GiDenoiseGpuTime> {
+        None
+    }
 }
 
 impl GiDenoise for GiDenoiser {
     fn denoise_frame(&mut self, input: &GiDenoiseInput<'_>) -> Result<GiDenoiseOutput, GiDenoiseError> {
         self.denoise(input)
     }
+
+    fn denoise_demodulated_frame(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        reflectance: &[[f32; 3]],
+    ) -> Result<GiDenoiseOutput, GiDenoiseError> {
+        self.denoise_demodulated(input, reflectance)
+    }
+
+    fn denoise_settings(&self) -> &GiDenoiseSettings {
+        self.settings()
+    }
+
+    fn denoise_retraced_frame(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        retrace: &[GiRetraceSample],
+    ) -> Result<GiDenoiseOutput, GiDenoiseError> {
+        self.denoise_retraced(input, None, retrace)
+    }
+
+    fn last_confidence(&mut self) -> Result<Option<GiConfidence>, GiDenoiseError> {
+        Ok(self.confidence().cloned())
+    }
 }
 
 impl GiDenoise for GiDenoiseGpu {
     fn denoise_frame(&mut self, input: &GiDenoiseInput<'_>) -> Result<GiDenoiseOutput, GiDenoiseError> {
         self.denoise(input)
+    }
+
+    fn denoise_demodulated_frame(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        reflectance: &[[f32; 3]],
+    ) -> Result<GiDenoiseOutput, GiDenoiseError> {
+        self.denoise_demodulated(input, reflectance)
+    }
+
+    fn denoise_settings(&self) -> &GiDenoiseSettings {
+        self.settings()
+    }
+
+    fn denoise_retraced_frame(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        retrace: &[GiRetraceSample],
+    ) -> Result<GiDenoiseOutput, GiDenoiseError> {
+        self.denoise_retraced(input, None, retrace)
+    }
+
+    fn last_confidence(&mut self) -> Result<Option<GiConfidence>, GiDenoiseError> {
+        self.read_confidence()
+    }
+
+    fn last_gpu_time(&self) -> Option<GiDenoiseGpuTime> {
+        GiDenoiseGpu::last_gpu_time(self)
     }
 }
 
@@ -372,6 +626,9 @@ struct History {
     moments: Vec<[f32; 2]>,
     len: Vec<f32>,
     guide: Vec<[f32; 4]>,
+    /// The short-average change detector's state: `[short mean, short mean square]` of the input
+    /// luminance (a fast exponential average beside the long [`Self::moments`]).
+    short: Vec<[f32; 2]>,
 }
 
 /// The CPU reference denoiser: holds the history of one view.
@@ -382,7 +639,11 @@ pub struct GiDenoiser {
     settings: GiDenoiseSettings,
     size: (u32, u32),
     history: Option<History>,
+    /// Whether `history` holds a demodulated signal.
+    demodulated: bool,
     frames: u64,
+    /// The confidence the last frame used.
+    confidence: Option<GiConfidence>,
 }
 
 impl GiDenoiser {
@@ -397,7 +658,9 @@ impl GiDenoiser {
             settings,
             size: (0, 0),
             history: None,
+            demodulated: false,
             frames: 0,
+            confidence: None,
         })
     }
 
@@ -405,6 +668,13 @@ impl GiDenoiser {
     #[must_use]
     pub fn settings(&self) -> &GiDenoiseSettings {
         &self.settings
+    }
+
+    /// The confidence the last frame used: `None` when it ran without retraced samples, without
+    /// history or with [`GiDenoiseSettings::confidence`] off.
+    #[must_use]
+    pub fn confidence(&self) -> Option<&GiConfidence> {
+        self.confidence.as_ref()
     }
 
     /// Replaces the settings. The history is kept: the next frame blends into it with the new
@@ -445,21 +715,153 @@ impl GiDenoiser {
     /// [`GiDenoiseError::EmptyFrame`] or [`GiDenoiseError::SizeMismatch`]; the history is left
     /// as it was.
     pub fn denoise(&mut self, input: &GiDenoiseInput<'_>) -> Result<GiDenoiseOutput, GiDenoiseError> {
+        self.run(input, None, None, None)
+    }
+
+    /// [`Self::denoise`] (or [`Self::denoise_demodulated`] with a reflectance) with the previous
+    /// frame's retraced samples, one per confidence cell in row-major order
+    /// ([`confidence::confidence_cells`]): where a sample's retraced radiance differs from the
+    /// stored one, the history around it is shortened before this frame is blended in
+    /// ([`confidence`]). With [`GiDenoiseSettings::confidence`] off the samples are ignored and the
+    /// call is [`Self::denoise`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::denoise_demodulated`]; [`GiDenoiseError::SizeMismatch`] (`retrace`) when the
+    /// switch is on and `retrace` does not have one entry per cell.
+    pub fn denoise_retraced(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        reflectance: Option<&[[f32; 3]]>,
+        retrace: &[GiRetraceSample],
+    ) -> Result<GiDenoiseOutput, GiDenoiseError> {
+        self.run(input, reflectance, Some(retrace), None)
+    }
+
+    /// Filters one frame of a signal that holds the surface color, as [`Self::denoise`] does
+    /// for `input / reflectance`, and multiplies the result by `reflectance` ([`demodulate`]). A
+    /// history left by [`Self::denoise`] is dropped first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::denoise`]; [`GiDenoiseError::SizeMismatch`] when `reflectance` does not have
+    /// one entry per pixel.
+    pub fn denoise_demodulated(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        reflectance: &[[f32; 3]],
+    ) -> Result<GiDenoiseOutput, GiDenoiseError> {
+        self.run(input, Some(reflectance), None, None)
+    }
+
+    /// [`Self::denoise`], or [`Self::denoise_demodulated`] with a reflectance, keeping a copy of
+    /// every stage for the debug grid ([`GiDenoiseStages::grid`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::denoise_demodulated`].
+    pub fn denoise_stages(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        reflectance: Option<&[[f32; 3]]>,
+    ) -> Result<(GiDenoiseOutput, GiDenoiseStages), GiDenoiseError> {
+        let mut stages = GiDenoiseStages::default();
+        let output = self.run(input, reflectance, None, Some(&mut stages))?;
+        Ok((output, stages))
+    }
+
+    /// [`Self::denoise_retraced`], keeping a copy of every stage for the debug grid: with
+    /// [`GiDenoiseSettings::confidence`] on the grid gains the confidence tile.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::denoise_retraced`].
+    pub fn denoise_retraced_stages(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        reflectance: Option<&[[f32; 3]]>,
+        retrace: &[GiRetraceSample],
+    ) -> Result<(GiDenoiseOutput, GiDenoiseStages), GiDenoiseError> {
+        let mut stages = GiDenoiseStages::default();
+        let output = self.run(input, reflectance, Some(retrace), Some(&mut stages))?;
+        Ok((output, stages))
+    }
+
+    fn run(
+        &mut self,
+        input: &GiDenoiseInput<'_>,
+        reflectance: Reflectance<'_>,
+        retrace: Option<&[GiRetraceSample]>,
+        mut stages: Option<&mut GiDenoiseStages>,
+    ) -> Result<GiDenoiseOutput, GiDenoiseError> {
         let _span = tracing::trace_span!("gi_denoise_cpu").entered();
         input.check()?;
+        input.check_reflectance(reflectance)?;
+        let retrace = retrace.filter(|_| self.settings.confidence);
+        if let Some(retrace) = retrace {
+            confidence::check_samples(&self.settings, input.width, input.height, retrace)?;
+        }
         let size = (input.width, input.height);
-        if size != self.size {
+        if size != self.size || reflectance.is_some() != self.demodulated {
             self.history = None;
             self.size = size;
+            self.demodulated = reflectance.is_some();
         }
-        let frame = Frame::new(input);
-        let temporal = temporal_pass(&self.settings, &frame, self.history.as_ref());
+        let mut frame = Frame::new(input);
+        if let Some(stages) = stages.as_deref_mut() {
+            stages.width = input.width;
+            stages.height = input.height;
+            stages.raw.clone_from(&frame.noisy);
+        }
+        if let Some(reflectance) = reflectance {
+            for (c, r) in frame.noisy.iter_mut().zip(reflectance) {
+                *c = demodulate::demodulate(*c, *r);
+            }
+        }
+        // The samples belong to the previous frame: without a history there is nothing they could
+        // shorten.
+        self.confidence = match (retrace, self.history.as_ref()) {
+            (Some(retrace), Some(history)) => Some(confidence::evaluate(
+                &self.settings,
+                input.width,
+                input.height,
+                retrace,
+                &history.guide,
+            )),
+            _ => None,
+        };
+        let temporal = temporal_pass(
+            &self.settings,
+            &frame,
+            self.history.as_ref(),
+            self.confidence.as_ref(),
+        );
         let (mut color, mut variance) = variance_pass(&self.settings, &frame, &temporal);
+        if let Some(stages) = stages.as_deref_mut() {
+            stages.demodulated.clone_from(&frame.noisy);
+            stages.history_len.clone_from(&temporal.len);
+            stages.confidence = self.settings.confidence.then(|| {
+                self.confidence
+                    .as_ref()
+                    .map_or_else(|| vec![1.0; frame.noisy.len()], GiConfidence::per_pixel)
+            });
+            stages.estimate = (color.clone(), variance.clone());
+        }
         let mut first_pass = None;
         for iteration in 0..self.settings.atrous_iterations {
-            let (c, v) = atrous_pass(&self.settings, &frame, &color, &variance, 1 << iteration);
+            let (c, v) = atrous_pass(
+                &self.settings,
+                &frame,
+                &color,
+                &variance,
+                1 << iteration,
+                &temporal.distrusted,
+            );
             color = c;
             variance = v;
+            if let Some(stages) = stages.as_deref_mut() {
+                stages.passes.push(color.clone());
+            }
             if iteration == 0 && self.settings.history_from_first_pass {
                 first_pass = Some(color.clone());
             }
@@ -470,8 +872,17 @@ impl GiDenoiser {
             moments: temporal.moments,
             len: temporal.len,
             guide: input.guide.to_vec(),
+            short: temporal.short,
         });
         self.frames += 1;
+        if let Some(reflectance) = reflectance {
+            for (c, r) in color.iter_mut().zip(reflectance) {
+                *c = demodulate::remodulate(*c, *r);
+            }
+        }
+        if let Some(stages) = stages {
+            stages.output.clone_from(&color);
+        }
         Ok(GiDenoiseOutput {
             color,
             history_len,
@@ -534,6 +945,9 @@ struct Temporal {
     color: Vec<[f32; 3]>,
     moments: Vec<[f32; 2]>,
     len: Vec<f32>,
+    short: Vec<[f32; 2]>,
+    /// Whether the history confidence of the pixel is below 1.
+    distrusted: Vec<bool>,
 }
 
 /// Rec. 709 luminance of linear RGB.
@@ -564,39 +978,44 @@ fn depth_gradients(w: usize, h: usize, guide: &[[f32; 4]]) -> Vec<[f32; 2]> {
     let mut out = vec![[0.0; 2]; w * h];
     for y in 0..h {
         for x in 0..w {
-            let i = y * w + x;
-            let z = guide[i][3];
-            if !has_surface(z) {
-                continue;
-            }
-            let side = |j: Option<usize>, sign: f32| {
-                j.map(|j| guide[j][3])
-                    .filter(|zq| has_surface(*zq) && (zq - z).abs() <= GRADIENT_EDGE * z)
-                    .map(|zq| sign * (zq - z))
-            };
-            let pick = |a: Option<f32>, b: Option<f32>| match (a, b) {
-                (Some(a), Some(b)) => {
-                    if a.abs() <= b.abs() {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => 0.0,
-            };
-            let right = if x + 1 < w { Some(i + 1) } else { None };
-            let left = if x > 0 { Some(i - 1) } else { None };
-            let down = if y + 1 < h { Some(i + w) } else { None };
-            let up = if y > 0 { Some(i - w) } else { None };
-            out[i] = [
-                pick(side(right, 1.0), side(left, -1.0)),
-                pick(side(down, 1.0), side(up, -1.0)),
-            ];
+            out[y * w + x] = depth_gradient_at(w, h, guide, x, y);
         }
     }
     out
+}
+
+/// [`depth_gradients`] for the one pixel `(x, y)`.
+fn depth_gradient_at(w: usize, h: usize, guide: &[[f32; 4]], x: usize, y: usize) -> [f32; 2] {
+    let i = y * w + x;
+    let z = guide[i][3];
+    if !has_surface(z) {
+        return [0.0; 2];
+    }
+    let side = |j: Option<usize>, sign: f32| {
+        j.map(|j| guide[j][3])
+            .filter(|zq| has_surface(*zq) && (zq - z).abs() <= GRADIENT_EDGE * z)
+            .map(|zq| sign * (zq - z))
+    };
+    let pick = |a: Option<f32>, b: Option<f32>| match (a, b) {
+        (Some(a), Some(b)) => {
+            if a.abs() <= b.abs() {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => 0.0,
+    };
+    let right = if x + 1 < w { Some(i + 1) } else { None };
+    let left = if x > 0 { Some(i - 1) } else { None };
+    let down = if y + 1 < h { Some(i + w) } else { None };
+    let up = if y > 0 { Some(i - w) } else { None };
+    [
+        pick(side(right, 1.0), side(left, -1.0)),
+        pick(side(down, 1.0), side(up, -1.0)),
+    ]
 }
 
 /// One pixel's history after reprojection (normalised by the valid taps' weight).
@@ -605,6 +1024,7 @@ struct Reprojected {
     color: [f32; 3],
     moments: [f32; 2],
     len: f32,
+    short: [f32; 2],
     valid: bool,
 }
 
@@ -632,6 +1052,7 @@ fn reproject(s: &GiDenoiseSettings, f: &Frame<'_>, hist: &History, x: usize, y: 
     ];
     let mut hc = [0.0f32; 3];
     let mut hm = [0.0f32; 2];
+    let mut hs = [0.0f32; 2];
     let mut hl = 0.0f32;
     let mut ws = 0.0f32;
     for (ox, oy, wt) in taps {
@@ -655,6 +1076,8 @@ fn reproject(s: &GiDenoiseSettings, f: &Frame<'_>, hist: &History, x: usize, y: 
         }
         hm[0] += wt * hist.moments[j][0];
         hm[1] += wt * hist.moments[j][1];
+        hs[0] += wt * hist.short[j][0];
+        hs[1] += wt * hist.short[j][1];
         hl += wt * hist.len[j];
         ws += wt;
     }
@@ -666,6 +1089,7 @@ fn reproject(s: &GiDenoiseSettings, f: &Frame<'_>, hist: &History, x: usize, y: 
         color: hc.map(|v| v * inv),
         moments: hm.map(|v| v * inv),
         len: hl * inv,
+        short: hs.map(|v| v * inv),
         valid: true,
     }
 }
@@ -718,12 +1142,19 @@ fn antilag_weights(s: &GiDenoiseSettings, f: &Frame<'_>, reprojected: &[Reprojec
     out
 }
 
-fn temporal_pass(s: &GiDenoiseSettings, f: &Frame<'_>, history: Option<&History>) -> Temporal {
+fn temporal_pass(
+    s: &GiDenoiseSettings,
+    f: &Frame<'_>,
+    history: Option<&History>,
+    confidence: Option<&GiConfidence>,
+) -> Temporal {
     let n = f.w * f.h;
     let mut out = Temporal {
         color: vec![[0.0; 3]; n],
         moments: vec![[0.0; 2]; n],
         len: vec![0.0; n],
+        short: vec![[0.0; 2]; n],
+        distrusted: vec![false; n],
     };
     let mut reprojected = vec![Reprojected::default(); n];
     if let Some(hist) = history {
@@ -739,6 +1170,8 @@ fn temporal_pass(s: &GiDenoiseSettings, f: &Frame<'_>, history: Option<&History>
     let lambdas = antilag_weights(s, f, &reprojected);
     let b = s.antilag_block as usize;
     let bw = f.w.div_ceil(b);
+    let fast_on = s.fast_frames > 0.0;
+    let fast_alpha = 1.0 / s.fast_frames.max(1.0);
     for y in 0..f.h {
         for x in 0..f.w {
             let i = y * f.w + x;
@@ -748,14 +1181,61 @@ fn temporal_pass(s: &GiDenoiseSettings, f: &Frame<'_>, history: Option<&History>
             let c = f.noisy[i];
             let l = luminance(c);
             let r = reprojected[i];
+            // The short average: a fast exponential average of the input luminance beside the
+            // long history. A pixel with no history starts it at this frame's value.
+            let short = if fast_on && r.valid {
+                let s0 = r.short[0];
+                let s1 = r.short[1];
+                [s0 + (l - s0) * fast_alpha, s1 + (l * l - s1) * fast_alpha]
+            } else {
+                [l, l * l]
+            };
+            out.short[i] = short;
             if r.valid {
                 let lambda = lambdas[(y / b) * bw + x / b];
                 let mut len = (r.len + 1.0).min(s.max_history);
                 if lambda > 0.0 {
                     len = len.min((1.0 / lambda).max(1.0));
                 }
-                let a = (1.0 / len).max(s.alpha_color).max(lambda);
-                let am = (1.0 / len).max(s.alpha_moments).max(lambda);
+                // Rule (a): the long history's luminance mean against the short mean. Where they
+                // are apart by more than `fast_band` standard errors of the short mean — the long
+                // history's steady-state standard deviation scaled by the short average's own
+                // averaging (`sqrt(alpha / (2 - alpha))`, an EWMA control chart) — plus
+                // `fast_floor` of the value, the light changed and the history is cut.
+                //
+                // A history no longer than the short window is not tested: its long moments are
+                // as young as the short mean, so the variance behind the band is too poor to
+                // trust (one sample has none, which leaves only the floor), and it cannot hold
+                // light older than the short average anyway. A cut also restarts the short
+                // average at this frame's value; otherwise the old short mean is compared next
+                // frame against a one-sample long mean and the cut repeats in still light.
+                if fast_on && r.len >= s.fast_frames {
+                    let long_var = (r.moments[1] - r.moments[0] * r.moments[0]).max(0.0);
+                    let short_se = long_var.sqrt() * (fast_alpha / (2.0 - fast_alpha)).sqrt();
+                    let scale = short[0].abs().max(r.moments[0].abs());
+                    let threshold = s.fast_band * short_se + s.fast_floor * scale;
+                    if (short[0] - r.moments[0]).abs() > threshold {
+                        len = len.min(s.fast_restart);
+                        out.short[i] = [l, l * l];
+                    }
+                }
+                // History confidence: the cell the pixel's history came from says how much of the
+                // light its retraced sample still found. Both the stored length and the frames the
+                // blend weight stands for (the weight's floor already caps those at `1 / alpha`)
+                // shrink by `mix(confidence, 1, 1 / (1 + frames))`, never below one frame.
+                let m = f.motion[i];
+                let trust = confidence.map_or(1.0, |c| c.at(x as f32 + m[0], y as f32 + m[1]));
+                let shorten = |frames: f32| confidence::shorten(frames, trust);
+                if trust < 1.0 {
+                    len = shorten(len);
+                    out.distrusted[i] = true;
+                }
+                let mut a = (1.0 / len).max(s.alpha_color).max(lambda);
+                let mut am = (1.0 / len).max(s.alpha_moments).max(lambda);
+                if trust < 1.0 {
+                    a = 1.0 / shorten(1.0 / a);
+                    am = 1.0 / shorten(1.0 / am);
+                }
                 let hc = r.color;
                 let hm = r.moments;
                 out.color[i] = [
@@ -827,13 +1307,15 @@ fn variance_pass(s: &GiDenoiseSettings, f: &Frame<'_>, t: &Temporal) -> (Vec<[f3
     (color, variance)
 }
 
-/// One à-trous pass with tap spacing `step`.
+/// One à-trous pass with tap spacing `step`. The pixels in `distrusted` take the shorter variance
+/// prefilter.
 fn atrous_pass(
     s: &GiDenoiseSettings,
     f: &Frame<'_>,
     color: &[[f32; 3]],
     variance: &[f32],
     step: i64,
+    distrusted: &[bool],
 ) -> (Vec<[f32; 3]>, Vec<f32>) {
     const GAUSS: [f32; 3] = [0.25, 0.125, 0.0625];
     let n = f.w * f.h;
@@ -845,24 +1327,37 @@ fn atrous_pass(
             if !has_surface(f.guide[i][3]) {
                 continue;
             }
-            // 3×3 Gaussian of the variance over the neighbours on the same surface (depth and
-            // normal weights): a bright object's noise must not loosen the luminance weight of
-            // the wall beside it (ADR-864).
-            let mut gv = 0.0f32;
-            let mut gw = 0.0f32;
-            for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    let Some(j) = f.at(x, y, dx, dy) else { continue };
-                    if !has_surface(f.guide[j][3]) {
-                        continue;
+            // Mirror the shader's variance prefilter. Geometry weights keep a bright
+            // surface's noise from relaxing the luminance threshold on its neighbor.
+            let distrusted = distrusted[i];
+            let mut blurred = variance[i];
+            if !distrusted || step < 8 {
+                let mut gv = 0.0f32;
+                let mut gw = 0.0f32;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        if distrusted && dx != 0 && dy != 0 {
+                            continue;
+                        }
+                        let Some(j) = f.at(x, y, dx, dy) else { continue };
+                        if !has_surface(f.guide[j][3]) {
+                            continue;
+                        }
+                        let dist = (dx.unsigned_abs() + dy.unsigned_abs()) as usize;
+                        let kernel = if distrusted && dist == 1 {
+                            0.1875
+                        } else {
+                            GAUSS[dist]
+                        };
+                        let k = kernel * f.geometry_weight(s, i, j, dx as f32, dy as f32);
+                        gv += k * variance[j];
+                        gw += k;
                     }
-                    let k = GAUSS[(dx.unsigned_abs() + dy.unsigned_abs()) as usize]
-                        * f.geometry_weight(s, i, j, dx as f32, dy as f32);
-                    gv += k * variance[j];
-                    gw += k;
+                }
+                if gw > 0.0 {
+                    blurred = gv / gw;
                 }
             }
-            let blurred = if gw > 0.0 { gv / gw } else { variance[i] };
             let lp = luminance(color[i]);
             let dl = s.sigma_luminance * blurred.max(0.0).sqrt() + LUMINANCE_EPSILON;
             let mut sc = [0.0f32; 3];
@@ -922,7 +1417,35 @@ mod tests {
 
     #[test]
     fn out_of_range_settings_are_rejected_with_their_name() {
-        let cases: [(&str, GiDenoiseSettings); 8] = [
+        let cases: [(&str, GiDenoiseSettings); 12] = [
+            (
+                "confidence_divisor",
+                GiDenoiseSettings {
+                    confidence_divisor: confidence::MIN_CONFIDENCE_DIVISOR - 1,
+                    ..GiDenoiseSettings::default()
+                },
+            ),
+            (
+                "confidence_divisor",
+                GiDenoiseSettings {
+                    confidence_divisor: confidence::MAX_CONFIDENCE_DIVISOR + 1,
+                    ..GiDenoiseSettings::default()
+                },
+            ),
+            (
+                "confidence_passes",
+                GiDenoiseSettings {
+                    confidence_passes: confidence::MAX_CONFIDENCE_PASSES + 1,
+                    ..GiDenoiseSettings::default()
+                },
+            ),
+            (
+                "confidence_sensitivity",
+                GiDenoiseSettings {
+                    confidence_sensitivity: 0.0,
+                    ..GiDenoiseSettings::default()
+                },
+            ),
             (
                 "antilag_sigma",
                 GiDenoiseSettings {

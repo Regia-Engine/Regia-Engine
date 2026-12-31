@@ -18,7 +18,7 @@ use regia_app::prelude::*;
 use regia_core::math::{Vec2, Vec3};
 use regia_platform::MouseButton;
 
-use crate::device::{Devices, KeyCode};
+use crate::device::{Devices, KeyCode, WheelAxis, WheelDirection};
 
 /// The value type of an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -108,7 +108,9 @@ pub enum DeviceClass {
 /// the x axis for all kinds; a pad button is 0 or 1 for `Button` but keeps its analog `0..=1`
 /// magnitude (a trigger pulled halfway reads 0.5) on the x axis for every other kind; `MouseDelta` reads its x component for `Axis1D` and its
 /// full vector for `Axis2D`+; `Keys2D` reads its x component for `Axis1D` and reports "any key"
-/// for `Button`.
+/// for `Button`. `MouseWheel` is binary (one step-long pulse per wheel notch). `MouseWheelAxis`
+/// reads the wheel motion in lines on the x axis for every kind except `Button`, where any motion
+/// reads as 1.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum InputSource {
     /// A single keyboard key.
@@ -149,6 +151,20 @@ pub enum InputSource {
         /// The frame the rates are read in.
         space: GyroSpace,
     },
+    /// One mouse-wheel direction as a button. Each whole wheel notch is one press that lasts one
+    /// fixed step ([`crate::Mouse::wheel_pulse`]), with a released step between two notches, so
+    /// `n` notches are `n` presses of a `Button` action. Rebinding captures it when the player
+    /// scrolls. The vertical axis is labelled "Mouse Wheel Up" and "Mouse Wheel Down".
+    MouseWheel {
+        /// The wheel axis.
+        axis: WheelAxis,
+        /// The turn direction that presses.
+        direction: WheelDirection,
+    },
+    /// One mouse-wheel axis as an analog value: this frame's wheel motion in lines (positive is
+    /// wheel up on [`WheelAxis::Y`]), on the x axis, applied on the frame's last fixed step like
+    /// [`InputSource::MouseDelta`]. A `Button` binding reads any motion as pressed.
+    MouseWheelAxis(WheelAxis),
 }
 
 /// The frame a [`InputSource::GamepadGyro`] binding reads the pad's turn rate in.
@@ -210,11 +226,33 @@ impl InputSource {
         Self::GamepadGyro { space }
     }
 
+    /// The vertical wheel turned up (away from the user), one press per notch.
+    pub fn wheel_up() -> Self {
+        Self::mouse_wheel(WheelAxis::Y, WheelDirection::Positive)
+    }
+
+    /// The vertical wheel turned down (toward the user), one press per notch.
+    pub fn wheel_down() -> Self {
+        Self::mouse_wheel(WheelAxis::Y, WheelDirection::Negative)
+    }
+
+    /// One wheel direction as a button (see [`InputSource::MouseWheel`]).
+    pub fn mouse_wheel(axis: WheelAxis, direction: WheelDirection) -> Self {
+        Self::MouseWheel { axis, direction }
+    }
+
+    /// One wheel axis as an analog value (see [`InputSource::MouseWheelAxis`]).
+    pub fn mouse_wheel_axis(axis: WheelAxis) -> Self {
+        Self::MouseWheelAxis(axis)
+    }
+
     /// The device class this source reads from.
     pub fn class(&self) -> DeviceClass {
         match self {
             Self::Key(_) | Self::Keys2D { .. } => DeviceClass::Keyboard,
-            Self::MouseButton(_) | Self::MouseDelta => DeviceClass::Mouse,
+            Self::MouseButton(_) | Self::MouseDelta | Self::MouseWheel { .. } | Self::MouseWheelAxis(_) => {
+                DeviceClass::Mouse
+            }
             Self::GamepadButton(_)
             | Self::GamepadStick(_)
             | Self::GamepadAxis(_)
@@ -275,6 +313,18 @@ impl InputSource {
                     _ => Vec3::new(rate.x, rate.y, 0.0),
                 }
             }
+            Self::MouseWheel { axis, direction } => binary(devices.mouse.wheel_pulse(*axis, *direction)),
+            Self::MouseWheelAxis(axis) => {
+                let wheel = devices.mouse.wheel_step;
+                let value = match axis {
+                    WheelAxis::X => wheel.x,
+                    WheelAxis::Y => wheel.y,
+                };
+                match kind {
+                    ActionKind::Button => binary(value != 0.0),
+                    _ => Vec3::new(value, 0.0, 0.0),
+                }
+            }
             Self::Keys2D {
                 up,
                 down,
@@ -304,13 +354,16 @@ impl InputSource {
     /// mouse button that went down, or a gamepad button that crossed the press threshold upwards
     /// on an allowed pad. True even when the source was also down at the previous evaluation (a
     /// release and a press between two evaluations). OS key auto-repeat is not a press edge.
-    /// Composite and analog sources (`Keys2D`, sticks, axes, gyroscope, mouse motion) have no press edge.
+    /// Composite and analog sources (`Keys2D`, sticks, axes, gyroscope, mouse motion, the wheel)
+    /// have no separate press edge. A wheel notch's 0-to-1 value is the edge the evaluator tracks.
     pub(crate) fn device_just_pressed(&self, devices: &Devices) -> bool {
         match self {
             Self::Key(key) => devices.keyboard.just_pressed(key.as_str()),
             Self::MouseButton(button) => devices.mouse.just_pressed(*button),
             Self::GamepadButton(button) => devices.button_just_pressed(*button),
             Self::MouseDelta
+            | Self::MouseWheel { .. }
+            | Self::MouseWheelAxis(_)
             | Self::GamepadStick(_)
             | Self::GamepadAxis(_)
             | Self::GamepadGyro { .. }

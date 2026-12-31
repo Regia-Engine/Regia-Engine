@@ -16,10 +16,11 @@
 //! 2. **Accessibility settings reach the theme.** [`sync_theme_accessibility`] copies
 //!    [`UiAccessibility::high_contrast`] and [`UiAccessibility::reduced_motion`] into
 //!    [`ActiveTheme`] when they change (the player's setting picks the high-contrast theme; reduced
-//!    motion makes the swap instant).
+//!    motion makes the swap instant), together with the OS settings while
+//!    [`FollowOsAccessibility`] is on.
 //! 3. **Scheme preference.** [`ThemeMode`] follows a dark, light or system preference by picking
-//!    the matching theme name. The platform does not report the OS scheme yet, so the host writes
-//!    [`ThemeMode::system_scheme`] (from winit's `WindowEvent::ThemeChanged`, for example).
+//!    the matching theme name from [`ThemeMode::system_scheme`] (fed by the platform's
+//!    `SystemThemeChanged`, or written directly by the host or agent when no OS preference exists).
 //!
 //! Agent method: `ui.theme_mode` (book `agents/ui-theme-switch.md`).
 //!
@@ -35,14 +36,14 @@
 //!    and [`ThemeFadeFinished`] in the frame its cross-fade ends, so a game can switch its own
 //!    non-UI colors (a clear color, a post-process tint) in step with the UI.
 //! 6. **The OS scheme.** The platform's `SystemThemeChanged` message (Windows and macOS through
-//!    winit, Android from the configuration's night mode; Linux reports none yet) sets
-//!    [`ThemeMode::system_scheme`].
+//!    winit, Android from the configuration's night mode, Linux from the XDG Desktop Portal
+//!    Settings `color-scheme` feed) sets [`ThemeMode::system_scheme`].
 
 use regia_app::prelude::*;
 
 use crate::color::UiColor;
 use crate::node::Background;
-use crate::scale::UiAccessibility;
+use crate::scale::{EffectiveAccessibility, FollowOsAccessibility, UiAccessibility};
 use crate::text::{Text, TextStyle};
 use crate::theme::Themed;
 use crate::theme_color_ops::mix;
@@ -263,30 +264,39 @@ pub fn follow_theme_mode(mode: Option<Res<ThemeMode>>, mut active: ResMut<Active
     }
 }
 
-/// `PreUpdate`, before `apply_themes`: copies the player's high-contrast and reduced-motion choices
-/// ([`UiAccessibility`]) into [`ActiveTheme`] when they change. On the first frame only choices that
-/// are on are copied, so a host that preset [`ActiveTheme::high_contrast`] keeps it.
+/// `PreUpdate`, before `apply_themes`: copies the high-contrast and reduced-motion settings in force
+/// into [`ActiveTheme`] when they change: the player's choices ([`UiAccessibility`]) and, while
+/// [`FollowOsAccessibility`] is on, what the OS asks for ([`regia_platform::OsAccessibility`],
+/// ADR-16831). On the first frame only settings that are on are copied, so a host that preset
+/// [`ActiveTheme::high_contrast`] keeps it.
 pub fn sync_theme_accessibility(
     access: Option<Res<UiAccessibility>>,
+    os: Option<Res<regia_platform::OsAccessibility>>,
+    follow: Option<Res<FollowOsAccessibility>>,
     mut active: ResMut<ActiveTheme>,
-    mut seen: Local<bool>,
+    mut seen: Local<Option<(bool, bool)>>,
 ) {
     let _span = tracing::debug_span!("sync_theme_accessibility").entered();
     let Some(access) = access else {
         return;
     };
-    let first = !*seen;
-    *seen = true;
-    if !first && !access.is_changed() {
+    let os = os
+        .filter(|_| follow.is_none_or(|follow| follow.0))
+        .map(|os| os.current());
+    let now = EffectiveAccessibility::new(&access, os.as_ref());
+    let wanted = (now.high_contrast, now.reduced_motion);
+    let first = seen.is_none();
+    if *seen == Some(wanted) && !access.is_changed() {
         return;
     }
+    *seen = Some(wanted);
     let (contrast, motion) = if first {
         (
-            active.high_contrast || access.high_contrast,
-            active.reduced_motion || access.reduced_motion,
+            active.high_contrast || wanted.0,
+            active.reduced_motion || wanted.1,
         )
     } else {
-        (access.high_contrast, access.reduced_motion)
+        wanted
     };
     if active.high_contrast != contrast {
         active.high_contrast = contrast;
@@ -653,5 +663,37 @@ mod tests {
             ease_progress(Easing::CubicBezier([0.2, 0.0, 0.0, 1.0]), 0.5) > 0.5,
             "ease-out"
         );
+    }
+
+    #[test]
+    fn kib_linux_theme_feed_user_override_precedence_over_system_scheme() {
+        let mut mode = ThemeMode {
+            follow: Some(SchemePreference::System),
+            ..ThemeMode::default()
+        };
+        // Absent portal: unknown system_scheme falls back to dark.
+        assert_eq!(mode.wanted_theme(), Some(DEFAULT_THEME));
+
+        // Live OS light scheme drives System preference.
+        mode.system_scheme = Some(Scheme::Light);
+        assert_eq!(mode.wanted_theme(), Some("regia-light"));
+
+        // Explicit user Dark override takes precedence over live OS light scheme.
+        mode.follow = Some(SchemePreference::Dark);
+        assert_eq!(mode.wanted_theme(), Some(DEFAULT_THEME));
+
+        // Explicit user Light override takes precedence over live OS dark scheme.
+        mode.system_scheme = Some(Scheme::Dark);
+        mode.follow = Some(SchemePreference::Light);
+        assert_eq!(mode.wanted_theme(), Some("regia-light"));
+
+        // Returning to System resumes the latest live OS scheme.
+        mode.follow = Some(SchemePreference::System);
+        assert_eq!(mode.wanted_theme(), Some(DEFAULT_THEME));
+
+        // Direct theme selection (follow = None) yields to host/user selection regardless of OS scheme.
+        mode.follow = None;
+        mode.system_scheme = Some(Scheme::Light);
+        assert_eq!(mode.wanted_theme(), None);
     }
 }

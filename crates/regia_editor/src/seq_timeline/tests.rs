@@ -1782,7 +1782,8 @@ fn the_marks_list_moves_and_deletes_a_key_by_keyboard() {
         canvases.iter().any(|l| l == "a (Float) dope sheet row"),
         "{canvases:?}"
     );
-    tab_to(&ctx, [1000.0, 700.0], "a key 1 at 1.000 s", false, 200, |ui| {
+    let size = [1000.0, 700.0];
+    tab_to(&ctx, size, "a timeline key 1 at 1.000 s", false, 200, |ui| {
         egui::CentralPanel::default().show(ui, |ui| seq_timeline_panel(ui, &mut world));
     });
     for _ in 0..3 {
@@ -1794,7 +1795,7 @@ fn the_marks_list_moves_and_deletes_a_key_by_keyboard() {
     assert!((t - 1.1).abs() < 1e-4, "three frames at 30 fps: {t}");
     assert_eq!(
         focused_name(&moved).as_deref(),
-        Some("a key 1 at 1.100 s"),
+        Some("a timeline key 1 at 1.100 s"),
         "the focus stays on the key"
     );
     marks_frame(&ctx, &mut world, vec![key(Key::ArrowRight, Modifiers::SHIFT)]);
@@ -2843,4 +2844,1042 @@ fn filter_and_waveform_wire_names_reach_their_handlers() {
     assert_eq!(shown(&filtered), [3]);
     let wave = call(&mut world, "editor.seq_waveform", json!({ "track": "music" }));
     assert_eq!(wave["sound"], json!("chime"));
+}
+
+/// The timeline's key row and the curve key list must not share one accessible name.
+#[test]
+fn kib_editor_accessible_controls_timeline_key_name_differs_from_the_keys_list() {
+    let sequence = three_tracks();
+    let mark = MarkRef::Key(KeyRef { track: 0, index: 1 });
+    let timeline = super::mark_row_name(&sequence, mark);
+    let list = crate::seq_curve_panel::key_row_name("a", 1, 1.0);
+    assert_ne!(
+        timeline, list,
+        "the timeline mark and the keys list repeat one accessible name"
+    );
+    let lower = timeline.to_ascii_lowercase();
+    assert!(
+        lower.contains("timeline") || lower.contains("mark"),
+        "the timeline row names the surface it belongs to: {timeline}"
+    );
+    assert!(list.contains("key"), "the keys list keeps the key name: {list}");
+}
+
+fn call_seq_method(world: &mut World, name: &str, params: Value) -> Result<Value, RpcError> {
+    let mut all = crate::seq_tracks::methods();
+    all.extend(methods());
+    let (_, handler) = all
+        .into_iter()
+        .find(|(schema, _)| schema.name == name)
+        .unwrap_or_else(|| panic!("missing method {name}"));
+    handler(world, &params)
+}
+
+fn synth_test_database() -> (
+    regia_animation::motion_matching::MotionDatabase,
+    regia_animation::skeleton::Skeleton,
+    Vec<regia_animation::AnimationClip>,
+) {
+    use regia_animation::clip::{AnimationClip, JointTrack, TrackCurve};
+    use regia_animation::motion_matching::{
+        ClipAnnotation, ContactSettings, FeatureSchema, MotionClip, MotionDatabase, PoseJoint, TagTable,
+    };
+    use regia_animation::pose::translated;
+    use regia_animation::skeleton::Skeleton;
+    use regia_core::math::{Quat, Vec3};
+
+    let skeleton = Skeleton::from_local_bind(
+        vec!["root".into(), "foot_l".into(), "foot_r".into(), "head".into()],
+        vec![None, Some(0), Some(0), Some(0)],
+        vec![
+            translated(Vec3::ZERO),
+            translated(Vec3::new(-0.1, 0.0, 0.0)),
+            translated(Vec3::new(0.1, 0.0, 0.0)),
+            translated(Vec3::new(0.0, 1.6, 0.0)),
+        ],
+    )
+    .expect("skeleton");
+
+    let make_clip = |name: &str, speed: f32, head_y: f32| -> AnimationClip {
+        let duration = 1.0;
+        let times: Vec<f32> = (0..=60).map(|k| k as f32 / 60.0).collect();
+        let mut clip = AnimationClip::empty(name, duration);
+        clip.tracks.push(JointTrack {
+            joint: 0,
+            translations: TrackCurve::Animated {
+                times: times.clone(),
+                values: times.iter().map(|&t| Vec3::new(0.0, 0.0, speed * t)).collect(),
+                exact_rotation: false,
+            },
+            rotations: TrackCurve::Static(Quat::IDENTITY),
+            scales: TrackCurve::Static(Vec3::ONE),
+        });
+        for (joint, x, offset) in [(1u32, -0.1f32, 0.0f32), (2, 0.1, 0.5)] {
+            clip.tracks.push(JointTrack {
+                joint,
+                translations: TrackCurve::Animated {
+                    times: times.clone(),
+                    values: times
+                        .iter()
+                        .map(|&t| {
+                            let phase = (t + offset).rem_euclid(1.0);
+                            let start = t - phase;
+                            let pin = |s: f32| speed * (s + 0.25);
+                            let z = if phase < 0.5 {
+                                pin(start)
+                            } else {
+                                let u = (phase - 0.5) / 0.5;
+                                pin(start) + (pin(start + 1.0) - pin(start)) * u
+                            };
+                            Vec3::new(x, 0.0, z - speed * t)
+                        })
+                        .collect(),
+                    exact_rotation: false,
+                },
+                rotations: TrackCurve::Static(Quat::IDENTITY),
+                scales: TrackCurve::Static(Vec3::ONE),
+            });
+        }
+        clip.tracks.push(JointTrack {
+            joint: 3,
+            translations: TrackCurve::Static(Vec3::new(0.0, head_y, 0.0)),
+            rotations: TrackCurve::Static(Quat::IDENTITY),
+            scales: TrackCurve::Static(Vec3::ONE),
+        });
+        clip
+    };
+
+    let clips = vec![
+        make_clip("idle", 0.0, 1.6),
+        make_clip("walk", 1.5, 1.6),
+        make_clip("run", 4.0, 1.5),
+        make_clip("crouch_walk", 1.0, 0.9),
+    ];
+    let mut schema = FeatureSchema::new(0, vec![1, 2]);
+    schema.pose_joints = vec![PoseJoint {
+        joint: 3,
+        position: true,
+        velocity: false,
+        weight: 1.0,
+    }];
+    schema.contacts = Some(ContactSettings::default());
+    let sources: Vec<MotionClip<'_>> = clips
+        .iter()
+        .map(|clip| MotionClip { clip, looping: true })
+        .collect();
+    let mut db = MotionDatabase::build(&skeleton, &sources, schema).expect("db");
+    let tags = TagTable::new(vec!["walk".into(), "run".into(), "crouch".into()]).expect("tags");
+    let annotations = vec![
+        ClipAnnotation {
+            tags: 0,
+            spans: Vec::new(),
+        },
+        ClipAnnotation {
+            tags: 1 << 0,
+            spans: Vec::new(),
+        },
+        ClipAnnotation {
+            tags: 1 << 1,
+            spans: Vec::new(),
+        },
+        ClipAnnotation {
+            tags: 1 << 2,
+            spans: Vec::new(),
+        },
+    ];
+    db.annotate(tags, &annotations).expect("annotate");
+    (db, skeleton, clips)
+}
+
+#[test]
+fn kib_sequence_path_authoring_lane_and_state_exposed_on_timeline() {
+    let (mut world, player) = world_with(Sequence {
+        name: "intro".into(),
+        fps: 30.0,
+        ..Sequence::default()
+    });
+    let added = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "add",
+            "kind": "path",
+            "name": "hero_path",
+            "binding": "hero",
+            "time": 0.0,
+            "end": 4.0,
+            "value": [0.0, 0.0, 6.0],
+        }),
+    )
+    .expect("add path track");
+    assert_eq!(added["applied"], json!(true));
+    let seq = sequence(&world, player);
+    assert_eq!(seq.tracks.len(), 1);
+    assert_eq!(seq.tracks[0].property, "anim.synth_path");
+
+    let state = call_seq_method(&mut world, "editor.seq_timeline_state", json!({})).expect("timeline state");
+    assert_eq!(state["rows"][0]["path_lane"], json!(true));
+    let lanes = state["path_lanes"].as_array().expect("path_lanes");
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0]["track"], json!("hero_path"));
+
+    let path_state = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({ "op": "path", "action": "state", "track": "hero_path" }),
+    )
+    .expect("path state");
+    let verbs: Vec<&str> = path_state["verb_table"]["entries"]
+        .as_array()
+        .expect("verb entries")
+        .iter()
+        .filter_map(|e| e["verb"].as_str())
+        .collect();
+    assert!(verbs.contains(&"walk"));
+    assert!(verbs.contains(&"run"));
+    assert!(verbs.contains(&"crouch"));
+    assert!(verbs.contains(&"turn"));
+
+    // Drawing the timeline with a path track lane renders without panic.
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut world, Vec::new(), egui::Modifiers::NONE);
+}
+
+#[test]
+fn kib_sequence_path_authoring_speed_profile_verb_table_and_undo_roundtrip() {
+    let (mut world, _player) = world_with(Sequence {
+        name: "intro".into(),
+        fps: 30.0,
+        ..Sequence::default()
+    });
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({ "op": "add", "kind": "path", "name": "hero_path", "binding": "hero" }),
+    )
+    .expect("add path track");
+
+    let d0 = depth(&world);
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_speed_profile",
+            "track": "hero_path",
+            "value": [
+                { "progress": 0.0, "speed": 1.2 },
+                { "progress": 0.5, "speed": 2.0 },
+                { "progress": 1.0, "speed": 1.2 },
+            ],
+        }),
+    )
+    .expect("set speed profile");
+    assert_eq!(depth(&world), d0 + 1);
+
+    // Invalid non-monotonic speed profile is refused and leaves state + undo unchanged.
+    let bad_speed = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_speed_profile",
+            "track": "hero_path",
+            "value": [
+                { "progress": 0.5, "speed": 1.5 },
+                { "progress": 0.2, "speed": 1.5 },
+            ],
+        }),
+    )
+    .expect_err("non-monotonic speed profile must be refused");
+    assert_eq!(code(bad_speed), "synth_bad_speed_profile");
+    assert_eq!(depth(&world), d0 + 1);
+
+    // Typed verb table mutation + unknown verb refusal + undo/redo.
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_verb",
+            "track": "hero_path",
+            "name": "sneak",
+            "payload": "crouch",
+            "value": 0.9,
+        }),
+    )
+    .expect("set verb");
+    assert_eq!(depth(&world), d0 + 2);
+
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "add_verb_cue",
+            "track": "hero_path",
+            "time": 2.0,
+            "name": "sneak",
+        }),
+    )
+    .expect("add verb cue");
+    assert_eq!(depth(&world), d0 + 3);
+
+    let bad_cue = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "add_verb_cue",
+            "track": "hero_path",
+            "time": 2.5,
+            "name": "teleport",
+        }),
+    )
+    .expect_err("unknown verb must be refused");
+    assert_eq!(code(bad_cue), "synth_unknown_verb");
+    assert_eq!(depth(&world), d0 + 3);
+
+    assert!(undo_world(&mut world));
+    let after_undo = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({ "op": "path", "action": "state", "track": "hero_path" }),
+    )
+    .expect("state after undo");
+    assert_eq!(after_undo["verbs"], json!([]));
+
+    assert!(crate::command::redo_world(&mut world));
+    let after_redo = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({ "op": "path", "action": "state", "track": "hero_path" }),
+    )
+    .expect("state after redo");
+    assert_eq!(after_redo["verbs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after_redo["verbs"][0]["verb"], json!("sneak"));
+}
+
+#[test]
+fn kib_sequence_path_authoring_saved_constraint_asset_roundtrip_and_refusal() {
+    let project = regia_test_utils::unique_temp_dir("kib-seq-path-constraint");
+    let (mut world, player) = world_with(Sequence {
+        name: "intro".into(),
+        fps: 30.0,
+        ..Sequence::default()
+    });
+    world.insert_resource(EditorProject {
+        root: Some(project.clone()),
+    });
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "add",
+            "kind": "path",
+            "name": "hero_path",
+            "binding": "hero",
+            "time": 0.0,
+            "end": 4.0,
+            "value": [0.0, 0.0, 6.0],
+        }),
+    )
+    .expect("add path track");
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_config",
+            "track": "hero_path",
+            "asset": "anim/hero.motiondb.ron",
+            "name": "hero_intro",
+            "value": { "seed": 42, "settings": { "beam_width": 6 } },
+        }),
+    )
+    .expect("set config");
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_speed_profile",
+            "track": "hero_path",
+            "value": [{ "progress": 0.0, "speed": 1.5 }, { "progress": 1.0, "speed": 1.5 }],
+        }),
+    )
+    .expect("set speed profile");
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "add_verb_cue",
+            "track": "hero_path",
+            "time": 2.0,
+            "name": "crouch",
+        }),
+    )
+    .expect("add verb cue");
+
+    // Path traversal is refused without writing.
+    let escape = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "save_constraint",
+            "track": "hero_path",
+            "asset": "../escape.synth.ron",
+        }),
+    )
+    .expect_err("escape path");
+    assert_eq!(code(escape), "seq_path_bad_path");
+
+    // Valid save writes the .synth.ron file atomically.
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "save_constraint",
+            "track": "hero_path",
+            "asset": "anim/synth/hero_intro.synth.ron",
+        }),
+    )
+    .expect("save constraint");
+    let saved_file = project.join("anim/synth/hero_intro.synth.ron");
+    assert!(saved_file.is_file(), "constraint file written");
+
+    // Mutate state, then reload from disk as one undo entry.
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({ "op": "path", "action": "set_speed_profile", "track": "hero_path", "value": [] }),
+    )
+    .expect("clear speed");
+    let before_load_depth = depth(&world);
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "load_constraint",
+            "track": "hero_path",
+            "asset": "anim/synth/hero_intro.synth.ron",
+        }),
+    )
+    .expect("load constraint");
+    assert_eq!(depth(&world), before_load_depth + 1);
+    let loaded = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({ "op": "path", "action": "state", "track": "hero_path" }),
+    )
+    .expect("state");
+    assert_eq!(loaded["seed"], json!(42));
+    assert_eq!(
+        loaded["speed_profile"]["points"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(loaded["verbs"][0]["verb"], json!("crouch"));
+    assert_eq!(sequence(&world, player).tracks[0].name, "hero_path");
+
+    // Corrupt version file is refused without mutating live state.
+    std::fs::write(
+        project.join("anim/synth/bad_ver.synth.ron"),
+        "(version: 99, name: \"bad\", database: \"anim/hero.motiondb.ron\")",
+    )
+    .expect("write bad version");
+    let bad_ver = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "load_constraint",
+            "track": "hero_path",
+            "asset": "anim/synth/bad_ver.synth.ron",
+        }),
+    )
+    .expect_err("bad version");
+    assert_eq!(code(bad_ver), "synth_constraint_version");
+    assert_eq!(depth(&world), before_load_depth + 1);
+
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn kib_sequence_path_authoring_runtime_synthesis_preview_and_cooked_output() {
+    use regia_animation::motion_matching::{LoadedMotionDatabase, MotionDatabases};
+
+    let project = regia_test_utils::unique_temp_dir("kib-seq-path-synth");
+    let (mut world, _player) = world_with(Sequence {
+        name: "intro".into(),
+        fps: 30.0,
+        ..Sequence::default()
+    });
+    world.insert_resource(EditorProject {
+        root: Some(project.clone()),
+    });
+    let (db, skeleton, clips) = synth_test_database();
+    let mut dbs = MotionDatabases::default();
+    dbs.insert(
+        "anim/hero.motiondb.ron",
+        LoadedMotionDatabase::built(db, skeleton, clips),
+    );
+    world.insert_resource(dbs);
+
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "add",
+            "kind": "path",
+            "name": "hero_path",
+            "binding": "hero",
+            "time": 1.0,
+            "end": 5.0,
+            "value": [0.0, 0.0, 6.0],
+        }),
+    )
+    .expect("add path track");
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_config",
+            "track": "hero_path",
+            "asset": "anim/hero.motiondb.ron",
+            "name": "hero_walk",
+        }),
+    )
+    .expect("set config");
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_speed_profile",
+            "track": "hero_path",
+            "value": [{ "progress": 0.0, "speed": 1.5 }, { "progress": 1.0, "speed": 1.5 }],
+        }),
+    )
+    .expect("set speed");
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "add_verb_cue",
+            "track": "hero_path",
+            "time": 2.0,
+            "name": "crouch",
+        }),
+    )
+    .expect("add crouch cue");
+
+    let preview = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({ "op": "path", "action": "preview", "track": "hero_path" }),
+    )
+    .expect("preview");
+    assert_eq!(preview["written"], json!(false));
+    assert_eq!(preview["path_offset"], json!(1.0));
+    assert!(
+        preview["report"]["max_path_error"]
+            .as_f64()
+            .is_some_and(|e| e <= 0.05),
+        "{preview}"
+    );
+    assert_eq!(preview["report"]["key_poses"][0]["reached"], json!(true));
+    assert!(!project.join("anim/synth/hero_walk.cooked").exists());
+
+    let synth = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "synthesize",
+            "track": "hero_path",
+            "payload": "anim/synth/hero_walk.cooked",
+        }),
+    )
+    .expect("synthesize");
+    assert_eq!(synth["written"], json!(true));
+    let cooked_bytes = std::fs::read(project.join("anim/synth/hero_walk.cooked")).expect("cooked clip");
+    let (_, cooked_clip) = regia_animation::cooked::load_cooked_clip(&cooked_bytes).expect("decode cooked");
+    assert_eq!(cooked_clip.name, "hero_walk");
+    assert!((cooked_clip.duration - 4.0).abs() < 1e-4);
+
+    // An infeasible speed profile (25 m/s vs db top speed 4 m/s) refuses cleanly without writing.
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "set_speed_profile",
+            "track": "hero_path",
+            "value": [{ "progress": 0.0, "speed": 25.0 }, { "progress": 1.0, "speed": 25.0 }],
+        }),
+    )
+    .expect("set fast speed");
+    let infeasible = call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "path",
+            "action": "synthesize",
+            "track": "hero_path",
+            "payload": "anim/synth/too_fast.cooked",
+        }),
+    )
+    .expect_err("infeasible speed must refuse");
+    assert_eq!(code(infeasible), "synth_infeasible");
+    assert!(!project.join("anim/synth/too_fast.cooked").exists());
+
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+fn state_of(world: &mut World, params: Value) -> Value {
+    seq_timeline_state(world, &params).expect("state")
+}
+
+/// Acceptance: `from` / `to` return that window only, with the index of each key, and a section
+/// that reaches into the window whole.
+#[test]
+fn a_time_window_returns_only_what_is_inside_it() {
+    let (mut world, player) = sections_world();
+    {
+        let mut player = world.get_mut::<SequencePlayer>(player).expect("player");
+        let mut sequence = player.sequence().clone();
+        sequence.markers = [("early", 0.25), ("inside", 1.75), ("late", 2.75)]
+            .into_iter()
+            .map(|(name, time)| regia_framework::sequencer::Marker {
+                name: name.into(),
+                time,
+                payload: String::new(),
+            })
+            .collect();
+        *player = SequencePlayer::new(sequence);
+    }
+    seq_keys(
+        &mut world,
+        &json!({ "op": "select", "keys": [{ "track": "a", "index": 0 }, { "track": "a", "index": 2 }] }),
+    )
+    .expect("select");
+    let whole = state_of(&mut world, json!({}));
+    assert_eq!(whole["window"], Value::Null, "no window asked for");
+    assert_eq!(whole["rows"][0]["keys"], json!([0.0, 1.0, 2.0]));
+    assert_eq!(whole["rows"][0]["key_indexes"], Value::Null);
+
+    let part = state_of(&mut world, json!({ "from": 1.5, "to": 2.5 }));
+    assert_eq!(part["window"], json!({ "from": 1.5, "to": 2.5 }));
+    let rows = part["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 4, "every track keeps its row");
+    assert_eq!(rows[0]["keys"], json!([2.0]));
+    assert_eq!(rows[0]["key_indexes"], json!([2]));
+    assert_eq!(rows[0]["key_count"], 3, "how many the track has");
+    assert_eq!(rows[1]["keys"], json!([1.5]), "the ends are inside");
+    assert_eq!(rows[2]["keys"], json!([2.5]));
+    assert_eq!(rows[2]["key_indexes"], json!([1]));
+    assert_eq!(rows[3]["sections"][0]["start"], 1.0);
+    assert_eq!(rows[3]["sections"][0]["end"], 3.0);
+    let names: Vec<&str> = part["markers"]
+        .as_array()
+        .expect("markers")
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert_eq!(names, ["inside"]);
+    assert_eq!(part["selection"].as_array().map(Vec::len), Some(1));
+    assert_eq!(part["selection"][0]["index"], 2);
+    assert_eq!(part["duration"], whole["duration"]);
+
+    // One end open, and a window past everything.
+    let head = state_of(&mut world, json!({ "to": 0.5 }));
+    assert_eq!(head["window"], json!({ "from": null, "to": 0.5 }));
+    assert_eq!(head["rows"][0]["keys"], json!([0.0]));
+    assert_eq!(head["rows"][3]["sections"], json!([]));
+    let past = state_of(&mut world, json!({ "from": 100.0 }));
+    assert!(
+        past["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|row| row["keys"] == json!([]) && row["sections"] == json!([])),
+        "{past}"
+    );
+    for bad in [json!({ "from": 2.0, "to": 1.0 }), json!({ "from": "now" })] {
+        let err = seq_timeline_state(&mut world, &bad).expect_err("refused");
+        assert_eq!(err.code, regia_agent::protocol::INVALID_PARAMS, "{bad}");
+    }
+}
+
+/// `editor.scroll_view` moves the timeline's tracks and time, and leaves the key selection as it is.
+#[test]
+fn scrolling_the_timeline_keeps_the_selection() {
+    let tracks = (0..80)
+        .map(|i| float_track(&format!("t{i}"), &[(0.0, 0.0), (120.0, 1.0)]))
+        .collect();
+    let (mut world, _) = world_with(Sequence {
+        name: "long".into(),
+        fps: 30.0,
+        tracks,
+        ..Sequence::default()
+    });
+    seq_keys(
+        &mut world,
+        &json!({ "op": "select", "keys": [{ "track": 3, "index": 0 }] }),
+    )
+    .expect("select");
+    let ctx = egui::Context::default();
+    let draw = |world: &mut World| {
+        for _ in 0..3 {
+            frame(&ctx, world, vec![], egui::Modifiers::NONE);
+        }
+    };
+    draw(&mut world);
+    let scroll = |world: &mut World, params: Value| {
+        let (_, handler) = view_scroll::methods().remove(0);
+        handler(world, &params).expect("scroll")
+    };
+    let start = scroll(&mut world, json!({ "view": "sequence_timeline" }));
+    assert_eq!((&start["x"], &start["y"]), (&json!(0.0), &json!(0.0)));
+    assert!(start["max_x"].as_f64() > Some(300.0), "{start}");
+    assert!(start["max_y"].as_f64() > Some(300.0), "{start}");
+    let selected = state_of(&mut world, json!({}))["selection"].clone();
+    assert_eq!(selected.as_array().map(Vec::len), Some(1));
+
+    let asked = scroll(
+        &mut world,
+        json!({ "view": "sequence_timeline", "x": 200, "y": 250 }),
+    );
+    assert_eq!(asked["queued"], true);
+    draw(&mut world);
+    let now = scroll(&mut world, json!({ "view": "sequence_timeline" }));
+    assert_eq!(now["queued"], false, "applied");
+    assert!((now["x"].as_f64().expect("x") - 200.0).abs() < 0.5, "{now}");
+    assert!((now["y"].as_f64().expect("y") - 250.0).abs() < 0.5, "{now}");
+    assert_eq!(state_of(&mut world, json!({}))["selection"], selected);
+}
+
+/// Acceptance: the waveform of a resampled clip matches the native source peaks and RMS
+/// (not sinc-resampled playback overshoot), writes its disk cache atomically, and discards and
+/// rebuilds a truncated cache file on read.
+#[test]
+fn resampled_clip_waveform_matches_source_peaks_and_discards_truncated_cache() {
+    let dir = regia_test_utils::unique_temp_dir("seq_waveform_source_cache");
+    let wav_path = dir.join("step_22k.wav");
+    let source_rate = 22_050_u32;
+    let source_frames = source_rate as usize;
+    // Square wave at +/-0.8: source peak is exactly 0.8 and source RMS is 0.8, whereas sinc
+    // resampling to 48 kHz overshoots past 0.85 due to Gibbs ringing.
+    let source_samples: Vec<f32> = (0..source_frames)
+        .map(|i| if (i / 32).is_multiple_of(2) { 0.8 } else { -0.8 })
+        .collect();
+    regia_audio::save_wav_f32_atomic(&wav_path, &source_samples, 1, source_rate)
+        .expect("write 22.05 kHz source wav");
+
+    // Confirm sinc resampling to 48 kHz playback rate does distort peak levels.
+    let resampled_playback = regia_audio::resample_sinc(&source_samples, source_rate, 48_000);
+    let playback_peak = resampled_playback
+        .iter()
+        .copied()
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        playback_peak > 0.85,
+        "resampled playback should overshoot source peak 0.8 (got {playback_peak})"
+    );
+
+    let mut seq = three_tracks();
+    seq.tracks.push(audio_track("music", &[(0.0, 1.0)]));
+    if let Channel::Audio(sections) = &mut seq.tracks[3].keys {
+        sections[0].sound = "step_22k.wav".into();
+    }
+    let (mut world, _player) = world_with(seq);
+    world.insert_resource(crate::agent_ext::EditorProject {
+        root: Some(dir.clone()),
+    });
+
+    // 1. Decode from source file through WaveCache: matches native 22_050 Hz source levels.
+    let peaks = {
+        let mut cache = waveform::WaveCache::default();
+        let peaks = cache.load(&world, "step_22k.wav").expect("source peaks");
+        assert_eq!(peaks.sample_rate, source_rate);
+        assert_eq!(peaks.frames, source_frames);
+        let (lo, hi) = peaks.range(0.0, 1.0).expect("range");
+        assert!((lo - (-0.8)).abs() < 1.0e-5, "source min: {lo}");
+        assert!((hi - 0.8).abs() < 1.0e-5, "source max: {hi}");
+        let rms = peaks.rms_range(0.0, 1.0).expect("rms");
+        assert!((rms - 0.8).abs() < 1.0e-4, "source rms: {rms}");
+        assert_eq!(cache.cache_hits(), 0);
+        assert_eq!(cache.cache_discards(), 0);
+        peaks
+    };
+
+    // 2. Verify streaming SoundAsset also uses native source rate (not hardcoded 48 kHz).
+    let streaming = regia_audio::SoundAsset::from_file_streaming(wav_path.to_string_lossy().into_owned())
+        .expect("streaming asset");
+    let stream_peaks = waveform::WavePeaks::from_source_asset(&streaming).expect("stream peaks");
+    assert_eq!(stream_peaks.sample_rate, source_rate);
+    assert_eq!(stream_peaks.range(0.0, 1.0), peaks.range(0.0, 1.0));
+
+    // 3. Truncate the on-disk cache file and verify a fresh cache detects, discards and rebuilds.
+    let cache_path = waveform::WaveCache::default()
+        .cache_path_for(&world, "step_22k.wav")
+        .expect("cache path");
+    assert!(cache_path.is_file(), "atomic cache file was written");
+    let full_bytes = std::fs::read(&cache_path).expect("read cache");
+    assert!(full_bytes.len() > 64);
+    std::fs::write(&cache_path, &full_bytes[..50]).expect("truncate cache");
+
+    let mut after_trunc = waveform::WaveCache::default();
+    let rebuilt = after_trunc
+        .load(&world, "step_22k.wav")
+        .expect("rebuilt after truncation");
+    assert_eq!(after_trunc.cache_discards(), 1, "truncated cache discarded");
+    assert_eq!(after_trunc.cache_hits(), 0);
+    assert_eq!(rebuilt.range(0.0, 1.0), Some((-0.8, 0.8)));
+    assert_eq!(
+        std::fs::read(&cache_path).expect("rebuilt cache").len(),
+        full_bytes.len(),
+        "rebuilt cache has complete length"
+    );
+
+    // 4. Subsequent load hits the rebuilt atomic cache without re-decoding.
+    let mut cached_read = waveform::WaveCache::default();
+    let hit = cached_read.load(&world, "step_22k.wav").expect("cache hit");
+    assert_eq!(cached_read.cache_hits(), 1);
+    assert_eq!(cached_read.cache_discards(), 0);
+    assert_eq!(hit.range(0.0, 1.0), Some((-0.8, 0.8)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Acceptance: a corrupt audio decode settles into an explicit error state within a bounded
+/// number of steps instead of spinning, and a stalled worker settles deterministically at the
+/// poll bound.
+#[test]
+fn decode_failure_settles_into_error_state_within_bounded_steps() {
+    let dir = regia_test_utils::unique_temp_dir("seq_waveform_error_settle");
+    std::fs::write(dir.join("corrupt.wav"), b"not a valid audio container").expect("corrupt file");
+
+    let mut seq = three_tracks();
+    seq.tracks.push(audio_track("music", &[(0.0, 1.0)]));
+    if let Channel::Audio(sections) = &mut seq.tracks[3].keys {
+        sections[0].sound = "corrupt.wav".into();
+    }
+    let (mut world, _player) = world_with(seq);
+    world.insert_resource(crate::agent_ext::EditorProject {
+        root: Some(dir.clone()),
+    });
+    world.init_resource::<SeqTimeline>();
+
+    // Queue and run worker decode on corrupt file.
+    {
+        let cache = &mut world.resource_mut::<SeqTimeline>().waveforms;
+        assert!(cache.get_or_queue("corrupt.wav").is_none());
+        assert_eq!(cache.state("corrupt.wav"), Some(waveform::WaveState::Pending));
+    }
+    let started = {
+        let mut cache = std::mem::take(&mut world.resource_mut::<SeqTimeline>().waveforms);
+        let busy = cache.decode_next(&world);
+        assert!(busy, "worker started");
+        assert!(cache.wait_pending(), "worker finished");
+        let settled = cache.state("corrupt.wav");
+        assert!(
+            matches!(settled, Some(waveform::WaveState::Failed(ref msg)) if !msg.is_empty()),
+            "corrupt file must settle into Failed: {settled:?}"
+        );
+        assert_eq!(cache.decodes, 1);
+        // Subsequent get_or_queue + decode_next do not spin or re-queue.
+        assert!(cache.get_or_queue("corrupt.wav").is_none());
+        assert!(!cache.decode_next(&world));
+        assert_eq!(cache.decodes, 1);
+        world.resource_mut::<SeqTimeline>().waveforms = cache;
+        true
+    };
+    assert!(started);
+
+    // Drawing a settled failed section paints the error bar instead of spinning blank.
+    let track = {
+        let mut t = audio_track("music", &[(0.0, 1.0)]);
+        if let Channel::Audio(sections) = &mut t.keys {
+            sections[0].sound = "corrupt.wav".into();
+        }
+        t
+    };
+    let view = TimeView {
+        start: 0.0,
+        pixels_per_second: 100.0,
+    };
+    let shapes = {
+        let mut cache = std::mem::take(&mut world.resource_mut::<SeqTimeline>().waveforms);
+        let n = painted_waveform_shapes(&mut cache, &track, &view);
+        world.resource_mut::<SeqTimeline>().waveforms = cache;
+        n
+    };
+    assert!(shapes > 0, "settled error renders an error indicator");
+
+    // Agent surface reports settled failure when allow_error is true.
+    let err_report = waveform::seq_waveform(&mut world, &json!({ "track": "music", "allow_error": true }))
+        .expect("allow_error returns structured failure");
+    assert_eq!(err_report["status"], json!("failed"));
+    assert_eq!(err_report["settled"], json!(true));
+    assert!(err_report["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // Deterministic bounded timeout settle for a stalled worker (no wall-clock sleep).
+    let mut stalled = waveform::WaveCache::default();
+    stalled.set_max_pending_polls(Some(3));
+    stalled.plant_stalled_pending("hung.wav");
+    assert_eq!(stalled.state("hung.wav"), Some(waveform::WaveState::Pending));
+    assert!(stalled.decode_next(&world)); // poll 1
+    assert_eq!(stalled.state("hung.wav"), Some(waveform::WaveState::Pending));
+    assert!(stalled.decode_next(&world)); // poll 2
+    assert_eq!(stalled.state("hung.wav"), Some(waveform::WaveState::Pending));
+    assert!(stalled.decode_next(&world)); // poll 3 -> settles
+    assert_eq!(
+        stalled.state("hung.wav"),
+        Some(waveform::WaveState::Failed("waveform decode timed out".into()))
+    );
+    assert!(!stalled.decode_next(&world), "settled timeout stops spinning");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// J/K/L shuttle keys step forward and reverse speeds (`1x -> 2x -> 4x`, `-1x -> -2x -> -4x`,
+/// K pauses) and `editor.seq_transport` supports the `shuttle` operation.
+#[test]
+fn jkl_shuttle_steps_forward_and_reverse_speeds_and_transport_shuttle_op() {
+    let (mut world, _player) = world_with(three_tracks());
+    let out = seq_transport(&mut world, &json!({ "op": "play" })).expect("L1");
+    assert_eq!(out["transport"]["rate"], json!(1.0));
+    let out = seq_transport(&mut world, &json!({ "op": "play" })).expect("L2");
+    assert_eq!(out["transport"]["rate"], json!(2.0));
+    let out = seq_transport(&mut world, &json!({ "op": "play" })).expect("L3");
+    assert_eq!(out["transport"]["rate"], json!(4.0));
+    let out = seq_transport(&mut world, &json!({ "op": "pause" })).expect("K");
+    assert_eq!(out["transport"]["playing"], json!(false));
+    let out = seq_transport(&mut world, &json!({ "op": "reverse" })).expect("J1");
+    assert_eq!(out["transport"]["rate"], json!(-1.0));
+    let out = seq_transport(&mut world, &json!({ "op": "reverse" })).expect("J2");
+    assert_eq!(out["transport"]["rate"], json!(-2.0));
+    let out = seq_transport(&mut world, &json!({ "op": "reverse" })).expect("J3");
+    assert_eq!(out["transport"]["rate"], json!(-4.0));
+
+    let out = seq_transport(&mut world, &json!({ "op": "shuttle", "speed": 2.0 })).expect("shuttle 2x");
+    assert_eq!(out["transport"]["rate"], json!(2.0));
+    assert_eq!(out["transport"]["playing"], json!(true));
+    let out = seq_transport(&mut world, &json!({ "op": "shuttle", "speed": 0.0 })).expect("shuttle pause");
+    assert_eq!(out["transport"]["playing"], json!(false));
+    let err =
+        seq_transport(&mut world, &json!({ "op": "shuttle", "speed": 8.0 })).expect_err("speed out of range");
+    assert_eq!(code(err), "seq_transport_bad_speed");
+}
+
+/// Clicks the text field that `find` picks, replaces its text with `typed` one character per
+/// frame, and presses Enter.
+fn type_into_field(
+    ctx: &egui::Context,
+    world: &mut World,
+    typed: &str,
+    find: impl Fn(&egui::accesskit::Node) -> bool,
+) {
+    use crate::canvas_keys::test_input::{frame, key, text};
+    use egui::{Key, Modifiers};
+    let size = [1200.0, 1600.0];
+    let mut step = |events: Vec<egui::Event>| {
+        frame(ctx, size, events, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| seq_timeline_panel(ui, world));
+        })
+    };
+    step(vec![]);
+    let tree = step(vec![]);
+    let rect = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| find(n))
+        .find_map(|(_, n)| n.bounds())
+        .expect("the field is drawn");
+    let pos = egui::pos2(
+        ((rect.x0 + rect.x1) / 2.0) as f32,
+        ((rect.y0 + rect.y1) / 2.0) as f32,
+    );
+    step(vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        step(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    step(vec![key(Key::A, Modifiers::COMMAND)]);
+    for c in typed.chars() {
+        step(vec![text(&c.to_string())]);
+    }
+    step(vec![]);
+    step(vec![key(Key::Enter, Modifiers::NONE)]);
+    step(vec![]);
+}
+
+/// The marker's name and payload fields keep what is typed across frames; Enter writes it as one
+/// undo entry.
+#[test]
+fn marker_name_and_payload_fields_keep_the_typed_text() {
+    let (mut world, player) = world_with(with_marker(three_tracks()));
+    let before = sequence(&world, player).markers[0].clone();
+    world.insert_resource(SeqTimeline {
+        marker: Some(0),
+        ..SeqTimeline::default()
+    });
+    let ctx = egui::Context::default();
+    type_into_field(&ctx, &mut world, "cue", |n| n.label() == Some("Marker name"));
+    assert_eq!(sequence(&world, player).markers[0].name, "cue");
+    assert_eq!(depth(&world), 1);
+    type_into_field(&ctx, &mut world, "boom", |n| n.label() == Some("Marker payload"));
+    assert_eq!(sequence(&world, player).markers[0].payload, "boom");
+    assert_eq!(depth(&world), 2);
+    assert!(undo_world(&mut world) && undo_world(&mut world));
+    assert_eq!(sequence(&world, player).markers[0], before);
+}
+
+/// The path section's database, clip and constraint asset fields keep what is typed across frames;
+/// Enter writes it to the lane.
+#[test]
+fn path_section_text_fields_keep_the_typed_text() {
+    let (mut world, player) = world_with(Sequence {
+        name: "intro".into(),
+        fps: 30.0,
+        ..Sequence::default()
+    });
+    call_seq_method(
+        &mut world,
+        "editor.seq_track_edit",
+        json!({
+            "op": "add", "kind": "path", "name": "hero_path", "binding": "hero",
+            "time": 0.0, "end": 4.0, "value": [0.0, 0.0, 6.0],
+        }),
+    )
+    .expect("add path track");
+    let ctx = egui::Context::default();
+    let lane = |world: &World| {
+        world
+            .resource::<path_lane::SeqPathAuthoring>()
+            .lane_or_default(player, "hero_path")
+    };
+    for (hint, typed) in [
+        ("anim/hero.motiondb.ron", "anim/b.motiondb.ron"),
+        ("synth", "stroll"),
+        ("anim/synth/path.synth.ron", "anim/p.synth.ron"),
+    ] {
+        type_into_field(&ctx, &mut world, typed, |n| n.placeholder() == Some(hint));
+    }
+    let lane = lane(&world);
+    assert_eq!(lane.asset.database, "anim/b.motiondb.ron");
+    assert_eq!(lane.asset.name, "stroll");
+    assert_eq!(lane.constraint_path, "anim/p.synth.ron");
 }

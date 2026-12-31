@@ -140,6 +140,16 @@ impl ClipboardEdit {
 }
 
 impl EditorCommand for ClipboardEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::path(
+            crate::command::scope::CAMERA,
+            &self.asset,
+        )]
+    }
     fn touched(&self) -> Vec<crate::command::CommandTouch> {
         vec![crate::command::CommandTouch::asset(&self.document, None)]
     }
@@ -184,7 +194,7 @@ fn commit(
         after,
         document: doc.document(),
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     doc.last.clone_from(&command.after);
     world
         .get_resource_or_insert_with(UndoStack::new)

@@ -164,7 +164,8 @@ pub struct HullDiscState {
     pub airborne: Option<bool>,
     /// Whether the hull uses `tall_above_m` under [`DiscFloorRule::Bands`].
     pub tall: bool,
-    /// Floor layer (`0` open ground, `1..` covered passage / tunnel).
+    /// Floor layer (`0` open ground, `1..` covered passage / tunnel), at the position the pass
+    /// starts from: refresh it before every contact pass, the pass never writes it.
     pub layer: u32,
     /// Collision layers for [`PairFilter`].
     pub layers: BodyLayers,

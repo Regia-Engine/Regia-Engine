@@ -6,6 +6,10 @@ the current directory), the folder that holds `Regia.toml`; `regia new` creates 
 takes `--path DIR` (its parent) instead. `regia <command> --help` lists every flag of a command.
 Log verbosity follows the `REGIA_LOG` environment variable (default `info`).
 
+`regia` exits with 0 when the command did what it was asked, with 1 when it ran and failed, and with 2 when the
+command line was refused: an unknown command or flag, or a missing or bad value. Some commands have more codes;
+[Command-line conventions](../agents/cli-conventions.md) lists them.
+
 ## `regia`
 
 ### `regia new <NAME>`
@@ -14,16 +18,22 @@ Create a project from a template.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `NAME` | (required) | Display name; the directory and crate names are its snake_case form |
+| `NAME` | (required without a terminal) | Display name; the directory and crate names are its snake_case form. Omitted on a terminal, `regia new` asks for template, gameplay, starter, platforms, seat and name in order (Enter takes the default) |
 | `--template ID` | `blank` | `blank`, `first_person`, `third_person`, `top_down`, `quick` (one crate, one `main.rs`) or `net-game` (also `net_game`: a dedicated server, a client and the shared game crate) |
 | `--path DIR` | current directory | Parent directory to create the project in (there is no `--project` here) |
+| `--gameplay G` | the template's first variant | `visual` (logic graphs) or `rust`; a template without that variant is refused (`gameplay_unavailable`) |
+| `--starter S` | on when the template has a starter pack | `on`, `off` or a starter pack id; recorded as `[starter] pack` in `Regia.toml` |
+| `--platforms A,B` | the host OS | Platforms to enable, from those the template builds for; written as `[platforms.<name>] enabled` |
+| `--seat S` | `assist` | Agent seat: `drive`, `assist` or `off`; written as `[agent] seat` ([Project creation](../agents/project-creation.md)) |
 | `--engine-source SRC` | the engine checkout `regia` runs from (`REGIA_ENGINE_DIR`, or the checkout around the executable), then the engine folder `regia setup` recorded; with neither, `git:https://github.com/Regia-Engine/Regia-Engine#v<version>` | Where the engine crates come from: `path:<dir>`, `git:<url>#<tag>` or `registry:<name>[@<version>]` |
-| `--list-templates [--json]` | | Print each template id with a one-line description (JSON: `{"schema": 1, "templates": [{"id", "description"}]}`) and create nothing; no name needed |
+| `--no-fetch` | off | Do not download the project's dependencies. Without it `regia new` ends with `cargo fetch` in the project (every platform's crates, and a `Cargo.lock`), so later builds work offline; a failed download is a warning |
+| `--list-templates [--json]` | | Print each template id with a one-line description (JSON: `{"schema": 1, "templates": [{"id", "description", "dimension", "gameplay", "gallery", "thumbnail"}]}`, from each template's `template.ron`) and create nothing; no name needed |
 
 ### `regia doctor`
 
 Check the toolchains and print a fix for each failure: Rust, cargo, rustup, `cargo-ndk`, Vulkan,
-and for Android the SDK, NDK, JDK 17+, Gradle, `adb` and the Rust Android targets.
+and for Android the SDK, NDK, JDK 17+, Gradle, `adb` and the Rust Android targets. Exit codes: 0 every required check
+ran and none failed, 1 a check failed, 2 usage error, 3 none failed but a check could not run.
 
 | Option | Meaning |
 |---|---|
@@ -124,6 +134,7 @@ Cook, build the launcher and assemble a distributable ([Packaging](../user-guide
 | `--out DIR` | `<project>/dist/<platform>` | Output directory |
 | `--steam` | off | Also stage the Steam depot layout and steamcmd VDFs under `<out>/steam` |
 | `--server` | off | Build the dedicated server (no window, render or audio crate; `server.toml`, `bans.ron`). Linux and Windows only |
+| `--with-relay` | off | With `--server`: also ship the standalone relay (`regia-relay`, `regia-relay.toml` and its systemd unit; [A relay on its own](../user-guide/dedicated-server.md#a-relay-on-its-own)) |
 | `--dry-run` | off | Cook if needed, print the size report of what the profile ships, and stop |
 | `--abi ABI` | every manifest ABI | Android only: build just these ABIs (repeatable) |
 | `--glibc VERSION\|host` | `2.31` for shipping and `--steam` | Linux only: the newest glibc the game binary may require |
@@ -222,6 +233,17 @@ divergence, 2 on bad input.
 |---|---|
 | `--context N` | Ticks of log on either side of the divergence (default 5) |
 | `--json` | Print one JSON object (`regia.net.desync_bisect/1`), or `ok: false` and `error: { code, message }` |
+
+### `regia net telemetry-summary FOLDER`
+
+Read every `.rgnt` playtest telemetry file under a folder (four levels deep: server, relay and client recorders) and
+print the runs, the five worst minutes of each metric, the disconnect, kick and refusal reasons, and one row per minute
+([Collecting data from a playtest](../agents/net-playtest-telemetry.md)). Files that do not read are listed and
+skipped. Exit code 0 when the folder read, 1 when it did not (`telemetry_folder_unreadable`).
+
+| Option | Meaning |
+|---|---|
+| `--json` | Print one JSON object: `ok: true` and `summary`, or `ok: false` and `error: { code, message }` |
 
 ### `regia steam upload`
 
@@ -341,12 +363,39 @@ checks manifests against the files (`--deep` also checks archive members; exit 1
 releases differ). `regia release upload-plan DIR` prints an ordered JSON plan, chunks first and
 manifests last, and does not contact a host. `--json` is schema 1.
 
+`regia release evidence record DIR --scenario NAME --result pass|fail` writes the result of a named release scenario
+into `DIR/release-evidence.json`, and `regia release evidence check DIR` compares it with the scenario catalog, the
+manifests and the files (exit 1 when it is missing, stale or does not match). `regia release upload` runs the same check
+first when a catalog exists; `--require-evidence` refuses an upload without one. See
+[Release evidence](../agents/release-evidence.md).
+
 ### `regia match`
 
 Read or rewrite one match save (`.matchsave`, spec 123, ADR-10372). `regia match info <file>`
 prints the header and the seat table. `regia match verify <file>` checks the container and
 reports the world load as `not checked: no game hook`. `regia match upgrade <file>` rewrites
 that one file in place. `regia upgrade-project` does not rewrite saves.
+
+### `regia voxel`
+
+Check a voxel field file (`.voxfield`, spec 122, ADR-16833) without a project or a GPU.
+
+`regia voxel hash <file>` prints the field's hash, the brick counts of each volume and the memory the loaded field
+takes:
+
+```text
+field_hash <64 hex digits>
+volume 1 air 120 solid 340 dense 52
+resident_bytes 82944
+```
+
+`regia voxel replay <base> <log>` applies an op log (`VXOL`) to a field and prints the result as `field_hash` and
+`state_term` lines. `--threads N` (1 to 64, default 1) sets the worker threads; the result is the same for every
+value. Neither command writes a file or prints a path, so two machines hold the same field when their output is
+equal.
+
+A damaged file exits 1 with its code first: `voxfield_bad_magic`, `voxfield_newer_version`, `voxfield_corrupt` or
+`voxfield_hash_mismatch` for a field, `oplog_newer_version`, `oplog_bad_op` or `oplog_corrupt` for a log.
 
 ### `regia input`
 
@@ -374,15 +423,26 @@ from an environment variable, and `--min-launcher`, `--halt`, `--message`, `--co
 rest. `regia update verify FILE --public-key KEY` checks a manifest against one or two trusted keys and prints what
 it offers. All three take `--json`. See [Ship self-updates](../how-to/ship-self-updates.md).
 
+Without a subcommand, `regia update` updates the engine itself (ADR-15344). `regia update --from DIR --verify-only`
+checks the minisign signature of `DIR/SHA256SUMS` against a pinned key (or `--trust-key KEY`, a public key line or a
+`.pub` file), then the archive's SHA-256 against its signed line, and writes nothing. `regia update --from DIR`
+also unpacks the archive and swaps `regia` and `regia-editor` in the install folder (`--install-dir`), keeping the
+old files; `--artifact NAME` picks the archive. `--rollback` restores the kept version, `--apply-pending` finishes a
+swap Windows refused while a binary was held open, and no flag prints the kept and pending files. All take `--json`.
+See [Engine update and release verification](../agents/engine-update.md) and
+[Release signing](../user-guide/release-signing.md).
+
 ### Other subcommands
 
 `regia <command> --help` documents each one.
 
 | Command | What it does |
 |---|---|
+| `regia completions` | Print the completion script of a shell: `bash`, `zsh`, `fish`, `powershell` or `elvish`; see [Command-line conventions](../agents/cli-conventions.md) |
 | `regia render` | One image of a running app's view: the real-time frame, or `--reference` traced by the reference path tracer |
 | `regia bake-gi` | Bake a diffuse GI probe volume (`.fgiv`) with the reference path tracer |
 | `regia bake-lightmaps` | Bake a lightmap atlas (`.flmap`) for a scene's static meshes; `--inspect` reads one |
+| `regia bake-mesh-maps` | Bake the mesh maps (normal, height, occlusion and more) of a batch manifest, high mesh onto low mesh; `--report FILE` writes the JSON report, `--json` prints it |
 | `regia bake-captures` | Bake the open level's local reflection captures in the running app and save them to a `.fcap` named in the level; `--check FILE` reads one offline |
 | `regia apk-size` | What a built APK or AAB is made of; `--json`, `--budget-mb` |
 | `regia table` | Data tables without the game's row type: `validate`, `to-csv`, `to-ron` |
@@ -395,6 +455,7 @@ it offers. All three take `--json`. See [Ship self-updates](../how-to/ship-self-
 | `regia import` | Inspect an `.fbx` or `.obj` with its importer; `--out` writes the converted `.glb` |
 | `regia fracture` | Pre-fracture a closed mesh into Voronoi chunks and cook the destruction chunk asset |
 | `regia foliage` | Foliage dynamics: `adopt <mesh>` auto-rigs a static plant mesh, picks the preset that matches its sway and writes `<stem>.plantdyn.ron` and `<stem>.plantdyn.bin`; `auto-rig <mesh>` prints the skeleton it finds; see [Foliage auto-rig and adopt](../agents/foliage-auto-rig.md) |
+| `regia cloth` | The learned cloth model: `train` trains it on generated garments, with checkpoints and `--resume`; `evaluate` measures a model on a garment that training never sees; see [Cloth](../agents/cloth.md#train-and-measure-the-learned-cloth-model) |
 | `regia tiled-autotile` | Import the Wang sets and terrains of a Tiled `.tsx`, `.tsj`, `.tmx` or `.tmj` file as `.autotile.ron` sets; `--out-dir`, `--json`; see [2D](../user-guide/2d.md) |
 | `regia plugin` | The project's extensions: `list`, `info`, `check`, `enable`, `disable`, `sync`, `build`, `new` |
 | `regia level` | Convert a level between `.level.ron` and the directory form: `split`, `merge` |
@@ -413,9 +474,11 @@ it offers. All three take `--json`. See [Ship self-updates](../how-to/ship-self-
 | `regia logs` | `logs triage PATH...`: stitch split tester uploads (JSONL, extracted folders, ZIPs, numbered ZIP parts) and report per-session exit state, frame and network summaries, event rates, gaps and storms; `--out NEW_DIR`, `--json`; see [Log stitching and triage](../agents/logs-triage.md). `logs perf-gate --thresholds FILE LOG...`: judge those summaries (or `--run DIR` trace captures) against frame-time, hitch, RSS and VRAM thresholds; `--baseline`, `--regression-pct`, `--res`, `--tier`, `--hitch-ms`, `--json`; exit 0 pass, 1 fail, 2 bad input; see [Performance gate](../agents/perf-gate.md). `logs merge [NAME=]PATH...`: one timeline of every seat's log ordered by tick, then wall time, each line prefixed with its seat; `--grep RE`, `--from-tick N`, `--to-tick N`, `--output PATH`, `--json`. `logs rss-trend [NAME=]PATH...`: resident-memory slope per seat after the warmup; `--leak-mb-per-10min N` (default 50), `--warmup-min M` (default 5), `--json`; exit 0 ok, 1 leak, 2 bad input; see [Multi-seat logs](../agents/logs-multiseat.md) |
 | `regia contact-sheet` | A labeled JPEG grid and a luma CSV: `--frames`, `--dirs` or `--pairs BEFORE AFTER`, `--out`, `--cols`, `--max-width`, `--quality`, `--label`, `--roi`, `--no-metrics`. Exit 0 wrote the files. Exit 2 is `contact_sheet_usage`, `contact_sheet_io` or `contact_sheet_format`. See [Contact sheet, install tier and grounded placement](../agents/content-smalls.md) |
 | `regia rules` | Rule sets (`.rules.ron`, a match mode as data): `rules check <file>...` parses, checks and resolves each file and prints errors with their codes and field paths |
+| `regia crowd` | Crowd files: `crowd check <file>...` runs the engine's loaders over crowd brains, motion trees, placements, archetypes and bakes, prints each problem with its code and field path and exits non-zero when a file has one; `--json`; see [Crowd files](../agents/crowd-files.md) |
 | `regia feel` | Feel recordings (ADR-14792): `feel compare BEFORE AFTER --tol T [--json]` compares two `.feelrec` runs under a `.feeltol.ron` tolerance and exits 1 when a metric or channel moved past its limit; `feel record --scenario <name> --out FILE` records a built-in scenario ([Feel recordings and comparison](../agents/feel.md)) |
 | `regia nav` | `nav bake <project> [--level NAME] [--check]` cooks a streamed level's navigation cells, or compares them with the cooked cache and exits 1 when a file differs; see [Navigation authoring](../agents/navigation-authoring.md) |
 | `regia anim` | `anim synth <project> --database PATH --request FILE.json [--out PATH] [--preview] [--json]` composes a clip from the motion database that follows a root path and key poses, writes a cooked clip and prints the report; see [Motion synthesis](../agents/motion-synthesis.md) |
+| `regia walkthrough` | `walkthrough MANIFEST [--release DIR] [--out DIR] [--tutorial ID] [--no-gpu] [--list]` runs published tutorials again against an installed release and names each outdated step; exit 0 all pass, 1 broken, 2 usage, 3 only pictures changed; see [Published tutorials](../agents/walkthrough.md#published-tutorials) |
 
 ## `regia-editor`
 
@@ -444,7 +507,7 @@ Repository automation, run from the engine checkout.
 | `android-lifecycle --package ID` | Drive an installed Android app through home/resume cycles and rotations; fail on crash or leak |
 | `soak --exe EXE --minutes M [...]` | Long-run stability sessions checked against `budgets/*.ron` ([Profiling](../systems/profiling.md)) |
 | `budgets check` | Re-check soak reports against a budgets file |
-| `fetch-test-assets` | Download the Khronos glTF sample models into `.regia/test-assets/` |
+| `fetch-test-assets` | Download the Khronos glTF sample models into `.regia/test-assets/`. Every file, downloaded or cached, is checked against its pinned SHA-256 in `crates/regia_pins/pins/native-pins.sha256`; one that differs is not kept and the command fails |
 | `book-check` | Verify this book: dead links, agent-method coverage, summary completeness, `ron,<format>` blocks parse, `rust` blocks compile. Also runs `agent-coverage` when the agent dispatcher is in the tree |
 | `agent-coverage` | Every method the agent dispatcher registers has a schema entry, an `agent.guide` topic, a coverage-map row, a guide-page mention, and a test that calls it |
 | `manual [--check] [--no-mdbook]` | Regenerate the reference pages from the code, write `docs/manual/manual.html`, and build the mdBook site when `mdbook` is installed |
@@ -456,3 +519,10 @@ Repository automation, run from the engine checkout.
 ## `regia play-gate`
 
 `regia play-gate replay TRACK [--log FILE] [--json] [--require-clean-log]` replays a `.track.ron` key track and checks log lines. `regia play-gate check TRACK [--json]` parses the file. Exit 0 pass, 1 missed expect or ERROR log, 2 bad track. See [Play gate](../agents/play-gate.md).
+
+### `regia project seat <drive|assist|off> [--project DIR]`
+
+Set the project's assistant seat ceiling in `Regia.toml`. The default is `assist` when the key is
+absent. `drive` permits direct edits within the permission profile; `assist` stages editor edits
+for approval; `off` disables assistant operations. This local command can raise or lower the seat.
+See [Agent seat](../agents/agent-seat.md) for connection behavior and maker automation grants.

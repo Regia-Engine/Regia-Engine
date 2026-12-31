@@ -1,0 +1,20 @@
+[package]
+name = "fps_kit_android"
+description = "Android entry point of the fps_kit sample (GameActivity, lib name `main`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT-0"
+publish.workspace = true
+
+[lib]
+name = "main"
+doc = false
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+regia = { workspace = true }
+fps_kit = { path = ".." }

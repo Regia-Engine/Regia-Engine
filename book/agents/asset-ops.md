@@ -12,9 +12,10 @@ answers `editor_not_running`).
 
 ## `editor.edit_asset`
 
-`edit_asset { path, patch }` patches a text asset and saves it canonically, as one undo entry
+`edit_asset { path, patch, client? }` patches a text asset and saves it canonically, as one undo entry
 (undo restores the previous file text). Supported documents: `.material.ron`, `.prefab.ron`,
 `.level.ron` and `.variant.ron`; anything else is refused with `asset_edit_unsupported_kind`.
+`client` names the calling client; it is stored in the asset's provenance.
 
 The patch is a list of `{ path, value }` entries over the asset's JSON view, applied in order:
 
@@ -79,7 +80,9 @@ path under `assets/localized/`) moves only that file. The Localization panel's v
 `needs_confirmation`, or `asset_delete_referenced` with `data.referencers` when other assets
 mention the file. Repeating with `confirm: true` deletes anyway (the Content Browser's "Delete
 anyway") and reports what referenced the file. The delete itself is not undoable, matching the
-Content Browser.
+Content Browser. A file someone else holds a git LFS lock on, or a folder with such a file in it,
+answers `locked_by_other` with or without `confirm`; nothing is deleted
+([Revision control](revision-control.md)).
 
 `delete_asset { path, replace_with, confirm }` (ADR-7822, the delete dialog's **Replace references
 with…**) first points every reference at `replace_with`, an asset of the same kind: strings naming
@@ -105,6 +108,10 @@ OBJ, FBX and sounds the object is also checked against the importer's settings t
 written. The Content Browser's **Import settings…** panel writes through this same path
 ([Import settings panel](import-settings.md)). Read the effective
 settings with `assets.import_rules` ([import rules](import-rules.md)).
+
+Settings equal to the saved ones leave the `.meta` exactly as read, even when they are spelled differently (spacing,
+field order, `Some(..)` written out). A hand-edited sidecar with comments keeps its bytes. Any real change writes
+the whole sidecar in the canonical layout ([Import robustness](import-robustness.md#unedited-saves)).
 
 The write and the cook run as editor job `import_settings:<n>` (ADR-7664), the panel's job: the
 call waits for it and adds `job` to its result, or with `async: true` answers `{ job }` at once
@@ -133,6 +140,7 @@ instead of compressed, and `.meta` v4 also accepts `lossless_clip_names: ["take"
 | `asset_move_destination_exists` | `move_asset` onto an existing path. |
 | `needs_confirmation` | `delete_asset` without `confirm: true` (nothing deleted). |
 | `asset_delete_referenced` | `delete_asset` without `confirm: true` of a referenced file (`data.referencers`). |
+| `locked_by_other` | `delete_asset` of a file someone else locks, or of a folder holding one (nothing deleted). |
 | `asset_not_imported` | `set_import_settings` on a source with no `.meta`. |
 | `asset_settings_invalid` | `set_import_settings` with a malformed settings object, or a value the importer's settings type or range refuses (ADR-7469). |
 | `import_settings_apply_running` | `set_import_settings` while another import-settings write (a panel Apply or another call) runs (ADR-7664). |

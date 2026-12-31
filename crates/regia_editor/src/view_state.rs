@@ -681,6 +681,9 @@ fn apply_hidden(
 /// `Last`: loads, restores, records and writes the view state (see the module docs). Does
 /// nothing without a project.
 pub fn tick(world: &mut World) {
+    if crate::guarded_save::is_read_only(world) {
+        return;
+    }
     let _span = tracing::trace_span!(target: "regia_editor", "view_state_tick").entered();
     let Some(root) = project_root(world) else {
         return;
@@ -783,6 +786,9 @@ fn write_now(tracker: &mut ViewStateTracker, root: &Path) {
 /// Records the current state and writes the file now when it changed (the editor's exit paths
 /// call it; a no-op without a project).
 pub fn flush(world: &mut World) {
+    if crate::guarded_save::is_read_only(world) {
+        return;
+    }
     let Some(root) = project_root(world) else {
         return;
     };

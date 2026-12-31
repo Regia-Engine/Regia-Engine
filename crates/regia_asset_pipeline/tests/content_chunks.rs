@@ -1040,3 +1040,43 @@ fn min_ratio_reaches_the_chunk_paks() {
     assert!(shared.is_mapped(), "the raw blob is a view of the mapping");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A pak whose bytes stay the same still gets a registry of the current tags: the tag rules are no
+/// input of the pak.
+#[test]
+fn a_kept_pak_gets_the_registry_of_the_current_tag_rules() {
+    let root = regia_test_utils::unique_temp_dir("chunks-kept-registry");
+    std::fs::create_dir_all(root.join("assets")).expect("assets");
+    let assets = [(1, "ui/menu.png", "menu"), (2, "levels/arena/a.glb", "arena")];
+    let cache = cache(&root, &assets);
+    let reg = AssetRegistry::from_entries(assets.iter().map(|(n, p, _)| rec(*n, p, &[], &[])));
+    let r = three_chunk_rules();
+    let a = assign(&reg, &r, &[]).expect("assign");
+    let out = root.join("paks");
+    write_chunks(&cache, &out, &a, &r, &opts()).expect("write");
+    let tag = || {
+        AssetRegistry::read_from(&out.join("arena.registry.bin"))
+            .expect("read")
+            .expect("registry")
+            .by_id(id(2))
+            .and_then(|e| e.tags.get("biome").cloned())
+    };
+    assert_eq!(tag(), None);
+    let rules_file = root.join(regia_asset::registry::TAG_RULES_PATH);
+    std::fs::create_dir_all(rules_file.parent().expect("parent")).expect("config");
+    std::fs::write(
+        &rules_file,
+        "(format_version: 1, rules: [(paths: [\"assets/levels/**\"], tags: {\"biome\": \"desert\"})])",
+    )
+    .expect("tag rules");
+    let (_, report) = write_chunks(&cache, &out, &a, &r, &opts()).expect("write 2");
+    assert_eq!(report.kept, ["base", "arena"], "no pak byte changed");
+    assert_eq!(tag().as_deref(), Some("desert"));
+    std::fs::remove_file(out.join("base.registry.bin")).expect("remove");
+    write_chunks(&cache, &out, &a, &r, &opts()).expect("write 3");
+    assert!(
+        out.join("base.registry.bin").is_file(),
+        "a lost registry comes back"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

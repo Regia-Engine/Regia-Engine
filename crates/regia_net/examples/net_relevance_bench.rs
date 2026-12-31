@@ -95,10 +95,7 @@ fn stats(samples: &[f64]) -> (f64, f64) {
 }
 
 fn rss_mb() -> f64 {
-    std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()))
-        .map_or(0.0, |pages| pages * 4096.0 / (1024.0 * 1024.0))
+    regia_net::stats::resident_bytes().map_or(0.0, |bytes| bytes as f64 / (1024.0 * 1024.0))
 }
 
 fn main() {

@@ -21,6 +21,9 @@ stats = ["stage_b"]
 # The v0.8 support layout (ADR-10127, spec 121 § 5.8): `SupportPages` answers `support` bit for
 # bit. The packed pages themselves load with the crate (ADR-10407); this feature is the query.
 support_pages = ["stage_b"]
+# Voxel volumes in the document, the cook and the canonical section (spec 122 § 11, ADR-16872). Additive: a map
+# without a volume cooks to the same bytes with and without it.
+d2_voxels = ["stage_b", "dep:regia_voxel_core"]
 # Reuse the audited allocator in CPU-only integration tests. Never enabled by runtime consumers.
 allocation-tests = []
 
@@ -32,6 +35,8 @@ regia_detsim = { workspace = true }
 # floor query and triangle index traits the column floor implements (`query::floor::FloorQuery`,
 # `geom::tri_index::TriIndex`).
 regia_phys_core = { workspace = true }
+# The integer voxel field (spec 122): the cooked volumes and the `.voxfield` bytes. Only with `d2_voxels`.
+regia_voxel_core = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

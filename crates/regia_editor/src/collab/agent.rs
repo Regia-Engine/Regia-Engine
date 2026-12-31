@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn error(code: &str, message: &str) -> RpcError {
+pub(super) fn error(code: &str, message: &str) -> RpcError {
     RpcError::new(
         INVALID_PARAMS,
         code,
@@ -17,7 +17,7 @@ fn error(code: &str, message: &str) -> RpcError {
     )
 }
 
-fn fields(params: &Value, allowed: &[&str]) -> Result<(), RpcError> {
+pub(super) fn fields(params: &Value, allowed: &[&str]) -> Result<(), RpcError> {
     let Some(object) = params.as_object() else {
         return Err(error("collab_bad_params", "Expected an object."));
     };
@@ -140,6 +140,7 @@ pub(super) fn host(world: &mut World, params: &Value) -> Result<Value, RpcError>
                 None => Session::host(transport, name),
             };
             world.insert_resource(session);
+            coedit::session::open_host_if_reserved(world);
         }
         "accept" | "reject" => {
             if params.get("name").is_some() || params.get("address").is_some() {
@@ -242,6 +243,12 @@ pub(super) fn status(world: &World) -> Value {
         .map_or_else(coedit::CoeditSession::off_status, |c| c.status(&accepted));
     if let (Some(out), Value::Object(edit)) = (out.as_object_mut(), edit) {
         out.extend(edit);
+        let (fingerprint, pin) = world
+            .get_resource::<coedit::session::Pump>()
+            .map(coedit::session::Pump::trust_status)
+            .unwrap_or_default();
+        out.insert("host_fingerprint".into(), json!(fingerprint));
+        out.insert("pin_state".into(), json!(pin));
         // Local edits made outside the edit channel and caught by the session hook (host: pushed
         // as a snapshot; participant: put back by a snapshot resync).
         let caught = world
@@ -267,34 +274,57 @@ fn presence_status(world: &World) -> Value {
         "error":session.error,"sent":session.sent,"received":session.received,"invalid":session.invalid})
 }
 
-pub(super) fn jump(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    fields(params, &["participant"])?;
-    let id = participant(params)?;
-    let remote = world
-        .get_resource::<Session>()
-        .and_then(|s| s.remote_participants().into_iter().find(|p| p.id == id))
-        .ok_or_else(|| {
-            error(
-                "collab_unknown_participant",
-                "Jump requires a current accepted remote participant.",
-            )
-        })?;
+/// Why copying a collaborator's camera onto the active pane failed.
+#[derive(Debug)]
+pub(crate) enum ParticipantCopyError {
+    /// No accepted remote participant has this id.
+    Unknown,
+    /// The presence packet names a view kind this editor does not know.
+    BadKind,
+}
+
+/// Copies an accepted remote participant's camera onto the active viewport pane.
+/// Clears that pane's camera ease. Does not change the local selection.
+pub(crate) fn copy_participant_camera(world: &mut World, id: u64) -> Result<Value, ParticipantCopyError> {
+    let pose = {
+        let session = world
+            .get_resource::<Session>()
+            .ok_or(ParticipantCopyError::Unknown)?;
+        session
+            .remote_participants()
+            .into_iter()
+            .find(|participant| participant.id == id)
+            .map(|participant| participant.presence.camera.clone())
+            .ok_or(ParticipantCopyError::Unknown)?
+    };
     let mut layout = world
         .get_resource::<ViewportLayout>()
         .cloned()
         .unwrap_or_default();
     let active = layout.active.min(3);
     let (_, old) = layout.pane_camera(world, active);
-    let kind = ViewKind::from_name(&remote.presence.camera.kind)
-        .ok_or_else(|| error("collab_bad_params", "Invalid remote camera kind."))?;
+    let kind = ViewKind::from_name(&pose.kind).ok_or(ParticipantCopyError::BadKind)?;
     layout.panes[active].kind = kind;
-    layout.set_pane_camera(world, active, remote.presence.camera.camera(old.speed));
+    layout.set_pane_camera(world, active, pose.camera(old.speed));
     world.insert_resource(layout);
     if let Some(mut eases) = world.get_resource_mut::<crate::viewport_ops::CameraEases>() {
         eases.moves.remove(&crate::viewport_ops::MAIN_CAMERA);
         eases.moves.remove(&(0, active));
     }
-    Ok(json!({"applied":false,"participant":id,"camera":remote.presence.camera}))
+    Ok(json!(pose))
+}
+
+pub(super) fn jump(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    fields(params, &["participant"])?;
+    let id = participant(params)?;
+    let camera = copy_participant_camera(world, id).map_err(|err| match err {
+        ParticipantCopyError::Unknown => error(
+            "collab_unknown_participant",
+            "Jump requires a current accepted remote participant.",
+        ),
+        ParticipantCopyError::BadKind => error("collab_bad_params", "Invalid remote camera kind."),
+    })?;
+    Ok(json!({"applied":false,"participant":id,"camera":camera}))
 }
 
 const START_PARAMS: &[ParamSchema] = &[
@@ -356,7 +386,7 @@ fn schema(
     let result = if name == "editor.collab_jump" {
         "{ applied: false, participant, camera }"
     } else {
-        "{ applied: false, state, address, self_id, participants, pending, error, sent, received, invalid, edit_channel, epoch, sequence, syncing, observers, unreplicated_edits }"
+        "{ applied: false, state, address, self_id, participants, pending, error, sent, received, invalid, edit_channel, epoch, sequence, manifest_counter, counters, syncing, observers, host_fingerprint, pin_state, unreplicated_edits }"
     };
     MethodSchema {
         name,
@@ -424,5 +454,5 @@ pub fn methods() -> Vec<(MethodSchema, AgentHandler)> {
             jump,
         ),
     ];
-    entries.into()
+    entries.into_iter().chain(coedit::agent::methods()).collect()
 }

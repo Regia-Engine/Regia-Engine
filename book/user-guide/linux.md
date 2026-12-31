@@ -67,7 +67,7 @@ regia doctor --platform linux
 regia doctor --verify-paks dist/linux/<slug>/content
 ```
 
-Doctor exit codes, the Android and Deck checks, and `--verify-paks` are on [Checking your machine](doctor.md). Warnings do not fail the command. A failed check does.
+Doctor exit codes, the Android and Deck checks, and `--verify-paks` are on [Checking your machine](doctor.md). Warnings do not fail the command. A failed check does (exit code 1), and so does a check that could not run (exit code 3).
 
 ## What this version does not do
 

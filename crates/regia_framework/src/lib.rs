@@ -52,11 +52,14 @@
 //! - [`damage`]: the [`damage::Health`]/[`damage::DamageEvent`]/[`damage::Died`] helper (§ B6).
 //! - [`pool`]: [`pool::PrefabPool`] for frequent spawns such as projectiles (§ B6).
 //! - [`input_recording`]: input recording/playback for deterministic replays (`06` § 6).
+//! - [`perf_budget`]: frame-time budgets for a recorded replay, their statistics and verdict.
 //! - `glass_breach`: the ground-coupled sound of a `regia_vfx` glass breach.
 //! - [`level_assets`]: levels in either form with their layer definitions and placed levels.
 //! - [`level_switch`]: a level switch with cancel; one level read at a time, the replaced one freed on a worker.
 //! - [`start_level`]: `regia run --level L` opens `L` after the game's startup and re-opens
 //!   it when the file is saved.
+//! - `model_spawn`: `spawn_model` loads a cooked model and spawns its node hierarchy, materials,
+//!   skins and animations under one root.
 //! - `skinning`: `SkinnedMeshPlugin` hands each
 //!   `regia_animation::SkinnedMesh` joint palette to the renderer.
 //! - `debug_gizmos`: physics-collider, audio-emitter and nav-mesh debug overlays drawn with
@@ -164,6 +167,7 @@ pub mod net_session_bridge;
 pub mod net_stats_overlay;
 #[cfg(feature = "net")]
 pub mod net_vehicle;
+pub mod perf_budget;
 #[cfg(feature = "client")]
 pub mod perf_overlay;
 pub mod player;
@@ -199,6 +203,9 @@ pub mod tween;
 // Cloth and soft-body glue (spec 55, ADR-2083): draws through the renderer, so client only.
 #[cfg(feature = "client")]
 pub mod cloth;
+// Hair guide dynamics on grooms (spec 55, ADR-16734): poses the renderer's strands, so client only.
+#[cfg(feature = "client")]
+pub mod hair;
 // The dialogue line player (spec 36 § 7.3, ADR-1882).
 #[cfg(feature = "client")]
 pub mod dialogue;
@@ -273,6 +280,9 @@ pub mod desync_hash;
 pub mod photo_mode;
 // A lockstep sim in the ECS: deterministic entity ids, world snapshots, the schedule check (ADR-8527).
 pub mod lockstep_ecs;
+// Water-query adapter for unified air/water shell loads (`regia_physics::aero::fluid`, ADR-17126).
+#[cfg(feature = "client")]
+pub mod fluid_water;
 
 pub use game::{GameExports, GamePlugin, GamePluginEntry, abi_hash, abi_hash_from};
 pub use regia_macros::Script;
@@ -312,6 +322,11 @@ pub mod prelude {
     pub use crate::flow::{GameFlow, GameFlowPlugin, GameFlowSettings, InGame, LoadingTasks, PausePage};
     pub use crate::game::{GamePlugin, GamePluginEntry, abi_hash};
     pub use crate::input_recording::{InputRecorder, InputRecording, InputRecordingPlugin, RecorderMode};
+    #[cfg(feature = "client")]
+    pub use crate::model_spawn::{
+        ModelAnimations, ModelFailed, ModelInstance, ModelReady, ModelSpawnPlugin, ModelStatus,
+        SpawnModelExt, SpawnedModel,
+    };
     pub use crate::player::{
         AiController, GAMEPLAY_CONTEXT, MaxLocalPlayers, Player, PlayerController, PlayerKind, PlayerManager,
         PlayerPlugin, PlayerStart, SpawnPoint, SplitScreenLayout,
@@ -328,8 +343,9 @@ pub mod prelude {
         SaveRequest, SaveStorage, SaveStore,
     };
     pub use crate::save_game::{
-        MigrationCtx, RegisterSaveableExt, SaveDirectory, SaveError, SaveGame, SaveHeader, SaveMigrations,
-        SavePlugin, SaveResult, SaveSlot, SaveSpec, Saveable, SaveableResource, SaveableResources,
+        AutosaveWhen, MigrationCtx, RegisterSaveableExt, RuntimeSaveId, RuntimeSaveIds, SaveDirectory,
+        SaveError, SaveGame, SaveHeader, SaveMigrations, SavePlugin, SaveResult, SaveSlot, SaveSpec,
+        Saveable, SaveableResource, SaveableResources,
     };
     pub use crate::script::{
         RegisterScriptExt, Script, ScriptCtx, ScriptEvent, ScriptPlugin, ScriptRegistry, ScriptUiEvent,
@@ -454,6 +470,8 @@ pub mod visual_log_file;
 pub mod net_replay_scrub;
 // Crowd promotion: crowd agents become full characters near players and go back (ADR-10992).
 pub mod crowd_promotion;
+// Crowd placement files (`.crowdplace.ron` v1, spec 146 § 6): types, checks and writer.
+pub mod crowd_placement;
 // Water bodies as extended (line) sound sources: creeks, rivers, lake shores (ADR-11235).
 #[cfg(feature = "client")]
 pub mod water_audio;
@@ -474,3 +492,33 @@ pub mod wind_wakes;
 pub mod foliage_breaks;
 // Orders that set a named effect input. The drain that applies them needs the client feature (ADR-15107).
 pub mod effect_input_drive;
+// `[render] low_memory_step_down`: opt in to a one-step tier drop after repeated low-memory events (ADR-16401).
+#[cfg(feature = "client")]
+pub mod mobile_ram;
+#[cfg(feature = "client")]
+pub mod model_spawn;
+// Playtest detectors and the key-track v1 writer (spec 41 §§ 14.1 and 14.3, ADR-16403).
+pub mod play_detect;
+// Navmesh player driver through input bindings (spec 41 § 14.2, ADR-16452).
+pub mod play_driver;
+// Built-in character and camera dials (ADR-16406).
+pub mod dials;
+// Chunked runtime terrain collider synchronization with height patches and impact craters (ADR-15936).
+#[cfg(feature = "client")]
+pub mod terrain_collider;
+// Physics contact feed for terrain body imprints (ADR-16982).
+#[cfg(feature = "client")]
+pub mod terrain_imprint;
+// Vehicle rumble and the blast-shock law (ADR-16506).
+pub mod impact_dials;
+// First-person weapon feel kit: sway, deterministic recoil, ADS, hand IK and montage glue (ADR-16614).
+pub mod fps_kit;
+
+#[cfg(feature = "client")]
+pub mod hover_drive_audio;
+// Playable multirotor drone: flight plugin, gimbal/chase camera toggle, model visibility and input bindings (ADR-15927).
+pub mod drone;
+// Simulation-driven sound emitters (fire, cooling metal) and event sound hooks (air wake, startle,
+// shock shake, limb-bend creaks; ADR-15931).
+#[cfg(feature = "client")]
+pub mod sim_event_audio;

@@ -35,7 +35,7 @@
 //! | C9 | `landing_raw_grid_matches_oracle` | `regia_world_geom` | 05 | landing, ground ray, arc impact and ground burst under `GroundRule::RawGrid`, raw-grid landing bug kept |
 //! | C10 | `los_matches_oracle` | `regia_world_geom` | 05 | sampled line of sight, rock between and hidden, ground profiles, ray against segment and hull, shield disc |
 //! | C11 | `wall_push_matches_oracle` | `regia_world_geom` | 06 | `DiscWallPush` under its fixture values against the hull ground step, passage confine, ground pass, hull slide and pace clamp; the trait route; bounds applied last |
-//! | C12 | to be filled |  | 07 |  |
+//! | C12 | `grid_foot_matches_oracle` | `regia_world_geom` | 07 | `GridFootStep`, `SphereBuckets` and `query::free_spot` under their fixture values against the stamped support grid, `resolve_feet`, `slide_move`, `push_circle_out`, `push_out_of_hull_box`, `collide_on_foot`, `floor_y` and free-spot selection |
 //! | C13 | `disc_contact_matches_oracle` | `regia_phys_core` (here) | 08 | `DiscPushSolver` with `DiscPushParams::compat_fixture()` and `ResponseRule::Legacy`: positions, velocities and the sorted push and crush records |
 //! | C14 | `fixed_chunks_match_oracle`, `fixed_chunks_height_edits_match_oracle` | `regia_phys_core` (here) | 09 | the integer debris chunk step, chunk pass and conversions under `FixedDebrisParams::compat_fixture`, and the integer crater and berm edits on a height grid |
 //! | C15 | the existing detsim goldens | `regia_detsim` | 02 | the engine's own determinism goldens |

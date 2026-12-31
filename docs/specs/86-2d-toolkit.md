@@ -372,7 +372,7 @@ touching a 3D tool. §§ 14–22 specify what that still needs.
 |---|---|---|
 | Sprites | `regia_2d::sprite::Sprite` (atlas region, tint, flips, size, 9-slice, anchor), instanced pass `regia_2d::render` + `batch` (WindowOverlay layer, one nearest sampler), `sprite.list` / `sprite.get` | sort layers and y-sort (§ 19.5); a filter choice per sprite (§ 19.3); normal maps (§ 16.2) |
 | Sprite animation | `regia_2d::animation` (`Animation`, `AnimatedSprite`), `regia_2d::frame_clip` (`.data.ron` `SpriteClip`), editor frame-animation editing | nothing blocking; clip drop from the content browser (§ 17.7) |
-| Atlases | `.atlas.ron` v1; cook packing in `regia_asset_pipeline::atlas_cook` (texture_packer, deterministic order, trim, extrude) | per-platform page cap and normal-map companion pages (§ 19.4, § 16.2) |
+| Atlases | `.atlas.ron` v2; cook packing in `regia_asset_pipeline::atlas_cook` (texture_packer, deterministic order, trim, extrude) | per-platform page cap and normal-map companion pages (§ 19.4, § 16.2) |
 | Tile layers, tilesets | `regia_2d::tilemap` (`.tilemap.ron` v2: orthogonal, isometric, staggered, hexagonal), Tiled import, per-tile data `regia_2d::tile_data` (`regia.collision_polygons`, `regia.navigation_polygons`, `regia.occlusion_polygons`, `regia.alternatives`), editor tileset editor | runtime consumers of the tile shapes: collision (§ 18.3) and occlusion (§ 16.3); per-layer sort layer and y-sort (§ 19.5) |
 | Auto-tiling, stamps | §§ 2–5 and 12 (`regia_2d::autotile`, `tilepatterns`, `.autotile.ron` v2, Edge16, Blob47, Rules, WangCorner), `tilemap.*` methods | nothing |
 | Ortho camera | `regia_2d::camera` (`OrthoCamera`, `Camera2dView`, `PixelPerfect`, `Letterbox`), `regia_framework::camera::ortho` (`Camera2d`, `Camera2dFollow`, screen↔world), `view2d.get` | project-level defaults (§ 15); smooth sub-pixel scrolling (§ 19.2) |
@@ -506,12 +506,12 @@ the sprite color; values above 1 are kept in the accumulation target and clamp a
 
 - **Sprites.** The cook packs a sprite sheet's companion normal images (`name_n.png` beside `name.png`, or an
   atlas source entry's `normal` image) into a second set of pages with the same rects as the color pages, and
-  writes them as a second cooked atlas `name.normal.atlas.ron` (the existing `.atlas.ron` v1 shape, no new
+  writes them as a second cooked atlas `name.normal.atlas.ron` (the existing cooked `SpriteAtlas` shape, no new
   fields). `SpriteNormalMap { atlas }` names it; the sprite pass looks up the same sprite name. A missing name
   logs `sprite_normal_missing` once and the sprite shades flat.
 - **Tiles.** A tileset property `regia.normal_image` (relative path, the same tile grid as the color image)
   supplies tile normals; the tile pass samples it at the tile's UV with the flip bits applied to the normal's
-  X and Y (a horizontal flip negates n.x; diagonal swaps n.x and n.y).
+  X and Y (a horizontal flip negates n.x; diagonal turns `(n.x, n.y)` into `(−n.y, −n.x)`, ADR-17643).
 - Normals are tangent-space with +Y up in image space (art tools' "OpenGL" convention), stored linear (not
   sRGB). The cook validates an image's size equals its color image and refuses with `atlas_normal_size`.
 
@@ -726,8 +726,9 @@ draws it into the virtual target for an all-pixel look.
 ### 19.2 Pixel-perfect camera and sprite snapping
 
 - The camera snaps to whole virtual pixels (exists, `DrawSettings::snap`). With `smooth_scroll = true` the
-  target is rendered one virtual pixel larger on each axis and the blit shifts by the fractional part of the
-  camera position times the scale, so a slow pan moves smoothly while the art stays on its pixel grid.
+  target is rendered one virtual pixel larger on each axis and the blit starts at the fractional part of
+  the view's left and top edge times the scale, so a slow pan moves smoothly while the art stays on its pixel
+  grid. The picture stays inside the letterbox and moves against the camera.
 - With `snap_sprites`, extraction rounds each sprite's and tile layer's draw position to the virtual pixel grid
   (`round(x × ppu) / ppu`, ties away from zero) after the transform is composed; simulation positions are
   untouched. Rotated or scaled sprites snap their pivot only.
@@ -752,7 +753,10 @@ largest_free_rect }`) for the agent and the cook log.
   `[game2d] sort_layers`; `YSort2d { offset: f32 }` sorts within the layer by the pivot's world Y (lower Y in
   front), offset added.
 - Sort key: (layer index, `order`, y-sort key, z, submission order); the base order (z, then submission) is
-  the tail of the key, so entities without the components sort exactly as at the base (principle 4).
+  the tail of the key, so entities without the components sort exactly as at the base (principle 4). In a layer
+  and order that mixes y-sorted and other quads, the y key orders only two y-sorted quads. Any other pair goes by
+  z, then submission; where these rules contradict each other through a third quad, a quad without y-sort is drawn
+  after every y-sorted quad it covers.
 - Tile layers take `regia.sort_layer`, `regia.order` and `regia.y_sort` layer properties; a y-sorted tile layer
   emits each tile with its cell row as the y key, so tall tiles (trees, walls) sort with characters in
   top-down games.
@@ -886,14 +890,15 @@ tile's property map under the reserved `regia.` prefix: `regia.collision_polygon
 shortest `f32` text, so values round-trip exactly; at most 64 polygons of 3 to 1024 points, coordinates within 1e6,
 64 KiB per value) and `regia.alternatives` (flip tokens `x`, `y`, `d` and their combinations; an alternative places
 the same tile with those GID flip bits). The format and its version are unchanged. Class, collision kind, custom
-properties and animation frames use the format's own fields. `mode2d::tileset_edit` edits one tile per undo entry
+properties and animation frames use the format's own fields. Runtime consumers of those polygons are
+`regia_2d::polygon_consumers` (ADR-15808). Planar static chunks (§ 18.3) and shadow-map occlusion (§ 16.3)
+are still separate passes. `mode2d::tileset_edit` edits one tile per undo entry
 (`editor.tileset_tile_edit`: class, collision, shape, property, property_remove, animation, animation_grid,
 alternatives, clear; an edit that leaves the tile blank drops it; the result is validated before it lands) and lists
 tiles (`editor.tileset_tile_get`). `mode2d::tileset_image` cuts a dropped image into a tileset: whole cells at
 `margin + i * (tile + spacing)`, non-empty cells by an alpha threshold, the margin and spacing guessed from fully
 transparent borders and gutters unless given; `editor.tileset_from_image` adds or replaces the tileset through the
-binding edit (one undo entry). Runtime consumers of the shapes (physics, navigation, occlusion) are not built
-yet; the atlas painting UI is ADR-12838 below. Tests: `tile_data::tests`, `mode2d/tileset_image.rs`, `mode2d/tileset_edit_tests.rs`
+binding edit (one undo entry). The atlas painting UI is ADR-12838 below. Tests: `tile_data::tests`, `mode2d/tileset_image.rs`, `mode2d/tileset_edit_tests.rs`
 (every field round-trips through save and reload with undo and redo). Agent page `book/agents/editor-2d.md`.
 
 ## As built (ADR-12838): the tileset editor section
@@ -937,3 +942,15 @@ template that fails to instantiate (a nesting cycle) is reported once per pass a
 the map, its assets or the prefab table changes. Tests:
 `regia_editor --test tileset_merge_prefab_tiles`, `mode2d::tileset_maintenance::tests`,
 `regia_2d --test scene_tiles_runtime`, and `regia_2d::scene_tiles::tests`.
+
+## As built (ADR-15808): runtime consumers for authored tile polygons
+
+`regia_2d::polygon_consumers` projects `regia.collision_polygons`, `regia.navigation_polygons` and
+`regia.occlusion_polygons` into world space (+Y up) through map orientation, layer offset, GID flip bits and
+the tilemap entity's `GlobalTransform`, normalizes outer rings counter-clockwise and holes clockwise, and
+publishes 16×16-cell chunks on `TilePolygonConsumers`. `Sprite2dPlugin` runs `sync_tile_polygons` in
+`PostUpdate` after `sync_scene_tiles` and before `extract_2d_frame`. A steady frame compares a per-map
+fingerprint and does not rebuild. An invalid edit records `PolygonSyncDiagnostic` and leaves that shape
+kind's last committed chunks in place. `regia.casts_shadows = false` on a tile layer skips occlusion polygons
+only. This is the data planar chunks (§ 18.3) and shadow maps (§ 16.3) read; those passes are not wired here.
+Tests: `regia_2d::polygon_consumers::tests`.

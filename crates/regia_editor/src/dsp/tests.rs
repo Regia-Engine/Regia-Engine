@@ -1612,3 +1612,150 @@ fn capture_panel_names_the_dsp_graph_before_a_device_is_required() {
     assert!(err.message.contains("rig_graph"), "{}", err.message);
     std::fs::remove_dir_all(root).expect("remove fixture");
 }
+
+/// A pointer cut follows the drawn quintic, and removing the crossed modulation is one undo.
+#[test]
+fn kib_editor_graph_interaction_dsp_pointer_cut_is_one_undo() {
+    let backward = (egui::pos2(200.0, 100.0), egui::pos2(0.0, 100.0));
+    let vertical = (egui::pos2(0.0, 0.0), egui::pos2(0.0, 200.0));
+    let fold = [
+        egui::pos2(100.0, 120.0),
+        egui::pos2(108.0, 120.0),
+        egui::pos2(116.0, 120.0),
+    ];
+    let row = [
+        egui::pos2(80.0, 100.0),
+        egui::pos2(100.0, 100.0),
+        egui::pos2(120.0, 100.0),
+    ];
+    let wires = [(0, backward.0, backward.1), (7, vertical.0, vertical.1)];
+    assert_eq!(
+        super::view::modulation_cut_indices(&fold, &wires),
+        vec![0],
+        "the fold sits on the drawn quintic and misses the vertical wire"
+    );
+    assert!(
+        super::view::modulation_cut_indices(&row, &wires).is_empty(),
+        "the straight pin row misses the drawn curve"
+    );
+    let twins = [(1, backward.0, backward.1), (4, backward.0, backward.1)];
+    assert_eq!(
+        super::view::modulation_cut_indices(&fold, &twins),
+        vec![4, 1],
+        "several cuts stay one list, high index first"
+    );
+
+    let (mut world, root) = project();
+    ok(&mut world, "editor.dsp_new", json!({}));
+    ok(&mut world, "editor.dsp_edit", wind_ops());
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let changed =
+        super::doc::edit_graph_labeled(&mut world, "cut wires", &[super::doc::DspOp::RemoveModulation(1)])
+            .expect("cut");
+    assert!(changed);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    let label = world
+        .resource::<UndoStack>()
+        .history()
+        .last()
+        .map(|entry| entry.description.clone());
+    assert_eq!(label.as_deref(), Some("DSP graph: cut wires"));
+    let froms = |world: &World| {
+        world
+            .resource::<DspGraphPanel>()
+            .doc()
+            .expect("doc")
+            .def
+            .modulations
+            .iter()
+            .map(|modulation| modulation.from.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(froms(&world), vec!["wind".to_owned()]);
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(froms(&world), vec!["wind".to_owned(), "push".to_owned()]);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+/// Dropping an audio patch adds one patch-parameter modulator and one undo step.
+#[test]
+fn kib_editor_graph_interaction_dsp_drop_is_one_undo() {
+    let (mut world, root) = project();
+    ok(&mut world, "editor.dsp_new", json!({}));
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let changed = super::doc::drop_patch(&mut world, "assets/audio/rover.audiopatch.ron").expect("drop");
+    assert!(changed);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    let label = world
+        .resource::<UndoStack>()
+        .history()
+        .last()
+        .map(|entry| entry.description.clone());
+    assert_eq!(label.as_deref(), Some("DSP graph: add modulator"));
+    let modulators = world
+        .resource::<DspGraphPanel>()
+        .doc()
+        .expect("doc")
+        .def
+        .modulators
+        .clone();
+    assert_eq!(modulators.len(), 1);
+    assert_eq!(modulators[0].name, "patch_audio_rover");
+    let source = modulators[0].patch_param.as_ref().expect("patch param");
+    assert_eq!(source.patch, "audio/rover");
+    assert_eq!(source.parameter, "rpm");
+
+    let again = super::doc::drop_patch(&mut world, "assets/audio/rover.audiopatch.ron").expect("second");
+    assert!(again);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 2);
+    let names: Vec<String> = world
+        .resource::<DspGraphPanel>()
+        .doc()
+        .expect("doc")
+        .def
+        .modulators
+        .iter()
+        .map(|modulator| modulator.name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["patch_audio_rover".to_owned(), "patch_audio_rover_2".to_owned()]
+    );
+    assert!(crate::command::undo_world(&mut world));
+    assert!(crate::command::undo_world(&mut world));
+    assert!(
+        world
+            .resource::<DspGraphPanel>()
+            .doc()
+            .expect("doc")
+            .def
+            .modulators
+            .is_empty()
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+
+    let missing =
+        super::doc::drop_patch(&mut world, "assets/audio/missing.audiopatch.ron").expect_err("missing");
+    assert_eq!(missing.code, "patch_unreadable");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+
+    std::fs::write(
+        root.join("assets/audio/empty.audiopatch.ron"),
+        r#"(version: 2, name: "empty", parameters: [], layers: [])"#,
+    )
+    .expect("empty patch");
+    let empty =
+        super::doc::drop_patch(&mut world, "assets/audio/empty.audiopatch.ron").expect_err("no parameter");
+    assert_eq!(empty.code, "no_parameter");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+    assert!(
+        world
+            .resource::<DspGraphPanel>()
+            .doc()
+            .expect("doc")
+            .def
+            .modulators
+            .is_empty()
+    );
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}

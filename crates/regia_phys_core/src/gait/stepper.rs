@@ -611,7 +611,7 @@ impl DetState for WalkerGaitParams {
         let hang_drop = r.f32()?;
         let patterns = GaitPatternSet::load(r)?;
         let posture = GaitPosture::load(r)?;
-        let contacts = FootContactParams::load(r)?;
+        let contacts = FootContactParams::load_for_legs(r, patterns.leg_count())?;
         let had_hook = r.bool()?;
         if had_hook {
             return Err(DetStateError::BadValue {
@@ -2905,7 +2905,8 @@ fn settle_feet<M: DetMath + ?Sized>(
             ground,
             report,
         )?;
-        phase -= 1.0;
+        // The sum can round up to 2.0 when a full settle period is added to a phase just below 1.0.
+        phase = det_min(phase - 1.0, 1.0f32.next_down());
         let next = (beat + 1) % schedule.groups;
         state.beat = next as u8;
         if state.swinging[..legs].contains(&true) {
@@ -3734,3 +3735,51 @@ fn wrap_yaw(yaw: f32) -> f32 {
 
 /// Default leg count constant re-exported for six-leg tripod callers.
 pub const DEFAULT_HEXAPOD_LEGS: usize = TRIPOD_LEGS;
+
+#[cfg(test)]
+mod settle_phase_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn settle_feet_at_max_sub_one_phase_and_full_settle_period_does_not_fail_state_validation() {
+        let params = WalkerGaitParams::regia_hexapod();
+        let stepper = WalkerGaitStepper::strict(crate::PinnedLibm);
+        let ground = crate::gait::FlatGround::ZERO;
+        let mut state = stepper.at_rest(&params, [0.0, 1.4, 0.0], 0.0, &ground).unwrap();
+        // Place leg 1 far from neutral so the next group is due after beat 0 finishes, and set beat 0
+        // swinging at the largest f32 strictly below 1.0.
+        state.feet[1].position[0] += 1.0;
+        state.phase = f32::from_bits(0x3f7fffff);
+        state.swinging[0] = true;
+        state.swing_progress[0] = 0.99;
+        let res = stepper.step(
+            &params,
+            &mut state,
+            WalkerInput::default(),
+            params.settle_period,
+            &ground,
+        );
+        assert!(res.is_ok(), "unexpected error: {res:?}");
+    }
+}
+
+#[cfg(test)]
+mod contact_radii_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::state::{DetReader, DetWriter};
+
+    #[test]
+    fn walker_gait_params_roundtrips_with_zero_filled_inactive_foot_radii() {
+        let mut params = WalkerGaitParams::regia_hexapod();
+        params.contacts = params.contacts.with_radii([0.45; 6], 0.0);
+        assert!(params.validate().is_ok());
+        let mut w = DetWriter::new();
+        params.save(&mut w);
+        let bytes = w.into_bytes().unwrap();
+        let mut r = DetReader::new(&bytes, crate::state::DetReadLimits::DEFAULT).unwrap();
+        let loaded = WalkerGaitParams::load(&mut r).expect("valid params must reload");
+        assert_eq!(loaded.contacts.foot_radius[..6], [0.45; 6]);
+    }
+}

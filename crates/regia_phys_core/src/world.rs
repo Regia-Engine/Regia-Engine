@@ -49,7 +49,7 @@
 //! iterates a hash container and every list is in id or insertion order, so a [`Mode::Strict`] step is
 //! bit-identical on every supported target.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::iter::FusedIterator;
@@ -66,8 +66,8 @@ use crate::constants::{
     TIME_TO_SLEEP,
 };
 use crate::contact::sim::{
-    CollideSettings, ContactShape, RELATIVE_TRANSFORM_VALID, SIM_DISJOINT, SIM_RECYCLE_HINT, SIM_RECYCLED,
-    SIM_STARTED_TOUCHING, SIM_STOPPED_TOUCHING, SIM_TOUCHING, has_pair_function,
+    CollideSettings, ContactShape, DeferredShapes, RELATIVE_TRANSFORM_VALID, SIM_DISJOINT, SIM_RECYCLE_HINT,
+    SIM_RECYCLED, SIM_STARTED_TOUCHING, SIM_STOPPED_TOUCHING, SIM_TOUCHING, has_pair_function,
 };
 use crate::contact::{Contact, Manifold, contact_body, contact_shape};
 use crate::det_math::{DetMath, Mode, PinnedLibm};
@@ -77,14 +77,19 @@ use crate::event::{
 };
 use crate::field::{DirtyCell, HeightDeltaEdit, HeightDeltaHook};
 use crate::float::{det_max, det_min};
+use crate::geom::planar::{
+    PlanarDef, planar_shape_mass, project_planar_angular, project_planar_linear, project_planar_quat,
+    project_planar_transform, shape_is_planar,
+};
 use crate::geom::shape::{MassData, Shape};
 use crate::geom::tri_source::HeightField;
 use crate::graph::{BitSet, ConstraintGraph};
 use crate::hash::{Mix, StateHash};
 use crate::island::{AWAKE_SET, DISABLED_SET, FIRST_SLEEPING_SET, IdPool, Island, STATIC_SET, SolverSet};
 use crate::joint::{
-    ConeJointDef, DistanceJointDef, JointDef, JointError, JointEvent, JointId, JointKind, JointSet,
-    JointType, MotorJointDef, MotorSettings, MotorState, PrismaticJointDef, RevoluteJointDef, SixDofJointDef,
+    ConeJointDef, DistanceJointDef, GearJointDef, Joint, JointDef, JointError, JointEvent, JointId,
+    JointKind, JointSet, JointType, MotorJointDef, MotorSettings, MotorState, PathJointDef,
+    PrismaticJointDef, PulleyJointDef, RackAndPinionJointDef, RevoluteJointDef, SixDofJointDef,
     SphericalJointDef, SwingTwistJointDef, WeldJointDef, WheelJointDef,
     part::{SwingTwistPart, swing_twist_x, twist_angle_x},
     swing_angle, twist_angle, valid_unit_quaternion,
@@ -157,6 +162,14 @@ pub struct WorldDef {
     /// The solve order changes, so the switch can change the state hash; in [`Mode::Fast`] overflow
     /// contacts also leave the wide kernel for the per-contact scalar solver.
     pub force_overflow: bool,
+    /// Optional planar (2D XY) simulation settings (ADR-15433).
+    ///
+    /// When `Some`, the world confines motion to the XY plane (`z = 0`, pure-Z rotation),
+    /// dispatches narrowphase pairs to 2D planar contact functions (`normal.z == 0`,
+    /// `anchor.z == 0`, at most two points per manifold), computes areal mass properties
+    /// independent of Z slab thickness, and rejects non-planar shapes and poses. When `None` (the
+    /// default), 3D simulation, snapshots, and state hashes are bit-identical to pre-planar worlds.
+    pub planar: Option<PlanarDef>,
 }
 
 /// Local execution settings for [`Mode::Fast`] steps.
@@ -181,6 +194,39 @@ pub struct ExecConfig {
     /// Use the scalar hull SAT in Fast mode while retaining the selected solver lanes and workers.
     /// Default `false`; Strict always uses the bit-identical wide SAT and ignores this setting.
     pub force_scalar_sat: bool,
+    /// Fewest awake contacts for which a [`Mode::Fast`] step hands contact updates (narrowphase) to
+    /// the workers (default [`MIN_PARALLEL_COLLISIONS`]). Smaller steps update them inline.
+    pub min_parallel_collisions: usize,
+    /// Fewest solver contacts for which a [`Mode::Fast`] step hands the solver stages to the workers
+    /// (default [`MIN_PARALLEL_CONTACTS`]). Smaller steps solve inline.
+    pub min_parallel_contacts: usize,
+}
+
+/// Default of [`ExecConfig::min_parallel_collisions`]. Splitting contact updates over four or
+/// eight workers lost time or stayed within noise below about 1500 contacts and gained from about
+/// 3000 on both measured desktop CPUs (see ADR-16071).
+pub const MIN_PARALLEL_COLLISIONS: usize = 2048;
+
+/// Default of [`ExecConfig::min_parallel_contacts`]. A solver contact costs far less than a contact
+/// update, and splitting the solver gave no consistent gain at any measured size up to about 3500
+/// solver contacts (see ADR-16071).
+pub const MIN_PARALLEL_CONTACTS: usize = 4096;
+
+/// Time spent in each stage of the last [`World::step`], in the unit of the clock given to
+/// [`World::set_stage_clock`]. All zero without a clock. Local output: absent from simulation
+/// state, snapshots and [`StateHash`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageTimes {
+    /// Broadphase: proxy updates, pair search, contact creation and removal.
+    pub broadphase: u64,
+    /// Narrowphase: contact updates and their begin and end transitions.
+    pub narrowphase: u64,
+    /// Constraint solver: island split, constraint preparation, substeps and impulse storage.
+    pub solver: u64,
+    /// Final poses and bounds, hit events, continuous collision and sleeping.
+    pub finalize: u64,
+    /// Sensor overlaps and event buffers.
+    pub events: u64,
 }
 
 impl Default for ExecConfig {
@@ -190,6 +236,8 @@ impl Default for ExecConfig {
             worker_count: 1,
             simd_width: SimdWidth::Auto,
             force_scalar_sat: false,
+            min_parallel_collisions: MIN_PARALLEL_COLLISIONS,
+            min_parallel_contacts: MIN_PARALLEL_CONTACTS,
         }
     }
 }
@@ -211,6 +259,7 @@ impl Default for WorldDef {
             substeps: 4,
             mode: Mode::Strict,
             force_overflow: false,
+            planar: None,
         }
     }
 }
@@ -467,6 +516,13 @@ pub enum BodyError {
     QueryGeometryOutOfBounds,
     /// [`BodyDef::start_asleep`] is set on a body that is not dynamic or has `enable_sleep` off.
     StartAsleepNotAllowed,
+    /// A planar world (`WorldDef::planar.is_some()`) received a non-planar shape (for example, a
+    /// general 3D hull not constructed as a planar prism, a height field, or an off-plane circle
+    /// or capsule).
+    NonPlanarShape,
+    /// A planar world (`WorldDef::planar.is_some()`) received a body pose outside the XY plane
+    /// (`position.z != 0.0` or non-zero quaternion X/Y components).
+    NonPlanarPose,
 }
 
 impl fmt::Display for BodyError {
@@ -483,6 +539,12 @@ impl fmt::Display for BodyError {
             }
             Self::StartAsleepNotAllowed => {
                 f.write_str("only a dynamic body with sleep enabled can start asleep")
+            }
+            Self::NonPlanarShape => {
+                f.write_str("planar worlds accept only planar prisms, circles, capsules, half-spaces, outlines, and planar compounds")
+            }
+            Self::NonPlanarPose => {
+                f.write_str("planar worlds require position.z == 0 and a pure-Z rotation")
             }
         }
     }
@@ -712,6 +774,195 @@ fn component_mul(a: Vec3, b: Vec3) -> Vec3 {
 /// Canonical key for a contact between `(body_a, child_a)` and `(body_b, child_b)`.
 pub(crate) type PairKey = (i32, i32, i32, i32);
 
+#[inline(always)]
+const fn hash_pair_key_slot(key: PairKey, shift: u32) -> usize {
+    let a = ((key.0 as u32 as u64) << 32) | (key.1 as u32 as u64);
+    let b = ((key.2 as u32 as u64) << 32) | (key.3 as u32 as u64);
+    let mixed = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (mixed.wrapping_mul(0x94D0_49BB_1331_11EB) >> shift) as usize
+}
+
+/// Deterministic flat open-addressed set of live contact [`PairKey`]s (backward-shift linear
+/// probing, zero per-insert allocations, sorted order materialized into a reusable scratch buffer
+/// for [`StateHash`] and snapshots).
+#[derive(Default)]
+pub(crate) struct PairKeySet {
+    keys: Vec<PairKey>,
+    slots: Vec<u32>,
+    shift: u32,
+    /// Reusable buffer for [`Self::with_sorted_keys`] so repeated snapshots and hashes never
+    /// allocate after warmup (derived, never saved or hashed).
+    sorted_scratch: std::sync::Mutex<Vec<PairKey>>,
+}
+
+impl Clone for PairKeySet {
+    fn clone(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            slots: self.slots.clone(),
+            shift: self.shift,
+            sorted_scratch: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl core::fmt::Debug for PairKeySet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PairKeySet")
+            .field("len", &self.keys.len())
+            .finish()
+    }
+}
+
+impl PairKeySet {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        let mut out = Self::default();
+        if cap > 0 {
+            out.reserve(cap);
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: &PairKey) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_pair_key_slot(*key, self.shift);
+        loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                return false;
+            }
+            if self.keys[(val - 1) as usize] == *key {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self, min_keys: usize) {
+        let new_slots = min_keys.saturating_mul(2).max(16).next_power_of_two();
+        self.slots.clear();
+        self.slots.resize(new_slots, 0);
+        self.shift = 64 - new_slots.trailing_zeros();
+        let mask = new_slots - 1;
+        for (idx, &key) in self.keys.iter().enumerate() {
+            let mut slot = hash_pair_key_slot(key, self.shift);
+            while self.slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.slots[slot] = (idx + 1) as u32;
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        let needed = self.keys.len().saturating_add(additional);
+        self.keys.reserve(additional);
+        if needed.saturating_mul(2) > self.slots.len() {
+            self.grow(needed);
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: PairKey) -> bool {
+        if (self.keys.len() + 1).saturating_mul(2) > self.slots.len() {
+            self.grow(self.keys.len() + 1);
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_pair_key_slot(key, self.shift);
+        loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                break;
+            }
+            if self.keys[(val - 1) as usize] == key {
+                return false;
+            }
+            slot = (slot + 1) & mask;
+        }
+        let idx = self.keys.len() as u32;
+        self.keys.push(key);
+        self.slots[slot] = idx + 1;
+        true
+    }
+
+    pub(crate) fn remove(&mut self, key: &PairKey) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_pair_key_slot(*key, self.shift);
+        let idx = loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                return false;
+            }
+            let cand = (val - 1) as usize;
+            if self.keys[cand] == *key {
+                break cand;
+            }
+            slot = (slot + 1) & mask;
+        };
+
+        // Backward-shift delete in `slots` before `swap_remove` changes `keys`.
+        let mut hole = slot;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let val = self.slots[cur];
+            if val == 0 {
+                self.slots[hole] = 0;
+                break;
+            }
+            let home = hash_pair_key_slot(self.keys[(val - 1) as usize], self.shift);
+            let dist_cur = cur.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cur {
+                self.slots[hole] = val;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+
+        let last = self.keys.len() - 1;
+        self.keys.swap_remove(idx);
+        if idx < last {
+            let moved = self.keys[idx];
+            let old_val = (last + 1) as u32;
+            let mut s = hash_pair_key_slot(moved, self.shift);
+            while self.slots[s] != old_val {
+                s = (s + 1) & mask;
+            }
+            self.slots[s] = (idx + 1) as u32;
+        }
+        true
+    }
+
+    pub(crate) fn with_sorted_keys(&self, mut visit: impl FnMut(&[PairKey])) {
+        if self.keys.is_empty() {
+            visit(&[]);
+            return;
+        }
+        let mut scratch = match self.sorted_scratch.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        scratch.clear();
+        scratch.extend_from_slice(&self.keys);
+        scratch.sort_unstable();
+        visit(&scratch);
+    }
+}
+
 pub(crate) fn pair_key(body_a: i32, child_a: i32, body_b: i32, child_b: i32) -> PairKey {
     if (body_a, child_a) < (body_b, child_b) {
         (body_a, child_a, body_b, child_b)
@@ -720,21 +971,26 @@ pub(crate) fn pair_key(body_a: i32, child_a: i32, body_b: i32, child_b: i32) -> 
     }
 }
 
-/// Resolves a body (or compound child) into its concrete shape, material, optional child local
-/// transform, and world overlap AABB.
-fn resolve_contact_side<'a>(
+/// Resolved compound-child (or root) contact side with its already-computed world transform and
+/// tight speculative bounds so narrowphase does not recompute `mul_transforms` or `compute_aabb`.
+fn resolve_contact_side_with_bounds<'a>(
     body: &'a Body,
     child_index: i32,
-) -> (ContactShape<'a>, Option<Transform>, crate::linalg::Aabb) {
+) -> (
+    ContactShape<'a>,
+    Option<Transform>,
+    Option<Transform>,
+    crate::linalg::Aabb,
+    crate::linalg::Aabb,
+) {
     if child_index != NULL
         && let Shape::Compound(compound) = body.shape.geometry.as_ref()
         && let Some(child) = compound.child(child_index as usize)
     {
         let world_xf = mul_transforms(body.transform, child.transform);
-        let aabb = child
-            .shape
-            .compute_aabb(world_xf)
-            .inflate(SPECULATIVE_DISTANCE + body.shape.aabb_margin);
+        let raw_aabb = child.shape.compute_aabb(world_xf);
+        let fat_aabb = raw_aabb.inflate(SPECULATIVE_DISTANCE + body.shape.aabb_margin);
+        let world_bounds = raw_aabb.inflate(SPECULATIVE_DISTANCE);
         let side = ContactShape {
             shape: &child.shape,
             material: child.material.unwrap_or(body.shape.material),
@@ -742,9 +998,47 @@ fn resolve_contact_side<'a>(
             // its pre-solve normal velocity when the switch is on.
             enable_hit_events: body.shape.enable_hit_events,
         };
-        return (side, Some(child.transform), aabb);
+        return (
+            side,
+            Some(child.transform),
+            Some(world_xf),
+            fat_aabb,
+            world_bounds,
+        );
     }
-    (contact_shape(body), None, body.shape.fat_aabb)
+    (
+        contact_shape(body),
+        None,
+        Some(body.transform),
+        body.shape.fat_aabb,
+        speculative_bounds(body),
+    )
+}
+
+/// The body's tight box grown by [`SPECULATIVE_DISTANCE`], as the mesh contact query needs it.
+///
+/// The cached `shape.aabb` is that box for every body except a fast one: continuous collision
+/// without an impact stores the end-of-step box with no speculative growth, so it is rebuilt here.
+/// A smaller box would refresh the mesh triangle cache at a different step and over a smaller area.
+#[inline]
+fn speculative_bounds(body: &Body) -> crate::linalg::Aabb {
+    if body.is_fast {
+        body.shape
+            .geometry
+            .compute_aabb(body.transform)
+            .inflate(SPECULATIVE_DISTANCE)
+    } else {
+        body.shape.aabb
+    }
+}
+
+/// The world overlap box [`resolve_contact_side_with_bounds`] gives for the same side.
+fn contact_side_aabb(body: &Body, child_index: i32) -> crate::linalg::Aabb {
+    if child_index == NULL {
+        body.shape.fat_aabb
+    } else {
+        resolve_contact_side_with_bounds(body, child_index).3
+    }
 }
 
 /// Returns the resolved [`crate::geom::ShapeKind`] of `(body, child_index)`.
@@ -758,31 +1052,93 @@ fn resolved_shape_kind(body: &Body, child_index: i32) -> crate::geom::ShapeKind 
     body.shape.shape_kind
 }
 
+/// Allocates a non-zero process-local id distinguishing distinct `World` instances for derived
+/// query-index caching (never saved in snapshots or folded into `StateHash`).
+fn next_world_instance_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 /// Reusable derived per-step scratch buffers and shape-kind counters (never saved or hashed).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct StepScratch {
     pub proxies: Vec<Proxy>,
     pub dirty_proxies: Vec<i32>,
     pub proxies_synced: bool,
     pub pairs: Vec<(i32, i32)>,
     pub child_pairs: Vec<(i32, i32, i32, i32)>,
+    pub children_a: Vec<usize>,
+    pub children_b: Vec<usize>,
     pub awake_bits: BitSet,
     pub fast_non_bullets: Vec<i32>,
+    static_face_starts: Vec<(i32, Transform)>,
+    /// Bodies an enabled joint holds, sorted (only filled while `static_face_starts` has entries).
+    static_face_jointed: Vec<i32>,
     pub bullet_bodies: Vec<i32>,
     pub disjoint_pairs: Vec<(i32, i32)>,
     pub split_parents: Vec<usize>,
     pub split_ranks: Vec<u32>,
     pub split_counts: Vec<u32>,
     pub split_root_map: Vec<i32>,
+    /// Continuous-collision candidate lists, rebuilt in place on each step that has a fast body.
+    pub ccd_targets: ContinuousTargets,
     pub pair_cache_synced: bool,
     pub height_field_count: usize,
     pub compound_body_count: usize,
+    /// Per-instance cache tag distinguishing newly created or restored worlds (derived; never saved or hashed).
+    pub query_world_id: u64,
+    /// Monotonic counter incremented on every step or body/shape mutation (derived; never saved or hashed).
+    pub query_epoch: u64,
+    /// Monotonic counter incremented on topology, shape, or out-of-step pose mutations (derived; never saved or hashed).
+    pub query_full_epoch: u64,
     #[cfg(debug_assertions)]
     pub debug_sweep: crate::broad::SweepX,
     #[cfg(debug_assertions)]
     pub debug_swept_pairs: Vec<(i32, i32)>,
     #[cfg(debug_assertions)]
     pub debug_tree_pairs: Vec<(i32, i32)>,
+}
+
+impl Default for StepScratch {
+    fn default() -> Self {
+        Self {
+            proxies: Vec::new(),
+            dirty_proxies: Vec::new(),
+            proxies_synced: false,
+            pairs: Vec::new(),
+            child_pairs: Vec::new(),
+            children_a: Vec::new(),
+            children_b: Vec::new(),
+            awake_bits: BitSet::default(),
+            fast_non_bullets: Vec::new(),
+            static_face_starts: Vec::new(),
+            static_face_jointed: Vec::new(),
+            bullet_bodies: Vec::new(),
+            disjoint_pairs: Vec::new(),
+            split_parents: Vec::new(),
+            split_ranks: Vec::new(),
+            split_counts: Vec::new(),
+            split_root_map: Vec::new(),
+            ccd_targets: ContinuousTargets::default(),
+            pair_cache_synced: false,
+            height_field_count: 0,
+            compound_body_count: 0,
+            query_world_id: next_world_instance_id(),
+            query_epoch: 0,
+            query_full_epoch: 0,
+            #[cfg(debug_assertions)]
+            debug_sweep: crate::broad::SweepX::default(),
+            #[cfg(debug_assertions)]
+            debug_swept_pairs: Vec::new(),
+            #[cfg(debug_assertions)]
+            debug_tree_pairs: Vec::new(),
+        }
+    }
 }
 
 impl StepScratch {
@@ -807,14 +1163,109 @@ impl StepScratch {
     }
 }
 
-struct FinalizeContext<'a> {
-    bodies: &'a mut [Body],
-    islands: &'a [Island],
-    body_move: &'a mut Vec<BodyMoveEvent>,
+/// Read-only per-step settings shared across body finalization workers.
+pub(crate) struct FinalizeShared<'a> {
+    pub islands: &'a [Island],
+    pub ctx: &'a StepContext,
+    pub enable_sleep: bool,
+    pub enable_continuous: bool,
+    pub proxies_synced: bool,
+    /// Planar (2D XY) world: project every finalized pose and velocity back onto the plane.
+    pub planar: bool,
+}
+
+/// Per-block side outputs collected during parallel body finalization and merged in block order.
+#[derive(Default)]
+pub(crate) struct FinalizeBlockOut {
+    pub fast_bodies: usize,
+    pub fast_non_bullets: Vec<i32>,
+    pub bullet_bodies: Vec<i32>,
+    pub dirty_proxies: Vec<i32>,
+    pub awake_island_locals: Vec<i32>,
+    pub split: (i32, f32),
+}
+
+impl FinalizeBlockOut {
+    pub(crate) fn clear(&mut self) {
+        self.fast_bodies = 0;
+        self.fast_non_bullets.clear();
+        self.bullet_bodies.clear();
+        self.dirty_proxies.clear();
+        self.awake_island_locals.clear();
+        self.split = (NULL, 0.0);
+    }
+}
+
+trait FinalizeSink {
+    fn record_fast(&mut self, body_id: i32, is_bullet: bool);
+    fn record_dirty_proxy(&mut self, body_id: i32);
+    fn record_awake_island(&mut self, local_index: i32);
+    fn record_split(&mut self, island_id: i32, sleep_time: f32);
+}
+
+struct SerialFinalizeSink<'a> {
     fast_bodies: &'a mut usize,
-    enable_sleep: bool,
-    enable_continuous: bool,
-    scratch: FinalizeScratch,
+    scratch: &'a mut FinalizeScratch,
+}
+
+impl FinalizeSink for SerialFinalizeSink<'_> {
+    #[inline(always)]
+    fn record_fast(&mut self, body_id: i32, is_bullet: bool) {
+        *self.fast_bodies += 1;
+        if is_bullet {
+            self.scratch.bullet_bodies.push(body_id);
+        } else {
+            self.scratch.fast_non_bullets.push(body_id);
+        }
+    }
+
+    #[inline(always)]
+    fn record_dirty_proxy(&mut self, body_id: i32) {
+        self.scratch.dirty_proxies.push(body_id);
+    }
+
+    #[inline(always)]
+    fn record_awake_island(&mut self, local_index: i32) {
+        self.scratch.awake_bits.set(local_index);
+    }
+
+    #[inline(always)]
+    fn record_split(&mut self, island_id: i32, sleep_time: f32) {
+        if sleep_time > self.scratch.split.1
+            || (sleep_time == self.scratch.split.1 && island_id > self.scratch.split.0)
+        {
+            self.scratch.split = (island_id, sleep_time);
+        }
+    }
+}
+
+impl FinalizeSink for FinalizeBlockOut {
+    #[inline(always)]
+    fn record_fast(&mut self, body_id: i32, is_bullet: bool) {
+        self.fast_bodies += 1;
+        if is_bullet {
+            self.bullet_bodies.push(body_id);
+        } else {
+            self.fast_non_bullets.push(body_id);
+        }
+    }
+
+    #[inline(always)]
+    fn record_dirty_proxy(&mut self, body_id: i32) {
+        self.dirty_proxies.push(body_id);
+    }
+
+    #[inline(always)]
+    fn record_awake_island(&mut self, local_index: i32) {
+        self.awake_island_locals.push(local_index);
+    }
+
+    #[inline(always)]
+    fn record_split(&mut self, island_id: i32, sleep_time: f32) {
+        if sleep_time > self.split.1 || (sleep_time == self.split.1 && island_id > self.split.0) {
+            self.split = (island_id, sleep_time);
+        }
+    }
 }
 
 struct FinalizeScratch {
@@ -823,7 +1274,6 @@ struct FinalizeScratch {
     fast_non_bullets: Vec<i32>,
     bullet_bodies: Vec<i32>,
     dirty_proxies: Vec<i32>,
-    proxies_synced: bool,
 }
 
 /// A physics world of rigid bodies, contacts, sensors and events.
@@ -834,8 +1284,8 @@ pub struct World {
     pub(crate) body_ids: IdPool,
     pub(crate) contacts: Vec<Contact>,
     pub(crate) contact_ids: IdPool,
-    /// Pair keys of every live contact, sorted in ascending key order (saved and hashed).
-    pub(crate) pairs: BTreeSet<PairKey>,
+    /// Pair keys of every live contact (sorted in ascending key order for hashing and snapshots).
+    pub(crate) pairs: PairKeySet,
     /// Joint store: joints in creation order under stable ids.
     pub(crate) joints: JointSet,
     /// Per-joint `(island_id, island_joint_index)` mirror for O(1) island unlinking.
@@ -859,6 +1309,12 @@ pub struct World {
     /// Strictly ascending `(BodyId, DirtyCell)` list produced by the most recent displacement stage or hook.
     pub(crate) last_dirty_cells: Vec<(BodyId, DirtyCell)>,
     pub(crate) last_stats: SolveStats,
+    /// Whether the most recent solve dispatched to the wide SIMD solver (derived diagnostic; never
+    /// saved or hashed).
+    pub(crate) last_used_wide_solver: bool,
+    /// Number of colored contacts solved by the wide SIMD kernel on the most recent solve (derived
+    /// diagnostic; never saved or hashed).
+    pub(crate) last_wide_constraints: usize,
     pub(crate) last_ccd_stats: ContinuousStats,
     pub(crate) fast_bodies: usize,
     pub(crate) ccd_sensor_hits: Vec<ContinuousSensorHit>,
@@ -870,6 +1326,10 @@ pub struct World {
     pub(crate) broad: TreeBroadPhase,
     /// Local execution settings for Fast steps (not state: never saved or hashed).
     pub(crate) exec: ExecConfig,
+    /// Clock read between stages to fill `stage_times` (local: never saved or hashed).
+    pub(crate) stage_clock: Option<fn() -> u64>,
+    /// Stage durations of the last step (local output: never saved or hashed).
+    pub(crate) stage_times: StageTimes,
     /// Reusable solver scratch buffers; `states` holds the last solve's awake-body states for
     /// finalize (cache, not state).
     pub(crate) solver_scratch: SolverScratch,
@@ -898,6 +1358,8 @@ pub struct World {
     /// bodies for one broadphase pass so touching ones can join one sleeping island. A body
     /// leaves the list when it is woken, disabled or destroyed before that step.
     pub(crate) pending_asleep: Vec<i32>,
+    /// Articulations whose links are bodies of this world.
+    pub(crate) articulations: crate::articulation::ArticulationStore,
 }
 
 /// Squared-length distance from 1 within which a quaternion is already a rotation.
@@ -921,16 +1383,39 @@ fn accepted_rotation(transform: Transform, always_normalize: bool) -> Option<Qua
     }
 }
 
+/// Read-only obstacle pose snapshot read from [`World::body_obstacle_pose`] in one generation-checked
+/// lookup without mutating simulation state, snapshots, or `StateHash`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyObstaclePose {
+    /// Body classification (`Dynamic`, `Kinematic`, or `Static`).
+    pub body_type: BodyType,
+    /// Center of mass in world coordinates.
+    pub center_of_mass: Vec3,
+    /// Body-to-world unit quaternion.
+    pub rotation: Quaternion,
+    /// World-space linear velocity (m/s).
+    pub linear_velocity: Vec3,
+    /// World-space angular velocity (rad/s).
+    pub angular_velocity: Vec3,
+    /// Tight world-space bounding box.
+    pub aabb: Aabb,
+    /// Low 32 bits of the body's shape filter `category_bits`.
+    pub category_mask: u32,
+}
+
 impl World {
     /// An empty world.
-    pub fn new(def: WorldDef) -> Self {
+    pub fn new(mut def: WorldDef) -> Self {
+        if def.planar.is_some() {
+            def.gravity.z = 0.0;
+        }
         let mut world = Self {
             def,
             bodies: Vec::new(),
             body_ids: IdPool::default(),
             contacts: Vec::new(),
             contact_ids: IdPool::default(),
-            pairs: BTreeSet::new(),
+            pairs: PairKeySet::new(),
             joints: JointSet::default(),
             joint_islands: Vec::new(),
             no_collide_pairs: BTreeSet::new(),
@@ -949,6 +1434,8 @@ impl World {
             events: EventBuffers::default(),
             hit_candidates: Vec::new(),
             last_stats: SolveStats::default(),
+            last_used_wide_solver: false,
+            last_wide_constraints: 0,
             last_ccd_stats: ContinuousStats::default(),
             fast_bodies: 0,
             ccd_sensor_hits: Vec::new(),
@@ -959,6 +1446,8 @@ impl World {
             capture: crate::capture::CaptureSlot::default(),
             broad: TreeBroadPhase::new(),
             exec: ExecConfig::default(),
+            stage_clock: None,
+            stage_times: StageTimes::default(),
             solver_scratch: SolverScratch::default(),
             step_scratch: StepScratch::default(),
             sensor_candidates: Vec::new(),
@@ -969,6 +1458,7 @@ impl World {
             contact_recycle_distance: CONTACT_RECYCLE_DISTANCE,
             frame: crate::event::FrameEvents::default(),
             pending_asleep: Vec::new(),
+            articulations: crate::articulation::ArticulationStore::default(),
         };
         // The static, disabled and awake sets always exist.
         for _ in 0..FIRST_SLEEPING_SET {
@@ -986,6 +1476,38 @@ impl World {
         &self.def
     }
 
+    /// Keep the solve statistics and the wide-solver diagnostics derived from them.
+    fn record_solve_stats(&mut self, stats: solver::SolveStats) {
+        self.last_used_wide_solver = stats.wide_rows > 0;
+        self.last_wide_constraints = stats.wide_rows;
+        self.last_stats = stats;
+    }
+
+    /// True when this world runs in planar (2D XY) mode (`WorldDef::planar.is_some()`).
+    #[must_use]
+    pub fn is_planar(&self) -> bool {
+        self.def.planar.is_some()
+    }
+
+    /// Planar (2D XY) configuration of this world, if enabled.
+    #[must_use]
+    pub fn planar_def(&self) -> Option<PlanarDef> {
+        self.def.planar
+    }
+
+    /// True when the most recent step's contact solve dispatched to the wide SIMD solver path.
+    #[must_use]
+    pub fn last_step_used_wide_solver(&self) -> bool {
+        self.last_used_wide_solver
+    }
+
+    /// Number of colored contact constraints solved by the wide SIMD solver on the most recent
+    /// step (`0` when the scalar reference solver ran).
+    #[must_use]
+    pub fn last_wide_constraints(&self) -> usize {
+        self.last_wide_constraints
+    }
+
     /// The local execution settings for [`Mode::Fast`] steps (see [`ExecConfig`]).
     pub fn exec_config(&self) -> ExecConfig {
         self.exec
@@ -996,6 +1518,24 @@ impl World {
     /// (see [`ExecConfig`]).
     pub fn set_exec_config(&mut self, exec: ExecConfig) {
         self.exec = exec;
+    }
+
+    /// Sets the clock a step reads between its stages to fill [`World::stage_times`], or removes it.
+    /// The clock returns a monotonic time in a unit the host chooses; its value never reaches
+    /// simulation state. Restoring a snapshot into this world keeps the clock.
+    pub fn set_stage_clock(&mut self, clock: Option<fn() -> u64>) {
+        self.stage_clock = clock;
+        self.stage_times = StageTimes::default();
+    }
+
+    /// Where the last step spent its time (all zero without a [`World::set_stage_clock`] clock).
+    pub fn stage_times(&self) -> StageTimes {
+        self.stage_times
+    }
+
+    /// The stage clock's time, or 0 without a clock.
+    fn stage_now(&self) -> u64 {
+        self.stage_clock.map_or(0, |clock| clock())
     }
 
     /// Approach speed threshold (m/s) above which contact hit events fire.
@@ -1031,6 +1571,7 @@ impl World {
     /// body joins the awake set in an island of its own. Reuses freed body ids when available.
     pub fn create_body(&mut self, def: &BodyDef) -> Result<BodyId, BodyError> {
         Self::validate_body_def(def)?;
+        self.validate_planar_body_def(def)?;
         Ok(BodyId::from_index(self.create_validated_shape(def).index))
     }
 
@@ -1052,6 +1593,7 @@ impl World {
             return Err(BodyError::IdInUse);
         }
         Self::validate_body_def(def)?;
+        self.validate_planar_body_def(def)?;
         let idx = id.0 as usize;
         if idx < self.bodies.len() && self.bodies[idx].alive {
             return Err(BodyError::IdInUse);
@@ -1082,6 +1624,47 @@ impl World {
             AWAKE_SET
         };
         let mut body = Body::new(def, generation);
+        if self.def.planar.is_some() {
+            // In a planar world the narrowphase and finalize pass enforce XY confinement without
+            // needing per-axis motion locks on Z / X-rot / Y-rot (preserving friction rank and
+            // wide-solver eligibility). Keep any caller-requested in-plane locks (`linear_x`,
+            // `linear_y`, `angular_z`).
+            body.motion_locks.linear_z = false;
+            body.motion_locks.angular_x = false;
+            body.motion_locks.angular_y = false;
+            body.transform = project_planar_transform(body.transform);
+            body.rotation0 = body.transform.q;
+            body.linear_velocity = project_planar_linear(body.linear_velocity);
+            body.angular_velocity = project_planar_angular(body.angular_velocity);
+            if body.body_type == BodyType::Dynamic && !body.shape.query_only && body.shape.density > 0.0 {
+                let md = planar_shape_mass(&body.shape.geometry, body.shape.density);
+                if body.set_mass_data(md) {
+                    body.set_mass_source(MassSource::Override {
+                        data: md,
+                        rescale: false,
+                    });
+                }
+            } else {
+                body.local_center.z = 0.0;
+                body.center = project_planar_linear(body.transform.apply(body.local_center));
+                body.center0 = body.center;
+                if body.body_type == BodyType::Dynamic {
+                    body.inv_inertia_world = body.world_inv_inertia_at(body.transform.q);
+                }
+            }
+            let aabb = body
+                .shape
+                .geometry
+                .compute_aabb(body.transform)
+                .inflate(SPECULATIVE_DISTANCE);
+            let margin = if body.body_type == BodyType::Static {
+                SPECULATIVE_DISTANCE
+            } else {
+                body.shape.aabb_margin
+            };
+            body.shape.aabb = aabb;
+            body.shape.fat_aabb = aabb.inflate(margin);
+        }
         if def.start_asleep {
             body.linear_velocity = Vec3::ZERO;
             body.angular_velocity = Vec3::ZERO;
@@ -1115,6 +1698,7 @@ impl World {
         self.step_scratch.proxies_synced = false;
         self.step_scratch.dirty_proxies.clear();
         self.capture_mark_shape(id as usize);
+        self.bump_query_full_epoch();
     }
 
     /// Validate authoring before creating any bodies in a multi-part object.
@@ -1147,8 +1731,32 @@ impl World {
         Ok(())
     }
 
+    fn validate_planar_body_def(&self, def: &BodyDef) -> Result<(), BodyError> {
+        let Some(planar) = self.def.planar else {
+            return Ok(());
+        };
+        if !planar.is_valid() {
+            return Err(BodyError::InvalidDefinition);
+        }
+        if !shape_is_planar(&def.shape.geometry) {
+            return Err(BodyError::NonPlanarShape);
+        }
+        if let Some(complex) = &def.shape.query_geometry
+            && !shape_is_planar(complex)
+        {
+            return Err(BodyError::NonPlanarShape);
+        }
+        if def.position.z != 0.0 || def.rotation.v.x != 0.0 || def.rotation.v.y != 0.0 {
+            return Err(BodyError::NonPlanarPose);
+        }
+        Ok(())
+    }
+
     /// Disable a body (`b3Body_Disable`): destroys its contacts (waking touching partners), moves it
     /// to the disabled solver set, and excludes it from contacts, solving and sensor overlaps.
+    ///
+    /// The joints of a disabled dynamic or kinematic body are parked: they stay in the world and
+    /// keep their enabled flag, but apply no impulse and wake nothing until [`Self::enable_body`].
     ///
     /// Any sensor currently overlapping this body emits a sensor end event on the next step; if this
     /// body is itself a sensor, it drops all overlaps on the next step with one end event each.
@@ -1162,6 +1770,9 @@ impl World {
         }
 
         self.destroy_body_contacts(id.0, true);
+        if self.bodies[idx].body_type != BodyType::Static {
+            self.park_joints(id);
+        }
         self.remove_body_from_island(id.0);
 
         let old_set = self.bodies[idx].set_index;
@@ -1186,11 +1797,13 @@ impl World {
         body.body_move_index = NULL;
         self.step_scratch.proxies_synced = false;
         self.step_scratch.dirty_proxies.clear();
+        self.bump_query_full_epoch();
         true
     }
 
     /// Re-enable a disabled body (`b3Body_Enable`), returning static bodies to the static set and
-    /// dynamic or kinematic bodies to the awake set with a fresh island.
+    /// dynamic or kinematic bodies to the awake set with a fresh island. A joint parked by
+    /// [`Self::disable_body`] acts again once both of its bodies are enabled.
     pub fn enable_body(&mut self, id: BodyId) -> bool {
         let idx = id.0 as usize;
         if id.0 < 0 || idx >= self.bodies.len() || !self.bodies[idx].alive {
@@ -1229,11 +1842,91 @@ impl World {
 
         if target_set >= AWAKE_SET {
             self.create_island_for_body(target_set, id.0);
+            for joint in self.attached_joints(id) {
+                self.link_and_color_joint(joint);
+            }
         }
         self.step_scratch.pair_cache_synced = false;
         self.step_scratch.proxies_synced = false;
         self.step_scratch.dirty_proxies.clear();
+        self.bump_query_full_epoch();
         true
+    }
+
+    /// Whether a joint between `a` and `b` is parked because one end is a disabled body that is not
+    /// static.
+    fn joint_is_parked(&self, a: i32, b: i32) -> bool {
+        [a, b].into_iter().any(|id| {
+            let body = &self.bodies[id as usize];
+            body.set_index == DISABLED_SET && body.body_type != BodyType::Static
+        })
+    }
+
+    /// Whether `joint` belongs in the island and constraint graphs: enabled, not a filter, not
+    /// parked, and with a dynamic body to push.
+    fn joint_participates(&self, joint: &Joint) -> bool {
+        joint.enabled
+            && !matches!(joint.kind, JointKind::Filter)
+            && (self.bodies[joint.body_a as usize].is_dynamic()
+                || self.bodies[joint.body_b as usize].is_dynamic())
+            && !self.joint_is_parked(joint.body_a, joint.body_b)
+    }
+
+    /// Take the participating joints of `id` out of the island and constraint graphs, waking its
+    /// sleeping set first. The joints keep their enabled flag.
+    fn park_joints(&mut self, id: BodyId) {
+        let mut attached = self.attached_joints(id);
+        attached.retain(|jid| {
+            self.joints
+                .get(*jid)
+                .is_ok_and(|joint| self.joint_participates(joint))
+        });
+        if attached.is_empty() {
+            return;
+        }
+        let set_index = self.bodies[id.index()].set_index;
+        if set_index >= FIRST_SLEEPING_SET {
+            self.wake_solver_set(set_index);
+        }
+        for jid in attached {
+            self.unlink_and_uncolor_joint(jid);
+        }
+    }
+
+    /// Remove `jid` from its island and graph color and clear its warm start.
+    fn unlink_and_uncolor_joint(&mut self, jid: JointId) {
+        self.unlink_joint(jid.0);
+        let Ok(joint) = self.joints.get_mut(jid) else {
+            return;
+        };
+        if joint.color != NULL {
+            self.graph
+                .remove_joint_bits(joint.color as usize, joint.body_a, joint.body_b);
+            joint.color = NULL;
+        }
+        joint.reset_warm_start();
+    }
+
+    /// Give `jid` a graph color and an island when it participates in solving.
+    fn link_and_color_joint(&mut self, jid: JointId) {
+        let Some((a, b)) = self
+            .joints
+            .get(jid)
+            .ok()
+            .filter(|joint| self.joint_participates(joint))
+            .map(|joint| (joint.body_a, joint.body_b))
+        else {
+            return;
+        };
+        let (dyn_a, dyn_b) = (
+            self.bodies[a as usize].is_dynamic(),
+            self.bodies[b as usize].is_dynamic(),
+        );
+        let color = self.graph.assign_joint_color(a, b, dyn_a, dyn_b) as i32;
+        if let Ok(joint) = self.joints.get_mut(jid) {
+            joint.color = color;
+        }
+        self.link_joint(jid.0, a, b);
     }
 
     fn destroy_body_contacts(&mut self, body_id: i32, wake_bodies: bool) {
@@ -1263,9 +1956,10 @@ impl World {
     ///
     /// Tick numbering saturates at `u64::MAX - 1`, the snapshot counter ceiling.
     ///
-    /// [`Mode::Strict`] runs single-threaded. [`Mode::Fast`] runs its parallel stages on
-    /// `bevy_tasks::ComputeTaskPool` when [`ExecConfig::worker_count`] is above 1 and the `parallel`
-    /// feature is enabled; the result is the same bits for every worker count and SIMD width.
+    /// [`Mode::Strict`] runs single-threaded. [`Mode::Fast`] runs its parallel stages on the executor
+    /// the host registered with [`crate::set_default_executor`] when [`ExecConfig::worker_count`] is
+    /// above 1 and the `parallel` feature is enabled, and on the calling thread otherwise; the result
+    /// is the same bits for every worker count, executor and SIMD width.
     pub fn step(&mut self, dt: f32) {
         self.step_on_executor(
             dt,
@@ -1322,6 +2016,27 @@ impl World {
             None,
             executor,
             solver::BulletSpeed::WorldLimit,
+            None,
+        );
+    }
+
+    /// Advance only the dynamic bodies marked `true` in `active_bodies` by `dt` seconds, skipping
+    /// narrow-phase, support solving, constraint solving and integration for all other dynamic
+    /// bodies (ADR-16727).
+    ///
+    /// Static and kinematic bodies remain active as collision obstacles. Skipped dynamic bodies
+    /// keep their transforms, velocities and sleep states untouched, while `World::step_count`
+    /// still increments by one. Isolated active islands match full [`World::step`] bit for bit.
+    /// An articulation with only some of its links marked is held where it is, and its links keep
+    /// their velocities.
+    pub fn step_body_subset(&mut self, dt: f32, active_bodies: &[bool]) {
+        self.step_internal(
+            dt,
+            solver::SolverMath::Sync(&PinnedLibm),
+            None,
+            &SerialExecutor,
+            solver::BulletSpeed::WorldLimit,
+            Some(active_bodies),
         );
     }
 
@@ -1335,11 +2050,11 @@ impl World {
         bullet_speed: solver::BulletSpeed,
     ) {
         match self.def.mode {
-            Mode::Strict => self.step_internal(dt, math, hook, &SerialExecutor, bullet_speed),
+            Mode::Strict => self.step_internal(dt, math, hook, &SerialExecutor, bullet_speed, None),
             Mode::Fast => {
                 let workers = self.exec.worker_count;
                 with_fast_executor(workers, |executor| {
-                    self.step_internal(dt, math, hook, executor, bullet_speed)
+                    self.step_internal(dt, math, hook, executor, bullet_speed, None)
                 });
             }
         }
@@ -1352,20 +2067,31 @@ impl World {
         hook: Option<&mut dyn solver::SubstepConstraintHook>,
         executor: &dyn TaskExecutor,
         bullet_speed: solver::BulletSpeed,
+        active_filter: Option<&[bool]>,
     ) {
         let _span = tracing::trace_span!("phys_core.step").entered();
         let _fp_report = self.def.mode.enter_step();
+        let start = self.stage_now();
         self.apply_displacements();
         self.events.begin_step();
-        self.update_pairs();
+        self.update_pairs(executor);
         self.join_start_asleep();
-        self.collide(executor);
+        let paired = self.stage_now();
+        self.collide(executor, active_filter);
         self.recolor_priorities();
+        let collided = self.stage_now();
+        self.stage_times = StageTimes {
+            broadphase: paired.saturating_sub(start),
+            narrowphase: collided.saturating_sub(paired),
+            ..StageTimes::default()
+        };
         if dt > 0.0 {
-            self.solve(dt, math, hook, executor, bullet_speed);
+            self.solve(dt, math, hook, executor, bullet_speed, active_filter);
         }
+        let solved = self.stage_now();
         self.update_sensors();
         self.events.finish_step();
+        self.stage_times.events = self.stage_now().saturating_sub(solved);
         self.step_count = self.step_count.saturating_add(1).min(u64::MAX - 1);
         if self.frame.is_enabled() {
             // Taken out for the read of the step's buffers; `FrameEvents::default` allocates nothing.
@@ -1374,6 +2100,7 @@ impl World {
             self.frame = frame;
         }
         self.capture_after_step(dt);
+        self.bump_query_epoch();
     }
 
     // ----- Stage 0: height-field displacement hook -----
@@ -1539,6 +2266,7 @@ impl World {
             self.mark_proxy_dirty(hf_id);
         }
 
+        self.bump_query_full_epoch();
         if wake_boxes.is_empty() {
             return;
         }
@@ -1560,19 +2288,65 @@ impl World {
         }
     }
 
-    /// Small contact batches cost less to process inline than to hand off to a worker pool.
+    /// Workers for a stage over `count` contacts: 1 below `min_contacts`, because a small batch
+    /// costs less to process inline than to hand off to a worker pool.
     pub(crate) fn contact_workers(
         &self,
         executor: &dyn TaskExecutor,
+        min_contacts: usize,
         count: impl FnOnce() -> usize,
     ) -> usize {
-        const MIN_PARALLEL_CONTACTS: usize = 4096;
+        // An empty stage never starts the pool, whatever the setting.
+        let min_contacts = min_contacts.max(1);
         // The contact arena bounds every stage. Small worlds can skip counting their graph colors.
-        if self.contacts.len() < MIN_PARALLEL_CONTACTS
+        if self.contacts.len() < min_contacts
             || self.def.mode == Mode::Strict
             || self.exec.worker_count <= 1
-            || count() < MIN_PARALLEL_CONTACTS
+            || count() < min_contacts
         {
+            return 1;
+        }
+        self.exec
+            .worker_count
+            .clamp(1, executor.max_concurrency().clamp(1, MAX_WORKERS))
+    }
+
+    /// Worker count for the unified support/solve/finalize session.
+    ///
+    /// Activates either when wide colored contacts reach the parallel floor or when enough
+    /// independent stack islands exist for per-island support and body work to amortize a single
+    /// worker session.
+    pub(crate) fn solve_workers(&self, executor: &dyn TaskExecutor) -> usize {
+        const MIN_PARALLEL_STACK_ISLANDS: usize = 64;
+        if self.def.mode == Mode::Strict || self.exec.worker_count <= 1 {
+            return 1;
+        }
+        let min_contacts = self.exec.min_parallel_contacts.max(1);
+        let wide_contacts: usize = if self.contacts.len() >= min_contacts {
+            self.graph.colors[..OVERFLOW_INDEX]
+                .iter()
+                .map(|color| color.contacts.len())
+                .sum()
+        } else {
+            0
+        };
+        let enough_work = wide_contacts >= min_contacts || {
+            let mut stack_islands = 0usize;
+            for &island_id in &self.sets[AWAKE_SET as usize].islands {
+                let island = &self.islands[island_id as usize];
+                if !island.contacts.is_empty()
+                    && island.bodies.len() >= crate::solver::support::STACK_MIN_BODIES
+                    && island.joints.is_empty()
+                {
+                    stack_islands += 1;
+                    if stack_islands >= MIN_PARALLEL_STACK_ISLANDS {
+                        break;
+                    }
+                }
+            }
+            stack_islands >= MIN_PARALLEL_STACK_ISLANDS
+        };
+        if !enough_work {
             return 1;
         }
         self.exec
@@ -1617,8 +2391,19 @@ impl World {
     }
 
     /// Box3D's `b3UpdateBroadPhasePairs`: create a contact for every new candidate pair, in pair order.
-    fn update_pairs(&mut self) {
+    fn update_pairs(&mut self, executor: &dyn TaskExecutor) {
         let _span = tracing::trace_span!("phys_core.pairs").entered();
+        let bp_workers = if self.def.mode == Mode::Strict
+            || self.exec.worker_count <= 1
+            || self.pre_solve.is_some()
+            || (self.bodies.len() < 8192 && self.broad.inner().pair_count() < 16_384)
+        {
+            1
+        } else {
+            self.exec
+                .worker_count
+                .clamp(1, executor.max_concurrency().clamp(1, MAX_WORKERS))
+        };
         let mut proxies = core::mem::take(&mut self.step_scratch.proxies);
         let full_scan = !self.step_scratch.pair_cache_synced
             || self.custom_filter.is_some()
@@ -1648,8 +2433,9 @@ impl World {
                     );
                 }
             }
-            self.broad
-                .update_dirty_and_find_pairs(&proxies, &dirty, full_scan, &mut pairs);
+            self.broad.update_dirty_and_find_pairs_with(
+                &proxies, &dirty, full_scan, executor, bp_workers, &mut pairs,
+            );
             dirty.clear();
             self.step_scratch.dirty_proxies = dirty;
         } else {
@@ -1659,7 +2445,8 @@ impl World {
             for (index, b) in self.bodies.iter().enumerate() {
                 proxies.push(Self::proxy_for_body(b, index, pending_asleep));
             }
-            self.broad.update_and_find_pairs(&proxies, full_scan, &mut pairs);
+            self.broad
+                .update_and_find_pairs_with(&proxies, full_scan, executor, bp_workers, &mut pairs);
             self.step_scratch.dirty_proxies.clear();
             self.step_scratch.proxies_synced = self.pending_asleep.is_empty();
         }
@@ -1693,12 +2480,13 @@ impl World {
             } else {
                 let mut tree_all = core::mem::take(&mut self.step_scratch.debug_tree_pairs);
                 tree_all.clear();
-                for key in self.broad.inner().pairs() {
+                self.broad.inner().visit_pairs(|key| {
                     let (a, b) = crate::pairs::pair_ids(key);
                     if crate::broad::can_pair(&proxies[a as usize], &proxies[b as usize]) {
                         tree_all.push((a as i32, b as i32));
                     }
-                }
+                });
+                tree_all.sort_unstable();
                 debug_assert_eq!(
                     tree_all, swept,
                     "incremental tree pairs differ from sort and sweep"
@@ -1728,77 +2516,113 @@ impl World {
             self.step_scratch.debug_sweep = sweep;
             self.step_scratch.debug_swept_pairs = swept;
         }
-        let mut child_pairs = core::mem::take(&mut self.step_scratch.child_pairs);
-        for &(i, j) in &pairs {
-            let body_i = &self.bodies[i as usize];
-            let body_j = &self.bodies[j as usize];
-            if !body_i.can_collide()
-                || !body_j.can_collide()
-                || body_i.shape.query_only
-                || body_j.shape.query_only
-            {
-                continue;
+        let simple_pairs = self.step_scratch.compound_body_count == 0
+            && self.custom_filter.is_none()
+            && self.no_collide_pairs.is_empty();
+        if simple_pairs {
+            for &(i, j) in &pairs {
+                let body_i = &self.bodies[i as usize];
+                let body_j = &self.bodies[j as usize];
+                if !body_i.can_collide()
+                    || !body_j.can_collide()
+                    || body_i.shape.query_only
+                    || body_j.shape.query_only
+                {
+                    continue;
+                }
+                if !Filter::should_collide(body_i.shape.filter, body_j.shape.filter) {
+                    continue;
+                }
+                let ga = body_i.collision_group;
+                let gb = body_j.collision_group;
+                if ga < 0 && ga == gb {
+                    continue;
+                }
+                if !self.pairs.contains(&pair_key(i, NULL, j, NULL)) {
+                    self.create_contact(i, NULL, j, NULL);
+                }
             }
-            if !Filter::should_collide(body_i.shape.filter, body_j.shape.filter) {
-                continue;
-            }
-            if (body_i.shape.enable_custom_filtering || body_j.shape.enable_custom_filtering)
-                && !self.allow_custom_pair(BodyId(i), BodyId(j))
-            {
-                continue;
-            }
-            let ga = self.bodies[i as usize].collision_group;
-            let gb = self.bodies[j as usize].collision_group;
-            if ga < 0 && ga == gb {
-                continue;
-            }
-            let body_pair = if i < j { (i, j) } else { (j, i) };
-            if self.no_collide_pairs.contains(&body_pair) {
-                continue;
-            }
-            child_pairs.clear();
-            let bi = &self.bodies[i as usize];
-            let bj = &self.bodies[j as usize];
-            match (bi.shape.geometry.as_ref(), bj.shape.geometry.as_ref()) {
-                (Shape::Compound(ca), Shape::Compound(cb)) => {
-                    let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
-                    let children_i = ca.overlapping_children(local_j);
-                    let inv_bj = invert_transform(bj.transform);
-                    for ci in children_i {
-                        if let Some(child_i) = ca.child(ci) {
-                            let world_ci = mul_transforms(bi.transform, child_i.transform);
-                            let world_aabb_ci = child_i
-                                .shape
-                                .compute_aabb(world_ci)
-                                .inflate(SPECULATIVE_DISTANCE + bi.shape.aabb_margin);
-                            let local_ci = transform_aabb(inv_bj, world_aabb_ci);
-                            for cj in cb.overlapping_children(local_ci) {
-                                child_pairs.push((i, ci as i32, j, cj as i32));
+        } else {
+            let mut child_pairs = core::mem::take(&mut self.step_scratch.child_pairs);
+            let mut children_a = core::mem::take(&mut self.step_scratch.children_a);
+            let mut children_b = core::mem::take(&mut self.step_scratch.children_b);
+            for &(i, j) in &pairs {
+                let body_i = &self.bodies[i as usize];
+                let body_j = &self.bodies[j as usize];
+                if !body_i.can_collide()
+                    || !body_j.can_collide()
+                    || body_i.shape.query_only
+                    || body_j.shape.query_only
+                {
+                    continue;
+                }
+                if !Filter::should_collide(body_i.shape.filter, body_j.shape.filter) {
+                    continue;
+                }
+                if (body_i.shape.enable_custom_filtering || body_j.shape.enable_custom_filtering)
+                    && !self.allow_custom_pair(BodyId(i), BodyId(j))
+                {
+                    continue;
+                }
+                let ga = self.bodies[i as usize].collision_group;
+                let gb = self.bodies[j as usize].collision_group;
+                if ga < 0 && ga == gb {
+                    continue;
+                }
+                let body_pair = if i < j { (i, j) } else { (j, i) };
+                if self.no_collide_pairs.contains(&body_pair) {
+                    continue;
+                }
+                child_pairs.clear();
+                let bi = &self.bodies[i as usize];
+                let bj = &self.bodies[j as usize];
+                match (bi.shape.geometry.as_ref(), bj.shape.geometry.as_ref()) {
+                    (Shape::Compound(ca), Shape::Compound(cb)) => {
+                        let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
+                        ca.overlapping_children_into(local_j, &mut children_a);
+                        let inv_bj = invert_transform(bj.transform);
+                        for &ci in &children_a {
+                            if let Some(child_i) = ca.child(ci) {
+                                let world_ci = mul_transforms(bi.transform, child_i.transform);
+                                let world_aabb_ci = child_i
+                                    .shape
+                                    .compute_aabb(world_ci)
+                                    .inflate(SPECULATIVE_DISTANCE + bi.shape.aabb_margin);
+                                let local_ci = transform_aabb(inv_bj, world_aabb_ci);
+                                cb.overlapping_children_into(local_ci, &mut children_b);
+                                for &cj in &children_b {
+                                    child_pairs.push((i, ci as i32, j, cj as i32));
+                                }
                             }
                         }
                     }
-                }
-                (Shape::Compound(ca), _) => {
-                    let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
-                    for ci in ca.overlapping_children(local_j) {
-                        child_pairs.push((i, ci as i32, j, NULL));
+                    (Shape::Compound(ca), _) => {
+                        let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
+                        ca.overlapping_children_into(local_j, &mut children_a);
+                        for &ci in &children_a {
+                            child_pairs.push((i, ci as i32, j, NULL));
+                        }
+                    }
+                    (_, Shape::Compound(cb)) => {
+                        let local_i = transform_aabb(invert_transform(bj.transform), bi.shape.fat_aabb);
+                        cb.overlapping_children_into(local_i, &mut children_b);
+                        for &cj in &children_b {
+                            child_pairs.push((i, NULL, j, cj as i32));
+                        }
+                    }
+                    _ => {
+                        child_pairs.push((i, NULL, j, NULL));
                     }
                 }
-                (_, Shape::Compound(cb)) => {
-                    let local_i = transform_aabb(invert_transform(bj.transform), bi.shape.fat_aabb);
-                    for cj in cb.overlapping_children(local_i) {
-                        child_pairs.push((i, NULL, j, cj as i32));
+                for &(bi_id, ci, bj_id, cj) in &child_pairs {
+                    if !self.pairs.contains(&pair_key(bi_id, ci, bj_id, cj)) {
+                        self.create_contact(bi_id, ci, bj_id, cj);
                     }
                 }
-                _ => {
-                    child_pairs.push((i, NULL, j, NULL));
-                }
             }
-            for &(bi_id, ci, bj_id, cj) in &child_pairs {
-                if !self.pairs.contains(&pair_key(bi_id, ci, bj_id, cj)) {
-                    self.create_contact(bi_id, ci, bj_id, cj);
-                }
-            }
+            self.step_scratch.child_pairs = child_pairs;
+            self.step_scratch.children_a = children_a;
+            self.step_scratch.children_b = children_b;
         }
         if self.custom_filter.is_none()
             && self.step_scratch.compound_body_count == 0
@@ -1808,7 +2632,6 @@ impl World {
         }
         self.step_scratch.proxies = proxies;
         self.step_scratch.pairs = pairs;
-        self.step_scratch.child_pairs = child_pairs;
     }
 
     /// Box3D's `b3CreateContact`: a non-touching contact with the higher-ranked resolved shape as A,
@@ -1832,6 +2655,28 @@ impl World {
             DISABLED_SET
         };
         let id = self.contact_ids.alloc();
+        // The candidate test of a compound pair is wider than the contact's own box test, so most
+        // new child pairs are apart already and end in the `collide` that follows. They take the
+        // id and the awake-set slot a contact would, which keeps id reuse and set order the same,
+        // and skip the pair table and the body lists. A pending start-asleep body is not decided
+        // until `join_start_asleep` has read its contacts, so those pairs are created in full.
+        if set == AWAKE_SET
+            && (child_a != NULL || child_b != NULL)
+            && self.pending_asleep.is_empty()
+            && !contact_side_aabb(&self.bodies[a as usize], child_a)
+                .overlaps(contact_side_aabb(&self.bodies[b as usize], child_b))
+        {
+            if id as usize == self.contacts.len() {
+                self.contacts.push(Contact::dead());
+            }
+            let c = &mut self.contacts[id as usize];
+            debug_assert!(!c.alive, "a free contact slot is dead");
+            c.edges[0].body_id = a;
+            c.edges[1].body_id = b;
+            c.sim.flags |= SIM_DISJOINT;
+            self.push_contact_to_set(AWAKE_SET, id);
+            return;
+        }
         let contact = Contact::with_children(a, child_a, b, child_b);
         if id as usize == self.contacts.len() {
             self.contacts.push(contact);
@@ -1855,13 +2700,31 @@ impl World {
         self.push_contact_to_set(set, id);
     }
 
+    /// Free a slot that `create_contact` took for a child pair that was already apart, leaving the
+    /// slot, the awake set and the id pool as destroying a contact there would.
+    fn release_disjoint_slot(&mut self, id: i32) {
+        let c = &mut self.contacts[id as usize];
+        let local = c.local_index;
+        c.edges[0].body_id = NULL;
+        c.edges[1].body_id = NULL;
+        self.remove_contact_from_set(AWAKE_SET, local);
+        let c = &mut self.contacts[id as usize];
+        c.set_index = NULL;
+        c.local_index = NULL;
+        self.contact_ids.free(id);
+    }
+
     /// Box3D's `b3DestroyContact`: emit an end event if touching and enabled, optionally wake
     /// sleeping partners, unlink from both bodies, the island and the graph or set, and free the id.
     fn destroy_contact(&mut self, id: i32, wake_bodies: bool) {
-        let c = self.contacts[id as usize].clone();
+        let c = &self.contacts[id as usize];
         let body_a_id = c.body_a();
         let body_b_id = c.body_b();
-        if c.touching {
+        let (child_a, child_b) = (c.child_a, c.child_b);
+        let edges = c.edges;
+        let touching = c.touching;
+        let (island_id, color_index) = (c.island_id, c.color_index);
+        if touching {
             let a = &self.bodies[body_a_id as usize];
             let b = &self.bodies[body_b_id as usize];
             if a.shape.enable_contact_events || b.shape.enable_contact_events {
@@ -1877,8 +2740,8 @@ impl World {
             }
         }
         self.pairs
-            .remove(&pair_key(body_a_id, c.child_a, body_b_id, c.child_b));
-        for (edge, e) in c.edges.iter().enumerate() {
+            .remove(&pair_key(body_a_id, child_a, body_b_id, child_b));
+        for (edge, e) in edges.iter().enumerate() {
             let key = (id << 1) | edge as i32;
             if e.prev_key != NULL {
                 self.contacts[(e.prev_key >> 1) as usize].edges[(e.prev_key & 1) as usize].next_key =
@@ -1894,20 +2757,21 @@ impl World {
             }
             body.contact_count -= 1;
         }
-        if c.island_id != NULL {
+        if island_id != NULL {
             self.unlink_contact(id);
         }
-        if c.color_index != NULL {
+        if color_index != NULL {
             self.remove_contact_from_graph(id);
         } else {
-            self.remove_contact_from_set(c.set_index, c.local_index);
+            let c = &self.contacts[id as usize];
+            let (set, local) = (c.set_index, c.local_index);
+            self.remove_contact_from_set(set, local);
         }
-        let mut dead = Contact::new(NULL, NULL);
-        dead.alive = false;
-        self.contacts[id as usize] = dead;
+        self.contacts[id as usize].sim.release_storage();
+        self.contacts[id as usize] = Contact::dead();
         self.contact_ids.free(id);
 
-        if wake_bodies && c.touching {
+        if wake_bodies && touching {
             if self.bodies[body_a_id as usize].set_index >= FIRST_SLEEPING_SET {
                 self.wake_body(BodyId(body_a_id));
             }
@@ -1996,25 +2860,39 @@ impl World {
             recycle_distance: CONTACT_RECYCLE_DISTANCE,
             defer_recycled_update: false,
         };
+        let planar = self.def.planar.is_some();
         for contact_id in candidates {
             let touching = {
                 let bodies = &self.bodies;
                 let c = &mut self.contacts[contact_id as usize];
                 let a = &bodies[c.body_a() as usize];
                 let b = &bodies[c.body_b() as usize];
-                let (side_a, local_xf_a, aabb_a) = resolve_contact_side(a, c.child_a);
-                let (side_b, local_xf_b, aabb_b) = resolve_contact_side(b, c.child_b);
+                let (side_a, local_xf_a, _, aabb_a, _) = resolve_contact_side_with_bounds(a, c.child_a);
+                let (side_b, local_xf_b, _, aabb_b, _) = resolve_contact_side_with_bounds(b, c.child_b);
                 let overlap = aabb_a.overlaps(aabb_b);
-                c.sim.collide_with_local_transforms(
-                    side_a,
-                    &contact_body(a),
-                    local_xf_a,
-                    side_b,
-                    &contact_body(b),
-                    local_xf_b,
-                    overlap,
-                    &settings,
-                );
+                if planar {
+                    c.sim.collide_with_local_transforms_planar(
+                        side_a,
+                        &contact_body(a),
+                        local_xf_a,
+                        side_b,
+                        &contact_body(b),
+                        local_xf_b,
+                        overlap,
+                        &settings,
+                    );
+                } else {
+                    c.sim.collide_with_local_transforms(
+                        side_a,
+                        &contact_body(a),
+                        local_xf_a,
+                        side_b,
+                        &contact_body(b),
+                        local_xf_b,
+                        overlap,
+                        &settings,
+                    );
+                }
                 c.sim.flags &= !(SIM_DISJOINT | SIM_STARTED_TOUCHING | SIM_STOPPED_TOUCHING);
                 c.sim.touching()
             };
@@ -2069,7 +2947,7 @@ impl World {
 
     /// Box3D's `b3Collide` and `b3UpdateContacts`: update every awake contact, then apply the
     /// begin/end/disjoint transitions in contact-id order.
-    fn collide(&mut self, executor: &dyn TaskExecutor) {
+    fn collide(&mut self, executor: &dyn TaskExecutor, active_filter: Option<&[bool]>) {
         let _span = tracing::trace_span!("phys_core.collide").entered();
 
         // Box3D's world defaults: recycling on, and the recycled separations updated here because
@@ -2080,21 +2958,24 @@ impl World {
         };
         // Solver width and scalar SAT can be selected independently in Fast mode to isolate
         // platform parity failures; Strict always runs the bit-identical wide SAT.
-        let use_wide_sat = self.def.mode == Mode::Strict
-            || (!self.exec.force_scalar_sat
-                && !matches!(self.exec.simd_width, SimdWidth::Scalar4 | SimdWidth::Scalar8));
+        let planar = self.def.planar.is_some();
+        let use_wide_sat = !planar
+            && (self.def.mode == Mode::Strict
+                || (!self.exec.force_scalar_sat
+                    && !matches!(self.exec.simd_width, SimdWidth::Scalar4 | SimdWidth::Scalar8)));
         // The host callback runs on the caller. Check it before a capacity query can start the pool.
-        let workers = if self.pre_solve.is_some() {
+        let workers = if self.pre_solve.is_some() || active_filter.is_some() {
             1
         } else {
-            self.contact_workers(executor, || {
+            let w = self.contact_workers(executor, self.exec.min_parallel_collisions, || {
                 self.graph
                     .colors
                     .iter()
                     .map(|color| color.contacts.len())
                     .sum::<usize>()
                     + self.sets[AWAKE_SET as usize].contacts.len()
-            })
+            });
+            if w > 1 { w } else { self.solve_workers(executor) }
         };
         let mut flagged = if workers <= 1 {
             // The serial path iterates color/awake lists directly without copying contact ids, and
@@ -2132,8 +3013,22 @@ impl World {
                         prefetch_offset(bb, 192);
                     }
                     let c = &mut contacts[id as usize];
+                    if !c.alive {
+                        // Found apart when the pair was created, from the poses of this step.
+                        out.push(id);
+                        continue;
+                    }
                     let a = &bodies[c.body_a() as usize];
                     let b = &bodies[c.body_b() as usize];
+                    if let Some(mask) = active_filter {
+                        let a_ok = a.body_type != BodyType::Dynamic
+                            || mask.get(c.body_a() as usize).copied().unwrap_or(false);
+                        let b_ok = b.body_type != BodyType::Dynamic
+                            || mask.get(c.body_b() as usize).copied().unwrap_or(false);
+                        if !(a_ok && b_ok) {
+                            continue;
+                        }
+                    }
                     let mut notify = if c.child_a == NULL && c.child_b == NULL {
                         if !a.shape.fat_aabb.overlaps(b.shape.fat_aabb) {
                             c.sim.flags |= SIM_DISJOINT;
@@ -2146,44 +3041,59 @@ impl World {
                                 true,
                                 &settings,
                                 use_wide_sat,
-                                || (contact_shape(a), None, contact_shape(b), None),
+                                planar,
+                                || DeferredShapes {
+                                    a: contact_shape(a),
+                                    local_xf_a: None,
+                                    world_xf_a: Some(a.transform),
+                                    b: contact_shape(b),
+                                    local_xf_b: None,
+                                    world_xf_b: Some(b.transform),
+                                    world_bounds_b: Some(speculative_bounds(b)),
+                                },
                             )
                         }
                     } else {
-                        let (side_a, local_xf_a, aabb_a) = if c.child_a == NULL {
-                            (contact_shape(a), None, a.shape.fat_aabb)
+                        let (side_a, local_xf_a, world_xf_a, aabb_a, _) = if c.child_a == NULL {
+                            (
+                                contact_shape(a),
+                                None,
+                                Some(a.transform),
+                                a.shape.fat_aabb,
+                                a.shape.aabb,
+                            )
                         } else {
-                            resolve_contact_side(a, c.child_a)
+                            resolve_contact_side_with_bounds(a, c.child_a)
                         };
-                        let (side_b, local_xf_b, aabb_b) = if c.child_b == NULL {
-                            (contact_shape(b), None, b.shape.fat_aabb)
+                        let (side_b, local_xf_b, world_xf_b, aabb_b, world_bounds_b) = if c.child_b == NULL {
+                            (
+                                contact_shape(b),
+                                None,
+                                Some(b.transform),
+                                b.shape.fat_aabb,
+                                speculative_bounds(b),
+                            )
                         } else {
-                            resolve_contact_side(b, c.child_b)
+                            resolve_contact_side_with_bounds(b, c.child_b)
                         };
                         let overlap = aabb_a.overlaps(aabb_b);
-                        if use_wide_sat {
-                            c.sim.collide_with_local_transforms_wide_sat(
-                                side_a,
-                                &contact_body(a),
+                        c.sim.collide_deferred_shapes(
+                            &contact_body(a),
+                            &contact_body(b),
+                            overlap,
+                            &settings,
+                            use_wide_sat,
+                            planar,
+                            || DeferredShapes {
+                                a: side_a,
                                 local_xf_a,
-                                side_b,
-                                &contact_body(b),
+                                world_xf_a,
+                                b: side_b,
                                 local_xf_b,
-                                overlap,
-                                &settings,
-                            )
-                        } else {
-                            c.sim.collide_with_local_transforms(
-                                side_a,
-                                &contact_body(a),
-                                local_xf_a,
-                                side_b,
-                                &contact_body(b),
-                                local_xf_b,
-                                overlap,
-                                &settings,
-                            )
-                        }
+                                world_xf_b,
+                                world_bounds_b: Some(world_bounds_b),
+                            },
+                        )
                     };
                     if c.sim.touching()
                         && (a.shape.enable_pre_solve_events || b.shape.enable_pre_solve_events)
@@ -2230,6 +3140,7 @@ impl World {
                 &mut self.contacts,
                 &self.collide_ids,
                 &settings,
+                planar,
                 use_wide_sat,
                 executor,
                 workers,
@@ -2253,7 +3164,11 @@ impl World {
                 self.step_scratch
                     .disjoint_pairs
                     .push((body_a_id.min(body_b_id), body_a_id.max(body_b_id)));
-                self.destroy_contact(id, false);
+                if self.contacts[id as usize].alive {
+                    self.destroy_contact(id, false);
+                } else {
+                    self.release_disjoint_slot(id);
+                }
             } else if started {
                 let a = &self.bodies[body_a_id as usize];
                 let b = &self.bodies[body_b_id as usize];
@@ -2298,6 +3213,7 @@ impl World {
 
     // ----- solve, finalize, sleep, sensors -----
 
+    /// Solves the step; a world that holds articulations runs them inside the substeps.
     fn solve(
         &mut self,
         dt: f32,
@@ -2305,83 +3221,198 @@ impl World {
         hook: Option<&mut dyn solver::SubstepConstraintHook>,
         executor: &dyn TaskExecutor,
         bullet_speed: solver::BulletSpeed,
+        active_filter: Option<&[bool]>,
+    ) {
+        if self.articulations.is_empty() {
+            self.solve_bodies(dt, math, hook, executor, bullet_speed, active_filter);
+        } else {
+            crate::articulation::solve_with_links(
+                self,
+                dt,
+                math,
+                hook,
+                executor,
+                bullet_speed,
+                active_filter,
+            );
+        }
+    }
+
+    pub(crate) fn solve_bodies(
+        &mut self,
+        dt: f32,
+        math: solver::SolverMath<'_>,
+        hook: Option<&mut dyn solver::SubstepConstraintHook>,
+        executor: &dyn TaskExecutor,
+        bullet_speed: solver::BulletSpeed,
+        active_filter: Option<&[bool]>,
     ) {
         self.ccd_sensor_hits.clear();
         self.ccd_hit_events.clear();
         self.last_ccd_stats = ContinuousStats::default();
 
+        let start = self.stage_now();
         let ctx = StepContext::new(self, dt, bullet_speed);
         if self.split_island_id != NULL {
             let id = self.split_island_id;
             self.split_island(id);
         }
-        let stats = solver::solve_contacts(self, &ctx, math, hook, executor);
-        self.last_stats = stats;
-
-        // Collect hit events while `body.center` still holds the start-of-step poses.
-        self.collect_hit_events();
-
-        let _span = tracing::trace_span!("phys_core.finalize").entered();
         self.split_island_id = NULL;
         let awake_islands = self.sets[AWAKE_SET as usize].islands.len();
-        let mut awake_bits = core::mem::take(&mut self.step_scratch.awake_bits);
-        awake_bits.reset(awake_islands);
-        let mut fast_non_bullets = core::mem::take(&mut self.step_scratch.fast_non_bullets);
-        fast_non_bullets.clear();
-        let mut bullet_bodies = core::mem::take(&mut self.step_scratch.bullet_bodies);
-        bullet_bodies.clear();
-        let dirty_proxies = core::mem::take(&mut self.step_scratch.dirty_proxies);
-        let proxies_synced = self.step_scratch.proxies_synced;
         self.fast_bodies = 0;
-        let mut fctx = FinalizeContext {
-            bodies: &mut self.bodies,
-            islands: &self.islands,
-            body_move: &mut self.events.body_move,
-            fast_bodies: &mut self.fast_bodies,
-            enable_sleep: self.def.enable_sleep,
-            enable_continuous: self.def.enable_continuous,
-            scratch: FinalizeScratch {
+
+        // Start-of-step poses for the finite-face recovery, taken before either finalize path runs.
+        let mut static_face_starts = core::mem::take(&mut self.step_scratch.static_face_starts);
+        static_face_starts.clear();
+        if self.def.enable_continuous && self.def.planar.is_none() {
+            for &body_id in &self.sets[AWAKE_SET as usize].bodies {
+                let body = &self.bodies[body_id as usize];
+                if body.continuous
+                    && body.is_dynamic()
+                    && body.head_contact_key != NULL
+                    && !body.shape.is_sensor
+                    && !body.shape.query_only
+                    && matches!(body.shape.geometry.as_ref(), Shape::Hull(_) | Shape::Compound(_))
+                    // An articulation poses its links: moving one body would part it from its link.
+                    && self.articulations.owner_of(body_id).is_none()
+                {
+                    static_face_starts.push((body_id, body.transform));
+                }
+            }
+        }
+        if !static_face_starts.is_empty() {
+            // Moving one end of a joint after the solve would pull its anchors apart, and the joint
+            // would answer with a velocity the next step. A filter joint holds nothing.
+            let mut jointed = core::mem::take(&mut self.step_scratch.static_face_jointed);
+            jointed.clear();
+            for joint in self.joints.joints.iter().flatten() {
+                if joint.enabled && !matches!(joint.kind, JointKind::Filter) {
+                    jointed.extend([joint.body_a, joint.body_b]);
+                }
+            }
+            jointed.sort_unstable();
+            static_face_starts.retain(|(id, _)| jointed.binary_search(id).is_err());
+            self.step_scratch.static_face_jointed = jointed;
+        }
+
+        let parallel_split = if active_filter.is_none()
+            && self.schedule.is_default()
+            && self.def.mode == Mode::Fast
+            && self.exec.wide_solver
+            && hook.is_none()
+            && !self.capture_wants_substeps()
+        {
+            let workers = self.solve_workers(executor);
+            if workers > 1 {
+                self.hit_candidates.clear();
+                solver::wide::dispatch::solve_and_finalize_parallel(self, &ctx, math, executor, workers)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // The parallel session fuses solve and finalize, so its whole time counts as solver time.
+        let (split, solved) = if let Some((stats, split)) = parallel_split {
+            self.record_solve_stats(stats);
+            (split, self.stage_now())
+        } else {
+            let stats = solver::solve_contacts(self, &ctx, math, hook, executor, active_filter);
+            self.record_solve_stats(stats);
+            let solved = self.stage_now();
+
+            // Collect hit events while `body.center` still holds the start-of-step poses.
+            self.collect_hit_events();
+
+            let _span = tracing::trace_span!("phys_core.finalize").entered();
+            let mut awake_bits = core::mem::take(&mut self.step_scratch.awake_bits);
+            awake_bits.reset(awake_islands);
+            let mut fast_non_bullets = core::mem::take(&mut self.step_scratch.fast_non_bullets);
+            fast_non_bullets.clear();
+            let mut bullet_bodies = core::mem::take(&mut self.step_scratch.bullet_bodies);
+            bullet_bodies.clear();
+            let dirty_proxies = core::mem::take(&mut self.step_scratch.dirty_proxies);
+            let shared = FinalizeShared {
+                islands: &self.islands,
+                ctx: &ctx,
+                enable_sleep: self.def.enable_sleep,
+                enable_continuous: self.def.enable_continuous,
+                proxies_synced: self.step_scratch.proxies_synced,
+                planar: self.def.planar.is_some(),
+            };
+            let mut scratch = FinalizeScratch {
                 awake_bits,
                 split: (NULL, 0.0f32),
                 fast_non_bullets,
                 bullet_bodies,
                 dirty_proxies,
-                proxies_synced,
-            },
-        };
-        let states = core::mem::take(&mut self.solver_scratch.states);
-        {
-            let awake_bodies = &self.sets[AWAKE_SET as usize].bodies;
-            fctx.body_move.reserve(awake_bodies.len());
-            for (state, &body_id) in states.iter().zip(awake_bodies.iter()) {
-                Self::finalize_body(&mut fctx, body_id, state, &ctx);
+            };
+            let states = core::mem::take(&mut self.solver_scratch.states);
+            {
+                let awake_bodies = &self.sets[AWAKE_SET as usize].bodies;
+                self.events.body_move.reserve(awake_bodies.len());
+                let mut sink = SerialFinalizeSink {
+                    fast_bodies: &mut self.fast_bodies,
+                    scratch: &mut scratch,
+                };
+                for (state, &body_id) in states.iter().zip(awake_bodies.iter()) {
+                    if let Some(mask) = active_filter {
+                        let body = &self.bodies[body_id as usize];
+                        let active = body.body_type != BodyType::Dynamic
+                            || mask.get(body_id as usize).copied().unwrap_or(false);
+                        if !active {
+                            if body.island_id != NULL {
+                                let local = self.islands[body.island_id as usize].local_index;
+                                if local >= 0 {
+                                    sink.scratch.awake_bits.set(local);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let move_index = self.events.body_move.len() as i32;
+                    let ev = finalize_body_with(
+                        &mut self.bodies[body_id as usize],
+                        body_id,
+                        move_index,
+                        state,
+                        &shared,
+                        &mut sink,
+                    );
+                    self.events.body_move.push(ev);
+                }
             }
-        }
-        self.solver_scratch.states = states;
-        let FinalizeScratch {
-            awake_bits,
-            split,
-            mut fast_non_bullets,
-            mut bullet_bodies,
-            dirty_proxies,
-            proxies_synced: _,
-        } = fctx.scratch;
-        self.step_scratch.dirty_proxies = dirty_proxies;
+            self.solver_scratch.states = states;
+            self.step_scratch.awake_bits = scratch.awake_bits;
+            self.step_scratch.fast_non_bullets = scratch.fast_non_bullets;
+            self.step_scratch.bullet_bodies = scratch.bullet_bodies;
+            self.step_scratch.dirty_proxies = scratch.dirty_proxies;
+            (scratch.split, solved)
+        };
+        // Both paths cleared `force` and `torque` of every awake body in `finalize_body`.
+        self.solver_scratch.no_applied_force = true;
 
+        let mut fast_non_bullets = core::mem::take(&mut self.step_scratch.fast_non_bullets);
+        let mut bullet_bodies = core::mem::take(&mut self.step_scratch.bullet_bodies);
         if !fast_non_bullets.is_empty() || !bullet_bodies.is_empty() {
-            let targets = ContinuousTargets::build(&self.bodies);
+            // The candidate lists and the hit lists (cleared at the top of this function) keep
+            // their capacity across steps.
+            let mut targets = core::mem::take(&mut self.step_scratch.ccd_targets);
+            targets.rebuild(&self.bodies);
             if self.reverse_ccd_order {
                 fast_non_bullets.reverse();
                 bullet_bodies.reverse();
             }
-            let mut sensor_hits = Vec::new();
-            let mut hit_events = Vec::new();
+            let mut sensor_hits = core::mem::take(&mut self.ccd_sensor_hits);
+            let mut hit_events = core::mem::take(&mut self.ccd_hit_events);
             let mut ccd_stats = ContinuousStats {
                 fast_non_bullet_bodies: fast_non_bullets.len(),
                 bullet_bodies: bullet_bodies.len(),
                 ..ContinuousStats::default()
             };
             // Non-bullet fast bodies sweep static shapes only and finalize their AABBs before bullets run.
+            let planar = self.def.planar.is_some();
             for &body_id in &fast_non_bullets {
                 crate::ccd::solve_continuous(
                     self,
@@ -2392,6 +3423,13 @@ impl World {
                     &mut hit_events,
                     &mut ccd_stats,
                 );
+                if planar {
+                    let b = &mut self.bodies[body_id as usize];
+                    b.transform = project_planar_transform(b.transform);
+                    b.center = project_planar_linear(b.center);
+                    b.center0 = project_planar_linear(b.center0);
+                    b.rotation0 = project_planar_quat(b.rotation0);
+                }
             }
             // Bullet bodies sweep static, kinematic and non-bullet dynamic shapes.
             for &body_id in &bullet_bodies {
@@ -2404,14 +3442,31 @@ impl World {
                     &mut hit_events,
                     &mut ccd_stats,
                 );
+                if planar {
+                    let b = &mut self.bodies[body_id as usize];
+                    b.transform = project_planar_transform(b.transform);
+                    b.center = project_planar_linear(b.center);
+                    b.center0 = project_planar_linear(b.center0);
+                    b.rotation0 = project_planar_quat(b.rotation0);
+                }
             }
             sensor_hits.sort_unstable_by_key(ContinuousSensorHit::sort_key);
             hit_events.sort_unstable_by_key(ContinuousHitEvent::sort_key);
             self.ccd_sensor_hits = sensor_hits;
             self.ccd_hit_events = hit_events;
             self.last_ccd_stats = ccd_stats;
+            self.step_scratch.ccd_targets = targets;
         }
 
+        {
+            let _span = tracing::trace_span!("phys_core.static_face_crossings").entered();
+            for &(id, start) in &static_face_starts {
+                crate::ccd::recover_crossed_static_faces(self, id, start);
+            }
+        }
+        self.step_scratch.static_face_starts = static_face_starts;
+
+        let awake_bits = core::mem::take(&mut self.step_scratch.awake_bits);
         if self.def.enable_sleep {
             self.split_island_id = split.0;
             // Reverse order: sleeping an island swap-removes it from the awake list, so the unvisited
@@ -2427,61 +3482,20 @@ impl World {
         self.step_scratch.awake_bits = awake_bits;
         self.step_scratch.fast_non_bullets = fast_non_bullets;
         self.step_scratch.bullet_bodies = bullet_bodies;
+        self.stage_times.solver = solved.saturating_sub(start);
+        self.stage_times.finalize = self.stage_now().saturating_sub(solved);
     }
 
     /// Collect contact hit events from candidates flagged during impulse storage
     /// (Box3D `solver.c:2002-2104`). Runs before finalize so `body.center` is the start-of-step pose.
     fn collect_hit_events(&mut self) {
-        if self.hit_candidates.is_empty() {
-            return;
-        }
-        let _span = tracing::trace_span!("phys_core.hit_events").entered();
-        let threshold = self.def.hit_event_threshold;
-        // The solver stores one candidate per manifold constraint, so a multi-manifold contact
-        // can appear more than once; each contact reports at most one hit.
-        self.hit_candidates.sort_unstable();
-        self.hit_candidates.dedup();
-        for &contact_id in &self.hit_candidates {
-            let contact = &self.contacts[contact_id as usize];
-            let body_a_id = contact.body_a();
-            let body_b_id = contact.body_b();
-            let body_a = &self.bodies[body_a_id as usize];
-            let body_b = &self.bodies[body_b_id as usize];
-            let mid_center = body_a.center + (body_b.center - body_a.center).scale(0.5);
-
-            let mut best_speed = threshold;
-            let mut best_point = Vec3::ZERO;
-            let mut best_normal = Vec3::ZERO;
-            let mut found = false;
-
-            for manifold in contact.sim.manifolds() {
-                for mp in manifold.points() {
-                    let approach_speed = -mp.normal_velocity;
-                    if approach_speed > best_speed && mp.total_normal_impulse > 0.0 {
-                        best_speed = approach_speed;
-                        let mid_anchor = mp.anchor_a + (mp.anchor_b - mp.anchor_a).scale(0.5);
-                        best_point = mid_center + mid_anchor;
-                        best_normal = manifold.normal;
-                        found = true;
-                    }
-                }
-            }
-
-            if found {
-                let event = ContactHitEvent::canonical(
-                    ShapeId::new(body_a_id as u32, body_a.shape.generation),
-                    BodyId(body_a_id),
-                    body_a.shape.user_data,
-                    ShapeId::new(body_b_id as u32, body_b.shape.generation),
-                    BodyId(body_b_id),
-                    body_b.shape.user_data,
-                    best_point,
-                    best_normal,
-                    best_speed,
-                );
-                self.events.contact_hit.push(event);
-            }
-        }
+        collect_hit_events_from(
+            &self.bodies,
+            &self.contacts,
+            &mut self.hit_candidates,
+            self.def.hit_event_threshold,
+            &mut self.events.contact_hit,
+        );
     }
 
     /// Run the end-of-step sensor overlap pass (`b3BeginSensors` + `b3EndSensors` of `sensor.c`).
@@ -2491,6 +3505,14 @@ impl World {
     /// step's overlap list.
     fn update_sensors(&mut self) {
         if self.sensors.is_empty() {
+            return;
+        }
+        let any_active = self.sensors.iter().any(|sensor| {
+            let b = &self.bodies[sensor.sensor_body_id.index()];
+            (b.alive && b.set_index != DISABLED_SET && b.shape.enable_sensor_events)
+                || !sensor.overlaps2.is_empty()
+        });
+        if !any_active {
             return;
         }
         let _span = tracing::trace_span!("phys_core.sensors").entered();
@@ -2588,178 +3610,16 @@ impl World {
         }
     }
 
-    /// Box3D's `b3FinalizeBodiesTask` for one awake body.
-    fn finalize_body(fctx: &mut FinalizeContext<'_>, body_id: i32, state: &BodyState, ctx: &StepContext) {
-        let enable_sleep = fctx.enable_sleep;
-        let enable_continuous = fctx.enable_continuous;
-        let body = &mut fctx.bodies[body_id as usize];
-        // Locked axes drop any velocity or translation a constraint pushed into them; unlocked bodies
-        // read the solver state unchanged.
-        let locks = body.motion_locks;
-        let (v, w, dp) = if locks.is_empty() {
-            (state.v, state.w, state.dp)
-        } else {
-            (
-                locks.mask_linear(state.v),
-                locks.mask_angular(state.w),
-                locks.mask_linear(state.dp),
-            )
-        };
-        body.linear_velocity = v;
-        body.angular_velocity = w;
-        body.delta_position = Vec3::ZERO;
-        body.delta_rotation = Quaternion::IDENTITY;
-
-        let q_old = body.transform.q;
-        // A post-step projection publishes `center` and `transform.q` and leaves the sweep start
-        // at the pre-projection pose. The next step has to sweep from the published pose. A start
-        // that still touches the solid reports a fraction of 0, the rewind does not run, and the
-        // step keeps a displacement that crosses the solid (ADR-15123). Bodies the projection did
-        // not move already have the two poses equal, so this write does not change them.
-        if body.is_dynamic() && (body.center0 != body.center || body.rotation0 != q_old) {
-            body.center0 = body.center;
-            body.rotation0 = q_old;
-        }
-        body.center += dp;
-        let q = state.dq.mul_quat(q_old).normalize();
-        body.transform.q = q;
-        body.transform.p = if body.local_center == Vec3::ZERO
-            && body.center.x != 0.0
-            && body.center.y != 0.0
-            && body.center.z != 0.0
-        {
-            body.center
-        } else {
-            body.center - q.rotate(body.local_center)
-        };
-        body.force = Vec3::ZERO;
-        body.torque = Vec3::ZERO;
-        body.is_fast = false;
-        body.had_time_of_impact = false;
-
-        let move_index = fctx.body_move.len() as i32;
-        body.body_move_index = move_index;
-        fctx.body_move.push(BodyMoveEvent {
-            body_id: BodyId(body_id),
-            shape_id: ShapeId::new(body_id as u32, body.shape.generation),
-            user_data: body.user_data,
-            transform: body.transform,
-            fell_asleep: false,
-        });
-
-        let check_sleep = enable_sleep && body.enable_sleep;
-        let check_ccd = body.is_dynamic() && enable_continuous && body.continuous && !body.shape.query_only;
-        let mut ccd_definitely_slow = false;
-        if !check_sleep && check_ccd {
-            let thresh = body.safety_factor * body.min_extent;
-            let q_norm_sq = q_old.v.length_squared() + q_old.s * q_old.s;
-            if thresh > 0.0 && q_norm_sq <= 1.01 {
-                let lim = 0.25 * thresh;
-                let lim_sq = lim * lim;
-                let ext_sq = body.max_extent.length_squared();
-                let dt_sq = ctx.dt * ctx.dt;
-                if dp.length_squared() < lim_sq
-                    && 16.0 * state.dq.v.length_squared() * ext_sq < lim_sq
-                    && v.length_squared() * dt_sq < lim_sq
-                    && 4.0 * w.length_squared() * ext_sq * dt_sq < lim_sq
-                {
-                    ccd_definitely_slow = true;
-                }
-            }
-        }
-
-        if check_sleep || (check_ccd && !ccd_definitely_slow) {
-            let local_omega = q_old.inv_rotate(w);
-            let local_dr = q_old.inv_rotate(state.dq.v);
-            // The fastest point's speed and the step's largest point motion bound the sleep test and
-            // the fast-body test.
-            let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
-            let max_velocity = v.length() + velocity_arc.length();
-            let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
-            let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
-            let sleep_velocity = det_max(max_velocity, 0.5 * ctx.inv_dt * max_delta_position);
-
-            if !check_sleep || sleep_velocity > body.sleep_threshold {
-                body.sleep_time = 0.0;
-                if check_ccd
-                    && crate::ccd::is_fast(
-                        max_delta_position,
-                        max_velocity,
-                        ctx.dt,
-                        body.min_extent,
-                        body.safety_factor,
-                    )
-                {
-                    body.is_fast = true;
-                    *fctx.fast_bodies += 1;
-                    if body.is_bullet {
-                        fctx.scratch.bullet_bodies.push(body_id);
-                    } else {
-                        fctx.scratch.fast_non_bullets.push(body_id);
-                    }
-                } else {
-                    body.center0 = body.center;
-                    body.rotation0 = q;
-                }
-            } else {
-                body.center0 = body.center;
-                body.rotation0 = q;
-                body.sleep_time += ctx.dt;
-            }
-        } else {
-            #[cfg(debug_assertions)]
-            if check_ccd {
-                let local_omega = q_old.inv_rotate(w);
-                let local_dr = q_old.inv_rotate(state.dq.v);
-                let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
-                let max_velocity = v.length() + velocity_arc.length();
-                let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
-                let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
-                debug_assert!(
-                    !crate::ccd::is_fast(
-                        max_delta_position,
-                        max_velocity,
-                        ctx.dt,
-                        body.min_extent,
-                        body.safety_factor,
-                    ),
-                    "conservative CCD slow bound disagreed with ccd::is_fast"
-                );
-            }
-            body.sleep_time = 0.0;
-            body.center0 = body.center;
-            body.rotation0 = q;
-        }
-
-        let rot = q.to_matrix();
-        body.inv_inertia_world = body.world_inv_inertia_with_rot(rot);
-
-        if enable_sleep {
-            let island = &fctx.islands[body.island_id as usize];
-            if body.sleep_time < TIME_TO_SLEEP {
-                fctx.scratch.awake_bits.set(island.local_index);
-            } else if island.constraint_remove_count > 0
-                && (body.sleep_time > fctx.scratch.split.1
-                    || (body.sleep_time == fctx.scratch.split.1 && body.island_id > fctx.scratch.split.0))
-            {
-                fctx.scratch.split = (body.island_id, body.sleep_time);
-            }
-        }
-
-        // Fast bodies update their AABBs at the end of `ccd::solve_continuous`.
-        if !body.is_fast {
-            let aabb = body
-                .shape
-                .compute_aabb_with_rot(body.transform, rot)
-                .inflate(SPECULATIVE_DISTANCE);
-            body.shape.aabb = aabb;
-            if !body.shape.fat_aabb.contains(aabb) {
-                body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
-                if fctx.scratch.proxies_synced {
-                    fctx.scratch.dirty_proxies.push(body_id);
-                }
-            }
-        }
+    /// Box3D's `b3FinalizeBodiesTask` for one awake body (called from parallel finalize blocks).
+    pub(crate) fn finalize_one_body_parallel(
+        body: &mut Body,
+        body_id: i32,
+        move_index: i32,
+        state: &BodyState,
+        shared: &FinalizeShared<'_>,
+        out: &mut FinalizeBlockOut,
+    ) -> BodyMoveEvent {
+        finalize_body_with(body, body_id, move_index, state, shared, out)
     }
 
     pub(crate) fn allow_custom_pair(&self, a: BodyId, b: BodyId) -> bool {
@@ -2821,6 +3681,9 @@ impl World {
     /// Destroy `id`, unlinking all of its contacts, waking any sleeping partners, and removing it
     /// from its island and solver set. Returns `false` if `id` is out of range or already destroyed.
     ///
+    /// Every joint attached to `id`, filter joints and disabled joints included, is destroyed with
+    /// it (in joint id order), so their [`JointId`]s are free for later joints.
+    ///
     /// Each touching contact with contact events enabled emits a contact end event (Box3D's
     /// `b3DestroyContact`); sensors that overlapped it emit a sensor end event on the next step. The
     /// slot is reused by a later `create_body` with a bumped generation, so stale [`ShapeId`]s in
@@ -2832,9 +3695,20 @@ impl World {
         if !body.alive {
             return false;
         }
-        let set_index = body.set_index;
+        // A link's body cannot leave its tree: the articulation is dissolved first.
+        if let Some(slot) = self.articulations.owner_of(id.0) {
+            self.dissolve_articulation_slot(slot);
+        }
+        let set_index = self.bodies[id.index()].set_index;
         if set_index >= FIRST_SLEEPING_SET {
             self.wake_solver_set(set_index);
+        }
+
+        // A joint left behind would act on whatever body reuses this slot. Destroying it also wakes
+        // the body at its other end.
+        for joint in self.attached_joints(id) {
+            let destroyed = self.destroy_joint(joint);
+            debug_assert!(destroyed.is_ok(), "attached joint {joint:?} is live");
         }
 
         // Wake any sleeping partners before unlinking contacts, so bodies resting on a destroyed
@@ -2938,6 +3812,7 @@ impl World {
         if reusable {
             self.body_ids.free(id.0);
         }
+        self.bump_query_full_epoch();
         true
     }
 
@@ -3053,6 +3928,18 @@ impl World {
                 id.0 as u32,
                 self.bodies[id.0 as usize].shape.generation,
             ))
+        } else {
+            None
+        }
+    }
+
+    /// The live body slot's generation counter, or `None` if `id` is not alive.
+    ///
+    /// Increments each time the slot is destroyed and recycled so stale external handles can be
+    /// rejected.
+    pub fn body_generation(&self, id: BodyId) -> Option<u32> {
+        if self.is_body_alive(id) {
+            Some(u32::from(self.bodies[id.0 as usize].generation))
         } else {
             None
         }
@@ -3194,8 +4081,12 @@ impl World {
         {
             return;
         }
-        let q = transform.q.normalize();
-        let xf = Transform::new(transform.p, q);
+        let xf = if self.def.planar.is_some() {
+            project_planar_transform(transform)
+        } else {
+            Transform::new(transform.p, transform.q.normalize())
+        };
+        let q = xf.q;
         if self.bodies[id.index()].set_index >= FIRST_SLEEPING_SET {
             self.wake_body(id);
         }
@@ -3233,6 +4124,7 @@ impl World {
             body.shape.fat_aabb = aabb.inflate(margin);
             self.mark_proxy_dirty(id.0);
         }
+        self.bump_query_full_epoch();
     }
 
     /// Close translation-locked anchors by a mass-weighted position correction.
@@ -3340,6 +4232,9 @@ impl World {
                 self.close_locked_anchor(raw_a, raw_b, frame_a, frame_b, slop, &mut moved);
             }
         }
+        if !moved.is_empty() {
+            self.bump_query_full_epoch();
+        }
         self.clamp_projected_motion(&mut moved);
     }
 
@@ -3360,7 +4255,7 @@ impl World {
     /// Body ids and local frames of joint `index` when it locks its anchors and is enabled.
     fn locked_anchor_ends(&self, index: usize) -> Option<(i32, i32, Transform, Transform)> {
         let joint = self.joints.joints.get(index)?.as_ref()?;
-        if !joint.enabled || !joint.locks_anchor() {
+        if !joint.enabled || !joint.locks_anchor() || self.joint_is_parked(joint.body_a, joint.body_b) {
             return None;
         }
         Some((
@@ -3850,13 +4745,15 @@ impl World {
         let _span = tracing::trace_span!("phys_core.projection_ccd").entered();
         moved.sort_unstable();
         moved.dedup();
-        let targets = crate::ccd::ContinuousTargets::build(&self.bodies);
+        let mut targets = core::mem::take(&mut self.step_scratch.ccd_targets);
+        targets.rebuild(&self.bodies);
         let mut hits = Vec::new();
         for &id in &*moved {
             if let Some(fraction) = crate::ccd::projection_toi_fraction(self, id, &targets) {
                 hits.push((id, fraction));
             }
         }
+        self.step_scratch.ccd_targets = targets;
         for (id, fraction) in hits {
             if let Some(body) = self.bodies.get_mut(id as usize) {
                 crate::ccd::rewind_projected_body(body, fraction);
@@ -3896,6 +4793,9 @@ impl World {
             for index in 0..count {
                 self.close_rotation_limit_at(index, &mut moved);
             }
+        }
+        if !moved.is_empty() {
+            self.bump_query_full_epoch();
         }
         self.clamp_projected_motion(&mut moved);
     }
@@ -4033,7 +4933,7 @@ impl World {
         let math = PinnedLibm;
         let Some((raw_a, raw_b, frame_a, frame_b, limits, swing_type)) = (|| {
             let joint = self.joints.joints.get(index)?.as_ref()?;
-            if !joint.enabled {
+            if !joint.enabled || self.joint_is_parked(joint.body_a, joint.body_b) {
                 return None;
             }
             let JointKind::SixDof(six) = &joint.kind else {
@@ -4158,9 +5058,38 @@ impl World {
         ))
     }
 
+    /// Reads a live, generation-matched body's center of mass, rotation, velocities, tight world
+    /// AABB, and 32-bit filter category mask in one lookup. Returns `None` if `id` is out of
+    /// bounds, destroyed, or its generation differs from `generation`.
+    #[inline]
+    #[must_use]
+    pub fn body_obstacle_pose(&self, id: BodyId, generation: u32) -> Option<BodyObstaclePose> {
+        if id.0 < 0 {
+            return None;
+        }
+        let body = self.bodies.get(id.0 as usize)?;
+        if !body.alive || u32::from(body.generation) != generation {
+            return None;
+        }
+        Some(BodyObstaclePose {
+            body_type: body.body_type,
+            center_of_mass: body.center,
+            rotation: body.transform.q,
+            linear_velocity: body.linear_velocity,
+            angular_velocity: body.angular_velocity,
+            aabb: body.shape.aabb,
+            category_mask: body.shape.filter.category_bits as u32,
+        })
+    }
+
     /// The body's mass (zero for a static body).
     pub fn mass(&self, id: BodyId) -> f32 {
         self.body(id).mass
+    }
+
+    /// The body's inverse mass (zero for static and kinematic bodies).
+    pub fn inv_mass(&self, id: BodyId) -> f32 {
+        self.body(id).inv_mass
     }
 
     /// The body's local-space center of mass.
@@ -4171,6 +5100,76 @@ impl World {
     /// The body's local-space rotational inertia about its center of mass.
     pub fn local_inertia(&self, id: BodyId) -> Mat3 {
         self.body(id).inertia
+    }
+
+    /// The body's local-space inverse rotational inertia about its center of mass.
+    pub fn inv_inertia_local(&self, id: BodyId) -> Mat3 {
+        self.body(id).inv_inertia_local
+    }
+
+    /// The body's world-space inverse rotational inertia about its center of mass.
+    pub fn inv_inertia_world(&self, id: BodyId) -> Mat3 {
+        self.body(id).inv_inertia_world
+    }
+
+    /// The body's linear damping rate (1/s).
+    pub fn linear_damping(&self, id: BodyId) -> f32 {
+        self.body(id).linear_damping
+    }
+
+    /// The body's angular damping rate (1/s).
+    pub fn angular_damping(&self, id: BodyId) -> f32 {
+        self.body(id).angular_damping
+    }
+
+    /// The body's multiplier on world gravity.
+    pub fn gravity_scale(&self, id: BodyId) -> f32 {
+        self.body(id).gravity_scale
+    }
+
+    /// The body's sleep speed threshold (m/s).
+    pub fn sleep_threshold(&self, id: BodyId) -> f32 {
+        self.body(id).sleep_threshold
+    }
+
+    /// Whether sleeping is enabled on this body.
+    pub fn is_sleep_enabled(&self, id: BodyId) -> bool {
+        self.body(id).enable_sleep
+    }
+
+    /// Whether fast-rotation clamping is bypassed for this body.
+    pub fn allow_fast_rotation(&self, id: BodyId) -> bool {
+        self.body(id).allow_fast_rotation
+    }
+
+    /// The accumulated external force queued for the next step (N).
+    pub fn accumulated_force(&self, id: BodyId) -> Vec3 {
+        self.body(id).force
+    }
+
+    /// The accumulated external torque queued for the next step (N·m).
+    pub fn accumulated_torque(&self, id: BodyId) -> Vec3 {
+        self.body(id).torque
+    }
+
+    /// Zero the accumulated external force and torque on a live body.
+    ///
+    /// A core step applies those loads on every substep, then `finalize_body` zeroes them once.
+    /// The GPU integrate shader reads the same words from a read-only buffer for every substep of
+    /// one frame, so the tier calls this after that frame's dispatch returns. Velocity, damping,
+    /// gravity scale, and the awake set stay as they are. A dead id is ignored.
+    pub fn clear_accumulated_loads(&mut self, id: BodyId) {
+        if !self.is_body_alive(id) {
+            return;
+        }
+        let body = &mut self.bodies[id.0 as usize];
+        body.force = Vec3::ZERO;
+        body.torque = Vec3::ZERO;
+    }
+
+    /// Per-axis reach of the body's shape from its local center of mass.
+    pub fn max_extent(&self, id: BodyId) -> Vec3 {
+        self.body(id).max_extent
     }
 
     /// The body's tight world-space bounding box.
@@ -4236,6 +5235,9 @@ impl World {
     /// Returns `false` if the body is not dynamic or `mass_data` is invalid. On success the body's
     /// [`MassSource`] becomes `Override { data: mass_data, rescale: false }`.
     pub fn set_body_mass_data(&mut self, id: BodyId, mass_data: MassData) -> bool {
+        if self.def.planar.is_some() && mass_data.center.z != 0.0 {
+            return false;
+        }
         let body = &mut self.bodies[id.index()];
         let ok = body.set_mass_data(mass_data);
         if ok {
@@ -4298,6 +5300,11 @@ impl World {
         if wake {
             self.wake_body(id);
         }
+        let xf = if self.def.planar.is_some() {
+            project_planar_transform(xf)
+        } else {
+            xf
+        };
         let q = xf.q;
         let body = &mut self.bodies[id.index()];
         body.transform = xf;
@@ -4317,6 +5324,20 @@ impl World {
             body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
             self.mark_proxy_dirty(id.0);
         }
+        self.bump_query_full_epoch();
+    }
+
+    /// Ids of every live joint with `id` at either end, in ascending order.
+    fn attached_joints(&self, id: BodyId) -> Vec<JointId> {
+        self.joints
+            .joints
+            .iter()
+            .enumerate()
+            .filter_map(|(index, joint)| {
+                let joint = joint.as_ref()?;
+                (joint.body_a == id.0 || joint.body_b == id.0).then_some(JointId(index as i32))
+            })
+            .collect()
     }
 
     /// Change a ragdoll part between dynamic and kinematic motion while preserving its mass data.
@@ -4327,27 +5348,9 @@ impl World {
             return;
         }
         self.wake_body(id);
-        let attached: Vec<_> = self
-            .joints
-            .joints
-            .iter()
-            .enumerate()
-            .filter_map(|(index, joint)| {
-                let joint = joint.as_ref()?;
-                (joint.body_a == id.0 || joint.body_b == id.0).then_some(JointId(index as i32))
-            })
-            .collect();
+        let attached = self.attached_joints(id);
         for &jid in &attached {
-            self.unlink_joint(jid.0);
-            let joint = self.joints.joints[jid.0 as usize]
-                .as_mut()
-                .expect("live attached joint");
-            if joint.color != NULL {
-                self.graph
-                    .remove_joint_bits(joint.color as usize, joint.body_a, joint.body_b);
-                joint.color = NULL;
-            }
-            joint.reset_warm_start();
+            self.unlink_and_uncolor_joint(jid);
         }
         let mut key = self.bodies[id.index()].head_contact_key;
         while key != NULL {
@@ -4370,22 +5373,9 @@ impl World {
             body.inv_inertia_local = body.inertia.inverse_t();
             body.inv_inertia_world = body.world_inv_inertia_at(body.transform.q);
         }
+        self.bump_query_full_epoch();
         for jid in attached {
-            let joint = self.joints.joints[jid.0 as usize]
-                .as_mut()
-                .expect("live attached joint");
-            if !joint.enabled || matches!(joint.kind, JointKind::Filter) {
-                continue;
-            }
-            let (a, b) = (joint.body_a, joint.body_b);
-            let (dyn_a, dyn_b) = (
-                self.bodies[a as usize].is_dynamic(),
-                self.bodies[b as usize].is_dynamic(),
-            );
-            if dyn_a || dyn_b {
-                joint.color = self.graph.assign_joint_color(a, b, dyn_a, dyn_b) as i32;
-                self.link_joint(jid.0, a, b);
-            }
+            self.link_and_color_joint(jid);
         }
     }
 
@@ -4394,7 +5384,10 @@ impl World {
         if self.body(id).body_type == BodyType::Static || !delta_v.is_finite() {
             return;
         }
-        let delta_v = self.body(id).motion_locks.mask_linear(delta_v);
+        let mut delta_v = self.body(id).motion_locks.mask_linear(delta_v);
+        if self.def.planar.is_some() {
+            delta_v = project_planar_linear(delta_v);
+        }
         if delta_v.length_squared() > 0.0 {
             self.wake_body(id);
         }
@@ -4412,7 +5405,10 @@ impl World {
         if inv_mass <= 0.0 {
             return;
         }
-        let impulse = self.body(id).motion_locks.mask_linear(impulse);
+        let mut impulse = self.body(id).motion_locks.mask_linear(impulse);
+        if self.def.planar.is_some() {
+            impulse = project_planar_linear(impulse);
+        }
         if impulse.length_squared() > 0.0 {
             self.wake_body(id);
         }
@@ -4451,6 +5447,37 @@ impl World {
     /// Number of live islands.
     pub fn island_count(&self) -> usize {
         self.islands.iter().filter(|i| i.alive).count()
+    }
+
+    /// Fill `out` with every alive body belonging to `island_id`, sorted by [`BodyId`] (ADR-16727).
+    pub fn island_bodies(&self, island_id: u32, out: &mut Vec<BodyId>) {
+        out.clear();
+        let Some(island) = self.islands.get(island_id as usize) else {
+            return;
+        };
+        if !island.alive {
+            return;
+        }
+        for &raw in &island.bodies {
+            let id = BodyId(raw);
+            if self.is_alive(id) {
+                out.push(id);
+            }
+        }
+        out.sort_unstable();
+    }
+
+    /// Fill `out` with every alive body in the same island as `id` (or `[id]` if `id` is alive with
+    /// no island), sorted by [`BodyId`] (ADR-16727).
+    pub fn body_island_members(&self, id: BodyId, out: &mut Vec<BodyId>) {
+        if let Some(island_id) = self.body_island_id(id) {
+            self.island_bodies(island_id, out);
+        } else {
+            out.clear();
+            if self.is_alive(id) {
+                out.push(id);
+            }
+        }
     }
 
     /// Number of live contacts, touching or not.
@@ -4602,8 +5629,11 @@ impl World {
 
     /// Replaces the world gravity (m/s²). A non-finite vector is ignored. Sleeping bodies stay
     /// asleep: a caller that changes gravity wakes the bodies that must feel it.
-    pub fn set_gravity(&mut self, gravity: Vec3) {
+    pub fn set_gravity(&mut self, mut gravity: Vec3) {
         if gravity.is_finite() {
+            if self.def.planar.is_some() {
+                gravity.z = 0.0;
+            }
             self.def.gravity = gravity;
         }
     }
@@ -4829,6 +5859,42 @@ impl World {
         self.step_count
     }
 
+    /// Per-instance runtime cache tag (derived; never saved or hashed).
+    #[inline]
+    pub(crate) fn query_world_id(&self) -> u64 {
+        self.step_scratch.query_world_id
+    }
+
+    /// Monotonic epoch bumped on every simulation step and every body or shape mutation.
+    ///
+    /// Derived runtime metadata for synchronizing [`crate::bvh::WorldQueryBvh`] without copying
+    /// poses; never saved in snapshots or folded into [`StateHash`]. Always non-zero.
+    #[inline]
+    pub fn query_epoch(&self) -> u64 {
+        let v = self.step_scratch.query_epoch.wrapping_add(1);
+        if v == 0 { 1 } else { v }
+    }
+
+    /// Monotonic epoch bumped on body creation, destruction, enable/disable, geometry/scale
+    /// changes, height-field displacement, or out-of-step pose writes (everything except ordinary
+    /// step integration). Always non-zero.
+    #[inline]
+    pub fn query_full_epoch(&self) -> u64 {
+        let v = self.step_scratch.query_full_epoch.wrapping_add(1);
+        if v == 0 { 1 } else { v }
+    }
+
+    #[inline]
+    fn bump_query_epoch(&mut self) {
+        self.step_scratch.query_epoch = self.step_scratch.query_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn bump_query_full_epoch(&mut self) {
+        self.step_scratch.query_epoch = self.step_scratch.query_epoch.wrapping_add(1);
+        self.step_scratch.query_full_epoch = self.step_scratch.query_full_epoch.wrapping_add(1);
+    }
+
     /// Update the substep count per step (at least 1).
     pub fn set_substeps(&mut self, substeps: usize) {
         self.def.substeps = substeps.max(1);
@@ -4932,13 +5998,24 @@ impl World {
         if self.body(id).body_type != BodyType::Dynamic {
             return;
         }
+        let (force, world_point) = if self.def.planar.is_some() {
+            (project_planar_linear(force), project_planar_linear(world_point))
+        } else {
+            (force, world_point)
+        };
         if wake && self.body(id).set_index != AWAKE_SET {
             self.wake_body(id);
         }
         if self.body(id).set_index == AWAKE_SET {
+            self.solver_scratch.no_applied_force = false;
+            let planar = self.def.planar.is_some();
             let b = &mut self.bodies[id.index()];
-            let next_force = b.force + force;
-            let next_torque = b.torque + (world_point - b.center).cross(force);
+            let mut next_force = b.force + force;
+            let mut next_torque = b.torque + (world_point - b.center).cross(force);
+            if planar {
+                next_force.z = 0.0;
+                next_torque = project_planar_angular(next_torque);
+            }
             if next_force.is_finite() && next_torque.is_finite() {
                 b.force = next_force;
                 b.torque = next_torque;
@@ -5094,7 +6171,10 @@ impl World {
             geometry,
             Shape::HalfSpace(_) | Shape::Mesh(_) | Shape::HeightField(_)
         ) || matches!(&geometry, Shape::Compound(c) if c.has_static_only_child());
-        if !geometry.is_valid() || (dynamic && static_only) {
+        if !geometry.is_valid()
+            || (dynamic && static_only)
+            || (self.def.planar.is_some() && !shape_is_planar(&geometry))
+        {
             return Err(ScaleError::InvalidGeometry);
         }
         // A rescaling override must stay usable at the new scale (`k * mass` and the `s^5`
@@ -5140,6 +6220,7 @@ impl World {
         self.step_scratch.pair_cache_synced = false;
         self.step_scratch.proxies_synced = false;
         self.step_scratch.dirty_proxies.clear();
+        self.bump_query_full_epoch();
         self.apply_mass_source(id);
         Ok(())
     }
@@ -5149,6 +6230,16 @@ impl World {
     fn apply_mass_source(&mut self, id: BodyId) -> bool {
         match self.body(id).override_mass() {
             None => {
+                if self.def.planar.is_some() {
+                    let body = &self.bodies[id.index()];
+                    if body.body_type == BodyType::Dynamic
+                        && !body.shape.query_only
+                        && body.shape.density > 0.0
+                    {
+                        let md = planar_shape_mass(&body.shape.geometry, body.shape.density);
+                        return self.write_mass_data(id, md);
+                    }
+                }
                 self.bodies[id.index()].refresh_derived_mass();
                 self.invalidate_body_contacts(id);
                 true
@@ -5171,7 +6262,10 @@ impl World {
     /// without the mass-source change). Returns `false` and changes nothing for a non-dynamic body
     /// or invalid data.
     fn write_mass_data(&mut self, id: BodyId, mass_data: MassData) -> bool {
-        if self.body(id).body_type != BodyType::Dynamic || !mass_data_is_usable(&mass_data) {
+        if self.body(id).body_type != BodyType::Dynamic
+            || !mass_data_is_usable(&mass_data)
+            || (self.def.planar.is_some() && mass_data.center.z != 0.0)
+        {
             return false;
         }
         let inv_inertia_local = mass_data.inertia.inverse();
@@ -5233,6 +6327,23 @@ impl World {
         self.bodies[id.index()].sleep_time = 0.0;
     }
 
+    /// Enable or disable sleeping on a live body. Disabling wakes a sleeping body and clears its
+    /// sleep timer. Returns `false` for a dead id.
+    pub fn set_body_enable_sleep(&mut self, id: BodyId, enabled: bool) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        if !enabled && self.body(id).set_index >= FIRST_SLEEPING_SET {
+            self.wake_body(id);
+        }
+        let body = &mut self.bodies[id.index()];
+        body.enable_sleep = enabled;
+        if !enabled {
+            body.sleep_time = 0.0;
+        }
+        true
+    }
+
     /// The per-axis linear and angular [`MotionLocks`] on `id` ([`MotionLocks::NONE`] for a dead id).
     pub fn motion_locks(&self, id: BodyId) -> MotionLocks {
         if !self.is_alive(id) {
@@ -5247,7 +6358,12 @@ impl World {
     /// writes (`set_linear_velocity`, `set_angular_velocity`, `add_linear_velocity`,
     /// `apply_linear_impulse`, `set_target_transform`) drop their locked components. A dead id is
     /// ignored; a change wakes the body.
-    pub fn set_motion_locks(&mut self, id: BodyId, locks: MotionLocks) {
+    pub fn set_motion_locks(&mut self, id: BodyId, mut locks: MotionLocks) {
+        if self.def.planar.is_some() {
+            locks.linear_z = false;
+            locks.angular_x = false;
+            locks.angular_y = false;
+        }
         if !self.is_alive(id) || self.body(id).motion_locks == locks {
             return;
         }
@@ -5295,7 +6411,10 @@ impl World {
         if !self.is_alive(id) || self.body(id).body_type == BodyType::Static || !v.is_finite() {
             return;
         }
-        let v = self.body(id).motion_locks.mask_linear(v);
+        let mut v = self.body(id).motion_locks.mask_linear(v);
+        if self.def.planar.is_some() {
+            v = project_planar_linear(v);
+        }
         if v.length_squared() > 0.0 {
             self.wake_body(id);
         }
@@ -5310,7 +6429,10 @@ impl World {
         if !self.is_alive(id) || self.body(id).body_type == BodyType::Static || !w.is_finite() {
             return;
         }
-        let w = self.body(id).motion_locks.mask_angular(w);
+        let mut w = self.body(id).motion_locks.mask_angular(w);
+        if self.def.planar.is_some() {
+            w = project_planar_angular(w);
+        }
         if w.length_squared() != 0.0 {
             self.wake_body(id);
         }
@@ -5347,10 +6469,15 @@ impl World {
             return;
         }
 
+        let target = if self.def.planar.is_some() {
+            project_planar_transform(target)
+        } else {
+            target
+        };
         let center1 = body.center;
         let center2 = target.apply(body.local_center);
         let inv_dt = 1.0 / dt;
-        let linear_velocity = body.motion_locks.mask_linear((center2 - center1).scale(inv_dt));
+        let mut linear_velocity = body.motion_locks.mask_linear((center2 - center1).scale(inv_dt));
 
         // q' = 0.5 w q, so (q2 - q1) / dt ~ 0.5 w q1 and w = 2 (q2 - q1) conj(q1) / dt.
         let q1 = body.transform.q;
@@ -5360,7 +6487,11 @@ impl World {
         }
         let dq = Quaternion::new(q2.v - q1.v, q2.s - q1.s);
         let omega = dq.mul_quat(q1.conjugate());
-        let angular_velocity = body.motion_locks.mask_angular(omega.v.scale(2.0 * inv_dt));
+        let mut angular_velocity = body.motion_locks.mask_angular(omega.v.scale(2.0 * inv_dt));
+        if self.def.planar.is_some() {
+            linear_velocity = project_planar_linear(linear_velocity);
+            angular_velocity = project_planar_angular(angular_velocity);
+        }
 
         if body.set_index != AWAKE_SET {
             let reach = component_mul(angular_velocity, body.max_extent);
@@ -5409,14 +6540,15 @@ impl World {
         // Coloring and collision suppression both require sleeping endpoints to be reconsidered.
         self.wake_body(a);
         self.wake_body(b);
-        let color_dyn = if is_filter { (false, false) } else { (dyn_a, dyn_b) };
+        let solves = !is_filter && !self.joint_is_parked(a.0, b.0);
+        let color_dyn = if solves { (dyn_a, dyn_b) } else { (false, false) };
         let id = self
             .joints
             .create(&mut self.graph, a.0, b.0, color_dyn, def, kind);
         if id.0 as usize >= self.joint_islands.len() {
             self.joint_islands.resize(id.0 as usize + 1, (NULL, NULL));
         }
-        if !is_filter && (dyn_a || dyn_b) {
+        if solves && (dyn_a || dyn_b) {
             self.link_joint(id.0, a.0, b.0);
         }
         if !def.collide_connected || is_filter {
@@ -5510,6 +6642,110 @@ impl World {
     ) -> Result<JointId, JointError> {
         let kind = JointKind::from_six_dof(def)?;
         self.add_joint(a, b, &def.base, kind)
+    }
+
+    /// Create a gear joint connecting `a` and `b`.
+    pub fn create_gear_joint(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        def: &GearJointDef,
+    ) -> Result<JointId, JointError> {
+        let kind = JointKind::from_gear(def)?;
+        self.add_joint(a, b, &def.base, kind)
+    }
+
+    /// Create a rack-and-pinion joint connecting pinion `a` and rack `b`.
+    pub fn create_rack_and_pinion_joint(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        def: &RackAndPinionJointDef,
+    ) -> Result<JointId, JointError> {
+        let kind = JointKind::from_rack_and_pinion(def)?;
+        self.add_joint(a, b, &def.base, kind)
+    }
+
+    /// Create a pulley joint connecting `a` and `b` over two fixed world points.
+    pub fn create_pulley_joint(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        def: &PulleyJointDef,
+    ) -> Result<JointId, JointError> {
+        let kind = JointKind::from_pulley(def)?;
+        self.add_joint(a, b, &def.base, kind)
+    }
+
+    /// Create a path joint constraining `b` along a cubic Hermite spline on `a`.
+    pub fn create_path_joint(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        def: &PathJointDef,
+    ) -> Result<JointId, JointError> {
+        let kind = JointKind::from_path(def)?;
+        self.add_joint(a, b, &def.base, kind)
+    }
+
+    /// Move a live [`JointType::Pulley`] joint's fixed world points without rebuilding it.
+    ///
+    /// The rope limits measured on the first step and the warm-start impulses stay, so a shift of
+    /// the world origin leaves the rope as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`JointError::InvalidJoint`] when `id` is not a live pulley joint, or
+    /// [`JointError::InvalidDef`] when a point is not finite.
+    pub fn set_pulley_fixed_points(
+        &mut self,
+        id: JointId,
+        fixed_point_a: Vec3,
+        fixed_point_b: Vec3,
+    ) -> Result<(), JointError> {
+        match &mut self.joints.get_mut(id)?.kind {
+            JointKind::Pulley(j) => j.set_fixed_points(fixed_point_a, fixed_point_b),
+            _ => Err(JointError::InvalidJoint),
+        }
+    }
+
+    /// Read the current path fraction of a live [`JointType::Path`] joint.
+    ///
+    /// # Errors
+    ///
+    /// [`JointError::InvalidJoint`] when `id` is not a live path joint.
+    pub fn path_joint_fraction(&self, id: JointId) -> Result<f32, JointError> {
+        match &self.joints.get(id)?.kind {
+            JointKind::Path(j) => Ok(j.path_fraction),
+            _ => Err(JointError::InvalidJoint),
+        }
+    }
+
+    /// Update a live [`JointType::Path`] joint's motor settings and targets without rebuilding it.
+    ///
+    /// # Errors
+    ///
+    /// [`JointError::InvalidJoint`] when `id` is not a live path joint, or
+    /// [`JointError::InvalidDef`] when a motor parameter is invalid.
+    pub fn update_path_joint_motor(
+        &mut self,
+        id: JointId,
+        state: MotorState,
+        settings: MotorSettings,
+        target_velocity: f32,
+        target_path_fraction: f32,
+        max_friction_force: f32,
+    ) -> Result<(), JointError> {
+        match &mut self.joints.get_mut(id)?.kind {
+            JointKind::Path(j) => j.update_motor(
+                state,
+                settings,
+                target_velocity,
+                target_path_fraction,
+                max_friction_force,
+            ),
+            _ => Err(JointError::InvalidJoint),
+        }
     }
 
     /// Replace a six-dof joint's motor settings, state and targets without rebuilding it.
@@ -5643,7 +6879,8 @@ impl World {
             self.wake_body(BodyId(body_a));
             self.wake_body(BodyId(body_b));
         }
-        let (cd_a, cd_b) = if is_filter { (false, false) } else { (dyn_a, dyn_b) };
+        let solves = !is_filter && !self.joint_is_parked(body_a, body_b);
+        let (cd_a, cd_b) = if solves { (dyn_a, dyn_b) } else { (false, false) };
         if !enabled && !is_filter {
             let island_id = self.joint_islands.get(id.0 as usize).map_or(NULL, |&(i, _)| i);
             if island_id != NULL {
@@ -5655,7 +6892,7 @@ impl World {
         }
         self.joints
             .set_enabled(&mut self.graph, id, enabled, cd_a, cd_b)?;
-        if !is_filter && (dyn_a || dyn_b) {
+        if solves && (dyn_a || dyn_b) {
             if enabled {
                 self.link_joint(id.0, body_a, body_b);
             } else {
@@ -5865,6 +7102,57 @@ impl World {
     /// contact lists, and the coloring rules (no dynamic body twice in a color, non-dynamic bodies never
     /// in a color's body set, an empty overflow body set). Returns the first violation.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(planar) = self.def.planar {
+            if !planar.is_valid() || self.def.gravity.z != 0.0 {
+                return Err("invalid planar world settings".into());
+            }
+            for (id, body) in self.bodies.iter().enumerate().filter(|(_, body)| body.alive) {
+                if !shape_is_planar(&body.shape.geometry)
+                    || body
+                        .shape
+                        .query_geometry
+                        .as_ref()
+                        .is_some_and(|shape| !shape_is_planar(shape))
+                    || body
+                        .base_geometry
+                        .as_ref()
+                        .is_some_and(|shape| !shape_is_planar(shape))
+                {
+                    return Err(format!("planar body {id} has nonplanar geometry"));
+                }
+                if [
+                    body.transform.p,
+                    body.center,
+                    body.center0,
+                    body.local_center,
+                    body.linear_velocity,
+                    body.delta_position,
+                    body.force,
+                ]
+                .iter()
+                .any(|v| v.z != 0.0)
+                    || [body.transform.q, body.rotation0, body.delta_rotation]
+                        .iter()
+                        .any(|q| q.v.x != 0.0 || q.v.y != 0.0)
+                    || [body.angular_velocity, body.torque]
+                        .iter()
+                        .any(|v| v.x != 0.0 || v.y != 0.0)
+                {
+                    return Err(format!("planar body {id} has out-of-plane state"));
+                }
+            }
+            for (id, contact) in self.contacts.iter().enumerate().filter(|(_, c)| c.alive) {
+                if contact.sim.manifolds().iter().any(|m| {
+                    m.normal.z != 0.0
+                        || m.point_count > 2
+                        || m.points()
+                            .iter()
+                            .any(|p| p.anchor_a.z != 0.0 || p.anchor_b.z != 0.0)
+                }) {
+                    return Err(format!("planar contact {id} has out-of-plane manifold"));
+                }
+            }
+        }
         for (set_id, set) in self.sets.iter().enumerate() {
             if !set.alive {
                 continue;
@@ -6066,9 +7354,7 @@ impl World {
                 .get(joint.body_b as usize)
                 .filter(|b| b.alive)
                 .ok_or_else(|| format!("joint {id} has no body B"))?;
-            let participates = joint.enabled
-                && !matches!(joint.kind, JointKind::Filter)
-                && (a.is_dynamic() || b.is_dynamic());
+            let participates = self.joint_participates(joint);
             let (island_id, local) = self.joint_islands.get(id).copied().unwrap_or((NULL, NULL));
             if !participates {
                 if island_id != NULL || local != NULL || joint.color != NULL {
@@ -6167,23 +7453,273 @@ impl World {
     }
 }
 
+/// Collect contact hit events from candidates flagged during impulse storage.
+pub(crate) fn collect_hit_events_from(
+    bodies: &[Body],
+    contacts: &[Contact],
+    hit_candidates: &mut Vec<i32>,
+    threshold: f32,
+    out: &mut Vec<ContactHitEvent>,
+) {
+    if hit_candidates.is_empty() {
+        return;
+    }
+    let _span = tracing::trace_span!("phys_core.hit_events").entered();
+    // The solver stores one candidate per manifold constraint, so a multi-manifold contact
+    // can appear more than once; each contact reports at most one hit.
+    hit_candidates.sort_unstable();
+    hit_candidates.dedup();
+    for &contact_id in hit_candidates.iter() {
+        let contact = &contacts[contact_id as usize];
+        let body_a_id = contact.body_a();
+        let body_b_id = contact.body_b();
+        let body_a = &bodies[body_a_id as usize];
+        let body_b = &bodies[body_b_id as usize];
+        let mid_center = body_a.center + (body_b.center - body_a.center).scale(0.5);
+
+        let mut best_speed = threshold;
+        let mut best_point = Vec3::ZERO;
+        let mut best_normal = Vec3::ZERO;
+        let mut found = false;
+
+        for manifold in contact.sim.manifolds() {
+            for mp in manifold.points() {
+                let approach_speed = -mp.normal_velocity;
+                if approach_speed > best_speed && mp.total_normal_impulse > 0.0 {
+                    best_speed = approach_speed;
+                    let mid_anchor = mp.anchor_a + (mp.anchor_b - mp.anchor_a).scale(0.5);
+                    best_point = mid_center + mid_anchor;
+                    best_normal = manifold.normal;
+                    found = true;
+                }
+            }
+        }
+
+        if found {
+            let event = ContactHitEvent::canonical(
+                ShapeId::new(body_a_id as u32, body_a.shape.generation),
+                BodyId(body_a_id),
+                body_a.shape.user_data,
+                ShapeId::new(body_b_id as u32, body_b.shape.generation),
+                BodyId(body_b_id),
+                body_b.shape.user_data,
+                best_point,
+                best_normal,
+                best_speed,
+            );
+            out.push(event);
+        }
+    }
+}
+
+/// Box3D's `b3FinalizeBodiesTask` for one awake body, parameterized over serial or per-block sinks.
+fn finalize_body_with(
+    body: &mut Body,
+    body_id: i32,
+    move_index: i32,
+    state: &BodyState,
+    shared: &FinalizeShared<'_>,
+    sink: &mut impl FinalizeSink,
+) -> BodyMoveEvent {
+    let enable_sleep = shared.enable_sleep;
+    let enable_continuous = shared.enable_continuous;
+    let ctx = shared.ctx;
+    // Locked axes drop any velocity or translation a constraint pushed into them; unlocked bodies
+    // read the solver state unchanged.
+    let locks = body.motion_locks;
+    let (mut v, mut w, mut dp) = if locks.is_empty() {
+        (state.v, state.w, state.dp)
+    } else {
+        (
+            locks.mask_linear(state.v),
+            locks.mask_angular(state.w),
+            locks.mask_linear(state.dp),
+        )
+    };
+    if shared.planar {
+        v = project_planar_linear(v);
+        w = project_planar_angular(w);
+        dp = project_planar_linear(dp);
+    }
+    body.linear_velocity = v;
+    body.angular_velocity = w;
+    body.delta_position = Vec3::ZERO;
+    body.delta_rotation = Quaternion::IDENTITY;
+
+    let q_old = body.transform.q;
+    // A post-step projection publishes `center` and `transform.q` and leaves the sweep start
+    // at the pre-projection pose. The next step has to sweep from the published pose. A start
+    // that still touches the solid reports a fraction of 0, the rewind does not run, and the
+    // step keeps a displacement that crosses the solid (ADR-15123). Bodies the projection did
+    // not move already have the two poses equal, so this write does not change them.
+    if body.is_dynamic() && (body.center0 != body.center || body.rotation0 != q_old) {
+        body.center0 = body.center;
+        body.rotation0 = q_old;
+    }
+    body.center += dp;
+    let mut q = state.dq.mul_quat(q_old).normalize();
+    if shared.planar {
+        body.center.z = 0.0;
+        q = project_planar_quat(q);
+    }
+    body.transform.q = q;
+    let mut p = if body.local_center == Vec3::ZERO
+        && body.center.x != 0.0
+        && body.center.y != 0.0
+        && body.center.z != 0.0
+    {
+        body.center
+    } else {
+        body.center - q.rotate(body.local_center)
+    };
+    if shared.planar {
+        p.z = 0.0;
+    }
+    body.transform.p = p;
+    body.force = Vec3::ZERO;
+    body.torque = Vec3::ZERO;
+    body.is_fast = false;
+    body.had_time_of_impact = false;
+
+    body.body_move_index = move_index;
+    let move_event = BodyMoveEvent {
+        body_id: BodyId(body_id),
+        shape_id: ShapeId::new(body_id as u32, body.shape.generation),
+        user_data: body.user_data,
+        transform: body.transform,
+        fell_asleep: false,
+    };
+
+    let check_sleep = enable_sleep && body.enable_sleep;
+    let check_ccd = body.is_dynamic() && enable_continuous && body.continuous && !body.shape.query_only;
+    let mut ccd_definitely_slow = false;
+    if !check_sleep && check_ccd {
+        let thresh = body.safety_factor * body.min_extent;
+        let q_norm_sq = q_old.v.length_squared() + q_old.s * q_old.s;
+        if thresh > 0.0 && q_norm_sq <= 1.01 {
+            let lim = 0.25 * thresh;
+            let lim_sq = lim * lim;
+            let ext_sq = body.max_extent.length_squared();
+            let dt_sq = ctx.dt * ctx.dt;
+            if dp.length_squared() < lim_sq
+                && 16.0 * state.dq.v.length_squared() * ext_sq < lim_sq
+                && v.length_squared() * dt_sq < lim_sq
+                && 4.0 * w.length_squared() * ext_sq * dt_sq < lim_sq
+            {
+                ccd_definitely_slow = true;
+            }
+        }
+    }
+
+    if check_sleep || (check_ccd && !ccd_definitely_slow) {
+        let local_omega = q_old.inv_rotate(w);
+        let local_dr = q_old.inv_rotate(state.dq.v);
+        // The fastest point's speed and the step's largest point motion bound the sleep test and
+        // the fast-body test.
+        let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
+        let max_velocity = v.length() + velocity_arc.length();
+        let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
+        let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
+        let sleep_velocity = det_max(max_velocity, 0.5 * ctx.inv_dt * max_delta_position);
+
+        if !check_sleep || sleep_velocity > body.sleep_threshold {
+            body.sleep_time = 0.0;
+            if check_ccd
+                && crate::ccd::is_fast(
+                    max_delta_position,
+                    max_velocity,
+                    ctx.dt,
+                    body.min_extent,
+                    body.safety_factor,
+                )
+            {
+                body.is_fast = true;
+                sink.record_fast(body_id, body.is_bullet);
+            } else {
+                body.center0 = body.center;
+                body.rotation0 = q;
+            }
+        } else {
+            body.center0 = body.center;
+            body.rotation0 = q;
+            body.sleep_time += ctx.dt;
+        }
+    } else {
+        #[cfg(debug_assertions)]
+        if check_ccd {
+            let local_omega = q_old.inv_rotate(w);
+            let local_dr = q_old.inv_rotate(state.dq.v);
+            let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
+            let max_velocity = v.length() + velocity_arc.length();
+            let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
+            let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
+            debug_assert!(
+                !crate::ccd::is_fast(
+                    max_delta_position,
+                    max_velocity,
+                    ctx.dt,
+                    body.min_extent,
+                    body.safety_factor,
+                ),
+                "conservative CCD slow bound disagreed with ccd::is_fast"
+            );
+        }
+        body.sleep_time = 0.0;
+        body.center0 = body.center;
+        body.rotation0 = q;
+    }
+
+    let rot = q.to_matrix();
+    body.inv_inertia_world = body.world_inv_inertia_with_rot(rot);
+
+    if enable_sleep {
+        let island = &shared.islands[body.island_id as usize];
+        if body.sleep_time < TIME_TO_SLEEP {
+            sink.record_awake_island(island.local_index);
+        } else if island.constraint_remove_count > 0 {
+            sink.record_split(body.island_id, body.sleep_time);
+        }
+    }
+
+    // Fast bodies update their AABBs at the end of `ccd::solve_continuous`.
+    if !body.is_fast {
+        let aabb = body
+            .shape
+            .compute_aabb_with_rot(body.transform, rot)
+            .inflate(SPECULATIVE_DISTANCE);
+        body.shape.aabb = aabb;
+        if !body.shape.fat_aabb.contains(aabb) {
+            body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
+            if shared.proxies_synced {
+                sink.record_dirty_proxy(body_id);
+            }
+        }
+    }
+
+    move_event
+}
+
 /// Parallel narrowphase over unique awake contact ids ([`Mode::Fast`], `workers > 1`).
 ///
 /// Each contact id in `ids` appears once across the graph colors and the awake set, so concurrent
 /// writes to `contacts[id]` are disjoint. Every contact's update reads only its own cache and the
 /// two bodies, so the result matches the serial loop; the flagged ids are sorted by the caller.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
 fn parallel_collide(
     bodies: &[Body],
     contacts: &mut [Contact],
     ids: &[i32],
     settings: &CollideSettings,
+    planar: bool,
     use_wide_sat: bool,
     executor: &dyn TaskExecutor,
     workers: usize,
 ) -> Vec<i32> {
     let contacts_sync = SyncSlice::from_slice(contacts);
-    let (block_size, block_count, task_count) = block_partition_with_factor(ids.len(), 64, workers, 4);
+    // Smaller worlds (200-500 contacts, e.g. vehicles on a heightfield) mix expensive
+    // compound/heightfield manifolds with cheap box pairs, so finer blocks balance workers.
+    let min_range = if ids.len() < 1024 { 16 } else { 64 };
+    let (block_size, block_count, task_count) = block_partition_with_factor(ids.len(), min_range, workers, 4);
     let next_block = AtomicUsize::new(0);
     let collected: Mutex<Vec<(usize, Vec<i32>)>> = Mutex::new(Vec::with_capacity(task_count));
 
@@ -6205,6 +7741,10 @@ fn parallel_collide(
                 // SAFETY: every contact id in `ids` is unique, so concurrent workers access
                 // disjoint slots in `contacts`.
                 let c = unsafe { contacts_sync.elem_mut(id as usize) };
+                if !c.alive {
+                    local.push(id);
+                    continue;
+                }
                 let a = &bodies[c.body_a() as usize];
                 let b = &bodies[c.body_b() as usize];
                 let notify = if c.child_a == NULL && c.child_b == NULL {
@@ -6219,44 +7759,59 @@ fn parallel_collide(
                             true,
                             settings,
                             use_wide_sat,
-                            || (contact_shape(a), None, contact_shape(b), None),
+                            planar,
+                            || DeferredShapes {
+                                a: contact_shape(a),
+                                local_xf_a: None,
+                                world_xf_a: Some(a.transform),
+                                b: contact_shape(b),
+                                local_xf_b: None,
+                                world_xf_b: Some(b.transform),
+                                world_bounds_b: Some(speculative_bounds(b)),
+                            },
                         )
                     }
                 } else {
-                    let (side_a, local_xf_a, aabb_a) = if c.child_a == NULL {
-                        (contact_shape(a), None, a.shape.fat_aabb)
+                    let (side_a, local_xf_a, world_xf_a, aabb_a, _) = if c.child_a == NULL {
+                        (
+                            contact_shape(a),
+                            None,
+                            Some(a.transform),
+                            a.shape.fat_aabb,
+                            a.shape.aabb,
+                        )
                     } else {
-                        resolve_contact_side(a, c.child_a)
+                        resolve_contact_side_with_bounds(a, c.child_a)
                     };
-                    let (side_b, local_xf_b, aabb_b) = if c.child_b == NULL {
-                        (contact_shape(b), None, b.shape.fat_aabb)
+                    let (side_b, local_xf_b, world_xf_b, aabb_b, world_bounds_b) = if c.child_b == NULL {
+                        (
+                            contact_shape(b),
+                            None,
+                            Some(b.transform),
+                            b.shape.fat_aabb,
+                            speculative_bounds(b),
+                        )
                     } else {
-                        resolve_contact_side(b, c.child_b)
+                        resolve_contact_side_with_bounds(b, c.child_b)
                     };
                     let overlap = aabb_a.overlaps(aabb_b);
-                    if use_wide_sat {
-                        c.sim.collide_with_local_transforms_wide_sat(
-                            side_a,
-                            &contact_body(a),
+                    c.sim.collide_deferred_shapes(
+                        &contact_body(a),
+                        &contact_body(b),
+                        overlap,
+                        settings,
+                        use_wide_sat,
+                        planar,
+                        || DeferredShapes {
+                            a: side_a,
                             local_xf_a,
-                            side_b,
-                            &contact_body(b),
+                            world_xf_a,
+                            b: side_b,
                             local_xf_b,
-                            overlap,
-                            settings,
-                        )
-                    } else {
-                        c.sim.collide_with_local_transforms(
-                            side_a,
-                            &contact_body(a),
-                            local_xf_a,
-                            side_b,
-                            &contact_body(b),
-                            local_xf_b,
-                            overlap,
-                            settings,
-                        )
-                    }
+                            world_xf_b,
+                            world_bounds_b: Some(world_bounds_b),
+                        },
+                    )
                 };
                 if notify {
                     local.push(id);
@@ -6348,5 +7903,86 @@ mod tests {
             query_only: false,
         };
         assert!(a.bit_eq(&a));
+    }
+
+    #[test]
+    fn mesh_contacts_query_the_speculative_box_of_fast_bodies() {
+        use crate::geom::mesh::{Mesh, MeshData};
+        use std::sync::Arc;
+
+        let bits = |b: Aabb| [b.lower, b.upper].map(|v| [v.x, v.y, v.z].map(f32::to_bits));
+        let speculative = |b: &Body| {
+            b.shape
+                .geometry
+                .compute_aabb(b.transform)
+                .inflate(SPECULATIVE_DISTANCE)
+        };
+
+        for mode in [Mode::Strict, Mode::Fast] {
+            let mut world = World::new(WorldDef {
+                gravity: Vec3::ZERO,
+                mode,
+                ..WorldDef::default()
+            });
+            let ground = MeshData::create_grid(64, 16, 1.0, 1, true).expect("flat ground");
+            world
+                .create_body(&BodyDef::new(
+                    BodyType::Static,
+                    Vec3::ZERO,
+                    ShapeDef::new(Shape::mesh(Mesh::from_data(Arc::new(ground)))),
+                ))
+                .expect("ground body");
+            // Each body skims the ground at a small gap: the first row moves far more than its own
+            // size per step without an impact, the second row stays slow.
+            let mut ids = Vec::new();
+            for (row, speed) in [(0.0f32, 80.0f32), (1.0, 0.5)] {
+                for (i, shape) in [
+                    Shape::cuboid(0.5, 0.5, 0.5),
+                    Shape::sphere(Vec3::ZERO, 0.5),
+                    Shape::capsule(Vec3::new(-0.3, 0.0, 0.0), Vec3::new(0.3, 0.0, 0.0), 0.5),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let position = Vec3::new(-20.0, 0.53, -7.0 + 2.0 * i as f32 + 7.0 * row);
+                    let mut def = BodyDef::new(BodyType::Dynamic, position, ShapeDef::new(shape));
+                    def.linear_velocity = Vec3::new(speed, 0.0, 0.0);
+                    ids.push(world.create_body(&def).expect("moving body"));
+                }
+            }
+
+            let mut fast_queries = 0;
+            for step in 0..20 {
+                let before: Vec<(bool, Aabb)> = ids
+                    .iter()
+                    .map(|id| {
+                        let body = &world.bodies[id.index()];
+                        assert_eq!(
+                            bits(speculative_bounds(body)),
+                            bits(speculative(body)),
+                            "{mode:?} step {step} body {id:?} fast {}",
+                            body.is_fast
+                        );
+                        (body.is_fast, speculative(body))
+                    })
+                    .collect();
+                world.step(1.0 / 60.0);
+                for (id, (was_fast, bounds)) in ids.iter().zip(before) {
+                    let radius = crate::constants::MAX_AABB_MARGIN + SPECULATIVE_DISTANCE;
+                    for contact in world.contacts.iter().filter(|c| c.body_b() == id.0) {
+                        let Some(cache) = contact.sim.mesh_cache.as_deref() else {
+                            continue;
+                        };
+                        // A fast body leaves the cached query box every step, so the box is rebuilt
+                        // around the pose the step started from.
+                        if was_fast {
+                            assert_eq!(bits(cache.query_bounds), bits(bounds.inflate(radius)));
+                            fast_queries += 1;
+                        }
+                    }
+                }
+            }
+            assert!(fast_queries >= 30, "{mode:?}: {fast_queries} fast mesh queries");
+        }
     }
 }

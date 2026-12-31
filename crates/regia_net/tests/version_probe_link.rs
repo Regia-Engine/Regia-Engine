@@ -191,3 +191,51 @@ fn another_replicated_schema_is_refused_by_default() {
     assert!(ended_with_protocol_mismatch(&events), "{events:?}");
     assert_eq!(mismatch(&events).0, MismatchSide::ContentDiffers);
 }
+
+/// Drive the same pump as the wall-clock worker, interleaved with the first ECS updates.
+/// The request must carry the client's schema, and the host must check its own before replying.
+#[test]
+fn early_io_pumps_wait_for_both_worlds_to_prepare_their_protocol() {
+    for matching in [true, false] {
+        let net = LoopbackNet::new();
+        let mut server = app(NetMode::ListenServer);
+        let mut client = app(NetMode::Client);
+        register_replicated::<Fuel>(client.world_mut(), ReplicateOptions::default());
+        if matching {
+            register_replicated::<Fuel>(server.world_mut(), ReplicateOptions::default());
+        }
+        let opts = LinkOptions {
+            crypto: CryptoMode::Required,
+            ..manual()
+        };
+        let host = addr(7306);
+        server
+            .world_mut()
+            .resource_mut::<NetLink>()
+            .host::<New>(Box::new(net.bind(host).expect("host socket")), &opts)
+            .expect("host");
+        client
+            .world_mut()
+            .resource_mut::<NetLink>()
+            .connect::<New>(Box::new(net.bind(addr(0)).expect("client socket")), host, &opts)
+            .expect("connect");
+
+        if matching {
+            // The server is ready when the client's worker wakes before its first frame.
+            server.update();
+            client.world_mut().resource_mut::<NetLink>().pump_io_at(0);
+        } else {
+            // The request reaches a server whose first frame has yet to run.
+            client.update();
+            server.world_mut().resource_mut::<NetLink>().pump_io_at(0);
+        }
+        for _ in 0..60 {
+            server.update();
+            client.update();
+        }
+        let mut link = client.world_mut().resource_mut::<NetLink>();
+        let events = link.take_events();
+        assert_eq!(link.is_connected(), matching, "{events:?}");
+        assert_eq!(ended_with_protocol_mismatch(&events), !matching, "{events:?}");
+    }
+}

@@ -153,16 +153,24 @@ pass anyway (`forward_lite`), and the desktop presets resolve edges with TAA or 
 nothing a shipped profile uses. A test holds both: no preset is multisampled, and a multisampled frame
 reports `msaa` and draws the bytes of the frame without the feature.
 
+## Skin path: pre-integrated or screen
+
+`QualityTier::skin_scatter` picks the path a tier is meant to use. Low, VeryLow, Deck and the mobile tiers stay on the pre-integrated falloff (the skin shading model's own term). Medium, High and Ultra use a screen-space separable blur whose skin row is Christensen and Burley's normalized diffusion, fitted so each channel's second moment matches the Gaussian mixture, on the same 17-tap schedule (Jimenez et al. 2015 for the two 1D passes). The foliage row does not change.
+
+The renderer starts on `pre_integrated`, and no preset turns `subsurface_scattering` on, so a tier change by itself does not start the blur. `render.set_subsurface { "path": "screen" }` turns the switch on and uploads the Burley skin row. `{ "path": "pre_integrated" }` uploads the Gaussian row again and leaves the switch as it is. A later `render.set_profile` replaces the profile: the switch goes off and the kernel returns to `screen`; the path stays on the renderer, so turn the switch on again (`enabled`, or `path: screen`).
+
+A frame with the switch off draws the skin model's pre-integrated falloff. A frame with the switch on and a skin material swaps that falloff for the blur, so the light does not scatter twice.
+
 ## Agent methods
 
 | Method | What it does |
 |---|---|
-| `render.subsurface` | `{ enabled, kernel, materials: { asking, scatterable, unsupported_by }, frame: { requested, drawn, fallback, unsupported, passes, covered_permille, reason } \| null }` |
-| `render.set_subsurface { enabled?, kernel? }` | Switches the active profile's knob and picks the kernel (`screen` or `tangent`); at least one. Returns `{ before, after, kernel: { before, after }, note }`. A preset change turns both back. |
+| `render.subsurface` | `{ enabled, kernel, path, materials: { asking, scatterable, unsupported_by }, frame: { requested, drawn, fallback, unsupported, passes, covered_permille, reason } \| null }` |
+| `render.set_subsurface { enabled?, kernel?, path? }` | Switches the knob, the kernel (`screen` or `tangent`) and the skin path (`pre_integrated` or `screen`). At least one. `path: screen` also turns the knob on. Returns `{ before, after, kernel: { before, after }, path: { before, after }, note }`. A preset change replaces the profile: the knob goes off and the kernel returns to `screen`; the path stays. |
 | `material.subsurface { entity }` | `{ entity, enabled, active, unsupported, profile, radius_mm, reach_mm, tint, renderer }` |
 | `material.set_subsurface { entity, profile?, radius_mm?, tint? }` | Edits the factors. Omitted fields keep their value, and the entity gets its own copy of the material. |
 
-`F0002` for a value out of range, an unknown kernel, or a `render.set_subsurface` with neither field. `F0003` when the entity has no `MeshRenderer` or the app has no
+`F0002` for a value out of range, an unknown kernel, an unknown path, or a `render.set_subsurface` with no field. `F0003` when the entity has no `MeshRenderer` or the app has no
 `RenderSettings`. `render.graph` lists the `subsurface_draws` and `subsurface_blur` nodes ahead of `forward`.
 
 ## How it was checked

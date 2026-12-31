@@ -19,6 +19,12 @@
 //! (`lagcomp.stats` `windows`). The checked tick is what [`NetViewTick`](crate::NetViewTick)
 //! holds, so every rewound query and hit claim uses it.
 //!
+//! A command that carries no view tick, or a tick without a command, keeps the previous view, but
+//! only inside the window: a query or hit claim made at a later tick than the view was checked at
+//! holds it at the edge of the window as measured then. So a view cannot grow older than the
+//! window by leaving the next ones out. A lost command or two changes nothing: the kept view is
+//! still inside. Nothing is counted for a kept view.
+//!
 //! A peer whose round trip the server has not measured (no transport report and no
 //! [`set_shooter_rtt`]) gets the project maximum as its window; the backward and future checks
 //! still apply.
@@ -176,20 +182,23 @@ pub(crate) fn cap_ms(max_rewind_ms: f64) -> f64 {
     }
 }
 
-/// Server, when a player's command for the current tick is consumed: checks the carried view tick
-/// `raw` (module docs) and returns the tick to keep. Returns `raw` unchanged off a server, for the
-/// server's own players, and for an entity that is not a `NetPlayer`.
-pub(crate) fn check_view_tick(world: &mut World, player: Entity, raw: f64, delay_ms: f64) -> f64 {
-    let is_server = world.get_resource::<NetMode>().is_some_and(|m| m.is_server());
-    let Some(now) = world.get_resource::<NetNode>().map(|n| n.tick.0) else {
-        return raw;
-    };
-    let Some(id) = world.get::<NetPlayer>(player).map(|p| p.id) else {
-        return raw;
-    };
-    if !is_server || id.peer == PeerId::SERVER || !raw.is_finite() {
-        return raw;
-    }
+/// What the server measures of one shooter at one tick, and the window that follows from it.
+struct Measured {
+    measured: bool,
+    step_ms: f64,
+    rtt_ms: f64,
+    jitter_ms: f64,
+    lead_ms: f64,
+    interp_ms: f64,
+    interp_bound_ms: f64,
+    expected_age_ms: f64,
+    allowance_ms: f64,
+    window_ms: f64,
+}
+
+/// Measures shooter `id` at tick `now` (module docs). `delay_ms` is the interpolation delay it
+/// reported, `prev` its last checked window.
+fn measure(world: &World, id: NetPlayerId, now: u32, delay_ms: f64, prev: Option<ShooterWindow>) -> Measured {
     let settings = world.get_resource::<NetSettings>().cloned().unwrap_or_default();
     let hz = super::tick_hz(world);
     let step_ms = 1000.0 / hz;
@@ -227,9 +236,6 @@ pub(crate) fn check_view_tick(world: &mut World, player: Entity, raw: f64, delay
     let target =
         (send_ms * interp.delay_send_intervals.max(0.0) + INTERP_JITTER_FACTOR * jitter_ms + loss_ms)
             .clamp(min_delay, max_delay);
-    let nf = f64::from(now);
-    let mut windows = world.get_resource_or_insert_with(LagCompWindows::default);
-    let prev = windows.shooters.get(&id).copied();
     // The client's interpolation clock lowers its delay by at most `lower_rate` of real time, so
     // the bound decays no faster than that from where it was. It starts at the target: a client's
     // clock starts at its own target delay (`InterpClock::advance` sets the first interpolation
@@ -260,8 +266,54 @@ pub(crate) fn check_view_tick(world: &mut World, player: Entity, raw: f64, delay
     } else {
         cap
     };
-    let floor = nf - window / step_ms;
-    let back_floor = prev.map(|p| p.last_view_tick - allowance / step_ms);
+    Measured {
+        measured: measured.is_some(),
+        step_ms,
+        rtt_ms,
+        jitter_ms,
+        lead_ms,
+        interp_ms,
+        interp_bound_ms: bound,
+        expected_age_ms: expected,
+        allowance_ms: allowance,
+        window_ms: window,
+    }
+}
+
+/// The oldest tick a view that `shooter` did not renew at tick `now` may still be used at: the
+/// edge of its window as measured now, with the interpolation delay of its last checked view.
+/// `None` when the view was checked at `now` (that check already clamped it), when the shooter
+/// never had one checked, or when its round trip is not measured (the project maximum holds).
+pub(crate) fn kept_view_floor(world: &World, shooter: NetPlayerId, now: u32) -> Option<f64> {
+    let last = *world.get_resource::<LagCompWindows>()?.shooters.get(&shooter)?;
+    if last.last_server_tick == now {
+        return None;
+    }
+    let m = measure(world, shooter, now, last.interp_ms, Some(last));
+    m.measured.then(|| f64::from(now) - m.window_ms / m.step_ms)
+}
+
+/// Server, when a player's command for the current tick is consumed: checks the carried view tick
+/// `raw` (module docs) and returns the tick to keep. Returns `raw` unchanged off a server, for the
+/// server's own players, and for an entity that is not a `NetPlayer`.
+pub(crate) fn check_view_tick(world: &mut World, player: Entity, raw: f64, delay_ms: f64) -> f64 {
+    let is_server = world.get_resource::<NetMode>().is_some_and(|m| m.is_server());
+    let Some(now) = world.get_resource::<NetNode>().map(|n| n.tick.0) else {
+        return raw;
+    };
+    let Some(id) = world.get::<NetPlayer>(player).map(|p| p.id) else {
+        return raw;
+    };
+    if !is_server || id.peer == PeerId::SERVER || !raw.is_finite() {
+        return raw;
+    }
+    let prev = world
+        .get_resource::<LagCompWindows>()
+        .and_then(|w| w.shooters.get(&id).copied());
+    let m = measure(world, id, now, delay_ms, prev);
+    let nf = f64::from(now);
+    let floor = nf - m.window_ms / m.step_ms;
+    let back_floor = prev.map(|p| p.last_view_tick - m.allowance_ms / m.step_ms);
     let mut w = prev.unwrap_or(ShooterWindow {
         peer: id.peer.0,
         local: id.local,
@@ -270,7 +322,7 @@ pub(crate) fn check_view_tick(world: &mut World, player: Entity, raw: f64, delay
         jitter_ms: 0.0,
         lead_ms: 0.0,
         interp_ms: 0.0,
-        interp_bound_ms: max_delay,
+        interp_bound_ms: m.interp_bound_ms,
         expected_age_ms: 0.0,
         allowance_ms: 0.0,
         window_ms: 0.0,
@@ -294,17 +346,20 @@ pub(crate) fn check_view_tick(world: &mut World, player: Entity, raw: f64, delay
         w.accepted += 1;
         raw
     };
-    w.measured = measured.is_some();
-    w.rtt_ms = rtt_ms;
-    w.jitter_ms = jitter_ms;
-    w.lead_ms = lead_ms;
-    w.interp_ms = interp_ms;
-    w.interp_bound_ms = bound;
-    w.expected_age_ms = expected;
-    w.allowance_ms = allowance;
-    w.window_ms = window;
+    w.measured = m.measured;
+    w.rtt_ms = m.rtt_ms;
+    w.jitter_ms = m.jitter_ms;
+    w.lead_ms = m.lead_ms;
+    w.interp_ms = m.interp_ms;
+    w.interp_bound_ms = m.interp_bound_ms;
+    w.expected_age_ms = m.expected_age_ms;
+    w.allowance_ms = m.allowance_ms;
+    w.window_ms = m.window_ms;
     w.last_view_tick = tick;
     w.last_server_tick = now;
-    windows.shooters.insert(id, w);
+    world
+        .get_resource_or_insert_with(LagCompWindows::default)
+        .shooters
+        .insert(id, w);
     tick
 }

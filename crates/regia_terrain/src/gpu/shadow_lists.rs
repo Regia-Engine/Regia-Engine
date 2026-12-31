@@ -72,6 +72,10 @@ pub(super) struct ShadowInputs<'a> {
     pub heights_generation: u64,
     /// The runtime height bands applied so far: a cascade reselects for the ones in its box.
     pub edits: &'a EditLog,
+    /// How far the world displacement field can lift the drawn surface this frame, meters
+    /// (`WorldField::height_bound_m`, ADR-16462; 0 with no wave running). Every node's culling
+    /// box grows by it, so a node whose lifted crest reaches into a cascade stays in its list.
+    pub world_pad: f32,
 }
 
 /// One cascade's anchored selection and culled list.
@@ -84,6 +88,8 @@ pub(super) struct CascadeShadow {
     /// The anchored selection; node uniform slots `base..base + len`.
     pub selection: LodSelection,
     bounds: Vec<Bounds>,
+    /// The world displacement pad `bounds` were grown by ([`ShadowInputs::world_pad`]).
+    world_pad: f32,
     /// Cascade view-projection the list was culled with.
     stamp: Option<[[f32; 4]; 4]>,
     /// Indices into `selection` inside the cascade box.
@@ -153,6 +159,11 @@ impl CascadeShadow {
                 None,
                 level,
             );
+        }
+        // A wave starting, growing or ending changes the pad: the same selection is re-boxed
+        // and re-culled. With no wave the pad stays 0 and this runs only on reselection.
+        if reselect || inputs.world_pad.to_bits() != self.world_pad.to_bits() {
+            self.world_pad = inputs.world_pad;
             self.bounds = self
                 .selection
                 .nodes
@@ -167,8 +178,9 @@ impl CascadeShadow {
                     let (min_x, min_z, size) = frame.node_rect(draw.node);
                     // The heights under the drawn rectangle (ADR-13211).
                     let [lo, hi] = inputs.pyramid.node_min_max_in(draw.node, frame.span());
-                    // Cliff relief moves steep-face vertices up to `CLIFF_RELIEF_MAX_M`.
-                    let pad = super::CLIFF_RELIEF_MAX_M;
+                    // Cliff relief moves steep-face vertices up to `CLIFF_RELIEF_MAX_M`, and the
+                    // world displacement field lifts every vertex by up to `world_pad`.
+                    let pad = super::CLIFF_RELIEF_MAX_M + self.world_pad;
                     (
                         [min_x - pad, lo - pad, min_z - pad],
                         [min_x + size + pad, hi + pad, min_z + size + pad],
@@ -215,19 +227,17 @@ impl CascadeShadow {
         let Some(eye) = self.eye else {
             return false;
         };
-        let span = crate::cdlod::quadtree_span(
-            inputs.map.quadtree_width(),
-            inputs.map.quadtree_samples(),
-            inputs.config.grid_size,
-            inputs.root_level,
-        );
+        let frame = crate::cdlod::QuadtreeFrame::draw(inputs.map, inputs.root_level, inputs.config.grid_size);
+        let span = frame.span();
+        let origin = frame.origin();
+        // `rect_distance` measures in the origin-centred frame.
+        let eye_local = [eye[0] - origin[0], eye[1] - origin[1]];
         let texel = inputs.map.sample_spacing().max(inputs.map.sample_spacing_z());
         let grid = inputs.config.grid_size.max(1) as f32;
         let shadow_grid = inputs.config.grid_size.clamp(1, super::SHADOW_GRID_SIZE) as f32;
         self.selection.nodes.iter().any(|draw| {
-            // Origin-centred, same frame as `rect_distance` below. `span` is the map width
-            // except on the full-detail round-up (ADR-8291).
-            let (min_x, min_z, size) = draw.node.world_rect(span, inputs.root_level);
+            // World metres, like the edit box, the eye and `vp`: the square the draw places nodes in.
+            let (min_x, min_z, size) = frame.node_rect(draw.node);
             let clip = |reach: f32| {
                 let r = [
                     (lo[0] - reach).max(min_x),
@@ -239,7 +249,7 @@ impl CascadeShadow {
             };
             // The fine grid is chosen around the camera, which stays within `camera_slack` (one
             // node of the cascade level) of the anchored eye.
-            let near = draw.node.rect_distance(span, inputs.root_level, eye)
+            let near = draw.node.rect_distance(span, inputs.root_level, eye_local)
                 < super::CLIFF_DENSE_RADIUS_M + camera_slack;
             let node = NodeReach {
                 step: size / grid,
@@ -449,6 +459,7 @@ mod tests {
             root_level: root,
             heights_generation: 0,
             edits: &EditLog::default(),
+            world_pad: 0.0,
         };
         let vp = top_down(600.0);
         let texel = 2.0 * 600.0 / 2048.0;
@@ -520,6 +531,7 @@ mod tests {
             root_level: root,
             heights_generation: 0,
             edits: &EditLog::default(),
+            world_pad: 0.0,
         };
         let vp = top_down(1024.0);
         let mut cascade = CascadeShadow::default();
@@ -552,6 +564,7 @@ mod tests {
                 root_level: root,
                 heights_generation: 0,
                 edits: log,
+                world_pad: 0.0,
             };
             std::array::from_fn::<bool, 4, _>(|i| {
                 let r = radii[i];
@@ -590,6 +603,7 @@ mod tests {
             root_level: root,
             heights_generation: 0,
             edits: &log,
+            world_pad: 0.0,
         };
         late.update(&inputs, [0.0, 0.0], 0.05, &top_down(50.0));
         for _ in 0..=EDIT_LOG_CAP {
@@ -602,8 +616,57 @@ mod tests {
             root_level: root,
             heights_generation: 0,
             edits: &log,
+            world_pad: 0.0,
         };
         assert!(late.update(&inputs, [0.0, 0.0], 0.05, &top_down(50.0)));
+    }
+
+    /// A map moved by its grid origin keeps its edit test in world metres: an edit under the eye
+    /// invalidates the cascade around it, as on the same map at the origin.
+    #[test]
+    fn an_edit_on_an_off_origin_map_invalidates_its_cascade() {
+        let config = CdlodConfig::default();
+        let root = 6;
+        for origin in [[0.0f32, 0.0], [2000.0, 0.0], [-3000.0, 5000.0]] {
+            let map = map().with_grid_origin(origin).expect("origin");
+            let pyramid = MinMaxPyramid::build(&map, root).expect("pyramid");
+            let r = 50.0;
+            // `top_down(r)`, looking at the map's centre.
+            let mut vp = top_down(r);
+            vp[3][0] = -origin[0] / r;
+            vp[3][1] = origin[1] / r;
+            let mut log = EditLog::default();
+            let mut cascade = CascadeShadow::default();
+            let texel = 2.0 * r / 2048.0;
+            assert!(cascade.update(
+                &shadow_inputs(&map, &pyramid, &config, root, &log),
+                origin,
+                texel,
+                &vp
+            ));
+            let key = cascade.key;
+            let [x, z] = origin;
+            log.push(([x - 3.0, 0.0, z - 3.0], [x + 3.0, 220.0, z + 3.0]));
+            assert!(
+                cascade.update(
+                    &shadow_inputs(&map, &pyramid, &config, root, &log),
+                    origin,
+                    texel,
+                    &vp
+                ),
+                "grid origin {origin:?}: the edit under the eye was missed"
+            );
+            assert_eq!(cascade.edit_hits, 1);
+            assert_ne!(cascade.key, key);
+            // An edit past the box still touches nothing.
+            log.push(([x + 900.0, 0.0, z + 900.0], [x + 901.0, 1.0, z + 901.0]));
+            assert!(!cascade.update(
+                &shadow_inputs(&map, &pyramid, &config, root, &log),
+                origin,
+                texel,
+                &vp
+            ));
+        }
     }
 
     fn shadow_inputs<'a>(
@@ -620,6 +683,7 @@ mod tests {
             root_level,
             heights_generation: 0,
             edits,
+            world_pad: 0.0,
         }
     }
 
@@ -827,5 +891,72 @@ mod tests {
             &small
         ));
         assert_eq!(cascade.edit_hits, 0, "an edit 300 m outside a ±400 m cascade");
+    }
+
+    /// A running world displacement wave (ADR-16462) grows every node's cascade box by the
+    /// field's bound: nodes within the pad of the cascade's edge join the list without a
+    /// reselection, and a pad back at 0 gives back the list and key of a cascade that never
+    /// saw a wave (the zero-wave path is unchanged).
+    #[test]
+    fn a_world_displacement_pad_grows_the_cascade_list_and_zero_restores_it() {
+        let map = map();
+        let config = CdlodConfig::default();
+        let root = 6;
+        let pyramid = MinMaxPyramid::build(&map, root).expect("pyramid");
+        let log = EditLog::default();
+        let with_pad = |world_pad: f32| ShadowInputs {
+            map: &map,
+            pyramid: &pyramid,
+            config: &config,
+            root_level: root,
+            heights_generation: 0,
+            edits: &log,
+            world_pad,
+        };
+        let vp = top_down(600.0);
+        let texel = 2.0 * 600.0 / 2048.0;
+        let mut still = CascadeShadow::default();
+        assert!(still.update(&with_pad(0.0), [0.0, 0.0], texel, &vp));
+        let mut waved = CascadeShadow::default();
+        assert!(waved.update(&with_pad(0.0), [0.0, 0.0], texel, &vp));
+        assert_eq!((&waved.list, waved.key), (&still.list, still.key));
+        // A wave starts: the same selection, re-boxed and re-culled.
+        assert!(
+            !waved.update(&with_pad(200.0), [0.0, 0.0], texel, &vp),
+            "a pad is not a reselection"
+        );
+        assert!(
+            waved.list.len() > still.list.len(),
+            "{} nodes with the pad, {} without",
+            waved.list.len(),
+            still.list.len()
+        );
+        for i in &still.list {
+            assert!(
+                waved.list.contains(i),
+                "node {i} left the list when the boxes grew"
+            );
+        }
+        // Every node the pad added lies within the pad of the cascade box, and outside it before.
+        for &i in waved.list.iter().filter(|i| !still.list.contains(i)) {
+            let (lo, hi) = still.bounds[i as usize];
+            assert!(
+                footprint(lo, hi, &vp).is_none(),
+                "node {i} was in the box already"
+            );
+            let grown = (
+                [lo[0] - 200.0, lo[1], lo[2] - 200.0],
+                [hi[0] + 200.0, hi[1], hi[2] + 200.0],
+            );
+            assert!(
+                footprint(grown.0, grown.1, &vp).is_some(),
+                "node {i} is farther than the pad"
+            );
+        }
+        assert_ne!(waved.key, still.key, "a grown list must redraw the cascade");
+        // The wave ends: the list and its key are the never-waved cascade's again.
+        assert!(!waved.update(&with_pad(0.0), [0.0, 0.0], texel, &vp));
+        assert_eq!((&waved.list, waved.key), (&still.list, still.key));
+        assert_eq!(waved.bounds, still.bounds);
     }
 }

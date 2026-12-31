@@ -13,15 +13,49 @@ counts against the subsystem the allocating thread is working for, and is freed 
 static ALLOC: regia_core::memory::TaggingAllocator = regia_core::memory::TaggingAllocator::system();
 ```
 
-It costs a 16-byte header (or the alignment, when that is larger) and a few atomic adds per allocation. Use it in
+It costs a 16-byte header (or the alignment, when that is larger) and a few relaxed loads and stores per
+allocation. Each thread counts into a ledger block of its own, which `snapshot()` sums, so threads that allocate at
+once do not share a cache line (ADR-16269). Use it in
 dev builds, tests and soaks, not in a shipped game. Without it the heap numbers are `null` and `heap.hint` says why.
 `regia_app::Diagnostics::allocated_bytes` is filled from the same ledger.
+
+### Live bytes are exact, peaks are within a bound
+
+Live bytes and allocation counts are exact when read. Peaks are approximate (ADR-16269). A thread's gains wait in
+its own block until they reach `memory::PEAK_PUBLISH_THRESHOLD` (64 KiB); only then do they reach the shared value
+that sets the peak. A reported peak is that shared high-water mark or the live bytes at the read, whichever is
+higher. So:
+
+- A reported peak can be low by at most `memory::peak_slack_bytes()`: 64 KiB times the thread blocks in use. Each
+  thread that has counted an allocation has its own block, up to 128 threads; later threads share 8 more. Blocks
+  stay in use after their thread ends. With 16 counting threads the slack is 1 MiB.
+- With no allocation in flight on another thread during the read, a reported peak is never above the true one.
+- One allocation of 64 KiB or more publishes at once, so the peak a large load sets is exact.
+- Two reads with no change between them can differ, within the bound.
+
+A test or check that asserts on a peak to the byte opens `memory::exact_peaks()` before the work it measures:
+
+```rust,wrap
+use regia_core::memory;
+
+let _exact = memory::exact_peaks(); // until `_exact` drops, every change publishes at once
+// ... the work whose peak is checked ...
+```
+
+The guard is process-wide and guards nest. While one is open, every allocation and free writes the shared counters,
+as the ledger did before ADR-16269, so threads that allocate at once contend on them. `memory::exact_peaks_on()`
+says whether one is open. Bytes a thread held unpublished when the guard opened stay the only slack until that
+thread next changes the same row; a subsystem or owner no thread has used yet has none.
 
 ### Counting on and off
 
 Counting has a switch (ADR-14509). A test binary with many threads that needs the ledger only in a few places can
-install the allocator with counting off. While counting is off, an allocation does no atomic read-modify-write, so
-threads that allocate in parallel do not contend on the ledger:
+install the allocator with counting off. While counting is off, an allocation does not touch the ledger at all.
+With counting on, each thread writes its own ledger block, so the cost per allocation is about the same at any thread
+count, outside `exact_peaks`. On the four benchmark threads of one 16-core test host (two cores, two hardware
+threads each; ADR-16309), 64-byte alloc+free pairs cost about 7.8 ns with counting on and 6.8 ns off on 1 thread,
+and 14.2 ns on and 10 ns off on 4 threads (1.15 and 1.42 times). Two hardware threads share one core there, so the
+extra work of counting weighs more at 4 threads. To count only part of a run:
 
 ```rust,wrap
 use regia_core::memory::{self, TaggingAllocator};
@@ -109,7 +143,7 @@ Every subsystem is listed in a fixed order: `unscoped`, `scene`, `assets`, `rend
 |---|---|
 | `heap.tracked` | Whether the tagging allocator is installed and counting. When it is `false`, every heap field is `null`. |
 | `heap.allocator_present` | Whether the tagging allocator is installed, counting or not. When it is `true` and `tracked` is `false`, counting is off (`regia_core::memory::enable_counting` turns it on). |
-| `heap.live_bytes`, `heap.peak_bytes` | Heap bytes held now, and the highest value seen. Allocator headers are not counted. |
+| `heap.live_bytes`, `heap.peak_bytes` | Heap bytes held now, and the highest value seen. Allocator headers are not counted. Live bytes are exact; peaks (here and in `subsystems` and `owners`) can be low by up to `regia_core::memory::peak_slack_bytes()` (above). |
 | `gpu` | The allocator report's totals; `null` before a render device exists. |
 | `gpu.device_allocated_bytes` | The GPU bytes the device holds in total: the allocator total where `available` is `true`; on Metal (macOS, iOS), where `available` is `false`, the driver's own `currentAllocatedSize`, driver-internal allocations included. On iOS it is the GPU part of `process.footprint_bytes`. `null` when neither exists. |
 | `process` | Resident set now and at its peak. Linux and Android use `VmRSS` and `VmHWM`. Windows uses the working set and peak working set. macOS uses the task's resident size and `ru_maxrss` (ADR-5860); iOS the same. `null` on other targets and when the OS query fails. `process.footprint_bytes` is Apple's physical footprint (what jetsam and Xcode's memory gauge count) and `process.available_bytes` is iOS's `os_proc_available_memory()`, the bytes left before the system ends the app (ADR-10755); both are `null` elsewhere (`available_bytes` also on macOS). |
@@ -208,3 +242,16 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 memory.mark
 ```
+
+## Low-memory events
+
+`memory.report` includes `low_memory_events`:
+
+| Field | Meaning |
+|---|---|
+| `count` | How many `LowMemory` lifecycle events this process has seen. `0` before the renderer installs the ledger, and before the first event. |
+| `last_unix_ms` | Unix time of the latest event, in milliseconds. `null` before the first. |
+
+The count still rises when `[render] low_memory_step_down` is off. That setting (default off)
+is what lowers the render tier after three events inside 60 seconds. See
+[Auto quality](auto-quality.md).

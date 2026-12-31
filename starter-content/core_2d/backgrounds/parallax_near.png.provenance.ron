@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "backgrounds/parallax_near.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 602,
+        params_hash: "b3:8b93767a989ef8796f6046d8513ed48145ae5a5706f7e65277471f588ff08faf",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:d8057b9c3663785e20ba8a37912a1e6fca7877dc0c1bb835a19b74a9cc4808e3",
+)

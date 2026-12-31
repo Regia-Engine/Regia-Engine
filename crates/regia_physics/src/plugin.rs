@@ -18,18 +18,24 @@
 //! self-colliding "default" layer.
 
 use regia_app::prelude::*;
-use regia_ecs::spawn_order::{TrackSpawnOrderError, try_track_spawn_order};
+use regia_ecs::spawn_order::{
+    SpawnOrder, SpawnOrderRemoval, TrackSpawnOrderError, try_track_spawn_order,
+    try_track_spawn_order_with_removal,
+};
 
 use crate::components::{
     ActiveEvents, BodyKind, CharacterBody, CharacterGround, Collider, ColliderShape, CollisionLayer,
     CombineRule, DebrisTag, ExternalForce, ExternalImpulse, Joint, JointKind, JointMotorConfig,
-    JointNoContacts, LockedAxes, Mass, NoInterpolation, RigidBody, ShapeAxis, Teleport, Velocity,
+    JointNoContacts, LockedAxes, Mass, NoInterpolation, PathControlPoint, PathMotorMode, PathRotationMode,
+    RigidBody, ShapeAxis, Teleport, Velocity,
 };
+use crate::components::{BodyHandle, ColliderHandle};
 use crate::events::{
     CollisionEnded, CollisionStarted, ContactForce, JointBroken, PhysicsEvent, TriggerEnter, TriggerExit,
 };
 use crate::joints::{check_joint_breaks, sync_joints};
 use crate::step::{
+    BodyRemovalRecord, ColliderRemovalRecord, body_handle_removed, collider_handle_removed,
     flush_physics_events, record_body_handle_removal, record_body_removal, record_collider_handle_removal,
     record_collider_removal, record_force_removal, record_joint_no_contacts_removal, record_joint_removal,
     step_physics, sync_added_bodies, sync_added_colliders, sync_body_properties, sync_collider_changes,
@@ -134,9 +140,29 @@ pub fn track_physics_spawn_order(world: &mut World) -> Result<(), PhysicsSpawnOr
             error,
         })
     }
-    one::<RigidBody>(world)?;
+    /// Tracking whose `on_remove` hook also records the removal for `sync_removed`. Tracking
+    /// started earlier without the callback is accepted: the plugin then records the removal
+    /// with a `Remove` observer instead.
+    fn with_removal<C: Component, R: SpawnOrderRemoval>(
+        world: &mut World,
+    ) -> Result<(), PhysicsSpawnOrderError> {
+        match try_track_spawn_order_with_removal::<C, R>(world) {
+            Err(TrackSpawnOrderError::HooksTaken)
+                if world
+                    .get_resource::<SpawnOrder<C>>()
+                    .is_some_and(SpawnOrder::is_tracking) =>
+            {
+                Ok(())
+            }
+            result => result.map_err(|error| PhysicsSpawnOrderError {
+                component: std::any::type_name::<C>(),
+                error,
+            }),
+        }
+    }
+    with_removal::<RigidBody, BodyRemovalRecord>(world)?;
     one::<BodyKind>(world)?;
-    one::<Collider>(world)?;
+    with_removal::<Collider, ColliderRemovalRecord>(world)?;
     one::<ColliderShape>(world)?;
     one::<Joint>(world)?;
     one::<crate::authored_collision::AuthoredCollision>(world)?;
@@ -145,8 +171,26 @@ pub fn track_physics_spawn_order(world: &mut World) -> Result<(), PhysicsSpawnOr
     one::<crate::fields::ForceField>(world)
 }
 
+/// Installs `hook` as the `on_remove` hook of `C`. False when that is no longer possible: an
+/// entity already holds `C` (hooks are fixed once the component is in an archetype) or the slot
+/// is taken.
+fn install_removal_hook<C: Component>(
+    world: &mut World,
+    hook: regia_ecs::ecs::lifecycle::ComponentHook,
+) -> bool {
+    let in_use = world
+        .component_id::<C>()
+        .is_some_and(|id| world.archetypes().iter().any(|archetype| archetype.contains(id)));
+    !in_use
+        && world
+            .register_component_hooks::<C>()
+            .try_on_remove(hook)
+            .is_some()
+}
+
 impl Plugin for PhysicsPlugin {
     fn build(&self, app: &mut App) {
+        crate::execution::register_step_executor();
         // `init_resource`: settings a project inserted before adding the plugin are kept.
         app.init_resource::<PhysicsSettings>()
             .init_resource::<Gravity>()
@@ -195,9 +239,18 @@ impl Plugin for PhysicsPlugin {
             .register_type::<crate::components::JointBreakTorque>()
             .register_type::<JointKind>()
             .register_type::<JointMotorConfig>()
+            .register_type::<PathControlPoint>()
+            .register_type::<Vec<PathControlPoint>>()
+            .register_type::<PathRotationMode>()
+            .register_type::<PathMotorMode>()
             .register_type::<CharacterBody>()
             .register_type::<CharacterGround>()
             .register_type::<DebrisTag>()
+            .register_type::<BodyHandle>()
+            .register_type::<ColliderHandle>()
+            .register_type::<crate::components::JointHandle>()
+            .register_type::<crate::layers::LayerGroups>()
+            .register_type::<crate::typed::PhysicsAabb>()
             .register_type::<crate::authored_collision::AuthoredCollision>()
             .register_type::<crate::mesh_collider::MeshCollider>();
 
@@ -222,11 +275,30 @@ impl Plugin for PhysicsPlugin {
         crate::stream_hooks::register_gate(app.world_mut());
         app.add_observer(crate::stream_hooks::record_frozen)
             .add_observer(crate::stream_hooks::record_woken);
-        app.add_observer(record_body_handle_removal)
-            .add_observer(record_collider_handle_removal)
-            .add_observer(record_body_removal)
-            .add_observer(record_collider_removal)
-            .add_observer(record_joint_removal)
+        // Bodies and colliders, which mass despawns remove by the thousand, are recorded by
+        // `on_remove` hooks (one call each) rather than observers (one system run each); an
+        // observer stands in where the hook slot was taken before the plugin was added.
+        if !app
+            .world()
+            .get_resource::<SpawnOrder<RigidBody>>()
+            .is_some_and(SpawnOrder::has_removal::<BodyRemovalRecord>)
+        {
+            app.add_observer(record_body_removal);
+        }
+        if !app
+            .world()
+            .get_resource::<SpawnOrder<Collider>>()
+            .is_some_and(SpawnOrder::has_removal::<ColliderRemovalRecord>)
+        {
+            app.add_observer(record_collider_removal);
+        }
+        if !install_removal_hook::<BodyHandle>(app.world_mut(), body_handle_removed) {
+            app.add_observer(record_body_handle_removal);
+        }
+        if !install_removal_hook::<ColliderHandle>(app.world_mut(), collider_handle_removed) {
+            app.add_observer(record_collider_handle_removal);
+        }
+        app.add_observer(record_joint_removal)
             .add_observer(record_joint_no_contacts_removal)
             .add_observer(record_force_removal);
         // The capture hook (spec 15 "Capture hook"): its handle, and the two systems that bracket
@@ -290,11 +362,16 @@ impl Plugin for PhysicsPlugin {
         app.add_systems(
             FixedUpdate,
             (
-                crate::stream_hooks::mark_stream_guarded.before(StreamSet::Guard),
-                crate::stream_hooks::apply_stream_teleports.before(StreamSet::Guard),
+                crate::stream_hooks::mark_stream_guarded
+                    .before(StreamSet::Guard)
+                    .in_set(regia_app::FixedAnchor::MarkStream),
+                crate::stream_hooks::apply_stream_teleports
+                    .before(StreamSet::Guard)
+                    .in_set(regia_app::FixedAnchor::StreamTeleports),
                 crate::stream_hooks::shift_physics_origin
                     .after(StreamSet::Rebase)
-                    .before(StreamSet::Plan),
+                    .before(StreamSet::Plan)
+                    .in_set(regia_app::FixedAnchor::ShiftPhysics),
             ),
         );
 
@@ -318,45 +395,74 @@ impl Plugin for PhysicsPlugin {
 
         // Authored collision proxies (ADR-2341): opt-in per entity, outside the fixed chain so the
         // fixed-step schedule (and its determinism traces) is unchanged.
-        app.add_systems(PreUpdate, crate::authored_collision::attach_authored_colliders);
+        app.add_systems(
+            PreUpdate,
+            crate::authored_collision::attach_authored_colliders.in_set(regia_app::PreAnchor::AttachAuthored),
+        );
         // Triangle-mesh colliders from mesh assets (ADR-10569): opt-in per entity, same place.
-        app.add_systems(PreUpdate, crate::mesh_collider::attach_mesh_colliders);
+        app.add_systems(
+            PreUpdate,
+            crate::mesh_collider::attach_mesh_colliders.in_set(regia_app::PreAnchor::AttachMesh),
+        );
         // spec 15 § 1: a body under a non-physics parent fights the world-pose writeback;
         // count it for the editor warning and the agent counter. Play worlds only: the
         // edit world has no PhysicsPlugin.
-        app.add_systems(PostUpdate, crate::parent_warning::warn_parented_bodies);
-        // The frame's fixed steps have all run by `Last`: close the event count there so
-        // `physics.stats` reports whole frames.
-        app.add_systems(Last, crate::events::close_physics_event_frame);
-        // Named physics materials (ADR-2424): only colliders carrying a `PhysicsMaterialRef` are touched.
-        app.add_systems(PreUpdate, crate::material::apply_physics_materials);
-        // Step policy (ADR-14717): `PreUpdate` runs before the app schedules the frame's fixed steps.
-        app.add_systems(PreUpdate, crate::world::apply_step_policy);
-
-        // Debug draw lines (ADR-2424): outside the fixed chain, read-only on the rapier world, and the
-        // system does not run while the draw is off.
         app.add_systems(
             PostUpdate,
-            crate::debug_draw::collect_physics_debug.run_if(crate::debug_draw::physics_debug_on),
+            crate::parent_warning::warn_parented_bodies.in_set(regia_app::PostAnchor::WarnParented),
+        );
+        // The frame's fixed steps have all run by `Last`: close the event count there so
+        // `physics.stats` reports whole frames.
+        app.add_systems(
+            Last,
+            crate::events::close_physics_event_frame.in_set(regia_app::LastAnchor::ClosePhysicsEvents),
+        );
+        // Named physics materials (ADR-2424): only colliders carrying a `PhysicsMaterialRef` are touched.
+        app.add_systems(
+            PreUpdate,
+            crate::material::apply_physics_materials.in_set(regia_app::PreAnchor::ApplyMaterials),
+        );
+        // Step policy (ADR-14717): `PreUpdate` runs before the app schedules the frame's fixed steps.
+        app.add_systems(
+            PreUpdate,
+            crate::world::apply_step_policy.in_set(regia_app::PreAnchor::ApplyStepPolicy),
         );
 
-        // Force fields (ADR-3348): after the velocity sync, before the step; the condition keeps the
-        // system out of scenes without a `ForceField`, so their schedule work is unchanged.
+        // Debug draw lines (ADR-2424): outside the fixed chain, read-only on the rapier world. The
+        // system returns before writing while the draw is off, so this schedule has no run condition.
+        app.add_systems(
+            PostUpdate,
+            crate::debug_draw::collect_physics_debug.in_set(regia_app::PostAnchor::CollectDebug),
+        );
+
+        // Force fields (ADR-3348): after the velocity sync, before the step. With no `ForceField`
+        // the system returns before writing a force, so this schedule has no run condition.
         app.init_resource::<crate::fields::FieldScratch>()
             .add_observer(crate::fields::clear_pad_occupancy)
             .register_type::<crate::fields::ForceField>()
             .register_type::<crate::fields::FieldKind>()
             .register_type::<crate::fields::FieldVolume>()
             .register_type::<crate::fields::FieldMode>()
-            .register_type::<crate::fields::Falloff>()
-            .add_systems(
-                FixedUpdate,
-                crate::fields::apply_force_fields
-                    .run_if(crate::fields::any_force_field)
-                    .after(sync_velocity_and_forces)
-                    .before(step_physics)
-                    .in_set(PhysicsStep),
-            );
+            .register_type::<crate::fields::Falloff>();
+        // `sync_capture` sits between this system and `step_physics` and both write `PhysicsWorld`.
+        // The capture system is compiled in only with that feature.
+        #[cfg(feature = "capture")]
+        app.add_systems(
+            FixedUpdate,
+            crate::fields::apply_force_fields
+                .after(sync_velocity_and_forces)
+                .before(crate::capture::sync_capture)
+                .before(step_physics)
+                .in_set(PhysicsStep),
+        );
+        #[cfg(not(feature = "capture"))]
+        app.add_systems(
+            FixedUpdate,
+            crate::fields::apply_force_fields
+                .after(sync_velocity_and_forces)
+                .before(step_physics)
+                .in_set(PhysicsStep),
+        );
 
         // Interpolation of dynamic bodies (spec 15 § 1) in the PhysicsSync set.
         app.add_systems(
@@ -386,6 +492,37 @@ mod tests {
         assert!(world.contains_resource::<PhysicsWorld>());
         assert!(world.contains_resource::<BodyBudget>());
         assert!(world.contains_resource::<crate::layers::PhysicsLayers>());
+    }
+
+    /// `apply_force_fields` and `collect_physics_debug` guard themselves. A run condition on
+    /// either would force that whole schedule onto one thread.
+    #[test]
+    fn force_and_debug_systems_have_no_run_condition() {
+        use regia_ecs::ecs::schedule::Schedules;
+        let mut app = App::new();
+        app.add_plugins(PhysicsPlugin);
+        let schedules = app.world().resource::<Schedules>();
+        let mut found = 0;
+        // `FixedUpdate` and `PostUpdate` are different types, so each lookup is its own call.
+        // `ShortName` does not compare with `&str`; `Display` is the collapsed system name.
+        let count = |schedule: &Schedule, wanted: &str| -> usize {
+            let mut n = 0;
+            for (_, system, conditions) in schedule.graph().systems.iter() {
+                let name = system.name().shortname().to_string();
+                if name == wanted {
+                    assert!(conditions.is_empty(), "{name} still has a run condition");
+                    n += 1;
+                }
+            }
+            n
+        };
+        if let Some(schedule) = schedules.get(FixedUpdate) {
+            found += count(schedule, "apply_force_fields");
+        }
+        if let Some(schedule) = schedules.get(PostUpdate) {
+            found += count(schedule, "collect_physics_debug");
+        }
+        assert_eq!(found, 2);
     }
 
     #[test]
@@ -446,6 +583,98 @@ mod tests {
         assert_eq!(order.get(crate_body), Some(1));
         app.update();
         assert!(app.world().contains_resource::<PhysicsWorld>());
+    }
+
+    /// Spawns `n` entities holding a body, a collider and both handles, as `sync_added_*` leaves
+    /// them.
+    fn spawn_synced(app: &mut App, n: u32) -> Vec<Entity> {
+        (0..n)
+            .map(|i| {
+                app.world_mut()
+                    .spawn((
+                        RigidBody::default(),
+                        Collider::default(),
+                        BodyHandle::from_raw(i),
+                        ColliderHandle::from_raw(i),
+                    ))
+                    .id()
+            })
+            .collect()
+    }
+
+    /// The entities each removal record holds, in order.
+    fn recorded(app: &App) -> [Vec<Entity>; 4] {
+        let pending = &app.world().resource::<PhysicsWorld>().pending_removals;
+        [
+            pending.body_handles.iter().map(|(e, _)| *e).collect(),
+            pending.collider_handles.iter().map(|(e, _)| *e).collect(),
+            pending.bodies.clone(),
+            pending.colliders.clone(),
+        ]
+    }
+
+    /// The plugin records body and collider removals with hooks: tracking carries the removal
+    /// callbacks, and each removal is recorded once, in removal order, with the handle it held.
+    #[test]
+    fn removals_are_recorded_once_by_hooks_in_removal_order() {
+        use regia_ecs::spawn_order::SpawnOrder;
+        let mut app = App::new();
+        app.add_plugins(PhysicsPlugin);
+        assert!(
+            app.world()
+                .resource::<SpawnOrder<RigidBody>>()
+                .has_removal::<BodyRemovalRecord>()
+        );
+        assert!(
+            app.world()
+                .resource::<SpawnOrder<Collider>>()
+                .has_removal::<ColliderRemovalRecord>()
+        );
+        let e = spawn_synced(&mut app, 4);
+        app.world_mut().despawn(e[2]);
+        app.world_mut().despawn(e[0]);
+        app.world_mut()
+            .entity_mut(e[3])
+            .remove::<(RigidBody, ColliderHandle)>();
+        app.world_mut().despawn(e[1]);
+        let [body_handles, collider_handles, bodies, colliders] = recorded(&app);
+        assert_eq!(body_handles, vec![e[2], e[0], e[1]]);
+        assert_eq!(collider_handles, vec![e[2], e[0], e[3], e[1]]);
+        assert_eq!(bodies, vec![e[2], e[0], e[3], e[1]]);
+        assert_eq!(colliders, vec![e[2], e[0], e[1]]);
+        let pending = &app.world().resource::<PhysicsWorld>().pending_removals;
+        assert_eq!(pending.body_handles[0].1, BodyHandle::from_raw(2).to_handle());
+        assert_eq!(
+            pending.collider_handles[2].1,
+            ColliderHandle::from_raw(3).to_handle()
+        );
+    }
+
+    /// Where tracking started without the removal callbacks and another owner holds the handle
+    /// hook slots, the observers stand in: still one record per removal, in the same order.
+    #[test]
+    fn taken_hook_slots_fall_back_to_observers() {
+        let mut app = App::new();
+        try_track_spawn_order::<RigidBody>(app.world_mut()).expect("a fresh world tracks");
+        try_track_spawn_order::<Collider>(app.world_mut()).expect("a fresh world tracks");
+        app.world_mut()
+            .register_component_hooks::<BodyHandle>()
+            .on_remove(|_world, _context| {});
+        app.world_mut()
+            .register_component_hooks::<ColliderHandle>()
+            .on_remove(|_world, _context| {});
+        app.add_plugins(PhysicsPlugin);
+        let e = spawn_synced(&mut app, 3);
+        app.world_mut().despawn(e[1]);
+        app.world_mut()
+            .entity_mut(e[2])
+            .remove::<(RigidBody, ColliderHandle)>();
+        app.world_mut().despawn(e[0]);
+        let [body_handles, collider_handles, bodies, colliders] = recorded(&app);
+        assert_eq!(body_handles, vec![e[1], e[0]]);
+        assert_eq!(collider_handles, vec![e[1], e[2], e[0]]);
+        assert_eq!(bodies, vec![e[1], e[2], e[0]]);
+        assert_eq!(colliders, vec![e[1], e[0]]);
     }
 
     /// The helper reports which component failed instead of panicking; the plugin panics.

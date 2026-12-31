@@ -113,10 +113,8 @@ pub(crate) fn cargo_args(env: &BuildEnv) -> Vec<String> {
         .collect()
 }
 
-/// `target.<triple>.rustflags=["a", "b"]` as cargo's `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` pair
-/// (space-separated flags). A flag with whitespace (a path with a space) has no faithful
-/// space-separated form and is refused with `build_env_config_not_env`.
-fn remap_as_env(remap: &str) -> Result<(String, String)> {
+/// The triple and the flags of a `target.<triple>.rustflags=["a", "b"]` `--config` value.
+pub(super) fn remap_flags(remap: &str) -> Result<(&str, Vec<String>)> {
     let (key, list) = remap
         .split_once('=')
         .context("build_env_config_not_env: remap value without `=`")?;
@@ -124,7 +122,7 @@ fn remap_as_env(remap: &str) -> Result<(String, String)> {
         .strip_prefix("target.")
         .and_then(|rest| rest.strip_suffix(".rustflags"))
         .context("build_env_config_not_env: remap key is not target.<triple>.rustflags")?;
-    let flags: Vec<String> = toml::from_str::<toml::Table>(&format!("v = {list}"))
+    let flags = toml::from_str::<toml::Table>(&format!("v = {list}"))
         .ok()
         .and_then(|table| table.get("v").and_then(toml::Value::as_array).cloned())
         .context("build_env_config_not_env: remap flags are not a TOML string array")?
@@ -132,6 +130,14 @@ fn remap_as_env(remap: &str) -> Result<(String, String)> {
         .map(|flag| flag.as_str().map(str::to_string))
         .collect::<Option<_>>()
         .context("build_env_config_not_env: remap flags are not strings")?;
+    Ok((triple, flags))
+}
+
+/// `target.<triple>.rustflags=["a", "b"]` as cargo's `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` pair
+/// (space-separated flags). A flag with whitespace (a path with a space) has no faithful
+/// space-separated form and is refused with `build_env_config_not_env`.
+fn remap_as_env(remap: &str) -> Result<(String, String)> {
+    let (triple, flags) = remap_flags(remap)?;
     if let Some(flag) = flags.iter().find(|flag| flag.chars().any(char::is_whitespace)) {
         bail!(
             "build_env_config_not_env: `{flag}` has whitespace, which CARGO_TARGET_*_RUSTFLAGS cannot \
@@ -371,8 +377,9 @@ mod tests {
             eprintln!("skipped: this tree has no samples/sim_bridge (a source export)");
             return Ok(());
         }
+        let workspace = cargo_workspace_root(&sample)?;
         for triple in TRIPLES {
-            let printed = resolve_in(&sample, &root, "shipping", Some(triple))?;
+            let printed = resolve_in(&sample, &workspace, "shipping", Some(triple))?;
             let call = cargo_build_call(&sample, "sim_bridge", &shipping(), Some(triple))?;
             assert_eq!(call.env, printed.env, "{triple}");
             let names: Vec<&str> = printed.env.iter().map(|(name, _)| *name).collect();
@@ -392,7 +399,7 @@ mod tests {
             );
         }
         let mac = render(
-            &resolve_in(&sample, &root, "shipping", Some("aarch64-apple-darwin"))?,
+            &resolve_in(&sample, &workspace, "shipping", Some("aarch64-apple-darwin"))?,
             EnvFormat::Kv,
             false,
         )?;

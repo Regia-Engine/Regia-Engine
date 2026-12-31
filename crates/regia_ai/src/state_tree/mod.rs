@@ -16,6 +16,7 @@
 //! See `book/agents/state-tree.md` and `docs/formats/statetree-ron.md`.
 
 mod def;
+pub(crate) use def::MAX_INCLUDES;
 mod reload;
 mod runtime;
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub use runtime::{
 };
 
 use regia_app::prelude::*;
+use regia_ecs::ecs::entity_disabling::Disabled;
 use regia_scene::layers::LayerParked;
 
 use crate::task::BtContext;
@@ -133,7 +135,7 @@ impl StateTreeStatus {
 pub(crate) fn run_state_trees(
     world: &mut World,
     query: &mut QueryState<Entity, (With<StateTree>, Without<LayerParked>)>,
-    parked: &mut QueryState<(Entity, &mut StateTreeInbox), With<LayerParked>>,
+    parked: &mut QueryState<(Entity, &mut StateTreeInbox), Undrained>,
     mut entities: Local<Vec<Entity>>,
 ) {
     tick_state_trees_with(world, query, &mut entities);
@@ -145,16 +147,16 @@ pub(crate) fn run_state_trees(
 pub(crate) fn tick_state_trees(world: &mut World) {
     let mut query = world.query_filtered::<Entity, (With<StateTree>, Without<LayerParked>)>();
     tick_state_trees_with(world, &mut query, &mut Vec::new());
-    let mut parked = world.query_filtered::<(Entity, &mut StateTreeInbox), With<LayerParked>>();
+    let mut parked = world.query_filtered::<(Entity, &mut StateTreeInbox), Undrained>();
     cap_parked_inboxes(world, &mut parked);
 }
 
-/// Caps the inboxes of agents a layer has parked: the tick system skips them, so nothing else
-/// drains their events (see [`cap_waiting_inbox`]).
-fn cap_parked_inboxes(
-    world: &mut World,
-    parked: &mut QueryState<(Entity, &mut StateTreeInbox), With<LayerParked>>,
-) {
+/// Agents whose inbox the tick does not drain.
+type Undrained = Or<(With<LayerParked>, Without<StateTree>, With<Disabled>)>;
+
+/// Caps the inboxes of agents a layer has parked, of disabled ones and of ones without a tree: the
+/// tick system skips them, so nothing else drains their events (see [`cap_waiting_inbox`]).
+fn cap_parked_inboxes(world: &mut World, parked: &mut QueryState<(Entity, &mut StateTreeInbox), Undrained>) {
     for (entity, mut inbox) in parked.iter_mut(world) {
         // Read through `Deref` first, so an inbox under the cap is not marked changed.
         if inbox.events.len() > MAX_PENDING_EVENTS {
@@ -163,7 +165,7 @@ fn cap_parked_inboxes(
     }
 }
 
-/// An inbox nothing is draining (its tree is paused, or its agent parked) keeps the newest
+/// An inbox nothing is draining (see [`Undrained`], or its tree is paused) keeps the newest
 /// [`MAX_PENDING_EVENTS`] names: the oldest past that are dropped and counted in
 /// `StateTreeInbox::dropped`, and the inbox's first drop logs a warning. So a host that sends an
 /// event every step during a long pause neither grows the inbox without bound nor floods the
@@ -179,7 +181,7 @@ fn cap_waiting_inbox(entity: Entity, inbox: &mut StateTreeInbox) {
             target: "regia_ai",
             ?entity,
             cap = MAX_PENDING_EVENTS,
-            "state tree inbox waiting while paused or parked is full; dropping its oldest events \
+            "state tree inbox with no running tree is full; dropping its oldest events \
              (counted in StateTreeInbox.dropped, warned once per inbox)"
         );
     }

@@ -550,6 +550,19 @@ impl PortMapRaceError {
     }
 }
 
+/// Whether deleting the late grant `late` leaves the mapping `won` in place when one router made
+/// both from one table.
+fn delete_spares_the_winner(late: &PortMapping, won: &PortMapping) -> bool {
+    match late.protocol {
+        // The delete carries the nonce of its own mapping (RFC 6887 § 11.1).
+        MapProtocol::Pcp => true,
+        // The delete names the internal port, which every racer shares (RFC 6886 § 3.4).
+        MapProtocol::NatPmp => false,
+        // The delete names the external port.
+        MapProtocol::Upnp | MapProtocol::Fake => late.external.port() != won.external.port(),
+    }
+}
+
 /// What a racer reports back.
 enum RaceOutcome {
     Won(PortMapping, BoxedPortMapper),
@@ -558,8 +571,9 @@ enum RaceOutcome {
 
 /// Races `mappers` for a mapping of `internal_port` (spec 120 § 10.7, the partner game hosting flow): each
 /// asks its gateway at once on its own thread, the first grant wins and becomes the lease, and a
-/// racer that is granted a mapping after another won deletes it again, so a router that speaks two
-/// protocols is not left with a stray mapping. Blocks until a racer wins or every racer failed
+/// racer that is granted a mapping after another won deletes it again where that cannot close the
+/// winner's port (ADR-17590): a router that speaks two protocols often keeps one table for both, so
+/// the late grant can be the winner's own rule. A grant left alone lapses with its lifetime. Blocks until a racer wins or every racer failed
 /// (at most the slowest mapper's timeout).
 ///
 /// # Errors
@@ -571,10 +585,9 @@ pub fn race_port_mappers(
     lifetime_secs: u32,
     now_ms: u64,
 ) -> Result<PortMapLease, PortMapRaceError> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
 
-    let won = Arc::new(AtomicBool::new(false));
+    let won = Arc::new(OnceLock::<PortMapping>::new());
     let (tx, rx) = std::sync::mpsc::channel::<RaceOutcome>();
     let mut failures = Vec::new();
     for mut mapper in mappers {
@@ -586,14 +599,13 @@ pub fn race_port_mappers(
             .spawn(move || {
                 let outcome = match mapper.map(internal_port, lifetime_secs) {
                     Ok(mapping) => {
-                        if won
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
+                        if won.set(mapping).is_ok() {
                             RaceOutcome::Won(mapping, mapper)
                         } else {
                             // A slower grant: give it back so only the winner's mapping exists.
-                            if let Err(e) = mapper.release(&mapping) {
+                            if !won.get().is_some_and(|w| delete_spares_the_winner(&mapping, w)) {
+                                tracing::debug!(mapper = name, "port map: a losing mapping was left to lapse");
+                            } else if let Err(e) = mapper.release(&mapping) {
                                 tracing::debug!(error = %e, mapper = name, "port map: a losing mapping was not deleted");
                             }
                             return;
@@ -794,7 +806,7 @@ impl Drop for PortMapLease {
 /// The default IPv4 gateway, read from the operating system's routing table (ADR-8893):
 /// `/proc/net/route` and then a netlink route dump on Linux and Android (all routing tables, so
 /// Android's per-network tables count; no root), IP Helper's `GetIpForwardTable` on Windows and
-/// the `PF_ROUTE` sysctl on macOS. [`PortMapError::Unsupported`] when there is no IPv4 default
+/// the `PF_ROUTE` sysctl on macOS, iOS and FreeBSD. [`PortMapError::Unsupported`] when there is no IPv4 default
 /// route, when the platform denies the table (some Android builds), or on a platform without a
 /// reader; the hosting flow then reports `port_map_unavailable`. Pass the gateway explicitly there.
 pub fn default_gateway_v4() -> Result<Ipv4Addr, PortMapError> {

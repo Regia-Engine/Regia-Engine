@@ -90,6 +90,7 @@ Max in portrait) and size or windowed-mode requests are refused as on Android.
 
 ## Limits
 
-- No Bonjour advertisement yet: read the address from the console output.
+- The Bonjour advertisement ([`_regia-agent._tcp`](kib-ios-lifecycle-platform.md#bonjour)) names the app and its
+  port, never the token. It is a hint for finding the address; the console line stays the first source.
 - The app is unreachable while iOS has it in the background (suspended); reconnect after it comes back.
 - Signing uses a free personal team: profiles expire after 7 days and at most three of your apps fit on one device.

@@ -27,7 +27,21 @@ For up, down, left and right, from the focused node:
 4. **Remembered child.** A move that enters a group created with `remember` lands on the child that had focus last,
    not on the nearest one.
 
-Without any group the result is the same as before ADR-516: geometry over the whole scope, no wrap at the edges.
+Lists, menus and tab strips are groups without any setup. Their edge rules come from the container's kind when the
+graph is built; no component is added:
+
+| `source` | Container | Up / down | Left / right |
+|---|---|---|---|
+| `list` | `ListView` (also under a tree), an open dropdown's options | `stop` | `escape` |
+| `menu` | An open menu (`MenuPopup`) | `stop` | `escape` |
+| `menu_bar` | `MenuBar` | `escape` | `stop` |
+| `tab_strip` | `TabBar` | `escape` | `wrap` |
+| `explicit` | Any node with a `FocusGroup` | as set | as set |
+
+Every other container forms no group, so a move at its edge leaves it. A default group has `tab: pass` and no memory.
+A `FocusGroup` on the container replaces the whole default: `FocusGroup::new()` on a list lets the arrows leave at both
+ends. A `FocusGroup` further out applies once the inner rule is `escape`. An open menu or dialog is an input layer, so
+no rule moves focus out of it.
 
 Next and prev (Tab, Shift-Tab, the right and left shoulder) walk the Tab order: nodes with a positive `TabIndex` first,
 ascending, then the rest in reading order. A negative `TabIndex` takes the node out of Tab order; arrows still reach
@@ -58,14 +72,17 @@ it. The order wraps at its ends. Inside a group with `tab: cycle`, Tab cycles th
 
 ## Methods
 
-- `ui.nav_graph {}`. Returns `{ scope, focused, input_mode, nodes, groups, count, truncated }`. Each node:
+- `ui.nav_graph {}`. Returns `{ scope, focused, focused_edges, input_mode, nodes, groups, count, truncated }`.
+  `focused_edges` is `{ up, down, left, right }`, each `{ rule, group, source }`: the edge rule that applies to the
+  focused node in that direction, the group it belongs to and where it comes from (`group` and `source` are `null` when
+  every enclosing group lets the move out). It is `null` when no node of the graph has focus. Each node:
   `{ entity, rect: {x, y, w, h}, tab_index, groups, links: {up, down, left, right}, moves, name, declared }`;
   `name` is the node's name (or `null`); `declared` is `{ up, down, left, right, resolved }` with the neighbor names
   its `.ui.ron` `nav` field declared (ADR-7827; `resolved: false` while a name matches no node of its document), or
   `null`. The resolved targets are in `links`, so a declared name that matched shows there as an entity; `moves` holds
   `up`, `down`, `left`, `right`, `next` and `prev`, each `{ target, reason }`, computed exactly as a press would go now
-  (remembered children included). Each group: `{ entity, edges: {up, down, left, right}, tab, remember, remembered,
-  members }`. At most 512 nodes; `truncated` says when there are more. Read-only.
+  (remembered children included). Each group: `{ entity, source, edges: {up, down, left, right}, tab, remember,
+  remembered, members }`. At most 512 nodes; `truncated` says when there are more. Read-only.
 - `ui.nav_move { direction }`. `direction` is `up`, `down`, `left`, `right`, `next` or `prev`. Applies one press at
   once through the same graph and switches the input mode to `navigation`, so the focus ring shows. Returns
   `{ direction, from, to, moved, reason, focused, input_mode }`. Mutating; permission `edit_scene`.

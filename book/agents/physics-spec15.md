@@ -27,7 +27,9 @@ parameters to read the state.
 
 - `contacts`: each touching contact point with a short line along its normal. `joints`: the body-to-anchor arm
   of both bodies and the gap line between the two anchors (a long gap line is a stretched joint). `com`: a cross at
-  the center of mass of every dynamic body. The default is all three.
+  the center of mass of every dynamic body. `aero`: the outer shape that carries air loads ([aircraft](aircraft.md)):
+  a cross and a force line on each patch, the outline of each thin section, the lift at the center of lift and the
+  center of mass. The default is all four.
 - Turning it on also enables the `physics` gizmo group, so the lines are visible; that group draws collider
   outlines too. Turning it off leaves the group as it is (use `debug.set_gizmos` for that).
 - It costs nothing while off: the collection system does not run, and `collections` stays where it was. After

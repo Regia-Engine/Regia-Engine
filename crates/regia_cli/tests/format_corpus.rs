@@ -2,7 +2,7 @@
 //! `.session.ron` and the engine release manifest against the old-bytes corpus (ADR-2743): `session` and
 //! `engine-release` in `crates/regia_agent/tests/fixtures/format-corpus/`. `regia_cli` sits above the registry's
 //! crate (`COVERED_ELSEWHERE`), so the four checks run here. The browser game package manifest
-//! (`web-package`, ADR-11454) is checked here too.
+//! (`web-package`, ADR-11454) and the web page scene index (`web-scene`, ADR-17446) are checked here too.
 
 #[path = "../../regia_agent/tests/format_corpus_support/mod.rs"]
 mod format_corpus_support;
@@ -101,6 +101,11 @@ fn every_cli_fixture_loads_round_trips_and_refuses_the_future() {
         &web_package,
     ));
     problems.extend(format_corpus_support::check_format(
+        regia_asset::web::WEB_SCENE_FORMAT,
+        regia_asset::web::WEB_SCENE_FORMAT_VERSION,
+        &web_scene,
+    ));
+    problems.extend(format_corpus_support::check_format(
         "release-chunks",
         regia_release_chunks::FORMAT_VERSION,
         &release_chunks,
@@ -142,4 +147,11 @@ fn web_package(bytes: &[u8]) -> Result<Vec<u8>, String> {
     regia_cli::web_package::manifest_json(&manifest)
         .map(String::into_bytes)
         .map_err(|e| e.to_string())
+}
+
+/// The loader's canonical form of a `regia-web-scene.json`: parse and validate, then re-serialize.
+fn web_scene(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let scene = regia_asset::web::WebPageScene::parse(text).map_err(|e| e.to_string())?;
+    scene.to_json().map(String::into_bytes).map_err(|e| e.to_string())
 }

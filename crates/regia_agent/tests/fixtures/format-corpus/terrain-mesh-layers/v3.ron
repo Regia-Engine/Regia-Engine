@@ -1,0 +1,36 @@
+(
+    version: 3,
+    chunk_m: 64.0,
+    geom: (max_floors: 5, wall_pad_m: 6.5),
+    ground: Full,
+    ground_tile_cells: 16,
+    sections: (section_chord_m: 4.0, plug_length_m: 6.0),
+    layers: [
+        (
+            id: "tubes",
+            source: Passages(path: "demo.passages.ron"),
+            fills: ["north_mouth"],
+            cast_shadows: true,
+            material: "materials/rock.mat.ron",
+        ),
+        (
+            id: "north_wall",
+            source: Gltf(path: "shells/north_wall.glb"),
+            render_only: true,
+            cover: Some((path: "shells/north_wall.cover", size: (8, 8), origin_m: (0.0, 0.0), cell_m: 4.0, hide: 0.5)),
+        ),
+    ],
+    voxel_volumes: [
+        (
+            id: "quarry",
+            min_mm: (-40000, -20000, -40000),
+            max_mm: (40000, 12000, 40000),
+            voxel_mm: 500,
+            strata: [(1500, 1), (1, 3)],
+            layer_material: 2,
+            ops: Some("quarry.oplog"),
+            hole: Some("quarry_hole"),
+        ),
+    ],
+    voxel_seam_mm: 25,
+)

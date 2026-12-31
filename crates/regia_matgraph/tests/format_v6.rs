@@ -43,11 +43,11 @@ const V4_FUNCTION: &str = r#"(
 
 #[test]
 fn the_versions_are_six_and_five() {
-    assert_eq!(MATGRAPH_FORMAT_VERSION, 7);
+    assert_eq!(MATGRAPH_FORMAT_VERSION, 8);
     assert_eq!(MATFUNC_FORMAT_VERSION, 6);
     assert_eq!(
         regia_matgraph::matgraph_migration_sources(),
-        vec![1, 2, 3, 4, 5, 6]
+        vec![1, 2, 3, 4, 5, 6, 7]
     );
     assert_eq!(regia_matgraph::matfunc_migration_sources(), vec![1, 2, 3, 4, 5]);
 }

@@ -345,7 +345,7 @@ pub fn step_destruction(
                 .id();
             for chunk in 0..inst.asset().chunks.len() as u32 {
                 if let Some(h) = d.physics.intact_collider(id, chunk) {
-                    physics.register_collider(h, root);
+                    physics.register_collider(h.to_handle(), root);
                 }
             }
             d.roots.insert(id, root);
@@ -375,7 +375,7 @@ pub fn step_destruction(
                     },
                 ))
                 .id();
-            physics.register_collider(collider, e);
+            physics.register_collider(collider.to_handle(), e);
             d.chunk_entities.insert((id, chunk), e);
         }
         // A split section's chunks keep their entities and get new colliders.
@@ -385,7 +385,7 @@ pub fn step_destruction(
                     d.chunk_entities.get(&(split.destructible, chunk)),
                     d.physics.debris_collider(split.destructible, chunk),
                 ) {
-                    physics.register_collider(collider, *e);
+                    physics.register_collider(collider.to_handle(), *e);
                 }
             }
         }
@@ -455,7 +455,7 @@ pub fn write_back_destruction(
         let Some(e) = destruction.chunk_entity(a.destructible, a.chunk) else {
             continue;
         };
-        let (Ok(mut t), Some(rb)) = (chunks.get_mut(e), physics.bodies.get(a.body)) else {
+        let (Ok(mut t), Some(rb)) = (chunks.get_mut(e), physics.bodies.get(a.body.to_handle())) else {
             continue;
         };
         let (translation, rotation) = crate::convert::from_rapier_pose(rb.position());

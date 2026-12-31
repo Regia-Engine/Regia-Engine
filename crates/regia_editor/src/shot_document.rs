@@ -49,7 +49,7 @@ use regia_ecs::prelude::*;
 use regia_framework::sequencer::SequencePlayer;
 use regia_framework::shots::{SHOT_SEQUENCE_FORMAT_VERSION, ShotPlayer, ShotSequence};
 
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 use crate::shot_panel::PanelError;
 
 /// The autosave provider kind.
@@ -424,10 +424,30 @@ fn dirty_key(world: &World) -> Option<DocKey> {
     if !is_dirty(world) {
         return None;
     }
+    file_key(world)
+}
+
+/// The document's key, while it has a file.
+fn file_key(world: &World) -> Option<DocKey> {
     let path = self::path(world)?;
     let file = crate::seq_curve_panel::project_root(world)
         .map_or_else(|| Path::new(&path).to_path_buf(), |root| root.join(&path));
     Some(DocKey::new(KIND, Some(&file)))
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    loaded(world)
+        .and_then(|_| file_key(world))
+        .map(|key| OpenDoc { key, session: None })
+        .into_iter()
+        .collect()
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {

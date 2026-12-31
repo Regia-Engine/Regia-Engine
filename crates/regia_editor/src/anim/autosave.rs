@@ -7,8 +7,8 @@ use regia_ecs::prelude::*;
 
 use super::AnimEditor;
 use super::model::GraphModel;
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
-use crate::graph_kit::tabs;
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
+use crate::graph_kit::tabs::{self, Document};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "anim_graph";
@@ -22,12 +22,38 @@ pub(crate) const PROVIDER: DocProvider = DocProvider {
 };
 
 fn unsaved(world: &World) -> impl Iterator<Item = &AnimEditor> {
-    tabs::documents::<AnimEditor>(world).filter(|editor| {
-        editor.graph_dirty()
-            && (editor.graph_path.is_some()
-                || !editor.docs.graph.nodes.is_empty()
-                || !editor.docs.graph.parameters.is_empty())
-    })
+    tabs::documents::<AnimEditor>(world).filter(|editor| editor.graph_dirty() && has_content(editor))
+}
+
+/// Whether the tab holds a graph: an untitled one with nothing in it is only an empty panel.
+fn has_content(editor: &AnimEditor) -> bool {
+    editor.graph_path.is_some()
+        || !editor.docs.graph.nodes.is_empty()
+        || !editor.docs.graph.parameters.is_empty()
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: Some(file_text),
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    tabs::documents::<AnimEditor>(world)
+        .filter(|editor| has_content(editor))
+        .map(|editor| OpenDoc {
+            key: tabs::autosave_key(KIND, editor),
+            session: Some(Document::session(editor)),
+        })
+        .collect()
+}
+
+/// The snapshot is the canvas model, unfinished graphs included; the file is the compiled graph.
+fn file_text(snapshot: &str) -> Result<String, String> {
+    let model: GraphModel = ron::from_str(snapshot).map_err(|e| e.to_string())?;
+    let compiled = model.compile_validated()?;
+    compiled.graph.to_ron_string().map_err(|e| e.to_string())
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {

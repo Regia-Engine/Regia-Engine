@@ -140,6 +140,9 @@ git's own hooks still run after that, as configured.
 | `editor.vcs_setup` | `author_name?`, `author_email?` (both or neither) | `{ root, ignore_added, attributes_added, lfs, commit, committed }` |
 | `editor.vcs_amend` | `message?` (default: keep the old one), `paths?` (staged first), `allow_warnings?`, `confirm: true` | `{ commit, validated, warnings }` |
 | `editor.vcs_stash` | `action` (`list`, `push`, `apply`, `drop`), `message?` (push), `index?` (apply, drop), `confirm?` (drop needs `true`) | `{ stashes: [{ index, id, message, date }], entry? }`; `entry` is the new entry after a push and the applied or dropped one |
+| `editor.vcs_fetch` | — | `{ job, op }` at once (`op` is `fetch`). The job is `agent.job_status`: `message` is `fetching`, then `done`. `git fetch --prune` runs on a worker |
+| `editor.vcs_pull` | — | `{ job, op }` at once (`op` is `pull`). A work tree with a change that is not ignored is `dirty_conflict` and nothing runs. Otherwise `git fetch`, then `git merge --ff-only` with the upstream |
+| `editor.vcs_push` | — | `{ job, op }` at once (`op` is `push`). `git push` runs on a worker. Uncommitted files are not part of the push |
 
 `editor.vcs_status`, `editor.vcs_diff` and `editor.vcs_log` are read-only; the others need the `assets`
 permission. `editor.new_project` takes `revision_control: true` to run setup on the new project; its answer
@@ -157,6 +160,9 @@ then has `revision_control` (the setup answer, or `null` when setup failed and `
 {"method": "editor.vcs_stash", "params": {"action": "push", "message": "lighting experiment"}}
 {"method": "editor.vcs_stash", "params": {"action": "apply", "index": 0}}
 {"method": "editor.vcs_stash", "params": {"action": "drop", "index": 0, "confirm": true}}
+{"method": "editor.vcs_fetch", "params": {}}
+{"method": "editor.vcs_pull", "params": {}}
+{"method": "editor.vcs_push", "params": {}}
 ```
 
 ## Error codes
@@ -188,11 +194,27 @@ then has `revision_control` (the setup answer, or `null` when setup failed and `
 | `no_commits` | merge, amend or stash push on a repository without commits |
 | `nothing_to_stash` | stash push with no uncommitted changes in the project |
 | `stash_not_found` | stash apply or drop of an index that is not listed, or without `index` |
+| `dirty_conflict` | pull while the work tree has a change that is not ignored; nothing is fetched or merged. Distinct from `dirty_tree` |
+| `push_rejected` | `git push` was rejected, including a non-fast-forward update |
+| `not_fast_forward` | a pull stopped because the histories diverged; the commits it fetched stay under the upstream name |
+| `auth_failed` | git could not authenticate or could not read from the remote. The editor does not prompt; git's own credentials apply, and remote calls set `GIT_SSH_COMMAND=ssh -o BatchMode=yes` |
+| `cancelled` | fetch, pull or push was cancelled; the work tree is unchanged. A cancelled push may still have reached the server |
+| `remote_busy` | a fetch, pull or push is already running |
 
-## Not in v0.6
+## Fetch, pull and push
 
-Push, pull and fetch (git's own tools and credentials do that; a design for Fetch, Pull and Push buttons waits for
-a project ruling, ADR-10192), and systems other than git. File locking is below.
+The Revision Control window shows **Fetch**, **Pull** and **Push** when the status is ready (ADR-10192). Each one
+is a cancellable job (`vcs:<n>`, thread `vcs-remote`). `agent.job_status` and the window use the same progress
+line (`fetching`, `pulling`, `pushing`, then `done`) and, on failure, the same code and message. A second request
+while one is running answers `remote_busy`. Pull refuses a work tree that has any change that is not ignored
+(`dirty_conflict`). Fetch still runs in that state. Push runs `git push`. A successful pull refreshes open
+documents from disk.
+
+After a job the window shows the upstream with the commits to push and to pull (`origin/main: 1 ahead, 2
+behind`). **Cancel**, or `agent.job_cancel`, ends the git process and the job ends `cancelled`. A pull is `git fetch`,
+then `git merge --ff-only`. Only the fetch can be cancelled: the merge writes the work tree and always runs to its
+end. A cancel that arrives after the command ended changes nothing, and the job ends `done`.
+Systems other than git are not in the editor. File locking is below.
 
 ## File locks (git LFS)
 
@@ -206,11 +228,13 @@ File Locks window and `editor.vcs_locks` say "not available" with the reason, no
 badge shows and no save is blocked.
 
 **Lock on edit.** The first edit that makes a lockable file unsaved (in any asset editor, or the level)
-reads the lock list once, then:
+reads the lock list once, in the background. The edit itself does not wait. When the list has arrived:
 
 - someone else holds it: a warning says saving will be blocked;
 - otherwise the preference `vcs.lock_on_edit` decides: `ask` (default) shows "Lock this file?" with Lock and
-  Not now; `always` locks it at once (`git lfs lock`); `never` does nothing.
+  Not now; `always` queues `git lfs lock` on a worker (`vcs-lock-op`) and the window shows "Locking..." until
+  it answers; `never` does nothing. `editor.vcs_lock` and `editor.vcs_unlock` still answer in one call: they
+  wait for that worker, so the git command is not on the caller's thread.
 
 It happens once each time the file turns unsaved; a file you already lock is never asked for again.
 
@@ -221,10 +245,17 @@ lockable files you do not lock show `[Read-only until you lock it (lockable)]` a
 **Save guard.** Saving the level (File ▸ Save, `editor.save_level`) or the other documents with Save all, to a
 file someone else locks, is refused with `locked_by_other`; the file is not touched. An asset editor's own Save
 button is guarded too: the editors write through the editor's atomic writer, which refuses a file someone else
-locks with `cannot write <file>: locked by <owner> (locked_by_other)` in the editor's save error line (KI-ED-061;
-editors that write with another call, and the export paths, are not covered). The level's prompt offers
+locks with `cannot write <file>: locked by <owner> (locked_by_other)` in the editor's save error line.
+`atomic_write::guard_direct_write` and `write_direct` use that same refusal, and File → Export selection to glTF
+refuses a locked `out` before it snapshots the scene (`locked_by_other`). The level's prompt offers
 **Save anyway as a copy**: the level is written next to it as `<name> (copy).level.ron` (then `(copy 2)`, ...),
 and the open level keeps its path. Agents save a copy with `editor.save_level { path }`.
+
+Deleting is guarded the same way. The Content Browser's Delete, Delete anyway and Replace references, and
+`editor.delete_asset`, refuse a file someone else locks, or a folder with such a file in it, with
+`cannot delete <file>: locked by <owner> (locked_by_other)`. An undo step or a save that would remove a locked
+file leaves it on disk (`atomic_write::guard_remove` and `atomic_write::remove_file`), and `editor.level_storage_set` refuses to convert
+a level folder with a locked file in it. Renaming or moving a file does not check locks.
 
 **Unlock.** The Content Browser's context menu has Lock and Unlock on lockable files. After a commit, the
 committed files you still lock are offered in the File Locks window (**Unlock committed files**); **Unlock
@@ -236,8 +267,10 @@ Refresh, Unlock per row of yours, Unlock all mine. Every control is a focusable 
 
 The lock list is read in the background when the project opens, again when it is older than one minute
 (`locks::REFRESH_EVERY`; a lock someone took or released since then shows and guards without a Refresh), and on
-demand (first edit, Refresh, `editor.vcs_locks`); nothing runs per frame. `git lfs lock` and `unlock` still run on
-the editor's main thread.
+demand (first edit, Refresh, `editor.vcs_locks`); nothing runs per frame. `git lfs lock` and `unlock` run on
+the worker `vcs-lock-op`. The File Locks window shows "Locking..." or "Unlocking..." and does not wait. A cancel
+starts no further git LFS call and the job ends `cancelled`. Locks the server gave out or released before the cancel
+stay in the list, so it matches the server and you can still release them.
 
 | Method | Params | Result |
 |---|---|---|
@@ -261,9 +294,10 @@ Besides `no_project`, `no_revision_control`, `git_not_found` and `invalid_path` 
 |---|---|
 | `locking_unavailable` | no path is marked `lockable`, or git LFS is not installed |
 | `not_lockable` | lock of a file no `lockable` pattern matches |
-| `locked_by_other` | lock of a file someone else holds, or a save (`editor.save_level`, File ▸ Save, Save all) to it |
+| `locked_by_other` | lock of a file someone else holds, or a save (`editor.save_level`, File ▸ Save, Save all) to it, or a delete of it |
 | `not_locked_by_you` | unlock of a file you do not lock (other users' locks are never forced) |
 | `lfs_failed` | git LFS exited with an error (its message is included), or answered unreadable JSON |
+| `cancelled` | the lock or unlock was cancelled; files the server answered for before the cancel keep their new state in the list |
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls
@@ -275,4 +309,7 @@ editor.vcs_diff {"path": "<path>"}
 editor.vcs_discard {"paths": ["assets/models/crate.glb"], "confirm": true}
 editor.vcs_status
 editor.vcs_unstage {"paths": ["assets/models/crate.glb"]}
+editor.vcs_fetch
+editor.vcs_pull
+editor.vcs_push
 ```

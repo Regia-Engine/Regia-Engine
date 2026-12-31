@@ -833,6 +833,18 @@ pub fn fix_redirect_references(
             live.push((from.to_string(), redirect.to.clone()));
         }
     }
+    report.rewritten = rewrite_moved_paths(project_root, &live, dry_run)?;
+    Ok(report)
+}
+
+/// Rewrites each `(old, new)` path of `moves` in the project's own files; returns what changed,
+/// sorted by file and old path. With `dry_run` nothing is written.
+pub(crate) fn rewrite_moved_paths(
+    project_root: &Path,
+    moves: &[(String, String)],
+    dry_run: bool,
+) -> Result<Vec<FixedRedirectReference>, crate::redirects::RedirectsError> {
+    let mut rewritten: Vec<FixedRedirectReference> = Vec::new();
     for path in ron_files(project_root) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
@@ -842,9 +854,9 @@ pub fn fix_redirect_references(
             .map(slash)
             .unwrap_or_else(|_| slash(&path));
         let mut current = text.clone();
-        for (from, to) in &live {
+        for (from, to) in moves {
             if let Some(next) = rewrite_path_references(&current, from, to) {
-                report.rewritten.push(FixedRedirectReference {
+                rewritten.push(FixedRedirectReference {
                     file: file.clone(),
                     from: from.clone(),
                     to: to.clone(),
@@ -861,10 +873,8 @@ pub fn fix_redirect_references(
             })?;
         }
     }
-    report
-        .rewritten
-        .sort_by(|a, b| (&a.file, &a.from).cmp(&(&b.file, &b.from)));
-    Ok(report)
+    rewritten.sort_by(|a, b| (&a.file, &a.from).cmp(&(&b.file, &b.from)));
+    Ok(rewritten)
 }
 
 /// Writes `bytes` to `path` atomically (temp file + rename in the same directory).

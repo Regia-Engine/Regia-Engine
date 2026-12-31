@@ -21,9 +21,9 @@
 
 use bytemuck::Zeroable;
 
-use super::VfxGpu;
 use super::layout::{ChildInitGpu, EventGpu, EventLinkGpu, MAX_EMITTERS};
 use super::shaders::{COMMON, EVENT_EMIT, EVENT_PREPARE};
+use super::{DirtySpan, VfxGpu};
 use crate::format::MAX_EVENTS_PER_EMITTER;
 
 /// `(name, source)` of the event prepare kernel, for the shader gate.
@@ -66,6 +66,8 @@ pub(super) struct EventPass {
     init_cpu: Vec<ChildInitGpu>,
     /// Slots with a record to upload.
     dirty: Vec<bool>,
+    /// Covers every set flag of `dirty`.
+    dirty_span: DirtySpan,
     /// Slots holding links or an init record.
     used: Vec<bool>,
     pipe_prepare: wgpu::ComputePipeline,
@@ -74,7 +76,49 @@ pub(super) struct EventPass {
     bg_emit: wgpu::BindGroup,
 }
 
+/// The event tables and the step count of a captured pool ([`VfxGpu::capture_pool`]).
+pub(super) struct EventTables {
+    step: u32,
+    active: bool,
+    link_cpu: Vec<[EventLinkGpu; MAX_EVENTS_PER_EMITTER]>,
+    init_cpu: Vec<ChildInitGpu>,
+    used: Vec<bool>,
+}
+
 impl EventPass {
+    /// Whether any emitter slot holds event records, so events can be under way on the GPU.
+    pub(super) fn in_use(&self) -> bool {
+        self.used.contains(&true)
+    }
+
+    pub(super) fn tables(&self) -> EventTables {
+        EventTables {
+            step: self.step,
+            active: self.active,
+            link_cpu: self.link_cpu.clone(),
+            init_cpu: self.init_cpu.clone(),
+            used: self.used.clone(),
+        }
+    }
+
+    /// Puts [`Self::tables`] back; the next flush uploads every record.
+    pub(super) fn set_tables(&mut self, tables: EventTables) {
+        self.step = tables.step;
+        self.active = tables.active;
+        self.link_cpu = tables.link_cpu;
+        self.init_cpu = tables.init_cpu;
+        self.used = tables.used;
+        self.dirty.fill(true);
+        self.dirty_span.mark(0);
+        self.dirty_span.mark(self.dirty.len().saturating_sub(1));
+    }
+
+    /// Clears every record and starts the steps over, as in a new context.
+    pub(super) fn reset(&mut self) {
+        self.free(0, self.used.len() as u32);
+        self.step = 0;
+        self.active = false;
+    }
     /// Builds the tables, pipelines and bind groups (inside the caller's error scope).
     pub(super) fn new(
         d: &wgpu::Device,
@@ -225,6 +269,7 @@ impl EventPass {
             link_cpu: vec![[EventLinkGpu::default(); MAX_EVENTS_PER_EMITTER]; slot_count],
             init_cpu: vec![ChildInitGpu::zeroed(); slot_count],
             dirty: vec![false; slot_count],
+            dirty_span: DirtySpan::default(),
             used: vec![false; slot_count],
             pipe_prepare,
             pipe_emit,
@@ -242,14 +287,15 @@ impl EventPass {
                 self.init_cpu[slot] = ChildInitGpu::zeroed();
                 self.used[slot] = false;
                 self.dirty[slot] = true;
+                self.dirty_span.mark(slot);
             }
         }
     }
 
     /// Uploads the staged records.
     pub(super) fn flush(&mut self, queue: &wgpu::Queue) {
-        for (slot, dirty) in self.dirty.iter_mut().enumerate() {
-            if !std::mem::take(dirty) {
+        for slot in self.dirty_span.take() {
+            if !std::mem::take(&mut self.dirty[slot]) {
                 continue;
             }
             let link_size = (MAX_EVENTS_PER_EMITTER * size_of::<EventLinkGpu>()) as u64;
@@ -351,6 +397,7 @@ impl VfxGpu {
             events.link_cpu[index] = links;
             events.init_cpu[index] = init;
             events.dirty[index] = true;
+            events.dirty_span.mark(index);
         }
         events.used[index] = true;
     }

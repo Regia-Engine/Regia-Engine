@@ -329,9 +329,14 @@ fn skip_ticks_reanchors(crypto: CryptoMode) {
     }
     assert!(fresh.is_connected() && legacy.is_connected());
     assert!(tick_gap(&s, &fresh, now).abs() <= 1, "in step before the stall");
-    // The host stalls for two seconds (a hitch, a load); the client's estimate runs on.
+    // The host stalls for two seconds (a hitch, a load — no server ticks or syncs go out while
+    // the host thread is blocked); the client's estimate runs on.
     for _ in 0..2_000 {
-        step_ticking(&mut s, &mut [&mut fresh, &mut legacy], &mut now, true);
+        now += 1;
+        for client in [&mut fresh, &mut legacy] {
+            client.receive(now);
+            client.flush(now);
+        }
     }
     assert!(
         tick_gap(&s, &fresh, now) > 45,

@@ -506,15 +506,17 @@ game pattern is `prepare_teleport(target)`, wait for `ready_near(target, r, SimR
 move the player. Level open of a streamed level waits for the cells around the start sources to reach `SimReady`
 (`wait_on_open: true` by default), counted in the level load report, so the player never spawns over a hole.
 
-As built (ADR-8813): a queued teleport move (`queue_move`, `stream.teleport` with `move_source`) belongs to the first open
-level (by id) whose cooked cell bounds hold its target. Closing that level drops the move and its pin while other levels
-stay open, so it never fires against another level's grid; a target outside every open level is dropped when the last
-level closes.
+As built (ADR-8813, ADR-16585): a queued teleport move (`queue_move`, `stream.teleport` with `move_source`) belongs to
+every open level whose cooked cell bounds hold its target at queue time (`WorldStreaming::queued_move_levels` lists
+them; `queued_move_level` reports the first remaining owner). Closing an owning level removes it from the move's owner
+set; the move and its pin survive symmetrically as long as at least one owning level remains open (independent of level
+id order), and drop when the last owning level closes while other non-overlapping levels stay open. Levels opened after
+the move is queued do not inherit it. A target outside every open level is dropped when the last level closes.
 
-Overlapping levels: when the cooked cell bounds of two open levels both hold the target, the move belongs to the
-level with the lower id (the runtime's level map order, `WorldStreaming::queued_move_level` reports it). Closing that
-level drops the move and its pin even though the other level still covers the target; closing the other level leaves
-the move queued. A game that wants the move to survive re-queues it after the close.
+Explicit level targeting: when two open levels overlap at the target and a caller wants the move bound to one specific
+level, `WorldStreaming::prepare_teleport_in_level` and `WorldStreaming::queue_move_for_level` bind the move exclusively
+to that open level (refusing a closed level or unknown pin without storing a move). Closing any other overlapping level
+leaves it queued; closing the bound level drops it and releases its pin.
 
 ## 9. Async IO and cancellation
 
@@ -551,9 +553,11 @@ A cell stops being wanted (beyond `unload_radius` for every source, or dropped b
 - `Applying`: spawning stops at the next batch; what was spawned despawns (the cell goes `Unloading`).
 - `Spawned` and later: an ordinary unload.
 
-`PakStreamer` has no cancellation today. The runtime lane adds an optional cancel token to its request (a new field
-on `StreamRequest` is a struct-literal break: listed under Upgrade in that change's fragment) or wraps it with the
-generation check alone; the change's ADR records which. Either way, a cancelled cell never appears in the world.
+`PakStreamer` supports cooperative per-request cancellation via `StreamCancel` and `PakStreamer::request_cancellable`
+(counted by `PakStreamer::cancelled`, keeping `StreamRequest` and `StreamProgress` struct layouts unchanged, ADR-16585):
+cancelled requests are skipped before prefetch/read or dropped before delivery, never publish stale bytes, and never
+bypass FPAK v2 first-read integrity verification. `WorldStreaming` cells additionally enforce generation checks and
+`CancelToken` checks before decode and before publish, so a cancelled cell never appears in the world.
 
 ### 9.4 Rules
 
@@ -759,6 +763,32 @@ sparse crowns at 450 m, where the edge growth dominates). Cooking twice gives id
 
 Warnings: `stream_hlod_scatter_mesh` (a scatter mesh without cooked triangles), `stream_hlod_scatter_failed` (a set
 that does not place), `stream_hlod_voxel_failed` (a node whose triangles do not voxelize).
+
+5. `StreamAssets::scatter_proxy_shape` chooses the proxy the cook writes for each node (ADR-16415). `Boxes` is the
+   default and is what step 3 writes. `Skin` builds a triangle skin from that node's voxel coverage: one 3×3×3 smooth,
+   a fade to zero over one voxel where the ground column has no instances, a polynomial smooth-min with one ellipsoid
+   per placed crown, and a naive surface net at coverage 0.5. Vertex colors and normals are the voxel samples, not
+   the field gradient. The skin is an ordinary cooked mesh at `hlod/<node>/skin`. The `.wvoxels` table is format v2
+   and stores a shape byte per node (`0` boxes, `1` skin; any other byte is `Corrupt`). A v1 table reads as boxes.
+   `regia upgrade-project` rewrites v1 to v2. The skin ships only when it has triangles and at most twice the node's
+   exposed box faces; otherwise the cook warns `stream_hlod_skin_over_budget` and keeps the boxes for that node.
+   VRAM above the box file and an extract longer than 1.5× the voxel step are logged and do not by themselves reject
+   the skin. The voxel file is not written for a node that ships the skin.
+6. `Crowns` (ADR-16649) keeps the trees apart. Each source mesh becomes one low-triangle hull: its surface is sampled
+   evenly by area through the scatter's alpha test, the narrow foot becomes a four-sided trunk, the rest a closed hull
+   of rings, and the hull is scaled until its mean silhouette area over horizontal view directions is the source's. The
+   node stores each hull once and one 24-byte instance per tree (`docs/formats/canopy-crowns.md`) at
+   `hlod/<node>/crowns`, shape byte 2. The cook tries hulls from 8 sides × 5 bands (72 triangles with the trunk) down
+   to 4 × 3 (22) and ships the finest one that draws no more triangles than the node's boxes and whose file is no
+   larger than theirs. A node where none fits keeps the boxes; a level with such leaf nodes warns
+   `stream_hlod_crowns_over_budget` once, with their count. The voxel file is not written for a node that ships crowns.
+
+At run time a node whose shape byte is skin spawns `HlodProxyMesh` plus `HlodCanopySkin` at the voxel anchor, and does
+not spawn `HlodProxyVoxels`. The marker makes that mesh count as the node's voxel residency, so the existing draw,
+cull and cast paths are unchanged. A node whose shape byte is crowns keeps `HlodProxyVoxels`: the loader reads the
+asset type in the file's header and expands crowns into one mesh with a white, matte material. Boxes stay the default:
+crowns cut the switch to under 0.3 of the boxes' luminance change on solid crowns, and to between 0.55 and 0.82 on trees
+of leaf cards, where the morning misses the 0.7 bar (ADR-16649).
 
 Tuning: a class's `fade_end` should reach the leaf switch distance, or the trees between the two are drawn by neither.
 

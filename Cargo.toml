@@ -2,10 +2,10 @@
 resolver = "3"
 members = ["crates/*", "xtask", "samples/*", "samples/*/android"]
 # Project templates (`regia new`) carry `{{placeholders}}` in `Cargo.toml.tmpl`: never workspace members.
-exclude = ["crates/regia_templates/templates", "vendor/lewton", "vendor/kira", "extensions/hello_panel", "vendor/naga", "vendor/wgpu-hal", "vendor/gilrs"]
+exclude = ["crates/regia_templates/templates", "vendor/lewton", "vendor/kira", "extensions/hello_panel", "vendor/naga", "vendor/wgpu-hal", "vendor/gilrs", "vendor/winit", "vendor/egui-wgpu", "vendor/egui", "vendor/intel_tex_2"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 rust-version = "1.98"
 license = "MPL-2.0"
@@ -41,6 +41,7 @@ regia_physics = { path = "crates/regia_physics" }
 regia_audio = { path = "crates/regia_audio" }
 regia_animation = { path = "crates/regia_animation" }
 regia_ui = { path = "crates/regia_ui" }
+regia_presenter = { path = "crates/regia_presenter" }
 regia_terrain = { path = "crates/regia_terrain" }
 regia_pick = { path = "crates/regia_pick" }
 regia_looks = { path = "crates/regia_looks" }
@@ -63,19 +64,29 @@ regia_detsim = { path = "crates/regia_detsim" }
 # The deterministic physics core: Strict/Fast modes, the DetMath providers, the lockstep math, FTZ/DAZ guard,
 # state codec and state hash (ADR-14144); regia_detsim re-exports its math, float, fpu and state modules.
 regia_phys_core = { path = "crates/regia_phys_core" }
+# Non-authoritative tier-1 GPU physics on top of regia_phys_core (spec 146, ADR-15690); feature-gated off by default.
+regia_phys_gpu = { path = "crates/regia_phys_gpu" }
 # GPU-free, ECS-free world geometry for lockstep sims: Stage A compat, the meshlayers formats (spec 121, ADR-8050,
 # ADR-8112); the deterministic tunnel layer reads it (ADR-8195).
 regia_world_geom = { path = "crates/regia_world_geom" }
 # Integer voxel field for lockstep digs: bricks, fixed-point CSG ops, op log, hashes (spec 122, ADR-8116).
 regia_voxel_core = { path = "crates/regia_voxel_core" }
 regia_rules = { path = "crates/regia_rules" }
+# The gameplay kit (spec 143 § 4.2): no-code components and `kit::` actions for logic graphs.
+regia_kit = { path = "crates/regia_kit" }
 # Feel recordings, tolerance specs and the tolerance comparison of two runs (ADR-14443).
 regia_feel = { path = "crates/regia_feel" }
+# Design tokens, type scale, line icons and brand fonts for applications; egui controls behind its `egui` feature
+# (ADR-16640).
+regia_style = { path = "crates/regia_style", default-features = false }
 # Particle liquid (PIC/FLIP, whitewater, `.fluidcache`, ADR-2441); optional (`regia` feature `fluid`).
 regia_fluid = { path = "crates/regia_fluid" }
 regia_xr = { path = "crates/regia_xr" }
 regia = { path = "crates/regia" }
+regia_internal = { path = "crates/regia_internal" }
 regia_dylib = { path = "crates/regia_dylib" }
+# The third-party platform stack as a dylib of its own, linked by `regia_dylib` only (ADR-16806).
+regia_dylib_platform = { path = "crates/regia_dylib_platform" }
 regia_editor = { path = "crates/regia_editor" }
 regia_cli = { path = "crates/regia_cli" }
 regia_project_upgrade = { path = "crates/regia_project_upgrade" }
@@ -85,6 +96,12 @@ regia_test_utils = { path = "crates/regia_test_utils" }
 regia_update = { path = "crates/regia_update" }
 regia_net_soak = { path = "crates/regia_net_soak" }
 regia_agent = { path = "crates/regia_agent" }
+regia_agent_core = { path = "crates/regia_agent_core" }
+regia_agent_content = { path = "crates/regia_agent_content" }
+regia_agent_play = { path = "crates/regia_agent_play" }
+regia_agent_render = { path = "crates/regia_agent_render" }
+regia_agent_sim = { path = "crates/regia_agent_sim" }
+regia_agent_world = { path = "crates/regia_agent_world" }
 regia_steam = { path = "crates/regia_steam" }
 regia_crash = { path = "crates/regia_crash" }
 regia_telemetry = { path = "crates/regia_telemetry" }
@@ -93,6 +110,7 @@ regia_media = { path = "crates/regia_media" }
 regia_script_lua = { path = "crates/regia_script_lua" }
 # Product configurator contracts (JSON boundary formats, schema validator; ADR-2480).
 regia_configurator = { path = "crates/regia_configurator" }
+regia_pins = { path = "crates/regia_pins" }
 regia_dlss = { path = "crates/regia_dlss" }
 regia_xess = { path = "crates/regia_xess" }
 # Product viewer drag view: damped camera controller clamped to a recipe's view_range (ADR-2540).
@@ -101,6 +119,10 @@ regia_viewer_view = { path = "crates/regia_viewer_view" }
 regia_viewer_pack = { path = "crates/regia_viewer_pack" }
 regia_web = { path = "crates/regia_web" }
 regia_web_bridge = { path = "crates/regia_web_bridge" }
+# Live dials (ADR-16389): shipped baseline and a tick-queued overlay.
+regia_tune = { path = "crates/regia_tune" }
+# LAN bundle handoff (ADR-16512). Games depend on this crate directly.
+regia_handoff = { path = "crates/regia_handoff" }
 
 # --- ECS / reflection (pinned; see docs/03-workspace-and-dependencies.md "Upgrade policy") ---
 # Bevy 0.20 is the first line on glam 0.33, which rapier/kira require. Stable 0.20.0 (ADR-258).
@@ -143,7 +165,7 @@ tracing-tracy = "0.12"
 log = "0.4"
 
 # --- serialization ---
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 ron = { version = "0.12", features = ["integer128"] }
 postcard = { version = "1.1", features = ["use-std"] }
 # ADR-8194 (amended by ADR-13973): sim-data parsing is a bit contract; update both partner game workspaces and rerun token pins.
@@ -176,6 +198,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-game-controller = { version = "0.3", default-features = false, features = ["std", "GCController", "GCControllerAxisInput", "GCControllerButtonInput", "GCControllerDirectionPad", "GCControllerElement", "GCDevice", "GCExtendedGamepad", "GCPhysicalInputProfile"] }
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionRoute", "AVAudioSessionTypes"] }
 block2 = "0.6"
+# macOS only (ADR-16880): the IOKit HID manager behind `regia_platform::hid`, with the Core Foundation types it
+# passes. Bindings only (Zlib OR Apache-2.0 OR MIT), the versions already locked through other Apple dependencies.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData", "CFDictionary", "CFNumber", "CFRunLoop", "CFSet", "CFString"] }
+objc2-io-kit = { version = "0.3.2", default-features = false, features = ["std", "hid", "hidsystem", "libc"] }
 # Screen-reader OS bridge (ADR-1998; optional `accesskit` feature of regia_platform / regia_ui / regia): the
 # core version egui 0.36 already locks, and the adapters of the same release (AT-SPI on Linux, UI Automation
 # on Windows, NSAccessibility on macOS). MIT OR Apache-2.0.
@@ -260,9 +286,14 @@ vorbis_rs = { version = "0.5.6", default-features = false }
 # The version kira 0.12.5 decodes with (its codec features come from kira); regia_audio decodes
 # whole sounds with it under a size cap (ADR-4922).
 symphonia = { version = "0.6.1", default-features = false }
+# ONNX inference for the editor's video motion capture (`regia_asset_pipeline` feature `mocap_detector`, ADR-17670).
+tract-onnx = { version = "0.23.12", default-features = false }
 # Opus: libopus 1.3.1 translated to unsafe Rust, no C toolchain and no cmake (`regia_media`, ADR-1593, ADR-1911).
 unsafe-libopus = { version = "=0.2.0", default-features = false }
 rustfft = "6.4"
+# RNNoise in Rust with its weights, BSD-3-Clause (`regia_audio` feature `voice-denoise-rnn`, ADR-16837). Without the
+# default features: they add the crate's command-line tool.
+nnnoiseless = { version = "0.5.2", default-features = false }
 cpal = "0.18"   # input streams for voice capture (M8); output side arrives through kira
 # Windows audio stream threads' MMCSS registration, kept and reverted by regia_audio (ADR-12393).
 # MPL-2.0; already locked through cpal. Default `with_dbus` is Linux-only and not wanted.
@@ -280,6 +311,9 @@ unicode-segmentation = "1.13"
 # ICU's compiled dictionaries + LSTM, Unicode License v3 (allowed by deny.toml; size measured in
 # the ADR). `regia_ui` is the only runtime user.
 icu_segmenter = "2"
+# Canonical decomposition (NFD) for on-demand font subsets (ADR-16755): already locked through `url`, with the same
+# features, Unicode License v3.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 fluent-bundle = "0.16"
 # The parser fluent-bundle 0.16 itself uses (same version, no new crate in the build): the
 # localization validator, gather and pseudo tools walk the message AST (ADR-1466).
@@ -304,7 +338,8 @@ lewton = { path = "vendor/lewton", version = "0.10.2", default-features = false 
 # --- asset import (desktop tools only) ---
 gltf = { version = "1.4", features = ["KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_transmission", "KHR_materials_volume", "extras"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr", "exr", "tga", "bmp", "webp"] }
-intel_tex_2 = "0.5"
+# Patched copy (ADR-16069): links the BC kernels on FreeBSD, see vendor/intel_tex_2/REGIA-PATCHES.md.
+intel_tex_2 = { path = "vendor/intel_tex_2", version = "0.5.0" }
 ctt-astcenc = "0.6"
 meshopt = "0.6"
 bevy_mikktspace = "1"
@@ -320,18 +355,23 @@ tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "
 roxmltree = "0.20"   # the XML parse with node limit and no DTD that runs before usvg; already in the tree via usvg and fontconfig-parser
 base64 = "0.22"   # Tiled JSON base64 tile data (T2.10); already in the tree via tiled; desktop pipeline only
 flate2 = "1"      # Tiled JSON zlib/gzip tile data (T2.10, desktop pipeline) and update archives (regia_update, runtime; pure-Rust backend)
+ruzstd = "0.9.1"   # Zstandard decoder (pure Rust, MIT) for SPZ splat captures (ADR-16762); desktop pipeline only
 ufbx = { version = "=0.11.5", default-features = false }   # FBX import (ADR-1602): MIT OR Unlicense bindings that build the bundled ufbx C file with `cc`; desktop pipeline only, never a runtime crate
-openusd = { version = "=0.8.0", default-features = false }   # USD import (ADR-3235): MIT, pure Rust .usda/.usdc/.usdz reader with composition; desktop pipeline only, never a runtime crate
-# Embedded Lua 5.1 for mods (ADR-1751): MIT bindings over the PUC-Rio Lua 5.1.5 C sources (MIT), compiled by
-# lua-src with `cc` (`vendored`); `send` makes a state a Send + Sync resource. Only `regia_script_lua` uses it.
-mlua = { version = "=0.12.2", default-features = false, features = ["lua51", "vendored", "send"] }
+openusd = { version = "=0.9.0", default-features = false }   # USD import and USDC export (ADR-3235, ADR-15569): MIT, pure Rust .usda/.usdc/.usdz reader and crate writer; desktop pipeline only, never a runtime crate
+# Embedded script VM (ADR-1751, ADR-15578): MIT bindings. The dialect is selected by
+# `regia_script_lua` (`lua51` compiles PUC-Rio Lua 5.1.5 via lua-src; `luau` compiles Luau via
+# luau0-src). `vendored` and `send` are enabled on that crate, not here, so one build cannot
+# turn both VMs on. The standalone performance harness explicitly selects Lua 5.1.
+mlua = { version = "=0.12.2", default-features = false }
 
 # --- agent protocol (M2, specs/23; ADR-014) ---
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }   # runtime server, own thread, no async runtime
 png = "0.18"                                        # screenshot encoding in dev builds (image stays pipeline/test-only)
 # OpenEXR writer of render-out (ADR-1521); the version `image` already pulls in. No rayon.
 exr = { version = "1.74", default-features = false }
-rmcp = { version = "3.9", features = ["server", "transport-io", "macros"] }   # `regia mcp` (CLI only; ADR-4855)
+# `=3.12.0` with `default-features = false` drops optional `chrono` while staying on `process-wrap` 10
+# (3.12.1+ bumps `process-wrap` to 11, which adds duplicate `nix` 0.32 and `windows` 0.101 crates; ADR-16623).
+rmcp = { version = "=3.12.0", default-features = false, features = ["base64", "server", "transport-io", "macros"] }   # `regia mcp` (CLI only; ADR-4855)
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }   # CLI only (rmcp)
 
 # --- reference path tracer previews (oss-survey3 item 10; docs/03 § 7) ---
@@ -344,8 +384,19 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # Ed25519 for signed content manifests (ADR-2710): the `ring` rustls already builds (same 0.17
 # line, no new crate in the lock). `alloc` for key generation, `std` for error types.
 ring = { version = "0.17.14", default-features = false, features = ["alloc", "std"] }
+# `regia_pins` only (build scripts and xtask, ADR-16774): offline certificate checks of the pinned digest list.
+# All three are already in the lock, through rustls and rcgen.
+rustls-webpki = { version = "0.103.16", default-features = false, features = ["ring", "std"] }
+x509-parser = { version = "0.18.1", default-features = false }
+# The certificate, time and algorithm types of the `rustls-webpki` API, which it does not re-export.
+rustls-pki-types = { version = "1.15", default-features = false, features = ["std"] }
 # `.tar.gz` update archives (regia_update, ADR-14442); without `xattr`.
 tar = { version = "0.4.46", default-features = false }
+# minisign signature check of a release's `SHA256SUMS` (regia_update `sums`, ADR-15344). MIT, no dependencies.
+minisign-verify = "0.2.5"
+# BLAKE2b-512 for the test-only minisign signer (regia_update feature `test-support`); already in the lock through
+# `snow`.
+blake2 = { version = "0.11", default-features = false }
 
 # --- Steam (M19, specs/24; SDK licence notes in docs/03 § 1 and crates/regia_steam/README.md) ---
 # Optional dep of regia_steam behind its `steamworks` feature: builds only on desktop and only
@@ -375,6 +426,7 @@ ash = "0.38"
 bindgen = { version = "0.73", default-features = false, features = ["logging", "runtime"] }
 cc = "1"
 clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
 
 # --- shared editor UI libraries (ADR-14639, docs/03 § 2a) ---
 # One entry each, so the editor panel lanes reuse it. The egui add-ons are their egui-0.36 releases
@@ -395,6 +447,10 @@ csv = "1.4"
 opener = { version = "0.9", features = ["reveal"] }
 # LAN session discovery for co-editing (mDNS / DNS-SD). Its async and log features stay off.
 mdns-sd = { version = "0.22.1", default-features = false }
+# QR symbols for the pairing URI (ADR-16512). The `image` feature stays off.
+qrcode = { version = "0.14.1", default-features = false }
+# IPv4 addresses placed in the pairing URI. Same 0.15 line `mdns-sd` already requires.
+if-addrs = "0.15"
 # EBU R128 loudness (LUFS) meters. Pure Rust, so the runtime audio crates may use it too.
 ebur128 = "0.1.11"
 
@@ -411,6 +467,8 @@ criterion = "0.8"
 # Dynamic loader only: `loaded` (libloading). Never `linked` or `static`.
 # MIT OR Apache-2.0. ADR-10428.
 openxr = { version = "0.22.0", default-features = false, features = ["loaded"] }
+
+regia_mesh_bool = { path = "crates/regia_mesh_bool" }
 
 [profile.dev]
 opt-level = 1
@@ -483,3 +541,14 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 
 # ADR-11245: announce an unannounced backend pad before its input.
 gilrs = { path = "vendor/gilrs" }
+# Patched copy (ADR-15354): winit 0.30.13 plus the windowing fixes in
+# vendor/winit/REGIA-PATCHES.md. egui-winit builds this copy too.
+winit = { path = "vendor/winit" }
+
+# Patched copy (ADR-15385): fit the surface within the device's max 2D texture size and return
+# configure/renderer-creation errors instead of panicking, and skip (not panic on) a mesh upload
+# a lost device or full VRAM cannot stage; see vendor/egui-wgpu/REGIA-PATCHES.md.
+egui-wgpu = { path = "vendor/egui-wgpu" }
+# Patched copy (ADR-15385): re-requesting an already-focused widget keeps the in-progress IME
+# composition instead of interrupting it; see vendor/egui/REGIA-PATCHES.md.
+egui = { path = "vendor/egui" }

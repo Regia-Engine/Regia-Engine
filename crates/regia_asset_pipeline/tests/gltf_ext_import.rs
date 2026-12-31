@@ -2353,3 +2353,47 @@ fn texture_transform_mesh_bytes_match_for_desktop_and_android_cooks() {
         }
     }
 }
+
+/// The growth limit held each buffer on its own, so many small views, each far into a buffer of its
+/// own, grew every one of them to the limit.
+#[test]
+fn meshopt_buffer_growth_is_limited_over_all_buffers() {
+    let vertices = [[1.0f32; 4]; 4];
+    let encoded = meshopt::encoding::encode_vertex_buffer(&vertices).expect("vertices");
+    let mut bin = encoded.clone();
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let file = |count: usize, offset: usize| {
+        let mut buffers = vec![json!({"byteLength": bin.len()})];
+        let mut views = Vec::new();
+        for i in 0..count {
+            buffers.push(json!({"byteLength": offset + 64,
+                "extensions": {"EXT_meshopt_compression": {"fallback": true}}}));
+            views.push(
+                json!({"buffer": i + 1, "byteOffset": offset, "byteLength": 64, "byteStride": 16,
+                "extensions": {"EXT_meshopt_compression": {"buffer": 0, "byteOffset": 0,
+                    "byteLength": encoded.len(), "byteStride": 16, "mode": "ATTRIBUTES", "count": 4}}}),
+            );
+        }
+        let document = json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["EXT_meshopt_compression"],
+            "extensionsRequired": ["EXT_meshopt_compression"],
+            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [1, 1, 1], "max": [1, 1, 1]}],
+            "buffers": buffers,
+            "bufferViews": views,
+        });
+        glb(&document, &bin)
+    };
+    // One buffer per view is fine; so is one view well into its buffer.
+    import_keep(&file(100, 0)).expect("100 buffers of one view");
+    import_keep(&file(1, 60_000)).expect("one view at 60,000");
+    let err = import_keep(&file(100, 60_000))
+        .map(|_| ())
+        .expect_err("6 MB from 6,400 decoded bytes");
+    assert!(err.to_string().contains("gltf_meshopt_invalid"), "{err}");
+}

@@ -522,6 +522,7 @@ fn the_peak_bound_takes_its_tile_padding_and_margin() {
         pad_cells: 2,
         relative: 1e-3,
         absolute: 0.25,
+        ..PeakBound::REGIA
     };
     let g = rough(HeightInterp::Bilinear, false).with_peak_bound(bound);
     assert_eq!(*g.peak_bound(), bound);

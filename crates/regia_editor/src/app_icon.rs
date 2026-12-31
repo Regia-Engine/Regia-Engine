@@ -110,9 +110,9 @@ fn platform_identity(attributes: winit::window::WindowAttributes) -> winit::wind
     platform_identity_named(attributes, APP_ID)
 }
 
-/// Linux: one name sets the Wayland app_id and the X11 `WM_CLASS`, class and instance (an empty
+/// Linux and FreeBSD: one name sets the Wayland app_id and the X11 `WM_CLASS`, class and instance (an empty
 /// instance leaves X11 window rules and docks that match the instance nothing to match).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn platform_identity_named(
     attributes: winit::window::WindowAttributes,
     name: &str,
@@ -132,7 +132,7 @@ fn platform_identity_named(
 }
 
 /// macOS takes the icon and the name from the app bundle.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
 fn platform_identity_named(
     attributes: winit::window::WindowAttributes,
     _name: &str,
@@ -143,9 +143,12 @@ fn platform_identity_named(
 /// The project a launcher hands the editor as a bare path (`%F` of the Linux desktop entry, a
 /// file dropped on the app): a folder is the project itself; a file opens the nearest folder
 /// above it that holds a `Regia.toml`, else the file's own folder. `None` when the path does
-/// not exist.
+/// not exist. A relative path is read from the working directory, and the answer is absolute.
 #[must_use]
 pub fn project_from_open_arg(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    // `project.scene` alone has an empty parent and no folders above it to search.
+    let absolute = std::path::absolute(path).ok()?;
+    let path = absolute.as_path();
     if path.is_dir() {
         return Some(path.to_path_buf());
     }
@@ -218,5 +221,17 @@ mod tests {
         );
         assert_eq!(project_from_open_arg(&root.join("missing")), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A path relative to the working directory resolves like an absolute one.
+    #[test]
+    fn relative_open_args_resolve_from_the_working_directory() {
+        // Unit tests run in the package folder, which has no project manifest.
+        let here = std::env::current_dir().expect("cwd");
+        let resolved = project_from_open_arg(std::path::Path::new("Cargo.toml")).expect("the file exists");
+        assert!(resolved.is_dir(), "{resolved:?}");
+        assert!(here.starts_with(&resolved), "{resolved:?}");
+        let resolved = project_from_open_arg(std::path::Path::new("src/lib.rs")).expect("the file exists");
+        assert_eq!(Some(resolved), project_from_open_arg(&here.join("src/lib.rs")));
     }
 }

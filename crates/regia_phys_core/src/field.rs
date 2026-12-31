@@ -1861,6 +1861,9 @@ impl DetState for HeightDeltaField {
             min_mm: r.i32()?,
             max_mm: r.i32()?,
         };
+        if !(limits.unit_m.is_finite() && limits.unit_m > 0.0) || limits.min_mm > limits.max_mm {
+            return Err(DetStateError::bad_value("height delta limits"));
+        }
         let d_len = r.length()?;
         let expected = (cols as usize)
             .checked_mul(rows as usize)
@@ -2068,5 +2071,26 @@ mod tests {
         }
         assert_eq!(raised_cosine(1.0).to_bits(), 0);
         assert_eq!(raised_cosine(f32::NAN).to_bits(), 0);
+    }
+}
+
+#[cfg(test)]
+mod limit_load_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::state::{DetReader, DetWriter};
+
+    #[test]
+    fn height_delta_field_load_rejects_inverted_limits() {
+        let field = HeightDeltaField::new(2, 2).with_limits(HeightDeltaLimits {
+            unit_m: 0.001,
+            min_mm: 100,
+            max_mm: -100,
+        });
+        let mut w = DetWriter::new();
+        field.save(&mut w);
+        let bytes = w.into_bytes().unwrap();
+        let mut r = DetReader::new(&bytes, crate::state::DetReadLimits::DEFAULT).unwrap();
+        assert!(HeightDeltaField::load(&mut r).is_err());
     }
 }

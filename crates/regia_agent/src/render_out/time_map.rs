@@ -30,49 +30,11 @@
 //! high-speed camera's does. The fixed loop keeps its fixed step: a slowed frame runs fewer fixed
 //! steps and presentation interpolates between them.
 
+pub use crate::render_out_values::{Ease, MAX_KEY_SCALE, MAX_TIME_KEYS};
 use serde_json::{Value, json};
 
-/// Most keys a time map may have.
-pub const MAX_TIME_KEYS: usize = 4096;
-/// Largest scale a key may ask for (simulation time per unit of video time).
-pub const MAX_KEY_SCALE: f64 = 100.0;
 /// Scales are kept in millionths.
 const PPM: u64 = 1_000_000;
-
-/// How the scale ramps into a key from the key before it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ease {
-    /// Smoothstep: the scale's slope is zero at both keys (the default).
-    Smooth,
-    /// A straight ramp.
-    Linear,
-    /// The earlier key's scale up to this key's frame, then a jump.
-    Hold,
-}
-
-impl Ease {
-    /// Every ease, in the order the protocol lists them.
-    pub const ALL: [Self; 3] = [Self::Smooth, Self::Linear, Self::Hold];
-
-    /// Parses an `ease` value.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "smooth" => Some(Self::Smooth),
-            "linear" => Some(Self::Linear),
-            "hold" => Some(Self::Hold),
-            _ => None,
-        }
-    }
-
-    /// Stable name (protocol, manifest).
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Smooth => "smooth",
-            Self::Linear => "linear",
-            Self::Hold => "hold",
-        }
-    }
-}
 
 /// One key of a time map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

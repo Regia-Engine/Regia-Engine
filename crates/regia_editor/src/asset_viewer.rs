@@ -326,6 +326,7 @@ pub const fn is_stage_debug_view_supported(mode: regia_render::DebugViewMode) ->
             | DebugViewMode::AmbientOcclusion
             | DebugViewMode::Overdraw
             | DebugViewMode::MipLevel
+            | DebugViewMode::Matcap
     )
 }
 
@@ -873,6 +874,8 @@ pub fn material_summary(part: &ModelPart) -> serde_json::Value {
         "orm_map": m.occlusion_map.as_ref().map(|t| [t.width, t.height]),
         "emissive_map": m.emissive_map.as_ref().map(|t| [t.width, t.height]),
         "thin_film": m.thin_film.is_on().then_some(m.thin_film.factor),
+        "weathering_mask": m.weathering_mask.as_ref().map(|t| [t.width, t.height]),
+        "bent_normal_map": m.bent_normal_map.as_ref().map(|t| [t.width, t.height]),
         "subsurface": m.subsurface.is_on().then_some(m.subsurface.profile.name()),
         "graph": m.surface_graph.is_some(),
         "triangles": part.mesh.indices.len() / 3,
@@ -1189,6 +1192,13 @@ pub fn waveform_image(sound: &DecodedSound, width: usize, height: usize) -> egui
 
 thread_local! {
     /// The editor's audio output for previews (opened on first play; offline when no device).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PREVIEW_AUDIO: std::cell::RefCell<Option<regia_audio::Audio>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1312,6 +1322,8 @@ pub struct AssetViewerState {
     pub lod_strip: Option<LodStrip>,
     /// The texture viewer's size rows, one per enabled platform target (ADR-14937).
     pub texture_targets: crate::texture_targets::TextureTargetReadout,
+    /// The mesh viewer's static attachment points editor state (AST-20, ADR-16599).
+    pub attach_points: crate::mesh_attach_points::AttachPointsUiState,
 }
 
 impl AssetViewerState {
@@ -1335,6 +1347,7 @@ impl AssetViewerState {
         self.texture_view = None;
         self.lod_strip = None;
         self.anim = AnimViewerState::default();
+        self.attach_points.reset();
         match load_asset(root, library, path) {
             Ok(loaded) => self.loaded = loaded,
             Err(err) => {
@@ -1342,6 +1355,17 @@ impl AssetViewerState {
                 self.error = Some(err);
             }
         }
+    }
+}
+
+/// Parts drawn on the preview stage for `lod`: the LOD's visible parts, or the model's
+/// collision layer when the file is hull-only (`parts` empty).
+#[must_use]
+pub(crate) fn preview_parts<'a>(model: &'a LoadedModel, lod: &'a ModelLod) -> &'a [ModelPart] {
+    if lod.parts.is_empty() && !model.collision_parts.is_empty() {
+        &model.collision_parts
+    } else {
+        &lod.parts
     }
 }
 
@@ -1353,7 +1377,13 @@ impl AssetViewerState {
 pub fn load_asset(root: Option<&Path>, library: &MeshLibrary, path: &str) -> Result<Loaded, String> {
     match kind_of(path) {
         Some(AssetKind::Mesh) => {
-            let model = library.model(root, path)?;
+            let model = library.model_with_options(
+                root,
+                path,
+                crate::mesh_source::GltfLoadOptions {
+                    keep_collision_nodes: true,
+                },
+            )?;
             let lods = build_lods(&model);
             Ok(Loaded::Mesh { model, lods })
         }
@@ -1484,13 +1514,14 @@ pub fn asset_viewer_panel(
     };
     ui.heading(&path);
     if let Some(err) = &state.error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(255, 120, 100),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(255, 120, 100),
-            ),
-            err,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, err),
         );
         return;
     }
@@ -1614,12 +1645,15 @@ pub fn asset_viewer_panel(
             if let Some(toast) = &state.helper_toast {
                 ui.weak(toast);
             }
+            crate::mesh_attach_points::mesh_viewer_section(ui, &mut state.attach_points, root, &path);
             crate::preview_scene::preview_scene_controls(ui, &mut state.scene.settings);
             state.scene.tick(ui.ctx());
             let lod = lods.get(state.lod).or_else(|| lods.first());
             if let (Some(device), Some(lod)) = (device, lod) {
-                let placed: Vec<(&ModelPart, Mat4)> =
-                    lod.parts.iter().map(|part| (part, Mat4::IDENTITY)).collect();
+                let placed: Vec<(&ModelPart, Mat4)> = preview_parts(model, lod)
+                    .iter()
+                    .map(|part| (part, Mat4::IDENTITY))
+                    .collect();
                 let image = render_placed_parts_scene(
                     device,
                     &placed,
@@ -1974,25 +2008,29 @@ pub fn overlay_geometry(
                     triangles: Vec::new(),
                 });
             }
-            let options = crate::mesh_source::GltfLoadOptions {
-                keep_collision_nodes: true,
-            };
-            let material = Arc::new(regia_render::LabMaterial::default());
-            let triangles: Vec<[Vec3; 3]> =
-                crate::mesh_source::load_gltf_model_with_options(&full, &material, &|_| true, options)
-                    .map(|m| {
-                        m.collision_parts
-                            .iter()
-                            .flat_map(|part| {
-                                let v = &part.mesh.vertices;
-                                part.mesh.indices.as_chunks::<3>().0.iter().filter_map(move |t| {
-                                    let p = |i: u32| v.get(i as usize).map(|x| Vec3::from_array(x.position));
-                                    Some([p(t[0])?, p(t[1])?, p(t[2])?])
-                                })
-                            })
-                            .collect()
+            let collect_triangles = |parts: &[ModelPart]| -> Vec<[Vec3; 3]> {
+                parts
+                    .iter()
+                    .flat_map(|part| {
+                        let v = &part.mesh.vertices;
+                        part.mesh.indices.as_chunks::<3>().0.iter().filter_map(move |t| {
+                            let p = |i: u32| v.get(i as usize).map(|x| Vec3::from_array(x.position));
+                            Some([p(t[0])?, p(t[1])?, p(t[2])?])
+                        })
                     })
-                    .unwrap_or_default();
+                    .collect()
+            };
+            let triangles: Vec<[Vec3; 3]> = if !model.collision_parts.is_empty() {
+                collect_triangles(&model.collision_parts)
+            } else {
+                let options = crate::mesh_source::GltfLoadOptions {
+                    keep_collision_nodes: true,
+                };
+                let material = Arc::new(regia_render::LabMaterial::default());
+                crate::mesh_source::load_gltf_model_with_options(&full, &material, &|_| true, options)
+                    .map(|m| collect_triangles(&m.collision_parts))
+                    .unwrap_or_default()
+            };
             if !triangles.is_empty() {
                 return Ok(OverlayGeometry::Collision {
                     source: "collision_nodes",
@@ -2122,7 +2160,7 @@ fn cooked_hulls(root: &Path, full: &Path) -> (Vec<Vec<Vec3>>, bool) {
         let name = regia_asset::cooked_file_name(sub.id);
         let Some(file) = caches
             .iter()
-            .find_map(|cache| std::fs::read(cache.join(&name)).ok())
+            .find_map(|cache| regia_asset::cook_set::read(&cache.join(&name)).ok())
         else {
             continue;
         };
@@ -2773,6 +2811,11 @@ pub fn run_helper_requests(ctx: &egui::Context, state: &mut AssetViewerState, wo
         };
         state.sprite_cut.toast = Some(toast);
     }
+    crate::mesh_attach_points::run_pending_viewer_edit(
+        &mut state.attach_points,
+        state.path.as_deref(),
+        world,
+    );
 }
 
 /// `editor.mesh_helper`.
@@ -4596,6 +4639,279 @@ mod tests {
             "overlay": "normals"
         }));
         assert!(refused.error.is_some(), "overlays are refused side by side");
+    }
+
+    fn kib_hull_only_glb() -> Vec<u8> {
+        let hull_a: [f32; 9] = [-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let hull_b: [f32; 18] = [
+            -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+        ];
+        let mut bin: Vec<u8> = hull_a
+            .iter()
+            .chain(hull_b.iter())
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                {
+                    "name": "collision_parent",
+                    "mesh": 0,
+                    "children": [1],
+                    "translation": [10.0, 2.0, 3.0],
+                    "scale": [2.0, 3.0, 1.0]
+                },
+                {
+                    "name": "collision_child",
+                    "mesh": 1,
+                    "translation": [1.0, 0.0, 2.0]
+                }
+            ],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": 0 } }] },
+                { "primitives": [{ "attributes": { "POSITION": 1 } }] }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 72 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5, 0.0, 0.0], "max": [0.5, 1.0, 0.0] },
+                { "bufferView": 1, "componentType": 5126, "count": 6, "type": "VEC3", "min": [-1.0, -1.0, 0.0], "max": [1.0, 1.0, 0.0] }
+            ]
+        });
+        let mut text = serde_json::to_vec(&doc).expect("json");
+        while !text.len().is_multiple_of(4) {
+            text.push(b' ');
+        }
+        let total = 12 + 8 + text.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&text);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    /// The asset viewer opens hull-only glTFs with collision-aware options so hull bounds,
+    /// collision overlay, preview and picking work without requiring a render mesh, while default
+    /// `load_gltf_model` and empty scenes still refuse.
+    #[test]
+    fn kib_model_loader_consumers_asset_viewer_handles_hull_only_bounds_and_pick() {
+        let root = overlay_project("kib-hull-only", "hull_only.glb", &kib_hull_only_glb());
+        std::fs::write(root.join("assets/mixed.glb"), cube_glb([0.0; 3], false, true)).expect("mixed");
+        std::fs::write(
+            root.join("assets/empty.gltf"),
+            serde_json::to_vec(&json!({
+                "asset": { "version": "2.0" },
+                "scene": 0,
+                "scenes": [{ "nodes": [] }]
+            }))
+            .expect("empty"),
+        )
+        .expect("empty");
+
+        let library = MeshLibrary::default();
+        // Default loader still refuses hull-only glTFs.
+        assert!(
+            crate::mesh_source::load_gltf_model(
+                &root.join("assets/hull_only.glb"),
+                &library.default_material()
+            )
+            .is_err(),
+            "default load_gltf_model must keep rejecting hull-only files"
+        );
+        // Empty scene is still refused by the asset viewer.
+        assert!(load_asset(Some(&root), &library, "assets/empty.gltf").is_err());
+
+        // Asset viewer loads hull-only glTFs with hull-derived bounds and collision parts.
+        let mut state = AssetViewerState::default();
+        state.open(Some(&root), &library, "assets/hull_only.glb");
+        assert!(state.error.is_none(), "viewer error: {:?}", state.error);
+        let (model, lods) = match &state.loaded {
+            Loaded::Mesh { model, lods } => (Arc::clone(model), lods.clone()),
+            _ => panic!("hull-only glTF must load as Loaded::Mesh"),
+        };
+        assert!(model.parts.is_empty());
+        assert_eq!(model.triangles(), 0);
+        assert_eq!(model.vertices(), 0);
+        assert_eq!(model.collision_parts.len(), 1);
+        assert_eq!(model.aabb_min.to_array(), [9.0, -1.0, 3.0]);
+        assert_eq!(model.aabb_max.to_array(), [14.0, 5.0, 5.0]);
+        assert_eq!(lods.len(), 1);
+        assert_eq!(lods[0].triangles, 0);
+
+        match overlay_geometry(
+            Some(&root),
+            "assets/hull_only.glb",
+            &model,
+            &lods[0],
+            MeshOverlay::Collision,
+        ) {
+            Ok(OverlayGeometry::Collision {
+                source: "collision_nodes",
+                triangles,
+                ..
+            }) => assert_eq!(triangles.len(), 3),
+            other => panic!("collision overlay on hull-only: {other:?}"),
+        }
+        assert_eq!(
+            overlay_geometry(
+                Some(&root),
+                "assets/hull_only.glb",
+                &model,
+                &lods[0],
+                MeshOverlay::Uv0
+            )
+            .expect_err("no render UVs")
+            .code,
+            "uv_set_missing"
+        );
+
+        // Mixed model keeps visible-only bounds and parts.
+        let (mixed, _) = mesh_of(&root, "assets/mixed.glb");
+        assert_eq!(mixed.parts.len(), 1);
+        assert_eq!(mixed.triangles(), 12);
+        assert_eq!(mixed.aabb_min.to_array(), [-0.5, -0.5, -0.5]);
+        assert_eq!(mixed.aabb_max.to_array(), [0.5, 0.5, 0.5]);
+
+        // Picking through editor.model_pick works on a hull-only glTF without a render mesh.
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        let (_, pick_handler) = crate::model_pick::methods()
+            .into_iter()
+            .find(|(m, _)| m.name == "editor.model_pick")
+            .expect("editor.model_pick");
+        let picked = pick_handler(
+            &mut world,
+            &json!({
+                "path": "assets/hull_only.glb",
+                "width": 160,
+                "height": 120,
+                "x": 80,
+                "y": 60,
+                "yaw": 0.0,
+                "pitch": 0.0,
+                "faces": "both"
+            }),
+        )
+        .expect("model_pick must accept hull-only glTF");
+        assert_eq!(picked["hit"], json!(true), "{picked}");
+        assert_eq!(picked["material"], json!("collision"), "{picked}");
+        let empty_pick = pick_handler(
+            &mut world,
+            &json!({ "path": "assets/empty.gltf", "width": 64, "height": 64, "x": 32, "y": 32 }),
+        );
+        assert!(empty_pick.is_err(), "empty glTF still refused by model_pick");
+
+        // Mixed model picking still rejects targeting a collision node in placements.
+        let mixed_collision_place = pick_handler(
+            &mut world,
+            &json!({
+                "path": "assets/mixed.glb",
+                "width": 64,
+                "height": 64,
+                "x": 32,
+                "y": 32,
+                "placements": [{ "node": 1 }]
+            }),
+        )
+        .expect_err("mixed model collision node is not drawable");
+        assert_eq!(
+            mixed_collision_place
+                .data
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("node_has_no_geometry")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `editor.view_asset` and `editor.model_preview` both accept a hull-only glTF, frame its
+    /// transformed hull bounds, and render visible hull pixels.
+    #[test]
+    fn kib_model_loader_consumers_asset_viewer_previews_hull_only_gltf() {
+        let _guard = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = match RenderDevice::headless() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skip kib_model_loader_consumers_asset_viewer_previews_hull_only_gltf: {err}");
+                return;
+            }
+        };
+        let root = overlay_project("kib-hull-preview", "hull_only.glb", &kib_hull_only_glb());
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(device);
+
+        let (_, view_handler) = crate::viewport_agent::methods()
+            .into_iter()
+            .find(|(m, _)| m.name == "editor.view_asset")
+            .expect("editor.view_asset");
+        let viewed = view_handler(
+            &mut world,
+            &json!({
+                "path": "assets/hull_only.glb",
+                "width": 128,
+                "height": 96,
+                "yaw": 0.0,
+                "pitch": 0.0,
+                "overlay": "collision"
+            }),
+        )
+        .expect("editor.view_asset must open hull-only glTF");
+        assert_eq!(viewed["info"]["parts"], json!(0));
+        assert_eq!(viewed["info"]["triangles"], json!(0));
+        assert_eq!(
+            viewed["info"]["bounds"],
+            json!([[9.0, -1.0, 3.0], [14.0, 5.0, 5.0]])
+        );
+        assert!(viewed["png_base64"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let (_, preview_handler) = crate::model_preview::methods()
+            .into_iter()
+            .find(|(m, _)| m.name == "editor.model_preview")
+            .expect("editor.model_preview");
+        let previewed = preview_handler(
+            &mut world,
+            &json!({
+                "path": "assets/hull_only.glb",
+                "width": 128,
+                "height": 96,
+                "yaw": 0.0,
+                "pitch": 0.0
+            }),
+        )
+        .expect("editor.model_preview must open hull-only glTF");
+        assert_eq!(previewed["bounds"]["min"], json!([9.0, -1.0, 3.0]));
+        assert_eq!(previewed["bounds"]["max"], json!([14.0, 5.0, 5.0]));
+        assert!(
+            previewed["objects"]
+                .as_array()
+                .is_some_and(|objs| !objs.is_empty()),
+            "hull-only preview lists hull objects: {previewed}"
+        );
+        assert!(previewed["png_base64"].as_str().is_some_and(|s| !s.is_empty()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

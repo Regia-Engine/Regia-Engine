@@ -70,7 +70,7 @@ fn current_object(slot: u32) -> ObjectData {
 // A material graph with a world position offset casts the displaced shadow: the material group
 // of the forward pass (its standard block is opaque here; only the graph parameters are read).
 struct GraphMaterial {
-    standard: array<vec4<f32>, 22>,
+    standard: array<vec4<f32>, 23>,
     graph: array<vec4<f32>, 16>,
     shared_bases: vec4<u32>,
 }
@@ -100,7 +100,7 @@ fn graph_clock() -> vec4<f32> {
 
 #ifdef ALPHA_TEST
 // The standard block of `LabMaterial` (`lab_forward.wgsl`), as `translucent_shadow.wgsl` declares
-// it: 22 vec4s, then the table indices on the texture table path.
+// it: 23 vec4s, then the table indices on the texture table path.
 struct MaskMaterial {
     base_color: vec4<f32>,
     factors: vec4<f32>,
@@ -108,6 +108,7 @@ struct MaskMaterial {
     // x = alpha mode (1 mask), y = cutoff
     alpha: vec4<f32>,
     rest: array<vec4<f32>, 18>,
+    uv_tile: vec4<f32>,
 #ifdef TEXTURE_TABLE
     texture_indices: vec4<u32>,
 #endif

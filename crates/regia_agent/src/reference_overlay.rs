@@ -11,9 +11,9 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use regia_app::prelude::*;
+use regia_core::file_stamp::FileIdentity;
 use regia_render::runtime::RuntimeRenderer;
 use regia_render::{ReferenceImage, ReferenceOverlayHandle, ReferenceOverlayMode, ReferenceOverlaySettings};
 use serde_json::{Value, json};
@@ -42,8 +42,8 @@ fn bad_params(reason: &str, message: impl Into<String>, hint: impl Into<String>)
     reasoned(protocol::INVALID_PARAMS, "F0002", reason, message, hint)
 }
 
-/// A loaded file's identity: path, size and modification time.
-type FileKey = (PathBuf, u64, Option<SystemTime>);
+/// A loaded file's key: its path and which version of the file it was.
+type FileKey = (PathBuf, FileIdentity);
 
 /// The overlay's host state: the shared handle and what was loaded.
 #[derive(Resource, Default)]
@@ -165,7 +165,7 @@ pub(crate) fn set_reference_overlay(world: &mut World, params: &Value) -> Result
         "opacity": opacity,
         "split": split,
         "image": handle.image().map(|i| json!({ "width": i.width, "height": i.height })),
-        "loaded_from": state.loaded.as_ref().map(|(p, _, _)| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        "loaded_from": state.loaded.as_ref().map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned())),
         "loads": state.loads,
         "draws": stats.draws,
         "uploads": stats.uploads,
@@ -196,7 +196,7 @@ fn load_image(world: &mut World, text: &str) -> Result<(Arc<ReferenceImage>, Fil
             "give a PNG of at most 4096 x 4096 pixels",
         ));
     }
-    let key = (path.clone(), meta.len(), meta.modified().ok());
+    let key = (path.clone(), FileIdentity::of_metadata(&meta));
     if let Some(state) = world.get_resource::<ReferenceOverlayState>()
         && state.loaded.as_ref() == Some(&key)
         && let Some(image) = state.handle.image()

@@ -273,6 +273,46 @@ fn pause_refusals_rate_limit_4_per_s_burst_8() {
     );
 }
 
+/// One peer's inputs that wait for a control tick are capped, and so are the answers to them.
+#[test]
+fn a_flood_of_inputs_between_control_ticks_is_bounded_per_peer() {
+    let mut a = two_seats(any_player());
+    let t = a.ctl_tick() + 1;
+    let flood = PauseFrame {
+        records: (1..=8)
+            .map(|seq| PauseRecord {
+                kind: PauseRecordKind::Ctl,
+                body: PauseCtlRecord {
+                    seq,
+                    ctl: PauseCtl::Resume,
+                }
+                .encode()
+                .expect("client ctl"),
+            })
+            .collect(),
+    };
+    // The world's last tick was no send tick: the inputs wait.
+    for k in 0..100 {
+        a.receive(PeerId(1), &flood);
+        a.step(t + k, false);
+    }
+    a.receive(PeerId(2), &ctl_frame(1, PauseCtl::Vote { yes: true }));
+    a.step(t + 100, true);
+    let out = a.take_outgoing();
+    let answers = refusals(&out, PeerId(1)).len();
+    assert!(answers <= 32, "{answers} answers to one peer's flood");
+    assert_eq!(refusals(&out, PeerId(2)), vec![(1, "pause_vote_none")]);
+    assert!(
+        a.rejects().refused >= 800,
+        "every input is counted: {:?}",
+        a.rejects()
+    );
+    // The next tick takes inputs again.
+    a.receive(PeerId(1), &ctl_frame(9, PauseCtl::Vote { yes: true }));
+    a.step(t + 101, true);
+    assert_eq!(refusals(&a.take_outgoing(), PeerId(1)).len(), 1);
+}
+
 /// `pause_too_soon` within 5 s of a resume.
 #[test]
 fn pause_refusals_too_soon_after_resume() {

@@ -10,7 +10,7 @@ use regia_core::math::Vec3;
 use regia_ecs::prelude::Entity;
 use regia_framework::character::{
     Character, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState, MovementMode,
-    use_rapier_character_controller,
+    use_physics_character_controller,
 };
 use regia_framework::traversal::{
     CharacterTraversal, FlatWater, Ladder, TraversalEvent, TraversalJumpPoint, TraversalKind,
@@ -32,7 +32,7 @@ fn base_app() -> App {
         .add_plugins(regia_physics::PhysicsPlugin)
         .add_plugins(CharacterPlugin)
         .add_plugins(TraversalPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     app
 }
 

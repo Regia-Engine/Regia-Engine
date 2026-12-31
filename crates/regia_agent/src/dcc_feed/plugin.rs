@@ -4,7 +4,7 @@
 //!
 //! Ingest and apply are exclusive systems. They cost one atomic load while no session exists.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -172,6 +172,19 @@ impl Drop for DccFeedServer {
     }
 }
 
+/// The token an earlier run left in `dir`. The folder comes with the project, so a link (at the
+/// folder or the file), a pipe or a file over the size of a token counts as no token.
+fn saved_token(dir: &Path) -> Option<String> {
+    if dir.symlink_metadata().ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let bytes =
+        regia_core::project_path::read_regular_capped(&dir.join("token"), crate::endpoint::MAX_TOKEN_BYTES)
+            .ok()?;
+    let token = std::str::from_utf8(&bytes).ok()?.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
 impl DccFeedServer {
     /// A server that is not listening yet. The token persists in the project's feed directory;
     /// without a project it lives in memory.
@@ -190,10 +203,7 @@ impl DccFeedServer {
     ) -> Self {
         let token = state_dir
             .as_deref()
-            .map(|dir| dir.join("token"))
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty())
+            .and_then(saved_token)
             .unwrap_or_else(net::new_token);
         let core = FeedCore::new(settings, token);
         let live = core.live_counter();
@@ -350,6 +360,8 @@ pub struct DccFeedRegistry {
     pub textures: BTreeMap<String, FeedTexture>,
     /// Transient clips by name.
     pub clips: BTreeMap<String, FeedClip>,
+    /// The names in `clips` with their size in bytes, least recently pushed first.
+    pub(super) clip_order: VecDeque<(String, u64)>,
     pub(super) buffers: BTreeMap<(Guid, u32), PlayoutBuffer>,
     pub(super) anchors: HashMap<SessionId, f64>,
     pub(super) pending: TickOutput,
@@ -444,4 +456,51 @@ pub(super) fn ingest(world: &mut World) {
     let now = clock.now_s;
     let output = lock(&core).begin_tick(now);
     world.resource_mut::<DccFeedRegistry>().pending = output;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The feed folder comes with the project: a token or remembered-clients entry that is a link, a
+    /// pipe or oversized is not read, and the server makes a token of its own.
+    #[test]
+    fn planted_state_files_are_not_read() {
+        let base = regia_test_utils::unique_temp_dir("dcc-feed-planted-token");
+        let token_of = |dir: &Path| {
+            let server =
+                DccFeedServer::with_state_dir(&DccFeedSettings::default(), None, Some(dir.to_path_buf()));
+            lock(server.core()).token().to_owned()
+        };
+        let make = |name: &str| {
+            let dir = base.join(name);
+            std::fs::create_dir(&dir).expect("dir");
+            dir
+        };
+        let own = make("own");
+        std::fs::write(own.join("token"), "own-token\n").expect("token");
+        assert_eq!(token_of(&own), "own-token");
+
+        std::os::unix::fs::symlink(&own, base.join("linked-dir")).expect("dir link");
+        assert_ne!(token_of(&base.join("linked-dir")), "own-token");
+        let linked = make("linked");
+        std::os::unix::fs::symlink(own.join("token"), linked.join("token")).expect("link");
+        assert_ne!(token_of(&linked), "own-token");
+        let pipe = make("pipe");
+        crate::req_path::plant_fifo(&pipe.join("token"), b"from-a-pipe");
+        assert_ne!(token_of(&pipe), "from-a-pipe");
+        let large = make("large");
+        std::fs::write(large.join("token"), "t".repeat(4096)).expect("large");
+        assert!(token_of(&large).len() < 4096);
+
+        let project = make("project");
+        std::fs::create_dir(project.join(".regia")).expect("state dir");
+        crate::req_path::plant_fifo(
+            &project.join(".regia/dcc_feed.toml"),
+            b"auto_accept = [\"planted\"]",
+        );
+        let clients = crate::dcc_feed::settings::remembered_clients(&project);
+        assert!(clients.is_empty(), "{clients:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

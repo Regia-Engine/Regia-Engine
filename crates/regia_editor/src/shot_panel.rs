@@ -347,7 +347,13 @@ pub fn edit_of_action(action: &CurveAction) -> Option<KeyEdit> {
             },
         },
         // `curve_editor` offers no clean-up tools, so these never arrive here.
-        CurveAction::Scrub(_) | CurveAction::Cleanup { .. } | CurveAction::Retime(_) => return None,
+        CurveAction::Scrub(_)
+        | CurveAction::Cleanup { .. }
+        | CurveAction::Retime(_)
+        | CurveAction::SetMode(..)
+        | CurveAction::SetWeights { .. }
+        | CurveAction::SetTangents { .. }
+        | CurveAction::EulerFilter(_) => return None,
     })
 }
 
@@ -467,10 +473,12 @@ fn document_row(ui: &mut egui::Ui, panel: &mut ShotPanel, world: &mut World) {
         panel.path_text = path;
     }
     ui.horizontal(|ui| {
-        let field = ui.add(egui::TextEdit::singleline(&mut panel.path_text).hint_text(tr!(
-            "ed-shot-panel-project-path-of-a-shots",
-            "project path of a .shots.ron"
-        )));
+        let field = ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_text).hint_text(tr!(
+                "ed-shot-panel-project-path-of-a-shots",
+                "project path of a .shots.ron"
+            )),
+        );
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -546,9 +554,11 @@ fn draw(ui: &mut egui::Ui, panel: &mut ShotPanel, world: &mut World) {
             "No shot sequence is loaded. Open a .shots.ron above."
         ));
         if let Some(error) = &panel.error {
+            let kib_status_color_1 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                error,
+                kib_status_color_1,
+                crate::controls::status_line(crate::theme::Tone::Error, error),
             );
         }
         return;
@@ -588,9 +598,11 @@ fn draw(ui: &mut egui::Ui, panel: &mut ShotPanel, world: &mut World) {
     if let Some(track) = world.get_resource::<ShotPosePanel>().and_then(|p| p.track) {
         pose::draw(ui, world, panel, &sequence, track);
         if let Some(error) = &panel.error {
+            let kib_status_color_2 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                error,
+                kib_status_color_2,
+                crate::controls::status_line(crate::theme::Tone::Error, error),
             );
         }
         return;
@@ -658,9 +670,11 @@ fn draw(ui: &mut egui::Ui, panel: &mut ShotPanel, world: &mut World) {
         }
     }
     if let Some(error) = &panel.error {
+        let kib_status_color_3 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            error,
+            kib_status_color_3,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
 }

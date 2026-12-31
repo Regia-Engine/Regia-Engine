@@ -280,6 +280,21 @@ impl HoleShape {
         }
     }
 
+    /// The axis-aligned rectangle `min_mm..max_mm` in world millimetres `(x, z)` as a hole. The hole of a
+    /// voxel volume is not its domain rectangle but the rings of its cut ([`Self::lattice_rings`]): the cut
+    /// can take triangles round a corner whose centroids lie outside the rectangle (spec 122 § 11.2 item 3).
+    #[must_use]
+    pub fn rect_mm(min_mm: [i64; 2], max_mm: [i64; 2]) -> Self {
+        // Halves of whole millimetres are exact in f64; each value rounds to f32 once.
+        let metres = |mm: i64| (mm as f64 / 2000.0) as f32;
+        let axes = [0, 1];
+        Self::Rect {
+            center: axes.map(|a| metres(min_mm[a] + max_mm[a])),
+            half_extents: axes.map(|a| metres(max_mm[a] - min_mm[a])),
+            rotation_radians: 0.0,
+        }
+    }
+
     /// A mouth cut on the ground lattice as one hole (spec 26 § 2a.4 item 2, ADR-8214): the cut's
     /// ring loops, each a closed list of lattice vertices `(x, z)` (the first not repeated), as one
     /// even-odd polygon. Loops after the first are joined to it by a bridge walked once each way,
@@ -1024,6 +1039,32 @@ impl HolesMask {
         })
     }
 
+    /// World XZ bounding rectangle `(min, max)` enclosing every active footprint in this mask,
+    /// or `None` when the mask is empty.
+    #[must_use]
+    pub fn world_bounds(&self) -> Option<([f32; 2], [f32; 2])> {
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        let mut extend = |b: ([f32; 2], [f32; 2])| {
+            lo[0] = lo[0].min(b.0[0]);
+            lo[1] = lo[1].min(b.0[1]);
+            hi[0] = hi[0].max(b.1[0]);
+            hi[1] = hi[1].max(b.1[1]);
+        };
+        for hole in &self.holes {
+            extend(hole.world_bounds());
+        }
+        for shape in &self.shapes {
+            extend(shape.world_bounds());
+        }
+        for named in &self.named {
+            if named.open {
+                extend(named.shape.world_bounds());
+            }
+        }
+        (lo[0] <= hi[0] && lo[1] <= hi[1]).then_some((lo, hi))
+    }
+
     /// Every footprint that cuts: ellipses first, then `shapes`, then the open named holes
     /// in id order.
     pub fn all_shapes(&self) -> impl Iterator<Item = HoleShape> + '_ {
@@ -1476,17 +1517,29 @@ impl HolesMask {
     /// Writes the mask as a `<map>.holes.ron` document at [`HOLES_FORMAT_VERSION`]
     /// ([`Self::from_holes_ron`] reads it back unchanged).
     ///
+    /// One hole can be left out: the cooked valid-data raster
+    /// ([`crate::SOURCE_VALID_MASK_HOLE_ID`]) when it is over [`MAX_HOLE_RASTER_SIDE`]. It has one
+    /// texel per terrain sample and is rebuilt from the cooked terrain index at every load.
+    ///
     /// # Errors
     ///
     /// The mask is invalid ([`HolesFileError::Invalid`], [`HolesFileError::RasterTooLarge`]),
     /// or serialisation failed.
     pub fn to_holes_ron(&self) -> Result<String, HolesFileError> {
-        self.validate_file()?;
+        let mask = if self.named.iter().any(is_large_source_mask) {
+            let mut authored = self.clone();
+            authored.named.retain(|n| !is_large_source_mask(n));
+            std::borrow::Cow::Owned(authored)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        };
+        mask.validate_file()?;
+        let mask = mask.into_owned();
         let doc = HolesDocument {
             version: HOLES_FORMAT_VERSION,
-            holes: self.holes.clone(),
-            shapes: self.shapes.clone(),
-            named: self.named.clone(),
+            holes: mask.holes,
+            shapes: mask.shapes,
+            named: mask.named,
         };
         ron::ser::to_string_pretty(&doc, regia_core::ron_pretty())
             .map_err(|e| HolesFileError::Parse(e.to_string()))
@@ -1507,6 +1560,13 @@ impl HolesMask {
         self.validate()?;
         Ok(())
     }
+}
+
+/// Whether `hole` is the cooked valid-data raster at a size the file cannot hold.
+fn is_large_source_mask(hole: &NamedHole) -> bool {
+    hole.id == crate::SOURCE_VALID_MASK_HOLE_ID
+        && matches!(&hole.shape, HoleShape::Raster(r)
+            if r.width > MAX_HOLE_RASTER_SIDE || r.height > MAX_HOLE_RASTER_SIDE)
 }
 
 /// Current version of the `<map>.holes.ron` format ([`HolesMask::from_holes_ron`]). Version 2
@@ -2124,6 +2184,21 @@ impl TerrainHoles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_millimetre_rectangle_is_an_axis_aligned_rect_hole() {
+        let shape = HoleShape::rect_mm([-1001, 2000], [3000, 2500]);
+        assert_eq!(
+            shape,
+            HoleShape::Rect {
+                center: [0.9995, 2.25],
+                half_extents: [2.0005, 0.25],
+                rotation_radians: 0.0,
+            }
+        );
+        assert!(shape.contains(-1.0, 2.1) && shape.contains(2.99, 2.4));
+        assert!(!shape.contains(-1.01, 2.1) && !shape.contains(0.0, 2.6));
+    }
 
     /// `ron`'s default pretty config uses
     /// `\r\n` on Windows, so without an explicit `new_line("\n")` the holes file — and the
@@ -3008,5 +3083,47 @@ mod tests {
             handle.applied_mask().is_some_and(|m| m.is_empty()),
             "closed cuts nothing"
         );
+    }
+
+    /// The cooked valid-data raster is one texel per sample, so it passes the file limit on a big
+    /// map. The document then carries the authored holes without it; a mask within the limit is
+    /// written whole, and an authored raster over the limit is still refused.
+    #[test]
+    fn a_large_source_mask_does_not_block_the_authored_holes() {
+        let source = |width: u32| NamedHole {
+            id: crate::SOURCE_VALID_MASK_HOLE_ID.to_owned(),
+            open: true,
+            shape: HoleShape::Raster(HoleRaster {
+                center: [0.0, 0.0],
+                half_extents: [1.0, 1.0],
+                rotation_radians: 0.0,
+                width,
+                height: 2,
+                coverage: vec![0; width as usize * 2],
+            }),
+        };
+        let mut mask = mask_at_origin();
+        mask.set_named(tunnel("mouth", true, 0.0)).expect("mouth");
+        let authored = mask.clone();
+        mask.set_named(source(MAX_HOLE_RASTER_SIDE + 1)).expect("source");
+        let text = mask.to_holes_ron().expect("authored holes are written");
+        assert_eq!(HolesMask::from_holes_ron(&text).expect("read"), authored);
+
+        let mut small = authored.clone();
+        small.set_named(source(MAX_HOLE_RASTER_SIDE)).expect("source");
+        let text = small.to_holes_ron().expect("write");
+        assert_eq!(HolesMask::from_holes_ron(&text).expect("read"), small);
+
+        let mut other = authored;
+        other
+            .set_named(NamedHole {
+                id: "painted".into(),
+                ..source(MAX_HOLE_RASTER_SIDE + 1)
+            })
+            .expect("painted");
+        assert!(matches!(
+            other.to_holes_ron(),
+            Err(HolesFileError::RasterTooLarge { .. })
+        ));
     }
 }

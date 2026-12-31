@@ -7,7 +7,7 @@
 //! - Windows: zip with exe + paks
 //! - Android: APK + AAB with release signing, icons, manifest from project settings
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -189,9 +189,14 @@ pub struct PackageArgs {
     /// profile.
     #[arg(long, default_value_t = false)]
     pub server: bool,
+    /// Add the standalone relay to a server package: `regia-relay`, a sample `regia-relay.toml` and
+    /// `deploy/regia-relay.service`. Off by default. Server packages only.
+    #[arg(long, default_value_t = false)]
+    pub with_relay: bool,
     /// Print one JSON object on one stdout line at the end: `ok`, `artifact` (the package's path),
-    /// `platform`, `profile`, `server`, `lobby_hub`, `dry_run`, `symbols` and `build_info` (paths or null). Every
-    /// other line, the build's included, goes to stderr; a failure prints `ok: false` and `error`
+    /// `platform`, `profile`, `server`, `lobby_hub`, `relay`, `dry_run`, `symbols` and `build_info`
+    /// (paths or null; for an iOS `.ipa` the `build_info.json` in the `.app` beside it). Every other
+    /// line, the build's included, goes to stderr; a failure prints `ok: false` and `error`
     /// (spec 21 § 1, ADR-7217).
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -259,11 +264,19 @@ pub struct PackageArgs {
     /// browser packages always run the pinned `wasm-opt` (spec 141 § 2.1, ADR-11454).
     #[arg(long, default_value_t = false)]
     pub skip_wasm_opt: bool,
+    /// Override `[profiles.<name>] texture_tier` (`NAME=MAX_EDGE_PX`, `0` for full chain;
+    /// ADR-15746). Applies to client packages only.
+    #[arg(
+        long = "texture-tier",
+        value_name = "NAME=MAX_EDGE_PX",
+        conflicts_with_all = ["no_content", "audit_dir", "audit_artifact", "sign_dry_run"]
+    )]
+    pub texture_tier: Option<regia_asset_pipeline::texture_tiers::TextureTier>,
 }
 
 /// The `--json` object of a finished `regia package` (spec 21 § 1, ADR-7217): the package's path as
 /// `artifact` (absolute), what was packaged, and the symbols directory and `build_info.json` beside
-/// or inside it when they exist.
+/// or inside it when they exist (an iOS `.ipa`: the file in the `.app` it was made from).
 pub fn json_result(args: &PackageArgs, artifact: &Path) -> serde_json::Value {
     let artifact = std::path::absolute(artifact).unwrap_or_else(|_| artifact.to_path_buf());
     let symbols = artifact
@@ -279,6 +292,7 @@ pub fn json_result(args: &PackageArgs, artifact: &Path) -> serde_json::Value {
             .join("build_info.json"),
     ]
     .into_iter()
+    .chain(ipa_build_info(args, &artifact))
     .find(|file| file.is_file());
     let path = |p: Option<PathBuf>| p.map(|p| p.display().to_string());
     serde_json::json!({
@@ -288,6 +302,7 @@ pub fn json_result(args: &PackageArgs, artifact: &Path) -> serde_json::Value {
         "profile": args.profile_name,
         "server": args.server,
         "lobby_hub": args.server,
+        "relay": args.server && args.with_relay,
         "dry_run": args.dry_run,
         "symbols": path(symbols),
         "build_info": path(build_info),
@@ -295,6 +310,20 @@ pub fn json_result(args: &PackageArgs, artifact: &Path) -> serde_json::Value {
         "final_audit": final_audit_json(&args.project, &artifact),
         "codecs": codecs_json(args),
     })
+}
+
+/// Where the `.app` beside an iOS `.ipa` keeps its `build_info.json`: an `.ipa` is one file, and the
+/// bundle it holds stays next to it (spec 140 § 5.2). None for every other artifact.
+fn ipa_build_info(args: &PackageArgs, artifact: &Path) -> Option<PathBuf> {
+    let is_ipa = args.platform == Platform::Ios
+        && artifact.extension().is_some_and(|ext| ext == "ipa")
+        && artifact.is_file();
+    if !is_ipa {
+        return None;
+    }
+    let manifest = Manifest::load(&args.project).ok()?;
+    let bundle = package_macos::app_dir_name(&manifest.project.name).ok()?;
+    Some(artifact.parent()?.join(bundle).join("build_info.json"))
 }
 
 /// The profile's part of the package crate's `cargo build` (`--no-default-features`, `--features`)
@@ -329,21 +358,50 @@ fn codec_target(platform: Platform) -> anyhow::Result<regia_cli::package_codecs:
         .with_context(|| format!("the codec report has no target for platform `{name}`"))
 }
 
+/// The exact Rust target triple `regia package` builds for `platform` on this host, when known.
+fn codec_build_triple(platform: Platform) -> Option<String> {
+    match platform {
+        Platform::Linux if cfg!(target_os = "linux") => {
+            Some(format!("{}-unknown-linux-gnu", std::env::consts::ARCH))
+        }
+        Platform::Windows if !cfg!(windows) => Some(WINDOWS_MSVC_TARGET.to_owned()),
+        Platform::Windows if cfg!(target_env = "msvc") => {
+            Some(format!("{}-pc-windows-msvc", std::env::consts::ARCH))
+        }
+        Platform::Windows if cfg!(target_env = "gnu") => {
+            Some(format!("{}-pc-windows-gnu", std::env::consts::ARCH))
+        }
+        Platform::Android => Some("aarch64-linux-android".to_owned()),
+        Platform::Macos => Some("aarch64-apple-darwin".to_owned()),
+        Platform::Ios => Some("aarch64-apple-ios".to_owned()),
+        _ => None,
+    }
+}
+
+/// Evaluates the package codec report using the exact build triple when this host determines it,
+/// else the platform target.
+fn evaluate_codecs(
+    project_dir: &Path,
+    features: &regia_cli::package_codecs::ProfileFeatures,
+    platform: Platform,
+    server: bool,
+) -> anyhow::Result<regia_cli::package_codecs::CodecReport> {
+    use regia_cli::package_codecs as codecs;
+    let engine = codecs::EngineFeatures::built_in()?;
+    if let Some(triple) = codec_build_triple(platform) {
+        codecs::project_report_for_triple(project_dir, features, &triple, server, &engine)
+    } else {
+        codecs::project_report(project_dir, features, &codec_target(platform)?, server, &engine)
+    }
+}
+
 /// `codecs` of `regia package --json` (FI-31, ADR-11474): whether the build links the AV1, Opus and
 /// Vorbis decoders, the default (`"off"`, O-CODEC) and the opt-in feature. A project whose manifests
 /// cannot be read reports `error` beside the default and the opt-in instead of guessing.
 fn codecs_json(args: &PackageArgs) -> serde_json::Value {
     use regia_cli::package_codecs as codecs;
     let (profile, server) = codec_profile_features(&args.project, &args.profile_name, args.server);
-    match codecs::EngineFeatures::built_in().and_then(|engine| {
-        codecs::project_report(
-            &args.project,
-            &profile,
-            &codec_target(args.platform)?,
-            server,
-            &engine,
-        )
-    }) {
+    match evaluate_codecs(&args.project, &profile, args.platform, server) {
         Ok(report) => report.to_json(),
         Err(err) => serde_json::json!({
             "error": format!("{err:#}"),
@@ -359,15 +417,7 @@ fn codecs_json(args: &PackageArgs) -> serde_json::Value {
 fn codecs_dry_run_line(project_dir: &Path, profile: &ResolvedProfile, platform: Platform) -> String {
     use regia_cli::package_codecs as codecs;
     let features = codecs::ProfileFeatures::from_cargo_args(&build_profile::cargo_extra_args(profile));
-    match codecs::EngineFeatures::built_in().and_then(|engine| {
-        codecs::project_report(
-            project_dir,
-            &features,
-            &codec_target(platform)?,
-            profile.server,
-            &engine,
-        )
-    }) {
+    match evaluate_codecs(project_dir, &features, platform, profile.server) {
         Ok(report) => report.summary_line(),
         Err(err) => format!(
             "codecs: unknown ({err:#}; default {}; opt in with the regia feature `{}`)\n",
@@ -416,13 +466,26 @@ fn final_audit_json(project: &Path, artifact: &Path) -> serde_json::Value {
 }
 
 /// `regia package --server` for a platform that has no server build. `main` turns this into exit
-/// code 2 (it also answers `--server --platform macos` before parsing, ADR-8821 item 1).
+/// code 2.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "server_platform_unsupported: `--server` builds Linux and Windows servers only, not {0} \
      (Android and macOS keep listen servers inside the game; spec 76 § 13, ADR-8821)"
 )]
 pub struct ServerPlatformUnsupported(pub &'static str);
+
+/// `--container` with a server package: the server build runs on the host, so the flag would be
+/// ignored and the binary would need this machine's glibc.
+fn container_server_unsupported(profile: package_container::ContainerProfile) -> ContainerError {
+    ContainerError::new(
+        package_container::CONTAINER_PLATFORM_UNSUPPORTED,
+        format!(
+            "--container {} builds Linux client packages; package a server without it (`--glibc \
+             <version>` sets a server's glibc floor)",
+            profile.name()
+        ),
+    )
+}
 
 /// Runs `regia package` and prints the path of the produced package.
 pub fn run(args: &PackageArgs) -> Result<PathBuf> {
@@ -469,6 +532,9 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
                 ),
             )
             .into());
+        }
+        if args.server {
+            return Err(container_server_unsupported(profile).into());
         }
         package_container::validate(&container_request(args, profile))?;
     }
@@ -524,7 +590,15 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
         return Err(ServerPlatformUnsupported(build_profile::platform_name(args.platform)).into());
     }
     if resolved.server {
+        if let Some(profile) = args.container {
+            return Err(container_server_unsupported(profile).into());
+        }
         args.server = true;
+    }
+    if args.with_relay && !args.server {
+        bail!(
+            "--with-relay applies to server packages: add --server or a profile with `target = \"server\"`"
+        );
     }
     // A sealed pak needs its key before the (long) cook and build: refused here when it is
     // missing, and on the build paths that cannot carry it yet (ADR-13430).
@@ -535,6 +609,10 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
         );
     }
     check_content_encryption_preflight(&project_dir, &resolved, args.container.is_some(), args.no_content)?;
+    if args.texture_tier.is_some() && args.platform == Platform::Web {
+        bail!("texture_tier_invalid: --texture-tier does not apply to asset-free web packages");
+    }
+    build_profile::resolve_texture_tier(&resolved, args.texture_tier.as_ref())?;
     args.profile = resolved.cargo;
     let args = &*args;
     // The engine notice's settings, checked before the (long) cook; a release build still pointing at
@@ -921,10 +999,13 @@ fn package_linux(
         project_dir,
         "linux",
         &resolved,
-        &staging,
-        &staging.join("content"),
-        &staging.join("assets"),
+        build_profile::StageTargets {
+            root: &staging,
+            content_dir: &staging.join("content"),
+            assets_dir: &staging.join("assets"),
+        },
         || stage_raw_assets(project_dir, &staging.join("assets"), args.profile, "linux"),
+        args.texture_tier.as_ref(),
     )?;
     let shipped_caches = stage_pipeline_caches(project_dir, args, &staging.join("content"))?;
 
@@ -963,6 +1044,7 @@ fn package_linux(
         prepare_maps(project_dir, &args.prepare_scenes)?,
     );
     insert_render_profile(&mut extra, manifest, "linux");
+    insert_profile_start_level(&mut extra, manifest, &resolved, &staging.join("assets"));
     package_vendor_sdk::insert_records(&mut extra, &vendor_records);
     write_build_info(&staging, project_dir, manifest, extra)?;
 
@@ -1082,8 +1164,15 @@ pub(crate) fn write_tarball(tarball: &Path, parent: &Path, dir: &str) -> Result<
     let part = PathBuf::from(format!("{}.part", tarball.display()));
     // Remove a stale partial left by a previous failed run.
     let _ = std::fs::remove_file(&part);
+    // Windows ships a `tar` that takes drive letters. The one of Git or MSYS, which can come first on
+    // `PATH`, reads `C:` as the name of a remote host.
+    let mut tar = if cfg!(windows) {
+        Command::new(regia_core::program::system_program("tar.exe"))
+    } else {
+        regia_core::program::command("tar")
+    };
     process::run(
-        Command::new("tar").args([
+        tar.args([
             "-czf",
             &part.to_string_lossy(),
             "-C",
@@ -1364,8 +1453,8 @@ fn remap_prefix_flags(
 ///
 /// rustc applies the last matching prefix, so the most specific directories come last.
 ///
-/// Linux binaries also get an `$ORIGIN` rpath: Steam does not put the game directory on the library
-/// path, and `libsteam_api.so` (and any bundled library) ships next to the binary (specs/24 § 3).
+/// Desktop Linux binaries also get an `$ORIGIN` rpath: Steam does not put the game directory on the
+/// library path, and `libsteam_api.so` (and any bundled library) ships next to the binary (specs/24 § 3).
 ///
 /// The home directory is `HOME`, else `USERPROFILE`: a Windows host sets only the latter, and without
 /// it a Windows-built shipping exe kept `C:\Users\<name>\.cargo\registry\…` panic paths (ADR-868).
@@ -1392,7 +1481,7 @@ fn remap_config_paths(
     target_dir: &Path,
 ) -> String {
     let mut flags = remap_prefix_flags(home, cargo_home, workspace, target_dir);
-    if target_triple.contains("-linux-") {
+    if target_triple.contains("-linux-") && !target_triple.contains("-android") {
         flags.push("-Clink-arg=-Wl,-rpath,$ORIGIN".to_string());
     }
     let flags: Vec<String> = flags
@@ -1414,7 +1503,7 @@ pub(crate) fn sbom_triples(target: Option<&str>) -> Vec<String> {
 
 /// The host's target triple (`rustc -vV`), for the host build's `--config target.<triple>` key.
 fn host_triple() -> Option<String> {
-    let out = process::try_output(Command::new("rustc").arg("-vV"))?;
+    let out = process::try_output(regia_core::program::command("rustc").arg("-vV"))?;
     out.lines()
         .find_map(|line| line.strip_prefix("host: "))
         .map(|t| t.trim().to_string())
@@ -1431,7 +1520,7 @@ fn git_revision(project_dir: &Path) -> String {
         return hash;
     }
     process::try_output(
-        Command::new("git")
+        regia_core::program::command("git")
             .args(["rev-parse", "--short", "HEAD"])
             .current_dir(project_dir),
     )
@@ -1514,10 +1603,13 @@ fn package_windows(
         project_dir,
         "windows",
         &resolved,
-        &staging,
-        &staging.join("content"),
-        &staging.join("assets"),
+        build_profile::StageTargets {
+            root: &staging,
+            content_dir: &staging.join("content"),
+            assets_dir: &staging.join("assets"),
+        },
         || stage_raw_assets(project_dir, &staging.join("assets"), args.profile, "windows"),
+        args.texture_tier.as_ref(),
     )?;
     let shipped_caches = stage_pipeline_caches(project_dir, args, &staging.join("content"))?;
 
@@ -1542,6 +1634,7 @@ fn package_windows(
         prepare_maps(project_dir, &args.prepare_scenes)?,
     );
     insert_render_profile(&mut extra, manifest, "windows");
+    insert_profile_start_level(&mut extra, manifest, &resolved, &staging.join("assets"));
     package_vendor_sdk::insert_records(&mut extra, &vendor_records);
     if args.sign {
         extra.extend(sign_windows_exes(manifest, &[staging.join(&exe_name)])?);
@@ -1671,9 +1764,33 @@ fn run_macos_tool(command: &[String], hint: &str) -> Result<()> {
     let Some((program, rest)) = command.split_first() else {
         bail!("empty command");
     };
-    process::run(Command::new(program).args(rest), hint)
+    process::run(regia_core::program::command_at(program).args(rest), hint)
         .with_context(|| package_macos::shell_line(command))?;
     Ok(())
+}
+
+/// The `Info.plist` of the project's macOS bundle: the project's identity and what
+/// `[platforms.macos]` and the game's dependencies say it uses.
+fn macos_info_plist(
+    project_dir: &Path,
+    manifest: &Manifest,
+    executable: &str,
+    identifier: String,
+    short_version: String,
+) -> Result<String> {
+    let macos = &manifest.platforms.macos;
+    // The iOS rule: a camera text alone asks for the handoff too.
+    let handoff = package_ios::handoff_enabled(project_dir, macos.handoff) || macos.camera_usage.is_some();
+    package_macos::info_plist(&package_macos::BundleInfo {
+        name: manifest.project.name.clone(),
+        executable: executable.to_owned(),
+        identifier,
+        short_version,
+        build_number: manifest.project.build_number,
+        microphone_usage: package_macos::microphone_usage(project_dir, macos.microphone_usage.as_deref()),
+        handoff_camera_usage: handoff
+            .then(|| package_ios::camera_usage_text(macos.camera_usage.as_deref()).to_owned()),
+    })
 }
 
 /// `dist/macos/<Name>.app` (`Contents/MacOS/<exe>`, `Contents/Resources/{content, assets,
@@ -1728,10 +1845,13 @@ fn package_macos(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) ->
         project_dir,
         "macos",
         &resolved,
-        &flat,
-        &flat.join("content"),
-        &flat.join("assets"),
+        build_profile::StageTargets {
+            root: &flat,
+            content_dir: &flat.join("content"),
+            assets_dir: &flat.join("assets"),
+        },
         || stage_raw_assets(project_dir, &flat.join("assets"), args.profile, "macos"),
+        args.texture_tier.as_ref(),
     )?;
     let shipped_caches = stage_pipeline_caches(project_dir, args, &flat.join("content"))?;
     copy_notices(
@@ -1750,23 +1870,14 @@ fn package_macos(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) ->
     extra.insert("macos_min".into(), package_macos::MIN_MACOS.into());
     extra.insert("signature".into(), "adhoc".into());
     insert_render_profile(&mut extra, manifest, "macos");
+    insert_profile_start_level(&mut extra, manifest, &resolved, &flat.join("assets"));
     write_build_info(&flat, project_dir, manifest, extra)?;
 
     // Hygiene on the flat staging, with the same staging-relative paths as Linux and Windows.
     let content_key = build_profile::profile_content_key(project_dir, &resolved)?;
     check_package_hygiene(project_dir, &flat, args.profile, content_key.as_ref())?;
 
-    let plist = package_macos::info_plist(&package_macos::BundleInfo {
-        name: manifest.project.name.clone(),
-        executable: exe_name.clone(),
-        identifier,
-        short_version,
-        build_number: manifest.project.build_number,
-        microphone_usage: package_macos::microphone_usage(
-            project_dir,
-            manifest.platforms.macos.microphone_usage.as_deref(),
-        ),
-    })?;
+    let plist = macos_info_plist(project_dir, manifest, &exe_name, identifier, short_version)?;
     let icon = macos_icon(project_dir, manifest)?;
     let icns = package_macos::write_icns(&icon)?;
     package_macos::assemble_app(&flat, &paths.app, &exe_name, &plist, &icns)?;
@@ -1892,8 +2003,11 @@ fn unix_now() -> i64 {
 fn read_ios_profile(path: &Path) -> Result<(package_ios::ProfileInfo, Vec<u8>)> {
     let command = package_ios::decode_profile_command(path);
     let (program, rest) = command.split_first().context("empty command")?;
-    let (xml, _) = process::output(Command::new(program).args(rest), "`security` is part of macOS")
-        .with_context(|| format!("decoding the provisioning profile {}", path.display()))?;
+    let (xml, _) = process::output(
+        regia_core::program::command_at(program).args(rest),
+        "`security` is part of macOS",
+    )
+    .with_context(|| format!("decoding the provisioning profile {}", path.display()))?;
     let info = package_ios::parse_profile_plist(&xml)
         .with_context(|| format!("reading the provisioning profile {}", path.display()))?;
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -2043,9 +2157,6 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     let exe_name = target_pkg.bin.clone();
     let staged_exe = flat.join(&exe_name);
     std::fs::copy(&binary, &staged_exe)?;
-    // The SDK stamp (ADR-10753 § 1) before symbols and signing: UIKit refuses a scene-less app
-    // linked against SDK 27+, and winit 0.30 has no UIScene life cycle yet.
-    run_ios_tool(&package_ios::sdk_stamp_command(&staged_exe, target))?;
     keep_shipping_symbols(&binary, &staged_exe, &out_dir, args.profile, SymbolFormat::Dsym)?;
     if args.profile == Profile::Shipping {
         let workspace = cargo_workspace_root(project_dir)?;
@@ -2057,10 +2168,13 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
         project_dir,
         "ios",
         &resolved,
-        &flat,
-        &flat.join("content"),
-        &flat.join("assets"),
+        build_profile::StageTargets {
+            root: &flat,
+            content_dir: &flat.join("content"),
+            assets_dir: &flat.join("assets"),
+        },
         || stage_raw_assets(project_dir, &flat.join("assets"), args.profile, "ios"),
+        args.texture_tier.as_ref(),
     )?;
     copy_notices(
         &flat,
@@ -2070,15 +2184,21 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     )?;
 
     let agent = resolved.allow_agent() || args.profile == Profile::Dev;
-    let local_network = match ios.local_network()? {
+    let handoff = package_ios::handoff_enabled(project_dir, ios.handoff) || ios.camera_usage.is_some();
+    let agent_local_network = match ios.local_network()? {
         crate::manifest::IosLocalNetwork::Always => true,
         crate::manifest::IosLocalNetwork::Dev => agent,
         crate::manifest::IosLocalNetwork::Never => false,
     };
+    let local_network = agent_local_network || handoff;
+    let default_local_network_usage = if handoff {
+        package_ios::DEFAULT_HANDOFF_LOCAL_NETWORK_USAGE
+    } else {
+        package_ios::DEFAULT_LOCAL_NETWORK_USAGE
+    };
     let mut extra = serde_json::Map::new();
     extra.insert("ios_min".into(), package_ios::MIN_IOS.into());
     extra.insert("ios_target".into(), target.name().into());
-    extra.insert("ios_sdk_stamp".into(), package_ios::SDK_STAMP.into());
     extra.insert("audio_session".into(), audio_session.name().into());
     extra.insert(
         "signature".into(),
@@ -2096,6 +2216,7 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
         );
     }
     insert_render_profile(&mut extra, manifest, "ios");
+    insert_profile_start_level(&mut extra, manifest, &resolved, &flat.join("assets"));
     write_build_info(&flat, project_dir, manifest, extra)?;
     let content_key = build_profile::profile_content_key(project_dir, &resolved)?;
     check_package_hygiene(project_dir, &flat, args.profile, content_key.as_ref())?;
@@ -2114,10 +2235,13 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .unwrap_or(package_ios::DEFAULT_LOCAL_NETWORK_USAGE)
+                .unwrap_or(default_local_network_usage)
                 .to_owned()
         }),
         microphone_usage: package_macos::microphone_usage(project_dir, ios.microphone_usage.as_deref()),
+        camera_usage: handoff.then(|| package_ios::camera_usage_text(ios.camera_usage.as_deref()).to_owned()),
+        handoff_bonjour: handoff,
+        agent_bonjour: agent_local_network,
     })?;
     let icon = ios_icon(project_dir, manifest)?;
     let icons = package_ios::icon_pngs(&icon, devices)?;
@@ -2160,7 +2284,7 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
         package_ios::Signing::AdHoc => Vec::new(),
     };
     process::run_redacted(
-        Command::new(program).args(rest),
+        regia_core::program::command_at(program).args(rest),
         "Install Xcode; a device build needs your signing identity in the keychain (`regia doctor --platform ios`)",
         &secrets,
     )
@@ -2384,42 +2508,42 @@ fn macos_icon(project_dir: &Path, manifest: &Manifest) -> Result<image::DynamicI
 }
 
 /// Zips `staging` (the directory `dir` under `out_dir`) into `zip_path`, replacing an old archive.
+/// The archiver writes a partial file beside `zip_path` that is renamed into place when it is
+/// complete, so a failed run keeps the old archive.
 pub(crate) fn write_zip(zip_path: &Path, out_dir: &Path, staging: &Path, dir: &str) -> Result<()> {
     if !staging.join("sbom.json").is_file() {
         bail!("package SBOM missing from archive staging directory");
     }
-    // Remove existing zip if present.
-    let _ = std::fs::remove_file(zip_path);
-    // Use platform-appropriate zip command.
-    let zip_result = if cfg!(windows) {
-        process::try_output(
-            Command::new("powershell")
-                .args([
-                    "-Command",
-                    &format!(
-                        "Compress-Archive -Path {} -DestinationPath {}",
-                        powershell_quote(&staging.to_string_lossy()),
-                        powershell_quote(&zip_path.to_string_lossy())
-                    ),
-                ])
-                .current_dir(out_dir),
-        )
-    } else {
-        process::try_output(
-            Command::new("zip")
-                .args(["-r", &zip_path.to_string_lossy(), dir])
-                .current_dir(out_dir),
-        )
+    // Absolute paths: the archiver runs in `out_dir`, which would resolve a relative one again. The
+    // partial name ends in `.zip` because `tar -a` picks the format from it and `zip` appends one to a
+    // name without it.
+    let absolute = |path: &Path| {
+        std::path::absolute(path).with_context(|| format!("resolving the path {}", path.display()))
     };
-    if zip_result.is_none() {
-        bail!(
-            "creating {} failed: the `{}` tool is missing or exited with an error. Install it, or run \
-             with `--format dir` to get the staged directory",
-            zip_path.display(),
-            if cfg!(windows) { "powershell" } else { "zip" }
-        );
+    let part = absolute(&zip_path.with_extension("part.zip"))?;
+    // A stale partial of a stopped run: `zip` would add to it.
+    let _ = std::fs::remove_file(&part);
+    let mut cmd = if cfg!(windows) {
+        // The `tar` that comes with Windows is bsdtar: `-a` picks the zip format from the name.
+        let mut cmd = Command::new(regia_core::program::system_program("tar.exe"));
+        cmd.args(["-a", "-c", "-f"]).arg(&part).arg(dir);
+        cmd
+    } else {
+        let mut cmd = regia_core::program::command("zip");
+        cmd.arg("-r").arg(&part).arg(dir);
+        cmd
+    };
+    let written = process::output(
+        cmd.current_dir(out_dir),
+        "Install it, or run with `--format dir` to get the staged directory",
+    )
+    .and_then(|_| {
+        std::fs::rename(&part, zip_path).with_context(|| format!("moving {} into place", part.display()))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    Ok(())
+    written.with_context(|| format!("creating {}", zip_path.display()))
 }
 
 /// The asset packs of the chunked Android cook in `pak_dir` (none without a content manifest).
@@ -2462,11 +2586,6 @@ fn stage_asset_packs(pak_dir: &Path, gradle_dir: &Path, packs: &[AssetPackModule
             .with_context(|| format!("staging asset pack {} ({})", pack.pack, pack.file))?;
     }
     Ok(())
-}
-
-/// A PowerShell single-quoted string literal: embedded `'` are doubled.
-fn powershell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2566,25 +2685,42 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     if args.no_content {
         ndk_args.extend(["--features".into(), android_dev_features(project_dir).into()]);
     }
-    if args.profile == Profile::Shipping {
-        for value in shipping_profile_config(&workspace_root) {
-            ndk_args.push("--config".into());
-            ndk_args.push(value.into());
+    let resolved = build_profile::resolve(manifest, &args.profile_name)?;
+    ndk_args.extend(
+        build_profile::cargo_extra_args(&resolved)
+            .into_iter()
+            .map(OsString::from),
+    );
+    let mut ndk_cmd = regia_core::program::command("cargo");
+    scrub_outer_cargo_pkg_env(&mut ndk_cmd);
+    // Remaps are per target triple; the shipping profile and the identity are the same for every ABI.
+    for (index, triple) in android
+        .abis
+        .iter()
+        .filter_map(|abi| toolchain::abi_triple(abi))
+        .enumerate()
+    {
+        let BuildEnv {
+            env,
+            remap,
+            profile_config,
+        } = package_build_env(project_dir, &workspace_root, args.profile, Some(triple))?;
+        let shared = if index == 0 { profile_config } else { Vec::new() };
+        for value in remap.into_iter().chain(shared) {
+            ndk_args.extend(["--config".into(), value.into()]);
         }
+        ndk_cmd.envs(env);
     }
-    let mut ndk_cmd = Command::new("cargo");
     let content_key = if args.no_content {
         None
     } else {
-        build_profile::profile_content_key(
-            project_dir,
-            &build_profile::resolve(manifest, &args.profile_name)?,
-        )?
+        build_profile::profile_content_key(project_dir, &resolved)?
     };
     build_profile::embed_content_key(&mut ndk_cmd, content_key.as_ref());
+    ndk_cmd.args(ndk_args);
+    carry_remaps_beside_inherited_rustflags(&mut ndk_cmd)?;
     process::run(
         ndk_cmd
-            .args(ndk_args)
             .current_dir(&workspace_root)
             .env("ANDROID_HOME", &sdk)
             .env("ANDROID_NDK_HOME", &ndk),
@@ -2660,10 +2796,13 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
             project_dir,
             "android",
             &resolved,
-            &apk_assets,
-            &apk_assets.join("content"),
-            &apk_assets,
+            build_profile::StageTargets {
+                root: &apk_assets,
+                content_dir: &apk_assets.join("content"),
+                assets_dir: &apk_assets,
+            },
             || stage_raw_assets(project_dir, &apk_assets, args.profile, "android"),
+            args.texture_tier.as_ref(),
         )?;
     }
     let sbom_targets: Vec<String> = android
@@ -2681,6 +2820,14 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     // The package's build facts, with the platform's render profile, beside the content (ADR-2631).
     let mut build_info_extra = serde_json::Map::new();
     insert_render_profile(&mut build_info_extra, manifest, "android");
+    if args.no_content {
+        // Without content there is no level to start in and no loading screen to show: the dev
+        // launch names its own.
+        build_info_extra.insert("startup_level".into(), "".into());
+        build_info_extra.insert("loading_screen".into(), "".into());
+    } else {
+        insert_profile_start_level(&mut build_info_extra, manifest, &resolved, &apk_assets);
+    }
     write_build_info(&apk_assets, project_dir, manifest, build_info_extra)?;
     // 3a'. Pack chunks into their asset-pack modules (never into the base module).
     stage_asset_packs(&pak_dir, &gradle_dir, &packs)?;
@@ -2909,7 +3056,7 @@ fn ensure_paks(project_dir: &std::path::Path, _manifest: &Manifest, args: &Packa
     {
         super::content::check_project_integrity(
             project_dir,
-            &regia_asset::cooked_cache_dir(project_dir, platform),
+            &super::settled_cache_dir(project_dir, platform),
         )?;
         tracing::info!(pak=%base_pak.display(), "paks exist and are up to date, skipping cook");
         return Ok(());
@@ -2938,7 +3085,7 @@ fn ensure_paks(project_dir: &std::path::Path, _manifest: &Manifest, args: &Packa
     prune_asset_db(project_dir)?;
 
     // Generate pak files.
-    let cache_dir = regia_asset::cooked_cache_dir(project_dir, platform);
+    let cache_dir = super::settled_cache_dir(project_dir, platform);
     // One pak per `[cook.chunks]` rule (only `base.fpak` without rules) plus the content manifest
     // (specs/40).
     match super::content::pack_project_chunks(
@@ -2983,7 +3130,7 @@ impl PackOptions {
     pub(crate) fn for_package(project_dir: &Path, platform: &str) -> Self {
         Self {
             compress: true,
-            gpu_meshes: regia_asset_pipeline::gpu_meshes_for(&regia_asset::cooked_cache_dir(
+            gpu_meshes: regia_asset_pipeline::gpu_meshes_for(&super::settled_cache_dir(
                 project_dir,
                 platform,
             )),
@@ -3613,7 +3760,7 @@ fn is_outer_cargo_pkg_env(name: &str) -> bool {
 /// Removes outer-crate Cargo variables from `cmd`'s environment while keeping every Cargo
 /// configuration variable (`CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_*`, `CARGO_PROFILE_*`,
 /// `CARGO_INCREMENTAL`, `CARGO_TARGET_<TRIPLE>_*`, etc.).
-fn scrub_outer_cargo_pkg_env(cmd: &mut Command) {
+pub(crate) fn scrub_outer_cargo_pkg_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if let Some(name) = key.to_str()
             && is_outer_cargo_pkg_env(name)
@@ -3636,11 +3783,46 @@ fn run_cargo_build(
         BuildTool::Zigbuild => "Install cargo-zigbuild (`cargo install --locked cargo-zigbuild`) and zig",
         BuildTool::Cargo => "Install Rust from https://rustup.rs",
     };
-    let mut cmd = Command::new("cargo");
+    let mut cmd = regia_core::program::command("cargo");
     scrub_outer_cargo_pkg_env(&mut cmd);
     cmd.envs(call.env.iter().map(|(name, value)| (*name, value.as_str())));
     build_profile::embed_content_key(&mut cmd, content_key);
-    process::run(cmd.args(&call.args).current_dir(&call.workspace), hint).context("building the binary")?;
+    cmd.args(&call.args).current_dir(&call.workspace);
+    regia_platform::build_jobs::limit(&mut cmd, &call.workspace);
+    carry_remaps_beside_inherited_rustflags(&mut cmd)?;
+    process::run(&mut cmd, hint).context("building the binary")?;
+    Ok(())
+}
+
+/// Keeps the path remaps of `cmd`'s `--config target.<triple>.rustflags=[…]` arguments in effect
+/// when this process's environment has `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`. Cargo reads
+/// either variable instead of the configured flags, not beside them, so the child gets one
+/// `CARGO_ENCODED_RUSTFLAGS`: the inherited flags, then every configured flag once (several
+/// Android ABIs share theirs). Without the variables, or without such an argument, nothing changes.
+fn carry_remaps_beside_inherited_rustflags(cmd: &mut Command) -> Result<()> {
+    let mut configured: Vec<String> = Vec::new();
+    for arg in cmd.get_args().filter_map(OsStr::to_str) {
+        if arg.starts_with("target.") && arg.contains(".rustflags=") {
+            for flag in build_env::remap_flags(arg)?.1 {
+                if !configured.contains(&flag) {
+                    configured.push(flag);
+                }
+            }
+        }
+    }
+    if configured.is_empty() {
+        return Ok(());
+    }
+    let inherited = package_web::env_rustflags(
+        std::env::var_os("CARGO_ENCODED_RUSTFLAGS"),
+        std::env::var_os("RUSTFLAGS"),
+    )
+    .context("package_rustflags_invalid: the inherited compiler flags cannot carry the path remaps")?;
+    if let Some(mut flags) = inherited {
+        flags.extend(configured);
+        cmd.env_remove("RUSTFLAGS")
+            .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"));
+    }
     Ok(())
 }
 
@@ -3887,24 +4069,23 @@ fn raw_ability_stripped(rel: &str) -> String {
 /// Copy the project's raw (non-cookable) assets into `dest`, preserving their `assets/`-relative
 /// paths. Cookable sources are skipped (they are cooked into the pak); `.meta` sidecars are skipped.
 /// Returns the number of files copied.
-/// Stages paks and raw assets, then runs `ship_check` (see [`build_profile::stage_content`]).
+/// Stages paks and raw assets, then runs `ship_check` (see
+/// [`build_profile::stage_content_with_texture_tier`]).
 fn stage_content(
     project_dir: &Path,
     platform: &str,
     profile: &ResolvedProfile,
-    root: &Path,
-    content_dir: &Path,
-    assets_dir: &Path,
+    targets: build_profile::StageTargets<'_>,
     copy_plain_raw: impl FnOnce() -> Result<usize>,
+    texture_tier_override: Option<&regia_asset_pipeline::texture_tiers::TextureTier>,
 ) -> Result<()> {
-    build_profile::stage_content(
+    build_profile::stage_content_with_texture_tier(
         project_dir,
         platform,
         profile,
-        root,
-        content_dir,
-        assets_dir,
+        targets,
         copy_plain_raw,
+        texture_tier_override,
     )
 }
 
@@ -3939,18 +4120,80 @@ struct LevelStaging {
     strip_tests: bool,
     /// The project's sources by asset id.
     index: regia_framework::level_assets::LevelSourceIndex,
+    dest: PathBuf,
+    sources: regia_asset::AssetManifest,
     /// The platform tag the package is for: picks the audio quality (`audio_cook.toml`).
     platform: String,
 }
 
 impl LevelStaging {
     /// The staging of the project's `assets` for `profile`.
-    fn new(assets: &Path, profile: Profile, platform: &str) -> Self {
+    fn new(assets: &Path, dest: &Path, profile: Profile, platform: &str) -> Self {
         Self {
+            dest: dest.to_path_buf(),
+            sources: regia_asset::AssetManifest::default(),
             platform: platform.to_string(),
             strip_tests: profile == Profile::Shipping,
             index: regia_framework::level_assets::LevelSourceIndex::scan(assets),
         }
+    }
+
+    /// Only staged paths belong in the mount index, including folded directory levels.
+    fn record(&mut self, out: &Path, meta: &Path, type_path: &str) -> Result<()> {
+        if !std::fs::symlink_metadata(meta)?.is_file() {
+            bail!("expected a regular sidecar at {}", meta.display());
+        }
+        let sidecar = regia_asset::MetaSidecar::from_ron(&std::fs::read(meta)?)
+            .with_context(|| format!("reading {}", meta.display()))?;
+        let path = out
+            .strip_prefix(&self.dest)?
+            .to_str()
+            .context("invalid asset path")?
+            .replace('\\', "/");
+        regia::platform::VfsPath::new(regia::platform::MountPoint::Assets, &path)
+            .with_context(|| format!("invalid mounted path {path}"))?;
+        self.sources.entries.push(regia_asset::ManifestEntry {
+            path,
+            id: sidecar.id,
+            type_path: type_path.into(),
+        });
+        Ok(())
+    }
+
+    /// One message per staged file whose id an earlier path already has. The game loads the first
+    /// path in sorted order, so a copied sidecar does not stop the package.
+    fn doubled_ids(&self) -> Vec<String> {
+        let mut entries: Vec<_> = self.sources.entries.iter().collect();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut kept = std::collections::BTreeMap::new();
+        let mut doubled = Vec::new();
+        for entry in entries {
+            let first = *kept.entry(entry.id.0).or_insert(entry.path.as_str());
+            if first != entry.path {
+                doubled.push(format!(
+                    "assets/{first} and assets/{} have the same asset id {}: the game loads the first; give \
+                     the other its own .meta id",
+                    entry.path, entry.id.0
+                ));
+            }
+        }
+        doubled
+    }
+
+    fn write_sources(&self) -> Result<usize> {
+        use std::io::Write;
+        if self.sources.entries.is_empty() {
+            return Ok(0);
+        }
+        for message in self.doubled_ids() {
+            tracing::warn!(target: "regia_cli", "{message}");
+        }
+        let path = self.dest.join("level_sources.bin");
+        let bytes = self.sources.to_postcard()?;
+        std::fs::File::create_new(&path)
+            .and_then(|mut file| file.write_all(&bytes))
+            .with_context(|| format!("creating the level index at {}", path.display()))?;
+        Ok(1)
     }
 
     /// Whether the raw file `name` ships: the bound definitions travel inside the levels, and a
@@ -3982,7 +4225,7 @@ fn level_needs_staging(text: &str) -> bool {
 }
 
 /// Writes the level at `source` (either form) to `out` as the package ships it.
-fn stage_level(source: &Path, out: &Path, staging: &LevelStaging) -> Result<()> {
+fn stage_level(source: &Path, out: &Path, staging: &mut LevelStaging) -> Result<()> {
     if regia_scene::level_variant::is_level_variant_path(source) {
         return stage_level_variant(source, out, staging);
     }
@@ -3996,6 +4239,7 @@ fn stage_level(source: &Path, out: &Path, staging: &LevelStaging) -> Result<()> 
         .into_iter()
         .find(|meta| meta.is_file())
     {
+        staging.record(out, &meta, "regia_scene::level::Level")?;
         std::fs::copy(&meta, regia_asset::meta_path_for(out))?;
     }
     // A level with layer files (ADR-7792) ships them folded in: the layer files stay out.
@@ -4023,9 +4267,10 @@ fn stage_level(source: &Path, out: &Path, staging: &LevelStaging) -> Result<()> 
 /// The cook hook of level variants (ADR-7823): a package has no `.meta` index to find a base by,
 /// so a `.levelvariant.ron` ships flattened under its own name (the resolved level as a scene
 /// file, which the runtime loader reads as such), staged like any level, with its sidecar.
-fn stage_level_variant(source: &Path, out: &Path, staging: &LevelStaging) -> Result<()> {
+fn stage_level_variant(source: &Path, out: &Path, staging: &mut LevelStaging) -> Result<()> {
     let meta = regia_asset::meta_path_for(source);
     if meta.is_file() {
+        staging.record(out, &meta, "regia_scene::level::Level")?;
         std::fs::copy(&meta, regia_asset::meta_path_for(out))?;
     }
     let id = regia_framework::level_assets::level_id_of(source).0;
@@ -4130,6 +4375,7 @@ fn stage_raw_assets(project_dir: &Path, dest: &Path, profile: Profile, platform:
         sidecars.extend(authoring_ftl_files(
             &project_dir.join(super::loc::LOCALIZATION_DIR),
         ));
+        count += stage_script_font_pack(dest, shipped)?;
     }
     // Conversations ship cooked (`<id>.convc`, spec 56 § 4.3) for the shipped locales.
     let cooked = stage_conversations(project_dir, dest, shipped.as_deref())?;
@@ -4145,8 +4391,9 @@ fn stage_raw_assets(project_dir: &Path, dest: &Path, profile: Profile, platform:
     if indexed == 0 {
         count += stage_empty_media_index(dest, platform)?;
     }
-    let staging = LevelStaging::new(&assets, profile, platform);
-    copy_raw_assets_rec(&assets, &assets, dest, &sidecars, &staging, &mut count)?;
+    let mut staging = LevelStaging::new(&assets, dest, profile, platform);
+    copy_raw_assets_rec(&assets, &assets, dest, &sidecars, &mut staging, &mut count)?;
+    count += staging.write_sources()?;
     Ok(count)
 }
 
@@ -4162,7 +4409,7 @@ pub(crate) fn stage_raw_files(
 ) -> Result<usize> {
     use regia_scene::level_dir::{LEVEL_DIR_SUFFIX, LEVEL_FILE_SUFFIX};
     let assets = project_dir.join("assets");
-    let staging = LevelStaging::new(&assets, profile, platform);
+    let mut staging = LevelStaging::new(&assets, dest, profile, platform);
     let mut folded = std::collections::BTreeSet::new();
     let mut count = 0;
     for rel in only {
@@ -4192,18 +4439,19 @@ pub(crate) fn stage_raw_files(
             std::fs::create_dir_all(parent)?;
         }
         if let Some(dir) = level_dir {
-            stage_level(&assets.join(dir), &out, &staging)?;
+            stage_level(&assets.join(dir), &out, &mut staging)?;
         } else if name.ends_with(LEVEL_FILE_SUFFIX)
             || name.ends_with(regia_scene::level_variant::LEVEL_VARIANT_SUFFIX)
         {
-            stage_level(&assets.join(rel), &out, &staging)?;
+            stage_level(&assets.join(rel), &out, &mut staging)?;
         } else {
             let from = assets.join(rel);
-            copy_shipped_file(&assets, &from, &out, &staging.platform)
+            copy_shipped_file(&assets, &from, &out, &mut staging)
                 .with_context(|| format!("copying {}", from.display()))?;
         }
         count += 1;
     }
+    count += staging.write_sources()?;
     // A named profile's package needs the media index as much as the default one does (the
     // Android runtime extracts exactly the listed files). It lists the media this closure staged,
     // stamped from the staged bytes. Like `stage_raw_assets`, an Android closure without media
@@ -4346,6 +4594,35 @@ fn stage_loc_bundles(project_dir: &Path, dest: &Path) -> Result<Option<Vec<Strin
     }
 }
 
+/// Pulls only the optional CJK/Indic script pack fonts (plus OFL notices and a trimmed `pack.ron`)
+/// required by `shipped_locales` into `dest/fonts/script-pack/` (ADR-15348).
+///
+/// Projects whose locales need no optional pack fonts stage zero files. When a needed pack font
+/// is missing because the optional pack is not installed, logs a clear actionable warning.
+fn stage_script_font_pack(dest: &Path, shipped_locales: &[String]) -> Result<usize> {
+    use regia_ui::script_pack::{SCRIPT_PACK_MANIFEST_FILE, default_install_dir};
+    let pack_dir = default_install_dir().filter(|dir| dir.join(SCRIPT_PACK_MANIFEST_FILE).is_file());
+    stage_script_font_pack_from(dest, shipped_locales, pack_dir.as_deref())
+}
+
+fn stage_script_font_pack_from(
+    dest: &Path,
+    shipped_locales: &[String],
+    pack_dir: Option<&Path>,
+) -> Result<usize> {
+    use regia_ui::script_pack::{required_font_ids_for_locales, stage_pack_for_locales};
+    if required_font_ids_for_locales(shipped_locales).is_empty() {
+        return Ok(0);
+    }
+    let report = stage_pack_for_locales(pack_dir, dest, shipped_locales)
+        .context("staging optional script font pack for export")?;
+    if let Some(msg) = &report.missing_message {
+        tracing::warn!(target: "regia_cli", "{msg}");
+        eprintln!("warning: {msg}");
+    }
+    Ok(report.staged_files.len())
+}
+
 /// Cooks every `assets/conversations/<id>.conv.ron` into `dest/conversations/<id>.convc` for the staged
 /// locales (the shipped bundle locales, else the source locale) and returns the cooked ids.
 ///
@@ -4428,7 +4705,7 @@ fn copy_raw_assets_rec(
     dir: &Path,
     dest: &Path,
     sidecars: &std::collections::BTreeSet<PathBuf>,
-    staging: &LevelStaging,
+    staging: &mut LevelStaging,
     count: &mut usize,
 ) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
@@ -4489,7 +4766,7 @@ fn copy_raw_assets_rec(
         {
             stage_level(&path, &out, staging)?;
         } else {
-            copy_shipped_file(root, &path, &out, &staging.platform)?;
+            copy_shipped_file(root, &path, &out, staging)?;
         }
         *count += 1;
     }
@@ -4499,12 +4776,24 @@ fn copy_raw_assets_rec(
 /// Copies one raw asset into a package. A sound the project's audio cook policy transcodes
 /// (`audio_cook.toml`, ADR-3230) is written as Ogg Vorbis under its own name; everything else is
 /// a plain copy.
-fn copy_shipped_file(assets_root: &Path, from: &Path, out: &Path, platform: &str) -> Result<()> {
+fn copy_shipped_file(assets_root: &Path, from: &Path, out: &Path, staging: &mut LevelStaging) -> Result<()> {
+    // Keep the id even when the staged template is rewritten to remove review notes.
+    let name = from.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let prefab = name.ends_with(".prefab.ron");
+    let variant = name.ends_with(regia_scene::prefab_variant::PREFAB_VARIANT_SUFFIX);
+    if prefab || variant {
+        let meta = regia_asset::meta_path_for(from);
+        if meta.try_exists()? {
+            let kind = if variant {
+                "regia_scene::prefab_variant::PrefabVariant"
+            } else {
+                "regia_scene::prefab::PrefabTemplate"
+            };
+            staging.record(out, &meta, kind)?;
+        }
+    }
     // A prefab saved from the isolated editor scene can carry review markers too.
-    if from
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().ends_with(".prefab.ron"))
-    {
+    if prefab {
         let text = std::fs::read_to_string(from)?;
         if text.contains(regia_asset_pipeline::REVIEW_NOTE_TYPE) {
             let scene = regia_scene::format::SceneFile::from_ron_str(&text)
@@ -4517,7 +4806,12 @@ fn copy_shipped_file(assets_root: &Path, from: &Path, out: &Path, platform: &str
     if let Some(project_dir) = assets_root.parent() {
         let rel = from.strip_prefix(assets_root).unwrap_or(from);
         let rel = format!("assets/{}", rel.to_string_lossy().replace('\\', "/"));
-        match regia_asset_pipeline::audio_transcode::shipped_audio_bytes(project_dir, platform, from, &rel) {
+        match regia_asset_pipeline::audio_transcode::shipped_audio_bytes(
+            project_dir,
+            &staging.platform,
+            from,
+            &rel,
+        ) {
             Ok(Some(bytes)) => {
                 std::fs::write(out, bytes)?;
                 return Ok(());
@@ -4828,7 +5122,7 @@ pub(crate) fn keep_shipping_symbols(
         SymbolFormat::Dwarf => {
             let debug_file = symbols_dir.join(format!("{}.debug", file_name.to_string_lossy()));
             process::run(
-                Command::new("objcopy")
+                regia_core::program::command("objcopy")
                     .arg("--only-keep-debug")
                     .arg(source)
                     .arg(&debug_file),
@@ -4836,7 +5130,9 @@ pub(crate) fn keep_shipping_symbols(
             )
             .with_context(|| format!("extracting debug symbols from {}", source.display()))?;
             process::run(
-                Command::new("objcopy").arg("--strip-all").arg(staged),
+                regia_core::program::command("objcopy")
+                    .arg("--strip-all")
+                    .arg(staged),
                 "Install binutils (`objcopy`) to strip the shipped binary",
             )
             .with_context(|| format!("stripping {}", staged.display()))?;
@@ -4872,12 +5168,17 @@ pub(crate) fn keep_shipping_symbols(
                 std::fs::remove_dir_all(&dsym)?;
             }
             process::run(
-                Command::new("dsymutil").arg(source).arg("-o").arg(&dsym),
+                regia_core::program::command("dsymutil")
+                    .arg(source)
+                    .arg("-o")
+                    .arg(&dsym),
                 "Install the Xcode command-line tools (`xcode-select --install`) for dsymutil",
             )
             .with_context(|| format!("extracting debug symbols from {}", source.display()))?;
             process::run(
-                Command::new("strip").args(["-S", "-x"]).arg(staged),
+                regia_core::program::command("strip")
+                    .args(["-S", "-x"])
+                    .arg(staged),
                 "Install the Xcode command-line tools (`xcode-select --install`) for strip",
             )
             .with_context(|| format!("stripping {}", staged.display()))?;
@@ -5115,6 +5416,9 @@ fn print_windows_sign_dry_run(
     if args.server {
         let hub = out_dir.join(&slug).join("regia-lobby-hub.exe");
         print_one_sign_dry_run(&hub, &timestamp);
+        if args.with_relay {
+            print_one_sign_dry_run(&out_dir.join(&slug).join("regia-relay.exe"), &timestamp);
+        }
     }
     Ok(exe)
 }
@@ -5148,6 +5452,59 @@ pub(crate) fn insert_render_profile(
     }
 }
 
+/// The name `level` (a path under `assets/`) has in a package: a level directory ships as the one
+/// `.level.ron` it assembles to.
+fn packaged_level_name(level: &str) -> String {
+    use regia_scene::level_dir::{LEVEL_DIR_SUFFIX, LEVEL_FILE_SUFFIX};
+    let level = level.trim().trim_end_matches('/');
+    level
+        .strip_suffix(LEVEL_DIR_SUFFIX)
+        .map_or_else(|| level.to_owned(), |stem| format!("{stem}{LEVEL_FILE_SUFFIX}"))
+}
+
+/// Makes sure the start level written to `build_info.json` is in the package. The built-in
+/// profiles ship every level. A named profile ships what its entry levels reach; when that leaves
+/// `[project] startup_level` out, the package starts in the first entry level it ships, and says
+/// so: a profile never ships a level it does not name. `assets_dir` is the staged `assets/`.
+pub(crate) fn insert_profile_start_level(
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+    manifest: &Manifest,
+    profile: &ResolvedProfile,
+    assets_dir: &Path,
+) {
+    let Some(level) = manifest
+        .project
+        .startup_level
+        .as_deref()
+        .map(packaged_level_name)
+        .filter(|level| !level.is_empty())
+    else {
+        return;
+    };
+    let ships = |level: &str| assets_dir.join(level).is_file();
+    if ships(&level) {
+        return;
+    }
+    let entry = profile
+        .spec
+        .iter()
+        .flat_map(|spec| &spec.entry_levels)
+        .map(|entry| packaged_level_name(&build_profile::normalize(entry)))
+        .find(|entry| ships(entry));
+    match entry {
+        Some(entry) => {
+            eprintln!(
+                "package: profile `{}` does not ship [project] startup_level {level}; the package starts in its entry level {entry}",
+                profile.name
+            );
+            extra.insert("startup_level".into(), entry.into());
+        }
+        None => eprintln!(
+            "warning: [project] startup_level {level} is not in the package; the game starts without a level unless its code opens one"
+        ),
+    }
+}
+
 pub(crate) fn write_build_info(
     staging: &Path,
     project_dir: &Path,
@@ -5173,6 +5530,34 @@ pub(crate) fn write_build_info(
         // Runtime startup settings (ADR-7070): read by `ProjectRuntimePlugin` without a manifest.
         if let Some(runtime) = &manifest.runtime {
             object.insert("runtime".to_string(), serde_json::to_value(runtime)?);
+        }
+        // `[game2d]`: read by `PackagedGame2dPlugin` without a manifest.
+        if let Some(game2d) = &manifest.game2d {
+            object.insert("game2d".to_string(), serde_json::to_value(game2d)?);
+        }
+        // `[render] low_memory_step_down` (ADR-16401): read by `MobileRamPlugin` without a manifest.
+        if let Some(step_down) = manifest
+            .render
+            .as_ref()
+            .and_then(|render| render.get("low_memory_step_down"))
+        {
+            object.insert(
+                "render".to_string(),
+                serde_json::json!({ "low_memory_step_down": step_down }),
+            );
+        }
+        // The start level and the loading screen: read by `StartLevelPlugin` and
+        // `LoadingScreenPlugin` without a manifest. `extra` may already say otherwise
+        // (`insert_profile_start_level`).
+        if !object.contains_key("startup_level")
+            && let Some(level) = &manifest.project.startup_level
+        {
+            object.insert("startup_level".to_string(), packaged_level_name(level).into());
+        }
+        if !object.contains_key("loading_screen")
+            && let Some(screen) = &manifest.project.loading_screen
+        {
+            object.insert("loading_screen".to_string(), screen.as_str().into());
         }
     }
     std::fs::write(
@@ -5357,7 +5742,7 @@ fn refuse_placeholder_release(engine_root: &Path) -> Result<()> {
 /// Root of the cargo workspace containing `project_dir`.
 pub fn cargo_workspace_root(project_dir: &Path) -> Result<PathBuf> {
     let (stdout, _) = process::output(
-        Command::new("cargo")
+        regia_core::program::command("cargo")
             .args(["locate-project", "--workspace", "--message-format", "plain"])
             .current_dir(project_dir),
         "Install Rust with rustup (https://rustup.rs)",
@@ -5398,6 +5783,7 @@ pub fn package_android_debug_apk(
         pipeline_cache_references: Vec::new(),
         prepare_scenes: Vec::new(),
         server: false,
+        with_relay: false,
         json: false,
         audit_dir: None,
         audit_artifact: None,
@@ -5411,6 +5797,7 @@ pub fn package_android_debug_apk(
         device: None,
         skip_wasm_opt: false,
         sign: false,
+        texture_tier: None,
     };
     run(&args)
 }
@@ -5499,11 +5886,6 @@ mod tests {
         );
         std::fs::remove_dir_all(root)?;
         Ok(())
-    }
-
-    #[test]
-    fn powershell_paths_with_quotes_stay_one_literal() {
-        assert_eq!(powershell_quote("C:\\out\\It's"), "'C:\\out\\It''s'");
     }
 
     #[test]
@@ -5631,6 +6013,278 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `path` written relative to this process's working directory (no `set_current_dir`, which
+    /// every other test in the process would see).
+    #[cfg(unix)]
+    fn relative_to_cwd(path: &Path) -> PathBuf {
+        let cwd = std::env::current_dir()
+            .and_then(|d| d.canonicalize())
+            .expect("cwd");
+        let path = path.canonicalize().expect("the path exists");
+        let mut out = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            out.push("..");
+        }
+        out.join(path.strip_prefix("/").expect("absolute"))
+    }
+
+    /// A staged folder `<root>/<out>/my-game` with its SBOM.
+    fn zip_staging(root: &Path, out: &str) -> PathBuf {
+        let staging = root.join(out).join("my-game");
+        std::fs::create_dir_all(&staging).expect("staging");
+        std::fs::write(staging.join("sbom.json"), b"{}").expect("sbom");
+        std::fs::write(staging.join("game.bin"), b"payload").expect("file");
+        staging
+    }
+
+    /// `regia package --out dist/win`: the archiver runs in the output folder, so its paths must not
+    /// be resolved a second time from there.
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_is_written_for_a_relative_output_folder() {
+        if !on_path("zip") {
+            eprintln!("skipped: no zip on PATH");
+            return;
+        }
+        let root = regia_test_utils::unique_temp_dir("zip_relative");
+        // Deeper than this process's folder, or enough `..` lead to the same place from both.
+        let deep = "d/".repeat(std::env::current_dir().expect("cwd").components().count()) + "out";
+        zip_staging(&root, &deep);
+        let out = relative_to_cwd(&root.join(&deep));
+        write_zip(&out.join("my-game.zip"), &out, &out.join("my-game"), "my-game").expect("a relative --out");
+        assert!(root.join(&deep).join("my-game.zip").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `[` and `]` in the output path are a folder name, not a wildcard (PowerShell's `-Path`).
+    #[test]
+    fn a_zip_is_written_below_a_folder_with_brackets() {
+        if cfg!(unix) && !on_path("zip") {
+            eprintln!("skipped: no zip on PATH");
+            return;
+        }
+        let root = regia_test_utils::unique_temp_dir("zip_brackets");
+        let staging = zip_staging(&root, "[rc1]");
+        let out = root.join("[rc1]");
+        write_zip(&out.join("my-game.zip"), &out, &staging, "my-game").expect("brackets are literal");
+        assert!(out.join("my-game.zip").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The contract of [`write_tarball`]: a failed archiver leaves the previous archive and no
+    /// partial file, and a rewrite holds only the new staging.
+    #[test]
+    fn a_failed_zip_write_preserves_the_previous_archive() {
+        if cfg!(unix) && !on_path("zip") {
+            eprintln!("skipped: no zip on PATH");
+            return;
+        }
+        let root = regia_test_utils::unique_temp_dir("zip_atomic");
+        let staging = zip_staging(&root, "out");
+        let out = root.join("out");
+        let zip = out.join("my-game.zip");
+        write_zip(&zip, &out, &staging, "my-game").expect("first archive");
+        let good = std::fs::read(&zip).expect("read the archive");
+        let err = write_zip(&zip, &out, &staging, "no-such-dir").expect_err("nothing to archive");
+        assert!(format!("{err:#}").contains("my-game.zip"), "{err:#}");
+        assert_eq!(
+            std::fs::read(&zip).expect("the previous archive is still there"),
+            good
+        );
+        let names: Vec<_> = std::fs::read_dir(&out)
+            .expect("out")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "my-game" && n != "my-game.zip")
+            .collect();
+        assert!(names.is_empty(), "no partial archive is left: {names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Runs `test` of this module again in a child process with `env`, a `PATH` whose `cargo` writes
+    /// its arguments and environment into `root` and then fails, and answers what it was given.
+    #[cfg(unix)]
+    fn child_cargo_call(root: &Path, test: &str, env: &[(&str, &str)]) -> (Vec<String>, String) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        for (name, text) in [
+            (
+                "cargo",
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = locate-project ]; then echo '{0}/Cargo.toml'; exit 0; fi\n\
+                     printf '%s\\n' \"$@\" > '{0}/args'\nenv > '{0}/env'\nexit 1\n",
+                    root.display()
+                ),
+            ),
+            (
+                "java",
+                "#!/bin/sh\necho 'openjdk version \"17.0.2\"' >&2\n".to_owned(),
+            ),
+            ("gradle", "#!/bin/sh\nexit 1\n".to_owned()),
+        ] {
+            std::fs::write(bin.join(name), text).expect("tool");
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        let mut cmd = Command::new(std::env::current_exe().expect("this test"));
+        cmd.args([
+            "--exact",
+            &format!("commands::package::tests::{test}"),
+            "--nocapture",
+        ])
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("JAVA_HOME")
+        .env_remove("ANDROID_NDK_ROOT")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("REGIA_GIT_HASH", "abc1234")
+        .env("REGIA_GRADLE", bin.join("gradle"))
+        .env("REGIA_TEST_CHILD_ROOT", root)
+        .envs(env.iter().copied());
+        let out = cmd.output().expect("the child test runs");
+        assert!(
+            out.status.success() && root.join("args").is_file(),
+            "the child reached cargo: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let args = std::fs::read_to_string(root.join("args")).expect("args");
+        let env = std::fs::read_to_string(root.join("env")).expect("env");
+        std::fs::remove_file(root.join("args")).expect("reset");
+        (args.lines().map(str::to_owned).collect(), env)
+    }
+
+    /// The value of `name` in `env` output.
+    #[cfg(unix)]
+    fn env_value<'a>(env: &'a str, name: &str) -> Option<&'a str> {
+        env.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    }
+
+    /// Cargo ignores `--config target.<triple>.rustflags` when `RUSTFLAGS` or
+    /// `CARGO_ENCODED_RUSTFLAGS` is set, so a shipping build has to carry its path remaps in the
+    /// variable beside the inherited flags.
+    #[cfg(unix)]
+    #[test]
+    fn inherited_rustflags_keep_the_shipping_path_remaps() {
+        let test = "inherited_rustflags_keep_the_shipping_path_remaps";
+        let remap = |root: &Path| remap_config("x86_64-unknown-linux-gnu", root, &root.join("target"));
+        if let Some(root) = std::env::var_os("REGIA_TEST_CHILD_ROOT") {
+            let root = PathBuf::from(root);
+            let mut args = vec!["build".to_owned()];
+            if std::env::var_os("REGIA_TEST_CHILD_DEV").is_none() {
+                args.extend(["--config".to_owned(), remap(&root)]);
+            }
+            let call = CargoBuild {
+                workspace: root.clone(),
+                args,
+                env: Vec::new(),
+            };
+            run_cargo_build(&call, BuildTool::Cargo, None).expect_err("the fake cargo fails");
+            return;
+        }
+        let root = regia_test_utils::unique_temp_dir("package rustflags");
+        let workspace = format!("--remap-path-prefix={}=/regia", root.display());
+        for (name, value) in [
+            ("RUSTFLAGS", "-C debuginfo=1"),
+            ("CARGO_ENCODED_RUSTFLAGS", "-C\u{1f}debuginfo=1"),
+        ] {
+            let (_, env) = child_cargo_call(&root, test, &[(name, value)]);
+            let encoded = env_value(&env, "CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+            let flags: Vec<&str> = encoded.split('\u{1f}').collect();
+            assert!(flags.starts_with(&["-C", "debuginfo=1"]), "{name}: {flags:?}");
+            assert!(flags.contains(&workspace.as_str()), "{name}: {flags:?}");
+            assert!(
+                flags.contains(&"-Clink-arg=-Wl,-rpath,$ORIGIN"),
+                "{name}: {flags:?}"
+            );
+            assert_eq!(env_value(&env, "RUSTFLAGS"), None, "{name}: one source of flags");
+        }
+        // Nothing inherited: cargo reads the --config value, joined with the config files' flags.
+        let (_, env) = child_cargo_call(&root, test, &[]);
+        assert_eq!(env_value(&env, "CARGO_ENCODED_RUSTFLAGS"), None);
+        // A dev build remaps nothing and keeps the variable as it is.
+        let (_, env) = child_cargo_call(
+            &root,
+            test,
+            &[("RUSTFLAGS", "-C debuginfo=1"), ("REGIA_TEST_CHILD_DEV", "1")],
+        );
+        assert_eq!(env_value(&env, "RUSTFLAGS"), Some("-C debuginfo=1"));
+        assert_eq!(env_value(&env, "CARGO_ENCODED_RUSTFLAGS"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The Android library is built as the desktop binary is: path remaps for every ABI, the build
+    /// identity, and the named profile's cargo features.
+    #[cfg(unix)]
+    #[test]
+    fn a_shipping_android_build_gets_remaps_identity_and_profile_features() {
+        let test = "a_shipping_android_build_gets_remaps_identity_and_profile_features";
+        if let Some(root) = std::env::var_os("REGIA_TEST_CHILD_ROOT") {
+            let root = PathBuf::from(root);
+            let manifest = Manifest::load(&root).expect("manifest");
+            let mut args = parse(&["--platform", "android", "--profile", "demo"]).expect("args");
+            args.project = root.clone();
+            args.profile = Profile::Shipping;
+            let err = package_android(&root, &manifest, &args).expect_err("the fake cargo fails");
+            assert!(format!("{err:#}").contains("Android native library"), "{err:#}");
+            return;
+        }
+        let root = regia_test_utils::unique_temp_dir("package android flags");
+        for dir in ["sdk/platforms/android-35", "sdk/ndk/28.0.13004108"] {
+            std::fs::create_dir_all(root.join(dir)).expect("sdk");
+        }
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[profile.shipping]\ninherits = \"release\"\n",
+        )
+        .expect("workspace");
+        std::fs::write(root.join("game.keystore"), b"x").expect("keystore");
+        std::fs::write(
+            root.join("Regia.toml"),
+            "[project]\nname = \"G\"\nid = \"com.test.game\"\nversion = \"1.2.3\"\n\
+             [platforms.android]\nabis = [\"arm64-v8a\", \"x86_64\"]\ntarget_sdk = 35\nkeystore = \"game.keystore\"\n\
+             [profiles.demo]\nentry_levels = [\"levels/main.level.ron\"]\nfeatures = [\"demo\"]\n\
+             no_default_features = true\n",
+        )
+        .expect("manifest");
+        let sdk = root.join("sdk").display().to_string();
+        let ndk = root.join("sdk/ndk/28.0.13004108").display().to_string();
+        let base = [("ANDROID_HOME", sdk.as_str()), ("ANDROID_NDK_HOME", ndk.as_str())];
+        let (args, env) = child_cargo_call(&root, test, &base);
+        assert_eq!(args.first().map(String::as_str), Some("ndk"), "{args:?}");
+        let workspace = format!("--remap-path-prefix={}=/regia", root.display());
+        for triple in ["aarch64-linux-android", "x86_64-linux-android"] {
+            let key = format!("target.{triple}.rustflags=");
+            let value = args.iter().find(|a| a.starts_with(&key));
+            assert!(
+                value.is_some_and(|v| v.contains(&workspace)),
+                "{triple}: {args:?}"
+            );
+            assert!(
+                value.is_some_and(|v| !v.contains("rpath")),
+                "the Steam rpath is for desktop Linux: {args:?}"
+            );
+        }
+        assert!(args.contains(&"--no-default-features".to_owned()), "{args:?}");
+        assert!(
+            args.windows(2).any(|w| w[0] == "--features" && w[1] == "demo"),
+            "{args:?}"
+        );
+        assert_eq!(env_value(&env, "REGIA_GIT_HASH"), Some("abc1234"));
+        assert_eq!(env_value(&env, "REGIA_BUILD_VERSION"), Some("1.2.3"));
+        assert_eq!(env_value(&env, "REGIA_BUILD_PROFILE"), Some("shipping"));
+
+        let mut inherited = base.to_vec();
+        inherited.push(("RUSTFLAGS", "-C debuginfo=1"));
+        let (_, env) = child_cargo_call(&root, test, &inherited);
+        let flags = env_value(&env, "CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+        assert!(flags.starts_with("-C\u{1f}debuginfo=1\u{1f}"), "{flags}");
+        assert_eq!(flags.matches(&workspace).count(), 1, "{flags}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5826,6 +6480,39 @@ mod tests {
                 "{platform}: {err:#}"
             );
         }
+        Ok(())
+    }
+
+    /// A server package is built by the host's toolchain only, so `--container` with it is refused
+    /// instead of ignored, whether `--server` or the profile's `target` asks for the server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_flag_is_refused_with_a_server_package() -> Result<()> {
+        let code = |err: &anyhow::Error| err.downcast_ref::<ContainerError>().map(|e| e.code);
+        let root = regia_test_utils::unique_temp_dir("package container server");
+        let base = ["--platform", "linux", "--container", "debian12"];
+        let mut args = parse(&[&base[..], &["--server"]].concat())?;
+        args.project = root.join("missing");
+        let err = run(&args).expect_err("no container server");
+        assert_eq!(
+            code(&err),
+            Some(package_container::CONTAINER_PLATFORM_UNSUPPORTED),
+            "before the project is read: {err:#}"
+        );
+        std::fs::write(
+            root.join("Regia.toml"),
+            "[project]\nname = \"G\"\nid = \"com.test.game\"\n[profiles.srv]\n\
+             entry_levels = [\"a.level.ron\"]\ntarget = \"server\"\n",
+        )?;
+        let mut args = parse(&[&base[..], &["--profile", "srv"]].concat())?;
+        args.project = root.clone();
+        let err = run(&args).expect_err("no container server");
+        assert_eq!(
+            code(&err),
+            Some(package_container::CONTAINER_PLATFORM_UNSUPPORTED),
+            "a server profile: {err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 
@@ -6071,6 +6758,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn package_prebuild_script_issues_the_cli_builds() -> Result<()> {
+        if !regia_test_utils::process::installed("bash") {
+            eprintln!("skipped: the gate's package-prebuild.sh is a bash script and bash is not installed");
+            return Ok(());
+        }
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()?;
@@ -6221,6 +6912,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn package_prebuild_script_reads_the_version_the_cli_reads() -> Result<()> {
+        if !regia_test_utils::process::installed("bash") {
+            eprintln!("skipped: the gate's package-prebuild.sh is a bash script and bash is not installed");
+            return Ok(());
+        }
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()?;
@@ -6397,6 +7092,46 @@ id = "com.test.proj"
             "windows packaging must fail with a real reason, not M16 or success: {windows_err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[platforms.macos] handoff` and `camera_usage` reach the bundle as the iOS keys do: without
+    /// `NSCameraUsageDescription` macOS ends the app when it opens the camera, and without the
+    /// Bonjour service it finds no companion.
+    #[test]
+    fn a_macos_bundle_declares_the_companion_handoff() -> Result<()> {
+        let root = regia_test_utils::unique_temp_dir("macos_handoff_plist");
+        let plist = |keys: &str| -> Result<String> {
+            let manifest = Manifest::parse(&format!(
+                "[project]\nname = \"G\"\nid = \"com.test.game\"\n[platforms.macos]\n{keys}\n"
+            ))?;
+            macos_info_plist(&root, &manifest, "g", "com.test.game".into(), "1.0.0".into())
+        };
+        let camera =
+            |text: &str| format!("\t<key>NSCameraUsageDescription</key>\n\t<string>{text}</string>\n");
+        let service = format!(
+            "\t<key>NSBonjourServices</key>\n\t<array>\n\t\t<string>{}</string>\n\t</array>\n",
+            package_ios::HANDOFF_BONJOUR_SERVICE
+        );
+        let plain = plist("")?;
+        assert!(!plain.contains("NSCameraUsageDescription") && !plain.contains("NSBonjourServices"));
+
+        let on = plist("handoff = true")?;
+        assert!(on.contains(&camera(package_ios::DEFAULT_CAMERA_USAGE)), "{on}");
+        assert!(on.contains(&service), "{on}");
+        assert!(
+            on.contains(package_ios::DEFAULT_HANDOFF_LOCAL_NETWORK_USAGE)
+                && on.contains(package_macos::LOCAL_NETWORK_USAGE),
+            "the local network prompt names both uses: {on}"
+        );
+        assert_eq!(on.matches("NSLocalNetworkUsageDescription").count(), 1, "{on}");
+
+        let own = plist("handoff = true\ncamera_usage = \"Scan the code\"")?;
+        assert!(own.contains(&camera("Scan the code")), "{own}");
+        std::fs::write(root.join("Cargo.toml"), "[dependencies]\nregia_handoff = \"1\"\n")?;
+        assert!(plist("")?.contains(&service), "found in the dependencies");
+        assert_eq!(plist("handoff = false")?, plain, "an explicit off wins");
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 
     /// Client macOS packages are accepted; the dedicated server stays refused (ADR-8821 item 1), and
@@ -7306,6 +8041,68 @@ id = "com.test.proj"
     }
 
     #[test]
+    fn draft_translations_stay_out_of_the_package() -> Result<()> {
+        // ADR-16755: a draft beside the catalogs (`localization-drafts/`) and an entry marked as a draft
+        // inside a catalog are both left out; the fallback chain shows the source text instead.
+        let base = regia_test_utils::unique_temp_dir("package-loc-drafts");
+        let project = base.join("project");
+        let loc = project.join("assets/localization");
+        for (path, text) in [
+            (
+                loc.join("en/main.ftl"),
+                "hello = Hello\nbye = Bye\nlater = Later\n",
+            ),
+            (
+                loc.join("fr/main.ftl"),
+                "hello = Bonjour\n# regia-draft: machine\nbye = Adieu brouillon\n",
+            ),
+            (
+                project.join("localization-drafts/fr/main.ftl"),
+                "# regia-draft: machine\nlater = Plus tard brouillon\n",
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().context("parent")?)?;
+            std::fs::write(path, text)?;
+        }
+        std::fs::write(
+            loc.join("localization.ron"),
+            "(format_version: 1, source: \"en\", locales: [\"fr\"], fallbacks: {})",
+        )?;
+        let dest = base.join("package/assets");
+        copy_raw_assets(&project, &dest)?;
+        let mut stack = vec![base.join("package")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let bytes = std::fs::read(&path)?;
+                    assert!(
+                        !String::from_utf8_lossy(&bytes).contains("brouillon"),
+                        "{} holds a draft text",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let index = regia_ui::loc_bundle::BundleIndex::from_ron(&std::fs::read_to_string(
+            dest.join("loc/index.ron"),
+        )?)
+        .map_err(anyhow::Error::msg)?;
+        let mut l = regia_ui::Localization::load_bundles(&index, |file| {
+            std::fs::read(dest.join(file)).map_err(|e| e.to_string())
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(l.set_locale("fr"));
+        assert_eq!(l.resolve("hello", &[]), "Bonjour");
+        assert_eq!(l.resolve("bye", &[]), "Bye");
+        assert_eq!(l.resolve("later", &[]), "Later");
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
     fn dialogues_ship_an_index_and_broken_ones_fail_the_package() -> Result<()> {
         let base = regia_test_utils::unique_temp_dir("package-dialogue-index");
         let project = base.join("project");
@@ -7599,10 +8396,13 @@ id = "com.test.proj"
             &project,
             "linux",
             &plain,
-            &pkg,
-            &pkg.join("content"),
-            &assets,
+            build_profile::StageTargets {
+                root: &pkg,
+                content_dir: &pkg.join("content"),
+                assets_dir: &assets,
+            },
             || copy_raw_assets(&project, &assets),
+            None,
         )?;
         let shipped = std::fs::read(assets.join("fonts/ui.ttf"))?;
         assert_eq!(shipped.len() as u64, report.font_subsets[0].bytes_after);
@@ -7616,6 +8416,277 @@ id = "com.test.proj"
         assert!(assets.join("about.txt").is_file());
         assert!(!assets.join("fonts/ui.ttf.meta").exists());
         let _ = std::fs::remove_dir_all(project);
+        Ok(())
+    }
+
+    /// Starts a staged package whose raw assets are only available through its mount.
+    fn start_mounted(package: &Path, assets: &Path, cache: &Path) -> Result<regia_app::prelude::App> {
+        use regia::platform::{DirMount, MountPoint, Vfs};
+        use regia_framework::{packaged_config::PackagedConfig, start_level::install_start_level};
+        std::fs::create_dir_all(cache)?;
+        let mut vfs = Vfs::new();
+        vfs.mount(MountPoint::Assets, DirMount::read_only(assets));
+        vfs.mount(MountPoint::Cache, DirMount::writable(cache));
+        let mut app = regia_app::prelude::App::new();
+        app.add_plugins(regia_scene::ScenePlugin)
+            .insert_resource(PackagedConfig::read_directory(package))
+            .insert_resource(vfs);
+        install_start_level(&mut app, None, package);
+        app.update();
+        app.update();
+        Ok(app)
+    }
+
+    #[test]
+    fn mounted_placement_uses_the_current_package_with_a_warm_or_empty_cache() -> Result<()> {
+        use regia_asset::{AssetId, MetaSidecar, meta_path_for};
+        use regia_core::id::Guid;
+        use regia_scene::components::Name;
+
+        let root = regia_test_utils::unique_temp_dir("mounted-placement");
+        let project = root.join("project");
+        let assets = project.join("assets");
+        std::fs::create_dir_all(assets.join("rooms"))?;
+        let room = assets.join("rooms/b.level.ron");
+        let id = Guid::from_u128(42);
+        let meta = MetaSidecar::new("level", AssetId(id));
+        std::fs::write(meta_path_for(&room), meta.to_ron_string()?)?;
+        let original = r#"(format_version: 1, entities: [
+            (guid: "8b6f2a11-0000-4000-8000-00000000000b", name: "old", components: {})
+        ])"#;
+        std::fs::write(&room, original)?;
+        let info = root.join("build_info.json");
+        std::fs::write(&info, r#"{"startup_level":"rooms/b.level.ron"}"#)?;
+        let first = root.join("first");
+        stage_raw_assets(&project, &first, Profile::Dev, "linux")?;
+        let warm = root.join("warm");
+        let names = |mut app: regia_app::prelude::App| {
+            app.world_mut()
+                .query::<&Name>()
+                .iter(app.world())
+                .map(|name| name.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(start_mounted(&root, &first, &warm)?), ["old"]);
+        // Leave the files a previous installation extracted, even on a cache-free startup.
+        let cached = warm.join("start_level/assets/rooms/b.level.ron");
+        std::fs::create_dir_all(warm.join("start_level/assets/rooms"))?;
+        std::fs::write(&cached, original)?;
+        std::fs::write(meta_path_for(&cached), meta.to_ron_string()?)?;
+
+        std::fs::write(&room, original.replace("old", "revised"))?;
+        std::fs::write(
+            assets.join("a.level.ron"),
+            format!(
+                r#"(format_version: 1, entities: [
+            (guid: "8b6f2a11-0000-4000-8000-00000000000a", components: {{
+                "regia_scene::placed::PlacedLevel": (level: "asset:{id}", mode: Inline, filter: (layers: [])),
+                "regia_scene::transform::Transform": (translation: (0.0, 0.0, 0.0)),
+            }})
+        ])"#
+            ),
+        )?;
+        std::fs::write(&info, r#"{"startup_level":"a.level.ron"}"#)?;
+        let second = root.join("second");
+        let only = ["a.level.ron".to_owned(), "rooms/b.level.ron".to_owned()].into();
+        stage_raw_files(&project, &second, &only, Profile::Shipping, "linux")?;
+        for cache in [&warm, &root.join("fresh")] {
+            assert_eq!(names(start_mounted(&root, &second, cache)?), ["revised"]);
+        }
+        std::fs::remove_file(second.join("rooms/b.level.ron"))?;
+        let app = start_mounted(&root, &second, &warm)?;
+        assert_eq!(
+            app.world()
+                .resource::<regia_scene::level::LevelManager>()
+                .current(),
+            None
+        );
+        assert_eq!(std::fs::read_to_string(cached)?, original);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn packaged_start_resolves_nested_prefabs_before_opening() -> Result<()> {
+        use regia_asset::{AssetId, MetaSidecar, meta_path_for};
+        use regia_core::id::Guid;
+        use regia_framework::{packaged_config::PackagedConfig, start_level::install_start_level};
+        use regia_scene::components::Name;
+        use regia_scene::format::{PrefabInstanceData, SceneAssetRef, SceneEntity, SceneFile};
+        use regia_scene::prefab::PendingPrefab;
+
+        let root = regia_test_utils::unique_temp_dir("start-prefabs");
+        let project = root.join("project");
+        let source = project.join("assets");
+        std::fs::create_dir_all(source.join("props"))?;
+        let (outer, inner) = (Guid::from_u128(11), Guid::from_u128(12));
+        let instance = |id| PrefabInstanceData::plain(SceneAssetRef(id));
+        for (file, id, nested) in [
+            ("start.level.ron", None, Some(outer)),
+            ("props/outer.prefab.ron", Some(outer), Some(inner)),
+            ("props/inner.prefab.ron", Some(inner), None),
+        ] {
+            let path = source.join(file);
+            let mut scene = SceneFile::new();
+            scene.entities.push(SceneEntity {
+                guid: id.unwrap_or(Guid::from_u128(10)),
+                name: nested.is_none().then(|| "marker".to_owned()),
+                prefab_instance: nested.map(instance),
+                ..Default::default()
+            });
+            std::fs::write(&path, scene.to_ron_string()?)?;
+            if let Some(id) = id {
+                let meta = MetaSidecar::new("prefab_ron", AssetId(id));
+                std::fs::write(meta_path_for(&path), meta.to_ron_string()?)?;
+            }
+        }
+        let package = root.join("package");
+        let staged = package.join("assets");
+        stage_raw_assets(&project, &staged, Profile::Shipping, "linux")?;
+        for dir in [&root, &package] {
+            std::fs::write(
+                dir.join("build_info.json"),
+                r#"{"startup_level":"start.level.ron"}"#,
+            )?;
+        }
+        let mut desktop = regia_app::prelude::App::new();
+        desktop
+            .add_plugins(regia_scene::ScenePlugin)
+            .insert_resource(PackagedConfig::read_directory(&package));
+        install_start_level(&mut desktop, None, &package);
+        desktop.update();
+        let mounted = start_mounted(&root, &staged, &root.join("cache"))?;
+        let mut authored = regia_app::prelude::App::new();
+        authored.add_plugins(regia_scene::ScenePlugin);
+        install_start_level(
+            &mut authored,
+            Some(source.join("start.level.ron").into_os_string()),
+            &project,
+        );
+        authored.update();
+        for mut app in [desktop, mounted, authored] {
+            let world = app.world_mut();
+            assert!(
+                world
+                    .resource::<regia_scene::level::LevelManager>()
+                    .current()
+                    .is_some()
+            );
+            assert_eq!(world.query::<&PendingPrefab>().iter(world).count(), 0);
+            assert_eq!(
+                world
+                    .query::<&Name>()
+                    .iter(world)
+                    .filter(|n| n.as_str() == "marker")
+                    .count(),
+                1
+            );
+        }
+        std::fs::remove_file(staged.join("props/inner.prefab.ron"))?;
+        let incomplete = start_mounted(&root, &staged, &root.join("cache"))?;
+        assert!(
+            incomplete
+                .world()
+                .resource::<regia_scene::level::LevelManager>()
+                .current()
+                .is_none()
+        );
+        assert!(
+            !incomplete
+                .world()
+                .resource::<regia_scene::prefab::PrefabLibrary>()
+                .contains(outer)
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A prefab copied together with its sidecar: packaging names both files and goes on, and the
+    /// package's start level opens, loose or mounted.
+    #[test]
+    fn a_doubled_prefab_id_is_named_and_the_package_still_starts() -> Result<()> {
+        use regia_asset::{AssetId, MetaSidecar, meta_path_for};
+        use regia_core::id::Guid;
+        use regia_framework::{packaged_config::PackagedConfig, start_level::install_start_level};
+        use regia_scene::components::Name;
+        use regia_scene::format::{PrefabInstanceData, SceneAssetRef, SceneEntity, SceneFile};
+
+        /// The `tracing` output of one scoped subscriber.
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("sink").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = regia_test_utils::unique_temp_dir("doubled-prefab");
+        let project = root.join("project");
+        let source = project.join("assets");
+        std::fs::create_dir_all(source.join("props"))?;
+        std::fs::create_dir_all(source.join("scratch"))?;
+        let lamp = Guid::from_u128(11);
+        for (file, name, id) in [
+            ("start.level.ron", None, 10),
+            ("props/lamp.prefab.ron", Some("lamp"), 11),
+            ("props/tree.prefab.ron", Some("tree"), 99),
+            ("scratch/tree_copy.prefab.ron", Some("tree"), 99),
+        ] {
+            let path = source.join(file);
+            let mut scene = SceneFile::new();
+            scene.entities.push(SceneEntity {
+                guid: Guid::from_u128(id),
+                name: name.map(str::to_owned),
+                prefab_instance: name
+                    .is_none()
+                    .then(|| PrefabInstanceData::plain(SceneAssetRef(lamp))),
+                ..Default::default()
+            });
+            std::fs::write(&path, scene.to_ron_string()?)?;
+            let meta = MetaSidecar::new("prefab_ron", AssetId(Guid::from_u128(id)));
+            std::fs::write(meta_path_for(&path), meta.to_ron_string()?)?;
+        }
+        let package = root.join("package");
+        let staged = package.join("assets");
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            stage_raw_assets(&project, &staged, Profile::Shipping, "linux")
+        })?;
+        for dir in [&root, &package] {
+            std::fs::write(
+                dir.join("build_info.json"),
+                r#"{"startup_level":"start.level.ron"}"#,
+            )?;
+        }
+        let mut desktop = regia_app::prelude::App::new();
+        desktop
+            .add_plugins(regia_scene::ScenePlugin)
+            .insert_resource(PackagedConfig::read_directory(&package));
+        install_start_level(&mut desktop, None, &package);
+        desktop.update();
+        let mounted = start_mounted(&root, &staged, &root.join("cache"))?;
+        for mut app in [desktop, mounted] {
+            let world = app.world_mut();
+            let names: Vec<_> = world.query::<&Name>().iter(world).map(Name::as_str).collect();
+            assert_eq!(names, ["lamp"]);
+        }
+        let log = String::from_utf8(sink.0.lock().expect("sink").clone())?;
+        let named = |line: &&str| {
+            line.contains("assets/props/tree.prefab.ron")
+                && line.contains("assets/scratch/tree_copy.prefab.ron")
+        };
+        assert_eq!(log.lines().filter(named).count(), 1, "{log}");
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -7999,6 +9070,7 @@ id = "com.test.proj"
             pipeline_cache_references: Vec::new(),
             prepare_scenes: Vec::new(),
             server: false,
+            with_relay: false,
             json: false,
             audit_dir: None,
             audit_artifact: None,
@@ -8012,6 +9084,7 @@ id = "com.test.proj"
             device: None,
             skip_wasm_opt: false,
             sign: false,
+            texture_tier: None,
         }
     }
 
@@ -8167,6 +9240,150 @@ id = "com.test.proj"
         let windows = codecs_dry_run_line(&dir, &profile("shipping", false), Platform::Windows);
         assert!(windows.starts_with("codecs: av1, opus, vorbis"), "{windows}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// KIF-0307, KIF-2163 & KIF-2187 consumer proof: `regia package --json` (`codecs`) and
+    /// `regia package --dry-run` (`codecs:` line) report unified features from external crates,
+    /// short-circuit decisive `target_env`/`target_vendor` cfgs, and surface an error rather than
+    /// a false "off" when an external registry dependency cannot be resolved.
+    #[test]
+    fn kib_codec_feature_evaluation_package_json_and_dry_run_surfaces() {
+        let sandbox = regia_test_utils::unique_temp_dir("kib-package-codecs-surface");
+        let profile = ResolvedProfile {
+            name: "shipping".into(),
+            cargo: Profile::Shipping,
+            spec: None,
+            server: false,
+        };
+        let toml_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+
+        // 1. Decisive target_env / target_vendor short-circuiting on dry-run and JSON.
+        let cfg_proj = sandbox.join("cfg_short_circuit");
+        std::fs::create_dir_all(&cfg_proj).expect("cfg_proj");
+        std::fs::write(
+            cfg_proj.join("Cargo.toml"),
+            "[package]\nname = \"g\"\n\n[dependencies]\nregia = { path = \"/e/crates/regia\" }\n\n\
+             [target.'cfg(all(target_os = \"windows\", target_env = \"msvc\"))'.dependencies]\n\
+             regia = { path = \"/e/crates/regia\", features = [\"media-codecs\"] }\n",
+        )
+        .expect("cfg manifest");
+        let linux_line = codecs_dry_run_line(&cfg_proj, &profile, Platform::Linux);
+        assert!(
+            linux_line.starts_with("codecs: none (default off;"),
+            "decisive false target_env must report none on Linux: {linux_line}"
+        );
+        let staging = sandbox.join("staging");
+        std::fs::create_dir_all(&staging).expect("staging");
+        let mut args = package_args(&cfg_proj);
+        args.platform = Platform::Linux;
+        let json_off = json_result(&args, &staging);
+        assert_eq!(json_off["codecs"]["media_codecs"], false, "{json_off}");
+
+        std::fs::write(
+            cfg_proj.join("Cargo.toml"),
+            "[package]\nname = \"g\"\n\n[dependencies]\nregia = { path = \"/e/crates/regia\" }\n\n\
+             [target.'cfg(any(target_os = \"linux\", target_vendor = \"apple\"))'.dependencies]\n\
+             regia = { path = \"/e/crates/regia\", features = [\"media-codecs\"] }\n",
+        )
+        .expect("cfg manifest 2");
+        let linux_on_line = codecs_dry_run_line(&cfg_proj, &profile, Platform::Linux);
+        assert!(
+            linux_on_line.starts_with("codecs: av1, opus, vorbis"),
+            "decisive true target_vendor must report codecs on Linux: {linux_on_line}"
+        );
+        let json_on = json_result(&args, &staging);
+        assert_eq!(json_on["codecs"]["media_codecs"], true, "{json_on}");
+
+        // 2. External crate feature unification surfaced through JSON and dry-run.
+        let media = sandbox.join("regia_media");
+        let regia = sandbox.join("regia");
+        let ext = sandbox.join("external_dep");
+        let game = sandbox.join("real_game");
+        for d in [&media, &regia, &ext, &game] {
+            std::fs::create_dir_all(d.join("src")).expect("src dir");
+        }
+        std::fs::write(
+            media.join("Cargo.toml"),
+            "[package]\nname = \"regia_media\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [features]\ndefault = []\nav1 = []\nopus = []\nvorbis = []\nvideo = [\"av1\", \"opus\", \"vorbis\"]\n",
+        )
+        .expect("media toml");
+        std::fs::write(media.join("src/lib.rs"), "").expect("media lib");
+        std::fs::write(
+            regia.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"regia\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia_media = {{ path = \"{}\", optional = true }}\n\n\
+                 [features]\ndefault = []\nmedia = [\"dep:regia_media\"]\nmedia-codecs = [\"media\", \"regia_media/video\"]\n",
+                toml_path(&media)
+            ),
+        )
+        .expect("regia toml");
+        std::fs::write(regia.join("src/lib.rs"), "").expect("regia lib");
+        std::fs::write(
+            ext.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"external_dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia = {{ path = \"{}\", features = [\"media-codecs\"] }}\n",
+                toml_path(&regia)
+            ),
+        )
+        .expect("ext toml");
+        std::fs::write(ext.join("src/lib.rs"), "").expect("ext lib");
+        std::fs::write(
+            game.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"real_game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia = {{ path = \"{}\" }}\nexternal_dep = {{ path = \"{}\" }}\n",
+                toml_path(&regia),
+                toml_path(&ext)
+            ),
+        )
+        .expect("game toml");
+        std::fs::write(game.join("src/main.rs"), "fn main() {}\n").expect("game main");
+
+        let ext_line = codecs_dry_run_line(&game, &profile, Platform::Linux);
+        assert!(
+            ext_line.starts_with("codecs: av1, opus, vorbis"),
+            "external crate unification must appear in dry-run: {ext_line}"
+        );
+        let mut ext_args = package_args(&game);
+        ext_args.platform = Platform::Linux;
+        let ext_json = json_result(&ext_args, &staging);
+        assert_eq!(ext_json["codecs"]["media_codecs"], true, "{ext_json}");
+        assert_eq!(
+            ext_json["codecs"]["codec_features"],
+            serde_json::json!(["av1", "opus", "vorbis"])
+        );
+
+        // 3. Unresolvable external registry dep surfaces `error` / `unknown`, not false "off".
+        let bad_game = sandbox.join("unresolvable_game");
+        std::fs::create_dir_all(bad_game.join("src")).expect("bad_game src");
+        std::fs::write(
+            bad_game.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"bad_game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia = {{ path = \"{}\" }}\n\
+                 no_such_external_crate_xyz = \"99.99.99\"\n",
+                toml_path(&regia)
+            ),
+        )
+        .expect("bad_game toml");
+        std::fs::write(bad_game.join("src/main.rs"), "fn main() {}\n").expect("bad_game main");
+        let bad_line = codecs_dry_run_line(&bad_game, &profile, Platform::Linux);
+        assert!(
+            bad_line.starts_with("codecs: unknown ("),
+            "unresolvable external dep must report unknown: {bad_line}"
+        );
+        let mut bad_args = package_args(&bad_game);
+        bad_args.platform = Platform::Linux;
+        let bad_json = json_result(&bad_args, &staging);
+        assert!(
+            bad_json["codecs"]["error"].is_string(),
+            "unresolvable external dep must report error: {bad_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(sandbox);
     }
 
     /// Write a minimal `.gltf` (one triangle) plus an external `.bin` buffer and a `.png` image it
@@ -8458,6 +9675,7 @@ id = "com.test.proj"
             size_report: false,
             lightmap_tiers: false,
             ids: None,
+            profile: None,
             texture_tier: Vec::new(),
             shared_cache: None,
             read_only: false,
@@ -8495,6 +9713,7 @@ id = "com.test.proj"
             size_report: false,
             lightmap_tiers: false,
             ids: None,
+            profile: None,
             texture_tier: Vec::new(),
             shared_cache: None,
             read_only: false,
@@ -8859,6 +10078,7 @@ id = "com.test.proj"
             pipeline_cache_references: Vec::new(),
             prepare_scenes: Vec::new(),
             server: false,
+            with_relay: false,
             json: false,
             audit_dir: None,
             audit_artifact: None,
@@ -8872,6 +10092,7 @@ id = "com.test.proj"
             device: None,
             skip_wasm_opt: false,
             sign: false,
+            texture_tier: None,
         };
         ensure_paks(project.path(), &manifest, &args)?;
         assert!(base_pak_is_fresh(&android_pak, project.path()));
@@ -9178,6 +10399,85 @@ id = "com.test.proj"
             "no licence to copy, none invented"
         );
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    /// `build_info.json` carries what a plugin of the packaged game reads from `Regia.toml` in a
+    /// project: the start level, the loading screen, `[game2d]` and the low-memory switch.
+    #[test]
+    fn build_info_carries_the_start_level_and_the_keys_plugins_read() -> Result<()> {
+        let root = regia_test_utils::unique_temp_dir("cli-build-info-start");
+        let info_of = |keys: &str, tables: &str| -> Result<serde_json::Value> {
+            let manifest = Manifest::parse(&format!(
+                "[project]\nname = \"g\"\nid = \"a.b\"\n{keys}\n{tables}\n"
+            ))?;
+            write_build_info(&root, &root, &manifest, serde_json::Map::new())?;
+            Ok(serde_json::from_slice(&std::fs::read(
+                root.join("build_info.json"),
+            )?)?)
+        };
+        let info = info_of(
+            "startup_level = \"levels/main.level.ron\"\nloading_screen = \"ui/loading.prefab.ron\"",
+            "[game2d]\nvirtual_resolution = [480, 270]\n[render]\nlow_memory_step_down = true\nother = 1\n",
+        )?;
+        assert_eq!(info["startup_level"], "levels/main.level.ron");
+        assert_eq!(info["loading_screen"], "ui/loading.prefab.ron");
+        assert_eq!(
+            info["game2d"],
+            serde_json::json!({ "virtual_resolution": [480, 270] })
+        );
+        assert_eq!(
+            info["render"],
+            serde_json::json!({ "low_memory_step_down": true })
+        );
+
+        let info = info_of("startup_level = \"levels/town.level.d\"", "")?;
+        assert_eq!(
+            info["startup_level"], "levels/town.level.ron",
+            "a level directory ships as one file"
+        );
+        // A manifest without the keys, or with a value of another type, writes none of them.
+        for keys in ["", "startup_level = 3\nloading_screen = false"] {
+            let info = info_of(keys, "")?;
+            for key in ["startup_level", "loading_screen", "game2d", "render"] {
+                assert!(info.get(key).is_none(), "{keys:?} {key}: {info}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// A named profile ships what its entry levels reach. The package starts in `startup_level`
+    /// when that is among it, else in the first entry level that ships.
+    #[test]
+    fn a_profile_package_starts_in_a_level_it_ships() -> Result<()> {
+        let assets = regia_test_utils::unique_temp_dir("cli-profile-start");
+        std::fs::create_dir_all(assets.join("levels"))?;
+        std::fs::write(assets.join("levels/demo.level.ron"), "(entities: [])")?;
+        let start = |entries: &[&str]| -> Result<Option<String>> {
+            let manifest = Manifest::parse(&format!(
+                "[project]\nname = \"g\"\nid = \"a.b\"\nstartup_level = \"levels/main.level.ron\"\n\
+                 [profiles.demo]\nentry_levels = {entries:?}\n"
+            ))?;
+            let profile = build_profile::resolve(&manifest, "demo")?;
+            let mut extra = serde_json::Map::new();
+            insert_profile_start_level(&mut extra, &manifest, &profile, &assets);
+            write_build_info(&assets, &assets, &manifest, extra)?;
+            let info: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(assets.join("build_info.json"))?)?;
+            Ok(info["startup_level"].as_str().map(str::to_owned))
+        };
+        assert_eq!(
+            start(&["levels/gone.level.ron", "assets/levels/demo.level.d"])?.as_deref(),
+            Some("levels/demo.level.ron"),
+        );
+        std::fs::write(assets.join("levels/main.level.ron"), "(entities: [])")?;
+        assert_eq!(
+            start(&["levels/demo.level.ron"])?.as_deref(),
+            Some("levels/main.level.ron"),
+            "shipped, so it is the start level"
+        );
+        let _ = std::fs::remove_dir_all(&assets);
         Ok(())
     }
 
@@ -9578,7 +10878,9 @@ keep_screen_on = true
         )?;
 
         let dest = project.join("package/assets");
-        assert_eq!(copy_raw_assets(&project, &dest)?, 2);
+        // The level, its variant and the index that finds placed levels in the package.
+        assert_eq!(copy_raw_assets(&project, &dest)?, 3);
+        assert!(dest.join("level_sources.bin").is_file());
         let shipped = std::fs::read_to_string(dest.join("arena_night.levelvariant.ron"))?;
         assert!(shipped.starts_with("SceneFile("), "{shipped}");
         let scene = regia_scene::format::SceneFile::from_ron_str(&shipped)?;
@@ -10077,5 +11379,56 @@ keep_screen_on = true
         })();
         std::fs::remove_dir_all(&root)?;
         outcome
+    }
+
+    #[test]
+    fn export_pulls_optional_script_pack_fonts_only_for_needed_locales() -> Result<()> {
+        let base = regia_test_utils::unique_temp_dir("package-script-fonts");
+        let pack_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .join("font-packs")
+            .join(regia_ui::script_pack::SCRIPT_PACK_ID);
+
+        // Latin-only project: pulls zero script pack files.
+        let latin_dest = base.join("latin/assets");
+        let latin_count =
+            stage_script_font_pack_from(&latin_dest, &["en".to_owned(), "fr".to_owned()], Some(&pack_dir))?;
+        assert_eq!(latin_count, 0);
+        assert!(
+            !latin_dest
+                .join(regia_ui::script_pack::EXPORTED_SCRIPT_PACK_SUBDIR)
+                .exists()
+        );
+
+        // Japanese + Bengali project: pulls only JP and Bengali fonts + OFL notices + trimmed pack.ron.
+        let cjk_indic_dest = base.join("ja-bn/assets");
+        let staged = stage_script_font_pack_from(
+            &cjk_indic_dest,
+            &["en".to_owned(), "ja".to_owned(), "bn".to_owned()],
+            Some(&pack_dir),
+        )?;
+        assert!(
+            staged >= 5,
+            "expected JP + Bengali fonts + OFL notices + pack.ron, got {staged}"
+        );
+        let pack_out = cjk_indic_dest.join(regia_ui::script_pack::EXPORTED_SCRIPT_PACK_SUBDIR);
+        assert!(pack_out.join("NotoSansCJKjp-Regular.otf").is_file());
+        assert!(pack_out.join("NotoSansBengali-Regular.ttf").is_file());
+        assert!(pack_out.join("LICENSE-OFL-1.1.txt").is_file());
+        assert!(pack_out.join("NOTICES.md").is_file());
+        assert!(pack_out.join("pack.ron").is_file());
+        assert!(!pack_out.join("NotoSansTamil-Regular.ttf").exists());
+        assert!(!pack_out.join("NotoSansCJKkr-Regular.otf").exists());
+
+        // Missing pack case: stages zero files without panicking.
+        let missing_dest = base.join("missing/assets");
+        let missing_count =
+            stage_script_font_pack_from(&missing_dest, &["en".to_owned(), "ta".to_owned()], None)?;
+        assert_eq!(missing_count, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }

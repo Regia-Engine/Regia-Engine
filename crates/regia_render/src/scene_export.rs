@@ -151,6 +151,7 @@ fn same_parameters(a: &LabMaterial, b: &LabMaterial) -> bool {
         && a.hair == b.hair
         && a.vertex_ao == b.vertex_ao
         && a.thin_film == b.thin_film
+        && a.weathering == b.weathering
         && a.specular == b.specular
         && a.sheen == b.sheen
         && a.samplers == b.samplers

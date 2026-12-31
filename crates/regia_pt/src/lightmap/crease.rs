@@ -42,8 +42,22 @@ use super::{LightmapScene, Task, basis, cosine_sample, offset_origin};
 #[cfg(test)]
 thread_local! {
     /// Probe rays `back_share` has cast on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PROBE_RAYS_CAST: Cell<u64> = const { Cell::new(0) };
     /// Chart triangles `locate` has tested on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static LOCATE_TRI_TESTS: Cell<u64> = const { Cell::new(0) };
 }
 

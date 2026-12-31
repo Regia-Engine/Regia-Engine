@@ -8,9 +8,9 @@
 //!
 //! - **Kick** removes the link peer with `kicked`.
 //! - **Ban** adds an `Address` entry for the peer's IP block to the **session's ban list** (an
-//!   IPv6 address is written with an explicit `/64`, so it persists in `bans.ron` as the block
-//!   ban it is), makes the link refuse handshakes from that block for the entry's duration, and
-//!   removes the peer with `banned`.
+//!   IPv6 address is written with an explicit `/64`, or `/128` for a platform peer's made-up
+//!   address, so it persists in `bans.ron` as the block ban it is), makes the link refuse
+//!   handshakes from that block for the entry's duration, and removes the peer with `banned`.
 //! - **Unban** removes the entry and lifts every link refusal it caused.
 //! - [`enforce_link_bans`] runs on every host tick: a link peer whose address matches an active
 //!   `Address` entry (an exact IP or a CIDR range, also entries added by editing `bans.ron` and
@@ -220,10 +220,11 @@ pub fn ban_link_peer(
     let now = session_now_s(world).ok_or_else(|| op_err("net_not_server", "the app has no NetSession"))?;
     let until = duration_s.map(|d| now.saturating_add(d));
     // A block ban is intended (the peer stays out even if it rotates addresses inside its /64), so
-    // an IPv6 address is written with an explicit `/64` rather than left bare (ADR-4936).
+    // an IPv6 address is written with its block's prefix (`/64`; `/128` for a platform peer's
+    // made-up address) rather than left bare (ADR-4936).
     let value = match ip {
         IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => format!("{v6}/64"),
+        IpAddr::V6(v6) => format!("{v6}/{}", crate::addr_block::AddrBlock::of(ip).prefix_len()),
     };
     let (id, save_err): (BanId, Option<String>) = {
         let mut session = world

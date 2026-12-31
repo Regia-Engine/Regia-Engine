@@ -27,20 +27,23 @@ use regia_core::glam::camera::rh::proj::directx::perspective;
 use regia_core::glam::{Mat4, Quat, Vec3};
 use regia_render::view_math::look_at_view;
 use regia_render::{
-    CpuMesh, ExtractedMesh, FrameMesh, Frustum, LabMaterial, LabVertex, SHADOW_LOD_MESH_TAG, ShadowCast,
+    CpuMesh, ExtractedCamera, ExtractedMesh, FrameMesh, Frustum, LabMaterial, LabVertex, SHADOW_LOD_MESH_TAG,
+    ShadowCast,
 };
 
 use super::ScatterError;
 use super::caster::{ScatterCasterHint, reduce_cards};
 use super::detail::ScatterDetail;
 use super::impostor::{
-    ImpostorAtlas, ImpostorInstance, ImpostorPart, ImpostorProto, ImpostorSettings, ImpostorSource,
+    ImpostorAtlas, ImpostorCard, ImpostorInstance, ImpostorPart, ImpostorProto, ImpostorSettings,
+    ImpostorSource,
 };
 use super::painted::{PAINT_TILE_SIZE_M, PaintedScatter};
 use super::placement::{
     DensityMap, DensityMaps, Ground, PlacedInstance, PlacementGrid, PlacementInputs, PlacementOrigin,
-    place_class_cell_on,
+    ScatterSurface, place_class_cell_surface_on,
 };
+use super::proxies::MeshSeat;
 use super::season::{ScatterSeason, leaf_present, leaf_rank};
 use super::set::{ScatterClass, ScatterSet};
 use crate::holes::HolesMask;
@@ -297,6 +300,10 @@ pub struct ScatterView {
     /// sun throws a much longer shadow, so the per-instance [`ShadowCast::Local`] reach follows
     /// it instead of assuming a sun above ~20°.
     pub sun_dir: [f32; 3],
+    /// Optional unit vectors toward shadow-casting extra directional lights (+Y up, ADR-16567):
+    /// the shadow reach and off-screen caster margin follow the lowest elevation among the sun
+    /// and every active extra light so low-angle extra lights do not cull casters prematurely.
+    pub extra_light_dirs: [Option<[f32; 3]>; regia_render::MAX_EXTRA_DIRECTIONAL],
 }
 
 /// Elevation of the default sun [`ScatterView::look_at`] assumes, radians (20°). The old fixed
@@ -309,7 +316,33 @@ impl ScatterView {
     /// renderer's convention). The sun defaults to 20° above the horizon, toward −Z.
     #[must_use]
     pub fn look_at(eye: [f32; 3], target: [f32; 3], fov_y: f32, aspect: f32, near: f32, far: f32) -> Self {
-        let view = look_at_view(Vec3::from_array(eye), Vec3::from_array(target), Vec3::Y);
+        let camera = ExtractedCamera {
+            eye,
+            target,
+            up: [0.0, 1.0, 0.0],
+            fov_y,
+            near,
+            far,
+        };
+        Self::of_camera(&camera, aspect)
+    }
+
+    /// The view of an extracted camera, its roll included ([`Self::look_at`] is its level form).
+    #[must_use]
+    pub fn of_camera(camera: &ExtractedCamera, aspect: f32) -> Self {
+        let ExtractedCamera {
+            eye,
+            target,
+            up,
+            fov_y,
+            near,
+            far,
+        } = *camera;
+        let view = look_at_view(
+            Vec3::from_array(eye),
+            Vec3::from_array(target),
+            Vec3::from_array(up),
+        );
         // The renderer's clip planes (ADR-869): an infinite far plane would be NaN here.
         let (fov, near, far) = regia_render::view_math::usable_projection(fov_y, near, far);
         let proj = perspective(fov, aspect.max(1e-3), near, far);
@@ -318,6 +351,7 @@ impl ScatterView {
             view_proj: (proj * view).to_cols_array_2d(),
             fov_y,
             sun_dir: [0.0, DEFAULT_SUN_ELEVATION.sin(), -DEFAULT_SUN_ELEVATION.cos()],
+            extra_light_dirs: [None; regia_render::MAX_EXTRA_DIRECTIONAL],
         }
     }
 
@@ -325,6 +359,17 @@ impl ScatterView {
     #[must_use]
     pub fn with_sun(mut self, to_sun: [f32; 3]) -> Self {
         self.sun_dir = to_sun;
+        self
+    }
+
+    /// Records the unit directions toward shadow-casting extra directional lights (+Y up), so
+    /// scatter shadow reach and off-screen culling cover their cascades too (ADR-16567).
+    #[must_use]
+    pub fn with_extra_lights(mut self, to_lights: &[[f32; 3]]) -> Self {
+        self.extra_light_dirs = [None; regia_render::MAX_EXTRA_DIRECTIONAL];
+        for (dst, &dir) in self.extra_light_dirs.iter_mut().zip(to_lights) {
+            *dst = Some(dir);
+        }
         self
     }
 }
@@ -370,6 +415,16 @@ pub struct ScatterFrameStats {
     /// Instances in blocks the outdoor frusta left out: the view is inside a cell and they lie
     /// behind its walls ([`ScatterField::extract_meshes_through`], plan row W-22, ADR-8413).
     pub portal_culled: u32,
+    /// Instances past the mesh fade that an impostor covers (resident, not a color mesh).
+    /// Off-screen instances in that band count here too. A portal-culled instance can also be
+    /// counted in [`Self::portal_culled`].
+    pub impostor: u32,
+    /// Instances skipped with no impostor: holes, outside the fade, or outside the view.
+    pub culled: u32,
+    /// Triangles of color draws (a shadow-only draw is not included).
+    pub color_triangles: u64,
+    /// [`Self::color_triangles`] whose instance sphere meets the CPU frustum. Not a GPU Hi-Z count.
+    pub visible_triangles: u64,
 }
 
 /// What one [`ScatterField::update`] streamed.
@@ -394,6 +449,63 @@ pub struct ScatterStreamStats {
     /// Needed tiles placed on the calling thread (nothing was queued for them).
     pub sync_tiles: u32,
 }
+
+/// CPU time of the last [`ScatterField::update`] and the last [`ScatterField::collect`].
+///
+/// Stream fields describe that update. Collect fields describe that collect. A still frame
+/// after streaming has settled places and evicts nothing; its collect replays the previous
+/// frame's records when the view and the tiles are unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScatterCpuPhases {
+    /// Scanning resident and missing tiles.
+    pub scan_ns: u64,
+    /// Sorting the missing tiles and placing the budgeted ones.
+    pub place_ns: u64,
+    /// Evicting tiles past the stream radius.
+    pub evict_ns: u64,
+    /// Rebuilding the emission order (class, row, column).
+    pub sort_ns: u64,
+    /// Re-sitting tiles after a height edit, since the previous update.
+    pub resit_ns: u64,
+    /// Collect work that rebuilt tile records (a miss, or the dirty tiles of a hit).
+    pub collect_build_ns: u64,
+    /// Collect work that replayed stored records.
+    pub collect_replay_ns: u64,
+    /// Tiles placed by that update.
+    pub tiles_placed: u32,
+    /// Tiles evicted by that update.
+    pub tiles_evicted: u32,
+    /// Tiles whose records were rebuilt by that collect.
+    pub tiles_rebuilt: u32,
+    /// Tiles whose stored records were replayed by that collect.
+    pub tiles_reused: u32,
+    /// That update rebuilt the emission order.
+    pub order_sorted: bool,
+}
+
+impl ScatterCpuPhases {
+    /// Nanoseconds of that update plus that collect.
+    ///
+    /// Scan, place, evict, sort, re-sit, collect rebuild and collect replay. A replayed
+    /// collect leaves the rebuild field at 0.
+    #[must_use]
+    pub fn total_ns(self) -> u64 {
+        self.scan_ns
+            .saturating_add(self.place_ns)
+            .saturating_add(self.evict_ns)
+            .saturating_add(self.sort_ns)
+            .saturating_add(self.resit_ns)
+            .saturating_add(self.collect_build_ns)
+            .saturating_add(self.collect_replay_ns)
+    }
+}
+
+/// Tiles one [`ScatterField::update`] places when the caller has not set a budget.
+///
+/// [`ScatterField::new`] stays unlimited. The runtime frame and the horizon field call
+/// [`ScatterField::apply_default_frame_budget`] or [`ScatterField::set_tile_budget`] so a
+/// stream-in spreads across frames. Nearest tiles are placed first.
+pub const SCATTER_FRAME_TILE_BUDGET: usize = 32;
 
 /// What one [`ScatterField::heights_changed`] did (ADR-7585): only the tiles under the edited
 /// box are visited, and only the instances whose ground moved are re-sat.
@@ -526,9 +638,10 @@ type SubsurfaceCopyKey = (usize, u64, u64, u32);
 type SubsurfaceCopies = HashMap<SubsurfaceCopyKey, (Arc<LabMaterial>, Arc<LabMaterial>)>;
 
 /// One class's copy of a leaf material under its season (ADR-3146): the material it starts from (kept,
-/// so that its address stays taken), the copy and the key it draws under. The key and the address hold
-/// for the life of the field, so a new tint rewrites the copy's parameters and the renderer keeps its
-/// textures and bind group.
+/// so that its address stays taken), the copy and the key it draws under. A later tint rewrites the
+/// copy in place when this field is its only owner. A frame that still holds the copy, or a weak
+/// identity kept for that allocation, gets a new `Arc` under the same key: the holder keeps the old
+/// parameters, and the next extract draws the new ones. The source address stays taken either way.
 struct SeasonCopy {
     source: Arc<LabMaterial>,
     copy: Arc<LabMaterial>,
@@ -579,7 +692,7 @@ fn tinted(base: [f32; 4], tint: [f32; 3]) -> [f32; 4] {
 }
 
 /// The material and key `material` draws with under the season tint of class `class` (ADR-3146): its
-/// copy for the class, made once and then rewritten in place ([`ScatterField::set_class_season`]).
+/// copy for the class, made once. A later tint rewrites that copy ([`ScatterField::set_class_season`]).
 fn with_season_tint(
     material: &Arc<LabMaterial>,
     key: u64,
@@ -592,6 +705,28 @@ fn with_season_tint(
         source: Arc::clone(material),
         copy: Arc::new(LabMaterial {
             base_color: tinted(material.base_color, tint),
+            ..(**material).clone()
+        }),
+        key: mix_key(key, class as u64, 0x5ea5),
+    });
+    (Arc::clone(&entry.copy), entry.key)
+}
+
+/// The material and key `material` draws with under a luminance-preserving season map (ADR-16411).
+/// The copy keeps the authored base colour: the shader maps the sampled colour, so multiplying
+/// the factor as well would apply the season twice. Made once; a later map rewrites that copy.
+fn with_season_remap(
+    material: &Arc<LabMaterial>,
+    key: u64,
+    class: usize,
+    remap: regia_render::SeasonRemap,
+    copies: &mut SeasonCopies,
+) -> (Arc<LabMaterial>, u64) {
+    let address = Arc::as_ptr(material) as usize;
+    let entry = copies.entry((class, address)).or_insert_with(|| SeasonCopy {
+        source: Arc::clone(material),
+        copy: Arc::new(LabMaterial {
+            season_remap: Some(remap),
             ..(**material).clone()
         }),
         key: mix_key(key, class as u64, 0x5ea5),
@@ -754,10 +889,20 @@ struct Tile {
     /// Needed by the camera at least once since it was placed (prefetched tiles are inactive
     /// until then and are invisible to every query).
     active: bool,
+    /// Bumped when the tile is placed again. A collect cache hit requires the same value.
+    revision: u64,
+    /// [`next_tile_stamp`] of this placement: no two placements in the process share one.
+    stamp: u64,
     /// Seat cache, one entry per instance.
     seat: std::sync::Mutex<Vec<SeatEntry>>,
     /// LOD state (hysteresis, cross-fade), one entry per instance.
     lod: std::sync::Mutex<Vec<LodState>>,
+}
+
+/// A new value for [`Tile::stamp`].
+fn next_tile_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The LOD an instance draws and the switch in progress.
@@ -793,6 +938,8 @@ struct ClassRuntime {
     season: Option<ScatterSeason>,
     /// The tint its season copies carry; differs from the season's while a frame in flight holds them.
     season_tint: Option<[f32; 3]>,
+    /// The map its season copies carry. `None` while a frame in flight holds a copy being rewritten.
+    applied_remap: Option<regia_render::SeasonRemap>,
     cast_shadows: bool,
     shadow_max_lod: usize,
     /// Squared shadow distance (infinite when the class casts up to its fade end).
@@ -830,6 +977,10 @@ struct PlacerCtx {
     origin: PlacementOrigin,
     /// Tile grid per class under `origin`.
     grids: Vec<TileGrid>,
+    /// Optional underside mask for classes placed on [`ScatterSurface::Underside`] (ADR-16567).
+    underside: Option<HolesMask>,
+    /// Surface side (`Top` or `Underside`) per class index.
+    class_surfaces: Vec<ScatterSurface>,
     /// The heights placement and seating read: `source.map` until the first
     /// [`ScatterField::heights_changed`], then the field's own copy carrying the runtime edits
     /// (ADR-7585). A placement copies the window of it its tile reads (`Self::window`) under the
@@ -838,6 +989,8 @@ struct PlacerCtx {
     /// copying the map.
     /// Which of those samples runtime edits wrote rides along (ADR-7646).
     heights: std::sync::RwLock<FieldHeights>,
+    /// Active runtime crater foliage removal and radial blowdown zones (ADR-15936).
+    crater_zones: std::sync::RwLock<Vec<crate::crater::CraterFoliageZone>>,
 }
 
 /// One class's tile grid: tile `(tx, tz)` covers `corner + (tx, tz) · tile_side` to one tile
@@ -949,6 +1102,14 @@ impl PlacerCtx {
         }
         window
     }
+
+    /// Snapshot of active crater foliage zones (zero-allocation when empty).
+    fn crater_zones(&self) -> Vec<crate::crater::CraterFoliageZone> {
+        self.crater_zones
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// One instance's footprint for the contact map.
@@ -994,6 +1155,9 @@ pub struct ScatterField {
     /// Bumped by every toggle (whole field or a class): the contact map rebuilds on change.
     state_generation: u64,
     tile_budget: usize,
+    /// Set once [`Self::set_tile_budget`] runs. [`Self::apply_default_frame_budget`] does nothing
+    /// after that, so an explicit budget is kept.
+    tile_budget_set: bool,
     /// Most queued re-sit tiles one [`Self::resit_step`] places again ([`Self::set_resit_budget`]);
     /// `usize::MAX` (the default) re-sits every touched tile inside [`Self::heights_changed`].
     resit_budget: usize,
@@ -1007,12 +1171,16 @@ pub struct ScatterField {
     scratch_prefetch: Vec<(f32, TileKey)>,
     /// Reused per-chunk record buffers of [`Self::collect`].
     record_pool: std::sync::Mutex<Vec<Vec<Record>>>,
+    /// Reused per-tile `seen` index buffers of [`Self::collect`].
+    seen_pool: std::sync::Mutex<Vec<Vec<u32>>>,
     /// Frames seen ([`Self::update`] calls): the LOD cross-fade clock.
     frame: u64,
     /// LOD switches cross-fade (default); off switches at once (still with hysteresis).
     lod_crossfade: bool,
     /// Impostor far field ([`Self::set_impostors`]); `None` = off (the default).
     impostors: Option<super::impostor::ImpostorSettings>,
+    /// Atlases read from model files, by mesh path ([`Self::set_imported_impostors`]).
+    imported_impostors: super::impostor_import::ImportedImpostors,
     /// Bumped whenever the set of instances [`Self::impostor_instances`] returns may change.
     impostor_generation: u64,
     /// Detail limits ([`Self::set_detail`]); `None` = off (the default).
@@ -1033,6 +1201,18 @@ pub struct ScatterField {
     /// The eye's last step (this update's eye minus the previous one) while motion LOD is on and
     /// the step is not a cut.
     eye_step: Option<Vec3>,
+    /// Color each draw by LOD tier ([`Self::set_lod_debug`]). Off by default.
+    lod_debug: bool,
+    /// When set, every emitted mesh uses this LOD and does not cross-fade ([`Self::set_force_lod`]).
+    force_lod: Option<u8>,
+    /// Bumped by [`Self::restart_lod`]. Collect records from an older epoch are stale.
+    lod_epoch: u64,
+    /// Re-sit nanoseconds not yet copied into [`Self::cpu_phases`].
+    resit_accum_ns: u64,
+    /// Last update and last collect, for the horizon bench and tests.
+    phases: std::sync::Mutex<ScatterCpuPhases>,
+    /// Per-tile collect records. A still view replays them instead of culling again.
+    emit: std::sync::Mutex<EmitCache>,
 }
 
 /// One emitted instance before it is turned into a [`FrameMesh`] (plain data, so collect
@@ -1055,6 +1235,124 @@ struct Record {
     shadow_only: bool,
     /// A shadow-only draw from the lower-detail mesh keeping one card in this many; 0 draws the LOD's own.
     reduced: u8,
+    /// 1 paints the draw as a full impostor. 0 uses the mesh LOD or the fade color.
+    debug_kind: u8,
+}
+
+/// View and field inputs that change what [`ScatterField::collect`] emits.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct EmitFp {
+    h: [u64; 4],
+}
+
+struct EmitMixer {
+    h: [u64; 4],
+    i: usize,
+}
+
+impl EmitMixer {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x9e37_79b9_7f4a_7c15,
+                0xbf58_476d_1ce4_e5b9,
+                0x94d0_49bb_1331_11eb,
+                0x853a_5a1c_4e8d_2f07,
+            ],
+            i: 0,
+        }
+    }
+
+    fn mix(&mut self, v: u64) {
+        let i = self.i % 4;
+        self.i += 1;
+        self.h[i] = self.h[i].wrapping_mul(0x100_0000_01b3) ^ v;
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.mix(u64::from(v.to_bits()));
+    }
+
+    fn finish(self) -> EmitFp {
+        EmitFp { h: self.h }
+    }
+}
+
+/// Records and counters of one tile from the collect that stored them.
+#[derive(Default)]
+struct TileEmit {
+    revision: u64,
+    records: Vec<Record>,
+    stats: ScatterFrameStats,
+    built_frame: u64,
+    lod_fading: u32,
+    /// Instance indices that reached LOD selection. A later still frame stamps their `seen`
+    /// so a following camera move keeps hysteresis.
+    seen: Vec<u32>,
+    /// The tile was outside the view. `records` is empty and its instances were not seen.
+    skipped: bool,
+}
+
+type EmitMap = HashMap<TileKey, TileEmit, std::hash::BuildHasherDefault<crate::gpu::shared::NodeHasher>>;
+
+/// One tile's collect output before it is stored.
+struct TileBuilt {
+    records: Vec<Record>,
+    stats: ScatterFrameStats,
+    seen: Vec<u32>,
+}
+
+/// Record and `seen` buffers a tile build fills. Capacity is kept from the previous frame.
+struct TileScratch {
+    records: Vec<Record>,
+    seen: Vec<u32>,
+}
+
+/// Buffers a skipped or evicted tile gave back, returned to the pools in one lock.
+struct SpareBufs {
+    records: Vec<Vec<Record>>,
+    seen: Vec<Vec<u32>>,
+}
+
+impl SpareBufs {
+    /// Keeps a buffer only when it already has room for records or indices.
+    fn keep(&mut self, mut records: Vec<Record>, mut seen: Vec<u32>) {
+        if records.capacity() > 0 {
+            records.clear();
+            self.records.push(records);
+        }
+        if seen.capacity() > 0 {
+            seen.clear();
+            self.seen.push(seen);
+        }
+    }
+}
+
+/// Reused collect output. Iteration follows `order`, never the map.
+#[derive(Default)]
+struct EmitCache {
+    fp: EmitFp,
+    lod_epoch: u64,
+    order: Vec<TileKey>,
+    tiles: EmitMap,
+    stats: ScatterFrameStats,
+    /// Field frame that sealed this cache. A second collect in that frame replays without
+    /// touching LOD state.
+    built_frame: u64,
+    ready: bool,
+}
+
+/// View geometry shared by one collect pass and its tile chunks.
+#[derive(Clone, Copy)]
+struct CollectGeom<'a> {
+    view: &'a ScatterView,
+    frustum: &'a Frustum,
+    portals: Option<&'a regia_render::viscells::OutdoorPortals>,
+    surface: Option<&'a crate::gpu::shared::SurfaceQuery<'a>>,
+}
+
+fn phase_ns(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Grid (metres) the eye snaps to for shadow decisions. Which rocks cast, how large their
@@ -1120,6 +1418,98 @@ impl ScatterField {
         key_base: u64,
     ) -> Result<Self, ScatterError> {
         Self::new_with(set, source, library, key_base, ScatterBuildOptions::default())
+    }
+
+    /// Builds a scatter field whose classes place onto the terrain underside over `underside`
+    /// (`TerrainSharedDraw::set_underside`, ADR-16567): instances appear only inside `underside`
+    /// (outside holes when `avoid_holes` is set) and hang downward from the cave roof.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn new_underside(
+        set: &ScatterSet,
+        source: ScatterSource,
+        underside: HolesMask,
+        library: &ScatterLibrary,
+        key_base: u64,
+    ) -> Result<Self, ScatterError> {
+        let mut field = Self::new(set, source, library, key_base)?;
+        let underside = (!underside.is_empty()).then_some(underside);
+        let surfaces = vec![ScatterSurface::Underside; field.classes.len()];
+        field.rebuild_ctx_surface(underside, surfaces);
+        Ok(field)
+    }
+
+    /// Sets (`Some`) or clears (`None`) the underside mask read by classes whose surface is
+    /// [`ScatterSurface::Underside`], dropping cached tiles so placement updates on the next
+    /// [`Self::update`].
+    pub fn set_underside(&mut self, underside: Option<HolesMask>) {
+        let underside = underside.filter(|m| !m.is_empty());
+        if self.ctx.underside == underside {
+            return;
+        }
+        let surfaces = self.ctx.class_surfaces.clone();
+        self.rebuild_ctx_surface(underside, surfaces);
+    }
+
+    /// The underside mask currently bound to this field ([`Self::set_underside`]).
+    #[must_use]
+    pub fn underside(&self) -> Option<&HolesMask> {
+        self.ctx.underside.as_ref()
+    }
+
+    /// Selects which side of the terrain (`Top` or `Underside`) class `class_name` places onto.
+    /// Returns `true` when the class exists.
+    pub fn set_class_surface(&mut self, class_name: &str, surface: ScatterSurface) -> bool {
+        let Some(index) = self.classes.iter().position(|c| c.name == class_name) else {
+            return false;
+        };
+        if self.ctx.class_surfaces.get(index).copied() == Some(surface) {
+            return true;
+        }
+        let mut surfaces = self.ctx.class_surfaces.clone();
+        surfaces[index] = surface;
+        let underside = self.ctx.underside.clone();
+        self.rebuild_ctx_surface(underside, surfaces);
+        true
+    }
+
+    fn rebuild_ctx_surface(&mut self, underside: Option<HolesMask>, class_surfaces: Vec<ScatterSurface>) {
+        let old = &self.ctx;
+        let heights = {
+            let mut h = old
+                .heights
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            FieldHeights {
+                map: std::mem::replace(&mut h.map, Arc::clone(&old.source.map)),
+                edited: std::mem::take(&mut h.edited),
+            }
+        };
+        let crater_zones = old.crater_zones();
+        self.ctx = Arc::new(PlacerCtx {
+            set: old.set.clone(),
+            source: old.source.clone(),
+            proto_of: old.proto_of.clone(),
+            shapes: old.shapes.clone(),
+            tile_cells: old.tile_cells.clone(),
+            key_base: old.key_base,
+            origin: old.origin,
+            grids: old.grids.clone(),
+            underside,
+            class_surfaces,
+            heights: std::sync::RwLock::new(heights),
+            crater_zones: std::sync::RwLock::new(crater_zones),
+        });
+        self.pending.clear();
+        self.tiles.clear();
+        self.resit_queue.clear();
+        self.order.clear();
+        self.order_dirty = true;
+        self.seat_epoch += 1;
+        self.state_generation += 1;
+        self.impostor_generation += 1;
     }
 
     /// [`Self::new`] with build options ([`ScatterBuildOptions`]).
@@ -1204,6 +1594,7 @@ impl ScatterField {
                 caster: None,
                 season: None,
                 season_tint: None,
+                applied_remap: None,
                 cast_shadows: c.cast_shadows,
                 shadow_max_lod: usize::from(c.shadow_max_lod),
                 shadow_distance: if c.shadow_distance > 0.0 {
@@ -1243,9 +1634,11 @@ impl ScatterField {
             map: Arc::clone(&source.map),
             edited: EditedSamples::default(),
         });
+        let class_surfaces = vec![ScatterSurface::Top; set.classes.len()];
         let ctx = Arc::new(PlacerCtx {
             set: set.clone(),
             heights,
+            crater_zones: std::sync::RwLock::new(Vec::new()),
             source,
             proto_of,
             shapes: protos.iter().map(|p: &Prototype| p.shape).collect(),
@@ -1253,6 +1646,8 @@ impl ScatterField {
             key_base,
             origin,
             grids,
+            underside: None,
+            class_surfaces,
         });
         Ok(Self {
             subsurface_copies: HashMap::new(),
@@ -1272,6 +1667,7 @@ impl ScatterField {
             seat_epoch: 0,
             state_generation: 0,
             tile_budget: usize::MAX,
+            tile_budget_set: false,
             resit_budget: usize::MAX,
             resit_queue: Vec::new(),
             last_eye: None,
@@ -1279,10 +1675,12 @@ impl ScatterField {
             scratch_wanted: Vec::new(),
             scratch_prefetch: Vec::new(),
             record_pool: std::sync::Mutex::new(Vec::new()),
+            seen_pool: std::sync::Mutex::new(Vec::new()),
             frame: 0,
             lod_crossfade: true,
             lod_scale: 1.0,
             impostors: None,
+            imported_impostors: HashMap::new(),
             impostor_generation: 0,
             detail: None,
             shadow_lod_hint: None,
@@ -1291,6 +1689,12 @@ impl ScatterField {
             painted: Arc::new(PaintedScatter::new()),
             motion: None,
             eye_step: None,
+            lod_debug: false,
+            force_lod: None,
+            lod_epoch: 0,
+            resit_accum_ns: 0,
+            phases: std::sync::Mutex::new(ScatterCpuPhases::default()),
+            emit: std::sync::Mutex::new(EmitCache::default()),
         })
     }
 
@@ -1345,6 +1749,7 @@ impl ScatterField {
                 edited: std::mem::take(&mut h.edited),
             }
         };
+        let crater_zones = old.crater_zones();
         self.ctx = Arc::new(PlacerCtx {
             set: old.set.clone(),
             source: old.source.clone(),
@@ -1354,7 +1759,10 @@ impl ScatterField {
             key_base: old.key_base,
             origin,
             grids,
+            underside: old.underside.clone(),
+            class_surfaces: old.class_surfaces.clone(),
             heights: std::sync::RwLock::new(heights),
+            crater_zones: std::sync::RwLock::new(crater_zones),
         });
         self.pending.clear();
         self.tiles.clear();
@@ -1443,6 +1851,30 @@ impl ScatterField {
         self.lod_scale
     }
 
+    /// Colors each emitted draw by mesh LOD, fade, or impostor. Off (the default) keeps the
+    /// lit materials and does not emit impostor stand-ins.
+    pub fn set_lod_debug(&mut self, on: bool) {
+        self.lod_debug = on;
+    }
+
+    /// Whether [`Self::set_lod_debug`] is on.
+    #[must_use]
+    pub fn lod_debug(&self) -> bool {
+        self.lod_debug
+    }
+
+    /// Forces every emitted mesh to LOD `lod` (clamped to the chain) with no cross-fade.
+    /// `None` restores projected-size selection.
+    pub fn set_force_lod(&mut self, lod: Option<u8>) {
+        self.force_lod = lod;
+    }
+
+    /// The forced LOD, if [`Self::set_force_lod`] set one.
+    #[must_use]
+    pub fn force_lod(&self) -> Option<u8> {
+        self.force_lod
+    }
+
     /// Forgets every instance's LOD, hysteresis and running cross-fade, as on a fresh field: the
     /// next frame takes each instance's LOD from its projected size alone. A render-out job starts
     /// this way, so its frames do not depend on where the camera was before it (ADR-2672).
@@ -1453,12 +1885,35 @@ impl ScatterField {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .fill(LodState::NEW);
         }
+        self.lod_epoch = self.lod_epoch.wrapping_add(1);
     }
 
     /// Caps how many tiles one [`ScatterField::update`] places on the calling thread (nearest
-    /// first); the rest wait for later updates. Unlimited by default.
+    /// first); the rest wait for later updates. Unlimited by default. A later
+    /// [`Self::apply_default_frame_budget`] does not replace this value.
     pub fn set_tile_budget(&mut self, tiles: usize) {
         self.tile_budget = tiles.max(1);
+        self.tile_budget_set = true;
+    }
+
+    /// Sets [`SCATTER_FRAME_TILE_BUDGET`] when the caller has not called [`Self::set_tile_budget`].
+    ///
+    /// The runtime frame uses this so a stream-in spreads across frames. A field built for a
+    /// test that places everything in one update is left unlimited.
+    pub fn apply_default_frame_budget(&mut self) {
+        if !self.tile_budget_set {
+            self.tile_budget = SCATTER_FRAME_TILE_BUDGET;
+            self.tile_budget_set = true;
+        }
+    }
+
+    /// CPU phases of the last [`Self::update`] and the last collect.
+    #[must_use]
+    pub fn cpu_phases(&self) -> ScatterCpuPhases {
+        *self
+            .phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Caps how many tiles one [`Self::resit_step`] places again after height edits (ADR-12625):
@@ -1638,6 +2093,7 @@ impl ScatterField {
         };
         let factors = class.subsurface;
         let tint = class.season_tint;
+        let remap = class.applied_remap;
         let Some(protos) = self.ctx.proto_of.get(index) else {
             return;
         };
@@ -1650,10 +2106,17 @@ impl ScatterField {
                 let leaf = part < 32 && leaf_parts & (1 << part) != 0;
                 let mut draw = |m: &Arc<LabMaterial>, key: u64| {
                     let (m, key) = with_subsurface(m, key, factors, &mut self.subsurface_copies);
-                    match tint.filter(|_| leaf) {
-                        Some(tint) => with_season_tint(&m, key, index, tint, &mut self.season_copies),
-                        None => (m, key),
+                    if !leaf {
+                        return (m, key);
                     }
+                    // An active map replaces the multiply: both would move the colour.
+                    if let Some(remap) = remap {
+                        return with_season_remap(&m, key, index, remap, &mut self.season_copies);
+                    }
+                    if let Some(tint) = tint {
+                        return with_season_tint(&m, key, index, tint, &mut self.season_copies);
+                    }
+                    (m, key)
                 };
                 let (materials, keys): (Vec<_>, Vec<_>) =
                     materials.iter().zip(keys).map(|(m, key)| draw(m, key)).unzip();
@@ -1678,9 +2141,11 @@ impl ScatterField {
     /// ([`Self::bake_impostors`]) to give leafless instances a bare card, otherwise they draw no card.
     ///
     /// No per-instance data changes. The first tint on a class copies its leaf materials once, which
-    /// uploads their textures once; every later tint rewrites their parameters. While a frame in flight
-    /// holds the copies the tint waits for the next call, so call this every frame with the season wanted
-    /// ([`super::control::ScatterControl::apply`] does).
+    /// uploads their textures once. A later tint rewrites those parameters in place when the field is
+    /// the copy's only owner. A frame in flight holds the previous `Arc`, and the renderer keeps a weak
+    /// identity for the allocation, so [`Arc::get_mut`] would refuse the write and the new season would
+    /// never land. [`Arc::make_mut`] leaves that holder on the old parameters and points the next extract
+    /// at a new `Arc` under the same key ([`super::control::ScatterControl::apply`] calls this every frame).
     pub fn set_class_season(&mut self, name: &str, season: Option<ScatterSeason>) -> bool {
         let season = season.filter(|s| !s.is_neutral());
         let Some(index) = self.classes.iter().position(|c| c.name == name) else {
@@ -1693,27 +2158,38 @@ impl ScatterField {
             self.state_generation += 1;
             self.season_generation += 1;
         }
-        let wanted = season.map(|s| s.tint()).filter(|tint| *tint != [1.0; 3]);
-        if self.classes[index].season_tint == wanted {
+        let wanted_tint = season.map(|s| s.tint()).filter(|tint| *tint != [1.0; 3]);
+        let wanted_remap = season.and_then(|s| s.remap());
+        // The map replaces the multiply on the copy. The tint stays on the season for the impostor
+        // table and for a later frame that drops the map.
+        let apply_tint = if wanted_remap.is_some() { None } else { wanted_tint };
+        if self.classes[index].season_tint == apply_tint && self.classes[index].applied_remap == wanted_remap
+        {
             return true;
         }
-        // Nothing but this field may hold a copy while it is rewritten: take them off the prototypes.
-        let carried = self.classes[index].season_tint.take();
+        // Take the copies off the prototypes first, so an uncontended rewrite stays in place.
+        self.classes[index].season_tint = None;
+        self.classes[index].applied_remap = None;
         self.install_class_materials(index);
-        let mut held = false;
-        if let Some(tint) = wanted {
+        let _span = wanted_remap.map(|_| tracing::info_span!("scatter_season_remap").entered());
+        if apply_tint.is_some() || wanted_remap.is_some() {
             for ((class, _), copy) in &mut self.season_copies {
                 if *class != index {
                     continue;
                 }
-                match Arc::get_mut(&mut copy.copy) {
-                    Some(material) => material.base_color = tinted(copy.source.base_color, tint),
-                    None => held = true,
-                }
+                // `make_mut` clones when a frame or a weak identity still owns the allocation.
+                // The holder keeps the old colour; this `Arc` carries the season just set.
+                let authored = copy.source.base_color;
+                let material = Arc::make_mut(&mut copy.copy);
+                material.base_color = match apply_tint {
+                    Some(tint) => tinted(authored, tint),
+                    None => authored,
+                };
+                material.season_remap = wanted_remap;
             }
         }
-        // A copy still held keeps the old tint on record, so this comes round again with the next call.
-        self.classes[index].season_tint = if held { carried } else { wanted };
+        self.classes[index].season_tint = apply_tint;
+        self.classes[index].applied_remap = wanted_remap;
         self.install_class_materials(index);
         true
     }
@@ -1745,6 +2221,29 @@ impl ScatterField {
             for &p in row {
                 if let Some(slot) = out.get_mut(p as usize) {
                     *slot = [r, g, b, season.density()];
+                }
+            }
+        }
+    }
+
+    /// Per prototype, in field order: the season map's `(delta.xyz, brightness)` and
+    /// `(axis.xyz, mode)`. Zeros leave the impostor on the multiply path (ADR-16411).
+    pub fn impostor_remaps(&self, delta: &mut Vec<[f32; 4]>, axis: &mut Vec<[f32; 4]>) {
+        delta.clear();
+        axis.clear();
+        delta.resize(self.protos.len(), [0.0; 4]);
+        axis.resize(self.protos.len(), [0.0; 4]);
+        for (class, row) in self.classes.iter().zip(&self.ctx.proto_of) {
+            let Some(remap) = class.season.and_then(|season| season.remap()) else {
+                continue;
+            };
+            let (words_delta, words_axis) = remap.gpu_words();
+            for &p in row {
+                if let Some(slot) = delta.get_mut(p as usize) {
+                    *slot = words_delta;
+                }
+                if let Some(slot) = axis.get_mut(p as usize) {
+                    *slot = words_axis;
                 }
             }
         }
@@ -1859,9 +2358,12 @@ impl ScatterField {
     #[tracing::instrument(skip_all, target = "regia_terrain")]
     pub fn update(&mut self, eye: [f32; 3]) -> ScatterStreamStats {
         let mut stats = ScatterStreamStats::default();
+        let resit_ns = std::mem::take(&mut self.resit_accum_ns);
         self.eye_step = super::forest::motion_step(self.motion, self.last_eye, eye);
         self.last_eye = Some(eye);
         self.frame += 1;
+        let _scan_span = tracing::info_span!(target: "regia_terrain", "scatter_stream_scan").entered();
+        let scan_at = std::time::Instant::now();
         // Finished background placements become resident (inactive until needed).
         if !self.pending.is_empty() {
             let done: Vec<TileKey> = self
@@ -1929,6 +2431,10 @@ impl ScatterField {
                 }
             }
         }
+        let scan_ns = phase_ns(scan_at);
+        drop(_scan_span);
+        let _place_span = tracing::info_span!(target: "regia_terrain", "scatter_stream_place").entered();
+        let place_at = std::time::Instant::now();
         wanted.sort_by(|a, b| {
             a.0.total_cmp(&b.0)
                 .then((a.1.class, a.1.tz, a.1.tx).cmp(&(b.1.class, b.1.tz, b.1.tx)))
@@ -1964,6 +2470,10 @@ impl ScatterField {
             stats.placed_instances += tile.instances.len() as u32;
             self.tiles.insert(*key, tile);
         }
+        let mut place_ns = phase_ns(place_at);
+        drop(_place_span);
+        let _evict_span = tracing::info_span!(target: "regia_terrain", "scatter_stream_evict").entered();
+        let evict_at = std::time::Instant::now();
         let classes = &self.classes;
         let grids = &self.ctx.grids;
         let before = self.tiles.len();
@@ -1996,6 +2506,37 @@ impl ScatterField {
             self.resit_queue.retain(|key| tiles.contains_key(key));
         }
         self.pending.retain(|key, _| keep(key, false));
+        let evict_ns = phase_ns(evict_at);
+        drop(_evict_span);
+        if stats.evicted_tiles > 0 {
+            // A re-placed tile starts at revision 1, the same as the tile it replaced. Dropping
+            // the old records forces the next collect to select LOD again. The buffers go back
+            // to the pools so the replacement does not allocate them again.
+            let tiles = &self.tiles;
+            let mut spare = SpareBufs {
+                records: Vec::new(),
+                seen: Vec::new(),
+            };
+            {
+                let mut emit = self
+                    .emit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                emit.ready = false;
+                emit.tiles.retain(|key, entry| {
+                    let kept = tiles.contains_key(key);
+                    if !kept {
+                        spare.keep(
+                            std::mem::take(&mut entry.records),
+                            std::mem::take(&mut entry.seen),
+                        );
+                    }
+                    kept
+                });
+            }
+            self.give_spare(spare);
+        }
+        let place_more = std::time::Instant::now();
         if self.background {
             prefetch.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (_, key) in prefetch.iter() {
@@ -2022,6 +2563,10 @@ impl ScatterField {
                 stats.queued_tiles += 1;
             }
         }
+        place_ns = place_ns.saturating_add(phase_ns(place_more));
+        let _sort_span = tracing::info_span!(target: "regia_terrain", "scatter_stream_order").entered();
+        let sort_at = std::time::Instant::now();
+        let order_sorted = self.order_dirty;
         if self.order_dirty {
             self.order.clear();
             self.order
@@ -2030,23 +2575,42 @@ impl ScatterField {
             self.order_dirty = false;
             self.impostor_generation += 1;
         }
+        let sort_ns = phase_ns(sort_at);
+        drop(_sort_span);
         self.scratch_wanted = wanted;
         self.scratch_prefetch = prefetch;
+        *self
+            .phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ScatterCpuPhases {
+            scan_ns,
+            place_ns,
+            evict_ns,
+            sort_ns,
+            resit_ns,
+            tiles_placed: stats.placed_tiles,
+            tiles_evicted: stats.evicted_tiles,
+            order_sorted,
+            ..ScatterCpuPhases::default()
+        };
         stats
     }
 
     /// [`Self::update`] until nothing streams any more: every tile in range, impostor-only
-    /// tiles included, is resident and active. For level loads and still frames (a camera
-    /// cut, an evidence shot); a moving camera keeps calling [`Self::update`], which never
-    /// waits for impostor-only tiles.
+    /// tiles included, is resident and active. A finite tile budget takes several updates.
+    /// For level loads and still frames (a camera cut, an evidence shot); a moving camera
+    /// keeps calling [`Self::update`], which never waits for impostor-only tiles.
     pub fn settle_streaming(&mut self, eye: [f32; 3]) -> ScatterStreamStats {
         // A still frame shows every queued re-sit done (ADR-12625).
         self.finish_resit();
-        let mut total = self.update(eye);
-        while !self.pending.is_empty() {
-            for (key, task) in std::mem::take(&mut self.pending) {
-                let tile = regia_core::tasks::block_on(task);
-                self.tiles.insert(key, tile);
+        let mut total = ScatterStreamStats::default();
+        let mut guard = 0u32;
+        loop {
+            if !self.pending.is_empty() {
+                for (key, task) in std::mem::take(&mut self.pending) {
+                    let tile = regia_core::tasks::block_on(task);
+                    self.tiles.insert(key, tile);
+                }
             }
             let stats = self.update(eye);
             total.placed_tiles += stats.placed_tiles;
@@ -2057,6 +2621,13 @@ impl ScatterField {
             total.queued_tiles += stats.queued_tiles;
             total.sync_tiles += stats.sync_tiles;
             total.pending_tiles = stats.pending_tiles;
+            if stats.pending_tiles == 0 && self.pending.is_empty() {
+                break;
+            }
+            guard += 1;
+            if guard > 1_000_000 {
+                break;
+            }
         }
         total
     }
@@ -2197,6 +2768,105 @@ impl ScatterField {
         stats
     }
 
+    /// Registers one runtime crater foliage zone (removal inside `clear_radius_m` and outward
+    /// radial flattening across `blowdown_radius_m`, ADR-15936) and queues touched resident tiles
+    /// for re-placement under [`Self::resit_budget`].
+    pub fn add_crater_foliage_zone(&mut self, zone: crate::crater::CraterFoliageZone) -> ScatterResitStats {
+        let reach = zone.reach_m();
+        {
+            let mut zones = self
+                .ctx
+                .crater_zones
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            zones.push(zone);
+        }
+        if reach <= 0.0 {
+            return ScatterResitStats {
+                tiles_resident: self.tiles.len() as u32,
+                ..ScatterResitStats::default()
+            };
+        }
+        let lo = [zone.center[0] - reach, zone.center[1] - reach];
+        let hi = [zone.center[0] + reach, zone.center[1] + reach];
+        self.queue_tiles_in_world_box(lo, hi)
+    }
+
+    /// Replaces all active crater foliage zones (used when restoring a saved aftermath state) and
+    /// queues resident tiles touching either the previous or new zones.
+    pub fn set_crater_foliage_zones(
+        &mut self,
+        new_zones: Vec<crate::crater::CraterFoliageZone>,
+    ) -> ScatterResitStats {
+        let old_zones = {
+            let mut zones = self
+                .ctx
+                .crater_zones
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *zones, new_zones.clone())
+        };
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        let mut any = false;
+        for z in old_zones.iter().chain(&new_zones) {
+            let r = z.reach_m();
+            if r > 0.0 {
+                lo[0] = lo[0].min(z.center[0] - r);
+                lo[1] = lo[1].min(z.center[1] - r);
+                hi[0] = hi[0].max(z.center[0] + r);
+                hi[1] = hi[1].max(z.center[1] + r);
+                any = true;
+            }
+        }
+        if !any {
+            return ScatterResitStats {
+                tiles_resident: self.tiles.len() as u32,
+                ..ScatterResitStats::default()
+            };
+        }
+        self.queue_tiles_in_world_box(lo, hi)
+    }
+
+    /// Active crater foliage zones on this field.
+    #[must_use]
+    pub fn crater_foliage_zones(&self) -> Vec<crate::crater::CraterFoliageZone> {
+        self.ctx.crater_zones()
+    }
+
+    /// Drops pending placements and queues resident tiles overlapping the world XZ box `lo..=hi`.
+    fn queue_tiles_in_world_box(&mut self, lo: [f32; 2], hi: [f32; 2]) -> ScatterResitStats {
+        let mut stats = ScatterResitStats {
+            tiles_resident: self.tiles.len() as u32,
+            ..ScatterResitStats::default()
+        };
+        let classes = &self.classes;
+        let grids = &self.ctx.grids;
+        let tile_meets = |key: &TileKey| {
+            let side = classes[usize::from(key.class)].tile_side;
+            let corner = grids[usize::from(key.class)].corner;
+            let (tx0, tz0) = (corner[0] + key.tx as f32 * side, corner[1] + key.tz as f32 * side);
+            tx0 <= hi[0] && tx0 + side >= lo[0] && tz0 <= hi[1] && tz0 + side >= lo[1]
+        };
+        let before = self.pending.len();
+        self.pending.retain(|key, _| !tile_meets(key));
+        stats.pending_dropped = (before - self.pending.len()) as u32;
+        let queued = self.resit_queue.len();
+        self.resit_queue
+            .extend(self.tiles.keys().copied().filter(tile_meets));
+        if self.resit_queue.len() > queued {
+            self.resit_queue.sort_by_key(|k| (k.class, k.tz, k.tx));
+            self.resit_queue.dedup();
+        }
+        if self.resit_budget == usize::MAX {
+            let done = self.finish_resit();
+            stats.tiles_touched = done.tiles_touched;
+            stats.tiles_rebuilt = done.tiles_rebuilt;
+            stats.instances_resat = done.instances_resat;
+        }
+        stats
+    }
+
     /// Places again up to the re-sit budget's worth of the tiles queued by
     /// [`Self::heights_changed`] ([`Self::set_resit_budget`], ADR-12625), nearest the last
     /// [`Self::update`] eye first (ties and a field never updated in (class, row, column)
@@ -2229,6 +2899,7 @@ impl ScatterField {
         if self.resit_queue.is_empty() {
             return stats;
         }
+        let resit_at = std::time::Instant::now();
         let _span = tracing::info_span!(target: "regia_terrain", "scatter_resit_step").entered();
         let keys: Vec<TileKey> = if limit >= self.resit_queue.len() {
             std::mem::take(&mut self.resit_queue)
@@ -2332,11 +3003,13 @@ impl ScatterField {
             } else {
                 self.order_dirty = true;
             }
+            fresh.revision = tile.revision.wrapping_add(1);
             fresh.active = tile.active;
             *tile = fresh;
             stats.tiles_rebuilt += 1;
             stats.instances_resat += moved;
         }
+        self.resit_accum_ns = self.resit_accum_ns.saturating_add(phase_ns(resit_at));
         if stats.tiles_rebuilt > 0 {
             // The impostor layer and the contact map read instance positions.
             self.impostor_generation += 1;
@@ -2457,6 +3130,21 @@ impl ScatterField {
         if !self.enabled {
             return stats;
         }
+        let cache_on = portals.is_none() && !self.reference;
+        let fp = cache_on.then(|| self.emit_fp(view));
+        if let Some(fp) = fp
+            && let Some((hit, reused, replay_ns)) = self.try_replay(fp, sink)
+        {
+            self.note_collect(0, replay_ns, 0, reused);
+            self.publish_collect(&hit);
+            return hit;
+        }
+        let fp_matches = fp.is_some_and(|fp| self.emit_view_matches(fp));
+        if cache_on {
+            self.mark_emit_dirty();
+        }
+        let work_at = std::time::Instant::now();
+        let _scan_span = tracing::info_span!(target: "regia_terrain", "scatter_collect_scan").entered();
         let frustum = Frustum::from_view_proj(&Mat4::from_cols_array_2d(&view.view_proj));
         let eye = Vec3::from_array(view.eye);
         let (shadow_eye, snap_err) = snapped_eye(eye);
@@ -2465,20 +3153,39 @@ impl ScatterField {
         let snap_shift = eye - shadow_eye;
         // Visible tiles, in emission order, with whether each lies wholly inside the frustum.
         let mut visible: Vec<(&Tile, &ClassRuntime, bool)> = Vec::with_capacity(self.order.len());
+        let mut keys: Vec<TileKey> = Vec::new();
         let mut instances = 0usize;
+        let mut spare = SpareBufs {
+            records: Vec::new(),
+            seen: Vec::new(),
+        };
         for key in &self.order {
             let Some(tile) = self.tiles.get(key) else { continue };
             let class = &self.classes[usize::from(key.class)];
             if !class.enabled || tile.instances.is_empty() {
+                if cache_on {
+                    self.cache_skip(*key, tile.revision, 0, &mut spare);
+                }
                 continue;
             }
             let to_tile = Vec3::from_array(tile.centre).distance(eye);
-            if to_tile - tile.radius > class.fade_end.min(class.detail_end)
-                || !frustum.intersects_sphere(
-                    (Vec3::from_array(tile.centre) + snap_shift).to_array(),
-                    tile.radius + snap_err,
-                )
-            {
+            let past_mesh = to_tile - tile.radius > class.fade_end.min(class.detail_end);
+            let in_view = frustum.intersects_sphere(
+                (Vec3::from_array(tile.centre) + snap_shift).to_array(),
+                tile.radius + snap_err,
+            );
+            // A tile wholly past the mesh fade still counts its impostors. It emits no color
+            // mesh: every instance is past `fade_end`.
+            let count_far = past_mesh
+                && self.impostors.is_some()
+                && to_tile - tile.radius <= class.far_end.max(class.fade_end);
+            if (past_mesh && !count_far) || (!past_mesh && !in_view) {
+                // The tile is outside the view, or past the impostor window. Its instances are not drawn.
+                let culled = tile.instances.len() as u32;
+                stats.culled += culled;
+                if cache_on {
+                    self.cache_skip(*key, tile.revision, culled, &mut spare);
+                }
                 continue;
             }
             // Every instance sphere lies inside the tile sphere, so a tile wholly inside the
@@ -2490,10 +3197,34 @@ impl ScatterField {
                 });
             instances += tile.instances.len();
             visible.push((tile, class, inside));
+            if cache_on {
+                keys.push(*key);
+            }
         }
         stats.tiles_visible = visible.len() as u32;
+        drop(_scan_span);
+        // Skipped tiles no longer need their records. The pools have them before the rebuild
+        // asks, so a camera move fills new tiles from buffers the old view released.
+        self.give_spare(spare);
+        let mut rebuilt = 0u32;
+        let mut reused = 0u32;
+        let mut replay_ns = 0u64;
         let mut run = |q: Option<&crate::gpu::shared::SurfaceQuery<'_>>| {
-            if self.parallel && instances >= PARALLEL_MIN_INSTANCES {
+            if cache_on {
+                let _build_span =
+                    tracing::info_span!(target: "regia_terrain", "scatter_collect_emit").entered();
+                let geom = CollectGeom {
+                    view,
+                    frustum: &frustum,
+                    portals,
+                    surface: q,
+                };
+                let (built, kept, replay) =
+                    self.emit_cached(&visible, &keys, &geom, fp_matches, &mut stats, sink);
+                rebuilt = built;
+                reused = kept;
+                replay_ns = replay;
+            } else if self.parallel && instances >= PARALLEL_MIN_INSTANCES {
                 // Contiguous runs of tiles holding about CHUNK_INSTANCES instances each.
                 let mut ranges = Vec::new();
                 let (mut start, mut acc) = (0usize, 0usize);
@@ -2526,7 +3257,13 @@ impl ScatterField {
                     self.give_back(records);
                 }
             } else {
-                let chunk = self.cull_tiles(&visible, view, &frustum, portals, q, |r| sink(&r));
+                let geom = CollectGeom {
+                    view,
+                    frustum: &frustum,
+                    portals,
+                    surface: q,
+                };
+                let chunk = self.cull_tiles(&visible, &geom, None, |r| sink(&r));
                 merge_stats(&mut stats, &chunk);
             }
         };
@@ -2534,13 +3271,481 @@ impl ScatterField {
             Some(surface) => surface.query(&self.ctx.heights(), run),
             None => run(None),
         }
+        let total_ns = phase_ns(work_at);
+        if let Some(fp) = fp {
+            self.note_collect(total_ns.saturating_sub(replay_ns), replay_ns, rebuilt, reused);
+            self.seal_emit(fp, stats);
+        } else {
+            self.note_collect(total_ns, 0, visible.len() as u32, 0);
+        }
+        self.publish_collect(&stats);
+        stats
+    }
+
+    /// View, LOD knobs and class ranges that change what collect emits. The field frame is not
+    /// included: a still camera keeps this value while cross-fade coverage is handled apart.
+    fn emit_fp(&self, view: &ScatterView) -> EmitFp {
+        let mut mix = EmitMixer::new();
+        mix.f32(view.eye[0]);
+        mix.f32(view.eye[1]);
+        mix.f32(view.eye[2]);
+        for column in &view.view_proj {
+            for value in column {
+                mix.f32(*value);
+            }
+        }
+        mix.f32(view.fov_y);
+        mix.f32(view.sun_dir[0]);
+        mix.f32(view.sun_dir[1]);
+        mix.f32(view.sun_dir[2]);
+        // Extra lights widen the shadow reach, so records built without them cannot be reused.
+        for dir in view.extra_light_dirs {
+            mix.mix(u64::from(dir.is_some()));
+            for value in dir.into_iter().flatten() {
+                mix.f32(value);
+            }
+        }
+        mix.f32(self.lod_scale);
+        mix.mix(u64::from(self.lod_crossfade));
+        mix.mix(u64::from(self.lod_debug));
+        mix.mix(u64::from(self.full_shadows));
+        mix.mix(self.force_lod.map_or(0xffff, u64::from));
+        mix.mix(self.lod_epoch);
+        mix.mix(self.seat_epoch);
+        // Seats follow the drawn levels and holes drop instances, and both change under a still
+        // camera.
+        for generation in self.surface.as_ref().map_or([0; 2], |s| s.generations()) {
+            mix.mix(generation);
+        }
+        mix.mix(self.state_generation);
+        mix.mix(self.impostor_generation);
+        mix.mix(self.season_generation);
+        mix.mix(self.painted_generation());
+        if let Some(step) = self.eye_step {
+            mix.f32(step.x);
+            mix.f32(step.y);
+            mix.f32(step.z);
+        } else {
+            mix.mix(0);
+        }
+        if let Some(motion) = self.motion {
+            mix.f32(motion.lookahead_frames);
+            mix.f32(motion.full_detail_m);
+            mix.f32(motion.max_step_m);
+        } else {
+            mix.mix(0);
+        }
+        if let Some(detail) = self.detail {
+            mix.f32(detail.min_radius_px);
+            mix.f32(detail.fade_ratio);
+            mix.f32(detail.shadow_min_radius_m);
+            mix.f32(detail.reference_height_px);
+            mix.f32(detail.reference_fov_y);
+        } else {
+            mix.mix(0);
+        }
+        for class in &self.classes {
+            mix.f32(class.fade_start);
+            mix.f32(class.fade_end);
+            mix.f32(class.far_end);
+            mix.f32(class.detail_end);
+            mix.f32(class.lod_bias);
+            mix.f32(class.shadow_distance);
+            mix.mix(u64::from(class.enabled));
+            mix.mix(u64::from(class.cast_shadows));
+            mix.mix(class.shadow_max_lod as u64);
+        }
+        mix.finish()
+    }
+
+    fn emit_view_matches(&self, fp: EmitFp) -> bool {
+        self.emit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fp
+            == fp
+    }
+
+    fn mark_emit_dirty(&self) {
+        self.emit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ready = false;
+    }
+
+    /// Stores an empty record list for a tile collect did not draw.
+    ///
+    /// The tile's buffers move into `spare`. A later tile in this frame that has none takes
+    /// them from the pool, so a camera move does not allocate a buffer per tile.
+    fn cache_skip(&self, key: TileKey, revision: u64, culled: u32, spare: &mut SpareBufs) {
+        let mut emit = self
+            .emit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = emit.tiles.entry(key).or_default();
+        entry.revision = revision;
+        spare.keep(
+            std::mem::take(&mut entry.records),
+            std::mem::take(&mut entry.seen),
+        );
+        entry.stats = ScatterFrameStats {
+            culled,
+            ..ScatterFrameStats::default()
+        };
+        entry.lod_fading = 0;
+        entry.skipped = true;
+        entry.built_frame = self.frame;
+    }
+
+    /// Replays a sealed collect when the view and every resident tile still match.
+    ///
+    /// A second collect in the same frame does not touch LOD state (that collect already
+    /// advanced it). A later still frame stamps `seen` on the instances that were selected,
+    /// so the next camera move does not treat them as returning. A tile that is still
+    /// cross-fading is not replayed: its dither share advances with the field frame.
+    fn try_replay(&self, fp: EmitFp, sink: &mut dyn FnMut(&Record)) -> Option<(ScatterFrameStats, u32, u64)> {
+        let started = std::time::Instant::now();
+        let emit = self
+            .emit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !emit.ready
+            || emit.fp != fp
+            || emit.lod_epoch != self.lod_epoch
+            || emit.order.len() != self.order.len()
+        {
+            return None;
+        }
+        let mut reused = 0u32;
+        for (cached_key, key) in emit.order.iter().zip(self.order.iter()) {
+            if cached_key != key {
+                return None;
+            }
+            let tile = self.tiles.get(key)?;
+            let cached = emit.tiles.get(key)?;
+            if cached.revision != tile.revision {
+                return None;
+            }
+            if self.frame != emit.built_frame
+                && self.lod_crossfade
+                && cached.lod_fading > 0
+                && !cached.skipped
+            {
+                return None;
+            }
+            reused += 1;
+        }
+        let stats = emit.stats;
+        let stamp = self.frame != emit.built_frame;
+        // The pass above already required every key. Sinking starts only after that, so a
+        // miss cannot emit part of a frame and then rebuild the rest.
+        for key in &emit.order {
+            let Some(cached) = emit.tiles.get(key) else {
+                continue;
+            };
+            if stamp
+                && !cached.skipped
+                && let Some(tile) = self.tiles.get(key)
+            {
+                // Takes the tile, not the field: the emit lock is held here.
+                Self::stamp_seen(tile, self.frame, &cached.seen);
+            }
+            for record in &cached.records {
+                sink(record);
+            }
+        }
+        Some((stats, reused, phase_ns(started)))
+    }
+
+    fn stamp_seen(tile: &Tile, frame: u64, indices: &[u32]) {
+        if indices.is_empty() {
+            return;
+        }
+        let mut lod = tile.lod.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for index in indices {
+            if let Some(state) = lod.get_mut(*index as usize) {
+                state.seen = frame;
+            }
+        }
+    }
+
+    /// Rebuilds dirty visible tiles and replays the rest, in emission order.
+    fn emit_cached(
+        &self,
+        visible: &[(&Tile, &ClassRuntime, bool)],
+        keys: &[TileKey],
+        geom: &CollectGeom<'_>,
+        fp_matches: bool,
+        stats: &mut ScatterFrameStats,
+        sink: &mut dyn FnMut(&Record),
+    ) -> (u32, u32, u64) {
+        let mut rebuilt = 0u32;
+        let mut reused = 0u32;
+        let mut replay_ns = 0u64;
+        let reuse: Vec<bool> = {
+            let emit = self
+                .emit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            keys.iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    fp_matches && {
+                        let tile = visible[index].0;
+                        emit.lod_epoch == self.lod_epoch
+                            && emit.tiles.get(key).is_some_and(|cached| {
+                                cached.revision == tile.revision
+                                    && !cached.skipped
+                                    && !(self.lod_crossfade
+                                        && cached.lod_fading > 0
+                                        && cached.built_frame != self.frame)
+                            })
+                    }
+                })
+                .collect()
+        };
+        let mut index = 0usize;
+        while index < visible.len() {
+            if reuse[index] {
+                let started = std::time::Instant::now();
+                self.replay_cached_tile(keys[index], visible[index].0, stats, sink);
+                replay_ns = replay_ns.saturating_add(phase_ns(started));
+                reused += 1;
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < visible.len() && !reuse[index] {
+                index += 1;
+            }
+            let scratch = self.take_tile_scratch(&keys[start..index]);
+            let revisions: Vec<u64> = visible[start..index]
+                .iter()
+                .map(|(tile, _, _)| tile.revision)
+                .collect();
+            let built = self.build_tile_run(&visible[start..index], geom, scratch);
+            let count = (index - start) as u32;
+            self.store_built_run(&keys[start..index], &revisions, built, stats, sink);
+            rebuilt += count;
+        }
+        (rebuilt, reused, replay_ns)
+    }
+
+    fn replay_cached_tile(
+        &self,
+        key: TileKey,
+        tile: &Tile,
+        stats: &mut ScatterFrameStats,
+        sink: &mut dyn FnMut(&Record),
+    ) {
+        let emit = self
+            .emit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cached) = emit.tiles.get(&key) else {
+            return;
+        };
+        if cached.built_frame != self.frame {
+            Self::stamp_seen(tile, self.frame, &cached.seen);
+        }
+        merge_stats(stats, &cached.stats);
+        for record in &cached.records {
+            sink(record);
+        }
+    }
+
+    fn store_built_run(
+        &self,
+        keys: &[TileKey],
+        revisions: &[u64],
+        built: Vec<TileBuilt>,
+        stats: &mut ScatterFrameStats,
+        sink: &mut dyn FnMut(&Record),
+    ) {
+        let mut emit = self
+            .emit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ((key, revision), mut built) in keys.iter().zip(revisions).zip(built) {
+            merge_stats(stats, &built.stats);
+            let entry = emit.tiles.entry(*key).or_default();
+            entry.records = std::mem::take(&mut built.records);
+            entry.seen = std::mem::take(&mut built.seen);
+            entry.stats = built.stats;
+            entry.revision = *revision;
+            entry.lod_fading = built.stats.lod_fading;
+            entry.skipped = false;
+            entry.built_frame = self.frame;
+            for record in &entry.records {
+                sink(record);
+            }
+        }
+    }
+
+    /// Record buffers for `keys`, using each tile's own capacity or a pooled buffer.
+    fn take_tile_scratch(&self, keys: &[TileKey]) -> Vec<TileScratch> {
+        let mut out = Vec::with_capacity(keys.len());
+        let mut need_records = Vec::new();
+        let mut need_seen = Vec::new();
+        {
+            let mut emit = self
+                .emit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (index, key) in keys.iter().enumerate() {
+                let entry = emit.tiles.entry(*key).or_default();
+                let mut records = std::mem::take(&mut entry.records);
+                let mut seen = std::mem::take(&mut entry.seen);
+                records.clear();
+                seen.clear();
+                if records.capacity() == 0 {
+                    need_records.push(index);
+                }
+                if seen.capacity() == 0 {
+                    need_seen.push(index);
+                }
+                out.push(TileScratch { records, seen });
+            }
+        }
+        if !need_records.is_empty() {
+            let mut pool = self
+                .record_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for index in need_records {
+                if let Some(mut buf) = pool.pop() {
+                    buf.clear();
+                    out[index].records = buf;
+                }
+            }
+        }
+        if !need_seen.is_empty() {
+            let mut pool = self
+                .seen_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for index in need_seen {
+                if let Some(mut buf) = pool.pop() {
+                    buf.clear();
+                    out[index].seen = buf;
+                }
+            }
+        }
+        out
+    }
+
+    fn build_tile_run(
+        &self,
+        tiles: &[(&Tile, &ClassRuntime, bool)],
+        geom: &CollectGeom<'_>,
+        mut scratch: Vec<TileScratch>,
+    ) -> Vec<TileBuilt> {
+        if tiles.is_empty() {
+            return Vec::new();
+        }
+        let instances = tiles
+            .iter()
+            .map(|(tile, _, _)| tile.instances.len())
+            .sum::<usize>();
+        if !(self.parallel && instances >= PARALLEL_MIN_INSTANCES) || tiles.len() == 1 {
+            return tiles
+                .iter()
+                .zip(scratch)
+                .map(|(tile, scratch)| {
+                    let one = [*tile];
+                    self.build_one_tile(&one, geom, scratch)
+                })
+                .collect();
+        }
+        let mut ranges = Vec::new();
+        let (mut start, mut acc) = (0usize, 0usize);
+        for (index, (tile, _, _)) in tiles.iter().enumerate() {
+            acc += tile.instances.len();
+            if acc >= CHUNK_INSTANCES {
+                ranges.push(start..index + 1);
+                start = index + 1;
+                acc = 0;
+            }
+        }
+        if start < tiles.len() {
+            ranges.push(start..tiles.len());
+        }
+        let mut groups = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            let tail = scratch.split_off(range.end - range.start);
+            groups.push(std::mem::replace(&mut scratch, tail));
+        }
+        let chunks = regia_core::tasks::scope(|scope| {
+            for (range, group) in ranges.into_iter().zip(groups) {
+                let span = tracing::info_span!(target: "regia_terrain", "scatter_collect_tiles");
+                let chunk = &tiles[range];
+                scope.spawn(async move {
+                    span.in_scope(|| {
+                        chunk
+                            .iter()
+                            .zip(group)
+                            .map(|(tile, scratch)| {
+                                let one = [*tile];
+                                self.build_one_tile(&one, geom, scratch)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                });
+            }
+        });
+        chunks.into_iter().flatten().collect()
+    }
+
+    fn build_one_tile(
+        &self,
+        tiles: &[(&Tile, &ClassRuntime, bool)],
+        geom: &CollectGeom<'_>,
+        scratch: TileScratch,
+    ) -> TileBuilt {
+        let TileScratch {
+            mut records,
+            mut seen,
+        } = scratch;
+        records.clear();
+        seen.clear();
+        let stats = self.cull_tiles(tiles, geom, Some(&mut seen), |record| {
+            records.push(record);
+        });
+        TileBuilt { records, stats, seen }
+    }
+
+    fn note_collect(&self, build_ns: u64, replay_ns: u64, rebuilt: u32, reused: u32) {
+        let mut phases = self
+            .phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        phases.collect_build_ns = build_ns;
+        phases.collect_replay_ns = replay_ns;
+        phases.tiles_rebuilt = rebuilt;
+        phases.tiles_reused = reused;
+    }
+
+    fn seal_emit(&self, fp: EmitFp, stats: ScatterFrameStats) {
+        let mut emit = self
+            .emit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        emit.fp = fp;
+        emit.lod_epoch = self.lod_epoch;
+        emit.stats = stats;
+        emit.built_frame = self.frame;
+        emit.ready = true;
+        emit.order.clear();
+        emit.order.extend(self.order.iter().copied());
+    }
+
+    fn publish_collect(&self, stats: &ScatterFrameStats) {
         self.last_emitted
             .store(stats.emitted as usize, std::sync::atomic::Ordering::Relaxed);
         regia_core::telemetry::set_gauge(
             regia_core::telemetry::Gauge::ScatterEmitted,
             u64::from(stats.emitted),
         );
-        stats
     }
 
     /// The mesh (tint variant applied) and material a record draws.
@@ -2562,7 +3767,16 @@ impl ScatterField {
     }
 
     fn mesh_of<'s>(&'s self, r: &Record) -> FrameMesh<'s> {
-        let (mesh, mesh_key, material, material_key) = self.draw_of(r);
+        let (mesh, mesh_key, lit, lit_key) = self.draw_of(r);
+        let (material, material_key) = if self.lod_debug {
+            let kind = super::forest::horizon::scatter_debug_kind(r.debug_kind, r.lod, r.lod_dither);
+            (
+                super::forest::horizon::scatter_debug_ref(kind),
+                super::forest::horizon::scatter_debug_material_key(kind),
+            )
+        } else {
+            (lit.as_ref(), lit_key)
+        };
         FrameMesh {
             is_static: false,
             mesh_key,
@@ -2583,12 +3797,18 @@ impl ScatterField {
 
     fn extracted_of(&self, r: &Record) -> ExtractedMesh {
         let (mesh, _, material, _) = self.draw_of(r);
+        let material = if self.lod_debug {
+            let kind = super::forest::horizon::scatter_debug_kind(r.debug_kind, r.lod, r.lod_dither);
+            super::forest::horizon::scatter_debug_arc(kind)
+        } else {
+            Arc::clone(material)
+        };
         let anchor = regia_ecs::prelude::Entity::PLACEHOLDER;
         ExtractedMesh {
             is_static: false,
             entity: anchor,
             mesh: Arc::clone(mesh),
-            material: Arc::clone(material),
+            material,
             layer: 0,
             model: r.model,
             joints: Vec::new(),
@@ -2610,14 +3830,15 @@ impl ScatterField {
     /// one ([`ScatterMeshAsset::shadow_lod`]) or from a lower-detail mesh
     /// ([`Self::set_class_caster_hint`]), moves the shadow to shadow-only draws of that mesh. A leafless
     /// instance ([`Self::set_class_season`]) leaves its leaf parts out, in the frame and in the shadows.
-    /// Returns the triangles it emitted into shadow maps.
+    /// Returns shadow-map triangles and color-draw triangles. A shadow-only draw counts only
+    /// in the first number.
     fn emit_parts(
         &self,
         record: Record,
         class: &ClassRuntime,
         leafless: bool,
         emit: &mut impl FnMut(Record),
-    ) -> u64 {
+    ) -> (u64, u64) {
         let proto = &self.protos[record.proto as usize];
         let lod = usize::from(record.lod);
         let (shadow_lod, keep) = self.caster_for(class, proto, lod);
@@ -2645,14 +3866,17 @@ impl ScatterField {
             mesh.indices.len() as u64 / 3
         };
         let mut caster_triangles = 0;
+        let mut color_triangles = 0;
         for part in 0..=proto.parts.len() {
             if skip(part) {
                 continue;
             }
             if let Some(part_lod) = proto.part_lod(part, lod).filter(|l| !l.is_empty()) {
+                let tris = triangles(part_lod, 0);
                 if casting && !split {
-                    caster_triangles += triangles(part_lod, 0);
+                    caster_triangles += tris;
                 }
+                color_triangles += tris;
                 emit(Record {
                     part: part as u8,
                     object_key: part_object_key(drawn.object_key, part),
@@ -2680,7 +3904,7 @@ impl ScatterField {
                 }
             }
         }
-        caster_triangles
+        (caster_triangles, color_triangles)
     }
 
     /// The LOD an instance of `class` drawn at `lod` casts its shadow from, and of how many cards a leaf
@@ -2713,6 +3937,24 @@ impl ScatterField {
             .push(records);
     }
 
+    /// Returns skipped and evicted buffers to the collect pools in one lock each.
+    fn give_spare(&self, spare: SpareBufs) {
+        if !spare.records.is_empty() {
+            let mut pool = self
+                .record_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.extend(spare.records);
+        }
+        if !spare.seen.is_empty() {
+            let mut pool = self
+                .seen_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.extend(spare.seen);
+        }
+    }
+
     /// Culls, fades, LOD-selects and seats the instances of `tiles` (one chunk of collect).
     fn collect_tiles(
         &self,
@@ -2723,27 +3965,87 @@ impl ScatterField {
         surface: Option<&crate::gpu::shared::SurfaceQuery<'_>>,
     ) -> (Vec<Record>, ScatterFrameStats) {
         let mut records = self.take_buffer();
-        let stats = self.cull_tiles(tiles, view, frustum, portals, surface, |r| records.push(r));
+        let geom = CollectGeom {
+            view,
+            frustum,
+            portals,
+            surface,
+        };
+        let stats = self.cull_tiles(tiles, &geom, None, |r| records.push(r));
         (records, stats)
+    }
+
+    /// Counts a skipped instance as an impostor or as culled. A full impostor (`d` past the mesh
+    /// fade) can emit a debug stand-in; that stand-in is not added to the triangle counters.
+    fn count_rejected(
+        &self,
+        inst: &Instance,
+        class: &ClassRuntime,
+        eye: Vec3,
+        impostors: bool,
+        stats: &mut ScatterFrameStats,
+        emit: &mut impl FnMut(Record),
+    ) {
+        let d = Vec3::from_array(inst.centre).distance(eye);
+        let far = class.far_end.max(class.fade_end);
+        if impostors && d >= class.fade_start && d <= far {
+            stats.impostor += 1;
+            if self.lod_debug && d >= class.fade_end {
+                self.emit_impostor_standin(inst, emit);
+            }
+        } else {
+            stats.culled += 1;
+        }
+    }
+
+    /// One coarse draw so a full impostor is visible in the LOD debug colors.
+    fn emit_impostor_standin(&self, inst: &Instance, emit: &mut impl FnMut(Record)) {
+        let proto = &self.protos[inst.proto as usize];
+        if proto.lods.is_empty() || proto.materials.is_empty() {
+            return;
+        }
+        let lod = proto.lods.len() - 1;
+        let variant = usize::from(inst.variant).min(proto.materials.len() - 1);
+        emit(Record {
+            proto: inst.proto,
+            lod: lod as u8,
+            variant: variant as u8,
+            still: inst.still,
+            object_key: inst.object_key,
+            model: inst.model,
+            shadow: ShadowCast::Off,
+            lod_dither: regia_render::LOD_DITHER_NONE,
+            part: 0,
+            shadow_only: false,
+            reduced: 0,
+            debug_kind: 1,
+        });
     }
 
     /// The per-instance part of collect, handing each emitted instance to `emit` in order.
     fn cull_tiles(
         &self,
         tiles: &[(&Tile, &ClassRuntime, bool)],
-        view: &ScatterView,
-        frustum: &Frustum,
-        portals: Option<&regia_render::viscells::OutdoorPortals>,
-        surface: Option<&crate::gpu::shared::SurfaceQuery<'_>>,
+        geom: &CollectGeom<'_>,
+        mut seen: Option<&mut Vec<u32>>,
         mut emit: impl FnMut(Record),
     ) -> ScatterFrameStats {
+        let CollectGeom {
+            view,
+            frustum,
+            portals,
+            surface,
+        } = *geom;
         let mut stats = ScatterFrameStats::default();
         let planes = frustum.planes();
         let eye = Vec3::from_array(view.eye);
         // The LOD sizes below are fractions of the half screen height times the field's LOD
         // scale ([`Self::set_lod_scale`], ADR-10126); the distance fade does not use it.
         let inv_tan = self.lod_scale / (view.fov_y * 0.5).tan().max(1e-4);
-        let sun_elevation = sun_elevation(view.sun_dir);
+        let mut sun_elevation = sun_elevation(view.sun_dir);
+        for dir in view.extra_light_dirs.into_iter().flatten() {
+            sun_elevation = sun_elevation.min(self::sun_elevation(dir));
+        }
         let (shadow_eye, snap_err) = snapped_eye(eye);
         let snap_shift = eye - shadow_eye;
         // Block test from the snapped eye, widened by the snap and the sun-following shadow
@@ -2837,11 +4139,13 @@ impl ScatterField {
             for (index, inst) in tile.instances.iter().enumerate() {
                 let state = block_state[usize::from(inst.block)];
                 if state == 0 {
+                    self.count_rejected(inst, class, eye, impostors, &mut stats, &mut emit);
                     continue;
                 }
                 if let Some(holes) = tile_holes
                     && over_hole(holes, inst.ground, inst.radius)
                 {
+                    stats.culled += 1;
                     continue;
                 }
                 stats.considered += 1;
@@ -2891,10 +4195,12 @@ impl ScatterField {
                         )
                     };
                     if !visible {
+                        self.count_rejected(inst, class, eye, impostors, &mut stats, &mut emit);
                         continue;
                     }
                 }
                 if d >= class.fade_end {
+                    self.count_rejected(inst, class, eye, impostors, &mut stats, &mut emit);
                     continue;
                 }
                 // With impostors on the mesh keeps its size and dithers out across the fade
@@ -2905,6 +4211,7 @@ impl ScatterField {
                 }
                 let fade = if impostors { 1.0 } else { fade_at(class, d) }.min(detail_now);
                 if fade < MIN_FADE {
+                    stats.culled += 1;
                     continue;
                 }
                 let mut model = inst.model;
@@ -2947,6 +4254,9 @@ impl ScatterField {
                     m.lod_size(size, d, inst.radius, closing)
                 });
                 let on_screen = frustum.intersects_sphere(inst.centre, inst.radius);
+                if let Some(seen) = seen.as_mut() {
+                    seen.push(index as u32);
+                }
                 let (lod_index, outgoing) = self.select_lod(proto, size, on_screen, &mut lod_states[index]);
                 let variant = usize::from(inst.variant).min(proto.materials.len() - 1);
                 let leafless = class
@@ -2990,50 +4300,67 @@ impl ScatterField {
                     part: 0,
                     shadow_only: false,
                     reduced: 0,
+                    debug_kind: 0,
+                };
+                let note = |stats: &mut ScatterFrameStats, pair: (u64, u64)| {
+                    stats.caster_triangles += pair.0;
+                    stats.color_triangles += pair.1;
+                    if on_screen {
+                        stats.visible_triangles += pair.1;
+                    }
                 };
                 match outgoing {
                     // Impostor band: the mesh keeps the share `1 − band` of the pixels, the
                     // complement of what `impostor.wgsl` keeps; a LOD switch inside the band
                     // does not cross-fade (one mesh copy only).
                     _ if band > 0.0 => {
-                        stats.caster_triangles += self.emit_parts(
-                            Record {
-                                lod_dither: -band.max(IMPOSTOR_MIN_BAND),
-                                ..record
-                            },
-                            class,
-                            leafless,
-                            &mut emit,
+                        note(
+                            &mut stats,
+                            self.emit_parts(
+                                Record {
+                                    lod_dither: -band.max(IMPOSTOR_MIN_BAND),
+                                    ..record
+                                },
+                                class,
+                                leafless,
+                                &mut emit,
+                            ),
                         );
                         stats.impostor_band += 1;
                     }
                     // Cross-fade: the incoming LOD keeps a growing share of the pixels and casts
                     // the shadow; the outgoing LOD keeps the rest and casts none.
                     Some((prev, coverage)) => {
-                        stats.caster_triangles += self.emit_parts(
-                            Record {
-                                lod_dither: coverage,
-                                ..record
-                            },
-                            class,
-                            leafless,
-                            &mut emit,
+                        note(
+                            &mut stats,
+                            self.emit_parts(
+                                Record {
+                                    lod_dither: coverage,
+                                    ..record
+                                },
+                                class,
+                                leafless,
+                                &mut emit,
+                            ),
                         );
-                        self.emit_parts(
-                            Record {
-                                lod: prev as u8,
-                                object_key: record.object_key ^ LOD_FADE_OBJECT_TAG,
-                                shadow: ShadowCast::Off,
-                                lod_dither: -coverage,
-                                ..record
-                            },
-                            class,
-                            leafless,
-                            &mut emit,
+                        note(
+                            &mut stats,
+                            self.emit_parts(
+                                Record {
+                                    lod: prev as u8,
+                                    object_key: record.object_key ^ LOD_FADE_OBJECT_TAG,
+                                    shadow: ShadowCast::Off,
+                                    lod_dither: -coverage,
+                                    ..record
+                                },
+                                class,
+                                leafless,
+                                &mut emit,
+                            ),
                         );
                         stats.lod_fading += 1;
                     }
-                    None => stats.caster_triangles += self.emit_parts(record, class, leafless, &mut emit),
+                    None => note(&mut stats, self.emit_parts(record, class, leafless, &mut emit)),
                 }
                 stats.emitted += 1;
                 stats.per_lod[lod_index.min(MAX_SCATTER_LODS - 1)] += 1;
@@ -3137,6 +4464,52 @@ impl ScatterField {
         self.impostor_generation += 1;
     }
 
+    /// Gives the atlases that came inside model files, by the mesh path the scatter set uses
+    /// (ADR-16896). [`Self::bake_impostors`] then takes a listed mesh's captures from its file instead of
+    /// baking them again, and draws them with the depth shift and the soft ground contact. Call it
+    /// before the bake; an atlas already on the GPU does not change.
+    ///
+    /// One layer holds one capture size. A file with a cell of at least the layer's is used (its finer
+    /// mips are dropped); a file with a smaller cell is skipped with a warning and that mesh is baked as
+    /// before. The layer's grid grows to the largest grid among the files it uses: smaller file grids
+    /// keep their own captures in it, and the meshes the layer bakes itself get the larger grid.
+    pub fn set_imported_impostors(&mut self, atlases: super::impostor_import::ImportedImpostors) {
+        self.imported_impostors = atlases;
+    }
+
+    /// `settings` with the grid raised to the largest one among the usable atlases of this field's meshes.
+    fn with_imported_grid(&self, settings: ImpostorSettings) -> ImpostorSettings {
+        let grid = self
+            .ctx
+            .set
+            .classes
+            .iter()
+            .flat_map(|class| &class.meshes)
+            .filter_map(|mesh| self.imported_impostors.get(mesh.mesh.as_str()))
+            .map(|imported| imported.extras)
+            .filter(|extras| extras.cell >= settings.cell)
+            .fold(settings.grid, |grid, extras| grid.max(extras.grid));
+        ImpostorSettings { grid, ..settings }
+    }
+
+    /// The card of prototype mesh `path` from its model file at the layer's `settings`, with the file's own
+    /// grid, if it has one.
+    fn imported_card(&self, path: &str, settings: &ImpostorSettings) -> Option<(ImpostorCard, u32)> {
+        let imported = self.imported_impostors.get(path)?;
+        let card = imported.card_at(settings);
+        if card.is_none() {
+            tracing::warn!(
+                path,
+                grid = imported.extras.grid,
+                cell = imported.extras.cell,
+                layer_grid = settings.grid,
+                layer_cell = settings.cell,
+                "the plant's own impostor atlas does not fit the layer; the mesh is baked instead"
+            );
+        }
+        Some((card?, imported.extras.grid))
+    }
+
     /// Turns the detail limits on (`Some`) or off (`None`, the default: the frame is unchanged).
     ///
     /// On, each instance also shrinks out by its own projected size (pebbles end at tens of
@@ -3236,15 +4609,18 @@ impl ScatterField {
         );
     }
 
+    /// Names the instances tile `id` holds now: another value means the tile was placed again,
+    /// after an edit or after it left and came back. `None` when it is not resident.
+    pub(crate) fn impostor_tile_stamp(&self, id: u64) -> Option<u64> {
+        self.tiles.get(&tile_of_id(id)).map(|tile| tile.stamp)
+    }
+
     /// The impostor instances of tile `id` ([`Self::impostor_tiles`]) appended to `out`
     /// (instances over a hole are left out).
     pub fn impostor_tile_instances(&self, id: u64, out: &mut Vec<ImpostorInstance>) {
-        let key = TileKey {
-            class: (id >> 48) as u16,
-            tx: ((id >> 24) & 0xff_ffff) as i32,
-            tz: (id & 0xff_ffff) as i32,
+        let Some(tile) = self.tiles.get(&tile_of_id(id)) else {
+            return;
         };
-        let Some(tile) = self.tiles.get(&key) else { return };
         let holes = self.ctx.source.holes.as_ref().filter(|h| !h.is_empty());
         for inst in &tile.instances {
             if let Some(holes) = holes
@@ -3278,11 +4654,34 @@ impl ScatterField {
     #[must_use]
     pub fn bake_impostors(&self, settings: Option<ImpostorSettings>) -> ImpostorAtlas {
         let settings = settings.or(self.impostors).unwrap_or_default().sanitized();
+        let settings = self.with_imported_grid(settings);
         // Class of each prototype (protos are built class by class, mesh by mesh).
         let mut class_of = vec![0usize; self.protos.len()];
+        // Cards from model files with their grids, one per mesh path, and the one each prototype uses.
+        let mut file_cards: Vec<(&str, ImpostorCard, u32)> = Vec::new();
+        let mut file_card_of: Vec<Option<usize>> = vec![None; self.protos.len()];
         for (ci, row) in self.ctx.proto_of.iter().enumerate() {
-            for &p in row {
+            for (mi, &p) in row.iter().enumerate() {
                 class_of[p as usize] = ci;
+                let Some(path) = self
+                    .ctx
+                    .set
+                    .classes
+                    .get(ci)
+                    .and_then(|class| class.meshes.get(mi))
+                    .map(|mesh| mesh.mesh.as_str())
+                else {
+                    continue;
+                };
+                file_card_of[p as usize] =
+                    file_cards
+                        .iter()
+                        .position(|(known, ..)| *known == path)
+                        .or_else(|| {
+                            let (card, grid) = self.imported_card(path, &settings)?;
+                            file_cards.push((path, card, grid));
+                            Some(file_cards.len() - 1)
+                        });
             }
         }
         // The bake reads the standard texture slots: a swaying material adopted from a plain one
@@ -3307,13 +4706,18 @@ impl ScatterField {
             .iter()
             .zip(&plain)
             .zip(&class_of)
-            .map(|((proto, plain), &ci)| {
-                let card = card_index(
-                    card_parts(proto, plain, false),
-                    proto.shape,
-                    &mut card_of,
-                    &mut sources,
-                );
+            .zip(&file_card_of)
+            .map(|(((proto, plain), &ci), file_card)| {
+                // A card from the file needs no bake; its layer follows the baked ones.
+                let card = match file_card {
+                    Some(_) => 0,
+                    None => card_index(
+                        card_parts(proto, plain, false),
+                        proto.shape,
+                        &mut card_of,
+                        &mut sources,
+                    ),
+                };
                 // With a season set at bake time a leafless instance draws a card of its other parts.
                 let bare_parts = card_parts(proto, plain, true);
                 let wanted = self.classes[ci].season.is_some()
@@ -3323,14 +4727,30 @@ impl ScatterField {
                 (card, bare)
             })
             .collect();
-        let cards = super::impostor::bake_cards(&sources, &settings);
+        let mut cards = super::impostor::bake_cards(&sources, &settings);
+        let first_file_card = cards.len();
         let protos = self
             .protos
             .iter()
             .zip(&proto_card)
             .zip(&class_of)
-            .map(|((proto, &(card, bare)), &ci)| {
+            .zip(&file_card_of)
+            .map(|(((proto, &(card, bare)), &ci), file_card)| {
                 let class = &self.classes[ci];
+                let from_file = file_card.map(|k| (first_file_card + k, &file_cards[k].1));
+                let (card, centre_y, radius) = match from_file {
+                    Some((layer, c)) => (layer as u32, c.centre_y, c.radius),
+                    None => (card, proto.shape.centre_y, proto.shape.radius),
+                };
+                // A baked card is relative to part 0's base color, which the draw multiplies back in.
+                // A file's captures hold each slot's own color, so only the class tint is left.
+                let base = proto.built[0].0[0].base_color;
+                let tint = [0, 1, 2].map(|k| match from_file {
+                    Some(_) if base[k] > 1.0e-3 => proto.base_tint[k] / base[k],
+                    Some(_) => 1.0,
+                    None => proto.base_tint[k],
+                });
+                let file_grid = file_card.map_or(0.0, |k| file_cards[k].2 as f32);
                 let material = &proto.materials[0];
                 let far_end = match self.impostors {
                     Some(_) => class.far_end,
@@ -3340,29 +4760,23 @@ impl ScatterField {
                         .max(class.fade_end),
                 };
                 ImpostorProto {
-                    tint: [
-                        proto.base_tint[0],
-                        proto.base_tint[1],
-                        proto.base_tint[2],
-                        proto.tint_jitter,
-                    ],
-                    card: [
-                        card as f32,
-                        proto.shape.centre_y,
-                        proto.shape.radius,
-                        material.roughness,
-                    ],
+                    tint: [tint[0], tint[1], tint[2], proto.tint_jitter],
+                    card: [card as f32, centre_y, radius, material.roughness],
                     range: [class.fade_start, class.fade_end, far_end, material.metallic],
                     extra: [
                         proto.materials.len() as f32,
                         bare.map_or(-1.0, |card| card as f32),
-                        0.0,
-                        0.0,
+                        // Under 2^19: exact in f32.
+                        material.weather.packed_bits() as f32,
+                        file_grid,
                     ],
                     season: [1.0; 4],
+                    remap_delta: [0.0; 4],
+                    remap_axis: [0.0; 4],
                 }
             })
             .collect();
+        cards.extend(file_cards.into_iter().map(|(_, card, _)| card));
         ImpostorAtlas {
             settings,
             cards,
@@ -3391,6 +4805,16 @@ fn tile_id(key: TileKey) -> u64 {
     u64::from(key.class) << 48
         | u64::from(key.tx as u32 & 0xff_ffff) << 24
         | u64::from(key.tz as u32 & 0xff_ffff)
+}
+
+/// The tile [`tile_id`] was made from: both indices sign-extended from 24 bits.
+fn tile_of_id(id: u64) -> TileKey {
+    let index = |bits: u64| ((bits as u32) << 8) as i32 >> 8;
+    TileKey {
+        class: (id >> 48) as u16,
+        tx: index(id >> 24),
+        tz: index(id),
+    }
 }
 
 /// Identity of an impostor card: LOD 0 geometry and the baked texture slots (FNV-1a).
@@ -3543,6 +4967,17 @@ impl ScatterField {
         on_screen: bool,
         state: &mut LodState,
     ) -> (usize, Option<(usize, f32)>) {
+        if let Some(forced) = self.force_lod {
+            let last = proto.lods.len().saturating_sub(1);
+            let lod = usize::from(forced).min(last);
+            *state = LodState {
+                lod: lod as u8,
+                prev: lod as u8,
+                start: self.frame,
+                seen: self.frame,
+            };
+            return (lod, None);
+        }
         // First sight, or back in view after frames culled: its last LOD is stale, and a
         // fade from it would stipple a rock entering the frame. It takes its LOD at once.
         let returning = state.seen + 1 < self.frame;
@@ -3611,6 +5046,10 @@ fn merge_stats(stats: &mut ScatterFrameStats, chunk: &ScatterFrameStats) {
     stats.caster_triangles += chunk.caster_triangles;
     stats.leafless += chunk.leafless;
     stats.portal_culled += chunk.portal_culled;
+    stats.impostor += chunk.impostor;
+    stats.culled += chunk.culled;
+    stats.color_triangles += chunk.color_triangles;
+    stats.visible_triangles += chunk.visible_triangles;
     for (a, b) in stats.per_lod.iter_mut().zip(chunk.per_lod) {
         *a += b;
     }
@@ -3705,6 +5144,7 @@ fn place_tile(ctx: &PlacerCtx, painted: &PaintedScatter, key: TileKey) -> Tile {
     // The tile's own window of the current heights (ADR-7638): the field's map is held only
     // while it is copied.
     let heights = ctx.window(origin, end);
+    let crater_zones = ctx.crater_zones();
     let ground = Ground::new(&heights, &ctx.origin);
     let inputs = ctx.source.inputs();
     let mut placed = Vec::new();
@@ -3713,7 +5153,8 @@ fn place_tile(ctx: &PlacerCtx, painted: &PaintedScatter, key: TileKey) -> Tile {
         for cx in key.tx * n..(key.tx + 1) * n {
             let block = ((cz - key.tz * n) * BLOCKS / n * BLOCKS + (cx - key.tx * n) * BLOCKS / n) as u8;
             placed.clear();
-            place_class_cell_on(
+            let surface = ctx.class_surfaces.get(ci).copied().unwrap_or(ScatterSurface::Top);
+            place_class_cell_surface_on(
                 &heights,
                 ctx.set.seed,
                 ci,
@@ -3723,6 +5164,8 @@ fn place_tile(ctx: &PlacerCtx, painted: &PaintedScatter, key: TileKey) -> Tile {
                 &ctx.origin,
                 cx,
                 cz,
+                surface,
+                ctx.underside.as_ref(),
                 &mut placed,
             );
             for (ordinal, p) in placed.iter().enumerate() {
@@ -3732,7 +5175,38 @@ fn place_tile(ctx: &PlacerCtx, painted: &PaintedScatter, key: TileKey) -> Tile {
                 let shape = &ctx.shapes[proto_index as usize];
                 let cell_id = (u64::from(cx as u32) << 32) | u64::from(cz as u32);
                 let object_key = mix_key(ctx.key_base ^ (ci as u64) << 48, cell_id, ordinal as u64);
-                let mut instance = build_instance(p, class, shape, proto_index, object_key);
+                let mut instance = match crate::crater::evaluate_crater_foliage(
+                    &crater_zones,
+                    p.position[0],
+                    p.position[2],
+                    object_key,
+                ) {
+                    crate::crater::CraterFoliageEffect::Remove => continue,
+                    crate::crater::CraterFoliageEffect::Flatten {
+                        outward_xz,
+                        tilt_rad,
+                        weight,
+                        extra_sink,
+                    } => {
+                        let mut flattened = *p;
+                        flattened.up = crate::crater::flattened_up_axis(p.normal, outward_xz, tilt_rad);
+                        let mut inst = build_flattened_instance(
+                            &flattened,
+                            class,
+                            shape,
+                            proto_index,
+                            object_key,
+                            extra_sink,
+                        );
+                        if weight >= 0.5 {
+                            inst.still = true;
+                        }
+                        inst
+                    }
+                    crate::crater::CraterFoliageEffect::None => {
+                        build_instance(p, class, shape, proto_index, object_key)
+                    }
+                };
                 instance.block = block;
                 instances.push(instance);
             }
@@ -3757,8 +5231,28 @@ fn place_tile(ctx: &PlacerCtx, painted: &PaintedScatter, key: TileKey) -> Tile {
         if heights.edited_near(x, z) {
             placed.position[1] = ground.height(&heights, x, z);
         }
-        let mut instance = build_instance(&placed, class, shape, proto_index, object_key);
-        instance.still = paint.flags & super::painted::PAINTED_FLAG_STILL != 0;
+        let mut instance = match crate::crater::evaluate_crater_foliage(&crater_zones, x, z, object_key) {
+            crate::crater::CraterFoliageEffect::Remove => return,
+            crate::crater::CraterFoliageEffect::Flatten {
+                outward_xz,
+                tilt_rad,
+                weight,
+                extra_sink,
+            } => {
+                placed.up = crate::crater::flattened_up_axis(placed.normal, outward_xz, tilt_rad);
+                let mut inst =
+                    build_flattened_instance(&placed, class, shape, proto_index, object_key, extra_sink);
+                if weight >= 0.5 || paint.flags & super::painted::PAINTED_FLAG_STILL != 0 {
+                    inst.still = true;
+                }
+                inst
+            }
+            crate::crater::CraterFoliageEffect::None => {
+                let mut inst = build_instance(&placed, class, shape, proto_index, object_key);
+                inst.still = paint.flags & super::painted::PAINTED_FLAG_STILL != 0;
+                inst
+            }
+        };
         let block_of = |v: f32, o: f32| (((v - o) / side * BLOCKS as f32) as i32).clamp(0, BLOCKS - 1);
         let (col, row) = (
             block_of(paint.position[0], origin[0]),
@@ -3776,6 +5270,8 @@ fn place_tile(ctx: &PlacerCtx, painted: &PaintedScatter, key: TileKey) -> Tile {
         instances,
         blocks,
         active: false,
+        revision: 1,
+        stamp: next_tile_stamp(),
         seat,
         lod,
     }
@@ -3836,6 +5332,60 @@ fn tile_distance(eye: [f32; 3], tx: i32, tz: i32, side: f32, corner: [f32; 2]) -
     (dx * dx + dz * dz).sqrt()
 }
 
+/// The vertices an instance's bounds and seat come from: LOD 0; with more material parts, every
+/// part's geometry too (a tree's crown is its twig cards, and its billboard spans the crown).
+pub(super) fn seat_points(asset: &ScatterMeshAsset) -> Vec<[f32; 3]> {
+    let mut points: Vec<[f32; 3]> = asset
+        .lods
+        .iter()
+        .take(1)
+        .flat_map(|l| l.vertices.iter().map(|v| v.position))
+        .collect();
+    for part in &asset.parts {
+        points.extend(
+            part.lods
+                .iter()
+                .flat_map(|l| l.vertices.iter().map(|v| v.position)),
+        );
+    }
+    points
+}
+
+/// The bounds of `points` about the pivot, and their lowest Y.
+fn proto_shape(points: &[[f32; 3]]) -> (ProtoShape, f32) {
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for p in points {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let height = (max_y - min_y).max(1e-3);
+    let centre_y = (min_y + max_y) * 0.5;
+    let mut radius = 0.0f32;
+    let mut footprint = 0.0f32;
+    for p in points {
+        radius = radius.max((p[0] * p[0] + (p[1] - centre_y).powi(2) + p[2] * p[2]).sqrt());
+        if p[1] <= min_y + 0.2 * height {
+            footprint = footprint.max((p[0] * p[0] + p[2] * p[2]).sqrt());
+        }
+    }
+    let shape = ProtoShape {
+        radius: radius.max(1e-3),
+        centre_y,
+        footprint: footprint.max(0.05 * radius),
+        height,
+    };
+    (shape, min_y)
+}
+
+/// The part of [`proto_shape`] that [`build_instance`] seats a mesh with.
+pub(super) fn seat_of(points: &[[f32; 3]]) -> MeshSeat {
+    let (shape, _) = proto_shape(points);
+    MeshSeat {
+        footprint_radius: shape.footprint,
+        height: shape.height,
+    }
+}
+
 /// `shared`: per material part (0 = the asset's own), the mesh's shared material and its key
 /// ([`ScatterBuildOptions::shared_materials`]).
 fn build_prototype(
@@ -3845,31 +5395,8 @@ fn build_prototype(
     proto: u64,
     shared: Option<Vec<(Arc<LabMaterial>, u64)>>,
 ) -> Prototype {
-    // Bounds of LOD 0 about the pivot; with more material parts, of every part's geometry (a
-    // tree's crown is its twig cards, and its billboard spans the crown).
-    let mut shape_points: Vec<[f32; 3]> = asset.lods[0].vertices.iter().map(|v| v.position).collect();
-    for part in &asset.parts {
-        shape_points.extend(
-            part.lods
-                .iter()
-                .flat_map(|l| l.vertices.iter().map(|v| v.position)),
-        );
-    }
-    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-    for p in &shape_points {
-        min_y = min_y.min(p[1]);
-        max_y = max_y.max(p[1]);
-    }
-    let height = (max_y - min_y).max(1e-3);
-    let centre_y = (min_y + max_y) * 0.5;
-    let mut radius = 0.0f32;
-    let mut footprint = 0.0f32;
-    for p in &shape_points {
-        radius = radius.max((p[0] * p[0] + (p[1] - centre_y).powi(2) + p[2] * p[2]).sqrt());
-        if p[1] <= min_y + 0.2 * height {
-            footprint = footprint.max((p[0] * p[0] + p[2] * p[2]).sqrt());
-        }
-    }
+    let (shape, min_y) = proto_shape(&seat_points(asset));
+    let height = shape.height;
     // Every LOD carries two unreferenced vertices at the corners of the union box of all LODs
     // (of every part), so the renderer derives the same bounds for every LOD: a LOD switch leaves
     // the caster's shadow-page footprint unchanged and dirties no page (nothing is drawn
@@ -4061,12 +5588,7 @@ fn build_prototype(
         still: main.still,
         parts,
         shadow_lod: usize::from(asset.shadow_lod).min(asset.lods.len() - 1),
-        shape: ProtoShape {
-            radius: radius.max(1e-3),
-            centre_y,
-            footprint: footprint.max(0.05 * radius),
-            height,
-        },
+        shape,
     }
 }
 
@@ -4079,13 +5601,57 @@ fn build_instance(
 ) -> Instance {
     let up = Vec3::from_array(p.up).normalize_or(Vec3::Y);
     let normal = Vec3::from_array(p.normal).normalize_or(Vec3::Y);
-    let rotation = Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(p.yaw);
+    // Antiparallel guard: straight-down ceiling instances (`up = -Y`) rotate 180 degrees around X
+    // deterministically rather than picking an arbitrary axis in `from_rotation_arc`.
+    let align = if up.y < -0.999_99 {
+        Quat::from_rotation_x(std::f32::consts::PI)
+    } else {
+        Quat::from_rotation_arc(Vec3::Y, up)
+    };
+    let rotation = align * Quat::from_rotation_y(p.yaw);
     // Bury `sink` of the height, plus the gap a tilted-off-slope base leaves on its downhill side.
     let cos = up.dot(normal).clamp(0.2, 1.0);
     let residual_tan = (1.0 - cos * cos).sqrt() / cos;
     let height = proto.height * p.scale;
     let sink = (class.sink * height + proto.footprint * p.scale * residual_tan).min(0.6 * height);
     let pivot = Vec3::from_array(p.position) - up * sink;
+    let model = Mat4::from_scale_rotation_translation(Vec3::splat(p.scale), rotation, pivot);
+    let centre = model.transform_point3(Vec3::new(0.0, proto.centre_y, 0.0));
+    let variant = (((p.shade - (1.0 - class.tint_jitter)) / (2.0 * class.tint_jitter).max(1e-6))
+        * (TINT_VARIANTS - 1) as f32)
+        .round()
+        .clamp(0.0, (TINT_VARIANTS - 1) as f32) as u8;
+    Instance {
+        proto: proto_index,
+        variant,
+        still: false,
+        object_key,
+        model: model.to_cols_array_2d(),
+        centre: centre.to_array(),
+        radius: proto.radius * p.scale,
+        ground: p.position,
+        footprint: proto.footprint * p.scale,
+        block: 0,
+    }
+}
+
+/// Builds a scatter instance flattened along `p.up` by a crater blowdown zone: keeps the base
+/// seated along the ground normal rather than shifting horizontally along the fallen trunk.
+fn build_flattened_instance(
+    p: &PlacedInstance,
+    class: &ScatterClass,
+    proto: &ProtoShape,
+    proto_index: u32,
+    object_key: u64,
+    extra_sink: f32,
+) -> Instance {
+    let up = Vec3::from_array(p.up).normalize_or(Vec3::Y);
+    let normal = Vec3::from_array(p.normal).normalize_or(Vec3::Y);
+    let rotation = Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(p.yaw);
+    let height = proto.height * p.scale;
+    let base_sink = (extra_sink * proto.footprint * p.scale).min(0.4 * height);
+    let root_sink = (class.sink * height).min(0.3 * proto.footprint * p.scale);
+    let pivot = Vec3::from_array(p.position) - normal * base_sink - up * root_sink;
     let model = Mat4::from_scale_rotation_translation(Vec3::splat(p.scale), rotation, pivot);
     let centre = model.transform_point3(Vec3::new(0.0, proto.centre_y, 0.0));
     let variant = (((p.shade - (1.0 - class.tint_jitter)) / (2.0 * class.tint_jitter).max(1e-6))
@@ -4198,6 +5764,135 @@ mod tests {
         let mut bands = queue.take_frame();
         assert_eq!(bands.len(), 1);
         bands.remove(0)
+    }
+
+    /// The bake's proxy instances (ADR-17161) stand where the field draws the mesh: the same pivot,
+    /// rotation and scale on sloped ground, for a leaning class that sinks and yaws. Without
+    /// proxies the bake is the sphere bake.
+    #[test]
+    fn baked_proxies_stand_where_the_field_draws_the_mesh() {
+        use crate::scatter::colliders::{
+            MeshExtent, SceneryColliderSettings, bake_scenery, bake_scenery_colliders,
+        };
+        use crate::scatter::proxies::SceneryProxy;
+        use regia_asset::collision_set::{
+            CollisionAxis, CollisionCapsule, CookedCollisionGeometry, CookedCollisionSet,
+            CookedCollisionShape,
+        };
+        // Hills steep enough for a residual tilt between the ground's normal and the mesh's up.
+        let heights = (0..65 * 65)
+            .map(|i| {
+                let (c, r) = ((i % 65) as f32, (i / 65) as f32);
+                0.5 + 0.25 * (c * 0.4).sin() + 0.25 * (r * 0.3).cos()
+            })
+            .collect();
+        let map = Arc::new(TerrainMap::from_heights(65, 65, heights, 256.0, 30.0, 0.0).expect("map"));
+        let mut set = set();
+        set.classes[0].cell_size = 8.0;
+        set.classes[0].tilt_jitter = 0.3;
+        set.classes[0].fade_start = 900.0;
+        set.classes[0].fade_end = 1000.0;
+        let library = library();
+        let mut f =
+            ScatterField::new(&set, ScatterSource::new(Arc::clone(&map)), &library, 1).expect("field");
+        f.update([0.0, 12.0, 0.0]);
+        let drawn = f.instance_models();
+        assert!(drawn.len() > 200, "{} drawn", drawn.len());
+
+        let asset = library.get("rock_a").expect("asset");
+        let proxies = CookedCollisionSet::new(vec![CookedCollisionShape {
+            node: "collision_capsule_a".into(),
+            requested: regia_asset::CollisionProxyKind::Capsule,
+            translation: [0.1, 0.2, 0.3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            geometry: CookedCollisionGeometry::Capsule(CollisionCapsule {
+                half_height: 0.3,
+                radius: 0.1,
+                axis: CollisionAxis::Y,
+            }),
+        }]);
+        let inputs = PlacementInputs {
+            map: &map,
+            holes: None,
+            layers: None,
+            density_maps: None,
+        };
+        let settings = SceneryColliderSettings {
+            threshold_m: 0.0,
+            ..SceneryColliderSettings::default()
+        };
+        let extent_of = |_: &str| MeshExtent::from_asset(asset);
+        let bake = |settings: &SceneryColliderSettings, with: bool| {
+            let proxy_of = |_: &str| {
+                with.then(|| SceneryProxy {
+                    seat: MeshSeat::from_asset(asset).expect("seat"),
+                    set: proxies.clone(),
+                })
+            };
+            bake_scenery(
+                &set,
+                inputs,
+                &PlacementOrigin::MapEdge,
+                None,
+                extent_of,
+                proxy_of,
+                settings,
+            )
+            .expect("bake")
+        };
+        let model_of = |i: &crate::scatter::proxies::SceneryProxyInstance| {
+            let t = i.transform();
+            Mat4::from_scale_rotation_translation(t.scale, t.rotation, t.translation)
+        };
+        let baked = bake(&settings, true);
+        assert!(baked.spheres.is_empty(), "a mesh with proxies also got a sphere");
+        assert_eq!(baked.meshes.len(), 1);
+        assert_eq!(baked.meshes[0].set, proxies);
+        assert_eq!(baked.shape_count(), baked.instances.len());
+        let models: Vec<Mat4> = baked.instances.iter().map(model_of).collect();
+        let mut leaning = 0;
+        for model in &drawn {
+            let want = Mat4::from_cols_array_2d(model);
+            leaning += u32::from(want.y_axis.y < 0.97 * want.y_axis.length());
+            assert!(
+                models.iter().any(|m| m.abs_diff_eq(want, 1e-3)),
+                "no proxy instance at {want}"
+            );
+        }
+        assert!(leaning > 50, "{leaning} leaning instances");
+
+        // Mirrored: every point of the set lands at −x.
+        let mirrored = bake(
+            &SceneryColliderSettings {
+                mirror_x: true,
+                ..settings
+            },
+            true,
+        );
+        assert_eq!(mirrored.instances.len(), baked.instances.len());
+        let shape_at = |b: &crate::scatter::proxies::SceneryBake, i: usize| {
+            let t = b.meshes[0].set.shapes[0].translation;
+            model_of(&b.instances[i]).transform_point3(Vec3::from_array(t))
+        };
+        let flipped: Vec<Vec3> = (0..mirrored.instances.len())
+            .map(|i| shape_at(&mirrored, i))
+            .collect();
+        for i in 0..baked.instances.len() {
+            let p = shape_at(&baked, i) * Vec3::new(-1.0, 1.0, 1.0);
+            assert!(
+                flipped.iter().any(|q| q.abs_diff_eq(p, 1e-3)),
+                "nothing mirrored at {p}"
+            );
+        }
+
+        let plain = bake(&settings, false);
+        assert!(plain.instances.is_empty() && plain.meshes.is_empty());
+        assert_eq!(
+            plain.spheres,
+            bake_scenery_colliders(&set, inputs, &PlacementOrigin::MapEdge, extent_of, &settings)
+                .expect("bake")
+        );
+        assert_eq!(plain.spheres.len(), baked.instances.len());
     }
 
     fn crater_field_map() -> Arc<TerrainMap> {
@@ -5416,6 +7111,17 @@ mod tests {
         assert_eq!(a.extra[0], TINT_VARIANTS as f32);
     }
 
+    /// Model matrices of active tiles, in emission order. [`ScatterField::instance_models`]
+    /// also lists inactive prefetch tiles, which background streaming inserts over later
+    /// frames; a budgeted drain and one unlimited update differ there, and a frame does not
+    /// draw those tiles.
+    fn active_models(f: &ScatterField) -> Vec<[[f32; 4]; 4]> {
+        f.order
+            .iter()
+            .flat_map(|k| f.tiles[k].instances.iter().map(|inst| inst.model))
+            .collect()
+    }
+
     #[test]
     fn tile_budget_defers_far_tiles() {
         let mut f = ScatterField::new(&set(), ScatterSource::new(flat()), &library(), 1).expect("field");
@@ -5428,7 +7134,9 @@ mod tests {
             rounds += 1;
             assert!(rounds < 100);
         }
-        assert_eq!(f.len(), field().len());
+        let once = field();
+        assert_eq!(f.len(), once.len());
+        assert_eq!(active_models(&f), active_models(&once));
     }
 
     #[test]
@@ -5855,6 +7563,110 @@ mod tests {
         assert_eq!(
             control.unknown_classes(&f),
             vec!["nope".to_string(), "nor_this".to_string()]
+        );
+    }
+
+    #[test]
+    fn kib_render_shadow_casters_scatter_view_with_extra_lights_extends_reach() {
+        let mut f = field();
+        let eye = [0.0, 2.0, 0.0];
+        f.update(eye);
+        let base =
+            ScatterView::look_at(eye, [0.0, 2.0, -10.0], 0.9, 1.5, 0.1, 200.0).with_sun([0.0, 1.0, 0.0]);
+        let low_dir = [0.97, 0.24, 0.0];
+        let low_sun = ScatterView::look_at(eye, [0.0, 2.0, -10.0], 0.9, 1.5, 0.1, 200.0).with_sun(low_dir);
+        let with_extra = base.with_extra_lights(&[low_dir]);
+        assert_eq!(with_extra.extra_light_dirs[0], Some(low_dir));
+        let mut base_meshes = Vec::new();
+        let mut extra_meshes = Vec::new();
+        let mut low_sun_meshes = Vec::new();
+        f.collect(&base, &mut base_meshes);
+        f.collect(&with_extra, &mut extra_meshes);
+        f.collect(&low_sun, &mut low_sun_meshes);
+        let max_reach = |meshes: &[FrameMesh<'_>]| {
+            meshes
+                .iter()
+                .filter_map(|m| match m.shadow {
+                    ShadowCast::Local { reach, .. } => Some(reach),
+                    _ => None,
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let r_base = max_reach(&base_meshes);
+        let r_extra = max_reach(&extra_meshes);
+        let r_low_sun = max_reach(&low_sun_meshes);
+        assert!(
+            r_extra > r_base,
+            "low-angle extra directional light must widen scatter ShadowCast::Local reach: {r_extra} vs {r_base}"
+        );
+        assert!(
+            (r_extra - r_low_sun).abs() < 1e-4,
+            "low-angle extra directional light must match equivalent sun elevation reach: {r_extra} vs {r_low_sun}"
+        );
+    }
+
+    /// Every tile id leads back to its tile, the negative indices west and south of a world anchor
+    /// included.
+    #[test]
+    fn impostors_cover_the_tiles_at_negative_indices() {
+        use crate::scatter::placement::WorldAnchor;
+        let mut f = ScatterField::new(&set(), ScatterSource::new(flat()), &library(), 1)
+            .expect("field")
+            .with_placement_origin(PlacementOrigin::World(WorldAnchor::at([16.0, -32.0])));
+        f.set_background_streaming(false);
+        f.set_impostors(Some(ImpostorSettings::default()));
+        f.settle_streaming([0.0, 12.0, 0.0]);
+        assert!(f.tiles.keys().any(|k| k.tx < 0 && k.tz < 0));
+        let mut impostors = Vec::new();
+        f.impostor_instances(&mut impostors);
+        assert!(!impostors.is_empty());
+        assert_eq!(impostors.len(), f.instance_grounds().len());
+    }
+
+    /// The impostor layer follows a crater under resident tiles: the instances the crater removes
+    /// leave the layer, and only the tiles that changed are uploaded.
+    #[test]
+    fn the_impostor_layer_follows_a_crater_under_resident_tiles() {
+        let device = regia_render::RenderDevice::shared_headless().expect("a Vulkan device");
+        let mut f = ScatterField::new(&set(), ScatterSource::new(flat()), &library(), 1).expect("field");
+        f.set_background_streaming(false);
+        f.set_impostors(Some(ImpostorSettings {
+            grid: 2,
+            cell: 8,
+            ..ImpostorSettings::default()
+        }));
+        f.settle_streaming([0.0, 12.0, 0.0]);
+        let atlas = f.bake_impostors(None);
+        let mut layer = crate::ImpostorLayer::new(&device.device, &device.queue, &atlas);
+        let expected = |f: &ScatterField| {
+            let mut all = Vec::new();
+            f.impostor_instances(&mut all);
+            all.len() as u32
+        };
+        let before = layer.update(&device.queue, &f);
+        assert_eq!(before, expected(&f));
+        let (uploads, rebuilds) = (layer.instance_uploads(), layer.rebuilds());
+        let mut tiles = Vec::new();
+        f.impostor_tiles(&mut tiles);
+        f.add_crater_foliage_zone(crate::crater::CraterFoliageZone {
+            center: [10.0, 10.0],
+            clear_radius_m: 20.0,
+            blowdown_radius_m: 25.0,
+            full_frac: 0.5,
+            max_tilt_rad: 1.0,
+            blowdown_sink: 0.1,
+            seed: 1,
+        });
+        f.finish_resit();
+        let after = layer.update(&device.queue, &f);
+        assert!(expected(&f) < before, "the crater removes rocks");
+        assert_eq!(after, expected(&f), "the layer still draws removed rocks");
+        assert_eq!(layer.rebuilds(), rebuilds, "no full upload");
+        let written = layer.instance_uploads() - uploads;
+        assert!(
+            written > 0 && written < tiles.len() as u64,
+            "{written} of {} tiles",
+            tiles.len()
         );
     }
 }

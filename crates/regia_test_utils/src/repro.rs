@@ -28,7 +28,7 @@ use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_framework::character::{
     Character, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState,
-    use_rapier_character_controller,
+    use_physics_character_controller,
 };
 use regia_framework::input_recording::{
     InputRecorder, InputRecordingPlugin, InputRecordingSet, RecorderMode,
@@ -466,7 +466,7 @@ pub fn physics_pile_app(seed: u64) -> App {
         regia_physics::PhysicsPlugin,
         CharacterPlugin,
     ));
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     add_hero_input(&mut app);
     enable_fixed_step(&mut app, 60.0);
 

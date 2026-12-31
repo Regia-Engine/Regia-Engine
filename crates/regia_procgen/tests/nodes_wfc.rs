@@ -352,6 +352,27 @@ fn wfc_solve_validation_and_run_errors_have_stable_codes() {
         Err(RunError::Node { code, .. }) => assert_eq!(code, "wfc_invalid_model"),
         other => panic!("expected wfc_invalid_model, got {other:?}"),
     }
+    // `edged: true` names socket exits. A tile-name selector has none, so the node must
+    // refuse instead of connecting those tiles by cell adjacency.
+    let g = solve_graph(&[
+        (
+            "tiles",
+            "[(name: \"grass\", weight: 1.0, sockets: (\"g\", \"g\", \"g\", \"g\")), (name: \"road\", sockets: (\"r\", \"g\", \"r\", \"g\"))]"
+                .to_string(),
+        ),
+        ("size", "(4.0, 4.0, 1.0)".to_string()),
+        (
+            "path_constraints",
+            "[(tiles: [\"road\"], edged: true, endpoints: [(0, 0), (3, 3)])]".to_string(),
+        ),
+    ]);
+    match run_with(&compile(&g), &RunInputs::new(empty_snapshot(), 1)) {
+        Err(RunError::Node { code, message, .. }) => {
+            assert_eq!(code, "wfc_invalid_model");
+            assert!(message.contains("edged"), "{message}");
+        }
+        other => panic!("edged without sockets must not solve, got {other:?}"),
+    }
     // A tile whose east side matches nothing cannot fill a 2-wide grid.
     let g = solve_graph(&[
         (

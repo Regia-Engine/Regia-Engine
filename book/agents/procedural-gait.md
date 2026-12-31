@@ -517,7 +517,7 @@ Error codes (lowercase, also the prefix of the message):
 | `gait_legs` | the leg list's length is not the patterns' leg count, or a leg has an empty joint name |
 | `gait_pattern` | the stepper's `GaitError::Pattern`: a preset with an unsupported leg count, offsets or duty out of range, more than 4 patterns, switch speeds that do not fit |
 | `gait_settings` | the stepper's `GaitError::Settings`: any other setting out of its documented range (posture included) |
-| `gait_io` | the file could not be read (`GaitAssets::load_file`, a reload) |
+| `gait_io` | the file could not be read (`GaitAssets::load_file`, a reload), or an agent method named one over 1 MiB |
 
 The same check runs on load and on every hot reload, so these are the codes a running game logs
 (target `regia_animation`, field `code`).

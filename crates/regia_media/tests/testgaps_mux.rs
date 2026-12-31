@@ -4,9 +4,10 @@
 
 use std::io::Cursor;
 
-use regia_media::container::{Demuxer, MkvDemuxer, Packet};
+use regia_media::codec::RAW_VIDEO;
+use regia_media::container::{Demuxer, MkvDemuxer, Packet, TrackKind};
 use regia_media::mux::{
-    MuxOptions, MuxPacket, MuxTrack, PatternClip, ToneAudio, pattern_frame, pattern_index,
+    MuxOptions, MuxPacket, MuxTrack, PatternClip, ToneAudio, mux, pattern_frame, pattern_index,
 };
 
 fn read_all(bytes: &[u8]) -> (regia_media::MediaInfo, Vec<Packet>) {
@@ -156,4 +157,49 @@ fn explicit_packets_round_trip_with_the_declared_options() {
         .map(|p| (p.pts_ns, p.keyframe, p.data.clone()))
         .collect();
     assert_eq!(got, want);
+}
+
+/// A laced block of one frame carries no sizes, whatever its lacing kind: the frame is the whole payload.
+#[test]
+fn a_lace_of_one_frame_is_the_whole_payload() {
+    // The first byte becomes the lace header's "frames minus one"; the rest is the frame. The payloads start with
+    // a one-byte size, a size past the block's end, and a byte no size starts with.
+    for payload in [[0x81u8, 0xAA, 0xBB], [0xFE, 0xAA, 0xBB], [0x00, 0xAA, 0xBB]] {
+        let data = [&[0u8][..], &payload].concat();
+        let track = MuxTrack {
+            number: 1,
+            kind: TrackKind::Video,
+            codec_id: RAW_VIDEO.to_string(),
+            default_duration_ns: Some(40_000_000),
+            language: "und".to_string(),
+            default: true,
+            video: Some((2, 2, Some("I420".to_string()))),
+            audio: None,
+        };
+        let packet = MuxPacket {
+            track: 1,
+            pts_ns: 0,
+            keyframe: true,
+            data: data.clone(),
+        };
+        let bytes = mux(&MuxOptions::default(), &[track], &[packet]);
+        // The payload ends the block; the flags byte sits right before it.
+        let at = bytes
+            .windows(data.len())
+            .rposition(|w| w == data.as_slice())
+            .expect("the payload is in the file");
+        for (kind, lacing) in [("Xiph", 0x02), ("fixed", 0x04), ("EBML", 0x06)] {
+            let mut bytes = bytes.clone();
+            bytes[at - 1] |= lacing;
+            let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("opens");
+            let mut frames = Vec::new();
+            while let Some(p) = demux
+                .next_packet()
+                .unwrap_or_else(|e| panic!("{kind} {payload:?}: {e}"))
+            {
+                frames.push(p.data);
+            }
+            assert_eq!(frames, vec![payload.to_vec()], "{kind}");
+        }
+    }
 }

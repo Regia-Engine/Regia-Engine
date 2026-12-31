@@ -80,6 +80,31 @@ pub fn atan2_libm(y: f32, x: f32) -> f32 {
     libm::atan2f(y, x)
 }
 
+/// The bare libm 0.2.16 `atan2f(y, x)` with [`atan2`]'s zero and NaN rule (ADR-16109).
+///
+/// Exactly `float::canonical(libm::atan2f(float::canonical(y), float::canonical(x)))`, where
+/// [`crate::float::canonical`] maps `-0` to `+0` and every NaN to [`crate::float::CANONICAL_NAN_BITS`]:
+///
+/// - a signed-zero input counts as `+0`: `atan2_libm_canonical(±0, x < 0) = +π`, `(±0, x > 0)` and
+///   `(±0, ±0)` give `+0`, `(y, ±0)` gives `±π/2` by the sign of `y`;
+/// - a NaN input gives `0x7fc0_0000`, whatever its sign or payload (libm returns `x + y` for a NaN
+///   input, whose sign and payload the hardware picks; the outer fold removes that);
+/// - a zero result is `+0`, never `-0` (`(-1, +inf)`, an underflowed `(-tiny, huge)`);
+/// - every other input pair gives libm 0.2.16's `atan2f` bits unchanged, so the result can be one ulp
+///   from [`atan2`]'s correctly rounded value. libm is pure Rust built from `+ - * /` and integer
+///   steps, so those bits are the same on every host.
+///
+/// For a checksum that was defined as "libm `atan2f` with canonical zeros and NaNs". New tick code uses
+/// [`atan2`]. Bit-identical to [`crate::LibmBare`]'s `atan2` on every input pair. Not covered by
+/// [`crate::MATH_BITS_VERSION`]: its bits are fixed by the libm pin alone.
+#[inline]
+pub fn atan2_libm_canonical(y: f32, x: f32) -> f32 {
+    crate::float::canonical(libm::atan2f(
+        crate::float::canonical(y),
+        crate::float::canonical(x),
+    ))
+}
+
 /// `sqrt(x)` via libm (`sqrtf`), with the kit's NaN rule ([`crate::MATH_BITS_VERSION`] 2, ADR-11128).
 ///
 /// Every input in the domain (a non-negative number, `±0` or `+inf`) gives IEEE `sqrt`, bit for bit
@@ -97,6 +122,18 @@ pub fn sqrt(x: f32) -> f32 {
     } else {
         r
     }
+}
+
+/// [`sqrt`] with the zero fold as well: `float::canonical(libm::sqrtf(x))` (ADR-16109).
+///
+/// Every input in the domain except `-0` gives IEEE `sqrt`, bit for bit [`sqrt`]'s result;
+/// `sqrt_canonical(-0.0)` is `+0` (where [`sqrt`] keeps `-0`); a NaN result (a negative number, any NaN
+/// input) is [`crate::float::CANONICAL_NAN_BITS`]. So the result is never `-0` and never a NaN payload.
+/// Folding the input first (`canonical(sqrtf(canonical(x)))`) gives the same function. Not covered by
+/// [`crate::MATH_BITS_VERSION`]: [`sqrt`]'s bits are unchanged.
+#[inline]
+pub fn sqrt_canonical(x: f32) -> f32 {
+    crate::float::canonical(libm::sqrtf(x))
 }
 
 /// The bare libm 0.2.16 `sqrtf(x)`: [`sqrt`]'s bits before [`crate::MATH_BITS_VERSION`] 2.

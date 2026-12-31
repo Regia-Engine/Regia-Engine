@@ -6,7 +6,7 @@
 use regia_app::prelude::*;
 use regia_core::math::{Vec2, Vec3};
 use regia_framework::character::{
-    CharacterMovement, CharacterPlugin, CharacterState, MovementMode, use_rapier_character_controller,
+    CharacterMovement, CharacterPlugin, CharacterState, MovementMode, use_physics_character_controller,
 };
 use regia_framework::net_character::{CharacterNetInput, NetCharacter, NetCharacterPlugin};
 use regia_framework::traversal::{
@@ -62,7 +62,7 @@ fn net_app(mode: NetMode, peer: Option<PeerId>, origin: Vec3) -> App {
         .add_plugins(CharacterPlugin)
         .add_plugins(TraversalPlugin)
         .add_plugins(NetCharacterPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     // The floor, a block with a 1.5 m ledge at x = 2, a deep pool beyond and a ladder.
     if origin != Vec3::ZERO {
         app.insert_resource(regia_scene::streaming::OriginOffset([

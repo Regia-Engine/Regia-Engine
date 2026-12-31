@@ -15,7 +15,8 @@ const PI: f32 = std::f32::consts::PI;
 /// The smallest GGX α (perceptual roughness 0.045 squared), as `pbr_lighting.wgsl` `MIN_ALPHA`.
 const MIN_ALPHA: f32 = 0.002_025;
 
-/// The forward pass's DFG table, decoded (32×32: scale, bias, single-scatter albedo).
+/// The forward pass's DFG table (32×32: scale, bias, single-scatter albedo and its average), the
+/// same binary16-rounded values the GPU texture holds.
 #[derive(Clone, Debug)]
 pub struct DfgTable {
     size: u32,
@@ -26,14 +27,8 @@ impl Default for DfgTable {
     fn default() -> Self {
         let lut = regia_render::build_brdf_lut();
         Self {
-            size: lut.width,
-            texels: lut
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|p| p.map(|c| f32::from(c) / 255.0))
-                .collect(),
+            size: lut.size,
+            texels: lut.texels,
         }
     }
 }
@@ -467,15 +462,16 @@ mod tests {
         assert!((lambert - 0.5).abs() < 5e-3, "{lambert}");
     }
 
-    /// Energy conservation of the compensated lobe (`multi_scatter`, the runtime default), white
-    /// base colour. Metals conserve at every view angle. Dielectrics conserve away from grazing;
-    /// at grazing views the diffuse term (scaled by the light-half-vector Fresnel, not by the
-    /// view's albedo) adds to a strong specular and the total exceeds 1: measured
-    /// (white, 128x64 quadrature, checked at 1024x512): 1.12 at roughness 0.1 and n·v 0.05, 1.08 at
-    /// roughness 0.4 and n·v 0.1. The grazing bound below pins that excess so it cannot grow; it
-    /// is a known renderer limitation (ADR-1837), not a tolerance to widen.
+    /// Energy conservation of the legacy lobe with `multi_scatter` (the runtime default), white base
+    /// color: at every view angle, roughness and metallic value the directional albedo is at most
+    /// 1 + `COMPENSATED_FURNACE_TOLERANCE` (128x64 quadrature; measured at most 1.0033, at roughness
+    /// 0.1 and n·v 0.05). The diffuse is weighted by `1 − (F0 × scale + bias)` from the DFG table,
+    /// so the sum conserves exactly when the table's scale and bias integrate the same lobe as the
+    /// specular term. With the Schlick-G table they fell short of it at grazing views and white
+    /// dielectrics reached 1.12 at roughness 0.1 and n·v 0.05 (ADR-1837); the height-correlated
+    /// table (ADR-16237) closes that gap, and the bound now holds it closed.
     #[test]
-    fn compensated_lobe_conserves_energy_except_at_grazing_dielectrics() {
+    fn legacy_multi_scatter_lobe_conserves_energy() {
         let dfg = DfgTable::default();
         for metallic in [0.0f32, 1.0] {
             for roughness in [0.1f32, 0.4, 0.8, 1.0] {
@@ -488,15 +484,8 @@ mod tests {
                         ..PtMaterial::default()
                     };
                     let a = directional_albedo(&m, &dfg, no_v, 0, 128, 64);
-                    let bound = if metallic == 1.0 {
-                        1.01
-                    } else if no_v >= 0.5 {
-                        1.02
-                    } else if no_v >= 0.3 {
-                        1.04
-                    } else {
-                        1.14
-                    };
+                    eprintln!("legacy multi-scatter m {metallic} r {roughness} n.v {no_v}: {a:.4}");
+                    let bound = 1.0 + COMPENSATED_FURNACE_TOLERANCE;
                     assert!(
                         a <= bound,
                         "metallic {metallic} roughness {roughness} n.v {no_v}: albedo {a} over {bound}"
@@ -506,11 +495,11 @@ mod tests {
         }
     }
 
-    // ADR-2632: `BrdfEnergy::Compensated`. The legacy test above keeps its bounds; these are the
-    // compensated mode's own, tighter ones.
+    // ADR-2632: `BrdfEnergy::Compensated`. Its furnace bound, below, is the one the legacy test
+    // above now also meets with `multi_scatter`; without it, only the compensated model conserves.
 
-    /// Stated tolerance of the compensated white furnace: the 8-bit, 32×32 DFG table (one step is
-    /// 1/255 ≈ 0.004 per channel, and the bilinear lookup between texels) and the split sum's
+    /// Stated tolerance of the compensated white furnace: the 32×32 DFG table (its bilinear lookup
+    /// between texels, and its samples' error, about 0.002 per channel) and the split sum's
     /// Fresnel share stand in for the lobe's exact albedo.
     const COMPENSATED_FURNACE_TOLERANCE: f64 = 0.01;
 
@@ -527,7 +516,7 @@ mod tests {
     /// The white furnace under the compensated model: at every view angle (n·v 0.05 to 0.95),
     /// roughness (0.05 to 1), metallic 0, 0.5 and 1, with and without the material's
     /// multi-scatter flag, the directional albedo is at most 1 + the stated tolerance. The legacy
-    /// model reaches 1.12 (multi-scatter) and 1.68 (without) at grazing dielectrics.
+    /// model reaches 1.68 at grazing dielectrics without the multi-scatter flag.
     #[test]
     fn compensated_white_furnace_stays_at_or_under_one_everywhere() {
         let dfg = DfgTable::default();
@@ -583,8 +572,9 @@ mod tests {
         }
     }
 
-    /// The tightened bound of the legacy test's grazing rows: where the legacy model is pinned
-    /// at 1.14, the compensated one stays under 1 + the tolerance.
+    /// The grazing rows of the white furnace: the compensated model stays under 1 + the tolerance
+    /// with and without the multi-scatter flag, and the legacy model's single-scatter excess (it
+    /// reads no DFG table) is still there, so the two models stay distinct.
     #[test]
     fn compensated_grazing_dielectrics_meet_the_tight_bound() {
         let dfg = DfgTable::default();
@@ -599,10 +589,16 @@ mod tests {
                 );
             }
         }
-        // The legacy finding is still there: the default BRDF did not move.
+        // The legacy multi-scatter path weights the diffuse by the DFG table's scale and bias, so with
+        // the height-correlated table (ADR-16237) it conserves too (it reached 1.12 with the
+        // Schlick-G table); its single-scatter path reads no table and keeps its excess.
         let grazing = directional_albedo(&white(0.0, 0.1, true), &dfg, 0.05, 0, 128, 64);
-        assert!(grazing > 1.05, "legacy grazing white dielectric: {grazing}");
         let single = directional_albedo(&white(0.0, 0.4, false), &dfg, 0.05, 0, 128, 64);
+        eprintln!("legacy grazing white dielectric: multi-scatter {grazing}, single-scatter {single}");
+        assert!(
+            grazing <= 1.0 + COMPENSATED_FURNACE_TOLERANCE,
+            "legacy grazing white dielectric: {grazing}"
+        );
         // Measured 1.211 (128x64 quadrature).
         assert!(
             single > 1.15,

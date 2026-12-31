@@ -1,7 +1,7 @@
 # Audio patches: one-shot, granular and bound layers (agents)
 
 Read the parametric audio patches a game has spawned and fire their one-shot layers (ADR-7226,
-ADR-10469, `docs/specs/16-audio.md` § 3a, `docs/formats/audio-patch-v3.md`). Both methods need
+ADR-10469, `docs/specs/16-audio.md` § 3a, `docs/formats/audio-patch-v4.md`). Both methods need
 `regia_audio::AudioPlugin` (`regia::DefaultPlugins` installs it); without it they return
 `UNSUPPORTED` (`F0013`).
 
@@ -82,3 +82,5 @@ to audition a layer, or for `Manual` layers a game fires by name (a horn, a door
    follows the field, and `fired` on an `Every` layer goes up once per step crossed.
 2. `audio.patch_trigger` on each one-shot layer, then `audio.mix` to see the bus meter move.
 3. For a granular layer, `grains` keeps rising while it plays and `grains_dropped` stays 0.
+
+For derived rates, spatial paths and fixed-step trigger counts, see [Hover drive audio](hover-drive-audio.md).

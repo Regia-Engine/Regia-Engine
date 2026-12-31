@@ -63,3 +63,56 @@ pub(crate) fn canonical_mm_key(v: [[f32; 3]; 3]) -> [[i32; 3]; 3] {
 pub(crate) fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
+
+/// Horizontal unit normal and longest horizontal edge endpoints of a wall triangle.
+pub(crate) type WallSegment = ([f32; 2], [f32; 3], [f32; 3]);
+
+/// Extracts the horizontal normal and longest horizontal edge of a wall triangle.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR-8246: spec 121 §15.3 requires IEEE sqrt for the wall normal"
+)]
+pub(crate) fn wall_segment(v: [[f32; 3]; 3]) -> Option<WallSegment> {
+    let [nx, ny, nz] = cross_n(v);
+    // det-scan: allow(std_float_fn): spec 121 §15.3 pins IEEE sqrt in the disc push.
+    let horiz = (nx * nx + nz * nz).sqrt();
+    if horiz < 1e-6 || ny.abs() > horiz {
+        return None;
+    }
+    let inv = 1.0 / horiz;
+    let mut best: Option<(f32, [f32; 3], [f32; 3])> = None;
+    for i in 0..3 {
+        for j in i + 1..3 {
+            let dx = v[i][0] - v[j][0];
+            let dz = v[i][2] - v[j][2];
+            let d2 = dx * dx + dz * dz;
+            if best.is_none_or(|(bd, _, _)| d2 > bd) {
+                best = Some((d2, v[i], v[j]));
+            }
+        }
+    }
+    best.map(|(_, a, b)| ([nx * inv, nz * inv], a, b))
+}
+
+/// The two factors `[k1, k2]` of a wall's reach: `push_one` can move a disc of radius `r` only
+/// while its center is within `r * k1 + k2` (plus rounding slack) of the wall's XZ bounds
+/// (ADR-8815).
+pub(crate) fn wall_near_factors(v: [[f32; 3]; 3]) -> [f32; 2] {
+    let Some((normal, a, b)) = wall_segment(v) else {
+        return [f32::NEG_INFINITY; 2];
+    };
+    let abx = b[0] - a[0];
+    let abz = b[2] - a[2];
+    if abx * abx + abz * abz < 1e-8 {
+        return [f32::NEG_INFINITY; 2];
+    }
+    let (ex, ez) = (f64::from(abx), f64::from(abz));
+    let (nx, nz) = (f64::from(normal[0]), f64::from(normal[1]));
+    let len = regia_detsim::math::sqrt_f64(ex * ex + ez * ez);
+    let across = (nx * ez - nz * ex).abs() / len;
+    let along = (nx * ex + nz * ez).abs() / len;
+    if across.is_nan() || across < 1e-3 {
+        return [f32::INFINITY; 2];
+    }
+    [(1.001 / across) as f32, (1.001 * len * along / across) as f32]
+}

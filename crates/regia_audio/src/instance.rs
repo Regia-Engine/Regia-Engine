@@ -44,6 +44,13 @@ pub(crate) mod command_counts {
 
     thread_local! {
         /// `(volume, pan, pitch)` setter calls made on this thread since the last `reset`.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static COUNTS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
     }
 
@@ -92,6 +99,7 @@ enum InstanceKind {
     Static(StaticSoundHandle),
     #[cfg(not(target_arch = "wasm32"))]
     Streaming(Box<StreamingSoundHandle<FromFileError>>),
+    RotorSynth(crate::rotor_audio::RotorSynthHandle),
 }
 
 impl SoundInstance {
@@ -111,6 +119,16 @@ impl SoundInstance {
         let start_position = handle.position();
         Self {
             inner: InstanceKind::Streaming(Box::new(handle)),
+            start_position,
+            render_clock: None,
+        }
+    }
+
+    /// Starts a procedural multirotor synthesizer voice from its handle.
+    pub(crate) fn from_rotor(handle: crate::rotor_audio::RotorSynthHandle) -> Self {
+        let start_position = handle.position();
+        Self {
+            inner: InstanceKind::RotorSynth(handle),
             start_position,
             render_clock: None,
         }
@@ -152,17 +170,20 @@ impl SoundInstance {
             InstanceKind::Static(h) => h.stop(tween(fade)),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.stop(tween(fade)),
+            InstanceKind::RotorSynth(h) => h.stop(fade),
         }
     }
 
     /// [`SoundInstance::stop`] with the fade-out half of an equal-power crossfade (music track
     /// changes), so the outgoing sound and one started with the matching fade-in hold the level.
     pub(crate) fn stop_crossfading(&mut self, fade: Duration) {
-        let fade = crate::sound::equal_power_fade_out(self.declicked(fade));
+        let fade_dur = self.declicked(fade);
+        let fade = crate::sound::equal_power_fade_out(fade_dur);
         match &mut self.inner {
             InstanceKind::Static(h) => h.stop(fade),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.stop(fade),
+            InstanceKind::RotorSynth(h) => h.stop(fade_dur),
         }
     }
 
@@ -174,6 +195,7 @@ impl SoundInstance {
             InstanceKind::Static(h) => h.pause(tween(fade)),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.pause(tween(fade)),
+            InstanceKind::RotorSynth(h) => h.pause(fade),
         }
     }
 
@@ -184,6 +206,7 @@ impl SoundInstance {
             InstanceKind::Static(h) => h.resume(tween(fade)),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.resume(tween(fade)),
+            InstanceKind::RotorSynth(h) => h.resume(fade),
         }
     }
 
@@ -195,28 +218,33 @@ impl SoundInstance {
             InstanceKind::Static(h) => h.set_volume(kira::Decibels(db), tween(fade)),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.set_volume(kira::Decibels(db), tween(fade)),
+            InstanceKind::RotorSynth(h) => h.set_volume_db(db, fade),
         }
     }
 
     /// Retimes the playback rate (1 = original speed and pitch).
     pub fn set_pitch(&mut self, ratio: f32, fade: Duration) {
         note_command(CommandKind::Pitch);
-        let rate = kira::PlaybackRate(crate::sound::safe_playback_rate(ratio));
+        let rate_f64 = crate::sound::safe_playback_rate(ratio);
+        let rate = kira::PlaybackRate(rate_f64);
         match &mut self.inner {
             InstanceKind::Static(h) => h.set_playback_rate(rate, tween(fade)),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.set_playback_rate(rate, tween(fade)),
+            InstanceKind::RotorSynth(h) => h.set_pitch(rate_f64 as f32, fade),
         }
     }
 
     /// Retimes the stereo panning (−1 hard left .. 1 hard right).
     pub fn set_pan(&mut self, pan: f32, fade: Duration) {
         note_command(CommandKind::Pan);
-        let pan = kira::Panning(crate::sound::safe_pan(pan));
+        let pan_f32 = crate::sound::safe_pan(pan);
+        let pan = kira::Panning(pan_f32);
         match &mut self.inner {
             InstanceKind::Static(h) => h.set_panning(pan, tween(fade)),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.set_panning(pan, tween(fade)),
+            InstanceKind::RotorSynth(h) => h.set_pan(pan_f32, fade),
         }
     }
 
@@ -226,6 +254,7 @@ impl SoundInstance {
             InstanceKind::Static(h) => h.seek_to(secs),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.seek_to(secs),
+            InstanceKind::RotorSynth(_) => {}
         }
     }
 
@@ -235,6 +264,7 @@ impl SoundInstance {
             InstanceKind::Static(h) => h.state(),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.state(),
+            InstanceKind::RotorSynth(h) => h.state(),
         }
     }
 
@@ -244,6 +274,7 @@ impl SoundInstance {
             InstanceKind::Static(h) => h.position(),
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.position(),
+            InstanceKind::RotorSynth(h) => h.position(),
         }
     }
 
@@ -255,7 +286,7 @@ impl SoundInstance {
     /// Pops the last streaming decoder error, if any (streaming only).
     pub fn pop_error(&mut self) -> Option<String> {
         match &mut self.inner {
-            InstanceKind::Static(_) => None,
+            InstanceKind::Static(_) | InstanceKind::RotorSynth(_) => None,
             #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.pop_error().map(|e| e.to_string()),
         }

@@ -9,9 +9,14 @@ font fallback). This page covers the edge cases it handles, what the shaped resu
   "…" on the line's visual end: the right for left-to-right lines, the left for right-to-left lines. Truncation
   works on whole clusters in logical order, so a ligature, a ZWJ emoji or a letter with its marks is never split.
   Mixed-direction lines stay inside the box. Wrapped text keeps all its lines (the ellipsis does not apply to it).
-- **Emoji presentation.** A character followed by U+FE0F (VS16), with its skin tone, keycap and ZWJ continuations,
-  uses the color emoji face. Without the selector, or with U+FE0E, the default face keeps characters it covers
-  (Inter has a text heart, warning sign, arrows and sun).
+- **Emoji and text presentation.** A character followed by U+FE0F (VS16), with its skin tone, keycap and ZWJ
+  continuations, uses the color emoji face. With U+FE0E (VS15) it uses the first face without color that covers it,
+  in the span's family first; when only a color face has the character, it still draws in color. Without a selector the
+  default face keeps characters it covers (Inter has a text heart, warning sign, arrows and sun).
+- **Variation sequences.** A character followed by an ideographic variation selector (U+E0100 to U+E01EF) or by U+FE00
+  to U+FE0D uses the first face whose character map has that sequence, so a CJK name keeps the glyph form it asks for.
+  When no loaded face has the sequence, the selector is ignored. The whole cluster, marks included, always comes from
+  one face.
 - **Mixed scripts in one span.** Arabic letters, and the neutrals between them, use the joining Naskh face. Latin
   words in the same span keep the default face. Before, any Arabic letter moved the whole span to the Arabic face.
 - **Line breaks.** CR LF, a lone CR, NEL (U+0085), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029) each

@@ -19,6 +19,7 @@ opts back in. The optional ones a game may add:
 | `net` | The game uses client-server replication (`regia::net`) |
 | `voice-net` | The game carries voice chat over `regia::net` (`regia::net::voice`, implies `net`) |
 | `voice-opus` | Voice chat speaks Opus (`regia::media::voice_opus`, implies `media`) |
+| `voice-denoise-rnn` | Voice chat's `strong` noise suppression runs its recurrent network (without it, `strong` runs as `light`) |
 | `physics2d` | The game uses 2D bodies and colliders |
 | `frame-gen` | FSR 3 frame generation: an interpolated frame between every two rendered ones, desktop only, off until the game or an agent enables it (`render.set_frame_gen`) |
 | `dev-assets` | Dev runs only (`regia run --dev`): never in a shipped build |

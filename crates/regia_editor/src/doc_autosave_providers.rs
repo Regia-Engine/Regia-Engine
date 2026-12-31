@@ -43,6 +43,7 @@ pub fn register_builtin(registry: &mut DocAutosaveRegistry) {
     // P-322 part b: the tables and vehicles kept open behind the shown one.
     registry.register_retained(crate::tables_panel::autosave::RETAINED);
     registry.register_retained(forms::VEHICLE_RETAINED);
+    register_opens(registry);
     register_saves(registry);
 }
 
@@ -150,6 +151,34 @@ fn register_saves(registry: &mut DocAutosaveRegistry) {
         crate::uv_editor::model_save_hook,
         false,
     );
+}
+
+/// Registers every editor's list of open documents (`editor.documents`).
+fn register_opens(registry: &mut DocAutosaveRegistry) {
+    registry.register_open(crate::matgraph_editor::autosave::OPEN);
+    registry.register_open(crate::ui_designer::autosave::OPEN);
+    registry.register_open(crate::procgen::autosave::OPEN);
+    registry.register_open(crate::bt_editor::autosave::OPEN);
+    registry.register_open(crate::state_tree_editor::autosave::OPEN);
+    registry.register_open(crate::tables_panel::autosave::OPEN);
+    registry.register_open(crate::cue_editor_panel::autosave::OPEN);
+    registry.register_open(crate::vfx_editor::autosave::OPEN);
+    registry.register_open(crate::conversation_panel::autosave::OPEN);
+    registry.register_open(crate::anim::autosave::OPEN);
+    registry.register_open(crate::ui_anim_autosave::OPEN);
+    registry.register_open(crate::seq_autosave::OPEN);
+    registry.register_open(crate::prefab_autosave::OPEN);
+    registry.register_open(crate::shot_document::OPEN);
+    registry.register_open(crate::camera_panel::history::OPEN);
+    registry.register_open(crate::smart_object_def_panel::autosave::OPEN);
+    registry.register_open(crate::inspector::inline_asset::OPEN);
+    registry.register_open(crate::mm_db_editor::autosave::OPEN);
+    registry.register_open(crate::utility_editor::autosave::OPEN);
+    registry.register_open(crate::sprite_clip_editor::autosave::OPEN);
+    registry.register_open(crate::uv_editor::MODEL_OPEN);
+    for open in forms::OPENS {
+        registry.register_open(open);
+    }
 }
 
 mod forms;

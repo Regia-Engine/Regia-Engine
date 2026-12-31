@@ -9,7 +9,7 @@
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_ecs::attrs::Range;
-use regia_physics::{QueryFilter, RaycastHit, WorldQueries};
+use regia_physics::{QueryFilter, RayHit, WorldQueries};
 #[cfg(feature = "debug_draw")]
 use regia_render::gizmos::{AiPerceptionGizmos, GizmoBuffer, GizmoConfigGroup, Gizmos};
 #[cfg(feature = "debug_draw")]
@@ -99,7 +99,7 @@ impl Default for HearingEvent {
 /// Casts a line-of-sight ray from `from` toward `to` through the physics world, returning the
 /// first blocker (or `None` when the line is clear). `exclude` are entities to ignore (the
 /// observer itself). Degrades to `None` when `PhysicsPlugin` is not installed.
-pub fn line_of_sight(world: &World, from: Vec3, to: Vec3, exclude: &[Entity]) -> Option<RaycastHit> {
+pub fn line_of_sight(world: &World, from: Vec3, to: Vec3, exclude: &[Entity]) -> Option<RayHit> {
     let queries = queries(world)?;
     let dir = (to - from).normalize_or_zero();
     if dir.length_squared() == 0.0 {

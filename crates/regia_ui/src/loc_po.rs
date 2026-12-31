@@ -23,6 +23,40 @@ pub const EXPORT_VERSION: &str = "1";
 pub const PLACEHOLDER_MARKER: &str = "# TODO translate";
 /// The comment `imported.ftl` carries above each message: a hash of the source text it was made against.
 pub const SOURCE_HASH_PREFIX: &str = "# regia-source:";
+/// The comment that marks a message as a draft translation nobody has reviewed; [`DraftOrigin`] follows it
+/// (`# regia-draft: machine`). A draft is not a translation: bundles, coverage and exports leave it out.
+pub const DRAFT_PREFIX: &str = "# regia-draft:";
+
+/// Who wrote a draft translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DraftOrigin {
+    /// A machine translation, or a draft that does not say.
+    #[default]
+    Machine,
+    /// A person's text that is not reviewed yet.
+    Human,
+}
+
+impl DraftOrigin {
+    /// The word after [`DRAFT_PREFIX`].
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Human => "human",
+        }
+    }
+
+    /// The origin named `name`; `None` for any other word.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "machine" => Some(Self::Machine),
+            "human" => Some(Self::Human),
+            _ => None,
+        }
+    }
+}
 
 /// One PO entry.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -169,26 +203,34 @@ pub fn read_po(text: &str) -> Result<PoFile, PoError> {
     let mut started = false;
     let mut start_line = 0usize;
     let mut finished: Vec<(PoEntry, usize)> = Vec::new();
-    let mut flush = |entry: &mut PoEntry, started: &mut bool, line: usize| {
-        if *started {
-            finished.push((std::mem::take(entry), line));
+    // A block with no `msgctxt` or `msgid` (a file, section or trailing comment) is no entry.
+    let mut has_message = false;
+    let mut flush = |entry: &mut PoEntry, started: &mut bool, has_message: &mut bool, line: usize| {
+        let entry = std::mem::take(entry);
+        if *started && *has_message {
+            finished.push((entry, line));
         }
         *started = false;
+        *has_message = false;
     };
     for (index, raw) in text.lines().enumerate() {
         let n = index + 1;
         let line = raw.trim_end_matches('\r').trim();
         if line.is_empty() {
-            flush(&mut current, &mut started, start_line);
+            flush(&mut current, &mut started, &mut has_message, start_line);
             field = None;
             continue;
         }
         if line.starts_with("#~") {
+            // Comments right above an obsolete entry belong to it.
+            if !has_message {
+                flush(&mut current, &mut started, &mut has_message, start_line);
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix('#') {
             if field == Some(Field::Str) {
-                flush(&mut current, &mut started, start_line);
+                flush(&mut current, &mut started, &mut has_message, start_line);
                 field = None;
             }
             if !started {
@@ -229,23 +271,25 @@ pub fn read_po(text: &str) -> Result<PoFile, PoError> {
         match keyword {
             "msgctxt" => {
                 if field == Some(Field::Str) {
-                    flush(&mut current, &mut started, start_line);
+                    flush(&mut current, &mut started, &mut has_message, start_line);
                 }
                 if !started {
                     start_line = n;
                 }
                 started = true;
+                has_message = true;
                 field = Some(Field::Ctxt);
                 current.ctxt = unquote(rest, n)?;
             }
             "msgid" => {
                 if field == Some(Field::Str) {
-                    flush(&mut current, &mut started, start_line);
+                    flush(&mut current, &mut started, &mut has_message, start_line);
                 }
                 if !started {
                     start_line = n;
                 }
                 started = true;
+                has_message = true;
                 field = Some(Field::Id);
                 current.msgid = unquote(rest, n)?;
             }
@@ -267,7 +311,7 @@ pub fn read_po(text: &str) -> Result<PoFile, PoError> {
             }
         }
     }
-    flush(&mut current, &mut started, start_line);
+    flush(&mut current, &mut started, &mut has_message, start_line);
     for (entry, _) in finished {
         if entry.ctxt.is_empty() && entry.msgid.is_empty() && file.header.is_empty() {
             for l in entry.msgstr.lines() {
@@ -297,13 +341,16 @@ pub struct FtlBlock {
     /// Text of `# note: ...` comment lines directly above.
     pub notes: Vec<String>,
     /// The translator context: every `#` comment line directly above that is not a tool marker
-    /// (`# TODO translate`, `# regia-source:`, `# source:`, a `##` group comment), with a leading `note:`
-    /// removed. Exports carry each line as a note (`#.` in PO, a note in XLIFF).
+    /// (`# TODO translate`, `# regia-source:`, `# regia-draft:`, `# source:`, a `##` group comment), with a
+    /// leading `note:` removed. Exports carry each line as a note (`#.` in PO, a note in XLIFF).
     pub context: Vec<String>,
     /// The comment lines directly above include [`PLACEHOLDER_MARKER`].
     pub placeholder: bool,
     /// The source hash recorded above by `imported.ftl`, when present.
     pub source_hash: Option<String>,
+    /// The entry is a draft translation ([`DRAFT_PREFIX`] above it), and who wrote it. A word this version
+    /// does not know reads as [`DraftOrigin::Machine`].
+    pub draft: Option<DraftOrigin>,
     /// Index of the first line of the block (comments above included) and of the line after it.
     pub span: (usize, usize),
     /// The block's own text (the message line, its continuation lines and attributes; no comments),
@@ -461,6 +508,10 @@ fn scan_ftl_blocks(text: &str, terms: bool) -> Vec<FtlBlock> {
                 .iter()
                 .find_map(|c| c.strip_prefix(SOURCE_HASH_PREFIX))
                 .map(|h| h.trim().to_owned()),
+            draft: comments
+                .iter()
+                .find_map(|c| c.strip_prefix(DRAFT_PREFIX))
+                .map(|origin| DraftOrigin::parse(origin.trim()).unwrap_or_default()),
             span: (first, j),
             raw: lines[i..j].join("\n").trim_end().to_owned(),
         });
@@ -470,12 +521,13 @@ fn scan_ftl_blocks(text: &str, terms: bool) -> Vec<FtlBlock> {
 }
 
 /// Whether a comment line above a message is a tool marker, not translator context: the placeholder, the
-/// source hash, the gather tool's `# source: file:line`, or a `##` group comment.
+/// source hash, the draft marker, the gather tool's `# source: file:line`, or a `##` group comment.
 #[must_use]
 pub fn is_tool_comment(line: &str) -> bool {
     line.starts_with("##")
         || line.trim() == PLACEHOLDER_MARKER
         || line.starts_with(SOURCE_HASH_PREFIX)
+        || line.starts_with(DRAFT_PREFIX)
         || line.starts_with("# source:")
 }
 
@@ -544,11 +596,15 @@ pub struct ExportOutput {
     pub skipped_terms: usize,
 }
 
-/// The real translations of `files`: messages not marked as gather placeholders, by key.
+/// The real translations of `files`: messages not marked as gather placeholders or drafts, by key. A draft
+/// leaves an earlier file's translation of its key in place.
 pub(crate) fn translations(files: &[(String, String)]) -> BTreeMap<String, FtlBlock> {
     let mut out = BTreeMap::new();
     for (_, text) in files {
         for block in ftl_blocks(text) {
+            if block.draft.is_some() {
+                continue;
+            }
             if block.placeholder {
                 out.remove(&block.key);
                 continue;
@@ -602,6 +658,9 @@ pub fn coverage(
     let mut placeholder_keys = BTreeSet::new();
     for (_, text) in target_files {
         for block in ftl_blocks(text) {
+            if block.draft.is_some() {
+                continue;
+            }
             if block.placeholder {
                 placeholder_keys.insert(block.key);
             } else {
@@ -959,21 +1018,27 @@ pub fn plan_import(po: &PoFile, ctx: &ImportContext) -> ImportPlan {
     }
     plan.report.imported = accepted.len();
     if !accepted.is_empty() {
-        let mut all: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut all: BTreeMap<String, (String, String, Option<DraftOrigin>)> = BTreeMap::new();
         if let Some(existing) = &ctx.existing_imported {
             for b in ftl_blocks(existing) {
                 let hash = b.source_hash.clone().unwrap_or_default();
-                all.insert(b.key, (b.pattern, hash));
+                all.insert(b.key, (b.pattern, hash, b.draft));
             }
         }
-        all.extend(accepted.clone());
+        all.extend(
+            accepted
+                .iter()
+                .map(|(key, (pattern, hash))| (key.clone(), (pattern.clone(), hash.clone(), None))),
+        );
         let mut ftl = String::new();
-        for (key, (pattern, hash)) in &all {
-            if hash.is_empty() {
-                ftl.push_str(&ftl_message(key, pattern));
-                continue;
+        for (key, (pattern, hash, draft)) in &all {
+            if !hash.is_empty() {
+                ftl.push_str(&format!("{SOURCE_HASH_PREFIX} {hash}\n"));
             }
-            ftl.push_str(&format!("{SOURCE_HASH_PREFIX} {hash}\n"));
+            // A draft the file does not replace stays a draft.
+            if let Some(origin) = draft {
+                ftl.push_str(&format!("{DRAFT_PREFIX} {}\n", origin.as_str()));
+            }
             ftl.push_str(&ftl_message(key, pattern));
         }
         plan.imported_ftl = ftl;
@@ -1005,7 +1070,7 @@ pub fn shadowed_by_later_files(
     imported_path: &str,
     locale_files: &[(String, String)],
 ) -> Vec<ImportNote> {
-    let base = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
+    let base = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
     let imported_name = base(imported_path);
     let mut later: Vec<&(String, String)> = locale_files
         .iter()
@@ -1023,12 +1088,12 @@ pub fn shadowed_by_later_files(
         if before.get(&block.key) == Some(&block.pattern) {
             continue;
         }
-        // The winning definition: the last one of the last later file that has the key.
+        // The winning definition: the last reviewed one of the last later file that has the key.
         let winner = later.iter().rev().find_map(|(path, text)| {
             ftl_blocks(text)
                 .into_iter()
                 .rev()
-                .find(|b| b.key == block.key)
+                .find(|b| b.key == block.key && b.draft.is_none())
                 .map(|b| (path, b))
         });
         let Some((path, defined)) = winner else {
@@ -1532,5 +1597,33 @@ greet = Hello, { $name }!
             &files(main)[..2],
         );
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn comments_without_a_message_make_no_entry() {
+        let text = "# file comment\n\nmsgid \"\"\nmsgstr \"\"\n\"Language: fr\\n\"\n\n\
+                    # section\n\n\
+                    # note on a removed string\n#~ msgid \"old\"\n#~ msgstr \"ancien\"\n\n\
+                    # kept\nmsgctxt \"menu\"\nmsgid \"Play\"\nmsgstr \"Jouer\"\n\n\
+                    # trailing comment\n";
+        let po = read_po(text).expect("reads");
+        assert_eq!(po.header, [("Language".to_owned(), "fr".to_owned())]);
+        assert_eq!(po.entries.len(), 1, "{:?}", po.entries);
+        assert_eq!(po.entries[0].msgid, "Play");
+        assert_eq!(po.entries[0].comments, ["kept"]);
+    }
+
+    #[test]
+    fn later_files_are_found_by_name_in_windows_paths() {
+        let notes = shadowed_by_later_files(
+            "menu-start = Lancer\n",
+            None,
+            "imported.ftl",
+            &[(
+                "assets\\localization\\fr\\main.ftl".to_owned(),
+                "menu-start = Démarrer\n".to_owned(),
+            )],
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
     }
 }

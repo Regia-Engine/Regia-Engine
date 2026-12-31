@@ -77,7 +77,7 @@ pub(super) fn search_list(
     from: Option<&WireFrom>,
 ) -> Option<SearchPick> {
     let _span = tracing::info_span!("matgraph_add_search").entered();
-    let field = ui.add(egui::TextEdit::singleline(query).hint_text(tr!(
+    let field = ui.add(crate::controls::floor_singleline(ui, query).hint_text(tr!(
         "ed-matgraph-editor-library-search-hint",
         "search nodes and functions…"
     )));
@@ -418,7 +418,7 @@ fn rename_row(ui: &mut egui::Ui, name: &str) -> Option<String> {
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-matgraph-editor-reroute-rename-label", "Name"));
         let field = ui
-            .add(egui::TextEdit::singleline(&mut text).desired_width(140.0))
+            .add(crate::controls::floor_singleline(ui, &mut text).desired_width(140.0))
             .labelled_by(label.id);
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (ui
@@ -482,7 +482,7 @@ pub(super) fn function_library_ui(
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-matgraph-editor-library-categories", "Categories"));
         ui.add(
-            egui::TextEdit::singleline(&mut texts.1)
+            crate::controls::floor_singleline(ui, &mut texts.1)
                 .hint_text(tr!(
                     "ed-matgraph-editor-library-categories-hint",
                     "Texturing/Noise; Utility"

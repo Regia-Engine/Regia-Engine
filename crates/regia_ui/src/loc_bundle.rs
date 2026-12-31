@@ -3,8 +3,8 @@
 //!
 //! Development reads `.ftl` files directly; a shipped build needs only the locales it ships, free of
 //! authoring noise. [`normalize_locale`] turns a locale's files into one deterministic text (files
-//! merged in the runtime order, comments dropped, gather placeholders omitted so the fallback chain
-//! shows the source text, messages sorted by key) and [`BundleIndex`] lists the bundles with a content
+//! merged in the runtime order, comments dropped, gather placeholders and draft translations omitted so the
+//! fallback chain shows the source text, messages sorted by key) and [`BundleIndex`] lists the bundles with a content
 //! hash. Pure: the CLI reads and writes the files and computes the hash.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,13 +27,17 @@ pub struct NormalizedLocale {
 
 /// Normalize a locale's `(path, text)` files, given in the order the runtime combines them (a later
 /// file wins). A message marked `# TODO translate` removes that key (the source text shows through the
-/// fallback chain instead of an untranslated copy). Comments are dropped; attributes and Fluent terms
+/// fallback chain instead of an untranslated copy). A message marked `# regia-draft:` is skipped: an earlier
+/// file's reviewed text of that key stays, and a key with only a draft shows the source text. Comments are dropped; attributes and Fluent terms
 /// are kept, sorted with the messages (a term id starts with `-`, so it sorts before letter keys).
 #[must_use]
 pub fn normalize_locale(files: &[(String, String)]) -> NormalizedLocale {
     let mut blocks: BTreeMap<String, String> = BTreeMap::new();
     for (_, text) in files {
         for block in ftl_blocks_with_terms(text) {
+            if block.draft.is_some() {
+                continue;
+            }
             if block.placeholder {
                 blocks.remove(&block.key);
             } else {

@@ -565,6 +565,88 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             ),
             riggraph_gesture as Handler,
         ),
+        (
+            m(
+                "riggraph.panel",
+                "riggraph_panel",
+                "Press one Rig Graph panel control (the same request the panel's button, toggle or field \
+                 makes, applied by the same code) and read the panel's view state. Without `action` it \
+                 only reads. Actions: open, new, save (the File row; `path` fills the File field first), \
+                 select, show, mode, nudge (the control list and inspector), reset, mirror, \
+                 mirror_follow, axis, view (the tool row), time, seed (the source row), preset_save, \
+                 preset_apply, preset_delete (the presets row; preset_save's `name` fills the name field \
+                 first).",
+                &const {
+                    [
+                        p(
+                            "action",
+                            "string",
+                            false,
+                            "open | new | save | select | show | mode | nudge | reset | mirror | \
+                             mirror_follow | axis | view | time | seed | preset_save | preset_apply | \
+                             preset_delete (absent: read the state only).",
+                        ),
+                        p(
+                            "path",
+                            "string",
+                            false,
+                            "open, new, save: the File field's .riggraph.ron path (open requires it; new \
+                             and save keep the field's text without it).",
+                        ),
+                        p(
+                            "control",
+                            "string",
+                            false,
+                            "select, show, mode, nudge: the control's name.",
+                        ),
+                        p(
+                            "on",
+                            "boolean",
+                            false,
+                            "show, mirror_follow: the box's new state.",
+                        ),
+                        p("mode", "string", false, "mode: \"fk\" or \"ik\"."),
+                        p(
+                            "direction",
+                            "string",
+                            false,
+                            "nudge: one of the buttons \"-x\", \"+x\", \"-y\", \"+y\", \"-z\", \"+z\" \
+                             (a translating control moves 0.05 m, an FK control turns 10° about the axis).",
+                        ),
+                        p("axis", "string", false, "axis: \"front\" or \"side\" (the view)."),
+                        p(
+                            "view",
+                            "string",
+                            false,
+                            "view: \"controls\", \"bind\" or \"both\" (what the viewport draws).",
+                        ),
+                        p(
+                            "step",
+                            "string",
+                            false,
+                            "time: \"-\" or \"+\" (Time - / Time +, 0.1 s, never below 0).",
+                        ),
+                        p(
+                            "clip",
+                            "string",
+                            false,
+                            "seed: the preview clip to seed the pose from.",
+                        ),
+                        p(
+                            "name",
+                            "string",
+                            false,
+                            "preset_save (optional, fills the name field), preset_apply, preset_delete: \
+                             the preset's name.",
+                        ),
+                    ]
+                },
+                "{ open, path, dirty, axis, view, selected, mirror_follow, clip_time, preset_name, hidden, \
+                 clips, presets, pose_hash }",
+                true,
+            ),
+            riggraph_panel as Handler,
+        ),
     ]
 }
 
@@ -2049,4 +2131,203 @@ fn riggraph_gesture(world: &mut World, params: &Value) -> Result<Value, RpcError
         "mode": mode,
         "pose_hash": hash_text(editor.pose_hash()),
     }))
+}
+
+fn view_axis_name(axis: super::panel::ViewAxis) -> &'static str {
+    match axis {
+        super::panel::ViewAxis::Front => "front",
+        super::panel::ViewAxis::Side => "side",
+    }
+}
+
+fn view_mode_name(mode: super::panel::ViewMode) -> &'static str {
+    match mode {
+        super::panel::ViewMode::Controls => "controls",
+        super::panel::ViewMode::Bind => "bind",
+        super::panel::ViewMode::Both => "both",
+    }
+}
+
+/// The panel's view state, as `riggraph.panel` answers it.
+fn panel_state(world: &mut World) -> Value {
+    let editor = world.get_resource_or_insert_with(RigGraphEditor::default);
+    let names: Vec<String> = editor
+        .doc
+        .as_ref()
+        .map(|d| d.controls.iter().map(|c| c.name.clone()).collect())
+        .unwrap_or_default();
+    let hidden: Vec<&String> = names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| editor.ui.is_hidden(*i))
+        .map(|(_, n)| n)
+        .collect();
+    let presets: Vec<&String> = editor
+        .doc
+        .as_ref()
+        .map(|d| d.poses.iter().map(|p| &p.name).collect())
+        .unwrap_or_default();
+    json!({
+        "open": editor.is_open(),
+        "path": editor.ui.path,
+        "dirty": editor.dirty(),
+        "axis": view_axis_name(editor.ui.axis),
+        "view": view_mode_name(editor.ui.mode),
+        "selected": editor.selected.and_then(|i| names.get(i)),
+        "mirror_follow": editor.mirror_follow,
+        "clip_time": editor.ui.clip_time,
+        "preset_name": editor.ui.preset_name,
+        "hidden": hidden,
+        "clips": editor.clips,
+        "presets": presets,
+        "pose_hash": hash_text(editor.pose_hash()),
+    })
+}
+
+/// The open document's control named by the `control` parameter.
+fn panel_control(world: &World, params: &Value) -> Result<usize, RpcError> {
+    let name = required_str(params, "control")?;
+    let editor = world.resource::<RigGraphEditor>();
+    let doc = editor
+        .doc
+        .as_ref()
+        .ok_or_else(|| refused("rig_not_open", "no Rig Graph document is open"))?;
+    find_control(doc, name)
+}
+
+/// Fills the panel's File field from `path` (checked under the document-path rule) when given.
+fn fill_path_field(world: &mut World, params: &Value, required: bool) -> Result<(), RpcError> {
+    match str_param(params, "path") {
+        Some(path) => {
+            request_path(world, path)?;
+            editor_mut(world).ui.path = path.to_string();
+            Ok(())
+        }
+        None if required => Err(refused("bad_path", "`path` is required")),
+        None => Ok(()),
+    }
+}
+
+/// The panel request `action` stands for, after the panel fields it names are filled.
+fn panel_request(world: &mut World, action: &str, params: &Value) -> Result<super::panel::Request, RpcError> {
+    use super::panel::{NUDGES, Request, ViewAxis, ViewMode};
+    if !matches!(action, "open" | "new") {
+        require_open(world)?;
+    }
+    let on =
+        || bool_param(params, "on")?.ok_or_else(|| refused("bad_setting", "`on` (a boolean) is required"));
+    Ok(match action {
+        "open" => {
+            fill_path_field(world, params, true)?;
+            Request::Open
+        }
+        "new" => {
+            fill_path_field(world, params, false)?;
+            Request::New
+        }
+        "save" => {
+            fill_path_field(world, params, false)?;
+            Request::Save
+        }
+        "select" => Request::Select(panel_control(world, params)?),
+        "show" => {
+            let control = panel_control(world, params)?;
+            Request::Hide(control, !on()?)
+        }
+        "mode" => {
+            let control = panel_control(world, params)?;
+            Request::Mode(control, parse_mode(required_str(params, "mode")?)?)
+        }
+        "nudge" => {
+            let control = panel_control(world, params)?;
+            let direction = required_str(params, "direction")?;
+            let dir = NUDGES
+                .iter()
+                .find(|(label, _)| label.eq_ignore_ascii_case(direction))
+                .map(|(_, dir)| *dir)
+                .ok_or_else(|| {
+                    refused(
+                        "bad_setting",
+                        format!("direction {direction:?} is not -x, +x, -y, +y, -z or +z"),
+                    )
+                })?;
+            let step = super::panel::nudge_step(world.resource::<RigGraphEditor>(), control, dir);
+            Request::Nudge(control, step)
+        }
+        "reset" => Request::Reset,
+        "mirror" => Request::Mirror,
+        "mirror_follow" => {
+            let on = on()?;
+            let editor = world.resource::<RigGraphEditor>();
+            if !editor.compiled().is_some_and(|c| c.mirror().is_some()) {
+                return Err(refused(
+                    "bad_mirror",
+                    "the rig has no mirror setup, so Mirror follow is off (riggraph.mirror sets one)",
+                ));
+            }
+            Request::MirrorFollow(on)
+        }
+        "axis" => match required_str(params, "axis")? {
+            "front" => Request::Axis(ViewAxis::Front),
+            "side" => Request::Axis(ViewAxis::Side),
+            other => {
+                return Err(refused(
+                    "bad_setting",
+                    format!("axis {other:?} is not front or side"),
+                ));
+            }
+        },
+        "view" => match required_str(params, "view")? {
+            "controls" => Request::Mode2(ViewMode::Controls),
+            "bind" => Request::Mode2(ViewMode::Bind),
+            "both" => Request::Mode2(ViewMode::Both),
+            other => {
+                return Err(refused(
+                    "bad_setting",
+                    format!("view {other:?} is not controls, bind or both"),
+                ));
+            }
+        },
+        "time" => {
+            let forward = match required_str(params, "step")? {
+                "+" => true,
+                "-" => false,
+                other => {
+                    return Err(refused(
+                        "bad_setting",
+                        format!("step {other:?} is not \"-\" or \"+\""),
+                    ));
+                }
+            };
+            let time = world.resource::<RigGraphEditor>().ui.clip_time;
+            Request::ClipTime(super::panel::stepped_clip_time(time, forward))
+        }
+        "seed" => Request::SeedClip(required_str(params, "clip")?.to_string()),
+        "preset_save" => {
+            if let Some(name) = str_param(params, "name") {
+                editor_mut(world).ui.preset_name = name.to_string();
+            }
+            Request::SavePreset
+        }
+        "preset_apply" => Request::ApplyPreset(required_str(params, "name")?.to_string()),
+        "preset_delete" => Request::DeletePreset(required_str(params, "name")?.to_string()),
+        other => {
+            return Err(refused(
+                "bad_setting",
+                format!("action {other:?} is not a Rig Graph panel control (see the method's `action`)"),
+            ));
+        }
+    })
+}
+
+/// `riggraph.panel`: runs one panel control through [`super::panel::run`], the function the panel
+/// applies its own clicks with, then answers the panel's view state.
+fn riggraph_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if let Some(action) = str_param(params, "action") {
+        let request = panel_request(world, action, params)?;
+        super::panel::run(world, request).map_err(panel_error)?;
+    } else if params.get("action").is_some_and(|a| !a.is_null()) {
+        return Err(refused("bad_setting", "`action` must be a string"));
+    }
+    Ok(panel_state(world))
 }

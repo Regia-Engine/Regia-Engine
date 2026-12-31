@@ -1,0 +1,39 @@
+# Regia Companion store app manifest (ADR-16863).
+# Publisher: Sphenisca Regia LLC. Game-agnostic (any Regia game, any studio).
+# Release signing uses environment variable placeholders only; no signing keys live in git.
+
+[project]
+name = "Regia Companion"
+id = "org.regiaengine.companion"
+version = "0.1.0"
+build_number = 1
+engine = "0.9"
+
+[platforms.android]
+min_sdk = 29
+target_sdk = 35
+orientation = "portrait"
+abis = ["arm64-v8a"]
+permissions = ["android.permission.INTERNET"]
+cargo_package = "companion_app_android"
+file_provider = true
+is_game = false
+# Release signing placeholders for Sphenisca Regia LLC store uploads. Debug builds use the AGP
+# debug keystore and require none of these variables.
+keystore = "env:REGIA_COMPANION_ANDROID_KEYSTORE"
+keystore_password = "env:REGIA_COMPANION_ANDROID_KEYSTORE_PASSWORD"
+key_alias = "env:REGIA_COMPANION_ANDROID_KEY_ALIAS"
+key_password = "env:REGIA_COMPANION_ANDROID_KEY_PASSWORD"
+
+[platforms.ios]
+orientation = "portrait"
+devices = "all"
+local_network = "always"
+local_network_usage = "Connect to your computer on the local network to transfer player-owned game bundles."
+handoff = true
+camera_usage = "Scan a pairing QR code on your computer to transfer player-owned game bundles over the local network."
+# Release signing placeholders for Sphenisca Regia LLC Apple organization builds. Simulator builds
+# are ad-hoc signed and do not read these variables.
+team_id = "env:REGIA_COMPANION_APPLE_TEAM_ID"
+sign_identity = "env:REGIA_COMPANION_APPLE_SIGN_IDENTITY"
+profile = "env:REGIA_COMPANION_APPLE_PROFILE"

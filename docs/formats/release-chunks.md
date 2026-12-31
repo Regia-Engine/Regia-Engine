@@ -47,4 +47,12 @@ Every field is always written. Unknown fields are refused (`manifest_invalid`).
 
 **Sidecars.** `release-chunks.tsv` repeats the labels and one `chunk`, `file` and `link` row per record. `release-chunks.json.sha256` lists the SHA-256 of the JSON and of the TSV, two spaces before each base name.
 
+**Names.** A chunk `name` and `asset` is one plain file name on every host: no path separator, `:`, control character, `<>"|?*`, trailing dot or space, and no Windows device name. Verify, pack (for a reused chunk) and upload refuse another name with `unsafe_path`.
+
+**Reading.** A reader of a chunk archive refuses a pax header over 64 KiB with `tar_invalid`.
+
+**File size.** A chunk archive holds files below 8 GiB, the most a ustar size field can say. `cut` and `pack` refuse a larger one with `tar_invalid`.
+
+**Unpacked size.** One chunk may unpack to at most 16 GiB. The bytes are counted while they are written, and a larger chunk is `archive_too_large`.
+
 **Versioning.** Registered in `cargo xtask check-formats` (`release-chunks`) and `regia upgrade-project` (ADR-8404). Version 1 is the first version. `migrate_json` re-encodes it. A later bump adds its step there.

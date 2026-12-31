@@ -241,7 +241,7 @@ mod enabled {
                         world.get_resource::<regia_render::RenderDevice>(),
                         world.get_resource::<regia_render::runtime::ExtractedFrame>(),
                     ) {
-                        (Some(device), Some(extracted)) if extracted.is_renderable() => {
+                        (Some(device), Some(extracted)) if extracted.is_renderable_by(&runtime.0) => {
                             let view = extracted.window_views().first().map_or(0, |(i, _)| *i);
                             // Every side table the window frame hands over, the outdoor portals
                             // among them, so the export records the frame the window would draw.
@@ -289,8 +289,11 @@ mod enabled {
                 Some("off") => Ok(None),
                 Some("droplet") => Ok(Some(regia_pt::PtCloudPhase::DROPLET)),
                 Some("raster") => Ok(Some(regia_pt::PtCloudPhase::RASTER_DUAL_LOBE)),
+                Some("mie") => Ok(Some(regia_pt::PtCloudPhase::mie(
+                    regia_render::CLOUD_DROPLET_DIAMETER_UM,
+                ))),
                 _ => Err(invalid(format!(
-                    "`clouds` must be off, droplet or raster, not {v}"
+                    "`clouds` must be off, droplet, raster or mie, not {v}"
                 ))),
             },
         }
@@ -1191,22 +1194,24 @@ mod tests {
         assert!(options.subsurface);
     }
 
-    /// `clouds` (ADR-2127): the three names, and only a `current` trace has a frame's layer to use.
+    /// Only a `current` trace can supply a cloud layer for any of the three active phases.
     #[test]
     fn the_clouds_parameter_is_checked() {
         let mut world = World::new();
         let bad = reference_trace(&mut world, &json!({ "scene": "cornell", "clouds": "nope" }));
         assert!(
-            bad.is_err_and(|e| format!("{e:?}").contains("off, droplet or raster")),
+            bad.is_err_and(|e| format!("{e:?}").contains("off, droplet, raster or mie")),
             "an unknown name is refused"
         );
         let number = reference_trace(&mut world, &json!({ "scene": "cornell", "clouds": 1 }));
         assert!(number.is_err(), "a number is refused");
-        let named = reference_trace(&mut world, &json!({ "scene": "cornell", "clouds": "droplet" }));
-        assert!(
-            named.is_err_and(|e| format!("{e:?}").contains("scene current")),
-            "a named scene has no cloud layer"
-        );
+        for phase in ["droplet", "raster", "mie"] {
+            let named = reference_trace(&mut world, &json!({ "scene": "cornell", "clouds": phase }));
+            assert!(
+                named.is_err_and(|e| format!("{e:?}").contains("scene current")),
+                "a named scene has no cloud layer for {phase}"
+            );
+        }
     }
 
     /// Quit mid-trace: dropping the world cancels the running trace and joins its thread
@@ -1594,6 +1599,7 @@ mod tests {
             camera: ExtractedCamera {
                 eye: [0.0, 0.0, 4.0],
                 target: [0.0; 3],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 0.8,
                 near: 0.1,
                 far: 100.0,

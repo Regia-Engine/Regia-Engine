@@ -26,12 +26,14 @@ pub struct XrSettings {
     pub toast: String,
     /// The simulator toggle, shown here and kept in [`crate::xr_simulator::XrSimulator`].
     pub simulator: bool,
+    pending_notification: Option<(crate::notifications::NotificationLevel, String)>,
+    last_notified_toast: String,
 }
 
 /// Reads `<root>/config/xr.ron`; an absent file is the default configuration.
 pub(crate) fn read_config(root: &Path) -> Result<XrConfig, String> {
     let path = root.join(XR_CONFIG_PATH);
-    match std::fs::read_to_string(&path) {
+    match regia_agent::confined_fs::read_to_string(&path) {
         Ok(text) => XrConfig::from_ron(&text).map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(XrConfig::default()),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
@@ -43,12 +45,15 @@ fn write_config(root: &Path, config: &XrConfig) -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())?;
     let text = config.to_ron().map_err(|e| e.to_string())?;
     let path = root.join(XR_CONFIG_PATH);
+    crate::atomic_write::guard_direct_write(&path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let temporary = path.with_extension("ron.tmp");
-    std::fs::write(&temporary, text).map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
-    std::fs::rename(&temporary, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    regia_agent::confined_fs::write(&temporary, text)
+        .map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
+    regia_agent::confined_fs::rename(&temporary, &path)
+        .map_err(|e| format!("cannot replace {}: {e}", path.display()))
 }
 
 impl XrSettings {
@@ -94,8 +99,35 @@ impl XrSettings {
         };
         write_config(root, config)?;
         self.dirty = false;
-        self.toast = format!("saved {XR_CONFIG_PATH}");
+        self.set_notification(
+            crate::notifications::NotificationLevel::Info,
+            format!("saved {XR_CONFIG_PATH}"),
+        );
         Ok(())
+    }
+
+    fn set_notification(&mut self, level: crate::notifications::NotificationLevel, text: String) {
+        self.toast.clone_from(&text);
+        self.last_notified_toast.clone_from(&text);
+        self.pending_notification = Some((level, text));
+    }
+
+    /// Takes the next unposted XR settings status message for the shared notification center.
+    #[must_use]
+    pub fn take_notification(&mut self) -> Option<(crate::notifications::NotificationLevel, String)> {
+        if let Some(pending) = self.pending_notification.take() {
+            return Some(pending);
+        }
+        if self.toast != self.last_notified_toast {
+            self.last_notified_toast.clone_from(&self.toast);
+            if !self.toast.is_empty() {
+                return Some((
+                    crate::notifications::NotificationLevel::infer(&self.toast),
+                    self.toast.clone(),
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -120,10 +152,15 @@ fn combo<T: Copy + PartialEq>(
 /// The XR section of Project Settings.
 #[tracing::instrument(target = "regia_editor", skip_all, name = "xr_settings_section")]
 pub fn xr_settings_section(ui: &mut egui::Ui, state: &mut XrSettings, root: &Path) {
+    // Retry while nothing is loaded. A repaired or removed file then appears on the next
+    // draw. The notification posts only when the error text changes, so a standing failure
+    // does not add a new center entry every frame.
     if state.config.is_none()
         && let Err(err) = state.load(root)
     {
-        ui.weak(err);
+        if state.toast != err {
+            state.set_notification(crate::notifications::NotificationLevel::Error, err);
+        }
         return;
     }
     let Some(mut config) = state.config.clone() else {
@@ -234,19 +271,16 @@ pub fn xr_settings_section(ui: &mut egui::Ui, state: &mut XrSettings, root: &Pat
             .clicked()
             && let Err(err) = state.save(root)
         {
-            state.toast = err;
+            state.set_notification(crate::notifications::NotificationLevel::Error, err);
         }
         if ui
             .button(tr!("ed-xr-settings-reload-xr-ron", "Reload xr.ron"))
             .clicked()
             && let Err(err) = state.load(root)
         {
-            state.toast = err;
+            state.set_notification(crate::notifications::NotificationLevel::Error, err);
         }
     });
-    if !state.toast.is_empty() {
-        ui.weak(&state.toast);
-    }
 }
 
 /// The play toolbar's XR line (backend, app state, runtime name), `None` when the world has no XR.

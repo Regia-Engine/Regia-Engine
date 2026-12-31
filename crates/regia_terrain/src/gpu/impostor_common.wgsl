@@ -47,10 +47,18 @@ struct ImpProto {
     card: vec4<f32>,
     // x = mesh fade start, y = mesh fade end, z = impostor far end, w = metallic.
     range: vec4<f32>,
-    // x = tint variants, y = the card a leafless instance draws (negative: none).
+    // x = tint variants, y = the card a leafless instance draws (negative: none), z = the
+    // material's packed weather response (a whole number, `WeatherResponse::packed_bits`), w = captures
+    // per side of a card from a model file, whose lookups shift by the stored depth and whose foot
+    // fades into the ground (0: the layer's own grid, flat lookup, hard foot).
     extra: vec4<f32>,
     // rgb = the class season's tint on the leaf card, a = its density (all 1 without a season).
+    // Colour ignores rgb when remap_axis.w > 0.5; a still selects which instances keep leaves.
     season: vec4<f32>,
+    // xyz = season-map delta (c' - s), w = brightness. Zero with mode 0 keeps the multiply.
+    remap_delta: vec4<f32>,
+    // xyz = axis u = s / |s|^2, w = mode (above 0.5 runs the map on the sampled colour).
+    remap_axis: vec4<f32>,
 }
 
 struct ImpParams {

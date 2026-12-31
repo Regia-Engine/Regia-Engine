@@ -257,7 +257,7 @@ fn paren_code_at(text: &str, at: usize) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         && !word.ends_with('_');
-    (is_code && text[at + 1 + word.len()..].starts_with(')')).then_some(&text[at..at + word.len() + 2])
+    (is_code && text[at + 1 + word.len()..].starts_with(')')).then(|| &text[at..at + word.len() + 2])
 }
 
 /// Whether the call's other arguments name an error code (`e.code`, `code`, `reason(&e)`).
@@ -453,6 +453,19 @@ fn fixture_findings(src: &str) -> Vec<Finding> {
 }
 
 /// The acceptance fixture: each rule fires on a UI literal and stays quiet on non-UI code.
+/// The scan reads past a parenthesis whose word is followed by a character of several bytes: a unit
+/// (`m²`) is no code, and a code after it is still found.
+#[test]
+fn a_parenthesized_unit_is_not_sliced_inside_a_character() {
+    let unit = "Cut A (m²)";
+    assert_eq!(paren_code_at(unit, unit.find('(').expect("has one")), None);
+    let code = "Cut A in m² (bad_input)";
+    assert_eq!(
+        paren_code_at(code, code.find('(').expect("has one")),
+        Some("(bad_input)")
+    );
+}
+
 #[test]
 fn the_scan_refuses_each_developer_string() {
     let src = r#"

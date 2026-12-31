@@ -11,7 +11,7 @@ cooked ids, and every root records why it exists.
 |---|---|---|
 | `startup_level` | `[project] startup_level` (chunk cook) | yes |
 | `entry_level` | `[profiles] entry_levels[<i>]` | yes |
-| `startup_ui` | every top-level `ui/*.ui.ron` (the runtime loads them at start) | yes |
+| `startup_ui` | every top-level `ui/*.ui.ron` (the runtime loads them at start) and the prefab of `[project] loading_screen` | yes |
 | `declared` | `[profiles] include[<i>]` or `[cook.chunks.<name>] entry[<i>]`: explicit dynamic roots | no |
 | `level_bake` | the `*.procgen/` bakes of a level the walk reached (`via` names the level) | as the level |
 | `reference` | named by a raw file the walk read (`via` names it) | as the file, but a level named by a level is a travel target: not boot |
@@ -24,9 +24,14 @@ Each raw file is read at most once (breadth first, declarations in canonical ord
 
 - **UI layouts** (`*.ui.ron`): the typed UI dependency extractor. Only image and mask `asset` fields
   are references; a node named `textures/x.png` is not.
-- **Levels** (`*.level.ron`, the files of `*.level.d/`): every RON string literal, decoded
-  (`\"`, `\u{e9}`, `\x41`, raw strings), that names a raw file, a cooked asset path, an asset id
-  (`asset:<id>` or bare) or a level id.
+- **Levels** (`*.level.ron`, the files of `*.level.d/`): RON strings in reference positions,
+  decoded (`\"`, `\u{e9}`, `\x41`, raw strings). A value string that names a raw file, a cooked
+  asset path, an asset id (`asset:<id>` or bare) or a level id is a reference. A map or struct key
+  is not. The whole value of `name`, `text`, `game_rules`, `component`, `label`, `title`,
+  `message` and `description` is not, including a string nested inside it. `Some` inherits that
+  field, so `environment: Some("asset:...")` is a reference and `game_rules: Some("...")` is not.
+  A positional string with no field name stays a reference. `strings_examined` counts only those
+  reference positions.
 - **Unknown text formats**: the generic quoted-string scan. These files are listed under
   `coverage.fallback` and `coverage.complete` is `false`: the closure is conservative there, not proven.
 - **Binary files**: not scanned (`coverage.binary`).

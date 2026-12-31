@@ -287,6 +287,7 @@ impl ThumbnailRenderer {
             camera: ExtractedCamera {
                 eye: eye.to_array(),
                 target: center.to_array(),
+                up: [0.0, 1.0, 0.0],
                 fov_y: fov,
                 near: (distance - radius * 2.0).max(distance * 0.01),
                 far: distance * 40.0,

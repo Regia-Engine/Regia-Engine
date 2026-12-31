@@ -20,7 +20,7 @@ and no key. The locale list itself is not edited here: that is **Project Setting
 1. Open the tab. The header reads the source locale, the number of locales and keys, and each locale has a progress
    bar with its translated, placeholder and stale counts. Click **Reload** to read the files again.
 2. Pick **missing** in the first drop-down to list only keys with a missing translation (the others are **all**,
-   **untranslated**, **stale** and **long**, for strings longer than the source by a ratio you set with the **ratio**
+   **untranslated**, **draft**, **stale** and **long**, for strings longer than the source by a ratio you set with the **ratio**
    box). Pick a locale in the second drop-down, or **every locale**, and use **Search** to narrow by text. **◀** and
    **▶** page through the rows.
 3. Click a cell. Its key and locale appear under the table with the source text, and an edit box fills with the
@@ -34,6 +34,20 @@ and no key. The locale list itself is not edited here: that is **Project Setting
    a line under the table reports how many keys and entries it found and added. Gathering is one undo step.
 7. Tick **Pseudo (viewport)** to preview pseudo-localization of the viewport's runtime localization, in the edit world and
    in play; the label reads **Pseudo (viewport: no runtime localization)** when there is none.
+
+## Walk-through: review a machine translation
+
+Machine translations, and any text nobody has checked, are kept as **drafts** in `localization-drafts/<locale>/`,
+outside `assets/`, so a build never contains them.
+
+1. Pick **draft** in the first drop-down to list the keys with a draft.
+2. Click a cell. The line under it reads **Draft, not shipped until promoted** with the draft's origin and text.
+3. Click **Promote draft** to accept the text as it is. It moves into the locale's catalog and ships from then on. To
+   correct it first, edit the text and click **Apply**: your text is saved and the draft goes away.
+4. Click **Discard draft** to drop it. A draft made before the source text changed offers **Promote stale draft**: check
+   it against the new source text first.
+
+Each of these is one undo step.
 
 ## Walk-through: a translator round trip
 

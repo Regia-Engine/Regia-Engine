@@ -132,7 +132,7 @@ pub fn sway_gate(material: &LabMaterial) -> SwayGate {
     if !drawn || material.transmission > 0.0 {
         return SwayGate::Forward(SwaySkip::Translucent);
     }
-    if material.thin_film.is_on() {
+    if material.thin_film.is_on() || material.has_weathering() {
         return SwayGate::Forward(SwaySkip::Other);
     }
     SwayGate::Clusters

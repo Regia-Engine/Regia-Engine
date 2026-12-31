@@ -1,15 +1,19 @@
 # Spec 122 — Integer voxel core for deformable terrain (`regia_voxel_core`)
 
-Status: proposed (ADR-8116, design work item partner-voxel-core-design, 2026-11-16). V-01 is built (below). Line: later (v0.6
+Status: proposed (ADR-8116, design work item partner-voxel-core-design, 2026-11-16). V-01 and V-02 are built, and
+so are V-03, V-05 and V-06 (below). Line: later (v0.6
 or after; the partner game does not need it for its next alpha). The public API is semver-versioned and **the partner game signs off on it and
 on every change** (ADR-8012 A-5, spec 25 § 7.10). Sign-off state: § 18 (signed by a partner game at its commit `3f3f3594c7`,
 2026-12-08, on the answers sent at `d4c4a75c1c`). Build changes wait for the sign-off (§ 19).
 O-VOXEL (ADR-10625 point 4): signed on 2026-12-08, before its 2026-12-12 date: the voxel core is
-not parked in writing. V-01 (§ 3 to § 9) is built as `crates/regia_voxel_core`; § 10 onward (V-02 to V-08)
-is not. The other voxel-named code in the tree is not this crate: the cooked voxel far proxies (`.fvox`; cooked by
+not parked in writing. V-01 (§ 3 to § 9), V-02 (the `.voxfield` v1 codec, § 13, and the § 15 CLI) and V-03 (§ 10, the
+integer queries, ADR-16841) are built in `crates/regia_voxel_core`. V-05 (§§ 11.1, 11.2 and 11.5: the volume source, its
+cook and its checks; ADR-16872) is built in `crates/regia_world_geom` and `crates/regia_asset_pipeline`. V-06 (§§ 11.3
+and 11.4: the simulation queries, the voxel edit, the state hash, the snapshot and the handshake; ADR-16918) is built in
+`crates/regia_world_geom`. V-04, V-07 and V-08 are not. The other voxel-named code in the tree is not this crate: the cooked voxel far proxies (`.fvox`; cooked by
 `crates/regia_asset_pipeline/src/voxel_far_cook.rs`, drawn by `crates/regia_render/src/visbuffer/voxel_far.rs`;
 ADR-2445) and the HLOD voxel table of a streamed level (`crates/regia_world/src/hlod_voxels.rs`; ADR-3253).
-`voxel-field` stays in `docs/formats/proposed-formats.ron` until V-02 registers it.
+`voxel-field` v1 is registered in `docs/formats/format-hashes.ron` (ADR-16833).
 
 Citations of Regia code and docs are `file:line` at `75e59c830` (the world-geometry-design-ff head). Spec 121 is the
 world geometry contract this design extends (signed with exceptions E1-E7, amendment 1 pending a partner game's re-sign, ADR-8084).
@@ -549,6 +553,12 @@ reaches any output. Pins: § 16 V-01 (1, 2, 3 and 16 threads).
 All inputs are world millimetres (`i32`); the world geometry converts the sim's `f32` metres with `m_to_mm` (spec 121
 § 3) and reads the answers back with `mm_to_m`. A point outside the box is `OutOfVolume`.
 
+Three rules hold for every query (ADR-16841). A coordinate belongs to the cell `floor((p − lo) / v)`, except that the
+box's top face belongs to the last cell, at offset `v`. A value of exactly 0 is air. An unknown volume is an error,
+also when the query would have found nothing. No query allocates. The number ranges for the largest legal volume are
+in the module documentation of `crates/regia_voxel_core/src/query.rs`: sums stay in `i64`, and the products of the
+segment walk and of positions in 1/256 mm are taken in `i128`.
+
 ### 10.1 Trilinear value
 
 For a point `p` in cell `(i, j, k)` with fractional offsets `f = p − lattice(i, j, k)` (`0 ≤ f_a < v`), the value
@@ -564,7 +574,13 @@ At fixed `(x, z)` the trilinear interpolant is linear in `y` inside each cell, s
 `L_k ≥ 0 > L_{k+1}` is a **roof** at `y_k + (L_k · v).div_euclid(L_k − L_{k+1})` (millimetres, floor rounding).
 Uniform bricks are skipped as blocks (an air brick over a solid brick still yields the crossing between them). The
 gradient is the trilinear gradient at `(x, y_k, z)` and `(x, y_{k+1}, z)` summed (integers, direction only).
-Crossings are ascending; `out.overflowed` is set past 32.
+Crossings are ascending; `out.overflowed()` is set past 32.
+
+Choices (ADR-16841): `out` is cleared first, also when the call fails. The two gradients are the
+partial derivatives of `T` in the cell between the two levels, so the y part is `2 · (L_{k+1} − L_k)` and is never 0. The
+material is that of the solid lattice point nearest to the line at the solid level (`y_k` for a floor, `y_{k+1}` for a
+roof); a tie takes the lower z, then the lower x. Past 32 crossings the lowest 32 are kept. A crossing above
+`i32::MAX` millimetres has no `i32` answer and is not reported.
 
 ### 10.3 Segment
 
@@ -579,6 +595,15 @@ then z. In each cell:
 - otherwise: evaluate `T` at 9 evenly spaced parameters across the cell (positions in 1/256 mm, `i128`), take the
   first sign change, then bisect that interval 10 times on the integer parameter; the hit is the first solid end.
 
+Choices (ADR-16841). The clip rectangle is half-open (`min ≤ p < max`), as the tile it stands for; the box is closed.
+Both are turned into the range `[u0, u1]` of integer parameters that satisfy them; an empty range has no hit. The walk
+starts in the cell of the exact point at `u0`, and a cell's own range is `ceil(t_in · 2^32) ..= floor(t_out · 2^32)`
+inside `[u0, u1]`. A cell the segment grazes between two integer parameters is evaluated at its entry parameter with
+the position clamped to the cell, so no cell the walk enters goes unread. Sample `s` is at
+`enter + floor((leave − enter) · s / 8)`. Positions round down to 1/256 mm, and `point_mm` rounds that down to the
+millimetre. The gradient is the trilinear one at the hit; it is `[0, 0, 0]` where the clamped field is flat, so a host
+that needs a normal deep in rock takes the segment's own direction.
+
 A solid start point is a hit at `t = 0`. A sliver thinner than a ninth of the cell chord can be missed; that is
 deterministic and documented, and the clamped field cannot hold features under a voxel anyway.
 
@@ -592,6 +617,20 @@ then direction index). A ray from centre `c` ends at `c + (dir · r) >> 14` (ari
 one left, as T3's disc push sees each wall, spec 121 § 5.4); a hit at distance `s < r` moves the centre by `r − s`
 against the ray. One pass, no iteration. The two constants are a performance and fit choice that V-03 measures; a
 change before a partner game's sign-off is free, after it is a § 18 change with a bits-version bump.
+
+Choices (ADR-16841). `band` is two absolute world heights; the centre's own y does not enter the result. The hit
+distance is `s = (t · r) >> 32` and the move is `c −= (dir · (r − s)) >> 14` per axis, limited to `i32`. `contacts`
+counts the probes that changed the centre. A radius of 0 or less, or a band upside down, pushes nothing. The centre may
+lie outside the box: its rays are clipped like any segment. The optional clip rectangle applies to every ray.
+
+Parity with open ground (§ 18 Q4). Along the wall's normal the push next to a carved volume wall equals the
+open-ground push of spec 121 § 5.4 within 2 mm, as long as the centre is not inside the rock. Along the wall it does not: each slanted probe pushes
+against its own direction, so a disc that is deep in a wall also slides. The slide is nil down to a depth of 7.5 % of
+the radius (only the probe square to the wall reaches it), at most 0.08 of the radius down to 25 %, 0.30 down to 50 %,
+and 1.34 with the centre on the wall. It always goes the same way, because the direction order is fixed.
+`disc_push_at_a_volume_wall_matches_open_ground` pins both parts. A caller that steps less than 7 % of the radius into
+a wall per tick sees no slide. Removing it (for example by taking only the deepest probe) changes the rule above,
+which is free until a partner game signs off.
 
 ## 11. The world geometry plug-in (`regia_world_geom`, D2 amendment, proposed)
 
@@ -665,11 +704,12 @@ pub struct VoxelLook {
    op).
 3. **The domain rectangle and the render cut.** The footprint rectangle inset by
    `inset_mm = ⌈lattice diagonal⌉ + voxel_mm` on each side is the volume's **domain rectangle** `R` (integer
-   millimetres, half-open `[x0, x1) × [z0, z1)`). It is the exact sim partition (§ 11.3). For the renderer, `R` becomes
-   a `HoleShape::Rect` named hole (`holes.rs:188`) that the volume fills; its lattice cut, ring and mouth band are
-   cooked exactly as a mesh layer's (spec 26 § 2a.4 items 2 and 3). A cut triangle's centroid is inside `R`, so the
-   render cut differs from `R` by at most one lattice diagonal and lies inside the box by at least `voxel_mm`. In that
-   band both the ground and the field are the cooked ground (the rim is frozen and D1 edits are refused over the
+   millimetres, half-open `[x0, x1) × [z0, z1)`). It is the exact sim partition (§ 11.3). For the renderer, `R` is
+   the footprint of a named hole that the volume fills; its lattice cut, ring and mouth band are cooked exactly as a
+   mesh layer's (spec 26 § 2a.4 items 2 and 3), and the hole's shape is the cut's rings (`HoleShape::lattice_rings`),
+   not the rectangle (ADR-17556). A cut triangle's centroid is inside `R`, or the triangle touches a lattice vertex
+   inside `R` where the cut would touch itself, so the render cut differs from `R` by at most one lattice diagonal and
+   lies inside the box by at least `voxel_mm`. In that band both the ground and the field are the cooked ground (the rim is frozen and D1 edits are refused over the
    footprint, § 11.4), equal within `voxel_seam_mm` (item 6). The sim does not use the cut bitmap for volumes: its
    partition is `R`, an integer test with no lattice snapping. `rim` is set to
    `max(4, ⌈(2 · ⌈lattice diagonal⌉ + 2 · voxel_mm) / voxel_mm⌉)` lattice points, so `R`'s boundary, the ring and
@@ -721,6 +761,19 @@ clipped to `R` × the box's height range, so a field surface outside `R` (the co
   contacts.
 - `support_for_placement`: unchanged rule; voxel floors are candidates like layer floors.
 
+As built (ADR-16918):
+
+- `WorldGeom::from_cooked` still loads a map with volumes, without the partition: the ground lattice answers everywhere.
+  A cook check and a tool that has only the `.meshlayers` file use it. A sim loads both files, and the handshake (§ 11.4)
+  tells the two apart.
+- A segment that starts inside solid hits the field at `t` 0. The push probe adds its contacts to those of the walls.
+- `FaceMask::VOXEL` (32) is a new bit, and `FaceMask::SOLID` and `FaceMask::NO_FLOORS` contain it. `rock_between` counts
+  every voxel hit as rock, with or without a roof over it.
+- The seam at the edge of `R` can step by up to `voxel_seam_mm` (§ 11.5). A ray that passes `R`'s edge inside that step,
+  below the ground and above the field's surface, meets neither.
+- The interior volumes (spec 121) count a voxel floor under a lid as a built floor and an open-sky voxel floor as
+  outdoor ground.
+
 Pinned like spec 121's: a **voxel query table** over the fixtures (support, surface_at, segment, push at fixed points,
 `f32` bits) hashed and equal on every § 13.2 runner of spec 121, and `query_table_is_the_same_without_volumes` (the
 Stage B table on a map with no volumes is unchanged by the `d2_voxels` feature).
@@ -764,6 +817,22 @@ impl GeomState {
 - **Handshake.** The lockstep handshake (N224) compares `(content_hash, QUERY_BITS_VERSION,
   regia_detsim::MATH_BITS_VERSION, regia_voxel_core::VOXEL_BITS_VERSION)`. `content_hash` covers the voxel base
   (§ 11.2 item 7).
+
+As built (ADR-16918):
+
+- `GeomEditError::InVoxelVolume(id)` carries the volume's id; its code is `edit_in_voxel_volume`. The test is the box
+  footprint with both ends included, against the vertices the edit writes. A tile the edit promotes to full pitch writes
+  interpolated heights of the unchanged surface, and those are not refused. The refusal also holds on a map loaded
+  without its field.
+- `apply_voxel_op` with a valid op on a map without a field changes nothing: the dirty set is empty and the generation
+  stays. A bad op is refused on every map.
+- An op that changes no voxel leaves the generation and the hash as they were.
+- The snapshot's slot tag is 0 for air, 1 for solid and 2 for dense. Bricks are strictly ascending by (volume, linear
+  index), in their shortest form, and each differs from the base; anything else is `geom_snapshot_corrupt`. A map
+  without a field writes and reads version 1 only, and a map with one version 2 only.
+- `WorldGeom::handshake()` returns the four numbers as `GeomHandshake`, and `GeomHandshake::check` compares two of them.
+  The codes are `geom_handshake_other_map`, `geom_handshake_query_bits`, `geom_handshake_math_bits` and
+  `geom_handshake_voxel_bits`. `voxel_bits` is 0 for a geometry loaded without a field.
 
 ### 11.5 Cook checks added to spec 121 § 10
 
@@ -891,8 +960,9 @@ A 256 m volume at 250 mm with 40 522 dense bricks of 524 288 slots (§ 14) is 1 
 Every rule is checked, never trusted: the magic; the version (a newer one is `voxfield_newer_version`); the header
 constants; the volume table (§ 4 rules, ascending unique ids, no touching boxes); each tag and material (a solid slot
 with material 0 is corrupt); each dense voxel (`|dist| ≤ 16384`, material 0 exactly when `dist ≥ 0`); **canonical
-form** (a dense brick that is uniform is corrupt, so one field has exactly one encoding and one hash); the exact
-length (no trailing bytes); and the body hash. Errors: `voxfield_bad_magic`, `voxfield_newer_version`,
+form** (a dense brick that an air or a solid slot can hold is corrupt, so one field has exactly one encoding and one
+hash; a brick of equal voxels nearer to the surface than the clamp is dense, because a slot holds no distance,
+ADR-16833); the exact length (no trailing bytes); and the body hash. Errors: `voxfield_bad_magic`, `voxfield_newer_version`,
 `voxfield_corrupt` (with the byte offset), `voxfield_hash_mismatch`. Decoding never panics and allocates at most the
 size the header and the volume table imply, bounded by the input length (a fuzz target, § 13.5).
 
@@ -920,11 +990,11 @@ size the header and the volume table imply, bounded by the input length (a fuzz 
 - `cargo test -p regia_cli --test book_cli_coverage`, `cargo test -p regia_project_upgrade --lib upgrade_project`,
   `cargo test -p regia_agent --test fuzz_targets`, `cargo xtask check-formats` (the cross-cutting coverage tests).
 
-### 13.6 Proposed until built
+### 13.6 Registered
 
-This design adds the row `voxel-field` (`<map>.voxfield`, kind `source`: frozen and migrated, never recooked; v1, ADR-8116) to
-`docs/formats/proposed-formats.ron` and a matching spec 12 § 4a row marked proposed, so `check-formats` holds the
-design to its spec (`xtask/src/proposed_formats.rs`).
+`voxel-field` v1 (`<map>.voxfield`, kind `source`: frozen and migrated, never recooked) is a live row of
+`docs/formats/format-hashes.ron` and of spec 12 § 4a. It left `docs/formats/proposed-formats.ron` with V-02
+(ADR-16833).
 
 ## 14. Memory and the 1.5 GB gate
 
@@ -1011,10 +1081,10 @@ index data if all of it were LOD 0; LOD 1 and 2 divide by 4 and 16. Chunk reside
 | `terrain.voxel_volumes` | `{}` → per volume `{ id, box_mm, voxel_mm, rim, bricks: { air, solid, dense }, resident_bytes, field_hash, state_term }`, `generation`, `voxel_bits_version` | `F0003` |
 | `terrain.voxel_op` | `{ mode: carve\|fill\|paint, material?, shape: { sphere\|capsule\|box } }` (millimetres) → `{ dirty_bricks, changed_voxels, clipped_by_rim, generation }`; dev builds and the editor only | `voxel_op_bad_shape`, `voxel_op_bad_material`, `voxel_op_too_large`, `voxel_sim_owned` |
 | `terrain.voxel_column` | `{ volume, x_mm, z_mm }` → crossings `{ y_mm, kind, material }` | `voxel_unknown_volume`, `voxel_out_of_volume` |
-| `terrain.surface_at`, `terrain.segment` | spec 121 § 12; results gain `kind: "voxel"` | as spec 121 |
+| `terrain.surface_at`, `terrain.segment` | spec 121 § 12; results gain `kind: "voxel"`, and the `mask` of `terrain.segment` takes `voxel` (built, V-06) | as spec 121 |
 | `terrain.bake_report` | gains the § 11.5 checks, `voxel_ring_step` values and the § 14 figures | as spec 121 |
 
-CLI (V-02): `regia voxel hash <file.voxfield>` prints `field_hash`, brick counts and `resident_bytes`; `regia voxel
+CLI (V-02, built): `regia voxel hash <file.voxfield>` prints `field_hash`, brick counts and `resident_bytes`; `regia voxel
 replay <base.voxfield> <log.vxol> [--threads N]` prints the replayed `field_hash` and `state_term`, so a partner game can run
 the equal-hash check on its own machines (the 2026-10-17 note).
 
@@ -1023,7 +1093,7 @@ the equal-hash check on its own machines (the 2026-10-17 note).
 | Lane | Tests |
 |---|---|
 | V-01 field | `replay_10k_ops_same_hash_at_1_2_3_16_threads` (committed `field_hash` and `state_term` constants); `field_hash_is_the_committed_constant` (the same constants, run on aarch64: the Mac and the Android test device); `state_term_depends_on_state_not_history` (two op orders reaching one field: equal `field_hash` and `state_term`); `carve_then_fill_back_is_the_fresh_field` (canonical form); `ops_never_write_the_rim`; `op_outside_the_extent_changes_nothing` (property over 1000 generated ops); `shape_distances_match_the_integer_table` (committed table of `d` per shape at 64 points incl. bounds); `formulas_do_not_overflow_at_their_bounds`; `crate_has_no_float_tokens` |
-| V-02 format | `voxfield_round_trip_is_byte_identical`; `voxfield_hash_is_field_hash`; `non_canonical_brick_is_refused`; `newer_version_is_refused`; `every_truncation_is_an_error_not_a_panic`; `upgrade_project_knows_voxfield_v1`; fuzz targets `voxfield_decode`, `oplog_decode`; `regia voxel hash` and `replay` CLI tests |
+| V-02 format | `voxfield_round_trip_is_byte_identical`; `voxfield_hash_is_field_hash`; `non_canonical_brick_is_refused`; `solid_slot_with_material_0_is_refused`; `newer_version_is_refused`; `every_truncation_is_an_error_not_a_panic`; `upgrade_project_knows_voxfield_v1`; fuzz targets `voxfield_decode`, `oplog_decode`; `regia voxel hash` and `replay` CLI tests |
 | V-03 queries | `column_crossings_match_the_vector_table`, `segment_hits_match_the_vector_table`, `probe_disc_matches_the_vector_table` (committed integer tables, equal on x86-64 and aarch64); `column_of_a_flat_floor_is_exact`; `segment_never_skips_a_solid_cell`; `queries_do_not_allocate` (counting allocator) |
 | V-04 mesh adapter | `dc_vertices_lie_on_the_sim_surface` (each LOD-0 vertex within 1e-4 m of the § 10.1 zero set); `render_off_sim_le_5cm`; `voxel_chunks_weld_bit_identically` (every LOD pair); `lod_samples_are_lattice_points` |
 | V-05 cook | `cook_twice_gives_identical_bytes`; `voxelized_ground_matches_the_lattice` (`voxel_ring_step` ≤ 10 mm on the fixtures); each § 11.5 check fails on its fixture; `no_volumes_is_stage_b_bit_for_bit` (canonical bytes) |
@@ -1079,11 +1149,27 @@ the partner game adopts it, then semver).
   `Op::validate`, `Shape::{validate, bounds_mm, distance}`, `OpLog::new`, `FromIterator<Op> for OpLog`,
   `Material::AIR`, `DenseBrick::{uniform, voxel}`, `BrickView::voxel`, `FieldError::code`, `OpError::code`,
   `OpLogError::code`, `ReplayError::code`.
+- 2026-12-21 V-03 (ADR-16841): the queries of § 10 are built with the signatures of § 5. Additions: `MAX_CROSSINGS`,
+  `PROBE_DIRS`, `PROBE_HEIGHTS`, `CrossingBuf::{new, as_slice, overflowed, clear}` and `Default for CrossingBuf`. § 10
+  states the rounding, tie and range rules it had left open. The Q4 parity result is in § 10.4. No bit of `apply`
+  changes, and `VOXEL_BITS_VERSION` stays 1: it already covers the queries, and this is their first version.
 - 2026-12-08 validation: `VoxelField::new` refuses a volume whose `below` is 0 (air) or whose `above` is not 0
   with `FieldError::BadVolume` (`voxel_bad_volume`), as § 4 states ("`below` ≥ 1: solid rock under the box;
   `above` = 0: air over it"). The § 5 sketch's "(0 = air)" comments on the two fields are read with § 4, and the
   `BadVolume` list keeps "materials". No new API item and no bit moves: every fixture volume has `below` 1 and
   `above` 0. A host that passed such a volume got a field before this line and gets the error after it.
+- 2026-12-21 V-02 (ADR-16833): additions only; no existing item and no bit moves. New: `VoxelField::encode`,
+  `VoxelField::decode`, `VoxfieldError` (`code()`), `VOXFIELD_FORMAT`, `VOXFIELD_VERSION`,
+  `voxfield_schema_fingerprint`, `voxfield_migration_sources`.
+- 2026-12-22 V-05 (ADR-16872): additions only; no existing item and no bit moves. New: `VoxelField::apply_authored` (one
+  volume, rim open; for a cook, never for the lockstep sim) and `check_volumes` (the checks of `VoxelField::new`
+  without the memory). As built against § 11: a triangle counts as inside a volume when it is in the domain rectangle and
+  the box's height range, since one in the band between the two would leave a hole; `voxel_seam_mm` is a field of the
+  document and not of `GeomSettings`, whose bytes every map's canonical section holds; the `voxel_over_budget` cap is
+  § 14.4's per-project one.
+- 2026-12-22 V-06 (ADR-16918): no item of `regia_voxel_core` is added or removed and no bit moves; `OpError::code` is
+  now a `const fn`. The world geometry's queries, state hash, snapshot and handshake are built as §§ 11.3 and 11.4 state
+  them, with the choices written there. A map without volumes keeps every answer, hash and snapshot byte.
 
 Questions for a partner game:
 
@@ -1116,10 +1202,9 @@ The briefs are staged as `queue/staged/partner-adopt/followups/16-0N-<lane>.job`
 and V-03 (V-04 and V-08 in parallel), then V-05 once spec 121's W-06 and W-10 have merged, V-06 once W-11 and W-12 have
 merged, and V-07 once the mesh-layer work items 15-02 and 15-04 have merged: about 29 serial work hours.
 
-## 20. Volume mesh-layer file source (parked, ADR-13978)
+## 20. Volume mesh-layer file source (built, ADR-13978)
 
 A `LayerSource::Volume` whose `sdf` names a `.voxfield` is a consumer of § 13, specified in
-`docs/design/voxfield-volume-source.md`. It is parked until § 18 is signed and V-02 has registered `voxel-field` v1.
-This section does not change § 13, the proposed-format row, or § 11's `voxel_volumes` field. The consumer decodes
-with V-02's decoder, samples with § 12.1's `VoxelSdf`, and meshes with the existing Volume cook (spec 26 § 2a.9,
-ADR-10071). It does not write the file and it does not add a second layout.
+`docs/design/voxfield-volume-source.md`. It decodes with § 13's decoder, samples with § 12.1's rules (a private sampler
+of the asset pipeline until `VoxelSdf` is in the tree), and meshes with the existing Volume cook (spec 26 § 2a.9,
+ADR-10071). This section does not change § 13 or § 11's `voxel_volumes` field. It does not write the file and it does not add a second layout.

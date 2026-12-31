@@ -56,6 +56,7 @@ fn new_prints_the_project_root_and_refuses_to_overwrite_it() {
         "Tidy Game",
         "--template",
         "quick",
+        "--no-fetch",
         "--path",
         path_str(&parent),
     ]);
@@ -71,6 +72,7 @@ fn new_prints_the_project_root_and_refuses_to_overwrite_it() {
         "Tidy Game",
         "--template",
         "quick",
+        "--no-fetch",
         "--path",
         path_str(&parent),
     ]);
@@ -126,7 +128,7 @@ fn upgrade_project_dry_run_lists_files_and_changes_nothing() {
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stderr(&out);
     assert!(text.contains("impact.cue.ron"), "{text}");
-    assert!(text.contains("v1 -> v3"), "{text}");
+    assert!(text.contains("v1 -> v4"), "{text}");
     assert!(text.contains("1 need migration"), "{text}");
     assert_eq!(std::fs::read(&cue).expect("read cue again"), before);
     assert!(
@@ -152,7 +154,7 @@ fn upgrade_project_write_migrates_with_a_backup_and_is_idempotent() {
     );
     let migrated = std::fs::read_to_string(&cue).expect("read migrated cue");
     assert!(migrated.starts_with("// kept\n("), "{migrated}");
-    assert!(migrated.contains("version: 3"), "{migrated}");
+    assert!(migrated.contains("version: 4"), "{migrated}");
     assert_eq!(
         std::fs::read(project.join("impact.cue.ron.bak")).expect("backup exists"),
         original,
@@ -184,7 +186,7 @@ fn upgrade_project_skips_files_from_a_newer_engine_without_touching_them() {
     let out = regia(&["upgrade-project", "--project", path_str(&project), "--write"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stderr(&out);
-    assert!(text.contains("v99 is newer than engine v3; skipped"), "{text}");
+    assert!(text.contains("v99 is newer than engine v4; skipped"), "{text}");
     assert!(text.contains("1 newer version(s) skipped"), "{text}");
     assert_eq!(std::fs::read(&cue).expect("read cue"), future);
     assert!(!project.join("future.cue.ron.bak").exists());
@@ -446,6 +448,17 @@ fn a_server_package_for_android_or_macos_is_refused_with_its_code() {
             "the platform is checked before the project: {}",
             stderr(&out)
         );
+        let out = Command::new(env!("CARGO_BIN_EXE_regia"))
+            .args(["package", "--server", "--platform", platform, "--json"])
+            .current_dir(&project)
+            .output()
+            .expect("spawn regia");
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let body: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{platform}: one object: {e}: {text:?}"));
+        assert_eq!(body["ok"], false, "{body}");
+        assert!(body.to_string().contains("server_platform_unsupported"), "{body}");
     }
     assert_eq!(
         std::fs::read_dir(&project).expect("dir").count(),

@@ -1,0 +1,13 @@
+// The terrain tileset cut into 16 px tiles named terrain_<id>; ids: grass Blob47 0-46, its variants 47-48, stone Edge16 64-79, one-way platform left/middle/right/single 80-83, spikes 84, lava 85-86, water 87-88.
+// docs/formats/atlas-ron.md v1; images are relative to this file.
+(
+    version: 1,
+    max_size: 1024,
+    padding: 1,
+    extrude: 1,
+    trim: true,
+    sprites: [
+        // 16 tiles per row
+        (name: "terrain", image: "terrain.png", pivot: (0.5, 0.5), grid: Some((16, 16))),
+    ],
+)

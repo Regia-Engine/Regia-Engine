@@ -108,7 +108,7 @@ default) is the [extrapolation gate](net-extrapolation-gate.md) of spec 120 § 8
 |---|---|---|---|
 | `net.relevance` | read (server) | `{ peer, limit? }` | `{ peer, pipeline, entities: [{ entity, net_id, state: relevant\|lingering, acc, last_sent_tick, baseline_tick }] }` |
 | `net.why_not_relevant` | read (server) | `{ peer, entity }` | `{ relevant, stage, detail, distance_m, lingering }` |
-| `net.bandwidth` | read (server) | `{ peer?, by: component\|entity }` | `{ pipeline, peers: [{ peer, bytes_per_second, rate, declared_rate, budget, budget_used, relevant, spawns_pending, deferred, starved, resyncs, tier_held, tier_sent: { near, mid, far }, by, keys }], interest: { evaluations, grid_marked, held_kept, band_radii_m } }` |
+| `net.bandwidth` | read (server) | `{ peer?, by: component\|entity }` | `{ pipeline, peers: [{ peer, bytes_per_second, rate, declared_rate, budget, budget_used, relevant, spawns_pending, deferred, starved, resyncs, tier_held, tier_sent: { near, mid, far }, carry, send_age: { near, mid, far }, by, keys }], interest: { evaluations, grid_marked, held_kept, band_radii_m } }` |
 | `net.set_client_rate` | play (server, dev builds) | `{ peer, bytes_per_second }` | `{ rate }` |
 | `net.profiles` | read | `{ name? }` | `{ profiles: [{ name, users, default, ...fields }], failed: [{ name, error }] }` |
 | `net.grant_relevance` | play (server, dev builds) | `{ entity, peer \| group, ticks }` | `{ until_tick }` |
@@ -121,6 +121,19 @@ is the pipeline's answer this tick; `lingering: true` means the client still hol
 its baseline version (`null` until the spawn is acknowledged), on the reliable stream the newest acknowledged tick up to
 `last_sent_tick` ([net state channel](net-state-channel.md)). `starved` in `net.bandwidth` counts entities whose
 accumulator exceeds 10× their priority.
+
+### Per-client bandwidth diagnostics
+
+In `net.bandwidth`, per peer: `carry` is the budget left over from the last send
+tick in bytes (negative while the connection pays back debt: messages, or a record larger than one tick's budget).
+`send_age { near, mid, far }` gives, per distance band, `count` (held entities), `never` (held but never sent), and
+the nearest-rank `p50`, `p95` and `max` of the ticks since each sent entity's last record. A band is the profile's
+rate tier when the profile has `rate_tiers`, else the third of its spatial radius the entity is in. A world-relevant
+or undistanced entity counts as near. A still entity has nothing to send, so its age grows without the budget holding
+it back. Read the bands next to `deferred` and `starved`: a large `far.max` with `starved` at 0 is a quiet entity,
+and with `starved` rising it is a budget that is too small for the view. A slow client shows a smaller `budget`
+(its declared rate, or the transport rate controller's allowance when that is lower) and larger ages of its own. The
+other peers' rows do not move, because each connection packs against its own budget.
 
 Without `install_net_interest`, `net.relevance` lists every held copy as `relevant` with `pipeline: false`,
 `net.why_not_relevant` answers relevant with that detail, and `net.bandwidth` returns `pipeline: false`.

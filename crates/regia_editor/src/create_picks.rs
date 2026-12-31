@@ -82,7 +82,7 @@ impl CreatePicks {
     /// or parse is also the default, logged, with [`refuse_save`](Self::refuse_save) set.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        let mut picks = match std::fs::read_to_string(path) {
+        let mut picks = match regia_agent::confined_fs::read_to_string(path) {
             Ok(text) => ron::from_str::<Self>(&text).unwrap_or_else(|err| {
                 tracing::warn!(
                     target: "regia_editor",

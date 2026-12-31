@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux thread CPU clock (`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`).
+//! Linux and FreeBSD thread CPU clock (`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`).
 
 /// Nanoseconds of CPU time this thread has consumed.
 #[allow(

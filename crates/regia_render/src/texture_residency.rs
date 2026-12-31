@@ -49,14 +49,16 @@ use crate::surface_graph::GraphTexture;
 /// color space) pair and keeps it while at least one resident material binds it.
 ///
 /// **CPU retention** (ADR-10908). By default the image keeps its RGBA8 bytes and cooked chain for
-/// its whole life ([`CpuRetention::Keep`]). With [`CpuRetention::AfterUpload`] it drops them as
-/// soon as a renderer has uploaded the image (`queue.write_texture` has copied them), so a level's
+/// its whole life ([`CpuRetention::Keep`]). With [`CpuRetention::AfterUpload`] and an
+/// [`ImageReload`] source ([`Self::with_reload`] or [`Self::from_reload`]) it drops them as soon
+/// as a renderer has uploaded the image (`queue.write_texture` has copied them), so a level's
 /// textures stop costing their CPU size once they are on the GPU. A later upload (a second
-/// renderer, a recreated device, an evicted texture coming back) asks the image's
-/// [`ImageReload`] source ([`Self::with_reload`]) for the bytes again, uploads them and drops them
-/// again. If the image has no source for that later upload, the slot draws its placeholder.
-/// A finite host texture budget can also release a reloadable after-upload source before its
-/// first upload. Its material and identity still work for a first draw (ADR-13217).
+/// renderer, a recreated device, an evicted texture coming back) asks the [`ImageReload`] source
+/// for the bytes again, uploads them and drops them again. Without a reload source, the CPU bytes
+/// stay resident so a second renderer or recreated device still uploads the valid image instead of
+/// falling back to a placeholder. A finite host texture budget can also release a reloadable
+/// after-upload source before its first upload. Its material and identity still work for a first
+/// draw (ADR-13217).
 /// Both settings live in the shared allocation: they apply to every clone and every material
 /// that holds the image, and the image keeps its [`Self::identity`]. Set them before the image
 /// goes into a material graph ([`crate::GraphTexture::from_shared`] takes the cooked chain of a
@@ -86,9 +88,11 @@ pub enum CpuRetention {
     /// image before this setting behaves so).
     #[default]
     Keep,
-    /// Drop them immediately after upload. With an [`ImageReload`] source, a finite host
-    /// texture budget may also release them during loading. Each upload that needs bytes can
-    /// read the source again ([`SharedImage::with_reload`]).
+    /// Drop them immediately after upload when an [`ImageReload`] source is attached
+    /// ([`SharedImage::with_reload`] or [`SharedImage::from_reload`]). Without a reload source,
+    /// the CPU bytes are retained so another renderer or a recreated device can still upload the
+    /// image. With an [`ImageReload`] source, a finite host texture budget may also release them
+    /// during loading, and each upload that needs bytes reads the source again.
     AfterUpload,
 }
 
@@ -420,10 +424,11 @@ impl SharedImage {
         }
     }
 
-    /// Drops the CPU source after an upload when the retention says so. True when it dropped.
+    /// Drops the CPU source after an upload when the retention says so and a reload source can
+    /// reconstruct it. True when it dropped.
     fn release_after_upload(&self) -> bool {
         let mut source = lock(&self.inner.source);
-        if source.retention != CpuRetention::AfterUpload {
+        if source.retention != CpuRetention::AfterUpload || source.reload.is_none() {
             return false;
         }
         self.inner.release(&mut source);
@@ -534,8 +539,29 @@ struct DynamicPending {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DYNAMIC_CLONE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DYNAMIC_LOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DYNAMIC_LAST_UPLOAD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -991,7 +1017,8 @@ struct ResidentGpu {
     slot: &'static str,
     material_key: u64,
     name: Option<std::sync::Arc<str>>,
-    last_used: u64,
+    /// The last frame that drew it. Atomic, so threads that share the cache can stamp it.
+    last_used: std::sync::atomic::AtomicU64,
     /// The allocation `key` names. Held so that address cannot be recycled, and compared
     /// with the caller before the cached view is returned.
     owner: Owner,
@@ -1023,7 +1050,7 @@ impl ResidentTextures {
         if let Some(gpu) = self.shares.get_mut(&key) {
             if Arc::ptr_eq(&gpu.owner, owner) {
                 gpu.users = gpu.users.saturating_add(1);
-                gpu.last_used = env.now;
+                *gpu.last_used.get_mut() = env.now;
                 return gpu.view.clone();
             }
             tracing::warn!(
@@ -1046,7 +1073,7 @@ impl ResidentTextures {
                 slot,
                 material_key: env.material_key,
                 name: env.name.cloned(),
-                last_used: env.now,
+                last_used: env.now.into(),
                 owner: owner.clone(),
                 content_serial: 0,
             },
@@ -1062,7 +1089,7 @@ impl ResidentTextures {
             return None;
         }
         gpu.users = gpu.users.saturating_add(1);
-        gpu.last_used = now;
+        *gpu.last_used.get_mut() = now;
         Some(gpu.view.clone())
     }
 
@@ -1094,7 +1121,7 @@ impl ResidentTextures {
                 slot: "texture view",
                 material_key: env.material_key,
                 name: env.name.cloned(),
-                last_used: env.now,
+                last_used: env.now.into(),
                 owner,
                 content_serial: serial,
             },
@@ -1172,10 +1199,10 @@ impl ResidentTextures {
     }
 
     /// The material that shares `keys` was drawn this frame.
-    pub(crate) fn touch(&mut self, keys: &[ShareKey], now: u64) {
+    pub(crate) fn touch(&self, keys: &[ShareKey], now: u64) {
         for key in keys {
-            if let Some(gpu) = self.shares.get_mut(key) {
-                gpu.last_used = now;
+            if let Some(gpu) = self.shares.get(key) {
+                gpu.last_used.store(now, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -1202,7 +1229,7 @@ impl ResidentTextures {
                     gpu.texture.mip_level_count(),
                 ),
                 cpu_bytes: 0,
-                last_seen_frame: gpu.last_used,
+                last_seen_frame: gpu.last_used.load(std::sync::atomic::Ordering::Relaxed),
             });
         }
     }
@@ -1583,8 +1610,13 @@ pub(crate) fn flush_material_dynamics(
             flush_one(tex);
         }
     }
-    if let Some(graph) = mat.surface_graph.as_deref() {
-        for slot in &graph.textures {
+    {
+        let graph_slots = mat
+            .surface_graph
+            .as_ref()
+            .into_iter()
+            .flat_map(|g| g.textures.iter());
+        for slot in graph_slots.chain([&mat.card_maps.strand, &mat.card_maps.flow]) {
             if let Some(tex) = slot
                 && let Some(dynamic) = &tex.dynamic
             {
@@ -1610,7 +1642,11 @@ pub(crate) fn counted_stamp(mat: &crate::LabMaterial) -> u64 {
         MaterialImage::Shared(_) | MaterialImage::Dynamic(_) => None,
     });
     let mut stamp = 0u64;
-    for asset in standard.chain(graph) {
+    let cards = [&mat.card_maps.strand, &mat.card_maps.flow]
+        .into_iter()
+        .flatten()
+        .filter_map(|tex| tex.asset.as_ref());
+    for asset in standard.chain(graph).chain(cards) {
         // FNV-1a style fold of (identity, serial); `| 1` keeps a counted material off 0.
         for word in [asset.identity() as u64, asset.serial().unwrap_or(0)] {
             stamp = (stamp ^ word).wrapping_mul(0x0000_0100_0000_01B3);
@@ -1642,8 +1678,13 @@ pub(crate) fn pin_material(mat: &crate::LabMaterial) -> Vec<Owner> {
     for image in mat.images.iter() {
         pins.push(image.owner());
     }
-    if let Some(graph) = mat.surface_graph.as_deref() {
-        for slot in &graph.textures {
+    {
+        let graph_slots = mat
+            .surface_graph
+            .as_ref()
+            .into_iter()
+            .flat_map(|g| g.textures.iter());
+        for slot in graph_slots.chain([&mat.card_maps.strand, &mat.card_maps.flow]) {
             let Some(tex) = slot else { continue };
             if let Some(shared) = &tex.shared {
                 pins.push(shared.owner());
@@ -2078,5 +2119,104 @@ mod retention_tests {
         );
         assert_eq!(lazy.reload_source(), Ok(true));
         assert!(lazy.has_pixels());
+    }
+
+    #[test]
+    fn kib_render_upload_recovery_after_upload_without_reload_retains_for_second_renderer() {
+        let device = crate::device::test_device();
+        let red: Vec<u8> = [230u8, 40, 30, 255].repeat(16);
+        let unbacked = SharedImage::rgba(4, 4, red.clone(), true)
+            .expect("image")
+            .cpu_retention(CpuRetention::AfterUpload);
+        let mat = crate::LabMaterial {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            images: MaterialImages {
+                albedo: Some(MaterialImage::Shared(unbacked.clone())),
+                ..MaterialImages::EMPTY
+            },
+            ..crate::LabMaterial::default()
+        };
+        let quad = crate::LabMesh {
+            vertices: vec![
+                crate::LabVertex::from_pos_normal_uv([-1.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+                crate::LabVertex::from_pos_normal_uv([1.0, -1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+                crate::LabVertex::from_pos_normal_uv([1.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+                crate::LabVertex::from_pos_normal_uv([-1.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material: 0,
+            ..crate::LabMesh::unskinned()
+        };
+        let scene = crate::LabScene {
+            width: 32,
+            height: 32,
+            eye: [0.0, 0.0, 2.0],
+            target: [0.0, 0.0, 0.0],
+            fov_y: 0.9,
+            near: 0.1,
+            far: 20.0,
+            depth_prepass: false,
+            directional_shadows: false,
+            ibl: false,
+            exposure_ev: 12.0,
+            ambient_lux: 15_000.0,
+            double_sided: true,
+            post: None,
+            directional: crate::DirectionalLightUniform::new([0.0, 0.0, -1.0], [1.0; 3], 30_000.0),
+            local_lights: Vec::new(),
+            materials: vec![mat],
+            meshes: vec![quad],
+        };
+        let frame_scene = scene.as_frame_scene_with_quality(crate::FrameQuality::LAB);
+        let center = |pixels: &[u8]| -> [u8; 4] {
+            let idx = ((16 * 32 + 16) * 4) as usize;
+            [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]]
+        };
+
+        let mut first = crate::FrameRenderer::new();
+        let first_px = center(
+            &first
+                .render_offscreen(&device, &frame_scene)
+                .expect("first renderer")
+                .pixels,
+        );
+        assert!(first.image_resident(&unbacked));
+        assert!(
+            unbacked.source_resident(),
+            "an AfterUpload image without a reload source must retain its CPU bytes"
+        );
+        assert_eq!(unbacked.source_bytes(), red.len());
+
+        let mut second = crate::FrameRenderer::new();
+        let second_px = center(
+            &second
+                .render_offscreen(&device, &frame_scene)
+                .expect("second renderer")
+                .pixels,
+        );
+        assert!(
+            second.image_resident(&unbacked),
+            "second renderer must upload the retained image instead of drawing placeholder"
+        );
+        assert_eq!(second_px, first_px, "second renderer pixels must match first");
+
+        // Control: a backed AfterUpload image still releases its CPU bytes after upload and reloads.
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reloads);
+        let red_copy = red.clone();
+        let backed = SharedImage::rgba(4, 4, red, true)
+            .expect("backed")
+            .with_reload(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok(ReloadedImage {
+                    rgba: red_copy.clone(),
+                    compressed: None,
+                })
+            })
+            .cpu_retention(CpuRetention::AfterUpload);
+        assert!(backed.release_after_upload());
+        assert!(!backed.source_resident());
+        assert!(backed.source_for_upload().is_some());
+        assert_eq!(reloads.load(Ordering::Relaxed), 1);
     }
 }

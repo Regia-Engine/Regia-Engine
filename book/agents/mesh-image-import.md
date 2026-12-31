@@ -41,13 +41,16 @@ Limits: `max_file_bytes` 1 GiB, `max_vertices` 16 Mi, `max_faces` 16 Mi, `max_tr
 `max_header_items` 64 (elements, and properties in one element), `max_header_bytes` 64 KiB. Counts are checked against the
 limits before anything is allocated, so a header that claims four billion vertices is `ply_limit`, not an allocation.
 
+A PLY file with 3DGS splat fields is a capture, not a mesh: see [Gaussian splats](gaussian-splats.md) and its
+`editor.splat_inspect`.
+
 ## STL
 
 The 3D Systems format: a list of triangles, as text (`solid ... endsolid`) or binary (80-byte header, `u32` count, 50
 bytes a triangle). A file whose length is exactly `84 + 50 * count` is binary (many binary files begin with `solid`);
 otherwise a file that starts with `solid` is text. Binary attribute bytes are ignored; several `solid`s in one text file
-are merged. A text file must end each `solid` with `endsolid`; one that does not is `stl_parse` (the usual sign of a
-truncated file).
+are merged. A text file ends each `solid` with `endsolid`. A text file that stops before its last `endsolid`, and a
+binary file shorter than its count, were cut short: see [Truncated files](#truncated-files).
 
 - **Unit: millimeters by default.** STL carries none, and CAD and slicers write millimeters. `unit` is `Millimeters`,
   `Centimeters`, `Meters` or `Inches`; `scale` multiplies on top.
@@ -105,9 +108,9 @@ path is `path_outside_project`.
 {"method": "editor.stl_inspect", "params": {"path": "assets/parts/bracket.stl", "settings": "(unit: Millimeters)"}}
 ```
 
-Replies: PLY `{ encoding, vertices, triangles, has_normals, has_colors, has_uvs, faces_skipped, warnings }`; STL
+Replies: PLY `{ encoding, vertices, triangles, has_normals, has_colors, has_uvs, faces_skipped, truncated, warnings }`; STL
 `{ encoding, triangles_in, triangles, vertices_in, vertices, welded_positions, degenerate_removed, normals_recomputed,
-warnings }`; PSD `{ width, height, bits_per_channel, grayscale, has_alpha, layers, source }`.
+truncated, warnings }`; PSD `{ width, height, bits_per_channel, grayscale, has_alpha, layers, source }`.
 
 ### Error codes
 
@@ -118,7 +121,8 @@ warnings }`; PSD `{ width, height, bits_per_channel, grayscale, has_alpha, layer
 | `ply_bad_params`, `stl_bad_params`, `psd_bad_params` | Not exactly one of `path`/`sample`, or `settings` is not a string. |
 | `ply_io`, `stl_io`, `psd_io` | The file cannot be read. |
 | `ply_too_large`, `stl_too_large`, `psd_too_large` | The file is over `max_file_bytes`. |
-| `ply_parse`, `stl_parse`, `psd_parse` | A malformed or truncated file (unknown format line, bad property type, a face index out of range, a negative or wrong list length, an STL count that does not match the length, a PSD that ends early or has bad RLE or ZIP data). |
+| `ply_parse`, `stl_parse`, `psd_parse` | A malformed file (unknown format line, bad property type, a face index out of range, a negative or wrong list length, a binary STL longer than its count, a PSD that ends early or has bad RLE or ZIP data). |
+| `ply_truncated`, `stl_truncated` | The file was cut short before one whole face or triangle (see [Truncated files](#truncated-files)). A PLY cut inside its vertices is also `ply_truncated`. |
 | `ply_limit`, `stl_limit`, `psd_limit` | A count or size past `limits` (vertices, faces, triangles, polygon corners, header items, pixels, layers). |
 | `ply_bad_settings`, `stl_bad_settings`, `psd_bad_settings` | The settings RON does not parse. |
 | `ply_no_faces` | The PLY has no faces (a point cloud). |
@@ -131,6 +135,25 @@ warnings }`; PSD `{ width, height, bits_per_channel, grayscale, has_alpha, layer
 | `psd_layer_ambiguous` | Two top-level layers have the name. |
 | `psd_layer_effects` | The layer has layer effects. |
 | `psd_layer_empty` | The layer is a group or has no pixels. |
+
+## Truncated files
+
+A PLY or STL file that was cut short (an interrupted download or copy) imports the part read whole before the cut. The
+report's `truncated` is `true` and `warnings` holds exactly one entry that names the cut. The cook reports the same
+warning.
+
+- **PLY:** a cut among the faces keeps the whole faces before it. A cut in an element after the faces keeps the whole
+  mesh. A cut inside the vertices, or inside the header, is refused (`ply_truncated` or `ply_parse`).
+- **STL binary:** the whole 50-byte triangles after the 84-byte header are kept. A file longer than its count is still
+  `stl_parse`.
+- **STL text:** a cut-off last line, a file that ends inside a facet, or a missing `endsolid` keeps the complete facets
+  before it.
+- Nothing whole before the cut: `ply_truncated` or `stl_truncated`.
+
+A cut that still leaves a valid file (an ASCII PLY cut between two faces of an element after the faces) cannot be told
+from a complete file and imports with no warning. PSD has no partial import: a cut PSD is `psd_parse`. OBJ follows the
+same rule (see [FBX and OBJ import](fbx-import.md#editorobj_inspect)). The design is in
+[Import robustness](import-robustness.md).
 
 ## Fuzzing
 

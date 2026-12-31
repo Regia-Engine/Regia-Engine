@@ -93,11 +93,13 @@ impl AssetDatabase {
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("bin.{}.{seq}.tmp", std::process::id()));
         let written = (|| -> std::io::Result<()> {
+            use regia_core::atomic_file::{HostFileOps, ReadOnlyTarget, rename_replace, sync_file};
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &path)
+            sync_file(&HostFileOps, &file, &path)?;
+            drop(file);
+            rename_replace(&HostFileOps, &tmp, &path, ReadOnlyTarget::Refuse)
         })();
         if let Err(err) = written {
             let _ = std::fs::remove_file(&tmp);
@@ -172,10 +174,15 @@ impl AssetDatabase {
 /// when dropped. Where the lock cannot be taken (no file locking on the volume) the cook goes on
 /// without it, as before, with one debug line.
 pub(crate) struct CookLock {
-    _file: Option<std::fs::File>,
+    file: Option<std::fs::File>,
 }
 
 impl CookLock {
+    /// Whether the lock is really held, rather than given up on a volume without file locks.
+    pub(crate) fn is_exclusive(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// Waits for and takes the lock of `project_root`.
     pub(crate) fn acquire(project_root: &Path) -> Self {
         let dir = regia_core::brand::project_state_dir(project_root);
@@ -191,15 +198,15 @@ impl CookLock {
             Ok(file) => file,
             Err(error) => {
                 tracing::debug!(target: "regia_asset_pipeline", path = %path.display(), %error, "cook lock not opened; cooking unlocked");
-                return Self { _file: None };
+                return Self { file: None };
             }
         };
         let _span = tracing::debug_span!(target: "regia_asset_pipeline", "cook_lock_wait").entered();
         match file.lock() {
-            Ok(()) => Self { _file: Some(file) },
+            Ok(()) => Self { file: Some(file) },
             Err(error) => {
                 tracing::debug!(target: "regia_asset_pipeline", path = %path.display(), %error, "cook lock not taken; cooking unlocked");
-                Self { _file: None }
+                Self { file: None }
             }
         }
     }
@@ -709,7 +716,7 @@ mod tests {
         let path = regia_core::brand::project_state_dir(&root).join("cook.lock");
         let lock = CookLock::acquire(&root);
         let shared = lock
-            ._file
+            .file
             .as_ref()
             .expect("locked")
             .try_clone()
@@ -749,7 +756,7 @@ mod tests {
         let path = regia_core::brand::project_state_dir(&root).join("cook.lock");
         let lock = CookLock::acquire(&root);
         let shared = lock
-            ._file
+            .file
             .as_ref()
             .expect("locked")
             .try_clone()

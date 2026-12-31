@@ -831,7 +831,7 @@ pub fn collect_pending(dir: &Path) -> std::io::Result<Collected> {
                 n += 1;
             }
             std::fs::rename(&pending, &path)?;
-            rotate(dir, KEEP_RECORDS);
+            rotate_except(dir, KEEP_RECORDS, Some(&path));
             Ok(Collected::Record(Box::new(CollectedRecord {
                 path,
                 record,
@@ -856,11 +856,26 @@ pub fn collected_records(dir: &Path) -> Vec<PathBuf> {
     names.into_iter().map(|n| dir.join(n)).collect()
 }
 
-/// Removes the oldest collected records beyond `keep`.
+/// Removes the oldest collected records beyond `keep`. Records dated more than a day in the
+/// future go first: a wrong clock wrote them, and they must not push out the real latest ones.
 pub fn rotate(dir: &Path, keep: usize) {
-    let all = collected_records(dir);
+    rotate_except(dir, keep, None);
+}
+
+/// [`rotate`] that never removes `new`, the record just collected: a clock step backward can
+/// make its name the oldest.
+fn rotate_except(dir: &Path, keep: usize, new: Option<&Path>) {
+    let mut all = collected_records(dir);
     let excess = all.len().saturating_sub(keep);
-    for old in all.iter().take(excess) {
+    let future = crate::crash::future_stamp();
+    // Stable sort: the listing's time order stays within each group.
+    all.sort_by_key(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.get(..future.len()).unwrap_or(name) <= future.as_str())
+    });
+    let old = all.iter().filter(|path| Some(path.as_path()) != new);
+    for old in old.take(excess) {
         let _ = std::fs::remove_file(old);
     }
 }
@@ -938,6 +953,26 @@ pub fn prepare_pending(dir: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_drops_future_dates_first_and_keeps_the_new_record() {
+        let dir = std::env::temp_dir().join(format!("regia-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let names = [
+            "2020-01-01_00-00-00.crash.bin",
+            "2020-01-02_00-00-00.crash.bin",
+            "2020-01-03_00-00-00.crash.bin",
+            "9998-01-01_00-00-00.crash.bin",
+        ];
+        for name in names {
+            std::fs::write(dir.join(name), "x").expect("seed");
+        }
+        let new = dir.join(names[0]);
+        rotate_except(&dir, 2, Some(&new));
+        assert_eq!(collected_records(&dir), [new, dir.join(names[2])]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn sample() -> CrashRecord {
         let mut r = CrashRecord::with_build(&crate::crash::BuildInfo {

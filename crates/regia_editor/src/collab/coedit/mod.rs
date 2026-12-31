@@ -7,18 +7,23 @@
 //! channel and over the in-process loopback harness the tests use (no sockets, no clock). Commands
 //! reach the edit world only through the [`EditWorld`] seam; [`ecs::EcsEditWorld`] is the editor's.
 //!
-//! Extension seams: leases sit behind [`host::LeaseSeam`] (the default stub always acquires until
-//! entity leases are enabled), frame bodies travel in plaintext until Noise record framing wraps
-//! them (the frame budget already reserves the record overhead), scopes grant `observe` and `edit`
-//! until per-participant scope tables are added, and asset frames are refused until asset
-//! replication is enabled.
+//! The TCP link negotiates Noise `NX` (`noise`) with project-local host keys and TOFU pins,
+//! enforces per-participant scopes (defaulting to `observe` on admission), manages per-entity
+//! leases and asset path claims (`leases`, `assets`), paces bounded snapshot/replay output, and
+//! supports opt-in session-log export and offline archive browsing (`files`, `archive`).
 
+pub(in crate::collab) mod agent;
+pub mod archive;
+pub mod assets;
 pub mod client;
 pub mod ecs;
+pub mod files;
 pub mod frame;
 pub mod gesture;
 pub mod host;
+pub mod leases;
 pub mod link;
+mod noise;
 pub mod package;
 pub mod route;
 pub mod session;
@@ -50,7 +55,7 @@ pub const REPLAY_BYTES: usize = 32 << 20;
 /// Request-id cache entries per participant (§ 6.2).
 pub const DEDUP_ENTRIES: usize = 4_096;
 /// Session-log rows kept in memory for `editor.collab_log` (the replay buffer's length).
-pub const LOG_ROWS: usize = REPLAY_COMMITS;
+pub const LOG_ROWS: usize = 16_384;
 
 /// Refusal: the `hello` nonce is not a currently accepted participant bound to this endpoint.
 pub const UNKNOWN_PARTICIPANT: &str = "collab_unknown_participant";
@@ -100,6 +105,11 @@ impl Refusal {
         }
     }
 
+    pub(super) fn with(mut self, data: Value) -> Self {
+        self.data = data;
+        self
+    }
+
     /// A refusal carrying recovery data.
     #[must_use]
     pub fn with_data(code: &'static str, message: impl Into<String>, data: Value) -> Self {
@@ -134,6 +144,25 @@ pub trait EditWorld {
     /// # Errors
     /// [`TARGET_GONE`] or `collab_schema_mismatch`; the world is unchanged.
     fn apply(&mut self, command: &EditCommand, author: &Author) -> Result<(), Refusal>;
+    /// Existing entities needed by this command, including hierarchy dependencies.
+    fn targets(&mut self, command: &EditCommand) -> Vec<Guid> {
+        command.touched()
+    }
+    /// Captures the command that would reverse this change, before applying it.
+    fn inverse(&mut self, _command: &EditCommand) -> Result<Option<EditCommand>, Refusal> {
+        Ok(None)
+    }
+    /// Plans a duplicate without changing the source world.
+    fn duplicate(&mut self, _roots: &[Guid], _offset: [f32; 3]) -> Result<EditCommand, Refusal> {
+        Err(Refusal::new(
+            frame::SCHEMA_MISMATCH,
+            "This document cannot duplicate subtrees.",
+        ))
+    }
+    /// Applies a verified commit with its author and request identity in the undo history.
+    fn apply_committed(&mut self, commit: &frame::CommitFrame, author: &Author) -> Result<(), Refusal> {
+        self.apply(&commit.command, author)
+    }
     /// The world's level state as JSON, for a snapshot resync.
     ///
     /// # Errors
@@ -203,6 +232,40 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Undo and redo point to the commits the local participant can compensate.
+#[derive(Default)]
+pub(super) struct OwnHistory {
+    undo: Vec<frame::RequestId>,
+    redo: Vec<frame::RequestId>,
+}
+impl OwnHistory {
+    fn record(&mut self, commit: &frame::CommitFrame) {
+        if let Some(of) = &commit.undo_of
+            && self.undo.last() == Some(of)
+        {
+            self.undo.pop();
+            self.redo.push(commit.request_id.clone());
+        } else {
+            if commit
+                .undo_of
+                .as_ref()
+                .is_some_and(|of| self.redo.last() == Some(of))
+            {
+                self.redo.pop();
+            } else {
+                self.redo.clear();
+            }
+            self.undo.push(commit.request_id.clone());
+            if self.undo.len() > crate::command::UNDO_CAP {
+                self.undo.remove(0);
+            }
+        }
+    }
+    fn target(&self, redo: bool) -> Option<&frame::RequestId> {
+        if redo { self.redo.last() } else { self.undo.last() }
+    }
+}
+
 /// The editor's live co-editing state: present while a session has an edit channel. The
 /// presence status (`editor.collab_participants`) reads it; reads never pump the channel.
 #[derive(Resource)]
@@ -223,7 +286,56 @@ pub enum CoeditSession {
     },
 }
 
+/// Publishes an undo or redo through the session's only edit stream.
+pub(crate) fn compensate(world: &mut World, redo: bool) -> crate::command::HistoryOutcome {
+    use crate::command::HistoryOutcome;
+    let Some(mut session) = world.remove_resource::<CoeditSession>() else {
+        return HistoryOutcome::Nothing;
+    };
+    let method = if redo { "editor.redo" } else { "editor.undo" };
+    let result = match &mut session {
+        CoeditSession::Host { host, .. } => host.own.target(redo).cloned().map(|id| {
+            let req = host.local_request(
+                frame::RequestId::new_random(),
+                method,
+                json!({"request_id":id}),
+                vec![],
+            );
+            let result = host.submit_local(req, &mut ecs::EcsEditWorld(world));
+            match result.code {
+                Some(code) => HistoryOutcome::Failed(format!("{code}: {}", result.message)),
+                None => HistoryOutcome::Stepped(format!("shared edit {}", id.as_str())),
+            }
+        }),
+        CoeditSession::Client { client, .. } => client.own.target(redo).cloned().map(|id| {
+            let request = client.submit(method, json!({"request_id":id}), vec![]);
+            HistoryOutcome::Stepped(format!("shared edit requested ({})", request.as_str()))
+        }),
+    }
+    .unwrap_or(HistoryOutcome::Nothing);
+    world.insert_resource(session);
+    session::mark_seen_edit(world);
+    result
+}
+
 impl CoeditSession {
+    pub(super) fn leases(&self) -> (&leases::LeaseTable, u64) {
+        match self {
+            Self::Host { host, .. } => (&host.holds, host.step_count()),
+            Self::Client { client, .. } => (&client.holds, client.step_count()),
+        }
+    }
+    pub(super) fn assets_summary(&self) -> (u64, usize, bool) {
+        match self {
+            Self::Host { host, .. } => (
+                host.assets.manifest().counter(),
+                host.assets.manifest().len(),
+                host.export,
+            ),
+            Self::Client { client, .. } => (client.manifest_counter, client.manifest.len(), false),
+        }
+    }
+
     /// The § 3 / § 12 fields `editor.collab_participants` adds: `edit_channel`, `epoch`,
     /// `sequence`, `syncing` and `observers` (accepted ids in `accepted` without an open edit
     /// channel; the host's view, empty on a participant).
@@ -234,13 +346,13 @@ impl CoeditSession {
                 let open = host.edit_channels();
                 let observers: Vec<u64> = accepted.iter().copied().filter(|id| !open.contains(id)).collect();
                 json!({ "edit_channel": address.to_string(), "epoch": host.epoch(), "sequence": host.sequence(),
-                    "syncing": false, "observers": observers })
+                    "manifest_counter": host.assets.manifest().counter(), "counters": host.counters, "syncing": false, "observers": observers })
             }
             Self::Client { client, address } => {
                 let epoch =
                     (client.participant().is_some() && client.closed().is_none()).then(|| client.epoch());
                 json!({ "edit_channel": address.to_string(), "epoch": epoch, "sequence": client.sequence(),
-                    "syncing": client.syncing() && client.closed().is_none(), "observers": [] })
+                    "manifest_counter": client.manifest_counter, "counters": client.counters, "syncing": client.syncing() && client.closed().is_none(), "observers": [] })
             }
         }
     }
@@ -258,9 +370,12 @@ impl CoeditSession {
     /// The fields when no edit channel exists.
     #[must_use]
     pub fn off_status() -> Value {
-        json!({ "edit_channel": null, "epoch": null, "sequence": 0, "syncing": false, "observers": [] })
+        json!({ "edit_channel": null, "epoch": null, "manifest_counter": null, "counters": null, "sequence": 0, "syncing": false, "observers": [] })
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod storage_tests;

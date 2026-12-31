@@ -1,0 +1,35 @@
+// Networks that video motion capture may load. No weight file ships with the engine: the user
+// supplies the file, and it is accepted only when its SHA-256 is the one pinned here. A pin is added
+// after the file's license and training data were checked.
+(
+    version: 1,
+    networks: [
+        (
+            name: "movenet-singlepose-lightning",
+            kind: Detector,
+            license: "Apache-2.0",
+            sha256: None,
+            trained_on: [],
+            shipped: false,
+            note: "17 body keypoints, 192 by 192 pixels. Not pinned: its file and training data are still to be checked.",
+        ),
+        (
+            name: "movenet-singlepose-thunder",
+            kind: Detector,
+            license: "Apache-2.0",
+            sha256: None,
+            trained_on: [],
+            shipped: false,
+            note: "17 body keypoints, 256 by 256 pixels. Not pinned: its file and training data are still to be checked.",
+        ),
+        (
+            name: "regia-lifter",
+            kind: Lifter,
+            license: "MPL-2.0",
+            sha256: None,
+            trained_on: [(name: "synthetic poses drawn by tools/mocap_lift_train.py", license: "MPL-2.0")],
+            shipped: false,
+            note: "The small lifting network. No trained file exists yet; the geometric lifter is the default.",
+        ),
+    ],
+)

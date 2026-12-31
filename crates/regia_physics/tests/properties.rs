@@ -24,8 +24,8 @@ use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_core::math::{EulerRot, Quat, Vec3};
 use regia_ecs::prelude::Entity;
 use regia_physics::{
-    Collider, ColliderShape, Joint, JointKind, JointNoContacts, PhysicsPlugin, PhysicsPose, PhysicsWorld,
-    RigidBody, RigidBodyHandle, Velocity,
+    BodyHandle, Collider, ColliderShape, Joint, JointKind, JointNoContacts, PhysicsPlugin, PhysicsPose,
+    PhysicsWorld, RigidBody, Velocity,
 };
 use regia_scene::Transform;
 
@@ -172,14 +172,9 @@ fn spawn_scene(app: &mut App, scene: &[BodySpec]) -> Vec<Entity> {
 /// Kinetic + gravitational energy of the dynamic bodies (J), from rapier's own mass
 /// properties.
 fn mechanical_energy(app: &App) -> f32 {
-    let world = app.world().resource::<PhysicsWorld>();
-    let gravity = rapier3d::math::Vector::new(0.0, -9.81, 0.0);
-    world
-        .bodies
-        .iter()
-        .filter(|(_, b)| b.is_dynamic())
-        .map(|(_, b)| b.kinetic_energy() + b.gravitational_potential_energy(1.0 / 60.0, gravity))
-        .sum()
+    app.world()
+        .resource::<PhysicsWorld>()
+        .total_mechanical_energy(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0)
 }
 
 fn all_finite(app: &App, entities: &[Entity]) -> bool {
@@ -200,7 +195,7 @@ fn all_finite(app: &App, entities: &[Entity]) -> bool {
 fn update_until_created(app: &mut App, bodies: usize) {
     for _ in 0..8 {
         app.update();
-        if app.world().resource::<PhysicsWorld>().bodies.len() >= bodies {
+        if app.world().resource::<PhysicsWorld>().body_count() >= bodies {
             return;
         }
     }
@@ -352,18 +347,15 @@ fn property_random_chains_stay_connected() {
                 worst = worst.max(gap_now);
             }
         }
-        let live = app.world().resource::<PhysicsWorld>().impulse_joints.len();
+        let live = app.world().resource::<PhysicsWorld>().joint_count();
         assert_eq!(live, links, "case {case}: every joint exists");
         assert!(
             worst < 0.1,
             "case {case}: a joint opened by {worst} m (links {links}, half {half}, gap {gap}, kick {kick:?})"
         );
-        // Every link has a rapier body (nothing was dropped on the way).
-        let bodies = app.world().resource::<PhysicsWorld>().bodies.len();
+        // Every link has a physics body (nothing was dropped on the way).
+        let bodies = app.world().resource::<PhysicsWorld>().body_count();
         assert_eq!(bodies, links + 1, "case {case}");
-        assert!(
-            app.world().get::<RigidBodyHandle>(anchor).is_some(),
-            "case {case}"
-        );
+        assert!(app.world().get::<BodyHandle>(anchor).is_some(), "case {case}");
     }
 }

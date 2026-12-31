@@ -37,6 +37,14 @@ builds its own extension). Without the plugin it answers `{ "plugin": false, "so
   `steps`.
 - **It is not over-stretched:** `max_stretch` near 1 for stiff cloth; values far above 1 mean too
   few substeps for the load.
+- **Its sag is real:** a sheet pinned at its rest size cannot sag if its links are inextensible, so any sag you see
+  is solver residual. An 11 x 11 sheet of 1 m, 50 g per particle, pinned at its corners, sags 0.089 m at 4 substeps,
+  0.040 m at 8 and 0.021 m at 16. A sheet with slack hangs in its true shape at any of those counts, within 4 %.
+- **More substeps are not always better:** with one iteration per substep, a free-hanging sheet can stop settling.
+  A 4 x 21 strip with bend stiffness and damping 2 comes to rest at 4 to 24 substeps, but keeps swaying at 32 and 64
+  (0.04 to 0.6 J after 20 s or more). Without bend stiffness it never quite rests, and at 64 substeps it holds up to
+  3.8 J more than it started with. The links stay within 1.5 % of their length, so `ClothGuard` does not act. Stay at
+  4 to 16 substeps and give the sheet bend stiffness.
 
 ## Errors the solver API answers
 
@@ -58,20 +66,26 @@ A rejected call changes nothing.
 
 ## Spec 55 methods
 
-The same `install_cloth_methods` call registers seven more methods (`docs/specs/55-cloth-and-soft-body.md` § 5).
+The same `install_cloth_methods` call registers eight more methods (`docs/specs/55-cloth-and-soft-body.md` § 5).
 `target` is `{ name }` of a cloth solver (`ClothSet`) or a soft body (`SoftSet`, see
 [soft bodies](soft-bodies.md)), or `{ entity }` of an entity with a `ClothSim` or `SoftSim` component (the solver
 the framework glue built for it; an entity without one answers `F0003` with reason `cloth_not_found`).
+`physics.cloth_inspect`, `physics.cloth_set_params` and `physics.cloth_reset` also take the entity of a garment
+(`GarmentSim`) or its name `garment:<entity id>`; see [Garments (agents)](garments.md). For stress-guided re-meshed
+tearing (`cloth.tear_get`, `cloth.tear_set`, and the `cloth.tear` event stream), see
+[Cloth tearing (agents)](cloth-tearing.md). The other methods do not, and
+answer `cloth_not_found` for one.
 
 | Method | Class | Params | Result |
 |---|---|---|---|
-| `physics.cloth_inspect` | read | `target?`, `particles?: { from, count <= 256 }` | `{ plugin, parallel, solvers: [{ name, kind, ...cloth_stats fields, state, blend, lod, dropped_self_pairs, self_contacts, self_crossings, max_layer, layered, layer_gap, torn, wind, max_pose_error, teleports, tethers, model?, volume?, rest_volume?, pressure?, inverted_tets?, particles?, instance? }], failed: [{ entity, asset, error }] }` |
+| `physics.cloth_inspect` | read | `target?`, `particles?: { from, count <= 256 }`, `check_intersections?` | `{ plugin, parallel, scene_wind: null | { mode, velocity, cloth }, solvers: [{ name, kind, ...cloth_stats fields, state, blend, lod, dropped_self_pairs, self_contacts, self_crossings, max_layer, layered, layer_gap, torn, wind, max_pose_error, teleports, tethers, solver, requested_solver, iterations, iteration_budget: { min, max, active }, fallback_level, fallback_reason, residual, intersections, gpu_ms, replay_digest, dat_enabled, dat_truncations, broad_phase_refreshes, nan_faults, model?, volume?, rest_volume?, pressure?, inverted_tets?, particles?, instance? }], failed: [{ entity, asset, error, message? }], learned_budget: { max_gpu_ms, used_gpu_ms, max_learned_characters, active_learned_characters } }` |
 | `physics.cloth_set_params` | play | `target`, `patch` | `{ applied: [key], params }` |
 | `physics.cloth_pin` | play | `target`, `particles: [u32]` (at most 1,024) | `{ pinned }` |
 | `physics.cloth_unpin` | play | `target`, `particles`, `inv_mass?` | `{ unpinned, pinned }` |
 | `physics.cloth_wind` | play | `target?`, `velocity: [x, y, z]`, `gust?`, `clear?` | `{ wind }` |
 | `physics.cloth_step` | play | `target?`, `count: 1..=600` | `{ steps_run, digest }` |
 | `physics.cloth_reset` | play | `target` | `{ state }` |
+| `physics.cloth_set_budget` | play | `max_gpu_ms?`, `max_learned_characters?` | `{ max_gpu_ms, max_learned_characters, active_learned_characters, used_gpu_ms }` |
 
 - `physics.cloth_inspect` without a plugin answers `{ plugin: false, solvers: [] }`, like `physics.cloth_stats`.
   `kind` is `cloth` or `soft`. `state` is `inactive`, `settling`, `running`, `fading` or `paused`. `blend` is the
@@ -80,6 +94,18 @@ the framework glue built for it; an entity without one answers `F0003` with reas
   target (0 without a pose). `torn` counts links cut by tearing. Soft bodies add `model` (`pressure`, `tetra`,
   `shape_match`), `volume`, `rest_volume`, `pressure` and `inverted_tets`. `particles` lists `{ index, position,
   velocity, inv_mass }`.
+- `solver` is what runs now: `learned_gpu`, `xpbd` or `skinned`; `requested_solver` is what was asked for, which can
+  also be `auto`. Cloth and soft bodies always say `xpbd` twice. `fallback_level` is 0, 1 or 2 in that order, and
+  `fallback_reason` says why it is not lower ([reasons](garments.md#why-a-garment-runs-on-another-solver)), or `null`.
+- `iterations` is the count per substep, and `iteration_budget` the range the frame budget may choose from. `residual`
+  and `gpu_ms` belong to the learned solver and are `null` without it; `gpu_ms` is also `null` where the device has no
+  timestamps and the engine works with an estimate.
+- `check_intersections: true` fills `intersections` with the number of pairs of triangles that pass through each other,
+  without pairs that share a vertex. It tests every triangle, so leave it out of calls you repeat each frame.
+- `replay_digest` is a digest of positions, velocities and step count. For cloth it equals `digest`. On the learned
+  solver it repeats on the same device and driver only.
+- `dat_enabled` says whether the learned solver shortens steps that would pass through a triangle. `dat_truncations`
+  and `broad_phase_refreshes` are 0 until that solver has its contact stage. `nan_faults` counts the steps a guard undid.
 - `physics.cloth_set_params` `patch` keys: `damping`, `substeps`, `iterations`, `collision_thickness`,
   `gravity_scale`, `pull_compliance`, `pull_scale`, `inertia_scale`, `strain_cap` (`{ max, min? }` or `null`),
   `tether` (scale or `null`), `self_collision` (`{ mode: "off" | "spheres" | "vertex_triangle", radius }`),
@@ -96,6 +122,12 @@ the framework glue built for it; an entity without one answers `F0003` with reas
   has none), including when this patch did not set it. `substeps`, `iterations`, `exclude_rings`, and
   `tear.max_per_step` must fit in an unsigned 32-bit integer (at most 4,294,967,295), in addition to their
   solver-specific limits. Larger integers return `F0002` with reason `cloth_bad_param` before any setting changes.
+- On a garment the `patch` keys are `solver` (`auto`, `learned_gpu`, `xpbd`, `skinned`), `learned_iterations` (1 to 30),
+  `dat` (true or false), `learned_max_distance` (meters, above 0) and `fabric` ([Fabrics](garments.md#fabrics)), and no
+  others. `null` gives a setting back to the garment file. A cloth or soft body refuses these keys with `cloth_bad_param`.
+- `physics.cloth_set_budget` limits the learned solver for all garments together: GPU milliseconds per fixed step
+  (0 turns the learned solver off) and the number of characters (0 to 256). The nearest characters are served first;
+  the others move to XPBD. Without parameters it only answers. The counts are those of the last fixed step.
 - `physics.cloth_unpin` gives the particles `inv_mass` (positive), or the mean inverse mass of the solver's free
   particles when absent (1 when there are none).
 - `physics.cloth_wind` with a `target` sets that solver's own wind (and `gust`: `{ amplitude 0..1, period_steps >= 1,
@@ -119,6 +151,8 @@ Errors of these methods carry `data.reason`:
 | `F0002` | `cloth_bad_param` | A missing or malformed param, an unknown patch key, a value out of range. |
 | `F0002` | `cloth_particle_out_of_range` | A particle index past the solver's particles. |
 | `F0002` | `cloth_step_count_too_large` | `count` over 600. |
+| `F0002` | `cloth_gpu_unavailable` | `solver: "learned_gpu"` on a garment where the graphics device cannot run the learned solver; the message says what it lacks. |
+| `F0002` | `clothnet_invalid`, `clothnet_unsupported_version`, `clothnet_hash_mismatch` | `solver: "learned_gpu"` on a garment whose trained model was refused. |
 | `F0002` | `cloth_non_finite`, `cloth_bad_blend`, ... | The solver refused a value; the reason is its `ClothError` code. |
 
 ### Spec 55 checks
@@ -325,10 +359,11 @@ Cloth and soft-body solvers in depth: cloth_stats fields plus state, blend, LOD,
 |---|---|---|---|
 | `target` | object | no | { name } of a cloth solver or soft body; absent = every one |
 | `particles` | object | no | { from, count <= 256 }: include these particles' position, velocity and inv_mass |
+| `check_intersections` | boolean | no | count the pairs of triangles that pass through each other (`intersections`); default false |
 
 Omitted `particles` omits the slice. Within a supplied slice, `from` defaults to 0 and `count` to 256; count must not exceed 256.
 
-Result: `{ plugin, parallel, solvers: [{ name, kind, ...cloth_stats fields, state, blend, lod, dropped_self_pairs, self_contacts, self_crossings, max_layer, layered, layer_gap, torn, wind, max_pose_error, teleports, tethers, model?, volume?, rest_volume?, pressure?, inverted_tets?, particles?, instance? }], failed: [{ entity, asset, error }] }`.
+Result: `{ plugin, parallel, solvers: [{ name, kind, ...cloth_stats fields, state, blend, lod, dropped_self_pairs, self_contacts, self_crossings, max_layer, layered, layer_gap, torn, wind, max_pose_error, teleports, tethers, solver, requested_solver, iterations, iteration_budget, fallback_level, fallback_reason, residual, intersections, gpu_ms, replay_digest, dat_enabled, dat_truncations, broad_phase_refreshes, nan_faults, model?, volume?, rest_volume?, pressure?, inverted_tets?, particles?, instance? }], failed: [{ entity, asset, error, message? }], learned_budget: { max_gpu_ms, used_gpu_ms, max_learned_characters, active_learned_characters } }`.
 
 Errors besides the universal codes: `F0003`. `data.reason`: `cloth_bad_param`, `cloth_not_found`, `cloth_particle_out_of_range`.
 
@@ -474,6 +509,29 @@ The host returned this error. `code` is the JSON-RPC code and `data` is the prot
 
 <!-- capture:physics.cloth_reset -->
 
+### `physics.cloth_set_budget`
+
+Set how much GPU time per fixed step and how many characters the learned cloth solver may take; garments over the budget move to XPBD, the farthest first.
+
+*Play, mutating.*
+
+| Param | Type | Required | Default and limit |
+|---|---|---|---|
+| `max_gpu_ms` | number | no | milliseconds of GPU time per fixed step for every learned garment together, at least 0; 0 turns the learned solver off |
+| `max_learned_characters` | integer | no | characters whose garments may use the learned solver, 0 to 256; the nearest come first |
+
+An omitted or `null` value stays as it is. Both values are checked before either is set. A new app starts with 2.0 ms and 8 characters, or 2.5 ms and 1 character on phones and tablets.
+
+Result: `{ max_gpu_ms, max_learned_characters, active_learned_characters, used_gpu_ms }`.
+
+Errors besides the universal codes: `F0003`. `data.reason`: `cloth_bad_param`, `cloth_plugin_missing` (an app without `ClothGluePlugin`).
+
+```json
+physics.cloth_set_budget {"max_gpu_ms": 2.0, "max_learned_characters": 4}
+```
+
+<!-- capture:physics.cloth_set_budget -->
+
 ### `physics.cloth_set_layers`
 
 Put cloth particles on garment layers (inner layers push outer layers, never the reverse) or change the gap kept between layers.
@@ -530,9 +588,11 @@ Omitted patch keys keep their current values; a preset applies first. Numeric va
 
 Since ADR-9070 the patch also takes `gravity_override` (`[x, y, z]` or null), `stretch_compliance` and `bend_compliance` (nonnegative), `lod_distances` (ascending positive `[d1, d2, d_off]`, instances only) and `plasticity` (`{ yield, creep, max }` or null, shape-matching soft bodies only); `shear_compliance` and `friction` are refused.
 
+A garment (`{ entity }` or `garment:<entity id>`) takes `solver`, `learned_iterations`, `dat` and `learned_max_distance` instead; `null` gives one back to the garment file. For it `params` holds those four.
+
 Result: `{ applied: [key], params }`.
 
-Errors besides the universal codes: `F0003`. `data.reason`: `cloth_bad_param`, `cloth_not_found`, `cloth_plugin_missing`, `unknown_cloth_preset`. Additional solver reasons: `cloth_non_finite`, `cloth_negative`, `cloth_invalid_config`, `cloth_bad_blend`.
+Errors besides the universal codes: `F0003`. `data.reason`: `cloth_bad_param`, `cloth_not_found`, `cloth_plugin_missing`, `unknown_cloth_preset`; on a garment `cloth_gpu_unavailable`, `clothnet_invalid`, `clothnet_unsupported_version`, `clothnet_hash_mismatch`. Additional solver reasons: `cloth_non_finite`, `cloth_negative`, `cloth_invalid_config`, `cloth_bad_blend`.
 
 ```json
 physics.cloth_set_params {"target": {"name": "banner"}, "patch": {"damping": 0.1}}
@@ -770,6 +830,71 @@ sheets (3 to 6 m at 4 substeps). ADR-3273 has the measured matrix.
 - **A fault was caught:** `play.wait_until` on `faults > 0` in a stress scene, then check `last_fault.code` and that
   `max_strain` is back under `guard.max_strain`.
 
+## Garment preview
+
+`physics.cloth_preview` (class `read`, ADR-16745) simulates one `.garment.ron` (`docs/formats/garment.md`) on meshes,
+a skeleton and body poses given in the call, and answers with vertex positions. It touches no scene, needs no
+`ClothPlugin` and keeps nothing between calls. `install_cloth_methods` registers it with the others.
+
+| Method | Class | Params | Result |
+|---|---|---|---|
+| `physics.cloth_preview` | read | `garment`, `meshes: [{ positions, triangles, uvs?, joints?, weights? }]`, `steps: 1..=600`, `skeleton?: [{ name, inverse_bind }]`, `proxies?: [{ name, joint, shape, offset, friction }]`, `poses?: [{ root?: { translation?, rotation? }, joints? }]`, `dt?`, `every?`, `wind?`, `fabric?`, `sew?: bool`, `freeze?: [layer]`, `remesh_tear?` | `{ particles, triangles, visible_triangles, uvs, steps_run, digest, torn, remesh_splits, fallback_cuts, topology_version, faults, layers: [{ name, particles }], layer_mass_kg, frozen, sew, frames: [{ step, positions }] }` |
+
+- `garment` is the file's text. `meshes` has one sim mesh per layer, in file order; the engine does not open the glTF
+  files the garment names. `uvs` is the UV set the layer names, and `joints` index `skeleton`.
+- Matrices are 16 numbers, column by column, as in glTF. `inverse_bind` takes model space to joint space; the matrices
+  in `poses[].joints` take joint space to world space.
+- `poses` has one entry per step and the last one holds. The cloth starts at rest in the first pose. Without `poses`
+  the body stays in its bind pose at the origin. `rotation` is a quaternion `[x, y, z, w]`.
+- `shape` is `{ "Sphere": { "radius" } }` or `{ "Capsule": { "half_height", "radius", "axis": "X" | "Y" | "Z" } }`.
+- `dt` is the length of a fixed step (default 1/60 s). `every: n` returns a frame every `n` steps and at the last;
+  without it only the last step is returned.
+- `positions` has one entry per particle. Welded vertices are one particle, so read a layer's vertex `v` at
+  `layers[].particles[v]`; `triangles` index particles as well.
+- `torn` counts the edges cut, `faults` the steps the runaway guard undid. Passing `remesh_tear` enables
+  stress-guided re-meshed tearing during the bake and populates `visible_triangles`, interpolated `uvs`,
+  `remesh_splits`, `fallback_cuts` and `topology_version` (see [Cloth tearing](cloth-tearing.md)).
+- `fabric` makes the garment of a fabric in real units instead of the values of its file, and `layer_mass_kg` tells what
+  each layer weighs then. `sew` and `freeze` are in [Sew and freeze](garments.md#sew-and-freeze).
+
+Errors are `F0002` with a `data.reason`:
+
+| Reason | Meaning |
+|---|---|
+| `cloth_bad_param` | A field is missing, unknown or of the wrong type, `steps` or `every` is 0, a matrix is not affine, a root rotation is zero, or a `remesh_tear` bound is out of range. |
+| `cloth_fabric_unknown` | No fabric has that name; the message lists the names. |
+| `cloth_negative` | A `remesh_tear.min_edge_length` value is negative. |
+| `cloth_sew_no_seams` | `sew` is true and the garment has no stitch that can close. |
+| `cloth_non_finite` | A matrix, a root translation or the wind is too large for `f32`. |
+| `cloth_pose_size_mismatch` | A pose does not have one matrix per joint. |
+| `cloth_preview_too_large` | `steps` over 600, more than 32,000,000 for particles x steps x substeps x iterations, or more than 65,536 positions to return. |
+| `garment_asset_invalid` | The file, a mesh, the skeleton, a body collider or `dt` is not usable; the message names it. |
+| `garment_unsupported_version` | The file is newer than this build reads. |
+| `garment_bad_layer`, `garment_bad_stitch`, `garment_bad_pattern` | A layer, a stitch or weld, or a pattern rest shape is not usable. |
+| `garment_bind_no_skeleton` | The garment has `joint_pins` or `stand_ins`, and the call has no `skeleton`. |
+
+A tool that runs in its own process, such as an exporter, does not need the agent: it links `regia_physics` and uses
+`regia_physics::cloth::preview::ClothPreview`, which is the code behind this method and takes a pose and fills a
+position buffer per step ([Cloth and ropes](../user-guide/cloth.md#garment-files)). The calls are `new`, `set_pose` or
+`reset`, `step(dt)`, and `positions`, `normals` or `layer_particles` to read back:
+
+- No `World`, no renderer and no window. The type builds for every platform the engine does.
+- `step(dt)` runs whole fixed steps and keeps the rest of `dt`. With `dt` equal to the garment's fixed step, one call is
+  one step, and the positions are the bits a garment in a game has at that step.
+- `enable_learned` gives it a trained model and a device: the CPU reference, or a `wgpu` device of the tool. With
+  `LearnedReadback::Wait` every `step` returns with its own positions, so frame N is always frame N; `Latest` does not
+  wait and may show the step before. The GPU results repeat on the same device and driver, not across devices.
+- `replay_digest()` tells two runs apart without storing their frames.
+
+### Preview checks
+
+- **It repeats:** the same call twice gives the same `digest`.
+- **A pin holds:** with `poses` left out, a vertex with `pin` 1.0 has the position the mesh gave it.
+- **An edge tears:** set `tear` on the layer, move the root away over a few `poses`, and check `torn` is above 0.
+- **It is stable:** `faults` is 0 over 600 steps.
+- **It reads back every frame:** `steps: 120, every: 1` returns 120 `frames`; the last one equals the only frame of the
+  same call without `every`.
+
 ## Scene wind on cloth
 
 The weather's scene wind (`regia_scene::weather::SceneWind`, see [Weather](weather.md)) reaches every cloth placed
@@ -797,7 +922,8 @@ cloth received after its `wind_scale`.
 
 ## Editor: cloth inspector and paint mode
 
-The editor's **Cloth** panel (spec 55 § 6, `regia_editor::cloth_panel`) edits one `.cloth.ron` or `.soft.ron` of the
+The editor's **Cloth** panel (spec 55 § 6, `regia_editor::cloth_panel`) edits one `.cloth.ron`, `.soft.ron` or
+`.garment.ron` ([garments in the panel](garments.md#the-cloth-panel)) of the
 project through its own types and writes it atomically; every change is one step on the editor's undo stack (a slider
 scrub on one field is one step, a paint stroke is one step). An unedited file is never rewritten, and a file edited
 back to how it was opened is written with its original bytes (comments and layout included). Other saves write the
@@ -832,22 +958,24 @@ the file's `sim_mesh` / `surface` at another glTF. Unsaved edits in this panel a
 
 | Method | Class | Params | Result |
 |---|---|---|---|
-| `editor.cloth_panel_state` | read | `entity?` | `{ open, path, dirty, source: { kind, name, preset?, params, tether?, self_collision?, wind_model?, maps }, sim_mesh, sim_error, instance, paint, simulate, preview, gizmos, selected, gizmo_shapes: { proxy, snapshot, reach, standoff }, undo_depth, redo_depth, paint_job, error }` |
-| `editor.cloth_panel_edit` | assets | `path?`, `entity?`, `params?: { name: number }`, `preset?`, `tether?`, `self_collision?: { mode, radius }`, `wind_model?: { mode, drag, lift, gain }`, `blend?`, `lod_distances?`, `gizmos?`, `selected?`, `paint?: { on, map, value, radius, falloff, strength, spacing, ramp }`, `simulate?`, `preview_steps?: 1..=600`, `undo?`, `redo?`, `save?` | the state plus `written` |
+| `editor.cloth_panel_state` | read | `entity?` | `{ open, path, dirty, source: { kind, name, preset?, params, tether?, self_collision?, wind_model?, maps, fabric? }, sim_mesh, sim_error, instance, paint, simulate, preview, gizmos, selected, gizmo_shapes: { proxy, snapshot, reach, standoff }, undo_depth, redo_depth, paint_job, error }` |
+| `editor.cloth_panel_edit` | assets | `path?`, `entity?`, `params?: { name: number }`, `preset?`, `tether?`, `self_collision?: { mode, radius }`, `wind_model?: { mode, drag, lift, gain }`, `blend?`, `lod_distances?`, `gizmos?`, `selected?`, `fabric?` (garment), `paint?: { on, map, value, radius, falloff, strength, spacing, ramp }`, `simulate?`, `preview_steps?: 1..=600`, `undo?`, `redo?`, `save?` | the state plus `written` |
 | `editor.cloth_paint_stroke` | assets | `points: [[x, y, z]]` (model space, rest pose) or `pixels: [[x, y]]` (pane-local), `pressures?`, `view?`, `width?`, `height?`, `path?`, `entity?`, `map?`, `value?`, `radius?`, `falloff?`, `strength?`, `spacing?`, `values?` | `{ dabs, changed, instances, map, undo_depth, values? }` |
 
 `editor.cloth_panel_edit` applies the file changes all or nothing (one bad name refuses the call), then the instance
 fields, the brush, gizmos, selection, the preview, undo / redo and the save, in that order.
 
 Errors carry `data.reason` (`F0002`, or `F0003` for the `_not_found` ones): `cloth_panel_no_project`,
-`cloth_panel_bad_path` (not a relative `.cloth.ron` / `.soft.ron` inside the project), `cloth_panel_io_failed`,
+`cloth_panel_bad_path` (not a relative `.cloth.ron` / `.soft.ron` / `.garment.ron` inside the project), `cloth_panel_io_failed`,
 `cloth_panel_parse_failed`, `cloth_panel_serialize_failed`, `cloth_panel_no_doc` (nothing open), `cloth_panel_bad_value`
 (out of range, not finite, a whole number expected, a stroke with no points or past 4,096 points or 16,384 dabs, more
 than 1,024 selected vertices, a vertex past the mesh, `preview_steps` outside 1..=600), `cloth_panel_unknown_param` (a
 name the file kind does not have, a cloth setting on a soft body), `cloth_panel_unknown_preset`,
 `cloth_panel_no_sim_mesh` (paint or preview on a soft body, or no `ClothSim` and the glTF did not cook),
 `cloth_panel_no_target` (no instance picked, an `entity` that does not exist, blend on a soft body), and the paint
-edit's own reasons from `physics.cloth_edit_map` (`cloth_bad_param`, `cloth_particle_out_of_range`).
+edit's own reasons from `physics.cloth_edit_map` (`cloth_bad_param`, `cloth_particle_out_of_range`). A garment adds
+`cloth_panel_unknown_layer` (no layer with that name), `cloth_panel_bad_model` (the trained model cannot be read),
+`cloth_fabric_unknown` (no fabric with that name) and the `garment_*` and `clothnet_*` codes.
 
 ### Panel checks
 
@@ -859,6 +987,51 @@ edit's own reasons from `physics.cloth_edit_map` (`cloth_bad_param`, `cloth_part
 - **Undo restores the file:** edit, save, `{ undo: true }` per step, `{ save: true }`: the file has its original bytes.
 - **Gizmos:** `{ gizmos: true, selected: [i, j, k] }`: `gizmo_shapes.reach` and `gizmo_shapes.standoff` are 3; with
   `gizmos: false` (the default) every count is 0.
+
+## Train and measure the learned cloth model
+
+`regia cloth train` trains the model of the learned cloth solver on the desktop. It generates its bodies, garments
+and motions, so it needs no input files. It does not run in a game and has no agent-protocol method.
+
+```sh
+regia cloth train --out runs/cloth --json                    # the whole run: 500,000 steps
+regia cloth train --out runs/cloth --stop-after 2000 --json  # stop early with a checkpoint
+regia cloth train --out runs/cloth --resume --json           # go on, with the settings of the checkpoint
+regia cloth evaluate runs/cloth/regia_cloth_v1.clothnet.bin --json
+```
+
+Other options: `--manifest FILE`, `--seed`, `--steps`, `--batch`, `--checkpoint-every`, `--log-every`, `--threads`.
+
+With `--json` every line is one object with an `event`:
+
+| `event` | Fields |
+|---|---|
+| `start` | `step`, `config` |
+| `progress` | `step`, `steps`, `mean_loss` (joules, over the steps since the last line), `gradient_norm`, `learning_rate`, `rejected`, `steps_per_second` |
+| `evaluation` | `accepted`, `report` (`motion`, `potential`, `zero_update_potential`, `inertial_potential`, `reduction`, `reduction_from_inertial`, `worst_intersections`, `intersecting_frames`, `nan_trips`, `explosion_trips`) |
+| `done` | `finished`; after the last step also `accepted`, `model`, `model_blake3`, `manifest_blake3`, `config`, `evaluation` |
+
+`--out` holds `dataset-manifest.ron`, `checkpoint.bin`, the model and `regia_cloth_v1.training.json`. A model is accepted
+when its mean potential is at least 90 % below the run with zero updates, no triangles cross and no guard trips, over 600
+frames of a garment that is not in the training data. A model that misses this is written as
+`regia_cloth_v1.clothnet.bin.rejected` and the command fails with `cloth_train_not_accepted`.
+
+A manifest lists each body, garment and motion with a license tag. To train on fewer of them, copy
+`dataset-manifest.ron`, delete entries and pass the file as `--manifest`.
+
+| Error code | Cause |
+|---|---|
+| `cloth_train_unowned_data` | An asset has no license tag, or one other than `Regia-owned` and `CC0-1.0`. |
+| `cloth_train_forbidden_data` | The manifest names a data set or checkpoint that spec 55 § 11.10 forbids, in any field or comment. |
+| `cloth_train_unknown_asset` | The generator has no body, garment or motion of that name. |
+| `cloth_train_manifest_invalid` | The file is not a manifest, or lacks a body, a garment or a motion. |
+| `cloth_train_config_invalid` | A setting is out of range, or the model was asked for before the last step. |
+| `cloth_train_checkpoint_invalid` | The checkpoint is damaged, or belongs to another manifest or version. |
+| `cloth_train_diverged` | Too many steps in a row were rejected. |
+| `cloth_train_cloth_invalid` | The solver refused a generated garment. |
+| `cloth_train_model_invalid` | The model file refused the trained values, for example because one is not finite. |
+| `cloth_train_io` | A file could not be read or written. |
+| `cloth_train_not_accepted` | The trained model missed the acceptance bounds over 600 frames. |
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls
@@ -886,4 +1059,6 @@ editor.cloth_paint_stroke {
 editor.cloth_panel_edit {"entity": 4294967301}
 editor.cloth_panel_state {"entity": 4294967301}
 physics.cloth_health {"target": {"name": "banner"}}
+physics.cloth_set_budget {"max_gpu_ms": 2.0, "max_learned_characters": 4}
+physics.cloth_preview {"garment": "(format_version: 1, name: \"patch\", solver: Xpbd, layers: [(name: \"cloth\", sim_mesh: (source: \"patch.glb\", node: \"Patch\"), pattern_rest: RestMesh3d, rest_dihedrals: Flat, layer_index: 0, maps: { \"pin\": Sparse(default: 0.0, entries: [(0, 1.0), (1, 1.0)]) })])", "meshes": [{"positions": [[0, 0, 0], [0.2, 0, 0], [0, 0, 0.2]], "triangles": [[0, 2, 1]]}], "steps": 60}
 ```

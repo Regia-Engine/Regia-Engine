@@ -75,12 +75,23 @@ pub fn meshlets_for_cooked_mesh(
     path: &str,
     payload: &[u8],
 ) -> Result<regia_render::MeshletMesh, MeshletCookError> {
+    let cpu = meshlet_source(path, payload)?;
+    build_clusters(path, &cpu)
+}
+
+fn meshlet_source(path: &str, payload: &[u8]) -> Result<regia_asset::CpuMesh, MeshletCookError> {
     let bad = |reason: String| MeshletCookError::Mesh {
         path: path.to_string(),
         reason,
     };
     let mesh = CookedMesh::from_postcard(payload).map_err(|e| bad(e.to_string()))?;
-    let cpu = regia_render::visbuffer::cooked_mesh_lod0(&mesh).map_err(bad)?;
+    regia_render::visbuffer::cooked_mesh_lod0(&mesh).map_err(bad)
+}
+
+fn build_clusters(
+    path: &str,
+    cpu: &regia_asset::CpuMesh,
+) -> Result<regia_render::MeshletMesh, MeshletCookError> {
     let attributes = (cpu.normals.len() == cpu.positions.len() && cpu.uvs.len() == cpu.positions.len())
         .then_some(MeshletAttributes {
             normals: &cpu.normals,
@@ -107,6 +118,16 @@ fn cache_key(payload: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// A paired output satisfies native-only requests. A native key cannot vouch for a pack
+/// left beside the meshlets by a previous cook of different mesh bytes.
+fn paired_cache_key(native: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&regia_render::visbuffer::WEBVG_PACK_MAGIC);
+    hasher.update(&regia_render::visbuffer::WEBVG_PACK_FORMAT_VERSION.to_le_bytes());
+    hasher.update(native);
+    *hasher.finalize().as_bytes()
+}
+
 /// Writes a meshlet sub-asset for every cooked mesh primitive in `sub_assets` (path, id,
 /// type path, payload) into `cache_dir`. A primitive whose cached clusters were built from the
 /// same mesh bytes by the same cooker is not rebuilt (a `<cooked file>.key` beside it holds the
@@ -122,6 +143,28 @@ pub fn cook_meshlet_sub_assets<'a>(
     parent: AssetId,
     sub_assets: impl Iterator<Item = (&'a str, AssetId, &'a str, &'a [u8])>,
 ) -> Result<MeshletCookOutput, MeshletCookError> {
+    cook_meshlet_sub_assets_with_options(cache_dir, rel_path, importer_version, parent, sub_assets, false)
+}
+
+/// Like [`cook_meshlet_sub_assets`], and when `emit_webvg_pack` is `true`, also writes
+/// `<id>.vgpack` beside each cooked `.fmlt` sub-asset (`docs/specs/147-web-virtual-geometry.md`
+/// § 3).
+///
+/// An opt-in cook reuses the cache only when the key covers both outputs and both files
+/// exist. A native-only cook can reuse either key. Changing the mesh in native-only mode
+/// leaves earlier packs on disk, but the next opt-in cook rebuilds them.
+///
+/// # Errors
+///
+/// A mesh fails to decode or cluster, `.vgpack` encoding fails, or an atomic file write fails.
+pub fn cook_meshlet_sub_assets_with_options<'a>(
+    cache_dir: &Path,
+    rel_path: &str,
+    importer_version: u32,
+    parent: AssetId,
+    sub_assets: impl Iterator<Item = (&'a str, AssetId, &'a str, &'a [u8])>,
+    emit_webvg_pack: bool,
+) -> Result<MeshletCookOutput, MeshletCookError> {
     let mut out = MeshletCookOutput::default();
     for (sub_path, mesh_id, type_path, payload) in sub_assets {
         if type_path != MESH_TYPE_PATH {
@@ -132,12 +175,22 @@ pub fn cook_meshlet_sub_assets<'a>(
         };
         let id = AssetId::sub_asset(parent, &path);
         let file = cache_dir.join(cooked_file_name(id));
+        let vgpack_file = cache_dir.join(format!("{id}.{}", regia_render::visbuffer::WEBVG_PACK_EXTENSION));
         let key_file = cache_dir.join(format!("{}.key", cooked_file_name(id)));
         let key = cache_key(payload);
-        let current = file.is_file() && std::fs::read(&key_file).is_ok_and(|k| k == key);
+        let paired_key = paired_cache_key(&key);
+        let current = regia_asset::cook_set::is_file(&file)
+            && regia_asset::cook_set::read(&key_file).is_ok_and(|cached| {
+                if emit_webvg_pack {
+                    cached == paired_key && regia_asset::cook_set::is_file(&vgpack_file)
+                } else {
+                    cached == key || cached == paired_key
+                }
+            });
         if !current {
             let _span = tracing::info_span!("cook_meshlets", path = %path).entered();
-            let mesh = meshlets_for_cooked_mesh(&path, payload)?;
+            let cpu = meshlet_source(&path, payload)?;
+            let mesh = build_clusters(&path, &cpu)?;
             let bytes = mesh.to_bytes();
             let header = CookedHeader {
                 format_version: COOKED_FORMAT_VERSION,
@@ -149,8 +202,29 @@ pub fn cook_meshlet_sub_assets<'a>(
             };
             let cooked =
                 encode_cooked_file(&header, &bytes).map_err(|e| MeshletCookError::Cooked(e.to_string()))?;
+            // Invalidate the old key before replacing either file. A failed second write
+            // must force a rebuild even if the next request restores the previous input.
+            match regia_asset::cook_set::remove(&key_file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             crate::cook_ledger::write_atomic(&file, &cooked)?;
-            crate::cook_ledger::write_atomic(&key_file, &key)?;
+            if emit_webvg_pack {
+                let attrs = regia_render::visbuffer::WebvgPackAttributes {
+                    normals: (cpu.normals.len() == cpu.positions.len()).then_some(cpu.normals.as_slice()),
+                    uvs: (cpu.uvs.len() == cpu.positions.len()).then_some(cpu.uvs.as_slice()),
+                    cavity: None,
+                };
+                let vgpack_bytes = regia_render::visbuffer::encode_webvg_pack(&mesh, &cpu.positions, attrs)
+                    .map_err(|e| MeshletCookError::Build {
+                    path: path.clone(),
+                    reason: e.to_string(),
+                })?;
+                crate::cook_ledger::write_atomic(&vgpack_file, &vgpack_bytes)?;
+            }
+            let written_key = if emit_webvg_pack { &paired_key } else { &key };
+            crate::cook_ledger::write_atomic(&key_file, written_key)?;
             out.built += 1;
         }
         out.manifest.push(ManifestEntry {
@@ -172,8 +246,11 @@ mod tests {
     use super::*;
 
     fn cooked_sphere() -> Vec<u8> {
+        cooked_sphere_grid(12, 24)
+    }
+
+    fn cooked_sphere_grid(rings: u32, segments: u32) -> Vec<u8> {
         // A UV sphere through the mesh cook, as a glTF primitive would be.
-        let (rings, segments) = (12u32, 24u32);
         let mut positions = Vec::new();
         let mut normals = Vec::new();
         let mut uvs = Vec::new();
@@ -257,5 +334,109 @@ mod tests {
             Err(regia_render::visbuffer::MeshletFormatError::WrongType)
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cook_meshlet_sub_assets_emits_vgpack_only_when_enabled() {
+        let dir = regia_test_utils::unique_temp_dir("regia-meshlet-cook-vgpack");
+        let payload = cooked_sphere();
+        let parent = AssetId::new_random();
+        let mesh_id = AssetId::sub_asset(parent, "mesh/Rock/primitive_0");
+        let subs = [(
+            "mesh/Rock/primitive_0",
+            mesh_id,
+            MESH_TYPE_PATH,
+            payload.as_slice(),
+        )];
+        let default_out =
+            cook_meshlet_sub_assets(&dir, "assets/rock.gltf", 1, parent, subs.iter().copied()).expect("cook");
+        let id = default_out.manifest[0].id;
+        let vgpack_path = dir.join(format!("{id}.vgpack"));
+        assert!(!vgpack_path.exists(), "default cook must not emit .vgpack");
+
+        let opt_in = cook_meshlet_sub_assets_with_options(
+            &dir,
+            "assets/rock.gltf",
+            1,
+            parent,
+            subs.iter().copied(),
+            true,
+        )
+        .expect("cook with vgpack");
+        assert_eq!(opt_in.built, 1);
+        assert!(
+            vgpack_path.is_file(),
+            "opt-in cook must emit <id>.vgpack beside .fmlt"
+        );
+        let bytes = std::fs::read(&vgpack_path).expect("read vgpack");
+        let decoded = regia_render::visbuffer::decode_webvg_pack(&bytes).expect("decode vgpack");
+        assert!(decoded.header.page_count >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_native_recook_cannot_mark_an_older_web_pack_current() {
+        let dir = regia_test_utils::TempDir::new("meshlet-webvg-recook");
+        let parent = AssetId::new_random();
+        let path = "mesh/Rock/primitive_0";
+        let mesh_id = AssetId::sub_asset(parent, path);
+        let cook = |payload: &[u8], web| {
+            cook_meshlet_sub_assets_with_options(
+                &dir,
+                "assets/rock.gltf",
+                1,
+                parent,
+                std::iter::once((path, mesh_id, MESH_TYPE_PATH, payload)),
+                web,
+            )
+            .expect("cook")
+        };
+        let first = cooked_sphere();
+        let second = cooked_sphere_grid(8, 16);
+        let id = cook(&first, true).manifest[0].id;
+        let pack = dir.join(format!("{id}.vgpack"));
+        let read = || {
+            let bytes = std::fs::read(&pack).expect("read pack");
+            regia_render::visbuffer::decode_webvg_pack(&bytes).expect("decode pack")
+        };
+        let old = read();
+        assert_eq!(cook(&first, true).built, 0);
+        assert_eq!(cook(&first, false).built, 0);
+        assert_eq!(cook(&second, false).built, 1);
+        let native = std::fs::read(dir.join(cooked_file_name(id))).expect("read native meshlets");
+        let mesh = regia_render::MeshletMesh::from_cooked_file(&native).expect("load native meshlets");
+        assert_ne!(old.header.source_vertex_count, mesh.source_vertex_count);
+        assert_eq!(cook(&second, true).built, 1);
+        let new = read();
+        assert_eq!(new.header.source_vertex_count, mesh.source_vertex_count);
+        assert_eq!(new.header.source_index_count, mesh.source_index_count);
+        assert_eq!(cook(&second, true).built, 0);
+    }
+
+    #[test]
+    fn a_failed_web_pack_write_cannot_validate_the_wrong_native_mesh() {
+        let dir = regia_test_utils::TempDir::new("meshlet-webvg-failed-write");
+        let parent = AssetId::new_random();
+        let path = "mesh/Rock/primitive_0";
+        let mesh_id = AssetId::sub_asset(parent, path);
+        let cook = |payload: &[u8], web| {
+            cook_meshlet_sub_assets_with_options(
+                &dir,
+                "assets/rock.gltf",
+                1,
+                parent,
+                std::iter::once((path, mesh_id, MESH_TYPE_PATH, payload)),
+                web,
+            )
+        };
+        let first = cooked_sphere();
+        let id = cook(&first, false).expect("native cook").manifest[0].id;
+        let file = dir.join(cooked_file_name(id));
+        let expected = std::fs::read(&file).expect("native meshlets");
+        std::fs::create_dir(dir.join(format!("{id}.vgpack"))).expect("block pack rename");
+        let failed = cook(&cooked_sphere_grid(8, 16), true);
+        assert!(matches!(failed, Err(MeshletCookError::Io(_))));
+        cook(&first, false).expect("restore first mesh");
+        assert_eq!(std::fs::read(&file).expect("read restored meshlets"), expected);
     }
 }

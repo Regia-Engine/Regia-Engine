@@ -116,6 +116,12 @@ pub enum ObjError {
     /// The file has no faces.
     #[error("OBJ file has no faces")]
     NoMesh,
+    /// The file ends mid-statement (it was cut short) before any face could be read.
+    #[error("OBJ file ends mid-statement at line {line} before any face was read (truncated)")]
+    Truncated {
+        /// 1-based number of the cut-off last line.
+        line: usize,
+    },
 }
 
 impl ObjError {
@@ -128,6 +134,7 @@ impl ObjError {
             ObjError::Limit(_) => "obj_limit",
             ObjError::Settings(_) => "obj_bad_settings",
             ObjError::NoMesh => "obj_no_mesh",
+            ObjError::Truncated { .. } => "obj_truncated",
         }
     }
 }
@@ -145,8 +152,12 @@ pub struct ObjImportReport {
     pub materials: usize,
     /// Texture files found beside the OBJ (relative paths).
     pub textures: Vec<String>,
-    /// Problems that did not stop the import (a missing `.mtl` or texture, an unknown material).
+    /// Problems that did not stop the import (a missing `.mtl` or texture, an unknown material,
+    /// a cut-off last line).
     pub warnings: Vec<String>,
+    /// The file ends mid-statement: its last line has no line break and does not parse. That line
+    /// was dropped, the statements before it were imported, and `warnings` holds one entry for it.
+    pub truncated: bool,
 }
 
 /// An OBJ file converted to an in-memory glTF 2.0 binary.
@@ -340,6 +351,11 @@ pub fn convert_obj_to_glb(
     let mut corners: Vec<Corner> = Vec::new();
     let mut total_indices = 0usize;
     let mut total_vertices = 0usize;
+    // A file cut short ends without a line break. Its last line is the only one a cut can leave
+    // half-written, so a geometry statement there that does not parse is dropped as the cut-off
+    // rest instead of failing the import.
+    let cut_line = (!text.is_empty() && !text.ends_with('\n')).then(|| text.lines().count());
+    let mut truncated_at: Option<usize> = None;
     for (n, raw) in text.lines().enumerate() {
         let line = n + 1;
         let content = raw.split('#').next().unwrap_or("").trim();
@@ -347,144 +363,165 @@ pub fn convert_obj_to_glb(
         let keyword = split.next().unwrap_or("");
         let rest = split.next().unwrap_or("").trim();
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        match keyword {
-            "v" => {
-                let p = parse_floats::<3>(&parts, line, "v")?;
-                positions.push(p.map(|c| c * scale));
-                colors.push(if parts.len() >= 6 {
-                    Some(parse_floats::<3>(&parts[3..], line, "v color")?)
-                } else {
-                    None
-                });
-            }
-            "vt" => {
-                let uv = parse_floats::<1>(&parts, line, "vt")?;
-                let v = if parts.len() >= 2 {
-                    parse_floats::<1>(&parts[1..], line, "vt")?[0]
-                } else {
-                    0.0
-                };
-                texcoords.push([uv[0], 1.0 - v]);
-            }
-            "vn" => normals.push(parse_floats::<3>(&parts, line, "vn")?),
-            "o" => {
-                if objects.len() >= limits.max_objects {
-                    return Err(ObjError::Limit(format!(
-                        "more than {} objects",
-                        limits.max_objects
-                    )));
-                }
-                objects.push((rest.to_string(), Vec::new()));
-            }
-            "usemtl" => current_material = Some(rest.to_string()),
-            "mtllib" => {
-                for name in &parts {
-                    let Some(dir) = base_dir else {
-                        report
-                            .warnings
-                            .push(format!("mtllib {name}: no source directory"));
-                        continue;
+        // Every statement checks its input before changing any state, so a failed statement
+        // leaves the geometry read so far untouched.
+        let mut statement = || -> Result<(), ObjError> {
+            match keyword {
+                "v" => {
+                    let p = parse_floats::<3>(&parts, line, "v")?;
+                    let color = if parts.len() >= 6 {
+                        Some(parse_floats::<3>(&parts[3..], line, "v color")?)
+                    } else {
+                        None
                     };
-                    match inside(dir, name) {
-                        Some(found) => {
-                            let mtl = read_capped(&dir.join(&found), limits.max_file_bytes)?;
-                            parse_mtl(&String::from_utf8_lossy(&mtl), &mut materials, limits)?;
-                        }
-                        None => report
-                            .warnings
-                            .push(format!("mtllib {name} not found beside the OBJ")),
-                    }
+                    positions.push(p.map(|c| c * scale));
+                    colors.push(color);
                 }
-            }
-            "f" => {
-                if parts.len() < 3 {
-                    return Err(ObjError::Parse {
-                        line,
-                        message: "a face needs three corners".into(),
-                    });
-                }
-                if parts.len() > limits.max_polygon_corners {
-                    return Err(ObjError::Limit(format!(
-                        "a face with {} corners (limit {})",
-                        parts.len(),
-                        limits.max_polygon_corners
-                    )));
-                }
-                corners.clear();
-                for token in &parts {
-                    let mut fields = token.split('/');
-                    let v = resolve(fields.next().unwrap_or(""), positions.len(), line, "vertex")?;
-                    let t = match fields.next() {
-                        Some(t) if !t.is_empty() => Some(resolve(t, texcoords.len(), line, "texture")?),
-                        _ => None,
+                "vt" => {
+                    let uv = parse_floats::<1>(&parts, line, "vt")?;
+                    let v = if parts.len() >= 2 {
+                        parse_floats::<1>(&parts[1..], line, "vt")?[0]
+                    } else {
+                        0.0
                     };
-                    let normal = match fields.next() {
-                        Some(n) if !n.is_empty() => Some(resolve(n, normals.len(), line, "normal")?),
-                        _ => None,
-                    };
-                    corners.push((v, t, normal));
+                    texcoords.push([uv[0], 1.0 - v]);
                 }
-                if objects.is_empty() {
-                    objects.push((String::new(), Vec::new()));
-                }
-                let Some((_, primitives)) = objects.last_mut() else {
-                    continue;
-                };
-                let index = match primitives.iter().position(|(m, _)| *m == current_material) {
-                    Some(index) => index,
-                    None => {
-                        primitives.push((current_material.clone(), Builder::default()));
-                        primitives.len() - 1
-                    }
-                };
-                let Some((_, builder)) = primitives.get_mut(index) else {
-                    continue;
-                };
-                // Fan triangulation from the first corner.
-                for pair in corners[1..].windows(2) {
-                    for corner in [corners[0], pair[0], pair[1]] {
-                        let vertex = match builder.unique.get(&corner) {
-                            Some(&vertex) => vertex,
-                            None => {
-                                let vertex = builder.primitive.positions.len() as u32;
-                                let (v, t, normal) = corner;
-                                builder.primitive.positions.push(positions[v]);
-                                if let Some(Some(color)) = colors.get(v) {
-                                    builder.primitive.colors.push([color[0], color[1], color[2], 1.0]);
-                                }
-                                if let Some(t) = t {
-                                    if builder.primitive.uvs.is_empty() {
-                                        builder.primitive.uvs.push(Vec::new());
-                                    }
-                                    builder.primitive.uvs[0].push(texcoords[t]);
-                                }
-                                if let Some(normal) = normal {
-                                    builder.primitive.normals.push(normals[normal]);
-                                }
-                                builder.unique.insert(corner, vertex);
-                                total_vertices += 1;
-                                if total_vertices > limits.max_vertices {
-                                    return Err(ObjError::Limit(format!(
-                                        "more than {} vertices",
-                                        limits.max_vertices
-                                    )));
-                                }
-                                vertex
-                            }
-                        };
-                        builder.primitive.indices.push(vertex);
-                    }
-                    total_indices += 3;
-                    if total_indices > limits.max_indices {
+                "vn" => normals.push(parse_floats::<3>(&parts, line, "vn")?),
+                "o" => {
+                    if objects.len() >= limits.max_objects {
                         return Err(ObjError::Limit(format!(
-                            "more than {} triangle indices",
-                            limits.max_indices
+                            "more than {} objects",
+                            limits.max_objects
                         )));
                     }
+                    objects.push((rest.to_string(), Vec::new()));
                 }
+                "usemtl" => current_material = Some(rest.to_string()),
+                "mtllib" => {
+                    for name in &parts {
+                        let Some(dir) = base_dir else {
+                            report
+                                .warnings
+                                .push(format!("mtllib {name}: no source directory"));
+                            continue;
+                        };
+                        match inside(dir, name) {
+                            Some(found) => {
+                                let mtl = read_capped(&dir.join(&found), limits.max_file_bytes)?;
+                                parse_mtl(&String::from_utf8_lossy(&mtl), &mut materials, limits)?;
+                            }
+                            None => report
+                                .warnings
+                                .push(format!("mtllib {name} not found beside the OBJ")),
+                        }
+                    }
+                }
+                "f" => {
+                    if parts.len() < 3 {
+                        return Err(ObjError::Parse {
+                            line,
+                            message: "a face needs three corners".into(),
+                        });
+                    }
+                    if parts.len() > limits.max_polygon_corners {
+                        return Err(ObjError::Limit(format!(
+                            "a face with {} corners (limit {})",
+                            parts.len(),
+                            limits.max_polygon_corners
+                        )));
+                    }
+                    corners.clear();
+                    for token in &parts {
+                        let mut fields = token.split('/');
+                        let v = resolve(fields.next().unwrap_or(""), positions.len(), line, "vertex")?;
+                        let t = match fields.next() {
+                            Some(t) if !t.is_empty() => Some(resolve(t, texcoords.len(), line, "texture")?),
+                            _ => None,
+                        };
+                        let normal = match fields.next() {
+                            Some(n) if !n.is_empty() => Some(resolve(n, normals.len(), line, "normal")?),
+                            _ => None,
+                        };
+                        corners.push((v, t, normal));
+                    }
+                    if objects.is_empty() {
+                        objects.push((String::new(), Vec::new()));
+                    }
+                    let Some((_, primitives)) = objects.last_mut() else {
+                        return Ok(());
+                    };
+                    let index = match primitives.iter().position(|(m, _)| *m == current_material) {
+                        Some(index) => index,
+                        None => {
+                            primitives.push((current_material.clone(), Builder::default()));
+                            primitives.len() - 1
+                        }
+                    };
+                    let Some((_, builder)) = primitives.get_mut(index) else {
+                        return Ok(());
+                    };
+                    // Fan triangulation from the first corner.
+                    for pair in corners[1..].windows(2) {
+                        for corner in [corners[0], pair[0], pair[1]] {
+                            let vertex = match builder.unique.get(&corner) {
+                                Some(&vertex) => vertex,
+                                None => {
+                                    let vertex = builder.primitive.positions.len() as u32;
+                                    let (v, t, normal) = corner;
+                                    builder.primitive.positions.push(positions[v]);
+                                    if let Some(Some(color)) = colors.get(v) {
+                                        builder.primitive.colors.push([color[0], color[1], color[2], 1.0]);
+                                    }
+                                    if let Some(t) = t {
+                                        if builder.primitive.uvs.is_empty() {
+                                            builder.primitive.uvs.push(Vec::new());
+                                        }
+                                        builder.primitive.uvs[0].push(texcoords[t]);
+                                    }
+                                    if let Some(normal) = normal {
+                                        builder.primitive.normals.push(normals[normal]);
+                                    }
+                                    builder.unique.insert(corner, vertex);
+                                    total_vertices += 1;
+                                    if total_vertices > limits.max_vertices {
+                                        return Err(ObjError::Limit(format!(
+                                            "more than {} vertices",
+                                            limits.max_vertices
+                                        )));
+                                    }
+                                    vertex
+                                }
+                            };
+                            builder.primitive.indices.push(vertex);
+                        }
+                        total_indices += 3;
+                        if total_indices > limits.max_indices {
+                            return Err(ObjError::Limit(format!(
+                                "more than {} triangle indices",
+                                limits.max_indices
+                            )));
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            Ok(())
+        };
+        if let Err(err) = statement() {
+            let geometry = matches!(keyword, "v" | "vt" | "vn" | "f");
+            if geometry && Some(line) == cut_line && matches!(err, ObjError::Parse { .. }) {
+                truncated_at = Some(line);
+                break;
+            }
+            return Err(err);
         }
+    }
+    if let Some(line) = truncated_at {
+        report.truncated = true;
+        report.warnings.push(format!(
+            "the file ends mid-statement at line {line} (truncated?); that line was dropped and \
+             the statements before it were imported"
+        ));
     }
 
     let mut scene = GlbScene {
@@ -604,7 +641,10 @@ pub fn convert_obj_to_glb(
     }
     report.objects = scene.nodes.len();
     if scene.meshes.is_empty() {
-        return Err(ObjError::NoMesh);
+        return Err(match truncated_at {
+            Some(line) => ObjError::Truncated { line },
+            None => ObjError::NoMesh,
+        });
     }
     for warning in &report.warnings {
         tracing::warn!(target: "regia_asset_pipeline", "OBJ import: {warning}");
@@ -731,6 +771,7 @@ mod tests {
             ObjError::Limit(String::new()),
             ObjError::Settings(String::new()),
             ObjError::NoMesh,
+            ObjError::Truncated { line: 1 },
         ];
         for error in errors {
             let code = error.code();

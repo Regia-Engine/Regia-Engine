@@ -217,6 +217,10 @@ fn theme_for(world: &World, entity: Entity) -> Option<(ResolvedTheme, Option<Str
 }
 
 fn state_of(world: &World, e: Entity) -> StyleState {
+    // A widget part draws with its owner's state.
+    let e = world
+        .get::<crate::theme_resolve::StylePart>(e)
+        .map_or(e, |part| part.owner);
     let touch = world
         .get_resource::<crate::interaction::UiPointer>()
         .is_some_and(|p| p.active_touch.is_some());
@@ -343,7 +347,7 @@ fn visual_properties(
     });
     let tweened: Vec<TweenProperty> = world
         .get::<UiTween>(e)
-        .map(|t| t.plan.properties())
+        .map(|t| t.properties())
         .unwrap_or_default();
     let fading = themed.is_some_and(|t| t.anim_remaining > 0.0);
     let mut out = Vec::new();
@@ -441,7 +445,7 @@ fn layout_properties(world: &World, e: Entity) -> Vec<InspectedProperty> {
     let binds: Vec<&Bind> = world.get::<Bind>(e).into_iter().collect();
     let tweened: Vec<TweenProperty> = world
         .get::<UiTween>(e)
-        .map(|t| t.plan.properties())
+        .map(|t| t.properties())
         .unwrap_or_default();
     let tween_hits = |name: &str| {
         tweened.iter().any(|p| match name {
@@ -517,7 +521,7 @@ fn content_properties(world: &World, e: Entity) -> Vec<InspectedProperty> {
     if let Some(op) = world.get::<Opacity>(e) {
         let tweened = world
             .get::<UiTween>(e)
-            .is_some_and(|t| t.plan.properties().contains(&TweenProperty::Opacity));
+            .is_some_and(|t| t.properties().contains(&TweenProperty::Opacity));
         let (source, detail) = if tweened {
             (SourceKind::Animation, "UiTween".to_owned())
         } else if let Some(b) = bind_of(BindTarget::Opacity) {

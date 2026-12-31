@@ -75,7 +75,7 @@ linked cels included, to 4 Gpx of blends; a clip strip is at most 16 384 px wide
 64 KiB; palettes to 65 536 entries. The `.meta` settings take the `.atlas.ron` bounds (`max_size`
 16 to 16 384, `padding` and `extrude` at most 16); other values fail with `aseprite_structure`.
 
-LDtk: 64 MiB files (project and each external level); 1 024 levels; 16 384 layers in total;
+LDtk: 64 MiB files (project and each external level), 256 MiB of external levels in total; 1 024 levels; 16 384 layers in total;
 16 Mi tiles and 1 Mi entities and 4 Mi non-zero IntGrid cells in total; grids to 4 096 px; the
 merged map to 65 536 tiles an edge and 64 Mi tiles; the tile-layer grids (one merged-map grid
 plus one level grid per kept tile layer) to 1 Gi cells in total; identifiers to 1 024 bytes; tileset gids stay

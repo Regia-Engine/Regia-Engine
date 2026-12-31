@@ -489,3 +489,111 @@ fn the_light_high_contrast_theme_meets_its_contrast_targets() {
     assert_eq!(hc.color("color.accent"), light.color("color.accent"));
     assert_eq!(hc.color("color.surface"), light.color("color.surface"));
 }
+
+#[test]
+fn kib_linux_theme_feed_absent_portal_live_scheme_and_user_override_precedence() {
+    let mut app = app();
+    button(&mut app);
+    settle(&mut app);
+    let window = app.world_mut().spawn_empty().id();
+
+    // 1. Absent portal: no SystemThemeChanged arrives -> System defaults to dark, and a
+    //    host-supplied system_scheme is never clobbered.
+    app.world_mut().resource_mut::<ThemeMode>().follow = Some(SchemePreference::System);
+    app.update();
+    assert_eq!(resolver(&app).active(), "regia-dark");
+
+    app.world_mut().resource_mut::<ThemeMode>().system_scheme = Some(regia_ui::theme_file::Scheme::Light);
+    app.update();
+    assert_eq!(
+        resolver(&app).active(),
+        "regia-light",
+        "absent portal must preserve host-supplied system_scheme"
+    );
+
+    // 2. Live OS scheme updates drive ThemeMode::system_scheme and ThemeResolver under System.
+    app.world_mut()
+        .write_message(regia_platform::SystemThemeChanged { window, dark: true });
+    app.update();
+    assert_eq!(
+        app.world().resource::<ThemeMode>().system_scheme,
+        Some(regia_ui::theme_file::Scheme::Dark)
+    );
+    assert_eq!(resolver(&app).active(), "regia-dark");
+
+    // Duplicate OS dark report does not bump the theme generation.
+    let gen_dark = resolver(&app).generation();
+    app.world_mut()
+        .write_message(regia_platform::SystemThemeChanged { window, dark: true });
+    app.update();
+    assert_eq!(resolver(&app).generation(), gen_dark);
+
+    // 3. Explicit user Dark override takes precedence over a live OS Light change, while still
+    //    recording the live OS scheme so returning to System adopts it immediately.
+    app.world_mut().resource_mut::<ThemeMode>().follow = Some(SchemePreference::Dark);
+    app.update();
+    let gen_override_dark = resolver(&app).generation();
+    app.world_mut()
+        .write_message(regia_platform::SystemThemeChanged { window, dark: false });
+    app.update();
+    assert_eq!(
+        app.world().resource::<ThemeMode>().system_scheme,
+        Some(regia_ui::theme_file::Scheme::Light),
+        "live OS scheme is still recorded while overridden"
+    );
+    assert_eq!(
+        resolver(&app).active(),
+        "regia-dark",
+        "explicit Dark user override must win over live OS Light"
+    );
+    assert_eq!(resolver(&app).generation(), gen_override_dark);
+
+    // Returning to System adopts the live OS Light scheme immediately.
+    app.world_mut().resource_mut::<ThemeMode>().follow = Some(SchemePreference::System);
+    app.update();
+    assert_eq!(resolver(&app).active(), "regia-light");
+
+    // 4. Explicit user Light override wins over a live OS Dark change, including with high contrast.
+    app.world_mut().resource_mut::<ThemeMode>().follow = Some(SchemePreference::Light);
+    app.world_mut().resource_mut::<UiAccessibility>().high_contrast = true;
+    app.update();
+    assert_eq!(resolver(&app).active(), "regia-light-high-contrast");
+
+    app.world_mut()
+        .write_message(regia_platform::SystemThemeChanged { window, dark: true });
+    app.update();
+    assert_eq!(
+        app.world().resource::<ThemeMode>().system_scheme,
+        Some(regia_ui::theme_file::Scheme::Dark)
+    );
+    assert_eq!(
+        resolver(&app).active(),
+        "regia-light-high-contrast",
+        "explicit Light override + high contrast must win over live OS Dark"
+    );
+
+    // Returning to System with high contrast picks dark high contrast.
+    app.world_mut().resource_mut::<ThemeMode>().follow = Some(SchemePreference::System);
+    app.update();
+    assert_eq!(resolver(&app).active(), "regia-high-contrast");
+
+    // 5. Direct theme selection (follow = None) wins over live OS Light changes.
+    app.world_mut().resource_mut::<UiAccessibility>().high_contrast = false;
+    app.world_mut().resource_mut::<ThemeMode>().follow = None;
+    select(&mut app, "regia-dark");
+    app.update();
+    assert_eq!(resolver(&app).active(), "regia-dark");
+
+    app.world_mut()
+        .write_message(regia_platform::SystemThemeChanged { window, dark: false });
+    app.update();
+    assert_eq!(
+        app.world().resource::<ThemeMode>().system_scheme,
+        Some(regia_ui::theme_file::Scheme::Light)
+    );
+    assert_eq!(
+        resolver(&app).active(),
+        "regia-dark",
+        "direct host/user theme selection (follow = None) must win over live OS Light"
+    );
+}

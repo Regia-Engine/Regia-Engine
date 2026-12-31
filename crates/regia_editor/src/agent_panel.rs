@@ -17,11 +17,20 @@ pub struct AgentPanel {
     plan: Value,
     /// Ids of the staged calls checked for Approve or Reject checked.
     staged_checked: Vec<u64>,
+    /// Turn awaiting owner confirmation to also undo later edits by someone else.
+    pending_force_undo: Option<(u64, u64)>,
     last_action_frame: Option<u64>,
+    /// Title typed for New session for a task. Sent as the first message after the brief.
+    task_title: String,
+    /// Set when that button starts a session, so the title is armed only for that start.
+    pending_task: Option<String>,
 }
 
 /// Draws the Agent panel. All state-changing controls use the same operation as the protocol.
 pub fn panel(ui: &mut egui::Ui, world: &mut World) {
+    if regia_agent::seat::current(world) == regia_agent::seat::Seat::Off {
+        return;
+    }
     let _span = tracing::trace_span!("agent_panel").entered();
     crate::agent_sessions::set_wake(world, ui.ctx());
     let mut panel = world.get_resource::<AgentPanel>().cloned().unwrap_or_default();
@@ -65,6 +74,46 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                 action = Some(json!({"action":"start", "command":panel.command, "mode":"ask"}));
             }
         });
+        let title_label = ui.label(tr!("ed-agent-panel-task-title", "Task title"));
+        let _title_edit = ui
+            .add(
+                crate::controls::floor_singleline(ui, &mut panel.task_title)
+                    .id(egui::Id::new("agent-task-title")),
+            )
+            .labelled_by(title_label.id);
+        if actions::action_button(ui, &actions::AGENT_TASK_SESSION).clicked() {
+            if panel.task_title.trim().is_empty() {
+                panel.status = tr!("ed-agent-panel-enter-task-title", "Enter a task title first.");
+            } else {
+                panel.pending_task = Some(panel.task_title.trim().to_owned());
+                action = Some(json!({"action":"start", "command":panel.command, "mode":"ask"}));
+            }
+        }
+    }
+    let project_root = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|project| project.root.clone());
+    // Stat only. info_field hashes the file, and this row is drawn every frame the panel is open.
+    let brief_exists = project_root.as_deref().is_some_and(|root| {
+        std::fs::symlink_metadata(root.join("brief.md")).is_ok_and(|meta| meta.file_type().is_file())
+    });
+    ui.separator();
+    ui.label(tr!("ed-agent-panel-brief", "Project brief"));
+    let mut want_create = false;
+    let mut want_open = false;
+    if brief_exists && actions::action_button(ui, &actions::AGENT_OPEN_BRIEF).clicked() {
+        want_open = true;
+    } else if !brief_exists {
+        ui.label(tr!(
+            "ed-agent-panel-no-brief",
+            "This project has no brief.md. Press Create brief, or add the file at the project root."
+        ));
+        if actions::action_button(ui, &actions::AGENT_CREATE_BRIEF).clicked() {
+            want_create = true;
+        }
+    }
+    if let Some(text) = crate::project_brief::brief_view(world) {
+        ui.label(text);
     }
     if panel
         .selected
@@ -72,27 +121,43 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     {
         panel.selected = sessions.last().and_then(|s| s["id"].as_u64());
     }
+    let titles = crate::project_brief::session_titles(world);
+    let untitled = tr!("ed-agent-panel-no-task-title", "No task title");
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (index, row) in sessions.iter().enumerate() {
+        let id = row["id"].as_u64().unwrap_or(0);
+        let title = titles.get(&id).cloned().unwrap_or_else(|| untitled.clone());
+        if let Some((_, members)) = groups.iter_mut().find(|(name, _)| name == &title) {
+            members.push(index);
+        } else {
+            groups.push((title, vec![index]));
+        }
+    }
     if let Some(session) = sessions.iter().find(|s| s["id"].as_u64() == panel.selected) {
         let id = session["id"].as_u64().unwrap_or_default();
         ui.horizontal(|ui| {
             egui::ComboBox::from_label(tr!("ed-agent-panel-session", "Session"))
                 .selected_text(format!("{} · {id}", session["name"].as_str().unwrap_or_default()))
                 .show_ui(ui, |ui| {
-                    for session in &sessions {
-                        if actions::action_button_text(
-                            ui,
-                            &actions::AGENT_PICK,
-                            tr!(
-                                "ed-agent-panel-session-row",
-                                "{ $name } · { $id }",
-                                name = session["name"].as_str().unwrap_or_default(),
-                                id = session["id"]
-                            ),
-                        )
-                        .clicked()
-                        {
-                            panel.selected = session["id"].as_u64();
-                            ui.close();
+                    for (title, members) in &groups {
+                        ui.label(title);
+                        for index in members {
+                            let session = &sessions[*index];
+                            if actions::action_button_text(
+                                ui,
+                                &actions::AGENT_PICK,
+                                tr!(
+                                    "ed-agent-panel-session-row",
+                                    "{ $name } · { $id }",
+                                    name = session["name"].as_str().unwrap_or_default(),
+                                    id = session["id"]
+                                ),
+                            )
+                            .clicked()
+                            {
+                                panel.selected = session["id"].as_u64();
+                                ui.close();
+                            }
                         }
                     }
                 });
@@ -119,6 +184,9 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         }
         ui.horizontal(|ui| {
             for next in [Mode::Ask, Mode::Propose, Mode::Act] {
+                if next == Mode::Act && regia_agent::seat::current(world) != regia_agent::seat::Seat::Drive {
+                    continue;
+                }
                 if actions::action_enabled(
                     ui,
                     session["running"] == true && mode != next,
@@ -137,6 +205,25 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                 "History or staged calls could not be saved completely."
             ));
         }
+        if session["usage_reported"] == true {
+            let name = session["name"].as_str().unwrap_or("agent");
+            let summary = session["usage_summary"].as_str().unwrap_or("");
+            ui.label(tr!(
+                "ed-agent-panel-usage",
+                "Reported by { $name }. { $summary }",
+                name = name,
+                summary = summary
+            ));
+        }
+        if session["budget_closed"] == true {
+            ui.label(tr!(
+                "ed-agent-panel-budget",
+                "Reported cost reached the session budget. The editor still works. Continue allows more edits, or Stop the agent. Spending outside the protocol is not stopped."
+            ));
+            if actions::action_button(ui, &actions::AGENT_BUDGET_CONTINUE).clicked() {
+                action = Some(json!({"action":"continue_budget", "session":id}));
+            }
+        }
         egui::ScrollArea::vertical()
             .id_salt("agent-transcript")
             .max_height(ui.available_height() * 0.5)
@@ -145,8 +232,12 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                 if let Some(messages) = session["messages"].as_array() {
                     for message in messages {
                         let mode: Mode = serde_json::from_value(message["mode"].clone()).unwrap_or_default();
+                        let turn_prefix = message["turn"]
+                            .as_u64()
+                            .map(|t| format!(" [turn {t}]"))
+                            .unwrap_or_default();
                         ui.label(format!(
-                            "[{}] {}: {}",
+                            "[{}]{turn_prefix} {}: {}",
                             mode.label(),
                             message["role"].as_str().unwrap_or_default(),
                             message["text"].as_str().unwrap_or_default()
@@ -154,6 +245,55 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                     }
                 }
             });
+        let turns = session["turns"].as_array().cloned().unwrap_or_default();
+        if let Some(last_turn) = turns.last()
+            && let Some(turn_id) = last_turn["id"].as_u64()
+        {
+            let interrupted = last_turn["interrupted"] == true;
+            let undoable = last_turn["undoable"] == true;
+            let undo_label = if interrupted {
+                tr!(
+                    "ed-agent-panel-undo-interrupted-turn",
+                    "Undo the interrupted turn"
+                )
+            } else {
+                tr!("ed-agent-panel-undo-turn", "Undo turn")
+            };
+            ui.horizontal(|ui| {
+                if actions::action_enabled(ui, undoable, &actions::AGENT_UNDO_TURN, Some(undo_label))
+                    .clicked()
+                {
+                    action = Some(json!({"action":"undo_turn", "session":id, "turn":turn_id}));
+                }
+                if actions::action_enabled(ui, session["running"] == true, &actions::AGENT_RETRY_TURN, None)
+                    .clicked()
+                {
+                    let mut req = json!({"action":"retry_turn", "session":id, "turn":turn_id});
+                    if !panel.text.trim().is_empty()
+                        && let Some(map) = req.as_object_mut()
+                    {
+                        map.insert("text".into(), json!(panel.text));
+                    }
+                    action = Some(req);
+                }
+            });
+            if panel.pending_force_undo == Some((id, turn_id)) {
+                ui.horizontal(|ui| {
+                    ui.label(tr!(
+                        "ed-agent-panel-later-edits-would-be-undone",
+                        "Later edits by you or another session would be undone too"
+                    ));
+                    if actions::action_button(ui, &actions::AGENT_UNDO_TURN_FORCE).clicked() {
+                        action = Some(json!({
+                            "action":"undo_turn",
+                            "session":id,
+                            "turn":turn_id,
+                            "force":true
+                        }));
+                    }
+                });
+            }
+        }
         let plan = &session["plan"];
         if !plan.is_null() && plan["approved"] != true {
             let steps = plan["steps"].as_array().cloned().unwrap_or_default();
@@ -247,6 +387,11 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                     }
                 });
             let any = !panel.staged_checked.is_empty();
+            if let Some(preview) =
+                crate::agent_staged_preview::staged_list_controls(ui, world, id, any, &panel.staged_checked)
+            {
+                action = Some(preview);
+            }
             let decide = |approve: bool, items: Option<&Vec<u64>>| match items {
                 Some(items) => json!({"action":"staged", "session":id, "approve":approve, "items":items}),
                 None => json!({"action":"staged", "session":id, "approve":approve}),
@@ -268,7 +413,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         }
         let label = ui.label(tr!("ed-agent-panel-message-to-agent", "Message to agent"));
         let message = ui
-            .add(egui::TextEdit::singleline(&mut panel.text).id(egui::Id::new("agent-message")))
+            .add(crate::controls::floor_singleline(ui, &mut panel.text).id(egui::Id::new("agent-message")))
             .labelled_by(label.id);
         let enter = message.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let send = actions::action_enabled(
@@ -285,9 +430,27 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     ui.label(&panel.status);
     // egui may rerun the panel during one frame. A repeated pass cannot launch or send twice.
     let frame = ui.ctx().cumulative_frame_nr();
+    if action.is_some() && panel.last_action_frame == Some(frame) {
+        panel.pending_task = None;
+    }
     if open_preferences && panel.last_action_frame != Some(frame) {
         panel.last_action_frame = Some(frame);
         let _ = crate::command_palette::run(world, "window.preferences");
+    }
+    if (want_create || want_open) && panel.last_action_frame != Some(frame) {
+        panel.last_action_frame = Some(frame);
+        if want_create && let Some(root) = project_root.as_deref() {
+            panel.status = match crate::project_brief::create_brief(root) {
+                Ok(()) => tr!("ed-agent-panel-brief-created", "Created brief.md."),
+                Err(_) => tr!("ed-agent-panel-brief-exists", "brief.md is already there."),
+            };
+        }
+        if want_open {
+            match crate::project_brief::brief_open(world, &json!({})) {
+                Ok(_) => panel.status.clear(),
+                Err(error) => panel.status = error.message,
+            }
+        }
     }
     if let Some(action) = action
         && panel.last_action_frame != Some(frame)
@@ -295,13 +458,35 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         panel.last_action_frame = Some(frame);
         match agent_sessions(world, &action) {
             Ok(reply) => {
+                if action["action"] == "start" {
+                    if let (Some(title), Some(id)) = (panel.pending_task.take(), reply["id"].as_u64()) {
+                        crate::project_brief::arm_task_title(world, id, &title);
+                    }
+                } else {
+                    panel.pending_task = None;
+                }
                 panel.selected = reply["id"].as_u64().or(panel.selected);
-                if action["action"] == "send" {
+                if action["action"] == "send" || action["action"] == "retry_turn" {
                     panel.text.clear();
                 }
+                panel.pending_force_undo = None;
                 panel.status.clear();
             }
-            Err(error) => panel.status = error.message,
+            Err(error) => {
+                panel.pending_task = None;
+                let is_later_edits = error.data.as_ref().is_some_and(|d| {
+                    d["code"] == "turn_not_undoable" && d["later_entries"].as_u64().is_some_and(|n| n > 0)
+                });
+                if is_later_edits
+                    && let (Some(sid), Some(tid)) = (
+                        action["session"].as_u64(),
+                        error.data.as_ref().and_then(|d| d["turn"].as_u64()),
+                    )
+                {
+                    panel.pending_force_undo = Some((sid, tid));
+                }
+                panel.status = error.message;
+            }
         }
     }
     world.insert_resource(panel);
@@ -576,6 +761,100 @@ mod tests {
             checked(h.app.world()),
             vec![false, false],
             "a pointer click toggled the check exactly once"
+        );
+    }
+
+    /// Preview checked calls is reached with Tab and Enter. The checked spawn is
+    /// reported and nothing is saved; a second pass in the same frame does not run it again.
+    #[test]
+    fn agent_panel_staged_preview_from_the_keyboard() {
+        let mut h = crate::agent_sessions::tests::Harness::new();
+        let id = h.start(Mode::Propose);
+        for name in ["Preview staged", "Left staged"] {
+            let answer = h.child_call(id, "editor.spawn", json!({"name": name}));
+            assert!(answer.contains("\"staged\":true"), "{answer}");
+        }
+        h.app.world_mut().insert_resource(AgentPanel {
+            selected: Some(id),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.5);
+        let draw = |ctx: &egui::Context, world: &mut World, events, second_pass: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if second_pass && ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("test: rerun the panel in this frame");
+                }
+                egui::CentralPanel::default().show(ui, |ui| panel(ui, world));
+            });
+            output.textures_delta.clear();
+            let focused: Vec<String> = output
+                .platform_output
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::output::OutputEvent::FocusGained(info) => info.label.clone(),
+                    _ => None,
+                })
+                .collect();
+            (output.platform_output.num_completed_passes, focused)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let tab_to = |world: &mut World, label: &str| {
+            for _ in 0..96 {
+                let (_, focused) = draw(&ctx, world, vec![key(egui::Key::Tab)], false);
+                if focused.iter().any(|focused| focused == label) {
+                    return true;
+                }
+            }
+            false
+        };
+        draw(&ctx, h.app.world_mut(), Vec::new(), false);
+        assert!(
+            tab_to(h.app.world_mut(), actions::AGENT_STAGED_CHECK.label),
+            "Tab reaches the first staged call's check"
+        );
+        draw(&ctx, h.app.world_mut(), vec![key(egui::Key::Space)], false);
+        assert_eq!(
+            h.app.world().resource::<AgentPanel>().staged_checked.len(),
+            1,
+            "Space checked one staged call"
+        );
+        assert!(
+            tab_to(h.app.world_mut(), actions::AGENT_STAGED_PREVIEW.label),
+            "Tab reaches Preview checked calls"
+        );
+        let (passes, _) = draw(&ctx, h.app.world_mut(), vec![key(egui::Key::Enter)], true);
+        assert_eq!(passes, 2, "the frame reran the panel");
+        let world = h.app.world_mut();
+        assert_eq!(crate::agent_sessions::tests::named(world, "Preview staged"), 0);
+        assert_eq!(crate::agent_sessions::tests::named(world, "Left staged"), 0);
+        let preview = world
+            .get_resource::<crate::agent_staged_preview::LastStagedPreview>()
+            .expect("preview");
+        assert_eq!(preview.generation, 1, "Enter previewed once");
+        assert_eq!(preview.result["ok"], true, "{}", preview.result);
+        assert_eq!(preview.result["error"], "session_preview_no_viewport");
+        assert_eq!(preview.result["diff"]["added"].as_array().map(Vec::len), Some(1));
+        let state = h.call(json!({"action": "list"}));
+        assert_eq!(
+            state["sessions"][0]["staged"].as_array().map(Vec::len),
+            Some(2),
+            "both calls stay staged"
         );
     }
 }

@@ -121,6 +121,7 @@ Example result:
 | `content_encryption_bad_key` | A key is not exactly 64 hex digits (the text is not echoed). |
 | `content_encryption_key_in_project` | A key file path is inside the project directory or a Git repository (including repository siblings of a nested project). |
 | `content_encryption_key_unreadable` | A key file cannot be read or written, or the system random source failed. |
+| `config_dir_unresolved`, `config_dir_remote` | Neither key variable is set, and there is no per-user folder for the key file ([Editor preferences](editor-preferences.md)); no key is written elsewhere. |
 | `content_encryption_key_exists` | `generate_key` found a key file already there. |
 | `content_encryption_container_unsupported` | `regia package --container` with an encrypting profile. |
 

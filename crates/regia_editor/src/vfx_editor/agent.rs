@@ -50,6 +50,10 @@ fn param_json(p: &modules::Param) -> Value {
             out["choices"] = json!(list);
         }
         modules::ParamKind::Color => out["kind"] = json!("color"),
+        modules::ParamKind::Text => {
+            out["kind"] = json!("text");
+            out["max_len"] = json!(modules::MAX_NAME_LEN);
+        }
     }
     out
 }
@@ -651,8 +655,8 @@ fn vfx_preview(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         let n = PNG_COUNTER.fetch_add(1, Ordering::Relaxed);
         let file = dir.join(format!("preview-{}-{n}.png", std::process::id()));
         let tmp = dir.join(format!("preview-{}-{n}.png.tmp", std::process::id()));
-        std::fs::write(&tmp, &bytes)
-            .and_then(|()| std::fs::rename(&tmp, &file))
+        regia_agent::confined_fs::write(&tmp, &bytes)
+            .and_then(|()| regia_agent::confined_fs::rename(&tmp, &file))
             .map_err(|e| rpc(&err("io_failed", format!("{}: {e}", file.display()))))?;
         out["png"] = json!(file.display().to_string());
     }

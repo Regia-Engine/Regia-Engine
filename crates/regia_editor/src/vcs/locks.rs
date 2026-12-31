@@ -8,15 +8,18 @@
 //!   answers `locking_unavailable`, the badges stay off and nothing is ever blocked.
 //! - **The lock list.** `git lfs locks --verify --json` (ours and theirs) through the git program of
 //!   [`super::git_program`]; argument vectors only. The list is cached in [`VcsLocks`]: it is read in
-//!   the background when the project (or the git program) changes, and synchronously on the first
-//!   edit of a lockable file, on `editor.vcs_locks` and on the File Locks window's Refresh. Nothing
-//!   runs per frame.
+//!   the background when the project (or the git program) changes, on the first edit of a lockable
+//!   file, on the File Locks window's Refresh and once it is older than [`REFRESH_EVERY`], and
+//!   synchronously on `editor.vcs_locks`. Nothing runs per frame.
 //! - **Lock on edit.** [`tick`] watches the documents with unsaved edits (every asset editor's
 //!   [`crate::doc_autosave::dirty_documents`] and the open level). The first dirtying edit of a
 //!   lockable file that is not locked by the user reads the lock list once, then: locked by
 //!   someone else → a warning (saving will be blocked); otherwise the preference
 //!   `vcs.lock_on_edit` decides: `ask` (default) shows the "Lock this file?" prompt, `always`
-//!   locks it at once (`git lfs lock`), `never` does nothing.
+//!   queues `git lfs lock` on a worker (`vcs-lock-op`) and [`tick_and_wait`] waits for it,
+//!   `never` does nothing. The File Locks window shows "Locking..." / "Unlocking..." until the
+//!   worker answers. `editor.vcs_lock` and `editor.vcs_unlock` still answer synchronously: they
+//!   wait for that same worker, so the git call is not on the caller's thread.
 //! - **Save guard.** [`guard_save`] refuses a save to a file someone else locks with
 //!   `locked_by_other`; the level save (`level_io::save_level_and_terrain`) and the save-all path
 //!   of the other documents (`Shell::save_other_documents`) call it. The level's prompt offers
@@ -28,10 +31,12 @@
 //! - **Agent surface.** `editor.vcs_locks`, `editor.vcs_lock`, `editor.vcs_unlock`
 //!   (`book/agents/revision-control.md`).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError, UNSUPPORTED};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -56,6 +61,7 @@ pub const ERROR_CODES: &[&str] = &[
     "locked_by_other",
     "not_locked_by_you",
     "lfs_failed",
+    "cancelled",
 ];
 
 // ---------------------------------------------------------------------------
@@ -88,7 +94,7 @@ impl LockRules {
     pub fn read(top: &Path, prefix: &str) -> Self {
         let mut rules = Self::default();
         let mut add = |file: PathBuf, base: &str| {
-            if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(text) = regia_agent::confined_fs::read_to_string(&file) {
                 rules.add_text(&text, base);
             }
         };
@@ -630,7 +636,7 @@ impl LockPrompt {
 /// What a prompt or window control asked for; applied after the draw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockOp {
-    /// Read the lock list now.
+    /// Read the lock list again (in the background).
     Refresh,
     /// Lock these project paths.
     Lock(Vec<String>),
@@ -681,7 +687,21 @@ pub struct VcsLocks {
     /// The project root and list version last published to [`crate::atomic_write`].
     published: Option<(PathBuf, (u64, u64, u64))>,
     dirty_seen: BTreeSet<String>,
+    /// Lockable files that just turned dirty: locked or asked about once the list read they
+    /// caused has arrived.
+    edit_waiting: Vec<String>,
     inflight: Option<Mutex<Receiver<LockSnapshot>>>,
+    /// Lock and unlock jobs waiting for the one worker.
+    lock_queue: VecDeque<QueuedLock>,
+    /// The worker that is inside `git lfs lock` or `unlock` (or a scripted stand-in).
+    lock_job: Option<LockJobInflight>,
+    /// Results of finished jobs, by ticket, until the caller that waited takes one.
+    lock_results: BTreeMap<u64, Result<LockPayload, VcsError>>,
+    next_ticket: u64,
+    /// Scripted stand-in for `git lfs lock` / `unlock`. `None`: the real git program.
+    script: Option<LfsScript>,
+    /// "Locking..." or "Unlocking..." while a job is queued or running.
+    busy: Option<String>,
 }
 
 impl VcsLocks {
@@ -816,6 +836,7 @@ pub fn tick_at(world: &mut World, now: std::time::Instant, block: bool) {
 }
 
 fn tick_with(world: &mut World, block: bool, now: std::time::Instant) {
+    pump_lock_jobs(world);
     let root = super::project_root(world);
     let program = super::git_program(world);
     let mut locks = world.remove_resource::<VcsLocks>().unwrap_or_default();
@@ -849,6 +870,9 @@ fn tick_with(world: &mut World, block: bool, now: std::time::Instant) {
                 }
             }
         }
+        if locks.key.as_ref().is_some_and(|(old, ..)| *old != key.0) {
+            locks.edit_waiting.clear();
+        }
         locks.key = Some(key);
     }
     if block {
@@ -856,9 +880,38 @@ fn tick_with(world: &mut World, block: bool, now: std::time::Instant) {
     }
     publish_write_guard(&mut locks, root.as_deref());
     let available = locks.available();
+    // The list is current for the waiting edits once the read they asked for is in.
+    let settled = locks.inflight.is_none()
+        && locks
+            .key
+            .as_ref()
+            .is_some_and(|(.., read)| *read == locks.requests);
+    let mut edited = Vec::new();
+    if !available {
+        // Seen as new edits again when locking works again.
+        for path in std::mem::take(&mut locks.edit_waiting) {
+            locks.dirty_seen.remove(&path);
+        }
+    } else if settled {
+        edited = std::mem::take(&mut locks.edit_waiting);
+    }
     world.insert_resource(locks);
     if available {
+        lock_or_ask(world, edited);
         watch_edits(world);
+        // The blocking tick answers the edits it found, so it also waits for their read.
+        if block
+            && world
+                .get_resource::<VcsLocks>()
+                .is_some_and(|l| !l.edit_waiting.is_empty())
+        {
+            tick_with(world, true, now);
+        }
+    }
+    if block {
+        finish_lock_jobs(world);
+    } else {
+        pump_lock_jobs(world);
     }
 }
 
@@ -916,7 +969,9 @@ fn receive(locks: &mut VcsLocks, block: bool) {
     }
 }
 
-/// The lock-on-edit watcher: acts once per lockable file each time it turns dirty.
+/// The lock-on-edit watcher: notes each lockable file once each time it turns dirty and asks for
+/// one background read of the lock list, because someone may hold the file now. The read talks to
+/// the server, so it never runs on the caller; [`lock_or_ask`] acts when it is in.
 fn watch_edits(world: &mut World) {
     let _span = tracing::debug_span!("vcs_lock_on_edit").entered();
     let dirty = edited_paths(world);
@@ -934,16 +989,23 @@ fn watch_edits(world: &mut World) {
     };
     if let Some(mut locks) = world.get_resource_mut::<VcsLocks>() {
         locks.dirty_seen = dirty;
+        if !fresh.is_empty() {
+            locks.edit_waiting.extend(fresh);
+            locks.requests += 1;
+        }
     }
-    if fresh.is_empty() {
+}
+
+/// Locks the edited files, or asks about them, as the lock-on-edit preference says; a file someone
+/// else holds warns instead.
+fn lock_or_ask(world: &mut World, edited: Vec<String>) {
+    if edited.is_empty() {
         return;
     }
-    // One read of the lock list: someone may hold the file now.
-    refresh_now(world);
     let mode = world
         .get_resource::<crate::editor_prefs::EditorPreferences>()
         .map_or_else(|| "ask".to_string(), |p| p.text(LOCK_ON_EDIT_PREF));
-    for path in fresh {
+    for path in edited {
         let held = world
             .get_resource::<VcsLocks>()
             .and_then(|l| l.lock_of(&path).cloned());
@@ -962,12 +1024,12 @@ fn watch_edits(world: &mut World) {
             }
             None => match mode.as_str() {
                 "always" => {
-                    let result = lock_paths(world, std::slice::from_ref(&path));
-                    let mut locks = world.get_resource_or_insert_with(VcsLocks::default);
-                    locks.notice = Some(match result {
-                        Ok(_) => (false, format!("Locked {path} for editing")),
-                        Err(error) => (true, error.message),
-                    });
+                    if let Err(error) =
+                        enqueue_lock(world, LockKind::Lock, std::slice::from_ref(&path), false)
+                    {
+                        world.get_resource_or_insert_with(VcsLocks::default).notice =
+                            Some((true, error.message));
+                    }
                 }
                 "never" => {}
                 _ => world
@@ -978,61 +1040,694 @@ fn watch_edits(world: &mut World) {
     }
 }
 
-/// Locks project paths; answers the locks taken. A path someone else holds answers
-/// `locked_by_other`.
-///
-/// # Errors
-/// `locking_unavailable`, `invalid_path`, `not_lockable`, `locked_by_other` or `lfs_failed`.
-pub fn lock_paths(world: &mut World, paths: &[String]) -> Result<Vec<LockInfo>, VcsError> {
+/// One scripted answer from a test backend standing in for `git lfs lock` / `unlock`.
+#[derive(Debug, Clone)]
+pub enum LfsReply {
+    /// The lock succeeded.
+    Lock {
+        /// Lock id.
+        id: String,
+        /// Owner name.
+        owner: String,
+    },
+    /// The unlock succeeded.
+    Unlock,
+    /// The server refused. `code` is a lock error code (`lfs_failed`, ...).
+    Refuse {
+        /// Protocol code.
+        code: &'static str,
+        /// Human text (the window notice includes the code as well).
+        message: String,
+    },
+}
+
+/// The worker's half of a scripted lock backend.
+#[derive(Clone)]
+pub struct LfsScript {
+    entered: Sender<ThreadId>,
+    replies: Arc<Mutex<Receiver<LfsReply>>>,
+    applied: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for LfsScript {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LfsScript")
+    }
+}
+
+/// The test's half: the worker's thread id, replies, and whether a reply was applied.
+pub struct LfsScriptGate {
+    /// Sent when the worker is inside the scripted call, before it reads a reply.
+    pub entered: Receiver<ThreadId>,
+    /// One reply unblocks the worker.
+    pub replies: Sender<LfsReply>,
+    /// Set only when a lock or unlock reply is applied. A refusal or a cancel leaves it false.
+    pub applied: Arc<AtomicBool>,
+}
+
+impl LfsScript {
+    /// A script the worker blocks in until [`LfsScriptGate::replies`] sends one answer.
+    #[must_use]
+    pub fn pair() -> (Self, LfsScriptGate) {
+        let (entered_tx, entered_rx) = channel();
+        let (reply_tx, reply_rx) = channel();
+        let applied = Arc::new(AtomicBool::new(false));
+        let script = Self {
+            entered: entered_tx,
+            replies: Arc::new(Mutex::new(reply_rx)),
+            applied: Arc::clone(&applied),
+        };
+        let gate = LfsScriptGate {
+            entered: entered_rx,
+            replies: reply_tx,
+            applied,
+        };
+        (script, gate)
+    }
+}
+
+/// Installs `script` so lock and unlock do not run git. The cache's rules and support still
+/// decide `not_lockable` and `locked_by_other` before a worker starts.
+pub fn install_lfs_script(world: &mut World, script: LfsScript) {
+    world.get_resource_or_insert_with(VcsLocks::default).script = Some(script);
+}
+
+/// "Locking..." or "Unlocking..." while a lock job is queued or running.
+#[must_use]
+pub fn lock_busy_label(world: &World) -> Option<String> {
+    world
+        .get_resource::<VcsLocks>()
+        .and_then(|locks| locks.busy.clone())
+}
+
+/// Asks the running lock job, and any still queued, to stop. The job ends `cancelled` and starts no
+/// further `git lfs` call. A call that already reached the server counts: the files it locked or
+/// unlocked show that way in the cache, so the cache matches the server.
+pub fn cancel_lock_jobs(world: &mut World) {
+    let mut locks = world.remove_resource::<VcsLocks>().unwrap_or_default();
+    if let Some(job) = &locks.lock_job {
+        job.cancel.store(true, Ordering::Release);
+    }
+    for job in &mut locks.lock_queue {
+        job.cancel = true;
+    }
+    world.insert_resource(locks);
+}
+
+/// Waits until every queued lock and unlock has been applied. Tests and the synchronous agent
+/// methods call this. The window does not: it shows the busy line and picks the result up on a
+/// later tick.
+pub fn finish_lock_jobs(world: &mut World) {
+    let root = super::project_root(world);
+    let program = super::git_program(world);
+    loop {
+        let mut locks = world.remove_resource::<VcsLocks>().unwrap_or_default();
+        if locks.lock_job.is_none() {
+            spawn_lock_job(&mut locks, root.clone(), program.clone());
+        }
+        let waiting = locks.lock_job.is_some();
+        let queued = !locks.lock_queue.is_empty();
+        if !waiting && !queued {
+            publish_write_guard(&mut locks, root.as_deref());
+            world.insert_resource(locks);
+            break;
+        }
+        let got = if waiting {
+            take_lock_report(&mut locks, true)
+        } else {
+            false
+        };
+        publish_write_guard(&mut locks, root.as_deref());
+        world.insert_resource(locks);
+        if waiting && !got {
+            break;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockKind {
+    Lock,
+    Unlock,
+}
+
+#[derive(Debug, Clone)]
+enum LockPayload {
+    Locked(Vec<LockInfo>),
+    Unlocked(Vec<String>),
+}
+
+enum Enqueued {
+    Ready(LockPayload),
+    Ticket(u64),
+}
+
+struct LockReport {
+    calls: u64,
+    partial: Vec<LockInfo>,
+    unlocked: Vec<String>,
+    result: Result<LockPayload, VcsError>,
+}
+
+#[derive(Debug)]
+struct QueuedLock {
+    ticket: u64,
+    kind: LockKind,
+    paths: Vec<String>,
+    already: Vec<LockInfo>,
+    cancel: bool,
+    /// The caller of [`lock_paths`] or [`unlock_paths`] reads the result by ticket.
+    waited: bool,
+}
+
+struct LockJobInflight {
+    ticket: u64,
+    kind: LockKind,
+    already: Vec<LockInfo>,
+    waited: bool,
+    rx: Mutex<Receiver<LockReport>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for LockJobInflight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockJobInflight")
+            .field("ticket", &self.ticket)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+fn cancelled_lock() -> VcsError {
+    VcsError::new("cancelled", "the lock was cancelled")
+}
+
+fn refresh_busy(locks: &mut VcsLocks) {
+    let kind = locks
+        .lock_job
+        .as_ref()
+        .map(|job| job.kind)
+        .or_else(|| locks.lock_queue.front().map(|job| job.kind));
+    locks.busy = kind.map(|kind| match kind {
+        LockKind::Lock => "Locking...".to_string(),
+        LockKind::Unlock => "Unlocking...".to_string(),
+    });
+}
+
+fn enqueue_lock(
+    world: &mut World,
+    kind: LockKind,
+    paths: &[String],
+    wait: bool,
+) -> Result<Enqueued, VcsError> {
     if paths.is_empty() {
         return Err(VcsError::new("invalid_path", "no paths given"));
     }
-    let lfs = lfs(world)?;
-    world.get_resource_or_insert_with(VcsLocks::default).adopt(&lfs);
-    let mut taken = Vec::new();
-    for path in paths {
-        let path = super::git::clean_project_path(path)?;
-        if !lfs.is_lockable(&path)? {
-            return Err(VcsError::new(
-                "not_lockable",
-                format!("{path} is not marked lockable in .gitattributes"),
-            ));
-        }
-        let known = world
+    let scripted = world
+        .get_resource::<VcsLocks>()
+        .is_some_and(|locks| locks.script.is_some());
+    let available = world
+        .get_resource::<VcsLocks>()
+        .is_some_and(|locks| locks.available());
+    if !scripted && !available {
+        let opened = lfs(world)?;
+        world
+            .get_resource_or_insert_with(VcsLocks::default)
+            .adopt(&opened);
+    }
+    if !world
+        .get_resource::<VcsLocks>()
+        .is_some_and(|locks| locks.available())
+    {
+        let reason = world
             .get_resource::<VcsLocks>()
-            .and_then(|l| l.lock_of(&path).cloned());
-        if let Some(lock) = known {
-            if lock.mine {
-                taken.push(lock);
-                continue;
+            .and_then(|locks| match &locks.support {
+                LockSupport::Unavailable(reason) => Some(reason.clone()),
+                _ => None,
+            });
+        return Err(VcsError::new(
+            "locking_unavailable",
+            reason.unwrap_or_else(|| "File locking is not available".to_string()),
+        ));
+    }
+    let mut pending = Vec::new();
+    let mut already = Vec::new();
+    for raw in paths {
+        let path = super::git::clean_project_path(raw)?;
+        let decision = {
+            let locks = world
+                .get_resource::<VcsLocks>()
+                .ok_or_else(|| VcsError::new("locking_unavailable", "File locking is not available"))?;
+            match kind {
+                LockKind::Lock => {
+                    if !locks.is_lockable(&path) {
+                        Err(VcsError::new(
+                            "not_lockable",
+                            format!("{path} is not marked lockable in .gitattributes"),
+                        ))
+                    } else if let Some(lock) = locks.lock_of(&path) {
+                        if lock.mine {
+                            Ok(Some(lock.clone()))
+                        } else {
+                            Err(locked_by(&path, &lock.owner))
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                }
+                LockKind::Unlock => match locks.lock_of(&path).cloned() {
+                    Some(lock) if lock.mine => Ok(None),
+                    Some(lock) => Err(VcsError::new(
+                        "not_locked_by_you",
+                        format!(
+                            "{path} is locked by {}, not by you; it is never force-unlocked",
+                            lock.owner
+                        ),
+                    )),
+                    None => Err(VcsError::new(
+                        "not_locked_by_you",
+                        format!("{path} is not locked by you"),
+                    )),
+                },
             }
-            return Err(locked_by(&path, &lock.owner));
+        }?;
+        match decision {
+            Some(lock) => already.push(lock),
+            None => pending.push(path),
         }
-        world.get_resource_or_insert_with(VcsLocks::default).lock_calls += 1;
-        match lfs.lock(&path) {
-            Ok(lock) => {
-                let mut locks = world.get_resource_or_insert_with(VcsLocks::default);
-                locks.upsert(lock.clone());
-                locks
-                    .prompts
-                    .retain(|p| p != &LockPrompt::LockOnEdit(path.clone()));
-                taken.push(lock);
+    }
+    if pending.is_empty() {
+        let payload = match kind {
+            LockKind::Lock => LockPayload::Locked(already),
+            LockKind::Unlock => LockPayload::Unlocked(Vec::new()),
+        };
+        return Ok(Enqueued::Ready(payload));
+    }
+    let root = super::project_root(world);
+    let program = super::git_program(world);
+    let mut locks = world.remove_resource::<VcsLocks>().unwrap_or_default();
+    let ticket = locks.next_ticket;
+    locks.next_ticket = locks.next_ticket.saturating_add(1);
+    locks.lock_queue.push_back(QueuedLock {
+        ticket,
+        kind,
+        paths: pending,
+        already,
+        cancel: false,
+        waited: wait,
+    });
+    if locks.lock_job.is_none() {
+        spawn_lock_job(&mut locks, root, program);
+    }
+    refresh_busy(&mut locks);
+    world.insert_resource(locks);
+    Ok(Enqueued::Ticket(ticket))
+}
+
+fn spawn_lock_job(locks: &mut VcsLocks, root: Option<PathBuf>, program: GitProgram) {
+    if locks.lock_job.is_some() {
+        return;
+    }
+    while let Some(job) = locks.lock_queue.pop_front() {
+        if job.cancel {
+            let error = cancelled_lock();
+            locks.notice = Some((true, error.to_string()));
+            if job.waited {
+                locks.lock_results.insert(job.ticket, Err(error));
+            }
+            continue;
+        }
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let script = locks.script.clone();
+        let kind = job.kind;
+        let paths = job.paths.clone();
+        let root = root.clone();
+        let program = program.clone();
+        let spawned = std::thread::Builder::new()
+            .name("vcs-lock-op".into())
+            .spawn(move || {
+                let report = execute_lock_job(kind, paths, script, root, program, cancel_worker);
+                let _ = tx.send(report);
+            });
+        match spawned {
+            Ok(_) => {
+                locks.lock_job = Some(LockJobInflight {
+                    ticket: job.ticket,
+                    kind: job.kind,
+                    already: job.already,
+                    waited: job.waited,
+                    rx: Mutex::new(rx),
+                    cancel,
+                });
+                refresh_busy(locks);
+                return;
             }
             Err(error) => {
-                // The server refused: find out whether someone else holds it.
-                refresh_now(world);
-                if let Some(lock) = world
-                    .get_resource::<VcsLocks>()
-                    .and_then(|l| l.lock_of(&path).cloned())
-                    .filter(|l| !l.mine)
-                {
-                    return Err(locked_by(&path, &lock.owner));
+                let error = VcsError::new("lfs_failed", format!("could not start the lock worker: {error}"));
+                locks.notice = Some((true, error.to_string()));
+                if job.waited {
+                    locks.lock_results.insert(job.ticket, Err(error));
                 }
-                return Err(error);
             }
         }
     }
-    Ok(taken)
+    refresh_busy(locks);
+}
+
+fn execute_lock_job(
+    kind: LockKind,
+    paths: Vec<String>,
+    script: Option<LfsScript>,
+    root: Option<PathBuf>,
+    program: GitProgram,
+    cancel: Arc<AtomicBool>,
+) -> LockReport {
+    if let Some(script) = script {
+        return execute_script(kind, &paths, &script, &cancel);
+    }
+    execute_git(kind, &paths, root.as_deref(), &program, &cancel)
+}
+
+fn execute_script(kind: LockKind, paths: &[String], script: &LfsScript, cancel: &AtomicBool) -> LockReport {
+    let _ = script.entered.send(std::thread::current().id());
+    let reply = script.replies.lock().ok().and_then(|rx| rx.recv().ok());
+    if cancel.load(Ordering::Acquire) {
+        return LockReport {
+            calls: 0,
+            partial: Vec::new(),
+            unlocked: Vec::new(),
+            result: Err(cancelled_lock()),
+        };
+    }
+    match reply {
+        Some(LfsReply::Refuse { code, message }) => LockReport {
+            calls: 1,
+            partial: Vec::new(),
+            unlocked: Vec::new(),
+            result: Err(VcsError::new(code, message)),
+        },
+        Some(LfsReply::Lock { id, owner }) if kind == LockKind::Lock => {
+            script.applied.store(true, Ordering::Release);
+            let locks: Vec<LockInfo> = paths
+                .iter()
+                .map(|path| LockInfo {
+                    path: path.clone(),
+                    id: id.clone(),
+                    owner: owner.clone(),
+                    mine: true,
+                    locked_at: String::new(),
+                })
+                .collect();
+            LockReport {
+                calls: paths.len() as u64,
+                partial: locks.clone(),
+                unlocked: Vec::new(),
+                result: Ok(LockPayload::Locked(locks)),
+            }
+        }
+        Some(LfsReply::Unlock) if kind == LockKind::Unlock => {
+            script.applied.store(true, Ordering::Release);
+            LockReport {
+                calls: paths.len() as u64,
+                partial: Vec::new(),
+                unlocked: paths.to_vec(),
+                result: Ok(LockPayload::Unlocked(paths.to_vec())),
+            }
+        }
+        Some(_) => LockReport {
+            calls: 1,
+            partial: Vec::new(),
+            unlocked: Vec::new(),
+            result: Err(VcsError::new(
+                "lfs_failed",
+                "the scripted lock reply did not match the request",
+            )),
+        },
+        None => LockReport {
+            calls: 0,
+            partial: Vec::new(),
+            unlocked: Vec::new(),
+            result: Err(VcsError::new("lfs_failed", "the scripted lock backend closed")),
+        },
+    }
+}
+
+fn execute_git(
+    kind: LockKind,
+    paths: &[String],
+    root: Option<&Path>,
+    program: &GitProgram,
+    cancel: &AtomicBool,
+) -> LockReport {
+    let Some(root) = root else {
+        return LockReport {
+            calls: 0,
+            partial: Vec::new(),
+            unlocked: Vec::new(),
+            result: Err(VcsError::new("no_project", "no project is open")),
+        };
+    };
+    if cancel.load(Ordering::Acquire) {
+        return LockReport {
+            calls: 0,
+            partial: Vec::new(),
+            unlocked: Vec::new(),
+            result: Err(cancelled_lock()),
+        };
+    }
+    let lfs = match LfsLocks::open(root, program.clone()) {
+        Ok(lfs) => lfs,
+        Err(error) => {
+            return LockReport {
+                calls: 0,
+                partial: Vec::new(),
+                unlocked: Vec::new(),
+                result: Err(error),
+            };
+        }
+    };
+    let mut calls = 0u64;
+    let mut partial = Vec::new();
+    let mut unlocked = Vec::new();
+    for path in paths {
+        if cancel.load(Ordering::Acquire) {
+            return LockReport {
+                calls,
+                partial,
+                unlocked,
+                result: Err(cancelled_lock()),
+            };
+        }
+        calls += 1;
+        match kind {
+            LockKind::Lock => match lfs.lock(path) {
+                Ok(info) => {
+                    partial.push(info);
+                    if cancel.load(Ordering::Acquire) {
+                        return LockReport {
+                            calls,
+                            partial,
+                            unlocked,
+                            result: Err(cancelled_lock()),
+                        };
+                    }
+                }
+                Err(error) => {
+                    return LockReport {
+                        calls,
+                        partial,
+                        unlocked,
+                        result: Err(error),
+                    };
+                }
+            },
+            LockKind::Unlock => match lfs.unlock(path) {
+                Ok(()) => {
+                    unlocked.push(path.clone());
+                    if cancel.load(Ordering::Acquire) {
+                        return LockReport {
+                            calls,
+                            partial,
+                            unlocked,
+                            result: Err(cancelled_lock()),
+                        };
+                    }
+                }
+                Err(error) => {
+                    return LockReport {
+                        calls,
+                        partial,
+                        unlocked,
+                        result: Err(error),
+                    };
+                }
+            },
+        }
+    }
+    let result = match kind {
+        LockKind::Lock => Ok(LockPayload::Locked(partial.clone())),
+        LockKind::Unlock => Ok(LockPayload::Unlocked(unlocked.clone())),
+    };
+    LockReport {
+        calls,
+        partial,
+        unlocked,
+        result,
+    }
+}
+
+fn take_lock_report(locks: &mut VcsLocks, block: bool) -> bool {
+    enum Verdict {
+        Report(LockReport),
+        Gone,
+    }
+    let verdict = {
+        let Some(job) = locks.lock_job.as_ref() else {
+            return false;
+        };
+        let Ok(rx) = job.rx.lock() else {
+            return false;
+        };
+        if block {
+            match rx.recv() {
+                Ok(report) => Verdict::Report(report),
+                Err(_) => Verdict::Gone,
+            }
+        } else {
+            match rx.try_recv() {
+                Ok(report) => Verdict::Report(report),
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => Verdict::Gone,
+            }
+        }
+    };
+    let Some(job) = locks.lock_job.take() else {
+        return false;
+    };
+    let report = match verdict {
+        Verdict::Report(report) => report,
+        Verdict::Gone => LockReport {
+            calls: 0,
+            partial: Vec::new(),
+            unlocked: Vec::new(),
+            result: Err(VcsError::new(
+                "lfs_failed",
+                "the lock worker stopped without an answer",
+            )),
+        },
+    };
+    apply_report(locks, &job, report);
+    true
+}
+
+fn apply_report(locks: &mut VcsLocks, job: &LockJobInflight, report: LockReport) {
+    match job.kind {
+        LockKind::Lock => locks.lock_calls += report.calls,
+        LockKind::Unlock => locks.unlock_calls += report.calls,
+    }
+    // A list read that started before this call would put the old locks back: read once more.
+    if locks.inflight.is_some() && !(report.partial.is_empty() && report.unlocked.is_empty()) {
+        locks.requests += 1;
+    }
+    for lock in &report.partial {
+        locks.upsert(lock.clone());
+        locks
+            .prompts
+            .retain(|prompt| !matches!(prompt, LockPrompt::LockOnEdit(path) if path == &lock.path));
+    }
+    for path in &report.unlocked {
+        locks.locks.retain(|lock| lock.path != *path);
+        locks.unlock_offer.retain(|offer| offer != path);
+    }
+    let result = match report.result {
+        Ok(LockPayload::Locked(mut got)) => {
+            for info in &job.already {
+                if !got.iter().any(|lock| lock.path == info.path) {
+                    got.push(info.clone());
+                }
+            }
+            Ok(LockPayload::Locked(got))
+        }
+        other => other,
+    };
+    locks.notice = Some(match &result {
+        Ok(LockPayload::Locked(locks_taken)) => (false, format!("Locked {} file(s)", locks_taken.len())),
+        Ok(LockPayload::Unlocked(paths)) => (false, format!("Unlocked {} file(s)", paths.len())),
+        Err(error) => (true, error.to_string()),
+    });
+    if job.waited {
+        locks.lock_results.insert(job.ticket, result);
+    }
+    refresh_busy(locks);
+}
+
+fn pump_lock_jobs(world: &mut World) {
+    let root = super::project_root(world);
+    let program = super::git_program(world);
+    loop {
+        let mut locks = world.remove_resource::<VcsLocks>().unwrap_or_default();
+        if locks.lock_job.is_none() {
+            spawn_lock_job(&mut locks, root.clone(), program.clone());
+        }
+        if locks.lock_job.is_none() {
+            publish_write_guard(&mut locks, root.as_deref());
+            world.insert_resource(locks);
+            break;
+        }
+        let got = take_lock_report(&mut locks, false);
+        publish_write_guard(&mut locks, root.as_deref());
+        let more = locks.lock_job.is_none() && !locks.lock_queue.is_empty();
+        world.insert_resource(locks);
+        if !got || !more {
+            break;
+        }
+    }
+}
+
+fn take_lock_result(world: &mut World, ticket: u64) -> Result<LockPayload, VcsError> {
+    let mut locks = world.remove_resource::<VcsLocks>().unwrap_or_default();
+    let result = locks
+        .lock_results
+        .remove(&ticket)
+        .unwrap_or_else(|| Err(VcsError::new("lfs_failed", "the lock job ended without a result")));
+    world.insert_resource(locks);
+    result
+}
+
+fn lock_op_notice(world: &mut World, kind: LockKind, paths: &[String]) -> Result<Option<String>, VcsError> {
+    match enqueue_lock(world, kind, paths, false)? {
+        Enqueued::Ready(LockPayload::Locked(locks)) => Ok(Some(format!("Locked {} file(s)", locks.len()))),
+        Enqueued::Ready(LockPayload::Unlocked(paths)) => {
+            Ok(Some(format!("Unlocked {} file(s)", paths.len())))
+        }
+        Enqueued::Ticket(_) => Ok(Some(match kind {
+            LockKind::Lock => "Locking...".to_string(),
+            LockKind::Unlock => "Unlocking...".to_string(),
+        })),
+    }
+}
+
+/// Locks project paths; answers the locks taken. A path someone else holds answers
+/// `locked_by_other`. The `git lfs lock` calls run on a worker; this function waits for them
+/// so `editor.vcs_lock` still answers in one call.
+///
+/// # Errors
+/// `locking_unavailable`, `invalid_path`, `not_lockable`, `locked_by_other`, `lfs_failed` or
+/// `cancelled`.
+pub fn lock_paths(world: &mut World, paths: &[String]) -> Result<Vec<LockInfo>, VcsError> {
+    match enqueue_lock(world, LockKind::Lock, paths, true)? {
+        Enqueued::Ready(LockPayload::Locked(locks)) => Ok(locks),
+        Enqueued::Ready(LockPayload::Unlocked(_)) => Ok(Vec::new()),
+        Enqueued::Ticket(ticket) => {
+            finish_lock_jobs(world);
+            match take_lock_result(world, ticket)? {
+                LockPayload::Locked(locks) => Ok(locks),
+                LockPayload::Unlocked(_) => Ok(Vec::new()),
+            }
+        }
+    }
 }
 
 fn locked_by(path: &str, owner: &str) -> VcsError {
@@ -1044,48 +1739,23 @@ fn locked_by(path: &str, owner: &str) -> VcsError {
     )
 }
 
-/// Releases the user's locks of project paths; answers the paths unlocked.
+/// Releases the user's locks of project paths; answers the paths unlocked. `git lfs unlock`
+/// runs on the worker; this function waits so `editor.vcs_unlock` still answers in one call.
 ///
 /// # Errors
-/// `locking_unavailable`, `invalid_path`, `not_locked_by_you` or `lfs_failed`.
+/// `locking_unavailable`, `invalid_path`, `not_locked_by_you`, `lfs_failed` or `cancelled`.
 pub fn unlock_paths(world: &mut World, paths: &[String]) -> Result<Vec<String>, VcsError> {
-    if paths.is_empty() {
-        return Err(VcsError::new("invalid_path", "no paths given"));
-    }
-    let lfs = lfs(world)?;
-    world.get_resource_or_insert_with(VcsLocks::default).adopt(&lfs);
-    let mut done = Vec::new();
-    for path in paths {
-        let path = super::git::clean_project_path(path)?;
-        let known = world
-            .get_resource::<VcsLocks>()
-            .and_then(|l| l.lock_of(&path).cloned());
-        match known {
-            Some(lock) if lock.mine => {}
-            Some(lock) => {
-                return Err(VcsError::new(
-                    "not_locked_by_you",
-                    format!(
-                        "{path} is locked by {}, not by you; it is never force-unlocked",
-                        lock.owner
-                    ),
-                ));
-            }
-            None => {
-                return Err(VcsError::new(
-                    "not_locked_by_you",
-                    format!("{path} is not locked by you"),
-                ));
+    match enqueue_lock(world, LockKind::Unlock, paths, true)? {
+        Enqueued::Ready(LockPayload::Unlocked(paths)) => Ok(paths),
+        Enqueued::Ready(LockPayload::Locked(_)) => Ok(Vec::new()),
+        Enqueued::Ticket(ticket) => {
+            finish_lock_jobs(world);
+            match take_lock_result(world, ticket)? {
+                LockPayload::Unlocked(paths) => Ok(paths),
+                LockPayload::Locked(_) => Ok(Vec::new()),
             }
         }
-        world.get_resource_or_insert_with(VcsLocks::default).unlock_calls += 1;
-        lfs.unlock(&path)?;
-        let mut locks = world.get_resource_or_insert_with(VcsLocks::default);
-        locks.locks.retain(|l| l.path != path);
-        locks.unlock_offer.retain(|p| p != &path);
-        done.push(path);
     }
-    Ok(done)
 }
 
 /// Releases every lock of the user; answers the paths unlocked.
@@ -1344,17 +2014,28 @@ pub fn apply(world: &mut World) {
     for op in ops {
         let result: Result<Option<String>, VcsError> = match op {
             LockOp::Refresh => {
-                refresh_now(world);
+                request_refresh(world);
                 Ok(None)
             }
-            LockOp::Lock(paths) => {
-                lock_paths(world, &paths).map(|l| Some(format!("Locked {} file(s)", l.len())))
-            }
-            LockOp::Unlock(paths) => {
-                unlock_paths(world, &paths).map(|d| Some(format!("Unlocked {} file(s)", d.len())))
-            }
+            LockOp::Lock(paths) => lock_op_notice(world, LockKind::Lock, &paths),
+            LockOp::Unlock(paths) => lock_op_notice(world, LockKind::Unlock, &paths),
             LockOp::UnlockAllMine => {
-                unlock_all_mine(world).map(|d| Some(format!("Unlocked {} file(s)", d.len())))
+                let mine: Vec<String> = world
+                    .get_resource::<VcsLocks>()
+                    .map(|locks| {
+                        locks
+                            .locks
+                            .iter()
+                            .filter(|lock| lock.mine)
+                            .map(|lock| lock.path.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if mine.is_empty() {
+                    unlock_all_mine(world).map(|done| Some(format!("Unlocked {} file(s)", done.len())))
+                } else {
+                    lock_op_notice(world, LockKind::Unlock, &mine)
+                }
             }
             LockOp::Dismiss => {
                 if let Some(mut locks) = world.get_resource_mut::<VcsLocks>() {
@@ -1689,6 +2370,7 @@ pub fn rpc_error(error: &VcsError) -> RpcError {
         ),
         "not_locked_by_you" => (NOT_FOUND, "editor.vcs_locks lists your locks (mine)"),
         "lfs_failed" => (UNSUPPORTED, "see the message (git lfs's own error)"),
+        "cancelled" => (UNSUPPORTED, "the lock was cancelled before the cache was updated"),
         _ => return super::agent::rpc_error(error),
     };
     RpcError::new(code, error.code, error.message.clone(), hint)

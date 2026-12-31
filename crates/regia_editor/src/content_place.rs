@@ -297,9 +297,10 @@ fn placeable_file(project_root: &Path, path: &str) -> Result<std::path::PathBuf,
     Ok(full)
 }
 
-/// Spawns the mesh, prefab or sound at `path` with its origin at the world point `at`, as one
-/// undo step. Under `parent` its local transform puts it at `at` in the parent's space and it
-/// joins the parent's level; without one it lands at the level root of the active level.
+/// Spawns the mesh, prefab or sound at `path` as one undo step. Under `parent` its local
+/// transform puts the world point `at` in the parent's space and it joins the parent's level.
+/// Without one it lands at the level root of the active level, and the stored translation is
+/// `at` in that level's file meters.
 ///
 /// # Errors
 /// `place_not_placeable`, `place_asset_not_found` or `place_spawn_failed`.
@@ -318,7 +319,7 @@ pub fn place_asset(
         Some(parent) => {
             Transform::from_affine(world_affine(world, parent).inverse() * placed.compute_affine())
         }
-        None => placed,
+        None => Transform::from_translation(crate::level_io::file_meters_of_viewport_point(world, at)),
     };
     let level = match parent {
         Some(parent) => world.get::<LevelMember>(parent).map(LevelMember::level),
@@ -332,7 +333,7 @@ pub fn place_asset(
             entities: vec![root.to_bits()],
             snapshot: None,
         };
-        command.apply(world);
+        command.apply_or_unwind(world);
         crate::undo_agent::push_discrete(world, Box::new(command));
         return Ok(root);
     }
@@ -410,7 +411,7 @@ fn assign_material(world: &mut World, material: &str, targets: &[Entity]) -> Res
             continue;
         }
         let value: Box<dyn PartialReflect> = Box::new(material.to_string());
-        let mut command =
+        let command =
             SetProperty::capture(world, *entity, "MeshSource", "material", value).map_err(|err| {
                 group.revert(world);
                 PanelError::new(
@@ -422,8 +423,7 @@ fn assign_material(world: &mut World, material: &str, targets: &[Entity]) -> Res
                     ),
                 )
             })?;
-        command.apply(world);
-        group.push(Box::new(command));
+        crate::command::apply_next(world, &mut group.commands, Box::new(command));
     }
     let count = group.commands.len();
     if count > 0 {
@@ -523,14 +523,14 @@ pub fn make_material_from_texture(
     let rel = crate::content::create_asset(project_root, crate::content::NewAssetKind::Material, &rel)
         .map_err(failed)?;
     let full = project_root.join(&rel);
-    let bytes = std::fs::read(&full).map_err(|err| failed(err.to_string()))?;
+    let bytes = regia_agent::confined_fs::read(&full).map_err(|err| failed(err.to_string()))?;
     let mut material =
         regia_asset::MaterialAssetRon::from_ron(&bytes).map_err(|err| failed(err.to_string()))?;
     // Texture slots name paths under `assets/`.
     let slot = texture.strip_prefix("assets/").unwrap_or(texture).to_string();
     material.base.base_color_map = Some(regia_asset::TextureSlot::Path(slot));
     let text = material.to_ron_string().map_err(|err| failed(err.to_string()))?;
-    std::fs::write(&full, text).map_err(|err| failed(err.to_string()))?;
+    regia_agent::confined_fs::write(&full, text).map_err(|err| failed(err.to_string()))?;
     let assigned = match target.filter(|entity| world.get_entity(*entity).is_ok()) {
         Some(target) => {
             let targets = material_targets(world, target, whole_object);
@@ -726,16 +726,12 @@ fn replace_one(
     }
     // The children step out first so the despawn leaves them alive.
     for child in &children {
-        let mut command = Reparent::capture(world, *child, None);
-        command.apply(world);
-        group.push(Box::new(command));
+        let command = Reparent::capture(world, *child, None);
+        crate::command::apply_next(world, &mut group.commands, Box::new(command));
     }
-    let mut despawn = DespawnEntities {
-        entities: vec![old.to_bits()],
-        snapshot: None,
-    };
-    despawn.apply(world);
-    group.push(Box::new(despawn));
+    let despawn =
+        DespawnEntities::prepared(world, vec![old.to_bits()]).map_err(|err| spawn_failed(err.reason))?;
+    crate::command::apply_next(world, &mut group.commands, Box::new(despawn));
     // The replacement spawns with the old guid: the despawn's burial record then gives it the old
     // parent, sibling place and level, and maps the old id to it for earlier undo entries.
     let new = if kind_of_path(path) == ContentKind::Prefab {
@@ -745,12 +741,11 @@ fn replace_one(
             world.entity_mut(root).insert(folder);
         }
         crate::command::exhume_guids(world, &[guid]);
-        let mut command = SpawnedRoots {
+        let command = SpawnedRoots {
             entities: vec![root.to_bits()],
             snapshot: None,
         };
-        command.apply(world);
-        group.push(Box::new(command));
+        crate::command::apply_next(world, &mut group.commands, Box::new(command));
         root
     } else {
         let mut command = spawn_command(world, path, full, guid, transform)?;
@@ -764,9 +759,8 @@ fn replace_one(
         entity_of_guid(world, guid).ok_or_else(|| spawn_failed(path))?
     };
     for child in &children {
-        let mut command = Reparent::capture(world, *child, Some(new));
-        command.apply(world);
-        group.push(Box::new(command));
+        let command = Reparent::capture(world, *child, Some(new));
+        crate::command::apply_next(world, &mut group.commands, Box::new(command));
     }
     let new_guid = world.get::<EntityGuid>(new).map_or(guid, |id| id.0);
     Ok(Replaced {

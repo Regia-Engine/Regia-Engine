@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // Ported from Jolt Physics (https://github.com/jrouwe/JoltPhysics, commit 879106b09be5a88bc68a6316ee5acabd5d28934b),
 // Jolt/Geometry/Ellipse.h, Jolt/Math/Quat.inl (GetSwingTwist, GetTwist) and
-// Jolt/Physics/Constraints/ConstraintPart/{Point,Axis,Angle,RotationEuler,SwingTwist}ConstraintPart.h,
+// Jolt/Physics/Constraints/ConstraintPart/{Point,Axis,Angle,RotationEuler,SwingTwist,Gear,RackAndPinion,DualAxis}ConstraintPart.h,
 // MIT licence.
 //! Reusable Soft Step constraint parts ported from Jolt's constraint geometry.
 //!
@@ -151,6 +151,21 @@ pub fn twist_angle_x(q_twist: Quaternion, math: &dyn DetMath) -> f32 {
         DetMath::atan2(math, q_twist.v.x, q_twist.s)
     };
     2.0 * half
+}
+
+/// The angle `short` moved by whole turns to the one nearest `reference`.
+///
+/// [`twist_angle_x`] only knows an angle up to a whole turn. A caller that follows a body through
+/// a step passes its last value as `reference`, so a body that turns more than half a turn in the
+/// step keeps its true angle.
+#[must_use]
+pub fn unwrap_near(short: f32, reference: f32) -> f32 {
+    let turns = ((reference - short) / (2.0 * PI) + 0.5).floor();
+    if turns == 0.0 || !turns.is_finite() {
+        short
+    } else {
+        short + turns * (2.0 * PI)
+    }
 }
 
 /// Build a unit quaternion from an orthonormal right-handed basis `(x, y, z)` (columns of the
@@ -1905,5 +1920,411 @@ impl Field for SwingTwistPart {
         self.swing_z_lower.mix(m);
         self.swing_z_upper.mix(m);
         self.swing_cone_axis.hash_into(m);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// GearPart (Jolt GearConstraintPart in Soft Step).
+// ---------------------------------------------------------------------------------------------------
+
+/// 1-DOF coupled angular soft constraint part (`C_dot = a · w_a + ratio * (b · w_b)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GearPart {
+    /// Accumulated scalar constraint impulse (`N*m*s`).
+    pub total_lambda: f32,
+}
+
+impl GearPart {
+    /// Zero the warm-start impulse.
+    pub fn reset(&mut self) {
+        self.total_lambda = 0.0;
+    }
+
+    #[inline]
+    fn gear_mass(p: &Prep, axis_a: Vec3, axis_b: Vec3, ratio: f32) -> (Vec3, Vec3, f32) {
+        let g_a = p.inv_i_a.mul_v(axis_a);
+        let g_b = p.inv_i_b.mul_v(axis_b);
+        let k = axis_a.dot(g_a) + ratio * ratio * axis_b.dot(g_b);
+        let eff_mass = if k > TINY_SQ { 1.0 / k } else { 0.0 };
+        (g_a, g_b, eff_mass)
+    }
+
+    #[inline]
+    fn apply(a: &mut BodyState, b: &mut BodyState, g_a: Vec3, g_b: Vec3, ratio: f32, delta: f32) {
+        if delta == 0.0 {
+            return;
+        }
+        a.w = mul_add(a.w, delta, g_a);
+        b.w = mul_add(b.w, delta * ratio, g_b);
+    }
+
+    /// Apply the accumulated gear impulse at the start of a substep.
+    pub(crate) fn warm_start(
+        &self,
+        p: &Prep,
+        a: &mut BodyState,
+        b: &mut BodyState,
+        axis_a: Vec3,
+        axis_b: Vec3,
+        ratio: f32,
+    ) {
+        if self.total_lambda == 0.0 {
+            return;
+        }
+        let g_a = p.inv_i_a.mul_v(axis_a);
+        let g_b = p.inv_i_b.mul_v(axis_b);
+        Self::apply(a, b, g_a, g_b, ratio, self.total_lambda);
+    }
+
+    /// Solve (`use_bias = true`) or relax (`use_bias = false`) the gear row driving
+    /// `a · w_a + ratio * (b · w_b) = 0` and phase error `c` to zero.
+    pub(crate) fn solve(
+        &mut self,
+        p: &Prep,
+        bodies: (&mut BodyState, &mut BodyState),
+        axes: (Vec3, Vec3),
+        ratio: f32,
+        c: f32,
+        use_bias: bool,
+    ) {
+        let (a, b) = bodies;
+        let (axis_a, axis_b) = axes;
+        let (g_a, g_b, eff_mass) = Self::gear_mass(p, axis_a, axis_b, ratio);
+        if eff_mass == 0.0 {
+            self.total_lambda = 0.0;
+            return;
+        }
+        let cdot = axis_a.dot(a.w) + ratio * axis_b.dot(b.w);
+        let (bias, ms, is) = if use_bias {
+            (
+                p.softness.bias_rate * c,
+                p.softness.mass_scale,
+                p.softness.impulse_scale,
+            )
+        } else {
+            (0.0, 1.0, 0.0)
+        };
+        let delta = -ms * eff_mass * (cdot + bias) - is * self.total_lambda;
+        self.total_lambda += delta;
+        Self::apply(a, b, g_a, g_b, ratio, delta);
+    }
+}
+
+impl Field for GearPart {
+    fn put(&self, w: &mut DetWriter) {
+        w.f32(self.total_lambda);
+    }
+    fn get(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Ok(Self {
+            total_lambda: r.f32()?,
+        })
+    }
+    fn mix(&self, m: &mut Mix) {
+        m.f32(self.total_lambda);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// RackAndPinionPart (Jolt RackAndPinionConstraintPart in Soft Step).
+// ---------------------------------------------------------------------------------------------------
+
+/// 1-DOF rotation-to-translation soft constraint part (`C_dot = a · w_a - ratio * (b · v_b)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RackAndPinionPart {
+    /// Accumulated scalar constraint impulse (`N*m*s` on pinion, scaled by `ratio` to `N*s` on rack).
+    pub total_lambda: f32,
+}
+
+impl RackAndPinionPart {
+    /// Zero the warm-start impulse.
+    pub fn reset(&mut self) {
+        self.total_lambda = 0.0;
+    }
+
+    #[inline]
+    fn rack_mass(p: &Prep, hinge_axis: Vec3, ratio: f32) -> (Vec3, f32) {
+        let g_a = p.inv_i_a.mul_v(hinge_axis);
+        let k = hinge_axis.dot(g_a) + ratio * ratio * p.inv_mass_b;
+        let eff_mass = if k > TINY_SQ { 1.0 / k } else { 0.0 };
+        (g_a, eff_mass)
+    }
+
+    #[inline]
+    fn apply(
+        p: &Prep,
+        a: &mut BodyState,
+        b: &mut BodyState,
+        g_a: Vec3,
+        slider_axis: Vec3,
+        ratio: f32,
+        delta: f32,
+    ) {
+        if delta == 0.0 {
+            return;
+        }
+        a.w = mul_add(a.w, delta, g_a);
+        b.v = mul_sub(b.v, delta * ratio * p.inv_mass_b, slider_axis);
+    }
+
+    /// Apply the accumulated rack-and-pinion impulse at the start of a substep.
+    pub(crate) fn warm_start(
+        &self,
+        p: &Prep,
+        a: &mut BodyState,
+        b: &mut BodyState,
+        hinge_axis: Vec3,
+        slider_axis: Vec3,
+        ratio: f32,
+    ) {
+        if self.total_lambda == 0.0 {
+            return;
+        }
+        let g_a = p.inv_i_a.mul_v(hinge_axis);
+        Self::apply(p, a, b, g_a, slider_axis, ratio, self.total_lambda);
+    }
+
+    /// Solve (`use_bias = true`) or relax (`use_bias = false`) the rack-and-pinion row driving
+    /// `hinge_axis · w_a - ratio * (slider_axis · v_b) = 0` and phase error `c` to zero.
+    pub(crate) fn solve(
+        &mut self,
+        p: &Prep,
+        bodies: (&mut BodyState, &mut BodyState),
+        axes: (Vec3, Vec3),
+        ratio: f32,
+        c: f32,
+        use_bias: bool,
+    ) {
+        let (a, b) = bodies;
+        let (hinge_axis, slider_axis) = axes;
+        let (g_a, eff_mass) = Self::rack_mass(p, hinge_axis, ratio);
+        if eff_mass == 0.0 {
+            self.total_lambda = 0.0;
+            return;
+        }
+        let cdot = hinge_axis.dot(a.w) - ratio * slider_axis.dot(b.v);
+        let (bias, ms, is) = if use_bias {
+            (
+                p.softness.bias_rate * c,
+                p.softness.mass_scale,
+                p.softness.impulse_scale,
+            )
+        } else {
+            (0.0, 1.0, 0.0)
+        };
+        let delta = -ms * eff_mass * (cdot + bias) - is * self.total_lambda;
+        self.total_lambda += delta;
+        Self::apply(p, a, b, g_a, slider_axis, ratio, delta);
+    }
+}
+
+impl Field for RackAndPinionPart {
+    fn put(&self, w: &mut DetWriter) {
+        w.f32(self.total_lambda);
+    }
+    fn get(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Ok(Self {
+            total_lambda: r.f32()?,
+        })
+    }
+    fn mix(&self, m: &mut Mix) {
+        m.f32(self.total_lambda);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// DualAxisPart (Jolt DualAxisConstraintPart in Soft Step).
+// ---------------------------------------------------------------------------------------------------
+
+/// World-space geometry for one substep of a [`DualAxisPart`] row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DualAxisGeom {
+    /// Body A anchor offset from body A center of mass (`r_a`).
+    pub r_a: Vec3,
+    /// Unit rope direction on side A (pointing from fixed point A to anchor A).
+    pub n_a: Vec3,
+    /// Body B anchor offset from body B center of mass (`r_b`).
+    pub r_b: Vec3,
+    /// Unit rope direction on side B (pointing from fixed point B to anchor B).
+    pub n_b: Vec3,
+    /// Pulley mechanical advantage ratio (`L = len_a + ratio * len_b`).
+    pub ratio: f32,
+}
+
+/// 1-DOF dual-axis linear soft constraint part (`C_dot = n_a · v_pa + ratio * (n_b · v_pb)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DualAxisPart {
+    /// Accumulated scalar rope impulse (`N*s` on side A, scaled by `ratio` on side B).
+    pub total_lambda: f32,
+}
+
+impl DualAxisPart {
+    /// Zero the warm-start impulse.
+    pub fn reset(&mut self) {
+        self.total_lambda = 0.0;
+    }
+
+    #[inline]
+    fn dual_mass(p: &Prep, g: DualAxisGeom) -> (Vec3, Vec3, Vec3, Vec3, f32) {
+        let s_a = g.r_a.cross(g.n_a);
+        let s_b = g.r_b.cross(g.n_b);
+        let inv_ia_sa = p.inv_i_a.mul_v(s_a);
+        let inv_ib_sb = p.inv_i_b.mul_v(s_b);
+        let r2 = g.ratio * g.ratio;
+        let k_a = p.inv_mass_a * g.n_a.length_squared() + s_a.dot(inv_ia_sa);
+        let k_b = p.inv_mass_b * g.n_b.length_squared() + s_b.dot(inv_ib_sb);
+        let k = k_a + r2 * k_b;
+        let eff_mass = if k > TINY_SQ { 1.0 / k } else { 0.0 };
+        (s_a, s_b, inv_ia_sa, inv_ib_sb, eff_mass)
+    }
+
+    #[inline]
+    fn apply(
+        p: &Prep,
+        a: &mut BodyState,
+        b: &mut BodyState,
+        g: DualAxisGeom,
+        inv_ia_sa: Vec3,
+        inv_ib_sb: Vec3,
+        delta: f32,
+    ) {
+        if delta == 0.0 {
+            return;
+        }
+        a.v = mul_add(a.v, delta * p.inv_mass_a, g.n_a);
+        a.w = mul_add(a.w, delta, inv_ia_sa);
+        let delta_b = delta * g.ratio;
+        b.v = mul_add(b.v, delta_b * p.inv_mass_b, g.n_b);
+        b.w = mul_add(b.w, delta_b, inv_ib_sb);
+    }
+
+    /// Apply the accumulated dual-axis impulse at the start of a substep.
+    pub(crate) fn warm_start(&self, p: &Prep, a: &mut BodyState, b: &mut BodyState, g: DualAxisGeom) {
+        if self.total_lambda == 0.0 {
+            return;
+        }
+        let s_a = g.r_a.cross(g.n_a);
+        let s_b = g.r_b.cross(g.n_b);
+        let inv_ia_sa = p.inv_i_a.mul_v(s_a);
+        let inv_ib_sb = p.inv_i_b.mul_v(s_b);
+        Self::apply(p, a, b, g, inv_ia_sa, inv_ib_sb, self.total_lambda);
+    }
+
+    /// Solve (`use_bias = true`) or relax (`use_bias = false`) a bilateral locked pulley row
+    /// driving `L - target = c` to zero.
+    pub(crate) fn solve_locked(
+        &mut self,
+        p: &Prep,
+        a: &mut BodyState,
+        b: &mut BodyState,
+        g: DualAxisGeom,
+        c: f32,
+        use_bias: bool,
+    ) {
+        let (s_a, s_b, inv_ia_sa, inv_ib_sb, eff_mass) = Self::dual_mass(p, g);
+        if eff_mass == 0.0 {
+            self.total_lambda = 0.0;
+            return;
+        }
+        let cdot = g.n_a.dot(a.v) + s_a.dot(a.w) + g.ratio * (g.n_b.dot(b.v) + s_b.dot(b.w));
+        let (bias, ms, is) = if use_bias {
+            (
+                p.softness.bias_rate * c,
+                p.softness.mass_scale,
+                p.softness.impulse_scale,
+            )
+        } else {
+            (0.0, 1.0, 0.0)
+        };
+        let delta = -ms * eff_mass * (cdot + bias) - is * self.total_lambda;
+        self.total_lambda += delta;
+        Self::apply(p, a, b, g, inv_ia_sa, inv_ib_sb, delta);
+    }
+
+    /// Solve a one-sided upper-length limit (`L <= max_length`), clamping impulse to `(-inf, 0]`.
+    pub(crate) fn solve_upper_limit(
+        &mut self,
+        p: &Prep,
+        bodies: (&mut BodyState, &mut BodyState),
+        g: DualAxisGeom,
+        gap_c: f32,
+        inv_h: f32,
+        use_bias: bool,
+    ) {
+        let (a, b) = bodies;
+        let (s_a, s_b, inv_ia_sa, inv_ib_sb, eff_mass) = Self::dual_mass(p, g);
+        if eff_mass == 0.0 {
+            self.total_lambda = 0.0;
+            return;
+        }
+        let cdot = g.n_a.dot(a.v) + s_a.dot(a.w) + g.ratio * (g.n_b.dot(b.v) + s_b.dot(b.w));
+        let (bias, ms, is) = limit_coefficients(gap_c, use_bias, p.softness, inv_h);
+        // `gap_c = max_length - L`, so `d(gap_c)/dt = -cdot`; negate impulse sign for `[0, +inf)` clamping.
+        let old_pos = -self.total_lambda;
+        let raw_pos = -ms * eff_mass * (-cdot + bias) - is * old_pos;
+        let new_pos = det_max(0.0, old_pos + raw_pos);
+        let new_lambda = -new_pos;
+        let delta = new_lambda - self.total_lambda;
+        self.total_lambda = new_lambda;
+        Self::apply(p, a, b, g, inv_ia_sa, inv_ib_sb, delta);
+    }
+
+    /// Solve a one-sided lower-length limit (`L >= min_length`), clamping impulse to `[0, +inf)`.
+    pub(crate) fn solve_lower_limit(
+        &mut self,
+        p: &Prep,
+        bodies: (&mut BodyState, &mut BodyState),
+        g: DualAxisGeom,
+        gap_c: f32,
+        inv_h: f32,
+        use_bias: bool,
+    ) {
+        let (a, b) = bodies;
+        let (s_a, s_b, inv_ia_sa, inv_ib_sb, eff_mass) = Self::dual_mass(p, g);
+        if eff_mass == 0.0 {
+            self.total_lambda = 0.0;
+            return;
+        }
+        let cdot = g.n_a.dot(a.v) + s_a.dot(a.w) + g.ratio * (g.n_b.dot(b.v) + s_b.dot(b.w));
+        let (bias, ms, is) = limit_coefficients(gap_c, use_bias, p.softness, inv_h);
+        let old = self.total_lambda;
+        let raw = -ms * eff_mass * (cdot + bias) - is * old;
+        let new = det_max(0.0, old + raw);
+        let delta = new - old;
+        self.total_lambda = new;
+        Self::apply(p, a, b, g, inv_ia_sa, inv_ib_sb, delta);
+    }
+}
+
+impl Field for DualAxisPart {
+    fn put(&self, w: &mut DetWriter) {
+        w.f32(self.total_lambda);
+    }
+    fn get(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Ok(Self {
+            total_lambda: r.f32()?,
+        })
+    }
+    fn mix(&self, m: &mut Mix) {
+        m.f32(self.total_lambda);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_angle_is_unwrapped_to_the_turn_nearest_the_reference() {
+        let turn = 2.0 * PI;
+        for (short, reference, want) in [
+            (1.0, 1.2, 1.0),
+            (-3.0, 3.1, turn - 3.0),
+            (3.0, -3.1, 3.0 - turn),
+            (0.5, 2.0 * turn, 2.0 * turn + 0.5),
+        ] {
+            let got = unwrap_near(short, reference);
+            assert!((got - want).abs() < 1.0e-5, "{short} near {reference}: {got}");
+        }
+        assert_eq!(unwrap_near(0.25, f32::NAN), 0.25);
     }
 }

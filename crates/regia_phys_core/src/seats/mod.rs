@@ -38,8 +38,8 @@
 //! these stages in order:
 //!
 //! 1. **Tick advance.** `tick ← tick.saturating_add(1)`. Sample `carrier_pose` from `pose.before`
-//!    or `pose.after` according to `config.pose_sample`. Record `existing_ejectees = ejectees.len()`
-//!    so newly launched ejectees keep their exact launch pose/velocity on the launch tick and start
+//!    or `pose.after` according to `config.pose_sample`. Count the ejectees launched
+//!    this tick: they keep their exact launch pose/velocity on the launch tick and start
 //!    ballistic flight on the next tick.
 //! 2. **In-progress timers.** For each seat `0..seats.len()` (when `!destroyed`), advance
 //!    `Boarding` and `Leaving` countdowns; `remaining_ticks <= 1` completes the transition.
@@ -50,7 +50,7 @@
 //!    `SetSeatEnabled`, `ClearLandedEjectees`).
 //! 5. **Seat world poses & mounts.** For each seat `0..seats.len()`, compute
 //!    `anchor = compose(sampled, seat.local_frame)` and step any articulated [`crate::mount::MountSettings`].
-//! 6. **Ejectee flight & landing.** For each ejectee in `0..existing_ejectees` still `Airborne`,
+//! 6. **Ejectee flight & landing.** For each ejectee not launched this tick and still `Airborne`,
 //!    call [`step_ejectee`] in ascending ejection order and emit [`SeatEvent::Landed`] on touchdown.
 //! 7. **Escape hatch & report.** Call [`SeatHooks::adjust_state`], verify every stored float is
 //!    finite, sum `total_payload_mass` in ascending seat order, and return [`SeatStepReport`].

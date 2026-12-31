@@ -30,6 +30,13 @@ thread_local! {
     /// first. A bridge compile (a `state_tree` node's asset, a state tree's `bt:` task) runs to
     /// completion inside the enclosing `compile_with`, so this stack is exactly the chain of
     /// enclosing trees — the recursion `tick` would build at run time.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COMPILE_HEIGHTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -484,6 +491,8 @@ pub struct BtTaskRegistry {
     constructors: std::collections::BTreeMap<String, Box<dyn Fn() -> Box<dyn BtTask> + Send + Sync>>,
     /// Task paths marked presentation (logic graphs run them on a peer without authority too).
     presentation: std::collections::BTreeSet<String>,
+    /// Task path → its documentation (spec 143 § 4.3).
+    docs: std::collections::BTreeMap<String, crate::task::TaskDoc>,
 }
 
 impl BtTaskRegistry {
@@ -514,6 +523,32 @@ impl BtTaskRegistry {
     /// Whether `task_path` is marked presentation ([`BtTaskRegistry::mark_presentation`]).
     pub fn is_presentation(&self, task_path: &str) -> bool {
         self.presentation.contains(task_path)
+    }
+
+    /// Documents `task_path` for the logic graph editor (spec 143 § 4.3): its palette group and
+    /// label, a summary and its typed parameters. A doc marked presentation also marks the path
+    /// ([`BtTaskRegistry::mark_presentation`]). Independent of the registration; replaces an earlier
+    /// doc of the path.
+    pub fn register_doc(&mut self, task_path: impl Into<String>, doc: crate::task::TaskDoc) {
+        let path = task_path.into();
+        if doc.presentation {
+            self.presentation.insert(path.clone());
+        }
+        self.docs.insert(path, doc);
+    }
+
+    /// The doc of `task_path`: the one registered with [`BtTaskRegistry::register_doc`], else the
+    /// engine's own doc for its built-in, integration and match-rules tasks
+    /// ([`crate::logic::engine_task_doc`]).
+    pub fn doc(&self, task_path: &str) -> Option<&crate::task::TaskDoc> {
+        self.docs
+            .get(task_path)
+            .or_else(|| crate::logic::engine_task_doc(task_path))
+    }
+
+    /// The paths documented with [`BtTaskRegistry::register_doc`], sorted.
+    pub fn documented_paths(&self) -> impl Iterator<Item = &str> {
+        self.docs.keys().map(String::as_str)
     }
 
     /// Constructs the task registered under `type_path`, if any.
@@ -675,6 +710,7 @@ impl BehaviorTree {
         registry: &BtTaskRegistry,
         load: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self, BtCompileError> {
+        let _compile = crate::bt_bridge::enter_compile();
         let base = bt_depth_so_far();
         let height = validate_graph(def, base)?;
         let _height = push_compile_height(height);

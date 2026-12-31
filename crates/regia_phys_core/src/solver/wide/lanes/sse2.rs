@@ -10,12 +10,16 @@
 use core::arch::x86_64::{
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     __m128,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    __m128d,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     __m128i,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _MM_HINT_T0,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_add_epi32,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_add_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_add_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
@@ -28,14 +32,22 @@ use core::arch::x86_64::{
     _mm_castsi128_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_cmpeq_ps,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_cmpgt_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_cmpgt_ps,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_cmplt_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_cmplt_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_cvtepi32_ps,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_cvtps_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_cvtsi128_si32,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_cvtss_f32,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_div_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
@@ -46,8 +58,14 @@ use core::arch::x86_64::{
     _mm_max_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_min_ps,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_movehl_ps,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_movemask_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_movemask_ps,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_mul_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_mul_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
@@ -56,6 +74,8 @@ use core::arch::x86_64::{
     _mm_prefetch,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_set1_epi32,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_set1_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_set1_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
@@ -68,12 +88,16 @@ use core::arch::x86_64::{
     _mm_sqrt_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_storeu_ps,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_sub_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_sub_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_unpackhi_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_unpacklo_ps,
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    _mm_xor_pd,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_xor_ps,
 };
@@ -304,6 +328,13 @@ impl SimdWide for Sse2W4 {
     }
 
     #[inline(always)]
+    fn eq(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_cmpeq_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
     fn gt(a: Self::Float, b: Self::Float) -> Self::Float {
         // SAFETY: SSE2 is guaranteed on x86_64.
         // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
@@ -329,6 +360,26 @@ impl SimdWide for Sse2W4 {
         // SAFETY: SSE2 is guaranteed on x86_64.
         // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
         unsafe { _mm_movemask_ps(mask.0) != 0 }
+    }
+
+    #[inline(always)]
+    fn mask_bits(mask: Self::Float) -> u32 {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        unsafe { _mm_movemask_ps(mask.0) as u32 }
+    }
+
+    #[inline(always)]
+    fn hmax(a: Self::Float) -> f32 {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        unsafe {
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            let m1 = _mm_max_ps(a.0, _mm_shuffle_ps(a.0, a.0, 0xB1));
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            let m2 = _mm_max_ps(m1, _mm_shuffle_ps(m1, m1, 0x4E));
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            _mm_cvtss_f32(m2)
+        }
     }
 
     #[inline(always)]
@@ -500,5 +551,137 @@ impl SimdWide for Sse2W4 {
                 _mm_storeu_ps(dst.add(4), ws[lane].0);
             }
         }
+    }
+}
+
+/// Widens four `f32` to two `f64` pairs, low half first.
+///
+/// # Safety
+/// The CPU must support SSE2, which every x86_64 target of the engine does.
+#[inline(always)]
+// det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+unsafe fn widen_pair(src: &[f32; 4]) -> (__m128d, __m128d) {
+    // SAFETY: caller ensures SSE2 (guaranteed on x86_64) and `src` has 4 `f32` elements.
+    // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+    unsafe {
+        // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+        let v = _mm_loadu_ps(src.as_ptr());
+        // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+        let lo = _mm_cvtps_pd(v);
+        // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+        let hi = _mm_cvtps_pd(_mm_movehl_ps(v, v));
+        // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+        (lo, hi)
+    }
+}
+
+/// Four-wide `f64` residual check across all blocks of a held island using two SSE2 `f64x2` halves.
+/// Performs separate IEEE-754 `mul`/`add`/`sub` with identical operation order to scalar `dot3`.
+#[inline(always)]
+pub(crate) fn hold_blocks_fail_w4(blocks: &[super::HoldBlockW4], vels: &[super::HoldVel], tol: f64) -> bool {
+    // SAFETY: SSE2 is baseline on x86_64 and all array pointers reference 4-element `[f32; 4]`.
+    unsafe {
+        // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+        let sign = _mm_set1_pd(-0.0);
+        // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+        let tol_v = _mm_set1_pd(tol);
+        // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+        let neg_tol_v = _mm_set1_pd(-tol);
+
+        for block in blocks {
+            let a = &vels[block.idx_a as usize];
+            let b = &vels[block.idx_b as usize];
+            let n = block.normal;
+            let vn_lin = n[0] * (b.linear[0] - a.linear[0])
+                + n[1] * (b.linear[1] - a.linear[1])
+                + n[2] * (b.linear[2] - a.linear[2]);
+            let n_wa = [
+                n[1] * a.angular[2] - n[2] * a.angular[1],
+                n[2] * a.angular[0] - n[0] * a.angular[2],
+                n[0] * a.angular[1] - n[1] * a.angular[0],
+            ];
+            let n_wb = [
+                n[1] * b.angular[2] - n[2] * b.angular[1],
+                n[2] * b.angular[0] - n[0] * b.angular[2],
+                n[0] * b.angular[1] - n[1] * b.angular[0],
+            ];
+            let pts = &block.points;
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let (rbx_lo, rbx_hi) = widen_pair(&pts.rb_x);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let (rby_lo, rby_hi) = widen_pair(&pts.rb_y);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let (rbz_lo, rbz_hi) = widen_pair(&pts.rb_z);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let (rax_lo, rax_hi) = widen_pair(&pts.ra_x);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let (ray_lo, ray_hi) = widen_pair(&pts.ra_y);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let (raz_lo, raz_hi) = widen_pair(&pts.ra_z);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let (lv_lo, lv_hi) = widen_pair(&pts.leaving);
+
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let vn = _mm_set1_pd(vn_lin);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let nwb0 = _mm_set1_pd(n_wb[0]);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let nwb1 = _mm_set1_pd(n_wb[1]);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let nwb2 = _mm_set1_pd(n_wb[2]);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let nwa0 = _mm_set1_pd(n_wa[0]);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let nwa1 = _mm_set1_pd(n_wa[1]);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let nwa2 = _mm_set1_pd(n_wa[2]);
+
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let db_lo = _mm_add_pd(
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                _mm_add_pd(_mm_mul_pd(rbx_lo, nwb0), _mm_mul_pd(rby_lo, nwb1)),
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                _mm_mul_pd(rbz_lo, nwb2),
+            );
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let da_lo = _mm_add_pd(
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                _mm_add_pd(_mm_mul_pd(rax_lo, nwa0), _mm_mul_pd(ray_lo, nwa1)),
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                _mm_mul_pd(raz_lo, nwa2),
+            );
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let r_lo = _mm_sub_pd(_mm_xor_pd(_mm_sub_pd(_mm_add_pd(vn, db_lo), da_lo), sign), lv_lo);
+
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let db_hi = _mm_add_pd(
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                _mm_add_pd(_mm_mul_pd(rbx_hi, nwb0), _mm_mul_pd(rby_hi, nwb1)),
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                _mm_mul_pd(rbz_hi, nwb2),
+            );
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let da_hi = _mm_add_pd(
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                _mm_add_pd(_mm_mul_pd(rax_hi, nwa0), _mm_mul_pd(ray_hi, nwa1)),
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                _mm_mul_pd(raz_hi, nwa2),
+            );
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let r_hi = _mm_sub_pd(_mm_xor_pd(_mm_sub_pd(_mm_add_pd(vn, db_hi), da_hi), sign), lv_hi);
+
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let gt_mask = (_mm_movemask_pd(_mm_cmpgt_pd(r_lo, tol_v)) as u8)
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                | ((_mm_movemask_pd(_mm_cmpgt_pd(r_hi, tol_v)) as u8) << 2);
+            // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+            let lt_mask = (_mm_movemask_pd(_mm_cmplt_pd(r_lo, neg_tol_v)) as u8)
+                // det-scan: allow(simd_type): bit-exact SSE2 f64x2 hold residual check
+                | ((_mm_movemask_pd(_mm_cmplt_pd(r_hi, neg_tol_v)) as u8) << 2);
+            if ((gt_mask | (lt_mask & pts.loaded_mask)) & pts.active_mask) != 0 {
+                return true;
+            }
+        }
+        false
     }
 }

@@ -5,7 +5,8 @@
 //! registry test (`regia_agent/tests/fuzz_targets.rs`) names these tests for
 //! `docs/formats/session-ron.md`, `engine-release-ron.md`, `key-track-ron.md` and
 //! `release-chunks.md`. The fixtures are the examples on those pages. The browser game package
-//! manifest (`regia-web-package.json`, ADR-11454, `docs/formats/web-package.md`) is fuzzed here too.
+//! manifest (`regia-web-package.json`, ADR-11454, `docs/formats/web-package.md`) is fuzzed here too,
+//! and so is the web page scene index (`regia-web-scene.json`, ADR-17446, `docs/formats/web-scene.md`).
 
 use regia_cli::distribution::EngineRelease;
 use regia_cli::session::Session;
@@ -172,4 +173,20 @@ fn web_package_manifest_never_panics() {
     let err = web_package_load(&newer).expect_err("a newer manifest is refused");
     assert!(err.starts_with("web_package_newer"), "{err}");
     fuzz_text_loader(WEB_PACKAGE, 0x5745_4250, 2000, web_package_load);
+}
+
+const WEB_SCENE: &str = include_str!("../../regia_agent/tests/fixtures/format-corpus/web-scene/v1.json");
+
+fn web_scene_load(text: &str) -> Result<String, String> {
+    let scene = regia_asset::web::WebPageScene::parse(text).map_err(|e| e.to_string())?;
+    scene.to_json().map_err(|e| e.to_string())
+}
+
+#[test]
+fn web_scene_index_never_panics() {
+    assert_eq!(web_scene_load(WEB_SCENE).as_deref(), Ok(WEB_SCENE));
+    let newer = WEB_SCENE.replace("\"format_version\": 1", "\"format_version\": 2");
+    let err = web_scene_load(&newer).expect_err("a newer index is refused");
+    assert!(err.contains("newer"), "{err}");
+    fuzz_text_loader(WEB_SCENE, 0x5745_4253, 2000, web_scene_load);
 }

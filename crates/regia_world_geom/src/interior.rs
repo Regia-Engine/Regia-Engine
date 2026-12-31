@@ -15,7 +15,7 @@ use regia_detsim::math;
 #[cfg(feature = "stage_b")]
 use crate::WorldGeom;
 #[cfg(feature = "stage_b")]
-use crate::query::{Band, GeomState, SpanBuf, SurfaceKind};
+use crate::query::{Band, GeomState, Span, SpanBuf, SurfaceKind};
 #[cfg(feature = "stage_b")]
 use crate::query_segment::FaceMask;
 
@@ -775,7 +775,7 @@ pub fn camera_floor(
     geom.floors_at(state, x, z, &mut buf);
     let mut best: Option<f32> = None;
     for span in buf.spans() {
-        if span.floor.kind != SurfaceKind::Floor {
+        if !is_built(span.floor.kind) {
             continue;
         }
         let fy = span.floor.y;
@@ -823,11 +823,11 @@ pub fn in_camera_space(
     let mut lattice = None;
     let mut saw_floor = false;
     for span in buf.spans() {
-        if span.floor.kind == SurfaceKind::Ground {
+        if is_open_ground(span) {
             lattice = Some(span.floor.y);
             continue;
         }
-        if span.floor.kind != SurfaceKind::Floor {
+        if !is_built(span.floor.kind) {
             continue;
         }
         saw_floor = true;
@@ -1273,12 +1273,28 @@ fn solid_ground(
     Some(lattice_y(geom, state, x, z, ref_y))
 }
 
+/// A floor that can lie under a lid: a layer mesh's or a dug voxel floor.
+#[cfg(feature = "stage_b")]
+fn is_built(kind: SurfaceKind) -> bool {
+    matches!(kind, SurfaceKind::Floor | SurfaceKind::Voxel)
+}
+
+/// The outdoor ground of a column: the lattice or, in a voxel domain, the voxel floor under the open sky.
+#[cfg(feature = "stage_b")]
+fn is_open_ground(span: &Span) -> bool {
+    match span.floor.kind {
+        SurfaceKind::Ground => true,
+        SurfaceKind::Voxel => span.ceiling.is_none(),
+        _ => false,
+    }
+}
+
 #[cfg(feature = "stage_b")]
 fn lattice_y(geom: &WorldGeom, state: &GeomState, x: f32, z: f32, ref_y: f32) -> f32 {
     let mut buf = SpanBuf::default();
     geom.floors_at(state, x, z, &mut buf);
     for span in buf.spans() {
-        if span.floor.kind == SurfaceKind::Ground {
+        if is_open_ground(span) {
             return span.floor.y;
         }
     }
@@ -1290,7 +1306,7 @@ fn lid_over(geom: &WorldGeom, state: &GeomState, p: [f32; 3]) -> bool {
     let mut buf = SpanBuf::default();
     geom.floors_at(state, p[0], p[2], &mut buf);
     buf.spans().iter().any(|span| {
-        span.floor.kind == SurfaceKind::Floor
+        is_built(span.floor.kind)
             && span.floor.y <= p[1] + 0.5
             && span.ceiling.is_some_and(|lid| lid.y > p[1])
     })

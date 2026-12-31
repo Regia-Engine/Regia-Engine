@@ -5,8 +5,6 @@
 //!
 //! Its own test binary: it installs the shared counting allocator (ADR-5718).
 
-#![cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-
 use std::time::Duration;
 
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
@@ -15,7 +13,6 @@ use regia_ecs::prelude::Entity;
 use regia_physics::{Collider, ColliderShape, PhysicsPlugin, RigidBody};
 use regia_scene::Transform;
 use regia_test_utils::alloc_counter::{self, CountingAlloc};
-
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::new();
 
@@ -51,7 +48,6 @@ fn spawn(app: &mut App, body: RigidBody) -> Entity {
         ))
         .id()
 }
-
 /// Steps `app` through warmup, then returns allocation requests over `STEPS` further updates.
 fn steady_allocs(app: &mut App) -> u64 {
     for _ in 0..WARMUP {
@@ -64,7 +60,6 @@ fn steady_allocs(app: &mut App) -> u64 {
     });
     stats.allocs
 }
-
 #[test]
 fn stopped_kinematic_step_allocates_no_more_than_a_quiet_static_body() {
     let mut quiet = app();

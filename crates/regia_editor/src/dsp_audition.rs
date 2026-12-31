@@ -663,7 +663,7 @@ fn open_document(world: &World) -> Result<Option<AudioGraphDef>, AuditionError> 
 
 fn read_project_graph(root: &Path) -> Result<(Option<AudioGraphDef>, &'static str), AuditionError> {
     let path = root.join(DSP_GRAPH_PATH);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match regia_agent::confined_fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, "none")),
         Err(e) => return Err(AuditionError::Io(format!("{DSP_GRAPH_PATH}: {e}"))),

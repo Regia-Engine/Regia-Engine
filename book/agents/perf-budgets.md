@@ -85,3 +85,7 @@ The top level has `format_version`, `host`, `failed_commands` (each `command` an
 
 The counts-only enforce check is also the final step of `cargo xtask preflight`; it calls the same harness directly,
 so it does not start another Cargo process or run timed measurements. A count regression makes preflight fail.
+
+The sample-level rows in `docs/perf-budgets.md` (gap G-01) are measured by `cargo xtask level-load --runs 7`, which reads `level_load_wall_ms` from a headless showcase run. That number is not one of the CPU counts on this page. The desktop bar is 1.5 seconds and the Android bar is 4 seconds, and neither fails a check until three recordings exist. A positional stamp path still prints the scripted `level_load_ms` and does not launch a scene.
+
+Error codes for the wall field: `level_load_wall_missing`, `level_load_wall_not_a_number`, `level_load_no_scene`, `showcase_missing`. Once three recordings exist, a median past the desktop or Android bar prints `over_budget` and exits 1. The scripted reader still uses `missing_level_load_ms`, `level_load_ms_not_a_number`, `level_load_json` and `level_load_unreadable`. `level_load_wall_headless` means `--level-load-wall-out` was combined with `--window`, `--check` or the scripted stamp pair.

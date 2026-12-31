@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Reusable body-axis, jet and spring arithmetic.
 
-use super::{HoverClass, HoverParams};
+use super::{HoverClass, HoverParams, ZeroTie};
 use crate::float::{det_max, det_min};
 use crate::linalg::Vec3;
 use crate::portable::{exp_neg, vec::toward_zero};
@@ -72,6 +72,9 @@ pub fn coast_friction(p: &HoverClass, speed: f32, control: f32, stop: f32, tunin
 /// accelerates toward the wanted speed. Strafe thrust has no drag below its wanted speed;
 /// forward thrust subtracts the precomputed drag after adding the push. Coasts apply drag first,
 /// then friction toward zero. No branch overshoots its wanted speed.
+///
+/// Universal forward drag is capped at the speed itself. When both the drag and the speed are
+/// zero, [`crate::hover::HoverPolicy::zero_tie`] selects the sign of the cap.
 pub fn axis_speed(axis: AxisStep, p: &HoverClass, tuning: &HoverParams) -> f32 {
     let AxisStep {
         speed: u,
@@ -85,10 +88,12 @@ pub fn axis_speed(axis: AxisStep, p: &HoverClass, tuning: &HoverParams) -> f32 {
     } = axis;
     let limit = if u >= 0.0 { limit_pos } else { limit_neg };
     let drag = if tuning.universal_drag >= 0.5 && !strafe_axis && u >= 0.0 {
-        det_min(
-            tuning.air_drag * u * u * tuning.quadratic_drag * control * tuning.dt(),
-            u,
-        )
+        let cap = tuning.air_drag * u * u * tuning.quadratic_drag * control * tuning.dt();
+        if tuning.policy.zero_tie == ZeroTie::SecondOperand && cap == 0.0 && u == 0.0 {
+            u
+        } else {
+            det_min(cap, u)
+        }
     } else {
         tuning.drag_fraction * quad_drag(u, limit, p) * tuning.quadratic_drag * control * tuning.dt()
     };

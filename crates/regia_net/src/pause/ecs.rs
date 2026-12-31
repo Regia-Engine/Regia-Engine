@@ -34,6 +34,8 @@ pub struct NetPause {
     authority: Option<PauseAuthority>,
     mirror: PauseMirror,
     inbox: Vec<(PeerId, PauseFrame)>,
+    /// Server: how many of `inbox` each connection sent.
+    inbox_by: BTreeMap<PeerId, usize>,
     events: Vec<NetPauseEvent>,
     now_us: u64,
     commands: PausedCommands,
@@ -81,6 +83,7 @@ impl NetPause {
             authority: Some(PauseAuthority::new(policy, hash, mode)),
             mirror: PauseMirror::default(),
             inbox: Vec::new(),
+            inbox_by: BTreeMap::new(),
             events: Vec::new(),
             now_us: 0,
             commands,
@@ -97,6 +100,7 @@ impl NetPause {
             authority: None,
             mirror: PauseMirror::default(),
             inbox: Vec::new(),
+            inbox_by: BTreeMap::new(),
             events: Vec::new(),
             now_us: 0,
             commands: PausedCommands::Refuse,
@@ -210,6 +214,13 @@ impl NetPause {
         }
     }
 
+    /// The running authority has controls waiting for a shared state tick (spec 124 § 7.2).
+    pub(crate) fn has_pending_control(&self) -> bool {
+        self.authority
+            .as_ref()
+            .is_some_and(|a| !a.ledger.is_frozen() && !a.queued.is_empty())
+    }
+
     /// How commands that change the world are treated while paused (spec 124 § 7.3, § 12). On a
     /// client it is the policy summary the server sent (`Refuse` before the first).
     pub fn paused_commands(&self) -> PausedCommands {
@@ -304,8 +315,15 @@ impl NetPause {
 /// Routes a decoded pause frame from `peer` into [`NetPause`] (a no-op without the resource).
 pub(crate) fn route_pause_frame(world: &mut World, peer: PeerId, frame: PauseFrame) {
     if let Some(mut p) = world.get_resource_mut::<NetPause>() {
-        // One frame holds at most eight records; a peer cannot grow this past a tick's frames,
-        // which the runtime's flood guard already bounds.
+        let p = &mut *p;
+        // One frame holds at most eight records. A client's inbox is the server's own frames.
+        if p.authority.is_some() {
+            let waiting = p.inbox_by.entry(peer).or_default();
+            if *waiting >= super::MAX_QUEUED_PER_PEER {
+                return;
+            }
+            *waiting += 1;
+        }
         p.inbox.push((peer, frame));
     }
 }
@@ -344,12 +362,16 @@ pub fn net_pause_before_tick(world: &mut World) -> bool {
         let every = world
             .get_resource::<crate::settings::NetSettings>()
             .map_or(1, |s| s.replication.send_every_ticks.max(1));
-        let last = u64::from(tick.0.saturating_sub(1));
-        let aligned = tick.0 == 0 || tick.0.saturating_sub(1).is_multiple_of(every);
+        let last = tick.0.saturating_sub(1);
+        let coalesced = world
+            .get_resource::<crate::replication::ServerReplication>()
+            .is_some_and(|r| r.coalesced_tick(NetTick(last)));
+        let aligned = tick.0 == 0 || (last.is_multiple_of(every) && !coalesced);
         let mut p = world.resource_mut::<NetPause>();
         let p = &mut *p;
         p.now_us = p.now_us.saturating_add(tick_us);
         let inbox = std::mem::take(&mut p.inbox);
+        p.inbox_by.clear();
         let Some(a) = p.authority.as_mut() else {
             return false;
         };
@@ -382,7 +404,7 @@ pub fn net_pause_before_tick(world: &mut World) -> bool {
         for (peer, frame) in &inbox {
             a.receive(*peer, frame);
         }
-        let step = a.step(last, aligned);
+        let step = a.step(u64::from(last), aligned);
         let events = a.drain_events();
         p.events.extend(events);
         if step.frozen {
@@ -484,5 +506,102 @@ pub fn net_pause_after_tick(world: &mut World) {
     }
     if !out.is_empty() {
         world.resource_mut::<NetNode>().outbox.extend(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use regia_rules::pause::{PausePolicy, PauseRight};
+
+    use super::*;
+    use crate::replication::{ConnWire, ServerReplication, server_gather};
+    use crate::settings::NetSettings;
+    use crate::slow_seat::SeatTransportSample;
+
+    /// A scheduled send can skip a degraded seat. The authority must wait for a gather that
+    /// includes it, since no world state can be sent once frozen (spec 124 § 7.2).
+    #[test]
+    fn pause_waits_for_non_coalesced_send_tick_for_degraded_seat() {
+        let mut world = World::new();
+        world.insert_resource(NetMode::DedicatedServer);
+        let mut settings = NetSettings::default();
+        settings.replication.send_every_ticks = 2;
+        world.insert_resource(settings);
+
+        let peer = PeerId(1);
+        crate::runtime::server_add_peer(&mut world, peer);
+        world
+            .resource_mut::<ServerReplication>()
+            .add_conn_on(peer, ConnWire::Acked);
+
+        let policy = PausePolicy {
+            rights: vec![PauseRight::Host, PauseRight::AnyPlayer],
+            ..PausePolicy::network_default()
+        };
+        let resolved = policy.resolve(60);
+        let min_running = resolved.abuse.min_running_ticks as u32;
+        world.insert_resource(NetPause::server(resolved, policy.hash(), "open"));
+
+        // Acknowledge the join, then let the seat fall behind.
+        let _ = server_gather(&mut world, NetTick(0));
+        world.resource_mut::<ServerReplication>().ack_state_at(
+            peer,
+            NetTick(0),
+            None,
+            crate::entropy::EntropyMode::Off,
+            Some(NetTick(0)),
+        );
+        world.resource_mut::<ServerReplication>().update_seat_transport(
+            peer,
+            SeatTransportSample {
+                rtt_ms: 120.0,
+                ack_interval_ms: 150.0,
+                ack_interval_max_ms: 200,
+                credit_limited_ms: 0,
+                send_allowance_bps: Some(64 * 1024),
+                base_rate_bytes: 49_152,
+            },
+        );
+
+        let skipped = |w: &World| {
+            w.resource::<ServerReplication>()
+                .seat_health(peer)
+                .expect("joined")
+                .coalesced_states
+        };
+        let coalesced_tick = (1..=min_running + 120)
+            .find(|&tick| {
+                world.resource_mut::<NetNode>().tick = NetTick(tick);
+                assert!(!net_pause_before_tick(&mut world));
+                if !tick.is_multiple_of(2) {
+                    return false;
+                }
+                let before = skipped(&world);
+                let _ = server_gather(&mut world, NetTick(tick));
+                tick > min_running && skipped(&world) > before
+            })
+            .expect("degraded seat skipped a send after the minimum running time");
+
+        world
+            .resource_mut::<NetPause>()
+            .press(PauseCtl::Pause { name: "Ada".into() });
+        world.resource_mut::<NetNode>().tick = NetTick(coalesced_tick + 1);
+        assert!(
+            !net_pause_before_tick(&mut world),
+            "must not freeze on coalesced tick {coalesced_tick}"
+        );
+        let before = skipped(&world);
+        let next_send = coalesced_tick + 2;
+        world.resource_mut::<NetNode>().tick = NetTick(next_send);
+        assert!(!net_pause_before_tick(&mut world));
+        let _ = server_gather(&mut world, NetTick(next_send));
+        assert_eq!(skipped(&world), before, "pending pause must include the seat");
+
+        world.resource_mut::<NetNode>().tick = NetTick(next_send + 1);
+        assert!(net_pause_before_tick(&mut world));
+        assert_eq!(
+            world.resource::<NetPause>().view().at_world_tick,
+            Some(u64::from(next_send))
+        );
     }
 }

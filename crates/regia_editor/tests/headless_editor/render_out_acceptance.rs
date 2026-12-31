@@ -163,6 +163,17 @@ fn timed(client: &mut Client, method: &str, mut params: Value) -> Value {
 /// Renders `JOB` with `sequence` in a fresh runtime host and project.
 fn render(tag: &str, sequence: &str) -> Rendered {
     let project = regia_test_utils::unique_temp_dir(&format!("render-out-acceptance-{tag}"));
+    std::fs::create_dir_all(&project).expect("project directory");
+    write_atomic(
+        &project.join("Regia.toml"),
+        br#"[project]
+name = "RenderOut"
+id = "com.example.render-out"
+[agent]
+seat = "drive"
+"#,
+    )
+    .expect("Drive manifest");
     for (path, bytes) in [(SEQ, sequence.as_bytes().to_vec()), (WAV, chime())] {
         let path = project.join(path);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("project dir");

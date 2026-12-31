@@ -91,10 +91,11 @@ use warp::ArcLengthArrays;
 
 pub use animator::{AnimatorMotionMatch, apply_stage, drive_animators_from_motion_matching};
 pub use asset::{
-    COOKED_MOTIONDB_VERSION, EntrySource, MOTIONDB_FORMAT_VERSION, MotionDatabaseSource, NormalizationSource,
-    PoseJointSource, SampleWeightsSource, SchemaSource, SpanKindSource, SpanSource, WeightsSource,
-    cooked_motiondb_migration_sources, cooked_motiondb_schema_fingerprint, migrate_cooked_motiondb,
-    motiondb_migration_sources, motiondb_schema_fingerprint,
+    COOKED_MOTIONDB_VERSION, CustomFeatureChannel, CustomFeatureValue, EntrySource, MAX_CUSTOM_FEATURE_DIMS,
+    MOTIONDB_FORMAT_VERSION, MotionDatabaseSource, NormalizationSource, PoseJointSource, SampleWeightsSource,
+    SchemaSource, SpanKindSource, SpanSource, WeightsSource, cooked_motiondb_migration_sources,
+    cooked_motiondb_schema_fingerprint, migrate_cooked_motiondb, motiondb_migration_sources,
+    motiondb_schema_fingerprint,
 };
 pub use contacts::{
     ContactSettings, FootLock, FootLockSettings, FootLocker, MotionMatchFootLocks, player_feet,
@@ -378,6 +379,82 @@ pub struct SampleWeights {
     pub history: Vec<f32>,
 }
 
+/// Schema descriptor for one named custom feature channel (`.motiondb.ron` v3, ADR-15797,
+/// ADR-15976).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomChannelSchema {
+    /// Channel name (non-empty, unique within the schema).
+    pub name: String,
+    /// `false` for a scalar channel (`dims == 1`), `true` for a vector channel.
+    pub is_vector: bool,
+    /// Number of float dimensions (`1` for scalar; `1..=MAX_CUSTOM_FEATURE_DIMS` for vector).
+    pub dims: usize,
+    /// Build-time default search weight (`0.0..=MAX_GROUP_WEIGHT`, default `1.0`).
+    pub weight: f32,
+}
+
+impl CustomChannelSchema {
+    /// A scalar (1D) custom feature channel with build weight `weight`.
+    #[must_use]
+    pub fn scalar(name: impl Into<String>, weight: f32) -> Self {
+        Self {
+            name: name.into(),
+            is_vector: false,
+            dims: 1,
+            weight,
+        }
+    }
+
+    /// A vector custom feature channel of length `dims` with build weight `weight`.
+    #[must_use]
+    pub fn vector(name: impl Into<String>, dims: usize, weight: f32) -> Self {
+        Self {
+            name: name.into(),
+            is_vector: true,
+            dims,
+            weight,
+        }
+    }
+}
+
+/// One custom feature channel target in a runtime search query (ADR-15976).
+///
+/// The channel `name` must match a [`CustomChannelSchema`] in the database's schema, with the
+/// same scalar or vector kind and dimension count. `weight` sets the search weight for this
+/// query (`0.0..=MAX_GROUP_WEIGHT`); `0.0` removes the channel from the cost so the search
+/// equals the baseline without custom channels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomFeatureQuery {
+    /// Channel name.
+    pub name: String,
+    /// Desired scalar or vector value (unnormalized, in the same units authored on clips).
+    pub value: CustomFeatureValue,
+    /// Query-time weight (`0.0..=MAX_GROUP_WEIGHT`). `0.0` ignores this channel.
+    pub weight: f32,
+}
+
+impl CustomFeatureQuery {
+    /// A scalar custom feature query target.
+    #[must_use]
+    pub fn scalar(name: impl Into<String>, value: f32, weight: f32) -> Self {
+        Self {
+            name: name.into(),
+            value: CustomFeatureValue::Scalar(value),
+            weight,
+        }
+    }
+
+    /// A vector custom feature query target.
+    #[must_use]
+    pub fn vector(name: impl Into<String>, values: Vec<f32>, weight: f32) -> Self {
+        Self {
+            name: name.into(),
+            value: CustomFeatureValue::Vector(values),
+            weight,
+        }
+    }
+}
+
 /// What a database extracts from each clip frame, and how the groups are weighted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FeatureSchema {
@@ -407,6 +484,9 @@ pub struct FeatureSchema {
     /// build time: groups [`FeatureGroup::FootContact`] and [`FeatureGroup::FootPhase`] after
     /// every other group. `None` = neither group (the baseline layout).
     pub contacts: Option<ContactSettings>,
+    /// Named per-clip custom feature channels appended after every built-in group
+    /// (`.motiondb.ron` v3, ADR-15797, ADR-15976). Empty = the baseline layout bit for bit.
+    pub custom_channels: Vec<CustomChannelSchema>,
 }
 
 impl FeatureSchema {
@@ -425,11 +505,12 @@ impl FeatureSchema {
             sample_weights: SampleWeights::default(),
             normalization: NormalizationMode::GroupDeviation,
             contacts: None,
+            custom_channels: Vec::new(),
         }
     }
 
-    /// Floats per feature vector.
-    pub fn dimensions(&self) -> usize {
+    /// Floats occupied by the built-in [`FeatureGroup`] slices (before any custom channels).
+    pub fn base_dimensions(&self) -> usize {
         3 + 4 * self.trajectory_times.len()
             + 6 * self.feet.len()
             + 2 * self.history_times.len()
@@ -437,6 +518,37 @@ impl FeatureSchema {
             + 3 * self.pose_velocity_count()
             + self.contact_count()
             + 2 * self.phase_count()
+    }
+
+    /// Total floats occupied by [`FeatureSchema::custom_channels`].
+    pub fn custom_feature_dims(&self) -> usize {
+        self.custom_channels.iter().map(|c| c.dims).sum()
+    }
+
+    /// Floats per feature vector (built-in groups plus custom feature channels).
+    pub fn dimensions(&self) -> usize {
+        self.base_dimensions() + self.custom_feature_dims()
+    }
+
+    /// Feature-vector slice occupied by `custom_channels[index]`.
+    pub fn custom_channel_range(&self, index: usize) -> Option<Range<usize>> {
+        let channel = self.custom_channels.get(index)?;
+        let offset: usize = self.custom_channels[..index].iter().map(|c| c.dims).sum();
+        let start = self.base_dimensions() + offset;
+        Some(start..start + channel.dims)
+    }
+
+    /// Look up a custom channel by name, returning `(index, descriptor, vector_range)`.
+    pub fn custom_channel_by_name(&self, name: &str) -> Option<(usize, &CustomChannelSchema, Range<usize>)> {
+        let mut start = self.base_dimensions();
+        for (index, channel) in self.custom_channels.iter().enumerate() {
+            let end = start + channel.dims;
+            if channel.name == name {
+                return Some((index, channel, start..end));
+            }
+            start = end;
+        }
+        None
     }
 
     /// Feet with a contact label (all feet with [`FeatureSchema::contacts`], none without).
@@ -502,6 +614,12 @@ impl FeatureSchema {
                 };
                 *w = weight * extra;
             }
+        }
+        let mut cursor = self.base_dimensions();
+        for channel in &self.custom_channels {
+            let end = cursor + channel.dims;
+            out[cursor..end].fill(channel.weight);
+            cursor = end;
         }
         out
     }
@@ -606,6 +724,40 @@ impl FeatureSchema {
         }
         if let Some(contacts) = &self.contacts {
             contacts.validate()?;
+        }
+        for (i, channel) in self.custom_channels.iter().enumerate() {
+            if channel.name.trim().is_empty() {
+                return Err(MotionMatchError::BadCustomFeature(format!(
+                    "custom_channels[{i}] name must not be empty"
+                )));
+            }
+            if self.custom_channels[..i]
+                .iter()
+                .any(|other| other.name == channel.name)
+            {
+                return Err(MotionMatchError::BadCustomFeature(format!(
+                    "duplicate custom feature channel {:?}",
+                    channel.name
+                )));
+            }
+            if channel.dims == 0 || channel.dims > MAX_CUSTOM_FEATURE_DIMS {
+                return Err(MotionMatchError::BadCustomFeature(format!(
+                    "channel {:?}: dims {} must be in 1..={MAX_CUSTOM_FEATURE_DIMS}",
+                    channel.name, channel.dims
+                )));
+            }
+            if !channel.is_vector && channel.dims != 1 {
+                return Err(MotionMatchError::BadCustomFeature(format!(
+                    "channel {:?}: scalar channel must have dims 1, got {}",
+                    channel.name, channel.dims
+                )));
+            }
+            if !(channel.weight.is_finite() && (0.0..=MAX_GROUP_WEIGHT).contains(&channel.weight)) {
+                return Err(MotionMatchError::BadCustomFeature(format!(
+                    "channel {:?}: weight {} must be finite and in 0..={MAX_GROUP_WEIGHT}",
+                    channel.name, channel.weight
+                )));
+            }
         }
         let flat = Vec2::new(self.forward.x, self.forward.z);
         if !self.forward.is_finite() || flat.length_squared() < 1e-12 {
@@ -798,6 +950,9 @@ pub enum MotionMatchError {
     /// The contact-label thresholds are invalid ([`ContactSettings::validate`]).
     #[error("bad contact settings: {0}")]
     BadContacts(String),
+    /// A custom feature channel in the schema, clip entries or query is invalid (ADR-15976).
+    #[error("bad custom feature: {0}")]
+    BadCustomFeature(String),
 }
 
 /// One clip given to [`MotionDatabase::build`].
@@ -1003,6 +1158,9 @@ pub struct MotionQuery {
     /// One phase feature per foot (`cos`, `sin` of the phase angle; `(0, 0)` undefined) when the
     /// schema has the phase group, else empty.
     pub phases: Vec<Vec2>,
+    /// Optional per-channel custom feature targets and query-time weights (ADR-15976).
+    /// Channels omitted here have effective query weight `0.0` (ignored in search).
+    pub custom_features: Vec<CustomFeatureQuery>,
 }
 
 /// The frame a search picked.
@@ -1131,6 +1289,10 @@ pub struct MotionDatabase {
     arc_lengths: Vec<Option<ArcLengthArrays>>,
     // Clip indices a cook stored arc lengths for even when `distance_matched` is false.
     host_distance_clips: Vec<u32>,
+    // Per-dimension normalization denominators for custom feature channels (`len ==
+    // schema.custom_feature_dims()`, empty when there are no custom channels), used to evaluate
+    // query-time custom channel weights without re-computing statistics.
+    custom_dev: Vec<f32>,
 }
 
 /// A frame's clip ground speed from its raw features: the length of the root velocity's ground
@@ -1241,10 +1403,33 @@ impl MotionDatabase {
     ///
     /// The errors of [`MotionDatabase::build`], [`MotionMatchError::NoMirrorTable`] for a
     /// mirrored entry without `mirror`, [`MotionMatchError::BadMirrorTable`].
-    #[tracing::instrument(target = "regia_animation", name = "motion_matching.build", skip_all, fields(clips = entries.len()))]
     pub fn build_entries(
         skeleton: &Skeleton,
         entries: &[MotionEntry<'_>],
+        schema: FeatureSchema,
+        mirror: Option<&MirrorTable>,
+    ) -> Result<Self, MotionMatchError> {
+        Self::build_entries_with_custom_features(skeleton, entries, &[], schema, mirror)
+    }
+
+    /// [`MotionDatabase::build_entries`] with per-entry named custom feature channels
+    /// (`.motiondb.ron` v3, ADR-15797, ADR-15976).
+    ///
+    /// `entry_custom_features` may be empty (every custom channel defaults to zero on all frames)
+    /// or have one slice per entry in `entries`. Each channel declared on an entry must match a
+    /// [`CustomChannelSchema`] in `schema.custom_channels` (name, scalar/vector kind, dimension
+    /// count and finite values); channels omitted on a given entry default to zero. Mirrored
+    /// ranges inherit their source entry's custom channel values.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`MotionDatabase::build_entries`] plus [`MotionMatchError::BadCustomFeature`]
+    /// when `entry_custom_features` does not match `entries` or `schema.custom_channels`.
+    #[tracing::instrument(target = "regia_animation", name = "motion_matching.build", skip_all, fields(clips = entries.len()))]
+    pub fn build_entries_with_custom_features(
+        skeleton: &Skeleton,
+        entries: &[MotionEntry<'_>],
+        entry_custom_features: &[&[CustomFeatureChannel]],
         schema: FeatureSchema,
         mirror: Option<&MirrorTable>,
     ) -> Result<Self, MotionMatchError> {
@@ -1252,6 +1437,67 @@ impl MotionDatabase {
             return Err(MotionMatchError::NoClips);
         }
         schema.validate(skeleton)?;
+        if !entry_custom_features.is_empty() && entry_custom_features.len() != entries.len() {
+            return Err(MotionMatchError::BadCustomFeature(format!(
+                "expected {} custom-feature entry lists, got {}",
+                entries.len(),
+                entry_custom_features.len()
+            )));
+        }
+        let custom_dims = schema.custom_feature_dims();
+        let base_dims = schema.base_dimensions();
+        let mut entry_custom_rows: Vec<Vec<f32>> = vec![vec![0.0f32; custom_dims]; entries.len()];
+        for (entry_index, channels) in entry_custom_features.iter().enumerate() {
+            for (k, channel) in channels.iter().enumerate() {
+                if channels[..k].iter().any(|other| other.name == channel.name) {
+                    return Err(MotionMatchError::BadCustomFeature(format!(
+                        "entry {entry_index}: duplicate custom feature channel {:?}",
+                        channel.name
+                    )));
+                }
+                let Some((_, desc, range)) = schema.custom_channel_by_name(&channel.name) else {
+                    return Err(MotionMatchError::BadCustomFeature(format!(
+                        "entry {entry_index}: unknown custom feature channel {:?}",
+                        channel.name
+                    )));
+                };
+                let dst = &mut entry_custom_rows[entry_index][range.start - base_dims..range.end - base_dims];
+                match (&channel.value, desc.is_vector) {
+                    (CustomFeatureValue::Scalar(v), false) => {
+                        if !v.is_finite() {
+                            return Err(MotionMatchError::BadCustomFeature(format!(
+                                "entry {entry_index} channel {:?}: scalar value must be finite",
+                                channel.name
+                            )));
+                        }
+                        dst[0] = *v;
+                    }
+                    (CustomFeatureValue::Vector(values), true) => {
+                        if values.len() != desc.dims {
+                            return Err(MotionMatchError::BadCustomFeature(format!(
+                                "entry {entry_index} channel {:?}: expected {} vector values, got {}",
+                                channel.name,
+                                desc.dims,
+                                values.len()
+                            )));
+                        }
+                        if values.iter().any(|v| !v.is_finite()) {
+                            return Err(MotionMatchError::BadCustomFeature(format!(
+                                "entry {entry_index} channel {:?}: vector values must be finite",
+                                channel.name
+                            )));
+                        }
+                        dst.copy_from_slice(values);
+                    }
+                    _ => {
+                        return Err(MotionMatchError::BadCustomFeature(format!(
+                            "entry {entry_index} channel {:?}: scalar/vector kind mismatch",
+                            channel.name
+                        )));
+                    }
+                }
+            }
+        }
         let partners = match (mirror, entries.iter().position(|e| e.mirrored)) {
             (_, None) => Vec::new(),
             (None, Some(entry)) => return Err(MotionMatchError::NoMirrorTable { entry }),
@@ -1313,6 +1559,9 @@ impl MotionDatabase {
             };
             extractor.mirrored = range.mirrored;
             extractor.extract(source, frame.time, values);
+            if custom_dims > 0 {
+                values[base_dims..dims].copy_from_slice(&entry_custom_rows[range.source]);
+            }
             if values.iter().any(|v| !v.is_finite()) {
                 return Err(MotionMatchError::NonFiniteFeature {
                     clip: source.clip.name.clone(),
@@ -1331,7 +1580,7 @@ impl MotionDatabase {
             }
         }
 
-        let (mean, scale) = normalization(&schema, &raw, frames.len());
+        let (mean, scale, custom_dev) = normalization_with_custom_dev(&schema, &raw, frames.len());
         let target_count = frames.len();
         let warnings: Vec<BuildWarning> = ranges
             .iter()
@@ -1371,6 +1620,7 @@ impl MotionDatabase {
             clip_speed: Vec::new(),
             arc_lengths: Vec::new(),
             host_distance_clips: Vec::new(),
+            custom_dev,
         };
         database.bake_clip_speeds();
         Ok(database)
@@ -1877,7 +2127,7 @@ impl MotionDatabase {
                 !(0.5..=1.5).contains(&(new / old))
             }
         });
-        let (_, scale) = normalization(&schema, &self.raw, self.frames.len());
+        let (_, scale, custom_dev) = normalization_with_custom_dev(&schema, &self.raw, self.frames.len());
         let dims = self.dimensions();
         let mut features = self.raw.clone();
         for values in features.chunks_exact_mut(dims) {
@@ -1891,6 +2141,67 @@ impl MotionDatabase {
             schema,
             features,
             scale,
+            custom_dev,
+            tree,
+            median_jump_cost: std::sync::OnceLock::new(),
+            force_brute_force: self.force_brute_force || far,
+            ..self.clone()
+        })
+    }
+
+    /// A copy of the database with updated custom feature channel weights (analogous to
+    /// [`MotionDatabase::with_weight_overlay`], ADR-15976). Unknown channel names or out-of-range
+    /// weights return [`MotionMatchError::BadCustomFeature`]. Moving any channel weight beyond
+    /// ±50 % of its build weight forces [`SearchMethod::BruteForce`].
+    ///
+    /// # Errors
+    ///
+    /// [`MotionMatchError::BadCustomFeature`] or [`MotionMatchError::TooManyFrames`].
+    pub fn with_custom_channel_weights(
+        &self,
+        weights: &[(&str, f32)],
+    ) -> Result<MotionDatabase, MotionMatchError> {
+        let mut schema = self.schema.clone();
+        for &(name, value) in weights {
+            if !value.is_finite() || !(0.0..=MAX_GROUP_WEIGHT).contains(&value) {
+                return Err(MotionMatchError::BadCustomFeature(format!(
+                    "channel {name:?}: weight {value} must be finite and in 0..={MAX_GROUP_WEIGHT}"
+                )));
+            }
+            let Some(channel) = schema.custom_channels.iter_mut().find(|c| c.name == name) else {
+                return Err(MotionMatchError::BadCustomFeature(format!(
+                    "unknown custom feature channel {name:?}"
+                )));
+            };
+            channel.weight = value;
+        }
+        let far = self
+            .schema
+            .custom_channels
+            .iter()
+            .zip(&schema.custom_channels)
+            .any(|(old, new)| {
+                if old.weight == 0.0 {
+                    new.weight != 0.0
+                } else {
+                    !(0.5..=1.5).contains(&(new.weight / old.weight))
+                }
+            });
+        let (_, scale, custom_dev) = normalization_with_custom_dev(&schema, &self.raw, self.frames.len());
+        let dims = self.dimensions();
+        let mut features = self.raw.clone();
+        for values in features.chunks_exact_mut(dims) {
+            normalize_in_place(values, &self.mean, &scale);
+        }
+        let tree = self
+            .tree
+            .with_rows(features.clone())
+            .ok_or(MotionMatchError::TooManyFrames(self.frames.len()))?;
+        Ok(MotionDatabase {
+            schema,
+            features,
+            scale,
+            custom_dev,
             tree,
             median_jump_cost: std::sync::OnceLock::new(),
             force_brute_force: self.force_brute_force || far,
@@ -2050,13 +2361,27 @@ impl MotionDatabase {
             .map(|raw| contacts::row_phases(&self.schema, raw))
     }
 
-    /// Decode frame `frame`'s raw features into a [`MotionQuery`].
+    /// The raw value of custom feature channel `name` at `frame` (`None` when the frame or
+    /// channel does not exist).
+    pub fn frame_custom_feature(&self, frame: usize, name: &str) -> Option<CustomFeatureValue> {
+        let raw = self.raw_features(frame)?;
+        let (_, channel, range) = self.schema.custom_channel_by_name(name)?;
+        if channel.is_vector {
+            Some(CustomFeatureValue::Vector(raw[range].to_vec()))
+        } else {
+            Some(CustomFeatureValue::Scalar(raw[range.start]))
+        }
+    }
+
+    /// Decode frame `frame`'s raw features into a [`MotionQuery`] (including every custom feature
+    /// channel with its raw value and schema build weight).
     pub fn frame_query(&self, frame: usize) -> Option<MotionQuery> {
         self.raw_features(frame).map(|raw| decode(&self.schema, raw))
     }
 
     /// A query from frame `frame`'s pose features (root and feet) with `trajectory` as the
-    /// desired path: what the runtime asks every search.
+    /// desired path: what the runtime asks every search. Custom feature targets start empty
+    /// (effective weight 0) so the caller opts in explicitly.
     ///
     /// # Errors
     ///
@@ -2071,23 +2396,370 @@ impl MotionDatabase {
             frames: self.len(),
         })?;
         query.trajectory = trajectory.to_vec();
+        query.custom_features.clear();
         Ok(query)
     }
 
     /// A query with the database's mean pose features (a neutral pose: every pose dimension
-    /// normalizes to zero) and `trajectory` as the desired path. Used for the first search,
-    /// before anything plays.
+    /// normalizes to zero) and `trajectory` as the desired path. Custom feature targets start
+    /// empty (effective weight 0). Used for the first search, before anything plays.
     pub fn query_with_mean_pose(&self, trajectory: &[TrajectoryPoint]) -> MotionQuery {
         let mut query = decode(&self.schema, &self.mean);
         query.trajectory = trajectory.to_vec();
+        query.custom_features.clear();
         query
     }
 
-    /// Encode and normalize `query` into the space the search compares in.
+    /// Validate `custom_features` against [`FeatureSchema::custom_channels`], returning the
+    /// per-channel effective scales (`None` when every channel's effective weight matches the
+    /// cooked build weight in [`FeatureSchema::custom_channels`]).
+    fn resolve_custom_query_scales(
+        &self,
+        custom_features: &[CustomFeatureQuery],
+    ) -> Result<Option<Vec<f32>>, MotionMatchError> {
+        validate_custom_feature_queries(&self.schema, custom_features)?;
+        if self.schema.custom_channels.is_empty() {
+            return Ok(None);
+        }
+        let mut effective_weights = vec![0.0f32; self.schema.custom_channels.len()];
+        for item in custom_features {
+            if let Some((index, _, _)) = self.schema.custom_channel_by_name(&item.name) {
+                effective_weights[index] = item.weight;
+            }
+        }
+        let matches_build = self
+            .schema
+            .custom_channels
+            .iter()
+            .zip(&effective_weights)
+            .all(|(ch, &w)| ch.weight.to_bits() == w.to_bits());
+        if matches_build {
+            return Ok(None);
+        }
+        let mut scales = Vec::with_capacity(self.schema.custom_feature_dims());
+        let mut offset = 0usize;
+        for (channel, &weight) in self.schema.custom_channels.iter().zip(&effective_weights) {
+            for _ in 0..channel.dims {
+                let dev = self.custom_dev.get(offset).copied().unwrap_or(1.0);
+                scales.push(if weight == 0.0 { 0.0 } else { weight / dev });
+                offset += 1;
+            }
+        }
+        Ok(Some(scales))
+    }
+
+    /// Validate and normalize `query`, also returning per-dimension custom scales when any custom
+    /// channel's query weight differs from the database's build weight (including omitted channels
+    /// and weight `0.0`).
+    fn prepare_query_vector(
+        &self,
+        query: &MotionQuery,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), MotionMatchError> {
+        let points = self.schema.trajectory_times.len();
+        if query.trajectory.len() != points {
+            return Err(MotionMatchError::QueryShape {
+                part: "trajectory points",
+                got: query.trajectory.len(),
+                expected: points,
+            });
+        }
+        if query.feet.len() != self.schema.feet.len() {
+            return Err(MotionMatchError::QueryShape {
+                part: "feet",
+                got: query.feet.len(),
+                expected: self.schema.feet.len(),
+            });
+        }
+        if query.history.len() != self.schema.history_times.len() {
+            return Err(MotionMatchError::QueryShape {
+                part: "history points",
+                got: query.history.len(),
+                expected: self.schema.history_times.len(),
+            });
+        }
+        if query.pose_joints.len() != self.schema.pose_joints.len() {
+            return Err(MotionMatchError::QueryShape {
+                part: "pose joints",
+                got: query.pose_joints.len(),
+                expected: self.schema.pose_joints.len(),
+            });
+        }
+        if query.contacts.len() != self.schema.contact_count() {
+            return Err(MotionMatchError::QueryShape {
+                part: "contacts",
+                got: query.contacts.len(),
+                expected: self.schema.contact_count(),
+            });
+        }
+        if query.phases.len() != self.schema.phase_count() {
+            return Err(MotionMatchError::QueryShape {
+                part: "phases",
+                got: query.phases.len(),
+                expected: self.schema.phase_count(),
+            });
+        }
+        let custom_scales = self.resolve_custom_query_scales(&query.custom_features)?;
+        let dims = self.dimensions();
+        let base_dims = self.schema.base_dimensions();
+        let mut values = vec![0.0f32; dims];
+        encode(&self.schema, query, &mut values);
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(MotionMatchError::NonFiniteQuery);
+        }
+        match &custom_scales {
+            None => normalize_in_place(&mut values, &self.mean, &self.scale),
+            Some(scales) => {
+                normalize_in_place(
+                    &mut values[..base_dims],
+                    &self.mean[..base_dims],
+                    &self.scale[..base_dims],
+                );
+                normalize_in_place(&mut values[base_dims..], &self.mean[base_dims..], scales);
+            }
+        }
+        Ok((values, custom_scales))
+    }
+
+    /// Canonical squared distance between `normalized` and `frame` using query-time `custom_scales`
+    /// for custom channel dimensions, returning `None` on early-out past `limit`.
+    fn weighted_row_cost(
+        &self,
+        normalized: &[f32],
+        custom_scales: &[f32],
+        frame: usize,
+        limit: f32,
+    ) -> Option<f32> {
+        let dims = self.dimensions();
+        let base_dims = self.schema.base_dimensions();
+        let start = frame * dims;
+        if normalized.len() != dims
+            || custom_scales.len() != dims - base_dims
+            || start + dims > self.features.len()
+        {
+            return None;
+        }
+        if custom_scales.iter().all(|&s| s == 0.0) {
+            // Every custom channel has weight 0: exact built-in lane distance, bit-identical to v2.
+            return lanes::lane_distance_bounded(
+                &normalized[..base_dims],
+                &self.features[start..start + base_dims],
+                limit,
+            );
+        }
+        let mut row = [0.0f32; MAX_DIMENSIONS];
+        row[..base_dims].copy_from_slice(&self.features[start..start + base_dims]);
+        let raw_custom = &self.raw[start + base_dims..start + dims];
+        let mean_custom = &self.mean[base_dims..dims];
+        for (dst, ((&r, &m), &s)) in row[base_dims..dims]
+            .iter_mut()
+            .zip(raw_custom.iter().zip(mean_custom).zip(custom_scales))
+        {
+            *dst = (r - m) * s;
+        }
+        lanes::lane_distance_bounded(normalized, &row[..dims], limit)
+    }
+
+    /// Cost of `frame` against `normalized` with explicit query-time custom channel scales.
+    pub(crate) fn cost_with_custom_scales(
+        &self,
+        normalized: &[f32],
+        custom_scales: &[f32],
+        frame: usize,
+    ) -> Option<f32> {
+        self.weighted_row_cost(normalized, custom_scales, frame, f32::INFINITY)
+    }
+
+    /// Exact scan with query-time custom channel scales (when any custom channel weight differs
+    /// from the cooked build weight). Uses the canonical 8-lane distance and lowest-index ties.
+    pub(crate) fn search_detailed_with_custom_scales(
+        &self,
+        normalized: &[f32],
+        custom_scales: &[f32],
+        exclude: Exclusion,
+        filter: SearchFilter,
+        loop_clip_bias: f32,
+        locked: impl Fn(usize) -> bool,
+    ) -> SearchOutcome {
+        let dims = self.dimensions();
+        let mut work = SearchWork::default();
+        if dims == 0 || normalized.len() != dims {
+            return SearchOutcome {
+                hit: None,
+                method_used: SearchMethod::BruteForce,
+                work,
+            };
+        }
+        let loop_bias = clean_bias(loop_clip_bias);
+        const PRUNE_SLACK: f32 = 1.0 / 1_048_576.0;
+        let mut best: Option<SearchHit> = None;
+        for row in 0..self.frames.len() {
+            let meta = self.meta.get(row).copied().unwrap_or_default();
+            if exclude.contains(row) || locked(row) || !meta.is_target() || !filter.accepts(meta.tags) {
+                continue;
+            }
+            work.rows_scanned += 1;
+            let own = self.landing_bias(row, loop_bias);
+            let limit = best.map_or(f32::INFINITY, |b| {
+                (b.cost - own) + (b.cost.abs() + own.abs()) * PRUNE_SLACK
+            });
+            let Some(distance) = self.weighted_row_cost(normalized, custom_scales, row, limit) else {
+                continue;
+            };
+            let cost = distance + own;
+            let better = match best {
+                None => true,
+                Some(b) => cost < b.cost || (cost == b.cost && row < b.frame),
+            };
+            if better {
+                best = Some(SearchHit { frame: row, cost });
+            }
+        }
+        SearchOutcome {
+            hit: best,
+            method_used: SearchMethod::BruteForce,
+            work,
+        }
+    }
+
+    /// Top-`k` eligible frames by biased cost with query-time custom channel scales.
+    pub(crate) fn search_top_k_with_custom_scales(
+        &self,
+        normalized: &[f32],
+        custom_scales: &[f32],
+        excluded: impl Fn(usize) -> bool,
+        k: usize,
+    ) -> Vec<SearchHit> {
+        let k = k.min(32);
+        let dims = self.dimensions();
+        if k == 0 || dims == 0 || normalized.len() != dims {
+            return Vec::new();
+        }
+        let mut best: Vec<SearchHit> = Vec::with_capacity(k);
+        for row in 0..self.frames.len() {
+            if excluded(row) {
+                continue;
+            }
+            let Some(distance) = self.weighted_row_cost(normalized, custom_scales, row, f32::INFINITY) else {
+                continue;
+            };
+            let cost = distance + self.meta.get(row).map_or(0.0, |m| m.bias);
+            let at = best.partition_point(|b| b.cost < cost || (b.cost == cost && b.frame < row));
+            if at >= k {
+                continue;
+            }
+            if best.len() == k {
+                best.pop();
+            }
+            best.insert(at, SearchHit { frame: row, cost });
+        }
+        best
+    }
+
+    /// Cost breakdown of `frame` against `normalized` with query-time custom channel scales.
+    pub(crate) fn cost_parts_with_custom_scales(
+        &self,
+        normalized: &[f32],
+        custom_scales: &[f32],
+        frame: usize,
+    ) -> Option<CostParts> {
+        let total = self.cost_with_custom_scales(normalized, custom_scales, frame)?;
+        let features = self.features(frame)?;
+        let mut groups = [0.0f32; FeatureGroup::COUNT];
+        for group in FeatureGroup::ALL {
+            let range = self.schema.group_range(group);
+            groups[group.index()] = normalized[range.clone()]
+                .iter()
+                .zip(&features[range])
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+        }
+        Some(CostParts {
+            total,
+            groups,
+            bias: self.meta.get(frame).map_or(0.0, |m| m.bias),
+        })
+    }
+
+    /// Per-custom-channel squared normalized cost for `frame` against `normalized` (using the
+    /// database's cooked build weights). Empty when the schema has no custom channels.
+    pub fn custom_channel_costs(&self, normalized: &[f32], frame: usize) -> Option<Vec<(String, f32)>> {
+        let features = self.features(frame)?;
+        if normalized.len() != features.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.schema.custom_channels.len());
+        for (index, channel) in self.schema.custom_channels.iter().enumerate() {
+            let Some(range) = self.schema.custom_channel_range(index) else {
+                continue;
+            };
+            let cost: f32 = normalized[range.clone()]
+                .iter()
+                .zip(&features[range])
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+            out.push((channel.name.clone(), cost));
+        }
+        Some(out)
+    }
+
+    /// Per-custom-channel squared normalized cost for `frame` against `normalized` using explicit
+    /// query-time custom scales.
+    pub(crate) fn custom_channel_costs_with_scales(
+        &self,
+        normalized: &[f32],
+        custom_scales: &[f32],
+        frame: usize,
+    ) -> Option<Vec<(String, f32)>> {
+        let raw = self.raw_features(frame)?;
+        let base_dims = self.schema.base_dimensions();
+        if normalized.len() != raw.len() || custom_scales.len() != raw.len() - base_dims {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.schema.custom_channels.len());
+        for (index, channel) in self.schema.custom_channels.iter().enumerate() {
+            let Some(range) = self.schema.custom_channel_range(index) else {
+                continue;
+            };
+            let cost: f32 = range
+                .map(|d| {
+                    let f = (raw[d] - self.mean[d]) * custom_scales[d - base_dims];
+                    let diff = normalized[d] - f;
+                    diff * diff
+                })
+                .sum();
+            out.push((channel.name.clone(), cost));
+        }
+        Some(out)
+    }
+
+    /// Per-custom-channel squared normalized cost for `frame` against `query` (honoring each
+    /// channel's query-time weight).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`MotionDatabase::normalize`].
+    pub fn custom_channel_costs_query(
+        &self,
+        query: &MotionQuery,
+        frame: usize,
+    ) -> Result<Option<Vec<(String, f32)>>, MotionMatchError> {
+        let (normalized, custom_scales) = self.prepare_query_vector(query)?;
+        Ok(match custom_scales {
+            None => self.custom_channel_costs(&normalized, frame),
+            Some(scales) => self.custom_channel_costs_with_scales(&normalized, &scales, frame),
+        })
+    }
+
+    /// Encode and normalize `query` into the space the search compares in (using the database's
+    /// cooked build weights). To apply per-query custom channel weights (including `0.0` to match
+    /// the v2 baseline), call [`MotionDatabase::search_query`],
+    /// [`MotionDatabase::search_query_filtered`], [`MotionDatabase::search_query_detailed`] or
+    /// [`MotionDatabase::cost_query`].
     ///
     /// # Errors
     ///
     /// [`MotionMatchError::QueryShape`] when the trajectory or the feet do not match the schema,
+    /// [`MotionMatchError::BadCustomFeature`] for an invalid custom channel target,
     /// [`MotionMatchError::NonFiniteQuery`] for a non-finite value.
     pub fn normalize(&self, query: &MotionQuery) -> Result<Vec<f32>, MotionMatchError> {
         let points = self.schema.trajectory_times.len();
@@ -2133,7 +2805,13 @@ impl MotionDatabase {
                 expected: self.schema.phase_count(),
             });
         }
+        validate_custom_feature_queries(&self.schema, &query.custom_features)?;
         let mut values = vec![0.0f32; self.dimensions()];
+        let base_dims = self.schema.base_dimensions();
+        // Default omitted custom channels to the database mean so they normalize to 0 under build weights.
+        if base_dims < values.len() {
+            values[base_dims..].copy_from_slice(&self.mean[base_dims..]);
+        }
         encode(&self.schema, query, &mut values);
         if values.iter().any(|v| !v.is_finite()) {
             return Err(MotionMatchError::NonFiniteQuery);
@@ -2147,6 +2825,20 @@ impl MotionDatabase {
     pub fn cost(&self, normalized: &[f32], frame: usize) -> Option<f32> {
         let features = self.features(frame)?;
         (normalized.len() == features.len()).then(|| squared_distance(normalized, features))
+    }
+
+    /// The cost of frame `frame` against `query`, honoring per-channel custom feature query
+    /// weights (ADR-15976). `None` for a frame past the end.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`MotionDatabase::normalize`].
+    pub fn cost_query(&self, query: &MotionQuery, frame: usize) -> Result<Option<f32>, MotionMatchError> {
+        let (normalized, custom_scales) = self.prepare_query_vector(query)?;
+        Ok(match custom_scales {
+            None => self.cost(&normalized, frame),
+            Some(scales) => self.cost_with_custom_scales(&normalized, &scales, frame),
+        })
     }
 
     /// The cheapest frame for a normalized query, skipping `exclude`, ignoring tags, spans and
@@ -2164,7 +2856,9 @@ impl MotionDatabase {
         })
     }
 
-    /// Normalize `query` and search (see [`MotionDatabase::search`]).
+    /// Normalize `query` and search, honoring per-channel custom feature query weights
+    /// (ADR-15976): weight `0.0` (or omitting all custom channels) matches the v2 baseline bit
+    /// for bit; matching build weights uses the cooked k-d tree directly.
     ///
     /// # Errors
     ///
@@ -2175,8 +2869,99 @@ impl MotionDatabase {
         exclude: Exclusion,
         method: SearchMethod,
     ) -> Result<Option<SearchHit>, MotionMatchError> {
-        let normalized = self.normalize(query)?;
-        Ok(self.search(&normalized, exclude, method))
+        let (normalized, custom_scales) = self.prepare_query_vector(query)?;
+        let Some(scales) = custom_scales else {
+            return Ok(self.search(&normalized, exclude, method));
+        };
+        let mut best: Option<SearchHit> = None;
+        for row in 0..self.frames.len() {
+            if exclude.contains(row) {
+                continue;
+            }
+            let limit = best.map_or(f32::INFINITY, |b| b.cost);
+            let Some(cost) = self.weighted_row_cost(&normalized, &scales, row, limit) else {
+                continue;
+            };
+            let better = match best {
+                None => true,
+                Some(b) => cost < b.cost || (cost == b.cost && row < b.frame),
+            };
+            if better {
+                best = Some(SearchHit { frame: row, cost });
+            }
+        }
+        Ok(best)
+    }
+
+    /// Filtered search for `query`, honoring per-channel custom feature query weights (ADR-15976).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`MotionDatabase::normalize`].
+    pub fn search_query_filtered(
+        &self,
+        query: &MotionQuery,
+        filter: SearchFilter,
+        exclude: Exclusion,
+        method: SearchMethod,
+    ) -> Result<Option<SearchHit>, MotionMatchError> {
+        Ok(self
+            .search_query_detailed(query, exclude, filter, 0.0, |_| false, method)?
+            .hit)
+    }
+
+    /// Detailed search for `query`, honoring per-channel custom feature query weights (ADR-15976).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`MotionDatabase::normalize`].
+    pub fn search_query_detailed(
+        &self,
+        query: &MotionQuery,
+        exclude: Exclusion,
+        filter: SearchFilter,
+        loop_clip_bias: f32,
+        locked: impl Fn(usize) -> bool,
+        method: SearchMethod,
+    ) -> Result<SearchOutcome, MotionMatchError> {
+        let (normalized, custom_scales) = self.prepare_query_vector(query)?;
+        Ok(match custom_scales {
+            None => self.search_detailed(&normalized, exclude, filter, loop_clip_bias, locked, method),
+            Some(scales) => self.search_detailed_with_custom_scales(
+                &normalized,
+                &scales,
+                exclude,
+                filter,
+                loop_clip_bias,
+                locked,
+            ),
+        })
+    }
+
+    /// Top-`k` eligible frames for `query`, honoring per-channel custom feature query weights
+    /// (ADR-15976).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`MotionDatabase::normalize`].
+    pub fn search_top_k_query(
+        &self,
+        query: &MotionQuery,
+        filter: SearchFilter,
+        exclude: Exclusion,
+        k: usize,
+    ) -> Result<Vec<SearchHit>, MotionMatchError> {
+        let (normalized, custom_scales) = self.prepare_query_vector(query)?;
+        Ok(match custom_scales {
+            None => self.search_top_k(&normalized, filter, exclude, k),
+            Some(scales) => {
+                let excluded = |row: usize| {
+                    let meta = self.meta.get(row).copied().unwrap_or_default();
+                    exclude.contains(row) || !meta.is_target() || !filter.accepts(meta.tags)
+                };
+                self.search_top_k_with_custom_scales(&normalized, &scales, excluded, k)
+            }
+        })
     }
 }
 
@@ -2219,9 +3004,73 @@ fn frame_count(duration: f32, rate: f32, looping: bool) -> usize {
     }
 }
 
-/// Per-dimension mean and normalization factor (weight over deviation, per the schema's
-/// [`NormalizationMode`]). Accumulated in `f64`, in frame order.
-fn normalization(schema: &FeatureSchema, raw: &[f32], frames: usize) -> (Vec<f32>, Vec<f32>) {
+/// Validate custom feature query targets against `schema.custom_channels`.
+fn validate_custom_feature_queries(
+    schema: &FeatureSchema,
+    queries: &[CustomFeatureQuery],
+) -> Result<(), MotionMatchError> {
+    for (k, item) in queries.iter().enumerate() {
+        if item.name.trim().is_empty() {
+            return Err(MotionMatchError::BadCustomFeature(format!(
+                "custom_features[{k}] name must not be empty"
+            )));
+        }
+        if queries[..k].iter().any(|other| other.name == item.name) {
+            return Err(MotionMatchError::BadCustomFeature(format!(
+                "duplicate custom feature query {:?}",
+                item.name
+            )));
+        }
+        if !(item.weight.is_finite() && (0.0..=MAX_GROUP_WEIGHT).contains(&item.weight)) {
+            return Err(MotionMatchError::BadCustomFeature(format!(
+                "channel {:?}: weight {} must be finite and in 0..={MAX_GROUP_WEIGHT}",
+                item.name, item.weight
+            )));
+        }
+        let Some((_, desc, _)) = schema.custom_channel_by_name(&item.name) else {
+            return Err(MotionMatchError::BadCustomFeature(format!(
+                "unknown custom feature channel {:?}",
+                item.name
+            )));
+        };
+        match (&item.value, desc.is_vector) {
+            (CustomFeatureValue::Scalar(v), false) => {
+                if !v.is_finite() {
+                    return Err(MotionMatchError::NonFiniteQuery);
+                }
+            }
+            (CustomFeatureValue::Vector(values), true) => {
+                if values.len() != desc.dims {
+                    return Err(MotionMatchError::BadCustomFeature(format!(
+                        "channel {:?}: expected {} vector values, got {}",
+                        item.name,
+                        desc.dims,
+                        values.len()
+                    )));
+                }
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(MotionMatchError::NonFiniteQuery);
+                }
+            }
+            _ => {
+                return Err(MotionMatchError::BadCustomFeature(format!(
+                    "channel {:?}: scalar/vector kind mismatch",
+                    item.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Per-dimension mean, normalization factor (weight over deviation, per the schema's
+/// [`NormalizationMode`]), and per-dimension custom-channel deviation denominators.
+/// Accumulated in `f64`, in frame order.
+pub(crate) fn normalization_with_custom_dev(
+    schema: &FeatureSchema,
+    raw: &[f32],
+    frames: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let dims = schema.dimensions();
     let mut mean = vec![0.0f64; dims];
     for values in raw.chunks_exact(dims) {
@@ -2265,7 +3114,27 @@ fn normalization(schema: &FeatureSchema, raw: &[f32], frames: usize) -> (Vec<f32
             scale[d] = weights[d] / deviation;
         }
     }
-    (mean.into_iter().map(|m| m as f32).collect(), scale)
+    let mut custom_dev = Vec::with_capacity(schema.custom_feature_dims());
+    for (index, _) in schema.custom_channels.iter().enumerate() {
+        let Some(range) = schema.custom_channel_range(index) else {
+            continue;
+        };
+        if range.is_empty() {
+            continue;
+        }
+        let channel_variance = variance[range.clone()].iter().sum::<f64>() / (count * range.len() as f64);
+        let channel_deviation = clean(channel_variance.sqrt() as f32);
+        for d in range {
+            let deviation = match schema.normalization {
+                NormalizationMode::GroupDeviation => channel_deviation,
+                NormalizationMode::PerDimension => clean((variance[d] / count).sqrt() as f32),
+                NormalizationMode::None => 1.0,
+            };
+            custom_dev.push(deviation);
+            scale[d] = weights[d] / deviation;
+        }
+    }
+    (mean.into_iter().map(|m| m as f32).collect(), scale, custom_dev)
 }
 
 fn normalize_in_place(values: &mut [f32], mean: &[f32], scale: &[f32]) {
@@ -2328,6 +3197,21 @@ fn encode(schema: &FeatureSchema, query: &MotionQuery, out: &mut [f32]) {
     for (pair, value) in out[phases].as_chunks_mut::<2>().0.iter_mut().zip(&query.phases) {
         pair.copy_from_slice(&value.to_array());
     }
+    for item in &query.custom_features {
+        let Some((_, channel, range)) = schema.custom_channel_by_name(&item.name) else {
+            continue;
+        };
+        if range.end > out.len() {
+            continue;
+        }
+        match (&item.value, channel.is_vector) {
+            (CustomFeatureValue::Scalar(v), false) => out[range.start] = *v,
+            (CustomFeatureValue::Vector(values), true) if values.len() == channel.dims => {
+                out[range].copy_from_slice(values);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Read a raw feature vector laid out by `schema` back into a query.
@@ -2357,6 +3241,25 @@ fn decode(schema: &FeatureSchema, raw: &[f32]) -> MotionQuery {
             feature
         })
         .collect();
+    let custom_features = schema
+        .custom_channels
+        .iter()
+        .enumerate()
+        .filter_map(|(index, channel)| {
+            let range = schema.custom_channel_range(index)?;
+            let slice = raw.get(range)?;
+            let value = if channel.is_vector {
+                CustomFeatureValue::Vector(slice.to_vec())
+            } else {
+                CustomFeatureValue::Scalar(slice[0])
+            };
+            Some(CustomFeatureQuery {
+                name: channel.name.clone(),
+                value,
+                weight: channel.weight,
+            })
+        })
+        .collect();
     MotionQuery {
         root_velocity: at3(0),
         trajectory: (0..schema.trajectory_times.len())
@@ -2382,6 +3285,7 @@ fn decode(schema: &FeatureSchema, raw: &[f32]) -> MotionQuery {
             .iter()
             .map(|&[c, s]| Vec2::new(c, s))
             .collect(),
+        custom_features,
     }
 }
 
@@ -2526,6 +3430,7 @@ impl<'s> Extractor<'s> {
             // Filled per clip range after extraction (`contacts::label_range`).
             contacts: Vec::new(),
             phases: Vec::new(),
+            custom_features: Vec::new(),
         };
         let schema = self.schema;
         for &ahead in &schema.trajectory_times {
@@ -2879,6 +3784,10 @@ pub struct MotionMatcher {
     /// [`MatcherSettings::live_pose_blend`].
     #[reflect(ignore)]
     pub live_pose: Option<LivePose>,
+    /// Optional per-channel custom feature targets and query-time weights applied to every search
+    /// (ADR-15976). Empty = all custom channels weighted `0.0` (v2 baseline).
+    #[reflect(ignore)]
+    pub custom_features: Vec<CustomFeatureQuery>,
     /// A multiplier on playback time set each frame by a warp stage (stride warping in rate
     /// mode); 1 when no warp runs. Combined with [`MatcherSettings::play_rate`].
     pub rate_scale: f32,
@@ -2918,6 +3827,8 @@ pub struct MotionMatcher {
     // The desired path at the latest search (for the urgent check).
     #[reflect(ignore)]
     last_trajectory: Vec<TrajectoryPoint>,
+    #[reflect(ignore)]
+    last_custom_scales: Option<Vec<f32>>,
     #[reflect(ignore)]
     search_requested: bool,
 }
@@ -3046,6 +3957,7 @@ impl MotionMatcher {
             filter: self.filter,
             scope: self.scope,
             live_pose: self.live_pose.take(),
+            custom_features: std::mem::take(&mut self.custom_features),
             rate_scale: self.rate_scale,
             searches: self.searches,
             jumps: self.jumps,
@@ -3069,9 +3981,12 @@ impl MotionMatcher {
         trajectory: &[TrajectoryPoint],
     ) -> Result<MotionQuery, MotionMatchError> {
         let Some(playing) = self.playing else {
-            return Ok(database.query_with_mean_pose(trajectory));
+            let mut query = database.query_with_mean_pose(trajectory);
+            query.custom_features = self.custom_features.clone();
+            return Ok(query);
         };
         let mut query = database.query_from_frame(playing.frame, trajectory)?;
+        query.custom_features = self.custom_features.clone();
         let blend = self.settings.sanitized().live_pose_blend;
         if blend > 0.0
             && let Some(live) = &self.live_pose
@@ -3177,10 +4092,12 @@ impl MotionMatcher {
     ) -> Result<(), MotionMatchError> {
         self.query_backup.clear();
         self.query_backup.extend_from_slice(&self.last_query);
+        let scales_backup = self.last_custom_scales.clone();
         let result = self.fill_search_vector_in_place(database, trajectory);
         if result.is_err() {
             self.last_query.clear();
             self.last_query.extend_from_slice(&self.query_backup);
+            self.last_custom_scales = scales_backup;
         }
         result
     }
@@ -3321,10 +4238,41 @@ impl MotionMatcher {
                 }
             }
         }
+        let custom_scales = database.resolve_custom_query_scales(&self.custom_features)?;
+        let base_dims = schema.base_dimensions();
+        if base_dims < dims {
+            self.last_query[base_dims..dims].fill(0.0);
+            for item in &self.custom_features {
+                if let Some((_, channel, range)) = schema.custom_channel_by_name(&item.name) {
+                    match (&item.value, channel.is_vector) {
+                        (CustomFeatureValue::Scalar(v), false) => self.last_query[range.start] = *v,
+                        (CustomFeatureValue::Vector(values), true) if values.len() == channel.dims => {
+                            self.last_query[range].copy_from_slice(values);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         if self.last_query.iter().any(|v| !v.is_finite()) {
             return Err(MotionMatchError::NonFiniteQuery);
         }
-        normalize_in_place(&mut self.last_query, &database.mean, &database.scale);
+        match &custom_scales {
+            None => normalize_in_place(&mut self.last_query, &database.mean, &database.scale),
+            Some(scales) => {
+                normalize_in_place(
+                    &mut self.last_query[..base_dims],
+                    &database.mean[..base_dims],
+                    &database.scale[..base_dims],
+                );
+                normalize_in_place(
+                    &mut self.last_query[base_dims..dims],
+                    &database.mean[base_dims..dims],
+                    scales,
+                );
+            }
+        }
+        self.last_custom_scales = custom_scales;
         Ok(())
     }
 
@@ -3434,7 +4382,12 @@ impl MotionMatcher {
                 let continuation = if ended {
                     None
                 } else {
-                    database.cost(&self.last_query, playing.frame)
+                    match &self.last_custom_scales {
+                        None => database.cost(&self.last_query, playing.frame),
+                        Some(scales) => {
+                            database.cost_with_custom_scales(&self.last_query, scales, playing.frame)
+                        }
+                    }
                 };
                 (database.exclusion_around(playing.frame, radius), continuation)
             }
@@ -3445,15 +4398,23 @@ impl MotionMatcher {
         self.searches += 1;
         let recent = &self.recent_targets;
         let locked = |row: usize| recent.iter().any(|&(frame, _)| frame == row);
-        let search = |exclude: Exclusion, filter: SearchFilter| {
-            database.search_detailed(
+        let search = |exclude: Exclusion, filter: SearchFilter| match &self.last_custom_scales {
+            None => database.search_detailed(
                 &self.last_query,
                 exclude,
                 filter,
                 settings.loop_clip_bias,
                 locked,
                 settings.method,
-            )
+            ),
+            Some(scales) => database.search_detailed_with_custom_scales(
+                &self.last_query,
+                scales,
+                exclude,
+                filter,
+                settings.loop_clip_bias,
+                locked,
+            ),
         };
         let filter = self.effective_filter();
         let mut outcome = search(exclude, filter);

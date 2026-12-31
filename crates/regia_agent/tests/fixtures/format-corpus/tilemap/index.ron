@@ -19,5 +19,11 @@
             origin: "frozen copy of the fuzz-target registry fixture",
             exercises: "the current version: a scene tile (TileDef.scene) turned a quarter clockwise by its flip bits (ADR-12509)",
         ),
+        (
+            version: 4,
+            file: "v4.ron",
+            origin: "v3.ron with tileset properties",
+            exercises: "the current version: TilesetDef.properties (regia.filter, regia.normal_image)",
+        ),
     ],
 )

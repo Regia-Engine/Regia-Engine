@@ -187,3 +187,59 @@ fn segment_and_shape_queries_allocate_nothing_after_warmup() {
     });
     assert_eq!(count, 0);
 }
+
+#[test]
+fn shared_readers_and_warm_batches_allocate_nothing() {
+    use regia_detsim::SerialExecutor;
+    use regia_detsim::broadphase::{BroadBody, BroadphaseConfig};
+    use regia_detsim::spatial::{DetSpatial, QueryScratch, SpatialRow};
+    use regia_detsim::spatial_batch::{SpatialBatch, SpatialQuery};
+    use std::ops::ControlFlow;
+    let rows: Vec<_> = (0..900)
+        .map(|slot| SpatialRow {
+            slot,
+            body: BroadBody::new(
+                [(slot % 30) as f32 * 30.0, 0.0, (slot / 30) as f32 * 30.0],
+                0.5,
+                [-1.0, 1.0],
+            ),
+            group_mask: 1,
+            flags: 0,
+        })
+        .collect();
+    let mut index = DetSpatial::new(BroadphaseConfig {
+        cell_size: 40.0,
+        ..Default::default()
+    });
+    index.build(&rows).expect("valid test slot");
+    let mut out = Vec::with_capacity(900);
+    let mut scratch = QueryScratch::new();
+    scratch.reserve_for(&index);
+    let (count, ()) = allocations(|| {
+        for row in &rows {
+            let mut reader = index.reader(&mut scratch);
+            let q = row.body;
+            let _ = reader.within(q, 80.0, 1, |_| ControlFlow::Continue(()));
+            let _ = reader.nearest(q, 1, 80.0, |_| 0.0);
+            reader.first_k_within(q, 80.0, 1, 24, &mut out);
+            let _ = reader.along_segment(q, [400.0, 300.0], 0.0, 1, |_| ControlFlow::Continue(()));
+            let _ = reader.within_sector(q, [1.0, 0.0], 0.7, 80.0, 1, |_| ControlFlow::Continue(()));
+        }
+    });
+    assert_eq!(count, 0, "a reserved scratch needs no warm-up");
+
+    let mut batch = SpatialBatch::new();
+    let mut tick = || {
+        batch.clear();
+        for row in &rows[..200] {
+            let q = row.body;
+            batch.push(SpatialQuery::nearest(q, 80.0, 1).excluding(row.slot));
+            batch.push(SpatialQuery::sector(q, [1.0, 0.0], 0.7, 80.0, 1).excluding(row.slot));
+            batch.push(SpatialQuery::segment_first(q, [400.0, 300.0], 0.0, 1).excluding(row.slot));
+        }
+        batch.run(&index, &SerialExecutor);
+    };
+    tick();
+    let (count, ()) = allocations(tick);
+    assert_eq!(count, 0);
+}

@@ -24,7 +24,7 @@ const EV: f32 = 12.0;
 /// The uniform environment's radiance, cd/m².
 const SKY: f32 = 1000.0;
 /// The image light's own error budget: the prefiltered and irradiance maps' storage and
-/// filtering, and the 8-bit DFG table the split sum reads.
+/// filtering, and the 32×32 DFG table the split sum reads.
 const FURNACE_TOLERANCE: f32 = 0.02;
 
 fn quality() -> FrameQuality {

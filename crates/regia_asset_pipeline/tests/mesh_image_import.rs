@@ -296,7 +296,9 @@ fn ply_and_stl_cook_to_meshes_and_cook_the_same_bytes_twice() {
 fn hostile_ply_stl_and_psd_cook_as_errors_not_panics() {
     let root = regia_test_utils::unique_temp_dir("hostile-cook");
     let cube = cube_fixture(PlyEncoding::BinaryLittleEndian);
-    write(&root, "assets/h/cut.ply", &cube[..cube.len() - 7]);
+    // Cut inside the vertex element (six 17-byte quads follow it), so no whole face is left; a cut
+    // among the faces imports the faces before it (`tests/truncated_imports.rs`).
+    write(&root, "assets/h/cut.ply", &cube[..cube.len() - 6 * 17 - 7]);
     write(&root, "assets/h/empty.stl", b"solid x\nendsolid x\n");
     write(&root, "assets/h/junk.psd", b"8BPS\0\x01\0\0\0\0\0\0");
     let report = cook(&root);

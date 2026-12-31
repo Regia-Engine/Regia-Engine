@@ -1,0 +1,15 @@
+// Props, standing on the bottom edge of their cells.
+// docs/formats/atlas-ron.md v1; images are relative to this file.
+(
+    version: 1,
+    max_size: 1024,
+    padding: 1,
+    extrude: 1,
+    trim: true,
+    sprites: [
+        // bush, rock, sign, crate, barrel, mushroom, grass tuft, torch
+        (name: "prop", image: "props_small.png", pivot: (0.5, 0.0), grid: Some((16, 16))),
+        // door closed, door open, checkpoint unlit, checkpoint lit
+        (name: "prop_tall", image: "props_tall.png", pivot: (0.5, 0.0), grid: Some((16, 32))),
+    ],
+)

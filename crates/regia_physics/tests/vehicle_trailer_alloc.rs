@@ -3,25 +3,26 @@
 //!
 //! Its own test binary: it installs a counting global allocator (the pattern of
 //! `tests/cloth_alloc.rs`).
-
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
-use rapier3d::dynamics::RigidBodyBuilder;
-use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
-use regia_physics::PhysicsWorld;
-use regia_physics::convert::to_rapier_vec3;
 use regia_physics::vehicle::{Vehicle, VehicleConfig, VehicleInput};
 use regia_physics::vehicle_trailer::{Trailer, TrailerBrakes, TrailerConfig, car_tow_hitch};
+use regia_physics::{BodyDescriptor, ColliderDescriptor, PhysicsWorld};
 
 struct Counting;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -44,7 +45,6 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
-
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
@@ -54,63 +54,16 @@ fn allocations() -> usize {
 
 const DT: f32 = 1.0 / 60.0;
 
-/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
+/// Steps the selected backend once.
 fn step(physics: &mut PhysicsWorld) {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-    {
-        physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt: DT,
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
+    physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
 }
-
 #[test]
 fn trailer_update_and_readout_allocate_nothing_after_warm_up() {
     let mut physics = PhysicsWorld::default();
-    let ground = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -1.0, 0.0)))
-            .build(),
-    );
-    {
-        let PhysicsWorld {
-            bodies, colliders, ..
-        } = &mut physics;
-        colliders.insert_with_parent(ColliderBuilder::cuboid(500.0, 1.0, 500.0).build(), ground, bodies);
-    }
+    let ground =
+        physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -1.0, 0.0)));
+    physics.spawn_collider(&ColliderDescriptor::cuboid(500.0, 1.0, 500.0), Some(ground));
     let mut car = Vehicle::spawn(
         &mut physics,
         VehicleConfig::default(),

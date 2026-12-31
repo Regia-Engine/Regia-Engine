@@ -8,8 +8,8 @@
 //! before it sends the token (ADR-5878). Selected by `platform/mod.rs`
 //! (`docs/04-conventions.md` § 8).
 //!
-//! Every handle is opened for overlapped IO, so reads honor a timeout — the server's
-//! handshake deadline and the client's `Client::set_read_timeout` — through
+//! Every handle is opened for overlapped IO, so reads and writes honor a timeout — the server's
+//! deadlines and the client's `Client::set_read_timeout` — through
 //! `WaitForSingleObject` and `CancelIoEx` (Microsoft Learn, "Synchronous and Asynchronous
 //! I/O", "Canceling Pending I/O Operations"). The decisions live in `pipe_rules.rs`.
 #![allow(unsafe_code)] // Win32 pipe FFI (CreateNamedPipeW, ReadFile, ...); every block states its invariant.
@@ -17,7 +17,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::bounded;
@@ -41,7 +41,8 @@ use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, 
 use super::pipe_rules::{self, ConnectStep};
 use crate::local::{self, LocalServer};
 use crate::render_out::RenderOutBoard;
-use crate::server::{self, ConnectionSlot, INBOX_CAPACITY, Inbound};
+use crate::server::{INBOX_CAPACITY, Inbound};
+use crate::transport::ListenerRules;
 
 // The rules mirror the Win32 codes as plain numbers so they are testable on every host.
 const _: () = {
@@ -88,16 +89,17 @@ pub(crate) struct LocalStream {
     handle: HANDLE,
     event: HANDLE,
     timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
 }
 
-// SAFETY: a pipe handle and its event are owned, unique kernel objects: handing the stream to the
-// connection thread (or the client's caller) transfers ownership, and every use goes through
-// `&mut self`, so one thread at a time.
+// SAFETY: the stream owns its pipe handle and event; moving it transfers that ownership.
+// IO and event operations require exclusive access. A duplicated shutdown handle only uses
+// the thread-safe cancellation and disconnection APIs.
 unsafe impl Send for LocalStream {}
 
-// SAFETY: `LocalStream` has no method taking `&self` (reads, writes, timeouts and drop all take
-// `&mut self`), so a shared reference gives no access to the handles; sharing one between
-// threads cannot race. `Sync` lets a `Client` live in an ECS resource, as on Unix (ADR-5923).
+// SAFETY: shared access only duplicates the immutable pipe handle. IO and event resets require
+// exclusive access. A shutdown handle may cancel IO, but `overlapped` waits for completion
+// before releasing the operation's buffers and OVERLAPPED structure.
 unsafe impl Sync for LocalStream {}
 
 fn wide(text: &str) -> Vec<u16> {
@@ -105,6 +107,21 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 impl LocalStream {
+    /// Keeps the pipe alive while another thread cancels IO and disconnects its client.
+    pub(crate) fn disconnect_handle(&self) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+        // SAFETY: this stream owns the live handle for the duration of the duplicate operation.
+        let handle = unsafe { BorrowedHandle::borrow_raw(self.handle) }.try_clone_to_owned()?;
+        Ok(Arc::new(move || {
+            // SAFETY: the owned duplicate keeps the pipe object live. Cancelling all IO and
+            // disconnecting the server end wakes pending reads and refuses subsequent ones.
+            unsafe {
+                CancelIoEx(handle.as_raw_handle(), std::ptr::null());
+                DisconnectNamedPipe(handle.as_raw_handle());
+            }
+        }))
+    }
+
     /// Takes ownership of an open overlapped pipe `handle` and gives it its event.
     fn adopt(handle: HANDLE) -> io::Result<Self> {
         // SAFETY: no attributes, manual reset, initially unsignaled, unnamed; checked below.
@@ -119,6 +136,7 @@ impl LocalStream {
             handle,
             event,
             timeout: None,
+            write_timeout: None,
         })
     }
 
@@ -196,6 +214,13 @@ impl LocalStream {
         Ok(())
     }
 
+    /// Sets the timeout of the next writes, with the rules of [`Self::set_read_timeout`].
+    pub(crate) fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        pipe_rules::check_read_timeout(timeout)?;
+        self.write_timeout = timeout;
+        Ok(())
+    }
+
     /// Runs one overlapped operation `start` on this handle and waits up to `wait_ms` for it.
     /// On a timeout the operation is cancelled and its end awaited before this returns, so
     /// the kernel never writes to `OVERLAPPED` or a buffer after they are gone; a timed-out
@@ -232,7 +257,10 @@ impl LocalStream {
                 // SAFETY: as above.
                 let code = unsafe { GetLastError() };
                 if waited == WAIT_TIMEOUT && code == ERROR_OPERATION_ABORTED {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe read timed out"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the pipe operation timed out",
+                    ));
                 }
                 return Err(io::Error::from_raw_os_error(code as i32));
             }
@@ -315,10 +343,11 @@ impl io::Read for LocalStream {
 impl io::Write for LocalStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let wait = pipe_rules::timeout_millis(self.write_timeout);
         let ptr = buf.as_ptr();
         // SAFETY: `buf` is readable for `len` bytes and outlives the operation (awaited inside
         // `overlapped`).
-        let written = self.overlapped(INFINITE, |handle, ov| unsafe {
+        let written = self.overlapped(wait, |handle, ov| unsafe {
             WriteFile(handle, ptr, len, std::ptr::null_mut(), ov)
         })?;
         Ok(written as usize)
@@ -332,27 +361,28 @@ impl io::Write for LocalStream {
 /// Creates the pipe and accepts connections in the background. There is no clean shutdown
 /// (the listener threads live for the process, as the WebSocket accept thread does); the
 /// handles close at process exit.
-pub(crate) fn start_with_policy(
+pub(crate) fn start_with_rules(
     token: String,
     _dir: &Path,
     board: Option<RenderOutBoard>,
-    allow_fast_quit: bool,
+    rules: ListenerRules,
 ) -> io::Result<Option<LocalServer>> {
     let address = pipe_address();
     // The first instance must create the name: if another process already holds it, fail
     // here (the app keeps its WebSocket listener) rather than join that process's pipe.
     let first = LocalStream::create_instance(&address, true)?;
     let (tx, rx) = bounded(INBOX_CAPACITY);
-    let live = Arc::new(AtomicUsize::new(0));
+    let stats = rules.stats.clone();
     std::thread::Builder::new()
         .name("regia-agent-local-accept".into())
         .spawn({
             let address = address.clone();
-            move || accept_loop(first, token, address, tx, live, board, allow_fast_quit)
+            move || accept_loop(first, token, address, tx, board, rules)
         })?;
     Ok(Some(LocalServer {
         address: address.clone(),
         inbox: rx,
+        stats,
         _guard: Guard {
             _registration: local::Registration::new(address, Identity),
         },
@@ -368,9 +398,8 @@ fn accept_loop(
     token: String,
     address: String,
     tx: crossbeam_channel::Sender<Inbound>,
-    live: Arc<AtomicUsize>,
     board: Option<RenderOutBoard>,
-    allow_fast_quit: bool,
+    rules: ListenerRules,
 ) {
     let mut pending = Some(first);
     let mut failures = 0u32;
@@ -422,18 +451,18 @@ fn accept_loop(
             Ok(next) => pending = Some(next),
             Err(err) => tracing::warn!(target: "regia_agent", "cannot create the next pipe instance: {err}"),
         }
-        let Some(slot) = ConnectionSlot::take(&live) else {
-            tracing::warn!(target: "regia_agent", "local connection refused: {} already open", server::MAX_CONNECTIONS);
-            instance.disconnect();
-            continue; // dropping the instance closes it
+        let Some(slot) = rules.admit("local") else {
+            // Closing the handle keeps the answer readable; a disconnect would discard it.
+            rules.refuse(move |why| local::refuse_over_cap(instance, why));
+            continue;
         };
-        let (tx, token, board) = (tx.clone(), token.clone(), board.clone());
+        let (tx, token, board, rules) = (tx.clone(), token.clone(), board.clone(), rules.clone());
         let spawned = std::thread::Builder::new()
             .name("regia-agent-local-conn".into())
             .spawn(move || {
                 let _slot = slot;
-                // serve_connection_with_policy owns the instance; its Drop closes the handle.
-                local::serve_connection_with_policy(instance, &token, &tx, board.as_ref(), allow_fast_quit);
+                // serve_connection_with_rules owns the instance; its Drop closes the handle.
+                local::serve_connection_with_rules(instance, &token, &tx, board.as_ref(), &rules);
             });
         if let Err(err) = spawned {
             tracing::warn!(target: "regia_agent", "cannot start local connection thread: {err}");

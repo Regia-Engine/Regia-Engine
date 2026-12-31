@@ -837,16 +837,10 @@ mod tests {
     }
 
     /// Observe mode queues the copy for the caller and reuses one codes buffer across two
-    /// ready maps. Skips when no headless adapter exists. Not a golden.
+    /// ready maps. Not a golden.
     #[test]
     fn gpu_feedback_frame_reuses_codes_without_submitting() {
-        let device = match crate::RenderDevice::headless() {
-            Ok(device) => device,
-            Err(err) => {
-                eprintln!("gpu_feedback skipped: {err}");
-                return;
-            }
-        };
+        let (_turn, device) = crate::device::isolated_test_device();
         let mut feedback = ResidencyFeedback::new(&device.device, 8, FeedbackMode::Observe);
         let queue = device.tracked_queue();
         let submit_copy = |feedback: &mut ResidencyFeedback| {
@@ -990,6 +984,7 @@ mod shader_tests {
             (forward, "lab_forward.wgsl", &["GLASS", "ALPHA_TEST"]),
             (forward, "lab_forward.wgsl", &["MASK_DECALS", "ALPHA_TEST"]),
             (forward, "lab_forward.wgsl", &["THIN_FILM", "ALPHA_TEST"]),
+            (forward, "lab_forward.wgsl", &["WEATHERING", "ALPHA_TEST"]),
             (resolve, "vis_resolve.wgsl", &["VISBUFFER"]),
         ]
     }
@@ -1039,7 +1034,7 @@ mod shader_tests {
     #[test]
     fn casters_ignore_the_feedback_define() {
         let caster = include_str!("../shaders/translucent_shadow.wgsl");
-        for extra in [&[][..], &["GLASS"][..]] {
+        for extra in [&[][..], &["GLASS"][..], &["CAUSTIC_SURFACE"][..]] {
             let module = compose(caster, "translucent_shadow.wgsl", extra, true);
             validate(&module, "translucent_shadow.wgsl");
             assert_eq!(

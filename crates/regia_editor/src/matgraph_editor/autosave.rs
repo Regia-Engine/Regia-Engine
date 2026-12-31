@@ -13,7 +13,7 @@ use regia_matgraph::{MaterialFunction, MaterialGraph, MaterialInstance};
 use serde::{Deserialize, Serialize};
 
 use super::{DocMode, GraphLayoutFile, LAYOUT_FORMAT_VERSION, MatGraphDoc, MatGraphEditor};
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "matgraph";
@@ -89,6 +89,41 @@ fn key_of(editor: &MatGraphEditor, path: Option<&Path>, doc: &MatGraphDoc, sessi
     key
 }
 
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: Some(file_text),
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    let Some(editor) = world.get_resource::<MatGraphEditor>() else {
+        return Vec::new();
+    };
+    let shown = editor
+        .is_open()
+        .then_some((editor.path.as_deref(), &editor.doc, editor.session));
+    shown
+        .into_iter()
+        .chain(
+            editor
+                .parked
+                .iter()
+                .map(|tab| (tab.path.as_deref(), &tab.doc, tab.session)),
+        )
+        .map(|(path, doc, session)| OpenDoc {
+            key: key_of(editor, path, doc, session),
+            session: Some(session),
+        })
+        .collect()
+}
+
+fn file_text(snapshot: &str) -> Result<String, String> {
+    ron::from_str::<Envelope>(snapshot)
+        .map(|envelope| envelope.text)
+        .map_err(|e| e.to_string())
+}
+
 fn dirty(world: &World) -> Vec<DocKey> {
     let Some(editor) = world.get_resource::<MatGraphEditor>() else {
         return Vec::new();
@@ -144,6 +179,49 @@ fn snapshot(world: &World) -> Vec<DocSnapshot> {
                 }),
                 Err(err) => {
                     tracing::warn!(target: "regia_editor", "material graph autosave of {}: {err}", key.label);
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// Snapshots every open material graph tab (active and parked), clean or dirty, for project
+/// history markers (`crate::history_markers`).
+pub(crate) fn snapshot_all_open(world: &World) -> Vec<DocSnapshot> {
+    let Some(editor) = world.get_resource::<MatGraphEditor>() else {
+        return Vec::new();
+    };
+    let mut tabs = Vec::new();
+    if editor.is_open() {
+        tabs.push(UnsavedTab {
+            path: editor.path.clone(),
+            doc: &editor.doc,
+            parent: editor.parent_path.clone(),
+            session: editor.session,
+        });
+    }
+    for tab in &editor.parked {
+        tabs.push(UnsavedTab {
+            path: tab.path.clone(),
+            doc: &tab.doc,
+            parent: tab.parent_path.clone(),
+            session: tab.session,
+        });
+    }
+    tabs.into_iter()
+        .filter_map(|tab| {
+            let key = key_of(editor, tab.path.as_deref(), tab.doc, tab.session);
+            let encoded = envelope(tab.doc, tab.parent).and_then(|env| {
+                ron::ser::to_string_pretty(&env, regia_core::ron_pretty()).map_err(|e| e.to_string())
+            });
+            match encoded {
+                Ok(text) => Some(DocSnapshot {
+                    key,
+                    bytes: text.into_bytes(),
+                }),
+                Err(err) => {
+                    tracing::warn!(target: "regia_editor", "material graph marker snapshot of {}: {err}", key.label);
                     None
                 }
             }

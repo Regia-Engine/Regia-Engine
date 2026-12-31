@@ -36,4 +36,4 @@ array size), `dds_unsupported` (a volume, a cube missing a face, another resourc
 ## Fuzzing
 
 `fuzz.targets` lists `import.dds` in the editor: a BC1 cube map (4×4 faces, three mips), parsed and cooked for desktop and
-Android. `fuzz.run { "target": "import.dds", "seeds": 5000 }` mutates it.
+Android. `fuzz.run { "target": "import.dds", "iterations": 5000 }` mutates it.

@@ -159,7 +159,7 @@ fn engine_grid(raw: &[u16], w: usize, d: usize, spacing: f32, frame: source::Ter
         origin: [frame.min_x, frame.min_z],
         spacing,
         mirror_x: true,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         convention: GridConvention::SpanN,
     };
     let interp = HeightInterp::Bilinear;

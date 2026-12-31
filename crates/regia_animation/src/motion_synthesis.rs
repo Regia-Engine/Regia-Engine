@@ -68,6 +68,14 @@ use crate::motion_matching::{
 use crate::pose::Pose;
 use crate::skeleton::Skeleton;
 
+mod authoring;
+pub use authoring::{
+    ConstraintError, SYNTH_CONSTRAINT_FORMAT_VERSION, SYNTH_MAX_NAME, SYNTH_MAX_SPEED,
+    SYNTH_MAX_SPEED_POINTS, SYNTH_MAX_VERBS, SYNTH_MIN_SPEED, SavedKeyPose, SavedKeyPoseTarget,
+    SavedPathPoint, SavedSynthSettings, SpeedPoint, SpeedProfile, SynthConstraintAsset,
+    VERB_TABLE_FORMAT_VERSION, VerbCue, VerbEntry, VerbTable, segment_speeds, synthesize_with_constraints,
+};
+
 /// The longest path [`synthesize`] accepts, seconds.
 pub const SYNTH_MAX_DURATION: f32 = 600.0;
 /// The most path points a request may give.

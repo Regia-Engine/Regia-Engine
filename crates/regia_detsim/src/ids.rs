@@ -26,7 +26,7 @@
 //! assert!(ids.is_live(b));
 //! ```
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 
@@ -88,12 +88,27 @@ pub struct DetHandle<I: DetId> {
     pub generation: u32,
 }
 
+/// The highest id [`DetIdAllocator::reserve`] grows the dense tables to (about 5 MB of them). An id
+/// above it that the tables do not reach yet is kept as one entry of an ordered map instead.
+const DENSE_RESERVE_MAX: usize = 1 << 20;
+
+/// Set in the saved fresh cursor when a table of distant ids follows the generations. The cursor is
+/// at most `2^32`, so the bit is free, and a reader that does not know it refuses the cursor.
+const FAR_TABLE_FLAG: u64 = 1 << 63;
+
+/// The state of a reserved id the dense tables do not reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FarId {
+    live: bool,
+    generation: u32,
+}
+
 /// Allocates and recycles ids in `1..=cap` with FIFO reuse and per-id generations.
 ///
-/// See the [module docs](self). All operations are deterministic. Memory is O(highest id touched),
-/// not O(live ids): the live and generation tables are dense through the highest id ever issued or
-/// reserved, and freeing ids does not shrink them. A large cap alone allocates no tables, but
-/// reserving a distant `u32` id can exhaust memory. Hosts should bound imported ids to their budget.
+/// See the [module docs](self). All operations are deterministic. Memory is not O(live ids): the live
+/// and generation tables are dense through the highest id issued, or reserved up to `2^20`, and
+/// freeing ids does not shrink them. A reserved id above that costs one map entry, whatever its
+/// value, so neither a large cap nor a distant `u32` id allocates large tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetIdAllocator<I: DetId = u32> {
     cap: u32,
@@ -106,6 +121,9 @@ pub struct DetIdAllocator<I: DetId = u32> {
     live: Vec<bool>,
     /// `generation[id]`: times the id has been freed. Same length as `live`.
     generation: Vec<u32>,
+    /// Reserved ids past the dense tables, all above [`DENSE_RESERVE_MAX`]. An entry moves into the
+    /// tables when the fresh cursor grows them over it, and stays after a free for its generation.
+    far: BTreeMap<u32, FarId>,
     live_count: usize,
 }
 
@@ -121,6 +139,7 @@ impl<I: DetId> DetIdAllocator<I> {
             free: VecDeque::new(),
             live: vec![false],
             generation: vec![0],
+            far: BTreeMap::new(),
             live_count: 0,
         }
     }
@@ -144,12 +163,11 @@ impl<I: DetId> DetIdAllocator<I> {
     /// `None` when every id in `1..=cap` is live.
     pub fn alloc(&mut self) -> Option<I> {
         while let Some(id) = self.free.pop_front() {
-            let slot = id.to_u32() as usize;
-            if self.live[slot] {
+            if self.is_live(id) {
                 // Stale free-list entry; skip (kept from the source, unreachable through this API).
                 continue;
             }
-            self.set_live(slot, true);
+            self.set_live(id.to_u32(), true);
             return Some(id);
         }
         // Walk fresh ids, skipping holes already claimed by `reserve`. `reserve` never advances the
@@ -162,7 +180,7 @@ impl<I: DetId> DetIdAllocator<I> {
             if self.live[slot] {
                 continue;
             }
-            self.set_live(slot, true);
+            self.set_live(raw, true);
             return I::from_u32(raw);
         }
         None
@@ -186,9 +204,12 @@ impl<I: DetId> DetIdAllocator<I> {
         if !self.is_live(id) {
             return;
         }
-        let slot = raw as usize;
-        self.set_live(slot, false);
-        self.generation[slot] = self.generation[slot].wrapping_add(1);
+        self.set_live(raw, false);
+        if let Some(generation) = self.generation.get_mut(raw as usize) {
+            *generation = generation.wrapping_add(1);
+        } else if let Some(far) = self.far.get_mut(&raw) {
+            far.generation = far.generation.wrapping_add(1);
+        }
         self.free.push_back(id);
     }
 
@@ -207,7 +228,10 @@ impl<I: DetId> DetIdAllocator<I> {
         if raw == 0 || raw > self.cap {
             return false;
         }
-        self.live.get(raw as usize).copied().unwrap_or(false)
+        match self.live.get(raw as usize) {
+            Some(&live) => live,
+            None => self.far.get(&raw).is_some_and(|far| far.live),
+        }
     }
 
     /// True when the handle's id is live and has not been freed since the handle was taken.
@@ -217,7 +241,11 @@ impl<I: DetId> DetIdAllocator<I> {
 
     /// How many times `id` has been freed (0 for an id never freed or out of range).
     pub fn generation(&self, id: I) -> u32 {
-        self.generation.get(id.to_u32() as usize).copied().unwrap_or(0)
+        let raw = id.to_u32();
+        match self.generation.get(raw as usize) {
+            Some(&generation) => generation,
+            None => self.far.get(&raw).map_or(0, |far| far.generation),
+        }
     }
 
     /// The live handle for `id`, or `None` when the id is not live.
@@ -237,8 +265,10 @@ impl<I: DetId> DetIdAllocator<I> {
             return false;
         }
         let slot = raw as usize;
-        self.grow_to(slot);
-        self.set_live(slot, true);
+        if slot <= DENSE_RESERVE_MAX {
+            self.grow_to(slot);
+        }
+        self.set_live(raw, true);
         self.free.retain(|&free_id| free_id != id);
         true
     }
@@ -252,19 +282,43 @@ impl<I: DetId> DetIdAllocator<I> {
             .skip(1)
             .take(cap)
             .filter(|(_, live)| **live)
-            .filter_map(|(slot, _)| I::from_u32(slot as u32))
+            .map(|(slot, _)| slot as u32)
+            // Every distant id is past the tables, so the walk stays ascending.
+            .chain(self.far.iter().filter(|(_, far)| far.live).map(|(&raw, _)| raw))
+            .filter_map(I::from_u32)
     }
 
+    /// Grow the dense tables to hold `slot`, taking over the distant ids they now reach.
     fn grow_to(&mut self, slot: usize) {
         if self.live.len() <= slot {
             self.live.resize(slot + 1, false);
             self.generation.resize(slot + 1, 0);
+            while let Some(entry) = self.far.first_entry() {
+                let reached = *entry.key() as usize;
+                if reached > slot {
+                    break;
+                }
+                let far = entry.remove();
+                self.live[reached] = far.live;
+                self.generation[reached] = far.generation;
+            }
         }
     }
 
-    fn set_live(&mut self, slot: usize, live: bool) {
-        if self.live[slot] != live {
-            self.live[slot] = live;
+    /// Set whether `raw` is live, in the tables or, past them, in the map of distant ids.
+    fn set_live(&mut self, raw: u32, live: bool) {
+        let entry = match self.live.get_mut(raw as usize) {
+            Some(entry) => entry,
+            None => {
+                let far = self.far.entry(raw).or_insert(FarId {
+                    live: false,
+                    generation: 0,
+                });
+                &mut far.live
+            }
+        };
+        if *entry != live {
+            *entry = live;
             if live {
                 self.live_count += 1;
             } else {
@@ -277,15 +331,20 @@ impl<I: DetId> DetIdAllocator<I> {
 /// Saves the whole allocator: the cap, the fresh cursor, the free list in FIFO order, the live bits
 /// and every generation (DC-3.7a). The live count is recomputed on load. `load` refuses a cap of 0 or
 /// past the width, a fresh cursor outside `1..=cap + 1`, bit and generation tables of different
-/// lengths or longer than `cap + 1`, a live id 0, and a free list entry that is 0, past the tables,
+/// lengths or longer than `cap + 1`, a live id 0, and a free list entry that is 0, never issued,
 /// live, or listed twice: the invariants `alloc` and `free` index by.
+///
+/// Reserved ids past the dense tables follow the generations as ascending `(id, live, generation)`
+/// rows, announced by the top bit of the fresh cursor. Without such ids the bit is clear and nothing
+/// follows. `load` refuses an empty table, ids out of order, and an id that belongs in the tables.
 impl<I: DetId> DetState for DetIdAllocator<I> {
     const STATE_TAG: [u8; 8] = I::STATE_TAG;
     const STATE_VERSION: u32 = 1;
 
     fn save(&self, w: &mut DetWriter) {
         w.u32(self.cap);
-        w.u64(self.next_fresh);
+        let far_flag = if self.far.is_empty() { 0 } else { FAR_TABLE_FLAG };
+        w.u64(self.next_fresh | far_flag);
         // The free list in FIFO order (a deque: one length over both of its halves).
         w.length(self.free.len());
         for id in &self.free {
@@ -293,6 +352,14 @@ impl<I: DetId> DetState for DetIdAllocator<I> {
         }
         w.bits(&self.live);
         w.seq(&self.generation, |w, g| w.u32(*g));
+        if !self.far.is_empty() {
+            w.length(self.far.len());
+            for (&raw, far) in &self.far {
+                w.u32(raw);
+                w.bool(far.live);
+                w.u32(far.generation);
+            }
+        }
     }
 
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
@@ -301,7 +368,8 @@ impl<I: DetId> DetState for DetIdAllocator<I> {
             Some(id) if cap != 0 => id,
             _ => return Err(DetStateError::bad_value(format_args!("id cap {cap}"))),
         };
-        let next_fresh = r.u64()?;
+        let cursor = r.u64()?;
+        let next_fresh = cursor & !FAR_TABLE_FLAG;
         if next_fresh == 0 || next_fresh > u64::from(cap) + 1 {
             return Err(DetStateError::bad_value(format_args!(
                 "fresh cursor {next_fresh} with cap {cap}"
@@ -320,19 +388,43 @@ impl<I: DetId> DetState for DetIdAllocator<I> {
         if live[0] {
             return Err(DetStateError::bad_value("id 0 is live"));
         }
+        let mut far = BTreeMap::new();
+        if cursor & FAR_TABLE_FLAG != 0 {
+            let first = live.len().max(DENSE_RESERVE_MAX + 1);
+            let rows = r.seq(|r| {
+                let raw = r.u32()?;
+                let live = r.bool()?;
+                let generation = r.u32()?;
+                Ok((raw, FarId { live, generation }))
+            })?;
+            if rows.is_empty() {
+                return Err(DetStateError::bad_value("an empty table of distant ids"));
+            }
+            for (raw, entry) in rows {
+                let ascending = far.last_key_value().is_none_or(|(&last, _)| last < raw);
+                if !ascending || raw > cap || (raw as usize) < first {
+                    return Err(DetStateError::bad_value(format_args!("distant id {raw}")));
+                }
+                far.insert(raw, entry);
+            }
+        }
         let mut listed = vec![false; live.len()];
+        let mut far_listed = BTreeSet::new();
         let mut free = VecDeque::with_capacity(free_raw.len());
         for raw in free_raw {
             let slot = raw as usize;
-            if raw == 0 || slot >= live.len() || live[slot] || listed[slot] {
+            let free_once = match live.get(slot) {
+                Some(&live) => raw != 0 && !live && !std::mem::replace(&mut listed[slot], true),
+                None => far.get(&raw).is_some_and(|far: &FarId| !far.live) && far_listed.insert(raw),
+            };
+            if !free_once {
                 return Err(DetStateError::bad_value(format_args!("free list entry {raw}")));
             }
-            listed[slot] = true;
             let id =
                 I::from_u32(raw).ok_or_else(|| DetStateError::bad_value(format_args!("free id {raw}")))?;
             free.push_back(id);
         }
-        let live_count = live.iter().filter(|l| **l).count();
+        let live_count = live.iter().filter(|l| **l).count() + far.values().filter(|far| far.live).count();
         Ok(DetIdAllocator {
             cap,
             cap_id,
@@ -340,6 +432,7 @@ impl<I: DetId> DetState for DetIdAllocator<I> {
             free,
             live,
             generation,
+            far,
             live_count,
         })
     }
@@ -490,6 +583,132 @@ mod tests {
         assert!(alloc.live.len() <= 1001, "bitset grew to {}", alloc.live.len());
         assert!(alloc.reserve(u32::MAX));
         assert!(alloc.is_live(u32::MAX));
+    }
+
+    #[test]
+    fn distant_reserved_ids_free_reuse_and_walk_like_near_ones() {
+        let far = 3_000_000_000;
+        let mut alloc = DetIdAllocator::<u32>::new(u32::MAX);
+        assert!(alloc.reserve(u32::MAX));
+        assert!(alloc.reserve(far));
+        assert!(!alloc.reserve(far), "already live");
+        assert_eq!(alloc.alloc(), Some(1), "a distant reserve leaves the low ids");
+        assert_eq!(alloc.live_ids().collect::<Vec<_>>(), vec![1, far, u32::MAX]);
+        assert_eq!(alloc.live_count(), 3);
+
+        let old = alloc.handle(far).expect("live");
+        assert!(alloc.free_handle(old));
+        assert!(!alloc.is_live(far) && !alloc.is_current(old));
+        assert_eq!((alloc.generation(far), alloc.free_count()), (1, 1));
+        let again = alloc.alloc_handle().expect("reuse");
+        assert_eq!(
+            (again.id, again.generation),
+            (far, 1),
+            "freed ids are reused first"
+        );
+        alloc.free(far);
+        assert!(alloc.reserve(far), "a freed distant id can be reserved");
+        assert_eq!((alloc.generation(far), alloc.free_count()), (2, 0));
+        assert_eq!(alloc.alloc(), Some(2));
+        assert_eq!(alloc.live.len(), 3, "distant ids do not grow the tables");
+    }
+
+    #[test]
+    fn the_fresh_cursor_takes_over_distant_ids_it_reaches() {
+        let max = DENSE_RESERVE_MAX as u32;
+        let mut alloc = DetIdAllocator::<u32>::new(max + 4);
+        assert!(alloc.reserve(max + 1));
+        assert!(alloc.reserve(max + 3));
+        assert!(alloc.reserve(max + 4));
+        alloc.free(max + 3);
+        assert!(alloc.reserve(max + 3));
+        assert_eq!((alloc.live.len(), alloc.far.len()), (1, 3));
+        for expected in 1..=max {
+            assert_eq!(alloc.alloc(), Some(expected));
+        }
+        assert_eq!(alloc.alloc(), Some(max + 2), "the cursor skips the reserved id");
+        assert_eq!(alloc.far.len(), 2, "ids past the cursor stay in the map");
+        assert_eq!(alloc.alloc(), None);
+        assert!(alloc.far.is_empty());
+        assert_eq!(alloc.generation(max + 3), 1, "the generation moved along");
+        assert_eq!(alloc.live_count(), max as usize + 4);
+        assert!(alloc.live_ids().eq(1..=max + 4));
+    }
+
+    #[test]
+    fn a_near_reserve_keeps_the_dense_saved_form() {
+        use crate::state::{restore, to_bytes};
+        let mut near = DetIdAllocator::<u32>::new(u32::MAX);
+        assert!(near.reserve(70));
+        // Cap, cursor, empty free list, 71 live bits, 71 generations: the layout without distant ids.
+        let mut want = DetWriter::new();
+        want.u32(u32::MAX);
+        want.u64(1);
+        want.length(0);
+        want.bits(&std::array::from_fn::<bool, 71, _>(|slot| slot == 70));
+        want.seq(&[0u32; 71], |w, g| w.u32(*g));
+        assert_eq!(to_bytes(&near).expect("bytes"), want.into_bytes().expect("bytes"));
+        assert!(near.reserve(DENSE_RESERVE_MAX as u32));
+        assert!(near.far.is_empty(), "ids up to 2^20 stay in the tables");
+
+        let mut far = DetIdAllocator::<u32>::new(u32::MAX);
+        for id in [5, u32::MAX, 2_000_000_000, 4_000_000_000] {
+            assert!(far.reserve(id));
+        }
+        far.free(4_000_000_000);
+        far.free(5);
+        let frame = crate::state::snapshot(&far, 9).expect("snapshot");
+        assert!(frame.len() < 512, "{} bytes for four ids", frame.len());
+        let (_, mut back): (u64, DetIdAllocator<u32>) = restore(&frame).expect("restore");
+        assert_eq!(back, far);
+        assert_eq!(back.live_count(), 2);
+        assert_eq!(back.alloc(), Some(4_000_000_000));
+        assert_eq!(back.alloc(), Some(5));
+        assert_eq!(back.alloc(), Some(1));
+    }
+
+    #[test]
+    fn load_refuses_broken_tables_of_distant_ids() {
+        const A: u32 = DENSE_RESERVE_MAX as u32 + 1;
+        let load = |cap: u32, free: &[u32], rows: &[(u32, bool)]| {
+            let mut w = DetWriter::new();
+            w.u32(cap);
+            w.u64(1 | FAR_TABLE_FLAG);
+            w.seq(free, |w, id| w.u32(*id));
+            w.bits(&[false]);
+            w.seq(&[0u32], |w, g| w.u32(*g));
+            w.seq(rows, |w, (id, live)| {
+                w.u32(*id);
+                w.bool(*live);
+                w.u32(7);
+            });
+            let bytes = w.into_bytes().expect("body");
+            let frame = crate::state::frame_bytes(
+                crate::state::SnapshotKind::State,
+                <DetIdAllocator<u32> as DetState>::STATE_TAG,
+                1,
+                0,
+                &bytes,
+            )
+            .expect("frame");
+            crate::state::restore::<DetIdAllocator<u32>>(&frame)
+                .map(|(_, ids)| ids)
+                .map_err(|e| e.code())
+        };
+        let good = load(u32::MAX, &[A], &[(A, false), (A + 1, true)]).expect("valid");
+        assert_eq!((good.live_count(), good.generation(A)), (1, 7));
+        for (what, cap, free, rows) in [
+            ("no rows", u32::MAX, &[][..], &[][..]),
+            ("past the cap", A, &[], &[(A + 1, true)]),
+            ("an id the tables hold", u32::MAX, &[], &[(A - 1, true)]),
+            ("out of order", u32::MAX, &[], &[(A + 1, true), (A, true)]),
+            ("listed twice", u32::MAX, &[], &[(A, true), (A, true)]),
+            ("a live id is free", u32::MAX, &[A], &[(A, true)]),
+            ("free twice", u32::MAX, &[A, A], &[(A, false)]),
+            ("free but never issued", u32::MAX, &[A + 1], &[(A, false)]),
+        ] {
+            assert_eq!(load(cap, free, rows).err(), Some("bad_value"), "{what}");
+        }
     }
 
     #[test]

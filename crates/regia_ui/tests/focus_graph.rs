@@ -359,3 +359,189 @@ fn tab_goes_forward_and_shift_tab_goes_back() {
     key(&mut app, "ShiftLeft", "Tab", ButtonState::Pressed);
     assert_eq!(focused(&app), Some(b));
 }
+
+/// Focuses `from` and asks the graph for one move, without a key or button.
+fn step_from(app: &mut App, from: Entity, dir: NavDirection) -> NavStep {
+    app.world_mut().resource_mut::<FocusState>().focused = Some(from);
+    nav_move(app.world_mut(), dir).unwrap().step
+}
+
+const STOP: NavStep = NavStep {
+    target: None,
+    reason: NavReason::Stop,
+};
+
+/// Three 100x20 rows below each other under `parent`, the first at `y`.
+fn rows(app: &mut App, parent: Entity, y: f32) -> [Entity; 3] {
+    [0.0, 30.0, 60.0].map(|dy| child(app, parent, [0.0, y + dy, 100.0, 20.0]))
+}
+
+/// A list view and an open menu, each with a button above, below and beside it: up and down stop
+/// at the ends, left and right leave.
+#[test]
+fn list_and_menu_stop_at_the_ends() {
+    for menu in [false, true] {
+        let mut app = app();
+        let above = node(&mut app, [0.0, 0.0, 100.0, 20.0]);
+        let container = if menu {
+            app.world_mut()
+                .spawn(regia_ui::menu::MenuPopup {
+                    host: above,
+                    source: regia_ui::menu::MenuSource::Popup,
+                    path: Vec::new(),
+                })
+                .id()
+        } else {
+            app.world_mut().spawn(ListView::default()).id()
+        };
+        // A list view manages the rows it spawns itself; these are plain children.
+        let [first, middle, last] = rows(&mut app, container, 40.0);
+        let _below = node(&mut app, [0.0, 140.0, 100.0, 20.0]);
+        let beside = node(&mut app, [200.0, 70.0, 100.0, 20.0]);
+
+        let kind = if menu { "menu" } else { "list" };
+        let down = step_from(&mut app, first, NavDirection::Down);
+        assert_eq!(down.target, Some(middle), "{kind}: moves inside are unchanged");
+        assert_eq!(
+            step_from(&mut app, last, NavDirection::Down),
+            STOP,
+            "{kind}: bottom end"
+        );
+        assert_eq!(
+            step_from(&mut app, first, NavDirection::Up),
+            STOP,
+            "{kind}: top end"
+        );
+        let right = step_from(&mut app, middle, NavDirection::Right);
+        assert_eq!(right.target, Some(beside), "{kind}: the sides are not ends");
+
+        // The same through a real D-pad press.
+        app.world_mut().resource_mut::<FocusState>().focused = Some(last);
+        press(&mut app, GamepadButton::DPadDown);
+        assert_eq!(
+            focused(&app),
+            Some(last),
+            "{kind}: a press at the end keeps focus"
+        );
+    }
+    // A menu bar runs the other way: its ends are left and right.
+    let mut app = app();
+    let bar = app.world_mut().spawn(regia_ui::menu::MenuBar::default()).id();
+    let title = child(&mut app, bar, [0.0, 0.0, 60.0, 20.0]);
+    let below = node(&mut app, [0.0, 40.0, 60.0, 20.0]);
+    let _beside = node(&mut app, [100.0, 0.0, 60.0, 20.0]);
+    assert_eq!(step_from(&mut app, title, NavDirection::Right), STOP);
+    let down = step_from(&mut app, title, NavDirection::Down);
+    assert_eq!(down.target, Some(below));
+}
+
+/// Left and right wrap in a tab strip even with a button beside it; down leaves it.
+#[test]
+fn tab_strip_wraps() {
+    let mut app = app();
+    let strip = app.world_mut().spawn(TabBar::default()).id();
+    let tabs = [0.0, 70.0, 140.0].map(|x| child(&mut app, strip, [x, 0.0, 60.0, 20.0]));
+    let _beside = node(&mut app, [220.0, 0.0, 60.0, 20.0]);
+    let page = node(&mut app, [0.0, 40.0, 200.0, 20.0]);
+
+    let right = step_from(&mut app, tabs[2], NavDirection::Right);
+    assert_eq!((right.target, right.reason), (Some(tabs[0]), NavReason::Wrap));
+    let left = step_from(&mut app, tabs[0], NavDirection::Left);
+    assert_eq!((left.target, left.reason), (Some(tabs[2]), NavReason::Wrap));
+    let down = step_from(&mut app, tabs[1], NavDirection::Down);
+    assert_eq!(down.target, Some(page));
+
+    app.world_mut().resource_mut::<FocusState>().focused = Some(tabs[2]);
+    press(&mut app, GamepadButton::DPadRight);
+    assert_eq!(focused(&app), Some(tabs[0]));
+}
+
+/// A plain container has no rule of its own: moves go through it, up to a list's end, which has.
+#[test]
+fn plain_container_escapes() {
+    let mut app = app();
+    let panel = app.world_mut().spawn(computed([0.0, 0.0, 100.0, 60.0])).id();
+    let a = child(&mut app, panel, [0.0, 0.0, 100.0, 20.0]);
+    let b = child(&mut app, panel, [0.0, 30.0, 100.0, 20.0]);
+    let list = app.world_mut().spawn((ListView::default(), ChildOf(panel))).id();
+    let [first, _, last] = rows(&mut app, list, 70.0);
+    let below = node(&mut app, [0.0, 170.0, 100.0, 20.0]);
+
+    assert_eq!(step_from(&mut app, a, NavDirection::Down).target, Some(b));
+    let into = step_from(&mut app, b, NavDirection::Down);
+    assert_eq!((into.target, into.reason), (Some(first), NavReason::Geometry));
+    let out = step_from(&mut app, below, NavDirection::Up);
+    assert_eq!(out.target, Some(last), "entering a list from outside is free");
+    assert_eq!(step_from(&mut app, last, NavDirection::Down), STOP);
+
+    // The panel forms no group; with the list gone its last node escapes to what is below.
+    let graph = world_graph(app.world_mut());
+    assert!(graph.groups().iter().all(|g| g.entity != panel));
+    app.world_mut().entity_mut(list).despawn();
+    assert_eq!(step_from(&mut app, b, NavDirection::Down).target, Some(below));
+}
+
+/// A [`FocusGroup`] on the container replaces its default, and removing it brings the default back.
+#[test]
+fn explicit_edge_rule_wins_over_the_default() {
+    let mut app = app();
+    let list = app.world_mut().spawn(ListView::default()).id();
+    let [first, _, last] = rows(&mut app, list, 0.0);
+    let below = node(&mut app, [0.0, 100.0, 100.0, 20.0]);
+    let strip = app.world_mut().spawn(TabBar::default()).id();
+    let tabs = [300.0, 370.0].map(|x| child(&mut app, strip, [x, 0.0, 60.0, 20.0]));
+
+    assert_eq!(step_from(&mut app, last, NavDirection::Down), STOP, "the default");
+    app.world_mut()
+        .entity_mut(list)
+        .insert(FocusGroup::wrap_vertical());
+    let wrapped = step_from(&mut app, last, NavDirection::Down);
+    assert_eq!((wrapped.target, wrapped.reason), (Some(first), NavReason::Wrap));
+    app.world_mut().entity_mut(list).insert(FocusGroup::new());
+    assert_eq!(step_from(&mut app, last, NavDirection::Down).target, Some(below));
+    app.world_mut().entity_mut(list).remove::<FocusGroup>();
+    assert_eq!(
+        step_from(&mut app, last, NavDirection::Down),
+        STOP,
+        "the default again"
+    );
+
+    app.world_mut().entity_mut(strip).insert(FocusGroup::trap());
+    assert_eq!(step_from(&mut app, tabs[1], NavDirection::Right), STOP);
+}
+
+/// Inside a modal the defaults hold, and no edge leads out of it: not a list's, not a tab strip's
+/// and not a rule that escapes.
+#[test]
+fn modal_edge_never_leaves_the_modal() {
+    let mut app = app();
+    // Buttons of the screen behind the modal, all around it.
+    for rect in [
+        [0.0, 0.0, 100.0, 20.0],
+        [0.0, 400.0, 100.0, 20.0],
+        [300.0, 60.0, 100.0, 20.0],
+        [-200.0, 60.0, 100.0, 20.0],
+    ] {
+        node(&mut app, rect);
+    }
+    let modal = app.world_mut().spawn((Modal::default(), FocusScope)).id();
+    let strip = app.world_mut().spawn((TabBar::default(), ChildOf(modal))).id();
+    let tabs = [0.0, 110.0].map(|x| child(&mut app, strip, [x, 40.0, 100.0, 20.0]));
+    let list = app.world_mut().spawn((ListView::default(), ChildOf(modal))).id();
+    let [_, _, last] = rows(&mut app, list, 80.0);
+    let ok = child(&mut app, modal, [0.0, 200.0, 100.0, 20.0]);
+    app.world_mut().resource_mut::<FocusState>().scope = Some(modal);
+
+    assert_eq!(step_from(&mut app, last, NavDirection::Down), STOP);
+    let wrap = step_from(&mut app, tabs[1], NavDirection::Right);
+    assert_eq!((wrap.target, wrap.reason), (Some(tabs[0]), NavReason::Wrap));
+    // The escaping edges of the modal's own content end at the modal.
+    let edge = |step: NavStep| (step.target, step.reason);
+    let none = (None, NavReason::Edge);
+    assert_eq!(edge(step_from(&mut app, tabs[0], NavDirection::Up)), none);
+    let side = step_from(&mut app, last, NavDirection::Right);
+    assert_eq!(side.target, Some(tabs[1]), "the nearest node inside the modal");
+    assert_eq!(edge(step_from(&mut app, ok, NavDirection::Down)), none);
+    app.world_mut().entity_mut(list).insert(FocusGroup::new());
+    assert_eq!(step_from(&mut app, last, NavDirection::Down).target, Some(ok));
+}

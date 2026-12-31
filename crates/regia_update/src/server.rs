@@ -18,7 +18,7 @@ use std::time::Duration;
 use semver::Version;
 
 use crate::fetch::{FetchError, Http, ReleaseSource};
-use crate::install::{Install, InstallLayout, Mode, Phase, mode};
+use crate::install::{CONFIRM_LOCK_WAIT, Install, InstallLayout, Mode, Phase, mode};
 use crate::manifest::{Decision, Trust, decide, platform_key, verify};
 
 /// How long a new server runs before the update is kept, unless the game passes its own time to
@@ -92,7 +92,9 @@ impl std::fmt::Debug for Start<'_> {
 /// One line for the server log: a player-facing sentence, and the diagnostic detail when there is one.
 pub type Say<'a> = dyn FnMut(&str, Option<&str>) + 'a;
 
-/// The opt-in start: finishes or undoes an update, else installs a newer release. Holds the install's update lock
+/// The opt-in start: finishes or undoes an update, else installs a newer release. A start that undid a cut-off
+/// update asks for a restart, because the running program may be the version it just moved away; a start whose
+/// recovery failed serves and installs nothing, so the files that lead back stay. Holds the install's update lock
 /// ([`Install::lock`]) throughout, so a second server started from the same install waits, saying so once.
 pub fn at_start(start: &Start<'_>, say: &mut Say<'_>) -> Next {
     let product = &start.layout.product;
@@ -108,14 +110,21 @@ pub fn at_start(start: &Start<'_>, say: &mut Say<'_>) -> Next {
         );
     });
     match install.recover() {
-        Some(Ok(journal)) => say(
-            &format!(
-                "The {product} {} update was cut off, so {product} {} is back in place.",
-                journal.to, journal.from
-            ),
-            None,
-        ),
-        Some(Err(err)) => say(err.message(), Some(err.detail())),
+        // The journal is gone (`recover` reports one that stays as an error), so the next start does not come here.
+        Some(Ok(journal)) => {
+            say(
+                &format!(
+                    "The {product} {} update was cut off, so {product} {} is back in place.",
+                    journal.to, journal.from
+                ),
+                None,
+            );
+            return Next::Restart { fresh: false };
+        }
+        Some(Err(err)) => {
+            say(err.message(), Some(err.detail()));
+            return Next::Serve;
+        }
         None => {}
     }
     if let Some(journal) = install.journal()
@@ -289,6 +298,11 @@ fn install_newer(start: &Start<'_>, install: &Install, say: &mut Say<'_>) -> boo
 /// Keeps the update once this server has run for `after` ([`CONFIRM_AFTER`] unless the game picks its own): a
 /// thread that waits, then confirms. Joining the handle waits for the confirmation.
 ///
+/// Only the update that is on probation now is confirmed, and only under the update lock: when another start of
+/// this install rolled it back or began another update in the meantime, nothing changes. When another process holds
+/// the lock for more than five seconds the update stays on probation, and the next start without the fresh-start
+/// variable rolls it back.
+///
 /// # Errors
 /// The thread could not be started.
 pub fn confirm_later(
@@ -297,10 +311,20 @@ pub fn confirm_later(
     after: Duration,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let install = Install::new(root, layout);
+    let expected = install
+        .journal()
+        .filter(|journal| journal.phase == Phase::Probation);
     std::thread::Builder::new()
         .name("update-confirm".into())
         .spawn(move || {
             std::thread::sleep(after);
-            install.confirm();
+            if let Some(expected) = expected
+                && !install.confirm_expected(&expected, CONFIRM_LOCK_WAIT)
+            {
+                tracing::warn!(
+                    "the update to {} stays on probation: another process holds the update lock",
+                    expected.to
+                );
+            }
         })
 }

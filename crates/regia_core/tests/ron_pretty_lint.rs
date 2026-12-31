@@ -141,6 +141,8 @@ fn no_direct_pretty_config_construction_outside_the_helper() {
     let mut offenders = Vec::new();
     for file in files {
         if file.canonicalize().ok() == helper.canonicalize().ok()
+            // Sets the line ending itself: `regia_style` depends on no other workspace crate (ADR-16640).
+            || file.ends_with("regia_style/src/design_tokens.rs")
             || file.file_name().map(|n| n.to_os_string()) == this
         {
             continue;

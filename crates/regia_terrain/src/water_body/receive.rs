@@ -286,10 +286,11 @@ pub fn fragment_storage(limits: &wgpu::Limits) -> bool {
     limits.max_storage_buffers_per_shader_stage >= 1
 }
 
-/// The render pipelines' group 2 (ADR-10495): the tile list at 16 (when the device has fragment
-/// storage), the atlas at 17 and the planar reflection at 18 (ADR-14835).
+/// The render pipelines' group 2 (ADR-10495, ADR-14835, ADR-15783): the tile list at 16 (when
+/// the device has fragment storage), the atlas at 17, the planar reflection at 18, the outdoor
+/// aerial-perspective LUT at 19 and the outdoor froxel volumetric fog atlas at 20.
 pub(crate) fn layout_entries(fragment_storage: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let mut entries = Vec::with_capacity(3);
+    let mut entries = Vec::with_capacity(5);
     if fragment_storage {
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 16,
@@ -322,11 +323,29 @@ pub(crate) fn layout_entries(fragment_storage: bool) -> Vec<wgpu::BindGroupLayou
         },
         count: None,
     });
+    for binding in [AERIAL_LUT_BINDING, FROXEL_FOG_BINDING] {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
+    }
     entries
 }
 
 /// Group 2 binding of the planar reflection's color (ADR-14835), sampled filtered.
 pub(crate) const PLANAR_BINDING: u32 = 18;
+
+/// Group 2 binding of the outdoor aerial-perspective LUT (ADR-15783), loaded unfiltered.
+pub(crate) const AERIAL_LUT_BINDING: u32 = 19;
+
+/// Group 2 binding of the outdoor froxel volumetric-fog atlas (ADR-15783), loaded unfiltered.
+pub(crate) const FROXEL_FOG_BINDING: u32 = 20;
 
 /// What the layer holds between frames: the bound tile list and atlas (by handle) and the rows.
 #[derive(Debug, Default)]
@@ -631,8 +650,8 @@ mod tests {
         let plain = shader_source(src, false);
         assert!(!plain.contains("water_recv_tiles"));
         assert!(plain.contains(NO_LIST_DECL));
-        assert_eq!(layout_entries(true).len(), 3);
-        assert_eq!(layout_entries(false).len(), 2);
+        assert_eq!(layout_entries(true).len(), 5);
+        assert_eq!(layout_entries(false).len(), 4);
         let found = regia_render::wgsl_function_layout_errors("water_body.wgsl (no storage)", &plain)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(found.is_empty(), "{found:?}");

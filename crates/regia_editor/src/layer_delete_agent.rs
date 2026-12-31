@@ -120,7 +120,7 @@ pub fn delete_layer_from(world: &mut World, defs_rel: &str, layer: &str) -> Resu
     let (assets, defs_path) = defs_location(world, defs_rel)?;
     let index = LevelSourceIndex::scan(&assets);
     let defs_id = defs_id_of(&index, &defs_path, defs_rel)?;
-    let text = std::fs::read_to_string(&defs_path).map_err(|err| {
+    let text = regia_agent::confined_fs::read_to_string(&defs_path).map_err(|err| {
         refused(
             "level_io_error",
             format!("cannot read {defs_rel}: {err}"),
@@ -250,7 +250,7 @@ pub fn create_layer_in(
             layers: Vec::new(),
         }
     } else {
-        let text = std::fs::read_to_string(&defs_path).map_err(|err| {
+        let text = regia_agent::confined_fs::read_to_string(&defs_path).map_err(|err| {
             refused(
                 "level_io_error",
                 format!("cannot read {defs_rel}: {err}"),
@@ -437,7 +437,7 @@ fn push_binding(
         after,
         label,
     };
-    crate::command::EditorCommand::apply(&mut command, world);
+    crate::command::EditorCommand::apply_or_unwind(&mut command, world);
     world
         .get_resource_or_insert_with(crate::command::UndoStack::new)
         .push(Box::new(command));

@@ -156,15 +156,24 @@ pub fn align(before: &Recording, after: &Recording, tol: &FeelTolerance) -> Resu
                     "resampling {start}..{end} at {hz} Hz makes more than {MAX_ROWS} samples"
                 )));
             }
-            let mut grid = Vec::new();
-            let mut k: u32 = 0;
-            loop {
-                let tk = start + f64::from(k) / hz;
-                if tk > end {
-                    break;
+            let mut grid = vec![start];
+            // One shared instant is one sample. The division can round up to one step past the size
+            // check above, so `k` stays far below its limit.
+            if start < end {
+                let mut last = start;
+                for k in 1u32.. {
+                    let tk = start + f64::from(k) / hz;
+                    if tk > end {
+                        break;
+                    }
+                    if tk <= last {
+                        return Err(compare_err(format!(
+                            "timestamps near {start} cannot resolve samples at {hz} Hz"
+                        )));
+                    }
+                    grid.push(tk);
+                    last = tk;
                 }
-                grid.push(tk);
-                k += 1;
             }
             let resample = |rec: &Recording, cols: &[usize]| -> Vec<Vec<f64>> {
                 let times = rec.times();
@@ -398,6 +407,22 @@ mod tests {
             },
         ));
         tol
+    }
+
+    #[test]
+    fn resampling_faster_than_the_clock_resolves_ends_with_an_answer() {
+        // One shared instant is one sample at any rate, also at one whose period is lost in the
+        // timestamp (1.0 + 1e-20 is 1.0).
+        let at_one = rec(&[1.0], &[2.0], "20");
+        for hz in [1.0e20, 1.0e300] {
+            let aligned = align(&at_one, &at_one, &tol(Alignment::Resample { hz })).unwrap();
+            assert_eq!(aligned.t, vec![1.0], "{hz} Hz");
+        }
+        // An overlap of one representable step far from zero: no grid of that rate exists there.
+        let far = [1.0e9, f64::from_bits(1.0e9_f64.to_bits() + 1)];
+        let run = rec(&far, &[1.0, 2.0], "20");
+        let err = align(&run, &run, &tol(Alignment::Resample { hz: 1.0e9 })).unwrap_err();
+        assert!(err.to_string().contains("resolve"), "{err}");
     }
 
     #[test]

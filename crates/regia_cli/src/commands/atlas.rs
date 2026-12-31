@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
-use regia_asset_pipeline::atlas::{self, AtlasMesh, AtlasOptions, AtlasResult, ChartKind};
+use regia_asset_pipeline::atlas::{self, AtlasBackend, AtlasMesh, AtlasOptions, AtlasResult, ChartKind};
 use serde_json::json;
 
 /// `regia atlas` arguments.
@@ -19,6 +19,9 @@ use serde_json::json;
 pub struct AtlasArgs {
     /// The `.obj` mesh to unwrap (`v` and `f` lines; polygons are fanned into triangles).
     pub mesh: PathBuf,
+    /// The code that makes and flattens the charts: `xatlas` (the default) or `foil`.
+    #[arg(long, value_name = "NAME", value_parser = parse_backend, default_value_t = AtlasBackend::default())]
+    pub backend: AtlasBackend,
     /// Atlas side in texels.
     #[arg(long, default_value_t = 1024)]
     pub resolution: u32,
@@ -40,6 +43,15 @@ pub struct AtlasArgs {
     /// Print the report as JSON on stdout.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+}
+
+/// Parses `--backend`. The message of an unknown name carries the `atlas_backend_unknown` code.
+///
+/// # Errors
+/// `name` is not a backend.
+pub fn parse_backend(name: &str) -> Result<AtlasBackend, String> {
+    name.parse::<AtlasBackend>()
+        .map_err(|e| format!("{e} ({})", e.code()))
 }
 
 /// Positions and a triangle list read from an `.obj` file.
@@ -134,7 +146,12 @@ pub fn write_obj(result: &AtlasResult, positions: &[[f32; 3]]) -> String {
 }
 
 /// The report as JSON.
-fn report(result: &AtlasResult, faces: usize, out: Option<&Path>) -> serde_json::Value {
+fn report(
+    result: &AtlasResult,
+    backend: AtlasBackend,
+    faces: usize,
+    out: Option<&Path>,
+) -> serde_json::Value {
     let mut kinds = serde_json::Map::new();
     for kind in [
         ChartKind::Planar,
@@ -145,6 +162,7 @@ fn report(result: &AtlasResult, faces: usize, out: Option<&Path>) -> serde_json:
         kinds.insert(kind.name().to_string(), json!(result.chart_count(kind)));
     }
     json!({
+        "backend": backend.name(),
         "width": result.width,
         "height": result.height,
         "charts": result.charts.len(),
@@ -182,6 +200,7 @@ pub fn run(args: &AtlasArgs) -> Result<()> {
         std::fs::read_to_string(&args.mesh).with_context(|| format!("reading {}", args.mesh.display()))?;
     let mesh = parse_obj(&text).with_context(|| format!("parsing {}", args.mesh.display()))?;
     let options = AtlasOptions {
+        backend: args.backend,
         resolution: args.resolution,
         padding: args.padding,
         texels_per_unit: args.texels_per_unit,
@@ -194,12 +213,13 @@ pub fn run(args: &AtlasArgs) -> Result<()> {
     if let Some(out) = &args.out {
         write_atomic(out, write_obj(&result, &mesh.positions).as_bytes())?;
     }
-    let r = report(&result, mesh.indices.len() / 3, args.out.as_deref());
+    let r = report(&result, args.backend, mesh.indices.len() / 3, args.out.as_deref());
     if args.json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
         println!(
-            "{} charts ({}), {}x{} texels, {:.1} % used, {:.3} texels per unit, {} packing passes",
+            "{}: {} charts ({}), {}x{} texels, {:.1} % used, {:.3} texels per unit, {} packing passes",
+            args.backend,
             result.charts.len(),
             [
                 ChartKind::Planar,
@@ -261,6 +281,54 @@ mod tests {
         }
     }
 
+    /// `--backend` of both commands picks the charting code, and an unknown name is refused with its
+    /// error code before anything runs.
+    #[test]
+    fn atlas_backend_option_reaches_agent_and_cli() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct Atlas {
+            #[command(flatten)]
+            args: AtlasArgs,
+        }
+        #[derive(Debug, Parser)]
+        struct Bake {
+            #[command(flatten)]
+            args: crate::commands::bake_lightmaps::BakeLightmapsArgs,
+        }
+
+        let atlas = |extra: &[&str]| Atlas::try_parse_from([&["atlas", "mesh.obj"][..], extra].concat());
+        let bake = |extra: &[&str]| Bake::try_parse_from([&["bake", "quad-box"][..], extra].concat());
+        assert_eq!(atlas(&[]).expect("default").args.backend, AtlasBackend::Xatlas);
+        assert_eq!(bake(&[]).expect("default").args.backend, AtlasBackend::Xatlas);
+        for backend in AtlasBackend::ALL {
+            let flags = ["--backend", backend.name()];
+            assert_eq!(atlas(&flags).expect("atlas").args.backend, backend);
+            let args = bake(&flags).expect("bake").args;
+            assert_eq!(args.backend, backend);
+            let settings = crate::commands::bake_lightmaps::uv_settings(&args);
+            assert_eq!(settings.backend, backend, "the layout reads it");
+        }
+        for error in [
+            atlas(&["--backend", "blender"]).expect_err("atlas").to_string(),
+            bake(&["--backend", "blender"]).expect_err("bake").to_string(),
+        ] {
+            assert!(error.contains("atlas_backend_unknown"), "{error}");
+        }
+
+        let dir = regia_test_utils::unique_temp_dir("cli_atlas_backend");
+        let input = dir.join("cube.obj");
+        regia_test_utils::write_atomic(&input, CUBE_OBJ.as_bytes()).expect("write input");
+        let input = input.to_string_lossy();
+        for backend in AtlasBackend::ALL {
+            let parsed =
+                Atlas::try_parse_from(["atlas", &*input, "--backend", backend.name()]).expect("args");
+            run(&parsed.args).unwrap_or_else(|e| panic!("{backend}: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_command_unwraps_a_file_and_writes_an_inspectable_obj() {
         let dir = regia_test_utils::unique_temp_dir("cli_atlas");
@@ -269,6 +337,7 @@ mod tests {
         regia_test_utils::write_atomic(&input, CUBE_OBJ.as_bytes()).expect("write input");
         let args = AtlasArgs {
             mesh: input.clone(),
+            backend: AtlasBackend::default(),
             resolution: 128,
             padding: 2,
             texels_per_unit: 0.0,
@@ -303,6 +372,7 @@ mod tests {
         regia_test_utils::write_atomic(&flat, b"v 0 0 0\nv 1 0 0\nv 2 0 0\nf 1 2 3\n").expect("write");
         let error = run(&AtlasArgs {
             mesh: flat,
+            backend: AtlasBackend::default(),
             resolution: 128,
             padding: 2,
             texels_per_unit: 0.0,

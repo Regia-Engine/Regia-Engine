@@ -18,6 +18,13 @@ use regia_net::recorder::ring::Ring;
 
 thread_local! {
     /// When non-zero, refuse allocations of at least this many bytes on the current thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static REFUSE_AT_LEAST: Cell<usize> = const { Cell::new(0) };
 }
 

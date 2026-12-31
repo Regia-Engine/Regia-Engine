@@ -156,8 +156,8 @@ schedules run once each.
 `open_level` loads the level's data from the `LevelLibrary` resource. Today a game puts the
 parsed level there itself; having the asset server fill the library from `.level.ron` files is
 **planned** (`docs/specs/12-assets.md` § 3). The editor opens `Regia.toml`'s `startup_level`
-for you, but a running game does not read that field. `regia run --level L` starts the game in
-level `L` (the path travels in `REGIA_START_LEVEL`; `StartLevelPlugin`, part of `DefaultPlugins`,
+for you, and so does a running or packaged game whose own `Startup` systems open no level.
+`regia run --level L` starts the game in level `L` (the path travels in `REGIA_START_LEVEL`; `StartLevelPlugin`, part of `DefaultPlugins`,
 opens it after the game's `Startup` systems and re-opens it when the file is saved in a `--dev`
 run). To load your first level from code, do it in a `Startup` system:
 

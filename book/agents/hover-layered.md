@@ -85,7 +85,7 @@ Fast and returns both hashes. `mode` selects which pose is returned (default `st
 | `kind` | Scene |
 |---|---|
 | `ramp` | Sloped triangles, height `2 + 0.5 * x`, over flat terrain at 0. Start `(0, 3, 1)`. |
-| `tunnel` | Downward ceiling at y = 4, gap 0.5 m, so the origin limit is 3.5. Flat terrain at 0. A jump runs on the first tick only (`accel_jump` 8, `jump_impulse` 15). Start `(0, 1, 1)`. `max_y` is the highest origin Y during the run. |
+| `tunnel` | Downward ceiling at y = 4, gap 0.5 m, so the origin limit is 3.5. Flat terrain at 0. A jump runs on the first tick only (`accel_jump` 8, and `jump_impulse` 15 for the axis-spring law). Start `(0, 1, 1)`. `max_y` is the highest origin Y during the run. |
 | `platform` | Kinematic cuboid, half extents `(3, 0.25, 3)`, centre y = 1.75 (top at 2), linear velocity `(0, 2, 0)` m/s. The body is moved after each hover tick. Start `(0, 3, 0)`. `rise` is 2. |
 | `tags` | Three probes. Ground id 4 and hazard id 7 share a deck at y = 2 over terrain at 0, start `(0, 3, 1)`. An opening deck at y = 5 over terrain that reports no height starts at `(0, 6, 1)` and is not a support. The top-level pose and tag are the hazard probe. |
 
@@ -104,12 +104,20 @@ Fast and returns both hashes. `mode` selects which pose is returned (default `st
 | `steps` | integer | no | Fixed ticks, `1..=240` (default 60). |
 | `mode` | string | no | `strict` (default) or `fast`. |
 | `dt` | number | no | Tick length in seconds, `(0, 0.1]` (default `1/60`). Sets `tick_hz` to `1/dt`. |
+| `law` | string | no | `axis_spring` (default) or `vector_thrust` (`HoverRules::VectorThrustLaw` with `VectorHoverParams::default()` and `alpha_track` 8). The second law refuses a non-default `zero_tie` or `non_finite`. |
+| `zero_tie` | string | no | `positive` (default) or `second_operand`: `HoverPolicy::zero_tie`. |
+| `class_range` | string | no | `non_negative` (default) or `any_finite`: `HoverPolicy::class_range`. |
+| `non_finite` | string | no | `recover` (default) or `pass_through`: `HoverPolicy::non_finite`. |
+| `class` | object | no | Overrides of `veloc_forward`, `veloc_reverse`, `veloc_strafe`, `accel_thrust`, `accel_brake` and `accel_jump`. A negative number needs `class_range: "any_finite"`. `tunnel` uses `accel_jump` 8 unless a nonzero value is sent. |
+| `forward` | number | no | Forward input held for the whole run, `-1..=1` (default 0). |
+
+The three policies are described in `hover-core`.
 
 ### Result
 
 `pose` is `{x, y, z}`. `velocity` is `[vx, vy, vz]`. `tag` is `{class, kind}` for ground and
 hazard (`kind` is the host id) or `{class: "opening"}`. `ceiling` is a number or `null`.
-`tag`, `ceiling` and `rise` come from the first tick. `rise` is metres per second
+`law` and `policy` echo the settings in use. `tag`, `ceiling` and `rise` come from the first tick. `rise` is metres per second
 (centre-of-mass linear Y). `max_y` is the highest origin Y in metres during the run.
 `state_hash` is the hash of the pose selected by `mode`. `strict_hash` and `fast_hash` are
 always both present. `probes` repeats the same fields per craft; `tags` returns ground,
@@ -119,7 +127,7 @@ hazard, then opening.
 
 | Code | Meaning |
 |---|---|
-| `hover_bad_params` | Unknown field, missing `kind`, a `kind` or `mode` outside the set, or `params` that is not an object. `data.field` and `data.reason` are `unknown_field`, `missing`, `wrong_type` or `out_of_range`. |
+| `hover_bad_params` | Unknown field, missing `kind`, a `kind`, `mode`, `law` or policy outside the set, a policy the chosen law does not have, a `class` number that is unknown or negative without `any_finite`, `forward` outside `-1..=1`, or `params` that is not an object. `data.field` and `data.reason` are `unknown_field`, `missing`, `wrong_type` or `out_of_range`. |
 | `hover_bad_input` | `dt` is not a finite number in `(0, 0.1]`. |
 | `hover_steps_limit` | `steps` is not a whole number in `1..=240`. |
 

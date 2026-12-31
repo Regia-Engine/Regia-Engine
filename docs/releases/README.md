@@ -1,7 +1,9 @@
 # Release notes
 
 One note per tag. A game or shell that pins a Regia Engine tag reads the note of every tag it crosses, starting with
-**Upgrade: host changes since ...** (`regia engine info --json` and the `regia upgrade-project` plan list them as `docs/releases/v<line>.*.md`).
+**Upgrade: host changes since ...** (`regia engine info --json` and the `regia upgrade-project` plan list them as `docs/releases/v<line>.*.md`,
+and each weekly's `docs/releases/YYYY.MM.DD.md` by name). A weekly's note states its version on a line of its own,
+``Engine version: `0.9.2`.``, which is how a project that knows only its version finds the note.
 
 ## Notes per tag
 
@@ -23,6 +25,7 @@ One note per tag. A game or shell that pins a Regia Engine tag reads the note of
 | v0.2.13 (candidate `integ/v034`) | f612a1ada | draft | [v0.2.13-draft.md](v0.2.13-draft.md) |
 | v0.5.0 (covers v0.2.14 to v0.2.17 too) | 59ff4b61d | 2026-11-15 | [v0.5.0.md](v0.5.0.md), sources in [v0.5.0-section-map.md](v0.5.0-section-map.md) |
 | v0.6.0 (covers the untagged v0.5.1 line) | 02381fd90 | 2026-11-20 | [v0.6.0.md](v0.6.0.md), sources in [v0.6.0-section-map.md](v0.6.0-section-map.md) |
+| 2026.12.31 (first weekly, covers everything since v0.9.1) | tag `2026.12.31` | 2026-12-31 | [2026.12.31.md](2026.12.31.md) |
 
 The v0.1.x notes (`v0.1.0.md` to `v0.1.29.md`) are from the line named Ferrite, before the rename (ADR-1388). <!-- rename-keep -->
 
@@ -43,8 +46,14 @@ The v0.1.x notes (`v0.1.0.md` to `v0.1.29.md`) are from the line named Ferrite, 
   Upgrade: host changes since v<previous> / Known issues, and Golden changes and Documentation when the fragments
   name any). Consumed `unreleased/` fragments then move to `fragments/v<tag>/<change>.md` in the same commit, so
   `unreleased/` only ever holds what no tag carries yet.
+- **At a weekly** (ADR-16634, ADR-16714). A weekly release goes by its snapshot tag `YYYY.MM.DD`: the note is
+  `YYYY.MM.DD.md` and the used fragments move to `fragments/YYYY.MM.DD/`. `cargo xtask release-notes --snapshot
+  YYYY.MM.DD` drafts it with the sections **Theme types**, **Formats** and **Agent protocol and tool wire**, which are
+  always there, and a **Slipped** section for the items that moved to a later weekly. `cargo xtask release-contract
+  --tag YYYY.MM.DD` checks the final note before the tag. A fragment may use the three headings for what the diff
+  cannot say, such as how to move a theme.
 - **Drafts.** A candidate line (`integ/vNNN`) may carry `v<tag>-draft.md` with the branch and commit in its second
   line; the lead renames it to `v<tag>.md` when the tag is cut. Draft names do not parse as a version, so
   `cargo xtask adr-index` ignores them until then.
-- **Names `cargo xtask adr-index` reads.** Only files named `v<digits>(.<digits>)*.md` count as releases for the
-  index's "First named in" column; fragments, drafts and this README do not.
+- **Names `cargo xtask adr-index` reads.** Only files named `v<digits>(.<digits>)*.md` or `YYYY.MM.DD.md` count
+  as releases for the index's "First named in" column; fragments, drafts and this README do not.

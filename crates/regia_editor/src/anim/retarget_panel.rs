@@ -9,11 +9,13 @@
 //!   of every role of the chain. Its `ik_goals` are edited in the goals list ([`goals`],
 //!   ADR-8476), and the preview can show the bake with its goals solved. The runtime [`Retargeter`] built from the saved file is the one
 //!   the preview and the batch use, so what the panel shows is what a game plays.
-//! - **Auto-map** ([`auto_map`]). First by chain: both skeletons' humanoid roles are guessed from
-//!   joint names (`RetargetProfile::guess_humanoid`, spec 85 § 2.1) and every role both rigs have
-//!   is paired; the roles group into the chains root, spine, head, left/right arm and left/right
-//!   leg ([`RetargetChain`]). Then by name: every target joint still unmapped pairs with the first
-//!   unmapped source joint whose name matches after dropping a `namespace:` prefix, case and every
+//! - **Auto-map** ([`auto_map`]). First by chain: each skeleton's roles come from its bone naming
+//!   convention (`regia_animation::bone_naming`: the one its `.meta` or the panel names, else the
+//!   detected one) and, for roles the convention leaves open, from the joint-name guess
+//!   (`RetargetProfile::guess_humanoid`, spec 85 § 2.1). Every role both rigs have is paired; the
+//!   humanoid roles group into the chains root, spine, head, left/right arm and left/right
+//!   leg ([`RetargetChain`]), finger roles are listed under Other. Then by name: every target joint
+//!   still unmapped pairs with the first unmapped source joint whose name matches after dropping a `namespace:` prefix, case and every
 //!   character that is not a letter or a digit (`mixamorig:Tail1` ↔ `tail_1`), as a custom role
 //!   named after the target joint.
 //! - **Align** ([`RetargetPanel::align_chain`]). Sets a chain's rest offset so that, with the source
@@ -32,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_animation::bone_naming::{BONE_NAMINGS, NamingChoice, NamingMap, map_skeleton, unmapped_joints};
 use regia_animation::clip::{AnimationClip, JointTrack, RootMotionMode, RootMotionTrack, TrackCurve};
 use regia_animation::compress::CompressionSettings;
 use regia_animation::pose::Pose;
@@ -52,6 +55,7 @@ use crate::viewport_agent::Handler;
 
 pub mod bvh_write;
 pub mod goals;
+pub mod solver;
 #[cfg(test)]
 mod tests;
 
@@ -79,9 +83,47 @@ pub struct RetargetRig {
     pub clips: Vec<Arc<AnimationClip>>,
     /// The glTF asset supplying the default preview mesh, when this rig came from glTF.
     pub mesh_source: Option<PathBuf>,
+    /// The bone naming convention auto-map uses for this rig.
+    naming: NamingChoice,
+    /// The skeleton mapped with `naming`.
+    named: Arc<NamingMap>,
 }
 
 impl RetargetRig {
+    /// A rig whose bone naming is detected from its joint names.
+    #[must_use]
+    pub fn new(name: impl Into<String>, skeleton: Arc<Skeleton>, clips: Vec<Arc<AnimationClip>>) -> Self {
+        let named = Arc::new(map_skeleton(&skeleton, NamingChoice::Auto));
+        Self {
+            name: name.into(),
+            skeleton,
+            clips,
+            mesh_source: None,
+            naming: NamingChoice::Auto,
+            named,
+        }
+    }
+
+    /// The bone naming choice of this rig.
+    #[must_use]
+    pub fn naming(&self) -> NamingChoice {
+        self.naming
+    }
+
+    /// The skeleton mapped to roles with [`Self::naming`].
+    #[must_use]
+    pub fn named_map(&self) -> &NamingMap {
+        &self.named
+    }
+
+    /// Maps the skeleton with another bone naming choice.
+    pub fn set_naming(&mut self, naming: NamingChoice) {
+        if naming != self.naming {
+            self.naming = naming;
+            self.named = Arc::new(map_skeleton(&self.skeleton, naming));
+        }
+    }
+
     fn is_builtin(name: &str) -> bool {
         BUILTIN_RIGS.contains(&name)
     }
@@ -97,20 +139,16 @@ impl RetargetRig {
             "fixture:target" => (Arc::new(fixture_target_skeleton()), Vec::new()),
             _ => return None,
         };
-        Some(Self {
-            name: name.to_string(),
-            skeleton,
-            clips,
-            mesh_source: None,
-        })
+        Some(Self::new(name, skeleton, clips))
     }
 
-    /// Loads a rig from a `.glb`/`.gltf` (its first skin and clips) or a `.bvh` (default import
-    /// settings); `label` is what the panel shows.
+    /// Loads a rig from a `.glb`/`.gltf` (its first skin and clips, and the `bone_naming` of its
+    /// `.meta` settings) or a `.bvh` (default import settings); `label` is what the panel shows.
     ///
     /// # Errors
     ///
-    /// The file cannot be read, has an unknown extension, or does not import.
+    /// The file cannot be read, has an unknown extension, or does not import, or its `.meta` names
+    /// an unknown bone naming convention.
     pub fn load(path: &Path, label: &str) -> Result<Self, String> {
         let ext = path
             .extension()
@@ -119,27 +157,24 @@ impl RetargetRig {
             .unwrap_or_default();
         match ext.as_str() {
             "glb" | "gltf" => {
-                let rig = super::PreviewRig::from_gltf(path)?;
-                Ok(Self {
-                    name: label.to_string(),
-                    skeleton: rig.skeleton,
-                    clips: rig.clips,
-                    mesh_source: Some(path.to_path_buf()),
-                })
+                let preview = super::PreviewRig::from_gltf(path)?;
+                let mut rig = Self::new(label, preview.skeleton, preview.clips);
+                rig.mesh_source = Some(path.to_path_buf());
+                rig.set_naming(meta_naming(path)?);
+                Ok(rig)
             }
             "bvh" => {
                 use regia_asset_pipeline::bvh_import::{BvhImportSettings, convert_bvh};
-                let bytes =
-                    std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                let bytes = regia_agent::confined_fs::read(path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
                 let import = convert_bvh(&bytes, stem, &BvhImportSettings::default())
                     .map_err(|e| format!("cannot import {}: {e}", path.display()))?;
-                Ok(Self {
-                    name: label.to_string(),
-                    skeleton: Arc::new(import.skeleton),
-                    clips: vec![Arc::new(import.clip)],
-                    mesh_source: None,
-                })
+                Ok(Self::new(
+                    label,
+                    Arc::new(import.skeleton),
+                    vec![Arc::new(import.clip)],
+                ))
             }
             _ => Err(format!("{} is not a .glb, .gltf or .bvh file", path.display())),
         }
@@ -150,6 +185,20 @@ impl RetargetRig {
     pub fn clip(&self, name: &str) -> Option<&Arc<AnimationClip>> {
         self.clips.iter().find(|c| c.name == name)
     }
+}
+
+/// The `bone_naming` choice in the `.meta` settings of the glTF at `path`; `auto` when the file has
+/// no sidecar, no settings, or settings this version cannot read (the cook reports those).
+fn meta_naming(path: &Path) -> Result<NamingChoice, String> {
+    let Some(settings) = std::fs::read_to_string(regia_asset::meta_path_for(path))
+        .ok()
+        .and_then(|text| regia_asset::MetaSidecar::from_ron(text.as_bytes()).ok())
+        .and_then(|meta| meta.settings)
+        .and_then(|text| ron::from_str::<regia_asset_pipeline::GltfImporterSettings>(&text).ok())
+    else {
+        return Ok(NamingChoice::Auto);
+    };
+    NamingChoice::parse(&settings.bone_naming).map_err(|e| format!("{}: {}: {e}", path.display(), e.code()))
 }
 
 /// Builds a skeleton from `(name, parent, offset)` rows with identity bind rotations.
@@ -341,17 +390,25 @@ pub struct AutoMap {
     pub source: BTreeMap<String, String>,
     /// Role → target joint.
     pub target: BTreeMap<String, String>,
-    /// Roles paired by chain (guessed humanoid roles both rigs have).
+    /// Humanoid and finger roles both rigs have, paired by role.
     pub by_chain: Vec<String>,
     /// Custom roles paired by name.
     pub by_name: Vec<String>,
 }
 
-/// Maps `source` onto `target` by chain, then by name (module docs).
+/// Maps `source` onto `target` by chain, then by name (module docs), with both bone namings
+/// detected.
 #[must_use]
 pub fn auto_map(source: &Skeleton, target: &Skeleton) -> AutoMap {
-    let sp = RetargetProfile::guess_humanoid(source);
-    let tp = RetargetProfile::guess_humanoid(target);
+    let map = |skeleton| map_skeleton(skeleton, NamingChoice::Auto).profile;
+    auto_map_profiles((source, &map(source)), (target, &map(target)))
+}
+
+/// [`auto_map`] with each side's roles already found.
+fn auto_map_profiles(
+    (source, sp): (&Skeleton, &RetargetProfile),
+    (target, tp): (&Skeleton, &RetargetProfile),
+) -> AutoMap {
     let mut out = AutoMap::default();
     for (role, sj) in &sp.roles {
         if let Some(tj) = tp.roles.get(role) {
@@ -504,6 +561,35 @@ pub struct RetargetPanel {
     baked: Option<(u64, String, Arc<AnimationClip>)>,
     /// The goal check of the preview clip: (revision, clip name, per-goal results).
     goal_report: Option<(u64, String, Vec<regia_animation::GoalCheck>)>,
+    /// Both solvers' quality on the preview clip.
+    comparison: Option<solver::CachedComparison>,
+}
+
+/// Parses a saved map and resolves each side's role source against its rig into an explicit map.
+///
+/// # Errors
+///
+/// `bad_setup` (parse, version, values, unknown profile).
+fn resolve_setup(
+    text: &str,
+    source: &RetargetRig,
+    target: &RetargetRig,
+) -> Result<RetargetSetup, PanelError> {
+    let mut setup =
+        RetargetSetup::from_ron_str(text).map_err(|e| PanelError::new(e.code(), e.to_string()))?;
+    let sp = setup
+        .source
+        .profile_for(&source.skeleton)
+        .map_err(|e| PanelError::new(e.code(), e.to_string()))?;
+    let tp = setup
+        .target
+        .profile_for(&target.skeleton)
+        .map_err(|e| PanelError::new(e.code(), e.to_string()))?;
+    setup.source.roles = RoleSource::Explicit(sp.roles);
+    setup.source.overrides.clear();
+    setup.target.roles = RoleSource::Explicit(tp.roles);
+    setup.target.overrides.clear();
+    Ok(setup)
 }
 
 impl RetargetPanel {
@@ -540,21 +626,7 @@ impl RetargetPanel {
     /// `retarget_not_open`, `bad_setup` (parse, version, values, unknown profile).
     pub fn load_setup(&mut self, text: &str, path: Option<PathBuf>) -> Result<(), PanelError> {
         let (source, target) = self.rigs()?;
-        let mut setup =
-            RetargetSetup::from_ron_str(text).map_err(|e| PanelError::new(e.code(), e.to_string()))?;
-        let sp = setup
-            .source
-            .profile_for(&source.skeleton)
-            .map_err(|e| PanelError::new(e.code(), e.to_string()))?;
-        let tp = setup
-            .target
-            .profile_for(&target.skeleton)
-            .map_err(|e| PanelError::new(e.code(), e.to_string()))?;
-        setup.source.roles = RoleSource::Explicit(sp.roles);
-        setup.source.overrides.clear();
-        setup.target.roles = RoleSource::Explicit(tp.roles);
-        setup.target.overrides.clear();
-        self.setup = setup;
+        self.setup = resolve_setup(text, source, target)?;
         self.path = path;
         self.dirty = false;
         self.touch();
@@ -602,15 +674,35 @@ impl RetargetPanel {
         }
     }
 
-    /// Runs [`auto_map`] on the open rigs and replaces the map with its result (per-role settings
-    /// of roles still mapped are kept).
+    /// Sets the bone naming convention of the rig on `side`; the next auto-map uses it.
+    ///
+    /// # Errors
+    ///
+    /// `retarget_not_open`.
+    pub fn set_naming(&mut self, side: Side, naming: NamingChoice) -> Result<(), PanelError> {
+        self.rigs()?;
+        let rig = match side {
+            Side::Source => self.source.as_mut(),
+            Side::Target => self.target.as_mut(),
+        };
+        if let Some(rig) = rig {
+            rig.set_naming(naming);
+        }
+        Ok(())
+    }
+
+    /// Runs [`auto_map`] with each rig's bone naming on the open rigs and replaces the map with its
+    /// result (per-role settings of roles still mapped are kept).
     ///
     /// # Errors
     ///
     /// `retarget_not_open`.
     pub fn auto_map(&mut self) -> Result<AutoMap, PanelError> {
         let (source, target) = self.rigs()?;
-        let map = auto_map(&source.skeleton, &target.skeleton);
+        let map = auto_map_profiles(
+            (&source.skeleton, &source.named.profile),
+            (&target.skeleton, &target.named.profile),
+        );
         *self.map_mut(Side::Source) = map.source.clone();
         *self.map_mut(Side::Target) = map.target.clone();
         let mapped: BTreeSet<String> = map.target.keys().cloned().collect();
@@ -781,8 +873,8 @@ impl RetargetPanel {
         let mut source_pose = skeleton.bind_pose_pose();
         clip.sample_pose(time, &mut source_pose);
         let mut target_pose = Pose::default();
-        if self.goal_preview && !self.setup.ik_goals.is_empty() {
-            // Goals need the whole clip (contacts): sample the bake, as a game plays it.
+        if self.previews_bake() {
+            // These need the frames before this one: sample the bake, as a game plays it.
             let baked = self.baked_preview(&retargeter, &clip);
             target_pose = retargeter.target().bind_pose_pose();
             baked.sample_pose(time, &mut target_pose);
@@ -1011,7 +1103,7 @@ pub fn run_batch(
             n += 1;
         }
         let temp = staging.join(&file);
-        if let Err(e) = std::fs::write(&temp, bytes) {
+        if let Err(e) = regia_agent::confined_fs::write(&temp, bytes) {
             cleanup();
             return Err(format!("cannot write {}: {e}", temp.display()));
         }
@@ -1025,9 +1117,17 @@ pub fn run_batch(
             cancelled: true,
         });
     }
+    // Every destination is checked before the first move, so a refusal leaves no partial set.
+    if let Some(refused) = staged
+        .iter()
+        .find_map(|(_, dest)| crate::atomic_write::guard_direct_write(dest).err())
+    {
+        cleanup();
+        return Err(refused);
+    }
     let mut written: Vec<PathBuf> = Vec::with_capacity(staged.len());
     for (temp, dest) in &staged {
-        if let Err(e) = std::fs::rename(temp, dest) {
+        if let Err(e) = regia_agent::confined_fs::rename(temp, dest) {
             // No partial set: the clips already moved are removed again,
             // the way a cancel leaves no clip.
             for done in &written {
@@ -1171,6 +1271,25 @@ fn vec3_json(v: Vec3) -> Value {
     json!([v.x, v.y, v.z])
 }
 
+/// One side's bone naming as agent JSON: the choice, the convention in use with its score, and the
+/// joints the current map gives no role.
+fn naming_json(panel: &RetargetPanel, side: Side, rig: &RetargetRig) -> Value {
+    let named = rig.named_map();
+    let table = BONE_NAMINGS.iter().find(|n| Some(n.id) == named.convention);
+    let profile = RetargetProfile {
+        roles: panel.map(side).clone(),
+    };
+    let (twist, unmapped) = unmapped_joints(&rig.skeleton, &profile, table);
+    json!({
+        "setting": rig.naming().id(),
+        "convention": named.convention,
+        "score": named.score,
+        "tied": named.tied,
+        "twist": twist,
+        "unmapped": unmapped,
+    })
+}
+
 /// The panel's state as agent JSON: rigs, rows by chain, chain offsets and the preview clip.
 fn state_json(panel: &RetargetPanel) -> Value {
     let rows = panel.rows();
@@ -1199,8 +1318,13 @@ fn state_json(panel: &RetargetPanel) -> Value {
             "name": r.name,
             "joints": r.skeleton.len(),
             "clips": r.clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            "naming": naming_json(panel, Side::Source, r),
         })),
-        "target": panel.target.as_ref().map(|r| json!({ "name": r.name, "joints": r.skeleton.len() })),
+        "target": panel.target.as_ref().map(|r| json!({
+            "name": r.name,
+            "joints": r.skeleton.len(),
+            "naming": naming_json(panel, Side::Target, r),
+        })),
         "chains": chains,
         "other": other,
         "path": panel.path.as_ref().map(|p| p.display().to_string()),
@@ -1209,6 +1333,8 @@ fn state_json(panel: &RetargetPanel) -> Value {
         "batch_job": panel.batch_job(),
         "ik_goals": serde_json::to_value(&panel.setup.ik_goals).unwrap_or(Value::Null),
         "goal_preview": panel.goal_preview,
+        "solver": solver::solver_name(panel.setup.solver),
+        "foot_plant": panel.setup.foot_plant,
     })
 }
 
@@ -1235,7 +1361,7 @@ fn retarget_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let setup = match params.get("setup").and_then(Value::as_str) {
         Some(given) => {
             let path = crate::agent_ext::document_request_path(world, "setup", given)?;
-            let text = std::fs::read_to_string(&path).map_err(|e| {
+            let text = regia_agent::confined_fs::read_to_string(&path).map_err(|e| {
                 rpc(PanelError::new(
                     "retarget_io",
                     format!("cannot read {given}: {e}"),
@@ -1252,16 +1378,44 @@ fn retarget_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             "a retarget batch is running",
         )));
     }
+    // Resolved before the open replaces the session, so a refused map keeps it.
+    let setup = setup
+        .map(|(text, path)| resolve_setup(&text, &source, &target).map(|setup| (setup, path)))
+        .transpose()
+        .map_err(rpc)?;
     panel.open(source, target);
-    if let Some((text, path)) = setup {
-        panel.load_setup(&text, Some(path)).map_err(rpc)?;
+    if let Some((setup, path)) = setup {
+        panel.setup = setup;
+        panel.path = Some(path);
+        panel.touch();
     }
     Ok(state_json(&panel))
 }
 
-/// `editor.retarget_auto_map {}`.
-fn retarget_auto_map(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+/// The bone naming choice in the parameter `key`; `None` when it is absent (the rig keeps its own).
+fn naming_param(params: &Value, key: &str) -> Result<Option<NamingChoice>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) => NamingChoice::parse(id)
+            .map(Some)
+            .map_err(|e| rpc(PanelError::new(e.code(), e.to_string()))),
+        Some(_) => Err(rpc(PanelError::new(
+            "bone_naming_unknown",
+            format!("`{key}` must be a bone naming id"),
+        ))),
+    }
+}
+
+/// `editor.retarget_auto_map { source_naming?, target_naming? }`.
+fn retarget_auto_map(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let source_naming = naming_param(params, "source_naming")?;
+    let target_naming = naming_param(params, "target_naming")?;
     let mut panel = world.get_resource_or_insert_with(RetargetPanel::default);
+    for (side, naming) in [(Side::Source, source_naming), (Side::Target, target_naming)] {
+        if let Some(naming) = naming {
+            panel.set_naming(side, naming).map_err(rpc)?;
+        }
+    }
     let map = panel.auto_map().map_err(rpc)?;
     let mut state = state_json(&panel);
     state["by_chain"] = json!(map.by_chain);
@@ -1279,9 +1433,32 @@ fn vec3_param(value: &Value) -> Option<Vec3> {
 }
 
 /// `editor.retarget_map_set { role, source?, target? } | { chain, rest_offset_deg } | { chain, align }`.
+///
+/// The parameters are one edit: when one of them is refused, none is applied.
 fn retarget_map_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut panel = world.get_resource_or_insert_with(RetargetPanel::default);
-    let mut changed = Vec::new();
+    all_or_nothing(&mut panel, |panel| map_set_from_params(panel, params))
+}
+
+/// Runs `edit` and puts the map back when it fails part way.
+fn all_or_nothing<T>(
+    panel: &mut RetargetPanel,
+    edit: impl FnOnce(&mut RetargetPanel) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
+    let (setup, dirty) = (panel.setup.clone(), panel.dirty);
+    let result = edit(panel);
+    if result.is_err() {
+        panel.setup = setup;
+        panel.dirty = dirty;
+        panel.touch();
+    }
+    result
+}
+
+fn map_set_from_params(panel: &mut RetargetPanel, params: &Value) -> Result<Value, RpcError> {
+    // The solver settings stand alone or go with a role or chain edit.
+    let mut changed = solver::set_from_params(panel, params).map_err(rpc)?;
+    let settings = changed.len();
     if let Some(role) = params.get("role").and_then(Value::as_str) {
         for (key, side) in [("source", Side::Source), ("target", Side::Target)] {
             match params.get(key) {
@@ -1299,7 +1476,7 @@ fn retarget_map_set(world: &mut World, params: &Value) -> Result<Value, RpcError
                 changed.push(key);
             }
         }
-        if changed.is_empty() {
+        if changed.len() == settings {
             return Err(rpc(PanelError::new(
                 "retarget_nothing_to_set",
                 "give `source` and/or `target` (a joint name, or null to clear) with `role`",
@@ -1338,18 +1515,18 @@ fn retarget_map_set(world: &mut World, params: &Value) -> Result<Value, RpcError
                 "give `rest_offset_deg` or `align` with `chain`",
             )));
         }
-    } else {
+    } else if changed.is_empty() {
         return Err(rpc(PanelError::new(
             "retarget_nothing_to_set",
-            "give `role` (with source/target) or `chain` (with rest_offset_deg or align)",
+            "give `role` (with source/target), `chain` (with rest_offset_deg or align), `solver` or `foot_plant`",
         )));
     }
-    let mut state = state_json(&panel);
+    let mut state = state_json(panel);
     state["changed"] = json!(changed);
     Ok(state)
 }
 
-/// `editor.retarget_preview { clip?, time?, playing?, goals? }`.
+/// `editor.retarget_preview { clip?, time?, playing?, goals?, compare? }`.
 fn retarget_preview(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut panel = world.get_resource_or_insert_with(RetargetPanel::default);
     if let Some(clip) = params.get("clip").and_then(Value::as_str) {
@@ -1373,6 +1550,12 @@ fn retarget_preview(world: &mut World, params: &Value) -> Result<Value, RpcError
     }
     let time = panel.time;
     let (source_globals, target_globals) = panel.preview_globals(time).map_err(rpc)?;
+    let comparison = if params.get("compare").and_then(Value::as_bool) == Some(true) {
+        let comparison = panel.compare_solvers().map_err(rpc)?;
+        serde_json::to_value(&comparison).map_err(|e| RpcError::internal(e.to_string()))?
+    } else {
+        Value::Null
+    };
     let retargeter = panel.retargeter().map_err(rpc)?;
     let facing = Quat::from_rotation_y(retargeter.facing_yaw());
     let target = retargeter.target();
@@ -1406,7 +1589,10 @@ fn retarget_preview(world: &mut World, params: &Value) -> Result<Value, RpcError
         "time": time,
         "duration": panel.clip_duration(),
         "playing": panel.playing,
-        "goals": panel.goal_preview && !panel.setup.ik_goals.is_empty(),
+        "goals": panel.previews_bake() && !panel.setup.ik_goals.is_empty(),
+        "solver": solver::solver_name(panel.setup.solver),
+        "foot_plant": panel.setup.foot_plant,
+        "comparison": comparison,
         "facing_yaw_deg": retargeter.facing_yaw().to_degrees(),
         "translation_scale": retargeter.scale(),
         "mapped_joints": retargeter.mapped_joints(),
@@ -1505,7 +1691,20 @@ const OPEN_PARAMS: &[ParamSchema] = &[
     ),
     param("setup", "string", false, "A .retarget.ron to load as the map."),
 ];
-const AUTO_MAP_PARAMS: &[ParamSchema] = &[];
+const AUTO_MAP_PARAMS: &[ParamSchema] = &[
+    param(
+        "source_naming",
+        "string",
+        false,
+        "Bone naming convention of the source rig: auto, namespaced_camel, snake_side_suffix, spaced_side_letter or side_prefix_snake (default: the rig's own setting).",
+    ),
+    param(
+        "target_naming",
+        "string",
+        false,
+        "Bone naming convention of the target rig, same ids.",
+    ),
+];
 const MAP_SET_PARAMS: &[ParamSchema] = &[
     param(
         "role",
@@ -1543,6 +1742,18 @@ const MAP_SET_PARAMS: &[ParamSchema] = &[
         false,
         "t_pose or a_pose: align the chain to that pose.",
     ),
+    param(
+        "solver",
+        "string",
+        false,
+        "Transfer (default) or WholeBody: how a bake turns the motion into the target's pose.",
+    ),
+    param(
+        "foot_plant",
+        "boolean",
+        false,
+        "Hold each foot where it lands until it lifts.",
+    ),
 ];
 const PREVIEW_PARAMS: &[ParamSchema] = &[
     param("clip", "string", false, "A source clip name."),
@@ -1558,6 +1769,12 @@ const PREVIEW_PARAMS: &[ParamSchema] = &[
         "boolean",
         false,
         "Preview the bake with the IK goals solved (true) or the plain pose transfer (false).",
+    ),
+    param(
+        "compare",
+        "boolean",
+        false,
+        "Also bake the clip with both solvers and return `comparison`.",
     ),
 ];
 const SAVE_PARAMS: &[ParamSchema] = &[param("path", "string", false, "The .retarget.ron to write.")];
@@ -1585,9 +1802,10 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     map of a saved .retarget.ron (`setup`). Returns the panel state: rigs, chains with their rows \
                     and rest offsets, custom rows.",
                 params: OPEN_PARAMS,
-                result: "{ open, source: { name, joints, clips }, target: { name, joints }, chains: [{ chain, label, \
+                result: "{ open, source: { name, joints, clips, naming: { setting, convention, score, tied, twist, unmapped } }, \
+                    target: { name, joints, naming }, chains: [{ chain, label, \
                     mapped, roles, rest_offset_deg, rows: [{ role, source, target }] }], other, path, dirty, clip, \
-                    batch_job, ik_goals: [{ roles, mode, weight }], goal_preview }",
+                    batch_job, ik_goals: [{ roles, mode, weight }], goal_preview, solver, foot_plant }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1597,8 +1815,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.retarget_auto_map",
                 tool: "retarget_auto_map",
-                description: "Map the open rigs' bones automatically: by chain (humanoid roles guessed from joint \
-                    names on both rigs, grouped into root, spine, head, arms and legs), then by name (a target \
+                description: "Map the open rigs' bones automatically: by chain (each rig's roles from its \
+                    bone naming convention, then from the joint-name guess, grouped into root, spine, head, arms \
+                    and legs), then by name (a target \
                     joint still unmapped pairs with the source joint of the same name, ignoring a namespace \
                     prefix, case and punctuation). Replaces the map; keeps rest offsets of roles still mapped.",
                 params: AUTO_MAP_PARAMS,
@@ -1616,7 +1835,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     (null) that role's joint on each side; `chain` with `rest_offset_deg` [x, y, z] sets the \
                     chain's rest-pose alignment (XYZ Euler degrees, object space, on every role of the chain); \
                     `chain` with `align` (t_pose or a_pose) computes that offset so the target's aim bone points \
-                    along the reference pose while the source is at rest.",
+                    along the reference pose while the source is at rest; `solver` (Transfer or WholeBody) and \
+                    `foot_plant` set how a bake runs, alone or with a role or chain edit.",
                 params: MAP_SET_PARAMS,
                 result: "the panel state plus { changed }",
                 mutating: true,
@@ -1630,12 +1850,15 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "retarget_preview",
                 description: "Set the side-by-side preview (`clip`, `time` in seconds, `playing`, `goals`) and read \
                     it: the source clip is sampled on the source rig and retargeted by the runtime Retargeter of \
-                    the current map (with `goals: true` and IK goals in the map, the bake with its goals solved). \
+                    the current map (with `goals: true` and IK goals in the map, the WholeBody solver or foot \
+                    planting, the bake is sampled instead). `compare: true` adds both solvers' quality on the clip. \
                     Returns per chain the aim bone direction on both rigs (the source's turned by the facing yaw) \
                     and the angle between them, the roots, the facing yaw and the translation scale.",
                 params: PREVIEW_PARAMS,
                 result: "{ clip, time, duration, playing, goals, facing_yaw_deg, translation_scale, mapped_joints, \
-                    source_root, target_root, chains: [{ chain, source_dir, target_dir, angle_deg }] }",
+                    source_root, target_root, chains: [{ chain, source_dir, target_dir, angle_deg }], solver, \
+                    foot_plant, comparison: null | { transfer, whole_body: { foot_slide, joint_limit_hits, \
+                    hand_reach_error_max, hand_reach_error_mean, planted_frames } } }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1717,6 +1940,11 @@ pub(crate) fn retarget_panel_with_device(
     if let Some(edit) = request.goal.take().filter(|_| first_pass) {
         panel.status = Some(goals::apply_edit(&mut panel, edit));
     }
+    if let Some(edit) = request.solver.take().filter(|_| first_pass)
+        && let Some(status) = solver::apply_edit(&mut panel, edit)
+    {
+        panel.status = Some(status);
+    }
     if panel.playing {
         ui.ctx().request_repaint();
     }
@@ -1741,6 +1969,10 @@ struct Request {
     write_bvh: bool,
     /// An IK goal add or remove (applied on the frame's first pass only).
     goal: Option<goals::GoalEdit>,
+    /// A solver setting or comparison (applied on the frame's first pass only).
+    solver: Option<solver::SolverEdit>,
+    /// Open the "Import video capture" window.
+    video_capture: bool,
 }
 
 /// A path the panel opens, saves or writes clips to: the agent methods' rule (relative under the
@@ -1751,6 +1983,9 @@ pub(crate) fn panel_path(project: &Path, key: &str, text: &str) -> Result<PathBu
 }
 
 fn apply(world: &mut World, project: &Path, request: Request) {
+    if request.video_capture {
+        super::video_mocap::open_window(world);
+    }
     let resolve = |key: &str, text: &str| panel_path(project, key, text);
     if request.open {
         let (s, t) = {
@@ -1789,7 +2024,7 @@ fn apply(world: &mut World, project: &Path, request: Request) {
         }
     }
     if request.write_bvh {
-        let outcome = bvh_write::plan_and_write(world, None, None, 0);
+        let outcome = bvh_write::plan_and_write(world, None, None, 0, &Default::default());
         world.resource_mut::<RetargetPanel>().status = Some(bvh_write::status_line(outcome));
     }
     if request.batch {
@@ -1871,14 +2106,14 @@ fn draw(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-anim-source", "Source"));
-        let r = ui.add(egui::TextEdit::singleline(&mut panel.source_text).desired_width(160.0));
+        let r = ui.add(crate::controls::floor_singleline(ui, &mut panel.source_text).desired_width(160.0));
         crate::a11y_audit::name(
             r,
             egui::WidgetType::TextEdit,
             &tr!("ed-anim-source-rig", "Source rig"),
         );
         ui.label(tr!("ed-anim-target", "Target"));
-        let r = ui.add(egui::TextEdit::singleline(&mut panel.target_text).desired_width(160.0));
+        let r = ui.add(crate::controls::floor_singleline(ui, &mut panel.target_text).desired_width(160.0));
         crate::a11y_audit::name(
             r,
             egui::WidgetType::TextEdit,
@@ -1886,6 +2121,16 @@ fn draw(
         );
         if ui.button(tr!("ed-anim-open-rigs", "Open rigs")).clicked() {
             request.open = true;
+        }
+        if ui
+            .button(tr!("ed-anim-mocap-open", "Import video capture…"))
+            .on_hover_text(tr!(
+                "ed-anim-mocap-open-hint",
+                "Make clips from a video of a person or from a keypoint file"
+            ))
+            .clicked()
+        {
+            request.video_capture = true;
         }
         let open = panel.source.is_some() && panel.target.is_some();
         if ui
@@ -1902,9 +2147,12 @@ fn draw(
             });
         }
     });
+    if panel.source.is_some() && panel.target.is_some() {
+        ui.horizontal_wrapped(|ui| naming_row(ui, panel, tokens));
+    }
     ui.horizontal_wrapped(|ui| {
         let r = ui.add(
-            egui::TextEdit::singleline(&mut panel.save_text)
+            crate::controls::floor_singleline(ui, &mut panel.save_text)
                 .desired_width(220.0)
                 .hint_text(tr!("ed-anim-path-retarget-ron", "path.retarget.ron")),
         );
@@ -1961,9 +2209,75 @@ fn draw(
     ui.columns(2, |cols| {
         map_list(&mut cols[0], panel, &source, &target, tokens);
         preview(&mut cols[1], panel, (&source, &target), (world, device));
+        solver::solver_settings(&mut cols[1], panel, tokens, &mut request.solver);
         goals::goal_list(&mut cols[1], panel, tokens, &mut request.goal);
         batch(&mut cols[1], panel, &source, tokens, request);
     });
+}
+
+/// What a rig's bone naming came to, in one line: the convention and the share of the required
+/// roles its names fill, the conventions that tie, or that none fits.
+pub(crate) fn naming_summary(named: &NamingMap) -> String {
+    let percent = (named.score * 100.0).round() as u32;
+    if let Some(naming) = BONE_NAMINGS.iter().find(|n| Some(n.id) == named.convention) {
+        tr!(
+            "ed-anim-bone-naming-fit",
+            "Bone naming { $name }, { $percent } % of the required bones",
+            name = naming.label,
+            percent = percent
+        )
+    } else if named.tied.is_empty() {
+        tr!("ed-anim-bone-naming-none", "Bone naming not recognized")
+    } else {
+        tr!(
+            "ed-anim-bone-naming-tie",
+            "Bone naming unclear: { $names } fit equally well",
+            names = named.tied.join(", ")
+        )
+    }
+}
+
+/// The bone naming pickers of both sides, each with what its choice came to.
+fn naming_row(ui: &mut egui::Ui, panel: &mut RetargetPanel, tokens: &crate::theme::ThemeTokens) {
+    let auto = tr!("ed-anim-bone-naming-auto", "Detect");
+    let sides = [
+        (
+            Side::Source,
+            tr!("ed-anim-source-bone-naming", "Source bone naming"),
+        ),
+        (
+            Side::Target,
+            tr!("ed-anim-target-bone-naming", "Target bone naming"),
+        ),
+    ];
+    for (side, spoken) in sides {
+        let rig = match side {
+            Side::Source => panel.source.as_mut(),
+            Side::Target => panel.target.as_mut(),
+        };
+        let Some(rig) = rig else { continue };
+        let choices = std::iter::once(NamingChoice::Auto).chain(BONE_NAMINGS.iter().map(NamingChoice::Named));
+        let text = |choice: &NamingChoice| match choice {
+            NamingChoice::Auto => auto.to_string(),
+            NamingChoice::Named(naming) => naming.label.to_string(),
+        };
+        let current = rig.naming();
+        let mut picked = current;
+        ui.label(spoken.as_str());
+        let response = egui::ComboBox::from_id_salt(("retarget_naming", side_name(side)))
+            .selected_text(text(&current))
+            .show_ui(ui, |ui| {
+                for choice in choices {
+                    if ui.pick_row(choice == current, &text(&choice)) {
+                        picked = choice;
+                    }
+                }
+            })
+            .response;
+        crate::a11y_audit::name(response, egui::WidgetType::ComboBox, &spoken);
+        rig.set_naming(picked);
+        ui.colored_label(tokens.muted, naming_summary(rig.named_map()));
+    }
 }
 
 fn map_list(
@@ -2219,7 +2533,7 @@ fn batch(
     });
     ui.horizontal_wrapped(|ui| {
         let r = ui.add(
-            egui::TextEdit::singleline(&mut panel.out_dir)
+            crate::controls::floor_singleline(ui, &mut panel.out_dir)
                 .desired_width(220.0)
                 .hint_text(tr!("ed-anim-output-folder", "output folder")),
         );

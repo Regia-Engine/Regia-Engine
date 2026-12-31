@@ -47,7 +47,7 @@ fn screen() -> Result<Screen, &'static str> {
     PrivateDisplay::start().map(Screen::Private).ok_or("no Xvfb")
 }
 
-fn sample(screen: &Screen, scratch: &Path) -> Command {
+fn sample(screen: &Screen, scratch: &Path, grant: &str) -> Command {
     let log = File::create(scratch.join("sample.log")).expect("create the sample log");
     let log_again = log.try_clone().expect("clone the sample log");
     let binary = std::env::var_os("SIM_BRIDGE_BIN").map_or_else(
@@ -66,6 +66,8 @@ fn sample(screen: &Screen, scratch: &Path) -> Command {
     }
     command
         .env("REGIA_AGENT_DIR", scratch.join("agent"))
+        .env("REGIA_AUTOMATION_TOKEN", grant)
+        .env("REGIA_AUTOMATION_METHODS", "*")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_again));
@@ -120,10 +122,12 @@ fn poll(
     }
 }
 
-/// Starts the sample with `args` and connects to its agent.
+/// Starts the sample with `args` and connects to its agent with a run grant: the project token is
+/// an assistant's, and the sample project's seat does not let an assistant write settings.
 fn connect(screen: &Screen, scratch: &Path, args: &[&str]) -> (Running, Client) {
+    let grant = regia_agent::endpoint::new_token();
     let mut running = Running(
-        sample(screen, scratch)
+        sample(screen, scratch, &grant)
             .args(args)
             .spawn()
             .expect("start the sample"),
@@ -131,8 +135,8 @@ fn connect(screen: &Screen, scratch: &Path, args: &[&str]) -> (Running, Client) 
     let agent_dir = scratch.join("agent");
     let deadline = Instant::now() + HANG_BOUND;
     let mut client = loop {
-        if let Ok((endpoint, token)) = regia_agent::endpoint::read(&agent_dir)
-            && let Ok(client) = Client::connect(&endpoint.url, &token)
+        if let Ok((endpoint, _)) = regia_agent::endpoint::read(&agent_dir)
+            && let Ok(client) = Client::connect(&endpoint.url, &grant)
         {
             break client;
         }

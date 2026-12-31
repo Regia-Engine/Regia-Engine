@@ -152,7 +152,7 @@ pub fn migrate_legacy_personal(config_dir: &Path, project_root: &Path) -> Result
     if !old.is_file() || new.exists() {
         return Ok(false);
     }
-    let text = std::fs::read_to_string(&old)
+    let text = regia_agent::confined_fs::read_to_string(&old)
         .map_err(|e| format!("cannot read {}: {e}; it was not moved", old.display()))?;
     AssetCollectionsFile::load(&text)
         .map_err(|e| format!("{}: {e}; it was not moved to {}", old.display(), new.display()))?;
@@ -167,7 +167,7 @@ pub fn migrate_legacy_personal(config_dir: &Path, project_root: &Path) -> Result
 /// Reads a collections file: a missing file is an empty one; a file that cannot be read or parsed
 /// is the reason (shown in the panel, and no edit overwrites it until it is fixed).
 fn read_file(path: &Path) -> Result<AssetCollectionsFile, String> {
-    match std::fs::read_to_string(path) {
+    match regia_agent::confined_fs::read_to_string(path) {
         // An older version loads through its migrator; the next edit writes the current one.
         Ok(text) => AssetCollectionsFile::load(&text).map_err(|e| {
             format!(
@@ -740,7 +740,7 @@ fn dynamic(name: &str) -> CollectionError {
 /// or `rel` when it has none.
 #[must_use]
 pub fn member_key(project_root: &Path, rel: &str) -> String {
-    std::fs::read(regia_asset::meta_path_for(&project_root.join(rel)))
+    regia_agent::confined_fs::read(regia_asset::meta_path_for(&project_root.join(rel)))
         .ok()
         .and_then(|bytes| regia_asset::MetaSidecar::from_ron(&bytes).ok())
         .map_or_else(|| rel.to_string(), |meta| meta.id.to_string())
@@ -1577,9 +1577,7 @@ mod tests {
             root: Some(root.to_path_buf()),
         });
         if let Some(config) = config {
-            world.insert_resource(crate::editor_prefs::EditorConfigPaths {
-                dir: Some(config.to_path_buf()),
-            });
+            world.insert_resource(crate::editor_prefs::EditorConfigPaths::at(config.to_path_buf()));
         }
         world
     }

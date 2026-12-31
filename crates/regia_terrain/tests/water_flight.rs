@@ -63,6 +63,7 @@ fn beach() -> Arc<ShoreField> {
             min: [-60.0, -60.0],
             max: [60.0, 60.0],
             cell: 0.5,
+            period: 8.0,
         },
         |x, _| LEVEL + (x - SHORELINE_X) / 8.0,
     )
@@ -152,6 +153,7 @@ fn layer_camera(camera: Camera) -> LayerCamera {
     LayerCamera {
         eye: camera.eye,
         target: camera.target,
+        up: [0.0, 1.0, 0.0],
         fov_y: camera.fov_y,
         near: 0.1,
         far: 2000.0,
@@ -224,7 +226,7 @@ fn probe_sample(water: &WaterRenderer, sea: &WaterBody, field: &ShoreField, samp
     let seconds = clock.seconds();
     let mut out = Agreement::default();
     for ((_, local), gpu) in points.iter().zip(&probe.positions) {
-        let cpu = ring_vertex_snapped(sea, Some(field), &ring, seconds, 32, *local).expect("swell");
+        let cpu = ring_vertex_snapped(sea, Some(field), &ring, seconds, 32, *local, false).expect("swell");
         for (c, g) in cpu.iter().zip(gpu) {
             out.mirror = out.mirror.max((c - g).abs());
         }

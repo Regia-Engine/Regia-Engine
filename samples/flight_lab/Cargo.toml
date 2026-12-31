@@ -17,6 +17,7 @@ regia_framework = { workspace = true }
 regia_physics = { workspace = true }
 regia_render = { workspace = true }
 regia_scene = { workspace = true }
+regia_terrain = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

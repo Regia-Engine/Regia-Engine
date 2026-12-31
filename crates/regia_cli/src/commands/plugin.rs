@@ -12,9 +12,13 @@
 //! - `sync`: writes the committed `src/extensions_generated.rs` list of linked crates;
 //! - `build <id>`: builds a source extension as a stamped dynamic library for the editor;
 //! - `new <id>`: scaffolds an extension under `extensions/`;
-//! - `tool <id> <name>`: runs a `[[tool]]` helper as a bounded child process.
+//! - `tool <id> <name>`: runs a `[[tool]]` helper as a bounded child process;
+//! - `install <dir|archive>`, `uninstall <id>`, `update <id> <dir|archive>`: check an
+//!   out-of-process add-on, copy it into the user extensions folder and record its id, version,
+//!   publisher and package hash. `install` and `update` take `--user-dir` (default: the user
+//!   directory) and `--json`. A plain `.tool.toml` folder is still discovered on its own.
 //!
-//! Every subcommand takes `--project` (default `.`) and `--json`.
+//! Every other subcommand takes `--project` (default `.`) and `--json`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,10 +27,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use regia_agent::plugins::{diagnostics_json, dry_run, reserved_namespaces};
 use regia_asset_pipeline::extension_cook::{ExtensionCookOptions, ExtensionRoot, cook_extension_content};
+use regia_framework::extension::addons::{self, AddonError};
 use regia_framework::extension::cooked::{COOKED_ASSET_PATH, COOKED_FILE, CookedExtensions};
 use regia_framework::extension::discover::{self, MANIFEST_FILE};
 use regia_framework::extension::identity::ExtensionIdentity;
-use regia_framework::extension::manifest::{CodeEntry, IMPLICIT_CAPABILITIES, KNOWN_CAPABILITIES};
+use regia_framework::extension::manifest::{
+    CodeEntry, ExtensionManifest, IMPLICIT_CAPABILITIES, KNOWN_CAPABILITIES,
+};
 use regia_framework::extension::project::{self, ExtensionsConfig};
 use regia_framework::extension::registry::{content_root, host_platform};
 use regia_framework::extension::stamp::{self, BUILD_TARGET, dylib_extension};
@@ -68,8 +75,14 @@ pub enum PluginCommand {
     Build(BuildArgs),
     /// Scaffold a new extension under extensions/.
     New(NewArgs),
-    /// Run one of an extension's [[tool]] helpers as a child process.
+    /// Run one of an extension's `[[tool]]` helpers as a child process.
     Tool(ToolArgs),
+    /// Check an out-of-process add-on and copy it into the user extensions folder.
+    Install(AddonPathArgs),
+    /// Remove an installed out-of-process add-on.
+    Uninstall(AddonIdArgs),
+    /// Replace an installed out-of-process add-on. Warns when the publisher or package hash changes.
+    Update(AddonUpdateArgs),
 }
 
 /// `regia plugin list`.
@@ -117,7 +130,7 @@ pub struct EnableArgs {
     /// Grant everything the manifest requests. In-process code is trusted native code either way.
     #[arg(long, default_value_t = false)]
     pub grant_all: bool,
-    /// Edit [extensions.platform.<os>] instead of the base lists.
+    /// Edit `[extensions.platform.<os>]` instead of the base lists.
     #[arg(long)]
     pub platform: Option<String>,
 }
@@ -129,7 +142,7 @@ pub struct DisableArgs {
     pub id: String,
     #[command(flatten)]
     project: ProjectArgs,
-    /// Edit [extensions.platform.<os>] instead of the base lists.
+    /// Edit `[extensions.platform.<os>]` instead of the base lists.
     #[arg(long)]
     pub platform: Option<String>,
 }
@@ -166,6 +179,47 @@ pub struct NewArgs {
     /// A content-only extension: a manifest and a `content/` directory, no code.
     #[arg(long, default_value_t = false)]
     pub content: bool,
+}
+
+/// `regia plugin install`.
+#[derive(Debug, Args)]
+pub struct AddonPathArgs {
+    /// A package directory, or a `.tar.gz`, `.tgz` or `.zip` archive.
+    pub path: PathBuf,
+    /// User directory that receives the package (default: the engine user directory).
+    #[arg(long)]
+    pub user_dir: Option<PathBuf>,
+    /// Print JSON on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// `regia plugin uninstall`.
+#[derive(Debug, Args)]
+pub struct AddonIdArgs {
+    /// The installed extension id.
+    pub id: String,
+    /// User directory the package was installed into.
+    #[arg(long)]
+    pub user_dir: Option<PathBuf>,
+    /// Print JSON on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// `regia plugin update`.
+#[derive(Debug, Args)]
+pub struct AddonUpdateArgs {
+    /// The installed extension id.
+    pub id: String,
+    /// A package directory, or a `.tar.gz`, `.tgz` or `.zip` archive, whose id must match.
+    pub path: PathBuf,
+    /// User directory the package was installed into.
+    #[arg(long)]
+    pub user_dir: Option<PathBuf>,
+    /// Print JSON on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// `regia plugin tool`.
@@ -266,6 +320,53 @@ pub fn run(command: &PluginCommand) -> Result<bool> {
             });
             Ok(answer["status"] == 0)
         }
+        PluginCommand::Install(args) => {
+            let answer = install_addon(&args.path, args.user_dir.as_deref())?;
+            print_addon(args.json, &answer, |value| {
+                println!(
+                    "installed {} {} into {}",
+                    value["id"], value["version"], value["path"]
+                );
+                print_warnings(value);
+            });
+            Ok(true)
+        }
+        PluginCommand::Uninstall(args) => {
+            let answer = uninstall_addon(&args.id, args.user_dir.as_deref())?;
+            print_addon(args.json, &answer, |value| {
+                println!("uninstalled {}", value["id"]);
+            });
+            Ok(true)
+        }
+        PluginCommand::Update(args) => {
+            let answer = update_addon(&args.id, &args.path, args.user_dir.as_deref())?;
+            print_addon(args.json, &answer, |value| {
+                println!(
+                    "updated {} {} in {}",
+                    value["id"], value["version"], value["path"]
+                );
+                print_warnings(value);
+            });
+            Ok(true)
+        }
+    }
+}
+
+fn print_addon(json_out: bool, value: &Value, human: impl FnOnce(&Value)) {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+    } else {
+        human(value);
+    }
+}
+
+fn print_warnings(value: &Value) {
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                println!("warning: {text}");
+            }
+        }
     }
 }
 
@@ -339,6 +440,10 @@ fn config(project: &Path) -> Result<ExtensionsConfig> {
 
 /// The project's registry as a `tool` host, with every protocol namespace reserved.
 fn load(project: &Path) -> Result<ExtensionRegistry> {
+    // Without this a mistyped `--project` lists nothing and succeeds.
+    if !project.is_dir() {
+        bail!("{} is not a project folder", project.display());
+    }
     let config = config(project)?;
     let roots = discover::project_roots(project, &config, None);
     let mut inputs =
@@ -692,7 +797,7 @@ pub fn sync(project: &Path) -> Result<Value> {
 }
 
 fn run_cargo(command: &mut Command) -> Result<()> {
-    let status = command.status().context("cannot run cargo")?;
+    let status = crate::process::status(command).context("cannot run cargo")?;
     if status.success() {
         Ok(())
     } else {
@@ -701,10 +806,11 @@ fn run_cargo(command: &mut Command) -> Result<()> {
 }
 
 fn rustc_version() -> Result<String> {
-    let output = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned()))
-        .arg("--version")
-        .output()
-        .context("cannot run rustc")?;
+    let output =
+        regia_core::program::command_at(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned()))
+            .arg("--version")
+            .output()
+            .context("cannot run rustc")?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
@@ -737,20 +843,30 @@ pub fn build(project: &Path, id: &str, release: bool, target_dir: Option<&Path>)
         };
         let manifest_path = crate_root.join("Cargo.toml");
         let flags: &[&str] = if release { &["--release"] } else { &[] };
-        // The fingerprint reads the engine dylib, so it must exist first.
+        // The fingerprint reads the engine dylib, so it must exist first. The crate reaches it only
+        // through its `dynamic-extension` feature, and Cargo does not take another package's feature
+        // for `-p regia_dylib`: an rlib of the crate builds the engine library and no unstamped one.
         run_cargo(
-            Command::new("cargo")
-                .arg("build")
+            regia_core::program::command("cargo")
+                .arg("rustc")
                 .arg("--manifest-path")
                 .arg(&manifest_path)
-                .args(["-p", "regia_dylib"])
+                .args([
+                    "-p",
+                    name,
+                    "--lib",
+                    "--crate-type",
+                    "rlib",
+                    "--features",
+                    "dynamic-extension",
+                ])
                 .args(flags)
                 .arg("--target-dir")
                 .arg(&target),
         )?;
         let fingerprint = stamp::engine_fingerprint(&target, profile);
         run_cargo(
-            Command::new("cargo")
+            regia_core::program::command("cargo")
                 .arg("rustc")
                 .arg("--manifest-path")
                 .arg(&manifest_path)
@@ -939,6 +1055,205 @@ pub fn new_extension(project: &Path, id: &str, content: bool) -> Result<PathBuf>
         ScaffoldKind::Code
     };
     scaffold(project, &ScaffoldRequest::new(id, kind), &[], &[]).map_err(|error| anyhow::anyhow!(error))
+}
+
+/// Checks `package` with `regia plugin check` in a scratch project that enables it, then
+/// installs it into `user_dir` (or the default user directory).
+///
+/// # Errors
+///
+/// The path is not a package or a known archive, the check reports an error other than
+/// `engine_incompatible`, or the install cannot be recorded.
+pub fn install_addon(package: &Path, user_dir: Option<&Path>) -> Result<Value> {
+    let staged = stage_package(package)?;
+    checked_install(staged.dir(), user_dir, None)
+}
+
+/// Removes the recorded add-on `id`.
+///
+/// # Errors
+///
+/// The id is not recorded, or the record cannot be written.
+pub fn uninstall_addon(id: &str, user_dir: Option<&Path>) -> Result<Value> {
+    let user = addon_user_dir(user_dir)?;
+    addons::uninstall(&user, id).map_err(addon_err)?;
+    Ok(json!({ "id": id, "removed": true }))
+}
+
+/// Checks `package`, then replaces the recorded add-on `id`.
+///
+/// # Errors
+///
+/// The same failures as [`install_addon`], plus an id that is not recorded or a package whose
+/// id is not `id`.
+pub fn update_addon(id: &str, package: &Path, user_dir: Option<&Path>) -> Result<Value> {
+    let staged = stage_package(package)?;
+    checked_install(staged.dir(), user_dir, Some(id))
+}
+
+fn checked_install(package: &Path, user_dir: Option<&Path>, update_id: Option<&str>) -> Result<Value> {
+    let user = addon_user_dir(user_dir)?;
+    reject_blocking_check(package)?;
+    let report = match update_id {
+        Some(id) => addons::update(&user, id, package).map_err(addon_err)?,
+        None => addons::install(&user, package).map_err(addon_err)?,
+    };
+    Ok(json!({
+        "id": report.id,
+        "version": report.version,
+        "publisher": report.publisher,
+        "package_hash": report.package_hash,
+        "path": report.path.display().to_string(),
+        "warnings": report.warnings,
+    }))
+}
+
+fn reject_blocking_check(package: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(package.join(MANIFEST_FILE))
+        .with_context(|| format!("{} has no {MANIFEST_FILE}", package.display()))?;
+    let manifest = ExtensionManifest::parse(&text).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let scratch = AddonScratch::new("addon-cli-check")?;
+    let dest = scratch.path.join("extensions").join(&manifest.id);
+    copy_package(package, &dest)?;
+    let mut config = ExtensionsConfig::default();
+    config.enabled.push(manifest.id);
+    let project = config
+        .to_project_toml()
+        .map_err(|error| anyhow::anyhow!(error.0))?;
+    std::fs::write(scratch.path.join("Regia.toml"), project)?;
+    let report = check(&scratch.path, None, "dev")?;
+    let blocking = blocking_diagnostics(&report);
+    if !blocking.is_empty() {
+        bail!("addon_check_failed: {}", blocking.join("; "));
+    }
+    Ok(())
+}
+
+fn blocking_diagnostics(report: &Value) -> Vec<String> {
+    let Some(items) = report["diagnostics"].as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let severity = item["severity"].as_str().unwrap_or("");
+            let code = item["code"].as_str().unwrap_or("");
+            if severity == "error" && addons::install_blocks(code) {
+                Some(format!("{code}: {}", item["message"].as_str().unwrap_or("")))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn addon_user_dir(explicit: Option<&Path>) -> Result<PathBuf> {
+    match explicit {
+        Some(path) => Ok(path.to_path_buf()),
+        None => addons::default_user_dir().context("no user directory is set; pass --user-dir"),
+    }
+}
+
+fn addon_err(error: AddonError) -> anyhow::Error {
+    anyhow::anyhow!("{}: {}", error.code(), error.detail())
+}
+
+struct StagedPackage {
+    dir: PathBuf,
+    scratch: Option<PathBuf>,
+}
+
+impl StagedPackage {
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for StagedPackage {
+    fn drop(&mut self) {
+        if let Some(scratch) = &self.scratch {
+            let _ = std::fs::remove_dir_all(scratch);
+        }
+    }
+}
+
+fn stage_package(path: &Path) -> Result<StagedPackage> {
+    if path.is_dir() {
+        return Ok(StagedPackage {
+            dir: path.to_path_buf(),
+            scratch: None,
+        });
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path.to_str().unwrap_or("archive"));
+    let lower = name.to_ascii_lowercase();
+    let kind = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        regia_update::ArchiveKind::TarGz
+    } else if lower.ends_with(".zip") {
+        regia_update::ArchiveKind::Zip
+    } else {
+        bail!("addon_archive: `{name}` is not a package directory or a .tar.gz, .tgz or .zip archive");
+    };
+    let scratch = fresh_temp("addon-unpack");
+    regia_update::unpack(kind, path, &scratch).map_err(|error| anyhow::anyhow!("addon_archive: {error}"))?;
+    Ok(StagedPackage {
+        dir: scratch.clone(),
+        scratch: Some(scratch),
+    })
+}
+
+struct AddonScratch {
+    path: PathBuf,
+}
+
+impl AddonScratch {
+    fn new(tag: &str) -> Result<Self> {
+        let path = fresh_temp(tag);
+        std::fs::create_dir(&path).with_context(|| path.display().to_string())?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for AddonScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fresh_temp(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("regia-{tag}-{}-{n}", std::process::id()))
+}
+
+fn copy_package(src: &Path, dest: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src).with_context(|| src.display().to_string())?;
+    if meta.file_type().is_symlink() {
+        bail!("path_escape: {} is a symlink", src.display());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dest).with_context(|| dest.display().to_string())?;
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(src).with_context(|| src.display().to_string())? {
+            names.push(entry?.file_name());
+        }
+        names.sort();
+        for name in names {
+            copy_package(&src.join(&name), &dest.join(&name))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dest)?;
+        Ok(())
+    } else {
+        bail!("path_escape: {} is not a regular file", src.display())
+    }
 }
 
 #[cfg(test)]
@@ -1436,5 +1751,355 @@ mod tests {
         let plain = Project::new("cli-plugin-template-plain");
         let dir = new_extension(&plain.0, "versioned", false).expect("new");
         crate_table(&dir).expect("Cargo.toml parses");
+    }
+
+    /// The engine crates a game patches, by the names the templates' root manifests carry.
+    const PATCHED: [&str; 5] = ["egui", "egui-wgpu", "naga", "wgpu-hal", "winit"];
+
+    /// A project made from `template`, in its own scratch folder.
+    fn from_template(template: &str) -> (Project, PathBuf) {
+        let top = Project(regia_test_utils::unique_temp_dir("kib-generated-extension"));
+        let made = regia_cli::new_project::create(&regia_cli::new_project::NewProjectRequest {
+            name: "My Game".to_owned(),
+            template: template.to_owned(),
+            parent: top.0.clone(),
+            ..Default::default()
+        })
+        .expect("a project");
+        (top, made.root)
+    }
+
+    /// `path` of dependency or patch `row`, resolved from `dir`.
+    fn resolved(dir: &Path, row: &toml::Value) -> PathBuf {
+        let path = dir.join(row["path"].as_str().expect("a path"));
+        path.canonicalize()
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    /// KIF-0146: an extension scaffolded in a generated project builds against the project's engine
+    /// with the project's patch table, on its own and beside the project.
+    #[test]
+    fn kib_project_generated_build_a_new_extension_is_a_standalone_engine_build() {
+        let mut failures = Vec::new();
+        for template in regia_templates::TEMPLATE_IDS {
+            let (_top, root) = from_template(template);
+            let dir = new_extension(&root, "chatter", false).expect("new");
+            let table = crate_table(&dir).expect("Cargo.toml parses");
+            let project: toml::Table = std::fs::read_to_string(root.join("Cargo.toml"))
+                .expect("root manifest")
+                .parse()
+                .expect("root TOML");
+            let engine = resolved(&root, &project["patch"]["crates-io"]["naga"])
+                .ancestors()
+                .nth(2)
+                .expect("engine root")
+                .to_path_buf();
+            let dependencies = table["dependencies"].as_table().expect("dependencies");
+            for (name, folder) in [("regia", "regia"), ("regia_dylib", "regia_dylib")] {
+                let row = &dependencies[name];
+                if row.get("path").is_none() || resolved(&dir, row) != engine.join("crates").join(folder) {
+                    failures.push(format!("{template}: `{name}` is {row}, not the project's engine"));
+                }
+            }
+            let patches = table
+                .get("patch")
+                .and_then(|patch| patch.get("crates-io"))
+                .and_then(toml::Value::as_table);
+            for krate in PATCHED {
+                match patches.and_then(|rows| rows.get(krate)) {
+                    None => failures.push(format!("{template}: no patch for `{krate}`")),
+                    Some(row) if resolved(&dir, row) != engine.join("vendor").join(krate) => {
+                        failures.push(format!("{template}: `{krate}` is patched to {row}"));
+                    }
+                    Some(_) => {}
+                }
+            }
+            let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+                .args(["metadata", "--no-deps", "--offline", "--format-version", "1"])
+                .current_dir(&dir)
+                .output()
+                .expect("cargo runs");
+            if !output.status.success() {
+                failures.push(format!(
+                    "{template}: the extension's own manifest: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// KIF-0146: a project that takes the engine from git gives its extensions the same source, for
+    /// both engine crates and for every patched crate.
+    #[test]
+    fn kib_project_generated_build_a_new_extension_keeps_a_git_engine() {
+        let p = Project::new("kib-generated-extension-git");
+        let source = "git = \"https://example.com/engine.git\", tag = \"v0.9.1\"";
+        write(
+            &p.0.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"game\"]\nexclude = [\"extensions\"]\n",
+        );
+        write(
+            &p.0.join("game/Cargo.toml"),
+            &format!("[package]\nname = \"g\"\n\n[dependencies]\nregia = {{ {source} }}\n"),
+        );
+        let dir = new_extension(&p.0, "chatter", false).expect("new");
+        let table = crate_table(&dir).expect("Cargo.toml parses");
+        let expected: toml::Table = source.replace(", ", "\n").parse().expect("source TOML");
+        let mut rows = vec![table["dependencies"]["regia"].clone()];
+        rows.extend(PATCHED.iter().map(|krate| {
+            table
+                .get("patch")
+                .and_then(|patch| patch.get("crates-io")?.get(krate).cloned())
+                .unwrap_or_else(|| panic!("no patch for `{krate}`: {table}"))
+        }));
+        for row in rows {
+            assert_eq!(row.as_table(), Some(&expected), "{table}");
+        }
+        let dylib = table["dependencies"]["regia_dylib"].as_table().expect("a table");
+        assert_eq!(dylib["git"], expected["git"]);
+        assert_eq!(dylib["tag"], expected["tag"]);
+        assert_eq!(dylib["optional"].as_bool(), Some(true));
+    }
+
+    /// KIF-0146: `upgrade-project --engine` moves a scaffolded extension with its project: both engine
+    /// crates and every patch row take the new source, and a second run changes nothing.
+    #[test]
+    fn kib_project_generated_build_an_upgrade_moves_the_extension_once() {
+        let (_top, root) = from_template("blank");
+        let dir = new_extension(&root, "chatter", false).expect("new");
+        let url = "https://example.com/engine.git";
+        let tag = format!("v{}", stamp::ENGINE_VERSION);
+        let upgrade = || {
+            crate::commands::upgrade_project::run(&crate::commands::upgrade_project::UpgradeProjectArgs {
+                project: root.clone(),
+                write: true,
+                engine: Some(format!("git:{url}#{tag}")),
+                json: false,
+                backup: None,
+            })
+            .expect("upgrade-project --write");
+        };
+        upgrade();
+        let table = crate_table(&dir).expect("Cargo.toml parses");
+        let dependencies = &table["dependencies"];
+        let mut rows = vec![
+            ("regia", Some(dependencies["regia"].clone())),
+            ("regia_dylib", Some(dependencies["regia_dylib"].clone())),
+        ];
+        rows.extend(PATCHED.map(|krate| {
+            let row = table
+                .get("patch")
+                .and_then(|patch| patch.get("crates-io")?.get(krate).cloned());
+            (krate, row)
+        }));
+        for (name, row) in rows {
+            let row = row.unwrap_or_else(|| panic!("no patch for `{name}`: {table}"));
+            assert_eq!(row["git"].as_str(), Some(url), "{name}: {row}");
+            assert_eq!(row["tag"].as_str(), Some(tag.as_str()), "{name}: {row}");
+            assert!(row.get("path").is_none(), "{name}: {row}");
+        }
+        let read = || {
+            [root.join("Cargo.toml"), dir.join("Cargo.toml")]
+                .map(|path| std::fs::read_to_string(path).expect("manifest"))
+        };
+        let first = read();
+        upgrade();
+        assert_eq!(read(), first, "a second run changes nothing");
+    }
+
+    /// KIF-1860: `plugin build` runs in the extension's own workspace, where the engine library is an
+    /// optional dependency and not a member. The build must select it through the extension's
+    /// `dynamic-extension` feature and stamp what it built.
+    #[test]
+    fn kib_project_generated_build_plugin_build_selects_the_engine_library() {
+        let p = Project::new("kib-generated-dylib");
+        let engine = p.0.join("engine/regia_dylib");
+        write(
+            &engine.join("Cargo.toml"),
+            "[package]\nname = \"regia_dylib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [lib]\ncrate-type = [\"dylib\"]\n",
+        );
+        write(&engine.join("src/lib.rs"), "pub fn engine() -> u32 { 7 }\n");
+        p.manifest("thing", CODE);
+        let dir = p.0.join("extensions/thing");
+        write(
+            &dir.join("Cargo.toml"),
+            "[package]\nname = \"thing\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [features]\ndynamic-extension = [\"dep:regia_dylib\"]\n\n\
+             [dependencies]\nregia_dylib = { path = \"../../engine/regia_dylib\", optional = true }\n\n\
+             [workspace]\n",
+        );
+        // The stamp env is a compile-time requirement of a dynamic build only.
+        write(
+            &dir.join("src/lib.rs"),
+            "#[cfg(feature = \"dynamic-extension\")]\n\
+             pub fn thing() -> (u32, Option<&'static str>) {\n\
+             \x20   (regia_dylib::engine(), option_env!(\"REGIA_ENGINE_FINGERPRINT\"))\n\
+             }\n",
+        );
+        let target = p.0.join("target");
+        let answer = build(&p.0, "thing", false, Some(&target)).expect("plugin build");
+        let library = PathBuf::from(answer["libraries"][0].as_str().expect("a library"));
+        assert!(library.is_file(), "{answer}");
+        let fingerprint = stamp::engine_fingerprint(&target, "debug");
+        assert_ne!(fingerprint, 0, "the engine library was built");
+        let bytes = std::fs::read(&library).expect("library");
+        let stamped = fingerprint.to_string();
+        assert!(
+            bytes.windows(stamped.len()).any(|at| at == stamped.as_bytes()),
+            "the library carries the fingerprint of the engine library it links"
+        );
+    }
+
+    /// KIF-1860: the engine's own standalone example reaches `regia_dylib` through its
+    /// `dynamic-extension` feature and patches every crate the engine patches, so a running editor
+    /// and the example's library agree on the engine they link.
+    #[test]
+    fn kib_project_generated_build_hello_panel_links_the_engine_library() {
+        let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |path: &str| -> toml::Table {
+            std::fs::read_to_string(engine.join(path))
+                .expect("manifest")
+                .parse()
+                .expect("TOML")
+        };
+        let example = read("extensions/hello_panel/Cargo.toml");
+        let feature = example["features"]["dynamic-extension"]
+            .as_array()
+            .expect("a feature list");
+        assert!(
+            feature
+                .iter()
+                .any(|on| on.as_str() == Some("regia_editor/hot-dylib")),
+            "{feature:?}"
+        );
+        let editor = read("crates/regia_editor/Cargo.toml");
+        assert!(
+            editor["features"]["hot-dylib"]
+                .as_array()
+                .is_some_and(|on| on.iter().any(|on| on.as_str() == Some("dep:regia_dylib"))),
+            "the editor's feature turns the engine library on"
+        );
+        let names = |table: &toml::Table| -> Vec<String> {
+            let rows = table["patch"]["crates-io"].as_table().expect("a patch table");
+            PATCHED
+                .iter()
+                .filter(|krate| rows.contains_key(**krate))
+                .map(|krate| (*krate).to_owned())
+                .collect()
+        };
+        assert_eq!(names(&example), names(&read("Cargo.toml")));
+    }
+
+    fn sample_manifest(version: &str) -> String {
+        format!(
+            "format_version = 1\nid = \"sample_pack\"\nversion = \"{version}\"\npublisher = \"Ada\"\n[[editor_tool]]\nmanifest = \"tools/sample_pack.tool.toml\"\n"
+        )
+    }
+
+    fn write_sample(dir: &Path, version: &str) {
+        write(&dir.join(MANIFEST_FILE), &sample_manifest(version));
+        write(
+            &dir.join("tools/sample_pack.tool.toml"),
+            "format = 1\nid = \"sample_pack\"\n[launch]\nprogram = \"true\"\n",
+        );
+    }
+
+    #[test]
+    fn install_update_and_uninstall_round_trip_in_a_temp_user_dir() {
+        let root = regia_test_utils::unique_temp_dir("cli-addon");
+        let user = root.join("user");
+        let package = root.join("package");
+        write_sample(&package, "1.0.0");
+        let installed = install_addon(&package, Some(&user)).expect("install");
+        assert_eq!(installed["id"], "sample_pack");
+        assert_eq!(installed["version"], "1.0.0");
+        assert!(installed["warnings"].as_array().expect("warnings").is_empty());
+        write_sample(&package, "1.1.0");
+        let updated = update_addon("sample_pack", &package, Some(&user)).expect("update");
+        assert_eq!(updated["version"], "1.1.0");
+        assert!(
+            updated["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("package hash changed")),
+            "{updated}"
+        );
+        uninstall_addon("sample_pack", Some(&user)).expect("uninstall");
+        assert!(!user.join("extensions/sample_pack").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failing_check_installs_nothing() {
+        let root = regia_test_utils::unique_temp_dir("cli-addon-check");
+        let user = root.join("user");
+        let package = root.join("package");
+        write(
+            &package.join(MANIFEST_FILE),
+            "format_version = 1\nid = \"sample_pack\"\nversion = \"1.0.0\"\n[[dependency]]\nid = \"missing_dep\"\n",
+        );
+        let error = install_addon(&package, Some(&user)).expect_err("check");
+        let text = error.to_string();
+        assert!(text.contains("addon_check_failed"), "{text}");
+        assert!(text.contains("missing_dependency"), "{text}");
+        assert!(!user.join("installed-addons.toml").exists());
+        let plain = root.join("notes.txt");
+        write(&plain, "not a package\n");
+        let archive = install_addon(&plain, Some(&user)).expect_err("not an archive");
+        assert!(archive.to_string().contains("addon_archive"), "{archive}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn ustar_header(name: &str, size: usize) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len().min(100);
+        header[..name_len].copy_from_slice(&name_bytes[..name_len]);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_field = format!("{size:011o}\0");
+        header[124..136].copy_from_slice(size_field.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        let checksum = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum.as_bytes());
+        header
+    }
+
+    fn push_ustar(out: &mut Vec<u8>, name: &str, body: &str) {
+        let bytes = body.as_bytes();
+        out.extend_from_slice(&ustar_header(name, bytes.len()));
+        out.extend_from_slice(bytes);
+        let pad = (512 - (bytes.len() % 512)) % 512;
+        out.extend(std::iter::repeat_n(0u8, pad));
+    }
+
+    #[test]
+    fn an_archive_installs_the_same_way_as_a_directory() {
+        let root = regia_test_utils::unique_temp_dir("cli-addon-archive");
+        let user = root.join("user");
+        let manifest = sample_manifest("2.0.0");
+        let tool = "format = 1\nid = \"sample_pack\"\n[launch]\nprogram = \"true\"\n";
+        let mut raw = Vec::new();
+        push_ustar(&mut raw, "sample_pack/regia-plugin.toml", &manifest);
+        push_ustar(&mut raw, "sample_pack/tools/sample_pack.tool.toml", tool);
+        raw.extend_from_slice(&[0u8; 1024]);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gzip, &raw).expect("gzip");
+        let bytes = gzip.finish().expect("gzip finish");
+        let archive = root.join("sample_pack.tar.gz");
+        std::fs::write(&archive, bytes).expect("archive");
+        let installed = install_addon(&archive, Some(&user)).expect("archive install");
+        assert_eq!(installed["version"], "2.0.0");
+        assert!(user.join("extensions/sample_pack").join(MANIFEST_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

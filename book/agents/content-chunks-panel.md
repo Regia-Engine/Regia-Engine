@@ -176,9 +176,13 @@ For structured JSON and the package job workflow, see [Content chunks](content-c
 ### Chunk size budgets (CT-27, ADR-8699)
 
 With a `[content.budgets]` policy in `Regia.toml`, the panel shows a **Budget** column (each chunk's limit, the layer
-it came from, and `OVER`, `missing`, `stale` or `unknown`) and every budget problem; Project Settings edits the
-policy. `editor.content_chunks_state` adds `budget` (the same evaluation as `regia assets chunks --budget --json`),
-`budget_error` and `show_measure`. `editor.content_chunks_size_map { chunk }` lists every asset the chunk's pak
+it came from, and `OVER`, `missing`, `stale`, `signature_missing`, `signature_invalid` or `unknown`) and every budget
+problem; Project Settings edits the policy. Editor refresh runs full BLAKE3 pak validation and, when `[content]
+trusted_keys` is configured, Ed25519 manifest signature validation; tampered or unverified paks never publish disk
+sizes, and canceled refreshes preserve the previous view without publishing partial sizes.
+`editor.content_chunks_state` adds `budget` (pak BLAKE3 binding, plus the Ed25519 check when `[content] trusted_keys` is set; `regia assets chunks --budget --json` does not check the signature),
+`budget_error`, `show_measure` and `refresh_status` (`idle`, `running`, `valid`, `canceled`, `failed`).
+`editor.content_chunks_size_map { chunk }` lists every asset the chunk's pak
 stores, `shared = "duplicate"` copies included, so its `total_bytes` is the chunk's cooked budget bytes.
 `editor.content_chunks_set_budget { target?, chunk?, max_size?, max_total?,
 measure?, platform? }` writes one budget key per param (an empty string or `null` removes it), validates it

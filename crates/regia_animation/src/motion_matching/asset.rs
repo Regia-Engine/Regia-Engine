@@ -30,29 +30,42 @@
 //! loads as version 4 with that list empty. [`migrate_cooked_motiondb`] rewrites version 1, 2
 //! or 3 at version 4. Arc lengths that need the clips stay absent until
 //! [`MotionDatabase::bake_arc_lengths`] or [`MotionDatabase::bake_named_distance_clips`].
+//!
+//! Source version 3 (ADR-15797) adds optional per-clip named custom feature channels
+//! ([`EntrySource::custom_features`]: scalar or vector values, each with a weight). A version-1
+//! or version-2 source is a valid version-3 source with no custom feature channels, so
+//! [`migrate_motiondb`] rewrites `format_version` to 3; `motiondb-cooked` stays version 4.
 
 // Source: the layout is this engine's own (spec 52 § 4); FNV-1a is Fowler, Noll and Vo's public
 // domain hash. Original code; nothing ported.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::kd::KdParts;
 use super::warp::ArcLengthArrays;
 use super::{
-    BuildWarning, ClipAnnotation, ClipRange, ContactSettings, FeatureSchema, FeatureWeights, Fnv1a,
-    FrameMeta, FrameRef, KdTree, MAX_TAGS, MirrorTable, MotionDatabase, MotionEntry, MotionMatchError,
-    NormalizationMode, PoseJoint, SampleWeights, Span, SpanKind, TagTable, normalize_in_place,
+    BuildWarning, ClipAnnotation, ClipRange, ContactSettings, CustomChannelSchema, FeatureSchema,
+    FeatureWeights, Fnv1a, FrameMeta, FrameRef, KdTree, MAX_DIMENSIONS, MAX_GROUP_WEIGHT, MAX_TAGS,
+    MirrorTable, MotionDatabase, MotionEntry, MotionMatchError, NormalizationMode, PoseJoint, SampleWeights,
+    Span, SpanKind, TagTable, normalization_with_custom_dev, normalize_in_place,
 };
 use crate::clip::AnimationClip;
 use crate::skeleton::Skeleton;
 
-/// The `.motiondb.ron` source format version.
-pub const MOTIONDB_FORMAT_VERSION: u32 = 2;
+/// The `.motiondb.ron` source format version. Version 2 (ADR-2858) adds contact settings and
+/// contact/phase weights; version 3 (ADR-15797) adds optional per-clip custom feature channels.
+pub const MOTIONDB_FORMAT_VERSION: u32 = 3;
+
+/// Maximum number of floats in one [`CustomFeatureValue::Vector`] channel.
+pub const MAX_CUSTOM_FEATURE_DIMS: usize = 64;
 
 /// The cooked motion-database payload version (distinct from the cooked container's version).
 /// Version 3 (ADR-7817) adds the optional arc-length and clip-speed arrays. Version 4
-/// (ADR-13933) adds the host distance-clip indices beside those arrays.
-pub const COOKED_MOTIONDB_VERSION: u32 = 4;
+/// (ADR-13933) adds the host distance-clip indices beside those arrays. Version 5 (ADR-15976) adds
+/// the optional custom feature channel descriptors after the body.
+pub const COOKED_MOTIONDB_VERSION: u32 = 5;
 
 /// Normalized rows the cooked payload stores to verify the loader's recomputation.
 const SAMPLE_ROWS: usize = 16;
@@ -261,6 +274,39 @@ pub struct SpanSource {
     pub range: (f32, f32),
 }
 
+/// Value of a named custom feature channel on a clip entry (`.motiondb.ron` v3, ADR-15797).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomFeatureValue {
+    /// A single scalar value (1 dimension).
+    Scalar(f32),
+    /// A fixed-length vector value (1..=[`MAX_CUSTOM_FEATURE_DIMS`] finite floats).
+    Vector(Vec<f32>),
+}
+
+impl CustomFeatureValue {
+    /// Number of scalar dimensions carried by this value.
+    #[must_use]
+    pub fn dimensions(&self) -> usize {
+        match self {
+            Self::Scalar(_) => 1,
+            Self::Vector(values) => values.len(),
+        }
+    }
+}
+
+/// One named custom feature channel attached to a clip entry (`.motiondb.ron` v3, ADR-15797).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomFeatureChannel {
+    /// Channel name (non-empty, unique within the clip entry).
+    pub name: String,
+    /// Scalar or vector feature value.
+    pub value: CustomFeatureValue,
+    /// Relative search weight (default `1.0`, finite, in `0.0..=MAX_GROUP_WEIGHT`).
+    #[serde(default = "one")]
+    pub weight: f32,
+}
+
 /// One clip entry as written in the source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EntrySource {
@@ -285,6 +331,9 @@ pub struct EntrySource {
     /// A stop, pivot or landing played by distance (the player's distance matching).
     #[serde(default)]
     pub distance_matched: bool,
+    /// Optional named custom feature channels for this clip (v3, ADR-15797). Empty by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_features: Vec<CustomFeatureChannel>,
 }
 
 /// A `.motiondb.ron` file.
@@ -307,15 +356,15 @@ pub struct MotionDatabaseSource {
     pub entries: Vec<EntrySource>,
 }
 
-/// `from` versions of the registered `.motiondb.ron` migrations (v1 → v2).
+/// `from` versions of the registered `.motiondb.ron` migrations (v1 → v2, v2 → v3).
 #[must_use]
 pub fn motiondb_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
-/// Migrate `.motiondb.ron` text of any supported version to the current one (v1 → v2 adds
-/// nothing but the version: the contact settings and the new weights are optional with
-/// defaults that leave the database unchanged). `regia upgrade-project` calls this.
+/// Migrate `.motiondb.ron` text of any supported version to the current one (v1 → v2 adds the
+/// optional contact settings and weights; v2 → v3 adds optional per-clip `custom_features`,
+/// empty by default, ADR-15797). `regia upgrade-project` calls this.
 ///
 /// # Errors
 ///
@@ -328,7 +377,7 @@ pub fn migrate_motiondb(text: &str) -> Result<String, MotionMatchError> {
 /// The serde field-list fingerprint of `.motiondb.ron` (for `cargo xtask check-formats`).
 #[must_use]
 pub fn motiondb_schema_fingerprint() -> String {
-    use regia_core::schema::{join_field_lists, serde_field_names};
+    use regia_core::schema::{join_field_lists, serde_field_names, serde_variant_names};
     join_field_lists(&[
         serde_field_names::<MotionDatabaseSource>(),
         serde_field_names::<SchemaSource>(),
@@ -338,18 +387,21 @@ pub fn motiondb_schema_fingerprint() -> String {
         serde_field_names::<ContactSettings>(),
         serde_field_names::<EntrySource>(),
         serde_field_names::<SpanSource>(),
+        serde_field_names::<CustomFeatureChannel>(),
+        serde_variant_names::<CustomFeatureValue>(),
     ])
 }
 
 /// `from` versions the cooked payload loader still reads (`motiondb-cooked` v1 → v2, ADR-2858;
-/// v2 → v3, ADR-7817; v3 → v4, ADR-13933): [`MotionDatabase::from_cooked_payload`] upgrades a v1
-/// payload in memory (the contact settings absent, the two new group weights zero), loads a v1 or
-/// v2 payload without the optional arrays, and loads a v3 payload with an empty host distance-clip
-/// list, so an old cache loads as the same database. [`migrate_cooked_motiondb`] rewrites any of
-/// them at the current version. Cooking writes v4.
+/// v2 → v3, ADR-7817; v3 → v4, ADR-13933; v4 → v5, ADR-15976): [`MotionDatabase::from_cooked_payload`]
+/// upgrades a v1 payload in memory (the contact settings absent, the two new group weights zero),
+/// loads a v1 or v2 payload without the optional arrays, a v3 payload with an empty host
+/// distance-clip list and a v4 payload without custom feature channels, so an old cache loads as
+/// the same database. [`migrate_cooked_motiondb`] rewrites any of them at the current version.
+/// Cooking writes v5.
 #[must_use]
 pub fn cooked_motiondb_migration_sources() -> Vec<u32> {
-    vec![1, 2, 3]
+    vec![1, 2, 3, 4]
 }
 
 /// Rewrite a cooked motion-database payload of any supported version at
@@ -358,8 +410,8 @@ pub fn cooked_motiondb_migration_sources() -> Vec<u32> {
 /// arrays need the clips, so a payload without them stays without them (the player samples the
 /// clips on first use, with the same result); a re-cook, [`MotionDatabase::bake_arc_lengths`] or
 /// [`MotionDatabase::bake_named_distance_clips`] adds them. A version-3 payload keeps the arc
-/// lengths it stored and gains an empty host distance-clip list. A current payload comes back
-/// byte for byte.
+/// lengths it stored and gains an empty host distance-clip list. A version-4 payload changes only
+/// its version and its hash. A current payload comes back byte for byte.
 ///
 /// # Errors
 ///
@@ -373,7 +425,8 @@ pub fn migrate_cooked_motiondb(payload: &[u8]) -> Result<Vec<u8>, MotionMatchErr
 /// The serde field-list fingerprint of the cooked database payload (`motiondb-cooked`, for
 /// `cargo xtask check-formats`). A cache: a shape change bumps [`COOKED_MOTIONDB_VERSION`] and
 /// cooked files are cooked again; the loader also reads the versions in
-/// [`cooked_motiondb_migration_sources`] (spec 52 § 4).
+/// [`cooked_motiondb_migration_sources`] (spec 52 § 4). The custom channel descriptors
+/// (`CookedCustomChannel`, ADR-15976) are v5's trailing section, written when there are any.
 #[must_use]
 pub fn cooked_motiondb_schema_fingerprint() -> String {
     use regia_core::schema::{join_field_lists, serde_field_names};
@@ -384,12 +437,13 @@ pub fn cooked_motiondb_schema_fingerprint() -> String {
         serde_field_names::<KdParts>(),
         serde_field_names::<CookedPathsV4>(),
         serde_field_names::<CookedArcLengths>(),
+        serde_field_names::<CookedCustomChannel>(),
     ])
 }
 
 impl MotionDatabaseSource {
-    /// Parse `.motiondb.ron` text (a newer `format_version` is refused; an older one is read
-    /// as the current version, which only adds optional fields).
+    /// Parse `.motiondb.ron` text (a newer or zero `format_version` is refused; an older one is
+    /// read as the current version, which only adds optional fields).
     ///
     /// # Errors
     ///
@@ -397,7 +451,7 @@ impl MotionDatabaseSource {
     pub fn from_ron_str(text: &str) -> Result<Self, MotionMatchError> {
         let version = regia_core::version::peek_ron_version(text)
             .map_err(|e| MotionMatchError::BadSource(format!("cannot read format_version: {e}")))?;
-        if version > MOTIONDB_FORMAT_VERSION {
+        if version == 0 || version > MOTIONDB_FORMAT_VERSION {
             return Err(MotionMatchError::UnsupportedFormatVersion {
                 found: version,
                 supported: MOTIONDB_FORMAT_VERSION,
@@ -405,8 +459,94 @@ impl MotionDatabaseSource {
         }
         let mut source: MotionDatabaseSource =
             ron::from_str(text).map_err(|e| MotionMatchError::BadSource(e.to_string()))?;
+        if version < 3 && source.entries.iter().any(|e| !e.custom_features.is_empty()) {
+            return Err(MotionMatchError::BadSource(format!(
+                "a v{version} motiondb has `custom_features`, which format version 3 added; \
+                 fix its `format_version`"
+            )));
+        }
+        source.validate_custom_features()?;
         source.format_version = MOTIONDB_FORMAT_VERSION;
         Ok(source)
+    }
+
+    /// Validate per-clip custom feature channels: non-empty unique names per clip, finite
+    /// weights in `0..=MAX_GROUP_WEIGHT`, finite non-empty values capped at
+    /// [`MAX_CUSTOM_FEATURE_DIMS`], and consistent scalar/vector shape for any name shared
+    /// across entries.
+    ///
+    /// # Errors
+    ///
+    /// [`MotionMatchError::BadSource`] naming the offending entry and channel.
+    pub fn validate_custom_features(&self) -> Result<(), MotionMatchError> {
+        let mut shapes: BTreeMap<&str, (bool, usize)> = BTreeMap::new();
+        for (entry_index, entry) in self.entries.iter().enumerate() {
+            for (k, channel) in entry.custom_features.iter().enumerate() {
+                if channel.name.trim().is_empty() {
+                    return Err(MotionMatchError::BadSource(format!(
+                        "entry {entry_index}: custom_features[{k}] name must not be empty"
+                    )));
+                }
+                if entry.custom_features[..k]
+                    .iter()
+                    .any(|other| other.name == channel.name)
+                {
+                    return Err(MotionMatchError::BadSource(format!(
+                        "entry {entry_index}: duplicate custom feature channel {:?}",
+                        channel.name
+                    )));
+                }
+                if !(channel.weight.is_finite() && (0.0..=MAX_GROUP_WEIGHT).contains(&channel.weight)) {
+                    return Err(MotionMatchError::BadSource(format!(
+                        "entry {entry_index} channel {:?}: weight {} must be finite and in 0..={MAX_GROUP_WEIGHT}",
+                        channel.name, channel.weight
+                    )));
+                }
+                let shape = match &channel.value {
+                    CustomFeatureValue::Scalar(v) => {
+                        if !v.is_finite() {
+                            return Err(MotionMatchError::BadSource(format!(
+                                "entry {entry_index} channel {:?}: scalar value must be finite",
+                                channel.name
+                            )));
+                        }
+                        (false, 1usize)
+                    }
+                    CustomFeatureValue::Vector(values) => {
+                        if values.is_empty() || values.len() > MAX_CUSTOM_FEATURE_DIMS {
+                            return Err(MotionMatchError::BadSource(format!(
+                                "entry {entry_index} channel {:?}: vector length {} must be in 1..={MAX_CUSTOM_FEATURE_DIMS}",
+                                channel.name,
+                                values.len()
+                            )));
+                        }
+                        if values.iter().any(|v| !v.is_finite()) {
+                            return Err(MotionMatchError::BadSource(format!(
+                                "entry {entry_index} channel {:?}: vector values must be finite",
+                                channel.name
+                            )));
+                        }
+                        (true, values.len())
+                    }
+                };
+                if let Some(&expected) = shapes.get(channel.name.as_str()) {
+                    if expected != shape {
+                        return Err(MotionMatchError::BadSource(format!(
+                            "entry {entry_index} channel {:?}: shape mismatch across clips \
+                             (expected {} dims {}, found {} dims {})",
+                            channel.name,
+                            if expected.0 { "vector" } else { "scalar" },
+                            expected.1,
+                            if shape.0 { "vector" } else { "scalar" },
+                            shape.1
+                        )));
+                    }
+                } else {
+                    shapes.insert(channel.name.as_str(), shape);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Write the source at the current version.
@@ -460,6 +600,24 @@ impl MotionDatabaseSource {
                 })
             })
             .collect::<Result<_, MotionMatchError>>()?;
+        // Collect unique custom feature channels in deterministic name order; each channel's
+        // build-time weight is taken from the first entry that declares it.
+        let mut custom_map: BTreeMap<String, CustomChannelSchema> = BTreeMap::new();
+        for entry in &self.entries {
+            for channel in &entry.custom_features {
+                custom_map
+                    .entry(channel.name.clone())
+                    .or_insert_with(|| match &channel.value {
+                        CustomFeatureValue::Scalar(_) => {
+                            CustomChannelSchema::scalar(channel.name.clone(), channel.weight)
+                        }
+                        CustomFeatureValue::Vector(values) => {
+                            CustomChannelSchema::vector(channel.name.clone(), values.len(), channel.weight)
+                        }
+                    });
+            }
+        }
+        schema.custom_channels = custom_map.into_values().collect();
         Ok(schema)
     }
 
@@ -477,6 +635,7 @@ impl MotionDatabaseSource {
         skeleton: &Skeleton,
         clips: impl Fn(&str) -> Option<&'c AnimationClip>,
     ) -> Result<MotionDatabase, MotionMatchError> {
+        self.validate_custom_features()?;
         let schema = self.resolve_schema(skeleton)?;
         let table = TagTable::new(self.tags.clone()).map_err(|e| MotionMatchError::BadSpan {
             entry: 0,
@@ -566,7 +725,18 @@ impl MotionDatabaseSource {
             });
         }
         let mirror = (!mirror.pairs.is_empty()).then_some(&mirror);
-        let mut database = MotionDatabase::build_entries(skeleton, &sources, schema, mirror)?;
+        let entry_custom_features: Vec<&[CustomFeatureChannel]> = self
+            .entries
+            .iter()
+            .map(|e| e.custom_features.as_slice())
+            .collect();
+        let mut database = MotionDatabase::build_entries_with_custom_features(
+            skeleton,
+            &sources,
+            &entry_custom_features,
+            schema,
+            mirror,
+        )?;
         let entry_clips: Vec<&AnimationClip> = sources.iter().map(|s| s.clip).collect();
         let annotated =
             annotations.iter().any(|a| a.tags != 0 || !a.spans.is_empty()) || !table.names().is_empty();
@@ -677,7 +847,18 @@ struct CookedPaths {
     clip_speed: Vec<f32>,
 }
 
-/// The optional arrays of cooked v4 (ADR-7817, ADR-13933). `host_distance_clips` lists clips
+/// Descriptor of one custom feature channel stored in the trailing section of cooked v5
+/// (ADR-15976). The section is left out when the database has no custom channels, so such a payload
+/// differs from its v4 form only in the version and the hash.
+#[derive(Serialize, Deserialize)]
+struct CookedCustomChannel {
+    name: String,
+    is_vector: bool,
+    dims: u32,
+    weight: f32,
+}
+
+/// The optional arrays of cooked v4 and v5 (ADR-7817, ADR-13933). `host_distance_clips` lists clips
 /// that store arc lengths even when `distance_matched` is false. Empty lists mean "not stored".
 #[derive(Serialize, Deserialize, Default)]
 struct CookedPathsV4 {
@@ -746,6 +927,7 @@ impl<S, P> CookedBody<S, P> {
 }
 
 /// Postcard bytes of `body` followed by their FNV-1a hash.
+#[cfg(test)]
 fn hashed_payload<T: Serialize>(body: &T) -> Result<Vec<u8>, MotionMatchError> {
     let mut bytes = postcard::to_allocvec(body).map_err(|e| corrupt(e.to_string()))?;
     let mut hash = Fnv1a::new();
@@ -876,6 +1058,28 @@ impl MotionDatabase {
         }
     }
 
+    /// Unhashed cooked bytes: the postcard `CookedBody` followed, when the schema declares custom
+    /// feature channels, by the postcard-encoded `Vec<CookedCustomChannel>` tail (ADR-15976).
+    fn cooked_unhashed_bytes(&self) -> Result<Vec<u8>, MotionMatchError> {
+        let mut bytes = postcard::to_allocvec(&self.cooked_body()).map_err(|e| corrupt(e.to_string()))?;
+        if !self.schema.custom_channels.is_empty() {
+            let cooked_channels: Vec<CookedCustomChannel> = self
+                .schema
+                .custom_channels
+                .iter()
+                .map(|c| CookedCustomChannel {
+                    name: c.name.clone(),
+                    is_vector: c.is_vector,
+                    dims: c.dims as u32,
+                    weight: c.weight,
+                })
+                .collect();
+            let tail = postcard::to_allocvec(&cooked_channels).map_err(|e| corrupt(e.to_string()))?;
+            bytes.extend_from_slice(&tail);
+        }
+        Ok(bytes)
+    }
+
     /// The cooked payload (`docs/specs/52-motion-matching.md` § 4): deterministic, so two
     /// builds of the same inputs give the same bytes.
     ///
@@ -884,7 +1088,11 @@ impl MotionDatabase {
     /// [`MotionMatchError::CorruptDatabase`] when serialization fails (never for a built
     /// database).
     pub fn to_cooked_payload(&self) -> Result<Vec<u8>, MotionMatchError> {
-        hashed_payload(&self.cooked_body())
+        let mut bytes = self.cooked_unhashed_bytes()?;
+        let mut hash = Fnv1a::new();
+        hash.write(&bytes);
+        bytes.extend_from_slice(&hash.finish().to_le_bytes());
+        Ok(bytes)
     }
 
     /// The payload in the version-1 layout (eight weights, no contacts, no optional arrays):
@@ -946,11 +1154,21 @@ impl MotionDatabase {
         hashed_payload(&v3)
     }
 
+    /// The payload in the version-4 layout (no custom feature channels): what a build before the
+    /// channels were cooked wrote. Tests only; the database must have no custom channels.
+    #[cfg(test)]
+    pub(crate) fn to_cooked_payload_v4(&self) -> Result<Vec<u8>, MotionMatchError> {
+        if !self.schema.custom_channels.is_empty() {
+            return Err(corrupt("a database with custom channels has no version-4 layout"));
+        }
+        hashed_payload(&self.cooked_body().convert(4, |schema| schema, |paths| paths))
+    }
+
     /// The payload's content hash: 64-bit FNV-1a over the cooked bytes before the hash (the
     /// value a cooked file stores in its last eight bytes).
     pub fn content_hash(&self) -> u64 {
         let mut hash = Fnv1a::new();
-        if let Ok(bytes) = postcard::to_allocvec(&self.cooked_body()) {
+        if let Ok(bytes) = self.cooked_unhashed_bytes() {
             hash.write(&bytes);
         }
         hash.finish()
@@ -978,38 +1196,107 @@ impl MotionDatabase {
     pub fn from_cooked_payload(payload: &[u8]) -> Result<MotionDatabase, MotionMatchError> {
         let version = Self::cooked_payload_version(payload)?;
         let bytes = checked_body(payload)?;
-        let body: CookedBody<CookedSchema, CookedPathsV4> = match version {
-            1 => {
-                let old: CookedBody<CookedSchemaV1, ()> =
-                    postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
-                old.convert(1, CookedSchemaV1::upgrade, |()| CookedPathsV4::default())
-            }
-            2 => {
-                let old: CookedBody<CookedSchema, ()> =
-                    postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
-                old.convert(2, |schema| schema, |()| CookedPathsV4::default())
-            }
-            3 => {
-                let old: CookedBody<CookedSchema, CookedPaths> =
-                    postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
-                old.convert(
-                    3,
-                    |schema| schema,
-                    |paths| CookedPathsV4 {
-                        arc_lengths: paths.arc_lengths,
-                        clip_speed: paths.clip_speed,
-                        host_distance_clips: Vec::new(),
-                    },
-                )
-            }
-            COOKED_MOTIONDB_VERSION => postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?,
-            found => {
-                return Err(MotionMatchError::UnsupportedFormatVersion {
-                    found,
-                    supported: COOKED_MOTIONDB_VERSION,
-                });
-            }
-        };
+        let (body, custom_channels): (CookedBody<CookedSchema, CookedPathsV4>, Vec<CustomChannelSchema>) =
+            match version {
+                1 => {
+                    let old: CookedBody<CookedSchemaV1, ()> =
+                        postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
+                    (
+                        old.convert(1, CookedSchemaV1::upgrade, |()| CookedPathsV4::default()),
+                        Vec::new(),
+                    )
+                }
+                2 => {
+                    let old: CookedBody<CookedSchema, ()> =
+                        postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
+                    (
+                        old.convert(2, |schema| schema, |()| CookedPathsV4::default()),
+                        Vec::new(),
+                    )
+                }
+                3 => {
+                    let old: CookedBody<CookedSchema, CookedPaths> =
+                        postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
+                    (
+                        old.convert(
+                            3,
+                            |schema| schema,
+                            |paths| CookedPathsV4 {
+                                arc_lengths: paths.arc_lengths,
+                                clip_speed: paths.clip_speed,
+                                host_distance_clips: Vec::new(),
+                            },
+                        ),
+                        Vec::new(),
+                    )
+                }
+                4 => {
+                    let (old, rest) =
+                        postcard::take_from_bytes::<CookedBody<CookedSchema, CookedPathsV4>>(bytes)
+                            .map_err(|e| corrupt(e.to_string()))?;
+                    if !rest.is_empty() {
+                        return Err(corrupt("a version-4 payload has bytes after its body"));
+                    }
+                    (old, Vec::new())
+                }
+                COOKED_MOTIONDB_VERSION => {
+                    let (body, rest) =
+                        postcard::take_from_bytes::<CookedBody<CookedSchema, CookedPathsV4>>(bytes)
+                            .map_err(|e| corrupt(e.to_string()))?;
+                    let channels = if rest.is_empty() {
+                        Vec::new()
+                    } else {
+                        let (cooked_channels, tail) =
+                            postcard::take_from_bytes::<Vec<CookedCustomChannel>>(rest)
+                                .map_err(|e| corrupt(e.to_string()))?;
+                        if !tail.is_empty() || cooked_channels.is_empty() {
+                            return Err(corrupt("invalid trailing custom feature channel section"));
+                        }
+                        let mut out = Vec::with_capacity(cooked_channels.len());
+                        for (i, ch) in cooked_channels.into_iter().enumerate() {
+                            if ch.name.trim().is_empty() {
+                                return Err(corrupt(format!("custom channel {i} has an empty name")));
+                            }
+                            if out.iter().any(|o: &CustomChannelSchema| o.name == ch.name) {
+                                return Err(corrupt(format!("duplicate custom channel {:?}", ch.name)));
+                            }
+                            let dims = ch.dims as usize;
+                            if dims == 0 || dims > MAX_CUSTOM_FEATURE_DIMS {
+                                return Err(corrupt(format!(
+                                    "custom channel {:?} has invalid dims {dims}",
+                                    ch.name
+                                )));
+                            }
+                            if !ch.is_vector && dims != 1 {
+                                return Err(corrupt(format!(
+                                    "scalar custom channel {:?} must have dims 1",
+                                    ch.name
+                                )));
+                            }
+                            if !(ch.weight.is_finite() && (0.0..=MAX_GROUP_WEIGHT).contains(&ch.weight)) {
+                                return Err(corrupt(format!(
+                                    "custom channel {:?} has invalid weight {}",
+                                    ch.name, ch.weight
+                                )));
+                            }
+                            out.push(CustomChannelSchema {
+                                name: ch.name,
+                                is_vector: ch.is_vector,
+                                dims,
+                                weight: ch.weight,
+                            });
+                        }
+                        out
+                    };
+                    (body, channels)
+                }
+                found => {
+                    return Err(MotionMatchError::UnsupportedFormatVersion {
+                        found,
+                        supported: COOKED_MOTIONDB_VERSION,
+                    });
+                }
+            };
         let s = body.schema;
         let normalization = match s.normalization {
             0 => NormalizationMode::GroupDeviation,
@@ -1066,6 +1353,7 @@ impl MotionDatabase {
             },
             normalization,
             contacts,
+            custom_channels,
         };
         // The cooked schema never meets `FeatureSchema::validate` (it needs a skeleton), so the
         // rate every exclusion window and history step divides or multiplies by is checked here.
@@ -1073,6 +1361,9 @@ impl MotionDatabase {
             return Err(corrupt("the sample rate is not finite and positive"));
         }
         let dims = schema.dimensions();
+        if dims > MAX_DIMENSIONS {
+            return Err(corrupt("schema dimensions exceed MAX_DIMENSIONS"));
+        }
         let frames = body.frames.len();
         if dims == 0
             || body.raw.len() != frames * dims
@@ -1214,6 +1505,11 @@ impl MotionDatabase {
             arc_lengths.resize(clip, None);
             arc_lengths.push(Some(arrays));
         }
+        let custom_dev = if schema.custom_channels.is_empty() {
+            Vec::new()
+        } else {
+            normalization_with_custom_dev(&schema, &body.raw, frames).2
+        };
         let mut database = MotionDatabase {
             schema,
             clips,
@@ -1235,6 +1531,7 @@ impl MotionDatabase {
             clip_speed: paths.clip_speed,
             arc_lengths,
             host_distance_clips,
+            custom_dev,
         };
         if database.clip_speed.is_empty() {
             // Not stored (a payload before v3): the same values from the stored raw features.

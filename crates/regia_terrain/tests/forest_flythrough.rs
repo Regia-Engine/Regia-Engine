@@ -329,6 +329,7 @@ fn the_flight_system_installs_a_carve_applies_motion_lod_and_sways_scatter_draws
             camera: ExtractedCamera {
                 eye,
                 target: [eye[0] + 1.0, eye[1], eye[2]],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 0.9,
                 near: 0.1,
                 far: 2000.0,

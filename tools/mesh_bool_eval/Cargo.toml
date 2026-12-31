@@ -1,0 +1,19 @@
+[package]
+name = "mesh_bool_eval"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[workspace]
+
+[features]
+default = []
+candidate = ["dep:boolmesh"]
+pr21 = ["candidate"]
+value_sources = ["candidate"]
+strict_sources = ["pr21"]
+rayon = ["candidate", "boolmesh/rayon"]
+
+[dependencies]
+boolmesh = { path = "backend", optional = true }

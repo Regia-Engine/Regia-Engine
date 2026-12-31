@@ -186,6 +186,8 @@ pub struct LiveFrame {
     /// Render scale of the renderer's last frame, permille ([`render_scale_permille`]); `None`
     /// before it drew.
     pub render_scale_permille: Option<u32>,
+    /// Last completed individual window surface acquire attempt, ms, retained across skipped frames.
+    pub last_acquire_ms: Option<f32>,
     /// The last window frame's surface acquire, ms ([`FrameWaits::acquire_ms`]).
     pub wait_acquire_ms: f32,
     /// Its present, ms.
@@ -195,13 +197,22 @@ pub struct LiveFrame {
     /// The frame showed the paused-scene hold's kept image (ADR-7890): no scene pass ran, so a
     /// frame-time governor must not read it as a cheap scene frame.
     pub held: bool,
+    /// Internal width of the last drawn view, px. `None` before a frame drew.
+    pub internal_width: Option<u32>,
+    /// Internal height of the last drawn view, px. `None` before a frame drew.
+    pub internal_height: Option<u32>,
+    /// Why the internal size was chosen: `native`, `profile`, `user`, `agent` or `backing_scale`.
+    /// `None` before a frame drew.
+    pub resolution_reason: Option<&'static str>,
 }
 
 /// Serializable view of the runner's current state, not a host visibility heuristic.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct LiveRunnerState {
     /// Primary window focus, false until an OS focus event.
     pub focused: bool,
+    /// Window acquire policy for this update: `normal`, `poll` or `skip`.
+    pub surface_access: &'static str,
     /// All windows occluded or zero-sized.
     pub occluded: bool,
     /// Redraw delivery stalled.
@@ -212,10 +223,17 @@ pub struct LiveRunnerState {
     pub throttle_ms: f32,
 }
 
+impl Default for LiveRunnerState {
+    fn default() -> Self {
+        regia_app::RunnerState::default().into()
+    }
+}
+
 impl From<regia_app::RunnerState> for LiveRunnerState {
     fn from(s: regia_app::RunnerState) -> Self {
         Self {
             focused: s.focused,
+            surface_access: s.surface_access.name(),
             occluded: s.occluded,
             stalled: s.stalled,
             surface_refused: s.surface_refused,
@@ -462,6 +480,7 @@ mod tests {
             output,
             internal,
             upscaler: "TAAU",
+            resolution_reason: "native",
         };
         assert_eq!(render_scale_permille(&extent((2560, 1440), (1920, 1080))), 750);
         assert_eq!(render_scale_permille(&extent((3840, 1600), (3840, 1600))), 1000);

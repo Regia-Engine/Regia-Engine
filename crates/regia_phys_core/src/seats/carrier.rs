@@ -619,6 +619,8 @@ struct TickCtx<'a, M: DetMath + ?Sized, W: SeatWorld + ?Sized> {
     sampled: Transform,
     pose: CarrierPose,
     mode_report: Option<&'a ModeReport>,
+    /// Ejectees launched this tick; they are the last ones of the list.
+    launched: core::cell::Cell<usize>,
 }
 
 /// Deterministic carrier managing seats, articulated mounts (ADR-14257), timed mode gates
@@ -880,12 +882,13 @@ impl SeatCarrier {
             sampled,
             pose: input.pose,
             mode_report: input.mode_report,
+            launched: core::cell::Cell::new(0),
         };
 
         // Ejectees already airborne at tick start will advance on this tick; newly launched
         // ejectees keep their exact launch pose and velocity on the launch tick and start
-        // ballistic flight on the following tick.
-        let existing_ejectees = self.state.ejectees.len();
+        // ballistic flight on the following tick. A command may clear or evict older ejectees, so
+        // the new ones are counted instead of the old ones.
 
         // Stage 1: advance timed Boarding and Leaving slots in ascending seat order.
         if !self.state.destroyed {
@@ -1005,7 +1008,7 @@ impl SeatCarrier {
         }
 
         // Stage 5: step previously-airborne ejectees in deterministic ejection order.
-        let step_count = existing_ejectees.min(self.state.ejectees.len());
+        let step_count = self.state.ejectees.len().saturating_sub(ctx.launched.get());
         let flight_params = self.config.eject_flight;
         for ej in self.state.ejectees.iter_mut().take(step_count) {
             if ej.is_landed() {
@@ -1838,6 +1841,7 @@ impl SeatCarrier {
             phase: EjecteePhase::Airborne,
         };
         push_ejectee_bounded(&mut self.state.ejectees, body);
+        ctx.launched.set(ctx.launched.get() + 1);
 
         events.push(SeatEvent::Ejected {
             seat,

@@ -298,6 +298,8 @@ impl LockstepServerSettings {
         config.initial_delay_ticks = delay;
         config.max_delay_ticks = config.max_delay_ticks.max(delay);
         config.hash_every = self.checkpoint_ticks;
+        // A seat's frame budget covers every seat the match may list (ADR-16198).
+        config.frame_budget_seats = config.frame_budget_seats.max(self.max_seats);
         config.sanitized()
     }
 }
@@ -1176,6 +1178,15 @@ impl<G: NetGame> LockstepServer<G> {
     fn take_events(&mut self) {
         while let Some(event) = self.host.poll_event() {
             match &event {
+                // The host takes seats out on its own (a leave, a timeout, a desync it could not
+                // repair) and back in (a resume): the seat count follows it.
+                HostEvent::SeatRemoved { seat, .. } | HostEvent::SeatJoined { seat, .. } => {
+                    if self.host.is_player(*seat) {
+                        self.seats.insert(*seat);
+                    } else {
+                        self.seats.remove(seat);
+                    }
+                }
                 HostEvent::Desync(verdict) => {
                     self.verdicts += 1;
                     if self.recent_verdicts.len() >= MAX_VERDICTS {
@@ -1353,6 +1364,58 @@ mod tests {
         let server = LockstepServer::<Game>::new(&relay, 60, Some(Box::new(Sum::default()))).expect("relay");
         assert_eq!(server.host().role(), HostRole::Relay);
         assert!(server.observer_throttle().is_none());
+    }
+
+    /// A seat the host itself takes out (it left, or it went silent) frees its place: a full match
+    /// takes the next player.
+    #[test]
+    fn a_seat_the_host_removed_frees_its_place() {
+        for leaves in [true, false] {
+            let settings = LockstepServerSettings {
+                max_seats: 2,
+                observer: false,
+                ..on()
+            };
+            let mut server = LockstepServer::<Game>::new(&settings, 60, None).expect("server");
+            let mut seats: Vec<_> = [1u16, 2]
+                .into_iter()
+                .map(|id| {
+                    server.add_seat(SeatId(id)).expect("a free place");
+                    LockstepSeat::<Game>::new(server.config().clone(), SeatId(id))
+                })
+                .collect();
+            server.start(0);
+            let mut removed = false;
+            let mut now = 0u64;
+            while !removed && now < 120_000 {
+                if now == 1_000 && leaves {
+                    seats[1].leave();
+                }
+                for (i, seat) in seats.iter_mut().enumerate() {
+                    if i == 1 && !leaves && now >= 1_000 {
+                        continue;
+                    }
+                    let _ = seat.submit_input(&3);
+                    for out in seat.outgoing(now) {
+                        let _ = server.receive(SeatId(i as u16 + 1), out.lane, &out.bytes, now);
+                    }
+                    while seat.next_frame().is_some() {}
+                }
+                server.tick(now);
+                for (to, out) in server.outgoing(now) {
+                    let _ = seats[usize::from(to.0) - 1].receive(out.lane, &out.bytes, now);
+                }
+                while let Some(event) = server.poll_event() {
+                    removed |= matches!(event, HostEvent::SeatRemoved { seat: SeatId(2), .. });
+                }
+                now += 8;
+            }
+            assert!(removed, "leaves {leaves}: the host removed seat 2");
+            assert_eq!(server.seat_count(), 1, "leaves {leaves}");
+            server.add_seat(SeatId(3)).expect("the freed place");
+            assert_eq!(server.seat_count(), 2, "leaves {leaves}");
+            assert!(server.add_seat(SeatId(4)).is_err(), "leaves {leaves}: full again");
+        }
     }
 
     /// One seat and the observer; the status JSON carries the rows the health endpoint shows.

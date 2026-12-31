@@ -145,7 +145,8 @@ mod with_shim {
 
     /// The fake `git lfs`: a git program that appends every `lfs` call to `lfs-calls.log` and answers
     /// `version`, `locks` (the canned `locks.json`), `lock` and `unlock`; `no-lfs` makes `lfs` fail as
-    /// on a machine without git LFS. Every other call runs the real git.
+    /// on a machine without git LFS. With the pipes `lock-entered` and `lock-release` a `lock` call
+    /// reports that it runs and waits for a line. Every other call runs the real git.
     const SHIM: &str = r#"#!/bin/sh
     here=$(dirname "$0")
     if [ "$1" = "lfs" ]; then
@@ -157,6 +158,7 @@ mod with_shim {
         locks) cat "$here/locks.json";;
         lock)
           for a in "$@"; do last="$a"; done
+          if [ -e "$here/lock-entered" ]; then echo lock > "$here/lock-entered"; read -r _ < "$here/lock-release"; fi
           if [ -e "$here/lock-refused" ]; then echo "Lock exists" >&2; exit 2; fi
           printf '{"id":"42","path":"%s","owner":{"name":"Fixture Author"},"locked_at":"2026-11-15T00:00:00Z"}\n' "$last";;
         unlock) echo '{"unlocked":true}';;
@@ -339,6 +341,86 @@ mod with_shim {
         assert_eq!(fx.calls_of("lock"), 1, "{:?}", fx.calls());
     }
 
+    /// The first edit asks for the lock list in the background: the tick that sees the edit reads
+    /// nothing, asks nothing and locks nothing. The answer comes with the finished read, and it
+    /// honors a lock someone took after the previous read.
+    #[test]
+    fn kib_editor_vcs_jobs_first_edit_reads_the_list_off_the_caller() {
+        let fx = Fixture::new("vcs-lock-first-edit", LOCKABLE_BIN);
+        let mut world = fx.world("always");
+        register_test_editor(&mut world);
+        tick_and_wait(&mut world);
+        let (reads, listed) = (world.resource::<VcsLocks>().reads, fx.calls_of("locks"));
+        fx.set_locks(
+            r#"{"ours":[],"theirs":[{"id":"7","path":"assets/c.bin","owner":{"name":"Jane Doe"},"locked_at":"t"}]}"#,
+        );
+        let file = fx.repo.join("assets/c.bin");
+        world.resource_mut::<TestDirty>().0 = vec![file.clone()];
+        tick(&mut world);
+        {
+            let locks = world.resource::<VcsLocks>();
+            assert_eq!(locks.reads, reads, "no read on the caller");
+            assert_eq!(fx.calls_of("locks"), listed, "{:?}", fx.calls());
+            assert!(locks.prompts.is_empty(), "{:?}", locks.prompts);
+        }
+        tick_and_wait(&mut world);
+        let locks = world.resource::<VcsLocks>();
+        assert_eq!(locks.reads, reads + 1, "one read for the edit");
+        assert_eq!(
+            locks.prompts.iter().cloned().collect::<Vec<_>>(),
+            vec![LockPrompt::LockedByOther {
+                path: "assets/c.bin".into(),
+                owner: "Jane Doe".into(),
+            }]
+        );
+        assert_eq!(fx.calls_of("lock"), 0, "{:?}", fx.calls());
+        let error = crate::atomic_write::guard_direct_write(&file).expect_err("the save is refused");
+        assert!(error.contains("locked_by_other"), "{error}");
+    }
+
+    /// A cancel while `git lfs lock` is at the server: the job ends `cancelled`, starts no further
+    /// call, and the cache shows the lock the server gave out, so it can be released.
+    #[test]
+    fn kib_editor_vcs_jobs_cancelled_lock_matches_the_server() {
+        let fx = Fixture::new("vcs-lock-cancel", "*.bin lockable\n*.txt lockable\n");
+        let entered = fx.shim_dir.join("lock-entered");
+        let made = std::process::Command::new("mkfifo").arg(&entered).status();
+        assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+        let release = fx.shim_dir.join("lock-release");
+        let made = std::process::Command::new("mkfifo").arg(&release).status();
+        assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+        let mut world = fx.world("ask");
+        tick_and_wait(&mut world);
+        assert!(world.resource::<VcsLocks>().available());
+        world
+            .resource_mut::<VcsLocks>()
+            .pending
+            .push(LockOp::Lock(vec!["assets/a.txt".into(), "assets/c.bin".into()]));
+        apply(&mut world);
+        // The shim is inside the first call; it answers after the release.
+        assert_eq!(std::fs::read(&entered).expect("the lock call runs"), b"lock\n");
+        assert_eq!(lock_busy_label(&world).as_deref(), Some("Locking..."));
+        cancel_lock_jobs(&mut world);
+        std::fs::write(&release, b"go\n").expect("release");
+        finish_lock_jobs(&mut world);
+        assert_eq!(
+            fx.calls_of("lock"),
+            1,
+            "no call after the cancel: {:?}",
+            fx.calls()
+        );
+        let locks = world.resource::<VcsLocks>();
+        assert!(locks.lock_of("assets/a.txt").is_some_and(|l| l.mine));
+        assert!(locks.lock_of("assets/c.bin").is_none());
+        let notice = locks.notice.clone().expect("notice");
+        assert!(notice.0 && notice.1.contains("cancelled"), "{notice:?}");
+        std::fs::remove_file(&entered).expect("the unlock does not wait");
+        assert_eq!(
+            unlock_all_mine(&mut world).expect("the lock can be released"),
+            vec!["assets/a.txt".to_string()]
+        );
+    }
+
     /// `ask` (the default): the first edit opens the prompt; Tab to Lock and Enter locks the file
     /// once; every control is named.
     #[test]
@@ -384,6 +466,7 @@ mod with_shim {
         );
         frame(&ctx, size, vec![], &mut draw);
         drop(draw);
+        finish_lock_jobs(&mut world);
         assert_eq!(fx.calls_of("lock"), 1, "{:?}", fx.calls());
         let locks = world.resource::<VcsLocks>();
         assert!(locks.prompts.is_empty(), "{:?}", locks.prompts);
@@ -646,6 +729,7 @@ mod with_shim {
         );
         frame(&ctx, size, vec![], &mut draw);
         drop(draw);
+        finish_lock_jobs(&mut world);
         assert_eq!(fx.calls_of("unlock"), 1, "{:?}", fx.calls());
         let locks = world.resource::<VcsLocks>();
         assert!(locks.lock_of("assets/c.bin").is_none());
@@ -670,6 +754,7 @@ mod with_shim {
         });
         out.textures_delta.clear();
         assert_eq!(world.resource::<VcsLocks>().ops_applied, 1);
+        finish_lock_jobs(&mut world);
         assert_eq!(fx.calls_of("lock"), 1, "{:?}", fx.calls());
     }
 

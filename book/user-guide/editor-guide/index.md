@@ -39,10 +39,11 @@ pane controls and feature profiles are on [Layouts, workspaces and feature profi
 
 | Key | Action | Agent method |
 |---|---|---|
-| Ctrl+Z | Undo the last edit (not while a text field has focus: the field keeps its own undo; not during play) | `editor.undo` |
+| Ctrl+Z | Undo the last edit; in a graph, sequence or camera editor, the last edit of the open document (in a text field: the typing; not during play) | `editor.undo` |
 | Ctrl+Shift+Z, Ctrl+Y | Redo | `editor.redo` |
 | Ctrl+Shift+P | Open the command palette: type to search every command, Enter runs the highlighted one | `editor.command` |
 | F2 (in the palette) | Record a new shortcut for the highlighted command | `editor.keymap_bind` |
+| Paste an object's id, link or path (in the palette) | Enter selects the object and frames it | `editor.goto_object` |
 | Alt+P | Play in the editor (when no session runs) | `editor.play` |
 | Escape | Stop play when a session runs; otherwise ask to close the editor. A panel that uses Escape (a text field, a menu) gets it first | `editor.stop`, `quit.request` |
 | Ctrl+Alt+F11 | Compile the game crate and hot-reload it | `editor.code_status` reports the build |
@@ -93,6 +94,7 @@ focused slider or list.
 | Logic graph | Logic Graph | [Logic graph](logic-graph.md) |
 | Terrain | Terrain | [Terrain](terrain.md) |
 | Vehicle tuning | Vehicle Tuning | [Vehicle tuning](vehicle-tuning.md) |
+| Live tuning | Live Tuning | [Live tuning](live-tuning.md) |
 
 ## Every panel
 
@@ -121,12 +123,14 @@ Every tab of the dock has a row here, and `cargo xtask book-check` fails when a 
 | `Bake` | Bake | [Baked lighting panels](bake.md) |
 | `BakeRunner` | Bake runner | [Baked lighting panels](bake.md) |
 | `Lightmaps` | Lightmaps | [Baked lighting panels](bake.md) |
+| `MeshMaps` | Mesh maps | [The Bake panel](../bake-panel.md) |
 | `LookDev` | Look-dev | [Look-dev](lookdev.md) |
 | `Theme` | Theme | [Theme](theme.md) |
 | `Shots` | Shots | [Sequencer](sequencer.md) |
 | `SeqCurves` | Sequence Curves | [Sequencer](sequencer.md) |
 | `Net` | Net | [Play-in-editor](play-in-editor.md) |
 | `Tool` | Tools | [Tools](tools.md) |
+| `ToolView` | the tool's title (or `<id> (not installed)`) | [Tools](tools.md) |
 | `DccFeed` | DCC Feed | [DCC Feed](dcc-feed.md) |
 | `ProcGraph` | Procedural Graph | [Procedural graph](procgen.md) |
 | `ContentChunks` | Content Chunks | [Content chunks](content-chunks.md) |
@@ -185,6 +189,7 @@ Every tab of the dock has a row here, and `cargo xtask book-check` fails when a 
 | `TagManager` | Tag Manager | [Tag manager](../../agents/tag-manager.md) |
 | `Sessions` | Sessions | [Play-in-editor](play-in-editor.md#sessions) |
 | `PhysicsRecorder` | Physics Recorder | [Physics recorder](../../agents/physics-recorder.md) |
+| `LiveTuning` | Live Tuning | [Live tuning](live-tuning.md) |
 
 ### Panels without a page of their own
 
@@ -200,8 +205,8 @@ These variants are not a built-in panel id of their own. Each row says where the
 
 ### Features with no tab of their own
 
-Five pages cover editor features that are not a tab: [Play window](play-window.md) (the separate play
-window), [Asset creators](asset-creators.md) (the Create menu's asset creators),
+Six pages cover editor features that are not a tab: [Play window](play-window.md) (the separate play
+window), [Launch the game from the editor](launch.md) (the launch bar and launch profiles), [Asset creators](asset-creators.md) (the Create menu's asset creators),
 [Autosave and recovery](autosave-recovery.md), [Panel timings](panel-timings.md) (the dock's
 draw-time rings and the long lists of large projects) and [Keymap](keymap.md) (chords you can change).
 
@@ -301,3 +306,6 @@ Build, extensions, accessibility and agents:
 Not planned for v0.6.0: code editing inside the editor (use your own IDE), an asset marketplace, and editing on touch
 devices or in a browser. In-editor polygon modeling, posing a rig in the viewport and a node-based audio graph each need
 their own spec first.
+
+Playtest checklists are a window pinned over the dock, so the list stays up during Play. It is not a dock tab. See
+[Playtest](playtest.md).

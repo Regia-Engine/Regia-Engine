@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Solver-world snapshots, state hashing, validating recording and command-log capture (ADR-14304).
 //!
-//! [`World`] implements [`DetState`] (`STATE_TAG = *b"phyworld"`, `STATE_VERSION = 4`) and
+//! [`World`] implements [`DetState`] (tag `phyworld`, version [`WORLD_SNAPSHOT_VERSION`]) and
 //! [`StateHash`]. Every piece of simulation state a later step can observe is saved in a tagged,
 //! little-endian, raw-IEEE-bits layout and folded into `StateHash`:
 //!
@@ -38,8 +38,16 @@
 //! - `WCMP` (optional): the contact recycling distance and each body's motion locks and user
 //!   data (ADR-14728). Written only when any of them differs from its default, so worlds that never
 //!   set them keep their bytes and state hashes.
-//! - `DOMN` (optional, last): per-body dominance group for each live body whose group is not zero.
+//! - `DOMN` (optional): per-body dominance group for each live body whose group is not zero.
 //!   Written only then, so a world that never sets a group keeps its bytes and state hash (ADR-15069).
+//! - `PLNR` (optional): planar (2D XY) world configuration (`slab` thickness). Written and
+//!   hashed only when [`WorldDef::planar`] is `Some`, so non-planar worlds keep their bytes and
+//!   state hashes (ADR-15433).
+//! - `ARTC` (optional, last): the articulations whose links are bodies of the world: per tree the
+//!   links with their joints, bodies and graph joints, the generalized position, velocity and
+//!   joint forces, and the warm-start impulses of the joint rows. Link masses are not stored; they
+//!   are read from the link bodies. Written only when the world ever held an articulation, so
+//!   other worlds keep their bytes and state hashes (ADR-16988).
 //!
 //! Derived state (`broad`, `last_stats`, `fast_bodies` and per-step scratch buffers) is never
 //! saved or hashed; restore resets or recomputes it in a fixed order from the saved arrays.
@@ -51,10 +59,9 @@
 //! identical hashes.
 
 //! World snapshots, command logs and captures are rollback and diagnostic data, not frozen project
-//! content (ADR-14405). Version 3 bodies still load: a version-3 body is a version-4 body without
-//! `WCMP`, so [`World`]'s loader reads it with default world-complete state, and
-//! [`upgrade_world_snapshot`] rewrites a version-3 frame as a version-4 frame (ADR-14728). Older
-//! versions are rejected. Versioned state hashes must be compared within the same
+//! content (ADR-14405). The loader and [`upgrade_world_snapshot`] reject versions below
+//! [`MIN_WORLD_SNAPSHOT_VERSION`] because older snapshots lack the per-feature support impulses
+//! needed to continue a simulation exactly. Versioned state hashes must be compared within the same
 //! `(STATE_TAG, STATE_VERSION)` namespace.
 
 use std::collections::BTreeSet;
@@ -76,6 +83,7 @@ use crate::contact::{Contact, ContactEdge};
 use crate::det_math::Mode;
 use crate::event::{EventBuffers, ShapeId};
 use crate::field::{DirtyCell, HeightDeltaEdit};
+use crate::geom::planar::PlanarDef;
 use crate::geom::shape::Shape;
 use crate::graph::{BitSet, ConstraintGraph};
 use crate::hash::{Mix, StateHash};
@@ -92,6 +100,8 @@ use crate::solver::SolveStats;
 use crate::solver::schedule::{ScheduleScratch, ScheduleState};
 use crate::state::{self, DetReadLimits, DetReader, DetState, DetStateError, DetWriter};
 use crate::world::{BodyId, PairKey, World, WorldDef, pair_key};
+
+mod links;
 
 /// Version word written at the start of every [`World`] snapshot body (ADR-14304). Version 3 adds
 /// compound child indices to contacts and pair keys, multi-manifold contacts and mesh contact
@@ -159,8 +169,16 @@ pub const TAG_SLEEP_MASS: [u8; 4] = *b"SLMS";
 /// Section tag for per-body dominance groups. Optional: written after [`TAG_SLEEP_MASS`] only when
 /// a live body has a non-zero group, so default worlds keep their bytes and state hashes (ADR-15069).
 pub const TAG_DOMINANCE: [u8; 4] = *b"DOMN";
+/// Section tag for planar (2D XY) world settings ([`WorldDef::planar`]). Optional: written after
+/// [`TAG_DOMINANCE`] only when planar mode is enabled, so non-planar worlds keep their bytes and
+/// state hashes (ADR-15433).
+pub const TAG_PLANAR: [u8; 4] = *b"PLNR";
+/// Section tag for articulations in the world. Optional: written after [`TAG_PLANAR`] only when
+/// the world ever held an articulation, so other worlds keep their bytes and state hashes
+/// (ADR-16988).
+pub const TAG_ARTICULATIONS: [u8; 4] = *b"ARTC";
 /// Optional section tags, in canonical wire order after [`SECTION_TAGS`]. Each appears at most once.
-pub const OPTIONAL_SECTION_TAGS: [[u8; 4]; 10] = [
+pub const OPTIONAL_SECTION_TAGS: [[u8; 4]; 12] = [
     TAG_DISPLACEMENT,
     TAG_CCD,
     TAG_JOINTS,
@@ -171,6 +189,8 @@ pub const OPTIONAL_SECTION_TAGS: [[u8; 4]; 10] = [
     TAG_QUERY_GEOMETRY,
     TAG_SLEEP_MASS,
     TAG_DOMINANCE,
+    TAG_PLANAR,
+    TAG_ARTICULATIONS,
 ];
 
 /// The required section tags of [`WORLD_SNAPSHOT_VERSION`], in canonical wire order. The optional
@@ -390,6 +410,8 @@ fn save_world_def(def: &WorldDef, w: &mut DetWriter) {
         // Saved in the optional event section only when it differs from the default.
         hit_event_threshold: _,
         force_overflow,
+        // Saved in the optional `PLNR` section only when `Some`.
+        planar: _,
     } = *def;
     gravity.save(w);
     w.f32(restitution_threshold);
@@ -459,6 +481,7 @@ fn load_world_def(r: &mut DetReader<'_>) -> Result<WorldDef, DetStateError> {
         mode: Mode::Strict,
         hit_event_threshold: DEFAULT_HIT_EVENT_THRESHOLD,
         force_overflow,
+        planar: None,
     })
 }
 
@@ -480,6 +503,8 @@ fn hash_world_def(def: &WorldDef, mix: &mut Mix) {
         // Folded with the optional event state only when it differs from the default.
         hit_event_threshold: _,
         force_overflow,
+        // Folded with the optional planar state only when `Some`.
+        planar: _,
     } = *def;
     gravity.hash_into(mix);
     mix.f32(restitution_threshold);
@@ -546,12 +571,14 @@ fn shape_is_safe(shape: &Shape) -> bool {
                 && scalar_ok(f.origin[1])
                 && scalar_ok(f.spacing)
                 && f.spacing > 0.0
-                && scalar_ok(f.height_scale)
+                && scalar_ok(f.height_scale.value())
+                && (!matches!(f.height_scale, crate::geom::height::Scale::Div(_))
+                    || f.height_scale.value() != 0.0)
                 && hf
                     .grid()
                     .raw_samples()
                     .iter()
-                    .all(|&s| s.is_nan() || scalar_ok(s * f.height_scale))
+                    .all(|&s| s.is_nan() || scalar_ok(f.height_scale.apply(s)))
         }
         Shape::Compound(c) => c.children().iter().all(|child| {
             !matches!(child.shape, Shape::Compound(_))
@@ -1448,6 +1475,17 @@ fn validate_world_structure(world: &World) -> Result<(), DetStateError> {
             )));
         };
         validate_contact_sim(&c.sim, cid, Some((shape_a, shape_b)))?;
+        // The step turns the transition flags into island links and clears them before it returns, and
+        // it takes "was touching" from the sim flag. A disagreement with `touching` would unlink a
+        // contact no island holds, or link one twice.
+        if c.sim.flags & (SIM_DISJOINT | SIM_STARTED_TOUCHING | SIM_STOPPED_TOUCHING) != 0
+            || c.sim.touching() != c.touching
+        {
+            return Err(DetStateError::bad_value(format_args!(
+                "contact {cid} sim flags {:#x} disagree with touching {}",
+                c.sim.flags, c.touching
+            )));
+        }
         if !body_a.is_dynamic() && !body_b.is_dynamic() {
             return Err(DetStateError::bad_value(format_args!(
                 "contact {cid} has no dynamic body"
@@ -1503,6 +1541,30 @@ fn validate_world_structure(world: &World) -> Result<(), DetStateError> {
                     "touching contact {cid} has invalid island link"
                 )));
             }
+            // Two contacts naming one slot would each pass the range check, and the island lists
+            // only one of them.
+            let island = &world.islands[c.island_id as usize];
+            if island.contacts[c.island_index as usize].contact_id != cid as i32 {
+                return Err(DetStateError::bad_value(format_args!(
+                    "touching contact {cid} island_index {} names another contact of island {}",
+                    c.island_index, c.island_id
+                )));
+            }
+            if [body_a, body_b]
+                .iter()
+                .any(|b| b.body_type != BodyType::Static && b.island_id != c.island_id)
+            {
+                return Err(DetStateError::bad_value(format_args!(
+                    "touching contact {cid} island_id {} is not its bodies' island",
+                    c.island_id
+                )));
+            }
+            if c.set_index != island.set_index {
+                return Err(DetStateError::bad_value(format_args!(
+                    "touching contact {cid} set_index {} differs from its island's set {}",
+                    c.set_index, island.set_index
+                )));
+            }
         } else {
             if c.sim.manifold_count != 0 {
                 return Err(DetStateError::bad_value(format_args!(
@@ -1512,6 +1574,15 @@ fn validate_world_structure(world: &World) -> Result<(), DetStateError> {
             if c.island_id != NULL || c.island_index != NULL {
                 return Err(DetStateError::bad_value(format_args!(
                     "non-touching contact {cid} still linked to island"
+                )));
+            }
+            // Updated every step while either body is awake, parked in the disabled set otherwise.
+            let either_awake = body_a.set_index == AWAKE_SET || body_b.set_index == AWAKE_SET;
+            let expected = if either_awake { AWAKE_SET } else { DISABLED_SET };
+            if c.set_index != expected {
+                return Err(DetStateError::bad_value(format_args!(
+                    "non-touching contact {cid} set_index {} should be {expected}",
+                    c.set_index
                 )));
             }
         }
@@ -1716,8 +1787,9 @@ fn validate_world_structure(world: &World) -> Result<(), DetStateError> {
         return Err(DetStateError::bad_value("overflow color body_set is non-empty"));
     }
 
+    links::validate_joint_bodies(world)?;
     world.validate().map_err(DetStateError::bad_value)?;
-    Ok(())
+    links::validate_links(world)
 }
 
 type DisplacementLists = (Vec<(i32, HeightDeltaEdit)>, Vec<(BodyId, DirtyCell)>);
@@ -1833,6 +1905,7 @@ impl StateHash for World {
             events,
             contact_recycle_distance,
             pending_asleep,
+            articulations,
             // Derived: rebuilt or reset on restore and never hashed (ADR-14304).
             no_collide_pairs: _,
             schedule_scratch: _,
@@ -1843,6 +1916,8 @@ impl StateHash for World {
             collide_ids: _,
             collide_flagged: _,
             last_stats: _,
+            last_used_wide_solver: _,
+            last_wide_constraints: _,
             last_ccd_stats: _,
             fast_bodies: _,
             broad: _,
@@ -1852,6 +1927,8 @@ impl StateHash for World {
             reverse_ccd_order: _,
             // Local execution settings and solver scratch: never state (ADR-14730).
             exec: _,
+            stage_clock: _,
+            stage_times: _,
             solver_scratch: _,
             step_scratch: _,
             // Local output across a host frame's steps.
@@ -1871,10 +1948,12 @@ impl StateHash for World {
             c.hash_into(mix);
         }
         contact_ids.hash_into(mix);
-        mix.u64(pairs.len() as u64);
-        for &key in pairs {
-            hash_pair_key(key, mix);
-        }
+        pairs.with_sorted_keys(|sorted_pairs| {
+            mix.u64(sorted_pairs.len() as u64);
+            for &key in sorted_pairs {
+                hash_pair_key(key, mix);
+            }
+        });
         mix.u64(islands.len() as u64);
         for i in islands {
             i.hash_into(mix);
@@ -1993,7 +2072,31 @@ impl StateHash for World {
                 }
             }
         }
+        // Planar configuration is folded only when enabled, so non-planar worlds keep their hashes.
+        if let Some(planar) = def.planar {
+            mix.u64(0x504C_4E52_5354_4154);
+            mix.f32(planar.slab);
+        }
+        // Articulations are folded only when the world ever held one, as their saved bytes.
+        if !articulations.is_empty() {
+            mix.u64(0x4152_5443_5354_4154);
+            let mut w = DetWriter::new();
+            articulations.save(&mut w);
+            mix.bytes(w.as_bytes());
+        }
     }
+}
+
+/// Read the [`TAG_PLANAR`] section (`slab` thickness in metres).
+fn load_planar(r: &mut DetReader<'_>) -> Result<PlanarDef, DetStateError> {
+    let slab = r.f32()?;
+    let planar = PlanarDef::new(slab);
+    if !scalar_ok(slab) || !planar.is_valid() {
+        return Err(DetStateError::bad_value(
+            "planar slab must be finite and positive",
+        ));
+    }
+    Ok(planar)
 }
 
 /// Whether any live body has a non-zero dominance group.
@@ -2275,6 +2378,7 @@ impl DetState for World {
             events,
             contact_recycle_distance,
             pending_asleep,
+            articulations,
             // Derived: rebuilt or reset on restore and never saved (ADR-14304).
             no_collide_pairs: _,
             schedule_scratch: _,
@@ -2285,6 +2389,8 @@ impl DetState for World {
             collide_ids: _,
             collide_flagged: _,
             last_stats: _,
+            last_used_wide_solver: _,
+            last_wide_constraints: _,
             last_ccd_stats: _,
             fast_bodies: _,
             broad: _,
@@ -2294,6 +2400,8 @@ impl DetState for World {
             reverse_ccd_order: _,
             // Local execution settings and solver scratch: never state (ADR-14730).
             exec: _,
+            stage_clock: _,
+            stage_times: _,
             solver_scratch: _,
             step_scratch: _,
             // Local output across a host frame's steps.
@@ -2313,6 +2421,8 @@ impl DetState for World {
         let has_query = has_query_state(bodies);
         let has_sleep_mass = has_sleep_mass_state(bodies, pending_asleep, events);
         let has_dominance = has_dominance_state(bodies);
+        let has_planar = def.planar.is_some();
+        let has_articulations = !articulations.is_empty();
         w.u32(
             (SECTION_TAGS.len()
                 + usize::from(has_displacement)
@@ -2324,7 +2434,9 @@ impl DetState for World {
                 + usize::from(has_complete)
                 + usize::from(has_query)
                 + usize::from(has_sleep_mass)
-                + usize::from(has_dominance)) as u32,
+                + usize::from(has_dominance)
+                + usize::from(has_planar)
+                + usize::from(has_articulations)) as u32,
         );
         write_section(w, TAG_WORLD_DEF, |w| save_world_def(def, w));
         write_section(w, TAG_STEP, |w| {
@@ -2337,12 +2449,14 @@ impl DetState for World {
             contact_ids.save(w);
         });
         write_section(w, TAG_PAIRS, |w| {
-            w.length(pairs.len());
-            for &(body_a, child_a, body_b, child_b) in pairs {
-                for v in [body_a, child_a, body_b, child_b] {
-                    w.i32(v);
+            pairs.with_sorted_keys(|sorted_pairs| {
+                w.length(sorted_pairs.len());
+                for &(body_a, child_a, body_b, child_b) in sorted_pairs {
+                    for v in [body_a, child_a, body_b, child_b] {
+                        w.i32(v);
+                    }
                 }
-            }
+            });
         });
         write_section(w, TAG_ISLANDS, |w| {
             w.seq(islands, |w, i| i.save(w));
@@ -2454,6 +2568,14 @@ impl DetState for World {
                 }
             });
         }
+        if let Some(planar) = def.planar {
+            write_section(w, TAG_PLANAR, |w| {
+                w.f32(planar.slab);
+            });
+        }
+        if has_articulations {
+            write_section(w, TAG_ARTICULATIONS, |w| articulations.save(w));
+        }
     }
 
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
@@ -2478,7 +2600,7 @@ impl DetState for World {
         })?;
         let pairs = read_section(r, TAG_PAIRS, |r| {
             let count = r.length()?;
-            let mut set = BTreeSet::new();
+            let mut set = crate::world::PairKeySet::with_capacity(count);
             let mut prev: Option<PairKey> = None;
             for _ in 0..count {
                 let key: PairKey = (r.i32()?, r.i32()?, r.i32()?, r.i32()?);
@@ -2657,6 +2779,22 @@ impl DetState for World {
                 return Err(DetStateError::bad_value("dominance section holds only defaults"));
             }
         }
+        if optional.contains(&TAG_PLANAR) {
+            let planar = read_section(r, TAG_PLANAR, load_planar)?;
+            if def.gravity.z != 0.0 {
+                return Err(DetStateError::bad_value(
+                    "planar world snapshot has non-zero gravity.z",
+                ));
+            }
+            def.planar = Some(planar);
+        }
+        let articulations = if optional.contains(&TAG_ARTICULATIONS) {
+            read_section(r, TAG_ARTICULATIONS, |r| {
+                crate::articulation::ArticulationStore::load(r, &bodies, &joints)
+            })?
+        } else {
+            crate::articulation::ArticulationStore::default()
+        };
 
         // Recompute derived fast-body count in index order; broadphase and solve stats start fresh.
         let fast_bodies = bodies.iter().filter(|b| b.alive && b.is_fast).count();
@@ -2677,6 +2815,8 @@ impl DetState for World {
             pending_displacement_edits,
             last_dirty_cells,
             last_stats: SolveStats::default(),
+            last_used_wide_solver: false,
+            last_wide_constraints: 0,
             last_ccd_stats: ContinuousStats::default(),
             fast_bodies,
             ccd_sensor_hits,
@@ -2691,12 +2831,15 @@ impl DetState for World {
             reverse_ccd_order: false,
             broad: crate::pairs::TreeBroadPhase::new(),
             exec: crate::world::ExecConfig::default(),
+            stage_clock: None,
+            stage_times: crate::world::StageTimes::default(),
             solver_scratch: crate::solver::wide::dispatch::SolverScratch::default(),
             step_scratch,
             body_ids,
             sensors,
             events,
             pending_asleep,
+            articulations,
             hit_candidates: Vec::new(),
             sensor_candidates: Vec::new(),
             sensor_prefix_max_x: Vec::new(),
@@ -2711,13 +2854,23 @@ impl DetState for World {
         validate_displacement(&world)?;
         world.validate_schedule()?;
         // Verify pair set matches live contacts exactly.
-        let mut expected_pairs = BTreeSet::new();
+        let mut expected_pairs = crate::world::PairKeySet::with_capacity(world.pairs.len());
+        let mut live_count = 0usize;
         for c in &world.contacts {
-            if c.alive && !expected_pairs.insert(pair_key(c.body_a(), c.child_a, c.body_b(), c.child_b)) {
-                return Err(DetStateError::bad_value("duplicate live contact pair"));
+            if c.alive {
+                let key = pair_key(c.body_a(), c.child_a, c.body_b(), c.child_b);
+                if !expected_pairs.insert(key) {
+                    return Err(DetStateError::bad_value("duplicate live contact pair"));
+                }
+                if !world.pairs.contains(&key) {
+                    return Err(DetStateError::bad_value(
+                        "saved pair set differs from live contacts",
+                    ));
+                }
+                live_count += 1;
             }
         }
-        if world.pairs != expected_pairs {
+        if world.pairs.len() != live_count {
             return Err(DetStateError::bad_value(
                 "saved pair set differs from live contacts",
             ));
@@ -2760,6 +2913,7 @@ impl World {
         loaded.pre_solve = self.pre_solve.take();
         loaded.reverse_ccd_order = self.reverse_ccd_order;
         loaded.exec = self.exec;
+        loaded.stage_clock = self.stage_clock;
         // The frame list is local output: keep the setting and the allocation, drop the events of
         // the replaced timeline.
         loaded.frame = std::mem::take(&mut self.frame);
@@ -4030,6 +4184,9 @@ impl RecordedWorld {
 }
 
 #[cfg(test)]
+mod link_tests;
+
+#[cfg(test)]
 mod recording_tests {
     use super::*;
     use crate::ShapeDef;
@@ -4188,5 +4345,283 @@ mod mesh_cache_tests {
         cache.query_pose = Some(Transform::new(Vec3::X, Quaternion::IDENTITY));
         assert_ne!(empty, at_origin);
         assert_ne!(at_origin, cache.state_hash());
+    }
+}
+
+#[cfg(test)]
+mod contact_flag_tests {
+    use super::*;
+    use crate::ShapeDef;
+
+    /// Two unit spheres `gap` meters apart, stepped once so that their contact exists.
+    fn sphere_pair(gap: f32) -> World {
+        let mut world = World::new(WorldDef {
+            enable_sleep: false,
+            gravity: Vec3::ZERO,
+            ..WorldDef::default()
+        });
+        for x in [0.0, 1.0 + gap] {
+            world
+                .create_body(&BodyDef::new(
+                    BodyType::Dynamic,
+                    Vec3::new(x, 0.0, 0.0),
+                    ShapeDef::new(Shape::sphere(Vec3::ZERO, 0.5)),
+                ))
+                .expect("valid test fixture");
+        }
+        world.step(1.0 / 60.0);
+        world
+    }
+
+    /// Flips `flags` on the pair's contact, saves, and reports whether the restore accepted the
+    /// snapshot.
+    fn restores_with_flipped(world: &World, flags: u32) -> bool {
+        let bytes = world.save_snapshot().expect("valid test fixture");
+        let mut edited = World::new(WorldDef::default());
+        edited
+            .restore_snapshot(&bytes)
+            .expect("unedited snapshot restores");
+        let contact = edited
+            .contacts
+            .iter_mut()
+            .find(|c| c.alive)
+            .expect("the spheres share a contact");
+        contact.sim.flags ^= flags;
+        let bytes = edited.save_snapshot().expect("valid test fixture");
+        World::new(WorldDef::default()).restore_snapshot(&bytes).is_ok()
+    }
+
+    #[test]
+    fn contact_flags_must_agree_with_the_touching_state() {
+        let apart = sphere_pair(0.05);
+        let overlapping = sphere_pair(-0.1);
+        for (world, touching) in [(&apart, false), (&overlapping, true)] {
+            let contact = world.contacts.iter().find(|c| c.alive);
+            assert_eq!(contact.map(|c| c.touching), Some(touching));
+            assert!(restores_with_flipped(world, 0));
+            for flag in [
+                SIM_TOUCHING,
+                SIM_DISJOINT,
+                SIM_STARTED_TOUCHING,
+                SIM_STOPPED_TOUCHING,
+            ] {
+                assert!(!restores_with_flipped(world, flag), "accepted flag {flag:#x}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod contact_link_tests {
+    use super::*;
+    use crate::ShapeDef;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// Dynamic spheres of radius 0.5 at `centers`, without gravity or sleep, stepped once.
+    fn spheres(centers: &[Vec3]) -> World {
+        let mut world = World::new(WorldDef {
+            gravity: Vec3::ZERO,
+            enable_sleep: false,
+            ..WorldDef::default()
+        });
+        for &center in centers {
+            let ball = ShapeDef::new(Shape::sphere(Vec3::ZERO, 0.5));
+            world
+                .create_body(&BodyDef::new(BodyType::Dynamic, center, ball))
+                .expect("valid test fixture");
+        }
+        world.step(DT);
+        world
+    }
+
+    /// One pair whose boxes overlap while the spheres are apart: a live, non-touching contact.
+    fn apart_pair() -> World {
+        let world = spheres(&[Vec3::ZERO, Vec3::new(0.8, 0.8, 0.0)]);
+        assert!(world.contacts[0].alive && !world.contacts[0].touching);
+        world
+    }
+
+    /// Two touching pairs far from each other, one contact and one island each.
+    fn two_touching_pairs() -> World {
+        let world = spheres(&[
+            Vec3::ZERO,
+            Vec3::new(0.95, 0.0, 0.0),
+            Vec3::new(20.0, 0.0, 0.0),
+            Vec3::new(20.95, 0.0, 0.0),
+        ]);
+        assert_eq!(world.contacts.len(), 2);
+        assert!(world.contacts.iter().all(|c| c.alive && c.touching));
+        assert_ne!(world.contacts[0].island_id, world.contacts[1].island_id);
+        world
+    }
+
+    /// Saves `world` and loads the bytes. An accepted world is stepped, so a link the loader misses
+    /// also shows what it does to the step.
+    fn load_and_step(world: &World) -> Result<(), String> {
+        let bytes = state::to_bytes(world).expect("valid test fixture");
+        let mut loaded: World =
+            state::from_bytes(&bytes, DetReadLimits::DEFAULT).map_err(|e| e.to_string())?;
+        loaded.step(DT);
+        Ok(())
+    }
+
+    #[track_caller]
+    fn assert_refused(world: &World, field: &str) {
+        let error = load_and_step(world).expect_err("an inconsistent contact link must be refused");
+        assert!(error.contains(field), "`{error}` does not name `{field}`");
+    }
+
+    #[test]
+    fn unmodified_fixtures_load_and_step() {
+        load_and_step(&apart_pair()).expect("non-touching pair loads");
+        load_and_step(&two_touching_pairs()).expect("touching pairs load");
+    }
+
+    /// The narrow phase compares against its own touching flag, so a contact it calls touching while
+    /// the world does not reports "stopped touching" and is unlinked from an island it never joined.
+    #[test]
+    fn touching_flag_on_an_unlinked_contact_is_refused() {
+        let mut world = apart_pair();
+        let sim = &mut world.contacts[0].sim;
+        sim.flags |= SIM_TOUCHING;
+        // Without a cached pose the next step runs the narrow phase instead of recycling.
+        sim.flags &= !RELATIVE_TRANSFORM_VALID;
+        assert_refused(&world, "sim flags");
+    }
+
+    /// The opposite mismatch makes the step link an already linked contact a second time.
+    #[test]
+    fn missing_touching_flag_on_a_linked_contact_is_refused() {
+        let mut world = two_touching_pairs();
+        world.contacts[0].sim.flags &= !(SIM_TOUCHING | RELATIVE_TRANSFORM_VALID);
+        assert_refused(&world, "sim flags");
+    }
+
+    #[test]
+    fn pending_transition_flags_are_refused() {
+        for flag in [SIM_DISJOINT, SIM_STARTED_TOUCHING, SIM_STOPPED_TOUCHING] {
+            for mut world in [apart_pair(), two_touching_pairs()] {
+                world.contacts[0].sim.flags |= flag;
+                assert_refused(&world, "sim flags");
+            }
+        }
+    }
+
+    /// Two contacts claim one island slot: the island lists only the first of them.
+    #[test]
+    fn island_slot_naming_another_contact_is_refused() {
+        let mut world = two_touching_pairs();
+        let (island_id, island_index) = (world.contacts[0].island_id, world.contacts[0].island_index);
+        let own = world.contacts[1].island_id;
+        world.islands[own as usize].contacts.clear();
+        world.contacts[1].island_id = island_id;
+        world.contacts[1].island_index = island_index;
+        assert_refused(&world, "island_index");
+    }
+
+    /// Each contact is linked, in both directions, to the island of the other pair's bodies.
+    #[test]
+    fn contact_in_an_island_without_its_bodies_is_refused() {
+        let mut world = two_touching_pairs();
+        let (a, b) = (world.contacts[0].island_id, world.contacts[1].island_id);
+        world.contacts[0].island_id = b;
+        world.contacts[1].island_id = a;
+        let from_a = std::mem::take(&mut world.islands[a as usize].contacts);
+        let from_b = std::mem::replace(&mut world.islands[b as usize].contacts, from_a);
+        world.islands[a as usize].contacts = from_b;
+        assert_refused(&world, "island_id");
+    }
+
+    /// A touching contact listed in the disabled set would never be updated or solved, yet its island
+    /// still releases it from the constraint graph when it falls asleep.
+    #[test]
+    fn touching_contact_outside_its_islands_set_is_refused() {
+        let mut world = two_touching_pairs();
+        world.remove_contact_from_graph(0);
+        world.push_contact_to_set(DISABLED_SET, 0);
+        assert_refused(&world, "set_index");
+    }
+
+    /// Two boxes asleep side by side on the ground. The gap between them is wider than the contact
+    /// margin and narrower than the broadphase one, so their non-touching contact is parked in the
+    /// disabled set.
+    fn sleeping_with_a_parked_contact() -> World {
+        let mut world = World::new(WorldDef::default());
+        let ground = ShapeDef::new(Shape::half_space(Vec3::Y, 0.0));
+        world
+            .create_body(&BodyDef::new(BodyType::Static, Vec3::ZERO, ground))
+            .expect("valid test fixture");
+        for x in [0.0, 1.03] {
+            let cube = ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5));
+            world
+                .create_body(&BodyDef::new(BodyType::Dynamic, Vec3::new(x, 0.5, 0.0), cube))
+                .expect("valid test fixture");
+        }
+        for _ in 0..240 {
+            world.step(DT);
+        }
+        world
+    }
+
+    #[test]
+    fn sleeping_world_with_a_parked_contact_loads_and_misplaced_ones_are_refused() {
+        let world = sleeping_with_a_parked_contact();
+        let parked = world
+            .contacts
+            .iter()
+            .position(|c| c.alive && !c.touching)
+            .expect("the boxes keep a non-touching contact") as i32;
+        assert_eq!(world.contacts[parked as usize].set_index, DISABLED_SET);
+        load_and_step(&world).expect("a sleeping world loads");
+
+        let sleeping = world.bodies[1].set_index;
+        assert!(sleeping >= FIRST_SLEEPING_SET);
+        for set in [sleeping, AWAKE_SET] {
+            let mut moved: World = {
+                let bytes = state::to_bytes(&world).expect("valid test fixture");
+                state::from_bytes(&bytes, DetReadLimits::DEFAULT).expect("valid test fixture")
+            };
+            let local = moved.contacts[parked as usize].local_index;
+            moved.remove_contact_from_set(DISABLED_SET, local);
+            moved.push_contact_to_set(set, parked);
+            assert_refused(&moved, "set_index");
+        }
+    }
+
+    #[test]
+    fn rejected_parked_contact_preserves_the_world_when_one_body_is_awake() {
+        let sleeping = sleeping_with_a_parked_contact();
+        let &[id] = sleeping.sets[DISABLED_SET as usize].contacts.as_slice() else {
+            panic!("the gap between the boxes leaves one parked contact");
+        };
+        let contact = &sleeping.contacts[id as usize];
+        let a = BodyId::from_raw(contact.body_a());
+        let b = BodyId::from_raw(contact.body_b());
+        for (awake, asleep) in [(a, b), (b, a)] {
+            let mut control = sleeping.clone();
+            control.wake_body(awake);
+            assert!(control.is_awake(awake));
+            assert!(!control.is_awake(asleep));
+            let contact = &control.contacts[id as usize];
+            assert_eq!(contact.set_index, AWAKE_SET);
+
+            let valid = control.save_snapshot().expect("mixed sleep state");
+            let mut running = World::new(WorldDef::default());
+            running.restore_snapshot(&valid).expect("valid contact");
+
+            // Move both ends of the set link before framing so the checksum and local index agree.
+            let mut misplaced = control.clone();
+            misplaced.remove_contact_from_set(AWAKE_SET, contact.local_index);
+            misplaced.push_contact_to_set(DISABLED_SET, id);
+            let frame = misplaced.save_snapshot().expect("frame the misplaced contact");
+            let error = running.restore_snapshot(&frame).expect_err("parked contact");
+            assert_eq!(error.code(), "bad_value");
+            assert!(error.to_string().contains("set_index"), "{error}");
+            assert_eq!(running.save_snapshot().expect("unchanged world"), valid);
+            running.step(DT);
+            control.step(DT);
+            assert_eq!(running.state_hash(), control.state_hash());
+        }
     }
 }

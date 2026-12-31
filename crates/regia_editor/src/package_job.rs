@@ -39,7 +39,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -218,11 +218,7 @@ impl PackageRequest {
 /// The platform tag of the machine the editor runs on (the dialog's default target).
 #[must_use]
 pub fn host_target() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "windows"
-    } else {
-        "linux"
-    }
+    if cfg!(windows) { "windows" } else { "linux" }
 }
 
 /// The `[profiles.<name>]` names of `Regia.toml` text besides `dev` and `shipping`, in order.
@@ -600,11 +596,7 @@ const LOCKLESS_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 
 fn process_alive(pid: u32) -> Option<bool> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        // `/proc/self` missing means no procfs to ask.
-        if !Path::new("/proc/self").exists() {
-            return None;
-        }
-        Some(Path::new(&format!("/proc/{pid}")).exists())
+        regia_platform::procfs::process_listed(pid).ok()
     }
     #[cfg(windows)]
     {
@@ -614,7 +606,7 @@ fn process_alive(pid: u32) -> Option<bool> {
     {
         // No procfs (macOS): `kill -0` answers whether the process exists; any answer but "no
         // such process" counts as unknown.
-        let probe = Command::new("kill")
+        let probe = regia_core::program::command("kill")
             .arg("-0")
             .arg(pid.to_string())
             .stdin(Stdio::null())
@@ -1178,7 +1170,7 @@ fn start(
         token: token.clone(),
         shared: Arc::clone(&shared),
     };
-    let mut command = Command::new(&program);
+    let mut command = regia_core::program::command_at(&program);
     command
         .args(&args)
         .current_dir(root)
@@ -1549,7 +1541,7 @@ fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
         let group = format!("-{}", child.id());
-        let _ = Command::new("kill")
+        let _ = regia_core::program::command("kill")
             .args(["-KILL", "--", &group])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1558,7 +1550,7 @@ fn kill_tree(child: &mut Child) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = std::process::Command::new(regia_core::program::system_program("taskkill.exe"))
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1728,10 +1720,12 @@ pub fn show(ctx: &egui::Context, world: &mut World) {
                         });
                     ui.end_row();
                     ui.label(tr!("ed-package-job-output-folder", "Output folder"));
-                    ui.add(egui::TextEdit::singleline(&mut dialog.out_text).hint_text(tr!(
-                        "ed-package-job-dist-target-default",
-                        "dist/<target> (default)"
-                    )));
+                    ui.add(
+                        crate::controls::floor_singleline(ui, &mut dialog.out_text).hint_text(tr!(
+                            "ed-package-job-dist-target-default",
+                            "dist/<target> (default)"
+                        )),
+                    );
                     ui.end_row();
                     ui.label(tr!("ed-package-job-dry-run", "Dry run"));
                     ui.checkbox(
@@ -2059,13 +2053,41 @@ mod tests {
 
     thread_local! {
         /// Makes `Worker::spawn` fail as if the OS refused a thread.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static FAIL_WORKER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// How many owner lock files a "concurrent sweep" unlinks right after they are opened and
         /// before they are locked.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static UNLINK_BEFORE_LOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// A tag a "new run" prepares in the output folder of the released lock, between its
         /// release's two steps; the run's guard lands in `RACED_RUN`.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static PREPARE_ON_RELEASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static RACED_RUN: std::cell::RefCell<Option<OutputGuard>> = const { std::cell::RefCell::new(None) };
     }
 

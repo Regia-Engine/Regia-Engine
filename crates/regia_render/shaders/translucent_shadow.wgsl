@@ -74,6 +74,7 @@ struct CasterMaterial {
     hair_c: vec4<f32>,
     hair_d: vec4<f32>,
     hair_e: vec4<f32>,
+    uv_tile: vec4<f32>,
 #ifdef TEXTURE_TABLE
     // Texture table indices (`regia_render::texture_table`, ADR-863); slot 0 (base colour) is
     // the low half of the first word.
@@ -114,6 +115,7 @@ fn table_sample(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 #else
 @group(2) @binding(1) var albedo_tex: texture_2d<f32>;
 @group(2) @binding(2) var tex_samp: sampler;
+@group(2) @binding(6) var card_strand_tex: texture_2d<f32>;
 #endif
 
 #ifdef GLASS
@@ -201,10 +203,18 @@ fn layer_transmittance(in: VertexOutput) -> vec4<f32> {
         // A hair card casts through its alpha test: the root-to-tip alpha ramp, then the
         // material's cutoff (the forward pass's hashed test is the same threshold on average).
         // A sorted (blended) card keeps its soft coverage.
+        var root = in.uv.y;
+        if (material.wear_tint.w == -15545.0 && (u32(material.wear.x + 0.5) & 1u) != 0u) {
+#ifdef TEXTURE_TABLE
+            root = table_sample(4u, in.uv).r;
+#else
+            root = textureSample(card_strand_tex, tex_samp, in.uv).r;
+#endif
+        }
         let span = material.hair_d.y - material.hair_d.x;
         var ramp_t = 0.0;
         if (abs(span) > 1e-6) {
-            ramp_t = clamp((in.uv.y - material.hair_d.x) / span, 0.0, 1.0);
+            ramp_t = clamp((root - material.hair_d.x) / span, 0.0, 1.0);
         }
         alpha = alpha * mix(material.hair_d.z, material.hair_c.w, ramp_t);
         if (material.alpha.x < 1.5) {
@@ -242,3 +252,52 @@ fn fs_color(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(tr.rgb, 1.0);
 }
+
+#ifdef CAUSTIC_SURFACE
+// Thick glass seen from the sun for the caustic pass (`frame/glass_caustics.rs`,
+// `glass_caustics.wgsl`): the front and the back faces each write their world normal and index of
+// refraction, with their depth in the attachment. Skinned meshes are not caustic casters.
+struct CausticOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) world: vec3<f32>,
+    @location(3) normal: vec3<f32>,
+}
+
+@vertex
+fn vs_caustic(in: VertexInput) -> CausticOutput {
+    let world = object.model * vec4<f32>(in.position, 1.0);
+    // The cofactor matrix carries normals through a non-uniform scale (its sign under a mirror
+    // does not matter: the caustic pass orients the normal along the ray).
+    let x = object.model[0].xyz;
+    let y = object.model[1].xyz;
+    let z = object.model[2].xyz;
+    let normal = cross(y, z) * in.normal.x + cross(z, x) * in.normal.y + cross(x, y) * in.normal.z;
+    return CausticOutput(shadow_vp.light_view_proj * world, in.uv, in.color, world.xyz, normal);
+}
+
+// rgb = world normal (unnormalized), a = index of refraction (0, the clear, = no glass here).
+@fragment
+fn fs_caustic_surface(in: CausticOutput) -> @location(0) vec4<f32> {
+    let tr = layer_transmittance(VertexOutput(in.clip_position, in.uv, in.color, in.world));
+    if (tr.a > 0.5) {
+        discard;
+    }
+    // The dielectric F0 back to its index of refraction: F0 = ((n − 1) / (n + 1))².
+    let root = sqrt(clamp(select(0.04, material.pom.w, material.pom.w > 0.0), 0.0001, 0.5));
+    let ior = (1.0 + root) / (1.0 - root);
+    return vec4<f32>(in.normal / max(length(in.normal), 1e-12), ior);
+}
+
+// `fs_color` for glass whose light the caustic pass carries: the same product, and alpha 0 marks
+// the texel so the receiver takes its light from the caustic layer instead of the straight tint.
+@fragment
+fn fs_color_caustic(in: VertexOutput) -> @location(0) vec4<f32> {
+    let tr = layer_transmittance(in);
+    if (tr.a > 0.5) {
+        discard;
+    }
+    return vec4<f32>(tr.rgb, 0.0);
+}
+#endif

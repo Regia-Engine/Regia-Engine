@@ -49,5 +49,11 @@
             origin: "handwritten for ADR-14432 (format batch 3)",
             exercises: "v7: shared_param_sets, layers stack, SharedParam node, NamedRerouteDecl and NamedRerouteUse",
         ),
+        (
+            version: 8,
+            file: "v8.matgraph.ron",
+            origin: "handwritten for ADR-16099",
+            exercises: "v8: the Particle domain; top-level Input nodes read the particle inputs (age, color, uv), a parameter, base_color and alpha only",
+        ),
     ],
 )

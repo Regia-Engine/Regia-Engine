@@ -3,6 +3,7 @@
 //!
 //! - [`EngineSource`]: where a project's engine crates come from (a path, a git tag, a registry).
 //! - [`pin`]: reading and rewriting a project's engine dependencies and its `Regia.toml` line.
+//! - [`pin_move`](mod@pin_move): where an upgrade without `--engine` moves a git pin.
 //! - [`release`]: the packaged engine release (`regia-engine.release.ron`) and its verification.
 //!
 //! The version policy itself is `regia_core::engine_version` (pure, every target).
@@ -12,27 +13,37 @@ use std::path::{Path, PathBuf};
 
 use regia_core::engine_version::EngineVersion;
 
+mod checkout;
 pub mod lock;
 pub mod pin;
+pub mod pin_move;
 pub mod release;
 pub mod root_config;
+pub mod snapshot;
 
-pub use lock::{lock_drift, seed_lockfile};
+pub use checkout::{engine_checkout, find_engine_checkout};
+pub use lock::{lock_drift, seed_lockfile, without_engine_packages};
 
 pub use pin::{
     DepSite, DepSource, ENGINE_PATCH_COMMENT, ENGINE_PATCHES, EnginePin, PatchAddition, PinEdit,
-    engine_patch_addition, read_pin, read_requirement, rewrite_pin, stamp_engine_line,
+    engine_patch_addition, names_git_engine, read_pin, read_requirement, rewrite_pin, stamp_engine_line,
 };
+pub use pin_move::{ENGINE_REPOSITORY, PinMove, pin_move};
 pub use release::{
     CHECKSUMS_FILE, EngineRelease, PackagedRelease, RELEASE_FORMAT_VERSION, RELEASE_MANIFEST, ReleaseFile,
     ReleaseReport, checksum_files, checksums_text, package_release, read_release, verify_checksums,
     verify_release,
 };
+pub use snapshot::SnapshotTag;
 
 /// `release-chunks` format version (ADR-8404). Re-exported so `xtask` can hash the schema.
 pub use regia_release_chunks::FORMAT_VERSION as RELEASE_CHUNKS_FORMAT_VERSION;
+/// `release-evidence` format version (ADR-16774). Re-exported for `xtask`.
+pub use regia_release_chunks::RELEASE_EVIDENCE_FORMAT;
 /// `release-signature` format version (the `.sig` sidecar, ADR-8846). Re-exported for `xtask`.
 pub use regia_release_chunks::RELEASE_SIGNATURE_FORMAT;
+/// Serde field list of `release-evidence` version 1. `cargo xtask check-formats` hashes this.
+pub use regia_release_chunks::evidence_schema_fingerprint as release_evidence_schema_fingerprint;
 /// Serde field list of `release-chunks` version 1. `cargo xtask check-formats` hashes this.
 pub use regia_release_chunks::schema_fingerprint as release_chunks_schema_fingerprint;
 /// Serde field list of `release-signature` version 1. `cargo xtask check-formats` hashes this.
@@ -272,7 +283,7 @@ pub fn engine_dir_version(dir: &Path) -> Option<EngineVersion> {
     if let Ok(release) = read_release(dir) {
         return EngineVersion::parse(&release.version).ok();
     }
-    let text = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    let text = regia_core::regular_file::read_to_string(dir.join("Cargo.toml")).ok()?;
     let table: toml::Table = toml::from_str(&text).ok()?;
     let version = table.get("workspace")?.get("package")?.get("version")?.as_str()?;
     EngineVersion::parse(version).ok()

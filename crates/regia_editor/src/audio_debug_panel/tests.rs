@@ -332,3 +332,144 @@ fn clear_while_capture_is_off_discards_history_and_restarts_once() {
     assert_eq!(panel.events()[0].kind, EventKind::Start);
     assert_eq!(panel.events()[0].t, 0.0);
 }
+
+fn short_clip(samples_len: usize) -> SoundAsset {
+    let samples: Vec<f32> = (0..samples_len)
+        .map(|i| (i as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.4)
+        .collect();
+    SoundAsset::from_clip(&SoundClip::new(samples, RATE).expect("short clip"))
+}
+
+/// KIF-2058: a short-lived voice that starts and completes within a single editor frame must still
+/// appear in the event log with both Start and Stop in order.
+#[test]
+fn kib_media_voice_lifecycle_short_lived_voice_between_frames_is_logged() {
+    let mut world = world_with_audio();
+    world.insert_resource(AudioDebugPanel {
+        capture: true,
+        ..AudioDebugPanel::default()
+    });
+    frame(&mut world, 1);
+    assert!(world.resource::<AudioDebugPanel>().events().is_empty());
+
+    // Start a 5 ms one-shot (240 samples) and render one 16.7 ms frame (800 samples) + tick so it
+    // both starts and finishes before the next editor pump.
+    let short_id = {
+        let mut audio = world.resource_mut::<Audio>();
+        let id = audio
+            .start_asset(
+                &short_clip(240),
+                PlaybackParams {
+                    bus: Some("Sfx".into()),
+                    ..PlaybackParams::default()
+                },
+            )
+            .expect("short one-shot starts");
+        audio.render_offline(TICK_FRAMES).expect("offline render");
+        audio.tick(DT);
+        assert!(
+            audio.voice_list().is_empty(),
+            "short voice finished before the next editor frame"
+        );
+        id
+    };
+    pump_at(&mut world, None, 2.0 * DT);
+
+    let panel = world.resource::<AudioDebugPanel>();
+    let got: Vec<(EventKind, u64)> = panel.events().iter().map(|e| (e.kind, e.voice)).collect();
+    assert_eq!(
+        got,
+        vec![(EventKind::Start, short_id.0), (EventKind::Stop, short_id.0)],
+        "short-lived voice between frames must be captured at source"
+    );
+}
+
+/// KIF-2058: multiple voice starts and stops within one editor frame preserve exact causal order.
+#[test]
+fn kib_media_voice_lifecycle_intra_frame_causal_order_is_preserved() {
+    let mut world = world_with_audio();
+    world.insert_resource(AudioDebugPanel {
+        capture: true,
+        ..AudioDebugPanel::default()
+    });
+    frame(&mut world, 1);
+
+    let (a, b, c) = {
+        let mut audio = world.resource_mut::<Audio>();
+        let a = audio.start_asset(&tone(440.0), looping("Sfx")).expect("a");
+        let b = audio.start_asset(&tone(550.0), looping("Sfx")).expect("b");
+        audio.stop_voice(b, std::time::Duration::ZERO);
+        let c = audio.start_asset(&tone(660.0), looping("Music")).expect("c");
+        audio.stop_voice(c, std::time::Duration::ZERO);
+        audio.tick(DT);
+        (a, b, c)
+    };
+    pump_at(&mut world, None, 2.0 * DT);
+
+    let panel = world.resource::<AudioDebugPanel>();
+    let got: Vec<(EventKind, u64)> = panel.events().iter().map(|e| (e.kind, e.voice)).collect();
+    assert_eq!(
+        got,
+        vec![
+            (EventKind::Start, a.0),
+            (EventKind::Start, b.0),
+            (EventKind::Stop, b.0),
+            (EventKind::Start, c.0),
+            (EventKind::Stop, c.0),
+        ],
+        "intra-frame starts and stops must preserve exact causal order"
+    );
+}
+
+/// KIF-2058: when more voice events happen between editor frames than the bounded source ring
+/// holds, the newest events are kept in exact order and `dropped_events` + `events_total` report
+/// the overflow accurately (including through `editor.audio_debug_get`).
+#[test]
+fn kib_media_voice_lifecycle_bounded_source_overflow_is_reported_exactly() {
+    let mut world = world_with_audio();
+    world.insert_resource(AudioDebugPanel {
+        capture: true,
+        ..AudioDebugPanel::default()
+    });
+    frame(&mut world, 1);
+
+    let mut ids = Vec::new();
+    {
+        let mut audio = world.resource_mut::<Audio>();
+        assert!(audio.voice_event_log_enabled());
+        audio.set_voice_event_log_capacity(6);
+        // 5 voices start and stop = 10 events into a 6-event bounded ring => 4 dropped, newest 6 kept.
+        for _ in 0..5 {
+            let id = audio.start_asset(&tone(440.0), looping("Sfx")).expect("starts");
+            audio.stop_voice(id, std::time::Duration::ZERO);
+            ids.push(id.0);
+        }
+        audio.tick(DT);
+    }
+    pump_at(&mut world, None, 2.0 * DT);
+
+    let panel = world.resource::<AudioDebugPanel>();
+    assert_eq!(panel.dropped_events(), 4, "exactly 4 oldest events dropped");
+    assert_eq!(panel.events().len(), 6, "bounded ring kept newest 6 events");
+    let got: Vec<(EventKind, u64)> = panel.events().iter().map(|e| (e.kind, e.voice)).collect();
+    assert_eq!(
+        got,
+        vec![
+            (EventKind::Start, ids[2]),
+            (EventKind::Stop, ids[2]),
+            (EventKind::Start, ids[3]),
+            (EventKind::Stop, ids[3]),
+            (EventKind::Start, ids[4]),
+            (EventKind::Stop, ids[4]),
+        ],
+        "newest events stay in exact causal order after bounded overflow"
+    );
+    let state = state_json(panel, 20, None);
+    assert_eq!(state["dropped_events"], 4);
+    assert_eq!(state["events_total"], 10);
+
+    // Turning capture off disables source-side recording cleanly.
+    world.resource_mut::<AudioDebugPanel>().capture = false;
+    frame(&mut world, 3);
+    assert!(!world.resource::<Audio>().voice_event_log_enabled());
+}

@@ -1668,3 +1668,65 @@ fn kill_occupant_and_rigid_point_velocity_inheritance() {
         reason: KillReason::External,
     }));
 }
+
+fn landed_carrier() -> (SeatCarrier, FlatFloorWorld, CarrierPose) {
+    let mut carrier = SeatCarrier::new(CarrierId(7), CarrierSeatConfig::default()).expect("valid");
+    let world = FlatFloorWorld::at(0.0);
+    let pose = CarrierPose::fixed(Transform::new(Vec3::new(0.0, 2.0, 0.0), Quaternion::IDENTITY));
+    let mut events = Vec::new();
+    let board_and_eject = [
+        board_cmd(1, 1, Vec3::new(0.0, 2.0, 0.0)),
+        SeatCommand::EjectOccupant {
+            occupant: OccupantId(1),
+            deliberate: false,
+        },
+    ];
+    step_one(&mut carrier, &world, pose, &board_and_eject, &mut events);
+    for _ in 0..1200 {
+        step_one(&mut carrier, &world, pose, &[], &mut events);
+    }
+    assert!(carrier.state().ejectees[0].is_landed());
+    let board = [board_cmd(2, 1, Vec3::new(0.0, 2.0, 0.0))];
+    step_one(&mut carrier, &world, pose, &board, &mut events);
+    assert_eq!(carrier.seat_of(OccupantId(2)), Some(0));
+    (carrier, world, pose)
+}
+
+const EJECT_TWO: SeatCommand = SeatCommand::EjectOccupant {
+    occupant: OccupantId(2),
+    deliberate: false,
+};
+
+#[test]
+fn an_ejectee_launched_after_landed_ones_are_cleared_keeps_its_launch_tick() {
+    let (mut carrier, world, pose) = landed_carrier();
+    let commands = [SeatCommand::ClearLandedEjectees, EJECT_TWO];
+    step_one(&mut carrier, &world, pose, &commands, &mut Vec::new());
+    let ejectees = &carrier.state().ejectees;
+    assert_eq!(ejectees.len(), 1);
+    assert_eq!(ejectees[0].occupant, OccupantId(2));
+    assert_eq!(ejectees[0].airborne_ticks, 0);
+}
+
+#[test]
+fn an_ejectee_that_evicts_an_older_one_keeps_its_launch_tick() {
+    let (carrier, world, pose) = landed_carrier();
+    let mut state = carrier.state().clone();
+    let old = state.ejectees[0];
+    state.ejectees.clear();
+    for i in 0..MAX_EJECTEES_PER_CARRIER {
+        state.ejectees.push(EjectedBody {
+            occupant: OccupantId(100 + i as u64),
+            ..old
+        });
+    }
+    let mut carrier = SeatCarrier::from_state(carrier.config().clone(), state).expect("valid state");
+    step_one(&mut carrier, &world, pose, &[EJECT_TWO], &mut Vec::new());
+    let ejectees = &carrier.state().ejectees;
+    assert_eq!(ejectees.len(), MAX_EJECTEES_PER_CARRIER);
+    let new = ejectees
+        .iter()
+        .find(|e| e.occupant == OccupantId(2))
+        .expect("launched");
+    assert_eq!(new.airborne_ticks, 0);
+}

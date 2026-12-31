@@ -205,16 +205,17 @@ fn outer(a: Vec3, b: Vec3) -> Mat3 {
 }
 
 /// Rotational part of `a` by the fixed-count Newton iteration `R <- (R + R^-T) / 2`, warm
-/// started from `a` itself; `fallback` when `a` is (near) singular.
+/// started from `a` itself; `fallback` when `a` is (near) singular or mirrored: the iteration keeps
+/// the sign of the determinant, so a mirrored `a` would converge to a reflection.
 fn polar_rotation(a: Mat3, fallback: Mat3) -> Mat3 {
     let det = a.determinant();
-    if !det.is_finite() || det.abs() <= 1e-12 {
+    if !det.is_finite() || det <= 1e-12 {
         return fallback;
     }
     let mut r = a;
     for _ in 0..POLAR_ITERATIONS {
         let d = r.determinant();
-        if !d.is_finite() || d.abs() <= 1e-12 {
+        if !d.is_finite() || d <= 1e-12 {
             return fallback;
         }
         r = (r + r.inverse().transpose()) * 0.5;
@@ -902,6 +903,43 @@ pub fn step_soft_set(fixed: Res<FixedTime>, set: Option<ResMut<SoftSet>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Newton iteration keeps the sign of the determinant, so a mirrored cluster would give
+    /// a reflection. The extracted rotation must stay a rotation: the last good one is kept.
+    #[test]
+    fn a_mirrored_cluster_does_not_extract_a_reflection() {
+        let rest = cluster();
+        let mut solver = SoftSolver::new(
+            &rest,
+            SoftModel::ShapeMatch {
+                clusters: vec![(0..rest.len()).collect()],
+                stiffness: 0.1,
+                beta: 0.0,
+            },
+            SoftParams {
+                config: ClothConfig {
+                    gravity: Vec3::ZERO,
+                    substeps: 1,
+                    ..ClothConfig::default()
+                },
+                ..SoftParams::default()
+            },
+        )
+        .expect("cluster");
+        for (i, p) in rest.iter().enumerate() {
+            solver
+                .cloth_mut()
+                .set_position(i, Vec3::new(-p.x, p.y, p.z))
+                .expect("set");
+        }
+        solver.step(1.0 / 60.0).expect("step");
+        let rotation = solver.cluster_rotation(0).expect("cluster 0");
+        assert!(
+            (rotation.determinant() - 1.0).abs() < 1.0e-3,
+            "determinant {}",
+            rotation.determinant()
+        );
+    }
 
     /// The nine-point cluster of `tests/suite/cloth_spec55.rs`'s shape-match test.
     fn cluster() -> Vec<Vec3> {

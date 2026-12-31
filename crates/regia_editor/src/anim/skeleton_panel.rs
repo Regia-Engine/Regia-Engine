@@ -2,9 +2,13 @@
 //! The Skeleton viewer: the joint hierarchy, the selected joint's bind transform, sockets
 //! (add on a joint, offset, rename, delete) and two-bone IK chain definitions (picked from
 //! the hierarchy, used by the graph editor's IK nodes). Edits land in the rig's
-//! `.animedit.ron` (undoable).
+//! `.animedit.ron` (undoable). The header names the bone naming convention the joint
+//! names follow.
+
+use std::sync::Arc;
 
 use regia_animation::authoring::IkChainDef;
+use regia_animation::bone_naming::{NamingChoice, NamingMap, map_skeleton};
 use regia_animation::skeleton::{LocalBind, Skeleton, SkeletonSocket};
 use regia_core::glam::EulerRot;
 use regia_core::math::Quat;
@@ -57,6 +61,24 @@ pub fn anim_skeleton_panel(ui: &mut egui::Ui, world: &mut World, device: Option<
     apply_pending(world, pending);
 }
 
+/// The skeleton's detected bone naming as one line. Scoring every convention reads every joint
+/// name, so the line is kept until another skeleton is shown; the kept `Arc` stops the address
+/// from being reused.
+fn naming_line(ui: &egui::Ui, skeleton: &Arc<Skeleton>) -> String {
+    type Kept = (Arc<Skeleton>, Arc<NamingMap>);
+    let id = egui::Id::new("anim-skeleton-naming");
+    let kept: Option<Kept> = ui.data(|d| d.get_temp(id));
+    let named = match kept {
+        Some((shown, named)) if Arc::ptr_eq(&shown, skeleton) => named,
+        _ => {
+            let named = Arc::new(map_skeleton(skeleton, NamingChoice::Auto));
+            ui.data_mut(|d| d.insert_temp::<Kept>(id, (Arc::clone(skeleton), Arc::clone(&named))));
+            named
+        }
+    };
+    super::retarget_panel::naming_summary(&named)
+}
+
 fn draw(
     ui: &mut egui::Ui,
     editor: &mut AnimEditor,
@@ -75,6 +97,7 @@ fn draw(
             len2 = skeleton.sockets.len(),
             len3 = editor.docs.edits.ik_chains.len()
         ));
+        ui.weak(naming_line(ui, &rig.skeleton));
     });
     egui::Panel::left("anim-skeleton-tree")
         .resizable(true)
@@ -312,7 +335,9 @@ fn props(ui: &mut egui::Ui, editor: &mut AnimEditor, skeleton: &Skeleton, pendin
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-anim-name", "Name"));
-                changed |= ui.text_edit_singleline(&mut s.name).changed();
+                changed |= ui
+                    .add(crate::controls::floor_text_line(ui, &mut s.name))
+                    .changed();
             });
             egui::ComboBox::from_id_salt(("anim-socket-joint", i))
                 .selected_text(s.joint.clone())
@@ -401,7 +426,9 @@ fn props(ui: &mut egui::Ui, editor: &mut AnimEditor, skeleton: &Skeleton, pendin
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-anim-name", "Name"));
-                changed |= ui.text_edit_singleline(&mut c.name).changed();
+                changed |= ui
+                    .add(crate::controls::floor_text_line(ui, &mut c.name))
+                    .changed();
             });
             for (slot, label) in ["Root", "Mid", "Tip"].iter().enumerate() {
                 egui::ComboBox::from_id_salt(("anim-chain-joint", i, slot))
@@ -415,7 +442,7 @@ fn props(ui: &mut egui::Ui, editor: &mut AnimEditor, skeleton: &Skeleton, pendin
             let mut pole = c.pole_param.clone().unwrap_or_default();
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-anim-pole-param", "Pole param"));
-                if ui.text_edit_singleline(&mut pole).changed() {
+                if ui.add(crate::controls::floor_text_line(ui, &mut pole)).changed() {
                     c.pole_param = (!pole.is_empty()).then_some(pole.clone());
                     changed = true;
                 }
@@ -426,15 +453,19 @@ fn props(ui: &mut egui::Ui, editor: &mut AnimEditor, skeleton: &Skeleton, pendin
                     "valid chain (each joint is the parent of the next)"
                 ));
             } else {
+                let kib_status_color_1 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Warn,
+                    egui::Color32::from_rgb(230, 150, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
+                    kib_status_color_1,
+                    crate::controls::status_line(
                         crate::theme::Tone::Warn,
-                        egui::Color32::from_rgb(230, 150, 90),
-                    ),
-                    tr!(
-                        "ed-anim-joints-are-not-a-parent",
-                        "joints are not a parent-to-child chain"
+                        tr!(
+                            "ed-anim-joints-are-not-a-parent",
+                            "joints are not a parent-to-child chain"
+                        ),
                     ),
                 );
             }

@@ -13,6 +13,8 @@
 //! same [`SetProperty`] commands the Inspector pushes (entity rows), or one asset edit holding
 //! each cell's value before and after (asset rows; written by Save). A paste or fill is checked
 //! cell by cell before anything is written: one value that does not fit refuses the whole range.
+//! An import of an edited export instead writes the cells that fit and reports the others
+//! ([`import_tsv`]).
 //!
 //! The rows are laid out only while in view (`ScrollArea::show_rows`); [`BulkEdit::drawn_rows`]
 //! counts the rows the last frame laid out. Keyboard: with the grid focused (Tab to it, or click
@@ -22,7 +24,8 @@
 //! Alt+Right narrow and widen the cursor's column, and Escape leaves the grid.
 //!
 //! Agent methods (`book/agents/bulk-edit.md`): `editor.bulk_edit_open`, `editor.bulk_edit_set`,
-//! `editor.bulk_edit_state`, `editor.bulk_edit_view` and `editor.bulk_edit_save`.
+//! `editor.bulk_edit_state`, `editor.bulk_edit_view`, `editor.bulk_edit_save`,
+//! `editor.bulk_edit_export` and `editor.bulk_edit_import`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -42,6 +45,12 @@ use crate::data_asset::{DATA_ASSET_EXTENSION, DataAssetDoc, DataAssetFile};
 use crate::data_panels::PanelError;
 use crate::inspector::{InspectorContext, InspectorUi};
 use crate::viewport_agent::Handler;
+
+mod exchange;
+
+pub use exchange::{
+    ImportChange, ImportProblem, ImportReport, MAX_LISTED, ProblemOutcome, export_tsv, import_tsv,
+};
 
 /// The hint agent errors carry.
 const HINT: &str = "see book/agents/bulk-edit.md";
@@ -233,6 +242,8 @@ pub struct BulkEdit {
     pub picker_search: String,
     /// Rows the last drawn frame laid out (the virtualization counter).
     pub drawn_rows: usize,
+    /// The cells the last import from the panel did not write.
+    import_problems: Vec<ImportProblem>,
     edit: Option<CellEdit>,
     /// The egui frame whose keys were handled (egui may run the panel twice in a frame).
     keys_frame: Option<u64>,
@@ -360,6 +371,15 @@ fn parse_cell(
         // A string field takes the text as it is (text that reads as JSON, such as `"x"` or
         // `12`, is still the string).
         CellInput::Text(text) if current.try_downcast_ref::<String>().is_some() => Box::new(text.clone()),
+        // Spreadsheets write booleans in capitals.
+        CellInput::Text(text)
+            if current.try_downcast_ref::<bool>().is_some()
+                && ["true", "false"]
+                    .iter()
+                    .any(|word| text.trim().eq_ignore_ascii_case(word)) =>
+        {
+            Box::new(text.trim().eq_ignore_ascii_case("true"))
+        }
         CellInput::Text(text) => {
             let trimmed = text.trim();
             let as_json = serde_json::from_str::<Value>(trimmed)
@@ -639,7 +659,7 @@ pub fn shared_components(world: &World, entities: &[Entity]) -> Vec<String> {
             continue;
         };
         let names: BTreeSet<String> = infos
-            .map(|(_, info)| info.name().to_string())
+            .map(|(_, info)| regia_ecs::describe::component_type_path(&registry, info))
             .filter(|name| {
                 registry
                     .get_with_type_path(name)
@@ -950,6 +970,13 @@ impl BulkAssetEdit {
 }
 
 impl EditorCommand for BulkAssetEdit {
+    fn touched(&self) -> Vec<crate::command::CommandTouch> {
+        self.cells
+            .iter()
+            .map(|cell| crate::command::CommandTouch::asset(cell.path.clone(), Some(cell.field.clone())))
+            .collect()
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::write(world, &self.cells, true);
     }
@@ -1058,7 +1085,7 @@ fn commit(
                 .map_err(|e| err("bulk_edit_bad_value", e.message))?;
             let mut boxed: Vec<Box<dyn EditorCommand>> = Vec::with_capacity(commands.len() + overrides.len());
             for mut command in commands {
-                command.apply(world);
+                command.apply_or_unwind(world);
                 boxed.push(Box::new(command));
             }
             boxed.extend(overrides);
@@ -1911,6 +1938,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         ),
     ]
     .into_iter()
+    .chain(exchange::methods())
     .chain(selection_methods())
     .collect()
 }
@@ -2038,6 +2066,8 @@ pub fn bulk_edit_panel(ui: &mut egui::Ui, world: &mut World) {
             let keep = draw_grid(ui, world, &mut panel, &mut grid);
             if keep {
                 panel.grid = Some(grid);
+            } else {
+                panel.import_problems.clear();
             }
         }
     }
@@ -2130,7 +2160,7 @@ fn draw_grid(ui: &mut egui::Ui, world: &mut World, panel: &mut BulkEdit, grid: &
             }
         }
         let filter = ui.add(
-            egui::TextEdit::singleline(&mut grid.filter)
+            crate::controls::floor_singleline(ui, &mut grid.filter)
                 .hint_text(tr!("ed-bulk-edit-panel-filter-rows", "Filter rows"))
                 .desired_width(160.0),
         );
@@ -2169,6 +2199,7 @@ fn draw_grid(ui: &mut egui::Ui, world: &mut World, panel: &mut BulkEdit, grid: &
                 Err(e) => panel.status = e.message,
             }
         }
+        exchange::draw_buttons(ui, world, panel, grid);
         if grid.source == RowSource::Assets && ui.button(tr!("ed-bulk-edit-panel-save", "Save")).clicked() {
             let mut docs = std::mem::take(&mut grid.docs);
             let saved = (|| {
@@ -2223,6 +2254,7 @@ fn draw_grid(ui: &mut egui::Ui, world: &mut World, panel: &mut BulkEdit, grid: &
     if !panel.status.is_empty() {
         ui.weak(&panel.status);
     }
+    exchange::draw_problems(ui, panel);
     let order = {
         let registry = registry.read();
         refresh_view(world, &registry, grid);
@@ -2367,8 +2399,10 @@ fn draw_grid(ui: &mut egui::Ui, world: &mut World, panel: &mut BulkEdit, grid: &
                             .as_mut()
                             .filter(|e| e.row == view_row && e.column == index)
                         {
-                            let response = cell_ui
-                                .add(egui::TextEdit::singleline(&mut edit.text).desired_width(rect.width()));
+                            let response = cell_ui.add(
+                                crate::controls::floor_singleline(&cell_ui, &mut edit.text)
+                                    .desired_width(rect.width()),
+                            );
                             let response = crate::a11y_audit::name(
                                 response,
                                 egui::WidgetType::TextEdit,
@@ -2576,7 +2610,7 @@ fn draw_column_picker(ui: &mut egui::Ui, panel: &mut BulkEdit, grid: &mut Grid) 
     .id_salt("bulk_edit_columns")
     .show(ui, |ui| {
         let search = ui.add(
-            egui::TextEdit::singleline(&mut panel.picker_search)
+            crate::controls::floor_singleline(ui, &mut panel.picker_search)
                 .hint_text(tr!("ed-bulk-edit-panel-search-fields", "Search fields")),
         );
         crate::a11y_audit::name(

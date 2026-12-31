@@ -61,6 +61,10 @@ impl StallTarget for Audio {
     }
 
     fn watched(&self) -> bool {
+        #[cfg(test)]
+        if tests::WATCH_OFFLINE.with(std::cell::Cell::get) {
+            return true;
+        }
         !self.is_headless() && !self.mixdown_active()
     }
 
@@ -332,7 +336,9 @@ pub fn audio_stall_watchdog(
     // retry armed before it must wait for its end (spec 140 § 6.4).
     let hold = hidden.is_some_and(|h| h.0)
         || activity.is_some_and(|a| a.paused)
-        || crate::platform::ios_session::holds_output(session.as_deref());
+        || crate::platform::ios_session::holds_output(session.as_deref())
+        // The gate's other reasons: the focus policy and the slow-frame throttle.
+        || audio.gate_held();
     // Without a clock no time passes: only a watchdog that counts frames alone can act.
     let delta = real.map_or(Duration::ZERO, |real| real.delta());
     let _ = watchdog.observe(&mut *audio, hold, delta);
@@ -341,6 +347,11 @@ pub fn audio_stall_watchdog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Test fixture: the watchdog on this thread watches an offline mixer as if it were a device.
+        pub(super) static WATCH_OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     /// A device output under test control: a clock that advances only when told to, and counters
     /// of every suspend and resume the watchdog asks for.
@@ -693,5 +704,55 @@ mod tests {
         assert_eq!(dog.observe(&mut out, false, FRAME_60), StallAction::None);
         assert!(!dog.retry_pending());
         assert_eq!(out.resumes, 2, "the watchdog did not resume again");
+    }
+
+    /// A window that lost the focus holds the output under `AudioFocusPolicy::Suspend`: a retry
+    /// the watchdog owes from before waits for the focus too.
+    #[test]
+    fn a_pending_retry_waits_while_the_focus_policy_holds_the_output() {
+        use regia_app::{App, TimeUpdateStrategy};
+        use regia_platform::WindowFocused;
+        WATCH_OFFLINE.with(|flag| flag.set(true));
+        let mut app = App::new();
+        app.insert_resource(crate::AudioSettings {
+            headless: true,
+            ..Default::default()
+        });
+        app.insert_resource(crate::AudioFocusPolicy::Suspend);
+        app.insert_resource(frames_only(8));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(FRAME_60));
+        app.add_plugins(crate::AudioPlugin);
+        let window = app.world_mut().spawn(regia_platform::PrimaryWindow).id();
+        app.world_mut().write_message(WindowFocused {
+            window,
+            focused: true,
+        });
+        app.update();
+        app.world_mut().resource_mut::<Audio>().fail_next_resumes(1);
+        for _ in 0..12 {
+            app.update();
+        }
+        assert!(app.world().resource::<AudioStallWatchdog>().retry_pending());
+        app.world_mut().write_message(WindowFocused {
+            window,
+            focused: false,
+        });
+        for _ in 0..60 {
+            app.update();
+        }
+        assert!(app.world().resource::<Audio>().gate_held());
+        assert!(
+            app.world().resource::<Audio>().output_suspended(),
+            "the watchdog reopened an output the focus policy holds"
+        );
+        app.world_mut().write_message(WindowFocused {
+            window,
+            focused: true,
+        });
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(!app.world().resource::<Audio>().output_suspended());
+        WATCH_OFFLINE.with(|flag| flag.set(false));
     }
 }

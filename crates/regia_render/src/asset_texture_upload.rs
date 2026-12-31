@@ -44,14 +44,20 @@ struct Table {
     frees: u64,
 }
 
-/// Uploads counted textures and images and frees them when they unload. Cheap to clone: clones
-/// share the device, queue and table.
-#[derive(Clone)]
-pub struct AssetTextureUploads {
+struct TextureDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// The device creates views in a texture's other color space (`DownlevelFlags::VIEW_FORMATS`).
     view_formats: bool,
+    /// Optional renderer scope to attribute worker-thread texture uploads to.
+    worker_uploads: Option<crate::encode_counters::WorkerUploadScope>,
+}
+
+/// Uploads counted textures and images and frees them when they unload. Cheap to clone: clones
+/// share the device, queue and table.
+#[derive(Clone)]
+pub struct AssetTextureUploads {
+    gpu: Arc<Mutex<TextureDevice>>,
     table: Arc<Mutex<Table>>,
 }
 
@@ -81,16 +87,59 @@ impl AssetTextureUploads {
             .flags
             .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
         Self {
-            device: device.device.clone(),
-            queue: device.queue.clone(),
-            view_formats,
+            gpu: Arc::new(Mutex::new(TextureDevice {
+                device: device.device.clone(),
+                queue: device.queue.clone(),
+                view_formats,
+                worker_uploads: None,
+            })),
             table: Arc::default(),
         }
+    }
+
+    fn gpu(&self) -> std::sync::MutexGuard<'_, TextureDevice> {
+        self.gpu.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn table(&self) -> std::sync::MutexGuard<'_, Table> {
         // A poisoned lock means a panic elsewhere while holding it; the table itself stays valid.
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Attaches a [`crate::WorkerUploadScope`] so counted texture uploads performed on asset
+    /// worker threads are reported once into the owning renderer's [`crate::EncodeCounters`].
+    pub(crate) fn set_worker_upload_scope(&self, scope: Option<crate::encode_counters::WorkerUploadScope>) {
+        self.gpu().worker_uploads = scope;
+    }
+
+    /// Drops every GPU texture held for the lost device while retaining per-id sRGB settings and
+    /// upload serial monotonicity, returning the sorted list of previously-resident texture ids.
+    pub(crate) fn drop_gpu_for_recovery(&self) -> Vec<AssetId> {
+        let mut table = self.table();
+        let mut ids: Vec<AssetId> = table.resident.keys().copied().collect();
+        ids.sort_unstable();
+        table.resident.clear();
+        ids
+    }
+
+    /// Points this uploader (and every cloned [`AssetImage`] / `AssetServer` preparer) at the
+    /// recreated `device`.
+    pub(crate) fn rebind_device(&self, device: &crate::RenderDevice) {
+        let view_formats = device
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+        let mut gpu = self.gpu();
+        gpu.device = device.device.clone();
+        gpu.queue = device.queue.clone();
+        gpu.view_formats = view_formats;
+    }
+
+    /// Whether texture `id` currently has a resident GPU texture.
+    #[must_use]
+    pub fn is_resident(&self, id: AssetId) -> bool {
+        self.table().resident.contains_key(&id)
     }
 
     /// The preparer to register for counted `CookedTexture` loads.
@@ -173,7 +222,8 @@ impl AssetTextureUploads {
 
     /// Hands the GPU work queued by uploads to the device (tests; a frame submits it anyway).
     pub fn flush(&self) {
-        self.queue.submit(std::iter::empty());
+        let queue = self.gpu().queue.clone();
+        queue.submit(std::iter::empty());
     }
 
     fn srgb_of(&self, id: AssetId) -> bool {
@@ -183,9 +233,16 @@ impl AssetTextureUploads {
     /// Stores `texture` as `id`'s GPU copy, replacing a reload's old one; returns its bytes.
     /// `view` is the upload's own view; the other color space's comes from the texture's sibling
     /// format when it has one.
-    fn store(&self, id: AssetId, texture: wgpu::Texture, view: wgpu::TextureView, srgb: bool) -> u64 {
+    fn store(
+        &self,
+        id: AssetId,
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        srgb: bool,
+        view_formats: bool,
+    ) -> u64 {
         let bytes = texture_bytes(&texture);
-        let (views, sibling) = sibling_views(&texture, view, srgb, self.view_formats);
+        let (views, sibling) = sibling_views(&texture, view, srgb, view_formats);
         let mut table = self.table();
         table.uploads += 1;
         let serial = table.uploads;
@@ -255,18 +312,29 @@ impl PrepareAsset for AssetCookedTexturePrepare {
         let srgb = uploads.srgb_of(id);
         let compressed = crate::compressed_texture::CompressedTexture::from_cooked(asset)
             .map_err(|err| format!("texture {id} is not a format the renderer samples: {err}"))?;
-        let queue = crate::device::TrackedQueue::observe(&uploads.queue);
-        let siblings = uploads.view_formats;
-        let (texture, view) = if compressed.supported(uploads.device.features()) {
-            compressed.upload_views(&uploads.device, &queue, 0, srgb, siblings)
+        let (device, queue_raw, siblings, worker_uploads) = {
+            let gpu = uploads.gpu();
+            (
+                gpu.device.clone(),
+                gpu.queue.clone(),
+                gpu.view_formats,
+                gpu.worker_uploads.clone(),
+            )
+        };
+        let queue = crate::device::TrackedQueue::observe(&queue_raw);
+        let _scope = worker_uploads
+            .as_ref()
+            .map(crate::encode_counters::WorkerUploadScope::enter);
+        let (texture, view) = if compressed.supported(device.features()) {
+            compressed.upload_views(&device, &queue, 0, srgb, siblings)
         } else {
             let chain = compressed.decode_chain_rgba8().ok_or_else(|| {
                 format!("texture {id}: the device has no block compression and the chain does not decode")
             })?;
-            crate::frame::upload_rgba8_chain_views(&uploads.device, &queue, &chain, srgb, siblings)
+            crate::frame::upload_rgba8_chain_views(&device, &queue, &chain, srgb, siblings)
                 .ok_or_else(|| format!("texture {id}: its decoded levels do not form a chain"))?
         };
-        Ok(uploads.store(id, texture, view, srgb))
+        Ok(uploads.store(id, texture, view, srgb, siblings))
     }
 
     fn unload(&self, id: AssetId) {
@@ -288,18 +356,30 @@ impl PrepareAsset for AssetImagePrepare {
             return Err(format!("image {id} has no pixels for {width}x{height}"));
         }
         let srgb = uploads.srgb_of(id);
-        let queue = crate::device::TrackedQueue::observe(&uploads.queue);
+        let (device, queue_raw, siblings, worker_uploads) = {
+            let gpu = uploads.gpu();
+            (
+                gpu.device.clone(),
+                gpu.queue.clone(),
+                gpu.view_formats,
+                gpu.worker_uploads.clone(),
+            )
+        };
+        let queue = crate::device::TrackedQueue::observe(&queue_raw);
+        let _scope = worker_uploads
+            .as_ref()
+            .map(crate::encode_counters::WorkerUploadScope::enter);
         // The CPU path's upload (`LabTexture` slots): the same mip chain, filtered in `srgb`.
         let (texture, view) = crate::frame::upload_material_texture_views(
-            &uploads.device,
+            &device,
             &queue,
             width,
             height,
             &image.rgba8,
             srgb,
-            uploads.view_formats,
+            siblings,
         );
-        Ok(uploads.store(id, texture, view, srgb))
+        Ok(uploads.store(id, texture, view, srgb, siblings))
     }
 
     fn unload(&self, id: AssetId) {
@@ -421,6 +501,7 @@ mod tests {
             height: 4,
             rgba8: [200u8, 90, 30, 255].repeat(16),
         };
+        let view_formats = uploads.gpu().view_formats;
         for (n, srgb) in [false, true].into_iter().enumerate() {
             let id = AssetId::new_random();
             uploads.set_srgb(id, srgb);
@@ -429,15 +510,12 @@ mod tests {
             assert!(uploads.view(id, true).is_some() && uploads.view(id, false).is_some());
             assert_eq!(
                 uploads.has_sibling_views(id),
-                uploads.view_formats,
+                view_formats,
                 "a view in each space exactly where the device has view formats"
             );
             assert_eq!(uploads.resident_count(), n + 1);
         }
-        assert_eq!(
-            uploads.sibling_view_count(),
-            if uploads.view_formats { 2 } else { 0 }
-        );
+        assert_eq!(uploads.sibling_view_count(), if view_formats { 2 } else { 0 });
         assert_eq!(uploads.counters(), (2, 0));
         assert_eq!(uploads.resident_bytes(), 2 * (16 + 4 + 1) * 4);
     }

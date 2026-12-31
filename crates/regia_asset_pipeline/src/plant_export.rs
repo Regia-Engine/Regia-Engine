@@ -12,17 +12,19 @@ use std::path::{Path, PathBuf};
 use meshopt::{SimplifyOptions, simplify_decoder};
 use regia_procgen::data::MeshData;
 use regia_procgen::plant::{
-    ExportCollision, ExportJob, PlantBuildError, PlantMesh, PlantMeshSlot, SlotKind, WrittenPlant,
+    ExportCollision, ExportJob, PlantBuildError, PlantMesh, PlantMeshSlot, SlotKind, WrittenImpostor,
+    WrittenPlant,
 };
-use regia_render::{LabMaterial, LabVertex};
-use regia_terrain::scatter::impostor::{
-    ImpostorCard, ImpostorPart, ImpostorSettings, ImpostorSource, bake_cards, capture_basis,
-    capture_direction,
+use regia_terrain::scatter::impostor::{ImpostorCard, capture_basis, capture_direction};
+use regia_terrain::scatter::impostor_check::{SWITCH_FLIP_MEAN_BOUND, bake_plant_in_bound, plant_sphere};
+use regia_terrain::scatter::impostor_import::{
+    IMPOSTOR_EXTRAS_KEY, IMPOSTOR_EXTRAS_VERSION, ImpostorExtras, SWITCH_DISTANCE_RADII,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 
 use crate::gltf_conventions::default_lod_screen_size;
 use crate::gltf_write::{GlbImage, GlbMaterial, GlbMesh, GlbNode, GlbPrimitive, GlbScene, GlbTextureRef};
+use crate::plant_captures::{SlotMaterials, slot_meshes};
 
 /// The wind layout version written as mesh extras `regia_wind_layout`.
 pub const WIND_LAYOUT: u32 = 1;
@@ -38,6 +40,8 @@ pub struct ExportReport {
     pub bounds: ([f32; 3], [f32; 3]),
     /// File size in bytes.
     pub bytes: usize,
+    /// The embedded impostor atlas (`None` without a billboard).
+    pub impostor: Option<WrittenImpostor>,
 }
 
 /// A failed plant export.
@@ -79,14 +83,20 @@ pub fn write_job(job: &ExportJob) -> Result<ExportReport, ExportError> {
     write_job_to(job, Path::new(&job.out))
 }
 
-/// Writes `job` to `path`.
+/// Writes `job` to `path`. The impostor captures use the slot materials of the project that holds
+/// `path`, or plain tints outside one.
 ///
 /// # Errors
 ///
 /// See [`ExportError`].
 pub fn write_job_to(job: &ExportJob, path: &Path) -> Result<ExportReport, ExportError> {
     let _span = tracing::info_span!("plant_export", path = %path.display()).entered();
-    let (bytes, triangles_per_lod) = glb_bytes(job)?;
+    let root = crate::plant_captures::project_root_of(path);
+    let GlbExport {
+        bytes,
+        triangles_per_lod,
+        impostor,
+    } = glb_export(job, root.as_deref())?;
     let io = |source| ExportError::Io {
         path: path.to_path_buf(),
         source,
@@ -102,6 +112,7 @@ pub fn write_job_to(job: &ExportJob, path: &Path) -> Result<ExportReport, Export
         triangles_per_lod,
         bounds: job.mesh.bounds(),
         bytes: bytes.len(),
+        impostor,
     })
 }
 
@@ -119,6 +130,7 @@ pub fn host_write(job: &ExportJob, path: &Path) -> Result<WrittenPlant, PlantBui
     Ok(WrittenPlant {
         triangles_per_lod: report.triangles_per_lod,
         bounds: report.bounds,
+        impostor: report.impostor,
     })
 }
 
@@ -252,13 +264,34 @@ pub fn host_load_mesh(path: &Path, asset: &str) -> Result<MeshData, String> {
     Ok(out)
 }
 
-/// The GLB bytes of `job` and the triangles per LOD. Byte-stable: sorted JSON keys, fixed float
-/// formatting and buffer order (spec 68 § 9).
+/// The GLB bytes of `job` and the triangles per LOD, with plain tints in the impostor captures.
+/// Byte-stable: sorted JSON keys, fixed float formatting and buffer order (spec 68 § 9).
 ///
 /// # Errors
 ///
 /// [`ExportError::NotMeshed`] or [`ExportError::Invalid`].
 pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> {
+    glb_export(job, None).map(|out| (out.bytes, out.triangles_per_lod))
+}
+
+/// An export in memory.
+#[derive(Clone, Debug)]
+pub struct GlbExport {
+    /// The file.
+    pub bytes: Vec<u8>,
+    /// Triangles per LOD (LOD 0 first).
+    pub triangles_per_lod: Vec<usize>,
+    /// The embedded impostor atlas (`None` without a billboard).
+    pub impostor: Option<WrittenImpostor>,
+}
+
+/// [`glb_bytes`] with the slot materials of the project at `root` in the impostor captures. The
+/// same job and project files give the same bytes.
+///
+/// # Errors
+///
+/// As [`glb_bytes`].
+pub fn glb_export(job: &ExportJob, root: Option<&Path>) -> Result<GlbExport, ExportError> {
     let mesh = &job.mesh;
     if mesh.triangles() == 0 {
         return Err(ExportError::NotMeshed);
@@ -294,8 +327,9 @@ pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> 
     if s.billboard {
         material_names.push(billboard_material.clone());
     }
+    let mut materials = SlotMaterials::new(root);
     let impostor = if s.billboard {
-        Some(bake_impostor(mesh)?)
+        Some(bake_impostor(mesh, &mut materials)?)
     } else {
         None
     };
@@ -313,6 +347,13 @@ pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> 
         .iter()
         .map(|m| GlbMaterial {
             name: m.clone(),
+            // The factor the captures were baked with, so the file's own materials and its
+            // impostor agree in a program that does not have the project.
+            base_color: mesh
+                .slots
+                .iter()
+                .find(|sl| &sl.material == m)
+                .map_or([1.0; 4], |sl| materials.get(m, sl.kind).material.base_color),
             double_sided: mesh
                 .slots
                 .iter()
@@ -342,9 +383,9 @@ pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> 
         let mut primitives = Vec::new();
         let mut tris = 0usize;
         for slot in &mesh.slots {
-            let indices = match slot.kind {
-                SlotKind::Bark => simplify_bark(slot, ratio),
-                SlotKind::Leaf => thin_leaves(slot, ratio),
+            let (indices, groups) = match slot.kind {
+                SlotKind::Bark => (simplify_bark(slot, ratio), Vec::new()),
+                SlotKind::Leaf => thin_leaves_kept(slot, ratio),
             };
             if indices.is_empty() {
                 continue;
@@ -354,7 +395,7 @@ pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> 
             } else {
                 1.0
             };
-            let prim = compact(slot, &indices, leaf_scale, material_of(&slot.material));
+            let prim = compact(slot, &indices, &groups, leaf_scale, material_of(&slot.material));
             tris += prim.indices.len() / 3;
             primitives.push(prim);
         }
@@ -380,7 +421,7 @@ pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> 
             .unwrap_or_else(|| default_lod_screen_size(level as u32));
         let mut node_extras = json!({ "lod_screen_size": screen });
         if let Some(imp) = last_impostor {
-            node_extras["regia_impostor"] = imp.extras();
+            node_extras[IMPOSTOR_EXTRAS_KEY] = imp.extras.to_json();
         }
         scene.nodes.push(GlbNode {
             name: format!("{name}_LOD{level}"),
@@ -410,7 +451,18 @@ pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> 
         }
     }
     let bytes = scene.to_glb().map_err(|e| ExportError::Invalid(e.to_string()))?;
-    Ok((bytes, triangles_per_lod))
+    Ok(GlbExport {
+        bytes,
+        triangles_per_lod,
+        impostor: impostor.map(|imp| WrittenImpostor {
+            grid: imp.extras.grid,
+            cell: imp.extras.cell,
+            atlas_side: imp.extras.atlas_side(),
+            switch_distance_m: imp.extras.switch_distance.unwrap_or_default(),
+            textured_slots: imp.textured_slots,
+            tinted_slots: imp.tinted_slots,
+        }),
+    })
 }
 
 /// Bark LOD: meshoptimizer simplification to `ratio` of the triangles (borders locked so ring seams
@@ -434,6 +486,9 @@ fn simplify_bark(slot: &PlantMeshSlot, ratio: f32) -> Vec<u32> {
 /// even spread (`ceil((j + 1) r) > ceil(j r)`: leaf 0 is always kept for
 /// `ratio > 0`, so a single card or a tiny ratio never thins to nothing).
 fn thin_leaves(slot: &PlantMeshSlot, ratio: f32) -> Vec<u32> {
+    if !slot.leaf_groups.is_empty() {
+        return thin_leaves_kept(slot, ratio).0;
+    }
     if ratio >= 1.0 {
         return slot.indices.clone();
     }
@@ -448,9 +503,48 @@ fn thin_leaves(slot: &PlantMeshSlot, ratio: f32) -> Vec<u32> {
     out
 }
 
+/// `thin_leaves` plus the index spans of the cards it kept.
+///
+/// An empty `leaf_groups` list returns an empty span list and the same indices as `thin_leaves`.
+/// A filled list walks those spans with the same ceil keep-rule, so a card that is not six
+/// indices stays one card.
+fn thin_leaves_kept(slot: &PlantMeshSlot, ratio: f32) -> (Vec<u32>, Vec<u32>) {
+    if slot.leaf_groups.is_empty() {
+        return (thin_leaves(slot, ratio), Vec::new());
+    }
+    if ratio >= 1.0 {
+        return (slot.indices.clone(), slot.leaf_groups.clone());
+    }
+    let r = f64::from(ratio);
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    let mut cursor = 0usize;
+    for (j, &span) in slot.leaf_groups.iter().enumerate() {
+        let span = span as usize;
+        if span == 0 || cursor >= slot.indices.len() {
+            continue;
+        }
+        let end = (cursor + span).min(slot.indices.len());
+        let j = j as f64;
+        if ((j + 1.0) * r).ceil() > (j * r).ceil() {
+            out.extend_from_slice(&slot.indices[cursor..end]);
+            kept.push((end - cursor) as u32);
+        }
+        cursor = end;
+    }
+    (out, kept)
+}
+
 /// A primitive with only the vertices `indices` use (in first-use order); leaves scaled by
 /// `leaf_scale` about each leaf's centroid (thinned LODs keep their coverage).
-fn compact(slot: &PlantMeshSlot, indices: &[u32], leaf_scale: f32, material: Option<usize>) -> GlbPrimitive {
+fn compact(
+    slot: &PlantMeshSlot,
+    indices: &[u32],
+    groups: &[u32],
+    leaf_scale: f32,
+    material: Option<usize>,
+) -> GlbPrimitive {
+    let copy_colors = slot.colors.len() == slot.positions.len();
     let mut remap = vec![u32::MAX; slot.positions.len()];
     let mut prim = GlbPrimitive {
         material,
@@ -459,8 +553,24 @@ fn compact(slot: &PlantMeshSlot, indices: &[u32], leaf_scale: f32, material: Opt
     };
     let mut wind = Vec::new();
     let mut pivot = Vec::new();
-    for group in indices.chunks(6) {
-        let centroid = if leaf_scale != 1.0 {
+    let spans: Vec<&[u32]> = if groups.is_empty() {
+        indices.chunks(6).collect()
+    } else {
+        let mut spans = Vec::new();
+        let mut cursor = 0usize;
+        for &span in groups {
+            let span = span as usize;
+            if span == 0 || cursor >= indices.len() {
+                continue;
+            }
+            let end = (cursor + span).min(indices.len());
+            spans.push(&indices[cursor..end]);
+            cursor = end;
+        }
+        spans
+    };
+    for group in spans {
+        let centroid = if leaf_scale != 1.0 && !group.is_empty() {
             let mut c = [0.0f32; 3];
             for &i in group {
                 let p = slot.positions[i as usize];
@@ -483,6 +593,9 @@ fn compact(slot: &PlantMeshSlot, indices: &[u32], leaf_scale: f32, material: Opt
                 prim.normals
                     .push(slot.normals.get(iu).copied().unwrap_or([0.0, 1.0, 0.0]));
                 prim.uvs[0].push(slot.uvs.get(iu).copied().unwrap_or([0.0, 0.0]));
+                if copy_colors {
+                    prim.colors.push(slot.colors[iu]);
+                }
                 wind.push(slot.wind.get(iu).copied().unwrap_or([0.0; 4]));
                 pivot.push(slot.wind_pivot.get(iu).copied().unwrap_or([0.0; 3]));
             }
@@ -494,124 +607,71 @@ fn compact(slot: &PlantMeshSlot, indices: &[u32], leaf_scale: f32, material: Opt
     prim
 }
 
-/// Linear vertex colors of the impostor bake: slots name material placeholders and no bark or leaf
-/// sheet is baked (spec 68 § 12), so the two kinds differ by a neutral tint. The material's base
-/// color multiplies this at draw time, as it does on the mesh LODs.
-const BARK_TINT: [f32; 4] = [0.30, 0.22, 0.15, 1.0];
-const LEAF_TINT: [f32; 4] = [0.22, 0.38, 0.12, 1.0];
+/// Texels per capture side. Twice the far-scatter default: a plant is tall and thin, and at 32
+/// texels a 16 m conifer is four texels wide.
+const CAPTURE_CELL: u32 = 64;
 
-/// A plant's baked impostor: the atlas of `grid²` captures as PNG, and the sphere they frame.
+/// A plant's baked impostor: the atlas of `grid²` captures as PNG and the header that describes it.
 struct PlantImpostor {
-    settings: ImpostorSettings,
-    centre_y: f32,
-    radius: f32,
+    extras: ImpostorExtras,
     /// Height of the plant's base: the sway pivot of the quads.
     base_y: f32,
     albedo_png: Vec<u8>,
     normal_depth_png: Vec<u8>,
-}
-
-impl PlantImpostor {
-    /// The extras of the last LOD node: what an importer needs to draw the full octahedral card.
-    fn extras(&self) -> Value {
-        json!({
-            "grid": self.settings.grid,
-            "cell": self.settings.cell,
-            "centre_y": self.centre_y,
-            "radius": self.radius,
-            "albedo_image": 0,
-            "normal_depth_image": 1,
-        })
-    }
+    textured_slots: u32,
+    tinted_slots: u32,
 }
 
 /// Bakes the impostor of LOD 0 through `regia_terrain::scatter::impostor` (a deterministic CPU
-/// rasterizer). The bake frames a sphere on the pivot axis, so the radius covers the farthest vertex
-/// from `(0, centre_y, 0)`, not the bounds' own center.
-fn bake_impostor(mesh: &PlantMesh) -> Result<PlantImpostor, ExportError> {
-    let (lo, hi) = mesh.bounds();
-    let centre_y = (lo[1] + hi[1]) * 0.5;
-    if !centre_y.is_finite() {
-        return Err(ExportError::Invalid(
-            "a plant vertex is non-finite; the impostor was not baked".into(),
-        ));
+/// rasterizer) with the slots' own materials. The bake frames a sphere on the pivot axis, so the
+/// radius covers the farthest vertex from `(0, centre_y, 0)`, not the bounds' own center. The switch
+/// check at the switch distance picks the capture grid.
+fn bake_impostor(mesh: &PlantMesh, materials: &mut SlotMaterials<'_>) -> Result<PlantImpostor, ExportError> {
+    let slots = slot_meshes(mesh, materials);
+    let (centre_y, radius) = plant_sphere(&slots).ok_or_else(|| {
+        ExportError::Invalid("a plant vertex is non-finite; the impostor was not baked".into())
+    })?;
+    let switch_distance = radius * SWITCH_DISTANCE_RADII;
+    let (baked, flip) = bake_plant_in_bound(&slots, CAPTURE_CELL, [0.0, switch_distance])
+        .ok_or_else(|| ExportError::Invalid("the impostor bake gave no card".into()))?;
+    if flip > SWITCH_FLIP_MEAN_BOUND {
+        tracing::warn!(
+            flip,
+            bound = SWITCH_FLIP_MEAN_BOUND,
+            grid = baked.grid,
+            "the plant's impostor differs from its mesh by more than the switch check allows"
+        );
     }
-    let mut vertices: Vec<LabVertex> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-    let mut radius2 = 0.0f32;
-    for slot in &mesh.slots {
-        let base = u32::try_from(vertices.len()).map_err(|_| {
-            ExportError::Invalid("a plant has more vertices than a glTF index can name".into())
-        })?;
-        let tint = match slot.kind {
-            SlotKind::Bark => BARK_TINT,
-            SlotKind::Leaf => LEAF_TINT,
-        };
-        for (k, &position) in slot.positions.iter().enumerate() {
-            let d = [position[0], position[1] - centre_y, position[2]];
-            radius2 = radius2.max(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-            vertices.push(LabVertex {
-                position,
-                normal: slot.normals.get(k).copied().unwrap_or([0.0, 1.0, 0.0]),
-                uv: slot.uvs.get(k).copied().unwrap_or([0.0, 0.0]),
-                tangent: [1.0, 0.0, 0.0, 1.0],
-                color: tint,
-                joints: [0; 4],
-                weights: [1.0, 0.0, 0.0, 0.0],
-            });
-        }
-        for index in &slot.indices {
-            let Some(next) = index.checked_add(base) else {
-                return Err(ExportError::Invalid("a plant index does not fit in u32".into()));
-            };
-            indices.push(next);
-        }
-    }
-    let radius = radius2.sqrt().max(0.01);
-    if !radius.is_finite() {
-        return Err(ExportError::Invalid(
-            "a plant vertex is non-finite; the impostor was not baked".into(),
-        ));
-    }
-    // Twice the far-scatter default per capture: a plant is tall and thin, and at 32 pixels a 16 m
-    // conifer is four pixels wide.
-    let settings = ImpostorSettings {
-        cell: 64,
-        ..ImpostorSettings::default()
-    }
-    .sanitized();
-    let material = LabMaterial::default();
-    let source = ImpostorSource {
-        parts: vec![ImpostorPart {
-            vertices: &vertices,
-            indices: &indices,
-            material: &material,
-            colour: [1.0; 3],
-        }],
+    let ImpostorCard {
+        albedo, normal_depth, ..
+    } = baked.card;
+    let extras = ImpostorExtras {
+        version: IMPOSTOR_EXTRAS_VERSION,
+        grid: baked.grid,
+        cell: baked.cell,
         centre_y,
         radius,
+        albedo_image: 0,
+        normal_depth_image: 1,
+        switch_distance: Some(switch_distance),
     };
-    let card = bake_cards(&[source], &settings).into_iter().next();
-    let Some(ImpostorCard {
-        albedo, normal_depth, ..
-    }) = card
-    else {
-        return Err(ExportError::Invalid("the impostor bake gave no card".into()));
-    };
-    let side = settings.grid * settings.cell;
     let png = |levels: &[Vec<u8>]| -> Result<Vec<u8>, ExportError> {
         let top = levels
             .first()
             .ok_or_else(|| ExportError::Invalid("the impostor bake gave no image".into()))?;
-        png_rgba8(top, side).map_err(|e| ExportError::Invalid(format!("impostor image: {e}")))
+        png_rgba8(top, extras.atlas_side()).map_err(|e| ExportError::Invalid(format!("impostor image: {e}")))
     };
+    let mut found = [0u32; 2];
+    for slot in mesh.slots.iter().filter(|slot| !slot.indices.is_empty()) {
+        found[usize::from(materials.get(&slot.material, slot.kind).found)] += 1;
+    }
     Ok(PlantImpostor {
-        settings,
-        centre_y,
-        radius,
-        base_y: lo[1],
+        extras,
+        base_y: mesh.bounds().0[1],
         albedo_png: png(&albedo)?,
         normal_depth_png: png(&normal_depth)?,
+        textured_slots: found[1],
+        tinted_slots: found[0],
     })
 }
 
@@ -650,7 +710,7 @@ fn nearest_capture(grid: u32, want: [f32; 3]) -> (u32, u32, [f32; 3]) {
 /// Each quad lies in its capture's image plane through the framed sphere's center, spans the sphere,
 /// and maps the capture's cell in the capture's own axes, so a texel lands where the bake saw it.
 fn billboard(imp: &PlantImpostor, material: Option<usize>) -> GlbPrimitive {
-    let grid = imp.settings.grid;
+    let grid = imp.extras.grid;
     let mut prim = GlbPrimitive {
         material,
         uvs: vec![Vec::new()],
@@ -664,8 +724,8 @@ fn billboard(imp: &PlantImpostor, material: Option<usize>) -> GlbPrimitive {
         let base = prim.positions.len() as u32;
         for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             prim.positions.push(std::array::from_fn(|k| {
-                let centre = if k == 1 { imp.centre_y } else { 0.0 };
-                centre + (right[k] * x + up[k] * y) * imp.radius
+                let centre = if k == 1 { imp.extras.centre_y } else { 0.0 };
+                centre + (right[k] * x + up[k] * y) * imp.extras.radius
             }));
             prim.normals.push(normal);
             prim.uvs[0].push([
@@ -808,6 +868,37 @@ mod tests {
         assert_eq!(kept.len() / 6, 6);
         let cards: Vec<u32> = kept.chunks(6).map(|card| card[0] / 6).collect();
         assert_eq!(cards, vec![0, 19, 39, 59, 79, 99]);
+    }
+
+    /// A shaped card is one span. Thinning keeps or drops that span whole.
+    #[test]
+    fn thin_leaves_keeps_a_shaped_card_as_one_span() {
+        let mut slot = PlantMeshSlot::new("leaf", SlotKind::Leaf);
+        slot.indices = (0..24).collect();
+        slot.leaf_groups = vec![6, 6, 12];
+        let (full, groups) = thin_leaves_kept(&slot, 1.0);
+        assert_eq!(full.len(), 24);
+        assert_eq!(groups, vec![6, 6, 12]);
+        let (kept, groups) = thin_leaves_kept(&slot, 0.5);
+        assert_eq!(groups, vec![6, 12]);
+        assert_eq!(kept.len(), 18);
+        assert!(groups.contains(&12));
+    }
+
+    #[test]
+    fn compact_copies_vertex_colors_when_they_match_the_positions() {
+        let mut slot = PlantMeshSlot::new("leaf", SlotKind::Leaf);
+        slot.positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        slot.normals = vec![[0.0, 0.0, 1.0]; 3];
+        slot.uvs = vec![[0.0, 0.0]; 3];
+        slot.indices = vec![0, 1, 2];
+        slot.colors = vec![[0.2, 0.4, 0.1, 0.5]; 3];
+        let prim = compact(&slot, &slot.indices, &[], 1.0, None);
+        assert_eq!(prim.colors.len(), 3);
+        assert!((prim.colors[0][3] - 0.5).abs() < 1.0e-6);
+        slot.colors.clear();
+        let bare = compact(&slot, &slot.indices, &[], 1.0, None);
+        assert!(bare.colors.is_empty());
     }
 
     /// A bark tube of `rings` rings × 8 sides plus `leaves` leaf cards.

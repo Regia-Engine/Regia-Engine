@@ -102,6 +102,12 @@ impl SeqCurveEdit {
 }
 
 impl EditorCommand for SeqCurveEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::entity(
+            crate::command::scope::SEQUENCE,
+            self.player,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         let bindings = self.bindings.as_ref().map(|(_, after)| after);
         self.swap_in(world, self.after.clone(), bindings);
@@ -386,6 +392,55 @@ pub(crate) fn edit_track(
     Ok(())
 }
 
+/// Sets the keyed track's before-first-key (`before`) or after-last-key extrapolation. One undo
+/// step, sealed when no drag gesture is open, validated on a copy before the sequence is swapped.
+fn edit_extrapolation(
+    world: &mut World,
+    panel: &mut SeqCurvePanel,
+    before: bool,
+    mode: regia_framework::sequencer::asset::CurveExtrap,
+) -> Result<(), EditError> {
+    let Some(entity) = player_of(world, panel) else {
+        return refuse("seq_curve_no_player", "no sequence player exists");
+    };
+    let Some(player) = world.get::<SequencePlayer>(entity) else {
+        return refuse("seq_curve_no_player", "no sequence player exists");
+    };
+    let mut sequence = player.sequence().clone();
+    let count = sequence.tracks.len();
+    let Some(track) = sequence.tracks.get_mut(panel.track) else {
+        return refuse(
+            "seq_curve_bad_track",
+            format!("no track {}: the sequence has {count}", panel.track),
+        );
+    };
+    if before {
+        track.pre_extrap = mode;
+    } else {
+        track.post_extrap = mode;
+    }
+    if let Err(e) = sequence.validate() {
+        return refuse("seq_curve_invalid", e.to_string());
+    }
+    regia_framework::sequencer::edit::tracks::check_locked(player.sequence(), &sequence)?;
+    let previous = player.sequence().clone();
+    apply_and_push(
+        world,
+        SeqCurveEdit {
+            player: entity.to_bits(),
+            before: previous,
+            after: sequence,
+            gesture: panel.gesture,
+            bindings: None,
+        },
+    );
+    panel.player = Some(entity);
+    if panel.gesture.is_none() {
+        world.resource_mut::<UndoStack>().seal();
+    }
+    Ok(())
+}
+
 /// Renames binding `from` to `to` in the panel's player (ADR-2405): every track, spatial sound
 /// section and sub-sequence binding table of its sequence that refers to `from`
 /// (`regia_framework::sequencer::rename_binding`, through the player's sub-sequence library), and
@@ -647,21 +702,50 @@ pub fn seq_curve_panel_with_play(ui: &mut egui::Ui, world: &mut World, play: Opt
 
 const COMPONENTS: [&str; 3] = ["x", "y", "z"];
 
+/// Rows between the timeline and the curve canvas: player and track, path, curve list and
+/// extrapolation.
+const ROWS_ABOVE_CURVE: f32 = 4.0;
+
 fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: Option<&mut World>) {
     let _span = tracing::info_span!(target: "regia_editor", "seq_curve_panel").entered();
     let all = players(world);
-    let edited = player_of(world, panel);
-    take_section(ui, panel, world, play, edited);
-    crate::seq_tracks::authoring_rows(ui, panel, world, edited);
+    // The take, track and timeline rows scroll in the height the rows and the curve below them
+    // leave, so the curve stays on screen in a short panel. They keep at least half of the panel.
+    let spacing = ui.spacing();
+    let row = spacing
+        .interact_size
+        .y
+        .max(crate::brand_motion::MIN_TARGET_POINTS)
+        + spacing.item_spacing.y;
+    let below = row * ROWS_ABOVE_CURVE + spacing.interact_size.y * curve_widget::MIN_CANVAS_ROWS;
+    let available = ui.available_height().max(0.0);
+    let height = (available - below).max(available * 0.5);
+    let has_player = egui::ScrollArea::vertical()
+        .id_salt("seq_curve_tracks")
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            // The timeline sizes its track list from the available height, which is unbounded here.
+            ui.set_max_height(height);
+            let edited = player_of(world, panel);
+            take_section(ui, panel, world, play, edited);
+            crate::seq_tracks::authoring_rows(ui, panel, world, edited);
+            // Either section may have opened or removed a player.
+            let has_player = player_of(world, panel).is_some();
+            if has_player {
+                crate::seq_timeline::timeline_section(ui, panel, world);
+            }
+            has_player
+        })
+        .inner;
     // No player: one sentence, and no empty timeline or curve below it (ADR-8583).
-    if player_of(world, panel).is_none() {
+    if !has_player {
         ui.label(tr!(
             "ed-seq-curve-panel-no-sequence-player-open-or",
             "No sequence player: open or create a sequence above."
         ));
         return;
     }
-    crate::seq_timeline::timeline_section(ui, panel, world);
     let edited = player_of(world, panel);
     let Some(entity) = edited else {
         return;
@@ -730,10 +814,12 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: O
         }
     });
     ui.horizontal(|ui| {
-        let field = ui.add(egui::TextEdit::singleline(&mut panel.path_text).hint_text(tr!(
-            "ed-seq-curve-panel-project-path-of-a-seq",
-            "project path of a .seq.ron"
-        )));
+        let field = ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_text).hint_text(tr!(
+                "ed-seq-curve-panel-project-path-of-a-seq",
+                "project path of a .seq.ron"
+            )),
+        );
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -786,6 +872,8 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: O
         ));
         return;
     };
+    let pre_mode = track.pre_extrap.to_curve_extrapolation();
+    let post_mode = track.post_extrap.to_curve_extrapolation();
     let was_dragging = panel.gesture.is_some();
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let edited_key = seq_curve_key(panel.track, panel.component);
@@ -826,6 +914,22 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: O
             d.remove::<(usize, usize)>(id.with("span"));
         });
     }
+    // Above the canvas, which takes all the height that is left.
+    ui.horizontal(|ui| {
+        if let Some(mode) = curve_widget::extrapolation_picker(ui, id.with("extrap-before"), true, pre_mode) {
+            let mode = regia_framework::sequencer::asset::CurveExtrap::from_curve_extrapolation(mode);
+            if let Err(e) = edit_extrapolation(world, panel, true, mode) {
+                panel.error = Some(e.message);
+            }
+        }
+        if let Some(mode) = curve_widget::extrapolation_picker(ui, id.with("extrap-after"), false, post_mode)
+        {
+            let mode = regia_framework::sequencer::asset::CurveExtrap::from_curve_extrapolation(mode);
+            if let Err(e) = edit_extrapolation(world, panel, false, mode) {
+                panel.error = Some(e.message);
+            }
+        }
+    });
     let output = curve_widget::show(
         ui,
         id,
@@ -904,9 +1008,11 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: O
         }
     }
     if let Some(error) = &panel.error {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            error,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
 }
@@ -1827,10 +1933,12 @@ fn take_section(
                 &mut take.animation,
                 tr!("ed-seq-curve-panel-animation", "Animation"),
             );
-            let field = ui.add(egui::TextEdit::singleline(&mut take.properties).hint_text(tr!(
-                "ed-seq-curve-panel-properties-light-intensity-reflect-pointlight",
-                "properties: light.intensity, reflect:PointLight.radius"
-            )));
+            let field = ui.add(
+                crate::controls::floor_singleline(ui, &mut take.properties).hint_text(tr!(
+                    "ed-seq-curve-panel-properties-light-intensity-reflect-pointlight",
+                    "properties: light.intensity, reflect:PointLight.radius"
+                )),
+            );
             crate::a11y_audit::name(
                 field,
                 egui::WidgetType::TextEdit,
@@ -1848,10 +1956,12 @@ fn take_section(
             );
             ui.label(tr!("ed-seq-curve-panel-countdown-frames", "Countdown (frames)"));
             ui.add(egui::DragValue::new(&mut take.countdown).range(0..=10_000));
-            let field = ui.add(egui::TextEdit::singleline(&mut take.source).hint_text(tr!(
-                "ed-seq-curve-panel-source-seq-ron-default-path",
-                "source .seq.ron (default: path above)"
-            )));
+            let field = ui.add(
+                crate::controls::floor_singleline(ui, &mut take.source).hint_text(tr!(
+                    "ed-seq-curve-panel-source-seq-ron-default-path",
+                    "source .seq.ron (default: path above)"
+                )),
+            );
             crate::a11y_audit::name(
                 field,
                 egui::WidgetType::TextEdit,
@@ -1876,21 +1986,33 @@ fn take_section(
                         "Full: { $frames } frames; Stop writes them",
                         frames = frames
                     )),
-                    _ => ui.colored_label(
-                        crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                        tr!(
-                            "ed-seq-curve-panel-recording-frames",
-                            "Recording: { $frames } frames",
-                            frames = frames
-                        ),
-                    ),
+                    _ => {
+                        let kib_status_color_2 =
+                            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
+                        ui.colored_label(
+                            kib_status_color_2,
+                            crate::controls::status_line(
+                                crate::theme::Tone::Error,
+                                tr!(
+                                    "ed-seq-curve-panel-recording-frames",
+                                    "Recording: { $frames } frames",
+                                    frames = frames
+                                ),
+                            ),
+                        )
+                    }
                 };
             } else if unsaved {
+                let kib_status_color_3 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                    tr!(
-                        "ed-seq-curve-panel-a-take-could-not-be",
-                        "A take could not be saved."
+                    kib_status_color_3,
+                    crate::controls::status_line(
+                        crate::theme::Tone::Error,
+                        tr!(
+                            "ed-seq-curve-panel-a-take-could-not-be",
+                            "A take could not be saved."
+                        ),
                     ),
                 );
                 let save = ui
@@ -1921,9 +2043,11 @@ fn take_section(
                 ui.label(tr!("ed-seq-curve-panel-wrote", "Wrote { $path }", path = path));
             }
             Some(Err(message)) => {
+                let kib_status_color_4 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                    message,
+                    kib_status_color_4,
+                    crate::controls::status_line(crate::theme::Tone::Error, message),
                 );
             }
             None => {}
@@ -2641,6 +2765,18 @@ mod tests {
     }
 
     #[test]
+    fn a_short_panel_keeps_the_whole_curve_canvas_on_screen() {
+        let (mut world, _) = world_with_player();
+        let mut pointer = Pointer::new();
+        for _ in 0..3 {
+            pointer.frame(&mut world, vec![]);
+            let canvas = world.resource::<SeqCurvePanel>().view.rect;
+            assert!(canvas.bottom() <= 600.0, "below the 600 point screen: {canvas:?}");
+            assert!(canvas.height() >= 50.0, "too short to edit: {canvas:?}");
+        }
+    }
+
+    #[test]
     fn a_pointer_drag_carries_a_key_past_its_neighbor_and_back_as_one_undo_entry() {
         let (mut world, player) = world_with_player();
         let start = fade_keys(&world, player);
@@ -3221,5 +3357,138 @@ mod tests {
             (4.0, 10.0),
             "key outside the original selection stays untouched"
         );
+    }
+
+    fn linear_player() -> (World, Entity) {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let sequence = Sequence {
+            fps: 30.0,
+            tracks: vec![Track {
+                name: "fade".into(),
+                target: "ui".into(),
+                property: "opacity".into(),
+                keys: Channel::Float(vec![
+                    ScalarKey::new(0.0, 0.0, Ease::Linear),
+                    ScalarKey::new(2.0, 1.0, Ease::Linear),
+                ]),
+                enabled: true,
+                locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
+            }],
+            ..Sequence::default()
+        };
+        let player = world.spawn(SequencePlayer::new(sequence)).id();
+        (world, player)
+    }
+
+    fn panel_tree(
+        ctx: &egui::Context,
+        world: &mut World,
+        events: Vec<egui::Event>,
+    ) -> egui::accesskit::TreeUpdate {
+        crate::canvas_keys::test_input::frame(ctx, [900.0, 1600.0], events, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| seq_curve_panel(ui, world));
+        })
+    }
+
+    fn center_of(update: &egui::accesskit::TreeUpdate, label: &str) -> Option<egui::Pos2> {
+        update.nodes.iter().find_map(|(_, node)| {
+            let text = node.label().or_else(|| node.value())?;
+            if text != label {
+                return None;
+            }
+            let bounds = node.bounds()?;
+            Some(egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            ))
+        })
+    }
+
+    fn click(ctx: &egui::Context, world: &mut World, at: egui::Pos2) {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        panel_tree(ctx, world, vec![egui::Event::PointerMoved(at), press(true)]);
+        panel_tree(ctx, world, vec![press(false)]);
+    }
+
+    /// Sequence Curves shows Before and After pickers, and a choice changes sampling until undo.
+    #[test]
+    fn kib_editor_accessible_controls_sequence_curve_extrapolation_roundtrips() {
+        let (mut world, player) = linear_player();
+        world.insert_resource(SeqCurvePanel {
+            player: Some(player),
+            error: Some("disk full".into()),
+            ..SeqCurvePanel::default()
+        });
+        let hold = world
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .sequence()
+            .tracks[0]
+            .sample_component(-2.0, 0);
+        let ctx = egui::Context::default();
+        let tree = panel_tree(&ctx, &mut world, Vec::new());
+        let labels: Vec<String> = tree
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| [node.label(), node.value()])
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            labels.iter().any(|label| label == "Before"),
+            "sequence curves show a Before picker: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label == "After"),
+            "sequence curves show an After picker: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains('✗') && label.contains("disk full")),
+            "the panel's status line carries the tone glyph: {labels:?}"
+        );
+        let before = center_of(&tree, "Extrapolation before the first key")
+            .unwrap_or_else(|| panic!("no before picker: {labels:?}"));
+        click(&ctx, &mut world, before);
+        let open = panel_tree(&ctx, &mut world, Vec::new());
+        let linear = center_of(&open, "Linear")
+            .unwrap_or_else(|| panic!("the before menu did not open: {:?}", open.nodes.len()));
+        click(&ctx, &mut world, linear);
+        panel_tree(&ctx, &mut world, Vec::new());
+        let track = world
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .sequence()
+            .tracks[0]
+            .clone();
+        assert_eq!(
+            track.pre_extrap.name(),
+            "linear",
+            "Before writes the track's pre extrapolation"
+        );
+        let extrapolated = track.sample_component(-2.0, 0);
+        assert_ne!(
+            extrapolated, hold,
+            "sampling before the first key follows the new mode"
+        );
+        assert!(crate::command::undo_world(&mut world));
+        let restored = world
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .sequence()
+            .tracks[0]
+            .clone();
+        assert_eq!(restored.pre_extrap.name(), "hold");
+        assert_eq!(restored.sample_component(-2.0, 0), hold);
     }
 }

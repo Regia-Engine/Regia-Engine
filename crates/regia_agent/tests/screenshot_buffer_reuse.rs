@@ -37,6 +37,13 @@ const MEASURED_SHOTS: usize = 6;
 
 thread_local! {
     /// Set on the client thread: its requests are the caller's, not the app's.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CLIENT_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 

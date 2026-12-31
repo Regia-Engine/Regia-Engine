@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "ui/hud_icons.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 800,
+        params_hash: "b3:873a91a88c7a7aee3cf6c87e1501ab3c11d9520e9cb421c8b5125a95113688ee",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:d2f8aa53b6755946744d5ef90b6b3480e8dcb3b461d8edf5afc4a551e4cc7fc2",
+)

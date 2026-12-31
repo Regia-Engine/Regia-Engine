@@ -139,7 +139,8 @@ Inside a crate on the lockstep closure:
   better, store integers (millimeters).
 - No `HashMap`/`HashSet` iteration: the order differs per process. Use `BTreeMap`, `BTreeSet` or a
   sorted `Vec`. A map used only for lookups may stay, with an allow comment (below).
-- No rayon or parallel iterators in step code.
+- No rayon or parallel iterators in step code. Spread a pure per-item pass over threads with
+  `regia_detsim::par` instead ([Parallel work in a deterministic sim](#parallel-work-in-a-deterministic-sim)).
 - No SIMD vector types: glam's `Vec3A`, `Vec4`, `Quat`, `Mat2`, `Mat3A`, `Mat4`, `Affine2` and
   `Affine3A` use SSE2 or NEON and may combine lanes in another order per architecture. Use `Vec3`,
   `DVec*` or plain arrays. Do not turn on glam's `scalar-math` feature instead: features unify, so it
@@ -317,6 +318,11 @@ a small rational.
 NaN, up to one ulp off). Use it only where bytes must match a tool built on that libm, as the world
 geometry Stage A compat path and the tunnel bake's portal yaw do. Never use it in new tick code.
 
+`math::atan2_libm_canonical` is the same libm `atan2f` with `atan2`'s zero and NaN rule: signed-zero
+inputs read as `+0`, a zero result is `+0` and any NaN is `0x7fc0_0000` (ADR-16109). Use it where a
+partner's checksum is defined on libm bits. It equals `LibmBare`'s `atan2`. `math::sqrt_canonical`
+is `sqrt` with `-0` folded to `+0` as well.
+
 Check a host with the vector files (compiled into the test binary, so a device or the Deck runs it on
 its own):
 
@@ -418,6 +424,7 @@ same pinned `libm` 0.2.16. Each is one libm call:
 | `ln`, `ln_1p`, `log`, `log2`, `log10` | `logf`, `log1pf`, `ln(x)/ln(base)`, `log2f`, `log10f` | `ln_f64`, `log2_f64`, `log10_f64` | `log`, `log2`, `log10` |
 | `exp2`, `exp_m1` | `exp2f`, `expm1f` | `exp_f64`, `exp2_f64`, `powf_f64` | `exp`, `exp2`, `pow` |
 | `sqrt_libm` | `sqrtf` (bare, version 0) | `sqrt_f64_libm` | `sqrt` (bare, version 0) |
+| `sqrt_canonical`, `atan2_libm_canonical` | `sqrtf`, `atan2f` with zeros and NaNs canonical (ADR-16109) | | |
 | `hypot`, `cbrt` | `hypotf`, `cbrtf` | `hypot_f64`, `cbrt_f64` | `hypot`, `cbrt` |
 | `sinh`, `cosh`, `tanh` | `sinhf`, `coshf`, `tanhf` | `sinh_f64`, `cosh_f64`, `tanh_f64` | `sinh`, `cosh`, `tanh` |
 | `sin_cos` | `sinf` then `cosf` | `sin_f64`, `cos_f64`, `sin_cos_f64` | `sin`, `cos` |
@@ -509,3 +516,72 @@ family that moved. Its golden is `crates/regia_detsim/goldens/math_rng_fixed_vec
 capture-the-flag and king-of-the-hill session every 60 steps. The golden lives in
 `crates/regia_detsim/goldens/` and the runners in [Determinism goldens on every target](det-golden-runners.md)
 check it on host, qemu, Android, Mac, Windows and Deck.
+
+## Parallel work in a deterministic sim
+
+A pure per-item pass (a sensor sweep, a per-unit score, a row of a cost field) can use every core
+and still give each peer the same bits, if three things never depend on the machine: where the work
+is cut, the order the results come back in, and the order a reduction combines them in.
+`regia_detsim::par` fixes all three (ADR-16119):
+
+| Item | What it does |
+|---|---|
+| `ChunkSize::new(n)` | A fixed item count per chunk, chosen by the game as part of the sim's definition. Never derive it from the thread or core count. |
+| `ordered_par_map(items, chunk, \|index, item\| ..)` | `f(index, item)` for every item; the results come back in index order. `index` is the item's position in `items`. |
+| `ordered_par_map_mut(items, chunk, \|index, item\| ..)` | The same over `&mut [T]`: each closure call may write its own item. |
+| `ordered_par_fold(items, chunk, map, combine, init)` | Each chunk folds its values left to right, then the calling thread folds the chunk values left to right onto `init`. No tree reduction. |
+| `OrderedPar::new(chunk).with_workers(..)` | The same three as methods, on `ChunkWorkers::Serial`, `Compute` (the process-wide compute pool, the default) or `Pool(&pool)`. They return `OrderedRun { output, fp }`, where `fp` is the floating-point guard's log. |
+
+The output is bit-identical for any worker count **only when the closure is a pure function of
+`(index, item)`**: no shared mutable state, no interior mutability read across items, no clock, and no
+RNG other than one seeded from the index (`DetRng::seed_from(seed ^ index as u64)`, for example). The
+fold's bits can change with the chunk size. Float addition is not associative: with
+`[1e8, 1, -1e8, 1]` in `f32`, one chunk gives `1` and two-item chunks give `0`. So pick the chunk
+size once, like the tick rate.
+
+Every chunk runs under the IEEE default floating-point environment, on whichever thread it lands.
+The FTZ/DAZ guard runs at chunk entry, and a worker that an audio or video library left in
+flush-to-zero is put back for the chunk. The change is reported the way `FpEnvWatch` reports one:
+a `tracing` warning, and a count in `fp.corrections()`. The worker's own setting is restored when the
+chunk ends, including on unwind. A closure that changes the environment itself is caught at chunk
+exit and counted in `fp.during_chunk()`, which is a desync risk to report. Every chunk runs in a
+`par_chunk` span parented to the caller's span, as `regia_core::tasks::par_chunks` does.
+
+With no compute pool, a one-thread pool, or one chunk, the same chunks run in the same order on the
+calling thread. That is also what happens on wasm32, so the serial fallback gives the same bits.
+
+```rust
+use regia_detsim::math;
+use regia_detsim::par::{ordered_par_fold, ordered_par_map, ChunkSize};
+
+#[derive(Clone, Copy)]
+struct Unit {
+    x: f32,
+    z: f32,
+    heading: f32,
+}
+
+fn steer_ahead() {
+    // Part of the sim's definition, like the tick rate.
+    let chunk = ChunkSize::new(128).expect("non-zero");
+    let units: Vec<Unit> = (0..1000)
+        .map(|i| Unit { x: i as f32, z: 0.5 * i as f32, heading: 0.01 * i as f32 })
+        .collect();
+
+    // Per unit: where it is heading, a pure function of (index, unit).
+    let ahead: Vec<[f32; 2]> = ordered_par_map(&units, chunk, |_, u| {
+        [u.x + math::cos(u.heading), u.z + math::sin(u.heading)]
+    });
+    assert_eq!(ahead.len(), units.len());
+
+    // A reduction whose shape is fixed by `chunk`: the same bits on 1, 4 or 16 workers.
+    let spread = ordered_par_fold(&ahead, chunk, |_, p| p[0] * p[0] + p[1] * p[1], |a, b| a + b, 0.0_f32);
+    assert!(spread > 0.0);
+}
+```
+
+The closure's results must be `Send + 'static` (owned values, not borrows of the items). Return an
+index with each result when a later pass needs to go back to the item. The tests in
+`crates/regia_detsim/tests/ordered_par.rs` run 10k and 100k items of a subnormal-heavy kernel on 1, 2,
+4, 8 and 16 workers and compare the bits. They also plant flush-to-zero on every pool worker and show
+the chunks still ran under the IEEE default.

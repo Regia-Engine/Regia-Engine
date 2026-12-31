@@ -598,6 +598,7 @@ impl FrameKeyDeferral {
         effective.apply_to_scene(&mut scene);
         let frame_target = FrameTarget::full(&target.view, effective.format, width, height)
             .with_color(Some(&target.texture));
+        runtime.0.set_next_view_up(frame.view_up(view_index));
         let result = runtime
             .0
             .render_into(device, &scene, frame_target)

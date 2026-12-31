@@ -351,7 +351,8 @@ nothing and returns the current state twice. Without the render plugin, `enabled
 (not found, `F0003`: no `RenderSettings`), and so are the knobs (no `RuntimeRenderer`).
 
 Forward reasons (`entities.forward_reasons`): `no_meshlets` (no `MeshletSource`), `skinned`,
-`morphing`, `translucent`, `graph_material`, `thin_film`, `load_error`, `meshlets_mismatch`, `sway_graph_surface`
+`morphing`, `translucent`, `graph_material`, `thin_film`, `weathering` (a weathering mask or a bent-normal map),
+`load_error`, `meshlets_mismatch`, `sway_graph_surface`
 (a sway on a surface graph of its own, see "Swaying plants"), and `path_off` (the only key while the path is off).
 A lightmap receiver counts in `no_meshlets` here; `render.get_lightmaps` `receivers.{clusters, no_clusters}` says how it draws.
 

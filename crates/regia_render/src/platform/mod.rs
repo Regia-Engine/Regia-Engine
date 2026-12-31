@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Platform seams of the renderer (`docs/04-conventions.md` § 8).
 
+#[cfg(target_os = "freebsd")]
+mod freebsd;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -9,6 +11,7 @@ mod linux;
 mod macos;
 #[cfg(not(any(
     target_os = "linux",
+    target_os = "freebsd",
     target_os = "android",
     target_os = "macos",
     target_os = "ios",
@@ -19,6 +22,11 @@ mod other;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "freebsd")]
+pub(crate) use freebsd::{
+    at_exit, device_allocated_bytes, keeps_vulkan_drivers_loaded, lower_current_thread_priority,
+    macos_system_version_plist, monotonic_clock_ns, process_age,
+};
 #[cfg(target_os = "ios")]
 pub(crate) use ios::{
     at_exit, device_allocated_bytes, keeps_vulkan_drivers_loaded, lower_current_thread_priority,
@@ -38,6 +46,7 @@ pub(crate) use macos::{
 };
 #[cfg(not(any(
     target_os = "linux",
+    target_os = "freebsd",
     target_os = "android",
     target_os = "macos",
     target_os = "ios",
@@ -59,9 +68,9 @@ pub(crate) use windows::{
 #[cfg(target_os = "ios")]
 pub(crate) use ios::release_stale_metal_layers;
 
-// The clock driver present times are reported in (ADR-14604): only Linux and Android map it to
-// `std::time::Instant` (both read `CLOCK_MONOTONIC`), so only their present timing reads driver
-// timestamps; elsewhere present timing keeps its CPU stamps and needs no clock.
+// The clock driver present times are reported in (ADR-14604): only Linux, Android and FreeBSD
+// (`freebsd.rs`) map it to `std::time::Instant` (all read `CLOCK_MONOTONIC`), so only their present
+// timing reads driver timestamps; elsewhere present timing keeps its CPU stamps and needs no clock.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use linux::monotonic_clock_ns;
 
@@ -120,3 +129,12 @@ pub(crate) use web::{
     at_exit, browser_backends, device_allocated_bytes, keeps_vulkan_drivers_loaded,
     lower_current_thread_priority, macos_system_version_plist, process_age,
 };
+
+#[cfg(all(target_os = "linux", regia_acquire_poll))]
+pub(crate) use linux::arm_acquire_poll;
+
+/// Backends without a bounded acquire keep the last presented image while backgrounded.
+#[cfg(not(all(target_os = "linux", regia_acquire_poll)))]
+pub(crate) fn arm_acquire_poll(_: &wgpu::Surface<'_>) -> bool {
+    false
+}

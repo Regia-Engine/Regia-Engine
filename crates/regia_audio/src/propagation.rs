@@ -188,6 +188,13 @@ pub fn propagate(
     // one-shot callers) does not allocate the scratch a second time; the returned ground name
     // stays the only per-solve allocation.
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
     SCRATCH.with(|cell| {
@@ -233,7 +240,11 @@ pub(crate) fn propagate_into(
             coda_secs: 0.0,
             coda_mix: 0.0,
             pan: spatial.pan,
-            pitch_ratio: spatial.pitch_ratio,
+            pitch_ratio: if own_vehicle || propagation.class == PathClass::Body {
+                1.0
+            } else {
+                spatial.pitch_ratio
+            },
             felt: 0.0,
             contact_weight: 1.0,
         });

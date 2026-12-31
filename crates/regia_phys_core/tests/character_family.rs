@@ -2,7 +2,8 @@
 //! Behavioral contract for the deterministic character family.
 
 use regia_phys_core::character::walker::{
-    BoundaryRule, IntegrationRule, Posture, SizeRule, SlopeRule, WalkerInput, WalkerParams, WalkerState, step,
+    BoundaryRule, IntegrationRule, Posture, SizeRule, SlopeRule, WalkerInput, WalkerParams, WalkerState,
+    capped_velocity, step,
 };
 use regia_phys_core::character::{CharacterPolicy, StepTick};
 use regia_phys_core::linalg::Vec3;
@@ -513,7 +514,7 @@ fn settings_snapshot_round_trips_rule_variants_and_refuses_bad_domains() {
 }
 #[test]
 fn every_persistent_state_field_changes_the_hash() {
-    use regia_phys_core::character::walker::Posture;
+    use regia_phys_core::character::walker::{Posture, WalkerAttitude};
     let mut s = resting();
     step(&moving(), &Ground::default(), &mut s, &forward(), tick(0.125)).expect("valid test fixture");
     let baseline = s.state_hash();
@@ -538,6 +539,9 @@ fn every_persistent_state_field_changes_the_hash() {
     variants.push(x);
     let mut x = s;
     x.floor.as_mut().expect("valid test fixture").layer += 1;
+    variants.push(x);
+    let mut x = s;
+    x.attitude = Some(WalkerAttitude::level(0.0, &PinnedLibm));
     variants.push(x);
     assert!(variants.iter().all(|v| v.state_hash() != baseline));
 }
@@ -616,7 +620,6 @@ fn custom_character_policy_is_a_full_step_escape_hatch() {
 
 #[test]
 fn cap_helper_limits_horizontal_length_without_changing_vertical_velocity() {
-    use regia_phys_core::character::walker::capped_velocity;
     let capped = capped_velocity(Vec3::new(3.0, -7.0, 4.0), 2.5, &PinnedLibm);
     assert_eq!(capped, Vec3::new(1.5, -7.0, 2.0));
     assert_eq!(
@@ -729,4 +732,32 @@ fn size_slope_and_analog_scales_use_their_parameters() {
         desired_velocity(&p, &input, Posture::Crouching, Vec3::X, &PinnedLibm).x,
         2.0
     );
+}
+
+#[test]
+fn a_zero_radial_cap_holds_velocity_when_the_squared_change_underflows_or_overflows() {
+    // 1e-23 squared is below the smallest subnormal; 1e20 squared is above the largest finite value.
+    for speed in [1.0e-23_f32, -1.0e-23, 1.0, 1.0e20] {
+        let p = WalkerParams {
+            air_control: 0.0,
+            ..moving()
+        };
+        let mut s = WalkerState {
+            position: Vec3::new(0.0, 100.0, 0.0),
+            velocity: Vec3::new(speed, 0.0, speed),
+            ..WalkerState::default()
+        };
+        step(
+            &p,
+            &Ground::default(),
+            &mut s,
+            &WalkerInput::default(),
+            tick(0.125),
+        )
+        .expect("a zero cap accepts every finite velocity");
+        assert_eq!(s.velocity.x.to_bits(), speed.to_bits(), "{speed}");
+        assert_eq!(s.velocity.z.to_bits(), speed.to_bits(), "{speed}");
+    }
+    let held = capped_velocity(Vec3::new(1.0e-23, 3.0, -1.0e-23), 0.0, &PinnedLibm);
+    assert_eq!(held, Vec3::new(0.0, 3.0, 0.0));
 }

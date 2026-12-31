@@ -25,8 +25,8 @@ use regia_render::surface_graph::{
 };
 
 use crate::format::{
-    ColorSpace, GraphAlphaMode, MATGRAPH_FORMAT_VERSION, MaterialGraph, Node, NormalBlend, NormalSpace,
-    ParamValue, SWITCH_TIER_NAMES, ValueType, valid_switch_tier,
+    ColorSpace, GraphAlphaMode, GraphDomain, MATGRAPH_FORMAT_VERSION, MaterialGraph, Node, NormalBlend,
+    NormalSpace, ParamValue, SWITCH_TIER_NAMES, ValueType, valid_switch_tier,
 };
 use crate::lower::{Lowered, lower};
 use crate::param_set::{MAX_SHARED_PARAMS, MaterialParamSet};
@@ -212,7 +212,10 @@ enum SharedNodeEmit {
 /// structure and switch values (parameter values and images are not part of it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompiledGraph {
-    /// The generated `material_surface` function.
+    /// What the outputs drive (v8, ADR-16099).
+    pub domain: GraphDomain,
+    /// The generated `material_surface` function (`particle_material` in the
+    /// [`GraphDomain::Particle`] domain).
     pub wgsl: Arc<str>,
     /// The generated `material_vertex_offset` function (world position offset), if any.
     pub vertex_wgsl: Option<Arc<str>>,
@@ -325,7 +328,11 @@ pub fn permutation_hash(graph: &MaterialGraph, switches: &BTreeMap<String, bool>
         &graph.functions,
     ))
     .unwrap_or_default();
-    fnv64(text.as_bytes())
+    // Surface hashes stay what they were before the domain existed.
+    match graph.domain {
+        GraphDomain::Surface => fnv64(text.as_bytes()),
+        GraphDomain::Particle => fnv64(format!("particle:{text}").as_bytes()),
+    }
 }
 
 /// Which generated function a node is emitted into.
@@ -335,6 +342,8 @@ enum Stage {
     Surface,
     /// `material_vertex_offset` (per vertex, every pass).
     Vertex,
+    /// `particle_material` (per pixel of a particle sprite, ADR-16099).
+    Particle,
 }
 
 struct Ctx<'a> {
@@ -372,6 +381,13 @@ pub fn compile_count() -> u64 {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static THREAD_COMPILES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -437,7 +453,13 @@ pub fn compile_with_shared_sets_resolved(
     sets: &BTreeMap<String, SharedSetResolution>,
 ) -> Result<CompiledGraph, CompileErrors> {
     let compiled = compile_unvalidated_with_shared_sets_resolved(graph, switches, sets)?;
-    if let Err(err) = regia_render::surface_graph::validate_graph_code(&compiled.code()) {
+    let validated = match compiled.domain {
+        GraphDomain::Surface => {
+            regia_render::surface_graph::validate_graph_code(&compiled.code()).map_err(|e| e.to_string())
+        }
+        GraphDomain::Particle => crate::particle::validate_particle_code(&compiled.wgsl),
+    };
+    if let Err(err) = validated {
         // Code nodes passed their standalone check; what fails only once composed (a name an
         // include shares with the host shader, a derivative per vertex) is theirs, not a
         // compiler bug (ADR-7852).
@@ -743,14 +765,26 @@ pub fn compile_unvalidated_with_shared_sets_resolved(
     let surface_order = order(&mut ctx, &surface_roots, false);
     let vertex_order = order(&mut ctx, &vertex_roots, false);
     check_vertex_stage(&mut ctx, &vertex_order);
+    if graph.domain == GraphDomain::Particle {
+        check_particle_domain(&mut ctx, &order_all, &slots);
+    }
     if !ctx.errors.is_empty() {
         share_expansion_errors(&mut ctx.errors, &lowered.shared);
         return Err(CompileErrors(ctx.errors));
     }
     let output_of = |slot: &str| slots.iter().find(|o| o.slot == slot).and_then(|o| o.node.clone());
-    let wgsl: Arc<str> = emit(&ctx, &surface_order, &types, &output_of).into();
-    let vertex_wgsl: Option<Arc<str>> =
-        output_of("world_position_offset").map(|root| emit_vertex(&ctx, &vertex_order, &types, &root).into());
+    let (wgsl, vertex_wgsl): (Arc<str>, Option<Arc<str>>) = match graph.domain {
+        GraphDomain::Surface => (
+            emit(&ctx, &surface_order, &types, &output_of).into(),
+            output_of("world_position_offset")
+                .map(|root| emit_vertex(&ctx, &vertex_order, &types, &root).into()),
+        ),
+        // `check_particle_domain` refused a vertex output.
+        GraphDomain::Particle => (
+            emit_particle(&ctx, &surface_order, &types, &output_of).into(),
+            None,
+        ),
+    };
     let reads = |pred: fn(&Node) -> bool| order_all.iter().any(|name| ctx.nodes.get(name).is_some_and(pred));
     let uses_uv1 = reads(|node| matches!(node, Node::TexCoord1));
     // Slot 0 carries the clock and the wind together; the renderer fills it only for graphs that
@@ -798,6 +832,7 @@ pub fn compile_unvalidated_with_shared_sets_resolved(
         }]));
     }
     Ok(CompiledGraph {
+        domain: graph.domain,
         key: code.key(),
         wgsl,
         vertex_wgsl,
@@ -1270,6 +1305,10 @@ fn node_type(ctx: &mut Ctx<'_>, name: &str, node: &Node, ins: &[ValueType]) -> O
             }
             ok.then_some(Float)
         }
+        // Lowering keeps only a particle graph's particle inputs.
+        Node::Input(input) if ctx.graph.domain == GraphDomain::Particle => {
+            crate::particle::particle_input(input).map(|(ty, _)| ty)
+        }
         Node::Switch { .. }
         | Node::Call { .. }
         | Node::Input(_)
@@ -1487,6 +1526,107 @@ fn check_args(ctx: &mut Ctx<'_>, lowered: &Lowered, types: &HashMap<String, Valu
 
 /// Nodes feeding `world_position_offset` run per vertex in every pass, shadows included: no
 /// eye-dependent inputs (a shadow pass has another eye) and no parallax (a pixel-stage march).
+/// The particle domain (ADR-16099) draws an unlit sprite: nothing that needs a surface normal,
+/// a world or object position, the view, a second UV set, textures, the wind or shared
+/// parameters, and only the `base_color`, `alpha` and `emissive` outputs.
+fn check_particle_domain(ctx: &mut Ctx<'_>, order_all: &[String], slots: &[OutputSlot]) {
+    const READS: &str = "read the particle inputs (uv, color, age, frame, frame_blend)";
+    let graph = ctx.graph;
+    let nodes = ctx.nodes;
+    for name in order_all {
+        let Some(node) = nodes.get(name) else {
+            continue;
+        };
+        let why = match node {
+            Node::WorldPosition
+            | Node::WorldNormal
+            | Node::ViewDirection
+            | Node::CameraDistance
+            | Node::ObjectPosition
+            | Node::Fresnel { .. }
+            | Node::Parallax { .. }
+            | Node::Triplanar { .. }
+            | Node::UnpackNormal(_)
+            | Node::NormalStrength { .. }
+            | Node::BlendNormals { .. } => Some(format!(
+                "`{}` is a lit-only node: a particle graph has no surface normal, world position or view; {READS}",
+                node.kind()
+            )),
+            Node::TexCoord1 => Some(format!("a particle sprite has no second UV set; {READS}")),
+            Node::Sample { .. } => {
+                Some("a particle graph cannot sample textures yet (use render.texture)".to_string())
+            }
+            Node::Code { textures, .. } if !textures.is_empty() => {
+                Some("a particle graph's Code node cannot take texture inputs yet".to_string())
+            }
+            Node::Wind => Some(
+                "a particle graph has no scene wind (particles take the wind in their update)".to_string(),
+            ),
+            Node::SharedParam { .. } => Some("a particle graph cannot read shared parameters".to_string()),
+            _ => None,
+        };
+        if let Some(why) = why {
+            ctx.err(name.clone(), why);
+        }
+    }
+    for slot in slots {
+        if slot.node.is_some() && !matches!(slot.slot, "base_color" | "alpha" | "emissive") {
+            ctx.err(
+                format!("output:{}", slot.slot),
+                format!(
+                    "a particle graph drives only base_color, alpha and emissive; `{}` needs a lit surface",
+                    slot.slot
+                ),
+            );
+        }
+    }
+    for texture in &graph.textures {
+        ctx.err(
+            format!("texture:{}", texture.name),
+            "a particle graph cannot declare textures yet (use render.texture)",
+        );
+    }
+    if !graph.shared_param_sets.is_empty() {
+        ctx.errors.push(CompileError {
+            node: None,
+            message: "a particle graph cannot read shared parameter sets".into(),
+        });
+    }
+    if !graph.layers.is_empty() {
+        ctx.errors.push(CompileError {
+            node: None,
+            message: "a particle graph cannot have material layers".into(),
+        });
+    }
+}
+
+/// `particle_material` (ADR-16099): unset outputs fall back to the particle color.
+fn emit_particle(
+    ctx: &Ctx<'_>,
+    order: &[String],
+    types: &HashMap<String, ValueType>,
+    output_of: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let Emitted { helpers, body, var } = emit_nodes(ctx, order, types, Stage::Particle);
+    let v = |name: &str| var.get(name).cloned().unwrap_or_default();
+    let out = |slot: &str, default: &str| output_of(slot).map_or_else(|| default.to_string(), |n| v(&n));
+    let base = out("base_color", "in.vertex_color.rgb");
+    let alpha = out("alpha", "in.vertex_color.a");
+    let emissive = out("emissive", "vec3<f32>(0.0)");
+    let mut src = String::new();
+    // No graph name here: the source must depend only on the structure (the cache key).
+    src.push_str("// Generated by regia_matgraph. Do not edit.\n");
+    src.push_str(&helpers);
+    src.push_str("fn particle_material(in: ParticleMaterialInput) -> ParticleMaterialOutput {\n");
+    src.push_str(&body);
+    let _ = writeln!(
+        src,
+        "    return ParticleMaterialOutput({base}, {alpha}, {emissive});"
+    );
+    src.push_str("}\n");
+    src
+}
+
 fn check_vertex_stage(ctx: &mut Ctx<'_>, vertex_order: &[String]) {
     let nodes = ctx.nodes;
     for name in vertex_order {
@@ -1587,6 +1727,7 @@ fn emit_nodes(ctx: &Ctx<'_>, order: &[String], types: &HashMap<String, ValueType
             .map_or(GRAPH_TEXTURE_BINDINGS[0], |&slot| GRAPH_TEXTURE_BINDINGS[slot])
     };
     let vertex = stage == Stage::Vertex;
+    let particle = stage == Stage::Particle;
 
     let mut helpers = String::new();
     let mut body = String::new();
@@ -1617,7 +1758,7 @@ fn emit_nodes(ctx: &Ctx<'_>, order: &[String], types: &HashMap<String, ValueType
             Node::CameraDistance => "in.camera_distance".to_string(),
             // The vertex stage takes time as an input: the velocity pass evaluates the offset
             // at this frame's and last frame's time.
-            Node::Time if vertex => "in.time".to_string(),
+            Node::Time if vertex || particle => "in.time".to_string(),
             Node::Time => "material.graph[0].x".to_string(),
             // The scene wind (m/s on world X and Z) beside the clock in slot 0, in both stages:
             // the vertex stage reads the material uniform too. One value per frame, so the
@@ -1635,8 +1776,17 @@ fn emit_nodes(ctx: &Ctx<'_>, order: &[String], types: &HashMap<String, ValueType
                     ValueType::Vec3 => ".xyz",
                     ValueType::Vec4 => "",
                 };
-                format!("material.graph[{slot}]{swz}")
+                if particle {
+                    // The cook bakes the block into `mg_particle_param` (no material uniform).
+                    format!("mg_particle_param({slot}u){swz}")
+                } else {
+                    format!("material.graph[{slot}]{swz}")
+                }
             }
+            Node::Input(input) if particle => crate::particle::particle_input(input).map_or_else(
+                || format!("{}()", out_ty.wgsl()),
+                |(_, field)| format!("in.{field}"),
+            ),
             Node::Float(x) => lit(*x),
             Node::Vec2(x) => vec_lit(x),
             Node::Vec3(x) => vec_lit(x),

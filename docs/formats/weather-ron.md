@@ -1,11 +1,12 @@
-# `config/weather.ron` — the project's weather config (format v1)
+# `config/weather.ron` — the project's weather config (format v2)
 
 Loader: `regia_vfx::weather::WeatherConfig::from_ron`. Optional, per project, at
 `assets/config/weather.ron` (read as `config://weather.ron` through the `Vfs`, the same mount as
 `config/input.ron`; packaged with the rest of `config/**`). A missing file means every default
 below, and every effect off. Frozen like every content format (`docs/specs/12-assets.md` § 4a): a
-newer `format_version` is refused with `weather_config_version` and keeps the defaults; a version 2
-needs a migrator and `regia upgrade-project` support. Unknown fields are an error
+`format_version` of 0, or newer than 2, is refused with `weather_config_version` and keeps the
+defaults. A v1 file still loads (it has no field v2 lacks; `particulates` takes the defaults) and
+`regia upgrade-project` rewrites only its `format_version` to 2. Unknown fields are an error
 (`weather_config_invalid`, naming the field), and so is a config preset whose name clashes with a
 built-in preset. A file that fails is logged once, keeps the defaults, and leaves its error in
 `render.get_weather`'s `config.error`. The validated config is not re-read during a run.
@@ -69,7 +70,32 @@ The JSON Schema is `docs/formats/weather.ron.schema.json` (editor completion and
 converted files). A test keeps its keys equal to the serde fields, both ways. It writes RON's bare
 enums as strings and `None` as `null`.
 
-Registered in `cargo xtask check-formats` as `weather` (`WEATHER_CONFIG_FORMAT_VERSION`, the serde
-shape fingerprint `weather_config_schema_fingerprint`, no migration sources at v1). Migration note:
-a new format, so there is nothing to migrate. `regia upgrade-project` knows the format, so a later
-version can migrate it.
+Registered in `cargo xtask check-formats` as `weather` (`WEATHER_CONFIG_FORMAT_VERSION` is 2, the
+serde shape fingerprint `weather_config_schema_fingerprint`, migration source 1). v1 → v2 rewrites
+only the root `format_version` number. A file already at v2, or one that omits `format_version`
+(read as the current version), comes back unchanged. `regia upgrade-project` runs that step.
+
+## Particulates (v2, ADR-16458)
+
+`particulates` is how dust, ash and a project's own dry kinds look. A v1 file omits it; the loader
+uses the defaults. `Auto`, `Rain`, `Snow` and `Sleet` ignore it and drop water as before.
+
+```ron
+particulates: (
+    dust: (visibility_m: 500.0, tint: (0.55, 0.42, 0.28), fall_m_per_s: 0.4, size_mm: 1.5, opacity: 0.6),
+    ash: (visibility_m: 800.0, tint: (0.25, 0.25, 0.25), fall_m_per_s: 0.8, size_mm: 3.0, opacity: 0.8),
+    custom: [
+        (visibility_m: 1500.0, tint: (0.45, 0.6, 0.3), fall_m_per_s: 0.15, size_mm: 2.0, opacity: 0.5),
+    ],
+),
+```
+
+A preset's `precipitation_kind` may be `Dust`, `Ash` or `Custom(n)`, where `n` indexes `custom`.
+A preset whose `n` is past that list is `weather_config_invalid` and the file is refused.
+`visibility_m`, `fall_m_per_s` and `size_mm` must be positive. `opacity` and each tint channel
+must be in `0..=1`.
+
+A dust, ash or custom weather drops no water. Its loading is `precipitation²` and its extinction
+is `3.912 × precipitation² / visibility_m` of the look. The motes use the snow budget and the flake
+draw, after the flakes. Loading 0 draws no mote. The example above the schema is still a valid v1
+file; this block is what v2 adds.

@@ -6,10 +6,15 @@
 //! back to the mesh's own colors (or a chosen erase color), or a blend weight that keeps the
 //! weights of 2–4 channels summing to one. The result is a [`MeshPaint`] on the entity, saved
 //! with the level, so each placement keeps its own paint and the mesh asset is unchanged.
+//! `editor.mesh_paint_bake_source` ([`crate::mesh_paint_source`]) moves that paint into the glTF
+//! source file, and `editor.mesh_paint_texture` ([`crate::mesh_paint_texture`]) paints the mesh's
+//! base color image instead of its vertices.
 //!
 //! Each stroke is one [`MeshPaintCommand`] on the global undo stack. [`sync_mesh_paint`] runs at
 //! the end of every mesh resolve and swaps each painted part's drawn mesh for a painted copy
-//! (and back when the paint is removed), so picking, rendering and thumbnails see the paint.
+//! (and back when the paint is removed), so picking, rendering and thumbnails see the paint. A
+//! game world draws the same component through
+//! [`regia_render::mesh_paint::sync_runtime_mesh_paint`].
 //!
 //! Blending: every dab adds coverage `c += (1 - c) * w` per vertex, where `w` is the falloff
 //! weight times flow times pressure, so a slow flow builds up over repeated dabs. At the end of
@@ -23,9 +28,12 @@ use std::sync::Arc;
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_core::math::{Mat3, Mat4, Vec3};
-use regia_ecs::ecs::change_detection::Tick;
 use regia_ecs::prelude::*;
-use regia_render::mesh_paint::{MeshPaint, MeshPaintPart, apply_paint, pack_rgba8, unpack_rgba8};
+pub use regia_render::mesh_paint::PaintedPart;
+use regia_render::mesh_paint::{
+    MeshPaint, MeshPaintPart, PaintFrame, ResolvedPaint, pack_rgba8, resolve_paint, sync_mesh_paint_with,
+    unpack_rgba8,
+};
 use regia_render::{CpuMesh, LabVertex, MeshRenderer};
 use serde_json::{Value, json};
 
@@ -40,18 +48,6 @@ use crate::viewport_agent::Handler;
 pub const DEFAULT_RADIUS: f32 = 0.25;
 /// Largest brush radius a stroke accepts, in meters.
 pub const MAX_RADIUS: f32 = 1000.0;
-
-/// On a drawn part whose mesh was swapped for a painted copy: the mesh it replaced and the
-/// [`MeshPaint`] change tick the copy was built from.
-#[derive(Component, Clone, Debug)]
-pub struct PaintedPart {
-    /// The part's own mesh (the shared asset mesh).
-    pub base: Arc<CpuMesh>,
-    /// The mesh the part draws while painted (`base` when its layer is empty or stale).
-    pub painted: Arc<CpuMesh>,
-    /// The owner's `MeshPaint` change tick when `painted` was built.
-    pub tick: Tick,
-}
 
 /// What a stroke writes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,6 +142,10 @@ impl MeshPaintCommand {
 }
 
 impl EditorCommand for MeshPaintCommand {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         self.write(world, self.after.as_ref());
     }
@@ -208,64 +208,32 @@ pub fn base_mesh(world: &World, part: Entity) -> Option<Arc<CpuMesh>> {
 /// parts whose paint changed or whose mesh was re-resolved, and restores the base mesh on parts
 /// whose owner lost its paint. Returns how many parts changed. A settled world costs one query
 /// over painted entities and one over painted parts.
+///
+/// The editor draws source files as they are, so the world's [`PaintFrame`] is set to
+/// [`PaintFrame::Source`].
 pub fn sync_mesh_paint(world: &mut World) -> usize {
     let _span = tracing::info_span!(target: "regia_editor", "sync_mesh_paint").entered();
-    let owners: Vec<(Entity, Tick)> = world
-        .query::<(Entity, Ref<MeshPaint>)>()
-        .iter(world)
-        .map(|(entity, paint)| (entity, paint.last_changed()))
-        .collect();
-    let mut changed = 0usize;
-    for (owner, tick) in owners {
-        for (index, part) in paint_parts(world, owner).into_iter().enumerate() {
-            let Some(renderer) = world.get::<MeshRenderer>(part) else {
-                continue;
-            };
-            let current = world.get::<PaintedPart>(part);
-            let drawn_is_ours = current.is_some_and(|p| Arc::ptr_eq(&p.painted, &renderer.mesh));
-            if drawn_is_ours && current.is_some_and(|p| p.tick == tick) {
-                continue;
-            }
-            let base = match current {
-                Some(p) if drawn_is_ours => Arc::clone(&p.base),
-                _ => Arc::clone(&renderer.mesh),
-            };
-            let painted = world
-                .get::<MeshPaint>(owner)
-                .and_then(|paint| paint.parts.get(index))
-                .and_then(|layer| apply_paint(&base, layer))
-                .map_or_else(|| Arc::clone(&base), Arc::new);
-            if let Ok(mut entry) = world.get_entity_mut(part) {
-                if let Some(mut renderer) = entry.get_mut::<MeshRenderer>() {
-                    renderer.mesh = Arc::clone(&painted);
-                }
-                entry.insert(PaintedPart { base, painted, tick });
-            }
-            changed += 1;
-        }
+    if world.get_resource::<PaintFrame>() != Some(&PaintFrame::Source) {
+        world.insert_resource(PaintFrame::Source);
     }
-    let orphans: Vec<(Entity, Arc<CpuMesh>, Arc<CpuMesh>)> = world
-        .query::<(Entity, &PaintedPart)>()
-        .iter(world)
-        .filter(|(part, _)| world.get::<MeshPaint>(pick_owner(world, *part)).is_none())
-        .map(|(part, painted)| (part, Arc::clone(&painted.base), Arc::clone(&painted.painted)))
-        .collect();
-    for (part, base, painted) in orphans {
-        if let Ok(mut entry) = world.get_entity_mut(part) {
-            if let Some(mut renderer) = entry.get_mut::<MeshRenderer>()
-                && Arc::ptr_eq(&renderer.mesh, &painted)
-            {
-                renderer.mesh = base;
-            }
-            entry.remove::<PaintedPart>();
-        }
-        changed += 1;
-    }
-    if changed > 0 {
-        // A later edit in this same tick would carry the tick just recorded and look unchanged.
-        world.increment_change_tick();
-    }
-    changed
+    sync_mesh_paint_with(world, PaintFrame::Source, |world, owner| {
+        paint_parts(world, owner).into_iter().enumerate().collect()
+    })
+}
+
+/// The unpainted meshes of `parts` with their part indices (parts without a mesh are left out).
+fn indexed_bases(world: &World, parts: &[Entity]) -> Vec<(usize, Arc<CpuMesh>)> {
+    parts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, part)| Some((index, base_mesh(world, *part)?)))
+        .collect()
+}
+
+/// Which layer of `paint` each mesh of `bases` draws, matching the drawn result.
+fn resolve_layers(paint: &MeshPaint, bases: &[(usize, Arc<CpuMesh>)]) -> ResolvedPaint {
+    let meshes: Vec<(usize, &CpuMesh)> = bases.iter().map(|(index, mesh)| (*index, &**mesh)).collect();
+    resolve_paint(paint, &meshes, PaintFrame::Source)
 }
 
 /// The memory a placed mesh's paint costs.
@@ -314,8 +282,9 @@ struct PartGeometry {
     start: Vec<[f32; 4]>,
 }
 
-fn part_geometry(world: &World, part: Entity, layer: Option<&MeshPaintPart>) -> Option<PartGeometry> {
-    let base = base_mesh(world, part)?;
+/// `base` in world space; `colors` are the painted colors the stroke starts from (`None`: the
+/// mesh's own).
+fn part_geometry(world: &World, part: Entity, base: &Arc<CpuMesh>, colors: Option<&[u32]>) -> PartGeometry {
     let matrix = world_matrix(world, part).unwrap_or(Mat4::IDENTITY);
     let linear = Mat3::from_mat4(matrix);
     let normal_matrix = if linear.determinant().abs() > 1e-12 {
@@ -333,21 +302,25 @@ fn part_geometry(world: &World, part: Entity, layer: Option<&MeshPaintPart>) -> 
         .iter()
         .map(|v| (normal_matrix * Vec3::from_array(v.normal)).normalize_or_zero())
         .collect();
-    let start = match layer {
-        Some(layer) if layer.fits(&base) => layer.colors.iter().map(|&c| unpack_rgba8(c)).collect(),
-        _ => base.vertices.iter().map(|v| v.color).collect(),
+    let start = match colors {
+        Some(colors) => colors.iter().map(|&c| unpack_rgba8(c)).collect(),
+        None => base.vertices.iter().map(|v| v.color).collect(),
     };
-    Some(PartGeometry {
-        base,
+    PartGeometry {
+        base: Arc::clone(base),
         positions,
         normals,
         start,
-    })
+    }
 }
 
-fn cell_of(position: Vec3, cell: f32) -> (i32, i32, i32) {
+/// The grid cell `position` falls in. Cells stop one short of the `i32` range, so the neighbors
+/// of any cell exist; positions beyond share the outermost cell and the exact distance test
+/// decides.
+pub(crate) fn cell_of(position: Vec3, cell: f32) -> (i32, i32, i32) {
     let c = (position / cell).floor();
-    (c.x as i32, c.y as i32, c.z as i32)
+    let clamp = |v: f32| (v as i32).clamp(i32::MIN + 1, i32::MAX - 1);
+    (clamp(c.x), clamp(c.y), clamp(c.z))
 }
 
 /// Per-vertex stroke coverage for one part: each dab adds `(1 - c) * weight`.
@@ -405,7 +378,7 @@ fn coverage(
     out
 }
 
-fn lerp4(from: [f32; 4], to: [f32; 4], t: f32, mask: [bool; 4]) -> [f32; 4] {
+pub(crate) fn lerp4(from: [f32; 4], to: [f32; 4], t: f32, mask: [bool; 4]) -> [f32; 4] {
     std::array::from_fn(|i| {
         if mask[i] {
             from[i] + (to[i] - from[i]) * t
@@ -460,8 +433,8 @@ fn pack_weights(color: [f32; 4], layers: usize, layer: usize) -> u32 {
         .fold(0u32, |packed, (i, b)| packed | ((*b as u32) << (i * 8)))
 }
 
-/// The layer a stroke leaves on one part, or `None` when the stroke touched no vertex.
-fn paint_part(geometry: &PartGeometry, cover: &[f32], settings: &PaintSettings) -> Option<MeshPaintPart> {
+/// The colors a stroke leaves on one part, or `None` when the stroke touched no vertex.
+fn paint_part(geometry: &PartGeometry, cover: &[f32], settings: &PaintSettings) -> Option<Vec<u32>> {
     if cover.iter().all(|c| *c <= 0.0) {
         return None;
     }
@@ -496,15 +469,17 @@ fn paint_part(geometry: &PartGeometry, cover: &[f32], settings: &PaintSettings) 
             }
         })
         .collect();
-    Some(MeshPaintPart {
-        vertex_count: u32::try_from(geometry.base.vertices.len()).unwrap_or(u32::MAX),
-        colors,
-    })
+    Some(colors)
 }
 
 /// Paints one stroke of `dabs` (world space) onto `owner`'s drawn parts and returns the paint
-/// the entity would have afterward, or `None` when no vertex changed. `facing` is the view
-/// direction used to skip back-facing vertices when `settings.backfaces` is off.
+/// the entity would have afterward, or `None` when no vertex changed or the paint is from a newer
+/// engine. `facing` is the view direction used to skip back-facing vertices when
+/// `settings.backfaces` is off.
+///
+/// Paint made on another version of the mesh starts from the colors it draws there, and is saved
+/// for the current mesh. Layers no part matches stay as they are, unless the stroke paints the
+/// part with their index.
 #[must_use]
 pub fn paint_stroke(
     world: &World,
@@ -515,35 +490,50 @@ pub fn paint_stroke(
 ) -> Option<MeshPaint> {
     let _span = tracing::info_span!(target: "regia_editor", "mesh_paint_stroke", dabs = dabs.len()).entered();
     let before = world.get::<MeshPaint>(owner);
+    if before.is_some_and(|paint| !paint.is_supported()) {
+        return None;
+    }
     let parts = paint_parts(world, owner);
-    let mut after = MeshPaint {
-        parts: Vec::with_capacity(parts.len()),
-    };
-    for (index, part) in parts.iter().enumerate() {
-        let previous = before.and_then(|paint| paint.parts.get(index));
-        let painted = part_geometry(world, *part, previous).and_then(|geometry| {
-            let cover = coverage(&geometry, dabs, facing, settings.backfaces);
-            paint_part(&geometry, &cover, settings)
-        });
-        after
-            .parts
-            .push(painted.or_else(|| previous.cloned()).unwrap_or_default());
+    let bases = indexed_bases(world, &parts);
+    let mut resolved = before
+        .map(|paint| resolve_layers(paint, &bases))
+        .unwrap_or_default();
+    resolved.parts.resize(bases.len(), None);
+    let mut layers: Vec<MeshPaintPart> = vec![MeshPaintPart::default(); parts.len()];
+    if let Some(before) = before {
+        layers.resize(parts.len().max(before.parts.len()), MeshPaintPart::default());
+        for &index in &resolved.stale {
+            layers[index] = before.parts[index].clone();
+        }
     }
-    while after.parts.last().is_some_and(|part| part.colors.is_empty()) {
-        after.parts.pop();
+    let mut changed = false;
+    for ((index, base), applied) in bases.iter().zip(resolved.parts) {
+        let start = applied.as_ref().map(|applied| applied.colors.as_slice());
+        let geometry = part_geometry(world, parts[*index], base, start);
+        let cover = coverage(&geometry, dabs, facing, settings.backfaces);
+        let painted =
+            paint_part(&geometry, &cover, settings).filter(|colors| start != Some(colors.as_slice()));
+        changed |= painted.is_some();
+        layers[*index] = match (painted, applied) {
+            (Some(colors), _) => MeshPaintPart::painted(base, colors),
+            (None, Some(applied)) if applied.moved => MeshPaintPart::painted(base, applied.colors),
+            (None, Some(applied)) => {
+                before.map_or_else(MeshPaintPart::default, |paint| paint.parts[applied.layer].clone())
+            }
+            (None, None) => continue,
+        };
     }
-    let unchanged = match before {
-        Some(before) => *before == after,
-        None => after.parts.is_empty(),
-    };
-    (!unchanged).then_some(after)
+    while layers.last().is_some_and(|part| part.colors.is_empty()) {
+        layers.pop();
+    }
+    changed.then(|| MeshPaint::new(layers))
 }
 
-fn refused(reason: &str, message: impl Into<String>, hint: impl Into<String>) -> RpcError {
+pub(crate) fn refused(reason: &str, message: impl Into<String>, hint: impl Into<String>) -> RpcError {
     RpcError::new(INVALID_PARAMS, reason, message, hint)
 }
 
-fn target_entity(world: &World, params: &Value) -> Result<Entity, RpcError> {
+pub(crate) fn target_entity(world: &World, params: &Value) -> Result<Entity, RpcError> {
     let entity = if params.get("entity").is_some() {
         crate::undo_agent::live_entity(world, params, "entity")?
     } else {
@@ -629,7 +619,7 @@ fn index_param(params: &Value, key: &str) -> Result<Option<usize>, RpcError> {
 }
 
 /// Reads stroke settings from an RPC's params over [`PaintSettings::default`].
-fn settings_from(params: &Value) -> Result<PaintSettings, RpcError> {
+pub(crate) fn settings_from(params: &Value) -> Result<PaintSettings, RpcError> {
     let mut settings = PaintSettings::default();
     if let Some(color) = color_param(params, "color")? {
         settings.color = color;
@@ -727,7 +717,7 @@ fn stroke_error(error: StrokeError) -> RpcError {
     )
 }
 
-fn refresh(world: &mut World) {
+pub(crate) fn refresh(world: &mut World) {
     regia_scene::prelude::propagate_transforms(world);
     crate::mesh_source::resolve_mesh_sources(world);
 }
@@ -740,19 +730,24 @@ fn memory_json(memory: PaintMemory) -> Value {
     })
 }
 
-/// `editor.mesh_paint_stroke`.
-fn mesh_paint_stroke_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let _span = tracing::info_span!(target: "regia_editor", "mesh_paint_stroke_rpc").entered();
-    let settings = settings_from(params)?;
-    let owner = target_entity(world, params)?;
-    refresh(world);
-    if paint_parts(world, owner).is_empty() {
-        return Err(refused(
-            "mesh_paint_no_mesh",
-            "the entity draws no mesh to paint",
-            "select a placed mesh (MeshSource, greybox primitive or MeshRenderer)",
-        ));
-    }
+/// The brush dabs of a paint call and the direction they were painted from.
+pub(crate) struct StrokeInput {
+    pub(crate) dabs: Vec<mesh_brush::Dab>,
+    /// The view direction, to skip surfaces facing away.
+    pub(crate) facing: Option<Vec3>,
+    /// Input points on the mesh.
+    pub(crate) hits: usize,
+    /// Input pixels that missed it.
+    pub(crate) misses: usize,
+}
+
+/// Reads the `pixels` or `points`, `pressures` and `direction` of a paint call on `owner`.
+pub(crate) fn stroke_input(
+    world: &mut World,
+    params: &Value,
+    owner: Entity,
+    settings: &PaintSettings,
+) -> Result<StrokeInput, RpcError> {
     let pressures = match params.get("pressures").filter(|v| !v.is_null()) {
         None => None,
         Some(list) => {
@@ -836,28 +831,70 @@ fn mesh_paint_stroke_method(world: &mut World, params: &Value) -> Result<Value, 
             ));
         }
     };
-    let mut result = json!({
-        "entity": owner.to_bits(),
-        "hits": stroke.len(),
-        "misses": misses,
-        "dabs": 0,
-        "changed": false,
-    });
-    if !stroke.is_empty() {
+    let hits = stroke.len();
+    let dabs = if stroke.is_empty() {
+        Vec::new()
+    } else {
         let brush = Brush::new(settings.radius, settings.falloff, settings.spacing, settings.flow)
             .map_err(stroke_error)?;
-        let dabs = stroke.dabs(brush).map_err(stroke_error)?;
-        result["dabs"] = json!(dabs.len());
-        if let Some(after) = paint_stroke(world, owner, &dabs, facing, &settings) {
-            let command = MeshPaintCommand {
-                entity: owner.to_bits(),
-                before: world.get::<MeshPaint>(owner).cloned(),
-                after: Some(after),
-                label: "Mesh paint stroke",
-            };
-            mesh_brush::commit_stroke(world, command);
-            result["changed"] = json!(true);
-        }
+        let stroke_settings = crate::brush_stroke::settings_for(world, crate::brush_stroke::BRUSH_MESH);
+        stroke.dabs_with(brush, stroke_settings).map_err(stroke_error)?
+    };
+    Ok(StrokeInput {
+        dabs,
+        facing,
+        hits,
+        misses,
+    })
+}
+
+/// Refuses paint written by a newer engine: editing it would drop what this engine cannot read.
+pub(crate) fn supported_paint(world: &World, owner: Entity) -> Result<(), RpcError> {
+    match world.get::<MeshPaint>(owner) {
+        Some(paint) if !paint.is_supported() => Err(refused(
+            "mesh_paint_newer_version",
+            format!(
+                "the entity's paint has format_version {}, newer than this editor's {}",
+                paint.format_version,
+                regia_render::mesh_paint::MESH_PAINT_FORMAT_VERSION
+            ),
+            "open the project with the engine version that painted it, or editor.mesh_paint_clear",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `editor.mesh_paint_stroke`.
+fn mesh_paint_stroke_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let _span = tracing::info_span!(target: "regia_editor", "mesh_paint_stroke_rpc").entered();
+    let settings = settings_from(params)?;
+    let owner = target_entity(world, params)?;
+    refresh(world);
+    if paint_parts(world, owner).is_empty() {
+        return Err(refused(
+            "mesh_paint_no_mesh",
+            "the entity draws no mesh to paint",
+            "select a placed mesh (MeshSource, greybox primitive or MeshRenderer)",
+        ));
+    }
+    supported_paint(world, owner)?;
+    let input = stroke_input(world, params, owner, &settings)?;
+    let mut result = json!({
+        "entity": owner.to_bits(),
+        "hits": input.hits,
+        "misses": input.misses,
+        "dabs": input.dabs.len(),
+        "changed": false,
+    });
+    if let Some(after) = paint_stroke(world, owner, &input.dabs, input.facing, &settings) {
+        let command = MeshPaintCommand {
+            entity: owner.to_bits(),
+            before: world.get::<MeshPaint>(owner).cloned(),
+            after: Some(after),
+            label: "Mesh paint stroke",
+        };
+        mesh_brush::commit_stroke(world, command);
+        result["changed"] = json!(true);
     }
     result["memory"] = memory_json(paint_memory(world, owner));
     result["undo_depth"] = json!(
@@ -886,12 +923,18 @@ fn mesh_paint_state_method(world: &mut World, params: &Value) -> Result<Value, R
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| RpcError::invalid_params("`vertices` must hold nonnegative integers"))?,
     };
-    let parts: Vec<Value> = paint_parts(world, owner)
-        .into_iter()
+    let drawn_parts = paint_parts(world, owner);
+    let bases = indexed_bases(world, &drawn_parts);
+    let resolved = paint
+        .map(|paint| resolve_layers(paint, &bases))
+        .unwrap_or_default();
+    let parts: Vec<Value> = drawn_parts
+        .iter()
         .enumerate()
-        .map(|(index, part)| {
-            let base = base_mesh(world, part);
-            let layer = paint.and_then(|p| p.parts.get(index));
+        .map(|(index, &part)| {
+            let at = bases.iter().position(|(base, _)| *base == index);
+            let applied = at.and_then(|at| resolved.parts.get(at)).and_then(Option::as_ref);
+            let layer = paint.and_then(|p| p.parts.get(applied.map_or(index, |applied| applied.layer)));
             let drawn = world.get::<MeshRenderer>(part).map(|r| Arc::clone(&r.mesh));
             let colors: Vec<Value> = sample
                 .iter()
@@ -905,9 +948,10 @@ fn mesh_paint_state_method(world: &mut World, params: &Value) -> Result<Value, R
             json!({
                 "part": index,
                 "entity": part.to_bits(),
-                "vertex_count": base.as_ref().map_or(0, |m| m.vertices.len()),
-                "painted": layer.zip(base.as_ref()).is_some_and(|(l, m)| l.fits(m)),
-                "stale": layer.zip(base.as_ref()).is_some_and(|(l, m)| l.is_stale(m)),
+                "vertex_count": at.map_or(0, |at| bases[at].1.vertices.len()),
+                "painted": applied.is_some(),
+                "moved": applied.is_some_and(|applied| applied.moved),
+                "stale": applied.is_none() && resolved.stale.contains(&index),
                 "paint_bytes": layer.map_or(0, |l| l.colors.len() * 4),
                 "colors": colors,
             })
@@ -916,6 +960,8 @@ fn mesh_paint_state_method(world: &mut World, params: &Value) -> Result<Value, R
     Ok(json!({
         "entity": owner.to_bits(),
         "has_paint": paint.is_some(),
+        "format_version": paint.map(|paint| paint.format_version),
+        "stale_layers": resolved.stale,
         "parts": parts,
         "memory": memory_json(paint_memory(world, owner)),
     }))
@@ -944,7 +990,7 @@ fn mesh_paint_clear_method(world: &mut World, params: &Value) -> Result<Value, R
     )
 }
 
-const ENTITY_PARAM: ParamSchema = ParamSchema {
+pub(crate) const ENTITY_PARAM: ParamSchema = ParamSchema {
     name: "entity",
     kind: "number",
     required: false,
@@ -1093,7 +1139,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.mesh_paint_state",
                 tool: "mesh_paint_state",
-                description: "Reads a placed mesh's vertex paint: per part whether it is painted or stale (the mesh changed vertex count), the saved bytes, drawn vertex colors at chosen indices, and the extra memory the paint uses.",
+                description: "Reads a placed mesh's vertex paint: per part whether it is painted, moved (the source mesh changed and the colors were matched by position) or stale (its layer matches no part, so it is kept and not drawn), the saved bytes, drawn vertex colors at chosen indices, and the extra memory the paint uses.",
                 params: &[
                     ENTITY_PARAM,
                     ParamSchema {
@@ -1103,7 +1149,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Vertex indices (at most 256) whose drawn colors each part reports.",
                     },
                 ],
-                result: "{ entity, has_paint, parts: [{ part, entity, vertex_count, painted, stale, paint_bytes, colors }], memory: { paint_bytes, mesh_bytes, total_bytes } }",
+                result: "{ entity, has_paint, format_version, stale_layers, parts: [{ part, entity, vertex_count, painted, moved, stale, paint_bytes, colors }], memory: { paint_bytes, mesh_bytes, total_bytes } }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1589,6 +1635,22 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A stroke whose grid cell lies outside the `i32` range is an ordinary stroke: it misses, or
+    /// paints a mesh that is out there once per dab.
+    #[test]
+    fn strokes_far_outside_the_cell_range_do_not_overflow() {
+        let mut world = test_world();
+        let near = spawn_box(&mut world, [0.5; 3], Transform::IDENTITY);
+        for (at, radius) in [(1.0e12, 0.25), (-1.0e12, 0.25), (1.0, 1.0e-10)] {
+            let result = call(
+                &mut world,
+                "editor.mesh_paint_stroke",
+                json!({ "entity": near.to_bits(), "points": [[at, 0.0, 0.0]], "radius": radius }),
+            );
+            assert_eq!(result["changed"], false, "{at} {radius}: {result}");
         }
     }
 }

@@ -259,6 +259,8 @@ fn the_biome_editor_creates_edits_and_saves_from_a_client() {
     );
     assert_eq!(state["def"]["name"], json!("fen"));
     assert_eq!(state["dirty"], json!(false));
+    // Making the file is a step of the shared history too; the edits below come on top of it.
+    let steps_before = state["undo_depth"].as_u64().expect("undo_depth");
     client.call(
         "editor.biome_panel_edit",
         json!({ "op": "add", "path": "layers", "value": { "name": "reeds" } }),
@@ -285,7 +287,7 @@ fn the_biome_editor_creates_edits_and_saves_from_a_client() {
         .to_owned();
     assert_eq!(reason, "biome_panel_bad_value", "{refused:?}");
     let state = client.call("editor.biome_panel_get", json!({}));
-    assert_eq!(state["undo_depth"], json!(3), "{state}");
+    assert_eq!(state["undo_depth"], json!(steps_before + 3), "{state}");
     assert_eq!(state["dirty"], json!(true));
     let saved = client.call("editor.biome_panel_save", json!({}));
     assert_eq!(saved["written"], json!("assets/biomes/fen.biome.ron"));

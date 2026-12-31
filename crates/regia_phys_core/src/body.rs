@@ -663,6 +663,7 @@ impl BodyShape {
         let local_bounds = LocalBounds::from_shape(&def.geometry);
         let shape_kind = def.geometry.kind();
         let is_finite_convex = shape_is_finite_convex(&def.geometry);
+        let is_sensor = def.effective_role() == ShapeRole::Sensor;
         Self {
             fat_aabb: aabb.inflate(margin),
             aabb,
@@ -678,13 +679,13 @@ impl BodyShape {
             generation,
             shape_kind,
             is_finite_convex,
-            is_sensor: def.effective_role() == ShapeRole::Sensor,
+            is_sensor,
             enable_sensor_events: def.enable_sensor_events,
             enable_pre_solve_events: def.enable_pre_solve_events,
             enable_custom_filtering: def.enable_custom_filtering,
             query_only: def.role == ShapeRole::QueryOnly,
-            enable_contact_events: !def.is_sensor && def.enable_contact_events,
-            enable_hit_events: !def.is_sensor && def.enable_hit_events,
+            enable_contact_events: !is_sensor && def.enable_contact_events,
+            enable_hit_events: !is_sensor && def.enable_hit_events,
         }
     }
 
@@ -1411,8 +1412,8 @@ impl Body {
     }
 
     /// Override a dynamic body's mass, local center of mass and body-space inertia tensor
-    /// (used by ragdoll inertia conditioning). Returns `false` if the body is not dynamic or the
-    /// mass data is invalid.
+    /// (used by ragdoll inertia conditioning). Returns `false` if the body is not dynamic, the
+    /// mass data is invalid, or its mass or inertia is too small to invert.
     pub(crate) fn set_mass_data(&mut self, md: MassData) -> bool {
         if self.body_type != BodyType::Dynamic {
             return false;
@@ -1444,15 +1445,22 @@ impl Body {
         {
             return false;
         }
+        let r = self.transform.q.to_matrix();
+        let inverse_world = r.mul_m(inverse).mul_m(r.transpose());
+        let inv_mass = 1.0 / md.mass;
+        if !inv_mass.is_finite()
+            || !inverse_world.cx.is_finite()
+            || !inverse_world.cy.is_finite()
+            || !inverse_world.cz.is_finite()
+        {
+            return false;
+        }
         self.mass = md.mass;
-        self.inv_mass = 1.0 / md.mass;
+        self.inv_mass = inv_mass;
         self.local_center = md.center;
         self.inertia = md.inertia;
         self.inv_inertia_local = inverse;
-        let r = self.transform.q.to_matrix();
-        self.inv_inertia_world = self
-            .motion_locks
-            .mask_inv_inertia(r.mul_m(self.inv_inertia_local).mul_m(r.transpose()));
+        self.inv_inertia_world = self.motion_locks.mask_inv_inertia(inverse_world);
         let (min_extent, max_extent) = self.shape.geometry.extent(self.local_center);
         self.min_extent = min_extent;
         self.max_extent = max_extent;
@@ -1943,5 +1951,33 @@ mod layout_tests {
             body_size <= 640,
             "Body grew to {body_size} bytes (BodyShape={shape_size}); keep cold geometry boxed"
         );
+    }
+}
+
+#[cfg(test)]
+mod mass_data_limit_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::{World, WorldDef};
+
+    #[test]
+    fn set_body_mass_data_rejects_subnormal_mass() {
+        let mut world = World::new(WorldDef::default());
+        let id = world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::ZERO,
+                ShapeDef::new(Shape::sphere(Vec3::ZERO, 0.5)),
+            ))
+            .expect("valid body");
+        let ok = world.set_body_mass_data(
+            id,
+            MassData {
+                mass: f32::from_bits(1),
+                center: Vec3::ZERO,
+                inertia: Mat3::IDENTITY,
+            },
+        );
+        assert!(!ok);
     }
 }

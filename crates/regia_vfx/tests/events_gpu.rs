@@ -673,3 +673,90 @@ fn a_whole_pool_window_keeps_the_same_events_on_the_cpu_and_the_gpu() {
     assert_eq!(window, (0, 64), "the last frame's window is the whole pool");
     assert!(rig.stats().events_overflow > 0, "the budget overflowed");
 }
+
+/// A frame longer than the window's quarter-second margin ends the particles whose life it covers like any other
+/// frame, so their death events fire.
+#[test]
+fn a_long_frame_ends_the_particles_whose_life_it_covers() {
+    let events = r#"events: [(on: Death, child: "child", count: 1)]"#;
+    let mut rig = Rig::new(
+        system(events, 10, 3.0),
+        profile(),
+        Vec3::ZERO,
+        Vec3::Z,
+        Vec3::ZERO,
+    );
+    let parents = |rig: &Rig| {
+        let ring = rig.gpu.capacity();
+        rig.particles().iter().filter(|p| p.slot < ring).count()
+    };
+    rig.frames(29, 0.1);
+    assert_eq!(parents(&rig), 10, "alive at 2.9 s");
+    rig.frames(1, 0.75);
+    assert_eq!(parents(&rig), 0, "their life ended inside the long frame");
+    rig.frames(1, DT);
+    assert_eq!(rig.particles().len(), 10, "one child each");
+}
+
+/// The child ring and the event queue are part of the pool: a captured pool comes back with its event children and
+/// plays on as it did, and a reset pool fires nothing left from before.
+#[test]
+fn a_captured_pool_holds_its_event_children() {
+    let events = r#"events: [(on: Death, child: "child", count: 3)]"#;
+    let rig = || {
+        Rig::new(
+            system(events, 40, 0.25),
+            profile(),
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::ZERO,
+        )
+    };
+    let children = |rig: &Rig| {
+        let ring = rig.gpu.capacity();
+        rig.particles().iter().filter(|p| p.slot >= ring).count()
+    };
+    // The parents die at frame 16 or 17; their children come one frame later.
+    let mut plain = rig();
+    plain.frames(20, DT);
+    assert_eq!(children(&plain), 120);
+    let pool = plain.gpu.capture_pool();
+    plain.frames(160, DT);
+    assert_eq!(children(&plain), 0, "all children are gone");
+    plain.gpu.restore_pool(pool);
+    assert_eq!(children(&plain), 120, "and back");
+
+    let mut counts = Vec::new();
+    for at in 14..20 {
+        let mut held = rig();
+        held.frames(at, DT);
+        let pool = held.gpu.capture_pool();
+        let instances = held.scene.capture_instances();
+        held.frames(8, DT);
+        let first = children(&held);
+        held.gpu.restore_pool(pool);
+        assert!(held.scene.restore_instances(instances));
+        held.frames(8, DT);
+        counts.push((at, first, children(&held)));
+    }
+    assert!(
+        counts
+            .iter()
+            .all(|&(_, first, again)| first == 120 && again == first),
+        "{counts:?}"
+    );
+
+    for at in 14..20 {
+        let mut reset = rig();
+        reset.frames(at, DT);
+        reset.gpu.reset_pool();
+        let fresh = rig();
+        reset.scene = fresh.scene;
+        reset.frames(6, DT);
+        assert_eq!(
+            children(&reset),
+            0,
+            "reset at frame {at}: only new parents, still alive"
+        );
+    }
+}

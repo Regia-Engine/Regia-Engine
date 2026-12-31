@@ -512,6 +512,7 @@ mod tests {
             url: "https://example.org/p".into(),
             licence: "MIT".into(),
             copyright: "c".into(),
+            licence_text: None,
             commit: "abc".into(),
             files_from: vec!["a".into()],
             files_to: vec![
@@ -543,7 +544,7 @@ mod tests {
         };
         let all = [
             notice("Inter", "crates/regia_ui/assets/fonts/Inter-Regular.ttf"),
-            notice("Geist", "crates/regia_editor/assets/fonts/Geist-wght.ttf"),
+            notice("Geist", "crates/regia_style/assets/fonts/Geist-wght.ttf"),
             notice("Manual Mono", "book/theme/fonts/Mono.woff2"),
         ];
         let g = tree(&["regia_ui"]);

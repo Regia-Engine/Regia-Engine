@@ -204,6 +204,9 @@ fn any_os(_: &str) -> bool {
 fn linux(os: &str) -> bool {
     os == "linux"
 }
+fn linux_or_freebsd(os: &str) -> bool {
+    matches!(os, "linux" | "freebsd")
+}
 fn windows(os: &str) -> bool {
     os == "windows"
 }
@@ -233,7 +236,7 @@ pub const STEPS: &[Step] = &[
         id: "system_packages",
         consent: Consent::Admin,
         admin: true,
-        applies: linux,
+        applies: linux_or_freebsd,
         check: check_system_packages,
         action: never,
     },
@@ -241,7 +244,7 @@ pub const STEPS: &[Step] = &[
         id: "diagnostic_tools",
         consent: Consent::Admin,
         admin: true,
-        applies: linux,
+        applies: linux_or_freebsd,
         check: check_diagnostic_tools,
         action: never,
     },
@@ -307,7 +310,7 @@ pub const STEPS: &[Step] = &[
         admin: false,
         applies: any_os,
         check: check_android_sdk,
-        action: manual_android,
+        action: run_android_sdk,
     },
     Step {
         id: "platform_tools",
@@ -331,7 +334,7 @@ pub const STEPS: &[Step] = &[
         admin: false,
         applies: any_os,
         check: check_jdk,
-        action: manual_android,
+        action: run_jdk,
     },
     Step {
         id: "gradle",
@@ -339,7 +342,7 @@ pub const STEPS: &[Step] = &[
         admin: false,
         applies: any_os,
         check: check_gradle,
-        action: manual_android,
+        action: run_gradle,
     },
     Step {
         id: "cargo_ndk",
@@ -552,11 +555,11 @@ fn check_licence(ctx: &Ctx) -> StepView {
 // ---------------------------------------------------------------------------------------------
 // system packages
 
-/// One Linux distribution family's packages (`book/start/install.md` § 2 shows the same rows; a
+/// One Linux distribution family's packages, or FreeBSD's (`book/start/install.md` § 2 shows the same rows; a
 /// test keeps them equal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DistroPackages {
-    /// `debian`, `fedora` or `arch`.
+    /// `debian`, `fedora`, `arch` or `freebsd`.
     pub family: &'static str,
     /// The first cell of the book's table row.
     pub label: &'static str,
@@ -632,6 +635,23 @@ pub const DISTRO_PACKAGES: &[DistroPackages] = &[
         ],
         diagnostic: &["vulkan-tools", "spirv-tools"],
     },
+    // The base system has `cc` and neither `sudo` nor `curl` (which setup's downloads run): the
+    // command is for a root shell.
+    DistroPackages {
+        family: "freebsd",
+        label: "FreeBSD (as root)",
+        install: "pkg install",
+        build: &[
+            "pkgconf",
+            "alsa-lib",
+            "libxkbcommon",
+            "wayland",
+            "vulkan-loader",
+            "mesa-dri",
+            "curl",
+        ],
+        diagnostic: &["vulkan-tools", "spirv-tools"],
+    },
 ];
 
 /// The distribution family of `/etc/os-release` text (`ID`, then `ID_LIKE`).
@@ -651,6 +671,7 @@ pub fn distro_family(os_release: &str) -> Option<&'static DistroPackages> {
             "debian" | "ubuntu" | "linuxmint" | "pop" => "debian",
             "fedora" | "rhel" | "centos" => "fedora",
             "arch" | "manjaro" | "endeavouros" | "cachyos" | "steamos" => "arch",
+            "freebsd" => "freebsd",
             _ => return None,
         };
         DISTRO_PACKAGES.iter().find(|d| d.family == family)
@@ -664,7 +685,17 @@ fn distro_name(os_release: &str) -> String {
         .map_or_else(|| "Linux".to_string(), |v| v.trim_matches('"').to_string())
 }
 
-/// The `pkg-config` probe of the build headers.
+/// The `pkg-config` probe of the build headers on `os`.
+pub(crate) fn pkg_config_libs(os: &str) -> &'static [&'static str] {
+    if os == "freebsd" {
+        // FreeBSD's build links neither udev nor the C D-Bus library.
+        &["--exists", "alsa", "xkbcommon", "wayland-client"]
+    } else {
+        PKG_CONFIG_LIBS
+    }
+}
+
+/// The libraries [`pkg_config_libs`] asks for on Linux.
 pub(crate) const PKG_CONFIG_LIBS: &[&str] = &[
     "--exists",
     "alsa",
@@ -678,12 +709,19 @@ fn check_system_packages(ctx: &Ctx) -> StepView {
     let c = Consent::Admin;
     let release = ctx.host.os_release().unwrap_or_default();
     let compiler = ctx.host.probe("cc", &["--version"]).is_some();
-    let headers = ctx.host.probe("pkg-config", PKG_CONFIG_LIBS).is_some();
+    let headers = ctx
+        .host
+        .probe("pkg-config", pkg_config_libs(ctx.host.os()))
+        .is_some();
     let name = distro_name(&release);
     if compiler && headers {
         return StepView::done(c, format!("Compiler and build headers present ({name})"));
     }
-    let why = "the engine needs a C/C++ compiler and links ALSA, udev, D-Bus, xkbcommon and Wayland";
+    let why = if ctx.host.os() == "freebsd" {
+        "the engine links ALSA, xkbcommon and Wayland and draws with Vulkan; setup downloads with curl"
+    } else {
+        "the engine needs a C/C++ compiler and links ALSA, udev, D-Bus, xkbcommon and Wayland"
+    };
     let view = StepView::todo(c, format!("Install the compiler and build headers ({name})"))
         .sizes(None, None, false, None);
     match distro_family(&release) {
@@ -728,6 +766,9 @@ fn vendor_page(vendor: u32, os: &str) -> &'static str {
         (0x10de, _) => "https://www.nvidia.com/Download/index.aspx",
         (_, "linux") => {
             "your GPU's Vulkan driver from your distribution (Mesa: mesa-vulkan-drivers, vulkan-radeon or vulkan-intel; NVIDIA: the proprietary driver)"
+        }
+        (_, "freebsd") => {
+            "your GPU's Vulkan driver from packages (AMD and Intel: pkg install mesa-dri drm-kmod, then load the kernel module as drm-kmod's message says; NVIDIA: pkg install nvidia-driver)"
         }
         (0x1002, _) => "https://www.amd.com/en/support",
         (0x8086, _) => "https://www.intel.com/content/www/us/en/download-center/home.html",
@@ -895,6 +936,7 @@ pub fn host_triple(os: &str, arch: &str) -> String {
     match os {
         "windows" => format!("{arch}-pc-windows-msvc"),
         "macos" => format!("{arch}-apple-darwin"),
+        "freebsd" => format!("{arch}-unknown-freebsd"),
         _ => format!("{arch}-unknown-linux-gnu"),
     }
 }
@@ -1140,7 +1182,7 @@ fn install_rustup(ctx: &Ctx) -> Result<String, SetupError> {
     let triple = host_triple(os, ctx.host.arch());
     let name = exe(os, "rustup-init");
     let url = format!("https://static.rust-lang.org/rustup/dist/{triple}/{name}");
-    let dir = ctx.host.config_dir().join("downloads");
+    let dir = ctx.host.config_dir()?.join("downloads");
     let dest = dir.join(&name);
     let sum_file = dir.join(format!("{name}.sha256"));
     super::download::fetch(ctx.host, &format!("{url}.sha256"), &sum_file)?;
@@ -1282,6 +1324,18 @@ fn check_engine_archive(ctx: &Ctx) -> StepView {
     let index = ctx.answers.release_index.clone().unwrap_or_default();
     let size = |name: &str| index.iter().find(|f| f.name == name).map(|f| f.size);
     let (Some(t), Some(s)) = (size(&tools), size(&source)) else {
+        if let Some(base) = ctx.host.env(RELEASE_BASE_URL_ENV) {
+            let mut view = StepView::todo(
+                c,
+                format!(
+                    "Download release index, {source} and {tools} into {}",
+                    dir.display()
+                ),
+            )
+            .sizes(None, None, false, Some(dir.clone()));
+            view.source = Some(base);
+            return view;
+        }
         return StepView::todo(
             c,
             format!("Download the engine and tools archives into {}", dir.display()),
@@ -1297,7 +1351,11 @@ fn check_engine_archive(ctx: &Ctx) -> StepView {
         format!("Download and verify {source} and {tools} into {}", dir.display()),
     )
     .sizes(Some(t + s), Some((t + s) * 4), false, Some(dir.clone()));
-    view.source = Some("the release host".into());
+    view.source = Some(
+        ctx.host
+            .env(RELEASE_BASE_URL_ENV)
+            .unwrap_or_else(|| "the release host".into()),
+    );
     view
 }
 
@@ -1305,57 +1363,33 @@ fn check_engine_archive(ctx: &Ctx) -> StepView {
 pub const RELEASE_BASE_URL_ENV: &str = "REGIA_RELEASE_BASE_URL";
 
 /// Checks, downloads (when `REGIA_RELEASE_BASE_URL` is configured), verifies by BLAKE3+size, and
-/// unpacks the release engine source archive and host tools archive into `engine_dir` (ADR-13679).
+/// unpacks the release engine source archive and host tools archive into `engine_dir` through an
+/// atomic sibling stage with rollback on error (ADR-13679).
 fn run_engine_archive(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupError> {
     let engine = &ctx.answers.engine_dir;
-    let mut dirs: Vec<PathBuf> = vec![engine.clone()];
-    dirs.extend(engine.parent().map(Path::to_path_buf));
-    dirs.extend(ctx.host.regia_exe().parent().map(Path::to_path_buf));
-
-    // Verify any already-downloaded archives against the release index first; delete bad ones.
-    for file in ctx.answers.release_index.iter().flatten() {
-        let Some(path) = dirs.iter().map(|d| d.join(&file.name)).find(|p| p.is_file()) else {
-            continue;
-        };
-        let expect = super::download::Expect::Blake3 {
-            hash: file.blake3.clone(),
-            size: file.size,
-        };
-        if !super::download::matches(&path, &expect) {
-            let _ = std::fs::remove_file(&path);
-            return Err(SetupError::new(
-                "download_hash_mismatch",
-                format!(
-                    "{} does not match regia-release-hashes.txt; it was deleted",
-                    path.display()
-                ),
-                "download the archive again from the release host",
-            ));
-        }
-    }
-
     let version = regia_core::engine_version::CURRENT.to_string();
     let triple = host_triple(ctx.host.os(), ctx.host.arch());
     let tools_name = tools_archive_name(&version, &triple, ctx.host.os());
     let source_name = format!("regia-engine-{version}.tar.gz");
-    let index = ctx.answers.release_index.as_deref().unwrap_or(&[]);
-    let Some(source_entry) = index.iter().find(|f| f.name == source_name) else {
-        return Err(SetupError::new(
-            "archive_no_tools_for_host",
-            format!("{source_name} is not listed in regia-release-hashes.txt"),
-            "set install_from=source or provide regia-release-hashes.txt from the release",
-        ));
-    };
-    let Some(tools_entry) = index.iter().find(|f| f.name == tools_name) else {
-        return Err(SetupError::new(
-            "archive_no_tools_for_host",
-            format!("no {tools_name} is listed in regia-release-hashes.txt for this host"),
-            "set install_from=source",
-        ));
-    };
 
+    let mut dirs: Vec<PathBuf> = vec![engine.clone()];
+    dirs.extend(engine.parent().map(Path::to_path_buf));
+    dirs.extend(ctx.host.regia_exe().parent().map(Path::to_path_buf));
+
+    // The swap deletes the folder it replaces, so only an earlier unpacked release may be replaced.
+    // A source checkout also holds `crates/regia`: its history and local edits must never be
+    // deleted, even when a release build put a `bin/regia` into it. `.git` is a file in a worktree.
+    if engine.join(".git").exists() {
+        return Err(SetupError::new(
+            "engine_dir_not_empty",
+            format!("{} is a source checkout (it has .git)", engine.display()),
+            "choose an empty or new folder with `regia setup answers set engine_dir=...`",
+        ));
+    }
+    let unpacked_release = regia_cli::new_project::is_engine_dir(engine)
+        && engine.join("bin").join(exe(ctx.host.os(), "regia")).is_file();
     // Refuse unpacking into a non-empty folder containing unrelated files.
-    if engine.is_dir() && !regia_cli::new_project::is_engine_dir(engine) {
+    if engine.is_dir() && !unpacked_release {
         let allowed = [RELEASE_INDEX, source_name.as_str(), tools_name.as_str()];
         let unexpected = std::fs::read_dir(engine)
             .ok()
@@ -1377,6 +1411,69 @@ fn run_engine_archive(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<Strin
     }
 
     let base_url = ctx.host.env(RELEASE_BASE_URL_ENV);
+    let dl_dir = ctx.host.config_dir()?.join("downloads");
+
+    // Resolve the release index: use the local index if it lists both archives, otherwise fetch
+    // `regia-release-hashes.txt` from `REGIA_RELEASE_BASE_URL` into the downloads cache.
+    let mut fetched_index_text: Option<String> = None;
+    let mut index = ctx.answers.release_index.clone().unwrap_or_default();
+    let has_both = |idx: &[ReleaseFile]| {
+        idx.iter().any(|f| f.name == source_name) && idx.iter().any(|f| f.name == tools_name)
+    };
+    if !has_both(&index)
+        && let Some(base) = base_url.as_deref()
+    {
+        let idx_url = format!("{}/{}", base.trim_end_matches('/'), RELEASE_INDEX);
+        let idx_dest = dl_dir.join(RELEASE_INDEX);
+        super::download::fetch(ctx.host, &idx_url, &idx_dest)?;
+        let text = std::fs::read_to_string(&idx_dest).map_err(|err| {
+            SetupError::new(
+                "download_failed",
+                format!("cannot read downloaded {}: {err}", idx_dest.display()),
+                "run the step again",
+            )
+        })?;
+        index = parse_release_index(&text);
+        fetched_index_text = Some(text);
+    }
+
+    // Verify any already-downloaded local archives against the release index first; delete bad ones.
+    for file in &index {
+        let Some(path) = dirs.iter().map(|d| d.join(&file.name)).find(|p| p.is_file()) else {
+            continue;
+        };
+        let expect = super::download::Expect::Blake3 {
+            hash: file.blake3.clone(),
+            size: file.size,
+        };
+        if !super::download::matches(&path, &expect) {
+            let _ = std::fs::remove_file(&path);
+            return Err(SetupError::new(
+                "download_hash_mismatch",
+                format!(
+                    "{} does not match regia-release-hashes.txt; it was deleted",
+                    path.display()
+                ),
+                "download the archive again from the release host",
+            ));
+        }
+    }
+
+    let Some(source_entry) = index.iter().find(|f| f.name == source_name) else {
+        return Err(SetupError::new(
+            "archive_no_tools_for_host",
+            format!("{source_name} is not listed in regia-release-hashes.txt"),
+            "set install_from=source or provide regia-release-hashes.txt from the release",
+        ));
+    };
+    let Some(tools_entry) = index.iter().find(|f| f.name == tools_name) else {
+        return Err(SetupError::new(
+            "archive_no_tools_for_host",
+            format!("no {tools_name} is listed in regia-release-hashes.txt for this host"),
+            "set install_from=source",
+        ));
+    };
+
     let resolve_archive = |entry: &ReleaseFile| -> Result<PathBuf, SetupError> {
         if let Some(existing) = dirs.iter().map(|d| d.join(&entry.name)).find(|p| p.is_file()) {
             return Ok(existing);
@@ -1392,7 +1489,7 @@ fn run_engine_archive(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<Strin
             ));
         };
         let url = format!("{}/{}", base.trim_end_matches('/'), entry.name);
-        let dest = engine.join(&entry.name);
+        let dest = dl_dir.join(&entry.name);
         let expect = super::download::Expect::Blake3 {
             hash: entry.blake3.clone(),
             size: entry.size,
@@ -1404,8 +1501,12 @@ fn run_engine_archive(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<Strin
     let source_path = resolve_archive(source_entry)?;
     let tools_path = resolve_archive(tools_entry)?;
 
-    super::archive::unpack_archive(&source_path, engine, true, None)?;
-    let bin_dir = engine.join("bin");
+    // Unpack and validate completely inside a sibling staging directory before touching `engine`.
+    // Any unpack or validation failure drops `stage`, leaving a fresh `engine` absent and an
+    // existing `engine` untouched.
+    let stage = super::archive::StageDir::beside(engine, "engine")?;
+    super::archive::unpack_archive(&source_path, stage.path(), true, None)?;
+    let bin_dir = stage.path().join("bin");
     super::archive::unpack_archive(&tools_path, &bin_dir, true, Some("bin"))?;
 
     // Check optional tools VERSION marker against the source/current version.
@@ -1419,7 +1520,8 @@ fn run_engine_archive(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<Strin
             ));
         }
     }
-    if !regia_cli::new_project::is_engine_dir(engine) || !bin_dir.join(exe(ctx.host.os(), "regia")).is_file()
+    if !regia_cli::new_project::is_engine_dir(stage.path())
+        || !bin_dir.join(exe(ctx.host.os(), "regia")).is_file()
     {
         return Err(SetupError::new(
             "setup_step_failed",
@@ -1430,6 +1532,14 @@ fn run_engine_archive(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<Strin
             "check the release archives against regia-release-hashes.txt",
         ));
     }
+    // Keep the release index inside the committed engine folder for future plan checks.
+    if let Some(text) = fetched_index_text {
+        let _ = std::fs::write(stage.path().join(RELEASE_INDEX), text);
+    } else if engine.join(RELEASE_INDEX).is_file() && !stage.path().join(RELEASE_INDEX).is_file() {
+        let _ = std::fs::copy(engine.join(RELEASE_INDEX), stage.path().join(RELEASE_INDEX));
+    }
+
+    stage.commit_replace(engine)?;
     installed.push(Installed {
         kind: "engine_dir",
         path: Some(engine.clone()),
@@ -1577,6 +1687,21 @@ fn path_dirs(ctx: &Ctx) -> Vec<PathBuf> {
     {
         dirs.push(home.join("bin"));
     }
+    for item in &ctx.state.installed {
+        let Some(path) = &item.path else { continue };
+        match item.kind.as_str() {
+            "android_sdk" | "jdk" | "gradle" => {
+                let bin = path.join("bin");
+                if bin.is_dir() && !dirs.contains(&bin) {
+                    dirs.push(bin);
+                }
+            }
+            "zig" if path.is_dir() && !dirs.contains(path) => {
+                dirs.push(path.clone());
+            }
+            _ => {}
+        }
+    }
     dirs
 }
 
@@ -1587,15 +1712,30 @@ fn on_env_path(ctx: &Ctx, dir: &Path) -> bool {
         .is_some_and(|p| p.split(sep).any(|e| Path::new(e) == dir))
 }
 
-fn windows_path_command(dirs: &[PathBuf]) -> String {
-    let joined = dirs
+/// Command the user can paste to prepend `dirs` to the Windows user Path.
+///
+/// The script is UTF-16LE base64 (`-EncodedCommand`). A quote, dollar or backtick in a
+/// directory stays inside the script as data. The setup run path does not paste this string:
+/// it writes the new Path through `REGIA_SETUP_NEW_PATH`.
+pub(super) fn windows_path_command(dirs: &[PathBuf]) -> String {
+    let mut joined = dirs
         .iter()
         .map(|d| d.display().to_string())
         .collect::<Vec<_>>()
         .join(";");
-    format!(
-        "powershell -NoProfile -Command \"[Environment]::SetEnvironmentVariable('Path', '{joined};' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')\""
-    )
+    joined.push(';');
+    // `'` is the only character that ends a PowerShell single-quoted literal; it is written twice.
+    let quoted = format!("'{}'", joined.replace('\'', "''"));
+    let script = format!(
+        "[Environment]::SetEnvironmentVariable('Path', {quoted} + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+    );
+    let mut utf16le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16le);
+    format!("powershell -NoProfile -EncodedCommand {encoded}")
 }
 
 fn windows_path_contains(path_list: &str, dir: &Path) -> bool {
@@ -1609,7 +1749,7 @@ fn windows_path_contains(path_list: &str, dir: &Path) -> bool {
         .any(|entry| entry.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase() == want)
 }
 
-fn windows_user_path(host: &dyn Host) -> Option<String> {
+pub(super) fn windows_user_path(host: &dyn Host) -> Option<String> {
     host.probe(
         "powershell",
         &[
@@ -1670,7 +1810,14 @@ fn run_path(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupEr
     let unknown =
         |fix: String| SetupError::new("path_profile_unknown", "no shell profile this step knows", fix);
     if ctx.host.os() == "windows" {
-        let existing = windows_user_path(ctx.host).unwrap_or_default();
+        // A failed Get is not an empty Path: writing from "" would replace the user's Path.
+        let Some(existing) = windows_user_path(ctx.host) else {
+            return Err(SetupError::new(
+                "setup_step_failed",
+                "cannot read the Windows user Path",
+                "check that PowerShell can read [Environment]::GetEnvironmentVariable('Path', 'User') and retry",
+            ));
+        };
         let missing: Vec<String> = dirs
             .iter()
             .filter(|d| !windows_path_contains(&existing, d))
@@ -1681,7 +1828,8 @@ fn run_path(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupEr
             let updated = if existing.trim().is_empty() {
                 added.clone()
             } else {
-                format!("{added};{}", existing.trim().trim_start_matches(';'))
+                // Entries the user has, empty ones included, stay exactly as they are.
+                format!("{added};{existing}")
             };
             let args: Vec<String> = vec![
                 "-NoProfile".into(),
@@ -1741,6 +1889,49 @@ fn run_path(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupEr
 // ---------------------------------------------------------------------------------------------
 // Android, Windows cross, Deck
 
+/// Environment variable naming a base URL for downloading third-party toolchain archives
+/// (`android_sdk`, `jdk`, `gradle`, `zig`) together with `<archive>.sha256` sidecars.
+pub const TOOLCHAIN_BASE_URL_ENV: &str = "REGIA_TOOLCHAIN_BASE_URL";
+
+/// Pinned Android SDK command-line tools revision.
+const ANDROID_CMDLINE_REV: &str = "11076708";
+/// Pinned Gradle version installed by the `gradle` step.
+const GRADLE_VERSION: &str = "8.10.2";
+/// Pinned Zig version installed by the `deck` step.
+const ZIG_VERSION: &str = "0.14.1";
+
+/// User-level folder where `regia setup` installs managed third-party toolchains (`jdk`,
+/// `gradle`, `zig`), so it never touches system directories or user-managed installs.
+pub fn managed_tools_dir(host: &dyn Host) -> Option<PathBuf> {
+    match host.os() {
+        "windows" => host
+            .env("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| super::answers::home(host).map(|h| h.join("AppData").join("Local")))
+            .map(|d| d.join("Regia").join("tools")),
+        "macos" => super::answers::home(host).map(|h| h.join("Regia").join("tools")),
+        _ => host
+            .env("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute())
+            .or_else(|| super::answers::home(host).map(|h| h.join(".local").join("share")))
+            .map(|d| d.join("regia").join("tools")),
+    }
+}
+
+/// Default user-level Android SDK folder when neither `ANDROID_HOME` nor `ANDROID_SDK_ROOT` is set.
+fn default_android_sdk_dir(host: &dyn Host) -> Option<PathBuf> {
+    match host.os() {
+        "windows" => host
+            .env("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| super::answers::home(host).map(|h| h.join("AppData").join("Local")))
+            .map(|d| d.join("Android").join("Sdk")),
+        "macos" => super::answers::home(host).map(|h| h.join("Library").join("Android").join("sdk")),
+        _ => super::answers::home(host).map(|h| h.join("Android").join("Sdk")),
+    }
+}
+
 fn android_skip(ctx: &Ctx) -> Option<StepView> {
     (!ctx.answers.has_target("android"))
         .then(|| StepView::skipped(Consent::Download, "Android is not a target (targets)"))
@@ -1751,15 +1942,341 @@ fn sdk_dir(ctx: &Ctx) -> Option<PathBuf> {
         .env("ANDROID_HOME")
         .or_else(|| ctx.host.env("ANDROID_SDK_ROOT"))
         .map(PathBuf::from)
+        .or_else(|| default_android_sdk_dir(ctx.host).filter(|d| d.is_dir()))
 }
 
-fn android_manual(view: StepView, what: &str) -> StepView {
-    view.problem(
-        "setup_step_manual",
-        format!(
-            "install {what} as book/start/install.md § 5 shows; `regia doctor --platform android` checks it"
-        ),
+fn target_sdk_dir(ctx: &Ctx) -> Result<PathBuf, SetupError> {
+    ctx.host
+        .env("ANDROID_HOME")
+        .or_else(|| ctx.host.env("ANDROID_SDK_ROOT"))
+        .map(PathBuf::from)
+        .or_else(|| default_android_sdk_dir(ctx.host))
+        .ok_or_else(|| {
+            SetupError::new(
+                "setup_step_failed",
+                "no home directory for the Android SDK",
+                "set HOME (USERPROFILE on Windows) or ANDROID_HOME",
+            )
+        })
+}
+
+fn bat(os: &str, name: &str) -> String {
+    if os == "windows" {
+        format!("{name}.bat")
+    } else {
+        name.to_string()
+    }
+}
+
+struct ToolchainSpec {
+    label: &'static str,
+    installed_kind: &'static str,
+    installed_value: String,
+    archive_name: String,
+    default_url: String,
+    url_env: &'static str,
+    sha256_env: &'static str,
+    dest: PathBuf,
+    expected_rel_bin: PathBuf,
+}
+
+/// Whether `name` is the plain file name of an archive this step can unpack.
+///
+/// The name comes from a vendor's document or URL and is joined onto the download folder, so a
+/// name with a separator, a drive or a parent step is refused.
+pub(super) fn is_archive_file_name(name: &str) -> bool {
+    if name.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".tar")
+}
+
+/// Last path segment of `url` when it is an archive name; otherwise `fallback`.
+///
+/// Query strings are stripped. The Adoptium binary endpoint ends in `eclipse`, which is not an
+/// archive name, so the caller supplies the managed archive name instead.
+pub(super) fn local_archive_file_name(url: &str, fallback: &str) -> String {
+    let segment = url.split('?').next().unwrap_or("");
+    let name = segment.rsplit('/').next().unwrap_or("");
+    if is_archive_file_name(name) {
+        name.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn valid_sha256_hex(text: &str) -> Option<String> {
+    let hash = text.trim().to_ascii_lowercase();
+    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+/// Adoptium latest-assets document: `(link, sha256, archive file name)` from the first asset.
+///
+/// The assets list carries `package.link`, `package.name` and `package.checksum`. The binary
+/// endpoint's last segment is `eclipse` and `{that url}.sha256` is not a checksum file.
+pub(super) fn parse_adoptium_asset(text: &str) -> Option<(String, String, String)> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let package = value.as_array()?.first()?.pointer("/binary/package")?;
+    let link = package.get("link")?.as_str()?.to_string();
+    let name = package.get("name")?.as_str()?;
+    if !is_archive_file_name(name) {
+        return None;
+    }
+    let checksum = valid_sha256_hex(package.get("checksum")?.as_str()?)?;
+    Some((link, checksum, name.to_string()))
+}
+
+/// Zig download index entry for `version` and `{arch}-{os}`: `(tarball url, shasum)`.
+///
+/// Index keys are `{arch}-{os}` (for example `x86_64-linux`). The tarball name follows that
+/// order. The index publishes `shasum`; there is no `.sha256` file beside the tarball.
+pub(super) fn parse_zig_index(text: &str, version: &str, target: &str) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let entry = value.get(version)?.get(target)?;
+    let url = entry.get("tarball")?.as_str()?.to_string();
+    if !is_archive_file_name(&local_archive_file_name(&url, "")) {
+        return None;
+    }
+    let sha = valid_sha256_hex(entry.get("shasum")?.as_str()?)?;
+    Some((url, sha))
+}
+
+fn adoptium_assets_url(os: &str, arch: &str) -> String {
+    let adoptium_os = match os {
+        "macos" => "mac",
+        other => other,
+    };
+    let adoptium_arch = match arch {
+        "x86_64" => "x64",
+        other => other,
+    };
+    format!(
+        "https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture={adoptium_arch}&image_type=jdk&os={adoptium_os}&vendor=eclipse"
     )
+}
+
+fn fetch_vendor_text(host: &dyn Host, url: &str, file_name: &str) -> Result<String, SetupError> {
+    let dest = host.config_dir()?.join("downloads").join(file_name);
+    super::download::fetch(host, url, &dest)?;
+    let text = match std::fs::read_to_string(&dest) {
+        Ok(text) => text,
+        Err(err) => {
+            let _ = std::fs::remove_file(&dest);
+            return Err(SetupError::new(
+                "download_failed",
+                format!("cannot read {url}: {err}"),
+                "check the network connection and run the step again",
+            ));
+        }
+    };
+    let _ = std::fs::remove_file(&dest);
+    Ok(text)
+}
+
+struct ResolvedToolchain {
+    url: String,
+    file_name: String,
+    /// Set when the digest is already known. `None` means fetch `{url}.sha256`.
+    sha256: Option<String>,
+}
+
+fn sha_from_env(host: &dyn Host, key: &str) -> Option<String> {
+    host.env(key).map(|h| h.trim().to_ascii_lowercase())
+}
+
+fn resolve_toolchain(ctx: &Ctx, spec: &ToolchainSpec) -> Result<ResolvedToolchain, SetupError> {
+    if let Some(explicit) = ctx.host.env(spec.url_env) {
+        return Ok(ResolvedToolchain {
+            file_name: local_archive_file_name(&explicit, &spec.archive_name),
+            sha256: sha_from_env(ctx.host, spec.sha256_env),
+            url: explicit,
+        });
+    }
+    if let Some(base) = ctx.host.env(TOOLCHAIN_BASE_URL_ENV) {
+        let url = format!("{}/{}", base.trim_end_matches('/'), spec.archive_name);
+        return Ok(ResolvedToolchain {
+            url,
+            file_name: spec.archive_name.clone(),
+            sha256: sha_from_env(ctx.host, spec.sha256_env),
+        });
+    }
+    match spec.label {
+        "jdk" => {
+            let index = adoptium_assets_url(ctx.host.os(), ctx.host.arch());
+            let text = fetch_vendor_text(ctx.host, &index, "adoptium-jdk-21.json")?;
+            let (link, checksum, name) = parse_adoptium_asset(&text).ok_or_else(|| {
+                SetupError::new(
+                    "download_failed",
+                    "Adoptium assets list did not contain a JDK archive link, name and SHA-256",
+                    "set REGIA_JDK_URL to an archive and REGIA_JDK_SHA256 to its digest, or set REGIA_TOOLCHAIN_BASE_URL",
+                )
+            })?;
+            Ok(ResolvedToolchain {
+                url: link,
+                file_name: name,
+                sha256: Some(sha_from_env(ctx.host, spec.sha256_env).unwrap_or(checksum)),
+            })
+        }
+        "zig" => {
+            let index = "https://ziglang.org/download/index.json";
+            let text = fetch_vendor_text(ctx.host, index, "zig-download-index.json")?;
+            let target = format!("{}-{}", ctx.host.arch(), ctx.host.os());
+            let (link, checksum) = parse_zig_index(&text, ZIG_VERSION, &target).ok_or_else(|| {
+                SetupError::new(
+                    "download_failed",
+                    format!("Zig download index has no {ZIG_VERSION} archive for {target}"),
+                    "set REGIA_ZIG_URL to an archive and REGIA_ZIG_SHA256 to its digest, or set REGIA_TOOLCHAIN_BASE_URL",
+                )
+            })?;
+            Ok(ResolvedToolchain {
+                file_name: local_archive_file_name(&link, &spec.archive_name),
+                sha256: Some(sha_from_env(ctx.host, spec.sha256_env).unwrap_or(checksum)),
+                url: link,
+            })
+        }
+        "android_sdk" => {
+            // Google publishes no SHA-256 sidecar beside the command-line tools zip.
+            let Some(raw) = ctx.host.env(spec.sha256_env) else {
+                return Err(SetupError::new(
+                    "download_failed",
+                    "Google does not publish a SHA-256 sidecar for the Android command-line tools archive",
+                    "set REGIA_ANDROID_SDK_SHA256 to the archive's SHA-256, or set REGIA_TOOLCHAIN_BASE_URL (or REGIA_ANDROID_SDK_URL) to a mirror that publishes <archive>.sha256",
+                ));
+            };
+            let sha = valid_sha256_hex(&raw).ok_or_else(|| {
+                SetupError::new(
+                    "download_failed",
+                    "REGIA_ANDROID_SDK_SHA256 is not a 64-digit hex SHA-256",
+                    "set REGIA_ANDROID_SDK_SHA256 to the archive's lowercase SHA-256 hex digest",
+                )
+            })?;
+            Ok(ResolvedToolchain {
+                url: spec.default_url.clone(),
+                file_name: spec.archive_name.clone(),
+                sha256: Some(sha),
+            })
+        }
+        _ => Ok(ResolvedToolchain {
+            file_name: local_archive_file_name(&spec.default_url, &spec.archive_name),
+            sha256: sha_from_env(ctx.host, spec.sha256_env),
+            url: spec.default_url.clone(),
+        }),
+    }
+}
+
+fn fetch_sha256_sidecar(host: &dyn Host, url: &str, sum_file: &Path) -> Result<String, SetupError> {
+    let sum_url = format!("{url}.sha256");
+    super::download::fetch(host, &sum_url, sum_file)?;
+    let text = match std::fs::read_to_string(sum_file) {
+        Ok(text) => text,
+        Err(err) => {
+            let _ = std::fs::remove_file(sum_file);
+            return Err(SetupError::new(
+                "download_failed",
+                format!("cannot read {}: {err}", sum_file.display()),
+                "verify the toolchain archive checksum file and retry",
+            ));
+        }
+    };
+    let _ = std::fs::remove_file(sum_file);
+    let token = text.split_whitespace().next().and_then(valid_sha256_hex);
+    token.ok_or_else(|| {
+        SetupError::new(
+            "download_failed",
+            format!("{sum_url} does not contain a valid SHA-256 hex digest"),
+            "verify the toolchain archive checksum file and retry",
+        )
+    })
+}
+
+fn fetch_and_unpack_toolchain(
+    ctx: &Ctx,
+    spec: &ToolchainSpec,
+    installed: &mut Vec<Installed>,
+) -> Result<String, SetupError> {
+    let resolved = resolve_toolchain(ctx, spec)?;
+    let dl_dir = ctx.host.config_dir()?.join("downloads");
+    let archive_file_name = resolved.file_name.as_str();
+    let archive_dest = dl_dir.join(archive_file_name);
+
+    let expected_sha = if let Some(hash) = resolved.sha256 {
+        hash
+    } else {
+        let sum_file = dl_dir.join(format!("{archive_file_name}.sha256"));
+        fetch_sha256_sidecar(ctx.host, &resolved.url, &sum_file)?
+    };
+
+    super::download::fetch_checked(
+        ctx.host,
+        &resolved.url,
+        &archive_dest,
+        &super::download::Expect::Sha256(expected_sha),
+    )?;
+
+    // Unpack into a sibling staging dir and validate the expected binary before committing.
+    let stage = super::archive::StageDir::beside(&spec.dest, spec.label)?;
+    let unpack_src = if archive_file_name.to_ascii_lowercase().ends_with(".tar.xz") {
+        let xz_stage = super::archive::StageDir::beside(&spec.dest, "xz")?;
+        let xz_copy = xz_stage.path().join(archive_file_name);
+        std::fs::copy(&archive_dest, &xz_copy).map_err(|err| {
+            SetupError::new(
+                "setup_step_failed",
+                format!("cannot stage {}: {err}", archive_dest.display()),
+                "check disk space and retry",
+            )
+        })?;
+        ok_stdout(
+            ctx.host,
+            CommandSpec::action("xz", &["-d".into(), "-f".into(), xz_copy.display().to_string()]),
+        )?;
+        let tar_path = xz_copy.with_extension("");
+        super::archive::unpack_archive(&tar_path, stage.path(), true, None)?;
+        None
+    } else {
+        Some(&archive_dest)
+    };
+    if let Some(src) = unpack_src {
+        super::archive::unpack_archive(src, stage.path(), true, None)?;
+    }
+
+    if !stage.path().join(&spec.expected_rel_bin).is_file() {
+        return Err(SetupError::new(
+            "setup_step_failed",
+            format!(
+                "unpacked {} archive did not contain {}",
+                spec.label,
+                spec.expected_rel_bin.display()
+            ),
+            "check the downloaded archive and retry",
+        ));
+    }
+
+    stage.commit_replace(&spec.dest)?;
+    let _ = std::fs::remove_file(&archive_dest);
+    installed.push(Installed {
+        kind: spec.installed_kind,
+        path: Some(spec.dest.clone()),
+        value: Some(spec.installed_value.clone()),
+    });
+    Ok(format!("installed {} into {}", spec.label, spec.dest.display()))
+}
+
+fn android_cmdline_archive(os: &str) -> String {
+    let tag = match os {
+        "windows" => "win",
+        "macos" => "mac",
+        _ => "linux",
+    };
+    format!("commandlinetools-{tag}-{ANDROID_CMDLINE_REV}_latest.zip")
 }
 
 fn check_android_sdk(ctx: &Ctx) -> StepView {
@@ -1767,25 +2284,44 @@ fn check_android_sdk(ctx: &Ctx) -> StepView {
         return v;
     }
     let c = Consent::Download;
-    match sdk_dir(ctx) {
-        Some(sdk) if sdk.join("cmdline-tools").is_dir() || sdk.join("platforms").is_dir() => {
-            StepView::done(c, format!("Android SDK in {}", sdk.display()))
-        }
-        _ => {
-            let volume = super::answers::home(ctx.host);
-            let mut v = android_manual(
-                StepView::todo(c, "Android SDK command-line tools, a platform and build-tools").sizes(
-                    Some(700 * MB),
-                    Some(1500 * MB),
-                    true,
-                    volume,
-                ),
-                "the Android SDK command-line tools",
-            );
-            v.source = Some("https://dl.google.com/android/repository".into());
-            v
-        }
+    if let Some(sdk) = sdk_dir(ctx)
+        && (sdk.join("cmdline-tools").is_dir() || sdk.join("platforms").is_dir())
+    {
+        return StepView::done(c, format!("Android SDK in {}", sdk.display()));
     }
+    let volume = target_sdk_dir(ctx)
+        .ok()
+        .or_else(|| super::answers::home(ctx.host));
+    let mut v = StepView::todo(c, "Android SDK command-line tools").sizes(
+        Some(150 * MB),
+        Some(400 * MB),
+        true,
+        volume,
+    );
+    v.source = Some(
+        ctx.host
+            .env(TOOLCHAIN_BASE_URL_ENV)
+            .unwrap_or_else(|| "https://dl.google.com/android/repository".into()),
+    );
+    v
+}
+
+fn run_android_sdk(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupError> {
+    let sdk = target_sdk_dir(ctx)?;
+    let archive_name = android_cmdline_archive(ctx.host.os());
+    let dest = sdk.join("cmdline-tools").join("latest");
+    let spec = ToolchainSpec {
+        label: "android_sdk",
+        installed_kind: "android_sdk",
+        installed_value: ANDROID_CMDLINE_REV.into(),
+        default_url: format!("https://dl.google.com/android/repository/{archive_name}"),
+        archive_name,
+        url_env: "REGIA_ANDROID_SDK_URL",
+        sha256_env: "REGIA_ANDROID_SDK_SHA256",
+        dest,
+        expected_rel_bin: PathBuf::from("bin").join(bat(ctx.host.os(), "sdkmanager")),
+    };
+    fetch_and_unpack_toolchain(ctx, &spec, installed)
 }
 
 fn check_platform_tools(ctx: &Ctx) -> StepView {
@@ -1797,15 +2333,16 @@ fn check_platform_tools(ctx: &Ctx) -> StepView {
     if adb.as_ref().is_some_and(|a| a.is_file()) || ctx.host.probe("adb", &["version"]).is_some() {
         return StepView::done(c, "Android platform-tools (adb)");
     }
-    android_manual(
-        StepView::todo(c, "Android platform-tools (adb)").sizes(
-            Some(15 * MB),
-            Some(45 * MB),
-            true,
-            super::answers::home(ctx.host),
-        ),
-        "platform-tools (`sdkmanager platform-tools`)",
-    )
+    let mut v = StepView::todo(c, "Android platform-tools (adb)").sizes(
+        Some(15 * MB),
+        Some(45 * MB),
+        true,
+        target_sdk_dir(ctx)
+            .ok()
+            .or_else(|| super::answers::home(ctx.host)),
+    );
+    v.source = Some("https://dl.google.com/android/repository".into());
+    v
 }
 
 fn ndk_major(name: &str) -> Option<u32> {
@@ -1833,15 +2370,33 @@ fn check_android_ndk(ctx: &Ctx) -> StepView {
     if explicit.is_some() || under_sdk.is_some() {
         return StepView::done(c, "Android NDK r27 or newer");
     }
-    android_manual(
-        StepView::todo(c, "Android NDK r27 or newer").sizes(
-            Some(1800 * MB),
-            Some(4500 * MB),
-            true,
-            super::answers::home(ctx.host),
-        ),
-        "an NDK r27 or newer (`sdkmanager \"ndk;27.0.12077973\"`)",
-    )
+    let mut v = StepView::todo(c, "Android NDK r27 or newer").sizes(
+        Some(1800 * MB),
+        Some(4500 * MB),
+        true,
+        target_sdk_dir(ctx)
+            .ok()
+            .or_else(|| super::answers::home(ctx.host)),
+    );
+    v.source = Some("https://dl.google.com/android/repository".into());
+    v
+}
+
+fn java_major(host: &dyn Host, program: &str) -> Option<u32> {
+    let out = host
+        .spawn(&CommandSpec::check(program, &["-version"]))
+        .ok()
+        .filter(|o| o.success)?;
+    crate::android::toolchain::parse_java_major(&format!("{}\n{}", out.stderr, out.stdout))
+}
+
+fn managed_jdk_dir(host: &dyn Host) -> Option<PathBuf> {
+    managed_tools_dir(host).map(|d| d.join("jdk"))
+}
+
+fn jdk_archive_name(os: &str, arch: &str) -> String {
+    let ext = if os == "windows" { "zip" } else { "tar.gz" };
+    format!("temurin-jdk-21-{os}-{arch}.{ext}")
 }
 
 fn check_jdk(ctx: &Ctx) -> StepView {
@@ -1849,28 +2404,64 @@ fn check_jdk(ctx: &Ctx) -> StepView {
         return v;
     }
     let c = Consent::Download;
-    let version = ctx
-        .host
-        .spawn(&CommandSpec::check("java", &["-version"]))
-        .ok()
-        .filter(|o| o.success);
-    let major = version.and_then(|o| {
-        let text = format!("{}{}", o.stdout, o.stderr);
-        let quoted = text.split('"').nth(1)?.to_string();
-        quoted.split('.').next()?.parse::<u32>().ok()
-    });
-    if major.is_some_and(|m| m >= 17) {
+    if java_major(ctx.host, "java").is_some_and(|m| m >= 17) {
         return StepView::done(c, "JDK 17 or newer");
     }
-    android_manual(
-        StepView::todo(c, "A JDK 17 or newer").sizes(
-            Some(200 * MB),
-            Some(350 * MB),
-            true,
-            super::answers::home(ctx.host),
-        ),
-        "a JDK 17 or newer",
-    )
+    if let Some(dir) = managed_jdk_dir(ctx.host) {
+        let bin = dir.join("bin").join(exe(ctx.host.os(), "java"));
+        let recorded = ctx
+            .state
+            .installed
+            .iter()
+            .any(|i| i.kind == "jdk" && i.path.as_deref() == Some(dir.as_path()));
+        if bin.is_file()
+            && (recorded || java_major(ctx.host, &bin.display().to_string()).is_some_and(|m| m >= 17))
+        {
+            return StepView::done(c, format!("JDK 21 in {}", dir.display()));
+        }
+    }
+    let mut v = StepView::todo(c, "JDK 21 (Temurin, user-level)").sizes(
+        Some(200 * MB),
+        Some(350 * MB),
+        true,
+        managed_tools_dir(ctx.host).or_else(|| super::answers::home(ctx.host)),
+    );
+    v.source = Some(
+        ctx.host
+            .env(TOOLCHAIN_BASE_URL_ENV)
+            .unwrap_or_else(|| "https://api.adoptium.net".into()),
+    );
+    v
+}
+
+fn run_jdk(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupError> {
+    let dest = managed_jdk_dir(ctx.host).ok_or_else(|| {
+        SetupError::new(
+            "setup_step_failed",
+            "no home directory for JDK",
+            "set HOME (USERPROFILE on Windows)",
+        )
+    })?;
+    let archive_name = jdk_archive_name(ctx.host.os(), ctx.host.arch());
+    // Used only when an explicit URL or toolchain mirror is set. With neither, the assets list
+    // supplies the archive link, file name and SHA-256 (the binary endpoint is not an archive).
+    let default_url = adoptium_assets_url(ctx.host.os(), ctx.host.arch());
+    let spec = ToolchainSpec {
+        label: "jdk",
+        installed_kind: "jdk",
+        installed_value: "21".into(),
+        archive_name,
+        default_url,
+        url_env: "REGIA_JDK_URL",
+        sha256_env: "REGIA_JDK_SHA256",
+        dest,
+        expected_rel_bin: PathBuf::from("bin").join(exe(ctx.host.os(), "java")),
+    };
+    fetch_and_unpack_toolchain(ctx, &spec, installed)
+}
+
+fn managed_gradle_dir(host: &dyn Host) -> Option<PathBuf> {
+    managed_tools_dir(host).map(|d| d.join("gradle"))
 }
 
 fn check_gradle(ctx: &Ctx) -> StepView {
@@ -1881,44 +2472,83 @@ fn check_gradle(ctx: &Ctx) -> StepView {
     if ctx.host.probe("gradle", &["--version"]).is_some() {
         return StepView::done(c, "Gradle");
     }
-    android_manual(
-        StepView::todo(c, "Gradle").sizes(
-            Some(150 * MB),
-            Some(200 * MB),
-            true,
-            super::answers::home(ctx.host),
-        ),
-        "Gradle",
-    )
+    if let Some(dir) = managed_gradle_dir(ctx.host) {
+        let bin = dir.join("bin").join(bat(ctx.host.os(), "gradle"));
+        let recorded = ctx
+            .state
+            .installed
+            .iter()
+            .any(|i| i.kind == "gradle" && i.path.as_deref() == Some(dir.as_path()));
+        if bin.is_file()
+            && (recorded
+                || ctx
+                    .host
+                    .probe(&bin.display().to_string(), &["--version"])
+                    .is_some())
+        {
+            return StepView::done(c, format!("Gradle in {}", dir.display()));
+        }
+    }
+    let mut v = StepView::todo(c, format!("Gradle {GRADLE_VERSION} (user-level)")).sizes(
+        Some(150 * MB),
+        Some(200 * MB),
+        true,
+        managed_tools_dir(ctx.host).or_else(|| super::answers::home(ctx.host)),
+    );
+    v.source = Some(
+        ctx.host
+            .env(TOOLCHAIN_BASE_URL_ENV)
+            .unwrap_or_else(|| "https://services.gradle.org/distributions".into()),
+    );
+    v
+}
+
+fn run_gradle(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupError> {
+    let dest = managed_gradle_dir(ctx.host).ok_or_else(|| {
+        SetupError::new(
+            "setup_step_failed",
+            "no home directory for Gradle",
+            "set HOME (USERPROFILE on Windows)",
+        )
+    })?;
+    let archive_name = format!("gradle-{GRADLE_VERSION}-bin.zip");
+    let spec = ToolchainSpec {
+        label: "gradle",
+        installed_kind: "gradle",
+        installed_value: GRADLE_VERSION.into(),
+        default_url: format!("https://services.gradle.org/distributions/{archive_name}"),
+        archive_name,
+        url_env: "REGIA_GRADLE_URL",
+        sha256_env: "REGIA_GRADLE_SHA256",
+        dest,
+        expected_rel_bin: PathBuf::from("bin").join(bat(ctx.host.os(), "gradle")),
+    };
+    fetch_and_unpack_toolchain(ctx, &spec, installed)
 }
 
 /// Pinned Android NDK package installed by `sdkmanager` (r27+, matches book/start/install.md § 5).
 pub const ANDROID_NDK_PACKAGE: &str = "ndk;27.0.12077973";
 
-fn find_sdkmanager(ctx: &Ctx) -> Option<String> {
-    let bin_name = if ctx.host.os() == "windows" {
-        "sdkmanager.bat"
-    } else {
-        "sdkmanager"
-    };
+pub(super) fn find_sdkmanager(ctx: &Ctx) -> Option<String> {
+    let bin_name = bat(ctx.host.os(), "sdkmanager");
     if let Some(sdk) = sdk_dir(ctx) {
         let latest = sdk
             .join("cmdline-tools")
             .join("latest")
             .join("bin")
-            .join(bin_name);
+            .join(&bin_name);
         if latest.is_file() {
             return Some(latest.display().to_string());
         }
         if let Ok(entries) = std::fs::read_dir(sdk.join("cmdline-tools")) {
             for entry in entries.filter_map(Result::ok) {
-                let cand = entry.path().join("bin").join(bin_name);
+                let cand = entry.path().join("bin").join(&bin_name);
                 if cand.is_file() {
                     return Some(cand.display().to_string());
                 }
             }
         }
-        let legacy = sdk.join("tools").join("bin").join(bin_name);
+        let legacy = sdk.join("tools").join("bin").join(&bin_name);
         if legacy.is_file() {
             return Some(legacy.display().to_string());
         }
@@ -1937,7 +2567,7 @@ fn install_sdkmanager_package(
         return Err(SetupError::new(
             "setup_step_manual",
             format!("sdkmanager is not installed; cannot install `{package}` automatically"),
-            "install the Android SDK command-line tools as book/start/install.md § 5 shows and set ANDROID_HOME, then re-run this step",
+            "run the android_sdk step first (or install the Android SDK command-line tools as book/start/install.md § 5 shows and set ANDROID_HOME), then re-run this step",
         ));
     };
     let mut args = Vec::new();
@@ -1946,7 +2576,13 @@ fn install_sdkmanager_package(
         args.push(format!("--sdk_root={}", dir.display()));
     }
     args.push(package.to_string());
-    ok_stdout(ctx.host, CommandSpec::action(&sdkmanager, &args))?;
+    let mut spec = CommandSpec::action(&sdkmanager, &args);
+    if ctx.host.env("JAVA_HOME").is_none()
+        && let Some(jdk) = managed_jdk_dir(ctx.host).filter(|d| d.is_dir())
+    {
+        spec = spec.with_env("JAVA_HOME", &jdk.display().to_string());
+    }
+    ok_stdout(ctx.host, spec)?;
     installed.push(Installed {
         kind: "android_package",
         path: sdk,
@@ -1961,14 +2597,6 @@ fn run_platform_tools(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<Strin
 
 fn run_android_ndk(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupError> {
     install_sdkmanager_package(ctx, ANDROID_NDK_PACKAGE, installed)
-}
-
-fn manual_android(_ctx: &Ctx, _installed: &mut Vec<Installed>) -> Result<String, SetupError> {
-    Err(SetupError::new(
-        "setup_step_manual",
-        "this version of regia setup does not install the Android SDK command-line tools, JDK or Gradle itself",
-        "install them as book/start/install.md § 5 shows (user-level folders, no administrator rights), then run regia doctor --platform android",
-    ))
 }
 
 fn cargo_tool(ctx: &Ctx, sub: &str) -> bool {
@@ -2116,23 +2744,53 @@ fn run_windows_cross(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String
     Ok("installed cargo-xwin".into())
 }
 
+fn managed_zig_dir(host: &dyn Host) -> Option<PathBuf> {
+    managed_tools_dir(host).map(|d| d.join("zig"))
+}
+
+fn has_zig(ctx: &Ctx) -> bool {
+    if ctx.host.probe("zig", &["version"]).is_some() {
+        return true;
+    }
+    if let Some(dir) = managed_zig_dir(ctx.host) {
+        let bin = dir.join(exe(ctx.host.os(), "zig"));
+        let recorded = ctx
+            .state
+            .installed
+            .iter()
+            .any(|i| i.kind == "zig" && i.path.as_deref() == Some(dir.as_path()));
+        if bin.is_file() && (recorded || ctx.host.probe(&bin.display().to_string(), &["version"]).is_some()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_deck(ctx: &Ctx) -> StepView {
     let c = Consent::Download;
     if !ctx.answers.has_target("deck") {
         return StepView::skipped(c, "The Steam Deck is not a target (targets)");
     }
     let zigbuild = cargo_tool(ctx, "zigbuild");
-    let zig = ctx.host.probe("zig", &["version"]).is_some();
+    let zig = has_zig(ctx);
     if zigbuild && zig {
         return StepView::done(c, "cargo-zigbuild and zig");
     }
-    let mut v = StepView::todo(c, "cargo install cargo-zigbuild, and zig 0.14 or newer").sizes(
+    let mut v = StepView::todo(
+        c,
+        format!("cargo install cargo-zigbuild, and zig {ZIG_VERSION} (user-level)"),
+    )
+    .sizes(
         Some(80 * MB),
         Some(400 * MB),
         true,
-        cargo_home(ctx.host),
+        managed_tools_dir(ctx.host).or_else(|| cargo_home(ctx.host)),
     );
-    v.source = Some("https://crates.io and https://ziglang.org/download".into());
+    v.source = Some(
+        ctx.host
+            .env(TOOLCHAIN_BASE_URL_ENV)
+            .unwrap_or_else(|| "https://crates.io and https://ziglang.org/download".into()),
+    );
     v
 }
 
@@ -2140,14 +2798,35 @@ fn run_deck(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupEr
     if !cargo_tool(ctx, "zigbuild") {
         install_cargo_tool(ctx, "cargo-zigbuild", installed)?;
     }
-    if ctx.host.probe("zig", &["version"]).is_none() {
-        return Err(SetupError::new(
-            "setup_step_manual",
-            "this version of regia setup does not install zig itself",
-            "download zig 0.14 or newer from https://ziglang.org/download into a user folder and put it on PATH",
-        ));
+    if !has_zig(ctx) {
+        let dest = managed_zig_dir(ctx.host).ok_or_else(|| {
+            SetupError::new(
+                "setup_step_failed",
+                "no home directory for zig",
+                "set HOME (USERPROFILE on Windows)",
+            )
+        })?;
+        let os = ctx.host.os();
+        let arch = ctx.host.arch();
+        // Mirror archives keep `{os}-{arch}` and `.tar.gz` (`.zip` on Windows). The default
+        // download reads the index, whose keys and tarball names are `{arch}-{os}`.
+        let mirror_ext = if os == "windows" { "zip" } else { "tar.gz" };
+        let archive_name = format!("zig-{os}-{arch}-{ZIG_VERSION}.{mirror_ext}");
+        let default_url = "https://ziglang.org/download/index.json".to_string();
+        let spec = ToolchainSpec {
+            label: "zig",
+            installed_kind: "zig",
+            installed_value: ZIG_VERSION.into(),
+            archive_name,
+            default_url,
+            url_env: "REGIA_ZIG_URL",
+            sha256_env: "REGIA_ZIG_SHA256",
+            dest,
+            expected_rel_bin: PathBuf::from(exe(os, "zig")),
+        };
+        fetch_and_unpack_toolchain(ctx, &spec, installed)?;
     }
-    Ok("installed cargo-zigbuild".into())
+    Ok(format!("installed cargo-zigbuild and zig {ZIG_VERSION}"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2197,8 +2876,11 @@ fn recommended_tier_label(ctx: &Ctx) -> String {
 fn check_editor_prefs(ctx: &Ctx) -> StepView {
     let c = Consent::None;
     let rec = recommended_tier_label(ctx);
-    let path = ctx.host.config_dir().join("editor_prefs.ron");
-    let text = match std::fs::read_to_string(&path) {
+    let path = match ctx.host.config_dir() {
+        Ok(dir) => dir.join("editor_prefs.ron"),
+        Err(err) => return StepView::todo(c, format!("Name a settings folder: {err}")),
+    };
+    let text = match regia_core::regular_file::read_to_string(&path) {
         Ok(t) => t,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return StepView::done(c, format!("Editor quality: auto ({rec})"));
@@ -2235,8 +2917,8 @@ fn check_editor_prefs(ctx: &Ctx) -> StepView {
 }
 
 fn run_editor_prefs(ctx: &Ctx, _installed: &mut Vec<Installed>) -> Result<String, SetupError> {
-    let path = ctx.host.config_dir().join("editor_prefs.ron");
-    let mut doc = match std::fs::read_to_string(&path) {
+    let path = ctx.host.config_dir()?.join("editor_prefs.ron");
+    let mut doc = match regia_core::regular_file::read_to_string(&path) {
         Ok(text) => ron::from_str::<PrefRonFile>(&text).map_err(|err| {
             SetupError::new(
                 "setup_step_failed",
@@ -2353,7 +3035,7 @@ fn run_project(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, Setu
 }
 
 /// The launcher `regia run` builds and starts in `dir`: its package and binary names. `None` when
-/// the project has no `launcher/` (the net game template has a client and a server instead).
+/// the project has neither a `launcher/` nor a net game's client (a quick app).
 fn launcher(dir: &Path) -> Option<(String, String)> {
     let package = crate::commands::run::launcher_package(dir).ok()?;
     let bin = crate::commands::run::launcher_bin_name(dir).ok()?;
@@ -2611,7 +3293,7 @@ fn run_verify(ctx: &Ctx, _installed: &mut Vec<Installed>) -> Result<String, Setu
                 ));
             }
         }
-        let shot = ctx.host.config_dir().join("verify-screenshot.png");
+        let shot = ctx.host.config_dir()?.join("verify-screenshot.png");
         let shot_text = shot.display().to_string();
         if !call("seeing.screenshot", &["--out", &shot_text])?.success {
             return Err(verify_failed("seeing.screenshot failed", &log));

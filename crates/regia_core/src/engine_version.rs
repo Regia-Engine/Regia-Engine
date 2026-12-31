@@ -7,10 +7,15 @@
 //! (`"0.2"`, or `"0.2.5"` for at least that patch); [`assess`] compares that requirement with the
 //! running engine and returns the status `regia upgrade-project` acts on.
 //!
+//! A release build also carries the tag it was released with ([`SNAPSHOT_TAG`]). [`release_tag`] is the tag a project
+//! made by this build pins (ADR-16875).
+//!
 //! Pure and dependency-free, so it builds on every target (the CLI, the editor and the runtime may
 //! all report it).
 
 use std::fmt;
+
+use crate::release_tag::weekly_date;
 
 /// A Regia Engine version, `MAJOR.MINOR.PATCH`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -25,6 +30,58 @@ pub struct EngineVersion {
 
 /// The version of this build: the workspace version (`Cargo.toml [workspace.package] version`).
 pub const CURRENT: EngineVersion = parse_const(env!("CARGO_PKG_VERSION"));
+
+/// The tag this build was released with: a weekly's `YYYY.MM.DD` or `v<semver>`. `None` in a build that is not a
+/// release. The packaging step sets it with the environment variable `REGIA_SNAPSHOT_TAG`; the build script of this
+/// crate checks its form.
+pub const SNAPSHOT_TAG: Option<&str> = {
+    let tag = env!("REGIA_CORE_RELEASE_TAG");
+    if tag.is_empty() { None } else { Some(tag) }
+};
+
+/// The version as the tools print it: `0.9.2`, and `0.9.2 (2026.12.24)` in a release build.
+pub const VERSION_TEXT: &str = concat!(env!("CARGO_PKG_VERSION"), env!("REGIA_CORE_RELEASE_TAG_SUFFIX"));
+
+/// The repository tag that holds the source of this build: the tag it was released with, else `v<version>`. A new
+/// project outside an engine checkout pins it.
+#[must_use]
+pub fn release_tag() -> String {
+    release_tag_for(SNAPSHOT_TAG)
+}
+
+/// [`release_tag`] for a build released as `snapshot`.
+#[must_use]
+pub fn release_tag_for(snapshot: Option<&str>) -> String {
+    snapshot.map_or_else(|| format!("v{CURRENT}"), str::to_owned)
+}
+
+/// The engine version a repository tag names. A snapshot tag is a date, not a version, although it has the shape of
+/// one, so it gives `None`; so does any other tag that is not `v<version>`.
+#[must_use]
+pub fn version_of_tag(tag: &str) -> Option<EngineVersion> {
+    if weekly_date(tag).is_some() {
+        return None;
+    }
+    EngineVersion::parse(tag).ok()
+}
+
+/// What the engine version line of a date-named release note starts with.
+const NOTE_VERSION: &str = "Engine version: `";
+
+/// The line of a date-named release note that says which engine version the weekly reports. The file name is a date,
+/// so this line is the only link from a version to the note.
+#[must_use]
+pub fn note_version_line(version: &str) -> String {
+    format!("{NOTE_VERSION}{version}`.")
+}
+
+/// The engine version a release note states with [`note_version_line`]. `None` without the line: the version is then
+/// unknown and must not be guessed.
+#[must_use]
+pub fn note_version(note: &str) -> Option<EngineVersion> {
+    let rest = note.lines().find_map(|line| line.strip_prefix(NOTE_VERSION))?;
+    EngineVersion::parse(rest.split_once('`')?.0).ok()
+}
 
 /// The oldest release line `regia upgrade-project` still migrates from. Every format's migrators
 /// chain back to the format's v1, so today that is the first line; a line that retires old
@@ -100,6 +157,40 @@ fn numbers(text: &str, max: usize) -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// Validates a dot-separated SemVer pre-release or build-metadata suffix.
+///
+/// Each identifier must be non-empty and contain only ASCII alphanumerics or `-`.
+fn valid_suffix(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .split('.')
+            .all(|ident| !ident.is_empty() && ident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// Splits an optional SemVer `-pre` and/or `+build` suffix off a version string, returning the
+/// `MAJOR.MINOR.PATCH` core if every present suffix is syntactically valid.
+fn split_core(text: &str) -> Option<&str> {
+    let (before_build, build) = match text.split_once('+') {
+        Some((head, build)) => (head, Some(build)),
+        None => (text, None),
+    };
+    if let Some(build) = build
+        && !valid_suffix(build)
+    {
+        return None;
+    }
+    let (core, pre) = match before_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (before_build, None),
+    };
+    if let Some(pre) = pre
+        && !valid_suffix(pre)
+    {
+        return None;
+    }
+    Some(core)
+}
+
 impl EngineVersion {
     /// A version from its three numbers.
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
@@ -111,19 +202,24 @@ impl EngineVersion {
         CURRENT
     }
 
-    /// Parses `MAJOR.MINOR.PATCH` (a leading `v` is accepted, as in a tag name).
+    /// Parses `MAJOR.MINOR.PATCH`, accepting a leading `v` (as in a tag name) and an optional
+    /// SemVer `-pre` or `+build` suffix (matching [`CURRENT`], ADR-15887).
     ///
     /// # Errors
     ///
-    /// Anything that is not three decimal numbers separated by dots.
+    /// Anything that is not three decimal numbers separated by dots, optionally followed by a
+    /// valid `-pre` or `+build` suffix.
     pub fn parse(text: &str) -> Result<Self, EngineVersionError> {
-        let body = text.trim().strip_prefix('v').unwrap_or(text.trim());
-        match numbers(body, 3).as_deref() {
+        let trimmed = text.trim();
+        let body = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        let err = || EngineVersionError {
+            text: text.to_string(),
+            expected: "a version MAJOR.MINOR.PATCH",
+        };
+        let core = split_core(body).ok_or_else(err)?;
+        match numbers(core, 3).as_deref() {
             Some(&[major, minor, patch]) => Ok(Self::new(major, minor, patch)),
-            _ => Err(EngineVersionError {
-                text: text.to_string(),
-                expected: "a version MAJOR.MINOR.PATCH",
-            }),
+            _ => Err(err()),
         }
     }
 
@@ -336,6 +432,40 @@ mod tests {
     }
 
     #[test]
+    fn a_note_states_its_version_on_its_own_line() {
+        let note = format!(
+            "# 2026.12.24\n\nBuilds on v0.9.1.\n\n{}\n",
+            note_version_line("0.9.2")
+        );
+        assert_eq!(note_version(&note), Some(EngineVersion::new(0, 9, 2)));
+        assert_eq!(note_version("# 2026.12.24\n\nBuilds on v0.9.1.\n"), None);
+        assert_eq!(note_version("Engine version: `next`.\n"), None);
+    }
+
+    #[test]
+    fn the_release_tag_is_the_snapshot_tag_or_the_version_tag() {
+        assert_eq!(release_tag_for(Some("2026.12.24")), "2026.12.24");
+        assert_eq!(release_tag_for(Some("v1.0.0-alpha.1")), "v1.0.0-alpha.1");
+        assert_eq!(release_tag_for(None), format!("v{CURRENT}"));
+        assert_eq!(release_tag(), release_tag_for(SNAPSHOT_TAG));
+        match SNAPSHOT_TAG {
+            Some(tag) => {
+                assert!(crate::release_tag::is_release_tag(tag), "{tag}");
+                assert_eq!(VERSION_TEXT, format!("{} ({tag})", env!("CARGO_PKG_VERSION")));
+            }
+            None => assert_eq!(VERSION_TEXT, env!("CARGO_PKG_VERSION")),
+        }
+    }
+
+    #[test]
+    fn a_date_tag_names_no_version() {
+        assert_eq!(version_of_tag("2026.12.24"), None);
+        assert_eq!(version_of_tag("2026.12.24.1"), None);
+        assert_eq!(version_of_tag("v0.9.2"), Some(EngineVersion::new(0, 9, 2)));
+        assert_eq!(version_of_tag("main"), None);
+    }
+
+    #[test]
     fn versions_parse_and_display_round_trip() {
         let v = EngineVersion::parse("0.2.5").expect("parse");
         assert_eq!(v, EngineVersion::new(0, 2, 5));
@@ -344,7 +474,29 @@ mod tests {
             EngineVersion::parse("v1.10.0").expect("tag"),
             EngineVersion::new(1, 10, 0)
         );
-        for bad in ["", "0.2", "0.2.5.1", "0.-2.5", "a.b.c", "0..5", "0.2.5 x"] {
+        assert_eq!(
+            EngineVersion::parse("0.9.2-dev").expect("dev suffix"),
+            EngineVersion::new(0, 9, 2)
+        );
+        assert_eq!(
+            EngineVersion::parse("v0.9.2-rc.1+build.42").expect("pre and build"),
+            EngineVersion::new(0, 9, 2)
+        );
+        for bad in [
+            "",
+            "0.2",
+            "0.2.5.1",
+            "0.-2.5",
+            "a.b.c",
+            "0..5",
+            "0.2.5 x",
+            "0.2.5-",
+            "0.2.5+",
+            "0.2.5-dev+",
+            "0.2.5-a..b",
+            "0.2.5-dev+a..b",
+            "0.2.5-dev space",
+        ] {
             assert!(EngineVersion::parse(bad).is_err(), "{bad}");
         }
     }
@@ -356,6 +508,10 @@ mod tests {
             CURRENT
         );
         assert_eq!(parse_const("1.2.3-dev+abc"), EngineVersion::new(1, 2, 3));
+        assert_eq!(
+            EngineVersion::parse("1.2.3-dev+abc").expect("parse matches parse_const"),
+            parse_const("1.2.3-dev+abc")
+        );
     }
 
     #[test]

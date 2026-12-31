@@ -33,8 +33,8 @@ fn partner_fixture() -> CarveParams {
 struct RoundSamples;
 
 impl HeightQuantizer for RoundSamples {
-    fn raw_sample(&self, height: f32, height_scale: f32) -> f32 {
-        (height / height_scale + 0.5).floor()
+    fn raw_sample(&self, height: f32, height_scale: regia_phys_core::geom::height::Scale) -> f32 {
+        (height_scale.invert(height) + 0.5).floor()
     }
 }
 
@@ -99,7 +99,7 @@ fn cave_carve_strict_fast_golden() {
     let frame = GridFrame {
         origin: [-16.0, 8.0],
         spacing: 4.0,
-        height_scale: 0.25,
+        height_scale: regia_phys_core::geom::height::Scale::Mul(0.25),
         mirror_x: true,
         ..GridFrame::default()
     };
@@ -172,7 +172,7 @@ fn ten_thousand_seeded_shells_match_the_reference_bit_for_bit() {
             origin: [-8.0, 16.0],
             spacing,
             mirror_x: rng.bool(),
-            height_scale: [1.0, 0.125, 2.0][case % 3],
+            height_scale: regia_phys_core::geom::height::Scale::Mul([1.0, 0.125, 2.0][case % 3]),
             ..GridFrame::default()
         };
         let diagonal = [
@@ -182,7 +182,7 @@ fn ten_thousand_seeded_shells_match_the_reference_bit_for_bit() {
             Diagonal::CheckerFalling,
         ][case % 4];
         let samples = (0..cols * rows)
-            .map(|_| (rng.f32() * 4.0 + 4.0) / frame.height_scale)
+            .map(|_| frame.height_scale.invert(rng.f32() * 4.0 + 4.0))
             .collect();
         let map = HeightGrid::new(frame, HeightInterp::two_triangle(diagonal), cols, rows, samples)
             .expect("seeded grid");
@@ -408,7 +408,7 @@ fn reference(
     let new_h = |ix: usize, iz: usize| -> f32 {
         quantised
             .get(&(ix, iz))
-            .map_or_else(|| g.height(ix, iz), |&r| r * map.frame().height_scale)
+            .map_or_else(|| g.height(ix, iz), |&r| map.frame().height_scale.apply(r))
     };
     // The cave's floor: the old ground in the hollow, the rock's top elsewhere.
     let floor_h = |ix: usize, iz: usize| -> f32 {

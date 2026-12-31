@@ -49,12 +49,19 @@ struct Fake {
     /// The game's ready condition holds (`play.wait_until` answers `satisfied: true`).
     ready: bool,
     interrupted: Cell<bool>,
+    /// No variable names a settings folder.
+    no_config_dir: Cell<bool>,
     /// `wait_background` calls, and the background children they stopped.
     stops: Cell<usize>,
     stopped_running: Cell<usize>,
 }
 
 impl Fake {
+    /// The settings folder of the machine; [`Host::config_dir`] answers it unless it is taken away.
+    fn config_dir(&self) -> PathBuf {
+        self.root.join("config/regia")
+    }
+
     fn new(label: &str, os: &'static str) -> Self {
         let root = regia_test_utils::unique_temp_dir(&format!("setup_{label}"));
         let home = root.join("home");
@@ -85,6 +92,7 @@ impl Fake {
             game_exits_at: None,
             interrupt_at: None,
             hellos: Cell::new(0),
+            no_config_dir: Cell::new(false),
             ready: true,
             interrupted: Cell::new(false),
             stops: Cell::new(0),
@@ -227,8 +235,11 @@ impl Host for Fake {
     fn regia_exe(&self) -> PathBuf {
         self.root.join("tools/bin/regia")
     }
-    fn config_dir(&self) -> PathBuf {
-        self.root.join("config/regia")
+    fn config_dir(&self) -> Result<PathBuf, SetupError> {
+        if self.no_config_dir.get() {
+            return Err(regia_core::user_config::UserConfigError::Unresolved.into());
+        }
+        Ok(Fake::config_dir(self))
     }
     fn pause(&self, _seconds: u64) {}
     fn wait_background(&self, _timeout_s: u64) {
@@ -566,6 +577,33 @@ fn plans_list_the_right_steps_with_consent_classes_and_admin_flags_per_os() {
     );
     assert_eq!(consent(&plan, "xcode_clt"), (Some("admin".into()), Some(true)));
     assert_eq!(row(&plan, "xcode_clt")["user_command"], "xcode-select --install");
+}
+
+/// FreeBSD gets the Linux package steps with its own packages, and its own Rust target.
+#[test]
+fn a_freebsd_host_plans_its_packages_and_its_triple() {
+    let mut fake = Fake::new("plan_freebsd", "freebsd");
+    fake.os_release = Some("NAME=FreeBSD\nID=freebsd\nVERSION_ID=\"15.2\"\n".to_string());
+    let plan = plan_doc(&fake, &[]);
+    let packages = row(&plan, "system_packages");
+    assert!(
+        packages["user_command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("pkg install ") && !c.contains("udev")),
+        "{packages}"
+    );
+    let list = ids(&plan);
+    for id in ["windows_build_tools", "xcode_clt"] {
+        assert!(!list.iter().any(|i| i == id), "{id} on FreeBSD");
+    }
+    let ready = fake
+        .tool("cc --version", "FreeBSD clang version 19.1.7")
+        .tool("pkg-config --exists alsa xkbcommon wayland-client", "");
+    assert_eq!(row(&plan_doc(&ready, &[]), "system_packages")["state"], "done");
+    assert_eq!(
+        super::steps::host_triple("freebsd", "x86_64"),
+        "x86_64-unknown-freebsd"
+    );
 }
 
 /// The book's install table and the step's table are one source: they must agree row for row.
@@ -949,15 +987,16 @@ fn answers_are_saved_read_and_checked_with_per_os_defaults() {
     };
     let doc = get(&fake);
     assert_eq!(
-        doc["answers"]["engine_dir"],
+        Path::new(doc["answers"]["engine_dir"].as_str().expect("engine_dir")),
         fake.home()
-            .join(format!(".local/share/regia/engine-{version}"))
-            .display()
-            .to_string()
+            .join(".local")
+            .join("share")
+            .join("regia")
+            .join(format!("engine-{version}"))
     );
     assert_eq!(
-        doc["answers"]["projects_dir"],
-        fake.home().join("RegiaProjects").display().to_string()
+        Path::new(doc["answers"]["projects_dir"].as_str().expect("projects_dir")),
+        fake.home().join("RegiaProjects")
     );
     assert_eq!(doc["answers"]["template"], "first_person");
     assert_eq!(doc["answers"]["mode"], "local");
@@ -981,8 +1020,8 @@ fn answers_are_saved_read_and_checked_with_per_os_defaults() {
         serde_json::json!(["desktop", "android"])
     );
     assert_eq!(
-        doc["answers"]["projects_dir"],
-        fake.home().join("Games").display().to_string()
+        Path::new(doc["answers"]["projects_dir"].as_str().expect("projects_dir")),
+        fake.home().join("Games")
     );
     let state = SetupState::load(&fake.config_dir()).expect("state");
     assert_eq!(state.regia_path, Some(fake.regia_exe()));
@@ -1000,26 +1039,33 @@ fn answers_are_saved_read_and_checked_with_per_os_defaults() {
     }
     let mac = Fake::new("answers_mac", "macos");
     assert_eq!(
-        get(&mac)["answers"]["engine_dir"],
-        mac.home()
-            .join(format!("Regia/engine-{version}"))
-            .display()
-            .to_string()
+        Path::new(
+            get(&mac)["answers"]["engine_dir"]
+                .as_str()
+                .expect("mac engine_dir")
+        ),
+        mac.home().join("Regia").join(format!("engine-{version}"))
     );
     let win = Fake::new("answers_win", "windows");
     assert_eq!(
-        get(&win)["answers"]["engine_dir"],
+        Path::new(
+            get(&win)["answers"]["engine_dir"]
+                .as_str()
+                .expect("win engine_dir")
+        ),
         win.home()
             .join("AppData")
             .join("Local")
             .join("Regia")
             .join(format!("e{version}"))
-            .display()
-            .to_string()
     );
     assert_eq!(
-        get(&win)["answers"]["projects_dir"],
-        win.home().join("RegiaProjects").display().to_string()
+        Path::new(
+            get(&win)["answers"]["projects_dir"]
+                .as_str()
+                .expect("win projects_dir")
+        ),
+        win.home().join("RegiaProjects")
     );
 }
 
@@ -1067,13 +1113,19 @@ fn the_path_step_writes_one_profile_line_per_shell() {
         let (code, out) = setup(&fake, &["run", "--steps", "path", "--yes", "--json"]);
         assert_eq!(code, EXIT_OK, "{shell}: {out}");
         let text = std::fs::read_to_string(fake.home().join(file)).expect(file);
+        let marker_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains(steps::PROFILE_MARKER))
+            .collect();
+        assert_eq!(marker_lines.len(), 1, "{text}");
+        let quoted = marker_lines[0]
+            .split('"')
+            .nth(1)
+            .expect("quoted PATH entry in profile line");
+        let written_dir = quoted.strip_suffix(":$PATH").unwrap_or(quoted);
         assert_eq!(
-            text.lines().filter(|l| l.contains(steps::PROFILE_MARKER)).count(),
-            1,
-            "{text}"
-        );
-        assert!(
-            text.contains(&engine.join("target/release").display().to_string()),
+            Path::new(written_dir),
+            engine.join("target").join("release"),
             "{text}"
         );
         let state = SetupState::load(&fake.config_dir()).expect("state");
@@ -1112,13 +1164,37 @@ fn bare_setup_prints_the_text_plan() {
 #[test]
 fn the_state_file_is_in_the_shared_config_folder() {
     let system = host::System::new();
-    assert_eq!(system.config_dir(), regia_core::user_config::user_config_dir());
+    let config = system.config_dir().expect("a test process has its own folder");
     assert_eq!(
-        SetupState::path_in(&system.config_dir())
-            .file_name()
-            .and_then(|n| n.to_str()),
+        Ok(&config),
+        regia_core::user_config::resolve_user_config_dir().as_ref()
+    );
+    assert_eq!(
+        SetupState::path_in(&config).file_name().and_then(|n| n.to_str()),
         Some("setup-state.json")
     );
+}
+
+/// With no settings folder setup stops with the named error, starts nothing and writes nothing
+/// (ADR-16830).
+#[test]
+fn without_a_settings_folder_setup_stops_and_writes_nothing() {
+    let fake = Fake::linux("no-config", ARCH_RELEASE);
+    fake.no_config_dir.set(true);
+    let files = |root: &Path| std::fs::read_dir(root).expect("root").count();
+    let before = files(&fake.root);
+    for args in [
+        &["--json"][..],
+        &["run", "--yes", "--json"],
+        &["status", "--json"],
+    ] {
+        let (code, out) = setup(&fake, args);
+        assert_eq!(code, EXIT_FAILED, "{args:?}: {out}");
+        assert!(out.contains("config_dir_unresolved"), "{args:?}: {out}");
+        assert!(out.contains("REGIA_EDITOR_CONFIG_DIR"), "{args:?}: {out}");
+    }
+    assert!(fake.spawned.borrow().is_empty());
+    assert_eq!(files(&fake.root), before);
 }
 
 #[test]
@@ -1626,6 +1702,7 @@ fn connect_command_merges_mcp_json_byte_for_byte_writes_agent_toml_and_removes()
     assert_eq!(std::fs::read_to_string(&mcp_path).expect("read"), original);
 
     // Connect copilot with --yes: preserves sibling bytes and order verbatim.
+    // Use the first documented project-scope MCP client and its interactive assistant mode.
     let (code, out) = setup(
         &fake,
         &[
@@ -1633,9 +1710,9 @@ fn connect_command_merges_mcp_json_byte_for_byte_writes_agent_toml_and_removes()
             "--project",
             &proj_str,
             "--client",
-            "claude-code",
+            super::answers::CLIENTS[0],
             "--mode",
-            "copilot",
+            super::answers::MODES[1],
             "--yes",
             "--json",
         ],
@@ -2024,6 +2101,46 @@ fn engine_archive_downloads_verifies_and_unpacks_tar_gz_and_zip() {
     assert_eq!(code, EXIT_FAILED, "{out}");
     assert!(out.contains("engine_dir_not_empty"), "{out}");
 
+    // An engine folder that is not an unpacked release keeps every file: a checkout (`.git` as a
+    // folder or, in a worktree, as a file; also with tools of another version, which the step wants
+    // to replace) and a plain source tree.
+    let trees: [(&str, &[&str]); 4] = [
+        ("checkout", &[".git/HEAD", "notes.txt"]),
+        ("worktree", &[".git"]),
+        ("checkout_with_bin", &[".git/HEAD", "bin/regia", "bin/VERSION"]),
+        ("source_tree", &["notes.txt"]),
+    ];
+    for (tag, files) in trees {
+        let fake = Fake::ready_linux(&format!("engine_archive_{tag}")).var(
+            steps::RELEASE_BASE_URL_ENV,
+            &format!("file://{}", served.display()),
+        );
+        let dir = fake.home().join(format!(".local/share/regia/engine-{version}"));
+        for file in files.iter().chain(&["crates/regia/Cargo.toml"]) {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, b"mine").expect("write");
+        }
+        std::fs::write(dir.join(steps::RELEASE_INDEX), &index_text).expect("write index");
+        let (code, out) = setup(
+            &fake,
+            &[
+                "run",
+                "--steps",
+                "engine_archive",
+                "--yes",
+                "--json",
+                "--answer",
+                "install_from=release",
+            ],
+        );
+        assert_eq!(code, EXIT_FAILED, "{tag}: {out}");
+        assert!(out.contains("engine_dir_not_empty"), "{tag}: {out}");
+        for file in files {
+            assert_eq!(std::fs::read(dir.join(file)).expect(file), b"mine", "{tag}");
+        }
+    }
+
     // Path traversal inside archive is refused.
     let evil_tar = build_test_tar_gz(&[("../escape.txt", b"nope", 0o644)]);
     let evil_path = served.join("evil.tar.gz");
@@ -2035,12 +2152,39 @@ fn engine_archive_downloads_verifies_and_unpacks_tar_gz_and_zip() {
     let _ = std::fs::remove_dir_all(&served);
 }
 
+/// Names Windows opens as another path (`.. ` is `..`) or as a device are refused on every host.
+#[test]
+fn unpack_refuses_names_windows_reads_differently() {
+    let root = regia_test_utils::unique_temp_dir("setup-windows-names");
+    for (n, name) in [".. /escape.txt", ".. ./escape.txt", "CON.txt", "bin/NUL"]
+        .iter()
+        .enumerate()
+    {
+        let tar = root.join(format!("{n}.tar.gz"));
+        std::fs::write(&tar, build_test_tar_gz(&[(name, b"nope", 0o644)])).expect("tar");
+        let zip = root.join(format!("{n}.zip"));
+        std::fs::write(&zip, build_test_zip(&[(name, b"nope")])).expect("zip");
+        for archive in [tar, zip] {
+            let dest = root.join(format!("out-{n}"));
+            let err = super::archive::unpack_archive(&archive, &dest, false, None)
+                .expect_err(&format!("{name:?} in {}", archive.display()));
+            assert_eq!(err.code, "setup_step_failed");
+            assert!(!dest.exists(), "{name:?} was refused before anything was written");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn android_platform_tools_and_ndk_install_through_sdkmanager_when_present() {
     let fake = Fake::ready_linux("android_sdkmgr");
     fake.engine();
-    let sdk = fake.root.join("Android/Sdk");
-    let sdkmgr = sdk.join("cmdline-tools/latest/bin/sdkmanager");
+    let sdk = fake.root.join("Android").join("Sdk");
+    let sdkmgr = sdk
+        .join("cmdline-tools")
+        .join("latest")
+        .join("bin")
+        .join("sdkmanager");
     std::fs::create_dir_all(sdkmgr.parent().expect("parent")).expect("mkdir");
     std::fs::write(&sdkmgr, b"#!/bin/sh\n").expect("write sdkmanager");
     let fake = fake.var("ANDROID_HOME", &sdk.display().to_string());
@@ -2060,15 +2204,14 @@ fn android_platform_tools_and_ndk_install_through_sdkmanager_when_present() {
     assert_eq!(code, EXIT_OK, "{out}");
     let actions = fake.actions();
     assert!(
-        actions.iter().any(
-            |c| c.program == sdkmgr.display().to_string() && c.args.iter().any(|a| a == "platform-tools")
-        ),
+        actions
+            .iter()
+            .any(|c| Path::new(&c.program) == sdkmgr && c.args.iter().any(|a| a == "platform-tools")),
         "{actions:?}"
     );
     assert!(
         actions.iter().any(|c| {
-            c.program == sdkmgr.display().to_string()
-                && c.args.iter().any(|a| a == steps::ANDROID_NDK_PACKAGE)
+            Path::new(&c.program) == sdkmgr && c.args.iter().any(|a| a == steps::ANDROID_NDK_PACKAGE)
         }),
         "{actions:?}"
     );
@@ -2103,4 +2246,1770 @@ fn android_platform_tools_and_ndk_install_through_sdkmanager_when_present() {
     );
     assert_eq!(code, EXIT_FAILED, "{out}");
     assert!(out.contains("setup_step_manual"), "{out}");
+}
+
+fn project_dir(fake: &Fake, name: &str) -> std::path::PathBuf {
+    let project = fake.root.join(name);
+    std::fs::create_dir_all(&project).expect("mkdir project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("write Regia.toml");
+    project
+}
+
+/// The `.codex`, `.gemini` and VS Code writers keep unrelated keys, back up before an overwrite, and
+/// `--remove` restores the fixture. Cursor has no writer.
+#[test]
+fn documented_clients_merge_round_trip_and_honor_scope() {
+    let mut fake = Fake::ready_linux("connect_clients");
+    fake.engine();
+    let project = project_dir(&fake, "my_game");
+    let proj = project.display().to_string();
+
+    let codex_original = "# zeta stays\n[mcp_servers.zeta]\ncommand = \"zeta\" # keep\n\n\
+        [mcp_servers.alpha]\ncommand = \"alpha\"\n";
+    let codex_path = project.join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&codex_path, codex_original).expect("fixture");
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--mode",
+            "copilot",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_NEEDS_USER, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&codex_path).expect("read"),
+        codex_original
+    );
+    assert!(!codex_path.with_extension("toml.bak").exists());
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--mode",
+            "copilot",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("mcp_servers.regia"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&codex_path).expect("read"),
+        codex_original
+    );
+    assert!(!codex_path.with_extension("toml.bak").exists());
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let merged = std::fs::read_to_string(&codex_path).expect("merged");
+    assert!(merged.starts_with(codex_original), "{merged}");
+    assert!(merged.contains("command = \"regia\"\n"), "{merged}");
+    assert!(merged.contains("args = [\"agent\", \"--stdio\"]\n"), "{merged}");
+    assert!(!merged.contains(&fake.regia_exe().display().to_string()));
+    let bak = std::fs::read_to_string(codex_path.with_extension("toml.bak")).expect("bak");
+    assert_eq!(bak, codex_original);
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(codex_path.with_extension("toml.bak")).expect("bak"),
+        codex_original,
+        "an identical write does not replace the backup"
+    );
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--remove",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&codex_path).expect("removed"),
+        codex_original
+    );
+
+    let gemini_original = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \
+        \"zeta\": {\"command\": \"z\"},\n    \"alpha\": {\"command\": \"a\"}\n  }\n}\n";
+    let gemini_path = project.join(".gemini").join("settings.json");
+    std::fs::create_dir_all(gemini_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&gemini_path, gemini_original).expect("fixture");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "gemini-cli",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("gemini mcp add regia regia agent --stdio"), "{out}");
+    let gemini_merged = std::fs::read_to_string(&gemini_path).expect("gemini");
+    assert!(gemini_merged.contains("\"theme\": \"dark\""), "{gemini_merged}");
+    assert!(
+        gemini_merged.contains("\"zeta\": {\"command\": \"z\"}"),
+        "{gemini_merged}"
+    );
+    assert!(
+        gemini_merged.contains("\"alpha\": {\"command\": \"a\"}"),
+        "{gemini_merged}"
+    );
+    let parsed: Value = serde_json::from_str(&gemini_merged).expect("json");
+    assert_eq!(parsed["mcpServers"]["regia"]["command"], "regia");
+    assert_eq!(parsed["mcpServers"]["regia"]["args"][1], "--stdio");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "gemini-cli",
+            "--remove",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&gemini_path).expect("restored"),
+        gemini_original
+    );
+
+    let vscode_original = "{\n  \"mcpServers\": {\n    \"zeta\": {\"command\": \"z\"},\n    \
+        \"alpha\": {\"command\": \"a\"}\n  }\n}\n";
+    let vscode_path = project.join(".mcp.json");
+    std::fs::write(&vscode_path, vscode_original).expect("fixture");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("chat.mcp.workspaceRootConfig.enabled"), "{out}");
+    let vscode_merged = std::fs::read_to_string(&vscode_path).expect("vscode");
+    assert!(
+        vscode_merged.contains("\"zeta\": {\"command\": \"z\"}"),
+        "{vscode_merged}"
+    );
+    let parsed: Value = serde_json::from_str(&vscode_merged).expect("json");
+    assert_eq!(parsed["mcpServers"]["regia"]["type"], "stdio");
+    assert_eq!(parsed["mcpServers"]["regia"]["command"], "regia");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--remove",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&vscode_path).expect("restored"),
+        vscode_original
+    );
+
+    let legacy_original = "{\n  \"editor.fontSize\": 14,\n  \"servers\": {\n    \
+        \"zeta\": {\"type\": \"stdio\", \"command\": \"z\"},\n    \
+        \"alpha\": {\"type\": \"stdio\", \"command\": \"a\"}\n  }\n}\n";
+    let legacy_path = project.join(".vscode").join("mcp.json");
+    std::fs::create_dir_all(legacy_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&legacy_path, legacy_original).expect("fixture");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--vscode-legacy",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("connect_flag_mismatch"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&legacy_path).expect("untouched"),
+        legacy_original
+    );
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--scope",
+            "user",
+            "--vscode-legacy",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("connect_flag_mismatch"), "{out}");
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--vscode-legacy",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("2027-02"), "{out}");
+    let legacy_merged = std::fs::read_to_string(&legacy_path).expect("legacy");
+    assert!(
+        legacy_merged.contains("\"editor.fontSize\": 14"),
+        "{legacy_merged}"
+    );
+    assert!(legacy_merged.contains("\"zeta\": {\"type\": \"stdio\", \"command\": \"z\"}"));
+    let parsed: Value = serde_json::from_str(&legacy_merged).expect("json");
+    assert_eq!(parsed["servers"]["regia"]["type"], "stdio");
+    assert!(parsed["mcpServers"].is_null());
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--vscode-legacy",
+            "--remove",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&legacy_path).expect("restored"),
+        legacy_original
+    );
+
+    let user_codex = fake.home().join(".codex").join("config.toml");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--scope",
+            "user",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(user_codex.is_file(), "{}", user_codex.display());
+    let user_text = std::fs::read_to_string(&user_codex).expect("user");
+    assert!(user_text.contains("[mcp_servers.regia]"), "{user_text}");
+
+    let copilot_home = fake.home().join("copilot-custom");
+    fake.env
+        .insert("COPILOT_HOME".into(), copilot_home.display().to_string());
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--scope",
+            "user",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let copilot_file = copilot_home.join("mcp-config.json");
+    let copilot_text = std::fs::read_to_string(&copilot_file).expect("copilot");
+    let parsed: Value = serde_json::from_str(&copilot_text).expect("json");
+    assert_eq!(parsed["mcpServers"]["regia"]["args"][0], "agent");
+
+    for client in ["cursor", "unlisted-client"] {
+        let (code, out) = setup(
+            &fake,
+            &[
+                "connect",
+                "--project",
+                &proj,
+                "--client",
+                client,
+                "--yes",
+                "--json",
+            ],
+        );
+        assert_eq!(code, EXIT_USAGE, "{client}: {out}");
+        assert!(out.contains("connect_client_unknown"), "{client}: {out}");
+    }
+}
+
+/// A Windows host resolves the user file through `USERPROFILE`.
+#[test]
+fn documented_client_user_scope_uses_userprofile_on_windows() {
+    let fake = Fake::new("connect_win", "windows");
+    let project = project_dir(&fake, "my_game");
+    let proj = project.display().to_string();
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "gemini-cli",
+            "--scope",
+            "user",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let path = fake.home().join(".gemini").join("settings.json");
+    assert!(path.is_file(), "{}", path.display());
+    let text = std::fs::read_to_string(&path).expect("settings");
+    assert!(text.contains("\"regia\""), "{text}");
+    assert!(!fake.root.join("my_game").join(".gemini").exists());
+}
+
+/// The setup step for a documented client is done once the project file matches a fresh render.
+#[test]
+fn connect_codex_step_is_done_when_the_project_file_matches() {
+    let fake = Fake::ready_linux("connect_codex_step");
+    fake.engine();
+    let (code, out) = setup(
+        &fake,
+        &[
+            "run",
+            "--steps",
+            "project,connect",
+            "--yes",
+            "--json",
+            "--answer",
+            "mode=copilot",
+            "--answer",
+            "client=codex",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let after = plan_doc(&fake, &["--answer", "mode=copilot", "--answer", "client=codex"]);
+    assert_eq!(row(&after, "connect")["state"], "done", "{after}");
+}
+
+#[test]
+fn setup_connect_maps_seat_and_refuses_off() {
+    let fake = Fake::ready_linux("seat_connect");
+    fake.engine();
+    let project = fake.root.join("seat_game");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("manifest");
+    let path = project.display().to_string();
+    for (mode, seat) in [
+        ("copilot", "assist"),
+        ("orchestrate", "drive"),
+        ("local", "assist"),
+    ] {
+        let (code, out) = setup(
+            &fake,
+            &[
+                "connect",
+                "--project",
+                &path,
+                "--mode",
+                mode,
+                "--client",
+                "generic-stdio",
+                "--yes",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{out}");
+        let text = std::fs::read_to_string(project.join("Regia.toml")).expect("manifest");
+        let doc: toml::Value = toml::from_str(&text).expect("TOML");
+        assert_eq!(doc["agent"]["seat"].as_str(), Some(seat));
+    }
+    let (code, out) = setup(&fake, &["connect", "--project", &path, "--mode", "local"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(!project.join(".mcp.json").exists());
+    std::fs::write(project.join("Regia.toml"), "[agent]\nseat = \"off\"\n").expect("manifest");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &path,
+            "--mode",
+            "orchestrate",
+            "--client",
+            "generic-stdio",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_ne!(code, EXIT_OK, "{out}");
+    assert!(out.contains("seat_off"), "{out}");
+    let refusal: Value = serde_json::from_str(&out).expect("structured refusal");
+    assert_eq!(refusal["code"], "seat_off", "{out}");
+    assert_eq!(refusal["ok"], false, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(project.join("Regia.toml")).expect("manifest"),
+        "[agent]\nseat = \"off\"\n"
+    );
+}
+
+#[test]
+fn setup_remove_preserves_seat_unless_off_is_requested() {
+    let fake = Fake::ready_linux("seat_remove");
+    fake.engine();
+    let project = fake.root.join("seat_game");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n[agent]\nseat=\"drive\"\n").expect("manifest");
+    let path = project.display().to_string();
+    for (extra, expected) in [(false, "drive"), (true, "off")] {
+        let mut args = vec!["connect", "--project", &path, "--remove", "--yes"];
+        if extra {
+            args.extend(["--seat", "off"]);
+        }
+        let (code, out) = setup(&fake, &args);
+        assert_eq!(code, EXIT_OK, "{out}");
+        let text = std::fs::read_to_string(project.join("Regia.toml")).expect("manifest");
+        let doc: toml::Value = toml::from_str(&text).expect("TOML");
+        assert_eq!(doc["agent"]["seat"].as_str(), Some(expected));
+    }
+}
+
+/// A stored ZIP entry whose declared size is not its data's: the size limits count the declared
+/// one, so the entry is refused as a compressed one is.
+#[test]
+fn a_stored_zip_entry_of_another_size_is_refused() {
+    let fake = Fake::ready_linux("zip_stored_size");
+    let mut zip = build_test_zip(&[("a.txt", b"four")]);
+    let central = zip
+        .windows(4)
+        .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+        .expect("central directory");
+    let path = fake.root.join("a.zip");
+    std::fs::write(&path, &zip).expect("zip");
+    super::archive::unpack_archive(&path, &fake.root.join("good"), false, None).expect("a true size");
+    zip[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
+    std::fs::write(&path, &zip).expect("zip");
+    let err =
+        super::archive::unpack_archive(&path, &fake.root.join("bad"), false, None).expect_err("another size");
+    assert!(err.message.contains("size mismatch"), "{}", err.message);
+}
+
+/// Every file under `dir` with its bytes.
+fn files_of(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                out.insert(path.clone(), std::fs::read(&path).expect("file"));
+            }
+        }
+    }
+    out
+}
+
+/// `connect --dry-run` writes nothing at all: not the seat, not the assistant credential, not the
+/// client file, and `--remove --dry-run` needs no consent and removes nothing.
+#[test]
+fn a_connect_dry_run_changes_no_file() {
+    let fake = Fake::ready_linux("connect_dry");
+    fake.engine();
+    let project = fake.root.join("dry_game");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("manifest");
+    let path = project.display().to_string();
+    let base = ["connect", "--project", &path];
+    let before = files_of(&fake.root);
+    for extra in [
+        &["--mode", "orchestrate"][..],
+        &["--mode", "local"][..],
+        &["--client", "codex"][..],
+        &["--client", "generic-stdio"][..],
+        &["--client", "generic-http"][..],
+        &["--remove"][..],
+        &["--remove", "--client", "codex", "--seat", "off"][..],
+    ] {
+        let (code, out) = setup(&fake, &[&base[..], extra, &["--dry-run"]].concat());
+        assert_eq!(code, EXIT_OK, "{extra:?}: {out}");
+        assert_eq!(files_of(&fake.root), before, "{extra:?}");
+    }
+
+    let (code, out) = setup(&fake, &[&base[..], &["--yes"]].concat());
+    assert_eq!(code, EXIT_OK, "{out}");
+    let connected = files_of(&fake.root);
+    let (code, out) = setup(
+        &fake,
+        &[&base[..], &["--remove", "--seat", "off", "--dry-run"]].concat(),
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(
+        out.lines().any(|l| l.starts_with('-') && l.contains("regia")),
+        "the diff is printed: {out}"
+    );
+    assert_eq!(files_of(&fake.root), connected);
+}
+
+/// A client file that cannot be edited is found before the project's seat and credential change.
+#[test]
+fn a_connect_that_cannot_edit_the_client_file_changes_nothing() {
+    let fake = Fake::ready_linux("connect_bad_client_file");
+    fake.engine();
+    let project = fake.root.join("bad_game");
+    std::fs::create_dir_all(project.join(".codex")).expect("project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("manifest");
+    std::fs::write(project.join(".codex/config.toml"), "not = = toml\n").expect("client file");
+    let path = project.display().to_string();
+    let before = files_of(&fake.root);
+    let (code, out) = setup(
+        &fake,
+        &["connect", "--project", &path, "--client", "codex", "--yes"],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert_eq!(files_of(&fake.root), before);
+}
+
+/// `--remove` for a client with a documented file revokes what `connect` gave: the assistant
+/// credential goes, and `--seat off` is honoured.
+#[test]
+fn removing_a_documented_client_revokes_the_credential_and_the_seat() {
+    let fake = Fake::ready_linux("connect_documented_remove");
+    fake.engine();
+    let project = fake.root.join("revoked_game");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("manifest");
+    let path = project.display().to_string();
+    let base = ["connect", "--project", &path, "--client", "codex", "--yes"];
+    let (code, out) = setup(&fake, &base);
+    assert_eq!(code, EXIT_OK, "{out}");
+    let credential = regia_agent::endpoint::agent_dir(&project).join("assistant-token");
+    assert!(credential.is_file(), "connect wrote the credential");
+    let (code, out) = setup(&fake, &[&base[..], &["--remove", "--seat", "off"]].concat());
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(!credential.exists(), "the credential is gone");
+    let text = std::fs::read_to_string(project.join("Regia.toml")).expect("manifest");
+    let doc: toml::Value = toml::from_str(&text).expect("TOML");
+    assert_eq!(doc["agent"]["seat"].as_str(), Some("off"));
+}
+
+/// The `jdk` step reads the version line as the Android package build does: a JVM notice before it
+/// may quote other numbers, and an early-access version has a suffix.
+#[test]
+fn the_jdk_check_reads_the_version_line() {
+    for (text, state) in [
+        (
+            "Picked up JAVA_TOOL_OPTIONS: -Dnote=\"21\"\nopenjdk version \"11.0.2\" 2019-01-15",
+            "todo",
+        ),
+        (
+            "Picked up JAVA_TOOL_OPTIONS: -Dnote=\"8\"\nopenjdk version \"17.0.9\" 2023-10-17",
+            "done",
+        ),
+        ("openjdk version \"22-ea\" 2024-03-19", "done"),
+        ("java version \"1.8.0_352\"", "todo"),
+    ] {
+        let fake = Fake::ready_linux("jdk_version").tool("java -version", text);
+        fake.engine();
+        let plan = plan_doc(&fake, &["--answer", "targets=android"]);
+        assert_eq!(
+            row(&plan, "jdk")["state"] == "done",
+            state == "done",
+            "{text}: {plan}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Setup install automation regressions (fresh/existing/rollback/uninstall, sandboxed)
+
+/// Runs `regia setup <args>` on the fake, returning an error string if CLI parsing fails.
+fn try_setup(fake: &Fake, args: &[&str]) -> Result<(u8, String), String> {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct W {
+        #[command(flatten)]
+        args: SetupArgs,
+    }
+    let mut argv = vec!["regia-setup"];
+    argv.extend_from_slice(args);
+    let parsed = W::try_parse_from(argv).map_err(|e| e.to_string())?.args;
+    let mut out = Vec::new();
+    let engine =
+        regia_cli::new_project::is_engine_dir(&fake.root.join("engine")).then(|| fake.root.join("engine"));
+    let code = run_with(&parsed, fake, engine, &mut out, false);
+    Ok((code, String::from_utf8(out).expect("utf-8")))
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let dir = regia_test_utils::unique_temp_dir("setup_sha256_helper");
+    let file = dir.join("payload.bin");
+    std::fs::write(&file, bytes).expect("write payload");
+    let hex = regia_pt::sha256_file_hex(&file).expect("sha256");
+    let _ = std::fs::remove_dir_all(&dir);
+    hex
+}
+
+#[test]
+fn kib_setup_install_automation_engine_archive_fresh_index_download_and_rollback() {
+    let version = regia_core::engine_version::CURRENT.to_string();
+    let served = regia_test_utils::unique_temp_dir("kib_engine_archive_served");
+    let source_name = format!("regia-engine-{version}.tar.gz");
+    let tools_linux = steps::tools_archive_name(&version, "x86_64-unknown-linux-gnu", "linux");
+
+    let source_bytes = build_test_tar_gz(&[
+        (
+            &format!("regia-engine-{version}/Cargo.toml"),
+            b"[workspace]\n",
+            0o644,
+        ),
+        (
+            &format!("regia-engine-{version}/crates/regia/Cargo.toml"),
+            b"[package]\nname = \"regia\"\n",
+            0o644,
+        ),
+    ]);
+    let tools_ok_bytes = build_test_tar_gz(&[
+        ("regia-tools/bin/regia", b"#!/bin/sh\necho ok\n", 0o755),
+        ("regia-tools/bin/VERSION", version.as_bytes(), 0o644),
+    ]);
+    let index_line = |name: &str, bytes: &[u8]| {
+        format!(
+            "{} {} {} {name}\n",
+            bytes.len(),
+            sha256_hex_bytes(bytes),
+            blake3::hash(bytes).to_hex()
+        )
+    };
+    let index_ok = format!(
+        "{}{}",
+        index_line(&source_name, &source_bytes),
+        index_line(&tools_linux, &tools_ok_bytes),
+    );
+    std::fs::write(served.join(&source_name), &source_bytes).expect("write source");
+    std::fs::write(served.join(&tools_linux), &tools_ok_bytes).expect("write tools");
+    std::fs::write(served.join(steps::RELEASE_INDEX), &index_ok).expect("write index");
+
+    // 1. Fresh install: engine_dir does NOT exist yet and has NO pre-staged regia-release-hashes.txt.
+    // Setting REGIA_RELEASE_BASE_URL must let plan and run fetch the release index automatically.
+    let fake_fresh = Fake::ready_linux("kib_archive_fresh").var(
+        steps::RELEASE_BASE_URL_ENV,
+        &format!("file://{}", served.display()),
+    );
+    let fresh_engine = fake_fresh
+        .home()
+        .join(format!(".local/share/regia/engine-{version}"));
+    let plan = plan_doc(&fake_fresh, &["--answer", "install_from=release"]);
+    assert_eq!(row(&plan, "engine_archive")["state"], "todo");
+    assert!(
+        row(&plan, "engine_archive").get("code").is_none(),
+        "with REGIA_RELEASE_BASE_URL set, plan must not report archive_no_tools_for_host: {}",
+        row(&plan, "engine_archive")
+    );
+    let (code, out) = setup(
+        &fake_fresh,
+        &[
+            "run",
+            "--steps",
+            "engine_archive",
+            "--yes",
+            "--json",
+            "--answer",
+            "install_from=release",
+        ],
+    );
+    assert_eq!(
+        code, EXIT_OK,
+        "fresh archive install must fetch index and unpack: {out}"
+    );
+    assert!(regia_cli::new_project::is_engine_dir(&fresh_engine));
+    assert!(fresh_engine.join("bin/regia").is_file());
+    assert_eq!(
+        row(
+            &plan_doc(&fake_fresh, &["--answer", "install_from=release"]),
+            "engine_archive"
+        )["state"],
+        "done"
+    );
+
+    // 2. Rollback on engine_version_mismatch: tools archive VERSION disagrees after source unpack.
+    // engine_dir must NOT be left half-unpacked with source files or mismatched bin/regia.
+    let served_bad = regia_test_utils::unique_temp_dir("kib_engine_archive_mismatch");
+    let tools_bad_ver = build_test_tar_gz(&[
+        ("regia-tools/bin/regia", b"#!/bin/sh\necho bad\n", 0o755),
+        ("regia-tools/bin/VERSION", b"0.0.1-wrong", 0o644),
+    ]);
+    let index_bad = format!(
+        "{}{}",
+        index_line(&source_name, &source_bytes),
+        index_line(&tools_linux, &tools_bad_ver),
+    );
+    std::fs::write(served_bad.join(&source_name), &source_bytes).expect("write source");
+    std::fs::write(served_bad.join(&tools_linux), &tools_bad_ver).expect("write bad tools");
+    std::fs::write(served_bad.join(steps::RELEASE_INDEX), &index_bad).expect("write bad index");
+
+    let fake_rb = Fake::ready_linux("kib_archive_rollback").var(
+        steps::RELEASE_BASE_URL_ENV,
+        &format!("file://{}", served_bad.display()),
+    );
+    let rb_engine = fake_rb
+        .home()
+        .join(format!(".local/share/regia/engine-{version}"));
+    let (code, out) = setup(
+        &fake_rb,
+        &[
+            "run",
+            "--steps",
+            "engine_archive",
+            "--yes",
+            "--json",
+            "--answer",
+            "install_from=release",
+        ],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("engine_version_mismatch"), "{out}");
+    assert!(
+        !rb_engine.join("crates/regia/Cargo.toml").exists(),
+        "rollback must not leave partial engine source behind after tools version mismatch"
+    );
+    assert!(
+        !rb_engine.join("bin/regia").exists(),
+        "rollback must not leave mismatched bin/regia behind"
+    );
+
+    // 3. Existing install preserved on failed upgrade: existing bin/regia stays intact when
+    // replacement tools archive fails validation.
+    let fake_existing = Fake::ready_linux("kib_archive_existing").var(
+        steps::RELEASE_BASE_URL_ENV,
+        &format!("file://{}", served_bad.display()),
+    );
+    let existing_engine = fake_existing
+        .home()
+        .join(format!(".local/share/regia/engine-{version}"));
+    std::fs::create_dir_all(existing_engine.join("crates/regia")).expect("mkdir crates");
+    std::fs::create_dir_all(existing_engine.join("bin")).expect("mkdir bin");
+    std::fs::write(
+        existing_engine.join("crates/regia/Cargo.toml"),
+        "[package]\nname = \"regia\"\n",
+    )
+    .expect("write cargo");
+    std::fs::write(existing_engine.join("bin/regia"), b"original-binary").expect("write orig bin");
+    std::fs::write(existing_engine.join("bin/VERSION"), b"0.0.0-old").expect("write old ver");
+    let (code, out) = setup(
+        &fake_existing,
+        &[
+            "run",
+            "--steps",
+            "engine_archive",
+            "--yes",
+            "--json",
+            "--answer",
+            "install_from=release",
+        ],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("engine_version_mismatch"), "{out}");
+    assert_eq!(
+        std::fs::read(existing_engine.join("bin/regia")).expect("read orig"),
+        b"original-binary",
+        "failed upgrade must roll back and preserve the existing engine binary"
+    );
+
+    let _ = std::fs::remove_dir_all(&served);
+    let _ = std::fs::remove_dir_all(&served_bad);
+}
+
+#[test]
+fn kib_setup_install_automation_android_and_zig_toolchains_install_and_rollback() {
+    let mirror = regia_test_utils::unique_temp_dir("kib_toolchain_mirror");
+    let write_artifact = |name: &str, bytes: &[u8]| {
+        std::fs::write(mirror.join(name), bytes).expect("write artifact");
+        let sum = sha256_hex_bytes(bytes);
+        std::fs::write(mirror.join(format!("{name}.sha256")), format!("{sum}  {name}\n"))
+            .expect("write sha256");
+    };
+
+    let cmdline_zip = build_test_zip(&[
+        ("cmdline-tools/bin/sdkmanager", b"#!/bin/sh\n"),
+        ("cmdline-tools/source.properties", b"Pkg.Revision=12.0\n"),
+    ]);
+    let jdk_tar = build_test_tar_gz(&[("jdk-21.0.5/bin/java", b"#!/bin/sh\n", 0o755)]);
+    let gradle_zip = build_test_zip(&[("gradle-8.10.2/bin/gradle", b"#!/bin/sh\n")]);
+    let zig_tar = build_test_tar_gz(&[("zig-linux-x86_64-0.14.1/zig", b"#!/bin/sh\n", 0o755)]);
+
+    write_artifact("commandlinetools-linux-11076708_latest.zip", &cmdline_zip);
+    write_artifact("temurin-jdk-21-linux-x86_64.tar.gz", &jdk_tar);
+    write_artifact("gradle-8.10.2-bin.zip", &gradle_zip);
+    write_artifact("zig-linux-x86_64-0.14.1.tar.gz", &zig_tar);
+
+    let fake = Fake::ready_linux("kib_toolchains").var(
+        "REGIA_TOOLCHAIN_BASE_URL",
+        &format!("file://{}", mirror.display()),
+    );
+    fake.engine();
+
+    // Plan with android + deck targets must NOT mark android_sdk/jdk/gradle/deck as setup_step_manual.
+    let plan = plan_doc(&fake, &["--answer", "targets=android,deck"]);
+    for id in ["android_sdk", "jdk", "gradle", "deck"] {
+        assert_eq!(row(&plan, id)["state"], "todo", "{id} should be todo");
+        assert_ne!(
+            row(&plan, id).get("code").and_then(Value::as_str),
+            Some("setup_step_manual"),
+            "{id} must be automated, not setup_step_manual: {}",
+            row(&plan, id)
+        );
+    }
+
+    // Run all Android + Deck steps in one automated invocation.
+    let (code, out) = setup(
+        &fake,
+        &[
+            "run",
+            "--steps",
+            "android_sdk,platform_tools,android_ndk,jdk,gradle,deck",
+            "--yes",
+            "--json",
+            "--answer",
+            "targets=android,deck",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "automated toolchain install failed: {out}");
+
+    let sdk_mgr = fake
+        .home()
+        .join("Android")
+        .join("Sdk")
+        .join("cmdline-tools")
+        .join("latest")
+        .join("bin")
+        .join("sdkmanager");
+    assert!(sdk_mgr.is_file(), "sdkmanager unpacked at {}", sdk_mgr.display());
+    let tools_root = fake.home().join(".local/share/regia/tools");
+    assert!(tools_root.join("jdk/bin/java").is_file(), "jdk unpacked");
+    assert!(tools_root.join("gradle/bin/gradle").is_file(), "gradle unpacked");
+    assert!(tools_root.join("zig/zig").is_file(), "zig unpacked");
+
+    let actions = fake.actions();
+    assert!(
+        actions
+            .iter()
+            .any(|c| Path::new(&c.program) == sdk_mgr && c.args.iter().any(|a| a == "platform-tools")),
+        "platform_tools must run the newly installed sdkmanager: {actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|c| Path::new(&c.program) == sdk_mgr
+                && c.args.iter().any(|a| a == steps::ANDROID_NDK_PACKAGE)),
+        "android_ndk must run the newly installed sdkmanager: {actions:?}"
+    );
+
+    let state = SetupState::load(&fake.config_dir()).expect("state");
+    for kind in [
+        "android_sdk",
+        "android_package",
+        "jdk",
+        "gradle",
+        "zig",
+        "cargo_tool",
+    ] {
+        assert!(
+            state.installed.iter().any(|i| i.kind == kind),
+            "expected installed kind `{kind}` in {:?}",
+            state.installed
+        );
+    }
+
+    // Re-planning marks android_sdk, jdk, and gradle as done.
+    let plan2 = plan_doc(&fake, &["--answer", "targets=android,deck"]);
+    assert_eq!(row(&plan2, "android_sdk")["state"], "done");
+    assert_eq!(row(&plan2, "jdk")["state"], "done");
+    assert_eq!(row(&plan2, "gradle")["state"], "done");
+
+    // Hash mismatch refusal + rollback: tampered sha256 leaves tool dir absent.
+    let bad_mirror = regia_test_utils::unique_temp_dir("kib_toolchain_bad_hash");
+    std::fs::write(bad_mirror.join("gradle-8.10.2-bin.zip"), &gradle_zip).expect("write");
+    std::fs::write(
+        bad_mirror.join("gradle-8.10.2-bin.zip.sha256"),
+        format!("{}  gradle-8.10.2-bin.zip\n", "0".repeat(64)),
+    )
+    .expect("write bad sha");
+    let fake_bad = Fake::ready_linux("kib_toolchain_hash_fail").var(
+        "REGIA_TOOLCHAIN_BASE_URL",
+        &format!("file://{}", bad_mirror.display()),
+    );
+    fake_bad.engine();
+    let (code, out) = setup(
+        &fake_bad,
+        &[
+            "run",
+            "--steps",
+            "gradle",
+            "--yes",
+            "--json",
+            "--answer",
+            "targets=android",
+        ],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("download_hash_mismatch"), "{out}");
+    assert!(
+        !fake_bad.home().join(".local/share/regia/tools/gradle").exists(),
+        "failed hash check must not leave partial gradle dir behind"
+    );
+
+    let _ = std::fs::remove_dir_all(&mirror);
+    let _ = std::fs::remove_dir_all(&bad_mirror);
+}
+
+#[test]
+fn kib_setup_install_automation_uninstall_plan_execute_and_protections() {
+    let fake = Fake::ready_linux("kib_uninstall")
+        .var("SHELL", "/bin/bash")
+        .var("XDG_CACHE_HOME", "");
+    let engine = fake.engine();
+    let bashrc = fake.home().join(".bashrc");
+    let existing_rc = "# user profile line\nexport FOO=bar\n";
+    std::fs::write(&bashrc, existing_rc).expect("write .bashrc");
+
+    // Pre-existing user SDK that setup did NOT install: must never appear in uninstall plan or be deleted.
+    let user_sdk = fake.home().join("my-existing-sdk");
+    std::fs::create_dir_all(&user_sdk).expect("mkdir user sdk");
+    std::fs::write(user_sdk.join("keep.txt"), b"do not touch").expect("write keep");
+
+    // Pre-existing project with sibling MCP server.
+    let project = fake.home().join("RegiaProjects").join("my_game");
+    std::fs::create_dir_all(&project).expect("mkdir project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("write Regia.toml");
+    let sibling = "    \"other\": { \"command\": \"other-mcp\", \"args\": [] }";
+    let original_mcp = format!("{{\n  \"mcpServers\": {{\n{sibling}\n  }}\n}}\n");
+    std::fs::write(project.join(".mcp.json"), &original_mcp).expect("write .mcp.json");
+
+    // Run path + connect steps, and seed state with setup-installed engine_dir, tools, rustup, cache, prefs.
+    let (code, out) = setup(&fake, &["run", "--steps", "path", "--yes", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    let proj_str = project.display().to_string();
+    // Use the first documented project-scope MCP client and its interactive assistant mode.
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj_str,
+            "--client",
+            super::answers::CLIENTS[0],
+            "--mode",
+            super::answers::MODES[1],
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+
+    let cache_dir = fake.home().join(".cache/regia");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir cache");
+    std::fs::write(cache_dir.join("pipelines.bin"), b"cached-data").expect("write cache");
+    let prefs_path = fake.config_dir().join("editor_prefs.ron");
+    std::fs::write(&prefs_path, "(format_version: 1, values: {})\n").expect("write prefs");
+
+    let managed_jdk = fake.home().join(".local/share/regia/tools/jdk");
+    std::fs::create_dir_all(managed_jdk.join("bin")).expect("mkdir jdk");
+    std::fs::write(managed_jdk.join("bin/java"), b"fake-java").expect("write java");
+
+    let mut state = SetupState::load(&fake.config_dir()).expect("load state");
+    state.installed("engine_dir", "engine_archive", Some(&engine), Some("0.9.0"));
+    state.installed("jdk", "jdk", Some(&managed_jdk), Some("21"));
+    state.installed(
+        "rustup",
+        "rust_toolchain",
+        Some(&fake.home().join(".cargo")),
+        None,
+    );
+    state.installed("toolchain", "rust_toolchain", None, Some("1.99.0"));
+    state.installed(
+        "rust_target",
+        "android_targets",
+        None,
+        Some("aarch64-linux-android"),
+    );
+    state.installed("cargo_tool", "cargo_ndk", None, Some("cargo-ndk"));
+    state.save(&fake.config_dir()).expect("save state");
+
+    // 1. Plan must parse, exit 0, list removable items, list projects_dir as kept, and rustup as info.
+    let (code, plan_out) =
+        try_setup(&fake, &["uninstall", "--plan", "--json"]).expect("uninstall subcommand must exist");
+    assert_eq!(code, EXIT_OK, "{plan_out}");
+    let plan: Value = serde_json::from_str(&plan_out).expect("uninstall plan json");
+    assert_eq!(plan["kind"], "regia_setup_uninstall_plan");
+    let items = plan["items"].as_array().expect("items array");
+    let item_ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+    for expected in [
+        "engine_dir",
+        "profile_line",
+        "editor_prefs",
+        "cache",
+        "mcp_entry",
+        "jdk",
+        "toolchain:1.99.0",
+        "rust_target:aarch64-linux-android",
+        "cargo_tool:cargo-ndk",
+    ] {
+        assert!(
+            item_ids.contains(&expected),
+            "uninstall plan missing `{expected}` in {item_ids:?}"
+        );
+    }
+    assert!(
+        !plan_out.contains("my-existing-sdk"),
+        "uninstall plan must never list a pre-existing user SDK not in state: {plan_out}"
+    );
+    let kept = plan["kept"].as_array().expect("kept array");
+    assert!(
+        kept.iter().any(|k| k["id"] == "projects_dir"
+            && k["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("kept: your projects"))),
+        "uninstall plan must list projects_dir as kept: {kept:?}"
+    );
+    let info = plan["info"].as_array().expect("info array");
+    assert!(
+        info.iter()
+            .any(|i| i["id"] == "rustup" && i["command"] == "rustup self uninstall"),
+        "uninstall plan must print rustup self uninstall as info when setup installed rustup: {info:?}"
+    );
+
+    // 2. Refusals: missing --yes, protected projects_dir / rustup, unknown item.
+    let (code, out) = try_setup(&fake, &["uninstall", "--items", "engine_dir", "--json"]).expect("parse");
+    assert_eq!(code, EXIT_NEEDS_USER, "{out}");
+    assert!(engine.is_dir(), "engine_dir must remain untouched without --yes");
+
+    let (code, out) = try_setup(
+        &fake,
+        &["uninstall", "--items", "projects_dir", "--yes", "--json"],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("uninstall_item_protected"), "{out}");
+    assert!(project.join("Regia.toml").is_file(), "projects are never removed");
+
+    let (code, out) =
+        try_setup(&fake, &["uninstall", "--items", "rustup", "--yes", "--json"]).expect("parse");
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("uninstall_item_protected"), "{out}");
+
+    let (code, out) = try_setup(
+        &fake,
+        &["uninstall", "--items", "does_not_exist", "--yes", "--json"],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("uninstall_item_unknown"), "{out}");
+
+    // 3. Execute removal of all removable items.
+    let all_ids = item_ids.join(",");
+    let (code, out) =
+        try_setup(&fake, &["uninstall", "--items", &all_ids, "--yes", "--json"]).expect("parse");
+    assert_eq!(code, EXIT_OK, "uninstall failed: {out}");
+
+    assert!(!engine.exists(), "engine_dir removed");
+    assert!(!prefs_path.exists(), "editor_prefs removed");
+    assert!(!cache_dir.exists(), "cache removed");
+    assert!(!managed_jdk.exists(), "managed jdk removed");
+    assert_eq!(
+        std::fs::read_to_string(&bashrc).expect("read .bashrc"),
+        existing_rc,
+        "only setup's PATH line removed from .bashrc"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".mcp.json")).expect("read .mcp.json"),
+        original_mcp,
+        "only regia MCP entry removed, sibling preserved verbatim"
+    );
+    assert!(project.join("Regia.toml").is_file(), "project preserved");
+    assert!(
+        user_sdk.join("keep.txt").is_file(),
+        "pre-existing user SDK untouched"
+    );
+
+    let actions = fake.actions();
+    assert!(
+        actions
+            .iter()
+            .any(|c| c.line().contains("rustup toolchain uninstall 1.99.0")),
+        "expected rustup toolchain uninstall: {actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|c| c.line().contains("rustup target remove") && c.line().contains("aarch64-linux-android")),
+        "expected rustup target remove: {actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|c| c.line().contains("cargo uninstall cargo-ndk")),
+        "expected cargo uninstall: {actions:?}"
+    );
+
+    // 4. Re-planning after full uninstall shows 0 removable items.
+    let (code, plan2_out) = try_setup(&fake, &["uninstall", "--plan", "--json"]).expect("parse");
+    assert_eq!(code, EXIT_OK, "{plan2_out}");
+    let plan2: Value = serde_json::from_str(&plan2_out).expect("plan2 json");
+    assert_eq!(plan2["totals"]["removable_items"], 0, "{plan2}");
+}
+
+#[test]
+fn kib_setup_install_automation_windows_path_fresh_existing_and_uninstall() {
+    let mut fake = Fake::new("kib_win_path_uninstall", "windows");
+    let engine = fake.engine();
+    let bin_dir = engine.join("target").join("release");
+    let get_cmd = "powershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('Path', 'User')\"";
+    let pre_existing = r"C:\Users\dev\bin;C:\Tools\bin";
+    fake.tools.insert(get_cmd.to_string(), pre_existing.to_string());
+
+    // Fresh Windows PATH write adds engine bin dir while preserving pre-existing entries.
+    let (code, out) = setup(&fake, &["run", "--steps", "path", "--yes", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    let after_add = fake
+        .actions()
+        .iter()
+        .rev()
+        .find(|c| c.program == "powershell")
+        .and_then(|c| c.env.iter().find(|(k, _)| k == "REGIA_SETUP_NEW_PATH"))
+        .map(|(_, v)| v.clone())
+        .expect("REGIA_SETUP_NEW_PATH on install");
+    assert!(after_add.contains(&bin_dir.display().to_string()), "{after_add}");
+    assert!(after_add.contains(pre_existing), "{after_add}");
+
+    // Update fake probe to reflect persisted user Path and uninstall windows_user_path.
+    fake.tools.insert(get_cmd.to_string(), after_add);
+    let (code, plan_out) =
+        try_setup(&fake, &["uninstall", "--plan", "--json"]).expect("uninstall must exist");
+    assert_eq!(code, EXIT_OK, "{plan_out}");
+    assert!(plan_out.contains("windows_user_path"), "{plan_out}");
+
+    let (code, out) = try_setup(
+        &fake,
+        &["uninstall", "--items", "windows_user_path", "--yes", "--json"],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_OK, "{out}");
+    let after_rm = fake
+        .actions()
+        .iter()
+        .rev()
+        .find(|c| c.program == "powershell")
+        .and_then(|c| c.env.iter().find(|(k, _)| k == "REGIA_SETUP_NEW_PATH"))
+        .map(|(_, v)| v.clone())
+        .expect("REGIA_SETUP_NEW_PATH on uninstall");
+    assert_eq!(
+        after_rm, pre_existing,
+        "Windows Path uninstall must remove only setup's entries and keep user entries verbatim"
+    );
+}
+
+#[test]
+fn a_windows_path_with_empty_or_spaced_entries_comes_back_unchanged() {
+    let get_cmd = "powershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('Path', 'User')\"";
+    let written = |fake: &Fake| {
+        fake.actions()
+            .iter()
+            .rev()
+            .find(|c| c.program == "powershell")
+            .and_then(|c| c.env.iter().find(|(k, _)| k == "REGIA_SETUP_NEW_PATH"))
+            .map(|(_, v)| v.clone())
+            .expect("the Path was written")
+    };
+    for (tag, before) in [
+        ("inner", r"C:\Tools;;C:\Windows"),
+        ("leading", r";C:\Tools"),
+        ("space", r"C:\Tools; C:\Windows"),
+    ] {
+        let mut fake = Fake::new(&format!("win_path_kept_{tag}"), "windows");
+        fake.engine();
+        fake.tools.insert(get_cmd.to_string(), before.to_string());
+        let (code, out) = setup(&fake, &["run", "--steps", "path", "--yes", "--json"]);
+        assert_eq!(code, EXIT_OK, "{out}");
+        let added = written(&fake);
+        assert!(added.ends_with(&format!(";{before}")), "{added}");
+        fake.tools.insert(get_cmd.to_string(), added);
+        let (code, out) = try_setup(
+            &fake,
+            &["uninstall", "--items", "windows_user_path", "--yes", "--json"],
+        )
+        .expect("parse");
+        assert_eq!(code, EXIT_OK, "{out}");
+        assert_eq!(written(&fake), before);
+    }
+}
+
+#[test]
+fn kib_setup_install_automation_edge_cases_windows_toolchains_rollback_fish_and_mcp_refusal() {
+    // 1. Windows automated Android SDK, JDK, Gradle install + rollback on missing binary / traversal.
+    let mirror = regia_test_utils::unique_temp_dir("kib_win_toolchains_mirror");
+    let write_art = |name: &str, bytes: &[u8]| {
+        std::fs::write(mirror.join(name), bytes).expect("write");
+        let sum = sha256_hex_bytes(bytes);
+        std::fs::write(mirror.join(format!("{name}.sha256")), format!("{sum}  {name}\n")).expect("write sha");
+    };
+    let win_sdk = build_test_zip(&[("cmdline-tools/bin/sdkmanager.bat", b"@echo off\r\n")]);
+    let win_jdk = build_test_zip(&[("jdk-21/bin/java.exe", b"MZ")]);
+    let win_gradle = build_test_zip(&[("gradle-8.10.2/bin/gradle.bat", b"@echo off\r\n")]);
+    write_art("commandlinetools-win-11076708_latest.zip", &win_sdk);
+    write_art("temurin-jdk-21-windows-x86_64.zip", &win_jdk);
+    write_art("gradle-8.10.2-bin.zip", &win_gradle);
+
+    let fake_w = Fake::new("kib_win_toolchains", "windows").var(
+        "REGIA_TOOLCHAIN_BASE_URL",
+        &format!("file://{}", mirror.display()),
+    );
+    fake_w.engine();
+    let (code, out) = setup(
+        &fake_w,
+        &[
+            "run",
+            "--steps",
+            "android_sdk,platform_tools,jdk,gradle",
+            "--yes",
+            "--json",
+            "--answer",
+            "targets=android",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "Windows toolchain automation failed: {out}");
+    let win_sdk_dir = fake_w
+        .home()
+        .join("AppData/Local/Android/Sdk/cmdline-tools/latest");
+    assert!(win_sdk_dir.join("bin/sdkmanager.bat").is_file());
+    let win_tools = fake_w.home().join("AppData/Local/Regia/tools");
+    assert!(win_tools.join("jdk/bin/java.exe").is_file());
+    assert!(win_tools.join("gradle/bin/gradle.bat").is_file());
+
+    // Uninstall android_package + android_sdk together: sdkmanager --uninstall runs BEFORE android_sdk dir removal.
+    let (code, out) = try_setup(
+        &fake_w,
+        &[
+            "uninstall",
+            "--items",
+            "android_sdk,android_package:platform-tools,jdk,gradle",
+            "--yes",
+            "--json",
+        ],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(!win_sdk_dir.exists(), "android_sdk dir removed");
+    assert!(!win_tools.join("jdk").exists(), "win jdk removed");
+    assert!(!win_tools.join("gradle").exists(), "win gradle removed");
+    assert!(
+        fake_w.actions().iter().any(
+            |c| c.args.iter().any(|a| a == "--uninstall") && c.args.iter().any(|a| a == "platform-tools")
+        ),
+        "android_package uninstall must invoke sdkmanager --uninstall before removing android_sdk"
+    );
+
+    // 2. Rollback on archive missing expected binary (valid SHA-256, wrong layout).
+    let bad_layout = regia_test_utils::unique_temp_dir("kib_bad_layout");
+    let incomplete_zip = build_test_zip(&[("gradle-8.10.2/README.txt", b"no bin here")]);
+    let bad_sum = sha256_hex_bytes(&incomplete_zip);
+    std::fs::write(bad_layout.join("gradle-8.10.2-bin.zip"), &incomplete_zip).expect("write");
+    std::fs::write(
+        bad_layout.join("gradle-8.10.2-bin.zip.sha256"),
+        format!("{bad_sum}  gradle-8.10.2-bin.zip\n"),
+    )
+    .expect("write sha");
+    let fake_bad = Fake::ready_linux("kib_missing_bin_rb").var(
+        "REGIA_TOOLCHAIN_BASE_URL",
+        &format!("file://{}", bad_layout.display()),
+    );
+    fake_bad.engine();
+    let (code, out) = setup(
+        &fake_bad,
+        &[
+            "run",
+            "--steps",
+            "gradle",
+            "--yes",
+            "--json",
+            "--answer",
+            "targets=android",
+        ],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("setup_step_failed"), "{out}");
+    assert!(
+        !fake_bad.home().join(".local/share/regia/tools/gradle").exists(),
+        "rollback must leave gradle dir absent when expected binary is missing"
+    );
+
+    // 3. Fish drop-in file deleted when empty on uninstall; --plan + --items refused; malformed
+    // .mcp.json refused without modifying bytes.
+    let fake_fish = Fake::ready_linux("kib_fish_and_refusals").var("SHELL", "/usr/bin/fish");
+    fake_fish.engine();
+    let (code, out) = setup(&fake_fish, &["run", "--steps", "path", "--yes", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    let fish_file = fake_fish.home().join(".config/fish/conf.d/regia.fish");
+    assert!(fish_file.is_file(), "fish drop-in created");
+
+    let (code, out) = try_setup(
+        &fake_fish,
+        &["uninstall", "--plan", "--items", "profile_line", "--json"],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("setup_usage"), "{out}");
+
+    let (code, out) = try_setup(
+        &fake_fish,
+        &["uninstall", "--items", "profile_line", "--yes", "--json"],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(!fish_file.exists(), "empty fish drop-in deleted on uninstall");
+
+    let bad_mcp = fake_fish.home().join("RegiaProjects/broken/.mcp.json");
+    std::fs::create_dir_all(bad_mcp.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&bad_mcp, "{ not valid json").expect("write broken");
+    let mut state = SetupState::load(&fake_fish.config_dir()).expect("state");
+    state.installed("mcp_entry", "connect", Some(&bad_mcp), Some("regia"));
+    state.save(&fake_fish.config_dir()).expect("save");
+    let (code, out) = try_setup(
+        &fake_fish,
+        &["uninstall", "--items", "mcp_entry", "--yes", "--json"],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("connect_config_unparsable"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&bad_mcp).expect("read"),
+        "{ not valid json",
+        "malformed .mcp.json must stay byte-identical on uninstall refusal"
+    );
+
+    let _ = std::fs::remove_dir_all(&mirror);
+    let _ = std::fs::remove_dir_all(&bad_layout);
+}
+
+fn answers_for(fake: &Fake) -> super::answers::Answers {
+    super::answers::Answers {
+        install_from: "source".into(),
+        engine_dir: fake.root.join("engine"),
+        targets: vec!["desktop".into()],
+        mode: "local".into(),
+        client: None,
+        template: "first_person".into(),
+        projects_dir: fake.home().join("RegiaProjects"),
+        project_name: "game".into(),
+        running_engine: None,
+        release_index: None,
+        build_jobs: 1,
+        verify_attempts: 1,
+    }
+}
+
+#[test]
+fn kib_setup_install_automation_windows_path_read_failure_does_not_replace_user_path() {
+    let get_cmd = "powershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('Path', 'User')\"";
+    let fake = Fake::new("kib_win_path_read_fail", "windows");
+    fake.engine();
+    // No Get probe: a failed read must not be treated as an empty Path.
+    let (code, out) = setup(&fake, &["run", "--steps", "path", "--yes", "--json"]);
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("setup_step_failed"), "{out}");
+    assert!(out.contains("cannot read the Windows user Path"), "{out}");
+    assert!(
+        fake.actions()
+            .iter()
+            .all(|c| c.env.iter().all(|(k, _)| k != "REGIA_SETUP_NEW_PATH")),
+        "a failed Path read must not call SetEnvironmentVariable: {:?}",
+        fake.actions()
+    );
+    let state = SetupState::load(&fake.config_dir()).expect("state");
+    assert!(
+        state.installed.iter().all(|i| i.kind != "windows_user_path"),
+        "failed Path read must not record a Path write: {:?}",
+        state.installed
+    );
+
+    let seeded = Fake::new("kib_win_path_uninstall_read_fail", "windows");
+    seeded.engine();
+    let mut state = SetupState::load(&seeded.config_dir()).expect("state");
+    state.installed("windows_user_path", "path", None, Some(r"C:\Regia\bin"));
+    state.save(&seeded.config_dir()).expect("save");
+    let (code, out) = try_setup(
+        &seeded,
+        &["uninstall", "--items", "windows_user_path", "--yes", "--json"],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("cannot read the Windows user Path"), "{out}");
+    assert!(
+        seeded
+            .actions()
+            .iter()
+            .all(|c| c.env.iter().all(|(k, _)| k != "REGIA_SETUP_NEW_PATH")),
+        "uninstall must not write Path when the read fails: {:?}",
+        seeded.actions()
+    );
+    let kept = SetupState::load(&seeded.config_dir()).expect("state");
+    assert!(
+        kept.installed.iter().any(|i| i.kind == "windows_user_path"),
+        "state entry stays when the Path read fails: {:?}",
+        kept.installed
+    );
+    assert!(
+        !seeded.tools.contains_key(get_cmd),
+        "this case must not register a successful Get"
+    );
+}
+
+#[test]
+fn kib_setup_install_automation_uninstall_refuses_volume_root_child() {
+    let fake = Fake::ready_linux("kib_root_child");
+    let answers = answers_for(&fake);
+    assert!(super::uninstall::is_unsafe_delete_target(
+        &fake,
+        &answers,
+        Path::new("/")
+    ));
+    assert!(super::uninstall::is_unsafe_delete_target(
+        &fake,
+        &answers,
+        Path::new("/usr")
+    ));
+    assert!(super::uninstall::is_unsafe_delete_target(
+        &fake,
+        &answers,
+        Path::new("/tmp")
+    ));
+    assert!(super::uninstall::is_unsafe_delete_target(
+        &fake,
+        &answers,
+        Path::new("/usr/local/../bin")
+    ));
+    let deep = fake.home().join(".local/share/regia/tools/jdk");
+    assert!(!super::uninstall::is_unsafe_delete_target(&fake, &answers, &deep));
+    assert!(super::uninstall::is_unsafe_delete_target(
+        &fake,
+        &answers,
+        Path::new("rel")
+    ));
+    // A relative path depends on the working folder, however deep it is.
+    assert!(super::uninstall::is_unsafe_delete_target(
+        &fake,
+        &answers,
+        Path::new("rel/child")
+    ));
+    #[cfg(windows)]
+    {
+        assert!(super::uninstall::is_unsafe_delete_target(
+            &fake,
+            &answers,
+            Path::new(r"C:\")
+        ));
+        assert!(super::uninstall::is_unsafe_delete_target(
+            &fake,
+            &answers,
+            Path::new(r"C:\Windows")
+        ));
+        assert!(!super::uninstall::is_unsafe_delete_target(
+            &fake,
+            &answers,
+            Path::new(r"C:\Users\dev\tools")
+        ));
+    }
+}
+
+#[test]
+fn kib_setup_install_automation_android_package_uninstall_needs_sdkmanager() {
+    let fake = Fake::ready_linux("kib_android_pkg_no_sdkmanager");
+    let sdk = fake.home().join("Android/Sdk");
+    std::fs::create_dir_all(&sdk).expect("sdk dir");
+    let mut state = SetupState::load(&fake.config_dir()).expect("state");
+    state.installed(
+        "android_package",
+        "platform_tools",
+        Some(&sdk),
+        Some("platform-tools"),
+    );
+    state.save(&fake.config_dir()).expect("save");
+
+    let (code, out) = try_setup(
+        &fake,
+        &[
+            "uninstall",
+            "--items",
+            "android_package:platform-tools",
+            "--yes",
+            "--json",
+        ],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("setup_step_failed"), "{out}");
+    assert!(out.contains("sdkmanager is not installed"), "{out}");
+    let kept = SetupState::load(&fake.config_dir()).expect("state");
+    assert!(
+        kept.installed
+            .iter()
+            .any(|i| i.kind == "android_package" && i.value.as_deref() == Some("platform-tools")),
+        "package entry stays when sdkmanager is missing: {:?}",
+        kept.installed
+    );
+    assert!(sdk.is_dir(), "sdk directory stays");
+
+    let gone = Fake::ready_linux("kib_android_pkg_sdk_gone");
+    let missing = gone.home().join("Android/Sdk-gone");
+    let mut state = SetupState::load(&gone.config_dir()).expect("state");
+    state.installed(
+        "android_package",
+        "platform_tools",
+        Some(&missing),
+        Some("platform-tools"),
+    );
+    state.save(&gone.config_dir()).expect("save");
+    let (code, out) = try_setup(
+        &gone,
+        &[
+            "uninstall",
+            "--items",
+            "android_package:platform-tools",
+            "--yes",
+            "--json",
+        ],
+    )
+    .expect("parse");
+    assert_eq!(code, EXIT_OK, "{out}");
+    let cleared = SetupState::load(&gone.config_dir()).expect("state");
+    assert!(
+        cleared.installed.iter().all(|i| i.kind != "android_package"),
+        "a package whose SDK directory is already gone is dropped: {:?}",
+        cleared.installed
+    );
+}
+
+#[test]
+fn kib_setup_install_automation_android_default_needs_sha256_before_download() {
+    let fake = Fake::ready_linux("kib_android_no_sha");
+    fake.engine();
+    let (code, out) = setup(
+        &fake,
+        &[
+            "run",
+            "--steps",
+            "android_sdk",
+            "--yes",
+            "--json",
+            "--answer",
+            "targets=android",
+        ],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("download_failed"), "{out}");
+    assert!(out.contains("REGIA_ANDROID_SDK_SHA256"), "{out}");
+    assert_eq!(
+        fake.count("curl"),
+        0,
+        "the Google archive must not be fetched before a SHA-256 is known"
+    );
+    assert!(
+        !fake.home().join("Android/Sdk/cmdline-tools").exists(),
+        "no SDK tree is written when the digest is missing"
+    );
+}
+
+#[test]
+fn kib_setup_install_automation_adoptium_asset_and_zig_index_parse_vendor_archives() {
+    let asset = r#"[
+      {
+        "binary": {
+          "package": {
+            "name": "OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+            "link": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+            "checksum": "BB8A93F9AE6E7A693B2B721E85DBEFF26AE1A77447985A8D7AFCDD9C7CF6222E"
+          }
+        }
+      }
+    ]"#;
+    let (link, sha, name) = steps::parse_adoptium_asset(asset).expect("adoptium asset");
+    assert!(link.ends_with("OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz"));
+    assert_eq!(name, "OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz");
+    assert_eq!(
+        sha,
+        "bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e"
+    );
+    assert!(steps::parse_adoptium_asset(
+        r#"[{"binary":{"package":{"name":"eclipse","link":"https://example.invalid/eclipse","checksum":"aa"}}}]"#
+    )
+    .is_none());
+    for name in [
+        "../x.tar.gz",
+        "foo/x.tar.gz",
+        "/tmp/x.tar.gz",
+        r"..\x.zip",
+        "C:x.zip",
+    ] {
+        let doc = asset.replace(
+            r#""name": "OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz""#,
+            &format!(r#""name": {}"#, serde_json::Value::from(name)),
+        );
+        assert!(steps::parse_adoptium_asset(&doc).is_none(), "{name}");
+    }
+    let eclipse = "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse";
+    assert_eq!(
+        steps::local_archive_file_name(eclipse, "temurin-jdk-21-linux-x86_64.tar.gz"),
+        "temurin-jdk-21-linux-x86_64.tar.gz"
+    );
+
+    let index = r#"{
+      "0.14.1": {
+        "linux-x86_64": {
+          "tarball": "https://ziglang.org/download/0.14.1/zig-linux-x86_64-0.14.1.tar.xz",
+          "shasum": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "x86_64-linux": {
+          "tarball": "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz",
+          "shasum": "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+        }
+      }
+    }"#;
+    let (url, zig_sha) = steps::parse_zig_index(index, "0.14.1", "x86_64-linux").expect("zig index");
+    assert_eq!(
+        url,
+        "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz"
+    );
+    assert_eq!(
+        zig_sha,
+        "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+    );
+    assert!(steps::parse_zig_index(index, "0.14.1", "linux-x86_64").is_some());
+    assert_ne!(
+        steps::parse_zig_index(index, "0.14.1", "linux-x86_64")
+            .expect("swapped key is a different object")
+            .0,
+        url
+    );
+    assert!(steps::parse_zig_index(index, "0.14.1", "aarch64-linux").is_none());
+}
+
+#[test]
+fn kib_setup_install_automation_windows_path_command_keeps_quotes_as_data() {
+    use base64::Engine as _;
+
+    let cmd =
+        steps::windows_path_command(&[PathBuf::from(r"C:\O'Brien\bin"), PathBuf::from("C:\\a\"b\\bin")]);
+    assert!(cmd.starts_with("powershell -NoProfile -EncodedCommand "), "{cmd}");
+    assert!(
+        !cmd.contains('\'') && !cmd.contains('"') && !cmd.contains("O'Brien"),
+        "the paste line must not carry the directory as PowerShell source: {cmd}"
+    );
+    let encoded = cmd
+        .strip_prefix("powershell -NoProfile -EncodedCommand ")
+        .expect("prefix");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("encoded command is standard base64");
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    assert!(rest.is_empty(), "UTF-16LE");
+    let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    let script = String::from_utf16(&units).expect("utf-16 script");
+    // `'` is doubled inside the PowerShell literal. `"` stays one character; encoding keeps it
+    // out of the paste line.
+    assert!(script.contains(r"'C:\O''Brien\bin;"), "{script}");
+    assert!(script.contains("C:\\a\"b\\bin;'"), "{script}");
+    assert!(script.contains("[Environment]::SetEnvironmentVariable('Path', "));
+    assert!(script.contains("[Environment]::GetEnvironmentVariable('Path', 'User')"));
 }

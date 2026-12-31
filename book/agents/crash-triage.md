@@ -40,7 +40,7 @@ text by default; `settings.max_bytes` and `settings.max_files` can tighten the p
 CLI exit 0 means triage completed; exit 2 means it could not read or analyze the input.
 `--out NEW_DIR` publishes `report.json`; it refuses existing directories.
 
-Validation: `cargo test -p regia_agent --lib release_tools` and
+Validation: `cargo test -p regia_agent_content --lib release_tools` and
 `cargo test -p regia_cli --bin regia commands::logs`.
 
 `project_markers` optionally replaces the default `regia` symbol substring with up to 64

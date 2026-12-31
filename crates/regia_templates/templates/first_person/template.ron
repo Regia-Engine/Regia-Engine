@@ -1,0 +1,18 @@
+TemplateDescriptor(
+    format_version: 1,
+    id: "first_person",
+    aliases: ["first-person"],
+    title: "First Person",
+    summary: "A first-person starter: WASD and mouse-look, a crosshair, a gate with a button, a pause menu and quicksave.",
+    kind: Game,
+    dimension: "3d",
+    gameplay: [Rust],
+    gallery: true,
+    thumbnail: "assets/thumbnail.png",
+    platforms: ["linux", "windows", "macos", "android", "ios", "deck"],
+    features: ["3d", "character", "save"],
+    starter_default: Pack("core"),
+    constraints: [],
+    smoke: Some("game/tests/agent_smoke.rs"),
+    min_engine: "0.9.4",
+)

@@ -580,6 +580,15 @@ fn set_screen_layer(world: &mut World, root: Entity, mode: Option<LayerInputMode
     }
 }
 
+/// Drops the focus remembered for screens that left the stack.
+fn forget_covered_focus(world: &mut World, gone: &[Entity]) {
+    if let Some(mut covered) = world.get_resource_mut::<CoveredScreenFocus>()
+        && covered.saved.iter().any(|(root, _)| gone.contains(root))
+    {
+        covered.saved.retain(|(root, _)| !gone.contains(root));
+    }
+}
+
 /// Removes the top entry and hides it. Caller shows the next screen.
 fn remove_top(world: &mut World, top: Entity) {
     if let Some(mut stack) = world.get_resource_mut::<ScreenStack>()
@@ -587,6 +596,7 @@ fn remove_top(world: &mut World, top: Entity) {
     {
         stack.entries.remove(pos);
     }
+    forget_covered_focus(world, &[top]);
     hide_node(world, top);
     set_screen_layer(world, top, None);
 }
@@ -606,6 +616,7 @@ fn prune_dead(world: &mut World) -> bool {
     if let Some(mut stack) = world.get_resource_mut::<ScreenStack>() {
         stack.entries.retain(|e| !dead.contains(&e.root));
     }
+    forget_covered_focus(world, &dead);
     for root in dead {
         set_screen_layer(world, root, None);
     }
@@ -788,5 +799,31 @@ mod tests {
         assert!(stack.top().is_none());
         assert!(stack.top_id().is_none());
         assert!(stack.ids().is_empty());
+    }
+
+    #[test]
+    fn a_screen_that_leaves_the_stack_forgets_its_covered_focus() {
+        use crate::node::UiNode;
+        let mut world = World::new();
+        world.init_resource::<Messages<ScreenChanged>>();
+        world.init_resource::<Messages<crate::interaction::UiEvent>>();
+        let screens = ["a", "b", "c"].map(|id| world.spawn((UiNode, UiScreen::new(id))).id());
+        let [a, b, c] = screens;
+        let button = world.spawn((UiNode, Focusable::default(), ChildOf(b))).id();
+        let cover_b = |world: &mut World| {
+            push_screen(world, b).expect("b opens");
+            world.init_resource::<FocusState>();
+            world.resource_mut::<FocusState>().focused = Some(button);
+            push_screen(world, c).expect("c covers b");
+            assert_eq!(world.resource::<CoveredScreenFocus>().saved, [(b, button)]);
+        };
+        push_screen(&mut world, a).expect("a opens");
+        cover_b(&mut world);
+        assert!(show_screen(&mut world, a).expect("back to a"));
+        assert!(world.resource::<CoveredScreenFocus>().saved.is_empty());
+        cover_b(&mut world);
+        world.entity_mut(b).despawn();
+        sync_screens(&mut world);
+        assert!(world.resource::<CoveredScreenFocus>().saved.is_empty());
     }
 }

@@ -390,3 +390,110 @@ fn a_project_cook_fails_a_gltf_clip_with_a_nan_with_its_code() {
     assert!(db.1.contains("motiondb_unknown"), "{}", db.1);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `.motiondb.ron` v3 carries optional named custom feature channels per clip (scalar or vector,
+/// each with a weight) and round-trips through RON while cooking without altering the cooked v4
+/// layout (ADR-15797).
+#[test]
+fn motiondb_v3_custom_features_round_trip() {
+    let text = r#"(
+        format_version: 3,
+        skeleton: "characters/hero.skeleton",
+        schema: (
+            root_joint: "hips",
+            feet: ["left_foot", "right_foot"],
+        ),
+        tags: ["walk"],
+        entries: [
+            (
+                clip: "anim/walk.clip",
+                looping: true,
+                tags: ["walk"],
+                custom_features: [
+                    (name: "style", value: scalar(0.5), weight: 1.5),
+                    (name: "aim_dir", value: vector([0.0, 0.0, 1.0]), weight: 0.75),
+                ],
+            ),
+        ],
+    )"#;
+    let source =
+        regia_animation::motion_matching::MotionDatabaseSource::from_ron_str(text).expect("v3 motiondb");
+    assert_eq!(source.format_version, 3);
+    assert_eq!(source.entries[0].custom_features.len(), 2);
+    assert_eq!(source.entries[0].custom_features[0].name, "style");
+    assert_eq!(
+        source.entries[0].custom_features[0].value,
+        regia_animation::motion_matching::CustomFeatureValue::Scalar(0.5)
+    );
+    assert_eq!(source.entries[0].custom_features[0].weight, 1.5);
+    assert_eq!(source.entries[0].custom_features[1].name, "aim_dir");
+    assert_eq!(
+        source.entries[0].custom_features[1].value,
+        regia_animation::motion_matching::CustomFeatureValue::Vector(vec![0.0, 0.0, 1.0])
+    );
+    assert_eq!(source.entries[0].custom_features[1].weight, 0.75);
+    let saved = source.to_ron_string().expect("save");
+    assert!(saved.contains("custom_features"), "{saved}");
+    assert!(saved.contains("style"), "{saved}");
+    assert!(saved.contains("aim_dir"), "{saved}");
+    let back = regia_animation::motion_matching::MotionDatabaseSource::from_ron_str(&saved).expect("reload");
+    assert_eq!(back, source);
+
+    // A v2 source (no custom channels) cooks to byte-identical v4 output as an empty-channel v3
+    // source.
+    let set = procedural_locomotion();
+    let v2_text = source_text().replacen("format_version: 3", "format_version: 2", 1);
+    let mut inputs_v2 = MemoryInputs::procedural(&set);
+    let cooked_v2 = cook_motiondb(&v2_text, &mut inputs_v2).expect("cook v2");
+    let mut inputs_plain = MemoryInputs::procedural(&set);
+    let cooked_plain = cook_motiondb(&source_text(), &mut inputs_plain).expect("cook plain");
+    assert_eq!(
+        cooked_v2.payload, cooked_plain.payload,
+        "v2 source cooks to byte-identical v4 payload"
+    );
+
+    // Cooking a v3 source with custom feature channels bakes the channels into the feature vectors
+    // and additive cooked v4 tail (ADR-15976), round-trips through `from_cooked_payload`, and
+    // stays deterministic across repeated cooks.
+    let mut with_custom = set.source.clone();
+    with_custom.entries[0].custom_features = vec![
+        regia_animation::motion_matching::CustomFeatureChannel {
+            name: "style".into(),
+            value: regia_animation::motion_matching::CustomFeatureValue::Scalar(0.5),
+            weight: 1.5,
+        },
+        regia_animation::motion_matching::CustomFeatureChannel {
+            name: "aim_dir".into(),
+            value: regia_animation::motion_matching::CustomFeatureValue::Vector(vec![0.0, 0.0, 1.0]),
+            weight: 0.75,
+        },
+    ];
+    let v3_text = with_custom.to_ron_string().expect("v3 ron");
+    let mut inputs_v3 = MemoryInputs::procedural(&set);
+    let cooked_v3 = cook_motiondb(&v3_text, &mut inputs_v3).expect("cook v3");
+    let mut inputs_v3_again = MemoryInputs::procedural(&set);
+    let cooked_v3_again = cook_motiondb(&v3_text, &mut inputs_v3_again).expect("cook v3 again");
+    assert_eq!(cooked_v3.payload, cooked_v3_again.payload);
+    assert_eq!(
+        MotionDatabase::cooked_payload_version(&cooked_v3.payload).expect("version"),
+        regia_animation::motion_matching::COOKED_MOTIONDB_VERSION
+    );
+    assert_eq!(
+        cooked_v3.database.dimensions(),
+        cooked_plain.database.dimensions() + 4,
+        "style (1) + aim_dir (3) add 4 cooked feature dimensions"
+    );
+    let reloaded = MotionDatabase::from_cooked_payload(&cooked_v3.payload).expect("reload v3");
+    assert_eq!(reloaded.dimensions(), cooked_v3.database.dimensions());
+    assert_eq!(reloaded.content_hash(), cooked_v3.database.content_hash());
+    assert_eq!(reloaded.schema().custom_channels.len(), 2);
+    // An invalid custom feature channel is refused by `cook_motiondb`.
+    let bad_v3 = v3_text.replace("weight: 1.5", "weight: -1.0");
+    let mut inputs_bad = MemoryInputs::procedural(&set);
+    assert_eq!(
+        cook_motiondb(&bad_v3, &mut inputs_bad)
+            .expect_err("negative weight refused")
+            .code,
+        "motiondb_parse"
+    );
+}

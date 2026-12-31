@@ -29,12 +29,18 @@ use std::collections::VecDeque;
 use glam::{Quat, Vec3};
 use regia_app::{App, Plugin, PostUpdate, PreUpdate, RealTime};
 use regia_ecs::prelude::*;
+use regia_ecs::query_cache::with_query;
 use regia_scene::components::Visibility;
 use regia_scene::transform::Transform;
 use serde::{Deserialize, Serialize};
 
 use crate::bits::{BitReader, BitWriter, DecodeError};
 use crate::codec::ReplicateCodec;
+use crate::external_replication::ExternalError;
+use crate::external_replication::contact_lead::{
+    ContactLeadConfig, ContactLeadStats, blended_drawn_tick, sanitize_weight, scalar_distance,
+    step_lead_weight_down, step_lead_weight_up,
+};
 use crate::model::{NetId, NetMode, NetOwnedLocally, NetTick};
 use crate::plugin::NetSet;
 use crate::replication::{
@@ -111,6 +117,159 @@ pub(crate) const GAP_SEND_INTERVALS: f64 = 1.5;
 /// was only overtaken (reordered) fills its gap before then, so jitter that reorders does not
 /// move the delay.
 pub(crate) const GAP_CONFIRM_SEND_INTERVALS: f64 = 2.0;
+/// Buffer headroom threshold (in send intervals) below which armed elastic dilation slows
+/// playback to bridge a delivery gap instead of running past the newest snapshot (ADR-17300).
+/// Kept strictly below clean odd-frame headroom (1.5 sends) so smooth links never dilate.
+const ELASTIC_CUSHION_SEND_INTERVALS: f64 = 1.25;
+/// Soft-landing time constant (in send intervals) in `rate = min(1, headroom / (dt + C))`:
+/// guarantees `step_ms < headroom_ms` for every positive frame delta using pure rational
+/// arithmetic without `libm` (spec 71 § 12, ADR-17300).
+const ELASTIC_SOFT_LANDING_SEND_INTERVALS: f64 = 0.60;
+/// Maximum playback time stretched during a single unbroken silence, in milliseconds. Keeps
+/// genuine disconnects crossing the newest state into extrapolation and `NetStarved`.
+const ELASTIC_MAX_STRETCH_MS: f64 = 120.0;
+/// Maximum rate of playback acceleration when exiting deep elastic slowdown toward nominal
+/// speed, in rate units per millisecond, bounding remote second-difference jitter.
+const ELASTIC_RECOVER_ACCEL_PER_MS: f64 = 0.025;
+/// Speed-up ceiling while repaying temporary delay debt accumulated by elastic slowdown
+/// (0.06 = 6 % faster than real time). Normal target-delay lowering keeps `lower_rate`.
+const ELASTIC_DEBT_RECOVER_RATE: f64 = 0.06;
+/// How long recurring-gap elastic dilation stays armed after the latest delivery gap or
+/// dilated episode, in milliseconds of server time. Staying armed adds zero delay on smooth
+/// delivery.
+const ELASTIC_ARM_MEMORY_MS: f64 = 20_000.0;
+/// Distinct overrun episodes within the memory window required before arming elastic dilation
+/// so a lone spike or single loss burst keeps default behavior.
+const ELASTIC_ARM_EPISODES: u32 = 2;
+/// Minimum excess receive silence (`recv_dt - host_dt`, in send intervals) before a compressed
+/// same-instant batch is classified as a host catch-up hitch (ADR-17300).
+const HITCH_SILENCE_SEND_INTERVALS: f64 = 2.0;
+/// Maximum receive spacing (fraction of one send interval) between consecutive states in a
+/// compressed catch-up burst.
+const HITCH_COMPRESS_SEND_FRACTION: f64 = 0.25;
+/// Minimum host tick spacing (fraction of one send interval) for a state to count as a
+/// compressed catch-up step.
+const HITCH_MIN_HOST_SEND_FRACTION: f64 = 0.90;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ArrivalBaseline {
+    offset_ms: f64,
+    jitter_ms: f64,
+    last_arrival_ms: Option<f64>,
+}
+
+/// Recurring delivery-gap tracking, host catch-up hitch detection, and elastic playback-rate
+/// dilation state (spec 120 § 9.7, ADR-17300). Fixed-size inline state with zero heap
+/// allocations.
+#[derive(Debug, Default, Clone)]
+struct DeliveryGaps {
+    pending_age_ms: Option<f64>,
+    prev_episode_tick: Option<u64>,
+    episodes: u32,
+    armed_until_tick: Option<u64>,
+    stretch_used_ms: f64,
+    dilation_debt_ms: f64,
+    dilated_frames: u64,
+    hitches_detected: u64,
+    prev_state_tick: Option<u64>,
+    prev_state_arrival: Option<f64>,
+    batch_after_silence: bool,
+    batch_counted: bool,
+    batch_pushed_samples: u8,
+    batch_spike_arrival: Option<f64>,
+    batch_prev: ArrivalBaseline,
+}
+
+impl DeliveryGaps {
+    /// Clears transient adaptation and catch-up filter state while keeping monotonic session
+    /// diagnostic counters (`dilated_frames`, `hitches_detected`).
+    fn reset_filter(&mut self) {
+        self.pending_age_ms = None;
+        self.prev_episode_tick = None;
+        self.episodes = 0;
+        self.armed_until_tick = None;
+        self.stretch_used_ms = 0.0;
+        self.dilation_debt_ms = 0.0;
+        self.prev_state_tick = None;
+        self.prev_state_arrival = None;
+        self.batch_after_silence = false;
+        self.batch_counted = false;
+        self.batch_pushed_samples = 0;
+        self.batch_spike_arrival = None;
+        self.batch_prev = ArrivalBaseline::default();
+    }
+
+    fn is_armed(&self, newest_tick: u64) -> bool {
+        self.armed_until_tick.is_some_and(|until| newest_tick <= until)
+    }
+
+    fn renew(&mut self, newest_tick: u64, step_ms: f64) {
+        self.armed_until_tick = Some(newest_tick.saturating_add((ELASTIC_ARM_MEMORY_MS / step_ms) as u64));
+    }
+
+    fn delivered(&mut self, tick: u64, step_ms: f64) {
+        // Fresh progress resets the per-silence stretch cap.
+        self.stretch_used_ms = 0.0;
+        if self
+            .prev_episode_tick
+            .is_some_and(|at| tick.saturating_sub(at) as f64 * step_ms > ELASTIC_ARM_MEMORY_MS)
+        {
+            self.prev_episode_tick = None;
+            self.episodes = 0;
+        }
+        // A single catch-up batch consumes only one observation, even if it spans many ticks.
+        if self.pending_age_ms.take().is_some() {
+            self.episodes = self.episodes.saturating_add(1);
+            self.prev_episode_tick = Some(tick);
+            if self.episodes >= ELASTIC_ARM_EPISODES {
+                self.renew(tick, step_ms);
+            }
+        }
+    }
+
+    /// Compares host tick spacing against local receive spacing to detect host catch-up bursts
+    /// after a silence. Returns `true` when this packet continues a compressed catch-up burst
+    /// arriving in the same instant as an earlier stale catch-up tick.
+    fn observe_arrival(
+        &mut self,
+        server_tick: u64,
+        arrival_ms: f64,
+        step_ms: f64,
+        send_ms: f64,
+        baseline: ArrivalBaseline,
+    ) -> bool {
+        let mut is_catchup_continuation = false;
+        if let (Some(prev_tick), Some(prev_arrival)) = (self.prev_state_tick, self.prev_state_arrival) {
+            if server_tick > prev_tick {
+                let recv_dt = (arrival_ms - prev_arrival).max(0.0);
+                let host_dt = (server_tick - prev_tick) as f64 * step_ms;
+                if recv_dt < HITCH_COMPRESS_SEND_FRACTION * send_ms
+                    && host_dt >= HITCH_MIN_HOST_SEND_FRACTION * send_ms
+                    && self.batch_after_silence
+                {
+                    is_catchup_continuation = true;
+                    if !self.batch_counted {
+                        self.hitches_detected = self.hitches_detected.saturating_add(1);
+                        self.batch_counted = true;
+                    }
+                } else {
+                    self.batch_after_silence = (recv_dt - host_dt) >= HITCH_SILENCE_SEND_INTERVALS * send_ms;
+                    self.batch_counted = false;
+                    self.batch_pushed_samples = 0;
+                    if self.batch_after_silence {
+                        self.batch_prev = baseline;
+                    }
+                }
+                self.prev_state_tick = Some(server_tick);
+                self.prev_state_arrival = Some(arrival_ms);
+            }
+        } else {
+            self.prev_state_tick = Some(server_tick);
+            self.prev_state_arrival = Some(arrival_ms);
+        }
+        is_catchup_continuation
+    }
+}
 
 /// The client's interpolation timeline (spec 74 § 4): estimates the server tick at any local
 /// instant from state arrivals, tracks arrival jitter, and runs `interp_tick` a target delay
@@ -140,6 +299,7 @@ pub struct InterpClock {
     newest_tick: Option<u64>,
     /// Measured gaps `(tick before, tick after)` between received state frames (spec 120 § 9.7).
     gaps: VecDeque<(u64, u64)>,
+    delivery: DeliveryGaps,
     /// A multiplayer pause's agreed tick: the clock advances to it and holds (spec 124 § 7.4
     /// item 3, ADR-11890 item 8).
     hold_at: Option<f64>,
@@ -168,6 +328,7 @@ impl InterpClock {
             force_resync: false,
             newest_tick: None,
             gaps: VecDeque::new(),
+            delivery: DeliveryGaps::default(),
             hold_at: None,
         }
     }
@@ -249,12 +410,52 @@ impl InterpClock {
 
     /// Records a state packet for `server_tick` that arrived at local time `arrival_ms`.
     pub fn on_state(&mut self, server_tick: u64, arrival_ms: f64) {
+        let step = self.ms_per_tick();
+        let send_ms = self.send_interval_ticks * step;
+        let is_catchup_continuation = self.delivery.observe_arrival(
+            server_tick,
+            arrival_ms,
+            step,
+            send_ms,
+            ArrivalBaseline {
+                offset_ms: self.offset_ms,
+                jitter_ms: self.jitter_ms,
+                last_arrival_ms: self.last_arrival_ms,
+            },
+        );
+        if self.newest_tick.is_some_and(|newest| server_tick > newest) {
+            self.delivery.delivered(server_tick, step);
+        }
         self.note_gap(server_tick);
         self.newest_tick = Some(self.newest_tick.map_or(server_tick, |n| n.max(server_tick)));
-        let o = arrival_ms - server_tick as f64 * self.ms_per_tick();
+        let o = arrival_ms - server_tick as f64 * step;
         if self.samples.is_empty() {
-            self.push_sample(o, arrival_ms);
+            let pushed = self.push_sample(o, arrival_ms);
+            if self.delivery.batch_after_silence {
+                self.delivery.batch_pushed_samples =
+                    self.delivery.batch_pushed_samples.saturating_add(pushed);
+            }
             return;
+        }
+        if is_catchup_continuation {
+            // Undo stale catch-up ticks pushed at this same arrival instant so only the newest
+            // tick in a host catch-up burst updates the arrival offset and jitter estimate.
+            if self
+                .delivery
+                .batch_spike_arrival
+                .is_some_and(|at| (at - arrival_ms).abs() < 1e-6)
+            {
+                self.spike = None;
+                self.delivery.batch_spike_arrival = None;
+            }
+            for _ in 0..self.delivery.batch_pushed_samples {
+                let _ = self.samples.pop_back();
+            }
+            self.delivery.batch_pushed_samples = 0;
+            // Never raise `offset_ms` when restoring pre-batch state so the estimate never steps back.
+            self.offset_ms = self.offset_ms.min(self.delivery.batch_prev.offset_ms);
+            self.jitter_ms = self.delivery.batch_prev.jitter_ms;
+            self.last_arrival_ms = self.delivery.batch_prev.last_arrival_ms;
         }
         let limit = self.settings.resync_error_ms;
         if o > self.offset_ms + limit {
@@ -268,7 +469,7 @@ impl InterpClock {
                 let run = self.late_run.take().map(|r| r.1).unwrap_or_default();
                 self.clear_samples();
                 for s in run {
-                    self.push_sample(s, arrival_ms);
+                    let _ = self.push_sample(s, arrival_ms);
                 }
             }
             return;
@@ -278,7 +479,10 @@ impl InterpClock {
             // Much earlier: the server is ahead of the estimate; earlier evidence is reliable.
             self.clear_samples();
         }
-        self.push_sample(o, arrival_ms);
+        let pushed = self.push_sample(o, arrival_ms);
+        if self.delivery.batch_after_silence {
+            self.delivery.batch_pushed_samples = self.delivery.batch_pushed_samples.saturating_add(pushed);
+        }
     }
 
     /// Records a state frame for `server_tick` that arrived after a newer one (reordered): it
@@ -348,6 +552,7 @@ impl InterpClock {
         self.samples.clear();
         self.spike = None;
         self.last_arrival_ms = None;
+        self.delivery.reset_filter();
     }
 
     /// Takes one arrival offset (spec 74 § 4 with spec 120 § 9.1, ADR-8312). An arrival more than
@@ -357,19 +562,22 @@ impl InterpClock {
     /// counts from its second sample. The offset and the jitter are the mean and the mean
     /// absolute deviation of the last [`ARRIVAL_WINDOW`] offsets taken (spec 74); a later offset
     /// is slewed in at 5 % of the local time since the last arrival, so the estimate never steps
-    /// backward, and an earlier one is taken at once.
-    fn push_sample(&mut self, o: f64, arrival_ms: f64) {
+    /// backward, and an earlier one is taken at once. Returns the number of samples appended.
+    fn push_sample(&mut self, o: f64, arrival_ms: f64) -> u8 {
         self.arrivals += 1;
         let interval_ms = self.send_interval_ticks * self.ms_per_tick();
         let gate = SPIKE_GATE * (2.0 * self.jitter_ms).max(interval_ms);
+        let mut pushed: u8 = 1;
         if self.samples.len() >= OFFSET_FILTER_SAMPLES && o - self.offset_ms > gate {
             match self.spike.take() {
                 Some((at, held)) if self.arrivals - at <= OFFSET_FILTER_SAMPLES as u64 => {
                     self.samples.push_back(held);
+                    pushed = 2;
                 }
                 _ => {
                     self.spike = Some((self.arrivals, o));
-                    return;
+                    self.delivery.batch_spike_arrival = Some(arrival_ms);
+                    return 0;
                 }
             }
         }
@@ -390,6 +598,7 @@ impl InterpClock {
             _ => mean,
         };
         self.last_arrival_ms = Some(self.last_arrival_ms.map_or(arrival_ms, |l| l.max(arrival_ms)));
+        pushed
     }
 
     /// The estimated server tick at local time `now_ms` (`None` before the first state).
@@ -408,7 +617,8 @@ impl InterpClock {
 
     /// The delay the clock steers toward, in milliseconds: `delay_send_intervals` send intervals
     /// plus twice the jitter plus the loss term ([`Self::loss_gap_ms`], spec 120 § 9.7), clamped
-    /// to `min_delay_ms..=max_delay_ms`.
+    /// to `min_delay_ms..=max_delay_ms`. Recurring delivery gaps are absorbed transiently by
+    /// elastic playback-rate dilation rather than a standing floor (ADR-17300).
     pub fn target_delay_ms(&self) -> f64 {
         if let Some(ms) = self.override_ms {
             return ms;
@@ -441,6 +651,18 @@ impl InterpClock {
         self.resyncs
     }
 
+    /// Client frames slowed by elastic playback-rate dilation to bridge a delivery gap
+    /// without underrunning (ADR-17300).
+    pub fn dilated_frames(&self) -> u64 {
+        self.delivery.dilated_frames
+    }
+
+    /// Host catch-up bursts detected from host tick spacing versus local receive spacing
+    /// (ADR-17300).
+    pub fn hitches_detected(&self) -> u64 {
+        self.delivery.hitches_detected
+    }
+
     /// The newest server tick received.
     pub fn newest_tick(&self) -> Option<u64> {
         self.newest_tick
@@ -448,6 +670,9 @@ impl InterpClock {
 
     /// Fixed delay for `net.set_interp_delay` (`None` = adaptive).
     pub fn set_delay_override(&mut self, ms: Option<f64>) {
+        if ms != self.override_ms {
+            self.delivery.reset_filter();
+        }
         self.override_ms = ms;
     }
 
@@ -497,10 +722,51 @@ impl InterpClock {
                 return Some(cur);
             }
         }
-        let mut next = cur + dt / mspt * self.rate;
+        let send_ms = self.send_interval_ticks * mspt;
+        let mut step_rate = self.rate;
+        let mut dilating_now = false;
+        let normal_floor = 1.0 - self.settings.raise_rate;
+        if self.override_ms.is_none()
+            && dt > 0.0
+            && dt <= ELASTIC_MAX_STRETCH_MS
+            && let Some(newest) = self.newest_tick
+            && self.delivery.is_armed(newest)
+        {
+            let headroom_ms = (newest as f64 - cur) * mspt;
+            let age_ms = (est - newest as f64) * mspt;
+            let cushion_ms = ELASTIC_CUSHION_SEND_INTERVALS * send_ms;
+            let soft_ms = ELASTIC_SOFT_LANDING_SEND_INTERVALS * send_ms;
+            if headroom_ms > 0.0
+                && headroom_ms < cushion_ms
+                && age_ms <= self.settings.max_delay_ms
+                && self.delivery.stretch_used_ms < ELASTIC_MAX_STRETCH_MS
+            {
+                // Rational soft-landing step: dt * rate = headroom * dt / (dt + C) < headroom
+                // for any positive frame delta, using pure IEEE-754 arithmetic (ADR-17300).
+                let elastic_rate = (headroom_ms / (dt + soft_ms)).clamp(0.0, 1.0);
+                if elastic_rate < step_rate {
+                    step_rate = elastic_rate;
+                    dilating_now = true;
+                    let saved_ms = dt * (1.0 - step_rate);
+                    self.delivery.stretch_used_ms += saved_ms;
+                    self.delivery.dilation_debt_ms =
+                        (self.delivery.dilation_debt_ms + saved_ms).min(self.settings.max_delay_ms);
+                    self.delivery.dilated_frames = self.delivery.dilated_frames.saturating_add(1);
+                }
+            }
+        }
+        if !dilating_now && step_rate < normal_floor {
+            // Re-acceleration ramp frames still run slower than nominal speed; record their
+            // added delay debt so the recovery ramp repays them once the buffer refills.
+            let saved_ms = (dt * (1.0 - step_rate)).max(0.0);
+            self.delivery.dilation_debt_ms =
+                (self.delivery.dilation_debt_ms + saved_ms).min(self.settings.max_delay_ms);
+        }
+        let mut next = cur + dt / mspt * step_rate;
         let error_ms = target_ms - (est - next) * mspt;
         if self.force_resync || dt > limit || error_ms.abs() > limit {
             self.force_resync = false;
+            self.delivery.reset_filter();
             self.resyncs += 1;
             tracing::info!(target: "net", error_ms, frame_gap_ms = dt, "net.interp_resync");
             if want > cur {
@@ -513,12 +779,45 @@ impl InterpClock {
             }
         } else {
             let f = (error_ms / RATE_RAMP_MS).clamp(-1.0, 1.0);
-            // Delay must grow (f > 0): run slower; delay must shrink: run faster, gently.
-            self.rate = if f > 0.0 {
+            // Delay must grow (f > 0): run slower; delay must shrink: run faster, gently,
+            // repaying temporary elastic dilation debt at a bounded recovery rate.
+            let base_rate = if f > 0.0 {
                 1.0 - self.settings.raise_rate * f
             } else {
-                1.0 - self.settings.lower_rate * f
+                let recover_rate = if self.delivery.dilation_debt_ms > 0.0 {
+                    let r = self.settings.lower_rate.max(ELASTIC_DEBT_RECOVER_RATE);
+                    self.delivery.dilation_debt_ms =
+                        (self.delivery.dilation_debt_ms - dt * r * (-f)).max(0.0);
+                    r
+                } else {
+                    self.settings.lower_rate
+                };
+                1.0 - recover_rate * f
             };
+            self.rate = if dilating_now {
+                step_rate
+            } else if self.rate < normal_floor {
+                base_rate.min(self.rate + ELASTIC_RECOVER_ACCEL_PER_MS * dt)
+            } else {
+                base_rate
+            };
+            if let Some(newest) = self.newest_tick
+                && self.override_ms.is_none()
+            {
+                // Arm on recurring playback overruns. Once armed, renew on subsequent
+                // delivery gaps even when elastic dilation keeps playback inside the buffer.
+                let age = (est - newest as f64) * mspt;
+                let base = send_ms * self.settings.delay_send_intervals;
+                let overrun = (next - newest as f64) * mspt;
+                if age > base + 1.0 && age <= self.settings.max_delay_ms && (overrun > 1.0 || dilating_now) {
+                    self.delivery.pending_age_ms = Some(age);
+                    if self.delivery.is_armed(newest) {
+                        self.delivery.renew(newest, mspt);
+                    }
+                } else if age > self.settings.max_delay_ms {
+                    self.delivery.pending_age_ms = None;
+                }
+            }
         }
         let next = next.max(cur);
         self.interp_tick = Some(next);
@@ -673,6 +972,20 @@ struct Raw {
     snap_pair: Option<u64>,
 }
 
+/// Internal contact-lead state kept per proxy inside [`SnapshotBuffer`] so blend-out continues
+/// smoothly even after [`NetContactLead`] is set to `0.0` or removed (ADR-17379).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BufferContactLead {
+    weight: f32,
+    target: f32,
+    last_predicted_tick: f64,
+    last_predicted_pose: Transform,
+    last_predicted_velocity: Option<Vec3>,
+    /// The interpolated translation under the blend on the last frame (the proxy's `Transform`
+    /// holds the blended one).
+    last_interp_translation: Vec3,
+}
+
 /// Per proxy: the received transform states keyed by server tick (a ring of `buffer_states`),
 /// plus the recovery offset (spec 74 § 5, § 7).
 #[derive(Debug, Clone)]
@@ -685,6 +998,8 @@ pub struct SnapshotBuffer {
     /// The newest state dropped from the front (the one before the left bracket), kept for the
     /// proxy's own update interval and inferred velocity.
     dropped: Option<ProxyState>,
+    /// Active contact-lead blend state (None for all unled proxies).
+    contact_lead: Option<BufferContactLead>,
 }
 
 impl Default for SnapshotBuffer {
@@ -694,17 +1009,12 @@ impl Default for SnapshotBuffer {
 }
 
 fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
-    // Scalar dot and normalization (spec 71 § 12): this rotation is written into every proxy's
-    // `Transform`, and glam's SIMD dot4 pairs components differently on SSE2 and NEON, so two
-    // clients would show different proxy bits for identical snapshots.
-    let b = if crate::scalar::quat_dot(a, b) < 0.0 {
-        -b
-    } else {
-        b
-    };
-    let q = a * (1.0 - t) + b * t;
-    // Degenerate input: keep the unnormalized value (see `lagcomp::geom::blend`).
-    crate::scalar::normalize4(q.to_array()).map_or(q, Quat::from_array)
+    // The shared short-arc blend (`crate::orient`), scalar dot and normalization (spec 71 § 12):
+    // this rotation is written into every proxy's `Transform`, and glam's SIMD dot4 pairs
+    // components differently on SSE2 and NEON, so two clients would show different proxy bits
+    // for identical snapshots. Degenerate input: keep the unnormalized value (see
+    // `lagcomp::geom::blend`).
+    crate::orient::short_arc(a, b, t).unwrap_or_else(|| crate::orient::short_arc_raw(a, b, t))
 }
 
 fn pose_of(s: &ProxyState) -> Pose {
@@ -738,6 +1048,10 @@ impl SnapshotBuffer {
         {
             state.translation += delta;
         }
+        if let Some(lead) = &mut self.contact_lead {
+            lead.last_predicted_pose.translation += delta;
+            lead.last_interp_translation += delta;
+        }
     }
 
     /// An empty buffer holding up to `capacity` states (at least 2).
@@ -749,6 +1063,7 @@ impl SnapshotBuffer {
             last: None,
             snap_target: None,
             dropped: None,
+            contact_lead: None,
         }
     }
 
@@ -776,6 +1091,7 @@ impl SnapshotBuffer {
         self.last = None;
         self.snap_target = None;
         self.dropped = None;
+        self.contact_lead = None;
     }
 
     /// The buffered ticks, oldest first.
@@ -1123,6 +1439,308 @@ impl SnapshotBuffer {
             recovered,
         })
     }
+
+    /// Whether this buffer currently carries an active contact-lead blend state.
+    pub(crate) fn has_contact_lead(&self) -> bool {
+        self.contact_lead.is_some()
+    }
+
+    /// Blends an interpolated `base_pose` toward a caller-supplied [`NetContactLead`] pose,
+    /// returning `(drawn_pose, drawn_view_tick, entered, exited, blend_out_step_m)`.
+    ///
+    /// When `lead` is absent (or has weight `0.0`) and no blend-out is in flight, returns
+    /// `base_pose` untouched (bit-identical to normal interpolation).
+    fn apply_contact_lead(
+        &mut self,
+        base_pose: Pose,
+        interp_tick: f64,
+        lead: Option<NetContactLead>,
+        frame_ms: f64,
+        cfg: &ContactLeadConfig,
+    ) -> (Pose, Option<NetDrawnViewTick>, bool, bool, f32) {
+        let incoming = lead.map(|l| (sanitize_weight(l.weight), l));
+        if self.contact_lead.is_none() {
+            let Some((target, l)) = incoming.filter(|(w, _)| *w > 0.0) else {
+                return (base_pose, None, false, false, 0.0);
+            };
+            let initial_weight = if cfg.blend_in_ticks <= 0.0 {
+                target
+            } else {
+                step_lead_weight_up(0.0, target, frame_ms / cfg.ms_per_tick(), cfg)
+            };
+            self.contact_lead = Some(BufferContactLead {
+                weight: initial_weight,
+                target,
+                last_predicted_tick: l.predicted_tick,
+                last_predicted_pose: l.predicted_pose,
+                last_predicted_velocity: l.predicted_velocity,
+                last_interp_translation: base_pose.translation,
+            });
+            let (pose, drawn) = blend_ecs_pose(
+                base_pose,
+                interp_tick,
+                initial_weight,
+                target,
+                l.predicted_tick,
+                l.predicted_pose,
+                l.predicted_velocity,
+            );
+            return (pose, drawn, true, false, 0.0);
+        }
+
+        let Some(state) = self.contact_lead.as_mut() else {
+            return (base_pose, None, false, false, 0.0);
+        };
+        state.last_interp_translation = base_pose.translation;
+        if let Some((target, l)) = incoming {
+            state.target = target;
+            state.last_predicted_tick = l.predicted_tick;
+            state.last_predicted_pose = l.predicted_pose;
+            state.last_predicted_velocity = l.predicted_velocity;
+        } else {
+            state.target = 0.0;
+        }
+
+        let mut blend_out_step_m = 0.0_f32;
+        if state.target > state.weight {
+            state.weight = if cfg.blend_in_ticks <= 0.0 {
+                state.target
+            } else {
+                step_lead_weight_up(state.weight, state.target, frame_ms / cfg.ms_per_tick(), cfg)
+            };
+        } else if state.target < state.weight {
+            let d_now = scalar_distance(base_pose.translation, state.last_predicted_pose.translation);
+            let (next_w, step_m) = step_lead_weight_down(state.weight, state.target, frame_ms, d_now, cfg);
+            state.weight = next_w;
+            blend_out_step_m = step_m;
+        }
+
+        let w = state.weight;
+        let target = state.target;
+        let pred_tick = state.last_predicted_tick;
+        let pred_pose = state.last_predicted_pose;
+        let pred_vel = state.last_predicted_velocity;
+        if w <= 0.0 {
+            let exited = target <= 0.0;
+            if exited {
+                self.contact_lead = None;
+            }
+            return (base_pose, None, false, exited, blend_out_step_m);
+        }
+
+        let (pose, drawn) = blend_ecs_pose(base_pose, interp_tick, w, target, pred_tick, pred_pose, pred_vel);
+        (pose, drawn, false, false, blend_out_step_m)
+    }
+}
+
+fn blend_ecs_pose(
+    base_pose: Pose,
+    interp_tick: f64,
+    w: f32,
+    target: f32,
+    pred_tick: f64,
+    pred_pose: Transform,
+    pred_vel: Option<Vec3>,
+) -> (Pose, Option<NetDrawnViewTick>) {
+    if w <= 0.0 {
+        return (base_pose, None);
+    }
+    let lerp3 = |a: Vec3, b: Vec3| -> Vec3 {
+        if !b.is_finite() {
+            return a;
+        }
+        if w >= 1.0 {
+            return b;
+        }
+        Vec3::new(
+            a.x + (b.x - a.x) * w,
+            a.y + (b.y - a.y) * w,
+            a.z + (b.z - a.z) * w,
+        )
+    };
+    let translation = lerp3(base_pose.translation, pred_pose.translation);
+    let rotation = if pred_pose.rotation.is_finite() && pred_pose.rotation.length_squared() > 0.0 {
+        crate::orient::blend_rotation(base_pose.rotation, pred_pose.rotation, w)
+    } else {
+        base_pose.rotation
+    };
+    let scale = lerp3(base_pose.scale, pred_pose.scale);
+    let velocity = match (base_pose.velocity, pred_vel) {
+        (Some(a), Some(b)) => Some(lerp3(a, b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) if w >= 0.5 && b.is_finite() => Some(b),
+        _ => None,
+    };
+    let drawn_tick = blended_drawn_tick(interp_tick, pred_tick, w);
+    (
+        Pose {
+            translation,
+            rotation,
+            scale,
+            velocity,
+        },
+        Some(NetDrawnViewTick {
+            tick: drawn_tick,
+            weight: w,
+            target,
+            interp_tick,
+            predicted_tick: pred_tick,
+        }),
+    )
+}
+
+// ---- contact-lead components (ADR-17379) --------------------------------------------------------
+
+/// Client: marks a remote proxy as in (or approaching) contact with a locally predicted entity so
+/// [`net_interpolate`] blends its drawn [`Transform`] between the interpolated snapshot pose
+/// (`weight == 0.0`) and `predicted_pose` (`weight == 1.0`, sampled at `predicted_tick`)
+/// (ADR-17379).
+///
+/// Proxies without this component (and without an active blend-out) run the existing interpolation
+/// path unchanged and produce bit-identical transforms.
+///
+/// To end contact smoothly without popping back to the interpolation buffer, set `weight` to `0.0`
+/// or remove this component: [`SnapshotBuffer`] keeps the last predicted pose and decays the blend
+/// weight back to `0.0` over `ContactLeadConfig::blend_out_half_life_ms` capped by
+/// `ContactLeadConfig::max_correction_speed_mps`.
+///
+/// # Lag compensation rule
+///
+/// While contact lead is active (including during blend-out), [`net_interpolate`] writes
+/// [`NetDrawnViewTick`] on the proxy with the exact fractional server tick its drawn pose stands
+/// for (`interp_tick + (predicted_tick - interp_tick) * effective_weight`). Clients firing at a
+/// proxy MUST report [`drawn_view_tick`] (not the shared `NetInterpolation::clock.interp_tick()`)
+/// as the target's view tick.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct NetContactLead {
+    /// Target blend weight in `[0.0, 1.0]`: `0.0` = interpolated past, `1.0` = predicted pose.
+    pub weight: f32,
+    /// Fractional server tick at which `predicted_pose` was sampled (typically the local predicted
+    /// entity's drawn tick).
+    pub predicted_tick: f64,
+    /// Predicted world transform of this remote proxy at `predicted_tick`.
+    pub predicted_pose: Transform,
+    /// Optional predicted linear velocity at `predicted_tick`.
+    pub predicted_velocity: Option<Vec3>,
+}
+
+/// Client: the exact fractional server tick a proxy's drawn [`Transform`] represented on the last
+/// [`net_interpolate`] frame while contact-lead blending is active (including during smooth
+/// blend-out), removed once the blend finishes back to `0.0` (ADR-17379).
+///
+/// Query any proxy's drawn tick uniformly via [`drawn_view_tick`].
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct NetDrawnViewTick {
+    /// Exact fractional server tick of the drawn pose (reported for lag compensation).
+    pub tick: f64,
+    /// Effective blend weight used on the last frame (`0.0..=1.0`).
+    pub weight: f32,
+    /// Target blend weight on the last frame (`0.0..=1.0`).
+    pub target: f32,
+    /// Interpolated tick before contact-lead blending.
+    pub interp_tick: f64,
+    /// Predicted tick blended toward.
+    pub predicted_tick: f64,
+}
+
+/// Returns the exact fractional server tick that `entity`'s drawn pose represents for lag
+/// compensation (ADR-17379).
+///
+/// For a proxy actively blended with [`NetContactLead`] (including during blend-out), returns its
+/// [`NetDrawnViewTick::tick`]. For every other interpolated proxy, returns the client's
+/// [`InterpClock::interp_tick`]. Returns `None` if interpolation is not running or `entity` is not
+/// an interpolated proxy.
+pub fn drawn_view_tick(world: &World, entity: Entity) -> Option<f64> {
+    if let Some(drawn) = world.get::<NetDrawnViewTick>(entity) {
+        return Some(drawn.tick);
+    }
+    if !is_interpolated_proxy(world, entity) {
+        return None;
+    }
+    world
+        .get_resource::<NetInterpolation>()
+        .and_then(|ni| ni.clock.interp_tick())
+}
+
+/// Distance in meters between a proxy's interpolated translation on the last [`net_interpolate`]
+/// frame and `predicted_translation`, for the `lag_offset_m` argument of
+/// [`crate::contact_approach_weight`] (ADR-17379).
+///
+/// While contact lead is active this reads the interpolated translation under the blend, not the
+/// blended `Transform`. Returns `None` if `entity` is not an interpolated proxy, has no
+/// `Transform`, or either position is not finite.
+pub fn contact_lag_offset_m(world: &World, entity: Entity, predicted_translation: Vec3) -> Option<f32> {
+    if !is_interpolated_proxy(world, entity) {
+        return None;
+    }
+    let interpolated = match world
+        .get::<NetSnapshotBuffer>(entity)
+        .and_then(|buf| buf.0.contact_lead)
+    {
+        Some(lead) => lead.last_interp_translation,
+        None => world.get::<Transform>(entity)?.translation,
+    };
+    scalar_distance(interpolated, predicted_translation)
+}
+
+/// Live contact-lead status of one ECS proxy (exposed by `net.drawn_contact`, ADR-17379).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct EcsContactLeadEntity {
+    /// ECS entity bits.
+    pub entity: u64,
+    /// Replicated network id (`NetId::0`), if assigned.
+    pub net_id: Option<u32>,
+    /// Current effective blend weight in `[0.0, 1.0]`.
+    pub weight: f32,
+    /// Current target blend weight in `[0.0, 1.0]`.
+    pub target: f32,
+    /// Exact drawn tick reported for lag compensation.
+    pub drawn_tick: f64,
+    /// Normal interpolated tick before contact-lead blending.
+    pub interp_tick: f64,
+    /// Predicted tick blended toward.
+    pub predicted_tick: f64,
+}
+
+/// Snapshot of ECS proxy contact-lead state returned by [`ecs_contact_lead_report`] and
+/// `net.drawn_contact` (ADR-17379).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EcsContactLeadReport {
+    /// Active contact-lead configuration.
+    pub config: ContactLeadConfig,
+    /// Cumulative and live counters.
+    pub stats: ContactLeadStats,
+    /// Currently active contact-led proxies, sorted by `entity` bits.
+    pub entities: Vec<EcsContactLeadEntity>,
+}
+
+/// Reads the live ECS contact-lead configuration, counters, and active proxies (`None` when
+/// [`NetInterpolation`] is not installed on `world`).
+pub fn ecs_contact_lead_report(world: &mut World) -> Option<EcsContactLeadReport> {
+    let (config, stats) = {
+        let ni = world.get_resource::<NetInterpolation>()?;
+        (ni.contact_lead_config, ni.contact_lead_stats)
+    };
+    let mut entities: Vec<EcsContactLeadEntity> =
+        with_query::<(Entity, &NetDrawnViewTick, Option<&NetId>), (), _>(world, |world, q| {
+            q.iter(world)
+                .map(|(e, d, id)| EcsContactLeadEntity {
+                    entity: e.to_bits(),
+                    net_id: id.map(|n| n.0),
+                    weight: d.weight,
+                    target: d.target,
+                    drawn_tick: d.tick,
+                    interp_tick: d.interp_tick,
+                    predicted_tick: d.predicted_tick,
+                })
+                .collect()
+        });
+    entities.sort_unstable_by_key(|row| row.entity);
+    Some(EcsContactLeadReport {
+        config,
+        stats,
+        entities,
+    })
 }
 
 // ---- ECS glue -----------------------------------------------------------------------------------
@@ -1153,20 +1771,83 @@ pub struct NetHiddenUntilShown {
     pub previous: Option<Visibility>,
 }
 
-/// One deferred step-component value.
-pub type StepApply = Box<dyn FnOnce(&mut World, Entity) + Send + Sync>;
+/// The most step-component values one copy queues for ticks not shown yet, all its components
+/// together. The interpolation delay is a fraction of a second, so a copy with twenty step
+/// components that all change at 60 Hz queues a few hundred. Past the limit the oldest value is
+/// installed early, so a proxy clock that does not advance, or a server that sends ticks far ahead,
+/// grows the queue no more than this.
+pub const MAX_QUEUED_STEPS: usize = 4096;
+
+/// One deferred step-component value: installs the value of its component type queued for the
+/// given tick (held in that type's [`NetStepValues`]).
+pub type StepApply = fn(&mut World, Entity, u64);
 
 /// Client: received step-component values waiting for the interpolation tick to reach their tick
 /// (spec 74 § 3).
 #[derive(Component, Default)]
 pub struct NetStepQueue {
-    items: VecDeque<(u64, StepApply)>,
+    items: VecDeque<QueuedStep>,
+}
+
+/// One entry of a [`NetStepQueue`]. Its value is in the [`NetStepValues`] of its type, which holds
+/// the values of this queue's entries of that type and no others.
+struct QueuedStep {
+    tick: u64,
+    /// The component's type.
+    component: std::any::TypeId,
+    apply: StepApply,
+    /// Drops every queued value of the component's type.
+    clear: fn(&mut EntityWorldMut<'_>),
+}
+
+/// Client: the queued values of one step component, oldest first, keyed by server tick. The
+/// [`NetStepQueue`] entry of a value names its tick; the values live here, typed, so queueing one
+/// stores it in place instead of boxing a closure per value.
+#[derive(Component, Debug, Clone)]
+pub struct NetStepValues<C: Send + Sync + 'static> {
+    values: VecDeque<(u64, C)>,
+}
+
+impl<C: Send + Sync + 'static> Default for NetStepValues<C> {
+    fn default() -> Self {
+        Self {
+            values: VecDeque::new(),
+        }
+    }
+}
+
+impl<C: Send + Sync + 'static> NetStepValues<C> {
+    /// Queues `value` for `tick`, in arrival order (the order of the [`NetStepQueue`] entries).
+    /// At most [`MAX_QUEUED_STEPS`] of them have an entry; older ones were left by a dropped queue
+    /// and go.
+    fn push(&mut self, tick: u64, value: C) {
+        if self.values.len() >= MAX_QUEUED_STEPS {
+            self.values.pop_front();
+        }
+        self.values.push_back((tick, value));
+    }
+
+    /// The value queued for `tick`. The queue runs its entries front first, so every value of
+    /// this type queued before it was already taken.
+    fn take(&mut self, tick: u64) -> Option<C> {
+        while let Some((t, v)) = self.values.pop_front() {
+            if t == tick {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// The ticks of the queued values, oldest first.
+    pub fn ticks(&self) -> impl Iterator<Item = u64> + '_ {
+        self.values.iter().map(|(t, _)| *t)
+    }
 }
 
 impl std::fmt::Debug for NetStepQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NetStepQueue")
-            .field("ticks", &self.items.iter().map(|(t, _)| *t).collect::<Vec<_>>())
+            .field("ticks", &self.ticks())
             .finish()
     }
 }
@@ -1174,7 +1855,7 @@ impl std::fmt::Debug for NetStepQueue {
 impl NetStepQueue {
     /// The ticks of the queued values, oldest first.
     pub fn ticks(&self) -> Vec<u64> {
-        self.items.iter().map(|(t, _)| *t).collect()
+        self.items.iter().map(|s| s.tick).collect()
     }
 }
 
@@ -1197,8 +1878,10 @@ impl<C: Send + Sync + 'static> Default for NetInterpValues<C> {
     }
 }
 
+/// The blend of one interpolated component type and its per-frame output list
+/// `(entity, value, left tick)`, kept between frames for its capacity.
 #[derive(Resource)]
-struct InterpLerp<C: Send + Sync + 'static>(fn(&C, &C, f32) -> C);
+struct InterpLerp<C: Send + Sync + 'static>(fn(&C, &C, f32) -> C, Vec<(Entity, C, Option<u64>)>);
 
 /// The blend pass of one interpolated component type: `(world, interp_tick)`.
 type BlendFn = fn(&mut World, f64);
@@ -1230,12 +1913,14 @@ impl InterpolatedComponents {
 }
 
 /// Counters of the interpolation layer (agent `net.interpolation`, tests).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct InterpCounters {
     /// Proxy frames shown starved.
     pub frames_starved: u64,
     /// Proxy frames shown extrapolated.
     pub frames_extrapolated: u64,
+    /// Cumulative milliseconds proxies spent extrapolating or starved (ADR-17195).
+    pub extrapolation_ms: f64,
     /// Recoveries from extrapolation.
     pub recoveries: u64,
     /// Snaps (teleports, jumps over the snap distance, offsets over it).
@@ -1258,12 +1943,31 @@ pub struct NetInterpolation {
     snap_times: VecDeque<f64>,
     starved_now: u32,
     extrapolating_now: u32,
+    /// Step values due this frame `(entity, tick, apply)`; kept between frames for its capacity.
+    due_steps: Vec<(Entity, u64, StepApply)>,
+    /// Transform writes of this frame `(entity, pose, mode, starved, starved flipped)`; kept
+    /// between frames for its capacity.
+    pose_writes: Vec<(Entity, Pose, TransformReplication, bool, bool)>,
+    /// Contact-lead blending settings for proxies carrying [`NetContactLead`] (ADR-17379).
+    contact_lead_config: ContactLeadConfig,
+    /// Contact-lead counters and live gauges.
+    contact_lead_stats: ContactLeadStats,
+    /// Per-frame `NetDrawnViewTick` updates (kept between frames for capacity).
+    drawn_tick_writes: Vec<(Entity, Option<NetDrawnViewTick>)>,
 }
 
 impl NetInterpolation {
     /// Interpolation with these settings for a server ticking at `tick_hz` that sends state every
     /// `send_interval_ticks` ticks.
     pub fn new(settings: InterpolationSettings, tick_hz: f64, send_interval_ticks: f64) -> Self {
+        let contact_lead_config = ContactLeadConfig {
+            tick_hz: if tick_hz.is_finite() && tick_hz > 0.0 {
+                tick_hz
+            } else {
+                60.0
+            },
+            ..ContactLeadConfig::default()
+        };
         Self {
             clock: InterpClock::new(settings, tick_hz, send_interval_ticks),
             now_ms: 0.0,
@@ -1273,7 +1977,29 @@ impl NetInterpolation {
             snap_times: VecDeque::new(),
             starved_now: 0,
             extrapolating_now: 0,
+            due_steps: Vec::new(),
+            pose_writes: Vec::new(),
+            contact_lead_config,
+            contact_lead_stats: ContactLeadStats::default(),
+            drawn_tick_writes: Vec::new(),
         }
+    }
+
+    /// Sets the contact-lead blending parameters used by [`NetContactLead`] proxies (ADR-17379).
+    pub fn set_contact_lead_config(&mut self, config: ContactLeadConfig) -> Result<(), ExternalError> {
+        config.validate()?;
+        self.contact_lead_config = config;
+        Ok(())
+    }
+
+    /// Returns the active contact-lead blending configuration.
+    pub fn contact_lead_config(&self) -> ContactLeadConfig {
+        self.contact_lead_config
+    }
+
+    /// Returns cumulative and live contact-lead counters.
+    pub fn contact_lead_stats(&self) -> ContactLeadStats {
+        self.contact_lead_stats
     }
 
     /// Asks for a clock resync on the next frame (call on Android `resumed`, spec 74 § 14).
@@ -1295,11 +2021,38 @@ impl NetInterpolation {
 /// Installs [`NetInterpolation`] on a client world from its `config/net.ron` settings (the
 /// interpolation section), for a server at `tick_hz` sending every `send_interval_ticks` ticks.
 pub fn install_interpolation(world: &mut World, tick_hz: f64, send_interval_ticks: f64) {
-    let settings = world
+    let (settings, pred_half_life, pred_max_speed) = world
         .get_resource::<NetSettings>()
-        .map(|s| s.interpolation.clone())
-        .unwrap_or_default();
-    world.insert_resource(NetInterpolation::new(settings, tick_hz, send_interval_ticks));
+        .map(|s| {
+            (
+                s.interpolation.clone(),
+                s.prediction.smooth_half_life_ms,
+                s.prediction.max_correction_speed_mps,
+            )
+        })
+        .unwrap_or_else(|| {
+            let defaults = NetSettings::default();
+            (
+                defaults.interpolation,
+                defaults.prediction.smooth_half_life_ms,
+                defaults.prediction.max_correction_speed_mps,
+            )
+        });
+    let mut ni = NetInterpolation::new(settings, tick_hz, send_interval_ticks);
+    let candidate = ContactLeadConfig {
+        tick_hz: if tick_hz.is_finite() && tick_hz > 0.0 {
+            tick_hz
+        } else {
+            60.0
+        },
+        blend_in_ticks: 0.0,
+        blend_out_half_life_ms: pred_half_life.max(0.0),
+        max_correction_speed_mps: pred_max_speed.max(0.0),
+    };
+    if candidate.validate().is_ok() {
+        ni.contact_lead_config = candidate;
+    }
+    world.insert_resource(ni);
 }
 
 /// Registers `C` (already replicated, spec 71) as interpolated: proxies blend it with `lerp`
@@ -1314,7 +2067,7 @@ pub fn register_interpolated<C: Component + ReplicateCodec + Clone>(
     if !replicated {
         tracing::error!(target: "net", component = std::any::type_name::<C>(), "net.interpolate_not_replicated");
     }
-    world.insert_resource(InterpLerp::<C>(lerp));
+    world.insert_resource(InterpLerp::<C>(lerp, Vec::new()));
     let mut list = world
         .remove_resource::<InterpolatedComponents>()
         .unwrap_or_default();
@@ -1346,34 +2099,41 @@ impl InterpolateAppExt for App {
 }
 
 fn blend_component<C: Component + ReplicateCodec + Clone>(world: &mut World, interp: f64) {
-    let Some(lerp) = world.get_resource::<InterpLerp<C>>().map(|l| l.0) else {
+    let Some((lerp, mut out)) = world
+        .get_resource_mut::<InterpLerp<C>>()
+        .map(|mut l| (l.0, std::mem::take(&mut l.1)))
+    else {
         return;
     };
-    let mut q = world.query_filtered::<(Entity, &NetInterpValues<C>), (
-        Without<NetOwnedLocally>,
-        Without<NetPredicted>,
-        Without<crate::model::NetInterrupted>,
-    )>();
-    let mut out: Vec<(Entity, C, Option<u64>)> = Vec::new();
-    for (e, vals) in q.iter(world) {
-        let ia = vals.values.iter().rposition(|(t, _)| *t as f64 <= interp);
-        let value = match ia {
-            None => vals.values.front().map(|(_, v)| v.clone()),
-            Some(i) => match (vals.values.get(i), vals.values.get(i + 1)) {
-                (Some((ta, a)), Some((tb, b))) => {
-                    let span = (*tb - *ta).max(1) as f64;
-                    let t = ((interp - *ta as f64) / span).clamp(0.0, 1.0) as f32;
-                    Some(lerp(a, b, t))
-                }
-                (Some((_, a)), None) => Some(a.clone()),
-                _ => None,
-            },
-        };
-        if let Some(v) = value {
-            out.push((e, v, ia.and_then(|i| vals.values.get(i)).map(|(t, _)| *t)));
+    with_query::<
+        (Entity, &NetInterpValues<C>),
+        (
+            Without<NetOwnedLocally>,
+            Without<NetPredicted>,
+            Without<crate::model::NetInterrupted>,
+        ),
+        _,
+    >(world, |world, q| {
+        for (e, vals) in q.iter(world) {
+            let ia = vals.values.iter().rposition(|(t, _)| *t as f64 <= interp);
+            let value = match ia {
+                None => vals.values.front().map(|(_, v)| v.clone()),
+                Some(i) => match (vals.values.get(i), vals.values.get(i + 1)) {
+                    (Some((ta, a)), Some((tb, b))) => {
+                        let span = (*tb - *ta).max(1) as f64;
+                        let t = ((interp - *ta as f64) / span).clamp(0.0, 1.0) as f32;
+                        Some(lerp(a, b, t))
+                    }
+                    (Some((_, a)), None) => Some(a.clone()),
+                    _ => None,
+                },
+            };
+            if let Some(v) = value {
+                out.push((e, v, ia.and_then(|i| vals.values.get(i)).map(|(t, _)| *t)));
+            }
         }
-    }
-    for (e, v, left) in out {
+    });
+    for (e, v, left) in out.drain(..) {
         if let Ok(mut ent) = world.get_entity_mut(e) {
             ent.insert(v);
             if let Some(left) = left
@@ -1384,6 +2144,9 @@ fn blend_component<C: Component + ReplicateCodec + Clone>(world: &mut World, int
                 }
             }
         }
+    }
+    if let Some(mut l) = world.get_resource_mut::<InterpLerp<C>>() {
+        l.1 = out;
     }
 }
 
@@ -1483,45 +2246,142 @@ pub(crate) fn hide_until_shown(world: &mut World, e: Entity, tick: NetTick) {
     ent.insert((Visibility::Hidden, NetHiddenUntilShown { tick, previous }));
 }
 
-/// Client apply hook: queues a step value (`apply` runs when the interpolation tick reaches
-/// `tick`).
-pub(crate) fn queue_step(world: &mut World, e: Entity, tick: u64, apply: StepApply) {
+/// Client apply hook: queues a step value of `C` for `tick` (`apply` installs it when the
+/// interpolation tick reaches `tick`). Past [`MAX_QUEUED_STEPS`] the oldest queued value is installed
+/// now.
+pub(crate) fn queue_step<C: Component + Send + Sync + 'static>(
+    world: &mut World,
+    e: Entity,
+    tick: u64,
+    value: C,
+    apply: StepApply,
+) {
+    let mut queued = 0;
+    let mut oldest = None;
+    if let Some(mut q) = world.get_mut::<NetStepQueue>(e) {
+        queued = q.items.len();
+        if queued >= MAX_QUEUED_STEPS {
+            oldest = q.items.pop_front();
+        }
+    }
+    // Before the new value goes in: `NetStepValues::push` drops the oldest value of a full list.
+    if let Some(step) = oldest {
+        (step.apply)(world, e, step.tick);
+    }
     let Ok(mut ent) = world.get_entity_mut(e) else {
         return;
     };
+    match ent.get_mut::<NetStepValues<C>>() {
+        Some(mut v) => {
+            if queued == 0 {
+                // No entry names them: a dropped queue left them.
+                v.values.clear();
+            }
+            v.push(tick, value);
+        }
+        None => {
+            let mut v = NetStepValues::<C>::default();
+            v.push(tick, value);
+            ent.insert(v);
+        }
+    }
+    let step = QueuedStep {
+        tick,
+        component: std::any::TypeId::of::<C>(),
+        apply,
+        clear: |ent| {
+            ent.remove::<NetStepValues<C>>();
+        },
+    };
     match ent.get_mut::<NetStepQueue>() {
-        Some(mut q) => q.items.push_back((tick, apply)),
+        Some(mut q) => q.items.push_back(step),
         None => {
             let mut q = NetStepQueue::default();
-            q.items.push_back((tick, apply));
+            q.items.push_back(step);
             ent.insert(q);
         }
     }
 }
 
+/// The step value of `C` queued on `e` for `tick`, taken out of its [`NetStepValues`].
+pub(crate) fn take_step<C: Component + Send + Sync + 'static>(
+    world: &mut World,
+    e: Entity,
+    tick: u64,
+) -> Option<C> {
+    world.get_mut::<NetStepValues<C>>(e)?.take(tick)
+}
+
 /// Client apply hook: a copy that is no longer an interpolated proxy (it became owned or
-/// predicted) applies its queued step values at once, in order, before newer state lands on it,
-/// so its components hold the newest received values again.
+/// predicted) applies its queued step values and newest buffered transform at once, in order,
+/// before newer state lands on it, so its components hold the newest received values again.
 pub(crate) fn flush_steps(world: &mut World, e: Entity) {
-    let Some(queue) = world
+    if let Some(queue) = world
         .get_mut::<NetStepQueue>(e)
         .map(|mut q| std::mem::take(&mut q.items))
-    else {
-        return;
-    };
-    for (_, f) in queue {
-        f(world, e);
+    {
+        for step in queue {
+            (step.apply)(world, e, step.tick);
+        }
+        if let Ok(mut ent) = world.get_entity_mut(e) {
+            ent.remove::<NetStepQueue>();
+        }
     }
+    let newest = world
+        .get::<NetSnapshotBuffer>(e)
+        .and_then(|b| b.0.newest().copied());
+    let mode = world
+        .get::<NetTransformMode>(e)
+        .map_or(TransformReplication::Movement, |m| m.0);
+    let hidden_prev = world.get::<NetHiddenUntilShown>(e).map(|h| h.previous);
     if let Ok(mut ent) = world.get_entity_mut(e) {
-        ent.remove::<NetStepQueue>();
+        if let Some(state) = newest {
+            let mut tr = ent.get::<Transform>().copied().unwrap_or_default();
+            tr.translation = state.translation;
+            if matches!(mode, TransformReplication::Movement | TransformReplication::Full) {
+                tr.rotation = state.rotation;
+            }
+            if mode == TransformReplication::Full {
+                tr.scale = state.scale;
+            }
+            ent.insert(tr);
+            if let Some(v) = state.velocity {
+                ent.insert(NetVelocity(v));
+            }
+        }
+        ent.remove::<(NetSnapshotBuffer, NetStarved, NetDrawnViewTick)>();
+        if let Some(previous) = hidden_prev {
+            ent.remove::<NetHiddenUntilShown>();
+            match previous {
+                Some(v) => {
+                    ent.insert(v);
+                }
+                None => {
+                    ent.insert(Visibility::Inherited);
+                }
+            }
+        }
     }
 }
 
 /// Client apply hook: a spawn record for a copy that exists replaces its state, so values queued
 /// for earlier ticks are dropped unapplied.
 pub(crate) fn drop_steps(world: &mut World, e: Entity) {
-    if let Ok(mut ent) = world.get_entity_mut(e) {
-        ent.remove::<NetStepQueue>();
+    if let Ok(mut ent) = world.get_entity_mut(e)
+        && let Some(queue) = ent.take::<NetStepQueue>()
+    {
+        for step in &queue.items {
+            (step.clear)(&mut ent);
+        }
+    }
+}
+
+/// Client apply hook: `C` left the copy, so its queued values go, entries and all. Those of its
+/// other step components stay.
+pub(crate) fn drop_steps_of<C: Component>(ent: &mut EntityWorldMut<'_>) {
+    ent.remove::<NetStepValues<C>>();
+    if let Some(mut queue) = ent.get_mut::<NetStepQueue>() {
+        queue.items.retain(|s| s.component != std::any::TypeId::of::<C>());
     }
 }
 
@@ -1623,53 +2483,114 @@ pub fn net_interpolate(world: &mut World, now_ms: f64) {
     )));
     let params = ni.sample_params();
 
-    // Transforms.
-    let mut q = world.query_filtered::<(
-        Entity,
-        &mut NetSnapshotBuffer,
-        Option<&NetInterpProfile>,
-        Option<&NetTransformMode>,
-        Has<NetStarved>,
-    ), (
-        Without<NetOwnedLocally>,
-        Without<NetPredicted>,
-        Without<NetOutOfScope>,
-        Without<crate::model::NetInterrupted>,
-    )>();
-    let mut writes: Vec<(Entity, Pose, TransformReplication, bool, bool)> = Vec::new();
+    // Transforms. The query states are kept in the world's `QueryStateCache` (no per-frame
+    // rebuild) and the write list keeps its capacity.
+    let mut writes = std::mem::take(&mut ni.pose_writes);
+    let mut drawn_writes = std::mem::take(&mut ni.drawn_tick_writes);
+    let lead_cfg = ni.contact_lead_config;
+    let mut active_leads = 0u32;
+    let mut max_lead_weight = 0.0_f32;
     ni.starved_now = 0;
     ni.extrapolating_now = 0;
-    for (e, mut buf, profile, mode, was_starved) in q.iter_mut(world) {
-        let profile = profile.map_or(ni.default_profile, |p| p.0);
-        let Some(s) = buf.0.sample(interp, &profile, &params, frame_ms) else {
-            continue;
-        };
-        let starved = s.state == ProxyTimelineState::Starved;
-        match s.state {
-            ProxyTimelineState::Starved => {
-                ni.counters.frames_starved += 1;
-                ni.starved_now += 1;
+    with_query::<
+        (
+            Entity,
+            &mut NetSnapshotBuffer,
+            Option<&NetInterpProfile>,
+            Option<&NetTransformMode>,
+            Has<NetStarved>,
+            Has<NetPendingDespawn>,
+            Option<&NetContactLead>,
+            Has<NetDrawnViewTick>,
+        ),
+        (
+            Without<NetOwnedLocally>,
+            Without<NetPredicted>,
+            Without<NetOutOfScope>,
+            Without<crate::model::NetInterrupted>,
+        ),
+        _,
+    >(world, |world, q| {
+        for (e, mut buf, profile, mode, was_starved, pending_despawn, contact_lead, has_drawn_tick) in
+            q.iter_mut(world)
+        {
+            let profile = profile.map_or(ni.default_profile, |p| p.0);
+            let Some(s) = buf.0.sample(interp, &profile, &params, frame_ms) else {
+                continue;
+            };
+            // A proxy carrying NetPendingDespawn already received its despawn from the server:
+            // advancing its pose smoothly to its despawn tick is not an interpolation buffer
+            // underrun or starvation (ADR-17195).
+            let starved = !pending_despawn && s.state == ProxyTimelineState::Starved;
+            if !pending_despawn {
+                match s.state {
+                    ProxyTimelineState::Starved => {
+                        ni.counters.frames_starved += 1;
+                        ni.starved_now += 1;
+                    }
+                    ProxyTimelineState::Extrapolating => {
+                        ni.counters.frames_extrapolated += 1;
+                        ni.extrapolating_now += 1;
+                    }
+                    _ => {}
+                }
             }
-            ProxyTimelineState::Extrapolating => {
-                ni.counters.frames_extrapolated += 1;
-                ni.extrapolating_now += 1;
+            if s.recovered {
+                ni.counters.recoveries += 1;
             }
-            _ => {}
+            if s.snapped {
+                ni.counters.snaps += 1;
+                ni.snap_times.push_back(now_ms);
+            }
+            let final_pose = if contact_lead.is_some() || buf.0.has_contact_lead() {
+                let (pose, drawn_tick, entered, exited, blend_out_step_m) =
+                    buf.0
+                        .apply_contact_lead(s.pose, interp, contact_lead.copied(), frame_ms, &lead_cfg);
+                if entered {
+                    ni.contact_lead_stats.lead_entries += 1;
+                }
+                if exited {
+                    ni.contact_lead_stats.lead_exits += 1;
+                }
+                if blend_out_step_m > ni.contact_lead_stats.max_blend_out_step_m {
+                    ni.contact_lead_stats.max_blend_out_step_m = blend_out_step_m;
+                }
+                if let Some(d) = drawn_tick {
+                    ni.contact_lead_stats.blended_samples += 1;
+                    active_leads += 1;
+                    if d.weight > max_lead_weight {
+                        max_lead_weight = d.weight;
+                    }
+                    drawn_writes.push((e, Some(d)));
+                } else {
+                    ni.contact_lead_stats.unled_samples += 1;
+                    if has_drawn_tick {
+                        drawn_writes.push((e, None));
+                    }
+                }
+                pose
+            } else {
+                ni.contact_lead_stats.unled_samples += 1;
+                if has_drawn_tick {
+                    drawn_writes.push((e, None));
+                }
+                s.pose
+            };
+            let mode = mode.map_or(TransformReplication::Movement, |m| m.0);
+            writes.push((e, final_pose, mode, starved, starved != was_starved));
         }
-        if s.recovered {
-            ni.counters.recoveries += 1;
-        }
-        if s.snapped {
-            ni.counters.snaps += 1;
-            ni.snap_times.push_back(now_ms);
-        }
-        let mode = mode.map_or(TransformReplication::Movement, |m| m.0);
-        writes.push((e, s.pose, mode, starved, starved != was_starved));
+    });
+    ni.contact_lead_stats.active_entities = active_leads;
+    ni.contact_lead_stats.max_active_weight = max_lead_weight;
+    // Wall-clock extrapolation time counts once per render frame when any proxy extrapolates or
+    // starves, rather than multiplying by simultaneous proxy count (ADR-17195).
+    if ni.starved_now > 0 || ni.extrapolating_now > 0 {
+        ni.counters.extrapolation_ms += frame_ms;
     }
     while ni.snap_times.front().is_some_and(|t| now_ms - *t > 1000.0) {
         ni.snap_times.pop_front();
     }
-    for (e, pose, mode, starved, flip) in writes {
+    for (e, pose, mode, starved, flip) in writes.drain(..) {
         let Ok(mut ent) = world.get_entity_mut(e) else {
             continue;
         };
@@ -1698,39 +2619,63 @@ pub fn net_interpolate(world: &mut World, now_ms: f64) {
             }
         }
     }
-
-    // Step components whose tick is shown.
-    let mut q = world.query::<(Entity, &mut NetStepQueue)>();
-    let mut due: Vec<(Entity, StepApply)> = Vec::new();
-    for (e, mut queue) in q.iter_mut(world) {
-        while queue.items.front().is_some_and(|(t, _)| *t as f64 <= interp) {
-            if let Some((_, f)) = queue.items.pop_front() {
-                due.push((e, f));
+    ni.pose_writes = writes;
+    for (e, drawn) in drawn_writes.drain(..) {
+        if let Ok(mut ent) = world.get_entity_mut(e) {
+            match drawn {
+                Some(d) => {
+                    ent.insert(d);
+                }
+                None => {
+                    ent.remove::<NetDrawnViewTick>();
+                }
             }
         }
     }
-    for (e, f) in due {
+    ni.drawn_tick_writes = drawn_writes;
+
+    // Step components whose tick is shown.
+    let mut due = std::mem::take(&mut ni.due_steps);
+    with_query::<(Entity, &mut NetStepQueue), (), _>(world, |world, q| {
+        for (e, mut queue) in q.iter_mut(world) {
+            while queue.items.front().is_some_and(|s| s.tick as f64 <= interp) {
+                if let Some(s) = queue.items.pop_front() {
+                    due.push((e, s.tick, s.apply));
+                }
+            }
+        }
+    });
+    for (e, t, f) in due.drain(..) {
         if world.get_entity(e).is_ok() {
-            f(world, e);
+            f(world, e, t);
+        }
+    }
+    // The buffer is kept for the next frame (no allocation once it has grown).
+    ni.due_steps = due;
+
+    // Interpolated components.
+    // By index: the list is not copied each frame, and a blend may not register new types.
+    let blends = world
+        .get_resource::<InterpolatedComponents>()
+        .map_or(0, |l| l.list.len());
+    for i in 0..blends {
+        let f = world
+            .get_resource::<InterpolatedComponents>()
+            .and_then(|l| l.list.get(i).map(|(_, _, f)| *f));
+        if let Some(f) = f {
+            f(world, interp);
         }
     }
 
-    // Interpolated components.
-    let blends = world
-        .get_resource::<InterpolatedComponents>()
-        .map(|l| l.list.iter().map(|(_, _, f)| *f).collect::<Vec<_>>())
-        .unwrap_or_default();
-    for f in blends {
-        f(world, interp);
-    }
-
     // Spawn reveal and delayed despawn.
-    let mut q = world.query::<(Entity, &NetHiddenUntilShown)>();
-    let reveal: Vec<(Entity, Option<Visibility>)> = q
-        .iter(world)
-        .filter(|(_, h)| h.tick.0 as f64 <= interp)
-        .map(|(e, h)| (e, h.previous))
-        .collect();
+    // An empty collect does not allocate: a frame with nothing to reveal or despawn costs none.
+    let reveal: Vec<(Entity, Option<Visibility>)> =
+        with_query::<(Entity, &NetHiddenUntilShown), (), _>(world, |world, q| {
+            q.iter(world)
+                .filter(|(_, h)| h.tick.0 as f64 <= interp)
+                .map(|(e, h)| (e, h.previous))
+                .collect()
+        });
     for (e, previous) in reveal {
         if let Ok(mut ent) = world.get_entity_mut(e) {
             ent.remove::<NetHiddenUntilShown>();
@@ -1744,12 +2689,12 @@ pub fn net_interpolate(world: &mut World, now_ms: f64) {
             }
         }
     }
-    let mut q = world.query::<(Entity, &NetPendingDespawn)>();
-    let gone: Vec<Entity> = q
-        .iter(world)
-        .filter(|(_, p)| p.tick.0 as f64 <= interp)
-        .map(|(e, _)| e)
-        .collect();
+    let gone: Vec<Entity> = with_query::<(Entity, &NetPendingDespawn), (), _>(world, |world, q| {
+        q.iter(world)
+            .filter(|(_, p)| p.tick.0 as f64 <= interp)
+            .map(|(e, _)| e)
+            .collect()
+    });
     for e in gone {
         // Replicated children have their own records: they outlive the parent's copy and wait
         // for it to come back (as an immediate despawn does).
@@ -2108,6 +3053,81 @@ mod tests {
         }
         assert!(prev > agreed as f64 + 200.0, "the clock runs again: {prev}");
         assert_eq!(c.resyncs(), resyncs, "the resume is not a resync");
+    }
+
+    #[derive(Component, Debug, Clone, PartialEq)]
+    struct Step(u64);
+
+    fn install_step(world: &mut World, e: Entity, tick: u64) {
+        if let Some(v) = take_step::<Step>(world, e, tick)
+            && let Ok(mut ent) = world.get_entity_mut(e)
+        {
+            ent.insert(v);
+        }
+    }
+
+    /// Dropping the queue drops the typed values too: a value of the dropped state is never
+    /// installed for a later one that carries the same tick.
+    #[test]
+    fn dropped_steps_take_their_values_with_them() {
+        let mut world = World::new();
+        let e = world.spawn_empty().id();
+        queue_step(&mut world, e, 10, Step(1), install_step);
+        drop_steps(&mut world, e);
+        let left = world
+            .get::<NetStepValues<Step>>(e)
+            .map_or(0, |v| v.ticks().count());
+        assert_eq!(left, 0, "nothing of the dropped state is held");
+        queue_step(&mut world, e, 10, Step(2), install_step);
+        flush_steps(&mut world, e);
+        assert_eq!(world.get::<Step>(e), Some(&Step(2)));
+    }
+
+    /// Removing one step component drops its queued values only, and a value queued for it later is
+    /// installed: the dropped entry does not eat it.
+    #[test]
+    fn a_removed_components_steps_do_not_eat_later_ones() {
+        #[derive(Component, Debug, Clone, PartialEq)]
+        struct Other(u64);
+        fn install_other(world: &mut World, e: Entity, tick: u64) {
+            if let Some(v) = take_step::<Other>(world, e, tick)
+                && let Ok(mut ent) = world.get_entity_mut(e)
+            {
+                ent.insert(v);
+            }
+        }
+        let mut world = World::new();
+        let e = world.spawn_empty().id();
+        queue_step(&mut world, e, 10, Step(1), install_step);
+        queue_step(&mut world, e, 10, Other(1), install_other);
+        crate::replication::remove_of::<Step>(&mut world, e);
+        queue_step(&mut world, e, 20, Step(2), install_step);
+        flush_steps(&mut world, e);
+        assert_eq!(world.get::<Step>(e), Some(&Step(2)));
+        assert_eq!(world.get::<Other>(e), Some(&Other(1)));
+    }
+
+    /// A proxy whose clock does not reach the queued ticks holds a bounded number of step values,
+    /// and the newest are the ones kept.
+    #[test]
+    fn queued_steps_are_bounded_and_keep_the_newest() {
+        const SENT: u64 = 20_000;
+        let mut world = World::new();
+        let e = world.spawn_empty().id();
+        for tick in 0..SENT {
+            queue_step(&mut world, e, tick, Step(tick), install_step);
+        }
+        let queued = world.get::<NetStepQueue>(e).expect("queue").ticks();
+        let values: Vec<u64> = world
+            .get::<NetStepValues<Step>>(e)
+            .expect("values")
+            .ticks()
+            .collect();
+        assert!(queued.len() <= 4_096, "{} entries", queued.len());
+        assert!(values.len() <= 4_096, "{} values", values.len());
+        assert_eq!(values.last(), Some(&(SENT - 1)));
+        flush_steps(&mut world, e);
+        assert_eq!(world.get::<Step>(e), Some(&Step(SENT - 1)));
     }
 
     fn st(tick: u64, x: f32, v: Option<f32>) -> ProxyState {
@@ -2474,6 +3494,78 @@ mod tests {
         for c in codes {
             assert!(c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
         }
+    }
+
+    #[derive(Component, Clone, Copy, Debug, PartialEq)]
+    struct StepA(u64);
+    #[derive(Component, Clone, Copy, Debug, PartialEq)]
+    struct StepB(u64);
+
+    fn put<C: Component + Send + Sync + 'static>(world: &mut World, e: Entity, tick: u64) {
+        if let Some(v) = take_step::<C>(world, e, tick) {
+            world.entity_mut(e).insert(v);
+        }
+    }
+
+    /// Values of a dropped queue do not pile up, in whichever order the entity's components are
+    /// queued again.
+    #[test]
+    fn dropped_step_queues_leave_a_bounded_number_of_values() {
+        let mut world = World::new();
+        let e = world.spawn_empty().id();
+        for tick in 0..3 * MAX_QUEUED_STEPS as u64 {
+            queue_step(&mut world, e, tick, StepB(tick), put::<StepB>);
+            queue_step(&mut world, e, tick, StepA(tick), put::<StepA>);
+            drop_steps(&mut world, e);
+        }
+        let held = |world: &World| {
+            let a = world
+                .get::<NetStepValues<StepA>>(e)
+                .map_or(0, |v| v.ticks().count());
+            let b = world
+                .get::<NetStepValues<StepB>>(e)
+                .map_or(0, |v| v.ticks().count());
+            (a, b)
+        };
+        let (a, b) = held(&world);
+        assert!(
+            a <= MAX_QUEUED_STEPS && b <= MAX_QUEUED_STEPS,
+            "{a} and {b} values held"
+        );
+        // What is queued afterwards still lands.
+        let tick = 1_000_000;
+        queue_step(&mut world, e, tick, StepA(tick), put::<StepA>);
+        flush_steps(&mut world, e);
+        assert_eq!(world.get::<StepA>(e), Some(&StepA(tick)));
+    }
+
+    /// Values for ticks that are never shown do not pile up: past the limit the oldest one is
+    /// installed early, so the copy still ends on the newest value.
+    #[test]
+    fn a_step_queue_past_its_limit_installs_its_oldest_values() {
+        let mut world = World::new();
+        let e = world.spawn_empty().id();
+        let last = 2 * MAX_QUEUED_STEPS as u64;
+        for tick in 1..=last {
+            queue_step(&mut world, e, tick, StepA(tick), put::<StepA>);
+        }
+        let queued = world.get::<NetStepQueue>(e).expect("queue").ticks();
+        assert_eq!(queued.len(), MAX_QUEUED_STEPS);
+        assert_eq!(queued.last(), Some(&last));
+        assert_eq!(
+            world
+                .get::<NetStepValues<StepA>>(e)
+                .expect("values")
+                .ticks()
+                .count(),
+            queued.len()
+        );
+        assert_eq!(
+            world.get::<StepA>(e),
+            Some(&StepA(last - MAX_QUEUED_STEPS as u64))
+        );
+        flush_steps(&mut world, e);
+        assert_eq!(world.get::<StepA>(e), Some(&StepA(last)));
     }
 }
 

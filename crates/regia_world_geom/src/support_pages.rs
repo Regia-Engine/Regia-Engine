@@ -383,6 +383,8 @@ pub enum Miss {
     NotFinite,
     /// A blocker plug is active: its faces join the column in the general query.
     PlugActive,
+    /// The point is in a voxel domain: the field's crossings join the column in the general query.
+    Voxels,
     /// The directory cell lists more footprints than one call's masks hold.
     Hits,
     /// More floors or lids than one call holds.
@@ -1160,6 +1162,9 @@ impl SupportPages {
         }
         if state.any_blocker_active() {
             return Err(Miss::PlugActive);
+        }
+        if geom.domains.holds(x, z) {
+            return Err(Miss::Voxels);
         }
         let mut path = 0u8;
         let empty = Cross { y: 0.0, at: 0 };

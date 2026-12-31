@@ -104,9 +104,13 @@ Each capsule move reads up to nine columns per substep for the body band and nin
 rule. Budget it for walkers, not for every projectile.
 
 Agent surface: `geometry.body_probe` returns `body_probe` for one body over a cooked
-`.meshlayers` file on the host. It is read-only and stateless: the file is loaded on every call,
-so the cost class is heavy. The `terrain.*` methods over the running map's geometry (work item W-28,
-`terrain.surface_at`) come later.
+`.meshlayers` file: a path relative to the project, or absolute under the project, the temp directory
+or an `output_roots` entry; any other place is `path_outside_project`. It is read-only. The last file is kept: unchanged bytes are
+decoded once, and a rewrite is decoded again even when the length and the modification time
+stay the same (a write inside one timestamp tick). For two seconds after that time, each probe
+hashes the file so the tick cannot hide a rewrite; after that, the same length and modification
+time skips the read. A miss is heavy. The `terrain.*` methods over the running map's geometry
+(work item W-28, `terrain.surface_at`) come later.
 
 ```text
 geometry.body_probe { "cooked": "maps/demo.meshlayers", "feet": [0.0, 0.0, 0.0],
@@ -123,11 +127,11 @@ the body band.
 |---|---|
 | `body_probe_bad_params` | `cooked` is missing, empty or over 4096 bytes, or a capsule size is not a finite number in range (radius and height above 0, steps at least 0). |
 | `body_probe_bad_point` | `feet` is not three finite numbers. |
-| `body_probe_unreadable` | The file cannot be read. |
+| `body_probe_unreadable` | The file cannot be read, is not a regular file or is over 256 MiB. |
 | `body_probe_corrupt` | The file is not a cooked `.meshlayers` this engine loads. Re-cook it. |
 
 The handler's end-to-end test cooks a flat map to a temp file and probes it. Run it with
-`cargo test -p regia_agent --lib geometry_probe`. The mover's own tests:
+`cargo test -p regia_agent_world --lib geometry_probe`. The mover's own tests:
 
 ```text
 cargo test -p regia_world_geom --features stage_b,stats --test character_mover

@@ -13,7 +13,7 @@ use super::{
     schema_fingerprint, sha1, sha256_hex, verify_tree,
 };
 
-use super::manifest::{CANONICAL_FILE, parse_manifest};
+use super::manifest::{CANONICAL_FILE, parse_manifest, write_manifest_files};
 
 #[test]
 fn chunk_never_exceeds_cap() {
@@ -176,6 +176,105 @@ fn verify_rejects_a_flipped_byte() {
     assert_eq!(err.code, "sha256_mismatch");
 }
 
+/// Names a manifest may not use for a chunk or its file: each one is a path, or another file on Windows.
+const BAD_NAMES: [&str; 12] = [
+    "../outside",
+    "sub/inner",
+    "/abs",
+    "sub\\inner",
+    "C:drive",
+    "NUL",
+    "com1.x",
+    "a.. ",
+    "..",
+    "",
+    "a?b",
+    "a\nb",
+];
+
+/// Verify opens `<asset>` and writes `.verify-<name>.tar` in the release folder, so neither may name a place
+/// outside it.
+#[test]
+fn verify_refuses_a_chunk_name_or_asset_that_is_not_a_plain_file_name() {
+    let scratch = Scratch::new("names");
+    let src = scratch.join("src");
+    let out = scratch.join("deep/out");
+    write_bytes(&src.join("a.bin"), b"content");
+    let manifest = cut_tree(&cut_req(&src, &out, wide()), &Identity).expect("cut");
+    let bytes = std::fs::read(out.join(&manifest.chunks[0].asset)).expect("chunk");
+    std::fs::create_dir_all(out.join("sub")).expect("sub");
+    std::fs::create_dir_all(out.join(".verify-..")).expect("verify folder");
+    for bad in BAD_NAMES {
+        for in_asset in [false, true] {
+            let mut edited = manifest.clone();
+            if in_asset {
+                edited.chunks[0].asset = format!("{bad}.tar");
+                // Where the name leads there is a good copy, so only the name can be wrong.
+                if let Some(leads) = ["../outside", "sub/inner"].iter().find(|name| **name == bad) {
+                    write_bytes(&out.join(format!("{leads}.tar")), &bytes);
+                }
+            } else {
+                edited.chunks[0].name = bad.to_string();
+            }
+            write_manifest_files(&out, &edited).expect("manifest");
+            // `..` and the empty name are plain names with `.tar` added.
+            if in_asset && matches!(bad, ".." | "" | "a.. ") {
+                continue;
+            }
+            let err = verify_tree(&out, wide().max_chunk_bytes).expect_err(bad);
+            assert_eq!(
+                err.code, "unsafe_path",
+                "{bad:?} asset {in_asset}: {}",
+                err.message
+            );
+        }
+    }
+    write_manifest_files(&out, &manifest).expect("manifest");
+    verify_tree(&out, wide().max_chunk_bytes).expect("the names `cut` writes stay fine");
+}
+
+/// A pack that reuses the previous release's chunk reads it from that release's folder only.
+#[test]
+fn pack_refuses_a_previous_asset_outside_the_previous_release() {
+    let scratch = Scratch::new("reuse-name");
+    let src = scratch.join("src");
+    let old = scratch.join("old");
+    write_bytes(&src.join("a.bin"), b"content");
+    let mut first = pack_release(&pack_req(&src, &old, wide()), &Identity).expect("pack");
+    std::fs::rename(old.join(&first.chunks[0].asset), scratch.join("outside.tar")).expect("move out");
+    first.chunks[0].asset = "../outside.tar".to_string();
+    write_manifest_files(&old, &first).expect("manifest");
+    let out = scratch.join("new");
+    let err = pack_release(&pack_req_prev(&src, &out, wide(), &old), &Identity).expect_err("outside");
+    assert_eq!(err.code, "unsafe_path");
+    assert_eq!(leftover(&out), Vec::<String>::new());
+}
+
+/// The previous chunk is published under a new manifest, so it must be the file the old manifest describes.
+#[test]
+fn pack_refuses_a_previous_chunk_that_changed_on_disk() {
+    let scratch = Scratch::new("reuse-hash");
+    let src = scratch.join("src");
+    let old = scratch.join("old");
+    write_bytes(&src.join("a.bin"), &[7u8; 300]);
+    let first = pack_release(&pack_req(&src, &old, wide()), &Identity).expect("pack");
+    let asset = old.join(&first.chunks[0].asset);
+    let good = std::fs::read(&asset).expect("chunk");
+    let mut flipped = good.clone();
+    flipped[600] ^= 0xff;
+    let mut longer = good.clone();
+    longer.extend([0u8; 512]);
+    for (label, bytes) in [("flipped", &flipped), ("longer", &longer)] {
+        std::fs::write(&asset, bytes).expect("write");
+        let out = scratch.join(label);
+        let err = pack_release(&pack_req_prev(&src, &out, wide(), &old), &Identity).expect_err(label);
+        assert_eq!(err.code, "reuse_mismatch", "{label}");
+        assert_eq!(leftover(&out), Vec::<String>::new(), "{label}");
+    }
+    std::fs::write(&asset, &good).expect("write");
+    pack_release(&pack_req_prev(&src, &scratch.join("ok"), wide(), &old), &Identity).expect("reuse");
+}
+
 #[test]
 fn release_layout_groups_files() {
     let scratch = Scratch::new("layout");
@@ -229,6 +328,30 @@ fn rules_use_the_first_match() {
     let mut groups: Vec<&str> = manifest.chunks.iter().map(|chunk| chunk.group.as_str()).collect();
     groups.sort_unstable();
     assert_eq!(groups, vec!["default", "first"]);
+}
+
+/// A rule with several stars is matched in one pass over the path, not by trying every way to share the path
+/// among the stars.
+#[test]
+fn a_rule_with_many_stars_does_not_hang() {
+    let glob = format!("{}b", "**a".repeat(12));
+    let rules = load_rules_str(&format!(
+        "[[rule]]\ngroup = \"x\"\nglobs = [\"{glob}\", \"d/**/k?*.t\"]\n"
+    ))
+    .expect("rules");
+    assert_eq!(rules.assign("d/sub/key.t"), "x");
+    assert_eq!(rules.assign("d/key.t"), "x");
+    assert_eq!(rules.assign("d/sub/k.t"), "default");
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(rules.assign(&"a".repeat(200)));
+    });
+    assert_eq!(
+        finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .as_deref(),
+        Ok("default")
+    );
 }
 
 #[test]
@@ -508,6 +631,26 @@ fn unix_hard_link_is_stored_once() {
     assert_eq!(members[1].kind, MemberKind::Hardlink);
     assert_eq!(members[1].link.as_deref(), Some("a.bin"));
     verify_tree(&out, wide().max_chunk_bytes).expect("verify");
+}
+
+/// A target written as `./a.bin` stays inside the tree; it must not turn into the absolute `/a.bin`.
+#[cfg(unix)]
+#[test]
+fn a_symlink_target_with_a_leading_dot_stays_relative() {
+    let scratch = Scratch::new("dot-link");
+    let src = scratch.join("src");
+    let out = scratch.join("out");
+    write_bytes(&src.join("d/a.bin"), b"file");
+    std::os::unix::fs::symlink("./d/a.bin", src.join("one")).expect("symlink");
+    std::os::unix::fs::symlink("d/./a.bin", src.join("two")).expect("symlink");
+    let manifest = cut_tree(&cut_req(&src, &out, wide()), &Identity).expect("cut");
+    for chunk in &manifest.chunks {
+        for member in super::tar::read_members(&out.join(&chunk.asset)).expect("tar") {
+            if member.kind == MemberKind::Symlink {
+                assert_eq!(member.link.as_deref(), Some("d/a.bin"), "{}", member.name);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

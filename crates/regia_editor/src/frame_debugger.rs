@@ -85,8 +85,8 @@ pub struct FrameDebugger {
     selected: Option<usize>,
     keys: ListKeys,
     textures: BTreeMap<usize, egui::TextureHandle>,
-    /// Preview of the selected draw's partial image, keyed by that draw's identity.
-    partial_texture: Option<(u64, egui::TextureHandle)>,
+    /// Preview of the selected draw's partial image, keyed by `(completed_capture, draw_index, identity)`.
+    partial_texture: Option<(u64, usize, u64, egui::TextureHandle)>,
     last_action_frame: Option<u64>,
     last_toggle_frame: Option<u64>,
     error: Option<String>,
@@ -266,10 +266,13 @@ pub fn resume(world: &mut World) {
         state.pending = None;
         state.capture = None;
         state.selected = None;
+        state.keys = ListKeys::default();
         state.textures.clear();
         state.partial_texture = None;
         state.error = None;
         state.draw = None;
+        state.draw_keys = ListKeys::default();
+        state.request.replay = None;
     }
 }
 
@@ -288,6 +291,8 @@ pub(crate) fn complete(world: &mut World, mut capture: CapturedFrame) {
     state.selected = (!capture.graph.graph.order.is_empty()).then_some(0);
     state.draw = None;
     state.draw_keys = ListKeys::default();
+    state.textures.clear();
+    state.partial_texture = None;
     state.capture = Some(Arc::new(capture));
     state.completed += 1;
     state.error = None;
@@ -296,6 +301,8 @@ pub(crate) fn complete(world: &mut World, mut capture: CapturedFrame) {
 pub(crate) fn failed(world: &mut World, message: String) {
     let mut state = world.get_resource_or_insert_with(FrameDebugger::default);
     state.pending = None;
+    state.partial_texture = None;
+    state.request.replay = None;
     state.error = Some(message);
 }
 
@@ -638,6 +645,11 @@ fn start_session_capture(world: &mut World, source: Source) -> Result<(), RpcErr
     state.pending = None;
     state.capture = None;
     state.selected = None;
+    state.textures.clear();
+    state.partial_texture = None;
+    state.draw = None;
+    state.draw_keys = ListKeys::default();
+    state.request.replay = None;
     state.error = None;
     state.open = true;
     state.source = source;
@@ -686,6 +698,14 @@ fn select_pass(world: &mut World, index: usize) -> Result<Arc<CapturedFrame>, Rp
         ));
     }
     state.selected = Some(index);
+    let pass_name = capture.graph.graph.order[index].as_str();
+    if state
+        .draw
+        .is_some_and(|draw_idx| capture.draws.get(draw_idx).is_none_or(|d| d.pass != pass_name))
+    {
+        state.draw = None;
+        state.partial_texture = None;
+    }
     Ok(capture)
 }
 
@@ -741,6 +761,9 @@ fn select_draw(world: &mut World, index: usize, select_entity: bool) -> Result<V
     let pass = row["pass_index"].as_u64().and_then(|i| usize::try_from(i).ok());
     {
         let mut state = world.resource_mut::<FrameDebugger>();
+        if state.draw != Some(index) {
+            state.partial_texture = None;
+        }
         state.draw = Some(index);
         if pass.is_some() {
             state.selected = pass;
@@ -1177,7 +1200,12 @@ fn draws_ui(ui: &mut egui::Ui, world: &mut World, capture: &CapturedFrame, name:
             }
         }
     }
-    let Some(index) = world.resource::<FrameDebugger>().draw else {
+    let Some(index) = world
+        .resource::<FrameDebugger>()
+        .draw
+        .filter(|&d| capture.draws.get(d).is_some_and(|rec| rec.pass == name))
+    else {
+        world.resource_mut::<FrameDebugger>().partial_texture = None;
         ui.label(tr!(
             "ed-frame-debugger-select-a-draw-to-see",
             "Select a draw to see its record and its entity."
@@ -1244,18 +1272,35 @@ fn draws_ui(ui: &mut egui::Ui, world: &mut World, capture: &CapturedFrame, name:
         )),
     };
     let identity = capture.draws[index].identity;
+    let completed = world.resource::<FrameDebugger>().completed;
     match capture.partial_image(index) {
         Err("draw_replay_unsupported") => {
+            world.resource_mut::<FrameDebugger>().partial_texture = None;
             ui.label(tr!("ed-frame-debugger-no-partial-image-this-pass", "No partial image: this pass does not replay its draws one by one; the pass output below is the image after all its draws."));
         }
         Err("draw_replay_not_requested") => {
-            ui.label(tr!(
-                "ed-frame-debugger-replay-this-draw-explains",
-                "Replay this draw alone. The next capture shows the pass up to and including it."
-            ));
+            world.resource_mut::<FrameDebugger>().partial_texture = None;
+            if let Some(code) = capture
+                .replay
+                .as_ref()
+                .filter(|r| r.identity == identity)
+                .and_then(|r| r.unavailable)
+            {
+                ui.label(tr!(
+                    "ed-frame-debugger-partial-image-unavailable",
+                    "Partial image unavailable: { $reason }",
+                    reason = code
+                ));
+            } else {
+                ui.label(tr!(
+                    "ed-frame-debugger-replay-this-draw-explains",
+                    "Replay this draw alone. The next capture shows the pass up to and including it."
+                ));
+            }
             replay_draw_button(ui, world, identity, frame);
         }
         Err(code) => {
+            world.resource_mut::<FrameDebugger>().partial_texture = None;
             ui.label(tr!(
                 "ed-frame-debugger-partial-image-unavailable",
                 "Partial image unavailable: { $reason }",
@@ -1274,25 +1319,28 @@ fn draws_ui(ui: &mut egui::Ui, world: &mut World, capture: &CapturedFrame, name:
                     .resource::<FrameDebugger>()
                     .partial_texture
                     .as_ref()
-                    .is_none_or(|(cached, _)| *cached != identity);
+                    .is_none_or(|(cap, idx, cached, _)| {
+                        *cap != completed || *idx != index || *cached != identity
+                    });
                 if stale {
                     let _span = tracing::info_span!("frame_debugger_partial_image").entered();
                     let handle = ui.ctx().load_texture(
-                        format!("frame-debugger-partial-{identity:016x}"),
+                        format!("frame-debugger-partial-{completed}-{index}-{identity:016x}"),
                         egui::ColorImage::from_rgba_unmultiplied(
                             [image.size[0] as usize, image.size[1] as usize],
                             pixels,
                         ),
                         egui::TextureOptions::NEAREST,
                     );
-                    world.resource_mut::<FrameDebugger>().partial_texture = Some((identity, handle));
+                    world.resource_mut::<FrameDebugger>().partial_texture =
+                        Some((completed, index, identity, handle));
                 }
                 if let Some(texture) = world
                     .resource::<FrameDebugger>()
                     .partial_texture
                     .as_ref()
-                    .filter(|(cached, _)| *cached == identity)
-                    .map(|(_, texture)| texture.clone())
+                    .filter(|(cap, idx, cached, _)| *cap == completed && *idx == index && *cached == identity)
+                    .map(|(_, _, _, texture)| texture.clone())
                 {
                     // Focusable so Tab lands on the preview. The accessible name is the alt text.
                     ui.add(
@@ -1305,7 +1353,9 @@ fn draws_ui(ui: &mut egui::Ui, world: &mut World, capture: &CapturedFrame, name:
                             )),
                     );
                 }
-            } else if let Some(code) = image.unavailable {
+            } else {
+                world.resource_mut::<FrameDebugger>().partial_texture = None;
+                let code = image.unavailable.unwrap_or("capture_unavailable");
                 ui.label(tr!(
                     "ed-frame-debugger-partial-image-unavailable",
                     "Partial image unavailable: { $reason }",
@@ -1588,7 +1638,7 @@ mod tests {
         assert_eq!(draws[1]["targets"], json!(["hdr_color"]));
         assert_eq!(draws[1]["target_intermediate"], true);
         assert_eq!(draws[1]["target_after_slot"], Value::Null);
-        assert_eq!(draws[1]["target_before_slot"], "after_opaque");
+        assert_eq!(draws[1]["target_before_slot"], "before_blended");
         let by_id = super::draw_method(&mut world, &json!({"identity": id1})).expect("by identity");
         assert_eq!(by_id["index"], 1);
         assert_eq!(by_id["identity"], id1);
@@ -1795,7 +1845,7 @@ mod tests {
         );
         let mut world = World::new();
         world.insert_resource(super::FrameDebugger {
-            partial_texture: Some((1, texture)),
+            partial_texture: Some((1, 0, 0, texture)),
             ..Default::default()
         });
         super::resume(&mut world);
@@ -1860,7 +1910,7 @@ mod tests {
             .partial_texture
             .as_ref()
             .expect("partial texture")
-            .1
+            .3
             .id();
         for _ in 0..3 {
             frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
@@ -1870,7 +1920,7 @@ mod tests {
                     .partial_texture
                     .as_ref()
                     .expect("cached texture")
-                    .1
+                    .3
                     .id(),
                 texture_id
             );
@@ -2343,6 +2393,10 @@ mod tests {
             ..FrameQuality::LAB
         };
         let scene = lab.as_frame_scene_with_quality(quality);
+        // A warm queue started anywhere in the process defers the subsurface pipelines to its
+        // workers, and a frame drawn before they are ready skips the pass. Waiting for them here
+        // makes the capture hold every pass whatever other tests run beside this one.
+        let _blocking = regia_render::pipeline_warm::blocking_scope();
         let mut renderer = FrameRenderer::new();
         for _ in 0..2 {
             renderer.render_offscreen(&device, &scene).expect("warm");
@@ -2420,5 +2474,141 @@ mod tests {
         assert_eq!(state["remote_capture"]["draws"], 2);
         assert_eq!(state["remote_capture"]["passes"][0], "color");
         assert!(super::state(&world).get("pending").is_none() || super::state(&world)["pane"].is_null());
+    }
+
+    #[test]
+    fn kib_editor_notification_services_partial_replay_ui_isolates_selection_cancel_and_unavailable() {
+        use crate::canvas_keys::test_input::frame;
+
+        let has_label = |update: &egui::accesskit::TreeUpdate, needle: &str| {
+            update.nodes.iter().any(|(_, n)| {
+                n.label().is_some_and(|l| l.contains(needle)) || n.value().is_some_and(|v| v.contains(needle))
+            })
+        };
+
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        let entities: Vec<Entity> = (0..3).map(|_| world.spawn_empty().id()).collect();
+        let make_capture = |pixels: Option<Vec<u8>>, unavailable: Option<&'static str>| {
+            let mut capture = draw_fixture(&entities);
+            for (i, draw) in capture.draws.iter_mut().enumerate() {
+                draw.identity = 0x3000 + i as u64;
+            }
+            capture.draws[0].pass = "depth_prepass";
+            capture.draws[1].pass = "forward";
+            capture.draws[2].pass = "forward";
+            capture.replayable.push(0..2);
+            capture.replay = Some(regia_render::frame_capture::DrawReplay {
+                identity: 0x3000,
+                draw: Some(0),
+                image: Some(regia_render::frame_capture::CapturedTarget {
+                    checkpoint: "depth_prepass",
+                    after_pass: Some("depth_prepass".into()),
+                    version: None,
+                    resource: "depth",
+                    frame: 3,
+                    size: [2, 2],
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    encoding: "depth_ramp",
+                    pixels,
+                    unavailable,
+                }),
+                unavailable,
+            });
+            capture
+        };
+
+        let capture1 = make_capture(
+            Some(vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255,
+            ]),
+            None,
+        );
+        let forward_pass = capture1
+            .graph
+            .graph
+            .order
+            .iter()
+            .position(|p| p == "forward")
+            .expect("forward pass");
+        super::complete(&mut world, capture1);
+        super::select_draw(&mut world, 0, false).expect("select draw 0");
+        let size = [1200.0, 2400.0];
+        let drawn = frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
+        assert!(
+            has_label(&drawn, "Partial image of this draw"),
+            "draw 0 partial image should render"
+        );
+        let first_completed = world.resource::<super::FrameDebugger>().completed;
+        assert!(
+            world
+                .resource::<super::FrameDebugger>()
+                .partial_texture
+                .as_ref()
+                .is_some_and(|(cap, idx, id, _)| *cap == first_completed && *idx == 0 && *id == 0x3000),
+            "partial_texture must be keyed by (completed, draw_index, identity)"
+        );
+
+        // Switching to another pass must NOT display draw 0's partial image under that pass.
+        super::select_pass(&mut world, forward_pass).expect("select forward");
+        let drawn_forward = frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
+        assert!(
+            !has_label(&drawn_forward, "Partial image of this draw"),
+            "selecting another pass must never show another draw's partial image"
+        );
+        assert!(world.resource::<super::FrameDebugger>().partial_texture.is_none());
+
+        // Switching draw selection to an unrequested draw (draw 1) clears cached partial texture.
+        super::select_draw(&mut world, 0, false).expect("reselect draw 0");
+        let _ = frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
+        assert!(world.resource::<super::FrameDebugger>().partial_texture.is_some());
+
+        super::select_draw(&mut world, 1, false).expect("select draw 1");
+        let drawn_unreq = frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
+        assert!(
+            !has_label(&drawn_unreq, "Partial image of this draw"),
+            "unrequested draw must never show draw 0's partial image"
+        );
+        assert!(
+            world.resource::<super::FrameDebugger>().partial_texture.is_none(),
+            "switching away from a replayed draw must clear partial_texture"
+        );
+
+        // Switching draw selection to an unsupported draw (draw 2) never shows another draw's image.
+        super::select_draw(&mut world, 2, false).expect("select draw 2");
+        let drawn_unsup = frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
+        assert!(!has_label(&drawn_unsup, "Partial image of this draw"));
+        assert!(world.resource::<super::FrameDebugger>().partial_texture.is_none());
+
+        // Stale cancel: start a replay capture, then resume -> pending, replay request, and partial texture all clear.
+        let mut req = super::PassCaptureRequest::all();
+        req.replay = Some(0x3001);
+        super::start_with(&mut world, req);
+        super::resume(&mut world);
+        let st = super::state(&world);
+        assert_eq!(st["state"], "idle");
+        assert!(
+            st["request"]["replay"].is_null(),
+            "resume must clear stale replay request: {st}"
+        );
+        assert!(
+            world.resource::<super::FrameDebugger>().partial_texture.is_none(),
+            "resume must clear cached partial_texture"
+        );
+
+        // Unavailable capture with the SAME draw identity 0x3000 must never display a stale image.
+        let capture2 = make_capture(None, Some("capture_budget"));
+        super::complete(&mut world, capture2);
+        super::select_draw(&mut world, 0, false).expect("select draw 0 in capture 2");
+        let drawn_unavail = frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
+        assert!(
+            !has_label(&drawn_unavail, "Partial image of this draw"),
+            "unavailable replay must never show a previous capture's partial image"
+        );
+        assert!(
+            has_label(&drawn_unavail, "capture_budget"),
+            "unavailable replay must show its reason"
+        );
+        assert!(world.resource::<super::FrameDebugger>().partial_texture.is_none());
     }
 }

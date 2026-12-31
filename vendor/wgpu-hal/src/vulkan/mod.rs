@@ -224,6 +224,23 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Makes the next native Linux acquire poll both the submission fence and the image.
+    /// Returns false for a busy or unconfigured surface. Reconfiguration discards the request.
+    #[cfg(target_os = "linux")]
+    pub fn regia_poll_next_acquire(&self) -> bool {
+        let Some(mut swapchain) = self.swapchain.try_write() else {
+            return false;
+        };
+        let Some(sc) = swapchain
+            .as_mut()
+            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+        else {
+            return false;
+        };
+        sc.poll_next_acquire = true;
+        true
+    }
+
     /// Returns the raw Vulkan surface handle.
     ///
     /// Returns `None` if the surface is a DXGI surface.

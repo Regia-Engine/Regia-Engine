@@ -123,14 +123,14 @@ fn note(world: &mut World, id: &str, outcome: Result<(), String>) -> Result<(), 
 /// Runs one hook's flush. Returns `Ok(true)` when a flush callback ran and succeeded, `Ok(false)`
 /// when the hook has no flush callback (there was nothing to write into the world), and `Err` when
 /// it failed.
-fn flush_one(world: &mut World, desc: &DocumentHookDesc) -> Result<bool, String> {
+fn flush_one(world: &mut World, owner: &str, desc: &DocumentHookDesc) -> Result<bool, String> {
     let Some(flush) = desc.flush.clone() else {
         return Ok(false);
     };
     world
         .get_resource_or_insert_with(DocumentHookState::default)
         .flushes += 1;
-    let outcome = match guarded(|| flush(world)) {
+    let outcome = match guarded(|| super::origin::with_extension(world, owner, |world| flush(world))) {
         Ok(result) => result,
         Err(panic) => Err(format!("the flush panicked: {panic}")),
     };
@@ -147,7 +147,7 @@ pub fn flush_all(world: &mut World) -> Vec<(String, String)> {
     let _span = tracing::info_span!(target: "regia_editor", "extension_document_flush").entered();
     hooks
         .into_iter()
-        .filter_map(|(_, desc)| flush_one(world, &desc).err().map(|e| (desc.id, e)))
+        .filter_map(|(owner, desc)| flush_one(world, &owner, &desc).err().map(|e| (desc.id, e)))
         .collect()
 }
 
@@ -158,12 +158,11 @@ pub fn flush_all(world: &mut World) -> Vec<(String, String)> {
 ///
 /// When no live hook is called `id`, or its flush failed.
 pub fn flush(world: &mut World, id: &str) -> Result<bool, String> {
-    let desc = hooks(world)
+    let (owner, desc) = hooks(world)
         .into_iter()
-        .map(|(_, desc)| desc)
-        .find(|desc| desc.id == id)
+        .find(|(_, desc)| desc.id == id)
         .ok_or_else(|| format!("no loaded extension registers the document hook `{id}`"))?;
-    flush_one(world, &desc)
+    flush_one(world, &owner, &desc)
 }
 
 /// One hook that reports unsaved state.
@@ -272,12 +271,12 @@ pub fn restore_states(world: &mut World, level: &Path) {
     let Some(root) = project_root(world) else {
         return;
     };
-    for (_, desc) in hooks(world) {
+    for (owner, desc) in hooks(world) {
         let Some(restore) = desc.restore_state.clone() else {
             continue;
         };
         let path = state_path(&root, level, &desc.id);
-        let bytes = match std::fs::read(&path) {
+        let bytes = match regia_agent::confined_fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -289,10 +288,11 @@ pub fn restore_states(world: &mut World, level: &Path) {
                 continue;
             }
         };
-        let outcome = match guarded(|| restore(world, &bytes)) {
-            Ok(result) => result,
-            Err(panic) => Err(format!("restoring its level state panicked: {panic}")),
-        };
+        let outcome =
+            match guarded(|| super::origin::with_extension(world, &owner, |world| restore(world, &bytes))) {
+                Ok(result) => result,
+                Err(panic) => Err(format!("restoring its level state panicked: {panic}")),
+            };
         let _ = note(world, &desc.id, outcome);
     }
 }

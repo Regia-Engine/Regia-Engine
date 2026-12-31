@@ -261,31 +261,49 @@ impl SharedCacheSummary {
 }
 
 /// The identity of the running engine build in shared keys: the pipeline version, the target
-/// architecture and OS, and the `REGIA_ENGINE_BUILD_ID` the engine was compiled with (a release or
-/// CI build stamps its commit), else the blake3 of the running executable's bytes. `None` when the
-/// executable cannot be read (the shared cache is then off: an unknown build must never match).
+/// architecture and OS, what the cook's C++ makes of one fixed input
+/// ([`crate::determinism::cxx_canary`]: another compiler or other flags write other cooked bytes from
+/// the same commit), and the `REGIA_ENGINE_BUILD_ID` the engine was compiled with (a release or CI
+/// build stamps its commit), else the blake3 of the running executable's bytes. `None` when the
+/// executable cannot be read or the canary fails (the shared cache is then off: an unknown build must
+/// never match). Computed on the first call of a process; a cook asks only with a shared cache.
 #[must_use]
 pub fn engine_build_id() -> Option<&'static str> {
-    static ID: OnceLock<Option<String>> = OnceLock::new();
-    ID.get_or_init(|| {
-        let stamp = match option_env!("REGIA_ENGINE_BUILD_ID").map(str::trim) {
-            Some(id) if !id.is_empty() => format!("build:{id}"),
-            _ => {
-                let exe = std::env::current_exe().ok()?;
-                let mut file = std::fs::File::open(exe).ok()?;
-                let mut hasher = blake3::Hasher::new();
-                io::copy(&mut file, &mut hasher).ok()?;
-                format!("exe:{}", &hasher.finalize().to_hex()[..32])
-            }
-        };
-        Some(format!(
-            "regia_asset_pipeline {} {}-{} {stamp}",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::ARCH,
-            std::env::consts::OS,
-        ))
-    })
-    .as_deref()
+    known_build_id().ok()
+}
+
+/// [`engine_build_id`], or why it is unknown.
+fn known_build_id() -> Result<&'static str, &'static str> {
+    static ID: OnceLock<Result<String, String>> = OnceLock::new();
+    match ID.get_or_init(|| build_id_with(crate::determinism::cxx_canary())) {
+        Ok(id) => Ok(id),
+        Err(why) => Err(why),
+    }
+}
+
+/// The build id with the C++ canary's result `canary`.
+fn build_id_with<E: std::fmt::Display>(canary: Result<u64, E>) -> Result<String, String> {
+    let canary = canary.map_err(|e| format!("the C++ cook canary failed: {e}"))?;
+    let stamp = match option_env!("REGIA_ENGINE_BUILD_ID").map(str::trim) {
+        Some(id) if !id.is_empty() => format!("build:{id}"),
+        _ => format!(
+            "exe:{}",
+            executable_hash().map_err(|e| format!("the running executable could not be read: {e}"))?
+        ),
+    };
+    Ok(format!(
+        "regia_asset_pipeline {} {}-{} cxx:{canary:016x} {stamp}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    ))
+}
+
+fn executable_hash() -> io::Result<String> {
+    let mut file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut hasher = blake3::Hasher::new();
+    io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().to_hex()[..32].to_string())
 }
 
 /// The shared cook cache summary of the last cook of the platform cache `cache_dir` that used
@@ -878,6 +896,7 @@ pub fn sample_entry() -> Vec<u8> {
         cache_key: [3; 32],
         cooked_rel: cooked_file_name(id),
         skipped: false,
+        empty: false,
         sub_manifest: Vec::new(),
     };
     let files = vec![(cooked_file_name(id), b"sixteen bytes!!!".to_vec())];
@@ -1069,6 +1088,7 @@ impl SharedCookCache {
             cache_key: h.cache_key,
             cooked_rel: h.cooked_rel,
             skipped: false,
+            empty: false,
             sub_manifest: h.sub_manifest,
         })
     }
@@ -1095,7 +1115,7 @@ impl SharedCookCache {
         }
         let mut files = Vec::new();
         for name in output_names(outcome.primary_id, &outcome.sub_manifest) {
-            match std::fs::read(cache_dir.join(&name)) {
+            match regia_asset::cook_set::read(&cache_dir.join(&name)) {
                 Ok(bytes) => files.push((name, bytes)),
                 // An output another step removed: nothing whole to publish.
                 Err(_) => return,
@@ -1129,6 +1149,16 @@ pub(crate) fn attach(
     choice: &SharedCacheChoice,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
+    attach_with(inputs, choice, warnings, known_build_id)
+}
+
+/// [`attach`] with the source of the build id, which is asked only for a configured cache.
+fn attach_with(
+    inputs: &mut CookInputs,
+    choice: &SharedCacheChoice,
+    warnings: &mut Vec<String>,
+    build_id: impl FnOnce() -> Result<&'static str, &'static str>,
+) -> Result<(), String> {
     let config = match choice {
         SharedCacheChoice::Off => return Ok(()),
         SharedCacheChoice::Use(config) => config.clone(),
@@ -1137,15 +1167,18 @@ pub(crate) fn attach(
             None => return Ok(()),
         },
     };
-    let Some(build_id) = config
-        .engine_build_id
-        .clone()
-        .or_else(|| engine_build_id().map(str::to_string))
-    else {
-        warnings.push(
-            "shared cook cache off: the engine build id is unknown (the running executable could not be read)".into(),
-        );
-        return Ok(());
+    let known = match &config.engine_build_id {
+        Some(id) => Ok(id.clone()),
+        None => build_id().map(str::to_string),
+    };
+    let build_id = match known {
+        Ok(id) => id,
+        Err(why) => {
+            warnings.push(format!(
+                "shared cook cache off: the engine build id is unknown ({why})"
+            ));
+            return Ok(());
+        }
     };
     match open_backend(&config) {
         Ok(backend) => {
@@ -1201,8 +1234,9 @@ pub(crate) fn fetch_for(
     let sidecars = shareable_sidecars(src)?;
     // `cook_one` hashed the source fresh after its local miss; the side files are read here.
     let key = inputs.shared_key(&build, src, source_hash, &sidecars, true)?;
-    let outcome = inputs.shared.as_mut()?.fetch(&key, src, source_hash, cache_dir)?;
+    // Keyed before the fetch: an input edited while it runs is not an input of what it brings.
     let local = inputs.input_key(src, source_hash, &sidecars);
+    let outcome = inputs.shared.as_mut()?.fetch(&key, src, source_hash, cache_dir)?;
     inputs.record(src.rel_path, local, &outcome, sidecars);
     Some(outcome)
 }
@@ -1564,6 +1598,7 @@ mod tests {
             cache_key: [3; 32],
             cooked_rel: cooked_file_name(id),
             skipped: false,
+            empty: false,
             sub_manifest: vec![ManifestEntry {
                 path: "assets/crate.gltf#mesh0".into(),
                 id: sub,
@@ -1853,5 +1888,113 @@ mod tests {
         assert!(id.starts_with(&format!("regia_asset_pipeline {}", env!("CARGO_PKG_VERSION"))));
         assert!(id.contains(std::env::consts::ARCH));
         assert_eq!(engine_build_id(), Some(id), "computed once");
+    }
+
+    /// A cache directory whose reads take so long that somebody edits a `.meta` meanwhile.
+    #[derive(Debug)]
+    struct EditedDuringGet(DirBackend, PathBuf);
+
+    impl CookCacheBackend for EditedDuringGet {
+        fn location(&self) -> String {
+            self.0.location()
+        }
+        fn get(&self, key: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
+            let mut meta =
+                regia_asset::MetaSidecar::from_ron(&std::fs::read(&self.1)?).map_err(io::Error::other)?;
+            meta.settings = Some("(scale: 2.0)".into());
+            std::fs::write(&self.1, meta.to_ron_string().map_err(io::Error::other)?)?;
+            self.0.get(key)
+        }
+        fn contains(&self, key: &[u8; 32]) -> io::Result<bool> {
+            self.0.contains(key)
+        }
+        fn put(&self, key: &[u8; 32], bytes: &[u8]) -> io::Result<()> {
+            self.0.put(key, bytes)
+        }
+        fn touch(&self, key: &[u8; 32]) -> io::Result<()> {
+            self.0.touch(key)
+        }
+        fn remove(&self, key: &[u8; 32]) -> io::Result<()> {
+            self.0.remove(key)
+        }
+        fn list(&self) -> io::Result<Vec<CacheEntryInfo>> {
+            self.0.list()
+        }
+    }
+
+    /// The outputs a fetch brings belong to the inputs its key was made of. A `.meta` edited while
+    /// the entry is read is not one of them, so the next cook must not skip.
+    #[test]
+    fn an_edit_during_a_fetch_is_not_recorded_as_cooked() {
+        for edited in [false, true] {
+            let fixture = RestoreFixture::new();
+            let mut inputs = fixture.reader();
+            if edited {
+                let dir = DirBackend::open(&fixture.share, SharedCacheMode::Read).expect("backend");
+                inputs.shared = Some(SharedCookCache::new(
+                    Box::new(EditedDuringGet(dir, regia_asset::meta_path_for(&fixture.source))),
+                    SharedCacheMode::Read,
+                    "restore-test".into(),
+                    &fixture.root,
+                    "linux",
+                ));
+            }
+            let outcome = fixture.restore(&mut inputs).expect("fetched");
+            let row = crate::db::DbEntry {
+                source_path: fixture.src().rel_path.into(),
+                asset_id: outcome.primary_id,
+                source_hash: outcome.source_hash,
+                settings_hash: outcome.settings_hash,
+                importer: outcome.importer.clone(),
+                importer_version: outcome.importer_version,
+                cache_key: outcome.cache_key,
+                cooked_rel: outcome.cooked_rel.clone(),
+            };
+            let key = inputs
+                .input_key(&fixture.src(), &outcome.source_hash, &[])
+                .expect("a key");
+            let skipped = inputs.try_skip(
+                fixture.src().rel_path,
+                &key,
+                &outcome.source_hash,
+                outcome.importer_version,
+                Some(&row),
+                &fixture.local,
+            );
+            assert_eq!(skipped.is_none(), edited, "edited during the fetch: {edited}");
+        }
+    }
+
+    /// Two binaries built from one commit can still compile the cook's C++ to other code (another
+    /// compiler or other flags) and write other bytes: the shared build id says which they are.
+    #[test]
+    fn the_shared_build_id_names_the_cxx_canary() {
+        let canary = crate::determinism::cxx_canary().expect("canary");
+        let id = engine_build_id().expect("a build id");
+        assert!(id.contains(&format!("{canary:016x}")), "{id}");
+    }
+
+    /// The build id (the hash of the executable and the C++ canary) is worked out only for a
+    /// configured cache, and a canary that fails turns the cache off with one warning saying why.
+    #[test]
+    fn a_failed_canary_turns_the_shared_cache_off() {
+        let why = build_id_with(Err::<u64, _>("no encoder")).expect_err("no id");
+        assert!(why.contains("canary") && why.contains("no encoder"), "{why}");
+        let why: &'static str = why.leak();
+        let root = regia_test_utils::TempDir::new("cook-cache-canary");
+        let mut inputs = CookInputs::open(root.path(), "linux");
+        let mut warnings = Vec::new();
+        for choice in [SharedCacheChoice::Off, SharedCacheChoice::Project] {
+            attach_with(&mut inputs, &choice, &mut warnings, || {
+                panic!("no cache is configured")
+            })
+            .expect("attach");
+        }
+        assert!(warnings.is_empty() && inputs.shared.is_none(), "{warnings:?}");
+        let config = SharedCacheConfig::new(root.path().to_path_buf(), SharedCacheMode::Read);
+        let choice = SharedCacheChoice::Use(config);
+        attach_with(&mut inputs, &choice, &mut warnings, || Err(why)).expect("attach");
+        assert!(inputs.shared.is_none(), "the cache stays on");
+        assert!(warnings.len() == 1 && warnings[0].contains(why), "{warnings:?}");
     }
 }

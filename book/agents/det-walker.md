@@ -134,7 +134,7 @@ cargo test -p regia_detsim --lib walker::tests
 cargo test -p regia_detsim --test det_golden -- --nocapture
 cargo test -p regia_framework --lib character::lockstep
 cargo test -p regia_world_geom --features stage_b,fixtures --test walker_mover
-cargo test -p regia_agent --lib detsim_walker character_physics
+cargo test -p regia_agent_sim --lib detsim_walker character_physics
 ```
 
 `coyote_and_buffer_windows_fire_on_their_ticks` pins the windows in ticks at 60 and 120 Hz (coyote

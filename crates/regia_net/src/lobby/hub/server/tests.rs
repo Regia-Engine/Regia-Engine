@@ -1634,3 +1634,199 @@ fn review_queued_denial_is_withdrawn_by_leaving() {
         "a queued denial reached a member that left the lobby: {events:?}"
     );
 }
+
+fn put_server(h: &mut HubServer, n: u16, member: MemberId) {
+    let mut key = [0xEE; 32];
+    key[..2].copy_from_slice(&n.to_be_bytes());
+    h.servers.insert(
+        key,
+        ServerSeat {
+            key: ServerKey(key),
+            member,
+            online: true,
+            capacity: 8,
+            load: 0,
+            protocol: 1,
+            game_version: "v".repeat(binding::MAX_HUB_GAME_VERSION_BYTES),
+            relay_only: false,
+            grace_ms: 0,
+            bans: Default::default(),
+            owners: Vec::new(),
+            ownerless_lobbies: 0,
+        },
+    );
+}
+
+/// More online servers than one message holds do not stop the directory: every page still
+/// encodes inside the message bound, and carries a full page of servers.
+#[test]
+fn a_directory_page_fits_a_message_however_many_servers_are_online() {
+    let mut h = hub();
+    let reader = h.connect("reader", 0).expect("reader");
+    h.set_wire(reader, 2);
+    for n in 0..5_000 {
+        put_server(&mut h, n, MemberId(1_000_000 + u64::from(n)));
+    }
+    h.flush();
+    let mut listed = 0;
+    for event in h.take_events(reader) {
+        let bytes = event.to_bytes().expect("every event encodes");
+        assert!(bytes.len() <= super::super::wire::MAX_HUB_MESSAGE_BYTES);
+        if let HubEvent::Directory(page) = event {
+            listed += page.servers.len();
+        }
+    }
+    assert!(listed > 3_000, "{listed} servers listed");
+}
+
+/// A session that comes back on a new link speaks generation 1 until that link announces more:
+/// its directory carries no servers.
+#[test]
+fn a_reconnect_forgets_the_old_links_codec_generation() {
+    let mut h = hub();
+    put_server(&mut h, 1, MemberId(1_000_000));
+    let ann = h.connect_player(key(1), "ann", 0).expect("ann");
+    h.set_wire(ann, 2);
+    h.flush();
+    h.take_events(ann);
+    assert_eq!(h.connect_player(key(1), "ann", 10), Ok(ann));
+    h.flush();
+    for event in h.take_events(ann) {
+        if let HubEvent::Directory(page) = event {
+            assert!(page.servers.is_empty(), "a generation-1 link cannot read these");
+        }
+    }
+    assert_eq!(h.wire(ann), 1);
+    h.set_wire(ann, 2);
+    h.flush();
+    let servers: usize = h
+        .take_events(ann)
+        .iter()
+        .map(|e| match e {
+            HubEvent::Directory(page) => page.servers.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(servers, 1, "announced again");
+}
+
+/// Confirming and withdrawing a session is a lobby write like the others: the session's rate
+/// covers it, also through the `regia.server` key.
+#[test]
+fn confirming_a_session_spends_the_write_rate() {
+    let mut h = HubServer::with_secret(
+        HubSettings {
+            data_per_sec: 1,
+            ..HubSettings::default()
+        },
+        [3; 32],
+    );
+    let host = h.connect("host", 0).expect("host");
+    let lobby = h.create(host, &LobbySpec::default(), 0).expect("create");
+    let server = LobbyServer::Address("10.1.2.3:4000".parse().expect("addr"));
+    h.confirm_session(host, lobby, Some(server), 0).expect("confirm");
+    h.confirm_session(host, lobby, Some(server), 5)
+        .expect("a no-op is not counted");
+    assert_eq!(
+        h.confirm_session(host, lobby, None, 10),
+        Err(HubError::DataRateLimited)
+    );
+    assert_eq!(
+        h.set_data(host, lobby, keys::SERVER, None, 20),
+        Err(HubError::DataRateLimited)
+    );
+    h.confirm_session(host, lobby, None, 1_000)
+        .expect("a second later");
+}
+
+/// The owner of a lobby may remove any other member: one with no player key when the owner has
+/// none either, and the former owner once the lobby was handed on.
+#[test]
+fn the_owner_kicks_keyless_members_and_a_former_owner() {
+    let mut h = hub();
+    let a = h.connect("a", 0).expect("a");
+    let b = h.connect("b", 0).expect("b");
+    let lobby = h.create(a, &LobbySpec::default(), 0).expect("create");
+    h.join(b, lobby, None, 0).expect("b");
+    h.kick(a, lobby, b, 0).expect("a keyless member can be removed");
+    assert_eq!(h.kick(a, lobby, a, 0), Err(HubError::CannotMuteOwner));
+
+    let mut h = hub();
+    let first = h.connect_player(key(1), "first", 0).expect("first");
+    let second = h.connect_player(key(2), "second", 0).expect("second");
+    let lobby = h.create(first, &LobbySpec::default(), 0).expect("create");
+    h.join(second, lobby, None, 0).expect("second");
+    h.leave(first, lobby, 0);
+    h.join(first, lobby, None, 0).expect("back as a member");
+    h.kick(second, lobby, first, 0)
+        .expect("the former owner is a member like any other");
+}
+
+/// Past its bound the binding table lets expired bindings go first, then the longest-stored ones of
+/// servers that are not online; an online server's binding stays.
+#[test]
+fn a_server_keeps_the_bindings_of_its_present_owners_only() {
+    let mut h = hub();
+    for (player, server) in [([1; 32], [7; 32]), ([2; 32], [7; 32]), ([1; 32], [8; 32])] {
+        h.bindings.insert(
+            (player, server),
+            StoredBinding {
+                expiry_ms: 0,
+                serial: 1,
+                state: BindingState::Live,
+                earlier: VecDeque::new(),
+                seq: 1,
+            },
+        );
+    }
+    h.drop_former_owners(ServerKey([7; 32]), &[PlayerKey([2; 32])]);
+    let kept: Vec<_> = h.bindings.keys().copied().collect();
+    assert_eq!(kept, [([1; 32], [8; 32]), ([2; 32], [7; 32])]);
+}
+
+#[test]
+fn the_binding_table_keeps_the_online_servers() {
+    let mut h = hub();
+    for n in 0..40u16 {
+        let mut server = [0xEE; 32];
+        server[..2].copy_from_slice(&n.to_be_bytes());
+        h.binding_seq += 1;
+        h.bindings.insert(
+            ([1; 32], server),
+            StoredBinding {
+                // The last ten are expired at 100 ms.
+                expiry_ms: if n >= 30 { 50 } else { 0 },
+                serial: 1,
+                state: BindingState::Live,
+                earlier: VecDeque::new(),
+                seq: h.binding_seq,
+            },
+        );
+    }
+    // The longest-stored one and an expired one are online.
+    put_server(&mut h, 0, MemberId(7));
+    put_server(&mut h, 39, MemberId(8));
+    let kept = |h: &HubServer| {
+        let mut kept: Vec<u16> = h
+            .bindings
+            .keys()
+            .map(|(_, server)| u16::from_be_bytes([server[0], server[1]]))
+            .collect();
+        kept.sort_unstable();
+        kept
+    };
+    h.trim_bindings(100, 40);
+    assert_eq!(kept(&h).len(), 40, "nothing goes inside the bound");
+    h.trim_bindings(100, 31);
+    assert_eq!(
+        kept(&h),
+        (0..30).chain([39]).collect::<Vec<_>>(),
+        "the expired ones went"
+    );
+    h.trim_bindings(100, 24);
+    // 31 - 24 + 24 / 8 = 10 more: the longest stored after the online one.
+    assert_eq!(
+        kept(&h),
+        [0].into_iter().chain(11..30).chain([39]).collect::<Vec<_>>()
+    );
+}

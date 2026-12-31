@@ -256,3 +256,29 @@ fn spray_effects_parse() {
     }
     assert!(spray_effect(SpraySurface::None).is_none());
 }
+
+/// ADR-17543: the ground named for the spray also reaches the blast dust, and a height the host
+/// gave the dust itself stays while the spray has none.
+#[test]
+fn the_spray_ground_reaches_the_blast_dust() {
+    use regia_vfx::crash::{BlastGround, GroundHeight};
+    let at = |app: &App| {
+        let ground = app.world().resource::<BlastGround>();
+        ground.height.as_ref().and_then(|h| h.at(3.0, 0.0))
+    };
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    app.insert_resource(BlastGround {
+        height: Some(GroundHeight::new(|_, _| Some(7.0))),
+    });
+    app.init_resource::<SprayGround>()
+        .add_systems(PreUpdate, share_ground_with_blasts);
+    app.update();
+    assert_eq!(at(&app), Some(7.0));
+    app.insert_resource(SprayGround {
+        height: Some(std::sync::Arc::new(|x, _| Some(2.0 * x))),
+        surface: None,
+    });
+    app.update();
+    assert_eq!(at(&app), Some(6.0));
+}

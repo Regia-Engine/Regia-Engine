@@ -2,11 +2,17 @@
 //! The v0.5 security review of mods (ADR-5870): component update passes share one budget, and a
 //! Lua mod's files are measured before they are read from `mods://`.
 
+// Without `ecs` the `mods://` test that builds its own host is compiled out.
+#[cfg_attr(not(feature = "ecs"), allow(dead_code))]
 mod common;
 
 use common::{TestWorld, mod_files};
+#[cfg(feature = "ecs")]
 use regia_asset::mods_vfs::{ModSource, ModsVfs};
-use regia_script_lua::{FilesError, LuaLimits, LuaMods, ModFiles, ModStatus};
+#[cfg(feature = "ecs")]
+use regia_script_lua::{FilesError, ModFiles};
+use regia_script_lua::{LuaLimits, LuaMods, ModStatus};
+#[cfg(feature = "ecs")]
 use regia_test_utils::unique_temp_dir;
 
 /// ADR-5870 § 3: each component's `on_update` pass began a fresh instruction budget and watchdog,
@@ -72,6 +78,7 @@ fn component_passes_share_one_budget_per_update() {
 /// was allocated before the refusal. The size the mount recorded is checked first: here the
 /// file is changed after the mount, and the refusal is `TooLarge` without the read that would
 /// have seen the change.
+#[cfg(feature = "ecs")]
 #[test]
 fn a_lua_file_over_the_cap_is_refused_before_it_is_read() {
     let dir = unique_temp_dir("lua-mods-vfs-cap");

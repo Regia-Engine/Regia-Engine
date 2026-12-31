@@ -82,7 +82,9 @@ impl TerrainMeshLayers {
                     z: chunk.z,
                     asset_path: super::stream::chunk_lod_asset_path(&layer.id, chunk.x, chunk.z, 0),
                     mesh: lod0.mesh,
-                    file: dir.map(|d| d.join(regia_asset::cooked_file_name(lod0.mesh))),
+                    file: dir.map(|d| {
+                        regia_asset::cook_set::resolve(&d.join(regia_asset::cooked_file_name(lod0.mesh)))
+                    }),
                     bounds: chunk.bounds,
                     triangles: lod0.triangles,
                     albedo,
@@ -189,6 +191,9 @@ pub fn reference_piece_cooked_file(piece: &LayerReferencePiece, id: AssetId) -> 
         stream_color0: Vec::new(),
         morph_targets: Vec::new(),
         skin_influences: DEFAULT_SKIN_INFLUENCES,
+        stream_uv1: Vec::new(),
+        deform_weights: Vec::new(),
+        stream_curvature: Vec::new(),
     };
     mesh.validate()
         .map_err(|e| format!("mouth {:?}: {e}", piece.hole))?;

@@ -215,6 +215,13 @@ pub fn note_upload(id: AssetId, ns: u64) {
 
 thread_local! {
     /// The read time and bytes of the load in progress on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static READ: Cell<(u64, u64, &'static str)> = const { Cell::new((0, 0, "")) };
 }
 

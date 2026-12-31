@@ -185,6 +185,9 @@ fn library_names_and_variables_per_os() {
         (VendorUpscaler::Xess, LibraryOs::Linux),
         (VendorUpscaler::Dlss, LibraryOs::Other),
         (VendorUpscaler::Xess, LibraryOs::Other),
+        (VendorUpscaler::MetalFx, LibraryOs::Windows),
+        (VendorUpscaler::MetalFx, LibraryOs::Linux),
+        (VendorUpscaler::MetalFx, LibraryOs::Other),
     ] {
         assert!(
             RuntimeLibrary::of(vendor, os).names.is_empty(),
@@ -440,6 +443,7 @@ fn the_stub_bindings_report_not_bundled_and_refuse_every_call() {
         VendorRuntimes {
             dlss: dlss.runtime(),
             xess: xess.runtime(),
+            metalfx: VendorRuntime::NotBundled,
         },
         VendorRuntimes::THIS_BUILD
     );

@@ -13,6 +13,8 @@
 //! | `REGIA_materials_detail`, or `extras.regia_detail` | `HardSurfaceParams::detail` (ADR-2000, `docs/formats/gltf-extensions.md`); textures in the side table |
 //! | `KHR_materials_iridescence` | `MaterialAssetRon::thin_film` (factor, IOR, thickness range, both maps) when the factor is above 0 |
 //! | `extras.regia_transmission_roughness` | `MaterialAssetRon::transmission_roughness` on a transmissive material, opt-in (ADR-2732, `docs/formats/gltf-extensions.md`) |
+//! | `extras.regia_weathering` | `MaterialAssetRon::weathering` (three scalars, the mask, the worn layers), version 1 (ADR-16670) |
+//! | `extras.regia_bent_normal` | `MaterialAssetRon::bent_normal_map`, version 1 (ADR-16670) |
 //! | `KHR_materials_sheen` | [`GltfMaterialExtensions::sheen`]; `MaterialAssetRon::sheen` (colour, roughness, both maps) when the colour is not black; [`GltfSheen::fabric_sheen`] feeds the renderer's `FabricSheen` |
 //! | `KHR_materials_specular` | [`GltfMaterialExtensions::specular`]; `MaterialAssetRon::specular` (factor, colour, both maps) when either differs from the default; the renderer scales the dielectric F0 and F90 with it |
 //! | `KHR_texture_transform` | [`GltfTextureRef::transform`] preserves the source; compatible mappings bake into UV0 on open (ADR-8056) |
@@ -22,7 +24,7 @@
 //! | any other | [`GltfExtensionTable::unknown`] (raw JSON), one warning per file; a required one stops the import (`gltf_ext_unsupported`) |
 //!
 //! The side table travels in [`crate::GltfImportResult::extensions`], not in the pak; specular and
-//! sheen also land in the material (`.material.ron` v8, cooked material v9).
+//! sheen also land in the material (`.material.ron` v8, cooked material v9 and later).
 //!
 //! A host or tool that wants an extension's JSON registers a [`GltfExtensionHandler`] (or a
 //! closure through [`GltfExtensionRegistry::on_extension`]) and imports with
@@ -34,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use regia_asset::{
     AnisotropyParams, ClearcoatParams, DetailMapParams, MaterialAssetRon, SheenParams, SpecularParams,
-    TextureSlot, ThinFilmParams,
+    TextureSlot, ThinFilmParams, WeatheringParams, WornSurfaceParams,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -313,6 +315,24 @@ pub enum GltfTransmissionRoughness {
     Value(f32),
 }
 
+/// The only `version` of `extras.regia_weathering` and `extras.regia_bent_normal` this importer
+/// reads. A block with another version is ignored with a warning.
+pub const WEATHERING_EXTRAS_VERSION: u64 = 1;
+
+/// The material's `extras.regia_weathering` (`docs/formats/gltf-extensions.md`, ADR-16670). The mask
+/// is the `weathering_mask` entry of [`GltfMaterialExtensions::textures`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct GltfWeathering {
+    /// Edge-wear strength, clamped to `0..=1` (default 0).
+    pub wear: f32,
+    /// Dust strength, clamped to `0..=1` (default 0).
+    pub age: f32,
+    /// Cavity-dirt strength, clamped to `0..=1` (default 0).
+    pub dirt: f32,
+    /// The three layers' look, each value clamped to `0..=1`; the engine's defaults where absent.
+    pub worn: WornSurfaceParams,
+}
+
 /// Every extension a material carries that the importer understands.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct GltfMaterialExtensions {
@@ -334,9 +354,14 @@ pub struct GltfMaterialExtensions {
     pub iridescence: Option<GltfIridescence>,
     /// `extras.regia_transmission_roughness`.
     pub transmission_roughness: Option<GltfTransmissionRoughness>,
+    /// `extras.real_size_mm`: physical UV tile dimensions in millimetres `[width_mm, height_mm]`
+    /// (ADR-15974).
+    pub real_size_mm: Option<[f32; 2]>,
+    /// `extras.regia_weathering`.
+    pub weathering: Option<GltfWeathering>,
     /// Textures by slot: `clearcoat`, `clearcoat_roughness`, `clearcoat_normal`, `sheen_color`,
     /// `sheen_roughness`, `specular`, `specular_color`, `anisotropy`, `iridescence`,
-    /// `iridescence_thickness` (always listed) and
+    /// `iridescence_thickness`, `weathering_mask`, `bent_normal` (always listed) and
     /// `base_color`, `metallic_roughness`, `normal`, `occlusion`, `emissive` (listed only when
     /// they carry a `KHR_texture_transform`).
     pub textures: BTreeMap<String, GltfTextureRef>,
@@ -502,15 +527,7 @@ impl GltfExtensionTable {
             required: string_list(root.get("extensionsRequired")),
             ..Self::default()
         };
-        // `EXT_texture_webp` wins over the fallback `source`, as in the cook (`gltf_normalize`).
-        let tex_to_image: Vec<Option<usize>> = array(root, "textures")
-            .iter()
-            .map(|t| {
-                t.pointer("/extensions/EXT_texture_webp/source")
-                    .or_else(|| t.get("source"))
-                    .and_then(as_index)
-            })
-            .collect();
+        let tex_to_image = texture_images(root);
         table.variant_names = variant_names(root);
         (table.lights, table.node_lights) = read_punctual_lights(root);
         let mut names = BTreeSet::new();
@@ -644,6 +661,10 @@ impl GltfExtensionTable {
         apply_transmission_roughness(ext, authored);
         apply_specular(ext, authored, &slot);
         apply_sheen(ext, authored, &slot);
+        if let Some(size_mm) = ext.real_size_mm {
+            authored.real_size_mm = Some(size_mm);
+        }
+        apply_weathering(ext, authored, &slot);
     }
 
     /// Source images of understood extension textures and the cook usage each needs, for tools
@@ -666,7 +687,9 @@ impl GltfExtensionTable {
                     // The strength is the texture's alpha and the sheen roughness is too: a mask
                     // would keep one channel, and a colour format with alpha is needed.
                     "specular" | "sheen_roughness" => ColorLinear,
-                    "clearcoat_normal" => NormalMap,
+                    "clearcoat_normal" | "bent_normal" => NormalMap,
+                    // One layer's weight per channel.
+                    "weathering_mask" => ColorLinear,
                     // The detail layer reads all four channels of its packed maps, so no block
                     // format that drops one (`CompressedMaps::detail`, `detail_normal`).
                     "detail_albedo" | "detail_normal" | "detail_roughness" | "detail_mask" => ColorLinear,
@@ -723,6 +746,29 @@ fn apply_specular(
     if !params.is_default() {
         authored.specular = Some(params);
     }
+}
+
+/// `extras.regia_weathering` and `extras.regia_bent_normal` as the material's weathering block and
+/// bent-normal map. Scalars of 0 keep the block: a game raises them per entity at run time. A block
+/// whose mask does not resolve could never draw, so the material cooks as one without it.
+fn apply_weathering(
+    ext: &GltfMaterialExtensions,
+    authored: &mut MaterialAssetRon,
+    slot: &impl Fn(usize) -> Option<TextureSlot>,
+) {
+    let map = |key: &str| ext.textures.get(key).and_then(|t| slot(t.image));
+    if let Some(weathering) = &ext.weathering
+        && let Some(mask) = map("weathering_mask")
+    {
+        authored.weathering = Some(WeatheringParams {
+            wear: weathering.wear,
+            age: weathering.age,
+            dirt: weathering.dirt,
+            mask: Some(mask),
+            worn: weathering.worn,
+        });
+    }
+    authored.bent_normal_map = map("bent_normal");
 }
 
 /// `KHR_materials_sheen` as the material's sheen lobe. A black tint with no tint texture is no
@@ -1064,6 +1110,65 @@ fn parse_iridescence(block: &Value) -> GltfIridescence {
     }
 }
 
+/// A versioned `extras` block of a material, when this importer reads its version.
+fn versioned_extras<'a>(material: &'a Value, key: &str) -> Option<&'a Value> {
+    let block = material
+        .get("extras")
+        .and_then(|e| e.get(key))
+        .filter(|v| v.is_object())?;
+    let version = block.get("version").and_then(Value::as_u64);
+    if version != Some(WEATHERING_EXTRAS_VERSION) {
+        tracing::warn!(
+            extras = key,
+            version = ?block.get("version"),
+            "glTF material extras block ignored: its version is missing or not one this importer reads"
+        );
+        return None;
+    }
+    Some(block)
+}
+
+/// The block's numbers: 0 for a missing scalar, the engine's worn look for a missing `worn` value,
+/// all clamped to `0..=1`.
+fn parse_weathering(block: &Value) -> GltfWeathering {
+    let unit = |map: &Value, key: &str, default: f32| num(map, key, default).clamp(0.0, 1.0);
+    let worn = block.get("worn").unwrap_or(&Value::Null);
+    let color = |key: &str, default: [f32; 3]| vec3(worn, key, default).map(|c| c.clamp(0.0, 1.0));
+    let look = WornSurfaceParams::default();
+    GltfWeathering {
+        wear: unit(block, "wear", 0.0),
+        age: unit(block, "age", 0.0),
+        dirt: unit(block, "dirt", 0.0),
+        worn: WornSurfaceParams {
+            metal_color: color("metal_color", look.metal_color),
+            grime_color: color("grime_color", look.grime_color),
+            dust_color: color("dust_color", look.dust_color),
+            worn_roughness: unit(worn, "worn_roughness", look.worn_roughness),
+            grime_roughness: unit(worn, "grime_roughness", look.grime_roughness),
+            dust_roughness: unit(worn, "dust_roughness", look.dust_roughness),
+        },
+    }
+}
+
+/// The image each texture of the document reads. `EXT_texture_webp` wins over the fallback `source`,
+/// as in the cook (`gltf_normalize`).
+fn texture_images(root: &Value) -> Vec<Option<usize>> {
+    array(root, "textures")
+        .iter()
+        .map(|t| {
+            t.pointer("/extensions/EXT_texture_webp/source")
+                .or_else(|| t.get("source"))
+                .and_then(as_index)
+        })
+        .collect()
+}
+
+/// The understood extensions of one material of the document `root`, without building the table.
+pub(crate) fn material_extensions(root: &Value, index: usize) -> Option<GltfMaterialExtensions> {
+    let material = array(root, "materials").get(index)?;
+    parse_material(index, material, &texture_images(root))
+}
+
 fn parse_material(
     index: usize,
     material: &Value,
@@ -1172,6 +1277,24 @@ fn parse_material(
                 .map(|n| GltfTransmissionRoughness::Value((n as f32).clamp(0.0, 1.0))),
             _ => None,
         });
+    out.real_size_mm = material
+        .get("extras")
+        .and_then(|e| e.get("real_size_mm"))
+        .and_then(|v| {
+            let parsed = v.as_array().filter(|arr| arr.len() == 2).and_then(|arr| {
+                let w = arr[0].as_f64()? as f32;
+                let h = arr[1].as_f64()? as f32;
+                (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some([w, h])
+            });
+            if parsed.is_none() {
+                tracing::warn!(
+                    target: "regia_asset_pipeline",
+                    material = index,
+                    "glTF material extras.real_size_mm is not a 2-element array of positive finite numbers; ignored"
+                );
+            }
+            parsed
+        });
     let iridescence = get("KHR_materials_iridescence").map(|i| {
         add_tex("iridescence", i.get("iridescenceTexture"), true);
         add_tex(
@@ -1181,6 +1304,16 @@ fn parse_material(
         );
         parse_iridescence(i)
     });
+    let weathering = versioned_extras(material, "regia_weathering").map(|w| {
+        add_tex("weathering_mask", w.get("mask"), true);
+        parse_weathering(w)
+    });
+    add_tex(
+        "bent_normal",
+        versioned_extras(material, "regia_bent_normal"),
+        true,
+    );
+    out.weathering = weathering;
     out.clearcoat = clearcoat;
     out.sheen = sheen;
     out.specular = specular;
@@ -1189,6 +1322,8 @@ fn parse_material(
     out.iridescence = iridescence;
     let any = out.detail.is_some()
         || out.transmission_roughness.is_some()
+        || out.real_size_mm.is_some()
+        || out.weathering.is_some()
         || out.iridescence.is_some()
         || out.clearcoat.is_some()
         || out.sheen.is_some()

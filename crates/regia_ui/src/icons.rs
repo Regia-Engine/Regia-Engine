@@ -21,6 +21,11 @@
 //! 3. otherwise (every variant is smaller) the largest, scaled up, and [`IconState::upscaled`] is set
 //!    so the agent and the lint can flag a blurry icon.
 //!
+//! A drawing scaled down to [`MAX_DOWNSAMPLED_PX`] or less is box-averaged once to exactly the size
+//! it is drawn at ([`box_average`], ADR-16019) and drawn 1:1 from that copy: every source pixel
+//! counts by the area it covers, so thin strokes do not alias, and the neighbors on the page do not
+//! bleed in as they do from a mip level. [`IconState::downsampled`] reports it.
+//!
 //! Tinting: icons are drawn white on transparent and multiplied by the tint. [`IconTint::Theme`]
 //! takes the nearest themed ancestor's `icon_color`, else its text color (so icons follow a theme
 //! switch and its cross-fade), else the theme's `color.text`. [`IconTint::Original`] keeps
@@ -44,6 +49,14 @@ use crate::theme_resolve::ThemeResolver;
 pub const ICON_IMAGE_BASE: u64 = 0x1C0_0000_0000;
 /// Largest icon page side accepted.
 pub const MAX_PAGE_SIDE: u32 = 8192;
+/// Largest drawn size (physical pixels) an icon is box-averaged to; larger ones use the page's mips.
+pub const MAX_DOWNSAMPLED_PX: u32 = 64;
+/// Largest drawing side kept for box-averaging.
+const MAX_SOURCE_SIDE: u32 = 512;
+/// Pixel bytes of drawings one atlas keeps for box-averaging; past it, drawings use the mips.
+const MAX_SOURCE_BYTES: usize = 16 << 20;
+/// Box-averaged copies one atlas makes, so an icon whose size animates cannot add images forever.
+const MAX_DOWNSAMPLED: usize = 512;
 
 /// One RGBA8 page of an icon sheet (sRGB, straight alpha, rows top first).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -294,6 +307,82 @@ pub fn pick_variant(variants: &[IconVariant], target_px: f32) -> Option<IconPick
     })
 }
 
+/// Identifies a drawing without its name: its page's image id and its UV rectangle's bits.
+type DrawingKey = (u64, [u32; 4]);
+
+fn drawing_key(v: &IconVariant) -> DrawingKey {
+    (v.image, v.uv.map(f32::to_bits))
+}
+
+/// Scales `src` down to `width` by `height` pixels: each output pixel is the mean of the source area
+/// it covers, with partly covered pixels weighted by their share. The mean is taken in linear light
+/// on alpha-weighted color, so a transparent pixel's color does not tint the edge. Input and output
+/// are sRGB with straight alpha.
+#[must_use]
+pub fn box_average(src: &IconPage, width: u32, height: u32) -> IconPage {
+    let (width, height) = (width.max(1), height.max(1));
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    let decode: Vec<f32> = (0..=255).map(crate::color::srgb_to_linear).collect();
+    let columns = box_spans(src.width, width);
+    // Rows first averaged across, then the averaged rows down.
+    let mut across = vec![[0.0f32; 4]; width as usize * sh];
+    for (y, row) in src
+        .rgba8
+        .as_chunks::<4>()
+        .0
+        .chunks(sw.max(1))
+        .take(sh)
+        .enumerate()
+    {
+        for (x, span) in columns.iter().enumerate() {
+            let sum = &mut across[y * width as usize + x];
+            for (at, weight) in span {
+                let Some(p) = row.get(*at) else { continue };
+                let a = f32::from(p[3]) / 255.0;
+                for c in 0..3 {
+                    sum[c] += decode[p[c] as usize] * a * weight;
+                }
+                sum[3] += a * weight;
+            }
+        }
+    }
+    let mut rgba8 = Vec::with_capacity(width as usize * height as usize * 4);
+    for span in box_spans(src.height, height) {
+        for x in 0..width as usize {
+            let mut sum = [0.0f32; 4];
+            for (at, weight) in &span {
+                let p = across[at * width as usize + x];
+                for (s, v) in sum.iter_mut().zip(p) {
+                    *s += v * weight;
+                }
+            }
+            let a = sum[3].clamp(0.0, 1.0);
+            let straight = if a > 0.0 { 1.0 / a } else { 0.0 };
+            for c in &sum[..3] {
+                rgba8.push(crate::color::linear_to_srgb8((c * straight).clamp(0.0, 1.0)));
+            }
+            rgba8.push((a * 255.0 + 0.5) as u8);
+        }
+    }
+    IconPage { width, height, rgba8 }
+}
+
+/// For each of `to` output pixels, the source pixels under it with weights that sum to 1.
+fn box_spans(from: u32, to: u32) -> Vec<Vec<(usize, f32)>> {
+    let step = f64::from(from) / f64::from(to);
+    (0..to)
+        .map(|i| {
+            let (start, end) = (f64::from(i) * step, f64::from(i + 1) * step);
+            (start.floor() as u32..(end.ceil() as u32).min(from))
+                .map(|s| {
+                    let covered = end.min(f64::from(s) + 1.0) - start.max(f64::from(s));
+                    (s as usize, (covered / step).max(0.0) as f32)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The loaded icons and the pages waiting to reach the renderer.
 #[derive(Resource, Debug, Default)]
 pub struct IconAtlas {
@@ -301,6 +390,11 @@ pub struct IconAtlas {
     pending: Vec<(u64, IconPage)>,
     next_image: u64,
     sheets: u32,
+    /// The pixels of drawings that may be box-averaged: the pages go to the renderer.
+    sources: HashMap<DrawingKey, IconPage>,
+    source_bytes: usize,
+    /// Box-averaged copies by drawing and drawn size.
+    downsampled: HashMap<(DrawingKey, u32), IconVariant>,
     /// Bumped whenever icons are added or removed.
     pub generation: u64,
 }
@@ -314,22 +408,15 @@ impl IconAtlas {
         sheet.validate()?;
         let first = ICON_IMAGE_BASE + self.next_image;
         self.next_image += sheet.pages.len() as u64;
-        let sizes: Vec<[u32; 2]> = sheet.pages.iter().map(|p| [p.width, p.height]).collect();
-        for (i, page) in sheet.pages.into_iter().enumerate() {
-            self.pending.push((first + i as u64, page));
-        }
         let mut added = 0;
         for sprite in &sheet.sprites {
             let Some((base, size)) = parse_icon_name(&sprite.name) else {
                 continue; // validated above
             };
-            let Some([pw, ph]) = usize::try_from(sprite.page)
-                .ok()
-                .and_then(|p| sizes.get(p))
-                .copied()
-            else {
+            let Some(page) = usize::try_from(sprite.page).ok().and_then(|p| sheet.pages.get(p)) else {
                 continue;
             };
+            let (pw, ph) = (page.width, page.height);
             let [x, y, w, h] = sprite.rect;
             let variant = IconVariant {
                 size_px: size.unwrap_or(h),
@@ -343,10 +430,27 @@ impl IconAtlas {
                 aspect: w as f32 / h as f32,
             };
             let list = self.icons.entry(base.to_owned()).or_default();
-            list.retain(|v| v.size_px != variant.size_px);
+            for old in list.extract_if(.., |v| v.size_px == variant.size_px) {
+                let key = drawing_key(&old);
+                if let Some(source) = self.sources.remove(&key) {
+                    self.source_bytes -= source.rgba8.len();
+                }
+                self.downsampled.retain(|(drawing, _), _| *drawing != key);
+            }
             list.push(variant);
             list.sort_by_key(|v| v.size_px);
             added += 1;
+            let bytes = w as usize * h as usize * 4;
+            if w.max(h) <= MAX_SOURCE_SIDE
+                && self.source_bytes + bytes <= MAX_SOURCE_BYTES
+                && let Some(pixels) = crop(page, sprite.rect)
+                && self.sources.insert(drawing_key(&variant), pixels).is_none()
+            {
+                self.source_bytes += bytes;
+            }
+        }
+        for (i, page) in sheet.pages.into_iter().enumerate() {
+            self.pending.push((first + i as u64, page));
         }
         self.sheets += 1;
         self.generation += 1;
@@ -357,7 +461,60 @@ impl IconAtlas {
     pub fn clear(&mut self) {
         self.icons.clear();
         self.pending.clear();
+        self.sources.clear();
+        self.source_bytes = 0;
+        self.downsampled.clear();
         self.generation += 1;
+    }
+
+    /// Box-averaged copies made so far ([`MAX_DOWNSAMPLED_PX`]).
+    pub fn downsampled_count(&self) -> usize {
+        self.downsampled.len()
+    }
+
+    /// The box-averaged copy `pick` is drawn from, when one was made.
+    fn downsampled(&self, pick: &IconPick) -> Option<IconVariant> {
+        let key = (drawing_key(&pick.variant), downsample_side(pick)?);
+        self.downsampled.get(&key).copied()
+    }
+
+    /// Whether [`Self::downsample`] would make a copy for `pick`.
+    fn wants_downsample(&self, pick: &IconPick) -> bool {
+        let Some(side) = downsample_side(pick) else {
+            return false;
+        };
+        let key = drawing_key(&pick.variant);
+        self.downsampled.len() < MAX_DOWNSAMPLED
+            && self
+                .sources
+                .get(&key)
+                .is_some_and(|s| s.width.max(s.height) > side)
+            && !self.downsampled.contains_key(&(key, side))
+    }
+
+    /// Box-averages the drawing of `pick` to the size it is drawn at, as a page of its own waiting
+    /// for [`flush_icon_pages`].
+    fn downsample(&mut self, pick: &IconPick) {
+        let key = drawing_key(&pick.variant);
+        let (Some(side), Some(source)) = (downsample_side(pick), self.sources.get(&key)) else {
+            return;
+        };
+        let _span = tracing::debug_span!("ui_icon_downsample", side).entered();
+        // Fitted inside the icon's square, as the node draws it (`UiImage::preserve_aspect`).
+        let fit = side as f32 / source.width.max(source.height) as f32;
+        let [w, h] = [source.width, source.height].map(|n| (n as f32 * fit).round() as u32);
+        let page = box_average(source, w, h);
+        let image = ICON_IMAGE_BASE + self.next_image;
+        self.next_image += 1;
+        self.pending.push((image, page));
+        self.downsampled.insert(
+            (key, side),
+            IconVariant {
+                image,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                ..pick.variant
+            },
+        );
     }
 
     /// The drawings of `name`, smallest first.
@@ -389,6 +546,27 @@ impl IconAtlas {
             .map(|(id, p)| (*id, p.width, p.height))
             .collect()
     }
+}
+
+/// The side an icon scaled down to a small size is box-averaged to.
+fn downsample_side(pick: &IconPick) -> Option<u32> {
+    let side = pick.draw_px.round().max(1.0) as u32;
+    (!pick.upscaled && side < pick.variant.size_px && side <= MAX_DOWNSAMPLED_PX).then_some(side)
+}
+
+/// The pixels of `rect` on `page`.
+fn crop(page: &IconPage, rect: [u32; 4]) -> Option<IconPage> {
+    let [x, y, w, h] = rect.map(|v| v as usize);
+    let mut rgba8 = Vec::with_capacity(w * h * 4);
+    for row in y..y + h {
+        let start = (row * page.width as usize + x) * 4;
+        rgba8.extend_from_slice(page.rgba8.get(start..start + w * 4)?);
+    }
+    Some(IconPage {
+        width: rect[2],
+        height: rect[3],
+        rgba8,
+    })
 }
 
 /// How big an icon is drawn.
@@ -480,6 +658,8 @@ pub struct IconState {
     pub draw_px: f32,
     /// The drawing was scaled up (softer than a matching drawing would be).
     pub upscaled: bool,
+    /// The drawing was box-averaged down to `draw_px` and is drawn 1:1 (ADR-16019).
+    pub downsampled: bool,
     /// The tint applied.
     pub tint: UiColor,
     /// Size in UI pixels the node is laid out at.
@@ -569,7 +749,7 @@ pub fn resolve_markup_icons(spans: &[TextSpan], atlas: &IconAtlas) -> Vec<Resolv
 /// every frame (icons follow theme fades and scale changes) but writes only values that changed, so
 /// a steady frame marks nothing changed.
 pub fn resolve_icons(
-    atlas: Option<Res<IconAtlas>>,
+    mut atlas: Option<ResMut<IconAtlas>>,
     resolver: Option<Res<ThemeResolver>>,
     mut icons: Query<(
         Entity,
@@ -592,6 +772,13 @@ pub fn resolve_icons(
         let pick = atlas
             .as_deref()
             .and_then(|a| pick_variant(a.variants(&icon.name), ui_px * scale));
+        // Only a new copy marks the atlas changed.
+        if let (Some(atlas), Some(pick)) = (atlas.as_mut(), &pick)
+            && atlas.wants_downsample(pick)
+        {
+            atlas.downsample(pick);
+        }
+        let small = pick.and_then(|p| atlas.as_deref()?.downsampled(&p));
         // The size this system wrote last: a node still at it follows the icon's size.
         let previous_px = state.as_ref().map(|s| s.ui_px);
         let next_state = IconState {
@@ -599,6 +786,7 @@ pub fn resolve_icons(
             variant_px: pick.map_or(0, |p| p.variant.size_px),
             draw_px: pick.map_or(0.0, |p| p.draw_px),
             upscaled: pick.is_some_and(|p| p.upscaled),
+            downsampled: small.is_some(),
             tint,
             ui_px,
         };
@@ -635,9 +823,10 @@ pub fn resolve_icons(
             }
             continue;
         };
+        let drawing = small.unwrap_or(pick.variant);
         let next_image = UiImage {
-            id: pick.variant.image,
-            uv: pick.variant.uv,
+            id: drawing.image,
+            uv: drawing.uv,
             tint,
             preserve_aspect: true,
         };
@@ -683,7 +872,8 @@ impl Plugin for IconPlugin {
                 resolve_icons
                     .before(crate::layout::mark_layout_dirty)
                     .in_set(PostUpdateSet::UiLayout),
-                flush_icon_pages,
+                // After: a copy made this frame uploads before this frame's draw.
+                flush_icon_pages.after(resolve_icons),
             ),
         );
     }
@@ -711,6 +901,47 @@ mod tests {
                 aspect: 1.0,
             })
             .collect()
+    }
+
+    /// 3 px to 2: each output pixel covers one and a half source pixels, whose colors count by
+    /// area, in linear light, and by alpha.
+    #[test]
+    fn a_box_average_weights_partly_covered_pixels_and_alpha() {
+        let src = IconPage {
+            width: 3,
+            height: 1,
+            rgba8: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0],
+        };
+        let out = box_average(&src, 2, 1);
+        let two_thirds = crate::color::linear_to_srgb8(2.0 / 3.0);
+        let third = crate::color::linear_to_srgb8(1.0 / 3.0);
+        assert_eq!(out.rgba8[..4], [two_thirds, third, 0, 255]);
+        // The transparent blue pixel only thins the second one.
+        assert_eq!(out.rgba8[4..], [0, 255, 0, 85]);
+    }
+
+    /// A later sheet's drawing replaces the copy made from the earlier one.
+    #[test]
+    fn replacing_a_drawing_drops_its_copies() {
+        let mut atlas = IconAtlas::default();
+        let sheet = |v: u8| {
+            let mut p = page(64, 64);
+            p.rgba8.fill(v);
+            IconSheet::from_grid(p, [64, 64], &["gear"]).expect("sheet")
+        };
+        atlas.add_sheet(sheet(255)).expect("add");
+        let pick = pick_variant(atlas.variants("gear"), 16.0).expect("pick");
+        assert!(atlas.wants_downsample(&pick));
+        atlas.downsample(&pick);
+        assert!(!atlas.wants_downsample(&pick) && atlas.downsampled(&pick).is_some());
+        atlas.add_sheet(sheet(128)).expect("add");
+        assert_eq!((atlas.downsampled_count(), atlas.sources.len()), (0, 1));
+        assert_eq!(atlas.source_bytes, 64 * 64 * 4);
+        // At its own size, larger than the cap, or scaled up, the page is drawn.
+        for target in [64.0, 63.0, 200.0] {
+            let pick = pick_variant(atlas.variants("gear"), target).expect("pick");
+            assert!(!atlas.wants_downsample(&pick), "{target}");
+        }
     }
 
     #[test]

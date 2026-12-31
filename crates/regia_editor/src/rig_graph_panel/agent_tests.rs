@@ -1440,3 +1440,525 @@ fn riggraph_gesture_refuses_invalid_view_normal() {
     ok(&mut world, "riggraph.gesture", json!({ "op": "cancel" }));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The panel's view state, without the typed File field (two worlds open files in two temp
+/// directories).
+fn panel_view(world: &mut World) -> Value {
+    let mut state = ok(world, "riggraph.panel", json!({}));
+    if let Some(map) = state.as_object_mut() {
+        map.remove("path");
+    }
+    state
+}
+
+/// `riggraph.state` without the document path.
+fn doc_state(world: &mut World) -> Value {
+    let mut state = ok(world, "riggraph.state", json!({ "joints": true }));
+    if let Some(map) = state.as_object_mut() {
+        map.remove("path");
+    }
+    state
+}
+
+fn control_index(world: &World, name: &str) -> usize {
+    world
+        .resource::<super::RigGraphEditor>()
+        .doc
+        .as_ref()
+        .and_then(|d| d.controls.iter().position(|c| c.name == name))
+        .unwrap_or_else(|| panic!("no control {name}"))
+}
+
+/// Each `riggraph.panel` action presses its control: the answer is the panel's view state after it.
+#[test]
+fn riggraph_panel_presses_each_control() {
+    let dir = regia_test_utils::unique_temp_dir("riggraph-panel-actions");
+    let mut world = agent_world(&dir);
+    let file = write_rig(&dir, "arms.riggraph.ron", ARM_RIG);
+
+    let closed = ok(&mut world, "riggraph.panel", json!({}));
+    assert_eq!(closed["open"], false, "{closed}");
+
+    let opened = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "open", "path": path_text(&file) }),
+    );
+    assert_eq!(opened["open"], true, "{opened}");
+    assert_eq!(opened["path"], json!(path_text(&file)));
+    assert_eq!(opened["dirty"], false);
+    assert_eq!(opened["axis"], "front");
+    assert_eq!(opened["view"], "controls");
+
+    let s = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "select", "control": "hand_l_ik" }),
+    );
+    assert_eq!(s["selected"], "hand_l_ik");
+
+    let hidden = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "show", "control": "chest_fk", "on": false }),
+    );
+    assert_eq!(hidden["hidden"], json!(["chest_fk"]));
+    let shown = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "show", "control": "chest_fk", "on": true }),
+    );
+    assert_eq!(shown["hidden"], json!([]));
+
+    let bind = shown["pose_hash"].clone();
+    let moved = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "nudge", "control": "hand_l_ik", "direction": "+x" }),
+    );
+    assert_ne!(moved["pose_hash"], bind, "a nudge moves the effector");
+    let turned = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "nudge", "control": "chest_fk", "direction": "-Z" }),
+    );
+    assert_ne!(
+        turned["pose_hash"], moved["pose_hash"],
+        "a nudge turns the FK control"
+    );
+
+    let state = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "mode", "control": "hand_l_ik", "mode": "fk" }),
+    );
+    assert_eq!(state["dirty"], true, "a mode switch edits the document");
+    assert_eq!(
+        control(&ok(&mut world, "riggraph.state", json!({})), "hand_l_ik")["mode"],
+        "Fk"
+    );
+
+    let mirrored = ok(&mut world, "riggraph.panel", json!({ "action": "mirror" }));
+    assert_ne!(mirrored["pose_hash"], state["pose_hash"], "the pose mirrors");
+    let follow = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "mirror_follow", "on": false }),
+    );
+    assert_eq!(follow["mirror_follow"], false);
+
+    let side = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "axis", "axis": "side" }),
+    );
+    assert_eq!(side["axis"], "side");
+    let both = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "view", "view": "both" }),
+    );
+    assert_eq!(both["view"], "both");
+
+    ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "time", "step": "+" }),
+    );
+    let up = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "time", "step": "+" }),
+    );
+    assert!(
+        (up["clip_time"].as_f64().unwrap_or(0.0) - 0.2).abs() < 1e-5,
+        "{up}"
+    );
+    let down = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "time", "step": "-" }),
+    );
+    assert!(
+        (down["clip_time"].as_f64().unwrap_or(0.0) - 0.1).abs() < 1e-5,
+        "{down}"
+    );
+    for _ in 0..3 {
+        ok(
+            &mut world,
+            "riggraph.panel",
+            json!({ "action": "time", "step": "-" }),
+        );
+    }
+    let floor = ok(&mut world, "riggraph.panel", json!({}));
+    assert_eq!(floor["clip_time"], json!(0.0), "Time - stops at zero");
+    ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "time", "step": "+" }),
+    );
+
+    let seeded = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "seed", "clip": "Walk" }),
+    );
+    assert_ne!(
+        seeded["pose_hash"], mirrored["pose_hash"],
+        "the clip seeds the pose"
+    );
+
+    let saved = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "preset_save", "name": "stride" }),
+    );
+    assert_eq!(saved["presets"], json!(["stride"]));
+    assert_eq!(saved["preset_name"], "stride");
+
+    let reset = ok(&mut world, "riggraph.panel", json!({ "action": "reset" }));
+    assert_eq!(reset["pose_hash"], bind, "Reset pose returns to the bind pose");
+    let applied = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "preset_apply", "name": "stride" }),
+    );
+    assert_eq!(applied["pose_hash"], seeded["pose_hash"]);
+    let deleted = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "preset_delete", "name": "stride" }),
+    );
+    assert_eq!(deleted["presets"], json!([]));
+
+    let saved = ok(&mut world, "riggraph.panel", json!({ "action": "save" }));
+    assert_eq!(saved["dirty"], false, "{saved}");
+    let text = std::fs::read_to_string(&file).expect("read the saved rig");
+    assert!(text.contains("mode: Fk"), "the saved mode switch: {text}");
+
+    let copy = dir.join("copy.riggraph.ron");
+    ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "save", "path": path_text(&copy) }),
+    );
+    assert!(copy.exists(), "Save writes to the File field's path");
+
+    let fresh = dir.join("fresh.riggraph.ron");
+    let new = ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "new", "path": path_text(&fresh) }),
+    );
+    assert_eq!(new["open"], true, "{new}");
+    assert_eq!(new["presets"], json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every refusal of `riggraph.panel` is one of the documented codes.
+#[test]
+fn riggraph_panel_refusals() {
+    let dir = regia_test_utils::unique_temp_dir("riggraph-panel-refusals");
+    let mut world = agent_world(&dir);
+    let file = write_rig(&dir, "arms.riggraph.ron", ARM_RIG);
+    let mut seen = BTreeSet::new();
+    let mut expect = |world: &mut World, code: &str, params: Value| {
+        assert_eq!(reason(world, "riggraph.panel", params.clone()), code, "{params}");
+        assert!(
+            RIGGRAPH_ERROR_CODES.contains(&code),
+            "{code} is a documented code"
+        );
+        seen.insert(code.to_string());
+    };
+
+    expect(&mut world, "rig_not_open", json!({ "action": "reset" }));
+    expect(&mut world, "rig_not_open", json!({ "action": "save" }));
+    expect(&mut world, "bad_path", json!({ "action": "open" }));
+    expect(
+        &mut world,
+        "bad_path",
+        json!({ "action": "open", "path": "rigs/arms.ron" }),
+    );
+    expect(
+        &mut world,
+        "path_outside_project",
+        json!({ "action": "open", "path": "../outside.riggraph.ron" }),
+    );
+    expect(
+        &mut world,
+        "open_failed",
+        json!({ "action": "open", "path": path_text(&dir.join("missing.riggraph.ron")) }),
+    );
+    expect(&mut world, "bad_setting", json!({ "action": 3 }));
+
+    ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "open", "path": path_text(&file) }),
+    );
+    expect(&mut world, "bad_setting", json!({ "action": "explode" }));
+    expect(&mut world, "bad_setting", json!({ "action": "select" }));
+    expect(
+        &mut world,
+        "unknown_control",
+        json!({ "action": "select", "control": "tail_fk" }),
+    );
+    expect(
+        &mut world,
+        "bad_setting",
+        json!({ "action": "show", "control": "chest_fk" }),
+    );
+    expect(
+        &mut world,
+        "bad_setting",
+        json!({ "action": "mode", "control": "chest_fk", "mode": "spline" }),
+    );
+    expect(
+        &mut world,
+        "bad_setting",
+        json!({ "action": "nudge", "control": "chest_fk", "direction": "+w" }),
+    );
+    expect(
+        &mut world,
+        "bad_setting",
+        json!({ "action": "axis", "axis": "top" }),
+    );
+    expect(
+        &mut world,
+        "bad_setting",
+        json!({ "action": "view", "view": "wire" }),
+    );
+    expect(
+        &mut world,
+        "bad_setting",
+        json!({ "action": "time", "step": "*" }),
+    );
+    expect(
+        &mut world,
+        "unknown_clip",
+        json!({ "action": "seed", "clip": "no_such_clip" }),
+    );
+    expect(
+        &mut world,
+        "unknown_preset",
+        json!({ "action": "preset_apply", "name": "missing" }),
+    );
+    expect(
+        &mut world,
+        "unknown_preset",
+        json!({ "action": "preset_delete", "name": "missing" }),
+    );
+    ok(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "preset_save", "name": "rest" }),
+    );
+    expect(
+        &mut world,
+        "duplicate_pose",
+        json!({ "action": "preset_save", "name": "rest" }),
+    );
+    ok(&mut world, "riggraph.mirror", json!({ "clear": true }));
+    expect(
+        &mut world,
+        "bad_mirror",
+        json!({ "action": "mirror_follow", "on": true }),
+    );
+    expect(&mut world, "bad_mirror", json!({ "action": "mirror" }));
+    expect(
+        &mut world,
+        "bad_path",
+        json!({ "action": "save", "path": "arms.txt" }),
+    );
+
+    // A refused press changes nothing: the panel's view is what it was.
+    let before = ok(&mut world, "riggraph.panel", json!({}));
+    let _ = call(
+        &mut world,
+        "riggraph.panel",
+        json!({ "action": "seed", "clip": "no_such_clip" }),
+    );
+    assert_eq!(ok(&mut world, "riggraph.panel", json!({})), before);
+
+    let want: BTreeSet<String> = [
+        "rig_not_open",
+        "bad_path",
+        "path_outside_project",
+        "open_failed",
+        "bad_setting",
+        "unknown_control",
+        "unknown_clip",
+        "unknown_preset",
+        "duplicate_pose",
+        "bad_mirror",
+    ]
+    .iter()
+    .map(|c| (*c).to_string())
+    .collect();
+    assert_eq!(seen, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The panel's own controls (requests applied by the code the panel calls after drawing) and
+/// `riggraph.panel` leave the same document, pose, undo depth and panel view after every press.
+#[test]
+fn riggraph_panel_and_the_panel_controls_leave_identical_state() {
+    use super::panel::{self, NUDGES, Request, ViewAxis, ViewMode};
+    use regia_animation::rig_graph::ControlMode;
+
+    let dir_ui = regia_test_utils::unique_temp_dir("riggraph-panel-ui");
+    let dir_agent = regia_test_utils::unique_temp_dir("riggraph-panel-agent");
+    let mut ui = agent_world(&dir_ui);
+    let mut agent = agent_world(&dir_agent);
+    let file_ui = write_rig(&dir_ui, "arms.riggraph.ron", ARM_RIG);
+    let file_agent = write_rig(&dir_agent, "arms.riggraph.ron", ARM_RIG);
+
+    // The person types the path into the File field and presses Open.
+    ui.get_resource_or_insert_with(super::RigGraphEditor::default)
+        .ui
+        .path = path_text(&file_ui);
+    panel::apply(&mut ui, Request::Open);
+    ok(
+        &mut agent,
+        "riggraph.panel",
+        json!({ "action": "open", "path": path_text(&file_agent) }),
+    );
+
+    let nudge = |world: &World, name: &str, label: &str| {
+        let control = control_index(world, name);
+        let dir = NUDGES
+            .iter()
+            .find(|(l, _)| *l == label)
+            .map(|(_, d)| *d)
+            .unwrap_or_else(|| panic!("no nudge {label}"));
+        Request::Nudge(
+            control,
+            panel::nudge_step(world.resource::<super::RigGraphEditor>(), control, dir),
+        )
+    };
+    let time = |world: &World, forward: bool| {
+        Request::ClipTime(panel::stepped_clip_time(
+            world.resource::<super::RigGraphEditor>().ui.clip_time,
+            forward,
+        ))
+    };
+
+    type Press = Box<dyn Fn(&mut World) -> Request>;
+    let steps: Vec<(Press, Value)> = vec![
+        (
+            Box::new(|w: &mut World| Request::Select(control_index(w, "hand_l_ik"))),
+            json!({ "action": "select", "control": "hand_l_ik" }),
+        ),
+        (
+            Box::new(move |w: &mut World| nudge(w, "hand_l_ik", "+X")),
+            json!({ "action": "nudge", "control": "hand_l_ik", "direction": "+x" }),
+        ),
+        (
+            Box::new(move |w: &mut World| nudge(w, "chest_fk", "+Y")),
+            json!({ "action": "nudge", "control": "chest_fk", "direction": "+y" }),
+        ),
+        (
+            Box::new(|w: &mut World| Request::Mode(control_index(w, "hand_l_ik"), ControlMode::Fk)),
+            json!({ "action": "mode", "control": "hand_l_ik", "mode": "fk" }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::Mirror),
+            json!({ "action": "mirror" }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::MirrorFollow(false)),
+            json!({ "action": "mirror_follow", "on": false }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::Axis(ViewAxis::Side)),
+            json!({ "action": "axis", "axis": "side" }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::Mode2(ViewMode::Both)),
+            json!({ "action": "view", "view": "both" }),
+        ),
+        (
+            Box::new(|w: &mut World| Request::Hide(control_index(w, "chest_fk"), true)),
+            json!({ "action": "show", "control": "chest_fk", "on": false }),
+        ),
+        (
+            Box::new(move |w: &mut World| time(w, true)),
+            json!({ "action": "time", "step": "+" }),
+        ),
+        (
+            Box::new(move |w: &mut World| time(w, true)),
+            json!({ "action": "time", "step": "+" }),
+        ),
+        (
+            Box::new(move |w: &mut World| time(w, false)),
+            json!({ "action": "time", "step": "-" }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::SeedClip("Walk".into())),
+            json!({ "action": "seed", "clip": "Walk" }),
+        ),
+        (
+            Box::new(|w: &mut World| {
+                w.get_resource_or_insert_with(super::RigGraphEditor::default)
+                    .ui
+                    .preset_name = "stride".into();
+                Request::SavePreset
+            }),
+            json!({ "action": "preset_save", "name": "stride" }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::Reset),
+            json!({ "action": "reset" }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::ApplyPreset("stride".into())),
+            json!({ "action": "preset_apply", "name": "stride" }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::DeletePreset("stride".into())),
+            json!({ "action": "preset_delete", "name": "stride" }),
+        ),
+        // A refused press: the panel shows a toast, the method answers the refusal; neither
+        // changes the document.
+        (
+            Box::new(|_: &mut World| Request::ApplyPreset("missing".into())),
+            json!({ "action": "preset_apply", "name": "missing" }),
+        ),
+        (
+            Box::new(|_: &mut World| Request::Save),
+            json!({ "action": "save" }),
+        ),
+    ];
+
+    for (i, (press, params)) in steps.iter().enumerate() {
+        let request = press(&mut ui);
+        panel::apply(&mut ui, request);
+        let _ = call(&mut agent, "riggraph.panel", params.clone());
+        assert_eq!(
+            panel_view(&mut ui),
+            panel_view(&mut agent),
+            "panel view after step {i} {params}"
+        );
+        assert_eq!(
+            doc_state(&mut ui),
+            doc_state(&mut agent),
+            "document after step {i} {params}"
+        );
+        assert_eq!(
+            ui.resource::<UndoStack>().undo_depth(),
+            agent.resource::<UndoStack>().undo_depth(),
+            "undo depth after step {i} {params}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&file_ui).expect("read the panel's save"),
+        std::fs::read(&file_agent).expect("read the method's save"),
+        "both saves write the same bytes"
+    );
+    // Undo reverts both the same way.
+    ok(&mut ui, "editor.undo", json!({}));
+    ok(&mut agent, "editor.undo", json!({}));
+    assert_eq!(doc_state(&mut ui), doc_state(&mut agent));
+    let _ = std::fs::remove_dir_all(&dir_ui);
+    let _ = std::fs::remove_dir_all(&dir_agent);
+}

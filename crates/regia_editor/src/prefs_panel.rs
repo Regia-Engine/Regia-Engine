@@ -135,7 +135,7 @@ pub fn preferences_panel(ui: &mut egui::Ui, world: &mut World) {
         }
         ui.separator();
         let search = ui.add(
-            egui::TextEdit::singleline(&mut state.query)
+            crate::controls::floor_singleline(ui, &mut state.query)
                 .hint_text(tr!(
                     "ed-prefs-panel-search-preferences-shortcuts-and-project",
                     "Search preferences, shortcuts and project settings"
@@ -181,7 +181,10 @@ fn other_matches(ui: &mut egui::Ui, state: &mut PrefsPanelState) {
             ));
             if prefs > 0
                 && ui
-                    .small_button(tr!("ed-prefs-panel-show-preferences", "Show preferences"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-prefs-panel-show-preferences", "Show preferences"),
+                    ))
                     .clicked()
             {
                 state.project_tab = false;
@@ -195,9 +198,9 @@ fn other_matches(ui: &mut egui::Ui, state: &mut PrefsPanelState) {
             ));
             if project > 0
                 && ui
-                    .small_button(tr!(
-                        "ed-prefs-panel-show-project-settings",
-                        "Show project settings"
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-prefs-panel-show-project-settings", "Show project settings"),
                     ))
                     .clicked()
             {
@@ -232,6 +235,7 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
         crate::a11y_audit::bare_checkbox(ui, &mut state.show_advanced, &label);
         ui.label(label);
     });
+    let os = crate::os_accessibility::current(world);
     let rows = EditorPreferences::listed(&state.query, state.show_advanced);
     if rows.is_empty() {
         ui.weak(tr!(
@@ -252,7 +256,10 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                         .any(|d| d.category == category && !prefs.is_default(d.key));
                     if changed
                         && ui
-                            .small_button(tr!("ed-prefs-panel-reset-category", "Reset category"))
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-prefs-panel-reset-category", "Reset category"),
+                            ))
                             .clicked()
                     {
                         match prefs.reset_category(category) {
@@ -263,7 +270,8 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                 });
             }
             ui.horizontal(|ui| {
-                let value = prefs.get(def.key).unwrap_or_else(|| def.default.value());
+                let value = crate::os_accessibility::effective(&prefs, &os, def.key)
+                    .unwrap_or_else(|| def.default.value());
                 let mut next = None;
                 let tip = crate::tooltips::RichTooltip::for_pref(def);
                 // A changed value: a dot and a bold label (ADR-7767).
@@ -329,7 +337,7 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                         next = language_picker(ui, "pref", &t, tests, &def.label_text()).map(PrefValue::Text);
                     }
                     (PrefKind::Text { .. }, PrefValue::Text(mut t)) => {
-                        let r = ui.text_edit_singleline(&mut t);
+                        let r = ui.add(crate::controls::floor_text_line(ui, &mut t));
                         if crate::a11y_audit::name(r, egui::WidgetType::TextEdit, &def.label_text()).changed()
                         {
                             next = Some(PrefValue::Text(t));
@@ -362,9 +370,19 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                     state.status = err.to_string();
                 }
                 if !prefs.is_default(def.key)
-                    && ui.small_button(tr!("ed-prefs-panel-reset", "Reset")).clicked()
+                    && ui
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-prefs-panel-reset", "Reset"),
+                        ))
+                        .clicked()
                 {
                     let _ = prefs.reset(def.key);
+                }
+                if crate::os_accessibility::source(&prefs, &os, def.key)
+                    == crate::os_accessibility::PrefSource::Os
+                {
+                    ui.weak(tr!("ed-prefs-panel-follows-system", "follows the system"));
                 }
             });
         }
@@ -402,7 +420,7 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                 .pick_file()
         {
             let mode = import_mode(state.import_replace);
-            match std::fs::read_to_string(&path)
+            match regia_core::regular_file::read_to_string(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|text| prefs.import(&text, mode, true).map_err(|e| e.to_string()))
             {
@@ -586,7 +604,13 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
                 "Showing { $n }",
                 n = crate::os_input::host_shortcut(&chord.label())
             ));
-            if ui.small_button(tr!("ed-prefs-panel-clear", "Clear")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-prefs-panel-clear", "Clear"),
+                ))
+                .clicked()
+            {
                 state.chord_filter = None;
             }
         }
@@ -631,7 +655,7 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
     let query = state.query.trim().to_lowercase();
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("prefs_keymap")
-            .num_columns(5)
+            .num_columns(6)
             .striped(true)
             .show(ui, |ui| {
                 for def in COMMANDS.iter() {
@@ -645,7 +669,7 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
                         "press a key (Esc clears)".to_owned()
                     } else {
                         // Mac glyphs on macOS (ADR-10152).
-                        crate::os_input::host_shortcut(&keymap.shortcut_of(def))
+                        crate::letter_keys::command_shortcut(&keymap, def)
                     };
                     let user = keymap.bindings.get(def.id).copied();
                     if user.is_some() {
@@ -687,12 +711,15 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
                             ui.weak(builtin_scope(def.id).label());
                         }
                     }
-                    if ui.small_button(tr!("ed-prefs-panel-set", "Set…")).clicked() {
+                    if ui.add(crate::controls::floor_button(ui, tr!("ed-prefs-panel-set", "Set…"))).clicked() {
                         keymap.recording = Some(def.id);
+                        keymap.recording_mouse = None;
                     }
-                    if keymap.bindings.contains_key(def.id) {
-                        if ui.small_button(tr!("ed-prefs-panel-default", "Default")).clicked() {
+                    mouse_cell(ui, &mut keymap, def);
+                    if keymap.bindings.contains_key(def.id) || keymap.mouse.contains_key(def.id) {
+                        if ui.add(crate::controls::floor_button(ui, tr!("ed-prefs-panel-default", "Default"))).clicked() {
                             keymap.unbind(def.id);
+                            keymap.unbind_mouse(def.id);
                         }
                     } else {
                         ui.label("");
@@ -717,7 +744,7 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
                 .pick_file()
         {
             let mode = import_mode(state.import_replace);
-            match std::fs::read_to_string(&path)
+            match regia_core::regular_file::read_to_string(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|text| import_keymap(&keymap, &text, mode).map_err(|e| e.to_string()))
             {
@@ -749,9 +776,7 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
             .button(tr!("ed-prefs-panel-reset-all-shortcuts", "Reset all shortcuts"))
             .clicked()
         {
-            keymap.bindings.clear();
-            keymap.scopes.clear();
-            keymap.recording = None;
+            keymap.clear();
             state.status = "every command is back to its built-in shortcut".to_owned();
         }
         import_replace_toggle(ui, state);
@@ -761,6 +786,30 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
     }
     // Extension commands: chords, rebinding and conflicts (ADR-7791).
     crate::extension::actions::keymap_section(ui, world);
+}
+
+/// The button that records a command's mouse shortcut. A held command takes none.
+fn mouse_cell(ui: &mut egui::Ui, keymap: &mut CommandKeymap, def: &crate::command_palette::CommandDef) {
+    if crate::command_palette::HOLD_COMMANDS.contains(&def.id) {
+        ui.label("");
+        return;
+    }
+    let text = if keymap.recording_mouse == Some(def.id) {
+        tr!(
+            "ed-prefs-panel-press-a-mouse-button",
+            "press a mouse button (Esc clears)"
+        )
+    } else {
+        tr!("ed-prefs-panel-set-mouse", "Set mouse…")
+    };
+    let button = ui.add(crate::controls::floor_button(ui, text)).on_hover_text(tr!(
+        "ed-prefs-panel-set-mouse-tip",
+        "Runs the command with the middle, back or forward mouse button, with Ctrl, Alt or Shift if you hold them"
+    ));
+    if button.clicked() {
+        keymap.recording_mouse = Some(def.id);
+        keymap.recording = None;
+    }
 }
 
 /// The preset picker and Save preset.
@@ -793,7 +842,7 @@ fn presets_row(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
             &tr!("ed-prefs-panel-keymap-preset", "Keymap preset"),
         );
         let name = ui.add(
-            egui::TextEdit::singleline(&mut state.preset_name)
+            crate::controls::floor_singleline(ui, &mut state.preset_name)
                 .hint_text(tr!("ed-prefs-panel-preset-name", "Preset name"))
                 .desired_width(140.0),
         );
@@ -953,10 +1002,9 @@ fn project_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
                         let any_changed = changed_categories.contains(parent);
                         if any_changed
                             && ui
-                                .small_button(tr!(
-                                    "ed-prefs-panel-reset-2",
-                                    "Reset { $parent }",
-                                    parent = parent
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-prefs-panel-reset-2", "Reset { $parent }", parent = parent),
                                 ))
                                 .clicked()
                         {
@@ -975,7 +1023,12 @@ fn project_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
                     });
                     ui.monospace(&row.value);
                     if row.changed == Some(true)
-                        && ui.small_button(tr!("ed-prefs-panel-revert", "Revert")).clicked()
+                        && ui
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-prefs-panel-revert", "Revert"),
+                            ))
+                            .clicked()
                     {
                         if crate::project_settings_ext::IDENTITY_KEYS.contains(&row.key.as_str()) {
                             state.identity_confirm = Some(row.key.clone());
@@ -1411,6 +1464,23 @@ pub struct ThemePageState {
 /// Accessible name of the accent color button on the Theme page (and its hex field with ` hex`).
 pub const ACCENT_NAME: &str = "Accent color";
 
+/// Makes `picked` the accent of `tokens`: the ink on it is refitted to 4.5:1, and the link, active and
+/// selected colors that repeated the old accent repeat the new one. A role the theme colors on its own
+/// stays.
+fn set_signal(tokens: &mut crate::theme::ThemeTokens, picked: egui::Color32) {
+    let old = std::mem::replace(&mut tokens.signal, picked);
+    for role in [
+        &mut tokens.widgets.link,
+        &mut tokens.accents.active,
+        &mut tokens.accents.select,
+    ] {
+        if *role == old {
+            *role = picked;
+        }
+    }
+    tokens.on_signal = crate::ui_roles::fit_contrast(tokens.on_signal, &[picked], crate::a11y_audit::TEXT_AA);
+}
+
 /// A color row: the label, a color button and a hex field, both named for screen readers. The hex
 /// field keeps what is typed until it parses (`#rrggbb` or `#rrggbbaa`), so it is the keyboard path
 /// to every color. Returns the new color when either changed it.
@@ -1433,7 +1503,7 @@ fn color_row(ui: &mut egui::Ui, id: &str, name: &str, color: egui::Color32) -> O
         let mut text: String = ui
             .data_mut(|d| d.get_temp(hex_id))
             .unwrap_or_else(|| current.clone());
-        let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(90.0));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(90.0));
         let field = crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -1594,7 +1664,8 @@ fn theme_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState) 
         );
     }
     let custom = prefs.text(CUSTOM_THEME_PREF);
-    let choice = prefs.text("appearance.theme"); // l10n: verbatim
+    let choice =
+        crate::os_accessibility::theme_choice(&prefs, &crate::os_accessibility::current(world)).to_owned();
     ui.horizontal(|ui| {
         ui.label(tr!("ed-prefs-panel-theme", "Theme"));
         let shown = if custom.is_empty() {
@@ -1636,7 +1707,7 @@ fn theme_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState) 
         );
     });
     if let Some(color) = color_row(ui, "signal", ACCENT_NAME, tokens.signal) {
-        tokens.signal = color;
+        set_signal(&mut tokens, color);
     }
     let failing = crate::a11y_audit::editor_contrast(&tokens)
         .iter()
@@ -1732,7 +1803,7 @@ fn theme_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState) 
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(tr!("ed-prefs-panel-name", "Name"));
-        let field = ui.add(egui::TextEdit::singleline(&mut page.save_name).desired_width(160.0));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut page.save_name).desired_width(160.0));
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -1896,6 +1967,28 @@ mod theme_tab_tests {
             egui::Color32::from_rgb(0, 255, 0),
             "typing the hex changed the accent"
         );
+    }
+
+    /// A picked accent keeps its label readable and takes along the roles that repeated the old one,
+    /// but not a role the theme colors on its own.
+    #[test]
+    fn a_picked_accent_keeps_its_ink_readable_and_its_followers_in_step() {
+        for picked in [
+            egui::Color32::from_rgb(0, 255, 0),
+            egui::Color32::from_rgb(20, 20, 90),
+            egui::Color32::from_rgb(128, 128, 128),
+        ] {
+            let mut tokens = crate::theme::ThemeTokens::regia_default();
+            let own = egui::Color32::from_rgb(9, 8, 7);
+            tokens.accents.active = own;
+            set_signal(&mut tokens, picked);
+            assert_eq!(tokens.signal, picked);
+            assert_eq!(tokens.widgets.link, picked);
+            assert_eq!(tokens.accents.select, picked);
+            assert_eq!(tokens.accents.active, own);
+            let ratio = crate::a11y_audit::contrast_ratio(tokens.on_signal, picked);
+            assert!(ratio >= crate::a11y_audit::TEXT_AA, "{picked:?}: {ratio}");
+        }
     }
 
     /// The named-widget rule (a11y_audit): every interactive node of the Theme tab has a name.

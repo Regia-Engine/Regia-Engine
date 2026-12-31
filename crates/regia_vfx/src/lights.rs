@@ -54,6 +54,20 @@ impl VfxFrameLights {
         self.lights = candidates;
     }
 
+    /// Adds one candidate in place, keeping the strongest `budget` lights in [`Self::gather`]'s
+    /// order (equal lights stay in the order offered). Offering every candidate to an empty list
+    /// gives the list `gather` gives, without a candidate buffer.
+    pub fn offer(&mut self, light: ParticleLight, budget: u32) {
+        let budget = budget as usize;
+        let energy = light_energy(&light);
+        if self.lights.len() >= budget && self.lights.last().is_none_or(|last| light_energy(last) >= energy) {
+            return;
+        }
+        let at = self.lights.partition_point(|l| light_energy(l) >= energy);
+        self.lights.truncate(budget.saturating_sub(1));
+        self.lights.insert(at.min(self.lights.len()), light);
+    }
+
     /// Number of lights dropped by the budget this frame (stat).
     pub fn overflow(&self, total: usize) -> usize {
         total.saturating_sub(self.lights.len())
@@ -94,6 +108,28 @@ mod tests {
         assert_eq!(frame.lights.len(), 2);
         assert_eq!(frame.lights[0].position, Vec3::ONE, "bright big light first");
         assert_eq!(frame.overflow(3), 1);
+    }
+
+    /// Offering lights one by one keeps the same lights in the same order as sorting them all,
+    /// ties included, at budgets below, at and above the candidate count.
+    #[test]
+    fn offering_matches_gathering() {
+        let lights: Vec<ParticleLight> = (0..40u32)
+            .map(|i| ParticleLight {
+                position: Vec3::new(i as f32, 0.0, 0.0),
+                color: [((i * 7) % 11) as f32; 3],
+                radius: 1.0 + (i % 3) as f32,
+            })
+            .collect();
+        for budget in [0, 1, 7, 39, 40, 64] {
+            let mut sorted = VfxFrameLights::default();
+            sorted.gather(lights.clone(), budget);
+            let mut offered = VfxFrameLights::default();
+            for light in &lights {
+                offered.offer(*light, budget);
+            }
+            assert_eq!(offered.lights, sorted.lights, "budget {budget}");
+        }
     }
 
     #[test]

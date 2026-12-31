@@ -48,7 +48,7 @@ fn flat_grid(y: f32) -> HeightGrid {
         origin: [-16.0, -16.0],
         spacing: 4.0,
         mirror_x: false,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     HeightGrid::new(frame, HeightInterp::Bilinear, cols, rows, vec![y; cols * rows]).expect("flat grid")

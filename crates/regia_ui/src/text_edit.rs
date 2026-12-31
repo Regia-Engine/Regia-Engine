@@ -61,15 +61,15 @@ fn segments(s: &str) -> Vec<(usize, usize)> {
     for &b in &sa_breaks {
         keep.insert(b);
     }
-    // UAX #29 boundaries: keep a boundary unless both neighbors are SA characters and the
-    // dictionary found no break there (an intra-run syllable artifact).
+    // UAX #29 boundaries: keep a boundary unless both neighbors are SA characters (an intra-run
+    // syllable artifact; the breaks the dictionary found there are kept above).
     for (b, w) in s.split_word_bound_indices() {
         let end = b + w.len();
         for point in [b, end] {
             let prev = s.get(..point).and_then(|t| t.chars().next_back());
             let next = s.get(point..).and_then(|t| t.chars().next());
             let inside_run = prev.is_some_and(is_sa_char) && next.is_some_and(is_sa_char);
-            if !(inside_run && !sa_breaks.contains(&point)) {
+            if !inside_run {
                 keep.insert(point);
             }
         }
@@ -512,5 +512,19 @@ mod tests {
             h.record(EditKind::Other, snap(&i.to_string()), false);
         }
         assert_eq!(h.undo_len(), EditHistory::LIMIT);
+    }
+
+    #[test]
+    fn long_thai_text_segments_in_linear_time() {
+        let word = "ภาษาไทย";
+        let text = word.repeat(40_000);
+        // The dictionary's own breaks are cached here, so only the merge with UAX #29 is timed.
+        with_sa_breaks(&text, |sa| assert!(sa.len() > 40_000));
+        let start = std::time::Instant::now();
+        let bounds = segments(&text);
+        let took = start.elapsed();
+        assert!(bounds.len() > 40_000);
+        assert_eq!(bounds.last().map(|b| b.1), Some(text.len()));
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
     }
 }

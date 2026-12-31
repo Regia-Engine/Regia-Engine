@@ -45,7 +45,7 @@ Ctrl+Y use the editor's undo stack. **New** and **Open** warn the first time whe
 | Action | Control / key | Agent method |
 |---|---|---|
 | Start a tree, open a file | **New**, path box and **Open** | `editor.bt_open` |
-| Add, connect, reorder, change or remove nodes | **Add:** and **Leaf:** rows, the inspector | `editor.bt_edit` |
+| Add, connect, reorder, change or remove nodes | **Add:** and **Leaf:** rows, the inspector, a drag on the canvas | `editor.bt_edit` |
 | Read the tree and its problems | The outline and problem list | `editor.bt_state` |
 | Save | **Save**, **Save as** | `editor.bt_save` |
 | Undo, redo | **Undo**, **Redo**, Ctrl+Z, Ctrl+Y | `editor.undo`, `editor.redo` |
@@ -62,8 +62,10 @@ focused button or selects the focused outline row ([Editor guide](index.md)).
   `timeout`, `service`, `state_tree` and `leaf`; leaf tasks are the ones the game registers (with none registered,
   the editor skips the task check).
 - Nodes without a parent are listed under **Unconnected nodes** until you connect them.
-- The outline is a list, not a canvas: there is no drag to move a node; reorder and connect with the inspector
-  controls.
+- Drag a node on the canvas onto a sibling to reorder it under the same parent, or onto any other node to
+  connect it there. A drag that would cycle the tree is refused and the tree stays as it was. The outline list
+  itself stays a list; the inspector **Move up**, **Move down**, **Disconnect** and **connect under** controls
+  edit the same tree.
 
 ## See also
 

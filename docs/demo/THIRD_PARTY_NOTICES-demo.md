@@ -16,7 +16,7 @@ next to the font files in the engine's source (see the fonts README for the full
 third-party file compiled into the demo is listed with its copyright lines under "Bundled fonts and
 assets" below, followed by the licence text.
 
-428 crates under 31 licence expressions.
+427 crates under 31 licence expressions.
 
 | Crate | Version | Licence | Source |
 |---|---|---|---|
@@ -66,6 +66,7 @@ assets" below, followed by the licence text.
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags |
 | blake3 | 1.8.7 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | https://github.com/BLAKE3-team/BLAKE3 |
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
+| boolmesh | 0.2.3 | MPL-2.0 | https://github.com/komietty/boolmesh |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | https://github.com/fitzgen/bumpalo |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck |
@@ -126,7 +127,7 @@ assets" below, followed by the licence text.
 | error-graph | 0.1.1 | MIT | https://github.com/marti4d/error-graph |
 | event-listener | 5.4.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener |
 | event-listener-strategy | 0.5.4 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener-strategy |
-| exr | 1.74.2 | BSD-3-Clause | https://github.com/johannesvollmer/exrs |
+| exr | 1.74.3 | BSD-3-Clause | https://github.com/johannesvollmer/exrs |
 | extended | 0.1.0 | MIT | https://github.com/depp/extended-rs |
 | failspot | 0.2.0 | MIT | https://github.com/marti4d/failspot |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/fastrand |
@@ -149,6 +150,7 @@ assets" below, followed by the licence text.
 | getrandom | 0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | gilrs-core | 0.6.8 | Apache-2.0/MIT | https://gitlab.com/gilrs-project/gilrs |
+| glam | 0.32.1 | MIT OR Apache-2.0 | https://github.com/bitshifter/glam-rs |
 | glam | 0.33.12 | MIT OR Apache-2.0 | https://github.com/bitshifter/glam-rs |
 | glamx | 0.3.1 | MIT OR Apache-2.0 | https://github.com/dimforge/glamx |
 | glow | 0.17.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/grovesNL/glow |
@@ -190,7 +192,7 @@ assets" below, followed by the licence text.
 | ktx2 | 0.5.0 | Apache-2.0 | https://github.com/BVE-Reborn/ktx2 |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs |
 | lebe | 0.5.3 | BSD-3-Clause | https://github.com/johannesvollmer/lebe |
-| libc | 0.2.190 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
+| libc | 0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | libdbus-sys | 0.2.7 | Apache-2.0/MIT | https://github.com/diwic/dbus-rs |
 | libloading | 0.8.9 | ISC | https://github.com/nagisa/rust_libloading/ |
 | libm | 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins |
@@ -214,6 +216,8 @@ assets" below, followed by the licence text.
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | mint | 0.5.9 | MIT | https://github.com/kvark/mint |
 | moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git |
+| multiversion | 0.8.1 | MIT OR Apache-2.0 | https://github.com/calebzulawski/multiversion |
+| multiversion-macros | 0.8.1 | MIT OR Apache-2.0 | https://github.com/calebzulawski/multiversion |
 | mutants | 0.0.3 | MIT | https://github.com/sourcefrog/cargo-mutants |
 | naga-types | 30.0.1 | MIT OR Apache-2.0 | https://github.com/gfx-rs/wgpu |
 | naga_oil | 0.23.0 | MIT OR Apache-2.0 | https://github.com/bevyengine/naga_oil/ |
@@ -241,7 +245,6 @@ assets" below, followed by the licence text.
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | parry3d | 0.31.1 | Apache-2.0 | https://github.com/dimforge/parry |
-| paste | 1.0.15 | MIT OR Apache-2.0 | https://github.com/dtolnay/paste |
 | pastey | 0.2.3 | MIT OR Apache-2.0 | https://github.com/as1100k/pastey |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |
@@ -261,8 +264,6 @@ assets" below, followed by the licence text.
 | procfs-core | 0.18.0 | MIT OR Apache-2.0 | https://github.com/eminence/procfs |
 | profiling | 1.0.18 | MIT OR Apache-2.0 | https://github.com/aclysma/profiling |
 | profiling-procmacros | 1.0.18 | MIT OR Apache-2.0 | https://github.com/aclysma/profiling |
-| pulp | 0.22.3 | MIT | https://github.com/sarah-quinones/pulp/ |
-| pulp-wasm-simd-flag | 0.1.1 | MIT | https://github.com/sarah-quinones/pulp/ |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
 | quick-error | 2.0.1 | MIT/Apache-2.0 | http://github.com/tailhook/quick-error |
 | quick-xml | 0.41.0 | MIT | https://github.com/tafia/quick-xml |
@@ -273,12 +274,10 @@ assets" below, followed by the licence text.
 | range-map | 0.2.0 | MIT/Apache-2.0 | http://github.com/jneem/range-map |
 | rangemap | 1.8.0 | MIT/Apache-2.0 | https://github.com/jeffparsons/rangemap |
 | rapier3d | 0.36.0 | Apache-2.0 | https://github.com/dimforge/rapier |
-| raw-cpuid | 11.6.0 | MIT | https://github.com/gz/rust-cpuid |
 | raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-windowing/raw-window-handle |
 | rawpointer | 0.2.1 | MIT/Apache-2.0 | https://github.com/bluss/rawpointer/ |
 | read-fonts | 0.37.0 | MIT OR Apache-2.0 | https://github.com/googlefonts/fontations |
 | read-fonts | 0.41.0 | MIT OR Apache-2.0 | https://github.com/googlefonts/fontations |
-| reborrow | 0.5.5 | MIT | https://github.com/sarah-ek/reborrow/ |
 | regex | 1.13.1 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
 | regex-automata | 0.4.18 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
 | regex-lite | 0.1.9 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
@@ -346,6 +345,7 @@ assets" below, followed by the licence text.
 | synstructure | 0.14.0 | MIT | https://github.com/mystor/synstructure |
 | sys-locale | 0.3.2 | MIT OR Apache-2.0 | https://github.com/1Password/sys-locale |
 | taffy | 0.14.0 | MIT | https://github.com/DioxusLabs/taffy |
+| target-features | 0.1.6 | MIT OR Apache-2.0 | https://github.com/calebzulawski/target-features |
 | termcolor | 1.4.1 | Unlicense OR MIT | https://github.com/BurntSushi/termcolor |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
@@ -423,7 +423,6 @@ assets" below, followed by the licence text.
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_msvc | 0.53.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
-| winit | 0.30.13 | Apache-2.0 | https://github.com/rust-windowing/winit |
 | winnow | 1.0.4 | MIT | https://github.com/winnow-rs/winnow |
 | writeable | 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | x11-dl | 2.21.0 | MIT | https://github.com/AltF02/x11-rs.git |
@@ -892,6 +891,22 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_phys_core/tests/upstream_world.rs`
   - into `crates/regia_phys_core/tests/upstream_pending.rs`
 
+### Brush (d43bd1e6b232c4d85112bdf7ad1c317b3973915e)
+
+- Source: https://github.com/ArthurBrussee/brush at commit `d43bd1e6b232c4d85112bdf7ad1c317b3973915e`
+- Licence: Apache-2.0
+- Copyright Brush contributors
+- Files:
+  - from `crates/brush-render/src/kernels/project_visible.rs`
+  - from `crates/brush-render/src/kernels/helpers.rs`
+  - from `crates/brush-render/src/kernels/sh.rs`
+  - from `crates/brush-render/src/kernels/rasterize.rs`
+  - from `crates/brush-sort/src/kernels.rs`
+  - into `crates/regia_render/src/gaussian_splats/math.rs`
+  - into `crates/regia_render/shaders/gaussian-project.wgsl`
+  - into `crates/regia_render/shaders/gaussian-sort.wgsl`
+  - into `crates/regia_render/shaders/gaussian-raster.wgsl`
+
 ### CORE-MATH (567e1efc10401e672029eeab01a295471324ad3a)
 
 - Source: https://gitlab.inria.fr/core-math/core-math at commit `567e1efc10401e672029eeab01a295471324ad3a`
@@ -902,6 +917,17 @@ file keeps the original copyright and licence notice in its header.
   - from `src/binary32/atan2/atan2f.wc`
   - into `crates/regia_phys_core/src/math/cr_atan2f.rs`
   - into `crates/regia_detsim/tests/fixtures/atan2/hard_vectors.txt`
+
+### CoACD (841fcd66e8720722db48abf633f59172dba5d2f8)
+
+- Source: https://github.com/SarahWeiii/CoACD at commit `841fcd66e8720722db48abf633f59172dba5d2f8`
+- Licence: MIT
+- Copyright (c) 2022 Xinyue Wei, Minghua Liu
+- Files:
+  - from `src/cost.cpp`
+  - from `src/mcts.cpp`
+  - from `src/process.cpp`
+  - into `crates/regia_physics/src/convex_decomposition/collision_aware.rs`
 
 ### FidelityFX SDK (c6efa6b)
 
@@ -963,6 +989,17 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_terrain/src/brush/mod.rs`
   - into `crates/regia_terrain/src/brush/raster.rs`
   - into `crates/regia_terrain/src/brush/chunks.rs`
+
+### Godot Engine (f2547cfeeaad81e43a4537c58ee5b27f2eaa19d7)
+
+- Source: https://github.com/godotengine/godot at commit `f2547cfeeaad81e43a4537c58ee5b27f2eaa19d7`
+- Licence: MIT
+- Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.
+- Files:
+  - from `editor/animation/animation_bezier_editor.cpp`
+  - from `editor/animation/animation_track_editor.cpp`
+  - from `scene/resources/animation.cpp`
+  - into `crates/regia_animation/src/curve_tangents.rs`
 
 ### Jolt Physics (879106b09be5a88bc68a6316ee5acabd5d28934b)
 
@@ -1049,6 +1086,83 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_phys_core/src/solver/mod.rs`
   - into `crates/regia_phys_core/src/solver/contact.rs`
 
+### Jolt Physics (879106b09be5a88bc68a6316ee5acabd5d28934b)
+
+- Source: https://github.com/jrouwe/JoltPhysics at commit `879106b09be5a88bc68a6316ee5acabd5d28934b`
+- Licence: MIT
+- Copyright (c) 2021 Jorrit Rouwe
+- Files:
+  - from `Jolt/Physics/Constraints/ConstraintPart/GearConstraintPart.h`
+  - from `Jolt/Physics/Constraints/ConstraintPart/RackAndPinionConstraintPart.h`
+  - from `Jolt/Physics/Constraints/ConstraintPart/DualAxisConstraintPart.h`
+  - from `Jolt/Physics/Constraints/GearConstraint.h`
+  - from `Jolt/Physics/Constraints/GearConstraint.cpp`
+  - from `Jolt/Physics/Constraints/RackAndPinionConstraint.h`
+  - from `Jolt/Physics/Constraints/RackAndPinionConstraint.cpp`
+  - from `Jolt/Physics/Constraints/PulleyConstraint.h`
+  - from `Jolt/Physics/Constraints/PulleyConstraint.cpp`
+  - from `Jolt/Physics/Constraints/PathConstraintPath.h`
+  - from `Jolt/Physics/Constraints/PathConstraintPathHermite.h`
+  - from `Jolt/Physics/Constraints/PathConstraintPathHermite.cpp`
+  - from `Jolt/Physics/Constraints/PathConstraint.h`
+  - from `Jolt/Physics/Constraints/PathConstraint.cpp`
+  - into `crates/regia_phys_core/src/joint/part.rs`
+  - into `crates/regia_phys_core/src/joint/gear.rs`
+  - into `crates/regia_phys_core/src/joint/rack_and_pinion.rs`
+  - into `crates/regia_phys_core/src/joint/pulley.rs`
+  - into `crates/regia_phys_core/src/joint/path.rs`
+
+### Jolt Physics (879106b09be5a88bc68a6316ee5acabd5d28934b)
+
+- Source: https://github.com/jrouwe/JoltPhysics at commit `879106b09be5a88bc68a6316ee5acabd5d28934b`
+- Licence: MIT
+- Copyright (c) 2021 Jorrit Rouwe
+- Files:
+  - from `Jolt/Physics/Collision/Shape/PolyhedronSubmergedVolumeCalculator.h`
+  - from `Jolt/Physics/Collision/Shape/ConvexHullShape.cpp`
+  - from `Jolt/Physics/Body/Body.cpp`
+  - into `crates/regia_terrain/src/water_body/hull_float.rs`
+
+### LightCraft (bb23c0d718c786d538b6de440dfb9464b9977c8e)
+
+- Source: https://github.com/storytold/lightcraft at commit `bb23c0d718c786d538b6de440dfb9464b9977c8e`
+- Licence: MIT OR Apache-2.0
+- Copyright (c) 2026 ArtCraft Team and the LightCraft contributors
+- Files:
+  - from `crates/color/src/spline.rs`
+  - from `crates/gpu/src/wgsl/finish.wgsl`
+  - from `crates/gpu/src/wgsl/map.wgsl`
+  - into `crates/regia_render/src/grade.rs`
+  - into `crates/regia_render/src/local_tone.rs`
+  - into `crates/regia_render/shaders/local_tone.wgsl`
+
+### LightCraft (d26576a151ed065148a160a9a141c9edbc0fa2ad)
+
+- Source: https://github.com/storytold/lightcraft at commit `d26576a151ed065148a160a9a141c9edbc0fa2ad`
+- Licence: MIT OR Apache-2.0
+- Copyright (c) 2026 ArtCraft Team and the LightCraft contributors
+- Files:
+  - from `apps/lightcraft/src/gpu_crash.rs`
+  - into `crates/regia_render/src/device_restart.rs`
+
+### LoopCraft (8c8ffb89349b6c123dc86206296f189a85479e91)
+
+- Source: https://github.com/storytold/loopcraft at commit `8c8ffb89349b6c123dc86206296f189a85479e91`
+- Licence: MIT OR Apache-2.0
+- Copyright (c) 2026 ArtCraft Team and the LoopCraft contributors
+- Files:
+  - from `apps/loopcraft/src/system_settings.rs`
+  - into `crates/regia_platform/src/platform/linux/accessibility_watch.rs`
+
+### PhotoCraft (7e8ac26e9cd0ebe8a077a4b485305652ae4d814c)
+
+- Source: https://github.com/storytold/photocraft at commit `7e8ac26e9cd0ebe8a077a4b485305652ae4d814c`
+- Licence: MIT OR Apache-2.0
+- Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors
+- Files:
+  - from `crates/text/src/fonts.rs`
+  - into `crates/regia_ui/src/text_variants.rs`
+
 ### Piston graphics (13dadef)
 
 - Source: https://github.com/PistonDevelopers/graphics at commit `13dadef`
@@ -1067,6 +1181,35 @@ file keeps the original copyright and licence notice in its header.
   - from `Assets/Shaders/TemporalReprojection.shader (clip_aabb)`
   - into `crates/regia_render/shaders/sssr_resolve.wgsl`
 
+### Project Chrono (bfb9e63c403b021bb2acc23bc8c80eba4cdc3b56)
+
+- Source: https://github.com/projectchrono/chrono at commit `bfb9e63c403b021bb2acc23bc8c80eba4cdc3b56`
+- Licence: BSD-3-Clause
+- Copyright (c) 2016, Project Chrono Development Team. All rights reserved.
+- Files:
+  - from `src/chrono_vehicle/terrain/SCMTerrain.h`
+  - from `src/chrono_vehicle/terrain/SCMTerrain.cpp`
+  - into `crates/regia_phys_core/src/soft_soil.rs`
+  - into `crates/regia_phys_core/src/soft_soil/params.rs`
+  - into `crates/regia_phys_core/src/soft_soil/contact.rs`
+  - into `crates/regia_phys_core/src/soft_soil/displace.rs`
+
+### Rapier (475caa3ff4646fd9a796b67d14116256f4962bc7)
+
+- Source: https://github.com/dimforge/rapier at commit `475caa3ff4646fd9a796b67d14116256f4962bc7`
+- Licence: Apache-2.0
+- Copyright (c) Sébastien Crozet and the Rapier contributors
+- Files:
+  - from `crates/rapier3d/src/dynamics/joint/multibody_joint/multibody.rs`
+  - from `crates/rapier3d/src/dynamics/joint/multibody_joint/multibody_link.rs`
+  - from `crates/rapier3d/src/dynamics/joint/multibody_joint/multibody_joint.rs`
+  - from `crates/rapier3d/src/dynamics/joint/multibody_joint/unit_multibody_joint.rs`
+  - from `crates/rapier3d/src/dynamics/joint/multibody_joint/multibody_ik.rs`
+  - into `crates/regia_phys_core/src/articulation/joint.rs`
+  - into `crates/regia_phys_core/src/articulation/tree.rs`
+  - into `crates/regia_phys_core/src/articulation/dynamics.rs`
+  - into `crates/regia_phys_core/src/articulation/ik.rs`
+
 ### Recast & Detour (9f4ce64458dfae86e1239c525ddc219c4e9e06f1)
 
 - Source: https://github.com/recastnavigation/recastnavigation at commit `9f4ce64458dfae86e1239c525ddc219c4e9e06f1`
@@ -1079,6 +1222,125 @@ file keeps the original copyright and licence notice in its header.
   - from `DetourCrowd/Source/DetourPathCorridor.cpp`
   - into `crates/regia_nav/src/tile_cache.rs`
   - into `crates/regia_nav/src/crowd.rs`
+
+### SOMA Retargeter (cbdb2b494a2af82137bf9b6f15122d60167281c4)
+
+- Source: https://github.com/NVIDIA/soma-retargeter at commit `cbdb2b494a2af82137bf9b6f15122d60167281c4`
+- Licence: Apache-2.0
+- Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+- Files:
+  - from `soma_retargeter/pipelines/ik_solver.py`
+  - from `soma_retargeter/pipelines/ik_objectives.py`
+  - from `soma_retargeter/pipelines/joint_limit_clamper.py`
+  - from `soma_retargeter/pipelines/ik_pass.py`
+  - from `soma_retargeter/pipelines/soma_retargeting_pipeline.py`
+  - from `soma_retargeter/pipelines/limb_stabilizer.py`
+  - from `soma_retargeter/robotics/human_to_robot_scaler.py`
+  - from `soma_retargeter/utils/pose_utils.py`
+  - from `soma_retargeter/animation/ik.py`
+  - into `crates/regia_animation/src/retarget_solve.rs`
+
+### Swash (339d120)
+
+- Source: https://github.com/Zicore/swash at commit `339d120`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/sim/water.wgsl`
+  - from `src/sim/Water.ts`
+  - from `src/sim/surf.wgsl`
+  - from `src/shaders/foam.wgsl`
+  - from `src/shaders/noise.wgsl`
+  - from `lab/water/tests.ts`
+  - from `lab/sea/homma.ts`
+  - into `crates/regia_terrain/src/water_body/swash.rs`
+  - into `crates/regia_terrain/src/water_body/swash_gpu.rs`
+  - into `crates/regia_terrain/src/water_body/water_swash.wgsl`
+  - into `crates/regia_terrain/src/water_body/water_swash_draw.wgsl`
+
+### Swash (339d120)
+
+- Source: https://github.com/zicore/swash at commit `339d120`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/shaders/foam.wgsl`
+  - from `src/render/foam/foamBake.wgsl`
+  - from `src/render/foam/foamTextures.ts`
+  - from `src/shaders/ocean.wgsl`
+  - from `src/ocean/mips.wgsl`
+  - into `crates/regia_terrain/src/water_body/ocean_foam_look.rs`
+  - into `crates/regia_terrain/src/water_body/ocean_filter.rs`
+  - into `crates/regia_terrain/src/water_body/water_body.wgsl`
+
+### Swash (339d120)
+
+- Source: https://github.com/Zicore/swash at commit `339d120`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/render/underwater/drops.ts`
+  - from `src/render/underwater/Lens.ts`
+  - from `src/render/underwater/lens.wgsl`
+  - from `src/render/underwater/optics.ts`
+  - from `src/render/underwater/optics.wgsl`
+  - from `src/render/underwater/waterline.wgsl`
+  - from `src/render/underwater/Medium.ts`
+  - from `src/render/underwater/medium.wgsl`
+  - into `crates/regia_render/src/underwater_optics.rs`
+  - into `crates/regia_render/src/underwater_lens.rs`
+  - into `crates/regia_render/src/underwater_medium.rs`
+  - into `crates/regia_render/shaders/underwater_lens.wgsl`
+  - into `crates/regia_render/shaders/underwater_medium.wgsl`
+
+### Swash (339d120f44c268ef43c3d9b30b94b7cc63fcadc8)
+
+- Source: https://github.com/Zicore/swash at commit `339d120f44c268ef43c3d9b30b94b7cc63fcadc8`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/audio/dsp/surf.ts`
+  - from `src/audio/dsp/rings.ts`
+  - from `src/audio/dsp/wind.ts`
+  - from `src/audio/dsp/math.ts`
+  - from `src/audio/dsp/random.ts`
+  - into `crates/regia_audio/src/surf/math.rs`
+  - into `crates/regia_audio/src/surf/random.rs`
+  - into `crates/regia_audio/src/surf/rings.rs`
+  - into `crates/regia_audio/src/surf/wind.rs`
+  - into `crates/regia_audio/src/surf/synth.rs`
+
+### Swash (339d120f44c268ef43c3d9b30b94b7cc63fcadc8)
+
+- Source: https://github.com/Zicore/swash at commit `339d120f44c268ef43c3d9b30b94b7cc63fcadc8`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/shaders/sand.wgsl`
+  - from `src/render/materials/sand.wgsl`
+  - from `src/world/rocks/rock.wgsl`
+  - into `crates/regia_terrain/src/sand_wet.rs`
+  - into `crates/regia_terrain/src/gpu/sand_wet.wgsl`
+
+### Swash (339d120f44c268ef43c3d9b30b94b7cc63fcadc8)
+
+- Source: https://github.com/Zicore/swash at commit `339d120f44c268ef43c3d9b30b94b7cc63fcadc8`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/physics/waterForces.ts`
+  - into `crates/regia_terrain/src/water_body/hull_water.rs`
+
+### Swash (339d120f44c268ef43c3d9b30b94b7cc63fcadc8)
+
+- Source: https://github.com/Zicore/swash at commit `339d120f44c268ef43c3d9b30b94b7cc63fcadc8`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/sim/sand/law.ts`
+  - from `src/sim/sand/common.wgsl`
+  - from `src/sim/sand/grid.wgsl`
+  - into `crates/regia_terrain/src/sand_slump.rs`
 
 ### Wicked Engine (7f776d0209)
 
@@ -1098,6 +1360,69 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_terrain/src/gpu/impostor.wgsl`
   - into `crates/regia_terrain/src/scatter/impostor.rs`
   - into `crates/regia_terrain/src/gpu/vt.wgsl`
+
+### Wicked Engine (d801e9eab2)
+
+- Source: https://github.com/turanszkij/WickedEngine at commit `d801e9eab2`
+- Licence: MIT
+- Copyright (c) 2026 Turánszki János
+- Files:
+  - from `WickedEngine/shaders/mesh_blend_prepareCS.hlsl`
+  - from `WickedEngine/shaders/mesh_blend_expandCS.hlsl`
+  - from `WickedEngine/shaders/mesh_blendPS.hlsl`
+  - into `crates/regia_render/src/mesh_blend.rs`
+  - into `crates/regia_render/shaders/mesh_blend.wgsl`
+  - into `crates/regia_render/src/frame/mesh_blend_pass.rs`
+
+### Wicked Engine (d801e9eab2)
+
+- Source: https://github.com/turanszkij/WickedEngine at commit `d801e9eab2`
+- Licence: MIT
+- Copyright (c) 2026 Turánszki János
+- Files:
+  - from `WickedEngine/wiScene.cpp`
+  - from `WickedEngine/wiRenderer.cpp`
+  - into `crates/regia_terrain/src/water_body/contact_ripples.rs`
+
+### Wicked Engine (d801e9eab2)
+
+- Source: https://github.com/turanszkij/WickedEngine at commit `d801e9eab2`
+- Licence: MIT
+- Copyright (c) 2026 Turánszki János
+- Files:
+  - from `WickedEngine/shaders/wetmap_updateCS.hlsl`
+  - from `excerpts/wetmap_refresh.cpp`
+  - into `crates/regia_terrain/src/wave_wet.rs`
+  - into `crates/regia_terrain/src/gpu/wave_wet.wgsl`
+
+### bevy_lookup_curve (21e72bb2f55fc45585a5657af5586e66b6c2b6a1)
+
+- Source: https://github.com/villor/bevy_lookup_curve at commit `21e72bb2f55fc45585a5657af5586e66b6c2b6a1`
+- Licence: Apache-2.0
+- Copyright (c) bevy_lookup_curve contributors
+- Files:
+  - from `src/lib.rs`
+  - into `crates/regia_animation/src/curve_tangents.rs`
+
+### botanic-gen (edf3a8b90a440ac90e0e0e849b318ccdc5a0167d)
+
+- Source: https://github.com/Zicore/botanic-gen at commit `edf3a8b90a440ac90e0e0e849b318ccdc5a0167d`
+- Licence: ISC
+- Copyright (c) Zicore
+- Files:
+  - from `src/tree/generate.js`
+  - from `src/materials/foliageLight.js`
+  - into `crates/regia_render/src/foliage_leaf_light.rs`
+  - into `crates/regia_render/shaders/foliage_leaf_light.wgsl`
+
+### craft-libs (b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)
+
+- Source: https://github.com/storytold/craft-libs at commit `b2d2a1e948c43d95aa769d4f0a06fe6b869edc39`
+- Licence: MIT OR Apache-2.0
+- Copyright (c) 2026 ArtCraft Team and the LightCraft contributors
+- Files:
+  - from `crates/develop/src/curve.rs`
+  - into `crates/regia_render/src/grade.rs`
 
 ### geometry3Sharp (ece336493111ffe372a4bfc7fee5026d4127dade)
 
@@ -1241,6 +1566,59 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_core/src/math/geom/vertex.rs`
   - into `crates/regia_core/src/math/geom/util.rs`
 
+### pmp-library (1c0820b19bfbd6eb1e92859f5194e477e044c848)
+
+- Source: https://github.com/pmp-library/pmp-library at commit `1c0820b19bfbd6eb1e92859f5194e477e044c848`
+- Licence: MIT
+- Copyright (C) 2011-2026 the Polygon Mesh Processing Library developers; Copyright (C) 2001-2005 Computer Graphics Group, RWTH Aachen; Copyright 2020 Astrid Bunge, Philipp Herholz, Misha Kazhdan, Mario Botsch
+- Files:
+  - from `src/pmp/algorithms/curvature.cpp`
+  - from `src/pmp/algorithms/laplace.cpp`
+  - from `src/pmp/algorithms/fairing.cpp`
+  - from `src/pmp/algorithms/hole_filling.cpp`
+  - from `src/pmp/algorithms/geodesics.cpp`
+  - from `src/pmp/algorithms/remeshing.cpp`
+  - from `src/pmp/algorithms/decimation.cpp`
+  - into `crates/regia_gen/src/edit/processing/mod.rs`
+  - into `crates/regia_gen/src/edit/processing/topology.rs`
+  - into `crates/regia_gen/src/edit/processing/analysis.rs`
+  - into `crates/regia_gen/src/edit/processing/fairing.rs`
+  - into `crates/regia_gen/src/edit/processing/holes.rs`
+  - into `crates/regia_gen/src/edit/processing/remesh.rs`
+  - into `crates/regia_gen/src/edit/processing/decimation.rs`
+  - into `crates/regia_gen/src/edit/processing/hole_refine.rs`
+
+### subdiv-kernels (5499e3e4e70dbce27a9f1bc5d8461753338a180a)
+
+- Source: https://github.com/virtualritz/subdiv-kernels at commit `5499e3e4e70dbce27a9f1bc5d8461753338a180a`
+- Licence: Apache-2.0
+- Copyright 2026 Moritz Moeller
+- Files:
+  - from `src/sharpness.rs (vertex classification and fractional transition blend)`
+  - into `crates/regia_gen/src/subdivision/rules.rs`
+
+### webgpu-virtual-mesh (563e2b04bdfeeb52ebbcc7da6d061f2a433a4167)
+
+- Source: https://github.com/ericflo/webgpu-virtual-mesh at commit `563e2b04bdfeeb52ebbcc7da6d061f2a433a4167`
+- Licence: Apache-2.0
+- Eric Flo / webgpu-virtual-mesh contributors (upstream LICENSE appendix copyright line unfilled)
+- Files:
+  - from `src/engine/meshlet-decoder.ts`
+  - from `src/engine/vgs-codec.ts`
+  - from `tools/vgm-builder/cluster_dag.hpp`
+  - from `tools/vgm-builder/vgm_format.hpp`
+  - from `tools/pack-static.mjs`
+  - into `crates/regia_render/src/visbuffer/webvg_codec.rs`
+
+### wobble (142d649f6351cae53c0eaa113bab7bac3e7e83fc)
+
+- Source: https://github.com/skevy/wobble at commit `142d649f6351cae53c0eaa113bab7bac3e7e83fc`
+- Licence: MIT
+- Copyright 2017 Adam Miskiewicz
+- Files:
+  - from `src/index.ts`
+  - into `crates/regia_ui/src/spring.rs`
+
 ### MIT licence
 
 Applies to the MIT-licensed entries above (and to `MIT OR …` entries, used under MIT), with
@@ -1267,6 +1645,8 @@ Licence text of BSD-3-Clause: https://spdx.org/licenses/BSD-3-Clause.html (also 
 
 Licence text of BSL-1.0: https://spdx.org/licenses/BSL-1.0.html (also kept in the ported files' headers).
 
+Licence text of ISC: https://spdx.org/licenses/ISC.html (also kept in the ported files' headers).
+
 Licence text of Zlib: https://spdx.org/licenses/Zlib.html (also kept in the ported files' headers).
 
 ## Bundled fonts and assets
@@ -1275,6 +1655,14 @@ Third-party files compiled into Regia Engine binaries, embedded in the manual or
 packages, from the `[[notice]]` rows of `docs/asset-licences.toml`. The copyright lines are each font
 file's own copyright record (OpenType name ID 0) and the header of the licence file that ships
 beside the files in the source.
+
+### Geist
+
+- Licence: OFL-1.1
+- Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
+- Licence file: `crates/regia_style/assets/fonts/OFL-Geist.txt`
+- Files:
+  - `crates/regia_style/assets/fonts/Geist-wght.ttf`
 
 ### Inter
 
@@ -1285,6 +1673,14 @@ beside the files in the source.
   - `crates/regia_ui/assets/fonts/Inter-Bold.ttf`
   - `crates/regia_ui/assets/fonts/Inter-Italic.ttf`
   - `crates/regia_ui/assets/fonts/Inter-Regular.ttf`
+
+### JetBrains Mono
+
+- Licence: OFL-1.1
+- Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+- Licence file: `crates/regia_style/assets/fonts/OFL-JetBrainsMono.txt`
+- Files:
+  - `crates/regia_style/assets/fonts/JetBrainsMono-wght.ttf`
 
 ### Noto Color Emoji (subset)
 
@@ -1342,6 +1738,16 @@ beside the files in the source.
 - Files:
   - `crates/regia_ui/assets/fonts/NotoSansThai-400-subset.ttf`
 
+### PXX Glyphs
+
+- Licence: OFL-1.1
+- Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono). ✦ and the braille block: Copyright 2026 PiercingXX.
+- Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono): the outlines of ✓ ✗ → ⚠ (weight 400).
+- Copyright 2026 PiercingXX: ✦ and the braille block (U+2800-28FF), drawn for this font.
+- Licence file: `crates/regia_style/assets/fonts/OFL-PXXGlyphs.txt`
+- Files:
+  - `crates/regia_style/assets/fonts/PXXGlyphs-Regular.ttf`
+
 ### SMAA lookup tables
 
 - Licence: MIT
@@ -1350,6 +1756,14 @@ beside the files in the source.
 - Files:
   - `crates/regia_render/luts/smaa_area.rg8`
   - `crates/regia_render/luts/smaa_search.r8`
+
+### Space Mono
+
+- Licence: OFL-1.1
+- Copyright 2016 The Space Mono Project Authors (https://github.com/googlefonts/spacemono)
+- Licence file: `crates/regia_style/assets/fonts/OFL-SpaceMono.txt`
+- Files:
+  - `crates/regia_style/assets/fonts/SpaceMono-Regular.ttf`
 
 ### SIL Open Font License 1.1
 

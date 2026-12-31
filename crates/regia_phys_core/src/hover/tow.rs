@@ -611,7 +611,18 @@ fn apply_link(poses: &mut [GrapplePose], link: &GrappleLink) {
         inv_tug = 0.0;
     }
     let sum = inv_tug + inv_target;
-    let (w_tug, w_target) = if sum > 0.0 {
+    let (w_tug, w_target) = if sum == f32::INFINITY {
+        // The inverse of a subnormal mass overflows; the shares are the same in `f64`.
+        let inv = |mass: f32| 1.0 / f64::from(mass);
+        let inv_tug = if inv_tug > 0.0 { inv(tug.mass_kg) } else { 0.0 };
+        let inv_target = if inv_target > 0.0 {
+            inv(target.mass_kg)
+        } else {
+            0.0
+        };
+        let sum = inv_tug + inv_target;
+        ((inv_tug / sum) as f32, (inv_target / sum) as f32)
+    } else if sum > 0.0 {
         (inv_tug / sum, inv_target / sum)
     } else {
         (0.0, 0.0)
@@ -978,5 +989,39 @@ mod tests {
         links[0].target = 0;
         let err = solve_grapple_tick(&mut poses, &mut links).expect_err("same");
         assert_eq!(err.code(), "tow_same_hull");
+    }
+}
+
+#[cfg(test)]
+mod tiny_mass_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn grapple_link_subnormal_target_mass_stays_finite() {
+        let params = GrappleParams::rigid(Vec3::new(0.0, 0.0, 2.0), 1.0e6);
+        let params = GrappleParams {
+            tug_drives: false,
+            ..params
+        };
+        let tug = GrapplePose {
+            mass_kg: 1000.0,
+            ..GrapplePose::default()
+        };
+        let target = GrapplePose {
+            pos: Vec3::new(0.0, 0.0, 2.5),
+            mass_kg: 1.0e-40_f32,
+            ..GrapplePose::default()
+        };
+        assert!(mass_allows(target.mass_kg, params.mass_limit_kg));
+        let mut poses = [tug, target];
+        let mut links = vec![GrappleLink {
+            tug: 0,
+            target: 1,
+            params,
+        }];
+        solve_grapple_tick(&mut poses, &mut links).unwrap();
+        assert!(poses[1].pos.is_finite(), "pos became {:?}", poses[1].pos);
+        assert!(poses[1].yaw.is_finite(), "yaw became {}", poses[1].yaw);
     }
 }

@@ -757,6 +757,12 @@ render-out and tools only (ADR-1593 § 1), behind the off-by-default `regia_medi
 - **CLI.** `regia media encode <frames dir | file.y4m> [file.wav] -o out.webm` with the same settings, then
   `regia_media::validate` (the cook's validator) on the result. The cook still copies and validates video and
   never transcodes.
+- **Live recording (ADR-16768).** `regia_presenter`'s `record` feature drives the same `WebmEncoder` from a desktop
+  app: speed 10, no sound, a constant frame rate. The app queues pictures without waiting; the encoder thread repeats
+  the previous picture where one was dropped, so the file has one picture per frame slot. A slow machine or a large
+  preset gives more repeats, never a slower app.
+- **Threads.** A picture is split into one tile per worker thread where its size allows, because `rav1e` codes tiles
+  in parallel and each tile on one thread. Tiles cost a little file size; `threads: 1` keeps the picture whole.
 - **Determinism.** `threads: 1` gives byte-identical files run to run; more threads may change the
   bitstream (the decoded pictures stay close), so deterministic pipelines pin one thread.
 - **Not here:** 10-bit or HDR output, 4:4:4, two-pass rate control, VP9, surround sound, x86 assembly

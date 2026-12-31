@@ -330,6 +330,8 @@ fn list_reports_every_declaration_in_name_order() {
 
 #[cfg(unix)]
 mod command {
+    use std::process::Command;
+
     use super::*;
 
     /// A command generator: a shell script that writes a folder of files from the seed.

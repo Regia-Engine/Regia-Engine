@@ -5,7 +5,8 @@ Regia Engine ships three upscalers: **TAAU** (the default on every preset), the 
 **FSR 3.1** port. All three run on every platform Regia Engine builds for. **DLSS** runs in builds with the
 `dlss` feature and NVIDIA's SDK linked, on NVIDIA GPUs over Vulkan, when its runtime library ships with the
 game (see [DLSS](#dlss)). **XeSS** runs on Windows when the `xess` feature linked the XeSS SDK and the
-runtime library is present. Either vendor is refused only when that row's blockers are non-empty. The
+runtime library is present. **MetalFX** runs on macOS in builds with the `metalfx` feature (see
+[MetalFX](metalfx.md)). A vendor is refused only when that row's blockers are non-empty. The
 upscaler only runs on TAA frames (`current.temporal`). Any other frame keeps the profile's AA and its spatial
 upscaler.
 
@@ -35,7 +36,7 @@ range the frame is exactly the size in the table.
     `0.5`, Balanced `0.588`, Ultra Performance `0.333`) and `render_scale` while `quality` is null.
     `vendor_frame.selected` names the vendor tried before this built-in fallback.
   - `upscalers` holds one `{ backend, vendor, available, reason, blockers, unavailable_code, inputs, runtime }`
-    per upscaler, in the order `taau`, `tsr`, `fsr3`, `dlss`, `xess`. `reason` is the first entry of `blockers`
+    per upscaler, in the order `taau`, `tsr`, `fsr3`, `dlss`, `xess`, `metalfx`. `reason` is the first entry of `blockers`
     (`null` when the upscaler is available). `unavailable_code` is the one code that says what to fix (see
     [Why a vendor cannot run](#why-a-vendor-cannot-run)).
   - `inputs` is the backend's input contract (see [Input contract](#input-contract)).
@@ -53,7 +54,8 @@ range the frame is exactly the size in the table.
     `310.9.1` from `libnvidia-ngx-dlss.so.<version>` on Linux, `windows` when the file is `nvngx_dlss.dll`,
     or `unknown` when a linked build finds neither name), `code` (NGX's or the binding's last answer, see [DLSS](#dlss)) and
     the `instance_extensions` and `device_extensions` device creation added for it (the lists of the device
-    the hooks made last: diagnostics only). Availability asks NGX about this device, and an empty
+    the hooks made last: diagnostics only). The MetalFX row adds `binding_built`, `code`, `temporal`, `spatial` and
+    `input_scale` (see [MetalFX](metalfx.md#the-runtime-row)); it has no library names, because macOS provides the framework. Availability asks NGX about this device, and an empty
     requirement list means those extensions are enabled. Without the DLSS binding that ask does not
     run, and an empty recorded list is `needs_dx12_or_vulkan_extension`.
   - `resolve` says where a built-in resolve differs from the reference algorithm it ports. It is `null` on
@@ -67,7 +69,7 @@ range the frame is exactly the size in the table.
     there is no render device.
   - `vendor_frame` is what the frame's vendor slot did: `{ selected, active, fallback, fallback_backend,
     reason, frames, fallbacks, runtime, render_range, render_preferred }`. `selected` is the vendor chosen
-    (`dlss`, `xess` or `null`). `active` is true when the last TAA frame ran it. Otherwise `fallback` is the
+    (`dlss`, `xess`, `metalfx` or `null`). `active` is true when the last TAA frame ran it. Otherwise `fallback` is the
     error code of why the built-in upscaler ran instead (see [Errors](#errors)), `fallback_backend` names that
     built-in, and `reason` is the runtime's own reason when the runtime is the cause (see [Reasons](#reasons)).
     `frames` and `fallbacks` count frames. `runtime` is the binding's state, `render_range` is `{ min, max }`,
@@ -83,7 +85,7 @@ range the frame is exactly the size in the table.
   - Read-only.
 - `render.set_upscaler {"backend": "tsr", "quality": "quality"}` sets the upscaler, the mode, or both,
   from the next frame.
-  - `backend` is `taau`, `tsr`, `fsr3`, `dlss` or `xess`. Case, `-`, `_` and spaces are ignored. A vendor
+  - `backend` is `taau`, `tsr`, `fsr3`, `dlss`, `xess` or `metalfx`. Case, `-`, `_` and spaces are ignored. A vendor
     that is available here is selected on the renderer and runs before the profile's built-in upscaler. A
     built-in clears that selection. An available vendor requires `RuntimeRenderer`; without it the call
     returns `F0003` and leaves the profile unchanged.
@@ -124,7 +126,7 @@ range the frame is exactly the size in the table.
     default 8).
   - Returns `{ quality, display, render, ratio, sequence, phase_count, offsets, note }`. Each offset is
     `{ frame, halton_index, render_pixels, ndc }`. `render_pixels` is y down and is the offset the
-    projection was moved by: what DLSS and XeSS are given. `ndc` is y up and is what is added to the
+    projection was moved by: what DLSS, XeSS and MetalFX are given. `ndc` is y up and is what is added to the
     projection.
   - Read-only. It needs no renderer.
 
@@ -132,7 +134,7 @@ range the frame is exactly the size in the table.
 {"method": "render.upscaler_jitter", "params": {"quality": "ultra_performance", "frames": 72}}
 ```
 
-- `render.set_vendor_upscaler {"vendor": "dlss"}` selects a vendor upscaler (`dlss`, `xess`, or `none` to
+- `render.set_vendor_upscaler {"vendor": "dlss"}` selects a vendor upscaler (`dlss`, `xess`, `metalfx`, or `none` to
   clear it) on the runtime renderer, even where it cannot run. Unlike `render.set_upscaler` it never refuses:
   use it to check the fallback. Every TAA frame then tries the vendor. When the vendor refuses or fails, that
   frame runs the built-in upscaler, and `vendor_frame.fallback` in `render.get_upscalers` says why.
@@ -195,7 +197,7 @@ until then a generated frame moves a particle with the surface behind it.
 
 | `data.error` | JSON-RPC / `data.code` | When | Also in `data` |
 |---|---|---|---|
-| `upscaler_unavailable` | `-32004` / `F0013` | The upscaler cannot run here: that backend's blockers are non-empty (a missing SDK link, the GPU, the API, an extension, or the runtime). DLSS and XeSS are accepted when their blockers are empty | `backend`, `reason`, `blockers` |
+| `upscaler_unavailable` | `-32004` / `F0013` | The upscaler cannot run here: that backend's blockers are non-empty (a missing SDK link, the GPU, the API, an extension, or the runtime). A vendor is accepted when its blockers are empty | `backend`, `reason`, `blockers` |
 | `unknown_upscaler` | `-32602` / `F0002` | `backend` is not one of the five names | `backend` |
 | `unknown_quality` | `-32602` / `F0002` | `quality` is not a mode name, `custom` or `null` | `quality` |
 | `unknown_filter` | `-32602` / `F0002` | `render.reference_upscale`: `filter` is not `bilinear` or `edge_adaptive` | `filter` |
@@ -233,6 +235,7 @@ backend behind the boundary reports. The frame falls back to a built-in upscaler
 | `runtime_reports_unsupported` | The vendor library loaded and says the feature cannot run on this GPU |
 | `needs_newer_driver` | The vendor library loaded and asks for a newer GPU driver |
 | `runtime_init_failed` | The vendor library was found but did not start, and neither the GPU nor the driver is why: a Vulkan or wgpu failure, or an error during init |
+| `needs_metal` | MetalFX runs on Metal devices only; the device runs on another backend |
 | `xess_needs_vulkan` | This XeSS adapter implements Vulkan; the selected device uses another API |
 | `dlss_needs_vulkan` | The selected NVIDIA device runs on DX12 and this build's DLSS binding has no D3D12 path (only NGX-linked Windows builds have one, ADR-10168). Pick the Vulkan adapter (`REGIA_GPU_INDEX`) |
 
@@ -281,7 +284,7 @@ are also unchanged.
 | `runtime.state` | Meaning |
 |---|---|
 | `compiled_in` | A built-in upscaler: nothing to load |
-| `not_bundled` | This build has no binding for the vendor (XeSS without the `xess` feature and external SDK; DLSS without its feature and SDK) |
+| `not_bundled` | This build has no binding for the vendor (XeSS without the `xess` feature and external SDK; DLSS without its feature and SDK; MetalFX without the `metalfx` feature or on another system than macOS) |
 | `not_found` | The binding is built in, but the library was not found |
 | `found` | The binding is built in and the library was found; no render device has started it yet |
 | `reports_unsupported` | The library loaded and reports the feature unusable here |
@@ -360,12 +363,15 @@ The adapter consumes color, depth, motion, jitter, exposure and reset; reactive 
 are currently unused. Native maps to AA, and other quality presets map by name. Render sizes come from
 XeSS because its preset ratios differ from the built-in table.
 
+MetalFX runs on macOS (ADR-16909). See [MetalFX setup and proof](metalfx.md). It consumes the same inputs as XeSS, and
+its modes keep the built-in table's ratios inside the input scale the device reports.
+
 ## Conformance checklist for a vendor binding
 
 A new binding implements `VendorRuntimeApi` and `VendorEvaluate<GpuTarget>`, and must receive exactly what the
 frame gives every other vendor. `regia_render/tests/vendor_conformance.rs` runs the frame's vendor slot on any
 GPU with a scripted binding that records every input and upscales with a known filter. Set
-`REGIA_VENDOR_CONFORMANCE` to `dlss` or `xess` to record the real binding instead.
+`REGIA_VENDOR_CONFORMANCE` to `dlss`, `xess` or `metalfx` to record the real binding instead.
 
 | Item | What the binding must receive |
 |---|---|

@@ -45,8 +45,7 @@ pub fn slope_texels(map: &TerrainMap, mips: &HeightMips, k: u32, rect: (u32, u32
     if c1 <= c0 || r1 <= r0 {
         return Vec::new();
     }
-    let step = mips.texel_m(map.world_width()) * (1u32 << k) as f32;
-    let inv = 0.5 / step.max(1e-9);
+    let [inv_x, inv_z] = inverse_steps(map, mips, k);
     let rw = (c1 - c0) as usize;
     let rows = (r1 - r0) as usize;
     let mut out = vec![0u16; rw * rows * 2];
@@ -61,8 +60,8 @@ pub fn slope_texels(map: &TerrainMap, mips: &HeightMips, k: u32, rect: (u32, u32
                 let right = (col + 1).min(w - 1) as usize;
                 let left = col.saturating_sub(1) as usize;
                 let col = col as usize;
-                let gx = (data[here + right] - data[here + left]) * inv;
-                let gz = (data[up + col] - data[down + col]) * inv;
+                let gx = (data[here + right] - data[here + left]) * inv_x;
+                let gz = (data[up + col] - data[down + col]) * inv_z;
                 texel[0] = f16_bits(gx);
                 texel[1] = f16_bits(gz);
             }
@@ -84,6 +83,12 @@ pub fn slope_texels(map: &TerrainMap, mips: &HeightMips, k: u32, rect: (u32, u32
         }
     });
     out
+}
+
+/// One over the metres a central difference of level `k` spans, along X and Z.
+fn inverse_steps(map: &TerrainMap, mips: &HeightMips, k: u32) -> [f32; 2] {
+    let scale = (1u32 << k) as f32;
+    [mips.texel_m(map.world_width()), map.sample_spacing_z()].map(|m| 0.5 / (m * scale).max(1e-9))
 }
 
 /// The texel rectangle of slope level `k` that changes when the height texels `rect` of
@@ -199,12 +204,12 @@ fn slope_level(map: &TerrainMap, mips: &HeightMips, s: [f32; 2], k: u32) -> [f32
     let (x0, y0) = (u.floor() as u32, v.floor() as u32);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = (u - x0 as f32, v - y0 as f32);
-    let inv = 0.5 / (mips.texel_m(map.world_width()) * scale).max(1e-9);
+    let [inv_x, inv_z] = inverse_steps(map, mips, k);
     let at = |x: u32, y: u32| data[(y * w + x) as usize];
     let g = |x: u32, y: u32| {
         [
-            (at((x + 1).min(w - 1), y) - at(x.saturating_sub(1), y)) * inv,
-            (at(x, (y + 1).min(h - 1)) - at(x, y.saturating_sub(1))) * inv,
+            (at((x + 1).min(w - 1), y) - at(x.saturating_sub(1), y)) * inv_x,
+            (at(x, (y + 1).min(h - 1)) - at(x, y.saturating_sub(1))) * inv_z,
         ]
     };
     let (g00, g10, g01, g11) = (g(x0, y0), g(x1, y0), g(x0, y1), g(x1, y1));
@@ -368,5 +373,35 @@ mod tests {
         }
         assert_eq!(f16_bits(1.0), 0x3c00);
         assert_eq!(f16_bits(65504.0), 0x7bff);
+    }
+
+    /// Slopes are rise over metres on each axis of a map whose Z spacing is not its X spacing.
+    #[test]
+    fn slopes_use_the_spacing_of_their_own_axis() {
+        let (cols, rows) = (33u32, 65u32);
+        // 4 m along X and 1 m along Z; the ground rises 0.1 per metre in X and 0.3 in Z.
+        let heights = (0..cols * rows)
+            .map(|i| (i % cols) as f32 * 0.4 + (i / cols) as f32 * 0.3)
+            .collect();
+        let map = TerrainMap::from_heights(cols, rows, heights, 128.0, 100.0, 0.0)
+            .expect("map")
+            .with_world_depth(64.0)
+            .expect("depth");
+        let mips = HeightMips::build(&map);
+        for k in 0..3u32 {
+            let texels = slope_texels(&map, &mips, k, (0, u32::MAX, 0, u32::MAX));
+            let (w, h) = level_size(&map, &mips, k).expect("level");
+            let mid = ((h / 2 * w + w / 2) * 2) as usize;
+            let (gx, gz) = (f16_value(texels[mid]), f16_value(texels[mid + 1]));
+            assert!(
+                (gx - 0.1).abs() < 0.002 && (gz - 0.3).abs() < 0.002,
+                "level {k}: {gx}, {gz}"
+            );
+            let g = slope_level(&map, &mips, [16.0, 32.0], k);
+            assert!(
+                (g[0] - 0.1).abs() < 0.002 && (g[1] - 0.3).abs() < 0.002,
+                "level {k}: {g:?}"
+            );
+        }
     }
 }

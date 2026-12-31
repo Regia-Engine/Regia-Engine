@@ -4,7 +4,8 @@
 //!
 //! Offline play, training, and a dead or spectating seat roam inside
 //! [`FREE_RADIUS_M`]. A live online match that is still in the fight stays inside
-//! [`ONLINE_RADIUS_M`] of its anchor. A competitive match cannot open photo mode.
+//! [`ONLINE_RADIUS_M`] of its anchor. A competitive match cannot open photo mode, and
+//! closes it when the match turns competitive while it is open.
 //! The camera never writes sim input, never pauses a match, and reads no wall clock.
 //! Capture names carry the sim tick.
 
@@ -393,7 +394,7 @@ pub fn view_dir(yaw: f32, pitch: f32) -> [f32; 3] {
     [cp * sy, sp, cp * cy]
 }
 
-/// Rotation whose local −Z axis equals `dir`, then rolled about that axis.
+/// Level rotation whose local −Z axis equals `dir`, then rolled about that axis.
 ///
 /// The leash math keeps the source yaw (0 faces +Z). Regia cameras look down −Z,
 /// so the transform converts at the write.
@@ -406,7 +407,7 @@ pub fn look_rotation(dir: [f32; 3], roll_rad: f32) -> Quat {
         look = look.normalize();
     }
     let roll = if roll_rad.is_finite() { roll_rad } else { 0.0 };
-    Quat::from_rotation_arc(Vec3::NEG_Z, look) * Quat::from_rotation_z(roll)
+    crate::shots::look_rotation_along(look, Vec3::Y, 0.0).0 * Quat::from_rotation_z(roll)
 }
 
 /// Pull `offset` inside `radius` metres. A non-finite offset or radius recentres.
@@ -713,7 +714,8 @@ impl PhotoState {
         self.limits.radius_for(self.roam)
     }
 
-    /// One frame. Toggle opens (when [`allowed`]) and closes. Exit closes.
+    /// One frame. Toggle opens (when [`allowed`]) and closes. Exit closes, and so does access that
+    /// is no longer [`allowed`] (reported as `denied`).
     #[must_use]
     pub fn drive(
         &mut self,
@@ -725,7 +727,11 @@ impl PhotoState {
         let mut exited = false;
         let mut opened = false;
         let mut denied = None;
-        if self.active && (keys.toggle || keys.escape) {
+        if self.active && !allowed(access) {
+            self.exit();
+            exited = true;
+            denied = Some(DenyReason::Competitive);
+        } else if self.active && (keys.toggle || keys.escape) {
             self.exit();
             exited = true;
         } else if !self.active && keys.toggle {
@@ -1055,7 +1061,8 @@ struct ViewSnap {
     had_lens: bool,
     focal_distance: f32,
     aperture_f_stops: f32,
-    dof_gaussian: bool,
+    focal_length: Option<f32>,
+    depth_of_field: Option<regia_render::DepthOfFieldMode>,
 }
 
 impl Default for PhotoMode {
@@ -1168,6 +1175,7 @@ impl Plugin for PhotoModePlugin {
         app.add_systems(Update, drive_photo_mode);
         #[cfg(feature = "client")]
         {
+            crate::camera::roll::install(app);
             app.add_systems(
                 PostUpdate,
                 (apply_photo_hud, apply_photo_camera, consume_photo_edges)
@@ -1383,11 +1391,8 @@ fn apply_photo_camera(
                 {
                     lens.focal_distance = snap.focal_distance;
                     lens.aperture_f_stops = snap.aperture_f_stops;
-                    lens.depth_of_field = if snap.dof_gaussian {
-                        Some(regia_render::DepthOfFieldMode::Gaussian)
-                    } else {
-                        None
-                    };
+                    lens.focal_length = snap.focal_length;
+                    lens.depth_of_field = snap.depth_of_field;
                 }
             }
         }
@@ -1408,19 +1413,17 @@ fn apply_photo_camera(
     let bias = mode.state.camera.exposure_ev;
     let focus = mode.state.camera.focus_m;
     let aperture = mode.state.camera.aperture_f;
-    let remember = mode.just_opened || mode.view_saved.is_empty();
     for (entity, mut transform, mut camera, lens) in &mut views {
-        if remember && !mode.view_saved.iter().any(|snap| snap.entity == entity.to_bits()) {
-            let (had_lens, focal_distance, aperture_f_stops, dof_gaussian) =
-                lens.as_ref().map_or((false, 0.0, 0.0, false), |lens| {
+        // Also a view that appears while photo mode is open (a respawn, a level change).
+        if !mode.view_saved.iter().any(|snap| snap.entity == entity.to_bits()) {
+            let (had_lens, focal_distance, aperture_f_stops, focal_length, depth_of_field) =
+                lens.as_ref().map_or((false, 0.0, 0.0, None, None), |lens| {
                     (
                         true,
                         lens.focal_distance,
                         lens.aperture_f_stops,
-                        matches!(
-                            lens.depth_of_field,
-                            Some(regia_render::DepthOfFieldMode::Gaussian)
-                        ),
+                        lens.focal_length,
+                        lens.depth_of_field,
                     )
                 });
             mode.view_saved.push(ViewSnap {
@@ -1430,7 +1433,8 @@ fn apply_photo_camera(
                 had_lens,
                 focal_distance,
                 aperture_f_stops,
-                dof_gaussian,
+                focal_length,
+                depth_of_field,
             });
         }
         transform.translation = eye;
@@ -2071,5 +2075,28 @@ mod tests {
         let forward = rotation * Vec3::NEG_Z;
         let want = Vec3::from_array(dir).normalize();
         assert!((forward - want).length() < 1.0e-5, "{forward:?} vs {want:?}");
+    }
+
+    /// A lobby or a warm-up can turn into a competitive match while photo mode is open.
+    #[test]
+    fn a_match_that_turns_competitive_closes_photo_mode() {
+        let mut state = PhotoState::default();
+        state
+            .try_enter(online_live(), saved_view(), [0.0; 3])
+            .expect("opens outside a competitive match");
+        let ranked = MatchAccess {
+            competitive: true,
+            ..online_live()
+        };
+        let keys = PhotoKeys {
+            capture: true,
+            ..PhotoKeys::default()
+        };
+        let out = state.drive(ranked, saved_view(), [0.0; 3], keys);
+        assert!(!out.active && out.exited && !out.hud_hidden && !out.capture);
+        assert_eq!(out.denied, Some(DenyReason::Competitive));
+        let next = state.drive(ranked, saved_view(), [0.0; 3], PhotoKeys::default());
+        assert!(!next.active && !next.exited);
+        assert_eq!(next.denied, None, "one refusal, not one per frame");
     }
 }

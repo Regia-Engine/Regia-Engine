@@ -45,8 +45,8 @@ use std::collections::HashMap;
 use regia_app::prelude::*;
 use regia_core::math::{Quat, Vec3};
 use regia_physics::{
-    BodyBudget, BodyKind, ChunkDesc, Collider, ColliderHandle, ColliderShape, DebrisSpawner, DebrisTag,
-    PhysicsPose, PhysicsSettings, PhysicsWorld, PreviousPhysicsPose, RigidBody, RigidBodyHandle, SpawnConfig,
+    BodyBudget, BodyHandle, BodyKind, ChunkDesc, Collider, ColliderHandle, ColliderShape, DebrisSpawner,
+    DebrisTag, PhysicsPose, PhysicsSettings, PhysicsWorld, PreviousPhysicsPose, RigidBody, SpawnConfig,
 };
 #[cfg(feature = "client")]
 use regia_scene::Transform;
@@ -319,7 +319,7 @@ fn refuse_dynamic_sim_bodies(world: &mut World) {
                 BodyKind,
                 PhysicsPose,
                 PreviousPhysicsPose,
-                RigidBodyHandle,
+                BodyHandle,
                 Collider,
                 ColliderHandle,
             )>();

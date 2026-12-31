@@ -828,3 +828,45 @@ fn ground_vehicle_dynamic_mix_matches_its_committed_golden() {
     println!("{REPORT_PREFIX}{}", report.to_json());
     assert!(report.passed(), "{report}");
 }
+
+/// Parameters `validate` accepts have finite inverse mass and yaw inertia, so the contact pass
+/// moves two overlapping vehicles to finite places.
+#[test]
+fn a_mass_or_inertia_without_a_finite_inverse_is_refused() {
+    let d = DynamicParams::DEFAULT;
+    for (mass_kg, yaw_inertia_kg_m2) in [
+        (1.0e-40, d.yaw_inertia_kg_m2),
+        (d.mass_kg, 1.0e-40),
+        (1.0e-6, 1.0e-9),
+    ] {
+        let p = [DynamicParams {
+            mass_kg,
+            yaw_inertia_kg_m2,
+            ..d
+        }; 2];
+        if p[0].validate().is_err() {
+            assert!(mass_kg < 1.0e-6 || yaw_inertia_kg_m2 < 1.0e-9);
+            continue;
+        }
+        let mut states = [
+            rolling(&p[0], 0.0, 0.0, 0.0, 12.0),
+            rolling(&p[1], 0.6, -3.05, core::f32::consts::FRAC_PI_2, 0.0),
+        ];
+        let setup = FleetSetup {
+            params: &p,
+            obstacles: &[],
+            config: FleetContactConfig::DEFAULT,
+        };
+        let n = resolve_contacts(&setup, &mut states, &mut Vec::new()).expect("valid");
+        assert!(n >= 1);
+        for s in &states {
+            assert!(
+                s.pos.iter().chain(&s.vel).all(|v| v.is_finite()) && s.yaw_rate.is_finite(),
+                "mass {mass_kg} inertia {yaw_inertia_kg_m2}: {:?} {:?} {}",
+                s.pos,
+                s.vel,
+                s.yaw_rate
+            );
+        }
+    }
+}

@@ -5,7 +5,7 @@
 //! v0.8.0 were tagged and v0.9.0 was planned while the table still ended at "v1.0 alpha". Every release note
 //! under `docs/releases/` (a `vX.Y.Z.md` file: written at a tag, or kept as the record of a cancelled candidate
 //! such as `v0.7.1.md`) must have a row of the Version table for its minor line `vX.Y`. The v0.1 line predates
-//! the table (its first row is v0.2.0) and is not checked.
+//! the table (its first row is v0.2.0) and is not checked, and neither is a weekly's date-named note.
 
 use std::path::{Path, PathBuf};
 
@@ -82,23 +82,30 @@ fn missing_lines(table: &str, notes: &[Vec<u32>]) -> Vec<String> {
     missing
 }
 
+/// The notes among `names` that are named for a version, with that version. A weekly's note is named for its date
+/// (`2026.12.24.md`, ADR-16714); a weekly has no version line, so it needs no row.
+fn version_notes(names: &[String]) -> Vec<(String, Vec<u32>)> {
+    let mut notes: Vec<(String, Vec<u32>)> = names
+        .iter()
+        .filter(|name| name.starts_with('v'))
+        .filter_map(|name| Some((name.clone(), release_version(name)?.0)))
+        .collect();
+    notes.sort();
+    notes
+}
+
 /// Every release note has a row on the ladder. This is the test form of the audit's item 1: before ADR-11913
 /// the table had no row for v0.7 (v0.7.0, v0.7.1, v0.7.2) or v0.8 (v0.8.0).
 #[test]
 fn every_release_note_has_a_row_on_the_version_ladder() {
     let root = repo_root();
     let versions = std::fs::read_to_string(root.join("docs/versions.md")).expect("docs/versions.md");
-    let mut notes: Vec<(String, Vec<u32>)> = Vec::new();
-    for entry in std::fs::read_dir(root.join(RELEASES)).expect("docs/releases") {
-        let path = entry.expect("an entry of docs/releases").path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some((version, _label)) = release_version(name) {
-            notes.push((name.to_owned(), version));
-        }
-    }
-    notes.sort();
+    let names: Vec<String> = std::fs::read_dir(root.join(RELEASES))
+        .expect("docs/releases")
+        .map(|entry| entry.expect("an entry of docs/releases").file_name())
+        .filter_map(|name| name.into_string().ok())
+        .collect();
+    let notes = version_notes(&names);
     assert!(
         !notes.is_empty(),
         "no release note under {RELEASES}; the check read the wrong directory"
@@ -112,6 +119,13 @@ fn every_release_note_has_a_row_on_the_version_ladder() {
         missing.join("; "),
         notes.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>()
     );
+}
+
+/// The note of a weekly does not ask for a row: the ladder lists version lines.
+#[test]
+fn a_date_named_weekly_note_needs_no_row() {
+    let names = ["2026.12.24.md", "v0.9.1.md", "v0.9.1-lane.md", "README.md"].map(str::to_owned);
+    assert_eq!(version_notes(&names), [("v0.9.1.md".to_owned(), vec![0, 9, 1])]);
 }
 
 const PRE_FIX_TABLE: &str = "\

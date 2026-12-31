@@ -698,6 +698,11 @@ dynamic 1, kinematic 2.
   doubly-linked contact edges, ascending pair keys matching live contacts, SAT/simplex cache bounds,
   canonical trimmed bitsets, and `World::validate()`. Fuzz target `phys_world_snapshot` covers untrusted
   bytes.
+  It also checks the relations between lists: a touching contact is listed at its own place in the
+  island of its moving bodies and shares that island's solver set, a non-touching contact is in the
+  awake set exactly while one of its bodies is awake, live islands and sleeping sets have bodies, joints
+  name bodies of the world, and an empty joint slot is free exactly once with no island place. Any
+  disagreement is a `bad_value` error.
 - **Validating recorder and command-log capture.** `WorldRecorder` supports recording and validating
   modes (reporting the first diverging tick, section tag, and byte offset). `WorldCommandLog`,
   `WorldCapture` and `RecordedWorld` record every mutating `World` call with its tick so a snapshot

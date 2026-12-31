@@ -18,7 +18,7 @@ RON. `format_version` is read before the typed parse, so a newer file is refused
     format_version: 1,
     mesh: "plants/reed.glb",          // the mesh the dynamics bind (project-relative)
     binding: Skin(skin: 0),          // PlantExport | Skin(skin: u32) | AutoRig(root: Option<(f32, f32, f32)>)
-    preset: "reed",                  // shrub, broadleaf_tree, conifer, grass_clump, reed
+    preset: "reed",                  // one of the names below
     bone_budget: 32,                 // 1..=256, default 64
     modes: 8,                        // 1..=16, default 16
     skeleton: [                      // optional: an explicit skeleton, parent first; empty = from `binding`
@@ -34,7 +34,7 @@ RON. `format_version` is read before the typed parse, so a newer file is refused
 | Field | Rule |
 |---|---|
 | `binding` | `PlantExport`: the spec 68 export's skeleton; its `_WIND` / `_WIND_PIVOT` attributes ([plant-wind.md](plant-wind.md), layout 1) bind the vertices. `Skin`: a glTF skin. `AutoRig`: the static-mesh auto-rig (spec 141 § 9.1). |
-| `preset` | A name from the preset table; another name is `foliage_unknown_preset`. Presets are looked up by name, so adding one is not a format change. |
+| `preset` | One of `shrub`, `broadleaf_tree`, `conifer`, `grass_clump`, `reed`, `fern`, `dense_shrub`, `broadleaf_sapling`, `palm`, `bamboo`, `dead_tree`, `crop`; another name is `foliage_unknown_preset`. Presets are looked up by name, so adding one is not a format change. |
 | `skeleton` | At most 256 bones (`foliage_rig_too_large`); a parent has a lower index; finite points; non-zero length; positive radius. Bones that share `branch` form one branch (a bone whose parent is on another branch starts a lateral). When present, it wins over `binding` and its joints are kept as written. |
 | `overrides` | Scales in (0, 1000]; `bones` must name existing bones. |
 

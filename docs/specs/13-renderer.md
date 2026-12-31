@@ -51,6 +51,14 @@
   stay opt-in on every Apple class; an Apple default profile turns one on only where `hwrt::apple::metal_rt_default`
   says so: Metal, macOS 15+, the feature's adapter support, and a cost measured on that Apple GPU generation that
   fits `RT_FEATURE_BUDGET_MS` (a tenth of a 60 Hz frame). M1 and M2 are never assumed: off until measured.
+- Metal tiers (ADR-8821 items 3e and 3f, ADR-16858): on macOS the detector reads the Apple GPU class from the adapter
+  name (`quality::AppleGpu`, M1 to M5, base, Pro, Max, Ultra; a newer chip takes the newest known class) after the
+  tier table and before the fallback. The class's starting tier is derived from frames measured on the M5
+  (`MEASURED_FRAMES`) and the class's estimated throughput, and must fit 85 % of a 60 Hz frame. On a display with
+  backing scale S the Low and Medium tiers draw at `1/S` instead of 0.75 and 0.67; explicit scales win. TAAU
+  reconstructs profiles with temporal anti-aliasing. MetalFX is a vendor upscaler beside DLSS and XeSS (feature
+  `metalfx`, ADR-16909): it runs when a host selects it, on Metal devices that support its temporal scaler, and falls
+  back to the built-in upscaler. `retina_upscaler` keeps the built-in choice until MetalFX's look review has passed.
 - Required on all platforms: compute shaders, storage buffers in vertex+fragment (if a device lacks
   fragment storage buffers, log an error and refuse to start on Android — set as minimum spec).
   As built (ADR-5611): Android opens Vulkan only, and wgpu 30's Vulkan backend always reports
@@ -60,6 +68,19 @@
   Built (ADR-7211): Android device creation logs and refuses (`RenderError::GpuSelection`) below 8 storage
   buffers per stage or without fragment storage buffers (`storage_floor`, the Mobile min-spec clamp).
 - Pipeline cache and background compilation: § 2b. Boot fast path (branding before renderer init): § 2c.
+- Start-up ladder (ADR-16006, `regia_render::startup_ladder`): the window device (game surface path and
+  editor) is created rung by rung until one works: `preferred` (the backends and default pick above),
+  `other_native` (Windows only: DX12 after Vulkan), `reduced` (the `Mobile` min-spec clamp of limits and
+  optional features) and `software` (the fallback adapter only). The working rung is recorded in
+  `gpu-startup-rung` in the settings folder with the engine version and the next launch starts there; a
+  record from another version is ignored. Every rung failing removes the record and ends the launch with
+  the `no_usable_gpu` refusal (spec 11 § 5), exit status 3, before any frame. The editor's safe mode starts
+  on `reduced` at the highest; `--normal-mode` clears the record. `REGIA_GPU_LADDER_FAIL=<rung>,...` fails
+  rungs without touching the GPU; `REGIA_GPU_LADDER_RESET=1` ignores the record. A device lost while
+  running is not a ladder step (device-loss handling, `gpu_health`). Agent: `startup.report`.
+  The ladder steps down only from `BackendChoice::Auto` (ADR-16870). A `UserPicked` backend is tried once; its
+  failure is an error naming the backend and the next safer choice (`picked_backend_failed`, event
+  `graphics_backend_failed`), and only the host (`BackendPickFallback`) or the user switches.
 - Surface: per window; format = preferred sRGB format; recreated on resize/scale change/resume. Present
   mode from window settings; `desired_maximum_frame_latency = 2`.
 
@@ -121,6 +142,11 @@
   driver finds it compiled. Material graphs the frame cannot draw yet fall back to the standard surface
   (`graph_pipelines`). Progress: `PipelineWarmProgress { done, total, tiers: [TierProgress] }`, agent
   `render.pipeline_warm`; a finished job marks its label resident as a `LoadKind::Pipeline` load-set item.
+- **Early hand-off.** `RendererWarm::request_handoff(&queue)` asks for a renderer back before its warm is complete
+  (ADR-17546). A queued job is removed and the renderer returned untouched. A running frame warm finishes the frame it
+  was given and its window-size frame on the worker, and drops the later variants it has not started. It is seen only
+  between whole steps (`render_into` is one), never by unwinding. `WarmHandoff` says how far the warm got; agent
+  `render.pipeline_warm` `handoffs`.
 - Replaces the earlier recorded PSO warm-up list (`config/pso_warmup.ron`): a frame job warms exactly
   what a frame configuration draws without a key format to keep in sync.
 
@@ -207,6 +233,8 @@ at 0.75, SGSR + SMAA scored below the old 0.85 bilinear + FXAA preset on all six
 `ssr && gpu_driven`) trace stochastic SSR — a port of FidelityFX SSSR v1.1.4 (MIT) over a single-pass SPD
 Hi-Z — at every render scale, including the 0.67 budget; the forward pass writes a surface code into the HDR
 alpha for its composite. The lab, editor and probe-capture qualities keep the floor-only linear march.
+
+**Planar reflections (ADR-14607, ADR-15274).** A `PlanarReflector` draws the scene mirrored across its plane, clipped by an oblique near plane, through the frame's frustum and occlusion against that view. Calm water samples the most horizontal reflection. An opaque mirror (perceptual roughness under 0.01) is composited from the same textures after screen-space reflections, ahead of the probes. `RenderProfile.max_planar_reflectors` caps active reflectors: 0 on Mobile and the Steam Deck, 1 on Desktop Low, 2 on Desktop High, Ultra and Cinematic. A `PlanarReflectionBudget` resource replaces that row, which is how a lower tier turns the pass on. Spec 06 § 4 is the frame budget (desktop p99 ≤ 6.9 ms at 1080p High). This spec has no per-pass millisecond row for the reflection; a measured GPU time is compared with that frame budget.
 
 No preset uses MSAA: the shared (native) terrain draw and the planet sky (sky bodies, airless and Mars skies) run on single-sample HDR frames only, and an MSAA frame skips them (Mobile High moved from MSAA 4x to bilinear+FXAA at look-r2 round 8; the current preset is SMAA 1x at render scale 0.85). A map's exposure band (`LevelLook` `min_ev100`/`max_ev100`) also sets the fixed EV of a profile without auto exposure (Mobile Low): the band centre.
 
@@ -315,7 +343,7 @@ Why these columns and not a partner game's suggested ones (Mobile Low class shad
   (`QualityTier::step_down`, `quality/mod.rs:169-178`; ADR-7882). Auto never forces it elsewhere. On other
   integrated GPUs (Iris Xe, UHD, Radeon 610M) Auto still picks Low until a measured table row says otherwise.
 - By name (ADR-8844), wherever a preset is named: `render.set_profile {"preset": "VeryLow"}`
-  (`crates/regia_agent/src/render_profile.rs:108-127`), `--render-profile VeryLow` / `REGIA_RENDER_PROFILE` /
+  (`crates/regia_agent_render/src/render_profile.rs:108-127`), `--render-profile VeryLow` / `REGIA_RENDER_PROFILE` /
   `render_profile.txt` (`crates/regia_render/src/cinematic.rs:232-237`, `:415`), and Regia.toml
   `[platforms.*] render_profile = "VeryLow"` (`crates/regia_cli/src/manifest.rs:476-490`), which reaches the packaged
   game's `build_info.json` reader (`PackagedConfig::render_profile_name`), the editor's Project Settings, and the
@@ -456,7 +484,7 @@ still grows the budget to a quarter of its VRAM (`TextureStreaming::vram_scaled_
 
 **Pairing.** A host that selects Very Low admits loads against `MemoryBudget::for_tier(BudgetTier::IntegratedLow)`.
 Nothing selects the budget tier automatically: `render.memory_budget` keeps `minimum` as its default and accepts
-`{"tier": "integrated_low"}` (`crates/regia_agent/src/loading.rs:339-345`).
+`{"tier": "integrated_low"}` (`crates/regia_agent_content/src/loading.rs:339-345`).
 
 **The measured row (build B prepares it; the lead and the Windows host run it). Status: S1 and S3 measured on
 2026-11-20, both backends pass** (ADR-8878; `docs/perf-log.md` "N150 integrated_low row": Very Low frame p50 31.8 ms
@@ -510,6 +538,16 @@ lane A ships on v0.5.1; if a partner game's shell can call `QualityTier::VeryLow
 delete its own profile). (3) Owner: a real 8 GB integrated-GPU laptop for the build machines? Recommended: not for v0.5.1; the
 N150 row proves the footprint, and a purchase only if a partner game's testers report paging on 8 GB machines.
 
+### Runtime sky meshes (ADR-16538)
+
+`SkyMesh` marks a mesh entity as a backdrop; `LabMaterial::as_sky_mesh()` supplies the same setup
+for direct frame submissions. Extraction caches a derived material per source `Arc` without
+editing shared materials. The dome draws first in the sky layer after opaque draws, at far depth,
+without depth writes or fog. Opaque geometry covers it, and other sky overlays cover the dome.
+This uses the existing sky-layer pass instead of a separate before-opaque pass. Multiple domes
+keep submission order. `LabMaterial::sky_mesh` defaults to false; neither it nor the runtime marker
+adds a field to a serialized scene format. `material.shading` reports the marker/material switch.
+
 ## 4. Render graph
 
 - `RenderGraph`: nodes declare inputs/outputs (textures, buffers) by name, create transient resources
@@ -521,11 +559,16 @@ N150 row proves the footprint, and a purchase only if a partner game's testers r
   - wraps each node with a CPU tracing span named `render_graph_node`.
 - Sub-graphs per **view** (camera): main camera, editor viewports, render-to-texture cameras, shadow
   views, reflection probe capture.
-- Plugins (UI, debug draw, editor overlays, VFX) insert nodes at named slots: `after_opaque`,
+- Plugins (UI, debug draw, editor overlays, VFX) insert nodes at named slots: `before_blended`
+  (inside the forward pass, between its opaque and blended draws; ADR-16538), `after_opaque`,
   `after_transparent`, `before_post`, `after_post`, `overlay`.
+  MSAA resolves opaque color before `before_blended`; a writing hook's resolved result is
+  expanded to the color samples before transparency resumes. Read-only observers keep the
+  original samples. `AfterOpaque` remains after all forward draws. `GraphSlot` is non-exhaustive;
+  downstream matches need a wildcard arm.
 - **Pass extension point** (ADR-1552): a host implements `FramePass` and calls
   `FrameRenderer::register_pass`; the frame records it into its own encoder at its slot, in registration
-  order (`after_opaque`, `after_transparent` and `before_post`: the scene-referred linear HDR image, on
+  order (`before_blended`, `after_opaque`, `after_transparent` and `before_post`: the scene-referred linear HDR image, on
   frames with one; `after_post` and `overlay`: the display image). `FRAME_STEPS` is the frame's
   recording order with the slots; `render.graph` publishes it with the registered passes' counters and the
   last GPU timings (`book/agents/render-graph.md`). A frame with no registered pass is unchanged. The
@@ -596,7 +639,9 @@ The ownership and resize/cache audit is recorded in ADR-8065.
     layer scaled toward middle grey by a shadow / highlight contrast, detail kept; ADR-212 local
     exposure) → bloom (dual-filter down/up, threshold-less energy-conserving; levels halved rounding
     up and pixel-aligned, a [1 3 3 1] tent down, bilinear up, so a highlight keeps its energy and
-    centroid, ADR-1152) → tonemap (AgX default;
+    centroid, ADR-1152). The bloom pyramid uses `Rg11b10Ufloat` for blends up to 0.15 when
+    renderable and `Rgba16Float` otherwise to preserve highlight energy at stronger blends
+    (ADR-17130) → tonemap (AgX default;
     ACES-fitted and Neutral options) + color grading (analytic AgX plus an optional 3D LUT (identity 2³ when absent, edge at most 64), white balance, contrast, saturation,
     lift/gamma/gain) + vignette + film grain (off by default) → FXAA (if selected) → upscale to
     output (bilinear in M5; temporal upscaling in M15a, `specs/26` § 4) → sRGB output.
@@ -676,6 +721,13 @@ The ownership and resize/cache audit is recorded in ADR-8065.
   refraction pass averages 16 lobe directions over its copy of the opaque frame, so it needs a frame that refracts;
   elsewhere the pane draws clear. No pipeline variant, and the material block keeps its bytes (`hair_a.x` of a material
   without hair). Not with hair or a material graph.
+- **Weathering and material bent normals** (ADR-16670): `LabMaterial::{weathering, weathering_mask, bent_normal_map}`, `.material.ron` v9
+  `weathering` and `bent_normal_map`, glTF `extras.regia_weathering` and `extras.regia_bent_normal`. A mask places three layers over base
+  color, roughness and metalness (R × wear bare metal, G × dirt grime, B × age dust), and a bent normal gives the material's specular
+  occlusion a cone. The `Weathering` component overrides the scalars per entity through one uniform block. A `WEATHERING` forward variant
+  with its own group 3 (bindings 19 to 21), drawn from the CPU color loop: a material without either map keeps its pipelines and bytes. It
+  skips the same surfaces as thin film, and a filmed, scattering or silhouette-parallax one (`WeatheringStats::unsupported`). Screen-space reflections, baked
+  light and `regia_pt` read the unweathered surface. Details: `book/agents/weathering.md`.
 
 ## 7. Materials and shaders
 
@@ -743,8 +795,8 @@ The ownership and resize/cache audit is recorded in ADR-8065.
   units), each a list of chunk buffers that never move (2 MiB doubling to 64 MiB; Android 1 → 16 MiB;
   clamped to the device's `max_buffer_size`). A mesh takes a best-fit range from a coalescing free
   list; a mesh over half a chunk gets its own buffers, and so does the vertex stream of a mesh drawn
-  with a second UV stream (that stream is a per-mesh buffer from vertex 0, and `base_vertex` offsets
-  every vertex slot). Draws (direct, instanced, and the GPU-driven
+  with a second UV stream or a curvature stream (each is a per-mesh buffer from vertex 0, and
+  `base_vertex` offsets every vertex slot). Draws (direct, instanced, and the GPU-driven
   indirect commands) use `first_index`/`base_vertex`. A range is owned by a reference-counted lease:
   dropping the cache entry (idle/budget eviction, memory pressure, a size change, `release_meshes`)
   returns it, so a later mesh reuses it without creating a buffer; a LOD cross-fade twin shares its
@@ -812,6 +864,10 @@ The ownership and resize/cache audit is recorded in ADR-8065.
   f-stop, sensor height and kernel (depth of field). Each effect also needs the preset to allow it
   (`RenderProfile::{motion_blur, depth_of_field}`: Desktop High, Ultra, Deck); without the component
   the frame is unchanged.
+- `ObjectMotionBlur` component (ADR-16999): limits the motion blur of one entity and the meshes below it
+  (`scale`; `scope`: the whole motion on screen, or only the object's own with the camera's part kept;
+  `keep_spin` for wheels and rotors). The velocity target keeps the true motion and tags the object in its
+  alpha (`1 + code`); `motion_blur.wgsl` applies the limit from a table of up to 128 distinct rows.
 - Render-to-texture: `RenderTarget::Texture(Handle<Texture>)` for mirrors, security cameras, UI 3D
   previews.
 - Split screen: multiple cameras with viewports, shared shadow maps for the directional light where
@@ -877,6 +933,11 @@ The ownership and resize/cache audit is recorded in ADR-8065.
   (`regia_render::DebugLabelGlyphs`; atlas-page quads in the gizmo pass, the stroke font without a source);
   the Mobile forward draws the ten shader views; `mip_level` reads each texture's size from the texture table. Screenshots are `ScreenshotRequests::request(window, callback)` (a callback per window, no
   camera target).
+- Built (ADR-15975): **matcap** (`DebugViewMode::Matcap`, forward shader code 16) shades surfaces from a
+  material-capture texture indexed by view-space shading normal (normal maps applied) on both the full and
+  Mobile forward shaders, bypassing direct/indirect lighting, shadows, fog, sky, exposure and the post stack,
+  with five built-in procedural presets (`clay`, `grey_clay`, `ceramic`, `chrome`, `normal`) and custom
+  session images (`MatcapImage`, `MatcapSource`, `MatcapSettings`, `FrameRenderer::set_matcap`).
 
 ## 12. Headless and testing
 - `RenderPlugin { headless: true }` renders to offscreen targets with no window — used by golden-image
@@ -990,3 +1051,60 @@ minimum in § 2 cannot run on WebGL2. A capability-selected low raster path and
 asynchronous adapter/device startup are still required. The implementation audit
 is in `docs/plans/web-games/bringup-audit.md`; spec 141 on the web-games-spec lane
 sets the fuller proposed browser contract. No native golden or minimum is relaxed.
+
+### Photographic grade (ADR-15276, proposed)
+
+`ColorGrade.photo` holds the photographic grade. Global operations (parametric tone with
+movable splits, monotone master and per-channel point curves, an 8-band OkLCh mixer,
+vibrance, three-way wheels, whites and blacks) bake into the existing grading LUT, so a
+pixel does not pay more than the LUT sample that is already there. When every new amount
+is the default and no user LUT is set, the LUT stays off and lift / gamma / gain stays on
+the analytic path. Local highlights, shadows and clarity are one post pass after exposure
+and before bloom: a guided filter on log luminance at half resolution. The pass is off on
+the mobile and Deck presets, and on Android, unless the grade's `local_tone` switch forces
+it on. `gate_local_tone` runs after the lens-effects gate. Post volumes blend the new
+fields with the existing ones (spec 30).
+
+## Baked alpha-card inputs (ADR-15545)
+
+The existing hair-card model accepts optional runtime `LabMaterial::card_maps`: packed linear
+root-to-tip/depth/strand-ID/roughness RGBA and tangent-space flow XY. Every channel falls back
+independently; empty or unavailable textures keep the original tangent, v ramp, procedural
+shift and lobe widths. Root-to-tip also controls root darkening. Optical depth attenuates
+reflected light with a bounded exponential; it is a baked layer approximation. Flow follows the differentiated tangent frame under foliage sway (symmetric 1/64 m central
+difference, ADR-15781). Both shadow alpha and the depth prepass
+read the mapped ramp coordinate.
+
+The export packing, factor ranges, import/cook APIs, agent edits and generated lab are in
+[Hair cards](../../book/agents/hair-cards.md#baked-card-maps). Existing KTX2 formats and encoders
+are reused. Temporal alpha mips preserve mean opacity; fixed-cutoff mips reuse coverage
+preservation. Hashed hair resolves on TSR/TAA by default. Coverage retains ADR-245's Hashed
+resolution until an MSAA coverage pipeline exists. Mobile lite shading retains its existing
+standard-surface fallback for hair; use the full forward path or a graph (including foliage
+adoption) for the strand model. The Adreno card-map block uses the existing bounded forward
+variants and does not raise the proven base-shader ceiling.
+
+### Desktop groom strands (RA-13, ADR-15941)
+
+A card mesh may carry a validated groom in its material. Its local-to-world matrix
+positions both representations. The groom sphere encloses transformed guides even
+when a nonuniformly scaled parent shears a rotated child. At a projected groom
+diameter of 24 pixels or less the authored cards draw alone. Across 24–96 pixels
+the renderer increases optical coverage of the ribbons and decreases card
+coverage. The deterministic child prefix grows until 256 pixels. An instance
+supports up to 131,072 fibers with 12 segments
+each. Per-groom light-space opacity occupies a 256 × 256 four-channel texture.
+Desktop ribbons from every visible groom share weighted color and revealage targets
+and depth-test against the opaque scene.
+
+Android, iOS and web render the authored cards and may render authored fur shells.
+They allocate no strand GPU resources. Provide card geometry and its baked maps
+at authoring time.
+
+A groom may carry a guide pose (ADR-16734). `StrandGroom::set_guides` replaces the
+guide points and leaves the topology, the material and its caches alone; the renderer
+rewrites that groom's guide buffer when the pose changes, and the children follow
+through the same interpolation. `StrandGroom::fork` gives one instance a pose of its
+own. `regia_framework::hair` drives this slot from the guide simulator (spec 55 § 13).
+Strands write no motion vectors for the pose. Roots follow the mesh rigidly: skin
+deformation of guide roots requires a separate guide producer.

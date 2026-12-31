@@ -242,6 +242,9 @@ pub struct WebTexturePlan {
 /// [`WebAssetError::TextureUnsupported`] for a malformed KTX2 or an encoding with no web path
 /// (BC2, BC6H, signed or float formats, 3D ASTC, PVRTC).
 pub fn inspect_ktx2(bytes: &[u8]) -> Result<WebTextureInfo, WebAssetError> {
+    if let Some(reason) = crate::cooked::hostile_ktx2_dfd(bytes) {
+        return Err(WebAssetError::TextureUnsupported(format!("ktx2: {reason}")));
+    }
     let reader =
         ktx2::Reader::new(bytes).map_err(|e| WebAssetError::TextureUnsupported(format!("ktx2: {e}")))?;
     let h = reader.header();
@@ -324,6 +327,8 @@ fn map_vk_format(v: u32) -> Option<(WebTextureEncoding, bool)> {
         43 => (E::Rgba8, true),
         131 | 133 => (E::Bc(BcnKind::Bc1), false),
         132 | 134 => (E::Bc(BcnKind::Bc1), true),
+        135 => (E::Bc(BcnKind::Bc2), false),
+        136 => (E::Bc(BcnKind::Bc2), true),
         137 => (E::Bc(BcnKind::Bc3), false),
         138 => (E::Bc(BcnKind::Bc3), true),
         139 => (E::Bc(BcnKind::Bc4), false),

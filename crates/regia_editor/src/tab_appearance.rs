@@ -336,7 +336,7 @@ pub fn tab_kind(panel: Panel) -> TabKind {
         | Panel::Shots
         | Panel::SeqCurves
         | Panel::RenderQueue => TabKind::Data,
-        Panel::Terrain | Panel::Biome | Panel::ProcGraph | Panel::Kit => TabKind::Terrain,
+        Panel::Terrain | Panel::Biome | Panel::ProcGraph | Panel::Kit | Panel::MeshMaps => TabKind::Terrain,
         _ => TabKind::Tool,
     }
 }
@@ -388,13 +388,11 @@ impl TabFrame {
     pub fn new(world: &World, ctx: &egui::Context, dock: &egui_dock::DockState<Panel>) -> Self {
         let _span = tracing::trace_span!("editor.tab_appearance").entered();
         let appearance = TabAppearance::from_world(world);
-        let active = if appearance.close == CloseButtons::Active {
-            dock.iter_leaves()
-                .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Every group's active tab: the close policy reads it, and the dock chrome marks it.
+        let active = dock
+            .iter_leaves()
+            .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).copied())
+            .collect();
         let tints = if appearance.tint_by_kind {
             crate::theme::ui_tokens(ctx).data_kinds
         } else {

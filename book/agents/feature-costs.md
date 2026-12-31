@@ -122,6 +122,9 @@ what a steady frame of a feature does, and fail when it grows:
   bind-group switches. Filmed draws take the CPU colour loop, so the filmed frame binds an object group and a
   film group per draw; the ignored `filmed_draws_ride_the_gpu_driven_batches` is the acceptance check of the
   frame change that moves them onto the GPU-driven batches.
+- `cargo test -p regia_render --test weathering_cost -- --nocapture`: 200 weathered materials against the same
+  200 without a mask, steady and with every unit aging: creates, uploads, allocations and block writes per
+  frame. Weathered draws take the CPU colour loop too.
 
 `tests/feature_cost_pins.rs` pins the three features' frames by hash on lavapipe, so a cost fix that moves a
 pixel fails. The exact allocation budgets hold on lavapipe only (wgpu's backends allocate differently);

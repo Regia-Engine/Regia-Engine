@@ -84,7 +84,7 @@ Build a tinted vertex-color material:
 
 ## Compile, preview, save
 
-- `editor.matgraph_compile { include_wgsl?, switches?, tier? }` compiles with full validation (the code is
+- `editor.matgraph_compile { include_wgsl?, switches?, tier?, level?, preview?, quality? }` compiles with full validation (the code is
   composed into the forward shader) and answers `{ ok, key, graph_hash, switches, params: [{ name,
   slot, type }], textures: [{ name, slot, color_space }], uses_time, uses_uv1, vertex_offset,
   permutations, policy, errors, wgsl? }`. `switches` picks one permutation (`{ "weathered": false }`);
@@ -94,12 +94,19 @@ Build a tinted vertex-color material:
   tier, else its `default`; the answer's `switches` are the values used. Another name is refused
   (invalid params). Set a switch's tier values with the `switches` edit:
   `{ "op": "switches", "switches": [{ "name": "detail", "default": false, "tiers": { "DesktopUltra": true } }] }`.
+  `level` (`high`, `medium`, `low`, `lowest`) compiles the tier that level names in the saved quality scheme.
+  If `tier` and `level` name different tiers, the call is refused and nothing is compiled. `preview: true`
+  adds `preview_levels`: each level, its tier and its pipeline key. `quality` is `{ selected?, high?,
+  medium?, low?, lowest? }` and replaces the scheme only after the result validates; a refusal leaves the
+  previous scheme.
 - `editor.matgraph_preview { width?, height? }` renders the preview sphere (64–1024 px, default
   256) and answers `{ width, height, png, mean_rgb, center_rgb, coverage }`: `png` is base64,
   `mean_rgb` the sphere's mean color (0..1), `coverage` its share of the image. Parameters are
   at their defaults and time is 0.
 - `editor.matgraph_save { path? }` writes the graph and its layout sidecar atomically and answers
-  `{ path, layout, ok }`. A graph with errors is saved too (`ok: false`).
+  `{ path, layout, ok }`. A graph with errors is saved too (`ok: false`). While the graph or its sidecar on
+  disk differs from what the editor read or last wrote, the save is refused (`matgraph_save_failed`) and writes
+  nothing; pass another `path` to keep the edits.
 
 The layout sidecar `<graph>.matgraph.layout.ron` holds canvas positions only; it is editor-only,
 never cooked, and safe to delete (nodes without a position are laid out by depth from the outputs).
@@ -111,7 +118,7 @@ never cooked, and safe to delete (nodes without a position are laid out by depth
 | `F0002` | Bad parameters: a missing or mistyped field, an unknown `op` or `kind`, a node that does not parse |
 | `matgraph_edit_refused` | The document refuses the edit (unknown node, taken or bad name, unknown slot, a node reading itself), or the file to open does not parse |
 | `matgraph_preview_failed` | The preview cannot draw a graph with errors; `editor.matgraph_state` lists them. In a function tab: its calling graph cannot be read, or the function has no wired output to show |
-| `matgraph_save_failed` | A save failed; the message names the path |
+| `matgraph_save_failed` | A save failed, or the file changed on disk since it was opened or saved; the message names the path |
 | `F0003` | No graph is open, or the file to open does not exist |
 | `path_outside_project` | `path` (open or save) leads outside the project and the allowed roots; nothing is read or written |
 | `F0011` | No GPU for the preview |
@@ -325,7 +332,7 @@ match, best first (fuzzy: `lrp` finds `Lerp`), filtered to those that can take t
 needs an input; into an input or a surface output any kind works. With `add` it adds that kind at `pos`, wired, and
 answers `added` (the panel's Space / Tab search and the menu of a wire dropped on empty canvas do the same).
 
-The read-only twin is `editor.matgraph_find { query, from? | to + slot? | output? }` (rev-claude-47-k finding 3):
+The read-only twin is `editor.matgraph_find { query, from? | to + slot? | output? }`:
 the same listing — identical `kinds` for the same parameters — with no `add` and no `pos`, registered
 non-mutating (`Permission::Read`), so an agent whose profile withholds `edit_scene` can still list search results.
 Passing `add` to it is refused with `F0002` and a message pointing at `editor.matgraph_search`; the mutating method
@@ -708,8 +715,8 @@ Tests: `cargo test -p regia_editor --lib matgraph_editor::instance_chain`.
 
 ## Cleanup, ignored outputs and texture defaults (ADR-13418)
 
-**Clean up.** The toolbar's **Clean up** (after Redo) removes the nodes no output reads, directly or through other
-nodes, as one undo step, and the status line reports the count. A function keeps its `Input` nodes. An instance is
+**Clean up.** The toolbar's **Clean up** (after Redo) removes the nodes no output or layer mask reads, directly or
+through other nodes and named reroutes, as one undo step, and the status line reports the count. A function keeps its `Input` nodes. An instance is
 read-only, and a document whose outputs are all unwired is refused (cleanup would empty it). With nothing to remove,
 no undo step is added.
 

@@ -151,6 +151,8 @@ fn host_load(p: &Project, level: &Path) -> LevelTerrainLoad {
                 .expect("density"),
         ),
         source_mapping: None,
+        source_spacing_z_m: None,
+        source_valid_mask: None,
         mesh_layers: None,
     }
 }
@@ -328,6 +330,25 @@ fn load_errors_carry_their_codes() {
         let err = load_level_terrain(&p.assets, &p.cooked, "maps/arena.level.ron", Some(&linked))
             .expect_err("escape");
         assert_eq!(err.code(), "level_terrain_invalid");
+        // Neither can a side file that is itself a link.
+        for side in [
+            "arena.holes.ron",
+            "arena.weights.bin",
+            "arena.scatterpaint.bin",
+            "arena.grassdensity.bin",
+            "arena.meshlayers",
+            "arena/terrain.layers.ron.meta",
+        ] {
+            let target = outside.join(side.replace('/', "-"));
+            std::fs::write(&target, b"outside").expect("write");
+            let link = p.assets.join("maps").join(side);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            let err = LevelTerrainFiles::resolve(&p.assets, "maps/arena.level.ron", Some(&arena_terrain()))
+                .expect_err(side);
+            assert_eq!(err.code(), "level_terrain_invalid", "{side}");
+            std::fs::remove_file(&link).expect("unlink");
+        }
     }
     let _ = std::fs::remove_dir_all(&p.root);
 }

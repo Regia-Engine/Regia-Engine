@@ -74,8 +74,31 @@ impl Av1Encoder {
         settings: &EncodeSettings,
         threads: usize,
     ) -> Result<Self, EncodeError> {
+        let ctx = Self::config(width, height, fps_num, fps_den, settings, threads)?
+            .new_context::<u8>()
+            .map_err(|e| failed(format!("rav1e refused the settings: {e}")))?;
+        Ok(Self {
+            ctx,
+            width: width as usize,
+            height: height as usize,
+            sent: 0,
+            flushed: false,
+            done: false,
+        })
+    }
+
+    /// The checked `rav1e` configuration of [`Self::new`].
+    fn config(
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        settings: &EncodeSettings,
+        threads: usize,
+    ) -> Result<Config, EncodeError> {
         check_picture(width, height, fps_num, fps_den)?;
         settings.check()?;
+        let threads = threads.max(1);
         let mut enc = EncoderConfig::with_speed_preset(settings.speed);
         enc.width = width as usize;
         enc.height = height as usize;
@@ -96,20 +119,10 @@ impl Av1Encoder {
         enc.min_quantizer = 0;
         enc.bitrate = i32::try_from(u64::from(settings.bitrate_kbps) * 1000).unwrap_or(i32::MAX);
         enc.low_latency = false;
-        let cfg = Config::new()
-            .with_encoder_config(enc)
-            .with_threads(threads.max(1));
-        let ctx = cfg
-            .new_context::<u8>()
-            .map_err(|e| failed(format!("rav1e refused the settings: {e}")))?;
-        Ok(Self {
-            ctx,
-            width: width as usize,
-            height: height as usize,
-            sent: 0,
-            flushed: false,
-            done: false,
-        })
+        // `rav1e` codes the tiles of a picture in parallel and one tile on one thread, so a picture left
+        // whole keeps all but one worker idle. It makes fewer tiles when the picture is too small.
+        enc.tiles = threads;
+        Ok(Config::new().with_encoder_config(enc).with_threads(threads))
     }
 
     /// The `av1C` box (AV1-ISOBMFF § 2.3: the 4-byte configuration record and the sequence header
@@ -217,6 +230,22 @@ mod tests {
             Av1Encoder::new(128, 72, 24, 1, &bad, 1).err().map(|e| e.code),
             Some("encode_bad_keyframe_interval")
         );
+    }
+
+    #[test]
+    fn every_worker_has_a_tile_to_code() {
+        let tiles = |w, h, threads| {
+            Av1Encoder::config(w, h, 30, 1, &EncodeSettings::default(), threads)
+                .expect("settings")
+                .tiling_info()
+                .expect("tiling")
+                .tile_count()
+        };
+        assert_eq!(tiles(1920, 1080, 1), 1, "one thread keeps the picture whole");
+        assert_eq!(tiles(1920, 1080, 4), 4);
+        assert_eq!(tiles(1920, 1080, 8), 8);
+        assert_eq!(tiles(1080, 1920, 8), 8);
+        assert_eq!(tiles(32, 32, 8), 1, "a picture of one superblock cannot be split");
     }
 
     #[test]

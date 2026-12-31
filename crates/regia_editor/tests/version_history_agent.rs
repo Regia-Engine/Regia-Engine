@@ -620,3 +620,153 @@ fn project_upgrade_newer_content_is_refused_before_backup() {
     assert!(regia_editor::project_upgrade::prompt(agent.app.world()).is_none());
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
+
+/// Every entry under `dir`: a folder, or a file with its bytes.
+fn project_tree(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("folder") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                found.insert(path.clone(), None);
+                folders.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("file");
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
+}
+
+/// The agent's own project is another folder, so only the open requests can touch `project`.
+fn agent_beside(top: &std::path::Path) -> Agent {
+    let home = top.join("agent-home");
+    std::fs::create_dir_all(&home).expect("agent home");
+    Agent::new(&home)
+}
+
+#[test]
+fn project_upgrade_refusal_and_cancel_leave_the_folder_as_it_was() {
+    let top = regia_test_utils::unique_temp_dir("upgrade-untouched");
+    let mut agent = agent_beside(&top);
+    for (name, engine, cue, refusal) in [
+        ("newer-engine", "99.0", 1, Some("engine_too_old")),
+        ("newer-content", "0.6", 9999, Some("format_newer")),
+        ("cancelled", "0.6", 1, None),
+    ] {
+        let project = top.join(name);
+        std::fs::create_dir_all(project.join("assets")).expect("project");
+        std::fs::write(
+            project.join("Regia.toml"),
+            format!("[project]\nname = \"Untouched\"\nengine = \"{engine}\"\n"),
+        )
+        .expect("manifest");
+        std::fs::write(
+            project.join("assets/intro.cue.ron"),
+            format!("(version: {cue}, name: \"intro\", sounds: [])"),
+        )
+        .expect("cue");
+        let before = project_tree(&project);
+        match (
+            agent.try_call("editor.open_project", json!({"path": project})),
+            refusal,
+        ) {
+            (Err(err), Some(refusal)) => {
+                assert_eq!(code(&err), refusal, "{name}");
+                assert!(before == project_tree(&project), "{name}: the open wrote");
+                agent
+                    .try_call("editor.open_project", json!({"path": project, "upgrade": true}))
+                    .expect_err("a confirmed upgrade is refused too");
+            }
+            (Ok(prompt), None) => {
+                assert_eq!(prompt["upgrade_required"], true, "{name}");
+                assert_eq!(prompt["project_files"], json!(["Regia.toml"]), "{name}");
+                agent.call("editor.open_project", json!({"path": project, "cancel": true}));
+            }
+            (other, _) => panic!("{name}: {other:?}"),
+        }
+        assert!(before == project_tree(&project), "{name}: the folder changed");
+    }
+    std::fs::remove_dir_all(top).expect("cleanup");
+}
+
+#[test]
+fn project_upgrade_moves_the_state_folder_of_the_old_name() {
+    let top = regia_test_utils::unique_temp_dir("upgrade-old-name");
+    let recent = regia_test_utils::unique_temp_dir("upgrade-old-name-recent");
+    regia_editor::project::set_recent_file_for_tests(recent.join("recent.ron"));
+    let project = top.join("project");
+    std::fs::create_dir_all(project.join(".ferrite")).expect("project");
+    std::fs::write(
+        project.join("Ferrite.toml"),
+        "[project]\nname = \"Old name\"\nengine = \"0.6\"\n",
+    )
+    .expect("manifest");
+    std::fs::write(project.join(".ferrite/notes.txt"), "kept").expect("state");
+    let mut agent = agent_beside(&top);
+    let prompt = agent.call("editor.open_project", json!({"path": project}));
+    assert_eq!(
+        prompt["project_files"],
+        json!([".ferrite -> .regia", "Ferrite.toml -> Regia.toml", "Regia.toml"])
+    );
+    let opened = agent.call("editor.open_project", json!({"path": project, "upgrade": true}));
+    assert!(opened["backup_archive"].is_string(), "{opened}");
+    assert!(
+        opened["release_notes"]
+            .as_array()
+            .is_some_and(|notes| !notes.is_empty()),
+        "{opened}"
+    );
+    assert!(!project.join(".ferrite").exists(), "the old folder is gone");
+    assert_eq!(
+        std::fs::read_to_string(project.join(".regia/notes.txt")).expect("moved state"),
+        "kept"
+    );
+    assert!(project.join("Regia.toml").is_file());
+    drop(agent);
+    std::fs::remove_dir_all(top).expect("cleanup");
+    if recent.exists() {
+        std::fs::remove_dir_all(recent).expect("recent cleanup");
+    }
+}
+
+/// Engine dependencies this program cannot move refuse the upgrade with the command to run. The
+/// moved ones are covered where the release tag can be chosen (`regia_project_upgrade`).
+#[test]
+fn project_upgrade_with_a_branch_pin_is_refused_with_the_command() {
+    let top = regia_test_utils::unique_temp_dir("upgrade-branch-pin");
+    let project = top.join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(
+        project.join("Regia.toml"),
+        "[project]\nname = \"Branch\"\nengine = \"0.8\"\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"branch\"\n\n[dependencies]\n\
+         regia = { git = \"https://github.com/Regia-Engine/Regia-Engine\", branch = \"main\" }\n",
+    )
+    .expect("cargo manifest");
+    let mut agent = agent_beside(&top);
+    let before = project_tree(&project);
+    for params in [
+        json!({"path": project}),
+        json!({"path": project, "upgrade": true}),
+    ] {
+        let err = agent
+            .try_call("editor.open_project", params)
+            .expect_err("the lines cannot move");
+        assert_eq!(code(&err), "engine_pin_unmovable");
+        assert!(
+            err.message.contains("regia upgrade-project --project"),
+            "{}",
+            err.message
+        );
+        assert!(before == project_tree(&project), "the folder changed");
+    }
+    assert!(regia_editor::project_upgrade::prompt(agent.app.world()).is_none());
+    std::fs::remove_dir_all(top).expect("cleanup");
+}

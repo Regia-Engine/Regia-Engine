@@ -849,6 +849,55 @@ fn ids(value: &Value) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// A chain deeper than the limit is cut with a marker, and reading on from the cut entity reaches
+/// the rest.
+#[test]
+fn a_deep_tree_is_cut_at_the_limit_with_a_marker() {
+    /// Levels listed under `node`, and the last of them.
+    fn deepest(node: &Value) -> (usize, &Value) {
+        let (mut levels, mut node) = (0, node);
+        while let Some(child) = node["children"].get(0) {
+            levels += 1;
+            node = child;
+        }
+        (levels, node)
+    }
+
+    let mut app = app();
+    let world = app.world_mut();
+    let mut above = spawn(world, "Link 0", Vec3::ZERO);
+    for i in 1..60 {
+        let link = spawn(world, &format!("Link {i}"), Vec3::ZERO);
+        world.entity_mut(link).insert(ChildOf(above));
+        above = link;
+    }
+
+    let tree = ok(world, "editor.hierarchy", json!({}));
+    assert_eq!(tree["count"], 60, "the count is of the whole tree");
+    assert_eq!(tree["max_depth"], 16, "the default");
+    assert_eq!(tree["truncated"], true);
+    let (levels, last) = deepest(&tree["roots"][0]);
+    assert_eq!(levels, 16);
+    assert_eq!(last["name"], "Link 16");
+    assert_eq!(last["truncated"], true, "{last}");
+    assert_eq!(last["child_count"], 1);
+    assert_eq!(tree["roots"][0]["truncated"], Value::Null, "only where it is cut");
+
+    // More than the most allowed reads the most allowed, and the reply stays within what common
+    // JSON readers take.
+    let tree = ok(world, "editor.hierarchy", json!({ "max_depth": 4000 }));
+    assert_eq!(tree["max_depth"], 48);
+    let (levels, last) = deepest(&tree["roots"][0]);
+    assert_eq!(levels, 48);
+    serde_json::from_str::<Value>(&json!({ "result": tree }).to_string()).expect("a client can parse it");
+    let rest = ok(world, "editor.hierarchy", json!({ "root": last["entity"] }));
+    assert_eq!(rest["truncated"], false);
+    assert_eq!(deepest(&rest["roots"][0]).0, 11, "down to the last link");
+
+    let refused = call(world, "editor.hierarchy", json!({ "max_depth": "all" })).expect_err("refused");
+    assert_eq!(refused.data.expect("data")["error_code"], "wrong_param_type");
+}
+
 #[test]
 fn agent_reparent_group_duplicate_delete_and_select() {
     let mut app = app();

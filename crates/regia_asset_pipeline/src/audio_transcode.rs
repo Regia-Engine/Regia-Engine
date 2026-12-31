@@ -307,9 +307,25 @@ pub fn transcode_cached(
     Ok(Some(bytes))
 }
 
+/// The importer settings the cook uses for the sound at `source`: the project's import rules with
+/// the sound's own `.meta` on top. Never writes a `.meta`.
+fn importer_settings(project_root: &Path, source: &Path, rel_path: &str) -> AudioImporterSettings {
+    let meta = std::fs::read(regia_asset::meta_path_for(source))
+        .ok()
+        .and_then(|b| regia_asset::MetaSidecar::from_ron(&b).ok())
+        .and_then(|m| m.settings);
+    let resolved = crate::import_rules::resolve_for_cook(
+        project_root,
+        rel_path,
+        crate::audio_cook::AUDIO_IMPORTER,
+        meta.as_deref(),
+    );
+    AudioImporterSettings::from_meta_string((!resolved.is_empty()).then_some(resolved.as_ref())).0
+}
+
 /// The bytes a package ships for the sound at `source` (`rel_path` is its `assets/…` path):
 /// `Ok(None)` when the source ships as it is, the Ogg Vorbis bytes when the policy transcodes it.
-/// Reads the project policy and the sound's `.meta`; never writes a `.meta`.
+/// Reads the project policy, the import rules and the sound's `.meta`; never writes a `.meta`.
 ///
 /// # Errors
 ///
@@ -329,11 +345,7 @@ pub fn shipped_audio_bytes(
         return Ok(None);
     }
     let (policy, _) = load_audio_cook_policy(project_root);
-    let settings = std::fs::read(regia_asset::meta_path_for(source))
-        .ok()
-        .and_then(|b| regia_asset::MetaSidecar::from_ron(&b).ok())
-        .map(|m| AudioImporterSettings::from_meta_string(m.settings.as_deref()).0)
-        .unwrap_or_default();
+    let settings = importer_settings(project_root, source, rel_path);
     let plan = resolve_plan(&policy, &settings, &ext, platform);
     if plan == AudioShipPlan::Keep {
         return Ok(None);
@@ -387,11 +399,7 @@ pub fn write_audio_ship_report(
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let settings = std::fs::read(regia_asset::meta_path_for(&source))
-            .ok()
-            .and_then(|b| regia_asset::MetaSidecar::from_ron(&b).ok())
-            .map(|m| AudioImporterSettings::from_meta_string(m.settings.as_deref()).0)
-            .unwrap_or_default();
+        let settings = importer_settings(project_root, &source, rel_path);
         let plan = resolve_plan(&policy, &settings, &ext, platform);
         let source_bytes = std::fs::metadata(&source).map_or(0, |m| m.len());
         let (mode, quality, shipped_bytes) = match plan {

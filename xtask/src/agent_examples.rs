@@ -860,6 +860,8 @@ fn check_request(
     };
     for (key, value) in map {
         match row.params.iter().find(|p| p.name == key) {
+            // Any call may carry a string `reason` for the presenter (ADR-16639).
+            None if key == regia_agent::presenter::REASON_PARAM && value.is_string() => {}
             None => push(
                 Class::UnknownParam,
                 format!("{method}:{key}"),
@@ -1374,6 +1376,20 @@ mod tests {
         );
         assert!(f.is_empty(), "{f:?}");
         assert_eq!(c.requests, 1);
+    }
+
+    #[test]
+    fn a_string_reason_is_accepted_on_any_method() {
+        let text = "```json\nerrors.explain { \"code\": \"F0012\", \"reason\": \"look it up\" }\n```\n";
+        let (f, c) = scan_text(text);
+        assert!(f.is_empty(), "{f:?}");
+        assert_eq!(c.requests, 1);
+        let text = "```json\nerrors.explain { \"code\": \"F0012\", \"reason\": 3 }\n```\n";
+        let (f, _) = scan_text(text);
+        assert!(
+            classes(&f).contains(&(Class::UnknownParam, "errors.explain:reason".into())),
+            "a non-string reason is not the presenter's: {f:?}"
+        );
     }
 
     #[test]

@@ -168,7 +168,7 @@ fn spawn_preview_entities(commands: &mut Commands, mesh: regia_asset::CpuMesh) {
     let eye = Vec3::new(0.0, 0.2, 2.5);
     let camera_transform = Transform {
         translation: eye,
-        rotation: Quat::from_rotation_arc(-Vec3::Z, -eye.normalize_or_zero()),
+        rotation: regia_render::view_math::level_look_rotation(-eye),
         scale: Vec3::ONE,
     };
     commands.spawn((

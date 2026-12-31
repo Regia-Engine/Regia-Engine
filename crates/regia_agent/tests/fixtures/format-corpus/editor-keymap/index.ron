@@ -5,6 +5,12 @@
             version: 1,
             file: "v1.ron",
             origin: "frozen copy of the editor.keymap fuzz fixture (crates/regia_editor/src/baseline_fuzz.rs) at 7a87c9394",
+            exercises: "an older version: the loader and upgrade-project migrate it to v2",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "handwritten for ADR-16754 (the v1 fixture plus mouse shortcuts, as the v2 writer adds them)",
             exercises: "the current version: what the editor writes today must stay readable",
         ),
     ],

@@ -87,6 +87,8 @@ fn child_entry() {
             std::process::exit(9)
         }
         "fast_exit" => child_fast_exit(&path),
+        #[cfg(unix)]
+        "unsynced_kept_file" => child_unsynced_kept_file(&path),
         other => panic!("unknown child mode {other}"),
     }
 }
@@ -315,6 +317,47 @@ fn fast_quit_ends_the_process_without_dropping_the_world() {
         !dir.join("world-dropped").exists(),
         "the world was dropped on the fast path"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Asks for a successful fast exit with a kept file that was removed since (nothing to sync), and
+/// with `path` kept as well.
+#[cfg(unix)]
+fn child_unsynced_kept_file(path: &Path) -> ! {
+    keep_file_on_fast_exit(&std::env::temp_dir().join("regia-process-guards-removed-file"));
+    keep_file_on_fast_exit(path);
+    let mut app = App::new();
+    app.update();
+    request_fast_exit(app.world_mut(), 0, "child test", 0);
+    poll_fast_exit(&mut app);
+    panic!("poll_fast_exit returned on its flush frame");
+}
+
+/// A kept file the flush could not sync is not a successful quit. A path below a regular file
+/// cannot be opened on any Unix; `/dev/null` opens but refuses `fsync`, as a full or failing disk
+/// does (FreeBSD's accepts it, so it proves nothing there).
+#[cfg(unix)]
+#[test]
+fn a_kept_file_that_was_not_synced_never_exits_with_success() {
+    let dir = unique_temp_dir("fast-exit-unsynced");
+    let settings = dir.join("settings.ron");
+    std::fs::write(&settings, b"()").expect("write the kept file");
+    let synced = run_child("unsynced_kept_file", &settings);
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced));
+    let mut unsyncable = vec![settings.join("below-a-file")];
+    if !cfg!(target_os = "freebsd") {
+        unsyncable.push(PathBuf::from("/dev/null"));
+    }
+    for path in unsyncable {
+        let failed = run_child("unsynced_kept_file", &path);
+        assert_eq!(
+            failed.status.code(),
+            Some(regia_platform::FAST_EXIT_DEADLINE_CODE),
+            "{}: {}",
+            path.display(),
+            text(&failed)
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

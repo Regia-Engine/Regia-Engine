@@ -6,10 +6,14 @@
 //!
 //! ```ron
 //! (
-//!     format_version: 1,
+//!     format_version: 2,
 //!     bindings: { "view.toggle_grid": "Ctrl+G", "view.frame_selection": "Alt+F" },
+//!     mouse: { "view.toggle_grid": "Ctrl+MouseBack" },
 //! )
 //! ```
+//!
+//! `mouse` holds the mouse shortcuts ([`crate::mouse_shortcuts`]) under the same keys; version 1 had
+//! none, so a version 1 file reads as it is and is written as version 2 at the next change.
 //!
 //! Chords use [`KeyChord::label`]'s spelling (`Ctrl` is Cmd on macOS). Reading keeps bindings of
 //! command ids this build does not know (they are written back, so a newer editor's bindings
@@ -29,12 +33,12 @@
 //! two different non-global scopes; [`conflicts`] reports a clash only inside one scope or against a
 //! global binding. The safety keys ([`SAFETY_KEYS`]: Escape stops play, Ctrl+S saves, Ctrl+Z and
 //! Ctrl+Y / Ctrl+Shift+Z undo and redo) are global: binding one in a scope is refused
-//! (`shortcut_safety_key`). The file keeps the version 1 shape: a scoped binding's key is
+//! (`shortcut_safety_key`). In both tables of the file a scoped binding's key is
 //! `"<scope>:<command id>"` (`"viewport:view.toggle_grid"`); an older editor keeps such a key as an
 //! unknown command and writes it back unchanged.
 //!
 //! Presets (ADR-7767): named keymaps in `<user config>/regia/keymaps/<name>.editor_keymap.ron`
-//! (the same version 1 shape), plus the built-in `Default` (no user shortcuts) and `Laptop`
+//! (the same shape), plus the built-in `Default` (no user shortcuts) and `Laptop`
 //! ([`LAPTOP_PRESET`]). Applying one replaces the current keymap at once, without a restart.
 //!
 //! [`lookup`] lists every command a chord runs, in any scope, built-in or user ("Press a key…" in
@@ -52,9 +56,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::command_palette::{BindError, COMMANDS, CommandKeymap, HOLD_COMMANDS, KeyChord, find};
 use crate::editor_prefs::EditorConfigPaths;
+use crate::mouse_shortcuts::{MouseBinding, MouseChord};
 
 /// Current version of `editor_keymap.ron`.
-pub const EDITOR_KEYMAP_FORMAT_VERSION: u32 = 1;
+pub const EDITOR_KEYMAP_FORMAT_VERSION: u32 = 2;
 
 /// Editor keys that are not palette commands but are always handled: Ctrl+Y redoes beside
 /// Ctrl+Shift+Z and Ctrl+Shift+P opens the palette. User shortcuts run before the panels draw, so a
@@ -66,13 +71,48 @@ pub const FIXED_EDITOR_KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+P", "the command palette"),
 ];
 
-/// Version 1 of the file.
+/// Version 2 of the file. Version 1 is the same without `mouse`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct KeymapFileV1 {
+struct KeymapFileV2 {
     #[serde(default = "crate::editor_prefs::version_missing")]
     format_version: u32,
     #[serde(default)]
     bindings: BTreeMap<String, String>,
+    #[serde(default)]
+    mouse: BTreeMap<String, String>,
+}
+
+/// File entries of command ids this build does not know, written back unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnknownBindings {
+    /// Entries of the `bindings` table.
+    pub keys: BTreeMap<String, String>,
+    /// Entries of the `mouse` table.
+    pub mouse: BTreeMap<String, String>,
+}
+
+impl UnknownBindings {
+    /// How many entries there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len() + self.mouse.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.mouse.is_empty()
+    }
+
+    /// The file keys, each once, sorted.
+    #[must_use]
+    pub fn ids(&self) -> std::collections::BTreeSet<&str> {
+        self.keys
+            .keys()
+            .chain(self.mouse.keys())
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 /// Why a keymap file was refused.
@@ -130,6 +170,18 @@ pub enum KeymapProblem {
         /// The text.
         keys: String,
     },
+    /// The mouse shortcut does not parse.
+    BadMouse {
+        /// The command.
+        id: String,
+        /// The text.
+        button: String,
+    },
+    /// A mouse shortcut for a command whose shortcut is held, not pressed.
+    HeldCommand {
+        /// The command.
+        id: String,
+    },
     /// The chord is Ctrl+Shift+P.
     Reserved {
         /// The command.
@@ -160,6 +212,10 @@ impl KeymapProblem {
         match self {
             Self::UnknownCommand { id } => format!("{id}: no such command in this editor; kept in the file"),
             Self::BadChord { id, keys } => format!("{id}: {keys:?} is not a key chord; dropped"),
+            Self::BadMouse { id, button } => format!("{id}: {button:?} is not a mouse shortcut; dropped"),
+            Self::HeldCommand { id } => {
+                format!("{id}: works while its key is held and takes no mouse shortcut; dropped")
+            }
             Self::Reserved { id } => format!("{id}: Ctrl+Shift+P opens the palette; dropped"),
             Self::SafetyKey { id, keys } => {
                 format!("{id}: {keys} is a safety key and stays global; dropped")
@@ -176,6 +232,8 @@ impl KeymapProblem {
         match self {
             Self::UnknownCommand { .. } => "unknown_command",
             Self::BadChord { .. } => "bad_chord",
+            Self::BadMouse { .. } => "bad_mouse",
+            Self::HeldCommand { .. } => "held_command",
             Self::Reserved { .. } => "reserved",
             Self::SafetyKey { .. } => "safety_key",
             Self::Duplicate { .. } => "duplicate",
@@ -189,22 +247,22 @@ pub struct KeymapRead {
     /// The bindings that apply.
     pub keymap: CommandKeymap,
     /// Bindings of unknown command ids, kept for write-back.
-    pub unknown: BTreeMap<String, String>,
+    pub unknown: UnknownBindings,
     /// What was dropped or set aside.
     pub problems: Vec<KeymapProblem>,
 }
 
-/// The `from` versions of the registered `editor_keymap.ron` migration steps (none: version 1 is
-/// the first).
+/// The `from` versions of the registered `editor_keymap.ron` migration steps. 1 → 2: the `mouse`
+/// table is new and a file without it has no mouse shortcuts, so a version 1 file reads as it is.
 #[must_use]
 pub fn keymap_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
 }
 
 /// The serde shape of `editor_keymap.ron` (ADR-7902: the `editor-keymap` format).
 #[must_use]
 pub fn keymap_schema_fingerprint() -> String {
-    regia_core::schema::join_field_lists(&[regia_core::schema::serde_field_names::<KeymapFileV1>()])
+    regia_core::schema::join_field_lists(&[regia_core::schema::serde_field_names::<KeymapFileV2>()])
 }
 
 /// Reads keymap text of any supported version.
@@ -213,7 +271,7 @@ pub fn keymap_schema_fingerprint() -> String {
 ///
 /// [`KeymapError::Parse`] or [`KeymapError::Newer`].
 pub fn parse_keymap(text: &str) -> Result<KeymapRead, KeymapError> {
-    let file = crate::editor_prefs::read_versioned(text, EDITOR_KEYMAP_FORMAT_VERSION, |f: &KeymapFileV1| {
+    let file = crate::editor_prefs::read_versioned(text, EDITOR_KEYMAP_FORMAT_VERSION, |f: &KeymapFileV2| {
         f.format_version
     })
     .map_err(|e| match e {
@@ -225,13 +283,13 @@ pub fn parse_keymap(text: &str) -> Result<KeymapRead, KeymapError> {
         let Some((scope, id)) = split_scoped_key(&key) else {
             read.problems
                 .push(KeymapProblem::UnknownCommand { id: key.clone() });
-            read.unknown.insert(key, keys);
+            read.unknown.keys.insert(key, keys);
             continue;
         };
         let Some(def) = find(id) else {
             read.problems
                 .push(KeymapProblem::UnknownCommand { id: key.clone() });
-            read.unknown.insert(key, keys);
+            read.unknown.keys.insert(key, keys);
             continue;
         };
         let Some(chord) = KeyChord::parse(&keys) else {
@@ -245,7 +303,7 @@ pub fn parse_keymap(text: &str) -> Result<KeymapRead, KeymapError> {
                 kept: def.id.to_owned(),
                 dropped: key.clone(),
             });
-            read.unknown.insert(key, keys);
+            read.unknown.keys.insert(key, keys);
             continue;
         }
         if let Some((kept, _)) = read
@@ -265,13 +323,58 @@ pub fn parse_keymap(text: &str) -> Result<KeymapRead, KeymapError> {
             Ok(_) => {}
             Err(BindError::Reserved) => read.problems.push(KeymapProblem::Reserved { id: key }),
             Err(BindError::UnknownCommand) => read.problems.push(KeymapProblem::UnknownCommand { id: key }),
+            Err(BindError::HeldCommand) => read.problems.push(KeymapProblem::HeldCommand { id: key }),
             Err(BindError::SafetyKey) => read.problems.push(KeymapProblem::SafetyKey {
                 id: key,
                 keys: chord.label(),
             }),
         }
     }
+    read_mouse(file.mouse, &mut read);
     Ok(read)
+}
+
+/// Reads the file's `mouse` table into `read`, by the rules of the `bindings` table.
+fn read_mouse(entries: BTreeMap<String, String>, read: &mut KeymapRead) {
+    for (key, text) in entries {
+        let known = split_scoped_key(&key).and_then(|(scope, id)| Some((scope, find(id)?)));
+        let Some((scope, def)) = known else {
+            read.problems
+                .push(KeymapProblem::UnknownCommand { id: key.clone() });
+            read.unknown.mouse.insert(key, text);
+            continue;
+        };
+        let Some(chord) = MouseChord::parse(&text) else {
+            read.problems.push(KeymapProblem::BadMouse {
+                id: key,
+                button: text,
+            });
+            continue;
+        };
+        if read.keymap.mouse.contains_key(def.id) {
+            // One mouse shortcut per command: the second scope's entry is kept for write-back.
+            read.problems.push(KeymapProblem::Duplicate {
+                keys: chord.label(),
+                kept: def.id.to_owned(),
+                dropped: key.clone(),
+            });
+            read.unknown.mouse.insert(key, text);
+            continue;
+        }
+        let binding = MouseBinding { chord, scope };
+        if let Some((kept, _)) = read.keymap.mouse.iter().find(|(_, held)| **held == binding) {
+            read.problems.push(KeymapProblem::Duplicate {
+                keys: chord.label(),
+                kept: (*kept).to_owned(),
+                dropped: key,
+            });
+            continue;
+        }
+        // The id is known, so the only refusal left is a held command.
+        if read.keymap.bind_mouse(def.id, chord, scope).is_err() {
+            read.problems.push(KeymapProblem::HeldCommand { id: key });
+        }
+    }
 }
 
 /// Splits a file key into its scope and command id: `"viewport:view.toggle_grid"` is the viewport
@@ -299,14 +402,18 @@ pub fn scoped_key(scope: ShortcutScope, id: &str) -> String {
 
 /// The file text of `keymap` (plus kept unknown bindings), current version, ids sorted.
 #[must_use]
-pub fn keymap_to_text(keymap: &CommandKeymap, unknown: &BTreeMap<String, String>) -> String {
-    let mut bindings = unknown.clone();
+pub fn keymap_to_text(keymap: &CommandKeymap, unknown: &UnknownBindings) -> String {
+    let UnknownBindings { mut keys, mut mouse } = unknown.clone();
     for (id, chord) in &keymap.bindings {
-        bindings.insert(scoped_key(keymap.scope_of(id), id), chord.label());
+        keys.insert(scoped_key(keymap.scope_of(id), id), chord.label());
     }
-    let file = KeymapFileV1 {
+    for (id, binding) in &keymap.mouse {
+        mouse.insert(scoped_key(binding.scope, id), binding.chord.label());
+    }
+    let file = KeymapFileV2 {
         format_version: EDITOR_KEYMAP_FORMAT_VERSION,
-        bindings,
+        bindings: keys,
+        mouse,
     };
     ron::ser::to_string_pretty(&file, regia_core::ron_pretty())
         .unwrap_or_else(|_| format!("(format_version: {EDITOR_KEYMAP_FORMAT_VERSION}, bindings: {{}})"))
@@ -332,11 +439,11 @@ pub fn scopes_clash(a: ShortcutScope, b: ShortcutScope) -> bool {
     a == b || a == ShortcutScope::Global || b == ShortcutScope::Global
 }
 
-/// Every user chord that shadows another command's built-in shortcut, a global user binding (for a
-/// scoped one), a fixed editor key, or a standard OS application shortcut (macOS Cmd+Q/W/,/H/M).
-/// The user binding wins while it exists (a scoped one while its panel has focus), except for
-/// macOS app shortcuts which take precedence; the list tells the user what clashes. Bindings in
-/// two different non-global scopes never conflict.
+/// Every user chord or mouse shortcut that shadows another command's built-in shortcut, a global
+/// user binding (for a scoped one), a fixed editor key, or a standard OS application shortcut
+/// (macOS Cmd+Q/W/,/H/M). The user binding wins while it exists (a scoped one while its panel has
+/// focus), except for macOS app shortcuts which take precedence; the list tells the user what
+/// clashes. Bindings in two different non-global scopes never conflict.
 #[must_use]
 pub fn conflicts(keymap: &CommandKeymap) -> Vec<KeyConflict> {
     conflicts_for_os(keymap, crate::os_input::KeyOs::host())
@@ -398,6 +505,18 @@ pub fn conflicts_for_os(keymap: &CommandKeymap, os: crate::os_input::KeyOs) -> V
             });
         }
     }
+    for (&id, binding) in &keymap.mouse {
+        out.extend(
+            crate::mouse_shortcuts::shadows(&keymap.mouse, id, binding)
+                .into_iter()
+                .map(|shadows| KeyConflict {
+                    keys: binding.chord.label(),
+                    command: id,
+                    shadows,
+                    scope: binding.scope,
+                }),
+        );
+    }
     out
 }
 
@@ -453,6 +572,7 @@ pub fn import_keymap(
         ImportMode::Replace => CommandKeymap::default(),
     };
     keymap.recording = None;
+    keymap.recording_mouse = None;
     let mut report = ImportReport {
         problems: read.problems,
         ..Default::default()
@@ -462,6 +582,12 @@ pub fn import_keymap(
             report.moved_from.push(from);
         }
         report.applied.push((id, chord.label()));
+    }
+    for (&id, binding) in &read.keymap.mouse {
+        if let Ok(Some(from)) = keymap.bind_mouse(id, binding.chord, binding.scope) {
+            report.moved_from.push(from);
+        }
+        report.applied.push((id, binding.chord.label()));
     }
     report.conflicts = conflicts(&keymap);
     report.keymap = keymap;
@@ -477,13 +603,15 @@ pub struct KeymapStore {
     pub saved: BTreeMap<&'static str, KeyChord>,
     /// The scopes last written (or read), with [`Self::saved`].
     pub saved_scopes: BTreeMap<&'static str, ShortcutScope>,
+    /// The mouse shortcuts last written (or read), with [`Self::saved`].
+    pub saved_mouse: BTreeMap<&'static str, MouseBinding>,
     /// The preset applied (or saved) last (`None` before any). Read it through
     /// [`Self::active_preset_for`]: an edit after the preset makes the keymap custom again.
     pub active_preset: Option<String>,
     /// The bindings and scopes [`Self::active_preset`] set, to tell a later edit apart.
     pub preset_keymap: Option<PresetKeymap>,
     /// Bindings of command ids this build does not know, written back unchanged.
-    pub unknown: BTreeMap<String, String>,
+    pub unknown: UnknownBindings,
     /// Set when the file must not be written (a newer editor wrote it); the reason.
     pub read_only: Option<String>,
     /// What the last read reported.
@@ -499,6 +627,8 @@ pub struct PresetKeymap {
     pub bindings: BTreeMap<&'static str, KeyChord>,
     /// The non-global scopes, as [`CommandKeymap::scopes`].
     pub scopes: BTreeMap<&'static str, ShortcutScope>,
+    /// The mouse shortcuts, as [`CommandKeymap::mouse`].
+    pub mouse: BTreeMap<&'static str, MouseBinding>,
 }
 
 impl PresetKeymap {
@@ -506,18 +636,34 @@ impl PresetKeymap {
         Self {
             bindings: keymap.bindings.clone(),
             scopes: keymap.scopes.clone(),
+            mouse: keymap.mouse.clone(),
         }
     }
 }
 
 impl KeymapStore {
+    /// Whether the shortcuts of `keymap` are the ones last written or read.
+    #[must_use]
+    pub fn holds(&self, keymap: &CommandKeymap) -> bool {
+        self.saved == keymap.bindings
+            && self.saved_scopes == keymap.scopes
+            && self.saved_mouse == keymap.mouse
+    }
+
+    /// Takes the shortcuts of `keymap` as the ones in the file.
+    fn note_saved(&mut self, keymap: &CommandKeymap) {
+        self.saved = keymap.bindings.clone();
+        self.saved_scopes = keymap.scopes.clone();
+        self.saved_mouse = keymap.mouse.clone();
+    }
+
     /// The active preset's name while `keymap` still holds what the preset set; `None` (custom)
     /// once a rebind, reset or import changed it, whichever path made the change.
     #[must_use]
     pub fn active_preset_for(&self, keymap: &CommandKeymap) -> Option<&str> {
         let name = self.active_preset.as_deref()?;
         match &self.preset_keymap {
-            Some(set) if set.bindings == keymap.bindings && set.scopes == keymap.scopes => Some(name),
+            Some(set) if *set == PresetKeymap::of(keymap) => Some(name),
             Some(_) => None,
             // A name set without a snapshot (a host that fills the field itself) is taken as is.
             None => Some(name),
@@ -545,6 +691,9 @@ pub fn load_keymap(world: &mut World) {
         .and_then(EditorConfigPaths::keymap_file);
     let mut store = KeymapStore {
         loaded: true,
+        read_only: world
+            .get_resource::<EditorConfigPaths>()
+            .and_then(EditorConfigPaths::refused_text),
         ..Default::default()
     };
     let session = world.get_resource::<CommandKeymap>().cloned().unwrap_or_default();
@@ -554,6 +703,7 @@ pub fn load_keymap(world: &mut World) {
             Ok(Some(read)) => {
                 keymap = read.keymap;
                 keymap.recording = session.recording;
+                keymap.recording_mouse = session.recording_mouse;
                 store.unknown = read.unknown;
                 store.problems = read.problems.iter().map(KeymapProblem::message).collect();
             }
@@ -575,10 +725,12 @@ pub fn load_keymap(world: &mut World) {
         }
     }
     // Saved = the file's bindings, so session bindings layered on top below are written.
-    store.saved = keymap.bindings.clone();
-    store.saved_scopes = keymap.scopes.clone();
+    store.note_saved(&keymap);
     for (&id, &chord) in &session.bindings {
         let _ = keymap.bind_in(id, chord, session.scope_of(id));
+    }
+    for (&id, binding) in &session.mouse {
+        let _ = keymap.bind_mouse(id, binding.chord, binding.scope);
     }
     world.insert_resource(keymap);
     world.insert_resource(store);
@@ -590,7 +742,7 @@ pub fn load_keymap(world: &mut World) {
 ///
 /// The file cannot be read, does not parse, or is from a newer editor.
 pub fn read_keymap_file(path: &Path) -> Result<Option<KeymapRead>, KeymapError> {
-    match std::fs::read_to_string(path) {
+    match regia_core::regular_file::read_to_string(path) {
         Ok(text) => parse_keymap(&text).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(KeymapError::Io(format!("cannot read {}: {e}", path.display()))),
@@ -612,17 +764,14 @@ pub fn persist_keymap(world: &mut World) -> bool {
     let Some(store) = world.get_resource::<KeymapStore>() else {
         return false;
     };
-    if (store.saved == keymap.bindings && store.saved_scopes == keymap.scopes) || store.read_only.is_some() {
+    if store.holds(keymap) || store.read_only.is_some() {
         return false;
     }
     let text = keymap_to_text(keymap, &store.unknown);
-    let bindings = keymap.bindings.clone();
-    let scopes = keymap.scopes.clone();
     let result = crate::level_io::write_atomic(&path, text.as_bytes());
     let mut store = store.clone();
     // A failed write is not retried every frame: the next change tries again.
-    store.saved = bindings;
-    store.saved_scopes = scopes;
+    store.note_saved(keymap);
     store.last_error = result.as_ref().err().cloned();
     if let Err(err) = &result {
         tracing::warn!(target: "regia_editor", "keymap not saved: {err}");
@@ -775,6 +924,14 @@ pub fn builtin_scope(id: &str) -> ShortcutScope {
 /// Commands whose built-in shortcut the palette's dispatcher runs itself (the other built-in
 /// shortcuts are read by their panel). F1 (`help.context`) works in every scope, typing included.
 pub const DISPATCHED_BUILTINS: &[&str] = &["help.context"];
+
+/// Whether the dispatcher or the held-key test matches command `id`'s built-in shortcut, so that
+/// [`PHYSICAL_KEYS_PREF`] applies to it; a panel reads the other built-in shortcuts itself.
+pub(crate) fn is_dispatched(id: &str) -> bool {
+    DISPATCHED_BUILTINS.contains(&id)
+        || HOLD_COMMANDS.contains(&id)
+        || crate::command_palette::GLOBAL_SHORTCUT_COMMANDS.contains(&id)
+}
 
 /// The panel whose tab had keyboard focus in the last drawn frame; the shell writes it, the
 /// dispatcher reads it to pick the scope.
@@ -1571,8 +1728,8 @@ pub fn press_uses(
         .collect()
 }
 
-/// `editor.keymap_match { press, position?, physical?, os? }`: what a key press records in the
-/// shortcut editor and which commands it fires.
+/// `editor.keymap_match { press, position?, physical?, letter_positions?, os? }`: what a key press
+/// records in the shortcut editor and which commands it fires.
 fn keymap_match(
     world: &mut World,
     params: &serde_json::Value,
@@ -1615,21 +1772,39 @@ fn keymap_match(
         .get("physical")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or_else(|| physical_keys(world));
+    let letters = params
+        .get("letter_positions")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| crate::letter_keys::letter_positions(world));
     let modifiers = press_modifiers(press, os);
+    // The input hook gives a press its key before anything reads it (`crate::letter_keys`).
+    let key = if letters {
+        crate::letter_keys::letter_key(press.key, position, modifiers)
+    } else {
+        press.key
+    };
     let keymap = world.get_resource::<CommandKeymap>().cloned().unwrap_or_default();
-    let recorded = recorded_chord(press.key, position, modifiers, physical);
-    let mut fires = press_uses(&keymap, press.key, position, modifiers, physical)
+    let recorded = recorded_chord(key, position, modifiers, physical).label();
+    let label = crate::letter_keys::LabelRule {
+        letters,
+        physical,
+        ..crate::letter_keys::LabelRule::of(world)
+    }
+    .relabel(&recorded, true);
+    let mut fires = press_uses(&keymap, key, position, modifiers, physical)
         .iter()
         .map(|u| serde_json::json!({ "id": u.id, "scope": u.scope.name(), "user": u.user }))
         .collect::<Vec<_>>();
     fires.extend(
-        crate::extension::actions::matching_shortcuts(world, press.key, position, modifiers, physical)
+        crate::extension::actions::matching_shortcuts(world, key, position, modifiers, physical)
             .into_iter()
             .map(|(id, user)| serde_json::json!({ "id": id, "scope": "global", "user": user })),
     );
     Ok(serde_json::json!({
         "physical_keys": physical,
-        "recorded": recorded.label(),
+        "letter_positions": letters,
+        "recorded": recorded,
+        "label": label,
         "fires": fires,
     }))
 }
@@ -1777,7 +1952,7 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.keymap_match",
                 tool: "keymap_match",
-                description: "What a key press records in the shortcut editor and which commands it fires. press is the chord the layout produced; position is the key at the same place on a US layout. With shortcuts matched by key position (the keymap.physical_keys preference, or physical) the position decides, so a binding works on the same keys on any layout. os picks the primary modifier (Cmd on macos, Ctrl on other); the stored chord spells it Ctrl on both. bad_binding, bad_key or bad_os for a bad parameter.",
+                description: "What a key press records in the shortcut editor and which commands it fires. press is the chord the layout produced; position is the key at the same place on a US layout. Without Ctrl or Cmd a letter key counts as the key at its position (the keymap.letter_positions preference, or letter_positions). With shortcuts matched by key position (the keymap.physical_keys preference, or physical) the position decides for every chord, so a binding works on the same keys on any layout. recorded uses US key names; label names the key the user's layout prints (editor.keyboard_labels). os picks the primary modifier (Cmd on macos, Ctrl on other); the stored chord spells it Ctrl on both. bad_binding, bad_key or bad_os for a bad parameter.",
                 params: &[
                     ParamSchema {
                         name: "press",
@@ -1798,13 +1973,19 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, Handler)> {
                         description: "Match by key position. Default: the keymap.physical_keys preference.",
                     },
                     ParamSchema {
+                        name: "letter_positions",
+                        kind: "boolean",
+                        required: false,
+                        description: "Match letters without Ctrl or Cmd by key position. Default: the keymap.letter_positions preference.",
+                    },
+                    ParamSchema {
                         name: "os",
                         kind: "string",
                         required: false,
                         description: "\"macos\" or \"other\" (also linux, windows): which key the primary modifier is. Default: this machine.",
                     },
                 ],
-                result: "{ physical_keys, recorded, fires: [{ id, scope, user }] }",
+                result: "{ physical_keys, letter_positions, recorded, label, fires: [{ id, scope, user }] }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2063,16 +2244,16 @@ mod tests {
     }
 
     #[test]
-    fn scoped_bindings_round_trip_through_the_v1_file() {
+    fn scoped_bindings_round_trip_through_the_file() {
         let mut k = CommandKeymap::default();
         k.bind_in("view.toggle_grid", chord("X"), ShortcutScope::Viewport)
             .unwrap();
         k.bind_in("view.toggle_labels", chord("X"), ShortcutScope::Timeline)
             .unwrap();
         k.bind("view.toggle_realtime", chord("Ctrl+G")).unwrap();
-        let text = keymap_to_text(&k, &BTreeMap::new());
+        let text = keymap_to_text(&k, &UnknownBindings::default());
         assert!(text.contains("\"viewport:view.toggle_grid\""), "{text}");
-        assert!(text.contains("format_version: 1"), "{text}");
+        assert!(text.contains("format_version: 2"), "{text}");
         let read = parse_keymap(&text).unwrap();
         assert!(read.problems.is_empty(), "{:?}", read.problems);
         assert_eq!(read.keymap.bindings, k.bindings);
@@ -2080,7 +2261,7 @@ mod tests {
         // An unknown scope is kept for write-back, like an unknown command.
         let read =
             parse_keymap(r#"(format_version: 1, bindings: { "wing:view.toggle_grid": "X" })"#).unwrap();
-        assert!(read.unknown.contains_key("wing:view.toggle_grid"));
+        assert!(read.unknown.keys.contains_key("wing:view.toggle_grid"));
         // A safety key in a scope is dropped with a problem.
         let read =
             parse_keymap(r#"(format_version: 1, bindings: { "viewport:view.toggle_grid": "Ctrl+S" })"#)
@@ -2330,7 +2511,10 @@ mod tests {
         let read = parse_keymap(text).unwrap();
         assert_eq!(read.keymap.bindings.len(), 1);
         assert_eq!(
-            read.unknown.get("viewport:view.toggle_grid").map(String::as_str),
+            read.unknown
+                .keys
+                .get("viewport:view.toggle_grid")
+                .map(String::as_str),
             Some("X")
         );
         let back = keymap_to_text(&read.keymap, &read.unknown);
@@ -2396,5 +2580,130 @@ mod tests {
                 .any(|c| c.shadows.contains("macOS app shortcut")),
             "{other_conflicts:?}"
         );
+    }
+
+    fn mouse(text: &str) -> MouseChord {
+        MouseChord::parse(text).unwrap()
+    }
+
+    #[test]
+    fn mouse_entries_this_editor_does_not_know_are_written_back() {
+        let text = r#"(format_version: 2, bindings: {}, mouse: {
+            "later.command": "MouseBack",
+            "wing:view.toggle_grid": "MouseForward",
+            "outliner:view.toggle_grid": "Ctrl+MouseBack",
+            "view.toggle_labels": "Ctrl+MouseBack",
+            "view.toggle_realtime": "MouseLeft",
+        })"#;
+        let read = parse_keymap(text).unwrap();
+        let kinds: Vec<&str> = read.problems.iter().map(KeymapProblem::kind).collect();
+        assert_eq!(kinds, ["unknown_command", "bad_mouse", "unknown_command"]);
+        assert_eq!(read.keymap.mouse.len(), 2, "one button in two scopes");
+        let back = parse_keymap(&keymap_to_text(&read.keymap, &read.unknown)).unwrap();
+        assert_eq!(back.keymap, read.keymap);
+        assert_eq!(back.unknown, read.unknown);
+        assert_eq!(
+            back.unknown.mouse.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["later.command", "wing:view.toggle_grid"]
+        );
+    }
+
+    #[test]
+    fn a_mouse_shortcut_is_saved_and_kept_by_a_preset() {
+        let dir = regia_test_utils::unique_temp_dir("keymap-mouse");
+        let mut world = World::new();
+        world.insert_resource(EditorConfigPaths::at(&dir));
+        load_keymap(&mut world);
+        assert!(!persist_keymap(&mut world), "nothing changed");
+        world
+            .resource_mut::<CommandKeymap>()
+            .bind_mouse("view.toggle_grid", mouse("MouseBack"), ShortcutScope::Global)
+            .unwrap();
+        assert!(persist_keymap(&mut world), "a mouse shortcut alone is a change");
+        assert!(!persist_keymap(&mut world));
+        let path = world.resource::<EditorConfigPaths>().keymap_file().unwrap();
+        let read = read_keymap_file(&path).unwrap().unwrap();
+        assert_eq!(read.keymap.mouse, world.resource::<CommandKeymap>().mouse);
+
+        save_preset(&mut world, "Mouse").unwrap();
+        apply_preset(&mut world, "Default").unwrap();
+        assert!(world.resource::<CommandKeymap>().mouse.is_empty());
+        apply_preset(&mut world, "Mouse").unwrap();
+        assert_eq!(world.resource::<CommandKeymap>().mouse, read.keymap.mouse);
+        assert_eq!(KeymapStore::active_preset_in(&world).as_deref(), Some("Mouse"));
+        world
+            .resource_mut::<CommandKeymap>()
+            .unbind_mouse("view.toggle_grid");
+        assert_eq!(KeymapStore::active_preset_in(&world), None, "edited since");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The default of a command moved after the user bound it: the saved key still counts, and the
+    /// new default shows only without one.
+    #[test]
+    fn a_saved_key_outlives_a_changed_default() {
+        let read = parse_keymap(r#"(format_version: 1, bindings: { "edit.undo": "Alt+Z" })"#).unwrap();
+        let mut changed = find("edit.undo").unwrap();
+        changed.shortcut = "Ctrl+Backspace";
+        assert_eq!(read.keymap.shortcut_of(&changed), "Alt+Z");
+        assert_eq!(CommandKeymap::default().shortcut_of(&changed), "Ctrl+Backspace");
+    }
+
+    /// Recording a mouse shortcut through the palette's own handler: the recording press runs
+    /// nothing, Escape clears, another key ends the recording.
+    #[test]
+    fn recording_a_mouse_shortcut_takes_the_button_and_escape_removes_it() {
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        world.insert_resource(CommandKeymap::default());
+        let start = |world: &mut World| {
+            world.resource_mut::<CommandKeymap>().recording_mouse = Some("view.toggle_grid");
+        };
+        let click = |world: &mut World, button, pressed| {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::PointerButton {
+                    pos: egui::pos2(10.0, 10.0),
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                crate::command_palette::show(ui.ctx(), world, false);
+            })
+            .textures_delta
+            .clear();
+        };
+        let bound = |world: &World| {
+            world
+                .resource::<CommandKeymap>()
+                .mouse
+                .get("view.toggle_grid")
+                .copied()
+        };
+        let grid_ran = |world: &World| {
+            world
+                .get_resource::<crate::viewport::ViewportSettings>()
+                .is_some()
+        };
+
+        start(&mut world);
+        click(&mut world, egui::PointerButton::Middle, true);
+        assert_eq!(bound(&world), None, "the middle button counts on its release");
+        click(&mut world, egui::PointerButton::Middle, false);
+        assert_eq!(bound(&world).unwrap().chord, mouse("MouseMiddle"));
+        assert_eq!(world.resource::<CommandKeymap>().recording_mouse, None);
+        assert!(!grid_ran(&world), "the recording click ran nothing");
+
+        start(&mut world);
+        press(&ctx, &mut world, egui::Key::K, 5.0);
+        assert_eq!(world.resource::<CommandKeymap>().recording_mouse, None);
+        assert!(bound(&world).is_some(), "another key changes nothing");
+
+        start(&mut world);
+        press(&ctx, &mut world, egui::Key::Escape, 6.0);
+        assert_eq!(bound(&world), None);
+        assert!(!grid_ran(&world));
     }
 }

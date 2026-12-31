@@ -170,3 +170,62 @@ fn touch_pointer_suppresses_the_hover_layer() {
     settle(&mut app);
     assert_eq!(themed(&app, e).border_color, Some(hover));
 }
+
+/// § 3 "Tree": 16 px per level at comfortable density, 12 px at compact.
+#[test]
+fn tree_indent_follows_density() {
+    let mut app = ui_app();
+    let root = app
+        .world_mut()
+        .spawn((
+            UiRoot {
+                scale_mode: ScaleMode::ConstantPixelSize,
+                ..Default::default()
+            },
+            NodeStyle::new(Style {
+                size: [Dimension::Percent(100.0), Dimension::Percent(100.0)],
+                ..Default::default()
+            }),
+        ))
+        .id();
+    let specs = [regia_ui::tree::TreeSpec {
+        label: "Root".to_owned(),
+        children: vec![regia_ui::tree::TreeSpec {
+            label: "Child".to_owned(),
+            children: Vec::new(),
+        }],
+    }];
+    let tree =
+        regia_ui::parity_widgets::spawn_tree_view(&mut app.world_mut().commands(), root, &specs, 200.0)
+            .expect("tree");
+    app.world_mut().flush();
+    app.world_mut()
+        .get_mut::<regia_ui::tree::UiTree>(tree)
+        .expect("tree nodes")
+        .expand(0);
+    settle(&mut app);
+    assert_eq!(label_step(&mut app), 16.0, "comfortable");
+    app.insert_resource(UiDensity::Compact);
+    settle(&mut app);
+    assert_eq!(label_step(&mut app), 12.0, "compact");
+    app.insert_resource(UiDensity::Comfortable);
+    settle(&mut app);
+    assert_eq!(label_step(&mut app), 16.0, "comfortable again");
+}
+
+/// How far the `Child` row's label starts to the right of the `Root` row's.
+fn label_step(app: &mut App) -> f32 {
+    let world = app.world_mut();
+    let mut q = world.query::<(&regia_ui::text::Text, &ComputedNode)>();
+    let left = |name: &str, world: &World, q: &mut QueryState<(&regia_ui::text::Text, &ComputedNode)>| {
+        q.iter(world)
+            .find(|(text, _)| {
+                text.spans
+                    .first()
+                    .is_some_and(|s| matches!(&s.content, regia_ui::text::TextContent::Lit(t) if t == name))
+            })
+            .map(|(_, node)| node.rect[0])
+            .unwrap_or_else(|| panic!("no row {name}"))
+    };
+    left("Child", world, &mut q) - left("Root", world, &mut q)
+}

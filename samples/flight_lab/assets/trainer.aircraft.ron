@@ -1,8 +1,8 @@
-// The flight lab's plane (`.aircraft.ron` v1, ADR-3374, docs/formats/aircraft-ron.md): a 1000 kg
+// The flight lab's plane (`.aircraft.ron` v2, ADR-3374, docs/formats/aircraft-ron.md): a 1000 kg
 // high-wing trainer. The same numbers are `regia_physics::aero::trainer()`; tests/acceptance.rs keeps
 // them equal. Axes: forward -Z, right +X, up +Y; the body origin is the center of mass.
 (
-    format_version: 1,
+    format_version: 2,
     name: "trainer",
     config: (
         mass: 1000.0,

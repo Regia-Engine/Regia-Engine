@@ -173,7 +173,7 @@ fn seq08_shot_thumbnails_refresh_and_stale_tracking() {
     let initial = {
         let panel = world.remove_resource::<SeqCurvePanel>().expect("panel");
         let timeline = world.remove_resource::<SeqTimeline>().expect("timeline");
-        let state = state_json(&mut world, &panel, &timeline);
+        let state = state_json(&mut world, &panel, &timeline, None);
         world.insert_resource(panel);
         world.insert_resource(timeline);
         state

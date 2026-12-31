@@ -10,7 +10,7 @@
 //! during process exit (without the hook the process exits with the job still running and the
 //! guard never drops).
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 
 use std::path::PathBuf;
 use std::process::Command;

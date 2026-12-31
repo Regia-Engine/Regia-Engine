@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value};
 
-use crate::hash::{hex_encode, sha256_file};
+use crate::hash::release_checksum;
 use crate::tar::{self, MemberKind};
 use crate::{ChunkCodec, ChunkError, DEFAULT_MAX_CHUNK_BYTES, ZstdCli};
 
@@ -367,7 +367,7 @@ fn load_json(path: &Path, problems: &mut Vec<VerifyProblem>) -> Option<ManifestR
         .to_string();
     let stem = file_name.strip_suffix(".json").unwrap_or(&file_name).to_string();
     let (file_platform, file_tier) = filename_platform_tier(&file_name);
-    let text = match fs::read_to_string(path) {
+    let text = match regia_core::regular_file::read_to_string(path) {
         Ok(text) => text,
         Err(err) => {
             problems.push(problem(
@@ -702,8 +702,8 @@ fn canonical_sidecar(dir: &Path, own: &Path, row: &ManifestRow) -> Option<BTreeM
     if !path.is_file() {
         return None;
     }
-    let actual = hash_file(&dir.join(&row.file_name)).ok()?;
-    let text = fs::read_to_string(&path).ok()?;
+    let actual = release_checksum(&dir.join(&row.file_name)).ok()?;
+    let text = regia_core::regular_file::read_to_string(&path).ok()?;
     let seen = sidecar_map(&text).ok()?;
     if seen
         .get("release-chunks.json")
@@ -738,7 +738,7 @@ fn check_fallback_sidecar(
     if !target.is_file() {
         return;
     }
-    match hash_file(&target) {
+    match release_checksum(&target) {
         Ok(actual) if actual != *listed => problems.push(problem(
             "sidecar_sha256",
             format!(
@@ -772,7 +772,7 @@ fn check_own_sidecar(
         ));
         return;
     }
-    let text = match fs::read_to_string(sidecar) {
+    let text = match regia_core::regular_file::read_to_string(sidecar) {
         Ok(text) => text,
         Err(err) => {
             problems.push(problem(
@@ -829,7 +829,7 @@ fn check_own_sidecar(
         if !target.is_file() {
             continue;
         }
-        match hash_file(&target) {
+        match release_checksum(&target) {
             Ok(actual) if &actual != listed => problems.push(problem(
                 "sidecar_sha256",
                 format!("{name}: sha256 mismatch with {sidecar_name} (sidecar {listed}, actual {actual})"),
@@ -883,7 +883,7 @@ fn load_tsv(path: &Path, owner: &str, problems: &mut Vec<VerifyProblem>) -> Opti
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("manifest.tsv");
-    let text = match fs::read_to_string(path) {
+    let text = match regia_core::regular_file::read_to_string(path) {
         Ok(text) => text,
         Err(err) => {
             problems.push(problem(
@@ -1148,9 +1148,7 @@ fn check_assets(
     let mut existing = BTreeMap::new();
     for row in rows {
         for chunk in &row.chunks {
-            let plain =
-                Path::new(&chunk.asset).file_name().and_then(|n| n.to_str()) == Some(chunk.asset.as_str());
-            if !plain || unsafe_reason(&chunk.asset).is_some() {
+            if crate::names::unsafe_name(&chunk.asset).is_some() {
                 problems.push(problem(
                     "unsafe_path",
                     format!(
@@ -1181,6 +1179,17 @@ fn check_assets(
                     continue;
                 }
             };
+            // Such a file is not hashed. `check_directory` names the `.tar.zst` ones, listed or not.
+            if actual > DEFAULT_MAX_CHUNK_BYTES && !chunk.asset.ends_with(".tar.zst") {
+                problems.push(problem(
+                    "archive_too_large",
+                    format!(
+                        "asset {} is {actual} bytes, over the {DEFAULT_MAX_CHUNK_BYTES} byte limit",
+                        chunk.asset
+                    ),
+                    &row.file_name,
+                ));
+            }
             existing.insert(chunk.asset.clone(), asset_path);
             let differs = i64::try_from(actual).ok() != Some(chunk.size);
             if differs {
@@ -1210,16 +1219,25 @@ fn check_hashes(
             let Some(path) = existing.get(&chunk.asset) else {
                 continue;
             };
-            let Ok(meta) = fs::metadata(path) else {
-                continue;
+            let meta = match fs::metadata(path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    problems.push(problem(
+                        "io_error",
+                        format!("{}: {err}", path.display()),
+                        &row.file_name,
+                    ));
+                    continue;
+                }
             };
+            // Reported as `archive_too_large`, so skipping the hash does not pass the file.
             if meta.len() > DEFAULT_MAX_CHUNK_BYTES {
                 continue;
             }
             let actual = if let Some(hit) = cache.get(&chunk.asset) {
                 hit.clone()
             } else {
-                match hash_file(path) {
+                match release_checksum(path) {
                     Ok(hex) => {
                         cache.insert(chunk.asset.clone(), hex.clone());
                         hex
@@ -1244,10 +1262,12 @@ fn check_hashes(
     }
 }
 
+/// What the manifests that list one asset with one file list say about it. They can disagree, so every distinct
+/// hash is kept and checked.
 struct MemberExpect {
     paths: Vec<String>,
-    hashes: BTreeMap<String, String>,
-    content_key: String,
+    hashes: BTreeMap<String, BTreeSet<String>>,
+    content_keys: BTreeSet<String>,
 }
 
 fn check_deep(rows: &[ManifestRow], existing: &BTreeMap<String, PathBuf>, problems: &mut Vec<VerifyProblem>) {
@@ -1263,18 +1283,19 @@ fn check_deep(rows: &[ManifestRow], existing: &BTreeMap<String, PathBuf>, proble
                 .or_insert_with(|| MemberExpect {
                     paths,
                     hashes: BTreeMap::new(),
-                    content_key: String::new(),
+                    content_keys: BTreeSet::new(),
                 });
             for file in &chunk.files {
                 if let Some(sha) = &file.sha256 {
                     entry
                         .hashes
                         .entry(file.path.clone())
-                        .or_insert_with(|| sha.clone());
+                        .or_default()
+                        .insert(sha.clone());
                 }
             }
-            if entry.content_key.is_empty() && !chunk.content_key.is_empty() {
-                entry.content_key.clone_from(&chunk.content_key);
+            if !chunk.content_key.is_empty() {
+                entry.content_keys.insert(chunk.content_key.clone());
             }
         }
     }
@@ -1293,12 +1314,15 @@ fn check_deep(rows: &[ManifestRow], existing: &BTreeMap<String, PathBuf>, proble
         match outcome {
             Ok(inspected) => {
                 compare_members(asset, expect, inspected, problems);
-                if !expect.content_key.is_empty() && expect.content_key != inspected.content_key {
+                for listed in &expect.content_keys {
+                    if *listed == inspected.content_key {
+                        continue;
+                    }
                     problems.push(problem(
                         "content_key_mismatch",
                         format!(
-                            "asset {asset} content_key is {}, manifest lists {}",
-                            inspected.content_key, expect.content_key
+                            "asset {asset} content_key is {}, manifest lists {listed}",
+                            inspected.content_key
                         ),
                         "",
                     ));
@@ -1333,7 +1357,7 @@ fn inspect_archive(asset: &Path) -> Result<Inspected, ChunkError> {
     let _guard = TempFile(temp.clone());
     ZstdCli::standard().decompress_file(asset, &temp)?;
     let members = tar::read_members(&temp)?;
-    let content_key = hex_encode(&sha256_file(&temp)?);
+    let content_key = release_checksum(&temp)?;
     let mut names = Vec::new();
     let mut file_sha256 = BTreeMap::new();
     for member in members {
@@ -1382,11 +1406,11 @@ fn compare_members(
             "",
         ));
     }
-    for (path, listed) in &expect.hashes {
+    for (path, hashes) in &expect.hashes {
         let Some(actual) = inspected.file_sha256.get(path) else {
             continue;
         };
-        if actual != listed {
+        for listed in hashes.iter().filter(|listed| *listed != actual) {
             problems.push(problem(
                 "member_sha256",
                 format!("asset {asset} member {path} sha256 is {actual}, manifest lists {listed}"),
@@ -1432,10 +1456,6 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
-}
-
-fn hash_file(path: &Path) -> Result<String, ChunkError> {
-    Ok(hex_encode(&sha256_file(path)?))
 }
 
 fn check_group_gaps(row: &ManifestRow, problems: &mut Vec<VerifyProblem>) {

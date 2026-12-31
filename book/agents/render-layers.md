@@ -11,8 +11,8 @@ loses focus. The grid then shows `Interior` instead of `Layer 3`. Unnamed bits s
 
 Names are labels only. Scenes store masks as numbers, so a rename changes no scene, and a rename is not an undo
 step (rename back to undo). The file is created on the first name and rewritten in canonical RON (comments are lost).
-The editor reads the file again when its modification time changes, so a hand edit or a revision-control update shows
-on the next frame.
+The editor reads the file again when its contents change, so a hand edit or a revision-control update shows on the next
+frame, also when it kept the modification time.
 
 ## `editor.render_layers_get`
 

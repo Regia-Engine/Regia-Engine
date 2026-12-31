@@ -38,6 +38,19 @@ text assets, self-describing types, deterministic capture.
 - **Transport:** WebSocket on `127.0.0.1` (random port written to `.regia/agent/endpoint.json`) or
   Unix socket / Windows named pipe; bearer token in `.regia/agent/token` (0600). Android dev builds:
   same server, reached via `adb forward`.
+- **Limits (ADR-16022):** each listener bounds the handshake (2 s and 1 MiB), the time one request takes to arrive
+  (60 s), the time a client takes to accept one reply (60 s), the time without a request (30 min) and the
+  connections open at once (16). A client over one of them is disconnected or refused with a stable code;
+  `agent.transport` reports the limits and counters (`book/agents/transport-limits.md`).
+- **Named port (ADR-16022):** `REGIA_AGENT_PORT`, the `AgentTransport` resource or a dedicated server's
+  `--agent=PORT` names the loopback port; 0 takes any free one. An app with a named port prints one stdout line,
+  `regia-agent-listening {"url":…,"port":…,"pid":…,"endpoint_file":…}`, after it wrote `endpoint.json`. A named
+  port in use starts no server. Without a name the port is random and nothing is printed.
+- **Scene render service (ADR-16819):** `regia render --camera|--request` renders a scene, a camera move and output
+  settings to frames or a video without an editor. `regia render --serve` answers the same requests at
+  `/v1/renders`: loopback unless `--allow-remote`, a bearer token on every request, a body limit, the ADR-16022
+  deadlines and connection cap, and output paths confined like `render.out_start` `out`. `render.scene` is the
+  same request in a running app, for the open scene (`book/agents/scene-render.md`).
 - **MCP adapter:** `regia mcp [--project DIR] [--attach|--headless]` runs an MCP server over stdio (and
   Streamable HTTP with `--http`) using `rmcp` (official Rust MCP SDK, Apache-2.0, add in M2). It attaches
   to a running editor or starts a **headless editor** (`regia editor --headless`: full editor, offscreen
@@ -50,7 +63,7 @@ text assets, self-describing types, deterministic capture.
 ## 3. Tool surface
 
 Names below are MCP tool names (JSON-RPC methods use the same names with `.` separators).
-A method applies `dry_run: true` only when its schema lists that parameter: the handler returns the preview and does not apply the edit. The dispatcher also skips the change log for a successful `edit_scene` call whose schema lists `dry_run` and whose params set it to true, or whose result has `applied: false` (before ADR-5628 it skipped any call that set the flag, so an edit applied by a method without `dry_run` left no record). A mutating method whose schema does not list `dry_run` (for example `nav.add_obstacle`) ignores the flag, applies the change, and returns its normal result. It does not return a diff or an undo id.
+A method applies `dry_run: true` only when its schema lists that parameter: the handler returns the preview and does not apply the edit. The dispatcher also skips the change log for a successful `edit_scene` call whose schema lists `dry_run` and whose params set it to true, or whose result has `applied: false` (before ADR-5628 it skipped any call that set the flag, so an edit applied by a method without `dry_run` left no record). A method whose schema does not list `dry_run` (for example `nav.add_obstacle`) refuses the flag as an unknown key and applies nothing ("Unknown parameter keys" below, ADR-16775). A successful edit does not return a diff or an undo id.
 
 *Status (ADR-5628, conformance audit 2026-11-10).* The names in §§ 3.1 to 3.7 describe the surface; the
 shipped JSON-RPC methods are listed in `book/reference/agent-methods.md` (generated from
@@ -154,7 +167,8 @@ directory and no ledger file. `book/agents/report-outbox.md` defines the result.
 
 ### 3.8 Resources (MCP)
 `regia://project`, `regia://scene/current` (RON), `regia://types/{path}`, `regia://assets/{id}`,
-`regia://logs/recent`, `regia://guide/{topic}`, `regia://protocol/schema.json`.
+`regia://logs/recent`, `regia://guide/{topic}`, `regia://protocol/schema.json`, and `regia://documents/{id}` for each
+document open in the editor (ADR-16904, below).
 
 ### 3.9 Editor UI parity (as built, ADR-7307)
 Every editor button, menu item, toggle and checkbox has an agent path: the action registry
@@ -162,7 +176,8 @@ Every editor button, menu item, toggle and checkbox has an agent path: the actio
 classified row of `crates/regia_editor/agent-parity-allow.ron` (method, `editor.command` id, os_dialog,
 confirm, view_only, or gap for the follow-up list). The `agent_parity_scan` test fails on an unclassified
 control, and on a `gap` row its commented `KNOWN_GAPS` list does not name with a follow-up (ADR-7452; the
-scan also counts the `a11y_audit::glyph_button(`/`bare_checkbox(` call sites); `editor.actions { panel?,
+scan also counts the call sites of `a11y_audit::glyph_button(`/`bare_checkbox(` and of the themed controls in `icons` and
+`controls`); `editor.actions { panel?,
 class? }` lists both. `cargo xtask editor-agent-coverage` (run by
 `book-check`) holds every editor method to § 4's rules from `docs/api-snapshots/editor-agent-methods.txt`.
 As built (ADR-7747): value editors are scanned too (drag values, combo boxes, selectable values, sliders, text
@@ -172,8 +187,15 @@ Inspector's widgets are `method` rows via `editor.set_property`. A `confirm` row
 level's changed-on-disk prompt is `editor.level_reload_resolve`.
 
 ## 4. Agent-quality requirements on the rest of the engine
-- **Error messages** carry a stable code (`F0412`), the offending asset/entity/path, and a fix hint;
-  `explain_error` returns the long form.
+- **Error messages** carry a stable code, the offending asset/entity/path, and a fix hint;
+  `explain_error` returns the long form. The code is in `data.error_code` and is a row of one table,
+  `regia_agent::error_codes` (ADR-16828): a row is never renumbered, changed, reused or removed, new
+  ones are added, and `error_codes::ALIASES` keeps old names. `data.code` keeps the value it had before
+  the table. `tests/snapshots/error_codes.txt` locks the rows, and a scan test holds every code the
+  engine writes or a method lists to the table.
+- **An edit that changes nothing records no undo step** (ADR-16828): `EditorCommand::changes_nothing`
+  compares the state before and after, and the undo stack skips such a command. It keeps the redo
+  branch, the seal and the unsaved mark. A command that cannot tell records its step.
 - **Canonical text output** for all RON writers (§ 1) — enforced by a round-trip test per asset type.
 - **No hidden state:** every editor-visible property is reachable through reflection; editor-only UI
   state that matters (selection, active level, play state) is queryable.
@@ -205,12 +227,17 @@ level's changed-on-disk prompt is `editor.level_reload_resolve`.
   `config/provenance.ron` (ADR-2428); `editor.asset_provenance` reads an asset's record and its policy findings.
 - **Audit log:** `.regia/agent/audit.jsonl` — one JSON object per call with `seq`, `frame`,
   `unix_ms`, `method`, `params_hash`, `outcome`, `error_code`, `duration_us` and `client`.
-  There is no result summary. Hosts with undo history include `undo_entry` when an `edit_scene`
+  `error_code` is set for every call that did not succeed (ADR-16828). There is no result summary. Hosts
+  with undo history include `undo_entry` when an `edit_scene`
   call creates an entry (ADR-11271); `editor.undo_to` addresses retained applied entries by that stable session-local id.
 - **Sandbox:** request paths use the project root and each method's documented explicit roots
   (see `book/agents/safety.md`); the shared output/replay rule also allows the system temp directory.
   The working directory is not an additional root (ADR-7871); it is only the project-root fallback
-  when the host supplies no project. No network access from protocol handlers;
+  when the host supplies no project. A handler opens, creates and renames the file through
+  `regia_agent::confined_fs`, which checks the roots again and compares the open file's identity with the
+  checked path's (`path_swapped`), and refuses to write a file with more than one hard link
+  (`path_hard_link`, ADR-16773). The escapes a path rule must refuse are the rows of
+  `regia_test_utils::path_escapes`. No network access from protocol handlers;
   rate limit (default 50 mutating calls/s) and per-call timeouts. This covers the protocol handlers
   only: `build_game`, `hot_reload`, `run_tests` and generators compile and run project code with the
   owner's privileges, so the `build` and `play` permissions amount to code execution. Grant them only to
@@ -346,11 +373,13 @@ and stable audit undo ids are in `book/agents/agent-panel.md`.
 `regia mcp` and the agent protocol expose the full method table. A small client that wants a
 few tools opts into a compact surface: `regia mcp --compact` (or `[mcp] compact = true` in
 `.regia/agent.toml`) makes `tools/list` answer only three tools plus the always-on essentials, and
-the client drives the rest through them. The full list stays the default for existing clients.
+the client drives the rest through them. Without the flag `tools/list` holds every tool as a short
+entry ("Short tool entries" below).
 
-- `agent.find_tool { query, limit? }` ranks the whole surface — built-in, host and provided
+- `agent.find_tool { query?, limit?, toolset?, tag?, read_only? }` ranks the whole surface — built-in, host and provided
   methods — by method name, MCP tool name, one-line summary, then guide-topic keywords, deterministically
-  and offline (no model calls). It answers `{ tools: [{ name, tool, summary, permission, toolsets }] }`.
+  and offline (no model calls). The filters and the
+  answer are under "Read-only marks and catalogue filters" below.
 - `agent.describe_tool { name }` returns one method's full schema entry plus a guide excerpt
   (`{ topic, summary }` — the guide topic that names the method). `name` is a method name, an MCP
   tool name, or a provided `tool.<id>.<name>`.
@@ -365,3 +394,195 @@ Provided methods of running out-of-process editor tools (ADR-1523, ADR-1554) app
 `agent.schema` and in `find_tool`/`find_methods` under their qualified `tool.<id>.<name>`, with
 description and declared permission, and drop when the tool stops (`regia_agent::ProvidedMethods`,
 refreshed by the editor's `tick_tools`). Page: `book/agents/agent-tools.md`.
+
+### Short tool entries (ADR-16775)
+
+The default `tools/list` of `regia mcp` gives a tool its one-line summary (first sentence, at most 120
+bytes) and an input schema with the parameters' names, types, allowed values and `required` list, for
+built-in and host tools alike. `regia_agent::tool_list` makes both. The tools an agent needs to reach a
+full entry (`tool_list::FULL_ENTRY_TOOLS`) keep theirs. `agent.describe_tool` and `agent.schema` answer
+the full entry. `--full-schemas` or `[mcp] full_schemas = true` lists full entries; compact mode keeps
+its seven full entries. The test `the_default_listing_fits_its_byte_budget` holds the default list to a
+byte budget.
+
+### Read-only marks and catalogue filters (ADR-16775)
+
+`MethodSchema::read_only` is true when `mutating` is false, the permission is `read`, and the method
+carries no other call (`schema::CARRIERS`: `agent.call_tool`, `agent.steps`). It is computed from the
+safety table and never stated by hand. `agent.schema`, `agent.describe_tool`, `agent.find_tool` and
+`plugin.schema` rows carry it as `read_only`, and `tools/list` as the MCP annotation `readOnlyHint`. A
+provided `tool.<id>.<name>` row is always `false`.
+
+`agent.find_tool` filters by `toolset`, `tag` and `read_only`, combined with `query` or alone; one of
+the four must be given. A tag is a guide topic whose text names the method, so it needs no table of its
+own. The answer is `{ tools: [{ name, tool, summary, permission, read_only, toolsets, tags, aliases? }],
+total }`.
+
+### Aliases (ADR-16775)
+
+A renamed method keeps answering to its old name: `schema::ALIASES` for built-in methods, and
+`AgentExtension::alias(old, new)` for a host's. A name is looked up as an alias only when no method has
+it, one hop, and the call then takes every check of its target. A denied target answers an old name as
+it answers an unknown one. `agent.schema` and `tools/list` hold the method once; its row lists the old
+names in `aliases`. A carrier cannot be the target of an alias. An old MCP tool name is an entry of its
+own.
+
+### Unknown parameter keys (ADR-16775)
+
+The dispatcher refuses a key that the method's schema row does not list, before the handler runs:
+`F0002`, the message names the key (and a listed key with a similar name), `data.param` holds it, and
+`data.error_code` is `unknown_param` (ADR-16828). `timeout_ms`
+passes on every method. The methods in `params::OWN_KEY_ERRORS` refuse unknown keys themselves with a
+documented code of their own. A method registered by a plugin is checked by that plugin's
+`params_schema`.
+
+### Reply cap (ADR-16775)
+
+`regia mcp` answers at most `max_reply_bytes` bytes of text per tool reply (default 65536, minimum 4096;
+`--max-reply-bytes`, `[mcp] max_reply_bytes`). A longer reply answers two text blocks: a notice
+`{ capped, reply, total_bytes, offset, next_offset, next }` and the first part, cut between two
+characters; together they fit the cap. `agent.reply_page { reply, offset? }` reads the following parts
+from the session's kept replies (the last 8, 64 MiB together) and does not run the method again. Images
+and resources are not capped, and a WebSocket reply is whole.
+
+### Terrain cover generators (ADR-16080)
+
+`editor.terrain_cover` exposes the Terrain tools' snow/sand/wetness generation, map previews,
+PNG export and paint baking. Generation uses the existing cancellable `terrain_cover:<n>`
+worker jobs; `agent.job_status` sees publication, failure or cancellation. Unchanged input is
+checked before publication. The method requires EditScene; all generator refusals use the
+lowercase `terrain_cover_invalid` code. See `book/agents/terrain-cover.md`.
+
+Terrain rule tools (ADR-16093): `editor.terrain_rules` and `editor.terrain_scatter_rules` share
+configuration, bounded previews, cancellable background apply, stale-input refusal, persistence
+and undo with the terrain panel. Missing optional signals are explicit successful diagnostics.
+See `book/agents/terrain-rules.md`; tests exercise dispatcher permissions, job events,
+`play.wait_until` and `play.expect`, as well as exact material/scatter undo.
+
+### Oriented lag compensation (ADR-16168)
+
+The external-replication client blends rotations on the short arc and angle fields
+(`ExternalInterpolator::set_angle_fields`) the short way around, and `sample_view` returns the view tick for each
+target. The server bounds each reported tick with `external_replication::bounded_view_time` (ADR-16216), and
+`HitHistory::raycast_targets` rewinds each target to its own tick. These are library APIs that a game drives,
+so no protocol method is added. Agents check them with the tests listed on the page:
+`regia_net` integration test `oriented_lag_comp` (hit rate and false positives against what the shooter saw, at 100, 150
+and 250 ms RTT with 3 % loss) and the `orient`, `external_replication` and `history` unit tests. Page:
+`book/agents/net-external-replication.md#oriented-lag-compensation`.
+
+### ECS-free dedicated hosting (ADR-16167)
+
+A game that builds `regia_net` without `ecs` hosts through `session::driver::SessionHostDriver`,
+`SessionClientDriver` and `server_host::HostRelay`, which are plain structs it polls itself. They add no agent methods:
+the `net.server_*` and `net.relay_status` methods belong to `ServerHost` (ecs), which runs the same code. An agent checks
+an ECS-free host through the game's own surface, or through the values those methods report: `HostRelay::report()` is
+the `net.relay_status` result, and `SessionServer` events and counters back `net.server_players`. Errors are
+`join_relay_invalid` and `join_relay_bind_failed` (`HostRelayError::join_error().code()`). Guide topic:
+`net-dedicated-server`, § ECS-free hosting.
+
+### Agent benchmark v2 (ADR-16385)
+
+Status: proposed, not built. Lane AGBENCH2.
+
+The benchmark of § 8 (`bench/agent_tasks/`, `cargo xtask agent-bench`, `book/agents/agent-benchmark.md`) scores
+single-feature tasks once per milestone. It does not test building a small game end to end, does not judge what is on
+screen, and does not record time, tokens or the tool-list mode, so two records cannot be compared. Version 2 adds those
+and keeps every v1 rule: no task is removed or made easier, the oracle and empty proofs still run for every task, the
+call budget stays the task's own, and failures still become protocol or docs issues.
+
+**Capstone tasks.** A capstone starts from the blank template and asks for a small playable game. Its checks are the
+engine's own: the write check reports no `error` finding (`scene.check`, spec 32 § 14), `play.expect` conditions in play,
+and, once the playtest detectors exist (spec 41 § 14), a recorded key track with no dead control, soft lock, script
+error or silent expected emitter. First set of three:
+
+1. `collect-the-coins`: a player, ten pickups, a score shown in the UI, the level ends when all are collected.
+2. `door-and-key`: a key opens a locked door; a goal trigger in the far room ends the level.
+3. `timed-platforms`: a crossing of moving platforms with a respawn on falling.
+
+Each capstone has an oracle like any task. Capstones are scored on their own line; the 80 % bar of § 8 stays computed
+over the single-feature set only, so records before and after v2 stay comparable.
+
+**Screenshot checks.** A check may judge a screenshot by a pixel-region predicate instead of a golden: the region is a
+normalized rect or a UI node's computed screen rect (from `ui.tree` / `ui.query`; if the result lacks the rect the lane
+adds it under the agent result key checklist), and the predicate is a minimum fraction of pixels that differ from a
+background color by more than a tolerance. At least two tasks use one (for example, "the score text is visible in the
+top-left quarter").
+
+**Recorded cost.** Each task report gains `wall_ms` (from the `--serve` start of the task to its `--check-only` call),
+`calls`, `errors` (protocol errors the model's calls returned), and `tokens_in` / `tokens_out` when the runner passes them
+(`--tokens-in`, `--tokens-out`; absent when the client does not report them, never 0). The score record gains
+`regia_version`, `tool_list` (`full`, `compact`, or `toolsets:<names>`), `client`, `model` and totals. A capstone may carry
+a soft `time_budget_s`: going over it is listed in the report, never a failure. No time or token number is compared with
+another engine.
+
+**Trend.** `cargo xtask agent-bench --trend [--json]` reads every record in `bench/agent_scores/` and prints one row each
+(date, Regia version, model, tool list, single-feature pass rate, capstone pass rate, median calls per task, total wall
+time). It flags a pass-rate drop between two consecutive records with the same model and tool list. v1 records print
+with the new columns empty.
+
+**Fixed conditions.** One recorded run per release candidate, same model, same tool-list mode and same host class (a
+headless editor on the build server CPU leg; the test machine when a task needs a card), each task from a fresh scratch project
+through `--serve`. The record names the host class.
+
+**Formats.** `agent-task` goes to v2: optional `kind = "capstone"`, optional `time_budget_s`, and the screenshot predicate
+on a check (`predicate = { region = ..., background = [r, g, b], tolerance = n, min_fraction = f }`). A v1 file reads
+unchanged; a file uses `format_version = 2` only if it uses a new field. Task files live in the engine repository, not in
+user projects, so `regia upgrade-project` is not involved. The score record goes to `format_version = 2` with the new
+fields; v1 records are still read. The lane updates `docs/formats/agent-task.md`, the `agent-task` entry in
+`cargo xtask check-formats` and its sample hashes, and the score record's entry if it has one.
+
+**Agent-guide page.** `book/agents/agent-benchmark.md` gains "Capstone tasks", "Screenshot checks", "Recorded cost" and
+"Trend" sections; COVERAGE rows for the new xtask flags.
+
+**Tests and acceptance.**
+
+1. `cargo xtask agent-bench --oracle`: every task, the three capstones included, passes; `--oracle --empty`: every task
+   fails, capstones included.
+2. A v1 task file and a v1 score record load unchanged; a v2 file with an unknown field is refused.
+3. The screenshot predicate passes on a fixture frame with text in the region and fails on a blank frame.
+4. `--trend` over the existing record plus two synthetic records prints three rows and flags a planted drop.
+5. One recorded model run of the whole v2 set, kept in `bench/agent_scores/` with every new field filled (tokens if the
+   client reports them), and the release note cites its trend row.
+
+**Effort.** One lane, 5–7 h calendar on one work sessions with the build server CPU or mini-pc builds (format v2 and predicate 2 h,
+capstones and their oracles 2–3 h, trend and tests 1 h, build waits), plus a 2–3 h model run of the full set. The
+detector checks join the capstones when spec 41 § 14 lands, as a 1 h follow-up.
+
+**As built (ADR-16402).** The proposal text above stays. The harness follows the deviations in that ADR. Two capstones
+ship (`collect-the-coins`, `door-and-key`). `timed-platforms` waits on moving platforms, a fall respawn and the playtest
+detectors. The screenshot check is expect kind `pixel_region`, unit-tested on a generated PNG; no live screenshot task
+is in the set. Capstone checks use `scene.query_entities` and `play.expect`. Cost fields and `--trend` ship. The
+checked-in model record stays the v1 15-of-25 score. A real model run of the v2 set is owed. `cargo xtask manual` still
+has to refresh the generated format page.
+
+### Catmull-Clark with creases (ADR-15483)
+
+The editor extension registers `editor.model_subdivision` (session modifier settings), `editor.model_crease` (edge and vertex sharpness) and `editor.model_subdivision_preview` (limit positions, normals, geometric tangent frames and deterministic hash). They use the same settings and cache as the modeling toolbar and viewport; crease and modifier changes are undoable. The `subdivision` guide topic and `book/agents/subdivision.md` document parameters, session-only lifetime and error codes. Spec 152 defines geometry and numerical acceptance.
+
+### Open documents and bounded reads (ADR-16904)
+
+- `editor.documents` lists the loaded levels and the open documents of the asset editors: `{ count, documents: [{ id,
+  kind, label, path, dirty }] }`. `editor.document_read { id }` answers one as the text a save would write, unsaved
+  edits included, at most 16 MiB. An id is given at the first listing, kept until the editor closes, and never given to
+  a second document. `regia mcp` adds each one to `resources/list` as `regia://documents/{id}`. Errors:
+  `open_document_unknown`, `open_document_unreadable`, `open_document_too_large`.
+- `editor.seq_timeline_state { from?, to? }` answers one window of the timeline in seconds. Every row stays; keys,
+  sections and shots have their index in the whole sequence.
+- `editor.hierarchy` answers 16 levels below the roots by default and at most 48. A cut node has `truncated: true`.
+- A request that opens more than 127 arrays and objects at once is refused with `json_too_deep` before it is parsed.
+- After a tool grant is added, removed or changed, `editor.recent_projects` answers `null` for the date, engine version
+  and thumbnail of every project opened up to then.
+- `editor.scroll_view { view, instance?, x?, y? }` scrolls the Outliner, the Content Browser or the sequence timeline to
+  a position. The selection stays as it is. Error: `scroll_view_not_drawn`.
+
+`book/agents/agent-resources.md` documents them. The tests are named in `book/COVERAGE.md`.
+
+### Requests that always end (ADR-16903)
+
+- A capture method that needs a drawn frame (`regia_agent::frame_watch` holds the list) answers `no_frame` within 2 s
+  when the app makes no frame progress, and is withdrawn: it never runs later. Not a stall: an app that has not drawn two
+  frames, an app that is answering requests, and a frame in progress when the call's `timeout_ms` is above the limit.
+- A capture of a window that a running app does not present answers `window_hidden`.
+- The handshake has 2 s and 1 MiB in total, in the server and in the Rust client.
+- The answer about a held agent folder or socket names its owner: `pid` and `started_unix_ms`.
+- A readback holds at most 256 MiB (`screenshot_too_large`) and a window readback has 20 s (`readback_timeout`).

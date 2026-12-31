@@ -27,7 +27,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::api_snapshot::STABLE_CRATES;
+use crate::api_snapshot::{MOVED_MODULES, STABLE_CRATES};
 
 /// The ratchet file, relative to the workspace root.
 pub const FLOORS_PATH: &str = "docs/ci/doc-examples.toml";
@@ -265,6 +265,21 @@ pub fn scan_crate(root: &Path, name: &str) -> Result<CrateCounts> {
     Ok(total)
 }
 
+/// Scans a stable crate together with the crates that hold modules moved out of it. A moved module
+/// is still public under the stable crate's path, so its examples count as that crate's items.
+///
+/// # Errors
+/// An unreadable source directory or file.
+pub fn scan_with_moved(root: &Path, name: &str) -> Result<CrateCounts> {
+    let mut total = scan_crate(root, name)?;
+    for (_, sibling) in MOVED_MODULES.iter().filter(|(krate, _)| *krate == name) {
+        let found = scan_crate(root, sibling)?;
+        total.items.compiled += found.items.compiled;
+        total.items.ignored += found.items.ignored + found.crate_level.ignored;
+    }
+    Ok(total)
+}
+
 /// What the check found wrong, one line each.
 pub fn check(file: &RatchetFile, counts: &BTreeMap<String, CrateCounts>) -> Vec<String> {
     let mut problems = Vec::new();
@@ -420,7 +435,7 @@ pub struct Args {
 fn scan_all(root: &Path) -> Result<BTreeMap<String, CrateCounts>> {
     let mut counts = BTreeMap::new();
     for name in STABLE_CRATES {
-        counts.insert((*name).to_string(), scan_crate(root, name)?);
+        counts.insert((*name).to_string(), scan_with_moved(root, name)?);
     }
     Ok(counts)
 }
@@ -580,6 +595,27 @@ pub fn item() {}
         let c = count_source(text, false);
         // Two openings: the first block never closed, the second starts fresh after code.
         assert_eq!(c.items.compiled, 2);
+    }
+
+    #[test]
+    fn an_example_in_a_moved_module_counts_for_the_stable_crate() {
+        let dir = regia_test_utils::unique_temp_dir("doc-examples-moved");
+        let write = |krate: &str, text: &str| {
+            let src = dir.join("crates").join(krate).join("src");
+            std::fs::create_dir_all(&src).expect("the source directory");
+            std::fs::write(src.join("lib.rs"), text).expect("lib.rs");
+        };
+        write("regia_agent", "");
+        for (_, sibling) in MOVED_MODULES.iter().filter(|(k, _)| *k == "regia_agent") {
+            write(sibling, SOURCE);
+        }
+        let siblings = MOVED_MODULES.iter().filter(|(k, _)| *k == "regia_agent").count();
+        let siblings = u32::try_from(siblings).expect("a small count");
+        let c = scan_with_moved(&dir, "regia_agent").expect("the scan");
+        std::fs::remove_dir_all(&dir).expect("the clean-up");
+        assert_eq!(c.crate_level, Counts::default());
+        assert_eq!(c.items.compiled, 3 * siblings);
+        assert_eq!(c.items.ignored, siblings);
     }
 
     fn counts_for_all(per_crate: CrateCounts) -> BTreeMap<String, CrateCounts> {

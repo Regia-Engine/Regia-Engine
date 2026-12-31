@@ -277,6 +277,8 @@ pub mod api {
 }
 
 mod dynamic;
+/// Regia patch (ADR-16433): shutdown-stage timing and the opt-in GPU-teardown leak.
+pub mod regia_exit;
 #[cfg(feature = "validation_canary")]
 mod validation_canary;
 
@@ -284,6 +286,7 @@ mod validation_canary;
 pub use validation_canary::{ValidationCanary, VALIDATION_CANARY};
 
 pub mod pipeline_observer;
+pub mod submit_observer;
 
 pub(crate) use dynamic::impl_dyn_resource;
 pub use dynamic::{

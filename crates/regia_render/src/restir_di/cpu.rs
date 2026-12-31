@@ -11,8 +11,8 @@ use regia_core::glam::{Vec3, Vec4};
 
 use super::{
     CLUSTER_GRID, ManyLight, RestirCamera, RestirDiError, RestirDiSettings, Rng, STREAM_INITIAL,
-    STREAM_SPATIAL, STREAM_TEMPORAL, ShadingInputs, Surface, cluster_of, luminance, shade, supports, target,
-    world_at_uv,
+    STREAM_SPATIAL, STREAM_TEMPORAL, ShadingInputs, Surface, cluster_of, light_tree, luminance, shade,
+    supports, target, world_at_uv,
 };
 
 /// A G-buffer: per pixel, row-major from the top-left.
@@ -219,33 +219,56 @@ pub enum Candidates<'a> {
     All,
     /// The pixel's cluster list, uniformly.
     Clusters(&'a ClusterLists),
+    /// Every light, by power (the tree's power table).
+    Power(&'a light_tree::LightTree),
+    /// A walk down the light tree from the surface, with the defensive power-table mixture.
+    Tree(&'a light_tree::LightTree),
 }
 
 impl Candidates<'_> {
-    /// The list of pixel `(x, y)`: `(count, base, clustered)`.
-    fn list(&self, x: u32, y: u32, g: &GBuffer, camera: &RestirCamera, lights: usize) -> (u32, usize, bool) {
+    /// Draws one candidate light for pixel `pixel` and returns its inverse selection probability
+    /// (the weight multiplier), or `None` when no light can be drawn from here. `surface` is the
+    /// pixel's, whose position and normal the tree walk uses.
+    fn sample(
+        &self,
+        pixel: u32,
+        g: &GBuffer,
+        camera: &RestirCamera,
+        lights: usize,
+        surface: &Surface,
+        rng: &mut Rng,
+    ) -> Option<(u32, f32)> {
         match self {
-            Self::All => (lights as u32, 0, false),
+            Self::All => {
+                if lights == 0 {
+                    return None;
+                }
+                let j = ((rng.next() * lights as f32) as u32).min(lights as u32 - 1);
+                Some((j, lights as f32))
+            }
             Self::Clusters(c) => {
-                let i = (y * g.width + x) as usize;
+                let i = pixel as usize;
                 let uv = [
-                    (x as f32 + 0.5) / g.width as f32,
-                    (y as f32 + 0.5) / g.height as f32,
+                    ((pixel % g.width) as f32 + 0.5) / g.width as f32,
+                    ((pixel / g.width) as f32 + 0.5) / g.height as f32,
                 ];
                 let cid = cluster_of(uv, g.depth[i], camera.near, camera.far) as usize;
-                (
-                    c.counts[cid].min(c.max_per_cluster),
-                    cid * c.max_per_cluster as usize,
-                    true,
-                )
+                let count = c.counts[cid].min(c.max_per_cluster);
+                if count == 0 {
+                    return None;
+                }
+                let base = cid * c.max_per_cluster as usize;
+                let j = ((rng.next() * count as f32) as u32).min(count - 1);
+                Some((c.indices[base + j as usize], count as f32))
             }
-        }
-    }
-
-    fn light(&self, base: usize, j: u32, clustered: bool) -> u32 {
-        match self {
-            Self::Clusters(c) if clustered => c.indices[base + j as usize],
-            _ => j,
+            Self::Power(t) => {
+                let light = t.pick_by_power(rng.next())?;
+                let probability = t.power_probability(light);
+                (probability > 0.0).then_some((light, 1.0 / probability))
+            }
+            Self::Tree(t) => t
+                .draw(surface.position, surface.normal, rng)
+                .map(|(light, p)| (light, 1.0 / p)),
         }
     }
 }
@@ -296,6 +319,21 @@ pub(crate) fn similar(p: &Surface, q: &Surface, settings: &RestirDiSettings) -> 
         && p.normal.dot(q.normal) >= settings.normal_tolerance
 }
 
+/// Each previous light's index in the reordered `lights`, or [`Reservoir::NONE`] where a light
+/// no longer exists: the mapping that keeps a kept reservoir pointing at the same physical light
+/// after the list moves. A light is matched by its record, so two identical lights are
+/// interchangeable and either index is correct.
+fn remap_lights(prev: &[ManyLight], lights: &[ManyLight]) -> Vec<u32> {
+    prev.iter()
+        .map(|old| {
+            lights
+                .iter()
+                .position(|l| l == old)
+                .map_or(Reservoir::NONE, |i| i as u32)
+        })
+        .collect()
+}
+
 /// Brute force: every light's unshadowed contribution summed per pixel.
 #[must_use]
 pub fn brute_force(g: &GBuffer, camera: &RestirCamera, lights: &[ManyLight]) -> Vec<[f32; 3]> {
@@ -335,17 +373,13 @@ pub fn uniform_one_sample(
         .enumerate()
         .map(|(i, s)| {
             let Some(s) = s else { return [0.0; 3] };
-            let (x, y) = (i as u32 % g.width, i as u32 / g.width);
-            let (count, base, clustered) = candidates.list(x, y, g, camera, lights.len());
-            if count == 0 {
-                return [0.0; 3];
-            }
             let mut rng = Rng::new(i as u32, frame, STREAM_INITIAL, seed);
-            let j = ((rng.next() * count as f32) as u32).min(count - 1);
-            let li = candidates.light(base, j, clustered);
+            let Some((li, weight)) = candidates.sample(i as u32, g, camera, lights.len(), s, &mut rng) else {
+                return [0.0; 3];
+            };
             let view = (eye - s.position).normalize_or(Vec3::Y);
             let c = shade(&lights[li as usize], s, view, &g.material(i));
-            c.map(|v| v * count as f32)
+            c.map(|v| v * weight)
         })
         .collect()
 }
@@ -358,6 +392,7 @@ pub struct ReferenceSampler {
     frame: u32,
     prev: Vec<Reservoir>,
     prev_surfaces: Vec<Option<Surface>>,
+    prev_lights: Vec<ManyLight>,
     has_history: bool,
 }
 
@@ -387,6 +422,7 @@ impl ReferenceSampler {
             frame: 0,
             prev: Vec::new(),
             prev_surfaces: Vec::new(),
+            prev_lights: Vec::new(),
             has_history: false,
         })
     }
@@ -418,6 +454,24 @@ impl ReferenceSampler {
         let n = g.len();
         let surfaces = g.surfaces(camera);
         let history = self.has_history && s.temporal && self.prev.len() == n && self.prev_surfaces.len() == n;
+        // A light list that reordered (or partly changed) between frames must not leave a kept
+        // reservoir pointing at whatever light moved into its old slot: remap each kept light to
+        // its new index, and drop the reservoirs whose light is gone.
+        if self.has_history && self.prev_lights.as_slice() != lights {
+            let remap = remap_lights(&self.prev_lights, lights);
+            for r in self.prev.iter_mut() {
+                if r.light != Reservoir::NONE {
+                    // An index past the previous list is a light that is gone.
+                    let m = remap.get(r.light as usize).copied().unwrap_or(Reservoir::NONE);
+                    if m == Reservoir::NONE {
+                        r.light = Reservoir::NONE;
+                        r.w = 0.0;
+                    } else {
+                        r.light = m;
+                    }
+                }
+            }
+        }
         let frame = self.frame;
         let m_initial = s.initial_candidates as f32;
         let mut out = ReferenceFrame {
@@ -436,19 +490,17 @@ impl ReferenceSampler {
                 material: g.material(i),
             };
             let (x, y) = (i as u32 % g.width, i as u32 / g.width);
-            let (count, base, clustered) = candidates.list(x, y, g, camera, lights.len());
             let mut rng = Rng::new(i as u32, frame, STREAM_INITIAL, self.seed);
             let mut w_sum = 0.0f32;
             let mut chosen = Reservoir::NONE;
             for _ in 0..s.initial_candidates {
-                let u = rng.next();
                 let u_pick = rng.next();
-                if count == 0 {
+                let Some((li, weight)) =
+                    candidates.sample(i as u32, g, camera, lights.len(), &surface, &mut rng)
+                else {
                     continue;
-                }
-                let j = ((u * count as f32) as u32).min(count - 1);
-                let li = candidates.light(base, j, clustered);
-                let w = target_of(lights, li, &point) * count as f32;
+                };
+                let w = target_of(lights, li, &point) * weight;
                 w_sum += w;
                 if w > 0.0 && u_pick * w_sum < w {
                     chosen = li;
@@ -581,6 +633,7 @@ impl ReferenceSampler {
         }
         self.prev.clone_from(&out.reservoirs);
         self.prev_surfaces = surfaces;
+        self.prev_lights = lights.to_vec();
         self.has_history = true;
         self.frame += 1;
         Ok(out)
@@ -696,7 +749,7 @@ pub fn evaluate(
     let var = means.iter().map(|m| (m - estimate_mean).powi(2)).sum::<f64>() / (s - 1.0).max(1.0);
     let se = (var / s).sqrt().max(1e-12);
     let (cluster_mean, cluster_max, cluster_overflowed) = match candidates {
-        Candidates::All => (0.0, 0, 0),
+        Candidates::All | Candidates::Power(_) | Candidates::Tree(_) => (0.0, 0, 0),
         Candidates::Clusters(c) => {
             let (mean, max) = c.occupancy();
             (mean, max, c.overflowed)

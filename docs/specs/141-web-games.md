@@ -116,11 +116,27 @@ explain the headers. A plain static host without them remains playable via singl
 Embedded cross-origin/iframe deployments default to single unless isolation,
 permissions policy and user activation are proven. Do not require COEP credentialless.
 
+A page pack (§ 2.4) sends these headers, and `Cross-Origin-Resource-Policy: same-origin`,
+with the single variant too: the page it is embedded in may need isolation (ADR-17446).
+
 Rust owns engine, gameplay, loading and bridge logic. Tiny generated HTML/module
 bootstrap, worker and optional service-worker glue are platform resources under
 ADR-11301's narrow rule-2 exception, following ADR-2536. No hand-written JS game,
 TypeScript application, or separate JS asset/network implementation. Review generated
 resource templates and licenses; keep gameplay code out of them.
+
+### 2.4 Page packs
+
+A page pack is a package that ships one cooked scene for a web page (ADR-17446). `[web.page]` in
+`Regia.toml` names the scene and its cooked files. The package adds `regia-web-scene.json`
+(`web-scene` v1, [`docs/formats/web-scene.md`](../formats/web-scene.md)) and the cooked files as
+chunk files under `packs/`. The index feeds § 5's loader. The recipes isolate every file. Budgets
+count the index and the startup chunks as first-playable bytes, and every chunk as complete
+content, at its size on disk.
+
+In the browser `regia_asset::web::WebPagePack` opens the package over `BrowserWebIo`: `fetch`, the Cache
+API and a Web Lock for the generation pointer, all behind `regia_platform::web`. It returns verified
+assets, or a whole cooked file joined from its chunks and checked against the file's hash.
 
 ## 3. Rendering and quality
 

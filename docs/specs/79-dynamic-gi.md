@@ -975,9 +975,49 @@ rays, temporal and spatial reuse, history rejections, validation rejections and 
 with null before readback.
 
 `render.restir_gi` reports the switch, device, settings, path, fallback, history and work counters.
-`render.set_restir_gi` changes `enabled`, `temporal`, `spatial_taps`, `history_cap`, or `reset_history`.
-Invalid calls answer `F0002`, missing renderer resources `F0003`; unsupported hardware is not an RPC error.
-`book/agents/restir-gi.md` is the guide.
+`render.set_restir_gi` changes `enabled`, `temporal`, `spatial_taps`, `history_cap`, `reset_history`, or the
+history-confidence fields `confidence`, `confidence_divisor` (2-16) and `confidence_passes` (0-6).
+Invalid calls answer `F0002`, missing renderer resources `F0003`; unsupported hardware is not an RPC error, with one
+exception: `confidence: true` on a probed device without ray queries answers `F0002` with `data.error_code`
+`gi_confidence_unsupported`. `book/agents/restir-gi.md` is the guide.
+
+**History confidence (ADR-16976, ADR-17127).** Off by default and in every render profile, on every
+backend; the host or `render.set_restir_gi` turns it on.
+With `RestirGiSettings::denoise.confidence` on, `gi_retrace` runs on every frame with history,
+before the denoiser's temporal pass. At one pixel per
+`confidence_divisor`-pixel cell (default 5) it takes the previous frame's reservoir, traces its stored path again
+with the initial ray's flags, shades the hit with the current frame's probes, sun and materials, and writes the stored
+and the new luminance to the denoiser's cell buffer. The compact reservoir holds every field this needs, so its layout
+is the same with the switch on or off. The denoiser turns the relative difference into a confidence per
+cell, filters it over the cells with `confidence_passes` 5x5 passes that stop at depth and normal edges, and
+multiplies each pixel's history length by `mix(confidence, 1, 1 / (1 + length))` before it blends
+(`gi_denoise::confidence`). The retrace never traces more than `ceil(width / divisor) x ceil(height / divisor)` rays
+in a frame: with the sun on a sample can cost a shadow ray as well, so only every other cell is traced, in a
+checkerboard that swaps each frame, and the cells between take their neighbors' difference. The cell buffer (48 bytes
+per cell), its parameter block and the retrace counters exist only while the switch is on; off, the sampler holds what
+§ 13 lists above and draws the same image. Counters `retrace_rays`, `retrace_samples` and `retrace_changed` report
+the work. The color-based anti-lag stays on beside it and is the only change detector for the probe tier, screen-space
+GI and reflections, which have no stored sample to trace again.
+
+A sunlit invocation owns a horizontal pair of cells. It clears the unused member and retraces the other,
+including at a clipped right edge. Initialization replaces the consumed input with that cell's previous
+normal and depth. The two alternating filter sections carry the representative pixel and sample flag.
+The complete 7×7 short-history estimate and 5×5 color kernel stay in place. At a pixel whose confidence is
+below 1, the variance prefilter at wavelet spacings below 8 uses center weight 1/4 and four axial weights of
+3/16 before depth and normal weighting. Wider scales consume the previous level's propagated variance.
+Every other pixel uses the original 3×3 variance prefilter at every spacing, so a frame in which no sample
+disagrees with the history is identical to the same frame without confidence (ADR-17127).
+
+On a device with in-pass timestamps, `render.stats.screen.gi_confidence_ms` sums the dedicated
+dispatches in the resolved sample. `render.restir_gi` returns their breakdown in `frame.confidence_gpu`.
+Both values are null without a timed retrace. The 0.400 ms budget at 2560×1440 applies to the difference
+between median frame times with and without confidence, including subsequent filtering.
+
+Acceptance:
+`crates/regia_render/tests/gi_history_confidence.rs` (the synthetic scenarios on the CPU reference: lag after a light
+switch, a still scene, the moving shadow's trail, equal retraces, the switch off, the ray budget),
+`tests/gi_denoise_gpu.rs` `cpu_and_gpu_confidence_agree`, and `tests/restir_gi_confidence.rs` on live frames (needs
+ray queries).
 
 Acceptance uses `regia_pt/tests/restir_gi_validation.rs` at fixed small sizes and frame counts: trench,
 color_room and sealed_box report indirect-diffuse FLIP mean and p95 beside this harness's DDGI rows; sealed-box

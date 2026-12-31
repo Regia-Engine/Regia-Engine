@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use regia_ecs::prelude::*;
 
 use super::{ClipDoc, SpriteClipEditor, activate, clip_from_ron, clip_to_ron, open_clip, save_clip_at};
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 
 /// The document autosave provider kind for sprite frame clips.
 pub(crate) const KIND: &str = "sprite_clip";
@@ -20,6 +20,27 @@ pub(crate) const PROVIDER: DocProvider = DocProvider {
     snapshot,
     restore,
 };
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    let Some(editor) = world.get_resource::<SpriteClipEditor>() else {
+        return Vec::new();
+    };
+    editor
+        .docs
+        .values()
+        .map(|doc| OpenDoc {
+            key: DocKey::new(KIND, Some(Path::new(&doc.path))),
+            session: None,
+        })
+        .collect()
+}
 
 fn dirty(world: &World) -> Vec<DocKey> {
     let Some(editor) = world.get_resource::<SpriteClipEditor>() else {

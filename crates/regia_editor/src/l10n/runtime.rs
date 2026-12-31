@@ -937,7 +937,10 @@ pub fn catalog_text(tag: &str, config_dir: Option<&Path>) -> Option<String> {
 pub fn english_text(config_dir: Option<&Path>) -> String {
     config_dir
         .and_then(|dir| {
-            std::fs::read_to_string(dir.join(OVERRIDE_DIR).join(SOURCE_LOCALE).join(CATALOG_FILE)).ok()
+            regia_core::regular_file::read_to_string(
+                dir.join(OVERRIDE_DIR).join(SOURCE_LOCALE).join(CATALOG_FILE),
+            )
+            .ok()
         })
         .or_else(|| {
             SHIPPED_CATALOGS

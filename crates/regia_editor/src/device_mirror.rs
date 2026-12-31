@@ -229,7 +229,7 @@ fn run_bounded(mut cmd: Command, limit: usize) -> Result<Vec<u8>, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     regia_platform::child_bind::bind_to_parent(&mut cmd);
-    let program = cmd.get_program().to_string_lossy().into_owned();
+    let program = regia_core::program::shown(cmd.get_program());
     let mut child = cmd.spawn().map_err(|e| format!("cannot run {program}: {e}"))?;
     let stdout = child.stdout.take();
     let reader = std::thread::spawn(move || {

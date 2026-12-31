@@ -380,3 +380,174 @@ fn a_low_sun_throws_shadow_bars_through_the_mist() {
         changed(&bare_lit, &bare_shadowed)
     );
 }
+
+/// Ground at +180 m with one 15 m hollow. The camera sits in the hollow or 60 m above it.
+fn hollow_scene(eye: [f32; 3], target: [f32; 3], far: f32) -> LabScene {
+    let mut lab = scene();
+    lab.eye = eye;
+    lab.target = target;
+    lab.near = 0.5;
+    lab.far = far;
+    lab.fov_y = 70.0_f32.to_radians();
+    lab.exposure_ev = 10.0;
+    lab.ambient_lux = 0.0;
+    lab.directional = DirectionalLightUniform::new([0.15, -0.25, -0.96], [1.0, 0.98, 0.94], 3_860.0);
+    lab.materials = vec![LabMaterial {
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        roughness: 1.0,
+        ..LabMaterial::default()
+    }];
+    lab.meshes = vec![
+        quad(
+            [
+                [-80.0, 165.0, 20.0],
+                [80.0, 165.0, 20.0],
+                [80.0, 165.0, -80.0],
+                [-80.0, 165.0, -80.0],
+            ],
+            [0.0, 1.0, 0.0],
+        ),
+        quad(
+            [
+                [-220.0, 180.0, -80.0],
+                [220.0, 180.0, -80.0],
+                [220.0, 180.0, -500.0],
+                [-220.0, 180.0, -500.0],
+            ],
+            [0.0, 1.0, 0.0],
+        ),
+    ];
+    lab
+}
+
+fn raised_hollow() -> Arc<MistHeightGrid> {
+    let grid = MistHeightGrid::from_fn([-400.0, -400.0], 8.0, 101, 101, 80.0, |x, z| {
+        let r = (x * x + (z + 30.0) * (z + 30.0)).sqrt();
+        180.0 - 15.0 * (1.0 - (r / 40.0).min(1.0)).powi(2)
+    });
+    Arc::new(grid.expect("raised hollow"))
+}
+
+fn partner_mist() -> ValleyMist {
+    ValleyMist {
+        density: 0.004,
+        scale_height_m: 15.0,
+        max_height_m: 40.0,
+        open_ground_fraction: 1.0,
+        noise_strength: 0.0,
+        grid: Some(raised_hollow()),
+        ..ValleyMist::default()
+    }
+}
+
+fn partner_fog(max_distance_m: f32) -> OutdoorParams {
+    OutdoorParams {
+        fog: VolumetricFogSettings {
+            density: 0.0,
+            planet_medium: false,
+            max_distance_m,
+            ..VolumetricFogSettings::default()
+        },
+        ..OutdoorParams::default()
+    }
+}
+
+fn render_measured(
+    device: &RenderDevice,
+    lab: &LabScene,
+    mist: Option<ValleyMist>,
+    max_distance_m: f32,
+    name: &str,
+) -> Vec<u8> {
+    let quality = FrameQuality::from_profile(&RenderProfile::from_preset(RenderProfilePreset::DesktopHigh));
+    let post = PostSettings {
+        auto_exposure: false,
+        exposure_ev: lab.exposure_ev,
+        bloom: false,
+        ..PostSettings::golden_deterministic()
+    };
+    let mut frame = lab.as_frame_scene_with_quality(quality);
+    frame.post = Some(&post);
+    let mut renderer = FrameRenderer::new();
+    renderer.set_outdoor(partner_fog(max_distance_m));
+    renderer.set_valley_mist(mist);
+    let image = renderer.render_offscreen(device, &frame).expect("hollow frame");
+    if let Ok(dir) = regia_core::brand::env_var("REGIA_MIST_SHEET_DIR") {
+        let mut ppm = format!("P6\n{} {}\n255\n", image.width, image.height).into_bytes();
+        ppm.extend(
+            image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2]]),
+        );
+        let path = std::path::Path::new(&dir).join(format!("{name}.ppm"));
+        if let Err(err) = std::fs::write(&path, ppm) {
+            eprintln!("could not write {}: {err}", path.display());
+        }
+    }
+    image.pixels
+}
+
+fn changed_fraction(a: &[u8], b: &[u8], tol: u8) -> f32 {
+    let pixels = a.as_chunks::<4>().0;
+    let other = b.as_chunks::<4>().0;
+    let n = pixels.len().max(1);
+    let changed = pixels
+        .iter()
+        .zip(other)
+        .filter(|(p, q)| (0..3).any(|c| p[c].abs_diff(q[c]) > tol))
+        .count();
+    changed as f32 / n as f32
+}
+
+fn mean_luma_of(pixels: &[u8]) -> f32 {
+    let pixels = pixels.as_chunks::<4>().0;
+    let sum: f32 = pixels
+        .iter()
+        .map(|p| 0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2]))
+        .sum();
+    sum / pixels.len().max(1) as f32
+}
+
+/// A hollow at density 0.004, near 0.5 m and far 20 km.
+///
+/// `max_distance_m` of 0 spans the slices to the camera far plane. That default, not a
+/// shorter cap, is what the hollow must pass: more than a fifth of the frame changes.
+/// The log also records a 400 m cap and the overview.
+#[test]
+fn a_hollow_at_20km_changes_more_than_a_fifth_of_the_frame() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let mist = partner_mist();
+    let measure = |eye: [f32; 3], target: [f32; 3], far: f32, cap: f32, name: &str| {
+        let lab = hollow_scene(eye, target, far);
+        let off = render_measured(&device, &lab, None, cap, &format!("{name}_off"));
+        let on = render_measured(&device, &lab, Some(mist.clone()), cap, &format!("{name}_on"));
+        let any = changed_fraction(&off, &on, 0);
+        let tol3 = changed_fraction(&off, &on, 3);
+        let luma_off = mean_luma_of(&off);
+        let luma_on = mean_luma_of(&on);
+        eprintln!(
+            "{name} cap {cap:.0}: changed {any:.4} (tol 0) {tol3:.4} (tol 3), luma {luma_off:.2} -> {luma_on:.2} (delta {:.2})",
+            luma_on - luma_off
+        );
+        (any, tol3, luma_on - luma_off)
+    };
+    let eye = [0.0, 167.0, -30.0];
+    let look = [0.0, 166.0, -80.0];
+    let (open_any, open_tol, open_delta) = measure(eye, look, 20_000.0, 0.0, "hollow_20km");
+    let (cap_any, cap_tol, cap_delta) = measure(eye, look, 20_000.0, 400.0, "hollow_20km_cap400");
+    let _ = measure(eye, look, 5_000.0, 0.0, "hollow_5km");
+    let over = [0.0, 240.0, 60.0];
+    let over_look = [0.0, 165.0, -30.0];
+    let _ = measure(over, over_look, 20_000.0, 0.0, "overview_20km");
+    let _ = measure(over, over_look, 20_000.0, 400.0, "overview_20km_cap400");
+    assert!(
+        open_any > 0.20,
+        "hollow at a 20 km far plane, span = camera far: {open_any:.4} (tol3 {open_tol:.4}, luma {open_delta:.2}); cap 400 m {cap_any:.4} (tol3 {cap_tol:.4}, luma {cap_delta:.2})"
+    );
+}

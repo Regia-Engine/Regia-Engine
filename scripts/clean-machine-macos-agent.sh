@@ -530,6 +530,9 @@ if [ "$DRY" != 1 ]; then
 fi
 say "== report: clean-machine.json, clean-machine.log, editor.out, package-job.log, codesign.txt in the output folder"
 
+if [ "$DOCTOR_RC" = 3 ]; then
+    fail clean_machine_step_failed "regia doctor could not run every check (exit status 3; the ???? rows of the doctor report)"
+fi
 if [ "$DOCTOR_RC" != 0 ]; then
     fail clean_machine_step_failed "regia doctor reported failures (exit status $DOCTOR_RC)"
 fi

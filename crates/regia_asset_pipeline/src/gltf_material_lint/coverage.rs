@@ -82,6 +82,8 @@ const SLOTS: &[(&str, &str)] = &[
     ("extras/regia_detail/normalTexture", "detail_normal"),
     ("extras/regia_detail/roughnessTexture", "detail_roughness"),
     ("extras/regia_detail/maskTexture", "detail_mask"),
+    ("extras/regia_weathering/mask", "weathering_mask"),
+    ("extras/regia_bent_normal", "bent_normal"),
 ];
 
 pub(super) struct Coverage {

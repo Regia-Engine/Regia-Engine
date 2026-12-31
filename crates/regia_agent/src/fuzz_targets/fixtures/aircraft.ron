@@ -1,6 +1,7 @@
-// Fuzz fixture for `.aircraft.ron` v1 (ADR-3374): the flight lab's trainer.
+// Fuzz fixture for `.aircraft.ron` v2 (ADR-3374, ADR-16843, ADR-16987): the flight lab's trainer with every effect
+// on and its fuselage as an outer shape with a hinged belly flap.
 (
-    format_version: 1,
+    format_version: 2,
     name: "trainer",
     config: (
         mass: 1000.0,
@@ -86,6 +87,15 @@
                 direction: (0.0, 0.0, -1.0),
                 static_thrust: 2600.0,
                 model: Propeller(power: 120000.0, efficiency: 0.8),
+                propeller: Some((
+                    radius: 0.95,
+                    rpm: 2400.0,
+                    spin_inertia: 1.5,
+                    clockwise: true,
+                    slipstream: true,
+                    torque: true,
+                    gyroscopic: true,
+                )),
             ),
         ],
         gear: [
@@ -103,5 +113,31 @@
         ],
         ground_layers: None,
         query_layer: None,
+        effects: (
+            downwash: Some((factor: 1.0)),
+            ground_effect: true,
+            compressibility: Some((drag_rise_mach: 0.75, drag_rise_peak: 0.05)),
+            stall_hysteresis: Some((margin_deg: 4.0)),
+        ),
+        shell: (
+            source: Both,
+            boxes: [
+                (name: "fuselage", center: (0.0, 0.0, 0.0), half_extents: (0.6, 0.6, 2.5)),
+                (name: "tail boom", center: (0.0, 0.2, 3.5), half_extents: (0.2, 0.2, 1.0)),
+                (
+                    name: "belly flap",
+                    center: (0.0, -0.7, 0.4),
+                    half_extents: (0.4, 0.02, 0.3),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    hinge: Some((
+                        origin: (0.0, -0.7, 0.1),
+                        axis: (1.0, 0.0, 0.0),
+                        controls: [(channel: Flaps, max_deflection_deg: 40.0)],
+                    )),
+                ),
+            ],
+            parasite_drag_area: Some(0.1),
+            reference_area: Some(16.0),
+        ),
     ),
 )

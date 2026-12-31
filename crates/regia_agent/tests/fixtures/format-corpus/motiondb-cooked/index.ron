@@ -25,5 +25,17 @@
             origin: "v3.bin rewritten by migrate_cooked_motiondb",
             exercises: "the current version: what the loader writes today must stay readable",
         ),
+        (
+            version: 5,
+            file: "v5.bin",
+            origin: "v4.bin rewritten by migrate_cooked_motiondb",
+            exercises: "the current version without custom feature channels",
+        ),
+        (
+            version: 5,
+            file: "v5-custom-features.bin",
+            origin: "two-clip motion database with scalar speed and vector aim_dir custom channels (ADR-15976)",
+            exercises: "the custom channel descriptor section after the body and normalized custom feature dimensions",
+        ),
     ],
 )

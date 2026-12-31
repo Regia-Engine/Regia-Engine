@@ -380,7 +380,7 @@ fn draw(ui: &mut egui::Ui, tree: &TagTree, panel: &mut TagManagerPanel, actions:
     }
     ui.horizontal(|ui| {
         let search = ui.add(
-            egui::TextEdit::singleline(&mut panel.search)
+            crate::controls::floor_singleline(ui, &mut panel.search)
                 .hint_text(tr!("ed-tag-manager-search-hint", "Search tags")),
         );
         a11y_audit::name(
@@ -391,7 +391,7 @@ fn draw(ui: &mut egui::Ui, tree: &TagTree, panel: &mut TagManagerPanel, actions:
     });
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut panel.new_root)
+            crate::controls::floor_singleline(ui, &mut panel.new_root)
                 .hint_text(tr!("ed-tag-manager-new-tag-hint", "New.Tag.Name")),
         );
         a11y_audit::name(
@@ -539,7 +539,7 @@ fn draw_details(
     }
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut panel.comment)
+            crate::controls::floor_singleline(ui, &mut panel.comment)
                 .hint_text(tr!("ed-tag-manager-comment-hint", "What the tag means")),
         );
         a11y_audit::name(
@@ -559,7 +559,7 @@ fn draw_details(
     });
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut panel.new_child)
+            crate::controls::floor_singleline(ui, &mut panel.new_child)
                 .hint_text(tr!("ed-tag-manager-child-hint", "Child")),
         );
         a11y_audit::name(
@@ -583,7 +583,7 @@ fn draw_details(
     });
     let busy = panel.busy();
     ui.horizontal(|ui| {
-        let field = ui.add(egui::TextEdit::singleline(&mut panel.rename_to));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut panel.rename_to));
         a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -774,7 +774,8 @@ fn picker_popup(ui: &mut egui::Ui, id: egui::Id, tree: Option<&TagTree>) -> Opti
     let search_id = id.with("tag-picker-search");
     let mut search: String = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
     let field = ui.add(
-        egui::TextEdit::singleline(&mut search).hint_text(tr!("ed-tag-manager-search-hint", "Search tags")),
+        crate::controls::floor_singleline(ui, &mut search)
+            .hint_text(tr!("ed-tag-manager-search-hint", "Search tags")),
     );
     let field = a11y_audit::name(
         field,

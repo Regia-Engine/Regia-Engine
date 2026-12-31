@@ -5,86 +5,30 @@
 
 use std::time::Duration;
 
-#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-use rapier3d::dynamics::IntegrationParameters;
-use rapier3d::dynamics::RigidBodyBuilder;
-use rapier3d::geometry::{ColliderBuilder, Group, InteractionGroups, InteractionTestMode};
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
-use regia_physics::convert::to_rapier_vec3;
 use regia_physics::hover::{HoverConfig, HoverController, HoverCraft, HoverError, spawn_hovercraft};
 use regia_physics::vehicle::{VehicleInput, VehiclePlugin};
-use regia_physics::{PhysicsLayers, PhysicsPlugin, PhysicsWorld};
+use regia_physics::{
+    BodyDescriptor, ColliderDescriptor, LayerGroups, PhysicsLayers, PhysicsPlugin, PhysicsWorld,
+};
 use regia_scene::Transform;
 
 const DT: f32 = 1.0 / 60.0;
 const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
 
-/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
+/// Steps the selected backend once.
 fn step(physics: &mut PhysicsWorld) {
-    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-    {
-        physics.step_simulation(GRAVITY, DT);
-    }
-    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-    {
-        let integration = IntegrationParameters {
-            dt: DT,
-            ..Default::default()
-        };
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            ..
-        } = physics;
-        pipeline.step(
-            to_rapier_vec3(GRAVITY),
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &(),
-        );
-    }
+    physics.step_simulation(GRAVITY, DT);
 }
-
 /// A 400 m plane, top at y = 0, whose collider is a member of `layer` (0 for the default).
 fn world_with_ground(layer: u32) -> PhysicsWorld {
     let mut physics = PhysicsWorld::default();
-    let body = physics.bodies.insert(
-        RigidBodyBuilder::fixed()
-            .translation(to_rapier_vec3(Vec3::new(0.0, -0.5, 0.0)))
-            .build(),
-    );
-    let PhysicsWorld {
-        bodies, colliders, ..
-    } = &mut physics;
-    let groups = InteractionGroups::new(
-        Group::from_bits_retain(1 << layer),
-        Group::all(),
-        InteractionTestMode::And,
-    );
-    colliders.insert_with_parent(
-        ColliderBuilder::cuboid(200.0, 0.5, 200.0)
-            .collision_groups(groups)
-            .build(),
-        body,
-        bodies,
+    let body = physics.spawn_body(&BodyDescriptor::static_body().with_translation(Vec3::new(0.0, -0.5, 0.0)));
+    let groups = LayerGroups::new(1 << layer, u32::MAX);
+    physics.spawn_collider(
+        &ColliderDescriptor::cuboid(200.0, 0.5, 200.0).with_collision_groups(groups),
+        Some(body),
     );
     physics
 }
@@ -110,7 +54,6 @@ fn settled() -> (PhysicsWorld, HoverCraft) {
     run(&mut physics, &mut craft, VehicleInput::default(), 600);
     (physics, craft)
 }
-
 #[test]
 fn the_default_config_is_valid_and_bad_ones_name_the_field() {
     assert_eq!(HoverConfig::default().validate(), Ok(()));
@@ -155,7 +98,6 @@ fn the_default_config_is_valid_and_bad_ones_name_the_field() {
         HoverError::InvalidConfig { field: "query_layer" }
     );
 }
-
 #[test]
 fn error_codes_are_stable_lowercase_identifiers() {
     let all = [
@@ -178,14 +120,13 @@ fn error_codes_are_stable_lowercase_identifiers() {
         );
     }
 }
-
 #[test]
 fn spawn_and_update_refuse_bad_pose_and_time_step_without_touching_the_world() {
     let mut physics = world_with_ground(0);
-    let before = physics.bodies.len();
+    let before = physics.body_count();
     let nan_pose = HoverCraft::spawn(&mut physics, HoverConfig::default(), Vec3::NAN, Quat::IDENTITY);
     assert_eq!(nan_pose.err(), Some(HoverError::InvalidPose));
-    assert_eq!(physics.bodies.len(), before);
+    assert_eq!(physics.body_count(), before);
     let mut craft = HoverCraft::spawn(
         &mut physics,
         HoverConfig::default(),
@@ -200,16 +141,15 @@ fn spawn_and_update_refuse_bad_pose_and_time_step_without_touching_the_world() {
         );
     }
     assert_eq!(craft.steps(), 0);
-    let handle = craft.chassis().to_handle();
+    let handle = craft.chassis();
     assert!(craft.clone().remove(&mut physics));
     assert_eq!(
         craft.update_with_layers(&mut physics, VehicleInput::default(), DT, None),
         Err(HoverError::ChassisMissing)
     );
     assert_eq!(craft.state(&physics).err(), Some(HoverError::ChassisMissing));
-    assert!(!physics.bodies.contains(handle));
+    assert!(!physics.contains_body(handle));
 }
-
 #[test]
 fn the_craft_settles_at_the_springs_rest_height_level_and_still() {
     let (physics, craft) = settled();
@@ -250,7 +190,6 @@ fn the_craft_settles_at_the_springs_rest_height_level_and_still() {
         "velocity reading {worst_speed} m/s is more than one step of gravity ({one_step_of_gravity})"
     );
 }
-
 #[test]
 fn throttle_pushes_along_forward_and_the_brake_stops_it() {
     let (mut physics, mut craft) = settled();
@@ -288,7 +227,6 @@ fn throttle_pushes_along_forward_and_the_brake_stops_it() {
         stopped.forward_speed
     );
 }
-
 #[test]
 fn steering_yaws_right_for_positive_input_and_lateral_grip_limits_the_slide() {
     let (mut physics, mut craft) = settled();
@@ -319,7 +257,6 @@ fn steering_yaws_right_for_positive_input_and_lateral_grip_limits_the_slide() {
     );
     assert!(craft.state(&physics).expect("state").forward.x < -0.1);
 }
-
 #[test]
 fn lateral_grip_of_one_removes_one_sixtieth_of_the_slide_at_sixty_hertz() {
     let mut physics = world_with_ground(0);
@@ -331,11 +268,9 @@ fn lateral_grip_of_one_removes_one_sixtieth_of_the_slide_at_sixty_hertz() {
         HoverCraft::spawn(&mut physics, config, Vec3::new(0.0, 0.5, 0.0), Quat::IDENTITY).expect("spawn");
     // One step puts the ground in the query pipeline. The craft has not been driven yet.
     step(&mut physics);
-    let handle = craft.chassis().to_handle();
-    if let Some(body) = physics.bodies.get_mut(handle) {
-        body.set_linvel(to_rapier_vec3(Vec3::new(10.0, 0.0, 0.0)), true);
-        body.set_angvel(to_rapier_vec3(Vec3::ZERO), true);
-    }
+    let handle = craft.chassis();
+    physics.set_body_linear_velocity(handle, Vec3::new(10.0, 0.0, 0.0), true);
+    physics.set_body_angular_velocity(handle, Vec3::ZERO, true);
     craft
         .update_with_layers(&mut physics, VehicleInput::default(), DT, None)
         .expect("update");
@@ -346,14 +281,11 @@ fn lateral_grip_of_one_removes_one_sixtieth_of_the_slide_at_sixty_hertz() {
         "grip 1 removes dt of the slide, not all of it: {after} vs {expect}"
     );
 }
-
 #[test]
 fn lateral_grip_bleeds_off_a_sideways_slide() {
     let (mut physics, mut craft) = settled();
-    let handle = craft.chassis().to_handle();
-    if let Some(body) = physics.bodies.get_mut(handle) {
-        body.set_linvel(to_rapier_vec3(Vec3::new(8.0, 0.0, 0.0)), true);
-    }
+    let handle = craft.chassis();
+    physics.set_body_linear_velocity(handle, Vec3::new(8.0, 0.0, 0.0), true);
     assert!(craft.state(&physics).expect("state").lateral_speed > 7.0);
     run(&mut physics, &mut craft, VehicleInput::default(), 60);
     let after = craft.state(&physics).expect("state").lateral_speed;
@@ -362,7 +294,6 @@ fn lateral_grip_bleeds_off_a_sideways_slide() {
         "slide left {after} m/s after a second at grip 3"
     );
 }
-
 #[test]
 fn a_craft_above_reach_gets_no_thrust_and_falls() {
     let mut physics = world_with_ground(0);
@@ -394,7 +325,6 @@ fn a_craft_above_reach_gets_no_thrust_and_falls() {
         "no drive in the air"
     );
 }
-
 #[test]
 fn the_ground_layers_mask_decides_what_the_thrusters_see() {
     let over_layer_two = |config: HoverConfig, layers: Option<&PhysicsLayers>| {
@@ -422,7 +352,6 @@ fn the_ground_layers_mask_decides_what_the_thrusters_see() {
     };
     assert_eq!(over_layer_two(from_one, Some(&layers)), 0);
 }
-
 #[test]
 fn the_same_inputs_give_a_bit_identical_run() {
     let digest = || {
@@ -454,7 +383,6 @@ fn the_same_inputs_give_a_bit_identical_run() {
     distinct.dedup();
     assert!(distinct.len() > 150, "the craft really moved");
 }
-
 #[test]
 fn non_finite_input_is_read_as_released() {
     let run_with = |input: VehicleInput| {
@@ -474,7 +402,6 @@ fn non_finite_input_is_read_as_released() {
     };
     assert_eq!(run_with(nan), run_with(VehicleInput::default()));
 }
-
 #[test]
 fn the_plugin_drives_a_spawned_craft_entity_from_its_input_component() {
     let mut app = App::new();
@@ -520,7 +447,6 @@ fn the_plugin_drives_a_spawned_craft_entity_from_its_input_component() {
     app.world_mut().despawn(entity);
     app.update();
 }
-
 #[test]
 fn a_craft_of_a_parked_data_layer_is_not_driven_and_keeps_its_velocity() {
     // A parked layer disables the chassis (spec 37 § 13); the controller must not keep adding
@@ -544,19 +470,17 @@ fn a_craft_of_a_parked_data_layer_is_not_driven_and_keeps_its_velocity() {
     for _ in 0..120 {
         app.update();
     }
-    let chassis = app
+    let chassis = *app
         .world()
-        .get::<regia_physics::RigidBodyHandle>(entity)
-        .expect("chassis handle")
-        .to_handle();
+        .get::<regia_physics::BodyHandle>(entity)
+        .expect("chassis handle");
     let velocity = |app: &App| {
         let body = app
             .world()
             .resource::<PhysicsWorld>()
-            .bodies
-            .get(chassis)
+            .body_snapshot(chassis)
             .expect("chassis");
-        (body.is_enabled(), body.linvel(), body.angvel())
+        (body.enabled, body.linear_velocity, body.angular_velocity)
     };
     app.world_mut()
         .get_mut::<VehicleInput>(entity)
@@ -591,11 +515,7 @@ fn a_craft_of_a_parked_data_layer_is_not_driven_and_keeps_its_velocity() {
     assert!(velocity(&app).0, "the resumed chassis is enabled again");
     let controller = app.world().get::<HoverController>(entity).expect("controller");
     assert_eq!(controller.last_error, None, "the resumed craft lost its chassis");
-    assert_eq!(
-        controller.craft.chassis().to_handle(),
-        chassis,
-        "the chassis was rebuilt"
-    );
+    assert_eq!(controller.craft.chassis(), chassis, "the chassis was rebuilt");
     let after = app
         .world()
         .get::<Transform>(entity)
@@ -606,7 +526,6 @@ fn a_craft_of_a_parked_data_layer_is_not_driven_and_keeps_its_velocity() {
         "the resumed craft drives again: {before} -> {after}"
     );
 }
-
 #[test]
 fn a_rebase_moves_the_thruster_contacts_with_the_chassis() {
     let (physics, mut craft) = settled();

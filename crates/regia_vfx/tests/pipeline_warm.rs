@@ -359,9 +359,10 @@ fn every_effect_kind_draws_without_compiling_after_the_warm() {
     queue.shutdown();
     assert_eq!(progress.last_error, None);
     let map = &progress.tiers[WarmTier::Map as usize];
-    // Eight per format (window + HDR; the mesh-asset pipeline since ADR-7261, its back-face pass
-    // since ADR-7285) and the soft composite.
-    assert_eq!(map.pipelines, 17, "{progress:?}");
+    // Ten per format (window + HDR; the mesh-asset pipeline since ADR-7261, its back-face pass
+    // since ADR-7285, the built-in and every-path billboard pairs since ADR-16091) and the soft
+    // composite.
+    assert_eq!(map.pipelines, 21, "{progress:?}");
     {
         let locked = gpu.lock().expect("vfx gpu");
         let mut formats: Vec<_> = locked.formats().collect();
@@ -391,13 +392,14 @@ fn warm_in_place_builds_once() {
     let formats = VfxGpu::warm_formats(wgpu::TextureFormat::Bgra8UnormSrgb);
     let before = pipelines_created();
     let first = gpu.warm(&formats).expect("warm");
-    // Eight per format (the mesh-asset back-face pipeline since ADR-7285) and the soft composite.
-    assert_eq!(first.pipelines, 17);
+    // Ten per format (the mesh-asset back-face pipeline since ADR-7285, the built-in and
+    // every-path billboard pairs since ADR-16091) and the soft composite.
+    assert_eq!(first.pipelines, 21);
     assert!(!first.canceled);
-    assert_eq!(pipelines_created() - before, 17);
+    assert_eq!(pipelines_created() - before, 21);
     let again = gpu.warm(&formats).expect("warm again");
     assert_eq!(again.pipelines, 0, "a warmed format costs nothing");
-    assert_eq!(pipelines_created() - before, 17);
+    assert_eq!(pipelines_created() - before, 21);
 }
 
 #[test]

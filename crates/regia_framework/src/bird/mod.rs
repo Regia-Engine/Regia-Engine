@@ -55,6 +55,12 @@ impl Bird {
         &self.sim
     }
 
+    /// Mutable access to the bird's behaviour (for startle hooks that trigger flight from
+    /// external loud or fast stimuli; ADR-15931).
+    pub fn sim_mut(&mut self) -> &mut BirdSim {
+        &mut self.sim
+    }
+
     /// The part entities, [`BirdPart::ALL`] order.
     #[must_use]
     pub fn parts(&self) -> &[Entity; BIRD_PARTS] {

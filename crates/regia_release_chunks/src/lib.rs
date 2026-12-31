@@ -17,8 +17,11 @@
 mod codec;
 mod cut;
 mod diff;
+mod evidence;
+mod glob;
 mod hash;
 mod manifest;
+mod names;
 mod scan;
 mod sign;
 mod tar;
@@ -36,7 +39,14 @@ pub use diff::{
     ChangedChunk, ChunkDiff, ChunkView, DiffOptions, DiffReport, FileDiff, FileEntry, GroupDiff, MovedFile,
     PairDiff, diff_release, directory_group, format_markdown, format_size, format_size_detailed, format_text,
 };
-pub use hash::{bucket_index, content_hash, fnv1a64, mesh_id, sha1, sha256, sha256_hex};
+pub use evidence::{
+    CATALOG_FILE, EVIDENCE_FILE, EvidenceArtifact, EvidenceFixture, EvidenceProblem, EvidenceReport,
+    RELEASE_EVIDENCE_FORMAT, RELEASE_EVIDENCE_FORMAT_NAME, RecordedEvidence, ReleaseEvidence,
+    SCENARIO_CATALOG_VERSION, Scenario, ScenarioCatalog, ScenarioEvidence, ScenarioResult,
+    canonical_evidence_json, check_evidence, evidence_schema_fingerprint, gate_evidence,
+    peek_evidence_version, record_evidence,
+};
+pub use hash::{bucket_index, content_hash, fnv1a64, mesh_id, release_checksum, sha1, sha256, sha256_hex};
 pub use manifest::{
     AuditSettings, ChunkLink, ChunkManifest, ChunkRecord, DirPrint, FORMAT_NAME, canonical_example,
     migrate_json, peek_version, read_manifest, schema_fingerprint,
@@ -113,6 +123,10 @@ impl std::fmt::Display for ChunkError {
 impl std::error::Error for ChunkError {}
 
 #[cfg(test)]
+// A `tests.rs` file for the same reason as `sign_tests`.
+#[path = "evidence_tests/tests.rs"]
+mod evidence_tests;
+#[cfg(test)]
 mod release_ops_tests;
 #[cfg(test)]
 // A `tests.rs` file, so `cargo xtask check-packaging` treats its repo-level fixture reads as test code
@@ -174,7 +188,7 @@ pub fn write_source_archive(
                 format!("{} is not a regular source file", abs.display()),
             ));
         }
-        if metadata.len() >= (1u64 << 33) {
+        if metadata.len() >= tar::SIZE_LIMIT {
             return Err(ChunkError::new(
                 "tar_invalid",
                 format!(

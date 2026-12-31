@@ -135,6 +135,24 @@ fn undo_restores_the_file_bytes() {
 }
 
 #[test]
+fn an_edited_and_undone_v2_tree_saves_back_its_own_version() {
+    let legacy = GUARD.replacen("format_version: 3", "format_version: 2", 1);
+    let migrated = regia_ai::state_tree::migrate_ron_to_latest(&legacy).expect("migrates v2");
+    assert_eq!(migrated, GUARD, "migration changes only the root version");
+    let dir = regia_test_utils::unique_temp_dir("st-editor-v2-undo");
+    let file = dir.join("guard.statetree.ron");
+    std::fs::write(&file, &legacy).expect("legacy file");
+    let mut world = edit_world();
+    open(&mut world, &file);
+    edit(&mut world, "rename", None, &[rename("Alert", "Alarm")]).expect("renames");
+    crate::command::undo_world(&mut world);
+    save(&mut world, None).expect("saves the file's format");
+    // Nothing in the tree needs a newer format, so the save keeps the file's own version.
+    assert_eq!(std::fs::read_to_string(&file).expect("reads"), legacy);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_tree_with_errors_is_not_saved_and_the_file_stays() {
     let (dir, file) = fixture("st-editor-invalid");
     let mut world = edit_world();

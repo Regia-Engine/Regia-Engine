@@ -205,7 +205,8 @@ fn printable(byte: u8) -> bool {
     byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t')
 }
 
-fn executable(data: &[u8]) -> bool {
+/// Whether `data` starts with an executable magic number (ELF, PE, WebAssembly, Mach-O).
+pub(super) fn executable(data: &[u8]) -> bool {
     data.starts_with(b"\x7fELF")
         || data.starts_with(b"MZ")
         || data.starts_with(b"\0asm")

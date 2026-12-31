@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Spec 73 § 14: what one character's re-run costs. One character walks on rapier colliders, and
 //! the run times eight `step_character` calls in a row (a correction over a 133 ms lead), through
-//! `RapierCharacterQuery`.
+//! `PhysicsCharacterQuery`.
 //!
 //! `cargo run --release -p regia_framework --features net --example net_character_bench -- 2000`
 
@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_framework::character::{
-    CharacterInput, CharacterPlugin, CharacterState, RapierCharacterQuery, step_character,
-    use_rapier_character_controller,
+    CharacterInput, CharacterPlugin, CharacterState, PhysicsCharacterQuery, step_character,
+    use_physics_character_controller,
 };
 use regia_framework::net_character::NetCharacter;
 use regia_net::NetResimulating;
@@ -31,7 +31,7 @@ fn main() {
     app.add_plugins(regia_physics::PhysicsPlugin)
         .add_plugins(CharacterPlugin)
         .insert_resource(NetResimulating(true));
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     app.world_mut().spawn((
         Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
         RigidBody::static_body(),
@@ -66,7 +66,7 @@ fn main() {
     for _ in 0..rounds {
         let began = Instant::now();
         for _ in 0..RESIM_TICKS {
-            step_character(world, &RapierCharacterQuery, hero, &input, DT);
+            step_character(world, &PhysicsCharacterQuery, hero, &input, DT);
         }
         times.push(began.elapsed());
         if let Some(mut t) = world.get_mut::<Transform>(hero) {

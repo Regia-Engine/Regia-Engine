@@ -11,9 +11,12 @@
   desktop mode, and always names that monitor's handle, never `Borderless(None)`; ADR-14603; exclusive switches
   the requested or current monitor to the closest video mode it offers, `choose_video_mode`, and falls back to
   borderless with a recorded reason on Wayland and Android, ADR-10274; `Monitors` lists the
-  monitors and their modes), `present_mode` (`Vsync`
+  monitors and their modes; `FullscreenOutputs::next_size` and `size_on` give the physical size the next
+  borderless or exclusive switch will produce, per monitor, from `Startup` on, ADR-20134), `present_mode` (`Vsync`
   default, `VsyncRelaxed`, `Immediate`), resizable, decorations, `cursor_visible`,
-  `cursor_grab: None|Confined|Locked` (no cursor icon), `ime_enabled`, and `app_id` (set at
+  `cursor_grab: None|Confined|Locked`, `cursor_image: Option<CursorImage>` (a custom RGBA8 OS
+  cursor up to 256×256 with its hotspot, desktop only; `None` is the system's default arrow, and
+  there is no named cursor-icon set; ADR-16514), `ime_enabled`, and `app_id` (set at
   creation only). There is no position field and no minimum size. `physical_size` and
   `scale_factor` are read back from the OS; a value written on the component is replaced on the
   next create or resize and is not an override (ADR-5070).
@@ -44,8 +47,13 @@
   `pause_on_focus_loss` treat the app as one window, the screen-reader adapter stays on the primary, and a
   stage change carries the primary only (ADR-14074 Consequences). Runtime games normally use one.
 - Window events become ECS events: `WindowResized`, `WindowScaleFactorChanged`, `WindowFocused`,
-  `WindowCloseRequested` (default handler exits app when primary window closes; games can intercept
-  to show "quit?" dialog), `FileDropped` (desktop), `ImeEvent`.
+  `WindowOccluded` (one per change of the OS occlusion report; the state is on the window's
+  `WindowOcclusion`, ADR-14501), `WindowCloseRequested` (default handler exits app when primary window
+  closes; games can intercept to show "quit?" dialog), `FileDropped` (desktop), `ImeEvent`.
+- A game writes `FocusWindow { window }` to ask the OS to focus a window (winit `focus_window`, once per
+  window per frame; the OS may refuse, ADR-14501).
+- Windows: a new window takes the executable's icon group 1 (title bar, taskbar, Alt-Tab) when the exe
+  has one and the window has no icon yet (ADR-14501).
 - Raw window handles exposed to the renderer through the `WindowHandles` resource (entity →
   `Arc<winit::Window>`; ADR-5610: there is no `RawHandleWrapper` type).
 
@@ -61,6 +69,19 @@ Hidden deadlines are frame-start-relative, including the update's work; early ev
 still obey the existing throttle due check. Telemetry and the existing telemetry agent methods
 expose these optional diagnostics; see `book/user-guide/telemetry.md`.
 
+After all desktop game windows lose focus, continuous updates wake at the shorter of
+the configured fixed step and throttle period (1 ms minimum) while the OS reports the
+surface visible. The runner publishes `surface_access` on every update. On a background
+presentation deadline, `poll` permits a zero-timeout acquire for Linux Vulkan Immediate or
+Mailbox. FIFO and FIFO-relaxed keep the last image because present itself may wait. Between deadlines,
+`skip` services the application without acquiring an image. If a presentation update overruns
+the service period, subsequent updates skip presentation for this focus loss. Regaining focus restores
+`normal`. Explicit occlusion uses the hidden cadence, and a deferred first present and
+mobile suspend/resume follow their existing lifecycle rules (ADR-15942). When every window is
+occluded, minimized, or holding an occluded acquire, present-skip takes precedence over unfocused
+polling: `surface_access` stays `skip` with no acquire calls until the window becomes visible or
+focused, and `CurrentSurfaceTexture::Occluded` is not counted in `surface_errors.other` (ADR-16484).
+
 ## 2. Application lifecycle (critical for Android)
 
 `AppLifecycle` resource + `LifecycleEvent` events: `Started`, `Suspended`, `Resumed`, `WillTerminate`,
@@ -69,7 +90,7 @@ expose these optional diagnostics; see `book/user-guide/telemetry.md`.
 | winit callback | Regia Engine behaviour |
 |---|---|
 | `resumed` (first time) | create windows, emit `Started` + `Resumed`; renderer creates surface |
-| `suspended` | emit `Suspended`; **renderer drops surfaces** (keeps device & resources); audio pauses output stream; gameplay `Time` pauses; autosave hook runs (`regia_framework::SavePlugin` saves once on the `Suspended` edge, in the `Lifecycle` schedule; there is no `SaveGameAutosave` event, ADR-5610) |
+| `suspended` | emit `Suspended`; **renderer drops surfaces** (keeps device & resources); audio pauses output stream; gameplay `Time` pauses; autosave hook runs (`regia_framework::SavePlugin` saves once on the `Suspended` edge, in the `Lifecycle` schedule, while a level is played (ADR-17810); there is no `SaveGameAutosave` event, ADR-5610) |
 | `resumed` (again) | recreate surfaces, resume audio, unpause time |
 | `memory_warning` | emit `LowMemory`; the renderer signals GPU memory pressure (`gpu_health`, source `os_low_memory`) and world streaming trims (ADR-5610: the asset server keeps no cache of unreferenced assets to drop) |
 | app exit (`exiting`) | the clean exit (ADR-188): stop background GPU work, leave fullscreen, wait for GPU idle (bounded), then `Suspended` + `WillTerminate` (surfaces drop; flush logs, save settings), then the world (renderers and every GPU object; the runtime renderer is freed on a helper thread while the world clears, ADR-196) and the device drop, then the pipeline cache is written. Each step is time-boxed and logged. The OS windows leave fullscreen and are hidden when the exit starts (ADR-11044; ADR-10973 hid them after the surfaces dropped); the world drops resource by resource, a drop past 500 ms is named in the log, and the teardown runs to its end by default (a drop may be a save). Only a host that sets `CleanExitSettings::world_drop_deadline` has a world teardown past it end the process at the end of the process, with a failure code (`watchdog_exit_code`, default 5, never 0) |
@@ -79,12 +100,15 @@ turn's frame. The loop then dispatches window-destruction events for at most eig
 before returning (ADR-10907). An OS-requested termination still uses `exiting`; iOS keeps
 its platform process-exit seam (ADR-11277).
 
-Desktop: minimise ≈ throttled frames (no suspend). *(batch v020, ADR-213 Steam Deck)*: on Linux the runner detects system
+Desktop: a reported occlusion or minimize skips acquire and present and keeps the frame at the cap (or 60 Hz when uncapped) so fixed steps keep their rate (ADR-16437). A zero-sized window or a stalled redraw (missing Wayland frame callback, ADR-8170) still runs at the throttled rate. Minimizing does not suspend. *(batch v020, ADR-213 Steam Deck)*: on Linux the runner detects system
 sleep (a `CLOCK_BOOTTIME` vs `CLOCK_MONOTONIC` gap of 2 s or more) and runs `Suspended` then `Resumed`, so a Deck that sleeps recreates
 its surface and restarts audio like Android does. Pausing on focus loss is the project setting
 `pause_on_focus_loss` (`[runtime]` of `Regia.toml`, default off, ADR-7070): `regia_platform::PauseOnFocusLoss` sets
 `Time::paused` when the primary window loses focus and clears it on focus gain, lifting only a pause it set itself.
 Focus loss also releases held keys and buttons and cancels live touches (`regia_input`).
+The editor has its own loop and paints no hidden window at all (ADR-16811, `docs/specs/19-editor.md` § OS windows). The
+vendored winit sets the X11 taskbar state and owner of a tool window before its first map
+(`WindowAttributesExtX11::{with_skip_taskbar, with_transient_for}`, `vendor/winit/REGIA-PATCHES.md`).
 
 ## 3. Android specifics
 
@@ -224,6 +248,32 @@ read-only mount in).
 title (`Window::title`, applied by `apply_window_changes`; there is no separate `set_title`) and
 `request_user_attention` (a `WindowHandles` method) (ADR-5610).
 
+Installed ICC color profiles (`regia_platform::icc`, ADR-16019): `installed_icc_profiles()` scans the OS's profile
+folders (`platform/<os>.rs`), bounded in depth, files and entries. A profile is listed only when its `acsp` signature,
+size field, device class and any stored profile ID agree with the file; others are returned with a reason. Android, iOS and
+the web list none. The engine does not apply a profile. Agent method: `platform.icc_profiles`.
+
+Start-up services (ADR-16006):
+
+- **Open-files limit** (`regia_platform::open_files`, behind `platform/unix/open_files.rs`): at start
+  `PlatformPlugin` and the editor raise the soft `RLIMIT_NOFILE` to `min(hard, 8192)` (macOS also caps it at
+  `OPEN_MAX`, 10240) on Linux, macOS and FreeBSD; a no-op elsewhere. A soft limit below 256 after the raise
+  refuses the launch.
+- **Launch refusals** (`regia_platform::launch_refusal`): a launch that cannot start prints one line naming the
+  reason to stderr and logs it at `ERROR` under target `regia_platform::launch` with its code
+  (`instance_locked`, `no_usable_gpu`, `picked_backend_failed` (ADR-16870), `too_few_file_handles`,
+  `safe_mode`), then exits with status 3. No panic, no blank window.
+- **Panic log folder**: `crash::default_crash_dir()` is the settings folder's `logs` (`logs://`), never the working
+  directory; the panic hook falls back to it when no folder was configured, and the `regia` CLI installs the hook.
+- **`--no-update-check`** (`regia_core::update_check`): the flag (game launch arguments, `regia-editor`, `regia`)
+  or `REGIA_NO_UPDATE_CHECK=1` turns off every network update check for the run.
+
+`OsAccessibility` (ADR-16831): the OS high contrast, text size and reduced motion, each `None` when the platform does not
+report it, plus an optional simulated value that wins. `OsAccessibilityWatcher` follows them for a window without
+blocking the event loop: the desktop portal on Linux, `SystemParametersInfoW` and `WM_SETTINGCHANGE` on Windows, the
+`NSWorkspace` display options on macOS. Android reads its configuration at the resume, focus and configuration hooks.
+iOS and the web report nothing yet. A headless app never asks the OS.
+
 ## 6. Input — raw devices (`regia_input`)
 
 Resources updated in `PreUpdate`:
@@ -231,20 +281,41 @@ Resources updated in `PreUpdate`:
   from `KeyboardInput.physical_key`. Logical keys stay on that message (`logical_key`) and are not stored
   on the resource. `pressed`, `just_pressed` and `just_released` take the physical name.
 - `Mouse`: buttons, position (window, physical px as the platform reports; divide by the window scale for logical), delta (raw device motion, accumulated whether or not the cursor is locked),
-  wheel (lines/pixels normalised).
+  wheel (lines/pixels normalised). `InputSource::MouseWheel` is one button press per whole notch, with a released fixed step between pulses of the same direction. `InputSource::MouseWheelAxis` reads this frame's wheel in lines, once, on the frame's last fixed step (ADR-16514).
 - `Touches`: active touches with id, start/current/previous position, phase, pressure (always 1.0 for now: the platform event carries none); gesture
   recogniser (tap, double tap, long press, swipe, pinch, two-finger pan) emitting `GestureEvent`.
 - `Gamepads`: per-pad `GamepadId`, name, standard layout buttons/axes (`South/East/West/North, L1/R1,
   L2/R2 analog, sticks, dpad, Start/Select/Mode`), connection events, rumble.
-  - Desktop backend: gilrs.
+  Elements the standard layout does not name arrive as `GamepadAxis::Raw(code)` and
+  `GamepadButton::Raw(code)`. Android, iOS and the web report only the standard layout (ADR-16514).
+  - Desktop backend: gilrs; on FreeBSD the evdev reader of `regia_platform::evdev` (ADR-15360, states `evdev*` in
+    `InputDeviceStatus`, ADR-16823), without rumble and without raw elements.
   - Android backend (`poll_android_gamepads`, winit 0.30): device discovery polls `InputManager`.
-    Buttons arrive as `KeyboardInput` whose physical key is `Unidentified(Android(<akeycode>))` and are
-    applied to the first connected pad, because winit does not expose the Android device id. The left
-    stick is `AXIS_X`/`AXIS_Y` from joystick-shaped touch reports, with Y flipped up-positive. The right
-    stick, hat and analog L2/R2 are not reachable through winit 0.30. Triggers are digital buttons
-    (akeycode 104/105 map to `LeftTrigger`/`RightTrigger`), not analog axes. The D-pad is not mapped to
-    pad buttons (it arrives as arrow keys). Rumble uses `InputDevice.getVibrator()`
+    Buttons arrive as winit key events whose physical key is `Unidentified(Android(<akeycode>))`; the
+    runner writes the numeric code as a `NativeKeyInput` message next to the `KeyboardInput`, and the
+    backend maps the `AKEYCODE_BUTTON_*` family (96–110) from that number. Parsing the key text
+    (`android_keycode`, hex `0x0060` as winit prints it, or decimal) is only a fallback for hosts that
+    inject `KeyboardInput` alone. Buttons are applied to the first connected pad, because winit does not
+    expose the Android device id. Axes (ADR-16084): the GameActivity native glue forwards only
+    touchscreen motion events, so joystick motion never reaches winit. The generated `RegiaActivity`
+    records joystick `ACTION_MOVE` events in `dispatchGenericMotionEvent` (then passes them on, so the
+    framework still turns the hat into D-pad keys), keeps the latest value and `MotionRange.getFlat()`
+    of each axis per device, and `regia_platform::native_pad_axes` polls the snapshot over JNI (every
+    frame while a pad is connected, every 30 frames otherwise). `regia_input::pad_axes_from_native`
+    maps `AXIS_X`/`AXIS_Y` to the left stick, `AXIS_Z`/`AXIS_RZ` (or `AXIS_RX`/`AXIS_RY` on a device
+    without the Z/RZ pair) to the right stick, the larger of `AXIS_LTRIGGER`/`AXIS_BRAKE` and of
+    `AXIS_RTRIGGER`/`AXIS_GAS` to the analog triggers, and `AXIS_HAT_X`/`AXIS_HAT_Y` to the D-pad axes,
+    with every Y flipped up-positive. Readings inside the device's flat are 0 (the device dead zone,
+    as gilrs applies on desktop); the action layer's dead zones apply on top. Axes are attributed to
+    their own device id. A shim without `regiaPadAxes` (a project generated before the change) falls
+    back to joystick-shaped touch reports for the left stick. akeycode 104/105 still give the digital
+    `LeftTrigger`/`RightTrigger` buttons. The D-pad is not mapped to pad buttons (it arrives as arrow
+    keys; the hat is the `DPadX`/`DPadY` axes). Rumble uses `InputDevice.getVibrator()`
     (`regia_platform::gamepad_rumble`). Desktop gilrs still has the full layout.
+  - The generated activity turns off the default focus highlight (theme
+    `android:defaultFocusHighlightEnabled=false` and `View.setDefaultFocusHighlightEnabled(false)` on
+    every view of the window), so a key or D-pad press before launch no longer leaves a grey highlight
+    over the surface. Focus itself is unchanged: key events still reach the activity.
 - Mouse emulation from touch is **off** by default (games opt in).
 - A finger the runtime UI took (it went down on an interactable node; `UiPointerGate::ui_touches`, ADR-9450) stays in
   `Touches` but is `Touches::ui_owned`: gestures come only from the other fingers (`Touches::gameplay()`).
@@ -428,3 +499,81 @@ Acceptance: injected monotonic durations cover stall/loading/deep/recovery/pause
 channel-synchronized subprocess tests cover signal wiring, crash-store publication, sampling
 protection and hard exit while the diagnostic worker is blocked. No sleeps or elapsed-time
 performance assertions are used. The agent dispatcher exercises the status surface.
+
+## 11. Input route trace (ADR-16385)
+
+Status: proposed, not built. Lane INPUTTRACE.
+
+**Problem.** When a button "does nothing", the question is who took it: a UI widget, an input layer, a higher-priority
+context with `consume_lower`, the pointer gate, or no binding at all. `ui.pointer_gate` answers for the pointer in the
+current frame, `input.pointer_claims` counts claimed pointer frames, and `ui.focus` / `ui.layers` show UI state. None of
+them record keyboard or gamepad routing, and none of them keep history, so the frame where Jump was swallowed is gone
+by the time an agent asks.
+
+**Trace.** `regia_input` keeps a ring buffer of routing records, off by default and enabled per session:
+
+- `input.route_trace { enable: bool, frames?: 600, devices?: ["keyboard", "gamepad", "pointer", "touch"] }` (edit
+  permission) turns recording on or off and sets the window (at most 3,600 frames).
+- `input.route_query { since_frame?, until_frame?, action?, physical?, limit?: 200 }` (read) returns records:
+
+```json
+{"frame": 4380, "step": 0, "device": "gamepad", "physical": "pad0:South", "edge": "pressed",
+ "route": [
+   {"stage": "ui_layer", "name": "PauseMenu", "result": "consumed"},
+   {"stage": "context", "name": "Gameplay", "priority": 0, "result": "not_reached"}
+ ],
+ "action": null, "consumer": {"stage": "ui_layer", "name": "PauseMenu", "widget": 4294967301}}
+```
+
+Stages, in evaluation order: `pointer_gate` (ADR-7070 claims), `ui_layer` (the top input layer, `game_only` or not),
+`ui_focus` (the focused widget that took a navigation or confirm edge), `context` (one entry per enabled context,
+highest priority first, `result: matched | unbound | blocked_by_consume_lower | not_reached`), then `action` (the action
+the edge produced, with its trigger state). `consumer` is the stage that stopped the edge, or null when the edge reached
+no binding. Only edges (pressed and released) and axis threshold crossings are recorded, never per-frame held state,
+so a minute of play stays within a few thousand records.
+
+- `input.route_why { action, frames?: 120 }` (read) is the short form: for the most recent edge of any physical input
+  bound to `action` in the last `frames`, it returns the record and a one-line `text` ("pad0:South pressed at frame
+  4380 was consumed by UI layer PauseMenu; context Gameplay did not see it"). With no such edge it returns
+  `{"seen": false, "bindings": [...]}` so an agent knows whether the input never arrived or was never bound.
+
+**Where it is written.** The trace is filled in the same `PreUpdate` sets the routing runs in (after
+`InputSet::Devices`, during `InputSet::Evaluation`), from the decisions the router already makes, so it adds no second
+evaluation path that could disagree with the real one. With recording off the cost is one branch per edge.
+
+**Interaction with the detectors.** The dead-control detector (spec 41 § 14.1) attaches the matching route record to
+its finding when the trace is on, which separates "routed to gameplay, no effect" from "swallowed by UI".
+
+**Error codes.** `input_trace_off` (query while recording is off), `input_trace_bad_params`, `unknown_action`.
+
+**Frozen format impact.** None. Input recordings and replays do not store routing records (they are derived, like
+pointer claims); the trace is memory only.
+
+**Agent-guide page.** New section "Who took my input" in `book/agents/ui-input.md` for the three methods, with COVERAGE
+rows.
+
+**Tests and acceptance.**
+
+1. Unit: a two-context fixture (`Menu` priority 10 with `consume_lower: true` binding Confirm, `Gameplay` binding Jump
+   to the same key) records `context Menu matched` and `Gameplay blocked_by_consume_lower` for that key, and
+   `Gameplay matched` once `Menu` is disabled.
+2. Unit: gamepad South with a `game_only` layer on top routes to gameplay; with a modal UI layer it is consumed by
+   `ui_layer`.
+3. Agent protocol: on the UI sample, open a pause menu, inject Jump through `play.inject_input`, and `input.route_why
+   {action: "jump"}` names the menu layer; close the menu, inject again, and it reports the `Gameplay` context and the
+   action.
+4. Off by default: with recording off, a frame-cost bench of 1,000 edges shows no measurable change (within the
+   bench's noise band on the test machine).
+5. Determinism: the same injected input sequence gives the same records twice.
+
+**Effort.** One lane, 5–7 h calendar on one work sessions with mini-pc or the test machine builds: ring buffer and hooks in the
+router 2–3 h, agent methods 1 h, tests and the guide section 2 h, build waits.
+
+## Fixed-step press queue (ADR-16432)
+
+A button trigger whose triggers are all `Down` or `Pressed` appends each device down-edge frame to
+a per-binding queue. The next full fixed step reports that queue from `Actions::fixed_press_frames`
+and raises the frame-level press when any queued frame was not already shown by a stepless
+evaluation. The queue is cleared on that step. A release does not drop a frame still waiting, so
+two full down edges inside one step are both presses. Hold, tap, release, pulse and chord triggers
+do not enter the queue. `input.assists` exposes player 0's lists as `fixed_press_frames`.

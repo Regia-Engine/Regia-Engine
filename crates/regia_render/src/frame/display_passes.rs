@@ -56,6 +56,12 @@ pub(super) struct SimulateInputs<'a> {
     pub(super) depth_view: &'a wgpu::TextureView,
     /// Attachment size of the scene depth.
     pub(super) attach: (u32, u32),
+    /// The forward-pass fog active this frame (ADR-15783).
+    pub(super) forward_fog: crate::FogSettings,
+    /// Extra directional lights packed with their shadow tile codes (ADR-15783).
+    pub(super) extra_directional: [[f32; 4]; 2 * crate::MAX_EXTRA_DIRECTIONAL],
+    /// The frame's shadow atlas view for [`crate::LayerLightShadows`] (ADR-15783).
+    pub(super) atlas_view: &'a wgpu::TextureView,
 }
 
 /// What the HDR translucent layers read.
@@ -94,6 +100,74 @@ pub(super) struct OverlayInputs<'a> {
 }
 
 impl FrameRenderer {
+    /// The translucent layers draw in this frame: a main view, no warm-up frame, and a layer with
+    /// something to draw. Otherwise the frame is as if none were installed (ADR-2585).
+    pub(super) fn translucent_layers_live(&self, view_pass: bool) -> bool {
+        !view_pass
+            && !crate::pipeline_warm::future_variants_warm()
+            && self.translucent.iter().any(|layer| layer.is_active())
+    }
+
+    /// The HDR image the participating layers draw over (`None`: they draw on the display image),
+    /// and that image's format. `single_sample_live`: the layers draw in this frame
+    /// ([`Self::translucent_layers_live`]), and it has one colour sample.
+    ///
+    /// Translucent layers draw into the pre-tonemap HDR buffer so bloom sees cores above 1, and
+    /// decals sit under the fire. Same encoder as the scene (ADR-037): no second submit. MSAA and
+    /// Rg11b10 (no alpha) stay on the display pass. On a TAAU frame (Desktop High) they draw after
+    /// the resolve, into a copy of its output-sized Rgba16Float result (the resolve is next
+    /// frame's history, so it stays clean): effects are not smeared by the history and still get
+    /// exposure, bloom and the tonemap. The output-sized depth comes from `depth_for_output`
+    /// (ADR-041): it copies when a scaled frame's scene depth is smaller, and resolves an MSAA
+    /// depth to one sample (the colour pass wrote only the multisampled attachment). Decals sample
+    /// that view, so the copy is recorded before simulate builds the decal bind group.
+    pub(super) fn translucent_hdr_image(
+        &self,
+        single_sample_live: bool,
+        modes: &super::steps::modes::FrameModes,
+        color_format: wgpu::TextureFormat,
+        upscaled: Option<&wgpu::TextureView>,
+        shaded: Option<&wgpu::TextureView>,
+    ) -> (Option<wgpu::TextureView>, wgpu::TextureFormat) {
+        let hdr_particles = single_sample_live
+            && modes.forced_post.is_some()
+            // An SGSR frame (scaled, no HDR upscale) keeps its HDR image at the internal size.
+            && (upscaled.is_some()
+                || (color_format == wgpu::TextureFormat::Rgba16Float && shaded.is_some() && !modes.scaled))
+            && self.translucent.iter().any(|layer| layer.participates_in_hdr());
+        let image = if hdr_particles {
+            upscaled.or(shaded).cloned()
+        } else {
+            None
+        };
+        let format = if upscaled.is_some() {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            color_format
+        };
+        (image, format)
+    }
+
+    /// Whether the display-referred layer pass is begun.
+    ///
+    /// Depth is the output-sized view from `depth_for_output` (ADR-041). Pixels no mesh and no
+    /// heightfield cover stay the terrain clear (layer 0, world +Y). On an HDR frame the decals
+    /// and the participating layers already drew before the post stack; when every layer
+    /// participates this pass would record nothing, so a trimmed frame counts it as culled and
+    /// does not begin it (ADR-508).
+    pub(super) fn display_layers_draw(
+        &self,
+        hdr_particles: bool,
+        has_depth: bool,
+        rec: &mut super::steps::recording::PassRecording,
+    ) -> bool {
+        let layers_draw = !hdr_particles || self.translucent.iter().any(|layer| !layer.participates_in_hdr());
+        if rec.trims && !layers_draw && has_depth {
+            rec.submit_stats.passes_culled += 1;
+        }
+        has_depth && (!rec.trims || layers_draw)
+    }
+
     /// Records the translucent layers over the tonemapped image (decals first on an LDR frame).
     pub(super) fn record_translucent_layers(
         &mut self,
@@ -189,8 +263,9 @@ impl FrameRenderer {
                 layer.draw(&mut pass, target.format);
             }
         } else {
-            // Split water into its own GPU-timed render pass while preserving layer order (ADR-11579).
-            let mut water_stamped = false;
+            // Split each water run into its own GPU-timed render pass while preserving layer order
+            // (ADR-11579, ADR-16620).
+            let mut water_runs = 0usize;
             let mut i = 0usize;
             while i < self.translucent.len() {
                 if hdr_particles && self.translucent[i].participates_in_hdr() {
@@ -209,11 +284,10 @@ impl FrameRenderer {
                 if is_water {
                     let _span = tracing::info_span!("water_pass").entered();
                     let _crumb = crate::breadcrumbs::frame_pass("water");
-                    let stamp_now = !water_stamped;
-                    water_stamped = true;
-                    if stamp_now && let Some((set, _)) = timer.as_ref() {
-                        set.write(encoder, super::timing::WATER_LDR_QUERY_BASE);
-                    }
+                    let stamp_token = timer.as_ref().and_then(|(set, _)| {
+                        set.begin_water_run(encoder, super::timing::WaterPassKind::Ldr, water_runs)
+                    });
+                    water_runs += 1;
                     {
                         let mut pass = encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("water"),
@@ -245,8 +319,11 @@ impl FrameRenderer {
                             layer.draw(&mut pass, target.format);
                         }
                     }
-                    if stamp_now && let Some((set, _)) = timer.as_ref() {
-                        set.write(encoder, super::timing::WATER_LDR_QUERY_BASE + 1);
+                    for layer in slice {
+                        layer.draw_scene_depth(encoder, layer_depth);
+                    }
+                    if let (Some((set, _)), Some(token)) = (timer.as_ref(), stamp_token) {
+                        set.end_water_run(encoder, token);
                     }
                 } else {
                     let _crumb = crate::breadcrumbs::frame_pass("translucent_layers");
@@ -308,6 +385,9 @@ impl FrameRenderer {
             msaa_depth,
             depth_view,
             attach: (attach_w, attach_h),
+            forward_fog,
+            extra_directional,
+            atlas_view,
         } = *inputs;
         let _span = tracing::info_span!("translucent_simulate").entered();
         // HDR effects draw into this player's image, not the whole split-screen output.
@@ -370,7 +450,11 @@ impl FrameRenderer {
             layer.bind_decal_targets(receiver_view.as_ref(), scene_view.as_ref());
         }
         // ADR-14835: the planar reflection mirrored from this view's camera, if one was drawn.
-        let planar = self.planar_reflection_for(scene.eye, scene.target);
+        let planar = self.planar_reflection_for(
+            scene.eye,
+            scene.target,
+            super::camera_up_vector(self.view_up).to_array(),
+        );
         let planar_binding = planar
             .as_ref()
             .map(|(view, drawn)| crate::translucent::LayerPlanarReflection {
@@ -385,9 +469,73 @@ impl FrameRenderer {
         if let Some((size, atlas)) = self.atlas.clone() {
             self.bind_precip_occlusion(&atlas, size);
         }
+        // ADR-15783: forward height/linear/aerial fog and outdoor LUTs to translucent layers.
+        let fog_binding = crate::translucent::LayerFog {
+            params: forward_fog.params_vec4(),
+            color: forward_fog.color_vec4(),
+            fog_exposure: crate::post::exposure_from_ev100(scene.exposure_ev),
+            sky_scale: crate::SKY_IBL_SCALE,
+            aerial_lut: self
+                .outdoor_ran_atmo
+                .then(|| self.outdoor.aerial_lut_view())
+                .flatten(),
+            froxel_fog: self
+                .outdoor_ran_fog
+                .then(|| self.outdoor.froxel_fog_view())
+                .flatten(),
+            froxel_grid: self.outdoor.froxel_grid(),
+            froxel_range: [scene.near.max(0.05), scene.far.max(scene.near.max(0.05) + 0.1)],
+        };
+        let fog_active = fog_binding.params[3] > 0.5
+            || fog_binding.aerial_lut.is_some()
+            || fog_binding.froxel_fog.is_some();
+        let fog_opt = fog_active.then_some(&fog_binding);
+        for layer in &self.translucent {
+            layer.bind_fog(fog_opt);
+        }
+        // ADR-10495 / ADR-15783: forward frame extra directional lights and their shadow tiles to
+        // translucent layers. When the frame has no extra directional lights, clear only if the
+        // frame itself previously bound them so standalone tests' manual bindings survive.
+        let has_extra = extra_directional
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0][3] > 0.5);
+        if has_extra {
+            if let (Some(frame), Some(lights), Some(counts), Some(indices), Some(tiles)) = (
+                self.frame_buf.as_ref(),
+                self.lights_buf.as_ref(),
+                self.counts_buf.as_ref(),
+                self.indices_buf.as_ref(),
+                self.tiles_buf.as_ref(),
+            ) {
+                let engine_lights = crate::EngineLights {
+                    frame: frame.clone(),
+                    lights: lights.clone(),
+                    counts: counts.clone(),
+                    indices: indices.clone(),
+                    tiles: tiles.clone(),
+                    atlas: atlas_view.clone(),
+                };
+                let shadows = crate::translucent::LayerLightShadows {
+                    lights: &engine_lights,
+                    extra_directional,
+                };
+                for layer in &self.translucent {
+                    layer.bind_light_shadows(Some(&shadows));
+                }
+                self.frame_bound_extra_lights = true;
+            }
+        } else if self.frame_bound_extra_lights {
+            for layer in &self.translucent {
+                layer.bind_light_shadows(None);
+            }
+            self.frame_bound_extra_lights = false;
+        }
         let layer_camera = crate::translucent::LayerCamera {
             eye: scene.eye,
             target: scene.target,
+            up: super::camera_up_vector(self.view_up).to_array(),
             fov_y,
             near: scene.near,
             far: scene.far,
@@ -423,8 +571,35 @@ impl FrameRenderer {
             (attach_w, attach_h),
             (rw, rh),
         )?;
+        // ADR-15783: when any active translucent layer consumes the water surface seam, ask
+        // publishers to record it first, then hand the published views to the remaining layers.
+        let want_water_surface = self
+            .translucent
+            .iter()
+            .any(|layer| layer.is_active() && layer.wants_water_surface());
         for layer in &self.translucent {
-            layer.simulate(&layer_depth, &layer_camera, encoder);
+            layer.set_publish_water_surface(want_water_surface);
+        }
+        for layer in &self.translucent {
+            if layer.publishes_water_surface() {
+                layer.simulate(&layer_depth, &layer_camera, encoder);
+            }
+        }
+        let published_water = if want_water_surface {
+            self.translucent.iter().find_map(|layer| {
+                layer
+                    .publishes_water_surface()
+                    .then(|| layer.water_surface())
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        for layer in &self.translucent {
+            if !layer.publishes_water_surface() {
+                layer.bind_water_surface(published_water.as_ref());
+                layer.simulate(&layer_depth, &layer_camera, encoder);
+            }
         }
         // The receiver shares pipelines across every view on the device (ADR-13683), and its
         // scene-depth group exists from the first frame on, not from the first decal spawned after
@@ -546,8 +721,9 @@ impl FrameRenderer {
                 }
             }
         } else {
-            // Split water into its own GPU-timed render pass while preserving layer order (ADR-11579).
-            let mut water_stamped = false;
+            // Split each water run into its own GPU-timed render pass while preserving layer order
+            // (ADR-11579, ADR-16620).
+            let mut water_runs = 0usize;
             let mut i = 0usize;
             while i < self.translucent.len() {
                 if !self.translucent[i].participates_in_hdr() {
@@ -566,19 +742,21 @@ impl FrameRenderer {
                 if is_water {
                     let _span = tracing::info_span!("water_pass").entered();
                     let _crumb = crate::breadcrumbs::frame_pass("water");
-                    let stamp_now = !water_stamped;
-                    water_stamped = true;
-                    if stamp_now && let Some((set, _)) = timer.as_ref() {
-                        set.write(encoder, super::timing::WATER_HDR_QUERY_BASE);
-                    }
+                    let stamp_token = timer.as_ref().and_then(|(set, _)| {
+                        set.begin_water_run(encoder, super::timing::WaterPassKind::Hdr, water_runs)
+                    });
+                    water_runs += 1;
                     {
                         let mut pass = begin_load_pass(encoder, "water", &draw_target, layer_depth);
                         for layer in slice {
                             layer.draw_hdr(&mut pass, color_format);
                         }
                     }
-                    if stamp_now && let Some((set, _)) = timer.as_ref() {
-                        set.write(encoder, super::timing::WATER_HDR_QUERY_BASE + 1);
+                    for layer in slice {
+                        layer.draw_scene_depth(encoder, layer_depth);
+                    }
+                    if let (Some((set, _)), Some(token)) = (timer.as_ref(), stamp_token) {
+                        set.end_water_run(encoder, token);
                     }
                 } else {
                     let mut pass = begin_load_pass(encoder, "translucent hdr", &draw_target, layer_depth);

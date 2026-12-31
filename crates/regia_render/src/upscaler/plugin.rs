@@ -626,22 +626,27 @@ pub struct VendorRuntimes {
     pub dlss: VendorRuntime,
     /// XeSS.
     pub xess: VendorRuntime,
+    /// MetalFX.
+    pub metalfx: VendorRuntime,
 }
 
 impl VendorRuntimes {
-    /// This build: no vendor code, so both are [`VendorRuntime::NotBundled`].
+    /// A build with no vendor code: every vendor is [`VendorRuntime::NotBundled`].
     pub const THIS_BUILD: Self = Self {
         dlss: VendorRuntime::NotBundled,
         xess: VendorRuntime::NotBundled,
+        metalfx: VendorRuntime::NotBundled,
     };
 
     /// What this process knows now: DLSS from [`super::vendor::dlss::dlss_status`] (the
-    /// same as [`Self::THIS_BUILD`] without the `dlss` feature), and XeSS from its device hook (ADR-4656).
+    /// same as [`Self::THIS_BUILD`] without the `dlss` feature), XeSS from its device hook (ADR-4656)
+    /// and MetalFX from the last device it was asked about (ADR-16909).
     #[must_use]
     pub fn current() -> Self {
         Self {
             dlss: super::vendor::dlss::dlss_status().runtime,
             xess: super::vendor::xess::xess_status().runtime,
+            metalfx: super::vendor::metalfx::metalfx_status().runtime,
         }
     }
 
@@ -651,6 +656,7 @@ impl VendorRuntimes {
         match vendor {
             VendorUpscaler::Dlss => self.dlss,
             VendorUpscaler::Xess => self.xess,
+            VendorUpscaler::MetalFx => self.metalfx,
         }
     }
 }
@@ -794,16 +800,50 @@ impl UpscalerProbe for XessProbe {
     }
 }
 
+/// MetalFX temporal scaler: hardware adapters on Metal (ADR-16909). Whether the GPU supports the
+/// scaler is the runtime's answer ([`VendorRuntime::ReportsUnsupported`]), not the adapter's.
+#[derive(Debug, Clone, Copy)]
+pub struct MetalFxProbe;
+
+impl UpscalerProbe for MetalFxProbe {
+    fn kind(&self) -> UpscalerKind {
+        UpscalerKind::Vendor(VendorUpscaler::MetalFx)
+    }
+
+    fn contract(&self) -> InputContract {
+        super::vendor::metalfx::CONTRACT
+    }
+
+    fn device_blockers(&self, device: &ProbeDevice<'_>) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if device.adapter.device_type == wgpu::DeviceType::Cpu {
+            out.push(reason::NEEDS_HARDWARE_ADAPTER);
+        }
+        if device.backend != wgpu::Backend::Metal {
+            out.push(reason::NEEDS_METAL);
+        }
+        out
+    }
+}
+
 static TAAU_PROBE: BuiltinProbe = BuiltinProbe(TemporalUpscaler::Taau);
 static TSR_PROBE: BuiltinProbe = BuiltinProbe(TemporalUpscaler::Tsr);
 static FSR3_PROBE: BuiltinProbe = BuiltinProbe(TemporalUpscaler::Fsr3);
 static DLSS_PROBE: DlssProbe = DlssProbe;
 static XESS_PROBE: XessProbe = XessProbe;
+static METALFX_PROBE: MetalFxProbe = MetalFxProbe;
 
 /// Every backend's probe, in [`UpscalerKind::ALL`] order.
 #[must_use]
-pub fn probes() -> [&'static dyn UpscalerProbe; 5] {
-    [&TAAU_PROBE, &TSR_PROBE, &FSR3_PROBE, &DLSS_PROBE, &XESS_PROBE]
+pub fn probes() -> [&'static dyn UpscalerProbe; 6] {
+    [
+        &TAAU_PROBE,
+        &TSR_PROBE,
+        &FSR3_PROBE,
+        &DLSS_PROBE,
+        &XESS_PROBE,
+        &METALFX_PROBE,
+    ]
 }
 
 /// The probe of one backend.
@@ -1030,7 +1070,9 @@ mod tests {
             assert_eq!(probe, Some(kind));
             let contract = probe_for(kind).map(|p| p.contract());
             let vendor = matches!(kind, UpscalerKind::Vendor(_));
-            assert_eq!(contract.map(|c| c.vulkan_device_hook), Some(vendor), "{kind:?}");
+            // MetalFX runs on Metal, so it has no Vulkan device to hook (ADR-16909).
+            let hook = vendor && kind != UpscalerKind::Vendor(VendorUpscaler::MetalFx);
+            assert_eq!(contract.map(|c| c.vulkan_device_hook), Some(hook), "{kind:?}");
             let native = contract.map(|c| c.conventions == InputConventions::REGIA);
             assert_eq!(native, Some(!vendor), "{kind:?}");
         }
@@ -1133,6 +1175,7 @@ mod tests {
             let runtimes = VendorRuntimes {
                 dlss: runtime,
                 xess: VendorRuntime::NotBundled,
+                metalfx: VendorRuntime::NotBundled,
             };
             let list = available_with(Some(&device), &runtimes);
             assert_eq!(blockers(&list, VendorUpscaler::Dlss), expected, "{runtime:?}");
@@ -1157,6 +1200,7 @@ mod tests {
         let ready = VendorRuntimes {
             dlss: VendorRuntime::Ready,
             xess: VendorRuntime::Ready,
+            metalfx: VendorRuntime::Ready,
         };
         let list = available_with(Some(&device), &ready);
         assert_eq!(
@@ -1195,6 +1239,10 @@ mod tests {
             current.xess == VendorRuntime::NotBundled,
             !super::super::vendor::xess::BINDING_BUILT
         );
+        assert_eq!(
+            current.metalfx == VendorRuntime::NotBundled,
+            !super::super::vendor::metalfx::BINDING_BUILT
+        );
         for code in [
             reason::RUNTIME_NOT_FOUND,
             reason::RUNTIME_REPORTS_UNSUPPORTED,
@@ -1226,6 +1274,7 @@ mod tests {
             let runtimes = VendorRuntimes {
                 dlss,
                 xess: VendorRuntime::NotBundled,
+                metalfx: VendorRuntime::NotBundled,
             };
             available_with(Some(&device), &runtimes)
                 .into_iter()

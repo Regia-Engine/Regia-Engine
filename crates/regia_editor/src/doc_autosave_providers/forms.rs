@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenFn, OpenProvider};
 use crate::vehicle_tuning::assets::{TunedAsset, TuningDoc};
 
 /// The project root the editors resolve their paths against.
@@ -518,6 +518,15 @@ fn loc_dirty(world: &World) -> Vec<DocKey> {
         .unwrap_or_default()
 }
 
+/// The edit box while it differs from its cell: the panel has no other open document, because it
+/// writes each translation when it is applied.
+fn loc_open(world: &World) -> Vec<OpenDoc> {
+    loc_dirty(world)
+        .into_iter()
+        .map(|key| OpenDoc { key, session: None })
+        .collect()
+}
+
 fn loc_snapshot(world: &World) -> Vec<DocSnapshot> {
     let Some((key, locale, text)) = loc_edit(world) else {
         return Vec::new();
@@ -550,7 +559,9 @@ fn loc_restore(world: &mut World, _key: &DocKey, bytes: &[u8]) -> Result<(), Str
     panel.selected = Some((key, locale));
     panel.edit_text = text;
     panel.reload = true;
-    Ok(())
+    // The edit counts as unsaved only against the cell's own text, so the table is read now rather
+    // than when the panel is next drawn.
+    crate::loc_panel::with_panel(world, |_, _| Ok(())).map_err(|e| format!("{} ({})", e.message, e.code))
 }
 
 // ------------------------------------------------------------------------------- save hooks (P-147)
@@ -579,10 +590,23 @@ pub(crate) fn ragdoll_save(world: &mut World, _key: &DocKey) -> Result<(), Strin
         .map_err(|e| format!("{} ({})", e.message, e.code))
 }
 
-/// The vehicle tuning panel's Save all hook (ADR-8147): its Save to the open file.
-pub(crate) fn vehicle_save(world: &mut World, _key: &DocKey) -> Result<(), String> {
-    if vehicle_dirty(world).is_empty() {
-        return Ok(());
+/// The vehicle tuning panel's Save all hook (ADR-8147): its Save to the open file, or the file of a
+/// vehicle kept behind the open one ([`VEHICLE_RETAINED`]), whichever the key names.
+pub(crate) fn vehicle_save(world: &mut World, key: &DocKey) -> Result<(), String> {
+    if !vehicle_dirty(world)
+        .iter()
+        .any(|open| open.original == key.original)
+    {
+        let project = root(world);
+        let retained = crate::vehicle_tuning::retained_dirty_vehicles(world)
+            .into_iter()
+            .find(|doc| Some(original(project.clone(), doc.path)) == key.original)
+            .map(|doc| doc.path.to_owned());
+        return match retained {
+            Some(path) => crate::vehicle_tuning::save_retained_vehicle(world, &path)
+                .map_err(|e| format!("{} ({})", e.message, e.code)),
+            None => Ok(()),
+        };
     }
     crate::vehicle_tuning::with_panel(world, |tuning, project| tuning.save(project, None))
         .map(|_| ())
@@ -620,6 +644,91 @@ pub(crate) fn loc_save(world: &mut World, _key: &DocKey) -> Result<(), String> {
         .get_resource_or_insert_with(crate::loc_panel::LocPanel::default)
         .reload = true;
     crate::loc_panel::with_panel(world, |_, _| Ok(())).map_err(|e| format!("{} ({})", e.message, e.code))
+}
+
+// ----------------------------------------------------------------------------------- open documents
+
+/// The form documents that are open, clean ones too (`editor.documents`).
+pub(crate) const OPENS: [OpenProvider; 9] = [
+    form(CLOTH_KIND, cloth_open),
+    form(RAGDOLL_KIND, ragdoll_docs),
+    form(VEHICLE_KIND, vehicle_docs),
+    form(
+        TRAILER_KIND,
+        other_docs::<regia::physics::vehicle_trailer_asset::TrailerAsset>,
+    ),
+    form(
+        AIRCRAFT_KIND,
+        other_docs::<regia::physics::aero::asset::AircraftAsset>,
+    ),
+    form(
+        BIKE_KIND,
+        other_docs::<regia::physics::vehicle_bike::asset::BikeAsset>,
+    ),
+    form(
+        HOVERHULL_KIND,
+        other_docs::<regia::framework::det_hover::HoverHullAsset>,
+    ),
+    form(ABILITIES_KIND, abilities_open),
+    form(LOC_KIND, loc_open),
+];
+
+const fn form(kind: &'static str, open: OpenFn) -> OpenProvider {
+    OpenProvider {
+        kind,
+        open,
+        file_text: None,
+    }
+}
+
+/// The document of `kind` at `path` under `base`, when there is one.
+fn open_at(kind: &str, base: Option<PathBuf>, path: Option<&str>) -> Vec<OpenDoc> {
+    path.map(|path| OpenDoc {
+        key: DocKey::new(kind, Some(&original(base, path))),
+        session: None,
+    })
+    .into_iter()
+    .collect()
+}
+
+fn cloth_open(world: &World) -> Vec<OpenDoc> {
+    let doc = world
+        .get_resource::<crate::cloth_panel::ClothPanel>()
+        .and_then(crate::cloth_panel::ClothPanel::doc);
+    open_at(CLOTH_KIND, root(world), doc.map(|doc| doc.path.as_str()))
+}
+
+fn ragdoll_docs(world: &World) -> Vec<OpenDoc> {
+    let path = world
+        .get_resource::<crate::ragdoll_panel::RagdollPanel>()
+        .filter(|panel| panel.profile.is_some())
+        .and_then(|panel| panel.path.as_deref());
+    open_at(RAGDOLL_KIND, root(world), path)
+}
+
+fn vehicle_docs(world: &World) -> Vec<OpenDoc> {
+    let path = world
+        .get_resource::<crate::vehicle_tuning::VehicleTuning>()
+        .filter(|tuning| tuning.asset.is_some())
+        .and_then(|tuning| tuning.path.as_deref());
+    open_at(VEHICLE_KIND, root(world), path)
+}
+
+fn other_docs<A: OtherKind>(world: &World) -> Vec<OpenDoc> {
+    let path = world
+        .get_resource::<crate::vehicle_tuning::VehicleTuning>()
+        .map(A::doc)
+        .filter(|doc| doc.asset.is_some())
+        .and_then(|doc| doc.path.as_deref());
+    open_at(A::KIND, root(world), path)
+}
+
+fn abilities_open(world: &World) -> Vec<OpenDoc> {
+    let path = world
+        .get_resource::<crate::abilities_panel::AbilitiesPanel>()
+        .and_then(|panel| panel.asset.as_ref())
+        .map(|doc| doc.path.as_str());
+    open_at(ABILITIES_KIND, assets_dir(world), path)
 }
 
 #[cfg(test)]

@@ -67,6 +67,8 @@ const MAX_DROP: f32 = 100_000.0;
 const RAY_START_LIFT: f32 = 1.0e-3;
 /// Half the distance between the samples that give a terrain its normal, metres.
 const TERRAIN_NORMAL_STEP: f32 = 0.25;
+/// How far above the pivot the ray for [`rest_offset`] starts, meters.
+const REST_RAY_LIFT: f32 = 0.05;
 /// Below this upward component a surface is a wall: an aligned entity moves along the normal.
 const MIN_UP_NORMAL: f32 = 0.05;
 /// An entity this close to where a drop would put it (metres, radians) already rests there.
@@ -144,6 +146,19 @@ pub struct SurfaceSnap {
     pub align: bool,
     /// Distance along the normal from the surface to the pivot, meters.
     pub offset: f32,
+    /// Keep the pose the active entity has on the surface below it when the drag starts: the same
+    /// height along the normal and the same turn against it ([`surface_rest_pose`]). Takes the
+    /// place of `align`.
+    pub rest: bool,
+}
+
+/// How an entity sits on the surface below it: what [`SurfaceSnap::rest`] keeps during a drag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RestOffset {
+    /// Unit normal of the surface below the pivot.
+    pub normal: Vec3,
+    /// Distance along that normal from the surface to the pivot, meters.
+    pub height: f32,
 }
 
 /// The surface point under a pane pixel that [`surface_at`] found.
@@ -209,6 +224,44 @@ pub(crate) fn surface_on_ray(
         normal: normal.normalize_or_zero(),
         entity: hit.owner,
     })
+}
+
+/// How the gizmo frame `frame` (its world pose) sits on the mesh or terrain straight below its pivot,
+/// with the subtrees of `moving` left out. `None` with nothing below.
+#[must_use]
+pub fn rest_offset(world: &World, frame: &Transform, moving: &[Entity]) -> Option<RestOffset> {
+    let ignored = subtrees(world, moving);
+    // A pivot on the prop's base touches the surface: start the ray a little above it.
+    let origin = frame.translation + Vec3::Y * REST_RAY_LIFT;
+    let below = surface_below(world, origin, &ignored)?;
+    let normal = below.normal.try_normalize()?;
+    Some(RestOffset {
+        normal,
+        height: (frame.translation - below.position).dot(normal),
+    })
+}
+
+/// The world pose that puts `frame`, which sits on its surface as `rest` says, on `hit` the same way:
+/// turned by the shortest arc between the two normals, and `rest.height` plus `options.offset`
+/// along the new one. `frame` is the pose the drag started from, so a long path adds no drift.
+#[must_use]
+pub fn surface_rest_pose(
+    frame: &Transform,
+    rest: &RestOffset,
+    hit: &SurfacePoint,
+    options: &SurfaceSnap,
+) -> Transform {
+    let offset = if options.offset.is_finite() {
+        options.offset
+    } else {
+        0.0
+    };
+    let normal = hit.normal.try_normalize().unwrap_or(rest.normal);
+    Transform {
+        translation: hit.position + normal * (rest.height + offset),
+        rotation: (Quat::from_rotation_arc(rest.normal, normal) * frame.rotation).normalize(),
+        ..*frame
+    }
 }
 
 /// The world pose a surface snap gives the gizmo frame `frame` (its world pose) on `hit`: the pivot
@@ -768,9 +821,8 @@ pub fn drop_to_floor(world: &mut World, entities: &[Entity], align: bool) -> Dro
         if rested {
             continue;
         }
-        let mut command = SetTransform::capture(world, placed.entity, placed.transform);
-        command.apply(world);
-        group.push(Box::new(command));
+        let command = SetTransform::capture(world, placed.entity, placed.transform);
+        crate::command::apply_next(world, &mut group.commands, Box::new(command));
     }
     if !group.commands.is_empty() {
         report.undoable = true;
@@ -957,9 +1009,8 @@ pub fn slide_to_contact(
         if distance < RESTED {
             continue;
         }
-        let mut command = SetTransform::capture(world, *entity, after);
-        command.apply(world);
-        group.push(Box::new(command));
+        let command = SetTransform::capture(world, *entity, after);
+        crate::command::apply_next(world, &mut group.commands, Box::new(command));
     }
     let undoable = !group.commands.is_empty();
     if undoable {
@@ -1140,7 +1191,7 @@ fn vertex_snap_method(world: &mut World, params: &Value) -> Result<Value, RpcErr
             ..current
         },
     );
-    command.apply(world);
+    command.apply_or_unwind(world);
     let mut group = CommandGroup::new("Vertex snap");
     group.push(Box::new(command));
     world
@@ -1182,6 +1233,7 @@ fn surface_snap_stroke_method(world: &mut World, params: &Value) -> Result<Value
     let options = SurfaceSnap {
         align: opt_bool(params, "align")?.unwrap_or(options.align),
         offset: opt_f32(params, "offset")?.unwrap_or(options.offset),
+        rest: opt_bool(params, "rest")?.unwrap_or(options.rest),
         ..options
     };
     refresh_world_state(world);
@@ -1201,10 +1253,18 @@ fn surface_snap_stroke_method(world: &mut World, params: &Value) -> Result<Value
     if !determinant.is_finite() || determinant.abs() <= 1.0e-12 {
         return Err(bad_parent());
     }
+    let start = crate::viewport_ops::to_world(parent, &before);
+    let rest = if options.rest {
+        rest_offset(world, &start, &[entity])
+    } else {
+        None
+    };
     for hit in mesh_brush::pick_path(&view, size, &points, |ray| surface_on_ray(world, ray, &ignored)) {
         hits.push(hit.map(|hit| {
-            let frame = pose.unwrap_or_else(|| crate::viewport_ops::to_world(parent, &before));
-            pose = Some(surface_snap_pose(&frame, &hit, &options));
+            pose = Some(match &rest {
+                Some(rest) => surface_rest_pose(&start, rest, &hit, &options),
+                None => surface_snap_pose(&pose.unwrap_or(start), &hit, &options),
+            });
             json!({
                 "entity": hit.entity.to_bits(),
                 "position": hit.position.to_array(),
@@ -1216,7 +1276,7 @@ fn surface_snap_stroke_method(world: &mut World, params: &Value) -> Result<Value
     if let Some(pose) = pose {
         let mut after = crate::viewport_ops::to_parent(parent, &pose).ok_or_else(bad_parent)?;
         after.scale = before.scale;
-        if !options.align {
+        if !options.align && rest.is_none() {
             after.rotation = before.rotation;
         }
         if before != after {
@@ -1368,6 +1428,9 @@ fn placement_options_method(world: &mut World, params: &Value) -> Result<Value, 
     if let Some(on) = params.get("surface_align").and_then(Value::as_bool) {
         surface.align = on;
     }
+    if let Some(on) = params.get("surface_rest").and_then(Value::as_bool) {
+        surface.rest = on;
+    }
     world.insert_resource(options);
     world.insert_resource(surface);
     Ok(json!({
@@ -1378,6 +1441,7 @@ fn placement_options_method(world: &mut World, params: &Value) -> Result<Value, 
         "surface_snap": surface.enabled,
         "surface_align": surface.align,
         "surface_offset": surface.offset,
+        "surface_rest": surface.rest,
     }))
 }
 
@@ -1481,6 +1545,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "number",
                         required: false,
                         description: "Distance along the surface normal in meters. Defaults to the current surface-snap option.",
+                    },
+                    ParamSchema {
+                        name: "rest",
+                        kind: "boolean",
+                        required: false,
+                        description: "Keep the height and turn the entity has on the surface below it, in place of align. Defaults to the current surface-snap option.",
                     },
                     ParamSchema {
                         name: "width",
@@ -1611,8 +1681,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Surface snap lifts the pivot this many meters along the normal.",
                     },
+                    ParamSchema {
+                        name: "surface_rest",
+                        kind: "boolean",
+                        required: false,
+                        description: "Surface snap keeps the height and turn the active entity has on the surface below it when the drag starts, in place of surface_align.",
+                    },
                 ],
-                result: "{ align_to_normal, vertex_snap, vertex_mode, vertex_colliders, surface_snap, surface_align, surface_offset }",
+                result: "{ align_to_normal, vertex_snap, vertex_mode, vertex_colliders, surface_snap, surface_align, surface_offset, surface_rest }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1735,6 +1811,7 @@ mod tests {
                 enabled: true,
                 align: false,
                 offset: 0.0,
+                rest: false,
             },
         );
         assert_eq!(plain.translation, hit.position);
@@ -1747,12 +1824,58 @@ mod tests {
                 enabled: true,
                 align: true,
                 offset: 0.5,
+                rest: false,
             },
         );
         assert!((lifted.translation - (hit.position + normal * 0.5)).length() < 1e-6);
         assert!((lifted.rotation * Vec3::Y - normal).length() < 1e-5);
         // The turn is the shortest arc: the heading about the normal is kept.
         assert!((lifted.rotation * Vec3::Z).dot(frame.rotation * Vec3::Z) > 0.9);
+    }
+
+    #[test]
+    fn a_surface_rest_pose_keeps_the_height_and_the_turn_against_the_normal() {
+        let normal = Quat::from_rotation_x(0.4) * Vec3::Y;
+        let hit = SurfacePoint {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            normal,
+            entity: Entity::PLACEHOLDER,
+        };
+        // A crate lying on its side, half a meter up.
+        let frame = Transform {
+            translation: Vec3::new(9.0, 0.5, 9.0),
+            rotation: Quat::from_rotation_y(0.7) * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            scale: Vec3::splat(2.0),
+        };
+        let rest = RestOffset {
+            normal: Vec3::Y,
+            height: 0.5,
+        };
+        let options = SurfaceSnap {
+            enabled: true,
+            align: true,
+            offset: 0.25,
+            rest: true,
+        };
+        let posed = surface_rest_pose(&frame, &rest, &hit, &options);
+        assert!((posed.translation - (hit.position + normal * 0.75)).length() < 1e-6);
+        // The side that was up is along the new normal: lying down stays lying down.
+        let up = frame.rotation.inverse() * Vec3::Y;
+        assert!((posed.rotation * up - normal).length() < 1e-5);
+        assert_eq!(posed.scale, frame.scale);
+        // Back on a surface like the first one it has the first pose.
+        let level = SurfacePoint {
+            position: Vec3::new(9.0, 0.0, 9.0),
+            normal: Vec3::Y,
+            ..hit
+        };
+        let options = SurfaceSnap {
+            offset: 0.0,
+            ..options
+        };
+        let back = surface_rest_pose(&frame, &rest, &level, &options);
+        assert!(back.translation.abs_diff_eq(frame.translation, 1e-6));
+        assert!(back.rotation.abs_diff_eq(frame.rotation, 1e-6));
     }
 
     #[test]

@@ -141,9 +141,9 @@ fn an_old_bvh_meta_migrates_with_the_switch_off() {
         &std::fs::read(regia_asset::meta_path_for(&source)).expect("meta"),
     )
     .expect("parses");
-    // The chain migrates to the current version (v4 since ADR-13956).
+    // The chain migrates to the current version (v5 since ADR-16599).
     assert_eq!(meta.format_version, regia_asset::META_FORMAT_VERSION);
-    assert_eq!(regia_asset::META_FORMAT_VERSION, 4);
+    assert_eq!(regia_asset::META_FORMAT_VERSION, 5);
     assert!(
         !meta
             .settings

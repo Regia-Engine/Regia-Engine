@@ -109,6 +109,10 @@ A child entity with a `Collider` and no `RigidBody` attaches to the nearest ance
   `Entity`, point, normal, distance/toi; `closest_point` returns the point, whether the query point is inside, the
   outward surface normal and the signed distance (negative inside; the nearest surface point is
   `query - normal * distance`, ADR-7233).
+- Batched queries (ADR-16072): `raycast_batch`, `shapecast_batch` and `overlap_batch` on `WorldQueries` and
+  `PhysicsQuery` answer a slice of queries on the compute pool, or on the `TaskExecutor` in `BatchOptions`. Answer `i`
+  equals the single call for query `i`, on any number of threads. `physics.stats` reports the last completed frame's
+  `queries_last_frame`, `query_batches_last_frame` and `query_ms_last_frame`.
 - *As built (ADR-14719):* `Collider.role` is `ColliderRole::{Solid, Sensor, QueryOnly}` (`sensor: true` still means
   `Sensor`; `sensor` with `QueryOnly` is refused). A query-only collider is found by every query but never pairs, so it
   raises no contact or trigger event and has no mass; a query tests only its layer bit against the query mask.
@@ -123,7 +127,8 @@ A child entity with a `Collider` and no `RigidBody` attaches to the nearest ance
   `max_slope_climb_angle`, `min_slope_slide_angle`, autostep (height, min width, include dynamic
   bodies), snap-to-ground, `offset` (skin width), slide.
 - Regia Engine adds: ground detection with ground normal + ground entity, moving-platform support (inherit
-  ground body's velocity and yaw), pushing dynamic bodies (apply impulse proportional to character mass),
+  ground body's velocity and yaw), pushing dynamic bodies (apply impulse proportional to character mass;
+  `move_character_unpushed` leaves listed bodies to the caller, spec 73 § 6.5),
   ceiling hit detection, landing (`CharacterState::landed_this_frame`, a flag rather than a message). A moving
   platform's yaw rate is reported in `CharacterGround` (and `WorldQueries::yaw_rate`, beside `point_velocity`),
   carries the character's position around the spin axis and turns the character's facing by the platform's yaw
@@ -163,6 +168,11 @@ A child entity with a `Collider` and no `RigidBody` attaches to the nearest ance
   insertion order; ADR-2396), and no simulation order comes from a hash map (ADR-870). `PhysicsWorld::state_digest`
   (agent `physics.stats`) hashes every body's pose, velocities and sleep flag so runs can be compared.
 - `PhysicsSettings::solver_iterations` (default 4) and `ccd_substeps` (default 1) tune the solver (ADR-870).
+- `PhysicsSettings::execution` (`PhysicsExecution`, ADR-16071) picks the core mode (`Strict` by default), the worker
+  count of a `Fast` step (0 = automatic) and the two contact counts below which contact updates and the solver stay
+  on the calling thread. The result is the same at every setting on one binary. Lockstep builds
+  (`physics-cross-platform-determinism`) always step in `Strict` on one thread. `PhysicsStats::step_times` splits the
+  last step (sync, broad phase, narrow phase, solver, finalize, events, write-back).
 - Removals are recorded by `Remove` observers and applied before the next step, so they are never lost to frames that
   run no fixed step (ADR-870).
 - Non-finite numbers never reach rapier (ADR-1507, finishing ADR-383's open half): a NaN or infinite `Transform`
@@ -283,7 +293,7 @@ The public API stays rapier-typed; the seam is internal to `regia_physics` (`src
 - **Parity harness.** `tests/backend_parity.rs` builds 13 scenes through the public facade on a reference and a
   candidate backend and compares query hits (same entity, distance within 1 mm + 0.1 %, normal within 1°, multi-hit
   lists ordered by distance then entity), events as a set per tick (the facade documents no order between pairs within
-  a step), and rest poses (5 mm, 1°). Until a second backend exists the candidate is rapier.
+  a step), and rest poses (5 mm, 1°). The candidate is the Regia solver, the same backend as the reference; the scene asserts still run.
 
 ## 9. Prediction with rewind (ADR-14720)
 
@@ -330,13 +340,28 @@ for the ECS.
 - **Facade.** `PhysicsPrediction` (resource) owns a `World`, the predictor, the smoother and sorted
   entity-to-body bindings. It needs the Physics v2 backend: the rapier backend has no bit-exact save and
   restore, so `PhysicsPrediction::new` answers `unsupported_backend` for it. Agent methods:
-  `physics.prediction_stats`, and `physics.prediction_inject` (development builds only), which adds an error at
-  a past tick and reconciles (`book/agents/physics-prediction.md`).
+  `physics.prediction_stats`, `physics.prediction_inject` (development builds only), which adds an error at
+  a past tick and reconciles, and `physics.prediction_tiered`, which configures or inspects distance-tiered
+  prediction (`book/agents/physics-prediction.md`).
+- **Distance-tiered prediction (ADR-16727, opt-in, default off).** When `PredictionSettings::tiered.enabled` is
+  set, `Predictor` classifies tracked islands by minimum squared distance to the focus points (`focus_positions`
+  plus `focus_bodies`, whose islands stay pinned to `Near`) with outward hysteresis (`hysteresis_m`):
+  `Near` (`<= near_radius_m`) re-simulates selectively through `World::step_body_subset` (skipping narrow-phase,
+  support solving, constraint solving and integration for Mid/Far islands, or skipping rewind completely when no
+  Near body disagreed), `Mid` (`<= mid_radius_m`) carries the authority delta onto the present pose and blends
+  through `CorrectionSmoother::correct_with_blend`, and `Far` (`> mid_radius_m`) linearly extrapolates through
+  `extrapolate_body_state` (clamped to `max_extrapolate_ticks`, optional gravity). `CorrectionSmoother` also
+  provides `correct_in_parent`, `display_in_parent` and `interpolate_in_parent` for riders on moving bodies.
 - **Determinism.** Plain Rust on the deterministic path; no hash-map iteration, entity and body order
   throughout. `tests/predict_rewind.rs` pins the `StateHash` after 600 ticks with 10 authorities (three past
   threshold, one too old, one over budget).
-- **Scope.** Rigid-body prediction for networked ECS entities (spec 73 § 15) stays out of scope until after the
-  v1 alpha; this section is the core-level driver a host can use directly.
+- **Scope and pushed-prop bridge (ADR-16963).** `PhysicsPrediction` also provides the subset-stepping,
+  checkpoint/restore (`capture_checkpoint`, `restore_checkpoint`), kinematic proxy target (`set_kinematic_target`),
+  rate-clamped smoothing (`smooth_entity_transition`, `display_for`) and island-neighbor helpers used by
+  `regia_framework::net_body` for opt-in client-side contact prediction of pushed `ReplicatedBody` props
+  (spec 73 § 6.5). `smoother_offset` and `shorten_smoother_offset` let the caller account for
+  movement toward the displayed pose without changing simulation state or crossing zero
+  (ADR-17083). Whole-world networked rigid-body rollback, ragdolls and destruction remain out of scope.
 
 ## 10. Capture hook (ADR-14718)
 
@@ -387,3 +412,57 @@ constraints. Ballistic debris, rigid debris and ragdolls share a body budget. Th
 caps live joints and spawn attempts per visual step. The renderer reads poses using local
 handles that expire with the effect. The agent guide describes the live inspection and preview
 methods. [Presentation debris and ragdolls](../../book/agents/presentation-world.md)
+
+### Contact queries and report-only contacts (ADR-16082)
+
+A game that applies its own collision response reads contacts from geometry-only queries. They reuse
+the physics core's narrow phase for normals and separations. Queries reconstruct geometric witness
+points for a sphere contained in a hull, convert hull/triangle surface anchors to geometric
+midpoints, and fill degenerate capsule contacts from analytic segment
+distances. The solver's cached anchors and degeneracy culls remain unchanged (ADR-16159).
+
+- **Overlap with contacts.** `WorldQueries::overlap_contacts(shape, pose, ContactQueryOptions, filter)` and
+  `collider_contacts(entity, ...)` return a `ContactManifold` per overlapping collider and part pair: up to four
+  `ContactPoint { point, on_query, on_other, separation, feature_id, triangle_index }` and a normal from the query
+  to the other collider. Negative separation is penetration; against meshes and height fields it is geometric
+  (the solver's 5 mm mesh rest offset is added back). `margin` (at most 0.02 m) also reports near points.
+- **Sweep with contacts.** `sweep_contacts(shape, from, direction, max_distance, SweepOptions, filter)` returns
+  `SweepContact { toi, normal, on_query, on_other, manifolds }` for the first hit, or every hit in time-of-impact
+  order with `all_hits`. The manifolds are taken at the impact pose with a 0.01 m margin, so depth is about zero.
+- **Signed distance.** `signed_distance(shape, pose, max_distance, filter)` returns one `SignedDistance` per
+  collider within range (negative when overlapping) with the separating normal and witness points;
+  `closest_signed_distance` returns the nearest.
+- **Order.** Results are sorted by collider handle, then by part, then by point index: identical on every machine.
+  The `_batch` forms take a slice of inputs, run chunks on the task pool and return results in input order,
+  identical to the serial calls at every worker count.
+- **Report-only contacts.** `PhysicsWorld::set_report_only_rules(ReportOnlyRules)` names collider pairs, and layer
+  groups (a pair is covered when either membership has a bit in `groups`). At the start of each step, before the
+  solver, the manifolds of covered pairs are computed and exposed by `PhysicsWorld::reported_contacts()`, ordered by
+  pair. The physics core never pairs covered bodies, so the solver applies no response; existing contacts are dropped
+  when the rules change. Rules act per body pair. The pre-solve contact hook is unchanged.
+- **Backends.** All of the above runs on `phys_v2`. Under the legacy `rapier` feature the queries return
+  `ContactQueryError::Unsupported` and report-only rules have no effect.
+- **Agent protocol.** `physics.overlap_contacts`, `physics.sweep_contacts`, `physics.signed_distance`,
+  `physics.report_only`, `physics.report_only_set` ([guide](../../book/agents/physics-contact-queries.md)).
+
+### Reusable contact batches (ADR-16159)
+
+The ECS-free `regia_phys_core::query::contacts` API exposes borrowed shape/pose/filter inputs and
+caller-owned result ranges into one contact Vec through `UnifiedQueryWorld`. Its single and fixed
+16-query-chunk executor forms share the scalar pair adapter with the ECS facade. Backends expose
+optional contact hooks, returning `Unsupported` by default. `regia_physics::ContactBatchQuery` and
+`ContactBatch` add per-query filters and retained buffers beside the existing allocating signature.
+Depth is geometric separation along the returned manifold normal; mesh/height-field targets remain
+surfaces. The [batch guide](../../book/agents/physics-contact-batch.md) specifies geometry methods,
+iteration thresholds, buffer warm-up and the read-only `physics.overlap_contacts_batch` protocol.
+
+
+## Collision-aware hull cooking (ADR-15487, ADR-17335)
+
+`convex_decomposition::collision_aware` is an additive pure Rust adaptation of CoACD's MIT cost, MCTS and merge code. Existing hull and capped clipping/BVH helpers replace all upstream third-party geometry. The default remains the existing voxel-volume splitter. No frozen asset settings or hull-set encoding change.
+
+`Params` controls normalized length threshold, maximum hulls, surface sample count, seed, MCTS budget/branching/depth, actual cut depth and merge pass. The cost is the maximum of sampled bidirectional surface Hausdorff distance and 0.3 times the volume-difference sphere radius. Coordinates are normalized by the source's largest extent. Every vertex and triangle centroid is sampled, plus area-weighted random points. This is a sampling estimate, not a certified continuous error bound. Merge scoring retains all post-cut leaf meshes, sums their disjoint volumes, and filters internal cut interfaces using generalized winding-number probes (`2e-6` normalized) against sibling leaves.
+
+Closed, consistently wound input only; all-inward input is flipped. Malformed, empty, flat, open and nonmanifold inputs fail with stable codes. Hull/depth/search limits may prevent meeting quality; the raw API and agent method expose `threshold_met: false`, while the asset cook rejects it. Same build/platform and ordered inputs plus seed produce identical hulls and operation stats. Runtime simulation is unchanged.
+
+`collision_cook::{hulls_for_cooked_mesh_with_backend,cook_collision_sub_assets_with_backend}` take an in-memory `CollisionBackend`; old wrappers choose `Voxel`. Backend and all new parameters enter the cache key. `physics.decompose { asset | mesh, params? }` returns full hull geometry and stats; heavy and read-only, with a deferred worker reply and one active cook per world. See `book/agents/collision-aware-decomposition.md` and `book/user-guide/collision-cooking.md`. Acceptance: closed L-block, torus and bowl meet sampled concavity, bowl merge reduces hull count while keeping exterior-union distance within threshold, torus seeded output repeats, restrictive hull limits report unmet quality, malformed mesh fuzz mutations never panic, and an A/B table uses one normalized `f64` exterior-union distance evaluator (`measure_concavity`).

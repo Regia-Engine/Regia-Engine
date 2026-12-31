@@ -15,9 +15,7 @@ use regia_ecs::prelude::*;
 use regia_ecs::reflect::std_traits::ReflectDefault;
 use regia_ecs::reflect::{AppTypeRegistry, PartialReflect, ReflectComponent, ReflectRef};
 
-use crate::command::{
-    AddComponent, CommandGroup, EditorCommand as _, RemoveComponent, SetProperty, UndoStack,
-};
+use crate::command::{AddComponent, CommandGroup, RemoveComponent, SetProperty, UndoStack};
 
 /// The light kinds: kind name, component type name, menu label.
 pub const LIGHT_KINDS: [(&str, &str, &str); 5] = [
@@ -401,8 +399,8 @@ pub fn change_kind(world: &mut World, entity: Entity, kind: &str) -> Result<Kind
             return Err(ChangeKindError::UnknownKind(kind.to_string()));
         };
         let (value, kept) = carry_fields(world, entity, from_path, target_path, &LIGHT_ALIASES)?;
-        let mut remove = RemoveComponent::capture(world, entity, from_path).map_err(reflect)?;
-        let mut add = AddComponent::capture(world, entity, target_path, value).map_err(reflect)?;
+        let remove = RemoveComponent::capture(world, entity, from_path).map_err(reflect)?;
+        let add = AddComponent::capture(world, entity, target_path, value).map_err(reflect)?;
         // Extraction reads `LightLayers` on point and spot lights only. A swap to one of them adds
         // the default mask (every layer) that Create gives it; a swap to another light kind drops
         // the mask so the Inspector shows no grid the renderer ignores. Point to spot keeps it.
@@ -425,10 +423,8 @@ pub fn change_kind(world: &mut World, entity: Entity, kind: &str) -> Result<Kind
                 Some(step)
             };
         let before = component_ids(world, entity);
-        remove.apply(world);
-        add.apply(world);
-        group.push(Box::new(remove));
-        group.push(Box::new(add));
+        crate::command::apply_next(world, &mut group.commands, Box::new(remove));
+        crate::command::apply_next(world, &mut group.commands, Box::new(add));
         // The new light's required components (a directional light requires
         // `InheritedVisibility`) arrive with it and must leave with it on undo.
         let target_id = world
@@ -447,9 +443,8 @@ pub fn change_kind(world: &mut World, entity: Entity, kind: &str) -> Result<Kind
                 required,
             }));
         }
-        if let Some(mut step) = layers_step {
-            step.apply(world);
-            group.push(step);
+        if let Some(step) = layers_step {
+            crate::command::apply_next(world, &mut group.commands, step);
         }
         KindChange {
             from: from_kind.to_string(),
@@ -474,8 +469,7 @@ pub fn change_kind(world: &mut World, entity: Entity, kind: &str) -> Result<Kind
         )
         .map_err(reflect)?;
         set.coalesce = false;
-        set.apply(world);
-        group.push(Box::new(set));
+        crate::command::apply_next(world, &mut group.commands, Box::new(set));
         KindChange {
             from: from.to_string(),
             to: kind.to_string(),
@@ -495,8 +489,7 @@ pub fn change_kind(world: &mut World, entity: Entity, kind: &str) -> Result<Kind
         )
         .map_err(reflect)?;
         set.coalesce = false;
-        set.apply(world);
-        group.push(Box::new(set));
+        crate::command::apply_next(world, &mut group.commands, Box::new(set));
         KindChange {
             from: if orthographic {
                 "camera_perspective"

@@ -89,6 +89,10 @@ const INDEX_CELL_M: f32 = 16.0;
 /// radius finds every wall it can touch from one bucket.
 const INDEX_WALL_PAD_M: f32 = 8.0;
 
+/// Most buckets one index has. [`crate::units::MAX_EXTENT_MM`] in [`INDEX_CELL_M`] buckets is 4.4 million; a
+/// mesh that needs more than this gets wider buckets.
+const MAX_INDEX_BUCKETS: usize = 1 << 23;
+
 /// The XZ bucket index over a triangle list (16 m cells, walls padded 8 m).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TriIndex {
@@ -124,10 +128,25 @@ impl TriIndex {
             }
         }
         let pad = wall_pad;
-        let min_x = min[0] - pad;
-        let min_z = min[2] - pad;
-        let nx = (((max[0] + pad - min_x) / cell) as usize + 1).max(1);
-        let nz = (((max[2] + pad - min_z) / cell) as usize + 1).max(1);
+        let mut min_x = min[0] - pad;
+        let mut min_z = min[2] - pad;
+        // Wider buckets only name more candidates, and every query tests its candidates, so a mesh too
+        // wide for the table keeps its answers and gets a coarser one.
+        let mut cell = cell;
+        let (nx, nz) = loop {
+            let side = |lo: f32, hi: f32| (((hi + pad - lo) / cell) as usize).saturating_add(1);
+            let (nx, nz) = (side(min_x, max[0]), side(min_z, max[2]));
+            if nx.checked_mul(nz).is_some_and(|n| n <= MAX_INDEX_BUCKETS) {
+                break (nx, nz);
+            }
+            cell *= 2.0;
+            if !cell.is_finite() {
+                // An extent past `f32`: one bucket over everything (a finite offset over an infinite
+                // side is 0).
+                (min_x, min_z) = (f32::MIN, f32::MIN);
+                break (1, 1);
+            }
+        };
         let mut buckets = vec![Vec::new(); nx * nz];
         for (i, tri) in triangles.iter().enumerate() {
             let pad = if tri.kind == TunnelFaceKind::Wall {
@@ -629,14 +648,18 @@ impl TunnelCollisionMesh {
     pub fn segment_blocker(&self, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
         let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let len = math::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        if len < 1e-6 {
+        // A length past `f32` (or none) has no sample points: nothing to hit on it.
+        if len < 1e-6 || !len.is_finite() {
             return None;
         }
-        // Every bucket the segment passes through; buckets are 16 m, so a 6 m step visits each.
+        // One bucket every 6 m, as Stage A samples them. Buckets are 16 m, so a segment can cut a
+        // bucket's corner between two samples and miss what only that bucket holds (spec 121 § 13.3); the
+        // native `WorldGeom::segment` walks every bucket.
         let steps = usize::max((len / 6.0).ceil() as usize, 1);
         let mut ids: Vec<u32> = Vec::new();
-        let mut everything = false;
-        for i in 0..=steps {
+        // Past this many samples the whole list is the shorter walk.
+        let mut everything = steps > MAX_INDEX_BUCKETS;
+        for i in 0..=if everything { 0 } else { steps } {
             let t = i as f32 / steps as f32;
             match self.index.at(from[0] + d[0] * t, from[2] + d[2] * t) {
                 Some(bucket) => ids.extend_from_slice(bucket),
@@ -1583,4 +1606,49 @@ pub fn synthetic_building_decks() -> TunnelCollisionMesh {
         }
     }
     TunnelCollisionMesh::new(tris)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3], kind: TunnelFaceKind) -> TunnelTriangle {
+        TunnelTriangle {
+            a,
+            b,
+            c,
+            kind,
+            portal: false,
+            pilot_only: false,
+        }
+    }
+
+    /// Two triangles too far apart for a bucket table still answer every query.
+    #[test]
+    fn a_mesh_of_an_unusable_extent_builds_and_answers() {
+        let near = triangle(
+            [-4.0, 3.0, -4.0],
+            [4.0, 3.0, -4.0],
+            [0.0, 3.0, 4.0],
+            TunnelFaceKind::Ceiling,
+        );
+        for far in [1.0e9f32, 1.0e30, 3.0e38, f32::INFINITY] {
+            let mesh = TunnelCollisionMesh::new(vec![
+                near,
+                triangle(
+                    [far, 0.0, far],
+                    [far, 0.0, -far],
+                    [-far, 1.0, far],
+                    TunnelFaceKind::Ceiling,
+                ),
+            ]);
+            assert!(mesh.index.buckets.len() <= MAX_INDEX_BUCKETS, "{far}");
+            let hit = mesh.segment_blocker([0.0, 1.5, 0.0], [0.0, 4.5, 0.0]);
+            assert_eq!(hit, Some(0.5), "{far}");
+            let mut ids = Vec::new();
+            PhysTriIndex::query_box(&mesh, [-1.0, 2.5, -1.0], [1.0, 3.5, 1.0], &mut ids);
+            assert!(ids.contains(&0), "{far}: {ids:?}");
+            assert_eq!(mesh.segment_blocker([0.0; 3], [f32::MAX, 1.0, 1.0]), None);
+        }
+    }
 }

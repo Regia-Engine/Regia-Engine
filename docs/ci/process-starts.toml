@@ -1,0 +1,99 @@
+# Allowlist of `cargo xtask check-process-starts` (docs/specs/21-tooling-and-packaging.md § 10, ADR-16852).
+# A row covers the findings of one rule in one file whose source line contains `text`. A row that
+# matches nothing is stale and fails the check.
+
+[[dev_crate]]
+name = "regia_test_utils"
+reason = "test support: no shipped program links it"
+
+[[dev_crate]]
+name = "regia_macros"
+reason = "a proc macro: its process starts are compiler fixtures that run cargo on the build host"
+
+[[dev_crate]]
+name = "regia_net_soak"
+reason = "a soak harness that runs on test hosts and is never packaged"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/doctor.rs"
+rule = "script-host"
+text = "self.output(\"powershell\""
+reason = "free space of a Windows drive, which std cannot read; fixed query text, found on PATH by the resolver, started by hand from `regia doctor`"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/setup/host.rs"
+rule = "script-host"
+text = "self.probe(\"powershell\""
+reason = "free space of a Windows drive for `regia setup`; the same query as `regia doctor`"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/setup/steps.rs"
+rule = "script-host"
+text = "\"powershell\""
+reason = "reads and sets the user PATH in the registry with the type of the value kept, which `setx` truncates; the step is shown before it runs"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/setup/uninstall.rs"
+rule = "script-host"
+text = "\"powershell\""
+reason = "takes setup's entries out of the user PATH; fixed script text, the new value goes in as an environment value"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/editor_launcher.rs"
+rule = "script-host"
+text = "WindowsPowerShell/v1.0/powershell.exe"
+reason = "writes the editor's .lnk through the shell's COM object; full system path, the names go in as environment values and never as script text"
+
+[[allow]]
+path = "crates/regia_cli/src/windows_sign.rs"
+rule = "script-host"
+text = "WindowsPowerShell/v1.0/powershell.exe"
+reason = "reads the subject of the signing certificate; full system path, fixed script, path and password go in as environment values"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/package_parity.rs"
+rule = "script-host"
+text = "cmd.exe"
+reason = "runs the launch command line the user typed, which is shell text by contract"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/package_parity.rs"
+rule = "script-host"
+text = "/bin/sh"
+reason = "runs the launch command line the user typed, which is shell text by contract"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/package_parity_proof/platform/unix.rs"
+rule = "script-host"
+text = "/bin/sh"
+reason = "runs the user's launch command line, and ends its process group with the shell's own `kill`: a minimal host has no kill program"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/package_parity_proof/platform/windows.rs"
+rule = "script-host"
+text = "cmd.exe"
+reason = "runs the launch command line the user typed, which is shell text by contract"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/package_parity_proof.rs"
+rule = "script-line"
+text = "\"sh\", \"-c\""
+reason = "strace starts the launch command line the user typed, which is shell text by contract"
+
+[[allow]]
+path = "crates/regia_editor/src/content_external.rs"
+rule = "script-line"
+text = "[\"cmd\", \"/c\", \"start\""
+reason = "opens a terminal window because the user asked for a terminal; no file name is passed to it"
+
+[[allow]]
+path = "crates/regia_agent_core/src/path_testing.rs"
+rule = "bare-name"
+text = "Command::new(\"mkfifo\")"
+reason = "test helper behind the feature `test-support`, which no shipped build turns on; makes a FIFO for the path-confinement tests"
+
+[[allow]]
+path = "crates/regia_agent_core/src/req_path.rs"
+rule = "bare-name"
+text = "Command::new(\"mkfifo\")"
+reason = "test helper behind the feature `test-support`, which no shipped build turns on; makes a FIFO for the path-confinement tests"

@@ -23,6 +23,10 @@ use regia_net::lobby::{
     Compare, Distance, LobbyId, LobbyInfo, LobbyQuery, LobbyVisibility, MemberId, NearFilter, NumberFilter,
     StringFilter,
 };
+use regia_net::range_delta::{
+    DeltaTarget, RANGE_DELTA_VERSION, RangeDeltaConfig, RangeKey, RangeSnapshot, apply_range_delta,
+    encode_range_delta,
+};
 use regia_net::session::net_session::SessionWire;
 use regia_net::wire::{WireReader, WireWriter};
 use regia_net::{
@@ -30,6 +34,7 @@ use regia_net::{
     NetServer, PeerRole, ServerConfig,
 };
 
+use regia_net::build_check::{RefusalReason, VersionExtension};
 use regia_net::version_probe::{
     MAX_PROBE_ANSWER_BYTES, ProbeAnswer, ProbeRequest, ProbeResponder, VersionStamp, is_probe_answer,
     is_probe_request,
@@ -541,8 +546,8 @@ fn lobby_query_load(s: &str) -> Result<String, String> {
     serde_json::to_string_pretty(&query).map_err(e)
 }
 
-/// The version probe's datagrams and the version stamp (spec 120 § 12.2, ADR-7985): a request,
-/// an answer and a stamp, framed.
+/// The version probe's datagrams, the version stamp and the version extension (spec 120 § 12.2,
+/// ADR-7985, ADR-16185): a request, an answer, a stamp and an extension, framed.
 fn version_probe_fixture() -> Vec<u8> {
     let stamp = VersionStamp::new(
         regia_net::REGIA_NET_WIRE_VERSION,
@@ -552,10 +557,17 @@ fn version_probe_fixture() -> Vec<u8> {
     );
     let mut tagged = WireWriter::new();
     stamp.encode_tagged(&mut tagged);
+    let ext = VersionExtension {
+        refusal: Some(RefusalReason::SchemaMismatch),
+        ..VersionExtension::new(0x0bad_cafe, "1.4.2+hotfix1")
+    };
+    let mut ext_tagged = WireWriter::new();
+    ext.encode_tagged(&mut ext_tagged);
     frame(&[
         ProbeRequest { nonce: 0x55 }.to_datagram(),
         ProbeAnswer { nonce: 0x55, stamp }.to_datagram(),
         tagged.finish(),
+        ext_tagged.finish(),
     ])
 }
 
@@ -590,6 +602,12 @@ fn version_probe_load(b: &[u8]) -> Result<Vec<u8>, String> {
                 return Err(format!("{BUG_PREFIX}a re-encoded answer outgrew the probe"));
             }
             out.push(bytes);
+        } else if let Some(ext) = VersionExtension::from_tagged(record).map_err(e)? {
+            // The version extension (ADR-16185): an unknown refusal code reads as none and re-encodes
+            // to 0, which is a fixed point of the round-trip check.
+            let mut w = WireWriter::new();
+            ext.encode_tagged(&mut w);
+            out.push(w.finish());
         } else {
             let stamp = VersionStamp::from_tagged(record)
                 .map_err(e)?
@@ -664,14 +682,98 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
         FuzzTarget {
             name: "net.lobby_hub_msg",
             format: None,
-            format_version: regia_net::lobby::hub::HUB_WIRE_VERSION,
+            format_version: regia_net::lobby::hub::HUB_WIRE_VERSION_V3,
             round_trip: true,
             input: FuzzInput::Bytes {
                 fixture: lobby_hub_msg_fixture,
                 load: lobby_hub_msg_load,
             },
         },
+        // A keyed byte-range delta against a fixed base (ADR-16100, `docs/formats/range-delta.md`).
+        FuzzTarget {
+            name: "net.range_delta",
+            format: Some("range-delta"),
+            format_version: RANGE_DELTA_VERSION,
+            round_trip: true,
+            input: FuzzInput::Bytes {
+                fixture: range_delta_fixture,
+                load: range_delta_load,
+            },
+        },
     ]
+}
+
+/// The fixed base every `net.range_delta` input is a delta against: twelve ranges, four of each of three
+/// kinds, keys strictly increasing.
+fn range_delta_base() -> Result<RangeSnapshot, String> {
+    let mut base = RangeSnapshot::new();
+    for i in 0u8..12 {
+        let key = RangeKey::new(u32::from(i / 4), u64::from(i) * 7);
+        let bytes: Vec<u8> = (0..8 + usize::from(i) * 3).map(|b| (b as u8) ^ i).collect();
+        base.push(key, &bytes).map_err(e)?;
+    }
+    Ok(base)
+}
+
+/// One delta exercising every op: kept runs, a patched range, a replaced range, a dropped range, an
+/// inserted range and a range moved to a new length.
+fn range_delta_fixture() -> Vec<u8> {
+    let build = || -> Result<Vec<u8>, String> {
+        let base = range_delta_base()?;
+        let mut target = RangeSnapshot::new();
+        for (i, (key, bytes)) in base.iter().enumerate() {
+            match i {
+                3 => {}
+                5 => {
+                    let mut patched = bytes.to_vec();
+                    patched[2] ^= 0x5A;
+                    target.push(key, &patched).map_err(e)?;
+                }
+                7 => target.push(key, &[0xEE; 9]).map_err(e)?,
+                9 => {
+                    let mut longer = bytes.to_vec();
+                    longer.splice(4..4, [1, 2, 3]);
+                    target.push(key, &longer).map_err(e)?;
+                }
+                _ => target.push(key, bytes).map_err(e)?,
+            }
+            if i == 10 {
+                target.push(RangeKey::new(2, 71), b"inserted").map_err(e)?;
+            }
+        }
+        encode_range_delta(
+            &target,
+            Some(&base),
+            DeltaTarget::Shared,
+            RangeDeltaConfig::default(),
+        )
+        .map_err(e)
+    };
+    build().unwrap_or_default()
+}
+
+/// Applies the delta to the fixed base and re-encodes the result against it: the encoder is deterministic,
+/// so a delta that applies re-encodes to its canonical form.
+fn range_delta_load(b: &[u8]) -> Result<Vec<u8>, String> {
+    let base = range_delta_base()?;
+    let mut target = RangeSnapshot::new();
+    apply_range_delta(Some(&base), b, &mut target).map_err(e)?;
+    let canonical = encode_range_delta(
+        &target,
+        Some(&base),
+        DeltaTarget::Shared,
+        RangeDeltaConfig::default(),
+    )
+    .map_err(e)?;
+    let mut again = RangeSnapshot::new();
+    apply_range_delta(Some(&base), &canonical, &mut again)
+        .map_err(|err| format!("{BUG_PREFIX}a re-encoded delta did not apply: {err}"))?;
+    if again != target {
+        return Err(format!(
+            "{BUG_PREFIX}a re-encoded delta applied to a different target"
+        ));
+    }
+    Ok(canonical)
 }
 
 #[cfg(test)]

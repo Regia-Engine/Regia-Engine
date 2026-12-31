@@ -17,6 +17,8 @@
 //! - [`triangle`]: single-triangle narrowphase against sphere, capsule and hull.
 //! - [`mesh_contact`]: multi-triangle contact generation, ghost filtering and clustering through
 //!   [`crate::geom::tri_source::TriangleSource`].
+//! - [`planar`]: planar (2D XY) narrowphase manifolds for convex, half-space, and static outline
+//!   pairs (ADR-15433).
 
 pub mod convex;
 pub mod distance;
@@ -24,6 +26,7 @@ pub mod half_space;
 pub mod hull;
 pub mod manifold;
 pub mod mesh_contact;
+pub mod planar;
 pub mod triangle;
 pub mod vec_math;
 pub mod wide;

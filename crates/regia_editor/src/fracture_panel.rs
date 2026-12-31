@@ -464,12 +464,13 @@ fn project_path(project: Option<&Path>, rel: &str) -> Result<PathBuf, PanelError
 /// Writes through a temporary file and a rename, so a reader never sees half a file.
 fn write_atomic(path: &Path, text: &str) -> Result<(), PanelError> {
     let io = |e: std::io::Error| PanelError::new("fracture_panel_io", format!("{}: {e}", path.display()));
+    crate::atomic_write::guard_direct_write_io(path).map_err(io)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io)?;
     }
     let tmp = suffixed(path, &format!(".tmp{}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    regia_agent::confined_fs::write(&tmp, text).map_err(io)?;
+    regia_agent::confined_fs::rename(&tmp, path).map_err(io)
 }
 
 fn run(
@@ -500,7 +501,7 @@ fn run(
     }
     match (source, mesh) {
         (PanelSource::Mesh { .. }, Some(file)) => {
-            let bytes = std::fs::read(file)
+            let bytes = regia_agent::confined_fs::read(file)
                 .map_err(|e| PanelError::new("fracture_panel_io", format!("{}: {e}", file.display())))?;
             let mesh = regia_asset_pipeline::import_gltf(&bytes, regia_asset_pipeline::Forward::Convert)
                 .map_err(|e| PanelError::new("fracture_panel_io", format!("{}: {e}", file.display())))?;
@@ -686,7 +687,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut FracturePanel, project: Option<&Path>) ->
             PanelSource::Mesh { path } => {
                 ui.horizontal(|ui| {
                     ui.label(tr!("ed-fracture-panel-mesh", "Mesh"));
-                    ui.text_edit_singleline(path);
+                    ui.add(crate::controls::floor_text_line(ui, path));
                 });
             }
         }
@@ -731,7 +732,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut FracturePanel, project: Option<&Path>) ->
                 );
                 ui.end_row();
                 ui.label(tr!("ed-fracture-panel-effect-tag", "Effect tag"));
-                ui.text_edit_singleline(&mut s.fx_tag);
+                ui.add(crate::controls::floor_text_line(ui, &mut s.fx_tag));
                 ui.end_row();
                 ui.label(tr!("ed-fracture-panel-free-object", "Free object"));
                 ui.checkbox(
@@ -871,13 +872,17 @@ fn draw(ui: &mut egui::Ui, panel: &mut FracturePanel, project: Option<&Path>) ->
     });
     ui.separator();
     if let Some(e) = &panel.error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
+                crate::data_panels::sentence(&e.message),
             ),
-            crate::data_panels::sentence(&e.message),
         )
         .on_hover_text(tr!(
             "ed-fracture-panel-agent-error-code",

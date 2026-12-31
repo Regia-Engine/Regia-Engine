@@ -182,10 +182,12 @@ Decision (ADR-1585): `Sample` draws from a score band rather than a share of the
 when many items tie).
 
 Limits (`SpatialQueryConfig`, overridable): `max_items` 20,000 generated items per request; `max_tests` 32;
-`work_units_per_tick` 4,096 (async); `active_warn_threshold` 64 active requests; `slow_warn_units` 200,000 work units
+65,536 pairs of anchor values one `Cast` or `Facing` test (or one `Between` direction) compares for one item, not
+overridable (`sq_too_many_items`); `work_units_per_tick` 4,096 (async); `active_warn_threshold` 64 active requests; `slow_warn_units` 200,000 work units
 per request. A *work unit* is one generated item or one (item, test, anchor value) evaluation, counted never timed, so
 slicing and warnings are deterministic. `RouteAll`'s default `scan_limit` pre-pass costs one unit per alive item and
-pauses with the budget like the evaluations (ADR-7559). Wall-clock time appears only in tracing spans.
+pauses with the budget like the evaluations (ADR-7559). A template path is relative to `asset_root`, stays inside it
+(links included) and names a file of at most 1 MiB; anything else is `sq_unknown_template`. Wall-clock time appears only in tracing spans.
 
 `QueryStatus` (also the agent string): `processing`, `success`, `failed`, `aborted`, `owner_lost`, `missing_param`.
 

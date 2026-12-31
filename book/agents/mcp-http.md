@@ -22,7 +22,9 @@ mints, `.regia/agent/mcp_http_token` of this project, a regular file (not a link
 is refused and nothing is printed. A server started with `--token-file` uses your own file, which the helper
 refuses: read that file directly.
 
-Every request carries the token: `Authorization: Bearer <contents of token_file>`. A token is
+Every request carries the token: `Authorization: Bearer <contents of token_file>`. The scheme is
+case-insensitive (`BEARER` and `Bearer` are the same scheme); the token is compared exactly, and a
+second scheme such as `Basic` is refused. A token is
 minted per launch into `.regia/agent/mcp_http_token` (mode 0600 on Unix, an owner-only DACL on Windows, ADR-5489); `--token-file FILE`
 uses an owner-provided token instead (at least 16 printable ASCII characters; on Unix the file must
 not be readable by group or others, else the command exits and asks for `chmod 600`).
@@ -70,7 +72,7 @@ curl -s -X DELETE "$URL" -H "Authorization: Bearer $TOKEN" -H "Mcp-Session-Id: <
 | Request head | at most 16 KiB and 64 headers, in at most 64 reads | `431 head_too_large`, `400 head_too_fragmented` |
 | Connections | 128 pre-auth (oldest closed when full; 10 s for the first head), 64 admitted | `503 too_many_connections` (admitted slots only) |
 | Advertisement | `regia mcp token` reads only a loopback URL and the minted token file | the command exits, printing nothing |
-| Body | one `Content-Length` (no chunked bodies), at most `--http-max-body` (default 4 MiB) | `411 length_required`, `413 body_too_large` |
+| Body | one `Content-Length` (no chunked bodies), at most `--http-max-body` (default 4 MiB); a `DELETE` takes no body | `411 length_required`, `413 body_too_large`, `400 bad_request` |
 | Body type | `Content-Type: application/json`; `Accept` (when sent) must allow JSON | `415 not_json`, `406 not_acceptable` |
 
 Refusals answer a JSON body `{ "error": { "reason", "message" } }` and close the connection. The

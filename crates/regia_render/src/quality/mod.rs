@@ -4,7 +4,8 @@
 //! On a first launch the game has no saved quality setting, so the engine picks one from the GPU:
 //! [`AdapterProfile`] reads the adapter (vendor, device id, name, integrated or discrete, VRAM,
 //! limits and features), [`detect`] walks the [`GpuTierTable`] (a RON data table shipped in the
-//! engine, `gpu_tiers.ron`) and falls back to VRAM and limits for a GPU the table does not know.
+//! engine, `gpu_tiers.ron`), then the Apple GPU classes on a Mac ([`AppleGpu`]), and falls back to
+//! VRAM and limits for a GPU neither knows.
 //! The result is a [`QualityTier`] plus a one-line reason ("NVIDIA GeForce RTX 3080 Ti, 12 GB →
 //! High"). [`QualityProbe`] is the optional confirmation. It starts after the boot splash is
 //! gone and the game-frame warm is back, and draws the first scene offscreen on a warm worker.
@@ -13,10 +14,24 @@
 //!
 //! Persisting the choice and never overriding the player's own is the framework's job
 //! (`regia_framework::auto_quality`); this module is pure policy plus the render-side probe.
+//! On Android and iOS a total RAM of 4 GiB or less caps the detected tier at Mobile Low
+//! (`mobile_ram`, ADR-16401).
 
+mod apple_gpu;
+mod mobile_ram;
 mod probe;
 mod profile_name;
 
+pub(crate) use apple_gpu::publish_live_apple_gpu;
+pub use apple_gpu::{
+    APPLE_GPU_CLASSES, AppleFrameCost, AppleGpu, AppleGpuClass, AppleGpuVariant, FRAME_BUDGET_SHARE,
+    LiveAppleGpu, MEASURED_CORES, MEASURED_FRAMES, retina_scale, retina_upscaler,
+};
+pub(crate) use mobile_ram::install as install_low_memory_step;
+pub use mobile_ram::{
+    IosQualityTier, LowMemoryClock, LowMemoryLedger, LowMemoryStepDown, RAM_CEILING_MIB, STEP_DOWN_EVENTS,
+    STEP_DOWN_WINDOW_MS, ios_quality_tier,
+};
 #[cfg(test)]
 use probe::ProbeRun;
 pub(crate) use probe::probe_start_allowed;
@@ -88,6 +103,9 @@ impl QualityTier {
         Self::High,
         Self::Ultra,
     ];
+
+    /// Render scale of [`QualityTier::Low`] (the Desktop Low row).
+    pub const LOW_RENDER_SCALE: f32 = 0.75;
 
     /// Render scale of [`QualityTier::Medium`].
     pub const MEDIUM_RENDER_SCALE: f32 = 0.67;
@@ -208,6 +226,19 @@ impl QualityTier {
             Self::VeryLow | Self::Low => RenderProfilePreset::DesktopLow,
             Self::Medium | Self::High => RenderProfilePreset::DesktopHigh,
             Self::Ultra => RenderProfilePreset::DesktopUltra,
+        }
+    }
+
+    /// Skin scatter path this tier is meant to use (ADR-15479): the screen-space separable blur
+    /// from Medium up, the in-shader pre-integrated falloff on Low, Mobile and Deck. Applying a
+    /// tier does not set it; the host passes it to [`crate::FrameRenderer::set_skin_scatter`]. The
+    /// blur still runs only when the profile's `subsurface_scattering` is on. Presets leave that
+    /// switch off, so selecting a tier does not turn the pass on by itself.
+    #[must_use]
+    pub const fn skin_scatter(self) -> crate::subsurface::SkinScatterPath {
+        match self {
+            Self::Medium | Self::High | Self::Ultra => crate::subsurface::SkinScatterPath::Screen,
+            _ => crate::subsurface::SkinScatterPath::PreIntegrated,
         }
     }
 
@@ -557,6 +588,17 @@ pub struct AdapterProfile {
     /// name and the serialized key stay `android`.
     #[serde(default)]
     pub android: bool,
+    /// Physical RAM in MiB, `None` when the OS did not report it (ADR-16401). The phone ceiling
+    /// reads this after the GPU table.
+    #[serde(default)]
+    pub total_ram_mib: Option<u64>,
+    /// The process is an iOS build. Distinct from [`Self::android`], which is set for every
+    /// phone OS (ADR-16401).
+    #[serde(default)]
+    pub ios: bool,
+    /// iOS Simulator (`target_abi = "sim"`). A Linux test sets this by hand (ADR-16401).
+    #[serde(default)]
+    pub ios_simulator: bool,
 }
 
 const fn default_texture_2d() -> u32 {
@@ -591,6 +633,9 @@ impl AdapterProfile {
             block_compression: true,
             timestamps: true,
             android: false,
+            total_ram_mib: None,
+            ios: false,
+            ios_simulator: false,
         }
     }
 
@@ -621,6 +666,10 @@ impl AdapterProfile {
             block_compression: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             android: crate::MOBILE_OS,
+            // Read once per process. A test that injects RAM sets `total_ram_mib` itself.
+            total_ram_mib: crate::low_memory::system_ram_mib().filter(|mib| *mib > 0),
+            ios: cfg!(target_os = "ios"),
+            ios_simulator: cfg!(all(target_os = "ios", target_abi = "sim")),
         }
     }
 
@@ -639,7 +688,7 @@ impl AdapterProfile {
 
 /// `DXGI_ADAPTER_DESC2::DedicatedVideoMemory` of a DX12 adapter, in MiB (`None` on other
 /// backends or when DXGI reports none; [`AdapterProfile::dx12_vram_mb`], ADR-2122).
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn dx12_dedicated_mib(adapter: &wgpu::Adapter) -> Option<u64> {
     // SAFETY: the hal adapter guard is only read: `GetDesc2` fills a plain struct from the
     // adapter wgpu keeps alive (no object is created or released), and the guard is dropped
@@ -653,13 +702,13 @@ fn dx12_dedicated_mib(adapter: &wgpu::Adapter) -> Option<u64> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(windows))]
 fn dx12_dedicated_mib(_adapter: &wgpu::Adapter) -> Option<u64> {
     None
 }
 
 /// The largest device-local heap of a Vulkan adapter, in MiB. `None` on other backends.
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows))]
 fn device_local_mib(adapter: &wgpu::Adapter) -> Option<u64> {
     // SAFETY: the hal adapter guard is only read: its physical device and instance are used for
     // one `vkGetPhysicalDeviceMemoryProperties` query (no object is created or destroyed), and the
@@ -679,7 +728,7 @@ fn device_local_mib(adapter: &wgpu::Adapter) -> Option<u64> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows)))]
 fn device_local_mib(_adapter: &wgpu::Adapter) -> Option<u64> {
     None
 }
@@ -961,7 +1010,7 @@ pub struct Detection {
     pub tier: QualityTier,
     /// One line for menus, logs and the agent: "NVIDIA GeForce RTX 3080 Ti, 12 GB → High".
     pub reason: String,
-    /// The matching row's id, or `fallback`.
+    /// The matching row's id, an [`AppleGpuClass::id`], or `fallback`.
     pub rule: String,
     /// `measured`, `by_class`, `guess` or `fallback`.
     pub evidence: String,
@@ -973,20 +1022,133 @@ pub struct Detection {
     pub adapter: AdapterProfile,
 }
 
+/// Desktop integrated GPUs sharing at most this much total system RAM (8 GiB inclusive)
+/// start on [`QualityTier::VeryLow`] when the GPU table would otherwise pick `Low`.
+pub const INTEGRATED_LOW_RAM_CEILING_MIB: u64 = 8 * 1024;
+
+/// Adapter classification recorded at startup when [`RenderDevice`] is created, before boot
+/// pipeline warming and before the first frame renders.
+#[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StartupAdapterClassification {
+    /// Classification result for the live GPU adapter against [`GpuTierTable::builtin`].
+    pub detection: Detection,
+    /// Whether startup classification updated [`RenderSettings`] from the untouched engine
+    /// default (`false` when the host, package config, or player already chose a profile, when
+    /// startup auto-tier was disabled, or when the detected tier was not cheaper than the default).
+    pub applied: bool,
+    /// Stable reason for [`Self::applied`]: `"applied_default"`, `"kept_default"`,
+    /// `"host_customized"`, or `"disabled"`.
+    pub outcome: String,
+}
+
+/// Controls whether the renderer automatically lowers an untouched engine-default
+/// [`RenderSettings`] to the adapter's detected tier when [`RenderDevice`] is created (before
+/// boot pipeline warming and before the first frame). Enabled by default.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartupAutoTier {
+    /// When `true` (default), an untouched engine-default [`RenderSettings`] is lowered to the
+    /// classified tier at startup so weak or integrated GPUs never default to High.
+    pub enabled: bool,
+}
+
+impl Default for StartupAutoTier {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+fn is_untouched_default_settings(current: &RenderSettings, default: &RenderSettings) -> bool {
+    current.profile == default.profile
+        && current.gi_look == default.gi_look
+        && current.dynamic_gi_tier == default.dynamic_gi_tier
+        && current.radiance_cache == default.radiance_cache
+        && current.two_phase_occlusion == default.two_phase_occlusion
+        && current.shadow_occlusion == default.shadow_occlusion
+        && current.visibility_default == default.visibility_default
+}
+
+/// Classifies `adapter` against [`GpuTierTable::builtin`], records [`StartupAdapterClassification`]
+/// in `world`, and lowers an untouched engine-default [`RenderSettings`] before boot warming and
+/// before the first frame renders.
+pub fn classify_and_apply_startup_tier(
+    world: &mut regia_app::prelude::World,
+    adapter: &AdapterProfile,
+) -> StartupAdapterClassification {
+    let detection = detect(adapter, &GpuTierTable::builtin());
+    let enabled = world
+        .get_resource::<StartupAutoTier>()
+        .is_none_or(|cfg| cfg.enabled);
+    let (applied, outcome) = if !enabled {
+        (false, "disabled")
+    } else {
+        let default_settings = RenderSettings::default();
+        let default_tier = QualityTier::of_preset(RenderProfilePreset::runtime_default());
+        let is_default = world
+            .get_resource::<RenderSettings>()
+            .is_none_or(|current| is_untouched_default_settings(current, &default_settings));
+        if !is_default {
+            (false, "host_customized")
+        } else if detection.tier.rank() < default_tier.rank() {
+            let policy = world
+                .get_resource::<TerrainVtPolicy>()
+                .copied()
+                .unwrap_or_default();
+            let mut settings = world
+                .get_resource::<RenderSettings>()
+                .cloned()
+                .unwrap_or(default_settings);
+            detection
+                .tier
+                .apply_for_gpu_with(&mut settings, Some(adapter), &policy);
+            world.insert_resource(settings);
+            tracing::info!(
+                target: "regia_render",
+                tier = detection.tier.name(),
+                rule = detection.rule.as_str(),
+                "startup adapter classification applied: {}",
+                detection.reason
+            );
+            (true, "applied_default")
+        } else {
+            (false, "kept_default")
+        }
+    };
+    let record = StartupAdapterClassification {
+        detection,
+        applied,
+        outcome: outcome.to_string(),
+    };
+    world.insert_resource(record.clone());
+    record
+}
+
 /// Picks a tier for `adapter` from `table` (see [`GpuTierTable`]).
 #[must_use]
 pub fn detect(adapter: &AdapterProfile, table: &GpuTierTable) -> Detection {
-    let (mut tier, rule, evidence, note) = match table.rules.iter().find(|r| r.matches(adapter)) {
+    let (mut tier, mut rule, mut evidence, mut note) = match table.rules.iter().find(|r| r.matches(adapter)) {
         Some(row) => (
             row.tier,
             row.id.clone(),
             row.evidence.kind().to_string(),
             row.evidence.note().to_string(),
         ),
-        None => {
-            let (tier, why) = table.fallback_tier(adapter);
-            (tier, "fallback".to_string(), "fallback".to_string(), why)
-        }
+        None => match AppleGpu::of_adapter(adapter) {
+            // A chip without its own row was not measured, whatever row stands for it.
+            Some(gpu) => {
+                let evidence = gpu.class.evidence();
+                let kind = if gpu.known() { evidence.kind() } else { "by_class" };
+                (
+                    gpu.class.default_tier(),
+                    gpu.class.id.to_string(),
+                    kind.to_string(),
+                    evidence.note().to_string(),
+                )
+            }
+            None => {
+                let (tier, why) = table.fallback_tier(adapter);
+                (tier, "fallback".to_string(), "fallback".to_string(), why)
+            }
+        },
     };
     let mut caps = Vec::new();
     let cap = table.fallback.limits.cap;
@@ -1009,10 +1171,26 @@ pub fn detect(adapter: &AdapterProfile, table: &GpuTierTable) -> Detection {
             tier = lower;
         }
     }
-    let platform = tier.for_platform(adapter.android);
+    // `ios` is a phone OS even when a caller left the historical `android` flag unset.
+    let platform = tier.for_platform(adapter.android || adapter.ios);
     if platform != tier {
         caps.push(format!("{tier} → {platform}: platform"));
         tier = platform;
+    }
+    mobile_ram::apply_mobile_caps(&mut tier, &mut rule, &mut evidence, &mut note, &mut caps, adapter);
+    if !adapter.android
+        && !adapter.ios
+        && (adapter.class == DeviceClass::Integrated || rule == "amd_radeon_graphics_generic")
+        && tier == QualityTier::Low
+        && let Some(ram_mib) = adapter
+            .total_ram_mib
+            .filter(|&mib| mib > 0 && mib <= INTEGRATED_LOW_RAM_CEILING_MIB)
+    {
+        caps.push(format!(
+            "{tier} → {}: {ram_mib} MiB shared RAM on integrated GPU",
+            QualityTier::VeryLow
+        ));
+        tier = QualityTier::VeryLow;
     }
     let mut what = adapter.name.clone();
     match (adapter.class, adapter.vram_label()) {

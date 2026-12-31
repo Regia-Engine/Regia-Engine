@@ -2,7 +2,8 @@
 //! The hub's messages and their bounded codec.
 //!
 //! Both directions ride one `regia_net` game, [`HubWire`] (`regia.lobby_hub`), on the reliable
-//! ordered channel. The codec generation is [`HUB_WIRE_VERSION`] (2). The handshake protocol
+//! ordered channel. The codec generation is [`HUB_WIRE_VERSION`] (2). Generation 3
+//! ([`HUB_WIRE_VERSION_V3`]) adds [`HubEvent::Notice`] (ADR-16453). The handshake protocol
 //! version stays [`HUB_WIRE_VERSION_V1`] (1), so a v0.7.0 client and a v0.7.2 hub share a
 //! [`crate::protocol_id`] (ADR-10378). The version probe's game version on this build is `"2"`.
 //! A missing tail is the version-1 message. A version-2-only request from a peer that has not
@@ -40,6 +41,13 @@ pub const HUB_GAME_ID: &str = "regia.lobby_hub";
 pub const HUB_WIRE_VERSION: u32 = 2;
 /// Handshake protocol version shared with a v0.7.0 hub client. Feeds [`crate::protocol_id`].
 pub const HUB_WIRE_VERSION_V1: u32 = 1;
+/// Codec generation 3: generation 2 plus [`HubEvent::Notice`] (ADR-16453). A client announces it
+/// with `AnnounceWire { version: 3 }` after announcing 2; a hub that knows only generation 2
+/// refuses that announcement with `hub_needs_wire_v2` and keeps the session on 2, so the client
+/// stays compatible with it. The handshake protocol and the version probe do not change.
+pub const HUB_WIRE_VERSION_V3: u32 = 3;
+/// Longest operator notice ([`HubEvent::Notice`]), in UTF-8 bytes.
+pub const MAX_NOTICE_BYTES: usize = 512;
 /// Marker in front of a version-2 directory or room tail. A trailing `0` stays an error.
 const V2_TAIL: u8 = 0xA2;
 /// Largest hub message, whatever the link allows.
@@ -434,6 +442,22 @@ pub fn gate_request(peer_wire: u32, request: &HubRequest) -> Result<(), HubError
     }
 }
 
+/// Checks an operator notice: at most [`MAX_NOTICE_BYTES`] of UTF-8, not blank, and no control
+/// character other than a line feed, so a client can show it as it arrives.
+///
+/// # Errors
+///
+/// [`HubError::NoticeInvalid`] when the text breaks one of those rules.
+pub fn check_notice(text: &str) -> Result<(), HubError> {
+    if text.len() > MAX_NOTICE_BYTES
+        || text.trim().is_empty()
+        || text.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return Err(HubError::NoticeInvalid);
+    }
+    Ok(())
+}
+
 /// The codec generation a version probe's game version names.
 ///
 /// `"2"` is a v0.7.2 hub. Anything else, including empty, is a v0.7.0 hub and the client stays
@@ -707,6 +731,11 @@ pub enum HubEvent {
         /// Whether a session address is confirmed.
         confirmed: bool,
     },
+    /// The hub operator's notice, or `None` when it was cleared (ADR-16453). Sent only to sessions
+    /// on codec generation [`HUB_WIRE_VERSION_V3`]: once when the session announces it, again on
+    /// every change, and in a resync. At most [`MAX_NOTICE_BYTES`], no control characters other
+    /// than a line feed ([`check_notice`]).
+    Notice(Option<String>),
 }
 
 impl HubEvent {
@@ -819,6 +848,7 @@ const EV_GRACE_STARTED: u8 = 87;
 const EV_GRACE_ENDED: u8 = 88;
 const EV_BINDING_CHANGED: u8 = 89;
 const EV_SESSION_CONFIRMED: u8 = 90;
+const EV_NOTICE: u8 = 91;
 
 fn encode_request(w: &mut WireWriter, rq: &HubRequest) {
     match rq {
@@ -1359,6 +1389,16 @@ fn encode_event(w: &mut WireWriter, ev: &HubEvent) {
             w.u64(lobby.0);
             w.u8(u8::from(*confirmed));
         }
+        HubEvent::Notice(text) => {
+            w.u8(EV_NOTICE);
+            match text {
+                Some(text) => {
+                    w.u8(1);
+                    put_str16(w, text, MAX_NOTICE_BYTES);
+                }
+                None => w.u8(0),
+            }
+        }
     }
 }
 
@@ -1516,6 +1556,13 @@ fn decode_event(tag: u8, r: &mut WireReader<'_>) -> Result<HubEvent, WireError> 
             lobby: LobbyId(r.u64()?),
             confirmed: get_bool(r)?,
         },
+        EV_NOTICE => HubEvent::Notice(if get_bool(r)? {
+            let text = get_str16(r, MAX_NOTICE_BYTES)?;
+            check_notice(&text).map_err(|_| WireError::Invalid("hub notice"))?;
+            Some(text)
+        } else {
+            None
+        }),
         _ => return Err(WireError::Invalid("hub event tag")),
     })
 }
@@ -1915,6 +1962,11 @@ fn get_notice(r: &mut WireReader<'_>) -> Result<ServerNotice, WireError> {
     }
     Ok(owner_count_at_end)
 }
+
+/// Most bytes [`put_server_card`] writes: key, two `u16`, `u32`, a length-prefixed version, two
+/// `u8`.
+pub(crate) const SERVER_CARD_MAX_BYTES: usize =
+    32 + 2 + 2 + 4 + 1 + binding::MAX_HUB_GAME_VERSION_BYTES + 1 + 1;
 
 fn put_server_card(w: &mut WireWriter, card: &ServerCard) {
     w.raw(&card.server_key.0);
@@ -2470,6 +2522,8 @@ pub fn sample_messages() -> Vec<HubMessage> {
             lobby,
             confirmed: true,
         },
+        HubEvent::Notice(Some("Maintenance at 18:00 UTC.\nLobbies stay open.".into())),
+        HubEvent::Notice(None),
     ];
     requests
         .into_iter()

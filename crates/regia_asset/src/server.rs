@@ -36,6 +36,13 @@ pub use asset_api::{
 };
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ASSET_PATH_SLASH_COPIES: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -419,7 +426,10 @@ impl AssetServer {
         {
             return remote.read(id);
         }
-        crate::load_stats::read_file(self.cache_dir.join(cooked_file_name(id)))
+        crate::load_stats::read_cooked(
+            &self.cache_dir.join(cooked_file_name(id)),
+            self.pushed.contains(id),
+        )
     }
 
     fn cache_manifest(&self) -> Option<AssetManifest> {
@@ -1493,7 +1503,10 @@ impl AssetServer {
             self.textures.remove(id);
             return Ok(Some(LoadedKind::Image));
         }
-        if !self.is_remote_dev_source() && !self.cache_dir.join(cooked_file_name(id)).is_file() {
+        if !self.is_remote_dev_source()
+            && !self.pushed.contains(id)
+            && !crate::cook_set::is_file(&self.cache_dir.join(cooked_file_name(id)))
+        {
             return Ok(None);
         }
         let bytes = match self.read_cache(id) {
@@ -1622,6 +1635,25 @@ impl AssetServer {
         out
     }
 
+    /// Path and id of every sub-asset of the source file at `path` (`<path>#<label>`: a model's
+    /// materials, skeletons and clips), sorted by path; the latest mount wins for a path listed
+    /// twice. A linear scan: call it while loading, not per frame.
+    #[must_use]
+    pub fn sub_assets_of(&self, path: &str) -> Vec<(String, AssetId)> {
+        let entries = self.manifest.entries.iter().filter(|entry| {
+            entry
+                .path
+                .strip_prefix(path)
+                .is_some_and(|label| label.starts_with('#'))
+        });
+        let by_path: std::collections::BTreeMap<&str, AssetId> =
+            entries.map(|entry| (entry.path.as_str(), entry.id)).collect();
+        by_path
+            .into_iter()
+            .map(|(path, id)| (path.to_string(), id))
+            .collect()
+    }
+
     /// Names (file stems) of the mounted paks, in mount order.
     #[must_use]
     pub fn mounted_pak_names(&self) -> Vec<String> {
@@ -1699,7 +1731,7 @@ impl AssetServer {
             // Only a live asset can reload, so look that up first; the pak lookup is the reader's
             // id index, not a scan of every TOC entry (a scan per id was quadratic in the size of
             // a hostile chunk's table of contents, ADR-5869).
-            if !self.is_loaded(id) {
+            if !self.is_loaded(id) && !self.external.contains(&id) {
                 continue;
             }
             let served_here = self.mounted_paks[at..]
@@ -1707,8 +1739,24 @@ impl AssetServer {
                 .rev()
                 .find(|m| m.reader.contains(id))
                 .is_some_and(|m| m.name == name);
-            if served_here && self.reload_id(id).is_ok() {
-                reloaded.push(id);
+            if !served_here {
+                continue;
+            }
+            match self.reload_id(id) {
+                Ok(Some(LoadedKind::External)) => {
+                    // Its owner re-reads the payload, now from this pak. An id that is only tracked
+                    // was never loaded, so it gets no source and no loaded state here.
+                    let unavailable = |state: &LoadState| matches!(state, LoadState::Failed(why) if why.starts_with("unavailable:"));
+                    if self.asset_sources.contains_key(&id)
+                        || self.load_state.get(&id).is_some_and(unavailable)
+                    {
+                        self.asset_sources.insert(id, AssetSource::Pak(name.to_owned()));
+                        self.load_state.insert(id, LoadState::Loaded);
+                    }
+                    reloaded.push(id);
+                }
+                Ok(_) => reloaded.push(id),
+                Err(_) => {}
             }
         }
         Ok(reloaded)
@@ -2443,7 +2491,7 @@ fn dev_watch_enabled() -> bool {
 #[cfg(all(feature = "dev-assets", not(target_os = "android")))]
 #[derive(Resource)]
 pub struct DevAssetWatch {
-    _cooked: Option<notify::RecommendedWatcher>,
+    _cooked: Option<crate::hot_reload::ProjectWatcher>,
     _sources: Option<crate::hot_reload::SourceForwarder>,
 }
 
@@ -2600,8 +2648,11 @@ impl PayloadReader {
         {
             return Ok((PakPayload::from(remote.read(id)?), AssetSource::DevCache));
         }
-        let bytes = crate::load_stats::read_file(self.cache_dir.join(cooked_file_name(id)))
-            .map_err(|e| AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e)))?;
+        let bytes = crate::load_stats::read_cooked(
+            &self.cache_dir.join(cooked_file_name(id)),
+            self.pushed.contains(id),
+        )
+        .map_err(|e| AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e)))?;
         Ok((PakPayload::from(bytes), AssetSource::DevCache))
     }
 
@@ -3126,6 +3177,69 @@ mod tests {
         server.load_image(id).expect("load from the pak");
         let reloaded = server.reload_id(id).expect("reload reads the pak");
         assert_eq!(reloaded, Some(LoadedKind::Image));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A patch chunk mounted over an asset another crate decoded reloads it like a built-in one:
+    /// its generation moves, its source is the patch and its id is reported. An id that is only
+    /// tracked gets its generation bumped and no loaded state it never had.
+    #[test]
+    fn mounting_a_chunk_reloads_the_external_assets_it_overrides() {
+        let tmp = regia_test_utils::unique_temp_dir("asset-chunk-external");
+        let content = tmp.join("content");
+        std::fs::create_dir_all(&content).expect("mkdir");
+        std::fs::create_dir_all(cooked_cache_dir(&tmp, "linux")).expect("cache");
+        let [loaded, tracked, untouched] = [(); 3].map(|()| AssetId::new_random());
+        let base = [loaded, tracked, untouched].map(|id| (id, b"one".to_vec()));
+        std::fs::write(content.join("base.fpak"), make_pak_bytes(&base, &[])).expect("base");
+        let patch = tmp.join("patch.fpak");
+        let patched = [loaded, tracked].map(|id| (id, b"two".to_vec()));
+        std::fs::write(&patch, make_pak_bytes(&patched, &[])).expect("patch");
+        let mut server = AssetServer::open(AssetServerSettings {
+            project_root: tmp.clone(),
+            platform: "linux".to_string(),
+            content_dir: Some(content),
+        })
+        .expect("open");
+        for id in [loaded, untouched] {
+            server.note_external_load(id, AssetSource::Pak("base".into()));
+        }
+        server.track_external(tracked);
+        let state = server.state(tracked);
+
+        let mut reloaded = server.mount_chunk_pak(&patch, "patch", None).expect("mount");
+        reloaded.sort_unstable();
+        let mut expected = vec![loaded, tracked];
+        expected.sort_unstable();
+        assert_eq!(reloaded, expected);
+        assert_eq!(
+            [loaded, tracked, untouched].map(|id| server.generation(id)),
+            [1, 1, 0]
+        );
+        assert_eq!(server.source_of(loaded), AssetSource::Pak("patch".into()));
+        assert_eq!(server.state(loaded), LoadState::Loaded);
+        assert_eq!(server.source_of(tracked), AssetSource::Unknown);
+        assert_eq!(server.state(tracked), state);
+        assert_eq!(server.source_of(untouched), AssetSource::Pak("base".into()));
+
+        // The source is right afterwards, so an unmount falls back to the base.
+        assert!(server.unmount_chunk_pak("patch"));
+        assert_eq!(server.source_of(loaded), AssetSource::Pak("base".into()));
+        assert_eq!(server.generation(loaded), 2);
+
+        // With no pak left it is unavailable, and a later mount brings it back.
+        assert!(server.unmount_chunk_pak("base"));
+        assert_eq!(server.state(loaded), LoadState::Failed("unavailable:base".into()));
+        assert_eq!(
+            server
+                .mount_chunk_pak(&patch, "patch", None)
+                .expect("mount")
+                .len(),
+            2
+        );
+        assert_eq!(server.state(loaded), LoadState::Loaded);
+        assert_eq!(server.source_of(loaded), AssetSource::Pak("patch".into()));
+        assert_eq!(server.state(tracked), state);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

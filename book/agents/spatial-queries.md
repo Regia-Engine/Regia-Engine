@@ -48,7 +48,8 @@ A `<name>.spatialquery.ron` file (format `spatialquery`, `format_version` 2; ver
 - Unknown fields or variants are load errors with a line and column (`sq_unreadable`).
 
 A file loads through the manager (`SpatialQueryManager::load_template`, or any request naming a path
-relative to `asset_root`). A request names a loaded template by name or by path. A file that changed
+relative to `asset_root`). The file must be inside `asset_root` and at most 1 MiB; an absolute path, `..` or a link
+that leads out is `sq_unknown_template`. A request names a loaded template by name or by path. A file that changed
 on disk reloads at its next lookup; running requests finish on the version they started with.
 
 ### Load errors
@@ -310,14 +311,14 @@ items grey when `draw_failed`, labels when `labels`.
 | Code | Meaning |
 |---|---|
 | `ai_query_unavailable` | `SpatialQueryPlugin` is not installed |
-| `sq_unknown_template` | no loaded template has the name and no file exists at the path |
+| `sq_unknown_template` | no loaded template has the name and the path is not a file of at most 1 MiB inside `asset_root` |
 | `sq_unreadable` | the template file does not load (`data.line`, `data.column`) |
 | `sq_item_type_mismatch` | a generator child or test does not fit the item type (`data.line`, `data.column`), or a custom generator returned the wrong type (in the result's `code`) |
 | `sq_no_threshold` | a `FilterBound` clamp without the filter bound (`data.line`, `data.column`) |
 | `sq_unknown_owner` | the `owner` entity does not exist |
 | `sq_bad_param` | a bad request value (`params`, `pick`, `seed`, `limit`), a parameter of the wrong type, an unknown physics layer, or a non-finite number (`nan`/`inf`, a literal or a resolved parameter) in a built-in generator or test field |
 | `sq_missing_system` | a test or generator needs a physics world, a navigation mesh, a tag matcher, a provider or a custom generator or test that is absent |
-| `sq_too_many_items` | the generator would produce more than `max_items` (20,000) items, or a spacing/gap is `<= 0` |
+| `sq_too_many_items` | the generator would produce more than `max_items` (20,000) items, a spacing/gap is `<= 0`, or one test pairs more than 65,536 anchor values for one item (`from` by `to`, `a` by `b`, both ends of `Between`) |
 | `sq_no_navmesh` | `ReachLattice` without a navigation mesh |
 | `sq_unknown_request` | `ai.query_poll` of an id that is neither processing nor waiting to be polled |
 | `F0003` | `ai.query_probe` of an entity without a `SpatialQueryProbe` |

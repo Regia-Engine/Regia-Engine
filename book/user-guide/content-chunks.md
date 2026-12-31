@@ -12,7 +12,9 @@ requirements, mount order) and `chunk-map.bin` (which chunk holds each asset). A
 a missing chunk, checks it, and mounts it into the asset server. An asset whose chunk is
 not mounted loads as `LoadState::Failed("unavailable:<chunk>")`. It does not crash the
 process and it does not return a stand-in that looks loaded.
-`AssetServer::unavailable_chunk` returns that chunk name.
+`AssetServer::unavailable_chunk` returns that chunk name. `spawn_model` reports a model in such a chunk
+as failed with the code `chunk_not_mounted`; mount the chunk and spawn it again
+([Spawn a model in the game](gltf-hierarchy.md#spawn-a-model-in-the-game)).
 
 Spec: `docs/specs/40-content-chunks-dlc-asset-packs.md`. The opening of that spec still
 says the work is proposed. The crate, the commands below, and

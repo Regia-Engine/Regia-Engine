@@ -178,7 +178,7 @@ fn field_row(
     let label = ui.label(label);
     let changed = ui
         .add(
-            egui::TextEdit::singleline(text)
+            crate::controls::floor_singleline(ui, text)
                 .hint_text(hint)
                 .desired_width(ui.spacing().text_edit_width),
         )

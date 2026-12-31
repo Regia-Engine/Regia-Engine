@@ -180,6 +180,15 @@ macro_rules! impl_scalar_wide {
             }
 
             #[inline(always)]
+            fn eq(a: Self::Float, b: Self::Float) -> Self::Float {
+                let mut out = [0.0; $n];
+                for ((dst, &x), &y) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
+                    *dst = if x == y { 1.0 } else { 0.0 };
+                }
+                out
+            }
+
+            #[inline(always)]
             fn gt(a: Self::Float, b: Self::Float) -> Self::Float {
                 let mut out = [0.0; $n];
                 for ((dst, &x), &y) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
@@ -205,6 +214,28 @@ macro_rules! impl_scalar_wide {
             #[inline(always)]
             fn any_true(mask: Self::Float) -> bool {
                 mask.iter().any(|&x| x != 0.0)
+            }
+
+            #[inline(always)]
+            fn mask_bits(mask: Self::Float) -> u32 {
+                let mut bits = 0u32;
+                for (lane, &x) in mask.iter().enumerate() {
+                    if x != 0.0 {
+                        bits |= 1u32 << lane;
+                    }
+                }
+                bits
+            }
+
+            #[inline(always)]
+            fn hmax(a: Self::Float) -> f32 {
+                let mut m = a[0];
+                for &x in &a[1..] {
+                    if x > m {
+                        m = x;
+                    }
+                }
+                m
             }
 
             #[inline(always)]
@@ -307,3 +338,49 @@ macro_rules! impl_scalar_wide {
 
 impl_scalar_wide!(ScalarW4, 4, [0, 1, 2, 3]);
 impl_scalar_wide!(ScalarW8, 8, [0, 1, 2, 3, 4, 5, 6, 7]);
+
+/// Scalar reference four-wide `f64` residual check across all blocks of a held island.
+// det-scan: allow(arch_cfg): scalar fallback compiled on non-SIMD targets and test oracle builds
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[inline(always)]
+pub(crate) fn hold_blocks_fail_w4(blocks: &[super::HoldBlockW4], vels: &[super::HoldVel], tol: f64) -> bool {
+    let neg_tol = -tol;
+    for block in blocks {
+        let a = &vels[block.idx_a as usize];
+        let b = &vels[block.idx_b as usize];
+        let n = block.normal;
+        let vn_lin = n[0] * (b.linear[0] - a.linear[0])
+            + n[1] * (b.linear[1] - a.linear[1])
+            + n[2] * (b.linear[2] - a.linear[2]);
+        let n_wa = [
+            n[1] * a.angular[2] - n[2] * a.angular[1],
+            n[2] * a.angular[0] - n[0] * a.angular[2],
+            n[0] * a.angular[1] - n[1] * a.angular[0],
+        ];
+        let n_wb = [
+            n[1] * b.angular[2] - n[2] * b.angular[1],
+            n[2] * b.angular[0] - n[0] * b.angular[2],
+            n[0] * b.angular[1] - n[1] * b.angular[0],
+        ];
+        let pts = &block.points;
+        let mut gt_mask = 0u8;
+        let mut lt_mask = 0u8;
+        for k in 0..4 {
+            let dot_b = (f64::from(pts.rb_x[k]) * n_wb[0] + f64::from(pts.rb_y[k]) * n_wb[1])
+                + f64::from(pts.rb_z[k]) * n_wb[2];
+            let dot_a = (f64::from(pts.ra_x[k]) * n_wa[0] + f64::from(pts.ra_y[k]) * n_wa[1])
+                + f64::from(pts.ra_z[k]) * n_wa[2];
+            let residual = -((vn_lin + dot_b) - dot_a) - f64::from(pts.leaving[k]);
+            if residual > tol {
+                gt_mask |= 1u8 << k;
+            }
+            if residual < neg_tol {
+                lt_mask |= 1u8 << k;
+            }
+        }
+        if ((gt_mask | (lt_mask & pts.loaded_mask)) & pts.active_mask) != 0 {
+            return true;
+        }
+    }
+    false
+}

@@ -8,8 +8,8 @@ uploads it through a hosting CLI named in a config file (ADR-8846).
 ```bash
 regia release sign <dir> --key <path> --date YYYY-MM-DD [--project DIR] [--json]
 regia release verify <dir> [--require-signature] [--trust-key KEY] [--json]
-regia release upload <dir> --backend fs:<dir> [--dry-run] [--retries N] [--json]
-regia release upload <dir> --backend cli:<config.toml> [--var KEY=VALUE]... [--dry-run] [--retries N] [--json]
+regia release upload <dir> --backend fs:<dir> [--scenarios FILE] [--require-evidence] [--dry-run] [--retries N] [--json]
+regia release upload <dir> --backend cli:<config.toml> [--var KEY=VALUE]... [--scenarios FILE] [--require-evidence] [--dry-run] [--retries N] [--json]
 ```
 
 `sign` uses the same key file as `regia assets keygen`: the first line is
@@ -27,6 +27,9 @@ manifest signature. The detached file is `<manifest>.sig` (for example
 is absent. `--trust-key` may be repeated. When it is set, the public key in the signature
 must be one of those keys. When it is omitted, the embedded public key is enough to prove
 the manifest bytes and the date were not modified.
+
+`upload` first checks the release's scenario results when the project has a scenario catalog, and refuses the release
+when one is missing or does not match ([Release evidence](release-evidence.md)).
 
 `upload` follows the upload plan: chunks, then other payload, then manifests. A `.sig` is
 payload under that classification, so it is uploaded before the manifests.

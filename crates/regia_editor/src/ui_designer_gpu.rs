@@ -104,6 +104,10 @@ pub fn theme_names(choice: &ThemeChoice) -> Vec<String> {
             break;
         }
     }
+    if let Some(root) = choice.project.as_deref() {
+        let mut themes = world.resource_mut::<UiThemes>();
+        let _ = crate::design_tokens::load_project_design_tokens_into_ui_set(root, &mut themes.set);
+    }
     let mut names: Vec<String> = world
         .resource::<UiThemes>()
         .set
@@ -184,6 +188,10 @@ pub fn themed_preview(
         if pending.is_empty() {
             break;
         }
+    }
+    if let Some(root) = choice.project.as_deref() {
+        let mut themes = world.resource_mut::<UiThemes>();
+        let _ = crate::design_tokens::load_project_design_tokens_into_ui_set(root, &mut themes.set);
     }
     let mut active = choice.active.clone().unwrap_or_default();
     // The caller's theme, else the document's view-state pick (ADR-7677), else the active one.

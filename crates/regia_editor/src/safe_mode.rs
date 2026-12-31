@@ -204,7 +204,7 @@ fn state(world: &mut World, _: &Value) -> Result<Value, RpcError> {
     let state = world.get_resource::<SafeMode>().cloned().unwrap_or_default();
     Ok(
         json!({"enabled": state.enabled, "startup_prompt": state.startup_prompt, "restart_requested": state.restart_requested,
-        "skipped": if state.enabled { vec!["extensions", "lua_mods", "autosave_restore", "level_restore", "tab_restore", "agent_autostart"] } else { vec![] }}),
+        "skipped": if state.enabled { vec!["extensions", "lua_mods", "autosave_restore", "level_restore", "tab_restore", "agent_autostart", "addon_start_on_open"] } else { vec![] }}),
     )
 }
 
@@ -254,7 +254,7 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
 /// Arguments for the normal restart, preserving project and game selection.
 #[must_use]
 pub fn normal_arguments(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    let mut arguments: Vec<_> = arguments
+    let mut arguments: Vec<_> = crate::gpu_recovery::without_restart(arguments)
         .into_iter()
         .filter(|arg| arg != "--safe-mode" && arg != "--normal-mode")
         .collect();

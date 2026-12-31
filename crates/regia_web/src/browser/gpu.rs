@@ -10,6 +10,7 @@ use web_sys::HtmlCanvasElement;
 
 use crate::scene::FrameTarget;
 use crate::seams::DrawOutcome;
+use crate::webvg::{WEBVG_BUILT, WEBVG_CODE_LIMITS, WEBVG_CODE_UNAVAILABLE, WebvgGate, WebvgSwitch};
 use crate::{BackendChoice, WebError};
 
 /// A device and a configured surface on a canvas.
@@ -22,6 +23,8 @@ pub struct Gpu {
     pub device: wgpu::Device,
     /// The queue.
     pub queue: wgpu::Queue,
+    /// The visibility path's switch and what the device set-up found for it.
+    pub webvg: WebvgSwitch,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
 }
@@ -51,7 +54,72 @@ struct WebgpuRefusal {
     took_canvas: bool,
 }
 
-async fn on_webgpu(canvas: &HtmlCanvasElement, size: [u32; 2]) -> Result<Gpu, WebgpuRefusal> {
+/// Says in the page's console why the visibility path is not in use; the player draws the viewer.
+fn log_webvg(code: &str, why: &str) {
+    web_sys::console::warn_1(&format!("{code}: {why}; drawing the viewer").into());
+}
+
+/// The device for a WebGPU adapter. With the visibility path's switch off, or in a player built without the
+/// path, this is the viewer's device request and nothing else.
+async fn webgpu_device(
+    instance: &wgpu::Instance,
+    adapter: wgpu::Adapter,
+    webvg: WebvgSwitch,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue, WebvgSwitch), WebError> {
+    #[cfg(feature = "webvg")]
+    if webvg.runs_gate() {
+        return webvg_device(instance, adapter, webvg).await;
+    }
+    #[cfg(not(feature = "webvg"))]
+    let _ = instance;
+    let (device, queue) = regia_viewer::gpu::request_viewer_device(&adapter)
+        .await
+        .map_err(unavailable)?;
+    Ok((adapter, device, queue, webvg.on_webgpu(WebvgGate::NotRun)))
+}
+
+/// The device for a player that asked for the visibility path: at WebGPU core limits when the adapter passes
+/// the limits gate, the viewer's otherwise. A browser adapter serves one device request, so the gate reads
+/// the adapter before anything is requested, and a refused core request takes a new adapter for the viewer's
+/// device.
+#[cfg(feature = "webvg")]
+async fn webvg_device(
+    instance: &wgpu::Instance,
+    adapter: wgpu::Adapter,
+    webvg: WebvgSwitch,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue, WebvgSwitch), WebError> {
+    let gate = crate::webvg::adapter_gate(&adapter);
+    let adapter = if webvg.device_request(gate) == crate::webvg::DeviceRequest::CoreLimits {
+        match crate::webvg::request_core_device(&adapter).await {
+            Ok((device, queue)) => {
+                return Ok((adapter, device, queue, webvg.on_webgpu(WebvgGate::Passed)));
+            }
+            Err(why) => {
+                log_webvg(WEBVG_CODE_LIMITS, &why);
+                instance
+                    .request_adapter(&options(None))
+                    .await
+                    .map_err(unavailable)?
+            }
+        }
+    } else {
+        log_webvg(
+            WEBVG_CODE_LIMITS,
+            "the adapter is below the limits of the visibility path",
+        );
+        adapter
+    };
+    let (device, queue) = regia_viewer::gpu::request_viewer_device(&adapter)
+        .await
+        .map_err(unavailable)?;
+    Ok((adapter, device, queue, webvg.on_webgpu(WebvgGate::Failed)))
+}
+
+async fn on_webgpu(
+    canvas: &HtmlCanvasElement,
+    size: [u32; 2],
+    webvg: WebvgSwitch,
+) -> Result<Gpu, WebgpuRefusal> {
     let before = |error: WebError| WebgpuRefusal {
         error,
         took_canvas: false,
@@ -64,9 +132,7 @@ async fn on_webgpu(canvas: &HtmlCanvasElement, size: [u32; 2]) -> Result<Gpu, We
         .request_adapter(&options(None))
         .await
         .map_err(|e| before(unavailable(e)))?;
-    let (device, queue) = regia_viewer::gpu::request_viewer_device(&adapter)
-        .await
-        .map_err(|e| before(unavailable(e)))?;
+    let (adapter, device, queue, webvg) = webgpu_device(&instance, adapter, webvg).await.map_err(before)?;
     // From here on the canvas holds a WebGPU context, whatever happens next.
     let surface = instance
         .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
@@ -74,13 +140,15 @@ async fn on_webgpu(canvas: &HtmlCanvasElement, size: [u32; 2]) -> Result<Gpu, We
             error: unavailable(e),
             took_canvas: true,
         })?;
-    finish("webgpu", adapter, device, queue, surface, size).map_err(|error| WebgpuRefusal {
+    let mut gpu = finish("webgpu", adapter, device, queue, surface, size).map_err(|error| WebgpuRefusal {
         error,
         took_canvas: true,
-    })
+    })?;
+    gpu.webvg = webvg;
+    Ok(gpu)
 }
 
-async fn on_webgl2(canvas: &HtmlCanvasElement, size: [u32; 2]) -> Result<Gpu, WebError> {
+async fn on_webgl2(canvas: &HtmlCanvasElement, size: [u32; 2], webvg: WebvgSwitch) -> Result<Gpu, WebError> {
     let instance = wgpu::Instance::new(descriptor(wgpu::Backends::GL));
     let surface = instance
         .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
@@ -92,7 +160,14 @@ async fn on_webgl2(canvas: &HtmlCanvasElement, size: [u32; 2]) -> Result<Gpu, We
     let (device, queue) = regia_viewer::gpu::request_viewer_device(&adapter)
         .await
         .map_err(unavailable)?;
-    finish("webgl2", adapter, device, queue, surface, size)
+    let mut gpu = finish("webgl2", adapter, device, queue, surface, size)?;
+    // WebGL2 has no compute shader and no storage buffer: the gate does not run and no visibility pipeline
+    // is built.
+    if webvg.runs_gate() {
+        log_webvg(WEBVG_CODE_LIMITS, "the canvas is on WebGL2");
+    }
+    gpu.webvg = webvg.on_webgl2();
+    Ok(gpu)
 }
 
 fn finish(
@@ -132,23 +207,32 @@ fn finish(
         adapter,
         device,
         queue,
+        webvg: WebvgSwitch::default(),
         surface,
         config,
     })
 }
 
-/// A device and surface on `canvas`: the requested API, or for `auto` WebGPU with WebGL2 behind it.
+/// A device and surface on `canvas`: the requested API, or for `auto` WebGPU with WebGL2 behind it. `webvg`
+/// is the visibility path's switch; off, every request is the viewer's.
 pub async fn create(
     canvas: &HtmlCanvasElement,
     choice: BackendChoice,
     size: [u32; 2],
+    webvg: WebvgSwitch,
 ) -> Result<Gpu, WebError> {
+    if webvg.requested() && !WEBVG_BUILT {
+        log_webvg(
+            WEBVG_CODE_UNAVAILABLE,
+            "this player was built without the visibility path",
+        );
+    }
     match choice {
-        BackendChoice::Webgl2 => on_webgl2(canvas, size).await,
-        BackendChoice::Webgpu | BackendChoice::Auto => match on_webgpu(canvas, size).await {
+        BackendChoice::Webgl2 => on_webgl2(canvas, size, webvg).await,
+        BackendChoice::Webgpu | BackendChoice::Auto => match on_webgpu(canvas, size, webvg).await {
             Ok(gpu) => Ok(gpu),
             Err(webgpu) if choice.falls_back_to_webgl2(webgpu.took_canvas) => {
-                on_webgl2(canvas, size).await.map_err(|webgl| {
+                on_webgl2(canvas, size, webvg).await.map_err(|webgl| {
                     WebError::new(
                         "no_webgpu_or_webgl2",
                         format!("WebGPU: {}; WebGL2: {}", webgpu.error.message, webgl.message),

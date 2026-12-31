@@ -51,7 +51,8 @@ folded into the output and removed with the removed source form, so the converte
 or an output under another name, leaves them beside the level they were read from (ADR-14386).
 `regia upgrade-project --write`
 rewrites every level directory at the latest versions and keeps its form (a `<name>.level.d.bak`
-copy is made first). Format reference: `docs/formats/level-dir.md`.
+copy is made first). Layer files upgrade with their level: the level and its layer files are checked as one before
+anything is written. Format reference: `docs/formats/level-dir.md`.
 
 ## Task 2: toggle a layer from a test
 
@@ -146,6 +147,14 @@ before the level is active. A loading screen reads the same value from
 
 At run time `StartLevelPlugin` opens `regia run --level` when given, else the project's `Regia.toml`
 `[project] startup_level` (a path under `assets/`), the latter only when the game's own `Startup` opened no level.
+An empty value names none, and a path that leaves `assets/` is refused with a warning.
+
+A packaged game carries no `Regia.toml`. `regia package` writes the key into `build_info.json`, and `StartLevelPlugin`
+opens that level under the same rules: from the package's `assets/`, or from the `assets://` mount when the level is no
+host file (the APK on Android, a mounted pak). A package made before the key existed starts as it did. A game that adds
+no `ScenePlugin` gets it together with its start level. The built-in profiles ship every level; a named build profile
+that does not ship `startup_level` starts in the first of its `entry_levels` it ships, and `regia package` says so
+(ADR-17809). In a packaged game, check it with `level.status {}`: `current` is the open level.
 
 ## Loading screens
 
@@ -156,6 +165,9 @@ At run time `StartLevelPlugin` opens `regia run --level` when given, else the pr
 [project]
 loading_screen = "ui/loading.prefab.ron"
 ```
+
+A packaged game reads the key from `build_info.json` too. The prefab ships in every package: a named build profile and a
+chunk cook take it, and what it draws, as a boot root, although no level names it.
 
 While a `Replace` open waits for its data, one instance of it is alive; its root carries
 `regia_scene::level::LoadingScreen { level, progress }`, where `progress` follows `level.status`'s value and

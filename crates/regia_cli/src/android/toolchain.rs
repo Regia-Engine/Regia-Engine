@@ -6,7 +6,6 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
@@ -255,7 +254,7 @@ pub fn check_java() -> Result<()> {
         None => ("java".into(), "PATH"),
     };
     let fix = "Install JDK 17 (e.g. `pacman -S jdk17-openjdk`) and set JAVA_HOME or put `java` on PATH";
-    let (stdout, stderr) = process::output(Command::new(&java).arg("-version"), fix)
+    let (stdout, stderr) = process::output(regia_core::program::command_at(&java).arg("-version"), fix)
         .with_context(|| format!("checking the JDK from {source}"))?;
     let text = format!("{stderr}{stdout}");
     match parse_java_major(&text) {
@@ -305,7 +304,7 @@ pub fn missing_rust_targets(installed: &str, abis: &[String]) -> Vec<&'static st
 /// Without rustup the check is skipped and cargo reports the problem itself.
 pub fn check_rust_targets(workspace_root: &Path, abis: &[String]) -> Result<()> {
     let Some(installed) = process::try_output(
-        Command::new("rustup")
+        regia_core::program::command("rustup")
             .args(["target", "list", "--installed"])
             .current_dir(workspace_root),
     ) else {

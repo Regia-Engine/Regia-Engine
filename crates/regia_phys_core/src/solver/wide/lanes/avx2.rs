@@ -26,11 +26,19 @@ use core::arch::x86_64::{
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm_cvtsi128_si32,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+    _mm_cvtss_f32,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm_loadu_ps,
+    // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+    _mm_max_ps,
+    // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm_min_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm_shuffle_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_add_epi32,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm256_add_pd,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_add_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
@@ -41,10 +49,14 @@ use core::arch::x86_64::{
     _mm256_castps256_ps128,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_castsi256_ps,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm256_cmp_pd,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_cmp_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_cvtepi32_ps,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm256_cvtps_pd,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_div_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
@@ -57,8 +69,12 @@ use core::arch::x86_64::{
     _mm256_max_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_min_ps,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm256_movemask_pd,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_movemask_ps,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm256_mul_pd,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_mul_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
@@ -67,6 +83,8 @@ use core::arch::x86_64::{
     _mm256_permute2f128_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_set1_epi32,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm256_set1_pd,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_set1_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
@@ -79,12 +97,16 @@ use core::arch::x86_64::{
     _mm256_sqrt_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_storeu_ps,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm256_sub_pd,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_sub_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_unpackhi_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_unpacklo_ps,
+    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+    _mm256_xor_pd,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_xor_ps,
 };
@@ -345,6 +367,13 @@ impl SimdWide for Avx2W8 {
     }
 
     #[inline(always)]
+    fn eq(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: only called from an `#[target_feature(enable = "avx2")]` entry point.
+        // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+        Avx2Float(unsafe { _mm256_cmp_ps(a.0, b.0, _CMP_EQ_OQ) })
+    }
+
+    #[inline(always)]
     fn gt(a: Self::Float, b: Self::Float) -> Self::Float {
         // SAFETY: only called from an `#[target_feature(enable = "avx2")]` entry point.
         // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
@@ -370,6 +399,32 @@ impl SimdWide for Avx2W8 {
         // SAFETY: only called from an `#[target_feature(enable = "avx2")]` entry point.
         // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
         unsafe { _mm256_movemask_ps(mask.0) != 0 }
+    }
+
+    #[inline(always)]
+    fn mask_bits(mask: Self::Float) -> u32 {
+        // SAFETY: only called from an `#[target_feature(enable = "avx2")]` entry point.
+        // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+        unsafe { _mm256_movemask_ps(mask.0) as u32 }
+    }
+
+    #[inline(always)]
+    fn hmax(a: Self::Float) -> f32 {
+        // SAFETY: only called from an `#[target_feature(enable = "avx2")]` entry point.
+        unsafe {
+            // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+            let lo = _mm256_castps256_ps128(a.0);
+            // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+            let hi = _mm256_extractf128_ps(a.0, 1);
+            // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+            let m0 = _mm_max_ps(lo, hi);
+            // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+            let m1 = _mm_max_ps(m0, _mm_shuffle_ps(m0, m0, 0xB1));
+            // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+            let m2 = _mm_max_ps(m1, _mm_shuffle_ps(m1, m1, 0x4E));
+            // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
+            _mm_cvtss_f32(m2)
+        }
     }
 
     #[inline(always)]
@@ -569,5 +624,101 @@ impl SimdWide for Avx2W8 {
                 _mm256_storeu_ps(dst, vw.0);
             }
         }
+    }
+}
+
+/// Four-wide `f64` residual check across all blocks of a held island using AVX2 `f64x4` without
+/// FMA, executing the full island block loop inside one AVX2 target-feature region so constants
+/// stay hoisted and `vzeroupper` runs once per island rather than once per contact manifold.
+///
+/// # Safety
+/// Must only be called when [`super::is_avx2_available`] returns `true`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn hold_blocks_fail_w4(
+    blocks: &[super::HoldBlockW4],
+    vels: &[super::HoldVel],
+    tol: f64,
+) -> bool {
+    // SAFETY: caller upholds AVX2 availability; every array pointer references a 4-element `[f32; 4]`.
+    unsafe {
+        // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+        let sign = _mm256_set1_pd(-0.0);
+        // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+        let tol_v = _mm256_set1_pd(tol);
+        // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+        let neg_tol_v = _mm256_set1_pd(-tol);
+
+        for block in blocks {
+            let a = &vels[block.idx_a as usize];
+            let b = &vels[block.idx_b as usize];
+            let n = block.normal;
+            let vn_lin = n[0] * (b.linear[0] - a.linear[0])
+                + n[1] * (b.linear[1] - a.linear[1])
+                + n[2] * (b.linear[2] - a.linear[2]);
+            let n_wa = [
+                n[1] * a.angular[2] - n[2] * a.angular[1],
+                n[2] * a.angular[0] - n[0] * a.angular[2],
+                n[0] * a.angular[1] - n[1] * a.angular[0],
+            ];
+            let n_wb = [
+                n[1] * b.angular[2] - n[2] * b.angular[1],
+                n[2] * b.angular[0] - n[0] * b.angular[2],
+                n[0] * b.angular[1] - n[1] * b.angular[0],
+            ];
+            let pts = &block.points;
+
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let rbx = _mm256_cvtps_pd(_mm_loadu_ps(pts.rb_x.as_ptr()));
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let rby = _mm256_cvtps_pd(_mm_loadu_ps(pts.rb_y.as_ptr()));
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let rbz = _mm256_cvtps_pd(_mm_loadu_ps(pts.rb_z.as_ptr()));
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let rax = _mm256_cvtps_pd(_mm_loadu_ps(pts.ra_x.as_ptr()));
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let ray = _mm256_cvtps_pd(_mm_loadu_ps(pts.ra_y.as_ptr()));
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let raz = _mm256_cvtps_pd(_mm_loadu_ps(pts.ra_z.as_ptr()));
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let lv = _mm256_cvtps_pd(_mm_loadu_ps(pts.leaving.as_ptr()));
+
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let dot_b = _mm256_add_pd(
+                // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+                _mm256_add_pd(
+                    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+                    _mm256_mul_pd(rbx, _mm256_set1_pd(n_wb[0])),
+                    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+                    _mm256_mul_pd(rby, _mm256_set1_pd(n_wb[1])),
+                ),
+                // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+                _mm256_mul_pd(rbz, _mm256_set1_pd(n_wb[2])),
+            );
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let dot_a = _mm256_add_pd(
+                // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+                _mm256_add_pd(
+                    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+                    _mm256_mul_pd(rax, _mm256_set1_pd(n_wa[0])),
+                    // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+                    _mm256_mul_pd(ray, _mm256_set1_pd(n_wa[1])),
+                ),
+                // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+                _mm256_mul_pd(raz, _mm256_set1_pd(n_wa[2])),
+            );
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let inner = _mm256_sub_pd(_mm256_add_pd(_mm256_set1_pd(vn_lin), dot_b), dot_a);
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let r = _mm256_sub_pd(_mm256_xor_pd(inner, sign), lv);
+
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let gt_mask = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(r, tol_v)) as u8;
+            // det-scan: allow(simd_type): bit-exact AVX2 f64x4 hold residual check
+            let lt_mask = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(r, neg_tol_v)) as u8;
+            if ((gt_mask | (lt_mask & pts.loaded_mask)) & pts.active_mask) != 0 {
+                return true;
+            }
+        }
+        false
     }
 }

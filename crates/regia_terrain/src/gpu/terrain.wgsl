@@ -66,6 +66,18 @@ struct Frame {
     // The frame's extra directional lights (ADR-7254, `extra_lights_direct`): per slot the travel
     // direction (w = 1 when the slot is on), then colour · lux scaled like the sun's illuminance.
     extra_dir: array<vec4<f32>, 6>,
+    // Display displacement (ADR-16086, `DisplayDisplacement::gpu_rows`): per wave xy = the
+    // horizontal travel direction (x, z), z = 1 / wavelength, w = amplitude in metres (0 = off).
+    display_waves: array<vec4<f32>, 4>,
+    // Per wave the phase in turns at this frame's display clock, and at the previous frame's
+    // (the velocity pass reprojects the moving surface with it).
+    display_phase: vec4<f32>,
+    display_phase_prev: vec4<f32>,
+    // World displacement field (ADR-16462, `WorldField::gpu_rows`): x = waves drawn.
+    world_head: vec4<u32>,
+    // Per drawn wave: (center x, center z, radius, height) at the drawn tick, then
+    // (half width, radius, height, 0) at the previous tick.
+    world_waves: array<vec4<f32>, 64>,
 };
 
 // Cascade view-projection for the shared shadow pass. A separate group so the
@@ -96,7 +108,8 @@ struct EngineCsm {
     bias1: vec4<f32>,
     bias2: vec4<f32>,
     bias3: vec4<f32>,
-    // x = cascade count, y unused, z unused, w = PCF tap count (0 → 16)
+    // x = cascade count, y = peak thickness of the grass canopy over the ground (0 = off),
+    // z = grass range (m), w = PCF tap count (0 → 16)
     params: vec4<f32>,
     // x, y = colour target size (pixels), z = 1 when the engine SSAO is bound, w = 1 when the
     // engine contact shadows are bound.
@@ -119,6 +132,13 @@ struct EngineCsm {
 // The shadow atlas holding the precipitation occlusion tile (spec 99 § 5.6).
 @group(3) @binding(18) var engine_precip: texture_depth_2d;
 // @surface-weather-end
+// @canopy-medium-begin
+// Far-field canopy density clipmap (ADR-16450).
+@group(3) @binding(20) var<uniform> engine_canopy: CanopyMediumUniform;
+@group(3) @binding(21) var engine_canopy_tv: texture_3d<f32>;
+@group(3) @binding(22) var engine_canopy_col: texture_2d_array<f32>;
+@group(3) @binding(23) var engine_canopy_samp: sampler;
+// @canopy-medium-end
 
 struct Terrain {
     half_width: f32,
@@ -164,11 +184,14 @@ struct LayerSlot {
     params: vec4<f32>,   // tiling (repeats/metre), blend_sharpness, triplanar, layer texel size (m)
     params2: vec4<f32>,  // detail_normal_strength, height_blend, has_height_tex, has_albedo_tex
     params3: vec4<f32>,  // has_orm, weather porosity + 1 (0 = derived, −1 = ORM blue), 1 − weather snow, stack weather flags (slot 0)
+    aspect: vec4<f32>,   // min_deg, max_deg, fade_deg, invert; min_deg < 0 = no filter (v6)
+    curvature: vec4<f32>, // radius_m (sign = invert), min, max, fade; radius_m == 0 = no filter (v6)
 };
 
 struct Layers {
     count: vec4<f32>,
     slots: array<LayerSlot, 8>,
+    flags: vec4<f32>, // has_any_aspect, has_any_curvature, 0, 0
 };
 
 struct ScorchUniform {
@@ -192,7 +215,7 @@ struct Material {
     params1: vec4<f32>,
     // sim ground mapping: half_width, world_width, height_scale, height_offset (world_width > 0 = set)
     sim: vec4<f32>,
-    // tiles per side, 1/tiles, 0 (unused: `macro_mask` holds the residency), macro texel size (m)
+    // tiles per side, 1/tiles, beach water encode (0 = off, else water_y + 1000), macro texel size (m)
     tiles: vec4<f32>,
     // Road decal segment, world XZ: ax, az, bx, b_z. Drawn in this shader so it
     // shares the terrain depth (no z-fight). half_width <= 0 disables it.
@@ -219,7 +242,7 @@ struct Material {
     ground: vec4<f32>,
     // Snow amount (0 = none), snow line (m), aspect, melt edge.
     winter: vec4<f32>,
-    // Snow patch size (m), mud wetness, hoarfrost, 0.
+    // Snow patch size (m), mud wetness, hoarfrost, cover-map enable.
     winter2: vec4<f32>,
     // @ground-look-end
     // Keeps the rows below at their offsets when the ground look is compiled out.
@@ -228,6 +251,10 @@ struct Material {
     // (x + y · tiles) is resident, and the resident tiles before each word (`macro_layer`).
     macro_mask: array<vec4<u32>, 2>,
     macro_prefix: array<vec4<u32>, 2>,
+    // The live wave film (ADR-16959): the window's corner (world xz), cells per metre and cells
+    // along a side (0 = off); then the point it follows (world xz) and the cover mask's size.
+    film_window: vec4<f32>,
+    film_look: vec4<f32>,
     // @surface-weather-begin
     // Surface weather (spec 99 § 6.4): wetness, puddles, snow cover, ripple.
     weather: vec4<f32>,
@@ -240,6 +267,15 @@ struct Material {
     weather_rect: vec4<f32>,
     weather_bias: vec4<f32>,
     // @surface-weather-end
+    // @grass-far-begin
+    // Keeps the rows below at their offsets when the surface weather is compiled out.
+    // @surface-weather-off weather_rows: array<vec4<f32>, 8>,
+    // The grass field past its blades (`grass/far.rs`): (full-density radius m, most widening,
+    // classes, 1 when this camera draws the blades), then per class (stem albedo, range m),
+    // (shoot albedo, blade area per ground area), (roughness, a shoot's area over a stem's,
+    // upright and horizontal part of a blade).
+    grass_far: array<vec4<f32>, 25>,
+    // @grass-far-end
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -864,6 +900,78 @@ fn engine_extra_dir_shadow(code: f32, p: vec3<f32>, n_geo: vec3<f32>, l: vec3<f3
 // header, the per-tile index and one albedo (+ normal, + parameter) layer per distinct atlas
 // rectangle, each with its own mips. A 1×1 zero texel when off.
 @group(1) @binding(24) var tile_maps: texture_2d_array<f32>;
+// @ground-look-begin
+@group(1) @binding(25) var cover_maps: texture_2d_array<f32>;
+// @ground-look-end
+// @grass-far-begin
+// The grass mask with mips, one layer per class: density, greenness, height / 2, tint.
+@group(1) @binding(26) var grass_far_mask: texture_2d_array<f32>;
+
+struct GrassFarField {
+    albedo: vec3<f32>,
+    roughness: f32,
+    // The share of the pixel the field covers behind the drawn blades.
+    cover: f32,
+};
+
+// The share of a class's blade area drawn at distance `d` (`grass::far::drawn_share`): the
+// density law of `grass_place.wgsl` times the widening of `grass_cull.wgsl`.
+fn grass_far_share(d: f32, range_m: f32) -> f32 {
+    let full_m = material.grass_far[0].x;
+    if (material.grass_far[0].w < 0.5 || d >= range_m || full_m <= 0.0 || range_m <= 0.0) {
+        return 0.0;
+    }
+    let thin = full_m / max(d, full_m);
+    let f = thin * thin * clamp((range_m - d) / (0.15 * range_m), 0.0, 1.0);
+    return min(f * clamp(inverseSqrt(max(f, 1.0e-6)), 1.0, max(material.grass_far[0].y, 1.0)), 1.0);
+}
+
+// The grass field behind the drawn blades at the ground point `base` (the heightfield's, where the
+// mask is read), drawn at `world` with the normal `n`: `1 - exp(-t)` of the pixel, `t` the optical
+// depth of the blade area the density law leaves out, in the classes' mean colours. `ddx`, `ddy`
+// are the pixel's axes on the ground (m).
+fn grass_far_field(base: vec3<f32>, world: vec3<f32>, n: vec3<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> GrassFarField {
+    let to_eye = frame.camera_pos_time.xyz - world;
+    let d = length(to_eye);
+    let full_m = material.grass_far[0].x;
+    if (material.grass_far[0].w > 0.5 && d <= full_m) {
+        return GrassFarField(vec3<f32>(0.0), 0.0, 0.0);
+    }
+    let v = to_eye / max(d, 1.0e-3);
+    let extent = vec2<f32>(terrain.world_width, terrain.depth.y);
+    let half_texel = 0.5 / vec2<f32>(textureDimensions(grass_far_mask));
+    let uv = clamp((base.xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / extent, half_texel, vec2<f32>(1.0) - half_texel);
+    let down = clamp(v.y, 0.0, 1.0);
+    let level = sqrt(1.0 - down * down) * 0.63661977;
+    let facing = max(dot(n, v), 0.02);
+    let classes = u32(material.grass_far[0].z);
+    // Scalar and vector locals: a struct local breaks SPIR-V 1.6 (ADR-026).
+    var albedo = vec3<f32>(0.0);
+    var roughness = 0.0;
+    var depth = 0.0;
+    for (var c = 0u; c < classes; c++) {
+        let stem = material.grass_far[1u + 3u * c];
+        let left = 1.0 - grass_far_share(d, stem.w);
+        if (left <= 0.0) {
+            continue;
+        }
+        let shoot = material.grass_far[2u + 3u * c];
+        let blade = material.grass_far[3u + 3u * c];
+        let m = textureSampleGrad(grass_far_mask, material_aniso_samp, uv, i32(c), ddx / extent, ddy / extent);
+        // Stem and shoot area, relative to a field of stems.
+        let stems = 1.0 - m.g;
+        let shoots = m.g * blade.y;
+        let t = left * shoot.w * m.r * 2.0 * m.b * (level * blade.z + down * blade.w) / facing;
+        albedo += t * (stem.rgb * stems + shoot.rgb * shoots) * mix(0.85, 1.15, m.a);
+        roughness += t * (stems + shoots) * blade.x;
+        depth += t * (stems + shoots);
+    }
+    if (depth <= 0.0) {
+        return GrassFarField(vec3<f32>(0.0), 0.0, 0.0);
+    }
+    return GrassFarField(clamp(albedo / depth, vec3<f32>(0.0), vec3<f32>(1.0)), roughness / depth, 1.0 - exp(-depth));
+}
+// @grass-far-end
 
 // The two splat packs at world `xz`, filtered at the pixel footprint `footprint_m` (metres). Both are
 // all ones without packs and for blank cooked packs (bands decide); blank authored packs stay zero.
@@ -879,6 +987,9 @@ fn splat_packs(xz: vec2<f32>, footprint_m: f32) -> SplatPacks {
         return SplatPacks(vec4<f32>(1.0), vec4<f32>(1.0));
     }
     var map_uv = (xz + vec2<f32>(terrain.half_width)) / terrain.world_width;
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width) {
+        map_uv = (xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / vec2<f32>(terrain.world_width, terrain.depth.y);
+    }
     if (layers.count.w < 0.0) {
         // Authored samples, like height samples, include both map endpoints.
         let dims = vec2<f32>(textureDimensions(splat_weights, 0));
@@ -1025,6 +1136,41 @@ fn contact_occlusion(xz: vec2<f32>) -> f32 {
     let fade = clamp(edge * 16.0, 0.0, 1.0);
     return textureSampleLevel(contact_map, material_samp, uv, 0.0).r * fade;
 }
+// @grass-ground-begin
+// The canopy of the grass field over the map (`regia_terrain::grass::canopy`, ADR-16718): vertical
+// optical thickness over its peak. `engine_csm.params.y` = the peak (0 = no grounding for this
+// camera), `.z` = the grass range (m).
+@group(1) @binding(27) var grass_canopy: texture_2d<f32>;
+
+// Vertical optical thickness of the grass standing over `world`, gone at the grass range.
+fn grass_ground_thickness(world: vec3<f32>) -> f32 {
+    if (engine_csm.params.y <= 0.0) {
+        return 0.0;
+    }
+    let range = engine_csm.params.z;
+    let d = distance(world, frame.camera_pos_time.xyz);
+    if (d >= range) {
+        return 0.0;
+    }
+    let uv = (world.xz + vec2<f32>(terrain.half_width, terrain.depth.x))
+        / vec2<f32>(terrain.world_width, terrain.depth.y);
+    let fade = 1.0 - smoothstep(GRASS_GROUND_FADE_START * range, range, d);
+    return textureSampleLevel(grass_canopy, slope_samp, uv, 0.0).r * engine_csm.params.y * fade;
+}
+
+const GRASS_GROUND_FADE_START: f32 = 0.7;
+
+// Share of the sun the grass lets through to `world`: Beer–Lambert along the slant path, the
+// blades' own attenuation (`grass_shade` in `grass.wgsl`).
+fn grass_ground_sun(world: vec3<f32>) -> f32 {
+    return exp(-grass_ground_thickness(world) / max(frame.sun_dir_wetness.y, 0.08));
+}
+
+// Share of a uniform sky the grass lets through to `world` (diffusivity factor 1.66).
+fn grass_ground_sky(world: vec3<f32>) -> f32 {
+    return exp(-1.66 * grass_ground_thickness(world));
+}
+// @grass-ground-end
 // Every node the frame draws, and the per-pass draw lists: instance `i` of a draw is
 // node `nodes[node_slots[i]]` (one instanced draw per pass instead of one draw per node).
 @group(2) @binding(0) var<storage, read> nodes: array<Node>;
@@ -1282,8 +1428,9 @@ fn hf_vertex_normal0(i: vec2<i32>) -> vec3<f32> {
     let lo = max(i - vec2<i32>(1), vec2<i32>(0));
     let hi = min(i + vec2<i32>(1), dims - vec2<i32>(1));
     let t = texel_m();
+    let tz = select(t, texel_z_m(), terrain.depth.y != terrain.world_width || terrain.sample_max.y != terrain.sample_max.x);
     let dx = (height_at0(vec2<i32>(hi.x, i.y)) - height_at0(vec2<i32>(lo.x, i.y))) / (f32(max(hi.x - lo.x, 1)) * t);
-    let dz = (height_at0(vec2<i32>(i.x, hi.y)) - height_at0(vec2<i32>(i.x, lo.y))) / (f32(max(hi.y - lo.y, 1)) * t);
+    let dz = (height_at0(vec2<i32>(i.x, hi.y)) - height_at0(vec2<i32>(i.x, lo.y))) / (f32(max(hi.y - lo.y, 1)) * tz);
     return normalize(vec3<f32>(-dx, 1.0, -dz));
 }
 
@@ -1307,11 +1454,12 @@ fn hf_terminator_start(xz: vec2<f32>) -> HfSmooth {
     let i = vec2<i32>(floor(s));
     let f = s - vec2<f32>(i);
     let t = texel_m();
-    // Square maps place both axes from the X lane. A rectangular map (ADR-8369) places Z
-    // from the depth lane; equal spacing then keeps the terminator on the samples.
+    // Square equal-origin maps place both axes from the X lane. A rectangular or off-center
+    // map (ADR-8369, ADR-16594) places Z from the depth lane and steps Z by its own spacing.
     var origin = vec2<f32>(i) * t - vec2<f32>(terrain.half_width);
-    if (terrain.depth.y != terrain.world_width) {
-        let tz = terrain.depth.y / max(terrain.sample_max.y, 1.0);
+    var tz = t;
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width || terrain.sample_max.y != terrain.sample_max.x) {
+        tz = texel_z_m();
         origin = vec2<f32>(f32(i.x) * t - terrain.half_width, f32(i.y) * tz - terrain.depth.x);
     }
     // Corners and barycentrics of the cell's triangle that holds `xz` (the (1,0)–(0,1) split).
@@ -1323,9 +1471,9 @@ fn hf_terminator_start(xz: vec2<f32>) -> HfSmooth {
         c0 = i + vec2<i32>(1, 1);
         b = vec3<f32>(f.x + f.y - 1.0, 1.0 - f.y, 1.0 - f.x);
     }
-    let p0 = vec3<f32>(origin.x + f32(c0.x - i.x) * t, height_at0(c0), origin.y + f32(c0.y - i.y) * t);
-    let p1 = vec3<f32>(origin.x + f32(c1.x - i.x) * t, height_at0(c1), origin.y + f32(c1.y - i.y) * t);
-    let p2 = vec3<f32>(origin.x + f32(c2.x - i.x) * t, height_at0(c2), origin.y + f32(c2.y - i.y) * t);
+    let p0 = vec3<f32>(origin.x + f32(c0.x - i.x) * t, height_at0(c0), origin.y + f32(c0.y - i.y) * tz);
+    let p1 = vec3<f32>(origin.x + f32(c1.x - i.x) * t, height_at0(c1), origin.y + f32(c1.y - i.y) * tz);
+    let p2 = vec3<f32>(origin.x + f32(c2.x - i.x) * t, height_at0(c2), origin.y + f32(c2.y - i.y) * tz);
     let p = p0 * b.x + p1 * b.y + p2 * b.z;
     let n0 = hf_vertex_normal0(c0);
     let n1 = hf_vertex_normal0(c1);
@@ -1352,10 +1500,10 @@ fn height_mip(s: vec2<f32>, m: f32) -> f32 {
 }
 
 fn sample_coord(xz: vec2<f32>) -> vec2<f32> {
-    // Square maps (depth.y == world_width) keep the historical expression, bit for bit.
-    // A rectangular map (ADR-8369) maps Z through the depth lane.
+    // Square equal-origin maps keep the historical expression, bit for bit.
+    // A rectangular or off-center map (ADR-8369, ADR-16594) maps Z through the depth lane.
     var s = (xz + vec2<f32>(terrain.half_width)) / terrain.world_width * terrain.sample_max;
-    if (terrain.depth.y != terrain.world_width) {
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width) {
         s = (xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / vec2<f32>(terrain.world_width, terrain.depth.y) * terrain.sample_max;
     }
     return s;
@@ -1366,9 +1514,14 @@ fn height_w_mip(xz: vec2<f32>, m: f32) -> f32 {
     return height_mip(sample_coord(xz), m);
 }
 
-// Heightfield sample spacing, metres.
+// Heightfield sample spacing along X, metres.
 fn texel_m() -> f32 {
     return terrain.world_width / max(terrain.sample_max.x, 1.0);
+}
+
+// Heightfield sample spacing along Z, metres.
+fn texel_z_m() -> f32 {
+    return terrain.depth.y / max(terrain.sample_max.y, 1.0);
 }
 
 // World-space pixel footprint, height included (on a cliff the XZ derivatives alone shrink
@@ -1425,19 +1578,33 @@ fn footprint_mip(size_m: f32) -> f32 {
 // Central-difference normal at one integer pyramid level (four bilinear taps).
 fn normal_level(xz: vec2<f32>, k: u32) -> vec3<f32> {
     let level = min(k, height_levels() - 1u);
-    let step = texel_m() * f32(1u << level);
+    let scale = f32(1u << level);
+    let step = texel_m() * scale;
     let s = sample_coord(xz);
     let ds = step / texel_m();
     let h_l = height_level(s - vec2<f32>(ds, 0.0), level);
     let h_r = height_level(s + vec2<f32>(ds, 0.0), level);
     let h_d = height_level(s - vec2<f32>(0.0, ds), level);
     let h_u = height_level(s + vec2<f32>(0.0, ds), level);
+    if (terrain.depth.y != terrain.world_width || terrain.sample_max.y != terrain.sample_max.x) {
+        let step_z = texel_z_m() * scale;
+        return normalize(vec3<f32>((h_l - h_r) * step_z, 2.0 * step * step_z, (h_d - h_u) * step));
+    }
     return normalize(vec3<f32>(h_l - h_r, 2.0 * step, h_d - h_u));
 }
 
 // Central-difference normal of the pyramid surface at level `m`, one level-`m` texel each way.
 fn normal_mip(xz: vec2<f32>, m: f32) -> vec3<f32> {
-    let step = texel_m() * exp2(m);
+    let scale = exp2(m);
+    let step = texel_m() * scale;
+    if (terrain.depth.y != terrain.world_width || terrain.sample_max.y != terrain.sample_max.x) {
+        let step_z = texel_z_m() * scale;
+        let h_l = height_w_mip(xz - vec2<f32>(step, 0.0), m);
+        let h_r = height_w_mip(xz + vec2<f32>(step, 0.0), m);
+        let h_d = height_w_mip(xz - vec2<f32>(0.0, step_z), m);
+        let h_u = height_w_mip(xz + vec2<f32>(0.0, step_z), m);
+        return normalize(vec3<f32>((h_l - h_r) * step_z, 2.0 * step * step_z, (h_d - h_u) * step));
+    }
     let h_l = height_w_mip(xz - vec2<f32>(step, 0.0), m);
     let h_r = height_w_mip(xz + vec2<f32>(step, 0.0), m);
     let h_d = height_w_mip(xz - vec2<f32>(0.0, step), m);
@@ -1548,6 +1715,117 @@ fn altitude_band(v: f32, lo: f32, hi: f32, sharp: f32) -> f32 {
         upper = 1.0;
     }
     return lower * upper;
+}
+
+// `x.rem_euclid(y)` (the WGSL `%` is a truncated remainder); mirrors `f32::rem_euclid` in
+// `layers.rs` for the aspect wrap past 360.
+fn rem_euclid(x: f32, y: f32) -> f32 {
+    return x - y * floor(x / y);
+}
+
+// Compass aspect from the downhill direction, degrees clockwise from +Z (north), in [0, 360).
+// Mirror of `layers.rs::aspect_degrees`; the surface normal's horizontal part points downhill.
+fn aspect_degrees(down_x: f32, down_z: f32) -> f32 {
+    var a = degrees(atan2(down_x, down_z));
+    if (a < 0.0) {
+        a += 360.0;
+    }
+    return a;
+}
+
+// Soft membership of a compass aspect in the range `min_deg..max_deg` clockwise (wrapping past
+// 360), fading over `fade_deg` outside, optionally inverted. `invert` is 0/1. Mirror of
+// `layers.rs::aspect_range_weight` (same `rem_euclid`, same `smoothstep01` fades).
+fn aspect_range_weight(aspect: f32, min_deg: f32, max_deg: f32, fade_deg: f32, invert: f32) -> f32 {
+    let lo = rem_euclid(min_deg, 360.0);
+    let span = clamp(rem_euclid(max_deg - min_deg, 360.0), 0.0, 360.0);
+    let along = rem_euclid(aspect - lo, 360.0);
+    var outside = 0.0;
+    if (along > span) {
+        outside = min(along - span, 360.0 - along);
+    }
+    var shape = 0.0;
+    if (outside <= 0.0) {
+        shape = 1.0;
+    } else if (fade_deg > 0.0) {
+        shape = 1.0 - smoothstep01(outside / fade_deg);
+    } else {
+        shape = 0.0;
+    }
+    if (invert > 0.5) {
+        return 1.0 - shape;
+    }
+    return shape;
+}
+
+// An aspect selection's weight at a point, released to 1 as the ground flattens (flat ground
+// faces no direction, so it never fails an aspect selection). Mirror of
+// `layers.rs::aspect_band_weight`.
+fn aspect_band_weight(aspect: f32, slope: f32, min_deg: f32, max_deg: f32, fade_deg: f32, invert: f32) -> f32 {
+    let tilt = smoothstep01((slope - 0.005) / 0.04);
+    if (tilt <= 0.0) {
+        return 1.0;
+    }
+    let base = aspect_range_weight(aspect, min_deg, max_deg, fade_deg, invert);
+    return 1.0 + (base - 1.0) * tilt;
+}
+
+// Soft membership of a curvature value in `[lo, hi]`, fading over `fade` outside, optionally
+// inverted (`invert` 0/1). Mirror of `layers.rs::soft_range`.
+fn curvature_weight(curv: f32, lo: f32, hi: f32, fade: f32, invert: f32) -> f32 {
+    var inside = 1.0;
+    if (curv < lo) {
+        let d = lo - curv;
+        if (fade > 0.0) {
+            inside = 1.0 - smoothstep01(d / fade);
+        } else {
+            inside = 0.0;
+        }
+    } else if (curv > hi) {
+        let d = curv - hi;
+        if (fade > 0.0) {
+            inside = 1.0 - smoothstep01(d / fade);
+        } else {
+            inside = 0.0;
+        }
+    }
+    if (invert > 0.5) {
+        return 1.0 - inside;
+    }
+    return inside;
+}
+
+// Ridge/hollow curvature at world XZ over `radius_m` (> 0): +1 on a ridge, -1 in a hollow, 0 on
+// a plane or constant slope. Reads the centre and its four axis neighbours at `radius_m` through
+// `height_w`, the same four neighbours `layers.rs::curvature` uses.
+fn curvature_at(xz: vec2<f32>, radius_m: f32) -> f32 {
+    let h = height_w(xz);
+    let mean = 0.25
+        * (height_w(xz + vec2<f32>(radius_m, 0.0))
+            + height_w(xz - vec2<f32>(radius_m, 0.0))
+            + height_w(xz + vec2<f32>(0.0, radius_m))
+            + height_w(xz - vec2<f32>(0.0, radius_m)));
+    return tanh(4.0 * (h - mean) / radius_m);
+}
+
+// One layer's full band weight at a point: slope × altitude × aspect × curvature. The CPU
+// mirror is `layers.rs::LayerDesc::weight_at`. `downhill` is the surface normal's horizontal
+// component (points downhill); `xz` is the heightfield XZ for the curvature taps. A slot with
+// `aspect.x < 0` or `curvature.x == 0` skips the filter, so a v5 stack gives the pre-v6 weight.
+fn layer_weight(slot: LayerSlot, slope: f32, altitude: f32, downhill_x: f32, downhill_z: f32, xz: vec2<f32>) -> f32 {
+    var w = slope_band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y)
+        * altitude_band(altitude, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
+    if (slot.aspect.x >= 0.0) {
+        let aspect = aspect_degrees(downhill_x, downhill_z);
+        w *= aspect_band_weight(aspect, slope, slot.aspect.x, slot.aspect.y, slot.aspect.z, slot.aspect.w);
+    }
+    if (slot.curvature.x != 0.0) {
+        let radius = abs(slot.curvature.x);
+        let curv = curvature_at(xz, radius);
+        let invert = select(0.0, 1.0, slot.curvature.x < 0.0);
+        w *= curvature_weight(curv, slot.curvature.y, slot.curvature.z, slot.curvature.w, invert);
+    }
+    return w;
 }
 
 // AgX display transform + the engine's default look. Mirror of `regia_render`'s
@@ -1735,21 +2013,28 @@ fn apply_aerial_under_clouds(
 var<private> haze_sun_lit: f32 = 1.0;
 
 // Transmittance of the fog between the camera and `world`: `exp(-optical depth)` of the height
-// fog, or `1 - amount` of the linear band (`fog_amount`, ADR-11442).
+// fog, or `1 - amount` of the linear band (`fog_amount`, ADR-11442 / ADR-14253).
 fn fog_transmittance(camera: vec3<f32>, world: vec3<f32>, params: vec4<f32>) -> f32 {
-    if (params.w > 1.5) {
+    if (params.w > 1.5 && params.w < 3.5) {
         return 1.0 - fog_amount(length(world - camera), world.y, params);
     }
     return exp(-height_fog_optical_depth(camera, world, params));
 }
 
-// Exponential height fog — mirrors `regia_render::fog` (Hoffman & Preetham GDC 2002).
+// Exponential height fog, linear distance fog, or underwater Beer-Lambert medium (ADR-14253).
 fn apply_height_fog(scene_rgb: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let params = frame.fog_params;
-    if (params.w < 0.5 || params.x <= 0.0) {
+    if (params.w < 0.5) {
         return scene_rgb;
     }
     let distance = length(world - frame.camera_pos_time.xyz);
+    if (params.w > 3.5) {
+        let t = exp(-max(params.xyz, vec3<f32>(0.0)) * max(distance, 0.0));
+        return mix(frame.fog_color.rgb, scene_rgb, t);
+    }
+    if (params.x <= 0.0) {
+        return scene_rgb;
+    }
     let t = fog_amount(distance, world.y, params);
     return mix(scene_rgb, frame.fog_color.rgb, t);
 }
@@ -2093,8 +2378,26 @@ fn engine_csm_occluder_m(world: vec3<f32>) -> vec2<f32> {
 
 // Blend across the cascade seam the same way the mesh `sample_csm` does.
 fn sample_engine_csm(world: vec3<f32>, n: vec3<f32>) -> f32 {
+    // @canopy-medium-begin
+    canopy_far_w = 0.0;
+    canopy_cached_valid = false;
+    // @canopy-medium-end
     let count = min(u32(engine_csm.params.x + 0.5), 4u);
     if (count == 0u) {
+        // @canopy-medium-begin
+        if (engine_canopy.ctrl.w > 0.5) {
+            canopy_far_w = 1.0;
+            canopy_cached = canopy_medium_sample(
+                engine_canopy_tv,
+                engine_canopy_col,
+                engine_canopy_samp,
+                engine_canopy,
+                world - engine_csm.origin.xyz,
+            );
+            canopy_cached_valid = true;
+            return canopy_cached.sun_t;
+        }
+        // @canopy-medium-end
         return 1.0;
     }
     let to_sun = normalize(frame.sun_dir_wetness.xyz);
@@ -2115,11 +2418,26 @@ fn sample_engine_csm(world: vec3<f32>, n: vec3<f32>) -> f32 {
     }
     let band = max((hi - lo) * 0.15, 1e-3);
     let edge = clamp((view_z - (hi - band)) / band, 0.0, 1.0);
-    // Past the shadow distance the last cascade has faded to lit (`mix(s0, 1.0, 1.0)`): skip
-    // its 16-tap filter. Terrain beyond 4 km on a 12 km vista paid it on every pixel the
-    // cascade's box still covered (ADR-1236).
+    // Past the shadow distance the last cascade has faded to far_sun (1.0 when canopy medium
+    // is off, or Beer-Lambert canopy sun transmittance when enabled, ADR-16450): skip its
+    // 16-tap filter.
+    var far_sun = 1.0;
+    // @canopy-medium-begin
+    if (engine_canopy.ctrl.w > 0.5 && cascade + 1u >= count && edge > 0.0) {
+        canopy_far_w = edge;
+        canopy_cached = canopy_medium_sample(
+            engine_canopy_tv,
+            engine_canopy_col,
+            engine_canopy_samp,
+            engine_canopy,
+            world - engine_csm.origin.xyz,
+        );
+        canopy_cached_valid = true;
+        far_sun = canopy_cached.sun_t;
+    }
+    // @canopy-medium-end
     if (edge >= 1.0 && cascade + 1u >= count) {
-        return 1.0;
+        return far_sun;
     }
     let s0 = sample_engine_cascade(cascade, world, n, to_sun);
     if (edge <= 0.0) {
@@ -2128,7 +2446,7 @@ fn sample_engine_csm(world: vec3<f32>, n: vec3<f32>) -> f32 {
     if (cascade + 1u < count) {
         return mix(s0, sample_engine_cascade(cascade + 1u, world, n, to_sun), edge);
     }
-    return mix(s0, 1.0, edge);
+    return mix(s0, far_sun, edge);
 }
 
 // ---------------------------------------------------------------------------
@@ -2909,7 +3227,7 @@ fn horizon_sky_and_bounce(world: vec3<f32>, footprint: f32, n: vec3<f32>, to_sun
     // run 4 times instead of 16, and the four diagonal sectors evaluate in parallel (ADR-14360).
     let top = height_levels() - 1u;
     let s0 = sample_coord(world.xz);
-    let to_s = terrain.sample_max.x / terrain.world_width;
+    let to_s = terrain.sample_max / vec2<f32>(terrain.world_width, terrain.depth.y);
     var tv = vec4<f32>(0.0);
     var dv = vec4<f32>(10.0);
     var wv = vec4<f32>(0.0);
@@ -2925,10 +3243,10 @@ fn horizon_sky_and_bounce(world: vec3<f32>, footprint: f32, n: vec3<f32>, to_sun
         let base_p = (s0 - vec2<f32>((scale - 1.0) * 0.5)) * inv_scale;
         let step_p = d * to_s * HORIZON_DIAG * inv_scale;
         let lvl = i32(level);
-        let h0 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(step_p, step_p))), vec2<i32>(0), max_t_i), lvl).r;
-        let h1 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(-step_p, step_p))), vec2<i32>(0), max_t_i), lvl).r;
-        let h2 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(-step_p, -step_p))), vec2<i32>(0), max_t_i), lvl).r;
-        let h3 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(step_p, -step_p))), vec2<i32>(0), max_t_i), lvl).r;
+        let h0 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(step_p.x, step_p.y))), vec2<i32>(0), max_t_i), lvl).r;
+        let h1 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(-step_p.x, step_p.y))), vec2<i32>(0), max_t_i), lvl).r;
+        let h2 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(-step_p.x, -step_p.y))), vec2<i32>(0), max_t_i), lvl).r;
+        let h3 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(step_p.x, -step_p.y))), vec2<i32>(0), max_t_i), lvl).r;
         let hv = vec4<f32>(h0, h1, h2, h3) * terrain.height_scale + vec4<f32>(terrain.height_offset);
         let slopes_k = (hv - vec4<f32>(world.y)) / d;
         let better = slopes_k > tv;
@@ -3526,18 +3844,14 @@ fn cliff_shape(d: f32, w: f32, slope: f32) -> f32 {
 
 // How icy (neutral-to-cool) the layer blend at this slope and altitude is: the fragment's
 // `icy_face` test on the layers' mean albedo (each texture's last mip), for the vertex shader.
-fn layer_icy(slope: f32, altitude: f32) -> f32 {
+fn layer_icy(slope: f32, altitude: f32, downhill_x: f32, downhill_z: f32, xz: vec2<f32>) -> f32 {
     let count = i32(clamp(layers.count.x, 0.0, 8.0));
     let top = f32(textureNumLevels(layer_albedo) - 1u);
     var rgb = vec3<f32>(0.0);
     var total = 0.0;
     for (var i = 0; i < count; i++) {
         let slot = layers.slots[i];
-        let wi = max(
-            slope_band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y)
-                * altitude_band(altitude, slot.slope_alt.z, slot.slope_alt.w, slot.params.y),
-            0.0,
-        );
+        let wi = max(layer_weight(slot, slope, altitude, downhill_x, downhill_z, xz), 0.0);
         if (wi <= 0.0) {
             continue;
         }
@@ -3605,7 +3919,22 @@ fn displaced_world(vi: u32, node: Node) -> vec3<f32> {
 // Cliff relief then moves the vertex along the heightfield normal by `cliff_relief`. Every
 // input (the morphed XZ, the pyramid level, the height and normal read there) is the same on
 // a vertex two nodes share, so the displaced border still matches.
+//
+// The display displacement (`display_wave_terms`) is added last, to the drawn height only, at the
+// heightfield point and with the vertex's pyramid level as its LOD spacing (mouth-band vertices are
+// level 0, like the finest grid they meet).
+//
+// The result is built from a `let` of `undisplaced`, not a mutable `Vtx` local, so no
+// struct-typed function variable is made (ADR-026).
 fn displaced(vi: u32, node: Node, eye_xz: vec2<f32>) -> Vtx {
+    let u = undisplaced(vi, node, eye_xz);
+    let y = u.world.y + surface_offset(u.base.xz, u.m, false);
+    return Vtx(vec3<f32>(u.world.x, y, u.world.z), u.base, u.m, u.icy, u.w, u.ref_xz);
+}
+
+// The vertex `displaced` draws before the display displacement: a mouth-band vertex, or the
+// node grid point after both morphs and cliff relief.
+fn undisplaced(vi: u32, node: Node, eye_xz: vec2<f32>) -> Vtx {
     if (vi >= BAND_VERTEX_BASE) {
         return band_vertex(vi - BAND_VERTEX_BASE);
     }
@@ -3617,6 +3946,123 @@ fn displaced(vi: u32, node: Node, eye_xz: vec2<f32>) -> Vtx {
     let ref_xz = node.rect_min + vec2<f32>(f32(gx), f32(gz)) * (node.rect_size / node.grid_size);
     return vertex_at_relief(mg.xz, mg.m, ref_xz);
 }
+
+// The display displacement at heightfield point `xz` for pyramid level `m` with the given
+// per-wave phases (this frame's, or the previous frame's for the velocity pass).
+fn display_offset(xz: vec2<f32>, m: f32, phase: vec4<f32>) -> f32 {
+    return display_wave_terms(
+        xz,
+        texel_m() * exp2(m),
+        frame.display_waves[0],
+        frame.display_waves[1],
+        frame.display_waves[2],
+        frame.display_waves[3],
+        phase,
+    ).x;
+}
+
+// Everything the drawn surface adds to the heightfield at point `xz`, pyramid level `m`: the
+// display displacement, then the world displacement field (ADR-16462), at this frame's clock and
+// tick, or at the previous frame's when `prev` (the velocity pass). The world field has no LOD
+// fade: it depends on `xz` and the tick only, so every level moves a shared vertex alike.
+fn surface_offset(xz: vec2<f32>, m: f32, prev: bool) -> f32 {
+    var phase = frame.display_phase;
+    if (prev) {
+        phase = frame.display_phase_prev;
+    }
+    var off = display_offset(xz, m, phase);
+    if (frame.world_head.x > 0u) {
+        off = off + world_field(xz, prev).x;
+    }
+    return off;
+}
+
+// The world displacement field at world `xz`: (h, dh/dx, dh/dz), the drawn waves summed in list
+// order like the CPU mirror `WorldField::sample`. `prev` reads each wave's previous-tick radius
+// and height.
+fn world_field(xz: vec2<f32>, prev: bool) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    let n = min(frame.world_head.x, 32u);
+    for (var i = 0u; i < n; i = i + 1u) {
+        let r0 = frame.world_waves[2u * i];
+        let r1 = frame.world_waves[2u * i + 1u];
+        if (prev) {
+            sum = sum + world_wave_term(xz, r0.xy, r1.y, r1.z, r1.x);
+        } else {
+            sum = sum + world_wave_term(xz, r0.xy, r0.z, r0.w, r1.x);
+        }
+    }
+    return sum;
+}
+
+// @world-wave-begin
+// One radial wave of the world displacement field at world `xz`: a bell across the crest line,
+// h = amp * (1 - u^2)^2 with u = (|xz - center| - radius) / half_width, zero for |u| >= 1.
+// Returns (h, dh/dx, dh/dz). `radius` and `amp` are the wave's front radius and height at the
+// tick being drawn (the CPU evaluates the ramps); `amp == 0` is off. The gradient is zero at the
+// center itself, where the ring's direction is undefined.
+fn world_wave_term(xz: vec2<f32>, center: vec2<f32>, radius: f32, amp: f32, half_width: f32) -> vec3<f32> {
+    if (amp == 0.0 || half_width <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let dx = xz.x - center.x;
+    let dz = xz.y - center.y;
+    let dist = sqrt(dx * dx + dz * dz);
+    let u = (dist - radius) / half_width;
+    if (abs(u) >= 1.0) {
+        return vec3<f32>(0.0);
+    }
+    let s = 1.0 - u * u;
+    let h = amp * s * s;
+    let dh = -4.0 * amp * u * s / half_width;
+    var k = 0.0;
+    if (dist > 0.000001) {
+        k = dh / dist;
+    }
+    return vec3<f32>(h, dx * k, dz * k);
+}
+// @world-wave-end
+
+// @display-waves-begin
+// Display displacement (ADR-16086): the sum of directional sine waves the CPU mirror
+// `DisplayDisplacement::offset_and_gradient_at_spacing` evaluates in f64. Returns
+// (offset, d offset / dx, d offset / dz) at terrain-space `xz`. `phase` is per wave in turns,
+// already reduced to [0, 1) on the CPU; the per-vertex turn count is reduced to [-0.5, 0.5) so
+// `sin` sees an argument in [-pi, pi], where its error bound holds. `spacing` is the drawn vertex
+// spacing in metres: a wave shorter than four vertices fades out (fully gone at two) so a coarse
+// LOD band never aliases it; `spacing <= 0` keeps every wave. The offset depends only on xz, the
+// pyramid level and the frame's uniforms, so two nodes sharing a vertex move it identically.
+fn display_wave_terms(
+    xz: vec2<f32>,
+    spacing: f32,
+    w0: vec4<f32>,
+    w1: vec4<f32>,
+    w2: vec4<f32>,
+    w3: vec4<f32>,
+    phase: vec4<f32>,
+) -> vec3<f32> {
+    return display_wave_term(xz, spacing, w0, phase.x) + display_wave_term(xz, spacing, w1, phase.y)
+        + display_wave_term(xz, spacing, w2, phase.z) + display_wave_term(xz, spacing, w3, phase.w);
+}
+
+// One wave of `display_wave_terms`: `w` = (direction x, direction z, 1 / wavelength, amplitude),
+// `ph` its phase in turns. The four waves are passed one by one, not as an array, so no
+// function-local copy of the uniform's strided array type is made.
+fn display_wave_term(xz: vec2<f32>, spacing: f32, w: vec4<f32>, ph: f32) -> vec3<f32> {
+    if (w.w <= 0.0 || w.z <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    var fade = 1.0;
+    if (spacing > 0.0) {
+        fade = clamp((1.0 / (w.z * spacing) - 2.0) * 0.5, 0.0, 1.0);
+    }
+    let a = w.w * fade;
+    let u = fract(dot(w.xy, xz) * w.z + ph + 0.5) - 0.5;
+    let ang = 6.283185307179586 * u;
+    let k = 6.283185307179586 * w.z;
+    return vec3<f32>(a * sin(ang), a * k * cos(ang) * w.x, a * k * cos(ang) * w.y);
+}
+// @display-waves-end
 
 // Mesh-layer mouth bands (ADR-8569): a draw whose `vertex_index` starts at `BAND_VERTEX_BASE`
 // (`gpu::BAND_VERTEX_BASE`) draws band triangles, not the node grid. The hole words carry them:
@@ -3717,7 +4163,7 @@ fn vertex_core(world_xz: vec2<f32>, m: f32) -> VtxCore {
         sl = acos(clamp(n.y, -1.0, 1.0));
         w = smoothstep01((sl - material.cliff.w) / 0.3) * clamp(material.cliff.x, 0.0, 2.0);
         if (w > 0.0) {
-            icy = layer_icy(sl, h);
+            icy = layer_icy(sl, h, n.x, n.z, world_xz);
         }
     }
     return VtxCore(h, n, sl, icy, w, spacing);
@@ -3782,10 +4228,50 @@ fn vs_depth(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     return PosOut(frame.view_proj * vec4<f32>(world, 1.0));
 }
 
+// How far below the world displacement field a cascade caster vertex with cell `spacing` moves,
+// so no caster triangle sits above the field. A cascade draws its own
+// node list morphed toward its own eye, so its triangles are larger than, and not nested in, the
+// camera's. Where the field curves upward (a bell's feet, a trough's floor) a longer chord lies
+// higher above the field, and the receiver shadows itself in texel streaks. A triangle with legs
+// `spacing` lies at most k * spacing^2 / 4 above a surface whose upward curvature is at most k.
+// Across the ring a bell's curvature is -4 amp (1 - 3 u^2) / half_width^2, monotonic in u^2, so
+// its largest value over the triangles around the vertex (within one diagonal) is at one end of
+// that u range. Along the ring the curvature is dh/dr / r, at most 1.54 |amp| / half_width over
+// the radius. Depends only on `xz` and `spacing`, which shared vertices agree on.
+fn world_caster_drop(xz: vec2<f32>, spacing: f32) -> f32 {
+    let reach = 1.4142135 * spacing;
+    var k = 0.0;
+    let n = min(frame.world_head.x, 32u);
+    for (var i = 0u; i < n; i = i + 1u) {
+        let r0 = frame.world_waves[2u * i];
+        let r1 = frame.world_waves[2u * i + 1u];
+        let amp = r0.w;
+        let hw = r1.x;
+        if (amp == 0.0 || hw <= 0.0) {
+            continue;
+        }
+        let dist = distance(xz, r0.xy);
+        let au = abs(dist - r0.z) / hw;
+        let lo = max(au - reach / hw, 0.0);
+        if (lo >= 1.0) {
+            continue;
+        }
+        let hi = min(au + reach / hw, 1.0);
+        let across = max(-amp * (1.0 - 3.0 * lo * lo), -amp * (1.0 - 3.0 * hi * hi));
+        let along = 1.54 * abs(amp) / max(dist - reach, reach);
+        k = k + max(across, 0.0) * 4.0 / (hw * hw) + along / hw;
+    }
+    return k * spacing * spacing * 0.25;
+}
+
 @vertex
 fn vs_shadow(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PosOut {
     let eye = select(frame.camera_pos_time.xz, cascade_vp.morph_eye.xz, cascade_vp.morph_eye.w > 0.5);
-    let world = displaced(vi, load_node(ii), eye).world;
+    let d = displaced(vi, load_node(ii), eye);
+    var world = d.world;
+    if (frame.world_head.x > 0u) {
+        world.y = world.y - world_caster_drop(d.base.xz, texel_m() * exp2(d.m));
+    }
     return PosOut(cascade_vp.light_view_proj * vec4<f32>(world, 1.0));
 }
 
@@ -3801,11 +4287,21 @@ fn clip_uv(clip: vec4<f32>) -> vec2<f32> {
 
 @vertex
 fn vs_velocity(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VelOut {
-    let world = displaced_world(vi, load_node(ii));
+    let d = displaced(vi, load_node(ii), frame.camera_pos_time.xz);
+    let world = d.world;
     let clip = frame.view_proj * vec4<f32>(world, 1.0);
     let current_uv = clip_uv(frame.unjittered_view_proj * vec4<f32>(world, 1.0));
-    let prev_uv = clip_uv(frame.prev_view_proj * vec4<f32>(world, 1.0));
+    let prev_uv = clip_uv(frame.prev_view_proj * vec4<f32>(display_prev_world(d), 1.0));
     return VelOut(clip, prev_uv - current_uv);
+}
+
+// Where a vertex's displayed surface was last frame: the display displacement moves with its own
+// clock and the world displacement field with the game tick, so the reprojection swaps this
+// frame's surface offset for the previous frame's (zero when both are off or did not move).
+fn display_prev_world(d: Vtx) -> vec3<f32> {
+    let now = surface_offset(d.base.xz, d.m, false);
+    let before = surface_offset(d.base.xz, d.m, true);
+    return vec3<f32>(d.world.x, d.world.y - now + before, d.world.z);
 }
 
 @fragment
@@ -3854,7 +4350,7 @@ fn vs_velocity_holes(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii
     let d = displaced(vi, load_node(ii), frame.camera_pos_time.xz);
     let clip = frame.view_proj * vec4<f32>(d.world, 1.0);
     let current_uv = clip_uv(frame.unjittered_view_proj * vec4<f32>(d.world, 1.0));
-    let prev_uv = clip_uv(frame.prev_view_proj * vec4<f32>(d.world, 1.0));
+    let prev_uv = clip_uv(frame.prev_view_proj * vec4<f32>(display_prev_world(d), 1.0));
     return VelHoleOut(clip, prev_uv - current_uv, d.base.xz, d.ref_xz);
 }
 
@@ -4053,9 +4549,8 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
     let splat_b = packs.b;
     for (var i = 0; i < layer_count; i++) {
         let slot = layers.slots[i];
-        let ws = slope_band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y);
-        let wl = altitude_band(altitude, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
-        let wi = max(ws * wl, 0.0) * select(pick_weight(splat_a, splat_b, i), 1.0, layers.count.w < 0.0);
+        let wi = max(layer_weight(slot, slope, altitude, n_geo.x, n_geo.z, in_world.xz), 0.0)
+            * select(pick_weight(splat_a, splat_b, i), 1.0, layers.count.w < 0.0);
         max_hb = max(max_hb, clamp(slot.params2.y, 0.0, 1.0));
         if (i < 4) {
             wa = with_lane(wa, i, wi);
@@ -4733,7 +5228,10 @@ fn surface_rest(lay: SurfLayers, in_world: vec3<f32>, footprint: f32, dist: f32,
     // Whole-map macro variation from the tiled mip-chained bake (with the coarse
     // fallback for tiles outside the streaming residency mask).
     if (material.params0.y > 0.0 && !cost_off(89.0)) {
-        let uv_m = (in_world.xz + vec2<f32>(terrain.half_width)) / material.params0.y;
+        var uv_m = (in_world.xz + vec2<f32>(terrain.half_width)) / material.params0.y;
+        if (terrain.depth.x != terrain.half_width) {
+            uv_m = (in_world.xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / material.params0.y;
+        }
         let tvec = uv_m * material.tiles.x;
         let tile = clamp(vec2<i32>(floor(tvec)), vec2<i32>(0), vec2<i32>(i32(material.tiles.x) - 1));
         let in_tile = fract(tvec);
@@ -4846,7 +5344,9 @@ struct VtParams {
     // `surface_rest`)
     atlas: vec4<f32>,
     // x = 1: stochastic LOD (one of the two LODs per pixel, picked with the trilinear weight;
-    // the temporal filter averages them), yzw unused
+    // the temporal filter averages them). y > 0.5: map B was stored with RGB biased into
+    // 0..1 for BC3 (ADR-16665); the fetch undoes it. z = how far the node map starts before the
+    // page grid's corner on each axis (m; 0 unless the quadtree is padded, ADR-8291). w unused.
     extra: vec4<f32>,
     // Page-table offset of each LOD (16 LODs, 4 per vec4).
     lod_offset: array<vec4<u32>, 4>,
@@ -4906,16 +5406,25 @@ struct VtPage {
     uv: vec2<f32>,
 };
 
+// Negated minimum corner of the quadtree square (`[half_quad - ox, half_quad - oz]`).
+// Square equal-origin maps keep `[half_width, half_width]` bit for bit (ADR-8369, ADR-16594).
+fn vt_quad_half() -> vec2<f32> {
+    if (terrain.depth.y == terrain.world_width && terrain.depth.x == terrain.half_width) {
+        return vec2<f32>(terrain.half_width);
+    }
+    if (terrain.depth.y > terrain.world_width) {
+        let pad = 0.5 * (terrain.depth.y - terrain.world_width);
+        return vec2<f32>(terrain.half_width + pad, terrain.depth.x);
+    }
+    let pad = 0.5 * (terrain.world_width - terrain.depth.y);
+    return vec2<f32>(terrain.half_width, terrain.depth.x + pad);
+}
+
 fn vt_page(lod: u32, xz: vec2<f32>) -> VtPage {
     let texel_m = vt.dims.x * f32(1u << lod);
     let page_m = texel_m * vt.dims.y;
     let side = max(u32(vt.info.y) >> lod, 1u);
-    var rel = xz + vec2<f32>(terrain.half_width);
-    // A map deeper than it is wide covers a quadtree of side `depth.y` (ADR-8369). Square
-    // maps and wider maps keep the X lane, which is that quadtree's corner.
-    if (terrain.depth.y > terrain.world_width) {
-        rel = xz + vec2<f32>(terrain.depth.x);
-    }
+    let rel = xz + vt_quad_half();
     let pc = clamp(floor(rel / page_m), vec2<f32>(0.0), vec2<f32>(f32(side - 1u)));
     let entry = vt_pages[vt_lod_offset(lod) + u32(pc.y) * side + u32(pc.x)];
     let local = clamp(rel / texel_m - pc * vt.dims.y, vec2<f32>(0.0), vec2<f32>(vt.dims.y));
@@ -4935,9 +5444,13 @@ struct VtTexel {
 };
 
 fn vt_fetch(uv: vec2<f32>) -> VtTexel {
+    var b = textureSampleLevel(vt_atlas_b, vt_samp, uv, 0.0);
+    if (vt.extra.y > 0.5) {
+        b = vec4<f32>(b.xyz * 2.0 - 1.0, b.w);
+    }
     return VtTexel(
         textureSampleLevel(vt_atlas_a, vt_samp, uv, 0.0),
-        textureSampleLevel(vt_atlas_b, vt_samp, uv, 0.0),
+        b,
         textureSampleLevel(vt_atlas_c, vt_samp, uv, 0.0),
         textureSampleLevel(vt_atlas_d, vt_samp, uv, 0.0),
     );
@@ -4987,10 +5500,7 @@ fn vt_lookup(in: VOut) -> VtHit {
     let frame_i = u32(vt.view.w);
     let side0 = u32(vt.info.y);
     if ((pix.x % 4u) + 4u * (pix.y % 4u) == frame_i % 16u) {
-        var page_xz = p.xz + vec2<f32>(terrain.half_width);
-        if (terrain.depth.y > terrain.world_width) {
-            page_xz = p.xz + vec2<f32>(terrain.depth.x);
-        }
+        let page_xz = p.xz + vt_quad_half();
         let pc = clamp(
             vec2<i32>(floor(page_xz / (vt.dims.x * vt.dims.y))),
             vec2<i32>(0),
@@ -5159,10 +5669,7 @@ fn vt_vertex_n(xz: vec2<f32>, m: f32) -> vec3<f32> {
 fn vt_geo(xz: vec2<f32>) -> VtGeo {
     let none = VtGeo(0.0, 0.0, 0.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, false);
     let cells = u32(vt_bake.atlas.y);
-    var cell_xz = xz + vec2<f32>(terrain.half_width);
-    if (terrain.depth.y > terrain.world_width) {
-        cell_xz = xz + vec2<f32>(terrain.depth.x);
-    }
+    let cell_xz = xz + vt_quad_half() + vec2<f32>(vt_bake.extra.z);
     let cell = vec2<i32>(floor(cell_xz / vt_bake.atlas.z));
     if (any(cell < vec2<i32>(0)) || any(cell >= vec2<i32>(i32(cells)))) {
         return none;
@@ -5306,7 +5813,8 @@ fn vt_bake_at(gid: vec3<u32>) -> VtBakeAt {
     let lod = job.x;
     let texel_m = vt_bake.dims.x * f32(1u << lod);
     let page_m = texel_m * vt_bake.dims.y;
-    var origin = vec2<f32>(f32(job.y), f32(job.z)) * page_m - vec2<f32>(terrain.half_width);
+    let quad_half = vt_quad_half();
+    let origin = vec2<f32>(f32(job.y), f32(job.z)) * page_m - quad_half;
     // Texels past the map's edge (a page's border, the last pages' overhang) bake the edge's
     // surface: baked as "no surface" (normal −1000, relief shadow 0), the bilinear filter
     // blended them into the last real texels, a thin dark line along the terrain's silhouette
@@ -5315,13 +5823,12 @@ fn vt_bake_at(gid: vec3<u32>) -> VtBakeAt {
     // very large maps.)
     // The quadtree spans `-half_width .. world_width - half_width` (its grid origin folded into
     // `half_width`, ADR-8179); for a map on the world origin both ends are `±half_width` exactly.
-    // A map deeper than it is wide uses the depth lane for that square (ADR-8369).
+    // A rectangular or off-center map clamps to its own X/Z bounds (ADR-8369, ADR-16594).
     var edge_lo = vec2<f32>(-terrain.half_width + 0.25 * texel_m);
     var edge_hi = vec2<f32>((terrain.world_width - terrain.half_width) - 0.25 * texel_m);
-    if (terrain.depth.y > terrain.world_width) {
-        origin = vec2<f32>(f32(job.y), f32(job.z)) * page_m - vec2<f32>(terrain.depth.x);
-        edge_lo = vec2<f32>(-terrain.depth.x + 0.25 * texel_m);
-        edge_hi = vec2<f32>((terrain.depth.y - terrain.depth.x) - 0.25 * texel_m);
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width) {
+        edge_lo = vec2<f32>(-terrain.half_width, -terrain.depth.x) + vec2<f32>(0.25 * texel_m);
+        edge_hi = vec2<f32>(terrain.world_width - terrain.half_width, terrain.depth.y - terrain.depth.x) - vec2<f32>(0.25 * texel_m);
     }
     let xz = clamp(origin + (vec2<f32>(gid.xy) - vec2<f32>(vt_bake.dims.z) + vec2<f32>(0.5)) * texel_m, edge_lo, edge_hi);
     let slots = u32(vt_bake.atlas.x);
@@ -5433,7 +5940,7 @@ fn cs_vt_bake_e(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn horizon_slopes_only(world: vec3<f32>, footprint: f32) -> vec4<f32> {
     let top = height_levels() - 1u;
     let s0 = sample_coord(world.xz);
-    let to_s = terrain.sample_max.x / terrain.world_width;
+    let to_s = terrain.sample_max / vec2<f32>(terrain.world_width, terrain.depth.y);
     var sv = vec4<f32>(-1e9);
     for (var a = 0; a < 4; a++) {
         let ang = f32(a) * 1.5707964 + 0.7853982;
@@ -5477,6 +5984,44 @@ fn cs_vt_bake_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     textureStore(vt_out_e, at.texel, slopes);
+}
+
+// Page bake that writes A–D into a scratch strip (page-local, one slot per job in z) so a
+// later compute can encode them to BC3. Map B's shading normal is biased into 0..1 when
+// the invocation stores every map (`write == 4`). Debug view 96 (`write == 1`) stays
+// unbiased: its distance channel is not a BC3 consumer. Map E, when `with_e`, stays on
+// the RGBA16F atlas at the absolute slot texel.
+fn vt_bcn_store(gid: vec3<u32>, with_e: bool) {
+    let o = vt_bake_texel(gid);
+    if (o.write == 0u) {
+        return;
+    }
+    let slot_size = u32(vt_bake.dims.w);
+    let local = vec2<u32>(gid.x, gid.y + gid.z * slot_size);
+    var b = o.b;
+    if (o.write == 4u) {
+        b = vec4<f32>(o.b.xyz * 0.5 + 0.5, o.b.w);
+    }
+    textureStore(vt_out_b, local, b);
+    if (o.write == 1u) {
+        return;
+    }
+    textureStore(vt_out_a, local, o.a);
+    textureStore(vt_out_c, local, o.c);
+    textureStore(vt_out_d, local, o.d);
+    if (with_e) {
+        textureStore(vt_out_e, o.texel, o.e);
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_vt_bake_bcn(@builtin(global_invocation_id) gid: vec3<u32>) {
+    vt_bcn_store(gid, false);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_vt_bake_bcn_e(@builtin(global_invocation_id) gid: vec3<u32>) {
+    vt_bcn_store(gid, true);
 }
 
 // Low-sky radiance toward horizon sector `a` (the diagonal sectors of
@@ -5565,7 +6110,7 @@ fn fill_horizon_march(p: vec3<f32>, to_fill: vec3<f32>, footprint: f32) -> f32 {
     let dir = to_fill.xz / horiz;
     let fill_t = to_fill.y / horiz;
     let top = height_levels() - 1u;
-    let to_s = terrain.sample_max.x / terrain.world_width;
+    let to_s = terrain.sample_max / vec2<f32>(terrain.world_width, terrain.depth.y);
     let s0 = sample_coord(p.xz);
     var max_t = -1e9;
     // The horizon slope past which the result is 0 whatever the remaining taps find (it
@@ -5586,6 +6131,110 @@ fn fill_horizon_march(p: vec3<f32>, to_fill: vec3<f32>, footprint: f32) -> f32 {
         d *= 2.0;
     }
     return clamp((atan(fill_t) - atan(max_t)) * 4.0 + 0.5, 0.0, 1.0);
+}
+
+// Beach wetness look (ADR-16544). Math only. The texture sample stays in `shade`, inside the
+// marked block, so a frame with that block removed does not name the texture.
+const BEACH_WIND_WAVELENGTH: f32 = 0.08;
+const BEACH_WAVE_WAVELENGTH: f32 = 0.28;
+const BEACH_WIND_HEIGHT: f32 = 0.0023;
+const BEACH_WAVE_HEIGHT: f32 = 0.019;
+const BEACH_WIND_LEAN: f32 = 0.74;
+const BEACH_WAVE_LEAN: f32 = 0.55;
+const BEACH_CORAL_DRY: vec3<f32> = vec3<f32>(0.58, 0.52, 0.42);
+const BEACH_ROCK_DRY: vec3<f32> = vec3<f32>(0.22, 0.20, 0.18);
+const BEACH_ROCK_BLACK: vec3<f32> = vec3<f32>(0.02, 0.018, 0.016);
+const BEACH_ROCK_GREEN: vec3<f32> = vec3<f32>(0.04, 0.07, 0.03);
+const BEACH_ROCK_BAND_M: f32 = 0.25;
+
+var<private> beach_replaced: bool = false;
+
+// The live wave film's rim, metres from the point its window follows (`wave_wet_live::rim_fade`).
+const WET_FILM_REACH_M: f32 = 29.5;
+const WET_FILM_FADE_M: f32 = 4.0;
+// Rain wetness the surface weather already shaded with.
+var<private> rain_wet: f32 = 0.0;
+
+fn beach_moist_channel(dry: f32, path: f32) -> f32 {
+    let g = (1.0 - dry) / (1.0 + dry);
+    let base = max(1.0 - g * g, 1e-6);
+    let w = pow(base, path);
+    let h = sqrt(1.0 - w);
+    return (1.0 - h) / (1.0 + h);
+}
+
+fn beach_moist(dry: vec3<f32>, path: f32) -> vec3<f32> {
+    return vec3<f32>(
+        beach_moist_channel(dry.x, path),
+        beach_moist_channel(dry.y, path),
+        beach_moist_channel(dry.z, path),
+    );
+}
+
+fn beach_path(wetness: f32) -> f32 {
+    let w = clamp(wetness, 0.0, 1.0);
+    if (w <= 0.5) {
+        return 1.0 + 0.8 * (w / 0.5);
+    }
+    return 1.8 + 1.7 * ((w - 0.5) / 0.5);
+}
+
+fn beach_ripple_profile(phase: f32, sharp: f32, flavour: f32) -> vec2<f32> {
+    let lean = mix(BEACH_WIND_LEAN, BEACH_WAVE_LEAN, clamp(flavour, 0.0, 1.0));
+    let a = -lean * sharp;
+    let q = phase + a * cos(phase);
+    let height = 0.5 * cos(q);
+    let slope = -0.5 * sin(q) * (1.0 - a * sin(phase));
+    return vec2<f32>(height, slope);
+}
+
+fn beach_ripple_flavour(y: f32, sea_level: f32) -> f32 {
+    let depth = sea_level + 0.06 - y;
+    if (depth <= 0.0) {
+        return 0.0;
+    }
+    return 0.51 + 0.49 * smoothstep(0.0, 0.7, depth);
+}
+
+fn beach_wave_slope(x: f32, z: f32, dir: vec2<f32>, wavelength: f32, height: f32, flavour: f32) -> vec2<f32> {
+    let k = 6.2831855 / wavelength;
+    let phase = k * dot(vec2<f32>(x, z), dir);
+    let dh = beach_ripple_profile(phase, 1.0, flavour).y;
+    let scale = height * dh * k;
+    return dir * scale;
+}
+
+fn beach_ripple_normal(x: f32, z: f32, y: f32, sea_level: f32) -> vec3<f32> {
+    let flavour = beach_ripple_flavour(y, sea_level);
+    let wind = beach_wave_slope(x, z, vec2<f32>(1.0, 0.0), BEACH_WIND_WAVELENGTH, BEACH_WIND_HEIGHT, 0.0);
+    let wave = beach_wave_slope(x, z, vec2<f32>(0.0, 1.0), BEACH_WAVE_WAVELENGTH, BEACH_WAVE_HEIGHT, 1.0);
+    let slope = mix(wind, wave, flavour);
+    return normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+}
+
+fn beach_rock(dry: vec3<f32>, wetness: f32, y: f32, water_y: f32) -> vec3<f32> {
+    let w = clamp(wetness, 0.0, 1.0);
+    let soaked = mix(dry, BEACH_ROCK_BLACK, w);
+    let band = (1.0 - smoothstep(0.0, BEACH_ROCK_BAND_M, abs(y - water_y))) * w;
+    return mix(soaked, BEACH_ROCK_GREEN, band);
+}
+
+fn beach_albedo(beach_on: bool, steep: bool, wetness: f32, y: f32, water_y: f32, base: vec3<f32>) -> vec3<f32> {
+    if (!beach_on) {
+        return base;
+    }
+    if (steep) {
+        return beach_rock(BEACH_ROCK_DRY, wetness, y, water_y);
+    }
+    return beach_moist(BEACH_CORAL_DRY, beach_path(wetness));
+}
+
+fn beach_shade_normal(beach_on: bool, steep: bool, n: vec3<f32>, x: f32, y: f32, z: f32, water_y: f32) -> vec3<f32> {
+    if (!beach_on || steep) {
+        return n;
+    }
+    let ripple = beach_ripple_normal(x, z, y, water_y);
+    return normalize(n + vec3<f32>(ripple.x, 0.0, ripple.z) * 0.35);
 }
 
 // `occluders`: the large-mesh proxies apply (the shared pass; a constant per entry, so the private
@@ -5798,6 +6447,64 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
         }
     }
 
+    // Display displacement (ADR-16086): the drawn surface is the heightfield plus the analytic
+    // wave offset, so the normals tilt by its exact gradient. For n ∝ (-hx, 1, -hz),
+    // n - (dx, 0, dz) * n.y ∝ (-hx - dx, 1, -hz - dz), the normal of h + d.
+    let display_amp = frame.display_waves[0].w + frame.display_waves[1].w + frame.display_waves[2].w
+        + frame.display_waves[3].w;
+    if (display_amp > 0.0) {
+        let g = display_wave_terms(
+            in_world.xz,
+            texel_m() * exp2(in.geo_mip),
+            frame.display_waves[0],
+            frame.display_waves[1],
+            frame.display_waves[2],
+            frame.display_waves[3],
+            frame.display_phase,
+        );
+        let tilt = vec3<f32>(g.y, 0.0, g.z);
+        n_geo = normalize(n_geo - tilt * n_geo.y);
+        n_shade = normalize(n_shade - tilt * n_shade.y);
+        slope = acos(clamp(n_geo.y, -1.0, 1.0));
+    }
+    // The world displacement field (ADR-16462) tilts them the same way by its own gradient.
+    if (frame.world_head.x > 0u) {
+        let wg = world_field(in_world.xz, false);
+        let wtilt = vec3<f32>(wg.y, 0.0, wg.z);
+        n_geo = normalize(n_geo - wtilt * n_geo.y);
+        n_shade = normalize(n_shade - wtilt * n_shade.y);
+        slope = acos(clamp(n_geo.y, -1.0, 1.0));
+    }
+
+    // @ground-look-begin
+    // Sample-aligned cover masks: sand first, snow above it, wetness before lighting.
+    // The live wave film shares the texture as a second layer, which can make it larger than the masks.
+    let film_on = material.film_window.w > 0.0;
+    let cover_texels = vec2<f32>(textureDimensions(cover_maps, 0));
+    let cover_dims = select(cover_texels, material.film_look.zw, film_on);
+    if (material.winter2.w > 0.0) {
+        let grid_uv = (in_world.xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / vec2<f32>(terrain.world_width, terrain.depth.y);
+        let uv = (clamp(grid_uv, vec2<f32>(0.0), vec2<f32>(1.0)) * (cover_dims - vec2<f32>(1.0)) + vec2<f32>(0.5)) / cover_texels;
+        let cover = textureSampleLevel(cover_maps, material_samp, uv, 0, 0.0).rgb;
+        albedo = mix(albedo, vec3<f32>(0.55, 0.42, 0.25), cover.g);
+        roughness = mix(roughness, 0.9, cover.g);
+        albedo = mix(albedo, vec3<f32>(0.72, 0.76, 0.8), cover.r);
+        roughness = mix(roughness, 0.85, cover.r);
+        ground_wet = max(ground_wet, cover.b);
+    }
+    // @ground-look-end
+
+    // @grass-far-begin
+    // The grass field where its blades thin out and stop (ADR-16655). Blades hide the ground's own
+    // relief, occlusion and gloss as far as they cover it.
+    if (!underside_pass) {
+        let far = grass_far_field(in_world, in.world, n_geo, aniso_dx.xz, aniso_dy.xz);
+        albedo = mix(albedo, far.albedo, far.cover);
+        roughness = mix(roughness, far.roughness, far.cover);
+        n_shade = normalize(mix(n_shade, n_geo, far.cover));
+        indirect_ao = mix(indirect_ao, 1.0, far.cover);
+    }
+    // @grass-far-end
     // Road decal: same fragment, same depth. A mesh drawn in a second pass would
     // z-fight; replacing the albedo here cannot.
     if (material.road1.x > 0.0) {
@@ -5829,7 +6536,7 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
     // The surface weather (spec 99 § 6.4), after the surface stage and before lighting. The
     // ground look's static snow and wet mud are already in `colour`: this goes over them.
     if (material.weather.x + material.weather.y + material.weather.z > 0.0) {
-        let response = terrain_weather_response(in_world, slope, roughness, weather_footprint_px, material.params0.x >= 0.5);
+        let response = terrain_weather_response(in_world, slope, roughness, weather_footprint_px, material.params0.x >= 0.5, n_geo.x, n_geo.z);
         var hollow = 0.0;
         if (material.weather.y > 0.0 && n_geo.y > 0.97 && response.w > 0.5) {
             hollow = terrain_weather_hollow(in_world.xz);
@@ -5837,6 +6544,7 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
         let weathered = weather_apply(
             WeatherSurface(colour, roughness, 0.0, n_shade),
             n_geo,
+            n_geo.y,
             in_world,
             material.weather,
             material.weather2.x,
@@ -5847,14 +6555,40 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
         colour = weathered.albedo;
         roughness = weathered.roughness;
         n_shade = weathered.normal;
+        rain_wet = clamp(material.weather.x * weather_exposure * response.y, 0.0, 1.0);
     }
     // @surface-weather-end
-    // Wetness: darker, glossier.
+    // Wetness: darker, glossier. Beach mode reads the merged film in cover.b.
     // @ground-look-begin
-    let wetness = clamp(max(frame.sun_dir_wetness.w, ground_wet), 0.0, 1.0);
+    let film_cells = (in_world.xz - material.film_window.xy) * material.film_window.z;
+    let film_uv = clamp(film_cells, vec2<f32>(0.5), vec2<f32>(max(material.film_window.w - 0.5, 0.5))) / cover_texels;
+    let film_away = abs(in_world.xz - material.film_look.xy);
+    let film_fade = clamp((WET_FILM_REACH_M - max(film_away.x, film_away.y)) / WET_FILM_FADE_M, 0.0, 1.0);
+    let film_texel = textureSampleLevel(cover_maps, material_samp, film_uv, i32(film_on), 0.0).b;
+    let film = select(0.0, film_texel * film_fade, film_on);
+    // Film and rain do not add up: the larger one counts. Rain is already in `colour`, so only
+    // what the film holds beyond it darkens the ground here.
+    let film_excess = max(film - rain_wet, 0.0);
+    var wetness = clamp(max(max(frame.sun_dir_wetness.w, ground_wet), film_excess), 0.0, 1.0);
+    let beach_on = material.tiles.z != 0.0 && material.winter2.w > 0.0;
+    let beach_grid = (in_world.xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / vec2<f32>(terrain.world_width, terrain.depth.y);
+    let beach_uv = (clamp(beach_grid, vec2<f32>(0.0), vec2<f32>(1.0)) * (cover_dims - vec2<f32>(1.0)) + vec2<f32>(0.5)) / cover_texels;
+    let beach_memory = textureSampleLevel(cover_maps, material_samp, beach_uv, 0, 0.0).b;
+    // A film in the cover mask already merged the weather; the live film meets the rain here,
+    // because this look replaces the color the rain darkened.
+    let beach_film = select(0.0, max(film, rain_wet), film_on);
+    let beach_wet = clamp(max(beach_memory, beach_film), 0.0, 1.0);
+    wetness = select(wetness, beach_wet, beach_on);
+    beach_replaced = beach_on;
+    let beach_water_y = material.tiles.z - 1000.0;
+    let beach_steep = n_geo.y < 0.7;
+    colour = beach_albedo(beach_on, beach_steep, wetness, in_world.y, beach_water_y, colour);
+    n_shade = beach_shade_normal(beach_on, beach_steep, n_shade, in_world.x, in_world.y, in_world.z, beach_water_y);
     // @ground-look-end
     // @ground-look-off let wetness = clamp(frame.sun_dir_wetness.w, 0.0, 1.0);
-    colour *= 1.0 - 0.35 * wetness;
+    if (!beach_replaced) {
+        colour *= 1.0 - 0.35 * wetness;
+    }
 
     // Lighting, `regia_render::forward` convention: π-normalised Lambert diffuse of the
     // EV100-exposed sun radiance plus the sky ambient. The missing 1/π in earlier rounds
@@ -5964,6 +6698,29 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
         bounce_weight = 0.0;
         indirect_ao = min(indirect_ao / max(orm_mean, 0.05), 1.0);
     }
+    // @canopy-medium-begin
+    if (!underside_pass && engine_canopy.ctrl.w > 0.5) {
+        // Apply canopy sky occlusion and green bounce past the GI probes (1 - probe_gi.a) AND
+        // in lockstep with direct-sun canopy transmittance past the last CSM cascade (`canopy_far_w`),
+        // since DDGI probes do not trace far canopy proxies: avoids unoccluded blue sky in the
+        // 300..508 m overlap band while keeping inside-cascade + inside-probe shading untouched.
+        let cm_w = max(1.0 - probe_gi.a, canopy_far_w);
+        if (cm_w > 0.0) {
+            if (!canopy_cached_valid) {
+                canopy_cached = canopy_medium_sample(
+                    engine_canopy_tv,
+                    engine_canopy_col,
+                    engine_canopy_samp,
+                    engine_canopy,
+                    in.world - engine_csm.origin.xyz,
+                );
+                canopy_cached_valid = true;
+            }
+            let cm_amb = canopy_medium_indirect(ambient, sun_radiance, max(sun_dir.y, 0.0), canopy_cached);
+            ambient = mix(ambient, cm_amb, cm_w);
+        }
+    }
+    // @canopy-medium-end
     if (underside_pass) {
         bounce_weight = 0.0;
     }
@@ -6004,6 +6761,10 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
         ambient_vis = min(multi_bounce_ao(indirect_ao, colour), vec3<f32>(ssao * indirect_ao));
         vis = ambient_vis;
     }
+    // @grass-ground-begin
+    // The darker of the two, not the product: the screen-space AO already sees the blades.
+    ambient_vis = min(ambient_vis, vec3<f32>(grass_ground_sky(in_world)));
+    // @grass-ground-end
     var lit = colour
         * (sun_radiance * ndl * sun_vis * INV_PI * (1.0 - contact.strength.y * occ)
             + ambient * ambient_vis * (1.0 - contact.strength.x * occ)
@@ -6138,8 +6899,12 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
     // @debug-views-begin
     // Debug views 1–17 (`TerrainFrame::debug_view`); 98 is the surface-cost probe (no view).
     // Debug views print raw values; on the shared HDR target they are scaled so 1 prints
-    // like a white Lambert surface in full sun (the frame's exposure applies after).
-    let dbg_k = select(1.0, max(luma3(sun_radiance) * INV_PI, 1e-6), frame.output_mode.x > 0.5);
+    // like a white Lambert surface in full sun (the frame's exposure applies after). That
+    // target holds radiance × its pre-exposure (`fill_color.w`, 0 from an older host = 1)
+    // and post divides it back out, so the views carry it as the lit return does; without
+    // it a sunlit frame's views print about 1 / pre-exposure too bright, i.e. flat white.
+    let dbg_pre = select(1.0, frame.fill_color.w, frame.output_mode.x > 0.5 && frame.fill_color.w > 0.0);
+    let dbg_k = select(1.0, max(luma3(sun_radiance) * INV_PI, 1e-6), frame.output_mode.x > 0.5) * dbg_pre;
     if (dbg > 16.5 && dbg < 17.5) {
         // Drawn geometry: R the cliff relief's vertical offset of the drawn surface from the
         // heightfield (0.5 + metres / 16), G the drawn surface's distance from the eye
@@ -6172,17 +6937,20 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
         return vec4<f32>(vec3<f32>(near_dbg.x, near_dbg.y, frost) * dbg_k, 1.0);
     }
     if (dbg > 8.5) {
-        // Indirect light split, stored raw (not times dbg_k). R sky and ground ambient,
-        // G planet-shine fill, B the terrain bounce before probes replace it. The lit
-        // frame multiplies that bounce by `1 - probe coverage`.
+        // Indirect light split, stored as radiance (not times dbg_k; times the target's
+        // pre-exposure, as the lit return). R sky and ground ambient, G planet-shine fill,
+        // B the terrain bounce before probes replace it. The lit frame multiplies that
+        // bounce by `1 - probe coverage`.
         var fill_l = 0.0;
         if (frame.fill_dir.w > 0.5) {
             fill_l = luma3(frame.fill_color.rgb) * max(dot(n, normalize(frame.fill_dir.xyz)), 0.0) * INV_PI * luma3(vis) * fill_horizon;
         }
         return vec4<f32>(
-            luma3(ambient * ambient_vis),
-            fill_l,
-            luma3(min(colour, vec3<f32>(0.95)) * sun_radiance) * terrain_bounce * INV_PI * luma3(vis),
+            vec3<f32>(
+                luma3(ambient * ambient_vis),
+                fill_l,
+                luma3(min(colour, vec3<f32>(0.95)) * sun_radiance) * terrain_bounce * INV_PI * luma3(vis),
+            ) * dbg_pre,
             1.0,
         );
     }
@@ -6243,7 +7011,12 @@ fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached
     if (frame.output_mode.x > 0.5) {
         var rgb = max(lit, vec3<f32>(0.0));
         let params = frame.fog_params;
-        if (params.w > 0.5 && params.x > 0.0) {
+        if (params.w > 3.5) {
+            let distance = length(in_world - frame.camera_pos_time.xyz);
+            let t = exp(-max(params.xyz, vec3<f32>(0.0)) * max(distance, 0.0));
+            let inscatter = frame.fog_color.rgb * max(frame.output_mode.z, 1.0);
+            rgb = mix(inscatter, rgb, t);
+        } else if (params.w > 0.5 && params.x > 0.0) {
             if (frame.fog_color.a > 0.5) {
                 let tint = frame.fog_color.rgb / max(luma3(frame.fog_color.rgb), 1e-3);
                 if (haze_sun_lit < 1.0) {
@@ -6381,7 +7154,9 @@ fn shared_debug_on() -> bool {
 }
 
 fn shared_debug(in: VOut) -> vec4<f32> {
-    let k = luma3(frame.sun_color_exposure.rgb * frame.sun_color_exposure.a) * INV_PI;
+    // The views' scale (`dbg_k` in `shade`), with the HDR target's pre-exposure.
+    let pre = select(1.0, frame.fill_color.w, frame.output_mode.x > 0.5 && frame.fill_color.w > 0.0);
+    let k = luma3(frame.sun_color_exposure.rgb * frame.sun_color_exposure.a) * INV_PI * pre;
     if (frame.ambient_debug.a > 12.5) {
         // Debug view 13: the heightfield's sun visibility out to ~2 km (coarse march).
         let v = far_heightfield_sun(in.base, normalize(frame.sun_dir_wetness.xyz));
@@ -6433,12 +7208,23 @@ fn shared_sun_shadow(in: VOut, rn: vec3<f32>, cloud_sun: f32) -> f32 {
         return 1.0;
     }
     var sun_shadow = sample_engine_csm(in.world, rn);
+    // @grass-ground-begin
+    // The contact shadow finds single blades near the pixel, the canopy stands for the field: the
+    // darker of the two, so a blade is not counted twice.
+    var contact_sun = grass_ground_sun(in.world);
+    // @grass-ground-end
     if (engine_csm.screen.w > 0.5) {
         let cs_dims = vec2<f32>(textureDimensions(engine_contact));
         let target_px = max(engine_csm.screen.xy, vec2<f32>(1.0));
         let texel = clamp(vec2<i32>(in.position.xy * cs_dims / target_px), vec2<i32>(0), vec2<i32>(cs_dims) - vec2<i32>(1));
-        sun_shadow *= textureLoad(engine_contact, texel, 0).r;
+        // @grass-ground-begin
+        contact_sun = min(contact_sun, textureLoad(engine_contact, texel, 0).r);
+        // @grass-ground-end
+        // @grass-ground-off sun_shadow *= textureLoad(engine_contact, texel, 0).r;
     }
+    // @grass-ground-begin
+    sun_shadow *= contact_sun;
+    // @grass-ground-end
     // @cloud-map-begin
     if (engine_csm.cloud.w > 0.5) {
         sun_shadow *= cloud_sun;
@@ -6543,6 +7329,8 @@ const WEATHER_RIPPLE_CELL_M: f32 = 0.4;
 const WEATHER_RIPPLE_WAVELENGTH_M: f32 = 0.06;
 const WEATHER_RIPPLE_HEIGHT_M: f32 = 0.0012;
 const WEATHER_RIPPLE_TAU: f32 = 6.2831853;
+// How far (in the normal's Y) a bump may lift the snow cover above the shape's own.
+const WEATHER_BUMP_REST: f32 = 0.5;
 
 fn weather_ripple_gradient(xz: vec2<f32>, clock_s: f32, rate: f32) -> vec2<f32> {
     var gradient = vec2<f32>(0.0);
@@ -6587,10 +7375,13 @@ fn weather_porosity(roughness: f32, metallic: f32) -> f32 {
 
 // `weather` = (wetness, puddles, snow cover, ripple). `response` = (porosity, wet, snow, puddles 0/1).
 // `exposure` = 1 under open sky, 0 under cover. `extra_key` raises the puddle key where the ground
-// is concave (terrain); 0 elsewhere.
+// is concave (terrain); 0 elsewhere. `n_geo` is the smooth shape under the normal map (the vertex
+// normal, or the terrain's height normal). `rest_y` is the upward part of the normal that decides
+// how much snow rests: the shading normal's where the map stands for real relief.
 fn weather_apply(
     surface: WeatherSurface,
     n_geo: vec3<f32>,
+    rest_y: f32,
     world: vec3<f32>,
     weather: vec4<f32>,
     clock_s: f32,
@@ -6613,7 +7404,8 @@ fn weather_apply(
     var normal = normalize(mix(surface.normal, n_geo, 0.5 * film));
     let cover = clamp(weather.z * x * response.z, 0.0, 1.0);
     let lumps = weather_value_noise(world.xz / 0.7) - 0.5;
-    let snow = cover * smoothstep(0.5, 0.85, n_geo.y + 0.15 * lumps);
+    // The shape bounds what a bump may hold: a bump on a vertical wall is not a ledge.
+    let snow = cover * smoothstep(0.5, 0.85, min(rest_y, n_geo.y + WEATHER_BUMP_REST) + 0.15 * lumps);
     if (response.w > 0.5 && n_geo.y > 0.97) {
         let threshold = 1.0 - 0.6 * clamp(weather.y * x, 0.0, 1.0);
         let key = clamp(weather_puddle_key(world.xz) + extra_key, 0.0, 1.0);
@@ -6695,7 +7487,7 @@ fn terrain_orm_porosity(xz: vec2<f32>, footprint: f32, tiling: f32, texel_m: f32
 // and snow scale blend by its band weights, times the splat packs' on the photoreal path. The
 // height blend and the mottle are not repeated: they move a transition by a few centimetres,
 // where the two layers' responses mix anyway (`LayerWeather`).
-fn terrain_weather_response(world: vec3<f32>, slope: f32, roughness: f32, footprint: f32, photoreal: bool) -> vec4<f32> {
+fn terrain_weather_response(world: vec3<f32>, slope: f32, roughness: f32, footprint: f32, photoreal: bool, downhill_x: f32, downhill_z: f32) -> vec4<f32> {
     let flags = u32(clamp(layers.slots[0].params3.w, 0.0, 3.0) + 0.5);
     let derived = weather_porosity(roughness, 0.0);
     let puddles = select(1.0, 0.0, (flags & 2u) != 0u);
@@ -6720,8 +7512,7 @@ fn terrain_weather_response(world: vec3<f32>, slope: f32, roughness: f32, footpr
             var w = max(band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y)
                 * band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y), 0.0);
             if (photoreal) {
-                w = max(slope_band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y)
-                    * altitude_band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y), 0.0);
+                w = max(layer_weight(slot, slope, world.y, downhill_x, downhill_z, world.xz), 0.0);
             }
             if (i < 4) {
                 authored_a = with_lane(authored_a, i, w);
@@ -6749,9 +7540,8 @@ fn terrain_weather_response(world: vec3<f32>, slope: f32, roughness: f32, footpr
         let slot = layers.slots[i];
         var w = 0.0;
         if (photoreal) {
-            let ws = slope_band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y);
-            let wl = altitude_band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
-            w = max(ws * wl, 0.0) * pick_weight(pack_a, pack_b, i);
+            w = max(layer_weight(slot, slope, world.y, downhill_x, downhill_z, world.xz), 0.0)
+                * pick_weight(pack_a, pack_b, i);
         } else {
             let ws = band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y);
             let wa = band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
@@ -6942,6 +7732,228 @@ fn cloud_sun_on_ray(
 }
 // ---- end of the cloud transmittance map lookup ----
 
+// @canopy-medium-begin
+// ---- Far-field canopy density clipmap lookup: the text of `regia_render::canopy_medium_wgsl()` ----
+
+// Far-field canopy density clipmap lookup (ADR-16450, ADR-16526): reads baked Beer-Lambert
+// sun transmittance T and sky visibility V from the toroidal 3D clipmap via single-tap
+// hardware trilinear filtering (coarse 16 m level 1 density is leaf-area-conserving
+// prefiltered in XZ during fill to remove clearing-border voxel stair-stepping) and reads
+// the per-column mean leaf albedo and canopy-top sun transmittance from the 2D array, then
+// evaluates the one-bounce canopy-tinted indirect term.
+//
+// Outer rim fade and level 0->1 blend use Euclidean XZ distance from the continuous
+// (unsnapped) camera eye (`origin.xz`) with C^2 quintic smootherstep so neither the rim nor
+// the level seam pops when the toroidal clipmap grid snaps by one cell while sliding.
+//
+// Shared by `lab_forward.wgsl` (via `#import regia::canopy_medium`) and `terrain.wgsl` /
+// `grass.wgsl` / `impostor.wgsl` (spliced verbatim via `regia_render::canopy_medium_wgsl()`).
+// Mirrors `regia_render::canopy_medium::CanopyMediumCpu`.
+
+struct CanopyMediumUniform {
+    // x = active levels (0, 1, or 2), y = total Y slices (32 or 64),
+    // z = 1.0 when slot 0 is 4 m (two-level mode), w = 1.0 when enabled.
+    ctrl: vec4<f32>,
+    // Slot 0: xyz = world center (m), w = 1.0 / cell_m.
+    slot0_center_inv: vec4<f32>,
+    // Slot 0: x = wrap_origin_x (multiple of 128 * cell_m), y = origin_y (m),
+    // z = wrap_origin_z (multiple of 128 * cell_m), w = half_xz (64 * cell_m).
+    slot0_wrap_half: vec4<f32>,
+    // Slot 1 (active only when ctrl.x > 1.5): xyz = world center (m), w = 1.0 / cell_m.
+    slot1_center_inv: vec4<f32>,
+    // Slot 1: x = wrap_origin_x, y = origin_y, z = wrap_origin_z, w = half_xz.
+    slot1_wrap_half: vec4<f32>,
+    // xyz = continuous (unsnapped) camera eye in local space (m), w = 1.0 when valid.
+    origin: vec4<f32>,
+}
+
+struct CanopySample {
+    sun_t: f32,
+    sky_v: f32,
+    top_t: f32,
+    weight: f32,
+    albedo: vec3<f32>,
+}
+
+fn canopy_sample_default() -> CanopySample {
+    return CanopySample(1.0, 1.0, 1.0, 0.0, vec3<f32>(0.12, 0.22, 0.06));
+}
+
+// C^2 quintic smootherstep with e0 < e1 (avoids reversed-edge WGSL smoothstep UB).
+fn canopy_smootherstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / max(e1 - e0, 1e-6), 0.0, 1.0);
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+fn canopy_sample_slot(
+    tv_tex: texture_3d<f32>,
+    col_tex: texture_2d_array<f32>,
+    samp: sampler,
+    p: vec3<f32>,
+    eye_xz: vec2<f32>,
+    center_inv: vec4<f32>,
+    wrap_half: vec4<f32>,
+    slice_base: f32,
+    total_slices: f32,
+    layer_idx: i32,
+    fade_outer: bool,
+) -> CanopySample {
+    let inv_cell = center_inv.w;
+    if (inv_cell <= 0.0) {
+        return canopy_sample_default();
+    }
+    let cell_m = 1.0 / inv_cell;
+    let half_xz = wrap_half.w;
+    let off_xz = abs(p.xz - center_inv.xz);
+    let d_xz = max(off_xz.x, off_xz.y);
+    let ly = (p.y - wrap_half.y) * inv_cell;
+    let r_eye = length(p.xz - eye_xz);
+    let r_hi = max(half_xz - 4.0 * cell_m, half_xz * 0.75);
+    let r_lo = half_xz * 0.60;
+    if (ly >= 31.0 || d_xz >= half_xz - 2.0 * cell_m || (fade_outer && r_eye >= r_hi)) {
+        return canopy_sample_default();
+    }
+    let span_xz = 2.0 * half_xz;
+    let u = (p.x - wrap_half.x) / span_xz;
+    let w = (p.z - wrap_half.z) / span_xz;
+    let v = (slice_base + clamp(ly, 0.5, 31.5)) / max(total_slices, 32.0);
+    let tv = textureSampleLevel(tv_tex, samp, vec3<f32>(u, v, w), 0.0).rg;
+    var fade = 0.0;
+    if (fade_outer) {
+        let edge_xz = canopy_smootherstep(r_lo, r_hi, r_eye);
+        let edge_y = canopy_smootherstep(27.0, 30.5, ly);
+        fade = 1.0 - (1.0 - edge_xz) * (1.0 - edge_y);
+    }
+    let sun_t = mix(tv.x, 1.0, fade);
+    let sky_v = mix(tv.y, 1.0, fade);
+    var col = vec4<f32>(0.12, 0.22, 0.06, 1.0);
+    if (sky_v < 0.999) {
+        col = textureSampleLevel(col_tex, samp, vec2<f32>(u, w), layer_idx, 0.0);
+    }
+    return CanopySample(sun_t, sky_v, col.a, 1.0 - fade, col.rgb);
+}
+
+// Samples the active canopy medium clipmap at `p` (local space). Returns open-sky identity
+// when disabled or outside the clipmap bounds.
+fn canopy_medium_sample(
+    tv_tex: texture_3d<f32>,
+    col_tex: texture_2d_array<f32>,
+    samp: sampler,
+    u: CanopyMediumUniform,
+    p: vec3<f32>,
+) -> CanopySample {
+    if (!(u.ctrl.w > 0.5)) {
+        return canopy_sample_default();
+    }
+    let total_slices = max(u.ctrl.y, 32.0);
+    let levels = u.ctrl.x;
+    let eye_xz = select(u.slot0_center_inv.xz, u.origin.xz, u.origin.w > 0.5);
+    if (levels < 1.5) {
+        return canopy_sample_slot(
+            tv_tex,
+            col_tex,
+            samp,
+            p,
+            eye_xz,
+            u.slot0_center_inv,
+            u.slot0_wrap_half,
+            0.0,
+            total_slices,
+            0,
+            true,
+        );
+    }
+    // Two levels: slot 0 is 4 m (512 m span), slot 1 is 16 m (2048 m span).
+    // Blend from 60% to 85% of slot 0's half-extent (153.6..217.6 m) using continuous eye
+    // distance so level 0->1 transitions never pop when the toroidal grid snaps by 4 m.
+    let half0 = u.slot0_wrap_half.w;
+    let inv0 = u.slot0_center_inv.w;
+    let blend_lo = half0 * 0.60;
+    let blend_hi = half0 * 0.85;
+    let r_eye = length(p.xz - eye_xz);
+    let ly0 = (p.y - u.slot0_wrap_half.y) * inv0;
+    let t_xz = canopy_smootherstep(blend_lo, blend_hi, r_eye);
+    let t_hi = canopy_smootherstep(27.0, 30.5, ly0);
+    let t_lo = 1.0 - canopy_smootherstep(0.5, 4.5, ly0);
+    let blend = 1.0 - (1.0 - t_xz) * (1.0 - t_hi) * (1.0 - t_lo);
+    if (blend <= 0.0) {
+        return canopy_sample_slot(
+            tv_tex,
+            col_tex,
+            samp,
+            p,
+            eye_xz,
+            u.slot0_center_inv,
+            u.slot0_wrap_half,
+            0.0,
+            total_slices,
+            0,
+            false,
+        );
+    }
+    let s1 = canopy_sample_slot(
+        tv_tex,
+        col_tex,
+        samp,
+        p,
+        eye_xz,
+        u.slot1_center_inv,
+        u.slot1_wrap_half,
+        32.0,
+        total_slices,
+        1,
+        true,
+    );
+    if (blend >= 1.0) {
+        return s1;
+    }
+    let s0 = canopy_sample_slot(
+        tv_tex,
+        col_tex,
+        samp,
+        p,
+        eye_xz,
+        u.slot0_center_inv,
+        u.slot0_wrap_half,
+        0.0,
+        total_slices,
+        0,
+        false,
+    );
+    return CanopySample(
+        mix(s0.sun_t, s1.sun_t, blend),
+        mix(s0.sky_v, s1.sky_v, blend),
+        mix(s0.top_t, s1.top_t, blend),
+        mix(s0.weight, s1.weight, blend),
+        mix(s0.albedo, s1.albedo, blend),
+    );
+}
+
+// Applies sky visibility V and one-bounce canopy-tinted light to analytic sky radiance
+// `sky_rad` (E_sky / pi, cd/m^2). `sun_rad` is direct sun illuminance (color * lux) and
+// `sun_sin_el` is max(to_sun.y, 0.0).
+fn canopy_medium_indirect(
+    sky_rad: vec3<f32>,
+    sun_rad: vec3<f32>,
+    sun_sin_el: f32,
+    s: CanopySample,
+) -> vec3<f32> {
+    if (s.weight <= 0.0 || s.sky_v >= 0.999) {
+        return sky_rad;
+    }
+    let inv_pi = 0.31830988618;
+    let canopy_irr_over_pi = sun_rad * (sun_sin_el * s.top_t * inv_pi) + sky_rad;
+    let bounce = s.albedo * canopy_irr_over_pi;
+    return mix(bounce, sky_rad, s.sky_v);
+}
+// ---- end of the canopy density clipmap lookup ----
+// Per-fragment cache shared between `sample_engine_csm` and indirect shading so each far pixel
+// samples the canopy clipmap once and applies indirect bounce in lockstep with sun transmittance.
+var<private> canopy_far_w: f32 = 0.0;
+var<private> canopy_cached: CanopySample;
+var<private> canopy_cached_valid: bool = false;
+// @canopy-medium-end
+
 // The shared colour pass without the virtual texture. The body is written out here and in
 // `fs_shared_vt` instead of both calling one helper: an entry point that only called a shared
 // colour helper cost the terrain forward pass 0.09–0.1 ms on the RTX 5090 (bore_twelve,
@@ -7004,19 +8016,23 @@ fn fs_receiver(in: VOut) -> @location(0) vec4<f32> {
     if (hole_cut && in_hole(in.base.xz, in.ref_xz)) {
         discard;
     }
+    if (underside_pass && !underside_kept(in.base.xz, in.ref_xz)) {
+        discard;
+    }
     // Same footprint and geometry mip as the colour pass (see `shade`), so the
     // receiver normal is the one the decals' receiver test compares against.
     let footprint = pixel_footprint(in.world);
-    let n = fragment_normal(in.base.xz, footprint, in.geo_mip);
+    let n_raw = fragment_normal(in.base.xz, footprint, in.geo_mip);
+    let n = select(n_raw, -n_raw, underside_pass);
     let enc = n * 0.5 + vec3<f32>(0.5);
     return vec4<f32>(0.0, enc);
 }
 
 // Fog amount over `distance` to a point at height `world_y` (mirrors `regia_render::fog_factor`):
 // exponential height fog `1 - exp(-tau)`, or the linear band `clamp((d - start) / (end - start))`
-// when `params.w > 1.5` (`FogMode::Linear`, params = (1 / (end - start), start, 0, 2); ADR-11442).
+// when `1.5 < params.w < 3.5` (`FogMode::Linear`, ADR-11442 / ADR-14253).
 fn fog_amount(distance: f32, world_y: f32, params: vec4<f32>) -> f32 {
-    if (params.w > 1.5) {
+    if (params.w > 1.5 && params.w < 3.5) {
         return clamp((distance - params.y) * params.x, 0.0, 1.0);
     }
     let height_density = params.x * exp(-params.y * (world_y - params.z));

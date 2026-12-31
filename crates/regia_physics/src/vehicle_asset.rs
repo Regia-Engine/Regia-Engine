@@ -184,10 +184,11 @@ impl VehicleAsset {
 /// What [`VehicleAsset::from_ron`] refuses.
 pub fn migrate_vehicle(text: &str) -> Result<String, VehicleAssetError> {
     let found = regia_core::version::peek_ron_version(text).map_err(VehicleAssetError::Parse)?;
+    let asset = VehicleAsset::from_ron(text)?;
     if found == VEHICLE_FORMAT_VERSION {
         return Ok(text.to_string());
     }
-    VehicleAsset::from_ron(text)?.to_ron()
+    asset.to_ron()
 }
 
 /// Versions [`migrate_vehicle`] accepts below the current one.
@@ -227,6 +228,18 @@ pub fn vehicle_schema_fingerprint() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The documented errors are the reader's: a file already at the current version is checked
+    /// too, not only the ones that need rewriting.
+    #[test]
+    fn migrating_a_current_file_refuses_what_the_reader_refuses() {
+        let bad = r#"(format_version: 4, name: "x", config: (chassis_mass: -1.0))"#;
+        let refused = VehicleAsset::from_ron(bad).expect_err("the reader refuses it");
+        assert_eq!(migrate_vehicle(bad), Err(refused));
+        // A valid current file still comes back byte for byte.
+        let good = "(format_version: 4, name: \"x\", config: ()) // tuned by hand\n";
+        assert_eq!(migrate_vehicle(good).as_deref(), Ok(good));
+    }
 
     #[test]
     fn the_default_car_round_trips() {

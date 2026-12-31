@@ -1022,9 +1022,19 @@ mod tests {
         let kind = HostClock::probe().kind();
         // ADR-10139: Windows' thread clock advances in the clock interrupt interval (about
         // 15.6 ms), too coarse for a 4 ms budget, so Windows reports wall time.
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "android",
+            target_os = "macos"
+        ))]
         assert_eq!(kind, ClockKind::ThreadCpu);
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "android",
+            target_os = "macos"
+        )))]
         assert_eq!(kind, ClockKind::Wall);
     }
 

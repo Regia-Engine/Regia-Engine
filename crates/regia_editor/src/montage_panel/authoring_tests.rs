@@ -896,7 +896,7 @@ fn direct_slot_edits_are_in_the_journal() {
     {
         let panel = tab.panel();
         match panel.journal.last() {
-            Some(UndoStep::Slots(files)) => {
+            Some(UndoStep::Slots(files, _)) => {
                 assert!(
                     files
                         .iter()
@@ -935,4 +935,97 @@ fn direct_slot_edits_are_in_the_journal() {
         montage
     );
     assert_eq!(tab.panel().journal_depth(), 0);
+}
+
+/// Undo of a slot-table step refuses when a file it would put back changed on disk since the step
+/// wrote it: no file of the step is touched and the step stays, so it works once the file is as
+/// the step left it. A table the step created is not removed either.
+#[test]
+fn slot_undo_never_overwrites_a_file_changed_on_disk() {
+    let mut tab = Tab::open("montage-slots-undo-changed");
+    let table = bytes(&tab.root, SLOTS);
+    let montage = bytes(&tab.root, ASSET);
+    let undo = json!({ "edit": { "op": "undo" } });
+    panel_slot_edit(
+        &mut tab.world,
+        &json!({ "path": SLOTS, "op": { "op": "rename", "from": "full", "to": "body" } }),
+    )
+    .expect("rename");
+    let renamed = (bytes(&tab.root, SLOTS), bytes(&tab.root, ASSET));
+    assert_ne!(renamed.1, montage, "the rename rewrote the montage");
+    for changed in [SLOTS, ASSET] {
+        let left = bytes(&tab.root, changed);
+        std::fs::write(tab.root.join(changed), "// from elsewhere").expect("outside change");
+        panel_edit(&mut tab.world, &undo).expect_err("a file changed on disk");
+        assert_eq!(bytes(&tab.root, changed), b"// from elsewhere");
+        let other = if changed == SLOTS { ASSET } else { SLOTS };
+        let kept = if changed == SLOTS { &renamed.1 } else { &renamed.0 };
+        assert_eq!(&bytes(&tab.root, other), kept, "no file of the step moved");
+        assert_eq!(tab.panel().journal_depth(), 1, "the step stays");
+        std::fs::write(tab.root.join(changed), left).expect("back as it was");
+    }
+    panel_edit(&mut tab.world, &undo).expect("undo");
+    assert_eq!(bytes(&tab.root, SLOTS), table);
+    assert_eq!(bytes(&tab.root, ASSET), montage);
+
+    const NEW_TABLE: &str = "anim/fresh.slots.ron";
+    panel_slot_edit(
+        &mut tab.world,
+        &json!({ "path": NEW_TABLE, "op": { "op": "add", "name": "upper" } }),
+    )
+    .expect("a new table");
+    std::fs::write(tab.root.join(NEW_TABLE), "// from elsewhere").expect("outside change");
+    panel_edit(&mut tab.world, &undo).expect_err("the table changed on disk");
+    assert_eq!(bytes(&tab.root, NEW_TABLE), b"// from elsewhere");
+    let _ = std::fs::remove_dir_all(&tab.root);
+}
+
+/// Two direct slot edits read by the panel in one go are two steps that undo one after the other.
+#[test]
+fn slot_edits_read_together_undo_one_by_one() {
+    let mut tab = Tab::open("montage-slots-undo-pair");
+    let table = bytes(&tab.root, SLOTS);
+    let undo = json!({ "edit": { "op": "undo" } });
+    let mut after = Vec::new();
+    for name in ["upper", "lower"] {
+        regia_agent::montage_slot_edit(
+            &mut tab.world,
+            &json!({ "path": SLOTS, "op": { "op": "add", "name": name } }),
+        )
+        .expect("direct add");
+        after.push(bytes(&tab.root, SLOTS));
+    }
+    let v = panel_get(&mut tab.world, &json!({})).expect("get");
+    assert_eq!(v["journal_depth"], 2, "{v}");
+    panel_edit(&mut tab.world, &undo).expect("undo");
+    assert_eq!(bytes(&tab.root, SLOTS), after[0]);
+    panel_edit(&mut tab.world, &undo).expect("undo");
+    assert_eq!(bytes(&tab.root, SLOTS), table);
+    let _ = std::fs::remove_dir_all(&tab.root);
+}
+
+/// A montage so long that half a second is below the float spacing of its end still draws: the
+/// ruler has the ticks in view only.
+#[test]
+fn the_ruler_of_a_very_long_montage_ends() {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut tab = Tab::open("montage-long-ruler");
+        assert!(tab.has("0.0") && tab.has("0.5") && tab.has("1.0"));
+        let long = COMBO.replace("end: Some(1.0))])]", "end: Some(1.0e9))])]");
+        assert_ne!(long, COMBO);
+        std::fs::write(tab.root.join(ASSET), long).expect("write");
+        let Tab { world, .. } = &mut tab;
+        world
+            .resource_scope(|world, mut panel: Mut<'_, MontagePanel>| panel.open(world, ASSET))
+            .expect("opens");
+        tab.frame(Vec::new());
+        let ticks = tab.texts.iter().filter(|(t, _)| t.ends_with(".5")).count();
+        let _ = std::fs::remove_dir_all(&tab.root);
+        let _ = send.send((tab.has("0.5"), ticks));
+    });
+    let (first, ticks) = receive
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the ruler did not end");
+    assert!(first && ticks < 200, "{ticks} ticks");
 }

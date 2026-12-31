@@ -40,7 +40,8 @@ pub(crate) enum Reduce {
     Max,
 }
 
-/// SPD pipelines for one reduction.
+/// SPD pipelines for one reduction. A clone is a second handle to the same pipelines.
+#[derive(Clone)]
 pub(crate) struct SpdKernel {
     depth_bgl: wgpu::BindGroupLayout,
     depth_pipe: wgpu::ComputePipeline,

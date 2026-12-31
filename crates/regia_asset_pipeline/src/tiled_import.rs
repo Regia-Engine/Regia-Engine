@@ -366,6 +366,23 @@ fn check_xml_shape(bytes: &[u8]) -> Result<(), String> {
 /// per-layer output (ADR-4922).
 pub const MAX_TILED_CELLS: usize = 1 << 26;
 
+/// Most tiles all tile layers of one map may hold together (four of the largest layers, 1 GiB of
+/// tile ids): the per-layer limit alone lets a small compressed file add up to any amount.
+pub const MAX_TILED_TOTAL_CELLS: usize = 4 * MAX_TILED_CELLS;
+
+/// What the importer says of a map without a fixed size.
+const INFINITE_MAP: &str = "infinite map (resize it to a fixed size in Tiled)";
+
+/// Refuses `cells` tiles over all layers past [`MAX_TILED_TOTAL_CELLS`].
+fn check_total_cells(cells: usize) -> Result<(), String> {
+    if cells > MAX_TILED_TOTAL_CELLS {
+        return Err(format!(
+            "{cells} tiles in all layers (more than {MAX_TILED_TOTAL_CELLS})"
+        ));
+    }
+    Ok(())
+}
+
 /// `width * height` of a map or layer, refused past [`MAX_TILED_CELLS`] (checked: a `u32` product
 /// overflows).
 fn checked_cells(width: u64, height: u64) -> Result<usize, String> {
@@ -428,20 +445,71 @@ fn next_tag<'a>(text: &'a str, name: &str) -> Option<(usize, &'a str)> {
     None
 }
 
+/// `text` with nothing that looks like a tag but is none: comments and processing instructions are
+/// emptied and `<` in CDATA sections becomes a space, so a text search finds the tags the XML
+/// parser finds. A raw `<` inside a tag (no XML writer leaves one in an attribute value) and a
+/// document type with its own declarations are refused.
+fn xml_tags_only(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let closed = |from: usize, end: &str| {
+            rest.get(from..)
+                .and_then(|r| r.find(end))
+                .map(|i| from + i + end.len())
+                .ok_or_else(|| format!("XML markup without its closing `{end}`"))
+        };
+        let end = if rest.starts_with("<!--") {
+            out.push_str("<!---->");
+            closed(4, "-->")?
+        } else if rest.starts_with("<?") {
+            out.push_str("<??>");
+            closed(2, "?>")?
+        } else if rest.starts_with("<![CDATA[") {
+            let end = closed(9, "]]>")?;
+            out.push('<');
+            out.push_str(&rest[1..end].replace('<', " "));
+            end
+        } else {
+            let end = if rest.starts_with("</") || rest.starts_with("<!") {
+                closed(1, ">")?
+            } else {
+                1 + tag_end(rest).ok_or("XML markup without its closing `>`")?
+            };
+            let tag = &rest[..end];
+            if tag[1..].contains('<') || (tag.starts_with("<!") && tag.contains('[')) {
+                return Err("an unescaped `<` in a tag, or declarations in the document type".into());
+            }
+            out.push_str(tag);
+            end
+        };
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 /// Checks every finite tile layer of a Tiled XML file before the `tiled` crate decodes it: the
-/// layer's `width * height` is within [`MAX_TILED_CELLS`] and its data holds exactly that many tiles.
+/// layer's `width * height` is within [`MAX_TILED_CELLS`] (all layers: [`MAX_TILED_TOTAL_CELLS`]) and
+/// its one `<data>` holds exactly that many tiles. A layer in chunks belongs to an infinite map.
 /// The crate inflates zlib and gzip data with no limit, and indexes a layer's tiles by its declared
 /// size, so a short layer panicked the importer; compressed data is inflated here at most one tile
 /// past the declared size (ADR-4922).
 fn check_tile_layers(bytes: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Tiled XML must be UTF-8".to_string())?;
-    let mut rest = text;
+    let text = xml_tags_only(text)?;
+    let mut rest = text.as_str();
+    let mut total = 0usize;
     while let Some((at, tag)) = next_tag(rest, "layer") {
         let attrs = xml_attrs(tag);
         let get = |key: &str| attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         let name = get("name").unwrap_or("");
         let dim = |key: &str| get(key).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
         let cells = checked_cells(dim("width"), dim("height")).map_err(|e| format!("layer `{name}`: {e}"))?;
+        total = total.saturating_add(cells);
+        check_total_cells(total)?;
         let body_start = at + tag.len();
         if tag.ends_with("/>") {
             rest = &rest[body_start..];
@@ -452,13 +520,19 @@ fn check_tile_layers(bytes: &[u8]) -> Result<(), String> {
             .map_or(rest.len(), |i| body_start + i);
         let body = &rest[body_start..body_end];
         rest = &rest[body_end..];
+        if next_tag(body, "chunk").is_some() {
+            return Err(INFINITE_MAP.into());
+        }
         let Some((data_at, data_tag)) = next_tag(body, "data") else {
             continue;
         };
+        if next_tag(&body[data_at + data_tag.len()..], "data").is_some() {
+            return Err(format!("layer `{name}`: more than one <data> element"));
+        }
         let data_attrs = xml_attrs(data_tag);
         let data_get = |key: &str| data_attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-        if data_tag.ends_with("/>") || body.contains("<chunk") {
-            // Empty data is the crate's error; chunks belong to infinite maps, refused after load.
+        if data_tag.ends_with("/>") {
+            // Empty data is the crate's error.
             continue;
         }
         let payload_start = data_at + data_tag.len();
@@ -573,14 +647,21 @@ fn tiled_loader(entry: &Path) -> tiled::Loader<tiled::DefaultResourceCache, Guar
 fn import_tmx(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
     let shown = path.display().to_string();
     let mut loader = tiled_loader(path);
-    let map = loader.load_tmx_map(path).map_err(|e| TiledImportError::Tmx {
-        path: shown.clone(),
-        reason: e.to_string(),
-    })?;
     let unsupported = |what: &str| TiledImportError::Unsupported {
         path: shown.clone(),
         what: what.to_string(),
     };
+    let map = loader.load_tmx_map(path).map_err(|e| {
+        let reason = e.to_string();
+        // The reader refuses a layer in chunks before the crate decodes it.
+        if reason.contains(INFINITE_MAP) {
+            return unsupported(INFINITE_MAP);
+        }
+        TiledImportError::Tmx {
+            path: shown.clone(),
+            reason,
+        }
+    })?;
     let orientation = orientation_of(
         match map.orientation {
             tiled::Orientation::Orthogonal => "orthogonal",
@@ -595,7 +676,7 @@ fn import_tmx(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
     )
     .map_err(|what| unsupported(&what))?;
     if map.infinite() {
-        return Err(unsupported("infinite map (resize it to a fixed size in Tiled)"));
+        return Err(unsupported(INFINITE_MAP));
     }
     // The `.tmj` reader's cap, checked (a `u32` product wraps), before any layer.
     checked_cells(u64::from(map.width), u64::from(map.height)).map_err(|what| unsupported(&what))?;
@@ -613,6 +694,8 @@ fn import_tmx(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
                 set.name
             )));
         };
+        let set_properties =
+            tmx_properties(&set.properties, &format!("tileset `{}`", set.name), &mut warnings);
         let mut tiles = Vec::new();
         for (id, tile) in set.tiles() {
             let what = format!("tileset `{}` tile {id}", set.name);
@@ -664,6 +747,7 @@ fn import_tmx(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
             spacing: set.spacing,
             margin: set.margin,
             tiles,
+            properties: set_properties,
         });
         next = next.saturating_add(set.tilecount.max(1));
     }
@@ -841,6 +925,24 @@ struct JProperty {
     value: serde_json::Value,
 }
 
+/// One custom property in the JSON tileset shape the rest of the importer reads.
+fn as_j_property(name: String, value: PropertyValue) -> JProperty {
+    let (kind, value) = match value {
+        PropertyValue::Bool(b) => ("bool", serde_json::json!(b)),
+        PropertyValue::Int(i) => ("int", serde_json::json!(i)),
+        PropertyValue::Float(f) => ("float", serde_json::json!(f)),
+        PropertyValue::String(s) => ("string", serde_json::json!(s)),
+        PropertyValue::Color(s) => ("color", serde_json::json!(s)),
+        PropertyValue::File(s) => ("file", serde_json::json!(s)),
+        PropertyValue::Object(o) => ("object", serde_json::json!(o)),
+    };
+    JProperty {
+        name,
+        kind: kind.into(),
+        value,
+    }
+}
+
 #[derive(Deserialize)]
 struct JMap {
     width: u32,
@@ -975,6 +1077,8 @@ struct JTileset {
     margin: u32,
     #[serde(default)]
     tiles: Vec<JTile>,
+    #[serde(default)]
+    properties: Vec<JProperty>,
 }
 
 fn json_properties(
@@ -1101,20 +1205,7 @@ fn external_tileset(
             let what = format!("tileset `{}` tile {id}", set.name);
             let mut props = Vec::new();
             for (name, value) in tmx_properties(&tile.properties, &what, warnings) {
-                let (kind, value) = match value {
-                    PropertyValue::Bool(b) => ("bool", serde_json::json!(b)),
-                    PropertyValue::Int(i) => ("int", serde_json::json!(i)),
-                    PropertyValue::Float(f) => ("float", serde_json::json!(f)),
-                    PropertyValue::String(s) => ("string", serde_json::json!(s)),
-                    PropertyValue::Color(s) => ("color", serde_json::json!(s)),
-                    PropertyValue::File(s) => ("file", serde_json::json!(s)),
-                    PropertyValue::Object(o) => ("object", serde_json::json!(o)),
-                };
-                props.push(JProperty {
-                    name,
-                    kind: kind.into(),
-                    value,
-                });
+                props.push(as_j_property(name, value));
             }
             tiles.push(JTile {
                 id,
@@ -1144,6 +1235,10 @@ fn external_tileset(
             .image
             .as_ref()
             .map_or((0, 0), |i| (i.width.max(0) as u32, i.height.max(0) as u32));
+        let properties = tmx_properties(&set.properties, &format!("tileset `{}`", set.name), warnings)
+            .into_iter()
+            .map(|(name, value)| as_j_property(name, value))
+            .collect();
         return Ok((
             JTileset {
                 name: set.name.clone(),
@@ -1157,9 +1252,16 @@ fn external_tileset(
                 spacing: set.spacing,
                 margin: set.margin,
                 tiles,
+                properties,
             },
             rel_dir,
         ));
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_TILED_XML_BYTES) {
+        return Err(TiledImportError::Json {
+            path: shown,
+            reason: format!("over the {MAX_TILED_XML_BYTES}-byte limit"),
+        });
     }
     let text = std::fs::read_to_string(&path).map_err(|e| TiledImportError::Json {
         path: shown.clone(),
@@ -1205,9 +1307,7 @@ fn import_tmj(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
     )
     .map_err(unsupported)?;
     if map.infinite {
-        return Err(unsupported(
-            "infinite map (resize it to a fixed size in Tiled)".into(),
-        ));
+        return Err(unsupported(INFINITE_MAP.into()));
     }
     let map_dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
     let mut warnings = Vec::new();
@@ -1287,11 +1387,13 @@ fn import_tmj(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
             spacing: set.spacing,
             margin: set.margin,
             tiles,
+            properties: json_properties(&set.properties, &format!("tileset `{}`", set.name), &mut warnings),
         });
     }
     tilesets.sort_by_key(|s| s.first_gid);
 
     let cells = checked_cells(u64::from(map.width), u64::from(map.height)).map_err(unsupported)?;
+    check_total_cells(cells.saturating_mul(count_tile_layers(&map.layers))).map_err(unsupported)?;
     let mut layers = Vec::new();
     for layer in &map.layers {
         json_layer(
@@ -1316,6 +1418,18 @@ fn import_tmj(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
         properties: json_properties(&map.properties, "map", &mut warnings),
     };
     Ok(ImportedTileMap { map: out, warnings })
+}
+
+/// The tile layers of `layers` and the groups inside.
+fn count_tile_layers(layers: &[JLayer]) -> usize {
+    layers
+        .iter()
+        .map(|layer| match layer.kind.as_str() {
+            "tilelayer" => 1,
+            "group" => count_tile_layers(&layer.layers),
+            _ => 0,
+        })
+        .sum()
 }
 
 fn json_layer(
@@ -1433,6 +1547,7 @@ mod tests {
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             }],
             layers: vec![MapLayer::Tiles(TileLayer {
                 name: "l".into(),

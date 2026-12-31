@@ -1260,3 +1260,142 @@ fn out_01_asset_drop_dispatch_and_history() {
     agent.call("editor.redo", json!({}));
     assert_eq!(agent.scene(), after);
 }
+
+/// A set to the value that is there records no step and keeps the redo branch (ADR-16828), alone,
+/// in a transaction and in a batch.
+#[test]
+fn a_set_that_changes_nothing_records_no_undo_step() {
+    let project = regia_test_utils::TempDir::new("undo-no-op-set");
+    std::fs::create_dir(project.join("assets")).expect("assets directory");
+    let mut agent = Agent::new(project.path());
+    let entity = agent.entity("editor.spawn", json!({ "name": "Rock" }));
+    let place = json!({ "entity": entity, "translation": [1.0, 2.0, 3.0] });
+    let height = json!({
+        "entity": entity, "component": "Transform", "path": "translation.y", "value": 2.0
+    });
+    agent.call("editor.set_transform", place.clone());
+    agent.call(
+        "editor.set_property",
+        json!({ "entity": entity, "component": "Transform", "path": "translation.x", "value": 5.0 }),
+    );
+    agent.call("editor.undo", json!({}));
+    let before = agent.history();
+    let (depth, redo) = (before["undo_depth"].clone(), before["redo_depth"].clone());
+    assert_eq!(redo, 1, "{before}");
+    let scene = agent.scene();
+    for (method, params) in [("editor.set_transform", &place), ("editor.set_property", &height)] {
+        agent.call(method, params.clone());
+        let after = agent.history();
+        assert_eq!(after["undo_depth"], depth, "{method} recorded a step: {after}");
+        assert_eq!(
+            after["redo_depth"], redo,
+            "{method} dropped the redo branch: {after}"
+        );
+    }
+    agent.call("editor.transaction_begin", json!({ "label": "Nothing" }));
+    agent.call("editor.set_property", height.clone());
+    agent.call("editor.transaction_commit", json!({}));
+    let after = agent.history();
+    assert_eq!(after["undo_depth"], depth, "the group recorded a step: {after}");
+    assert_eq!(
+        after["redo_depth"], redo,
+        "the group dropped the redo branch: {after}"
+    );
+    assert_eq!(agent.scene(), scene);
+}
+
+/// A one-triangle GLB with a named node.
+fn crate_glb() -> Vec<u8> {
+    let bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut text = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "name": "Crate", "mesh": 0 }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+        "buffers": [{ "byteLength": 36 }],
+        "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+        "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                        "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] }]
+    })
+    .to_string()
+    .into_bytes();
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    let mut out = b"glTF".to_vec();
+    for word in [
+        2,
+        (28 + text.len() + bin.len()) as u32,
+        text.len() as u32,
+        0x4E4F_534A,
+    ] {
+        out.extend(word.to_le_bytes());
+    }
+    out.extend(text);
+    out.extend(36u32.to_le_bytes());
+    out.extend(b"BIN\0");
+    out.extend(bin);
+    out
+}
+
+/// `scene.spawn_model` is one undo step: undo removes the root with the model's nodes, redo spawns
+/// the model again, and a save keeps the root alone.
+#[test]
+fn a_spawned_model_is_one_undo_step() {
+    use regia_framework::model_spawn::{ModelInstance, ModelLoads, ModelSpawnPlugin};
+
+    let project = regia_test_utils::TempDir::new("undo-spawn-model");
+    std::fs::create_dir_all(project.join("assets")).expect("assets");
+    std::fs::write(project.join("assets/crate.glb"), crate_glb()).expect("glb");
+    let options = regia_asset_pipeline::CookOptions::for_host(project.to_path_buf());
+    let report = regia_asset_pipeline::cook_project(options).expect("cook");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let server = regia_asset::AssetServer::open(regia_asset::AssetServerSettings {
+        project_root: project.to_path_buf(),
+        platform: regia_asset_pipeline::host_platform().to_string(),
+        content_dir: None,
+    })
+    .expect("server");
+
+    let mut agent = Agent::new(&project);
+    agent.app.add_plugins(ModelSpawnPlugin).insert_resource(server);
+    let settle = |agent: &mut Agent| {
+        agent.app.update();
+        while agent.app.world().resource::<ModelLoads>().in_flight() > 0 {
+            std::thread::yield_now();
+            agent.app.update();
+        }
+    };
+    let models = |agent: &mut Agent| {
+        let world = agent.app.world_mut();
+        let roots = world.query::<&ModelInstance>().iter(world).count();
+        let crates = world
+            .query::<&regia_scene::components::Name>()
+            .iter(world)
+            .filter(|name| name.as_str() == "Crate")
+            .count();
+        (roots, crates)
+    };
+    let before = agent.membership();
+    agent.entity("scene.spawn_model", json!({ "path": "crate.glb" }));
+    settle(&mut agent);
+    assert_eq!(models(&mut agent), (1, 1));
+    assert_eq!(agent.depth(), 1);
+    let (all, saved) = agent.membership();
+    assert_eq!(
+        (all, saved),
+        (before.0 + 1, before.1 + 1),
+        "only the root is saved"
+    );
+
+    agent.call("editor.undo", json!({}));
+    settle(&mut agent);
+    assert_eq!(models(&mut agent), (0, 0));
+    agent.call("editor.redo", json!({}));
+    settle(&mut agent);
+    assert_eq!(models(&mut agent), (1, 1));
+}

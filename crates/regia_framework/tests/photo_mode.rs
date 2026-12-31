@@ -301,3 +301,74 @@ fn photo_camera_applies_exposure_once() {
     assert_eq!(restored.exposure_ev, Some(10.0));
     assert!((restored.fov_y - 0.5).abs() < 1.0e-5);
 }
+
+#[cfg(feature = "client")]
+fn view_with(app: &mut App, fov_y: f32) -> Entity {
+    app.world_mut()
+        .spawn((
+            regia_framework::photo_mode::PhotoView,
+            Transform::IDENTITY,
+            regia_render::Camera {
+                fov_y,
+                ..regia_render::Camera::default()
+            },
+            regia_render::PhysicalCamera {
+                focal_length: Some(0.05),
+                depth_of_field: Some(regia_render::DepthOfFieldMode::Bokeh),
+                ..regia_render::PhysicalCamera::default()
+            },
+        ))
+        .id()
+}
+
+#[cfg(feature = "client")]
+fn assert_view_is_back(app: &App, view: Entity, fov_y: f32) {
+    let lens = app
+        .world()
+        .get::<regia_render::PhysicalCamera>(view)
+        .expect("lens");
+    assert_eq!(lens.focal_length, Some(0.05));
+    assert_eq!(lens.depth_of_field, Some(regia_render::DepthOfFieldMode::Bokeh));
+    let camera = app.world().get::<regia_render::Camera>(view).expect("camera");
+    assert_eq!(camera.fov_y, fov_y);
+}
+
+/// Every lens field photo mode writes comes back on exit.
+#[cfg(feature = "client")]
+#[test]
+fn leaving_photo_mode_gives_the_whole_lens_back() {
+    let mut app = harness(MatchAccess::default());
+    let view = view_with(&mut app, 0.5);
+    app.update();
+    let written = app.world().get::<regia_render::PhysicalCamera>(view);
+    assert_eq!(
+        written.expect("lens").focal_length,
+        None,
+        "photo mode drives the lens"
+    );
+    app.world_mut()
+        .resource_mut::<InputInjection>()
+        .hold(EXIT_ACTION, Vec3::X);
+    app.update();
+    assert_view_is_back(&app, view, 0.5);
+}
+
+/// A respawn or a level change can replace the view camera while photo mode is open.
+#[cfg(feature = "client")]
+#[test]
+fn a_view_camera_spawned_while_photo_mode_is_open_is_restored_too() {
+    let mut app = harness(MatchAccess::default());
+    let first = view_with(&mut app, 0.5);
+    app.update();
+    app.world_mut().despawn(first);
+    let second = view_with(&mut app, 1.2);
+    app.update();
+    app.update();
+    let written = app.world().get::<regia_render::Camera>(second).expect("camera");
+    assert!((written.fov_y - 55.0_f32.to_radians()).abs() < 1.0e-4);
+    app.world_mut()
+        .resource_mut::<InputInjection>()
+        .hold(EXIT_ACTION, Vec3::X);
+    app.update();
+    assert_view_is_back(&app, second, 1.2);
+}

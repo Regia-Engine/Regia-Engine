@@ -12,56 +12,54 @@ use crate::WorldGeom;
 use crate::cooked::TriKind;
 use crate::edit::GeomState;
 use crate::geom::GeomTriangle;
+#[cfg(test)]
+use crate::plane_math::wall_near_factors as near_factors;
+use crate::plane_math::wall_segment;
 use crate::query::{Band, Push};
-use crate::query_index::{canonical_mm_key, cross, sub};
+use crate::query_index::canonical_mm_key;
 use crate::query_seg_index::{Entry, PLUMB_REACH, QWindow, misses};
 use regia_detsim::float::{det_clamp, det_max, det_min};
 
-/// Slack of the near-wall test, metres, over the reach of [`near_factors`]: it covers the
-/// rounding of `push_one`'s distance and span tests at world coordinates up to 1e4 m.
+/// Slack of the near-wall test, metres, over the reach of [`crate::plane_math::wall_near_factors`]:
+/// it covers the rounding of `push_one`'s distance and span tests at world coordinates up to 1e4 m.
 const NEAR_SLACK_M: f32 = 0.01;
-
-/// The two factors `[k1, k2]` of a wall's reach: `push_one` can move a disc of radius `r` only
-/// while its center is within `r * k1 + k2` (plus rounding, [`NEAR_SLACK_M`]) of the wall's XZ
-/// bounds (ADR-8815).
-///
-/// `push_one` acts when the center `p` is less than `r` from the line through `a` across the
-/// wall's horizontal normal `n`, and projects inside the wall's longest horizontal edge `ab`.
-/// With `e` the unit direction of `ab`, `L` its length, and `p = a + u e + w e_perp`, that is
-/// `0 <= u <= L` and `|u (n . e) + w (n . e_perp)| < r`, so `|w| < (r + L |n . e|) / |n . e_perp|`:
-/// `k1 = 1 / |n . e_perp|`, `k2 = L |n . e| / |n . e_perp|`. A plumb wall has `n` across `ab`:
-/// `k1 = 1`, `k2 = 0`. Both are rounded up by a part in a thousand. A wall `push_one` never
-/// applies (no horizontal normal, or a longest edge under 0.1 mm) gets `-inf`: never near. A wall
-/// whose normal runs along its edge gets `+inf`: always near.
-pub(crate) fn near_factors(v: [[f32; 3]; 3]) -> [f32; 2] {
-    let Some((normal, a, b)) = wall_segment(v) else {
-        return [f32::NEG_INFINITY; 2];
-    };
-    let abx = b[0] - a[0];
-    let abz = b[2] - a[2];
-    // The same `f32` test as `push_one`.
-    if abx * abx + abz * abz < 1e-8 {
-        return [f32::NEG_INFINITY; 2];
-    }
-    let (ex, ez) = (f64::from(abx), f64::from(abz));
-    let (nx, nz) = (f64::from(normal[0]), f64::from(normal[1]));
-    // A load-time bound for an accelerator: no answer reads it (ADR-8815).
-    let len = regia_detsim::math::sqrt_f64(ex * ex + ez * ez);
-    let across = (nx * ez - nz * ex).abs() / len;
-    let along = (nx * ex + nz * ez).abs() / len;
-    if across.is_nan() || across < 1e-3 {
-        return [f32::INFINITY; 2];
-    }
-    [(1.001 / across) as f32, (1.001 * len * along / across) as f32]
-}
 
 impl WorldGeom {
     /// Push a disc once through the walls in a fixed world-space neighborhood (radius plus the
     /// cooked wall pad) around the input center, in canonical millimetre-key order (ADR-8246 R3).
     /// Each wall sees the previous wall's output. Radius is bounded by the cooked wall padding.
     /// The physical index cell is only an accelerator: 4 m and 16 m cells visit the same walls.
+    ///
+    /// Where the pushed disc reaches a voxel domain, the field's probe then pushes it out of solid voxels (spec 122
+    /// § 11.3); its contacts are counted, and `last` stays the last wall.
     #[must_use]
     pub fn push_disc(&self, state: &GeomState, x: f32, z: f32, radius: f32, band: Band) -> Push {
+        let push = self.push_walls(state, x, z, radius, band);
+        self.push_voxels(state, radius, band, push)
+    }
+    /// `push` after the voxel probe, with the radius the wall push uses.
+    #[cfg(feature = "d2_voxels")]
+    #[inline]
+    fn push_voxels(&self, state: &GeomState, radius: f32, band: Band, mut push: Push) -> Push {
+        let [x, z] = push.xz;
+        let pad = self.settings().wall_pad_m;
+        if [x, z, radius, band.lo, band.hi].iter().all(|v| v.is_finite())
+            && radius > 0.0
+            && band.lo <= band.hi
+            && pad >= 0.05
+        {
+            let radius = det_clamp(radius, 0.05, pad);
+            self.voxel_push(state, radius, [band.lo, band.hi], &mut push);
+        }
+        push
+    }
+    #[cfg(not(feature = "d2_voxels"))]
+    #[inline]
+    fn push_voxels(&self, _state: &GeomState, _radius: f32, _band: Band, push: Push) -> Push {
+        push
+    }
+    /// [`WorldGeom::push_disc`] through the static walls alone.
+    fn push_walls(&self, state: &GeomState, x: f32, z: f32, radius: f32, band: Band) -> Push {
         let mut result = Push {
             xz: [x, z],
             contacts: 0,
@@ -270,7 +268,7 @@ impl WorldGeom {
         for (_, _, _, id) in walls {
             push_one(self, state, &self.tri(id), radius, band, &mut result);
         }
-        result
+        self.push_voxels(state, radius, band, result)
     }
 }
 fn hits_square(v: [[f32; 3]; 3], x0: f32, x1: f32, z0: f32, z1: f32) -> bool {
@@ -295,7 +293,7 @@ fn pushes(geom: &WorldGeom, state: &GeomState, tri: &GeomTriangle) -> bool {
 /// outside either can be listed: `push_one` tests the band itself, and the caller tests the square
 /// before it applies a wall. `Some(n)` entries in `out`, or `None` when they do not fit or the cell
 /// range is out of bounds.
-// Inlined into `push_disc`, its one caller: left to the optimizer it flips with unrelated changes
+// Inlined into `push_walls`, its one caller: left to the optimizer it flips with unrelated changes
 // elsewhere in the crate, and `push_disc` then costs 0.5 to 1.3 µs more a call (ADR-8817).
 #[inline]
 fn gather_walls(
@@ -404,32 +402,6 @@ fn push_one(
         result.last = Some(tri.tri);
     }
     result.xz = next;
-}
-type WallSegment = ([f32; 2], [f32; 3], [f32; 3]);
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ADR-8246: spec 121 §15.3 requires IEEE sqrt for the wall normal"
-)]
-fn wall_segment(v: [[f32; 3]; 3]) -> Option<WallSegment> {
-    let [nx, ny, nz] = cross(sub(v[1], v[0]), sub(v[2], v[0]));
-    // det-scan: allow(std_float_fn): spec 121 §15.3 pins IEEE sqrt in the disc push.
-    let horiz = (nx * nx + nz * nz).sqrt();
-    if horiz < 1e-6 || ny.abs() > horiz {
-        return None;
-    }
-    let inv = 1.0 / horiz;
-    let mut best: Option<(f32, [f32; 3], [f32; 3])> = None;
-    for i in 0..3 {
-        for j in i + 1..3 {
-            let dx = v[i][0] - v[j][0];
-            let dz = v[i][2] - v[j][2];
-            let d2 = dx * dx + dz * dz;
-            if best.is_none_or(|(bd, _, _)| d2 > bd) {
-                best = Some((d2, v[i], v[j]));
-            }
-        }
-    }
-    best.map(|(_, a, b)| ([nx * inv, nz * inv], a, b))
 }
 fn wall_span(v: [[f32; 3]; 3], a: [f32; 3], b: [f32; 3], px: f32, pz: f32) -> Option<(f32, f32)> {
     let abx = b[0] - a[0];

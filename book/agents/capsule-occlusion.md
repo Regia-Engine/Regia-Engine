@@ -109,7 +109,7 @@ uploads the 16 characters nearest the eye (none past `max_distance`, 40 m by def
   switch off is byte-identical, and direct sunlight is byte-identical with the switch on or off).
 - `cargo test -p regia_animation --lib capsule_rig` (`capsule_set_follows_pose`: capsule ends within
   1 mm of their bones across 30 animation steps).
-- `cargo test -p regia_agent --lib capsule_occlusion` (including protocol dispatch and rejected-request atomicity).
+- `cargo test -p regia_agent_render --lib capsule_occlusion` (including protocol dispatch and rejected-request atomicity).
 - `cargo test -p regia_pt --test capsule_occlusion_reference -- --nocapture` (unchanged 20% darkening tolerance).
 - `cargo test -p regia_render --test capsule_occlusion capsule_occlusion_forward_timing -- --ignored --nocapture`
   (manual GPU timestamp A/B, ten characters at 1440p; no timing budget assertion).

@@ -11,11 +11,15 @@
 //! # Pieces
 //!
 //! - [`WebChunkIndex`]: the per-pack hash index and its range arithmetic.
+//! - [`WebPageScene`]: the scene index a web page pack ships (`regia-web-scene.json`, ADR-17446),
+//!   which gives the loader its [`WebContentPlan`].
 //! - [`WebIo`]: the injected browser seam. Every operation (HTTP fetch, Cache API get/put/delete,
 //!   the generation pointer read and compare-and-swap) is started, then polled, because every
 //!   browser API behind it is asynchronous. The browser host implements it over `fetch`,
 //!   `AbortController` and `caches`; [`testing::MemoryWebIo`] is the deterministic in-memory
 //!   double used by the tests (range server, no-range server, offline, corrupt cache, quota).
+//! - `BrowserWebIo` and `WebPagePack` (wasm32 only, ADR-17446): that host, and the open, install and
+//!   read calls a page pack's game makes. [`WebIoTable`] is the part of the host that runs anywhere.
 //! - [`WebAssetLoader`]: installs one content generation transactionally (its startup closure
 //!   must verify and be cached before the generation pointer moves), then streams later assets by
 //!   priority with bounded concurrency and cancellation. It hands out [`VerifiedAsset`]s only:
@@ -28,21 +32,32 @@
 //! Every transition is driven by [`WebAssetLoader::step`], so tests run fixed step sequences with
 //! no clock or sleep, and the [`WebLoadCounters`] of two identical runs are equal.
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
 mod chunk_index;
 mod io;
 mod loader;
+mod page_scene;
 mod pak_bridge;
 pub mod testing;
 mod texture;
 
+#[cfg(target_arch = "wasm32")]
+pub use browser::{BrowserWebIo, WebPagePack};
 pub use chunk_index::{
     WEB_CHUNK_INDEX_VERSION, WEB_CHUNK_SIZE_DEFAULT, WEB_CHUNK_SIZE_MAX, WEB_CHUNK_SIZE_MIN, WebChunkIndex,
 };
-pub use io::{WebCacheKey, WebIo, WebIoEvent, WebIoId, WebIoOp, WebPointer};
+pub use io::{WebCacheKey, WebIo, WebIoEvent, WebIoId, WebIoOp, WebIoTable, WebPointer, parse_content_range};
 pub use loader::{
     VerifiedAsset, WEB_MAX_IN_FLIGHT_DEFAULT, WEB_STARTUP_PRIORITY, WebAssetEntry, WebAssetLoader,
     WebAssetRole, WebAssetState, WebAssetStatus, WebCellEntry, WebContentPlan, WebLoadCounters,
     WebLoaderPhase, WebRangeMode, WebRequestHandle, WebResidency,
+};
+pub use page_scene::{
+    WEB_PACKAGE_MANIFEST_FILE, WEB_SCENE_FILE, WEB_SCENE_FORMAT, WEB_SCENE_FORMAT_VERSION,
+    WEB_SCENE_GEOMETRY_TYPE, WEB_SCENE_PACK_DIR, WEB_SCENE_SCHEMA, WebPageScene, WebSceneAsset,
+    WebSceneError, WebSceneSource, web_asset_role, web_scene_migration_sources, web_scene_schema_fingerprint,
+    web_scene_version,
 };
 pub use pak_bridge::{WebPakEntryInfo, WebPakIndex, decode_verified_pak_entry};
 pub use texture::{

@@ -227,7 +227,11 @@ pub fn check_fit(args: &CheckFitArgs) -> Result<bool> {
     }
     let mut sources = Vec::new();
     for path in &documents {
-        let rel = path.strip_prefix(project).unwrap_or(path).display().to_string();
+        let rel = path
+            .strip_prefix(project)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         sources.push((rel, text));
     }
@@ -532,7 +536,11 @@ mod tests {
             ts.set_locale(tag);
             load_project_fonts(&mut ts, root);
             for path in &sources {
-                let rel = path.strip_prefix(root).unwrap_or(path).display().to_string();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 let text = std::fs::read_to_string(path).expect("doc");
                 let file = parse_ui_ron(&text, &rel, &UiMigrators::default()).expect("parses");
                 out.push(

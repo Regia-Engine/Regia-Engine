@@ -50,6 +50,13 @@ struct SharedTextures {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SHARED: RefCell<Option<SharedTextures>> = const { RefCell::new(None) };
 }
 
@@ -59,9 +66,11 @@ pub(crate) struct Scope(Option<SharedTextures>);
 impl Scope {
     /// Prepare identities before input hashing: creating an image's .meta must not invalidate
     /// the first cook's input key. Only external files within the canonical project qualify.
+    /// `sidecars` are the files `sources` reference by URI.
     pub(crate) fn enter(
         project_root: &Path,
         cache: &Path,
+        sources: &[PathBuf],
         sidecars: &BTreeSet<PathBuf>,
     ) -> Result<Self, CookError> {
         let root = std::fs::canonicalize(project_root)?;
@@ -87,6 +96,7 @@ impl Scope {
                     .map(|row| row.id),
             );
         }
+        let mask_cutoffs = mask_cutoffs(sources);
         for path in sidecars {
             let ext = path
                 .extension()
@@ -153,7 +163,16 @@ impl Scope {
             );
             for usage in USAGES {
                 for quality in [TextureCookQuality::High, TextureCookQuality::Low] {
-                    state.identity(&canonical, &logical, logical.usage_or(usage), quality);
+                    let usage = logical.usage_or(usage);
+                    state.identity(&canonical, &logical, usage, quality);
+                    // A skipped or restored glTF is not imported, so the variant its MASK
+                    // materials ask for is registered here (ADR-17182).
+                    for cutoff in mask_cutoffs.get(&canonical).into_iter().flatten() {
+                        let mut masked = logical.clone();
+                        if masked.derive_alpha_cutoff(usage, f32::from_bits(*cutoff)) {
+                            state.identity(&canonical, &masked, usage, quality);
+                        }
+                    }
                 }
             }
         }
@@ -165,6 +184,20 @@ impl Drop for Scope {
     fn drop(&mut self) {
         SHARED.with(|s| *s.borrow_mut() = self.0.take());
     }
+}
+
+/// The cutoffs (as bits) the `MASK` materials of `sources` give each external image, by the image's
+/// canonical path.
+fn mask_cutoffs(sources: &[PathBuf]) -> BTreeMap<PathBuf, BTreeSet<u32>> {
+    let mut out: BTreeMap<PathBuf, BTreeSet<u32>> = BTreeMap::new();
+    for source in sources {
+        for (image, cutoff) in crate::cook::gltf_mask_images_of(source) {
+            if let Ok(canonical) = std::fs::canonicalize(image) {
+                out.entry(canonical).or_default().insert(cutoff.to_bits());
+            }
+        }
+    }
+    out
 }
 
 fn settings(root: &Path, rel: &str, ext: &str, explicit: Option<&str>) -> TextureImporterSettings {
@@ -392,7 +425,7 @@ pub(crate) fn cached(id: AssetId, width: u32, height: u32, pixels: &[u8]) -> Opt
         }
         // A missing or invalid output must be replaced after the caller re-encodes it.
         state.written.remove(&id);
-        let bytes = std::fs::read(state.cache.join(cooked_file_name(id))).ok()?;
+        let bytes = regia_asset::cook_set::read(&state.cache.join(cooked_file_name(id))).ok()?;
         let (header, payload) = regia_asset::decode_cooked_file(&bytes).ok()?;
         let ty = if header.type_tag == regia_asset::AssetTypeTag::texture().0 {
             "regia_asset::CookedTexture"
@@ -417,7 +450,7 @@ pub(crate) fn already_written(id: AssetId) -> bool {
                 .pending
                 .get(&id)
                 .is_some_and(|hash| state.written.get(&id) == Some(hash))
-                && state.cache.join(cooked_file_name(id)).is_file()
+                && regia_asset::cook_set::is_file(&state.cache.join(cooked_file_name(id)))
         })
     })
 }
@@ -497,12 +530,31 @@ fn publish_manifest(state: &SharedTextures, manifest: &mut BTreeMap<String, Mani
     for row in replacements.into_values() {
         manifest.insert(row.path.clone(), row);
     }
-    used.into_iter().filter(|(_, ids)| ids.len() > 1).map(|(source, ids)| {
-        let warning = format!("shared_texture_settings: {source} has {} different effective texture settings; keeping separate cooked ids: {}",
-            ids.len(), ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+    let mut warnings: Vec<String> = used.into_iter().filter(|(_, ids)| ids.len() > 1).map(|(source, ids)| {
+        format!("shared_texture_settings: {source} has {} different effective texture settings; keeping separate cooked ids: {}",
+            ids.len(), ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+    }).collect();
+    // An image only models read is cooked under the settings they ask for. An asset that names the
+    // image itself then finds no cooked file, and nothing else reports it.
+    let published: BTreeSet<AssetId> = manifest.values().map(|row| row.id).collect();
+    warnings.extend(
+        state
+            .sources
+            .values()
+            .filter(|s| dependencies.contains(&s.id) && !published.contains(&s.id))
+            .map(|s| {
+                format!(
+                    "shared_texture_unowned: an asset reads {} by its own id, but every model that uses the image \
+                     cooks it with other settings, so that id has no cooked file. Set those settings in the image's \
+                     .meta (for a MASK material's coverage, `alpha_cutoff`: its cutoff, or 0 for plain mips)",
+                    s.path
+                )
+            }),
+    );
+    for warning in &warnings {
         tracing::warn!(target: "regia_asset_pipeline", "{warning}");
-        warning
-    }).collect()
+    }
+    warnings
 }
 
 #[cfg(test)]
@@ -523,6 +575,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An asset that names an image's own id is reported when only a variant of the image is
+    /// cooked, and not when the image's own cook is there.
+    #[test]
+    fn an_unpublished_image_id_that_an_asset_reads_is_reported() {
+        let cache = regia_test_utils::unique_temp_dir("shared-texture-unowned");
+        let (image, material) = (AssetId::new_random(), AssetId::new_random());
+        let header = regia_asset::CookedHeader {
+            format_version: regia_asset::COOKED_FORMAT_VERSION,
+            type_tag: regia_core::id::TypePathHash::of("regia_asset::CookedStandardMaterial"),
+            asset_id: material,
+            importer_version: 1,
+            dependencies: vec![image],
+            payload_len: 0,
+        };
+        let bytes = regia_asset::encode_cooked_file(&header, &[]).expect("cooked file");
+        std::fs::write(cache.join(cooked_file_name(material)), bytes).expect("write");
+        let mut state = SharedTextures {
+            cache: cache.clone(),
+            ..SharedTextures::default()
+        };
+        state.sources.insert(
+            cache.join("leaves.png"),
+            Source {
+                id: image,
+                path: "assets/leaves.png".into(),
+                default_key: String::new(),
+                importer_version: 1,
+                heightfield: false,
+            },
+        );
+        let row = |path: &str, id, type_path: &str| ManifestEntry {
+            path: path.into(),
+            id,
+            type_path: type_path.into(),
+        };
+        let mut manifest = BTreeMap::new();
+        manifest.insert(
+            "assets/m.material.ron".to_owned(),
+            row(
+                "assets/m.material.ron",
+                material,
+                "regia_asset::CookedStandardMaterial",
+            ),
+        );
+        let warnings = publish_manifest(&state, &mut manifest);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("shared_texture_unowned: an asset reads assets/leaves.png "),
+            "{warnings:?}"
+        );
+        manifest.insert(
+            "assets/leaves.png".to_owned(),
+            row("assets/leaves.png", image, "regia_asset::CookedTexture"),
+        );
+        assert_eq!(publish_manifest(&state, &mut manifest), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]

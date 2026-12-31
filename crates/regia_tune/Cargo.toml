@@ -1,0 +1,28 @@
+[package]
+name = "regia_tune"
+description = "Live dials: a shipped baseline and a tick-queued overlay a game tunes while it runs (ADR-16389)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Turns live editing on in a release build. Debug builds already allow it.
+dev = []
+# Copy applied dials onto Bevy resources and components. Off unless a host asks.
+ecs = ["dep:bevy_ecs"]
+# Plain registration helpers for the script host. No scripting runtime.
+lua = []
+
+[dependencies]
+tracing = { workspace = true }
+bevy_ecs = { workspace = true, optional = true }
+
+[dev-dependencies]
+regia_macros = { workspace = true }
+blake3 = { workspace = true }
+
+[lints]
+workspace = true

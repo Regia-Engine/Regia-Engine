@@ -1,29 +1,30 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The GPU side of the dynamic caster overlay (ADR-10118, KI-RN-002): the static depth layer
-//! of the sun cascades and the blit that moves depth between it and the live map.
+//! of the sun cascades and hardware depth copies between it and the live map.
 //!
 //! While the overlay is engaged the frame's sun shadow passes draw the static casters into the
 //! static layer (`statics`), and each overlay job rebuilds a page of the live map (the cascades
-//! the receivers sample) by copying the page from the static layer and drawing the moving casters
-//! over it. The live map holds exactly what a full redraw of every caster would: depth testing
-//! keeps the nearest fragment whatever the draw order, and the copy moves the texels unchanged.
-//! The receivers' bindings never change. The static layer is made when the overlay first engages
-//! and follows the cascade targets' size; it is synced from the live map (one full-cascade blit)
-//! each time the overlay engages after the passes drew into the live map.
+//! the receivers sample) by copying the page from the static layer via `copy_texture_to_texture`
+//! and drawing the moving casters over it. The live map holds exactly what a full redraw of every
+//! caster would: depth testing keeps the nearest fragment whatever the draw order, and the copy
+//! moves the texels unchanged without fragment-depth writes. The receivers' bindings never change.
+//! The static layer is made when the overlay first engages and follows the cascade targets' size;
+//! it is synced from the live map (one full-cascade copy) each time the overlay engages after the
+//! passes drew into the live map.
 
 use crate::compile_budget::CompileDevice as _;
 use std::collections::HashMap;
 
 /// One static-layer cascade: its depth texture, the view the static passes draw into, and the
-/// blit groups reading it (into the live map) and reading the live map (into it).
+/// blit bind group for partial sub-rect page copies (`Depth32Float` supports hardware
+/// `copy_texture_to_texture` only for full-texture copies in WebGPU).
 pub(super) struct StaticCascade {
-    _texture: wgpu::Texture,
+    /// The static layer's depth texture (source/destination for full-cascade copies).
+    pub(super) texture: wgpu::Texture,
     /// The static layer's view (the static passes' attachment while engaged).
     pub(super) view: wgpu::TextureView,
-    /// Reads the static layer (an overlay job's copy into the live map).
+    /// Reads the static layer for partial sub-rect overlay page blits.
     pub(super) from_static: wgpu::BindGroup,
-    /// Reads the live map (the sync copy into the static layer).
-    pub(super) from_live: wgpu::BindGroup,
 }
 
 /// The overlay's per-view state: the CPU classifier and the static layer.
@@ -31,6 +32,8 @@ pub(super) struct StaticCascade {
 pub(crate) struct OverlayLayer {
     /// Which casters are in the overlay, and their pages.
     pub(super) cpu: crate::paged_shadow::CasterOverlay,
+    /// This frame's live-map pages per cascade; the lists keep their storage between frames.
+    pub(super) rounds: Vec<crate::paged_shadow::CascadeRound>,
     /// `(edge, active cascades, per cascade)` of the static layer.
     statics: Option<(u32, u32, Vec<StaticCascade>)>,
     /// The static layer holds the live map's static depth (false after a frame drew into the
@@ -38,7 +41,7 @@ pub(crate) struct OverlayLayer {
     pub(super) synced: bool,
     /// The overlay is engaged this frame.
     pub(super) engaged: bool,
-    /// The depth blit, made on the first engage.
+    /// The depth blit for partial sub-rect page copies, made on the first engage.
     blit: Option<BlitPipe>,
 }
 
@@ -77,7 +80,7 @@ impl OverlayLayer {
             .map(|(_, _, list)| list.as_slice())
     }
 
-    /// The depth blit, once [`Self::ensure`] made it.
+    /// The depth blit for partial sub-rect page copies, once [`Self::ensure`] made it.
     pub(super) fn blit(&self) -> Option<&wgpu::RenderPipeline> {
         self.blit.as_ref().map(|blit| &blit.pipeline)
     }
@@ -99,7 +102,7 @@ impl OverlayLayer {
         if self.statics(edge, count).is_none() {
             let list = live
                 .iter()
-                .map(|live_view| {
+                .map(|_| {
                     let texture = d.create_texture(&wgpu::TextureDescriptor {
                         label: Some("csm static layer"),
                         size: wgpu::Extent3d {
@@ -111,27 +114,25 @@ impl OverlayLayer {
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: wgpu::TextureFormat::Depth32Float,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST,
                         view_formats: &[],
                     });
                     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    let group = |source: &wgpu::TextureView, label| {
-                        d.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some(label),
-                            layout: &blit.layout,
-                            entries: &[wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(source),
-                            }],
-                        })
-                    };
-                    let from_static = group(&view, "csm overlay from static");
-                    let from_live = group(live_view, "csm overlay from live");
+                    let from_static = d.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("csm overlay from static"),
+                        layout: &blit.layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        }],
+                    });
                     StaticCascade {
-                        _texture: texture,
+                        texture,
                         view,
                         from_static,
-                        from_live,
                     }
                 })
                 .collect();
@@ -143,7 +144,7 @@ impl OverlayLayer {
 }
 
 impl BlitPipe {
-    /// Builds the depth blit (`shadow_overlay_blit.wgsl`).
+    /// Builds the depth blit (`shadow_overlay_blit.wgsl`) for partial sub-rect page copies.
     fn new(d: &wgpu::Device) -> Result<Self, crate::RenderError> {
         let module = super::pipelines::shader_module(
             d,

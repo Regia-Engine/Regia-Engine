@@ -44,7 +44,7 @@
 
 pub(crate) mod contact;
 pub mod schedule;
-mod support;
+pub(crate) mod support;
 pub(crate) mod sync_buf;
 pub mod tasks;
 pub mod wide;
@@ -308,6 +308,17 @@ fn integrate_gyroscopic(state: &mut BodyState, b: &Body, h: f32) {
     state.w = q.rotate(omega2);
 }
 
+/// `v`, whose squared length is `length_sq`, scaled down to the speed `max`. A squared length past the
+/// `f32` range would scale it to zero, so the direction then comes from a smaller copy.
+pub(crate) fn clamp_speed(v: Vec3, length_sq: f32, max: f32) -> Vec3 {
+    if length_sq == f32::INFINITY {
+        let largest = det_max(det_max(v.x.abs(), v.y.abs()), v.z.abs());
+        let small = Vec3::new(v.x / largest, v.y / largest, v.z / largest);
+        return small.scale(max / sqrt(small.length_squared()));
+    }
+    v.scale(max / sqrt(length_sq))
+}
+
 /// Box3D's `b3IntegratePositionsTask`: clamp speeds, then advance the position and rotation deltas,
 /// for the awake-body slice starting at `start`.
 pub(crate) fn integrate_positions_range(
@@ -328,11 +339,11 @@ pub(crate) fn integrate_positions_range(
         if v2 > max_linear_speed_sq
             && (ctx.bullet_speed == BulletSpeed::WorldLimit || !bodies[body_id as usize].is_bullet)
         {
-            state.v = state.v.scale(max_linear_speed / sqrt(v2));
+            state.v = clamp_speed(state.v, v2, max_linear_speed);
         }
         let w2 = state.w.length_squared();
         if w2 > max_angular_speed_sq && !bodies[body_id as usize].allow_fast_rotation {
-            state.w = state.w.scale(max_angular_speed / sqrt(w2));
+            state.w = clamp_speed(state.w, w2, max_angular_speed);
         }
         state.dp = mul_add(state.dp, h, state.v);
         if state.w.x.to_bits() != 0
@@ -401,6 +412,11 @@ pub(crate) trait SubstepConstraintHook {
     fn solve(&mut self, world: &World, states: &mut [BodyState], ctx: &StepContext, use_bias: bool);
     /// Substep-rate hook called after the relax pass of each substep (e.g. wheel spin reaction).
     fn post_solve_substep(&mut self, _world: &World, _states: &mut [BodyState], _ctx: &StepContext) {}
+    /// Called in each substep right after the position deltas advance and before the relax pass,
+    /// for a hook that moves its bodies itself and has to replace those deltas.
+    fn post_integrate(&mut self, _world: &World, _states: &mut [BodyState], _ctx: &StepContext) {}
+    /// Called once after the restitution pass, when that pass ran.
+    fn post_restitution(&mut self, _world: &World, _states: &mut [BodyState], _ctx: &StepContext) {}
 }
 
 /// Crate-internal handle to a [`DetMath`] provider that preserves `Sync` when statically known.
@@ -437,19 +453,41 @@ impl<'a> SolverMath<'a> {
 /// Strict uses scalar lane groups on one thread without invoking the executor. Fast selects
 /// its lane backend and workers through execution settings. Both retain the same row expressions
 /// and overflow/color order. A non-default schedule or disabled Fast grouping uses scalar rows.
+#[inline]
+pub(crate) fn body_active_in_filter(
+    bodies: &[crate::body::Body],
+    filter: Option<&[bool]>,
+    body_id: i32,
+) -> bool {
+    match filter {
+        None => true,
+        Some(mask) => {
+            let idx = body_id as usize;
+            bodies
+                .get(idx)
+                .is_some_and(|b| b.body_type != crate::body::BodyType::Dynamic)
+                || mask.get(idx).copied().unwrap_or(false)
+        }
+    }
+}
+
 pub(crate) fn solve_contacts(
     world: &mut World,
     ctx: &StepContext,
     math: SolverMath<'_>,
     hook: Option<&mut dyn SubstepConstraintHook>,
     executor: &dyn TaskExecutor,
+    active_filter: Option<&[bool]>,
 ) -> SolveStats {
     world.hit_candidates.clear();
-    support::prepare(world, ctx, math.as_dyn(), hook.is_some());
-    if world.schedule.is_default() && (world.def.mode == Mode::Strict || world.exec.wide_solver) {
+    support::prepare(world, ctx, math.as_dyn(), hook.is_some(), active_filter);
+    if active_filter.is_none()
+        && world.schedule.is_default()
+        && (world.def.mode == Mode::Strict || world.exec.wide_solver)
+    {
         return wide::dispatch::solve_staged(world, ctx, math, hook, executor);
     }
-    solve_reference(world, ctx, math.as_dyn(), hook)
+    solve_reference(world, ctx, math.as_dyn(), hook, active_filter)
 }
 
 /// The scalar reference solver (Box3D's `b3SolverStep`, single-threaded), optionally running a
@@ -459,9 +497,17 @@ fn solve_reference(
     ctx: &StepContext,
     math: &dyn DetMath,
     mut hook: Option<&mut dyn SubstepConstraintHook>,
+    active_filter: Option<&[bool]>,
 ) -> SolveStats {
     let _span = tracing::trace_span!("phys_core.solve").entered();
-    let awake_count = world.sets[AWAKE_SET as usize].bodies.len();
+    let awake_count = match active_filter {
+        None => world.sets[AWAKE_SET as usize].bodies.len(),
+        Some(_) => world.sets[AWAKE_SET as usize]
+            .bodies
+            .iter()
+            .filter(|&&id| body_active_in_filter(&world.bodies, active_filter, id))
+            .count(),
+    };
     let mut states = core::mem::take(&mut world.solver_scratch.states);
     states.clear();
     states.extend(world.sets[AWAKE_SET as usize].bodies.iter().map(|&id| {
@@ -549,7 +595,10 @@ fn solve_reference(
                 .bodies
                 .iter()
                 .enumerate()
-                .filter(|&(_, &id)| body_multiplier(world, id) == multiplier)
+                .filter(|&(_, &id)| {
+                    body_multiplier(world, id) == multiplier
+                        && body_active_in_filter(&world.bodies, active_filter, id)
+                })
                 .map(|(i, _)| i),
         );
         // The hook runs inside the base-rate batch, which therefore runs even with no awake world
@@ -605,6 +654,11 @@ fn solve_reference(
             let _span = tracing::trace_span!("phys_core.prepare").entered();
             for &id in &order {
                 let c = &world.contacts[id as usize];
+                if !body_active_in_filter(&world.bodies, active_filter, c.body_a())
+                    || !body_active_in_filter(&world.bodies, active_filter, c.body_b())
+                {
+                    continue;
+                }
                 // A contact without an island solves at the base rate.
                 let island_multiplier = if c.island_id == NULL {
                     schedule::SubstepMultiplier::One
@@ -633,6 +687,12 @@ fn solve_reference(
                 }
             }
             for &id in &joint_order {
+                if let Some(Some(j)) = world.joints.joints.get(id as usize)
+                    && (!body_active_in_filter(&world.bodies, active_filter, j.body_a)
+                        || !body_active_in_filter(&world.bodies, active_filter, j.body_b))
+                {
+                    continue;
+                }
                 let island = world.joint_islands[id as usize].0;
                 if island == NULL || multipliers[island as usize] != multiplier {
                     continue;
@@ -688,6 +748,7 @@ fn solve_reference(
             // point past LINEAR_SLOP. A half-space, mesh, or height field, a one-point manifold, a
             // spring already capped at contact_speed, and a point already due to enter the slop
             // write nothing.
+            let _slop_span = tracing::trace_span!("phys_core.recover_static_slop").entered();
             for _ in 0..contact::STATIC_SLOP_RECOVERY_PASSES {
                 let mut recovered = false;
                 for contacts in contacts_by_band.iter_mut() {
@@ -699,7 +760,11 @@ fn solve_reference(
                     break;
                 }
             }
+            drop(_slop_span);
             integrate_positions(world, &mut states, &indices, ctx);
+            if let Some(h) = batch_hook.as_deref_mut() {
+                h.post_integrate(world, &mut states, ctx);
+            }
             for _ in 0..RELAX_ITERATIONS {
                 for (band, (joints, contacts)) in joints_by_band.iter().zip(&mut contacts_by_band).enumerate()
                 {
@@ -727,6 +792,9 @@ fn solve_reference(
                 for c in contacts_by_band.iter_mut().flatten() {
                     contact::restitution(c, &mut states, ctx);
                 }
+            }
+            if let Some(h) = batch_hook {
+                h.post_restitution(world, &mut states, ctx);
             }
         }
         for c in contacts_by_band.iter().flatten() {

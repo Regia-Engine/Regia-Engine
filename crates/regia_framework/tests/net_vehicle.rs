@@ -409,14 +409,11 @@ fn shove(
     }
     shove.done = true;
     for car in &cars {
-        if let Some(body) = physics.bodies.get_mut(car.vehicle.chassis().to_handle()) {
-            let v = regia_physics::convert::from_rapier_vec3(body.linvel()) + shove.velocity;
-            body.set_linvel(regia_physics::convert::to_rapier_vec3(v), true);
-            let (at, rot) = regia_physics::convert::from_rapier_pose(body.position());
-            body.set_position(
-                regia_physics::convert::to_rapier_pose(at + shove.teleport, rot),
-                true,
-            );
+        let chassis = car.vehicle.chassis();
+        if let Some(body) = physics.body_snapshot(chassis) {
+            let v = body.linear_velocity + shove.velocity;
+            physics.set_body_linear_velocity(chassis, v, true);
+            physics.set_body_pose(chassis, body.translation + shove.teleport, body.rotation, true);
         }
     }
 }
@@ -1658,15 +1655,15 @@ fn two_apps_drive_a_car_on_rapier() {
     assert!(jump <= 0.1, "{jump}");
     // The copy's kinematic chassis follows it in the client's shared world.
     let world = client.world_mut();
-    let mut q = world.query_filtered::<(&Transform, &regia_physics::RigidBodyHandle), With<NetVehicle>>();
+    let mut q = world.query_filtered::<(&Transform, &regia_physics::BodyHandle), With<NetVehicle>>();
     let (pose, handle) = q
         .iter(world)
         .next()
         .map(|(t, h)| (*t, *h))
         .expect("the copy has a body");
     let physics = world.resource::<PhysicsWorld>();
-    let body = physics.bodies.get(handle.to_handle()).expect("body");
+    let body = physics.body_snapshot(handle).expect("body");
     assert!(body.is_kinematic());
-    let (at, _) = regia_physics::convert::from_rapier_pose(body.position());
+    let at = body.translation;
     assert!(at.distance(pose.translation) < 1.0, "{at} {}", pose.translation);
 }

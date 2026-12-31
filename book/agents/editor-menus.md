@@ -1,7 +1,7 @@
 # Editor menus, packaging and Help (agents)
 
-The editor's menu bar (spec 19 § 2, ADR-7475) has **File**, **Create**, **Edit**, **View**, **Tools**, **Prefab**
-(ADR-13419), **Sequence**, **Play** and **Help**. Every item is a registered UI action with an agent call that does what clicking it does, and
+The editor's menu bar (spec 19 § 2, ADR-7475) has **File**, **Create**, **Edit**, **Object**, **View**, **Tools**, **Prefab**
+(ADR-13419), **Sequence**, **Play**, **Help** and **Window**. Every item is a registered UI action with an agent call that does what clicking it does, and
 `editor.menu_list` answers the whole tree, so an agent can find and run any menu item. This page also covers
 File ▸ **Package for platform…**, Tools ▸ **Rebuild asset database**, **Clear caches…** and **Bake reflection captures**, Help ▸ **Documentation**,
 **Agent guide**, **Glossary** and **About**, and the Project Settings **Icon** picker. All of it is desktop-editor only.
@@ -38,6 +38,11 @@ listed ones, in order (ADR-7496). Create ▸ Shape has one item per primitive ki
 | Sequence | Render movie… (`editor.render_movie { sequence }`, ADR-7726; the dialog and its job: [Render movie](render-movie.md)), Render Queue (`editor.render_queue_state`, ADR-14896; [Render queue](render-queue.md)) |
 | Play | Play, Simulate (`editor.play { mode: "simulate" }`), Pause, Resume, Stop, Step, Compile (`agent.hot_reload`), Players ▸ 1–4 (`editor.play { players }`) |
 | Help | Documentation, Agent guide, Glossary (`editor.help_open { topic }`), Copy system information (`editor.system_info`), Report a bug… (`editor.bug_report`), About Regia Engine (`editor.about { open: true }`) |
+| Window | [Live Tuning](live-tuning.md) (`editor.tune_list { open: true }`) opens the dock even when no game is attached. |
+
+When validation holds a Play request, `editor.actions` lists **Play anyway** and **Cancel** in
+`shell.play.check_dialog`. Filtering on `shell.play` includes both controls. An agent with
+`edit_scene` permission can pass `ignore_check: true` to `editor.play` for one request.
 
 ## Package for platform (`editor.package_start`, `editor.package_status`)
 
@@ -218,7 +223,17 @@ permission; the report is not a document edit and does not go on the undo stack.
 number from 0 to 500), `bad_dry_run` (not a boolean), `bug_report_write_failed` (the folder could not be created or the
 file written; the message names the path).
 
-The log lines are the editor's log records as written (`LEVEL target: message`); they are not translated.
+The log lines are the editor's log records (`LEVEL target: message`), without the names below; they are not translated.
+
+**What the text leaves out.** The copied block, `editor.system_info` and the bug report are made to be shared, so they
+hold no place on disk and no name of a person, computer or project. An absolute path becomes `[path]`; the account name
+`[user]`; the computer's name `[host]`; the open project's folder name and manifest name `[project]`. This applies to the
+adapter, driver and OS texts and to every log line; keys, tokens, email addresses and local network addresses are taken
+out of the log lines too. A path relative to the project (`assets/levels/harbor.scene.ron`) stays in a log line, because
+it says which asset failed; the system information block holds no file name at all. Read a report before you share it: an
+asset's own name can say what you are making. A name of one or two letters, or one that is an ordinary word (`admin`,
+`test`), is hidden only inside a path. The `path` field of `editor.bug_report` is the real place of the file on this
+computer, for the caller to open; it is not part of the text.
 
 ## Project icon (`editor.project_icon`, `editor.project_icon_info`)
 

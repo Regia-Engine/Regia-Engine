@@ -200,13 +200,25 @@ impl PanelParams {
     /// the billboard turned toward `eye`.
     #[must_use]
     pub fn unit_to_world(&self, eye: Vec3) -> Affine3A {
-        let (scale, rotation, translation) = self.transform.to_scale_rotation_translation();
-        let rotation = billboard_rotation(self.settings.billboard, rotation, translation, eye);
         let [w, h] = self.size_m;
         let [px, py] = self.settings.pivot;
         // (u, v) -> ((u - px) w, (py - v) h, 0) in the panel's local metres.
         let local =
             Affine3A::from_cols_array(&[w, 0.0, 0.0, 0.0, -h, 0.0, 0.0, 0.0, 1.0, -px * w, py * h, 0.0]);
+        if self.settings.billboard == Billboard::None {
+            // As it is: a decomposition would lose the shear of a skewed parent.
+            return self.transform * local;
+        }
+        let axes = self.transform.matrix3;
+        let lengths = Vec3::new(axes.x_axis.length(), axes.y_axis.length(), axes.z_axis.length());
+        let (scale, own, translation) =
+            if lengths.min_element() >= f32::MIN_POSITIVE && axes.determinant() != 0.0 {
+                self.transform.to_scale_rotation_translation()
+            } else {
+                // Scaled to nothing along an axis: there is no rotation to read back.
+                (lengths, Quat::IDENTITY, Vec3::from(self.transform.translation))
+            };
+        let rotation = billboard_rotation(self.settings.billboard, own, translation, eye);
         Affine3A::from_scale_rotation_translation(scale, rotation, translation) * local
     }
 
@@ -486,8 +498,22 @@ thread_local! {
     /// Times [`refresh_targets`] locked the renderer. A quiet frame must not increase this.
     ///
     /// Per test thread, so a parallel `cargo test` cannot bump another test's count.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static REFRESH_LOCKS: Cell<u64> = const { Cell::new(0) };
     /// Times [`tag_target_nodes`] walked a target tree. A stable tree must not increase this.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TAG_WALKS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -1200,12 +1226,16 @@ impl regia_render::FramePass for WorldPanelPass {
             };
             // Redraw the panel's texture when its quads changed (or every frame when live).
             let [w, h] = surface.size;
+            // A panel over the device's texture limit is drawn at a reduced scale; its quads keep
+            // their logical viewport (ADR-16019).
+            let max_side = device.device.limits().max_texture_dimension_2d;
+            let scale = crate::group_layer::layer_scale([w as f32, h as f32], max_side);
             if surface.texture.is_none() {
                 let texture = dev.create_texture(&wgpu::TextureDescriptor {
                     label: Some("ui world panel"),
                     size: wgpu::Extent3d {
-                        width: w.max(1),
-                        height: h.max(1),
+                        width: ((w as f32 / scale).ceil() as u32).max(1),
+                        height: ((h as f32 / scale).ceil() as u32).max(1),
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -1234,7 +1264,9 @@ impl regia_render::FramePass for WorldPanelPass {
                     &device,
                     ctx.encoder,
                     &view,
-                    Some(&texture),
+                    // Backdrop blur copies by panel px, which a reduced texture does not have: the
+                    // tint still draws.
+                    (scale == 1.0).then_some(&texture),
                     PANEL_FORMAT,
                     w,
                     h,
@@ -1629,9 +1661,10 @@ pub fn world_click(world: &mut World, params: &Value) -> Result<Value, UiBridgeE
         ));
     };
     // A scene surface nearer than the panel (beyond a small bias for panels mounted on a mesh)
-    // takes the click.
+    // takes the click, unless the panel is drawn over the scene.
     const BIAS: f32 = 0.01;
-    let occluded = occluder.is_some_and(|d| d + BIAS < hit.distance);
+    let depth_test = world.get::<WorldPanel>(root).is_none_or(|p| p.depth_test);
+    let occluded = depth_test && occluder.is_some_and(|d| d + BIAS < hit.distance);
     if occluded {
         let size = root_target_size(world, root).unwrap_or([1.0, 1.0]);
         let click = WorldClick {
@@ -2216,5 +2249,37 @@ mod tests {
             after_first + 2,
             "a multisampled depth view must create one bind group"
         );
+    }
+
+    /// A panel scaled in from nothing has a transform without an inverse for its first frames.
+    #[test]
+    fn a_panel_scaled_to_nothing_is_finite_and_missed_by_rays() {
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        for billboard in [Billboard::None, Billboard::Full, Billboard::AxisY] {
+            for scale in [Vec3::ZERO, Vec3::new(0.0, 1.0, 1.0)] {
+                let p = panel(
+                    Affine3A::from_scale_rotation_translation(scale, Quat::IDENTITY, at),
+                    WorldPanel {
+                        billboard,
+                        ..WorldPanel::default()
+                    },
+                );
+                let m = p.unit_to_world(at + Vec3::Z * 4.0);
+                assert!(m.is_finite(), "{billboard:?} {scale}: {m}");
+                assert!(ray_panel(at + Vec3::Z * 4.0, Vec3::NEG_Z, &m).is_none());
+            }
+        }
+    }
+
+    /// A turned panel under a stretched parent is skewed, and drawn so.
+    #[test]
+    fn a_skewed_parent_skews_the_panel() {
+        let transform = Affine3A::from_scale(Vec3::new(2.0, 1.0, 1.0))
+            * Affine3A::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let m = panel(transform, WorldPanel::default()).unit_to_world(Vec3::Z);
+        let corner = m.transform_point3(Vec3::new(1.0, 0.0, 0.0));
+        // Half the 2 m by 1 m panel, right and up of its centre.
+        let want = transform.transform_point3(Vec3::new(1.0, 0.5, 0.0));
+        assert!((corner - want).length() < 1e-5, "{corner} for {want}");
     }
 }

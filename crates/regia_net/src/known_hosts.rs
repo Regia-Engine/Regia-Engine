@@ -186,9 +186,8 @@ pub fn normalize_host_id(text: &str) -> Result<String, KnownHostsError> {
     Ok(id.to_ascii_lowercase())
 }
 
-#[cfg(feature = "ecs")]
-/// Trust on first use for one client connection, shared by `NetLink` (ADR-2416) and
-/// `NetSession::connect` (ADR-3283). [`FirstUsePin::start`] reads the store before the connection
+/// Trust on first use for one client connection, shared by `NetLink` (ADR-2416), `NetSession::connect`
+/// (ADR-3283) and the ECS-free client driver (ADR-16167). [`FirstUsePin::start`] reads the store before the connection
 /// and gives the key to pin in the transport; [`FirstUsePin::on_connected`] records a first-use key
 /// after the server proved it, before anything secret is sent.
 #[derive(Debug, Clone)]
@@ -203,7 +202,6 @@ pub(crate) struct FirstUsePin {
     done: bool,
 }
 
-#[cfg(feature = "ecs")]
 impl FirstUsePin {
     /// Reads `path` for `host_id` (normalized). Returns the pin state and the stored key, which
     /// the caller must hand the transport as its pinned server key.
@@ -222,7 +220,8 @@ impl FirstUsePin {
         ))
     }
 
-    /// The normalized host id.
+    /// The normalized host id (`NetLink`'s key-change event names it).
+    #[cfg(feature = "ecs")]
     pub(crate) fn host(&self) -> &str {
         &self.host
     }

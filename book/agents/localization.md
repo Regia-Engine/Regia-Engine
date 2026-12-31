@@ -242,9 +242,9 @@ Errors: `loc_not_loaded`, `bad_flag`, `bad_locale`, `loc_unknown_locale`, `no_se
   through the runtime layout (same shaping and box model, headless, no GPU) and reports each text that overflows or
   clips its content box: `kind` is `width_overflow` or `height_overflow`, with the measured extent, the box and the
   excess in physical px. `ellipsis` and `scale_to_fit` nodes are silent (the engine adapts the text). Params: `size`
-  one viewport `WxH` (default 1920x1080 and 1280x720), `document` one `.ui.ron` path relative to the working
-  directory, or an absolute path under the project, the temp directory or an output root
-  (default every `.ui.ron` under `assets/`). A path with `..`, or one that resolves through a symlink outside those
+  one viewport `WxH` (default 1920x1080 and 1280x720), `document` one `.ui.ron` path relative to the
+  project, or an absolute path under the project, the temp directory or an output root
+  (default every `.ui.ron` under the project's `assets/`). A path with `..`, or one that resolves through a symlink outside those
   roots, is `F0002` `path_outside_project` and is not read. The `assets/` walk skips symlinks. The CLI twin is `regia loc check-fit`, which also accepts
   several `--size` values and project-relative `--document` paths and exits 1 on any finding.
 

@@ -52,8 +52,8 @@ Built-in themes are `regia-dark` (the default), `regia-light`,
 
 The player's high-contrast setting selects the matching high-contrast theme.
 Reduced motion makes a theme swap instant. `ThemeMode::follow` plus the OS
-scheme (`SystemThemeChanged` on Windows, macOS, and Android) tracks light and
-dark without host code.
+scheme (`SystemThemeChanged` on Windows, macOS, Android, and Linux) tracks light and
+dark without host code. Linux uses the XDG Desktop Portal `color-scheme` setting.
 
 These items from the default-design audit are not built. Do not write a
 how-to step that depends on them:

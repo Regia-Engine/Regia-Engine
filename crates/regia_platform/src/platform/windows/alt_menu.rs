@@ -61,17 +61,125 @@ pub(super) unsafe fn install(hwnd: HWND) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SendMessageW};
 
-    // SAFETY: public User32 ABI, used only with windows owned by this test thread.
+    #[repr(C)]
+    struct UserObjectFlags {
+        f_inherit: i32,
+        f_reserved: i32,
+        dw_flags: u32,
+    }
+
+    const UOI_FLAGS: u32 = 1;
+    const WSF_VISIBLE: u32 = 0x0001;
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+
+    // SAFETY: public Kernel32 ABI for querying the current process's session ID.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+    }
+
+    // SAFETY: public User32 ABI, used only with windows owned by this test thread and
+    // read-only window-station/desktop queries.
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetFocus(hwnd: HWND) -> HWND;
         fn GetFocus() -> HWND;
         fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
         fn UpdateWindow(hwnd: HWND) -> i32;
+        fn GetProcessWindowStation() -> *mut c_void;
+        fn GetUserObjectInformationW(
+            obj: *mut c_void,
+            index: u32,
+            info: *mut c_void,
+            length: u32,
+            length_needed: *mut u32,
+        ) -> i32;
+        fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> *mut c_void;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    /// Classifies whether the current process has an interactive desktop capable of delivering
+    /// `WM_PAINT` to visible windows.
+    fn classify_desktop_session(
+        session_id: Option<u32>,
+        winsta_flags: Option<u32>,
+        has_input_desktop: bool,
+    ) -> Result<(), String> {
+        if session_id == Some(0) {
+            return Err("process is in non-interactive Windows session 0 (service or SSH session)".into());
+        }
+        let Some(flags) = winsta_flags else {
+            return Err("process has no queryable window station".into());
+        };
+        if (flags & WSF_VISIBLE) == 0 {
+            return Err(format!(
+                "process window station is non-interactive (WSF_VISIBLE unset, flags={flags:#x})"
+            ));
+        }
+        if !has_input_desktop {
+            return Err(
+                "no active interactive input desktop is accessible (locked workstation or disconnected session)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Queries the live Windows session, window-station visibility (`WSF_VISIBLE`), and active
+    /// input desktop to determine whether a visible window can paint.
+    fn interactive_desktop_check() -> Result<(), String> {
+        let mut session_id = 0u32;
+        // SAFETY: `GetCurrentProcessId` takes no pointers; `ProcessIdToSessionId` writes only to
+        // our local `session_id` out-parameter.
+        let session = unsafe {
+            let pid = GetCurrentProcessId();
+            (ProcessIdToSessionId(pid, &mut session_id) != 0).then_some(session_id)
+        };
+
+        // SAFETY: `GetProcessWindowStation` returns an OS-owned handle that must not be closed;
+        // `GetUserObjectInformationW` writes at most `size_of::<UserObjectFlags>()` bytes into
+        // `flags` and stores the byte count in `needed`.
+        let winsta_flags = unsafe {
+            let winsta = GetProcessWindowStation();
+            if winsta.is_null() {
+                None
+            } else {
+                let mut flags = UserObjectFlags {
+                    f_inherit: 0,
+                    f_reserved: 0,
+                    dw_flags: 0,
+                };
+                let mut needed = 0u32;
+                let ok = GetUserObjectInformationW(
+                    winsta,
+                    UOI_FLAGS,
+                    std::ptr::from_mut(&mut flags).cast(),
+                    size_of::<UserObjectFlags>() as u32,
+                    &mut needed,
+                );
+                (ok != 0).then_some(flags.dw_flags)
+            }
+        };
+
+        // SAFETY: `OpenInputDesktop` returns either null or a newly opened handle that is closed
+        // immediately via `CloseDesktop`.
+        let has_input_desktop = unsafe {
+            let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if desk.is_null() {
+                false
+            } else {
+                CloseDesktop(desk);
+                true
+            }
+        };
+
+        classify_desktop_session(session, winsta_flags, has_input_desktop)
     }
 
     // SAFETY: Windows calls this test observer with a live window and subclass ABI.
@@ -165,7 +273,36 @@ mod tests {
     }
 
     #[test]
+    fn desktop_session_classifier_detects_non_interactive_environments() {
+        assert!(classify_desktop_session(Some(0), Some(WSF_VISIBLE), true).is_err());
+        assert!(classify_desktop_session(Some(1), None, true).is_err());
+        assert!(classify_desktop_session(Some(1), Some(0), true).is_err());
+        assert!(classify_desktop_session(Some(1), Some(WSF_VISIBLE), false).is_err());
+        assert_eq!(classify_desktop_session(Some(1), Some(WSF_VISIBLE), true), Ok(()));
+    }
+
+    /// Verifies that a visible Win32 window with bare-Alt suppression installed retains keyboard
+    /// focus and continues receiving `WM_PAINT` after swallowing `WM_SYSCOMMAND` (`SC_KEYMENU`,
+    /// `lparam == 0`).
+    ///
+    /// Windows does not deliver `WM_PAINT` to visible windows in non-interactive sessions
+    /// (Session 0, service/SSH window stations without `WSF_VISIBLE`, or locked/disconnected
+    /// desktops), so this test detects a non-interactive environment at run time and prints a
+    /// clear skip reason instead of failing spuriously.
+    ///
+    /// To execute the full interactive assertions on Windows, run from an unlocked desktop
+    /// session (for example a local Windows Terminal or PowerShell window, or an interactive
+    /// scheduled task in the active console session):
+    ///
+    /// ```text
+    /// cargo test --locked --package=regia_platform --lib native_bare_alt_keeps_focus_and_redraws -- --nocapture
+    /// ```
+    #[test]
     fn native_bare_alt_keeps_focus_and_redraws() {
+        if let Err(reason) = interactive_desktop_check() {
+            eprintln!("SKIPPED native_bare_alt_keeps_focus_and_redraws: {reason}");
+            return;
+        }
         let paints = AtomicUsize::new(0);
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
         // SAFETY: built-in class, valid strings, a tiny visible window on this

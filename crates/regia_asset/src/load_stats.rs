@@ -68,10 +68,15 @@ pub(crate) fn note_payload(bytes: usize) {
     BYTES_READ.fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
-/// `std::fs::read` that counts the file it read ([`note_payload`]).
-pub(crate) fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
-    let result = std::fs::read(path.as_ref());
-    crate::access_trace::note_io(path.as_ref(), &result);
+/// Reads a file of the cooked cache from the published set ([`crate::cook_set`]) and counts it
+/// ([`note_payload`]). A `pushed` file is read from its usual place, where the push wrote it.
+pub(crate) fn read_cooked(path: &Path, pushed: bool) -> std::io::Result<Vec<u8>> {
+    let result = if pushed {
+        std::fs::read(path)
+    } else {
+        crate::cook_set::read(path)
+    };
+    crate::access_trace::note_io(path, &result);
     let bytes = result?;
     note_payload(bytes.len());
     Ok(bytes)
@@ -88,8 +93,8 @@ mod tests {
         let file = dir.join("payload.bin");
         std::fs::write(&file, [3u8; 64]).expect("fixture");
         let before = load_stats();
-        assert_eq!(read_file(&file).map(|b| b.len()).ok(), Some(64));
-        assert!(read_file(dir.join("missing.bin")).is_err());
+        assert_eq!(read_cooked(&file, false).map(|b| b.len()).ok(), Some(64));
+        assert!(read_cooked(&dir.join("missing.bin"), true).is_err());
         note_load(true);
         note_load(false);
         let grew = load_stats().since(before);

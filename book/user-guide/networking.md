@@ -240,6 +240,52 @@ source may be forged, is never charged). `NetServer::ban_ip` bans an address tha
 rule (slots, bans, handshake budgets, the relay's lobbies) counts an IPv6 source by its /64 and an IPv4-mapped address as
 its IPv4 address (ADR-3283); a ban entry in `bans.ron` with a bare IPv6 address bans its /64 (`/128` bans one address).
 
+### Join bursts and churn (ADR-16170)
+
+When a session opens, every player may press Join in the same second. Each join costs the server one key exchange
+(an X25519 agreement plus key derivation), and that is the expensive part of a handshake. A server answers at most
+`regia_net::server::MAX_KEY_EXCHANGES_PER_RECEIVE` (8) key exchanges in one `receive()` pass. Further `KeyInit`s that
+arrive in the same pass wait in a queue, one per source address. A newer copy from that source replaces the queued
+one. The queue runs first in the next pass. The client resends a `KeyInit` it has not had answered, so a deferred join
+costs it one pass of delay and no retry. The queue holds `MAX_DEFERRED_KEY_INITS` (256, one second of the default
+`max_handshakes_per_s`) entries. One address (an IPv6 /64 counts as one) may have at most
+`ServerConfig::handshakes_per_ip_per_s` (64) entries waiting, so a single source cannot fill the queue from many ports. A
+relay's address is not limited this way, and neither is any address when that setting is 0. A `KeyInit` that finds the
+queue or its address's share full is dropped and counted in `totals().handshakes_refused`, and its client retries. A
+server that calls `receive()` once per 30 Hz tick takes up to 240 key exchanges a second, so a burst of 64 joins spreads
+over at least eight passes. No single pass carries every join.
+
+Players leaving and joining again can leave rows behind: address holds, dormant players kept for a resume, admitted
+nonces and refusal rows. `server.tables()` (also `net.status` → `tables`) gives the size of each table that grows with
+joins and leaves. Each table is bounded. Every `receive()` pass expires the rows whose window has closed, so a quiet
+server with no joins arriving still drops them on time. Once the holds and resume grace of the players who left have ended, every
+table returns to the size it had at the same player count. The test `crates/regia_net/tests/join_storm_churn.rs` checks
+this with a 64-client burst followed by churn, run both direct and through a relay.
+
+A join from an address that still belongs to a sealed peer is not answered while that peer has been heard from within
+`regia_net::server::SEALED_PEER_QUIET_MS` (2 s). Anyone who can read the traffic can forge that source, so such a join
+must not take over the peer. The client keeps resending, and the join goes through once the old peer has gone quiet.
+This happens when a player whose link dropped comes back from the same IP and port, for example after a client restart
+behind a NAT that hands out the same port again. That join takes up to 2 s longer than a fresh one. In the churn test,
+6 of 132 direct joins took 0.55-1.8 s to see their first state, and all 6 reused the address of a cut link. The other
+joins took 70 ms or less. A relayed join gets a new relay port, so it never meets this wait.
+
+A relay keeps a client's allocation until both of its sides have been idle for 60 s (`RELAY_FLOW_IDLE_MS`). A client
+that drops without a goodbye keeps its slot for that long. A host whose players come and go can reach the relay's
+per-host cap (`RelayConfig::max_clients_per_host`), its per-source-block cap or its port pool. The new client would then
+be refused with `Full` even though most of the allocations belong to players who have left. When an `Allocate` that
+has passed the cookie check meets a cap, the relay now releases the allocation in that scope whose client side has been
+quiet the longest, provided that quiet time is at least `RELAY_BIND_REPLACE_IDLE_MS` (5 s). The wait is 1 s for a client
+the host has dropped (a player who said goodbye): one the host had answered, and to which it has sent nothing for 1 s
+while it went on sending to its other clients. Such clients are released first. When the host itself goes silent, for
+example while it loads a map, only the 5 s rule applies. A live client sends at least every 100 ms, so its allocation is
+not released. After a stall of the relay process, the relay reads what its clients sent before it answers an `Allocate`.
+A client that sends nothing at all for 5 s while its host is at the cap can lose its allocation, and must join again.
+`RelayStatus.reclaimed` counts these releases (`net.relay_status`
+→ `reclaimed`). Size `max_clients_per_host` for the most players a host has at one time, not the total that
+join over a session. Add a margin for the players who left in the last few seconds: a lost link holds its allocation
+for 5 s and a goodbye for about 1 s (5 s when the host has no other client to send to).
+
 ## Client
 
 ```rust,ignore
@@ -265,7 +311,28 @@ Each input packet repeats the inputs the server has not acknowledged yet, up to 
 (default 32), so a lost packet heals from the next and a loss burst heals as long as it is shorter than the lead. A
 measured loss raises a lower setting to the copies 0.1 % residual loss needs (ADR-8312).
 
-`due_input_ticks(now)` hands out each tick once, up to `estimated_server_tick(now) + input_lead_ticks()`. The server
+`due_input_ticks(now)` hands out each tick once (after a server stall some come again, see below), up to
+`estimated_server_tick(now) + input_lead_ticks()`. If your loop does anything once per tick, such as a local step, use
+`due_ticks(now)` and skip that work when `redelivered` is set (ADR-20133); send the input either way:
+
+```rust
+# fn frame<G: regia_net::NetGame, S: regia_net::DatagramSocket>(
+#     client: &mut regia_net::NetClient<G, S>,
+#     now: u64,
+#     step_local: impl Fn(u64),
+#     read_controls: impl Fn() -> G::Input,
+# ) -> Result<(), regia_net::SendError> {
+for due in client.due_ticks(now) {
+    if !due.redelivered {
+        step_local(due.tick);
+    }
+    client.send_input(due.tick, read_controls())?;
+}
+# Ok(())
+# }
+```
+
+The server
 reports how early or late each player's inputs arrive (a `LinkFeedback` with every tick sync and at once after a late or
 missing input), and the client sets its lead from that: enough that 95 % of inputs arrive at least a tick before they
 are needed, raised at once when they arrive late and lowered a tick after five calm seconds (ADR-8077). This keeps
@@ -275,7 +342,10 @@ is more than 8 ticks behind. It jumps backward only once after the server fell s
 came back steady and more than 8 ticks behind (a server that stalled and skipped its ticks), by at most the silence,
 and only when the round trip did not grow across the silence (a download that starts mid-match delays the syncs too,
 and is slewed toward instead; syncs queued during a client poll stall coalesce in one poll and do not step back)
-(ADR-14458, ADR-15913). It starts on the server's tick: the accept anchors it with
+(ADR-14458, ADR-15913). After such a jump back `due_input_ticks` restarts at the new target, so it returns some ticks a
+second time and inputs resume at once (ADR-16146). A game that needs each tick returned at most once per connection
+sets `ClientConfig { restamp_after_clock_step: false, .. }`; it then gets no due tick, and sends no input, until the
+clock passes the last tick already returned (ADR-17262). It starts on the server's tick: the accept anchors it with
 the round trip the handshake measured, and the first lead already covers the way to the server, so a player on a
 slow path stamps inputs for ticks they can still reach from the first frame (ADR-10096). `ClientEvent::InputsLate { margin_p5 }` tells a HUD that inputs
 arrived late (the lead has already been raised), `client.link_feedback()` returns the last report, and `net.status`
@@ -390,7 +460,8 @@ it is `socket_drops` on the peer's link and in the endpoint `totals`, its packet
 stay queued for the next poll, so the receiver sees no gap and nothing is resent. A custom `DatagramSocket` must
 return an error for a datagram that did not leave.
 
-**Sockets.** `UdpTransport` asks for a 2 MiB receive buffer and a 512 KiB send buffer, reads both back and marks its
+**Sockets.** `UdpTransport` asks for a 2 MiB receive buffer and a 512 KiB send buffer (a server raises the send buffer
+to 128 KiB per peer it can hold, see [Hosting large matches](large-matches.md)), reads both back and marks its
 packets DSCP Expedited Forwarding (46) where the platform takes it; `net.status` shows the result as `socket`. If
 either buffer reads back under half of what was asked, the process logs one warning: on Linux raise
 `net.core.rmem_max` and `net.core.wmem_max` (Linux reports twice the size it was given). Windows takes the DSCP
@@ -500,10 +571,10 @@ client), so a game that sends each client less (interest management, rate tiers)
   then `encode_register_with_cookie` with the cookie the relay answers with; a renewal does the same and keeps the code)
   and gets a six-letter join code; a player looks it up (`encode_lookup`) and gets the host's public address. The
   relay can introduce both for a hole punch (`encode_punch_intro`), and when that fails it forwards a bound flow
-  (`encode_bind`, with the key the lookup returned) without reading it. `relay::simulate_hole_punch` shows which NAT
+  (`encode_bind`, with the key the lookup returned, from the socket that asked) without reading it. `relay::simulate_hole_punch` shows which NAT
   pairs punch and which need it. A relay on a public address cannot be used as a reflector: requests are padded to at
-  least the size of their answer, one `encode_list_games_page` request gets one directory page, control traffic is
-  limited per source IP, a flow in use cannot be taken over, and each direction of a flow forwards at most 4 MiB/s.
+  least the size of their answer, one `encode_list_games_page` request gets one directory page (of 64 listings, at most 8 from one address), control traffic is
+  limited per source IP, a flow in use cannot be taken over, and each direction of a protocol 1 flow forwards at most 16 MiB/s.
   Join codes come from the relay's secret, so nobody can guess a live code from the seed or from other codes.
 - **Many relayed clients (relay protocol 2).** A host behind a strict NAT can serve every player through the relay:
   each client sends `encode_allocate` (the host, the bind key from the lookup and its own random 16-byte allocation
@@ -512,7 +583,7 @@ client), so a game that sends each client less (interest management, rate tiers)
   that client as the address `relay_ip:port`, one address per client, so nothing above the socket changes. Only the
   client and the host may use a port: anything else sent to it is dropped. After a NAT rebind, or when the host's game
   socket is not the one it registered from, send `encode_refresh` with your key to the port (answered `Challenge`,
-  then `Allocated`). Caps answer `Full { cap }`: 40 clients per host, 8 allocations per source IP, the relay's port
+  then `Allocated`). Caps answer `Full { cap }`: 64 clients per host, 64 allocations per source IP, the relay's port
   pool (4,096 by default; `RelayConfig`). A protocol 1 client still gets its one bound flow, and an allocation request
   in the old framing is answered `VersionTooOld`. Every relayed client shares the relay's IP, so raise
   `ServerConfig::max_peers_per_ip` (and `handshakes_per_ip_per_s`) for a relayed host. `--relay local` has 64
@@ -565,7 +636,9 @@ client), so a game that sends each client less (interest management, rate tiers)
   ([Host check (agents)](../agents/net-host-check.md)). In your own host:
   `RelayRegistrar::start_host_check(HostCheckConfig::default(), now_ms)`, then feed it the worker's events with
   `set_port_mapping` / `clear_port_mapping`, and read `RelayRegistrar::host_check()` before you open a big match.
-  Running your own relay: `RelayServer::bind` adds the probe port; a relay built from sockets needs
+  Running your own relay: start `regia-relay`
+  ([A relay on its own](dedicated-server.md#a-relay-on-its-own)), or embed one:
+  `RelayServer::bind` adds the probe port; a relay built from sockets needs
   `RelayServer::with_probe_socket`, or hosts report `relay_cannot_probe`.
 - **LAN browser.** `discovery::ServerAnnounce` is a small broadcast datagram with the protocol id, port, player
   counts, a name and your own opaque card. `discovery::DiscoveryConfig` chooses the announce magic and the UDP
@@ -611,6 +684,57 @@ you registered: a client with other components or content is refused (`content_d
 
 Every server also answers the plaintext version probe (`docs/formats/version-probe.md`), rate limited per network prefix,
 so a server browser or a support tool can read a server's versions without joining.
+
+### Shipping hotfixes during a live test
+
+During a public test you will push builds while players are still on the last one. Each refused player gets a
+typed reason, never a desync or a half-joined session (ADR-16185). The reason is `NetClient::refusal()`,
+`NetStatus::refusal` and the `refusal` key of `net.status`:
+
+| Reason | When | `RefusalReason::advice()` |
+|---|---|---|
+| `old_client` | the client's `GAME_VERSION` or wire is older than the server's | "update your game" |
+| `new_client` | the server's is older | "the server runs an older build; wait for the host to update" |
+| `schema_mismatch` | same version, but the replicated components, messages or prediction registrations differ | "install the same build as the server" |
+| `build_mismatch` | same version and schema, but another build id, or protocol content that cannot be ordered | "install the same build as the server" |
+
+The engine checks three things when a client connects:
+
+- **The wire protocol version** (`REGIA_NET_WIRE_VERSION`), your `PROTOCOL_VERSION` and the content hash. These
+  are folded into the protocol id as before.
+- **The replicated-schema hash.** `NetLink` sets it from the types you registered
+  (`regia_net::runtime::protocol_hash`, in a stable sorted order). A game that drives `NetServer` and `NetClient`
+  itself passes its own value to `set_schema_hash` on both. A side that declares none (`0`) skips this check.
+- **The build id.** `ServerConfig::build` and `ClientConfig::build` are free strings such as `"1.4.2+37"`. The
+  check runs on the sealed join, after the key exchange, so a build refusal is authenticated.
+
+When a hotfix leaves the wire and the replicated schema unchanged, for example a crash fix, a balance table or an
+asset, the clients still on the previous build can keep playing. List their build ids in
+`ServerConfig::compatible_builds`:
+
+```rust,wrap
+# use regia_net::ServerConfig;
+let config = ServerConfig {
+    build: "1.4.2+38".into(),
+    // 1.4.2+37 differs only in a crash fix; it may still join.
+    compatible_builds: vec!["1.4.2+37".into()],
+    ..ServerConfig::default()
+};
+# let _ = config;
+```
+
+A build that changes a replicated type, a message or the protocol must not go on that list. The schema check
+refuses it anyway when the schema hash differs.
+
+Relays forward the handshake opaquely, so a client that joined through a relay allocation gets the same reason.
+The reason travels in a version extension appended after the version stamp
+(`docs/formats/version-probe.md`, "Version extension"). Builds that predate the extension ignore it. A server
+sends the extension only to a client whose request carried one, so a build that predates it still gets the plain
+or stamped `protocol_mismatch` it already reads. No wire version bump was needed: matching builds join exactly as
+before.
+
+Show `advice()` (or your own text keyed on the reason) on the "could not join" screen. Do not retry
+`old_client` or `schema_mismatch` against the same server: the player must update first.
 
 ## Diagnostics
 
@@ -706,6 +830,44 @@ that path's existing code: `join_code_invalid`, `join_relay_invalid`, `join_rela
 `NetServer::status` and `peer_rows` directly. The acceptance test is `cargo test -p regia_net_soak
 --no-default-features --test ecs_free_join`. That package depends on `regia_net` with `default-features = false`.
 `regia_net`'s own test build pulls dev-dependencies that turn `ecs` back on, so it is not the proof.
+
+### Listen or dedicated
+
+Use the same `NetServer`, `ServerConfig` and `max_peers` for both modes. A listen server adds one call, and a game
+with bots or split-screen players in the same process adds one socket (ADR-16182). Neither needs `ecs`.
+
+| | Dedicated | Listen |
+|---|---|---|
+| Socket | `UdpTransport` (or a relay socket) | The same, or a `HybridSocket` around it to host in-process clients |
+| Host player | none | `server.enable_local_seat(PeerId::SERVER, name, join)?` |
+| Player slots | `max_peers` remote players | `max_peers`, with the host taking one slot |
+| Host input | — | `server.push_local_input(tick, input)` each tick |
+| What the server sends the host | — | `server.poll_local_message()` each frame |
+| Host messages to the server | — | `server.push_local_message(channel, message)` |
+| In-process bots | — | `hybrid.bind_local_client()`, then a `NetClient` to `hybrid.local_endpoint()` |
+
+The seat is a session peer. `session().peers()`, `peer_rows()`, `status().peer_count`, the tick driver and the game's
+`PeerJoined`/`PeerLeft` events include it. `send` to the seat (or to `PeerId::SERVER`) and `broadcast` deliver to it in
+send order. They apply the stream and size checks a remote peer's link applies and refuse with `Backpressure` when its
+inbox is full. The seat never times out and is never a host-migration successor. `disable_local_seat()` frees its slot.
+
+`HybridSocket::new(remote)` wraps the server's socket. Each bot binds its own socket with `bind_local_client()` and
+connects a normal `NetClient` to `local_endpoint()`, so it goes through the same handshake and channels as a
+remote player. Remote players see no added latency because the remote side is read first. The in-process queues
+are bounded, and in-process sources are exempt from `max_peers_per_ip`, as relay addresses are.
+`server.socket().counters()` returns what each side carried. Bots take player slots like anyone else.
+
+`crates/regia_net/examples/net_core_listen.rs` runs one simulation as a dedicated server with two remote players,
+and as a listen server with the host's seat, the same two remote players and one in-process bot on a
+`HybridSocket`:
+
+```text
+cargo run -p regia_net --no-default-features --example net_core_listen -- listen
+cargo run -p regia_net --no-default-features --example net_core_listen -- dedicated
+```
+
+`net.status` reports the seat as `local_seat`. See
+[Listen server seat and hybrid socket (agents)](../agents/net-listen-seat.md).
 
 ## Limits in this phase
 
@@ -815,6 +977,44 @@ app.add_plugins(NetInterpolationPlugin::default());
 - Spawns and deltas travel on the unreliable channel, each delta against the state the client acknowledged, so a lost
   packet delays only the entities in it. Clients on an older protocol keep a reliable stream by themselves, and
   `replication.state_channel: Reliable` puts everyone there, which is handy when diagnosing a bad link.
+
+### Bandwidth budgets
+
+With the relevance pipeline on, every connection has its own byte budget per send tick. Many units and many clients
+then still give each client a bounded byte stream with the important entities first:
+
+- **The rate.** A client's rate is `replication.client_rate_bytes`, never above what the transport's rate
+  controller measured for that link. A send tick gets one tick's share of the rate. Unspent budget carries over, but
+  never more than one tick. A record larger than what is left goes as debt, and the following ticks pay it back in
+  full. Over any second a client therefore receives at most its rate plus about one tick's share plus the frame
+  headers. The budget counts each record's encoded bytes rounded up, plus a framing estimate a little above what a
+  bit-packed record costs. A client held to its budget therefore receives about 80 % of its rate on the wire.
+- **Priority.** Every held entity with news gains priority each send tick: its profile's priority, scaled down with
+  distance to a floor of a tenth, halved out of view, boosted for its owner. The budget takes the highest first. An
+  entity that is passed over keeps its priority and keeps gaining, so a far entity always goes eventually. Its wait
+  grows with how many entities compete for the budget, not without limit. `max_interval_ticks` in a profile puts a
+  hard ceiling on the wait.
+- **Nothing queues per entity.** A deferred entity is not a queued message. Next tick its delta is encoded again
+  against what the client acknowledged, so only its latest state goes and a backlog never builds. The state frames
+  the server remembers for acknowledgments are capped, and the transport's per-class queues are capped.
+- **A slow client stays alone.** Each connection's budget, priorities and acknowledgments are its own. A client
+  behind a 1 Mbit/s link gets a smaller budget once the rate controller has measured its link, and the other
+  clients' bytes and update ages do not change. Until then, its link drops what does not fit, and the server
+  re-sends the newest state of what was lost.
+- **Without the relevance pipeline** there is no per-client byte budget. Every change goes every send tick, through
+  update records shared by the connections that hold the same baseline. Turn the pipeline on for large unit counts
+  or slow links.
+
+To diagnose one client, call `net.bandwidth` (agent protocol). Each peer row shows:
+
+- `budget` and `budget_used` for the last send tick;
+- `carry` (unspent budget, or debt when negative);
+- `deferred` and `starved` counts;
+- `send_age`: per distance band, how many ticks since each held entity was last sent (`p50`, `p95`, `max`, and
+  `never` for entities still waiting for their first update).
+
+A `far.max` several times `near.max` under a full budget is the priority floor at work. A `near.p95` above a few send
+ticks means the budget is too small for what is near. See [Net relevance (agents)](../agents/net-relevance.md).
 
 ### Large worlds: distance tiers and combat heat
 
@@ -964,6 +1164,17 @@ declared and the allowance. To let agents see the replication, publish its stats
 `rep.publish_stats("world", tick, &mut world.resource_mut::<NetExternalStats>())` (insert the resource once); agents read
 them with `net.external_stats` (ADR-8892). The agent page is
 [Net external replication (agents)](../agents/net-external-replication.md).
+
+To keep a client from ever receiving an entity it may not see (fog of war, a hidden squad, an enemy behind a wall),
+give the replication a visibility rule (ADR-16135). Its rules match `NetVisibility` (ADR-1662) but carry no owner
+exception:
+a bit mask per entity and per client (`set_entity_mask`, `set_client_mask`: visible when they share a bit), allow and
+deny lists per entity (`set_entity_visibility(key, Some(ExternalVisibility { allow, deny }))`: deny wins), and the
+game's own test, `ExternalSource::visible(key, peer)`. A hidden entity is not written to that client at all, not even
+its id, and costs no record call or budget. When it becomes visible again the client gets its whole state; when it is
+hidden, the client removes it. Set rules after `upsert` (the setters return `false` for a key that is not indexed). For
+the game's own messages about an entity (hits, sounds, chat pings), check `rep.is_visible(peer, key, &source)` first,
+so those channels do not leak what the snapshots hide.
 
 ## Predicting your own character (spec 73)
 
@@ -1249,6 +1460,67 @@ A `NetSession` client does the same with its reconnect token: `ClientSessionEven
 Steam sockets), UDP, or the socket you gave `connect_on`, for `reconnect_grace_s`. `set_reconnect_policy` changes or turns
 it off; a suspend or a quit cancels it.
 
+### Mid-match reconnect: drops, restarts and the game's hooks
+
+A player whose connection drops mid-match comes back to the same seat: the same `PeerId`, the same entities and
+ownership, the same team (whatever your game stored on the server for that peer), and a world that matches the server's
+after the first frame, which is the full state (ADR-8298, ADR-16171). What happens depends on how long the player is
+away:
+
+| Drop | What the engine does | What the game does |
+|---|---|---|
+| A blip shorter than the timeout (20 s by default) | Nothing visible: the link carries on, deltas resume; other players see the player's pawns carry `NetInterrupted` while they are silent | Show "connection interrupted" on `PeerInterrupted` |
+| Past the timeout, within the grace | The server holds the peer dormant (`LinkEvent::Dormant`); the client reconnects by itself with its resume ticket (above) and the server sends `LinkEvent::Resumed` | Keep the dormant player's avatar; nothing else |
+| The client process ends (a crash, a forced restart) | A fresh process that presents the ticket the old one saved takes the seat back, whether the server still thinks the old connection is live (a takeover) or holds it dormant | Save the ticket, connect with it (below) |
+| Longer than timeout + grace (80 s by default) | The grace ends: `NetGraceHook` decides (`Despawn` by default, or `Keep`), then `LinkEvent::Left` | A later join is a new player |
+
+A seat is held for the timeout plus `LinkOptions::resume_grace_ms` (60 s by default). A game that wants to cover longer
+drops (a 90 s outage) raises `resume_grace_ms` on the server and `ReconnectPolicy::window_ms` on the client to match.
+
+**Coming back from a fresh process.** The resume ticket lives in memory, so a restarted process needs the one its
+predecessor saved. After every `LinkEvent::Connected` (each accept rotates the ticket), save `NetLink::resume_ticket()`,
+the server address and the `PeerId`; on start, connect with the saved ticket:
+
+<!-- ignore-reason: a fragment of a client's connect path; `save_privately` and the saved values are the game's -->
+```rust,ignore
+// After each accept:
+if let Some(ticket) = link.resume_ticket() {
+    save_privately(server, peer, ticket); // only this user can read it; written atomically
+}
+// On start, when a save exists:
+link.connect_udp_resuming::<MyGame>(server, &opts, saved_ticket)?;
+// LinkEvent::Connected { peer, .. }: `peer` equal to the saved one means the seat came back;
+// a different one means the server no longer held the seat and this is a fresh join.
+```
+
+`connect_resuming` (your own socket) and `connect_with_join_resuming` (a game with join data) do the same. A
+`NetSession` client saves `NetSession::reconnect_token()` after each `Welcomed` and hands it to a fresh session with
+`set_reconnect_token(Some(token))` before a connect with `ConnectOptions { resume: true, .. }`.
+
+**Security.** Tickets and tokens are 16 random-looking bytes keyed by the server's secret: they cannot be guessed, each
+names one seat, and each accept replaces it with a new one. The old one stays good only until the client confirms the
+accept (so a lost accept can be retried) and is spent after. A spent, replayed, expired or garbage ticket matches no held
+seat: the join goes on as a new player (or, on a full server, is refused `server_full`; a `NetSession` server also raises
+`TokenRefused`), and the player holding the seat is not disturbed. Because whoever presents a live ticket takes the seat,
+treat a saved ticket as a password: store it in the user's private data, never in logs or shared files.
+
+**What other players see.** Only the dropped player's pawns freeze (they carry `NetInterrupted` if the game replicates
+the marker with `NetPlugin::replicate_interrupted_marker`) and come back to life on the resume. The server keeps
+ticking and replicating to everyone else throughout.
+
+**A drop across a host hand-off.** When the host itself is lost while a player's own connection is down, the other
+players finish the hand-off without waiting for it. The dark player tries the successors while it cannot send, so its
+first pass through the roster finds nobody. With `NetLinkMigration` inserted, it goes round the roster again from the
+first successor while the lost host stays silent and its link has not ended, for up to `HANDOFF_RESUME_GRACE_MS`
+(60 s) after the loss, the time the promoted successor holds its seat. Once its connection returns it resumes there
+with the same `PeerId` and entities. A game that drives `HandoffClient` itself calls `HandoffClient::retry_roster` with the same `HostLink` it
+passes to `poll` whenever no resume attempt is open. A listed successor never goes round again, because a second pass
+could arm it twice.
+
+`cargo test -p regia_net --test reconnect_midmatch` runs every row on the in-memory network (blip, 45 s and 90 s drops,
+restarts before and after the timeout, spent and garbage tickets, a drop under the load of 200 changing entities) and
+compares a hash of every replicated entity on the server and both clients.
+
 ## Handshake port changes and QUIC packet budgets
 
 A client whose NAT changes its source port after Challenge can finish joining
@@ -1341,17 +1613,23 @@ the wire format unchanged:
   A message larger than half a fragment that fits in one full fragment is cut the same way
   (ADR-10601) only when it fits two halves and both pieces exceed the
   256-byte redundant-copy limit. Otherwise a one-fragment message stays whole, avoiding a
-  copy-sized tail or third sliver (ADR-10725, ADR-10781). A message of at most half a fragment
+  copy-sized tail or third sliver (ADR-10725, ADR-10781). Multi-fragment messages balance their
+  final fragments whenever a greedy cut would leave a tail of at most 256 bytes, and shrinking
+  the datagram budget via `limit_packet_bytes` preserves or cleanly re-cuts never-sent half
+  fragments without copy-sized slivers (ADR-15593). A message of at most half a fragment
   stays one fragment and may still share a packet with the tick's records. On a path that already spreads repairs, the
   first flight of one multi-packet message is spread with the same budget
   (`Connection::spreads_first_flight`): one packet of that message per poll. An unmeasured path
-  still sends that first flight in one poll. A lost fragment is repaired in half a packet, and
+  still sends that first flight in one poll unless `rate.first_flight` is enabled (or `delivery_probe`
+  bounds a large replication join, ADR-13198). A lost fragment is repaired in half a packet, and
   where repairs leave one per poll that packet carries the one half fragment and nothing else;
-  the tick's records ride the packet behind it, and state does not wait for such a repair while
-  the pacing allowance carries both packets (it does for a full fragment's, above, and for a
-  half fragment's on an allowance smaller than the state). A measured short path cuts full
-  fragments, and so does a stream that already holds a quarter of `max_reliable_in_flight` in
-  queued fragments (half fragments use twice the ids; `send` accepts and refuses exactly the
+  on a path whose rolling per-size loss history proves size-blind random loss without burst-tail
+  loss, a spread poll may send a second half-size repair packet ahead of the tick's records
+  (ADR-15593). The tick's records ride the packet behind the repair(s), and state does not wait
+  for such a repair while the pacing allowance carries both packets (it does for a full fragment's,
+  above, and for a half fragment's on an allowance smaller than the state). A measured short path
+  cuts full fragments, and so does a stream that already holds a quarter of `max_reliable_in_flight`
+  in queued fragments (half fragments use twice the ids; `send` accepts and refuses exactly the
   messages it did). A bulk repair is sent after foreground data and before state and new bulk
   data, and it still does not borrow the pacing allowance. Nothing changes on the wire: the
   receiver has always taken fragments of any length.
@@ -1544,10 +1822,11 @@ on by default; `config/net.ron` (format 3) configures it under `session.rate_con
   across the Atlantic and 0.26 s earlier on the thin one, whose snapshots stay within 7 ticks.
 - **Joins on thin links: the first flight (ADR-10156, off by default).** Instead of a lower
   start rate, let the path answer first: with `rate.first_flight = true` in the `LinkConfig`
-  you give `ServerConfig::link` and `ClientConfig::link` (code only; there is no
-  `config/net.ron` key yet), a new connection sends eight packets and then the essential
+  you give `ServerConfig::link` and `ClientConfig::link`, or `session.rate_control.first_flight: true`
+  in `config/net.ron` (format v4+, ADR-10231), a new connection sends eight packets and then the essential
   floor's rate until its first acknowledgments have come back. A path that fell behind even
-  that starts from the rate it delivered; any other starts at `start_bytes_per_second`, as
+  that (accounting for the peer's observed acknowledgment delay, ADR-15593) starts from the rate
+  it delivered; any other starts at `start_bytes_per_second`, as
   without it. The thin link's snapshots stay within 7 to 8 ticks at the default start rate;
   the join blob arrives about 0.11 s later on a good link and 0.27 s later across the
   Atlantic. For that first round trip `send_allowance` reads the floor's rate. `RateController::first_flight()` is true
@@ -1985,6 +2264,25 @@ What to know:
   for a flat per-address limit (ADR-10900, [`hub.toml`](../../docs/formats/hub-toml.md)).
 - **Watch it.** Publish `HubHost::publish("hub", &mut agent_state)` and call `lobby.hub_status`
   ([Lobby hub status](../agents/net-lobby-hub.md)) for sessions, games, generations and memory.
+- **Moderate it.** On a running hub, `hub.member_addr(member)` gives a member's link address and
+  `hub.ban_ip(ip, seconds)` bans its block and drops its links (`unban_ip` lifts it);
+  `hub.core_mut().set_operator_bans(&keys)` refuses those player keys' `Hello` and `Create` with `hub_banned`;
+  `hub.remove_lobby(lobby, LeaveReason::Kicked)` closes any lobby and tells its members. `hub.take_refusals()`
+  drains a bounded log of every refusal with its code, member and address, for your own logs or automatic bans
+  ([operator tools](../agents/net-lobby-hub.md#operator-tools-adr-16453), ADR-16453).
+- **Cap the client mirror, and close a silent owner's lobby.** `HubClientConfig::limits` holds the
+  directory, presence rows and rooms a client keeps; anything past the cap is counted by `mirror_drops`
+  and not stored. `HubSettings::owner_timeout_ms` closes a listen lobby whose owner stops sending, and
+  tells every member `Left` with `Lost`, while the owner's session stays until `idle_ms`. Leave it
+  unset to keep the lobby until the session expires
+  ([client caps](../agents/net-lobby-hub.md#client-caps-adr-16453), ADR-16453).
+- **Change settings, and post a notice, without a restart.** `set_settings` replaces `HubSettings`
+  while the hub runs. A lower `session_cap` or `lobby_cap` refuses new sessions or lobbies and
+  keeps the live ones; the endpoint's peer cap follows `session_cap`. `set_notice` posts a message
+  of at most 512 bytes (not blank, line feeds allowed) to clients on hub wire 3.
+  `HubLobbyBackend::notice` is the text in force. Older clients connect and are sent nothing.
+  `set_handshake_rates` and `set_link_timeouts` change the endpoint without a restart
+  ([live settings](../agents/net-lobby-hub.md#live-settings-adr-16453), ADR-16453).
 
 Join brokering (port mapping, hole punching, relay fallback) is `lobby::hub::join` (NL-05). The packaged process is
 `regia-lobby-hub`: every `regia package --server` stages it with `hub.toml` and a systemd unit that starts it (NL-06,
@@ -2132,7 +2430,9 @@ What happens, with the default thresholds:
    ended): it promotes its shadow world and the match runs again. If it hears the host again first, the silence was
    its own outage: it **disarms** and nothing happened.
 5. **The first successor is gone too**: after 3 s (`takeover_ms`) without an answer the second successor arms and
-   the clients resume to it.
+   the clients resume to it. A first successor that is alive but holds no promotable shadow resumes to the second at
+   once and stays with it for 6 s, because the second gives the first its 3 s before it arms (`ResumeTarget::takeover_ms`
+   carries the time left).
 6. **The lost host's own player** is held dormant under a new `PeerId` (the lowest id above every player's). A host
    that was only cut off sees every client go silent, stops hosting and comes back as a client on that seat.
 
@@ -2142,7 +2442,10 @@ successor in its own outage arms and disarms without anybody noticing. Either wa
 
 The world the match continues from is the successor's shadow: the lost host's world as of the last journal record that
 arrived. On a good link that is one or two ticks before the loss; on a bad link it can be a second or more, and the
-players see that much rolled back.
+players see that much rolled back. A match whose journal does not fit the budget rolls back further, up to the whole
+window (`depth_ticks`, 10 s at 60 Hz): the soak's sample writes 8 to 9 kB/s, `bad-wifi` leaves its successors about
+1 kB/s, and they were 150 to 600 ticks behind when the host stopped. Watch `successors[].lag_ticks` in
+`net.migration`.
 
 How long it takes, measured with 16 players on the soak harness's links (three seeds each, from the moment the host
 stopped until the last client was connected to the successor again): 1.7 to 1.8 s on `good-wifi` and 2.1 to 2.3 s on
@@ -2173,6 +2476,7 @@ match handoff.poll(now_ms, link, shadow.promotable()) {
         armed = Some((server, plan));
         // every tick while armed: server.receive(now); server.advance_tick(|_, _| {}); server.flush(now);
         // and for each ServerEvent::PeerResumed { peer, .. }: handoff.peer_resumed(now_ms, peer);
+        // keep each ServerEvent::Message in order until Commit: the new host takes it then
     }
     Some(HandoffAction::Commit) => {
         let promotion = shadow.promote()?;                       // the world, at promotion.tick
@@ -2207,17 +2511,203 @@ What to know:
 - A resume attempt resends its handshake packets every 100 ms and gives up after `takeover_ms`.
 - The promoted server needs a resume grace; `plan.server_config` sets 60 s when the game's configuration has none. A
   player that does not come back within it leaves with `Timeout`, as after any dormancy.
-- A successor is reached at the address the host saw it at and the port it announced. A game whose players sit
-  behind address translation needs a port mapping or a relay for that port, as for hosting.
+- Direct successors use the address the host observed and the announced port. NATed or relayed successors
+  announce a reserved `SuccessorRoute::Relay`; resume attempts resolve it with `ResumePath` as described below.
 - Without an announced port (`with_port` not called) a successor has one socket. It then cannot wait for the other
   players: at its turn it gets `Promote(plan)`, gives its connection to the host up and serves on its client socket
   (`NetServer::new(client.into_socket(), ..)`, `plan.apply`, `start_at_tick(promotion.tick)`). A successor in its own
   outage then leaves a host that is still there. It reports `NoQuorum` after 10 s without a majority.
 - A successor that committed because its own connection ended, without a majority, also reports `NoQuorum` after
   10 s: the old host may still be serving the others. The game decides whether to go on.
+- An armed successor with nobody to wait for (a two-player listen match: the host was the only other player) commits
+  at its next `poll`. An armed successor that holds a live link and waits for a majority that never comes (every
+  other player dropped with the host) commits after `quorum_wait_ms` (10 s) if the old host stayed silent the whole
+  time, and reports `NoQuorum` at once; if the old host was heard again in that time it disarms (`HostRestored`). A
+  player that returns later resumes to the promoted server as the same peer.
+- When a client resumes to a promoted successor (`handoff.resumed(..)`), the new server's replication stream starts
+  again at sequence 1. Call `ExternalInterpolator::reset_stream()` (or reset the `SnapshotDecoder`) at that point:
+  it keeps the last pose of each entity on screen and refuses every packet until a full packet of the new stream
+  arrives, so an old host's delayed packet cannot land on the new stream.
+- The promoted host keeps its own peer id for its local player. Build its `HandoffHost` with
+  `.with_host_peer(plan.own_peer)`: it then leaves that id out of the successor list and uses it as its own seat
+  when it comes back after a later migration. A client learns the current host's id from `resumed(..)` (or
+  `set_host_peer`), so a second migration gives that host its old seat again and every player keeps their id
+  across chained migrations.
+- A successor whose server cannot bind its port calls `handoff.promotion_failed(now_ms)`: the turn passes to the
+  next successor, and the clients resume to that one after `takeover_ms`.
 - Dedicated servers do not migrate.
 
 Check a running match with [`net.migration`](../agents/net-migration.md): the `handoff` object of each endpoint.
+
+### NAT and relay successors
+
+A successor can reserve a route before the host is lost (ADR-16153). Bind the socket it
+will host on, call `server_host::relay_split`, and register the control half with
+`RelayRegistrar` using `JoinTicket::from_game_socket(Some(promotion_identity.public()))`.
+Supply that identity to `HandoffClient::with_identity` and its local listen port to
+`HandoffClient::with_port` so the server arms before committing. Keep calling `registrar.update(now_ms)`.
+Once registered, pass `SuccessorRoute::from_registrar(&registrar, promotion_identity.public())`
+to `handoff.set_route`. Repeat if registration returns a new code.
+
+On promotion, start the server on the reserved **game half**, call
+`server.add_relay_ip(relay_addr.ip())` for shared-IP admission accounting, and keep the registrar
+running. This renews the same registration from the same NAT mapping. A code alone
+cannot authenticate a server: clients keep the roster's pinned public key and their
+per-peer resume tickets.
+
+On `Resume(target)`, create `ResumePath::new(second_socket, &target, fresh_allocation_key())`.
+Call its `update(now_ms)` before receiving each frame. When `take_socket()` returns
+`(socket, addr)`, connect there with `target.client_config(base)`. Keep the `ResumePath`
+for as long as that connection lives. It drives `JoinPath`'s connectivity checks,
+nominates a direct pair when punch succeeds, and falls back to relay allocation when
+it fails. A lookup naming a different key returns `handoff_route_identity` without
+exposing a resume socket. The optional direct hint is advisory; the rendezvous's
+fresh candidates determine the route.
+
+For ECS applications, `NetLinkMigration::with_relay(relay_addr)` reserves successor
+sockets and drives the same registrar and resume path. Set a nonzero migration
+listen port as with direct migration. Default direct migration retains its existing
+wire payloads. The route is visible as `handoff.successors[].route` in
+[`net.migration`](../agents/net-migration.md#successor-routes).
+
+### Host migration guarantees: reliable messages (ADR-16169)
+
+The transport's own reliable streams end with the connection to the lost host. A game whose
+reliable messages (chat, commands, purchases) must survive a hand-off sends them through
+`regia_net::handoff::reliable` instead. It works without ECS and owns no sockets: its payloads
+ride whatever channel the game already uses, as the journal's and the hand-off's do.
+
+What a game gets, for every message:
+
+- **Client to host.** `ReliableClient::send` numbers a message and keeps it until the host
+  says that a successor's shadow holds the tick that applied it. After a hand-off the client
+  replays what it kept, and the new host applies each message **exactly once**: what the
+  successor's shadow already applied is acknowledged and dropped. A message the client no longer
+  kept, but the new host never applied, is reported as `ReliableEvent::Lost { direction:
+  Direction::ToHost, .. }` on both sides. With the journal working this does not happen: a client
+  forgets a message only once a successor holds it.
+- **Host to client.** The host keeps each message it sends (`ReliableHost::send`) until the
+  client acknowledges it, inside a budget (`max_retained_bytes`, 6 KiB by default; a message
+  costs its length plus 10 bytes). That record rides the journal to the successors. After a
+  hand-off the new host sends again every kept message the client did not receive, once. A
+  message that was not kept is reported as `Lost { direction: Direction::ToClient, .. }`, on the
+  new host and on the client, as a range of message numbers.
+- **The rolled-back part.** The match continues from the successor's tick, before the loss. A
+  message the old host sent after that tick belongs to the part of the match that did not
+  happen. If the client did not receive it, it is not sent and not reported: the new host will
+  produce its own messages for those ticks. If the client did receive it, the new host reports
+  `ReliableEvent::Rewound { first, last }`: those numbers were delivered from the rolled-back
+  part, and the new host numbers its messages from the next one on.
+- **Order.** Each direction stays in order. A redelivered message comes before any new one;
+  `poll_message` never returns a number twice.
+
+Nothing is silently dropped and nothing is applied twice: a message is delivered once, reported
+lost, or (host to client only) reported rewound.
+
+Wiring, on the host:
+
+```text
+// the journal's events blob carries the record of what was sent and received:
+let events = reliable.journal_events(tick, &game_events)?;
+journal.record_tick(tick, &inputs, &events, digest)?;
+if journal.full_wanted(now_ms) { journal.record_full(now_ms, tick, reliable.journal_full(&full)?, digest); }
+reliable.set_durable(journal.durable());       // after journal.on_payload / poll
+reliable.flush(|peer, bytes| server.send(peer, Channel::GAME_RPC, bytes));
+while let Some((peer, bytes)) = reliable.poll_message() { /* apply the client's message */ }
+```
+
+On a successor, wrap the shadow world in `DeliveryShadow::new(world)`; it strips the record from
+the journal before the world sees it. On promotion:
+
+```text
+let promotion = shadow.promote()?;
+let (world, ledger) = promotion.world.into_parts();
+let mut reliable = ReliableHost::promoted(config, ledger);
+for (peer, bytes) in armed_messages { reliable.on_payload(peer, &bytes)?; }   // kept while armed
+```
+
+Players resume while the successor is still **armed**, before there is a promoted host. The first thing each one
+sends is its resume note and the messages it kept, so they arrive as `ServerEvent::Message` on the armed server.
+Keep them in order and hand them to the new `ReliableHost` at `Commit`, as above (a hand-off or journal payload among
+them goes to its own host object, as on a running host); drop them at `Disarm`. They are
+not sent again: a game that ignores them leaves those players waiting for the host's answer (`catching_up()` stays
+true, and the host holds everything it sends them).
+
+A promoted host holds what the game sends to a player until that player has resumed and told
+the host what it received. The successor's own player is a peer of the new host like any other:
+route its client side through the same host object (a loopback).
+
+On every client, `ClientMigrationPump` keeps the three senders moving through the hand-off:
+
+```text
+match pump.route(&bytes, &mut handoff, &mut reliable)? { Routed::Game(b) => game(b), _ => {} }
+pump.flush(&mut handoff, &mut reliable, |bytes| client.send(Channel::GAME_RPC, bytes));
+// on handoff.resumed(..):
+pump.resumed(now_ms, peer, &mut handoff, &mut reliable);
+// on a successor's Commit or Promote:
+pump.promoted(&mut reliable);
+```
+
+The pump keeps at most one message the transport refused (`SendError::Backpressure`) and tries
+it first at the next flush, so order holds without buffering more than the senders already
+keep. After a resume it sends the resume note and the kept messages first, and
+`catching_up()` is true until the host's answer arrives. It sends at most `max_per_flush`
+(64) payloads per flush, so catching up takes at most `ceil((kept + 2) / 64)` flushes plus
+the round trip.
+
+What to know:
+
+- The journal successors and the hand-off successors must be the same peers: the record of what
+  was sent reaches only the journal's successors.
+- Retention is a budget, not a promise. A client that does not acknowledge (a lost link, a
+  stalled client) fills it, and newer messages to every client are then not kept. 6 KiB is also
+  the most `max_retained_bytes` takes (half of the 12 KiB the record may use in a full state);
+  a game that sends more than that per round trip should expect `Lost` reports after a hand-off.
+- A message is at most 1,024 bytes (`max_message_bytes`, cap 4,096). At most 256 messages
+  (`max_unacked`) per direction and player wait for acknowledgment; `send` then refuses with
+  `reliable_full` until the other side catches up.
+- The record rides the journal only while there is a successor. Without one (`Durable::NoSuccessor`)
+  the host acknowledges at once, as there is nowhere to migrate.
+- `counters()` on either side gives `sent`, `delivered`, `duplicates`, `redelivered`, `lost`,
+  `rewound`, `resumes`, `unretained` and `refused`. `publish(label, state)` shows them as the
+  `reliable` object of [`net.migration`](../agents/net-migration.md#reliable-messages-across-a-hand-off).
+- The channel must carry `max_message_bytes` plus 9 bytes in one message. A payload it refuses for
+  its size stays queued (with one warning in the log) and holds that player's later messages, as
+  dropping it would break the guarantee.
+- A send the transport refuses for any reason, `SendError::NotConnected` included, keeps that
+  player's queue in order; the other players' queues go on. A player that leaves for good needs
+  `remove_peer`.
+- A client that reconnects to the **same** host without a hand-off starts both sides again:
+  `remove_peer`, `add_peer`, and a new `ReliableClient`. A client that resumes with fewer messages
+  sent than the host has applied is refused with `reliable_mismatch` for the same reason.
+- Messages are acknowledged at the pace of the slowest successor. One whose link only just carries
+  the journal can lag up to `depth_ticks` (600) ticks, 10 s at 60 Hz, and the clients keep their
+  messages that long; size `max_unacked` for it. Messages the host sends are part of the journal.
+- A journal successor that acknowledges nothing for `depth_ticks` ticks, or that fell out of the
+  journal and has not acknowledged its new full state, stops counting for durability, so it cannot
+  hold every client's messages back any longer. If that successor is the one
+  promoted after all, what the clients forgot in the meantime is reported `Lost`.
+- The message numbers in a `Lost { direction: Direction::ToHost, .. }` event on the host come from
+  the client. Show them, but do not base a game rule on them.
+
+Error codes (`ReliableError::code()`; `PumpError::code()` passes on the hand-off's or this layer's code):
+
+| Code | Meaning |
+|---|---|
+| `reliable_too_large` | A message over `max_message_bytes`. |
+| `reliable_full` | `max_unacked` messages to or from that player are not acknowledged yet (a promoted host counts those it holds for a player that has not resumed), or the host has 128 players already. |
+| `reliable_unknown_peer` | A send or a payload for a peer the host does not have. |
+| `reliable_unexpected` | A payload this side never takes (a verdict sent to the host, a resume note sent to a client). |
+| `reliable_mismatch` | The two sides' counts cannot belong to one stream: a resume that sent less than the host applied, or a verdict that applied more than the client sent. Nothing changes; the game resets that player. |
+| `reliable_gap` | A message number skipped ahead of the next expected one. |
+| `reliable_malformed` | The payload or the journal record does not decode, or a length is over its cap. |
+
+Measured in `crates/regia_net/tests/net_migration_reliable.rs`: 8 clients, 200 units, a steady
+stream of chat and commands, the host killed mid-stream on 3 % loss and 100 ms round trip, direct
+and through a relay hop. Every message is delivered once or reported. See the release notes for
+the time-to-resume numbers. `crates/regia_net_soak/tests/migration_reliable.rs` is a complete program of the
+wiring above over `NetServer` and `NetClient` on seeded `good-wifi` and `bad-wifi` links, with a second hand-off
+after the first.
 
 ## Spectators (wire 7, ADR-11576)
 

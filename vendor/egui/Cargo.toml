@@ -1,0 +1,63 @@
+[package]
+name = "egui"
+version = "0.36.2"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Emil Ernerfeldt <emil.ernerfeldt@gmail.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "An easy-to-use immediate mode GUI that runs on both web and native"
+homepage = "https://github.com/emilk/egui"
+readme = "README.md"
+keywords = ["gui", "imgui", "immediate", "portable", "gamedev"]
+categories = ["gui", "game-development"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/emilk/egui"
+resolver = "2"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--generate-link-to-definition"]
+targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
+
+[features]
+_override_unity = ["epaint/_override_unity"]
+bytemuck = ["epaint/bytemuck"]
+callstack = ["dep:backtrace"]
+cint = ["epaint/cint"]
+color-hex = ["epaint/color-hex"]
+default = ["default_fonts"]
+default_fonts = ["epaint/default_fonts"]
+mint = ["epaint/mint"]
+persistence = ["serde", "epaint/serde", "ron"]
+rayon = ["epaint/rayon"]
+serde = ["dep:serde", "epaint/serde", "accesskit/serde"]
+unity = ["epaint/unity"]
+
+[lib]
+name = "egui"
+path = "src/lib.rs"
+
+[dependencies]
+accesskit = "0.24.1"
+ahash = { version = "0.8.12", features = ["no-rng", "std"], default-features = false }
+backtrace = { version = "0.3.76", optional = true }
+bitflags = "2.13"
+document-features = { version = "0.2.12", optional = true }
+emath = { version = "0.36.2", default-features = false }
+epaint = { version = "0.36.2", default-features = false }
+itertools = "0.15.0"
+log = { version = "0.4.33", features = ["std"] }
+nohash-hasher = "0.2.0"
+profiling = { version = "1.0", default-features = false }
+ron = { version = "0.12.2", optional = true }
+serde = { version = "1.0", features = ["derive", "rc"], optional = true }
+smallvec = "1.15"
+unicode-segmentation = "1.13"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3.103", features = ["File"] }

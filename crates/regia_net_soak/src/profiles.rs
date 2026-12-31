@@ -238,10 +238,11 @@ pub struct Profile {
     #[serde(default)]
     pub server_up: Option<Direction>,
     /// The gate and nightly plans run this profile at least this long, milliseconds (its schedule
-    /// needs it); custom plans run what they ask for.
+    /// needs it), and so does a custom plan that names no length; one that does runs what it asks for.
     #[serde(default)]
     pub min_duration_ms: u64,
-    /// The gate and nightly plans run this profile with at least this many clients.
+    /// The gate and nightly plans run this profile with at least this many clients, and so does a
+    /// custom plan that names no client count.
     #[serde(default)]
     pub min_clients: usize,
     /// An engine part the profile needs that does not exist yet (`relay v2`): the run is skipped
@@ -307,7 +308,7 @@ impl Profile {
     /// mix (ADR-8409), and `lockstep-mix+pause` the order-driven mix with the multiplayer pause
     /// (ADR-11575), and `lockstep-mix+rejoin` the order-driven mix with a seat that drops and
     /// returns on its resume ticket. No other profile takes these suffixes, a lockstep profile
-    /// takes no bulk transfer, and the suffixes do not stack.
+    /// takes no bulk transfer and no hostile peer, and the suffixes do not stack.
     pub fn named(name: &str) -> Option<Self> {
         if let Some(base) = name.strip_suffix(REJOIN_SUFFIX) {
             if base != LOCKSTEP_MIX {
@@ -373,7 +374,7 @@ impl Profile {
         }
         if let Some(base) = name.strip_suffix(HOSTILE_SUFFIX) {
             let mut p = Self::named(base)?;
-            if p.hostile {
+            if p.hostile || p.is_lockstep() {
                 return None;
             }
             p.name = name.to_string();
@@ -848,6 +849,12 @@ impl Profile {
         })
     }
 
+    /// The profile name without its [`VARIANT_SUFFIXES`]: what a schedule, a limit or a bar that
+    /// belongs to the profile is looked up by, so `<profile>+bulk` and `<profile>+hostile` keep it.
+    pub(crate) fn base_name(&self) -> &str {
+        strip_variants(&self.name)
+    }
+
     /// True when client `index` plays the thin-uplink game (its sub-profile's
     /// [`Profile::thin_game`]): the workload gives it no heavy input cohort (ADR-11022).
     pub fn thin_game_for(&self, index: usize) -> bool {
@@ -941,7 +948,7 @@ impl Profile {
         if let Some(ms) = self.resume_grace_ms {
             ms
         } else {
-            match self.name.as_str() {
+            match self.base_name() {
                 "cgnat" | "asym-bufferbloat" => CGNAT_RESUME_GRACE_MS,
                 "flappy" | "long-outage" => OUTAGE_RESUME_GRACE_MS,
                 _ => 0,
@@ -952,7 +959,7 @@ impl Profile {
     /// The public address client `index` starts on, when the profile places it (`cgnat`); `None`
     /// keeps the workload's own address.
     pub fn client_addr(&self, index: usize) -> Option<SocketAddr> {
-        if self.name != "cgnat" {
+        if self.base_name() != "cgnat" {
             return None;
         }
         let (group, member) = (index / CGNAT_GROUP, index % CGNAT_GROUP);
@@ -1013,7 +1020,7 @@ impl Profile {
             down: self.down.clone(),
             ..LinkSpec::default()
         };
-        match self.name.as_str() {
+        match self.base_name() {
             "high-rtt" if index % 2 == 1 => {
                 link.up.latency_ms = 325;
                 link.down.latency_ms = 325;
@@ -1121,6 +1128,14 @@ impl Profile {
             self.bulk = Some(((duration_ms as f64 * BULK_AT) as u64, bytes));
         }
     }
+}
+
+/// `name` without its [`VARIANT_SUFFIXES`].
+pub(crate) fn strip_variants(mut name: &str) -> &str {
+    while let Some(base) = VARIANT_SUFFIXES.iter().find_map(|s| name.strip_suffix(s)) {
+        name = base;
+    }
+    name
 }
 
 fn cgnat_ip(group: usize) -> IpAddr {

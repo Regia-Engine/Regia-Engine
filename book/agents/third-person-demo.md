@@ -38,8 +38,8 @@ windowed run.
 | `Corpse` | each ragdoll rig | `team`, `bodies`, `limp`, `settled` |
 | `DamageNumbers`, `HudLabel` | `hud-damage-numbers`; `hud-health`, `hud-banner` | the HUD's damage numbers (`entries`, `total`); the health and banner strings |
 | `Attributes`, effects, grants | fighters | through `abilities.inspect` / `abilities.check` ([abilities](abilities.md)): `health`, `health_max`, `Status.Staggered`, `Cooldown.*` |
-| `GameSettings` | resource | `play.expect { "resource": "GameSettings", ... }` |
-| `GameFlow` | state | `play.expect { "state": "GameFlow", ... }` |
+| `GameSettings` | resource | `play.expect { "assertions": [{ "name": ..., "condition": { "resource": "GameSettings", ... } }] }` |
+| `GameFlow` | state | `play.expect { "assertions": [{ "name": ..., "condition": { "state": "GameFlow", ... } }] }` |
 
 `CombatProgress` (checkpoint, defeated ids), `CombatStats`, `SoundStats`, `SaveStatus` and
 `MenuState` are reflected resources too (`resources.list`); `CombatSummary` mirrors them on an

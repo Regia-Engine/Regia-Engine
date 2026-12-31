@@ -4,10 +4,10 @@ Collaboration is off by default. Open **Collaboration** through the command pale
 (`editor.command { "run": "window.collaboration" }`). Tab reaches its named fields and
 buttons; Enter/Space activates buttons. UI scale and theme tokens apply.
 Closing the window keeps the session active; use Leave to end it. This is a trusted
-LAN feature: names are self-reported and traffic is unencrypted. The UDP presence
-layer carries cameras and selections only; level edits replicate over the accompanying
-TCP edit channel described in [Live co-editing: the edit channel](co-editing.md).
-Asset replication and graph documents remain single-user.
+LAN feature: names are self-reported and UDP presence traffic is unencrypted. The UDP presence
+layer carries cameras and selections only; level edits, scopes, entity leases and asset claims
+replicate over the accompanying Noise-encrypted TCP edit channel described in
+[Live co-editing: the edit channel](co-editing.md). Graph documents remain single-user.
 
 ## Host, join, accept, leave
 
@@ -44,22 +44,33 @@ pending camera ease and preserves your fly speed. It does not copy selection, ed
 change undo history, or keep following later camera movement. A departed or pending id cannot
 be jumped to. Independent additional viewport windows are not published in this wave.
 
+## Follow
+
+`editor.collab_follow` keeps the active viewport on a camera until you move it, press Esc, or stop.
+
+- `editor.collab_follow { "participant": 2 }` copies that accepted remote participant's camera, then keeps copying it on later presence updates. The same camera path as Jump is used. No new network message is sent.
+- `editor.collab_follow { "agent": true }` frames the agent focus marker (set it with `editor.agent_focus` first). See [Agent focus and changes](agent-presence.md).
+- `editor.collab_follow { "stop": true }` stops following. Pass exactly one of `participant`, `agent` or `stop`.
+
+The result is `{ applied: false, following, participant }`. `following` is `agent`, `participant` or `off`. `participant` is the id while a person is followed, and null otherwise. `applied` is false, so the call does not enter `agent.changes`. It still needs `edit_scene` because it writes the viewport camera, the same way Jump does.
+
+Moving the camera, pressing Esc while follow is on, or a participant who is no longer accepted stops follow. Jump still copies one pose and does not keep following.
+
 ## Design limits
 
 The UDP presence layer carries cameras and selections only (ADR-7842, ADR-10216). Level
 edits travel over the separate TCP edit channel ([Live co-editing: the edit channel](co-editing.md)).
 These presence-layer limits still apply:
 
-- No asset replication: asset files and graph documents are not replicated over presence or the edit channel yet.
-- No encryption and no account identity: names are self-reported and traffic is plain UDP/TCP on a trusted LAN.
+- No presence-datagram encryption and no account identity: names are self-reported and UDP presence datagrams stay plain on a trusted LAN (the accompanying TCP edit channel is Noise `NX` encrypted with TOFU host pinning).
 - No discovery, relay or reconnect: you give the host's address, and a lost session is joined again by hand.
 - Only the main viewport's active pane is shared; a selection snapshot holds at most 64 entities.
 - A presence stall of more than five seconds ends the session.
 
 ## Contract and limits
 
-All five methods are editor extensions. `editor.collab_participants` needs `read`; host, join,
-leave and jump need `edit_scene`. They return `applied: false` (no scene edit) and do not enter the scene change log or undo history.
+All six methods are editor extensions. `editor.collab_participants` needs `read`; host, join,
+leave, jump and follow need `edit_scene`. They return `applied: false` (no scene edit) and do not enter the scene change log or undo history.
 Session controls are mutating calls for rate limiting; the participant query is read-only.
 Read calls do not pump the network. GUI and headless loops pump it independently, at most
 10 times/second (one update per 100 ms, no catch-up bursts), up to 32 incoming datagrams/update.
@@ -81,6 +92,8 @@ Error codes (`data.code`):
 | `collab_not_pending` | That id is no longer pending. Refresh the list. |
 | `collab_full` | Eight accepted participants already occupy the session. |
 | `collab_unknown_participant` | Jump requires a currently accepted remote id. |
+| `follow_unknown_participant` | Follow requires a currently accepted remote id. Refresh the list. |
+| `follow_bad_params` | Pass exactly one of `participant`, `agent` or `stop`, with the types above. Set a focus before `agent: true`. |
 
 Transport status errors (returned in `error`, not RPC failures): `collab_rejected`,
 `collab_timeout`, `collab_host_left`, `collab_io`. Join rejection arrives on a later tick.
@@ -97,8 +110,19 @@ user pending until accepted, jump, leaving, loss, ordering, validation, bounded 
 theme-based indicators and keyboard operation. The dispatcher integration test uses real
 loopback sockets and `regia_agent` request/reply dispatch. No GPU or golden is needed.
 
-For host-ordered level edit replication over the edit channel, see
-[Live co-editing: the edit channel](co-editing.md).
+For host-ordered level edit replication, scopes, leases, Noise encryption, asset replication and
+offline session archives over the edit channel, see
+[Live co-editing: the edit channel](co-editing.md): `editor.collab_edit_scope`,
+`editor.collab_lock`, `editor.collab_locks`, `editor.collab_log`, `editor.collab_resync`,
+`editor.collab_export_log`, `editor.collab_assets` and `editor.collab_archive`. Besides the
+presence codes above, those methods refuse with `collab_no_edit_channel`, `collab_locked`,
+`collab_not_held`, `collab_scope`, `collab_target_gone`, `collab_too_many_locks`,
+`collab_too_many_targets`, `collab_export_off`, `collab_no_project`, `collab_host_key_changed`,
+the asset codes `collab_asset_too_large`, `collab_asset_corrupt`, `collab_asset_stale`,
+`collab_asset_locked`, `collab_asset_not_claimed`, `collab_asset_out_of_root`,
+`collab_asset_manifest_full` and `collab_asset_bad_params`, and the session-archive codes
+`collab_archive_missing`, `collab_archive_invalid`, `collab_archive_too_large` and
+`collab_archive_closed`. The co-editing page lists every code with its recovery.
 
 When selections overlap, the remote silhouette's outer ring alternates participant colors;
 the local selection keeps its inner outline. This preserves both local and remote indicators.
@@ -112,6 +136,7 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 editor.collab_host
 editor.collab_join {"address": "<address>", "name": "<name>"}
 editor.collab_jump {"participant": 1}
+editor.collab_follow {"participant": 1}
 editor.collab_leave
 editor.collab_participants
 ```

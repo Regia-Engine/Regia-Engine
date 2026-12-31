@@ -353,6 +353,61 @@ impl InterestGrid {
     }
 }
 
+/// The cells a circle query visits: the square of cells under the circle's bounding box, kept
+/// where the cell overlaps the circle. [`query_cells`] and [`InterestGrid::reaches`] share it, so
+/// a point test answers exactly what a band query would mark.
+struct CellReach {
+    c: f32,
+    center: Vec3,
+    x0: i32,
+    z0: i32,
+    x1: i32,
+    z1: i32,
+    reach: f32,
+}
+
+impl CellReach {
+    fn new(cell_m: f32, center: Vec3, radius: f32) -> Self {
+        let c = cell_m.max(1e-3);
+        // A cell's nearest point is at most this far from the circle's center when the circle
+        // reaches it. The margin keeps a boundary cell whatever the rounding at these coordinates.
+        let scale = radius.max(center.x.abs()).max(center.z.abs()).max(c);
+        Self {
+            c,
+            center,
+            x0: ((center.x - radius) / c).floor() as i32,
+            z0: ((center.z - radius) / c).floor() as i32,
+            x1: ((center.x + radius) / c).floor() as i32,
+            z1: ((center.z + radius) / c).floor() as i32,
+            reach: (radius + scale * 1e-5).powi(2),
+        }
+    }
+
+    /// Whether the circle reaches cell `(x, z)` (the square's own cells only).
+    fn overlaps(&self, x: i32, z: i32) -> bool {
+        let (c, center) = (self.c, self.center);
+        let (left, near) = (x as f32 * c, z as f32 * c);
+        let dx = (left - center.x).max(center.x - (left + c)).max(0.0);
+        let dz = (near - center.z).max(center.z - (near + c)).max(0.0);
+        dx * dx + dz * dz <= self.reach
+    }
+
+    /// Whether a query visits cell `(x, z)`: inside the square and reached by the circle.
+    fn covers(&self, x: i32, z: i32) -> bool {
+        (self.x0..=self.x1).contains(&x) && (self.z0..=self.z1).contains(&z) && self.overlaps(x, z)
+    }
+}
+
+impl InterestGrid {
+    /// Whether a query of radius `radius` around `center` visits the cell holding `point` (an
+    /// entity of a band of that radius at `point` would be marked). The caller still tests the
+    /// distance, as the send loop does for every marked slot.
+    pub(crate) fn reaches(&self, center: Vec3, radius: f32, point: Vec3) -> bool {
+        let (x, z) = self.cell_of(point);
+        CellReach::new(self.cell_m, center, radius).covers(x, z)
+    }
+}
+
 /// Marks the slots in the cells of one band overlapping a circle; returns how many it marked.
 fn query_cells(
     cells: &FastMap<(i32, i32), Vec<u32>>,
@@ -361,33 +416,15 @@ fn query_cells(
     radius: f32,
     mark: &mut impl FnMut(u32),
 ) -> u64 {
-    let c = cell_m.max(1e-3);
+    let q = CellReach::new(cell_m, center, radius);
     let mut marked = 0u64;
-    let (x0, z0) = (
-        ((center.x - radius) / c).floor() as i32,
-        ((center.z - radius) / c).floor() as i32,
-    );
-    let (x1, z1) = (
-        ((center.x + radius) / c).floor() as i32,
-        ((center.z + radius) / c).floor() as i32,
-    );
-    // A cell's nearest point is at most this far from the circle's center when the circle
-    // reaches it. The margin keeps a boundary cell whatever the rounding at these coordinates.
-    let scale = radius.max(center.x.abs()).max(center.z.abs()).max(c);
-    let reach = (radius + scale * 1e-5).powi(2);
-    let overlaps = |x: i32, z: i32| {
-        let (left, near) = (x as f32 * c, z as f32 * c);
-        let dx = (left - center.x).max(center.x - (left + c)).max(0.0);
-        let dz = (near - center.z).max(center.z - (near + c)).max(0.0);
-        dx * dx + dz * dz <= reach
-    };
     // Few viewpoints visit few cells; when the square of cells exceeds the occupied cell
     // count, walk the occupied cells instead.
     // `i128`: a radius near `f32::MAX` spans 2^32 cells per axis, whose product wraps `i64`.
-    let span = (i128::from(x1) - i128::from(x0) + 1) * (i128::from(z1) - i128::from(z0) + 1);
+    let span = (i128::from(q.x1) - i128::from(q.x0) + 1) * (i128::from(q.z1) - i128::from(q.z0) + 1);
     if span > cells.len() as i128 {
         for ((x, z), list) in cells {
-            if (x0..=x1).contains(x) && (z0..=z1).contains(z) && overlaps(*x, *z) {
+            if q.covers(*x, *z) {
                 for s in list {
                     mark(*s);
                 }
@@ -396,9 +433,9 @@ fn query_cells(
         }
         return marked;
     }
-    for x in x0..=x1 {
-        for z in z0..=z1 {
-            if overlaps(x, z)
+    for x in q.x0..=q.x1 {
+        for z in q.z0..=q.z1 {
+            if q.overlaps(x, z)
                 && let Some(list) = cells.get(&(x, z))
             {
                 for s in list {

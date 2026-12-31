@@ -121,7 +121,18 @@ pub fn move_disc(
         lo: floor + params.band_lo_m,
         hi: det_max(y, floor) + params.band_hi_m,
     };
-    if ![x, y, z, delta_xz[0], delta_xz[1]].iter().all(|v| v.is_finite()) {
+    let inputs = [
+        x,
+        y,
+        z,
+        delta_xz[0],
+        delta_xz[1],
+        params.radius_m,
+        params.reach_m,
+        params.band_lo_m,
+        params.band_hi_m,
+    ];
+    if !inputs.iter().all(|v| v.is_finite()) {
         return DiscMove {
             xz: [x, z],
             support: start,
@@ -220,6 +231,8 @@ pub fn move_capsule(
         delta_xz[1],
         r,
         params.height_m,
+        params.step_up_m,
+        params.step_down_m,
         params.substep_m,
     ]
     .iter()
@@ -381,7 +394,10 @@ pub fn body_probe(geom: &WorldGeom, state: &GeomState, params: &CapsuleParams, f
         lo: y,
         hi: y + params.height_m,
     };
-    if !feet.iter().all(|v| v.is_finite()) || !params.radius_m.is_finite() || params.radius_m <= 0.0 {
+    let finite = [x, y, z, params.radius_m, params.height_m, params.step_up_m]
+        .iter()
+        .all(|v| v.is_finite());
+    if !finite || params.radius_m <= 0.0 {
         return BodyProbe {
             support,
             band: raw,

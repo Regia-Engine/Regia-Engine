@@ -8,8 +8,8 @@ use crossbeam_channel::Sender;
 use regia_app::prelude::*;
 use regia_platform::{
     BackPressed, ButtonState, CursorMoved, GamepadAxis, GamepadAxisChanged, GamepadButton,
-    GamepadButtonChanged, GamepadConnected, GamepadDisconnected, GamepadMotion, KeyboardInput, MouseButton,
-    MouseButtonInput, MouseWheel, PrimaryWindow, TouchInput, TouchPhase, WheelUnit,
+    GamepadButtonChanged, GamepadConnected, GamepadDisconnected, GamepadMotion, KeySynthetic, KeyboardInput,
+    MouseButton, MouseButtonInput, MouseWheel, PrimaryWindow, TextTyped, TouchInput, TouchPhase, WheelUnit,
 };
 use serde_json::{Value, json};
 
@@ -20,9 +20,11 @@ use crate::protocol::RpcError;
 #[derive(Resource, Default)]
 pub struct AgentTimeControl {
     /// Whether the game was paused by an agent before stepping.
-    pub(crate) paused: bool,
+    #[doc(hidden)]
+    pub paused: bool,
     /// A running step: frames left, the request id, the reply channel.
-    pub(crate) stepping: Option<(u64, Value, Sender<Response>)>,
+    #[doc(hidden)]
+    pub stepping: Option<(u64, Value, Sender<Response>)>,
     /// The frame a running step was dispatched on: the server dispatches in `PreUpdate`, after
     /// `First` took that frame's delta (zero on a paused frame, ADR-1411; the wall-clock delta on
     /// a running one, ADR-11538), so that frame is not one of the stepped frames.
@@ -78,6 +80,18 @@ pub struct WaitQueue {
     waiters: Vec<Waiter>,
 }
 
+/// Whether a `play.wait_until` or a `play.step` is still running in `world`: a call whose answer
+/// needs the game to go on. A host that stops time between calls lets it run for these.
+#[must_use]
+pub fn is_waiting(world: &World) -> bool {
+    world
+        .get_resource::<WaitQueue>()
+        .is_some_and(|queue| !queue.waiters.is_empty())
+        || world
+            .get_resource::<AgentTimeControl>()
+            .is_some_and(|control| control.stepping.is_some())
+}
+
 /// A render-out owns the clock until it ends: its frames, manifest and audio are all stated in the
 /// request's time, so a pause or a scale here would make them disagree.
 fn refuse_during_render_out(world: &World) -> Result<(), RpcError> {
@@ -99,7 +113,8 @@ fn refuse_during_render_out(world: &World) -> Result<(), RpcError> {
 /// cap it replaced. A paused frame runs no game time, so counting the frames after the pause as
 /// stepped frames would answer a step that ran none (a pause in the same frame as a step's
 /// deferred resume, ADR-11492) or fewer than asked (ADR-11726).
-pub(crate) fn set_paused(world: &mut World, paused: bool) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn set_paused(world: &mut World, paused: bool) -> Result<Value, RpcError> {
     refuse_during_render_out(world)?;
     let mut control = world.resource_mut::<AgentTimeControl>();
     control.paused = paused;
@@ -182,12 +197,8 @@ const MAX_TIME_SCALE: f64 = 1000.0;
 /// when the step ends. The stepped frames are the `frames` frames after the call: the frame the
 /// call is dispatched in is not one of them, paused or running (its delta was taken before the
 /// call, from the wall clock when running; ADR-1411, ADR-11538).
-pub(crate) fn step(
-    world: &mut World,
-    params: &Value,
-    id: Value,
-    reply: Sender<Response>,
-) -> Result<(), RpcError> {
+#[doc(hidden)]
+pub fn step(world: &mut World, params: &Value, id: Value, reply: Sender<Response>) -> Result<(), RpcError> {
     refuse_during_render_out(world)?;
     let frames = step_frames(params)?;
     let (frame, idle) = {
@@ -360,6 +371,20 @@ fn state_of(event: &Value) -> Result<ButtonState, RpcError> {
     })
 }
 
+/// The wheel unit of a `wheel` event. Absent is `line`.
+fn wheel_unit(event: &Value) -> Result<WheelUnit, RpcError> {
+    match crate::params::opt_str(event, "unit")?.unwrap_or("line") {
+        "line" => Ok(WheelUnit::Line),
+        "pixel" => Ok(WheelUnit::Pixel),
+        _ => Err(RpcError::new(
+            crate::protocol::INVALID_PARAMS,
+            "wheel_unit",
+            "wheel unit must be line or pixel",
+            "omit unit, or set it to line or pixel",
+        )),
+    }
+}
+
 /// A numeric event field, 0 when absent.
 fn event_number(event: &Value, key: &str) -> Result<f64, RpcError> {
     Ok(crate::params::opt_f64(event, key)?.unwrap_or(0.0))
@@ -368,9 +393,12 @@ fn event_number(event: &Value, key: &str) -> Result<f64, RpcError> {
 /// Reads every optional field of a raw input event once, so a wrong-typed field is refused
 /// before the batch writes anything (ADR-2622).
 fn check_event_fields(event: &Value) -> Result<(), RpcError> {
-    for key in ["key", "text", "button", "phase", "state", "axis", "name"] {
+    for key in ["key", "text", "button", "phase", "state", "axis", "name", "unit"] {
         crate::params::opt_str(event, key)?;
     }
+    // A key's typed text and synthetic mark (ADR-14498). Checked before any batch write.
+    crate::params::opt_str(event, "typed")?;
+    crate::params::opt_bool(event, "synthetic")?;
     crate::params::opt_u64(event, "id")?;
     crate::params::opt_u64(event, "pad")?;
     let scancode = crate::params::opt_u64(event, "scancode")?;
@@ -443,6 +471,17 @@ fn name_key(name: &str) -> String {
         .filter(|c| *c != '_')
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// The native element code in a `raw:<code>` name (`raw:0x23` or `raw:35`): a joystick axis or
+/// button outside the standard layout ([`GamepadAxis::Raw`] / [`GamepadButton::Raw`]). Takes a
+/// `name_key` (lowercase, no underscores).
+fn raw_code(key: &str) -> Option<u32> {
+    let code = key.strip_prefix("raw:")?;
+    match code.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => code.parse().ok(),
+    }
 }
 
 /// A gamepad message parsed from one `gamepad_*` event.
@@ -531,7 +570,7 @@ fn pad_message(i: usize, event: &Value) -> Result<PadMessage, RpcError> {
         Some("gamepad_button") => {
             let name = crate::params::opt_str(event, "button")?.ok_or_else(|| {
                 RpcError::invalid_params(format!(
-                    "event {i}: gamepad_button needs `button` (south, dpad_up, start...)"
+                    "event {i}: gamepad_button needs `button` (south, dpad_up, start, raw:0x2c...)"
                 ))
             })?;
             let key = name_key(name);
@@ -539,6 +578,7 @@ fn pad_message(i: usize, event: &Value) -> Result<PadMessage, RpcError> {
                 .iter()
                 .copied()
                 .find(|b| name_key(&format!("{b:?}")) == key)
+                .or_else(|| raw_code(&key).map(GamepadButton::Raw))
                 .ok_or_else(|| {
                     RpcError::invalid_params(format!("event {i}: unknown gamepad button {name:?}"))
                 })?;
@@ -565,7 +605,7 @@ fn pad_message(i: usize, event: &Value) -> Result<PadMessage, RpcError> {
         Some("gamepad_axis") => {
             let name = crate::params::opt_str(event, "axis")?.ok_or_else(|| {
                 RpcError::invalid_params(format!(
-                    "event {i}: gamepad_axis needs `axis` (left_stick_x, right_trigger...)"
+                    "event {i}: gamepad_axis needs `axis` (left_stick_x, right_trigger, raw:0x23...)"
                 ))
             })?;
             let key = name_key(name);
@@ -573,6 +613,7 @@ fn pad_message(i: usize, event: &Value) -> Result<PadMessage, RpcError> {
                 .iter()
                 .copied()
                 .find(|a| name_key(&format!("{a:?}")) == key)
+                .or_else(|| raw_code(&key).map(GamepadAxis::Raw))
                 .ok_or_else(|| {
                     RpcError::invalid_params(format!("event {i}: unknown gamepad axis {name:?}"))
                 })?;
@@ -692,6 +733,9 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
                 "event {i}: unknown type {kind:?} ({EVENT_TYPES})"
             )));
         }
+        if kind == Some("wheel") {
+            wheel_unit(e)?;
+        }
         window_events = true;
     }
     if (pad_events && world.get_resource::<Messages<GamepadButtonChanged>>().is_none())
@@ -759,14 +803,26 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
                     } else {
                         text.map(str::to_string).unwrap_or_else(|| physical.clone())
                     };
-                    world.write_message(KeyboardInput {
+                    let state = state_of(e)?;
+                    let synthetic = crate::params::opt_bool(e, "synthetic")?.unwrap_or(false);
+                    let typed = crate::params::opt_str(e, "typed")?;
+                    let input = world.write_message(KeyboardInput {
                         window,
                         physical_key: physical,
                         logical_key: logical,
-                        state: state_of(e)?,
+                        state,
                         repeat: false,
                         timestamp: regia_platform::InputTimestamp::ZERO,
                     });
+                    // The marks follow their key, as the platform runner writes them (ADR-14498).
+                    if let Some(input) = input {
+                        if synthetic {
+                            world.write_message(KeySynthetic { window, input });
+                        }
+                        if let Some(typed) = TextTyped::from_key(window, typed, state, synthetic) {
+                            world.write_message(typed);
+                        }
+                    }
                 }
                 Some("mouse_button") => {
                     let button = match crate::params::opt_str(e, "button")?.unwrap_or("left") {
@@ -791,10 +847,11 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
                     });
                 }
                 Some("wheel") => {
+                    let unit = wheel_unit(e)?;
                     world.write_message(MouseWheel {
                         window,
                         delta: (event_number(e, "dx")? as f32, event_number(e, "dy")? as f32),
-                        unit: WheelUnit::Line,
+                        unit,
                         timestamp: regia_platform::InputTimestamp::ZERO,
                     });
                 }
@@ -966,7 +1023,9 @@ fn resource_snapshot(world: &mut World, name: &str) -> Result<Value, String> {
         "Diagnostics" => Ok(diagnostics_value(world)),
         "StreamStats" => Ok(crate::stream::stats_snapshot(world)),
         "BoxCutCache" => Ok(crate::destruction_draw::box_cut_snapshot(world)),
+        "Sculpt" => crate::sculpt::snapshot(world).map_err(|e| e.message),
         "QuickDraw" => crate::quick::snapshot(world),
+        "Splats" => crate::gaussian_splats::inspect(world, &json!({})).map_err(|e| e.message),
         "QuickDraw2d" => crate::quick::draw2d_snapshot(world),
         "QuickModel" => crate::quick_app::model_snapshot(world),
         "QuickLoop" => crate::quick_app::loop_snapshot(world),
@@ -1039,11 +1098,36 @@ fn resource_snapshot(world: &mut World, name: &str) -> Result<Value, String> {
                 "last_step": status.step_range.map(|range| range.1),
             }))
         }
-        other => Err(format!(
-            "resource {other:?} has no predicate snapshot — supported: GameSettings, StreamStats, \
-             BoxCutCache, SimCounters, Diagnostics, Time, QuickDraw, QuickDraw2d, QuickModel, QuickLoop, Content, Stage, InputRebind, Announcer, Weather, Clouds, RenderStats, PhysicsRecorder"
-        )),
+        "BeachLab" => crate::beach_lab::snapshot(world),
+        "GpuPhysics" => crate::gpu_physics::expect_snapshot(world),
+        other => reflected_resource_snapshot(world, other).ok_or_else(|| {
+            format!(
+                "resource {other:?} has no predicate snapshot — supported: GameSettings, StreamStats, \
+                 BoxCutCache, SimCounters, Diagnostics, Time, Sculpt, QuickDraw, QuickDraw2d, QuickModel, QuickLoop, Content, Stage, InputRebind, Announcer, Weather, Clouds, RenderStats, PhysicsRecorder, BeachLab, Splats, GpuPhysics, \
+                 and any resource registered with #[reflect(Resource)] by short or full type path (e.g. KitGameState)"
+            )
+        }),
     }
+}
+
+/// A reflected resource as JSON, found by short or full type path: the fallback for gameplay
+/// resources (e.g. the kit's `KitGameState`) that have no typed handler. `None` when the type is
+/// not registered as a reflected resource or is not in the world.
+fn reflected_resource_snapshot(world: &World, name: &str) -> Option<Value> {
+    use regia_ecs::reflect::serde::TypedReflectSerializer;
+    let registry = world.get_resource::<AppTypeRegistry>()?.clone();
+    let registry = registry.read();
+    let registration = registry
+        .get_with_short_type_path(name)
+        .or_else(|| registry.get_with_type_path(name))?;
+    // A `#[reflect(Resource)]` type is a marker, not a `ReflectComponent`. Bevy stores each
+    // resource as a component on its resource entity; `get_reflect` reads that value.
+    registration.data::<ReflectResource>()?;
+    let type_id = registration.type_id();
+    let id = world.components().get_valid_id(type_id)?;
+    let entity = world.resource_entities().get(id)?;
+    let value = world.get_reflect(entity, type_id).ok()?;
+    serde_json::to_value(TypedReflectSerializer::new(value.as_partial_reflect(), &registry)).ok()
 }
 
 /// The Diagnostics resource as JSON (also `play.get_diagnostics`).
@@ -1063,14 +1147,17 @@ fn diagnostics_value(world: &World) -> Value {
     out
 }
 
-/// The last transform propagation run as JSON: the [`PropagationMode`] in force and the
-/// deterministic counters of [`PropagationStats`]. `None` before the scene plugin's cache exists.
+/// The last transform propagation run as JSON: the [`PropagationMode`] in force, the
+/// deterministic counters of [`PropagationStats`], whether the walk fanned out, and the path
+/// (`serial` or `batched`) with the wall time of that run in milliseconds. `None` before the
+/// scene plugin's cache exists. `propagation_ms` is a diagnostic, not a budget.
 ///
 /// [`PropagationMode`]: regia_scene::propagate::PropagationMode
 /// [`PropagationStats`]: regia_scene::propagate::PropagationStats
 fn propagation_value(world: &World) -> Option<Value> {
     use regia_scene::propagate::{PropagationCache, PropagationMode};
-    let stats = world.get_resource::<PropagationCache>()?.last_run();
+    let cache = world.get_resource::<PropagationCache>()?;
+    let stats = cache.last_run();
     let mode = match world
         .get_resource::<PropagationMode>()
         .copied()
@@ -1089,6 +1176,11 @@ fn propagation_value(world: &World) -> Option<Value> {
         "settled": stats.settled,
         "snapshot_gets": stats.snapshot_gets,
         "affines": stats.affines,
+        "parallel": cache.last_run_parallel(),
+        "workers": cache.last_run_workers(),
+        "dirty_roots": cache.last_run_dirty_roots(),
+        "path": cache.last_run_path(),
+        "propagation_ms": cache.last_run_ms(),
     }))
 }
 
@@ -1126,8 +1218,22 @@ macro_rules! cond {
     };
 }
 
+/// Evaluates one `play.expect` condition.
+///
+/// `Ok((holds, detail))` means the grammar accepted the condition.
+/// `Err` means it is not a condition, or the world cannot resolve it.
+/// The split is the same one the functional-test condition hook uses.
+pub fn evaluate_predicate(world: &mut World, condition: &Value) -> Result<(bool, String), String> {
+    let finding = evaluate(world, condition);
+    match finding.error {
+        Some(error) => Err(error),
+        None => Ok((finding.holds, finding.detail)),
+    }
+}
+
 /// Evaluates one condition (atoms and combinators, see the guide's testing page).
-pub(crate) fn evaluate(world: &mut World, condition: &Value) -> Finding {
+#[doc(hidden)]
+pub fn evaluate(world: &mut World, condition: &Value) -> Finding {
     let Some(fields) = condition.as_object() else {
         return Finding::broken(format!("condition must be an object: {condition}"));
     };
@@ -1242,6 +1348,15 @@ pub(crate) fn evaluate(world: &mut World, condition: &Value) -> Finding {
             Finding::holds(format!("distance = {distance:.3} m, {op} {meters} m"))
         } else {
             Finding::fails(format!("distance = {distance:.3} m, {op} {meters} m"))
+        };
+    }
+    // Live dial atom: { predicate: "tune.value", id, value } (book/agents/live-tuning.md).
+    // Reads the committed value. A queued edit does not count until the sim applies it.
+    if cond!(crate::params::opt_str(fields, "predicate")) == Some("tune.value") {
+        return match crate::tune::expect_value(world, condition) {
+            Ok((true, detail)) => Finding::holds(detail),
+            Ok((false, detail)) => Finding::fails(detail),
+            Err(error) => Finding::broken(error),
         };
     }
     // Resource atom: { resource, path?, op, value }.
@@ -1423,7 +1538,8 @@ fn evaluate_snapshot(
 }
 
 /// `play.wait_until`: defer the reply until the condition holds or the deadline passes.
-pub(crate) fn wait_until(
+#[doc(hidden)]
+pub fn wait_until(
     world: &mut World,
     params: &Value,
     id: Value,
@@ -1506,7 +1622,8 @@ pub fn advance_waiters(world: &mut World) {
 }
 
 /// `play.expect`: evaluate assertions now and report pass/fail per assertion.
-pub(crate) fn expect(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+#[doc(hidden)]
+pub fn expect(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let assertions = crate::params::opt_array(params, "assertions")?
         .filter(|a| !a.is_empty())
         .ok_or_else(|| RpcError::invalid_params("`assertions` (a non-empty array) is required"))?;
@@ -1643,6 +1760,36 @@ mod tests {
         });
         let snap = resource_snapshot(&mut world, "QuickDraw").expect("snapshot");
         assert_eq!(json_path(&snap, "texts.0"), Some(&serde_json::json!("GAME OVER")));
+    }
+
+    /// A gameplay resource without a typed handler.
+    #[derive(Resource, Reflect, Default)]
+    #[reflect(Resource, Default)]
+    struct ScoreBoard {
+        score: i64,
+    }
+
+    #[test]
+    fn reflected_resources_are_predicate_resources_by_type_path() {
+        let mut world = World::new();
+        world.init_resource::<AppTypeRegistry>();
+        world
+            .resource::<AppTypeRegistry>()
+            .write()
+            .register::<ScoreBoard>();
+        assert!(
+            resource_snapshot(&mut world, "ScoreBoard").is_err(),
+            "registered, not inserted"
+        );
+        world.insert_resource(ScoreBoard { score: 5 });
+        let snap = resource_snapshot(&mut world, "ScoreBoard").expect("snapshot");
+        assert_eq!(json_path(&snap, "score"), Some(&serde_json::json!(5)));
+        let full = std::any::type_name::<ScoreBoard>();
+        assert!(resource_snapshot(&mut world, full).is_ok(), "{full}");
+        let atom = serde_json::json!({ "resource": "ScoreBoard", "path": "score", "op": "gte", "value": 5 });
+        assert!(evaluate(&mut world, &atom).holds);
+        let unknown = resource_snapshot(&mut world, "NoSuchResource").expect_err("unknown");
+        assert!(unknown.contains("#[reflect(Resource)]"), "{unknown}");
     }
 
     #[test]
@@ -2576,6 +2723,40 @@ mod tests {
     }
 
     #[test]
+    fn raw_code_names_inject_joystick_elements_outside_the_standard_layout() {
+        assert_eq!(raw_code("raw:0x23"), Some(0x23));
+        assert_eq!(raw_code("raw:35"), Some(35));
+        assert_eq!(raw_code("raw:"), None);
+        assert_eq!(raw_code("raw:0xzz"), None);
+        assert_eq!(raw_code("south"), None);
+
+        let mut app = app();
+        app.add_plugins(regia_input::InputPlugin::default());
+        app.update();
+        let out = inject_input(
+            app.world_mut(),
+            &json!({ "events": [
+                { "type": "gamepad_connect", "name": "test stick" },
+                { "type": "gamepad_axis", "axis": "raw:0x23", "value": -0.25 },
+                { "type": "gamepad_button", "button": "RAW:0X2C" },
+            ]}),
+        )
+        .expect("injects raw elements");
+        assert_eq!(out["injected"], 3);
+        app.update();
+        let pads = app.world().resource::<regia_input::Gamepads>();
+        assert!((pads.axis(INJECTED_PAD_DEVICE, GamepadAxis::Raw(0x23)) + 0.25).abs() < 1e-6);
+        assert!(pads.pressed(INJECTED_PAD_DEVICE, GamepadButton::Raw(0x2c)));
+
+        let err = inject_input(
+            app.world_mut(),
+            &json!({ "events": [{ "type": "gamepad_axis", "axis": "raw:0x23", "value": 1.5 }] }),
+        )
+        .expect_err("a raw axis is -1..=1");
+        assert_eq!(err.code, crate::protocol::INVALID_PARAMS);
+    }
+
+    #[test]
     fn rejected_inject_batches_commit_nothing() {
         let mut app = app();
         app.insert_resource(regia_input::InputInjection::default());
@@ -2712,6 +2893,17 @@ mod tests {
         let first = get_diagnostics(&mut world)["propagation"].clone();
         assert_eq!(first["mode"], "snapshot", "{first}");
         assert_eq!(first["recomputed"], 2, "{first}");
+        assert_eq!(
+            (
+                &first["parallel"],
+                &first["workers"],
+                &first["dirty_roots"],
+                &first["path"]
+            ),
+            (&json!(false), &json!(1), &json!(1), &json!("serial")),
+            "one dirty root stays on the calling thread: {first}"
+        );
+        assert!(first["propagation_ms"].as_f64().is_some(), "{first}");
         world.insert_resource(PropagationMode::ChangeTicks);
         propagate_transforms(&mut world);
         let clean = get_diagnostics(&mut world)["propagation"].clone();
@@ -2719,6 +2911,11 @@ mod tests {
         assert_eq!(
             (clean["snapshot_gets"].as_u64(), clean["recomputed"].as_u64()),
             (Some(0), Some(0)),
+            "{clean}"
+        );
+        assert_eq!(
+            (&clean["workers"], &clean["dirty_roots"]),
+            (&json!(0), &json!(0)),
             "{clean}"
         );
     }
@@ -2772,6 +2969,47 @@ mod tests {
         assert_eq!(keys[0].logical_key, "");
         assert_eq!(keys[1].physical_key, "KeyW");
         assert_eq!(keys[1].logical_key, "KeyW");
+    }
+
+    /// ADR-14498: a key event's `typed` text becomes a `TextTyped` after the key, and
+    /// `synthetic: true` marks the key with `KeySynthetic` (and types nothing).
+    #[test]
+    fn a_key_can_type_text_and_be_marked_synthetic() {
+        let mut app = app();
+        app.add_message::<KeyboardInput>()
+            .add_message::<KeySynthetic>()
+            .add_message::<TextTyped>();
+        app.world_mut()
+            .spawn((regia_platform::Window::default(), PrimaryWindow));
+        app.update();
+        let refused = inject_input(
+            app.world_mut(),
+            &json!({ "events": [{ "type": "key", "key": "KeyA", "synthetic": "yes", "state": "pressed" }]}),
+        );
+        assert!(refused.is_err(), "a non-boolean synthetic is refused");
+        inject_input(
+            app.world_mut(),
+            &json!({ "events": [
+                { "type": "key", "key": "Digit2", "typed": "é", "state": "pressed" },
+                { "type": "key", "key": "Digit2", "typed": "é", "state": "released" },
+                { "type": "key", "key": "Space", "synthetic": true, "typed": " ", "state": "pressed" },
+            ]}),
+        )
+        .expect("injects");
+        let world = app.world();
+        let keys = world.resource::<regia_ecs::prelude::Messages<KeyboardInput>>();
+        let keys: Vec<_> = keys
+            .get_cursor()
+            .read_with_id(keys)
+            .map(|(key, id)| (key.physical_key.clone(), id))
+            .collect();
+        assert_eq!(keys.len(), 3);
+        let typed = world.resource::<regia_ecs::prelude::Messages<TextTyped>>();
+        let typed: Vec<String> = typed.get_cursor().read(typed).map(|t| t.text.clone()).collect();
+        assert_eq!(typed, ["é"], "only the real press types");
+        let marks = world.resource::<regia_ecs::prelude::Messages<KeySynthetic>>();
+        let marks: Vec<_> = marks.get_cursor().read(marks).map(|m| m.input).collect();
+        assert_eq!(marks, [keys[2].1], "the synthetic mark names the Space press");
     }
 
     /// Gameplay time when a running `play.step` was dispatched.

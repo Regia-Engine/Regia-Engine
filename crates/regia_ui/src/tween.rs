@@ -19,6 +19,9 @@
 //! plan already follows the reduced-motion rule ([`UiTween::follows_reduced_motion`], the motion
 //! presets of [`crate::motion`]).
 //!
+//! A tween can also carry springs, which have no fixed duration and keep their velocity when they get a
+//! new target: see [`crate::spring_tween`].
+//!
 //! See `book/agents/ui-animation.md`.
 
 use std::collections::HashSet;
@@ -28,6 +31,7 @@ use regia_app::prelude::*;
 use crate::color::UiColor;
 use crate::node::{Background, BackgroundKind, Border, ComputedNode, NodeStyle, Opacity};
 use crate::scale::UiAccessibility;
+use crate::spring_tween::SpringTween;
 use crate::style::{Dimension, Display};
 use crate::text::{ShapedText, Text};
 use crate::theme_resolve::ActiveTheme;
@@ -450,7 +454,30 @@ impl Tween {
         }
         from.lerp(self.to, self.ease.apply(u / duration))
     }
+
+    /// Change per second at time `t`, per lane (a number uses the first); zero outside the running part.
+    fn velocity_at(&self, t: f32) -> [f32; 4] {
+        let duration = sane_seconds(self.duration);
+        let u = t - sane_seconds(self.delay);
+        if duration <= 0.0 || !(0.0..duration).contains(&u) {
+            return [0.0; 4];
+        }
+        // Slope of the easing curve over a short stretch around `t`, one-sided at the ends.
+        let p = u / duration;
+        let (a, b) = ((p - SLOPE_STEP).max(0.0), (p + SLOPE_STEP).min(1.0));
+        let per_second = (self.ease.apply(b) - self.ease.apply(a)) / (b - a) / duration;
+        match (self.from.unwrap_or(self.to), self.to) {
+            (TweenValue::Number(from), TweenValue::Number(to)) => [(to - from) * per_second, 0.0, 0.0, 0.0],
+            (TweenValue::Color(from), TweenValue::Color(to)) => {
+                std::array::from_fn(|i| (to.0[i] - from.0[i]) * per_second)
+            }
+            _ => [0.0; 4],
+        }
+    }
 }
+
+/// Half the stretch of progress over which [`Tween::velocity_at`] measures an easing curve's slope.
+const SLOPE_STEP: f32 = 1e-3;
 
 fn sane_seconds(s: f32) -> f32 {
     if s.is_finite() { s.max(0.0) } else { 0.0 }
@@ -574,6 +601,29 @@ impl TweenPlan {
         }
     }
 
+    /// Value and velocity (per second and lane) of `property` at time `t`: what [`Self::sample`] answers,
+    /// with its slope. `None` when no branch has reached the property.
+    pub(crate) fn motion_at(&self, property: TweenProperty, t: f32) -> Option<(TweenValue, [f32; 4])> {
+        if t < 0.0 {
+            return None;
+        }
+        match self {
+            Self::Tween(tween) => {
+                (tween.property == property).then(|| (tween.sample_at(t), tween.velocity_at(t)))
+            }
+            Self::Sequence(steps) => {
+                let mut offset = 0.0;
+                let mut last = None;
+                for step in steps {
+                    last = step.motion_at(property, t - offset).or(last);
+                    offset += step.duration();
+                }
+                last
+            }
+            Self::Parallel(branches) => branches.iter().rev().find_map(|b| b.motion_at(property, t)),
+        }
+    }
+
     /// Every [`Tween`] of the plan, depth first.
     pub fn tweens(&self) -> Vec<&Tween> {
         let mut out = Vec::new();
@@ -616,6 +666,9 @@ pub enum Reveal {
 /// [`UiTweenFinished`]. Inserting a new one replaces the old one (the node keeps whatever values
 /// the old one had written). Needs no setup: missing [`Opacity`], [`UiTransform`], [`Background`]
 /// or [`Border`] components are added with neutral values when a tween writes them.
+///
+/// To change the target of a motion in flight without a jump in speed, use
+/// [`crate::spring_tween::spring_to`] or [`Self::retarget`].
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct UiTween {
     /// What to animate.
@@ -636,7 +689,14 @@ pub struct UiTween {
     pub events: Vec<TweenEvent>,
     /// How many of `events` have fired.
     next_event: usize,
-    bound: bool,
+    /// The plan has its start values.
+    pub(crate) bound: bool,
+    /// Property springs beside the plan ([`Self::springs`]).
+    pub(crate) springs: Vec<SpringTween>,
+    /// A spring waits for its first frame, or [`Self::show_on_start`] was set on a running tween.
+    pub(crate) starting: bool,
+    /// Ran to its end and is about to be removed; a new target clears it.
+    pub(crate) done: bool,
 }
 
 /// A frame event on a tween's timeline (a `.uianim.ron` v2 [`crate::anim_timeline::AnimEvent`]
@@ -663,6 +723,9 @@ impl UiTween {
             events: Vec::new(),
             next_event: 0,
             bound: false,
+            springs: Vec::new(),
+            starting: false,
+            done: false,
         }
     }
 
@@ -747,13 +810,26 @@ impl UiTween {
         tween
     }
 
-    /// Total length in seconds.
+    /// Total length in seconds. With springs, until the last one is at rest as things stand now (a new
+    /// target moves it); a spring counts from its first frame.
     pub fn duration(&self) -> f32 {
-        self.plan.duration()
+        let plan = self.plan.duration();
+        if self.springs.is_empty() {
+            return plan;
+        }
+        let remaining = self
+            .springs
+            .iter()
+            .map(SpringTween::remaining)
+            .fold(0.0, f32::max);
+        plan.max(self.elapsed + remaining)
     }
 
-    /// Progress `0..=1` (`1` for a zero-length plan).
+    /// Progress `0..=1` (`1` for a zero-length plan, `0` for springs before their first frame).
     pub fn progress(&self) -> f32 {
+        if !self.bound && !self.springs.is_empty() {
+            return 0.0;
+        }
         let total = self.duration();
         if total <= 0.0 {
             1.0
@@ -948,15 +1024,6 @@ impl Affine {
             self.a * r[3],
         ]
     }
-
-    /// Like [`Affine::rect`] but leaves the "no clip" sentinel (huge) alone.
-    fn clip(&self, r: [f32; 4]) -> [f32; 4] {
-        if self.is_identity() || r[2] >= f32::MAX / 2.0 {
-            r
-        } else {
-            self.rect(r)
-        }
-    }
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -1008,7 +1075,10 @@ pub fn apply_ui_transforms(
     };
 
     let mut visited: HashSet<Entity> = HashSet::new();
-    let mut stack: Vec<(Entity, Affine, [f32; 4])> = Vec::new();
+    // The parent's clip twice: as layout wrote it, and as it applies on screen. A node that sets no
+    // clip of its own takes the parent's, whatever its transform: the clip belongs to an ancestor
+    // the transform does not move.
+    let mut stack: Vec<(Entity, Affine, [[f32; 4]; 2])> = Vec::new();
     for (entity, _) in &transforms {
         if has_transform_ancestor(entity) {
             continue;
@@ -1018,14 +1088,15 @@ pub fn apply_ui_transforms(
             .ok()
             .and_then(|p| nodes.get(p.parent()).ok())
             .map_or(NO_CLIP, |c| c.clip_rect);
-        stack.push((entity, Affine::IDENTITY, parent_clip));
+        stack.push((entity, Affine::IDENTITY, [parent_clip; 2]));
     }
 
-    while let Some((entity, ancestors, parent_clip)) = stack.pop() {
+    while let Some((entity, ancestors, parent_clips)) = stack.pop() {
+        let [parent_base, parent_applied] = parent_clips;
         visited.insert(entity);
         let own = transforms.get(entity).ok().map(|(_, t)| *t);
         let mut chain = ancestors;
-        let mut child_parent_clip = parent_clip;
+        let mut clips = parent_clips;
         if let Ok(mut computed) = nodes.get_mut(entity) {
             let existing = boxes.get(entity).ok().map(|(_, b)| *b);
             // Layout rewrote the rect (or never did) unless it still holds what we wrote.
@@ -1038,10 +1109,10 @@ pub fn apply_ui_transforms(
                 None => ancestors,
             };
             let rect = total.rect(base.rect);
-            let clip = if base.clip_rect == parent_clip {
-                ancestors.clip(parent_clip)
+            let clip = if base.clip_rect == parent_base {
+                parent_applied
             } else {
-                intersect(ancestors.clip(parent_clip), rect)
+                intersect(parent_applied, rect)
             };
             if total.is_identity() {
                 if *computed != base {
@@ -1069,11 +1140,11 @@ pub fn apply_ui_transforms(
                 }
             }
             chain = total;
-            child_parent_clip = base.clip_rect;
+            clips = [base.clip_rect, clip];
         }
         if let Ok(kids) = children.get(entity) {
             for kid in kids.iter() {
-                stack.push((kid, chain, child_parent_clip));
+                stack.push((kid, chain, clips));
             }
         }
     }
@@ -1141,7 +1212,7 @@ pub fn advance_tweens(
         layout_box,
     ) in &mut tweens
     {
-        if !tween.bound {
+        if !tween.bound || tween.starting {
             if tween.show_on_start
                 && let Some(style) = style.as_mut()
                 && style.0.display == Display::None
@@ -1192,17 +1263,33 @@ pub fn advance_tweens(
                     TweenProperty::Scale => number(transform.as_ref().map_or(1.0, |t| t.scale)),
                 }
             };
-            tween.plan.bind(&current);
-            tween.bound = true;
+            if tween.starting {
+                tween.start_springs(&current);
+                tween.starting = false;
+            }
+            if !tween.bound {
+                tween.plan.bind(&current);
+                tween.bound = true;
+            }
         }
 
-        let total = tween.plan.duration();
+        if reduced {
+            // Before the length is taken: a spring has no reduced form, so it never plays on.
+            for s in &mut tween.springs {
+                s.advance(0.0, true);
+            }
+        }
+        let total = tween.duration();
         tween.elapsed = if reduced && !tween.follows_reduced_motion {
             total
         } else {
             (tween.elapsed + dt).min(total)
         };
-        let done = tween.elapsed >= total;
+        for s in &mut tween.springs {
+            s.advance(dt, reduced);
+        }
+        let done = tween.elapsed >= total && tween.springs.iter().all(SpringTween::at_rest);
+        tween.done = done;
         if !tween.events.is_empty() {
             let elapsed = tween.elapsed;
             for i in tween.take_crossed_events(elapsed, done) {
@@ -1218,6 +1305,10 @@ pub fn advance_tweens(
 
         samples.clear();
         tween.plan.sample(tween.elapsed, &mut samples);
+        if !tween.springs.is_empty() {
+            samples.retain(|(p, _)| tween.springs.iter().all(|s| s.property() != *p));
+            samples.extend(tween.springs.iter().map(|s| (s.property(), s.output())));
+        }
 
         let mut new_transform: Option<UiTransform> = None;
         for &(property, value) in samples.iter() {
@@ -1343,13 +1434,12 @@ pub fn advance_tweens(
             {
                 style.0.display = Display::None;
             }
-            if let Some(color) = tween.plan.tweens().iter().rev().find_map(|t| {
-                (t.property == TweenProperty::TextColor)
-                    .then_some(t.to)
-                    .and_then(|v| match v {
-                        TweenValue::Color(c) => Some(c),
-                        TweenValue::Number(_) => None,
-                    })
+            let sprung = tween.springs.iter().map(|s| (s.property(), s.target()));
+            let planned = tween.plan.tweens();
+            let planned = planned.iter().rev().map(|t| (t.property, t.to));
+            if let Some(color) = sprung.chain(planned).find_map(|end| match end {
+                (TweenProperty::TextColor, TweenValue::Color(c)) => Some(c),
+                _ => None,
             }) && let Some(text) = text.as_mut()
                 && text.spans.iter().any(|s| s.style.color != color)
             {
@@ -1358,7 +1448,13 @@ pub fn advance_tweens(
                 }
             }
             finished.write(UiTweenFinished { entity });
-            commands.entity(entity).remove::<UiTween>();
+            // Not a plain remove: a tween inserted, or a target given, by a command that applies before
+            // this one must stay. On a node despawned meanwhile there is nothing to remove.
+            commands.entity(entity).queue_silenced(|mut e: EntityWorldMut| {
+                if e.get::<UiTween>().is_some_and(|t| t.done) {
+                    e.remove::<UiTween>();
+                }
+            });
         }
     }
 }
@@ -1699,12 +1795,16 @@ mod tests {
 
     #[test]
     fn clip_sentinel_survives_a_scale() {
-        let a = Affine {
-            a: 2.0,
-            b: [5.0, 5.0],
+        let twice = UiTransform {
+            scale: 2.0,
+            ..UiTransform::default()
         };
-        assert_eq!(a.clip(NO_CLIP), NO_CLIP);
-        assert_eq!(a.clip([1.0, 1.0, 2.0, 2.0]), [7.0, 7.0, 4.0, 4.0]);
+        let out = transformed(&[
+            (clipped([1.0, 1.0, 2.0, 2.0], NO_CLIP), Some(twice)),
+            (clipped([1.0, 1.0, 1.0, 1.0], NO_CLIP), None),
+        ]);
+        assert_eq!(out[0], [[0.0, 0.0, 4.0, 4.0], NO_CLIP]);
+        assert_eq!(out[1], [[0.0, 0.0, 2.0, 2.0], NO_CLIP]);
     }
 
     #[test]
@@ -1720,5 +1820,73 @@ mod tests {
         b.hit_layout = true;
         assert_eq!(hit_rects(&applied, Some(&b)).0, layout.rect);
         assert_eq!(hit_rects(&applied, None).0, applied.rect);
+    }
+
+    /// Runs [`apply_ui_transforms`] over a chain of nodes, the first the parent of the next, and
+    /// returns their rects and clips.
+    fn transformed(chain: &[(ComputedNode, Option<UiTransform>)]) -> Vec<[[f32; 4]; 2]> {
+        let mut world = World::new();
+        let mut nodes: Vec<Entity> = Vec::new();
+        for (computed, transform) in chain {
+            let node = world.spawn(*computed).id();
+            if let Some(transform) = transform {
+                world.entity_mut(node).insert(*transform);
+            }
+            if let Some(parent) = nodes.last() {
+                world.entity_mut(*parent).add_child(node);
+            }
+            nodes.push(node);
+        }
+        let mut schedule = Schedule::default();
+        schedule.add_systems(apply_ui_transforms);
+        schedule.run(&mut world);
+        nodes
+            .iter()
+            .filter_map(|e| world.get::<ComputedNode>(*e))
+            .map(|c| [c.rect, c.clip_rect])
+            .collect()
+    }
+
+    fn clipped(rect: [f32; 4], clip_rect: [f32; 4]) -> ComputedNode {
+        ComputedNode {
+            clip_rect,
+            ..base(rect, 1.0)
+        }
+    }
+
+    /// A moved panel in a scroll view: the view stays where it is, so what it cuts off does too.
+    #[test]
+    fn a_transform_does_not_move_the_clip_of_an_outer_node() {
+        let view = [0.0, 0.0, 100.0, 100.0];
+        let moved = UiTransform {
+            translate: [50.0, 0.0],
+            ..UiTransform::default()
+        };
+        let out = transformed(&[
+            (clipped(view, view), None),
+            (clipped([0.0, 0.0, 100.0, 50.0], view), Some(moved)),
+            (clipped([10.0, 0.0, 80.0, 20.0], view), None),
+        ]);
+        assert_eq!(out[1], [[50.0, 0.0, 100.0, 50.0], view]);
+        assert_eq!(out[2], [[60.0, 0.0, 80.0, 20.0], view], "the label in the panel");
+    }
+
+    /// A panel that clips its own children keeps doing so where it is drawn.
+    #[test]
+    fn a_transformed_node_moves_the_clip_it_sets_itself() {
+        let moved = UiTransform {
+            translate: [50.0, 0.0],
+            ..UiTransform::default()
+        };
+        let view = [0.0, 0.0, 100.0, 100.0];
+        let panel = [0.0, 0.0, 60.0, 50.0];
+        let out = transformed(&[
+            (clipped(view, view), None),
+            (clipped(panel, panel), Some(moved)),
+            (clipped([0.0, 0.0, 200.0, 20.0], panel), None),
+        ]);
+        let cut = [50.0, 0.0, 50.0, 50.0];
+        assert_eq!(out[1], [[50.0, 0.0, 60.0, 50.0], cut]);
+        assert_eq!(out[2], [[50.0, 0.0, 200.0, 20.0], cut]);
     }
 }

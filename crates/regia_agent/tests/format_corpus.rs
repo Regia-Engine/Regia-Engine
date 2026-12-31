@@ -282,6 +282,7 @@ fn bless_missing_current_fixtures() {
             continue;
         };
         let ext = match t.input {
+            FuzzInput::Bytes { .. } if format == "webvg-pack" => "vgpack",
             FuzzInput::Bytes { .. } => "bin",
             FuzzInput::Text { .. } if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() => "json",
             FuzzInput::Text { .. } => "ron",

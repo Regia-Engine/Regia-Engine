@@ -79,3 +79,7 @@ The default build differs between x86_64 and aarch64 (glam's SIMD paths, ADR-517
 all four agree, pinned by `plant_scenario_digest_is_pinned_across_architectures` (compiled only with the
 feature). A first run that built the inputs with `f32::sin`/`cos` and `Quat::from_rotation_y` differed between
 Linux and Windows on x86_64: the platform math libraries moved the inputs, not the planter.
+
+The table is the planter before ADR-8721 and ADR-8801, which change its output on purpose. After them Linux x86_64
+gives `8e9738ba5b740bb9` (default build) and `14300095780e1046` (scalar path, the pinned value); the other three
+hosts are not measured again yet.

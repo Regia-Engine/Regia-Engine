@@ -45,6 +45,9 @@ The tab's own controls are focusable (Tab, then Space or Enter). Play and Stop k
 
 ## Known limits
 
+- **Conditions** adds delay and loss only in an editor built from source in the default `dev` profile. The
+  downloaded editor is a release build without the conditioner: the choice is stored, but the clients join
+  over a clean link.
 - In-memory clients share one process and open no socket. They exercise handshake, join, streams and the conditioner. They are not a match between two machines.
 - Separate processes use loopback addresses chosen at start. They are not a proof of a relay, a lobby, or a two-account online session.
 - At most 16 clients. A failed client world unloads the client worlds already built; the play world stays as the game made it.

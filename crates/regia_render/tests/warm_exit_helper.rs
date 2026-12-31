@@ -9,7 +9,7 @@
 //! writes the name of the thread that drops it to a marker file: the exit helper's
 //! `regia-warm-exit`.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
 
 use std::path::PathBuf;
 use std::process::Command;

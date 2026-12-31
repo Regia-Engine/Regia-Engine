@@ -737,7 +737,7 @@ mod tests {
         assert_eq!(last[Subsystem::Terrain as usize], (Subsystem::Terrain, 400));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android", windows))]
     #[test]
     fn rss_is_readable() {
         assert!(process_rss_bytes().is_some_and(|b| b > 0));

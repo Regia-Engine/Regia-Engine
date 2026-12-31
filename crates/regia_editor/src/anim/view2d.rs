@@ -65,7 +65,7 @@ impl StepIterator {
             index: (start / step).floor() as i64,
             end: ((end / step).ceil() as i64)
                 .saturating_add(1)
-                .min((start / step).floor() as i64 + 4096),
+                .min(((start / step).floor() as i64).saturating_add(4096)),
         }
     }
 }
@@ -268,5 +268,13 @@ mod tests {
         assert!(xs.len() >= 2);
         let gap = view.to_screen(egui::vec2(xs[1], 0.0)).x - view.to_screen(egui::vec2(xs[0], 0.0)).x;
         assert!(gap >= STANDARD_GRID_SIZE - 1e-3, "{gap}");
+    }
+
+    #[test]
+    fn steps_of_a_huge_range_end_without_overflow() {
+        for start in [1e25, f32::MAX, f32::INFINITY, -1e25, f32::NAN] {
+            let steps = StepIterator::new(1.0, start, start).count();
+            assert!(steps <= 4096, "{start}: {steps}");
+        }
     }
 }

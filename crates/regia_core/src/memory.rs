@@ -19,7 +19,15 @@
 //!
 //! Without the allocator installed nothing is counted: [`tracking_installed`] is `false` and every
 //! total is 0, and [`enter`] costs one thread-local store. With it, each allocation costs a
-//! 16-byte (or alignment-sized) header and a handful of relaxed atomic adds.
+//! 16-byte (or alignment-sized) header and a handful of relaxed loads and stores to the running
+//! thread's own block of the ledger.
+//!
+//! The ledger is kept per thread (ADR-16269): each thread counts into a block no other thread
+//! writes, and [`snapshot`] sums the blocks, so live bytes and allocation counts are exact. Peaks
+//! are approximate: a block adds its bytes to the shared high-water mark only once it holds
+//! [`PEAK_PUBLISH_THRESHOLD`] unpublished bytes, so a reported peak may be up to
+//! [`peak_slack_bytes`] below the true one. [`exact_peaks`] makes them exact while its guard
+//! lives.
 //!
 //! Counting has a switch (ADR-14509): [`TaggingAllocator::counting_off`] installs the allocator
 //! with counting off, [`enable_counting`] and [`disable_counting`] turn it on and off at run time,
@@ -31,7 +39,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod alloc_failure;
 mod owners;
@@ -154,30 +162,368 @@ impl std::fmt::Display for Subsystem {
     }
 }
 
-/// One subsystem's counters.
-struct Slot {
+/// Unpublished bytes a ledger row of one thread block may hold before it adds them to the row's
+/// published live bytes and raises the published peak (ADR-16269).
+///
+/// Allocations and frees count into the running thread's own block; only a change that takes the
+/// block's unpublished bytes to this amount or more writes a cache line other threads write. Small
+/// blocks allocated and freed in turn (a frame's scratch vectors, strings, boxed messages) stay
+/// under it and never touch a shared line; a single block of this size or larger publishes at once,
+/// so the large buffers that make up most peaks are in the published peak the moment they exist.
+/// The cost is the peak's slack: see [`peak_slack_bytes`].
+pub const PEAK_PUBLISH_THRESHOLD: u64 = 64 * 1024;
+
+/// Thread blocks one thread each owns (written with plain loads and stores, no read-modify-write).
+const OWNED_BLOCKS: usize = 128;
+/// Blocks shared by the threads past [`OWNED_BLOCKS`] and by a thread whose thread-locals are gone
+/// (written with atomic read-modify-writes).
+const SHARED_BLOCKS: usize = 8;
+const BLOCKS: usize = OWNED_BLOCKS + SHARED_BLOCKS;
+const _: () = assert!(BLOCKS < UNCLAIMED as usize && SHARED_BLOCKS <= 8);
+
+/// Ledger rows: one per subsystem, then one per owner id ([`owners::owner_row`]).
+const ROWS: usize = Subsystem::COUNT + MAX_OWNERS;
+
+/// One ledger row's counters in one thread block. Bytes and counts are wrapping signed deltas: a
+/// block freed on another thread than the one that made it subtracts from the freeing thread's
+/// block, so one block's counter may wrap below zero; the sum over all blocks does not.
+struct Row {
     live_bytes: AtomicU64,
-    peak_bytes: AtomicU64,
     live_allocations: AtomicU64,
     total_allocations: AtomicU64,
     total_bytes: AtomicU64,
+    /// Bytes counted into `live_bytes` here and not yet added to the row's [`Published`] live
+    /// bytes. Never below zero: a loss larger than it is published at once.
+    pending: AtomicU64,
 }
 
-impl Slot {
+impl Row {
     const fn new() -> Self {
         Self {
             live_bytes: AtomicU64::new(0),
-            peak_bytes: AtomicU64::new(0),
             live_allocations: AtomicU64::new(0),
             total_allocations: AtomicU64::new(0),
             total_bytes: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
         }
     }
 }
 
-static LEDGER: [Slot; Subsystem::COUNT] = [const { Slot::new() }; Subsystem::COUNT];
-static LIVE_TOTAL: AtomicU64 = AtomicU64::new(0);
-static PEAK_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// One thread's share of the ledger: every row, and the process total's unpublished bytes. 128-byte
+/// aligned so two threads' blocks never share a cache line (adjacent-line prefetch pulls lines in
+/// pairs on x86_64).
+#[repr(align(128))]
+struct Block {
+    rows: [Row; ROWS],
+    total_pending: AtomicU64,
+}
+
+impl Block {
+    const fn new() -> Self {
+        Self {
+            rows: [const { Row::new() }; ROWS],
+            total_pending: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A row's (or the process total's) published live bytes and peak, on cache lines of their own.
+/// `live` is the true live bytes less every block's unpublished bytes, so it never exceeds the true
+/// value; `peak` is the highest `live` reached.
+#[repr(align(128))]
+struct Published {
+    live: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl Published {
+    const fn new() -> Self {
+        Self {
+            live: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+        }
+    }
+
+    /// Adds `bytes` to the published live bytes and raises the peak to the result.
+    fn publish(&self, bytes: u64) {
+        let live = self.live.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
+        // Other blocks' unpublished bytes can hold the published value below zero for a while.
+        if (live as i64) > 0 {
+            raise_peak(&self.peak, live);
+        }
+    }
+
+    /// Takes `bytes` off the published live bytes.
+    fn unpublish(&self, bytes: u64) {
+        self.live.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Raises `peak` to `live` when `live` is higher. A plain load first: once the peak is set, most
+/// publishes only read its cache line instead of writing it.
+fn raise_peak(peak: &AtomicU64, live: u64) {
+    if live > peak.load(Ordering::Relaxed) {
+        peak.fetch_max(live, Ordering::Relaxed);
+    }
+}
+
+/// How one ledger update writes the running thread's block.
+#[derive(Clone, Copy)]
+struct Writer {
+    /// The block is the running thread's own: plain loads and stores, since no other thread writes
+    /// it (readers only load). Otherwise it is a shared block and every write is a read-modify-write.
+    owned: bool,
+    /// Publish every change at once ([`exact_peaks`]).
+    exact: bool,
+}
+
+impl Writer {
+    fn add(self, counter: &AtomicU64, amount: u64) {
+        if self.owned {
+            counter.store(
+                counter.load(Ordering::Relaxed).wrapping_add(amount),
+                Ordering::Relaxed,
+            );
+        } else {
+            counter.fetch_add(amount, Ordering::Relaxed);
+        }
+    }
+
+    fn sub(self, counter: &AtomicU64, amount: u64) {
+        if self.owned {
+            counter.store(
+                counter.load(Ordering::Relaxed).wrapping_sub(amount),
+                Ordering::Relaxed,
+            );
+        } else {
+            counter.fetch_sub(amount, Ordering::Relaxed);
+        }
+    }
+
+    /// Empties `pending`, returning what it held.
+    fn take(self, pending: &AtomicU64) -> u64 {
+        if self.owned {
+            let held = pending.load(Ordering::Relaxed);
+            pending.store(0, Ordering::Relaxed);
+            held
+        } else {
+            pending.swap(0, Ordering::Relaxed)
+        }
+    }
+
+    /// Counts `bytes` gained: they wait in `pending` until it reaches [`PEAK_PUBLISH_THRESHOLD`].
+    fn gain(self, pending: &AtomicU64, published: &Published, bytes: u64) {
+        let held = if self.owned {
+            let held = pending.load(Ordering::Relaxed).wrapping_add(bytes);
+            pending.store(held, Ordering::Relaxed);
+            held
+        } else {
+            pending.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes)
+        };
+        if self.exact || held >= PEAK_PUBLISH_THRESHOLD {
+            let held = self.take(pending);
+            if held != 0 {
+                published.publish(held);
+            }
+        }
+    }
+
+    /// Counts `bytes` lost: from `pending` while it holds them, the rest straight off the
+    /// published bytes, so the published value never exceeds the true one.
+    fn lose(self, pending: &AtomicU64, published: &Published, bytes: u64) {
+        let held = if self.exact {
+            self.take(pending)
+        } else if self.owned {
+            let held = pending.load(Ordering::Relaxed);
+            pending.store(held.saturating_sub(bytes), Ordering::Relaxed);
+            held
+        } else {
+            pending
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                    Some(held.saturating_sub(bytes))
+                })
+                .unwrap_or_else(|held| held)
+        };
+        if self.exact && held > bytes {
+            published.publish(held - bytes);
+        } else if held < bytes {
+            published.unpublish(bytes - held);
+        }
+    }
+
+    /// Counts a new block of `bytes` in `row`.
+    fn add_block(self, row: &Row, published: &Published, bytes: u64) {
+        self.add(&row.live_bytes, bytes);
+        self.add(&row.live_allocations, 1);
+        self.add(&row.total_allocations, 1);
+        self.add(&row.total_bytes, bytes);
+        self.gain(&row.pending, published, bytes);
+    }
+
+    /// Counts the free of a block of `bytes` in `row`.
+    fn remove_block(self, row: &Row, published: &Published, bytes: u64) {
+        self.sub(&row.live_bytes, bytes);
+        self.sub(&row.live_allocations, 1);
+        self.lose(&row.pending, published, bytes);
+    }
+
+    /// Counts a live block of `row` grown by `grown` bytes.
+    fn grow(self, row: &Row, published: &Published, grown: u64) {
+        self.add(&row.live_bytes, grown);
+        self.add(&row.total_bytes, grown);
+        self.gain(&row.pending, published, grown);
+    }
+
+    /// Counts a live block of `row` shrunk by `shrunk` bytes.
+    fn shrink(self, row: &Row, published: &Published, shrunk: u64) {
+        self.sub(&row.live_bytes, shrunk);
+        self.lose(&row.pending, published, shrunk);
+    }
+}
+
+/// A wrapping signed sum read as a count: below zero (a block freed on one thread and not yet made
+/// on another, as seen by a reader between two loads) reads as zero, in the spirit of the
+/// snapshot's self-consistency rules (ADR-2396).
+fn non_negative(sum: u64) -> u64 {
+    if sum > i64::MAX as u64 { 0 } else { sum }
+}
+
+/// Row `row`'s counters, summed over every block in use, with its peak.
+fn read_row(row: usize) -> SubsystemMemory {
+    let (mut live_bytes, mut live_allocations, mut total_allocations, mut total_bytes) =
+        (0u64, 0u64, 0u64, 0u64);
+    for_each_block(|block| {
+        let r = &block.rows[row];
+        live_bytes = live_bytes.wrapping_add(r.live_bytes.load(Ordering::Relaxed));
+        live_allocations = live_allocations.wrapping_add(r.live_allocations.load(Ordering::Relaxed));
+        total_allocations = total_allocations.wrapping_add(r.total_allocations.load(Ordering::Relaxed));
+        total_bytes = total_bytes.wrapping_add(r.total_bytes.load(Ordering::Relaxed));
+    });
+    let live_bytes = non_negative(live_bytes);
+    SubsystemMemory {
+        live_bytes,
+        peak_bytes: PUBLISHED[row].peak.load(Ordering::Relaxed).max(live_bytes),
+        live_allocations: non_negative(live_allocations),
+        total_allocations,
+        total_bytes,
+    }
+}
+
+/// Row `row`'s live bytes, summed over every block in use.
+fn row_live_bytes(row: usize) -> u64 {
+    let mut live = 0u64;
+    for_each_block(|block| live = live.wrapping_add(block.rows[row].live_bytes.load(Ordering::Relaxed)));
+    non_negative(live)
+}
+
+/// Runs `f` on every block a thread has written: the owned blocks handed out so far and the
+/// shared blocks marked in use.
+fn for_each_block(mut f: impl FnMut(&Block)) {
+    let owned = NEXT_BLOCK.load(Ordering::Relaxed).min(OWNED_BLOCKS);
+    THREAD_BLOCKS[..owned].iter().for_each(&mut f);
+    let shared = SHARED_IN_USE.load(Ordering::Relaxed);
+    for (i, block) in THREAD_BLOCKS[OWNED_BLOCKS..].iter().enumerate() {
+        if shared & (1 << i) != 0 {
+            f(block);
+        }
+    }
+}
+
+/// Thread blocks in use: the owned blocks handed out and the shared blocks written.
+fn blocks_in_use() -> u64 {
+    let owned = NEXT_BLOCK.load(Ordering::Relaxed).min(OWNED_BLOCKS) as u64;
+    owned + u64::from(SHARED_IN_USE.load(Ordering::Relaxed).count_ones())
+}
+
+/// How far below the true peak a reported peak can be, now: [`PEAK_PUBLISH_THRESHOLD`] times the
+/// thread blocks in use (ADR-16269).
+///
+/// Every [`SubsystemMemory::peak_bytes`], [`MemorySnapshot::peak_bytes`] and owner peak
+/// ([`owner_snapshot`]) is the published high-water mark or the live bytes at the read, whichever
+/// is higher. The published value leaves out the bytes each thread block holds unpublished, less
+/// than [`PEAK_PUBLISH_THRESHOLD`] per block, so a reported peak `p` of a true peak `t` satisfies
+/// `p >= t - peak_slack_bytes()`; with no allocation in flight on another thread during the read,
+/// also `p <= t`. A block is a thread's own from its first counted allocation
+/// (up to 128 threads; later threads share 8 blocks) and stays in use after the thread ends, since
+/// its blocks may still be live. Live bytes and allocation counts are exact.
+///
+/// Inside [`exact_peaks`] every change publishes at once and the slack is the bytes that were
+/// unpublished when it began, none in a row no thread had touched.
+#[must_use]
+pub fn peak_slack_bytes() -> u64 {
+    PEAK_PUBLISH_THRESHOLD.saturating_mul(blocks_in_use())
+}
+
+/// The next owned block a new thread takes; past [`OWNED_BLOCKS`] threads share.
+static NEXT_BLOCK: AtomicUsize = AtomicUsize::new(0);
+/// Bit `i`: shared block `i` has been written.
+static SHARED_IN_USE: AtomicU8 = AtomicU8::new(0);
+
+/// Block `shard` (a [`ThreadState::shard`]) and whether its thread owns it; an unclaimed shard
+/// claims the running thread's block first.
+#[inline]
+fn block_at(shard: u8) -> (&'static Block, bool) {
+    let index = if shard == UNCLAIMED {
+        claim_thread_block()
+    } else {
+        shard
+    };
+    let index = usize::from(index).min(BLOCKS - 1);
+    (&THREAD_BLOCKS[index], index < OWNED_BLOCKS)
+}
+
+/// The running thread's first counted change: marks the ledger installed and claims the thread's
+/// block. Out of line, so the per-allocation path only compares the shard it already read.
+#[cold]
+#[inline(never)]
+fn claim_thread_block() -> u8 {
+    if !INSTALLED.load(Ordering::Relaxed) {
+        INSTALLED.store(true, Ordering::Relaxed);
+    }
+    STATE
+        .try_with(|state| {
+            let mut st = state.get();
+            if st.shard == UNCLAIMED {
+                st.shard = claim_block();
+                state.set(st);
+            }
+            st.shard
+        })
+        .unwrap_or_else(|_| {
+            // A thread whose thread-locals are already gone writes the first shared block.
+            mark_shared(0);
+            OWNED_BLOCKS as u8
+        })
+}
+
+/// Hands the running thread an owned block, or a shared one once every owned block is taken.
+fn claim_block() -> u8 {
+    let n = NEXT_BLOCK.fetch_add(1, Ordering::Relaxed);
+    if n < OWNED_BLOCKS {
+        return n as u8;
+    }
+    let shared = (n - OWNED_BLOCKS) % SHARED_BLOCKS;
+    mark_shared(shared);
+    (OWNED_BLOCKS + shared) as u8
+}
+
+fn mark_shared(shared: usize) {
+    let bit = 1u8 << shared;
+    if SHARED_IN_USE.load(Ordering::Relaxed) & bit == 0 {
+        SHARED_IN_USE.fetch_or(bit, Ordering::Relaxed);
+    }
+}
+
+/// `ThreadState::shard` before the thread's first counted allocation.
+const UNCLAIMED: u8 = u8::MAX;
+
+static THREAD_BLOCKS: [Block; BLOCKS] = [const { Block::new() }; BLOCKS];
+/// Every row's published live bytes and peak.
+static PUBLISHED: [Published; ROWS] = [const { Published::new() }; ROWS];
+/// The process total's published live bytes and peak.
+static TOTALS: Published = Published::new();
+/// Open [`exact_peaks`] guards.
+static EXACT_PEAKS: AtomicU32 = AtomicU32::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Whether any [`TaggingAllocator`] has made an allocation, counted or not.
 static PRESENT: AtomicBool = AtomicBool::new(false);
@@ -192,9 +538,20 @@ const COUNT_ON: u8 = 1;
 /// No allocator counts ([`disable_counting`]).
 const COUNT_OFF: u8 = 2;
 
+/// The running thread's allocator state in one thread-local (ADR-16309): the subsystem tag and
+/// owner row the allocator writes into each header, and the ledger-block index it counts into.
+/// Packed into a single cell so the allocator reads all three with one thread-local access where
+/// the header path needs them together, instead of three separate accesses.
+#[derive(Clone, Copy)]
+struct ThreadState {
+    tag: u8,
+    owner: u8,
+    shard: u8,
+}
+
 thread_local! {
-    /// The running thread's subsystem, as its `u8` tag. Const-initialized with no destructor,
-    /// so the allocator may read it at any time (including during thread teardown).
+    /// The running thread's [`ThreadState`]. Const-initialized with no destructor, so the
+    /// allocator may read it at any time (including during thread teardown).
     #[cfg_attr(
         target_os = "android",
         expect(
@@ -202,23 +559,26 @@ thread_local! {
             reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
         )
     )]
-    static CURRENT: Cell<u8> = const { Cell::new(0) };
-    /// The running thread's [`MemoryOwner`] row (0: none), set with [`enter_owner`]. Same rules as
-    /// `CURRENT`.
-    #[cfg_attr(
-        target_os = "android",
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
-        )
-    )]
-    static CURRENT_OWNER: Cell<u8> = const { Cell::new(0) };
+    static STATE: Cell<ThreadState> = const {
+        Cell::new(ThreadState {
+            tag: 0,
+            owner: 0,
+            shard: UNCLAIMED,
+        })
+    };
 }
 
 #[cfg(test)]
 thread_local! {
     /// Ledger updates (`record_alloc`, `record_free`, `record_resize`) made on this thread: the
     /// unit tests' witness that an uncounted allocation touches no shared counter.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static LEDGER_UPDATES: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -251,84 +611,180 @@ fn counting_now(count_by_default: bool) -> bool {
     }
 }
 
-fn slot(tag: u8) -> &'static Slot {
-    LEDGER.get(usize::from(tag)).unwrap_or(&LEDGER[0])
+/// The ledger row of subsystem tag `tag`; an unknown tag is [`Subsystem::Unscoped`]'s.
+fn subsystem_row(tag: u8) -> usize {
+    let row = usize::from(tag);
+    if row < Subsystem::COUNT { row } else { 0 }
+}
+
+/// Block `shard`'s block and how it is written now.
+#[inline]
+fn writer_at(shard: u8) -> (&'static Block, Writer) {
+    let (block, owned) = block_at(shard);
+    let exact = EXACT_PEAKS.load(Ordering::Relaxed) != 0;
+    (block, Writer { owned, exact })
+}
+
+/// The running thread's [`ThreadState`] in one thread-local read; once its thread-locals are gone,
+/// no tags and an unclaimed block.
+#[inline]
+fn current_state() -> ThreadState {
+    STATE.try_with(Cell::get).unwrap_or(ThreadState {
+        tag: 0,
+        owner: 0,
+        shard: UNCLAIMED,
+    })
+}
+
+/// The running thread's block index ([`UNCLAIMED`] before its first counted change).
+#[inline]
+fn current_shard() -> u8 {
+    STATE.try_with(|state| state.get().shard).unwrap_or(UNCLAIMED)
 }
 
 /// The running thread's tag (0 when its thread-local is already gone).
 fn current_tag() -> u8 {
-    CURRENT.try_with(Cell::get).unwrap_or(0)
+    STATE.try_with(|state| state.get().tag).unwrap_or(0)
 }
 
 /// The running thread's owner row (0 when none, or when its thread-local is already gone).
 fn current_owner_tag() -> u8 {
-    CURRENT_OWNER.try_with(Cell::get).unwrap_or(0)
+    STATE.try_with(|state| state.get().owner).unwrap_or(0)
 }
 
-/// Counts a new allocation of `bytes` against `tag` and owner row `owner` (0: none).
+/// Counts a new allocation of `bytes` against `tag` and owner row `owner` (0: none) in the running
+/// thread's block.
+#[cfg(test)]
 fn record_alloc(tag: u8, owner: u8, bytes: usize) {
+    record_alloc_at(
+        ThreadState {
+            tag,
+            owner,
+            shard: current_shard(),
+        },
+        bytes,
+    );
+}
+
+/// Counts a new allocation of `bytes` against `state`'s tag and owner row (0: none), in its block.
+/// Writes that block only, unless the change publishes ([`PEAK_PUBLISH_THRESHOLD`]).
+#[inline]
+fn record_alloc_at(state: ThreadState, bytes: usize) {
     note_ledger_update();
-    if !INSTALLED.load(Ordering::Relaxed) {
-        INSTALLED.store(true, Ordering::Relaxed);
-    }
-    let bytes = bytes as u64;
-    let s = slot(tag);
-    let live = s.live_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    s.peak_bytes.fetch_max(live, Ordering::Relaxed);
-    s.live_allocations.fetch_add(1, Ordering::Relaxed);
-    s.total_allocations.fetch_add(1, Ordering::Relaxed);
-    s.total_bytes.fetch_add(bytes, Ordering::Relaxed);
-    let total = LIVE_TOTAL.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PEAK_TOTAL.fetch_max(total, Ordering::Relaxed);
-    if let Some(o) = owners::owner_slot(owner) {
-        let live = o.live_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        o.peak_bytes.fetch_max(live, Ordering::Relaxed);
-        o.live_allocations.fetch_add(1, Ordering::Relaxed);
-        o.total_allocations.fetch_add(1, Ordering::Relaxed);
-        o.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+    let (block, w) = writer_at(state.shard);
+    if w.owned && !w.exact {
+        // The common case, with the writer's mode known here so every counter update inlines to a
+        // plain load and store.
+        alloc_into(block, OWNED, state.tag, state.owner, bytes as u64);
+    } else {
+        alloc_into_other(block, w, state.tag, state.owner, bytes as u64);
     }
 }
 
-/// Counts the free of an allocation of `bytes` made against `tag` and owner row `owner`.
+/// An owned block outside [`exact_peaks`].
+const OWNED: Writer = Writer {
+    owned: true,
+    exact: false,
+};
+
+#[inline(always)]
+fn alloc_into(block: &Block, w: Writer, tag: u8, owner: u8, bytes: u64) {
+    let row = subsystem_row(tag);
+    w.add_block(&block.rows[row], &PUBLISHED[row], bytes);
+    w.gain(&block.total_pending, &TOTALS, bytes);
+    if let Some(row) = owners::owner_row(owner) {
+        w.add_block(&block.rows[row], &PUBLISHED[row], bytes);
+    }
+}
+
+/// [`alloc_into`] for a shared block or inside [`exact_peaks`].
+#[cold]
+#[inline(never)]
+fn alloc_into_other(block: &Block, w: Writer, tag: u8, owner: u8, bytes: u64) {
+    alloc_into(block, w, tag, owner, bytes);
+}
+
+/// Counts the free of an allocation of `bytes` made against `tag` and owner row `owner`, in the
+/// freeing thread's block.
+#[inline]
 fn record_free(tag: u8, owner: u8, bytes: usize) {
     note_ledger_update();
-    let bytes = bytes as u64;
-    let s = slot(tag);
-    s.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
-    s.live_allocations.fetch_sub(1, Ordering::Relaxed);
-    LIVE_TOTAL.fetch_sub(bytes, Ordering::Relaxed);
-    if let Some(o) = owners::owner_slot(owner) {
-        o.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        o.live_allocations.fetch_sub(1, Ordering::Relaxed);
+    let (block, w) = writer_at(current_shard());
+    if w.owned && !w.exact {
+        free_from(block, OWNED, tag, owner, bytes as u64);
+    } else {
+        free_from_other(block, w, tag, owner, bytes as u64);
     }
+}
+
+#[inline(always)]
+fn free_from(block: &Block, w: Writer, tag: u8, owner: u8, bytes: u64) {
+    let row = subsystem_row(tag);
+    w.remove_block(&block.rows[row], &PUBLISHED[row], bytes);
+    w.lose(&block.total_pending, &TOTALS, bytes);
+    if let Some(row) = owners::owner_row(owner) {
+        w.remove_block(&block.rows[row], &PUBLISHED[row], bytes);
+    }
+}
+
+/// [`free_from`] for a shared block or inside [`exact_peaks`].
+#[cold]
+#[inline(never)]
+fn free_from_other(block: &Block, w: Writer, tag: u8, owner: u8, bytes: u64) {
+    free_from(block, w, tag, owner, bytes);
 }
 
 /// Counts an allocation of `tag` resized in place or moved from `old` to `new` bytes. It stays
 /// with the subsystem that made it.
 fn record_resize(tag: u8, owner: u8, old: usize, new: usize) {
     note_ledger_update();
-    let s = slot(tag);
-    let o = owners::owner_slot(owner);
+    let (block, w) = writer_at(current_shard());
+    let row = subsystem_row(tag);
+    let owner_row = owners::owner_row(owner);
     if new >= old {
         let grown = (new - old) as u64;
-        let live = s.live_bytes.fetch_add(grown, Ordering::Relaxed) + grown;
-        s.peak_bytes.fetch_max(live, Ordering::Relaxed);
-        s.total_bytes.fetch_add(grown, Ordering::Relaxed);
-        let total = LIVE_TOTAL.fetch_add(grown, Ordering::Relaxed) + grown;
-        PEAK_TOTAL.fetch_max(total, Ordering::Relaxed);
-        if let Some(o) = o {
-            let live = o.live_bytes.fetch_add(grown, Ordering::Relaxed) + grown;
-            o.peak_bytes.fetch_max(live, Ordering::Relaxed);
-            o.total_bytes.fetch_add(grown, Ordering::Relaxed);
+        w.grow(&block.rows[row], &PUBLISHED[row], grown);
+        w.gain(&block.total_pending, &TOTALS, grown);
+        if let Some(row) = owner_row {
+            w.grow(&block.rows[row], &PUBLISHED[row], grown);
         }
     } else {
         let shrunk = (old - new) as u64;
-        s.live_bytes.fetch_sub(shrunk, Ordering::Relaxed);
-        LIVE_TOTAL.fetch_sub(shrunk, Ordering::Relaxed);
-        if let Some(o) = o {
-            o.live_bytes.fetch_sub(shrunk, Ordering::Relaxed);
+        w.shrink(&block.rows[row], &PUBLISHED[row], shrunk);
+        w.lose(&block.total_pending, &TOTALS, shrunk);
+        if let Some(row) = owner_row {
+            w.shrink(&block.rows[row], &PUBLISHED[row], shrunk);
         }
     }
+}
+
+/// While alive, every counted change publishes at once ([`exact_peaks`]).
+#[must_use = "exact peaks end when the guard drops"]
+#[derive(Debug)]
+pub struct ExactPeaks(());
+
+impl Drop for ExactPeaks {
+    fn drop(&mut self) {
+        EXACT_PEAKS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Makes every peak exact until the guard drops (ADR-16269), for tests and checks that assert on a
+/// peak to the byte. Guards nest and are process-wide.
+///
+/// While one is open, each counted allocation, resize and free adds its bytes to the published
+/// counters at once (as the ledger did before thread blocks), so the shared cache lines are written
+/// on every change. A thread that held unpublished bytes when the guard opened publishes them with
+/// its next change of that row; until then they are the only slack ([`peak_slack_bytes`]).
+pub fn exact_peaks() -> ExactPeaks {
+    EXACT_PEAKS.fetch_add(1, Ordering::Relaxed);
+    ExactPeaks(())
+}
+
+/// Whether an [`exact_peaks`] guard is open.
+#[must_use]
+pub fn exact_peaks_on() -> bool {
+    EXACT_PEAKS.load(Ordering::Relaxed) != 0
 }
 
 /// While alive, heap allocations on this thread count against one [`Subsystem`] ([`enter`]).
@@ -344,10 +800,13 @@ pub struct MemoryScope {
 
 impl Drop for MemoryScope {
     fn drop(&mut self) {
-        let previous = self.previous;
-        let _ = CURRENT.try_with(|c| c.set(previous));
-        let previous_owner = self.previous_owner;
-        let _ = CURRENT_OWNER.try_with(|c| c.set(previous_owner));
+        let (previous, previous_owner) = (self.previous, self.previous_owner);
+        let _ = STATE.try_with(|state| {
+            let mut st = state.get();
+            st.tag = previous;
+            st.owner = previous_owner;
+            state.set(st);
+        });
         trace::pop_to(self.previous_depth);
     }
 }
@@ -368,8 +827,16 @@ pub fn enter(subsystem: Subsystem) -> MemoryScope {
 /// Sets the thread's subsystem and owner row and pushes the scope onto its call path (the owner
 /// when there is one, else the subsystem); the guard restores all three.
 fn enter_tagged(subsystem: Subsystem, owner: u8) -> MemoryScope {
-    let previous = CURRENT.try_with(|c| c.replace(subsystem as u8)).unwrap_or(0);
-    let previous_owner = CURRENT_OWNER.try_with(|c| c.replace(owner)).unwrap_or(0);
+    let (previous, previous_owner) = STATE
+        .try_with(|state| {
+            let mut st = state.get();
+            let previous = (st.tag, st.owner);
+            st.tag = subsystem as u8;
+            st.owner = owner;
+            state.set(st);
+            previous
+        })
+        .unwrap_or((0, 0));
     let entry = if owner == 0 {
         trace::subsystem_entry(subsystem)
     } else {
@@ -403,10 +870,11 @@ pub fn tracking_installed() -> bool {
 }
 
 /// Live heap bytes across every subsystem, when a [`TaggingAllocator`] is installed and counting
-/// ([`counting_enabled`]).
+/// ([`counting_enabled`]). Exact: the sum of every thread block's live bytes.
 #[must_use]
 pub fn live_heap_bytes() -> Option<u64> {
-    counting_enabled().then(|| LIVE_TOTAL.load(Ordering::Relaxed))
+    counting_enabled()
+        .then(|| (0..Subsystem::COUNT).fold(0u64, |sum, row| sum.saturating_add(row_live_bytes(row))))
 }
 
 /// Whether a [`TaggingAllocator`] is the process's global allocator, counting or not (it has
@@ -444,7 +912,7 @@ pub fn counting_enabled() -> bool {
 pub struct SubsystemMemory {
     /// Bytes allocated and not yet freed.
     pub live_bytes: u64,
-    /// Highest `live_bytes` seen.
+    /// Highest `live_bytes` seen, to within [`peak_slack_bytes`] below it (ADR-16269).
     pub peak_bytes: u64,
     /// Allocations not yet freed.
     pub live_allocations: u64,
@@ -463,7 +931,7 @@ pub struct MemorySnapshot {
     pub tracking: bool,
     /// Live heap bytes, all subsystems.
     pub live_bytes: u64,
-    /// Highest `live_bytes` seen.
+    /// Highest `live_bytes` seen, to within [`peak_slack_bytes`] below it (ADR-16269).
     pub peak_bytes: u64,
     /// Per subsystem, in [`Subsystem::ALL`] order.
     pub subsystems: [(Subsystem, SubsystemMemory); Subsystem::COUNT],
@@ -480,7 +948,8 @@ impl Default for MemorySnapshot {
     }
 }
 
-/// Reads the heap ledger. Allocation-free; a few dozen relaxed atomic loads.
+/// Reads the heap ledger. Allocation-free; relaxed loads of four counters per subsystem in every
+/// thread block in use (the blocks are summed).
 ///
 /// The loads are not one atomic read: an allocation on another thread while they run can be in
 /// some counters and not yet in others. The snapshot is made self-consistent instead: the total
@@ -494,27 +963,15 @@ pub fn snapshot() -> MemorySnapshot {
     if !counting_enabled() {
         return MemorySnapshot::default();
     }
-    let subsystems: [(Subsystem, SubsystemMemory); Subsystem::COUNT] = std::array::from_fn(|i| {
-        let s = &LEDGER[i];
-        let live_bytes = s.live_bytes.load(Ordering::Relaxed);
-        (
-            Subsystem::ALL[i],
-            SubsystemMemory {
-                live_bytes,
-                peak_bytes: s.peak_bytes.load(Ordering::Relaxed).max(live_bytes),
-                live_allocations: s.live_allocations.load(Ordering::Relaxed),
-                total_allocations: s.total_allocations.load(Ordering::Relaxed),
-                total_bytes: s.total_bytes.load(Ordering::Relaxed),
-            },
-        )
-    });
+    let subsystems: [(Subsystem, SubsystemMemory); Subsystem::COUNT] =
+        std::array::from_fn(|i| (Subsystem::ALL[i], read_row(i)));
     let live_bytes = subsystems
         .iter()
         .fold(0u64, |sum, (_, memory)| sum.saturating_add(memory.live_bytes));
     MemorySnapshot {
         tracking: true,
         live_bytes,
-        peak_bytes: PEAK_TOTAL.load(Ordering::Relaxed).max(live_bytes),
+        peak_bytes: TOTALS.peak.load(Ordering::Relaxed).max(live_bytes),
         subsystems,
     }
 }
@@ -761,6 +1218,171 @@ mod tests {
         let growth = mid.growth_since(&after);
         assert_eq!(growth.bytes(Subsystem::Gameplay), 250);
         assert!(mid.table().contains("gameplay"));
+    }
+
+    /// Held by the tests that open [`exact_peaks`] and by those that need it closed: the guard is
+    /// process-wide.
+    static EXACT_MODE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn exact_mode_lock() -> std::sync::MutexGuard<'static, ()> {
+        EXACT_MODE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs `f` on a thread of its own, so it starts with an empty block of the ledger.
+    fn on_fresh_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        match std::thread::spawn(f).join() {
+            Ok(r) => r,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[test]
+    fn small_changes_stay_in_the_thread_block_and_live_bytes_stay_exact() {
+        // Physics: no other test of this crate counts against it.
+        let _no_exact_peaks = exact_mode_lock();
+        let row = Subsystem::Physics as usize;
+        let tag = Subsystem::Physics as u8;
+        let before = snapshot().subsystem(Subsystem::Physics);
+        let published_before = PUBLISHED[row].live.load(Ordering::Relaxed);
+        let mid = on_fresh_thread(move || {
+            for _ in 0..10 {
+                record_alloc(tag, 0, 1000);
+            }
+            record_resize(tag, 0, 1000, 3000);
+            snapshot().subsystem(Subsystem::Physics)
+        });
+        assert_eq!(mid.live_bytes, before.live_bytes + 12_000);
+        assert_eq!(mid.live_allocations, before.live_allocations + 10);
+        assert_eq!(mid.total_allocations, before.total_allocations + 10);
+        assert_eq!(mid.total_bytes, before.total_bytes + 12_000);
+        assert!(mid.peak_bytes >= mid.live_bytes);
+        assert_eq!(
+            PUBLISHED[row].live.load(Ordering::Relaxed),
+            published_before,
+            "12 000 bytes stay under the threshold: the shared counter was not written"
+        );
+        // Freed on another thread than the one that made them: the sum is exact again.
+        on_fresh_thread(move || {
+            record_resize(tag, 0, 3000, 1000);
+            for _ in 0..10 {
+                record_free(tag, 0, 1000);
+            }
+        });
+        let after = snapshot().subsystem(Subsystem::Physics);
+        assert_eq!(after.live_bytes, before.live_bytes);
+        assert_eq!(after.live_allocations, before.live_allocations);
+        // The true peak was at least `before.live_bytes + 12_000`: the reported one is within the slack.
+        assert!(
+            after.peak_bytes + peak_slack_bytes() >= before.live_bytes + 12_000,
+            "peak {} slack {}",
+            after.peak_bytes,
+            peak_slack_bytes()
+        );
+        assert!(
+            peak_slack_bytes() >= 2 * PEAK_PUBLISH_THRESHOLD,
+            "two blocks in use"
+        );
+    }
+
+    #[test]
+    fn a_change_of_the_threshold_publishes_and_sets_the_peak() {
+        // Terrain: no other test of this crate counts against it.
+        let tag = Subsystem::Terrain as u8;
+        let big = PEAK_PUBLISH_THRESHOLD as usize;
+        let before = snapshot().subsystem(Subsystem::Terrain);
+        on_fresh_thread(move || {
+            record_alloc(tag, 0, 100);
+            record_alloc(tag, 0, big);
+            record_free(tag, 0, big);
+            record_free(tag, 0, 100);
+        });
+        let after = snapshot().subsystem(Subsystem::Terrain);
+        assert_eq!(after.live_bytes, before.live_bytes);
+        // The 64 KiB block published at once, with the 100 bytes pending before it. No other
+        // thread holds Terrain bytes unpublished, so the published peak is exact.
+        let published_peak = PUBLISHED[Subsystem::Terrain as usize]
+            .peak
+            .load(Ordering::Relaxed);
+        assert!(
+            published_peak >= before.live_bytes + big as u64 + 100,
+            "published peak {published_peak}"
+        );
+        assert_eq!(after.peak_bytes, published_peak.max(after.live_bytes));
+    }
+
+    #[test]
+    fn exact_peaks_publish_every_change() {
+        // Animation: no other test of this crate counts against it.
+        let _exact_mode = exact_mode_lock();
+        let tag = Subsystem::Animation as u8;
+        let row = Subsystem::Animation as usize;
+        let before = snapshot().subsystem(Subsystem::Animation);
+        let (peak, published_live, exact) = on_fresh_thread(move || {
+            let _exact = exact_peaks();
+            let exact = exact_peaks_on();
+            record_alloc(tag, 0, 40);
+            record_alloc(tag, 0, 60);
+            let published_live = PUBLISHED[row].live.load(Ordering::Relaxed);
+            record_free(tag, 0, 60);
+            record_free(tag, 0, 40);
+            (PUBLISHED[row].peak.load(Ordering::Relaxed), published_live, exact)
+        });
+        assert!(exact);
+        // No other thread touches the row, so its published bytes are the true live bytes.
+        assert_eq!(published_live, before.live_bytes + 100);
+        assert!(peak >= before.live_bytes + 100, "peak {peak}");
+        assert_eq!(
+            snapshot().subsystem(Subsystem::Animation).live_bytes,
+            before.live_bytes
+        );
+    }
+
+    #[test]
+    fn a_loss_past_the_pending_bytes_lowers_the_published_bytes() {
+        // Writers driven directly on a row and published pair of their own.
+        let row = Row::new();
+        let published = Published::new();
+        let shared = Writer {
+            owned: false,
+            exact: false,
+        };
+        shared.add_block(&row, &published, 500);
+        assert_eq!(row.pending.load(Ordering::Relaxed), 500);
+        assert_eq!(published.live.load(Ordering::Relaxed), 0);
+        shared.remove_block(&row, &published, 800);
+        assert_eq!(row.pending.load(Ordering::Relaxed), 0);
+        assert_eq!(published.live.load(Ordering::Relaxed) as i64, -300);
+        shared.grow(&row, &published, PEAK_PUBLISH_THRESHOLD);
+        assert_eq!(
+            published.live.load(Ordering::Relaxed),
+            PEAK_PUBLISH_THRESHOLD - 300
+        );
+        assert_eq!(
+            published.peak.load(Ordering::Relaxed),
+            PEAK_PUBLISH_THRESHOLD - 300
+        );
+        assert_eq!(
+            row.live_bytes.load(Ordering::Relaxed),
+            PEAK_PUBLISH_THRESHOLD - 300
+        );
+        let owned_exact = Writer {
+            owned: true,
+            exact: true,
+        };
+        owned_exact.add_block(&row, &published, 10);
+        assert_eq!(
+            published.peak.load(Ordering::Relaxed),
+            PEAK_PUBLISH_THRESHOLD - 290
+        );
+        owned_exact.shrink(&row, &published, 10);
+        assert_eq!(
+            published.live.load(Ordering::Relaxed),
+            PEAK_PUBLISH_THRESHOLD - 300
+        );
+        // The 10-byte block, shrunk to nothing, is still live.
+        assert_eq!(row.live_allocations.load(Ordering::Relaxed), 1);
     }
 
     #[test]

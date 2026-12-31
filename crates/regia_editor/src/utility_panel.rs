@@ -21,8 +21,9 @@
 //! never run. Anything else refuses the whole command with `utility_panel_method_refused` before
 //! any call runs.
 //!
-//! Agent surface: `editor.utility_panels { op: list | open | input | state }`
-//! (`book/agents/utility-panels.md`).
+//! Agent surface: `editor.utility_panels { op: list | open | input | state | install_starter }`
+//! (`book/agents/utility-panels.md`). `install_starter` copies the compiled sample under
+//! `assets/starter/utility_panels/` and never overwrites a file that is already there.
 
 pub mod driver;
 pub mod format;
@@ -44,7 +45,7 @@ use format::{EDITOR_PANEL_SUFFIX, EditorPanelDef, PanelDriverDef};
 
 /// The id of the starter sample ("Rename selection with prefix").
 pub const STARTER_ID: &str = "starter/rename_with_prefix";
-/// The starter sample's files, as the starter content installs them under
+/// The starter sample's files. [`install_starter_files`] writes them under
 /// `assets/starter/utility_panels/` (`crates/regia_editor/starter/utility_panels/`).
 pub const STARTER_FILES: &[(&str, &str)] = &[
     (
@@ -60,6 +61,56 @@ pub const STARTER_FILES: &[(&str, &str)] = &[
         include_str!("../starter/utility_panels/rename_with_prefix.lua"),
     ),
 ];
+/// What [`install_starter_files`] did. Existing files are never overwritten.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StarterInstall {
+    /// File names created because they were absent.
+    pub written: Vec<String>,
+    /// File names that already matched the compiled starter, byte for byte.
+    pub skipped_same: Vec<String>,
+    /// File names that exist and differ from the compiled starter. Left as they are.
+    pub skipped_modified: Vec<String>,
+    /// `name: reason` for a file that exists but could not be read, or a missing file that could
+    /// not be written. Nothing in this list was overwritten.
+    pub failed: Vec<String>,
+}
+
+/// Installs [`STARTER_FILES`] under `project/assets/starter/utility_panels/`.
+///
+/// A missing file is written atomically. A file that is already there is classified and left as
+/// it is, including a later call after the user has edited it. A second call on an unchanged tree
+/// writes nothing.
+///
+/// # Errors
+///
+/// `project` is not a directory.
+pub fn install_starter_files(project: &Path) -> Result<StarterInstall, String> {
+    if !project.is_dir() {
+        return Err(format!("{} is not a project directory", project.display()));
+    }
+    let mut report = StarterInstall::default();
+    for (name, text) in STARTER_FILES {
+        let path = project.join("assets/starter/utility_panels").join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match crate::atomic_write::write_atomic(&path, text.as_bytes()) {
+                    Ok(()) => report.written.push((*name).to_string()),
+                    Err(err) => report.failed.push(format!("{name}: {err}")),
+                }
+            }
+            Err(err) => report.failed.push(format!("{name}: {err}")),
+            Ok(_) => match std::fs::read(&path) {
+                Ok(bytes) if bytes == text.as_bytes() => {
+                    report.skipped_same.push((*name).to_string());
+                }
+                Ok(_) => report.skipped_modified.push((*name).to_string()),
+                Err(err) => report.failed.push(format!("{name}: {err}")),
+            },
+        }
+    }
+    Ok(report)
+}
+
 /// The audit client of a utility panel's calls.
 pub const UTILITY_PANEL_CLIENT: &str = "editor:utility_panel";
 /// Most sidecars a scan lists.
@@ -396,6 +447,11 @@ pub fn resolve_restored_tabs(
 ) -> Vec<String> {
     let mut removed = Vec::new();
     for id in ids {
+        // The motion-database window is not a panel file. Its tab stays so the shell can open
+        // the window from the layout record.
+        if crate::editor_layout::is_motion_db_tab(id) {
+            continue;
+        }
         let key = intern(id);
         let placeholder = Panel::UtilityPanel(key, key);
         let Some(path) = dock.find_tab(&placeholder) else {
@@ -711,6 +767,10 @@ fn forward_input(ui: &egui::Ui, panel: &mut OpenPanel, response: &egui::Response
 /// Draws the Utility panel tab of panel `id` (Window ▸ Utility Panels).
 pub fn utility_panel_tab(ui: &mut egui::Ui, world: &mut World, id: &str) {
     let _span = tracing::info_span!(target: "regia_editor", "utility_panel_tab", id).entered();
+    if crate::editor_layout::is_motion_db_tab(id) {
+        crate::mm_db_editor::panel::contents(ui, world);
+        return;
+    }
     if world
         .get_non_send::<UtilityPanels>()
         .is_none_or(|p| !p.open.contains_key(id))
@@ -987,9 +1047,20 @@ fn utility_panels(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             let id = id()?;
             with_panel(world, id, |_, panel| state_json(panel)).ok_or_else(|| not_open(id))
         }
+        "install_starter" => {
+            let root = project_root(world)
+                .ok_or_else(|| bad("utility_panel_bad_params", "install_starter needs a project"))?;
+            let report = install_starter_files(&root).map_err(|err| bad("utility_panel_bad_params", err))?;
+            Ok(json!({
+                "written": report.written,
+                "skipped_same": report.skipped_same,
+                "skipped_modified": report.skipped_modified,
+                "failed": report.failed,
+            }))
+        }
         other => Err(bad(
             "utility_panel_bad_params",
-            format!("op {other:?} is not list, open, input or state"),
+            format!("op {other:?} is not list, open, input, state or install_starter"),
         )),
     }
 }
@@ -1000,13 +1071,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.utility_panels",
             tool: "editor_utility_panels",
-            description: "Utility panels (ADR-8189): editor panels built from a UI-designer document and a logic graph or Lua driver, named by `.editorpanel.ron` sidecars under assets/ (plus the starter sample). list them, open one as a dock tab (Window > Utility Panels), drive its document with input (click, focus, type, set_value) and read its state; a command's editor calls run as one undo step and only within the safe subset (read and edit_scene editor.* methods and registered editor actions; anything else is utility_panel_method_refused).",
+            description: "Utility panels (ADR-8189): editor panels built from a UI-designer document and a logic graph or Lua driver, named by `.editorpanel.ron` sidecars under assets/ (plus the starter sample). list them, open one as a dock tab (Window > Utility Panels), drive its document with input (click, focus, type, set_value) and read its state; install_starter writes the compiled sample under assets/starter/utility_panels/ and never overwrites a file that is already there. A command's editor calls run as one undo step and only within the safe subset (read and edit_scene editor.* methods and registered editor actions; anything else is utility_panel_method_refused).",
             params: &[
                 ParamSchema {
                     name: "op",
                     kind: "string",
                     required: false,
-                    description: "list (default), open, input or state.",
+                    description: "list (default), open, input, state or install_starter.",
                 },
                 ParamSchema {
                     name: "id",
@@ -1021,7 +1092,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "op input: { action: click | focus | type | set_value | list | scroll_to, node: \"#name\" or a node path, text?, value?, index? } (the UI designer's interactive input).",
                 },
             ],
-            result: "list: { panels: [{ id, title, source, open, layout?, driver?: { kind, path }, error?: { code, message } }] }; open, state: { id, title, runs, values, status }; input: the same plus ran: [{ command, calls, ok, code, message }]",
+            result: "list: { panels: [{ id, title, source, open, layout?, driver?: { kind, path }, error?: { code, message } }] }; open, state: { id, title, runs, values, status }; input: the same plus ran: [{ command, calls, ok, code, message }]; install_starter: { written, skipped_same, skipped_modified, failed }",
             mutating: true,
             permission: Permission::EditScene,
         },

@@ -64,6 +64,22 @@ fn validate_project_relative(path: &str, field: &str) -> Result<(), String> {
     graph_file_path(None, None, path).map(|_| ())
 }
 
+/// Checks a blend reference: a function name of the graph, or a project-relative path (anything
+/// with a separator or a drive colon).
+fn validate_blend(blend: &str) -> Result<(), String> {
+    if blend.contains(['/', '\\', ':']) {
+        validate_project_relative(blend, "blend")?;
+    }
+    Ok(())
+}
+
+/// Checks every path of a texture override map.
+fn validate_texture_overrides(overrides: &BTreeMap<String, String>) -> Result<(), String> {
+    overrides
+        .values()
+        .try_for_each(|path| validate_project_relative(path, "texture_override"))
+}
+
 /// Derives a unique default slot name from `layer_path` (for example `"moss"` from
 /// `"assets/materials/moss.matlayer.ron"`).
 #[must_use]
@@ -122,12 +138,10 @@ pub fn stack_add(
         ));
     }
     validate_project_relative(&slot.layer, "layer")?;
-    if let Some(ref blend) = slot.blend
-        && !blend.trim().is_empty()
-        && blend.contains('/')
-    {
-        validate_project_relative(blend, "blend")?;
+    if let Some(ref blend) = slot.blend {
+        validate_blend(blend)?;
     }
+    validate_texture_overrides(&slot.texture_overrides)?;
     if !(slot.weight.is_finite() && (0.0..=1.0).contains(&slot.weight)) {
         return Err(format!("weight {} must be finite and in 0..=1", slot.weight));
     }
@@ -259,11 +273,8 @@ pub fn stack_set(doc: &mut MatGraphDoc, index: usize, patch: LayerSlotPatch) -> 
         updated.layer = layer;
     }
     if let Some(blend) = patch.blend {
-        if let Some(ref b) = blend
-            && !b.trim().is_empty()
-            && b.contains('/')
-        {
-            validate_project_relative(b, "blend")?;
+        if let Some(ref b) = blend {
+            validate_blend(b)?;
         }
         updated.blend = blend.filter(|s| !s.trim().is_empty());
     }
@@ -300,6 +311,7 @@ pub fn stack_set(doc: &mut MatGraphDoc, index: usize, patch: LayerSlotPatch) -> 
         updated.param_overrides.remove(&k);
     }
     if let Some(overrides) = patch.texture_overrides {
+        validate_texture_overrides(&overrides)?;
         updated.texture_overrides = overrides;
     }
     for (k, path) in patch.set_textures {
@@ -435,4 +447,51 @@ pub fn compose_editor_layers_preview(
         &mut |path| read_editor_layer_file(dir, root, live, path),
         &options,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every way an override path or a blend reference enters the stack refuses a path that leaves
+    /// the project, as `set_textures` does, and leaves the document as it was.
+    #[test]
+    fn stack_refuses_texture_overrides_and_blends_outside_the_project() {
+        let base = || MaterialLayerSlot::new("base", "assets/base.matlayer.ron");
+        let outside = || BTreeMap::from([("albedo".to_string(), "../outside.png".to_string())]);
+        let mut doc = MatGraphDoc::default();
+        let mut slot = base();
+        slot.texture_overrides = outside();
+        assert!(stack_add(&mut doc, slot, None).is_err());
+        for blend in ["..\\outside.matfunc.ron", "C:outside.matfunc.ron"] {
+            let mut slot = base();
+            slot.blend = Some(blend.to_string());
+            assert!(stack_add(&mut doc, slot, None).is_err(), "{blend}");
+        }
+        assert!(doc.graph.layers.is_empty());
+
+        stack_add(&mut doc, base(), None).expect("add");
+        let before = doc.clone();
+        let patch = LayerSlotPatch {
+            texture_overrides: Some(outside()),
+            ..Default::default()
+        };
+        assert!(stack_set(&mut doc, 0, patch).is_err());
+        for blend in ["..\\outside.matfunc.ron", "C:outside.matfunc.ron"] {
+            let patch = LayerSlotPatch {
+                blend: Some(Some(blend.to_string())),
+                ..Default::default()
+            };
+            assert!(stack_set(&mut doc, 0, patch).is_err(), "{blend}");
+        }
+        assert_eq!(doc, before);
+
+        // A function name and project paths still pass.
+        let patch = LayerSlotPatch {
+            blend: Some(Some("wear".to_string())),
+            texture_overrides: Some(BTreeMap::from([("albedo".into(), "assets/a.png".into())])),
+            ..Default::default()
+        };
+        stack_set(&mut doc, 0, patch).expect("set");
+    }
 }

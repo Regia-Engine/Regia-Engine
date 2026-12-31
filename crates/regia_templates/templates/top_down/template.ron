@@ -1,0 +1,18 @@
+TemplateDescriptor(
+    format_version: 1,
+    id: "top_down",
+    aliases: ["top-down"],
+    title: "Top Down",
+    summary: "A top-down starter: click-or-stick movement, a fixed-angle camera, a navmesh enemy with a health bar, quicksave.",
+    kind: Game,
+    dimension: "3d",
+    gameplay: [Rust],
+    gallery: false,
+    thumbnail: "assets/thumbnail.png",
+    platforms: ["linux", "windows", "macos", "android", "ios", "deck"],
+    features: ["3d", "navmesh", "ai", "save"],
+    starter_default: Pack("core"),
+    constraints: [],
+    smoke: Some("game/tests/agent_smoke.rs"),
+    min_engine: "0.9.4",
+)

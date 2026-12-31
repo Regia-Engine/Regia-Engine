@@ -92,7 +92,7 @@ pub fn add(world: &mut World, brush: BlockoutBrush, position: Vec3) -> Result<En
     )
     .and_then(|cmd| cmd.with_component(world, &brush))
     .map_err(|e| e.to_string())?;
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
     let entity = crate::hierarchy_ops::guid_entity(world, guid).ok_or("blockout_spawn_failed")?;
     world
@@ -107,6 +107,10 @@ struct EditBrush {
     new: BlockoutBrush,
 }
 impl EditorCommand for EditBrush {
+    fn changes_nothing(&self) -> bool {
+        self.old == self.new
+    }
+
     fn apply(&mut self, world: &mut World) {
         if let Some(e) = crate::command::resolve_entity(world, self.entity) {
             world.entity_mut(e).insert(self.new.clone());
@@ -145,7 +149,7 @@ pub fn edit(world: &mut World, entity: Entity, new: BlockoutBrush) -> Result<(),
         old,
         new,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
     Ok(())
 }
@@ -290,7 +294,7 @@ fn start(
 ) -> Result<Pending, String> {
     let inputs: Vec<_> = records.iter().map(|r| r.input.clone()).collect();
     let temp = bake.as_ref().map(|b| b.temp.clone());
-    let root = regia_agent::req_path::project_root(world);
+    let root = crate::agent_ext::agent_root(world);
     let job = WorkerJob::spawn(
         world,
         "blockout",
@@ -359,6 +363,8 @@ pub fn bake(world: &mut World, group: &str, out: Option<&str>, collider: bool) -
     let relative = out
         .map(str::to_owned)
         .unwrap_or_else(|| format!("assets/blockout/{guid}.glb"));
+    // The project open in the editor, where the baked mesh is loaded from.
+    let root = crate::agent_ext::agent_root(world);
     let prepare = || -> Result<Bake, RpcError> {
         if !relative.starts_with("assets/") || !relative.ends_with(".glb") {
             return Err(refused(
@@ -366,7 +372,7 @@ pub fn bake(world: &mut World, group: &str, out: Option<&str>, collider: bool) -
                 "Output must be an assets/ path ending in .glb",
             ));
         }
-        let path = regia_agent::req_path::project_path(world, "out", &relative)?;
+        let path = regia_agent::req_path::project_path_in(&root, "out", &relative)?;
         if path.exists() {
             return Err(refused("blockout_exists", "Choose a new asset path"));
         }
@@ -404,7 +410,7 @@ fn finish_bake(
     if has_other_children(world, records) {
         return Err("blockout_hierarchy: Detach children outside this group before baking".into());
     }
-    let root = regia_agent::req_path::project_root(world);
+    let root = crate::agent_ext::agent_root(world);
     regia_agent::req_path::check_derived(&root, "out", &bake.out).map_err(|e| e.message)?;
     let mut spawned = SpawnEntities::new_entity(world, bake.guid, "Baked blockout", Transform::default())
         .and_then(|cmd| cmd.with_component(world, &MeshSource::new(&bake.relative, "")))
@@ -421,15 +427,14 @@ fn finish_bake(
             .with_component(world, &collider)
             .map_err(|e| e.to_string())?;
     }
+    let delete =
+        DespawnEntities::prepared(world, records.iter().map(|r| r.entity).collect()).map_err(|e| e.reason)?;
     // An atomic no-replace publication: a competing writer never loses its output.
     std::fs::hard_link(&bake.temp, &bake.out).map_err(|e| e.to_string())?;
     let mut command = CommandGroup::new("Bake blockout to mesh");
-    command.push(Box::new(DespawnEntities {
-        entities: records.iter().map(|r| r.entity).collect(),
-        snapshot: None,
-    }));
+    command.push(Box::new(delete));
     command.push(Box::new(spawned));
-    command.apply(world);
+    command.apply_or_unwind(world);
     crate::undo_agent::push_discrete(world, Box::new(command));
     let entity = crate::hierarchy_ops::guid_entity(world, bake.guid).ok_or("blockout_spawn_failed")?;
     world
@@ -910,7 +915,23 @@ fn fields(ui: &mut egui::Ui, world: &mut World, entity: Entity) -> Result<egui::
     ui.label(tr!("ed-blockout-selected-brush", "Selected brush"));
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-blockout-group", "Group"));
-        ui.text_edit_singleline(&mut brush.group).labelled_by(label.id);
+        // A brush needs a group, so the text is a draft until it is one: an empty box is kept on
+        // screen while it has the focus, and the brush keeps its group.
+        let draft_id = egui::Id::new(("blockout-group-draft", entity));
+        let mut text = ui
+            .data(|d| d.get_temp::<String>(draft_id))
+            .unwrap_or_else(|| brush.group.clone());
+        let response = ui
+            .add(crate::controls::floor_text_line(ui, &mut text))
+            .labelled_by(label.id);
+        if text.trim().is_empty() && response.has_focus() {
+            ui.data_mut(|d| d.insert_temp(draft_id, text));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(draft_id));
+            if response.changed() && !text.trim().is_empty() {
+                brush.group = text;
+            }
+        }
     });
     egui::ComboBox::from_id_salt("blockout_operation")
         .selected_text(format!("{:?}", brush.op))
@@ -1392,5 +1413,60 @@ mod tests {
         assert_eq!(count(world), 0);
         assert!(crate::command::redo_world(world));
         assert_eq!(count(world), 1);
+    }
+
+    #[test]
+    fn blockout_bakes_into_the_open_project() {
+        let old = regia_test_utils::unique_temp_dir("blockout_old_project");
+        let open = regia_test_utils::unique_temp_dir("blockout_open_project");
+        let mut app = app();
+        let world = app.world_mut();
+        world.insert_resource(regia_agent::AgentSettings {
+            project_dir: Some(old.clone()),
+        });
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(open.clone()),
+        });
+        add(world, BlockoutBrush::default(), Vec3::ZERO).expect("brush");
+        bake(world, "Blockout", Some("assets/baked.glb"), false).expect("bake");
+        wait_for_worker(world);
+        tick(world);
+        assert!(open.join("assets/baked.glb").is_file(), "in the open project");
+        assert!(!old.join("assets/baked.glb").exists(), "not in the other one");
+        std::fs::remove_dir_all(old).expect("cleanup");
+        std::fs::remove_dir_all(open).expect("cleanup");
+    }
+
+    #[test]
+    fn blockout_group_can_be_cleared_and_typed_again() {
+        use crate::canvas_keys::test_input::{frame, key, text};
+        use egui::{Key, Modifiers, accesskit::Role};
+        let mut app = app();
+        let world = app.world_mut();
+        let entity = add(world, BlockoutBrush::default(), Vec3::ZERO).expect("brush");
+        let ctx = egui::Context::default();
+        let run = |world: &mut World, events: Vec<egui::Event>| {
+            let update = frame(&ctx, [600.0, 600.0], events, |ui| {
+                fields(ui, world, entity).expect("fields");
+            });
+            let (_, focused) = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == update.focus)
+                .expect("focus");
+            (focused.role(), focused.value().unwrap_or_default().to_owned())
+        };
+        run(world, vec![]);
+        run(world, vec![key(Key::Tab, Modifiers::NONE)]);
+        run(world, vec![key(Key::A, Modifiers::COMMAND)]);
+        run(world, vec![key(Key::Backspace, Modifiers::NONE)]);
+        let (role, value) = run(world, vec![]);
+        assert_eq!(role, Role::TextInput);
+        assert_eq!(value, "", "the field stays empty");
+        run(world, vec![text("Room")]);
+        run(world, vec![key(Key::Enter, Modifiers::NONE)]);
+        run(world, vec![]);
+        let group = |world: &World| world.get::<BlockoutBrush>(entity).expect("brush").group.clone();
+        assert_eq!(group(world), "Room");
     }
 }

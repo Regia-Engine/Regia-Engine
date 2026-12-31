@@ -55,8 +55,8 @@ pub(in crate::frame) struct FramePipelines {
     pub(in crate::frame) mask_sets: [Option<mask_decals_gpu::MaskSet>; 2],
     /// The lightmap receivers' sets.
     pub(in crate::frame) lightmap_frame: lightmap_forward::LightmapFrame,
-    /// The thin film's sets.
-    pub(in crate::frame) film_frame: thin_film_gpu::FilmFrame,
+    /// The thin film's, the weathering's and the `DETAIL_UV1` sets.
+    pub(in crate::frame) layer_frame: forward_pass::LayerFrame,
     /// The scattering materials' sets.
     pub(in crate::frame) subsurface_frame: subsurface_gpu::SubsurfaceFrame,
     /// The accumulation pass's draws.
@@ -67,6 +67,7 @@ impl FrameRenderer {
     /// Builds (or finds) every pipeline the frame's draws need for this target; drops the
     /// blended draws whose deferred variant is not built yet and moves draws to the feature
     /// passes that take them.
+    #[tracing::instrument(skip_all)]
     pub(in crate::frame) fn frame_pipelines(
         &mut self,
         device: &RenderDevice,
@@ -75,6 +76,7 @@ impl FrameRenderer {
         blend_ix: &mut Vec<usize>,
         inputs: &PipelineInputs<'_>,
     ) -> Result<FramePipelines, RenderError> {
+        let _span = tracing::info_span!("bind_pipelines").entered();
         let &PipelineInputs {
             scene,
             opaque_ix,
@@ -115,6 +117,7 @@ impl FrameRenderer {
             studio_off,
             restir_di,
             extras,
+            brdf: crate::brdf_energy::stamp_brdf(),
         };
         // The cull-none variant of the key, for double-sided materials in a culled frame.
         let key_ds = PipelineKey {
@@ -166,9 +169,10 @@ impl FrameRenderer {
         };
         let lite_colors =
             forward_lite_gpu::frame_lite_colors(&mut *pipes, d, lite_keys, forward_tier, lite_variant)?;
-        if self.weather.warm_lite && !lite_weather {
-            // The project uses the surface weather: build the wet variant with the dry one (a
-            // cache hit after the first lite frame of this key), so going wet compiles nothing.
+        if (self.weather.warm_lite || self.weather.warm_objects) && !lite_weather {
+            // The project uses the surface weather, or an object that can get wet: build the wet
+            // variant with the dry one (a cache hit after the first lite frame of this key), so
+            // going wet compiles nothing.
             let wet = forward_lite_gpu::LiteVariant {
                 weather: true,
                 ..lite_variant
@@ -210,10 +214,25 @@ impl FrameRenderer {
             },
             draws,
         );
-        let film_frame = thin_film_gpu::resolve_film_sets(
+        let detail_uv1 = detail_uv1::resolve_detail_uv1_sets(
+            &mut pipes.detail_uv1,
+            &pipes.forward_layout,
+            d,
+            (key, key_ds),
+            draws,
+        );
+        let film = thin_film_gpu::resolve_film_sets(
             &mut pipes.film,
             [&pipes.view_bgl, &pipes.object_bgl, &pipes.mat_bgl],
             &mut self.thin_film,
+            d,
+            (key, key_ds),
+            draws,
+        );
+        let weather = weathering_gpu::resolve_weathering_sets(
+            &mut pipes.weathering,
+            [&pipes.view_bgl, &pipes.object_bgl, &pipes.mat_bgl],
+            &mut self.weathering,
             d,
             (key, key_ds),
             draws,
@@ -263,7 +282,11 @@ impl FrameRenderer {
             lite_colors,
             mask_sets,
             lightmap_frame,
-            film_frame,
+            layer_frame: forward_pass::LayerFrame {
+                film,
+                weather,
+                detail_uv1,
+            },
             subsurface_frame,
             oit_frame,
         })

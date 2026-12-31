@@ -570,7 +570,9 @@ fn make_shortcut(shortcut: &Shortcut) -> Result<()> {
         std::fs::create_dir_all(dir)
             .map_err(|e| fail(CODE_WRITE_FAILED, format!("creating {}: {e}", dir.display())))?;
     }
-    let mut command = std::process::Command::new("powershell.exe");
+    let mut command = std::process::Command::new(regia_core::program::system_program(
+        "WindowsPowerShell/v1.0/powershell.exe",
+    ));
     command.args([
         "-NoProfile",
         "-NonInteractive",
@@ -638,7 +640,7 @@ fn remove_file(path: &Path) -> Result<bool> {
 fn refresh(plan: &LauncherPlan) -> Vec<String> {
     let mut ran = Vec::new();
     for (program, args) in &plan.refresh {
-        let ok = std::process::Command::new(program)
+        let ok = regia_core::program::command_at(program)
             .args(args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

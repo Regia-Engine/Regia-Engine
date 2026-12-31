@@ -890,10 +890,19 @@ fn recover(params: &WalkerParams, state: &mut WalkerState) {
     };
 }
 
-/// `a` wrapped into `(-π, π]` (finite input; a non-finite one comes back as is).
+/// Angle magnitude from which [`wrap_angle`] answers 0: `2^26` radians (about ten million turns).
+/// From here neighbouring `f32`s are 8 rad apart, more than a turn, so no phase is left; higher up
+/// one turn is below the ulp and subtracting it changes nothing.
+const WRAP_ANGLE_LIMIT: f32 = 67_108_864.0;
+
+/// `a` wrapped into `(-π, π]`. A non-finite `a` comes back as is; a finite one of `2^26` radians or
+/// more, either sign, has no phase left and reads 0.
 pub fn wrap_angle(a: f32) -> f32 {
     if !a.is_finite() {
         return a;
+    }
+    if a.abs() >= WRAP_ANGLE_LIMIT {
+        return 0.0;
     }
     let mut a = a;
     if a > PI || a <= -PI {

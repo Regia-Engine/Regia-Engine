@@ -12,7 +12,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+
+use regia_core::file_stamp::FileStamp;
 
 /// The bits of an integer value and its width, for the unsigned and signed integer types.
 #[must_use]
@@ -124,8 +125,8 @@ pub fn layer_names(domain: &str, root: Option<&Path>, count: u32) -> Vec<String>
     names
 }
 
-/// Layer names per config path, with the file's modification time when read.
-type NameCache = HashMap<PathBuf, (Option<SystemTime>, Vec<String>)>;
+/// Layer names per config path, with the file's stamp when read.
+type NameCache = HashMap<PathBuf, (FileStamp, Vec<String>)>;
 
 fn physics_layer_names(root: Option<&Path>) -> Vec<String> {
     let Some(root) = root else {
@@ -133,20 +134,20 @@ fn physics_layer_names(root: Option<&Path>) -> Vec<String> {
     };
     static CACHE: OnceLock<Mutex<NameCache>> = OnceLock::new();
     let path = crate::physics_matrix::config_path(root);
-    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(cache) = cache.lock()
-        && let Some((when, names)) = cache.get(&path)
-        && *when == modified
+        && let Some((stamp, names)) = cache.get(&path)
+        && stamp.is_current(&path)
     {
         return names.clone();
     }
+    let stamp = FileStamp::of(&path);
     let names = match crate::physics_matrix::load_matrix(root) {
         Ok((file, _)) => crate::physics_matrix::names_by_id(&file),
         Err(_) => crate::physics_matrix::names_by_id(&regia_physics::LayerFile::default()),
     };
     if let Ok(mut cache) = cache.lock() {
-        cache.insert(path, (modified, names.clone()));
+        cache.insert(path, (stamp, names.clone()));
     }
     names
 }

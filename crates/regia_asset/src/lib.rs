@@ -34,15 +34,18 @@
 //! A running game does not build these by hand: [`AssetServer::open`] reads the cooked cache (or
 //! mounts `*.fpak` files) and `load_mesh`, `load_texture` and `load_material` hand back handles.
 
+pub mod authored;
 pub mod baked_gi;
 pub mod baked_gi_grid;
 pub mod baked_gi_split;
 pub mod bcn_decode;
 pub mod content;
 pub mod content_hook;
+pub mod cook_set;
 mod cooked;
 mod cooked_header;
 pub mod cooked_pack;
+pub mod crowd_bake;
 pub mod csv;
 pub mod data_table;
 pub mod glasscrack;
@@ -64,6 +67,7 @@ mod mesh_skin;
 mod meta;
 mod migrator;
 mod mip_stream;
+mod new_file;
 pub mod pak;
 pub mod pak_stream;
 pub mod pak_verify;
@@ -123,6 +127,8 @@ pub mod import_presets;
 pub mod hot_reload;
 // Old-path redirects recorded by asset moves (ADR-14445).
 pub mod redirects;
+// Media by content key: watched folders, missing files and relinking (ADR-16868).
+pub mod media_catalog;
 
 pub use collision_set::{
     COLLISION_SET_FORMAT_VERSION, COLLISION_SET_SUB_PATH, COLLISION_SET_TYPE_PATH, CollisionProxyKind,
@@ -155,7 +161,7 @@ pub use meta::*;
 pub use migrator::*;
 pub use mip_stream::{MIP_STREAM_KEY, MIP_STREAM_VERSION, MipStreamMeta};
 pub use pak::*;
-pub use pak_stream::{PakStreamer, StreamProgress, StreamRequest, StreamedAsset};
+pub use pak_stream::{PakStreamer, StreamCancel, StreamProgress, StreamRequest, StreamedAsset};
 pub use pak_verify::{
     PakIntegrity, PakVerifyOptions, PakVerifyOutcome, is_recorded, spawn_pak_verify, spawn_pak_verify_gated,
     verify_pak_file,
@@ -224,3 +230,18 @@ pub use model_prefab::{
     ModelPrefabError, load_model_prefab_bytes, model_prefab_file_version, model_prefab_migration_sources,
     model_prefab_schema_fingerprint,
 };
+
+// Per-vertex directional curvature (`CURVATURE`) for curved silhouette POM (ADR-16822).
+pub mod curvature;
+pub use curvature::{
+    CURVATURE_ATTRIBUTE_NAME, CURVATURE_BYTES_PER_VERTEX, GLTF_CURVATURE_ATTRIBUTE_NAME,
+    compute_vertex_curvatures, pack_curvatures_f32, scale_curvatures, unpack_curvatures_f32,
+};
+
+/// Bounded, versioned Gaussian splat assets.
+pub mod gaussian_splats;
+
+// Hair groom format (`.groom.ron` v1): guide curves, root bindings, interpolation and shading (ADR-15803).
+pub mod groom;
+// The physics sidecar density field: one rule for a body's density (ADR-17009).
+pub mod physics_sidecar;

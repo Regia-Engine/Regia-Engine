@@ -391,3 +391,602 @@ fn request_queue_pinned_on_every_arch() {
 
 /// Recorded on x86-64 Windows (Rust 1.99.1) and checked on x86-64 Linux (Rust 1.99.0).
 const PINNED_QUEUE: u64 = 0xde82_14d8_ac07_fcc3;
+
+/// KI-WD-031: a localized cost overlay update followed by `PathRequests::serve` must only repair
+/// the dirty cluster neighborhood in the queue's `RegionGraph`, not all clusters.
+#[test]
+fn kib_nav_request_layers_queue_local_overlay_repairs_only_dirty_region() {
+    let mut grid = canvas();
+    let mut queue = PathRequests::new(RequestSettings::default());
+    let mut scratch = Scratch::default();
+    queue.request(1, [-500.0, -400.0], [500.0, 450.0], Profile::HOVER);
+    queue.serve(&grid, &mut scratch);
+
+    let n = grid.width() * grid.height();
+    let cell = grid.index(20, 20);
+    let mut cells = vec![0u16; n];
+    cells[cell as usize] = 300;
+    grid.set_overlay(Some(Arc::new(crate::grid::CostOverlay {
+        profiles: crate::grid::ProfileMask::of(&[Profile::HOVER]),
+        cells,
+    })))
+    .expect("overlay");
+
+    queue.request(2, [-500.0, -400.0], [500.0, 450.0], Profile::HOVER);
+    queue.serve(&grid, &mut scratch);
+    let repairs = queue.last_tick().graph_repairs;
+    assert!(
+        repairs <= 5,
+        "queue region-graph sync should only repair the dirty cluster and its 4 neighbors, got {repairs}"
+    );
+}
+
+/// A cross-layer query held to the preset tunnel size limit.
+fn tunnel_query(from: [f32; 2], to: [f32; 2], profile: Profile) -> LayeredQuery {
+    LayeredQuery::new(from, to, profile).with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT)
+}
+
+/// Build a flat 256 x 256 grid split north-south by a long barrier at x = 0 (open only far north
+/// and far south) with a straight tunnel underneath crossing x = 0 along z = 0.
+fn layered_tunnel_world() -> (NavGrid, TunnelLayer) {
+    use regia_world_geom::compat::layout::{
+        LAYOUT_VERSION, Opening, Passage, PassageKind, SAMPLE_STEP_M, TunnelLayout,
+    };
+    use regia_world_geom::compat::sampler::{HeightGrid, TerrainSampler};
+    use regia_world_geom::compat::state::MapTunnels;
+
+    let terrain = TerrainSampler::new(HeightGrid::square(256, vec![0; 256 * 256]).expect("grid"), 1280.0)
+        .with_zero_counts(0);
+    let layout = TunnelLayout {
+        map_id: "layered_queue_world".into(),
+        version: LAYOUT_VERSION,
+        sample_step_m: SAMPLE_STEP_M,
+        passages: vec![
+            Passage {
+                id: "ramp_w".into(),
+                kind: PassageKind::Ramp,
+                width_m: 16.0,
+                ceiling_m: 8.0,
+                points: vec![[-80.0, -20.0, 0.0], [-140.0, 0.0, 0.0]],
+            },
+            Passage {
+                id: "tube".into(),
+                kind: PassageKind::Tube,
+                width_m: 16.0,
+                ceiling_m: 8.0,
+                points: vec![[-80.0, -20.0, 0.0], [80.0, -20.0, 0.0]],
+            },
+            Passage {
+                id: "ramp_e".into(),
+                kind: PassageKind::Ramp,
+                width_m: 16.0,
+                ceiling_m: 8.0,
+                points: vec![[80.0, -20.0, 0.0], [140.0, 0.0, 0.0]],
+            },
+        ],
+        openings: vec![
+            Opening {
+                id: "west".into(),
+                kind: "portal".into(),
+                ramp: "ramp_w".into(),
+                top: [-140.0, 0.0, 0.0],
+            },
+            Opening {
+                id: "east".into(),
+                kind: "portal".into(),
+                ramp: "ramp_e".into(),
+                top: [140.0, 0.0, 0.0],
+            },
+        ],
+        junctions: Vec::new(),
+        crawlways: Vec::new(),
+    };
+    let sampled = layout.sample(Some(&terrain));
+    let map = MapTunnels { layout, sampled };
+    let stat = Arc::new(
+        NavStatic::build(Some(&terrain), Arc::new(GridSettings::hover_ground_jet())).expect("static"),
+    );
+    let (layer, mut cut) = TunnelLayer::build(&map, &stat);
+    // Close a long surface wall down the middle (z in 10..246) so the tunnel is the short route.
+    let w = stat.width;
+    for z in 10..246 {
+        cut[z * w + 128] = 1;
+    }
+    let grid = NavGrid::with_closed_cells(stat, cut).expect("grid");
+    (grid, layer)
+}
+
+/// KI-WD-031: `PathRequests::request_layered` and `serve_layered` plan cross-layer routes
+/// (surface-via-tunnel, underground-to-surface, surface-to-underground), enforce size limits,
+/// match `search::plan_layered` bit-for-bit, share layered coarse routes per `tunnel_pct`,
+/// invalidate cleanly on `TunnelLayer::set_closed` with zero `RegionGraph` rebuilds, and only
+/// repair dirty clusters on localized overlay updates.
+#[test]
+fn kib_nav_request_layers_cross_layer_requests_cache_and_invalidation() {
+    let (mut grid, layer) = layered_tunnel_world();
+    let from = [-220.0, 0.0];
+    let to = [220.0, 0.0];
+
+    // Find a mid-tube tunnel node for underground-endpoint tests.
+    let mid_node = layer
+        .nodes
+        .iter()
+        .enumerate()
+        .find(|(_, n)| !n.ramp && n.x.abs() < 10.0)
+        .map(|(i, _)| i as u32)
+        .expect("mid-tube node");
+    let mid_xz = [layer.nodes[mid_node as usize].x, layer.nodes[mid_node as usize].z];
+
+    // 1. Direct bit-equality with `search::plan_layered` (share_routes: false).
+    let mut no_share = PathRequests::new(RequestSettings {
+        tick_budget: None,
+        share_routes: false,
+    });
+    let t_surf_via_tunnel = no_share.request_layered(1, tunnel_query(from, to, Profile::HOVER));
+    let t_large_surface = no_share.request_layered(2, tunnel_query(from, to, Profile::HOVER_LARGE));
+    let t_under_to_surf = no_share.request_layered(
+        3,
+        tunnel_query(mid_xz, to, Profile::HOVER).with_tunnels(Some(mid_node), None),
+    );
+    let t_surf_to_under = no_share.request_layered(
+        4,
+        tunnel_query(from, mid_xz, Profile::HOVER).with_tunnels(None, Some(mid_node)),
+    );
+    let t_plain_surface = no_share.request(5, from, to, Profile::HOVER);
+
+    let mut q_scratch = Scratch::default();
+    let mut d_scratch = Scratch::default();
+    no_share.serve_layered(&grid, Some(&layer), &mut q_scratch);
+
+    let Poll::Ready(r_svt) = no_share.poll(t_surf_via_tunnel) else {
+        panic!("ready");
+    };
+    let direct_svt = search::plan_layered(
+        &grid,
+        Some(&layer),
+        &mut d_scratch,
+        Profile::HOVER,
+        from,
+        None,
+        to,
+        None,
+        TUNNEL_COST_PCT,
+    );
+    assert_eq!(plan_digest(r_svt.plan.as_ref()), plan_digest(direct_svt.as_ref()));
+    assert!(
+        r_svt.plan.as_ref().expect("plan").layers.iter().any(|u| *u),
+        "eligible hover profile routes underground through the tunnel"
+    );
+
+    let Poll::Ready(r_large) = no_share.poll(t_large_surface) else {
+        panic!("ready");
+    };
+    assert!(
+        r_large.plan.as_ref().expect("plan").layers.iter().all(|u| !*u),
+        "large hull past PRESET_TUNNEL_SIZE_LIMIT stays on the surface"
+    );
+
+    let Poll::Ready(r_u2s) = no_share.poll(t_under_to_surf) else {
+        panic!("ready");
+    };
+    let direct_u2s = search::plan_layered(
+        &grid,
+        Some(&layer),
+        &mut d_scratch,
+        Profile::HOVER,
+        mid_xz,
+        Some(mid_node),
+        to,
+        None,
+        TUNNEL_COST_PCT,
+    );
+    assert_eq!(plan_digest(r_u2s.plan.as_ref()), plan_digest(direct_u2s.as_ref()));
+    let u2s_plan = r_u2s.plan.as_ref().expect("u2s plan");
+    assert_eq!(u2s_plan.layers.first(), Some(&true));
+    assert_eq!(u2s_plan.layers.last(), Some(&false));
+
+    let Poll::Ready(r_s2u) = no_share.poll(t_surf_to_under) else {
+        panic!("ready");
+    };
+    let direct_s2u = search::plan_layered(
+        &grid,
+        Some(&layer),
+        &mut d_scratch,
+        Profile::HOVER,
+        from,
+        None,
+        mid_xz,
+        Some(mid_node),
+        TUNNEL_COST_PCT,
+    );
+    assert_eq!(plan_digest(r_s2u.plan.as_ref()), plan_digest(direct_s2u.as_ref()));
+    let s2u_plan = r_s2u.plan.as_ref().expect("s2u plan");
+    assert_eq!(s2u_plan.layers.first(), Some(&false));
+    assert_eq!(s2u_plan.layers.last(), Some(&true));
+
+    let Poll::Ready(r_plain) = no_share.poll(t_plain_surface) else {
+        panic!("ready");
+    };
+    assert!(
+        r_plain
+            .plan
+            .as_ref()
+            .expect("plain surface plan")
+            .layers
+            .iter()
+            .all(|u| !*u),
+        "plain surface request never uses the tunnel layer"
+    );
+
+    // 2. Layered route sharing, distinct `tunnel_pct` separation, and closed-set invalidation.
+    let mut queue = PathRequests::new(RequestSettings {
+        tick_budget: None,
+        share_routes: true,
+    });
+    let a = queue.request_layered(10, tunnel_query(from, to, Profile::HOVER));
+    let b = queue.request_layered(11, tunnel_query(from, to, Profile::HOVER));
+    let flank = queue.request_layered(
+        12,
+        tunnel_query(from, to, Profile::HOVER).with_tunnel_pct(crate::layer::FLANK_COST_PCT),
+    );
+    queue.serve_layered(&grid, Some(&layer), &mut q_scratch);
+    let Poll::Ready(ra) = queue.poll(a) else {
+        panic!("ready");
+    };
+    let Poll::Ready(rb) = queue.poll(b) else {
+        panic!("ready");
+    };
+    let Poll::Ready(rf) = queue.poll(flank) else {
+        panic!("ready");
+    };
+    assert!(!ra.shared_route);
+    assert!(rb.shared_route, "identical layered request reuses coarse route");
+    assert!(
+        !rf.shared_route,
+        "different tunnel_pct must not reuse another pct's cached coarse route"
+    );
+
+    // Next tick with unchanged grid and layer: still a cache hit, zero graph repairs.
+    let c = queue.request_layered(13, tunnel_query(from, to, Profile::HOVER));
+    queue.serve_layered(&grid, Some(&layer), &mut q_scratch);
+    assert_eq!(queue.last_tick().graph_repairs, 0);
+    let Poll::Ready(rc) = queue.poll(c) else {
+        panic!("ready");
+    };
+    assert!(rc.shared_route);
+
+    // Close the mid-tube node: invalidates layered cache with ZERO grid graph repairs!
+    let open_hash = layer.bits_hash();
+    layer.set_closed(vec![mid_node]);
+    assert_ne!(layer.bits_hash(), open_hash);
+
+    let collapsed = queue.request_layered(14, tunnel_query(from, to, Profile::HOVER));
+    queue.serve_layered(&grid, Some(&layer), &mut q_scratch);
+    assert_eq!(
+        queue.last_tick().graph_repairs,
+        0,
+        "tunnel closure does not rebuild any surface RegionGraph cluster"
+    );
+    let Poll::Ready(r_col) = queue.poll(collapsed) else {
+        panic!("ready");
+    };
+    assert!(!r_col.shared_route, "closed-set change invalidated layered cache");
+    assert!(
+        r_col
+            .plan
+            .as_ref()
+            .expect("detour plan")
+            .layers
+            .iter()
+            .all(|u| !*u),
+        "collapsed tunnel forces surface detour around the barrier"
+    );
+
+    // Clear closure: routes return underground.
+    layer.set_closed(Vec::new());
+    let reopened = queue.request_layered(15, tunnel_query(from, to, Profile::HOVER));
+    queue.serve_layered(&grid, Some(&layer), &mut q_scratch);
+    assert_eq!(queue.last_tick().graph_repairs, 0);
+    let Poll::Ready(r_open) = queue.poll(reopened) else {
+        panic!("ready");
+    };
+    assert!(!r_open.shared_route);
+    assert!(
+        r_open
+            .plan
+            .as_ref()
+            .expect("reopened plan")
+            .layers
+            .iter()
+            .any(|u| *u),
+        "cleared tunnel resumes underground routing"
+    );
+
+    // 3. Local overlay update on the layered grid only repairs dirty cluster neighborhood.
+    let n = grid.width() * grid.height();
+    let mut cells = vec![0u16; n];
+    cells[grid.index(12, 12) as usize] = 400;
+    grid.set_overlay_slot(
+        2,
+        Some(Arc::new(crate::grid::CostOverlay {
+            profiles: crate::grid::ProfileMask::of(&[Profile::HOVER]),
+            cells,
+        })),
+    )
+    .expect("overlay");
+    let after_ov = queue.request_layered(16, tunnel_query(from, to, Profile::HOVER));
+    queue.serve_layered(&grid, Some(&layer), &mut q_scratch);
+    assert!(
+        queue.last_tick().graph_repairs <= 5,
+        "local overlay on layered grid repaired {} clusters (expected <= 5)",
+        queue.last_tick().graph_repairs
+    );
+    let Poll::Ready(r_ov) = queue.poll(after_ov) else {
+        panic!("ready");
+    };
+    assert!(
+        !r_ov.shared_route,
+        "grid generation bump invalidated layered cache"
+    );
+    assert!(r_ov.plan.is_some());
+
+    // 4. Determinism: two independent mixed surface+layered+budget-carry+closure runs agree bit-for-bit.
+    let run_mixed = || {
+        let (mut g, l) = layered_tunnel_world();
+        let mut q = PathRequests::new(RequestSettings {
+            tick_budget: Some(2500),
+            share_routes: true,
+        });
+        let mut sc = Scratch::default();
+        let mut fold = 0xcbf2_9ce4_8422_2325u64;
+        for tick in 0..8u64 {
+            if tick == 0 {
+                q.request_layered(1, tunnel_query(from, to, Profile::HOVER));
+                q.request(2, from, to, Profile::HOVER);
+                q.request_layered(
+                    3,
+                    tunnel_query(mid_xz, to, Profile::HOVER).with_tunnels(Some(mid_node), None),
+                );
+            }
+            if tick == 2 {
+                l.set_closed(vec![mid_node]);
+                q.request_layered(4, tunnel_query(from, to, Profile::HOVER));
+            }
+            if tick == 4 {
+                l.set_closed(Vec::new());
+                let mut ov = vec![0u16; g.width() * g.height()];
+                ov[g.index(16, 16) as usize] = 200;
+                g.set_overlay_slot(
+                    1,
+                    Some(Arc::new(crate::grid::CostOverlay {
+                        profiles: crate::grid::ProfileMask::of(&[Profile::HOVER]),
+                        cells: ov,
+                    })),
+                )
+                .expect("overlay");
+                q.request_layered(5, tunnel_query(from, to, Profile::HOVER));
+            }
+            q.serve_layered(&g, Some(&l), &mut sc);
+            fold = (fold ^ q.state_hash()).wrapping_mul(0x100_0000_01b3);
+        }
+        (fold, q.counters())
+    };
+    let (h1, c1) = run_mixed();
+    let (h2, c2) = run_mixed();
+    assert_eq!(h1, h2, "mixed layered queue runs must be bit-identical");
+    assert_eq!(c1, c2);
+}
+
+#[test]
+fn rv2_layer_swap_invalidates_cached_routes_with_same_portals() {
+    let (grid, mut layer) = layered_tunnel_world();
+    let mut queue = PathRequests::new(RequestSettings {
+        tick_budget: None,
+        share_routes: true,
+    });
+    let mut scratch = Scratch::default();
+    let query = tunnel_query([-220.0, 0.0], [220.0, 0.0], Profile::HOVER);
+    let first = queue.request_layered(1, query);
+    queue.serve_layered(&grid, Some(&layer), &mut scratch);
+    let Poll::Ready(result) = queue.poll(first) else {
+        panic!("initial route ready");
+    };
+    assert!(result.plan.expect("initial route").layers.contains(&true));
+
+    for neighbors in &mut layer.adj {
+        neighbors.clear();
+    }
+    let second = queue.request_layered(1, query);
+    queue.serve_layered(&grid, Some(&layer), &mut scratch);
+    let Poll::Ready(result) = queue.poll(second) else {
+        panic!("updated route ready");
+    };
+    assert!(!result.shared_route, "the disconnected layer must miss the cache");
+    assert!(!result.plan.expect("surface detour").layers.contains(&true));
+    assert_eq!(queue.last_tick().graph_repairs, 0);
+}
+
+#[test]
+fn rv2_maximum_overlays_can_route_across_a_long_corridor() {
+    use crate::grid::{CostOverlay, MAX_OVERLAYS, ProfileMask};
+
+    let stat = Arc::new(
+        NavStatic::build(
+            None,
+            Arc::new(GridSettings {
+                canvas_cells: [1100, 2],
+                ..GridSettings::default()
+            }),
+        )
+        .expect("static"),
+    );
+    let mut closed = vec![0; stat.width * stat.height];
+    closed[stat.width..].fill(1);
+    let mut grid = NavGrid::with_closed_cells(stat, closed).expect("grid");
+    let overlay = Arc::new(CostOverlay {
+        profiles: ProfileMask::NONE.with(Profile::HOVER),
+        cells: vec![u16::MAX; grid.width() * grid.height()],
+    });
+    for id in 0..MAX_OVERLAYS {
+        grid.set_overlay_slot(id as u32, Some(overlay.clone()))
+            .expect("legal overlay");
+    }
+    let start = grid.index(0, 0);
+    let goal = grid.index(grid.width() - 1, 0);
+    let result = search::plan(
+        &grid,
+        &mut Scratch::default(),
+        Profile::HOVER,
+        grid.center(start),
+        grid.center(goal),
+    )
+    .expect("route through the open row");
+    assert_eq!(result.kind, PlanKind::Full);
+    assert_eq!(result.cells.last(), Some(&goal));
+}
+
+#[test]
+fn kib_nav_request_layers_cross_layer_requests_route_and_share_cache() {
+    let (grid, tunnels) = crate::search::tests::tunnel_world();
+    let from = [-250.0, 0.0];
+    let to = [250.0, 0.0];
+    let direct_tunnel = search::plan_layered(
+        &grid,
+        Some(&tunnels),
+        &mut Scratch::default(),
+        Profile::HOVER,
+        from,
+        None,
+        to,
+        None,
+        TUNNEL_COST_PCT,
+    )
+    .expect("direct layered route");
+    assert_eq!(direct_tunnel.kind, PlanKind::Full);
+    assert!(direct_tunnel.layers.iter().any(|u| *u));
+
+    let direct_surface =
+        search::plan(&grid, &mut Scratch::default(), Profile::HOVER, from, to).expect("direct surface route");
+    assert!(!direct_surface.layers.iter().any(|u| *u));
+
+    let mut queue = PathRequests::new(RequestSettings {
+        tick_budget: None,
+        share_routes: true,
+    });
+    let mut scratch = Scratch::default();
+
+    // Mix surface-only, layered hover (fits tunnel), layered large (exceeds size_limit), and
+    // duplicate layered hover (must hit the layered coarse cache).
+    let t_surf = queue.request(1, from, to, Profile::HOVER);
+    let t_layer_1 = queue.request_layered(
+        2,
+        LayeredQuery::new(from, to, Profile::HOVER).with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT),
+    );
+    let t_layer_2 = queue.request_layered(
+        3,
+        LayeredQuery::new(from, to, Profile::HOVER).with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT),
+    );
+    let t_large = queue.request_layered(
+        4,
+        LayeredQuery::new(from, to, Profile::HOVER_LARGE)
+            .with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT),
+    );
+
+    queue.serve_layered(&grid, Some(&tunnels), &mut scratch);
+
+    let Poll::Ready(r_surf) = queue.poll(t_surf) else {
+        panic!("surface result");
+    };
+    let Poll::Ready(r_l1) = queue.poll(t_layer_1) else {
+        panic!("layered 1 result");
+    };
+    let Poll::Ready(r_l2) = queue.poll(t_layer_2) else {
+        panic!("layered 2 result");
+    };
+    let Poll::Ready(r_large) = queue.poll(t_large) else {
+        panic!("large result");
+    };
+
+    assert_eq!(
+        plan_digest(r_surf.plan.as_ref()),
+        plan_digest(Some(&direct_surface)),
+        "surface request stays on surface and matches direct plan"
+    );
+    assert_eq!(
+        plan_digest(r_l1.plan.as_ref()),
+        plan_digest(Some(&direct_tunnel)),
+        "layered request matches direct plan_layered bit for bit"
+    );
+    assert!(!r_l1.shared_route);
+    assert!(
+        r_l2.shared_route,
+        "second identical layered request shares coarse route"
+    );
+    assert_eq!(plan_digest(r_l2.plan.as_ref()), plan_digest(Some(&direct_tunnel)));
+    let large_plan = r_large.plan.as_ref().expect("large hull plan");
+    assert!(
+        !large_plan.layers.iter().any(|u| *u),
+        "size_limit keeps large hull out of tunnels"
+    );
+
+    // Closing a tunnel node invalidates the layered cache on the next serve.
+    let all_nodes: Vec<u32> = (0..tunnels.len() as u32).collect();
+    tunnels.set_closed(all_nodes);
+    let t_closed = queue.request_layered(
+        5,
+        LayeredQuery::new(from, to, Profile::HOVER).with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT),
+    );
+    queue.serve_layered(&grid, Some(&tunnels), &mut scratch);
+    let Poll::Ready(r_closed) = queue.poll(t_closed) else {
+        panic!("closed result");
+    };
+    assert!(
+        !r_closed.shared_route,
+        "closing tunnel nodes invalidates layered route cache"
+    );
+    assert!(
+        !r_closed
+            .plan
+            .as_ref()
+            .expect("detour plan")
+            .layers
+            .iter()
+            .any(|u| *u),
+        "closed tunnel forces surface detour"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR-16508: test thread verifies layered PathRequests determinism across threads"
+)]
+fn kib_nav_request_layers_queue_determinism_across_threads() {
+    let run = || {
+        let (grid, tunnels) = crate::search::tests::tunnel_world();
+        let mut queue = PathRequests::new(RequestSettings {
+            tick_budget: Some(25_000),
+            share_routes: true,
+        });
+        let mut scratch = Scratch::default();
+        queue.request_layered(10, LayeredQuery::new([-250.0, 0.0], [250.0, 0.0], Profile::HOVER));
+        queue.request_layered(
+            2,
+            LayeredQuery::new([-250.0, 20.0], [250.0, -20.0], Profile::HOVER)
+                .with_tunnel_pct(crate::layer::FLANK_COST_PCT),
+        );
+        queue.request(5, [-250.0, 0.0], [250.0, 0.0], Profile::HOVER);
+        queue.serve_layered(&grid, Some(&tunnels), &mut scratch);
+        let h1 = queue.state_hash();
+        let results: Vec<Vec<u64>> = queue
+            .drain_ready()
+            .into_iter()
+            .map(|r| plan_digest(r.plan.as_ref()))
+            .collect();
+        (h1, results)
+    };
+    let a = run();
+    // det-scan: allow(thread_spawn): test-only thread verifies determinism across threads (ADR-16508)
+    let b = std::thread::spawn(run).join().expect("join");
+    assert_eq!(a, b);
+}

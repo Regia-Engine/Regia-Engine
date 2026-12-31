@@ -1,0 +1,11 @@
+(
+    format: "mbk1",
+    entries: [
+        (
+            version: 1,
+            file: "v1.mbk",
+            origin: "written by encode_mbk for a 1x1 float texel (ADR-15461)",
+            exercises: "the current version: MBK1 magic, 1x1, one channel, four sample bytes",
+        ),
+    ],
+)

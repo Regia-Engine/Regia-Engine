@@ -8,7 +8,7 @@
 //! lavapipe-like) and decided once per device. The device logs its tier at creation and the
 //! agent reports it (`render.get_capabilities`).
 //!
-//! On tier [`BindlessTier::MaterialSsbo`] and up, a standard material's 352-byte constant block
+//! On tier [`BindlessTier::MaterialSsbo`] and up, a standard material's 368-byte constant block
 //! lives in a slot of the arena instead of a uniform buffer of its own. Slots come from a free
 //! list with generation keys (the allocator pattern of the mesh arenas, ADR-218), so creating
 //! and dropping materials creates no buffer once the arena has grown to the live count. A freed
@@ -201,6 +201,8 @@ pub(crate) fn add_material_defs(device: &wgpu::Device, defs: &mut HashMap<String
     crate::forward_decals::add_forward_defs(device, defs);
     // The far-band occluders' storage binding (ADR-14739), on devices whose view layout has it.
     crate::mesh_occluders::add_forward_defs(device, defs);
+    // The far-field canopy density clipmap bindings (ADR-16450), on desktop devices with room.
+    crate::canopy_medium::add_forward_defs(device, defs);
     // The process-wide BRDF energy model (ADR-2632); nothing under the default.
     crate::brdf_energy::add_process_def(defs);
     if material_ssbo(device) {
@@ -387,7 +389,7 @@ pub struct MaterialArenaStats {
     pub live: u64,
     /// Slots the buffer has room for.
     pub capacity: u32,
-    /// Bytes between two slots (the 352-byte record at the device's storage offset alignment).
+    /// Bytes between two slots (the material record at the device's storage offset alignment).
     pub stride: u64,
     /// Buffers the arena created (the first one included); flat after warm-up.
     pub buffer_creates: u64,
@@ -942,7 +944,7 @@ mod tests {
         let forward = include_str!("../shaders/lab_forward.wgsl");
         let caster = include_str!("../shaders/translucent_shadow.wgsl");
         let resolve = crate::visbuffer::gpu::resolve_source();
-        let cases: [(&str, &str, &[&str]); 9] = [
+        let cases: [(&str, &str, &[&str]); 12] = [
             (forward, "lab_forward.wgsl", &["ALPHA_TEST"]),
             (
                 forward,
@@ -952,9 +954,12 @@ mod tests {
             (forward, "lab_forward.wgsl", &["GLASS", "ALPHA_TEST"]),
             (forward, "lab_forward.wgsl", &["MASK_DECALS", "ALPHA_TEST"]),
             (forward, "lab_forward.wgsl", &["THIN_FILM", "ALPHA_TEST"]),
+            (forward, "lab_forward.wgsl", &["WEATHERING", "ALPHA_TEST"]),
             (resolve, "vis_resolve.wgsl", &["VISBUFFER"]),
             (caster, "translucent_shadow.wgsl", &[]),
             (caster, "translucent_shadow.wgsl", &["GLASS"]),
+            (caster, "translucent_shadow.wgsl", &["CAUSTIC_SURFACE"]),
+            (caster, "translucent_shadow.wgsl", &["GLASS", "CAUSTIC_SURFACE"]),
             (
                 include_str!("../shaders/lab_shadow.wgsl"),
                 "lab_shadow.wgsl",

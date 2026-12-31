@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use procgen_common::{call, drive, flag_value, generator, run_windowed, shot};
+use procgen_common::{call, drive, flag_value, generator, run_windowed, shot, write_drive_seat};
 use serde_json::json;
 
 fn main() -> ExitCode {
@@ -33,6 +33,10 @@ fn main() -> ExitCode {
             },
         );
         return ExitCode::SUCCESS;
+    }
+    if let Err(e) = write_drive_seat(&project) {
+        eprintln!("procgen_biomes: {e}");
+        return ExitCode::FAILURE;
     }
     let Some(app) = procgen_biomes::app(&project) else {
         return ExitCode::FAILURE;

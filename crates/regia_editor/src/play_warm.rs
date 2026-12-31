@@ -82,6 +82,31 @@ pub struct PlayWarmStatus {
     pub last_error: Option<String>,
 }
 
+/// Status of the edit world's background main-viewport pipeline warm (KIF-1153, KIF-1154).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MainViewportWarmStatus {
+    /// What the main-viewport warm is doing now.
+    pub state: PlayWarmState,
+    /// Main-viewport warms started since the editor started.
+    pub warms: u64,
+    /// Edit worlds that adopted a warmed main-viewport renderer.
+    pub adopted: u64,
+    /// Wall time of the last finished main-viewport warm, milliseconds.
+    pub last_ms: Option<f32>,
+    /// Pipelines compiled by the last finished main-viewport warm.
+    pub last_pipelines: Option<u64>,
+    /// Error from the last main-viewport warm, if any.
+    pub last_error: Option<String>,
+}
+
+/// Per-world marker recording that this world's [`RuntimeRenderer`] has already adopted (or
+/// fallen back after a failed) main-viewport warm for `(device_id, shader_epoch)`.
+#[derive(Resource, Clone, Copy, PartialEq, Eq)]
+struct MainViewportAdopted {
+    device_id: u64,
+    shader_epoch: u64,
+}
+
 /// Per-world record of which render device and VFX context have already started background decal
 /// pipeline warming (ADR-13683).
 #[derive(Resource, Default)]
@@ -98,11 +123,20 @@ struct Slot {
     running: bool,
     /// Active background decal-and-VFX warm workers (waited for by [`wait_idle`]).
     decal_running: usize,
+    /// Play and viewport warm threads that have not ended, the ones a newer warm replaced included:
+    /// they still use their device.
+    threads: usize,
     ready: Option<(RuntimeRenderer, Option<regia_vfx::runtime::PrewarmedVfxRuntime>)>,
     /// The last warm for [`Self::device`] was used up (a session took or missed it) or failed
     /// before a session asked: a failed warm is not retried until the next session start.
     spent: bool,
     status: PlayWarmStatus,
+    /// Main-viewport warm key: `(device_id, shader_epoch)`.
+    viewport_key: Option<(u64, u64)>,
+    viewport_running: bool,
+    viewport_ready: Option<regia_render::FrameRenderer>,
+    viewport_failed: bool,
+    viewport_status: MainViewportWarmStatus,
 }
 
 fn slot() -> &'static (Mutex<Slot>, Condvar) {
@@ -112,6 +146,207 @@ fn slot() -> &'static (Mutex<Slot>, Condvar) {
 
 fn lock() -> std::sync::MutexGuard<'static, Slot> {
     slot().0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ensures `world` holds a started [`regia_render::PipelineWarmQueue`] matching `device` and
+/// registers the editor's pane colour format (`Rgba8Unorm`) so `VfxRuntimePlugin` and render-core
+/// warm jobs build off the UI thread instead of blocking the first frame (KIF-1153).
+pub fn ensure_warm_queue(world: &mut World, device: &RenderDevice) -> regia_render::PipelineWarmQueue {
+    regia_render::pipeline_warm::register_warm_target(WARM_FORMAT, 1);
+    if let Some(existing) = world
+        .get_resource::<regia_render::PipelineWarmQueue>()
+        .filter(|q| {
+            q.is_started()
+                && !q.is_shutting_down()
+                && q.live_workers() > 0
+                && q.device_id() == Some(device.device_id())
+        })
+        .cloned()
+    {
+        return existing;
+    }
+    let threads = regia_render::boot_threads().clamp(1, 4);
+    let queue = regia_render::PipelineWarmQueue::new(threads);
+    queue.start(device);
+    world.insert_resource(queue.clone());
+    queue
+}
+
+/// `PreUpdate` system: installs a started [`regia_render::PipelineWarmQueue`] whenever a
+/// [`RenderDevice`] is present so `VfxRuntimePlugin` in `Update` always builds its VFX context
+/// off the UI thread.
+pub fn ensure_warm_queue_system(world: &mut World) {
+    if let Some(device) = world.get_resource::<RenderDevice>().cloned() {
+        let _ = ensure_warm_queue(world, &device);
+    }
+}
+
+/// Adopts a finished background main-viewport warm into `world`'s [`RuntimeRenderer`], or starts
+/// one on `regia-viewport-warm` when none has run for `(device, shader_epoch)` yet (KIF-1154).
+///
+/// Returns `true` when the edit viewport is ready to draw without compiling pipelines on the UI
+/// thread, or `false` while the background warm is still running (the viewport shows a
+/// placeholder and requests a repaint).
+pub fn prepare_main_viewport(world: &mut World, device: &RenderDevice) -> bool {
+    if !world.contains_resource::<RuntimeRenderer>() {
+        return true;
+    }
+    let _ = ensure_warm_queue(world, device);
+    let id = device.device_id();
+    let epoch = regia_render::shader_reload::shader_epoch();
+    if world
+        .get_resource::<MainViewportAdopted>()
+        .is_some_and(|adopted| adopted.device_id == id && adopted.shader_epoch == epoch)
+    {
+        return true;
+    }
+    let action = {
+        let mut slot = lock();
+        let same = slot.viewport_key == Some((id, epoch));
+        if same && let Some(warmed) = slot.viewport_ready.take() {
+            slot.viewport_status.state = PlayWarmState::Idle;
+            slot.viewport_status.adopted += 1;
+            // Re-keep a ready copy? Once adopted into the edit world's RuntimeRenderer,
+            // MainViewportAdopted marks this world ready; another world on the same device can
+            // warm again quickly from the driver cache.
+            slot.viewport_key = None;
+            MainViewportAction::Adopt(Box::new(warmed))
+        } else if same && slot.viewport_running {
+            MainViewportAction::Warming
+        } else if same && slot.viewport_failed {
+            MainViewportAction::Fallback
+        } else {
+            slot.viewport_ready = None;
+            slot.viewport_key = Some((id, epoch));
+            slot.viewport_running = true;
+            slot.threads += 1;
+            slot.viewport_failed = false;
+            slot.viewport_status.state = PlayWarmState::Warming;
+            slot.viewport_status.warms += 1;
+            MainViewportAction::Start
+        }
+    };
+    match action {
+        MainViewportAction::Adopt(mut warmed) => {
+            if let Some(mut runtime) = world.get_resource_mut::<RuntimeRenderer>() {
+                let _ = runtime.0.adopt_warm_pipelines(&mut warmed);
+            }
+            drop(warmed);
+            world.insert_resource(MainViewportAdopted {
+                device_id: id,
+                shader_epoch: epoch,
+            });
+            true
+        }
+        MainViewportAction::Warming => false,
+        MainViewportAction::Fallback => {
+            world.insert_resource(MainViewportAdopted {
+                device_id: id,
+                shader_epoch: epoch,
+            });
+            true
+        }
+        MainViewportAction::Start => {
+            let _span = tracing::info_span!(target: "regia_editor", "viewport_warm_extract").entered();
+            let (_, look) = warm_frames(world);
+            let device = device.clone();
+            let spawned = regia_platform::GpuWorkerBuilder::new("regia-viewport-warm")
+                .spawn(move |_| run_main_viewport(&device, epoch, &look));
+            if let Err(err) = spawned {
+                tracing::warn!(target: "regia_editor", "the main viewport warm did not start: {err}");
+                finish_main_viewport(id, epoch, None, Some(err.to_string()), 0.0, 0);
+                world.insert_resource(MainViewportAdopted {
+                    device_id: id,
+                    shader_epoch: epoch,
+                });
+                return true;
+            }
+            false
+        }
+    }
+}
+
+enum MainViewportAction {
+    Adopt(Box<regia_render::FrameRenderer>),
+    Warming,
+    Fallback,
+    Start,
+}
+
+fn run_main_viewport(device: &RenderDevice, epoch: u64, look: &EditorLookFrame) {
+    let _span = tracing::info_span!(target: "regia_editor", "viewport_warm").entered();
+    let started = Instant::now();
+    let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+    let mut renderer = regia_render::FrameRenderer::new();
+    let result = (|| -> Result<(), regia_render::RenderError> {
+        let _blocking = regia_render::pipeline_warm::blocking_scope();
+        regia_render::pipeline_warm::warm_decal_receiver(device)?;
+        crate::picking::prewarm(device);
+        for _ in 0..2 {
+            crate::render::draw_editor_look(device, &mut renderer, look, WARM_SIZE[0], WARM_SIZE[1])?;
+        }
+        renderer.prewarm_decals(device)?;
+        renderer.settle_material_graphs();
+        renderer.camera_cut();
+        device.wait_idle()
+    })();
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    let pipelines = regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before);
+    match result {
+        Ok(()) => {
+            tracing::info!(
+                target: "regia_editor",
+                "main viewport warmed off the UI thread: {pipelines} pipelines in {ms:.0} ms"
+            );
+            finish_main_viewport(device.device_id(), epoch, Some(renderer), None, ms, pipelines);
+        }
+        Err(err) => {
+            tracing::warn!(target: "regia_editor", "the main viewport warm failed: {err}");
+            finish_main_viewport(
+                device.device_id(),
+                epoch,
+                None,
+                Some(err.to_string()),
+                ms,
+                pipelines,
+            );
+        }
+    }
+}
+
+fn finish_main_viewport(
+    device: u64,
+    epoch: u64,
+    renderer: Option<regia_render::FrameRenderer>,
+    error: Option<String>,
+    ms: f32,
+    pipelines: u64,
+) {
+    let (mutex, changed) = slot();
+    let mut slot = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.threads = slot.threads.saturating_sub(1);
+    // A warm that a newer shader epoch or another device replaced says nothing about the current one.
+    if slot.viewport_key == Some((device, epoch)) {
+        slot.viewport_running = false;
+        slot.viewport_status.state = if renderer.is_some() {
+            PlayWarmState::Ready
+        } else {
+            PlayWarmState::Idle
+        };
+        slot.viewport_failed = renderer.is_none();
+        slot.viewport_ready = renderer;
+        slot.viewport_status.last_ms = Some(ms);
+        slot.viewport_status.last_pipelines = Some(pipelines);
+        slot.viewport_status.last_error = error;
+    }
+    drop(slot);
+    changed.notify_all();
+}
+
+/// The main-viewport warm's state and counters now.
+#[must_use]
+pub fn main_viewport_status() -> MainViewportWarmStatus {
+    lock().viewport_status.clone()
 }
 
 /// Once per edit frame (the editor's `Update`, windowed and headless): starts a warm when the edit
@@ -125,12 +360,14 @@ pub fn tick(world: &mut World) {
     let Some(device) = world.get_resource::<RenderDevice>().cloned() else {
         return;
     };
+    let _ = ensure_warm_queue(world, &device);
     if world
         .get_resource::<crate::pie::PieStatus>()
         .is_some_and(|status| status.mode.is_some())
     {
         return;
     }
+    let _ = prepare_main_viewport(world, &device);
     tick_decals(world, &device);
     let id = device.device_id();
     {
@@ -144,6 +381,7 @@ pub fn tick(world: &mut World) {
         slot.ready = None;
         slot.device = Some(id);
         slot.running = true;
+        slot.threads += 1;
         slot.spent = false;
         slot.status.state = PlayWarmState::Warming;
         slot.status.warms += 1;
@@ -244,6 +482,7 @@ fn warm_views(
     renderer.set_morph_instances(&frame.morphs);
     renderer.set_lights_views(&frame.lights_views);
     renderer.set_mask_decals(&frame.mask_decals);
+    renderer.set_weathering(&frame.weathering);
     let mut split = frame.clone();
     let [width, height] = WARM_SIZE;
     let Some(view) = frame.views.first() else {
@@ -267,6 +506,9 @@ fn warm_views(
     for _ in 0..2 {
         crate::render::draw_editor_look(device, renderer, look, width, height)?;
     }
+    crate::picking::prewarm(device);
+    renderer.prewarm_decals(device)?;
+    renderer.settle_material_graphs();
     // The first play frame starts without the warm frames' history, like a fresh renderer's.
     renderer.camera_cut();
     device.wait_idle()
@@ -302,18 +544,20 @@ fn finish(
 ) {
     let (mutex, changed) = slot();
     let mut slot = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    slot.running = false;
+    slot.threads = slot.threads.saturating_sub(1);
+    // A warm of a device the editor no longer draws with says nothing about the current one.
     if slot.device == Some(device) {
+        slot.running = false;
         slot.status.state = if ready.is_some() {
             PlayWarmState::Ready
         } else {
             PlayWarmState::Idle
         };
         slot.ready = ready;
+        slot.status.last_ms = Some(ms);
+        slot.status.last_pipelines = Some(pipelines);
+        slot.status.last_error = error;
     }
-    slot.status.last_ms = Some(ms);
-    slot.status.last_pipelines = Some(pipelines);
-    slot.status.last_error = error;
     drop(slot);
     changed.notify_all();
 }
@@ -412,11 +656,12 @@ fn tick_decals(world: &mut World, device: &RenderDevice) {
     }
 }
 
-/// Blocks until no warm runs (for the agent's waits and tests; never call it from a UI frame).
+/// Blocks until no warm runs (for the agent's waits, a rehearsed device loss and tests; never call it
+/// from a UI frame that goes on).
 pub fn wait_idle() {
     let (mutex, changed) = slot();
     let mut slot = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    while slot.running || slot.decal_running > 0 {
+    while slot.threads > 0 || slot.decal_running > 0 {
         slot = changed
             .wait(slot)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -443,6 +688,7 @@ fn warm_frames(world: &mut World) -> (ExtractedFrame, EditorLookFrame) {
         camera: regia_render::ExtractedCamera {
             eye: view.eye.to_array(),
             target: view.target.to_array(),
+            up: [0.0, 1.0, 0.0],
             fov_y: view.fov_y,
             near: view.near,
             far: view.far,
@@ -477,13 +723,76 @@ fn game_camera_post(world: &World) -> PostSettings {
         post.lut = Some(lut);
     }
     regia_render::gate_lens_effects(&mut post, &settings.profile);
+    regia_render::gate_local_tone(&mut post, &settings.profile);
     post
 }
 
 #[cfg(test)]
 mod tests {
-    use super::warm_components;
+    use super::{ExtractedFrame, RenderDevice, RuntimeRenderer, ViewKind, ViewportLayout, warm_components};
     use std::cell::Cell;
+    use std::sync::Mutex;
+
+    /// Held for the whole body of the two tests that drive the process-global `play_warm` slot. Each
+    /// needs a cold device of its own instead of the shared one, so no two such
+    /// devices are created or dropped at the same time (ADR-1439).
+    static SERIAL_GPU: Mutex<()> = Mutex::new(());
+
+    /// A main-viewport warm that ends after its shader epoch passed touches nothing of the warm that
+    /// replaced it: not its running flag (a third warm would start) and not what the status shows.
+    #[test]
+    fn a_stale_viewport_warm_leaves_the_newer_one_running() {
+        let _guard = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (device, epoch) = (u64::MAX, 7);
+        let before = std::mem::take(&mut *super::lock());
+        {
+            let mut slot = super::lock();
+            slot.viewport_key = Some((device, epoch + 1));
+            slot.viewport_running = true;
+            slot.threads = 2;
+            slot.viewport_status.state = super::PlayWarmState::Warming;
+            slot.viewport_status.last_error = Some("newer".into());
+        }
+        super::finish_main_viewport(device, epoch, None, Some("old".into()), 1.0, 2);
+        let stale = {
+            let slot = super::lock();
+            assert_eq!(slot.threads, 1, "the ended thread is not waited for");
+            (
+                slot.viewport_running,
+                slot.viewport_failed,
+                slot.viewport_status.clone(),
+            )
+        };
+        super::finish_main_viewport(device, epoch + 1, None, Some("own".into()), 1.0, 2);
+        let own = std::mem::replace(&mut *super::lock(), before);
+        assert!(stale.0, "the newer warm still runs");
+        assert!(!stale.1);
+        assert!(matches!(stale.2.state, super::PlayWarmState::Warming));
+        assert_eq!(stale.2.last_error.as_deref(), Some("newer"));
+        assert_eq!(stale.2.last_ms, None);
+        assert!(!own.viewport_running && own.viewport_failed && own.threads == 0);
+        assert_eq!(own.viewport_status.last_error.as_deref(), Some("own"));
+    }
+
+    /// The play warm has the same rule for a warm of a device the editor no longer draws with.
+    #[test]
+    fn a_play_warm_of_another_device_leaves_the_current_one_running() {
+        let _guard = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = std::mem::take(&mut *super::lock());
+        {
+            let mut slot = super::lock();
+            slot.device = Some(u64::MAX);
+            slot.running = true;
+        }
+        super::finish(u64::MAX - 1, None, Some("old".into()), 1.0, 2);
+        let after = std::mem::replace(&mut *super::lock(), before);
+        assert!(after.running, "the current warm still runs");
+        assert_eq!(after.status.last_error, None);
+    }
 
     #[test]
     fn receiver_warm_failure_aborts_the_camera_warm() {
@@ -503,5 +812,250 @@ mod tests {
             assert_eq!(result, expected);
             assert_eq!(calls.get(), expected_calls);
         }
+    }
+
+    fn editor_app_for_warm_test(device: RenderDevice) -> regia_app::App {
+        let mut app = regia_app::App::new();
+        app.add_plugins((
+            regia_scene::ScenePlugin,
+            regia_vfx::VfxPlugin,
+            regia_vfx::VfxRuntimePlugin,
+        ));
+        regia_render::register_render_types(&mut app);
+        crate::mesh_source::register_level_types(app.world_mut());
+        app.insert_resource(device)
+            .init_resource::<RuntimeRenderer>()
+            .init_resource::<ExtractedFrame>()
+            .init_resource::<ViewportLayout>()
+            .init_resource::<crate::viewport::EditorCamera>()
+            .init_resource::<crate::pie::PieStatus>()
+            .init_resource::<crate::command::UndoStack>()
+            .init_resource::<crate::selection::Selection>()
+            .init_resource::<crate::viewport::GizmoState>()
+            .init_resource::<crate::viewport::ViewportSettings>()
+            .init_resource::<crate::pie::PieRequests>()
+            .init_resource::<crate::prefab_edit::PrefabEditMode>()
+            .insert_resource(crate::agent_ext::EditorProject { root: None })
+            .add_systems(regia_app::PreUpdate, super::ensure_warm_queue_system)
+            .add_systems(regia_app::Update, super::tick);
+        let open = crate::level_io::new_level(app.world_mut());
+        app.world_mut().insert_resource(open);
+        app
+    }
+
+    /// KIF-1153 & KIF-1154: on a fresh cold device, the editor's first UI frame (running
+    /// `app.update()` + `EditorShell::ui`) must create 0 pipelines on the UI thread (no VFX
+    /// context, no translucent-shadow set, no main-viewport forward pipelines), and after the
+    /// background warm settles, the first live rendered viewport frame must also create 0
+    /// pipelines on the UI thread.
+    #[test]
+    fn kib_scene_prewarm_content_kif_1153_1154_first_ui_frame_zero_pipelines() {
+        let _guard = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = regia_test_utils::unique_temp_dir("kib-editor-first-ui");
+        std::fs::create_dir_all(dir.join("levels")).expect("levels");
+        let device = RenderDevice::headless().expect("cold headless device");
+        let mut app = editor_app_for_warm_test(device.clone());
+        let mut shell = crate::shell::EditorShell::new(Some(device.clone()), Some(dir.clone()));
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let before_first = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        app.update();
+        let mut out1 = ctx.run_ui(raw.clone(), |ui| shell.ui(ui, app.world_mut(), None));
+        out1.textures_delta.clear();
+        let first_frame_created =
+            regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before_first);
+
+        assert_eq!(
+            first_frame_created, 0,
+            "first editor UI frame compiled {first_frame_created} pipeline(s) on the UI thread"
+        );
+
+        // Wait for background warm (main viewport + play + decals + VFX queue).
+        super::wait_idle();
+        if let Some(queue) = app
+            .world()
+            .get_resource::<regia_render::PipelineWarmQueue>()
+            .cloned()
+        {
+            assert!(
+                queue.wait_tier(
+                    regia_render::WarmTier::Optional,
+                    std::time::Duration::from_secs(120)
+                ),
+                "warm queue timed out"
+            );
+        }
+
+        // Next UI frame renders the live viewport: still 0 pipelines on the UI thread.
+        let before_live = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        app.update();
+        let mut out2 = ctx.run_ui(raw, |ui| shell.ui(ui, app.world_mut(), None));
+        out2.textures_delta.clear();
+        let live_frame_created =
+            regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before_live);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            live_frame_created, 0,
+            "first live viewport frame after warm compiled {live_frame_created} pipeline(s) on the UI thread"
+        );
+    }
+
+    /// KIF-0644: after editor warm settles, the first Play, Simulate, split-screen Play, and
+    /// Create/Decal/VFX frames must compile 0 pipelines on the UI thread.
+    #[test]
+    fn kib_scene_prewarm_content_kif_0644_play_simulate_split_create_zero_ui_pipelines() {
+        let _guard = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = RenderDevice::headless().expect("cold headless device");
+        let mut app = editor_app_for_warm_test(device.clone());
+        let camera = app.world().resource::<crate::viewport::EditorCamera>().clone();
+        let pane_req = |ids: bool| crate::render::PaneRequest {
+            pane: 0,
+            kind: ViewKind::Perspective,
+            camera: camera.clone(),
+            width: 256,
+            height: 144,
+            ids,
+            warm_frames: 0,
+            debug_view: regia_render::DebugViewMode::Lit,
+            reference: None,
+        };
+
+        let settle_warm = |app: &mut regia_app::App| {
+            app.update();
+            super::wait_idle();
+            if let Some(queue) = app
+                .world()
+                .get_resource::<regia_render::PipelineWarmQueue>()
+                .cloned()
+            {
+                assert!(
+                    queue.wait_tier(
+                        regia_render::WarmTier::Optional,
+                        std::time::Duration::from_secs(120)
+                    ),
+                    "warm queue timed out"
+                );
+            }
+            app.update();
+        };
+
+        // Warm once for the edit world and the first play session.
+        settle_warm(&mut app);
+
+        // 1. Play (1 player).
+        let adopted_before = super::status().adopted;
+        let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        let mut play = crate::pie::start_play_with(
+            app.world_mut(),
+            None,
+            crate::pie::PlayOptions {
+                kind: crate::pie::PlayKind::Play,
+                players: 1,
+                ..Default::default()
+            },
+        )
+        .expect("start Play");
+        let _ = crate::render::render_pane_gpu(&device, play.app.world_mut(), &pane_req(false))
+            .expect("Play frame");
+        let play_created =
+            regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before);
+        crate::pie::stop_play(play);
+        assert_eq!(
+            super::status().adopted,
+            adopted_before + 1,
+            "Play must adopt the warmed renderer"
+        );
+        assert_eq!(
+            play_created, 0,
+            "first Play frame compiled {play_created} pipeline(s) on the UI thread"
+        );
+
+        // Re-arm play warm for Simulate.
+        settle_warm(&mut app);
+
+        // 2. Simulate.
+        let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        let mut sim = crate::pie::start_play_with(
+            app.world_mut(),
+            None,
+            crate::pie::PlayOptions {
+                kind: crate::pie::PlayKind::Simulate,
+                players: 1,
+                ..Default::default()
+            },
+        )
+        .expect("start Simulate");
+        let _ = crate::render::render_pane_gpu(&device, sim.app.world_mut(), &pane_req(false))
+            .expect("Simulate frame");
+        let sim_created =
+            regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before);
+        crate::pie::stop_play(sim);
+        assert_eq!(
+            sim_created, 0,
+            "first Simulate frame compiled {sim_created} pipeline(s) on the UI thread"
+        );
+
+        // Re-arm play warm for 2-player split-screen Play.
+        settle_warm(&mut app);
+
+        // 3. Split-screen (2 players).
+        let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        let mut split = crate::pie::start_play_with(
+            app.world_mut(),
+            None,
+            crate::pie::PlayOptions {
+                kind: crate::pie::PlayKind::Play,
+                players: 2,
+                ..Default::default()
+            },
+        )
+        .expect("start Split-screen");
+        let _ = crate::render::render_pane_gpu(&device, split.app.world_mut(), &pane_req(false))
+            .expect("Split-screen frame");
+        let split_created =
+            regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before);
+        crate::pie::stop_play(split);
+        assert_eq!(
+            split_created, 0,
+            "first split-screen Play frame compiled {split_created} pipeline(s) on the UI thread"
+        );
+
+        // 4. Create -> Decal + Shape + VFX Emitter in edit world (with ID pass).
+        settle_warm(&mut app);
+        let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        app.world_mut().spawn((
+            regia_scene::prelude::Name::new("CreatedDecal"),
+            regia_scene::prelude::Transform::default(),
+            regia_vfx::StaticDecal::default(),
+        ));
+        app.world_mut().spawn((
+            regia_scene::prelude::Name::new("CreatedCube"),
+            regia_scene::prelude::Transform::default(),
+            regia_render::MeshSource {
+                mesh: "builtin:cube".into(),
+                material: String::new(),
+            },
+        ));
+        app.update();
+        let _ = crate::render::render_pane_gpu(&device, app.world_mut(), &pane_req(true))
+            .expect("Create/Decal/VFX frame");
+        let create_created =
+            regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before);
+        assert_eq!(
+            create_created, 0,
+            "first Create/Decal/VFX draw compiled {create_created} pipeline(s) on the UI thread"
+        );
     }
 }

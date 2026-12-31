@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `regia release verify|diff|upload-plan|sign|upload` (ADR-8557, ADR-8687, ADR-8846).
+//! `regia release verify|diff|upload-plan|sign|upload|evidence` (ADR-8557, ADR-8687, ADR-8846, ADR-16774).
 //!
 //! `verify` checks a release directory against its manifests and, when a `.sig` is present,
 //! its Ed25519 signature. `diff` compares two releases. `upload-plan` prints an ordered plan
 //! and does not contact a host. `sign` writes a detached signature. `upload` copies the plan
-//! through a filesystem backend or runs a configured hosting CLI (ADR-8846). `--json` documents use schema 1. Error codes are listed in
-//! `book/agents/release-verify-diff.md` and `book/agents/release-sign.md`.
+//! through a filesystem backend or runs a configured hosting CLI (ADR-8846). `evidence` records and checks the
+//! results of the release scenarios, and `upload` refuses a release whose evidence is missing, stale or
+//! mismatched. `--json` documents use schema 1. Error codes are listed in `book/agents/release-verify-diff.md`,
+//! `book/agents/release-sign.md` and `book/agents/release-evidence.md`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use regia_release_chunks::{
-    BackendSpec, ChunkError, CliBackend, DiffOptions, FsBackend, UploadCliConfig, UploadPlanOptions,
-    VerifyOptions, cli_dry_run, diff_release, format_markdown, format_text, parse_backend, resolve_secrets,
+    BackendSpec, CATALOG_FILE, ChunkError, CliBackend, DiffOptions, FsBackend, ScenarioResult,
+    UploadCliConfig, UploadPlanOptions, VerifyOptions, check_evidence, cli_dry_run, diff_release,
+    format_markdown, format_text, gate_evidence, parse_backend, record_evidence, resolve_secrets,
     sign_release, upload_plan_with, upload_with_backend, verify_release,
 };
 use serde_json::{Value, json};
@@ -24,7 +27,7 @@ pub const JSON_SCHEMA: u32 = 1;
 /// `regia release` subcommands.
 #[derive(Debug, Subcommand)]
 #[command(
-    after_long_help = "usage: regia release <COMMAND>\n\nExamples:\n  regia release verify DIR\n  regia release verify DIR --deep --require-signature --json\n  regia release diff OLD NEW\n  regia release upload-plan DIR\n  regia release sign DIR --key KEY --date YYYY-MM-DD\n  regia release upload DIR --backend fs:DEST\n  regia release upload DIR --backend cli:host.toml --dry-run\n\nExit codes:\n  verify exits 0 when the directory is clean and 1 when a check fails\n  diff exits 0 after it prints, including when the two releases differ\n  diff and upload-plan exit 2 when an input cannot be read\n  sign and upload exit 0 after they finish and 2 when an input cannot be used\n"
+    after_long_help = "usage: regia release <COMMAND>\n\nExamples:\n  regia release verify DIR\n  regia release verify DIR --deep --require-signature --json\n  regia release diff OLD NEW\n  regia release upload-plan DIR\n  regia release sign DIR --key KEY --date YYYY-MM-DD\n  regia release upload DIR --backend fs:DEST\n  regia release upload DIR --backend cli:host.toml --dry-run\n  regia release evidence record DIR --scenario fresh-install --result pass\n  regia release evidence check DIR\n\nExit codes:\n  verify exits 0 when the directory is clean and 1 when a check fails\n  diff exits 0 after it prints, including when the two releases differ\n  diff and upload-plan exit 2 when an input cannot be read\n  sign and upload exit 0 after they finish and 2 when an input cannot be used; upload also exits 2 when the release evidence is refused\n  evidence check exits 0 when the evidence is complete, 1 when it is refused and 2 when an input cannot be read\n"
 )]
 pub enum ReleaseCommand {
     /// Check manifests against the files. `--deep` also checks archive members.
@@ -37,6 +40,62 @@ pub enum ReleaseCommand {
     Sign(SignArgs),
     /// Upload the plan into `fs:<dir>`, or through the hosting CLI of `cli:<config.toml>`.
     Upload(ReleaseUploadArgs),
+    /// Record and check the results of the release scenarios.
+    #[command(subcommand)]
+    Evidence(EvidenceCommand),
+}
+
+/// `regia release evidence` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum EvidenceCommand {
+    /// Record the result of one scenario for the files in a release directory.
+    Record(EvidenceRecordArgs),
+    /// Refuse a release whose evidence is missing, stale or does not match its files.
+    Check(EvidenceCheckArgs),
+}
+
+/// `--result` of `regia release evidence record`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EvidenceResult {
+    /// The scenario passed.
+    Pass,
+    /// The scenario failed.
+    Fail,
+}
+
+/// `regia release evidence record`.
+#[derive(Debug, Args)]
+pub struct EvidenceRecordArgs {
+    /// Release directory.
+    pub dir: PathBuf,
+    /// Scenario name in the catalog.
+    #[arg(long)]
+    pub scenario: String,
+    /// Outcome of the scenario.
+    #[arg(long, value_enum)]
+    pub result: EvidenceResult,
+    /// Release file the scenario ran against. Repeat the flag. Empty means every listed file.
+    #[arg(long = "artifact")]
+    pub artifact: Vec<String>,
+    /// Scenario catalog.
+    #[arg(long, default_value = CATALOG_FILE)]
+    pub scenarios: PathBuf,
+    /// Print the JSON document on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// `regia release evidence check`.
+#[derive(Debug, Args)]
+pub struct EvidenceCheckArgs {
+    /// Release directory.
+    pub dir: PathBuf,
+    /// Scenario catalog.
+    #[arg(long, default_value = CATALOG_FILE)]
+    pub scenarios: PathBuf,
+    /// Print the JSON document on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// `regia release verify`.
@@ -134,6 +193,13 @@ pub struct ReleaseUploadArgs {
     /// Override a `vars` value of a `cli:` config, `key=value`. Repeat the flag.
     #[arg(long = "var")]
     pub var: Vec<String>,
+    /// Scenario catalog the release evidence is checked against before anything is uploaded.
+    /// Default: `release-scenarios.toml` in the working directory, when it exists.
+    #[arg(long)]
+    pub scenarios: Option<PathBuf>,
+    /// Refuse the upload when there is no scenario catalog, instead of skipping the evidence check.
+    #[arg(long, default_value_t = false)]
+    pub require_evidence: bool,
     /// Print the JSON document on stdout.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -143,7 +209,8 @@ pub struct ReleaseUploadArgs {
 ///
 /// Verify exits 0 when the report is clean and 1 when it names problems, including a missing
 /// directory. Diff exits 0 after printing, even when the releases differ. Diff, upload-plan,
-/// sign and upload exit 2 when an input cannot be used.
+/// sign and upload exit 2 when an input cannot be used, and upload when the evidence is refused.
+/// Evidence check exits 1 when it names problems.
 pub fn run(command: &ReleaseCommand) -> ExitCode {
     match command {
         ReleaseCommand::Verify(args) => run_verify(args),
@@ -151,6 +218,8 @@ pub fn run(command: &ReleaseCommand) -> ExitCode {
         ReleaseCommand::UploadPlan(args) => run_upload_plan(args),
         ReleaseCommand::Sign(args) => run_sign(args),
         ReleaseCommand::Upload(args) => run_upload(args),
+        ReleaseCommand::Evidence(EvidenceCommand::Record(args)) => run_evidence_record(args),
+        ReleaseCommand::Evidence(EvidenceCommand::Check(args)) => run_evidence_check(args),
     }
 }
 
@@ -234,6 +303,61 @@ fn run_sign(args: &SignArgs) -> ExitCode {
     }
 }
 
+fn run_evidence_record(args: &EvidenceRecordArgs) -> ExitCode {
+    let result = match args.result {
+        EvidenceResult::Pass => ScenarioResult::Pass,
+        EvidenceResult::Fail => ScenarioResult::Fail,
+    };
+    match record_evidence(&args.dir, &args.scenarios, &args.scenario, result, &args.artifact) {
+        Ok(recorded) => {
+            if args.json {
+                let body = json!({
+                    "file": recorded.file.display().to_string(),
+                    "scenario": args.scenario,
+                    "result": result,
+                    "artifacts": recorded.artifacts,
+                    "dropped": recorded.dropped,
+                });
+                print_json(&envelope("release evidence record", body, true));
+            } else {
+                println!(
+                    "recorded {} for {} file(s) in {}",
+                    args.scenario,
+                    recorded.artifacts,
+                    recorded.file.display()
+                );
+                for name in &recorded.dropped {
+                    println!("dropped {name}: it was recorded for another tag or commit");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail("release evidence record", args.json, &err),
+    }
+}
+
+fn run_evidence_check(args: &EvidenceCheckArgs) -> ExitCode {
+    match check_evidence(&args.dir, &args.scenarios) {
+        Ok(report) => {
+            if args.json {
+                print_json(&envelope(
+                    "release evidence check",
+                    report.to_value(),
+                    report.ok(),
+                ));
+            } else {
+                println!("{}", report.render_human());
+            }
+            if report.ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(err) => fail("release evidence check", args.json, &err),
+    }
+}
+
 fn run_upload(args: &ReleaseUploadArgs) -> ExitCode {
     match upload_document(args, &|name| std::env::var(name).ok()) {
         Ok((body, lines)) => {
@@ -250,9 +374,38 @@ fn run_upload(args: &ReleaseUploadArgs) -> ExitCode {
     }
 }
 
+/// [`upload_plan_document`] behind the evidence gate: a refused release creates no backend, contacts no host
+/// and prints no plan, in a dry run too. A release without a catalog says that nothing was checked.
+fn upload_document(
+    args: &ReleaseUploadArgs,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Value, Vec<String>), ChunkError> {
+    let default = Path::new(CATALOG_FILE);
+    let catalog = args
+        .scenarios
+        .as_deref()
+        .or_else(|| default.is_file().then_some(default));
+    let evidence = gate_evidence(&args.dir, catalog, args.require_evidence)?;
+    let (mut body, mut lines) = upload_plan_document(args, lookup)?;
+    lines.insert(
+        0,
+        evidence.as_ref().map_or_else(
+            || format!("release evidence not checked: no scenario catalog ({CATALOG_FILE})"),
+            |report| report.render_human(),
+        ),
+    );
+    if let Some(map) = body.as_object_mut() {
+        map.insert(
+            "evidence".into(),
+            evidence.map_or(Value::Null, |report| report.to_value()),
+        );
+    }
+    Ok((body, lines))
+}
+
 /// The `release upload` JSON body and its text lines. `lookup` reads environment variables
 /// (credentials of a `cli:` backend, ADR-8846). Every line and field is already redacted.
-fn upload_document(
+fn upload_plan_document(
     args: &ReleaseUploadArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(Value, Vec<String>), ChunkError> {
@@ -549,6 +702,8 @@ mod tests {
             dry_run: true,
             retries: 3,
             var: Vec::new(),
+            scenarios: None,
+            require_evidence: false,
             json: true,
         }));
         assert_eq!(code, ExitCode::from(2));
@@ -582,6 +737,8 @@ mod tests {
             dry_run,
             retries: 3,
             var: var.iter().map(|v| (*v).to_string()).collect(),
+            scenarios: None,
+            require_evidence: false,
             json: true,
         }
     }
@@ -680,5 +837,106 @@ mod tests {
             &[],
         )));
         assert_eq!(code, ExitCode::from(2));
+    }
+
+    /// A release with one listed file and a catalog of two scenarios, `a` recorded.
+    fn evidence_release(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch(tag);
+        std::fs::write(dir.join("core.tar.zst"), b"chunk").expect("chunk");
+        let digest = regia_release_chunks::release_checksum(&dir.join("core.tar.zst")).expect("hash");
+        std::fs::write(
+            dir.join("manifest-demo.json"),
+            format!(
+                "{{\"format\":1,\"tag\":\"r1\",\"chunks\":[{{\"asset\":\"core.tar.zst\",\"sha256\":\"{digest}\"}}]}}\n"
+            ),
+        )
+        .expect("manifest");
+        let catalog = scratch(&format!("{tag}-catalog")).join(CATALOG_FILE);
+        std::fs::write(
+            &catalog,
+            "release_scenarios = 1\n[[scenario]]\nname = \"a\"\n[[scenario]]\nname = \"b\"\n",
+        )
+        .expect("catalog");
+        assert_eq!(record(&dir, &catalog, "a"), ExitCode::SUCCESS);
+        (dir, catalog)
+    }
+
+    fn record(dir: &Path, catalog: &Path, scenario: &str) -> ExitCode {
+        run(&ReleaseCommand::Evidence(EvidenceCommand::Record(
+            EvidenceRecordArgs {
+                dir: dir.to_path_buf(),
+                scenario: scenario.to_string(),
+                result: EvidenceResult::Pass,
+                artifact: Vec::new(),
+                scenarios: catalog.to_path_buf(),
+                json: true,
+            },
+        )))
+    }
+
+    fn check(dir: &Path, catalog: &Path) -> ExitCode {
+        run(&ReleaseCommand::Evidence(EvidenceCommand::Check(
+            EvidenceCheckArgs {
+                dir: dir.to_path_buf(),
+                scenarios: catalog.to_path_buf(),
+                json: false,
+            },
+        )))
+    }
+
+    fn fs_args(dir: &Path, dest: &Path, catalog: Option<&Path>) -> ReleaseUploadArgs {
+        ReleaseUploadArgs {
+            dir: dir.to_path_buf(),
+            backend: format!("fs:{}", dest.display()),
+            dry_run: false,
+            retries: 1,
+            var: Vec::new(),
+            scenarios: catalog.map(Path::to_path_buf),
+            require_evidence: false,
+            json: true,
+        }
+    }
+
+    #[test]
+    fn upload_refuses_a_release_with_one_scenario_missing_or_a_foreign_digest() {
+        let (dir, catalog) = evidence_release("evidence-gate");
+        let dest = scratch("evidence-dest").join("published");
+        let args = fs_args(&dir, &dest, Some(&catalog));
+        let err = upload_document(&args, &|_| None).expect_err("b has no result");
+        assert_eq!(err.code, "evidence_scenario_missing");
+        assert!(!dest.exists(), "a refused release creates no destination");
+        assert_eq!(run(&ReleaseCommand::Upload(args)), ExitCode::from(2));
+        assert_eq!(check(&dir, &catalog), ExitCode::from(1));
+
+        assert_eq!(record(&dir, &catalog, "b"), ExitCode::SUCCESS);
+        assert_eq!(check(&dir, &catalog), ExitCode::SUCCESS);
+        let args = fs_args(&dir, &dest, Some(&catalog));
+        let file = dir.join("release-evidence.json");
+        let good = std::fs::read_to_string(&file).expect("evidence");
+        let digest = regia_release_chunks::release_checksum(&dir.join("core.tar.zst")).expect("hash");
+        std::fs::write(&file, good.replace(&digest, &"0".repeat(64))).expect("foreign digest");
+        let err = upload_document(&args, &|_| None).expect_err("not the manifest's digest");
+        assert_eq!(err.code, "evidence_digest_mismatch");
+        assert!(!dest.exists());
+
+        std::fs::write(&file, good).expect("restore");
+        let (body, _) = upload_document(&args, &|_| None).expect("complete evidence uploads");
+        assert_eq!(body["evidence"]["ok"], json!(true));
+        assert_eq!(body["published"], json!(true));
+        assert!(dest.join("core.tar.zst").is_file());
+    }
+
+    #[test]
+    fn upload_without_a_catalog_says_nothing_was_checked_and_can_refuse() {
+        let (dir, _) = cli_release("evidence-none");
+        let dest = scratch("evidence-none-dest").join("published");
+        let mut args = fs_args(&dir, &dest, None);
+        args.dry_run = true;
+        let (body, lines) = upload_document(&args, &|_| None).expect("no catalog");
+        assert_eq!(body["evidence"], Value::Null);
+        assert!(lines[0].contains("not checked"), "{lines:?}");
+        args.require_evidence = true;
+        let err = upload_document(&args, &|_| None).expect_err("required");
+        assert_eq!(err.code, "evidence_no_catalog");
     }
 }

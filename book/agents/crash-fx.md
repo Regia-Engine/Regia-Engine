@@ -38,8 +38,10 @@ same puff total as one emitter had.
 
 **Blast front (ADR-1497).** The front's position, the camera shake, a dust wall lifted along its
 path out to about 440 m at 250 t, and the gust it drags across the grass and tree snow past that
-all run on one `distance / 343` clock: see [Crash blast front](crash-blast-front.md)
+all run on one front clock: see [Crash blast front](crash-blast-front.md)
 (`vfx.blast_gust`, `gust_sites`).
+With `ground_dust` (and `ground_dust_look` for another drawing) the dust follows hills and valleys: see
+[Blast dust that follows the ground](crash-ground-dust.md).
 
 **No tropes** (the showcase's physics check): debris has no flame trails and does not glow, only
 the fires carry lights, nothing outruns the blast front, and a camera shakes only when the front
@@ -124,7 +126,7 @@ an unknown effect, a non-canonical tag, a bad yield or bad times.
    1.2 s, 6 s, 15 s and 60 s (`wait_until` on the frame count): a fireball wrapped in black soot,
    a low surge spreading over the ground with dark ejecta over it, then a mushroom cap standing
    far above the ridge.
-3. `vfx.crashes`: `arrived` turns true about `distance / 343` s after `detonated`.
+3. `vfx.crashes`: `arrived` turns true `arrival_s` (`vfx.blast_gust`) after `detonated`.
 4. `vfx.stats`: the crash instances stay inside their system budgets.
 
 `samples/vfx_lab --crash-sheets <dir> [w h]` writes frames at 0.1–180 s and contact sheets for

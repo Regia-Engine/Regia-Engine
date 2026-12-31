@@ -17,22 +17,26 @@
 //!   disc irradiance (fill component), with a shadow ray each;
 //! - Lambertian bounces, cosine-sampled (albedo = base colour × (1 − metallic)), up to
 //!   `max_bounces` vertices with Russian roulette from `rr_start`; a bounce ray that escapes
-//!   adds the sky.
+//!   adds the sky;
+//! - layered participating media (`PtMedia`, ADR-16573): up to 8 active exponential or
+//!   homogeneous height layers with Rayleigh and Henyey–Greenstein phase functions, analytic
+//!   absorption, one-sample spectral MIS free-flight sampling, aerial vs non-aerial segment rules,
+//!   and `escape_distance`, validated with the same rules as `pack::pack_media`.
 //!
-//! Differences from the GPU tracer, by design: no specular lobe, textures, participating media,
-//! sky tables or emissive next-event estimation (an emitter is found by the bounce rays only), and
-//! a sky body lights a vertex as a direction, not a cone. A sky table, an equirect map or a cloud
-//! field is refused (bake those on the GPU): the CPU tracer does not apply cloud extinction, so
-//! it will not return a clear-sky bake for a scene that has one. A back face ends the path (a
-//! probe inside geometry sees nothing). The GPU quality controls of ADR-1096 are not implemented,
-//! so a description that sets `clamp_direct`, `clamp_indirect` or `firefly_threshold` (finite
-//! and above 0) or `sample_groups` above 1 is refused with a [`PtError::Scene`] message: an
-//! explicit error, not an unclamped mean with no noise estimate (ADR-5517). With them at their
-//! defaults, [`ProbeTrace::clamped`], `clamp_loss`, `suppressed_groups`, `firefly_loss` and
-//! `noise` stay at their defaults. `rays_per_probe` is clamped to 1..=4096 before the rays are
-//! traced, and `samples` is capped so that `samples × rays_per_probe` stays within 2^24, as on
-//! the GPU (whose ray counter is an f32). The random streams differ, so a CPU and a
-//! GPU bake agree in expectation, not bit for bit. The result does not depend on the thread count.
+//! Differences from the GPU tracer, by design: no specular lobe, textures, sky tables or emissive
+//! next-event estimation (an emitter is found by the bounce rays only), and a sky body lights a
+//! vertex as a direction, not a cone. A sky table, an equirect map or a cloud field is refused
+//! (bake those on the GPU): the CPU tracer does not apply cloud extinction, so it will not return
+//! a clear-sky bake for a scene that has one. A back face ends the path (a probe inside geometry
+//! sees nothing). The GPU quality controls of ADR-1096 are not implemented, so a description that
+//! sets `clamp_direct`, `clamp_indirect` or `firefly_threshold` (finite and above 0) or
+//! `sample_groups` above 1 is refused with a [`PtError::Scene`] message: an explicit error, not an
+//! unclamped mean with no noise estimate (ADR-5517). With them at their defaults,
+//! [`ProbeTrace::clamped`], `clamp_loss`, `suppressed_groups`, `firefly_loss` and `noise` stay at
+//! their defaults. `rays_per_probe` is clamped to 1..=4096 before the rays are traced, and
+//! `samples` is capped so that `samples × rays_per_probe` stays within 2^24, as on the GPU (whose
+//! ray counter is an f32). The random streams differ, so a CPU and a GPU bake agree in
+//! expectation, not bit for bit. The result does not depend on the thread count.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -45,23 +49,45 @@ use regia_core::glam::Vec3;
 
 use crate::PtError;
 use crate::bvh::{Aabb, Bvh};
+use crate::pack::MAX_MEDIUM_LAYERS;
 use crate::probe::{ProbeTrace, ProbeTraceSettings, ProbeTracer};
-use crate::scene::{PtScene, PtSky};
+use crate::scene::{PtPhase, PtScene, PtSky};
 
 /// Component slots (`regia_asset::baked_gi::GiComponent` order).
 const SUN: usize = 0;
 const SKY: usize = 1;
 const FILL: usize = 2;
 const EMISSIVE: usize = 3;
+const EXTRA_SUNS: usize = 4;
+
+/// Maximum distance integrated through participating media, metres (`MEDIUM_FAR` in `pt.wgsl`).
+const MEDIUM_FAR: f32 = 2.0e5;
+
+/// Solid-angle pdf of uniform sphere sampling for sky next-event estimation (`1 / (4π)`).
+const SKY_PDF: f32 = 1.0 / (4.0 * PI);
 
 #[cfg(test)]
 thread_local! {
     /// Worlds [`World::build`] has constructed on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static WORLD_BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 
 thread_local! {
     /// The last world built on this thread, keyed by [`PtScene::content_hash`].
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static WORLD_CACHE: RefCell<Option<(u64, Arc<World>)>> = const { RefCell::new(None) };
 }
 
@@ -271,12 +297,105 @@ struct Disc {
     radiance: Vec3,
 }
 
+/// Phase function of a validated `MediumLayer`.
+#[derive(Clone, Copy)]
+enum MediumPhase {
+    Rayleigh,
+    HenyeyGreenstein { g: Vec3, mean_g: f32 },
+}
+
+/// A validated, pre-clamped layer of participating medium (ADR-16573).
+#[derive(Clone, Copy)]
+struct MediumLayer {
+    scattering: Vec3,
+    extinction: Vec3,
+    reference_height: f32,
+    falloff: f32,
+    min_height: f32,
+    max_height: f32,
+    phase: MediumPhase,
+    aerial: bool,
+}
+
+/// Result of one free-flight sample along a ray segment.
+struct Flight {
+    t: f32,
+    weight: Vec3,
+    scattered: bool,
+}
+
+impl MediumLayer {
+    /// Relative density at world height `y` (upper bound exclusive so abutting layers do not
+    /// double-claim a boundary height).
+    fn density(&self, y: f32) -> f32 {
+        if y < self.min_height || y >= self.max_height {
+            return 0.0;
+        }
+        layer_exp(-self.falloff * (y - self.reference_height))
+    }
+
+    /// Analytic column integral `∫ density(o.y + t·d.y) dt` over `t ∈ [t0, t1]`.
+    fn column(&self, o: Vec3, d: Vec3, t0: f32, t1: f32) -> f32 {
+        let mut a = t0;
+        let mut b = t1;
+        if d.y.abs() < 1e-9 {
+            if o.y < self.min_height || o.y >= self.max_height {
+                return 0.0;
+            }
+        } else {
+            let ta = (self.min_height - o.y) / d.y;
+            let tb = (self.max_height - o.y) / d.y;
+            a = a.max(ta.min(tb));
+            b = b.min(ta.max(tb));
+        }
+        if !a.is_finite() || !b.is_finite() || b <= a {
+            return 0.0;
+        }
+        let x = self.falloff * d.y * (b - a);
+        if x < 0.0 {
+            // Density grows along the ray: anchor on the far endpoint so long descents stay finite.
+            let rho_b = layer_exp(-self.falloff * (o.y + b * d.y - self.reference_height));
+            let g = if x.abs() > 1e-3 {
+                (x.exp() - 1.0) / x
+            } else {
+                1.0 + 0.5 * x + x * x / 6.0
+            };
+            return rho_b * (b - a) * g;
+        }
+        let rho_a = layer_exp(-self.falloff * (o.y + a * d.y - self.reference_height));
+        let f = if x.abs() > 1e-3 {
+            (1.0 - (-x).exp()) / x
+        } else {
+            1.0 - 0.5 * x + x * x / 6.0
+        };
+        rho_a * (b - a) * f
+    }
+
+    fn phase(&self, cos_t: f32) -> Vec3 {
+        match self.phase {
+            MediumPhase::Rayleigh => Vec3::splat(rayleigh(cos_t)),
+            MediumPhase::HenyeyGreenstein { g, .. } => {
+                Vec3::new(hg(cos_t, g.x), hg(cos_t, g.y), hg(cos_t, g.z))
+            }
+        }
+    }
+
+    fn sample_pdf(&self, cos_t: f32) -> f32 {
+        match self.phase {
+            MediumPhase::Rayleigh => rayleigh(cos_t),
+            MediumPhase::HenyeyGreenstein { mean_g, .. } => hg(cos_t, mean_g),
+        }
+    }
+}
+
 struct World {
     tris: Vec<Tri>,
     bvh: Bvh,
     sky: Vec3,
     discs: Vec<Disc>,
     lights: Vec<Distant>,
+    media: Vec<MediumLayer>,
+    escape_distance: f32,
     /// Ray offset off a surface, metres (scaled to the scene).
     eps: f32,
 }
@@ -302,9 +421,68 @@ impl World {
                 ));
             }
         };
-        if scene.media.is_active() {
-            tracing::warn!(target: "regia_pt", "the CPU probe tracer ignores participating media");
+        // Validate and pack participating media using the GPU packer's exact rules (ADR-16573).
+        let active_media: Vec<_> = scene
+            .media
+            .layers
+            .iter()
+            .filter(|l| l.max_height > l.min_height)
+            .filter(|l| l.scattering.iter().chain(l.absorption.iter()).any(|v| *v > 0.0))
+            .collect();
+        if active_media.len() > MAX_MEDIUM_LAYERS {
+            return Err(PtError::Scene(format!(
+                "{} medium layers; the tracer reads at most {MAX_MEDIUM_LAYERS}",
+                active_media.len()
+            )));
         }
+        let mut media = Vec::with_capacity(active_media.len());
+        for l in active_media {
+            if l.scattering
+                .iter()
+                .chain(l.absorption.iter())
+                .any(|v| !v.is_finite() || *v < 0.0)
+                || !l.falloff.is_finite()
+                || l.falloff < 0.0
+            {
+                return Err(PtError::Scene(
+                    "medium coefficients must be finite and >= 0".into(),
+                ));
+            }
+            if !l.reference_height.is_finite() {
+                return Err(PtError::Scene("medium reference height must be finite".into()));
+            }
+            let phase = match l.phase {
+                PtPhase::Rayleigh => MediumPhase::Rayleigh,
+                PtPhase::HenyeyGreenstein(g) => {
+                    if g.iter().any(|v| !v.is_finite()) {
+                        return Err(PtError::Scene("medium asymmetry must be finite".into()));
+                    }
+                    let g = Vec3::from_array(g.map(|v| v.clamp(-0.99, 0.99)));
+                    MediumPhase::HenyeyGreenstein {
+                        g,
+                        mean_g: luminance(g),
+                    }
+                }
+            };
+            let scattering = Vec3::from_array(l.scattering);
+            let absorption = Vec3::from_array(l.absorption);
+            media.push(MediumLayer {
+                scattering,
+                extinction: scattering + absorption,
+                reference_height: l.reference_height,
+                falloff: l.falloff,
+                min_height: l.min_height.max(-1e9),
+                max_height: l.max_height.min(1e9),
+                phase,
+                aerial: l.aerial,
+            });
+        }
+        let esc = scene.media.escape_distance;
+        let escape_distance = if esc.is_finite() && esc > 0.0 {
+            esc.min(MEDIUM_FAR)
+        } else {
+            MEDIUM_FAR
+        };
         // The GPU probe shade attenuates sun and sky by cloud transmittance. This tracer does
         // not, so a success would be a clear-sky bake. Refuse, as a sky table is refused.
         if scene.clouds.is_some() {
@@ -422,12 +600,12 @@ impl World {
                 component: SUN,
             });
         }
-        // The frame's extra directional lights (ADR-7254): sunlight as well, in the sun component.
+        // The frame's extra directional lights (ADR-7254, ADR-15791): separate `ExtraSuns` component.
         for extra in scene.extra_suns.iter().filter(|s| s.illuminance > 0.0) {
             lights.push(Distant {
                 toward: Vec3::from_array(extra.toward).normalize_or(Vec3::Y),
                 irradiance: Vec3::from_array(extra.color) * extra.illuminance,
-                component: SUN,
+                component: EXTRA_SUNS,
             });
         }
         let mut discs = Vec::new();
@@ -458,6 +636,8 @@ impl World {
             sky,
             discs,
             lights,
+            media,
+            escape_distance,
             eps: 1e-4 * size,
         })
     }
@@ -521,6 +701,193 @@ impl World {
                 stack[top + 1] = node.a + 1;
                 top += 2;
             }
+        }
+    }
+
+    fn medium_tau(&self, o: Vec3, d: Vec3, t: f32, aerial: bool) -> Vec3 {
+        let mut tau = Vec3::ZERO;
+        for layer in &self.media {
+            if layer.aerial && !aerial {
+                continue;
+            }
+            tau += layer.extinction * layer.column(o, d, 0.0, t);
+        }
+        tau
+    }
+
+    fn medium_tau_s(&self, o: Vec3, d: Vec3, t: f32, aerial: bool) -> Vec3 {
+        let mut tau = Vec3::ZERO;
+        for layer in &self.media {
+            if layer.aerial && !aerial {
+                continue;
+            }
+            tau += layer.scattering * layer.column(o, d, 0.0, t);
+        }
+        tau
+    }
+
+    fn medium_transmittance(&self, o: Vec3, d: Vec3, t: f32, aerial: bool) -> Vec3 {
+        if self.media.is_empty() {
+            return Vec3::ONE;
+        }
+        (-self
+            .medium_tau(o, d, t.min(MEDIUM_FAR), aerial)
+            .min(Vec3::splat(80.0)))
+        .exp()
+    }
+
+    fn escape_transmittance(&self, o: Vec3, d: Vec3) -> Vec3 {
+        if self.media.is_empty() {
+            return Vec3::ONE;
+        }
+        self.medium_transmittance(o, d, self.escape_distance, false)
+    }
+
+    fn medium_scattering_at(&self, p: Vec3, aerial: bool) -> Vec3 {
+        let mut ss = Vec3::ZERO;
+        for layer in &self.media {
+            if layer.aerial && !aerial {
+                continue;
+            }
+            ss += layer.scattering * layer.density(p.y);
+        }
+        ss
+    }
+
+    fn phase_eval(&self, p: Vec3, aerial: bool, cos_t: f32) -> (Vec3, f32) {
+        let mut num = Vec3::ZERO;
+        let mut den = Vec3::ZERO;
+        let mut pdf = 0.0f32;
+        let mut wsum = 0.0f32;
+        for layer in &self.media {
+            if layer.aerial && !aerial {
+                continue;
+            }
+            let ss = layer.scattering * layer.density(p.y);
+            num += ss * layer.phase(cos_t);
+            den += ss;
+            let w = luminance(ss);
+            wsum += w;
+            pdf += w * layer.sample_pdf(cos_t);
+        }
+        let value = Vec3::new(
+            if den.x > 0.0 { num.x / den.x } else { 0.0 },
+            if den.y > 0.0 { num.y / den.y } else { 0.0 },
+            if den.z > 0.0 { num.z / den.z } else { 0.0 },
+        );
+        (value, if wsum > 0.0 { pdf / wsum } else { 0.0 })
+    }
+
+    fn sample_phase(&self, p: Vec3, aerial: bool, d: Vec3, u: f32, xi0: f32, xi1: f32) -> Vec3 {
+        let mut wsum = 0.0f32;
+        for layer in &self.media {
+            if layer.aerial && !aerial {
+                continue;
+            }
+            wsum += luminance(layer.scattering * layer.density(p.y));
+        }
+        let mut pick = u * wsum;
+        let mut chosen = None;
+        for layer in &self.media {
+            if layer.aerial && !aerial {
+                continue;
+            }
+            chosen = Some(layer);
+            let w = luminance(layer.scattering * layer.density(p.y));
+            if pick < w {
+                break;
+            }
+            pick -= w;
+        }
+        let Some(layer) = chosen else {
+            return d;
+        };
+        let cos_t = match layer.phase {
+            MediumPhase::Rayleigh => {
+                // Closed-form inverse of the Rayleigh CDF.
+                let z = 2.0 * (2.0 * xi0 - 1.0);
+                let r = (z * z + 1.0).sqrt();
+                (z + r).cbrt() + (z - r).cbrt()
+            }
+            MediumPhase::HenyeyGreenstein { mean_g: g, .. } => {
+                if g.abs() < 1e-3 {
+                    1.0 - 2.0 * xi0
+                } else {
+                    let sq = (1.0 - g * g) / (1.0 + g - 2.0 * g * xi0);
+                    (1.0 + g * g - sq * sq) / (2.0 * g)
+                }
+            }
+        }
+        .clamp(-1.0, 1.0);
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let phi = 2.0 * PI * xi1;
+        let (t, b) = onb(d);
+        (t * (sin_t * phi.cos()) + b * (sin_t * phi.sin()) + d * cos_t).normalize_or(d)
+    }
+
+    /// One-sample spectral MIS free-flight sampling over `[0, tmax_in]`: scattering depth is
+    /// inverted by bisection for one channel picked in proportion to `thr`, and absorption is
+    /// applied analytically.
+    fn free_flight(&self, o: Vec3, d: Vec3, tmax_in: f32, aerial: bool, thr: Vec3, rng: &mut Rng) -> Flight {
+        let tmax = tmax_in.min(MEDIUM_FAR);
+        let taus_max = self.medium_tau_s(o, d, tmax, aerial);
+        let pick = rng.uniform();
+        let u = rng.uniform();
+        let tsum = thr.x + thr.y + thr.z;
+        let pc = if tsum > 0.0 {
+            thr / tsum
+        } else {
+            Vec3::splat(1.0 / 3.0)
+        };
+        let c = if pick < pc.x || (pc.y == 0.0 && pc.z == 0.0) {
+            0usize
+        } else if pick < pc.x + pc.y || pc.z == 0.0 {
+            1usize
+        } else {
+            2usize
+        };
+        let tau_goal = -(1.0 - u).max(1e-12).ln();
+        if taus_max[c] <= tau_goal {
+            let tr = (-self.medium_tau(o, d, tmax, aerial).min(Vec3::splat(80.0))).exp();
+            let p_none = pc.dot((-taus_max.min(Vec3::splat(80.0))).exp());
+            return Flight {
+                t: tmax_in,
+                weight: if p_none > 0.0 { tr / p_none } else { Vec3::ZERO },
+                scattered: false,
+            };
+        }
+        let mut lo = 0.0f32;
+        let mut hi = tmax;
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if self.medium_tau_s(o, d, mid, aerial)[c] < tau_goal {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            if hi - lo <= 1e-6 * lo.max(1.0) {
+                break;
+            }
+        }
+        let mut t = 0.5 * (lo + hi);
+        let mut sigma_s = self.medium_scattering_at(o + d * t, aerial);
+        if sigma_s.max_element() <= 0.0 {
+            let ss_lo = self.medium_scattering_at(o + d * lo, aerial);
+            if ss_lo.max_element() > 0.0 {
+                t = lo;
+                sigma_s = ss_lo;
+            } else {
+                t = hi;
+                sigma_s = self.medium_scattering_at(o + d * hi, aerial);
+            }
+        }
+        let tr = (-self.medium_tau(o, d, t, aerial).min(Vec3::splat(80.0))).exp();
+        let ts = (-self.medium_tau_s(o, d, t, aerial).min(Vec3::splat(80.0))).exp();
+        let pdf = pc.dot(sigma_s * ts);
+        Flight {
+            t,
+            weight: if pdf > 0.0 { sigma_s * tr / pdf } else { Vec3::ZERO },
+            scattered: true,
         }
     }
 
@@ -631,13 +998,16 @@ impl World {
     /// One path from the probe along `dir`: the light it brings back per component, and its
     /// first hit.
     fn path(&self, job: &Job, p: Vec3, dir: Vec3, rng: &mut Rng) -> ([Vec3; GI_COMPONENTS], Option<Hit>) {
-        let mut comps = [Vec3::ZERO; GI_COMPONENTS];
         let first = self.closest(p, dir, f32::INFINITY);
         // Relocation consumes the first hit, not the shade. Matching the GPU flag keeps the
         // spherical-harmonic coefficients at zero instead of shading a bounce that is discarded.
         if job.geometry_only {
-            return (comps, first);
+            return ([Vec3::ZERO; GI_COMPONENTS], first);
         }
+        if !self.media.is_empty() {
+            return (self.path_media(job, p, dir, first, rng), first);
+        }
+        let mut comps = [Vec3::ZERO; GI_COMPONENTS];
         let mut hit = first;
         let mut origin = p;
         let mut d = dir;
@@ -694,6 +1064,146 @@ impl World {
             }
         }
         (comps, first)
+    }
+
+    /// Path trace with active participating media (ADR-16573): mirrors the GPU probe kernels
+    /// (`pt.wgsl`) bounce-for-bounce (`0..job.bounces`), combining free-flight sampling, analytic
+    /// absorption, distant-light NEE, and uniform-sky NEE with power-heuristic MIS.
+    fn path_media(
+        &self,
+        job: &Job,
+        p: Vec3,
+        dir: Vec3,
+        first: Option<Hit>,
+        rng: &mut Rng,
+    ) -> [Vec3; GI_COMPONENTS] {
+        let mut comps = [Vec3::ZERO; GI_COMPONENTS];
+        let mut hit = first;
+        let mut origin = p;
+        let mut d = dir;
+        let mut thr = Vec3::ONE;
+        let mut last_pdf = 0.0f32;
+        let sky_on = self.sky.max_element() > 0.0;
+        for bounce in 0..job.bounces {
+            let bounded = hit.is_some();
+            let seg = hit.map_or(self.escape_distance, |h| h.t);
+            let flight = self.free_flight(origin, d, seg, bounded, thr, rng);
+            thr *= flight.weight;
+            if !thr.is_finite() || thr.max_element() <= 0.0 {
+                break;
+            }
+            if flight.scattered {
+                let x = origin + d * flight.t;
+                for light in &self.lights {
+                    if !self.occluded(x, light.toward, f32::INFINITY) {
+                        let (ph_val, _) = self.phase_eval(x, bounded, d.dot(light.toward));
+                        if ph_val.max_element() > 0.0 {
+                            let tr = self.escape_transmittance(x, light.toward);
+                            comps[light.component] += thr * ph_val * light.irradiance * tr;
+                        }
+                    }
+                }
+                if sky_on {
+                    let l = uniform_sphere_dir(rng.uniform(), rng.uniform());
+                    if !self.occluded(x, l, f32::INFINITY) {
+                        let (ph_val, ph_pdf) = self.phase_eval(x, bounded, d.dot(l));
+                        if ph_val.max_element() > 0.0 {
+                            let tr = self.escape_transmittance(x, l);
+                            let w = power_heuristic(SKY_PDF, ph_pdf) / SKY_PDF;
+                            comps[SKY] += thr * ph_val * self.sky * tr * w;
+                        }
+                    }
+                }
+                if bounce + 1 >= job.bounces {
+                    break;
+                }
+                let next_d = self.sample_phase(x, bounded, d, rng.uniform(), rng.uniform(), rng.uniform());
+                let (ph_val, ph_pdf) = self.phase_eval(x, bounded, d.dot(next_d));
+                if ph_pdf <= 0.0 {
+                    break;
+                }
+                thr *= ph_val / ph_pdf;
+                if bounce + 1 >= job.rr_start {
+                    let keep = thr.max_element().clamp(0.05, 1.0);
+                    if rng.uniform() >= keep {
+                        break;
+                    }
+                    thr /= keep;
+                }
+                if !thr.is_finite() || thr.max_element() <= 0.0 {
+                    break;
+                }
+                d = next_d;
+                origin = x;
+                last_pdf = ph_pdf;
+                hit = self.closest(origin, d, f32::INFINITY);
+                continue;
+            }
+            let Some(h) = hit else {
+                if bounce == 0 {
+                    self.escaped(d, true, &mut comps, thr);
+                } else {
+                    let sky_w = if last_pdf > 0.0 {
+                        power_heuristic(last_pdf, SKY_PDF)
+                    } else {
+                        1.0
+                    };
+                    comps[SKY] += thr * self.sky * sky_w;
+                }
+                break;
+            };
+            if h.back {
+                break;
+            }
+            let tri = &self.tris[h.tri];
+            comps[EMISSIVE] += thr * tri.emissive;
+            let x = origin + d * h.t;
+            let n = tri.n;
+            let lifted = x + n * self.eps;
+            let reflect = thr * tri.albedo / PI;
+            if reflect.max_element() > 0.0 {
+                for light in &self.lights {
+                    let cos = n.dot(light.toward);
+                    if cos > 0.0 && !self.occluded(lifted, light.toward, f32::INFINITY) {
+                        let tr = self.escape_transmittance(lifted, light.toward);
+                        comps[light.component] += reflect * light.irradiance * cos * tr;
+                    }
+                }
+                if sky_on {
+                    let l = uniform_sphere_dir(rng.uniform(), rng.uniform());
+                    let cos = n.dot(l);
+                    if cos > 0.0 && !self.occluded(lifted, l, f32::INFINITY) {
+                        let tr = self.escape_transmittance(lifted, l);
+                        let bsdf_pdf = cos / PI;
+                        let w = power_heuristic(SKY_PDF, bsdf_pdf) / SKY_PDF;
+                        comps[SKY] += reflect * cos * self.sky * tr * w;
+                    }
+                }
+            }
+            if bounce + 1 >= job.bounces {
+                break;
+            }
+            thr *= tri.albedo;
+            if bounce + 1 >= job.rr_start {
+                let keep = thr.max_element().clamp(0.05, 1.0);
+                if rng.uniform() >= keep {
+                    break;
+                }
+                thr /= keep;
+            }
+            if !thr.is_finite() || thr.max_element() <= 0.0 {
+                break;
+            }
+            d = cosine_dir(n, rng.uniform(), rng.uniform());
+            let cos_next = n.dot(d);
+            if cos_next <= 0.0 {
+                break;
+            }
+            origin = lifted;
+            last_pdf = cos_next / PI;
+            hit = self.closest(origin, d, f32::INFINITY);
+        }
+        comps
     }
 }
 
@@ -762,16 +1272,58 @@ fn quat_rotate(q: [f32; 4], v: Vec3) -> Vec3 {
     v + q[3] * t + axis.cross(t)
 }
 
-/// A cosine-distributed direction around `n` (Malley's method on Duff et al. 2017's basis).
-fn cosine_dir(n: Vec3, u1: f32, u2: f32) -> Vec3 {
+/// Branchless orthonormal basis around a unit normal (Duff et al. 2017).
+fn onb(n: Vec3) -> (Vec3, Vec3) {
     let sign = if n.z >= 0.0 { 1.0 } else { -1.0 };
     let a = -1.0 / (sign + n.z);
     let b = n.x * n.y * a;
     let t = Vec3::new(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
     let s = Vec3::new(b, sign + n.y * n.y * a, -n.y);
+    (t, s)
+}
+
+/// A cosine-distributed direction around `n` (Malley's method on Duff et al. 2017's basis).
+fn cosine_dir(n: Vec3, u1: f32, u2: f32) -> Vec3 {
+    let (t, s) = onb(n);
     let r = u1.sqrt();
     let phi = 2.0 * PI * u2;
     (t * (r * phi.cos()) + s * (r * phi.sin()) + n * (1.0 - u1).max(0.0).sqrt()).normalize_or(n)
+}
+
+fn luminance(c: Vec3) -> f32 {
+    c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
+}
+
+/// Clamped exponential so points far below a layer's reference height stay finite.
+fn layer_exp(x: f32) -> f32 {
+    x.clamp(-80.0, 60.0).exp()
+}
+
+/// Henyey–Greenstein phase function at cosine `cos_t` and asymmetry `g`.
+fn hg(cos_t: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = (1.0 + g2 - 2.0 * g * cos_t).max(1e-6);
+    (1.0 - g2) / (4.0 * PI * denom * denom.sqrt())
+}
+
+/// Rayleigh phase function at cosine `cos_t`.
+fn rayleigh(cos_t: f32) -> f32 {
+    3.0 / (16.0 * PI) * (1.0 + cos_t * cos_t)
+}
+
+/// Power heuristic (`β = 2`, Veach & Guibas 1995) for multiple importance sampling.
+fn power_heuristic(a: f32, b: f32) -> f32 {
+    let a2 = a * a;
+    let b2 = b * b;
+    if a2 + b2 <= 0.0 { 0.0 } else { a2 / (a2 + b2) }
+}
+
+/// Uniform direction on the unit sphere (`pdf = 1 / (4π)`).
+fn uniform_sphere_dir(u1: f32, u2: f32) -> Vec3 {
+    let z = 1.0 - 2.0 * u1;
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    let phi = 2.0 * PI * u2;
+    Vec3::new(r * phi.cos(), z, r * phi.sin())
 }
 
 /// The PCG output hash (Jarzynski & Olano 2020, "Hash Functions for GPU Rendering").
@@ -1126,17 +1678,19 @@ mod tests {
         let mut extra = s.clone();
         extra.extra_suns = vec![light];
         let t = trace(&extra, [0.0, 1.0, 0.0]);
-        let down = irradiance(&t.sh[SUN], [0.0, -1.0, 0.0])[0];
+        assert_eq!(t.sh[SUN], [[0.0; 4]; 3], "extra suns stay out of SunBounce");
+        let down = irradiance(&t.sh[EXTRA_SUNS], [0.0, -1.0, 0.0])[0];
         let want = 0.5 * 1000.0 * elevation.sin();
         assert!(down > 0.0, "the extra light reaches the probe");
         assert!((down - want).abs() < 0.08 * want, "{down} vs {want}");
         let mut as_sun = s;
         as_sun.sun = Some(light);
+        let u = trace(&as_sun, [0.0, 1.0, 0.0]);
         assert_eq!(
-            t,
-            trace(&as_sun, [0.0, 1.0, 0.0]),
-            "the same probe as with that light as the sun"
+            t.sh[EXTRA_SUNS], u.sh[SUN],
+            "the extra-sun component matches the same light traced as the primary sun"
         );
+        assert_eq!(u.sh[EXTRA_SUNS], [[0.0; 4]; 3]);
     }
 
     /// The thread count changes nothing: the streams are keyed by probe index.
@@ -1615,5 +2169,676 @@ mod tests {
             "geometry-only still shaded: {:?}",
             g.sh
         );
+    }
+
+    fn homogeneous_layer(
+        scattering: [f32; 3],
+        absorption: [f32; 3],
+        min_height: f32,
+        max_height: f32,
+        phase: crate::scene::PtPhase,
+        aerial: bool,
+    ) -> crate::scene::PtMediumLayer {
+        crate::scene::PtMediumLayer {
+            scattering,
+            absorption,
+            reference_height: min_height,
+            falloff: 0.0,
+            min_height,
+            max_height,
+            phase,
+            aerial,
+        }
+    }
+
+    /// Empty media and inactive layers (zero coefficients or non-positive height) produce the
+    /// exact same trace as vacuum, preserving the vacuum baseline bit for bit.
+    #[test]
+    fn kib_cpu_bake_media_vacuum_matches_inactive_media() {
+        use crate::scene::{PtMedia, PtPhase};
+
+        let mut vacuum = scene();
+        vacuum.sky = PtSky::Uniform([1.5, 1.0, 0.5]);
+        vacuum.sun = Some(crate::PtSun {
+            toward: [0.3, 0.9, 0.2],
+            color: [1.0, 0.95, 0.9],
+            illuminance: 800.0,
+            angular_radius: 0.0,
+        });
+        room(&mut vacuum, 3.0, 0.2, 0.6);
+
+        let mut inactive = vacuum.clone();
+        inactive.media = PtMedia {
+            layers: vec![
+                homogeneous_layer([0.0; 3], [0.0; 3], -10.0, 10.0, PtPhase::Rayleigh, false),
+                homogeneous_layer(
+                    [0.5; 3],
+                    [0.2; 3],
+                    5.0,
+                    5.0,
+                    PtPhase::HenyeyGreenstein([0.3; 3]),
+                    false,
+                ),
+                homogeneous_layer([0.5; 3], [0.2; 3], 6.0, 2.0, PtPhase::Rayleigh, true),
+            ],
+            escape_distance: 50.0,
+        };
+
+        let a = trace(&vacuum, [0.0, 0.5, 0.0]);
+        let b = trace(&inactive, [0.0, 0.5, 0.0]);
+        assert_eq!(a, b);
+    }
+
+    /// Pure absorption (homogeneous slab, exponential height layer, `escape_distance`, and
+    /// `aerial` vs non-aerial semantics) matches closed-form Beer-Lambert transmittance.
+    #[test]
+    fn kib_cpu_bake_media_homogeneous_and_exponential_absorption_match_analytic() {
+        use crate::scene::{PtMedia, PtMediumLayer, PtPhase};
+
+        let sky = 100.0f32;
+        let high = ProbeTraceSettings {
+            rays_per_probe: 1024,
+            samples: 4,
+            max_bounces: 2,
+            seed: 7,
+            ..ProbeTraceSettings::default()
+        };
+
+        // 1. Uniform absorbing medium capped by `escape_distance`: every escaping ray sees exact
+        //    optical depth `sigma_a * escape_distance` regardless of direction.
+        let sigma_esc = [0.25f32, 0.5, 1.0];
+        let esc_dist = 2.0f32;
+        let mut s_esc = scene();
+        s_esc.sky = PtSky::Uniform([sky; 3]);
+        s_esc.media = PtMedia {
+            layers: vec![homogeneous_layer(
+                [0.0; 3],
+                sigma_esc,
+                -1000.0,
+                1000.0,
+                PtPhase::Rayleigh,
+                false,
+            )],
+            escape_distance: esc_dist,
+        };
+        let t_esc = CpuProbeTracer::with_threads(2)
+            .trace(&s_esc, &[[0.0; 3]], &high, &mut |_, _| true)
+            .expect("escape_distance trace")
+            .remove(0);
+        assert_eq!(t_esc.rejected, 0);
+        let e_up = irradiance(&t_esc.sh[SKY], [0.0, 1.0, 0.0]);
+        for ch in 0..3 {
+            let want = PI * sky * (-sigma_esc[ch] * esc_dist).exp();
+            assert!(
+                (e_up[ch] - want).abs() < 0.02 * want,
+                "escape_distance ch {ch}: got {} want {want}",
+                e_up[ch]
+            );
+        }
+
+        // 2. Homogeneous slab y in [1, 4] + exponential layer y in [1, 4], k = 0.3, ref = 1:
+        //    probe at y = 0 looking up (+Y normal) sees the attenuated upper hemisphere.
+        //    Closed-form upper-hemisphere irradiance for vertical optical depth tau_v:
+        //      E(+Y) = 2*pi * sky * integral_0^1 mu * exp(-tau_v / mu) dmu = 2*pi * sky * E_3(tau_v).
+        //    Lower hemisphere rays never enter y in [1, 4], so E(-Y) = pi * sky.
+        let sigma_slab = [0.2f32, 0.4, 0.8];
+        let k = 0.3f32;
+        let expo = PtMediumLayer {
+            scattering: [0.0; 3],
+            absorption: [0.3, 0.1, 0.05],
+            reference_height: 1.0,
+            falloff: k,
+            min_height: 1.0,
+            max_height: 4.0,
+            phase: PtPhase::HenyeyGreenstein([0.0; 3]),
+            aerial: false,
+        };
+        let mut s_layers = scene();
+        s_layers.sky = PtSky::Uniform([sky; 3]);
+        s_layers.media = PtMedia {
+            layers: vec![
+                homogeneous_layer([0.0; 3], sigma_slab, 1.0, 4.0, PtPhase::Rayleigh, false),
+                expo,
+            ],
+            escape_distance: 0.0,
+        };
+        let t_layers = CpuProbeTracer::with_threads(2)
+            .trace(&s_layers, &[[0.0; 3]], &high, &mut |_, _| true)
+            .expect("layered absorption trace")
+            .remove(0);
+        assert_eq!(t_layers.rejected, 0);
+        // L1 SH evaluates E(n) = pi * (Y00 * L00 + (2/3) * Y1 * (L1 . n)); compute the exact L1
+        // SH integral over the sphere by high-order midpoint quadrature on mu = cos(theta) in [-1, 1].
+        let e_slab_up = irradiance(&t_layers.sh[SKY], [0.0, 1.0, 0.0]);
+        let e_slab_dn = irradiance(&t_layers.sh[SKY], [0.0, -1.0, 0.0]);
+        let col_expo = (1.0 - (-3.0 * k).exp()) / k;
+        for ch in 0..3 {
+            let tau_v = f64::from(sigma_slab[ch] * 3.0 + expo.absorption[ch] * col_expo);
+            let steps = 4096usize;
+            let dmu = 2.0 / steps as f64;
+            let (mut l00, mut l1y) = (0.0f64, 0.0f64);
+            for i in 0..steps {
+                let mu = -1.0 + (i as f64 + 0.5) * dmu;
+                let tr = if mu > 0.0 { (-tau_v / mu).exp() } else { 1.0 };
+                let rad = f64::from(sky) * tr;
+                // d_omega = 2*pi * dmu.
+                l00 += rad * f64::from(SH_Y00) * 2.0 * std::f64::consts::PI * dmu;
+                l1y += rad * f64::from(SH_Y1) * mu * 2.0 * std::f64::consts::PI * dmu;
+            }
+            let sh_ref = [[l00 as f32, 0.0, l1y as f32, 0.0]; 3];
+            let want_up = irradiance(&sh_ref, [0.0, 1.0, 0.0])[0];
+            let want_dn = irradiance(&sh_ref, [0.0, -1.0, 0.0])[0];
+            assert!(
+                (e_slab_up[ch] - want_up).abs() < 0.025 * want_up + 0.5,
+                "slab+expo up ch {ch}: got {} want {want_up}",
+                e_slab_up[ch]
+            );
+            assert!(
+                (e_slab_dn[ch] - want_dn).abs() < 0.025 * want_dn + 0.5,
+                "slab+expo down ch {ch}: got {} want {want_dn}",
+                e_slab_dn[ch]
+            );
+        }
+
+        // 3. Aerial layer without geometry: escaping rays ignore aerial layers, so sky stays
+        //    unattenuated.
+        let mut s_aerial = scene();
+        s_aerial.sky = PtSky::Uniform([sky; 3]);
+        s_aerial.media = PtMedia {
+            layers: vec![homogeneous_layer(
+                [0.0; 3],
+                [0.8; 3],
+                -100.0,
+                100.0,
+                PtPhase::Rayleigh,
+                true,
+            )],
+            escape_distance: 0.0,
+        };
+        let t_aerial = CpuProbeTracer::with_threads(2)
+            .trace(&s_aerial, &[[0.0; 3]], &high, &mut |_, _| true)
+            .expect("aerial open trace")
+            .remove(0);
+        let e_aerial = irradiance(&t_aerial.sh[SKY], [0.0, 1.0, 0.0]);
+        assert!(
+            (e_aerial[0] - PI * sky).abs() < 0.02 * PI * sky,
+            "aerial open sky must stay unattenuated: {} vs {}",
+            e_aerial[0],
+            PI * sky
+        );
+
+        // 4. Aerial layer WITH a bounding emissive room: bounded segments apply the aerial layer,
+        //    attenuating the emitter by exp(-sigma_a * dist).
+        let mut s_room = scene();
+        s_room.sky = PtSky::None;
+        let emit = s_room.add_material(PtMaterial::emitter([10.0; 3]));
+        let box_in = s_room.add_mesh(box_mesh([-2.0; 3], [2.0; 3], true));
+        s_room.add_instance(box_in, emit, Mat4::IDENTITY);
+        let clear_room = CpuProbeTracer::with_threads(2)
+            .trace(&s_room, &[[0.0; 3]], &high, &mut |_, _| true)
+            .expect("clear room")
+            .remove(0);
+        let e_clear = irradiance(&clear_room.sh[EMISSIVE], [0.0, 1.0, 0.0])[0];
+        s_room.media = PtMedia {
+            layers: vec![homogeneous_layer(
+                [0.0; 3],
+                [0.5; 3],
+                -10.0,
+                10.0,
+                PtPhase::Rayleigh,
+                true,
+            )],
+            escape_distance: 0.0,
+        };
+        let hazy_room = CpuProbeTracer::with_threads(2)
+            .trace(&s_room, &[[0.0; 3]], &high, &mut |_, _| true)
+            .expect("aerial room")
+            .remove(0);
+        let e_hazy = irradiance(&hazy_room.sh[EMISSIVE], [0.0, 1.0, 0.0])[0];
+        // Box faces are at distance 2.0..2*sqrt(3) (~2.0..3.46 m), so exp(-0.5 * d) is in 0.18..0.37.
+        let ratio = e_hazy / e_clear;
+        assert!(
+            ratio > 0.15 && ratio < 0.42,
+            "aerial attenuation in emissive box: ratio {ratio} (hazy {e_hazy}, clear {e_clear})"
+        );
+    }
+
+    /// Conservative chromatic scattering (HG + exponential Rayleigh) preserves uniform-sky furnace
+    /// energy, and a scattering slab under a delta sun with black sky produces in-scattered
+    /// sunlight in `SUN` matching the phase asymmetry and shadow-ray extinction.
+    #[test]
+    fn kib_cpu_bake_media_scattering_furnace_and_sun_inscatter() {
+        use crate::scene::{PtMedia, PtMediumLayer, PtPhase};
+
+        // 1. Conservative furnace: albedo 1 chromatic slab + exponential Rayleigh under uniform sky.
+        let mut furnace = scene();
+        furnace.sky = PtSky::Uniform([1.0; 3]);
+        furnace.media = PtMedia {
+            layers: vec![
+                homogeneous_layer(
+                    [0.15, 0.2, 0.3],
+                    [0.0; 3],
+                    1.0,
+                    4.0,
+                    PtPhase::HenyeyGreenstein([0.7, 0.5, 0.2]),
+                    false,
+                ),
+                PtMediumLayer {
+                    scattering: [0.05, 0.1, 0.15],
+                    absorption: [0.0; 3],
+                    reference_height: 1.0,
+                    falloff: 0.2,
+                    min_height: 1.0,
+                    max_height: 4.0,
+                    phase: PtPhase::Rayleigh,
+                    aerial: false,
+                },
+            ],
+            escape_distance: 0.0,
+        };
+        let furnace_set = ProbeTraceSettings {
+            rays_per_probe: 512,
+            samples: 64,
+            max_bounces: 32,
+            rr_start: 16,
+            seed: 13,
+            ..ProbeTraceSettings::default()
+        };
+        let t_f = CpuProbeTracer::with_threads(4)
+            .trace(&furnace, &[[0.0, 2.5, 0.0]], &furnace_set, &mut |_, _| true)
+            .expect("furnace")
+            .remove(0);
+        assert_eq!(t_f.rejected, 0);
+        for n in [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]] {
+            let e = irradiance(&t_f.sh[SKY], n);
+            for (ch, &val) in e.iter().enumerate() {
+                let got = val / PI;
+                assert!(
+                    (got - 1.0).abs() < 0.04,
+                    "furnace normal {n:?} ch {ch}: L={got} (expected 1.0)"
+                );
+            }
+        }
+
+        // 2. Single-scatter sun in-scattering in a homogeneous slab with NO geometry and black sky.
+        //    Sun straight overhead (+Y), probe at y = 0 inside slab y in [-2, 2], escape_distance 0.
+        let mut sun_media = scene();
+        sun_media.sky = PtSky::None;
+        sun_media.sun = Some(crate::PtSun {
+            toward: [0.0, 1.0, 0.0],
+            color: [1.0; 3],
+            illuminance: 1000.0,
+            angular_radius: 0.0,
+        });
+        let scatter_set = ProbeTraceSettings {
+            rays_per_probe: 512,
+            samples: 8,
+            max_bounces: 1,
+            seed: 19,
+            ..ProbeTraceSettings::default()
+        };
+        // Forward-peaked HG (g = +0.7) vs backward-peaked HG (g = -0.7):
+        // Incoming ray along -Y scatters toward +Y (sun): cos_t = dot(-Y, +Y) = -1 (backscatter),
+        // while incoming ray along +Y scatters toward +Y (sun): cos_t = +1 (forward scatter).
+        // Therefore forward-peaked HG concentrates in-scattered sun radiance in the +Y hemisphere
+        // (E(+Y) > E(-Y)), whereas backward-peaked HG concentrates it in -Y (E(-Y) > E(+Y)).
+        let mut fwd = sun_media.clone();
+        fwd.media.layers = vec![homogeneous_layer(
+            [0.1; 3],
+            [0.0; 3],
+            -2.0,
+            2.0,
+            PtPhase::HenyeyGreenstein([0.7; 3]),
+            false,
+        )];
+        let mut bwd = sun_media.clone();
+        bwd.media.layers = vec![homogeneous_layer(
+            [0.1; 3],
+            [0.0; 3],
+            -2.0,
+            2.0,
+            PtPhase::HenyeyGreenstein([-0.7; 3]),
+            false,
+        )];
+        let tf = CpuProbeTracer::with_threads(4)
+            .trace(&fwd, &[[0.0; 3]], &scatter_set, &mut |_, _| true)
+            .expect("fwd sun scatter")
+            .remove(0);
+        let tb = CpuProbeTracer::with_threads(4)
+            .trace(&bwd, &[[0.0; 3]], &scatter_set, &mut |_, _| true)
+            .expect("bwd sun scatter")
+            .remove(0);
+        let f_up = irradiance(&tf.sh[SUN], [0.0, 1.0, 0.0])[0];
+        let f_dn = irradiance(&tf.sh[SUN], [0.0, -1.0, 0.0])[0];
+        let b_up = irradiance(&tb.sh[SUN], [0.0, 1.0, 0.0])[0];
+        let b_dn = irradiance(&tb.sh[SUN], [0.0, -1.0, 0.0])[0];
+        assert!(f_up > 10.0, "forward sun in-scatter must be non-zero: {f_up}");
+        assert!(
+            f_up > 2.0 * f_dn,
+            "g=+0.7 concentrates sun in-scatter in +Y: up {f_up} vs down {f_dn}"
+        );
+        assert!(
+            b_dn > 2.0 * b_up,
+            "g=-0.7 concentrates sun in-scatter in -Y: down {b_dn} vs up {b_up}"
+        );
+
+        // 3. Surface sun bounce attenuated by absorbing fog along both the shadow ray and the
+        //    probe-to-floor ray: floor at y = 0, probe at y = 1, sun straight up (+Y), uniform
+        //    absorbing layer y in [0, 3] with sigma_a = 0.4.
+        //    Shadow ray from floor (y=0) to sky traverses 3 m -> exp(-1.2).
+        //    Probe-to-floor ray at angle cos_t = -d.y traverses 1 / |d.y| m -> exp(-0.4 / |d.y|).
+        let mut floor_s = scene();
+        let m = floor_s.add_material(PtMaterial::lambert([0.5; 3]));
+        let floor = floor_s.add_mesh(PtMesh {
+            positions: vec![
+                [-500.0, 0.0, -500.0],
+                [500.0, 0.0, -500.0],
+                [-500.0, 0.0, 500.0],
+                [500.0, 0.0, 500.0],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            indices: vec![0, 2, 1, 1, 2, 3],
+            ..PtMesh::default()
+        });
+        floor_s.add_instance(floor, m, Mat4::IDENTITY);
+        floor_s.sun = Some(crate::PtSun {
+            toward: [0.0, 1.0, 0.0],
+            color: [1.0; 3],
+            illuminance: 1000.0,
+            angular_radius: 0.0,
+        });
+        let clear_floor = trace(&floor_s, [0.0, 1.0, 0.0]);
+        let clear_dn = irradiance(&clear_floor.sh[SUN], [0.0, -1.0, 0.0])[0];
+        floor_s.media.layers = vec![homogeneous_layer(
+            [0.0; 3],
+            [0.4; 3],
+            0.0,
+            3.0,
+            PtPhase::Rayleigh,
+            false,
+        )];
+        let fog_floor = trace(&floor_s, [0.0, 1.0, 0.0]);
+        let fog_dn = irradiance(&fog_floor.sh[SUN], [0.0, -1.0, 0.0])[0];
+        // Shadow ray alone attenuates by exp(-1.2) = 0.301; probe-to-floor adds ~exp(-0.4..0.8).
+        let ratio = fog_dn / clear_dn;
+        assert!(
+            ratio > 0.08 && ratio < 0.25,
+            "absorbed sun bounce ratio {ratio} (fog {fog_dn}, clear {clear_dn})"
+        );
+    }
+
+    /// A probe far above a height-fog layer looking down at a lit ground keeps finite columns
+    /// (no `0 * inf`) and preserves the ground's light through thin haze.
+    #[test]
+    fn kib_cpu_bake_media_high_altitude_descent_stays_finite() {
+        use crate::scene::{PtMediumLayer, PtPhase};
+
+        let mut s = scene();
+        let m = s.add_material(PtMaterial::lambert([0.5; 3]));
+        let floor = s.add_mesh(PtMesh {
+            positions: vec![
+                [-20_000.0, 0.0, -20_000.0],
+                [20_000.0, 0.0, -20_000.0],
+                [-20_000.0, 0.0, 20_000.0],
+                [20_000.0, 0.0, 20_000.0],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            indices: vec![0, 2, 1, 1, 2, 3],
+            ..PtMesh::default()
+        });
+        s.add_instance(floor, m, Mat4::IDENTITY);
+        s.sun = Some(crate::PtSun {
+            toward: [0.0, 1.0, 0.0],
+            color: [1.0; 3],
+            illuminance: 1000.0,
+            angular_radius: 0.0,
+        });
+        let clear = trace(&s, [0.0, 5000.0, 0.0]);
+        let clear_dn = irradiance(&clear.sh[SUN], [0.0, -1.0, 0.0])[0];
+        s.media.layers.push(PtMediumLayer {
+            scattering: [1e-3; 3],
+            absorption: [0.0; 3],
+            reference_height: 0.0,
+            falloff: 0.04,
+            min_height: -100.0,
+            max_height: 20_000.0,
+            phase: PtPhase::HenyeyGreenstein([0.0; 3]),
+            aerial: false,
+        });
+        let hazy = trace(&s, [0.0, 5000.0, 0.0]);
+        assert_eq!(hazy.rejected, 0);
+        let hazy_dn = irradiance(&hazy.sh[SUN], [0.0, -1.0, 0.0])[0];
+        assert!(hazy_dn.is_finite() && hazy_dn > 0.0, "hazy {hazy_dn}");
+        let ratio = hazy_dn / clear_dn;
+        assert!(
+            (0.8..1.2).contains(&ratio),
+            "thin haze at 5 km: ratio {ratio} (clear {clear_dn}, hazy {hazy_dn})"
+        );
+    }
+
+    /// Invalid participating media is refused with `pack_media`'s error messages and leaves any
+    /// previously cached `World` untouched.
+    #[test]
+    fn kib_cpu_bake_media_refuses_invalid_media_and_preserves_cache() {
+        use crate::scene::{PtMediumLayer, PtPhase};
+
+        let mut valid = scene();
+        valid.sky = PtSky::Uniform([1.0; 3]);
+        valid.media.layers.push(homogeneous_layer(
+            [0.05; 3],
+            [0.01; 3],
+            0.0,
+            10.0,
+            PtPhase::Rayleigh,
+            false,
+        ));
+        let first = trace_at(&valid, [0.0, 1.0, 0.0]).expect("valid media");
+        let builds_after_valid = cpu_probe_world_builds();
+
+        let base_layer = PtMediumLayer {
+            scattering: [0.05; 3],
+            absorption: [0.01; 3],
+            reference_height: 0.0,
+            falloff: 0.02,
+            min_height: 0.0,
+            max_height: 10.0,
+            phase: PtPhase::HenyeyGreenstein([0.3; 3]),
+            aerial: false,
+        };
+
+        // > 8 active layers.
+        let mut too_many = valid.clone();
+        too_many.media.layers = vec![base_layer; 9];
+        let err = trace_at(&too_many, [0.0, 1.0, 0.0]).expect_err("9 layers refused");
+        assert!(err.to_string().contains("at most 8"), "{err}");
+
+        // Negative coefficient, NaN coefficient, negative falloff, NaN falloff.
+        for (label, mutate) in [
+            (
+                "negative scattering",
+                Box::new(|l: &mut PtMediumLayer| l.scattering = [0.05, -0.01, 0.0])
+                    as Box<dyn Fn(&mut PtMediumLayer)>,
+            ),
+            (
+                "nan absorption",
+                Box::new(|l: &mut PtMediumLayer| l.absorption = [0.01, f32::NAN, 0.0]),
+            ),
+            (
+                "negative falloff",
+                Box::new(|l: &mut PtMediumLayer| l.falloff = -0.1),
+            ),
+            (
+                "nan falloff",
+                Box::new(|l: &mut PtMediumLayer| l.falloff = f32::NAN),
+            ),
+        ] {
+            let mut bad = valid.clone();
+            bad.media.layers = vec![base_layer];
+            mutate(&mut bad.media.layers[0]);
+            let err = trace_at(&bad, [0.0, 1.0, 0.0]).expect_err(label);
+            assert!(
+                err.to_string()
+                    .contains("medium coefficients must be finite and >= 0"),
+                "{label}: {err}"
+            );
+        }
+
+        // Non-finite reference height.
+        let mut bad_ref = valid.clone();
+        bad_ref.media.layers = vec![PtMediumLayer {
+            reference_height: f32::NAN,
+            ..base_layer
+        }];
+        let err = trace_at(&bad_ref, [0.0, 1.0, 0.0]).expect_err("nan ref height");
+        assert!(err.to_string().contains("reference height"), "{err}");
+
+        // Non-finite HG asymmetry.
+        let mut bad_g = valid.clone();
+        bad_g.media.layers = vec![PtMediumLayer {
+            phase: PtPhase::HenyeyGreenstein([0.2, f32::INFINITY, 0.2]),
+            ..base_layer
+        }];
+        let err = trace_at(&bad_g, [0.0, 1.0, 0.0]).expect_err("inf asymmetry");
+        assert!(err.to_string().contains("asymmetry"), "{err}");
+
+        // Cache preserved: re-tracing the original valid scene succeeds without rebuilding.
+        let second = trace_at(&valid, [0.0, 1.0, 0.0]).expect("valid media still cached");
+        assert_eq!(first, second);
+        assert_eq!(cpu_probe_world_builds(), builds_after_valid);
+    }
+
+    /// Producer-to-consumer check: `bake_gi_volume` and `bake_gi_volume_incremental` on
+    /// `CpuProbeTracer` propagate participating media into a `.fgiv` volume read back through
+    /// `regia_render::sample_static_gi`, invalidate on media edits, keep geometry-only relocation
+    /// identical to vacuum, and remain thread/batch/stream invariant.
+    #[test]
+    fn kib_cpu_bake_media_volume_bake_incremental_and_runtime_sample() {
+        use crate::bake_incremental::{IncrementalSettings, bake_gi_volume_incremental};
+        use crate::probe::{GiBakeSettings, detail_brick};
+        use crate::scene::{PtMedia, PtPhase};
+        use regia_asset::baked_gi::VolumeLayout;
+        use regia_render::{BakedGiSettings, sample_static_gi};
+
+        let mut base = scene();
+        base.sky = PtSky::Uniform([10.0; 3]);
+        base.sun = Some(crate::PtSun {
+            toward: [0.0, 1.0, 0.0],
+            color: [1.0; 3],
+            illuminance: 1000.0,
+            angular_radius: 0.0,
+        });
+        let mut layout = VolumeLayout {
+            terrain: None,
+            bricks: vec![detail_brick([-1.0, 0.0, -1.0], [1.0, 2.0, 1.0], 2.0)],
+            moment_resolution: 2,
+            max_distance: 8.0,
+        };
+        layout.assign_brick_offsets();
+
+        let bake_set = GiBakeSettings {
+            trace: ProbeTraceSettings {
+                rays_per_probe: 128,
+                samples: 4,
+                max_bounces: 2,
+                probes_per_batch: 4,
+                coherent_rays: false,
+                compact_paths: false,
+                ..ProbeTraceSettings::default()
+            },
+            relocation_iterations: 1,
+            relocation_samples: 1,
+            filter: false,
+            wall_test: false,
+            geometry_only_relocation: true,
+            ..GiBakeSettings::default()
+        };
+        let inc_set = IncrementalSettings::default();
+
+        let tracer = CpuProbeTracer::with_threads(2);
+        let first =
+            bake_gi_volume_incremental(&tracer, &base, &layout, &bake_set, None, &inc_set, |_, _, _| true)
+                .expect("vacuum incremental bake");
+
+        let mut foggy = base.clone();
+        foggy.media = PtMedia {
+            layers: vec![homogeneous_layer(
+                [0.08; 3],
+                [0.25; 3],
+                -10.0,
+                10.0,
+                PtPhase::HenyeyGreenstein([0.4; 3]),
+                false,
+            )],
+            escape_distance: 4.0,
+        };
+        let second = bake_gi_volume_incremental(
+            &tracer,
+            &foggy,
+            &layout,
+            &bake_set,
+            Some(&first.state),
+            &inc_set,
+            |_, _, _| true,
+        )
+        .expect("media incremental bake");
+        assert_eq!(second.report.full, Some("sky"));
+        assert!(second.report.probes_baked > 0);
+
+        let scales = [[1.0; 3]; GI_COMPONENTS];
+        let s_vac = sample_static_gi(
+            &first.bake.volume,
+            &BakedGiSettings::default(),
+            &scales,
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        let s_fog = sample_static_gi(
+            &second.bake.volume,
+            &BakedGiSettings::default(),
+            &scales,
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        // Absorbing fog dims the sky, while scattering adds sun in-scattering into SUN_BOUNCE.
+        assert!(
+            s_fog.components[SKY][0] < 0.7 * s_vac.components[SKY][0],
+            "foggy sky {:?} vs vacuum {:?}",
+            s_fog.components[SKY],
+            s_vac.components[SKY]
+        );
+        assert!(
+            s_vac.components[SUN][0] == 0.0 && s_fog.components[SUN][0] > 3.0,
+            "foggy sun in-scatter {:?} vs vacuum {:?}",
+            s_fog.components[SUN],
+            s_vac.components[SUN]
+        );
+
+        // Geometry-only trace ignores media and matches vacuum hit/moment statistics.
+        let geo = ProbeTraceSettings {
+            geometry_only: true,
+            ..bake_set.trace
+        };
+        let g_vac = CpuProbeTracer::with_threads(1)
+            .trace(&base, &[[0.0, 1.0, 0.0]], &geo, &mut |_, _| true)
+            .expect("geo vac");
+        let g_fog = CpuProbeTracer::with_threads(1)
+            .trace(&foggy, &[[0.0, 1.0, 0.0]], &geo, &mut |_, _| true)
+            .expect("geo fog");
+        assert_eq!(g_vac, g_fog);
+
+        // Thread/batch/stream invariance holds with active participating media.
+        let pts = [[0.0, 0.5, 0.0], [1.0, 1.5, -0.5], [-0.5, 2.0, 1.0]];
+        let keys = [7, 1024, 3];
+        let one = CpuProbeTracer::with_threads(1)
+            .trace_streams(&foggy, &pts, &keys, &bake_set.trace, &mut |_, _| true)
+            .expect("1 thread");
+        let mut batched = bake_set.trace;
+        batched.probes_per_batch = 1;
+        let many = CpuProbeTracer::with_threads(4)
+            .trace_streams(&foggy, &pts, &keys, &batched, &mut |_, _| true)
+            .expect("4 threads");
+        assert_eq!(one, many);
     }
 }

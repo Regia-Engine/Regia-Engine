@@ -372,6 +372,63 @@ fn a_standing_pusher_keeps_the_bush_parted() {
     );
 }
 
+/// A frame that integrates no tick (a paused host serving agent requests between `play.step`
+/// batches) keeps the last integrated tick's contacts, T2 debug and tick, as documented on
+/// `FoliageContactState`; its reactions are empty, since each reaction is an impulse applied once
+/// per handled tick. The next integrated tick replaces the contact list again.
+#[test]
+fn a_zero_tick_frame_keeps_the_last_ticks_contacts() {
+    let mut app = app_with(|_| {});
+    let model = Arc::new(bush());
+    let at = Vec3::new(0.0, 0.0, -5.0);
+    spawn_plant(&mut app, &model, at);
+    // Step into the bush and stand there for a few ticks.
+    let mut x = -1.0f32;
+    for _ in 0..60 {
+        x = (x + 1.0 / 60.0).min(-0.3);
+        offer(
+            &mut app,
+            vec![walker(1, PusherRank::Player, at + Vec3::new(x, 0.0, 0.0), 1.0)],
+        );
+        app.update();
+    }
+    let held = app.world().resource::<FoliageContactState>().clone();
+    assert!(!held.contacts.is_empty(), "the walker touches the bush");
+    assert!(!held.debug.is_empty(), "the touched plant is solved at T2");
+    let standing = walker(1, PusherRank::Player, at + Vec3::new(x, 0.0, 0.0), 0.0);
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(std::time::Duration::ZERO));
+    for frame in 0..3 {
+        offer(&mut app, vec![standing.clone()]);
+        app.update();
+        let now = app.world().resource::<FoliageContactState>();
+        assert_eq!(now.tick, held.tick, "frame {frame}: no tick was integrated");
+        assert_eq!(
+            now.contacts, held.contacts,
+            "frame {frame}: the last tick's contacts stay"
+        );
+        assert_eq!(
+            now.debug, held.debug,
+            "frame {frame}: the last tick's T2 debug stays"
+        );
+        assert!(
+            now.reactions.is_empty(),
+            "frame {frame}: a frame without a tick applies no reaction"
+        );
+    }
+    // The next integrated tick, with the walker gone, replaces the lists.
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_secs_f64(1.0 / 60.0),
+    ));
+    offer(
+        &mut app,
+        vec![walker(1, PusherRank::Player, at + Vec3::new(-3.0, 0.0, 0.0), 0.0)],
+    );
+    app.update();
+    let after = app.world().resource::<FoliageContactState>();
+    assert!(after.tick > held.tick, "the tick advances again");
+    assert!(after.contacts.is_empty(), "the walker left: no contact");
+}
+
 #[test]
 fn synthetic_pusher_moves_a_bush_and_expires() {
     let mut app = app_with(|_| {});

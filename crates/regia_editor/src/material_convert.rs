@@ -292,6 +292,16 @@ pub fn graph_from_material(source: &MaterialAssetRon, name: &str) -> Conversion 
     if source.thin_film.as_ref().is_some_and(|f| f.factor > 0.0) {
         lost(&mut lost_out, "thin_film", "drawn without the film");
     }
+    if source.weathering.is_some() {
+        lost(&mut lost_out, "weathering", "drawn without runtime weathering");
+    }
+    if source.bent_normal_map.is_some() {
+        lost(
+            &mut lost_out,
+            "bent_normal_map",
+            "specular occlusion uses the occlusion map alone",
+        );
+    }
     if source.subsurface.is_some() {
         lost(&mut lost_out, "subsurface", "drawn without scattering");
     }
@@ -504,7 +514,7 @@ fn convert_method(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     let root = crate::agent_ext::agent_root(world);
     let rel = crate::asset_open::project_relative(path);
     let source = regia_agent::req_path::project_file_in(&root, "path", &rel)?;
-    let bytes = std::fs::read(&source).map_err(|e| {
+    let bytes = regia_agent::confined_fs::read(&source).map_err(|e| {
         RpcError::not_found(
             format!("cannot read {rel}: {e}"),
             "the path is project-relative (assets/…); see editor.list_assets",

@@ -54,6 +54,9 @@ pub(crate) fn scale(params: &Value) -> Result<f32, RpcError> {
 /// The first RGBA layer of an OpenEXR file as `(width, height, texels)`, unscaled.
 pub(crate) fn read_exr_texels(path: &std::path::Path) -> Result<(u32, u32, Vec<[f32; 3]>), RpcError> {
     type Pixels = (usize, Vec<[f32; 3]>);
+    // The decoder opens the file itself; a pipe or a device would hold it for ever.
+    crate::req_path::open_regular(path)
+        .map_err(|e| RpcError::invalid_params(format!("cannot read `path`: {e}")))?;
     let image = exr::prelude::read_first_rgba_layer_from_file(
         path,
         |size: exr::prelude::Vec2<usize>, _| -> Pixels {

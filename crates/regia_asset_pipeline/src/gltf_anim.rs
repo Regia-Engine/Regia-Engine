@@ -1347,6 +1347,10 @@ fn hold_step<T: Copy>(times: &[f32], values: &[T]) -> Result<(Vec<f32>, Vec<T>),
 /// channel error, so two keys far apart cannot make the cook allocate without bound.
 const MAX_CUBIC_SAMPLES: usize = 1 << 20;
 
+/// Most samples one cubic-spline weights channel bakes to over all its morph targets: three hours
+/// at 30 Hz for 100 targets.
+const MAX_CUBIC_WEIGHT_SAMPLES: usize = 32 << 20;
+
 /// Sample times used when baking a cubic-spline channel (glTF Appendix C) at 30 Hz.
 ///
 /// # Errors
@@ -1440,12 +1444,13 @@ fn bake_cubic_quat(times: &[f32], outputs: &[[f32; 4]]) -> Result<Vec<Quat>, Str
     Ok(cubic_times(times)?.into_iter().map(sample_at).collect())
 }
 
+/// The span of `times` (ascending, two keys or more) that holds `t`: the last key at or before it,
+/// and never the last key of all.
 fn cubic_span(times: &[f32], t: f32) -> usize {
-    let mut k = 0;
-    while k + 2 < times.len() && t >= times[k + 1] {
-        k += 1;
-    }
-    k
+    times
+        .partition_point(|key| *key <= t)
+        .saturating_sub(1)
+        .min(times.len().saturating_sub(2))
 }
 
 fn hermite_vec3(p0: Vec3, m0: Vec3, p1: Vec3, m1: Vec3, t: f32) -> Vec3 {
@@ -1713,6 +1718,9 @@ fn morph_tracks(
     if times.is_empty() || !outputs.len().is_multiple_of(times.len() * per_key) {
         return Err("morph weight output count is not a multiple of the key count".into());
     }
+    if interpolation == Interpolation::CubicSpline && times.len() < 2 {
+        return Err("cubic morph weights need at least 2 keys".into());
+    }
     if let Some(expected) = expected_targets
         && outputs.len() != times.len() * per_key * expected
     {
@@ -1730,6 +1738,15 @@ fn morph_tracks(
     } else {
         times.to_vec()
     };
+    if interpolation == Interpolation::CubicSpline
+        && key_times.len().saturating_mul(targets) > MAX_CUBIC_WEIGHT_SAMPLES
+    {
+        return Err(format!(
+            "{} samples at 30 Hz for each of {targets} morph targets are more than {MAX_CUBIC_WEIGHT_SAMPLES}; \
+             split the clip",
+            key_times.len()
+        ));
+    }
     let mut tracks = Vec::with_capacity(targets);
     for target in 0..targets {
         let series: Vec<f32> = match interpolation {
@@ -2422,5 +2439,62 @@ mod tests {
                 "{keys:?}"
             );
         }
+    }
+
+    /// A cubic-spline `weights` channel with one key has no span to sample: an error, as on the
+    /// translation and rotation paths.
+    #[test]
+    fn a_single_cubic_weight_key_is_an_error_not_a_panic() {
+        let err = morph_tracks(
+            &[0.0],
+            &[0.0, 0.5, 0.0],
+            Interpolation::CubicSpline,
+            None,
+            Some(1),
+        )
+        .map(|tracks| tracks.len())
+        .expect_err("one key");
+        assert!(err.contains("at least 2 keys"), "{err}");
+    }
+
+    /// One baked sample per time and target: the sample limit of a channel did not see the targets.
+    #[test]
+    fn cubic_weight_samples_are_limited_over_all_targets() {
+        let targets = 40;
+        let outputs = vec![0.0; 2 * 3 * targets];
+        let bake = |seconds: f32| {
+            morph_tracks(
+                &[0.0, seconds],
+                &outputs,
+                Interpolation::CubicSpline,
+                None,
+                Some(targets),
+            )
+            .map(|t| t.len())
+        };
+        let err = bake(30_000.0).expect_err("36 million samples");
+        assert!(err.contains("40 morph targets"), "{err}");
+        assert_eq!(bake(600.0), Ok(targets), "ten minutes");
+    }
+
+    /// The span of a sample was found by walking the keys from the first one.
+    #[test]
+    fn a_long_cubic_channel_finds_its_spans_quickly() {
+        let times: Vec<f32> = (0..200_000).map(|k| k as f32 / 30.0).collect();
+        let outputs = vec![[0.0f32, 1.0, 0.0]; times.len() * 3];
+        let start = std::time::Instant::now();
+        bake_vec3(&times, &outputs, Interpolation::CubicSpline).expect("bakes");
+        let took = start.elapsed();
+        assert!(took.as_millis() < 2000, "{} keys took {took:?}", times.len());
+    }
+
+    /// Before the first key, on a key, between keys, at and past the last one, and with a repeated
+    /// key time.
+    #[test]
+    fn cubic_spans_are_the_last_key_at_or_before_the_time() {
+        let keys = [1.0, 2.0, 2.0, 3.0, 5.0];
+        let spans = [0.0, 1.0, 1.5, 2.0, 2.9, 3.0, 5.0, 9.0].map(|t| cubic_span(&keys, t));
+        assert_eq!(spans, [0, 0, 0, 2, 2, 3, 3, 3]);
+        assert_eq!(cubic_span(&[4.0, 6.0], 9.0), 0);
     }
 }

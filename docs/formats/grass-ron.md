@@ -38,6 +38,8 @@ GrassSet(
 Every `GrassClass` field is optional and defaults to `GrassClass::winter_dead()`; `seed` defaults to 0. Colours are
 linear albedo. Validation (`GrassSet::validate`): at most 8 classes, unique non-empty names, every number in its
 documented range (`GrassClass` rustdoc), layer indices inside the terrain's layer stack when it is known.
+`GrassSet::validate` stops at the first problem; `GrassSet::problems` and `GrassSet::from_ron_all` list all of them,
+which is what the agent method `terrain.load_grass_set` returns.
 
 | Field | Meaning |
 |---|---|

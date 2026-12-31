@@ -21,8 +21,8 @@ This review therefore covers the surface at the integration base `22909f29dc`:
 - `crates/regia_framework/src/report_sources.rs` (`ReportSourceDirs::list`, `read_key`)
 - `crates/regia_agent/src/report_sources.rs` (the `diagnostics.report_sources` handler)
 - `crates/regia_render/src/pipeline_cache.rs` (`read_key`, `decode`, `FPCH_MAX_BYTES`)
-- `crates/regia_agent/src/schema.rs` (permission class) and `crates/regia_agent/src/contract.rs` (heavy-call class)
-- `crates/regia_agent/src/report_outbox.rs` and `regia_crash` (where uploads happen)
+- `crates/regia_agent_core/src/schema.rs` (permission class) and `crates/regia_agent_core/src/contract.rs` (heavy-call class)
+- `crates/regia_agent_content/src/report_outbox.rs` and `regia_crash` (where uploads happen)
 
 It states what the two tests must prove, and the criteria a reviewer applies to the fix when it lands. The row
 closes only after that second review.

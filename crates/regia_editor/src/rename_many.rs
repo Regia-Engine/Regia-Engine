@@ -405,6 +405,17 @@ pub fn rename_many(
             count: errors.len(),
         });
     }
+    apply_rows(world, &rows, "Rename")?;
+    Ok(rows)
+}
+
+/// Gives every changed row of a plan without errors its new name, as one undo step labelled
+/// "`verb` N entities"; nothing is pushed when no name changes. Returns how many were renamed.
+pub(crate) fn apply_rows(
+    world: &mut World,
+    rows: &[RenameRow],
+    verb: &str,
+) -> Result<usize, RenameManyError> {
     let mut commands: Vec<Box<dyn EditorCommand>> = Vec::new();
     for row in rows.iter().filter(|r| r.changes()) {
         let mut command = SetProperty::capture(
@@ -418,17 +429,18 @@ pub fn rename_many(
         command.coalesce = false;
         commands.push(Box::new(command));
     }
-    if commands.is_empty() {
-        return Ok(rows);
+    let count = commands.len();
+    if count == 0 {
+        return Ok(0);
     }
-    let label = format!("Rename {} entities", commands.len());
+    let label = format!("{verb} {count} entities");
     let mut batch = CommandBatch { label, commands };
-    batch.apply(world);
+    batch.apply_or_unwind(world);
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.seal();
     stack.push(Box::new(batch));
     stack.seal();
-    Ok(rows)
+    Ok(count)
 }
 
 /// The open Rename selected… dialog.
@@ -493,10 +505,12 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 .num_columns(2)
                 .show(ui, |ui| {
                     let label = ui.label(tr!("ed-rename-many-search", "Search"));
-                    ui.text_edit_singleline(&mut spec.search).labelled_by(label.id);
+                    ui.add(crate::controls::floor_text_line(ui, &mut spec.search))
+                        .labelled_by(label.id);
                     ui.end_row();
                     let label = ui.label(tr!("ed-rename-many-replace", "Replace with"));
-                    ui.text_edit_singleline(&mut spec.replace).labelled_by(label.id);
+                    ui.add(crate::controls::floor_text_line(ui, &mut spec.replace))
+                        .labelled_by(label.id);
                     ui.end_row();
                 });
             ui.weak(tr!(
@@ -654,7 +668,7 @@ fn string_param(params: &Value, key: &str) -> Result<String, RpcError> {
 }
 
 /// An optional boolean parameter.
-fn bool_param(params: &Value, key: &str, default: bool) -> Result<bool, RpcError> {
+pub(crate) fn bool_param(params: &Value, key: &str, default: bool) -> Result<bool, RpcError> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
@@ -673,7 +687,7 @@ fn int_param(params: &Value, key: &str, default: i64) -> Result<i64, RpcError> {
 }
 
 /// The error an agent gets for a refused batch.
-fn rename_rpc_error(err: &RenameManyError, rows: Option<&[RenameRow]>) -> RpcError {
+pub(crate) fn rename_rpc_error(err: &RenameManyError, rows: Option<&[RenameRow]>) -> RpcError {
     let mut error = RpcError::invalid_params(format!("{err}"));
     if let Some(data) = error.data.as_mut() {
         data["outliner_error"] = json!(err.code());

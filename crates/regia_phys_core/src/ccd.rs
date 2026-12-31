@@ -42,9 +42,6 @@
 //!   hull) sweep as moving shapes, including eligible compound children with their local transforms.
 //!   Meshes, height fields and half-spaces do not move through CCD. Static mesh/height-field targets
 //!   use front-facing triangle TOI through their BVH/grid queries; non-static triangle targets skip.
-//!   A triangle the moving centroid approaches by less than `max(safety_factor * min_extent,
-//!   LINEAR_SLOP)` over the step, and ends farther than that from, is left to the speculative
-//!   contacts.
 //! - **Sensors never stop a body.** A sensor shape never reduces the sweep hit fraction. When both
 //!   the sensor and the fast shape have `enable_sensor_events` set, every sensor crossed strictly
 //!   before the first solid hit can emit a [`ContinuousSensorHit`]. The first eight real crossings
@@ -66,8 +63,9 @@
 
 use core::slice;
 
-use crate::body::{Body, BodyType, DEFAULT_SAFETY_FACTOR, Filter};
+use crate::body::{Body, BodyType, Filter, NULL};
 use crate::constants::{HUGE, LINEAR_SLOP, SPECULATIVE_DISTANCE, TOI_RIGID_SEPARATION};
+use crate::contact::Contact;
 use crate::float::det_max;
 use crate::geom::shape::Shape;
 use crate::geom::tri_source::TriangleSource;
@@ -78,10 +76,10 @@ use crate::narrow::distance::{
     ShapeProxy, Sweep, ToiInput, ToiOutput, ToiState, get_point_support, get_proxy_support,
     get_sweep_transform, time_of_impact,
 };
-use crate::narrow::hull::transform_aabb;
+use crate::narrow::hull::{Hull, transform_aabb};
 use crate::narrow::vec_math::{
-    Plane, abs_f, dot, inv_mul_quat, inv_rotate_vector, invert_transform, lerp, nlerp, rotate_vector,
-    transform_point,
+    Plane, abs_f, dot, inv_mul_quat, inv_rotate_vector, invert_transform, lerp, mul_transforms, nlerp,
+    rotate_vector, transform_point,
 };
 use crate::state::{DetReader, DetStateError, DetWriter};
 use crate::world::{BodyId, World};
@@ -286,18 +284,24 @@ pub struct ContinuousStats {
 }
 
 /// Candidate body index lists grouped by body type for a step's continuous passes.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ContinuousTargets {
     pub static_ids: Vec<i32>,
+    /// Fat box of each entry of `static_ids`, packed: every fast body tests every static box, and
+    /// continuous collision never moves a static body.
+    pub static_boxes: Vec<Aabb>,
     pub kinematic_ids: Vec<i32>,
     pub dynamic_ids: Vec<i32>,
 }
 
 impl ContinuousTargets {
-    /// Partition live, enabled, non-query-only bodies in ascending body-id order.
-    pub fn build(bodies: &[Body]) -> Self {
-        let mut static_ids = Vec::new();
-        let mut kinematic_ids = Vec::new();
-        let mut dynamic_ids = Vec::new();
+    /// Partition live, enabled, non-query-only bodies in ascending body-id order into these lists,
+    /// keeping their capacity so a steady step does not allocate.
+    pub fn rebuild(&mut self, bodies: &[Body]) {
+        self.static_ids.clear();
+        self.static_boxes.clear();
+        self.kinematic_ids.clear();
+        self.dynamic_ids.clear();
         for (idx, body) in bodies.iter().enumerate() {
             // Query-only shapes are seen by scene queries only, never by continuous collision.
             if !body.alive || body.set_index == DISABLED_SET || body.shape.query_only {
@@ -305,15 +309,13 @@ impl ContinuousTargets {
             }
             let id = idx as i32;
             match body.body_type {
-                BodyType::Static => static_ids.push(id),
-                BodyType::Kinematic => kinematic_ids.push(id),
-                BodyType::Dynamic => dynamic_ids.push(id),
+                BodyType::Static => {
+                    self.static_ids.push(id);
+                    self.static_boxes.push(body.shape.fat_aabb);
+                }
+                BodyType::Kinematic => self.kinematic_ids.push(id),
+                BodyType::Dynamic => self.dynamic_ids.push(id),
             }
-        }
-        Self {
-            static_ids,
-            kinematic_ids,
-            dynamic_ids,
         }
     }
 }
@@ -595,29 +597,6 @@ fn half_space_time_of_impact(
     output
 }
 
-/// Box3D's `b3ShapeTimeOfImpact` over [`Shape`]: sweep convex parts of `shape_b` against `shape_a`.
-///
-/// Compounds apply each child's local transform. Mesh and height-field targets must have a static
-/// sweep and use front-facing triangle TOI; mesh, height-field and half-space moving parts skip.
-/// The result is the earliest part hit. World event accessors additionally identify the child ids.
-pub fn shape_time_of_impact(
-    shape_a: &Shape,
-    shape_b: &Shape,
-    sweep_a: &Sweep,
-    sweep_b: &Sweep,
-    max_fraction: f32,
-) -> ToiOutput {
-    shape_toi(
-        shape_a,
-        shape_b,
-        sweep_a,
-        sweep_b,
-        max_fraction,
-        false,
-        DEFAULT_SAFETY_FACTOR,
-    )
-}
-
 fn separated(max_fraction: f32) -> ToiOutput {
     ToiOutput {
         state: ToiState::Separated,
@@ -636,14 +615,61 @@ fn child_sweep(sweep: &Sweep, local: Transform) -> Sweep {
     }
 }
 
+/// Box3D's `b3ShapeTimeOfImpact` over [`Shape`]: sweep convex parts of `shape_b` against `shape_a`.
+///
+/// Compounds apply each child's local transform. Mesh and height-field targets must have a static
+/// sweep and use front-facing triangle TOI; mesh, height-field and half-space moving parts skip.
+/// The result is the earliest part hit. World event accessors additionally identify the child ids.
+pub fn shape_time_of_impact(
+    shape_a: &Shape,
+    shape_b: &Shape,
+    sweep_a: &Sweep,
+    sweep_b: &Sweep,
+    max_fraction: f32,
+) -> ToiOutput {
+    shape_toi(
+        shape_a,
+        shape_b,
+        sweep_a,
+        sweep_b,
+        max_fraction,
+        TriangleCull::SweptBounds,
+    )
+}
+
+/// Which triangles of a mesh or height field a sweep leaves out before the time-of-impact query.
+/// Every rule leaves out a triangle the moving centroid starts behind.
+#[derive(Clone, Copy)]
+enum TriangleCull {
+    /// Triangles whose plane the bounds of the whole swept shape do not reach.
+    SweptBounds,
+    /// Planar worlds: triangles the centroid approaches by less than `max(factor * min_extent,
+    /// LINEAR_SLOP)` over the step and ends farther than that from. The contacts of the next step
+    /// take over.
+    CentroidTravel(f32),
+    /// Planar sensors: no other triangle.
+    StartSide,
+}
+
+impl TriangleCull {
+    fn of(world: &World, is_sensor: bool, safety_factor: f32) -> Self {
+        if world.def().planar.is_none() {
+            Self::SweptBounds
+        } else if is_sensor {
+            Self::StartSide
+        } else {
+            Self::CentroidTravel(safety_factor)
+        }
+    }
+}
+
 fn shape_toi(
     shape_a: &Shape,
     shape_b: &Shape,
     sweep_a: &Sweep,
     sweep_b: &Sweep,
     max_fraction: f32,
-    is_sensor: bool,
-    safety_factor: f32,
+    cull: TriangleCull,
 ) -> ToiOutput {
     if let Shape::Compound(compound) = shape_b {
         let mut best = separated(max_fraction);
@@ -657,8 +683,7 @@ fn shape_toi(
                 sweep_a,
                 &child_sweep(sweep_b, child.transform),
                 best.fraction,
-                is_sensor,
-                safety_factor,
+                cull,
             );
             if output.state != ToiState::Separated && output.fraction < best.fraction {
                 best = output;
@@ -675,8 +700,7 @@ fn shape_toi(
                 &child_sweep(sweep_a, child.transform),
                 sweep_b,
                 best.fraction,
-                is_sensor,
-                safety_factor,
+                cull,
             );
             if output.state != ToiState::Separated && output.fraction < best.fraction {
                 best = output;
@@ -710,26 +734,10 @@ fn shape_toi(
         }
         Shape::Hull(h) => ShapeProxy::new(&h.points, 0.0),
         Shape::Mesh(mesh) => {
-            return triangle_source_toi(
-                mesh,
-                shape_b,
-                proxy_b,
-                [sweep_a, sweep_b],
-                max_fraction,
-                is_sensor,
-                safety_factor,
-            );
+            return triangle_source_toi(mesh, shape_b, proxy_b, [sweep_a, sweep_b], max_fraction, cull);
         }
         Shape::HeightField(field) => {
-            return triangle_source_toi(
-                field,
-                shape_b,
-                proxy_b,
-                [sweep_a, sweep_b],
-                max_fraction,
-                is_sensor,
-                safety_factor,
-            );
+            return triangle_source_toi(field, shape_b, proxy_b, [sweep_a, sweep_b], max_fraction, cull);
         }
         Shape::Compound(_) => unreachable!("compounds dispatched before proxy construction"),
         Shape::HalfSpace(plane) => {
@@ -759,19 +767,15 @@ fn sweep_bounds(shape: &Shape, sweep: &Sweep) -> Aabb {
 
 /// Box3D's mesh TOI callback over the shared BVH/grid triangle source, including centroid fallback.
 ///
-/// A triangle is skipped when the moving centroid approaches its plane by less than
-/// `safety_factor * min_extent` over the step and ends farther than that from it: the speculative
-/// contacts of the next step take over. The radius follows the body's safety factor, the same factor
-/// [`is_fast`] uses, so a body that lowers it to sweep smaller motions is also swept against
-/// triangles for those motions. At the default factor (`0.5`) this is Box3D's half-extent rule.
+/// The one-sided test uses the starting centroid. [`TriangleCull::SweptBounds`] projects the bounds
+/// of the whole swept shape onto the face normal so a rotating tip can hit with a stationary centroid.
 fn triangle_source_toi(
     source: &dyn TriangleSource,
     shape_b: &Shape,
     proxy_b: ShapeProxy<'_>,
     [sweep_a, sweep_b]: [&Sweep; 2],
     max_fraction: f32,
-    is_sensor: bool,
-    safety_factor: f32,
+    cull: TriangleCull,
 ) -> ToiOutput {
     // Triangle sources are static targets; a moving source has no supported relative sweep.
     if sweep_a.c1 != sweep_a.c2 || sweep_a.q1 != sweep_a.q2 {
@@ -782,15 +786,24 @@ fn triangle_source_toi(
     let c1 = inverse_a.apply(get_sweep_transform(sweep_b, 0.0).apply(centroid));
     let c2 = inverse_a.apply(get_sweep_transform(sweep_b, 1.0).apply(centroid));
     let fallback_radius = det_max(0.5 * shape_min_extent(shape_b), LINEAR_SLOP);
-    let skip_radius = det_max(safety_factor * shape_min_extent(shape_b), LINEAR_SLOP);
     let bounds = transform_aabb(inverse_a, sweep_bounds(shape_b, sweep_b));
+    let half_extents = (bounds.upper - bounds.lower).scale(0.5);
+    let center = bounds.lower + half_extents;
     let mut best = separated(max_fraction);
     source.visit_overlaps(bounds, &mut |triangle| {
         let [a, b, c] = triangle.vertices;
         let normal = (b - a).cross(c - a).normalize();
         let offset1 = normal.dot(c1 - a);
-        let offset2 = normal.dot(c2 - a);
-        if offset1 < 0.0 || (!is_sensor && offset1 - offset2 < skip_radius && offset2 > skip_radius) {
+        let out_of_reach = match cull {
+            TriangleCull::SweptBounds => normal.dot(center - a) > normal.abs().dot(half_extents),
+            TriangleCull::CentroidTravel(factor) => {
+                let skip_radius = det_max(factor * shape_min_extent(shape_b), LINEAR_SLOP);
+                let offset2 = normal.dot(c2 - a);
+                offset1 - offset2 < skip_radius && offset2 > skip_radius
+            }
+            TriangleCull::StartSide => false,
+        };
+        if offset1 < 0.0 || out_of_reach {
             return true;
         }
         let mut input = ToiInput {
@@ -822,6 +835,174 @@ fn shape_part(shape: &Shape, index: usize) -> (&Shape, Option<Transform>) {
             (&child.shape, Some(child.transform))
         }
         _ => (shape, None),
+    }
+}
+
+/// A corner of a moving hull that ends the step through a static face, in the static hull's frame.
+struct FaceCrossing {
+    /// Outward face normal.
+    normal: Vec3,
+    /// Where the corner meets the face plane.
+    point: Vec3,
+    /// How far the corner ends behind the face.
+    depth: f32,
+    /// The corner at the start of the step.
+    start_corner: Vec3,
+    /// How far the corner starts behind the face; negative in front of it.
+    start_depth: f32,
+}
+
+/// The shallowest crossing of a hull that began outside a static face and ends through that face.
+/// Both poses are in the static hull's frame. A support point beyond the polygon boundary
+/// may pass its edge freely. Existing deep overlaps retain the solver's soft recovery.
+fn crossed_face(fixed: &Hull, moving: &Hull, start: Transform, end: Transform) -> Option<FaceCrossing> {
+    if moving.points.is_empty() {
+        return None;
+    }
+    let mut best: Option<FaceCrossing> = None;
+    let start_center = start.apply(moving.center);
+    for (i, plane) in fixed.planes.iter().enumerate() {
+        let n = plane.normal;
+        if n.dot(start_center) < plane.offset - LINEAR_SLOP {
+            continue;
+        }
+        let support_vertex =
+            |pose: Transform| moving.points[get_point_support(&moving.points, pose.q.inv_rotate(-n))];
+        let local_point = support_vertex(end);
+        let point = end.apply(local_point);
+        let depth = plane.offset - n.dot(point);
+        if depth <= LINEAR_SLOP || n.dot(start.apply(support_vertex(start))) < plane.offset - LINEAR_SLOP {
+            continue;
+        }
+        let witness = point + n.scale(depth);
+        let previous = start.apply(local_point);
+        let height = n.dot(previous) - plane.offset;
+        let crossing = if height > 0.0 {
+            Vec3::lerp(previous, point, height / (height + depth))
+        } else {
+            previous - n.scale(height)
+        };
+        if fixed.planes.iter().enumerate().any(|(j, side)| {
+            j != i && (side.normal.dot(witness) > side.offset || side.normal.dot(crossing) > side.offset)
+        }) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| depth < b.depth) {
+            best = Some(FaceCrossing {
+                normal: n,
+                point: crossing,
+                depth,
+                start_corner: previous,
+                start_depth: -height,
+            });
+        }
+    }
+    best
+}
+
+/// Whether the contact solver already holds `corner` at rest inside a static face.
+///
+/// `corner` (world, start of the step) rests when it starts at least half the slop deep and a
+/// manifold point within the slop of it, measured along the face, carried a normal impulse this
+/// step. Under a heavy load such a corner settles past the slop while the soft contact pushes it
+/// back. Lifting it at once would drive its body into the one it carries.
+fn corner_is_held(
+    contact: &Contact,
+    edge: usize,
+    center: Vec3,
+    corner: Vec3,
+    normal: Vec3,
+    start_depth: f32,
+) -> bool {
+    start_depth >= 0.5 * LINEAR_SLOP
+        && contact.sim.manifolds().iter().any(|manifold| {
+            manifold.points().iter().any(|point| {
+                let anchor = if edge == 0 { point.anchor_a } else { point.anchor_b };
+                let offset = center + anchor - corner;
+                let along = offset - normal.scale(normal.dot(offset));
+                point.total_normal_impulse > 0.0 && along.length_squared() <= LINEAR_SLOP * LINEAR_SLOP
+            })
+        })
+}
+
+/// Enforce newly crossed finite support faces after the solver and TOI have chosen the pose.
+/// A collision with another body can turn an unrepresented corner into the lowest point
+/// during the step, even when the old manifold already supported the resting face. A corner
+/// the solver already holds at rest stays with the solver ([`corner_is_held`]).
+pub(crate) fn recover_crossed_static_faces(world: &mut World, id: i32, start: Transform) {
+    let body = &world.bodies[id as usize];
+    let mut end = body.transform;
+    if start == end {
+        return;
+    }
+    let mut key = body.head_contact_key;
+    while key != NULL {
+        let contact = &world.contacts[(key >> 1) as usize];
+        let edge = (key & 1) as usize;
+        key = contact.edges[edge].next_key;
+        let other = &world.bodies[contact.edges[1 - edge].body_id as usize];
+        if other.body_type != BodyType::Static
+            || other.set_index == DISABLED_SET
+            || other.shape.is_sensor
+            || other.shape.query_only
+        {
+            continue;
+        }
+        let parts = [contact.child_a, contact.child_b];
+        let (moving_shape, local) = shape_part(&body.shape.geometry, parts[edge].max(0) as usize);
+        let (fixed_shape, fixed_local) = shape_part(&other.shape.geometry, parts[1 - edge].max(0) as usize);
+        let (Shape::Hull(moving), Shape::Hull(fixed)) = (moving_shape, fixed_shape) else {
+            continue;
+        };
+        let fixed_pose = fixed_local.map_or(other.transform, |xf| mul_transforms(other.transform, xf));
+        let relative = |pose| fixed_pose.inv_mul(local.map_or(pose, |xf| mul_transforms(pose, xf)));
+        if let Some(crossing) = crossed_face(fixed, moving, relative(start), relative(end)) {
+            let normal = fixed_pose.q.rotate(crossing.normal);
+            let start_corner = fixed_pose.apply(crossing.start_corner);
+            let start_center = start.apply(body.local_center);
+            if corner_is_held(
+                contact,
+                edge,
+                start_center,
+                start_corner,
+                normal,
+                crossing.start_depth,
+            ) {
+                continue;
+            }
+            if (body.shape.enable_pre_solve_events || other.shape.enable_pre_solve_events)
+                && !world.allow_pre_solve(
+                    BodyId::from_raw(contact.edges[1 - edge].body_id),
+                    BodyId::from_raw(id),
+                    fixed_pose.apply(crossing.point),
+                    normal,
+                )
+            {
+                continue;
+            }
+            let allowed = body.motion_locks.mask_linear(normal);
+            let weight = normal.dot(allowed);
+            if weight > 0.0 {
+                end.p += allowed.scale(crossing.depth / weight);
+            }
+        }
+    }
+    if end.p == body.transform.p {
+        return;
+    }
+    let body = &mut world.bodies[id as usize];
+    body.center += end.p - body.transform.p;
+    body.center0 = body.center;
+    body.transform = end;
+    body.shape.aabb = body
+        .shape
+        .geometry
+        .compute_aabb(end)
+        .inflate(SPECULATIVE_DISTANCE);
+    world.events.body_move[body.body_move_index as usize].transform = end;
+    if !body.shape.fat_aabb.contains(body.shape.aabb) {
+        body.shape.fat_aabb = body.shape.aabb.inflate(body.shape.aabb_margin);
+        world.mark_proxy_dirty(id);
     }
 }
 
@@ -913,8 +1094,7 @@ fn continuous_query_callback(world: &World, other_id: i32, ctx: &mut ContinuousC
             &sweep_a,
             &ctx.sweep,
             ctx.fraction,
-            is_sensor,
-            fast_body.safety_factor,
+            TriangleCull::of(world, is_sensor, fast_body.safety_factor),
         );
 
         if is_sensor {
@@ -1015,11 +1195,13 @@ pub(crate) fn solve_continuous(
             ctx.sensor_count = 0;
             ctx.sensor_hits.fill(None);
             // Static candidates precede kinematic and dynamic candidates, each in body-id order.
-            for ids in [&targets.static_ids, &targets.kinematic_ids, &targets.dynamic_ids]
-                .into_iter()
-                .take(if fast_body.is_bullet { 3 } else { 1 })
-            {
-                for &other_id in ids {
+            for (&other_id, fat_box) in targets.static_ids.iter().zip(&targets.static_boxes) {
+                if fat_box.overlaps(swept_box) {
+                    continuous_query_callback(world, other_id, &mut ctx);
+                }
+            }
+            if fast_body.is_bullet {
+                for &other_id in targets.kinematic_ids.iter().chain(&targets.dynamic_ids) {
                     if world.bodies[other_id as usize].shape.fat_aabb.overlaps(swept_box) {
                         continuous_query_callback(world, other_id, &mut ctx);
                     }
@@ -1045,6 +1227,10 @@ pub(crate) fn solve_continuous(
         fast_body.rotation0 = q;
         fast_body.center0 = center;
         fast_body.had_time_of_impact = true;
+        // The move event was written with the pose at the end of the step.
+        if let Some(event) = world.events.body_move.get_mut(fast_body.body_move_index as usize) {
+            event.transform = transform;
+        }
 
         // Time loss removes the gravity impulse integrated after the impact instant.
         let time_loss = (1.0 - ctx.fraction) * dt;
@@ -1233,11 +1419,22 @@ fn initial_contact_deepens(world: &World, body_id: i32, targets: &ContinuousTarg
             .take(if fast_body.is_bullet { 3 } else { 1 })
         {
             for &other_id in ids {
-                if world.shares_enabled_joint(body_id, other_id) {
+                let other_body = &world.bodies[other_id as usize];
+                if other_id == body_id
+                    || other_body.is_bullet
+                    || world.shares_enabled_joint(body_id, other_id)
+                    || other_body.shape.is_sensor
+                    || !other_body.shape.fat_aabb.overlaps(swept_box)
+                {
                     continue;
                 }
-                let other_body = &world.bodies[other_id as usize];
-                if other_body.shape.is_sensor || !other_body.shape.fat_aabb.overlaps(swept_box) {
+                // The same pair filters the sweep applies.
+                if !Filter::should_collide(fast_body.shape.filter, other_body.shape.filter) {
+                    continue;
+                }
+                if (other_body.shape.enable_custom_filtering || fast_body.shape.enable_custom_filtering)
+                    && !world.allow_custom_pair(BodyId::from_raw(other_id), BodyId::from_raw(body_id))
+                {
                     continue;
                 }
                 let body_sweep = make_relative_sweep(other_body, base);
@@ -1255,8 +1452,7 @@ fn initial_contact_deepens(world: &World, body_id: i32, targets: &ContinuousTarg
                         &sweep_a,
                         &part_sweep,
                         1.0,
-                        false,
-                        fast_body.safety_factor,
+                        TriangleCull::of(world, false, fast_body.safety_factor),
                     );
                     if output.fraction != 0.0
                         || !matches!(
@@ -1433,6 +1629,69 @@ mod tests {
         assert_eq!(hits, (8..16).map(|id| (id, 3, 2)).collect::<Vec<_>>());
     }
 
+    fn target_lists(targets: &ContinuousTargets) -> (Vec<i32>, Vec<Aabb>, Vec<i32>, Vec<i32>) {
+        (
+            targets.static_ids.clone(),
+            targets.static_boxes.clone(),
+            targets.kinematic_ids.clone(),
+            targets.dynamic_ids.clone(),
+        )
+    }
+
+    /// Reused candidate lists hold exactly what a fresh build holds: destroyed, disabled and
+    /// query-only bodies drop out, a moved static body brings its new box, and a body created in a
+    /// freed slot appears once, all in ascending body-id order.
+    #[test]
+    fn rebuild_in_place_matches_a_fresh_build_after_world_changes() {
+        use crate::body::{BodyDef, ShapeDef, ShapeRole};
+        use crate::world::WorldDef;
+        let mut world = World::new(WorldDef::default());
+        let make = |world: &mut World, body_type: BodyType, x: f32, query_only: bool| {
+            let mut shape = ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5));
+            if query_only {
+                shape.role = ShapeRole::QueryOnly;
+            }
+            world
+                .create_body(&BodyDef::new(body_type, Vec3::new(x, 0.0, 0.0), shape))
+                .expect("body")
+        };
+        let static_a = make(&mut world, BodyType::Static, 0.0, false);
+        let static_b = make(&mut world, BodyType::Static, 4.0, false);
+        let kinematic = make(&mut world, BodyType::Kinematic, 8.0, false);
+        let dynamic_a = make(&mut world, BodyType::Dynamic, 12.0, false);
+        let dynamic_b = make(&mut world, BodyType::Dynamic, 16.0, false);
+        let _query_only = make(&mut world, BodyType::Dynamic, 20.0, true);
+
+        let mut reused = ContinuousTargets::default();
+        reused.rebuild(&world.bodies);
+        assert_eq!(reused.static_ids.len(), 2);
+        assert_eq!(reused.kinematic_ids.len(), 1);
+        assert_eq!(reused.dynamic_ids.len(), 2, "the query-only body is not a target");
+
+        assert!(world.destroy_body(dynamic_a));
+        assert!(world.disable_body(static_a));
+        assert!(world.disable_body(kinematic));
+        world.set_transform(
+            static_b,
+            Transform::new(Vec3::new(-50.0, 3.0, 0.0), Quaternion::IDENTITY),
+        );
+        let _late = make(&mut world, BodyType::Dynamic, 24.0, false);
+
+        reused.rebuild(&world.bodies);
+        let mut fresh = ContinuousTargets::default();
+        fresh.rebuild(&world.bodies);
+        assert_eq!(target_lists(&reused), target_lists(&fresh));
+        assert_eq!(reused.static_ids, [static_b.raw()]);
+        assert!(reused.kinematic_ids.is_empty());
+        assert!(reused.dynamic_ids.contains(&dynamic_b.raw()));
+        assert_eq!(reused.dynamic_ids.len(), 2);
+        assert!(reused.dynamic_ids.is_sorted());
+        assert_eq!(
+            reused.static_boxes[0],
+            world.bodies[static_b.index()].shape.fat_aabb
+        );
+    }
+
     #[test]
     fn separation_floor_switches_on_toi() {
         assert_eq!(separation_floor(true), TOI_RIGID_SEPARATION);
@@ -1534,5 +1793,32 @@ mod tests {
         let out = shape_time_of_impact(&floor, &ball, &sweep_a, &sweep_b, 1.0);
         assert_eq!(out.state, ToiState::Separated);
         assert_eq!(out.fraction, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod projection_candidate_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::{BodyDef, BodyType, Shape, ShapeDef, Vec3, World, WorldDef};
+
+    #[test]
+    fn projection_toi_does_not_self_collide_bullet_body() {
+        let mut world = World::new(WorldDef::default());
+        let mut def = BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(0.0, 2.0, 0.0),
+            ShapeDef::new(Shape::sphere(Vec3::ZERO, 0.25)),
+        );
+        def.is_bullet = true;
+        let id = world.create_body(&def).expect("bullet body");
+        // Simulate a joint projection moving the bullet in empty space from y=2 to y=3.
+        let body = &mut world.bodies[id.index()];
+        body.center0 = Vec3::new(0.0, 2.0, 0.0);
+        body.center = Vec3::new(0.0, 3.0, 0.0);
+        body.transform.p = Vec3::new(0.0, 3.0, 0.0);
+        let mut targets = ContinuousTargets::default();
+        targets.rebuild(&world.bodies);
+        assert_eq!(projection_toi_fraction(&world, id.raw(), &targets), None);
     }
 }

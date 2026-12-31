@@ -326,8 +326,9 @@ fn sample(world: &mut World, parent: Entity, kind: &str, checked: bool) -> Resul
                 ..Default::default()
             }]))
         }
-        "SpinBox" => def.classes.push("button".into()),
-        "Panel" | "Toast" => def.classes.push("surface".into()),
+        "SpinBox" => def.classes.extend(["button".to_owned(), "SpinBox".to_owned()]),
+        "Panel" => def.classes.push("surface".into()),
+        "Toast" => def.classes.extend(["surface".to_owned(), "Toast".to_owned()]),
         _ => {}
     }
     // Samples explicitly opt into the runtime styles they demonstrate. Several authoring
@@ -338,8 +339,10 @@ fn sample(world: &mut World, parent: Entity, kind: &str, checked: bool) -> Resul
         "TextInput" | "Dropdown" | "VirtualButton" | "Tabs" | "Focusable" => {
             def.classes.push("Button".into());
         }
-        "Scroll" | "Progress" | "Image" | "LobbyList" | "Scoreboard" | "Radar" | "Minimap"
-        | "MarkerLayer" => def.classes.push("Panel".into()),
+        "Progress" => def.classes.push("Progress".into()),
+        "Scroll" | "Image" | "LobbyList" | "Scoreboard" | "Radar" | "Minimap" | "MarkerLayer" => {
+            def.classes.push("Panel".into())
+        }
         _ => {}
     }
     let entity = regia_ui::authoring::spawn_node(world, parent, &def);
@@ -650,7 +653,7 @@ pub fn draw_gallery(ui: &mut egui::Ui, world: &mut World, panel: &mut ThemePanel
                     }
                 });
             ui.horizontal(|ui| {
-                let response = ui.text_edit_singleline(&mut gallery.path_buffer);
+                let response = ui.add(crate::controls::floor_text_line(ui, &mut gallery.path_buffer));
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::TextEdit,

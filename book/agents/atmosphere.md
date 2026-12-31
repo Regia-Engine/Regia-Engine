@@ -2,7 +2,8 @@
 
 Desktop High and Ultra sample a physically based sky. The tables are integrated on the CPU
 once per sun elevation, camera height and planet, then uploaded. A change of azimuth only
-rotates the sample. On Earth, Mobile, Desktop Low and Deck keep the analytic gradient; Mars and
+rotates the sample. In a running app a moving sun updates them in strips over several frames
+(see [`sky_update_hz`](weather.md#sky-tables-under-a-moving-sun-sky_update_hz)). On Earth, Mobile, Desktop Low and Deck keep the analytic gradient; Mars and
 airless maps use the tables on every HDR frame (there is no cheap stand-in for them).
 
 ## What is in the tables

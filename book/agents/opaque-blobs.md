@@ -82,5 +82,5 @@ the pak entry; a multi-gigabyte source needs that much free memory on the cook h
   chunk pak and the manifest, registry, content manifest and pak registry agree; compression, rule
   placement, recook, duplicate path, bad descriptor and missing chunk cases.
 - `cargo test -p regia_asset --lib opaque_blob`, `cargo test -p regia_asset --lib content::why`.
-- `cargo test -p regia_agent --lib why_answers_an_opaque_blob_outside_assets`,
+- `cargo test -p regia_agent_content --lib why_answers_an_opaque_blob_outside_assets`,
   `cargo test -p regia_agent --lib opaque_blobs_guide`.

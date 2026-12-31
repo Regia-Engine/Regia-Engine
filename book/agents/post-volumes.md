@@ -55,7 +55,7 @@ Params (every one but `entity` optional; all are validated before anything chang
 | `weight` | 0–1. |
 | `blend_distance` | Meters, 0–100 000 (0 is a hard edge). |
 | `overrides` | Partial object of the fields below; `null` clears a field, a field left out keeps its value. |
-| `lut` | A `.cube` or PNG-strip `.png` path, at most 1024 bytes, no NUL and no `..` component; `null` clears it (format v3). `\` is accepted as a separator. An absolute path is opened as that path. A relative `.cube` loads from the asset server (paks or the cooked cache; a packaged Android client has nothing else), then a loose file under the project root. A relative `.png` loads only as a loose file. It blends in only while `render.set_post_volume_luts` has it on. |
+| `lut` | A `.cube` or PNG-strip `.png` path, at most 1024 bytes, no NUL and no `..` component; `null` clears it (format v3). `\` is accepted as a separator. An absolute path must lie under the project or the temp directory, and no path may lead out of them through a link. A relative `.cube` loads from the asset server (paks or the cooked cache; a packaged Android client has nothing else), then a loose file under the project root. A relative `.png` loads only as a loose file. It blends in only while `render.set_post_volume_luts` has it on. |
 
 Override fields and accepted values:
 
@@ -64,7 +64,7 @@ Override fields and accepted values:
 | `exposure_compensation` | EV, −16..16 |
 | `exposure_min_ev100`, `exposure_max_ev100` | EV100, −20..30 (the auto-exposure band) |
 | `meter_center_weight` | 0–1 (0 averages the frame, 1 weights its centre) |
-| `tonemap` | `agx`, `aces_fitted`, `neutral` |
+| `tonemap` | `agx`, `aces_fitted`, `neutral`, `none` |
 | `contrast` | 0.05–8 |
 | `saturation` | 0–8 |
 | `bloom_intensity` | 0–1 |
@@ -81,6 +81,17 @@ Override fields and accepted values:
 | `lens_flare_threshold` | 0–65 504, the exposed luminance (1 = display white) that casts ghosts (format v2) |
 | `lens_dirt_intensity` | 0–10, the lens dirt strength (format v2) |
 | `chromatic_aberration` | 0–0.05, lateral colour as a fraction of the radius (format v2) |
+| `curve_shadows`, `curve_darks`, `curve_lights`, `curve_highlights` | −100..100, parametric tone (format v4; [grade](grade-tools.md)) |
+| `split_shadows`, `split_darks`, `split_lights` | percent 0..100 (format v4) |
+| `curve_master`, `curve_red`, `curve_green`, `curve_blue` | eight Y values in 0..1 (format v4) |
+| `mixer_hue`, `mixer_sat`, `mixer_lum` | eight bands, −100..100 (format v4) |
+| `vibrance` | −100..100 (format v4) |
+| `wheel_shadows`, `wheel_midtones`, `wheel_highlights` | `[hue, saturation 0..100, luminance −100..100]` (format v4) |
+| `wheel_blending` | 0..100 (format v4) |
+| `wheel_balance` | −100..100 (format v4) |
+| `whites`, `blacks` | −100..100 (format v4) |
+| `local_highlights`, `local_shadows`, `clarity` | −100..100, local tone pass (format v4) |
+| `local_tone` | `true`, `false`, or `null` (follow the tier; format v4) |
 
 Result: `{ entity, created, before, after }` (`before` is `null` when the volume was created).
 
@@ -102,7 +113,9 @@ the defaults are shown and `has_lens` is `false`.
 
 Params: `entity` and any of the `lens` fields above (`exposure_mode`, `manual_ev100`, `iso`,
 `shutter_seconds`, `shutter_reference_fps`, `aperture`, `focal_length_mm`, `sensor_height_mm`,
-`focus_distance`, `depth_of_field`, `shutter_angle`, `motion_blur_samples`). `exposure_mode: manual`
+`focus_distance`, `depth_of_field`, `shutter_angle`, `motion_blur_samples`, plus `max_blur_fraction`
+0.005–0.25 for high-speed motion blur clamping via `MotionBlurSettings`; see
+[High-speed camera](camera-highspeed.md)). `exposure_mode: manual`
 needs `manual_ev100` unless the lens is already manual; `manual_ev100` alone retunes a manual lens.
 `focal_length_mm: null` clears the focal length. Result: `{ entity, created, before, after, derived }`.
 
@@ -148,7 +161,7 @@ Codes are `F0002` (bad params) and `F0003` (missing camera or entity); `data.rea
 | `invalid_mode` | F0002 | `exposure_mode` or `depth_of_field` is not a known name. |
 | `manual_needs_ev` | F0002 | `manual` without `manual_ev100`, or `manual_ev100` on a lens that is not manual. |
 | `newer_format` | F0002 | The entity's volume was written by a newer engine (`format_version` above this engine's); it is not edited. |
-| `invalid_lut` | F0002 | `lut` is not a `.cube` / `.png` path string of 1–1024 bytes without `..`. |
+| `invalid_lut` | F0002 | `lut` is not a `.cube` / `.png` path string of 1–1024 bytes without `..`, it leads outside the project and the temp directory, or it names something that is not a regular file. |
 | `not_a_volume` | F0003 | `render.post_volume_gizmos` names an entity without a `PostVolume`. |
 
 ## Example: check an indoor-outdoor transition

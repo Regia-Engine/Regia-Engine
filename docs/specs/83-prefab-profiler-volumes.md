@@ -372,3 +372,90 @@ Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or s
   the history's intake until it is unfrozen, so the frozen index and the hitch rows keep naming the same frames.
   `editor.profiler_timeline { frame }` holds the Timeline tab on a frame (the click's twin; ADR-7409). Not built:
   nothing of § 4 remains.
+
+## 10. Ranked causes and estimated savings (ADR-16385)
+
+Status: proposed, not built. Lane PROFADVISE.
+
+**Problem.** `profiler.frame` lists the costliest spans and passes, and `play.hitch_report` says whether a frame is
+CPU or GPU bound and where its spikes are. An agent still has to turn those numbers into "what to change", and agents
+guess badly at that: they cut the largest number, not the one that can shrink. This section adds a method that ranks
+likely causes, each with the evidence it read, a suggested change and an estimated saving, and can measure the saving
+when the change is a setting.
+
+**Method.** `profiler.advise { frames?: 240, target_ms?: 16.67, top?: 8, verify?: false, verify_frames?: 240 }`
+(read permission; `verify: true` needs edit permission because it changes settings for the duration of the check):
+
+```json
+{"frames": 240, "frame_ms": {"p50": 21.4, "p95": 27.9}, "target_ms": 16.67, "bound": "gpu",
+ "causes": [
+   {"rank": 1, "id": "gpu_pass_resolution", "area": "render",
+    "evidence": {"pass": "ssgi", "ms_mean": 5.1, "share": 0.24},
+    "text": "SSGI costs 5.1 ms of a 21.4 ms GPU-bound frame and scales with pixel count",
+    "change": {"method": "settings.set", "params": {"key": "<ssgi resolution key>", "value": "half"}},
+    "saving_ms": {"low": 2.6, "high": 3.8}, "estimate": "modeled", "confidence": "medium"},
+   {"rank": 2, "id": "pipeline_create_in_frame", "area": "render",
+    "evidence": {"spikes": 3, "ms_max": 41.0},
+    "text": "3 frames created pipelines during play; each spiked by up to 41 ms",
+    "change": {"doc": "book/agents/hitches.md#pipeline-creates"},
+    "saving_ms": {"low": 0.0, "high": 0.0}, "spike_ms": 41.0, "estimate": "modeled", "confidence": "high"}
+ ],
+ "unexplained_ms": 6.2, "notes": []}
+```
+
+`change` is an agent call the caller may make, normally `settings.set` on the settings registry; the key in the
+example is a placeholder, and each rule names the real keys it suggests. A cause with no single call to suggest links
+the guide section instead (`change.doc`).
+
+**Rules.** Causes come from a fixed rule table in `regia_agent::profiler::advise`. Each rule reads only data the
+profiler already has (§ 4.1, the hitch report, `memory.report`, ECS counts) and states its saving model:
+
+| Rule | Reads | Saving model |
+|---|---|---|
+| `gpu_pass_resolution` | a pass that scales with pixels, GPU bound | pass ms × (1 − scale²) for the next lower quality step's resolution scale; low/high from the measured pass-to-pixel slope across frames when it varies, else ±25 % |
+| `gpu_feature_off` | an optional pass (a post effect, a GI or reflection pass) | up to the pass's mean ms (high); low = 50 % of it, since removing a pass can move cost elsewhere |
+| `shadow_cascades` | shadow passes, cascade count | the farthest cascade's share of the shadow pass when per-cascade timing exists; otherwise no estimate (`confidence: low`, no `saving_ms`) |
+| `pipeline_create_in_frame` | hitch report pipeline creates | no steady saving; reports `spike_ms` instead |
+| `cpu_span_per_entity` | a span whose time tracks an entity count across frames (correlation ≥ 0.8) | per-entity ms × the count above a stated budget |
+| `cpu_main_thread_wait` | main-thread wait spans in a CPU-bound frame | the wait's mean ms as high, 0 as low (the work behind it may not move) |
+| `present_bound` | `bound: present` | none: says the frame waits on vsync or the swapchain and that no engine change will show a saving |
+
+A rule that cannot model a saving says so (`saving_ms` absent) and is ranked after the modeled ones. Ranking is by
+`saving_ms.high` when the frame is above `target_ms`, and causes whose `area` is not the bound side (`cpu` causes in
+a GPU-bound frame) are listed with `confidence: low`. `unexplained_ms` is the frame time no rule claimed. Rule ids are
+Regia's own and are listed on the guide page; adding a rule is a minor change, removing one needs an ADR.
+
+**Measured saving.** With `verify: true`, the method takes the top causes whose `change` is a settings call (at most
+three), and for each: records `verify_frames` frames, applies the change, waits 30 frames, records again, reverts, and
+reports `measured_ms` and `estimate: "measured"`. The runs are on the same device in the same process, so the
+comparison is same-card. Frames recorded during a shader compile or a level stream are dropped. A change the settings
+registry cannot revert exactly is never applied (`verify_skipped: "not_revertible"`). Measured numbers carry the frame
+p50 before and after so an agent can see the noise.
+
+**Error codes.** `profiler_no_frames` (fewer than 30 frames recorded), `profiler_advise_bad_params`,
+`profiler_verify_busy` (another verify is running).
+
+**Frozen format impact.** None. `profile-capture` v2 is unchanged; `profiler.advise` reads a capture only through the
+in-memory profiler. A later change may add `advise` to the capture menu; that would be a v3 question and is not part of
+this section.
+
+**Agent-guide page.** New section "What to change first" in `book/agents/profiler.md`: the rule table, how to read
+`saving_ms` (an estimate, not a promise), when to use `verify`, and a worked example; COVERAGE rows for the method and
+each result key.
+
+**Tests and acceptance.**
+
+1. Unit: each rule on a synthetic history fires on its planted pattern and stays silent on a flat history.
+2. Fixture: a sample with a planted 3 ms CPU system per 1,000 entities ranks `cpu_span_per_entity` first with a
+   `saving_ms` range containing the planted cost.
+3. GPU, on the test machine 5080: the forest scene at 1440p, GPU bound, ranks a resolution-scaled pass first; `verify:
+   true` reports a `measured_ms` inside the modeled range or the contributor records the miss and widens the model in its
+   ADR. The same run on a second card (the a test machine, once free for Regia lanes) is recorded, not gated.
+4. Present bound: a vsync-locked light scene reports `present_bound` and no modeled saving.
+5. Agent protocol: on a running sample, `profiler.advise` returns ranked causes; `verify: true` leaves every setting as
+   it was (settings snapshot before and after compare equal).
+6. Bench task (spec 23, "Agent benchmark v2"): an optimization task passes when the agent brings a fixture below
+   `target_ms` without failing its visual check.
+
+**Effort.** One lane, 6–9 h calendar on one work sessions, plus the test machine 5080 runs (1–2 h of card time through
+`rig-slot.sh`): rule table 3 h, verify loop 2 h, tests and the guide section 2 h, build waits and card runs.

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Gamepad state (`docs/specs/11-platform-and-input.md` § 6): the [`Gamepads`] resource, the
 //! `PreUpdate` system that fills it from the platform's raw gamepad messages, and the platform
-//! backends that produce those messages — gilrs on desktop, android-activity events plus
-//! `InputManager` JNI on Android.
+//! backends that produce those messages — gilrs on desktop, evdev on FreeBSD, android-activity events
+//! plus `InputManager` JNI on Android.
 //!
-//! Backends are deliberately message-driven: `poll_gilrs` / `poll_android_gamepads` translate
+//! Backends are deliberately message-driven: `poll_pads` / `poll_android_gamepads` translate
 //! native events into `regia_platform` messages, and [`update_gamepads`] drains them. Tests
 //! (and the agent protocol) can drive gamepads by writing the same messages, no hardware needed.
 //!
@@ -12,12 +12,20 @@
 //! backend flips the OS's down-positive Y.
 
 use std::collections::BTreeMap;
-#[cfg(any(feature = "devices", target_os = "android", test))]
+#[cfg(any(
+    all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))),
+    target_os = "android",
+    test
+))]
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use regia_app::prelude::*;
-#[cfg(any(feature = "devices", target_os = "android", test))]
+#[cfg(any(
+    all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))),
+    target_os = "android",
+    test
+))]
 use regia_platform::ButtonState;
 use regia_platform::{
     GamepadAxis, GamepadAxisChanged, GamepadButton, GamepadButtonChanged, GamepadConnected,
@@ -27,7 +35,10 @@ use regia_platform::{
 use crate::device::LastUsedDevice;
 
 /// Announcements for devices absent from the engine's connected set.
-#[cfg(any(all(feature = "devices", not(target_os = "android")), test))]
+#[cfg(any(
+    all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))),
+    test
+))]
 fn missing_gamepads<T>(
     gamepads: &Gamepads,
     devices: impl IntoIterator<Item = (u64, T)>,
@@ -62,18 +73,80 @@ pub struct PadButton {
     pub just_released: bool,
 }
 
+/// Where a pad's standard-layout names come from ([`PadInfo::mapping`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PadMapping {
+    /// The backend has not described the device (tests, forwarded pads, Android, iOS and web).
+    #[default]
+    Unreported,
+    /// A gamepad mapping database entry names the device's elements.
+    Database,
+    /// No database entry: the OS driver's own layout names what it can. Unnamed elements arrive
+    /// as [`GamepadAxis::Raw`] / [`GamepadButton::Raw`].
+    Driver,
+    /// Neither a database entry nor a driver layout: every element arrives raw.
+    Unmapped,
+}
+
+impl PadMapping {
+    /// The lowercase name used by `input.joysticks`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreported => "unreported",
+            Self::Database => "database",
+            Self::Driver => "driver",
+            Self::Unmapped => "unmapped",
+        }
+    }
+}
+
+/// What the backend reports about a connected device besides its name. Filled by the desktop
+/// backend when the device connects ([`Gamepads::describe_pad`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct PadInfo {
+    /// Where the standard-layout names come from.
+    pub mapping: PadMapping,
+    /// The OS's own device name (`Pad::name` may be the mapping database's name instead).
+    pub os_name: Option<String>,
+    /// USB vendor id, when the OS reports it.
+    pub vendor_id: Option<u16>,
+    /// USB product id, when the OS reports it.
+    pub product_id: Option<u16>,
+    /// The native element code behind each named axis the mapping knows.
+    pub axis_codes: BTreeMap<GamepadAxis, u32>,
+    /// The native element code behind each named button the mapping knows.
+    pub button_codes: BTreeMap<GamepadButton, u32>,
+}
+
+impl PadInfo {
+    /// Info with `mapping` and nothing else reported.
+    #[must_use]
+    pub fn new(mapping: PadMapping) -> Self {
+        Self {
+            mapping,
+            ..Self::default()
+        }
+    }
+}
+
 /// State of one connected gamepad.
 #[derive(Debug, Clone, Default)]
 pub struct Pad {
     /// Human-readable name as reported by the backend.
     pub name: String,
-    /// Button state by standard-layout button.
+    /// Button state by button: standard-layout buttons, plus [`GamepadButton::Raw`] for elements
+    /// no mapping names.
     pub buttons: BTreeMap<GamepadButton, PadButton>,
-    /// Axis values by standard-layout axis.
+    /// Axis values by axis: standard-layout axes, plus [`GamepadAxis::Raw`] for elements no
+    /// mapping names.
     pub axes: BTreeMap<GamepadAxis, f32>,
     /// The latest gyroscope reading; `None` until the pad sends one (a pad without a gyroscope
     /// never does).
     pub gyro: Option<PadGyro>,
+    /// What the backend reported about the device. [`PadMapping::Unreported`] when it said nothing.
+    pub info: PadInfo,
 }
 
 /// A pad's angular velocity, as the last frame's [`GamepadMotion`] samples left it.
@@ -137,6 +210,20 @@ impl Pad {
     pub fn is_connected(&self) -> bool {
         !self.name.is_empty()
     }
+
+    /// The axes no mapping names, as `(native code, value)`, in code order.
+    pub fn raw_axes(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.axes
+            .iter()
+            .filter_map(|(axis, value)| axis.raw_code().map(|code| (code, *value)))
+    }
+
+    /// The buttons no mapping names, as `(native code, state)`, in code order.
+    pub fn raw_buttons(&self) -> impl Iterator<Item = (u32, PadButton)> + '_ {
+        self.buttons
+            .iter()
+            .filter_map(|(button, state)| button.raw_code().map(|code| (code, *state)))
+    }
 }
 
 /// Every connected gamepad and its state, updated in `PreUpdate` (specs 11 § 6).
@@ -148,6 +235,9 @@ pub struct Gamepads {
     /// The player's haptics intensity (ADR-2646): every queued strength is multiplied by it.
     /// `None` is full strength.
     rumble_scale: Option<f32>,
+    /// Whether the desktop backend also reports every named element under its native code
+    /// ([`Gamepads::set_raw_for_mapped`]).
+    raw_for_mapped: bool,
     /// The per-pad gyro sums of the frame being folded (device, summed rates with the latest
     /// `up`, sample count), kept between frames so a pad streaming motion every frame allocates
     /// nothing in steady state.
@@ -253,6 +343,25 @@ impl Gamepads {
         self.rumble_scale.unwrap_or(1.0)
     }
 
+    /// Records what the backend knows about `device` ([`Pad::info`]). The info is dropped with
+    /// the pad when it disconnects.
+    pub fn describe_pad(&mut self, device: u64, info: PadInfo) {
+        self.pads.entry(device).or_default().info = info;
+    }
+
+    /// When on, the desktop backend reports each named axis and button a second time under its
+    /// native code ([`GamepadAxis::Raw`] / [`GamepadButton::Raw`]) with the value as the backend
+    /// reports it, before trigger normalization. Off by default.
+    pub fn set_raw_for_mapped(&mut self, on: bool) {
+        self.raw_for_mapped = on;
+    }
+
+    /// Whether named elements are also reported by native code ([`Gamepads::set_raw_for_mapped`]).
+    #[must_use]
+    pub fn raw_for_mapped(&self) -> bool {
+        self.raw_for_mapped
+    }
+
     /// Drops the oldest queued rumble requests beyond [`MAX_QUEUED_RUMBLE`]: a build without a
     /// device backend (the server) never drains the queue.
     fn trim_rumble(&mut self) {
@@ -299,8 +408,8 @@ pub fn update_gamepads(
     }
     // The four message kinds carry no order between them, so a button or axis change in the
     // same batch as its pad's disconnect (unplug while playing) would recreate the pad with the
-    // value stuck. Ids disconnected this frame take no button or axis update; a pad that really
-    // came back sends its events again on the next frame.
+    // value stuck. Ids disconnected this frame take no button or axis update. A backend whose poll
+    // saw the same id come back leaves that disconnect out (`settle_reconnects`).
     let mut gone: Vec<u64> = Vec::new();
     for event in disconnected.read() {
         tracing::info!(target: "regia_input", "gamepad {} disconnected", event.device);
@@ -351,7 +460,7 @@ pub fn update_gamepads(
 }
 
 /// Applies queued rumble requests through the desktop gilrs backend (fire and forget).
-#[cfg(all(feature = "devices", not(target_os = "android")))]
+#[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))]
 pub(crate) fn apply_rumble_gilrs(gilrs: &mut gilrs::Gilrs, requests: Vec<(u64, f32, Duration)>) {
     for (device, strength, duration) in requests {
         let ids = gilrs
@@ -415,12 +524,14 @@ pub enum PadEvent {
 }
 
 // ---------------------------------------------------------------------------
-// Desktop backend: gilrs
+// Desktop backend: gilrs (FreeBSD: `gamepad_evdev`)
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "devices", not(target_os = "android")))]
+#[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))]
 mod gilrs_backend {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::GamepadBackendState;
     use gilrs::{Axis, Button, EventType, Gilrs};
     use regia_platform::{GamepadAxisChanged, GamepadButtonChanged, GamepadConnected, GamepadDisconnected};
 
@@ -438,12 +549,40 @@ mod gilrs_backend {
         trigger_ranges: std::collections::BTreeMap<(u64, GamepadAxis), TriggerRange>,
     }
 
+    // How `InputDeviceStatus` reports this backend.
+    #[cfg(not(target_arch = "wasm32"))]
+    impl GilrsContext {
+        /// The state after a successful [`Self::open`].
+        pub(crate) const OPENED: GamepadBackendState = GamepadBackendState::Gilrs;
+        /// The state after a failed [`Self::open`].
+        pub(crate) const UNAVAILABLE: GamepadBackendState = GamepadBackendState::GilrsUnavailable;
+        /// The state when a stage change carried the context in.
+        pub(crate) const CARRIED: GamepadBackendState = GamepadBackendState::GilrsCarried;
+
+        /// Whether gilrs started.
+        pub(crate) fn is_open(&self) -> bool {
+            self.gilrs.is_some()
+        }
+    }
+
     impl GilrsContext {
         /// A context wrapping `gilrs` (none when gilrs could not initialise).
         pub(crate) fn new(gilrs: Option<Gilrs>) -> Self {
             Self {
                 gilrs,
                 trigger_ranges: std::collections::BTreeMap::new(),
+            }
+        }
+
+        /// Opens the machine's pads; a failure is logged and leaves a context without pads.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn open() -> Self {
+            match Gilrs::new() {
+                Ok(gilrs) => Self::new(Some(gilrs)),
+                Err(err) => {
+                    tracing::info!(target: "regia_input", "gamepads unavailable (gilrs: {err})");
+                    Self::default()
+                }
             }
         }
     }
@@ -477,11 +616,6 @@ mod gilrs_backend {
             TriggerRange::Unit => value.clamp(0.0, 1.0),
             TriggerRange::Signed => (value * 0.5 + 0.5).clamp(0.0, 1.0),
         }
-    }
-
-    /// Stores `context` where [`poll_gilrs`]'s `NonSendMut` parameter can find it.
-    pub(crate) fn install_context(world: &mut World, context: GilrsContext) {
-        world.insert_non_send(context);
     }
 
     /// Maps a gilrs button to the standard layout. Digital shoulders are `LeftTrigger` /
@@ -544,11 +678,164 @@ mod gilrs_backend {
         }
     }
 
-    /// Drains gilrs' queued events into `out` as platform gamepad messages, in arrival order.
-    /// Returns the devices this drain announced (`Connected`).
+    /// One gilrs element event with its opaque `Code` flattened to `u32` (`Code::into_u32`), so
+    /// [`translate_element`] is a pure function a test can feed without a device.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(crate) enum ElementEvent {
+        /// A button went down (`ButtonPressed`).
+        Pressed(Button, u32),
+        /// A button went up (`ButtonReleased`).
+        Released(Button, u32),
+        /// A button's analog value changed (`ButtonChanged`).
+        ButtonValue(Button, f32, u32),
+        /// An axis moved (`AxisChanged`).
+        Axis(Axis, f32, u32),
+    }
+
+    /// The element event inside a gilrs event, `None` for lifecycle and other events.
+    fn element_event(event: &EventType) -> Option<ElementEvent> {
+        Some(match *event {
+            EventType::ButtonPressed(button, code) => ElementEvent::Pressed(button, code.into_u32()),
+            EventType::ButtonReleased(button, code) => ElementEvent::Released(button, code.into_u32()),
+            EventType::ButtonChanged(button, value, code) => {
+                ElementEvent::ButtonValue(button, value, code.into_u32())
+            }
+            EventType::AxisChanged(axis, value, code) => ElementEvent::Axis(axis, value, code.into_u32()),
+            _ => return None,
+        })
+    }
+
+    /// Translates one element event of `device` into platform messages appended to `out`.
+    ///
+    /// A named element maps onto the standard layout (trigger axes through the pad's latched
+    /// range). An element no mapping names (gilrs' `Unknown`) becomes [`GamepadAxis::Raw`] /
+    /// [`GamepadButton::Raw`] with its native code and the value as gilrs reports it. With
+    /// `raw_for_mapped`, a named element is reported a second time under its native code with
+    /// the gilrs value, before trigger normalization.
+    pub(crate) fn translate_element(
+        device: u64,
+        event: ElementEvent,
+        trigger_ranges: &mut std::collections::BTreeMap<(u64, GamepadAxis), TriggerRange>,
+        raw_for_mapped: bool,
+        out: &mut Vec<PadEvent>,
+    ) {
+        let (button, code, state, value) = match event {
+            ElementEvent::Pressed(button, code) => (button, code, ButtonState::Pressed, 1.0),
+            ElementEvent::Released(button, code) => (button, code, ButtonState::Released, 0.0),
+            ElementEvent::ButtonValue(button, value, code) => (button, code, button_state(value), value),
+            ElementEvent::Axis(axis, value, code) => {
+                let mapped = map_axis(axis);
+                if let Some(mapped) = mapped {
+                    // gilrs reports stick Y with up = +1 through its gamepad DB; triggers
+                    // (LeftZ/RightZ) arrive as −1..1 on some pads and 0..1 on others, with
+                    // the range latched per pad and axis once a negative sample proves it.
+                    let value = match mapped {
+                        GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => {
+                            normalize_trigger_for(trigger_ranges, device, mapped, value)
+                        }
+                        _ => value,
+                    };
+                    out.push(PadEvent::Axis(GamepadAxisChanged {
+                        device,
+                        axis: mapped,
+                        value,
+                    }));
+                }
+                if mapped.is_none() || raw_for_mapped {
+                    out.push(PadEvent::Axis(GamepadAxisChanged {
+                        device,
+                        axis: GamepadAxis::Raw(code),
+                        value,
+                    }));
+                }
+                return;
+            }
+        };
+        let mapped = map_button(button);
+        if let Some(mapped) = mapped {
+            out.push(PadEvent::Button(GamepadButtonChanged {
+                device,
+                button: mapped,
+                state,
+                value,
+            }));
+        }
+        if mapped.is_none() || raw_for_mapped {
+            out.push(PadEvent::Button(GamepadButtonChanged {
+                device,
+                button: GamepadButton::Raw(code),
+                state,
+                value,
+            }));
+        }
+    }
+
+    /// The gilrs axes and buttons the standard layout names, for `pad_info`'s code tables.
+    const NAMED_AXES: [Axis; 8] = [
+        Axis::LeftStickX,
+        Axis::LeftStickY,
+        Axis::RightStickX,
+        Axis::RightStickY,
+        Axis::LeftZ,
+        Axis::RightZ,
+        Axis::DPadX,
+        Axis::DPadY,
+    ];
+    const NAMED_BUTTONS: [Button; 17] = [
+        Button::South,
+        Button::East,
+        Button::West,
+        Button::North,
+        Button::LeftTrigger,
+        Button::RightTrigger,
+        Button::LeftTrigger2,
+        Button::RightTrigger2,
+        Button::LeftThumb,
+        Button::RightThumb,
+        Button::DPadUp,
+        Button::DPadDown,
+        Button::DPadLeft,
+        Button::DPadRight,
+        Button::Start,
+        Button::Select,
+        Button::Mode,
+    ];
+
+    /// Maps gilrs' mapping source onto [`PadMapping`].
+    fn pad_mapping(source: gilrs::MappingSource) -> PadMapping {
+        match source {
+            gilrs::MappingSource::SdlMappings => PadMapping::Database,
+            gilrs::MappingSource::Driver => PadMapping::Driver,
+            gilrs::MappingSource::None => PadMapping::Unmapped,
+        }
+    }
+
+    /// What gilrs knows about a connected device: mapping source, OS name, USB ids and the
+    /// native code behind each named element the mapping can resolve.
+    fn pad_info(pad: &gilrs::Gamepad<'_>) -> PadInfo {
+        let mut info = PadInfo::new(pad_mapping(pad.mapping_source()));
+        info.os_name = Some(pad.os_name().to_string());
+        info.vendor_id = pad.vendor_id();
+        info.product_id = pad.product_id();
+        for axis in NAMED_AXES {
+            if let (Some(named), Some(code)) = (map_axis(axis), pad.axis_code(axis)) {
+                info.axis_codes.insert(named, code.into_u32());
+            }
+        }
+        for button in NAMED_BUTTONS {
+            if let (Some(named), Some(code)) = (map_button(button), pad.button_code(button)) {
+                info.button_codes.insert(named, code.into_u32());
+            }
+        }
+        info
+    }
+
+    /// Drains gilrs' queued events into `out` as platform gamepad messages, in arrival order
+    /// ([`translate_element`]). Returns the devices this drain announced (`Connected`).
     fn drain_events(
         gilrs: &mut Gilrs,
         trigger_ranges: &mut std::collections::BTreeMap<(u64, GamepadAxis), TriggerRange>,
+        raw_for_mapped: bool,
         out: &mut Vec<PadEvent>,
     ) -> BTreeSet<u64> {
         let mut announced = BTreeSet::new();
@@ -565,55 +852,11 @@ mod gilrs_backend {
                     tracing::info!(target: "regia_input", "gamepad {device} disconnected");
                     out.push(PadEvent::Disconnected(GamepadDisconnected { device }));
                 }
-                EventType::ButtonPressed(button, _) => {
-                    if let Some(mapped) = map_button(button) {
-                        out.push(PadEvent::Button(GamepadButtonChanged {
-                            device,
-                            button: mapped,
-                            state: ButtonState::Pressed,
-                            value: 1.0,
-                        }));
+                other => {
+                    if let Some(element) = element_event(&other) {
+                        translate_element(device, element, trigger_ranges, raw_for_mapped, out);
                     }
                 }
-                EventType::ButtonReleased(button, _) => {
-                    if let Some(mapped) = map_button(button) {
-                        out.push(PadEvent::Button(GamepadButtonChanged {
-                            device,
-                            button: mapped,
-                            state: ButtonState::Released,
-                            value: 0.0,
-                        }));
-                    }
-                }
-                EventType::ButtonChanged(button, value, _) => {
-                    if let Some(mapped) = map_button(button) {
-                        out.push(PadEvent::Button(GamepadButtonChanged {
-                            device,
-                            button: mapped,
-                            state: button_state(value),
-                            value,
-                        }));
-                    }
-                }
-                EventType::AxisChanged(axis, value, _) => {
-                    if let Some(mapped) = map_axis(axis) {
-                        // gilrs reports stick Y with up = +1 through its gamepad DB; triggers
-                        // (LeftZ/RightZ) arrive as −1..1 on some pads and 0..1 on others, with
-                        // the range latched per pad and axis once a negative sample proves it.
-                        let value = match mapped {
-                            GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => {
-                                normalize_trigger_for(trigger_ranges, device, mapped, value)
-                            }
-                            _ => value,
-                        };
-                        out.push(PadEvent::Axis(GamepadAxisChanged {
-                            device,
-                            axis: mapped,
-                            value,
-                        }));
-                    }
-                }
-                _ => {}
             }
         }
         announced
@@ -679,7 +922,7 @@ mod gilrs_backend {
                 return Vec::new();
             };
             let mut out = Vec::new();
-            let announced = drain_events(gilrs, trigger_ranges, &mut out);
+            let announced = drain_events(gilrs, trigger_ranges, false, &mut out);
             for event in &out {
                 match event {
                     PadEvent::Connected(c) => {
@@ -704,6 +947,77 @@ mod gilrs_backend {
                 }
             }
             out
+        }
+    }
+
+    /// Resolves an unplug and a replug of the same device inside one drain while the events are
+    /// still in order: the message channels carry no order between kinds, so `update_gamepads`
+    /// would apply the unplug last and drop the pad and its new samples. For a device that connects
+    /// again after its last unplug, the unplug and everything before it leave `events`, and the old
+    /// pad leaves `gamepads` so nothing it held stays held. Other devices keep all their events.
+    fn settle_reconnects(events: &mut Vec<PadEvent>, gamepads: &mut Gamepads) {
+        // Device -> index of its last unplug, and whether it connected again after it.
+        let mut unplugged: BTreeMap<u64, (usize, bool)> = BTreeMap::new();
+        for (index, event) in events.iter().enumerate() {
+            match event {
+                PadEvent::Disconnected(m) => {
+                    unplugged.insert(m.device, (index, false));
+                }
+                PadEvent::Connected(m) => {
+                    if let Some((_, back)) = unplugged.get_mut(&m.device) {
+                        *back = true;
+                    }
+                }
+                PadEvent::Button(_) | PadEvent::Axis(_) => {}
+            }
+        }
+        unplugged.retain(|_, (_, back)| *back);
+        if unplugged.is_empty() {
+            return;
+        }
+        for device in unplugged.keys() {
+            gamepads.pads.remove(device);
+        }
+        let mut index = 0;
+        events.retain(|event| {
+            let device = match event {
+                PadEvent::Connected(m) => m.device,
+                PadEvent::Disconnected(m) => m.device,
+                PadEvent::Button(m) => m.device,
+                PadEvent::Axis(m) => m.device,
+            };
+            let keep = unplugged.get(&device).is_none_or(|(last, _)| index > *last);
+            index += 1;
+            keep
+        });
+    }
+
+    /// Writes one drain's events as platform messages, one channel per kind, after
+    /// [`settle_reconnects`].
+    fn send_pad_events(
+        mut events: Vec<PadEvent>,
+        gamepads: &mut Gamepads,
+        connected: &mut MessageWriter<GamepadConnected>,
+        disconnected: &mut MessageWriter<GamepadDisconnected>,
+        buttons: &mut MessageWriter<GamepadButtonChanged>,
+        axes: &mut MessageWriter<GamepadAxisChanged>,
+    ) {
+        settle_reconnects(&mut events, gamepads);
+        for event in events {
+            match event {
+                PadEvent::Connected(m) => {
+                    connected.write(m);
+                }
+                PadEvent::Disconnected(m) => {
+                    disconnected.write(m);
+                }
+                PadEvent::Button(m) => {
+                    buttons.write(m);
+                }
+                PadEvent::Axis(m) => {
+                    axes.write(m);
+                }
+            }
         }
     }
 
@@ -733,23 +1047,15 @@ mod gilrs_backend {
             return;
         };
         let mut events = Vec::new();
-        let announced = drain_events(gilrs, trigger_ranges, &mut events);
-        for event in events {
-            match event {
-                PadEvent::Connected(m) => {
-                    connected.write(m);
-                }
-                PadEvent::Disconnected(m) => {
-                    disconnected.write(m);
-                }
-                PadEvent::Button(m) => {
-                    buttons.write(m);
-                }
-                PadEvent::Axis(m) => {
-                    axes.write(m);
-                }
-            }
-        }
+        let announced = drain_events(gilrs, trigger_ranges, gamepads.raw_for_mapped(), &mut events);
+        send_pad_events(
+            events,
+            &mut gamepads,
+            &mut connected,
+            &mut disconnected,
+            &mut buttons,
+            &mut axes,
+        );
         // Some desktop drivers update their list without a Connected event. Reconcile every
         // poll, including when another pad is held; avoid duplicating this poll's events.
         for event in missing_gamepads(
@@ -762,6 +1068,18 @@ mod gilrs_backend {
         ) {
             connected.write(event);
         }
+        // Describe each device once (mapping state, USB ids, named-element codes) after the
+        // reconcile above, which reads the pad map's keys to find unannounced devices.
+        for (id, pad) in gilrs.gamepads() {
+            let device = usize::from(id) as u64;
+            if gamepads
+                .pads
+                .get(&device)
+                .is_none_or(|known| known.info.mapping == PadMapping::Unreported)
+            {
+                gamepads.describe_pad(device, pad_info(&pad));
+            }
+        }
         // Rumble last (needs the exclusive gilrs borrow).
         if !gamepads.rumble.is_empty() {
             let requests = std::mem::take(&mut gamepads.rumble);
@@ -772,6 +1090,122 @@ mod gilrs_backend {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Runs each of `batches` as one poll's ordered events through the backend's message
+        /// writers and `update_gamepads`, and returns the pads after the last one.
+        fn pads_after(batches: Vec<Vec<PadEvent>>) -> Gamepads {
+            #[derive(Resource, Default)]
+            struct Drain(Vec<PadEvent>);
+
+            fn send(
+                mut drain: ResMut<Drain>,
+                mut gamepads: ResMut<Gamepads>,
+                mut connected: MessageWriter<GamepadConnected>,
+                mut disconnected: MessageWriter<GamepadDisconnected>,
+                mut buttons: MessageWriter<GamepadButtonChanged>,
+                mut axes: MessageWriter<GamepadAxisChanged>,
+            ) {
+                send_pad_events(
+                    std::mem::take(&mut drain.0),
+                    &mut gamepads,
+                    &mut connected,
+                    &mut disconnected,
+                    &mut buttons,
+                    &mut axes,
+                );
+            }
+
+            let mut app = crate::gamepad::tests::app_with_gamepads();
+            app.init_resource::<Drain>()
+                .add_systems(PreUpdate, send.before(update_gamepads));
+            for batch in batches {
+                app.world_mut().resource_mut::<Drain>().0 = batch;
+                app.update();
+            }
+            app.world_mut()
+                .remove_resource::<Gamepads>()
+                .expect("app_with_gamepads inserts it")
+        }
+
+        fn plugged(device: u64) -> PadEvent {
+            PadEvent::Connected(GamepadConnected {
+                device,
+                name: "Pad".into(),
+            })
+        }
+
+        fn unplugged(device: u64) -> PadEvent {
+            PadEvent::Disconnected(GamepadDisconnected { device })
+        }
+
+        fn button(device: u64, button: GamepadButton, value: f32) -> PadEvent {
+            PadEvent::Button(GamepadButtonChanged {
+                device,
+                button,
+                state: if value > 0.5 {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+                value,
+            })
+        }
+
+        fn axis(device: u64, axis: GamepadAxis, value: f32) -> PadEvent {
+            PadEvent::Axis(GamepadAxisChanged { device, axis, value })
+        }
+
+        /// A cable flicker whose unplug, replug and first samples land in one poll: the pad stays,
+        /// with the samples that followed the replug and nothing it held before the unplug.
+        #[test]
+        fn a_reconnect_within_one_poll_keeps_the_pad_and_its_new_samples() {
+            let pads = pads_after(vec![
+                vec![
+                    plugged(4),
+                    plugged(5),
+                    button(4, GamepadButton::RightTrigger, 1.0),
+                    button(5, GamepadButton::East, 1.0),
+                ],
+                vec![
+                    axis(4, GamepadAxis::LeftStickX, 1.0),
+                    unplugged(4),
+                    plugged(4),
+                    button(4, GamepadButton::South, 1.0),
+                    axis(4, GamepadAxis::LeftStickY, 0.5),
+                    axis(5, GamepadAxis::LeftStickX, -0.5),
+                ],
+            ]);
+            assert_eq!(pads.connected(), 2, "{pads:?}");
+            assert_eq!(pads.pad(4).map(|pad| pad.name.as_str()), Some("Pad"));
+            assert!(pads.pressed(4, GamepadButton::South));
+            assert_eq!(pads.axis(4, GamepadAxis::LeftStickY), 0.5);
+            assert!(
+                !pads.pressed(4, GamepadButton::RightTrigger),
+                "a control held before the unplug is released"
+            );
+            assert_eq!(pads.axis(4, GamepadAxis::LeftStickX), 0.0);
+            // Another pad in the same poll is untouched.
+            assert!(pads.pressed(5, GamepadButton::East));
+            assert_eq!(pads.axis(5, GamepadAxis::LeftStickX), -0.5);
+        }
+
+        /// The last connection event of the poll decides: a pad that ends unplugged is gone, however
+        /// often it came back in between, and no sample brings it back.
+        #[test]
+        fn a_poll_that_ends_unplugged_leaves_no_pad() {
+            for last in [
+                vec![button(4, GamepadButton::RightTrigger, 1.0), unplugged(4)],
+                vec![
+                    unplugged(4),
+                    plugged(4),
+                    button(4, GamepadButton::RightTrigger, 1.0),
+                    unplugged(4),
+                ],
+            ] {
+                let pads = pads_after(vec![vec![plugged(4)], last]);
+                assert_eq!(pads.connected(), 0, "{pads:?}");
+            }
+        }
 
         #[test]
         fn bumpers_and_triggers_map_to_distinct_standard_buttons() {
@@ -941,13 +1375,231 @@ mod gilrs_backend {
             assert!(reader.read().is_empty());
             assert!(reader.read().is_empty());
         }
+
+        /// The element events gilrs emits for a flight stick whose throttle axis (native code
+        /// 0x23) and base button (native code 0x2c) no mapping names, next to a stick X axis
+        /// the driver layout does name.
+        struct FakeJoystick;
+
+        impl FakeJoystick {
+            const THROTTLE: u32 = 0x23;
+            const BASE_BUTTON: u32 = 0x2c;
+            const STICK_X: u32 = 0x0003_0000;
+
+            fn throttle(value: f32) -> ElementEvent {
+                ElementEvent::Axis(Axis::Unknown, value, Self::THROTTLE)
+            }
+
+            fn stick_x(value: f32) -> ElementEvent {
+                ElementEvent::Axis(Axis::LeftStickX, value, Self::STICK_X)
+            }
+
+            fn base_button(down: bool) -> [ElementEvent; 2] {
+                let value = if down { 1.0 } else { 0.0 };
+                let edge = if down {
+                    ElementEvent::Pressed(Button::Unknown, Self::BASE_BUTTON)
+                } else {
+                    ElementEvent::Released(Button::Unknown, Self::BASE_BUTTON)
+                };
+                [
+                    ElementEvent::ButtonValue(Button::Unknown, value, Self::BASE_BUTTON),
+                    edge,
+                ]
+            }
+        }
+
+        fn translate_all(events: &[ElementEvent], raw_for_mapped: bool) -> Vec<PadEvent> {
+            let mut ranges = std::collections::BTreeMap::new();
+            let mut out = Vec::new();
+            for event in events {
+                translate_element(4, *event, &mut ranges, raw_for_mapped, &mut out);
+            }
+            out
+        }
+
+        fn deliver(app: &mut App, events: Vec<PadEvent>) {
+            for event in events {
+                match event {
+                    PadEvent::Connected(m) => {
+                        app.world_mut().write_message(m);
+                    }
+                    PadEvent::Disconnected(m) => {
+                        app.world_mut().write_message(m);
+                    }
+                    PadEvent::Button(m) => {
+                        app.world_mut().write_message(m);
+                    }
+                    PadEvent::Axis(m) => {
+                        app.world_mut().write_message(m);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn an_unmapped_axis_reports_raw_values_and_a_raw_binding_drives_an_action() {
+            use crate::{ActionKind, Actions, Binding, InputConfig, InputPlugin, InputSource};
+
+            let out = translate_all(
+                &[FakeJoystick::throttle(-0.4), FakeJoystick::stick_x(0.25)],
+                false,
+            );
+            assert_eq!(
+                out,
+                vec![
+                    PadEvent::Axis(GamepadAxisChanged {
+                        device: 4,
+                        axis: GamepadAxis::Raw(0x23),
+                        value: -0.4,
+                    }),
+                    PadEvent::Axis(GamepadAxisChanged {
+                        device: 4,
+                        axis: GamepadAxis::LeftStickX,
+                        value: 0.25,
+                    }),
+                ]
+            );
+
+            let config = InputConfig::new()
+                .action("Throttle", ActionKind::Axis1D)
+                .action("Fire", ActionKind::Button)
+                .binding(Binding::new(
+                    "Throttle",
+                    InputSource::gamepad_axis(GamepadAxis::Raw(FakeJoystick::THROTTLE)),
+                ))
+                .binding(Binding::new(
+                    "Fire",
+                    InputSource::gamepad_button(GamepadButton::Raw(FakeJoystick::BASE_BUTTON)),
+                ));
+            let mut app = App::new();
+            app.add_plugins(InputPlugin::new(config));
+            app.world_mut().write_message(GamepadConnected {
+                device: 4,
+                name: "test stick".into(),
+            });
+            app.update();
+            deliver(&mut app, out);
+            app.update();
+            let pad = app
+                .world()
+                .resource::<Gamepads>()
+                .pad(4)
+                .cloned()
+                .expect("stick connected");
+            assert_eq!(pad.raw_axes().collect::<Vec<_>>(), vec![(0x23, -0.4)]);
+            assert!((app.world().resource::<Actions>().axis1d("Throttle") + 0.4).abs() < 1e-6);
+            assert!(!app.world().resource::<Actions>().pressed("Fire"));
+
+            let mut events = vec![FakeJoystick::throttle(0.9)];
+            events.extend(FakeJoystick::base_button(true));
+            deliver(&mut app, translate_all(&events, false));
+            app.update();
+            let actions = app.world().resource::<Actions>();
+            assert!((actions.axis1d("Throttle") - 0.9).abs() < 1e-6);
+            assert!(actions.pressed("Fire") && actions.just_pressed("Fire"));
+
+            deliver(&mut app, translate_all(&FakeJoystick::base_button(false), false));
+            app.update();
+            assert!(!app.world().resource::<Actions>().pressed("Fire"));
+        }
+
+        #[test]
+        fn unmapped_buttons_keep_their_code_and_both_edges() {
+            let mut events = FakeJoystick::base_button(true).to_vec();
+            events.extend(FakeJoystick::base_button(false));
+            let out = translate_all(&events, false);
+            let states: Vec<_> = out
+                .iter()
+                .map(|event| match event {
+                    PadEvent::Button(m) => (m.button, m.state, m.value),
+                    other => panic!("expected a button event, got {other:?}"),
+                })
+                .collect();
+            let raw = GamepadButton::Raw(0x2c);
+            assert_eq!(
+                states,
+                vec![
+                    (raw, ButtonState::Pressed, 1.0),
+                    (raw, ButtonState::Pressed, 1.0),
+                    (raw, ButtonState::Released, 0.0),
+                    (raw, ButtonState::Released, 0.0),
+                ]
+            );
+        }
+
+        #[test]
+        fn raw_for_mapped_reports_named_elements_twice_with_the_native_code() {
+            let named_only = translate_all(&[FakeJoystick::stick_x(0.5)], false);
+            assert_eq!(named_only.len(), 1, "{named_only:?}");
+
+            let out = translate_all(
+                &[
+                    FakeJoystick::stick_x(0.5),
+                    ElementEvent::Axis(Axis::RightZ, -1.0, 0x0003_0005),
+                    ElementEvent::Pressed(Button::South, 0x0001_0130),
+                ],
+                true,
+            );
+            let axis = |axis, value| {
+                PadEvent::Axis(GamepadAxisChanged {
+                    device: 4,
+                    axis,
+                    value,
+                })
+            };
+            let button = |button| {
+                PadEvent::Button(GamepadButtonChanged {
+                    device: 4,
+                    button,
+                    state: ButtonState::Pressed,
+                    value: 1.0,
+                })
+            };
+            assert_eq!(
+                out,
+                vec![
+                    axis(GamepadAxis::LeftStickX, 0.5),
+                    axis(GamepadAxis::Raw(0x0003_0000), 0.5),
+                    axis(GamepadAxis::RightTrigger, 0.0),
+                    axis(GamepadAxis::Raw(0x0003_0005), -1.0),
+                    button(GamepadButton::South),
+                    button(GamepadButton::Raw(0x0001_0130)),
+                ]
+            );
+        }
+
+        #[test]
+        fn mapping_sources_map_onto_pad_mapping() {
+            assert_eq!(
+                pad_mapping(gilrs::MappingSource::SdlMappings),
+                PadMapping::Database
+            );
+            assert_eq!(pad_mapping(gilrs::MappingSource::Driver), PadMapping::Driver);
+            assert_eq!(pad_mapping(gilrs::MappingSource::None), PadMapping::Unmapped);
+            assert_eq!(NAMED_AXES.iter().filter(|a| map_axis(**a).is_some()).count(), 8);
+            assert_eq!(
+                NAMED_BUTTONS.iter().filter(|b| map_button(**b).is_some()).count(),
+                17
+            );
+        }
     }
 }
 
-#[cfg(all(feature = "devices", not(target_os = "android")))]
+#[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))]
 pub use gilrs_backend::PadReader;
+#[cfg(all(feature = "devices", not(any(target_os = "freebsd", target_os = "android"))))]
+pub(crate) use gilrs_backend::{GilrsContext as PadContext, poll_gilrs as poll_pads};
+
+#[cfg(all(feature = "devices", target_os = "freebsd"))]
+pub use crate::gamepad_evdev::PadReader;
+#[cfg(all(feature = "devices", target_os = "freebsd"))]
+pub(crate) use crate::gamepad_evdev::{PadContext, poll_pads};
+
+/// Stores `context` where [`poll_pads`]'s `NonSendMut` parameter can find it.
 #[cfg(all(feature = "devices", not(target_os = "android")))]
-pub(crate) use gilrs_backend::{GilrsContext, install_context, poll_gilrs};
+pub(crate) fn install_context(world: &mut World, context: PadContext) {
+    world.insert_non_send(context);
+}
 
 /// The fastest rate a gyro sample keeps, in rad/s (about 5730 deg/s, past every consumer IMU's
 /// range); a larger or non-finite rate reads as 0, so one corrupt sample cannot spin the view.
@@ -1015,8 +1667,8 @@ fn unit_up([x, y, z]: [f32; 3]) -> Option<[f32; 3]> {
 
 /// The desktop backend system's type (fn pointer), for scheduling in the plugin.
 #[cfg(all(feature = "devices", not(target_os = "android")))]
-pub(crate) type GilrsPoll = fn(
-    Option<NonSendMut<GilrsContext>>,
+pub(crate) type PadPoll = fn(
+    Option<NonSendMut<PadContext>>,
     ResMut<Gamepads>,
     MessageWriter<regia_platform::GamepadConnected>,
     MessageWriter<regia_platform::GamepadDisconnected>,
@@ -1029,6 +1681,7 @@ pub(crate) type GilrsPoll = fn(
 pub(crate) type AndroidPoll = fn(
     ResMut<Gamepads>,
     Res<Time>,
+    MessageReader<regia_platform::NativeKeyInput>,
     MessageReader<regia_platform::KeyboardInput>,
     MessageReader<regia_platform::TouchInput>,
     Res<crate::Touches>,
@@ -1037,6 +1690,7 @@ pub(crate) type AndroidPoll = fn(
     MessageWriter<regia_platform::GamepadButtonChanged>,
     MessageWriter<regia_platform::GamepadAxisChanged>,
     Local<AndroidPendingSamples>,
+    Local<AndroidAxisState>,
     Local<GamepadScanGate>,
 );
 
@@ -1149,33 +1803,36 @@ pub(crate) fn note_gamepad_scan(
 #[cfg(target_os = "android")]
 mod android_backend {
     use super::*;
-    use crate::android_map::{android_keycode, button_from_akeycode, joystick_from_touch};
+    use crate::android_map::joystick_from_touch;
     use regia_platform::{
         GamepadAxisChanged, GamepadButtonChanged, GamepadConnected, GamepadDisconnected, KeyboardInput,
-        TouchInput,
+        NativeKeyInput, TouchInput,
     };
 
     /// `PreUpdate` (set [`crate::InputSet::Backends`]): the Android gamepad backend.
     ///
     /// * Device discovery: polls `InputManager` through `GamepadScanGate` (JNI) and writes
-    ///   `GamepadConnected`/`GamepadDisconnected` for gamepad/joystick-class devices. A button or
-    ///   stick edge hints a new scan even while another pad is connected (at most once per
-    ///   30 frames of active input).
-    /// * Buttons: winit delivers gamepad keys as `KeyboardInput` with physical key
-    ///   `Unidentified(Android(<akeycode>))`. winit does not expose the Android device id, so
-    ///   every sample goes to the first pad `InputManager` has actually returned. Samples that
-    ///   arrive before that stay unattributed; they are applied on the enumerate frame that
-    ///   first reports an id, after that frame's disconnects. An empty enumerate leaves the
-    ///   current pads in place.
-    /// * Left stick: joystick MotionEvents arrive as touch "Moved" reports (see
-    ///   [`joystick_from_touch`]); Android's Y is flipped to up-positive. The right stick and hat
-    ///   axes are **not reachable** through winit 0.30 (it reads only AXIS_X/AXIS_Y of the
-    ///   pointer) — see the M7 report; full axes need a Java-shim observer hook (specs/21).
+    ///   `GamepadConnected`/`GamepadDisconnected` for gamepad/joystick-class devices. A button
+    ///   edge, or axes from a device that is not connected, hints a new scan even while another
+    ///   pad is connected (at most once per 30 frames of active input).
+    /// * Buttons: winit delivers gamepad keys as unidentified keys; the runner writes their
+    ///   keycode as a number in `NativeKeyInput` (see `android_button_samples`). winit does not
+    ///   expose the Android device id, so every button goes to the first pad `InputManager` has
+    ///   actually returned. Samples that arrive before that stay unattributed; they are applied on
+    ///   the enumerate frame that first reports an id, after that frame's disconnects. An empty
+    ///   enumerate leaves the current pads in place.
+    /// * Axes: the GameActivity native glue passes only touchscreen motion events on, so the
+    ///   generated activity records joystick `MotionEvent`s itself and this polls its snapshot
+    ///   ([`regia_platform::native_pad_axes`]): both sticks, both analog triggers and the hat, per
+    ///   device id, mapped by [`crate::android_map::pad_axes_from_native`]. A project whose activity
+    ///   predates that hook falls back to winit's touch reports, which carry the left stick only
+    ///   ([`joystick_from_touch`]).
     #[tracing::instrument(target = "regia_input", level = "trace", skip_all)]
     #[allow(clippy::too_many_arguments)] // an ECS system: one parameter per resource it touches
     pub fn poll_android_gamepads(
         mut gamepads: ResMut<Gamepads>,
         time: Res<Time>,
+        mut native_keys: MessageReader<NativeKeyInput>,
         mut keys: MessageReader<KeyboardInput>,
         mut touches: MessageReader<TouchInput>,
         touch_state: Res<crate::Touches>,
@@ -1184,10 +1841,12 @@ mod android_backend {
         mut buttons: MessageWriter<GamepadButtonChanged>,
         mut axes: MessageWriter<GamepadAxisChanged>,
         mut pending: Local<super::AndroidPendingSamples>,
+        mut axis_state: Local<super::AndroidAxisState>,
         mut scan_gate: Local<super::GamepadScanGate>,
     ) {
+        let frame = time.frame_count();
         // --- device discovery -----------------------------------------------------
-        let scan = scan_gate.due(time.frame_count());
+        let scan = scan_gate.due(frame);
         let enumerated = if scan {
             Some(
                 regia_platform::enumerate_gamepads()
@@ -1199,6 +1858,15 @@ mod android_backend {
             None
         };
         let plan = super::plan_android_devices(&gamepads, enumerated.as_deref());
+        let connecting: BTreeSet<u64> = plan.connect.iter().map(|(id, _)| *id).collect();
+        for device in &plan.disconnect {
+            axis_state.forget(*device);
+        }
+        let live: BTreeSet<u64> = gamepads
+            .pads()
+            .map(|(id, _)| id)
+            .filter(|id| !plan.disconnect.contains(id) && !connecting.contains(id))
+            .collect();
         for (device, name) in plan.connect {
             connected.write(GamepadConnected { device, name });
         }
@@ -1206,28 +1874,39 @@ mod android_backend {
             disconnected.write(GamepadDisconnected { device });
         }
 
-        // --- buttons and the left stick, attributed after the enumerate plan ------
+        // --- buttons, attributed after the enumerate plan -------------------------
         // Pad input may come from an additional device: hint discovery regardless of pad count.
-        let mut pad_edge = false;
-        let mut button_samples = Vec::new();
-        for key in keys.read() {
-            if let Some(button) = android_keycode(&key.physical_key).and_then(button_from_akeycode) {
-                pad_edge = true;
-                let (state, value) = match key.state {
-                    ButtonState::Pressed => (ButtonState::Pressed, 1.0),
-                    ButtonState::Released => (ButtonState::Released, 0.0),
-                };
-                button_samples.push((button, state, value));
-            }
-        }
+        let button_samples = super::android_button_samples(native_keys.read(), keys.read());
+        let mut pad_edge = !button_samples.is_empty();
+
+        // --- axes: the activity's snapshot, or winit's touch reports on an old shim -
+        let has_pad = gamepads.connected() > 0;
+        let snapshot = if axis_state.poll_due(frame, has_pad) {
+            regia_platform::native_pad_axes()
+        } else {
+            Some(Vec::new())
+        };
         let mut axis_samples = Vec::new();
-        for touch in touches.read() {
-            if let Some((x, y)) =
-                joystick_from_touch(touch.phase, touch.position, touch_state.get(touch.id).is_some())
-            {
-                pad_edge = true;
-                axis_samples.push((GamepadAxis::LeftStickX, x));
-                axis_samples.push((GamepadAxis::LeftStickY, y));
+        match snapshot {
+            Some(pads) => {
+                // Touch reports are not joystick input when the activity records axes.
+                touches.clear();
+                let (events, unknown) = axis_state.changes(&pads, &live, &connecting);
+                pad_edge |= unknown;
+                for event in events {
+                    axes.write(event);
+                }
+            }
+            None => {
+                for touch in touches.read() {
+                    if let Some((x, y)) =
+                        joystick_from_touch(touch.phase, touch.position, touch_state.get(touch.id).is_some())
+                    {
+                        pad_edge = true;
+                        axis_samples.push((GamepadAxis::LeftStickX, x));
+                        axis_samples.push((GamepadAxis::LeftStickY, y));
+                    }
+                }
             }
         }
         let (button_events, axis_events) =
@@ -1239,7 +1918,7 @@ mod android_backend {
             axes.write(event);
         }
         if pad_edge {
-            scan_gate.hint_input(time.frame_count(), gamepads.connected() > 0);
+            scan_gate.hint_input(frame, has_pad);
         }
 
         // --- rumble ---------------------------------------------------------------
@@ -1297,6 +1976,119 @@ impl PhoneVibration {
         amplitude: f32,
     ) -> Result<(), regia_platform::ServiceError> {
         haptics.vibrate(duration, self.scaled_amplitude(amplitude))
+    }
+}
+
+/// Gamepad buttons from this frame's Android key events.
+///
+/// The runner writes a [`regia_platform::NativeKeyInput`] carrying the keycode as a number next to
+/// every unidentified [`regia_platform::KeyboardInput`]; those are read when present. A frame with
+/// none (an app that injects only the text form) falls back to parsing the physical-key text,
+/// which accepts the hexadecimal form winit prints and decimal. Auto-repeat events are skipped: a
+/// held button is already down.
+#[cfg(any(target_os = "android", test))]
+fn android_button_samples<'a>(
+    native: impl IntoIterator<Item = &'a regia_platform::NativeKeyInput>,
+    keys: impl IntoIterator<Item = &'a regia_platform::KeyboardInput>,
+) -> Vec<(GamepadButton, ButtonState, f32)> {
+    use crate::android_map::{android_keycode, button_from_akeycode};
+    let sample = |state: ButtonState, button: GamepadButton| match state {
+        ButtonState::Pressed => (button, ButtonState::Pressed, 1.0),
+        ButtonState::Released => (button, ButtonState::Released, 0.0),
+    };
+    let mut saw_native = false;
+    let mut out = Vec::new();
+    for key in native {
+        saw_native = true;
+        if key.repeat {
+            continue;
+        }
+        if let regia_platform::NativeKeyCode::Android(code) = key.code
+            && let Some(button) = button_from_akeycode(code)
+        {
+            out.push(sample(key.state, button));
+        }
+    }
+    if saw_native {
+        return out;
+    }
+    for key in keys {
+        if key.repeat {
+            continue;
+        }
+        if let Some(button) = android_keycode(&key.physical_key).and_then(button_from_akeycode) {
+            out.push(sample(key.state, button));
+        }
+    }
+    out
+}
+
+/// Controller-axis state of the Android backend between frames (ADR-16084).
+///
+/// The generated activity keeps the latest raw axes per device; the backend polls that snapshot
+/// and writes only the values that changed since it last wrote them, per device and axis.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+pub struct AndroidAxisState {
+    /// The last value written per device and axis.
+    last: BTreeMap<(u64, GamepadAxis), f32>,
+    /// Frame of the last poll while no pad was connected.
+    idle_poll_at: Option<u64>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AndroidAxisState {
+    /// Whether to read the activity's snapshot this frame: every frame while a pad is connected,
+    /// otherwise once per [`ANDROID_GAMEPAD_INPUT_RESCAN_FRAMES`], so a pad that has only moved a
+    /// stick is still found.
+    fn poll_due(&mut self, frame: u64, has_connected_pad: bool) -> bool {
+        if has_connected_pad {
+            self.idle_poll_at = None;
+            return true;
+        }
+        let due = self
+            .idle_poll_at
+            .is_none_or(|last| frame < last || frame - last >= ANDROID_GAMEPAD_INPUT_RESCAN_FRAMES);
+        if due {
+            self.idle_poll_at = Some(frame);
+        }
+        due
+    }
+
+    /// Drops what was written for `device`, so a reconnect writes its axes again.
+    fn forget(&mut self, device: u64) {
+        self.last.retain(|(id, _), _| *id != device);
+    }
+
+    /// Axis messages for this frame's snapshot. A device in `connected` gets one message per
+    /// axis whose value changed since the last write. Returns `true` as the second value when the
+    /// snapshot names a device that is neither connected nor `connecting` this frame, so the caller
+    /// can ask for a device scan. A connecting device's axes are written next frame, after its
+    /// connect message has been applied.
+    fn changes(
+        &mut self,
+        pads: &[regia_platform::NativePadAxes],
+        connected: &BTreeSet<u64>,
+        connecting: &BTreeSet<u64>,
+    ) -> (Vec<GamepadAxisChanged>, bool) {
+        let mut events = Vec::new();
+        let mut unknown = false;
+        for pad in pads {
+            let Ok(device) = u64::try_from(pad.device) else {
+                continue;
+            };
+            if !connected.contains(&device) {
+                unknown |= !connecting.contains(&device);
+                continue;
+            }
+            for (axis, value) in crate::android_map::pad_axes_from_native(pad) {
+                let previous = self.last.insert((device, axis), value);
+                if previous != Some(value) {
+                    events.push(GamepadAxisChanged { device, axis, value });
+                }
+            }
+        }
+        (events, unknown)
     }
 }
 
@@ -1538,6 +2330,166 @@ mod tests {
             "the new window is measured from the backwards walk"
         );
         assert!(gate.due(700));
+    }
+
+    fn native_key(
+        code: regia_platform::NativeKeyCode,
+        state: ButtonState,
+        repeat: bool,
+    ) -> regia_platform::NativeKeyInput {
+        regia_platform::NativeKeyInput {
+            window: Entity::PLACEHOLDER,
+            code,
+            state,
+            repeat,
+            timestamp: regia_platform::InputTimestamp::ZERO,
+        }
+    }
+
+    fn text_key(physical_key: &str, state: ButtonState) -> regia_platform::KeyboardInput {
+        regia_platform::KeyboardInput {
+            window: Entity::PLACEHOLDER,
+            physical_key: physical_key.to_owned(),
+            logical_key: String::new(),
+            state,
+            repeat: false,
+            timestamp: regia_platform::InputTimestamp::ZERO,
+        }
+    }
+
+    /// The runner writes winit's hexadecimal text and the numeric code for each pad button; the
+    /// numeric message wins and the text is not counted a second time.
+    #[test]
+    fn android_buttons_come_from_the_numeric_keycode_once() {
+        use regia_platform::NativeKeyCode::{Android, Xkb};
+        let native = [
+            native_key(Android(96), ButtonState::Pressed, false),
+            native_key(Android(96), ButtonState::Pressed, true),
+            native_key(Android(108), ButtonState::Released, false),
+            native_key(Android(19), ButtonState::Pressed, false),
+            native_key(Xkb(96), ButtonState::Pressed, false),
+        ];
+        let text = [
+            text_key("Unidentified(Android(0x0060))", ButtonState::Pressed),
+            text_key("Unidentified(Android(0x006C))", ButtonState::Released),
+        ];
+        assert_eq!(
+            android_button_samples(&native, &text),
+            vec![
+                (GamepadButton::South, ButtonState::Pressed, 1.0),
+                (GamepadButton::Start, ButtonState::Released, 0.0),
+            ],
+            "repeat, D-pad and non-Android codes are not pad buttons; text is not re-read"
+        );
+    }
+
+    /// Without numeric messages (text-only injection), the hexadecimal text winit prints still
+    /// maps, and so does decimal text.
+    #[test]
+    fn android_buttons_fall_back_to_hex_or_decimal_key_text() {
+        let text = [
+            text_key("Unidentified(Android(0x0060))", ButtonState::Pressed),
+            text_key("Unidentified(Android(0x0060))", ButtonState::Released),
+            text_key("Unidentified(Android(103))", ButtonState::Pressed),
+            text_key("KeyA", ButtonState::Pressed),
+        ];
+        assert_eq!(
+            android_button_samples(&[], &text),
+            vec![
+                (GamepadButton::South, ButtonState::Pressed, 1.0),
+                (GamepadButton::South, ButtonState::Released, 0.0),
+                (GamepadButton::RightShoulder, ButtonState::Pressed, 1.0),
+            ]
+        );
+    }
+
+    fn native_pad(device: i32, set: &[(u32, f32)]) -> regia_platform::NativePadAxes {
+        let mut values = [f32::NAN; regia_platform::NATIVE_PAD_AXES.len()];
+        for &(id, value) in set {
+            if let Some(index) = regia_platform::NATIVE_PAD_AXES.iter().position(|&a| a == id) {
+                values[index] = value;
+            }
+        }
+        regia_platform::NativePadAxes {
+            device,
+            values,
+            flat: [0.0; regia_platform::NATIVE_PAD_AXES.len()],
+        }
+    }
+
+    #[test]
+    fn android_axis_snapshots_write_only_changes_for_connected_pads() {
+        let mut state = AndroidAxisState::default();
+        let connected: BTreeSet<u64> = [4].into();
+        let none = BTreeSet::new();
+        // AXIS_X, AXIS_Y, AXIS_Z, AXIS_RZ, AXIS_LTRIGGER.
+        let pad = native_pad(4, &[(0, 0.5), (1, 0.0), (11, -0.25), (14, 0.5), (17, 0.75)]);
+        let (events, unknown) = state.changes(&[pad], &connected, &none);
+        assert!(!unknown);
+        let got: Vec<(GamepadAxis, f32)> = events.iter().map(|e| (e.axis, e.value)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (GamepadAxis::LeftStickX, 0.5),
+                (GamepadAxis::LeftStickY, 0.0),
+                (GamepadAxis::RightStickX, -0.25),
+                (GamepadAxis::RightStickY, -0.5),
+                (GamepadAxis::LeftTrigger, 0.75),
+            ]
+        );
+        assert!(events.iter().all(|e| e.device == 4));
+        // The same snapshot again writes nothing; one moved axis writes one message.
+        assert!(state.changes(&[pad], &connected, &none).0.is_empty());
+        let moved = native_pad(4, &[(0, 0.5), (1, 0.0), (11, -0.25), (14, 0.5), (17, 0.0)]);
+        let (events, _) = state.changes(&[moved], &connected, &none);
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].axis, events[0].value), (GamepadAxis::LeftTrigger, 0.0));
+        // After a disconnect the device's axes are written again on reconnect.
+        state.forget(4);
+        assert_eq!(state.changes(&[moved], &connected, &none).0.len(), 5);
+    }
+
+    #[test]
+    fn android_axes_of_an_unknown_device_ask_for_a_scan_but_a_connecting_one_waits() {
+        let mut state = AndroidAxisState::default();
+        let pad = native_pad(9, &[(0, 1.0), (1, 0.0)]);
+        let (events, unknown) = state.changes(&[pad], &BTreeSet::new(), &BTreeSet::new());
+        assert!(events.is_empty());
+        assert!(unknown, "an id InputManager has not reported asks for a scan");
+        let connecting: BTreeSet<u64> = [9].into();
+        let (events, unknown) = state.changes(&[pad], &BTreeSet::new(), &connecting);
+        assert!(
+            events.is_empty(),
+            "written next frame, after the connect is applied"
+        );
+        assert!(!unknown);
+        // The values were never written, so the first frame as a connected pad writes them.
+        let (events, _) = state.changes(&[pad], &connecting, &BTreeSet::new());
+        assert_eq!(events.len(), 2);
+        // A negative id is not a device.
+        let (events, unknown) = state.changes(
+            &[native_pad(-1, &[(0, 1.0), (1, 0.0)])],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert!(events.is_empty() && !unknown);
+    }
+
+    #[test]
+    fn android_axis_poll_runs_every_frame_with_a_pad_and_every_30_without() {
+        let mut state = AndroidAxisState::default();
+        assert!(state.poll_due(0, false), "the first idle frame polls");
+        assert!(!state.poll_due(1, false));
+        assert!(!state.poll_due(29, false));
+        assert!(state.poll_due(30, false));
+        assert!(state.poll_due(31, true));
+        assert!(state.poll_due(32, true));
+        assert!(
+            state.poll_due(33, false),
+            "the idle cadence restarts after a pad leaves"
+        );
+        assert!(!state.poll_due(34, false));
+        assert!(state.poll_due(5, false), "a clock that went backwards polls");
     }
 
     #[test]
@@ -2115,5 +3067,83 @@ mod hotplug_tests {
         assert_eq!(plan.connect, vec![(2, "Second".into())]);
         assert!(plan.disconnect.is_empty());
         assert_eq!(plan.target, Some(1));
+    }
+
+    #[test]
+    fn a_described_pad_lists_its_info_and_raw_elements_until_it_disconnects() {
+        let mut app = super::tests::app_with_gamepads();
+        app.world_mut().write_message(GamepadConnected {
+            device: 9,
+            name: "test throttle".into(),
+        });
+        let mut info = PadInfo::new(PadMapping::Driver);
+        info.vendor_id = Some(0x1234);
+        info.product_id = Some(0x5678);
+        info.axis_codes.insert(GamepadAxis::LeftStickX, 0x0003_0000);
+        app.world_mut()
+            .resource_mut::<Gamepads>()
+            .describe_pad(9, info.clone());
+        for (axis, value) in [(GamepadAxis::Raw(0x23), 0.5), (GamepadAxis::Raw(0x06), -3.0)] {
+            app.world_mut().write_message(GamepadAxisChanged {
+                device: 9,
+                axis,
+                value,
+            });
+        }
+        app.world_mut().write_message(GamepadButtonChanged {
+            device: 9,
+            button: GamepadButton::Raw(0x2c),
+            state: ButtonState::Pressed,
+            value: 1.0,
+        });
+        app.update();
+
+        let gamepads = app.world().resource::<Gamepads>();
+        let pad = gamepads.pad(9).expect("connected");
+        assert_eq!(&pad.info, &info, "the Connected message keeps the description");
+        assert_eq!(
+            pad.raw_axes().collect::<Vec<_>>(),
+            vec![(0x06, -1.0), (0x23, 0.5)]
+        );
+        let buttons: Vec<_> = pad
+            .raw_buttons()
+            .map(|(code, b)| (code, b.just_pressed))
+            .collect();
+        assert_eq!(buttons, vec![(0x2c, true)]);
+        assert!(gamepads.pressed(9, GamepadButton::Raw(0x2c)));
+        assert!(!gamepads.pressed(9, GamepadButton::Raw(0x2d)));
+        assert_eq!(gamepads.axis(9, GamepadAxis::Raw(0x23)), 0.5);
+
+        app.world_mut().write_message(GamepadDisconnected { device: 9 });
+        app.update();
+        app.world_mut().write_message(GamepadConnected {
+            device: 9,
+            name: "a different device".into(),
+        });
+        app.update();
+        let pad = app
+            .world()
+            .resource::<Gamepads>()
+            .pad(9)
+            .cloned()
+            .expect("reconnected");
+        assert_eq!(
+            pad.info.mapping,
+            PadMapping::Unreported,
+            "info leaves with the pad"
+        );
+        assert_eq!(pad.raw_axes().count(), 0);
+    }
+
+    #[test]
+    fn raw_for_mapped_is_an_opt_in_setting() {
+        let mut gamepads = Gamepads::default();
+        assert!(!gamepads.raw_for_mapped());
+        gamepads.set_raw_for_mapped(true);
+        assert!(gamepads.raw_for_mapped());
+        assert_eq!(PadMapping::default().as_str(), "unreported");
+        assert_eq!(PadMapping::Database.as_str(), "database");
+        assert_eq!(PadMapping::Driver.as_str(), "driver");
+        assert_eq!(PadMapping::Unmapped.as_str(), "unmapped");
     }
 }

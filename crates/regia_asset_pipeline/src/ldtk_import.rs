@@ -29,6 +29,8 @@ use serde_json::Value;
 pub mod limits {
     /// Largest `.ldtk` / `.ldtkl` file read (bytes).
     pub const MAX_FILE_BYTES: u64 = 64 << 20;
+    /// Most bytes of external levels read by one import (a file several levels name counts each time).
+    pub const MAX_EXTERNAL_BYTES: u64 = 256 << 20;
     /// Most levels in a project.
     pub const MAX_LEVELS: usize = 1_024;
     /// Most layers (level × layer total).
@@ -485,6 +487,7 @@ pub fn import_ldtk(bytes: &[u8], dir: &Path) -> Result<ImportedLdtk, LdtkError> 
     // -- External levels --------------------------------------------------------
     let mut side_files: Vec<std::path::PathBuf> = Vec::new();
     let mut layer_total = 0usize;
+    let mut external_bytes = 0u64;
     for level in &mut levels {
         match (&level.external_rel_path, &level.layer_instances) {
             (Some(rel), _) => {
@@ -498,6 +501,12 @@ pub fn import_ldtk(bytes: &[u8], dir: &Path) -> Result<ImportedLdtk, LdtkError> 
                     .map_err(|e| LdtkError::External(format!("cannot read `{rel}`: {e}")))?;
                 if data.len() as u64 > limits::MAX_FILE_BYTES {
                     return Err(LdtkError::Limits("an external level is larger than 64 MiB"));
+                }
+                external_bytes += data.len() as u64;
+                if external_bytes > limits::MAX_EXTERNAL_BYTES {
+                    return Err(LdtkError::Limits(
+                        "the external levels are larger than 256 MiB in total",
+                    ));
                 }
                 let external: LdtkLevel = serde_json::from_slice(&data)
                     .map_err(|e| LdtkError::External(format!("`{rel}` does not parse: {e}")))?;
@@ -513,9 +522,9 @@ pub fn import_ldtk(bytes: &[u8], dir: &Path) -> Result<ImportedLdtk, LdtkError> 
             _ => {}
         }
         layer_total += level.layer_instances.as_ref().map_or(0, Vec::len);
-    }
-    if layer_total > limits::MAX_LAYERS {
-        return Err(LdtkError::Limits("more than 16384 layers in total"));
+        if layer_total > limits::MAX_LAYERS {
+            return Err(LdtkError::Limits("more than 16384 layers in total"));
+        }
     }
 
     // -- World positions ---------------------------------------------------------
@@ -625,6 +634,7 @@ pub fn import_ldtk(bytes: &[u8], dir: &Path) -> Result<ImportedLdtk, LdtkError> 
                 spacing: u32::try_from(ts.spacing).unwrap_or(u32::MAX),
                 margin: u32::try_from(ts.padding).unwrap_or(u32::MAX),
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             },
             grid_size: ts.tile_grid_size,
             columns: ts.c_wid,
@@ -1880,5 +1890,33 @@ mod tests {
         assert_eq!(ids.len(), 1200, "three IntGrid layers of 400 values");
         let unique: std::collections::BTreeSet<u32> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "every merged object id is distinct");
+    }
+
+    /// Every level reads its external file, so many levels naming one file multiplied its size:
+    /// the bytes read over one import are limited as well as each file.
+    #[test]
+    fn external_levels_are_limited_in_total() {
+        let dir = regia_test_utils::unique_temp_dir("ldtk-external-total");
+        let mut shared = serde_json::to_vec(&level("shared", 0, 0, json!([]))).expect("serialize");
+        // 16 MiB of trailing white space: JSON, and cheap to parse.
+        shared.resize(16 << 20, b' ');
+        std::fs::write(dir.join("shared.ldtkl"), &shared).expect("write");
+        let project = |levels: usize| {
+            let mut root = project_json(true);
+            let list: Vec<_> = (0..levels)
+                .map(|i| {
+                    let mut l = level(&format!("L{i}"), 32 * i as i64, 0, json!(null));
+                    l["externalRelPath"] = json!("shared.ldtkl");
+                    l
+                })
+                .collect();
+            root["levels"] = json!(list);
+            import_ldtk(&serde_json::to_vec(&root).expect("serialize"), &dir).map(|_| ())
+        };
+        project(16).expect("256 MiB in total is within the limit");
+        let err = project(17).expect_err("272 MiB in total");
+        assert_eq!(err.code(), "ldtk_limits", "{err}");
+        assert!(err.to_string().contains("external levels"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

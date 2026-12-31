@@ -149,6 +149,17 @@ pub trait NetGame: 'static {
         Ok(())
     }
 
+    /// Whether the server may compress this message for clients that accept it
+    /// (`ServerConfig::payload_compression`, ADR-16964). Asked for large reliable messages only.
+    ///
+    /// Return true for state the server wrote from its own simulation: snapshots and deltas. Never
+    /// for a message that holds a secret (a token, a password, another player's hidden state) or
+    /// bytes a client chose (chat, names, join data): the compressed length shows an observer how
+    /// well the two match. The default compresses nothing.
+    fn compress_payload(_message: &Self::Message) -> bool {
+        false
+    }
+
     /// Store-ticket bytes the server's `JoinTicketCheck` sees, when the host installed one.
     ///
     /// The default is an empty slice, so a game that does not carry a ticket is unchanged.

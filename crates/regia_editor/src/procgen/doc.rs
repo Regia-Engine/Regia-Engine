@@ -270,6 +270,12 @@ impl ProcGraphCommand {
 }
 
 impl EditorCommand for ProcGraphCommand {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::path(
+            crate::command::scope::PROC_GRAPH,
+            &self.path,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(world, &self.path, &self.after);
     }
@@ -357,7 +363,7 @@ pub fn edit<R>(
         before,
         after,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
@@ -1249,6 +1255,20 @@ impl kit::Editor for ProcGraphDoc {
             .collect()
     }
 
+    fn box_hits(&self, rect: [f32; 4]) -> BTreeSet<u32> {
+        let mut hits = kit::inside(self.positions(), rect);
+        let layout = super::legacy_layout::legacy_layout(&self.graph);
+        let frames = layout.notes.iter().map(|(id, frame)| (*id, frame.min, frame.max));
+        let points = layout.folded.iter().filter_map(|id| {
+            let node = self.graph.nodes.get(id)?;
+            Some((*id, [node.at.0 as f32, node.at.1 as f32]))
+        });
+        hits.extend(crate::graph_kit::interaction::layout_box_hits(
+            rect, frames, points,
+        ));
+        hits
+    }
+
     fn connections(&self) -> Vec<(u32, u32)> {
         self.graph
             .edges
@@ -1565,6 +1585,10 @@ impl SetGeneratorSeed {
 }
 
 impl EditorCommand for SetGeneratorSeed {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::set(world, self.entity, self.after);
     }
@@ -1650,7 +1674,7 @@ pub fn set_seed(world: &mut World, e: Entity, seed: Option<u32>) -> Result<u32, 
         before,
         after: seed,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
@@ -2162,7 +2186,8 @@ pub(crate) fn project_graphs(world: &World) -> Vec<(String, String)> {
                             stack.push(p);
                         }
                     } else if p.to_string_lossy().ends_with(".pgraph.ron")
-                        && let (Ok(rel), Ok(text)) = (p.strip_prefix(root), std::fs::read_to_string(&p))
+                        && let (Ok(rel), Ok(text)) =
+                            (p.strip_prefix(root), regia_agent::confined_fs::read_to_string(&p))
                     {
                         out.push((rel.to_string_lossy().replace('\\', "/"), text));
                     }

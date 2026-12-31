@@ -54,6 +54,10 @@ pub fn leaf_present(instance_hash: u64, density: f32) -> bool {
 pub struct ScatterSeason {
     tint: [f32; 3],
     density: f32,
+    /// Rank-one colour map (ADR-16411). Skipped by serde: the stored season is still tint and
+    /// density. `None` keeps the per-channel multiply.
+    #[serde(skip)]
+    remap: Option<regia_render::SeasonRemap>,
 }
 
 impl Eq for ScatterSeason {}
@@ -80,6 +84,17 @@ impl ScatterSeason {
             } else {
                 0.0
             },
+            remap: None,
+        }
+    }
+
+    /// [`Self::new`] plus a luminance-preserving map. An identity or absent map is dropped, so
+    /// the multiply path stays the one [`Self::new`] builds.
+    #[must_use]
+    pub fn with_remap(tint: [f32; 3], density: f32, remap: Option<regia_render::SeasonRemap>) -> Self {
+        Self {
+            remap: remap.filter(|remap| remap.is_active()),
+            ..Self::new(tint, density)
         }
     }
 
@@ -95,10 +110,16 @@ impl ScatterSeason {
         self.density
     }
 
-    /// Whether the season changes nothing: no tint, every instance in leaf.
+    /// The luminance-preserving map, when this season carries one.
+    #[must_use]
+    pub fn remap(&self) -> Option<regia_render::SeasonRemap> {
+        self.remap
+    }
+
+    /// Whether the season changes nothing: no tint, every instance in leaf, no map.
     #[must_use]
     pub fn is_neutral(&self) -> bool {
-        self.tint == [1.0; 3] && self.density >= 1.0
+        self.tint == [1.0; 3] && self.density >= 1.0 && self.remap.is_none()
     }
 }
 
@@ -153,5 +174,14 @@ mod tests {
         assert!(ScatterSeason::new([1.0; 3], 3.0).is_neutral());
         assert!(!ScatterSeason::new([1.0; 3], 0.5).is_neutral());
         assert!(!ScatterSeason::new([1.0, 0.5, 1.0], 1.0).is_neutral());
+        let orange = regia_render::SeasonRemap::prepare(
+            regia_render::BROADLEAF_REFERENCE,
+            regia_render::BROADLEAF_AUTUMN,
+            1.0,
+        );
+        let mapped = ScatterSeason::with_remap([1.0; 3], 1.0, orange);
+        assert!(!mapped.is_neutral());
+        assert!(mapped.remap().is_some());
+        assert!(ScatterSeason::with_remap([1.0; 3], 1.0, None).is_neutral());
     }
 }

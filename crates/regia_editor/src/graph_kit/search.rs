@@ -97,7 +97,7 @@ impl SearchList<'_> {
         hits: impl FnOnce(&str) -> Vec<T>,
         label: impl Fn(&T) -> String,
     ) -> Option<T> {
-        let mut edit = egui::TextEdit::singleline(query).hint_text(self.hint);
+        let mut edit = crate::controls::floor_singleline(ui, query).hint_text(self.hint);
         if let Some(width) = self.width {
             edit = edit.desired_width(width);
         }

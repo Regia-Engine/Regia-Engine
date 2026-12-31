@@ -281,8 +281,11 @@ pub fn hlod_proxy(world: &regia_ecs::prelude::World, params: &Value) -> Result<V
     let node = small(map, "node")?;
     // Capped, regular files only (ADR-5597): a FIFO at the index or sidecar name blocked the
     // world thread, and the file was read whole whatever its size.
-    let bytes = crate::req_path::read_file_capped(&path, crate::req_path::MAX_READ_BYTES)
-        .map_err(|e| hlod_error("hlod_index_unreadable", format!("{}: {e}", path.display())))?;
+    let bytes = crate::req_path::read_file_capped(
+        &regia_asset::cook_set::resolve(&path),
+        crate::req_path::MAX_READ_BYTES,
+    )
+    .map_err(|e| hlod_error("hlod_index_unreadable", format!("{}: {e}", path.display())))?;
     let index = regia_world::format::WorldIndex::decode_any(&bytes)
         .map_err(|e| hlod_error("hlod_index_unreadable", format!("{}: {e}", path.display())))?;
     // The scatter's voxel proxies (ADR-3253), a sidecar beside the index; absent without scatter.
@@ -293,7 +296,13 @@ pub fn hlod_proxy(world: &regia_ecs::prelude::World, params: &Value) -> Result<V
                 regia_world::hlod_voxels::hlod_voxels_id(regia_scene::level::LevelId(index.level)),
             ))
         })
-        .and_then(|file| crate::req_path::read_file_capped(&file, crate::req_path::MAX_READ_BYTES).ok())
+        .and_then(|file| {
+            crate::req_path::read_file_capped(
+                &regia_asset::cook_set::resolve(&file),
+                crate::req_path::MAX_READ_BYTES,
+            )
+            .ok()
+        })
         .map(|bytes| {
             regia_world::hlod_voxels::HlodVoxels::from_bytes(&bytes, regia_scene::level::LevelId(index.level))
                 .map_err(|e| hlod_error("hlod_voxels_unreadable", format!("voxel table: {e}")))
@@ -333,7 +342,10 @@ pub fn hlod_proxy(world: &regia_ecs::prelude::World, params: &Value) -> Result<V
                 .and_then(Value::as_str)
                 .and_then(|id| id.parse::<regia_core::id::Guid>().ok())
                 .and_then(|id| {
-                    std::fs::read(dir.join(regia_asset::cooked_file_name(regia_asset::AssetId(id)))).ok()
+                    regia_asset::cook_set::read(
+                        &dir.join(regia_asset::cooked_file_name(regia_asset::AssetId(id))),
+                    )
+                    .ok()
                 })
                 .and_then(|bytes| regia_asset::load_material_bytes(&bytes).ok())
                 .map(|(_, m)| m.authored.render_state.alpha_mode == regia_asset::AlphaMode::Mask);
@@ -408,6 +420,7 @@ pub fn hlod_proxy_report_with(
                 "voxels": v.voxels,
                 "voxel_size_m": v.voxel_size_m,
                 "bytes": v.bytes,
+                "shape": regia_world::hlod_voxels::hlod_scatter_shape_name(v.shape),
             })),
             "casts_shadow": shadow_cascades > 0 && !kinds.is_empty(),
         })
@@ -674,6 +687,7 @@ mod tests {
             voxels: 2048,
             voxel_size_m: 4.0,
             bytes: 30_000,
+            shape: regia_world::hlod_voxels::HLOD_SCATTER_SHAPE_BOXES,
         });
         // ADR-3253: mesh, atlas and voxel kinds per node; shadows follow the tier's cascades.
         let off = hlod_proxy_report_with(&index, Some(&table), None, 0).expect("report");
@@ -683,6 +697,7 @@ mod tests {
         assert_eq!(off["nodes"][1]["kinds"], json!(["mesh", "voxel"]));
         assert_eq!(off["nodes"][1]["voxel"]["voxels"], 2048);
         assert_eq!(off["nodes"][1]["voxel"]["instances"], 120);
+        assert_eq!(off["nodes"][1]["voxel"]["shape"], "boxes");
         assert_eq!(off["nodes"][0]["voxel"], Value::Null);
         assert_eq!(off["nodes"][1]["casts_shadow"], false);
         let on = hlod_proxy_report_with(&index, Some(&table), Some(1), 2).expect("report");
@@ -883,5 +898,26 @@ mod tests {
             missing.is_empty(),
             "reply keys missing from the schema result: {missing:?}"
         );
+    }
+
+    /// The atlas material sidecar is named by an id in the index: a pipe there is skipped.
+    #[cfg(unix)]
+    #[test]
+    fn hlod_proxy_skips_a_pipe_at_an_atlas_material() {
+        let masked = crate::req_path::pipes::answers(|| {
+            let mut world = regia_ecs::prelude::World::new();
+            let dir = regia_test_utils::unique_temp_dir("agent_hlod_proxy_atlas_pipe");
+            world.insert_resource(crate::AgentSettings {
+                project_dir: Some(dir.clone()),
+            });
+            let file = dir.join("index.fckd");
+            std::fs::write(&file, cooked_index(true).to_bytes().expect("encode")).expect("write");
+            let material = regia_asset::AssetId(regia_core::id::Guid::from_u128(7));
+            crate::req_path::pipes::pipe(&dir.join(regia_asset::cooked_file_name(material)));
+            let reply =
+                hlod_proxy(&world, &json!({ "path": file.to_string_lossy(), "node": 0 })).expect("reads");
+            reply["nodes"][0]["atlas"]["alpha_masked"].clone()
+        });
+        assert_eq!(masked, Some(Value::Null));
     }
 }

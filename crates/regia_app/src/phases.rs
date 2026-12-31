@@ -112,6 +112,39 @@ pub(crate) fn ms(d: std::time::Duration) -> f32 {
     d.as_secs_f32() * 1000.0
 }
 
+/// How the renderer may acquire swapchain images during this update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SurfaceAccess {
+    /// Use the normal presentation path.
+    #[default]
+    Normal,
+    /// A visible window without focus: acquire with a bounded wait where the backend has one.
+    Poll,
+    /// Service the application without acquiring a window image.
+    Skip,
+}
+
+impl SurfaceAccess {
+    /// The value reported by the agent protocol.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Poll => "poll",
+            Self::Skip => "skip",
+        }
+    }
+
+    /// Arms a nonblocking poll when required. A backend without one returns false from
+    /// `arm_poll` and keeps its last image. Skipped frames call neither closure.
+    pub fn acquire<T>(self, arm_poll: impl FnOnce() -> bool, acquire: impl FnOnce() -> T) -> Option<T> {
+        match self {
+            Self::Normal => Some(acquire()),
+            Self::Poll if arm_poll() => Some(acquire()),
+            _ => None,
+        }
+    }
+}
+
 /// Window runner state sampled before an update. Focus starts false until an OS focus event.
 /// Occlusion includes zero-sized windows; stalled and surface refusal are independent signals.
 ///
@@ -121,6 +154,7 @@ pub(crate) fn ms(d: std::time::Duration) -> f32 {
 /// ```compile_fail,E0639
 /// let _ = regia_app::RunnerState {
 ///     focused: true,
+///     surface_access: regia_app::SurfaceAccess::Normal,
 ///     occluded: false,
 ///     stalled: false,
 ///     surface_refused: false,
@@ -132,13 +166,16 @@ pub(crate) fn ms(d: std::time::Duration) -> f32 {
 pub struct RunnerState {
     /// The primary window has received focus from the OS.
     pub focused: bool,
+    /// Window presentation policy for this update.
+    pub surface_access: SurfaceAccess,
     /// Every window is occluded or zero-sized.
     pub occluded: bool,
     /// Requested redraws stopped arriving.
     pub stalled: bool,
     /// The OS repeatedly refused every attempted surface acquisition.
     pub surface_refused: bool,
-    /// Configured hidden/frozen/idle period, milliseconds (not an additional post-update delay).
+    /// Configured hidden, frozen and idle period in milliseconds. Also the longest time between two
+    /// images of a visible window without focus.
     pub throttle_ms: f32,
 }
 
@@ -155,6 +192,7 @@ impl RunnerState {
     ) -> Self {
         Self {
             focused,
+            surface_access: SurfaceAccess::Normal,
             occluded,
             stalled,
             surface_refused,
@@ -195,11 +233,26 @@ mod tests {
             state,
             RunnerState {
                 focused: true,
+                surface_access: SurfaceAccess::Normal,
                 occluded: false,
                 stalled: true,
                 surface_refused: false,
                 throttle_ms: 250.0,
             }
+        );
+    }
+
+    #[test]
+    fn skipped_and_unsupported_polls_never_call_acquire() {
+        let forbidden = || -> usize { panic!("blocking acquire") };
+        assert_eq!(SurfaceAccess::Poll.acquire(|| false, forbidden), None);
+        assert_eq!(
+            SurfaceAccess::Skip.acquire(|| panic!("arm on a service-only update"), forbidden),
+            None
+        );
+        assert_eq!(
+            SurfaceAccess::Normal.acquire(|| panic!("armed a foreground poll"), || 7),
+            Some(7)
         );
     }
 

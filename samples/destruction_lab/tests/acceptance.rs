@@ -45,9 +45,9 @@ fn baseline(app: &mut App, kit: &LabKit) -> LabReport {
     }
     assert!(report.clients_agree);
     let session = app.world().get_non_send::<LabSession>().expect("lab session");
-    let server_bodies = session.server_world().resource::<PhysicsWorld>().bodies.len();
-    let host_bodies = app.world().resource::<PhysicsWorld>().bodies.len();
-    let other_bodies = session.other_world().resource::<PhysicsWorld>().bodies.len();
+    let server_bodies = session.server_world().resource::<PhysicsWorld>().body_count();
+    let host_bodies = app.world().resource::<PhysicsWorld>().body_count();
+    let other_bodies = session.other_world().resource::<PhysicsWorld>().body_count();
     assert!(server_bodies > 0 && host_bodies > 0 && other_bodies > 0);
     assert_eq!(host_bodies, other_bodies, "client body counts agree at baseline");
     assert_world_counts(app);
@@ -110,13 +110,13 @@ fn assert_world_counts(app: &App) {
     for world in worlds {
         assert!(world.entities().count_spawned() > 0, "lab process has entities");
         assert!(
-            !world.resource::<PhysicsWorld>().bodies.is_empty(),
+            world.resource::<PhysicsWorld>().body_count() > 0,
             "lab process has bodies"
         );
     }
     assert_eq!(
-        app.world().resource::<PhysicsWorld>().bodies.len(),
-        session.other_world().resource::<PhysicsWorld>().bodies.len(),
+        app.world().resource::<PhysicsWorld>().body_count(),
+        session.other_world().resource::<PhysicsWorld>().body_count(),
         "client physics body counts agree"
     );
     assert_eq!(
@@ -391,10 +391,9 @@ fn the_pose_digest_notices_one_chunk_off_by_a_hair() {
             .map(|a| a.body)
             .expect("debris");
         let mut physics = other.resource_mut::<PhysicsWorld>();
-        let rb = physics.bodies.get_mut(body).expect("body");
-        let mut at = *rb.position();
-        at.translation.y += 1e-4;
-        rb.set_position(at, true);
+        let (mut pos, rot) = physics.body_pose(body).expect("body");
+        pos.y += 1e-4;
+        physics.set_body_pose(body, pos, rot, true);
     }
     let shifted = lab_report(app.world()).expect("lab");
     assert!(!shifted.clients_agree);
@@ -437,4 +436,29 @@ fn the_blasts_are_sized_for_the_lab() {
     let tower = &report.clients[0].playback.instances[1];
     assert!(tower.detached >= 20, "the tower comes down: {tower:?}");
     assert!(tower.attached > 0, "its base stands: {tower:?}");
+}
+
+/// Measures the host solver over the scripted break, debris collisions and settling.
+#[test]
+#[ignore = "release physics step timings"]
+fn destruction_physics_step_time() {
+    let kit = kit::fracture_kit().expect("kit");
+    for run in 0..9 {
+        let mut app = lab_app(&kit, default_script()).expect("lab");
+        let mut samples = Vec::new();
+        for tick in 1..=150 {
+            app.update();
+            if tick >= 30 {
+                samples.push(app.world().resource::<PhysicsWorld>().stats().last_step_ms);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "run {run} n={} mean_ms={:.5} median_ms={:.5} p95_ms={:.5}",
+            samples.len(),
+            samples.iter().sum::<f64>() / samples.len() as f64,
+            samples[samples.len() / 2],
+            samples[(samples.len() - 1) * 95 / 100],
+        );
+    }
 }

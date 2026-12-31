@@ -189,6 +189,18 @@ fn gpu() -> crate::RenderDevice {
     crate::test_device()
 }
 
+/// A device whose bloom pyramid is `Rgba16Float`: the stack picks `Rg11b10Ufloat` when the adapter
+/// renders it, and its 6-bit mantissa is coarser than the half-float bars of the bloom tests.
+fn half_float_bloom_gpu() -> crate::RenderDevice {
+    static DEVICE: std::sync::OnceLock<crate::RenderDevice> = std::sync::OnceLock::new();
+    DEVICE
+        .get_or_init(|| {
+            crate::RenderDevice::headless_withholding(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+                .expect("no GPU adapter (install Mesa lavapipe)")
+        })
+        .clone()
+}
+
 /// IEEE half-float bits of `v` (round to nearest even; NaN, ±Inf and overflow kept).
 fn f16_bits(v: f32) -> u16 {
     if v.is_nan() {
@@ -346,6 +358,9 @@ fn gpu_bloom(device: &crate::RenderDevice, w: u32, h: u32, mips: u32, lum: &[f32
         bloom: true,
         bloom_mips: mips,
         bloom_intensity: 1.0,
+        // Without a pass after the tone curve the composite is fused into the output and the
+        // `taa_composite` target read below is never written.
+        fxaa: true,
         ..PostSettings::golden_deterministic()
     };
     let mut chain = PostChain::default();
@@ -386,7 +401,7 @@ fn gpu_bloom(device: &crate::RenderDevice, w: u32, h: u32, mips: u32, lum: &[f32
 /// at every position tried.
 #[test]
 fn gpu_bloom_matches_the_model_and_keeps_energy() {
-    let device = gpu();
+    let device = half_float_bloom_gpu();
     let (w, h, mips) = (101u32, 75u32, 3u32);
     for (x, y) in [(50usize, 37usize), (51, 38), (47, 36), (53, 39)] {
         let input = point(w as usize, h as usize, x, y, 1000.0);
@@ -421,7 +436,7 @@ fn gpu_bloom_matches_the_model_and_keeps_energy() {
 /// A flat field through the GPU chain stays flat to the border (odd size, five levels).
 #[test]
 fn gpu_bloom_keeps_a_flat_field_flat() {
-    let device = gpu();
+    let device = half_float_bloom_gpu();
     let (w, h) = (37u32, 21u32);
     let (exposed, composite) = gpu_bloom(&device, w, h, 5, &vec![2.0; (w * h) as usize]);
     let level = exposed[0];
@@ -432,6 +447,42 @@ fn gpu_bloom_keeps_a_flat_field_flat() {
             i % w as usize,
             i / w as usize
         );
+    }
+}
+
+/// Blending between post volumes can change the required precision without resizing the view.
+#[test]
+fn bloom_precision_tracks_the_blend_on_a_reused_chain() {
+    use wgpu::TextureFormat::{Rg11b10Ufloat, Rgba16Float};
+
+    let device = gpu();
+    let d = &device.device;
+    let compact = if d.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+        Rg11b10Ufloat
+    } else {
+        Rgba16Float
+    };
+    let mut chain = PostChain::default();
+    let mut settings = PostSettings {
+        bloom: true,
+        bloom_mips: 3,
+        ..PostSettings::golden_deterministic()
+    };
+    for (blend, format) in [
+        (0.04, compact),
+        (0.15, compact),
+        (0.5, Rgba16Float),
+        (1.0, Rgba16Float),
+        (0.04, compact),
+    ] {
+        settings.bloom_intensity = blend;
+        chain.ensure_state(d, 37, 21, &settings);
+        let state = chain.state.as_ref().expect("post state");
+        assert_eq!(state.bloom_format, format, "blend {blend}");
+        assert_eq!(state.bloom.len(), 5);
+        for level in &state.bloom {
+            assert_eq!(level.view.texture().format(), format, "blend {blend}");
+        }
     }
 }
 
@@ -528,11 +579,14 @@ fn gpu_motion_blur(
         &mut belt,
         &mut encoder,
         &view_of(&src),
+        (w, h),
         &view_of(&velocity),
         &view_of(&depth),
         &view_of(&dest),
         &blur,
+        (0.1, 100.0),
         frame,
+        (&crate::object_motion_blur::ObjectBlurHead::default(), &[]),
     )
     .expect("motion blur");
     belt.upload(&device.tracked_queue());
@@ -570,6 +624,7 @@ fn motion_blur_caps_the_blur_of_a_very_fast_object() {
     let blur = MotionBlur {
         shutter_angle: 0.5,
         samples: 1,
+        ..MotionBlur::default()
     };
     // The bar's centre is x = 128; the blur spans the cap (16 px) plus the bar and a filter texel.
     let half = 0.5 * MotionBlur::MAX_BLUR_FRACTION * h as f32 + 4.0;
@@ -610,6 +665,7 @@ fn a_long_blur_is_sampled_densely() {
     let blur = MotionBlur {
         shutter_angle: 0.5,
         samples: 1,
+        ..MotionBlur::default()
     };
     for frame in [0, 1, 7, 63] {
         let out = gpu_motion_blur(&device, (w, h), &colour, &motion, blur, frame);
@@ -645,6 +701,7 @@ fn non_finite_motion_and_colour_stay_local() {
     let blur = MotionBlur {
         shutter_angle: 0.5,
         samples: 2,
+        ..MotionBlur::default()
     };
     let out = gpu_motion_blur(&device, (w, h), &colour, &motion, blur, 0);
     for (i, p) in out.iter().enumerate() {
@@ -659,6 +716,206 @@ fn non_finite_motion_and_colour_stay_local() {
             p[0]
         );
     }
+}
+
+/// Motion blur of `colour` (`w × h`) with custom per-pixel raw standard-Z depth and `(near, far)`.
+fn gpu_motion_blur_depth(
+    device: &crate::RenderDevice,
+    (w, h): (u32, u32),
+    (colour, motion, raw): (&[[f32; 4]], &[[f32; 2]], &[f32]),
+    blur: MotionBlur,
+    depth_planes: (f32, f32),
+    frame: u64,
+) -> Vec<[f32; 4]> {
+    let src = rgba16f_texture(device, w, h, colour);
+    let uv: Vec<[f32; 4]> = motion
+        .iter()
+        .map(|m| [m[0] / w as f32, m[1] / h as f32, 0.0, 0.0])
+        .collect();
+    let velocity = rgba16f_texture(device, w, h, &uv);
+    let depth = depth_texture(device, w, h, raw);
+    let dest = lens_target(device, w, h);
+    let tracked = device.tracked();
+    let mut pass = MotionBlurPass::default();
+    let mut belt = crate::staging::StagingBelt::default();
+    belt.begin_frame();
+    let mut encoder = device
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    pass.record(
+        &tracked,
+        &mut belt,
+        &mut encoder,
+        &view_of(&src),
+        (w, h),
+        &view_of(&velocity),
+        &view_of(&depth),
+        &view_of(&dest),
+        &blur,
+        depth_planes,
+        frame,
+        (&crate::object_motion_blur::ObjectBlurHead::default(), &[]),
+    )
+    .expect("motion blur");
+    belt.upload(&device.tracked_queue());
+    device.queue.submit([encoder.finish()]);
+    read_rgba(device, &dest, w, h)
+}
+
+/// A near foreground bar moving at 150 m/s equivalent speed (clamped to `max_blur_fraction`) in
+/// front of a static distant background dilates smoothly across multiple 16-px tile edges with
+/// continuous silhouette transition, bounded trail length and no tile seams.
+#[test]
+fn foreground_150ms_bar_dilates_over_static_background_without_tile_seams() {
+    let device = gpu();
+    let (w, h) = (384u32, 256u32);
+    let (near, far) = (0.1f32, 200.0f32);
+    let z_fg = raw_depth(4.0, near, far);
+    let z_bg = raw_depth(60.0, near, far);
+    let bg = 0.2f32;
+    let fg = 10.0f32;
+    let bar = 180u32..204u32;
+
+    let mut colour = vec![[bg, bg, bg, 1.0]; (w * h) as usize];
+    let mut motion = vec![[0.0f32, 0.0]; (w * h) as usize];
+    let mut raw = vec![z_bg; (w * h) as usize];
+    for y in 0..h {
+        for x in bar.clone() {
+            let idx = (y * w + x) as usize;
+            colour[idx] = [fg, fg, fg, 1.0];
+            // 400 px/frame -> 200 px exposure at 180° shutter -> clamped to 0.25 * 256 = 64 px
+            // (half-blur radius = 32 px, spanning two 16-px tile boundaries on each side).
+            motion[idx] = [400.0, 0.0];
+            raw[idx] = z_fg;
+        }
+    }
+
+    let blur = MotionBlur::from_shutter_degrees(180.0, 4).with_max_blur_fraction(0.25);
+    let out = gpu_motion_blur_depth(&device, (w, h), (&colour, &motion, &raw), blur, (near, far), 0);
+
+    // Average over several rows to smooth per-pixel IGN noise and isolate any deterministic tile seam.
+    let mut profile = vec![0.0f32; w as usize];
+    for y in 64..192u32 {
+        for x in 0..w {
+            profile[x as usize] += out[(y * w + x) as usize][0];
+        }
+    }
+    for v in &mut profile {
+        *v /= 128.0;
+    }
+
+    // Far static background outside the 32-px half-blur reach stays exact.
+    for x in (0..130usize).chain(254..w as usize) {
+        assert!(
+            (profile[x] - bg).abs() < 1e-3,
+            "far static background pixel x={x} drifted: {} vs {bg}",
+            profile[x]
+        );
+    }
+
+    // Background pixels immediately outside the bar (`204..234`) receive smooth foreground scatter.
+    assert!(
+        profile[206] > bg + 2.5,
+        "near foreground edge should scatter into adjacent background: profile[206]={}",
+        profile[206]
+    );
+    assert!(
+        profile[224] > bg + 0.5,
+        "half-blur of 32 px must cross the x=208 and x=224 tile edges: profile[224]={}",
+        profile[224]
+    );
+
+    // Continuity across the silhouette edge (x=203 inside bar vs x=204 outside bar).
+    let edge_step = (profile[203] - profile[204]).abs();
+    assert!(
+        edge_step < 1.5,
+        "silhouette edge x=203->204 should be continuous: {} vs {}",
+        profile[203],
+        profile[204]
+    );
+
+    // Monotonic falloff across the right trail (x=205..236), crossing tile edges at 208 and 224
+    // with no tile-boundary spikes.
+    let mut tile_step_max = 0.0f32;
+    let mut interior_step_sum = 0.0f32;
+    let mut interior_step_n = 0u32;
+    for x in 205..236usize {
+        let step = (profile[x - 1] - profile[x]).abs();
+        assert!(
+            profile[x] <= profile[x - 1] + 0.25,
+            "trail should fall off monotonically at x={x}: {} -> {}",
+            profile[x - 1],
+            profile[x]
+        );
+        if x.is_multiple_of(16) {
+            tile_step_max = tile_step_max.max(step);
+        } else {
+            interior_step_sum += step;
+            interior_step_n += 1;
+        }
+    }
+    let interior_mean = (interior_step_sum / interior_step_n.max(1) as f32).max(0.05);
+    assert!(
+        tile_step_max <= interior_mean * 2.2 + 0.2,
+        "tile boundary spike in foreground trail: tile_step_max={tile_step_max:.3}, interior_mean={interior_mean:.3}"
+    );
+}
+
+/// High-speed forward flight (150 m/s) over textured ground creates a steep radial velocity and
+/// depth gradient crossing every 16-px tile boundary; the output must show no tile seams.
+#[test]
+fn steep_radial_150ms_velocity_gradient_has_no_tile_seams() {
+    let device = gpu();
+    let (w, h) = (384u32, 256u32);
+    let (near, far) = (0.1f32, 200.0f32);
+    let mut colour = vec![[0.0f32; 4]; (w * h) as usize];
+    let mut motion = vec![[0.0f32; 2]; (w * h) as usize];
+    let mut raw = vec![0.0f32; (w * h) as usize];
+
+    for y in 0..h {
+        let ny = (y as f32 + 0.5) / h as f32 - 0.5;
+        for x in 0..w {
+            let nx = (x as f32 + 0.5) / w as f32 - 0.5;
+            let r = nx.hypot(ny).max(0.02);
+            let idx = (y * w + x) as usize;
+            // Smooth textured pattern so blur magnitude changes visibly if a tile seam occurs.
+            let tex = 0.5 + 0.45 * ((x as f32 * 0.23).sin() * (y as f32 * 0.19).cos());
+            colour[idx] = [tex, tex, tex, 1.0];
+            // Perspective forward flight at 150 m/s: velocity increases radially outward past clamp.
+            motion[idx] = [nx * 520.0, ny * 340.0];
+            let z = (2.5 / r).clamp(3.0, 120.0);
+            raw[idx] = raw_depth(z, near, far);
+        }
+    }
+
+    let blur = MotionBlur::from_shutter_degrees(180.0, 4);
+    let out = gpu_motion_blur_depth(&device, (w, h), (&colour, &motion, &raw), blur, (near, far), 3);
+
+    let mut seam_x_sum = 0.0f32;
+    let mut seam_x_n = 0u32;
+    let mut inner_x_sum = 0.0f32;
+    let mut inner_x_n = 0u32;
+    for y in 16..(h - 16) {
+        for x in 16..(w - 16) {
+            let a = out[(y * w + x) as usize][0];
+            let b = out[(y * w + x - 1) as usize][0];
+            assert!(a.is_finite(), "non-finite output at ({x}, {y})");
+            let d = (a - b).abs();
+            if x.is_multiple_of(16) {
+                seam_x_sum += d;
+                seam_x_n += 1;
+            } else {
+                inner_x_sum += d;
+                inner_x_n += 1;
+            }
+        }
+    }
+    let seam_mean = seam_x_sum / seam_x_n.max(1) as f32;
+    let inner_mean = (inner_x_sum / inner_x_n.max(1) as f32).max(1e-4);
+    assert!(
+        seam_mean <= inner_mean * 1.3 + 0.01,
+        "radial 150 m/s motion blur showed vertical tile seams: seam={seam_mean:.4}, inner={inner_mean:.4}"
+    );
 }
 
 /// Standard-Z depth of a surface `z` metres away (D3D-style perspective; `far` may be infinite).
@@ -837,4 +1094,189 @@ fn an_infinite_far_plane_keeps_the_focus() {
             "{mode:?} focused at 20 m: stripes kept a deviation of {deviation}"
         );
     }
+}
+
+/// The EV100 whose exposure multiplier is exactly 1 (`exposure_from_ev100`: `1 / (1.2 · 2^ev)`):
+/// a texel's linear value reaches the tone curve unchanged.
+fn unit_exposure_ev100() -> f32 {
+    -(1.2f32).log2()
+}
+
+/// Reads the display image immediately after the tone curve, before any post-tonemap AA.
+/// The fused pass writes it straight to the float output. FXAA needs a separate input image.
+fn gpu_display(
+    device: &crate::RenderDevice,
+    settings: &PostSettings,
+    w: u32,
+    h: u32,
+    texels: &[[f32; 4]],
+) -> Vec<[f32; 4]> {
+    let d = &device.device;
+    let hdr = rgba16f_texture(device, w, h, texels);
+    let hdr_view = hdr.create_view(&wgpu::TextureViewDescriptor::default());
+    let out = d.create_texture(&wgpu::TextureDescriptor {
+        label: Some("tonemap test output"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out.create_view(&wgpu::TextureViewDescriptor::default());
+    // Without a pass after the tone curve it is fused into the output and the deep display image
+    // read below is never created.
+    let settings = PostSettings {
+        fxaa: true,
+        ..settings.clone()
+    };
+    let mut chain = PostChain::default();
+    let mut belt = crate::staging::StagingBelt::default();
+    belt.begin_frame();
+    let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    chain
+        .record(
+            d,
+            &mut belt,
+            &mut encoder,
+            &hdr_view,
+            w,
+            h,
+            &settings,
+            &out_view,
+            wgpu::TextureFormat::Rgba16Float,
+            [0.0; 4],
+            None,
+            PostAa::default(),
+        )
+        .expect("post stack");
+    belt.upload(&device.tracked_queue());
+    device.queue.submit([encoder.finish()]);
+    chain.map_after_submit();
+    let state = chain.state.as_ref().expect("post state");
+    let display = if settings.fxaa {
+        let deep = state
+            .tonemapped_deep
+            .as_ref()
+            .expect("FXAA needs a deep display image");
+        deep.view.texture()
+    } else {
+        assert!(state.tonemapped_deep.is_none(), "expected a fused output pass");
+        &out
+    };
+    read_rgba(device, display, w, h)
+}
+
+/// Compare the fused output to the separate composite and tone curve on an odd-sized image.
+/// The red highlight must spread, while the green field stays flat all the way to the edges.
+#[test]
+fn fused_bloom_matches_the_separate_display_before_fxaa() {
+    for blend in [crate::post::DEFAULT_BLOOM_INTENSITY, 0.5, 1.0] {
+        check_fused_bloom(blend);
+    }
+}
+
+fn check_fused_bloom(blend: f32) {
+    let device = gpu();
+    let (w, h) = (37u32, 21u32);
+    let mut texels = vec![[0.0, 0.25, 0.0, 1.0]; (w * h) as usize];
+    let center = (h / 2 * w + w / 2) as usize;
+    texels[center][0] = 1.0;
+    let mut settings = PostSettings {
+        exposure_ev: unit_exposure_ev100(),
+        tonemap: crate::post::TonemapOperator::None,
+        bloom: true,
+        bloom_mips: 3,
+        bloom_intensity: blend,
+        ..PostSettings::golden_deterministic()
+    };
+    let fused = gpu_display(&device, &settings, w, h, &texels);
+    settings.fxaa = true;
+    let separate = gpu_display(&device, &settings, w, h, &texels);
+    assert!(
+        fused[center + 1][0] > 0.0,
+        "blend {blend}: missing bloom next to the highlight"
+    );
+    for (i, (a, b)) in fused.iter().zip(&separate).enumerate() {
+        assert!(
+            (a[1].powf(2.2) - 0.25).abs() <= 2e-3 * 0.25,
+            "blend {blend}: flat field at {i}: {a:?}"
+        );
+        // ADR-16465 bounds the difference to one display code value.
+        for (x, y) in a.iter().zip(b) {
+            assert!(
+                (x - y).abs() <= 1.0 / 255.0,
+                "blend {blend}: pixel {i}: fused {a:?}, separate {b:?}"
+            );
+        }
+    }
+}
+
+/// Decodes the center of a flat frame by the inverse of `encode_srgb` (`v^2.2`).
+fn gpu_tonemap_linear(device: &crate::RenderDevice, settings: &PostSettings, color: [f32; 3]) -> [f32; 3] {
+    let (w, h) = (8u32, 8u32);
+    let texels = [[color[0], color[1], color[2], 1.0]; 64];
+    let px = gpu_display(device, settings, w, h, &texels)[(h / 2 * w + w / 2) as usize];
+    [px[0], px[1], px[2]].map(|v| v.max(0.0).powf(2.2))
+}
+
+/// `TonemapOperator::None` is the identity tone curve: at an exposure multiplier of 1 (0 EV of
+/// exposure) linear 0.5 prints as 0.5 before the output transfer, a colored texel keeps its
+/// channels (no default-look contrast or saturation), values above 1 clamp to 1, and the exposure
+/// still applies (+1 EV of compensation prints 0.25 as 0.5).
+#[test]
+fn the_identity_tone_curve_keeps_linear_values_after_the_exposure() {
+    check_identity_tone_curve(true);
+    check_identity_tone_curve(false);
+}
+
+fn check_identity_tone_curve(fxaa: bool) {
+    let device = gpu();
+    let none = PostSettings {
+        exposure_ev: unit_exposure_ev100(),
+        tonemap: crate::post::TonemapOperator::None,
+        fxaa,
+        ..PostSettings::golden_deterministic()
+    };
+    assert!((none.exposure_scale() - 1.0).abs() < 1e-6);
+    let close = |got: [f32; 3], want: [f32; 3], what: &str| {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 2e-3, "{what}: got {got:?}, want {want:?}");
+        }
+    };
+    close(
+        gpu_tonemap_linear(&device, &none, [0.5; 3]),
+        [0.5; 3],
+        "linear 0.5",
+    );
+    close(
+        gpu_tonemap_linear(&device, &none, [0.5, 0.25, 0.1]),
+        [0.5, 0.25, 0.1],
+        "a colored texel",
+    );
+    close(
+        gpu_tonemap_linear(&device, &none, [2.0, 0.5, 4.0]),
+        [1.0, 0.5, 1.0],
+        "over-range channels",
+    );
+    let brighter = PostSettings {
+        exposure_compensation: 1.0,
+        ..none.clone()
+    };
+    close(
+        gpu_tonemap_linear(&device, &brighter, [0.25; 3]),
+        [0.5; 3],
+        "+1 EV of compensation",
+    );
+    let agx = PostSettings {
+        tonemap: crate::post::TonemapOperator::AgX,
+        ..none
+    };
+    let shifted = gpu_tonemap_linear(&device, &agx, [0.5; 3]);
+    assert!((shifted[0] - 0.5).abs() > 0.02, "AgX left 0.5 at {shifted:?}");
 }

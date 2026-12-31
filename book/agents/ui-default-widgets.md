@@ -25,8 +25,13 @@ and `ui.set_value`, and wait on them with `ui.node_state` / `ui.node_exists`
   clamps. On a `Split` it sets the ratio (clamped).
 - `ui.set_value { value: <bool> }` on a `Foldable` opens or closes it. Opening closes the other open `Foldable`s of the
   same `group` and parent (an accordion). Clicking the header toggles it the same way.
-- `ui.click` on a `Toast` dismisses it. A toast with a positive duration expires on its own, counted in game time.
-- Dragging a `SplitDivider` moves the ratio by `delta / (split size - divider size)`.
+- `ui.click` on a `Toast` dismisses it. A toast with a positive duration expires on its own, counted in game time. The
+  count stops while the pointer or the focus is on the toast or on anything inside it, so move the pointer away before
+  you wait for it to expire.
+- Dragging a `SplitDivider` moves the ratio by `delta / (split size - divider size)`. The divider takes the focus: with
+  it focused, left and right (up and down in a vertical split) move the ratio by `SPLIT_KEY_STEP` (0.05), inside
+  `min_ratio..max_ratio`. In a right-to-left layout left and right swap, so the divider moves the way the key points.
+  The other two arrows navigate as usual. Its accessible name is "Resize panes".
 - `ui.set_value { value: <index> }` on a `Tabs` container selects that tab (an index past the last tab changes
   nothing); `ui.click` on a tab button does the same.
 - `.ui.ron` documents author all three (v11 fold, ADR-7827): `split((axis, ratio, min_ratio, max_ratio))` (the node's
@@ -53,10 +58,33 @@ Every change emits a `UiEvent` with `UiEventKind::ValueChanged` (`Bool` for radi
 # let app: &mut App = todo!();
 # use regia_ui::*;
 world.resource_mut::<ToastQueue>().push("Saved", 3.0); // seconds; 0 = until clicked
+world.resource_mut::<ToastQueue>().push_role("Disk full", 0.0, ToastRole::Danger);
 ```
 
 A `ToastHost` node shows up to `max_visible` toasts as children, oldest first; the rest wait in the queue (at most 64,
-the oldest are dropped). With no host the queue only fills.
+the oldest are dropped). With no host the queue only fills. The role (`Info`, `Success`, `Warning`, `Danger`) is a
+component on the toast and picks the color of its leading bar.
+
+## Theme types
+
+Each widget names its theme type in its classes, after the older look class: a radio button has `button`, `Radio`,
+`radio`. A later class wins, so `ThemeOverride` and a game's own class still have the last word.
+
+| Widget | Class | Parts drawn inside it |
+|---|---|---|
+| `RadioButton` | `Radio` | `Radio.mark`, `Radio.dot` |
+| `SpinBox` | `SpinBox` | two `SpinBox.step` |
+| `FoldHeader`, `FoldBody` | `Foldable`, `Foldable.body` | `Foldable.chevron` |
+| `TabIndex` (one tab) | `tab` (the type `Tabs`) | `Tabs.indicator` |
+| `Toast` | `Toast` | `Toast.bar`, plus `Toast.bar.success`, `.warning` or `.danger` |
+| `SplitDivider` | `Split` | `Split.line` |
+| `ProgressBar` | `Progress` | none; `Progress.fill` colors the filled part |
+| `Scrollbars` (overlay and compact) | none | `Scroll` colors the track and sets the thickness, `Scroll.thumb` the thumb |
+
+A part is a child node with `StylePart { owner }`. It takes the owner's state, so `Radio.mark` uses its `hover` layer
+while the row is hovered. Parts are hidden from the accessibility tree. The parts exist only while the active theme has
+their type. [`ui.theme_get`](ui-theme.md) with `"type": "Radio.mark"` returns a type's look in each state,
+`ui.theme_set` changes it, and `ui.inspect` on a part's entity shows what that part draws.
 
 ## Errors
 

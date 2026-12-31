@@ -347,6 +347,56 @@ fn a_successor_that_cannot_promote_passes_its_turn() {
     assert_eq!(bare.poll_event(), Some(HandoffEvent::NoSuccessor));
 }
 
+/// A resume starts from the caller's config, so the due-tick rule it chose holds on the successor.
+#[test]
+fn a_resume_keeps_the_callers_restamp_setting() {
+    let (_host, mut clients) = scripted(3);
+    let heard = 10_000;
+    let client = clients.get_mut(&2).expect("client");
+    let Some(HandoffAction::Resume(t)) = client.poll(heard + 1_500, link(heard), true) else {
+        panic!("the client resumes to the first successor");
+    };
+    for restamp in [false, true] {
+        let base = ClientConfig::default().with_restamp_after_clock_step(restamp);
+        assert_eq!(t.client_config(base).restamp_after_clock_step, restamp);
+    }
+}
+
+/// A first successor that cannot promote resumes to the second at once and stays with it until the
+/// second's turn is over: the second waits `takeover_ms` for the first before it takes over, so
+/// the first may not give up in that same instant.
+#[test]
+fn a_successor_that_passes_its_turn_waits_for_the_next_ones_whole_turn() {
+    let (_host, mut clients) = scripted(3);
+    let heard = 10_000;
+    let lost = heard + 1_500;
+    let first = clients.get_mut(&1).expect("first");
+    let Some(HandoffAction::Resume(t)) = first.poll(lost, link(heard), false) else {
+        panic!("a cold first successor resumes to the second");
+    };
+    assert_eq!((t.rank, t.peer, t.takeover_ms), (1, PeerId(2), 6_000));
+    assert_eq!(t.client_config(ClientConfig::default()).connect_timeout_ms, 6_000);
+    // The second gives the first its 3 s, then takes over with the first's ticket in its plan.
+    let second = clients.get_mut(&2).expect("second");
+    assert!(matches!(
+        second.poll(lost, link(heard), true),
+        Some(HandoffAction::Resume(_))
+    ));
+    assert!(second.poll(lost + 2_999, link(heard), true).is_none());
+    let Some(HandoffAction::Promote(plan)) = second.poll(lost + 3_000, link(heard), true) else {
+        panic!("the second successor takes over at 3 s");
+    };
+    assert!(plan.adopt.contains(&(PeerId(1), t.ticket)));
+    let first = clients.get_mut(&1).expect("first");
+    assert!(first.poll(lost + 3_000, link(heard), false).is_none());
+    assert!(first.poll(lost + 5_999, link(heard), false).is_none());
+    // Nobody answered: its turn is over 3 s after it began.
+    assert!(matches!(
+        first.poll(lost + 6_000, link(heard), false),
+        Some(HandoffAction::ReturnToHost)
+    ));
+}
+
 /// The roster follows the journal's successors and their order: when the journal makes the second
 /// successor the first, the roster does; a successor that leaves is dropped from it; a new
 /// player gets the current roster and every grant lists it; a player that did not change is not
@@ -420,6 +470,7 @@ fn the_roster_follows_the_successors_and_the_players() {
     let announce = Announce {
         key: identity(40).public(),
         port: 7777,
+        route: None,
     }
     .encode();
     assert_eq!(
@@ -527,6 +578,7 @@ fn hostile_handoff_payloads_are_refused_with_codes_and_mutations_never_panic() {
     let announce = Announce {
         key: identity(5).public(),
         port: 9,
+        route: None,
     }
     .encode();
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -763,6 +815,15 @@ struct Player {
 /// other successor's server is not honored, and a stranger gets none of the held ids.
 #[test]
 fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
+    resume_four_clients_after(2_000);
+}
+
+#[test]
+fn silent_host_loss_three_minutes_in_keeps_every_adopted_seat() {
+    resume_four_clients_after(180_000);
+}
+
+fn resume_four_clients_after(match_ms: u64) {
     let net = LoopbackNet::new();
     let host_addr = addr(1, 7000);
     let mut server: NetServer<Mini, _> = NetServer::with_secret(
@@ -795,8 +856,8 @@ fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
         .collect();
     let mut host = HandoffHost::with_secret(HandoffConfig::default(), [7; 32]);
     let mut now = 0u64;
-    // The match runs for two seconds; players 0 and 1 are appointed at 0.5 s.
-    while now < 2_000 {
+    // Players 0 and 1 are appointed at 0.5 s.
+    while now < match_ms {
         now += 10;
         server.receive(now);
         while let Some(ev) = server.poll_event() {
@@ -818,6 +879,9 @@ fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
             server
                 .send(out.peer, Channel::GAME_RPC, &out.bytes)
                 .expect("send");
+        }
+        if match_ms > HANDOFF_RESUME_GRACE_MS {
+            server.advance_tick(|_, _| {});
         }
         server.flush(now);
         for (i, p) in players.iter_mut().enumerate() {
@@ -855,17 +919,29 @@ fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
     assert_eq!(players[3].handoff.status().role, "client");
     // The host stops: nothing more is received or sent by it.
     let lost_at = now;
+    let next_tick = if match_ms > HANDOFF_RESUME_GRACE_MS {
+        server.driver().tick()
+    } else {
+        1_000
+    };
     drop(server);
     let mut promoted: Option<NetServer<Mini, LoopbackSocket>> = None;
     let mut plan_kept: Option<PromotionPlan> = None;
     let mut stale_ticket = None;
     let mut resumed_events: Vec<PeerId> = Vec::new();
+    let mut opened = None;
     while now < lost_at + 3_000 {
         now += 10;
         if let Some(server) = promoted.as_mut() {
+            let age = now - opened.expect("promotion time");
+            if match_ms > HANDOFF_RESUME_GRACE_MS && age < 40 {
+                continue;
+            }
             server.receive(now);
+            let mut dropped = Vec::new();
             while let Some(ev) = server.poll_event() {
                 match ev {
+                    ServerEvent::PeerLeft { peer, reason } => dropped.push((peer, reason)),
                     ServerEvent::PeerResumed { peer, .. } => {
                         resumed_events.push(peer);
                         players[0].handoff.peer_resumed(now, peer);
@@ -874,6 +950,10 @@ fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
                     _ => {}
                 }
             }
+            assert!(
+                dropped.is_empty(),
+                "lost seats {age} ms after promotion: {dropped:?}"
+            );
             server.advance_tick(|_, _| {});
             server.flush(now);
         }
@@ -910,9 +990,10 @@ fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
                         "three players and the lost host's seat"
                     );
                     assert_eq!(plan.apply(&mut server), Err(AdoptError::IdInUse), "not twice");
-                    assert!(server.start_at_tick(1_000));
+                    assert!(server.start_at_tick(next_tick));
                     assert_eq!(server.server_key(), Some(plan.identity.public()));
                     assert_eq!(server.dormant_peers().count(), 4);
+                    opened = Some(now);
                     promoted = Some(server);
                     plan_kept = Some(*plan);
                 }
@@ -947,6 +1028,10 @@ fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
                 while let Some(ev) = c.poll_event() {
                     match ev {
                         ClientEvent::Connected { peer, .. } if p.handoff.migrating() => {
+                            assert!(
+                                now - lost_at < 2_000,
+                                "player {i} resumed at {now} after loss at {lost_at}"
+                            );
                             p.handoff.resumed(now, peer);
                             p.resumed_as = Some(peer);
                         }
@@ -972,7 +1057,7 @@ fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
     assert_eq!(resumed_events, ids[1..].to_vec());
     assert_eq!(server.totals().resumes, 3);
     assert!(
-        server.driver().tick() >= 1_000,
+        server.driver().tick() >= next_tick,
         "the server carries on from the promoted tick"
     );
     let events: Vec<HandoffEvent> = std::iter::from_fn(|| players[0].handoff.poll_event()).collect();
@@ -1049,6 +1134,41 @@ fn clients_resume_to_the_promoted_successor_with_their_peer_ids() {
     assert_eq!(server.totals().resumes, 4);
     assert_eq!(server.totals().resumes_refused, 1);
     assert_eq!(server.dormant_peers().count(), 0, "every held player is back");
+}
+
+#[test]
+fn pre_receive_adoptions_get_one_grace_even_on_an_old_clock() {
+    let net = LoopbackNet::new();
+    for (port, start) in [(7001, 0), (7002, 185_000)] {
+        let mut server: NetServer<Mini, _> = NetServer::new(
+            net.bind(addr(1, port)).expect("bind"),
+            ServerConfig {
+                resume_grace_ms: 5_000,
+                ..ServerConfig::default()
+            },
+        );
+        server.adopt_dormant(PeerId(1), [1; 16]).expect("player");
+        server
+            .adopt_dormant_as(PeerId(2), [2; 16], PeerRole::Spectator)
+            .expect("spectator");
+        server.receive(start);
+        assert_eq!(
+            server.dormant_peers().collect::<Vec<_>>(),
+            [(PeerId(1), start + 5_000), (PeerId(2), start + 5_000)]
+        );
+        server.receive(start + 100);
+        server.adopt_dormant(PeerId(3), [3; 16]).expect("later player");
+        server.receive(start + 4_999);
+        assert!(server.poll_event().is_none());
+        server.receive(start + 5_000);
+        assert_eq!(
+            server.dormant_peers().collect::<Vec<_>>(),
+            [(PeerId(3), start + 5_100)]
+        );
+        assert_eq!(server.totals().dormant_expired, 2);
+        server.receive(start + 5_100);
+        assert_eq!(server.totals().dormant_expired, 3);
+    }
 }
 
 /// `NetServer::adopt_dormant` refusals, and the end of an adopted hold: a player that never
@@ -1189,4 +1309,238 @@ fn a_grant_without_spectators_keeps_the_rc_bytes_both_ways() {
         Grant::decode(&mut r).map_err(|e| e.code()),
         Err("handoff_malformed")
     );
+}
+
+/// A follower whose first pass through the roster found nobody (its own connection was down) goes
+/// round again from the first successor while the lost host stays silent, until the successors'
+/// seat hold runs out. An ended host link and a host heard again never retry.
+#[test]
+fn a_follower_that_found_nobody_goes_round_the_roster_again() {
+    let (_host, mut clients) = scripted(4);
+    let heard = 10_000;
+    let lost = heard + 1_500;
+    for i in [2, 4] {
+        let c = clients.get_mut(&i).expect("client");
+        assert!(matches!(
+            c.poll(lost, link(heard), true),
+            Some(HandoffAction::Resume(_))
+        ));
+    }
+    let c4 = clients.get_mut(&4).expect("client 4");
+    assert!(
+        !c4.retry_roster(lost, link(heard)),
+        "only after a pass that found nobody"
+    );
+    c4.resume_failed(lost + 100);
+    assert!(matches!(
+        c4.poll(lost + 100, link(heard), true),
+        Some(HandoffAction::Resume(_))
+    ));
+    c4.resume_failed(lost + 200);
+    assert!(matches!(
+        c4.poll(lost + 200, link(heard), true),
+        Some(HandoffAction::ReturnToHost)
+    ));
+    assert!(!c4.retry_roster(
+        lost + 300,
+        HostLink {
+            last_heard_ms: heard,
+            ended: true
+        }
+    ));
+    assert!(
+        !c4.retry_roster(lost + 300, link(lost + 250)),
+        "the host was heard again"
+    );
+    assert!(c4.retry_roster(lost + 300, link(heard)));
+    assert_eq!(c4.status().state, "resuming");
+    let _ = std::iter::from_fn(|| c4.poll_event()).count();
+    let Some(HandoffAction::Resume(t)) = c4.poll(lost + 300, link(heard), true) else {
+        panic!("the new pass starts at the first successor");
+    };
+    assert_eq!((t.rank, t.peer), (0, PeerId(1)));
+    assert_eq!(
+        c4.poll_event(),
+        Some(HandoffEvent::Resuming {
+            rank: 0,
+            peer: PeerId(1)
+        })
+    );
+    c4.resume_failed(lost + 400);
+    assert!(matches!(
+        c4.poll(lost + 400, link(heard), true),
+        Some(HandoffAction::Resume(_))
+    ));
+    c4.resume_failed(lost + 500);
+    assert!(matches!(
+        c4.poll(lost + 500, link(heard), true),
+        Some(HandoffAction::ReturnToHost)
+    ));
+    assert!(
+        !c4.retry_roster(lost + HANDOFF_RESUME_GRACE_MS, link(heard)),
+        "the promoted successor no longer holds the seat"
+    );
+    assert_eq!(c4.status().state, "abandoned");
+}
+
+#[test]
+fn adopted_grace_starts_even_if_the_first_service_only_sends() {
+    let net = LoopbackNet::new();
+    for (port, spread) in [(7130, false), (7131, true)] {
+        let mut server: NetServer<Mini, _> = NetServer::new(
+            net.bind(addr(1, port)).expect("bind"),
+            ServerConfig {
+                resume_grace_ms: 5_000,
+                ..Default::default()
+            },
+        );
+        server.adopt_dormant(PeerId(1), [1; 16]).expect("seat");
+        assert!(server.start_at_tick(200_000));
+        if spread {
+            assert_eq!(server.release_spread(180_000), 0);
+        } else {
+            server.flush(180_000);
+        }
+        let origin = server.clock_ms();
+        assert_eq!(origin, 180_000);
+        server.receive(0);
+        assert_eq!(server.clock_ms(), origin);
+        server.receive(origin + 4_999);
+        assert_eq!(server.dormant_peers().next(), Some((PeerId(1), origin + 5_000)));
+        server.receive(origin + 5_000);
+        assert_eq!(server.totals().dormant_expired, 1);
+        assert_eq!(server.driver().tick(), 200_000);
+    }
+}
+
+#[test]
+fn spare_handshake_has_no_join_or_vote_before_real_silence() {
+    let (_, mut clients) = scripted(4);
+    let mut candidate = clients.remove(&1).expect("first").with_port(5000);
+    let mut follower = clients.remove(&3).expect("third");
+    let net = LoopbackNet::new();
+    let make = |id: u8| {
+        HandoffStandby::<Mini, _>::new(
+            net.bind(addr(10 + id, 5000)).expect("bind"),
+            ServerConfig::default(),
+            ClientConfig::default(),
+            (),
+        )
+    };
+    let mut listen = make(1);
+    let mut dial = make(3);
+    for last in [89_000, 91_000] {
+        for elapsed in [0, 749, 750, 770, 790, 810, 830, 1_499] {
+            let now = last + elapsed;
+            assert!(candidate.poll(now, link(last), true).is_none());
+            assert!(follower.poll(now, link(last), false).is_none());
+            listen = listen
+                .prepare(&candidate, now, link(last), true)
+                .expect("prepare");
+            dial = dial.prepare(&follower, now, link(last), false).expect("prepare");
+            assert_eq!(listen.preparing(), elapsed >= 750);
+            assert_eq!(dial.preparing(), elapsed >= 750);
+            assert_eq!(candidate.status().host_losses, 0);
+            assert_eq!(candidate.status().resumed_peers, 0);
+            assert!(!candidate.is_armed() && !candidate.is_host());
+            assert!(!follower.migrating());
+        }
+    }
+    let Some(HandoffAction::Arm(plan)) = candidate.poll(92_500, link(91_000), true) else {
+        panic!("arm after silence");
+    };
+    let Some(HandoffAction::Resume(target)) = follower.poll(92_500, link(91_000), false) else {
+        panic!("resume after silence");
+    };
+    let mut server = listen.arm(&plan);
+    let mut client = dial.resume(&target).expect("resume");
+    assert!(client.is_sealed(), "the pinned exchange already finished");
+    assert_eq!(server.totals().resumes, 0);
+    assert!(server.poll_event().is_none());
+    assert_eq!(plan.apply(&mut server), Ok(4));
+    client.flush(92_500);
+    server.receive(92_500);
+    assert_eq!(server.totals().resumes, 1, "one join flight after detection");
+    assert!(matches!(
+        server.poll_event(),
+        Some(ServerEvent::PeerResumed { peer: PeerId(3), .. })
+    ));
+}
+
+#[test]
+fn spare_does_not_join_a_changed_target_or_count_a_premature_join() {
+    let (_, mut clients) = scripted(3);
+    let mut candidate = clients.remove(&1).expect("first").with_port(5000);
+    let mut follower = clients.remove(&3).expect("third");
+    let net = LoopbackNet::new();
+    let make = |id: u8| {
+        HandoffStandby::<Mini, _>::new(
+            net.bind(addr(10 + id, 5000)).expect("bind"),
+            ServerConfig::default(),
+            ClientConfig::default(),
+            (),
+        )
+    };
+    let mut listen = make(1);
+    let mut dial = make(3);
+    let mut early = NetClient::<Mini, _>::connect(
+        net.bind(addr(12, 5000)).expect("early"),
+        addr(11, 5000),
+        ClientConfig::default(),
+        &(),
+    )
+    .expect("early client");
+    for now in (750..1_500).step_by(20) {
+        early.update(now);
+        dial = dial.prepare(&follower, now, link(0), false).expect("dial");
+        listen = listen.prepare(&candidate, now, link(0), true).expect("listen");
+    }
+    assert!(early.is_sealed());
+    let Some(HandoffAction::Arm(plan)) = candidate.poll(1_500, link(0), true) else {
+        panic!("arm");
+    };
+    let Some(HandoffAction::Resume(mut target)) = follower.poll(1_500, link(0), false) else {
+        panic!("resume");
+    };
+    let mut server = listen.arm(&plan);
+    assert!(server.poll_event().is_none(), "no joins while preparing");
+    assert_eq!(plan.apply(&mut server), Ok(3));
+    target.ticket[0] ^= 1;
+    let client = dial.resume(&target).expect("start fresh");
+    assert!(
+        !client.is_sealed(),
+        "changed ticket discards the earlier exchange"
+    );
+}
+
+#[test]
+fn spare_silence_does_not_shorten_the_actual_resume_attempt() {
+    let (_, mut clients) = scripted(3);
+    let mut follower = clients.remove(&3).expect("third");
+    let net = LoopbackNet::new();
+    let mut spare = HandoffStandby::<Mini, _>::new(
+        net.bind(addr(13, 5000)).expect("bind"),
+        ServerConfig::default(),
+        ClientConfig::default(),
+        (),
+    );
+    for now in (750..1_500).step_by(10) {
+        spare = spare.prepare(&follower, now, link(0), false).expect("prepare");
+    }
+    let Some(HandoffAction::Resume(target)) = follower.poll(1_500, link(0), false) else {
+        panic!("resume");
+    };
+    let mut client = spare.resume(&target).expect("try the silent candidate");
+    for now in (1_500..4_500).step_by(10) {
+        client.update(now);
+        assert!(
+            matches!(client.state(), crate::ClientState::Connecting),
+            "early timeout at {now}"
+        );
+    }
+    client.update(4_500);
+    assert!(matches!(
+        client.state(),
+        crate::ClientState::Ended(crate::ClientEnd::ConnectTimeout)
+    ));
 }

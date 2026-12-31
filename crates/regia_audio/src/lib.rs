@@ -50,14 +50,17 @@ mod convolution;
 mod coupling;
 mod cue;
 mod cues;
+mod device_slot;
 mod ducking;
 mod error;
 // Sound over the cooked world geometry's portals, rock and section reverb (W-25, ADR-8416).
 mod geom_sound;
 mod ground;
 pub mod hrtf;
+mod id_hash;
 mod instance;
 mod limiter;
+mod listener2d;
 mod loopgen;
 mod loudness;
 mod medium;
@@ -88,6 +91,10 @@ mod loudness_table;
 mod ambience;
 // Vehicle audio: engine layers, tires, wind, shifts and the voice budget (ADR-3271).
 mod vehicle_audio;
+// Boost, throttle lift, crackle and blow-off of a vehicle's sound.
+mod vehicle_transients;
+// A one-shot trigger on how fast an input rises, shared by vehicles and hover drives.
+pub mod rate_trigger;
 // Cue points stored in a WAV file (RIFF `cue ` and `labl`), ADR-4632.
 pub mod wav_cues;
 // The cooked sound: source bytes plus loudness record, one pak entry (ADR-2788).
@@ -100,6 +107,8 @@ pub mod granular;
 mod patch_binding;
 // The live program-loudness meter on the master output (audio-loudness § 6, ADR-7227).
 pub mod program_loudness;
+// Parallel voice selection/culling for many emitters near one listener (ADR-16274).
+pub mod voice_selection;
 
 #[cfg(test)]
 mod tests;
@@ -131,13 +140,19 @@ pub use audio::{MAX_MIXDOWN_STEMS, MIXDOWN_SAMPLE_RATES, MixdownAmbience, Mixdow
 pub use audio::{PatchInfo, PatchLayerInfo, PatchParamInfo};
 // The gameplay pause of the mixer (ADR-10105).
 pub use audio::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE, GamePauseSource};
-// The voice list for tools (`Audio::voice_list`).
-pub use audio::{VoiceInfo, voice_kind_name};
+// The voice list and lifecycle event log for tools (`Audio::voice_list`, `Audio::drain_voice_events`).
+pub use audio::{
+    VOICE_EVENT_LOG_CAP, VoiceEventBatch, VoiceInfo, VoiceLifecycleEvent, VoiceLifecycleKind, voice_kind_name,
+};
+// The per-cue start limit (`Audio::set_cue_starts_per_tick`).
+pub use audio::DEFAULT_CUE_STARTS_PER_TICK;
 pub use audio_zone::{
     ArmedZone, AudioRockField, AudioZonePortals, FieldRoute, FnRockField, PlacedZone, PortalRoute, RockField,
     RockTuning, ZoneField, ZoneHearing, ZonePortal, rock_thickness, scaled_range,
 };
-pub use backend::{MixLoad, OfflineBackend, OfflineSettings, PlayedOneShot, SampleClock};
+pub use backend::{
+    MixLoad, OfflineBackend, OfflineSettings, PlayedOneShot, SampleClock, live_output_streams,
+};
 pub use bus::SendTap;
 pub use bus::{
     AUDIO_BUSES_FORMAT_VERSION, BUS_EFFECT_KINDS, audio_buses_migration_sources,
@@ -166,6 +181,7 @@ pub use cue::{
 pub use cues::CueAssets;
 pub use decode::{MAX_DECODED_SOUND_BYTES, MAX_DECODED_SOUND_SECS, MAX_SOUND_SAMPLE_RATE, SoundDecodeLimits};
 pub use decode::{SoundHeader, probe_sound_header};
+pub use device_slot::OutputDeviceOpens;
 pub use ducking::{DuckEngine, DuckRule, default_duck_rules};
 pub use error::AudioError;
 pub use geom_sound::GeomSoundField;
@@ -218,6 +234,7 @@ pub use plugin::{
     audio_sync, drain_one_shots, placed_zones,
 };
 // The audio session: category and interruptions (spec 140 § 6.4, ADR-10925).
+pub use listener2d::{AudioListener2d, Listener2dRange, camera2d_emitter, camera2d_listener};
 pub use platform::ios_session::{
     AudioInterruption, AudioSession, AudioSessionCategory, MANIFEST_IOS_AUDIO_SESSION, SessionAction,
     audio_session_update, queue_os_interruption,
@@ -258,11 +275,16 @@ pub use vehicle_audio::{
     WhineSoundDef, WindSoundDef, engine_crossfade, load_target, one_pole_coefficient, placeholder_sound,
     squeal_amount, vehicle_audio_migration_sources, vehicle_audio_schema_fingerprint,
 };
+pub use vehicle_transients::{
+    BlowOffSoundDef, BoostDef, CrackleSoundDef, MAX_CRACKLE_SOUNDS, MAX_RATE_TRIGGERS, RateTriggerDef,
+    ThrottleLiftDef, TurboSoundDef, VEHICLE_RATE_INPUTS,
+};
 pub use voice::{
     AudioCapture, VadSettings, VoiceActivity, VoiceCaptureSettings, VoiceChunk, VoiceStreamAnchor,
     VoiceStreamData, VoiceStreamHandle, VoiceStreamSnapshot, VoiceStreamStats, stream_placement,
 };
-pub use voices::{SoundInstanceId, VoiceEntry, VoiceKind, VoiceManager, voice_priority};
+pub use voices::VoiceStats;
+pub use voices::{SoundInstanceId, VoiceEntry, VoiceFrameCounts, VoiceKind, VoiceManager, voice_priority};
 
 // Pure patch evaluation for hosts that inspect the same laws as playback (ADR-8052).
 pub use patch::{LayerOutputs, layer_outputs};
@@ -286,8 +308,9 @@ pub mod prelude {
 // Contact sounds: impacts, scrapes, rolls and breaks from physics material pairs (ADR-3270).
 pub mod impacts;
 pub use impacts::{
-    ContactLoop, IMPACT_BANK_FORMAT_VERSION, ImpactBank, ImpactBankDef, ImpactBankError, ImpactBudget,
-    ImpactContact, ImpactCurves, ImpactPair, ImpactPlay, ImpactSet, ImpactSource, LoopLevel, SetKey,
+    ContactLoop, IMPACT_BANK_FORMAT_VERSION, ImpactAssetRole, ImpactBank, ImpactBankDef, ImpactBankError,
+    ImpactBudget, ImpactContact, ImpactCurves, ImpactPair, ImpactPlay, ImpactSet, ImpactSetName,
+    ImpactSetRef, ImpactSource, LoopLevel, ResolvedImpactLoop, SetKey,
 };
 
 // Output stall watchdog: a device output whose sample clock stopped is reopened (ADR-8830).
@@ -327,4 +350,73 @@ mod web_unlock;
 pub use web_unlock::{
     ActivationKind, ActivationRefusal, AudioUnlock, AudioUnlockStatus, OneShotHold, OneShotHoldBounds,
     UnlockAction, UnlockPhase,
+};
+
+// Sim-driven surf: shore and bore events in, synthesized wind and grains out (ADR-16501).
+pub mod surf;
+
+// The underwater mix switched on the under-water camera flag (ADR-14838).
+mod underwater;
+pub use underwater::{UNDERWATER_SNAPSHOT, UnderwaterAudio, apply_underwater};
+
+pub mod hover_drive;
+mod patch_rate;
+pub use audio::PatchHearing;
+
+pub use patch_binding::attached_patch_binding_sync;
+pub use spatial::AudioCameraView;
+
+// Simulation-driven sound emitters and event sound hooks (ADR-15931).
+pub mod sim_sounds;
+pub use sim_sounds::{
+    AirWakeSoundConfig, CoolingStepOutput, CoolingTickEval, CoolingTickEvent, CoolingTickModel,
+    CoolingTickSpec, FireCrackleEvent, FireSoundEval, FireSoundModel, FireSoundSpec, FireStepInput,
+    FireStepOutput, LimbCreakConfig, PoissonTicker, SIM_EVENT_BANK_VERSION, SIM_EVENT_LOG_LEN,
+    ShockSoundConfig, ShockSoundKind, SimCueParams, SimCuePlayRequest, SimEventAudioBank, SimEventKind,
+    SimEventRecord, SimPlayOutcome, SimSoundError, StartleSoundConfig, cool_temperature, play_sim_cue,
+    start_sim_loop,
+};
+
+// Multirotor motor, blade-pass, jet-boost, and air-wake sound synthesis (spec 16 § 3h, ADR-15930).
+pub mod rotor_audio;
+pub use rotor_audio::{
+    AirWakeConfig, AirWakeSynthParams, DEFAULT_ROTOR_SAMPLE_RATE, JetBoostConfig, JetBoostSynthParams,
+    MAX_BPF_HARMONICS, MAX_MOTOR_HARMONICS, MAX_ROTORS, MotorWhineConfig, PerRotorSynthParams, RotorAudio,
+    RotorAudioBudget, RotorAudioConfig, RotorAudioError, RotorAudioInputs, RotorAudioModel, RotorAudioPlugin,
+    RotorAudioRuntime, RotorAudioState, RotorBladeConfig, RotorDriveInput, RotorSmoothingConfig,
+    RotorSynthCore, RotorSynthData, RotorSynthHandle, RotorSynthParams, RotorSynthShared, RotorVoiceCpuStats,
+    default_rotor_emitter, rotor_audio_apply, rotor_audio_step,
+};
+
+// Supersonic Doppler, retarded-time propagation, N-wave double sonic booms and ISO 9613-1 air
+// absorption over kilometers (spec 16 § 3h, ADR-15929).
+pub mod supersonic;
+pub use supersonic::{
+    AnalyticArrivalInput, AtmosphereConditions, AudioSupersonic, MachConeState, RetardedArrival,
+    SonicBoomEvent, SupersonicQuery, SupersonicUpdate, audio_supersonic_sync, send_sonic_booms,
+};
+// Lock-free main-track stereo final-mix tap for live video capture (ADR-15934).
+mod capture_tap;
+pub use capture_tap::{CaptureAudioBatch, LIVE_CAPTURE_AUDIO_CAPACITY_FRAMES};
+
+// Real-time hand-off: the audio callback try-locks, fades on a miss, and never frees a swapped graph.
+mod rt_handoff;
+pub use rt_handoff::{
+    CallbackScope, GraphSwap, LastBlock, RtStats, SpscRing, TrySlot, enter_callback, fade_frames,
+    leave_callback, note_alloc, note_fade, note_miss, paint_mono_fade, rt_stats,
+};
+
+// Pitch-preserving J/K/L shuttle playback and reverse scrub using WSOLA (ADR-16853).
+pub mod shuttle;
+pub use shuttle::{
+    DEFAULT_SCRUB_FADE_SECS, DEFAULT_SCRUB_WINDOW_SECS, MAX_SCRUB_WINDOW_SECS, MAX_SHUTTLE_SPEED,
+    MIN_SHUTTLE_SPEED, SHUTTLE_SPEED_STEPS, ShuttleError, ShuttleHandle, ShuttleSoundData, ShuttleState,
+    ShuttleVoiceInfo, check_shuttle_speed, next_shuttle_speed, scrub_window, shuttle_render,
+};
+
+// IEEE-754 32-bit float WAV I/O and unclamped take recording (ADR-16853).
+pub mod wav_float;
+pub use wav_float::{
+    FloatTakeRecorder, FloatWav, MAX_FLOAT_WAV_CHANNELS, WAV_FORMAT_IEEE_FLOAT, decode_wav_f32,
+    encode_wav_f32, load_wav_f32, save_wav_f32_atomic,
 };

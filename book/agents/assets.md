@@ -33,8 +33,22 @@ assets.reload { "asset": "assets/khronos/helmet.glb" }          → { "state": "
 ```
 
 A mesh answer also carries `"mesh": { "vertices", "triangles", "skin": { "joints", "influences" } | null,
-"colors", "morph_targets": [names] }` (cooked mesh format v2), so an agent can check that a skinned
-character kept its skin, colours and morph targets through the cook.
+"colors", "morph_targets": [names], "deform_weights": [rows] }` (cooked mesh format v2 on), so an agent
+can check that a skinned character kept its skin, colours and morph targets through the cook.
+
+`deform_weights` has one row per LOD, `{ "lod", "present", "rigid", "partial", "free" }`: the
+`_DEFORM` dent weights (cooked mesh format v4, ADR-15400) counted over the vertices that LOD's
+triangles use, rigid = weight 0, free = weight 1, partial = anything between. A mesh cooked without a
+`_DEFORM` attribute reports `"present": false` and zero counts; the runtime treats it as free
+everywhere. Use it to check that a rigid zone survived the import and every generated LOD (see
+[Marking rigid zones for dents](../user-guide/marking-rigid-zones-for-dents.md)).
+
+```json
+assets.load { "asset": "assets/props/door.glb#mesh" }
+  → { "kind": "mesh", "state": "loaded", "mesh": { "deform_weights": [
+        { "lod": 0, "present": true, "rigid": 412, "partial": 36, "free": 980 },
+        { "lod": 1, "present": true, "rigid": 210, "partial": 18, "free": 470 } ] } }
+```
 
 ## Checking a skin against its skeleton
 

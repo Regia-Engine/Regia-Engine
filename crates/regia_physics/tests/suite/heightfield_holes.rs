@@ -86,15 +86,20 @@ fn rays_fall_through_a_cut_heightfield_and_hit_beside_it() {
 
 #[test]
 fn non_square_heightfield_nx_is_the_row_count_along_z() {
-    // 5 rows along Z, 3 columns along X: parry reports cells (one fewer than samples).
+    // 5 rows along Z (scale.z = 40 -> half extent 20), 3 columns along X (scale.x = 20 -> half extent 10).
     let shape = ColliderShape::HeightField {
         nx: 5,
         nz: 3,
         heights: vec![0.0; 15],
         scale: Vec3::new(20.0, 1.0, 40.0),
     };
-    let shared = regia_physics::step::shape_to_shared_shape(&shape).expect("valid heightfield");
-    let field = shared.as_heightfield().expect("heightfield shape");
-    assert_eq!(field.nrows(), 4, "nx samples run along Z");
-    assert_eq!(field.ncols(), 2, "nz samples run along X");
+    assert!(regia_physics::validate_shape(&shape), "valid heightfield");
+    let mut world = regia_physics::PhysicsWorld::default();
+    let collider = world
+        .spawn_collider(&regia_physics::ColliderDescriptor::new(shape), None)
+        .expect("heightfield spawns");
+    let aabb = world.collider_aabb(collider).expect("aabb");
+    let extents = aabb.extents();
+    assert!((extents.x - 20.0).abs() < 1e-3, "X extent = {}", extents.x);
+    assert!((extents.z - 40.0).abs() < 1e-3, "Z extent = {}", extents.z);
 }

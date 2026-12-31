@@ -92,10 +92,12 @@ impl VfxGpu {
     }
 
     /// Builds every effect render pipeline for each of `formats` now: the haze, additive and
-    /// sorted-alpha billboards, mesh particles, projected decals and trails, plus the soft
-    /// layer's composite (`Rgba16Float`) when the profile uses the layer. Afterwards the first
-    /// emitter of any kind, decal or trail drawn into one of `formats` compiles nothing on the
-    /// frame path. Formats already built cost nothing, so calling it again is cheap.
+    /// sorted-alpha billboards (built-in and every-path), mesh particles, projected decals and
+    /// trails, plus the soft layer's composite (`Rgba16Float`) when the profile uses the layer.
+    /// Afterwards the first emitter of any kind, decal or trail drawn into one of `formats`
+    /// compiles nothing on the frame path (host-art emitters draw with the every-path
+    /// billboards while their specialized pair builds in the background, ADR-16091). Formats
+    /// already built cost nothing, so calling it again is cheap.
     ///
     /// On a [`regia_render::PipelineWarmQueue`] worker it stops between two compiles once the
     /// queue shuts down ([`VfxWarmReport::canceled`]). A context shared with the frame hook

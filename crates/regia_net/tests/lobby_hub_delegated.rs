@@ -677,6 +677,49 @@ fn a_second_link_replaces_the_server_and_the_same_link_refreshes() {
     assert_eq!(hub.report().servers[0].load, 3);
 }
 
+/// One link is one server: a link that registers under another key takes its old seat offline, and
+/// the end of the link takes the new one offline too.
+#[test]
+fn a_link_that_changes_its_server_key_leaves_one_seat() {
+    let (hub_id, mut hub) = open_hub();
+    let hub_key = hub_id.public();
+    let ann = player(0xA1);
+    let first = game_identity();
+    let second = ServerIdentity::from_private([0x72; 32]).expect("curve");
+    let owner = hub.connect_player(ann.public(), "ann", 0).expect("owner");
+    hub.set_wire(owner, 2);
+    let link = server_session(&mut hub, LINK_HASH, 0);
+    for (serial, game) in [(1, &first), (2, &second)] {
+        let proof = binding_proof(&ann, &hub_key, game.public(), 0, serial);
+        register(&mut hub, link, game, &hub_key, LINK_HASH, vec![proof], serial).expect("register");
+    }
+    let report = hub.report();
+    let listed: Vec<ServerKey> = report.servers.iter().map(|s| s.server_key).collect();
+    assert_eq!(listed, vec![second.public()]);
+    assert_eq!(report.servers_online, 1);
+    let offline: Vec<ServerKey> = hub
+        .take_events(owner)
+        .into_iter()
+        .filter_map(|e| match e {
+            HubEvent::ServerOffline(n) => Some(n.server_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offline, vec![first.public()]);
+    assert_eq!(
+        hub.create_delegated(owner, &LobbySpec::default(), first.public(), 3)
+            .expect_err("the old key has no server")
+            .code(),
+        "hub_server_offline"
+    );
+    hub.create_delegated(owner, &LobbySpec::default(), second.public(), 3)
+        .expect("the new key does");
+    hub.disconnect(link);
+    let report = hub.report();
+    assert!(report.servers.is_empty());
+    assert_eq!(report.servers_online, 0);
+}
+
 /// A ban or a full server refuses the ask, so no plan is stored. An ask that was already
 /// open is still forced to a denial when approve runs, and that denial carries no plan.
 #[test]
@@ -1542,4 +1585,76 @@ fn review_replaced_listen_owner_is_not_left_in_the_directory() {
         e,
         HubEvent::OwnerChanged { owner, .. } if *owner == guest
     )));
+}
+
+/// One link serves one server. Registering another key takes the earlier server offline, and a
+/// server that is gone leaves no seat behind.
+#[test]
+fn a_link_holds_one_server_and_a_gone_server_leaves_no_seat() {
+    let (hub_id, mut hub) = open_hub();
+    let hub_key = hub_id.public();
+    let link = server_session(&mut hub, LINK_HASH, 0);
+    for secret in 1..=6u8 {
+        let game = ServerIdentity::from_private([secret; 32]).expect("curve");
+        register(&mut hub, link, &game, &hub_key, LINK_HASH, Vec::new(), 0).expect("register");
+        let report = hub.report();
+        assert_eq!(report.servers.len(), 1, "after {secret} registrations");
+        assert_eq!(report.servers[0].server_key, game.public());
+        assert_eq!(report.servers_online, 1);
+    }
+    hub.disconnect(link);
+    let report = hub.report();
+    assert!(report.servers.is_empty());
+    assert_eq!(report.servers_online, 0);
+}
+
+/// Only a serial the hub verified takes a revocation slot, and one owner holds at most 64: neither
+/// made-up serials nor one busy owner can use up the slots of the others.
+#[test]
+fn revocations_need_a_verified_serial_and_are_capped_per_owner() {
+    let game = game_identity();
+    let game_key = game.public();
+    let (hub_id, mut hub) = open_hub();
+    let hub_key = hub_id.public();
+    let ann = player(0xA1);
+    let ann_id = hub.connect_player(ann.public(), "ann", 0).expect("ann");
+    assert_eq!(
+        hub.revoke_binding(ann_id, game_key, 1, 0)
+            .expect_err("nothing verified")
+            .code(),
+        "hub_binding_unbound"
+    );
+    let server = server_session(&mut hub, LINK_HASH, 0);
+    for serial in 1..=65 {
+        let proof = binding_proof(&ann, &hub_key, game_key, 0, serial);
+        register(&mut hub, server, &game, &hub_key, LINK_HASH, vec![proof], 0).expect("register");
+        let revoked = hub.revoke_binding(ann_id, game_key, serial, 0);
+        if serial <= 64 {
+            revoked.expect("inside the owner's share");
+        } else {
+            assert_eq!(revoked.expect_err("past the share").code(), "hub_revoke_full");
+        }
+    }
+    hub.revoke_binding(ann_id, game_key, 3, 0)
+        .expect("a repeat adds nothing");
+
+    let bob = player(0xB2);
+    let bob_id = hub.connect_player(bob.public(), "bob", 0).expect("bob");
+    let other = ServerIdentity::from_private([0x73; 32]).expect("curve");
+    let hash = [0x5C; 32];
+    let link = server_session_named(&mut hub, "srv2", hash, 0);
+    for serial in [1, 2] {
+        let proof = binding_proof(&bob, &hub_key, other.public(), 0, serial);
+        register(&mut hub, link, &other, &hub_key, hash, vec![proof], 0).expect("register");
+    }
+    // The server is gone, and serial 1 was replaced. Bob can still withdraw it, and only it.
+    hub.disconnect(link);
+    hub.revoke_binding(bob_id, other.public(), 1, 0)
+        .expect("a replaced serial");
+    let link = server_session_named(&mut hub, "srv2", hash, 0);
+    let proof = binding_proof(&bob, &hub_key, other.public(), 0, 2);
+    register(&mut hub, link, &other, &hub_key, hash, vec![proof], 0).expect("register");
+    hub.set_wire(bob_id, 2);
+    hub.create_delegated(bob_id, &LobbySpec::default(), other.public(), 0)
+        .expect("serial 2 still counts");
 }

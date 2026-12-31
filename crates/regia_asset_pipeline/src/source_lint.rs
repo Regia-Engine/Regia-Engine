@@ -1398,6 +1398,14 @@ fn unknown_metrics() -> BTreeMap<String, MetricReading> {
     metrics
 }
 
+/// The file of `source` under the project, when it holds exactly the bytes being linted.
+fn project_file(root: &Path, source: &SourceDocument<'_>) -> Option<PathBuf> {
+    let file = root.join(source.path);
+    let same_size =
+        std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() == source.bytes.len() as u64);
+    (same_size && std::fs::read(&file).is_ok_and(|bytes| bytes == source.bytes)).then_some(file)
+}
+
 fn classify_source(
     project: Option<&Path>,
     target: &str,
@@ -1428,13 +1436,18 @@ fn classify_source(
             false,
         ));
     }
-    let dir = scratch_dir(scratch)?;
-    let name = if extension_is(source.path, "gltf") {
-        "source.gltf"
+    // The project's own file is read in place, where its external buffers and images are.
+    let path = if let Some(file) = project.and_then(|root| project_file(root, source)) {
+        file
     } else {
-        "source.glb"
+        let dir = scratch_dir(scratch)?;
+        let name = if extension_is(source.path, "gltf") {
+            "source.gltf"
+        } else {
+            "source.glb"
+        };
+        write_atomic(dir, name, source.bytes)?
     };
-    let path = write_atomic(dir, name, source.bytes)?;
     let geometry = lint_gltf(&path, &settings.geometry);
     let clip = crate::clip_lint::lint_source_file(&path, &settings.geometry.input_limits, &|| false);
     let material = match lint_material_file(&path, &settings.materials, false) {

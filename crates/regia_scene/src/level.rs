@@ -21,10 +21,12 @@ use std::sync::Arc;
 use regia_core::id::Guid;
 use regia_core::math::Vec3;
 use regia_ecs::prelude::*;
+use regia_ecs::reflect::AppTypeRegistry;
+use regia_ecs::serialize::ReflectCodec;
 use serde::{Deserialize, Serialize};
 
 use crate::components::EntityGuid;
-use crate::format::{SceneFile, SceneFormatError};
+use crate::format::{SceneEntity, SceneFile, SceneFormatError};
 use crate::spawn::{SceneSpawnError, SnapshotFilter, SpawnOptions};
 
 /// Identity of a loaded level: the level asset's id.
@@ -210,9 +212,9 @@ pub struct LevelTerrain {
     /// first and last samples on the edges; [`TerrainSampleLayout::CellCentered`] puts them at
     /// the centers of `n` equal cells across `world_width_m`.
     pub sample_layout: TerrainSampleLayout,
-    /// Grid origin in metres, X and Z (scene format v15, ADR-10404, KI-WD-003). Both components
-    /// must be finite and equal. `None` (not written) is `[0, 0]`, the origin every earlier
-    /// level used.
+    /// Grid origin in metres, X and Z (scene format v15, ADR-10404, KI-WD-003; independent X/Z
+    /// origins accepted since ADR-16594). Both components must be finite. `None` (not written) is
+    /// `[0, 0]`, the origin every earlier level used.
     pub grid_origin_m: Option<[f32; 2]>,
     /// World depth of the heightfield, metres (scene format v15, ADR-10404, KI-WD-004). `None`
     /// (not written) uses [`Self::world_width_m`], so a square map stays square.
@@ -383,10 +385,10 @@ impl LevelTerrain {
             return Err(format!("terrain.world_width_m {w} must be finite and above 0"));
         }
         if let Some(origin) = self.grid_origin_m
-            && !(origin[0].is_finite() && origin[1].is_finite() && origin[0] == origin[1])
+            && !(origin[0].is_finite() && origin[1].is_finite())
         {
             return Err(format!(
-                "terrain.grid_origin_m ({}, {}) must be finite and equal on both axes",
+                "terrain.grid_origin_m ({}, {}) must be finite",
                 origin[0], origin[1]
             ));
         }
@@ -1130,6 +1132,9 @@ pub struct LevelManager {
     /// The `LevelSettings` each active level was loaded with: the world resource holds only the
     /// current level's, so saving or promoting another level reads its own copy from here.
     settings: HashMap<LevelId, LevelSettings>,
+    /// Levels whose last spawn left their roots in file meters ([`UnshiftedLevelSpawn`]): a
+    /// snapshot of one must not add the origin offset back.
+    unshifted: HashSet<LevelId>,
     /// The load each active level came from (see [`LevelManager::load_generation`]).
     load_generations: HashMap<LevelId, u64>,
     /// Finished loads of any level. Generations come from this count, so a level unloaded and
@@ -1165,8 +1170,10 @@ impl LevelManager {
         self.loading_screen_entity
     }
 
-    /// Whether a `Replace` open is still waiting for its data.
-    fn replace_pending(&self) -> bool {
+    /// Whether a `Replace` open is still waiting for its data: the game is on its way to another
+    /// level, and the level it leaves (if any) stays until the data arrives.
+    #[must_use]
+    pub fn replace_pending(&self) -> bool {
         self.records.iter().any(|(id, state)| {
             *state == LevelState::Loading && self.pending_modes.get(id) == Some(&LoadMode::Replace)
         })
@@ -1242,6 +1249,7 @@ impl LevelManager {
         {
             self.complete_load(world, &loaded, mode)
         } else {
+            crate::placed::forget_dead_streams(world, level);
             self.records.insert(level, LevelState::Loading);
             self.pending_modes.insert(level, mode);
             if mode == LoadMode::Replace {
@@ -1316,6 +1324,7 @@ impl LevelManager {
         if self.is_spawned(level.id) {
             self.unload_inner(world, level.id, false)?;
         }
+        crate::placed::forget_dead_streams(world, level.id);
         let adopt = persistent_members(world, level.id);
         // `Replace` switches the primary level; an additive load only becomes current when
         // nothing else is (the world was level-less before). An additive load while another
@@ -1394,6 +1403,7 @@ impl LevelManager {
         self.pending_modes.remove(&level);
         self.pending_seq.remove(&level);
         self.settings.remove(&level);
+        self.unshifted.remove(&level);
         self.load_generations.remove(&level);
         if self.current == Some(level) {
             self.current = None;
@@ -1620,8 +1630,7 @@ fn spawn_loaded(
     let _span = tracing::info_span!("level_spawn").entered();
     let opts = SpawnOptions {
         level: Some(level.id),
-        persistent: false,
-        unknown_types: Default::default(),
+        ..SpawnOptions::default().in_world(world)
     };
     let previous_settings = world.get_resource::<LevelSettings>().cloned();
     let old_children = children_of_adopted(world, adopt);
@@ -1637,6 +1646,11 @@ fn spawn_loaded(
     let unshifted = world
         .get_resource_mut::<UnshiftedLevelSpawn>()
         .is_some_and(|mut opens| opens.take(level.id));
+    if unshifted {
+        manager.unshifted.insert(level.id);
+    } else {
+        manager.unshifted.remove(&level.id);
+    }
     if !unshifted && crate::placed::streamed_by(world, level.id).is_none() {
         shift_new_roots_to_origin(world, &spawned.roots, adopt, &old_children);
     }
@@ -1681,19 +1695,21 @@ fn persistent_members(world: &mut World, level: LevelId) -> HashMap<Guid, Entity
 /// roots), so `despawn`'s linked-subtree removal cannot take them with it.
 fn despawn_level_entities(world: &mut World, level: LevelId) {
     let mut members: Vec<(Entity, bool)> = Vec::new();
-    // Level members that stay alive: persistent members of this level and every member of
-    // another level. Any of them parented under a dying entity is detached first.
-    let mut survivors: Vec<Entity> = Vec::new();
+    // What stays alive: every persistent entity (one a game spawned at run time has no level) and
+    // every member of another level. Any of them parented under a dying entity is detached first.
+    let mut survivors: HashSet<Entity> = HashSet::new();
     {
-        let mut query = QueryState::<(Entity, &LevelMember, Option<&Persistent>)>::new(world);
+        let mut query = QueryState::<
+            (Entity, Option<&LevelMember>, Has<Persistent>),
+            Or<(With<LevelMember>, With<Persistent>)>,
+        >::new(world);
         for (entity, member, persistent) in query.iter(world) {
-            if member.level() == level {
-                members.push((entity, persistent.is_some()));
-                if persistent.is_some() {
-                    survivors.push(entity);
-                }
-            } else {
-                survivors.push(entity);
+            let of_level = member.is_some_and(|member| member.level() == level);
+            if of_level {
+                members.push((entity, persistent));
+            }
+            if persistent || !of_level {
+                survivors.insert(entity);
             }
         }
     }
@@ -1708,13 +1724,19 @@ fn despawn_level_entities(world: &mut World, level: LevelId) {
         return;
     }
 
-    // Detach survivors that would die with a despawned ancestor.
-    for entity in survivors {
+    // Detach survivors that would die with a despawned ancestor. One below another survivor goes
+    // with that one and keeps its link. Sorted, so the detach order does not depend on hashing.
+    let mut in_order: Vec<Entity> = survivors.iter().copied().collect();
+    in_order.sort_unstable();
+    for entity in in_order {
         let mut cursor = world.get::<ChildOf>(entity).map(|c| c.parent());
         let mut dies = false;
         // `ChildOf` does not reject cycles: stop when a parent repeats.
         let mut visited: HashSet<Entity> = HashSet::new();
         while let Some(parent) = cursor {
+            if survivors.contains(&parent) {
+                break;
+            }
             if dying.contains(&parent) {
                 dies = true;
                 break;
@@ -1826,7 +1848,8 @@ pub fn level_lifecycle(world: &mut World) {
     world.insert_resource(manager);
 }
 
-/// Snapshots the entities of `level` (plus its [`LevelSettings`]) back into a [`Level`] file.
+/// Snapshots the entities of `level` (plus its [`LevelSettings`]) back into a [`Level`] file. With
+/// the floating origin moved, the file still holds world meters, as the open expects.
 pub fn snapshot_level(world: &mut World, level: LevelId) -> Result<Level, SceneSpawnError> {
     snapshot_level_cached(world, level, None)
 }
@@ -1864,7 +1887,95 @@ pub fn snapshot_level_cached(
         }
         None => {}
     }
-    Ok(Level::from_scene_file(level, scene?))
+    let mut scene = scene?;
+    // Only the built-in headers have their own save paths. An extension's raw resource
+    // belongs to this file even when another open level has the same resource type.
+    if matches!(
+        world.get_resource::<crate::spawn::UnknownTypePolicyOption>(),
+        Some(crate::spawn::UnknownTypePolicyOption::Preserve)
+    ) && let Some(source) = world
+        .get_resource::<LevelLibrary>()
+        .and_then(|library| library.get(level))
+    {
+        let managed = crate::spawn::SceneResourceHooks::with_engine_hooks();
+        for (key, raw) in &source.scene.resources {
+            if managed.get(key).is_none() {
+                scene.resources.entry(key.clone()).or_insert_with(|| raw.clone());
+            }
+        }
+    }
+    unshift_roots_from_origin(world, level, &mut scene);
+    Ok(Level::from_scene_file(level, scene))
+}
+
+/// The inverse of [`shift_new_roots_to_origin`] on a snapshot of `level`: adds the origin offset
+/// back to the records of every entity that sits in the origin's frame, which is a root or an entity
+/// with only `Transform`-less ancestors. Works on the finished records, not in the component
+/// serialization, so a [`crate::spawn::SnapshotCache`] keeps entries that hold for any origin.
+fn unshift_roots_from_origin(world: &mut World, level: LevelId, scene: &mut SceneFile) {
+    let offset = world
+        .get_resource::<crate::streaming::OriginOffset>()
+        .map_or([0.0; 3], |o| o.0);
+    if offset == [0.0; 3] {
+        return;
+    }
+    // The same levels the open leaves alone: their roots are relative to a frame of their own.
+    let own_frame = crate::placed::streamed_by(world, level).is_some()
+        || world
+            .get_resource::<LevelManager>()
+            .is_some_and(|manager| manager.unshifted.contains(&level));
+    if own_frame {
+        return;
+    }
+    let _span = tracing::trace_span!("level_snapshot_unshift").entered();
+    let mut query = QueryState::<
+        (&LevelMember, &EntityGuid, &crate::Transform, Option<&ChildOf>),
+        Without<crate::prefab::PrefabLink>,
+    >::new(world);
+    let mut moved: HashMap<Guid, crate::Transform> = HashMap::new();
+    for (member, guid, transform, link) in query.iter(world) {
+        if member.level() != level || link.is_some_and(|link| !passes_origin_frame(world, link.parent())) {
+            continue;
+        }
+        let mut transform = *transform;
+        // Add in f64 and round once, as the open does.
+        let t = transform.translation;
+        transform.translation = Vec3::new(
+            (f64::from(t.x) + offset[0]) as f32,
+            (f64::from(t.y) + offset[1]) as f32,
+            (f64::from(t.z) + offset[2]) as f32,
+        );
+        moved.insert(guid.0, transform);
+    }
+    let registry_handle = world.resource::<AppTypeRegistry>().0.clone();
+    let registry = registry_handle.read();
+    let mut codec = ReflectCodec::new(&registry);
+    let path = crate::Transform::type_path();
+    // Top-level records and, below their instances, the added children.
+    let mut stack: Vec<&mut SceneEntity> = scene.entities.iter_mut().collect();
+    while let Some(record) = stack.pop() {
+        if let Some(transform) = moved.get(&record.guid)
+            && let Some(slot) = record.components.get_mut(path)
+        {
+            let raw = codec
+                .to_ron_typed(transform)
+                .map_err(|err| err.to_string())
+                .and_then(|text| {
+                    ron::value::RawValue::from_ron(text.trim_end())
+                        .map(|raw| raw.to_owned())
+                        .map_err(|err| err.to_string())
+                });
+            match raw {
+                Ok(raw) => *slot = raw,
+                Err(err) => {
+                    tracing::warn!(target: "regia_scene", "snapshot: {} keeps its local position: {err}", record.guid);
+                }
+            }
+        }
+        if let Some(instance) = &mut record.prefab_instance {
+            stack.extend(instance.added_children.iter_mut());
+        }
+    }
 }
 
 /// Reads the world's current [`LevelSettings`] resource (default when absent).
@@ -1975,6 +2086,44 @@ mod tests {
         let level = Level::from_ron_str(id, &level_text(root, child, -20.0)).expect("parse");
         app.world_mut().resource_mut::<LevelLibrary>().insert(level);
         (app, id, root, child)
+    }
+
+    #[test]
+    fn only_authoring_worlds_keep_unknown_and_non_component_records() {
+        use crate::spawn::{UnknownTypePolicyOption, UnregisteredComponents};
+
+        let guid = Guid::new_random();
+        let id = LevelId(Guid::new_random());
+        let text = format!(
+            r#"(format_version: 1, entities: [(guid: "{guid}", components: {{
+                "game::Future": (phase: 2), "f32": 3.5,
+            }})])"#
+        );
+        for preserve in [false, true] {
+            let mut app = App::new();
+            app.add_plugins(crate::ScenePlugin);
+            if preserve {
+                app.insert_resource(UnknownTypePolicyOption::Preserve);
+            }
+            let level = Level::from_ron_str(id, &text).expect("parse");
+            app.world_mut().resource_mut::<LevelLibrary>().insert(level);
+            open_level(app.world_mut(), id, LoadMode::Replace).expect("open");
+            let entity = member_entities(&mut app, id)[&guid];
+            assert_eq!(
+                app.world().get::<UnregisteredComponents>(entity).is_some(),
+                preserve
+            );
+            let saved = snapshot_level(app.world_mut(), id).expect("snapshot");
+            let components = &saved.scene.entities[0].components;
+            assert_eq!(
+                components.get("game::Future").map(|raw| raw.get_ron()),
+                preserve.then_some("(phase: 2)")
+            );
+            assert_eq!(
+                components.get("f32").map(|raw| raw.get_ron()),
+                preserve.then_some("3.5")
+            );
+        }
     }
 
     /// A file is authored in world meters: with the floating origin moved, its roots open in local
@@ -2831,6 +2980,41 @@ mod tests {
         world.resource_mut::<LevelLibrary>().insert(level2);
         crate::level::open_level(world, id2, LoadMode::Additive).expect("open 2");
         (app, id, id2)
+    }
+
+    #[test]
+    fn each_open_level_keeps_its_own_unhandled_resources() {
+        use crate::level_folders::LEVEL_FOLDERS_PATH;
+
+        let mut app = App::new();
+        app.add_plugins(crate::ScenePlugin);
+        app.insert_resource(crate::spawn::UnknownTypePolicyOption::Preserve);
+        let world = app.world_mut();
+        let levels = [
+            (LevelId(Guid::new_random()), LoadMode::Replace, "(rain: 3)"),
+            (LevelId(Guid::new_random()), LoadMode::Additive, "(rain: 7)"),
+        ];
+        for (id, mode, weather) in levels {
+            let version = crate::format::SCENE_FORMAT_VERSION;
+            let text = format!(
+                r#"(format_version: {version}, entities: [], resources: {{
+                "custom::Weather": {weather},
+                "{LEVEL_FOLDERS_PATH}": (paths: ["Deleted"]),
+            }})"#
+            );
+            let source = Level::from_ron_str(id, &text).expect("source");
+            world.resource_mut::<LevelLibrary>().insert(source);
+            open_level(world, id, mode).expect("open");
+        }
+        for (id, _, weather) in levels {
+            let text = snapshot_level(world, id)
+                .expect("snapshot")
+                .to_ron_string()
+                .expect("save");
+            let saved = Level::from_ron_str(id, &text).expect("read back");
+            assert_eq!(saved.scene.resources["custom::Weather"].get_ron(), weather);
+            assert!(!saved.scene.resources.contains_key(LEVEL_FOLDERS_PATH));
+        }
     }
 
     #[test]

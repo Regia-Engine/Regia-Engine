@@ -430,7 +430,9 @@ impl NetDemoHeader {
     /// # Errors
     /// [`NetDemoError::ProtocolMismatch`].
     pub fn check_world(&self, world: &World) -> Result<(), NetDemoError> {
-        if self.net_protocol != crate::settings::NET_PROTOCOL_VERSION {
+        if !(crate::settings::OLDEST_REPLAYABLE_NET_PROTOCOL..=crate::settings::NET_PROTOCOL_VERSION)
+            .contains(&self.net_protocol)
+        {
             return Err(NetDemoError::ProtocolMismatch(format!(
                 "protocol version {}, this build speaks {}",
                 self.net_protocol,
@@ -1468,13 +1470,17 @@ fn fixture_frame(tick: u32, spawn: bool) -> Vec<u8> {
     w.finish()
 }
 
+/// The fixtures' recording protocol. Their corpus copies are frozen bytes, so they stay a protocol 4 recording, which
+/// every build from `OLDEST_REPLAYABLE_NET_PROTOCOL` on replays; a protocol bump does not move them.
+const FIXTURE_NET_PROTOCOL: u32 = 4;
+
 /// A small valid file: a keyframe and two ticks, the second stored compressed (version 2). The fuzz target's fixture
 /// and a reference for `docs/formats/netdemo.md`; a real recording is built the same way.
 #[must_use]
 pub fn fixture_netdemo() -> Vec<u8> {
     let frame = fixture_frame;
     let header = NetDemoHeader {
-        net_protocol: crate::settings::NET_PROTOCOL_VERSION,
+        net_protocol: FIXTURE_NET_PROTOCOL,
         protocol_hash: 0x1234_5678_9abc_def0,
         tick_hz: 60.0,
         send_every_ticks: 1,
@@ -1536,7 +1542,7 @@ pub fn fixture_netdemo_own() -> Vec<u8> {
 
 fn fixture_netdemo_own_with_late(late_tick: u32) -> Vec<u8> {
     let header = NetDemoHeader {
-        net_protocol: crate::settings::NET_PROTOCOL_VERSION,
+        net_protocol: FIXTURE_NET_PROTOCOL,
         protocol_hash: 0x1234_5678_9abc_def0,
         tick_hz: 60.0,
         send_every_ticks: 1,

@@ -2,13 +2,13 @@
 //! Opt-in static viewer application output (ADR-11224). No product format changes.
 
 use crate::PackError;
+use crate::cook::read_capped;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-fn io(error: std::io::Error) -> PackError {
-    PackError::new("pack_io", error.to_string())
-}
+/// Largest player file [`write()`] reads: 256 MiB, room for a player built with debug information.
+const MAX_PLAYER_BYTES: u64 = 256 << 20;
 
 /// A hidden name beside `live` for a staged or displaced file, unique within this process.
 fn sibling(live: &Path, tag: &str) -> PathBuf {
@@ -121,7 +121,8 @@ fn publish(out: &Path, files: &[(&str, &[u8])]) -> Result<(), PackError> {
 ///
 /// `player` must contain the matching wasm-bindgen web-target `regia_web.js` and
 /// `regia_web_bg.wasm`. `studio`, when present, supplies `env.renv`. The caller serves
-/// this folder at a stable HTTPS path. No file in the frozen product package changes.
+/// this folder at a stable HTTPS path. A player file over 256 MiB or an `env.renv` over
+/// [`crate::MAX_FILE_BYTES`] is `pack_too_large`. No file in the frozen product package changes.
 /// Every file is written to a temporary name before any is renamed into place, the worker last, so
 /// a failed write or rename leaves the previous files untouched. Deploy the completed directory
 /// atomically at the host.
@@ -130,25 +131,21 @@ pub fn write(out: &Path, player: &Path, studio: Option<&Path>) -> Result<(), Pac
     let mut assets = BTreeMap::<String, Vec<u8>>::new();
     assets.insert(
         crate::MANIFEST_FILE.into(),
-        std::fs::read(out.join(crate::MANIFEST_FILE)).map_err(io)?,
+        read_capped(&out.join(crate::MANIFEST_FILE), crate::MAX_MANIFEST_BYTES)?,
     );
     for file in &package.manifest.files {
         assets.insert(
             file.path.clone(),
-            std::fs::read(out.join(&file.path)).map_err(io)?,
+            read_capped(&out.join(&file.path), crate::MAX_FILE_BYTES)?,
         );
     }
     for file in ["regia_web.js", "regia_web_bg.wasm"] {
-        assets.insert(
-            file.into(),
-            std::fs::read(player.join(file))
-                .map_err(|error| PackError::new("pack_io", format!("{file}: {error}")))?,
-        );
+        assets.insert(file.into(), read_capped(&player.join(file), MAX_PLAYER_BYTES)?);
     }
     if let Some(studio) = studio {
         assets.insert(
             "studio/env.renv".into(),
-            std::fs::read(studio.join("env.renv")).map_err(io)?,
+            read_capped(&studio.join("env.renv"), crate::MAX_FILE_BYTES)?,
         );
     }
     // Small generated PNG platform resources use the cook's existing image encoder.

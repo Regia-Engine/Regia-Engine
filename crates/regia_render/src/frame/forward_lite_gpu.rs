@@ -39,8 +39,8 @@ pub(super) struct LiteColor {
 /// The renderer's lite modules and pipelines (rebuilt with `Pipes` after a shader edit).
 #[derive(Default)]
 pub(super) struct LiteCache {
-    /// `(tier, alpha_test, encode, variant)`.
-    modules: HashMap<(ForwardLite, bool, bool, LiteVariant), wgpu::ShaderModule>,
+    /// `(tier, alpha_test, encode, variant, BRDF model tag)`.
+    modules: HashMap<(ForwardLite, bool, bool, LiteVariant, u8), wgpu::ShaderModule>,
     /// `(key, tier, variant)`.
     colors: HashMap<(PipelineKey, ForwardLite, LiteVariant), Arc<LiteColor>>,
 }
@@ -64,8 +64,15 @@ fn lite_module(
     alpha_test: bool,
     encode: bool,
     variant: LiteVariant,
+    brdf: crate::BrdfEnergy,
 ) -> Result<wgpu::ShaderModule, RenderError> {
-    let cache_key = (tier, alpha_test, encode, variant);
+    let cache_key = (
+        tier,
+        alpha_test,
+        encode,
+        variant,
+        crate::brdf_energy::module_cache_tag(brdf),
+    );
     if let Some(module) = cache.modules.get(&cache_key) {
         return Ok(module.clone());
     }
@@ -77,13 +84,15 @@ fn lite_module(
     if variant.extra_dir_shadow && tier == ForwardLite::High {
         defs.insert(LITE_EXTRA_DIR_SHADOW_DEF.to_string(), ShaderDefValue::Bool(true));
     }
-    let module = shader_module(
-        d,
-        "lite forward",
-        include_str!("../../shaders/forward_mobile.wgsl"),
-        FORWARD_LITE_SHADER_FILE,
-        defs,
-    )?;
+    let module = crate::brdf_energy::compose_with_model(brdf, || {
+        shader_module(
+            d,
+            "lite forward",
+            include_str!("../../shaders/forward_mobile.wgsl"),
+            FORWARD_LITE_SHADER_FILE,
+            defs,
+        )
+    })?;
     cache.modules.insert(cache_key, module.clone());
     Ok(module)
 }
@@ -153,8 +162,8 @@ fn lite_color(
     if let Some(color) = pipes.lite.colors.get(&(key, tier, variant)) {
         return Ok(color.clone());
     }
-    let opaque = lite_module(&mut pipes.lite, d, tier, false, key.encode, variant)?;
-    let tested = lite_module(&mut pipes.lite, d, tier, true, key.encode, variant)?;
+    let opaque = lite_module(&mut pipes.lite, d, tier, false, key.encode, variant, key.brdf)?;
+    let tested = lite_module(&mut pipes.lite, d, tier, true, key.encode, variant, key.brdf)?;
     let color = Arc::new(LiteColor {
         opaque: lite_pipeline(pipes, d, &opaque, "lite forward", key),
         tested: lite_pipeline(pipes, d, &tested, "lite forward tested", key),

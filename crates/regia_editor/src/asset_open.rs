@@ -285,6 +285,13 @@ pub const OPEN_KINDS: &[OpenKind] = &[
         route: method("editor.cloth_panel_edit"),
         state: Some(("editor.cloth_panel_state", "path")),
     },
+    OpenKind {
+        name: "garment",
+        suffixes: &[".garment.ron"],
+        panel: Some(Panel::Cloth),
+        route: method("editor.cloth_panel_edit"),
+        state: Some(("editor.cloth_panel_state", "path")),
+    },
     // The motion database New kind (ADR-7740): a motion database opens in its own editor window
     // through `editor.mm_db_open { path }`.
     OpenKind {
@@ -502,7 +509,7 @@ fn is_sprite_clip_data_asset(full: &std::path::Path) -> bool {
     if meta.len() > MAX_SNIFF_BYTES {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(full) else {
+    let Ok(text) = regia_agent::confined_fs::read_to_string(full) else {
         return false;
     };
     let Ok(header) = regia_asset::data_asset::DataAssetFile::header(&text) else {

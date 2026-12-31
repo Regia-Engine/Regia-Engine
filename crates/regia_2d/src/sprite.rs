@@ -138,6 +138,79 @@ impl TileMap {
     }
 }
 
+/// Named draw layer and order inside that layer (spec 86 § 19.5).
+///
+/// `layer` is a name from `[game2d] sort_layers` (back to front). An unknown name sorts in layer 0.
+/// `order` breaks ties inside the layer; smaller values are further back.
+#[derive(Component, Reflect, Clone, Debug, PartialEq, Eq)]
+#[reflect(Component, Default)]
+pub struct SortLayer2d {
+    /// Layer name.
+    pub layer: String,
+    /// Order inside the layer (smaller is further back).
+    pub order: i32,
+}
+
+impl Default for SortLayer2d {
+    fn default() -> Self {
+        Self {
+            layer: "default".to_owned(),
+            order: 0,
+        }
+    }
+}
+
+/// Sorts a sprite or tile map by its pivot's world Y inside the sort layer (spec 86 § 19.5).
+///
+/// Lower world Y is in front. `offset` is added to the pivot Y. A tile layer with `regia.y_sort`
+/// uses each cell row's world Y instead of the map pivot, then adds this offset.
+#[derive(Component, Reflect, Clone, Copy, Debug, PartialEq)]
+#[reflect(Component, Default)]
+pub struct YSort2d {
+    /// Added to the pivot world Y (or to each tile row's world Y).
+    pub offset: f32,
+}
+
+impl Default for YSort2d {
+    fn default() -> Self {
+        Self { offset: 0.0 }
+    }
+}
+
+/// Sampler override for one sprite (spec 86 § 19.3).
+///
+/// A local mode, not [`crate::game2d_config::Filter2d`]: that type lives in a module which already
+/// imports this one.
+#[derive(Component, Reflect, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[reflect(Component, Default)]
+pub enum SpriteFilterMode {
+    /// Nearest-neighbor sampling.
+    #[default]
+    Nearest,
+    /// Bilinear sampling.
+    Linear,
+}
+
+impl SpriteFilterMode {
+    /// Protocol text (`"nearest"` or `"linear"`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nearest => "nearest",
+            Self::Linear => "linear",
+        }
+    }
+}
+
+/// Per-sprite sampler override. Absent, the sprite uses the project's `[game2d] filter`
+/// (nearest when the table itself is absent).
+#[derive(Component, Reflect, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[reflect(Component, Default)]
+pub struct SpriteFilter {
+    /// Which sampler this sprite uses.
+    pub mode: SpriteFilterMode,
+}
+
 /// Source of unique GPU texture keys (a reloaded image gets a new key, so the renderer uploads it
 /// again).
 static NEXT_IMAGE_KEY: AtomicU64 = AtomicU64::new(1);
@@ -193,6 +266,8 @@ pub struct LoadedTileMap {
     /// Animation prefix sums, one slot per tileset, rebuilt when the tileset's animation
     /// fingerprint changes (a paint or an in-memory edit of the animation tables).
     anim: Mutex<Vec<AnimSlot>>,
+    /// One optional normal image per tileset. A `regia.normal_image` path is not decoded here.
+    normals: Vec<Option<Arc<GpuImage>>>,
 }
 
 /// One tileset's cached animation prefixes.
@@ -208,11 +283,27 @@ impl LoadedTileMap {
     pub fn new(cooked: CookedTileMap) -> Self {
         let map = cooked.map;
         let anim = anim_slots(&map);
+        let normals = vec![None; map.tilesets.len()];
         Self {
             map,
             images: cooked.images.into_iter().map(GpuImage::new).collect(),
             anim: Mutex::new(anim),
+            normals,
         }
+    }
+
+    /// Stores a tangent-space normal image for tileset `index` (+Y up, linear, not sRGB).
+    pub fn set_tileset_normal(&mut self, index: usize, image: RgbaImage) {
+        if index >= self.normals.len() {
+            self.normals.resize(index + 1, None);
+        }
+        self.normals[index] = Some(GpuImage::new(image));
+    }
+
+    /// The normal image stored for tileset `index`.
+    #[must_use]
+    pub fn tileset_normal(&self, index: usize) -> Option<&Arc<GpuImage>> {
+        self.normals.get(index).and_then(Option::as_ref)
     }
 
     /// Prefix sums for tileset `set_index`. Rebuilt when the tileset's animation fingerprint
@@ -379,11 +470,13 @@ impl SpriteAssets {
         if Arc::get_mut(map).is_none() {
             let map_clone = map.map.clone();
             let images = map.images.clone();
+            let normals = map.normals.clone();
             let anim = Mutex::new(anim_slots(&map_clone));
             *map = Arc::new(LoadedTileMap {
                 map: map_clone,
                 images,
                 anim,
+                normals,
             });
         }
         Arc::get_mut(map).map(|loaded| &mut loaded.map)

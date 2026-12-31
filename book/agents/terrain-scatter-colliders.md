@@ -111,6 +111,41 @@ drops the tiles' background placements in flight so they are placed again on the
 | `clip_half_extent` | none | Keep `|x| ≤ hx` and `|z| ≤ hz` (the playable area) |
 | `mirror_x` | false | Answer `−x` (a simulation frame that mirrors X) |
 
+### Meshes with authored collision
+
+One sphere per tree closes the air between its branches. When a scattered glTF carries
+`collision_*` proxies ([Collision proxies](collision-proxies.md)), bake it with
+`bake_scenery` instead (ADR-17161). It takes the same arguments plus the painted store and
+`proxy_of(mesh)`, which answers a `SceneryProxy` (the cooked set and the mesh's `MeshSeat`) or `None`:
+
+<!-- ignore-reason: a host fragment; the set, map inputs, extent lookup and asset server come from the host's own loading code -->
+```rust,ignore
+use regia_physics::authored_collision::{collider_from_set_scaled, load_authored_collision};
+
+let set = load_authored_collision(&mut server, "assets/plants/tree.glb")?; // None: no proxies
+let seat = MeshSeat::from_asset(&library["assets/plants/tree.glb"]);
+let baked = bake_scenery(&scatter, inputs, &origin, None, extent_of, proxy_of, &settings)?;
+for i in &baked.instances {
+    let mesh = &baked.meshes[i.mesh as usize];
+    if let Some((collider, _)) = collider_from_set_scaled(&mesh.set, false, i.scale) {
+        commands.spawn((i.transform(), RigidBody::static_body(), collider));
+    }
+}
+```
+
+- An instance of a mesh with proxies is in `SceneryBake::instances` and has **no** sphere. All
+  others are in `SceneryBake::spheres`, with the same bits as before.
+- `SceneryProxyInstance` is the pose the field draws the instance in: buried by `sink` and the
+  tilt gap, leaning along `up`, turned by its yaw, and scaled. `MeshSeat::from_asset` reads the
+  seat from the library mesh the field draws.
+- The threshold, the clip, the mirror and the painted instances apply as for spheres, so a mesh with
+  proxies still needs its extent.
+- Physics takes no scale from an entity's `Transform`. Build the collider at the instance's
+  scale with `collider_from_set_scaled`, as above.
+- Each set is stored once. Every instance adds 36 bytes to the bake, and one static body with one
+  compound collider when you spawn it. 5000 trees of 10 capsules are one set, 180 KB of instances and
+  5000 bodies that hold 50 000 capsules. On a large map, spawn the bodies only near what can hit them.
+
 `SceneryCollider::sphere()` converts to metres as `mm / 1000` in `f64`, narrowed to `f32`. This
 gives the same bits as parsing the three-decimal text of the value.
 
@@ -164,7 +199,8 @@ instances painted by hand on that terrain (`terrain.scatter_stroke`, the terrain
 | `clip_half_extent` | `[hx, hz]` | Not negative |
 | `mirror_x` | boolean | Default false |
 | `painted` | boolean | Default true: bake the terrain's painted instances with the seeded ones. `false` bakes the seeded set alone |
-| `limit` | integer | Colliders listed, 0 to 4096 (default 64) |
+| `authored` | boolean | Default true: a mesh whose cooked glTF has `collision_*` proxies answers with those. `false` fits a sphere to every mesh |
+| `limit` | integer | Colliders listed, and authored instances listed, 0 to 4096 (default 64) |
 
 The result:
 
@@ -172,7 +208,11 @@ The result:
 → { "path": "maps/arena.scatter.ron", "entity": 4294967296, "origin": "world",
   "origin_source": "params", "anchor": [0.0, 0.0], "aligned": [32, 32], "altitude_range": null, "threshold_m": 0.7,
   "painted": 0, "count": 41, "digest": "0x3f0c9d1e8a2b4c55",
-  "colliders": [[-30512, 4120, 512, 401]], "truncated": true }
+  "colliders": [[-30512, 4120, 512, 401]], "truncated": true,
+  "authored": { "count": 12, "shapes": 120, "digest": "0x90b1c2d3e4f50617",
+    "meshes": [{ "mesh": "assets/plants/tree.glb", "shapes": 10 }],
+    "instances": [{ "mesh": 0, "translation": [-20.1, 0.4, 3.2], "rotation": [0.0, 0.38, 0.0, 0.92], "scale": 1.1 }],
+    "truncated": true } }
 ```
 
 - `origin` is `map_edge` or `world`.
@@ -183,7 +223,12 @@ The result:
 - `painted` is the number of painted instances of the set's classes the bake took (0 with
   `painted: false` or nothing painted). Only those that rise above `threshold_m` become colliders.
 - `colliders` are `[x_mm, z_mm, y_mm, r_mm]`, sorted. `limit` shortens only this list.
-- `count` and `digest` cover all colliders. The digest is FNV-1a 64 over the four `i64` values
+- `authored` lists the instances that collide as their mesh's own proxies; they have no entry in
+  `colliders`. `shapes` counts the shapes over all of them, `instances[].mesh` indexes `meshes`, and
+  `limit` shortens only `instances`. `assets.collision_report` shows one mesh's shapes. The seat comes
+  from the cooked model's LOD 0 vertices, so a host that draws another mesh for the path should
+  bake with `MeshSeat::from_asset`. A path that is no cooked asset has no proxies.
+- `count` and `digest` cover all spheres. The digest is FNV-1a 64 over the four `i64` values
   of each collider, little-endian.
 
 To check that a backdrop moves no collider, call the method on both maps with the same `anchor`
@@ -197,5 +242,6 @@ Errors:
 | `F0003` | No project root, or no `Terrain` (or the named entity has none) | Run in an app with a project and a terrain |
 | `scatter_rules_read` | The path is not a `.scatter.ron` or cannot be read | Name a `.scatter.ron` under the project root |
 | `scatter_rules_invalid` | The set does not parse | Fix the file; `terrain.scatter_rules` shows it |
+| `scatter_colliders_authored` | The collision set or drawn mesh of a scattered glTF does not read | Cook again, check it with `assets.collision_report`, or pass `authored: false` |
 | `scatter_colliders_extent` | A mesh has no extent and there is no `default_extent` | List it in `extents` or pass `default_extent` |
 | `scatter_colliders_place` | A class names a density map, which the method does not load | Bake from the host with `bake_scenery_colliders` and the maps |

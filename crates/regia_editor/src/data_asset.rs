@@ -309,7 +309,7 @@ impl DataAssetDoc {
     /// `data_asset_unknown_type` or `data_asset_bad_value`.
     pub fn open(root: &Path, path: &str, registry: &TypeRegistry) -> Result<Self, PanelError> {
         let (rel, full) = asset_path(root, path)?;
-        let text = std::fs::read_to_string(&full)
+        let text = regia_agent::confined_fs::read_to_string(&full)
             .map_err(|e| err("data_asset_not_found", format!("cannot read assets/{rel}: {e}")))?;
         let file = DataAssetFile::from_ron_str(&text)?;
         let value = parse_value(registry, &file.type_path, file.value.get_ron())?;
@@ -614,6 +614,15 @@ impl DataAssetEdit {
 }
 
 impl EditorCommand for DataAssetEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
+    fn touched(&self) -> Vec<crate::command::CommandTouch> {
+        let field = (!self.field.is_empty()).then(|| self.field.clone());
+        vec![crate::command::CommandTouch::asset(self.path.clone(), field)]
+    }
+
     fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
         (Vec::new(), vec![self.path.clone()])
     }
@@ -645,6 +654,16 @@ impl EditorCommand for DataAssetEdit {
         } else {
             format!("Edit {}.{}", self.path, self.field)
         }
+    }
+
+    fn asset_rewrite(&self) -> Option<crate::command::AssetRewrite> {
+        Some(crate::command::AssetRewrite {
+            path: self.path.clone(),
+            before_text: Some(self.before.clone()),
+            after_text: Some(self.after.clone()),
+            bytes_before: u64::try_from(self.before.len()).unwrap_or(u64::MAX),
+            bytes_after: u64::try_from(self.after.len()).unwrap_or(u64::MAX),
+        })
     }
 }
 

@@ -66,9 +66,12 @@ fn path_param(params: &Value) -> Result<&str, RpcError> {
 
 /// The demo `path`, confined to the same roots as `render.out_start` (project root, system temp
 /// dir, `output_roots`; no `..`, no symlink out): a read of any host file would echo
-/// its length in the truncation error and could block the world thread on a huge file.
+/// its length in the truncation error and could block the world thread on a huge file or a pipe.
 fn demo_path(world: &World, params: &Value) -> Result<std::path::PathBuf, RpcError> {
-    crate::render_out::confine_path(world, "path", std::path::Path::new(path_param(params)?))
+    let given = path_param(params)?;
+    let path = crate::render_out::confine_path(world, "path", std::path::Path::new(given))?;
+    crate::req_path::refuse_special(given, &path)?;
+    Ok(path)
 }
 
 fn tick_param(params: &Value) -> Result<u64, RpcError> {
@@ -308,11 +311,107 @@ pub fn demo_record_stop(world: &mut World, params: &Value) -> Result<Value, RpcE
             "demo.record_start first",
         ));
     }
+    // A folder that cannot be made is not refused here: the save then fails and `demo.status`
+    // reports it like every other write error.
+    if let Some(folder) = path.as_deref().and_then(std::path::Path::parent) {
+        let _ = std::fs::create_dir_all(folder);
+    }
     queue(world, "demo.record_stop", DemoRequest::StopRecording { path })
+}
+
+/// Demo recording armed by `demo.play { start: "render_out" }` so the next `render.out_start`
+/// restores tick 0 and begins `InputRecorder` playback right before frame 0 (ADR-15934).
+#[derive(Resource)]
+pub(crate) struct ArmedDemoReplay {
+    demo: Box<DemoRecording>,
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Starts a demo armed by `demo.play { start: "render_out" }` right before frame 0 of a
+/// render-out job: restores tick-0 world snapshot (when present), clears the `FixedTime`
+/// accumulator, and starts `InputRecorder` playback on step 0.
+pub(crate) fn start_armed_demo(world: &mut World) -> Option<u64> {
+    let armed = world.remove_resource::<ArmedDemoReplay>()?;
+    let steps = armed.demo.len();
+    if let Some(key0) = armed.demo.keyframes.iter().find(|k| k.tick == 0)
+        && !key0.snapshot_hex.is_empty()
+        && world.contains_resource::<regia_framework::demo_world::DemoWorldConfig>()
+        && let Some(bytes) = decode_hex_bytes(&key0.snapshot_hex)
+        && let Err(err) = regia_framework::demo_world::restore_world_demo(world, &bytes)
+    {
+        tracing::warn!(
+            target: "regia_agent",
+            "armed demo tick-0 snapshot restore failed: {err}"
+        );
+    }
+    if let Some(mut fixed) = world.get_resource_mut::<FixedTime>() {
+        fixed.clear_accumulator();
+    }
+    if let Some(mut recorder) = world.get_resource_mut::<regia_framework::input_recording::InputRecorder>() {
+        recorder.play(armed.demo.to_input_recording());
+    }
+    Some(steps)
+}
+
+/// Ends the playback [`start_armed_demo`] began. A render-out shorter than its recording would
+/// otherwise leave the recorder playing, and a paused world never plays the rest.
+pub(crate) fn stop_armed_demo(world: &mut World) {
+    use regia_framework::input_recording::{InputRecorder, RecorderMode};
+    if let Some(mut recorder) = world.get_resource_mut::<InputRecorder>()
+        && recorder.mode == RecorderMode::Playing
+    {
+        recorder.stop();
+    }
 }
 
 /// `demo.play`: loads a demo file (or replays the last recording) and plays it from tick 0.
 pub fn demo_play(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let start_mode = opt_str(params, "start")?.unwrap_or("now");
+    if !matches!(start_mode, "now" | "render_out") {
+        return Err(RpcError::invalid_params(
+            "`start` must be \"now\" or \"render_out\"",
+        ));
+    }
+    if start_mode == "render_out" {
+        if !world.contains_resource::<regia_framework::input_recording::InputRecorder>() {
+            return Err(not_installed("demo.play"));
+        }
+        let demo = match opt_str(params, "path")? {
+            Some(_) => DemoRecording::load_any(&demo_path(world, params)?)
+                .map_err(|e| demo_error("demo.play", &e))?,
+            None => world
+                .get_resource::<DemoDriver>()
+                .and_then(|d| d.demo().cloned())
+                .ok_or_else(|| {
+                    live_error(
+                        "demo_no_demo",
+                        "demo.play: no path and nothing recorded",
+                        "pass `path`, or record first",
+                    )
+                })?,
+        };
+        let steps = demo.len();
+        world.insert_resource(ArmedDemoReplay { demo: Box::new(demo) });
+        return Ok(json!({
+            "queued": false,
+            "pending": 0,
+            "armed": true,
+            "start": "render_out",
+            "steps": steps,
+        }));
+    }
     let driver = world
         .get_resource::<DemoDriver>()
         .ok_or_else(|| not_installed("demo.play"))?;
@@ -1324,5 +1423,20 @@ mod tests {
         let mut empty = World::new();
         let err = spectator_bind(&mut empty, &json!({})).expect_err("no camera");
         assert_eq!(code_of(&err), "spectator_bad_entity");
+    }
+
+    /// A pipe under an allowed root has no writer: opening it would never return.
+    #[cfg(unix)]
+    #[test]
+    fn inspect_and_seek_plan_refuse_a_pipe() {
+        let refused = crate::req_path::pipes::answers(|| {
+            let dir = regia_test_utils::unique_temp_dir("demo-pipe");
+            let pipe = dir.join("pipe.regiademo");
+            crate::req_path::pipes::pipe(&pipe);
+            let params = json!({ "path": pipe.to_string_lossy(), "tick": 0 });
+            let mut world = World::new();
+            demo_inspect(&mut world, &params).is_err() && demo_seek_plan(&mut world, &params).is_err()
+        });
+        assert_eq!(refused, Some(true));
     }
 }

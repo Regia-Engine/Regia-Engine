@@ -1528,7 +1528,7 @@ fn end_stroke<V: BrushValue>(
 pub fn map_scale(map: &crate::TerrainMap) -> Vec2 {
     Vec2::new(
         map.world_width() / (map.width().max(2) - 1) as f32,
-        map.world_width() / (map.height().max(2) - 1) as f32,
+        map.world_depth() / (map.height().max(2) - 1) as f32,
     )
 }
 
@@ -2174,5 +2174,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A round brush is round in metres on a map deeper than it is wide.
+    #[test]
+    fn a_circle_is_round_on_a_rectangular_map() {
+        let (cols, rows) = (65u32, 129u32);
+        let mut map =
+            TerrainMap::from_heights(cols, rows, vec![0.0; (cols * rows) as usize], 64.0, 10.0, 0.0)
+                .expect("map")
+                .with_world_depth(256.0)
+                .expect("depth");
+        assert_eq!(map_scale(&map), Vec2::new(1.0, 2.0));
+        let brush = Brush {
+            hardness: 1.0,
+            ..circle(10.0, BrushMode::Raise { amount: 1.0 })
+        };
+        stroke_heights(&mut map, &brush, &[Vec2::ZERO], 16);
+        let raised = |x: f32, z: f32| map.sample_bilinear(x, z) > 0.0;
+        assert!(raised(8.0, 0.0) && raised(0.0, 8.0));
+        assert!(!raised(12.0, 0.0) && !raised(0.0, 12.0));
     }
 }

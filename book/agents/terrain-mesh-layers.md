@@ -3,7 +3,7 @@
 A cooked `<map>.meshlayers` file is the one triangle store (spec 121). This page is the run-time seam
 on top of it (ADR-8291, spec 26 § 2a): the zipper, the ground collar, and `terrain.seam_report`.
 The formats themselves are on [terrain-mesh-layers-formats](terrain-mesh-layers-formats.md).
-The agent methods over the cooked geometry, `terrain.surface_at`, `terrain.mesh_layers`,
+The agent methods over the cooked geometry, `terrain.surface_at`, `terrain.segment`, `terrain.mesh_layers`,
 `terrain.bake_report` and `terrain.blockers` (spec 121 § 12, ADR-8386, ADR-8627), are at the end of
 this page. There is one `terrain.mesh_layers`: the level's chunks and the cooked geometry answer
 together.
@@ -87,7 +87,7 @@ triangle goes to the chunk that holds its XZ centroid, so two neighbors share th
 vertices bit for bit. LOD `i` (up to 4 LODs, at most `root_level + 1`) is simplified with meshopt
 to an absolute error of at most the terrain's level-`i` cell (`node_world_size(i) / grid_size`).
 Chunk borders are locked, and so is every vertex within the layer's `max_stitch_gap_m` of a mouth
-ring. Each LOD is a `CookedMesh` v3 sub-asset of the map, `meshlayers/<layer>/<x>_<z>/lod<i>`, in
+ring. Each LOD is a `CookedMesh` v4 sub-asset of the map, `meshlayers/<layer>/<x>_<z>/lod<i>`, in
 the cooked cache. The layer table (`TerrainMeshLayersCooked`, version 2) is the file's chunk
 section, stored after W-07's presentation section (ADR-8576). An unchanged input writes nothing.
 
@@ -111,19 +111,55 @@ opaque forward set, which the frame warm builds, so a chunk that streams in comp
 
 A `Volume { sdf, iso, cell_m }` layer cooks through
 `cook_mesh_layers_with_volumes(request, &[VolumeSource])`: the host gives the `SdfField` for each
-`sdf` name (no volume file format exists yet). The field is meshed by dual contouring and clipped
+`sdf` name, or `sdf` is the path of a `.voxfield` file (below). The field is meshed by dual contouring and clipped
 under the LOD-0 ground; the clipped mesh is the layer's canonical (query) triangles, and each clip
 loop the layer fills is that hole's footprint, so the cut, collar and zipper are the same as for
 a `Passages` layer. `terrain.mesh_layers`, `terrain.surface_at` and `terrain.bake_report` read a
 volume layer like any other; no method is added. Codes: `cook_not_built` (a `Volume` layer with
-no source), `meshlayers_volume_mesh`, `meshlayers_volume_grid`, `meshlayers_volume_mouths`. Guide:
+no source and no `.voxfield` path), `meshlayers_volume_mesh`, `meshlayers_volume_grid`, `meshlayers_volume_mouths`. Guide:
 [Volumetric terrain](../user-guide/volume-mesh.md#volumes-as-terrain-mesh-layers-adr-10071).
 
-A `.voxfield` file named by `sdf` is not loaded for a canonical Volume layer (ADR-13978). The string
-stays a host key, and the refusal stays `cook_not_built`. A render-only Volume layer already passes
-`sdf` to `read_file`; a missing path is `input_missing`. No method and no error code are added for
-the parked reader. The contract is `docs/design/voxfield-volume-source.md`. It parks the reader only
-and is not the O-VOXEL park. Spec 122 § 18 is signed; V-01 is built and V-02 through V-08 are not.
+A canonical Volume layer whose `sdf` ends in `.voxfield` cooks from that file with no host field
+(ADR-13978); `regia terrain cook` reads it too. The file must hold one volume, `iso` must be 0 and
+`cell_m` must be the file's voxel edge in meters. A host's `VolumeSource` for the same name wins.
+Codes: `input_missing` (no such file), `meshlayers_volume_grid` (volume count, `iso` or `cell_m`), and
+the decoder's `voxfield_bad_magic`, `voxfield_newer_version`, `voxfield_corrupt`,
+`voxfield_hash_mismatch`. Check a file alone with [`regia voxel hash`](../reference/cli.md#regia-voxel).
+A render-only Volume layer is still `cook_not_built`.
+
+### Voxel volumes (ADR-16872)
+
+`voxel_volumes` in `<map>.meshlayers.ron` lists boxes of rock that later builds can dig. The fields
+are in `docs/formats/terrain.md` § 12. The cook fills each box from the ground and from the mesh
+layers that lie whole inside it, then applies the volume's `ops` file. It writes the field to
+`<map>.voxfield` beside `<map>.meshlayers`, and a table of the volumes into the cooked file.
+
+A volume is the only rock where it stands: the layer triangles inside it leave the cooked file. The
+level loader and the renderer do not read `<map>.voxfield` yet, so do not ship a map with a volume. A
+build whose world geometry has no `d2_voxels` feature refuses the cooked file.
+
+A host that loads both files itself (`WorldGeom::from_cooked_with_voxels`, ADR-16918) gets the volume in
+every simulation query. Inside the volume's rectangle the field answers and the ground does not: a hit
+there has `kind` `voxel`, the volume's material and no `tri`. `GeomState::apply_voxel_op` carves, fills
+or paints and returns the changed bricks. The state hash and the snapshot hold what was dug.
+`WorldGeom::handshake` is what two lockstep peers compare before a match. A `terrain.ground_edit` that
+reaches into a volume's box is refused with `edit_in_voxel_volume`.
+
+Each check below is a row of `terrain.bake_report` and `regia terrain check-layers`, passed or not,
+on a map with volumes. None can be waived. `location` names the volume.
+
+| Code | What to change |
+|---|---|
+| `voxel_volumes_touch` | move the two named boxes apart; the cook snaps a box outward to whole bricks (8 voxels) |
+| `voxel_volume_too_large` | a box over 128 bricks on an axis, or over 64 volumes: use a coarser `voxel_mm`, or fewer or smaller boxes |
+| `voxel_ground_outside_box` | raise the top or lower the bottom so the ground stays inside, 4 or more voxels off both |
+| `layer_crosses_voxel_volume` | move the box so the named layer is whole inside or whole outside it |
+| `blocker_in_voxel_volume` | move the blocker out; a collapse inside a volume is a `Fill` op |
+| `voxel_ring_step` | the field and the ground differ by more than `voxel_seam_mm` (10) at the edge: keep `ops` off the edge, use finer voxels, or put the edge on smoother ground |
+| `voxel_over_budget` | the field is over the cap: `[terrain] voxel_field_cap_mib` in `Regia.toml`, 1024 by default |
+
+Other codes: `meshlayers_invalid` (a bad box, material or `ops` file), `input_missing` (no such `ops`
+file) and `voxel_field_cap_invalid` (the cap in `Regia.toml` is not a whole number of MiB).
 
 ### glTF and collision layers (ADR-10738)
 
@@ -200,7 +236,11 @@ Cook errors (in the `regia cook` report, keyed by the level path, the code in th
 | `level_terrain_*` | the level's terrain block or its files ([Level terrain](level-terrain.md)) |
 
 Run-time log code: `meshlayers_material_load` (a resolved material did not load; the layer draws
-the default rock and the error is logged).
+the default rock and the error is logged). Lightmap binding (ADR-16579): each streamed chunk entity
+carries `regia_render::lightmap::LayerChunkLightmapKey { layer, x, z, lod }`, and
+`regia bake-lightmaps --scene` emits stable `meshlayer:<layer>/<x>_<z>` entries in `.flmap` v7 so
+LOD 0 chunks bind deterministically by key (see
+[Cooked UV2 and terrain mesh-layer chunk lightmaps](kib-asset-cooked-lightmap.md)).
 
 Chunk normals are shared across chunk borders: the cook sums area-weighted face normals over the
 whole layer before it cuts it into chunks, so a vertex on a border has the same normal (and the same
@@ -409,9 +449,22 @@ Parameters: `points` (required), `tolerance_m`, `map`, `section`.
 
 `points` is an array of `[x, z, near_y]` in metres, at most 64. `tolerance_m` is metres added to `near_y` when the floor under the point is chosen (default 0). `map` is the loaded map id. `section` is a cooked section id. On this method `section` is checked and does not filter `points`.
 
-The reply is `{ generation, results }`. Each result has `at` (the `f32` query `[x, z, near_y]`), `section` (the support floor's section, or null outdoors), `under`, `over` and `support`. `support` is `{ floor, ceiling }`. `under` and `over` come from `surface_at` at the same height and `tolerance_m`. A hit is `{ y, normal, kind, material, section, tri }`. `kind` is `ground`, `floor`, `roof`, `wall` or `blocker`. `tri` is `{ layer, triangle }` or null. `ceiling`, `under` and `over` are null when that surface is absent.
+The reply is `{ generation, results }`. Each result has `at` (the `f32` query `[x, z, near_y]`), `section` (the support floor's section, or null outdoors), `under`, `over` and `support`. `support` is `{ floor, ceiling }`. `under` and `over` come from `surface_at` at the same height and `tolerance_m`. A hit is `{ y, normal, kind, material, section, tri }`. `kind` is `ground`, `floor`, `roof`, `wall`, `blocker` or `voxel` (a [voxel volume](#voxel-volumes-adr-16872)). `tri` is `{ layer, triangle }` or null. `ceiling`, `under` and `over` are null when that surface is absent.
 
 An empty `points` array returns `results: []`.
+
+## terrain.segment
+
+Parameters: `from`, `to` (both required), `mask`, `map`.
+
+The first solid surface between two points, from `WorldGeom::segment`: the call a projectile or a line of
+sight uses. `from` and `to` are `[x, y, z]` in meters, inside the map and within 16777 m of height 0.
+`mask` is an array of the surface kinds to test, out of `ground`, `floor`, `roof`, `wall`, `blocker` and
+`voxel`; without it every kind counts. An empty `mask` tests nothing.
+
+The reply is `{ generation, hit }`. `hit` is null when nothing is in the way, else
+`{ t, point, kind, section, tri }`: `t` is the fraction of the way from `from` to `to`, and `tri` is
+`{ layer, triangle }`, null for the ground and for a voxel volume. `section` is the triangle's section or null.
 
 ## terrain.bake_report
 
@@ -438,12 +491,17 @@ pass. The § 10 codes are `render_off_collision`, `nav_off_floor`, `mouth_cut_mi
 `zone_mismatch`, `ground_vs_render`, `ground_pitch_seam`, `ground_over_budget`,
 `column_over_max_floors`, `header_mismatch`, `lattice_mismatch`, `drift_triangles`,
 `drift_manifest`, `drift_mouth`, `drift_portal`, `spawn_not_flat` and `determinism_table`, plus
-`ramp_facet_slope_over_limit` (ADR-8359).
+`ramp_facet_slope_over_limit` (ADR-8359). A map with voxel volumes adds the seven `voxel_*`,
+`layer_crosses_voxel_volume` and `blocker_in_voxel_volume` rows of
+[Voxel volumes](#voxel-volumes-adr-16872).
 
 `welded_vertices` and `trimmed_triangles` are the sums of the cook report's per-layer counts (the
 weld step and the trim step). `ground` is `{ mode, sim_bytes, budget_bytes, tiles_per_side }`, and
 `mode` is `full` or `nested:<max_level>`. Without a cook report on the resource the three are
-`null`.
+`null`. `sim_bytes` is the cook's estimate of the run-time sim-ground bytes (spec 121 § 11): lattice counts,
+overrides, cut bitmaps, canonical triangles, support pages and, in builds with the native query (`stage_b`, on
+in the editor and the CLI), the query index, column directory, segment tables and height pyramid, each at the
+size the load holds (ADR-16111). It stays within 1 % of `resident_bytes` on a loaded map.
 
 `facets` lists floor triangles whose grade is at least 1.5. Grade is `sqrt(nx² + nz²) / abs(ny)`
 from the triangle's cross product. A triangle with `abs(ny)` under 1e-6 is omitted so the reply
@@ -508,12 +566,13 @@ folding it (a partner game at its Stage B bump) has to take with a switch note (
 
 | Code | When |
 |---|---|
-| `no_world_geom` | No `TerrainMeshLayers` resource and no level-loaded geometry to mirror (`terrain.surface_at`, `terrain.bake_report`, `terrain.blockers`, `terrain.ground_edit`, `terrain.ground_edits`; `terrain.mesh_layers` answers `loaded: false`). |
+| `no_world_geom` | No `TerrainMeshLayers` resource and no level-loaded geometry to mirror (`terrain.surface_at`, `terrain.segment`, `terrain.bake_report`, `terrain.blockers`, `terrain.ground_edit`, `terrain.ground_edits`; `terrain.mesh_layers` answers `loaded: false`). |
 | `layers_loading` | `TerrainMeshLayersLoading` is present. This wins over `no_world_geom`. |
-| `bad_point` | `points` is missing, or a point is not three numbers. A token that is not a non-finite spelling is `bad_point`. |
+| `bad_point` | `points` is missing, or a point is not three numbers. A token that is not a non-finite spelling is `bad_point`. `terrain.segment`: `from` or `to` is missing or not three numbers. |
+| `bad_mask` | `terrain.segment`: `mask` holds something other than a surface kind. |
 | `non_finite` | A coordinate or `tolerance_m` is NaN or infinite. JSON cannot carry those numbers, so send a string token: `NaN`, `Inf`, `Infinity`, or the same with a sign. |
 | `too_many_points` | More than 64 points. More than 65536 points is `F0002` from the protocol array cap, before this code. |
-| `out_of_map` | An XZ lies outside the cooked ground lattice. |
+| `out_of_map` | An XZ lies outside the cooked ground lattice, or an end of a `terrain.segment` is over 16777 m high or deep. |
 | `unknown_section` | `section` is not a cooked section id. |
 | `no_bake_report` | The geometry is loaded and the resource has no `TerrainBakeReport` (`bake`). |
 | `blocker_unknown` | `set` is not a cooked plug. |
@@ -521,16 +580,15 @@ folding it (a partner game at its Stage B bump) has to take with a switch note (
 | `edit_out_of_map` | `terrain.ground_edit`: a disc wholly beyond the map edge, or a rect that is empty or past it. |
 | `edit_too_large` | `terrain.ground_edit`: the footprint clipped to the map is over 128 samples on a side (or `rect.heights_mm` holds more than 128 x 128 values). |
 | `edit_out_of_range` | `terrain.ground_edit`: a radius outside 1..=1000000 mm, a depth or height outside 0..=2000000 mm, a height outside ±1000000 mm, or a rect whose height count is not `width * height`. |
+| `edit_in_voxel_volume` | `terrain.ground_edit`: the edit reaches into the box of a voxel volume, where the ground is the field's. |
 | `F0003` | `map` does not name the loaded map. |
-
-`terrain.segment` is not on this surface.
 
 ## Acceptance (Stage B, plan row W-29)
 
 The native acceptance suite reruns W-05's Stage A proofs against the native query (`stage_b`) on cooked fixtures,
 plus the bars that decide a partner game's Stage B bump (spec 121 § 13.2, § 13.3, § 14 rule 3; ADR-8538). It has no
 agent-protocol method of its own: it is a test suite over `WorldGeom` and `GeomState`, and a host reaches the
-same queries through `terrain.surface_at`, `terrain.blockers` and `terrain.bake_report`.
+same queries through `terrain.surface_at`, `terrain.segment`, `terrain.blockers` and `terrain.bake_report`.
 
 Rerun on any host:
 
@@ -695,6 +753,7 @@ terrain.ground_edit {"crater": {"depth_mm": 450, "radius_mm": 3000, "x_mm": 0, "
 terrain.ground_edits
 terrain.mesh_layers
 terrain.seam_report {"hole": "north_mouth", "pass": "main"}
+terrain.segment {"from": [12.0, 40.0, 4.0], "to": [12.0, -40.0, 4.0]}
 terrain.shell_settings
 terrain.surface_at {"points": [[12.0, 4.0, 1.0]], "tolerance_m": 0.0}
 ```

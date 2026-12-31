@@ -58,7 +58,9 @@ dist/server-linux/<slug>-server/
 ```
 
 archived as `<slug>-server-linux.tar.gz` or `<slug>-server-windows.zip`. The
-package stages the lobby hub. It does not stage a standalone relay binary. Hub
+package stages the lobby hub. `--with-relay` also stages `regia-relay`,
+`regia-relay.toml` and `deploy/regia-relay.service` (see
+[the standalone relay](net-relay.md#the-standalone-relay-regia-relay)). Hub
 defaults and the status port are on
 [Dedicated servers](../user-guide/dedicated-server.md#2-package-a-server).
 
@@ -75,14 +77,16 @@ server packages of one tree write the same bytes, whatever their profiles ship: 
 kinds, by source file for cooked assets. `protocol_hash` is 0 in the file: each process stamps its own.
 
 ```
-regia server [--project DIR] [--level PATH] [--port N] [--clients N] [--agent]
+regia server [--project DIR] [--level PATH] [--port N] [--clients N] [--agent[=PORT]]
 ```
 
 Cooks, builds with the `server` feature in the dev profile and runs from the dev cache, with `build/server-dev/` as the
 server directory (`server.toml` is written once and kept, `content/net-manifest.ron` every run; `REGIA_SERVER_DIR`
 points the process at it). `--clients N` builds the client with `regia/net` and starts N of them without a window on
 loopback (`REGIA_CONNECT`, `REGIA_CLIENT_OFFSCREEN`, `REGIA_CLIENT_NAME`, `REGIA_NET_MANIFEST`); they stop with the
-server, and a SIGTERM to `regia server` drains it. `--agent` starts the agent protocol server in the server process. `regia_agent` needs the client crates, so a
+server, and a SIGTERM to `regia server` drains it. `--agent` starts the agent protocol server in the server process; `--agent=PORT` also
+names its loopback port, 0 for any free one, and prints the address on stdout
+([Agent transport limits](transport-limits.md#naming-the-port)). `regia_agent` needs the client crates, so a
 build with it links them: dev builds, and a profile with `allow_agent = true`, which skips the no-client-crate checks
 with a warning.
 
@@ -104,7 +108,7 @@ and `server_rate_bytes`.
 
 - **Precedence:** built-in defaults < `server.toml` < environment (`REGIA_SERVER_PORT`, `REGIA_SERVER_MAX_PLAYERS`,
   `REGIA_SERVER_LEVEL`, `REGIA_SERVER_PASSWORD`) < command line (`--config PATH`, `--port N`, `--bind ADDR`,
-  `--max-players N`, `--level PATH`, `--name TEXT`, `--log-dir DIR`, `--console`, `--agent`, `--relay ADDR`,
+  `--max-players N`, `--level PATH`, `--name TEXT`, `--log-dir DIR`, `--console`, `--agent[=PORT]`, `--relay ADDR`,
   `--shared-port`, `--no-port-map`, `--relay-only`, `--bots N`). `--no-port-map` (N-19, ADR-10069) keeps a host with `--relay
   HOST:PORT` from asking the router for a port mapping (`net.host_check` `mapping_error` `port_map_disabled`).
   `--relay-only` (ADR-10399) registers with the relay and does not publish this host's address. It also
@@ -205,7 +209,14 @@ free port), one request per connection, 1 KiB limit, 2 s read timeout. Read-only
   admin leaving. Reload is the console `reload`.
 - Exit codes: `0` normal shutdown; `2` configuration or command-line error; `3` a port could not be bound (game or
   status); `4` content error (pak, manifest or level); `70` crash (a panic or a Linux or Windows native fault; the platform panic hook writes `logs/crash-<timestamp>.txt`, and a zip crash bundle, when the feedback plugin is installed, goes to the feedback folder, not `logs/`).
-  Restarting is the supervisor's job (for example a systemd unit with `Restart=on-failure`).
+  Restarting is the supervisor's job (for example a systemd unit with `Restart=on-failure`; the hosting guide
+  has a full unit).
+- Crash record: before a panic exits 70, `server_host::install_panic_exit` (installed by `regia::run_with`) writes
+  `logs/server-crash-<unix ms>.txt` and the same `server crash:` line on stderr: `build=` (game version, commit,
+  profile, engine), `uptime_s=`, `live_connections=` (at most a second old), `last_tick=`, `host_started=`, `at=`
+  (the panic location; never the message) and `exit=70`. The host stores those vitals in process-wide atomics
+  (`record_host_started`, `record_tick`, `record_live_connections`); `crash_vitals()` reads them. A shipping build
+  (`panic = "abort"`) writes the record before the abort.
 - Logs: one line per join, leave (with reason), kick, ban, travel and reload, a per-minute stats line, and the phase
   markers `startup`, `level_load`, `running`, `draining`, `stopped`.
 
@@ -306,10 +317,10 @@ join code ABC123 relay 127.0.0.1:7800
 ```
 
 The local relay speaks relay protocol 2 (spec 120 § 10.6, ADR-7982): it has 64 allocation ports
-(`LOCAL_RELAY_ALLOCATION_PORTS`), one per relayed client, so up to 40 clients (the per-host cap) reach one host through
+(`LOCAL_RELAY_ALLOCATION_PORTS`), one per relayed client, so up to 64 clients (the per-host cap) reach one host through
 it, each seen by the host as its own address. The console command `relay` (and `ServerHost::relay_status`) shows its
 allocations, free ports and refusal counters: `permission_dropped` counts datagrams from addresses with no permission
-on a port (a forger), `full_refused` allocations refused by a cap, `version_refused` requests in a protocol this relay
+on a port (a forger) and relay answers forged by a client on a protocol 1 flow, `full_refused` allocations refused by a cap, `version_refused` requests in a protocol this relay
 does not serve. A rising `permission_dropped` with steady play is someone probing ports; a rising `full_refused` is a
 host at its cap.
 
@@ -341,6 +352,41 @@ Tests: `regia_net/tests/server_host_e2e.rs` (a session game found by join code, 
 `game/tests/hosted.rs` (two clients join by code, play and leave at fixed ticks, twice, same
 transcript).
 
+## ECS-free hosting (ADR-16167)
+
+`ServerHost` needs the `ecs` feature. A game that builds `regia_net` with `--no-default-features` runs its own
+simulation, and it hosts the same session and relay through plain structs that it polls with its own clock:
+
+- `regia_net::session::driver::SessionHostDriver` is the session host. `host_on(socket, HostSetup, HostOptions)`
+  serves a transport, and `host_local` serves only in-process clients. Call `poll(now_ms)` once per step, then drain
+  `core_mut().poll_event()`. `core_mut()` is the `SessionServer` for players, kicks, bans and travel-free session
+  rules.
+- `regia_net::session::driver::SessionClientDriver` is the client. `connect_on(socket, server, ClientSetup,
+  ConnectOptions, now_ms)` connects by address, and `connect_by_code_on(socket, relay, code, ...)` connects by join
+  code. `poll(now_ms)` returns the step's `ClientSessionEvent`s. After a lost link, `reconnect_on(new_socket,
+  now_ms)` presents the last reconnect token and the relay rejoin ticket, and the host resumes the slot
+  (`PlayerResumed`).
+- `regia_net::server_host::HostRelay` is the dedicated host's relay half, the code `ServerHost` runs for `--relay`,
+  `--relay-only` and `--no-port-map`. `prepare(spec)` takes `local[:PORT]` or `HOST:PORT` and returns the relay
+  address. Hand `start(relay, game_port, server_key, control, HostRelayOptions, now_ms)` the control half of
+  `server_host::relay_split` on the game socket. `pump(now_ms)` returns true once a second, and that is when
+  `report()` is the `net.relay_status` view. The other calls are `join_code()`, `revoke_join_code(now_ms)`,
+  `drain_console()` (the lines `ServerHost` prints) and `stop()`.
+
+`ServerHost` and `NetSession` run on this same code, so the two builds behave the same on the wire. These features are
+not part of the drivers. They stay with `NetSession` and are set on `core_mut()` instead:
+- the ticket check, join source and join rule from `SessionRules`
+- travel
+- the debug protocol type table
+
+Errors are the `SessionError` and `HostRelayError` values. `HostRelayError::join_error().code()` is
+`join_relay_invalid` or `join_relay_bind_failed` from the table above. The drivers have no agent methods. A game
+that wants `net.relay_status` or `net.server_*` on the agent protocol builds with `ecs` and uses `ServerHost`.
+
+Test: `regia_net_soak/tests/ecs_free_relay_host.rs` runs with `cargo test -p regia_net_soak --no-default-features
+--test ecs_free_relay_host`. A relay-only host sits behind a symmetric NAT, and four clients join by code under 3 %
+loss. The host drops off the network until every client times out. Every client then resumes its own slot.
+
 
 ## Silence policy (ADR-7950)
 
@@ -351,6 +397,70 @@ requiring a restart. `regia upgrade-project --write` migrates v1/v2/v3 while pre
 and authored values. Monitor `net.status`, `net.peers`, and `session.state` for `interrupted`;
 interruption retains the seat and lifecycle phase until authentic traffic returns or silence
 reaches the configured timeout.
+
+## Running a public server
+
+A server that strangers can reach meets clients that send too much, send garbage, pretend to be someone else or come
+back after every kick. The defaults below are on in every `NetServer`; a public server keeps them. All of them are
+fields of `ServerConfig` (code, not `server.toml`); a game that hosts under `ServerHost` sets them on the config it
+builds. Well-behaved clients never reach any of these limits, and none of them changes the wire.
+
+| Limit | Field (default) | What it stops |
+|---|---|---|
+| Per-peer packet and byte buckets, charged before the AEAD open | `inbound.packets_per_s` (`0` = 4 x `max_packets_per_poll` x tick rate), `inbound.bytes_per_s` (`0` = packet rate x `max_packet_bytes`), `inbound.burst_packets` (64) | input and datagram floods: over the bucket a datagram is dropped unopened |
+| Per-peer message bucket | `inbound.messages_per_s` (`0` = 4,096 x tick rate) | message floods inside valid packets |
+| Sustained flood | `inbound.flood_disconnect_ms` (2,000) | a peer over rate for 2 s, net of recovery, leaves with `flood` |
+| Malformed score | fixed: 16 points per undecodable authenticated message, leak 4 a second, removal at 1,024 | well-sized garbage at any rate leaves with `malformed_packet` |
+| Fatal refusals | fixed (`RejectKind::is_fatal`) | over-cap inputs, reliable bombs and reassembly abuse leave at once with `protocol_error` |
+| Handshake key exchanges | `max_handshakes_per_s` (256), `handshakes_per_ip_per_s` (64) | join floods: a stateless cookie is answered first, key work only after the client proves its address |
+| Pre-proof answers | `pre_proof_answers_per_s` (4,096, shared per address prefix) | spoofed join floods: replies are never larger than the request and are capped in total |
+| Seats per address | `max_peers_per_ip` (8) | one machine filling the server |
+| Wrong passwords | `password_backoff` (5 free tries, then 1 s doubling to 60 s, forgotten after 10 min) | password guessing |
+| Repeat offenders (ADR-16173, ADR-16231) | `abuse` (3 removals in 10 min ban the address for 300 s, doubling to 3,600 s; forgotten an hour after the last strike or ban end) | a client that is removed and rejoins forever |
+| Input timing | fixed: inputs more than `input_buffer_ticks` (64) ahead are refused and counted | clients that claim a faster tick rate never move the server tick |
+
+**Repeat offenders.** A removal with `flood`, `malformed_packet` or `protocol_error` from a peer whose link was sealed (the
+address completed a key exchange, so it cannot be forged) is a strike against its address block: the IPv4 address, the
+IPv6 `/64`, or, for a peer of a transport without addresses (Steam, the browser gateway), that one peer. The third strike inside `abuse.window_ms` bans the block for `abuse.ban_s`; each further ban of the same
+block doubles, up to `abuse.max_ban_s`. The host hears `ServerEvent::AbuseBanned { addr, block, reason, ban_s }` before
+the ban takes effect, and a later join from the block gets `Deny { Banned }` before any key work. The table holds at
+most 4,096 blocks. Timeouts, clean leaves, plain (unsealed) links, relay addresses and in-process clients never strike, and neither does a
+kick, unless the host kicks with one of those three reasons. `AbusePolicy::off()` keeps the counting and never bans.
+
+These bans are the server's own, next to the host's ban list: they are not in `bans.ron` or `server.bans`, never replace
+or push out an entry there, end on the server's monotonic clock, and are gone after a restart. In code,
+`NetServer::abuse_bans()` lists them with the seconds left, `is_ip_banned(ip)` answers for both kinds, and
+`unban_ip(ip)` (`NetLink::allow_ip(ip)`) lifts both. A browser client gets a new address with each connection, so a ban
+and a password wait do not follow it: each connection needs a fresh single-use join grant, so whoever issues the grants
+decides how often one player may come back.
+
+**Shared addresses.** Players behind one carrier NAT, in one house or on one campus share an IPv4 address, so a ban hits
+all of them: peers already connected from it leave with `banned`, and new joins are refused until it ends. One hostile
+client can cause that with three removals in ten minutes, for 300 s at first and for an hour at worst. A server that
+expects shared addresses (a LAN event, a region with carrier NAT) has these knobs in `ServerConfig::abuse`:
+
+| Want | Set |
+|---|---|
+| more removals before a ban | `strikes_before_ban` (3), or a shorter `window_ms` (600,000) |
+| shorter bans | `ban_s` (300) and `max_ban_s` (3,600); equal values stop the doubling |
+| count only, the host decides | `AbusePolicy::off()`, then watch `abuse_strikes` |
+| lift one ban | `unban_ip(addr.ip())` after `ServerEvent::AbuseBanned` |
+
+The per-peer limits stay on in every case: with the policy off a flooding client is still removed after 2 s each time.
+
+**What to watch** (`net.status` `totals`): `over_rate`, `flood_disconnects`, `malformed`, `inputs_too_far_ahead`,
+`abuse_strikes`, `abuse_bans`, `handshakes_refused`; per peer in `net.peers`: `inbound.over_rate_drops`,
+`inbound.flood_ms`, `inbound.malformed_points`. Rising counters while the other players' `rtt_ms` and missed input
+ticks hold steady mean the limits are working.
+
+**Relay.** A relay (see [net relay](net-relay.md)) applies its own caps: 128 control requests a second per source
+address with a burst of 256, 32 lobbies and 64 allocations per address (IPv6 per `/64`), 4,096 lobbies in total,
+64 clients per host, 4 MiB/s forwarded per allocation and direction and 64 MiB/s per host. `RelayLimits` sets them. A relay reply is never larger than its request, and it forwards
+only to the peers an allocation granted. A server never strikes a relay's address.
+
+Check it: `cargo test -p regia_net --test public_abuse_limits` (a flooder that keeps rejoining is banned on its
+third removal; an input speeder; a spoofed join flood; 32 players next to four hostile clients),
+`cargo test -p regia_net --test flood_fairness` and `cargo test -p regia_net --lib abuse`.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

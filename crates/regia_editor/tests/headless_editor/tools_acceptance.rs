@@ -95,6 +95,7 @@ fn fixture() -> Fixture {
                 ],
                 ..Default::default()
             }],
+            properties: std::collections::BTreeMap::new(),
         }],
         layers: vec![MapLayer::Tiles(TileLayer {
             name: "walls".into(),

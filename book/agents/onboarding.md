@@ -31,9 +31,9 @@ run them with the user's consent, recording each in a state file; its plan, step
 6. **Questions 3 to 6**, then create the project with `regia new`. Only `blank`, `first_person`, `third_person`
    and `top_down` have a desktop launcher crate (`<snake_case name>_launcher`): warm it with
    `cargo build -p <snake_case name>_launcher`, `regia run` once, then `regia editor`. `quick` has no launcher:
-   warm it with plain `cargo build`, run it once with `cargo run`, and stop there. `net_game` has no launcher either: warm it with plain `cargo build` (its
-   default members are the game and the client), start the server and a client as its `README.md` says, then
-   `regia editor`.
+   warm it with plain `cargo build`, run it once with `cargo run`, and stop there. `net_game` has no `launcher/` crate either: warm it with plain `cargo build`
+   (its default members are the game and the client), start the server as its `README.md` says and the client with
+   `regia run`, then `regia editor`.
 7. **Modes 2 and 3:** for a non-`quick` template, write the project's MCP entry (below) and hand off to a new
    session in the project folder. For `quick`, explain that this path is cargo-only and recommend a full project
    template when the user wants an editor-connected session.
@@ -76,7 +76,7 @@ themselves.
 | `shell_path` | adds `<engine>/target/release` to `PATH` in one shell profile file | one line; name the file |
 | `android_tools` | the Rust Android targets, `cargo-ndk`, the Android SDK, an NDK, a JDK 17+ and Gradle | about 3 GB; the SDK's licenses are the user's to accept |
 | `cross_tools` | Windows from Linux (`cargo-xwin`, the MSVC target) or Steam Deck (`cargo-zigbuild`, zig) | a few hundred MB each |
-| `warm_build` | the new project's first build: `cargo build -p <snake_case name>_launcher` for `blank`, `first_person`, `third_person` and `top_down`; plain `cargo build` for `quick` and `net_game`, which have no launcher crate | a few more crates; minutes |
+| `warm_build` | the new project's first build: `cargo build -p <snake_case name>_launcher` for `blank`, `first_person`, `third_person` and `top_down`; plain `cargo build` for `quick` and `net_game`, which have no `launcher/` crate | a few more crates; minutes |
 | `connect` | writes the `regia` MCP entry into the game project | one file in the project; name it |
 | `log_sharing` | asks "Send crash and error logs to the Regia team? (default: no)"; `regia logs on` after a yes, else `regia logs off` ([Log sharing](log-sharing.md)) | nothing downloaded; a yes sends scrubbed Regia logs and crash reports only |
 
@@ -100,9 +100,25 @@ windowless editor when none answers and stops it when the server ends ([Headless
 `--http` it serves Streamable HTTP on a loopback port with a bearer token ([MCP over HTTP](mcp-http.md)).
 
 For Claude Code, write `<project>/.mcp.json` in the shape of the template `dist/mcp/regia.mcp.json.example` (the
-absolute path of `regia`, the absolute project path), keeping any other servers in that file. For any other client,
-give the user the same command line for its MCP settings. Write nothing into the assistant's own user-wide settings.
-A client reads the project's MCP file when a session starts in that folder: ask the user to start a new session
+absolute path of `regia`, the absolute project path), keeping any other servers in that file. Codex, Gemini CLI and
+VS Code / Copilot use the shapes from each client's public docs as of 2026-12-19. `regia setup connect` writes the
+project file by default. It writes a user file only when the user asks for `--scope user`. The command is the bare
+name `regia` with args `agent` and `--stdio` (`regia agent --stdio` is the stdio server, and it does not pass
+`--headless`). The client resolves `regia` on `PATH`; the user can edit `command` to an absolute path.
+
+| Client | Project file (default) | User file (`--scope user`) | Notes |
+|---|---|---|---|
+| Claude Code | `<project>/.mcp.json`, key `mcpServers.regia`, absolute `regia`, args `mcp --project` | not written | approve the project server when the client asks |
+| Codex CLI | `<project>/.codex/config.toml`, table `[mcp_servers.regia]` | `~/.codex/config.toml` (`%USERPROFILE%` on Windows) | project file is read for a trusted project only. Alternative: `codex mcp add regia -- regia agent --stdio` |
+| Gemini CLI | `<project>/.gemini/settings.json`, object `mcpServers` | `~/.gemini/settings.json` | the docs warn against underscores in server names; this server is `regia`. Alternative: `gemini mcp add regia` `regia agent --stdio` |
+| VS Code / Copilot | `<project>/.mcp.json`, object `mcpServers`, entry `type` `stdio` | `$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json` when that variable is unset | the workspace file is read only when `chat.mcp.workspaceRootConfig.enabled` is on. Claude Code and this client share `.mcp.json` and the key `regia`; writing one replaces that entry |
+| VS Code, older file | `<project>/.vscode/mcp.json`, object `servers`, only with `--vscode-legacy` | not written | deprecated; the vendor announced removal for 2027-02 |
+| Cursor | configure by hand per the client's docs | configure by hand per the client's docs | this command does not write a Cursor file |
+| review | not written by this command | not written by this command | no documented shape is wired |
+
+`generic-stdio` and `generic-http` still print a snippet and write no client file. `--dry-run` prints a diff and
+writes nothing. An overwrite copies the current file to `<name>.bak` first. `--remove` deletes only the `regia`
+entry. A client reads its project file when a session starts in that folder: ask the user to start a new session
 there and approve the `regia` server, then call `agent.hello` and take a screenshot. What the protocol may change is
 set by the permission profiles in the project's `.regia/agent.toml`.
 
@@ -120,7 +136,7 @@ then:
 | `rustc_missing`, `cargo_missing` | Rust did not run | Install rustup (`rust_toolchain`); open a new shell or use `~/.cargo/bin` |
 | `rustup_missing` | A distribution `rustc` without rustup | Desktop builds work when its version matches `rust-toolchain.toml`; Android and Windows cross builds need rustup |
 | `vulkan_missing`, `vulkan_no_device` | No Vulkan driver, or no device | The user installs the Vulkan driver (`book/start/install.md` § 2) |
-| `vulkaninfo_missing` | A driver is installed, `vulkaninfo` is not | The user installs `vulkan-tools`; not needed to build |
+| `vulkaninfo_missing` | A driver is installed, `vulkaninfo` is not, so the driver was not asked (`incomplete`, `required: false`) | The user installs `vulkan-tools`; not needed to build |
 | `windows_target_missing`, `cargo_xwin_missing` | Windows cross build tools missing | `cross_tools`: the doctor prints the commands |
 | `cargo_zigbuild_missing`, `zig_missing` | Steam Deck build tools missing | `cross_tools`: the doctor prints the commands |
 | A `pkg-config` or linker error while building | System headers missing | The user installs the distribution row of `book/start/install.md` § 2 |

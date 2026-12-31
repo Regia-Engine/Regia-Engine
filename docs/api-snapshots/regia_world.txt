@@ -213,8 +213,11 @@ WorldStreaming::pin_wait_scans	pub fn pin_wait_scans(&self) -> u64
 WorldStreaming::pins	pub fn pins(&self) -> impl Iterator<Item = &Pin> + '_
 WorldStreaming::plan_cell_visits	pub fn plan_cell_visits(&self) -> u64
 WorldStreaming::prepare_teleport	pub fn prepare_teleport(&mut self, _: [f64; 3]) -> Result<PinId, StreamRuntimeError>
+WorldStreaming::prepare_teleport_in_level	pub fn prepare_teleport_in_level(&mut self, _: LevelId, _: [f64; 3]) -> Result<PinId, StreamRuntimeError>
 WorldStreaming::queue_move	pub fn queue_move(&mut self, _: PinId, _: Entity, _: [f64; 3], _: Readiness, _: f64)
+WorldStreaming::queue_move_for_level	pub fn queue_move_for_level(&mut self, _: PinId, _: LevelId, _: Entity, _: [f64; 3], _: Readiness, _: f64) -> Result<(), StreamRuntimeError>
 WorldStreaming::queued_move_level	pub fn queued_move_level(&self, _: PinId) -> Option<Option<LevelId>>
+WorldStreaming::queued_move_levels	pub fn queued_move_levels(&self, _: PinId) -> Option<&[LevelId]>
 WorldStreaming::queued_moves	pub fn queued_moves(&self) -> usize
 WorldStreaming::ready_near	pub fn ready_near(&self, _: &StreamGates, _: [f64; 3], _: f64, _: Readiness) -> bool
 WorldStreaming::record	pub fn record(&self, _: LevelId, _: CellCoord) -> Option<&CellRecord>
@@ -329,10 +332,13 @@ hlod_fade::FadeState::clear	pub fn clear(&mut self)
 hlod_fade::FadeState::settled	pub fn settled(&self, _: u32) -> bool
 hlod_fade::FadeState::step	pub fn step(&mut self, _: &BTreeSet<Drawable>, _: u32) -> BTreeMap<Drawable, f32>
 hlod_voxels	pub mod hlod_voxels
+hlod_voxels::HLOD_SCATTER_SHAPE_BOXES	pub const HLOD_SCATTER_SHAPE_BOXES: u8
+hlod_voxels::HLOD_SCATTER_SHAPE_CROWNS	pub const HLOD_SCATTER_SHAPE_CROWNS: u8
+hlod_voxels::HLOD_SCATTER_SHAPE_SKIN	pub const HLOD_SCATTER_SHAPE_SKIN: u8
 hlod_voxels::HLOD_VOXELS_FORMAT_VERSION	pub const HLOD_VOXELS_FORMAT_VERSION: u32
 hlod_voxels::HLOD_VOXELS_TYPE_PATH	pub const HLOD_VOXELS_TYPE_PATH: &str
 hlod_voxels::HLOD_VOXEL_PROXY_TYPE_PATH	pub const HLOD_VOXEL_PROXY_TYPE_PATH: &str
-hlod_voxels::HlodVoxelNode	pub struct HlodVoxelNode { pub proxy: AssetId, pub anchor: [i64; 3], pub instances: u32, pub voxels: u32, pub voxel_size_m: f32, pub bytes: u64 }
+hlod_voxels::HlodVoxelNode	pub struct HlodVoxelNode { pub proxy: AssetId, pub anchor: [i64; 3], pub instances: u32, pub voxels: u32, pub voxel_size_m: f32, pub bytes: u64, pub shape: u8 }
 hlod_voxels::HlodVoxelNode impl Clone	derive(Clone)
 hlod_voxels::HlodVoxelNode impl Copy	derive(Copy)
 hlod_voxels::HlodVoxelNode impl Debug	derive(Debug)
@@ -350,13 +356,18 @@ hlod_voxels::HlodVoxels::decode_any	pub fn decode_any(_: &[u8]) -> Result<Self, 
 hlod_voxels::HlodVoxels::from_bytes	pub fn from_bytes(_: &[u8], _: LevelId) -> Result<Self, WorldFormatError>
 hlod_voxels::HlodVoxels::node	pub fn node(&self, _: usize) -> Option<&HlodVoxelNode>
 hlod_voxels::HlodVoxels::to_bytes	pub fn to_bytes(&self) -> Result<Vec<u8>, WorldFormatError>
+hlod_voxels::HlodVoxels::to_v1_bytes	pub fn to_v1_bytes(&self) -> Result<Vec<u8>, WorldFormatError>
 hlod_voxels::HlodVoxels::validate	pub fn validate(&self) -> Result<(), WorldFormatError>
 hlod_voxels::MAX_HLOD_VOXEL_NODES	pub const MAX_HLOD_VOXEL_NODES: usize
+hlod_voxels::hlod_crowns_proxy_id	pub fn hlod_crowns_proxy_id(_: LevelId, _: u32) -> AssetId
+hlod_voxels::hlod_scatter_shape_name	pub fn hlod_scatter_shape_name(_: u8) -> &'static str
+hlod_voxels::hlod_skin_proxy_id	pub fn hlod_skin_proxy_id(_: LevelId, _: u32) -> AssetId
 hlod_voxels::hlod_voxel_proxy_id	pub fn hlod_voxel_proxy_id(_: LevelId, _: u32) -> AssetId
 hlod_voxels::hlod_voxels_file_version	pub fn hlod_voxels_file_version(_: &[u8]) -> Result<Option<u32>, WorldFormatError>
 hlod_voxels::hlod_voxels_id	pub fn hlod_voxels_id(_: LevelId) -> AssetId
 hlod_voxels::hlod_voxels_migration_sources	pub fn hlod_voxels_migration_sources() -> Vec<u32>
 hlod_voxels::hlod_voxels_schema_fingerprint	pub fn hlod_voxels_schema_fingerprint() -> String
+hlod_voxels::migrate_hlod_voxels_file	pub fn migrate_hlod_voxels_file(_: &[u8]) -> Result<Option<Vec<u8>>, WorldFormatError>
 open	pub mod open
 open::StreamOpenError	pub use StreamOpenError
 open::forget_replicated_tables	pub fn forget_replicated_tables(_: MessageReader<LevelUnloading>, _: Option<ResMut<StreamedReplicated>>)

@@ -9,12 +9,18 @@
 //! * **Windows**: SetupAPI enumeration of the HID interface class and `hid.dll`
 //!   (`HidD_GetAttributes`, `HidP_GetCaps`), synchronous `ReadFile`, as documented on
 //!   Microsoft Learn.
+//! * **macOS**: IOKit's HID manager, with one run-loop thread per open device. macOS may ask for
+//!   the Input Monitoring permission when a device is opened.
 //! * Elsewhere: [`HidError::Unsupported`].
 //!
 //! Nothing here writes to a device (no LEDs, no feature reports): devices are only read.
 
+#[cfg(any(target_os = "macos", test))]
+mod iokit;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
@@ -38,7 +44,8 @@ fn utf16_in_words(words: &[u32], byte_offset: usize) -> String {
 /// One HID interface found by [`enumerate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HidDeviceInfo {
-    /// The OS path to pass to [`HidDevice::open`] (`/dev/hidrawN`, or a Windows interface path).
+    /// The OS path to pass to [`HidDevice::open`]: `/dev/hidrawN`, a Windows interface path, or
+    /// `iokit:` and the device's I/O registry entry id on macOS.
     pub path: String,
     /// USB vendor id.
     pub vendor_id: u16,
@@ -46,16 +53,18 @@ pub struct HidDeviceInfo {
     pub product_id: u16,
     /// The product name the device reports (may be empty).
     pub product: String,
-    /// The top-level collection's usage page and usage, where the OS reports them (Windows).
+    /// The top-level collection's usage page and usage, where the OS reports them
+    /// (Windows, macOS).
     pub usage: Option<(u16, u16)>,
-    /// The device's HID report descriptor, where the OS exposes it (Linux).
+    /// The device's HID report descriptor, where the OS exposes it (Linux, macOS).
     pub report_descriptor: Option<Vec<u8>>,
 }
 
 /// Why HID access failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HidError {
-    /// The OS refused access (Linux: no udev rule for the hidraw node).
+    /// The OS refused access (Linux: no udev rule for the hidraw node; macOS: no Input
+    /// Monitoring permission, and the text names the System Settings pane).
     #[error("permission denied opening {0}")]
     PermissionDenied(String),
     /// Another driver or process holds the device exclusively.
@@ -72,6 +81,21 @@ pub enum HidError {
     Io(String),
 }
 
+impl HidError {
+    /// A stable code for programs, such as the agent's `input.spacemouse_status`:
+    /// `hid_permission_denied`, `hid_device_busy`, `hid_disconnected`, `hid_unsupported` or
+    /// `hid_io_error`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::PermissionDenied(_) => "hid_permission_denied",
+            Self::Busy(_) => "hid_device_busy",
+            Self::Disconnected => "hid_disconnected",
+            Self::Unsupported => "hid_unsupported",
+            Self::Io(_) => "hid_io_error",
+        }
+    }
+}
+
 /// Lists the present HID interfaces whose vendor id passes `vendor_filter` (cheap: product
 /// strings, capabilities and descriptors are only read for those).
 pub fn enumerate(vendor_filter: impl Fn(u16) -> bool) -> Result<Vec<HidDeviceInfo>, HidError> {
@@ -79,7 +103,9 @@ pub fn enumerate(vendor_filter: impl Fn(u16) -> bool) -> Result<Vec<HidDeviceInf
     return linux::enumerate(&vendor_filter);
     #[cfg(windows)]
     return windows::enumerate(&vendor_filter);
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    return macos::enumerate(&vendor_filter);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = vendor_filter;
         Err(HidError::Unsupported)
@@ -93,6 +119,8 @@ pub struct HidDevice {
     inner: linux::Device,
     #[cfg(windows)]
     inner: windows::Device,
+    #[cfg(target_os = "macos")]
+    inner: macos::Device,
 }
 
 impl HidDevice {
@@ -106,7 +134,11 @@ impl HidDevice {
         return Ok(Self {
             inner: windows::Device::open(path)?,
         });
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "macos")]
+        return Ok(Self {
+            inner: macos::Device::open(path)?,
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = path;
             Err(HidError::Unsupported)
@@ -117,9 +149,9 @@ impl HidDevice {
     /// device numbers its reports); returns its length. [`HidError::Disconnected`] once the
     /// device is gone.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, HidError> {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         return self.inner.read(buf);
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = buf;
             Err(HidError::Unsupported)
@@ -129,7 +161,21 @@ impl HidDevice {
 
 #[cfg(test)]
 mod tests {
-    use super::utf16_in_words;
+    use super::{HidError, utf16_in_words};
+
+    /// The codes are an agent-visible contract (`book/agents/spacemouse.md`).
+    #[test]
+    fn every_error_has_its_code() {
+        for (err, code) in [
+            (HidError::PermissionDenied("x".into()), "hid_permission_denied"),
+            (HidError::Busy("x".into()), "hid_device_busy"),
+            (HidError::Disconnected, "hid_disconnected"),
+            (HidError::Unsupported, "hid_unsupported"),
+            (HidError::Io("x".into()), "hid_io_error"),
+        ] {
+            assert_eq!(err.code(), code);
+        }
+    }
 
     /// `text` as UTF-16 in `u32` words after `pad_bytes` bytes of 0xAA, then 0xBB fill.
     fn words_with(pad_bytes: usize, text: &str, nul: bool) -> Vec<u32> {

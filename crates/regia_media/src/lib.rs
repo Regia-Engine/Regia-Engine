@@ -79,6 +79,7 @@ pub mod reference;
 pub mod ring;
 pub mod session;
 pub mod source;
+pub mod take_record;
 pub mod validate;
 #[cfg(feature = "voice-opus")]
 #[allow(unsafe_code)] // FFI-shaped codec API (docs/04 § 5, ADR-1593, ADR-1911)
@@ -103,3 +104,9 @@ pub use present::{Fit, VideoFullscreen};
 pub use ring::{RingBudget, RingFeed, RingStats};
 pub use source::{VideoList, VideoSource};
 pub use validate::{ClipReport, validate};
+pub mod live_capture;
+pub use live_capture::{
+    DropCause, DropCounts, DropEvent, DropFailureReport, LiveCaptureCodec, LiveCaptureConfig,
+    LiveCaptureError, LiveCapturePacing, LiveCaptureProducer, LiveCaptureReport, LiveCaptureSession,
+    LiveCaptureSnapshot, PushVideoResult,
+};

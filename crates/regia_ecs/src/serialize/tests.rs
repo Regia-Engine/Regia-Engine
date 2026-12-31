@@ -1119,6 +1119,13 @@ fn postcard_decode_of_a_list_walks_its_type_once() -> Result<(), SerializeError>
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BOXED_DEFAULTS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -1193,6 +1200,13 @@ fn omitted_ron_field_builds_the_container_default_once() -> Result<(), Serialize
 struct ProbeKey(u32);
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PROBE_KEY_DEFAULTS: Cell<u32> = const { Cell::new(0) };
 }
 

@@ -48,12 +48,13 @@
 mod alloc;
 mod host_check;
 
-pub use alloc::{RelayAllocationView, RelayConfig, RelayReport, RelayStatus};
+pub use alloc::{RelayAllocationView, RelayConfig, RelayLimits, RelayReport, RelayStatus};
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use crate::addr_block::AddrBlock;
+use crate::fast_map::FastMap;
 use crate::handshake::{CookieMinter, decode_addr, encode_addr, fresh_secret};
 use crate::join_code::{mint_join_code, normalize_join_code};
 use crate::nat::{
@@ -74,6 +75,9 @@ pub const RELAY_TOKEN_MAX_BYTES: usize = 256;
 pub const RELAY_LISTING_MAX_BYTES: usize = 512;
 /// Listings the directory keeps.
 pub const RELAY_DIRECTORY_CAP: usize = 64;
+/// Listings one IP (or IPv6 /64) may have in the directory, so a few addresses cannot fill it for
+/// everybody else. A machine that runs several servers needs one each.
+pub const RELAY_MAX_LISTINGS_PER_IP: usize = 8;
 /// Largest directory page (one datagram).
 pub const RELAY_DIRECTORY_PAGE_BYTES: usize = 1200;
 /// Flows the relay forwards at most.
@@ -83,16 +87,24 @@ pub const RELAY_FLOW_IDLE_MS: u64 = 60_000;
 /// A flow idle this long may be replaced by another `Bind` for its host (a client that lost its
 /// port comes back); a flow in active use is never displaced.
 pub const RELAY_BIND_REPLACE_IDLE_MS: u64 = 5_000;
-/// Bytes one direction of a flow forwards per second (and its burst); the rest is dropped.
-pub const RELAY_FORWARD_BYTES_PER_SECOND: u64 = 4 * 1024 * 1024;
+/// Bytes one direction of a protocol 1 flow forwards per second (and its burst), by default
+/// ([`RelayLimits::flow_bytes_per_second`]); the rest is dropped. A flow carries one relayed client
+/// per host, so a session of several relayed clients uses allocations instead.
+pub const RELAY_FORWARD_BYTES_PER_SECOND: u64 = 16 * 1024 * 1024;
 /// Bytes of the key that authorizes a `Bind`, handed out by `Lookup`.
 pub const RELAY_BIND_KEY_BYTES: usize = 16;
 /// Lobbies the relay keeps.
 pub const RELAY_MAX_LOBBIES: usize = 4096;
-/// Lobbies one source IP (or IPv6 /64) may hold.
-pub const RELAY_MAX_LOBBIES_PER_IP: u32 = 8;
-/// Control requests one source IP may make per second (and its burst, twice this).
-pub const RELAY_SOURCE_REQUESTS_PER_SECOND: u32 = 32;
+/// Lobbies one source IP (or IPv6 /64) may hold, by default
+/// ([`RelayLimits::max_lobbies_per_ip`]). Hosts behind one carrier-grade NAT share an address.
+pub const RELAY_MAX_LOBBIES_PER_IP: u32 = 32;
+/// Control requests one source IP may make per second, by default
+/// ([`RelayLimits::source_requests_per_second`]).
+pub const RELAY_SOURCE_REQUESTS_PER_SECOND: u32 = 128;
+/// Control requests one source IP may make at once, by default
+/// ([`RelayLimits::source_request_burst`]). A relayed join is a lookup or an introduction, an
+/// `Allocate` and its cookie answer, so 64 clients that join together behind one address need 192.
+pub const RELAY_SOURCE_REQUEST_BURST: u32 = 256;
 /// Source IPs the rate limiter tracks; new sources are refused while it is full.
 pub const RELAY_MAX_TRACKED_SOURCES: usize = 65_536;
 /// Longest lobby lifetime, seconds. A host renews before it ends; renewing keeps the join code.
@@ -133,6 +145,8 @@ pub const RELAY_CANDIDATES_EXT: u8 = 0xCA;
 /// A relay that understands it answers `HostInfo`, `Allocated` and `ClientJoined` with an
 /// unspecified address. The UDP source is still the lobby's real endpoint, used only to forward.
 pub const RELAY_HIDE_ADDR_EXT: u8 = 0xA1;
+/// Bytes of a bind key that name the lobby; the rest names the address the key was given to.
+const RELAY_LOBBY_KEY_BYTES: usize = RELAY_BIND_KEY_BYTES / 2;
 /// Least protocol an allocation operation needs.
 pub const RELAY_ALLOCATION_MIN_VERSION: u8 = 2;
 /// Least protocol the host check (port-forward probe, uplink measurement) needs (spec 120 § 10.7).
@@ -162,11 +176,17 @@ pub const RELAY_ALLOCATE_REQUEST_BYTES: usize = 128;
 pub const RELAY_REFRESH_REQUEST_BYTES: usize = 64;
 /// Allocations the relay holds at most (its port pool), by default.
 pub const RELAY_MAX_ALLOCATIONS: usize = 4096;
-/// Relayed clients one host may have at once, by default (a partner game: 16 per player host, 32 and
-/// later 40 per community dedicated server).
-pub const RELAY_MAX_CLIENTS_PER_HOST: u32 = 40;
-/// Allocations one source IP (or IPv6 /64) may hold, by default.
-pub const RELAY_MAX_ALLOCATIONS_PER_IP: u32 = 8;
+/// Relayed clients one host may have at once, by default ([`RelayLimits::max_clients_per_host`]): a
+/// 40-player match with 16 spectators, and room for reconnects that arrive before the old
+/// allocation expired.
+pub const RELAY_MAX_CLIENTS_PER_HOST: u32 = 64;
+/// Allocations one source IP (or IPv6 /64) may hold, by default
+/// ([`RelayLimits::max_allocations_per_ip`]): one full host, so a match whose players share an
+/// address (a LAN party, a carrier-grade NAT) can be relayed.
+pub const RELAY_MAX_ALLOCATIONS_PER_IP: u32 = 64;
+/// Bytes per second one direction of one allocation forwards (and its burst), by default. An
+/// allocation carries one client.
+pub const RELAY_ALLOCATION_BYTES_PER_SECOND: u64 = 4 * 1024 * 1024;
 /// Bytes per second one host's allocations forward together (both directions), by default.
 pub const RELAY_HOST_BYTES_PER_SECOND: u64 = 64 * 1024 * 1024;
 
@@ -324,10 +344,63 @@ fn host_check_tag(tag: u8) -> bool {
     (RelayTag::ProbeRequest as u8..=RelayTag::MeasureAck as u8).contains(&tag)
 }
 
+/// Tags only the relay itself sends. A datagram that carries one and arrives from anyone else is
+/// forged: its receiver would read it as the relay's own word, because it comes from the relay's
+/// address.
+fn relay_only_tag(tag: u8) -> bool {
+    [
+        RelayTag::HostInfo,
+        RelayTag::PunchPeer,
+        RelayTag::JoinCode,
+        RelayTag::Directory,
+        RelayTag::RegisterChallenge,
+        RelayTag::Allocated,
+        RelayTag::ClientJoined,
+        RelayTag::Challenge,
+        RelayTag::AllocationFull,
+        RelayTag::VersionTooOld,
+        RelayTag::VersionTooNew,
+        RelayTag::ProbeSent,
+        RelayTag::ProbeHello,
+        RelayTag::MeasureAck,
+        RelayTag::Error,
+    ]
+    .iter()
+    .any(|t| *t as u8 == tag)
+}
+
 /// The protocol version of a relay control datagram (1 for the unversioned framing); `None`
 /// when it is not relay control traffic.
 pub fn relay_version(datagram: &[u8]) -> Option<u8> {
     frame(datagram).map(|f| f.version)
+}
+
+/// Whether `datagram` is a protocol 3+ port-forward probe (`RelayTag::ProbeHello`), which may
+/// arrive from a secondary relay IP (RFC 5780 § 4.4) distinct from the relay's control IP.
+pub fn is_probe_hello(datagram: &[u8]) -> bool {
+    datagram.len() == 7 + RELAY_PROBE_NONCE_BYTES
+        && datagram[..4] == RELAY_MAGIC
+        && datagram[4] == RELAY_VERSIONED
+        && datagram[5] >= RELAY_HOST_CHECK_MIN_VERSION
+        && datagram[6] == RelayTag::ProbeHello as u8
+}
+
+/// Filters a candidate list to valid direct candidates for a peer at `from`, deduplicated by
+/// address and capped at [`NAT_MAX_CANDIDATES`].
+fn filter_candidates(raw: Vec<Candidate>, from: SocketAddr) -> Vec<Candidate> {
+    let allow_loopback = from.ip().is_loopback();
+    let mut out = Vec::with_capacity(raw.len().min(NAT_MAX_CANDIDATES));
+    for c in raw {
+        if crate::nat::is_valid_candidate(&c, allow_loopback)
+            && !out.iter().any(|o: &Candidate| o.addr == c.addr)
+        {
+            out.push(c);
+            if out.len() >= NAT_MAX_CANDIDATES {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// A protocol 1 request in protocol 2 framing (the version byte added, the body and its padding
@@ -401,10 +474,8 @@ pub fn encode_register_with_candidates(
         }
         None => w.u8(0),
     }
-    if !candidates.is_empty() {
-        w.u8(RELAY_CANDIDATES_EXT);
-        encode_candidates(&mut w, candidates);
-    }
+    w.u8(RELAY_CANDIDATES_EXT);
+    encode_candidates(&mut w, candidates);
     Ok(padded(w, RELAY_REGISTER_REQUEST_BYTES))
 }
 
@@ -777,31 +848,32 @@ struct Flow {
     last_sent_ms: u64,
     /// This entry's sender is the host.
     host_side: bool,
-    /// Bytes this direction may still forward; refills at [`RELAY_FORWARD_BYTES_PER_SECOND`].
+    /// Bytes this direction may still forward; refills at [`RelayConfig::flow_bytes_per_second`].
     credit: u64,
     credit_ms: u64,
 }
 
 impl Flow {
-    fn new(dst: SocketAddr, now_ms: u64, host_side: bool) -> Self {
+    fn new(dst: SocketAddr, now_ms: u64, host_side: bool, rate: u64) -> Self {
         Self {
             dst,
             last_used_ms: now_ms,
             last_sent_ms: now_ms,
             host_side,
-            credit: RELAY_FORWARD_BYTES_PER_SECOND,
+            credit: rate,
             credit_ms: now_ms,
         }
     }
 
-    /// Spends `bytes` of credit; false when the flow is over its rate.
-    fn spend(&mut self, bytes: usize, now_ms: u64) -> bool {
+    /// Spends `bytes` of credit; false when the flow is over `rate` bytes per second (`0` is no
+    /// limit).
+    fn spend(&mut self, bytes: usize, now_ms: u64, rate: u64) -> bool {
+        if rate == 0 {
+            return true;
+        }
         let elapsed = now_ms.saturating_sub(self.credit_ms);
-        let gained = elapsed.saturating_mul(RELAY_FORWARD_BYTES_PER_SECOND) / 1000;
-        self.credit = self
-            .credit
-            .saturating_add(gained)
-            .min(RELAY_FORWARD_BYTES_PER_SECOND);
+        let gained = elapsed.saturating_mul(rate) / 1000;
+        self.credit = self.credit.saturating_add(gained).min(rate);
         self.credit_ms = now_ms;
         let bytes = bytes as u64;
         if self.credit < bytes {
@@ -809,6 +881,38 @@ impl Flow {
         }
         self.credit -= bytes;
         true
+    }
+}
+
+/// What the relay does with one datagram ([`RelayCore::route`],
+/// [`RelayCore::route_allocation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayRoute {
+    /// Forward the datagram unchanged to this address (from the socket it arrived on).
+    Forward(SocketAddr),
+    /// Send these answers (from the socket the datagram arrived on) instead.
+    Reply(Vec<(Vec<u8>, SocketAddr)>),
+    /// Send nothing.
+    Drop,
+}
+
+impl RelayRoute {
+    fn reply(out: Vec<(Vec<u8>, SocketAddr)>) -> Self {
+        if out.is_empty() {
+            Self::Drop
+        } else {
+            Self::Reply(out)
+        }
+    }
+
+    /// The datagrams to send, copying `datagram` for a forward: the form
+    /// [`RelayCore::handle`] returns.
+    pub fn into_datagrams(self, datagram: &[u8]) -> Vec<(Vec<u8>, SocketAddr)> {
+        match self {
+            Self::Forward(dst) => vec![(datagram.to_vec(), dst)],
+            Self::Reply(out) => out,
+            Self::Drop => Vec::new(),
+        }
     }
 }
 
@@ -837,7 +941,7 @@ pub struct RelayCore {
     /// Datagrams forwarded through flows and allocations.
     pub forwarded: u64,
     /// Datagrams a flow or an allocation dropped for going over its own rate
-    /// ([`RELAY_FORWARD_BYTES_PER_SECOND`] by default).
+    /// ([`RelayConfig::flow_bytes_per_second`], [`RelayConfig::allocation_bytes_per_second`]).
     pub forward_dropped: u64,
     /// Control requests dropped by the per-source limit (unanswered, a forged source must not
     /// get a reply).
@@ -904,10 +1008,11 @@ impl RelayCore {
             flows: HashMap::new(),
             directory: Vec::new(),
             sources: SourceLimiter::new(
-                RELAY_SOURCE_REQUESTS_PER_SECOND,
+                config.source_requests_per_second,
                 RELAY_MAX_TRACKED_SOURCES,
                 blake3::derive_key("regia_net relay limiter v1", &secret),
-            ),
+            )
+            .with_burst(config.source_request_burst),
             lookups: HashMap::new(),
             next_expire_ms: 0,
             next_seed: seed,
@@ -940,10 +1045,11 @@ impl RelayCore {
         self.alloc.stop_new();
     }
 
-    /// Replaces the per-source control limit. `0` admits every request. The hub's `hub.toml`
-    /// sets this from `relay.per_address_per_sec` (default 30). The relay's own default stays
-    /// [`RELAY_SOURCE_REQUESTS_PER_SECOND`].
+    /// Replaces the per-source control limit, with a burst of twice `per_sec`. `0` admits every
+    /// request. The hub's `hub.toml` sets this from `relay.per_address_per_sec`. A relay that never
+    /// gets this call keeps [`RelayConfig::source_requests_per_second`] and its burst.
     pub fn set_source_rate(&mut self, per_sec: u32) {
+        self.alloc.set_source_rate(per_sec);
         self.sources = SourceLimiter::new(
             per_sec,
             RELAY_MAX_TRACKED_SOURCES,
@@ -1067,10 +1173,34 @@ impl RelayCore {
         key
     }
 
+    /// The bind key a `Lookup` or an introduction hands to `client`, from the lobby's own key: the
+    /// lobby's half ([`RELAY_LOBBY_KEY_BYTES`]), then a half that only fits `client`'s address. A
+    /// `Bind` needs both, so a forged source cannot bind an address that never read the answer. An
+    /// `Allocate` proves its source with a cookie and needs the lobby's half only: a client whose
+    /// NAT moved it after the lookup is still let in.
+    fn client_bind_key(
+        &self,
+        lobby_key: &[u8; RELAY_BIND_KEY_BYTES],
+        client: SocketAddr,
+    ) -> [u8; RELAY_BIND_KEY_BYTES] {
+        let mut w = WireWriter::with_capacity(48);
+        w.raw(lobby_key);
+        encode_addr(&mut w, client);
+        let secret = blake3::derive_key("regia_net relay client bind key v1", &self.secret);
+        let hash = blake3::keyed_hash(&secret, w.as_slice());
+        let mut key = *lobby_key;
+        key[RELAY_LOBBY_KEY_BYTES..]
+            .copy_from_slice(&hash.as_bytes()[..RELAY_BIND_KEY_BYTES - RELAY_LOBBY_KEY_BYTES]);
+        key
+    }
+
     /// Handles one datagram from `from`; returns what to send. Bound flows forward first, without
-    /// parsing, so game bytes that happen to look like a control message are never misread. The
-    /// one exception is a host's own `Register` and `Publish`, on the host side of a flow or with a
-    /// live lobby: a client that binds must not be able to swallow its host's renewals.
+    /// reading the body, so game bytes that happen to look like a request are never misread. There
+    /// are two exceptions. A host's own `Register` and `Publish`, on the host side of a flow or with
+    /// a live lobby, are handled here: a client that binds must not be able to swallow its host's
+    /// renewals. A datagram with a tag only the relay sends (`JoinCode`, `Error`, ...) is dropped
+    /// and counted in [`RelayStatus::permission_dropped`]: a flow leaves from the relay's own
+    /// address, so its receiver could not tell it from the relay's answer.
     ///
     /// Requests come in either framing; each answer uses the framing of its request. A protocol 1
     /// request for an allocation operation is answered [`RelayReply::VersionTooOld`], a request
@@ -1078,25 +1208,48 @@ impl RelayCore {
     /// silence. Allocation traffic arrives on the allocation ports instead
     /// ([`RelayCore::handle_allocation`]).
     pub fn handle(&mut self, from: SocketAddr, datagram: &[u8], now_ms: u64) -> Vec<(Vec<u8>, SocketAddr)> {
+        self.route(from, datagram, now_ms).into_datagrams(datagram)
+    }
+
+    /// [`RelayCore::handle`] without copying a forwarded datagram: a bound flow's datagram comes
+    /// back as [`RelayRoute::Forward`] with its destination, and the caller sends the bytes it
+    /// already holds. The forward path allocates nothing (spec 120 § 10.6, ADR-16175).
+    pub fn route(&mut self, from: SocketAddr, datagram: &[u8], now_ms: u64) -> RelayRoute {
         let head = frame(datagram);
+        let flow_rate = self.alloc.config().flow_bytes_per_second;
         let host_control = head
             .is_some_and(|h| h.tag == RelayTag::Register as u8 || h.tag == RelayTag::Publish as u8)
             && (self.lobby_of(from, now_ms).is_some() || self.flows.get(&from).is_some_and(|f| f.host_side));
         if !host_control && let Some(flow) = self.flows.get_mut(&from) {
+            if head.is_some_and(|h| relay_only_tag(h.tag)) {
+                self.alloc.status.permission_dropped += 1;
+                return RelayRoute::Drop;
+            }
             flow.last_used_ms = now_ms;
             flow.last_sent_ms = now_ms;
             let dst = flow.dst;
-            let allowed = flow.spend(datagram.len(), now_ms);
+            let allowed = flow.spend(datagram.len(), now_ms, flow_rate);
             if let Some(back) = self.flows.get_mut(&dst) {
                 back.last_used_ms = now_ms;
             }
             if !allowed {
                 self.forward_dropped += 1;
-                return Vec::new();
+                return RelayRoute::Drop;
             }
             self.forwarded += 1;
-            return vec![(datagram.to_vec(), dst)];
+            return RelayRoute::Forward(dst);
         }
+        RelayRoute::reply(self.handle_control(from, datagram, head, now_ms))
+    }
+
+    /// A datagram that is not a bound flow's: a probe, a control request, or nothing.
+    fn handle_control(
+        &mut self,
+        from: SocketAddr,
+        datagram: &[u8],
+        head: Option<Frame>,
+        now_ms: u64,
+    ) -> Vec<(Vec<u8>, SocketAddr)> {
         if is_probe_request(datagram) {
             return self
                 .probe
@@ -1191,7 +1344,9 @@ impl RelayCore {
                     match r.u8() {
                         Ok(RELAY_HIDE_ADDR_EXT) => hide_addr = true,
                         Ok(RELAY_CANDIDATES_EXT) => {
-                            candidates = decode_candidates(&mut r).ok();
+                            candidates = decode_candidates(&mut r)
+                                .ok()
+                                .map(|raw| filter_candidates(raw, from));
                             break;
                         }
                         _ => break,
@@ -1240,7 +1395,8 @@ impl RelayCore {
                     return vec![(w.finish(), from)];
                 }
                 let held = self.per_ip.get(&AddrBlock::of(from.ip())).copied().unwrap_or(0);
-                if self.lobbies.len() >= RELAY_MAX_LOBBIES || held >= RELAY_MAX_LOBBIES_PER_IP {
+                let per_ip = self.alloc.config().max_lobbies_per_ip;
+                if self.lobbies.len() >= RELAY_MAX_LOBBIES || held >= per_ip {
                     return error(RelayError::Full);
                 }
                 let code = loop {
@@ -1288,7 +1444,12 @@ impl RelayCore {
                         encode_addr(&mut w, published);
                         // The token was size-checked on registration.
                         let _ = w.bytes_u16(&lobby.token, RELAY_TOKEN_MAX_BYTES);
-                        w.raw(&lobby.bind_key);
+                        // A hidden lobby is found by its own key, and a `Bind` cannot name it.
+                        w.raw(&if lobby.hide_addr {
+                            lobby.bind_key
+                        } else {
+                            self.client_bind_key(&lobby.bind_key, from)
+                        });
                         let reply = vec![(w.finish(), from)];
                         if self.lookups.len() < RELAY_MAX_RECENT_LOOKUPS || self.lookups.contains_key(&from) {
                             self.lookups
@@ -1346,7 +1507,7 @@ impl RelayCore {
                 let Some(lobby) = self.lobby_of(host, now_ms).filter(|_| host != from) else {
                     return error(RelayError::NotAHost);
                 };
-                if !constant_time_eq(&lobby.bind_key, &key) {
+                if !constant_time_eq(&self.client_bind_key(&lobby.bind_key, from), &key) {
                     return error(RelayError::BadKey);
                 }
                 // A host has one relayed client at a time on this simple relay. A later bind
@@ -1366,8 +1527,9 @@ impl RelayCore {
                     self.flows.remove(&host);
                     self.flows.remove(&old.dst);
                 }
-                self.flows.insert(from, Flow::new(host, now_ms, false));
-                self.flows.insert(host, Flow::new(from, now_ms, true));
+                let rate = self.alloc.config().flow_bytes_per_second;
+                self.flows.insert(from, Flow::new(host, now_ms, false, rate));
+                self.flows.insert(host, Flow::new(from, now_ms, true, rate));
                 Vec::new()
             }
             t if t == RelayTag::Publish as u8 => {
@@ -1385,7 +1547,14 @@ impl RelayCore {
                 }
                 if let Some(row) = self.directory.iter_mut().find(|(h, _)| *h == from) {
                     row.1 = listing.to_vec();
-                } else if self.directory.len() >= RELAY_DIRECTORY_CAP {
+                } else if self.directory.len() >= RELAY_DIRECTORY_CAP
+                    || self
+                        .directory
+                        .iter()
+                        .filter(|(h, _)| AddrBlock::of(h.ip()) == AddrBlock::of(from.ip()))
+                        .count()
+                        >= RELAY_MAX_LISTINGS_PER_IP
+                {
                     return error(RelayError::Full);
                 } else {
                     self.directory.push((from, listing.to_vec()));
@@ -1424,10 +1593,10 @@ impl RelayCore {
             .ok()
             .and_then(|b| std::str::from_utf8(b).ok())
             .and_then(normalize_join_code);
-        let Ok(mut client_candidates) = decode_candidates(r) else {
+        let Ok(client_candidates) = decode_candidates(r) else {
             return Vec::new();
         };
-        client_candidates.truncate(NAT_MAX_CANDIDATES);
+        let client_candidates = filter_candidates(client_candidates, from);
         let Some(lobby) = code
             .and_then(|c| self.lobbies.get(&c))
             .filter(|l| l.expires_ms > now_ms)
@@ -1449,7 +1618,7 @@ impl RelayCore {
         let to_client = Introduction {
             peer: lobby.host,
             token: lobby.token.clone(),
-            bind_key: lobby.bind_key,
+            bind_key: self.client_bind_key(&lobby.bind_key, from),
             session,
             observed: from,
             candidates: lobby.candidates.clone(),
@@ -1544,16 +1713,144 @@ fn encode_page(page: u8, pages: u8, listings: &[&[u8]], version: u8) -> Vec<u8> 
 #[derive(Debug)]
 pub struct RelayServer<S: DatagramSocket> {
     socket: S,
-    ports: HashMap<u16, S>,
+    ports: FastMap<u16, S>,
+    /// The pool's ports in order, and the next one to empty while it has no allocation.
+    pool_order: Vec<u16>,
+    drain_next: usize,
     core: RelayCore,
     /// Where port-forward probes leave from (protocol 3): a port no host sends to.
     probe: Option<S>,
+    io: RelayIo,
+    /// Readiness of the allocation sockets, when the platform has it (`epoll`).
+    ready: Option<ReadyPorts>,
 }
 
 /// Datagrams one socket is read for in one [`RelayServer::update`].
 const RELAY_READS_PER_UPDATE: usize = 4096;
 /// Datagrams one allocation socket is read for in one [`RelayServer::update`].
 const RELAY_ALLOCATION_READS_PER_UPDATE: usize = 256;
+/// Pool ports without an allocation emptied in one [`RelayServer::update`], in turn.
+const RELAY_IDLE_PORTS_DRAINED_PER_UPDATE: usize = 8;
+/// Datagrams one receive call asks for, and the most one send call carries.
+const RELAY_BATCH: usize = 64;
+/// The readiness token of the control socket; allocation sockets use their port.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RELAY_CONTROL_TOKEN: u64 = 1 << 16;
+
+/// The receive and send storage of a [`RelayServer`], kept between updates so the forward path
+/// allocates nothing: a batch of datagram slots, their lengths and sources, and the port list.
+struct RelayIo {
+    buf: Box<[u8]>,
+    got: [(usize, SocketAddr); RELAY_BATCH],
+    ports: Vec<u16>,
+    tokens: Vec<u64>,
+    /// Forwards and answers the socket did not take (a full send buffer or a send error).
+    send_dropped: u64,
+}
+
+impl RelayIo {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; RELAY_BATCH * MAX_DATAGRAM_BYTES].into_boxed_slice(),
+            got: [(0, NO_ADDR); RELAY_BATCH],
+            ports: Vec::new(),
+            tokens: Vec::new(),
+            send_dropped: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for RelayIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayIo")
+            .field("buf", &self.buf.len())
+            .field("ports", &self.ports.len())
+            .finish()
+    }
+}
+
+/// A placeholder address for empty slots.
+const NO_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type ReadyPorts = crate::socket::ReadySet;
+
+/// No readiness API on this platform: every live allocation port is read each update.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[derive(Debug)]
+enum ReadyPorts {}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl ReadyPorts {
+    fn wait(&mut self, _timeout_ms: i32, _out: &mut Vec<u64>) -> std::io::Result<()> {
+        match *self {}
+    }
+}
+
+/// Reads up to `max` datagrams from `socket` in batches and routes each: forwards leave in one
+/// [`DatagramSocket::send_batch`] per batch, without copying, and an answer first sends the
+/// forwards before it, so datagrams leave in the order they arrived. Forwards and answers the
+/// socket does not take are added to `dropped`. Returns how many were read.
+fn pump<S: DatagramSocket>(
+    socket: &mut S,
+    buf: &mut [u8],
+    got: &mut [(usize, SocketAddr); RELAY_BATCH],
+    dropped: &mut u64,
+    max: usize,
+    mut route: impl FnMut(SocketAddr, &[u8]) -> RelayRoute,
+) -> usize {
+    let mut read = 0;
+    while read < max {
+        let want = RELAY_BATCH.min(max - read);
+        let n = match socket.recv_batch(buf, MAX_DATAGRAM_BYTES, &mut got[..want]) {
+            Ok(n) => n.min(want),
+            Err(e) => {
+                tracing::debug!(error = %e, "relay receive error");
+                break;
+            }
+        };
+        let mut out: [(&[u8], SocketAddr); RELAY_BATCH] = [(&[], NO_ADDR); RELAY_BATCH];
+        let mut pending = 0;
+        for (&(len, from), slot) in got[..n].iter().zip(buf.chunks(MAX_DATAGRAM_BYTES)) {
+            let bytes = &slot[..len.min(slot.len())];
+            match route(from, bytes) {
+                RelayRoute::Forward(dest) => {
+                    out[pending] = (bytes, dest);
+                    pending += 1;
+                }
+                RelayRoute::Reply(answers) => {
+                    *dropped += send_all(socket, &out[..pending]);
+                    pending = 0;
+                    for (bytes, dest) in answers {
+                        if let Err(e) = socket.send_to(&bytes, dest) {
+                            *dropped += 1;
+                            tracing::debug!(error = %e, %dest, "relay send error");
+                        }
+                    }
+                }
+                RelayRoute::Drop => {}
+            }
+        }
+        *dropped += send_all(socket, &out[..pending]);
+        read += n;
+        if n < want {
+            break;
+        }
+    }
+    read
+}
+
+/// Sends `datagrams` in one batch; returns how many the socket did not take.
+fn send_all<S: DatagramSocket>(socket: &mut S, datagrams: &[(&[u8], SocketAddr)]) -> u64 {
+    if datagrams.is_empty() {
+        return 0;
+    }
+    let sent = socket.send_batch(datagrams).min(datagrams.len());
+    if sent < datagrams.len() {
+        tracing::debug!(sent, batch = datagrams.len(), "relay forwards did not all leave");
+    }
+    (datagrams.len() - sent) as u64
+}
 
 impl<S: DatagramSocket> RelayServer<S> {
     /// A relay on `socket` with no allocation ports (protocol 1 flows only; an `Allocate` is
@@ -1561,9 +1858,13 @@ impl<S: DatagramSocket> RelayServer<S> {
     pub fn new(socket: S, seed: u64) -> Self {
         Self {
             socket,
-            ports: HashMap::new(),
+            ports: FastMap::default(),
+            pool_order: Vec::new(),
+            drain_next: 0,
             core: RelayCore::new(seed),
             probe: None,
+            io: RelayIo::new(),
+            ready: None,
         }
     }
 
@@ -1581,26 +1882,38 @@ impl<S: DatagramSocket> RelayServer<S> {
     /// A relay over a prepared core (a fixed secret for tests); the sockets as
     /// [`RelayServer::with_allocation_sockets`].
     pub fn from_core(socket: S, ports: Vec<S>, mut core: RelayCore) -> Self {
-        let ports: HashMap<u16, S> = ports
+        let ports: FastMap<u16, S> = ports
             .into_iter()
             .filter_map(|s| s.local_addr().ok().map(|a| (a.port(), s)))
             .collect();
         core.add_allocation_ports(ports.keys().copied());
+        let mut pool_order: Vec<u16> = ports.keys().copied().collect();
+        pool_order.sort_unstable();
         Self {
             socket,
             ports,
+            pool_order,
+            drain_next: 0,
             core,
             probe: None,
+            io: RelayIo::new(),
+            ready: None,
         }
     }
 
     /// Gives the relay a probe port (relay protocol 3, spec 120 § 10.7): port-forward probes leave
     /// from `socket`, which must be a port no host sends to (not the control port, not an
-    /// allocation port). Anything that arrives on it is read and dropped.
+    /// allocation port), and may be bound on a secondary IP (RFC 5780 § 4.4) to distinguish a port
+    /// forward from address-only filtering. Anything that arrives on it is read and dropped.
     pub fn with_probe_socket(mut self, socket: S) -> Self {
         self.core.set_probe_capable(true);
         self.probe = Some(socket);
         self
+    }
+
+    /// The probe socket's bound address, if this relay has one.
+    pub fn probe_addr(&self) -> Option<SocketAddr> {
+        self.probe.as_ref().and_then(|s| s.local_addr().ok())
     }
 
     /// The relay state.
@@ -1625,7 +1938,10 @@ impl<S: DatagramSocket> RelayServer<S> {
 
     /// What the relay holds and what it refused.
     pub fn status(&self) -> RelayStatus {
-        self.core.status()
+        RelayStatus {
+            send_dropped: self.io.send_dropped,
+            ..self.core.status()
+        }
     }
 
     /// The relay as `net.relay_status` reports it: counters, caps and every allocation.
@@ -1633,7 +1949,7 @@ impl<S: DatagramSocket> RelayServer<S> {
         RelayReport {
             role: "relay".to_owned(),
             relay: self.local_addr().map(|a| a.to_string()).unwrap_or_default(),
-            status: Some(self.core.status()),
+            status: Some(self.status()),
             config: Some(self.core.relay_config().clone()),
             allocations: self.core.allocations(),
             ..RelayReport::default()
@@ -1650,65 +1966,133 @@ impl<S: DatagramSocket> RelayServer<S> {
     }
 
     /// Handles every waiting datagram: at most 4096 on the control socket and 256 on each
-    /// allocation port in use per call. Ports with no allocation are not read (nothing sent to
-    /// them is forwarded anyway).
+    /// allocation port in use per call. Ports with no allocation are not routed (nothing sent to
+    /// them is forwarded anyway), except to empty a few of them in turn. Allocation ports are read
+    /// before the control socket. Datagrams are read and forwarded in batches from storage the
+    /// server keeps, so a steady stream of forwards allocates nothing; on Linux and Android a
+    /// relay from [`RelayServer::bind`] reads only the ports `epoll` reports readable (spec 120
+    /// § 10.6, ADR-16175).
     pub fn update(&mut self, now_ms: u64) {
         let _span = tracing::trace_span!("relay_update").entered();
-        let mut buf = [0u8; MAX_DATAGRAM_BYTES];
-        for _ in 0..RELAY_READS_PER_UPDATE {
-            match self.socket.recv_from(&mut buf) {
-                Ok(Some((n, from))) => {
-                    for (bytes, dest) in self.core.handle(from, &buf[..n], now_ms) {
-                        if let Err(e) = self.socket.send_to(&bytes, dest) {
-                            tracing::debug!(error = %e, %dest, "relay send error");
-                        }
+        let RelayIo {
+            buf,
+            got,
+            ports,
+            tokens,
+            send_dropped,
+        } = &mut self.io;
+        let core = &mut self.core;
+        // Allocations first: after this process stalls, the datagrams that show a client is live
+        // wait on its port, and an `Allocate` at a cap must not see that client as quiet.
+        if !self.ports.is_empty() {
+            let waited = match &mut self.ready {
+                Some(ready) => match ready.wait(0, tokens) {
+                    Ok(()) => {
+                        ports.clear();
+                        ports.extend(tokens.iter().filter_map(|t| u16::try_from(*t).ok()));
+                        true
                     }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "relay readiness wait failed");
+                        false
+                    }
+                },
+                None => false,
+            };
+            if !waited {
+                core.fill_live_allocation_ports(ports);
+            }
+            for &port in ports.iter() {
+                let Some(socket) = self.ports.get_mut(&port) else {
+                    continue;
+                };
+                if !core.has_allocation(port) {
+                    // A readable port with no allocation: read it so it does not stay readable, and
+                    // drop what came.
+                    pump(
+                        socket,
+                        buf,
+                        got,
+                        send_dropped,
+                        RELAY_ALLOCATION_READS_PER_UPDATE,
+                        |_, _| RelayRoute::Drop,
+                    );
+                    continue;
                 }
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::debug!(error = %e, "relay receive error");
-                    break;
-                }
+                pump(
+                    socket,
+                    buf,
+                    got,
+                    send_dropped,
+                    RELAY_ALLOCATION_READS_PER_UPDATE,
+                    |from, bytes| core.route_allocation(port, from, bytes, now_ms),
+                );
             }
         }
+        pump(
+            &mut self.socket,
+            buf,
+            got,
+            send_dropped,
+            RELAY_READS_PER_UPDATE,
+            |from, bytes| core.route(from, bytes, now_ms),
+        );
         if let Some(probe) = &mut self.probe {
-            for (bytes, dest) in self.core.take_probes() {
+            for (bytes, dest) in core.take_probes() {
                 if let Err(e) = probe.send_to(&bytes, dest) {
                     tracing::debug!(error = %e, %dest, "relay probe send error");
                 }
             }
             // Nothing is expected here; read it so it does not queue.
-            for _ in 0..RELAY_ALLOCATION_READS_PER_UPDATE {
-                if !matches!(probe.recv_from(&mut buf), Ok(Some(_))) {
-                    break;
-                }
-            }
+            pump(
+                probe,
+                buf,
+                got,
+                send_dropped,
+                RELAY_ALLOCATION_READS_PER_UPDATE,
+                |_, _| RelayRoute::Drop,
+            );
         }
         if self.ports.is_empty() {
             return;
         }
-        let live = self.core.live_allocation_ports();
-        for port in live {
+        // A released port still receives what its last host sends until that host times the
+        // departed client out. Unread, those datagrams would queue on the socket, and the port's
+        // next client would be sent them, so a few ports without an allocation are emptied each
+        // update. A port allocated above keeps its datagrams: they may be its new client's.
+        let pool = self.pool_order.len();
+        for _ in 0..RELAY_IDLE_PORTS_DRAINED_PER_UPDATE.min(pool) {
+            let port = self.pool_order[self.drain_next % pool];
+            self.drain_next = (self.drain_next + 1) % pool;
+            if core.has_allocation(port) {
+                continue;
+            }
             let Some(socket) = self.ports.get_mut(&port) else {
                 continue;
             };
-            for _ in 0..RELAY_ALLOCATION_READS_PER_UPDATE {
-                match socket.recv_from(&mut buf) {
-                    Ok(Some((n, from))) => {
-                        for (bytes, dest) in self.core.handle_allocation(port, from, &buf[..n], now_ms) {
-                            if let Err(e) = socket.send_to(&bytes, dest) {
-                                tracing::debug!(error = %e, %dest, port, "relay allocation send error");
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::debug!(error = %e, port, "relay allocation receive error");
-                        break;
-                    }
-                }
-            }
+            pump(
+                socket,
+                buf,
+                got,
+                send_dropped,
+                RELAY_ALLOCATION_READS_PER_UPDATE,
+                |_, _| RelayRoute::Drop,
+            );
         }
+    }
+
+    /// Waits up to `timeout_ms` for a datagram on the control socket or an allocation port, then
+    /// returns; a loop of `wait` and [`RelayServer::update`] forwards each datagram as it arrives
+    /// instead of on the next tick. Without a readiness API (or for a relay not made by
+    /// [`RelayServer::bind`]) it sleeps for `timeout_ms`.
+    pub fn wait(&mut self, timeout_ms: u32) {
+        let timeout = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
+        if let Some(ready) = &mut self.ready
+            && ready.wait(timeout, &mut self.io.tokens).is_ok()
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
     }
 }
 
@@ -1722,6 +2106,22 @@ impl RelayServer<crate::socket::UdpTransport> {
     ///
     /// The control socket cannot be bound.
     pub fn bind(addr: SocketAddr, config: RelayConfig, seed: u64) -> std::io::Result<Self> {
+        Self::bind_with_probe_ip(addr, None, config, seed)
+    }
+
+    /// Like [`Self::bind`], binding the port-forward probe socket on `probe_ip` when supplied
+    /// (RFC 5780 § 4.4 secondary IP so port-forward self-checks distinguish a real forward from
+    /// address-only filtering) or on `addr.ip()` when `None`.
+    ///
+    /// # Errors
+    ///
+    /// The control socket cannot be bound.
+    pub fn bind_with_probe_ip(
+        addr: SocketAddr,
+        probe_ip: Option<IpAddr>,
+        config: RelayConfig,
+        seed: u64,
+    ) -> std::io::Result<Self> {
         use crate::socket::UdpTransport;
         let socket = UdpTransport::bind(addr)?;
         let mut ports = Vec::with_capacity(usize::from(config.allocation_ports));
@@ -1755,15 +2155,43 @@ impl RelayServer<crate::socket::UdpTransport> {
                 "relay allocation pool is smaller than configured"
             );
         }
-        let relay = Self::with_allocation_sockets(socket, ports, seed, config);
-        // The probe port (protocol 3): a system-chosen port on the same IP.
-        Ok(match UdpTransport::bind(SocketAddr::new(addr.ip(), 0)) {
+        let mut relay = Self::with_allocation_sockets(socket, ports, seed, config);
+        relay.watch_sockets();
+        // The probe port (protocol 3): a system-chosen port on `probe_ip` (or `addr.ip()`).
+        let bind_probe_ip = probe_ip.unwrap_or_else(|| addr.ip());
+        Ok(match UdpTransport::bind(SocketAddr::new(bind_probe_ip, 0)) {
             Ok(probe) => relay.with_probe_socket(probe),
             Err(e) => {
                 tracing::warn!(error = %e, "relay probe port not bound: hosts' port-forward checks report relay_cannot_probe");
                 relay
             }
         })
+    }
+
+    /// Registers the control socket and every allocation socket for readiness (`epoll` on Linux
+    /// and Android). Without it, or when registration fails, every live port is read each update.
+    fn watch_sockets(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let set = match crate::socket::ReadySet::new() {
+                Ok(set) => set,
+                Err(e) => {
+                    tracing::warn!(error = %e, "relay readiness unavailable: every live port is read each update");
+                    return;
+                }
+            };
+            let watched = self.socket.watch(&set, RELAY_CONTROL_TOKEN).and_then(|()| {
+                self.ports
+                    .iter()
+                    .try_for_each(|(port, socket)| socket.watch(&set, u64::from(*port)))
+            });
+            match watched {
+                Ok(()) => self.ready = Some(set),
+                Err(e) => {
+                    tracing::warn!(error = %e, "relay readiness unavailable: every live port is read each update")
+                }
+            }
+        }
     }
 }
 
@@ -1918,6 +2346,7 @@ pub fn simulate_hole_punch(a: &mut SimNat, b: &mut SimNat, relay: SocketAddr) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::socket::LoopbackNet;
 
     fn addr(last: u8, port: u16) -> SocketAddr {
         SocketAddr::from(([203, 0, 113, last], port))
@@ -1927,6 +2356,27 @@ mod tests {
     fn key_of(relay: &mut RelayCore, host: SocketAddr) -> [u8; RELAY_BIND_KEY_BYTES] {
         let code = relay.hosts.get(&host).expect("registered").clone();
         relay.bind_key(&code, host)
+    }
+
+    /// The bind key a `Lookup` from `client` hands out.
+    fn client_key_of(
+        relay: &mut RelayCore,
+        host: SocketAddr,
+        client: SocketAddr,
+    ) -> [u8; RELAY_BIND_KEY_BYTES] {
+        let lobby_key = key_of(relay, host);
+        relay.client_bind_key(&lobby_key, client)
+    }
+
+    /// A `Bind` from `client` with the key a lookup gave it.
+    fn bind(
+        relay: &mut RelayCore,
+        client: SocketAddr,
+        host: SocketAddr,
+        now: u64,
+    ) -> Vec<(Vec<u8>, SocketAddr)> {
+        let key = client_key_of(relay, host, client);
+        relay.handle(client, &encode_bind(host, &key), now)
     }
 
     /// The two steps of a `Register`: the challenge, then the request with its cookie.
@@ -1957,6 +2407,72 @@ mod tests {
         RelayReply::decode(&out[0].0)
             .expect("valid")
             .expect("relay traffic")
+    }
+
+    /// After the relay process stalls, the first update finds both a waiting `Allocate` at the
+    /// host's cap and the waiting datagrams of the client that holds the place. The client sent all
+    /// along, so it keeps its port and the newcomer gets `Full`.
+    #[test]
+    fn a_relay_stall_does_not_give_a_live_clients_port_away() {
+        let net = LoopbackNet::new();
+        let control = addr(250, 3478);
+        let config = RelayConfig {
+            max_clients_per_host: 1,
+            ..RelayConfig::default()
+        };
+        let pool = (0..4u16)
+            .map(|i| net.bind(addr(250, 50_000 + i)).expect("bind"))
+            .collect();
+        let mut core = RelayCore::with_config(1, [7; 32], config);
+        let host = addr(1, 7777);
+        register(&mut core, host, 0);
+        let key = key_of(&mut core, host);
+        let mut relay = RelayServer::from_core(net.bind(control).expect("bind"), pool, core);
+        let mut host_socket = net.bind(host).expect("bind");
+        let mut live = net.bind(addr(2, 5000)).expect("bind");
+        let mut late = net.bind(addr(3, 5000)).expect("bind");
+        fn last(socket: &mut crate::socket::LoopbackSocket) -> RelayReply {
+            let mut buf = [0u8; 2048];
+            let (n, _) = socket.recv_from(&mut buf).expect("io").expect("an answer");
+            RelayReply::decode(&buf[..n])
+                .expect("valid")
+                .expect("relay traffic")
+        }
+
+        live.send_to(&encode_allocate(host, &key, &[1; 16], None), control)
+            .expect("send");
+        relay.update(0);
+        let RelayReply::Challenge(cookie) = last(&mut live) else {
+            panic!("expected a challenge");
+        };
+        live.send_to(&encode_allocate(host, &key, &[1; 16], Some(&cookie)), control)
+            .expect("send");
+        relay.update(10);
+        let RelayReply::Allocated { port, .. } = last(&mut live) else {
+            panic!("expected an allocation");
+        };
+        let port = addr(250, port);
+
+        // No update runs for longer than the client-only threshold. The newcomer's request is
+        // proved, so only the holder's liveness decides it.
+        let resumed = 10 + 2 * RELAY_BIND_REPLACE_IDLE_MS;
+        let cookie = relay
+            .core
+            .cookies
+            .cookie(addr(3, 5000), alloc::COOKIE_ALLOCATE, resumed);
+        live.send_to(&[9], port).expect("send");
+        late.send_to(&encode_allocate(host, &key, &[2; 16], Some(&cookie)), control)
+            .expect("send");
+        relay.update(resumed);
+        assert_eq!(last(&mut late), RelayReply::Full { cap: 1 });
+        assert_eq!(relay.status().reclaimed, 0);
+
+        let mut forwarded = Vec::new();
+        let mut buf = [0u8; 2048];
+        while let Some((n, from)) = host_socket.recv_from(&mut buf).expect("io") {
+            forwarded.push((buf[..n].to_vec(), from));
+        }
+        assert_eq!(forwarded.last(), Some(&(vec![9], port)));
     }
 
     /// A join code hands out the host's address and bind key, so nobody who
@@ -2039,7 +2555,7 @@ mod tests {
             RelayReply::HostInfo {
                 addr: host,
                 token: b"tok".to_vec(),
-                bind_key: key_of(&mut relay, host),
+                bind_key: client_key_of(&mut relay, host, client),
             }
         );
         assert_eq!(
@@ -2055,8 +2571,7 @@ mod tests {
         let host = addr(1, 7777);
         let client = addr(2, 5000);
         registered(&mut relay, host, 60, b"", 0);
-        let key = key_of(&mut relay, host);
-        assert!(relay.handle(client, &encode_bind(host, &key), 0).is_empty());
+        assert!(bind(&mut relay, client, host, 0).is_empty());
         assert_eq!(relay.flow_count(), 1);
         // A game datagram that starts with the relay magic is still forwarded, not parsed.
         let tricky = encode_register(60, b"x").expect("fits");
@@ -2065,6 +2580,103 @@ mod tests {
         assert_eq!(relay.lobby_count(), 1, "the forwarded bytes registered nothing");
         relay.expire(2 + RELAY_FLOW_IDLE_MS);
         assert_eq!(relay.flow_count(), 0, "idle flows expire");
+    }
+
+    /// One address block holds only its share of the directory, however many lobbies it has.
+    #[test]
+    fn one_address_cannot_fill_the_directory() {
+        let mut relay = RelayCore::with_secret(1, [7; 32]);
+        relay.set_source_rate(0);
+        let publish = |relay: &mut RelayCore, host: SocketAddr| {
+            relay.handle(host, &encode_publish(b"card").expect("fits"), 0)
+        };
+        for ip in [1u8, 2] {
+            for port in 1..=RELAY_MAX_LOBBIES_PER_IP as u16 {
+                register(&mut relay, addr(ip, port), 0);
+                publish(&mut relay, addr(ip, port));
+            }
+        }
+        assert_eq!(relay.listing_count(), 2 * RELAY_MAX_LISTINGS_PER_IP);
+        assert_eq!(
+            reply(&publish(&mut relay, addr(1, RELAY_MAX_LOBBIES_PER_IP as u16))),
+            RelayReply::Error(RelayError::Full)
+        );
+        // A listing it has can still change, and another address still gets in.
+        assert!(publish(&mut relay, addr(1, 1)).is_empty());
+        register(&mut relay, addr(3, 1), 0);
+        assert!(publish(&mut relay, addr(3, 1)).is_empty());
+        assert_eq!(relay.listing_count(), 2 * RELAY_MAX_LISTINGS_PER_IP + 1);
+    }
+
+    /// A `Bind` works only from the address its key was given to: a forged source must not pull
+    /// another address's relay traffic into a flow it never asked for.
+    #[test]
+    fn a_bind_needs_the_key_its_own_address_was_given() {
+        let mut relay = RelayCore::with_secret(1, [7; 32]);
+        relay.add_allocation_ports(50_000..50_002);
+        let host = addr(1, 7777);
+        let code = register(&mut relay, host, 0);
+        let lookup = encode_lookup(&code).expect("code");
+        let (asker, other) = (addr(2, 5000), addr(3, 6000));
+        let RelayReply::HostInfo { bind_key, .. } = reply(&relay.handle(asker, &lookup, 1)) else {
+            panic!("expected host info")
+        };
+        assert_eq!(
+            reply(&relay.handle(other, &encode_bind(host, &bind_key), 2)),
+            RelayReply::Error(RelayError::BadKey)
+        );
+        assert_eq!(relay.flow_count(), 0);
+        // `other` is still served by the relay itself.
+        assert!(matches!(
+            reply(&relay.handle(other, &lookup, 3)),
+            RelayReply::HostInfo { .. }
+        ));
+        // An allocation proves its address with a cookie, so a client that moved after its
+        // lookup is let in with the key it has.
+        assert!(matches!(
+            reply(&relay.handle(other, &encode_allocate(host, &bind_key, &[1; 16], None), 4)),
+            RelayReply::Challenge(_)
+        ));
+        assert!(relay.handle(asker, &encode_bind(host, &bind_key), 5).is_empty());
+        assert_eq!(relay.flow_count(), 1);
+    }
+
+    /// A flow never carries a message only the relay sends, in either framing and direction; every
+    /// request tag and everything that is no relay frame still passes.
+    #[test]
+    fn a_flow_drops_every_relay_only_message() {
+        let mut relay = RelayCore::with_secret(1, [7; 32]);
+        let host = addr(1, 7777);
+        let client = addr(2, 5000);
+        registered(&mut relay, host, 60, b"", 0);
+        assert!(bind(&mut relay, client, host, 0).is_empty());
+        let requests = [1u8, 2, 4, 6, 8, 9, 12, 15, 20, 23];
+        let mut dropped = 0;
+        for (from, to) in [(client, host), (host, client)] {
+            for tag in 1..=255u8 {
+                // The host's own Register and Publish are handled by the relay, not forwarded.
+                if from == host && (tag == RelayTag::Register as u8 || tag == RelayTag::Publish as u8) {
+                    continue;
+                }
+                let known = tag <= RelayTag::MeasureAck as u8 || tag == RelayTag::Error as u8;
+                for version in [1, 2, RELAY_PROTOCOL_VERSION, 200] {
+                    let mut bytes = RELAY_MAGIC.to_vec();
+                    if version >= 2 {
+                        bytes.extend_from_slice(&[RELAY_VERSIONED, version]);
+                    }
+                    bytes.extend_from_slice(&[tag, 0, 0, 0, 0, 0, 0]);
+                    let out = relay.handle(from, &bytes, 1);
+                    if known && !requests.contains(&tag) {
+                        assert!(out.is_empty(), "tag {tag} version {version}");
+                        dropped += 1;
+                    } else {
+                        assert_eq!(out, vec![(bytes, to)], "tag {tag} version {version}");
+                    }
+                }
+            }
+        }
+        assert_eq!(relay.status().permission_dropped, dropped);
+        assert_eq!(relay.forward_dropped, 0);
     }
 
     /// The version probe (spec 120 § 12.2, ADR-7985): a stranger gets the relay's own answer, no
@@ -2089,8 +2701,7 @@ mod tests {
         let host = addr(1, 7777);
         let client = addr(2, 5000);
         registered(&mut relay, host, 60, b"", 0);
-        let key = key_of(&mut relay, host);
-        assert!(relay.handle(client, &encode_bind(host, &key), 0).is_empty());
+        assert!(bind(&mut relay, client, host, 0).is_empty());
         assert_eq!(relay.handle(client, &probe, 1), vec![(probe.clone(), host)]);
     }
 
@@ -2212,7 +2823,7 @@ mod tests {
         let mut relay = RelayCore::with_secret(1, [7; 32]);
         let flooder = addr(1, 1);
         let list = encode_list_games();
-        let burst = RELAY_SOURCE_REQUESTS_PER_SECOND as usize * 2;
+        let burst = RELAY_SOURCE_REQUEST_BURST as usize;
         let answered = (0..burst * 3)
             .filter(|i| !relay.handle(addr(1, *i as u16 + 1), &list, 0).is_empty())
             .count();
@@ -2409,16 +3020,15 @@ mod tests {
         let mut relay = RelayCore::with_secret(1, [7; 32]);
         let host = addr(1, 7777);
         register(&mut relay, host, 0);
-        let key = key_of(&mut relay, host);
         let client = addr(2, 5000);
         let returning = addr(2, 5001);
-        relay.handle(client, &encode_bind(host, &key), 0);
+        bind(&mut relay, client, host, 0);
         let mut now = 0;
         while now < RELAY_BIND_REPLACE_IDLE_MS {
             now += 100;
             assert_eq!(relay.handle(host, b"state", now).len(), 1);
         }
-        assert!(relay.handle(returning, &encode_bind(host, &key), now).is_empty());
+        assert!(bind(&mut relay, returning, host, now).is_empty());
         assert_eq!(
             relay.handle(host, b"state", now + 1),
             vec![(b"state".to_vec(), returning)]
@@ -2431,9 +3041,8 @@ mod tests {
         let mut relay = RelayCore::with_secret(1, [7; 32]);
         let host = addr(1, 7777);
         registered(&mut relay, host, 1, b"", 0);
-        let key = key_of(&mut relay, host);
         let client = addr(2, 5000);
-        relay.handle(client, &encode_bind(host, &key), 0);
+        bind(&mut relay, client, host, 0);
         let out = registered(&mut relay, host, 60, b"", 1_500);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1, host, "answered, not forwarded to the client");
@@ -2504,10 +3113,9 @@ mod tests {
         let mut relay = RelayCore::with_secret(1, [7; 32]);
         let host = addr(1, 7777);
         registered(&mut relay, host, 1, b"", 0);
-        let key = key_of(&mut relay, host);
         relay.handle(addr(2, 1), &encode_list_games(), 999);
         assert_eq!(
-            reply(&relay.handle(addr(3, 1), &encode_bind(host, &key), 1_000)),
+            reply(&bind(&mut relay, addr(3, 1), host, 1_000)),
             RelayReply::Error(RelayError::NotAHost)
         );
         assert_eq!(
@@ -2544,15 +3152,15 @@ mod tests {
         let mut relay = RelayCore::with_secret(1, [7; 32]);
         let host = addr(1, 7777);
         register(&mut relay, host, 0);
-        let key = key_of(&mut relay, host);
         let client = addr(2, 5000);
         let rival = addr(3, 6000);
-        relay.handle(client, &encode_bind(host, &key), 0);
+        bind(&mut relay, client, host, 0);
         assert_eq!(relay.handle(client, b"input", 4_000).len(), 1);
         assert_eq!(
-            reply(&relay.handle(
+            reply(&bind(
+                &mut relay,
                 rival,
-                &encode_bind(host, &key),
+                host,
                 4_000 + RELAY_BIND_REPLACE_IDLE_MS - 1
             )),
             RelayReply::Error(RelayError::Busy)
@@ -2562,7 +3170,7 @@ mod tests {
             vec![(b"state".to_vec(), client)]
         );
         let later = 8_000 + RELAY_BIND_REPLACE_IDLE_MS;
-        assert!(relay.handle(rival, &encode_bind(host, &key), later).is_empty());
+        assert!(bind(&mut relay, rival, host, later).is_empty());
         assert_eq!(relay.flow_count(), 1, "the old flow left with both directions");
         assert_eq!(
             relay.handle(host, b"state", later + 1),
@@ -2580,9 +3188,8 @@ mod tests {
         let mut relay = RelayCore::with_secret(1, [7; 32]);
         let host = addr(1, 7777);
         register(&mut relay, host, 0);
-        let key = key_of(&mut relay, host);
         let client = addr(2, 5000);
-        relay.handle(client, &encode_bind(host, &key), 0);
+        bind(&mut relay, client, host, 0);
         let publish = encode_publish(b"card").expect("fits");
         assert!(relay.handle(host, &publish, 1).is_empty(), "not forwarded");
         assert_eq!(relay.listing_count(), 1);
@@ -2605,9 +3212,8 @@ mod tests {
         let mut relay = RelayCore::with_secret(1, [7; 32]);
         let host = addr(1, 7777);
         register(&mut relay, host, 0);
-        let key = key_of(&mut relay, host);
         let client = addr(2, 5000);
-        relay.handle(client, &encode_bind(host, &key), 0);
+        bind(&mut relay, client, host, 0);
         let big = vec![0u8; MAX_DATAGRAM_BYTES];
         let burst = (RELAY_FORWARD_BYTES_PER_SECOND as usize) / big.len();
         for _ in 0..burst {
@@ -2787,7 +3393,7 @@ mod tests {
             to_client.candidates, host_cands,
             "kept across the protocol 1 renewal"
         );
-        assert_eq!(to_client.bind_key, key_of(&mut relay, host));
+        assert_eq!(to_client.bind_key, client_key_of(&mut relay, host, client));
         assert_eq!(to_host.peer, client);
         assert_eq!(to_host.candidates, client_cands);
         assert!(to_host.token.is_empty());
@@ -2804,5 +3410,263 @@ mod tests {
             reply(&relay.handle(addr(3, 1), &unknown, 4)),
             RelayReply::Error(RelayError::UnknownCode)
         );
+    }
+
+    /// A socket that holds `inbox` for reading and takes at most `room` datagrams before its
+    /// send buffer is full.
+    struct FullBufferSocket {
+        inbox: Vec<(Vec<u8>, SocketAddr)>,
+        room: usize,
+        sent: Vec<SocketAddr>,
+    }
+
+    impl DatagramSocket for FullBufferSocket {
+        fn send_to(&mut self, _bytes: &[u8], dest: SocketAddr) -> std::io::Result<()> {
+            if self.room == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.room -= 1;
+            self.sent.push(dest);
+            Ok(())
+        }
+
+        fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+            if self.inbox.is_empty() {
+                return Ok(None);
+            }
+            let (bytes, from) = self.inbox.remove(0);
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(Some((bytes.len(), from)))
+        }
+
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(addr(1, 1))
+        }
+    }
+
+    /// Forwards and answers a full send buffer refuses are counted, not lost silently.
+    #[test]
+    fn pump_counts_sends_the_socket_refused() {
+        let mut socket = FullBufferSocket {
+            inbox: (0..5u8).map(|i| (vec![i; 8], addr(10 + i, 5000))).collect(),
+            room: 2,
+            sent: Vec::new(),
+        };
+        let mut io = RelayIo::new();
+        let mut dropped = 0;
+        let read = pump(
+            &mut socket,
+            &mut io.buf,
+            &mut io.got,
+            &mut dropped,
+            RELAY_BATCH,
+            |_, _| RelayRoute::Forward(addr(9, 7777)),
+        );
+        assert_eq!(read, 5);
+        assert_eq!(socket.sent.len(), 2);
+        assert_eq!(dropped, 3);
+
+        // An answer that does not leave counts too, after the forwards before it.
+        socket.inbox = vec![(vec![1; 8], addr(20, 5000)), (vec![2; 8], addr(21, 5000))];
+        socket.room = 1;
+        let mut first = true;
+        pump(
+            &mut socket,
+            &mut io.buf,
+            &mut io.got,
+            &mut dropped,
+            RELAY_BATCH,
+            |from, _| {
+                if std::mem::take(&mut first) {
+                    RelayRoute::Forward(addr(9, 7777))
+                } else {
+                    RelayRoute::Reply(vec![(vec![0; 4], from)])
+                }
+            },
+        );
+        assert_eq!(socket.sent, vec![addr(9, 7777), addr(9, 7777), addr(9, 7777)]);
+        assert_eq!(dropped, 4);
+    }
+
+    /// A relay's status carries the send drops its pump counted.
+    #[test]
+    fn server_status_reports_send_drops() {
+        let socket = FullBufferSocket {
+            inbox: Vec::new(),
+            room: 0,
+            sent: Vec::new(),
+        };
+        let mut relay = RelayServer::new(socket, 3);
+        relay.io.send_dropped = 7;
+        assert_eq!(relay.status().send_dropped, 7);
+        assert_eq!(relay.report().status.map(|s| s.send_dropped), Some(7));
+        assert_eq!(relay.core.status().send_dropped, 0);
+    }
+
+    #[test]
+    fn kib_net_nat_config_relay_filters_invalid_candidates_and_runs_4096_allocations() {
+        use crate::nat::CandidateKind;
+        use crate::socket::LoopbackNet;
+
+        // Relay filters multicast, broadcast, unspecified, port-0, Relayed and non-local loopback.
+        let mut core = RelayCore::with_secret(7, [5; 32]);
+        let host = SocketAddr::from(([198, 51, 100, 10], 7777));
+        let valid = Candidate::new(
+            CandidateKind::Mapped,
+            SocketAddr::from(([198, 51, 100, 10], 8888)),
+        );
+        let mixed = vec![
+            Candidate::new(CandidateKind::Host, SocketAddr::from(([224, 0, 0, 1], 7777))),
+            Candidate::new(
+                CandidateKind::Host,
+                SocketAddr::from(([255, 255, 255, 255], 7777)),
+            ),
+            Candidate::new(CandidateKind::Host, SocketAddr::from(([0, 0, 0, 0], 7777))),
+            Candidate::new(CandidateKind::Host, SocketAddr::from(([198, 51, 100, 10], 0))),
+            Candidate::new(CandidateKind::Host, SocketAddr::from(([127, 0, 0, 1], 7777))),
+            Candidate::new(CandidateKind::Relayed, SocketAddr::from(([192, 0, 2, 1], 50_000))),
+            valid,
+        ];
+        let first = encode_register_with_candidates(60, b"t", None, &mixed).expect("fits");
+        let RelayReply::RegisterChallenge(cookie) = reply(&core.handle(host, &first, 0)) else {
+            panic!("challenge");
+        };
+        let second = encode_register_with_candidates(60, b"t", Some(&cookie), &mixed).expect("fits");
+        let RelayReply::JoinCode(code) = reply(&core.handle(host, &second, 1)) else {
+            panic!("code");
+        };
+        let client = SocketAddr::from(([203, 0, 113, 20], 40_000));
+        let intro = encode_introduce(&code, &mixed).expect("intro");
+        let out = core.handle(client, &intro, 2);
+        assert_eq!(out.len(), 2);
+        for (bytes, _) in out {
+            let RelayReply::Introduced(i) = RelayReply::decode(&bytes).expect("ok").expect("reply") else {
+                panic!("introduced");
+            };
+            assert_eq!(i.candidates, vec![valid], "only valid candidate passes the relay");
+        }
+
+        // Exercise `RelayServer::update` across all 4,096 allocations in-memory (no OS FD limit).
+        let net = LoopbackNet::new();
+        let relay_ip = [192, 0, 2, 1];
+        let relay_addr = SocketAddr::from((relay_ip, 7800));
+        let mut ports = Vec::with_capacity(RELAY_MAX_ALLOCATIONS);
+        for i in 0..RELAY_MAX_ALLOCATIONS {
+            let port = 20_000u16 + i as u16;
+            ports.push(net.bind(SocketAddr::from((relay_ip, port))).expect("pool port"));
+        }
+        let mut server = RelayServer::from_core(
+            net.bind(relay_addr).expect("control"),
+            ports,
+            RelayCore::with_config(9, [3; 32], RelayConfig::default()),
+        );
+        let per_host = usize::try_from(RELAY_MAX_CLIENTS_PER_HOST).expect("small");
+        let host_count = RELAY_MAX_ALLOCATIONS.div_ceil(per_host);
+        let mut hosts = Vec::with_capacity(host_count);
+        let mut buf = [0u8; 2048];
+        let mut now = 1u64;
+        for h in 0..host_count {
+            let mut s = net
+                .bind(SocketAddr::from((
+                    [198, 51, (h / 250) as u8, (h % 250 + 1) as u8],
+                    7777,
+                )))
+                .expect("host");
+            let addr = s.local_addr().expect("addr");
+            s.send_to(&encode_register(3600, b"t").expect("reg"), relay_addr)
+                .expect("send");
+            server.update(now);
+            let (n, _) = s.recv_from(&mut buf).expect("io").expect("challenge");
+            let Ok(Some(RelayReply::RegisterChallenge(cookie))) = RelayReply::decode(&buf[..n]) else {
+                panic!("challenge");
+            };
+            s.send_to(
+                &encode_register_with_cookie(3600, b"t", &cookie).expect("reg"),
+                relay_addr,
+            )
+            .expect("send");
+            server.update(now);
+            let (n, _) = s.recv_from(&mut buf).expect("io").expect("code");
+            let Ok(Some(RelayReply::JoinCode(code))) = RelayReply::decode(&buf[..n]) else {
+                panic!("code");
+            };
+            let mut looker = net
+                .bind(SocketAddr::from((
+                    [203, 0, (h / 250) as u8, (h % 250 + 1) as u8],
+                    9000,
+                )))
+                .expect("looker");
+            looker
+                .send_to(&encode_lookup(&code).expect("lookup"), relay_addr)
+                .expect("send");
+            server.update(now);
+            let (n, _) = looker.recv_from(&mut buf).expect("io").expect("host info");
+            let Ok(Some(RelayReply::HostInfo { bind_key, .. })) = RelayReply::decode(&buf[..n]) else {
+                panic!("host info");
+            };
+            hosts.push((s, addr, bind_key));
+            now += 1;
+        }
+        let mut clients = Vec::with_capacity(RELAY_MAX_ALLOCATIONS);
+        for i in 0..RELAY_MAX_ALLOCATIONS {
+            let (_, host_addr, bind_key) = &hosts[i / per_host];
+            let mut c = net
+                .bind(SocketAddr::from((
+                    [10, 1, (i / 250) as u8, (i % 250 + 1) as u8],
+                    40_000,
+                )))
+                .expect("client");
+            let mut key = [0u8; 16];
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            c.send_to(&encode_allocate(*host_addr, bind_key, &key, None), relay_addr)
+                .expect("alloc");
+            server.update(now);
+            let (n, _) = c.recv_from(&mut buf).expect("io").expect("challenge");
+            let Ok(Some(RelayReply::Challenge(cookie))) = RelayReply::decode(&buf[..n]) else {
+                panic!("challenge");
+            };
+            c.send_to(
+                &encode_allocate(*host_addr, bind_key, &key, Some(&cookie)),
+                relay_addr,
+            )
+            .expect("alloc cookie");
+            server.update(now);
+            let (n, _) = c.recv_from(&mut buf).expect("io").expect("allocated");
+            let Ok(Some(RelayReply::Allocated { port, .. })) = RelayReply::decode(&buf[..n]) else {
+                panic!("allocated");
+            };
+            clients.push((c, SocketAddr::from((relay_ip, port))));
+            now += 1;
+        }
+        assert_eq!(server.status().allocations, RELAY_MAX_ALLOCATIONS);
+        assert_eq!(server.status().ports_free, 0);
+        // Send one datagram both ways on every one of the 4,096 allocations.
+        let payload = [0xA5u8; 64];
+        for (c, via) in &mut clients {
+            c.send_to(&payload, *via).expect("up");
+        }
+        now += 10;
+        server.update(now);
+        let mut host_got = 0usize;
+        for (h, _, _) in &mut hosts {
+            while let Some((n, from)) = h.recv_from(&mut buf).expect("io") {
+                if from != relay_addr && n == payload.len() {
+                    host_got += 1;
+                    h.send_to(&payload, from).expect("down");
+                }
+            }
+        }
+        assert_eq!(host_got, RELAY_MAX_ALLOCATIONS);
+        server.update(now);
+        let mut client_got = 0usize;
+        for (c, _) in &mut clients {
+            while let Some((n, _)) = c.recv_from(&mut buf).expect("io") {
+                if n == payload.len() {
+                    client_got += 1;
+                }
+            }
+        }
+        assert_eq!(client_got, RELAY_MAX_ALLOCATIONS);
+        assert_eq!(server.status().forwarded, (RELAY_MAX_ALLOCATIONS * 2) as u64);
     }
 }

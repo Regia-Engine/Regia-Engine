@@ -20,6 +20,11 @@
 //! resource handles, which WGSL only allows to come from a global or another
 //! parameter.
 //!
+//! An element of a `binding_array` is not a whole global, so the pass leaves such an
+//! argument a parameter: NVIDIA's Vulkan compiler (620.85) segfaults on it, and the element's
+//! index loses the `NonUniform` decoration. A shader samples `texture_table[i]` where it
+//! indexes it and passes the UV, not the texture.
+//!
 //! [`image_parameter_hazards`] lists what the pass could not remove; the shader
 //! check fails on any (Mali crashes are not visible to `spirv-val` or desktop
 //! drivers).
@@ -259,8 +264,9 @@ fn stub(function: &mut Function) {
 }
 
 /// Image operations the Mali compiler crashes on (module docs) that still read a
-/// function parameter, as `function: operation` lines. Empty after
-/// [`specialize_handle_arguments`] for any WGSL-derived module.
+/// function parameter, and calls that pass an element of a `binding_array` to one, as
+/// `function: operation` lines. [`specialize_handle_arguments`] removes the first kind; the second
+/// is the shader's to avoid.
 pub fn image_parameter_hazards(module: &Module) -> Vec<String> {
     let mut hazards = Vec::new();
     let functions = module
@@ -289,8 +295,56 @@ pub fn image_parameter_hazards(module: &Module) -> Vec<String> {
             hazards.push(format!("{name}: {op} on a texture parameter"));
         }
         store_hazards(&function.body, name, &is_param, &mut hazards);
+        element_argument_hazards(module, function, &function.body, name, &mut hazards);
     }
     hazards
+}
+
+/// Calls in `block` that pass an element of a `binding_array` global as an argument.
+fn element_argument_hazards(
+    module: &Module,
+    function: &Function,
+    block: &Block,
+    name: &str,
+    hazards: &mut Vec<String>,
+) {
+    let is_element = |argument: Handle<Expression>| {
+        let (Expression::Access { base, .. } | Expression::AccessIndex { base, .. }) =
+            function.expressions[argument]
+        else {
+            return false;
+        };
+        let Expression::GlobalVariable(global) = function.expressions[base] else {
+            return false;
+        };
+        let TypeInner::BindingArray { base, .. } = module.types[module.global_variables[global].ty].inner
+        else {
+            return false;
+        };
+        is_handle(module, base)
+    };
+    for statement in block.iter() {
+        match statement {
+            Statement::Block(inner) => element_argument_hazards(module, function, inner, name, hazards),
+            Statement::If { accept, reject, .. } => {
+                element_argument_hazards(module, function, accept, name, hazards);
+                element_argument_hazards(module, function, reject, name, hazards);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    element_argument_hazards(module, function, &case.body, name, hazards);
+                }
+            }
+            Statement::Loop { body, continuing, .. } => {
+                element_argument_hazards(module, function, body, name, hazards);
+                element_argument_hazards(module, function, continuing, name, hazards);
+            }
+            Statement::Call { arguments, .. } if arguments.iter().any(|a| is_element(*a)) => {
+                hazards.push(format!("{name}: a binding_array element as a call argument"));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn store_hazards(
@@ -408,5 +462,33 @@ fn f(tex: texture_2d<f32>) -> vec4<f32> { return textureSample(tex, s, vec2<f32>
 ",
         );
         assert!(image_parameter_hazards(&module).is_empty());
+    }
+
+    #[test]
+    fn a_binding_array_element_as_an_argument_is_a_hazard() {
+        let source = |body: &str| {
+            format!(
+                r"
+enable wgpu_binding_array;
+@group(0) @binding(0) var table: binding_array<texture_2d<f32>, 4>;
+@group(0) @binding(1) var s: sampler;
+fn f(tex: texture_2d<f32>) -> vec4<f32> {{ return textureSampleLevel(tex, s, vec2<f32>(0.5), 0.0); }}
+fn g(i: u32) -> vec4<f32> {{ return textureSampleLevel(table[i], s, vec2<f32>(0.5), 0.0); }}
+@fragment fn main(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4<f32> {{
+    if (i < 4u) {{ return {body}; }}
+    return vec4<f32>(0.0);
+}}
+"
+            )
+        };
+        let mut passed = parse(&source("f(table[i])"));
+        specialize_handle_arguments(&mut passed);
+        assert_eq!(
+            image_parameter_hazards(&passed),
+            ["main: a binding_array element as a call argument"]
+        );
+        let mut indexed = parse(&source("g(i)"));
+        specialize_handle_arguments(&mut indexed);
+        assert_eq!(image_parameter_hazards(&indexed), Vec::<String>::new());
     }
 }

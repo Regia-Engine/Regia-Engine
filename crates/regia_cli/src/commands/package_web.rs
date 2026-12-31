@@ -6,13 +6,15 @@
 //! the `regia.web_package/1` manifest, per-variant budgets, generated host header recipes and
 //! resource checks. Every refusal happens before the published output changes: the package is
 //! staged beside the output and swapped in only after every check passed. The tool-free logic
-//! lives in `regia_cli::web_package`; this module runs the tools.
+//! lives in `regia_cli::web_package`; this module runs the tools. `[web.page]` adds a cooked scene
+//! to the package (page pack, ADR-17446).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use regia_asset::web::{WEB_SCENE_FILE, WEB_SCENE_PACK_DIR};
 use regia_cli::web_package::{
     self as web, FileRecord, FileRole, Optimizer, Toolchain, Variant, VariantName, VariantState,
     WebPackageManifest,
@@ -64,6 +66,7 @@ fn validate(args: &PackageArgs) -> Result<Mode> {
         bail!("web_format_unsupported: use --format dir");
     }
     if args.server
+        || args.with_relay
         || args.steam
         || !args.abis.is_empty()
         || args.glibc.is_some()
@@ -160,47 +163,51 @@ impl WebTools for RealTools {
     }
 
     fn rustc_version(&self) -> String {
-        process::try_output(Command::new(tool("RUSTC", "rustc")).arg("--version"))
+        process::try_output(regia_core::program::command_at(tool("RUSTC", "rustc")).arg("--version"))
             .map(|v| first_line(&v))
             .unwrap_or_else(|| "unknown".to_owned())
     }
 
     fn bindgen_version(&self) -> Result<String> {
         let (version, _) = process::output(
-            Command::new(tool("REGIA_WASM_BINDGEN", "wasm-bindgen")).arg("--version"),
+            regia_core::program::command_at(tool("REGIA_WASM_BINDGEN", "wasm-bindgen")).arg("--version"),
             "Provide matching wasm-bindgen via REGIA_WASM_BINDGEN",
         )?;
         Ok(first_line(&version))
     }
 
     fn wasm_opt_version(&self) -> Option<String> {
-        process::try_output(Command::new(tool("REGIA_WASM_OPT", "wasm-opt")).arg("--version"))
-            .map(|v| first_line(&v))
+        process::try_output(
+            regia_core::program::command_at(tool("REGIA_WASM_OPT", "wasm-opt")).arg("--version"),
+        )
+        .map(|v| first_line(&v))
     }
 
     fn brotli_version(&self) -> Option<String> {
-        process::try_output(Command::new(tool("REGIA_BROTLI", "brotli")).arg("--version"))
+        process::try_output(regia_core::program::command_at(tool("REGIA_BROTLI", "brotli")).arg("--version"))
             .map(|v| first_line(&v))
     }
 
     fn cargo_tree(&self, project: &Path, package: &str) -> Result<String> {
         let (tree, _) = process::output(
-            Command::new(tool("CARGO", "cargo")).current_dir(project).args([
-                "tree",
-                "--color",
-                "never",
-                "--locked",
-                "--target",
-                TARGET,
-                "--package",
-                package,
-                "--edges",
-                "normal",
-                "--prefix",
-                "depth",
-                "--format",
-                "{p}|{f}",
-            ]),
+            regia_core::program::command_at(tool("CARGO", "cargo"))
+                .current_dir(project)
+                .args([
+                    "tree",
+                    "--color",
+                    "never",
+                    "--locked",
+                    "--target",
+                    TARGET,
+                    "--package",
+                    package,
+                    "--edges",
+                    "normal",
+                    "--prefix",
+                    "depth",
+                    "--format",
+                    "{p}|{f}",
+                ]),
             "Cargo is required to inspect browser dependencies",
         )?;
         Ok(tree)
@@ -242,7 +249,7 @@ impl WebTools for RealTools {
             shipping && encoded_rustflags.is_none(),
             &roots,
         );
-        let mut command = Command::new(tool("CARGO", "cargo"));
+        let mut command = regia_core::program::command_at(tool("CARGO", "cargo"));
         command.current_dir(project).args(&argv);
         if let Some(encoded) = &encoded_rustflags {
             // Cargo reads CARGO_ENCODED_RUSTFLAGS before RUSTFLAGS; drop the latter so the child
@@ -263,7 +270,7 @@ impl WebTools for RealTools {
 
     fn bindgen(&self, wasm: &Path, out_dir: &Path) -> Result<()> {
         process::run(
-            Command::new(tool("REGIA_WASM_BINDGEN", "wasm-bindgen"))
+            regia_core::program::command_at(tool("REGIA_WASM_BINDGEN", "wasm-bindgen"))
                 .arg(wasm)
                 .args([
                     "--target",
@@ -280,7 +287,7 @@ impl WebTools for RealTools {
 
     fn wasm_opt(&self, input: &Path, output: &Path, args: &[&str]) -> Result<()> {
         process::run(
-            Command::new(tool("REGIA_WASM_OPT", "wasm-opt"))
+            regia_core::program::command_at(tool("REGIA_WASM_OPT", "wasm-opt"))
                 .args(args)
                 .arg(input)
                 .arg("-o")
@@ -295,7 +302,7 @@ impl WebTools for RealTools {
 
     fn brotli(&self, input: &Path, output: &Path) -> Result<()> {
         process::run(
-            Command::new(tool("REGIA_BROTLI", "brotli"))
+            regia_core::program::command_at(tool("REGIA_BROTLI", "brotli"))
                 .args(["-q", "11", "-f", "-o"])
                 .arg(output)
                 .arg(input),
@@ -316,7 +323,7 @@ struct RemapRoots<'a> {
 /// `CARGO_ENCODED_RUSTFLAGS` (flags separated by U+001F; set but empty means no flags), else
 /// whitespace-split `RUSTFLAGS`. `None` when neither is set: only then does cargo apply
 /// config-file and `--config` `target.<triple>.rustflags`.
-fn env_rustflags(
+pub(super) fn env_rustflags(
     encoded: Option<std::ffi::OsString>,
     plain: Option<std::ffi::OsString>,
 ) -> Result<Option<Vec<String>>> {
@@ -461,8 +468,9 @@ fn optimizer_plan(tools: &dyn WebTools, mode: Mode, skip: bool) -> Result<Optimi
     })
 }
 
-/// Role of a staged package path.
-fn role_of(path: &str) -> FileRole {
+/// Role of a staged package path. `eager` names a page pack's files that load before its scene is
+/// shown.
+fn role_of(path: &str, eager: &BTreeSet<String>) -> FileRole {
     let single = VariantName::Single.dir();
     for encoding in [("br", ".br"), ("gzip", ".gz")] {
         if let Some(of) = path.strip_suffix(encoding.1)
@@ -482,6 +490,8 @@ fn role_of(path: &str) -> FileRole {
         FileRole::Wasm(VariantName::Single)
     } else if path.starts_with("host/") {
         FileRole::Host
+    } else if eager.contains(path) {
+        FileRole::EagerPack
     } else if path.starts_with("packs/") {
         FileRole::LazyPack
     } else {
@@ -528,6 +538,7 @@ fn record(
     path: &str,
     tools: &dyn WebTools,
     brotli: bool,
+    eager: &BTreeSet<String>,
 ) -> Result<FileRecord> {
     let file = stage.join(path);
     let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -542,7 +553,7 @@ fn record(
     };
     Ok(FileRecord {
         path: path.to_owned(),
-        role: role_of(path),
+        role: role_of(path, eager),
         bytes: bytes.len() as u64,
         gzip_bytes: web::gzip_len(&bytes)?,
         brotli_bytes,
@@ -559,6 +570,43 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
     Ok(())
+}
+
+/// Reads the cooked files `[web.page]` names, in config order.
+fn read_page_sources(project: &Path, page: &web::PageConfig) -> Result<Vec<(web::PageSource, Vec<u8>)>> {
+    page.sources()?
+        .into_iter()
+        .map(|source| {
+            let bytes = std::fs::read(project.join(&source.path))
+                .with_context(|| format!("web_page_pack_missing: {}: cook the project first", source.path))?;
+            Ok((source, bytes))
+        })
+        .collect()
+}
+
+/// Replaces the staged whole cooked files with their chunk files and the scene index. Returns the
+/// files that load before the scene is shown.
+fn split_page_pack(
+    stage: &Path,
+    page: &web::PageConfig,
+    sources: &[(web::PageSource, Vec<u8>)],
+) -> Result<BTreeSet<String>> {
+    // The hygiene pass may have rewritten a staged file, so the index describes the staged bytes.
+    let mut staged = Vec::with_capacity(sources.len());
+    for (source, _) in sources {
+        let path = stage.join(WEB_SCENE_PACK_DIR).join(source.staged_name());
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("web_staging_failed: reading {}", path.display()))?;
+        std::fs::remove_file(&path)?;
+        staged.push((source.clone(), bytes));
+    }
+    let pack = page.pack(&staged)?;
+    for (path, bytes) in &pack.chunks {
+        std::fs::write(stage.join(path), bytes)
+            .with_context(|| format!("web_staging_failed: writing {path}"))?;
+    }
+    std::fs::write(stage.join(WEB_SCENE_FILE), pack.scene.to_json()?)?;
+    Ok(pack.eager_files())
 }
 
 /// Whether `output` holds a previous browser package (which a new package may replace).
@@ -711,13 +759,24 @@ pub(super) fn package_with(project: &Path, args: &PackageArgs, tools: &dyn WebTo
             output.display()
         );
     }
-    if project.join("assets").try_exists()? || project.join("content").try_exists()? {
-        bail!(
-            "web_assets_unsupported: browser runtime fetch/cook integration is not implemented (assets phase, W04); use an asset-free game"
-        );
-    }
     let regia_toml = std::fs::read_to_string(project.join("Regia.toml")).context("reading Regia.toml")?;
     let config = web::web_config_from_regia_toml(&regia_toml)?;
+    if config.page.is_none()
+        && (project.join("assets").try_exists()? || project.join("content").try_exists()?)
+    {
+        bail!(
+            "web_assets_unsupported: browser runtime fetch/cook integration is not implemented (assets phase, W04); use an asset-free game, or name cooked files in Regia.toml [web.page]"
+        );
+    }
+    let page_sources = match &config.page {
+        Some(page) => {
+            let sources = read_page_sources(project, page)?;
+            // Refuse files that cannot be indexed before the long wasm build.
+            page.pack(&sources)?;
+            sources
+        }
+        None => Vec::new(),
+    };
     let title = super::Manifest::load(project)
         .map(|m| m.project.name)
         .unwrap_or_else(|_| "Regia Game".to_owned());
@@ -777,11 +836,15 @@ pub(super) fn package_with(project: &Path, args: &PackageArgs, tools: &dyn WebTo
     let summary = web::inspect_wasm(&wasm_bytes)?;
     web::check_wasm_resources(&summary, &glue, shipping)?;
     std::fs::write(stage.0.join(web::BOOTSTRAP_FILE), web::bootstrap_html(&title))?;
-    let rules = web::header_rules();
+    let (rules, diagnostics) = if config.page.is_some() {
+        (web::page_header_rules(), web::isolated_diagnostics_html())
+    } else {
+        (web::header_rules(), web::diagnostics_html())
+    };
     std::fs::create_dir_all(stage.0.join("host"))?;
     std::fs::write(stage.0.join("host/_headers"), web::render_headers_file(&rules))?;
     std::fs::write(stage.0.join("host/nginx.conf"), web::render_nginx(&rules))?;
-    std::fs::write(stage.0.join("host/diagnostics.html"), web::diagnostics_html())?;
+    std::fs::write(stage.0.join("host/diagnostics.html"), diagnostics)?;
     tools.write_notices(&stage.0, project, args.no_engine_credit)?;
     if shipping {
         for file in ["game.wasm", "game.js"] {
@@ -793,7 +856,19 @@ pub(super) fn package_with(project: &Path, args: &PackageArgs, tools: &dyn WebTo
             )?;
         }
     }
+    // The hygiene scan reads whole paks, so they are staged whole and split afterwards.
+    if config.page.is_some() {
+        std::fs::create_dir_all(stage.0.join(WEB_SCENE_PACK_DIR))?;
+    }
+    for (source, bytes) in &page_sources {
+        std::fs::write(stage.0.join(WEB_SCENE_PACK_DIR).join(source.staged_name()), bytes)
+            .with_context(|| format!("web_staging_failed: staging {}", source.path))?;
+    }
     super::check_package_hygiene(project, &stage.0, args.profile, None)?;
+    let eager = match &config.page {
+        Some(page) => split_page_pack(&stage.0, page, &page_sources)?,
+        None => BTreeSet::new(),
+    };
     // The written recipe must say what the rules say before it is checked against the files.
     if web::parse_headers_file(&std::fs::read_to_string(stage.0.join("host/_headers"))?)? != rules {
         bail!("web_headers_invalid: host/_headers does not round-trip");
@@ -801,7 +876,7 @@ pub(super) fn package_with(project: &Path, args: &PackageArgs, tools: &dyn WebTo
     let measure = |paths: &[String]| -> Result<Vec<FileRecord>> {
         paths
             .iter()
-            .map(|p| record(&stage.0, &scratch.0, p, tools, brotli_version.is_some()))
+            .map(|p| record(&stage.0, &scratch.0, p, tools, brotli_version.is_some(), &eager))
             .collect()
     };
     let initial_memory = summary.memory_initial_pages.unwrap_or(0) * web::WASM_PAGE;
@@ -825,47 +900,67 @@ pub(super) fn package_with(project: &Path, args: &PackageArgs, tools: &dyn WebTo
     let report = web::size_report(&before_report, &budgets);
     out!("{report}");
     web::check_header_rules(&rules, &before_report)?;
+    if config.page.is_some() {
+        web::check_isolation(&rules, &before_report)?;
+    }
     web::check_budgets(&budgets.measures)?;
+    let mut endpoints = config.endpoints.clone();
+    endpoints.sort();
+    let toolchain = Toolchain {
+        rustc: tools.rustc_version(),
+        cargo_profile: cargo_profile.to_owned(),
+        // Record only the packager's host-independent flags; raw `RUSTFLAGS` may carry
+        // build-machine paths (ADR-10354, ADR-11666).
+        rustflags: format!("-C link-arg=--max-memory={linker_maximum_memory}"),
+        wasm_bindgen: bindgen_version,
+        optimizer,
+        brotli: brotli_version.clone(),
+    };
+    let write_manifest = |files: Vec<FileRecord>| -> Result<WebPackageManifest> {
+        let packs = files
+            .iter()
+            .filter(|f| web::is_chunk_file(&f.path))
+            .map(|f| web::PackRef {
+                path: f.path.clone(),
+                blake3: f.blake3.clone(),
+                bytes: f.bytes,
+            })
+            .collect();
+        let manifest = WebPackageManifest {
+            schema: web::WEB_PACKAGE_SCHEMA.to_owned(),
+            format_version: web::WEB_PACKAGE_FORMAT_VERSION,
+            build_id: web::build_id(&files),
+            profile: args.profile_name.clone(),
+            development: !shipping,
+            game: web::GameEntry {
+                package: package.to_owned(),
+                cdylib: name.clone(),
+                export: web::GAME_ENTRY_EXPORT.to_owned(),
+            },
+            toolchain: toolchain.clone(),
+            capabilities: vec!["webassembly".to_owned(), "webgpu|webgl2".to_owned()],
+            variants: variants.clone(),
+            files,
+            packs,
+            budgets: budgets.clone(),
+            endpoints: endpoints.clone(),
+        };
+        write_atomic(
+            &stage.0.join(web::MANIFEST_FILE),
+            web::manifest_json(&manifest)?.as_bytes(),
+        )?;
+        Ok(manifest)
+    };
     if shipping {
+        // A game may read its own manifest as it starts, so the check runs on a complete package. The
+        // manifest goes away again because the published one also lists the check's report.
+        write_manifest(before_report)?;
         let smoke = tools.browser_smoke(&stage.0, &scratch.0)?;
+        std::fs::remove_file(stage.0.join(web::MANIFEST_FILE))?;
         write_atomic(&stage.0.join("host/browser-smoke.txt"), smoke.as_bytes())?;
     }
     write_atomic(&stage.0.join("host/size-report.txt"), report.as_bytes())?;
-    let files = measure(&list_files(&stage.0)?)?;
-    let mut endpoints = config.endpoints.clone();
-    endpoints.sort();
-    let manifest = WebPackageManifest {
-        schema: web::WEB_PACKAGE_SCHEMA.to_owned(),
-        format_version: web::WEB_PACKAGE_FORMAT_VERSION,
-        build_id: web::build_id(&files),
-        profile: args.profile_name.clone(),
-        development: !shipping,
-        game: web::GameEntry {
-            package: package.to_owned(),
-            cdylib: name.clone(),
-            export: web::GAME_ENTRY_EXPORT.to_owned(),
-        },
-        toolchain: Toolchain {
-            rustc: tools.rustc_version(),
-            cargo_profile: cargo_profile.to_owned(),
-            // Record only the packager's host-independent flags; raw `RUSTFLAGS` may carry
-            // build-machine paths (ADR-10354, ADR-11666).
-            rustflags: format!("-C link-arg=--max-memory={linker_maximum_memory}"),
-            wasm_bindgen: bindgen_version,
-            optimizer,
-            brotli: brotli_version,
-        },
-        capabilities: vec!["webassembly".to_owned(), "webgpu|webgl2".to_owned()],
-        variants,
-        files,
-        packs: Vec::new(),
-        budgets,
-        endpoints,
-    };
-    write_atomic(
-        &stage.0.join(web::MANIFEST_FILE),
-        web::manifest_json(&manifest)?.as_bytes(),
-    )?;
+    let manifest = write_manifest(measure(&list_files(&stage.0)?)?)?;
     // Re-read the staged package exactly as a verifier would before it is published.
     let stage_root = stage.0.clone();
     web::verify_package(&manifest, &list_files(&stage.0)?, &|p| {
@@ -906,6 +1001,8 @@ fn publish(stage: &Staging, output: &Path, replaces: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::super::Platform;
+    use std::process::Command;
+
     use super::*;
 
     #[derive(clap::Parser)]
@@ -1194,8 +1291,14 @@ regia_net = { path = "native", optional = true }
             }
             Ok(())
         }
-        fn browser_smoke(&self, _: &Path, _: &Path) -> Result<String> {
+        fn browser_smoke(&self, stage: &Path, _: &Path) -> Result<String> {
             self.smokes.set(self.smokes.get() + 1);
+            // The game starts here, so the stage must read like the published folder.
+            let manifest =
+                std::fs::read(stage.join(web::MANIFEST_FILE)).context("no manifest in the stage")?;
+            if let Ok(scene) = std::fs::read(stage.join(regia_asset::web::WEB_SCENE_FILE)) {
+                regia_asset::web::WebPageScene::parse_published(&manifest, &scene)?;
+            }
             if !self.smoke_ok {
                 bail!("web_browser_failed: injected startup failure");
             }
@@ -1607,6 +1710,246 @@ regia_net = { path = "native", optional = true }
         }
         assert!(!missing_dir.exists());
         assert!(leftovers(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    const PAGE_SCENE: &str = "assets/levels/beach.level.ron";
+    const PAGE_SAND: &str = "assets/textures/sand.ktx2";
+    const PAGE_FAR: &str = "assets/meshes/far.glb";
+
+    fn noise(len: usize, mut seed: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// A project whose `[web.page]` ships one cooked pak and one opaque geometry pack.
+    fn page_project(tag: &str, page: &str) -> Result<regia_test_utils::TempDir> {
+        use regia_asset::{AssetId, AssetManifest, ManifestEntry};
+        use regia_asset_pipeline::pak_writer::{PakWriteOptions, write_pak};
+        use regia_core::id::TypePathHash;
+
+        let dir = project(tag, page)?;
+        let cooked = dir.path().join("cooked");
+        let blobs = dir.path().join("blobs");
+        std::fs::create_dir_all(&cooked)?;
+        std::fs::create_dir_all(&blobs)?;
+        // Source assets stay on the build machine: a page pack ships the cooked files it names.
+        std::fs::create_dir_all(dir.path().join("assets/levels"))?;
+        std::fs::write(dir.path().join(PAGE_SCENE), "source")?;
+        let (mut entries, mut manifest) = (Vec::new(), AssetManifest::default());
+        for (path, ty, bytes) in [
+            (PAGE_SCENE, "regia_scene::Level", b"(entities: [])".to_vec()),
+            (PAGE_SAND, "regia_asset::CookedTexture", noise(20_000, 1)),
+            (PAGE_FAR, "regia_render::Mesh", noise(900_000, 2)),
+        ] {
+            let id = AssetId::sub_asset(AssetId::NIL, path);
+            std::fs::write(blobs.join(regia_asset::cooked_file_name(id)), bytes)?;
+            entries.push((id, TypePathHash::of(ty)));
+            manifest.entries.push(ManifestEntry {
+                path: path.to_owned(),
+                id,
+                type_path: ty.to_owned(),
+            });
+        }
+        write_pak(
+            &cooked.join("beach.fpak"),
+            &blobs,
+            &entries,
+            &manifest,
+            &PakWriteOptions {
+                compress: true,
+                chunk_name: "beach".to_owned(),
+                dependencies: Vec::new(),
+                min_ratio: 0.0,
+            },
+        )?;
+        let mut rocks = b"VGPK".to_vec();
+        rocks.extend(noise(300_000, 3));
+        std::fs::write(cooked.join("rocks.vgpack"), rocks)?;
+        Ok(dir)
+    }
+
+    const PAGE: &str = "[web.page]\nname = \"beach\"\nscene = \"assets/levels/beach.level.ron\"\npacks = [\"cooked/beach.fpak\"]\ngeometry = [\"cooked/rocks.vgpack\"]\nstartup = [\"assets/textures/\"]\n";
+
+    /// The page pack: wasm, loader glue, manifest, scene index and chunk files, with headers that
+    /// make the page cross-origin isolated.
+    #[test]
+    fn web_page_pack_ships_the_scene_chunks_and_isolation_headers() -> Result<()> {
+        let dir = page_project("web-page", PAGE)?;
+        let out = dir.path().join("dist");
+        package_with(
+            dir.path(),
+            &args_for(dir.path(), &out, true),
+            &Fake::new(dir.path()),
+        )?;
+        let files = list_files(&out)?;
+        for want in [
+            "index.html",
+            "single/game.js",
+            "single/game.wasm",
+            "regia-web-package.json",
+            "regia-web-scene.json",
+            "host/_headers",
+            "host/nginx.conf",
+        ] {
+            assert!(files.iter().any(|f| f == want), "{want} missing from {files:?}");
+        }
+        let chunks: Vec<&String> = files.iter().filter(|f| f.starts_with("packs/")).collect();
+        assert!(!chunks.is_empty());
+        // Only chunk files ship, each named after its cooked file's hash and small enough for hosts
+        // with a file size limit.
+        for chunk in &chunks {
+            let (_, number) = chunk.rsplit_once(".c").context("chunk name")?;
+            assert!(
+                number.len() == 5 && number.bytes().all(|b| b.is_ascii_digit()),
+                "{chunk}"
+            );
+            assert!(std::fs::metadata(out.join(chunk))?.len() <= 256 * 1024, "{chunk}");
+        }
+        assert!(chunks.iter().any(|f| f.starts_with("packs/beach-")));
+        assert!(chunks.iter().any(|f| f.starts_with("packs/rocks-")));
+
+        let manifest = manifest_of(&out)?;
+        let role = |path: &str| {
+            let file = manifest.files.iter().find(|f| f.path == path);
+            file.map(|f| f.role.clone()).context(path.to_owned())
+        };
+        assert_eq!(role("regia-web-scene.json")?, FileRole::EagerPack);
+        let eager: Vec<&str> = manifest
+            .files
+            .iter()
+            .filter(|f| f.role == FileRole::EagerPack && f.path.starts_with("packs/"))
+            .map(|f| f.path.as_str())
+            .collect();
+        let index = std::fs::read_to_string(out.join("regia-web-scene.json"))?;
+        let startup: Vec<String> = regia_asset::web::WebPageScene::parse(&index)?
+            .startup_chunk_files()
+            .into_iter()
+            .map(|name| format!("packs/{name}"))
+            .collect();
+        assert_eq!(eager, startup, "only the startup set's chunks load first");
+        let published = std::fs::read(out.join("regia-web-package.json"))?;
+        let (build, _) = regia_asset::web::WebPageScene::parse_published(&published, index.as_bytes())?;
+        assert_eq!(build, manifest.build_id, "a page reads the manifest it fetched");
+        assert!(eager.len() < chunks.len() && eager.iter().all(|f| f.contains("/beach-")));
+        assert_eq!(
+            manifest.packs.iter().map(|p| &p.path).collect::<Vec<_>>(),
+            chunks,
+            "the manifest names every chunk"
+        );
+
+        let scene: serde_json::Value = serde_json::from_str(&index)?;
+        assert_eq!(scene["schema"], "regia.web_scene/1");
+        assert_eq!(scene["scene"], PAGE_SCENE);
+        assert_eq!(scene["startup"], serde_json::json!([PAGE_SCENE, PAGE_SAND]));
+
+        // The headers file, as a host reads it: every file can load into an isolated page.
+        let rules = web::parse_headers_file(&std::fs::read_to_string(out.join("host/_headers"))?)?;
+        for path in files.iter().map(|f| format!("/{f}")).chain(["/".to_owned()]) {
+            let headers = web::headers_for(&rules, &path);
+            for (name, value) in [
+                ("cross-origin-opener-policy", "same-origin"),
+                ("cross-origin-embedder-policy", "require-corp"),
+                ("cross-origin-resource-policy", "same-origin"),
+                ("x-content-type-options", "nosniff"),
+            ] {
+                assert_eq!(
+                    headers.get(name).map(String::as_str),
+                    Some(value),
+                    "{path} {name}"
+                );
+            }
+            // Hosts that join repeated headers would send a list no browser accepts.
+            let mut names = std::collections::BTreeSet::new();
+            for (name, _) in rules.iter().filter(|r| r.matches(&path)).flat_map(|r| &r.headers) {
+                assert!(names.insert(name), "{path}: {name} set by two rules");
+            }
+        }
+        let cache = |path: &str| web::headers_for(&rules, path).get("cache-control").cloned();
+        assert_eq!(cache("/").as_deref(), Some("no-cache"));
+        assert_eq!(cache("/regia-web-scene.json").as_deref(), Some("no-cache"));
+        assert!(cache(&format!("/{}", chunks[0])).is_some_and(|c| c.contains("immutable")));
+        let nginx = std::fs::read_to_string(out.join("host/nginx.conf"))?;
+        assert!(nginx.contains("add_header Cross-Origin-Embedder-Policy \"require-corp\" always;"));
+
+        // The same inputs build the same package.
+        let again = dir.path().join("again");
+        package_with(
+            dir.path(),
+            &args_for(dir.path(), &again, true),
+            &Fake::new(dir.path()),
+        )?;
+        assert_eq!(snapshot(&out)?, snapshot(&again)?);
+        assert!(leftovers(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn web_page_pack_refusals_leave_no_output() -> Result<()> {
+        for (page, code) in [
+            (
+                PAGE.replace("beach.level.ron", "none.level.ron"),
+                "web_page_scene_missing",
+            ),
+            (
+                PAGE.replace("assets/textures/", "assets/sounds/"),
+                "web_page_invalid",
+            ),
+            (
+                PAGE.replace("cooked/beach.fpak", "cooked/none.fpak"),
+                "web_page_pack_missing",
+            ),
+            (
+                PAGE.replace("cooked/beach.fpak", "../beach.fpak"),
+                "web_config_invalid",
+            ),
+            (
+                PAGE.replace("cooked/beach.fpak", "cooked/rocks.vgpack"),
+                "web_config_invalid",
+            ),
+            (
+                PAGE.replace("name = \"beach\"", "name = \"a/b\""),
+                "web_config_invalid",
+            ),
+            (format!("{PAGE}threads = true\n"), "web_config_invalid"),
+        ] {
+            let dir = page_project("web-page-refused", &page)?;
+            let out = dir.path().join("dist");
+            let error = package_with(
+                dir.path(),
+                &args_for(dir.path(), &out, true),
+                &Fake::new(dir.path()),
+            )
+            .expect_err(code);
+            assert!(error.to_string().contains(code), "want {code}: {error}");
+            assert!(
+                code != "web_page_scene_missing" || error.to_string().contains("does not pack level files"),
+                "{error}"
+            );
+            assert!(!out.exists());
+            assert!(leftovers(dir.path())?.is_empty());
+        }
+        Ok(())
+    }
+
+    /// A package without `[web.page]` keeps its headers: isolation would block a game's sign-in popups.
+    #[test]
+    fn a_package_without_a_page_scene_is_not_isolated() -> Result<()> {
+        let dir = project("web-no-page", "")?;
+        let out = dir.path().join("dist");
+        package_with(
+            dir.path(),
+            &args_for(dir.path(), &out, true),
+            &Fake::new(dir.path()),
+        )?;
+        let rules = web::parse_headers_file(&std::fs::read_to_string(out.join("host/_headers"))?)?;
+        let headers = web::headers_for(&rules, "/index.html");
+        assert!(!headers.contains_key("cross-origin-embedder-policy"));
+        assert!(!out.join("regia-web-scene.json").exists());
         Ok(())
     }
 

@@ -136,8 +136,22 @@ fn depth(app: &mut App) -> usize {
 
 thread_local! {
     /// The reflect path the poke widget edits this frame.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static POKE: RefCell<String> = const { RefCell::new(String::new()) };
     /// The value the drawer showed at `values[3]` (the clone cache test).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SEEN: RefCell<Option<f32>> = const { RefCell::new(None) };
 }
 

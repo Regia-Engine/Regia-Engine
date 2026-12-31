@@ -42,6 +42,53 @@ AttrValue::as_key_text	pub fn as_key_text(&self) -> Option<String>
 AttrValue::components	pub fn components(&self) -> Option<Vec<f64>>
 AttrValue::key_text	pub fn key_text(&self) -> String
 AttrValue::ty	pub fn ty(&self) -> AttrType
+BlockModifyContext	pub struct BlockModifyContext<'a> { pub model: &'a WfcModel, pub base_constraints: &'a CellConstraints, pub global: &'a GlobalConstraints, pub opts: &'a WfcOptions }
+BlockModifyContext impl Clone	derive(Clone)
+BlockModifyContext impl Copy	derive(Copy)
+BlockWindow	pub struct BlockWindow { pub start: [usize; 3], pub size: [usize; 3] }
+BlockWindow impl Clone	derive(Clone)
+BlockWindow impl Copy	derive(Copy)
+BlockWindow impl Debug	derive(Debug)
+BlockWindow impl Eq	derive(Eq)
+BlockWindow impl PartialEq	derive(PartialEq)
+BlockWindow::clamped	pub fn clamped(_: GridSize, _: [usize; 3], _: [usize; 3]) -> Option<Self>
+BlockWindow::contains	pub fn contains(&self, _: [usize; 3]) -> bool
+BorderConstraint	pub struct BorderConstraint { pub tiles: Vec<TileId>, pub sides: Option<BorderSides>, pub exclude_sides: BorderSides, pub invert_area: bool, pub ban: bool }
+BorderConstraint impl Clone	derive(Clone)
+BorderConstraint impl Debug	derive(Debug)
+BorderConstraint impl Eq	derive(Eq)
+BorderConstraint impl PartialEq	derive(PartialEq)
+BorderConstraint::allow	pub fn allow(_: Vec<TileId>) -> Self
+BorderConstraint::ban	pub fn ban(_: Vec<TileId>) -> Self
+BorderConstraint::matches_cell	pub fn matches_cell(&self, _: GridSize, _: usize, _: usize, _: usize) -> bool
+BorderConstraint::with_exclude_sides	pub fn with_exclude_sides(mut self, _: BorderSides) -> Self
+BorderConstraint::with_invert_area	pub fn with_invert_area(mut self, _: bool) -> Self
+BorderConstraint::with_sides	pub fn with_sides(mut self, _: BorderSides) -> Self
+BorderSides	pub struct BorderSides(_);
+BorderSides impl BitAnd	impl BitAnd for BorderSides
+BorderSides impl BitOr	impl BitOr for BorderSides
+BorderSides impl Clone	derive(Clone)
+BorderSides impl Copy	derive(Copy)
+BorderSides impl Debug	derive(Debug)
+BorderSides impl Default	derive(Default)
+BorderSides impl Eq	derive(Eq)
+BorderSides impl Hash	derive(Hash)
+BorderSides impl PartialEq	derive(PartialEq)
+BorderSides::ALL_2D	pub const ALL_2D: Self
+BorderSides::ALL_3D	pub const ALL_3D: Self
+BorderSides::NONE	pub const NONE: Self
+BorderSides::X_MAX	pub const X_MAX: Self
+BorderSides::X_MIN	pub const X_MIN: Self
+BorderSides::Y_MAX	pub const Y_MAX: Self
+BorderSides::Y_MIN	pub const Y_MIN: Self
+BorderSides::Z_MAX	pub const Z_MAX: Self
+BorderSides::Z_MIN	pub const Z_MIN: Self
+BorderSides::bits	pub const fn bits(self) -> u8
+BorderSides::contains	pub const fn contains(self, _: Self) -> bool
+BorderSides::for_grid	pub const fn for_grid(_: Option<Self>, _: GridSize) -> Self
+BorderSides::from_name	pub fn from_name(_: &str) -> Option<Self>
+BorderSides::is_empty	pub const fn is_empty(self) -> bool
+BorderSides::union	pub const fn union(self, _: Self) -> Self
 Boundary	pub enum Boundary { Fixed, Periodic }
 Boundary impl Clone	derive(Clone)
 Boundary impl Copy	derive(Copy)
@@ -84,6 +131,22 @@ CellConstraints::with_border_2d	pub fn with_border_2d(_: GridSize, _: &[TileId])
 CompiledGraph	pub struct CompiledGraph { pub registry: Arc<ProcNodeRegistry>, pub nodes: Vec<CompiledNode>, pub graph_hash: [u8; 32], pub param_hash: [u8; 32], pub params: BTreeMap<String, SettingValue>, pub warnings: Vec<GraphError>, pub domain: Domain }
 CompiledGraph impl Clone	derive(Clone)
 CompiledGraph impl Debug	impl Debug for CompiledGraph
+CompiledTileset	pub struct CompiledTileset { .. }
+CompiledTileset impl Clone	derive(Clone)
+CompiledTileset impl Debug	derive(Debug)
+CompiledTileset::into_model	pub fn into_model(self) -> TiledModel
+CompiledTileset::model	pub fn model(&self) -> &TiledModel
+CompiledTileset::tile_id	pub fn tile_id(&self, _: &str) -> Option<TileId>
+CountConstraint	pub struct CountConstraint { pub tiles: Vec<TileId>, pub min: Option<usize>, pub max: Option<usize>, pub eager: bool }
+CountConstraint impl Clone	derive(Clone)
+CountConstraint impl Debug	derive(Debug)
+CountConstraint impl Eq	derive(Eq)
+CountConstraint impl PartialEq	derive(PartialEq)
+CountConstraint::at_least	pub fn at_least(_: Vec<TileId>, _: usize) -> Self
+CountConstraint::at_most	pub fn at_most(_: Vec<TileId>, _: usize) -> Self
+CountConstraint::exact	pub fn exact(_: Vec<TileId>, _: usize) -> Self
+CountConstraint::range	pub fn range(_: Vec<TileId>, _: usize, _: usize) -> Self
+CountConstraint::with_eager	pub fn with_eager(mut self, _: bool) -> Self
 DataItem	pub struct DataItem { pub payload: Payload, pub tags: BTreeSet<String>, pub scope: BTreeMap<String, AttrValue>, pub last_written: Option<String> }
 DataItem impl Clone	derive(Clone)
 DataItem impl Debug	derive(Debug)
@@ -137,6 +200,11 @@ Evaluator::run_frame	pub fn run_frame(&self, _: &CompiledGraph, _: &RunInputs, _
 Evaluator::serial_fallbacks	pub fn serial_fallbacks(&self) -> u64
 Evaluator::with_cache	pub fn with_cache(_: Arc<Mutex<ProcCache>>) -> Self
 Evaluator::with_parallelism	pub fn with_parallelism(mut self, _: Parallelism) -> Self
+FixedCell	pub struct FixedCell { pub x: usize, pub y: usize, pub z: usize, pub tile: String }
+FixedCell impl Clone	derive(Clone)
+FixedCell impl Debug	derive(Debug)
+FixedCell impl Eq	derive(Eq)
+FixedCell impl PartialEq	derive(PartialEq)
 GeneratedMesh	pub struct GeneratedMesh { pub material: String, pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub uvs: Vec<[f32; 2]>, pub indices: Vec<u32>, pub colors: Vec<[f32; 4]>, pub collision: bool }
 GeneratedMesh impl Clone	derive(Clone)
 GeneratedMesh impl Debug	derive(Debug)
@@ -144,6 +212,19 @@ GeneratedMesh impl Default	derive(Default)
 GeneratedMesh impl PartialEq	derive(PartialEq)
 GeneratedMesh::keep_triangles	pub fn keep_triangles(&mut self, _: impl Fn(usize) -> bool)
 GeneratedMesh::merge_into	pub fn merge_into(_: &mut Vec<GeneratedMesh>, _: GeneratedMesh)
+GlobalConstraints	pub struct GlobalConstraints { pub borders: Vec<BorderConstraint>, pub counts: Vec<CountConstraint>, pub paths: Vec<PathConstraint>, pub max_restarts: usize, pub block_repair_attempts: usize }
+GlobalConstraints impl Clone	derive(Clone)
+GlobalConstraints impl Debug	derive(Debug)
+GlobalConstraints impl Default	impl Default for GlobalConstraints
+GlobalConstraints impl Eq	derive(Eq)
+GlobalConstraints impl PartialEq	derive(PartialEq)
+GlobalConstraints::is_empty	pub fn is_empty(&self) -> bool
+GlobalConstraints::new	pub fn new() -> Self
+GlobalConstraints::with_block_repair_attempts	pub fn with_block_repair_attempts(mut self, _: usize) -> Self
+GlobalConstraints::with_border	pub fn with_border(mut self, _: BorderConstraint) -> Self
+GlobalConstraints::with_count	pub fn with_count(mut self, _: CountConstraint) -> Self
+GlobalConstraints::with_max_restarts	pub fn with_max_restarts(mut self, _: usize) -> Self
+GlobalConstraints::with_path	pub fn with_path(mut self, _: PathConstraint) -> Self
 GraphError	pub struct GraphError { pub node: Option<u32>, pub code: String, pub message: String }
 GraphError impl Clone	derive(Clone)
 GraphError impl Debug	derive(Debug)
@@ -192,6 +273,12 @@ KindSet::intersects	pub fn intersects(self, _: KindSet) -> bool
 KindSet::kinds	pub fn kinds(self) -> Vec<DataKind>
 KindSet::names	pub fn names(self) -> Vec<&'static str>
 KindSet::of	pub fn of(_: &[DataKind]) -> Self
+LevelOccupancy	pub struct LevelOccupancy<'a> { pub cells: &'a[[usize; 3]], pub solid_tile: &'a str }
+LevelOccupancy impl Clone	derive(Clone)
+LevelOccupancy impl Copy	derive(Copy)
+LevelOccupancy impl Debug	derive(Debug)
+LevelOccupancy impl Eq	derive(Eq)
+LevelOccupancy impl PartialEq	derive(PartialEq)
 NodeEntry	pub struct NodeEntry { pub ty: String, pub settings: BTreeMap<String, SettingValue>, pub at: (f64, f64), pub enabled: bool, pub seed_salt: Option<u32>, pub v: Option<u32> }
 NodeEntry impl Clone	derive(Clone)
 NodeEntry impl Debug	derive(Debug)
@@ -223,6 +310,21 @@ OverlappingModel::patterns	pub fn patterns(&self) -> &[Pattern]
 OverlappingModel::solve	pub fn solve(&self, _: GridSize, _: &CellConstraints, _: u64, _: &WfcOptions) -> Result<WfcGrid, WfcError>
 OverlappingModel::tile_count	pub fn tile_count(&self) -> usize
 OverlappingModel::weights	pub fn weights(&self) -> &[f64]
+PathConnectivity	pub enum PathConnectivity { AdjacentTiles, TileExits(Vec<[bool; 6]>) }
+PathConnectivity impl Clone	derive(Clone)
+PathConnectivity impl Debug	derive(Debug)
+PathConnectivity impl Eq	derive(Eq)
+PathConnectivity impl PartialEq	derive(PartialEq)
+PathConstraint	pub struct PathConstraint { pub tiles: Vec<TileId>, pub endpoints: Vec<[usize; 3]>, pub single_component: bool, pub connectivity: PathConnectivity, pub use_pick_heuristic: bool }
+PathConstraint impl Clone	derive(Clone)
+PathConstraint impl Debug	derive(Debug)
+PathConstraint impl Eq	derive(Eq)
+PathConstraint impl PartialEq	derive(PartialEq)
+PathConstraint::between	pub fn between(_: Vec<TileId>, _: Vec<[usize; 3]>) -> Self
+PathConstraint::connected_region	pub fn connected_region(_: Vec<TileId>) -> Self
+PathConstraint::with_exits	pub fn with_exits(mut self, _: Vec<[bool; 6]>) -> Self
+PathConstraint::with_pick_heuristic	pub fn with_pick_heuristic(mut self, _: bool) -> Self
+PathConstraint::with_single_component	pub fn with_single_component(mut self, _: bool) -> Self
 Pattern	pub struct Pattern { pub cells: Vec<u32>, pub occurrences: u32 }
 Pattern impl Clone	derive(Clone)
 Pattern impl Debug	derive(Debug)
@@ -407,6 +509,17 @@ TileDef impl PartialEq	derive(PartialEq)
 TileDef::new	pub fn new(_: impl Into<String>) -> Self
 TileDef::with_weight	pub fn with_weight(_: impl Into<String>, _: f64) -> Self
 TileId	pub type TileId = usize
+TileTagMap	pub struct TileTagMap { .. }
+TileTagMap impl Clone	derive(Clone)
+TileTagMap impl Debug	derive(Debug)
+TileTagMap impl Default	derive(Default)
+TileTagMap impl Eq	derive(Eq)
+TileTagMap impl PartialEq	derive(PartialEq)
+TileTagMap::insert	pub fn insert(&mut self, _: impl Into<String>, _: TileId) -> &mut Self
+TileTagMap::insert_all	pub fn insert_all(&mut self, _: impl Into<String>, _: &[TileId]) -> &mut Self
+TileTagMap::new	pub fn new() -> Self
+TileTagMap::resolve_tags	pub fn resolve_tags(&self, _: &[&str]) -> Vec<TileId>
+TileTagMap::tiles	pub fn tiles(&self, _: &str) -> &[TileId]
 TiledModel	pub struct TiledModel { .. }
 TiledModel impl Clone	derive(Clone)
 TiledModel impl Debug	derive(Debug)
@@ -422,12 +535,44 @@ TiledModel::tiles	pub fn tiles(&self) -> &[TileDef]
 TiledModel::variant	pub fn variant(&self, _: TileId) -> Option<TileVariant>
 TiledModel::weights	pub fn weights(&self) -> &[f64]
 TiledModel::with_adjacency	pub fn with_adjacency(_: Vec<TileDef>, _: impl Fn(TileId, Direction, TileId) -> bool) -> Result<Self, WfcError>
+WfcConstrainedStats	pub struct WfcConstrainedStats { pub attempts: usize, pub backtracks: usize, pub block_repairs: usize }
+WfcConstrainedStats impl Clone	derive(Clone)
+WfcConstrainedStats impl Copy	derive(Copy)
+WfcConstrainedStats impl Debug	derive(Debug)
+WfcConstrainedStats impl Eq	derive(Eq)
+WfcConstrainedStats impl PartialEq	derive(PartialEq)
+WfcConstraintError	#[non_exhaustive] pub enum WfcConstraintError { .. }
+WfcConstraintError impl Clone	derive(Clone)
+WfcConstraintError impl Debug	derive(Debug)
+WfcConstraintError impl Eq	derive(Eq)
+WfcConstraintError impl Error	derive(Error)
+WfcConstraintError impl PartialEq	derive(PartialEq)
+WfcConstraintError::Cancelled	Cancelled
+WfcConstraintError::GaveUp	GaveUp { attempts: usize, backtracks: usize }
+WfcConstraintError::InvalidModel	InvalidModel(String)
+WfcConstraintError::Unsatisfiable	Unsatisfiable(String)
+WfcConstraintError::code	pub const fn code(&self) -> &'static str
 WfcError	pub enum WfcError { InvalidModel(String), Contradiction, BacktrackLimit, Cancelled }
 WfcError impl Clone	derive(Clone)
 WfcError impl Debug	derive(Debug)
 WfcError impl Eq	derive(Eq)
 WfcError impl Error	derive(Error)
+WfcError impl From	impl From<WfcConstraintError> for WfcError
 WfcError impl PartialEq	derive(PartialEq)
+WfcGenerateRequest	pub struct WfcGenerateRequest<'a> { pub tileset: &'a WfcTileSetFile, pub size: GridSize, pub seed: u64, pub fixed: &'a[FixedCell], pub periodic: bool, pub max_backtracks: usize, pub occupancy: Option<LevelOccupancy<'a>> }
+WfcGenerateRequest impl Clone	derive(Clone)
+WfcGenerateRequest impl Copy	derive(Copy)
+WfcGenerateRequest impl Debug	derive(Debug)
+WfcGenerateResult	pub struct WfcGenerateResult { pub grid: WfcGrid, pub names: Vec<String>, pub stats: WfcGenerateStats }
+WfcGenerateResult impl Clone	derive(Clone)
+WfcGenerateResult impl Debug	derive(Debug)
+WfcGenerateResult impl PartialEq	derive(PartialEq)
+WfcGenerateStats	pub struct WfcGenerateStats { pub seed: u64, pub cells: usize, pub backtracks: usize, pub constrained_cells: usize, pub distinct_tiles: usize, pub rules_ok: bool }
+WfcGenerateStats impl Clone	derive(Clone)
+WfcGenerateStats impl Copy	derive(Copy)
+WfcGenerateStats impl Debug	derive(Debug)
+WfcGenerateStats impl Eq	derive(Eq)
+WfcGenerateStats impl PartialEq	derive(PartialEq)
 WfcGrid	pub struct WfcGrid { .. }
 WfcGrid impl Clone	derive(Clone)
 WfcGrid impl Debug	derive(Debug)
@@ -466,13 +611,59 @@ WfcOptions impl PartialEq	derive(PartialEq)
 WfcOptions::periodic	pub fn periodic() -> Self
 WfcOptions::with_boundary	pub fn with_boundary(mut self, _: Boundary) -> Self
 WfcOptions::with_max_backtracks	pub fn with_max_backtracks(mut self, _: usize) -> Self
+WfcRunStats	pub struct WfcRunStats { pub backtracks: usize }
+WfcRunStats impl Clone	derive(Clone)
+WfcRunStats impl Copy	derive(Copy)
+WfcRunStats impl Debug	derive(Debug)
+WfcRunStats impl Eq	derive(Eq)
+WfcRunStats impl PartialEq	derive(PartialEq)
+WfcSocketLink	pub struct WfcSocketLink { pub a: String, pub b: String }
+WfcSocketLink impl Clone	derive(Clone)
+WfcSocketLink impl Debug	derive(Debug)
+WfcSocketLink impl Deserialize	derive(Deserialize)
+WfcSocketLink impl Eq	derive(Eq)
+WfcSocketLink impl PartialEq	derive(PartialEq)
+WfcSocketLink impl Serialize	derive(Serialize)
+WfcSockets	pub struct WfcSockets { pub east: String, pub south: String, pub west: String, pub north: String, pub up: String, pub down: String }
+WfcSockets impl Clone	derive(Clone)
+WfcSockets impl Debug	derive(Debug)
+WfcSockets impl Deserialize	derive(Deserialize)
+WfcSockets impl Eq	derive(Eq)
+WfcSockets impl PartialEq	derive(PartialEq)
+WfcSockets impl Serialize	derive(Serialize)
+WfcSockets::horizontal	pub fn horizontal(_: impl Into<String>, _: impl Into<String>, _: impl Into<String>, _: impl Into<String>) -> Self
+WfcSockets::with_vertical	pub fn with_vertical(mut self, _: impl Into<String>, _: impl Into<String>) -> Self
 WfcSpec	pub struct WfcSpec { pub model: WfcModel, pub size: GridSize, pub constraints: CellConstraints, pub seed: u64, pub options: WfcOptions }
 WfcSpec impl Clone	derive(Clone)
 WfcSpec impl Debug	derive(Debug)
 WfcSpec::new	pub fn new(_: WfcModel, _: GridSize, _: u64) -> Self
 WfcSpec::solve	pub fn solve(&self) -> Result<WfcGrid, WfcError>
+WfcSpec::solve_constrained	pub fn solve_constrained(&self, _: &crate::wfc_constraints::GlobalConstraints) -> Result<WfcGrid, crate::wfc_constraints::WfcConstraintError>
 WfcSpec::with_constraints	pub fn with_constraints(mut self, _: CellConstraints) -> Self
 WfcSpec::with_options	pub fn with_options(mut self, _: WfcOptions) -> Self
+WfcTileRecord	pub struct WfcTileRecord { pub name: String, pub weight: f64, pub sockets: WfcSockets }
+WfcTileRecord impl Clone	derive(Clone)
+WfcTileRecord impl Debug	derive(Debug)
+WfcTileRecord impl Deserialize	derive(Deserialize)
+WfcTileRecord impl PartialEq	derive(PartialEq)
+WfcTileRecord impl Serialize	derive(Serialize)
+WfcTileSetFile	pub struct WfcTileSetFile { pub format_version: u32, pub dimensions: u8, pub match_mode: String, pub tiles: Vec<WfcTileRecord>, pub connections: Vec<WfcSocketLink> }
+WfcTileSetFile impl Clone	derive(Clone)
+WfcTileSetFile impl Debug	derive(Debug)
+WfcTileSetFile impl Deserialize	derive(Deserialize)
+WfcTileSetFile impl PartialEq	derive(PartialEq)
+WfcTileSetFile impl Serialize	derive(Serialize)
+WfcTileSetFile::check_shape	pub fn check_shape(&self) -> Result<(), WfcTilesetError>
+WfcTileSetFile::compile	pub fn compile(&self) -> Result<CompiledTileset, WfcTilesetError>
+WfcTileSetFile::from_ron	pub fn from_ron(_: &str) -> Result<Self, String>
+WfcTileSetFile::new	pub fn new(_: u8, _: Vec<WfcTileRecord>) -> Self
+WfcTileSetFile::to_ron	pub fn to_ron(&self) -> Result<String, String>
+WfcTilesetError	pub enum WfcTilesetError { Invalid(String), Model(String), Contradiction, BacktrackLimit }
+WfcTilesetError impl Clone	derive(Clone)
+WfcTilesetError impl Debug	derive(Debug)
+WfcTilesetError impl Error	derive(Error)
+WfcTilesetError impl PartialEq	derive(PartialEq)
+WfcTilesetError::code	pub fn code(&self) -> &'static str
 WorldSnapshot	pub trait WorldSnapshot: Send + Sync { fn self_info(&self) -> Option<&SelfInfo>; fn ground(&self) -> Option<Arc<GroundData>>; fn entities(&self) -> &[SnapEntity]; fn table(&self, _: &str) -> Option<&Table>; .. }
 WorldSnapshot::biome	fn biome(&self) -> Option<Arc<crate::biome::BiomeWorld>> { .. }
 WorldSnapshot::colliders	fn colliders(&self, _: u32) -> &[ColliderBox] { .. }
@@ -959,7 +1150,7 @@ biome::ecs::biome_grass_handoff	pub fn biome_grass_handoff(_: &mut World, _: Loc
 biome::ecs::biome_world_for	pub fn biome_world_for(_: &mut World, _: Entity) -> (BiomeWorld, Vec<AreaProblem>)
 biome::ecs::capture_biomes	pub fn capture_biomes(_: &mut World, _: [f32; 4], _: &mut Vec<ProcDependency>) -> (BiomeWorld, Vec<AreaProblem>)
 biome::ecs::capture_biomes_with	pub fn capture_biomes_with(_: &mut World, _: [f32; 4], _: &mut Vec<ProcDependency>, _: bool) -> (BiomeWorld, Vec<AreaProblem>)
-biome::ecs::grass_rebake	pub fn grass_rebake(_: Option<Res<regia_terrain::grass::GrassMultipliers>>, _: Option<ResMut<GrassRebake>>, _: RebakeTerrains, _: Option<Res<crate::world::ProcGenTerrain>>, _: Local<bool>)
+biome::ecs::grass_rebake	pub fn grass_rebake(_: Option<Res<regia_terrain::grass::GrassMultipliers>>, _: Option<ResMut<GrassRebake>>, _: Option<ResMut<regia_scene::grass_cover::GrassCoverMap>>, _: RebakeTerrains, _: Option<Res<crate::world::ProcGenTerrain>>, _: Local<bool>)
 biome::ecs::load_def	pub fn load_def(_: &World, _: &str) -> Result<BiomeDef, (String, String)>
 biome::ecs::mark_readers_stale	pub fn mark_readers_stale(_: &mut World, _: &str) -> usize
 biome::entry_path	pub fn entry_path(_: &str, _: &str, _: &str) -> String
@@ -976,6 +1167,43 @@ biome::water::WaterField	pub use biome::WaterField
 biome::water::WaterLevel	pub use biome::WaterLevel
 biome::water::WaterOutlineLake	pub use biome::WaterOutlineLake
 biome::water::WaterSnap	pub use biome::WaterSnap
+botanic	pub mod botanic
+botanic::CROWN_AO_STRENGTH	pub const CROWN_AO_STRENGTH: f32
+botanic::CROWN_NORMAL_BLEND	pub const CROWN_NORMAL_BLEND: f32
+botanic::CardMesh	pub struct CardMesh { pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub uvs: Vec<[f32; 2]>, pub flutter: Vec<f32>, pub indices: Vec<u32> }
+botanic::CardMesh impl Clone	derive(Clone)
+botanic::CardMesh impl Debug	derive(Debug)
+botanic::CardMesh impl PartialEq	derive(PartialEq)
+botanic::CardParams	pub struct CardParams { pub shape: CardShape, pub fold: f32, pub curl: f32, pub twist: f32, pub cross_plane: f32, pub segments: u32 }
+botanic::CardParams impl Clone	derive(Clone)
+botanic::CardParams impl Copy	derive(Copy)
+botanic::CardParams impl Debug	derive(Debug)
+botanic::CardParams impl Default	impl Default for CardParams
+botanic::CardParams impl PartialEq	derive(PartialEq)
+botanic::CardShape	pub enum CardShape { Quad, Bough, Frond, Grass }
+botanic::CardShape impl Clone	derive(Clone)
+botanic::CardShape impl Copy	derive(Copy)
+botanic::CardShape impl Debug	derive(Debug)
+botanic::CardShape impl Eq	derive(Eq)
+botanic::CardShape impl PartialEq	derive(PartialEq)
+botanic::CardShape::parse	pub fn parse(_: &str) -> Self
+botanic::LookPreview	pub struct LookPreview { pub name: &'static str, pub png: Vec<u8>, pub stats: ShadeStats }
+botanic::LookPreview impl Clone	derive(Clone)
+botanic::LookPreview impl Debug	derive(Debug)
+botanic::LookPreview impl PartialEq	derive(PartialEq)
+botanic::ShadeStats	pub struct ShadeStats { pub reflected: f32, pub through: f32, pub sky_min: f32, pub sky_max: f32, pub coverage: u32 }
+botanic::ShadeStats impl Clone	derive(Clone)
+botanic::ShadeStats impl Copy	derive(Copy)
+botanic::ShadeStats impl Debug	derive(Debug)
+botanic::ShadeStats impl PartialEq	derive(PartialEq)
+botanic::bake_crown_light	pub fn bake_crown_light(_: &mut PlantMesh, _: f32, _: f32)
+botanic::build_card	pub fn build_card(_: &CardParams) -> CardMesh
+botanic::foliage_light	pub fn foliage_light(_: f32, _: f32, _: f32) -> [f32; 2]
+botanic::preview_pngs	pub fn preview_pngs() -> Vec<LookPreview>
+botanic::puff	pub fn puff(_: [f32; 3], _: [f32; 3], _: [f32; 3], _: f32) -> [f32; 3]
+botanic::shade_plant	pub fn shade_plant(_: &PlantMesh, _: [f32; 3], _: [f32; 3], _: f32, _: u32, _: u32) -> (ShadeStats, Vec<u8>)
+botanic::through_face	pub fn through_face(_: [f32; 3], _: [f32; 3]) -> f32
+botanic::transmission_tint	pub fn transmission_tint(_: [f32; 3]) -> [f32; 3]
 cook	pub mod cook
 cook::EditorOnlyStrip	pub struct EditorOnlyStrip { pub generators: Vec<Guid>, pub entities: usize }
 cook::EditorOnlyStrip impl Clone	derive(Clone)
@@ -1019,8 +1247,10 @@ data::GroundData	pub struct GroundData { pub rect: [f32; 4], pub map_size: [u32;
 data::GroundData impl Clone	derive(Clone)
 data::GroundData impl Debug	derive(Debug)
 data::GroundData impl PartialEq	derive(PartialEq)
+data::GroundData::aspect_at	pub fn aspect_at(&self, _: f32, _: f32) -> f32
 data::GroundData::capture	pub fn capture(_: &regia_terrain::TerrainMap, _: [f32; 4], _: u32) -> Self
 data::GroundData::capture_layers	pub fn capture_layers(&mut self, _: impl IntoIterator<Item = String>, _: impl Fn(&str, f32, f32, [f32; 2]) -> Option<f32>)
+data::GroundData::curvature_at	pub fn curvature_at(&self, _: f32, _: f32, _: f32) -> f32
 data::GroundData::height	pub fn height(&self, _: f32, _: f32) -> f32
 data::GroundData::layer_weight	pub fn layer_weight(&self, _: &str, _: f32, _: f32) -> Option<f32>
 data::GroundData::normal	pub fn normal(&self, _: f32, _: f32) -> [f32; 3]
@@ -1568,7 +1798,7 @@ plant::ExportJob	pub struct ExportJob { pub node: u32, pub mesh: Arc<PlantMesh>,
 plant::ExportJob impl Clone	derive(Clone)
 plant::ExportJob impl Debug	derive(Debug)
 plant::ExportJob impl PartialEq	derive(PartialEq)
-plant::ExportSettings	pub struct ExportSettings { pub lods: Vec<f32>, pub billboard: bool, pub lod_screen_size: Vec<f32>, pub shadow_lod: u32, pub collision: ExportCollision, pub name: String }
+plant::ExportSettings	pub struct ExportSettings { pub lods: Vec<f32>, pub billboard: bool, pub lod_screen_size: Vec<f32>, pub shadow_lod: u32, pub collision: ExportCollision, pub name: String, pub crown_light: bool }
 plant::ExportSettings impl Clone	derive(Clone)
 plant::ExportSettings impl Debug	derive(Debug)
 plant::ExportSettings impl Default	impl Default for ExportSettings
@@ -1610,7 +1840,7 @@ plant::PlantMesh::hash	pub fn hash(&self) -> [u8; 32]
 plant::PlantMesh::hash_into	pub fn hash_into(&self, _: &mut blake3::Hasher)
 plant::PlantMesh::slot_mut	pub fn slot_mut(&mut self, _: &str, _: SlotKind) -> &mut PlantMeshSlot
 plant::PlantMesh::triangles	pub fn triangles(&self) -> usize
-plant::PlantMeshSlot	pub struct PlantMeshSlot { pub material: String, pub kind: SlotKind, pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub uvs: Vec<[f32; 2]>, pub wind: Vec<[f32; 4]>, pub wind_pivot: Vec<[f32; 3]>, pub indices: Vec<u32> }
+plant::PlantMeshSlot	pub struct PlantMeshSlot { pub material: String, pub kind: SlotKind, pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub uvs: Vec<[f32; 2]>, pub wind: Vec<[f32; 4]>, pub wind_pivot: Vec<[f32; 3]>, pub indices: Vec<u32>, pub colors: Vec<[f32; 4]>, pub leaf_groups: Vec<u32> }
 plant::PlantMeshSlot impl Clone	derive(Clone)
 plant::PlantMeshSlot impl Debug	derive(Debug)
 plant::PlantMeshSlot impl PartialEq	derive(PartialEq)
@@ -1655,7 +1885,12 @@ plant::SlotKind impl Hash	derive(Hash)
 plant::SlotKind impl Ord	derive(Ord)
 plant::SlotKind impl PartialEq	derive(PartialEq)
 plant::SlotKind impl PartialOrd	derive(PartialOrd)
-plant::WrittenPlant	pub struct WrittenPlant { pub triangles_per_lod: Vec<usize>, pub bounds: ([f32; 3], [f32; 3]) }
+plant::WrittenImpostor	pub struct WrittenImpostor { pub grid: u32, pub cell: u32, pub atlas_side: u32, pub switch_distance_m: f32, pub textured_slots: u32, pub tinted_slots: u32 }
+plant::WrittenImpostor impl Clone	derive(Clone)
+plant::WrittenImpostor impl Copy	derive(Copy)
+plant::WrittenImpostor impl Debug	derive(Debug)
+plant::WrittenImpostor impl PartialEq	derive(PartialEq)
+plant::WrittenPlant	pub struct WrittenPlant { pub triangles_per_lod: Vec<usize>, pub bounds: ([f32; 3], [f32; 3]), pub impostor: Option<WrittenImpostor> }
 plant::WrittenPlant impl Clone	derive(Clone)
 plant::WrittenPlant impl Debug	derive(Debug)
 plant::WrittenPlant impl PartialEq	derive(PartialEq)
@@ -1823,6 +2058,36 @@ road::road_migration_sources	pub fn road_migration_sources() -> Vec<u32>
 road::road_of_migration_sources	pub fn road_of_migration_sources() -> Vec<u32>
 road::road_of_schema_fingerprint	pub fn road_of_schema_fingerprint() -> String
 road::road_schema_fingerprint	pub fn road_schema_fingerprint() -> String
+road_corridor	pub mod road_corridor
+road_corridor::MAX_ROAD_FILE_BYTES	pub const MAX_ROAD_FILE_BYTES: usize
+road_corridor::ResolvedRoadBranch	pub struct ResolvedRoadBranch { pub entity: Entity, pub road_asset: String, pub spline: Spline, pub transform: Option<Affine3A>, pub profile: CorridorProfile, pub junction_margin_m: f64 }
+road_corridor::ResolvedRoadBranch impl Clone	derive(Clone)
+road_corridor::ResolvedRoadBranch impl Debug	derive(Debug)
+road_corridor::ResolvedRoadCorridor	pub struct ResolvedRoadCorridor { pub branches: Vec<ResolvedRoadBranch>, pub road_revision_hash: String }
+road_corridor::ResolvedRoadCorridor impl Clone	derive(Clone)
+road_corridor::ResolvedRoadCorridor impl Debug	derive(Debug)
+road_corridor::RoadCorridorApplyOutcome	pub struct RoadCorridorApplyOutcome { pub resolved: ResolvedRoadCorridor, pub apply: CorridorApplyOutcome }
+road_corridor::RoadCorridorApplyOutcome impl Clone	derive(Clone)
+road_corridor::RoadCorridorApplyOutcome impl Debug	derive(Debug)
+road_corridor::RoadCorridorError	pub enum RoadCorridorError { NoProjectRoot { path: String }, InvalidRoadAssetPath { path: String, reason: String }, RoadAssetMissing { path: String, reason: String }, RoadAssetParse { path: String, reason: String }, RoadEntityNotFound { entity_bits: u64 }, NoMatchingRoadSplines { selector: String }, Corridor(CorridorError) }
+road_corridor::RoadCorridorError impl Clone	derive(Clone)
+road_corridor::RoadCorridorError impl Debug	derive(Debug)
+road_corridor::RoadCorridorError impl Error	derive(Error)
+road_corridor::RoadCorridorError impl PartialEq	derive(PartialEq)
+road_corridor::RoadCorridorError::code	pub fn code(&self) -> &'static str
+road_corridor::RoadCorridorPreviewOutcome	pub struct RoadCorridorPreviewOutcome { pub resolved: ResolvedRoadCorridor, pub evaluation: CorridorEvaluation }
+road_corridor::RoadCorridorPreviewOutcome impl Clone	derive(Clone)
+road_corridor::RoadCorridorPreviewOutcome impl Debug	derive(Debug)
+road_corridor::RoadCorridorRequest	pub struct RoadCorridorRequest { pub profile: CorridorProfile, pub road_asset: Option<String>, pub road_entities: Vec<Entity>, pub road_name: Option<String>, pub station_range_m: Option<[f64; 2]>, pub include_connected_roads: bool }
+road_corridor::RoadCorridorRequest impl Clone	derive(Clone)
+road_corridor::RoadCorridorRequest impl Debug	derive(Debug)
+road_corridor::RoadCorridorRequest impl Default	derive(Default)
+road_corridor::apply_road_corridor_to_world	pub fn apply_road_corridor_to_world(_: &mut World, _: Entity, _: Option<&Path>, _: &RoadCorridorRequest, _: &CorridorApplyOptions) -> Result<RoadCorridorApplyOutcome, RoadCorridorError>
+road_corridor::list_road_entities	pub fn list_road_entities(_: &World) -> Vec<(Entity, String, String)>
+road_corridor::load_road_profile_file	pub fn load_road_profile_file(_: &Path, _: &str) -> Result<(RoadProfile, String), RoadCorridorError>
+road_corridor::preview_road_corridor_in_world	pub fn preview_road_corridor_in_world(_: &World, _: Entity, _: Option<&Path>, _: &RoadCorridorRequest) -> Result<RoadCorridorPreviewOutcome, RoadCorridorError>
+road_corridor::resolve_road_corridor	pub fn resolve_road_corridor(_: &World, _: Option<&Path>, _: &RoadCorridorRequest) -> Result<ResolvedRoadCorridor, RoadCorridorError>
+road_corridor::road_metrics_from_profile	pub fn road_metrics_from_profile(_: &RoadProfile) -> CorridorRoadMetrics
 rot	pub mod rot
 rot::Rot	pub struct Rot(pub[f32; 4]);
 rot::Rot impl Clone	derive(Clone)
@@ -2167,9 +2432,60 @@ wfc::WfcError	pub use WfcError
 wfc::WfcGrid	pub use WfcGrid
 wfc::WfcModel	pub use WfcModel
 wfc::WfcOptions	pub use WfcOptions
+wfc::WfcRunStats	pub use WfcRunStats
 wfc::WfcSpec	pub use WfcSpec
 wfc::solve	pub fn solve(_: &WfcModel, _: GridSize, _: &CellConstraints, _: u64, _: &WfcOptions) -> Result<WfcGrid, WfcError>
 wfc::solve_cancellable	pub fn solve_cancellable(_: &WfcModel, _: GridSize, _: &CellConstraints, _: u64, _: &WfcOptions, _: &dyn Fn() -> bool) -> Result<WfcGrid, WfcError>
+wfc::solve_constrained	pub fn solve_constrained(_: &WfcModel, _: GridSize, _: &CellConstraints, _: &crate::wfc_constraints::GlobalConstraints, _: u64, _: &WfcOptions) -> Result<WfcGrid, crate::wfc_constraints::WfcConstraintError>
+wfc::solve_constrained_with_stats	pub fn solve_constrained_with_stats(_: &WfcModel, _: GridSize, _: &CellConstraints, _: &crate::wfc_constraints::GlobalConstraints, _: u64, _: &WfcOptions) -> Result<(WfcGrid, crate::wfc_constraints::WfcConstrainedStats), crate::wfc_constraints::WfcConstraintError>
+wfc::solve_with_stats	pub fn solve_with_stats(_: &WfcModel, _: GridSize, _: &CellConstraints, _: u64, _: &WfcOptions) -> Result<(WfcGrid, WfcRunStats), WfcError>
+wfc_block_repair	pub mod wfc_block_repair
+wfc_block_repair::BlockModifyContext	pub use BlockModifyContext
+wfc_block_repair::BlockWindow	pub use BlockWindow
+wfc_block_repair::block_windows	pub fn block_windows(_: GridSize, _: [usize; 3]) -> Vec<BlockWindow>
+wfc_block_repair::modify_block	pub fn modify_block(_: &BlockModifyContext<'_>, _: &WfcGrid, _: BlockWindow, _: u64, _: &dyn Fn() -> bool) -> Option<WfcGrid>
+wfc_block_repair::restore_block	pub fn restore_block(_: GridSize, _: &mut[TileId], _: BlockWindow, _: &[TileId])
+wfc_block_repair::save_block	pub fn save_block(_: GridSize, _: &[TileId], _: BlockWindow) -> Vec<TileId>
+wfc_constraints	pub mod wfc_constraints
+wfc_constraints::BorderConstraint	pub use BorderConstraint
+wfc_constraints::BorderSides	pub use BorderSides
+wfc_constraints::CountConstraint	pub use CountConstraint
+wfc_constraints::GlobalConstraints	pub use GlobalConstraints
+wfc_constraints::PathConnectivity	pub use PathConnectivity
+wfc_constraints::PathConstraint	pub use PathConstraint
+wfc_constraints::TileTagMap	pub use TileTagMap
+wfc_constraints::WfcConstrainedStats	pub use WfcConstrainedStats
+wfc_constraints::WfcConstraintError	pub use WfcConstraintError
+wfc_constraints::solve_constrained	pub fn solve_constrained(_: &WfcModel, _: GridSize, _: &CellConstraints, _: &GlobalConstraints, _: u64, _: &WfcOptions) -> Result<WfcGrid, WfcConstraintError>
+wfc_constraints::solve_constrained_cancellable	pub fn solve_constrained_cancellable(_: &WfcModel, _: GridSize, _: &CellConstraints, _: &GlobalConstraints, _: u64, _: &WfcOptions, _: &dyn Fn() -> bool) -> Result<(WfcGrid, WfcConstrainedStats), WfcConstraintError>
+wfc_constraints::solve_constrained_with_stats	pub fn solve_constrained_with_stats(_: &WfcModel, _: GridSize, _: &CellConstraints, _: &GlobalConstraints, _: u64, _: &WfcOptions) -> Result<(WfcGrid, WfcConstrainedStats), WfcConstraintError>
+wfc_constraints::tiles_and_exits_for_sockets	pub fn tiles_and_exits_for_sockets(_: &WfcTileSetFile, _: &[&str]) -> (Vec<TileId>, Vec<[bool; 6]>)
+wfc_constraints::tiles_and_exits_for_tile_specs	pub fn tiles_and_exits_for_tile_specs(_: &crate::wfc::TiledModel, _: &[crate::wfc::TileSpec], _: &[&str]) -> (Vec<TileId>, Vec<[bool; 6]>)
+wfc_constraints::verify_global_constraints	pub fn verify_global_constraints(_: &WfcGrid, _: Boundary, _: &GlobalConstraints) -> bool
+wfc_constraints::verify_path_constraint	pub fn verify_path_constraint(_: &WfcGrid, _: Boundary, _: &PathConstraint) -> bool
+wfc_tileset	pub mod wfc_tileset
+wfc_tileset::CompiledTileset	pub use CompiledTileset
+wfc_tileset::FixedCell	pub use FixedCell
+wfc_tileset::LevelOccupancy	pub use LevelOccupancy
+wfc_tileset::WFC_TILESET_FORMAT	pub const WFC_TILESET_FORMAT: &str
+wfc_tileset::WFC_TILESET_FORMAT_VERSION	pub const WFC_TILESET_FORMAT_VERSION: u32
+wfc_tileset::WFC_TILESET_SCHEMA_HASH	pub const WFC_TILESET_SCHEMA_HASH: &str
+wfc_tileset::WFC_TILESET_SUFFIX	pub const WFC_TILESET_SUFFIX: &str
+wfc_tileset::WfcGenerateRequest	pub use WfcGenerateRequest
+wfc_tileset::WfcGenerateResult	pub use WfcGenerateResult
+wfc_tileset::WfcGenerateStats	pub use WfcGenerateStats
+wfc_tileset::WfcSocketLink	pub use WfcSocketLink
+wfc_tileset::WfcSockets	pub use WfcSockets
+wfc_tileset::WfcTileRecord	pub use WfcTileRecord
+wfc_tileset::WfcTileSetFile	pub use WfcTileSetFile
+wfc_tileset::WfcTilesetError	pub use WfcTilesetError
+wfc_tileset::constraints_from_level	pub fn constraints_from_level(_: &CompiledTileset, _: GridSize, _: &[[usize; 3]], _: &str) -> Result<CellConstraints, WfcTilesetError>
+wfc_tileset::generate	pub fn generate(_: &WfcGenerateRequest<'_>) -> Result<WfcGenerateResult, WfcTilesetError>
+wfc_tileset::generate_constrained	pub fn generate_constrained(_: &WfcGenerateRequest<'_>, _: &GlobalConstraints) -> Result<(WfcGenerateResult, WfcConstrainedStats), WfcConstraintError>
+wfc_tileset::migrate_wfc_tileset	pub fn migrate_wfc_tileset(_: &[u8], _: u32) -> Result<Vec<u8>, String>
+wfc_tileset::wfc_tileset_file_version	pub fn wfc_tileset_file_version(_: &[u8]) -> Result<Option<u32>, String>
+wfc_tileset::wfc_tileset_migration_sources	pub fn wfc_tileset_migration_sources() -> Vec<u32>
+wfc_tileset::wfc_tileset_schema_fingerprint	pub fn wfc_tileset_schema_fingerprint() -> String
 world	pub mod world
 world::BakeError	pub type BakeError = (String, String)
 world::BakeTarget	pub struct BakeTarget { pub dir: PathBuf, pub guid: Guid, pub level: Option<regia_scene::level::LevelId> }

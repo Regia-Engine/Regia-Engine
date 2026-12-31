@@ -130,7 +130,7 @@ editor's session holds, counted the same way.
 | `editor.pie_net_key` | play | `{ key, down? }` | `{ client, key, down }` |
 | `editor.capture_viewport` | read | `{ client, width?, height? }` | `{ client, width, height, mime, png_base64, view, possessed, render_us }` |
 | `editor.hierarchy` | read | `{ client, root?, max_depth?, filter? }` | `{ roots, count, client }` |
-| `net.stats` | read | none | `{ role, now_ms, connections: [row], lines, clock_steps_back }` |
+| `net.stats` | read | none | `{ role, now_ms, connections: [row], pacing: [pacing row], lines, clock_steps_back, clock_rate, clock_rate_state, uplink_trims_unconfirmed, tables, prediction, shared_base }` |
 | `net.traffic` | read | none | `{ kinds: [kind row], total_out, total_in, messages, lines }` |
 
 `net.stats` and `net.traffic` work in any app that runs `NetSessionPlugin`, on a server: they read the loopback
@@ -148,9 +148,43 @@ not polling coalesce in one poll and do not trigger a step back (ADR-15913). A g
 it (a download queue on the way down delays the syncs too) is not counted and still slews. It is `null` on a server or
 an idle session.
 
+It also reports `clock_rate` and `clock_rate_state` (ADR-16869): `clock_rate` is the client clock filter's
+observed server tick progression rate relative to nominal (`1.0` nominal, down to `0.0` stalled;
+`NetClient::clock_rate`, `NetSession::clock_rate`), and `clock_rate_state` is `"nominal"`, `"slowed"` (advancing
+at `clock_rate` to match a slow host), or `"holding"` (advancing at `0x` without stepping backward while the
+estimate waits for a starved host to catch up; `NetClient::clock_rate_state`, `NetSession::clock_rate_state`).
+Both are `null` on a server, an idle session, or a client without a datagram transport.
+
+It also reports `uplink_trims_unconfirmed`: the client's input sends whose passive packet-pair capacity reading put
+the send over 80 % of the uplink with no standing queue behind it (under 25 ms of queue delay), so the reading did
+not trim the input redundancy (`NetClient::uplink_trims_unconfirmed`, ADR-16164). A count that grows on a link with
+random loss and no bottleneck is expected: there the reading comes from per-packet jitter, not from the path. A
+delivery probe's packet-train rate, or a standing queue, still trims at once. It is `null` on a server or an idle
+session.
+
 ```json
-{ "role": "client", "now_ms": 48210, "connections": [], "lines": [], "clock_steps_back": 1 }
+{ "role": "client", "now_ms": 48210, "connections": [], "lines": [], "clock_steps_back": 1,
+  "clock_rate": 1.0, "clock_rate_state": "nominal", "uplink_trims_unconfirmed": 0 }
 ```
+
+On a server, `net.stats` also reports `tables`: the row counts of the per-connection tables
+(`NetSession::table_sizes`). `session` is the session core (`peers`, `pending_links`, `links`, `replaced_links`,
+`link_tickets`, `peer_tickets`, `outgoing`, `closing`, `quiet_closes`, `events`, `admin_queue`,
+`auth_strike_blocks`); `transport` is the datagram server, `null` on a loopback session (`conns`, `session_peers`,
+`tick_peers`, `tokens`, `handshakes`, `early_inputs`, `send_governors`, `dormant`, `hold_claims`, `address_holds`,
+`resumes`, `admitted_nonces`, `password_backoff`, `events`, `reassembly_bytes`); then `deferred_links`,
+`quiet_links`, `loopback_clients`, `players`, `join_snapshots` and `server_events`. Every count follows the live
+and held peers (suspended players in their reconnect grace, closes still flushing), never the total of joins since
+start: a count that keeps rising under join and leave churn while the player count stays flat is a leak.
+`admitted_nonces` is a replay window, bounded at 4096. `tables` is `null` on a client or an idle session.
+`regia_net/tests/server_host_longrun.rs` churns a host through a compressed session and checks every count
+returns to zero once the last player leaves.
+
+`net.stats` also includes `shared_base`: the aggregated per-tick counters published into
+`NetSharedBaseStats` (`labels`, `tick`, `sends`, `steps`, `steps_total`, `distinct_bases`,
+`distinct_bases_max`, `max_bases`, `fallbacks`, `fallbacks_total`, `encode_bytes`,
+`encode_bytes_total`, `chain_reuses`, `chain_reuses_total`; ADR-17260), or `null` when no shared
+base has published counters. See [Net shared base (agents)](net-shared-base.md).
 
 A stats **row** is `{ label, peer, state, simulated, rtt_ms, jitter_ms, loss_out, loss_in, bytes_out_per_s,
 bytes_in_per_s, packets_per_s, bytes_out, bytes_in, corrections_per_s, interp_delay_ms }`. `out` is client to
@@ -159,6 +193,20 @@ server, `in` is server to client. Rates are over the last full second of the ses
 fraction of messages the conditioner dropped (reliable messages are resent, never lost, so loss shows on the
 unreliable ones). `corrections_per_s` (spec 73) and `interp_delay_ms` (spec 74) are `null` for session-level
 clients: they have no predicted or interpolated entities.
+
+A **pacing row** is `{ peer, bytes_per_second, burst_bytes, paced_bytes, pacing_delay_ms }`, one per datagram
+link the game limited with `NetSession::set_link_pacing` (or `NetServer::set_peer_pacing`): `peer` is the
+server's peer id, or `null` for a client's link to its server. `paced_bytes` counts the packet-body bytes sent
+under the limit (the unit the limit counts), and `pacing_delay_ms` is the session-clock time the limit held
+data that was ready to leave. The list is empty when no link has a limit; loopback and simulated clients have
+no transport and never appear. See [Per-peer send limits](net-peer-pacing.md).
+
+```json
+{"id":1,"method":"net.stats","params":{}}
+```
+
+returns, on a server that paced peer 2 at 64 KB/s, a `pacing` list like
+`[{"peer":2,"bytes_per_second":65536,"burst_bytes":16384,"paced_bytes":1048602,"pacing_delay_ms":15210}]`.
 
 A **kind row** is `{ kind, packets_out, bytes_out, packets_in, bytes_in, share }`. Kinds are the session
 messages: `hello`, `welcome`, `refused`, `level_ready`, `join_removed`, `join_records`, `in_game`,
@@ -467,12 +515,74 @@ kept frames, `calls` messages targeted at it, `records` state records about it).
 - Names of message types and component fields inside a payload or a state-record body: the tree shows their
   sizes and the entity, not the game's field names.
 
+## Rules transfer
+
+When a client joins a host (or when the host changes gameplay rules mid-match via rotation, map vote, or live
+edits), the host serializes its resolved gameplay rules as canonical plain data and sends them reliably in
+bounded 16 KiB chunks over the session control stream before the client enters `in_game` (or before the
+scheduled `apply_tick` mid-match; ADR-17231). The client checks the configured byte cap
+(`session.rules_transfer_max_bytes`, default `1048576` = 1 MiB) before allocating, verifies the 256-bit
+BLAKE3 payload digest before calling the game's apply hook (`SessionRules::apply_rules` or Lua
+`on_apply_rules`), recomputes its local rules hash, and keeps client prediction armed once both hashes match.
+
+- **Legacy clients.** Clients whose `Hello` omits the rules-transfer capability trailer (wire version `0`)
+  never receive `RulesBegin` or `RulesChunk` and keep the existing join and prediction fallback without
+  crashing. Clients receiving an unrecognized rules-transfer wire version stay connected and fall back cleanly.
+- **Refusal and integrity errors.** If the game refuses to apply (for example `missing_content` or an
+  incompatible schema version), or if a transfer is corrupted, truncated, or oversize, the client stays
+  connected, emits one typed `RulesMismatchEvent` (never repeated per tick), logs one structured
+  `net.rules_mismatch` warning with both hashes and the reason, keeps the existing prediction fallback
+  (`session.predict_on_rules_mismatch`), and reports `"state": "rules_mismatch"` in `net.rules_transfer`,
+  `session.state.rules_transfer`, and `net.play_feel.rules_transfer`.
+- **Mid-match switches.** `NetSession::broadcast_rules(payload, apply_tick)` delivers the chunked payload
+  ahead of `apply_tick`; host (`ServerSessionEvent::RulesActivated`) and clients
+  (`ClientSessionEvent::RulesReceived` -> `RulesApplied`) activate the new rules on the exact same simulation
+  tick.
+
+| Method | Mode | Params | Returns |
+|---|---|---|---|
+| `net.rules_transfer` | read | `{}` | `{ role, state, reason, local_rules_hash, remote_rules_hash, transfer_id, bytes_received, total_bytes, apply_tick, max_bytes, wire_version, transfers_completed, transfers_rejected }` |
+
+`state` is one of `idle`, `pending`, `synced`, or `rules_mismatch`. `local_rules_hash` and `remote_rules_hash`
+are fixed-width 64-bit hex strings (`"0x..."`) or `null`.
+
+```json
+{ "method": "net.rules_transfer", "params": {} }
+```
+
+Example reply after a client refuses an incompatible rule set:
+
+```json
+{
+  "role": "client",
+  "state": "rules_mismatch",
+  "reason": "missing_content",
+  "local_rules_hash": "0x1111222233334444",
+  "remote_rules_hash": "0xaaaabbbbccccdddd",
+  "transfer_id": 1,
+  "bytes_received": 512,
+  "total_bytes": 512,
+  "apply_tick": 0,
+  "max_bytes": 1048576,
+  "wire_version": 1,
+  "transfers_completed": 0,
+  "transfers_rejected": 1
+}
+```
+
+### Rules transfer errors
+
+| Code | Meaning |
+|---|---|
+| `rules_transfer_bad_params` | `net.rules_transfer` was passed an unknown parameter or non-object params; pass `{}`. |
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
 One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
 
 ```json
+net.rules_transfer
 net.stats
 net.traffic
 play.frame {"max_height": 360, "max_width": 640}

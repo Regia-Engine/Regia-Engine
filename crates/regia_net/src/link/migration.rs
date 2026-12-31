@@ -9,6 +9,8 @@
 //! A game must register every piece of simulation state it needs after migration. Rendering,
 //! sockets and per-connection baselines are rebuilt locally.
 
+mod routes;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -39,7 +41,8 @@ pub type MigrationSocketBinder = Arc<dyn Fn(SocketAddr) -> std::io::Result<LinkS
 #[derive(Debug, Clone)]
 pub struct MigrationConfig {
     /// Address at which this client can become a host. Clients must choose a nonzero port;
-    /// the address advertised to other players is the address the original host observed.
+    /// direct migration advertises the address the original host observed. With a relay,
+    /// this socket is reserved and announced through its join code.
     pub listen_addr: SocketAddr,
     /// Successor count, budget and full-state cadence.
     pub journal: JournalConfig,
@@ -58,9 +61,8 @@ impl Default for MigrationConfig {
 }
 
 struct Endpoint {
-    end: Mutex<Box<dyn LinkEnd>>,
+    end: super::SharedEnd,
     world: World,
-    armed_clock: Option<(u64, u64, u32)>,
 }
 
 impl Endpoint {
@@ -70,9 +72,8 @@ impl Endpoint {
         scratch.insert_resource(NetMode::Client);
         ensure_resources(&mut scratch);
         Self {
-            end: Mutex::new(end),
+            end: std::sync::Arc::new(Mutex::new(end)),
             world: scratch,
-            armed_clock: None,
         }
     }
     fn receive(&mut self, now: u64) -> Vec<super::LinkEvent> {
@@ -92,6 +93,7 @@ impl Endpoint {
 pub struct NetLinkMigration {
     config: MigrationConfig,
     requested_listen_addr: SocketAddr,
+    routes: routes::Routes,
     generation: Option<u64>,
     binder: MigrationSocketBinder,
     host: Option<JournalHost>,
@@ -135,6 +137,7 @@ impl NetLinkMigration {
         Self {
             config,
             requested_listen_addr,
+            routes: routes::Routes::default(),
             generation: None,
             binder,
             host: None,
@@ -154,6 +157,17 @@ impl NetLinkMigration {
             refusal: None,
             refused: 0,
         }
+    }
+
+    /// Reserves each appointed successor's future game socket with this relay. Its registrar
+    /// stays alive through promotion; resume attempts use ICE checks and relay fallback.
+    /// The listen port must be nonzero, as for direct migration.
+    pub fn with_relay(mut self, relay: SocketAddr) -> Self {
+        if self.routes.relay != Some(relay) {
+            self.routes.disarm();
+            self.routes.relay = Some(relay);
+        }
+        self
     }
 
     /// Supplies join data for the original host to return as a client after isolation.
@@ -253,6 +267,7 @@ impl NetLinkMigration {
         if link.migration_stopped {
             return;
         }
+        self.routes.update(now);
         if let Some(end) = link.end.as_ref() {
             let end = super::lock(end);
             if end.is_server() {
@@ -276,7 +291,8 @@ impl NetLinkMigration {
                 };
                 let server = end.local_addr().unwrap_or(self.config.listen_addr);
                 drop(end);
-                link.end = None;
+                link.clear_end();
+                self.routes.disarm();
                 link.resume = Some(super::ResumePlan {
                     server,
                     opts: link.options.clone(),
@@ -325,22 +341,41 @@ impl NetLinkMigration {
         if !self.client.set_appointed(self.successor.is_successor()) {
             self.refuse("ecs_migration_identity");
         }
+        if self.successor.is_successor()
+            && let Some(key) = self.client.promotion_key()
+        {
+            match self
+                .routes
+                .reserve(key, self.config.listen_addr, &self.binder, now)
+            {
+                Ok(Some(route)) => {
+                    self.pending_announcement = None;
+                    if let Err(error) = self.client.set_route(route) {
+                        self.refuse(error.code());
+                    }
+                }
+                Ok(None) => {}
+                Err(code) => self.refuse(code),
+            }
+        }
         if let Some(armed) = self.armed.as_mut() {
             for event in armed.receive(now) {
                 if let super::LinkEvent::Resumed { peer, .. } = event {
                     self.client.peer_resumed(now, peer);
                 }
             }
-            if let Some((at, tick, hz)) = armed.armed_clock {
-                let target = tick.saturating_add(now.saturating_sub(at).saturating_mul(u64::from(hz)) / 1000);
-                lock_mut(&mut armed.end).idle_tick(target);
-            }
+            // Waiting for quorum advances transport time only. No simulation ran.
             armed.flush(now);
         }
         let heard = link
             .end
             .as_ref()
             .map_or(HostLink::gone(), |end| super::lock(end).host_link());
+        // A follower that could not send across the host loss found nobody on its first pass:
+        // go round the roster again while the lost host stays silent and the seats are held.
+        if self.attempt.is_none() {
+            self.client.retry_roster(now, heard);
+        }
         let waiting = self
             .promotion_retry
             .is_some_and(|(at, until)| now < until && heard.last_heard_ms <= at);
@@ -356,15 +391,32 @@ impl NetLinkMigration {
                 HandoffAction::Arm(_) | HandoffAction::Promote(_) | HandoffAction::Commit
             );
             let resume = matches!(&action, HandoffAction::Resume(_));
-            if let Err(code) = self.act(action, link, world, now) {
+            if let Err(code) = self.act(action, link, world) {
                 if promotion {
                     self.armed = None;
                     self.plan = None;
+                    self.routes.disarm();
                     self.promotion_retry = self.client.promotion_failed(now).map(|until| (now, until));
                 }
                 if resume {
                     self.client.resume_failed(now);
                 }
+                self.refuse(code);
+            }
+        }
+        match self.routes.resolved(now) {
+            Ok(Some((socket, addr, target))) => {
+                if let Err(code) = self.open_resume(socket, addr, target, link, world) {
+                    self.routes.cancel_attempt();
+                    self.client.resume_failed(now);
+                    self.refuse(code);
+                }
+            }
+            Ok(None) => {}
+            Err(code) => {
+                self.routes.cancel_attempt();
+                self.attempt = None;
+                self.client.resume_failed(now);
                 self.refuse(code);
             }
         }
@@ -384,6 +436,7 @@ impl NetLinkMigration {
             if let Some(peer) = accepted {
                 if let Some(attempt) = self.attempt.take() {
                     self.client.resumed(now, peer);
+                    self.routes.accepted();
                     self.pending_announcement = None;
                     self.successor = JournalSuccessor::new(Snapshot::default());
                     // Discard all state buffered from the old server before accepting rollback.
@@ -394,7 +447,7 @@ impl NetLinkMigration {
                     crate::recorder::playback::reset_client_world(world);
                     world.insert_resource(LocalPeer(Some(peer)));
                     world.resource_mut::<NetNode>().inbox = attempt.world.resource::<NetNode>().inbox.clone();
-                    link.end = Some(attempt.end);
+                    link.replace_end(attempt.end);
                     if let Some(plan) = self.next_resume.take() {
                         link.options = plan.opts.clone();
                         link.resume = Some(plan);
@@ -416,6 +469,7 @@ impl NetLinkMigration {
                 }
             } else if ended {
                 self.attempt = None;
+                self.routes.cancel_attempt();
                 self.client.resume_failed(now);
             }
         }
@@ -431,13 +485,16 @@ impl NetLinkMigration {
         }
     }
 
-    fn act(
-        &mut self,
-        action: HandoffAction,
-        link: &mut NetLink,
-        world: &mut World,
-        now: u64,
-    ) -> Result<(), String> {
+    fn next_tick(&self) -> Result<u64, String> {
+        // Capture runs after the fixed step. Its tick has already been simulated.
+        self.successor
+            .applied_tick()
+            .and_then(|t| t.checked_add(1))
+            .filter(|t| u32::try_from(*t).is_ok())
+            .ok_or_else(|| "ecs_migration_tick".into())
+    }
+
+    fn act(&mut self, action: HandoffAction, link: &mut NetLink, world: &mut World) -> Result<(), String> {
         match action {
             HandoffAction::Arm(mut plan) | HandoffAction::Promote(mut plan) => {
                 self.successor.world().prepare_plan(&mut plan)?;
@@ -445,21 +502,21 @@ impl NetLinkMigration {
                 if !self.successor.promotable() {
                     return Err("ecs_migration_not_warm".into());
                 }
-                let socket = (self.binder)(self.config.listen_addr).map_err(|_| "ecs_migration_bind")?;
+                let socket = match plan.route {
+                    crate::handoff::SuccessorRoute::Direct(_) => {
+                        (self.binder)(self.config.listen_addr).map_err(|_| "ecs_migration_bind")?
+                    }
+                    crate::handoff::SuccessorRoute::Relay { .. } => self
+                        .routes
+                        .take_reserved(plan.route, plan.identity.public())
+                        .ok_or("handoff_route_pending")?,
+                };
                 let end = link.end.as_ref().ok_or("ecs_migration_no_client")?;
-                let end = super::lock(end).promoted(
-                    socket,
-                    &plan,
-                    &link.options,
-                    self.successor.applied_tick().unwrap_or(0),
-                )?;
-                let mut armed = Endpoint::new(end, world);
-                armed.armed_clock = Some((
-                    now,
-                    self.successor.applied_tick().unwrap_or(0),
-                    link.options.tick_rate_hz.max(1),
-                ));
-                self.armed = Some(armed);
+                let mut end = super::lock(end).promoted(socket, &plan, &link.options, self.next_tick()?)?;
+                if let crate::handoff::SuccessorRoute::Relay { relay, .. } = plan.route {
+                    end.add_relay_ip(relay.ip());
+                }
+                self.armed = Some(Endpoint::new(end, world));
                 self.plan = Some(*plan);
                 if self.client.is_host() {
                     self.commit(link, world)?;
@@ -469,48 +526,69 @@ impl NetLinkMigration {
             HandoffAction::Disarm => {
                 self.armed = None;
                 self.plan = None;
+                self.routes.disarm();
             }
             HandoffAction::Resume(target) => {
-                let mut opts = link.options.clone();
-                opts.server_key = Some(target.server_key);
-                opts.crypto = crate::CryptoMode::Required;
-                opts.known_hosts = None;
+                self.attempt = None;
+                self.routes.cancel_attempt();
                 let bind = SocketAddr::new(self.config.listen_addr.ip(), 0);
                 let socket = (self.binder)(bind).map_err(|_| "ecs_migration_bind")?;
-                let plan = link.resume.as_ref().ok_or("ecs_migration_no_client")?;
-                let mut end = (plan.open)(
-                    socket,
-                    target.addr,
-                    &opts,
-                    Some(Rejoin {
-                        ticket: target.ticket,
-                        credential: None,
-                    }),
-                    Some(super::AttemptOptions {
-                        timeout_ms: target.takeover_ms,
-                        handshake_resend_ms: Some(crate::handoff::HANDOFF_HANDSHAKE_RESEND_MS),
-                    }),
-                )
-                .map_err(|e| e.code().to_owned())?;
-                if let Some(tap) = &link.capture {
-                    end.set_capture(Some(tap.clone()));
+                if matches!(target.route, crate::handoff::SuccessorRoute::Relay { .. }) {
+                    self.routes.start(socket, target)?;
+                } else {
+                    self.open_resume(socket, target.addr, target, link, world)?;
                 }
-                self.attempt = Some(Endpoint::new(end, world));
-
-                let mut next = plan.clone();
-                next.server = target.addr;
-                next.opts = opts;
-                next.ticket = Some(target.ticket);
-                next.credential = None;
-                // Install the new resume plan only after the attempt is accepted (below).
-                self.next_resume = Some(next);
             }
             HandoffAction::StayWithHost | HandoffAction::ReturnToHost => {
                 self.attempt = None;
+                self.routes.cancel_attempt();
                 self.next_resume = None;
             }
         }
-        let _ = now;
+        Ok(())
+    }
+
+    fn open_resume(
+        &mut self,
+        socket: LinkSocket,
+        addr: SocketAddr,
+        target: crate::handoff::ResumeTarget,
+        link: &mut NetLink,
+        world: &World,
+    ) -> Result<(), String> {
+        let mut opts = link.options.clone();
+        opts.server_key = Some(target.server_key);
+        opts.crypto = crate::CryptoMode::Required;
+        opts.known_hosts = None;
+        let plan = link.resume.as_ref().ok_or("ecs_migration_no_client")?;
+        let mut end = (plan.open)(
+            socket,
+            addr,
+            &opts,
+            Some(Rejoin {
+                ticket: target.ticket,
+                credential: None,
+            }),
+            Some(super::AttemptOptions {
+                timeout_ms: target.takeover_ms,
+                handshake_resend_ms: Some(crate::handoff::HANDOFF_HANDSHAKE_RESEND_MS),
+            }),
+        )
+        .map_err(|e| e.code().to_owned())?;
+        if let Some(tap) = &link.capture {
+            end.set_capture(Some(tap.clone()));
+        }
+        self.attempt = Some(Endpoint::new(end, world));
+        let mut next = plan.clone();
+        next.server = addr;
+        next.opts = opts;
+        next.ticket = Some(target.ticket);
+        next.credential = None;
+        if matches!(target.route, crate::handoff::SuccessorRoute::Relay { .. }) {
+            // The path controller refreshes this socket's mapping; reconnects reuse that socket.
+            next.opener = None;
+        }
+        self.next_resume = Some(next);
         Ok(())
     }
 
@@ -518,11 +596,9 @@ impl NetLinkMigration {
         if !self.successor.promotable() {
             return Err("ecs_migration_not_warm".into());
         }
+        let tick = self.next_tick()?;
         let plan = self.plan.as_ref().ok_or("ecs_migration_no_plan")?;
         let armed = self.armed.as_mut().ok_or("ecs_migration_no_plan")?;
-        let tick = lock_mut(&mut armed.end)
-            .simulation_tick()
-            .max(self.successor.applied_tick().unwrap_or(0));
         self.successor
             .world()
             .restore(world, plan.own_peer, plan.host_seat, tick)?;
@@ -539,8 +615,15 @@ impl NetLinkMigration {
         }
         crate::runtime::server_add_peer(world, plan.host_seat);
         crate::resume::server_peer_dormant(world, plan.host_seat);
+        // A resumed peer can send a complete frame before the final vote arrives.
+        // Its transport has already acknowledged it, so move it with the connection.
+        world
+            .resource_mut::<NetNode>()
+            .inbox
+            .append(&mut armed.world.resource_mut::<NetNode>().inbox);
+        lock_mut(&mut armed.end).reanchor_clients();
         if let Some(armed) = self.armed.take() {
-            link.end = Some(armed.end);
+            link.replace_end(armed.end);
         }
         link.resume = None;
         link.reconnecting = None;
@@ -548,6 +631,7 @@ impl NetLinkMigration {
         self.previous = None;
         self.last_capture = None;
         let epoch = plan.epoch;
+        self.routes.became_host();
         self.make_host(Some(epoch));
         Ok(())
     }
@@ -723,6 +807,9 @@ pub(super) fn pump_client<G: NetGame<Message = NetFrame>>(
 
 impl NetLinkMigration {
     fn flush_announcements(&mut self, mut send: impl FnMut(&[u8]) -> Result<(), crate::SendError>) {
+        if self.routes.waiting() {
+            return;
+        }
         while let Some(bytes) = self
             .pending_announcement
             .take()
@@ -745,10 +832,12 @@ pub(super) fn prepare(world: &mut World) {
         let mut adapter = world.resource_mut::<NetLinkMigration>();
         if adapter.generation != Some(generation) {
             let host_open = adapter.host_open.take();
+            let relay = adapter.routes.relay;
             let mut config = adapter.config.clone();
             config.listen_addr = adapter.requested_listen_addr;
             *adapter = NetLinkMigration::with_binder(config, adapter.binder.clone());
             adapter.host_open = host_open;
+            adapter.routes.relay = relay;
             adapter.generation = Some(generation);
         }
     }

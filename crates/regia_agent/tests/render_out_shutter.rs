@@ -271,7 +271,7 @@ fn adapter_available() -> bool {
 /// A fresh headless app showing `look`; runs `jobs` through the agent and returns the outcome and
 /// the project dir (removed by the caller once the files are read).
 fn run(tag: &str, look: Look, jobs: Vec<(&'static str, Value)>, shape: Shape) -> (Outcome, PathBuf) {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-shutter-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-shutter-{tag}"));
     let out = project.join("out");
 
     let mut app = App::new();

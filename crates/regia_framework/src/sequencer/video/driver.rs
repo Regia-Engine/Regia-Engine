@@ -502,6 +502,10 @@ fn drive_section(
     if !opening {
         let moved = t_ns as f64 / 1e9 - running.last_ns as f64 / 1e9;
         let rewound = moved < 0.0;
+        if rewound {
+            // The cooldown is measured on this clock: one counted from ahead of it never ends.
+            running.last_resync = running.last_resync.min(source_time);
+        }
         if rewound || moved > FORWARD_SEEK {
             running.status.seeks += 1;
             running.audio_anchor = None;

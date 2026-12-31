@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The CLI steps of the book's "Package a build" tutorial as a doc test (ADR-9810, AGENTS.md
 //! rule 8): the test reads `book/tutorials/package-a-build.md` at run time, takes the `regia ...`
-//! and `cd ...` lines of its `sh` fences (`regia_test_utils::tutorial`) and runs them, in page
+//! and `cd ...` lines of its `sh` fences (`regia_agent::tutorial`) and runs them, in page
 //! order, through the real `regia` binary in a scratch folder. The page's `regia agent call`
 //! steps run against a headless editor in `regia_editor`'s `book_tutorials` test.
 //!
@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+use regia_agent::tutorial::{TutorialStep, tutorial_steps};
 use regia_test_utils::process::output_within;
-use regia_test_utils::tutorial::{TutorialStep, read_page, tutorial_steps};
+use regia_test_utils::tutorial::read_page;
 use regia_test_utils::unique_temp_dir;
 
 /// The longest wait for one command that stopped making progress.

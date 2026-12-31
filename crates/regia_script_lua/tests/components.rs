@@ -7,7 +7,9 @@ mod common;
 
 use common::{TestWorld, host, mod_files};
 use regia_core::math::Vec3;
-use regia_script_lua::{LuaComponent, LuaLimits, LuaMods, ModStatus, ModWorld, ScriptValue};
+#[cfg(feature = "ecs")]
+use regia_script_lua::LuaComponent;
+use regia_script_lua::{LuaLimits, LuaMods, ModStatus, ModWorld, ScriptValue};
 
 /// A mod whose `mover` component declares every property type.
 const MOVER: &str = r#"
@@ -476,9 +478,64 @@ fn component_on_update_scan_is_charged_inside_its_own_call() {
         "an empty carrier set must not accumulate scan charges across frames"
     );
 
+    // 3_500 Lua 5.1 instructions can cross the 10_000 margin below. The same loop in
+    // interrupt units does not: one back-edge charges 1. The Luau block proves the
+    // property in that unit (one call's cost fits a budget of that size, and the next
+    // call starts at zero). The search stays a Lua 5.1 instruction measurement.
+    #[cfg(feature = "luau")]
+    {
+        let body = r#"
+            ticks = 0
+            regia.component("tick", {
+                props = { n = { type = "number", default = 0 } },
+                on_update = function(e, dt)
+                    local i = 0
+                    while i < 20000 do i = i + 1 end
+                    ticks = ticks + 1
+                end,
+            })
+            function on_start()
+                regia.spawn("e", regia.vec3(0, 0, 0)):add("tick")
+            end
+        "#;
+        let wide = LuaLimits {
+            instruction_budget: 50_000_000,
+            ..LuaLimits::default()
+        };
+        let mut measured = LuaMods::new(1, wide);
+        let mut measured_world = TestWorld::default();
+        measured
+            .load(mod_files("tick", "1.0.0", body), &mut measured_world)
+            .expect("loads");
+        measured.call_update(&mut measured_world, 0.016);
+        let used = measured.get("tick").expect("loaded").counters().last_instructions;
+        assert!(used > 10_000, "the loop is charged, used {used}");
+        let tight = LuaLimits {
+            instruction_budget: used,
+            ..LuaLimits::default()
+        };
+        let mut mods = LuaMods::new(1, tight);
+        let mut world = TestWorld::default();
+        mods.load(mod_files("tick", "1.0.0", body), &mut world)
+            .expect("loads");
+        mods.call_update(&mut world, 0.016);
+        mods.call_update(&mut world, 0.016);
+        assert!(
+            mods.get("tick").expect("loaded").is_active(),
+            "a second call starts a new budget"
+        );
+        let outcome = mods
+            .run_chunk(&mut world, Some("tick"), "return ticks")
+            .expect("reads ticks");
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.results, vec![ScriptValue::Number(2.0)]);
+    }
+
     // Measure the scan, then give a hook a budget the scan fills exactly so the next
     // frame used to trip on the leftover counter.
-    let probe = r#"
+    #[cfg(not(feature = "luau"))]
+    {
+        let probe = r#"
         regia.component("tick", {
             props = { n = { type = "number", default = 0 } },
             on_update = function(e, dt) end,
@@ -487,27 +544,27 @@ fn component_on_update_scan_is_charged_inside_its_own_call() {
             regia.spawn("e", regia.vec3(0, 0, 0)):add("tick")
         end
     "#;
-    let mut probe_mods = host();
-    let mut probe_world = TestWorld::default();
-    probe_mods
-        .load(mod_files("tick", "1.0.0", probe), &mut probe_world)
-        .expect("probe loads");
-    probe_mods.call_update(&mut probe_world, 0.016);
-    let scan = probe_mods
-        .get("tick")
-        .expect("probe")
-        .counters()
-        .last_instructions;
-    assert!(scan > 0, "the scan is charged inside the call");
-    let budget = scan + 10 * 1000;
-    let limits = LuaLimits {
-        instruction_budget: budget,
-        ..LuaLimits::default()
-    };
-    let mut filled = None;
-    for steps in (1_500..3_500).step_by(25) {
-        let body = format!(
-            r#"
+        let mut probe_mods = host();
+        let mut probe_world = TestWorld::default();
+        probe_mods
+            .load(mod_files("tick", "1.0.0", probe), &mut probe_world)
+            .expect("probe loads");
+        probe_mods.call_update(&mut probe_world, 0.016);
+        let scan = probe_mods
+            .get("tick")
+            .expect("probe")
+            .counters()
+            .last_instructions;
+        assert!(scan > 0, "the scan is charged inside the call");
+        let budget = scan + 10 * 1000;
+        let limits = LuaLimits {
+            instruction_budget: budget,
+            ..LuaLimits::default()
+        };
+        let mut filled = None;
+        for steps in (1_500..3_500).step_by(25) {
+            let body = format!(
+                r#"
                 ticks = 0
                 regia.component("tick", {{
                     props = {{ n = {{ type = "number", default = 0 }} }},
@@ -521,39 +578,40 @@ fn component_on_update_scan_is_charged_inside_its_own_call() {
                     regia.spawn("e", regia.vec3(0, 0, 0)):add("tick")
                 end
             "#
-        );
-        let mut mods = LuaMods::new(1, limits);
-        let mut world = TestWorld::default();
-        if mods.load(mod_files("tick", "1.0.0", &body), &mut world).is_err() {
-            continue;
+            );
+            let mut mods = LuaMods::new(1, limits);
+            let mut world = TestWorld::default();
+            if mods.load(mod_files("tick", "1.0.0", &body), &mut world).is_err() {
+                continue;
+            }
+            mods.call_update(&mut world, 0.016);
+            let module = mods.get("tick").expect("loaded");
+            if !module.is_active() {
+                continue;
+            }
+            let used = module.counters().last_instructions;
+            if used + scan > budget {
+                filled = Some((steps, mods, world));
+                break;
+            }
         }
+        let (steps, mut mods, mut world) = filled.expect("a loop length that fills the instruction budget");
+        assert!(
+            mods.get("tick").expect("loaded").is_active(),
+            "steps {steps} stayed inside the budget"
+        );
         mods.call_update(&mut world, 0.016);
         let module = mods.get("tick").expect("loaded");
-        if !module.is_active() {
-            continue;
-        }
-        let used = module.counters().last_instructions;
-        if used + scan > budget {
-            filled = Some((steps, mods, world));
-            break;
-        }
+        assert!(
+            module.is_active(),
+            "the next frame still runs a hook that used the whole budget (steps {steps})"
+        );
+        let outcome = mods
+            .run_chunk(&mut world, Some("tick"), "return ticks")
+            .expect("reads ticks");
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.results, vec![ScriptValue::Number(2.0)]);
     }
-    let (steps, mut mods, mut world) = filled.expect("a loop length that fills the instruction budget");
-    assert!(
-        mods.get("tick").expect("loaded").is_active(),
-        "steps {steps} stayed inside the budget"
-    );
-    mods.call_update(&mut world, 0.016);
-    let module = mods.get("tick").expect("loaded");
-    assert!(
-        module.is_active(),
-        "the next frame still runs a hook that used the whole budget (steps {steps})"
-    );
-    let outcome = mods
-        .run_chunk(&mut world, Some("tick"), "return ticks")
-        .expect("reads ticks");
-    assert!(outcome.ok, "{outcome:?}");
-    assert_eq!(outcome.results, vec![ScriptValue::Number(2.0)]);
 }
 
 #[test]
@@ -575,6 +633,7 @@ fn a_declaration_error_disables_the_mod() {
 }
 
 /// End-to-end check: edited props survive a scene round trip, then a hot reload.
+#[cfg(feature = "ecs")]
 #[test]
 fn agent_methods_read_and_merge_component_props() {
     use regia_agent::extension::AgentExtension;
@@ -720,6 +779,7 @@ fn agent_methods_read_and_merge_component_props() {
 }
 
 /// End-to-end check: edited props survive a scene round trip, then a hot reload.
+#[cfg(feature = "ecs")]
 #[test]
 fn scene_round_trip_keeps_edited_props_then_reload_reconciles() {
     use regia_app::prelude::{App, Entity};

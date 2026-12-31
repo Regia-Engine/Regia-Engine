@@ -10,6 +10,8 @@
 //!   conversions, with [`tick::TickRate`] for a host that runs another rate.
 //! - [`fpu`]: the FTZ/DAZ guard that puts a sim thread's floating-point environment back to the
 //!   IEEE default at sim-thread start.
+//! - [`par`]: the ordered parallel map and fold over caller-fixed chunks, bit-identical for any
+//!   worker count, with the FTZ/DAZ guard at every chunk (ADR-16119).
 //! - [`float`]: `det_min`, `det_max`, `det_clamp` and `canonical`: float `min`/`max`/`clamp` with one
 //!   zero sign and one NaN pattern on every host and optimization level (std's do not have that).
 //! - [`fog`]: fog of war, team visibility as a pure function of sim state, with a data sight table
@@ -104,6 +106,10 @@ pub mod scale_soak;
 pub mod soak;
 
 pub use regia_phys_core::spatial;
+// Batched spatial queries (ADR-16072). This crate runs them with `SerialExecutor`; a host may pass
+// its own pool, because the answers do not depend on the executor.
+pub use regia_phys_core::spatial_batch;
+pub use regia_phys_core::{SerialExecutor, TaskExecutor};
 
 pub mod ballistic;
 pub mod ground_vehicle;
@@ -141,3 +147,9 @@ pub use regia_phys_core::container;
 pub use regia_phys_core::digest;
 pub use regia_phys_core::history;
 pub use regia_phys_core::smoothing;
+
+// The ordered, deterministic parallel map and fold over fixed chunks (ADR-16119).
+pub mod par;
+
+// Built-in dials for hulls, tracks, projectiles and aim (ADR-16406).
+pub mod dials;

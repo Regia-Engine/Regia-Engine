@@ -75,6 +75,11 @@ pub struct PlayerOptions {
     /// 1 or 4.
     #[serde(default = "default_msaa")]
     pub msaa: u32,
+    /// Ask for the WebGPU visibility path (default false). False requests the viewer's device and nothing
+    /// else changes; true is honored only by a player built with the `webvg` feature, on a WebGPU adapter
+    /// that passes the limits gate ([`crate::webvg`]).
+    #[serde(default)]
+    pub webvg: bool,
 }
 
 impl Default for PlayerOptions {
@@ -88,6 +93,7 @@ impl Default for PlayerOptions {
             backend: BackendChoice::Auto,
             max_pixel_ratio: default_ratio(),
             msaa: default_msaa(),
+            webvg: false,
         }
     }
 }
@@ -201,6 +207,8 @@ mod tests {
         assert_eq!(o.studio, None);
         assert!(o.overlay);
         assert!(o.messages.is_empty());
+        assert!(!o.webvg);
+        assert_eq!(o, PlayerOptions::default());
     }
 
     #[test]
@@ -211,6 +219,8 @@ mod tests {
         assert_eq!(o.max_pixel_ratio, 1.5);
         assert_eq!(o.msaa, 1);
         assert_eq!(o.studio.as_deref(), Some("s/"));
+        assert!(!o.webvg);
+        assert!(PlayerOptions::parse(r#"{"webvg":true}"#).expect("valid").webvg);
     }
 
     #[test]
@@ -220,6 +230,8 @@ mod tests {
             r#"{"msaa":2}"#,
             r#"{"maxPixelRatio":0}"#,
             r#"{"backend":"gl"}"#,
+            r#"{"webVg":true}"#,
+            r#"{"webvg":1}"#,
             "[]",
             "nonsense",
         ] {

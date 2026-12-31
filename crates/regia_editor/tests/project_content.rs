@@ -445,7 +445,7 @@ fn importable_extensions_are_the_pipeline_sources() {
     let extensions = content::importable_extensions();
     for ext in [
         "glb", "gltf", "png", "ron", "fbx", "obj", "ply", "stl", "psd", "dds", "tga", "bmp", "wav", "ogg",
-        "flac", "mp3", "usd", "usda", "usdc", "usdz",
+        "flac", "mp3", "usd", "usda", "usdc", "usdz", "spz",
     ] {
         assert!(extensions.contains(&ext), "{ext}");
     }
@@ -533,7 +533,10 @@ fn open_project_rejects_non_projects_without_touching_the_world() {
             .is_none(),
         "a failed open does not register a project"
     );
-    assert!(!project::recent_file().exists(), "and does not remember it");
+    assert!(
+        !project::recent_file().expect("the recent list file").exists(),
+        "and does not remember it"
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
@@ -605,7 +608,7 @@ fn recent_projects_dedupe_to_the_front_cap_at_twelve_and_drop_dead_entries() {
     let scratch = temp_dir("recents");
     let file = isolate_recents(&scratch);
     assert!(project::load_recents().is_empty(), "no file yet");
-    assert_eq!(project::recent_file(), file);
+    assert_eq!(project::recent_file().expect("the recent list file"), file);
 
     let projects: Vec<PathBuf> = (0..13)
         .map(|i| fake_project(&format!("recent-{i}"), "[project]\n"))

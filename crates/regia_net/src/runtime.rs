@@ -49,6 +49,20 @@ pub(crate) const TAG_STATE: u8 = 7;
 /// stream 7), never inside a `TICK` or `CMSG` frame, so a stalled replication stream does not
 /// hold it back. Either side sends it.
 pub(crate) const TAG_RUMSG: u8 = 9;
+/// A `TICK` frame whose replication section writes its removals as runs of consecutive ids
+/// (protocol 5, ADR-16163). A new tag, not a flag inside the old frame: a server sends it only to a
+/// connection whose acknowledgment named protocol 5 or newer, so no peer parses a form it did not
+/// negotiate, and a tick without removals still goes as a `TICK` frame.
+pub(crate) const TAG_TICK_RUNS: u8 = 11;
+
+/// How a tick frame with this tag writes its removals; `None` for a frame that is not a tick frame.
+pub(crate) fn tick_removal_form(tag: u8) -> Option<replication::RemovalForm> {
+    match tag {
+        TAG_TICK => Some(replication::RemovalForm::List),
+        TAG_TICK_RUNS => Some(replication::RemovalForm::Runs),
+        _ => None,
+    }
+}
 /// Payload bytes of the `ReliableUnordered` messages one `RUMSG` frame carries at most: the frame
 /// must stay one bridge part ([`crate::bridge::FRAME_PART_BYTES`]), because an unordered stream
 /// does not keep a frame's parts in order. 512 bytes are left for the tag, tick, count and each
@@ -101,8 +115,8 @@ pub struct NetEntities {
 
 #[derive(Debug, Default, Clone)]
 struct EntityMaps {
-    by_id: BTreeMap<NetId, Entity>,
-    by_entity: HashMap<Entity, NetId>,
+    by_id: crate::fast_map::FastMap<NetId, Entity>,
+    by_entity: crate::fast_map::FastMap<Entity, NetId>,
 }
 
 impl NetEntities {
@@ -126,6 +140,21 @@ impl NetEntities {
         }
     }
 
+    /// Forgets several `(id, entity)` mappings directly; the maps are made unique once for the batch.
+    pub(crate) fn remove_many_pairs(&mut self, pairs: &[(NetId, Entity)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let m = Arc::make_mut(&mut self.maps);
+        for &(id, e) in pairs {
+            if let Some(prev) = m.by_id.remove(&id) {
+                m.by_entity.remove(&prev);
+            } else {
+                m.by_entity.remove(&e);
+            }
+        }
+    }
+
     /// The entity of an id.
     pub fn entity(&self, id: NetId) -> Option<Entity> {
         self.maps.by_id.get(&id).copied()
@@ -138,7 +167,15 @@ impl NetEntities {
 
     /// Every mapping in id order.
     pub fn iter(&self) -> impl Iterator<Item = (NetId, Entity)> + '_ {
-        self.maps.by_id.iter().map(|(i, e)| (*i, *e))
+        let mut pairs: Vec<(NetId, Entity)> = self.maps.by_id.iter().map(|(i, e)| (*i, *e)).collect();
+        pairs.sort_unstable_by_key(|(id, _)| *id);
+        pairs.into_iter()
+    }
+
+    /// Every mapping in no particular order, without allocating. For a caller whose result does not
+    /// depend on the order, or that sorts what it keeps.
+    pub(crate) fn iter_unordered(&self) -> impl Iterator<Item = (NetId, Entity)> + '_ {
+        self.maps.by_id.iter().map(|(id, e)| (*id, *e))
     }
 
     /// How many replicated entities this process knows.
@@ -957,6 +994,12 @@ pub fn ensure_resources(world: &mut World) {
     world.init_resource::<OwnerCache>();
     world.init_resource::<NetSettings>();
     world.init_resource::<NetMode>();
+    // A client's per-frame apply and interpolation passes keep their query states here instead of
+    // building them every frame. Inserted at setup: a resource added mid-frame takes an entity
+    // index. A server world does not get it, so its entity indices are unchanged.
+    if !world.resource::<NetMode>().is_server() {
+        world.init_resource::<regia_ecs::query_cache::QueryStateCache>();
+    }
     if world.get_resource::<LocalPeer>().is_none() {
         let mode = *world.resource::<NetMode>();
         world.insert_resource(LocalPeer(mode.is_server().then_some(PeerId::SERVER)));
@@ -1030,6 +1073,15 @@ fn mode(world: &World) -> NetMode {
 }
 
 // ---- frame codec -------------------------------------------------------------------------------
+
+/// A tick frame's tag byte and its tick number's longest varint.
+const TICK_HEAD_BYTES: usize = 1 + 5;
+
+/// The most bytes [`write_messages`] writes for `msgs`: each varint at its widest.
+fn messages_bytes_bound(msgs: &[WireMessage], with_seq: bool) -> usize {
+    let per_message = 3 + 1 + 5 + if with_seq { 5 } else { 0 } + 10;
+    10 + msgs.iter().map(|m| per_message + m.payload.len()).sum::<usize>()
+}
 
 fn write_messages(w: &mut BitWriter, msgs: &[WireMessage], with_seq: bool) {
     w.write_varint(msgs.len() as u64);
@@ -1157,11 +1209,17 @@ pub fn net_receive(world: &mut World) {
     } else {
         // A client recording its own stream takes the frames as delivered (spec 103 § 15.1).
         crate::recorder::own::deliver(world, &inbox);
-        for d in inbox {
-            if client_read_frame(world, &d).is_err() {
+        let mut inbox = inbox;
+        for mut d in inbox.drain(..) {
+            if client_read_frame(world, &mut d).is_err() {
                 tracing::warn!(target: "net", "net: malformed frame from the server");
                 world.resource_mut::<NetNode>().closed = Some(DisconnectReason::ProtocolError);
             }
+        }
+        // The emptied inbox goes back for its capacity (the next frame's datagrams land in it).
+        let mut node = world.resource_mut::<NetNode>();
+        if node.inbox.is_empty() {
+            node.inbox = inbox;
         }
     }
 }
@@ -1295,11 +1353,12 @@ fn inbound_room(world: &mut World, peer: PeerId, n: usize) -> bool {
     false
 }
 
-fn client_read_frame(world: &mut World, d: &Datagram) -> Result<(), DecodeError> {
+/// Reads one frame from the server; a frame kept for the apply takes `d`'s bytes (no copy).
+fn client_read_frame(world: &mut World, d: &mut Datagram) -> Result<(), DecodeError> {
     let mut r = BitReader::new(&d.bytes);
     let tag = r.read_bits(8)? as u8;
     match tag {
-        TAG_TICK => {
+        TAG_TICK | TAG_TICK_RUNS => {
             let tick = read_tick(&mut r)?;
             let (applied, stream) = {
                 let client = world.resource::<ClientReplication>();
@@ -1332,7 +1391,7 @@ fn client_read_frame(world: &mut World, d: &Datagram) -> Result<(), DecodeError>
                 return Err(DecodeError::Invalid("too many pending frames"));
             }
             node.pending_frame_bytes += d.bytes.len();
-            if let Some(old) = node.pending_frames.insert(tick.0, d.bytes.clone()) {
+            if let Some(old) = node.pending_frames.insert(tick.0, std::mem::take(&mut d.bytes)) {
                 node.pending_frame_bytes = node.pending_frame_bytes.saturating_sub(old.len());
             }
         }
@@ -1341,7 +1400,8 @@ fn client_read_frame(world: &mut World, d: &Datagram) -> Result<(), DecodeError>
             let mut node = world.resource_mut::<NetNode>();
             // A dropped frame is a lost frame: it stays unacknowledged and the next delta covers it.
             if node.pending_states.len() < MAX_PENDING_STATE_FRAMES {
-                node.pending_states.push((tick, seq, d.bytes.clone()));
+                node.pending_states
+                    .push((tick, seq, std::mem::take(&mut d.bytes)));
             }
         }
         crate::entropy::TAG_STATE_ENTROPY => {
@@ -1351,7 +1411,8 @@ fn client_read_frame(world: &mut World, d: &Datagram) -> Result<(), DecodeError>
             let (tick, seq) = replication::read_state_header(&mut r)?;
             let mut node = world.resource_mut::<NetNode>();
             if node.pending_states.len() < MAX_PENDING_STATE_FRAMES {
-                node.pending_states.push((tick, seq, d.bytes.clone()));
+                node.pending_states
+                    .push((tick, seq, std::mem::take(&mut d.bytes)));
             }
         }
         TAG_RUMSG => {
@@ -1458,7 +1519,7 @@ pub(crate) fn leak_paused_tick(world: &mut World) {
 pub fn net_apply(world: &mut World) {
     let _span = tracing::trace_span!("net_apply_tick").entered();
     ensure_resources(world);
-    let registry = world.resource::<NetMessageRegistry>().clone();
+    let registry = world.resource::<NetMessageRegistry>().dispatch_copy();
     for t in registry.types() {
         (t.clear)(world);
     }
@@ -1562,7 +1623,7 @@ fn count(world: &mut World, type_index: u16, f: impl FnOnce(&mut crate::message:
 pub(crate) fn paused_apply(world: &mut World) {
     let _span = tracing::trace_span!("net_paused_apply").entered();
     ensure_resources(world);
-    let registry = world.resource::<NetMessageRegistry>().clone();
+    let registry = world.resource::<NetMessageRegistry>().dispatch_copy();
     for t in registry.types() {
         if t.while_paused == PausedDelivery::Deliver {
             (t.clear)(world);
@@ -1816,9 +1877,9 @@ fn client_apply(world: &mut World, registry: &NetMessageRegistry, paused: bool) 
         node.pending_frame_bytes = 0;
         std::mem::take(&mut node.pending_frames)
     };
-    let mut states = std::mem::take(&mut world.resource_mut::<NetNode>().pending_states);
-    states.sort_by_key(|(tick, seq, _)| (*tick, *seq));
-    let mut states = states.into_iter().peekable();
+    let mut state_list = std::mem::take(&mut world.resource_mut::<NetNode>().pending_states);
+    state_list.sort_by_key(|(tick, seq, _)| (*tick, *seq));
+    let mut states = state_list.drain(..).peekable();
     let apply_state = |world: &mut World, tick: NetTick, bytes: &[u8]| -> bool {
         if replication::client_apply_state_frame(world, bytes).is_err() {
             tracing::warn!(target: "net", tick = tick.0, "net: malformed state frame");
@@ -1853,9 +1914,10 @@ fn client_apply(world: &mut World, registry: &NetMessageRegistry, paused: bool) 
         }
         let mut r = BitReader::new(&bytes);
         let result = (|| -> Result<(), DecodeError> {
-            let _tag = r.read_bits(8)?;
+            let tag = r.read_bits(8)? as u8;
+            let form = tick_removal_form(tag).ok_or(DecodeError::Invalid("frame tag"))?;
             let _tick = read_tick(&mut r)?;
-            let gone = replication::client_apply_state(world, &mut r, tick)?;
+            let gone = replication::client_apply_state_as(world, &mut r, tick, form)?;
             let mut node = world.resource_mut::<NetNode>();
             node.tick = node.tick.max(tick);
             // The tick's reliable messages, then its unreliable ones that already arrived.
@@ -1874,9 +1936,17 @@ fn client_apply(world: &mut World, registry: &NetMessageRegistry, paused: bool) 
             return;
         }
     }
-    for (tick, _, state) in states {
+    for (tick, _, state) in states.by_ref() {
         if !apply_state(world, tick, &state) {
             return;
+        }
+    }
+    drop(states);
+    // The emptied list goes back for its capacity.
+    {
+        let mut node = world.resource_mut::<NetNode>();
+        if node.pending_states.is_empty() {
+            node.pending_states = state_list;
         }
     }
     // The entity cap is settled once the tick's despawns ran (KI-NT-011, ADR-10068).
@@ -1892,9 +1962,10 @@ fn client_apply(world: &mut World, registry: &NetMessageRegistry, paused: bool) 
 /// Walks a `TICK` frame without applying it.
 fn validate_tick_frame(bytes: &[u8]) -> Result<(), DecodeError> {
     let mut r = BitReader::new(bytes);
-    let _tag = r.read_bits(8)?;
+    let tag = r.read_bits(8)? as u8;
+    let form = tick_removal_form(tag).ok_or(DecodeError::Invalid("frame tag"))?;
     let _tick = read_tick(&mut r)?;
-    replication::validate_state_section(&mut r)?;
+    replication::validate_state_section_as(&mut r, form)?;
     read_messages(&mut r, false)?;
     Ok(())
 }
@@ -1904,7 +1975,7 @@ fn validate_tick_frame(bytes: &[u8]) -> Result<(), DecodeError> {
 pub(crate) fn validate_server_frame(bytes: &[u8]) -> Result<(), DecodeError> {
     let mut r = BitReader::new(bytes);
     match r.read_bits(8)? as u8 {
-        TAG_TICK => validate_tick_frame(bytes),
+        TAG_TICK | TAG_TICK_RUNS => validate_tick_frame(bytes),
         TAG_UMSG => {
             read_tick(&mut r)?;
             read_messages(&mut r, true)?;
@@ -1923,11 +1994,11 @@ pub(crate) fn validate_server_frame(bytes: &[u8]) -> Result<(), DecodeError> {
 /// The same `TICK` frame with an empty message list. `None` for a frame that is not a `TICK` frame.
 pub(crate) fn state_only_tick_frame(bytes: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
     let mut r = BitReader::new(bytes);
-    if r.read_bits(8)? as u8 != TAG_TICK {
+    let Some(form) = tick_removal_form(r.read_bits(8)? as u8) else {
         return Ok(None);
-    }
+    };
     read_tick(&mut r)?;
-    replication::validate_state_section(&mut r)?;
+    replication::validate_state_section_as(&mut r, form)?;
     let section_end = r.bit_pos();
     let mut w = BitWriter::with_capacity(section_end.div_ceil(8) + 1);
     w.append_slice(bytes, section_end);
@@ -1938,15 +2009,18 @@ pub(crate) fn state_only_tick_frame(bytes: &[u8]) -> Result<Option<Vec<u8>>, Dec
 /// `state`'s replication section with `messages`' message list: the first recorded tick is a keyframe plus that
 /// tick's messages (spec 103 § 8).
 pub(crate) fn tick_frame_with_messages_of(state: &[u8], messages: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let form_of = |r: &mut BitReader| -> Result<replication::RemovalForm, DecodeError> {
+        tick_removal_form(r.read_bits(8)? as u8).ok_or(DecodeError::Invalid("frame tag"))
+    };
     let mut r = BitReader::new(state);
-    r.read_bits(8)?;
+    let form = form_of(&mut r)?;
     read_tick(&mut r)?;
-    replication::validate_state_section(&mut r)?;
+    replication::validate_state_section_as(&mut r, form)?;
     let state_end = r.bit_pos();
     let mut r = BitReader::new(messages);
-    r.read_bits(8)?;
+    let form = form_of(&mut r)?;
     read_tick(&mut r)?;
-    replication::validate_state_section(&mut r)?;
+    replication::validate_state_section_as(&mut r, form)?;
     let msgs = read_messages(&mut r, false)?;
     let mut w = BitWriter::with_capacity(state.len() + messages.len());
     w.append_slice(state, state_end);
@@ -2442,6 +2516,7 @@ fn server_send(world: &mut World) {
     }
 
     // Frames.
+    let _frames_span = tracing::trace_span!("net_frames").entered();
     let peers = world.resource::<NetNode>().links();
     // Message bytes per peer, charged to the next tick's send budget (spec 72 § 7 item 3).
     let mut message_bytes: Vec<(PeerId, u32)> = Vec::new();
@@ -2464,10 +2539,20 @@ fn server_send(world: &mut World) {
         let unreliable = std::mem::take(&mut link.unreliable_out);
         link.unreliable_targets.clear();
         link.queued_bytes = 0;
-        let mut w = BitWriter::new();
-        w.write_bits(u64::from(TAG_TICK), 8);
-        w.write_varint(u64::from(tick.0));
         let gathered = sections.remove(&p);
+        let tag = if gathered.as_ref().is_some_and(|g| g.removal_runs) {
+            TAG_TICK_RUNS
+        } else {
+            TAG_TICK
+        };
+        // Sized for the whole frame up front: the frame grows with the tick number's varint and
+        // the section, and a writer that starts empty reallocates as it crosses each size step.
+        let section_bytes = gathered.as_ref().map_or(5, |g| g.section.bit_len().div_ceil(8));
+        let mut w = BitWriter::with_capacity(
+            TICK_HEAD_BYTES + section_bytes + messages_bytes_bound(&reliable, false),
+        );
+        w.write_bits(u64::from(tag), 8);
+        w.write_varint(u64::from(tick.0));
         if let Some(g) = gathered.as_ref() {
             w.append(&g.section);
         } else {
@@ -2673,15 +2758,15 @@ fn client_send(world: &mut World) {
             });
         }
     }
-    // The input stream (spec 73 § 4).
-    if let Some(bytes) = crate::predict::client_input_frame(world) {
-        world.resource_mut::<NetNode>().outbox.push(Datagram {
-            peer: PeerId::SERVER,
-            channel: Channel::Unreliable,
-            bytes,
-        });
+    // A thin uplink sends its input frame every second tick (ADR-11160 (1)): the held tick's
+    // command rides the next frame, and the state acknowledgment waits with it so the held tick
+    // costs no datagram.
+    if crate::predict::client_input_held(world) {
+        return;
     }
-    // Acknowledge only ticks actually applied.
+    // Acknowledge only ticks actually applied. Placed before inputs and coalesced across
+    // multi-substep catch-up frames so a slow frame neither emits duplicate ACKs nor starves
+    // ACKs behind a burst of inputs (ADR-17190).
     if world.resource::<ClientReplication>().applied.is_some() {
         let mut w = BitWriter::new();
         w.write_bits(u64::from(TAG_ACK), 8);
@@ -2693,11 +2778,50 @@ fn client_send(world: &mut World) {
             .acks
             .snapshot()
             .write(&mut w);
-        world.resource_mut::<NetNode>().outbox.push(Datagram {
+        let ack_datagram = Datagram {
             peer: PeerId::SERVER,
             channel: Channel::Unreliable,
             bytes: w.finish(),
-        });
+        };
+        let mut node = world.resource_mut::<NetNode>();
+        if let Some(pos) = node
+            .outbox
+            .iter()
+            .position(|d| d.bytes.first().copied() == Some(TAG_ACK))
+        {
+            node.outbox[pos] = ack_datagram;
+        } else {
+            node.outbox.push(ack_datagram);
+        }
+    }
+    // The input stream (spec 73 § 4). During a multi-substep catch-up frame, widen the copy
+    // window and replace any earlier unsent `TAG_INPUT` frame already in the outbox whenever the
+    // catch-up batch fits in one frame (ADR-17190).
+    let has_unsent_input = world
+        .resource::<NetNode>()
+        .outbox
+        .iter()
+        .any(|d| d.bytes.first().copied() == Some(crate::predict::TAG_INPUT));
+    let replace_earlier = world
+        .get_resource_mut::<crate::predict::ClientPrediction>()
+        .is_some_and(|mut cp| cp.note_outbox_input(has_unsent_input));
+    if let Some(bytes) = crate::predict::client_input_frame(world, replace_earlier) {
+        let input_datagram = Datagram {
+            peer: PeerId::SERVER,
+            channel: Channel::Unreliable,
+            bytes,
+        };
+        let mut node = world.resource_mut::<NetNode>();
+        if replace_earlier
+            && let Some(pos) = node
+                .outbox
+                .iter()
+                .rposition(|d| d.bytes.first().copied() == Some(crate::predict::TAG_INPUT))
+        {
+            node.outbox[pos] = input_datagram;
+        } else {
+            node.outbox.push(input_datagram);
+        }
     }
 }
 

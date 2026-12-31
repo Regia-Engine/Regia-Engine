@@ -32,6 +32,14 @@ pub struct LiveEditorFormat {
 pub fn user_format_fingerprints() -> Vec<LiveEditorFormat> {
     let mut all = vec![
         LiveEditorFormat {
+            name: "collab-session-log",
+            files: &["/.regia/collab/sessions/*.jsonl"],
+            version_const: "COLLAB_SESSION_LOG_FORMAT_VERSION",
+            version: crate::collab::coedit::files::COLLAB_SESSION_LOG_FORMAT_VERSION,
+            migration_sources: crate::collab::coedit::files::session_log_migration_sources(),
+            fingerprint: crate::collab::coedit::files::session_log_schema_fingerprint(),
+        },
+        LiveEditorFormat {
             name: "editor-keymap",
             files: &["/editor_keymap.ron"],
             version_const: "EDITOR_KEYMAP_FORMAT_VERSION",
@@ -88,6 +96,14 @@ pub fn user_format_fingerprints() -> Vec<LiveEditorFormat> {
             fingerprint: crate::window_state::window_state_schema_fingerprint(),
         },
         LiveEditorFormat {
+            name: "history-markers",
+            files: &["/markers.ron"],
+            version_const: "HISTORY_MARKERS_FORMAT_VERSION",
+            version: crate::history_markers::HISTORY_MARKERS_FORMAT_VERSION,
+            migration_sources: crate::history_markers::history_markers_migration_sources(),
+            fingerprint: crate::history_markers::history_markers_schema_fingerprint(),
+        },
+        LiveEditorFormat {
             name: "inspector-pins",
             files: &["/inspector_pins.ron"],
             version_const: "INSPECTOR_PINS_FORMAT_VERSION",
@@ -127,7 +143,45 @@ pub fn user_format_fingerprints() -> Vec<LiveEditorFormat> {
             migration_sources: crate::viewport_ops::snap_steps_migration_sources(),
             fingerprint: crate::viewport_ops::snap_steps_schema_fingerprint(),
         },
+        LiveEditorFormat {
+            name: "macro",
+            files: &[".macro.ron"],
+            version_const: "MACRO_FORMAT_VERSION",
+            version: crate::macros::MACRO_FORMAT_VERSION,
+            migration_sources: crate::macros::macro_migration_sources(),
+            fingerprint: crate::macros::macro_schema_fingerprint(),
+        },
     ];
+    all.push(LiveEditorFormat {
+        name: "project-undo",
+        files: &[".project-undo.ron"],
+        version_const: "VERSION",
+        version: regia_core::project_save_format::VERSION,
+        migration_sources: Vec::new(),
+        fingerprint: regia_core::schema::join_field_lists(&[regia_core::schema::serde_field_names::<
+            regia_core::project_save_format::Pending,
+        >()]),
+    });
+    all.push(LiveEditorFormat {
+        name: "project-save",
+        files: &[".project-save.ron"],
+        version_const: "VERSION",
+        version: regia_core::project_save_format::VERSION,
+        migration_sources: Vec::new(),
+        fingerprint: regia_core::schema::join_field_lists(&[regia_core::schema::serde_field_names::<
+            regia_core::project_save_format::Manifest,
+        >()]),
+    });
+    all.push(LiveEditorFormat {
+        name: "project-lock",
+        files: &[".project-lock.ron"],
+        version_const: "VERSION",
+        version: regia_core::project_save_format::VERSION,
+        migration_sources: Vec::new(),
+        fingerprint: regia_core::schema::join_field_lists(&[regia_core::schema::serde_field_names::<
+            regia_core::project_save_format::Holder,
+        >()]),
+    });
     all.sort_by_key(|f| f.name);
     all
 }

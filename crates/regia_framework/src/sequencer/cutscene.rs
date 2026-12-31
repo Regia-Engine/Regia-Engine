@@ -533,7 +533,13 @@ fn lock_input(world: &mut World, run: &mut Run) {
     });
     run.locked = true;
     if let Some(mut actions) = world.get_resource_mut::<Actions>() {
-        actions.release_all_toggles();
+        // Only the players this run locked: the others play on.
+        for &p in &run.locked_players {
+            let names: Vec<String> = actions.player(p).states.keys().cloned().collect();
+            for name in names {
+                actions.release_toggle(p, &name);
+            }
+        }
     }
 }
 

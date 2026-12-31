@@ -1,6 +1,6 @@
 # UI tweens and the visual transform (agents)
 
-Guide topic: `agent.guide {"topic": "ui_animation"}`. ADR-273 item 3, ADR-343.
+Guide topic: `agent.guide {"topic": "ui_animation"}`. ADR-273 item 3, ADR-343, ADR-16721.
 
 ## Tweens
 
@@ -52,6 +52,38 @@ A themed node's colours are written by the theme system when its state changes (
 same channel and a theme change fight, and the later write wins. Use tweens for colours the theme does not drive, or
 tween a different channel (opacity, scale).
 
+## Springs
+
+A spring moves one property to a target with no fixed duration. Give it a new target while it moves and it goes on
+from its current value at its current velocity, so a drawer that is closed halfway through opening turns round without
+a jump in speed. Use one where the target can change in flight or follows input; for a motion that must take a known
+time, or runs in a sequence, use a fixed-duration tween. Fixed-duration tweens stay the default.
+
+A `Spring` has three constants. `stiffness` (100 by default) pulls towards the target, `damping` (10) slows the motion
+and `mass` (1) makes it sluggish. Below `damping = 2 * sqrt(stiffness * mass)` the property overshoots and swings back;
+at that value (`Spring::critically_damped(stiffness)`) it arrives fastest without passing the target; above it, it
+creeps in. The value is a closed formula of the time since the last target, so it does not depend on the frame rate.
+The spring rests when it stays within 0.001 of the target below 1 unit per second (`Spring::rest` changes both); it
+then writes the exact target. A spring that would never rest is ended after 60 s.
+
+Game code uses entity commands, which start a spring or retarget the motion in flight:
+
+```text
+commands.entity(drawer).queue(spring_to(TweenProperty::TranslateX, TweenValue::Number(240.0), Spring::DEFAULT));
+commands.entity(panel).queue(spring_hide(Reveal::Slide([0.0, 24.0]), Spring::new(230.0, 22.0)));
+commands.entity(panel).queue(spring_show(Reveal::Slide([0.0, 24.0]), Spring::new(230.0, 22.0)));
+```
+
+- `spring_to` also takes over a property that a fixed-duration tween is animating, at that tween's speed; the tween's
+  other properties run on. Colours spring per channel.
+- `spring_show` and `spring_hide` turn each other round in flight; a hide that became a show ends visible.
+- `UiTween::spring(SpringTween::to(..).with_velocity(v))` starts with a velocity in units per second, for example when
+  a drag lets go.
+- Springs are part of the node's `UiTween`: one `UiTweenFinished` comes when all of them rest and the rest of the
+  tween has ended, and a new target sends none. A paused game holds them, and reduced motion jumps to the target.
+- Overshoot is cut off where a property cannot hold it: sizes and colour channels below 0, opacity and alpha outside
+  `0..1`.
+
 ## Visual transform
 
 `UiTransform { translate, scale, pivot_ratio, hit_test }` moves and scales a node and its subtree without layout
@@ -77,14 +109,23 @@ rect. Focus navigation, `ui.query` bounds and `ui.click` use the transformed rec
 - `start`: one tween `{ property, to, from?, duration?, delay?, ease? }` (duration defaults to 0.25 s), or
   `{ tweens: [ ... ], mode?: "parallel" | "sequence" }` with at most 32. Colours are `"#RRGGBB"`, `"#RRGGBBAA"` or
   `[r, g, b, a]` (linear floats). Starting replaces a running tween on the node.
-- `show`, `hide`: `{ kind?: "fade" | "slide", offset?: [x, y], duration?, ease? }`. The default offset is `[0, 24]`.
+- `start` with a spring: `{ property, to, from?, spring: { stiffness?, damping?, mass? } }`, alone or as the entries of
+  `tweens`. `{}` takes the defaults; each constant is above 0 and at most 1000000. It joins what runs on the node
+  instead of replacing it: without `from` a property in flight goes on from its value and velocity, with `from` it
+  starts afresh there. A spring takes no `duration`, `delay` or `ease`, and one call holds either springs or
+  fixed-duration tweens, never a `sequence` of springs.
+- `show`, `hide`: `{ kind?: "fade" | "slide", offset?: [x, y], duration?, ease? }`, or `spring` in place of `duration`
+  and `ease`. The default offset is `[0, 24]`.
 - `stop`: cancels the node's tween and leaves the values where they are. Answers `stopped: true | false`.
 - `set_transform`: any of `translate`, `scale`, `pivot_ratio`, `hit_test` (`"transformed"` or `"layout"`); fields left
   out keep their value. `reset: true` removes the transform.
 - `query`: with `entity` the node's state, without it every running tween: `{ count, tweens }`.
 
 Every answer except the list form is `{ entity, tweening, tween, transform, opacity }`; `tween` is `{ elapsed,
-duration, progress, properties, shows, hides }` while one runs, else `null`.
+duration, progress, properties, shows, hides, springs }` while one runs, else `null`. `springs` has a row
+`{ property, to, value, velocity, stiffness, damping, mass }` per spring: `velocity` is in units per second, and `value`
+is `null` until the first frame unless `from` was given. With springs, `duration` is the time at which the last one
+rests as things stand now; a new target moves it.
 
 Wait for a tween with the `ui.tweening` atom in `play.wait_until` and `play.expect`: `{ predicate: "ui.tweening", entity?,
 is? }` holds when the node (without `entity`, any node) is tweening equals `is` (default `true`).
@@ -93,6 +134,8 @@ is? }` holds when the node (without `entity`, any node) is tweening equals `is` 
 {"method": "ui.tween", "params": {"action": "start", "entity": 4294967301, "property": "opacity", "from": 0, "to": 1, "duration": 0.5, "ease": "quad_out"}}
 {"method": "ui.tween", "params": {"action": "start", "entity": 4294967301, "mode": "sequence", "tweens": [{"property": "scale", "to": 1.2, "duration": 0.1}, {"property": "scale", "to": 1.0, "duration": 0.2, "ease": "back_out"}]}}
 {"method": "ui.tween", "params": {"action": "hide", "entity": 4294967301, "kind": "slide", "offset": [0, 30]}}
+{"method": "ui.tween", "params": {"action": "start", "entity": 4294967301, "property": "translate_x", "to": 240, "spring": {"stiffness": 230, "damping": 22}}}
+{"method": "ui.tween", "params": {"action": "show", "entity": 4294967301, "spring": {}}}
 {"method": "ui.tween", "params": {"action": "set_transform", "entity": 4294967301, "translate": [40, 0], "hit_test": "layout"}}
 {"method": "play.wait_until", "params": {"condition": {"predicate": "ui.tweening", "entity": 4294967301, "is": false}}}
 ```
@@ -113,4 +156,5 @@ is? }` holds when the node (without `entity`, any node) is tweening equals `is` 
 | `too_many_tweens` | More than 32 tweens in one call. |
 | `bad_mode` | `mode` is not `parallel` or `sequence`. |
 | `bad_kind` | `kind` is not `fade` or `slide`. |
+| `bad_spring` | `spring` is not an object of `stiffness`, `damping` and `mass` in range, or it came with `duration`, `delay`, `ease`, a `sequence` or fixed-duration tweens. |
 | `bad_action` | Unknown `action`. |

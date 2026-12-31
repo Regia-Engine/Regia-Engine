@@ -73,6 +73,7 @@ pub mod volume_mesh;
 pub mod water;
 pub mod water_body;
 // Grounded placement of authored points on a heightfield (ADR-8036).
+pub mod live_revision;
 pub mod placement;
 
 use regia_app::prelude::*;
@@ -85,7 +86,8 @@ pub use cdlod::{
 };
 pub use collision::{CollisionChunk, CollisionHeightfield, SaveDrift};
 pub use deform::{
-    Crater, DirtyRect, MAX_SCORCH_MARKS, ScorchList, ScorchMark, apply_crater, crater_dirty_rect,
+    Crater, DirtyRect, MAX_SCORCH_MARKS, ScorchList, ScorchMark, apply_crater, apply_dig, apply_drag_furrow,
+    crater_dirty_rect,
 };
 pub use edit::{
     EDIT_CELL_SIZE, HeightPatchUndo, MAX_COOK_TILE_SIZE, RecookError, STROKE_LOG_CAP, StrokeUndo,
@@ -109,8 +111,8 @@ pub use gpu::{
 };
 pub use grass::{
     GRASS_FORMAT_VERSION, GrassBudget, GrassClass, GrassError, GrassLayerRule, GrassMask, GrassMaskInputs,
-    GrassQuality, GrassReport, GrassRequest, GrassSet, TerrainGrassHandle, grass_migration_sources,
-    grass_schema_fingerprint,
+    GrassQuality, GrassReport, GrassRequest, GrassSet, GrassSetLoad, TerrainGrassHandle,
+    grass_migration_sources, grass_schema_fingerprint,
 };
 pub use height_mips::{HeightMips, vertex_mip};
 pub use holes::{
@@ -135,8 +137,9 @@ pub use holes::{LATTICE_RAMP_SHIFT, LATTICE_RELIEF_RAMP_CELLS};
 pub use hot::{ScatterSets, TerrainLayersSource, reload_terrain_files};
 pub use layer_paint::{LAYER_WEIGHTS_FORMAT_VERSION, LayerWeightError, LayerWeightMap, layer_weights_path};
 pub use layers::{
-    LayerDesc, MAX_LAYERS, TERRAIN_LAYERS_FORMAT_VERSION, TerrainLayers, terrain_layers_migration_sources,
-    terrain_layers_schema_fingerprint,
+    AspectFilter, CurvatureFilter, LayerDesc, LayerSample, MAX_LAYERS, TERRAIN_LAYERS_FORMAT_VERSION,
+    TerrainLayers, aspect_band_weight, aspect_degrees, aspect_range_weight, curvature, soft_range,
+    terrain_layers_migration_sources, terrain_layers_schema_fingerprint,
 };
 pub use runtime_patch::{
     DEFAULT_PATCH_BUDGET, HeightBand, HeightPatch, HeightPatchError, MAX_PATCH_BUDGET, MAX_PATCH_SAMPLES,
@@ -160,15 +163,15 @@ pub use material::{
     TerrainMaterial, linear_to_srgb8, srgb8_to_linear,
 };
 pub use mesh_tunnel::{MeshTunnel, MeshTunnelError};
-pub use mist::mist_grid_from_map;
+pub use mist::{mist_grid_from_map, mist_grid_from_map_at};
 pub use pick::{TerrainHolesRef, TerrainRayHit, pick_terrain, raycast_with_holes, terrain_holes};
 pub use road::{RoadDecal, RoadRibbon, on_segment};
-pub use sampler::TerrainMap;
+pub use sampler::{SlumpTrigger, TerrainMap};
 pub use scatter::caster::{CasterPart, ScatterCasterHint, caster_coverage, reduce_cards};
 pub use scatter::clump::{ClumpSettings, clump_asset, coarse_lod, with_coarse_lod};
 pub use scatter::colliders::{
     BlockedBody, ColliderSphere, MeshExtent, SceneryCollider, SceneryColliderSettings, SphereBlockerSettings,
-    SphereBlockers, bake_scenery_colliders, bake_scenery_colliders_with_painted,
+    SphereBlockers, bake_scenery, bake_scenery_colliders, bake_scenery_colliders_with_painted,
 };
 pub use scatter::contact::{ContactMap, ContactRaster};
 pub use scatter::control::{ScatterClassReport, ScatterControl, ScatterReport};
@@ -179,6 +182,7 @@ pub use scatter::field::{
     ScatterField, ScatterFrameStats, ScatterLibrary, ScatterMeshAsset, ScatterMeshLod, ScatterSource,
     ScatterStreamStats, ScatterView,
 };
+pub use scatter::field::{SCATTER_FRAME_TILE_BUDGET, ScatterCpuPhases};
 pub use scatter::impostor::{ImpostorAtlas, ImpostorCard, ImpostorInstance, ImpostorProto, ImpostorSettings};
 pub use scatter::painted::PAINTED_FLAG_STILL;
 pub use scatter::painted::{
@@ -189,11 +193,17 @@ pub use scatter::painted::{
     paintable_scatter_set, reseat_painted_scatter, reseat_terrain_scatter, scatter_paint_migration_sources,
     scatter_paint_path, scatter_paint_schema_fingerprint, scatter_stroke,
 };
-pub use scatter::placement::{DensityMap, DensityMaps, PlacedInstance, PlacementInputs, place_set};
+pub use scatter::placement::{
+    DensityMap, DensityMaps, PlacedInstance, PlacementInputs, ScatterSurface, place_set,
+    place_underside_class_cell, place_underside_class_cell_with_origin, place_underside_set,
+    place_underside_set_with_origin,
+};
 pub use scatter::placement::{
     PlacementGrid, PlacementOrigin, WorldAnchor, place_class_cell_with_origin, place_set_with_origin,
 };
+pub use scatter::proxies::{MeshSeat, SceneryBake, SceneryProxy, SceneryProxyInstance, SceneryProxyMesh};
 pub use scatter::rock::{RockPalette, RockStyle, procedural_rock, standin_library};
+pub use scatter::runtime::ScatterLodDebug;
 pub use scatter::runtime::{
     RuntimeScatter, ScatterRuntimePlugin, extract_runtime_scatter, scatter_lod_scale, scatter_view_of,
 };
@@ -205,7 +215,8 @@ pub use scatter::season::{LEAF_RANK_SCALE, ScatterSeason, leaf_present, leaf_ran
 pub use scatter::{
     COOKED_SCATTER_VERSION, SCATTER_FORMAT_VERSION, SCATTER_RULE_V1_VERSION, SCATTER_SET_VERSION,
     SCATTER_TYPE_PATH, ScatterClass, ScatterError, ScatterExclusion, ScatterInstance, ScatterMeshRef,
-    ScatterRule, ScatterSet, place, place_cell, scatter_migration_sources, scatter_schema_fingerprint,
+    ScatterRule, ScatterSet, place, place_cell, place_underside, place_underside_cell,
+    scatter_migration_sources, scatter_schema_fingerprint,
 };
 // The stored placement origin of a `.scatter.ron` set (v3, ADR-10530).
 pub use scatter::{SCATTER_SET_V2_VERSION, ScatterPlacementOrigin};
@@ -233,12 +244,16 @@ pub use water_body::{
     WaterObstacle, WaterPlugin, WaterRenderer, WaterRendererWarm, WaterSettings, WaterShape, WaterState,
     WaterTier, triangulate_outline, validate_outline,
 };
-pub use water_body::{LAVA_CYCLE_SECS, LavaLook};
+pub use water_body::{LAVA_CYCLE_SECS, LavaLook, VisualWaterQuery};
+pub use water_body::{LavaCrustLight, LavaHooks};
 // Ground variation and late-winter surfaces (ADR-1408).
 pub mod ground_look;
 pub use ground_look::{
     GroundLookHandle, TerrainGroundLook, TerrainGroundLookControl, TerrainSurfaceWeatherReport,
 };
+// Detail fade and the automatic triplanar slope (ADR-16444).
+pub mod detail_knobs;
+pub use detail_knobs::{TerrainDetailControl, TerrainDetailHandle, TerrainDetailKnobs, TerrainDetailReject};
 // Far-field layer weight selection (CPU mirror of the shader's math, ADR-1446).
 pub mod far_layers;
 // Terrain debug views switchable on a running draw (ADR-1447).
@@ -279,7 +294,7 @@ pub use grass_density::{
     GRASS_DENSITY_FORMAT_VERSION, GrassDensityError, GrassDensityFileRefused, GrassDensityPaint,
     GrassDensityStroke, GrassDensityUndo, grass_density_path,
 };
-pub use level_terrain::{LevelGround, load_level_ground, meshlayers_source_path};
+pub use level_terrain::{LevelGround, SOURCE_VALID_MASK_HOLE_ID, load_level_ground, meshlayers_source_path};
 pub use level_terrain::{
     LevelTerrainError, LevelTerrainFiles, LevelTerrainLoad, LevelTerrainPlugin, LevelTerrainRoots,
     LevelTerrainSource, LevelTerrainSpawn, LevelTerrainStatus, UNTITLED_LEVEL_KEY, despawn_other_levels,
@@ -491,6 +506,12 @@ fn update_terrain_selection(
         stamp = stamp
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(terrain.map.world_width().to_bits() as u64);
+        let [origin_x, origin_z] = terrain.map.grid_origin();
+        for extent in [terrain.map.world_depth(), origin_x, origin_z] {
+            stamp = stamp
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(u64::from(extent.to_bits()));
+        }
         stamp = stamp
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(u64::from(terrain.map.width()));
@@ -570,26 +591,48 @@ pub struct TerrainPlugin;
 impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TerrainSettings>()
+            .init_resource::<horizon::HorizonRuntime>()
             .init_resource::<TerrainDrawList>()
             .init_resource::<TerrainSelectionMemo>()
+            // The shared world displacement field (ADR-16462): water reads it each frame; a terrain
+            // draw takes a clone through `TerrainSharedDraw::set_world_displacement_handle`.
+            .init_resource::<WorldDisplacement>()
             .init_resource::<ScatterControl>()
             .init_resource::<ScatterSets>()
             .init_resource::<TerrainHoles>()
             .init_resource::<TerrainDrawPasses>()
             .init_resource::<TerrainHeightPatches>()
+            .init_resource::<TerrainCraters>()
+            .init_resource::<TerrainDeformation>()
+            .init_resource::<SandMaterialTable>()
+            .init_resource::<SandSlumpRuntime>()
+            .init_resource::<ImprintSettings>()
+            .init_resource::<ImprintContacts>()
+            .init_resource::<ImprintRuntime>()
+            .init_resource::<TerrainScorchHandle>()
+            .init_resource::<TerrainPaintPatches>()
             .add_message::<TerrainHeightsChanged>()
             .add_message::<regia_asset::SourceAssetChanged>()
             .init_resource::<TerrainStrokeLog>()
             .init_resource::<TerrainVtHandle>()
             .init_resource::<TerrainWarm>()
             .add_systems(Update, (reload_terrain_files, gpu::warm::queue_terrain_warm))
+            .add_systems(Update, horizon::pump_horizon)
             .add_systems(
                 Update,
                 (
+                    crater::step_terrain_craters,
                     runtime_patch::forward_terrain_strokes,
                     apply_terrain_height_patches,
+                    sand_slump::track_dragged_sand_bodies,
+                    sand_slump::step_sand_slump,
                 )
                     .chain(),
+            )
+            .add_systems(FixedUpdate, sand_slump::step_sand_slump_fixed)
+            .add_systems(
+                FixedUpdate,
+                imprint::step_terrain_imprint.after(sand_slump::step_sand_slump_fixed),
             )
             .add_systems(Update, scatter::painted::reseat_painted_scatter)
             .add_systems(Update, (wind::couple_scene_wind, wind::sync_terrain_wind).chain())
@@ -644,6 +687,8 @@ pub fn layer_mip_skip_for(preset: regia_render::RenderProfilePreset) -> u32 {
 pub fn shader_contract_rows() -> Vec<regia_render::ContractRow> {
     let mut rows = gpu::contract_rows();
     rows.extend(water_body::shaft_contract_rows());
+    rows.extend(water_body::swash_gpu::contract_rows());
+    rows.extend(shallow_water::contract_rows());
     rows
 }
 
@@ -651,6 +696,7 @@ pub use gpu::warm::prepare_terrain_formats;
 pub use gpu::warm::{TerrainPreparation, prepare_terrain};
 // Offscreen (lab) pipeline counters of runtime terrains (ADR-11035).
 pub use gpu::{TerrainOffscreenCounters, terrain_offscreen_counters};
+pub use live_revision::{TerrainCpuQuery, TerrainQueryAnswer, TerrainTierMesh};
 
 #[cfg(test)]
 mod selection_tests {
@@ -713,6 +759,26 @@ mod selection_tests {
                 .capacity()
                 >= cap
         );
+        // The walk reads the map's rectangle: moving or reshaping the map under a held view walks.
+        for (step, (origin, depth)) in [([64.0, 0.0], 128.0), ([64.0, 0.0], 64.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut terrains = app.world_mut().query::<&mut Terrain>();
+            let mut terrain = terrains.single_mut(app.world_mut()).expect("terrain");
+            terrain.map = flat_terrain()
+                .map
+                .with_grid_origin(origin)
+                .expect("origin")
+                .with_world_depth(depth)
+                .expect("depth");
+            app.update();
+            assert_eq!(
+                TERRAIN_SELECTION_BUILDS.load(Ordering::Relaxed),
+                builds + 2 + step as u32,
+                "origin {origin:?}, depth {depth}"
+            );
+        }
     }
 }
 // A parked or hidden terrain stops drawing (spec 37 § 13, ADR-7200).
@@ -724,6 +790,12 @@ pub use edit_layers::{
     EditLayerOpOutcome, EditLayerPatch, LayerSampleWrite, LayerStrokeUndo, ProcgenLayerTarget,
     TerrainEditLayerLog, TerrainEditLayers, absorb_world_stroke, apply_op, edit_layers_path, install_stack,
     load_edit_layers, migrate_edit_layers_bytes, set_active_layer,
+};
+// The ground below each water carve and its `<map>.terrain.watercarves` file (ADR-16677).
+pub mod water_carves;
+pub use water_carves::{
+    MAX_WATER_CARVE_SIDE, MAX_WATER_CARVES, WATER_CARVES_FORMAT_VERSION, WaterCarve, WaterCarveBlend,
+    WaterCarveError, WaterCarveSample, WaterCarves, load_water_carves, water_carves_path,
 };
 
 // Count-based authoring sources and CPU overview baking (ADR-8063).
@@ -783,4 +855,131 @@ pub mod bake_report;
 pub use bake_report::{
     BakeError, BakePlan, BakeReport, BakeStep, BakeStepReport, BakeTotals, BakeWarning, PlatformClass, bake,
     estimate_peak_bytes,
+};
+// Analytic, animated display displacement with an exact f64 CPU mirror (ADR-16086).
+pub mod display_displacement;
+pub use display_displacement::{
+    DisplayDisplacement, DisplayDisplacementError, DisplayRows, DisplayWave, MAX_DISPLAY_AMPLITUDE_M,
+    MAX_DISPLAY_SLOPE, MAX_DISPLAY_WAVES, TerrainDisplayDisplacement, displayed_height,
+};
+pub use pick::raycast_displayed;
+// Grid hydraulic and anisotropic thermal erosion with flow, deposit and wear maps (ADR-15404).
+pub mod erosion_maps;
+pub use erosion_maps::{
+    AnisoThermalParams, ErosionMap, ErosionMaps, ErosionRun, GridErosionParams, MASK_MAX_SIDE, MaskCurve,
+    QuantizedMask, grid_erode, grid_erode_checked, grid_erosion_peak_bytes, quantize_mask,
+    quantize_mask_with_scale, thermal_aniso_peak_bytes, thermal_erode_aniso, thermal_erode_aniso_checked,
+};
+// Whole-terrain erosion with slope settling and by-product maps (spec 82 § 16, ADR-16079).
+pub mod terrain_erosion;
+pub use terrain_erosion::{
+    EDITOR_EROSION_BUDGET, ErosionInput, ErosionMapSet, ErosionMapStats, ErosionPreset, ErosionStage,
+    ErosionStats, ErosionWindow, MAX_SETTLE_SWEEPS, MAX_TALUS_DEG, MAX_WATER_STEPS, RainPattern,
+    TalusMaterial, TerrainErosion, TerrainErosionError, TerrainErosionMap, TerrainErosionParams,
+    erode_terrain, terrain_erosion_peak_bytes,
+};
+
+pub mod cover;
+
+/// Offline input-driven terrain material and scatter recipes.
+pub mod rules;
+// Spline cut-and-fill corridors (spec 82 § 16, ADR-16089, ADR-16096).
+pub mod corridor;
+pub use corridor::{
+    BankKind, CORRIDOR_FORMAT_VERSION, ClampKind, ClampedStation, CorridorApplyOptions, CorridorApplyOutcome,
+    CorridorBranch, CorridorBranchPreview, CorridorDitch, CorridorError, CorridorEvaluation,
+    CorridorJunction, CorridorMasks, CorridorPreview, CorridorProfile, CorridorRoadMetrics,
+    CorridorRoadSource, CorridorStation, CorridorVolumes, CutBench, MAX_CORRIDOR_FILE_BYTES,
+    MAX_CORRIDOR_STATIONS, StationVolume, Superelevation, TerrainCorridorMasks, VerticalProfile,
+    VerticalProfileMode, apply_corridor_network_to_world, apply_corridor_to_world,
+    corridor_migration_sources, corridor_schema_fingerprint, evaluate_corridor, evaluate_corridor_network,
+    preview_corridor_in_world, preview_corridor_network_in_world, straight_spline,
+};
+
+// One tick-driven world displacement field every surface reads (ADR-16462).
+pub mod world_displacement;
+pub use world_displacement::{
+    DisplacementWave, MAX_WORLD_WAVE_HEIGHT_M, MAX_WORLD_WAVES, MAX_WORLD_WAVES_LOW_TIER, RadialProfile,
+    WORLD_WAVE_ROWS, WorldDisplacement, WorldDisplacementError, WorldDisplacementStatus, WorldField,
+    WorldRows, bell_term, world_wave_wgsl,
+};
+// Runtime impact craters: bowl/rim/ejecta deformation, scorch, material paint, foliage blowdown and save/reload (ADR-15936).
+pub mod crater;
+pub use crater::{
+    AppliedCraterRecord, BuriedBodyPose, CRATER_STATE_FORMAT_VERSION, CRATER_STATE_MAGIC, CraterError,
+    CraterFoliageEffect, CraterFoliageZone, CraterGrassClear, CraterStepHandles,
+    DEFAULT_CRATER_SAMPLES_PER_FRAME, ImpactCraterParams, MAX_CRATER_SAMPLES_PER_FRAME,
+    MAX_CRATER_STATE_BYTES, MAX_RECORDED_CRATERS, MAX_SAVED_PATCH_SAMPLES, PaintPatchOp, SavedHeightPatch,
+    SavedPaintPatch, TerrainCraterState, TerrainCraters, TerrainPaintPatches, TerrainScorchHandle,
+    apply_crater_state, carve_crater_immediate, evaluate_crater_foliage, flattened_up_axis,
+    step_terrain_craters,
+};
+// Transactional runtime terrain deformation, cave boundaries, deterministic journal and volume accounting (ADR-16495).
+pub mod transaction;
+pub use transaction::{
+    CaveBoundary, CaveEntranceMm, CaveRingPinMm, CaveRoofTriMm, CaveVolumeMm, DEFAULT_CAVE_MIN_COVER_MM,
+    DEFAULT_ENTRANCE_CLEARANCE_MM, DEFORM_FORMAT_VERSION, DEFORM_JOURNAL_MAGIC, DEFORM_SNAPSHOT_MAGIC,
+    DeformApplyReport, DeformCommit, DeformJournal, DeformOp, DeformOpMm, DeformRegion, DeformRegionMm,
+    DeformRestore, DeformSnapshot, DeformTargetMeta, DeformTxError, DeformTxId, FalloffProfile, JournalEntry,
+    MAX_DEFORM_BLOB_BYTES, MAX_JOURNAL_ENTRIES, MAX_OPS_PER_TRANSACTION, MAX_SMOOTH_ITERATIONS,
+    SavedDirtyRect, TerrainDeformation, VolumeAccounting, apply_deformation_journal,
+    apply_deformation_snapshot, commit_terrain_deformation, restore_terrain_deformation,
+};
+// Shallow-water swash run-up solver, surf pass and wetness mask (ADR-16505).
+pub use water_body::{
+    AnalyticBed, DeformedBed, SwashBed, SwashBedFunction, SwashBedGrid, SwashBedSource, SwashConfig,
+    SwashCost, SwashError, SwashGpu, SwashReadback, SwashSettings, SwashSim, SwashStats, SwashWetnessMask,
+    SwashWetnessSample, swash_strip_overlaps,
+};
+
+/// Far-field panorama past the last streaming ring (ADR-16492).
+pub mod horizon;
+/// Shoreline sand wetness, ripple normals and waterline rock (ADR-16499).
+pub mod sand_wet;
+/// Wetness that follows moving water and dries over time (ADR-16544).
+pub mod wave_wet;
+pub mod wave_wet_live;
+// Beach lab: deformed swash bed, sidecar hull import, crater flood and driftwood roll (ADR-16534).
+pub mod beach_lab;
+pub use horizon::{
+    BAKE_WORKGROUP, DEFAULT_CELL_M, DEFAULT_COLUMNS, DEFAULT_ELEV_MAX, DEFAULT_ELEV_MIN,
+    DEFAULT_HYSTERESIS_M, DEFAULT_RADIUS_M, DEFAULT_RAYS_PER_STEP, DEFAULT_ROWS, DEFAULT_SEAM_BAND_M,
+    HorizonBakeState, HorizonBaker, HorizonGround, HorizonImpostor, HorizonLight, HorizonMode, HorizonProxy,
+    HorizonPublished, HorizonRuntime, HorizonScene, HorizonSettings, HorizonStrip, HorizonTexel, HorizonTick,
+    MAX_COLUMNS, MAX_RAYS_PER_STEP, MAX_ROWS, capture_sky_rgba, capture_strip_rgba, cell_center,
+    composite_luma, dispatch_groups, horizon_enabled, horizon_enabled_for, luma, outside_expanded,
+    pump_horizon, ray_direction, seam_weight, seam_weight_pair, shade_texel, trace_index, trace_ray,
+};
+/// Body imprints: pressed and dragged bodies push loose ground into a rim (ADR-16982).
+pub mod imprint;
+/// Integer-millimeter sand slump to the angle of repose (ADR-16530, ADR-16944).
+pub mod sand_slump;
+/// Frame-budgeted runtime scheduler for automatic sand slumping (ADR-16944).
+pub mod sand_slump_runtime;
+/// Shallow water around the camera: flow, flooding and suspended grains (ADR-16945).
+pub mod shallow_water;
+pub use gpu::{GpuSandSlump, GpuSandSlumpHandle, SAND_SLUMP_WGSL, SandSlumpGpuResult};
+pub use imprint::{
+    IMPRINT_Q14, ImprintCell, ImprintConfigError, ImprintContact, ImprintContacts, ImprintFootprint,
+    ImprintMaterial, ImprintRuntime, ImprintSettings, ImprintShapeMm, ImprintSkip, ImprintSkipReason,
+    ImprintSolve, ImprintStepReport, ImprintWindow, MAX_IMPRINT_EXTENT_MM, MAX_IMPRINT_OPS_PER_STEP,
+    MAX_IMPRINT_SKIPS_KEPT, MAX_IMPRINT_SLOPE_Q16, solve_imprint, step_terrain_imprint,
+};
+pub use sand_slump::{
+    DEFAULT_DRY_REPOSE_TAN, DEFAULT_ITERATIONS, DEFAULT_ITERATIONS_PER_FRAME, DEFAULT_MAX_CELLS_PER_FRAME,
+    DEFAULT_RATE, DEFAULT_SOAKED_AT, DEFAULT_SOAKED_REPOSE_TAN, DEFAULT_WET_AT, DEFAULT_WET_REPOSE_TAN,
+    GAMMA_N_PER_M3, MAX_MAX_CELLS_PER_FRAME, MAX_SLUMP_ITERATIONS, MAX_SLUMP_MATERIALS, MAX_WETNESS_SAMPLES,
+    MIN_MAX_CELLS_PER_FRAME, MOISTURE_MILLI_MAX, Q16_ONE, SandDragBody, SandLawQ, SandMaterial,
+    SandMaterialAngles, SandMaterialMap, SandMaterialTable, SandParamError, SandRelaxRequest,
+    SandSlumpBudget, SandSlumpRuntime, SandSlumpSettings, SandSlumpSolverKind, SandSlumpStats,
+    SandWetnessMask, angle_deg_to_tan, bond, bounding_cover, cohesion, crit_drop_mm, culmann,
+    expanded_radius_mm, max_live_axis_drop, moisture_to_milli, pour_slope, rate_to_q16, relax_height_grid,
+    relax_height_grid_materials, repose_tan_q16, sample_terrain_material_ids, sand_law_from_settings,
+    smoothstep, step_sand_slump, step_sand_slump_fixed, tan_to_q16, track_dragged_sand_bodies,
+};
+// Off-screen water reflections across every tier (ADR-15932).
+pub use water_body::plugin::sync_water_reflections;
+pub use water_body::{
+    MIN_REFLECTION_PLANE_NORMAL_Y, WaterOffscreenReflection, WaterReflector, water_reflection_plane,
+    water_reflection_request, water_shape_name,
 };

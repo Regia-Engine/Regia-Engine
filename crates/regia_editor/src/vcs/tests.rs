@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::*;
 
 /// Runs git in `dir` (the test's own setup steps; the code under test uses the driver).
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(dir)
         .args(args)
@@ -29,7 +29,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-fn write(dir: &Path, rel: &str, text: &[u8]) {
+pub(super) fn write(dir: &Path, rel: &str, text: &[u8]) {
     let path = dir.join(rel);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("dirs");
@@ -39,7 +39,7 @@ fn write(dir: &Path, rel: &str, text: &[u8]) {
 
 /// A repository with `assets/a.txt`, `assets/b.txt` and `assets/c.bin` committed on `main`, its
 /// own identity, no signing and no hooks (the user's global settings never reach the fixture).
-fn fixture(tag: &str) -> TempDir {
+pub(super) fn fixture(tag: &str) -> TempDir {
     let dir = TempDir::new(tag);
     git(&dir, &["init", "-q", "-b", "main"]);
     for (key, value) in [
@@ -61,7 +61,7 @@ fn fixture(tag: &str) -> TempDir {
     dir
 }
 
-fn world_at(root: &Path) -> World {
+pub(super) fn world_at(root: &Path) -> World {
     let mut world = World::new();
     world.insert_resource(crate::agent_ext::EditorProject {
         root: Some(root.to_path_buf()),
@@ -1051,6 +1051,9 @@ fn every_error_code_is_protocol_shaped() {
             "editor.vcs_setup",
             "editor.vcs_amend",
             "editor.vcs_stash",
+            "editor.vcs_fetch",
+            "editor.vcs_pull",
+            "editor.vcs_push",
         ]
     );
 }

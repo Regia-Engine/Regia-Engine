@@ -108,13 +108,17 @@ pub fn parse_patches(text: &str) -> Result<Vec<TerrainPatch>, String> {
     let mut out = Vec::new();
     for row in file.patches {
         let spacing = row.spacing_m.unwrap_or(file.spacing_m);
-        if row.heights.len() != row.cols * row.rows || spacing <= 0.0 {
+        if row.cols.checked_mul(row.rows) != Some(row.heights.len())
+            || !(spacing.is_finite() && spacing > 0.0)
+            || !row.origin.iter().all(|v| v.is_finite())
+        {
             return Err(format!(
-                "patch {}: {} heights for {}x{} cells, spacing {spacing}",
+                "patch {}: {} heights for {}x{} cells, spacing {spacing}, origin {:?}",
                 row.id,
                 row.heights.len(),
                 row.cols,
-                row.rows
+                row.rows,
+                row.origin
             ));
         }
         out.push(TerrainPatch {
@@ -204,5 +208,20 @@ mod tests {
         // A file cannot contain the directory hierarchy needed by a map package.
         let file_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         assert!(load_patches(&file_root, "missing-map").is_empty());
+    }
+
+    #[test]
+    fn a_patch_with_unusable_numbers_is_refused() {
+        let file = |spacing: &str, origin: &str, cols: u64, heights: &str| {
+            parse_patches(&format!(
+                r#"{{"spacing_m": {spacing}, "patches": [{{"id": "w", "origin": [{origin}, 0], "cols": {cols}, "rows": {cols}, "heights": [{heights}]}}]}}"#
+            ))
+        };
+        assert!(file("0.5", "0", 2, "1, 1, 1, 1").is_ok());
+        // 2^32 squared is 2^64: the count must not wrap to the empty list's 0.
+        assert!(file("0.5", "0", 1 << 32, "").is_err());
+        // 1e39 does not fit an f32 and reads as infinity.
+        assert!(file("1e39", "0", 2, "1, 1, 1, 1").is_err());
+        assert!(file("0.5", "1e39", 2, "1, 1, 1, 1").is_err());
     }
 }

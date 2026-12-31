@@ -18,8 +18,7 @@ use regia_core::math::Vec3;
 use regia_ecs::ecs::world::CommandQueue;
 use regia_ecs::prelude::*;
 use regia_physics::{
-    Collider, ColliderShape, Joint, JointHandle, JointKind, PhysicsPlugin, RigidBody, RigidBodyHandle,
-    Velocity,
+    BodyHandle, Collider, ColliderShape, Joint, JointHandle, JointKind, PhysicsPlugin, RigidBody, Velocity,
 };
 use regia_scene::Transform;
 
@@ -95,7 +94,7 @@ fn spawn_lanes(app: &mut App, lane1_reserves_first: bool) -> [Vec<Entity>; 2] {
 
 fn handle_of(app: &App, entity: Entity) -> u32 {
     app.world()
-        .get::<RigidBodyHandle>(entity)
+        .get::<BodyHandle>(entity)
         .map(|h| h.raw)
         .unwrap_or_else(|| panic!("{entity:?} has a rapier body"))
 }

@@ -397,7 +397,7 @@ impl egui::DroppedFile for ListenerFile {
     }
 
     fn bytes(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.0).map_err(|e| e.to_string())
+        regia_core::regular_file::read(&self.0).map_err(|e| e.to_string())
     }
 }
 
@@ -695,6 +695,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Place the results in the viewport as a viewport drop does (default false).",
                     },
+                    crate::viewport_agent::P_PROVENANCE_CLIENT,
                 ],
                 result: "{ imported: [paths], placed: [paths], unsupported: [names], errors: [{ path, error }], folder }",
                 mutating: true,

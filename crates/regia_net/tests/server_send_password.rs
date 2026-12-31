@@ -3,8 +3,8 @@
 mod common;
 
 use common::{Duel, DuelMsg, Team};
-use regia_net::LoopbackSocket;
 use regia_net::prelude::*;
+use regia_net::{CryptoMode, LoopbackSocket};
 
 type Server = NetServer<Duel, LoopbackSocket>;
 type Client = NetClient<Duel, LoopbackSocket>;
@@ -270,4 +270,53 @@ fn an_empty_password_still_requires_the_empty_password_proof() {
     assert!(empty.is_connected());
     assert_eq!(missing.status().state, "disconnected:bad_password");
     assert_eq!(server.status().password_required, Some(true));
+}
+
+/// A player held over from a lost host was admitted there: its ticket brings it back whatever
+/// password it knows, because the lost host may have changed it during the match. Only that ticket
+/// does, and only on a sealed link.
+#[test]
+fn a_ticket_adopted_from_a_lost_host_needs_no_new_password_proof() {
+    let net = LoopbackNet::new();
+    let mut server: Server = NetServer::with_secret(
+        net.bind(([127, 0, 0, 1], 7777).into()).expect("server"),
+        ServerConfig {
+            password: Some("current".into()),
+            resume_grace_ms: 60_000,
+            ..Default::default()
+        },
+        [7; 32],
+    );
+    let held = [PeerId(3), PeerId(4), PeerId(5)];
+    for (i, peer) in held.into_iter().enumerate() {
+        server.adopt_dormant(peer, [i as u8 + 1; 16]).expect("adopted");
+    }
+    let returning = |ticket: [u8; 16], crypto: CryptoMode| -> Client {
+        NetClient::connect(
+            net.bind(([127, 0, 0, 1], 0).into()).expect("client"),
+            ([127, 0, 0, 1], 7777).into(),
+            ClientConfig {
+                password: Some("earlier".into()),
+                resume: Some(ticket),
+                crypto,
+                ..Default::default()
+            },
+            &Team(0),
+        )
+        .expect("join")
+    };
+    let mut back = returning([1; 16], CryptoMode::Required);
+    let mut unknown = returning([9; 16], CryptoMode::Required);
+    let mut plain = returning([2; 16], CryptoMode::Off);
+    let mut now = 0;
+    pump(&mut server, &mut [&mut back, &mut unknown, &mut plain], &mut now);
+    assert_eq!(back.peer_id(), Some(held[0]), "{:?}", back.state());
+    assert_eq!(unknown.status().state, "disconnected:bad_password");
+    assert!(!plain.is_connected());
+    // Once it has left for good, its ticket is a stranger's.
+    back.disconnect();
+    pump(&mut server, &mut [&mut back], &mut now);
+    let mut again = returning([1; 16], CryptoMode::Required);
+    pump(&mut server, &mut [&mut again], &mut now);
+    assert_eq!(again.status().state, "disconnected:bad_password");
 }

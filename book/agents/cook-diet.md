@@ -32,16 +32,23 @@ matches a whole `props` folder at any depth, never `myprops`).
 cap, after the texture's own `.meta` `max_size` (the smaller wins). A glTF's material maps take the
 glTF's cap, so a damage-stage model's maps can be smaller than the intact model's. The cook cache
 keys on each source's cap, so changing a cap re-cooks only the sources it covers. A profile's
-texture keys are reported but do not re-cook: the cook has no profile.
+texture keys rewrite that profile's pak: an over-cap cooked texture or image is replaced there,
+and the shared cook cache stays at the content cap. DDS, SVG and channel-pack sources include the
+active cap in their settings hash, so a cap change recooks them when their import runs. A texture
+the pak cannot shrink is reported `diet_texture_over_cap`.
 
 ## The triangle ceiling (in the profile's pak)
 
-`regia package --profile <name>` counts each mesh of the profile's closure at its finest LOD. While
-the total is over `max_triangles`, the mesh with the most triangles at its current level (ties: the
-smaller path, then the smaller id) loses that level, and the pak ships it rewritten: its coarser
-levels only, its index buffer compacted, its submesh moved to the new finest level. A mesh's last LOD
-is never dropped, and a mesh with more than one submesh is never touched (`diet_mesh_pinned`). When
-no mesh can lose a level the total stays over the ceiling (`diet_ceiling_unreached`).
+`regia package --profile <name>` counts each mesh asset of the profile's closure at its finest
+level: compact `CookedMesh`, GPU-ready `GpuMesh`, standalone `MeshletMesh` cluster hierarchies, and
+legacy `CpuMesh`. A meshlet sub-asset paired with a shipped `CookedMesh` or `GpuMesh` is not
+double-counted; when its parent mesh loses finest LODs, the paired meshlet sub-asset is rebuilt
+from the parent's new finest level. While the total is over `max_triangles`, the mesh with the most
+triangles at its current level (ties: the smaller path, then the smaller id) loses that level, and
+the pak ships it rewritten: its coarser levels only, its index buffer (or cluster arrays) compacted,
+and its submesh moved to the new finest level. A mesh's last LOD is never dropped, and a mesh with
+more than one submesh is never touched (`diet_mesh_pinned`). When no mesh can lose a level the total
+stays over the ceiling (`diet_ceiling_unreached`).
 
 ## Variant picks (in the profile's pak)
 
@@ -81,13 +88,14 @@ assets.diet_report { "profile": "release", "platform": "linux" }
 ```
 
 Warnings start with their code: `diet_ceiling_unreached`, `diet_mesh_pinned`,
-`diet_variant_referenced`, `diet_texture_over_cap` (a cooked texture above its cap: re-cook).
+`diet_variant_referenced`, `diet_texture_over_cap` (a cooked texture the profile pak could not shrink to its cap).
 
 ### Errors
 
 | Code | Reason | What to do |
 |---|---|---|
 | F0002 `diet_report_bad_param` | `profile` is missing, or a profile or platform name is not letters, digits, `_` and `-` | Pass a `[profiles.<name>]` of `Regia.toml` |
+| F0002 `path_outside_project` | A link on the way to the report leads out of the project | Remove the link and package the profile again |
 | F0016 `diet_report_not_written` | The profile's pak has no report for that platform: no diet, or not packaged yet | Add a diet table and run `regia package --profile <name>` |
 | F0013 `diet_report_unreadable` | The file does not parse, or a newer build wrote it | Package the profile again with this build |
 
@@ -107,4 +115,4 @@ file exists under neither name is a stale note, not an error). Only a leading pr
   `diet_never_drops_the_last_lod`), `texture_cap_first_match_wins`, `variant_pick_is_deterministic`,
   the pak plan over a cooked cache, the cap in a real cook, and a partner game's three path tests.
 - `cargo test -p regia_cli --bin regia a_profile_diet_trims_lods_and_variants_in_the_pak`: the pak.
-- `cargo test -p regia_agent --lib diet_report`: the method through the dispatcher.
+- `cargo test -p regia_agent_content --lib diet_report`: the method through the dispatcher.

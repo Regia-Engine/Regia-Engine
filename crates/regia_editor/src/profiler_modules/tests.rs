@@ -1330,7 +1330,16 @@ fn rv2_double_pass_and_closed_panel_guard() {
     let before = frame(&ctx, size, vec![], &mut draw);
     let rect = canvas_rect(&before, "Physics chart");
     click_at(&ctx, size, sample_click_pos(rect, 5, 3), &mut draw);
-    frame(&ctx, size, vec![], &mut draw);
+    let focused = frame(&ctx, size, vec![], &mut draw);
+    assert!(
+        focused_name(&focused).is_some_and(|name| name.starts_with("Physics chart:")),
+        "the chart has keyboard focus before the discarded pass"
+    );
+    assert_eq!(
+        world.resource::<ProfilerModulesView>().module_point[Module::Physics.index()],
+        Some(3),
+        "the pointer selected the intended starting sample"
+    );
     let mut passes = 0usize;
     finish(ctx.run_ui(
         egui::RawInput {

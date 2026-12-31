@@ -654,6 +654,7 @@ pub fn apply_op(doc: &mut MotionDatabaseSource, op: &MmDbOp) -> Result<(), OpErr
                     trim: (0.0, 0.0),
                     spans: Vec::new(),
                     distance_matched: false,
+                    custom_features: Vec::new(),
                 },
             );
         }

@@ -296,6 +296,8 @@ fn project_profiles_load_each_grant_and_fail_closed() -> Result<(), Box<dyn std:
 
 #[test]
 fn hosted_sessions_cannot_widen_project_or_session_permissions() {
+    // The drive seat, so the permission profiles alone decide.
+    let project = regia_test_utils::unique_drive_project("hosted-permissions");
     for permission in CLASSES {
         for (project_grants, session_grants, allowed) in [
             (vec![permission], vec![permission], true),
@@ -303,6 +305,9 @@ fn hosted_sessions_cannot_widen_project_or_session_permissions() {
             (vec![], vec![permission], false),
         ] {
             let mut world = world(permission, false);
+            world.insert_resource(AgentSettings {
+                project_dir: Some(project.clone()),
+            });
             let original = profile(project_grants, false);
             world.insert_resource(original.clone());
             let (reply, replies) = crossbeam_channel::unbounded();
@@ -334,6 +339,7 @@ fn hosted_sessions_cannot_widen_project_or_session_permissions() {
             assert!(world.get_resource::<AgentCaller>().is_none());
         }
     }
+    let _ = std::fs::remove_dir_all(project);
 }
 
 #[test]
@@ -530,9 +536,10 @@ fn ui_read_methods_require_the_read_grant() {
 }
 
 /// The report calls of the `ui.*` methods whose schema permission is `edit_scene` for every action.
-const UI_EDIT_SCENE_REPORTS: [(&str, &str); 4] = [
+const UI_EDIT_SCENE_REPORTS: [(&str, &str); 5] = [
     ("ui.layers", "{}"),
     ("ui.accessibility", "{}"),
+    ("ui.os_accessibility", "{}"),
     ("ui.tween", r#"{"action":"query"}"#),
     ("ui.list", r#"{"entity":1,"action":"info"}"#),
 ];

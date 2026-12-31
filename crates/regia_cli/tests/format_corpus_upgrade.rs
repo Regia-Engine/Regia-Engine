@@ -45,7 +45,7 @@ const NOT_HANDLED: &[(&str, &str)] = &[
     ),
     (
         "gpu-mesh",
-        "a pak entry only (desktop paks; the cooked cache keeps the compact mesh), never a project file: v1 and v2 entries still load (GpuMeshView::parse, gpu_mesh_migration_sources) and the next cook writes v3; the loader's migrate-and-reencode is checked by format_corpus (ADR-10080)",
+        "a pak entry only (desktop paks; the cooked cache keeps the compact mesh), never a project file: v1, v2 and v3 entries still load (GpuMeshView::parse, gpu_mesh_migration_sources) and the next cook writes v4; the loader's migrate-and-reencode is checked by format_corpus (ADR-10080, ADR-16579, ADR-15400, ADR-16983)",
     ),
     (
         "detlog",
@@ -67,6 +67,14 @@ const NOT_HANDLED: &[(&str, &str)] = &[
         "physrec",
         "a play capture, not project content: a `.physrec` is written from a recording and opened on another machine with no project; v1 is the first version and the reader refuses any other before the frames, so there is nothing to migrate (ADR-15324)",
     ),
+    (
+        "handoff-route",
+        "live handoff network payloads, never project files; the reader and migrate_handoff_route_payload migrate v1 direct routes in memory (ADR-16153)",
+    ),
+    (
+        "regiabundle",
+        "a transfer file a player shares between devices, never project content; v1 is the first version and the reader refuses any other before the manifest, so there is nothing to migrate (ADR-16560)",
+    ),
 ];
 
 /// Formats upgrade-project owns by whole file name, not by suffix (`"/input_overrides.ron"`): the fixture goes into
@@ -76,6 +84,8 @@ const WHOLE_NAME: &[(&str, &str)] = &[
     ("server-toml", "server.toml"),
     ("bans", "bans.ron"),
     ("net-settings", "net.ron"),
+    // `luamod.ron` v2 (ADR-16075) made `luamod/v1.ron` an old fixture.
+    ("luamod", "luamod.ron"),
     ("launch-profiles", "launch_profiles.ron"),
     // `config/audio.ron` (ADR-8354): the versionless v0 shape v0.5.0 shipped upgrades to v1.
     ("audio-buses", "audio.ron"),
@@ -89,12 +99,20 @@ const WHOLE_NAME: &[(&str, &str)] = &[
     ("source-lint", "source_lint.ron"),
     // `.regia/editor_view.ron` v1 -> v2 (ADR-12507): upgrade-project owns `/editor_view.ron` by whole name.
     ("editor-view-state", "editor_view.ron"),
+    // `editor_keymap.ron` v1 -> v2 (ADR-16754): upgrade-project owns `/editor_keymap.ron` by whole name.
+    ("editor-keymap", "editor_keymap.ron"),
+    // `.regia/history/markers.ron` v1 (ADR-16448): upgrade-project owns `/markers.ron` by whole name.
+    ("history-markers", "markers.ron"),
     // `config/foliage.ron` (foliage-config, spec 141, ADR-10994): upgrade-project owns `/foliage.ron` by whole name.
     ("foliage-config", "foliage.ron"),
     // `asset_collections.ron` v1 -> v2 (ADR-14936) and `content-manifest.ron` v1 -> v2 (ADR-14077): upgrade-project
     // owns both by whole name (`content-manifest.adopted.ron` stays unclaimed).
     ("asset-collections", "asset_collections.ron"),
     ("content-manifest", "content-manifest.ron"),
+    // `config/validation.ron` v1 -> v2 (ADR-16449) and `config/weather.ron` v1 -> v2 (ADR-16458): upgrade-project
+    // owns both by whole name.
+    ("validation", "validation.ron"),
+    ("weather", "weather.ron"),
 ];
 
 /// Formats upgrade-project classifies by a compound suffix that a blessed fixture name (`v<N>.ron`, as the corpus
@@ -104,6 +122,8 @@ const SUFFIX: &[(&str, &str)] = &[
     ("terrain-layers", "terrain.layers.ron"),
     ("bt", "bt.ron"),
     ("decal", "decal.ron"),
+    // `cue/v3.ron` was the current fixture until v4 (ADR-16443).
+    ("cue", "cue.ron"),
     // `v3.ron` was the current fixture until v5 (ADR-2948); an old one keeps the `.seq.ron` the command reads.
     ("sequence", "seq.ron"),
     // The current fixtures were blessed as `v<N>.ron` / `v<N>.json`; the command reads `.ui.ron` and `.rprof.json`
@@ -113,6 +133,7 @@ const SUFFIX: &[(&str, &str)] = &[
     // Fixtures named `vN.ron` / `vN.bin` (ADR-7346 (3)): the project files keep their real suffixes.
     ("vfx", "vfx.ron"),
     ("audiopatch", "audiopatch.ron"),
+    ("vehicle-audio", "vehicleaudio.ron"),
     ("pgout", "pgout"),
     // The editor's dock layouts (ADR-7902): `v1.ron` is placed as `editor-layout_v1.editor_layout.ron`, a named
     // layout's suffix.
@@ -127,6 +148,8 @@ const SUFFIX: &[(&str, &str)] = &[
     ("matfunc", "matfunc.ron"),
     ("matgraph", "matgraph.ron"),
     ("theme", "theme.ron"),
+    // `aircraft/v1.ron` was the current fixture until v2 (ADR-16843).
+    ("aircraft", "aircraft.ron"),
     // Rows for format bumps not yet in `format-hashes.ron` (ADR-8580): each one's old fixture is `v<N>.ron` / `v<N>.bin`. Harmless
     // while every fixture of the format is current (populate places only older ones).
     ("shots", "shots.ron"),
@@ -186,6 +209,9 @@ const SUFFIX: &[(&str, &str)] = &[
     // until a v2; an older fixture then goes under the suffix the command reads.
     ("plantdyn-ron", "plantdyn.ron"),
     ("plantdyn-bin", "plantdyn.bin"),
+    // `.render_job.ron` v5 (ADR-17263) made `render-job/v4.ron`, blessed under the bare `.ron` name, an old fixture;
+    // the command reads jobs by `.render_job.ron`. The older fixtures already carry that suffix.
+    ("render-job", "render_job.ron"),
     // `.animedit.ron` v2 and `.tilemap.ron` v3 (ADR-12509): older fixtures (`v1.ron`, `v2.ron`)
     // carry bare `.ron` names and must be placed under the compound suffixes upgrade-project reads.
     ("animedit", "animedit.ron"),
@@ -199,10 +225,33 @@ const SUFFIX: &[(&str, &str)] = &[
     ("drivers", "drivers.ron"),
     ("matparams", "matparams.ron"),
     ("matlayer", "matlayer.ron"),
-    // `.material.ron` v7 -> v8 (ADR-14859): `material/v7.ron` carries a bare `.ron` name and must land under
-    // `.material.ron` so `upgrade-project` classifies and migrates it.
+    // `.material.ron` v7 -> v8 -> v9 (ADR-14859, ADR-15797), `.spring.ron` v2, `.motiondb.ron` v3.
     ("material", "material.ron"),
+    ("spring", "spring.ron"),
+    ("motiondb", "motiondb.ron"),
     ("render-queue", "render_queue.ron"),
+    ("corridor", "corridor.ron"),
+    // `heightfield.raster.json` v1 -> v2 (ADR-16594): `terrain-raster-descriptor/v1.json` carries a bare
+    // `.json` name and must land under `.raster.json` so `upgrade-project` classifies and migrates it.
+    ("terrain-raster-descriptor", "raster.json"),
+    ("crowd-brain", "crowdbrain.ron"),
+    ("crowd-motion-tree", "motiontree.ron"),
+    ("crowd-place", "crowdplace.ron"),
+    ("crowd-archetype", "crowdarchetype.ron"),
+    ("crowd-bake", "crowdbake.bin"),
+    // `.groom.ron` (hair groom format v1, format batch 4; ADR-15803): only v1 exists at baseline.
+    ("groom", "groom.ron"),
+    // `.atlas.ron` v2 (filter and normal images) made `atlas/v1.ron`, blessed under the bare `.ron` name, an old fixture.
+    ("atlas", "atlas.ron"),
+    ("gaussian-splat", "gsplat"),
+    ("webvg-pack", "vgpack"),
+    ("voxel-field", "voxfield"),
+    // `<take stem>.take.json` (ADR-16647): only v1 exists, so nothing is placed until a v2.
+    ("take-record", "take.json"),
+    // `hlod-voxels/v1.bin` is already a cooked envelope (FCKD). v2 made that fixture old. Copy the
+    // bytes unchanged under `.fckd`, the suffix the probe classifies. A second cooked header would
+    // hide the table from the probe.
+    ("hlod-voxels", "fckd"),
 ];
 
 /// Formats whose corpus fixture is the bare payload of a cooked `.fckd` file (the cook writes no standalone file):
@@ -610,11 +659,10 @@ fn the_v1_meta_fixture_upgrades_to_v4_by_bytes() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
-/// ADR-14068: the corpus's v3 `.meta` fixtures upgrade to v4 through the real `regia upgrade-project`
-/// binary with only `format_version` rewritten. `format-hashes.ron` stays at v3 until
-/// `cargo xtask check-formats --update` runs, so this covers the v3 → v4 binary path directly.
+/// ADR-14068, ADR-16599: the corpus's v3 `.meta` fixtures upgrade to the current version through the
+/// real `regia upgrade-project` binary with only `format_version` rewritten.
 #[test]
-fn the_v3_meta_fixtures_upgrade_to_v4_by_bytes() {
+fn the_v3_meta_fixtures_upgrade_to_the_current_version_by_bytes() {
     let project = unique_temp_dir("format_corpus_meta_v3");
     let cases = [
         ("meta/v3.ron", "DamagedHelmet.glb.meta"),

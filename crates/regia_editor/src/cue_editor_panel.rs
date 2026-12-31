@@ -414,6 +414,15 @@ impl CueEdit {
 }
 
 impl EditorCommand for CueEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::only(
+            crate::command::scope::SOUND_CUE,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(world, &self.after);
     }
@@ -494,7 +503,7 @@ pub fn edit_cue(world: &mut World, change: &CueChange) -> Result<bool, PanelErro
         key: change.key(),
         label: change.label(),
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -613,6 +622,7 @@ fn steal_name(s: StealPolicy) -> &'static str {
     match s {
         StealPolicy::Oldest => "oldest",
         StealPolicy::Quietest => "quietest",
+        StealPolicy::Random => "random",
         StealPolicy::None => "none",
     }
 }
@@ -625,10 +635,12 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut do_save = false;
     let mut do_audition = false;
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
-            "ed-cue-editor-panel-audio-footstep-cue-ron",
-            "audio/footstep.cue.ron"
-        )));
+        ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_input).hint_text(tr!(
+                "ed-cue-editor-panel-audio-footstep-cue-ron",
+                "audio/footstep.cue.ron"
+            )),
+        );
         if ui.button(tr!("ed-cue-editor-panel-open", "Open")).clicked() {
             open = Some(panel.path_input.clone());
         }
@@ -671,7 +683,10 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
                     change = Some(CueChange::Weight(i, w));
                 }
                 if ui
-                    .small_button(tr!("ed-cue-editor-panel-remove", "Remove"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-cue-editor-panel-remove", "Remove"),
+                    ))
                     .clicked()
                 {
                     change = Some(CueChange::RemoveSound(i));
@@ -681,7 +696,7 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
         });
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut panel.add_input)
+                crate::controls::floor_singleline(ui, &mut panel.add_input)
                     .hint_text(tr!("ed-cue-editor-panel-audio-step-03-wav", "audio/step_03.wav")),
             );
             if ui
@@ -717,7 +732,12 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
                 n = steal_name(steal)
             ))
             .show_ui(ui, |ui| {
-                for s in [StealPolicy::Oldest, StealPolicy::Quietest, StealPolicy::None] {
+                for s in [
+                    StealPolicy::Oldest,
+                    StealPolicy::Quietest,
+                    StealPolicy::Random,
+                    StealPolicy::None,
+                ] {
                     ui.selectable_value(&mut steal, s, steal_name(s));
                 }
             });
@@ -817,7 +837,7 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
             }
             if def.caption.is_some() || on {
                 ui.add(
-                    egui::TextEdit::singleline(&mut panel.caption_key)
+                    crate::controls::floor_singleline(ui, &mut panel.caption_key)
                         .hint_text(tr!("ed-cue-editor-panel-caption-key", "caption key"))
                         .desired_width(140.0),
                 );
@@ -888,13 +908,14 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
         ));
     }
     if let Some(e) = &panel.last_error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            e,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
     world.insert_resource(panel);
@@ -982,9 +1003,10 @@ fn parse_steal(s: &str) -> Result<StealPolicy, RpcError> {
     match s {
         "oldest" => Ok(StealPolicy::Oldest),
         "quietest" => Ok(StealPolicy::Quietest),
+        "random" => Ok(StealPolicy::Random),
         "none" => Ok(StealPolicy::None),
         other => Err(RpcError::invalid_params(format!(
-            "`steal` must be oldest, quietest or none, got `{other}`"
+            "`steal` must be oldest, quietest, random or none, got `{other}`"
         ))),
     }
 }
@@ -1190,7 +1212,7 @@ const EDIT_PARAMS: &[ParamSchema] = &[
         name: "steal",
         kind: "string",
         required: false,
-        description: "set: oldest, quietest or none (what happens at max_concurrent).",
+        description: "set: oldest, quietest, random or none (what happens at max_concurrent).",
     },
     ParamSchema {
         name: "pitch_min",

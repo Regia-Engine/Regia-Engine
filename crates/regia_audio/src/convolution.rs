@@ -266,15 +266,19 @@ impl ImpulseResponse {
 
     /// The IR in an encoded sound file (WAV, Ogg Vorbis, FLAC: whatever the cooked sound uses).
     /// A WAV whose `data` chunk is shorter than its header declares is refused as
-    /// [`ConvolutionError::Truncated`] (a decoder would otherwise play what is there).
+    /// [`ConvolutionError::Truncated`] (a decoder would otherwise play what is there), and so is
+    /// any file that does not decode within the default [`crate::SoundDecodeLimits`].
     pub fn from_encoded_bytes(bytes: &[u8]) -> Result<Self, ConvolutionError> {
         if bytes.is_empty() {
             return Err(ConvolutionError::Empty);
         }
         check_wav_complete(bytes)?;
-        let data =
-            kira::sound::static_sound::StaticSoundData::from_cursor(std::io::Cursor::new(bytes.to_vec()))
-                .map_err(|e| ConvolutionError::Truncated(e.to_string()))?;
+        let data = crate::decode::decode_static_bytes(
+            bytes.to_vec(),
+            "impulse response",
+            &crate::SoundDecodeLimits::default(),
+        )
+        .map_err(|e| ConvolutionError::Truncated(e.to_string()))?;
         Self::from_frames(&data.frames, data.sample_rate)
     }
 
@@ -394,7 +398,7 @@ fn check_wav_complete(bytes: &[u8]) -> Result<(), ConvolutionError> {
         return Ok(());
     }
     let mut at = 12usize;
-    while let Some(header) = bytes.get(at..at + 8) {
+    while let Some(header) = bytes.get(at..).and_then(|rest| rest.get(..8)) {
         let id = &header[0..4];
         let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
         let body = at + 8;
@@ -1065,6 +1069,20 @@ impl ConvolutionEffect {
         self.publish_slot();
     }
 
+    /// Ends the crossfade: the incoming slot is the current one and the old one is handed back.
+    fn finish_fade(&mut self) {
+        self.fading = false;
+        let finished = std::mem::replace(&mut self.current, self.incoming.take());
+        if let Some(old) = finished {
+            self.retire(old);
+        }
+        self.shared.crossfades_done.fetch_add(1, Ordering::Relaxed);
+        if self.current.is_none() {
+            self.wet_tail = 1;
+        }
+        self.publish_slot();
+    }
+
     /// Convolves the filled block into `pending`.
     fn run_block(&mut self) {
         self.take_command();
@@ -1090,6 +1108,11 @@ impl ConvolutionEffect {
             // Wet path silent: drain one block of zeros after the last slot went away.
             self.pending.fill(Frame::ZERO);
             self.wet_tail = self.wet_tail.saturating_sub(1);
+            if self.fading {
+                // Neither slot runs at the mixer's rate: there is nothing to hear of the fade, and
+                // the next command (a kernel at the new rate) waits for its end.
+                self.finish_fade();
+            }
         } else if self.fading {
             let half_pi = std::f32::consts::FRAC_PI_2;
             for (i, out) in self.pending.iter_mut().enumerate() {
@@ -1102,16 +1125,7 @@ impl ConvolutionEffect {
             }
             self.fade_pos += CONVOLUTION_PARTITION;
             if self.fade_pos >= self.fade_len {
-                self.fading = false;
-                let finished = std::mem::replace(&mut self.current, self.incoming.take());
-                if let Some(old) = finished {
-                    self.retire(old);
-                }
-                self.shared.crossfades_done.fetch_add(1, Ordering::Relaxed);
-                if self.current.is_none() {
-                    self.wet_tail = 1;
-                }
-                self.publish_slot();
+                self.finish_fade();
             }
         } else if let Some(slot) = self.current.as_ref() {
             self.pending.copy_from_slice(&slot.wet);

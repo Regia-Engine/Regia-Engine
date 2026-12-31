@@ -76,6 +76,11 @@ fn signal(gate: &Gate, step: u8) {
 }
 
 fn edit_app(project_dir: PathBuf) -> App {
+    std::fs::write(
+        project_dir.join("Regia.toml"),
+        "[project]\nname='Level fixture'\n[agent]\nseat='drive'\n",
+    )
+    .expect("Drive fixture manifest");
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     app.add_plugins(regia_scene::ScenePlugin);
@@ -410,10 +415,12 @@ fn run_script(gate: &Gate, parent: &std::path::Path) {
         gate,
         client.call(
             "editor.new_project",
-            json!({ "name": "M11 Yard", "path": parent, "template": "blank" }),
+            json!({ "name": "M11 Yard", "path": parent, "template": "blank", "seat": "drive" }),
         ),
     );
     assert!(created["warning"].is_null(), "startup level: {created}");
+    client = Agent(regia_agent::client::Client::connect_project(parent).expect("new project connection"));
+    client.0.set_read_timeout(Some(read_limit)).expect("read timeout");
     // Level files store `regia_scene::Name`. `scene.query_entities` matches the ECS
     // `Name` that `scene.spawn` inserts, so the blank marker is found by its pose.
     let marker = must(
@@ -687,9 +694,7 @@ fn run_script(gate: &Gate, parent: &std::path::Path) {
 
 #[test]
 fn agent_protocol_builds_a_level_and_plays_it() {
-    let parent = std::env::temp_dir().join(format!("regia-m11-level-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&parent);
-    std::fs::create_dir_all(&parent).expect("parent");
+    let parent = regia_test_utils::unique_temp_dir("regia-m11-level");
     project::set_recent_file_for_tests(parent.join("recents.txt"));
 
     let gate = Arc::new(Gate {

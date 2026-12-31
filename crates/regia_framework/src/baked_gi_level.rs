@@ -34,12 +34,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use regia_app::prelude::*;
 use regia_asset::baked_gi::BakedGiVolume;
 use regia_asset::baked_gi_split::{MAX_SPLIT_PARTS, split_part_path};
 use regia_asset::{AssetId, AssetServer, decode_cooked_file};
+use regia_core::file_stamp::FileIdentity;
 use regia_render::baked_gi::BakedGiLayer;
 use regia_render::{BakedGiSettings, RuntimeRenderer};
 use regia_scene::level::{LevelBakedGi, LevelBakedGiSettings, LevelManager, LevelSettings};
@@ -132,8 +132,8 @@ pub(crate) struct Stamp {
     kind: StampKind,
     /// Hot-reload count of the cooked asset (0 for a file).
     generation: u64,
-    /// Size and modification time of an uncooked file; `None` for a cooked asset or no file.
-    file: Option<(u64, Option<SystemTime>)>,
+    /// Which version of an uncooked file; `None` for a cooked asset or no file.
+    file: Option<FileIdentity>,
 }
 
 /// [`Stamp::kind`]: the [`Source`] without its path.
@@ -264,7 +264,7 @@ pub(crate) fn stamp_of(source: &Source, assets: Option<&AssetServer>) -> Stamp {
         Source::Raw(path) => Stamp {
             kind: StampKind::Raw,
             generation: 0,
-            file: std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok())),
+            file: FileIdentity::of(path),
         },
         Source::Missing => Stamp {
             kind: StampKind::Missing,
@@ -311,9 +311,7 @@ pub(crate) fn source_current(cached: &CachedSource, stamp: &Stamp, assets: Optio
             stamp.kind == StampKind::Cooked(*id) && generation == stamp.generation && stamp.file.is_none()
         }
         CachedSource::Raw(path) => {
-            let file = std::fs::metadata(path)
-                .ok()
-                .map(|meta| (meta.len(), meta.modified().ok()));
+            let file = FileIdentity::of(path);
             stamp.kind == StampKind::Raw && stamp.generation == 0 && stamp.file == file
         }
         CachedSource::Absent(path) => {

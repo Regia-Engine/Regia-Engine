@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `regia assets font-subset`: report what subsetting a font would do, and write the subset (ADR-2697, book
 //! `agents/font-subset.md`). `regia cook` and `regia package` run the same code on every font under `assets/`; this
-//! command answers for one file, with other locales or characters, without cooking.
+//! command answers for one file, with other locales or characters, without cooking. `--codepoints` makes a subset for
+//! a list of code points instead (ADR-16755).
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use regia_asset_pipeline::font_subset::{
-    FontSubsetMode, UNREADABLE_KEPT, plan_font, read_font_settings, read_project_charsets, run_plan,
-    summary_line,
+    FontSubsetMode, UNREADABLE_KEPT, parse_codepoints, plan_codepoints, plan_font, read_font_settings,
+    read_project_charsets, run_plan, summary_line,
 };
 use serde_json::json;
 
@@ -27,6 +28,10 @@ pub struct AssetsFontSubsetArgs {
     /// More characters to keep.
     #[arg(long, default_value = "", value_name = "TEXT")]
     pub chars: String,
+    /// Subset to exactly these characters: hexadecimal code points and ranges, `U+4E00-4E10,3042`. The project's
+    /// locales and the font's `.meta` are not read, and no ASCII or punctuation is added.
+    #[arg(long, value_name = "LIST", conflicts_with_all = ["locales", "chars", "project"])]
+    pub codepoints: Option<String>,
     /// Write the subset here. Without it nothing is written.
     #[arg(long, value_name = "FILE")]
     pub out: Option<PathBuf>,
@@ -40,16 +45,24 @@ pub struct AssetsFontSubsetArgs {
 /// # Errors
 ///
 /// The font or a locale cannot be read, the file is not a font (with its `font_subset_*` code), the settings are bad, a
-/// locale is unknown, or the output cannot be written.
+/// locale is unknown, the code point list does not parse, or the output cannot be written.
 pub fn run(args: &AssetsFontSubsetArgs) -> Result<String> {
     let bytes = std::fs::read(&args.font).with_context(|| format!("reading {}", args.font.display()))?;
-    let mut settings = read_font_settings(&args.font).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if !args.locales.is_empty() {
-        settings.subset = FontSubsetMode::Locales(args.locales.clone());
-    }
-    settings.extra_chars.push_str(&args.chars);
-    let plan = plan_font(&settings, &read_project_charsets(&args.project), &bytes)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let plan = match &args.codepoints {
+        Some(list) => {
+            let chars = parse_codepoints(list).map_err(|e| anyhow::anyhow!("{e}"))?;
+            plan_codepoints(&chars, &bytes)
+        }
+        None => {
+            let mut settings = read_font_settings(&args.font).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !args.locales.is_empty() {
+                settings.subset = FontSubsetMode::Locales(args.locales.clone());
+            }
+            settings.extra_chars.push_str(&args.chars);
+            plan_font(&settings, &read_project_charsets(&args.project), &bytes)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+    };
     let name = args.font.display().to_string();
     let made = run_plan(&name, &bytes, &plan);
     if made.summary.code.as_deref() == Some(UNREADABLE_KEPT) {
@@ -111,6 +124,7 @@ mod tests {
             project,
             locales: Vec::new(),
             chars: String::new(),
+            codepoints: None,
             out: None,
             json: false,
         }
@@ -217,6 +231,45 @@ mod tests {
         a.locales = vec!["xx".to_owned()];
         let err = run(&a).expect_err("unknown").to_string();
         assert!(err.contains("font_subset_unknown_locale"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The arguments as the command line gives them.
+    #[derive(Debug, clap::Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: AssetsFontSubsetArgs,
+    }
+
+    #[test]
+    fn a_code_point_list_makes_a_subset_of_exactly_those_characters() {
+        use clap::Parser as _;
+        let (root, font) = fixture_project();
+        let out = root.join("out/ui-list.ttf");
+        let line = |extra: &[&str]| {
+            let mut words = vec!["font-subset".into(), font.clone().into_os_string()];
+            words.extend(extra.iter().map(std::ffi::OsString::from));
+            Line::try_parse_from(words).map(|l| l.args)
+        };
+        let out_text = out.display().to_string();
+        let a = line(&["--codepoints", "U+0113,68", "--out", &out_text]).expect("the option parses");
+        let text = run(&a).expect("runs");
+        assert!(text.contains("(code point list)"), "{text}");
+        assert!(
+            text.contains("codepoints: the font does not map 1 character(s): h"),
+            "{text}"
+        );
+        let written = std::fs::read(&out).expect("the subset");
+        assert!(contours(&written, gid::E_MACRON) > 0, "listed");
+        assert_eq!(contours(&written, gid::Z), 0, "ASCII is not added to a list");
+        assert_eq!(contours(&written, gid::F), 0, "nor the text of the locales");
+
+        // A list is the whole choice: it does not mix with the locale options.
+        assert!(line(&["--codepoints", "41", "--locales", "fr"]).is_err());
+        assert!(line(&["--codepoints", "41", "--chars", "a"]).is_err());
+        let bad = line(&["--codepoints", "44-41"]).expect("parses as an option");
+        let err = run(&bad).expect_err("reversed").to_string();
+        assert!(err.contains("font_subset_bad_codepoints"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

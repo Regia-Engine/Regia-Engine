@@ -28,6 +28,8 @@ pub const NAVIGATION_POLYGONS_KEY: &str = "regia.navigation_polygons";
 pub const OCCLUSION_POLYGONS_KEY: &str = "regia.occlusion_polygons";
 /// Property key of a tile's alternatives.
 pub const ALTERNATIVES_KEY: &str = "regia.alternatives";
+/// Property key of a tile layer's shadow-casting flag (`false` disables shadows for that layer).
+pub const CASTS_SHADOWS_KEY: &str = "regia.casts_shadows";
 
 /// Most polygons one shape kind of one tile holds.
 pub const MAX_TILE_POLYGONS: usize = 64;
@@ -382,6 +384,33 @@ pub fn is_reserved_key(key: &str) -> bool {
     key.starts_with(RESERVED_PREFIX)
 }
 
+/// True unless `properties` explicitly sets [`CASTS_SHADOWS_KEY`] to `false` (spec 86 § 16.3).
+#[must_use]
+pub fn layer_casts_shadows(properties: &std::collections::BTreeMap<String, PropertyValue>) -> bool {
+    match properties.get(CASTS_SHADOWS_KEY) {
+        Some(PropertyValue::Bool(false)) => false,
+        Some(PropertyValue::String(s)) if s.trim().eq_ignore_ascii_case("false") => false,
+        _ => true,
+    }
+}
+
+/// Occlusion polygons of `def` (`regia.occlusion_polygons`); empty when absent or malformed.
+#[must_use]
+pub fn tile_occlusion_polygons(def: &TileDef) -> Vec<TilePolygon> {
+    match tile_polygons(def, TileShapeKind::Occlusion) {
+        Ok(polygons) => polygons,
+        Err(err) => {
+            tracing::warn!(
+                target: "regia_2d",
+                tile_id = def.id,
+                error = %err,
+                "invalid regia.occlusion_polygons; skipped"
+            );
+            Vec::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,6 +556,7 @@ mod tests {
                 spacing: 0,
                 margin: 0,
                 tiles: vec![def.clone()],
+                properties: std::collections::BTreeMap::new(),
             }],
             layers: Vec::new(),
             properties: Default::default(),

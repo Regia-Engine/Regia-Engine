@@ -14,9 +14,9 @@ use regia_scene::level::LevelUnloading;
 use regia_scene::stream_grid::CellCoord;
 use regia_scene::stream_plan::{SourceId, SourceView};
 use regia_scene::streaming::{
-    CellMember, CellRenderHidden, HlodCut, HlodCutEntry, HlodFade, HlodProxyMesh, HlodProxyResidency,
-    HlodProxyVoxels, HlodVoxelResidency, PrimaryStreamView, StreamAutoMember, StreamFrozen, StreamGates,
-    StreamGuarded, StreamTeleported, StreamViews, StreamingSource,
+    CellMember, CellRenderHidden, HlodCanopySkin, HlodCut, HlodCutEntry, HlodFade, HlodProxyMesh,
+    HlodProxyResidency, HlodProxyVoxels, HlodVoxelResidency, PrimaryStreamView, StreamAutoMember,
+    StreamFrozen, StreamGates, StreamGuarded, StreamTeleported, StreamViews, StreamingSource,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +40,13 @@ const POSE_VISIT_INLINE: usize = 32;
 // counts as one).
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static POSE_VISIT_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -330,10 +337,20 @@ pub(crate) fn guard(
                     stack.extend(more.iter());
                 }
             }
-            if let Some(cell) = streaming.move_member(entity, &descendants, member.map(|m| m.0), x, z) {
-                commands.entity(entity).insert(CellMember(cell));
-                for child in descendants {
-                    commands.entity(child).insert(CellMember(cell));
+            if let Some((level, cell)) =
+                streaming.move_member(entity, &descendants, member.map(|m| m.0), x, z)
+            {
+                // The member draws like the cell it is in now. The HLOD step marks a cell when it
+                // hides or shows, not a member that changes cells between two that stay as they are.
+                let hidden = streaming.hlod_hides(level, cell);
+                for member in std::iter::once(entity).chain(descendants) {
+                    let mut member = commands.entity(member);
+                    member.insert(CellMember(cell));
+                    if hidden {
+                        member.insert(CellRenderHidden);
+                    } else {
+                        member.remove::<CellRenderHidden>();
+                    }
                 }
             }
         }
@@ -356,19 +373,57 @@ pub(crate) fn guard(
     stats.source_frozen_steps += sources_frozen;
 }
 
+/// The local translation that puts an entity under `parent` at the origin-local point `target`: `target`
+/// itself without a parent. `None` when the parent chain has no pose or cannot be inverted (a cycle, a
+/// scale of 0).
+fn translation_under(parent: Option<&ChildOf>, target: Vec3, parents: &ParentChain) -> Option<Vec3> {
+    let Some(parent) = parent else {
+        return Some(target);
+    };
+    let pose = step_pose(&Transform::IDENTITY, Some(parent), parents)?;
+    let local = pose.inverse().transform_point3(target);
+    local.is_finite().then_some(local)
+}
+
 /// `StreamSet::Plan`, before planning: moves sources whose teleport target became ready.
+///
+/// A move ends with its pin released once the entity is at the target or is gone. A target that has no
+/// local position yet (past the origin grid, or under a parent without a usable pose) keeps the move and
+/// its pin, so the ground it waited for stays loaded.
 pub(crate) fn run_teleports(
     mut streaming: ResMut<WorldStreaming>,
     gates: Res<StreamGates>,
     origin: Res<WorldOrigin>,
-    mut transforms: Query<&mut Transform>,
+    mut transforms: ParamSet<(ParentChain, Query<&mut Transform>)>,
     mut commands: Commands,
 ) {
-    for moved in streaming.ready_moves(&gates) {
-        if let Ok(local) = origin.from_world(moved.target)
-            && let Ok(mut transform) = transforms.get_mut(moved.entity)
-        {
-            transform.translation = Vec3::from_array(local);
+    for mut moved in streaming.ready_moves(&gates) {
+        let local = {
+            let parents = transforms.p0();
+            let Ok((Some(_), parent)) = parents.get(moved.entity) else {
+                streaming.unpin(moved.pin);
+                continue;
+            };
+            origin
+                .from_world(moved.target)
+                .ok()
+                .and_then(|local| translation_under(parent, Vec3::from_array(local), &parents))
+        };
+        let Some(local) = local else {
+            if !moved.refused {
+                tracing::warn!(
+                    target: "regia_world",
+                    "teleport of {} to {:?} waits: the target has no position under its parent and origin",
+                    moved.entity,
+                    moved.target
+                );
+                moved.refused = true;
+            }
+            streaming.requeue_move(moved);
+            continue;
+        };
+        if let Ok(mut transform) = transforms.p1().get_mut(moved.entity) {
+            transform.translation = local;
             commands.entity(moved.entity).insert(StreamTeleported);
         }
         streaming.unpin(moved.pin);
@@ -419,6 +474,11 @@ pub(crate) fn hlod_step(
     mut commands: Commands,
 ) {
     let _span = tracing::trace_span!("stream_hlod").entered();
+    // The level with the tree closed while another streams on: its cut names what is gone.
+    if streaming.hlod_level().is_none() {
+        cut.set_if_neq(HlodCut::default());
+        return;
+    }
     if views.0.is_empty() || streaming.is_sim_only() {
         return;
     }
@@ -632,16 +692,33 @@ pub(crate) fn hlod_step(
                             cell: voxels.anchor,
                             local: [0.0; 3],
                         });
-                        let mut entity = commands.spawn((
-                            HlodProxyVoxels {
-                                node,
-                                proxy: voxels.proxy.0,
-                                bytes: voxels.bytes,
-                                voxel_size_m: voxels.voxel_size_m,
-                            },
-                            Transform::from_translation(Vec3::from_array(local)),
-                            regia_scene::level::LevelMember::from_level(level),
-                        ));
+                        let mut entity = if voxels.shape == crate::hlod_voxels::HLOD_SCATTER_SHAPE_SKIN {
+                            // White base color so the cooked vertex colors are not tinted by the
+                            // default material's 0.8 gray.
+                            commands.spawn((
+                                HlodProxyMesh {
+                                    node,
+                                    mesh: voxels.proxy.0,
+                                    bytes: voxels.bytes,
+                                    color: Some([1.0, 1.0, 1.0, 1.0]),
+                                    material: None,
+                                },
+                                HlodCanopySkin,
+                                Transform::from_translation(Vec3::from_array(local)),
+                                regia_scene::level::LevelMember::from_level(level),
+                            ))
+                        } else {
+                            commands.spawn((
+                                HlodProxyVoxels {
+                                    node,
+                                    proxy: voxels.proxy.0,
+                                    bytes: voxels.bytes,
+                                    voxel_size_m: voxels.voxel_size_m,
+                                },
+                                Transform::from_translation(Vec3::from_array(local)),
+                                regia_scene::level::LevelMember::from_level(level),
+                            ))
+                        };
                         if !draw {
                             entity.insert(CellRenderHidden);
                         }
@@ -791,11 +868,20 @@ pub(crate) fn watch_memory_trim(mut streaming: ResMut<WorldStreaming>, lifecycle
 
 /// `StreamSet::Guard`: publishes whether a streamed level is open as `StreamingActive` (opening and
 /// closing set it at once too; this catches any other path). Writes only on a change.
+///
+/// When the last level closed without an unload of the level manager, also publishes the zeroed
+/// gauges and drops the cut: the steps that keep both run only while a level streams.
 pub(crate) fn sync_streaming_active(
     streaming: Res<WorldStreaming>,
     active: Option<ResMut<regia_scene::streaming::StreamingActive>>,
+    mut stats: ResMut<crate::StreamStats>,
+    mut cut: ResMut<HlodCut>,
 ) {
     if let Some(mut active) = active {
+        if active.0 && !streaming.is_active() {
+            *stats = streaming.stats().clone();
+            cut.set_if_neq(HlodCut::default());
+        }
         active.set_if_neq(regia_scene::streaming::StreamingActive(streaming.is_active()));
     }
 }
@@ -837,7 +923,12 @@ pub(crate) fn publish_layouts(
 pub(crate) fn close_unloading_levels(
     mut streaming: ResMut<WorldStreaming>,
     mut gates: ResMut<StreamGates>,
-    (mut residency, mut voxel_residency): (ResMut<HlodProxyResidency>, ResMut<HlodVoxelResidency>),
+    (mut residency, mut voxel_residency, mut cut): (
+        ResMut<HlodProxyResidency>,
+        ResMut<HlodVoxelResidency>,
+        ResMut<HlodCut>,
+    ),
+    mut stats: ResMut<crate::StreamStats>,
     mut unloading: MessageReader<LevelUnloading>,
     mut views: ResMut<StreamViews>,
     (load_sets, mut active): (
@@ -861,10 +952,12 @@ pub(crate) fn close_unloading_levels(
             if had_proxies {
                 residency.resident.clear();
                 voxel_residency.resident.clear();
+                cut.set_if_neq(HlodCut::default());
             }
             // Nothing samples the sources now; a reader of the views must not see the old ones.
             if !streaming.is_active() {
                 views.0.clear();
+                *stats = streaming.stats().clone();
                 if let Some(active) = active.as_mut() {
                     active.set_if_neq(regia_scene::streaming::StreamingActive(false));
                 }

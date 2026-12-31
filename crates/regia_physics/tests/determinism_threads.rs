@@ -28,9 +28,9 @@ use regia_ecs::ecs::message::{Message, MessageCursor, Messages};
 use regia_ecs::ecs::schedule::{MultiThreadedExecutor, Schedules, SingleThreadedExecutor};
 use regia_ecs::prelude::*;
 use regia_physics::{
-    ActiveEvents, AuthoredCollision, Collider, ColliderShape, CollisionEnded, CollisionStarted, Joint,
-    JointBroken, JointKind, JointNoContacts, PhysicsPlugin, PhysicsStep, PhysicsWorld, QueryFilter,
-    RigidBody, RigidBodyHandle, TriggerEnter, TriggerExit, Velocity, WorldQueries,
+    ActiveEvents, AuthoredCollision, BodyHandle, Collider, ColliderShape, CollisionEnded, CollisionStarted,
+    Joint, JointBroken, JointKind, JointNoContacts, PhysicsPlugin, PhysicsStep, PhysicsWorld, QueryFilter,
+    RigidBody, TriggerEnter, TriggerExit, Velocity, WorldQueries,
 };
 use regia_scene::Transform;
 
@@ -345,7 +345,7 @@ fn run_scene(configure: impl FnOnce(&mut App)) -> u64 {
         let v = world.get::<Velocity>(entity).cloned().unwrap_or_default();
         hash.floats(&v.linear.to_array());
         hash.floats(&v.angular.to_array());
-        let handle = world.get::<RigidBodyHandle>(entity).map_or(u32::MAX, |h| h.raw);
+        let handle = world.get::<BodyHandle>(entity).map_or(u32::MAX, |h| h.raw);
         hash.word(handle);
     }
     hash.0

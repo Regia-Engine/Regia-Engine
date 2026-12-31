@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `scripts/macos-clean-install.sh` (ADR-10297): the scripted "clean Mac" install run for a packaged
-//! `.dmg`. The real run needs a Mac; these tests pin what any host can check: the script parses, its
-//! `--dry-run` plan holds every step of the install proof in order, the sanitized environment holds no
-//! developer tools, and bad usage ends with the documented lowercase codes.
+//! `.dmg`. The real run needs a Mac; these tests pin what any Unix host with POSIX `sh` can check:
+//! the script parses, its `--dry-run` plan holds every step of the install proof in order, the
+//! sanitized environment holds no developer tools, and bad usage ends with the documented lowercase
+//! codes. Every test here executes the POSIX shell script through `sh`, so the file is `cfg(unix)`.
+
+#![cfg(unix)]
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

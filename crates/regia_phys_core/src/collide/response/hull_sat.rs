@@ -52,6 +52,7 @@ use crate::collide::pair::PairContact;
 use crate::collide::pool::{Geom, reference_point};
 use crate::collide::response::hooks::{BodyLayers, ContactHooks, ContactPolicy, PairFilter, PairOutcome};
 use crate::collide::response::record::{ContactImpact, ContactRecord};
+use crate::collide::response::retention::{ContactCandidate, ContactRetention, HeldRestore};
 use crate::collide::response::solver::{
     ContactQuery, ContactSolver, DirectionFlags, PairResponse, ResponseParams, ResponseRule, StepParams,
     planar_direction, speed_change,
@@ -393,9 +394,21 @@ pub enum ImpactDamageCurve {
 }
 
 impl ImpactDamageCurve {
-    /// Evaluate the damage (hit points, `>= 0.0`) at `speed` m/s.
+    /// Evaluate the damage (hit points, `>= 0.0`) at `speed` m/s using the curve's own
+    /// `nominal_mass` (for [`Self::Quadratic`]).
     #[must_use]
     pub fn eval(&self, speed: f32) -> f32 {
+        match *self {
+            Self::Quadratic { nominal_mass, .. } => self.eval_with_mass(speed, nominal_mass),
+            Self::None | Self::Linear { .. } => self.eval_with_mass(speed, 0.0),
+        }
+    }
+
+    /// Evaluate the damage (hit points, `>= 0.0`) at `speed` m/s substituting `mass` kg into
+    /// [`Self::Quadratic`] (`speed * speed * mass * factor / divisor` left to right). For
+    /// [`Self::None`] and [`Self::Linear`], `mass` is ignored.
+    #[must_use]
+    pub fn eval_with_mass(&self, speed: f32, mass: f32) -> f32 {
         if !speed.is_finite() {
             return 0.0;
         }
@@ -422,12 +435,15 @@ impl ImpactDamageCurve {
             Self::Quadratic {
                 safe_speed,
                 safe_inclusive,
-                nominal_mass,
+                nominal_mass: _,
                 factor,
                 divisor,
                 multiplier,
                 floor_before_multiplier,
             } => {
+                if !mass.is_finite() {
+                    return 0.0;
+                }
                 let passes = if safe_inclusive {
                     speed >= safe_speed
                 } else {
@@ -436,7 +452,7 @@ impl ImpactDamageCurve {
                 if !passes {
                     return 0.0;
                 }
-                let raw = speed * speed * nominal_mass * factor / divisor;
+                let raw = speed * speed * mass * factor / divisor;
                 let dmg = if floor_before_multiplier {
                     raw.floor() * multiplier
                 } else {
@@ -444,6 +460,32 @@ impl ImpactDamageCurve {
                 };
                 if dmg.is_finite() && dmg > 0.0 { dmg } else { 0.0 }
             }
+        }
+    }
+
+    /// Return a copy of this curve with `nominal_mass` updated on [`Self::Quadratic`] (leaves
+    /// [`Self::None`] and [`Self::Linear`] unchanged).
+    #[must_use]
+    pub const fn with_nominal_mass(self, nominal_mass: f32) -> Self {
+        match self {
+            Self::Quadratic {
+                safe_speed,
+                safe_inclusive,
+                nominal_mass: _,
+                factor,
+                divisor,
+                multiplier,
+                floor_before_multiplier,
+            } => Self::Quadratic {
+                safe_speed,
+                safe_inclusive,
+                nominal_mass,
+                factor,
+                divisor,
+                multiplier,
+                floor_before_multiplier,
+            },
+            other => other,
         }
     }
 }
@@ -549,6 +591,65 @@ impl DetState for ImpactDamageCurve {
     }
 }
 
+/// Which mass (kg) feeds [`ImpactDamageCurve::Quadratic`] during contact and ground-impact scoring.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ImpactDamageMass {
+    /// Use each curve's own [`ImpactDamageCurve::Quadratic`] `nominal_mass` (`1500.0` kg in
+    /// [`ImpactDamageParams::hover_quadratic`]).
+    #[default]
+    Nominal,
+    /// Override every quadratic curve's reference mass with this fixed value (kg).
+    Fixed(f32),
+    /// Use the struck body's own mass (falling back to [`ResponseParams::fixed_body_mass`] for
+    /// non-moving bodies, or the curve's `nominal_mass` when no body mass is supplied).
+    SelfMass,
+    /// Use the striking (other) body's mass on moving-vs-moving or foot contacts, or the body's
+    /// own mass on static or ground contacts (falling back to [`ResponseParams::fixed_body_mass`]
+    /// or the curve's `nominal_mass` when unavailable).
+    Striker,
+}
+
+impl StateHash for ImpactDamageMass {
+    fn hash_into(&self, mix: &mut Mix) {
+        match *self {
+            Self::Nominal => 0u8.hash_into(mix),
+            Self::Fixed(mass) => {
+                1u8.hash_into(mix);
+                mass.hash_into(mix);
+            }
+            Self::SelfMass => 2u8.hash_into(mix),
+            Self::Striker => 3u8.hash_into(mix),
+        }
+    }
+}
+
+impl DetState for ImpactDamageMass {
+    const STATE_TAG: [u8; 8] = *b"RGHSMSRL";
+    const STATE_VERSION: u32 = 1;
+
+    fn save(&self, w: &mut DetWriter) {
+        match *self {
+            Self::Nominal => w.u8(0),
+            Self::Fixed(mass) => {
+                w.u8(1);
+                w.f32(mass);
+            }
+            Self::SelfMass => w.u8(2),
+            Self::Striker => w.u8(3),
+        }
+    }
+
+    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        match r.u8()? {
+            0 => Ok(Self::Nominal),
+            1 => Ok(Self::Fixed(r.f32()?)),
+            2 => Ok(Self::SelfMass),
+            3 => Ok(Self::Striker),
+            _ => Err(DetStateError::bad_value("unknown impact damage mass source tag")),
+        }
+    }
+}
+
 /// Complete impact-damage configuration covering ram contacts, foot contacts, terrain hits, and
 /// hard landings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -571,6 +672,9 @@ pub struct ImpactDamageParams {
     /// Whether downward velocity removed by [`ContactStatics::floor_after_motion`] inside
     /// [`HullSatSolver::solve`] is scored automatically as a hard landing.
     pub score_floor_clamp: bool,
+    /// Which mass feeds [`ImpactDamageCurve::Quadratic`] evaluations
+    /// ([`ImpactDamageMass::Nominal`] by default).
+    pub mass_source: ImpactDamageMass,
 }
 
 impl Default for ImpactDamageParams {
@@ -612,22 +716,35 @@ impl Default for ImpactDamageParams {
             hover_landing_damage: false,
             friendly_fire_moving: false,
             score_floor_clamp: false,
+            mass_source: ImpactDamageMass::Nominal,
         }
     }
 }
 
 impl ImpactDamageParams {
-    /// Quadratic ram, static-impact, foot, terrain, and hard-landing curves:
-    /// - moving contact: `floor(v² · 1500 · 0.25 / 10000)` for `v > 0`
-    /// - static / terrain / landing: `floor(v² · 1500 · 0.375 / 10000)` for `v >= 5`
-    /// - foot contact: `floor(v² · 1500 · 0.25 / 10000) * 10` for `v > 1`
+    /// Default nominal reference mass (kg) used by [`Self::hover_quadratic`].
+    pub const DEFAULT_QUADRATIC_MASS: f32 = 1500.0;
+
+    /// Quadratic ram, static-impact, foot, terrain, and hard-landing curves using
+    /// [`Self::DEFAULT_QUADRATIC_MASS`] (`1500.0` kg):
+    /// - moving contact: `floor(v² · m · 0.25 / 10000)` for `v > 0`
+    /// - static / terrain / landing: `floor(v² · m · 0.375 / 10000)` for `v >= 5`
+    /// - foot contact: `floor(v² · m · 0.25 / 10000) * 10` for `v > 1`
     /// - `hover_landing_damage = false`, `friendly_fire_moving = false`, `score_floor_clamp = false`
     #[must_use]
     pub const fn hover_quadratic() -> Self {
+        Self::hover_quadratic_with_mass(Self::DEFAULT_QUADRATIC_MASS)
+    }
+
+    /// Quadratic ram, static-impact, foot, terrain, and hard-landing curves with a caller-supplied
+    /// `nominal_mass` (kg). Passing [`Self::DEFAULT_QUADRATIC_MASS`] (`1500.0`) reproduces
+    /// [`Self::hover_quadratic`] bit for bit.
+    #[must_use]
+    pub const fn hover_quadratic_with_mass(nominal_mass: f32) -> Self {
         let ground = ImpactDamageCurve::Quadratic {
             safe_speed: 5.0,
             safe_inclusive: true,
-            nominal_mass: 1500.0,
+            nominal_mass,
             factor: 0.375,
             divisor: 10_000.0,
             multiplier: 1.0,
@@ -637,7 +754,7 @@ impl ImpactDamageParams {
             moving_contact: ImpactDamageCurve::Quadratic {
                 safe_speed: 0.0,
                 safe_inclusive: false,
-                nominal_mass: 1500.0,
+                nominal_mass,
                 factor: 0.25,
                 divisor: 10_000.0,
                 multiplier: 1.0,
@@ -647,7 +764,7 @@ impl ImpactDamageParams {
             foot_contact: ImpactDamageCurve::Quadratic {
                 safe_speed: 1.0,
                 safe_inclusive: false,
-                nominal_mass: 1500.0,
+                nominal_mass,
                 factor: 0.25,
                 divisor: 10_000.0,
                 multiplier: 10.0,
@@ -658,7 +775,26 @@ impl ImpactDamageParams {
             hover_landing_damage: false,
             friendly_fire_moving: false,
             score_floor_clamp: false,
+            mass_source: ImpactDamageMass::Nominal,
         }
+    }
+
+    /// Return a copy with `nominal_mass` updated on every quadratic curve in this configuration.
+    #[must_use]
+    pub const fn with_nominal_mass(mut self, nominal_mass: f32) -> Self {
+        self.moving_contact = self.moving_contact.with_nominal_mass(nominal_mass);
+        self.static_contact = self.static_contact.with_nominal_mass(nominal_mass);
+        self.foot_contact = self.foot_contact.with_nominal_mass(nominal_mass);
+        self.terrain_hit = self.terrain_hit.with_nominal_mass(nominal_mass);
+        self.hard_landing = self.hard_landing.with_nominal_mass(nominal_mass);
+        self
+    }
+
+    /// Return a copy with [`Self::mass_source`] set to `mass_source`.
+    #[must_use]
+    pub const fn with_mass_source(mut self, mass_source: ImpactDamageMass) -> Self {
+        self.mass_source = mass_source;
+        self
     }
 
     /// Linear threshold curves: contacts above 25 m/s at 3 HP/(m/s), terrain hits above 20 m/s at
@@ -690,25 +826,68 @@ impl ImpactDamageParams {
             hover_landing_damage: false,
             friendly_fire_moving: false,
             score_floor_clamp: false,
+            mass_source: ImpactDamageMass::Nominal,
+        }
+    }
+
+    fn eval_curve(&self, curve: &ImpactDamageCurve, speed: f32, body_mass: Option<f32>) -> f32 {
+        match self.mass_source {
+            ImpactDamageMass::Nominal => curve.eval(speed),
+            ImpactDamageMass::Fixed(m) => curve.eval_with_mass(speed, m),
+            ImpactDamageMass::SelfMass | ImpactDamageMass::Striker => match body_mass {
+                Some(m) => curve.eval_with_mass(speed, m),
+                None => curve.eval(speed),
+            },
         }
     }
 
     /// Damage for a non-foot body striking a moving body at speed change `speed` (m/s).
     #[must_use]
     pub fn eval_moving_contact(&self, speed: f32) -> f32 {
-        self.moving_contact.eval(speed)
+        self.eval_curve(&self.moving_contact, speed, None)
+    }
+
+    /// Damage for a non-foot body (`self_mass` kg) striking a moving body (`other_mass` kg) at
+    /// speed change `speed` (m/s), selecting mass per [`Self::mass_source`].
+    #[must_use]
+    pub fn eval_moving_contact_with_mass(&self, speed: f32, self_mass: f32, other_mass: f32) -> f32 {
+        let m = match self.mass_source {
+            ImpactDamageMass::Striker => Some(other_mass),
+            ImpactDamageMass::SelfMass => Some(self_mass),
+            ImpactDamageMass::Nominal | ImpactDamageMass::Fixed(_) => None,
+        };
+        self.eval_curve(&self.moving_contact, speed, m)
     }
 
     /// Damage for a non-foot body striking a static/fixed obstacle at speed change `speed` (m/s).
     #[must_use]
     pub fn eval_static_contact(&self, speed: f32) -> f32 {
-        self.static_contact.eval(speed)
+        self.eval_curve(&self.static_contact, speed, None)
+    }
+
+    /// Damage for a non-foot body (`self_mass` kg) striking a static/fixed obstacle at speed change
+    /// `speed` (m/s), selecting mass per [`Self::mass_source`].
+    #[must_use]
+    pub fn eval_static_contact_with_mass(&self, speed: f32, self_mass: f32) -> f32 {
+        self.eval_curve(&self.static_contact, speed, Some(self_mass))
     }
 
     /// Damage for a foot body struck at closing speed `closing_speed` (m/s).
     #[must_use]
     pub fn eval_foot_contact(&self, closing_speed: f32) -> f32 {
-        self.foot_contact.eval(closing_speed)
+        self.eval_curve(&self.foot_contact, closing_speed, None)
+    }
+
+    /// Damage for a foot body (`self_mass` kg) struck by another body (`other_mass` kg) at closing
+    /// speed `closing_speed` (m/s), selecting mass per [`Self::mass_source`].
+    #[must_use]
+    pub fn eval_foot_contact_with_mass(&self, closing_speed: f32, self_mass: f32, other_mass: f32) -> f32 {
+        let m = match self.mass_source {
+            ImpactDamageMass::Striker => Some(other_mass),
+            ImpactDamageMass::SelfMass => Some(self_mass),
+            ImpactDamageMass::Nominal | ImpactDamageMass::Fixed(_) => None,
+        };
+        self.eval_curve(&self.foot_contact, closing_speed, m)
     }
 
     /// Damage for a terrain wall/cliff hit at `speed` (m/s). Impacts at or below
@@ -718,7 +897,16 @@ impl ImpactDamageParams {
         if !speed.is_finite() || (min_unhurt_speed.is_finite() && speed <= min_unhurt_speed) {
             return 0.0;
         }
-        self.terrain_hit.eval(speed)
+        self.eval_curve(&self.terrain_hit, speed, None)
+    }
+
+    /// Damage for a terrain wall/cliff hit for a body of `body_mass` kg at `speed` (m/s).
+    #[must_use]
+    pub fn eval_terrain_hit_with_mass(&self, speed: f32, min_unhurt_speed: f32, body_mass: f32) -> f32 {
+        if !speed.is_finite() || (min_unhurt_speed.is_finite() && speed <= min_unhurt_speed) {
+            return 0.0;
+        }
+        self.eval_curve(&self.terrain_hit, speed, Some(body_mass))
     }
 
     /// Damage for a vertical hard landing at `speed` (m/s). Returns `0.0` when
@@ -731,7 +919,49 @@ impl ImpactDamageParams {
         {
             return 0.0;
         }
-        self.hard_landing.eval(speed)
+        self.eval_curve(&self.hard_landing, speed, None)
+    }
+
+    /// Damage for a vertical hard landing for a body of `body_mass` kg at `speed` (m/s).
+    #[must_use]
+    pub fn eval_hard_landing_with_mass(&self, speed: f32, min_unhurt_speed: f32, body_mass: f32) -> f32 {
+        if !self.hover_landing_damage
+            || !speed.is_finite()
+            || (min_unhurt_speed.is_finite() && speed <= min_unhurt_speed)
+        {
+            return 0.0;
+        }
+        self.eval_curve(&self.hard_landing, speed, Some(body_mass))
+    }
+
+    /// Decode a version 1 [`ImpactDamageParams`] snapshot body (pre-[`ImpactDamageMass`]).
+    pub fn load_v1(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Ok(Self {
+            moving_contact: ImpactDamageCurve::load(r)?,
+            static_contact: ImpactDamageCurve::load(r)?,
+            foot_contact: ImpactDamageCurve::load(r)?,
+            terrain_hit: ImpactDamageCurve::load(r)?,
+            hard_landing: ImpactDamageCurve::load(r)?,
+            hover_landing_damage: r.bool()?,
+            friendly_fire_moving: r.bool()?,
+            score_floor_clamp: r.bool()?,
+            mass_source: ImpactDamageMass::Nominal,
+        })
+    }
+
+    /// Migrate a framed version 1 [`ImpactDamageParams`] snapshot (`RGHSDMG1` v1) to version 2,
+    /// defaulting [`Self::mass_source`] to [`ImpactDamageMass::Nominal`].
+    pub fn migrate_v1_to_v2(bytes: &[u8]) -> Result<Vec<u8>, DetStateError> {
+        let (tick, mut r) = crate::state::open_frame(
+            bytes,
+            crate::state::DetReadLimits::DEFAULT,
+            crate::state::SnapshotKind::State,
+            Self::STATE_TAG,
+            1,
+        )?;
+        let params = Self::load_v1(&mut r)?;
+        r.finish()?;
+        crate::state::snapshot(&params, tick)
     }
 }
 
@@ -745,12 +975,16 @@ impl StateHash for ImpactDamageParams {
         self.hover_landing_damage.hash_into(mix);
         self.friendly_fire_moving.hash_into(mix);
         self.score_floor_clamp.hash_into(mix);
+        if self.mass_source != ImpactDamageMass::Nominal {
+            u64::from_le_bytes(*b"RGHSMSRL").hash_into(mix);
+            self.mass_source.hash_into(mix);
+        }
     }
 }
 
 impl DetState for ImpactDamageParams {
     const STATE_TAG: [u8; 8] = *b"RGHSDMG1";
-    const STATE_VERSION: u32 = 1;
+    const STATE_VERSION: u32 = 2;
 
     fn save(&self, w: &mut DetWriter) {
         self.moving_contact.save(w);
@@ -761,19 +995,13 @@ impl DetState for ImpactDamageParams {
         w.bool(self.hover_landing_damage);
         w.bool(self.friendly_fire_moving);
         w.bool(self.score_floor_clamp);
+        self.mass_source.save(w);
     }
 
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
-        Ok(Self {
-            moving_contact: ImpactDamageCurve::load(r)?,
-            static_contact: ImpactDamageCurve::load(r)?,
-            foot_contact: ImpactDamageCurve::load(r)?,
-            terrain_hit: ImpactDamageCurve::load(r)?,
-            hard_landing: ImpactDamageCurve::load(r)?,
-            hover_landing_damage: r.bool()?,
-            friendly_fire_moving: r.bool()?,
-            score_floor_clamp: r.bool()?,
-        })
+        let mut params = Self::load_v1(r)?;
+        params.mass_source = ImpactDamageMass::load(r)?;
+        Ok(params)
     }
 }
 
@@ -1008,9 +1236,58 @@ impl StateHash for HullSatParams {
     }
 }
 
+impl HullSatParams {
+    /// Decode a version 1 [`HullSatParams`] snapshot body (pre-[`ImpactDamageMass`]).
+    pub fn load_v1(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        let step = StepParams::load(r)?;
+        let moving = PairMaterial::load(r)?;
+        let fixed = PairMaterial::load(r)?;
+        let foot = PairMaterial::load(r)?;
+        let foot_rest_speed = r.f32()?;
+        let relief = RecentRelief::load(r)?;
+        let sweep = SweepParams::load(r)?;
+        let sweep_enabled = r.bool()?;
+        let head_on_cone = if r.bool()? {
+            Some(HeadOnCone::load(r)?)
+        } else {
+            None
+        };
+        let impact_damage = ImpactDamageParams::load_v1(r)?;
+        let dt = r.f32()?;
+        Ok(Self {
+            step,
+            moving,
+            fixed,
+            foot,
+            foot_rest_speed,
+            relief,
+            sweep,
+            sweep_enabled,
+            head_on_cone,
+            impact_damage,
+            dt,
+        })
+    }
+
+    /// Migrate a framed version 1 [`HullSatParams`] snapshot (`RGHSTPRM` v1) to version 2,
+    /// defaulting `impact_damage.mass_source` to [`ImpactDamageMass::Nominal`].
+    pub fn migrate_v1_to_v2(bytes: &[u8]) -> Result<Vec<u8>, DetStateError> {
+        let (tick, mut r) = crate::state::open_frame(
+            bytes,
+            crate::state::DetReadLimits::DEFAULT,
+            crate::state::SnapshotKind::State,
+            Self::STATE_TAG,
+            1,
+        )?;
+        let params = Self::load_v1(&mut r)?;
+        r.finish()?;
+        crate::state::snapshot(&params, tick)
+    }
+}
+
 impl DetState for HullSatParams {
     const STATE_TAG: [u8; 8] = *b"RGHSTPRM";
-    const STATE_VERSION: u32 = 1;
+    const STATE_VERSION: u32 = 2;
 
     fn save(&self, w: &mut DetWriter) {
         self.step.save(w);
@@ -1064,10 +1341,65 @@ impl DetState for HullSatParams {
     }
 }
 
-/// Optional per-pair exemption hook for [`HullSatWorld`] (e.g. tow/cargo pairs or ejecting pilots).
+/// Optional game rules for [`HullSatWorld`]: per-pair exemption (e.g. tow/cargo pairs or ejecting
+/// pilots) and contact retention.
+///
+/// A closure over two bodies is a [`Self::allow_pair`] rule with every other method at its default,
+/// which keeps every contact.
 pub trait HullSatAllow {
     /// Return `false` to skip resolving `(a, b)` this step.
     fn allow_pair(&mut self, a: &HullSatBody, b: &HullSatBody) -> bool;
+
+    /// [`ContactHooks::retention`] of the solve.
+    ///
+    /// A dropped contact changes no velocity. It still scores impact damage from its
+    /// [`ContactCandidate::impulse`] and [`ContactCandidate::closing`], is listed in
+    /// [`HullSatSolver::dropped`], and leaves no hard-contact timestamp for [`RecentRelief`].
+    fn retention(&self) -> ContactRetention {
+        ContactRetention::All
+    }
+
+    /// [`ContactHooks::single_contact`] of the solve.
+    fn single_contact(&self, body: &HullSatBody) -> bool {
+        let _ = body;
+        false
+    }
+
+    /// [`ContactHooks::retention_key`] of the solve.
+    fn retention_key(&self, a: &HullSatBody, b: &HullSatBody, pair: (usize, usize)) -> [u64; 3] {
+        let _ = (a, b);
+        [pair.0 as u64, pair.1 as u64, 0]
+    }
+
+    /// [`ContactHooks::wants_candidates`] of the solve.
+    fn wants_candidates(&self) -> bool {
+        false
+    }
+
+    /// [`ContactHooks::select_contacts`] of the solve.
+    fn select_contacts(&mut self, bodies: &[HullSatBody], candidates: &mut [ContactCandidate]) {
+        let _ = (bodies, candidates);
+    }
+
+    /// [`ContactHooks::custom_response_shared`] of the solve, for a pair whose
+    /// [`PairResponse::custom`] flag [`Self::select_contacts`] set. The default changes no velocity.
+    fn custom_response_shared(
+        &mut self,
+        a: &mut HullSatBody,
+        b: &mut HullSatBody,
+        contact: PairContact,
+        closing: f32,
+        share: [bool; 2],
+    ) -> (f32, f32) {
+        let _ = (a, b, contact, share);
+        (0.0, det_max(closing, 0.0))
+    }
+
+    /// [`ContactHooks::restore_held`] of the solve.
+    fn restore_held(&mut self, index: usize, body: &HullSatBody, swept: bool) -> Option<HeldRestore> {
+        let _ = (index, body, swept);
+        None
+    }
 }
 
 impl<F: FnMut(&HullSatBody, &HullSatBody) -> bool> HullSatAllow for F {
@@ -1101,7 +1433,8 @@ fn off_the_path(a: &HullSatBody, b: &HullSatBody, dir: Vec3, cone: HeadOnCone) -
         _ => return dir,
     };
     let speed = sqrt(u.x * u.x + u.z * u.z);
-    if speed < cone.min_speed {
+    // A body at rest has no path, also when `min_speed` is zero.
+    if !(speed.is_finite() && speed > 0.0 && speed >= cone.min_speed) {
         return dir;
     }
     let u = Vec3::new(u.x / speed, 0.0, u.z / speed);
@@ -1203,6 +1536,56 @@ impl ContactHooks<HullSatMeta> for HullSatHooks<'_, '_> {
         }
     }
 
+    fn retention(&self) -> ContactRetention {
+        match &self.allow {
+            Some(rules) => rules.retention(),
+            None => ContactRetention::All,
+        }
+    }
+
+    fn single_contact(&self, body: &HullSatBody) -> bool {
+        self.allow
+            .as_ref()
+            .is_some_and(|rules| rules.single_contact(body))
+    }
+
+    fn retention_key(&self, a: &HullSatBody, b: &HullSatBody, pair: (usize, usize)) -> [u64; 3] {
+        match &self.allow {
+            Some(rules) => rules.retention_key(a, b, pair),
+            None => [pair.0 as u64, pair.1 as u64, 0],
+        }
+    }
+
+    fn wants_candidates(&self) -> bool {
+        self.allow.as_ref().is_some_and(|rules| rules.wants_candidates())
+    }
+
+    fn select_contacts(&mut self, bodies: &[HullSatBody], candidates: &mut [ContactCandidate]) {
+        if let Some(rules) = self.allow.as_deref_mut() {
+            rules.select_contacts(bodies, candidates);
+        }
+    }
+
+    fn custom_response_shared(
+        &mut self,
+        a: &mut HullSatBody,
+        b: &mut HullSatBody,
+        contact: PairContact,
+        closing: f32,
+        share: [bool; 2],
+    ) -> (f32, f32) {
+        match self.allow.as_deref_mut() {
+            Some(rules) => rules.custom_response_shared(a, b, contact, closing, share),
+            None => (0.0, det_max(closing, 0.0)),
+        }
+    }
+
+    fn restore_held(&mut self, index: usize, body: &HullSatBody, swept: bool) -> Option<HeldRestore> {
+        self.allow
+            .as_deref_mut()
+            .and_then(|rules| rules.restore_held(index, body, swept))
+    }
+
     fn pair_response(&mut self, a: &HullSatBody, b: &HullSatBody, _base: PairResponse) -> PairResponse {
         let share = [!a.user.graced, !b.user.graced];
         if a.user.foot || b.user.foot {
@@ -1260,7 +1643,10 @@ impl ContactHooks<HullSatMeta> for HullSatHooks<'_, '_> {
 
     fn on_pair(&mut self, bodies: &[HullSatBody], outcome: &PairOutcome) {
         let (a, b) = (outcome.a, outcome.b);
-        if self.params.relief.end_secs > 0.0 && outcome.removed_speed > self.params.step.response.rest_speed {
+        if self.params.relief.end_secs > 0.0
+            && !outcome.dropped()
+            && outcome.removed_speed > self.params.step.response.rest_speed
+        {
             if bodies[a].moving {
                 self.hard_hits.push(bodies[a].id);
             }
@@ -1272,15 +1658,24 @@ impl ContactHooks<HullSatMeta> for HullSatHooks<'_, '_> {
             return;
         }
         let dmg_params = &self.params.impact_damage;
+        let fixed_mass = self.params.step.response.fixed_body_mass;
+        let body_mass = |idx: usize| -> f32 {
+            let body = &bodies[idx];
+            if body.moving && body.mass.is_finite() && body.mass > 0.0 {
+                body.mass
+            } else {
+                fixed_mass
+            }
+        };
         if bodies[a].user.foot || bodies[b].user.foot {
             let closing = outcome.removed_speed;
             if bodies[a].user.foot {
-                let d = dmg_params.eval_foot_contact(closing);
+                let d = dmg_params.eval_foot_contact_with_mass(closing, body_mass(a), body_mass(b));
                 self.hurt[a] += d;
                 self.max_body_speed[a] = det_max(self.max_body_speed[a], closing);
             }
             if bodies[b].user.foot {
-                let d = dmg_params.eval_foot_contact(closing);
+                let d = dmg_params.eval_foot_contact_with_mass(closing, body_mass(b), body_mass(a));
                 self.hurt[b] += d;
                 self.max_body_speed[b] = det_max(self.max_body_speed[b], closing);
             }
@@ -1294,14 +1689,13 @@ impl ContactHooks<HullSatMeta> for HullSatHooks<'_, '_> {
         {
             return;
         }
-        let fixed_mass = self.params.step.response.fixed_body_mass;
         for (i, other) in [(a, b), (b, a)] {
             let speed = speed_change(&bodies[i], outcome.impulse, fixed_mass);
             self.max_ram_speed = det_max(self.max_ram_speed, speed);
             let d = if bodies[other].moving {
-                dmg_params.eval_moving_contact(speed)
+                dmg_params.eval_moving_contact_with_mass(speed, body_mass(i), body_mass(other))
             } else {
-                dmg_params.eval_static_contact(speed)
+                dmg_params.eval_static_contact_with_mass(speed, body_mass(i))
             };
             self.hurt[i] += d;
             self.max_body_speed[i] = det_max(self.max_body_speed[i], speed);
@@ -1363,6 +1757,13 @@ impl HullSatSolver {
         self.scratch.records()
     }
 
+    /// Contacts of the last solve that [`HullSatAllow::retention`] or
+    /// [`HullSatAllow::select_contacts`] dropped; see [`ContactScratch::dropped`].
+    #[must_use]
+    pub fn dropped(&self) -> &[ContactRecord] {
+        self.scratch.dropped()
+    }
+
     /// Combined collision and impact diagnostics from the last solve (plus any ground impacts
     /// recorded since).
     #[must_use]
@@ -1395,6 +1796,32 @@ impl HullSatSolver {
         min_unhurt_speed: f32,
         params: &ImpactDamageParams,
     ) -> f32 {
+        self.record_ground_impact_inner(body, kind, speed, min_unhurt_speed, None, params)
+    }
+
+    /// Score a ground impact for `body` with explicit `body_mass` (kg), feeding `body_mass` into
+    /// [`ImpactDamageParams::mass_source`] when it selects per-body mass.
+    pub fn record_ground_impact_with_mass(
+        &mut self,
+        body: EntityId,
+        kind: GroundImpactKind,
+        speed: f32,
+        min_unhurt_speed: f32,
+        body_mass: f32,
+        params: &ImpactDamageParams,
+    ) -> f32 {
+        self.record_ground_impact_inner(body, kind, speed, min_unhurt_speed, Some(body_mass), params)
+    }
+
+    fn record_ground_impact_inner(
+        &mut self,
+        body: EntityId,
+        kind: GroundImpactKind,
+        speed: f32,
+        min_unhurt_speed: f32,
+        body_mass: Option<f32>,
+        params: &ImpactDamageParams,
+    ) -> f32 {
         let clamped_speed = if speed.is_finite() && speed > 0.0 {
             speed
         } else {
@@ -1404,7 +1831,10 @@ impl HullSatSolver {
             GroundImpactKind::TerrainHit => {
                 self.last_stats.impacts.max_terrain_speed =
                     det_max(self.last_stats.impacts.max_terrain_speed, clamped_speed);
-                let d = params.eval_terrain_hit(clamped_speed, min_unhurt_speed);
+                let d = match body_mass {
+                    Some(m) => params.eval_terrain_hit_with_mass(clamped_speed, min_unhurt_speed, m),
+                    None => params.eval_terrain_hit(clamped_speed, min_unhurt_speed),
+                };
                 if d > 0.0 {
                     self.last_stats.impacts.terrain_hits += 1;
                 }
@@ -1413,7 +1843,10 @@ impl HullSatSolver {
             GroundImpactKind::HardLanding => {
                 self.last_stats.impacts.max_landing_speed =
                     det_max(self.last_stats.impacts.max_landing_speed, clamped_speed);
-                let d = params.eval_hard_landing(clamped_speed, min_unhurt_speed);
+                let d = match body_mass {
+                    Some(m) => params.eval_hard_landing_with_mass(clamped_speed, min_unhurt_speed, m),
+                    None => params.eval_hard_landing(clamped_speed, min_unhurt_speed),
+                };
                 if d > 0.0 {
                     self.last_stats.impacts.landings += 1;
                 }
@@ -1542,7 +1975,7 @@ impl ContactSolver for HullSatSolver {
         } = hooks;
 
         if settings.relief.end_secs > 0.0 && settings.dt.is_finite() && settings.dt > 0.0 {
-            let horizon = (settings.relief.end_secs / settings.dt) as u64 + 1;
+            let horizon = ((settings.relief.end_secs / settings.dt) as u64).saturating_add(1);
             self.contact_memory
                 .retain(|_, &mut t| world.tick.saturating_sub(t) <= horizon);
             for id in hard_hits {
@@ -1580,11 +2013,17 @@ impl ContactSolver for HullSatSolver {
                 let vy_in = self.before_vy[i];
                 if vy_in < 0.0 && body.position.y > self.before_y[i] && body.velocity.y >= 0.0 {
                     let drop_speed = -vy_in;
-                    let dmg = self.record_ground_impact(
+                    let mass = if body.mass.is_finite() && body.mass > 0.0 {
+                        body.mass
+                    } else {
+                        settings.step.response.fixed_body_mass
+                    };
+                    let dmg = self.record_ground_impact_with_mass(
                         body.id,
                         GroundImpactKind::HardLanding,
                         drop_speed,
                         0.0,
+                        mass,
                         &settings.impact_damage,
                     );
                     if dmg > 0.0
@@ -1598,5 +2037,72 @@ impl ContactSolver for HullSatSolver {
 
         events.extend_from_slice(self.scratch.records());
         Ok(self.last_stats)
+    }
+}
+
+#[cfg(test)]
+mod relief_horizon_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn hull_sat_relief_horizon_does_not_overflow_on_tiny_dt() {
+        let mut solver = HullSatSolver::new();
+        let mut params = HullSatParams::hover_observed();
+        params.dt = 1e-25;
+        let hulls = HullRegistry::new();
+        let mut bodies = Vec::new();
+        let mut events = Vec::new();
+        let world = HullSatWorld {
+            bodies: &mut bodies,
+            hulls: &hulls,
+            statics: &crate::collide::NoStatics,
+            tick: 10,
+            allow: None,
+        };
+        let _ = solver.solve(world, &params, &mut events);
+    }
+}
+
+#[cfg(test)]
+mod resting_cone_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::arena::EntityId;
+    use crate::collide::Basis3;
+    use crate::types::ColliderShape;
+
+    #[test]
+    fn head_on_cone_with_zero_min_speed_does_not_nan_stationary_craft() {
+        let craft = HullSatBody::new(
+            EntityId {
+                index: 0,
+                generation: 0,
+            },
+            Vec3::ZERO,
+            Basis3::IDENTITY,
+            ColliderShape::Sphere { radius: 1.0 },
+            1000.0,
+            true,
+            HullSatMeta::default(),
+        );
+        let foot = HullSatBody::new(
+            EntityId {
+                index: 1,
+                generation: 0,
+            },
+            Vec3::new(0.5, 0.0, 0.0),
+            Basis3::IDENTITY,
+            ColliderShape::Sphere { radius: 0.5 },
+            80.0,
+            true,
+            HullSatMeta::default().with_foot(true),
+        );
+        let cone = HeadOnCone {
+            min_speed: 0.0,
+            ..HeadOnCone::TWENTY_DEG
+        };
+        let d = off_the_path(&craft, &foot, Vec3::X, cone);
+        assert!(d.is_finite());
     }
 }

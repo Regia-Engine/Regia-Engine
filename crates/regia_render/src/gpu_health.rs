@@ -7,6 +7,10 @@
 //!   `device_lost`), logs one error and asks the app to exit with [`DEVICE_LOST_EXIT_CODE`]: a
 //!   driver reset ends the game with a report instead of a frozen black window. A device
 //!   destroyed while the app shuts down ([`note_exiting`]) is not a loss.
+//! - **Listeners.** [`on_device_lost`] registers a function for the whole process. It runs inside
+//!   the device-lost callback, before the render plugin recovers or exits, without a `World`: the
+//!   place to save documents (ADR-16867). The [`crate::DeviceLostHooks`] of an app are separate
+//!   and run later, on the frame thread.
 //! - **No surface.** A window surface that cannot be created (after one retry) or stays lost
 //!   takes the same path with reason [`SURFACE_UNAVAILABLE`] and exit code
 //!   [`SURFACE_UNAVAILABLE_EXIT_CODE`]: a game with nothing to present to never keeps running
@@ -34,6 +38,11 @@
 //! The engine installs [`install_device_hooks`] on the device it creates for a window; the
 //! telemetry plugin replaces them with its own, which call [`note_uncaptured_error`] and
 //! [`note_device_lost`] too.
+//!
+//! **Regia owns the device-lost hook.** wgpu has one `set_device_lost_callback` slot per device,
+//! and [`install_device_hooks`] (or the telemetry plugin) holds it. A host or sibling app never
+//! calls `wgpu::Device::set_device_lost_callback` on a Regia device: a second caller silently
+//! replaces Regia's exit and diagnostics. Hosts register with [`on_device_lost`] instead.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -42,6 +51,14 @@ use std::time::{Duration, Instant};
 use regia_core::telemetry::{self as taps, Counter};
 
 use crate::host_checklist::FrameProblem;
+
+mod listeners;
+
+pub(crate) use listeners::listeners_running;
+pub use listeners::{
+    DEVICE_LOST_LISTENER_BUDGET, ListenerHandle, catching_listener_panic, device_lost_listener_count,
+    on_device_lost,
+};
 
 /// Process exit code of an app that ended because its GPU device was lost.
 pub const DEVICE_LOST_EXIT_CODE: u8 = 3;
@@ -346,8 +363,29 @@ pub(crate) fn try_device_lost_info() -> Option<Option<DeviceLostInfo>> {
 }
 
 /// Marks the device lost (`reason` as in [`DeviceLostInfo::reason`]). The first call wins;
-/// returns whether this one set it. Ignored once the app is shutting down.
+/// returns whether this one set it. Ignored once the app is shutting down. The call that sets it
+/// runs the [`on_device_lost`] listeners before it returns.
 pub fn mark_device_lost(reason: &'static str, message: &str) -> bool {
+    let batch = listeners::begin_batch();
+    if !set_device_lost(reason, message) {
+        return false;
+    }
+    if let Some(batch) = batch {
+        batch.run(&DeviceLostInfo {
+            reason,
+            message: message.to_owned(),
+        });
+    }
+    true
+}
+
+/// [`mark_device_lost`] for a loss the listeners have already seen: a recovery that failed marks
+/// the same loss again so the exit path finds it.
+pub(crate) fn mark_device_lost_again(reason: &'static str, message: &str) -> bool {
+    set_device_lost(reason, message)
+}
+
+fn set_device_lost(reason: &'static str, message: &str) -> bool {
     if EXITING.load(Ordering::Acquire) {
         return false;
     }
@@ -473,7 +511,7 @@ pub fn signal_pressure(source: PressureSource) -> bool {
         let mut guard = GATE.lock().unwrap_or_else(PoisonError::into_inner);
         let gate = guard.get_or_insert_with(PressureGate::default);
         let before = gate.persistent();
-        let decision = gate.offer(source, Instant::now());
+        let decision = gate.offer(source, pressure_now());
         (decision, gate.persistent() > before)
     };
     if !decision.trim {
@@ -532,7 +570,49 @@ pub fn texture_mips_held() -> bool {
     GATE.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .is_some_and(|gate| gate.mips_held(Instant::now()))
+        .is_some_and(|gate| gate.mips_held(pressure_now()))
+}
+
+/// The pinned pressure clock (`None` = the wall clock).
+#[cfg(any(test, feature = "test-hooks"))]
+static PINNED_NOW: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The instant the pressure gate reads: the wall clock, or the pinned instant while a test pins
+/// it ([`pin_pressure_clock`]).
+fn pressure_now() -> Instant {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(pinned) = *PINNED_NOW.lock().unwrap_or_else(PoisonError::into_inner) {
+        return pinned;
+    }
+    Instant::now()
+}
+
+/// Test hook (cargo feature `test-hooks`): pins the clock that [`signal_pressure`] and
+/// [`texture_mips_held`] read (the per-source minimum intervals, [`BUDGET_STEP_WINDOW`] and
+/// [`MIP_HOLD`]) at the current instant and returns it. From then on pressure time moves only
+/// by [`advance_pressure_clock`], so a test measures those windows in simulated time, however
+/// slowly the host renders its frames.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn pin_pressure_clock() -> Instant {
+    let now = Instant::now();
+    *PINNED_NOW.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+    now
+}
+
+/// Test hook (cargo feature `test-hooks`): moves the pinned pressure clock forward by `by` and
+/// returns the new instant; pins it at the current instant first if it was not pinned.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn advance_pressure_clock(by: Duration) -> Instant {
+    let mut pinned = PINNED_NOW.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = pinned.unwrap_or_else(Instant::now) + by;
+    *pinned = Some(now);
+    now
+}
+
+/// Test hook (cargo feature `test-hooks`): returns the pressure gate to the wall clock.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn unpin_pressure_clock() {
+    *PINNED_NOW.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// Test hook (cargo feature `test-hooks`): ends the mip hold now instead of after [`MIP_HOLD`].
@@ -576,7 +656,11 @@ pub(crate) fn push_problems(out: &mut Vec<FrameProblem>) {
 /// (the telemetry plugin replaces both with handlers that also report). Validation and internal
 /// errors stay fatal, as wgpu's default handler makes them (not once the device is lost: calls on
 /// a dead device fail until the app exits); an out-of-memory error is logged and signals memory
-/// pressure instead; a lost device sets [`device_lost`].
+/// pressure instead; a lost device sets [`device_lost`] and runs the [`on_device_lost`] listeners.
+///
+/// These two are wgpu's only handler slots. Do not call `wgpu::Device::set_device_lost_callback`
+/// on a Regia device: the call replaces this hook without an error, and the exit and the crash
+/// report are gone. Register with [`on_device_lost`] instead.
 pub fn install_device_hooks(device: &wgpu::Device) {
     device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
         note_uncaptured_error(&error);

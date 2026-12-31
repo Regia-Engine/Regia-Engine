@@ -63,6 +63,8 @@ use regia_animation::retarget::{HumanoidBone, RetargetProfile};
 use regia_animation::{Animator, PhysicsPoseBlend, SkinnedMesh};
 use regia_app::prelude::*;
 use regia_core::math::{Mat4, Quat, Vec3, det_yaw_of, det_yaw_quat};
+use regia_ecs::ecs::lifecycle::HookContext;
+use regia_ecs::ecs::world::DeferredWorld;
 use regia_physics::{
     BodyKind, Collider, ColliderShape, ExternalImpulse, Joint, JointKind, JointNoContacts, Mass, PhysicsPose,
     RigidBody, ShapeAxis, Teleport, Velocity,
@@ -73,6 +75,13 @@ use regia_scene::Transform;
 thread_local! {
     /// Joint-global composes `drive_ragdolls` ran on this thread (tests run the system directly
     /// on the test thread, so the count is race-free under parallel tests).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static GLOBALS_COMPOSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -85,6 +94,13 @@ fn note_compose() {
 #[cfg(test)]
 thread_local! {
     /// Bench A/B switch: true turns the steady kinematic skip off on this thread (tests only).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static STEADY_SKIP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -496,8 +512,10 @@ pub struct RagdollBody {
     pub hit_decay: f32,
 }
 
-/// The built bodies of a [`Ragdoll`] (runtime; added by the build system).
+/// The built bodies of a [`Ragdoll`] (runtime; added by the build system). The body entities are
+/// despawned with it: when the rig despawns, or when the component is removed.
 #[derive(Component, Clone, Debug, Default)]
+#[component(on_remove = ragdoll_bodies_removed)]
 pub struct RagdollBodies {
     /// Bodies, parents before children.
     pub bodies: Vec<RagdollBody>,
@@ -536,6 +554,20 @@ pub struct RagdollBodies {
     /// transform and skeleton match, and whose bodies still sit where it put them, skips the
     /// compose. Kept buffers, rewritten in place.
     steady: KinematicStamp,
+}
+
+/// `RagdollBodies` `on_remove` hook: the bodies (each with its joint) are entities of their own, not
+/// children of the rig, so nothing else takes them along when a level unload or the game despawns it.
+fn ragdoll_bodies_removed(mut world: DeferredWorld<'_>, context: HookContext) {
+    let Some(built) = world.get::<RagdollBodies>(context.entity) else {
+        return;
+    };
+    let bodies: Vec<Entity> = built.bodies.iter().map(|b| b.entity).collect();
+    let mut commands = world.commands();
+    for body in bodies {
+        // Already gone after `remove_ragdoll`, or when the level that holds them unloads too.
+        commands.entity(body).try_despawn();
+    }
 }
 
 /// The inputs of a ragdoll's last kinematic compose ([`RagdollBodies`]).
@@ -891,20 +923,17 @@ fn build_ragdolls(
             };
             let local_direction = (rotation.inverse() * direction).normalize_or(Vec3::Y);
             let local_forward = rotation.inverse() * (transform.rotation * forward);
+            // A length that is not finite (a profile built in code) would size the collider.
+            let length = bone.length.filter(|l| l.is_finite()).unwrap_or(measured);
             let collider = match bone.shape {
                 RagdollShape::Sole { width, height } => sole_collider(
                     bone,
                     (width, height),
-                    bone.length.unwrap_or(measured),
+                    length,
                     (local_direction * measured, local_forward),
                     rotation.inverse() * Vec3::Y,
                 ),
-                _ => body_collider(
-                    bone,
-                    bone.length.unwrap_or(measured),
-                    local_direction,
-                    local_forward,
-                ),
+                _ => body_collider(bone, length, local_direction, local_forward),
             };
             let parent = nearest_ancestor(joint);
             let mut body = commands.spawn((
@@ -2576,5 +2605,59 @@ mod tests {
         assert_eq!(freezes(1), vec![low], "the lower bits freeze first");
         assert_eq!(freezes(2), Vec::<Entity>::new(), "within budget");
         assert_eq!(freezes(0), vec![low, high]);
+    }
+
+    /// The bodies and joints are entities of their own, so a rig that is despawned directly (a level
+    /// unload, a dead enemy) has to take them along.
+    #[test]
+    fn despawning_a_rig_despawns_its_bodies_and_joints() {
+        for mode in [RagdollMode::Kinematic, RagdollMode::Limp] {
+            let (mut app, rigs) = ragdoll_scene(2, mode, 3);
+            let bodies_of = |app: &App, rig: Entity| -> Vec<Entity> {
+                let built = app.world().get::<RagdollBodies>(rig).expect("built");
+                built.bodies.iter().map(|b| b.entity).collect()
+            };
+            let (gone, kept) = (bodies_of(&app, rigs[0]), bodies_of(&app, rigs[1]));
+            assert!(!gone.is_empty());
+            app.world_mut().despawn(rigs[0]);
+            app.update();
+            let left = gone
+                .iter()
+                .filter(|e| app.world().get_entity(**e).is_ok())
+                .count();
+            assert_eq!(left, 0, "{mode:?}: bodies of the despawned rig left in the world");
+            assert!(kept.iter().all(|e| app.world().get_entity(*e).is_ok()));
+            let joints = app
+                .world_mut()
+                .query_filtered::<(), With<Joint>>()
+                .iter(app.world())
+                .count();
+            assert_eq!(
+                joints,
+                kept.len() - 1,
+                "{mode:?}: one joint per kept body but the root"
+            );
+        }
+    }
+
+    /// A profile built in code skips the file checks: a bone length that is not finite is measured
+    /// from the skeleton instead of sizing the collider.
+    #[test]
+    fn a_bone_length_that_is_not_finite_never_reaches_a_collider() {
+        let colliders = |length: Option<f32>| -> Vec<String> {
+            let (mut app, rigs) = ragdoll_scene(1, RagdollMode::Kinematic, 0);
+            let mut ragdoll = app.world_mut().get_mut::<Ragdoll>(rigs[0]).expect("ragdoll");
+            for bone in &mut ragdoll.profile.bones {
+                bone.length = length;
+            }
+            app.update();
+            let built = app.world().get::<RagdollBodies>(rigs[0]).expect("built");
+            let of = |b: &RagdollBody| app.world().get::<Collider>(b.entity).expect("collider");
+            built.bodies.iter().map(|b| format!("{:?}", of(b))).collect()
+        };
+        let measured = colliders(None);
+        for length in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(colliders(Some(length)), measured, "{length}");
+        }
     }
 }

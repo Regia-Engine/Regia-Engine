@@ -197,8 +197,15 @@ fn refresh_table(state: &mut ProfilerRangeState, strip: &TimelineStrip, source: 
     );
 }
 
-fn search_stamp(state: &ProfilerRangeState) -> u64 {
+/// What the shown matches were searched for: the query and the strip it ran over.
+fn search_stamp(state: &ProfilerRangeState, strip: &TimelineStrip) -> u64 {
     let mut hasher = DefaultHasher::new();
+    for frame in &strip.frames {
+        (frame.number, frame.start_ns, frame.span_ns).hash(&mut hasher);
+    }
+    for thread in &strip.combined.threads {
+        (&thread.name, thread.spans.len()).hash(&mut hasher);
+    }
     state.search.query.hash(&mut hasher);
     state.search.exact.hash(&mut hasher);
     state.search.case_sensitive.hash(&mut hasher);
@@ -219,7 +226,7 @@ fn search_stamp(state: &ProfilerRangeState) -> u64 {
 }
 
 fn sync_search_if_needed(ui: &egui::Ui, state: &mut ProfilerRangeState, strip: &TimelineStrip) {
-    let stamp = search_stamp(state);
+    let stamp = search_stamp(state, strip);
     let id = ui.make_persistent_id("profiler_search_stamp");
     let previous = ui.ctx().data(|data| data.get_temp::<u64>(id));
     if previous == Some(stamp) {
@@ -391,7 +398,7 @@ fn show_search_fields(ui: &mut egui::Ui, state: &mut ProfilerRangeState, focus_s
     let mut enter_next = false;
     let mut enter_prev = false;
     ui.horizontal_wrapped(|ui| {
-        let search_edit = egui::TextEdit::singleline(&mut state.search.query).id(search_id);
+        let search_edit = crate::controls::floor_singleline(ui, &mut state.search.query).id(search_id);
         let search_resp =
             ui.add(search_edit.hint_text(tr!("ed-profiler-timeline-ui-search-hint", "Find spans")));
         name_widget(
@@ -408,8 +415,8 @@ fn show_search_fields(ui: &mut egui::Ui, state: &mut ProfilerRangeState, focus_s
         }
 
         let mut filter = state.table_options.filter.clone().unwrap_or_default();
-        let filter_edit =
-            egui::TextEdit::singleline(&mut filter).id(ui.make_persistent_id("profiler_row_filter"));
+        let filter_edit = crate::controls::floor_singleline(ui, &mut filter)
+            .id(ui.make_persistent_id("profiler_row_filter"));
         let filter_resp = ui.add(filter_edit.hint_text(tr!("ed-profiler-timeline-ui-filter", "Filter rows")));
         name_widget(
             ui,
@@ -421,7 +428,7 @@ fn show_search_fields(ui: &mut egui::Ui, state: &mut ProfilerRangeState, focus_s
         }
 
         let mut thread_filter = state.search.thread.clone().unwrap_or_default();
-        let thread_edit = egui::TextEdit::singleline(&mut thread_filter)
+        let thread_edit = crate::controls::floor_singleline(ui, &mut thread_filter)
             .id(ui.make_persistent_id("profiler_search_thread"));
         let thread_resp = ui.add(thread_edit.hint_text(tr!("ed-profiler-timeline-ui-thread", "Thread")));
         name_widget(
@@ -582,7 +589,7 @@ fn show_frame_strip(
         );
     }
     if let Some(pos) = response.hover_pos()
-        && let Some(index) = frame_index_at(strip.frames.len(), width, pos.x - rect.min.x)
+        && let Some(index) = frame_index_at(strip, width, pos.x - rect.min.x)
         && let Some(frame) = strip.frames.get(index)
     {
         let ms = frame.span_ns as f64 / 1.0e6;
@@ -626,7 +633,7 @@ fn show_frame_strip(
         state.set_time_selection(strip, fixed, pointer_ns);
         changed = true;
     } else if response.clicked()
-        && let Some(index) = frame_index_at(strip.frames.len(), width, local_x)
+        && let Some(index) = frame_index_at(strip, width, local_x)
         && let Some(frame) = strip.frames.get(index)
     {
         let anchor_id = ui.make_persistent_id("profiler_frame_anchor");
@@ -654,12 +661,17 @@ fn show_frame_strip(
     changed
 }
 
-fn frame_index_at(count: usize, width: f32, x: f32) -> Option<usize> {
-    if count == 0 || width <= 0.0 {
+/// The frame whose bar is at `x`: a bar is as wide as its frame is long.
+fn frame_index_at(strip: &TimelineStrip, width: f32, x: f32) -> Option<usize> {
+    let last = strip.frames.len().checked_sub(1)?;
+    if width <= 0.0 {
         return None;
     }
-    let t = (x / width).clamp(0.0, 0.999_999);
-    Some(((t * count as f32) as usize).min(count - 1))
+    let ns = ns_at_x(strip_extent_ns(strip), width, x);
+    let index = strip
+        .frames
+        .partition_point(|frame| frame.start_ns.saturating_add(frame.span_ns) <= ns);
+    Some(index.min(last))
 }
 
 fn show_table(ui: &mut egui::Ui, state: &mut ProfilerRangeState) {
@@ -1212,5 +1224,104 @@ mod tests {
         assert!(Arc::ptr_eq(&rows_a, &rows_b));
         assert!(rows_a.rows.len() < first.combined.span_count());
         assert!(state.worker.has_hash(hash));
+    }
+
+    /// A strip of frames `first`, `first + 1`, ... each `ms` long and holding `sims` spans `sim`.
+    fn strip_of(first: u64, ms: &[u64], sims: u64) -> regia::telemetry::profile_capture::TimelineStrip {
+        use regia::telemetry::profile_capture::{
+            CaptureSpan, CaptureThread, CaptureTimelineFrame, timeline_strip,
+        };
+        let frames: Vec<_> = ms
+            .iter()
+            .zip(first..)
+            .map(|(ms, number)| CaptureTimelineFrame {
+                number,
+                frame_ns: ms * 1_000_000,
+                dropped: 0,
+                threads: vec![CaptureThread {
+                    index: 0,
+                    name: "main".to_owned(),
+                    spans: (0..sims)
+                        .map(|i| CaptureSpan {
+                            name: "sim".to_owned(),
+                            start_ns: i * 1_000,
+                            end_ns: i * 1_000 + 500,
+                            depth: 0,
+                        })
+                        .collect(),
+                }],
+            })
+            .collect();
+        timeline_strip(&frames)
+    }
+
+    fn tools_frame(
+        ctx: &egui::Context,
+        state: &mut crate::profiler_range::ProfilerRangeState,
+        strip: &regia::telemetry::profile_capture::TimelineStrip,
+        events: Vec<egui::Event>,
+    ) -> egui::accesskit::TreeUpdate {
+        crate::canvas_keys::test_input::frame(ctx, [1000.0, 900.0], events, |ui| {
+            let _ = super::show_range_tools(ui, state, strip, "edit");
+        })
+    }
+
+    /// The matches belong to the strip on screen: new frames, or the same frames with other spans
+    /// or times, are searched again without an edit of the query.
+    #[test]
+    fn a_changed_strip_is_searched_again() {
+        let ctx = egui::Context::default();
+        let mut state = crate::profiler_range::ProfilerRangeState::default();
+        state.search.query = "sim".into();
+        tools_frame(&ctx, &mut state, &strip_of(7, &[3], 1), vec![]);
+        assert_eq!(state.search_matches.len(), 1);
+        tools_frame(&ctx, &mut state, &strip_of(7, &[3], 3), vec![]);
+        assert_eq!(state.search_matches.len(), 3);
+        tools_frame(&ctx, &mut state, &strip_of(8, &[3], 3), vec![]);
+        assert_eq!(state.search_matches[0].frame, Some(8));
+        tools_frame(&ctx, &mut state, &strip_of(8, &[3, 5], 3), vec![]);
+        assert_eq!(state.search_matches.len(), 6);
+    }
+
+    /// A click selects the frame whose bar is under the pointer: bars are as wide as their frame
+    /// is long.
+    #[test]
+    fn a_click_on_the_frame_strip_selects_the_bar_under_the_pointer() {
+        let ctx = egui::Context::default();
+        let mut state = crate::profiler_range::ProfilerRangeState::default();
+        let strip = strip_of(10, &[1, 98, 1], 1);
+        tools_frame(&ctx, &mut state, &strip, vec![]);
+        let tree = tools_frame(&ctx, &mut state, &strip, vec![]);
+        let rect = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some("Frame strip, 3 frames"))
+            .find_map(|(_, n)| n.bounds())
+            .expect("the strip has bounds");
+        for (part, start_ns) in [
+            (0.25, 1_000_000),
+            (0.9, 1_000_000),
+            (0.999, 99_000_000),
+            (0.002, 0),
+        ] {
+            let pos = egui::pos2(
+                (rect.x0 + (rect.x1 - rect.x0) * part) as f32,
+                ((rect.y0 + rect.y1) / 2.0) as f32,
+            );
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            tools_frame(&ctx, &mut state, &strip, vec![egui::Event::PointerMoved(pos)]);
+            tools_frame(&ctx, &mut state, &strip, vec![button(true)]);
+            tools_frame(&ctx, &mut state, &strip, vec![button(false)]);
+            assert_eq!(
+                state.selected_range.map(|r| r.start_ns),
+                Some(start_ns),
+                "at {part} of the strip"
+            );
+        }
     }
 }

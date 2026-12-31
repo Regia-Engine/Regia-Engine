@@ -22,6 +22,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::build_check::VersionExtension;
 use crate::version_probe::VersionStamp;
 use crate::wire::{WireError, WireReader, WireWriter, constant_time_eq};
 
@@ -37,6 +38,23 @@ pub const CONNECT_REQUEST_FIELD_BYTES: usize = 18;
 /// The longest deny detail sent with a version stamp, so the stamped deny stays smaller than the
 /// padded request it answers.
 pub const MAX_STAMPED_DENY_DETAIL_BYTES: usize = 160;
+/// The largest deny with a version stamp and a version extension (ADR-16185): the header, nonce,
+/// reason, a cut detail, the stamp and the extension. Never larger than [`CONNECT_REQUEST_BYTES`].
+pub const MAX_EXTENDED_DENY_BYTES: usize = 5
+    + 8
+    + 1
+    + 1
+    + MAX_STAMPED_DENY_DETAIL_BYTES
+    + crate::version_probe::MAX_STAMP_BYTES
+    + crate::build_check::EXTENSION_BYTES;
+const _: () = assert!(MAX_EXTENDED_DENY_BYTES <= CONNECT_REQUEST_BYTES);
+const _: () = assert!(
+    5 + CONNECT_REQUEST_FIELD_BYTES
+        + crate::version_probe::MAX_STAMP_BYTES
+        + crate::build_check::EXTENSION_BYTES
+        + crate::presentation::MARKER.len()
+        <= CONNECT_REQUEST_BYTES
+);
 /// Longest player name in a join token.
 pub const MAX_NAME_BYTES: usize = 32;
 /// Longest build id in a join token.
@@ -277,6 +295,31 @@ impl ConnectRequest {
         out
     }
 
+    /// The padded datagram with the version stamp and, after it, the version extension (build and
+    /// schema hashes, ADR-16185). A build that reads stamps but predates the extension stops after
+    /// the stamp; a build that predates stamps ignores the whole padding.
+    pub fn to_datagram_extended(&self, stamp: &VersionStamp, ext: &VersionExtension) -> Vec<u8> {
+        let mut w = begin(PacketKind::ConnectRequest);
+        w.u64(self.protocol_id);
+        w.u64(self.client_nonce);
+        w.u8(self.crypto_version);
+        w.u8(u8::from(self.crypto_required));
+        stamp.encode_tagged(&mut w);
+        ext.encode_tagged(&mut w);
+        let mut out = w.finish();
+        out.resize(CONNECT_REQUEST_BYTES, 0);
+        out
+    }
+
+    /// The version extension after the stamp in a request body's padding, if the client sent
+    /// both. A malformed stamp or extension counts as none.
+    pub fn extension_of(body: &[u8]) -> Option<VersionExtension> {
+        crate::build_check::stamp_and_extension(body.get(CONNECT_REQUEST_FIELD_BYTES..)?)
+            .ok()
+            .flatten()
+            .and_then(|(_, ext)| ext)
+    }
+
     /// The version stamp in a request body's padding (the bytes after the kind byte), if the
     /// client sent one. A malformed stamp counts as none.
     pub fn stamp_of(body: &[u8]) -> Option<VersionStamp> {
@@ -342,6 +385,10 @@ impl Challenge {
 
     /// Reads the bytes after the kind byte.
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with_presentation(body).map(|(message, _)| message)
+    }
+
+    pub(crate) fn decode_with_presentation(body: &[u8]) -> Result<(Self, bool), WireError> {
         let mut r = WireReader::new(body);
         let client_nonce = r.u64()?;
         let cookie = r.array()?;
@@ -354,13 +401,17 @@ impl Challenge {
             }),
             _ => return Err(WireError::Invalid("password flag")),
         };
+        let capable = crate::presentation::read_marker(&mut r)?;
         r.finish()?;
-        Ok(Self {
-            client_nonce,
-            cookie,
-            password,
-            crypto_version,
-        })
+        Ok((
+            Self {
+                client_nonce,
+                cookie,
+                password,
+                crypto_version,
+            },
+            capable,
+        ))
     }
 }
 
@@ -398,6 +449,14 @@ impl JoinToken {
             None => w.u8(0),
         }
         Ok(())
+    }
+
+    pub(crate) fn decode_join(body: &[u8]) -> Result<(Self, bool), WireError> {
+        let mut r = WireReader::new(body);
+        let token = Self::decode(&mut r)?;
+        let capable = crate::presentation::read_marker(&mut r)?;
+        r.finish()?;
+        Ok((token, capable))
     }
 
     /// Reads one token.
@@ -440,16 +499,24 @@ impl ChallengeResponse {
 
     /// Reads the bytes after the kind byte.
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with_presentation(body).map(|(message, _)| message)
+    }
+
+    pub(crate) fn decode_with_presentation(body: &[u8]) -> Result<(Self, bool), WireError> {
         let mut r = WireReader::new(body);
         let client_nonce = r.u64()?;
         let cookie = r.array()?;
         let token = JoinToken::decode(&mut r)?;
+        let capable = crate::presentation::read_marker(&mut r)?;
         r.finish()?;
-        Ok(Self {
-            client_nonce,
-            cookie,
-            token,
-        })
+        Ok((
+            Self {
+                client_nonce,
+                cookie,
+                token,
+            },
+            capable,
+        ))
     }
 }
 
@@ -656,6 +723,17 @@ impl Deny {
         w.finish()
     }
 
+    /// The stamped datagram with the server's version extension after the stamp: its build and
+    /// schema hashes and the typed refusal (ADR-16185). Only for a client whose request carried an
+    /// extension. At most [`MAX_EXTENDED_DENY_BYTES`], smaller than the padded request.
+    pub fn to_datagram_extended(&self, stamp: &VersionStamp, ext: &VersionExtension) -> Vec<u8> {
+        let mut w = begin(PacketKind::Deny);
+        self.encode_cut(&mut w, MAX_STAMPED_DENY_DETAIL_BYTES);
+        stamp.encode_tagged(&mut w);
+        ext.encode_tagged(&mut w);
+        w.finish()
+    }
+
     fn encode(&self, w: &mut WireWriter) {
         self.encode_cut(w, MAX_DENY_DETAIL_BYTES);
     }
@@ -690,6 +768,23 @@ impl Deny {
         let rest = r.take(r.remaining())?;
         match VersionStamp::from_tagged(rest)? {
             Some(stamp) => Ok((out, Some(stamp))),
+            None => Err(WireError::Trailing(rest.len())),
+        }
+    }
+
+    /// Reads the bytes after the kind byte with the stamp and the version extension that may
+    /// follow the detail ([`Deny::to_datagram_extended`]). A malformed extension counts as none.
+    pub fn decode_extended(
+        body: &[u8],
+    ) -> Result<(Self, Option<VersionStamp>, Option<VersionExtension>), WireError> {
+        let mut r = WireReader::new(body);
+        let out = Self::decode_fields(&mut r)?;
+        if r.is_empty() {
+            return Ok((out, None, None));
+        }
+        let rest = r.take(r.remaining())?;
+        match crate::build_check::stamp_and_extension(rest)? {
+            Some((stamp, ext)) => Ok((out, Some(stamp), ext)),
             None => Err(WireError::Trailing(rest.len())),
         }
     }
@@ -1368,5 +1463,55 @@ mod tests {
             let bytes = w.finish();
             assert_eq!(decode_addr(&mut WireReader::new(&bytes)), Ok(a));
         }
+    }
+
+    /// The version extension (ADR-16185) rides after the stamp: a request still decodes to the
+    /// same fields and stamp, a stamp-era deny decoder still reads an extended deny, and a deny
+    /// without an extension decodes to none.
+    #[test]
+    fn version_extension_rides_after_the_stamp() {
+        use crate::build_check::{RefusalReason, VersionExtension};
+        let request = ConnectRequest {
+            protocol_id: 0x1122_3344_5566_7788,
+            client_nonce: 9,
+            crypto_version: 1,
+            crypto_required: false,
+        };
+        let stamp = VersionStamp::new(7, "1.3.0", 5, 0xAB);
+        let ext = VersionExtension::new(0x51, "1.3.0+2");
+        let bytes = request.to_datagram_extended(&stamp, &ext);
+        assert_eq!(bytes.len(), CONNECT_REQUEST_BYTES);
+        let (_, body) = split_datagram(&bytes).expect("regia traffic");
+        assert_eq!(ConnectRequest::decode(body), Ok(request));
+        assert_eq!(ConnectRequest::stamp_of(body), Some(stamp.clone()));
+        assert_eq!(ConnectRequest::extension_of(body), Some(ext));
+        let plain = request.to_datagram_with_stamp(&stamp);
+        assert_eq!(ConnectRequest::extension_of(&plain[5..]), None);
+
+        let deny = Deny {
+            client_nonce: 9,
+            reason: DenyReason::ProtocolMismatch,
+            detail: "update".into(),
+        };
+        let server_ext = VersionExtension {
+            refusal: Some(RefusalReason::OldClient),
+            ..VersionExtension::new(0x52, "1.4.0")
+        };
+        let bytes = deny.to_datagram_extended(&stamp, &server_ext);
+        let (_, body) = split_datagram(&bytes).expect("regia traffic");
+        assert_eq!(
+            Deny::decode_with_stamp(body),
+            Ok((deny.clone(), Some(stamp.clone())))
+        );
+        assert_eq!(
+            Deny::decode_extended(body),
+            Ok((deny.clone(), Some(stamp.clone()), Some(server_ext)))
+        );
+        let stamped = deny.to_datagram_with_stamp(&stamp);
+        let (_, body) = split_datagram(&stamped).expect("regia traffic");
+        assert_eq!(Deny::decode_extended(body), Ok((deny.clone(), Some(stamp), None)));
+        let plain = deny.to_datagram();
+        let (_, body) = split_datagram(&plain).expect("regia traffic");
+        assert_eq!(Deny::decode_extended(body), Ok((deny, None, None)));
     }
 }

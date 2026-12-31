@@ -115,6 +115,14 @@ pub const FORWARD_AXES: &[ForwardAxis] = &[
         what: "thin-film interference over the base specular: its Fresnel and map (group 3, ADR-1977)",
     },
     ForwardAxis {
+        name: "WEATHERING",
+        what: "runtime weathering layers and the material bent normal: a block, a mask and a map (group 3, ADR-16670)",
+    },
+    ForwardAxis {
+        name: "DETAIL_UV1",
+        what: "detail maps on the mesh's second UV set: the UV1 stream and its derivative tangent frame (ADR-16444)",
+    },
+    ForwardAxis {
         name: "FORWARD_LITE_LOW",
         what: "the lite shader's Mobile Low tier: one sun cascade, 4 local lights (ADR-1874)",
     },
@@ -185,6 +193,22 @@ pub const FORWARD_AXES: &[ForwardAxis] = &[
     ForwardAxis {
         name: "LITE_EXTRA_DIR_SHADOW",
         what: "the Mobile High lite shader's extra directional light shadow lookup, behind a flag that is off; no shipped tier composes it (ADR-12692)",
+    },
+    ForwardAxis {
+        name: "SILHOUETTE_CURVATURE",
+        what: "the silhouette march follows the mesh's per-vertex curvature quadric, with the CURVATURE stream in vertex slot 1; only with SILHOUETTE_POM (ADR-16822)",
+    },
+    ForwardAxis {
+        name: "SILHOUETTE_POM",
+        what: "parallax occlusion that discards pixels past the displaced silhouette, in its own color and depth pipelines (ADR-16683)",
+    },
+    ForwardAxis {
+        name: "FORWARD_NO_CARD_MAPS",
+        what: "no baked card-map math or temporal hair alpha (ADR-15545)",
+    },
+    ForwardAxis {
+        name: "CANOPY_MEDIUM",
+        what: "canopy medium sun transmittance and far canopy shading (ADR-16450)",
     },
 ];
 

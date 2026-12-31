@@ -1,0 +1,7 @@
+(
+    format_version: 1,
+    source: "data/terrain.geonodes.json",
+    path: "procedural/terrain.geonodes.json",
+    compress: true,
+    chunk: "base",
+)

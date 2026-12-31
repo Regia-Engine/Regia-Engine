@@ -6,7 +6,7 @@
 //!
 //! A binding name is what a player resolves to an entity (see
 //! [`Sequence::target_names`](super::Sequence::target_names)). A sequence refers to a name `from`
-//! in four places:
+//! in five places:
 //!
 //! - a keyed or clip track whose `target` is `from`;
 //! - a spatial sound section that emits from `Binding(from)`;
@@ -14,7 +14,8 @@
 //! - a sub-sequence section whose `bindings` table maps a sub-sequence target to `from`, or that
 //!   plays a sub-sequence binding `from` with no entry for it (an unlisted name keeps its name).
 //!   The first gets its value changed; the second gets an entry `from -> to`, so the
-//!   sub-sequence's own file is never edited.
+//!   sub-sequence's own file is never edited;
+//! - a spawnable that spawns the entity bound as `from` (v5).
 //!
 //! The second sub-sequence case needs the sub-sequence, so it is looked up in the
 //! [`SequenceLibrary`]; a section whose sub-sequence the library does not hold only has its
@@ -55,7 +56,8 @@ pub struct BindingRename {
 }
 
 impl BindingRename {
-    /// Every reference changed.
+    /// Every reference changed, besides the spawnable that owned the name (0 when it was the only
+    /// thing that did).
     #[must_use]
     pub fn references(&self) -> usize {
         self.tracks + self.sounds + self.videos + self.sub_sections
@@ -159,7 +161,14 @@ pub fn rename_binding(
             }
         }
     }
-    if done.references() == 0 {
+    let mut spawnable = false;
+    for owner in &mut edited.spawnables {
+        if owner.binding == from {
+            owner.binding = to.to_string();
+            spawnable = true;
+        }
+    }
+    if done.references() == 0 && !spawnable {
         return refuse(
             "seq_binding_unknown",
             format!("nothing in the sequence refers to the binding `{from}`"),
@@ -173,14 +182,19 @@ pub fn rename_binding(
 }
 
 /// Every binding name `sequence` refers to, disabled tracks included, through the sub-sequences
-/// `library` holds: [`Sequence::target_names`] of the sequence with every track enabled.
+/// `library` holds: [`Sequence::target_names`] of the sequence with every track enabled, and the
+/// names its spawnables own. Sorted, each name once.
 #[must_use]
 pub fn binding_names(sequence: &Sequence, library: Option<&SequenceLibrary>) -> Vec<String> {
     let mut all = sequence.clone();
     for track in &mut all.tracks {
         track.enabled = true;
     }
-    all.target_names(library)
+    let mut names = all.target_names(library);
+    names.extend(sequence.spawnables.iter().map(|s| s.binding.clone()));
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
@@ -349,5 +363,28 @@ mod tests {
         // A section whose sub-sequence is not loaded is counted.
         let done = rename_binding(&mut seq, None, "hero", "guard").expect("renamed");
         assert_eq!((done.tracks, done.unresolved), (1, 1));
+    }
+
+    /// A spawnable owns its binding name: it moves with the tracks that target it, and a name a
+    /// spawnable holds is taken even when no track uses it.
+    #[test]
+    fn a_rename_moves_the_spawnable_that_owns_the_binding() {
+        use super::super::asset::Spawnable;
+        let mut seq = sequence(vec![float_track("fade", "hero", "opacity", 1.0)], vec![]);
+        seq.spawnables = vec![
+            Spawnable::new("hero", "props/hero.prefab.ron", 0.0),
+            Spawnable::new("extra", "props/extra.prefab.ron", 0.0),
+        ];
+        assert_eq!(binding_names(&seq, None), ["extra", "hero"]);
+        let before = seq.clone();
+        let error = rename_binding(&mut seq, None, "hero", "extra").expect_err("taken");
+        assert_eq!(error.code, "seq_binding_in_use");
+        assert_eq!(seq, before);
+        rename_binding(&mut seq, None, "hero", "guard").expect("renamed");
+        assert_eq!(seq.tracks[0].target, "guard");
+        assert_eq!(seq.spawnables[0].binding, "guard");
+        // No track refers to this one: the spawnable alone is a reference.
+        rename_binding(&mut seq, None, "extra", "prop").expect("renamed");
+        assert_eq!(seq.spawnables[1].binding, "prop");
     }
 }

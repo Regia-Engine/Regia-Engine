@@ -4,9 +4,11 @@
 //! restores, validates, steps once to verify no invariant can panic a solver step, and re-encodes
 //! to canonical bytes.
 
+use regia_phys_core::articulation::{ArticulationLinkDef, JointKind, LinkJoint, WorldArticulationDef};
+use regia_phys_core::linalg::Transform;
 use regia_phys_core::state::{self, DetReadLimits};
 use regia_phys_core::world_snapshot::{WORLD_SNAPSHOT_VERSION, WorldCapture, WorldCommand, WorldCommandLog};
-use regia_phys_core::{BodyDef, BodyType, Mode, Shape, ShapeDef, Vec3, World, WorldDef};
+use regia_phys_core::{BodyDef, BodyType, Mode, Quaternion, Shape, ShapeDef, Vec3, World, WorldDef};
 
 use super::{FuzzInput, FuzzTarget};
 
@@ -58,6 +60,93 @@ fn load(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut stepped = world.clone();
     stepped.step(DT);
     state::to_bytes(&world).map_err(|e| e.to_string())
+}
+
+/// A ground plane, a hinged pair of boards lying on it, a three-link chain of capsules falling on
+/// the boards and a free cube, stepped to active contacts. The snapshot carries the optional
+/// articulation section.
+fn articulation_fixture() -> Vec<u8> {
+    let mut world = World::new(WorldDef {
+        mode: Mode::Strict,
+        enable_sleep: true,
+        substeps: 4,
+        ..WorldDef::default()
+    });
+    let _ = world.create_body(&BodyDef::new(
+        BodyType::Static,
+        Vec3::ZERO,
+        ShapeDef::new(Shape::half_space(Vec3::Y, 0.0)),
+    ));
+    let at = |p: Vec3| Transform::new(p, Quaternion::IDENTITY);
+    let link = |key: u32, parent: Option<u32>, joint: LinkJoint, shape: Shape| ArticulationLinkDef {
+        key,
+        parent,
+        joint,
+        body: BodyDef::new(BodyType::Dynamic, Vec3::ZERO, ShapeDef::new(shape)),
+        collide_with_parent: false,
+    };
+    let mut hinge = LinkJoint::new(
+        JointKind::Revolute,
+        at(Vec3::new(0.3, 0.0, 0.0)),
+        at(Vec3::new(-0.3, 0.0, 0.0)),
+    );
+    hinge.axes[0].damping = 0.5;
+    hinge.axes[0].enable_limit = true;
+    hinge.axes[0].lower = -1.0;
+    hinge.axes[0].upper = 1.0;
+    let boards = WorldArticulationDef {
+        links: vec![
+            link(
+                0,
+                None,
+                LinkJoint::new(
+                    JointKind::Free,
+                    at(Vec3::new(0.0, 0.11, 0.0)),
+                    Transform::IDENTITY,
+                ),
+                Shape::cuboid(0.3, 0.1, 0.2),
+            ),
+            link(1, Some(0), hinge, Shape::cuboid(0.3, 0.1, 0.2)),
+        ],
+        positions: Vec::new(),
+    };
+    let _ = world.create_articulation(&boards);
+    let capsule = || Shape::capsule(Vec3::new(0.0, -0.2, 0.0), Vec3::new(0.0, 0.2, 0.0), 0.08);
+    let ball = || {
+        let mut joint = LinkJoint::new(
+            JointKind::Spherical,
+            at(Vec3::new(0.0, -0.28, 0.0)),
+            at(Vec3::new(0.0, 0.28, 0.0)),
+        );
+        for axis in joint.axes.iter_mut().take(3) {
+            axis.damping = 0.2;
+            axis.friction = 0.5;
+        }
+        joint
+    };
+    let chain = WorldArticulationDef {
+        links: vec![
+            link(
+                0,
+                None,
+                LinkJoint::new(JointKind::Free, at(Vec3::new(0.3, 1.2, 0.0)), Transform::IDENTITY),
+                capsule(),
+            ),
+            link(1, Some(0), ball(), capsule()),
+            link(2, Some(1), ball(), capsule()),
+        ],
+        positions: Vec::new(),
+    };
+    let _ = world.create_articulation(&chain);
+    let _ = world.create_body(&BodyDef::new(
+        BodyType::Dynamic,
+        Vec3::new(-0.1, 0.5, 0.0),
+        ShapeDef::new(Shape::cuboid(0.15, 0.15, 0.15)),
+    ));
+    for _ in 0..20 {
+        world.step(DT);
+    }
+    state::to_bytes(&world).unwrap_or_default()
 }
 
 fn framed_fixture() -> Vec<u8> {
@@ -128,6 +217,16 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             },
         },
         FuzzTarget {
+            name: "phys_world_snapshot_articulation",
+            format: None,
+            format_version: WORLD_SNAPSHOT_VERSION,
+            round_trip: true,
+            input: FuzzInput::Bytes {
+                fixture: articulation_fixture,
+                load,
+            },
+        },
+        FuzzTarget {
             name: "phys_world_command_log",
             format: None,
             format_version: 1,
@@ -181,7 +280,29 @@ mod tests {
 #[cfg(test)]
 mod hostile_tests {
     use super::*;
-    use regia_phys_core::world_snapshot::{TAG_STEP, parse_sections};
+    use regia_phys_core::world_snapshot::{TAG_ARTICULATIONS, TAG_STEP, parse_sections};
+
+    #[test]
+    fn the_articulation_fixture_carries_its_section_and_refuses_every_prefix() {
+        let bytes = articulation_fixture();
+        let (_, sections) = parse_sections(&bytes).expect("valid test fixture");
+        let section = sections
+            .iter()
+            .find(|s| s.tag == TAG_ARTICULATIONS)
+            .expect("the fixture holds articulations");
+        assert!(section.payload_len > 0);
+        let world: World = state::from_bytes(&bytes, limits()).expect("loads");
+        assert_eq!(world.articulation_count(), 2);
+        assert_eq!(world.articulation_link_count(), 5);
+        assert_eq!(
+            load(&bytes).expect("loads"),
+            bytes,
+            "the fixture is already canonical"
+        );
+        for cut in section.header_offset..bytes.len() {
+            assert!(load(&bytes[..cut]).is_err(), "a prefix of {cut} bytes loads");
+        }
+    }
 
     #[test]
     fn body_mutations_reach_world_validation_without_an_integrity_barrier() {
@@ -242,6 +363,7 @@ mod protocol_tests {
         for name in [
             "phys_world_snapshot",
             "phys_world_snapshot_frame",
+            "phys_world_snapshot_articulation",
             "phys_world_command_log",
             "phys_world_capture",
         ] {

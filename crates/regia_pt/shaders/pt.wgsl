@@ -63,20 +63,23 @@ const FLAG_TERRAIN: u32 = 4u;
 const FLAG_PROBE: u32 = 8u;
 // Probe mode, geometry only: rays record their first hit and end (relocation rounds).
 const FLAG_PROBE_GEOMETRY: u32 = 16u;
+// Light-tree NEE (ADR-16315): `pick_light` walks the light tree with the power-table mixture.
+const FLAG_LIGHT_TREE: u32 = 32u;
 
 // Probe mode: separable light components (`probe.rs` `COMPONENTS`), each linear in its light.
 const COMP_SUN: u32 = 0u;
 const COMP_SKY: u32 = 1u;
 const COMP_FILL: u32 = 2u;
 const COMP_EMISSIVE: u32 = 3u;
-// Probe accumulator layout (vec4s per probe): 12 SH sums (component × channel, coefficients
+const COMP_EXTRA_SUNS: u32 = 4u;
+// Probe accumulator layout (vec4s per probe): 15 SH sums (5 components × rgb, coefficients
 // L00, L1x, L1y, L1z), then stats, closest back face, closest front face, clamp sums (luminance
 // removed, contributions clamped), then the moment texels.
-const PROBE_STATS: u32 = 12u;
-const PROBE_BACK: u32 = 13u;
-const PROBE_FRONT: u32 = 14u;
-const PROBE_CLAMP: u32 = 15u;
-const PROBE_MOMENTS: u32 = 16u;
+const PROBE_STATS: u32 = 15u;
+const PROBE_BACK: u32 = 16u;
+const PROBE_FRONT: u32 = 17u;
+const PROBE_CLAMP: u32 = 18u;
+const PROBE_MOMENTS: u32 = 19u;
 const SH_Y00: f32 = 0.2820948;
 const SH_Y1: f32 = 0.4886025;
 
@@ -158,6 +161,9 @@ struct Globals {
     // contributions seen without scattering, w of contributions after a scattering event
     // (cd/m², 0 = off; ADR-1096).
     probe_f: vec4<f32>,
+    // Light-tree NEE (ADR-16315): `env` word offset of the tree nodes, leaf count, `env` word
+    // offset of the leaf→light map, item count (0 = an empty tree).
+    light_tree: vec4<u32>,
     // The frame's extra directional lights (ADR-7254), delta directions: per slot xyz toward the
     // light (w = 1 when on), then rgb irradiance at normal incidence. Credited to the sun.
     extra_sun: array<vec4<f32>, 6>,
@@ -2072,6 +2078,125 @@ fn pick_light(u: f32) -> u32 {
     return lo;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Light-tree next-event estimation (ADR-16315): pick one local light by where it is as well as
+// how bright, walking a tree over the analytic lights (Conty Estevez & Kulla, HPG 2018). The tree
+// is a heap in `env` (nodes from `globals.light_tree.x`, the leaf→light map from `.z`); each
+// analytic light's leaf slot is `lights[i].refs.x` (0 = not in the tree). The pick is a defensive
+// mixture (Hesterberg 1995): `LIGHT_TREE_POWER_SHARE` of the time the plain power table, the rest
+// a tree walk, so no single light can get arbitrarily rare.
+
+// The share of picks from the plain power table rather than the tree (regia_render POWER_SHARE).
+const LIGHT_TREE_POWER_SHARE: f32 = 0.125;
+// The lowest value the orientation bound's cosine may fall to (regia_render LOWEST_COSINE).
+const LIGHT_TREE_LOWEST_COSINE: f32 = 0.2;
+
+// What a tree node is worth to a surface at `p` with normal `n`: its lights' power over the
+// squared distance to the nearest point of the box (never less than a third of the box's own
+// half-size squared), times an orientation bound.
+fn light_tree_importance(node: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let base = globals.light_tree.x + node * 7u;
+    let bmin = vec3<f32>(env[base], env[base + 1u], env[base + 2u]);
+    let bmax = vec3<f32>(env[base + 3u], env[base + 4u], env[base + 5u]);
+    let power = env[base + 6u];
+    if (!(power > 0.0)) {
+        return 0.0;
+    }
+    let center = (bmin + bmax) * 0.5 - p;
+    let half = (bmax - bmin) * 0.5;
+    let nearest = max(abs(center) - half, vec3<f32>(0.0));
+    let nearest2 = dot(nearest, nearest);
+    let above = dot(center, n) + half.x * abs(n.x) + half.y * abs(n.y) + half.z * abs(n.z);
+    let lo = LIGHT_TREE_LOWEST_COSINE * LIGHT_TREE_LOWEST_COSINE;
+    let cosine2 = select(lo, clamp(above * above / max(nearest2, 1e-6), lo, 1.0), above > 0.0);
+    let size2 = dot(half, half) * (1.0 / 3.0);
+    let d2 = max(max(nearest2, size2), 1e-6);
+    return min(power * 1e-6 / d2 * sqrt(cosine2), 1e30);
+}
+
+// A walk from the root to a leaf, each branch taken in proportion to its importance. Returns the
+// leaf's light. An empty leaf has zero importance, so the walk never reaches one while any light
+// is in the tree; `NONE` only when the whole tree is empty.
+fn light_tree_walk(p: vec3<f32>, n: vec3<f32>) -> u32 {
+    let leaf_count = globals.light_tree.y;
+    var node = 1u;
+    while (node < leaf_count) {
+        let left = light_tree_importance(node * 2u, p, n);
+        let right = light_tree_importance(node * 2u + 1u, p, n);
+        let total = left + right;
+        if (!(total > 0.0)) {
+            return NONE;
+        }
+        let chance_left = left / total;
+        if (rand() < chance_left) {
+            node = node * 2u;
+        } else {
+            node = node * 2u + 1u;
+        }
+    }
+    let slot = node - leaf_count;
+    return bitcast<u32>(env[globals.light_tree.z + slot]);
+}
+
+// The chance a walk from `p` with normal `n` ends at `light` (its backward probability, for
+// weighing a light found another way against the tree's). 0 for a light not in the tree.
+fn light_tree_probability(p: vec3<f32>, n: vec3<f32>, light: u32) -> f32 {
+    let slot = lights[light].refs.x;
+    if (slot == 0u) {
+        return 0.0;
+    }
+    let s = slot - 1u;
+    let leaf_count = globals.light_tree.y;
+    if (s >= leaf_count) {
+        return 0.0;
+    }
+    var node = leaf_count + s;
+    if (env[globals.light_tree.x + node * 7u + 6u] <= 0.0) {
+        return 0.0;
+    }
+    var probability = 1.0;
+    while (node > 1u) {
+        let parent = node / 2u;
+        let left = light_tree_importance(parent * 2u, p, n);
+        let right = light_tree_importance(parent * 2u + 1u, p, n);
+        let total = left + right;
+        if (!(total > 0.0)) {
+            return 0.0;
+        }
+        let chance_left = left / total;
+        probability = probability * select(chance_left, 1.0 - chance_left, (node & 1u) == 1u);
+        node = parent;
+    }
+    return probability;
+}
+
+// The chance a light pick ends at `light`: the mixture of the power-table share and the tree walk
+// (the tree's own draw reports the same, whichever path produced the light). An empty tree is the
+// plain power table.
+fn light_selection_pdf(p: vec3<f32>, n: vec3<f32>, light: u32) -> f32 {
+    if (globals.light_tree.w == 0u) {
+        return lights[light].color.w;
+    }
+    return LIGHT_TREE_POWER_SHARE * lights[light].color.w
+        + (1.0 - LIGHT_TREE_POWER_SHARE) * light_tree_probability(p, n, light);
+}
+
+// One light pick in tree mode: the power table `LIGHT_TREE_POWER_SHARE` of the time, a tree walk
+// the rest. An empty tree falls back to the plain power table.
+fn pick_light_tree(p: vec3<f32>, n: vec3<f32>) -> u32 {
+    if (globals.light_tree.w == 0u) {
+        return pick_light(rand());
+    }
+    if (rand() < LIGHT_TREE_POWER_SHARE) {
+        return pick_light(rand());
+    }
+    let light = light_tree_walk(p, n);
+    if (light == NONE) {
+        return pick_light(rand());
+    }
+    return light;
+}
+
 fn triangle_world(inst: u32, tri: u32) -> array<vec3<f32>, 3> {
     let ins = instances[inst];
     let p0 = xform_point(ins.o2w0, ins.o2w1, ins.o2w2, tri_pos[tri * 3u].xyz);
@@ -2357,6 +2482,17 @@ fn hg(cos_t: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
+// Draine's phase function (Draine 2003): Henyey–Greenstein times a `(1 + alpha cos²)` factor,
+// normalised to integrate to 1; `alpha = 0` is Henyey–Greenstein. Mirrors
+// `regia::cloud_mie::draine`.
+fn draine(cos_t: f32, g: f32, alpha: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_t, 1e-6);
+    let base = (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+    let norm = 1.0 + alpha * (1.0 + 2.0 * g2) / 3.0;
+    return base * (1.0 + alpha * cos_t * cos_t) / norm;
+}
+
 // Phase of layer `i` per channel at the scattering angle with cosine `cos_t`
 // (`cos_t = dot(propagation in, propagation out)`).
 fn layer_phase(i: u32, cos_t: f32) -> vec3<f32> {
@@ -2569,6 +2705,9 @@ const CLOUD_NOISE_N: u32 = 26u;
 const CLOUD_CURL_N: u32 = 27u;
 // Band period of the analytic wave density (ADR-3252; 0: the uniform density, as before).
 const CLOUD_WAVE_PERIOD: u32 = 28u;
+// Draine `alpha` of the cloud phase's back-scatter lobe (ADR-16293); 0 is a plain
+// Henyey–Greenstein lobe.
+const CLOUD_ALPHA: u32 = 29u;
 // Most tracking steps per segment: 200 km through the densest layer the presets draw is about
 // 15000. A segment that reaches it ends as if it had left the layer.
 const CLOUD_MAX_STEPS: u32 = 32768u;
@@ -2774,24 +2913,49 @@ fn cloud_transmittance(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> f32 {
     return tr;
 }
 
-// The two-lobe phase at the scattering angle with cosine `cos_t` (`cos_t = dot(in, out)`
-// propagation directions). The sampler below draws exactly this density.
+// The cloud phase at the scattering angle with cosine `cos_t` (`cos_t = dot(in, out)`
+// propagation directions): the Henyey–Greenstein forward lobe blended with the Draine
+// back-scatter lobe (Jendersie & d'Eon 2023). The sampler below draws exactly this density.
 fn cloud_phase(cos_t: f32) -> f32 {
     let w = cloud_word(CLOUD_W1);
-    return w * hg(cos_t, cloud_word(CLOUD_G1)) + (1.0 - w) * hg(cos_t, cloud_word(CLOUD_G2));
+    let alpha = cloud_word(CLOUD_ALPHA);
+    return w * hg(cos_t, cloud_word(CLOUD_G1))
+        + (1.0 - w) * draine(cos_t, cloud_word(CLOUD_G2), alpha);
 }
 
-// A propagation direction around `d` from `cloud_phase`.
-fn cloud_sample_phase(d: vec3<f32>, u: f32, xi: vec2<f32>) -> vec3<f32> {
-    let g = select(cloud_word(CLOUD_G2), cloud_word(CLOUD_G1), u < cloud_word(CLOUD_W1));
-    var cos_t = 1.0 - 2.0 * xi.x;
-    if (abs(g) >= 1e-3) {
-        let sq = (1.0 - g * g) / (1.0 + g - 2.0 * g * xi.x);
-        cos_t = (1.0 + g * g - sq * sq) / (2.0 * g);
+// A scattering-angle cosine drawn from Henyey–Greenstein with asymmetry `g` by inverting its
+// cumulative distribution.
+fn sample_hg_cosine(g: f32) -> f32 {
+    if (abs(g) < 1e-3) {
+        return 1.0 - 2.0 * rand();
+    }
+    let u = rand();
+    let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u);
+    return clamp((1.0 + g * g - s * s) / (2.0 * g), -1.0, 1.0);
+}
+
+// A propagation direction around `d` from `cloud_phase`. The lobe is chosen by its weight; the
+// Henyey–Greenstein lobe is drawn by inversion and the Draine lobe by drawing Henyey–Greenstein
+// and accepting on its `(1 + alpha cos²)` factor, so the direction follows the phase exactly and
+// the sampling weight is 1. The 64-try bound is only a WGSL loop limit: the acceptance averages
+// about six draws in ten, so it is effectively never reached.
+fn cloud_sample_phase(d: vec3<f32>) -> vec3<f32> {
+    var cos_t = 0.0;
+    if (rand() < cloud_word(CLOUD_W1)) {
+        cos_t = sample_hg_cosine(cloud_word(CLOUD_G1));
+    } else {
+        let g = cloud_word(CLOUD_G2);
+        let alpha = cloud_word(CLOUD_ALPHA);
+        for (var tries = 0u; tries < 64u; tries++) {
+            cos_t = sample_hg_cosine(g);
+            if (rand() * (1.0 + alpha) <= 1.0 + alpha * cos_t * cos_t) {
+                break;
+            }
+        }
     }
     cos_t = clamp(cos_t, -1.0, 1.0);
     let sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
-    let phi = TAU * xi.y;
+    let phi = TAU * rand();
     let frame = onb(d);
     return normalize(frame[0] * (sin_t * cos(phi)) + frame[1] * (sin_t * sin(phi)) + d * cos_t);
 }
@@ -3105,8 +3269,11 @@ fn add_probe(comp: u32, c_in: vec3<f32>, scattered: bool) {
         case 2u: {
             path_ind_s = vec4<f32>(path_ind_s.rgb + c, 0.0);
         }
-        default: {
+        case 3u: {
             path_emis = vec4<f32>(path_emis.rgb + c, 0.0);
+        }
+        default: {
+            path_vol = vec4<f32>(path_vol.rgb + c, 0.0);
         }
     }
 }
@@ -3665,7 +3832,7 @@ fn shade(
             if (facing && !occluded(vtx.p_off, l, INF)) {
                 let r = vertex_response(vtx, sh, l);
                 let c = (r.diffuse + r.specular) * globals.extra_sun[2u * xi + 1u].rgb * escape_transmittance(vtx.p_off, l);
-                credit(COMP_SUN, bounce, thr * c);
+                credit(COMP_EXTRA_SUNS, bounce, thr * c);
             }
         }
     }
@@ -3717,8 +3884,17 @@ fn shade(
     if (globals.counts.x > 0u) {
         let pick = rand();
         let xi = rand2();
-        let index = pick_light(pick);
-        let sel = lights[index].color.w;
+        var index: u32;
+        var sel: f32;
+        if ((globals.counts.w & FLAG_LIGHT_TREE) != 0u) {
+            // Light-tree NEE (ADR-16315): walk the tree from the surface, weighted by the
+            // backward pdf for MIS. The default (power) branch is byte-identical.
+            index = pick_light_tree(vtx.p, vtx.ns);
+            sel = light_selection_pdf(vtx.p, vtx.ns, index);
+        } else {
+            index = pick_light(pick);
+            sel = lights[index].color.w;
+        }
         let ls = sample_light(index, vtx.p, xi);
         // A bake keeps local lights live: only emissive surfaces (triangle lights) are baked.
         let live = probe && lights[index].refs.z != LIGHT_TRIANGLE;
@@ -3779,9 +3955,7 @@ fn shade(
         // A transmission event is specular whatever the surface's reflection lobes are.
         path_throughput.w = f32(u32(path_throughput.w) | 2u);
     } else if (vtx.cloud) {
-        let u = rand();
-        let xi = rand2();
-        l = cloud_sample_phase(d, u, xi);
+        l = cloud_sample_phase(d);
         pdf = cloud_phase(dot(d, l));
         if (pdf <= 0.0) {
             path_dir.w = 0.0;
@@ -3902,7 +4076,7 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
     let far = globals.probe_f.x;
     if (idx < probes) {
         let base = idx * stride;
-        // The 12 SH sums (4 components × rgb, `base + 0..12`), one variable each: a Function
+        // The 15 SH sums (5 components × rgb, `base + 0..15`), one variable each: a Function
         // array would carry an explicit layout (VUID-10684, ADR-7879).
         var sh0 = vec4<f32>(0.0);
         var sh1 = vec4<f32>(0.0);
@@ -3916,6 +4090,9 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
         var sh9 = vec4<f32>(0.0);
         var sh10 = vec4<f32>(0.0);
         var sh11 = vec4<f32>(0.0);
+        var sh12 = vec4<f32>(0.0);
+        var sh13 = vec4<f32>(0.0);
+        var sh14 = vec4<f32>(0.0);
         var stats = accum[base + PROBE_STATS];
         var back = accum[base + PROBE_BACK];
         var front = accum[base + PROBE_FRONT];
@@ -3926,7 +4103,8 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
             let c1 = path.ind_d.rgb;
             let c2 = path.ind_s.rgb;
             let c3 = path.emis.rgb;
-            if (!finite(c0 + c1 + c2 + c3)) {
+            let c4 = path.vol.rgb;
+            if (!finite(c0 + c1 + c2 + c3 + c4)) {
                 stats.w = stats.w + 1.0;
                 continue;
             }
@@ -3945,6 +4123,9 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
             sh9 = sh9 + c3.r * y;
             sh10 = sh10 + c3.g * y;
             sh11 = sh11 + c3.b * y;
+            sh12 = sh12 + c4.r * y;
+            sh13 = sh13 + c4.g * y;
+            sh14 = sh14 + c4.b * y;
             let dist = path.normal.w;
             stats.x = stats.x + 1.0;
             if (dist < INF) {
@@ -3971,6 +4152,9 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
         accum[base + 9u] = accum[base + 9u] + sh9;
         accum[base + 10u] = accum[base + 10u] + sh10;
         accum[base + 11u] = accum[base + 11u] + sh11;
+        accum[base + 12u] = accum[base + 12u] + sh12;
+        accum[base + 13u] = accum[base + 13u] + sh13;
+        accum[base + 14u] = accum[base + 14u] + sh14;
         accum[base + PROBE_STATS] = stats;
         accum[base + PROBE_BACK] = back;
         accum[base + PROBE_FRONT] = front;
@@ -3996,4 +4180,23 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
     }
     let at = p * stride + PROBE_MOMENTS + texel;
     accum[at] = accum[at] + m;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Light-tree pdf probe. Group 1 so the six kernels keep their group-0 pipeline layout. Each query
+// is two vec4s: position xyz, then normal xyz and the light index in the bits of w. The entry
+// writes `light_selection_pdf` and does not draw a random number.
+
+@group(1) @binding(0) var<storage, read> light_tree_pdf_in: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read_write> light_tree_pdf_out: array<f32>;
+
+@compute @workgroup_size(64)
+fn light_tree_pdf(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= arrayLength(&light_tree_pdf_out)) {
+        return;
+    }
+    let p = light_tree_pdf_in[i * 2u].xyz;
+    let nw = light_tree_pdf_in[i * 2u + 1u];
+    light_tree_pdf_out[i] = light_selection_pdf(p, nw.xyz, bitcast<u32>(nw.w));
 }

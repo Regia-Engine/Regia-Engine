@@ -62,7 +62,7 @@ impl Os {
     /// The OS the editor runs on.
     #[must_use]
     pub fn current() -> Self {
-        if cfg!(target_os = "windows") {
+        if cfg!(windows) {
             Self::Windows
         } else if cfg!(target_os = "macos") {
             Self::MacOs
@@ -147,9 +147,8 @@ pub fn on_path(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path).any(|dir| {
-        dir.join(name).is_file() || (cfg!(target_os = "windows") && dir.join(format!("{name}.exe")).is_file())
-    })
+    std::env::split_paths(&path)
+        .any(|dir| dir.join(name).is_file() || (cfg!(windows) && dir.join(format!("{name}.exe")).is_file()))
 }
 
 /// Words of `template` with `$NAME` words expanded and `{key}` replaced by `value`; whether
@@ -237,7 +236,9 @@ pub fn program_launch(table: &str, file: &Path, machine: &Machine<'_>) -> Option
     }
     let words = match machine.os {
         Os::Linux => vec!["xdg-open".into(), shown],
-        Os::Windows => vec!["cmd".into(), "/c".into(), "start".into(), String::new(), shown],
+        // Explorer opens a file with its default program. `cmd /c start` would read `&` or `%` in a
+        // file name as command text.
+        Os::Windows => vec!["explorer".into(), shown],
         Os::MacOs => vec!["open".into(), shown],
     };
     Some(Launch { words, cwd })
@@ -339,7 +340,7 @@ pub fn launch(launch: &Launch) -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
     }
-    let mut command = std::process::Command::new(program);
+    let mut command = regia_core::program::command_at(program);
     command.args(args);
     if let Some(cwd) = &launch.cwd {
         command.current_dir(cwd);
@@ -520,7 +521,11 @@ mod tests {
             "the file is appended"
         );
         let other = Path::new("/p/assets/a/x.ogg");
-        for (os, first) in [(Os::Linux, "xdg-open"), (Os::Windows, "cmd"), (Os::MacOs, "open")] {
+        for (os, first) in [
+            (Os::Linux, "xdg-open"),
+            (Os::Windows, "explorer"),
+            (Os::MacOs, "open"),
+        ] {
             let built = machine_with(os, &[], &[], |m| program_launch(table, other, m)).expect("default");
             assert_eq!(built.words[0], first);
             assert_eq!(built.words.last().map(String::as_str), Some("/p/assets/a/x.ogg"));

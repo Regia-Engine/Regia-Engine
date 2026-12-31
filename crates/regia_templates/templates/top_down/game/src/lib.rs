@@ -23,7 +23,7 @@ use regia_core::math::Vec3;
 use regia_framework::camera::{CameraMode, CameraPlugin, CameraRig, ChaseCamera, Overhead};
 use regia_framework::character::{
     Character, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState,
-    use_rapier_character_controller,
+    use_physics_character_controller,
 };
 use regia_framework::character_control::{CharacterControlPlugin, camera_relative_move};
 use regia_framework::save_flow::{SaveFlowPlugin, SaveInfo, SaveOp, SaveOutcome};
@@ -120,7 +120,7 @@ impl Plugin for Game {
             InputPlugin::new(config),
         ))
         .add_plugins((SavePlugin::default(), SaveFlowPlugin, enemy::EnemyPlugin));
-        use_rapier_character_controller(app);
+        use_physics_character_controller(app);
         app.register_saveable_resource::<PlayerCheckpoint>()
             .register_saveable_resource::<enemy::CombatProgress>()
             .register_type::<combat::Health>()

@@ -26,11 +26,15 @@
 
 pub mod cone;
 mod distance;
+pub mod gear;
 mod harness;
 pub mod motor;
 mod motor_settings;
 pub mod part;
+pub mod path;
 mod prismatic;
+pub mod pulley;
+pub mod rack_and_pinion;
 mod revolute;
 pub mod six_dof;
 mod spherical;
@@ -38,17 +42,23 @@ pub mod swing_twist;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_r1;
+#[cfg(test)]
 mod tests_s5b;
 mod weld;
 mod wheel;
 
 pub use cone::ConeJointDef;
 pub use distance::DistanceJointDef;
+pub use gear::GearJointDef;
 pub use harness::{HarnessBodyDef, HarnessBodyId, JointHarness};
 pub use motor::MotorJointDef;
 pub use motor_settings::{MotorSettings, MotorState, SpringMode, SpringSettings};
 pub use part::SwingType;
+pub use path::{HermitePath, PathJointDef, PathPoint, PathRotationConstraintType, PathSample};
 pub use prismatic::PrismaticJointDef;
+pub use pulley::PulleyJointDef;
+pub use rack_and_pinion::RackAndPinionJointDef;
 pub use revolute::RevoluteJointDef;
 pub use six_dof::{SixDofAxis, SixDofJointDef};
 pub use spherical::SphericalJointDef;
@@ -59,7 +69,7 @@ pub use wheel::WheelJointDef;
 use crate::body::NULL;
 use crate::constants::{GRAPH_COLOR_COUNT, OVERFLOW_INDEX, PI};
 use crate::det_math::DetMath;
-use crate::float::det_min;
+use crate::float::{det_max_f64, det_min};
 use crate::graph::ConstraintGraph;
 use crate::hash::{Mix, StateHash};
 use crate::linalg::{Mat3, Matrix2, Quaternion, TINY_SQ, Transform, Vec2, Vec3, mul_add, mul_sub};
@@ -68,8 +78,12 @@ use crate::state::{DetReader, DetStateError, DetWriter};
 
 use cone::ConeJoint;
 use distance::DistanceJoint;
+use gear::GearJoint;
 use motor::MotorJoint;
+use path::PathJoint;
 use prismatic::PrismaticJoint;
+use pulley::PulleyJoint;
+use rack_and_pinion::RackAndPinionJoint;
 use revolute::RevoluteJoint;
 use six_dof::SixDofJoint;
 use spherical::SphericalJoint;
@@ -106,6 +120,14 @@ pub enum JointType {
     SwingTwist,
     /// A D6 joint with independent free, limited, or locked translation and rotation axes, friction and drives.
     SixDof,
+    /// Couples rotation of two bodies about their local X axes by a gear ratio.
+    Gear,
+    /// Couples rotation of body A (pinion) with translation of body B (rack).
+    RackAndPinion,
+    /// Links two bodies by a rope running over two fixed world-space pulley points.
+    Pulley,
+    /// Constrains body B to follow a piecewise cubic Hermite spline path attached to body A.
+    Path,
 }
 
 /// Settings shared by every joint type (Box3D's `b3JointDef`).
@@ -304,6 +326,10 @@ pub(crate) struct Prep {
     pub frame_b: Transform,
     /// `center_b - center_a` at the start of the step.
     pub delta_center: Vec3,
+    /// World center of mass of body A at the start of the step.
+    pub center_a: Vec3,
+    /// World center of mass of body B at the start of the step.
+    pub center_b: Vec3,
 }
 
 /// Speculative and soft coefficients for a one-sided limit row: a positive gap becomes a speculative
@@ -341,14 +367,35 @@ pub(crate) fn blend3(s: f32, a: Vec3, t: f32, b: Vec3, u: f32, c: Vec3) -> Vec3 
 /// [`TINY_SQ`].
 pub(crate) fn solve2(m: Matrix2, b: Vec2) -> Vec2 {
     let det = m.cx.x * m.cy.y - m.cy.x * m.cx.y;
-    if det > TINY_SQ {
+    if det.is_finite() && det > TINY_SQ {
         let inv_det = 1.0 / det;
         return Vec2::new(
             inv_det * m.cy.y * b.x - inv_det * m.cy.x * b.y,
             -inv_det * m.cx.y * b.x + inv_det * m.cx.x * b.y,
         );
     }
-    Vec2::new(0.0, 0.0)
+    solve2_wide(m, b)
+}
+
+/// Below this fraction of the largest entry's power a determinant is rounding noise of its `f32`
+/// entries, and the matrix counts as singular.
+const SINGULAR_DET: f64 = 1.0e-5;
+
+/// [`solve2`] in `f64`, for masses whose determinant leaves the range of `f32`; zero when `m` is
+/// singular.
+#[cold]
+fn solve2_wide(m: Matrix2, b: Vec2) -> Vec2 {
+    let [xx, xy, yx, yy] = [m.cx.x, m.cx.y, m.cy.x, m.cy.y].map(f64::from);
+    let (bx, by) = (f64::from(b.x), f64::from(b.y));
+    let det = xx * yy - yx * xy;
+    let scale = [xx, xy, yx, yy].iter().fold(0.0, |s, k| det_max_f64(s, k.abs()));
+    if det.is_nan() || det <= SINGULAR_DET * scale * scale {
+        return Vec2::new(0.0, 0.0);
+    }
+    Vec2::new(
+        ((yy * bx - yx * by) / det) as f32,
+        ((xx * by - xy * bx) / det) as f32,
+    )
 }
 
 /// Box3D's `b3SolvePointConstraint`: `K⁻¹ rhs` for the point-to-point mass
@@ -388,7 +435,7 @@ pub(crate) fn solve_point_constraint(
     let cyz = kxy * kxz - kxx * kyz;
 
     let det = kxx * cxx + kxy * cxy + kxz * cxz;
-    if det.abs() > TINY_SQ {
+    if det.is_finite() && det.abs() > TINY_SQ {
         let inv_det = 1.0 / det;
         return Vec3::new(
             inv_det * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
@@ -396,7 +443,33 @@ pub(crate) fn solve_point_constraint(
             inv_det * (cxz * rhs.x + cyz * rhs.y + czz * rhs.z),
         );
     }
-    Vec3::ZERO
+    solve3_wide([kxx, kyy, kzz, kxy, kxz, kyz], rhs)
+}
+
+/// `K⁻¹ rhs` in `f64` for a symmetric `K` given as `[xx, yy, zz, xy, xz, yz]`, for masses whose
+/// determinant leaves the range of `f32`; zero when `K` is singular.
+#[cold]
+fn solve3_wide(k: [f32; 6], rhs: Vec3) -> Vec3 {
+    let [kxx, kyy, kzz, kxy, kxz, kyz] = k.map(f64::from);
+    let cxx = kyy * kzz - kyz * kyz;
+    let cyy = kxx * kzz - kxz * kxz;
+    let czz = kxx * kyy - kxy * kxy;
+    let cxy = kxz * kyz - kxy * kzz;
+    let cxz = kxy * kyz - kyy * kxz;
+    let cyz = kxy * kxz - kxx * kyz;
+    let det = kxx * cxx + kxy * cxy + kxz * cxz;
+    let scale = [kxx, kyy, kzz, kxy, kxz, kyz]
+        .iter()
+        .fold(0.0, |s, k| det_max_f64(s, k.abs()));
+    if det.is_nan() || det.abs() <= SINGULAR_DET * scale * scale * scale {
+        return Vec3::ZERO;
+    }
+    let [x, y, z] = rhs.to_array().map(f64::from);
+    Vec3::new(
+        ((cxx * x + cxy * y + cxz * z) / det) as f32,
+        ((cxy * x + cyy * y + cyz * z) / det) as f32,
+        ((cxz * x + cyz * y + czz * z) / det) as f32,
+    )
 }
 
 /// Box3D's `b3DeltaQuatToRotation`: the pseudo angular velocity `2 (target - q) conj(q)` that turns
@@ -571,6 +644,10 @@ pub(crate) enum JointKind {
     Cone(ConeJoint),
     SwingTwist(Box<SwingTwistJoint>),
     SixDof(Box<SixDofJoint>),
+    Gear(GearJoint),
+    RackAndPinion(RackAndPinionJoint),
+    Pulley(PulleyJoint),
+    Path(Box<PathJoint>),
 }
 
 impl JointKind {
@@ -604,6 +681,18 @@ impl JointKind {
     pub(crate) fn from_six_dof(def: &SixDofJointDef) -> Result<Self, JointError> {
         SixDofJoint::from_def(def).map(|j| Self::SixDof(Box::new(j)))
     }
+    pub(crate) fn from_gear(def: &GearJointDef) -> Result<Self, JointError> {
+        GearJoint::from_def(def).map(Self::Gear)
+    }
+    pub(crate) fn from_rack_and_pinion(def: &RackAndPinionJointDef) -> Result<Self, JointError> {
+        RackAndPinionJoint::from_def(def).map(Self::RackAndPinion)
+    }
+    pub(crate) fn from_pulley(def: &PulleyJointDef) -> Result<Self, JointError> {
+        PulleyJoint::from_def(def).map(Self::Pulley)
+    }
+    pub(crate) fn from_path(def: &PathJointDef) -> Result<Self, JointError> {
+        PathJoint::from_def(def).map(|j| Self::Path(Box::new(j)))
+    }
 
     pub(crate) fn joint_type(&self) -> JointType {
         match self {
@@ -618,6 +707,10 @@ impl JointKind {
             Self::Cone(_) => JointType::Cone,
             Self::SwingTwist(_) => JointType::SwingTwist,
             Self::SixDof(_) => JointType::SixDof,
+            Self::Gear(_) => JointType::Gear,
+            Self::RackAndPinion(_) => JointType::RackAndPinion,
+            Self::Pulley(_) => JointType::Pulley,
+            Self::Path(_) => JointType::Path,
         }
     }
 
@@ -634,6 +727,10 @@ impl JointKind {
             Self::Cone(_) => 8,
             Self::SwingTwist(_) => 9,
             Self::SixDof(_) => 10,
+            Self::Gear(_) => 11,
+            Self::RackAndPinion(_) => 12,
+            Self::Pulley(_) => 13,
+            Self::Path(_) => 14,
         }
     }
 
@@ -651,6 +748,10 @@ impl JointKind {
             Self::Cone(j) => j.save_fields(w),
             Self::SwingTwist(j) => j.save_fields(w),
             Self::SixDof(j) => j.save_fields(w),
+            Self::Gear(j) => j.save_fields(w),
+            Self::RackAndPinion(j) => j.save_fields(w),
+            Self::Pulley(j) => j.save_fields(w),
+            Self::Path(j) => j.save_fields(w),
         }
     }
 
@@ -707,6 +808,26 @@ impl JointKind {
                 j.load_fields(r)?;
                 Self::SixDof(Box::new(j))
             }
+            11 => {
+                let mut j = GearJoint::default();
+                j.load_fields(r)?;
+                Self::Gear(j)
+            }
+            12 => {
+                let mut j = RackAndPinionJoint::default();
+                j.load_fields(r)?;
+                Self::RackAndPinion(j)
+            }
+            13 => {
+                let mut j = PulleyJoint::default();
+                j.load_fields(r)?;
+                Self::Pulley(j)
+            }
+            14 => {
+                let mut j = PathJoint::default();
+                j.load_fields(r)?;
+                Self::Path(Box::new(j))
+            }
             t => return Err(DetStateError::bad_value(format_args!("joint type tag {t}"))),
         })
     }
@@ -725,6 +846,10 @@ impl JointKind {
             Self::Cone(j) => j.hash_fields(m),
             Self::SwingTwist(j) => j.hash_fields(m),
             Self::SixDof(j) => j.hash_fields(m),
+            Self::Gear(j) => j.hash_fields(m),
+            Self::RackAndPinion(j) => j.hash_fields(m),
+            Self::Pulley(j) => j.hash_fields(m),
+            Self::Path(j) => j.hash_fields(m),
         }
     }
 }
@@ -828,6 +953,8 @@ impl Joint {
                 b.transform.q.mul_quat(self.local_frame_b.q),
             ),
             delta_center: b.center - a.center,
+            center_a: a.center,
+            center_b: b.center,
         }
     }
 
@@ -847,6 +974,10 @@ impl Joint {
             JointKind::Cone(j) => j.prepare(p, ctx),
             JointKind::SwingTwist(j) => j.prepare(p, ctx),
             JointKind::SixDof(j) => j.prepare(p, ctx),
+            JointKind::Gear(j) => j.prepare(p, ctx),
+            JointKind::RackAndPinion(j) => j.prepare(p, ctx),
+            JointKind::Pulley(j) => j.prepare(p, ctx),
+            JointKind::Path(j) => j.prepare(p, ctx),
         }
     }
 
@@ -913,6 +1044,26 @@ impl Joint {
                 copy.prepare(&p, ctx);
                 copy.warm_start(&p, &mut sa, &mut sb);
             }
+            JointKind::Gear(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::RackAndPinion(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Pulley(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Path(j) => {
+                let mut copy = (**j).clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
         }
         store_states(states, &p, &sa, &sb);
     }
@@ -933,6 +1084,10 @@ impl Joint {
             JointKind::Cone(j) => j.warm_start(&p, &mut a, &mut b),
             JointKind::SwingTwist(j) => j.warm_start(&p, &mut a, &mut b),
             JointKind::SixDof(j) => j.warm_start(&p, &mut a, &mut b),
+            JointKind::Gear(j) => j.warm_start(&p, &mut a, &mut b),
+            JointKind::RackAndPinion(j) => j.warm_start(&p, &mut a, &mut b),
+            JointKind::Pulley(j) => j.warm_start(&p, &mut a, &mut b),
+            JointKind::Path(j) => j.warm_start(&p, &mut a, &mut b),
         }
         store_states(states, &p, &a, &b);
     }
@@ -953,6 +1108,10 @@ impl Joint {
             JointKind::Cone(j) => j.solve(&p, &mut a, &mut b, ctx, use_bias),
             JointKind::SwingTwist(j) => j.solve(&p, &mut a, &mut b, ctx, use_bias),
             JointKind::SixDof(j) => j.solve(&p, &mut a, &mut b, ctx, use_bias),
+            JointKind::Gear(j) => j.solve(&p, &mut a, &mut b, ctx, use_bias),
+            JointKind::RackAndPinion(j) => j.solve(&p, &mut a, &mut b, ctx, use_bias),
+            JointKind::Pulley(j) => j.solve(&p, &mut a, &mut b, ctx, use_bias),
+            JointKind::Path(j) => j.solve(&p, &mut a, &mut b, ctx, use_bias),
         }
         store_states(states, &p, &a, &b);
     }
@@ -971,6 +1130,10 @@ impl Joint {
             JointKind::Cone(j) => (j.linear_impulse(), j.torque(inv_h)),
             JointKind::SwingTwist(j) => (j.linear_impulse(), j.torque(&self.prep, inv_h)),
             JointKind::SixDof(j) => (j.linear_impulse(&self.prep), j.torque(&self.prep, inv_h)),
+            JointKind::Gear(j) => (0.0, j.torque(inv_h)),
+            JointKind::RackAndPinion(j) => (j.linear_impulse(), j.torque(inv_h)),
+            JointKind::Pulley(j) => (j.linear_impulse(), Vec3::ZERO),
+            JointKind::Path(j) => (j.linear_impulse(), j.torque(inv_h)),
         };
         (linear_impulse * inv_h, torque.length())
     }
@@ -993,6 +1156,10 @@ impl Joint {
             JointKind::Cone(j) => (j.point.total_lambda, j.torque(1.0)),
             JointKind::SwingTwist(j) => (j.point.total_lambda, j.torque(&self.prep, 1.0)),
             JointKind::SixDof(j) => (j.linear_impulse_vec(&self.prep), j.torque(&self.prep, 1.0)),
+            JointKind::Gear(j) => (Vec3::ZERO, j.torque(1.0)),
+            JointKind::RackAndPinion(j) => (j.linear_impulse_vec(), j.torque(1.0)),
+            JointKind::Pulley(j) => (j.linear_impulse_vec(), Vec3::ZERO),
+            JointKind::Path(j) => (j.linear_impulse_vec(), j.torque(1.0)),
         }
     }
 
@@ -1000,7 +1167,7 @@ impl Joint {
     ///
     /// Revolute, spherical, weld, cone and swing-twist joints lock the anchor. A six-dof joint
     /// does so only when all three translation axes are locked and none of them is a soft spring.
-    /// Distance, prismatic, wheel, motor and filter joints do not.
+    /// Distance, prismatic, wheel, motor, filter, gear, rack-and-pinion, pulley and path joints do not.
     pub(crate) fn locks_anchor(&self) -> bool {
         match &self.kind {
             JointKind::Revolute(_)
@@ -1013,7 +1180,11 @@ impl Joint {
             | JointKind::Filter
             | JointKind::Motor(_)
             | JointKind::Prismatic(_)
-            | JointKind::Wheel(_) => false,
+            | JointKind::Wheel(_)
+            | JointKind::Gear(_)
+            | JointKind::RackAndPinion(_)
+            | JointKind::Pulley(_)
+            | JointKind::Path(_) => false,
         }
     }
 
@@ -1102,6 +1273,10 @@ impl Joint {
                     a.reset();
                 }
             }
+            JointKind::Gear(j) => j.reset_warm_start(),
+            JointKind::RackAndPinion(j) => j.reset_warm_start(),
+            JointKind::Pulley(j) => j.reset_warm_start(),
+            JointKind::Path(j) => j.reset_warm_start(),
         }
     }
 
@@ -1465,5 +1640,38 @@ mod warm_start_reset_tests {
             };
             assert_eq!(remaining, 0.0, "all spring warm starts must be reset");
         }
+    }
+}
+
+#[cfg(test)]
+mod point_mass_range_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn solve_point_constraint_handles_tiny_and_huge_masses() {
+        let tiny = solve_point_constraint(
+            0.0,
+            1.0e20,
+            Mat3::ZERO,
+            Mat3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::X,
+        );
+        assert!(
+            tiny.is_finite() && (tiny.x - 1.0e-20).abs() < 1.0e-25,
+            "got {tiny:?}"
+        );
+        let huge = solve_point_constraint(
+            0.0,
+            1.0e-12,
+            Mat3::ZERO,
+            Mat3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::X,
+        );
+        assert!((huge.x - 1.0e12).abs() / 1.0e12 < 1.0e-5, "got {huge:?}");
     }
 }

@@ -984,3 +984,66 @@ fn vt_forward_cost_on_this_adapter() {
         );
     }
 }
+
+/// ADR-16665: a whole-surface atlas with `block_compress` renders within 35 dB of the same
+/// atlas stored as RGBA16F. Host sizes are 256² × 40 and 256² × 12. Devices without BC skip
+/// the frames and log why. The CPU reference encoders run in `regia_render` whether or not
+/// this adapter has BC. `encode_ms` is printed and not asserted.
+#[test]
+fn compressed_surface_atlas_matches_the_rgba16f_atlas() {
+    if !supported() {
+        return;
+    }
+    let rgba = VirtualTextureSettings {
+        atlas_slots: 8,
+        bakes_per_frame: 64,
+        rebakes_per_frame: 0,
+        block_compress: false,
+        ..settings()
+    };
+    let bc = VirtualTextureSettings {
+        block_compress: true,
+        ..rgba
+    };
+    assert_eq!(rgba.atlas_bytes(), 2_621_440);
+    assert_eq!(bc.atlas_bytes(), 786_432);
+    assert_eq!(rgba.atlas_bytes() * 12, bc.atlas_bytes() * 40);
+    if !device()
+        .device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        eprintln!("SKIP: the adapter lacks TEXTURE_COMPRESSION_BC; the terrain atlas stays RGBA16F");
+        return;
+    }
+    let off = run(Some(rgba), 0, 8);
+    let mut samples: Vec<(f32, u32)> = Vec::new();
+    let on = run_lit(Some(bc), 0, 8, DEFAULT_LIGHT, |_i, _scene, handle| {
+        if let Some(s) = handle.stats()
+            && s.encode_ms > 0.0
+        {
+            samples.push((s.encode_ms, s.baked));
+        }
+    });
+    let stats = on.handle.stats().expect("stats");
+    if stats.encode_ms > 0.0 {
+        samples.push((stats.encode_ms, stats.baked));
+    }
+    assert!(
+        stats.block_compress,
+        "BC was requested and the device has it, but the atlas stayed uncompressed: {stats:?}"
+    );
+    assert!(stats.resident > 0, "{stats:?}");
+    let db = psnr_rgb(&off.pixels, &on.pixels, None);
+    eprintln!(
+        "VT-BCN | RGBA16F atlas {} bytes | BC3 atlas {} bytes | frame PSNR {db:.2} dB | resident {} | encode samples {:?}",
+        rgba.atlas_bytes(),
+        bc.atlas_bytes(),
+        stats.resident,
+        samples
+    );
+    assert!(
+        db >= 35.0,
+        "compressed atlas is {db:.2} dB from the RGBA16F atlas (floor 35 dB)"
+    );
+}

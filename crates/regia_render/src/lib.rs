@@ -29,6 +29,7 @@ pub mod breadcrumbs;
 pub mod calibration;
 mod camera;
 pub mod camera_cut;
+pub mod canopy_crowns;
 pub mod capabilities;
 mod cascade_anchor;
 mod clouds;
@@ -86,6 +87,7 @@ pub use frame_stats::{
     recent_creates, take_events as take_frame_path_events, texture_view_stats, trace as trace_frame_path,
     upload_split, window_phases, with_texture_view_stats,
 };
+pub use frame_stats::{SharedBuildWaits, shared_build_waits};
 pub use frame_stats::{log_pipeline_creates, take_pipeline_creates};
 pub mod hitch;
 pub use gpu_health::{DEVICE_LOST_EXIT_CODE, DeviceLostInfo, SURFACE_UNAVAILABLE_EXIT_CODE, device_lost};
@@ -114,12 +116,14 @@ pub mod host_memory;
 mod ibl;
 pub mod immediate;
 mod interior;
+mod kept_sort;
 mod key_hash;
 mod lab_frame;
 mod lens;
 mod light_budget;
 mod lights;
 mod local_exposure;
+mod local_tone;
 pub mod low_memory;
 pub mod ltc;
 pub mod lut;
@@ -137,6 +141,8 @@ pub mod minspec;
 pub mod mist;
 pub mod morph;
 mod motion_blur;
+pub mod object_motion_blur;
+pub mod object_wetness;
 mod offscreen;
 pub mod oit;
 pub mod output;
@@ -149,8 +155,10 @@ pub mod render_override;
 pub mod shading_model;
 pub mod subsurface;
 pub mod thin_film;
+pub mod weathering;
 pub use dielectric_response::{SheenFactors, SpecularFactors};
 pub use exit::{GpuExitReport, LiveGpuObjects, last_gpu_exit_report};
+mod grade;
 pub mod pipeline_warm;
 mod post;
 mod post_pass;
@@ -162,8 +170,11 @@ mod profile;
 pub mod quality;
 mod render_thread;
 pub use quality::{
-    AdapterProfile, Detection, GpuTierTable, ProbeConfig, ProbeResult, ProfileName, QualityProbe, QualityTier,
+    AdapterProfile, Detection, GpuTierTable, INTEGRATED_LOW_RAM_CEILING_MIB, ProbeConfig, ProbeResult,
+    ProfileName, QualityProbe, QualityTier, StartupAdapterClassification, StartupAutoTier,
+    classify_and_apply_startup_tier,
 };
+pub mod canopy_medium;
 mod readback;
 mod reflections;
 pub mod runtime;
@@ -189,6 +200,7 @@ mod shared_lights;
 mod skin;
 mod skin_compute;
 pub mod skinning;
+mod sky_amortised;
 mod smaa;
 mod soft_math;
 pub mod specular_aa;
@@ -216,7 +228,7 @@ pub mod lightmap_debug;
 mod stream_hooks;
 pub use runtime::MeshShadowCast;
 pub use stream_hooks::StreamRenderResidency;
-pub use stream_hooks::{HlodProxyShadows, hlod_proxy_shadow_cast, hlod_voxel_mesh};
+pub use stream_hooks::{CanopyVoxelProxy, HlodProxyShadows, hlod_proxy_shadow_cast, hlod_voxel_mesh};
 mod submission;
 pub mod sun_cascades;
 pub use sun_cascades::CsmSplitsError;
@@ -256,6 +268,9 @@ pub use staging_flush::{StagingFlushStats, set_staging_flush_cap, staging_flush_
 
 // Swapchain plan and report: DX12 present and HDR rules (ADR-525).
 pub mod swapchain;
+// Runtime 1001-based multi-tile (UDIM) texture sets and atlas sampling (ADR-16593).
+pub mod uv_tiles;
+pub use uv_tiles::{UvTileError, UvTileGrid, UvTileSet, UvTileSlot};
 // Light source size (ADR-1367): the optional component and its CPU mirrors.
 pub mod light_source;
 pub use light_profiles::LightProfileLibrary;
@@ -323,7 +338,9 @@ pub use foliage_wind::{
 pub use wind_natural::WindStyle;
 // Dynamic GI quality tiers over the SDF-traced probes (specs/79, ADR-1679).
 pub mod dynamic_gi;
-pub use dynamic_gi::{DdgiPyramidStats, DynamicGiBudget, DynamicGiStatus, DynamicGiTier};
+pub use dynamic_gi::{
+    DdgiPyramidStats, DdgiRayScratchStats, DynamicGiBudget, DynamicGiStatus, DynamicGiTier,
+};
 pub mod radiance_cache;
 pub use radiance_cache::RadianceCacheTerm;
 pub use radiance_cache::RadianceCacheWork;
@@ -441,12 +458,16 @@ pub use exposure_zones::{
 };
 pub use fade_overlay::{FADE_LAYER, FADE_ORDER, FadeHandle, FadeState, fade_output, install_fade};
 pub use fog::{
+    DEFAULT_UNDERWATER_COLOR, DEFAULT_UNDERWATER_EXTINCTION, FogMode, GPU_FOG_LINEAR_AIRLESS_FLAG,
+    GPU_FOG_LINEAR_FLAG, GPU_FOG_UNDERWATER_FLAG, LINEAR_FOG_MIN_BAND_M, UnderwaterFog, WaterVolume,
+    linear_fog_amount_packed, underwater_transmittance_packed,
+};
+pub use fog::{
     FOG_CASCADE_FADE, FOG_LEGACY_SHADOW_BIAS_NDC, FOG_SHADOW_BIAS_TEXELS, FOG_SHADOW_GROUND_SLOPE_TEXELS,
     FOG_SHADOW_MAX_SLOPE, FogCascadeState, FogSunCascade, FogSunShadowFrame, FogSunShadowProbe,
     FogSunShadowRule, FogSunShadowSample, fog_cascade_fade, fog_sample_depth, fog_sample_weight,
     fog_sun_shadow_bias_m,
 };
-pub use fog::{FogMode, GPU_FOG_LINEAR_FLAG, LINEAR_FOG_MIN_BAND_M, linear_fog_amount_packed};
 pub use fog::{FogSettings, apply_fog, fog_factor};
 pub use forward::{CASCADE_COUNT, DirectionalLightUniform, ForwardResult, ShadowUniform, ShadowUniforms};
 pub use frame::{
@@ -458,7 +479,7 @@ pub use frame::{
     ShadowCpuTimings, TextureViewFrame, UNUSED_PIN_WARN_FRAMES, ZERO_KEY_WARN_MIN, render_frame_into,
     signal_memory_pressure,
 };
-pub use lab_frame::{DETAIL_WORLD_XZ_FLAG, DetailUv};
+pub use lab_frame::{DETAIL_MESH_UV1_FLAG, DETAIL_WORLD_XZ_FLAG, DetailUv};
 // CPU masked occlusion of the main view's draw list (ADR-10072).
 pub use frame::{
     EyeCamera, EyeFrame, EyeFrameReport, EyeHiddenArea, STEREO_EYE_VIEWS, hidden_area_clip_vertices,
@@ -495,7 +516,7 @@ pub use hair::{HairAlpha, HairFactors};
 pub use handle_args::{image_parameter_hazards, specialize_handle_arguments};
 pub use headless::HeadlessRender;
 pub use host_checklist::{HostCheck, HostChecklist};
-pub use ibl::{IblImage, build_brdf_lut, directional_albedo_ggx};
+pub use ibl::{BRDF_LUT_SIZE, BrdfLut, IblImage, build_brdf_lut, directional_albedo_ggx};
 pub use immediate::{
     ImmediateBatch, ImmediateBlend, ImmediateDraw, ImmediateImage, ImmediateImageFormat, ImmediateRenderer,
     ImmediateState, ImmediateStats, ImmediateTarget, ImmediateTexture, ImmediateVertex, UploadKey,
@@ -516,14 +537,15 @@ pub use interior::{INTERIOR_FACE_MARGIN_M, interior_shade_rows};
 pub use lab_frame::SkyLayerStats;
 pub use lab_frame::{
     ALPHA_ADDITIVE, ALPHA_BLEND, ALPHA_MASK, ALPHA_OPAQUE, ALPHA_PREMULTIPLIED, HardSurfaceFactors,
-    LabLocalLight, LabMaterial, LabMesh, LabPointLight, LabScene, LabSpotLight, LabTexture, LabVertex,
-    SKY_IBL_SCALE, render_lab_scene, volume_transmittance,
+    LabHeight16, LabLocalLight, LabMaterial, LabMesh, LabPointLight, LabScene, LabSpotLight, LabTexture,
+    LabVertex, SKY_IBL_SCALE, render_lab_scene, volume_transmittance,
 };
 pub use lens::PhysicalCamera;
 pub use lens::{
     PHYSICAL_CAMERA_FORMAT_VERSION, PhysicalCameraError, physical_camera_migration_sources,
     physical_camera_schema_fingerprint, register_physical_camera_types,
 };
+pub use regia_asset::real_size_mm_to_uv_scale;
 /// The `post_volumes` debug overlay: volume shapes and blend bands (ADR-2323).
 pub mod post_volume_gizmos;
 pub use light_budget::{
@@ -577,27 +599,34 @@ pub use mesh_occluders::{
 pub use mesh_storage::{ArenaStats, MeshArena, MeshSlice, ObjectData};
 pub use minspec::MinspecProfile;
 pub use mist::{
-    MIST_GRID_MAX_SIDE, MIST_MAX_SUN_STEPS, MistHeightGrid, MistQuality, ValleyMist, mist_quality,
+    MIST_GRID_MAX_SIDE, MIST_MAX_SUN_STEPS, MistFroxelView, MistHeightGrid, MistQuality,
+    VALLEY_MIST_PROBE_POINTS, ValleyMist, ValleyMistProbe, mist_quality,
 };
 pub use morph::{
     MORPH_GAME_MAX_ACTIVE, MORPH_MESH_KEY_TAG, MeshMorphTargets, MorphInstance, MorphMode, MorphStats,
     MorphTargets, MorphTargetsError, extract_morphs, name_morph_targets,
 };
 pub use motion_blur::MotionBlur;
+pub use object_motion_blur::{
+    ExtractedObjectBlur, MotionBlurScope, ObjectBlur, ObjectMotionBlur, extract_object_motion_blur,
+};
 pub use offscreen::{clear_to_pixels, clear_to_pixels_format, clear_to_pixels_format_for_window};
 pub use oit::OitStats;
 pub use outdoor::{
-    CloudViewDesc, CloudViewImage, FogShaftImages, OutdoorImage, OutdoorParams, SkyBodyTexture, SkyView,
-    cloud_ambient_radiance, render_analytic_sky, render_cloud_coverage, render_cloud_ground_shadow,
-    render_cloud_sun_map, render_cloud_view, render_fog_shaft, render_local_fog, render_sky_view,
-    render_time_of_day_sky, render_uniform_fog_inscatter,
+    CloudViewDesc, CloudViewImage, FogIntegrateStep, FogShaftImages, OutdoorImage, OutdoorParams,
+    SkyBodyTexture, SkyView, cloud_ambient_radiance, render_analytic_sky, render_cloud_coverage,
+    render_cloud_ground_shadow, render_cloud_sun_map, render_cloud_view, render_fog_integrate_step,
+    render_fog_shaft, render_local_fog, render_sky_view, render_time_of_day_sky,
+    render_uniform_fog_inscatter,
 };
 pub use output::{
     HdrOutput, OutputSettings, PresentPolicy, SurfaceChoice, apply_profile_frame_cap, encode_pq_st2084,
     encode_scrgb, horizontal_fov, horizontal_plus_fov_y, select_present_mode, select_surface_format,
 };
 pub use overlay::{OverlayDraw, SharedOverlay, WindowOverlay};
+pub use overlay::{OverlayRedirect, VirtualUiPixels, clear_overlay_redirect, set_overlay_redirect};
 pub use paged_shadow::{PageId, sequence_flicker, temporal_flicker};
+pub use sky_amortised::{MAX_SKY_UPDATE_HZ, SkyUpdateState};
 /// Test hook (`test-hooks`): the `PreUpdate` system that queues a boot-tier warm job for the
 /// [`WindowOverlay`] layers installed after the [`PipelineWarmQueue`] started (ADR-5131), to run on a
 /// test's own world (allocation counts of a steady frame).
@@ -608,15 +637,28 @@ pub fn late_overlay_warm_system() -> impl regia_ecs::ecs::system::System<In = ()
 #[cfg(all(feature = "frame-gen", feature = "test-hooks"))]
 pub use surface::{FrameGenTick, feed_frame_gen_tick};
 
+pub use canopy_medium::{
+    CANOPY_CLIPMAP_XZ, CANOPY_CLIPMAP_Y, CANOPY_LEVEL0_CELL_M, CANOPY_LEVEL1_CELL_M, CANOPY_REBUILD_FRAMES,
+    CanopyLevelCpu, CanopyMediumCpu, CanopyMediumSettings, CanopyMediumState, CanopyMediumUniform,
+    CanopyProxyInstance, CanopyRebuildReason, CanopySample, CanopySplatVoxel, canopy_medium_vram_bytes,
+};
+pub use grade::{
+    GradeCurve, LOCAL_TONE_BASE_EPS, LOCAL_TONE_BASE_RADIUS, LOCAL_TONE_CLARITY_EPS,
+    LOCAL_TONE_CLARITY_RADIUS, LOCAL_TONE_GREY, PhotographicGrade, apply_display, apply_local_tone,
+    bake_grade_lut, enforce_curve_knots, gate_local_tone, grade_lut_key, sample_curve,
+};
+pub use local_tone::{LocalToneGpu, run_local_tone};
 pub use material_quality::{
     MaterialQualityLevel, MaterialQualityPrewarm, MaterialQualityPrewarmReport, MaterialQualityStats,
     MaterialScheme, apply_material_schemes, level_for_shadow_profile, prewarm_material_quality,
 };
+pub use object_wetness::{ExtractedObjectWetness, extract_object_wetness};
 pub use pipeline_warm::{
-    GameFrameWarm, GameWarmReport, HostTick, OffscreenWarm, PipelineWarmProgress, PipelineWarmQueue,
-    RendererWarm, TierProgress, WARM_FRAME_SIZE, WarmMode, WarmTier, WarmedRenderer, boot_threads,
-    default_threads, warm_cancelled,
+    GameFrameWarm, GameWarmReport, HostTick, LateTargetWarmStatus, OffscreenWarm, PipelineWarmProgress,
+    PipelineWarmQueue, RendererWarm, TierProgress, WARM_FRAME_SIZE, WarmMode, WarmTier, WarmedRenderer,
+    boot_threads, default_threads, warm_cancelled,
 };
+pub use pipeline_warm::{RendererHandoff, WarmHandoff, WarmHandoffStats};
 pub use pipeline_warm::{WarmJobSnapshot, WarmTierTimeout};
 pub use post::{
     ColorGrade, DEFAULT_BLOOM_INTENSITY, DEFAULT_LOOK_CONTRAST, DEFAULT_LOOK_SATURATION, ExposureMeter,
@@ -630,8 +672,9 @@ pub use primitives::{
 };
 pub use probe_specular::{PROBE_SPECULAR_DETAIL_MAX, PROBE_SPECULAR_HUE_FLOOR, ProbeSpecular, SpecularLobe};
 pub use profile::{
-    AntiAliasing, FrameQuality, GiLook, GiMode, HdrTarget, RenderProfile, RenderProfilePreset, ShadowFilter,
-    SpatialUpscaler, SsaoMode, TemporalUpscaler, TerrainBudget, is_steam_deck_model,
+    AntiAliasing, FrameQuality, GiLook, GiMode, HdrTarget, PARALLEL_ENCODE_MIN_CASTERS, RenderProfile,
+    RenderProfilePreset, ShadowFilter, SpatialUpscaler, SsaoMode, TemporalUpscaler, TerrainBudget,
+    is_steam_deck_model,
 };
 pub use reflections::{
     EQUIRECT_HEIGHT, EQUIRECT_WIDTH, PROBE_FACE_SIZE, ProbeBlend, ReflectionProbe, box_project,
@@ -652,12 +695,12 @@ pub use resource_inspector::{
 };
 pub use runtime::{
     CpuMaterial, CpuMesh, Environment, ExtractedCamera, ExtractedFrame, ExtractedMesh, ExtractedTarget,
-    ExtractedView, LevelColorLut, MESH_ID_KEY_TAG, MeshLodFade, MeshRefresh, MeshRenderer, MeshSource,
-    MeshUv1, NotShadowCaster, RUNTIME_INSTANCE_RESERVE, RenderSettings, RuntimeRenderer, SkinJoints,
-    TEXTURE_TARGET_SIZE, ViewTables, alias_mesh_key, extract_frame, extract_glass, load_level_lut,
-    mesh_content_revision, mesh_key, mesh_refresh, note_mesh_content_changed, register_render_types,
-    render_extracted_into, render_texture_views, spawn_lab_scene, sync_view_tables, take_released_mesh_keys,
-    with_unique_mesh_mut,
+    ExtractedView, LevelColorLut, MESH_ID_KEY_TAG, MeshCurvature, MeshLodFade, MeshRefresh, MeshRenderer,
+    MeshSource, MeshUv1, NotShadowCaster, RUNTIME_INSTANCE_RESERVE, RenderSettings, RuntimeRenderer,
+    SkinJoints, SkyMesh, TEXTURE_TARGET_SIZE, ViewTables, alias_mesh_key, extract_frame, extract_glass,
+    load_level_lut, mesh_content_revision, mesh_key, mesh_refresh, note_mesh_content_changed,
+    register_render_types, render_extracted_into, render_texture_views, spawn_lab_scene, sync_view_tables,
+    take_released_mesh_keys, with_unique_mesh_mut,
 };
 pub use scalar_overlay::{
     BrushFalloff, BrushMode, BrushSeed, ExtractedScalarOverlays, OverlayFit, RAMP_LUT_SIZE, RAMP_NAMES, Ramp,
@@ -673,7 +716,9 @@ pub use shader_check::{
     validate_ray_query_spirv_module, validate_spirv_module, validate_surface_graph, validate_wgsl_modules,
     wgsl_function_layout_errors,
 };
-pub use shader_lib::{cloud_shadow_wgsl, compose_source, compose_source_with, wgsl_source};
+pub use shader_lib::{
+    canopy_medium_wgsl, cloud_shadow_wgsl, compose_source, compose_source_with, device_wgsl, wgsl_source,
+};
 pub use shading_model::{
     ExtractedMaterialShading, EyeShading, FabricSheen, MaterialShading, ShadingModel, SkinShading,
     extract_material_shading,
@@ -684,8 +729,8 @@ pub use shadow::{
     layout_shadow_tiles_reserved, snap_ortho_center, snap_to_texels,
 };
 pub use shared_draw::{
-    GROUND_BOUNCE_LEVELS, GROUND_BOUNCE_MAX, GroundBounce, GroundBounceLevel, SharedFrameInfo, SharedPass,
-    SharedPassDraw, SharedUpload,
+    GROUND_BOUNCE_LEVELS, GROUND_BOUNCE_MAX, GroundBounce, GroundBounceLevel, SharedExtraCascade,
+    SharedFrameInfo, SharedLocalShadowTile, SharedPass, SharedPassDraw, SharedUpload,
 };
 pub use shared_lights::{
     EngineLights, SHARED_LIGHTS_BINDINGS, SHARED_LIGHTS_FRAME_BYTES, SHARED_LIGHTS_LIGHT_BYTES,
@@ -718,6 +763,7 @@ pub use studio_env::{
     StudioEnvResolution, StudioEquirect, StudioGradient,
 };
 pub use submission::SubmissionStats;
+pub use subsurface::SkinScatterPath;
 pub use subsurface::{SubsurfaceDrawFacts, SubsurfaceKernel, SubsurfaceUnsupported};
 pub use subsurface::{SubsurfaceFactors, SubsurfaceProfile, SubsurfaceStats};
 pub use surface::{
@@ -746,10 +792,15 @@ pub use thin_film::{ThinFilmFactors, ThinFilmStats, pack_thin_film_map};
 pub use tonemap::{display_look, inverse_tonemap_agx, tonemap_agx};
 pub use translucent::{LayerCamera, TranslucentLayer};
 pub use upload_attribution::link_mesh_upload;
+pub use weathering::{
+    WEATHERING_BLOCK_BYTES, Weathering, WeatheringFactors, WeatheringInstance, WeatheringStats,
+};
 // ADR-10495: the frame light shadows a translucent layer may receive.
 pub use translucent::LayerLightShadows;
 // ADR-14835: the planar reflection a translucent layer may sample.
 pub use translucent::LayerPlanarReflection;
+// ADR-15783: distance fog / outdoor tables and water-surface seam for translucent layers.
+pub use translucent::{LayerFog, LayerWaterSurface};
 pub use tsr::TsrSettings;
 pub use upload_queue::{UploadBytes, UploadQueue, UploadStats};
 pub use upscaler::{UpscaleQuality, UpscalerFeatures, UpscalerKind, UpscalerStatus, VendorUpscaler};
@@ -759,10 +810,14 @@ pub use visbuffer::{
     VisibilityDefault, VisibilityDefaultState, VisibilityPath, VisibilitySelect,
 };
 pub use volumetrics::{
-    FOG_LAYER_RANGE_M, FogCone, FogLight, FogVolume, FogVolumeComponent, FogVolumeShape, FogVolumes,
-    SunScattering, VolumetricFogSettings, blend_history, extinction_at, fog_layer_optical_depth,
-    fog_light_falloff, froxel_depth, froxel_slice_uvw, henyey_greenstein, inscatter_per_metre,
-    integrate_segment, reproject_froxel,
+    FOG_HISTORY_NOISE_FLOOR, FOG_HISTORY_REJECT_FULL_SIGMA, FOG_HISTORY_REJECT_RATE,
+    FOG_HISTORY_REJECT_START_SIGMA, FOG_LAYER_RANGE_M, FROXEL_SHADER_NEAR_M, FROXEL_SLICE_COUNT, FogCone,
+    FogLight, FogVolume, FogVolumeComponent, FogVolumeShape, FogVolumes, FroxelGrid, SoftenedFroxel,
+    SunScattering, VolumetricFogSettings, blend_history, catmull_rom_kernel, extinction_at,
+    filter_fog_history, fog_history_rate, fog_history_z_score, fog_layer_optical_depth, fog_light_falloff,
+    fog_luminance, fog_tent_weight, froxel_depth, froxel_distribution_far, froxel_slice_edge,
+    froxel_slice_index, froxel_slice_thickness, froxel_slice_uvw, henyey_greenstein, inscatter_per_metre,
+    integrate_segment, reproject_froxel, sample_froxel_history, soften_froxel,
 };
 // The frame's pass extension point (ADR-1552).
 pub use frame::FrameGraphBuffer;
@@ -789,6 +844,13 @@ pub use lens_effects::{
     lens_effects_schema_fingerprint, register_lens_effects_types,
 };
 pub use lens_effects::{LensEffects, LensEffectsPass, gate_lens_effects};
+// Screen-space heat haze above lava (ADR-16606).
+pub mod lava_haze;
+pub use lava_haze::{
+    COLUMN_HEIGHT_M, CRUST_EPS_M, LAVA_HAZE_PASS_NAME, LavaHazeColumn, LavaHazePass, MAX_COLUMNS,
+    MAX_OFFSET_PX, ZERO_OFFSET_FIELD_FNV, column_weight, distortion_offset, fnv1a64, heat_weight, publish,
+    read_last_pass_ms,
+};
 // Two-phase occlusion of the shadow casters (specs/98 § 10a, ADR-2072).
 mod shadow_occlusion;
 pub use shadow_occlusion::{
@@ -824,6 +886,8 @@ pub mod post_volume_luts;
 pub mod post_volume_shapes;
 pub use post_volume_luts::PostVolumeLuts;
 pub use post_volume_shapes::{VolumeOutline, post_volume_outline};
+// Second detail set and triplanar cliff weights (ADR-16444).
+pub mod detail_blend;
 
 /// Colour every window is cleared to, linear RGBA.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
@@ -876,6 +940,10 @@ pub enum RenderError {
     /// A texture upload does not fit in the staging belt.
     #[error("texture upload too large: {0}")]
     UploadTooLarge(String),
+    /// Every rung of the graphics start-up ladder failed ([`startup_ladder`]); the launch is
+    /// refused with [`startup_ladder::LadderFailure::refusal`].
+    #[error("{0}")]
+    StartupRefused(startup_ladder::LadderFailure),
 }
 
 /// Device, surfaces and the clear pass.
@@ -889,6 +957,7 @@ impl Plugin for RenderPlugin {
     fn build(&self, app: &mut App) {
         let _mem = regia_core::memory::enter_owner(&crate::heap_owners::PLUGIN);
         app.init_resource::<ClearColor>()
+            .init_resource::<aurora::AuroraSettings>()
             .init_resource::<OutputSettings>()
             .init_resource::<output::FrameCallbackSettings>()
             .init_resource::<WindowSurfaces>()
@@ -901,10 +970,12 @@ impl Plugin for RenderPlugin {
             .add_message::<device_recovery::DeviceEvent>()
             .init_resource::<WindowOverlay>()
             .init_resource::<ScreenshotRequests>()
+            .init_resource::<live_capture::LiveCaptureBridge>()
             .init_resource::<HeadlessRender>()
             .init_resource::<runtime::ExtractedFrame>()
             .init_resource::<draw_list::DrawList>()
             .init_resource::<runtime::RuntimeRenderer>()
+            .init_resource::<live_capture::LiveCaptureBridge>()
             .init_resource::<runtime::LevelColorLut>()
             .init_resource::<post_volume_luts::PostVolumeLuts>()
             .init_resource::<color_vision::ColorVision>()
@@ -928,6 +999,9 @@ impl Plugin for RenderPlugin {
             .insert_resource(HeadlessRender(self.headless))
             .add_plugins(gizmos::GizmoPlugin);
         stream_hooks::add_to_app(app);
+        // Counts `LowMemory` and, when the project opted in, steps the tier down once (ADR-16401).
+        // Headless apps count too: the step does not need a surface.
+        quality::install_low_memory_step(app);
         // Dev builds also watch the engine's WGSL (only exists in a source checkout).
         if let Some(shaders) = shader_reload::engine_shader_dir() {
             app.world_mut()
@@ -965,6 +1039,8 @@ impl Plugin for RenderPlugin {
             .add_systems(Last, surface::reclaim_stage_startup_memory);
         // Greybox primitives become `MeshRenderer`s before the frame is extracted.
         app.add_systems(PostUpdate, primitives::sync_primitive_meshes);
+        // The under-water camera flag, underwater optics, D3 medium and D1 wet lens (ADR-14838, ADR-16507).
+        app.add_plugins(underwater_optics::UnderwaterOpticsPlugin);
         // Extraction always runs (headless tests assert on the extracted frame;
         // agent offscreen captures `seeing.screenshot` target "offscreen" rely on it);
         // texture-target cameras render wherever a device exists.
@@ -974,7 +1050,10 @@ impl Plugin for RenderPlugin {
             .register_type::<glass::GlassViewMode>()
             .register_type::<glass::GlassDamage>()
             .register_type::<glass::GlassImpact>()
-            .register_type::<mesh_occluders::OcclusionProxy>();
+            .register_type::<mesh_occluders::OcclusionProxy>()
+            .register_type::<planar_reflection_runtime::PlanarReflector>()
+            .register_type::<planar_reflection_runtime::Reflection>()
+            .register_type::<planar_reflection_runtime::PlanarReflectionDebug>();
         app.init_resource::<mesh_lod::LodViewport>();
         app.init_resource::<mesh_lod::ClusterLodHandoff>();
         app.init_resource::<render_override::ExtractedRenderOverrides>();
@@ -984,12 +1063,14 @@ impl Plugin for RenderPlugin {
         app.add_systems(PreUpdate, morph::name_morph_targets);
         app.init_resource::<skinning::ExtractedSkinning>();
         // Debug view modes (wireframe) append to the extracted gizmos once they are final.
-        app.init_resource::<debug_view::DebugView>().add_systems(
-            Render,
-            debug_view::apply_debug_view
-                .after(gizmos::GizmoSystems::Finish)
-                .before(runtime::render_texture_views),
-        );
+        app.init_resource::<debug_view::DebugView>()
+            .init_resource::<matcap::MatcapSettings>()
+            .add_systems(
+                Render,
+                debug_view::apply_debug_view
+                    .after(gizmos::GizmoSystems::Finish)
+                    .before(runtime::render_texture_views),
+            );
         // Local reflection captures on entities (ADR-2000), before the frame that bakes them.
         app.add_systems(
             Render,
@@ -1006,6 +1087,15 @@ impl Plugin for RenderPlugin {
         app.add_systems(
             Render,
             lightmap::apply_lightmap_receivers.before(runtime::extract_frame),
+        );
+        // Vertex paint of placed meshes (book/agents/mesh-paint.md): the painted copies before the
+        // receivers and the extraction read the drawn meshes.
+        app.init_resource::<mesh_paint::MeshPaintReport>();
+        app.add_systems(
+            Render,
+            mesh_paint::sync_runtime_mesh_paint
+                .run_if(mesh_paint::mesh_paint_in_use)
+                .before(lightmap::apply_lightmap_receivers),
         );
         // A device recovery inserts the receivers' clusters again (ADR-11089).
         lightmap::add_recovery_hook(app);
@@ -1029,6 +1119,26 @@ impl Plugin for RenderPlugin {
                 .before(color_vision::apply_color_vision)
                 .before(mesh_lod::select_mesh_lods),
         );
+        app.init_resource::<resolution_policy::EffectiveResolution>()
+            .init_resource::<resolution_policy::ResolutionScaleOverrides>()
+            .init_resource::<resolution_policy::ProbeUpdateBudget>()
+            .init_resource::<quality::LiveAppleGpu>();
+        app.add_systems(
+            Render,
+            (
+                quality::publish_live_apple_gpu,
+                resolution_policy::sync_resolution_policy,
+            )
+                .chain()
+                .before(runtime::extract_frame),
+        );
+        app.add_systems(
+            Render,
+            resolution_policy::apply_resolution_policy
+                .after(runtime::extract_frame)
+                .before(dynamic_res::apply_dyn_res_scale)
+                .before(mesh_lod::select_mesh_lods),
+        );
         app.add_systems(
             Render,
             (
@@ -1040,8 +1150,11 @@ impl Plugin for RenderPlugin {
                 mesh_occluders::extract_mesh_occluders,
                 capsule_occlusion::extract_character_capsules,
                 render_override::extract_render_overrides,
+                object_wetness::extract_object_wetness,
+                object_motion_blur::extract_object_motion_blur,
                 scalar_overlay::extract_scalar_overlays,
                 mask_decals::extract_mask_decals,
+                weathering::extract_weathering,
                 shading_model::extract_material_shading,
                 morph::extract_morphs,
                 skinning::extract_skinning,
@@ -1055,6 +1168,14 @@ impl Plugin for RenderPlugin {
             Render,
             visibility::update_view_visibility
                 .after(skinning::extract_skinning)
+                .before(runtime::render_texture_views),
+        )
+        // View-model meshes leave the world list before visibility (ADR-16445).
+        .add_systems(
+            Render,
+            view_model::extract_view_models
+                .after(skinning::extract_skinning)
+                .before(visibility::update_view_visibility)
                 .before(runtime::render_texture_views),
         )
         // The two-phase cull's result, read back without a stall into `ViewVisibility` (ADR-7255).
@@ -1101,7 +1222,13 @@ impl Plugin for RenderPlugin {
                             scene_ready::take_scene_prepare,
                             runtime::render_texture_views,
                             planar_reflection_runtime::render_planar_reflections,
-                            surface::render_windows.in_set(WindowRenderSet),
+                            planar_reflection_runtime::render_water_reflections,
+                            // Before acquire: an occluded or minimized window skips present (ADR-16437).
+                            regia_platform::apply_present_skip,
+                            surface::render_windows
+                                .in_set(WindowRenderSet)
+                                .after(regia_platform::apply_present_skip),
+                            live_capture::capture_offscreen_if_needed,
                             scene_ready::publish_scene_ready,
                             prepare::record::record_presented_scene,
                         )
@@ -1113,6 +1240,7 @@ impl Plugin for RenderPlugin {
                         .after(render_override::extract_render_overrides)
                         .after(scalar_overlay::extract_scalar_overlays)
                         .after(mask_decals::extract_mask_decals)
+                        .after(weathering::extract_weathering)
                         .after(shading_model::extract_material_shading)
                         .after(morph::extract_morphs)
                         .after(skinning::extract_skinning),
@@ -1126,8 +1254,10 @@ impl Plugin for RenderPlugin {
                     scene_ready::take_scene_prepare,
                     runtime::render_texture_views,
                     planar_reflection_runtime::render_planar_reflections,
+                    planar_reflection_runtime::render_water_reflections,
                     // Off until an agent starts it (ADR-12512).
-                    headless_draw::draw_headless_views,
+                    headless_draw::draw_headless_views.in_set(WindowRenderSet),
+                    live_capture::capture_offscreen_if_needed,
                     scene_ready::advance_headless_scene_ready,
                     scene_ready::publish_scene_ready,
                 )
@@ -1136,11 +1266,13 @@ impl Plugin for RenderPlugin {
                     .after(render_override::extract_render_overrides)
                     .after(scalar_overlay::extract_scalar_overlays)
                     .after(mask_decals::extract_mask_decals)
+                    .after(weathering::extract_weathering)
                     .after(shading_model::extract_material_shading)
                     .after(morph::extract_morphs)
                     .after(skinning::extract_skinning),
             );
         }
+        app.add_systems(Render, aurora::push_aurora.before(runtime::render_texture_views));
     }
 }
 // Foliage sway on ordinary materials: imported trees and scattered plants (`specs/88` § 2.5, ADR-2304).
@@ -1268,6 +1400,7 @@ pub mod counted_assets;
 pub use counted_assets::{CountedAssetUploads, CountedMeshPlugin};
 /// Recreating a lost GPU device and its surfaces (ADR-11031).
 pub mod device_recovery;
+pub mod device_restart;
 pub use device_recovery::{
     DeviceEvent, DeviceRecovery, DeviceRecoveryBlocker, DeviceRecoveryHook, DeviceRecoveryHooks,
     DeviceRecoveryStatus, add_device_recovery_hook, block_device_recovery, block_device_recovery_when,
@@ -1329,6 +1462,7 @@ pub use pq_plate::{PqPatch, PqPatchResult, PqPlateReport, render_pq_plate};
 pub mod extra_dir_shadows;
 pub use extra_dir_shadows::{
     EXTRA_DIRECTIONAL_SHADOW_CASCADES, EXTRA_DIRECTIONAL_SHADOW_SPLITS_M, EXTRA_DIRECTIONAL_SHADOW_TILE,
+    MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES,
 };
 
 // GPU driver calls that do not return are reported by name (KI-PL-016, ADR-10244).
@@ -1409,7 +1543,7 @@ pub mod web;
 
 // Per-instance vertex paint on placed meshes (WLD-05, book/agents/mesh-paint.md).
 pub mod mesh_paint;
-pub use mesh_paint::{MeshPaint, MeshPaintPart};
+pub use mesh_paint::{MeshPaint, MeshPaintPart, MeshPaintReport, PaintFrame};
 
 // Frame debugger single-draw replay (ADR-12474).
 mod draw_replay;
@@ -1420,13 +1554,15 @@ mod encode_counters;
 /// Pipeline manifest: record the pipelines a run created, for a later launch to build first
 /// (ADR-14654).
 pub mod pipeline_manifest;
-pub use encode_counters::{EncodeCounters, OverrideDraws};
+pub use encode_counters::{EncodeCounters, OverrideDraws, WorkerUploadGuard, WorkerUploadScope};
 
 // Planar reflection views of flat reflectors (ADR-14607, book/systems/planar-reflections.md).
 pub mod planar_reflection;
 // The per-reflector opt-in, the frame budget and the `Render` system that draws the views.
 pub mod planar_reflection_runtime;
 pub use frame::PlanarReflectionFrame;
+/// A renderer's cumulative upload counters (ADR-16490).
+pub use frame::RendererUploadStats;
 pub use planar_reflection::{
     PLANAR_REFLECTION_VIEW_BASE, PlanarReflectionBudget, PlanarReflectionCamera, PlanarReflectionDecision,
     PlanarReflectionRequest, PlanarReflectionSettings, PlanarReflectionSkip, ReflectionPlane,
@@ -1434,8 +1570,8 @@ pub use planar_reflection::{
     planar_reflection_camera, planar_reflection_view_id,
 };
 pub use planar_reflection_runtime::{
-    PlanarBudgetSource, PlanarReflectionRow, PlanarReflectionStats, PlanarReflector, Reflection,
-    planar_reflection_stats, render_planar_reflections,
+    PlanarBudgetSource, PlanarReflectionDebug, PlanarReflectionRow, PlanarReflectionStats, PlanarReflector,
+    Reflection, planar_reflection_stats, render_planar_reflections,
 };
 
 /// Pipeline manifest replay: draw a recorded run's frame configurations before the window
@@ -1453,3 +1589,124 @@ mod vendored_build;
 // Project-wide shared material values GPU uniform table (MAT-07, ADR-14897).
 pub mod shared_material_params;
 pub use shared_material_params::{SharedParamTable, SharedParamTableError};
+
+// Graphics start-up ladder: adapter/device fallback rungs and their record (ADR-16006).
+pub mod startup_ladder;
+// The moonlit night air the physical sky draws (ADR-14787).
+pub use outdoor::{NIGHT_AIR_HORIZON, night_air_luminance};
+
+// Silhouette-clipped parallax occlusion (ADR-16683).
+pub mod silhouette_pom;
+
+/// Runtime GPU and CPU block compression of RGBA images to BC1, BC3, BC4, BC5 and BC6H (ADR-16665).
+pub mod bcn_encode;
+
+// The approximate Mie phase function for water droplets (ADR-16293).
+pub mod cloud_mie;
+pub use cloud_mie::{CLOUD_DROPLET_DIAMETER_UM, CloudMiePhase};
+
+/// Luminance-preserving season color map (ADR-16411).
+pub mod season_remap;
+pub use season_remap::{
+    BROADLEAF_AUTUMN, BROADLEAF_REFERENCE, LUMINANCE_ABS_ERROR, MADS_PER_PIXEL, SeasonRemap, rec709_luminance,
+};
+
+/// Internal resolution when the window backing scale is above 1 (ADR-16436), and the
+/// settled-probe budget a host can set (ADR-16455).
+pub mod resolution_policy;
+pub use resolution_policy::{
+    EffectiveResolution, ProbeUpdateBudget, ResolutionReason, ResolutionScaleOverrides, ResolutionWindow,
+    apply_resolution_policy, decide, sync_resolution_policy,
+};
+
+/// First-person overlay drawn after the world into a cleared depth (ADR-16445).
+pub mod view_model;
+pub use view_model::{
+    ViewModel, ViewModelDraw, ViewModelSettings, clip_to_pixel, overlay_matrices, project_model_point,
+    view_model_jitter,
+};
+
+// Rain and grit on the lens of one camera (ADR-16458).
+pub mod lens_weather;
+pub use lens_weather::{LensWeather, LensWeatherPass};
+
+// Prepared draws kept across frames, a per-instance keyed override, and a vertex-only mesh
+// rewrite (ADR-16440).
+pub use draw_list::DrawInstanceOverride;
+pub use frame::{PersistReport, UploadCpuCounters};
+pub use runtime::{index_list_fingerprint, note_mesh_vertices_changed, vertex_only_rewrite};
+
+/// Opt-in card puff and two-sided leaf light (ADR-16503).
+pub mod foliage_leaf_light;
+
+mod frame_blit;
+
+// Underwater optics presets, marine snow and the under-water camera flag (ADR-14838, ADR-16507).
+pub mod underwater_optics;
+pub use underwater_optics::{
+    DEFAULT_CLARITY, SILT_ABSORB, SILT_SCATTER, TROPICAL_DEFAULT_CLARITY, UnderHaze, UnderMedium,
+    UnderwaterOptics, UnderwaterOpticsLayer, UnderwaterOpticsPlugin, UnderwaterOpticsTier,
+    UnderwaterParticulates, WATER_IOR, WaterBodySubmersion, WaterCamera, WaterOptics, WaterOpticsPreset,
+    under_fresnel_down, under_fresnel_up, under_glow, under_haze, under_medium, under_sky_at,
+    under_sky_phase, under_sun_at, under_sun_below, visibility_m, water_optics,
+};
+// Wet camera lens: draining film, running metaball drops, mist and glare (Swash D1, ADR-16507).
+pub mod underwater_lens;
+pub use underwater_lens::{
+    DROP_CAPACITY, DropField, GpuDrop, LensDrop, WaterLensGpu, WaterLensInputs, WaterLensSettings,
+    WaterLensState,
+};
+// Split-screen waterline meniscus and in-water medium pass (Swash D3, ADR-16507).
+pub mod underwater_medium;
+pub use underwater_medium::{
+    DEFAULT_BED_REFLECTANCE, DEFAULT_LINE_WIDTH_PX, LINE_GRID, NearPlaneProbe, TROPICAL_CORAL_SAND_BED,
+    UNDERWATER_POST_PASS_NAME, UnderwaterMediumGpu, UnderwaterMediumInputs, UnderwaterMediumSettings,
+    UnderwaterMediumState, UnderwaterPostFrame, UnderwaterPostHandle, UnderwaterPostPass, WaterlineMode,
+    near_plane_height_above_water, probe_near_plane,
+};
+
+// Screen-space mesh blend (ADR-16524).
+mod mesh_blend;
+
+// Zero-readback instanced draw from GPU rigid-body pose buffers (spec 146 § 7, ADR-15690, ADR-15780).
+pub mod pose_instanced;
+pub use pose_instanced::{
+    POSE_INSTANCED_PASS_NAME, POSE_INSTANCED_WGSL, PoseDrawConfig, PoseDrawRenderer, PoseDrawTarget,
+    PoseInstancedHandle, PoseInstancedPass, PoseInstancedSource, PoseInstancedStats, PoseMeshVertex,
+};
+
+// High-speed camera orientation, motion blur clamp settings and veiling glare (ADR-15937).
+pub use camera::{CameraFullOrientation, CameraRollDriven, camera_draws_roll};
+pub use lens_effects::{DEFAULT_GLARE_FALLOFF, GLARE_FALLOFF_RANGE, GLARE_INTENSITY_RANGE, LensGlare};
+pub use motion_blur::MotionBlurSettings;
+
+// Per-tier off-screen water reflection policy and runtime (ADR-15932).
+pub use planar_reflection::{
+    PlanarReflectionDetail, WaterReflectionMode, WaterReflectionPolicy, plan_water_reflections,
+};
+pub use planar_reflection_runtime::{
+    WATER_PLANAR_REFLECTION_SLOT_BASE, WaterReflectionOverrides, WaterReflectionQueue,
+    WaterReflectionRequest, WaterReflectionRow, WaterReflectionStats, render_water_reflections,
+    water_reflection_stats,
+};
+
+// Material-capture (matcap) viewport shading (specs/13 § 11, ADR-15975).
+pub mod matcap;
+pub use matcap::{
+    DEFAULT_MATCAP_SIZE, MATCAP_CLEAR_LINEAR, MATCAP_CLEAR_SRGB, MAX_MATCAP_SIZE, MatcapError, MatcapImage,
+    MatcapPreset, MatcapSettings, MatcapSource,
+};
+
+/// Gaussian splat assets, projection and HDR compositing.
+pub mod gaussian_splats;
+// Asynchronous GPU readback ring and GPU BT.709 I420 packer for live capture (ADR-15934).
+pub mod live_capture;
+pub use live_capture::{
+    AsyncReadbackRing, CapturePixelFormat, CapturedFrame, DEFAULT_RING_DEPTH, EnqueueOutcome,
+    FrameBufferPool, LiveCaptureBridge, LiveCaptureTargetConfig, LiveFrameSink, MAX_RING_DEPTH,
+    MIN_RING_DEPTH, ReadbackDropKind, ReadbackFrameMeta, RingStats,
+};
+
+// Auroral emission layer between two altitude shells (ADR-16556).
+mod aurora;
+pub use aurora::AuroraSettings;

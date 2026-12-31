@@ -267,10 +267,11 @@ fn retarget_goal_set(world: &mut World, params: &Value) -> Result<Value, RpcErro
         panel.goal_preview = preview;
         changed.push("preview");
     }
-    // The checks need a preview clip; a rig without clips reports none.
+    // The checks need a preview clip and a map that builds. Without them there is nothing to
+    // measure: the goals above are set all the same, and the panel state names the map's problem.
     let checks = match panel.goal_checks() {
         Ok(checks) => checks,
-        Err(e) if e.code == "retarget_unknown_clip" => Vec::new(),
+        Err(e) if matches!(e.code, "retarget_unknown_clip" | "retarget_build_failed") => Vec::new(),
         Err(e) => return Err(rpc(e)),
     };
     let mut out = state_json(&panel);
@@ -441,7 +442,10 @@ pub(super) fn goal_list(
                     &tr!("ed-anim-ik-goal-weight", "IK goal { $n } weight", n = i + 1),
                     f64::from(next.weight),
                 );
-                if ui.small_button(tr!("ed-anim-remove", "Remove")).clicked() {
+                if ui
+                    .add(crate::controls::floor_button(ui, tr!("ed-anim-remove", "Remove")))
+                    .clicked()
+                {
                     *edit = Some(GoalEdit::Remove(i));
                 }
                 ui.end_row();

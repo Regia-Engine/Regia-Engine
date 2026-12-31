@@ -64,6 +64,6 @@ fn serial_warm_can_wait_for_a_real_graph_and_report_its_compile_memory() {
         ),
         (0, 1, 0)
     );
-    #[cfg(any(target_os = "linux", windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", windows))]
     assert!(stats.peak_compile_rss_growth_bytes.is_some());
 }

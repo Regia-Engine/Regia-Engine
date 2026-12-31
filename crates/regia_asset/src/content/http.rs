@@ -462,6 +462,9 @@ impl Job {
             // A 206 for other bytes would write them at the wrong offset and fail the final hash on
             // every retry, reported as corruption instead of a host that ignores ranges.
             from = 0;
+            // Close the refused answer first: a host that serves one connection at a time is still
+            // writing its body, and would only take the second request after that write times out.
+            drop(reply);
             reply = self.client.get(&self.url, &self.path, 0)?;
         }
         let Reply {

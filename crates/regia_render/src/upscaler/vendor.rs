@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The vendor upscaler integration seam (ADR-1150): everything a DLSS or XeSS binding needs
+//! The vendor upscaler integration seam (ADR-1150): everything a DLSS, XeSS or MetalFX binding needs
 //! from Regia Engine except the vendor's own calls.
 //!
 //! - [`JitterSequence`]: the Halton(2, 3) jitter with a phase count tied to the upscale ratio
@@ -25,6 +25,9 @@
 //! - [`dlss`]: the DLSS binding through NGX (ADR-2002), [`dlss::DlssNgx`], built with the
 //!   `dlss` cargo feature and `DLSS_SDK` at build time; the device-creation hook; the frame's
 //!   vendor slot with its fallback to the built-in upscalers.
+//!
+//! - [`metalfx`]: Apple's MetalFX scalers (ADR-16909), built with the `metalfx` cargo feature on macOS;
+//!   the framework is part of the system, so nothing is searched for or shipped.
 //!
 //! - [`PreferredRange`]: the render sizes a runtime asks for, which the frame's size selection
 //!   and [`crate::DynResConfig::within_preferred`] stay inside (ADR-2679).
@@ -859,7 +862,7 @@ pub enum LibraryOs {
 
 impl LibraryOs {
     /// The OS this build runs on.
-    pub const CURRENT: Self = if cfg!(target_os = "windows") {
+    pub const CURRENT: Self = if cfg!(windows) {
         Self::Windows
     } else if cfg!(target_os = "linux") {
         Self::Linux
@@ -965,6 +968,9 @@ impl RuntimeLibrary {
             (VendorUpscaler::Xess, LibraryOs::Windows) => ("REGIA_XESS_PATH", XESS_WINDOWS),
             // No Linux XeSS runtime is known (ADR-325 (8)); a vendor work item adds it if one exists.
             (VendorUpscaler::Xess, LibraryOs::Linux | LibraryOs::Other) => ("REGIA_XESS_PATH", NONE),
+            // MetalFX is a macOS framework: no file is looked for, and the variable switches the
+            // binding off instead of naming a directory.
+            (VendorUpscaler::MetalFx, _) => (metalfx::ENV_VAR, NONE),
         };
         Self {
             vendor,
@@ -1122,6 +1128,7 @@ pub fn features_from_extensions(
 }
 
 pub mod dlss;
+pub mod metalfx;
 #[doc(hidden)]
 pub mod scripted;
 

@@ -30,6 +30,7 @@ pub(super) struct ViewBindFields<'a> {
     pub(super) probe_atlas: &'a Option<(wgpu::Texture, wgpu::TextureView)>,
     pub(super) studio: &'a super::studio_state::StudioState,
     pub(super) outdoor: &'a crate::outdoor::OutdoorState,
+    pub(super) canopy_medium: &'a crate::canopy_medium::gpu::CanopyMediumGpu,
 }
 
 /// What the view bind group binds from the frame.
@@ -63,9 +64,13 @@ pub(super) struct ViewBindInputs<'a> {
     /// The blue-noise table when the frame uses it (binding 38, ADR-2652; only on a layout that
     /// has it); the white array stand-in otherwise.
     pub(super) blue_noise: Option<&'a wgpu::TextureView>,
+    /// Active matcap `(texture_view, linear_clamp_sampler)` overriding bindings 11 and 14 on
+    /// matcap frames (ADR-15975).
+    pub(super) matcap: Option<(&'a wgpu::TextureView, &'a wgpu::Sampler)>,
 }
 
 /// The view bind group for `inputs.key`: the cached one, or a new one (cached).
+#[tracing::instrument(skip_all)]
 pub(super) fn frame_view_bind_group(
     fields: ViewBindFields<'_>,
     d: &TrackedDevice,
@@ -91,6 +96,7 @@ pub(super) fn frame_view_bind_group(
         probe_atlas,
         studio,
         outdoor,
+        canopy_medium,
     } = fields;
     let ViewBindInputs {
         pipes,
@@ -106,6 +112,7 @@ pub(super) fn frame_view_bind_group(
         tviews,
         reservoirs,
         blue_noise,
+        matcap,
     } = *inputs;
     view_bgs.get(&key).unwrap_or_else(|| {
         let (irr, pref, brdf) = if ibl_on {
@@ -132,6 +139,10 @@ pub(super) fn frame_view_bind_group(
                 ..Default::default()
             })
         };
+        let (binding11_view, binding14_samp) = match matcap {
+            Some((matcap_view, matcap_samp)) => (matcap_view, matcap_samp),
+            None => (&irr, &sampler),
+        };
         let shadow_samp = d.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow compare"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -156,12 +167,12 @@ pub(super) fn frame_view_bind_group(
             binding(8, csm_buf.as_ref().expect("csm buffer").as_entire_binding()),
             texture_binding(9, atlas_view),
             binding(10, tiles_buf.as_ref().expect("tiles buffer").as_entire_binding()),
-            texture_binding(11, &irr),
+            texture_binding(11, binding11_view),
             texture_binding(12, &pref),
             texture_binding(13, &brdf),
             wgpu::BindGroupEntry {
                 binding: 14,
-                resource: wgpu::BindingResource::Sampler(&sampler),
+                resource: wgpu::BindingResource::Sampler(binding14_samp),
             },
             texture_binding(15, &csm_views[2.min(csm_views.len() - 1)]),
             texture_binding(16, &csm_views[3.min(csm_views.len() - 1)]),
@@ -221,6 +232,22 @@ pub(super) fn frame_view_bind_group(
                     .expect("mesh occluders far")
                     .as_entire_binding(),
             ));
+        }
+        if pipes.canopy_medium_binding {
+            let (u_buf, tv_view, col_view, samp) = canopy_medium.bindings().expect("canopy medium stand-in");
+            entries.push(binding(
+                crate::canopy_medium::CANOPY_UNIFORM_BINDING,
+                u_buf.as_entire_binding(),
+            ));
+            entries.push(texture_binding(crate::canopy_medium::CANOPY_TV_BINDING, tv_view));
+            entries.push(texture_binding(
+                crate::canopy_medium::CANOPY_COL_BINDING,
+                col_view,
+            ));
+            entries.push(wgpu::BindGroupEntry {
+                binding: crate::canopy_medium::CANOPY_SAMP_BINDING,
+                resource: wgpu::BindingResource::Sampler(samp),
+            });
         }
         let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame view"),

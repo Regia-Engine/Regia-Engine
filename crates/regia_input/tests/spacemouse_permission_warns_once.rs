@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `docs/specs/29-spacemouse.md` § 2.6: a SpaceMouse the user may not read (Linux hidraw without the
-//! udev rule) is a single `warn` that carries the rule, then silence, and a device that later opens
-//! is no longer listed as unavailable. This binary installs a process-wide subscriber that counts
-//! the warning, so it holds this one test only.
+//! udev rule, macOS without Input Monitoring) is a single `warn` that carries the fix, then silence,
+//! and a device that later opens is no longer listed as unavailable. This binary installs a
+//! process-wide subscriber that counts the warning, so it holds this one test only.
 #![cfg(all(feature = "devices", not(target_os = "android")))]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,7 +15,7 @@ use regia_input::spacemouse::{
 };
 
 static PERMISSION_WARNINGS: AtomicUsize = AtomicUsize::new(0);
-static WARNINGS_WITH_THE_RULE: AtomicUsize = AtomicUsize::new(0);
+static WARNINGS_WITH_THE_FIX: AtomicUsize = AtomicUsize::new(0);
 
 /// Counts `regia_input` warnings about unreadable SpaceMice; ignores everything else.
 struct Counter;
@@ -53,8 +53,15 @@ impl tracing::Subscriber for Counter {
             let first_rule = LINUX_UDEV_RULE.lines().nth(1).unwrap_or_default();
             let has_rule =
                 message.0.contains(first_rule) || message.0.contains(&first_rule.replace('"', "\\\""));
-            if message.0.contains("udevadm") && has_rule {
-                WARNINGS_WITH_THE_RULE.fetch_add(1, Ordering::Relaxed);
+            let has_fix = if cfg!(target_os = "macos") {
+                message
+                    .0
+                    .contains("System Settings > Privacy & Security > Input Monitoring")
+            } else {
+                message.0.contains("udevadm") && has_rule
+            };
+            if has_fix {
+                WARNINGS_WITH_THE_FIX.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -72,7 +79,7 @@ fn unavailable(devices: &SpaceMouseDevices) -> Vec<String> {
 }
 
 #[test]
-fn an_unreadable_device_warns_once_with_the_udev_rule_and_opening_it_clears_the_entry() {
+fn an_unreadable_device_warns_once_with_the_fix_and_opening_it_clears_the_entry() {
     tracing::subscriber::set_global_default(Counter).expect("the only subscriber of this binary");
     let fake = FakeSpaceMouse::default();
     let mut app = App::new();
@@ -100,9 +107,9 @@ fn an_unreadable_device_warns_once_with_the_udev_rule_and_opening_it_clears_the_
         "one warning, then silence"
     );
     assert_eq!(
-        WARNINGS_WITH_THE_RULE.load(Ordering::Relaxed),
+        WARNINGS_WITH_THE_FIX.load(Ordering::Relaxed),
         1,
-        "the warning carries the rule to install"
+        "the warning carries the rule to install or the setting to change"
     );
     let devices = app.world().resource::<SpaceMouseDevices>();
     assert_eq!(

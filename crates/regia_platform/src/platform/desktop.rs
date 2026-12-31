@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux, Windows and macOS, and for now browsers (`wasm32`). OS-specific services live in `linux.rs`,
-//! `windows.rs`, `macos.rs` and `web.rs`; this module holds what they share.
+//! Linux, FreeBSD, Windows and macOS, and for now browsers (`wasm32`). OS-specific services live in
+//! `linux.rs` (shared with FreeBSD), `freebsd.rs`, `windows.rs`, `macos.rs` and `web.rs`; this module
+//! holds what they share.
 
 use std::time::Duration;
 
@@ -13,12 +14,16 @@ use super::EventLoopSetupError;
 use crate::services::{DisplayLuminance, SafeArea, ServiceError};
 use crate::vfs::{DirMount, MountPoint, Vfs, resolve_assets_root};
 
+#[cfg(target_os = "freebsd")]
+pub(crate) use super::freebsd::os_info;
 #[cfg(all(has_window, target_os = "ios"))]
 pub(crate) use super::ios::set_frame_rate_hint;
 #[cfg(target_os = "ios")]
 pub(crate) use super::ios::{open_url, os_info, set_keep_screen_on, system_locale};
-#[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
-pub(crate) use super::linux::{open_url, os_info, system_locale};
+#[cfg(target_os = "linux")]
+pub(crate) use super::linux::os_info;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) use super::linux::{open_url, system_locale};
 #[cfg(target_os = "macos")]
 pub(crate) use super::macos::{open_url, os_info, system_locale};
 #[cfg(windows)]
@@ -27,7 +32,7 @@ pub(crate) use super::windows::{open_url, os_info, system_captions, system_local
 #[cfg(target_arch = "wasm32")]
 pub(crate) use super::web::{open_url, os_info, system_locale};
 
-/// Desktop Linux and macOS have no setting for it.
+/// Desktop Linux, FreeBSD and macOS have no setting for it.
 #[cfg(not(windows))]
 pub(crate) fn system_captions() -> Option<bool> {
     None
@@ -51,7 +56,7 @@ pub(crate) fn build_event_loop(_world: &mut World) -> Result<EventLoop<()>, Even
     Ok(builder.build()?)
 }
 
-#[cfg(all(has_window, target_os = "linux"))]
+#[cfg(all(has_window, any(target_os = "linux", target_os = "freebsd")))]
 fn apply_winit_any_thread<T>(builder: &mut winit::event_loop::EventLoopBuilder<T>) {
     use winit::platform::wayland::EventLoopBuilderExtWayland;
     EventLoopBuilderExtWayland::with_any_thread(builder, true);
@@ -63,7 +68,7 @@ fn apply_winit_any_thread<T>(builder: &mut winit::event_loop::EventLoopBuilder<T
     builder.with_any_thread(true);
 }
 
-#[cfg(all(has_window, not(any(target_os = "linux", windows))))]
+#[cfg(all(has_window, not(any(target_os = "linux", target_os = "freebsd", windows))))]
 fn apply_winit_any_thread<T>(_builder: &mut winit::event_loop::EventLoopBuilder<T>) {}
 
 /// Nothing to set up on desktop.
@@ -199,6 +204,18 @@ pub(crate) fn microphone_permission() -> crate::services::MicrophonePermission {
 
 pub(crate) fn request_microphone_permission() {}
 
+/// The system document picker is Android only.
+pub(crate) fn start_document_pick(_mimes: &str) -> Result<(), crate::services::ServiceError> {
+    Err(crate::services::ServiceError::Unsupported(
+        "pick_document: the system document picker is Android only",
+    ))
+}
+
+/// Never reached: [`start_document_pick`] always fails here.
+pub(crate) fn poll_document_pick() -> Option<crate::services::PickResult> {
+    None
+}
+
 /// Desktop IME is handled by winit's `set_ime_allowed`; there is no soft keyboard.
 #[cfg(has_window)]
 pub(crate) fn set_soft_input_visible(_visible: bool) {}
@@ -213,7 +230,7 @@ pub(crate) fn set_ime_cursor_area(window: &winit::window::Window, rect: [f32; 4]
     );
 }
 
-/// No input-device query on desktop: gamepad discovery is gilrs' job (`regia_input`, M7).
+/// No input-device query on desktop: gamepad discovery is `regia_input`'s job.
 #[allow(dead_code)] // part of the platform seam `docs/04-conventions.md` § 8
 pub struct GamepadDeviceInfo {
     /// Backend device id.
@@ -222,23 +239,36 @@ pub struct GamepadDeviceInfo {
     pub name: String,
 }
 
-/// Always empty on desktop (gamepads come from gilrs in `regia_input`).
+/// Always empty on desktop (gamepads come from the backend in `regia_input`).
 pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo> {
     Vec::new()
 }
 
-/// Desktop gamepad rumble goes through gilrs in `regia_input`; nothing to do here.
+/// `None` on desktop: `regia_input`'s backend reads controller axes.
+pub fn native_pad_axes() -> Option<Vec<crate::NativePadAxes>> {
+    None
+}
+
+/// Desktop gamepad rumble goes through `regia_input`'s backend; nothing to do here.
 pub fn gamepad_rumble(_device_id: i32, _strength: f32, _duration: Duration) -> Result<(), ServiceError> {
     Err(ServiceError::Unsupported(
         "desktop rumble is handled by regia_input (gilrs)",
     ))
 }
 
-/// Desktop appearance comes from winit (`Window::theme`, `WindowEvent::ThemeChanged`, Windows and
-/// macOS); there is no second source here.
+/// Desktop appearance: Windows and macOS report it through winit (`Window::theme`,
+/// `WindowEvent::ThemeChanged`); Linux queries the XDG Desktop Portal Settings interface
+/// (`org.freedesktop.appearance` / `color-scheme`) when no live portal watcher is active.
 #[cfg(has_window)]
 pub(crate) fn system_dark_appearance() -> Option<bool> {
-    None
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::system_dark_appearance()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Desktop winit exposes no display luminance; the renderer uses its defaults.

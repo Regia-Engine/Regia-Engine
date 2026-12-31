@@ -540,6 +540,11 @@ impl PrimitiveShape {
     }
 }
 
+/// Roughness of a new [`Primitive`].
+const DEFAULT_ROUGHNESS: f32 = 0.65;
+/// Metalness of a new [`Primitive`].
+const DEFAULT_METALLIC: f32 = 0.0;
+
 /// A parametric greybox shape on an entity. [`sync_primitive_meshes`] meshes it into a
 /// [`MeshRenderer`] whenever it changes.
 ///
@@ -590,8 +595,8 @@ impl Primitive {
             format_version: PRIMITIVE_FORMAT_VERSION,
             shape,
             color: [0.72, 0.72, 0.72, 1.0],
-            roughness: 0.65,
-            metallic: 0.0,
+            roughness: DEFAULT_ROUGHNESS,
+            metallic: DEFAULT_METALLIC,
         }
     }
 
@@ -614,14 +619,16 @@ impl Primitive {
     }
 
     /// The render material: [`Self::color`], [`Self::roughness`] and [`Self::metallic`], clamped.
+    /// A roughness or metalness that is not a number takes its [`Self::new`] value.
     #[must_use]
     pub fn material(&self) -> CpuMaterial {
+        let number = |value: f32, default: f32| if value.is_nan() { default } else { value };
         CpuMaterial {
             base_color: self
                 .color
                 .map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 1.0 }),
-            roughness: self.roughness.clamp(0.02, 1.0),
-            metallic: self.metallic.clamp(0.0, 1.0),
+            roughness: number(self.roughness, DEFAULT_ROUGHNESS).clamp(0.02, 1.0),
+            metallic: number(self.metallic, DEFAULT_METALLIC).clamp(0.0, 1.0),
             ..CpuMaterial::default()
         }
     }
@@ -800,6 +807,24 @@ mod tests {
             PrimitiveShape::default_of("blob"),
             Err(PrimitiveError::UnknownKind(_))
         ));
+    }
+
+    #[test]
+    fn the_material_replaces_values_that_are_not_numbers() {
+        let look = Primitive::default();
+        let broken = Primitive {
+            roughness: f32::NAN,
+            metallic: f32::NAN,
+            ..look.clone()
+        };
+        assert_eq!(broken.material().roughness, look.roughness);
+        assert_eq!(broken.material().metallic, look.metallic);
+        let far = Primitive {
+            roughness: f32::INFINITY,
+            metallic: f32::NEG_INFINITY,
+            ..look
+        };
+        assert_eq!((far.material().roughness, far.material().metallic), (1.0, 0.0));
     }
 
     #[test]

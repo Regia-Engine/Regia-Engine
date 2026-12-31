@@ -725,7 +725,10 @@ pub fn find_bar(ui: &mut egui::Ui, world: &mut World, graph: GraphKind) {
             .response
             .labelled_by(label.id);
         let field = ui
-            .add(egui::TextEdit::singleline(&mut bar.name).hint_text(tr!("ed-graph-usages-name", "name")))
+            .add(
+                crate::controls::floor_singleline(ui, &mut bar.name)
+                    .hint_text(tr!("ed-graph-usages-name", "name")),
+            )
             .labelled_by(label.id);
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let name = bar.name.trim();

@@ -23,6 +23,7 @@ AudioLocaleChanged impl Debug	derive(Debug)
 AudioLocaleChanged impl Eq	derive(Eq)
 AudioLocaleChanged impl Message	derive(Message)
 AudioLocaleChanged impl PartialEq	derive(PartialEq)
+BUILTIN_TABS	pub const BUILTIN_TABS: &[(&str, &str)]
 BackdropBlur	pub struct BackdropBlur { pub radius: f32 }
 BackdropBlur impl Clone	derive(Clone)
 BackdropBlur impl Component	derive(Component)
@@ -243,6 +244,13 @@ ConflictKind impl Debug	derive(Debug)
 ConflictKind impl Eq	derive(Eq)
 ConflictKind impl PartialEq	derive(PartialEq)
 ConflictKind::name	pub fn name(self) -> &'static str
+ControlFields	pub struct ControlFields { pub sensitivity: Option<f32>, pub invert_y: Option<bool> }
+ControlFields impl Clone	derive(Clone)
+ControlFields impl Debug	derive(Debug)
+ControlFields impl Default	derive(Default)
+ControlFields impl Deserialize	derive(Deserialize)
+ControlFields impl PartialEq	derive(PartialEq)
+ControlFields impl Serialize	derive(Serialize)
 CrumbIndex	pub struct CrumbIndex(pub usize);
 CrumbIndex impl Clone	derive(Clone)
 CrumbIndex impl Component	derive(Component)
@@ -259,6 +267,7 @@ CustomEntries impl Debug	derive(Debug)
 CustomEntries impl Default	derive(Default)
 CustomEntries impl Eq	derive(Eq)
 CustomEntries impl PartialEq	derive(PartialEq)
+DEFAULT_TAB_ORDER	pub const DEFAULT_TAB_ORDER: [&str; 7]
 DISABLED_OPACITY	pub const DISABLED_OPACITY: f32
 DefaultFocus	pub struct DefaultFocus;
 DefaultFocus impl Clone	derive(Clone)
@@ -408,6 +417,13 @@ Edges::all	pub const fn all(_: Dimension) -> Self
 Edges::mirrored	pub const fn mirrored(self) -> Self
 Edges::px	pub const fn px(_: f32) -> Self
 Edges::scaled	pub fn scaled(self, _: f32) -> Self
+EffectiveAccessibility	pub struct EffectiveAccessibility { pub text_scale: f32, pub reduced_motion: bool, pub high_contrast: bool }
+EffectiveAccessibility impl Clone	derive(Clone)
+EffectiveAccessibility impl Copy	derive(Copy)
+EffectiveAccessibility impl Debug	derive(Debug)
+EffectiveAccessibility impl PartialEq	derive(PartialEq)
+EffectiveAccessibility::new	pub fn new(_: &UiAccessibility, _: Option<&regia_platform::OsAccessibilitySettings>) -> Self
+EffectiveAccessibility::of	pub fn of(_: &World) -> Self
 ExitAction	pub enum ExitAction { Hide, Despawn }
 ExitAction impl Clone	derive(Clone)
 ExitAction impl Copy	derive(Copy)
@@ -418,6 +434,24 @@ ExitAction impl Hash	derive(Hash)
 ExitAction impl PartialEq	derive(PartialEq)
 ExitAction::name	pub fn name(self) -> &'static str
 ExitAction::parse	pub fn parse(_: &str) -> Option<Self>
+ExtraControl	pub struct ExtraControl { pub id: String, pub label: String, pub kind: ExtraControlKind }
+ExtraControl impl Clone	derive(Clone)
+ExtraControl impl Debug	derive(Debug)
+ExtraControl impl PartialEq	derive(PartialEq)
+ExtraControlKind	pub enum ExtraControlKind { Toggle, Slider { min: f32, max: f32, step: f32 }, Choice { options: Vec<String> } }
+ExtraControlKind impl Clone	derive(Clone)
+ExtraControlKind impl Debug	derive(Debug)
+ExtraControlKind impl PartialEq	derive(PartialEq)
+ExtraTab	pub struct ExtraTab { pub id: String, pub title: String, pub controls: Vec<ExtraControl> }
+ExtraTab impl Clone	derive(Clone)
+ExtraTab impl Debug	derive(Debug)
+ExtraTab impl PartialEq	derive(PartialEq)
+ExtraValue	pub enum ExtraValue { Bool(bool), Number(f32), Choice(String) }
+ExtraValue impl Clone	derive(Clone)
+ExtraValue impl Debug	derive(Debug)
+ExtraValue impl Deserialize	derive(Deserialize)
+ExtraValue impl PartialEq	derive(PartialEq)
+ExtraValue impl Serialize	derive(Serialize)
 FocusGroup	pub struct FocusGroup { pub up: EdgeRule, pub down: EdgeRule, pub left: EdgeRule, pub right: EdgeRule, pub tab: TabRule, pub remember: bool }
 FocusGroup impl Clone	derive(Clone)
 FocusGroup impl Component	derive(Component)
@@ -520,8 +554,25 @@ Foldable impl Debug	derive(Debug)
 Foldable impl Default	derive(Default)
 Foldable impl Eq	derive(Eq)
 Foldable impl PartialEq	derive(PartialEq)
+FollowOsAccessibility	pub struct FollowOsAccessibility(pub bool);
+FollowOsAccessibility impl Clone	derive(Clone)
+FollowOsAccessibility impl Copy	derive(Copy)
+FollowOsAccessibility impl Debug	derive(Debug)
+FollowOsAccessibility impl Default	impl Default for FollowOsAccessibility
+FollowOsAccessibility impl Eq	derive(Eq)
+FollowOsAccessibility impl PartialEq	derive(PartialEq)
+FollowOsAccessibility impl Resource	derive(Resource)
 FontSource	pub struct FontSource { pub family: String, pub data: Arc<[u8]> }
 FontSource impl Clone	derive(Clone)
+FrameCap	pub enum FrameCap { Leave, Uncapped, Capped(u32) }
+FrameCap impl Clone	derive(Clone)
+FrameCap impl Copy	derive(Copy)
+FrameCap impl Debug	derive(Debug)
+FrameCap impl Default	derive(Default)
+FrameCap impl Deserialize	derive(Deserialize)
+FrameCap impl Eq	derive(Eq)
+FrameCap impl PartialEq	derive(PartialEq)
+FrameCap impl Serialize	derive(Serialize)
 GatherSource	pub struct GatherSource { pub path: String, pub kind: SourceKind, pub text: String }
 GatherSource impl Clone	derive(Clone)
 GatherSource impl Debug	derive(Debug)
@@ -548,12 +599,29 @@ GlyphAtlases::thrash	pub fn thrash(&self) -> u64
 GlyphAtlases::thrash_frames	pub fn thrash_frames(&self) -> u64
 GlyphAtlases::use_page	pub fn use_page(&mut self, _: u8, _: u32)
 GlyphAtlases::wipes	pub fn wipes(&self) -> u64
+GraphicsFields	pub struct GraphicsFields { pub render_scale: Option<f32>, pub bloom: Option<bool>, pub anti_aliasing: Option<String>, pub ssao: Option<String>, pub auto_exposure: Option<bool>, pub volumetric_fog: Option<bool>, pub gi_look: Option<String>, pub exposure_ev: Option<f32>, pub vsync: Option<bool>, pub frame_cap: FrameCap }
+GraphicsFields impl Clone	derive(Clone)
+GraphicsFields impl Debug	derive(Debug)
+GraphicsFields impl Default	derive(Default)
+GraphicsFields impl Deserialize	derive(Deserialize)
+GraphicsFields impl PartialEq	derive(PartialEq)
+GraphicsFields impl Serialize	derive(Serialize)
+GraphicsFields::clear_preset_columns	pub fn clear_preset_columns(&mut self)
 GroupOpacity	pub struct GroupOpacity(pub f32);
 GroupOpacity impl Clone	derive(Clone)
 GroupOpacity impl Component	derive(Component)
 GroupOpacity impl Copy	derive(Copy)
 GroupOpacity impl Debug	derive(Debug)
 GroupOpacity impl PartialEq	derive(PartialEq)
+GroupSource	pub enum GroupSource { Explicit, List, Menu, MenuBar, TabStrip }
+GroupSource impl Clone	derive(Clone)
+GroupSource impl Copy	derive(Copy)
+GroupSource impl Debug	derive(Debug)
+GroupSource impl Eq	derive(Eq)
+GroupSource impl Hash	derive(Hash)
+GroupSource impl PartialEq	derive(PartialEq)
+GroupSource::default_rules	pub const fn default_rules(self) -> FocusGroup
+GroupSource::name	pub fn name(self) -> &'static str
 HANDHELD_MIN_TEXT_PX	pub const HANDHELD_MIN_TEXT_PX: f32
 HintAction	pub enum HintAction { Activate, Back, Secondary, Menu, PrevTab, NextTab, PageUp, PageDown }
 HintAction impl Clone	derive(Clone)
@@ -620,6 +688,13 @@ ImageFit impl Serialize	derive(Serialize)
 ImageFit::ALL	pub const ALL: [ImageFit; 4]
 ImageFit::name	pub fn name(self) -> &'static str
 ImageFit::parse	pub fn parse(_: &str) -> Option<Self>
+InputDevice	pub enum InputDevice { Keyboard, Mouse, Gamepad, Touch }
+InputDevice impl Clone	derive(Clone)
+InputDevice impl Copy	derive(Copy)
+InputDevice impl Debug	derive(Debug)
+InputDevice impl Default	derive(Default)
+InputDevice impl Eq	derive(Eq)
+InputDevice impl PartialEq	derive(PartialEq)
 InputFilter	pub enum InputFilter { Any, Integer, Numeric, Custom(fn(&str) -> bool) }
 InputFilter impl Clone	derive(Clone)
 InputFilter impl Copy	derive(Copy)
@@ -709,6 +784,7 @@ KeyManifest::to_json	pub fn to_json(&self) -> Result<String, UiError>
 KeyManifest::to_text	pub fn to_text(&self) -> String
 KeyManifest::undefined_keys	pub fn undefined_keys(&self) -> Vec<(&str, &[KeyReference])>
 KeyManifest::unused_keys	pub fn unused_keys(&self) -> Vec<&str>
+LABEL_FAMILY	pub const LABEL_FAMILY: &str
 LayerInputMode	pub enum LayerInputMode { UiOnly, UiAndGame, GameOnly }
 LayerInputMode impl Clone	derive(Clone)
 LayerInputMode impl Copy	derive(Copy)
@@ -727,7 +803,7 @@ LayerPlan impl Eq	derive(Eq)
 LayerPlan impl PartialEq	derive(PartialEq)
 LayerPlan impl Serialize	derive(Serialize)
 LayerPlan::add	pub fn add(&mut self, _: &LayerPlan)
-LayerStats	pub struct LayerStats { pub drawn: u32, pub max_depth: u32, pub mask_passes: u32, pub pool_slots: u32, pub pool_bytes: u64, pub created_total: u64, pub freed_total: u64, pub backdrops_in_layers: u32 }
+LayerStats	pub struct LayerStats { pub drawn: u32, pub max_depth: u32, pub mask_passes: u32, pub pool_slots: u32, pub pool_bytes: u64, pub created_total: u64, pub freed_total: u64, pub backdrops_in_layers: u32, pub reduced: u32 }
 LayerStats impl Clone	derive(Clone)
 LayerStats impl Copy	derive(Copy)
 LayerStats impl Debug	derive(Debug)
@@ -744,6 +820,13 @@ LayoutDirty impl Debug	derive(Debug)
 LayoutDirty impl Default	impl Default for LayoutDirty
 LayoutDirty impl Resource	derive(Resource)
 LayoutDirty::mark	pub fn mark(&mut self)
+LightFields	pub struct LightFields { pub hour: Option<f32>, pub day_of_year: Option<u16>, pub latitude_deg: Option<f32>, pub fog_enabled: Option<bool>, pub fog_density: Option<f32>, pub fog_color: Option<[f32; 3]>, pub white_balance_kelvin: Option<f32>, pub tint: Option<f32> }
+LightFields impl Clone	derive(Clone)
+LightFields impl Debug	derive(Debug)
+LightFields impl Default	derive(Default)
+LightFields impl Deserialize	derive(Deserialize)
+LightFields impl PartialEq	derive(PartialEq)
+LightFields impl Serialize	derive(Serialize)
 ListActivated	pub struct ListActivated { pub list: Entity, pub index: usize }
 ListActivated impl Clone	derive(Clone)
 ListActivated impl Copy	derive(Copy)
@@ -859,6 +942,14 @@ ListView.item_height	pub item_height: f32
 ListView.overscan	pub overscan: u32
 ListView::count	pub fn count(&self, _: Option<&ListItems>, _: Option<&ItemCount>) -> usize
 ListView::new	pub fn new(_: f32, _: u32) -> Self
+LiveDials	pub struct LiveDials { .. }
+LiveDials impl Clone	derive(Clone)
+LiveDials impl Debug	impl Debug for LiveDials
+LiveDials impl Default	impl Default for LiveDials
+LiveDials impl Resource	derive(Resource)
+LiveDials::handle	pub fn handle(&self) -> Arc<Mutex<TuneSet>>
+LiveDials::lock	pub fn lock(&self) -> MutexGuard<'_, TuneSet>
+LiveDials::new	pub fn new(_: TuneSet) -> Self
 LocText	pub struct LocText { pub key: &'static str, pub args: Vec<(String, String)> }
 LocText impl Clone	derive(Clone)
 LocText impl Debug	derive(Debug)
@@ -1010,6 +1101,11 @@ Modal impl Debug	derive(Debug)
 Modal impl Default	impl Default for Modal
 Modal impl Eq	derive(Eq)
 Modal impl PartialEq	derive(PartialEq)
+MoodPreset	pub struct MoodPreset { pub id: String, pub name: String, pub hour: f32, pub fog_enabled: bool, pub fog_density: f32, pub fog_color: [f32; 3], pub kelvin: f32, pub tint: f32 }
+MoodPreset impl Clone	derive(Clone)
+MoodPreset impl Debug	derive(Debug)
+MoodPreset impl PartialEq	derive(PartialEq)
+MoodPreset::write_into	pub fn write_into(&self, _: &mut LightFields)
 MotionPhase	pub enum MotionPhase { Shown, Entering, Exiting, Hidden }
 MotionPhase impl Clone	derive(Clone)
 MotionPhase impl Copy	derive(Copy)
@@ -1066,6 +1162,7 @@ MotionTrigger impl PartialEq	derive(PartialEq)
 MotionTrigger::ALL	pub const ALL: [MotionTrigger; 4]
 MotionTrigger::name	pub fn name(self) -> &'static str
 MotionTrigger::parse	pub fn parse(_: &str) -> Option<Self>
+NUMBER_FAMILY	pub const NUMBER_FAMILY: &str
 NamedInputFilter	pub struct NamedInputFilter { .. }
 NamedInputFilter impl Clone	derive(Clone)
 NamedInputFilter impl Component	derive(Component)
@@ -1081,12 +1178,17 @@ NavDirection impl Debug	derive(Debug)
 NavDirection impl Eq	derive(Eq)
 NavDirection impl PartialEq	derive(PartialEq)
 NavDirection::vec	pub fn vec(self) -> [f32; 2]
+NavEffect	pub enum NavEffect { Focus, Edited, Rebind }
+NavEffect impl Clone	derive(Clone)
+NavEffect impl Debug	derive(Debug)
+NavEffect impl PartialEq	derive(PartialEq)
 NavGraph	pub struct NavGraph { .. }
 NavGraph impl Clone	derive(Clone)
 NavGraph impl Debug	derive(Debug)
 NavGraph impl Default	derive(Default)
 NavGraph impl PartialEq	derive(PartialEq)
 NavGraph::contains	pub fn contains(&self, _: Entity) -> bool
+NavGraph::edge_rule	pub fn edge_rule(&self, _: Entity, _: NavDirection) -> (EdgeRule, Option<usize>)
 NavGraph::groups	pub fn groups(&self) -> &[NavGroup]
 NavGraph::initial	pub fn initial(&self, _: &[Entity]) -> Option<Entity>
 NavGraph::is_empty	pub fn is_empty(&self) -> bool
@@ -1162,6 +1264,11 @@ Overscroll impl Eq	derive(Eq)
 Overscroll impl PartialEq	derive(PartialEq)
 Overscroll::name	pub fn name(self) -> &'static str
 Overscroll::parse	pub fn parse(_: &str) -> Option<Self>
+PanelFrame	pub struct PanelFrame { pub card_x: f32, pub card_y: f32, pub card_w: f32, pub card_h: f32, pub tab_h: f32, pub mood_w: f32, pub body_w: f32, pub body_h: f32, pub row_h: f32, pub rows_fit: u32 }
+PanelFrame impl Clone	derive(Clone)
+PanelFrame impl Copy	derive(Copy)
+PanelFrame impl Debug	derive(Debug)
+PanelFrame impl PartialEq	derive(PartialEq)
 PickThrough	pub struct PickThrough;
 PickThrough impl Clone	derive(Clone)
 PickThrough impl Component	derive(Component)
@@ -1471,6 +1578,7 @@ RowMetrics::top	pub fn top(&self, _: usize) -> f32
 RowMetrics::total_height	pub fn total_height(&self) -> f32
 RowMetrics::uniform	pub fn uniform(_: usize, _: f32) -> Self
 RowMetrics::variable	pub fn variable(_: usize, _: f32, _: &[f32]) -> Self
+SPLIT_KEY_STEP	pub const SPLIT_KEY_STEP: f32
 SafeAreaPadding	pub struct SafeAreaPadding;
 SafeAreaPadding impl Clone	derive(Clone)
 SafeAreaPadding impl Component	derive(Component)
@@ -1688,6 +1796,81 @@ SelectionMode impl Eq	derive(Eq)
 SelectionMode impl PartialEq	derive(PartialEq)
 SelectionMode::name	pub fn name(self) -> &'static str
 SelectionMode::parse	pub fn parse(_: &str) -> Option<Self>
+SettingsDocument	pub struct SettingsDocument { pub version: u32, pub game_id: String, pub active_tab: String, pub active_mood: Option<String>, pub sandbox: bool, pub quality_tier: Option<String>, pub graphics: GraphicsFields, pub light: LightFields, pub water: WaterFields, pub sound: SoundFields, pub controls: ControlFields, pub extra: BTreeMap<String, BTreeMap<String, ExtraValue>> }
+SettingsDocument impl Clone	derive(Clone)
+SettingsDocument impl Debug	derive(Debug)
+SettingsDocument impl Default	impl Default for SettingsDocument
+SettingsDocument impl Deserialize	derive(Deserialize)
+SettingsDocument impl PartialEq	derive(PartialEq)
+SettingsDocument impl Serialize	derive(Serialize)
+SettingsDocument::for_game	pub fn for_game(_: &str) -> Result<Self, SettingsPanelError>
+SettingsDocument::get_path	pub fn get_path(&self, _: &str) -> Result<Value, SettingsPanelError>
+SettingsDocument::to_json	pub fn to_json(&self) -> Value
+SettingsHostBridge	pub struct SettingsHostBridge { pub apply: fn(&mut World, &SettingsDocument), pub pull: fn(&mut World) }
+SettingsHostBridge impl Resource	derive(Resource)
+SettingsNavEvent	pub struct SettingsNavEvent { pub device: InputDevice, pub input: SettingsNavInput }
+SettingsNavEvent impl Clone	derive(Clone)
+SettingsNavEvent impl Debug	derive(Debug)
+SettingsNavEvent impl Message	derive(Message)
+SettingsNavEvent impl PartialEq	derive(PartialEq)
+SettingsNavInput	pub enum SettingsNavInput { Up, Down, Left, Right, Activate, Point { target: String } }
+SettingsNavInput impl Clone	derive(Clone)
+SettingsNavInput impl Debug	derive(Debug)
+SettingsNavInput impl PartialEq	derive(PartialEq)
+SettingsNavInput::parse	pub fn parse(_: InputDevice, _: &str) -> Option<Self>
+SettingsPanel	pub struct SettingsPanel { .. }
+SettingsPanel impl Clone	derive(Clone)
+SettingsPanel impl Debug	derive(Debug)
+SettingsPanel impl Default	impl Default for SettingsPanel
+SettingsPanel impl Resource	derive(Resource)
+SettingsPanel::apply_preset	pub fn apply_preset(&mut self, _: &str, _: &str) -> Result<Value, SettingsPanelError>
+SettingsPanel::close	pub fn close(&mut self)
+SettingsPanel::document	pub fn document(&self) -> &SettingsDocument
+SettingsPanel::export_ron	pub fn export_ron(&self) -> Result<String, SettingsPanelError>
+SettingsPanel::focus_id	pub fn focus_id(&self) -> Option<String>
+SettingsPanel::game_id	pub fn game_id(&self) -> &str
+SettingsPanel::get_path	pub fn get_path(&self, _: &str) -> Result<Value, SettingsPanelError>
+SettingsPanel::import_ron	pub fn import_ron(&mut self, _: &str) -> Result<(), SettingsPanelError>
+SettingsPanel::is_open	pub fn is_open(&self) -> bool
+SettingsPanel::last_device	pub fn last_device(&self) -> InputDevice
+SettingsPanel::list_json	pub fn list_json(&self) -> Value
+SettingsPanel::navigate	pub fn navigate(&mut self, _: InputDevice, _: SettingsNavInput) -> Result<NavEffect, SettingsPanelError>
+SettingsPanel::offer_sandbox	pub fn offer_sandbox(&mut self, _: bool)
+SettingsPanel::open	pub fn open(&mut self)
+SettingsPanel::pull_host_unset	pub fn pull_host_unset(&mut self, _: &SoundFields, _: &ControlFields, _: Option<bool>, _: FrameCap, _: &WaterFields)
+SettingsPanel::register_mood	pub fn register_mood(&mut self, _: MoodPreset) -> Result<(), SettingsPanelError>
+SettingsPanel::register_tab	pub fn register_tab(&mut self, _: ExtraTab) -> Result<(), SettingsPanelError>
+SettingsPanel::sandbox_offered	pub fn sandbox_offered(&self) -> bool
+SettingsPanel::set_path	pub fn set_path(&mut self, _: &str, _: &Value) -> Result<Value, SettingsPanelError>
+SettingsPanel::switch_game	pub fn switch_game(&mut self, _: &str, _: Option<&Path>) -> Result<(), SettingsPanelError>
+SettingsPanel::targets	pub fn targets(&self) -> Vec<String>
+SettingsPanelDir	pub struct SettingsPanelDir { pub dir: Option<std::path::PathBuf> }
+SettingsPanelDir impl Clone	derive(Clone)
+SettingsPanelDir impl Debug	derive(Debug)
+SettingsPanelDir impl Default	derive(Default)
+SettingsPanelDir impl Resource	derive(Resource)
+SettingsPanelError	pub struct SettingsPanelError { pub code: &'static str, pub message: String }
+SettingsPanelError impl Clone	derive(Clone)
+SettingsPanelError impl Debug	derive(Debug)
+SettingsPanelError impl Display	impl Display for SettingsPanelError
+SettingsPanelError impl Eq	derive(Eq)
+SettingsPanelError impl Error	impl Error for SettingsPanelError
+SettingsPanelError impl PartialEq	derive(PartialEq)
+SettingsPanelError::new	pub fn new(_: &'static str, _: impl Into<String>) -> Self
+SettingsPanelPlugin	pub struct SettingsPanelPlugin;
+SettingsPanelPlugin impl Plugin	impl Plugin for SettingsPanelPlugin
+SettingsPanelRequest	pub enum SettingsPanelRequest { OpenRebind, Closed }
+SettingsPanelRequest impl Clone	derive(Clone)
+SettingsPanelRequest impl Debug	derive(Debug)
+SettingsPanelRequest impl Eq	derive(Eq)
+SettingsPanelRequest impl Message	derive(Message)
+SettingsPanelRequest impl PartialEq	derive(PartialEq)
+SettingsViewport	pub struct SettingsViewport { pub width: f32, pub height: f32 }
+SettingsViewport impl Clone	derive(Clone)
+SettingsViewport impl Copy	derive(Copy)
+SettingsViewport impl Debug	derive(Debug)
+SettingsViewport impl Default	impl Default for SettingsViewport
+SettingsViewport impl Resource	derive(Resource)
 Shadow	pub struct Shadow { pub color: UiColor, pub blur: f32, pub offset: [f32; 2] }
 Shadow impl Clone	derive(Clone)
 Shadow impl Component	derive(Component)
@@ -1746,6 +1929,13 @@ Slider impl Default	impl Default for Slider
 Slider impl PartialEq	derive(PartialEq)
 Slider::fraction	pub fn fraction(&self) -> f32
 Slider::value_at_fraction	pub fn value_at_fraction(&self, _: f32) -> f32
+SoundFields	pub struct SoundFields { pub master: Option<f32>, pub music: Option<f32>, pub sfx: Option<f32>, pub voice: Option<f32>, pub ambience: Option<f32>, pub mute_master: Option<bool>, pub mute_music: Option<bool>, pub mute_sfx: Option<bool>, pub mute_voice: Option<bool>, pub mute_ambience: Option<bool> }
+SoundFields impl Clone	derive(Clone)
+SoundFields impl Debug	derive(Debug)
+SoundFields impl Default	derive(Default)
+SoundFields impl Deserialize	derive(Deserialize)
+SoundFields impl PartialEq	derive(PartialEq)
+SoundFields impl Serialize	derive(Serialize)
 SpinBox	pub struct SpinBox { .. }
 SpinBox impl Clone	derive(Clone)
 SpinBox impl Component	derive(Component)
@@ -1787,6 +1977,38 @@ SplitDivider impl Debug	derive(Debug)
 SplitDivider impl Default	derive(Default)
 SplitDivider impl Eq	derive(Eq)
 SplitDivider impl PartialEq	derive(PartialEq)
+Spring	pub struct Spring { pub stiffness: f32, pub damping: f32, pub mass: f32, pub rest_velocity: f32, pub rest_displacement: f32 }
+Spring impl Clone	derive(Clone)
+Spring impl Copy	derive(Copy)
+Spring impl Debug	derive(Debug)
+Spring impl Default	impl Default for Spring
+Spring impl PartialEq	derive(PartialEq)
+Spring::DEFAULT	pub const DEFAULT: Self
+Spring::critically_damped	pub fn critically_damped(_: f32) -> Self
+Spring::damping_ratio	pub fn damping_ratio(&self) -> f32
+Spring::mass	pub fn mass(mut self, _: f32) -> Self
+Spring::new	pub fn new(_: f32, _: f32) -> Self
+Spring::rest	pub fn rest(mut self, _: f32, _: f32) -> Self
+Spring::sample	pub fn sample(&self, _: f32, _: f32, _: f32, _: f32) -> SpringSample
+Spring::settle_time	pub fn settle_time(&self, _: f32, _: f32, _: f32) -> f32
+SpringSample	pub struct SpringSample { pub value: f32, pub velocity: f32 }
+SpringSample impl Clone	derive(Clone)
+SpringSample impl Copy	derive(Copy)
+SpringSample impl Debug	derive(Debug)
+SpringSample impl PartialEq	derive(PartialEq)
+SpringTween	pub struct SpringTween { .. }
+SpringTween impl Clone	derive(Clone)
+SpringTween impl Debug	derive(Debug)
+SpringTween impl PartialEq	derive(PartialEq)
+SpringTween::at_rest	pub fn at_rest(&self) -> bool
+SpringTween::constants	pub fn constants(&self) -> Spring
+SpringTween::from	pub fn from(mut self, _: TweenValue) -> Self
+SpringTween::property	pub fn property(&self) -> TweenProperty
+SpringTween::target	pub fn target(&self) -> TweenValue
+SpringTween::to	pub fn to(_: TweenProperty, _: TweenValue, _: Spring) -> Self
+SpringTween::value	pub fn value(&self) -> Option<TweenValue>
+SpringTween::velocity	pub fn velocity(&self) -> TweenValue
+SpringTween::with_velocity	pub fn with_velocity(mut self, _: f32) -> Self
 Style	pub struct Style { pub display: Display, pub position: PositionType, pub direction: FlexDirection, pub justify_content: JustifyContent, pub align_items: Align, pub align_self: Align, pub margin: Edges, pub padding: Edges, pub border: Edges, pub inset: Edges, pub size: [Dimension; 2], pub min_size: [Dimension; 2], pub max_size: [Dimension; 2], pub aspect_ratio: Option<f32>, pub overflow: [Overflow; 2], pub flex_wrap: bool, pub flex_grow: f32, pub flex_shrink: f32, pub flex_basis: Dimension, pub grid_rows: SmallTracks, pub grid_columns: SmallTracks, pub gap: [Dimension; 2], pub text_dir: TextDir }
 Style impl Clone	derive(Clone)
 Style impl Debug	derive(Debug)
@@ -1797,6 +2019,13 @@ Style impl Serialize	derive(Serialize)
 Style::mirrored	pub fn mirrored(&self) -> Style
 Style::to_taffy	pub fn to_taffy(&self, _: f32) -> taffy::style::Style
 Style::to_taffy_dir	pub fn to_taffy_dir(&self, _: f32, _: bool) -> taffy::style::Style
+StylePart	pub struct StylePart { pub owner: Entity }
+StylePart impl Clone	derive(Clone)
+StylePart impl Component	derive(Component)
+StylePart impl Copy	derive(Copy)
+StylePart impl Debug	derive(Debug)
+StylePart impl Eq	derive(Eq)
+StylePart impl PartialEq	derive(PartialEq)
 StyleState	pub struct StyleState { pub hovered: bool, pub pressed: bool, pub focused: bool, pub disabled: bool, pub selected: bool, pub error: bool, pub size: WidgetSize, pub touch: bool, pub focus_visible: bool }
 StyleState impl Clone	derive(Clone)
 StyleState impl Copy	derive(Copy)
@@ -1968,8 +2197,13 @@ TextSystem.text_scale	pub text_scale: f32
 TextSystem::caret_map	pub fn caret_map(&mut self, _: &Text, _: f32, _: Option<f32>, _: &Localization) -> CaretMap
 TextSystem::default_family	pub fn default_family(&self) -> &str
 TextSystem::embedded_only	pub fn embedded_only() -> Self
+TextSystem::fallback_families_for_locale	pub fn fallback_families_for_locale(&self, _: &str) -> Vec<&'static str>
 TextSystem::glyph_image	pub fn glyph_image(&mut self, _: ct::CacheKey) -> Option<ct::SwashImage>
+TextSystem::has_script_pack	pub fn has_script_pack(&self) -> bool
 TextSystem::load_font	pub fn load_font(&mut self, _: Arc<[u8]>)
+TextSystem::load_script_pack_dir	pub fn load_script_pack_dir(&mut self, _: &std::path::Path) -> Result<Vec<String>, crate::script_pack::ScriptPackError>
+TextSystem::load_script_pack_font	pub fn load_script_pack_font(&mut self, _: &str, _: Arc<[u8]>)
+TextSystem::loaded_script_pack_families	pub fn loaded_script_pack_families(&self) -> &[String]
 TextSystem::locale	pub fn locale(&self) -> &str
 TextSystem::set_default_family	pub fn set_default_family(&mut self, _: Option<&str>) -> Result<bool, DefaultFontError>
 TextSystem::set_locale	pub fn set_locale(&mut self, _: &str) -> bool
@@ -2112,6 +2346,15 @@ ToastQueue impl Resource	derive(Resource)
 ToastQueue::is_empty	pub fn is_empty(&self) -> bool
 ToastQueue::len	pub fn len(&self) -> usize
 ToastQueue::push	pub fn push(&mut self, _: impl Into<String>, _: f32)
+ToastQueue::push_role	pub fn push_role(&mut self, _: impl Into<String>, _: f32, _: ToastRole)
+ToastRole	pub enum ToastRole { Info, Success, Warning, Danger }
+ToastRole impl Clone	derive(Clone)
+ToastRole impl Component	derive(Component)
+ToastRole impl Copy	derive(Copy)
+ToastRole impl Debug	derive(Debug)
+ToastRole impl Default	derive(Default)
+ToastRole impl Eq	derive(Eq)
+ToastRole impl PartialEq	derive(PartialEq)
 Toggle	pub struct Toggle { pub checked: bool }
 Toggle impl Clone	derive(Clone)
 Toggle impl Component	derive(Component)
@@ -2182,6 +2425,45 @@ TrackSizing impl Debug	derive(Debug)
 TrackSizing impl Deserialize	derive(Deserialize)
 TrackSizing impl PartialEq	derive(PartialEq)
 TrackSizing impl Serialize	derive(Serialize)
+TuneAction	pub struct TuneAction { pub id: String, pub label: String }
+TuneAction impl Clone	derive(Clone)
+TuneAction impl Debug	derive(Debug)
+TuneAction impl Eq	derive(Eq)
+TuneAction impl PartialEq	derive(PartialEq)
+TuneActionFired	pub struct TuneActionFired { pub id: String }
+TuneActionFired impl Clone	derive(Clone)
+TuneActionFired impl Debug	derive(Debug)
+TuneActionFired impl Eq	derive(Eq)
+TuneActionFired impl Message	derive(Message)
+TuneActionFired impl PartialEq	derive(PartialEq)
+TunePanel	pub struct TunePanel { .. }
+TunePanel impl Clone	derive(Clone)
+TunePanel impl Debug	derive(Debug)
+TunePanel impl Default	impl Default for TunePanel
+TunePanel impl Resource	derive(Resource)
+TunePanel.compare_held	pub compare_held: bool
+TunePanel.hint_device	pub hint_device: HintDevice
+TunePanel.open	pub open: bool
+TunePanel.pass_through	pub pass_through: bool
+TunePanel.scroll	pub scroll: f32
+TunePanel.selected	pub selected: String
+TunePanel.tab	pub tab: String
+TunePanel::close	pub fn close(&mut self, _: &mut TuneSet)
+TunePanel::is_open	pub fn is_open(&self) -> bool
+TunePanel::open	pub fn open(&mut self, _: &TuneSet, _: &TunePanelConfig)
+TunePanel::toggle	pub fn toggle(&mut self, _: &mut TuneSet, _: &TunePanelConfig)
+TunePanelConfig	pub struct TunePanelConfig { pub open_key: Option<KeyCode>, pub open_gamepad_hold: Option<TunePanelGamepadHold>, pub compare_a: GamepadButton, pub compare_b: GamepadButton, pub pass_through: bool, pub tab_order: Vec<String>, pub patch_path: String, pub shipped_path: String, pub actions: Vec<TuneAction> }
+TunePanelConfig impl Clone	derive(Clone)
+TunePanelConfig impl Debug	derive(Debug)
+TunePanelConfig impl Default	impl Default for TunePanelConfig
+TunePanelConfig impl Resource	derive(Resource)
+TunePanelGamepadHold	pub struct TunePanelGamepadHold { pub button: GamepadButton, pub frames: u16 }
+TunePanelGamepadHold impl Clone	derive(Clone)
+TunePanelGamepadHold impl Copy	derive(Copy)
+TunePanelGamepadHold impl Debug	derive(Debug)
+TunePanelGamepadHold impl Eq	derive(Eq)
+TunePanelGamepadHold impl PartialEq	derive(PartialEq)
+TunePanelGamepadHold::DPAD_DOWN	pub const DPAD_DOWN: Self
 Tween	pub struct Tween { pub property: TweenProperty, pub from: Option<TweenValue>, pub to: TweenValue, pub duration: f32, pub delay: f32, pub ease: Ease }
 Tween impl Clone	derive(Clone)
 Tween impl Debug	derive(Debug)
@@ -2283,23 +2565,7 @@ UiClipboard impl Resource	derive(Resource)
 UiClipboard::get_text	pub fn get_text(&mut self) -> Option<String>
 UiClipboard::new	pub fn new(_: impl ClipboardProvider) -> Self
 UiClipboard::set_text	pub fn set_text(&mut self, _: &str)
-UiColor	pub struct UiColor(pub[f32; 4]);
-UiColor impl Clone	derive(Clone)
-UiColor impl Copy	derive(Copy)
-UiColor impl Debug	derive(Debug)
-UiColor impl Default	impl Default for UiColor
-UiColor impl Deserialize	impl<'de> Deserialize<'de> for UiColor
-UiColor impl PartialEq	derive(PartialEq)
-UiColor impl Serialize	impl Serialize for UiColor
-UiColor::BLACK	pub const BLACK: Self
-UiColor::TRANSPARENT	pub const TRANSPARENT: Self
-UiColor::WHITE	pub const WHITE: Self
-UiColor::from_hex	pub fn from_hex(_: &str) -> Option<Self>
-UiColor::from_srgb8	pub fn from_srgb8(_: u8, _: u8, _: u8, _: u8) -> Self
-UiColor::lerp	pub fn lerp(self, _: Self, _: f32) -> Self
-UiColor::linear	pub const fn linear(_: f32, _: f32, _: f32, _: f32) -> Self
-UiColor::multiply	pub const fn multiply(self, _: Self) -> Self
-UiColor::with_alpha	pub const fn with_alpha(self, _: f32) -> Self
+UiColor	pub use regia_style::color::UiColor
 UiCommand	pub struct UiCommand { pub name: String, pub node: Entity, pub value: UiValue, pub item: Option<String> }
 UiCommand impl Clone	derive(Clone)
 UiCommand impl Debug	derive(Debug)
@@ -2619,7 +2885,7 @@ UiPlugin	pub struct UiPlugin { pub load_project_assets: bool }
 UiPlugin impl Default	derive(Default)
 UiPlugin impl Plugin	impl Plugin for UiPlugin
 UiPlugin::code_only	pub fn code_only() -> Self
-UiPointer	pub struct UiPointer { pub cursor: Option<[f32; 2]>, pub primary_down: bool, pub hovered: Option<Entity>, pub pressed: Option<Entity>, pub dragging: Option<Entity>, pub last_pos: Option<[f32; 2]>, pub touches: std::collections::HashMap<u64, [f32; 2]>, pub active_touch: Option<u64>, pub consumed_pointer: bool, pub wheel: [f32; 2], pub secondary_down: bool, pub middle_down: bool, pub secondary_pressed: Option<Entity>, pub middle_pressed: Option<Entity>, pub modifiers: UiModifiers }
+UiPointer	pub struct UiPointer { pub cursor: Option<[f32; 2]>, pub cursor_from_touch: bool, pub primary_down: bool, pub hovered: Option<Entity>, pub pressed: Option<Entity>, pub dragging: Option<Entity>, pub last_pos: Option<[f32; 2]>, pub touches: std::collections::HashMap<u64, [f32; 2]>, pub active_touch: Option<u64>, pub consumed_pointer: bool, pub wheel: [f32; 2], pub secondary_down: bool, pub middle_down: bool, pub secondary_pressed: Option<Entity>, pub middle_pressed: Option<Entity>, pub modifiers: UiModifiers }
 UiPointer impl Clone	derive(Clone)
 UiPointer impl Debug	derive(Debug)
 UiPointer impl Default	derive(Default)
@@ -2672,6 +2938,7 @@ UiRenderer::queue_dynamic_image	pub fn queue_dynamic_image(&mut self, _: u64, _:
 UiRenderer::queue_image_rgba	pub fn queue_image_rgba(&mut self, _: u64, _: u32, _: u32, _: Vec<u8>)
 UiRenderer::reset_gpu_for_device_recovery	pub fn reset_gpu_for_device_recovery(&mut self) -> UiGpuReset
 UiRenderer::set_keep_images_for_recovery	pub fn set_keep_images_for_recovery(&mut self, _: bool)
+UiRenderer::set_max_effect_side	pub fn set_max_effect_side(&mut self, _: Option<u32>)
 UiRenderer::set_quads	pub fn set_quads(&mut self, _: Vec<UiQuad>)
 UiRenderer::subtree_walks	pub fn subtree_walks(&self) -> u64
 UiRenderer::take_quads	pub fn take_quads(&mut self) -> Vec<UiQuad>
@@ -2824,9 +3091,14 @@ UiTween::events_fired	pub fn events_fired(&self) -> usize
 UiTween::hide	pub fn hide(_: Reveal, _: f32, _: Ease) -> Self
 UiTween::new	pub fn new(_: impl Into<TweenPlan>) -> Self
 UiTween::progress	pub fn progress(&self) -> f32
+UiTween::properties	pub fn properties(&self) -> Vec<TweenProperty>
+UiTween::retarget	pub fn retarget(&mut self, _: TweenProperty, _: TweenValue, _: Spring)
 UiTween::show	pub fn show(_: Reveal, _: f32, _: Ease) -> Self
+UiTween::spring	pub fn spring(_: SpringTween) -> Self
+UiTween::springs	pub fn springs(&self) -> &[SpringTween]
 UiTween::take_crossed_events	pub fn take_crossed_events(&mut self, _: f32, _: bool) -> std::ops::Range<usize>
 UiTween::with_events	pub fn with_events(mut self, _: Vec<TweenEvent>) -> Self
+UiTween::with_spring	pub fn with_spring(mut self, _: SpringTween) -> Self
 UiTweenFinished	pub struct UiTweenFinished { pub entity: Entity }
 UiTweenFinished impl Clone	derive(Clone)
 UiTweenFinished impl Copy	derive(Copy)
@@ -2898,6 +3170,13 @@ VirtualStick impl PartialEq	derive(PartialEq)
 VirtualStick.action	pub action: String
 VirtualStick.radius	pub radius: f32
 VirtualStick.value	pub value: [f32; 2]
+WaterFields	pub struct WaterFields { pub enabled: Option<bool>, pub tier: Option<String>, pub ocean_draw: Option<bool>, pub underwater: Option<bool>, pub shore: Option<bool>, pub wake: Option<bool>, pub dry_half_life_s: Option<f32> }
+WaterFields impl Clone	derive(Clone)
+WaterFields impl Debug	derive(Debug)
+WaterFields impl Default	derive(Default)
+WaterFields impl Deserialize	derive(Deserialize)
+WaterFields impl PartialEq	derive(PartialEq)
+WaterFields impl Serialize	derive(Serialize)
 WidgetSize	pub enum WidgetSize { Sm, Md, Lg }
 WidgetSize impl Clone	derive(Clone)
 WidgetSize impl Component	derive(Component)
@@ -3374,6 +3653,7 @@ anim_timeline::UiAnimLibrary::from_ron	pub fn from_ron(_: &str) -> Result<Self, 
 anim_timeline::UiAnimLibrary::to_ron_string	pub fn to_ron_string(&self) -> Result<String, ron::Error>
 anim_timeline::uianim_migration_sources	pub fn uianim_migration_sources() -> Vec<u32>
 anim_timeline::uianim_schema_fingerprint	pub fn uianim_schema_fingerprint() -> String
+apply_document	pub fn apply_document(_: &SettingsDocument, _: &mut RenderSettings, _: &mut TimeOfDay)
 apply_named_input_filters	pub fn apply_named_input_filters(_: &mut World)
 atlas	pub mod atlas
 atlas::GlyphAtlases	pub use GlyphAtlases
@@ -3797,6 +4077,7 @@ bubble_path	pub fn bubble_path(_: &Query<&ChildOf>, _: &Query<(), With<UiStopBub
 bubble_ui_event	pub fn bubble_ui_event(_: &mut MessageWriter<UiEvent>, _: Entity, _: impl IntoIterator<Item = Entity>, _: UiEventKind)
 bubble_ui_events	pub fn bubble_ui_events(_: MessageReader<UiEvent>, _: MessageWriter<UiBubbledEvent>, _: Query<&ChildOf>, _: Query<(), With<UiStopBubble>>, _: Local<Vec<Entity>>)
 bubbles	pub fn bubbles(_: &UiEventKind) -> bool
+builtin_moods	pub fn builtin_moods() -> Vec<MoodPreset>
 cancel_drag	pub fn cancel_drag(_: &mut DragDrop) -> bool
 captions	pub mod captions
 captions::ANCHOR_GAP	pub const ANCHOR_GAP: f32
@@ -4353,7 +4634,7 @@ clipboard::MemoryClipboard	pub use MemoryClipboard
 clipboard::SystemClipboard	pub use SystemClipboard
 clipboard::UiClipboard	pub use UiClipboard
 color	pub mod color
-color::UiColor	pub use UiColor
+color::UiColor	pub use regia_style::color::UiColor
 color_picker	pub mod color_picker
 color_picker::ColorPicker	pub struct ColorPicker { pub hue: f32, pub sat: f32, pub val: f32, pub alpha: f32 }
 color_picker::ColorPicker impl Clone	derive(Clone)
@@ -4372,6 +4653,7 @@ color_picker::ColorPicker::set_hex	pub fn set_hex(&mut self, _: &str) -> bool
 color_picker::ColorPicker::square_pos	pub fn square_pos(&self) -> (f32, f32)
 color_picker::ColorPicker::to_hex	pub fn to_hex(&self) -> String
 color_picker::ColorPicker::to_srgb8	pub fn to_srgb8(&self) -> [u8; 4]
+container_rules	pub fn container_rules(_: &World, _: Entity) -> Option<(FocusGroup, GroupSource)>
 converter	pub mod converter
 converter::BindConverter	pub use BindConverter
 converter::MAX_NUMBER_PRECISION	pub const MAX_NUMBER_PRECISION: u8
@@ -4444,6 +4726,7 @@ default_widgets::FoldBody	pub use FoldBody
 default_widgets::FoldHeader	pub use FoldHeader
 default_widgets::Foldable	pub use Foldable
 default_widgets::RadioButton	pub use RadioButton
+default_widgets::SPLIT_KEY_STEP	pub use SPLIT_KEY_STEP
 default_widgets::SpinBox	pub use SpinBox
 default_widgets::Split	pub use Split
 default_widgets::SplitAxis	pub use SplitAxis
@@ -4453,10 +4736,16 @@ default_widgets::TabPages	pub use TabPages
 default_widgets::Toast	pub use Toast
 default_widgets::ToastHost	pub use ToastHost
 default_widgets::ToastQueue	pub use ToastQueue
+default_widgets::ToastRole	pub use ToastRole
 default_widgets::spawn_breadcrumbs	pub use spawn_breadcrumbs
 default_widgets::spawn_foldable	pub use spawn_foldable
 default_widgets::spawn_radio_button	pub use spawn_radio_button
 default_widgets::spawn_split	pub use spawn_split
+design_tokens	pub mod design_tokens
+design_tokens::*	pub use regia_style::design_tokens::*
+design_tokens::BUILTIN_UI_TOKENS_RON	pub const BUILTIN_UI_TOKENS_RON: &str
+design_tokens::UiThemeTokens	pub trait UiThemeTokens: Sized { fn builtin_ui() -> &'static Self; fn from_ui_theme_set(_: impl Into<String>, _: &ThemeSet) -> Result<Self, DesignTokenError>; fn to_ui_theme_file(&self, _: Option<&str>, _: impl Into<String>, _: Option<String>) -> Result<ThemeFile, DesignTokenError>; .. }
+design_tokens::UiThemeTokens impl UiThemeTokens	impl UiThemeTokens for DesignTokenFile
 dragdrop	pub mod dragdrop
 dragdrop::DragActive	pub use DragActive
 dragdrop::DragCancelReason	pub use DragCancelReason
@@ -4568,7 +4857,7 @@ focus::nav_score	pub fn nav_score(_: [f32; 4], _: [f32; 4], _: NavDirection) -> 
 focus::navigate	pub fn navigate(_: NavDirection, _: &Query<(Entity, &ComputedNode, &Focusable), Without<Disabled>>, _: &Query<Entity, With<DefaultFocus>>, _: &Query<&ChildOf>, _: &mut FocusState, _: &mut Commands, _: &mut MessageWriter<UiEvent>)
 focus::set_focus	pub fn set_focus(_: Option<Entity>, _: &mut FocusState, _: &mut Commands, _: &mut MessageWriter<UiEvent>)
 focus::stick_direction	pub fn stick_direction(_: f32, _: f32, _: f32) -> Option<NavDirection>
-focus::ui_focus_navigation	pub fn ui_focus_navigation(_: ResMut<UiNavActions>, _: (MessageReader<regia_platform::KeyboardInput>, Local<crate::interaction::UiModifiers>, Option<Res<regia_input::InputRebinder>>, Option<Res<MenuNavState>>), _: crate::focus_graph::FocusableQuery, _: Query<(Entity, Option<&crate::widgets::Modal>), With<FocusScope>>, _: Query<Entity, With<DefaultFocus>>, _: crate::focus_graph::NavWorld, _: Query<&ChildOf>, _: Query<(&crate::widgets::Slider, &ComputedNode), Without<ManualValueNav>>, _: ResMut<UiInputMode>, _: ResMut<FocusState>, _: Commands, _: MessageWriter<UiEvent>, _: Res<crate::layers::InputLayers>, _: Option<ResMut<crate::hints::TooltipState>>, _: Query<&crate::text_input::TextInput>)
+focus::ui_focus_navigation	pub fn ui_focus_navigation(_: ResMut<UiNavActions>, _: (MessageReader<regia_platform::KeyboardInput>, Local<crate::interaction::UiModifiers>, Option<Res<regia_input::InputRebinder>>, Option<Res<MenuNavState>>), _: crate::focus_graph::FocusableQuery, _: Query<(Entity, Option<&crate::widgets::Modal>), With<FocusScope>>, _: Query<Entity, With<DefaultFocus>>, _: crate::focus_graph::NavWorld, _: Query<&ChildOf>, _: (Query<(&crate::widgets::Slider, &ComputedNode), Without<ManualValueNav>>, Query<&ChildOf, With<crate::default_widgets::SplitDivider>>, Query<&crate::default_widgets::Split>), _: ResMut<UiInputMode>, _: ResMut<FocusState>, _: Commands, _: MessageWriter<UiEvent>, _: Res<crate::layers::InputLayers>, _: Option<ResMut<crate::hints::TooltipState>>, _: Query<&crate::text_input::TextInput>)
 focus::ui_gamepad_navigation	pub fn ui_gamepad_navigation(_: MessageReader<GamepadButtonChanged>, _: MessageReader<GamepadAxisChanged>, _: Res<GamepadNavConfig>, _: Res<regia_app::RealTime>, _: ResMut<GamepadNavState>, _: ResMut<UiNavActions>, _: ResMut<UiInputMode>, _: Res<crate::layers::InputLayers>, _: Option<Res<MenuNavState>>)
 focus::ui_menu_navigation	pub fn ui_menu_navigation(_: (Option<Res<regia_input::InputConfig>>, Option<Res<regia_input::InputContexts>>, Option<Res<regia_input::Actions>>), _: Res<GamepadNavConfig>, _: Res<regia_app::RealTime>, _: ResMut<MenuNavState>, _: ResMut<UiNavActions>, _: Res<FocusState>, _: Res<crate::interaction::UiPointer>, _: Query<&crate::text_input::TextInput>)
 focus_graph	pub mod focus_graph
@@ -4584,6 +4873,7 @@ focus_graph::FocusOrigin impl Copy	derive(Copy)
 focus_graph::FocusOrigin impl Debug	derive(Debug)
 focus_graph::FocusOrigin impl PartialEq	derive(PartialEq)
 focus_graph::FocusableQuery	pub type FocusableQuery<'w, 's> = Query<'w, 's, (Entity, &'static ComputedNode, &'static Focusable), Without<Disabled>>
+focus_graph::GroupSource	pub use GroupSource
 focus_graph::NavError	pub enum NavError { NotInstalled, NoFocusables }
 focus_graph::NavError impl Clone	derive(Clone)
 focus_graph::NavError impl Copy	derive(Copy)
@@ -4640,6 +4930,7 @@ focus_graph::NavWorld::origin	pub fn origin(&self, _: &NavGraph, _: Option<Entit
 focus_graph::TabIndex	pub use TabIndex
 focus_graph::TabRule	pub use TabRule
 focus_graph::collect_inputs	pub fn collect_inputs(_: impl Iterator<Item = (Entity, [f32; 4], NavLinks, Option<i32>)>, _: impl Fn(Entity) -> Option<Entity>, _: impl Fn(Entity) -> Option<(FocusGroup, Option<[f32; 4]>)>, _: Option<Entity>) -> Vec<NavInput>
+focus_graph::container_rules	pub use container_rules
 focus_graph::direction_name	pub fn direction_name(_: NavDirection) -> &'static str
 focus_graph::nav_move	pub fn nav_move(_: &mut World, _: NavDirection) -> Result<NavMove, NavError>
 focus_graph::navigate_graph	pub fn navigate_graph(_: NavDirection, _: &FocusableQuery, _: &Query<Entity, With<DefaultFocus>>, _: &NavWorld, _: &mut FocusState, _: &mut Commands, _: &mut MessageWriter<UiEvent>) -> NavStep
@@ -4653,6 +4944,8 @@ focus_graph::world_origin	pub fn world_origin(_: &World, _: &NavGraph) -> FocusO
 focus_graph::world_scope	pub fn world_scope(_: &World) -> Option<Entity>
 focus_node	pub fn focus_node(_: &mut World, _: Entity)
 focus_ring_geometry	pub fn focus_ring_geometry(_: [f32; 4], _: f32, _: f32, _: f32) -> Option<FocusRingGeometry>
+frame_cap_value	pub fn frame_cap_value(_: FrameCap) -> Option<Option<u32>>
+frame_for	pub fn frame_for(_: f32, _: f32) -> PanelFrame
 fuzzy	pub mod fuzzy
 fuzzy::FuzzyMatch	pub struct FuzzyMatch { pub index: usize, pub score: i32, pub positions: Vec<usize> }
 fuzzy::FuzzyMatch impl Clone	derive(Clone)
@@ -5304,6 +5597,7 @@ group_layer::UiClipMasks	pub use UiClipMasks
 group_layer::UiLayerBudget	pub use UiLayerBudget
 group_layer::UiMask	pub use UiMask
 group_layer::UiMaskAsset	pub use UiMaskAsset
+group_layer::layer_scale	pub fn layer_scale(_: [f32; 2], _: u32) -> f32
 group_layer::mask_placement	pub fn mask_placement(_: MaskFit, _: [f32; 4], _: Option<[u32; 2]>, _: [f32; 4], _: f32) -> [f32; 4]
 group_layer::node_radii	pub fn node_radii(_: &World, _: Entity, _: f32) -> [f32; 4]
 group_layer::pooled_size	pub fn pooled_size(_: [u32; 2], _: u32) -> [u32; 2]
@@ -5356,6 +5650,7 @@ icons::IconAtlas.generation	pub generation: u64
 icons::IconAtlas::add_sheet	pub fn add_sheet(&mut self, _: IconSheet) -> Result<usize, IconError>
 icons::IconAtlas::clear	pub fn clear(&mut self)
 icons::IconAtlas::contains	pub fn contains(&self, _: &str) -> bool
+icons::IconAtlas::downsampled_count	pub fn downsampled_count(&self) -> usize
 icons::IconAtlas::names	pub fn names(&self) -> Vec<&str>
 icons::IconAtlas::pending_pages	pub fn pending_pages(&self) -> Vec<(u64, u32, u32)>
 icons::IconAtlas::sheet_count	pub fn sheet_count(&self) -> u32
@@ -5401,7 +5696,7 @@ icons::IconSprite impl Debug	derive(Debug)
 icons::IconSprite impl Default	derive(Default)
 icons::IconSprite impl Eq	derive(Eq)
 icons::IconSprite impl PartialEq	derive(PartialEq)
-icons::IconState	pub struct IconState { pub missing: bool, pub variant_px: u32, pub draw_px: f32, pub upscaled: bool, pub tint: UiColor, pub ui_px: f32 }
+icons::IconState	pub struct IconState { pub missing: bool, pub variant_px: u32, pub draw_px: f32, pub upscaled: bool, pub downsampled: bool, pub tint: UiColor, pub ui_px: f32 }
 icons::IconState impl Clone	derive(Clone)
 icons::IconState impl Component	derive(Component)
 icons::IconState impl Copy	derive(Copy)
@@ -5419,12 +5714,14 @@ icons::IconVariant impl Clone	derive(Clone)
 icons::IconVariant impl Copy	derive(Copy)
 icons::IconVariant impl Debug	derive(Debug)
 icons::IconVariant impl PartialEq	derive(PartialEq)
+icons::MAX_DOWNSAMPLED_PX	pub const MAX_DOWNSAMPLED_PX: u32
 icons::MAX_PAGE_SIDE	pub const MAX_PAGE_SIDE: u32
 icons::ResolvedMarkupIcon	pub use ResolvedMarkupIcon
+icons::box_average	pub fn box_average(_: &IconPage, _: u32, _: u32) -> IconPage
 icons::flush_icon_pages	pub fn flush_icon_pages(_: Option<ResMut<IconAtlas>>, _: Option<Res<SharedUiRenderer>>)
 icons::parse_icon_name	pub fn parse_icon_name(_: &str) -> Option<(&str, Option<u32>)>
 icons::pick_variant	pub fn pick_variant(_: &[IconVariant], _: f32) -> Option<IconPick>
-icons::resolve_icons	pub fn resolve_icons(_: Option<Res<IconAtlas>>, _: Option<Res<ThemeResolver>>, _: Query<(Entity, &Icon, Option<&ComputedNode>, Option<&mut UiImage>, Option<&mut NodeStyle>, Option<&mut IconState>)>, _: Query<&Themed>, _: Query<&ChildOf>, _: Commands)
+icons::resolve_icons	pub fn resolve_icons(_: Option<ResMut<IconAtlas>>, _: Option<Res<ThemeResolver>>, _: Query<(Entity, &Icon, Option<&ComputedNode>, Option<&mut UiImage>, Option<&mut NodeStyle>, Option<&mut IconState>)>, _: Query<&Themed>, _: Query<&ChildOf>, _: Commands)
 icons::resolve_markup_icons	pub use resolve_markup_icons
 input_glyphs	pub mod input_glyphs
 input_glyphs::ANY_GAMEPAD	pub const ANY_GAMEPAD: &str
@@ -6279,6 +6576,16 @@ loc_manifest::SourceLoc impl Serialize	derive(Serialize)
 loc_manifest::gather	pub fn gather(_: &[GatherSource]) -> Gathered
 loc_manifest::is_valid_key	pub fn is_valid_key(_: &str) -> bool
 loc_po	pub mod loc_po
+loc_po::DRAFT_PREFIX	pub const DRAFT_PREFIX: &str
+loc_po::DraftOrigin	pub enum DraftOrigin { Machine, Human }
+loc_po::DraftOrigin impl Clone	derive(Clone)
+loc_po::DraftOrigin impl Copy	derive(Copy)
+loc_po::DraftOrigin impl Debug	derive(Debug)
+loc_po::DraftOrigin impl Default	derive(Default)
+loc_po::DraftOrigin impl Eq	derive(Eq)
+loc_po::DraftOrigin impl PartialEq	derive(PartialEq)
+loc_po::DraftOrigin::as_str	pub fn as_str(self) -> &'static str
+loc_po::DraftOrigin::parse	pub fn parse(_: &str) -> Option<Self>
 loc_po::EXPORT_VERSION	pub const EXPORT_VERSION: &str
 loc_po::ExportFilter	pub enum ExportFilter { All, Untranslated, Stale }
 loc_po::ExportFilter impl Clone	derive(Clone)
@@ -6297,7 +6604,7 @@ loc_po::ExportOutput impl Debug	derive(Debug)
 loc_po::ExportOutput impl Default	derive(Default)
 loc_po::ExportOutput impl Eq	derive(Eq)
 loc_po::ExportOutput impl PartialEq	derive(PartialEq)
-loc_po::FtlBlock	pub struct FtlBlock { pub key: String, pub pattern: String, pub line: u32, pub has_attributes: bool, pub notes: Vec<String>, pub context: Vec<String>, pub placeholder: bool, pub source_hash: Option<String>, pub span: (usize, usize), pub raw: String }
+loc_po::FtlBlock	pub struct FtlBlock { pub key: String, pub pattern: String, pub line: u32, pub has_attributes: bool, pub notes: Vec<String>, pub context: Vec<String>, pub placeholder: bool, pub source_hash: Option<String>, pub draft: Option<DraftOrigin>, pub span: (usize, usize), pub raw: String }
 loc_po::FtlBlock impl Clone	derive(Clone)
 loc_po::FtlBlock impl Debug	derive(Debug)
 loc_po::FtlBlock impl Eq	derive(Eq)
@@ -6841,12 +7148,13 @@ parity_widgets::TreeView impl Copy	derive(Copy)
 parity_widgets::TreeView impl Debug	derive(Debug)
 parity_widgets::TreeView impl Default	impl Default for TreeView
 parity_widgets::TreeView impl PartialEq	derive(PartialEq)
+parity_widgets::TreeView::THEME_INDENT	pub const THEME_INDENT: f32
 parity_widgets::chevron_for	pub fn chevron_for(_: bool, _: bool) -> &'static str
-parity_widgets::fill_parity_rows	pub fn fill_parity_rows(_: Commands, _: MessageReader<ListEntryBind>, _: Query<(&UiTree, &TreeView)>, _: Query<&DataGrid, With<GridBody>>, _: Query<&TreeRowParts>, _: Query<&GridRowParts>, _: Query<(&mut NodeStyle, &mut Text)>)
+parity_widgets::fill_parity_rows	pub fn fill_parity_rows(_: Commands, _: MessageReader<ListEntryBind>, _: Query<(&UiTree, &TreeView)>, _: Query<&DataGrid, With<GridBody>>, _: Query<&TreeRowParts>, _: Query<&GridRowParts>, _: Query<(&mut NodeStyle, &mut Text)>, _: Option<Res<crate::theme_resolve::ThemeResolver>>)
 parity_widgets::fraction_in	pub fn fraction_in(_: [f32; 4], _: [f32; 2]) -> [f32; 2]
 parity_widgets::header_label	pub fn header_label(_: &DataGrid, _: usize) -> String
 parity_widgets::hits_chevron	pub fn hits_chevron(_: f32, _: usize, _: f32) -> bool
-parity_widgets::parity_widget_input	pub fn parity_widget_input(_: MessageReader<UiEvent>, _: Option<Res<UiPointer>>, _: Query<(&ListRow, &ComputedNode)>, _: Query<&GridHeaderCell>, _: Query<(&PickerPart, &PickerOwner, &ComputedNode)>, _: Query<(&mut UiTree, &TreeView)>, _: Query<&mut DataGrid, With<GridBody>>, _: Query<&mut ColorPicker>)
+parity_widgets::parity_widget_input	pub fn parity_widget_input(_: MessageReader<UiEvent>, _: Option<Res<UiPointer>>, _: Query<(&ListRow, &ComputedNode, Option<&UiTargetNode>)>, _: Query<&GridHeaderCell>, _: Query<(&PickerPart, &PickerOwner, &ComputedNode, Option<&UiTargetNode>)>, _: Query<(&mut UiTree, &TreeView)>, _: Query<&mut DataGrid, With<GridBody>>, _: Query<&mut ColorPicker>, _: Option<Res<crate::theme_resolve::ThemeResolver>>)
 parity_widgets::pick_at	pub fn pick_at(_: &mut ColorPicker, _: PickerPart, _: [f32; 4], _: [f32; 2])
 parity_widgets::row_drop_position	pub fn row_drop_position(_: [f32; 4], _: f32) -> crate::tree::DropPosition
 parity_widgets::search_results	pub fn search_results(_: &[String], _: &str, _: usize) -> Vec<usize>
@@ -6855,11 +7163,11 @@ parity_widgets::spawn_data_grid	pub fn spawn_data_grid(_: &mut Commands, _: Enti
 parity_widgets::spawn_progress_dialog	pub fn spawn_progress_dialog(_: &mut Commands, _: Entity, _: &str, _: bool) -> Entity
 parity_widgets::spawn_separator	pub fn spawn_separator(_: &mut Commands, _: Entity, _: bool) -> Entity
 parity_widgets::spawn_tree_view	pub fn spawn_tree_view(_: &mut Commands, _: Entity, _: &[TreeSpec], _: f32) -> Result<Entity, TreeError>
-parity_widgets::sync_color_pickers	pub fn sync_color_pickers(_: Query<(&ColorPicker, &ColorPickerView), Changed<ColorPicker>>, _: Query<&ComputedNode>, _: Query<&mut Background>, _: Query<&mut NodeStyle>, _: Query<&mut Text>, _: Commands)
-parity_widgets::sync_parity_lists	pub fn sync_parity_lists(_: Query<(&mut UiTree, &mut ListItems, &mut ListView, Option<&mut ListSelection>), With<TreeView>>, _: Query<(Ref<DataGrid>, &GridBody, &mut ListItems, &mut ListView), Without<TreeView>>, _: Query<(&GridHeaderCell, Entity)>, _: Query<&mut Text>)
+parity_widgets::sync_color_pickers	pub fn sync_color_pickers(_: Query<(Ref<ColorPicker>, &ColorPickerView)>, _: Query<Ref<ComputedNode>>, _: Query<&mut Background>, _: Query<&mut NodeStyle>, _: Query<&mut Text>, _: Commands)
+parity_widgets::sync_parity_lists	pub fn sync_parity_lists(_: Query<(&mut UiTree, &mut ListItems, &mut ListView, Option<&mut ListSelection>, &TreeView)>, _: Query<(Ref<DataGrid>, &GridBody, &mut ListItems, &mut ListView), Without<TreeView>>, _: Query<(&GridHeaderCell, Entity)>, _: Query<&mut Text>, _: Option<Res<crate::theme_resolve::ThemeResolver>>, _: Local<Option<f32>>)
 parity_widgets::sync_progress_dialogs	pub fn sync_progress_dialogs(_: MessageReader<UiEvent>, _: Query<&ProgressCancel>, _: Query<(&mut ProgressDialog, Option<&mut crate::widgets::Modal>)>, _: Query<&mut crate::widgets::ProgressBar>, _: Query<&mut Text>)
 parity_widgets::sync_search_boxes	pub fn sync_search_boxes(_: Query<(Ref<crate::text_input::TextInput>, &mut SearchBox)>, _: Query<(&mut ListItems, Option<&mut ListView>)>)
-parity_widgets::tree_view_drops	pub fn tree_view_drops(_: Commands, _: MessageReader<crate::dragdrop::DragDropEvent>, _: Option<Res<UiPointer>>, _: Query<(&ListRow, &ComputedNode, &NodeStyle)>, _: Query<Entity, With<crate::dragdrop::DropHover>>, _: Query<(&mut UiTree, &TreeView, Option<&TreeDropIndicator>)>, _: Query<&mut NodeStyle, Without<ListRow>>, _: MessageWriter<TreeDropped>)
+parity_widgets::tree_view_drops	pub fn tree_view_drops(_: Commands, _: MessageReader<crate::dragdrop::DragDropEvent>, _: Option<Res<UiPointer>>, _: Query<(&ListRow, &ComputedNode, &NodeStyle, Option<&UiTargetNode>)>, _: Query<Entity, With<crate::dragdrop::DropHover>>, _: Query<(&mut UiTree, &TreeView, Option<&TreeDropIndicator>)>, _: Query<&mut NodeStyle, Without<ListRow>>, _: MessageWriter<TreeDropped>)
 parity_widgets::tree_view_items	pub fn tree_view_items(_: &UiTree) -> Vec<ListItem>
 parse_markup	pub fn parse_markup(_: &str, _: TextStyle) -> Vec<TextSpan>
 parse_theme_ron	pub fn parse_theme_ron(_: &str, _: &str) -> Result<ThemeFile, ThemeError>
@@ -6904,6 +7212,7 @@ plural::is_known_ordinal	pub fn is_known_ordinal(_: &str) -> bool
 plural::ordinal_categories	pub fn ordinal_categories(_: &str) -> Option<&'static[PluralCategory]>
 plural::ordinal_category	pub fn ordinal_category(_: &str, _: &PluralOperands) -> PluralCategory
 plural::ordinal_category_of_text	pub fn ordinal_category_of_text(_: &str, _: &str) -> Option<PluralCategory>
+point	pub fn point(_: impl Into<String>) -> SettingsNavInput
 popup	pub mod popup
 popup::POPUP_GAP	pub const POPUP_GAP: f32
 popup::POPUP_SORT_ORDER	pub const POPUP_SORT_ORDER: i32
@@ -7018,7 +7327,7 @@ prelude::TextSystem	pub use TextSystem
 prelude::Themed	pub use Themed
 prelude::Toggle	pub use Toggle
 prelude::Tooltip	pub use Tooltip
-prelude::UiColor	pub use UiColor
+prelude::UiColor	pub use regia_style::color::UiColor
 prelude::UiDensity	pub use UiDensity
 prelude::UiEvent	pub use UiEvent
 prelude::UiEventKind	pub use UiEventKind
@@ -7043,6 +7352,8 @@ pseudo::padding_for	pub fn padding_for(_: usize) -> usize
 pseudo::pseudo_ftl	pub fn pseudo_ftl(_: &str) -> Result<String, String>
 pseudo::pseudo_text	pub fn pseudo_text(_: &str) -> Cow<'_, str>
 pseudo::wrap	pub fn wrap(_: &str) -> String
+publish_settings	pub fn publish_settings(_: &mut World)
+pull_unset	pub fn pull_unset(_: &mut SettingsDocument, _: &RenderSettings, _: &TimeOfDay)
 radial	pub mod radial
 radial::MAX_SECTORS	pub const MAX_SECTORS: usize
 radial::MIN_SECTORS	pub const MIN_SECTORS: usize
@@ -7169,6 +7480,8 @@ ron_merge::merge_ui_ron	pub fn merge_ui_ron(_: &str, _: &UiFile, _: &UiFile) -> 
 run_ui_layout	pub fn run_ui_layout(_: &mut World) -> Result<(), taffy::TaffyError>
 scale	pub mod scale
 scale::DpiCurve	pub use DpiCurve
+scale::EffectiveAccessibility	pub use EffectiveAccessibility
+scale::FollowOsAccessibility	pub use FollowOsAccessibility
 scale::HANDHELD_MIN_TEXT_PX	pub use HANDHELD_MIN_TEXT_PX
 scale::ScaleMode	pub use ScaleMode
 scale::ScaleModeLocked	pub use ScaleModeLocked
@@ -7180,14 +7493,14 @@ scale::UiScaleSettings	pub use UiScaleSettings
 scale::UiScales	pub use UiScales
 scale::UiSettingsFile	pub use UiSettingsFile
 scale::apply_project_scale_mode	pub fn apply_project_scale_mode(_: Option<Res<UiScaleSettings>>, _: Query<&mut crate::UiRoot, Without<ScaleModeLocked>>)
-scale::apply_ui_accessibility	pub fn apply_ui_accessibility(_: Res<UiAccessibility>, _: Option<Res<regia_platform::SystemTextScale>>, _: ResMut<crate::text::TextSystem>, _: ResMut<crate::localization::Localization>)
+scale::apply_ui_accessibility	pub fn apply_ui_accessibility(_: Res<UiAccessibility>, _: Option<Res<regia_platform::SystemTextScale>>, _: Option<Res<FollowOsAccessibility>>, _: ResMut<crate::text::TextSystem>, _: ResMut<crate::localization::Localization>)
 scale::apply_ui_device_policy	pub fn apply_ui_device_policy(_: Res<UiDevicePolicy>, _: ResMut<crate::text::TextSystem>, _: ResMut<crate::localization::Localization>)
 scale::init_window_size	pub fn init_window_size(_: &mut World)
 scale::load_ui_settings	pub fn load_ui_settings(_: &mut World)
 scale::migrate_ui_settings_ron	pub use migrate_ui_settings_ron
 scale::parse_ui_settings_ron	pub use parse_ui_settings_ron
 scale::resolve_window_size	pub use resolve_window_size
-scale::track_window_size	pub fn track_window_size(_: ResMut<UiScales>, _: MessageReader<regia_platform::WindowResized>, _: MessageReader<regia_platform::WindowScaleFactorChanged>, _: Option<Res<regia_render::WindowSurfaces>>)
+scale::track_window_size	pub fn track_window_size(_: ResMut<UiScales>, _: MessageReader<regia_platform::WindowResized>, _: MessageReader<regia_platform::WindowScaleFactorChanged>, _: Query<Entity, With<regia_platform::PrimaryWindow>>, _: Option<Res<regia_render::WindowSurfaces>>, _: Option<Res<regia_render::VirtualUiPixels>>)
 scale::ui_settings_migration_sources	pub use ui_settings_migration_sources
 scale::ui_settings_schema_fingerprint	pub use ui_settings_schema_fingerprint
 scale::validate_scale_mode	pub use validate_scale_mode
@@ -7218,6 +7531,69 @@ screens::push_screen	pub fn push_screen(_: &mut World, _: Entity) -> Result<(), 
 screens::screen_list	pub fn screen_list(_: &World) -> Vec<ScreenInfo>
 screens::show_screen	pub fn show_screen(_: &mut World, _: Entity) -> Result<bool, ScreenError>
 screens::sync_screens	pub fn sync_screens(_: &mut World)
+script_pack	pub mod script_pack
+script_pack::EXPORTED_SCRIPT_PACK_SUBDIR	pub const EXPORTED_SCRIPT_PACK_SUBDIR: &str
+script_pack::LocaleFontCoverage	pub struct LocaleFontCoverage { pub locale: String, pub scripts: Vec<String>, pub fallback_chain: Vec<String>, pub pack_id: String, pub pack_required: bool, pub pack_installed: bool, pub required_pack_fonts: Vec<String>, pub loaded_pack_fonts: Vec<String>, pub missing_pack_fonts: Vec<String>, pub probe_text: String, pub covered: bool, pub glyph_count: usize, pub missing_glyphs: usize, pub missing_codepoints: Vec<String>, pub fonts_used: Vec<String>, pub indic_conjunct_shaped: Option<bool>, pub message: Option<String> }
+script_pack::LocaleFontCoverage impl Clone	derive(Clone)
+script_pack::LocaleFontCoverage impl Debug	derive(Debug)
+script_pack::LocaleFontCoverage impl Eq	derive(Eq)
+script_pack::LocaleFontCoverage impl PartialEq	derive(PartialEq)
+script_pack::SCRIPT_PACK_DIR_ENV	pub const SCRIPT_PACK_DIR_ENV: &str
+script_pack::SCRIPT_PACK_FORMAT_VERSION	pub const SCRIPT_PACK_FORMAT_VERSION: u32
+script_pack::SCRIPT_PACK_ID	pub const SCRIPT_PACK_ID: &str
+script_pack::SCRIPT_PACK_MANIFEST_FILE	pub const SCRIPT_PACK_MANIFEST_FILE: &str
+script_pack::ScriptFontEntry	pub struct ScriptFontEntry { pub id: String, pub file: String, pub family: String, pub scripts: Vec<String>, pub locales: Vec<String>, pub bytes: u64, pub sha256: String, pub license_file: String, pub upstream_source: String }
+script_pack::ScriptFontEntry impl Clone	derive(Clone)
+script_pack::ScriptFontEntry impl Debug	derive(Debug)
+script_pack::ScriptFontEntry impl Deserialize	derive(Deserialize)
+script_pack::ScriptFontEntry impl Eq	derive(Eq)
+script_pack::ScriptFontEntry impl PartialEq	derive(PartialEq)
+script_pack::ScriptFontEntry impl Serialize	derive(Serialize)
+script_pack::ScriptPackError	pub enum ScriptPackError { Io { path: String, source: std::io::Error }, ManifestParse(String), UnsupportedVersion { found: u32, expected: u32 }, InvalidPath(String), MissingFile(String), InvalidFont(String), ManifestEncode(String) }
+script_pack::ScriptPackError impl Debug	derive(Debug)
+script_pack::ScriptPackError impl Error	derive(Error)
+script_pack::ScriptPackExportReport	pub struct ScriptPackExportReport { pub locales_inspected: Vec<String>, pub required_fonts: Vec<String>, pub staged_files: Vec<String>, pub missing_fonts: Vec<String>, pub missing_message: Option<String> }
+script_pack::ScriptPackExportReport impl Clone	derive(Clone)
+script_pack::ScriptPackExportReport impl Debug	derive(Debug)
+script_pack::ScriptPackExportReport impl Eq	derive(Eq)
+script_pack::ScriptPackExportReport impl PartialEq	derive(PartialEq)
+script_pack::ScriptPackInstallReport	pub struct ScriptPackInstallReport { pub pack_id: String, pub install_dir: PathBuf, pub version: String, pub installed_files: Vec<String>, pub total_bytes: u64 }
+script_pack::ScriptPackInstallReport impl Clone	derive(Clone)
+script_pack::ScriptPackInstallReport impl Debug	derive(Debug)
+script_pack::ScriptPackInstallReport impl Eq	derive(Eq)
+script_pack::ScriptPackInstallReport impl PartialEq	derive(PartialEq)
+script_pack::ScriptPackManifest	pub struct ScriptPackManifest { pub format_version: u32, pub id: String, pub name: String, pub version: String, pub license: String, pub license_files: Vec<String>, pub fonts: Vec<ScriptFontEntry> }
+script_pack::ScriptPackManifest impl Clone	derive(Clone)
+script_pack::ScriptPackManifest impl Debug	derive(Debug)
+script_pack::ScriptPackManifest impl Deserialize	derive(Deserialize)
+script_pack::ScriptPackManifest impl Eq	derive(Eq)
+script_pack::ScriptPackManifest impl PartialEq	derive(PartialEq)
+script_pack::ScriptPackManifest impl Serialize	derive(Serialize)
+script_pack::ScriptPackStatus	pub struct ScriptPackStatus { pub pack_id: String, pub installed: bool, pub install_dir: Option<PathBuf>, pub version: Option<String>, pub installed_fonts: Vec<String>, pub missing_files: Vec<String>, pub message: Option<String> }
+script_pack::ScriptPackStatus impl Clone	derive(Clone)
+script_pack::ScriptPackStatus impl Debug	derive(Debug)
+script_pack::ScriptPackStatus impl Eq	derive(Eq)
+script_pack::ScriptPackStatus impl PartialEq	derive(PartialEq)
+script_pack::default_install_dir	pub fn default_install_dir() -> Option<PathBuf>
+script_pack::evaluate_locale_coverage	pub fn evaluate_locale_coverage(_: &mut TextSystem, _: &str, _: Option<&str>) -> LocaleFontCoverage
+script_pack::inspect_pack_dir	pub fn inspect_pack_dir(_: &Path) -> ScriptPackStatus
+script_pack::install_pack	pub fn install_pack(_: &Path, _: &Path) -> Result<ScriptPackInstallReport, ScriptPackError>
+script_pack::is_indic_locale	pub fn is_indic_locale(_: &str) -> bool
+script_pack::load_exported_pack_into_text_system	pub fn load_exported_pack_into_text_system(_: &mut TextSystem, _: &Path) -> Result<Vec<String>, ScriptPackError>
+script_pack::load_pack_into_text_system	pub fn load_pack_into_text_system(_: &mut TextSystem, _: &Path) -> Result<Vec<String>, ScriptPackError>
+script_pack::load_startup_script_pack	pub fn load_startup_script_pack(_: &mut regia_app::prelude::World)
+script_pack::locale_probe_text	pub fn locale_probe_text(_: &str) -> &'static str
+script_pack::missing_pack_message	pub fn missing_pack_message(_: &str, _: &[String]) -> String
+script_pack::normalize_locale	pub fn normalize_locale(_: &str) -> String
+script_pack::parse_manifest	pub fn parse_manifest(_: &str) -> Result<ScriptPackManifest, ScriptPackError>
+script_pack::read_manifest	pub fn read_manifest(_: &Path) -> Result<ScriptPackManifest, ScriptPackError>
+script_pack::read_pack_fonts_for_locale	pub fn read_pack_fonts_for_locale(_: &Path, _: &str) -> Result<Vec<(String, Vec<u8>)>, ScriptPackError>
+script_pack::required_families_for_locale	pub fn required_families_for_locale(_: &str) -> Vec<&'static str>
+script_pack::required_font_ids_for_locale	pub fn required_font_ids_for_locale(_: &str) -> Vec<&'static str>
+script_pack::required_font_ids_for_locales	pub fn required_font_ids_for_locales(_: &[String]) -> Vec<&'static str>
+script_pack::scripts_for_locale	pub fn scripts_for_locale(_: &str) -> Vec<(Script, &'static str)>
+script_pack::stage_pack_for_locales	pub fn stage_pack_for_locales(_: Option<&Path>, _: &Path, _: &[String]) -> Result<ScriptPackExportReport, ScriptPackError>
+script_pack::uninstall_pack	pub fn uninstall_pack(_: &Path) -> Result<bool, ScriptPackError>
 scroll	pub mod scroll
 scroll::ItemCount	pub use ItemCount
 scroll::ListItem	pub use ListItem
@@ -7301,10 +7677,13 @@ scrollbar::ScrollbarPart	pub use ScrollbarPart
 scrollbar::ScrollbarPlugin	pub struct ScrollbarPlugin;
 scrollbar::ScrollbarPlugin impl Plugin	impl Plugin for ScrollbarPlugin
 scrollbar::ScrollbarStyle	pub use ScrollbarStyle
+scrollbar::ScrollbarThemeCache	pub struct ScrollbarThemeCache(_);
+scrollbar::ScrollbarThemeCache impl Debug	derive(Debug)
+scrollbar::ScrollbarThemeCache impl Default	derive(Default)
 scrollbar::Scrollbars	pub use Scrollbars
 scrollbar::bar_rects	pub fn bar_rects(_: &Scrollbars, _: ScrollAxis, _: [f32; 4], _: [f32; 2], _: [f32; 2], _: f32, _: bool) -> Option<BarRects>
 scrollbar::drag_to_scroll	pub fn drag_to_scroll(_: f32, _: f32, _: f32, _: f32) -> f32
-scrollbar::scrollbars_update	pub fn scrollbars_update(_: Res<Time>, _: Res<UiPointer>, _: MessageReader<UiEvent>, _: Query<(Entity, Ref<Scrollbars>, &ComputedNode, &mut ScrollOffset, &mut ScrollView, Option<&mut ScrollVelocity>, Option<&mut ScrollbarNodes>)>, _: Query<(Entity, &ScrollbarPart)>, _: Query<&ComputedNode, With<ScrollbarPart>>, _: Query<&ComputedNode>, _: Query<&ChildOf>, _: Query<&mut NodeStyle>, _: Commands, _: ResMut<LayoutDirty>, _: ResMut<ScrollDirty>, _: Option<Res<crate::theme_resolve::ThemeResolver>>)
+scrollbar::scrollbars_update	pub fn scrollbars_update(_: Res<Time>, _: Res<UiPointer>, _: MessageReader<UiEvent>, _: Query<(Entity, Ref<Scrollbars>, &ComputedNode, &mut ScrollOffset, &mut ScrollView, Option<&mut ScrollVelocity>, Option<&mut ScrollbarNodes>)>, _: Query<(Entity, &ScrollbarPart)>, _: Query<&ComputedNode, With<ScrollbarPart>>, _: Query<&ComputedNode>, _: Query<&ChildOf>, _: Query<&mut NodeStyle>, _: Commands, _: ResMut<LayoutDirty>, _: ResMut<ScrollDirty>, _: Option<Res<crate::theme_resolve::ThemeResolver>>, _: Local<ScrollbarThemeCache>, _: (Query<(), With<Disabled>>, Query<(), With<DisabledSubtree>>))
 scrollbar::thickness_for	pub fn thickness_for(_: &Scrollbars, _: BarState) -> f32
 scrollbar::thumb_color_for	pub fn thumb_color_for(_: &Scrollbars, _: BarState) -> Option<UiColor>
 scrollbar::thumb_span	pub fn thumb_span(_: f32, _: f32, _: f32, _: f32, _: f32) -> Option<(f32, f32)>
@@ -7327,6 +7706,53 @@ sdf_text::sdf_image	pub fn sdf_image(_: &mut crate::text::TextSystem, _: ct::Cac
 sdf_text::sdf_key	pub fn sdf_key(_: ct::CacheKey) -> ct::CacheKey
 sdf_text::sdf_quad	pub fn sdf_quad(_: [f32; 2], _: [i32; 2], _: u32, _: [u32; 4], _: f32, _: f32) -> UiQuad
 set_disabled	pub fn set_disabled(_: &mut World, _: Entity, _: bool, _: bool) -> bool
+settings_panel	pub mod settings_panel
+settings_panel::BUILTIN_TABS	pub use BUILTIN_TABS
+settings_panel::ControlFields	pub use ControlFields
+settings_panel::DOCUMENT_VERSION	pub const DOCUMENT_VERSION: u32
+settings_panel::ExtraControl	pub use ExtraControl
+settings_panel::ExtraControlKind	pub use ExtraControlKind
+settings_panel::ExtraTab	pub use ExtraTab
+settings_panel::ExtraValue	pub use ExtraValue
+settings_panel::FrameCap	pub use FrameCap
+settings_panel::GraphicsFields	pub use GraphicsFields
+settings_panel::InputDevice	pub use InputDevice
+settings_panel::LABEL_FAMILY	pub use LABEL_FAMILY
+settings_panel::LightFields	pub use LightFields
+settings_panel::MoodPreset	pub use MoodPreset
+settings_panel::NUMBER_FAMILY	pub use NUMBER_FAMILY
+settings_panel::NavEffect	pub use NavEffect
+settings_panel::PanelFrame	pub use PanelFrame
+settings_panel::SettingsDocument	pub use SettingsDocument
+settings_panel::SettingsHostBridge	pub use SettingsHostBridge
+settings_panel::SettingsNavEvent	pub use SettingsNavEvent
+settings_panel::SettingsNavInput	pub use SettingsNavInput
+settings_panel::SettingsPanel	pub use SettingsPanel
+settings_panel::SettingsPanelDir	pub use SettingsPanelDir
+settings_panel::SettingsPanelError	pub use SettingsPanelError
+settings_panel::SettingsPanelPlugin	pub use SettingsPanelPlugin
+settings_panel::SettingsPanelRequest	pub use SettingsPanelRequest
+settings_panel::SettingsViewport	pub use SettingsViewport
+settings_panel::SoundFields	pub use SoundFields
+settings_panel::WaterFields	pub use WaterFields
+settings_panel::apply_document	pub use apply_document
+settings_panel::builtin_moods	pub use builtin_moods
+settings_panel::codes	pub mod codes
+settings_panel::codes::BAD_GAME_ID	pub const BAD_GAME_ID: &str
+settings_panel::codes::BAD_PARAMS	pub const BAD_PARAMS: &str
+settings_panel::codes::BAD_VALUE	pub const BAD_VALUE: &str
+settings_panel::codes::IO	pub const IO: &str
+settings_panel::codes::NO_PANEL	pub const NO_PANEL: &str
+settings_panel::codes::UNKNOWN_FIELD	pub const UNKNOWN_FIELD: &str
+settings_panel::codes::UNKNOWN_PRESET	pub const UNKNOWN_PRESET: &str
+settings_panel::codes::UNKNOWN_TAB	pub const UNKNOWN_TAB: &str
+settings_panel::frame_cap_value	pub use frame_cap_value
+settings_panel::frame_for	pub use frame_for
+settings_panel::is_builtin_tab	pub fn is_builtin_tab(_: &str) -> bool
+settings_panel::point	pub use point
+settings_panel::publish_settings	pub use publish_settings
+settings_panel::pull_unset	pub use pull_unset
+settings_panel::valid_extension_id	pub fn valid_extension_id(_: &str) -> bool
 shortcuts	pub mod shortcuts
 shortcuts::Chord	pub use Chord
 shortcuts::ConflictKind	pub use ConflictKind
@@ -7353,6 +7779,8 @@ soft_cursor::CursorStick impl Debug	derive(Debug)
 soft_cursor::CursorStick impl Default	derive(Default)
 soft_cursor::CursorStick impl Eq	derive(Eq)
 soft_cursor::CursorStick impl PartialEq	derive(PartialEq)
+soft_cursor::SnapWorld	pub struct SnapWorld<'w, 's> { .. }
+soft_cursor::SnapWorld impl SystemParam	derive(SystemParam)
 soft_cursor::SoftCursor	pub struct SoftCursor { .. }
 soft_cursor::SoftCursor impl Clone	derive(Clone)
 soft_cursor::SoftCursor impl Debug	derive(Debug)
@@ -7363,16 +7791,34 @@ soft_cursor::SoftCursor.active	pub active: bool
 soft_cursor::SoftCursor.dead_zone	pub dead_zone: f32
 soft_cursor::SoftCursor.enabled	pub enabled: bool
 soft_cursor::SoftCursor.pos	pub pos: [f32; 2]
+soft_cursor::SoftCursor.snap	pub snap: bool
+soft_cursor::SoftCursor.snap_radius	pub snap_radius: f32
+soft_cursor::SoftCursor.snap_release	pub snap_release: f32
 soft_cursor::SoftCursor.speed	pub speed: f32
 soft_cursor::SoftCursor.stick	pub stick: CursorStick
+soft_cursor::SoftCursor::place	pub fn place(&mut self, _: [f32; 2])
+soft_cursor::SoftCursor::snap_target	pub fn snap_target(&self) -> Option<Entity>
 soft_cursor::cursor_quads	pub fn cursor_quads(_: &World) -> Vec<UiQuad>
-soft_cursor::drive_soft_cursor	pub fn drive_soft_cursor(_: ResMut<SoftCursor>, _: ResMut<UiPointer>, _: MessageReader<GamepadAxisChanged>, _: MessageReader<GamepadButtonChanged>, _: MessageReader<regia_platform::CursorMoved>, _: Res<UiScales>, _: Res<regia_app::RealTime>)
+soft_cursor::drive_soft_cursor	pub fn drive_soft_cursor(_: ResMut<SoftCursor>, _: ResMut<UiPointer>, _: MessageReader<GamepadAxisChanged>, _: MessageReader<GamepadButtonChanged>, _: MessageReader<regia_platform::CursorMoved>, _: Res<UiScales>, _: Res<regia_app::RealTime>, _: SnapWorld)
+soft_cursor::nudge_cursor	pub fn nudge_cursor(_: &mut World, _: [f32; 2], _: f32, _: [f32; 2])
 soft_cursor::step_cursor	pub fn step_cursor(_: [f32; 2], _: [f32; 2], _: f32, _: f32, _: f32, _: [f32; 2]) -> [f32; 2]
 spawn_breadcrumbs	pub fn spawn_breadcrumbs(_: &mut Commands, _: Entity, _: &[&str], _: usize) -> Entity
 spawn_foldable	pub fn spawn_foldable(_: &mut Commands, _: Entity, _: &str, _: Option<&str>, _: bool) -> (Entity, Entity)
 spawn_radial_menu	pub fn spawn_radial_menu(_: &mut Commands, _: Entity, _: RadialMenu) -> Entity
 spawn_radio_button	pub fn spawn_radio_button(_: &mut Commands, _: Entity, _: &str, _: &str, _: bool) -> Entity
 spawn_split	pub fn spawn_split(_: &mut Commands, _: Entity, _: SplitAxis, _: f32) -> (Entity, Entity, Entity)
+spring	pub mod spring
+spring::MAX_SETTLE_SECONDS	pub const MAX_SETTLE_SECONDS: f32
+spring::Spring	pub use Spring
+spring::SpringSample	pub use SpringSample
+spring_hide	pub fn spring_hide(_: Reveal, _: Spring) -> impl FnOnce(EntityWorldMut) + Send + 'static
+spring_show	pub fn spring_show(_: Reveal, _: Spring) -> impl FnOnce(EntityWorldMut) + Send + 'static
+spring_to	pub fn spring_to(_: TweenProperty, _: TweenValue, _: Spring) -> impl FnOnce(EntityWorldMut) + Send + 'static
+spring_tween	pub mod spring_tween
+spring_tween::SpringTween	pub use SpringTween
+spring_tween::spring_hide	pub use spring_hide
+spring_tween::spring_show	pub use spring_show
+spring_tween::spring_to	pub use spring_to
 style	pub mod style
 style::Align	pub enum Align { Auto, Start, End, Center, Stretch, Baseline }
 style::Align impl Clone	derive(Clone)
@@ -7599,8 +8045,10 @@ theme::VisualOverrides impl PartialEq	derive(PartialEq)
 theme::VisualOverrides impl Serialize	derive(Serialize)
 theme::VisualOverrides::any	pub fn any(&self) -> bool
 theme::VisualOverrides::apply	pub fn apply(&mut self, _: &VisualOverrides)
-theme::apply_themes	pub fn apply_themes(_: ResMut<UiThemes>, _: ResMut<ActiveTheme>, _: Option<Res<UiDensity>>, _: Option<Res<UiPointer>>, _: Option<Res<UiAccessibility>>, _: Option<Res<regia_app::RealTime>>, _: (Option<Res<UiInputMode>>, Option<Res<FocusRingPolicy>>), _: ResMut<ThemeResolver>, _: ParamSet<(Query<NodeQueryData>, Query<Entity, DirtyFilter>)>, _: (RemovedComponents<Hovered>, RemovedComponents<Pressed>, RemovedComponents<Focused>, RemovedComponents<Disabled>, RemovedComponents<Selected>, RemovedComponents<Invalid>, RemovedComponents<WidgetSize>, RemovedComponents<ThemeOverride>, RemovedComponents<Background>, RemovedComponents<Classes>, RemovedComponents<PointerFocus>), _: (Query<Entity, Or<(Changed<ThemeScope>, Changed<ChildOf>)>>, RemovedComponents<ThemeScope>, RemovedComponents<ChildOf>, Query<Entity, (Changed<Classes>, With<Children>)>), _: (Query<&ChildOf>, Query<&Children>, Query<&ThemeScope>, Query<&Classes>), _: Query<Entity, (With<UiNode>, Without<Themed>, Or<(With<Classes>, With<ThemeOverride>)>)>, _: Commands)
+theme::apply_themes	pub fn apply_themes(_: ResMut<UiThemes>, _: ResMut<ActiveTheme>, _: Option<Res<UiDensity>>, _: Option<Res<UiPointer>>, _: Option<Res<UiAccessibility>>, _: Option<Res<regia_app::RealTime>>, _: (Option<Res<UiInputMode>>, Option<Res<FocusRingPolicy>>), _: ResMut<ThemeResolver>, _: ParamSet<(Query<NodeQueryData>, Query<Entity, DirtyFilter>)>, _: (RemovedComponents<Hovered>, RemovedComponents<Pressed>, RemovedComponents<Focused>, RemovedComponents<Disabled>, RemovedComponents<Selected>, RemovedComponents<Invalid>, RemovedComponents<WidgetSize>, RemovedComponents<ThemeOverride>, RemovedComponents<Background>, RemovedComponents<Classes>, RemovedComponents<PointerFocus>), _: (Query<Entity, Or<(Changed<ThemeScope>, Changed<ChildOf>)>>, RemovedComponents<ThemeScope>, RemovedComponents<ChildOf>, Query<Entity, (Changed<Classes>, With<Children>)>), _: (Query<&ChildOf>, Query<&Children>, Query<&ThemeScope>, Query<&Classes>, Query<(Entity, &StylePart)>), _: Query<Entity, (With<UiNode>, Without<Themed>, Or<(With<Classes>, With<ThemeOverride>)>)>, _: Commands)
 theme::theme_text_style	pub fn theme_text_style(_: &UiTheme) -> TextStyle
+theme_accent	pub mod theme_accent
+theme_accent::*	pub use regia_style::accent::*
 theme_agent	pub mod theme_agent
 theme_agent::DEFAULT_POLL_FRAMES	pub const DEFAULT_POLL_FRAMES: u32
 theme_agent::PREVIEW_DEFAULT_SIZE	pub const PREVIEW_DEFAULT_SIZE: [u32; 2]
@@ -7653,20 +8101,7 @@ theme_agent::resolve_widget_look	pub fn resolve_widget_look(_: &UiThemes, _: &Ac
 theme_agent::spawn_theme_sheet	pub fn spawn_theme_sheet(_: &mut World) -> Entity
 theme_agent::watch_theme_files	pub fn watch_theme_files(_: ResMut<ThemeFiles>, _: ResMut<UiThemes>, _: Option<ResMut<regia_asset::AssetWatchStatus>>, _: MessageReader<regia_asset::SourceAssetChanged>)
 theme_color_ops	pub mod theme_color_ops
-theme_color_ops::Oklab	pub struct Oklab { pub l: f32, pub a: f32, pub b: f32, pub alpha: f32 }
-theme_color_ops::Oklab impl Clone	derive(Clone)
-theme_color_ops::Oklab impl Copy	derive(Copy)
-theme_color_ops::Oklab impl Debug	derive(Debug)
-theme_color_ops::Oklab impl PartialEq	derive(PartialEq)
-theme_color_ops::contrast_ratio	pub fn contrast_ratio(_: UiColor, _: UiColor) -> f32
-theme_color_ops::darken	pub fn darken(_: UiColor, _: f32) -> UiColor
-theme_color_ops::from_oklab	pub fn from_oklab(_: Oklab) -> UiColor
-theme_color_ops::lighten	pub fn lighten(_: UiColor, _: f32) -> UiColor
-theme_color_ops::mix	pub fn mix(_: UiColor, _: UiColor, _: f32) -> UiColor
-theme_color_ops::relative_luminance	pub fn relative_luminance(_: UiColor) -> f32
-theme_color_ops::to_hex	pub fn to_hex(_: UiColor) -> String
-theme_color_ops::to_oklab	pub fn to_oklab(_: UiColor) -> Oklab
-theme_color_ops::with_alpha	pub fn with_alpha(_: UiColor, _: f32) -> UiColor
+theme_color_ops::*	pub use regia_style::color_ops::*
 theme_file	pub mod theme_file
 theme_file::BUILTIN_THEME_SOURCES	pub const BUILTIN_THEME_SOURCES: [(&str, &str); 4]
 theme_file::Density	pub enum Density { Comfortable, Compact }
@@ -7735,15 +8170,7 @@ theme_file::THEME_FORMAT_VERSION	pub use THEME_FORMAT_VERSION
 theme_file::ThemeError	pub use ThemeError
 theme_file::ThemeFile	pub use ThemeFile
 theme_file::ThemeSet	pub use ThemeSet
-theme_file::TokenValue	pub enum TokenValue { Number(f32), Text(String) }
-theme_file::TokenValue impl Clone	derive(Clone)
-theme_file::TokenValue impl Debug	derive(Debug)
-theme_file::TokenValue impl Deserialize	derive(Deserialize)
-theme_file::TokenValue impl From	impl From<&str> for TokenValue
-theme_file::TokenValue impl From	impl From<f32> for TokenValue
-theme_file::TokenValue impl PartialEq	derive(PartialEq)
-theme_file::TokenValue impl Serialize	derive(Serialize)
-theme_file::TokenValue::parse	pub fn parse(&self) -> Result<Expr, String>
+theme_file::TokenValue	pub use regia_style::tokens::TokenValue
 theme_file::TypeDef	pub struct TypeDef { pub extends: Option<String>, pub props: PropMap, pub hover: PropMap, pub pressed: PropMap, pub focused: PropMap, pub focus_visible: PropMap, pub disabled: PropMap, pub selected: PropMap, pub error: PropMap, pub sizes: BTreeMap<String, PropMap> }
 theme_file::TypeDef impl Clone	derive(Clone)
 theme_file::TypeDef impl Debug	derive(Debug)
@@ -7786,7 +8213,7 @@ theme_lint::ThemeLint::of_kind	pub fn of_kind(&self, _: LintKind) -> impl Iterat
 theme_lint::contrast_pairs	pub fn contrast_pairs(_: Scheme) -> [ContrastPair; 11]
 theme_lint::lint_file	pub fn lint_file(_: &ThemeFile, _: &ThemeSet) -> ThemeLint
 theme_lint::lint_theme	pub fn lint_theme(_: &ThemeSet, _: &str) -> Option<ThemeLint>
-theme_lint::pair_ratio	pub fn pair_ratio(_: UiColor, _: UiColor, _: Option<UiColor>) -> f32
+theme_lint::pair_ratio	pub use regia_style::color_ops::pair_ratio
 theme_migrate	pub mod theme_migrate
 theme_migrate::ClassTarget	pub struct ClassTarget { pub key: String, pub variation: bool }
 theme_migrate::ClassTarget impl Clone	derive(Clone)
@@ -7813,6 +8240,7 @@ theme_resolve	pub mod theme_resolve
 theme_resolve::ActiveTheme	pub use ActiveTheme
 theme_resolve::DEFAULT_THEME	pub const DEFAULT_THEME: &str
 theme_resolve::HIGH_CONTRAST_THEME	pub const HIGH_CONTRAST_THEME: &str
+theme_resolve::StylePart	pub use StylePart
 theme_resolve::ThemeOverride	pub use ThemeOverride
 theme_resolve::ThemeResolver	pub use ThemeResolver
 theme_resolve::ThemeScope	pub use ThemeScope
@@ -7892,66 +8320,27 @@ theme_runtime::ease_progress	pub fn ease_progress(_: Easing, _: f32) -> f32
 theme_runtime::follow_system_scheme	pub fn follow_system_scheme(_: MessageReader<regia_platform::SystemThemeChanged>, _: Option<ResMut<ThemeMode>>)
 theme_runtime::follow_theme_mode	pub fn follow_theme_mode(_: Option<Res<ThemeMode>>, _: ResMut<ActiveTheme>)
 theme_runtime::report_theme_changes	pub fn report_theme_changes(_: Res<ThemeResolver>, _: Local<ThemeChangeWatch>, _: MessageWriter<ThemeChanged>, _: MessageWriter<ThemeFadeFinished>)
-theme_runtime::sync_theme_accessibility	pub fn sync_theme_accessibility(_: Option<Res<UiAccessibility>>, _: ResMut<ActiveTheme>, _: Local<bool>)
+theme_runtime::sync_theme_accessibility	pub fn sync_theme_accessibility(_: Option<Res<UiAccessibility>>, _: Option<Res<regia_platform::OsAccessibility>>, _: Option<Res<FollowOsAccessibility>>, _: ResMut<ActiveTheme>, _: Local<Option<(bool, bool)>>)
 theme_runtime::sync_theme_transition	pub fn sync_theme_transition(_: Option<Res<ThemeTransition>>, _: ResMut<ThemeResolver>)
 theme_schema	pub mod theme_schema
 theme_schema::check_theme_schema	pub use check_theme_schema
 theme_schema_fingerprint	pub fn theme_schema_fingerprint() -> String
 theme_tokens	pub mod theme_tokens
-theme_tokens::Easing	pub enum Easing { Linear, CubicBezier([f32; 4]) }
-theme_tokens::Easing impl Clone	derive(Clone)
-theme_tokens::Easing impl Copy	derive(Copy)
-theme_tokens::Easing impl Debug	derive(Debug)
-theme_tokens::Easing impl PartialEq	derive(PartialEq)
-theme_tokens::Expr	pub enum Expr { Literal(Value), Ref(String), Op(Op, Vec<Expr>) }
-theme_tokens::Expr impl Clone	derive(Clone)
-theme_tokens::Expr impl Debug	derive(Debug)
-theme_tokens::Expr impl PartialEq	derive(PartialEq)
-theme_tokens::Expr::parse	pub fn parse(_: &str) -> Result<Self, String>
-theme_tokens::Expr::references	pub fn references(&self, _: &mut Vec<String>)
-theme_tokens::Op	pub enum Op { Lighten, Darken, Alpha, Mix }
-theme_tokens::Op impl Clone	derive(Clone)
-theme_tokens::Op impl Copy	derive(Copy)
-theme_tokens::Op impl Debug	derive(Debug)
-theme_tokens::Op impl Eq	derive(Eq)
-theme_tokens::Op impl PartialEq	derive(PartialEq)
-theme_tokens::ResolveError	pub enum ResolveError { Unknown { key: String, reference: String }, Cycle { chain: Vec<String> }, Type { key: String, expected: &'static str, found: &'static str } }
-theme_tokens::ResolveError impl Clone	derive(Clone)
-theme_tokens::ResolveError impl Debug	derive(Debug)
-theme_tokens::ResolveError impl PartialEq	derive(PartialEq)
-theme_tokens::TOKEN_SLOTS	pub const TOKEN_SLOTS: [TokenSlot; 11]
+theme_tokens::Easing	pub use regia_style::tokens::Easing
+theme_tokens::Expr	pub use regia_style::tokens::Expr
+theme_tokens::Op	pub use regia_style::tokens::Op
+theme_tokens::ResolveError	pub use regia_style::tokens::ResolveError
+theme_tokens::TOKEN_SLOTS	pub const TOKEN_SLOTS: [TokenSlot; 14]
 theme_tokens::TokenSlot	pub struct TokenSlot { pub key: &'static str, pub kind: &'static str, pub used_by: &'static str, pub fallback: &'static str }
 theme_tokens::TokenSlot impl Clone	derive(Clone)
 theme_tokens::TokenSlot impl Copy	derive(Copy)
 theme_tokens::TokenSlot impl Debug	derive(Debug)
 theme_tokens::TokenSlot impl Eq	derive(Eq)
 theme_tokens::TokenSlot impl PartialEq	derive(PartialEq)
-theme_tokens::TokenTable	pub struct TokenTable { .. }
-theme_tokens::TokenTable impl Clone	derive(Clone)
-theme_tokens::TokenTable impl Debug	derive(Debug)
-theme_tokens::TokenTable impl Default	derive(Default)
-theme_tokens::TokenTable impl PartialEq	derive(PartialEq)
-theme_tokens::TokenTable::dangling_references	pub fn dangling_references(&self) -> BTreeSet<String>
-theme_tokens::TokenTable::get	pub fn get(&self, _: &str) -> Option<&Expr>
-theme_tokens::TokenTable::insert	pub fn insert(&mut self, _: impl Into<String>, _: Expr)
-theme_tokens::TokenTable::is_empty	pub fn is_empty(&self) -> bool
-theme_tokens::TokenTable::keys	pub fn keys(&self) -> impl Iterator<Item = &str>
-theme_tokens::TokenTable::len	pub fn len(&self) -> usize
-theme_tokens::TokenTable::resolve	pub fn resolve(&self, _: &str) -> Result<Value, ResolveError>
-theme_tokens::TokenTable::resolve_all	pub fn resolve_all(&self) -> Result<BTreeMap<String, Value>, ResolveError>
-theme_tokens::TokenTable::resolve_expr	pub fn resolve_expr(&self, _: &str, _: &Expr) -> Result<Value, ResolveError>
-theme_tokens::Value	pub enum Value { Color(UiColor), Number(f32), Duration(f32), Easing(Easing), Text(String) }
-theme_tokens::Value impl Clone	derive(Clone)
-theme_tokens::Value impl Debug	derive(Debug)
-theme_tokens::Value impl PartialEq	derive(PartialEq)
-theme_tokens::Value::as_color	pub fn as_color(&self) -> Option<UiColor>
-theme_tokens::Value::as_duration	pub fn as_duration(&self) -> Option<f32>
-theme_tokens::Value::as_easing	pub fn as_easing(&self) -> Option<Easing>
-theme_tokens::Value::as_number	pub fn as_number(&self) -> Option<f32>
-theme_tokens::Value::as_text	pub fn as_text(&self) -> Option<&str>
-theme_tokens::Value::kind	pub fn kind(&self) -> &'static str
-theme_tokens::parse_duration	pub fn parse_duration(_: &str) -> Option<f32>
-theme_tokens::parse_hex_color	pub fn parse_hex_color(_: &str) -> Option<UiColor>
+theme_tokens::TokenTable	pub use regia_style::tokens::TokenTable
+theme_tokens::Value	pub use regia_style::tokens::Value
+theme_tokens::parse_duration	pub use regia_style::tokens::parse_duration
+theme_tokens::parse_hex_color	pub use regia_style::tokens::parse_hex_color
 tick_subtitles	pub fn tick_subtitles(_: ResMut<SubtitleQueue>, _: Option<Res<Time>>)
 tree	pub mod tree
 tree::DataGrid	pub struct DataGrid { pub columns: Vec<GridColumn>, pub rows: Vec<Vec<String>>, pub sort: Option<(usize, bool)> }
@@ -8033,6 +8422,54 @@ tree::UiTree::take_change	pub fn take_change(&mut self) -> bool
 tree::UiTree::toggle	pub fn toggle(&mut self, _: usize) -> bool
 tree::depth_histogram	pub fn depth_histogram(_: &UiTree) -> HashMap<usize, usize>
 tree::sync_tree_lists	pub fn sync_tree_lists(_: Query<(&mut UiTree, &mut ListItems, Option<&mut crate::scroll::ListView>), Without<crate::parity_widgets::TreeView>>)
+tune_panel	pub mod tune_panel
+tune_panel::DEFAULT_TAB_ORDER	pub use DEFAULT_TAB_ORDER
+tune_panel::DriveOutcome	pub struct DriveOutcome { pub gate: PanelInputGate, pub fired: Vec<String> }
+tune_panel::DriveOutcome impl Clone	derive(Clone)
+tune_panel::DriveOutcome impl Debug	derive(Debug)
+tune_panel::DriveOutcome impl Default	derive(Default)
+tune_panel::LABEL_FAMILY	pub const LABEL_FAMILY: &str
+tune_panel::LiveDials	pub use LiveDials
+tune_panel::NUMBER_FAMILY	pub const NUMBER_FAMILY: &str
+tune_panel::TuneAction	pub use TuneAction
+tune_panel::TuneActionFired	pub use TuneActionFired
+tune_panel::TuneHit	pub struct TuneHit { pub id: String, pub kind: TuneHitKind, pub rect: [f32; 4], pub label: String }
+tune_panel::TuneHit impl Clone	derive(Clone)
+tune_panel::TuneHit impl Debug	derive(Debug)
+tune_panel::TuneHit impl PartialEq	derive(PartialEq)
+tune_panel::TuneHitKind	pub enum TuneHitKind { Preset, Quick, Tab, Row, Track, Footer }
+tune_panel::TuneHitKind impl Clone	derive(Clone)
+tune_panel::TuneHitKind impl Copy	derive(Copy)
+tune_panel::TuneHitKind impl Debug	derive(Debug)
+tune_panel::TuneHitKind impl Eq	derive(Eq)
+tune_panel::TuneHitKind impl PartialEq	derive(PartialEq)
+tune_panel::TuneInput	pub struct TuneInput { pub keys_down: Vec<String>, pub keys_pressed: Vec<String>, pub any_key_pressed: bool, pub pad_down: Vec<GamepadButton>, pub pad_pressed: Vec<GamepadButton>, pub pointer: [f32; 2], pub primary_down: bool, pub primary_pressed: bool, pub primary_released: bool, pub wheel_y: f32, pub shift: bool }
+tune_panel::TuneInput impl Clone	derive(Clone)
+tune_panel::TuneInput impl Debug	derive(Debug)
+tune_panel::TuneInput impl Default	derive(Default)
+tune_panel::TuneInput impl PartialEq	derive(PartialEq)
+tune_panel::TunePanel	pub use TunePanel
+tune_panel::TunePanelConfig	pub use TunePanelConfig
+tune_panel::TunePanelFrame	pub struct TunePanelFrame { pub panel_rect: [f32; 4], pub hits: Vec<TuneHit>, pub rows: Vec<TuneRowPaint>, pub title_rect: [f32; 4], pub changed_rect: [f32; 4], pub context_rect: [f32; 4], pub tuned_rect: Option<[f32; 4]>, pub shipped_rect: Option<[f32; 4]>, pub help_rect: [f32; 4], pub help: String, pub changed_line: String, pub context: String, pub tuned: bool, pub compare: bool }
+tune_panel::TunePanelFrame impl Clone	derive(Clone)
+tune_panel::TunePanelFrame impl Debug	derive(Debug)
+tune_panel::TunePanelFrame impl PartialEq	derive(PartialEq)
+tune_panel::TunePanelGamepadHold	pub use TunePanelGamepadHold
+tune_panel::TuneRowPaint	pub struct TuneRowPaint { pub id: String, pub label: String, pub delta: String, pub value: String, pub hint_low: String, pub hint_high: String, pub track: [f32; 4], pub shown_norm: f32, pub shipped_norm: f32, pub changed: bool, pub selected: bool, pub rect: [f32; 4] }
+tune_panel::TuneRowPaint impl Clone	derive(Clone)
+tune_panel::TuneRowPaint impl Debug	derive(Debug)
+tune_panel::TuneRowPaint impl PartialEq	derive(PartialEq)
+tune_panel::close_panel	pub fn close_panel(_: &mut TuneSet, _: &mut TunePanel)
+tune_panel::drive	pub fn drive(_: &mut TuneSet, _: &mut TunePanel, _: &TunePanelConfig, _: &TuneInput, _: [f32; 2], _: &mut HintDevice) -> DriveOutcome
+tune_panel::drive_tune_panel	pub fn drive_tune_panel(_: &mut World)
+tune_panel::effective_pass_through	pub fn effective_pass_through(_: &TunePanel, _: &TunePanelConfig) -> bool
+tune_panel::layout_frame	pub fn layout_frame(_: &TuneSet, _: &mut TunePanel, _: &TunePanelConfig, _: [f32; 2]) -> TunePanelFrame
+tune_panel::ordered_groups	pub fn ordered_groups(_: &TuneSet, _: &TunePanelConfig) -> Vec<(String, usize)>
+tune_panel::panel_state_value	pub fn panel_state_value(_: &TuneSet, _: &TunePanel, _: &TunePanelConfig) -> serde_json::Value
+tune_panel::raster_rgba	pub fn raster_rgba(_: &TuneSet, _: &TunePanel, _: &TunePanelConfig, _: [f32; 2]) -> Vec<u8>
+tune_panel::release_compare	pub fn release_compare(_: &mut TuneSet, _: &mut TunePanel)
+tune_panel::settle	pub fn settle(_: &TuneSet, _: &mut TunePanel, _: &TunePanelConfig)
+tune_panel::sync_tune_panel	pub fn sync_tune_panel(_: &mut World)
 tween	pub mod tween
 tween::Ease	pub use Ease
 tween::HitTestSpace	pub use HitTestSpace

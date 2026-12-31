@@ -116,7 +116,15 @@ Use the independently authored layout and terrain in the example above. No fixtu
 required to arm it with `TunnelNavMeshBake`.
 
 The bake is a pure function of the sampled layout and terrain. Arming a host's baked layout and
-its authored splines must produce the same navmesh bytes and `bake_id`. The same
+its authored splines must produce the same navmesh bytes and `bake_id`. To avoid baking at match
+load time (KI-WD-028, ADR-16508), cook `<root>/assets_regia/maps/<map_id>/tunnels.detnav`
+(`TUNNEL_NAVMESH_FILE`, `tunnel_navmesh_path`) with `TunnelNavMeshBake::cook_to_dir` (or
+`cook_bytes`), and arm `NavTunnelsState` with `CookedTunnelNavBake::from_dir(root, map_id, fallback)`
+(or `from_bytes`): it verifies the `.detnav` bytes against `TunnelNavMeshBake::expected_bake_id`
+without running `NavMesh::bake`. A missing, invalid or drifted file bakes at load time (default) or
+gives no navmesh in strict mode (`with_fallback(false)`). `CookedTunnelNavBake::resolve` also says
+whether the cooked file was used, and `TunnelNavMeshBake::load_cooked_verified` returns the reason
+for a refusal as `CookedTunnelNavError::{NoTerrain, InvalidBytes, BakeIdMismatch}`. The same
 module implements the grid's `GridGround` for `TerrainSampler`, so a host builds the deterministic grid and the
 tunnel layer (`regia_nav::det::layer::TunnelLayer::build`) from the terrain it arms the tunnels with; see
 [Deterministic navigation grid](det-grid.md) and [Deterministic navigation mesh](det-navmesh.md). The tunnel
@@ -130,11 +138,8 @@ Runtime calls use `f32` `+ - * /` in a fixed order. The queries call
 `regia_detsim::float::{det_min, det_max, det_clamp}` for every float `min`, `max` and `clamp`.
 The crate is on the `cargo xtask det-scan` lockstep closure (see
 [Lockstep math and the determinism scan](lockstep-math.md)) with the full lockstep `clippy.toml`, and no module
-waives it. One pinned site remains:
-
-| Site | When it runs | Stage B |
-|---|---|---|
-| `tunnel_mouth_issues` duplicate ids (`HashMap` iteration) | validation only; the issue order varies | the bake checks of work item W-09 |
+waives it. Zero `det-scan` pins remain: `tunnel_mouth_issues` counts duplicate IDs in a `BTreeMap`
+and emits `unique_id` issues in deterministic ascending `object_id` order (KI-WD-028, ADR-16566).
 
 `regia_world_geom::QUERY_BITS_VERSION` (now `2`: the T3 query, ADR-8167) names the bits of the mesher, the hole list and the queries. A
 lockstep handshake sends it beside the map's content so a peer on an older Regia patch is refused rather than

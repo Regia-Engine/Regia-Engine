@@ -278,9 +278,8 @@ fn capsule_headroom_under_a_ceiling() {
     ));
     // Excluding the ceiling's body lets the capsule rise through it.
     let handle = physics
-        .bodies
-        .iter()
-        .map(|(h, _)| h)
+        .body_handles()
+        .into_iter()
         .find(|h| physics.entity_of_body(*h) == Some(ceiling))
         .expect("ceiling body");
     assert!(capsule_has_headroom(
@@ -308,9 +307,8 @@ fn remove_collider_unmaps_and_is_idempotent() {
     let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
     assert_eq!(physics.stats().colliders, 2);
     let handle = physics
-        .colliders
-        .iter()
-        .map(|(h, _)| h)
+        .collider_handles()
+        .into_iter()
         .find(|h| physics.entity_of_collider(*h) == Some(a))
         .expect("collider of a");
     physics.remove_collider(handle);
@@ -319,9 +317,9 @@ fn remove_collider_unmaps_and_is_idempotent() {
     physics.remove_collider(handle);
     assert_eq!(physics.stats().colliders, 1);
     let rest: Vec<_> = physics
-        .colliders
-        .iter()
-        .map(|(h, _)| physics.entity_of_collider(h))
+        .collider_handles()
+        .into_iter()
+        .map(|h| physics.entity_of_collider(h))
         .collect();
     assert_eq!(rest, vec![Some(b)]);
 }

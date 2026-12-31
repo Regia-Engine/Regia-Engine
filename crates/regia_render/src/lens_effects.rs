@@ -66,6 +66,12 @@ pub const DIRT_INTENSITY_RANGE: (f32, f32) = (0.0, 10.0);
 pub const CHROMATIC_ABERRATION_RANGE: (f32, f32) = (0.0, 0.05);
 /// [`LensEffects::starburst`]'s range (1 = the spikes carry as much light as the source gives them).
 pub const STARBURST_RANGE: (f32, f32) = (0.0, 10.0);
+/// [`LensGlare::intensity`]'s range (0 = off).
+pub const GLARE_INTENSITY_RANGE: (f32, f32) = (0.0, 4.0);
+/// [`LensGlare::falloff`]'s range (0 = tight inner glare, 1 = wide screen-spanning veil).
+pub const GLARE_FALLOFF_RANGE: (f32, f32) = (0.0, 1.0);
+/// Default [`LensGlare::falloff`]: balanced multi-scale long-tail spread across the bright pyramid.
+pub const DEFAULT_GLARE_FALLOFF: f32 = 0.65;
 /// The `lens-effects` format version this build reads and writes (ADR-3196).
 pub const LENS_EFFECTS_FORMAT_VERSION: u32 = 1;
 /// The default [`LensEffects::flare_threshold`]: two stops above display white, so only
@@ -181,6 +187,20 @@ impl LensEffects {
         after_dof: false,
     };
 
+    /// High-contrast flash preset: strong ghosts, diffraction starburst spikes, front-element dirt
+    /// scatter, and mild lateral chromatic aberration for intense point flashes. Pair with
+    /// [`LensGlare::FLASH`] for wide optical veiling glare.
+    pub const FLASH: Self = Self {
+        format_version: LENS_EFFECTS_FORMAT_VERSION,
+        flare_intensity: 2.0,
+        flare_threshold: 3.0,
+        coating: 0.85,
+        dirt_intensity: 0.55,
+        chromatic_aberration: 0.003,
+        starburst: 0.6,
+        after_dof: false,
+    };
+
     /// Brings data written by an older engine up to [`LENS_EFFECTS_FORMAT_VERSION`]: `0` (a
     /// hand-written component without the field) becomes 1.
     ///
@@ -269,12 +289,82 @@ impl LensEffects {
     }
 }
 
-/// Turns the view's lens effects off when the quality preset does not allow them
+/// Optical veiling glare companion to [`LensEffects`] (ADR-15937).
+///
+/// Reuses the bright mip pyramid of [`LensEffectsPass`] with a multi-scale cubic B-spline gather
+/// across mips `1..=top_mip` (Spencer et al., "Physically-Based Glare Effects for Digital Images",
+/// SIGGRAPH 1995), adding a smooth, round long-tail veil around intense highlights (such as a
+/// distant flash or explosion) and illuminating front-element lens dirt across the frame.
+///
+/// Kept as a separate component so the frozen `lens-effects` v1 schema of [`LensEffects`] stays
+/// unchanged. [`Self::OFF`] (the default) adds zero GPU passes and leaves frames bit-identical.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq)]
+#[reflect(Component, Default, Clone)]
+#[type_path = "regia_render::lens_effects"]
+pub struct LensGlare {
+    /// Veiling glare strength (`0.0` = off, [`GLARE_INTENSITY_RANGE`]).
+    pub intensity: f32,
+    /// Multi-scale tail breadth (`0.0..=1.0`, [`GLARE_FALLOFF_RANGE`]): `0.0` concentrates energy
+    /// in the inner mip around the highlight, `1.0` shifts energy into the widest mip for a broad
+    /// screen-spanning veil.
+    pub falloff: f32,
+}
+
+impl Default for LensGlare {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl LensGlare {
+    /// Veiling glare disabled (the default).
+    pub const OFF: Self = Self {
+        intensity: 0.0,
+        falloff: DEFAULT_GLARE_FALLOFF,
+    };
+
+    /// Preset tuned for high-intensity point flashes alongside [`LensEffects::FLASH`].
+    pub const FLASH: Self = Self {
+        intensity: 0.4,
+        falloff: 0.75,
+    };
+
+    /// Clamps fields into their valid ranges; non-finite values fall back to [`Self::OFF`].
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let intensity = if self.intensity.is_finite() {
+            self.intensity
+                .clamp(GLARE_INTENSITY_RANGE.0, GLARE_INTENSITY_RANGE.1)
+        } else {
+            0.0
+        };
+        let falloff = if self.falloff.is_finite() {
+            self.falloff.clamp(GLARE_FALLOFF_RANGE.0, GLARE_FALLOFF_RANGE.1)
+        } else {
+            DEFAULT_GLARE_FALLOFF
+        };
+        Self { intensity, falloff }
+    }
+
+    /// `true` when veiling glare adds light to the frame.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.intensity > 0.0 && self.intensity.is_finite()
+    }
+
+    /// Writes this camera's sanitized veiling glare into `post`.
+    pub fn apply_camera(&self, post: &mut PostSettings) {
+        post.lens_glare = self.sanitized();
+    }
+}
+
+/// Turns the view's lens effects and veiling glare off when the quality preset does not allow them
 /// ([`RenderProfile::lens_effects`]); runs after post volumes, so no volume can turn them on
 /// where the preset does not.
 pub fn gate_lens_effects(post: &mut PostSettings, profile: &RenderProfile) {
     if !profile.lens_effects {
         post.lens_effects = LensEffects::OFF;
+        post.lens_glare = LensGlare::OFF;
     }
 }
 

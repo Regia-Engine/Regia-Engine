@@ -49,6 +49,28 @@ bake_query::HeadlessScene	pub struct HeadlessScene { pub world: World, pub entit
 bake_query::HeadlessScene impl Debug	derive(Debug)
 bake_query::gi_entities	pub fn gi_entities(_: &mut World) -> Vec<GiEntity>
 bake_query::spawn_headless	pub fn spawn_headless(_: &SceneFile, _: impl FnOnce(&mut TypeRegistry)) -> Result<HeadlessScene, SceneSpawnError>
+bspline	pub mod bspline
+bspline::BSPLINE_MAX_DEGREE	pub const BSPLINE_MAX_DEGREE: usize
+bspline::BSPLINE_MAX_POINTS	pub const BSPLINE_MAX_POINTS: usize
+bspline::BSplineError	pub enum BSplineError { Degree(usize), PointCount { points: usize, degree: usize }, KnotCount { got: usize, points: usize, degree: usize }, NonFinite, Decreasing(usize), NotClamped }
+bspline::BSplineError impl Clone	derive(Clone)
+bspline::BSplineError impl Debug	derive(Debug)
+bspline::BSplineError impl Error	derive(Error)
+bspline::BSplineError impl PartialEq	derive(PartialEq)
+bspline::BSplineError::code	pub fn code(&self) -> &'static str
+bspline::ClampedBSpline	pub struct ClampedBSpline { .. }
+bspline::ClampedBSpline impl Clone	derive(Clone)
+bspline::ClampedBSpline impl Debug	derive(Debug)
+bspline::ClampedBSpline impl PartialEq	derive(PartialEq)
+bspline::ClampedBSpline::at	pub fn at(&self, _: f64) -> Vec3
+bspline::ClampedBSpline::degree	pub fn degree(&self) -> usize
+bspline::ClampedBSpline::domain	pub fn domain(&self) -> (f64, f64)
+bspline::ClampedBSpline::knots	pub fn knots(&self) -> &[f64]
+bspline::ClampedBSpline::new	pub fn new(_: usize, _: Vec<f64>, _: &[Vec3]) -> Result<Self, BSplineError>
+bspline::ClampedBSpline::point_count	pub fn point_count(&self) -> usize
+bspline::ClampedBSpline::sample	pub fn sample(&self, _: usize) -> Vec<Vec3>
+bspline::ClampedBSpline::span	pub fn span(&self, _: f64) -> usize
+bspline::ClampedBSpline::uniform	pub fn uniform(_: usize, _: &[Vec3]) -> Result<Self, BSplineError>
 character_capsules	pub mod character_capsules
 character_capsules::BodyCapsule	pub struct BodyCapsule { pub a: Vec3, pub b: Vec3, pub radius: f32 }
 character_capsules::BodyCapsule impl Clone	derive(Clone)
@@ -420,6 +442,7 @@ format::SceneFile impl PartialEq	derive(PartialEq)
 format::SceneFile impl Serialize	derive(Serialize)
 format::SceneFile::from_postcard	pub fn from_postcard(_: &[u8]) -> Result<Self, SceneFormatError>
 format::SceneFile::from_ron_str	pub fn from_ron_str(_: &str) -> Result<Self, SceneFormatError>
+format::SceneFile::from_ron_str_unvalidated	pub fn from_ron_str_unvalidated(_: &str) -> Result<Self, SceneFormatError>
 format::SceneFile::new	pub fn new() -> Self
 format::SceneFile::to_postcard	pub fn to_postcard(&self) -> Result<Vec<u8>, SceneFormatError>
 format::SceneFile::to_ron_string	pub fn to_ron_string(&self) -> Result<String, SceneFormatError>
@@ -440,6 +463,41 @@ format::migrate_to_latest	pub fn migrate_to_latest(_: &mut SceneFile) -> Result<
 format::scene_migration_sources	pub fn scene_migration_sources() -> Vec<u32>
 format::scene_schema_fingerprint	pub fn scene_schema_fingerprint() -> String
 format::scene_values_from_ron_str	pub fn scene_values_from_ron_str(_: &str) -> Result<SceneValues, ron::error::SpannedError>
+grass_cover	pub mod grass_cover
+grass_cover::GrassCoverClass	pub struct GrassCoverClass { pub name: String, pub blade_height: [f32; 2], pub texels: Vec<[u8; 2]> }
+grass_cover::GrassCoverClass impl Clone	derive(Clone)
+grass_cover::GrassCoverClass impl Debug	derive(Debug)
+grass_cover::GrassCoverClass impl PartialEq	derive(PartialEq)
+grass_cover::GrassCoverDesc	pub struct GrassCoverDesc { pub side: u32, pub origin: [f32; 2], pub extent: [f32; 2], pub ground: Vec<f32>, pub classes: Vec<GrassCoverClass> }
+grass_cover::GrassCoverDesc impl Clone	derive(Clone)
+grass_cover::GrassCoverDesc impl Debug	derive(Debug)
+grass_cover::GrassCoverDesc impl PartialEq	derive(PartialEq)
+grass_cover::GrassCoverError	pub struct GrassCoverError(pub String);
+grass_cover::GrassCoverError impl Clone	derive(Clone)
+grass_cover::GrassCoverError impl Debug	derive(Debug)
+grass_cover::GrassCoverError impl Eq	derive(Eq)
+grass_cover::GrassCoverError impl Error	derive(Error)
+grass_cover::GrassCoverError impl PartialEq	derive(PartialEq)
+grass_cover::GrassCoverMap	pub struct GrassCoverMap { .. }
+grass_cover::GrassCoverMap impl Clone	derive(Clone)
+grass_cover::GrassCoverMap impl Debug	derive(Debug)
+grass_cover::GrassCoverMap impl PartialEq	derive(PartialEq)
+grass_cover::GrassCoverMap impl Resource	derive(Resource)
+grass_cover::GrassCoverMap::at	pub fn at(&self, _: f32, _: f32) -> Option<GrassCoverSample>
+grass_cover::GrassCoverMap::class_name	pub fn class_name(&self, _: usize) -> Option<&str>
+grass_cover::GrassCoverMap::extent	pub fn extent(&self) -> [f32; 2]
+grass_cover::GrassCoverMap::grass_between	pub fn grass_between(&self, _: Vec3, _: Vec3, _: f32) -> f32
+grass_cover::GrassCoverMap::new	pub fn new(_: GrassCoverDesc) -> Result<Self, GrassCoverError>
+grass_cover::GrassCoverMap::origin	pub fn origin(&self) -> [f32; 2]
+grass_cover::GrassCoverMap::scale_density	pub fn scale_density(&mut self, _: f32, _: f32, _: f32, _: f32) -> u32
+grass_cover::GrassCoverMap::side	pub fn side(&self) -> u32
+grass_cover::GrassCoverSample	pub struct GrassCoverSample { pub density: f32, pub height: f32, pub class: Option<usize> }
+grass_cover::GrassCoverSample impl Clone	derive(Clone)
+grass_cover::GrassCoverSample impl Copy	derive(Copy)
+grass_cover::GrassCoverSample impl Debug	derive(Debug)
+grass_cover::GrassCoverSample impl PartialEq	derive(PartialEq)
+grass_cover::MAX_GRASS_COVER_CLASSES	pub const MAX_GRASS_COVER_CLASSES: usize
+grass_cover::MAX_GRASS_COVER_SIDE	pub const MAX_GRASS_COVER_SIDE: u32
 hierarchy	pub mod hierarchy
 hierarchy::CHILD_ORDER_PATH	pub const CHILD_ORDER_PATH: &str
 hierarchy::ChildOrder	pub struct ChildOrder(pub Vec<String>);
@@ -906,14 +964,17 @@ layer_file::SplitTarget impl Eq	derive(Eq)
 layer_file::SplitTarget impl PartialEq	derive(PartialEq)
 layer_file::layer_file_path	pub fn layer_file_path(_: &Path, _: &str) -> PathBuf
 layer_file::layer_file_schema_fingerprint	pub fn layer_file_schema_fingerprint() -> String
+layer_file::layer_file_versions	pub fn layer_file_versions(_: &str) -> Result<(u32, u32), String>
 layer_file::list_layer_files	pub fn list_layer_files(_: &Path) -> Result<Vec<(String, PathBuf)>, LevelDirError>
 layer_file::merge_layer_files	pub fn merge_layer_files(_: &mut SceneFile, _: Vec<(PathBuf, LayerFile)>) -> Result<(), LevelDirError>
 layer_file::merge_layer_files_of	pub fn merge_layer_files_of(_: &Path, _: &mut SceneFile) -> Result<(), LevelDirError>
+layer_file::migrate_layer_file	pub fn migrate_layer_file(_: &Path, _: &str) -> Result<LayerFile, LevelDirError>
 layer_file::parse_layer_file	pub fn parse_layer_file(_: &Path, _: &str) -> Result<LayerFile, LevelDirError>
 layer_file::read_layer_files	pub fn read_layer_files(_: &Path) -> Result<Vec<(PathBuf, LayerFile)>, LevelDirError>
 layer_file::separated_layers	pub fn separated_layers(_: &Path) -> Result<BTreeSet<String>, LevelDirError>
 layer_file::split_layers	pub fn split_layers(_: &SceneFile, _: &BTreeSet<String>) -> (SceneFile, BTreeMap<String, LayerFile>)
 layer_file::write_split_level	pub fn write_split_level(_: &Path, _: &str, _: &BTreeSet<String>, _: &SplitTarget, _: bool) -> Result<LayerFilesWritten, LevelDirError>
+layer_file::write_split_level_using	pub fn write_split_level_using(_: &Path, _: &str, _: &BTreeSet<String>, _: &SplitTarget, _: bool, _: impl FnMut(&Path, Option<&[u8]>) -> std::io::Result<()>) -> Result<LayerFilesWritten, LevelDirError>
 layers	pub mod layers
 layers::FollowParkedParams	pub type FollowParkedParams<'w, 's> = (ReparentedQuery<'w, 's>, RemovedComponents<'w, 's, ChildOf>, Query<'w, 's, &'static LayerParked>)
 layers::LAYERS_FORMAT_VERSION	pub const LAYERS_FORMAT_VERSION: u32
@@ -1249,6 +1310,7 @@ level::LevelManager::load_generation	pub fn load_generation(&self, _: LevelId) -
 level::LevelManager::loading_screen_entity	pub fn loading_screen_entity(&self) -> Option<Entity>
 level::LevelManager::open_level	pub fn open_level(&mut self, _: &mut World, _: LevelId, _: LoadMode) -> Result<(), LevelError>
 level::LevelManager::record_spawned	pub fn record_spawned(&mut self, _: &Level)
+level::LevelManager::replace_pending	pub fn replace_pending(&self) -> bool
 level::LevelManager::state	pub fn state(&self, _: LevelId) -> Option<LevelState>
 level::LevelManager::try_unload_level	pub fn try_unload_level(&mut self, _: &mut World, _: LevelId) -> Result<(), LevelNotLoaded>
 level::LevelManager::unload_level	pub fn unload_level(&mut self, _: &mut World, _: LevelId) -> Result<(), LevelError>
@@ -1488,15 +1550,18 @@ level_dir::parse_header	pub fn parse_header(_: &Path, _: &str) -> Result<LevelDi
 level_dir::read_level_as_stored	pub fn read_level_as_stored(_: &Path) -> Result<SceneFile, LevelDirError>
 level_dir::read_level_dir	pub fn read_level_dir(_: &Path) -> Result<(SceneFile, LevelDirReport), LevelDirError>
 level_dir::read_level_dir_naming	pub fn read_level_dir_naming(_: &Path) -> Result<EntityNaming, LevelDirError>
+level_dir::read_level_dir_unvalidated	pub fn read_level_dir_unvalidated(_: &Path) -> Result<(SceneFile, LevelDirReport), LevelDirError>
 level_dir::read_level_source	pub fn read_level_source(_: &Path) -> Result<SceneFile, LevelDirError>
 level_dir::resolve_existing_naming	pub fn resolve_existing_naming(_: &Path) -> Result<Option<EntityNaming>, LevelDirError>
 level_dir::sanitize_entity_slug	pub fn sanitize_entity_slug(_: &str) -> String
 level_dir::split_level_file	pub fn split_level_file(_: &Path, _: &Path) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::split_level_file_with_naming	pub fn split_level_file_with_naming(_: &Path, _: &Path, _: EntityNaming) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::upgrade_level_dir	pub fn upgrade_level_dir(_: &Path) -> Result<LevelDirWriteReport, LevelDirError>
+level_dir::validate_with_layers	pub fn validate_with_layers(_: &Path, _: &SceneFile) -> Result<(), LevelDirError>
 level_dir::write_level_dir	pub fn write_level_dir(_: &Path, _: &SceneFile) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::write_level_dir_dirty	pub fn write_level_dir_dirty(_: &Path, _: &SceneFile, _: &LevelDirtySet) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::write_level_dir_dirty_with_naming	pub fn write_level_dir_dirty_with_naming(_: &Path, _: &SceneFile, _: &LevelDirtySet, _: EntityNaming) -> Result<LevelDirWriteReport, LevelDirError>
+level_dir::write_level_dir_using	pub fn write_level_dir_using(_: &Path, _: &SceneFile, _: Option<&LevelDirtySet>, _: EntityNaming, _: impl FnMut(&Path, Option<&[u8]>) -> std::io::Result<()>) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::write_level_dir_with_naming	pub fn write_level_dir_with_naming(_: &Path, _: &SceneFile, _: EntityNaming) -> Result<LevelDirWriteReport, LevelDirError>
 level_folders	pub mod level_folders
 level_folders::LEVEL_FOLDERS_PATH	pub const LEVEL_FOLDERS_PATH: &str
@@ -1992,11 +2057,30 @@ prelude::propagate_transforms	pub fn propagate_transforms(_: &mut World)
 prelude::snapshot_scene	pub use spawn::snapshot_scene
 prelude::spawn_scene	pub use spawn::spawn_scene
 propagate	pub mod propagate
+propagate::DEFAULT_PARALLEL_MIN_NODES	pub const DEFAULT_PARALLEL_MIN_NODES: usize
+propagate::DEFAULT_PARALLEL_MIN_ROOTS	pub const DEFAULT_PARALLEL_MIN_ROOTS: usize
 propagate::PropagationCache	pub struct PropagationCache { .. }
 propagate::PropagationCache impl Default	derive(Default)
 propagate::PropagationCache impl Resource	derive(Resource)
 propagate::PropagationCache::last_run	pub fn last_run(&self) -> PropagationStats
+propagate::PropagationCache::last_run_dirty_roots	pub fn last_run_dirty_roots(&self) -> usize
+propagate::PropagationCache::last_run_mark_ms	pub fn last_run_mark_ms(&self) -> f64
+propagate::PropagationCache::last_run_ms	pub fn last_run_ms(&self) -> f64
+propagate::PropagationCache::last_run_parallel	pub fn last_run_parallel(&self) -> bool
+propagate::PropagationCache::last_run_path	pub fn last_run_path(&self) -> &'static str
+propagate::PropagationCache::last_run_settle_ms	pub fn last_run_settle_ms(&self) -> f64
+propagate::PropagationCache::last_run_walk_ms	pub fn last_run_walk_ms(&self) -> f64
+propagate::PropagationCache::last_run_workers	pub fn last_run_workers(&self) -> usize
+propagate::PropagationCache::last_run_writeback_ms	pub fn last_run_writeback_ms(&self) -> f64
 propagate::PropagationMode	pub use prelude::PropagationMode
+propagate::PropagationParallelConfig	pub struct PropagationParallelConfig { pub min_dirty_roots: usize, pub min_nodes: usize, pub max_workers: Option<usize> }
+propagate::PropagationParallelConfig impl Clone	derive(Clone)
+propagate::PropagationParallelConfig impl Copy	derive(Copy)
+propagate::PropagationParallelConfig impl Debug	derive(Debug)
+propagate::PropagationParallelConfig impl Default	impl Default for PropagationParallelConfig
+propagate::PropagationParallelConfig impl Eq	derive(Eq)
+propagate::PropagationParallelConfig impl PartialEq	derive(PartialEq)
+propagate::PropagationParallelConfig impl Resource	derive(Resource)
 propagate::PropagationStats	pub struct PropagationStats { pub tracked: usize, pub changed: usize, pub roots: usize, pub visited: usize, pub recomputed: usize, pub settled: usize, pub snapshot_gets: usize, pub affines: usize }
 propagate::PropagationStats impl Clone	derive(Clone)
 propagate::PropagationStats impl Copy	derive(Copy)
@@ -2005,6 +2089,8 @@ propagate::PropagationStats impl Default	derive(Default)
 propagate::PropagationStats impl Eq	derive(Eq)
 propagate::PropagationStats impl PartialEq	derive(PartialEq)
 propagate::propagate_transforms	pub use prelude::propagate_transforms
+propagate::propagate_transforms_serial	pub fn propagate_transforms_serial(_: &mut World)
+propagate::propagate_transforms_with_pool	pub fn propagate_transforms_with_pool(_: &mut World, _: &TaskPool, _: PropagationParallelConfig)
 shape	pub mod shape
 shape::PreparedShape	pub struct PreparedShape { .. }
 shape::PreparedShape impl Clone	derive(Clone)
@@ -2084,6 +2170,7 @@ spawn::UnknownTypePolicyOption impl Debug	derive(Debug)
 spawn::UnknownTypePolicyOption impl Default	derive(Default)
 spawn::UnknownTypePolicyOption impl Eq	derive(Eq)
 spawn::UnknownTypePolicyOption impl PartialEq	derive(PartialEq)
+spawn::UnknownTypePolicyOption impl Resource	derive(Resource)
 spawn::UnregisteredComponents	pub struct UnregisteredComponents(pub BTreeMap<String, String>);
 spawn::UnregisteredComponents impl Clone	derive(Clone)
 spawn::UnregisteredComponents impl Component	derive(Component)
@@ -2421,6 +2508,14 @@ streaming::GateId impl Ord	derive(Ord)
 streaming::GateId impl PartialEq	derive(PartialEq)
 streaming::GateId impl PartialOrd	derive(PartialOrd)
 streaming::HLOD_ATLAS_MAX_PX_DEFAULT	pub const HLOD_ATLAS_MAX_PX_DEFAULT: u32
+streaming::HlodCanopySkin	pub struct HlodCanopySkin;
+streaming::HlodCanopySkin impl Clone	derive(Clone)
+streaming::HlodCanopySkin impl Component	derive(Component)
+streaming::HlodCanopySkin impl Copy	derive(Copy)
+streaming::HlodCanopySkin impl Debug	derive(Debug)
+streaming::HlodCanopySkin impl Default	derive(Default)
+streaming::HlodCanopySkin impl Eq	derive(Eq)
+streaming::HlodCanopySkin impl PartialEq	derive(PartialEq)
 streaming::HlodCut	pub struct HlodCut { pub entries: Vec<HlodCutEntry>, pub holes: u64, pub hidden: BTreeMap<CellCoord, u32>, pub leaving: Vec<HlodCutEntry> }
 streaming::HlodCut impl Clone	derive(Clone)
 streaming::HlodCut impl Debug	derive(Debug)
@@ -2788,6 +2883,16 @@ unique_name::find_unique	pub fn find_unique(_: &World, _: &str) -> Option<Entity
 unique_name::next_free_name	pub fn next_free_name(_: &World, _: &str, _: Option<Entity>) -> String
 unique_name::unique_conflict	pub fn unique_conflict(_: &World, _: &str, _: Option<Entity>) -> Option<Entity>
 weather	pub mod weather
+weather::ObjectWetness	pub struct ObjectWetness(pub f32);
+weather::ObjectWetness impl Clone	derive(Clone)
+weather::ObjectWetness impl Component	derive(Component)
+weather::ObjectWetness impl Copy	derive(Copy)
+weather::ObjectWetness impl Debug	derive(Debug)
+weather::ObjectWetness impl Default	derive(Default)
+weather::ObjectWetness impl PartialEq	derive(PartialEq)
+weather::ObjectWetness::DRY_BELOW	pub const DRY_BELOW: f32
+weather::ObjectWetness::amount	pub fn amount(self) -> f32
+weather::ObjectWetness::step	pub fn step(self, _: f32, _: f32, _: f32) -> Self
 weather::SceneWind	pub struct SceneWind { pub mode: SceneWindMode, pub velocity_m_per_s: [f32; 2], pub mean_m_per_s: [f32; 2] }
 weather::SceneWind impl Clone	derive(Clone)
 weather::SceneWind impl Copy	derive(Copy)
@@ -2814,6 +2919,17 @@ weather::SceneWindMode impl Hash	derive(Hash)
 weather::SceneWindMode impl PartialEq	derive(PartialEq)
 weather::SceneWindMode impl Reflect	derive(Reflect)
 weather::SceneWindMode impl Serialize	derive(Serialize)
+weather::SkyFlash	pub struct SkyFlash { pub radiance: [f32; 3], pub source: [f32; 3] }
+weather::SkyFlash impl Clone	derive(Clone)
+weather::SkyFlash impl Copy	derive(Copy)
+weather::SkyFlash impl Debug	derive(Debug)
+weather::SkyFlash impl Default	derive(Default)
+weather::SkyFlash impl PartialEq	derive(PartialEq)
+weather::SkyFlash impl Reflect	derive(Reflect)
+weather::SkyFlash impl Resource	derive(Resource)
+weather::SkyFlash::NONE	pub const NONE: Self
+weather::SkyFlash::is_lit	pub fn is_lit(&self) -> bool
+weather::SkyFlash::sanitized_radiance	pub fn sanitized_radiance(&self) -> [f32; 3]
 weather::SurfaceWeather	pub struct SurfaceWeather { pub mode: SurfaceWeatherMode, pub wetness: f32, pub puddles: f32, pub snow_we_mm: f32, pub snow_depth_m: f32, pub snow_cover: f32, pub rain_mm_per_h: f32, pub snow_we_mm_per_h: f32, pub ripple: f32 }
 weather::SurfaceWeather impl Clone	derive(Clone)
 weather::SurfaceWeather impl Copy	derive(Copy)
@@ -2923,6 +3039,7 @@ wind_field::ShelterTable::ground_at	pub fn ground_at(&self, _: f32, _: f32) -> O
 wind_field::ShelterTable::is_valid	pub fn is_valid(&self) -> bool
 wind_field::SourceQuery	pub type SourceQuery<'w, 's> = Query<'w, 's, (Entity, &'static WindSource)>
 wind_field::WIND_AIR_DENSITY	pub const WIND_AIR_DENSITY: f32
+wind_field::WIND_BLAST_DECAYING_FRONT	pub const WIND_BLAST_DECAYING_FRONT: f32
 wind_field::WIND_BLAST_FRONT_SPEED_M_PER_S	pub const WIND_BLAST_FRONT_SPEED_M_PER_S: f32
 wind_field::WIND_DEFAULT_ROUGHNESS_M	pub const WIND_DEFAULT_ROUGHNESS_M: f32
 wind_field::WIND_DEFAULT_SEED	pub const WIND_DEFAULT_SEED: u64
@@ -2966,6 +3083,7 @@ wind_field::WindField::sample	pub fn sample(&self, _: [f32; 3], _: u64) -> WindS
 wind_field::WindField::set_shelter	pub fn set_shelter(&mut self, _: WindShelter)
 wind_field::WindField::set_sources	pub fn set_sources(&mut self, _: Vec<WindSourceInstance>)
 wind_field::WindField::shelter_at	pub fn shelter_at(&self, _: [f32; 3]) -> (f32, f32)
+wind_field::WindField::trade	pub fn trade() -> Self
 wind_field::WindField::turbulence_intensity	pub fn turbulence_intensity(&self) -> f32
 wind_field::WindField::with_mean	pub fn with_mean(_: [f32; 2]) -> Self
 wind_field::WindFieldAdvance	pub struct WindFieldAdvance;
@@ -3063,4 +3181,5 @@ wind_field::sector_direction	pub fn sector_direction(_: usize) -> [f32; 2]
 wind_field::value_noise_gradient	pub fn value_noise_gradient(_: [f32; 3], _: u32) -> [f32; 3]
 wind_field::value_noise_gradient_shifted	pub fn value_noise_gradient_shifted(_: [f32; 3], _: [i32; 3], _: u32) -> [f32; 3]
 wind_field::windbreak_speed	pub fn windbreak_speed(_: f32) -> f32
+wind_field::world_affine	pub fn world_affine(_: Entity, _: &PoseNodeQuery<'_, '_>) -> Affine3A
 wind_field::world_translation	pub fn world_translation(_: Entity, _: &PoseNodeQuery<'_, '_>) -> Vec3

@@ -72,7 +72,8 @@ warnings_fail?, strict?, limit?, list?, include_ron? }`
   a layout already in the registry gains its component and picture references, and a layout that is not cooked is
   added as `other`. `registry_not_loaded` when no registry is loaded. An inline `set` does not walk the disk.
 - `validators`: names to run (default all). `config`: `max_texture_dimension` (4096), `texture_power_of_two` (false),
-  `mesh_triangle_budget` (200000), `max_path_len` (200); it overrides the limits of `rules`.
+  `mesh_triangle_budget` (200000), `max_path_len` (200), `mesh_bone_budget` (256; no validator reads it, the
+  [kit check](kit-check.md) does); it overrides the limits of `rules`.
 - `rules`: the text of `config/validation.ron` (below).
 - `scope`: `{assets: [..]}` (named directly, `exclude` does not apply), `{folder, recursive}`,
   `{with_dependencies: [..]}` or `{changed: [..]}` (the caller's list of changed paths; assets still referencing a
@@ -98,11 +99,13 @@ Finding codes of the built-ins: `validate_reference_missing`, `validate_name_inv
 `validate_name_case_collision`, `validate_id_duplicate`, `validate_asset_orphaned`; the texture and
 triangle checks use their validator name as the code.
 
-### Rules (`config/validation.ron`, format_version 1)
+### Rules (`config/validation.ron`, format_version 2)
+
+Format version 2 (spec 32 § 14) adds the optional `write_check` section below; version 1 files load unchanged with default `write_check: (mode: Report, block_play_on: Error)`, and `regia upgrade-project` rewrites `format_version: 1` to `format_version: 2`.
 
 ```ron
 (
-    format_version: 1,
+    format_version: 2,
     validate_on_save: true,
     cook: Warn,                       // Off | Warn | Fail
     exclude: ["assets/dev/**"],
@@ -116,8 +119,11 @@ triangle checks use their validator name as the code.
         MaxDependencies(id: "prefab-fanout", glob: "assets/prefabs/**", max: 64, severity: Warning),
         NoCycles(id: "no-cycles", glob: "assets/**"),
     ],
+    write_check: (mode: Report, block_play_on: Error),   // Off | Report | Block; Error | Warning
 )
 ```
+
+Version 1 files load unchanged with default `write_check: (mode: Report, block_play_on: Error)`; `regia upgrade-project` rewrites `format_version: 1` to `format_version: 2`.
 
 Unknown fields or variants, a repeated rule id and a malformed rule are `invalid_config` (the message carries the
 line). A missing file means no rules. The built-in `naming_rules` check allows uppercase ASCII letters. A project
@@ -248,11 +254,80 @@ list. The answer and the `graph_error_missing` code are in `book/agents/project-
 A failed action leaves the panel as it was. Errors are the codes below, plus `registry_not_loaded` when no `set` is
 given and nothing is cooked.
 
+## Checks on every write
+
+After a mutating agent call commits (`scene.apply_edits`, `scene.spawn`, `scene.set_property`,
+`scene.add_component`, their `editor.*` forms, `editor.spawn_prefab`, `editor.edit_asset`, and
+`editor.edit_material`), the engine runs static checks on the touched entities and asset paths
+(`Trigger::Agent`, `Scope::Changed`):
+
+1. **Kinds lint** on the live touched entities (`kinds.lint` rules, without a file round trip).
+2. **References**: reflected `Entity` fields naming despawned or missing entities, and `AssetId` /
+   asset-path fields that do not resolve (`missing_reference`).
+3. **Logic graphs** attached to touched entities (`LogicGraphRef`, `editor.logic_validate` rules).
+4. **Asset validators** on touched asset paths (the `config/validation.ron` runner). For large
+   registries, asset validation runs on the validation worker; if the write returns before it
+   finishes, `check.pending` is `true` and the findings arrive in the next write's `check` result
+   and in `editor.problems_panel`.
+
+The write result gains an optional `check` object:
+
+```json
+"check": {
+  "ran": true,
+  "findings": [
+    {
+      "code": "missing_reference",
+      "severity": "error",
+      "entity": 4211,
+      "path": null,
+      "text": "Door.key_item names entity 4199, which no longer exists",
+      "hint": "set Door.key_item or despawn `Door`"
+    }
+  ],
+  "errors": 1,
+  "warnings": 0,
+  "duration_us": 830,
+  "truncated": false
+}
+```
+
+At most 50 findings are returned inline (`truncated: true` past that); the Problems panel receives
+every finding. A `dry_run: true` write evaluates the same checks against the staged result without
+mutating the world. The check never mutates and never fails the write (`applied_all` and `failed_at`
+keep their meaning). When `write_check.mode` is `Off`, `check` is omitted from write results.
+
+### `scene.check`
+
+`scene.check { scope?, entities?, paths? }` (`read` permission) runs the same checks on demand and
+returns the `check` object:
+
+- `scope`: `"changed"`, `"level"` (default when `entities` and `paths` are omitted), or `"project"`.
+  `"changed"` checks `entities` and `paths` (or the last touched set when omitted); `"level"` checks
+  every live entity and asset path of the open level; `"project"` runs the asset validators plus
+  every project level's kinds, references, and `.logic.ron` files. Call `scene.check` before play
+  to confirm there are no open errors.
+
+### Policy and Play hold (`Block` and `ignore_check`)
+
+`config/validation.ron` v2 configures the policy in `write_check: (mode, block_play_on)`:
+
+- `Off`: no check on writes; `scene.check` still runs.
+- `Report` (default): findings appear in `check` and the Problems panel; Play is never held.
+- `Block`: as `Report`, and `editor.play` refuses with `play_check_failed` while any finding at or
+  above `block_play_on` (`Error` or `Warning`) is open for the open level. The error's `data.findings`
+  carries the first 10 blocking findings (`data.total`, `data.errors`, `data.warnings`). Fixing the
+  findings lets `editor.play` start normally. To override the hold, pass
+  `editor.play { "ignore_check": true }` (requires `edit_scene` permission and records
+  `"ignore_check": true` in `audit.jsonl`). In the editor UI, pressing Play shows the same finding
+  list with a **Play anyway** button.
+
 ## Error codes
 
 `asset_set_invalid` (the RON does not parse), `asset_set_version` (newer `format_version`),
 `asset_set_duplicate_path`, `unknown_validator`, `invalid_config`, `unknown_asset`, `validate_bad_scope`,
-`graph_bad_depth`, `graph_too_many_roots`, `size_map_bad_group`, `registry_not_loaded`, `asset_folder_empty`. A missing `set` or a wrongly
+`graph_bad_depth`, `graph_too_many_roots`, `size_map_bad_group`, `registry_not_loaded`, `asset_folder_empty`,
+`play_check_failed` (open findings hold `editor.play` under `write_check.mode: Block`). A missing `set` or a wrongly
 typed parameter is `F0002`.
 
 ## CLI
@@ -337,4 +412,5 @@ editor.asset_size_map {"source": "registry", "assets": ["assets/models/crate.glb
 editor.asset_tree {"source": "registry", "asset": "<asset>", "side": "dependencies"}
 editor.asset_validate {"source": "registry", "limit": 100}
 editor.save_validation
+scene.check {"scope": "level"}
 ```

@@ -17,6 +17,9 @@ use crate::collide::pair::PairContact;
 use crate::collide::pool::{Geom, GeomPool, geom_of, reference_point};
 use crate::collide::response::hooks::{ContactHooks, PairOutcome};
 use crate::collide::response::record::{ContactImpact, ContactRecord, sort_records};
+use crate::collide::response::retention::{
+    ContactCandidate, ContactRetention, RetentionScratch, retain_last_accepted, score,
+};
 use crate::collide::response::solver::{
     ContactQuery, ContactSolver, PairResponse, StepParams, add_impulse, resolve_contact,
 };
@@ -74,6 +77,9 @@ pub struct ContactScratch {
     active: Vec<bool>,
     records: Vec<ContactRecord>,
     impacts: Vec<ContactImpact>,
+    candidates: Vec<ContactCandidate>,
+    retention: RetentionScratch,
+    dropped: Vec<ContactRecord>,
 }
 
 impl ContactScratch {
@@ -93,6 +99,15 @@ impl ContactScratch {
     #[must_use]
     pub fn impacts(&self) -> &[ContactImpact] {
         &self.impacts
+    }
+
+    /// The last step's contacts that got no response because [`ContactHooks::retention`] or
+    /// [`ContactHooks::select_contacts`] dropped them, sorted by `(a, b)` id. The impulse and
+    /// closing speed are the scores of [`ContactCandidate`]. They are in neither
+    /// [`Self::records`], [`Self::impacts`] nor [`CollisionStats::contacts`].
+    #[must_use]
+    pub fn dropped(&self) -> &[ContactRecord] {
+        &self.dropped
     }
 
     /// The last step's broad-phase pairs that passed the filters, as body index pairs.
@@ -156,6 +171,171 @@ fn contact_point<U>(bodies: &[CollideBody<U>], geoms: &[Option<Geom>], ia: usize
     }
 }
 
+/// The record of a contact between the bodies `ids`, ordered by id with the normal from the lower
+/// to the higher one.
+fn record_of(
+    ids: (EntityId, EntityId),
+    first: FirstContact,
+    closing_speed: f32,
+    impulse: f32,
+) -> ContactRecord {
+    let dir = first.contact.dir;
+    let (a, b, normal) = if ids.0 <= ids.1 {
+        (ids.0, ids.1, dir)
+    } else {
+        (ids.1, ids.0, -dir)
+    };
+    ContactRecord {
+        a,
+        b,
+        normal,
+        point: first.point,
+        penetration: first.contact.push,
+        closing_speed,
+        normal_impulse: impulse,
+    }
+}
+
+/// Fill `sweeps` with each pair's swept contact and the separation its crossing is measured from.
+fn sweep_pairs<U, H: ContactHooks<U> + ?Sized>(
+    bodies: &[CollideBody<U>],
+    geoms: &[Option<Geom>],
+    pairs: &[(u32, u32)],
+    memos: &mut [PairMemo],
+    params: &StepParams,
+    hooks: &mut H,
+    sweeps: &mut Vec<Option<(PairContact, f32)>>,
+) {
+    sweeps.clear();
+    for (k, &(a, b)) in pairs.iter().enumerate() {
+        let (a, b) = (a as usize, b as usize);
+        let sweep = match (&geoms[a], &geoms[b]) {
+            (Some(ga), Some(gb)) => hooks
+                .swept_overlap((&bodies[a], ga), (&bodies[b], gb), &mut memos[k], params)
+                .map(|(normal, depth)| {
+                    let q = ContactQuery {
+                        a: (&bodies[a], ga),
+                        b: (&bodies[b], gb),
+                        salt: a + b,
+                        normal,
+                        depth,
+                    };
+                    let c = hooks.direction(&q, params);
+                    let separation = (bodies[b].position - bodies[a].position).dot(c.dir) + c.push;
+                    (c, separation)
+                }),
+            _ => None,
+        };
+        sweeps.push(sweep);
+    }
+}
+
+/// Ask [`ContactHooks::restore_held`] for every moving paired body; returns whether one moved.
+///
+/// A restored body keeps the gather rule for long moves: `start` becomes the restored position
+/// when the remaining travel exceeds `budget`.
+fn restore_held<U, H: ContactHooks<U> + ?Sized>(
+    bodies: &mut [CollideBody<U>],
+    geoms: &[Option<Geom>],
+    pairs: &[(u32, u32)],
+    sweeps: &[Option<(PairContact, f32)>],
+    entry: &mut [Vec3],
+    budget: f32,
+    hooks: &mut H,
+) -> bool {
+    let mut any = false;
+    for (i, body) in bodies.iter_mut().enumerate() {
+        if !body.moving || geoms[i].is_none() {
+            continue;
+        }
+        let swept = pairs
+            .iter()
+            .zip(sweeps)
+            .any(|(&(a, b), sweep)| sweep.is_some() && (a as usize == i || b as usize == i));
+        let Some(held) = hooks.restore_held(i, body, swept) else {
+            continue;
+        };
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        if !(finite(held.position) && finite(held.velocity)) {
+            continue;
+        }
+        body.position = held.position;
+        body.velocity = held.velocity;
+        entry[i] = held.position;
+        let travel = body.position - body.start;
+        if travel.dot(travel) > budget * budget {
+            body.start = body.position;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Build the candidate list, apply `retention` and [`ContactHooks::select_contacts`], and write
+/// the resulting responses and dropped contacts to `scratch`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the selection reads the bodies, volumes, pairs, memos, settings and hooks, and writes the counters and scratch"
+)]
+fn select_contacts<U, H: ContactHooks<U> + ?Sized>(
+    bodies: &[CollideBody<U>],
+    geoms: &[Option<Geom>],
+    pairs: &[(u32, u32)],
+    memos: &mut [PairMemo],
+    params: &StepParams,
+    stats: &mut CollisionStats,
+    hooks: &mut H,
+    scratch: &mut ContactScratch,
+    retention: ContactRetention,
+) {
+    let every_pair = hooks.wants_candidates();
+    for (k, &(a, b)) in pairs.iter().enumerate() {
+        let (a, b) = (a as usize, b as usize);
+        let needed = every_pair || hooks.single_contact(&bodies[a]) || hooks.single_contact(&bodies[b]);
+        let contact = if needed {
+            scratch.sweeps[k]
+                .map(|(c, _)| c)
+                .filter(|c| c.push > params.response.slop)
+                .or_else(|| memo_contact(bodies, geoms, a, b, params, &mut memos[k], stats, &*hooks))
+        } else {
+            None
+        };
+        let response = scratch.responses[k];
+        let mut candidate = ContactCandidate {
+            a,
+            b,
+            contact,
+            impulse: 0.0,
+            closing: 0.0,
+            accepted: contact.is_some() && response.enabled,
+            response,
+        };
+        score(bodies, &mut candidate);
+        scratch.candidates.push(candidate);
+    }
+    if let ContactRetention::LastAccepted { rest_speed } = retention {
+        let list = &mut scratch.candidates;
+        retain_last_accepted(bodies, list, rest_speed, &*hooks, &mut scratch.retention);
+    }
+    if every_pair {
+        hooks.select_contacts(bodies, &mut scratch.candidates);
+    }
+    for (k, c) in scratch.candidates.iter().enumerate() {
+        scratch.responses[k] = c.response;
+        let (true, false, Some(contact)) = (c.accepted, c.response.enabled, c.contact) else {
+            continue;
+        };
+        let (a, b) = (pairs[k].0 as usize, pairs[k].1 as usize);
+        let first = FirstContact {
+            contact,
+            point: contact_point(bodies, geoms, a, b),
+        };
+        let ids = (bodies[a].id, bodies[b].id);
+        scratch.dropped.push(record_of(ids, first, c.closing, c.impulse));
+    }
+    sort_records(&mut scratch.dropped);
+}
+
 /// Resolve every contact among `bodies` once, in place.
 ///
 /// Each body's `position` is where its motion this step left it and `start` where the step began.
@@ -174,7 +354,10 @@ fn contact_point<U>(bodies: &[CollideBody<U>], geoms: &[Option<Geom>], ia: usize
 ///    [`ContactHooks::hull`]); one [`PairMemo`] per pair, with a separating-axis cache for the
 ///    first `max_separator_pairs` pairs.
 /// 4. **Sweeps.** [`ContactHooks::swept_overlap`] per pair, turned into a contact by
-///    [`ContactPolicy::direction`]; then [`ContactHooks::pair_response`] per pair.
+///    [`ContactPolicy::direction`]; [`ContactHooks::restore_held`] per moving body, and the
+///    sweeps once more if it restored one; then [`ContactHooks::pair_response`] per pair, and
+///    contact retention ([`ContactHooks::retention`], [`ContactHooks::select_contacts`]) when the
+///    hooks ask for it.
 /// 5. **Swept response.** Each pair with a sweep whose remaining crossing exceeds `slop` is pushed
 ///    back by the whole crossing ([`resolve_contact`] with `max_push` = the crossing).
 /// 6. **Solver.** `solver_passes` passes over every pair, then one more over the pairs with a
@@ -206,6 +389,8 @@ where
     let cp = &params.contact;
     scratch.records.clear();
     scratch.impacts.clear();
+    scratch.candidates.clear();
+    scratch.dropped.clear();
     scratch.pairs.clear();
 
     // Gather.
@@ -311,33 +496,23 @@ where
     }
 
     // Sweeps and pair responses.
-    scratch.sweeps.clear();
-    for (k, &(a, b)) in pairs.iter().enumerate() {
-        let (a, b) = (a as usize, b as usize);
-        let sweep = match (&geoms[a], &geoms[b]) {
-            (Some(ga), Some(gb)) => hooks
-                .swept_overlap((&bodies[a], ga), (&bodies[b], gb), &mut memos[k], params)
-                .map(|(normal, depth)| {
-                    let q = ContactQuery {
-                        a: (&bodies[a], ga),
-                        b: (&bodies[b], gb),
-                        salt: a + b,
-                        normal,
-                        depth,
-                    };
-                    let c = hooks.direction(&q, params);
-                    let separation = (bodies[b].position - bodies[a].position).dot(c.dir) + c.push;
-                    (c, separation)
-                }),
-            _ => None,
-        };
-        scratch.sweeps.push(sweep);
+    let sweeps = &mut scratch.sweeps;
+    sweep_pairs(bodies, &geoms, &pairs, &mut memos, params, hooks, sweeps);
+    if restore_held(bodies, &geoms, &pairs, sweeps, &mut scratch.entry, budget, hooks) {
+        // The memos stay valid: only positions changed, and they key on positions or shapes.
+        sweep_pairs(bodies, &geoms, &pairs, &mut memos, params, hooks, sweeps);
     }
     let base = rp.base_response();
     scratch.responses.clear();
     for &(a, b) in &pairs {
         let r = hooks.pair_response(&bodies[a as usize], &bodies[b as usize], base);
         scratch.responses.push(r);
+    }
+    let retention = hooks.retention();
+    if retention != ContactRetention::All || hooks.wants_candidates() {
+        select_contacts(
+            bodies, &geoms, &pairs, &mut memos, params, &mut stats, hooks, scratch, retention,
+        );
     }
     scratch.touching.clear();
     scratch.touching.resize(count, false);
@@ -416,12 +591,20 @@ where
     // Finish.
     for (k, &(a, b)) in pairs.iter().enumerate() {
         let (a, b) = (a as usize, b as usize);
+        let dropped = scratch
+            .candidates
+            .get(k)
+            .filter(|c| c.accepted && !c.response.enabled);
+        let (touching, impulse, removed_speed) = match dropped {
+            Some(c) => (true, c.impulse, c.closing),
+            None => (scratch.touching[k], scratch.impulses[k], scratch.closings[k]),
+        };
         let outcome = PairOutcome {
             a,
             b,
-            touching: scratch.touching[k],
-            impulse: scratch.impulses[k],
-            removed_speed: scratch.closings[k],
+            touching,
+            impulse,
+            removed_speed,
             response: scratch.responses[k],
         };
         hooks.on_pair(bodies, &outcome);
@@ -459,21 +642,10 @@ where
         let dir = first.contact.dir;
         let rel = scratch.before[a] - scratch.before[b];
         let closing_speed = det_max(rel.dot(dir), 0.0);
-        let (ida, idb) = (scratch.ids[a], scratch.ids[b]);
-        let (a_id, b_id, normal) = if ida <= idb {
-            (ida, idb, dir)
-        } else {
-            (idb, ida, -dir)
-        };
-        scratch.records.push(ContactRecord {
-            a: a_id,
-            b: b_id,
-            normal,
-            point: first.point,
-            penetration: first.contact.push,
-            closing_speed,
-            normal_impulse: scratch.impulses[k],
-        });
+        let ids = (scratch.ids[a], scratch.ids[b]);
+        scratch
+            .records
+            .push(record_of(ids, first, closing_speed, scratch.impulses[k]));
     }
     sort_records(&mut scratch.records);
     let pool = &mut scratch.pool;

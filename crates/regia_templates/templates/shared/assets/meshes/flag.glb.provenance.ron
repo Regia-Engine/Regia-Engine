@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/meshes/flag.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen",
+        seed: 0,
+        params_hash: "b3:7b17a81ec717230f9a6591cbbb6676e198cdfd31b11dfd76878eb81d7afb33b3",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:64cbcbd9c9245093bd9f06364f68bcababceaa2c01f00bb3f8f420fef9e5d4a8",
+)

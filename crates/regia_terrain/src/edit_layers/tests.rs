@@ -1418,3 +1418,74 @@ fn fill_weight_sample_base_target_preserves_named_layers() {
     assert_eq!(stack.layer(layer).expect("layer").weight_delta(0), weights);
     assert_eq!(stack.active(), None);
 }
+
+#[test]
+fn a_stroke_that_cannot_be_inverted_is_refused_and_changes_nothing() {
+    for blend in [EditLayerBlend::Add, EditLayerBlend::Set] {
+        let mut t = terrain();
+        let mut edits = TerrainEdits::default();
+        let mut stack = TerrainEditLayers::new(&t.map);
+        let id = stack.create("Faint", blend).expect("layer");
+        stack
+            .set(
+                id,
+                &EditLayerPatch {
+                    opacity: Some(1.0e-38),
+                    ..EditLayerPatch::default()
+                },
+            )
+            .expect("opacity");
+        let before = bits(&t.map);
+        let layers = layer_bits(&stack);
+        let undo = crate::apply_stroke(&mut t, None, &mut edits, &raise(10.0), &[centre()]).expect("stroke");
+        let mut world = World::new();
+        let entity = world.spawn((t, edits, stack)).id();
+        let err = absorb_world_stroke(&mut world, entity, None, undo).expect_err("not representable");
+        assert!(matches!(err, EditLayerError::File(_)), "{err}");
+        let map = &world.get::<Terrain>(entity).expect("terrain").map;
+        assert_eq!(bits(map), before, "{blend:?}: the refused stroke is reverted");
+        let stack = world.get::<TerrainEditLayers>(entity).expect("stack");
+        assert_eq!(
+            layer_bits(stack),
+            layers,
+            "{blend:?}: no layer sample was written"
+        );
+        let bytes = stack.to_bytes().expect("save");
+        TerrainEditLayers::from_bytes(&bytes, map).expect("the saved stack loads again");
+    }
+}
+
+#[test]
+fn a_stroke_on_a_terrain_without_an_edit_record_is_absorbed_or_reverted() {
+    for locked in [false, true] {
+        let mut t = terrain();
+        let mut stack = TerrainEditLayers::new(&t.map);
+        let id = stack.create("Hills", EditLayerBlend::Add).expect("layer");
+        stack
+            .set(
+                id,
+                &EditLayerPatch {
+                    locked: Some(locked),
+                    ..EditLayerPatch::default()
+                },
+            )
+            .expect("lock");
+        let before = bits(&t.map);
+        let mut scratch = TerrainEdits::default();
+        let undo = crate::apply_stroke(&mut t, None, &mut scratch, &raise(2.0), &[centre()]).expect("stroke");
+        let stroked = bits(&t.map);
+        let mut world = World::new();
+        let entity = world.spawn((t, stack)).id();
+        let result = absorb_world_stroke(&mut world, entity, None, undo);
+        let after = bits(&world.get::<Terrain>(entity).expect("terrain").map);
+        if locked {
+            assert_eq!(result.expect_err("locked").code(), "edit_layer_locked");
+            assert_eq!(after, before, "the refused stroke is reverted");
+        } else {
+            let (_, layer) = result.expect("absorbed");
+            assert!(!layer.expect("a layer record").is_empty());
+            assert_eq!(after, stroked);
+        }
+        assert!(world.get::<TerrainEdits>(entity).is_some());
+    }
+}

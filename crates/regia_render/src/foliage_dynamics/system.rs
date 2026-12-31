@@ -35,10 +35,19 @@ use super::contact::{
     posed_with_correction, rank_pushers, rest_contact, t2_tick,
 };
 
+use super::blowdown::{
+    BlowdownForest, FoliageBlowdownOverride, FoliageBlowdownState, FoliageForceSource, FoliageForceSources,
+    FoliageFractureRecord, PreparedForceFrame, SkeletalBlowdownStep, apply_skeletal_blowdown_tick,
+    blowdown_params, root_flaw_factor,
+};
 use super::bounds::{ClusterMotionTable, cull_radius, instance_mode_bounds};
 use super::pose::BonePose;
+use super::probe::FoliagePassProbe;
+#[cfg(test)]
+use super::runtime::bone_transforms;
 use super::runtime::{
-    BoneXform, ModalBank, PlantInput, RootFrame, SpeciesTable, TickClock, bone_transforms, quat_rotate, sub3,
+    AIR_DENSITY_KG_M3, BoneXform, ModalBank, PlantInput, PointForce, RootFrame, SpeciesTable, TickClock,
+    bone_transforms_with_plastic, displayed_angle, quat_rotate, raw_angle_vec, sub3,
 };
 use super::shadow_drift::FoliageShadowTrack;
 use super::t0::{
@@ -47,7 +56,7 @@ use super::t0::{
 use super::tiers::{FoliageDynamics, FoliageDynamicsState, TierCandidate, assign_tiers};
 use super::weather::{
     BreakDebris, PlantBreaks, PlantSnow, PlantWeather, StaticLoad, WeatherLoad, flaw_factor,
-    mode_point_shape, weathered_table, weathered_table_for_scales,
+    mode_point_shape, stress_ratio, weathered_table, weathered_table_for_scales,
 };
 use super::{MAX_WIND_SAMPLES, PlantDynamics};
 use crate::runtime::{MeshRenderer, SkinJoints};
@@ -223,6 +232,12 @@ struct PlantRun {
     prev_extra: Vec<[f32; 2]>,
     /// Per-mode weather frequency scales (`ω'_k / ω_k`) currently baked into `bank`'s table.
     weather_scale: Vec<f64>,
+    /// Permanent lean, flattening, felling, and fracture state (ADR-15928).
+    blowdown: FoliageBlowdownState,
+    /// Previous tick's root tilt quaternion `[x, y, z, w]` for tick interpolation.
+    prev_root_tilt: [f32; 4],
+    /// Previous tick's per-bone plastic angles for tick interpolation.
+    prev_bone_plastic: Vec<[f32; 2]>,
 }
 
 #[derive(Clone)]
@@ -237,6 +252,31 @@ struct MeshBoundsEntry {
     mesh: Arc<CpuMesh>,
     info: MeshBoundsInfo,
 }
+
+/// One limb joint's bend state observed on a fixed foliage dynamics tick when bend reporting
+/// is enabled on [`FoliageDynamicsRuntime`] (ADR-15931).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoliageBendSample {
+    /// The plant entity.
+    pub entity: Entity,
+    /// Fixed simulation tick on which the bend occurred.
+    pub tick: u64,
+    /// Bone index in the plant rig.
+    pub bone: u16,
+    /// World-space position of the bending joint pivot.
+    pub position: [f32; 3],
+    /// Displayed bend angle magnitude, radians.
+    pub bend_rad: f32,
+    /// Absolute rate of change of the bend angle over this tick, rad/s.
+    pub bend_rate_rad_s: f32,
+    /// Bending stress ratio (`σ / MOR`, non-negative).
+    pub stress_ratio: f32,
+    /// Joint radius, metres.
+    pub radius_m: f32,
+}
+
+/// Hard cap on undrained [`FoliageBendSample`]s so enabling reporting without draining stays bounded.
+const MAX_PENDING_BEND_SAMPLES: usize = 4096;
 
 /// A weather event of the foliage run time (spec 141 § 10.2-10.3, ADR-11116), drained by the
 /// host with [`FoliageDynamicsRuntime::take_weather_events`]: a snow shed's VFX burst, or a storm
@@ -296,6 +336,10 @@ pub struct FoliageDynamicsRuntime {
     t0_pairs: BTreeSet<(u64, u64)>,
     tier_fade_s: f32,
     events: Vec<FoliageWeatherEvent>,
+    /// Minimum bend angle (rad) to record in `bend_samples`; `None` disables bend reporting.
+    bend_report_threshold: Option<f32>,
+    /// Pending limb-bend samples collected on fixed T1 ticks.
+    bend_samples: Vec<FoliageBendSample>,
     snow_sheds: u64,
     break_count: u64,
     seed: u64,
@@ -305,6 +349,20 @@ pub struct FoliageDynamicsRuntime {
     /// Replicated hidden-bone sets keyed by `plant_key`, applied immediately to registered plants
     /// and inherited by plants registered later.
     replicated_hidden: BTreeMap<u64, Vec<u16>>,
+    /// Active external force sources synced from [`FoliageForceSources`] before each frame.
+    active_forces: FoliageForceSources,
+    /// Rich fracture records emitted by skeletal plants this frame (ADR-15928).
+    fracture_records: Vec<FoliageFractureRecord>,
+    /// Saved blowdown states loaded from ECS components before first plant registration.
+    pending_blowdown: BTreeMap<Entity, FoliageBlowdownState>,
+    /// Per-entity blowdown strength/yield overrides synced from [`FoliageBlowdownOverride`].
+    blowdown_overrides: BTreeMap<Entity, FoliageBlowdownOverride>,
+    /// Elapsed ticks integrated on the most recent frame (shared with `commit_foliage_blowdown`).
+    last_frame_ticks: u32,
+    /// Tick rate of the most recent frame.
+    last_frame_hz: f32,
+    /// Simulation tick of the most recent frame.
+    last_frame_tick: u64,
 }
 
 impl Default for FoliageDynamicsRuntime {
@@ -324,11 +382,20 @@ impl Default for FoliageDynamicsRuntime {
             t0_pairs: BTreeSet::new(),
             tier_fade_s: TIER_FADE_S,
             events: Vec::new(),
+            bend_report_threshold: None,
+            bend_samples: Vec::new(),
             snow_sheds: 0,
             break_count: 0,
             seed: WIND_DEFAULT_SEED,
             authoritative: true,
             replicated_hidden: BTreeMap::new(),
+            active_forces: FoliageForceSources::default(),
+            fracture_records: Vec::new(),
+            pending_blowdown: BTreeMap::new(),
+            blowdown_overrides: BTreeMap::new(),
+            last_frame_ticks: 0,
+            last_frame_hz: 60.0,
+            last_frame_tick: 0,
         }
     }
 }
@@ -585,6 +652,69 @@ impl FoliageDynamicsRuntime {
         std::mem::take(&mut self.events)
     }
 
+    /// Enables or disables per-tick limb-bend reporting for bones whose displayed bend angle
+    /// reaches at least `min_bend_rad` radians (`None` disables reporting at zero cost).
+    pub fn set_bend_report_threshold(&mut self, min_bend_rad: Option<f32>) {
+        self.bend_report_threshold = min_bend_rad.filter(|v| v.is_finite() && *v >= 0.0);
+        if self.bend_report_threshold.is_none() {
+            self.bend_samples.clear();
+        }
+    }
+
+    /// Current limb-bend reporting threshold in radians (`None` when disabled).
+    #[must_use]
+    pub fn bend_report_threshold(&self) -> Option<f32> {
+        self.bend_report_threshold
+    }
+
+    /// Takes the limb-bend samples collected since the last call, oldest tick first.
+    pub fn take_bend_samples(&mut self) -> Vec<FoliageBendSample> {
+        std::mem::take(&mut self.bend_samples)
+    }
+
+    /// Takes the rich fracture records emitted since the last call (for debris budget and audio
+    /// cue dispatch, ADR-15928), oldest first.
+    pub fn take_fracture_records(&mut self) -> Vec<FoliageFractureRecord> {
+        std::mem::take(&mut self.fracture_records)
+    }
+
+    /// Active external force sources currently mirrored into the plant solver.
+    pub fn active_forces(&self) -> &FoliageForceSources {
+        &self.active_forces
+    }
+
+    /// Replaces the mirrored external force sources directly (used by [`prepare_foliage_blowdown`]
+    /// and tests running [`update_foliage_dynamics`] standalone).
+    pub fn set_active_forces(&mut self, sources: FoliageForceSources) {
+        self.active_forces = sources;
+    }
+
+    /// The current bend, lean, flattening, felling, and fracture state of `entity`'s plant, if
+    /// registered.
+    pub fn plant_blowdown(&self, entity: Entity) -> Option<&FoliageBlowdownState> {
+        self.plants.get(&entity).map(|p| &p.blowdown)
+    }
+
+    /// Snapshot of every registered plant's blowdown state `(entity, plant_key, species_preset,
+    /// state)` in deterministic entity order.
+    pub fn blowdown_states(&self) -> Vec<(Entity, u64, String, FoliageBlowdownState)> {
+        self.plants
+            .iter()
+            .map(|(&entity, run)| {
+                let species = self
+                    .species
+                    .get(run.species)
+                    .map_or_else(|| "unknown".to_owned(), |(m, _)| m.preset.clone());
+                (entity, run.key, species, run.blowdown.clone())
+            })
+            .collect()
+    }
+
+    /// Iterates over `(entity, state)` for every registered plant.
+    pub(crate) fn iter_blowdown(&self) -> impl Iterator<Item = (Entity, &FoliageBlowdownState)> {
+        self.plants.iter().map(|(&e, run)| (e, &run.blowdown))
+    }
+
     /// Snow sheds so far.
     pub fn snow_sheds(&self) -> u64 {
         self.snow_sheds
@@ -636,7 +766,36 @@ impl FoliageDynamicsRuntime {
         if let Some(snow) = run.snow.as_mut() {
             snow.clear_hidden(&breaks.hidden);
         }
+        sync_blowdown_fracture(&mut run.blowdown, model, breaks, &debris);
         retune_plant_bank(run, model, base, sp, load);
+        let bone_idx = usize::from(debris.bone);
+        let root_radius = model.bones.first().map_or(0.05, |b| b.radius_m);
+        let bone_info = model.bones.get(bone_idx);
+        let is_trunk = bone_info.is_none_or(|b| {
+            b.parent == super::NO_PARENT || (b.depth <= 1 && b.radius_m >= 0.55 * root_radius)
+        });
+        let local_pivot = bone_info.map_or(debris.centroid, |b| b.pivot);
+        let rot = regia_core::math::Quat::from_xyzw(pose.1[0], pose.1[1], pose.1[2], pose.1[3]);
+        let world_pos = (regia_core::math::Vec3::from_array(pose.0)
+            + rot * regia_core::math::Vec3::from_array(local_pivot))
+        .to_array();
+        let size_m = bone_info.map_or(0.1, |b| (2.0 * b.radius_m).max(0.01));
+        self.fracture_records.push(FoliageFractureRecord {
+            entity: Some(entity),
+            forest_instance: None,
+            instance_key: key,
+            bone: debris.bone,
+            is_trunk,
+            position: world_pos,
+            size_m,
+            mass_kg: debris.mass_kg,
+            species: model.preset.clone(),
+            direction: [0.0, 1.0, 0.0],
+            velocity: [0.0; 3],
+            overload: debris.overload,
+            tick,
+            seed: key ^ tick.wrapping_mul(0x9e37_79b9) ^ u64::from(debris.bone),
+        });
         self.break_count += 1;
         self.events.push(FoliageWeatherEvent::Break {
             entity,
@@ -1322,6 +1481,102 @@ fn plant_input(
     input
 }
 
+/// Updates a plant's [`FoliageBlowdownState`] fracture bookkeeping from `breaks` and `debris`.
+fn sync_blowdown_fracture(
+    blowdown: &mut FoliageBlowdownState,
+    model: &PlantDynamics,
+    breaks: &PlantBreaks,
+    debris: &BreakDebris,
+) {
+    let bone_idx = usize::from(debris.bone);
+    let root_radius = model.bones.first().map_or(0.05, |b| b.radius_m);
+    let is_trunk = model
+        .bones
+        .get(bone_idx)
+        .is_none_or(|b| b.parent == super::NO_PARENT || (b.depth <= 1 && b.radius_m >= 0.55 * root_radius));
+    if is_trunk {
+        blowdown.trunk_fractured = true;
+    }
+    if !blowdown.fracture_joints.contains(&debris.bone) {
+        blowdown.fracture_joints.push(debris.bone);
+        blowdown.fracture_joints.sort_unstable();
+    }
+    blowdown.fractured_bones = breaks
+        .hidden
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| **h)
+        .map(|(i, _)| i as u16)
+        .collect();
+}
+
+/// The wind and external force sources (downwash cone, radial shock front) at a plant's sample
+/// points in its object axes on `tick`, plus any shock-blast point forces on its attached bones.
+fn plant_input_with_forces(
+    sp: &SpeciesTable,
+    gt: &GlobalTransform,
+    field: Option<&WindField>,
+    scene: Option<&SceneWind>,
+    forces: &PreparedForceFrame,
+    tick: u64,
+) -> (PlantInput, Vec<PointForce>, [[f32; 3]; MAX_WIND_SAMPLES]) {
+    let mut input = plant_input(sp, gt, field, scene, tick);
+    let mut extra_sample = [[0.0f32; 3]; MAX_WIND_SAMPLES];
+    if forces.is_empty() {
+        return (input, Vec::new(), extra_sample);
+    }
+    let axes = world_to_object_axes(gt);
+    let inv_half_rho = 1.0 / (0.5 * AIR_DENSITY_KG_M3);
+    let mut blast_points = Vec::new();
+    let mut sample_pressure = [[0.0f32; 3]; MAX_WIND_SAMPLES];
+    let mut any_blast = false;
+
+    for s in 0..sp.samples.min(MAX_WIND_SAMPLES) {
+        let p_world = gt.0.transform_point3(sp.sample_points[s].into()).to_array();
+        let ext = forces.sample(p_world);
+        if ext.velocity != [0.0; 3] {
+            let v_vec = Vec3::from(ext.velocity);
+            let local = [axes[0].dot(v_vec), axes[1].dot(v_vec), axes[2].dot(v_vec)];
+            if local.iter().all(|c| c.is_finite()) {
+                input.wind[s][0] += local[0];
+                input.wind[s][1] += local[1];
+                input.wind[s][2] += local[2];
+            }
+        }
+        if ext.blast_pressure_pa != [0.0; 3] {
+            let p_vec = Vec3::from(ext.blast_pressure_pa);
+            let p_loc = [axes[0].dot(p_vec), axes[1].dot(p_vec), axes[2].dot(p_vec)];
+            if p_loc.iter().all(|c| c.is_finite()) {
+                sample_pressure[s] = p_loc;
+                let cd_area = sp.sample_drag[s] * inv_half_rho;
+                extra_sample[s] = [p_loc[0] * cd_area, p_loc[1] * cd_area, p_loc[2] * cd_area];
+                any_blast = true;
+            }
+        }
+    }
+
+    if any_blast {
+        for b in 0..sp.bones {
+            let drag = sp.bone_drag[b];
+            let s = usize::from(sp.bone_sample[b]);
+            if drag <= 0.0 || s >= sp.samples {
+                continue;
+            }
+            let p_loc = sample_pressure[s];
+            if p_loc == [0.0; 3] {
+                continue;
+            }
+            let cd_area = drag * inv_half_rho;
+            blast_points.push(PointForce {
+                plant: 0,
+                bone: b as u16,
+                force: [p_loc[0] * cd_area, p_loc[1] * cd_area, p_loc[2] * cd_area],
+            });
+        }
+    }
+    (input, blast_points, extra_sample)
+}
+
 /// T0's field statistics from a plant's sampled wind (the mean at each sample point; the profile
 /// is already in the samples).
 fn t0_statistics(sp: &SpeciesTable, input: &PlantInput) -> T0Statistics {
@@ -1396,35 +1651,50 @@ fn t0_state(
     (q, qd)
 }
 
-/// T0's bones at the previous and the current tick (`times`, seconds).
+/// T0's bones at the previous and the current tick (`times`, seconds), applying any permanent
+/// root lean and per-bone plastic bend.
 fn t0_pair(
     sp: &SpeciesTable,
     modes: &[T0Mode],
     stats: &T0Statistics,
     root: [f32; 3],
     (handoff, ring): (Option<&T0Event>, &[T0Event]),
-    times: [f64; 2],
-    hz: f32,
+    (times, hz): ([f64; 2], f32),
+    (root_frame, plastic): (&RootFrame, &[[f32; 2]]),
 ) -> (Vec<BoneXform>, Vec<BoneXform>) {
     // The static residual `R·F` of the mean-wind loads (spec 141 § 3.3): the modes T0 draws
     // leave it out, the cooked residual carries it.
     let forces = t0_mean_forces(sp, stats);
     let at = |time: f64| {
         let q = t0_q(sp, modes, stats, root, (handoff, ring), time, hz);
-        bone_transforms(sp, &q, &forces[..sp.samples], &RootFrame::IDENTITY)
+        bone_transforms_with_plastic(sp, &q, &forces[..sp.samples], root_frame, plastic)
     };
     (at(times[0]), at(times[1]))
 }
 
-/// A T1 plant's bones at its two kept ticks.
-fn t1_pair(sp: &SpeciesTable, bank: &ModalBank) -> (Vec<BoneXform>, Vec<BoneXform>) {
+/// A T1 plant's bones at its two kept ticks, applying permanent root lean and per-bone plastic.
+fn t1_pair(
+    sp: &SpeciesTable,
+    bank: &ModalBank,
+    prev_root: &RootFrame,
+    cur_root: &RootFrame,
+    prev_plastic: &[[f32; 2]],
+    cur_plastic: &[[f32; 2]],
+) -> (Vec<BoneXform>, Vec<BoneXform>) {
     (
-        bone_transforms(sp, &bank.q(0, true), &bank.forces(0, true), &RootFrame::IDENTITY),
-        bone_transforms(
+        bone_transforms_with_plastic(
+            sp,
+            &bank.q(0, true),
+            &bank.forces(0, true),
+            prev_root,
+            prev_plastic,
+        ),
+        bone_transforms_with_plastic(
             sp,
             &bank.q(0, false),
             &bank.forces(0, false),
-            &RootFrame::IDENTITY,
+            cur_root,
+            cur_plastic,
         ),
     )
 }
@@ -1472,8 +1742,11 @@ struct T1StepEnv<'a> {
     gt: &'a GlobalTransform,
     field: Option<&'a WindField>,
     scene: Option<&'a SceneWind>,
+    force_frames: &'a [(u64, PreparedForceFrame)],
+    override_cfg: Option<FoliageBlowdownOverride>,
     tick: u64,
     ticks: u32,
+    dt: f32,
     seed: u64,
     authoritative: bool,
 }
@@ -1483,6 +1756,9 @@ struct T1WeatherOut<'a> {
     snow_sheds: &'a mut u64,
     break_count: &'a mut u64,
     events: &'a mut Vec<FoliageWeatherEvent>,
+    bend_threshold: Option<f32>,
+    bend_samples: &'a mut Vec<FoliageBendSample>,
+    fracture_records: &'a mut Vec<FoliageFractureRecord>,
 }
 
 /// The static weather load of a plant's remaining snow on its attached bones, along `down`.
@@ -1517,13 +1793,32 @@ fn t1_weather_prepare(run: &mut PlantRun, env: &T1StepEnv<'_>) {
     run.bank.set_static_load(0, load);
 }
 
-/// Snow shedding and (on authoritative processes) storm breaks after T1 tick `at`, with the drag
-/// table and static load updated before the next tick (spec 141 § 10.2-10.3, § 13). Running it
-/// per tick keeps sheds and breaks independent of how ticks group into render frames.
-fn t1_weather_tick(run: &mut PlantRun, env: &T1StepEnv<'_>, out: &mut T1WeatherOut<'_>, at: u64) {
+/// Snow shedding, blowdown plastic yielding/felling, and (on authoritative processes) storm /
+/// blast fractures after T1 tick `at`, with the drag table and static load updated before the next
+/// tick (spec 141 § 10.2-10.3, § 13; ADR-15928). Running it per tick keeps sheds, yielding, and
+/// breaks independent of how ticks group into render frames.
+fn t1_weather_tick(
+    run: &mut PlantRun,
+    env: &T1StepEnv<'_>,
+    out: &mut T1WeatherOut<'_>,
+    at: u64,
+    extra_sample_forces: &[[f32; 3]; MAX_WIND_SAMPLES],
+    has_external_forces: bool,
+) {
     let (model, sp, load) = (env.model, env.sp, env.load);
     let plant_sp = run.bank.species().first().cloned().unwrap_or_else(|| sp.clone());
     let (q, forces) = (run.bank.q(0, false), run.bank.forces(0, false));
+    let mut total_forces = forces;
+    for s in 0..plant_sp.samples.min(MAX_WIND_SAMPLES) {
+        total_forces[s] = [
+            forces[s][0] + extra_sample_forces[s][0],
+            forces[s][1] + extra_sample_forces[s][1],
+            forces[s][2] + extra_sample_forces[s][2],
+        ];
+    }
+    let raw_angles: Vec<[f32; 2]> = (0..plant_sp.bones)
+        .map(|b| raw_angle_vec(&plant_sp, b, &q, &total_forces))
+        .collect();
     let mut load_dirty = false;
     if let (Some(snow), Some(load)) = (run.snow.as_mut(), load) {
         let hidden = run.breaks.as_ref().map_or(&[][..], |b| &b.hidden[..]);
@@ -1543,22 +1838,71 @@ fn t1_weather_tick(run: &mut PlantRun, env: &T1StepEnv<'_>, out: &mut T1WeatherO
             }
         }
     }
+    let stem_flaw = flaw_factor(env.seed, run.key);
+    let root_flaw = root_flaw_factor(env.seed, run.key);
     if model.params.breakable && env.authoritative {
-        let key = run.key;
         let breaks = run
             .breaks
-            .get_or_insert_with(|| PlantBreaks::new(model, flaw_factor(env.seed, key)));
-        if let Some(debris) = breaks.check(model, &plant_sp, &q, &forces, at) {
+            .get_or_insert_with(|| PlantBreaks::new(model, stem_flaw));
+        let strength_scale = env.override_cfg.map_or(1.0, |o| o.stem_strength_scale);
+        let broke = if has_external_forces || (strength_scale - 1.0).abs() > 1.0e-5 {
+            let mags: Vec<f32> = raw_angles.iter().map(|a| a[0].hypot(a[1])).collect();
+            breaks.check_with_angles(model, &mags, strength_scale, at)
+        } else {
+            breaks.check(model, &plant_sp, &q, &forces, at)
+        };
+        if let Some(debris) = broke {
             *out.break_count += 1;
             if let Some(snow) = run.snow.as_mut() {
                 snow.clear_hidden(&breaks.hidden);
             }
+            sync_blowdown_fracture(&mut run.blowdown, model, breaks, &debris);
             load_dirty = true;
             let (_, rotation, translation) = env.gt.0.to_scale_rotation_translation();
             let v_obj = subtree_velocity(model, &plant_sp, &run.bank, &run.weather_scale, &debris);
             let velocity = env.gt.0.transform_vector3(v_obj.into()).to_array();
+            let bone_idx = usize::from(debris.bone);
+            let bone_info = model.bones.get(bone_idx);
+            let root_radius = model.bones.first().map_or(0.05, |b| b.radius_m);
+            let is_trunk = bone_info.is_none_or(|b| {
+                b.parent == super::NO_PARENT || (b.depth <= 1 && b.radius_m >= 0.55 * root_radius)
+            });
+            let local_pivot = bone_info.map_or(debris.centroid, |b| b.pivot);
+            let world_pos = env.gt.0.transform_point3(Vec3::from(local_pivot)).to_array();
+            let size_m = bone_info.map_or(0.1, |b| (2.0 * b.radius_m).max(0.01));
+            // Estimate outward push direction from combined sample forces or velocity.
+            let mut fsum = [0.0f32; 3];
+            for f in total_forces.iter().take(plant_sp.samples) {
+                fsum[0] += f[0];
+                fsum[1] += f[1];
+                fsum[2] += f[2];
+            }
+            let dir_w = env.gt.0.transform_vector3(Vec3::from(fsum));
+            let direction = if dir_w.length_squared() > 1.0e-8 {
+                dir_w.normalize().to_array()
+            } else if Vec3::from(velocity).length_squared() > 1.0e-8 {
+                Vec3::from(velocity).normalize().to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            };
             // The broken subtree no longer catches wind or adds weather mass on the next tick.
             retune_plant_bank(run, model, env.base, sp, load);
+            out.fracture_records.push(FoliageFractureRecord {
+                entity: Some(env.entity),
+                forest_instance: None,
+                instance_key: run.key,
+                bone: debris.bone,
+                is_trunk,
+                position: world_pos,
+                size_m,
+                mass_kg: debris.mass_kg,
+                species: model.preset.clone(),
+                direction,
+                velocity,
+                overload: debris.overload,
+                tick: at,
+                seed: run.key ^ at.wrapping_mul(0x9e37_79b9) ^ u64::from(debris.bone),
+            });
             out.events.push(FoliageWeatherEvent::Break {
                 entity: env.entity,
                 debris,
@@ -1568,9 +1912,67 @@ fn t1_weather_tick(run: &mut PlantRun, env: &T1StepEnv<'_>, out: &mut T1WeatherO
             });
         }
     }
+    let hidden = run.breaks.as_ref().map_or(&[][..], |b| &b.hidden[..]);
+    if has_external_forces || run.blowdown.is_damaged() || env.override_cfg.is_some() {
+        apply_skeletal_blowdown_tick(
+            &mut run.blowdown,
+            &SkeletalBlowdownStep {
+                model,
+                raw_angles: &raw_angles,
+                sample_forces: &total_forces[..plant_sp.samples],
+                hidden,
+                stem_flaw,
+                root_flaw,
+                override_cfg: env.override_cfg,
+                dt: env.dt,
+            },
+        );
+    } else {
+        // Track elastic bend readback even under ambient wind without altering intact pose.
+        let mut max_angle = 0.0f32;
+        for (b, a) in raw_angles.iter().enumerate() {
+            if hidden.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            max_angle = max_angle.max(a[0].hypot(a[1]));
+        }
+        let max_lean = blowdown_params(&model.preset).max_lean_rad;
+        run.blowdown.current_bend_rad = (run.blowdown.lean_angle_rad() + max_angle).min(max_lean);
+    }
     if load_dirty {
         let load = t1_static_load(env, run.snow.as_ref(), run.breaks.as_ref(), &run.weather_scale);
         run.bank.set_static_load(0, load);
+    }
+    if let Some(min_bend) = out.bend_threshold
+        && out.bend_samples.len() < MAX_PENDING_BEND_SAMPLES
+    {
+        let hidden = run.breaks.as_ref().map_or(&[][..], |b| &b.hidden[..]);
+        let q_prev = run.bank.q(0, true);
+        let f_prev = run.bank.forces(0, true);
+        let inv_dt = 1.0 / plant_sp.dt.max(1.0e-6);
+        for (b, bone) in model.bones.iter().enumerate() {
+            if hidden.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            let angle = displayed_angle(&plant_sp, b, &q, &forces);
+            if angle >= min_bend {
+                let prev_angle = displayed_angle(&plant_sp, b, &q_prev, &f_prev);
+                let position = env.gt.0.transform_point3(bone.pivot.into()).to_array();
+                out.bend_samples.push(FoliageBendSample {
+                    entity: env.entity,
+                    tick: at,
+                    bone: b as u16,
+                    position,
+                    bend_rad: angle,
+                    bend_rate_rad_s: (angle - prev_angle).abs() * inv_dt,
+                    stress_ratio: stress_ratio(model, b, angle),
+                    radius_m: bone.radius_m,
+                });
+                if out.bend_samples.len() >= MAX_PENDING_BEND_SAMPLES {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -1581,11 +1983,19 @@ fn step_t1_ticks(run: &mut PlantRun, env: &T1StepEnv<'_>, out: &mut T1WeatherOut
     t1_weather_prepare(run, env);
     let mut last = None;
     for k in 0..env.ticks {
+        if k + 1 == env.ticks {
+            run.prev_root_tilt = run.blowdown.root_tilt_quat();
+            run.prev_bone_plastic.clone_from(&run.blowdown.bone_plastic);
+        }
         let at = env.tick + 1 - u64::from(env.ticks - k);
-        let input = plant_input(env.sp, env.gt, env.field, env.scene, at);
-        run.bank.step(&[input], &[]);
+        let empty = PreparedForceFrame::default();
+        let forces = env.force_frames.get(k as usize).map_or(&empty, |(_, f)| f);
+        let plant_sp = run.bank.species().first().unwrap_or(env.sp);
+        let (input, blast_points, extra_sample) =
+            plant_input_with_forces(plant_sp, env.gt, env.field, env.scene, forces, at);
+        run.bank.step(&[input], &blast_points);
         last = Some(input);
-        t1_weather_tick(run, env, out, at);
+        t1_weather_tick(run, env, out, at, &extra_sample, !forces.is_empty());
     }
     last
 }
@@ -1710,7 +2120,8 @@ pub fn update_foliage_dynamics(
     mut state: ResMut<FoliageDynamicsState>,
     mut offered: ResMut<FoliagePushers>,
     mut synthetic: ResMut<FoliageSyntheticPushers>,
-    mut contact_state: ResMut<FoliageContactState>,
+    // Paired to stay within a system's 16 parameters.
+    (mut contact_state, probe): (ResMut<FoliageContactState>, Option<ResMut<FoliagePassProbe>>),
     field: Option<Res<WindField>>,
     scene: Option<Res<SceneWind>>,
     surface: Option<Res<SurfaceWeather>>,
@@ -1728,6 +2139,7 @@ pub fn update_foliage_dynamics(
     orphans: Query<Entity, (With<FoliageOwnedSkin>, Without<FoliageDynamics>)>,
 ) {
     let _span = tracing::info_span!("foliage_dynamics::update", plants = plants.iter().len()).entered();
+    let started = std::time::Instant::now();
     for e in &orphans {
         commands
             .entity(e)
@@ -1756,6 +2168,20 @@ pub fn update_foliage_dynamics(
         rt.clock.seed_if_unset(0);
     }
     let ticks = rt.clock.advance(clock.tick);
+    rt.last_frame_ticks = ticks;
+    rt.last_frame_hz = hz;
+    rt.last_frame_tick = clock.tick;
+    let force_frames: Vec<(u64, PreparedForceFrame)> = (0..ticks)
+        .map(|k| {
+            let tick = clock.tick + 1 - u64::from(ticks - k);
+            (tick, rt.active_forces.prepare(tick, hz))
+        })
+        .collect();
+    let cur_force_frame = if let Some((_, last)) = force_frames.last() {
+        last.clone()
+    } else {
+        rt.active_forces.prepare(clock.tick, hz)
+    };
     let budget = state.budget();
     let t0_limit = (state.config.t0_modes as usize).min(T0_MAX_MODES);
     // A tier with no T1 modes still keeps a bank as wide as T0 for the promotion seed.
@@ -1851,19 +2277,42 @@ pub fn update_foliage_dynamics(
         let load_sp = rt.loads[species].as_ref();
         let key = plant_key(gt.translation().to_array());
         let cached_hidden = rt.replicated_hidden.get(&key);
+        let saved_blowdown = if !rt.plants.contains_key(&e) {
+            rt.pending_blowdown.remove(&e)
+        } else {
+            None
+        };
         let seed = rt.seed;
         let table = &rt.contact_tables[species];
         let run = rt.plants.entry(e).or_insert_with(|| {
-            // A plant registered after the server replicated its breaks starts broken.
-            let breaks = cached_hidden.map(|hidden| {
+            // A plant registered after the server replicated its breaks or loaded from a saved
+            // aftermath starts with those bones hidden.
+            let has_saved_breaks = saved_blowdown
+                .as_ref()
+                .is_some_and(|b| !b.fractured_bones.is_empty());
+            let breaks = if cached_hidden.is_some() || has_saved_breaks {
                 let mut pb = PlantBreaks::new(&model.0, flaw_factor(seed, key));
-                for &b in hidden {
-                    if let Some(slot) = pb.hidden.get_mut(usize::from(b)) {
-                        *slot = true;
+                if let Some(hidden) = cached_hidden {
+                    for &b in hidden {
+                        if let Some(slot) = pb.hidden.get_mut(usize::from(b)) {
+                            *slot = true;
+                        }
                     }
                 }
-                pb
-            });
+                if let Some(saved) = saved_blowdown.as_ref() {
+                    for &b in &saved.fractured_bones {
+                        if let Some(slot) = pb.hidden.get_mut(usize::from(b)) {
+                            *slot = true;
+                        }
+                    }
+                }
+                Some(pb)
+            } else {
+                None
+            };
+            let blowdown = saved_blowdown.unwrap_or_default();
+            let prev_root_tilt = blowdown.root_tilt_quat();
+            let prev_bone_plastic = blowdown.bone_plastic.clone();
             let (bank_table, weather_scale) =
                 plant_table_for(&model.0, base_sp, sp, load_sp, breaks.as_ref());
             PlantRun {
@@ -1882,6 +2331,9 @@ pub fn update_foliage_dynamics(
                 t2_slot: false,
                 prev_extra: Vec::new(),
                 weather_scale,
+                blowdown,
+                prev_root_tilt,
+                prev_bone_plastic,
             }
         });
         let root = gt.translation();
@@ -1970,6 +2422,12 @@ pub fn update_foliage_dynamics(
     let now_s = t - (t - prev_t) * f64::from(1.0 - frac);
     let fade_s = f64::from(rt.tier_fade_s);
     let mut fading = 0u32;
+    // The per-pass probe's counts (spec 141 § 15).
+    let mut wind_samples = 0u32;
+    let mut modal_steps = 0u32;
+    let mut palettes = 0u32;
+    let mut palettes_changed = 0u32;
+    let mut tracks_moving = 0u32;
     for (i, (e, gt, bounds_info)) in entities.iter().enumerate() {
         let Some(run) = rt.plants.get_mut(e) else {
             continue;
@@ -2016,13 +2474,22 @@ pub fn update_foliage_dynamics(
         // plant's own hand-off (the gust and impulse rings are not fed to the CPU mirror yet).
         // A T1 plant that stays T1 needs none of it.
         let (stats, t0) = if !to_t1 || !run.t1 {
-            let input = plant_input(sp, gt, field.as_deref(), scene.as_deref(), clock.tick);
+            let (input, _, _) = plant_input_with_forces(
+                sp,
+                gt,
+                field.as_deref(),
+                scene.as_deref(),
+                &cur_force_frame,
+                clock.tick,
+            );
+            wind_samples += 1;
             let stats = t0_statistics(sp, &input);
             let t0 = t0_modes_limited(sp, &stats, t0_limit);
             (stats, t0)
         } else {
             (T0Statistics::default(), Vec::new())
         };
+        let override_cfg = rt.blowdown_overrides.get(e).copied();
         // What the plant showed under its old tier on this frame (only on a switch, and only if
         // it has drawn before), with any fade still running.
         let mut old_palette = None;
@@ -2035,14 +2502,18 @@ pub fn update_foliage_dynamics(
             let promoted = !run.t1;
             if promoted {
                 if run.shown {
+                    let old_root = RootFrame {
+                        translation: [0.0; 3],
+                        tilt: run.blowdown.root_tilt_quat(),
+                    };
                     let (p, c) = t0_pair(
                         sp,
                         &t0,
                         &stats,
                         root,
                         (run.handoff.as_ref(), &ring0),
-                        [prev_t, t],
-                        hz,
+                        ([prev_t, t], hz),
+                        (&old_root, &run.blowdown.bone_plastic),
                     );
                     old_palette = Some(interpolated_palette(sp, &p, &c, clock.fraction));
                 }
@@ -2087,8 +2558,11 @@ pub fn update_foliage_dynamics(
                 gt,
                 field: field.as_deref(),
                 scene: scene.as_deref(),
+                force_frames: &force_frames,
+                override_cfg,
                 tick: clock.tick,
                 ticks,
+                dt,
                 seed: rt.seed,
                 authoritative: rt.authoritative,
             };
@@ -2096,6 +2570,9 @@ pub fn update_foliage_dynamics(
                 snow_sheds: &mut rt.snow_sheds,
                 break_count: &mut rt.break_count,
                 events: &mut rt.events,
+                bend_threshold: rt.bend_report_threshold,
+                bend_samples: &mut rt.bend_samples,
+                fracture_records: &mut rt.fracture_records,
             };
             t1_weather_prepare(run, &env);
             // A plant holding a correction counts as contacted, so it keeps its slot while it
@@ -2117,10 +2594,20 @@ pub fn update_foliage_dynamics(
             run.t2_slot = t2;
             let mut last_t2 = None;
             let mut last_input = None;
+            let empty_forces = PreparedForceFrame::default();
             for k in 0..ticks {
+                if k + 1 == ticks {
+                    run.prev_root_tilt = run.blowdown.root_tilt_quat();
+                    run.prev_bone_plastic.clone_from(&run.blowdown.bone_plastic);
+                }
                 let tick = clock.tick + 1 - u64::from(ticks - k);
                 let back = (ticks - 1 - k) as f32 * dt;
-                let input = plant_input(sp, gt, field.as_deref(), scene.as_deref(), tick);
+                let forces_k = force_frames.get(k as usize).map_or(&empty_forces, |(_, f)| f);
+                let plant_sp = run.bank.species().first().unwrap_or(sp);
+                let (input, blast_points, extra_sample) =
+                    plant_input_with_forces(plant_sp, gt, field.as_deref(), scene.as_deref(), forces_k, tick);
+                wind_samples += 1;
+                modal_steps += 1;
                 last_input = Some(input);
                 let to_object = gt.0.inverse();
                 let scale = gt.0.matrix3.determinant().abs().cbrt().max(1e-6);
@@ -2131,7 +2618,7 @@ pub fn update_foliage_dynamics(
                     .collect();
                 if run.t2_slot {
                     run.prev_extra = run.t2.extra();
-                    run.bank.step(&[input], &[]);
+                    run.bank.step(&[input], &blast_points);
                     last_t2 = Some(t2_tick(
                         sp,
                         table,
@@ -2142,7 +2629,7 @@ pub fn update_foliage_dynamics(
                         &RootFrame::IDENTITY,
                     ));
                 } else {
-                    let mut points = Vec::new();
+                    let mut points = blast_points;
                     for (li, lp) in locals.iter().enumerate() {
                         if near.pushers[li].2.is_none() {
                             continue;
@@ -2177,7 +2664,7 @@ pub fn update_foliage_dynamics(
                     }
                     run.bank.step(&[input], &points);
                 }
-                t1_weather_tick(run, &env, &mut wout, tick);
+                t1_weather_tick(run, &env, &mut wout, tick, &extra_sample, !forces_k.is_empty());
             }
             if let Some(out) = last_t2 {
                 pass_through += out.pass_through;
@@ -2224,15 +2711,24 @@ pub fn update_foliage_dynamics(
             if let Some(input) = last_input {
                 sampled = Some(t0_statistics(sp, &input));
             }
+            let prev_root = RootFrame {
+                translation: [0.0; 3],
+                tilt: run.prev_root_tilt,
+            };
+            let cur_root = RootFrame {
+                translation: [0.0; 3],
+                tilt: run.blowdown.root_tilt_quat(),
+            };
             if promoted {
                 // T1's velocity over its first tick, with this tick's forces on both ends (the
                 // gap between T1's instantaneous loads and T0's mean-wind residual appears in the
                 // position offset, not as a velocity).
-                new_prev = Some(bone_transforms(
+                new_prev = Some(bone_transforms_with_plastic(
                     sp,
                     &run.bank.q(0, true),
                     &run.bank.forces(0, false),
-                    &RootFrame::IDENTITY,
+                    &prev_root,
+                    &run.prev_bone_plastic,
                 ));
             }
             // A bank that has integrated at most one tick still has zeros in the previous
@@ -2246,36 +2742,45 @@ pub fn update_foliage_dynamics(
                 run.bank.forces(0, true)
             };
             if run.t2_slot {
-                let extra = run.t2.extra();
-                let prev_extra = if run.prev_extra.len() == sp.bones {
+                let mut extra = run.t2.extra();
+                let mut prev_extra = if run.prev_extra.len() == sp.bones {
                     run.prev_extra.clone()
                 } else {
                     extra.clone()
                 };
+                for (e_slot, &p) in extra.iter_mut().zip(&run.blowdown.bone_plastic) {
+                    e_slot[0] += p[0];
+                    e_slot[1] += p[1];
+                }
+                for (e_slot, &p) in prev_extra.iter_mut().zip(&run.prev_bone_plastic) {
+                    e_slot[0] += p[0];
+                    e_slot[1] += p[1];
+                }
                 (
-                    posed_with_correction(
-                        sp,
-                        &run.bank.q(0, true),
-                        &prev_forces,
-                        &prev_extra,
-                        &RootFrame::IDENTITY,
-                    ),
+                    posed_with_correction(sp, &run.bank.q(0, true), &prev_forces, &prev_extra, &prev_root),
                     posed_with_correction(
                         sp,
                         &run.bank.q(0, false),
                         &run.bank.forces(0, false),
                         &extra,
-                        &RootFrame::IDENTITY,
+                        &cur_root,
                     ),
                 )
             } else {
                 (
-                    bone_transforms(sp, &run.bank.q(0, true), &prev_forces, &RootFrame::IDENTITY),
-                    bone_transforms(
+                    bone_transforms_with_plastic(
+                        sp,
+                        &run.bank.q(0, true),
+                        &prev_forces,
+                        &prev_root,
+                        &run.prev_bone_plastic,
+                    ),
+                    bone_transforms_with_plastic(
                         sp,
                         &run.bank.q(0, false),
                         &run.bank.forces(0, false),
-                        &RootFrame::IDENTITY,
+                        &cur_root,
+                        &run.blowdown.bone_plastic,
                     ),
                 )
             }
@@ -2296,8 +2801,11 @@ pub fn update_foliage_dynamics(
                     gt,
                     field: field.as_deref(),
                     scene: scene.as_deref(),
+                    force_frames: &force_frames,
+                    override_cfg,
                     tick: clock.tick,
                     ticks,
+                    dt,
                     seed: rt.seed,
                     authoritative: rt.authoritative,
                 };
@@ -2305,11 +2813,31 @@ pub fn update_foliage_dynamics(
                     snow_sheds: &mut rt.snow_sheds,
                     break_count: &mut rt.break_count,
                     events: &mut rt.events,
+                    bend_threshold: rt.bend_report_threshold,
+                    bend_samples: &mut rt.bend_samples,
+                    fracture_records: &mut rt.fracture_records,
                 };
                 if let Some(input) = step_t1_ticks(run, &env, &mut out) {
                     sampled = Some(t0_statistics(sp, &input));
                 }
-                let (p, c) = t1_pair(sp, &run.bank);
+                wind_samples += ticks;
+                modal_steps += ticks;
+                let prev_root = RootFrame {
+                    translation: [0.0; 3],
+                    tilt: run.prev_root_tilt,
+                };
+                let cur_root = RootFrame {
+                    translation: [0.0; 3],
+                    tilt: run.blowdown.root_tilt_quat(),
+                };
+                let (p, c) = t1_pair(
+                    sp,
+                    &run.bank,
+                    &prev_root,
+                    &cur_root,
+                    &run.prev_bone_plastic,
+                    &run.blowdown.bone_plastic,
+                );
                 if run.shown {
                     old_palette = Some(interpolated_palette(sp, &p, &c, clock.fraction));
                 }
@@ -2342,18 +2870,68 @@ pub fn update_foliage_dynamics(
                     hz,
                 );
                 let forces = t0_mean_forces(sp, &prev_stats);
-                new_prev = Some(bone_transforms(
+                new_prev = Some(bone_transforms_with_plastic(
                     sp,
                     &qp,
                     &forces[..sp.samples],
-                    &RootFrame::IDENTITY,
+                    &cur_root,
+                    &run.blowdown.bone_plastic,
                 ));
                 run.handoff = Some(handoff);
             }
+            let was_t1 = run.t1;
             run.t1 = false;
             if run.t2_slot {
                 run.t2 = T2State::new(sp.bones);
                 run.t2_slot = false;
+            }
+            let mut t0_stepped = was_t1;
+            if !was_t1 && ticks > 0 && !rt.active_forces.is_empty() {
+                let scale = gt.0.matrix3.determinant().abs().cbrt().max(1e-6);
+                let cyl = model_arc.cylinder;
+                let base_w = gt.0.transform_point3(Vec3::from(cyl.base)).to_array();
+                let center_w = [base_w[0], base_w[1] + 0.5 * cyl.height * scale, base_w[2]];
+                let reach_w = (cyl.radius + cyl.height) * scale;
+                if force_frames
+                    .iter()
+                    .any(|(_, f)| f.affects_sphere(center_w, reach_w))
+                {
+                    let env = T1StepEnv {
+                        entity: *e,
+                        model: model_arc,
+                        base: &rt.base[run.species],
+                        sp,
+                        load: rt.loads[run.species].as_ref(),
+                        gt,
+                        field: field.as_deref(),
+                        scene: scene.as_deref(),
+                        force_frames: &force_frames,
+                        override_cfg,
+                        tick: clock.tick,
+                        ticks,
+                        dt,
+                        seed: rt.seed,
+                        authoritative: rt.authoritative,
+                    };
+                    let mut out = T1WeatherOut {
+                        snow_sheds: &mut rt.snow_sheds,
+                        break_count: &mut rt.break_count,
+                        events: &mut rt.events,
+                        bend_threshold: rt.bend_report_threshold,
+                        bend_samples: &mut rt.bend_samples,
+                        fracture_records: &mut rt.fracture_records,
+                    };
+                    let _ = step_t1_ticks(run, &env, &mut out);
+                    t0_stepped = true;
+                }
+            }
+            if !t0_stepped && run.blowdown.felled && ticks > 0 {
+                let max_lean = blowdown_params(&model_arc.preset).max_lean_rad;
+                for _ in 0..ticks {
+                    run.blowdown
+                        .advance_felling(model_arc.cylinder.height, max_lean, dt);
+                }
+                run.blowdown.current_bend_rad = run.blowdown.lean_angle_rad();
             }
             // A contact on a T0 plant is an impulse event at the plant (spec 141 § 4.5 part 3), once
             // per contact start, on every backend.
@@ -2393,6 +2971,7 @@ pub fn update_foliage_dynamics(
                     });
                 }
             }
+            modal_steps += 1;
             // This frame's ring, its new contact impulses included.
             let ring1: Vec<T0Event> = rt.t0_events.events_at(root[0], root[2]).to_vec();
             if let Some(T0Event::Handoff { tick, .. }) = run.handoff
@@ -2400,14 +2979,18 @@ pub fn update_foliage_dynamics(
             {
                 run.handoff = None;
             }
+            let t0_root = RootFrame {
+                translation: [0.0; 3],
+                tilt: run.blowdown.root_tilt_quat(),
+            };
             t0_pair(
                 sp,
                 &t0,
                 &stats,
                 root,
                 (run.handoff.as_ref(), &ring1),
-                [prev_t, t],
-                hz,
+                ([prev_t, t], hz),
+                (&t0_root, &run.blowdown.bone_plastic),
             )
         };
         let raw = interpolated_palette(sp, &prev, &cur, clock.fraction);
@@ -2494,6 +3077,8 @@ pub fn update_foliage_dynamics(
             }
             r as f32
         });
+        palettes += 1;
+        tracks_moving += u32::from(radius_m.is_finite() && radius_m > 0.0);
         let shadow_track = FoliageShadowTrack {
             q: disp_q,
             mode_bounds: Arc::clone(mode_bounds),
@@ -2513,6 +3098,7 @@ pub fn update_foliage_dynamics(
                 let same: &[u8] = bytemuck::cast_slice(&skin.palette);
                 if same != bytemuck::cast_slice::<JointMatrix, u8>(&palette) {
                     skin.palette = palette;
+                    palettes_changed += 1;
                 }
                 match track {
                     Some(mut existing) => *existing = shadow_track,
@@ -2522,6 +3108,7 @@ pub fn update_foliage_dynamics(
                 }
             }
             Err(_) => {
+                palettes_changed += 1;
                 commands
                     .entity(*e)
                     .insert((SkinJoints { palette }, FoliageOwnedSkin, shadow_track));
@@ -2554,20 +3141,34 @@ pub fn update_foliage_dynamics(
     state.counts.dropped_contacts = dropped_pairs;
     state.counts.t2 = rt.plants.values().filter(|p| p.t2_slot).count() as u32;
     state.counts.pass_through = pass_through;
+    if let Some(mut probe) = probe {
+        let frame = probe.frame;
+        probe.wind.record(frame, wind_samples, wind_samples);
+        probe.pushers.record(frame, kept.len() as u32, kept.len() as u32);
+        probe.modal.record(frame, modal_steps, modal_steps);
+        probe.bones.record(frame, palettes, palettes_changed);
+        probe.contact.record(frame, pairs, records.len() as u32);
+        probe.bounds.record(frame, palettes, tracks_moving);
+        probe.update_cpu_ms = started.elapsed().as_secs_f32() * 1000.0;
+        probe.completed = frame;
+    }
     // A frame without a fixed tick (a paused game, a render rate above the tick rate) handles no
     // T1 or T2 contact: the state keeps the last tick's, as `FoliageContactState` states, so a
     // reader between ticks sees what that tick did instead of an empty list. The frame's T0
     // contact starts join them; the CPU mirror, the ranking and the reactions stay per frame (a
     // reaction is applied once, on the frame that produced it).
-    if ticks == 0 {
+    let tick = if ticks == 0 {
         records.extend(contact_state.contacts.iter().filter(|r| r.tier != 0).copied());
         debug = std::mem::take(&mut contact_state.debug);
-    }
+        contact_state.tick
+    } else {
+        clock.tick
+    };
     records.sort_by_key(|r| (r.plant, r.pusher));
     cpu_records.sort_by_key(|r| (r.plant, r.pusher));
     debug.sort_by_key(|d| d.plant);
     *contact_state = FoliageContactState {
-        tick: clock.tick,
+        tick,
         contacts: records,
         cpu_contacts: cpu_records,
         reactions: reactions.into_values().collect(),
@@ -2577,6 +3178,107 @@ pub fn update_foliage_dynamics(
     synthetic.advance(ticks, dt);
 }
 
+/// Query item for [`prepare_foliage_blowdown`].
+pub type BlowdownPlantRow<'a> = (
+    Entity,
+    Option<&'a FoliageBlowdownState>,
+    Option<&'a FoliageBlowdownOverride>,
+);
+
+/// `PostUpdate` system (after transform propagation, before [`update_foliage_dynamics`]):
+/// mirrors [`FoliageForceSource`] components and `follow_entity` transforms into
+/// [`FoliageForceSources`] and [`FoliageDynamicsRuntime`], and ingests saved
+/// [`FoliageBlowdownState`] and [`FoliageBlowdownOverride`] components (ADR-15928).
+pub fn prepare_foliage_blowdown(
+    mut sources: ResMut<FoliageForceSources>,
+    mut runtime: ResMut<FoliageDynamicsRuntime>,
+    source_comps: Query<(Entity, &GlobalTransform, &FoliageForceSource)>,
+    transforms: Query<&GlobalTransform>,
+    plants: Query<BlowdownPlantRow<'_>, With<FoliageDynamics>>,
+) {
+    let _span = tracing::debug_span!("foliage_blowdown::prepare").entered();
+    let comps: Vec<(Entity, [f32; 3], regia_core::math::Quat, FoliageForceSource)> = source_comps
+        .iter()
+        .map(|(entity, gt, src)| {
+            let (_, rot, pos) = gt.0.to_scale_rotation_translation();
+            (entity, pos.to_array(), rot, *src)
+        })
+        .collect();
+    sources.sync_entities(comps, |target| {
+        transforms.get(target).ok().map(|gt| {
+            let (_, rot, pos) = gt.0.to_scale_rotation_translation();
+            (pos.to_array(), rot)
+        })
+    });
+    runtime.active_forces = sources.clone();
+
+    runtime.blowdown_overrides.clear();
+    for (entity, state, ov) in &plants {
+        if let Some(ov) = ov {
+            runtime.blowdown_overrides.insert(entity, *ov);
+        }
+        if let Some(saved) = state
+            && !runtime.plants.contains_key(&entity)
+        {
+            runtime.pending_blowdown.insert(entity, saved.clone());
+        }
+    }
+}
+
+/// `PostUpdate` system (after [`update_foliage_dynamics`]): writes updated
+/// [`FoliageBlowdownState`] back onto ECS plant entities (so scene and demo saves persist
+/// permanent lean, flattening, and fracture state) and advances [`BlowdownForest`] for the
+/// frame's elapsed fixed ticks (ADR-15928).
+pub fn commit_foliage_blowdown(
+    mut commands: Commands,
+    runtime: Res<FoliageDynamicsRuntime>,
+    sources: Option<Res<FoliageForceSources>>,
+    field: Option<Res<WindField>>,
+    scene: Option<Res<SceneWind>>,
+    mut forest: Option<ResMut<BlowdownForest>>,
+    mut states: Query<&mut FoliageBlowdownState, With<FoliageDynamics>>,
+) {
+    let _span = tracing::debug_span!("foliage_blowdown::commit").entered();
+    for (entity, state) in runtime.iter_blowdown() {
+        match states.get_mut(entity) {
+            Ok(mut existing) => {
+                if *existing != *state {
+                    *existing = state.clone();
+                }
+            }
+            Err(_) => {
+                if state.is_damaged() {
+                    commands.entity(entity).insert(state.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(forest) = forest.as_deref_mut()
+        && !forest.is_empty()
+        && runtime.last_frame_ticks > 0
+    {
+        let active = sources.as_deref().unwrap_or(&runtime.active_forces);
+        let ticks = runtime.last_frame_ticks;
+        let hz = runtime.last_frame_hz;
+        let end_tick = runtime.last_frame_tick;
+        for k in 0..ticks {
+            let at = end_tick + 1 - u64::from(ticks - k);
+            let wind_xz = if let Some(wf) = field.as_deref() {
+                let w = wf.frame(at).sample([0.0, 10.0, 0.0]).velocity;
+                [w[0], w[2]]
+            } else if let Some(sw) = scene.as_deref()
+                && sw.mode != SceneWindMode::Off
+            {
+                sw.velocity_m_per_s
+            } else {
+                [0.0, 0.0]
+            };
+            let _ = forest.step(at, hz, wind_xz, active);
+        }
+    }
+}
+
 /// Registers the foliage dynamics run time: the state, the clock and [`update_foliage_dynamics`]
 /// in `PostUpdate` after transform propagation (so the palette is in this frame's extraction).
 pub struct FoliageDynamicsPlugin;
@@ -2584,16 +3286,23 @@ pub struct FoliageDynamicsPlugin;
 impl regia_app::Plugin for FoliageDynamicsPlugin {
     fn build(&self, app: &mut regia_app::App) {
         app.register_type::<FoliageDynamics>();
+        app.register_type::<FoliageForceSource>();
+        app.register_type::<FoliageBlowdownState>();
+        app.register_type::<FoliageBlowdownOverride>();
         if !app.world().contains_resource::<FoliageDynamicsState>() {
             app.insert_resource(FoliageDynamicsState::default());
         }
         app.init_resource::<FoliageClock>();
         app.init_resource::<FoliageClockSync>();
         app.init_resource::<FoliageDynamicsRuntime>();
+        app.init_resource::<FoliageForceSources>();
+        app.init_resource::<BlowdownForest>();
         app.register_type::<super::contact::FoliageContact>();
         app.init_resource::<FoliagePushers>();
         app.init_resource::<FoliageSyntheticPushers>();
         app.init_resource::<FoliageContactState>();
+        app.init_resource::<FoliagePassProbe>();
+        app.add_systems(regia_app::First, super::probe::begin_foliage_probe_frame);
         app.add_systems(regia_app::FixedUpdate, advance_foliage_clock);
         app.add_systems(
             regia_app::PostUpdate,
@@ -2603,7 +3312,23 @@ impl regia_app::Plugin for FoliageDynamicsPlugin {
         );
         app.add_systems(
             regia_app::PostUpdate,
-            update_foliage_dynamics.after(regia_scene::propagate::propagate_transforms),
+            (
+                prepare_foliage_blowdown,
+                update_foliage_dynamics,
+                commit_foliage_blowdown,
+            )
+                .chain()
+                .after(regia_scene::propagate::propagate_transforms),
+        );
+        // The field-driven legacy sway and the no-double-sway guard (spec 141 § 11, ADR-14802).
+        app.init_resource::<super::field_sway::FoliageFieldSway>();
+        app.add_systems(
+            regia_app::PostUpdate,
+            (
+                super::field_sway::update_field_sway,
+                super::field_sway::drop_legacy_sway,
+            )
+                .after(regia_scene::propagate::propagate_transforms),
         );
     }
 }

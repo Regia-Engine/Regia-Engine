@@ -11,6 +11,8 @@ geometry. ADR-14777; spec 142 § 6.2.
 `step(&mut self, params, world, state, input, dt)`.
 
 - `CapsuleStep` is the default member, over a `CharacterWorld`.
+- `regia_world_geom::grid_foot::GridFootStep` is the stamped-grid on-foot compat member, over a
+  `GridFootWorld` (see [Choosing a character step variant](character-step-variants.md)).
 - `regia_detsim::walker::WalkerStep` is the deterministic walker as a member, over a `WalkerWorld { physics,
   mover }`. It calls the walker's own step, so its goldens do not change.
 

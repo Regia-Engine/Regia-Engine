@@ -1701,7 +1701,7 @@ mod hardening {
     }
 
     /// A timeout reaches what the tool started: the grandchild is gone, and its pipes with it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn a_timeout_reaches_the_tools_children() {
         use regia_framework::extension::tool::{ToolRun, run_tool};
@@ -1723,13 +1723,9 @@ mod hardening {
         };
         assert_eq!(run_tool(&run).unwrap_err().code(), "tool_timeout");
         let pid = std::fs::read_to_string(&pid_file).expect("the grandchild started");
-        let stat = format!("/proc/{}/stat", pid.trim());
+        let pid = pid.trim().parse().expect("a pid");
         // Death is not instant after the signal; a bounded count of looks, no clock.
-        let gone = (0..200_000).any(|_| {
-            std::fs::read_to_string(&stat).map_or(true, |text| {
-                text.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z'))
-            })
-        });
+        let gone = (0..200_000).any(|_| !regia_test_utils::process::process_running(pid));
         assert!(gone, "the grandchild outlived the timeout");
         let _ = std::fs::remove_dir_all(&dir);
     }

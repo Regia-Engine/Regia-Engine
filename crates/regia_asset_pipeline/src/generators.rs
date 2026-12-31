@@ -19,7 +19,7 @@
 //! one plus the variables in [`GENERATOR_ENV_ALLOW`] that the caller has set (ADR-4922).
 
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -669,7 +669,7 @@ impl GenControl {
 /// Sends `SIGKILL` to every process in process group `pgid`.
 #[cfg(unix)]
 fn kill_group(pgid: u32) {
-    let _ = Command::new("kill")
+    let _ = regia_core::program::command("kill")
         .args(["-KILL", "--", &format!("-{pgid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -712,7 +712,7 @@ impl<'a> CommandGroup<'a> {
     fn new(control: &'a GenControl) -> Self {
         #[cfg(unix)]
         if control.cancel.is_some() {
-            let mut holder = Command::new("cat");
+            let mut holder = regia_core::program::command("cat");
             holder
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -751,7 +751,7 @@ impl<'a> CommandGroup<'a> {
         }
         #[cfg(windows)]
         {
-            let _ = Command::new("taskkill")
+            let _ = std::process::Command::new(regia_core::program::system_program("taskkill.exe"))
                 .args(["/T", "/F", "/PID", &child.id().to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -937,7 +937,7 @@ fn run_command<'a>(
         } else {
             PathBuf::from(&program)
         };
-    let mut command = Command::new(&program_path);
+    let mut command = regia_core::program::command_at(&program_path);
     command.env_clear();
     for key in GENERATOR_ENV_ALLOW {
         if let Some(value) = std::env::var_os(key) {

@@ -51,18 +51,11 @@ fn spawn_body(app: &mut App, kind: RigidBody, translation: Vec3) -> Entity {
 }
 
 fn contacts_enabled(app: &App, joint: Entity) -> bool {
-    let handle = app
-        .world()
-        .get::<JointHandle>(joint)
-        .expect("joint handle")
-        .to_handle();
+    let handle = *app.world().get::<JointHandle>(joint).expect("joint handle");
     app.world()
         .resource::<PhysicsWorld>()
-        .impulse_joints
-        .get(handle)
+        .joint_contacts_enabled(handle)
         .expect("joint")
-        .data
-        .contacts_enabled
 }
 
 /// Audit 11-03 ecs H1: `sync_joints` (a `FixedUpdate` system) read `JointNoContacts` removals
@@ -135,9 +128,8 @@ fn handle_after_debris_expiry(swap_ids: bool) -> (u32, u32) {
     let next = spawn_body(&mut app, RigidBody::dynamic(), Vec3::new(5.0, 0.0, 0.0));
     run(&mut app, 1);
     app.world()
-        .get::<regia_physics::RigidBodyHandle>(next)
+        .get::<regia_physics::BodyHandle>(next)
         .expect("body handle")
-        .to_handle()
         .into_raw_parts()
 }
 

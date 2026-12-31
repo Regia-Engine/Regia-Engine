@@ -798,3 +798,63 @@ fn a_host_revokes_its_join_code_and_a_later_join_by_it_fails() {
     );
     assert_eq!(registrar.join_code(), None);
 }
+
+/// A client that reached the host through a protocol 1 flow cannot speak for the relay: the host's
+/// registrar takes the relay's control address as proof, and a flow leaves from that address.
+#[test]
+fn a_bound_client_cannot_send_the_hosts_registrar_relay_messages() {
+    use regia_net::relay::{RelayReply, encode_bind, encode_lookup};
+
+    let net = LoopbackNet::new();
+    let mut relay = relay_v2(&net, 2);
+    let mut now = 0u64;
+    let mut register = |relay: &mut RelayServer<LoopbackSocket>, addr: SocketAddr| {
+        let (game, control) = relay_split(net.bind(addr).expect("host"), relay_addr());
+        let mut registrar = RelayRegistrar::new(
+            Box::new(control),
+            relay_addr(),
+            &JoinTicket::from_game_socket(None),
+        )
+        .expect("registrar");
+        for _ in 0..50 {
+            now += STEP_MS;
+            registrar.update(now);
+            relay.update(now);
+        }
+        let code = registrar.join_code().expect("code").to_owned();
+        (game, registrar, code)
+    };
+    let (mut game, mut registrar, code) = register(&mut relay, SocketAddr::from(([198, 51, 100, 1], 7777)));
+    let (_other_game, _other, other_code) = register(&mut relay, SocketAddr::from(([198, 51, 100, 2], 7777)));
+    assert_ne!(code, other_code);
+
+    let mut client = net
+        .bind(SocketAddr::from(([203, 0, 113, 40], 5000)))
+        .expect("client");
+    client
+        .send_to(&encode_lookup(&code).expect("lookup"), relay_addr())
+        .expect("send");
+    relay.update(now);
+    let mut buf = [0u8; 2048];
+    let (n, _) = client.recv_from(&mut buf).expect("recv").expect("HostInfo");
+    let Ok(Some(RelayReply::HostInfo { addr, bind_key, .. })) = RelayReply::decode(&buf[..n]) else {
+        panic!("expected HostInfo");
+    };
+    client
+        .send_to(&encode_bind(addr, &bind_key), relay_addr())
+        .expect("bind");
+    relay.update(now);
+    assert_eq!(relay.core().flow_count(), 1);
+
+    // The relay's `JoinCode` message, naming the other lobby.
+    let forged = [b"RGNR\x07".as_slice(), other_code.as_bytes()].concat();
+    client.send_to(&forged, relay_addr()).expect("send");
+    // Ordinary traffic of the flow still reaches the host.
+    client.send_to(b"RGN1 game", relay_addr()).expect("send");
+    relay.update(now);
+    registrar.update(now);
+    assert_eq!(registrar.join_code(), Some(code.as_str()));
+    let (n, from) = game.recv_from(&mut buf).expect("recv").expect("game bytes");
+    assert_eq!((&buf[..n], from), (b"RGN1 game".as_slice(), relay_addr()));
+    assert_eq!(relay.status().permission_dropped, 1);
+}

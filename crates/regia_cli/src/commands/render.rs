@@ -14,6 +14,12 @@
 //! exits 0 (done), 2 (the job file or the job was refused), 3 (failed) or 4 (cancelled); 1 is no
 //! app or a failed call. A job with a `product` block (ADR-2757, book `agents/capture-hooks.md`) needs no
 //! app: it draws with the product viewer's raster renderer, in this process.
+//!
+//! `--job`, `--queue` and `--sequence` are internal as path-shot hosts. The supported one is
+//! `regia editor --headless --render-job` (ADR-16650, book `agents/path-shot-host.md`).
+//!
+//! `--camera`, `--request` and `--serve` render a scene through a camera move in this process
+//! ([`crate::commands::render_scene`], book `agents/scene-render.md`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -79,7 +85,8 @@ pub struct RenderArgs {
     #[arg(long, default_value_t = 3600)]
     pub timeout_s: u64,
     /// Run this `.render_job.ron` in the running app (takes, cut list, one folder per take) and
-    /// wait for it.
+    /// wait for it. Internal: to render a camera path over a level, use
+    /// `regia editor --headless --render-job`.
     #[arg(long)]
     pub job: Option<PathBuf>,
     /// `{date}` of the job's paths, YYYY-MM-DD (default: today, UTC).
@@ -93,29 +100,34 @@ pub struct RenderArgs {
     #[arg(long, default_value_t = 0)]
     pub job_timeout_s: u64,
     /// Run a saved `.render_queue.ron` batch headless (no editor, no window) in job order.
+    /// Internal: the Render Queue panel's separate process; it draws no level `MeshSource`.
     #[arg(long)]
     pub queue: Option<PathBuf>,
     /// Render a single project-relative `.seq.ron` headless (no editor, no window).
+    /// Internal: use `regia editor --headless --render-job` to render a camera path over a level.
     #[arg(long)]
     pub sequence: Option<String>,
-    /// Optional project-relative `.level.ron` or `.level.d` loaded by headless `--sequence`/`--queue` runs.
+    /// Optional project-relative `.level.ron` or `.level.d` loaded by headless `--sequence`, `--queue` and `--camera` runs.
     #[arg(long)]
     pub level: Option<String>,
-    /// Output format for headless `--sequence` (`png`, `exr`, `raw`, `webm`, `ffv1`, `prores`, `dnxhr`).
+    /// Output format for headless `--sequence` and `--camera` (`png`, `exr`, `raw`, `webm`, `ffv1`, `prores`, `dnxhr`).
     #[arg(long, default_value = "png")]
     pub format: String,
-    /// First timeline frame for headless `--sequence` (default 0).
+    /// First timeline frame for headless `--sequence` and `--camera` (default 0).
     #[arg(long, default_value_t = 0)]
     pub start: u64,
-    /// Exclusive end timeline frame for headless `--sequence` (default: whole sequence).
+    /// Exclusive end timeline frame for headless `--sequence` and `--camera` (default: to the end).
     #[arg(long)]
     pub end: Option<u64>,
-    /// Frame rate in frames per second for headless `--sequence` (default 30).
+    /// Frame rate in frames per second for headless `--sequence` and `--camera` (default 30).
     #[arg(long, default_value_t = 30)]
     pub fps: u32,
     /// Output file path pattern for headless `--sequence` (default `{take}/{take}`).
     #[arg(long)]
     pub pattern: Option<String>,
+    /// One scene and one camera move, headless.
+    #[command(flatten)]
+    pub scene_render: crate::commands::render_scene::SceneRenderArgs,
 }
 
 /// `regia render --job` exit status: the job is done.
@@ -512,6 +524,7 @@ mod tests {
             end: None,
             fps: 30,
             pattern: None,
+            scene_render: Default::default(),
         };
         let p = reference_params(&args, std::path::Path::new("/tmp/pt"));
         assert_eq!(p["scene"], "cornell");
@@ -583,6 +596,7 @@ mod tests {
             end: None,
             fps: 30,
             pattern: None,
+            scene_render: Default::default(),
         };
         let plain = reference_params(&base, std::path::Path::new("/tmp/pt"));
         assert_eq!(
@@ -647,6 +661,7 @@ mod tests {
             end: None,
             fps: 30,
             pattern: None,
+            scene_render: Default::default(),
         };
         assert_eq!(
             job(&args).expect("no error path"),

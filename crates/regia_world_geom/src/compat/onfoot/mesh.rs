@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use regia_detsim::float::{det_max, det_min};
 
@@ -66,8 +66,22 @@ impl GltfGridSource for GltfFile {
     }
 
     fn buffer_range(&self, uri: &str, start: u64, len: usize) -> Result<Vec<u8>, String> {
+        // A `uri` is a name in the glTF's own folder: one that leaves it would read any file of the host.
+        let inside = Path::new(uri)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        if !inside {
+            return Err(format!("{uri}: the buffer is outside the glTF's folder"));
+        }
         let bin_path = self.path.parent().unwrap_or(&self.path).join(uri);
         let mut file = File::open(&bin_path).map_err(|err| format!("{}: {err}", bin_path.display()))?;
+        let size = file.metadata().map_err(|err| err.to_string())?.len();
+        if start.checked_add(len as u64).is_none_or(|end| end > size) {
+            return Err(format!(
+                "{}: {len} bytes at {start} of a file of {size}",
+                bin_path.display()
+            ));
+        }
         file.seek(SeekFrom::Start(start)).map_err(|err| err.to_string())?;
         let mut bytes = vec![0u8; len];
         file.read_exact(&mut bytes).map_err(|err| err.to_string())?;
@@ -305,7 +319,10 @@ pub fn load_gltf_grid_keep<N>(
     };
     let meshes = doc["meshes"].as_array().ok_or("no meshes")?;
     let chosen = choose_meshes(&doc, meshes);
-    let stamp_tris: usize = chosen.iter().map(|index| mesh_tris(&doc, &meshes[*index])).sum();
+    let stamp_tris: usize = chosen
+        .iter()
+        .map(|index| mesh_tris(&doc, &meshes[*index]))
+        .fold(0, usize::saturating_add);
     let stride = if stamp_tris > STAMP_CAP {
         (stamp_tris / STAMP_CAP).max(2)
     } else {
@@ -497,7 +514,10 @@ fn choose_meshes(doc: &serde_json::Value, meshes: &[serde_json::Value]) -> Vec<u
     let counts: Vec<((u16, u16), usize)> = buckets
         .iter()
         .map(|(rank, indices)| {
-            let tris = indices.iter().map(|index| mesh_tris(doc, &meshes[*index])).sum();
+            let tris = indices
+                .iter()
+                .map(|index| mesh_tris(doc, &meshes[*index]))
+                .fold(0, usize::saturating_add);
             (*rank, tris)
         })
         .collect();
@@ -551,9 +571,15 @@ fn mesh_tris(doc: &serde_json::Value, mesh: &serde_json::Value) -> usize {
             continue;
         };
         let count = doc["accessors"][index as usize]["count"].as_u64().unwrap_or(0);
-        tris += (count as usize) / 3;
+        tris = tris.saturating_add((count as usize) / 3);
     }
     tris
+}
+
+/// The rows of `width` bytes, `stride` apart (at least `width`), that `len` bytes hold. The readers take
+/// at most these, so a count in the file sizes no allocation.
+fn rows_in(len: usize, stride: usize, width: usize) -> usize {
+    len.checked_sub(width).map_or(0, |rest| rest / stride + 1)
 }
 
 fn read_vec3(doc: &serde_json::Value, file: &Buffer<'_>, accessor: usize) -> Result<Vec<[f32; 3]>, String> {
@@ -564,12 +590,10 @@ fn read_vec3(doc: &serde_json::Value, file: &Buffer<'_>, accessor: usize) -> Res
     let count = acc["count"].as_u64().unwrap_or(0) as usize;
     let (bytes, stride) = accessor_bytes(doc, file, acc)?;
     let stride = stride.max(12);
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
+    let rows = count.min(rows_in(bytes.len(), stride, 12));
+    let mut out = Vec::with_capacity(rows);
+    for i in 0..rows {
         let at = i * stride;
-        if at + 12 > bytes.len() {
-            break;
-        }
         let le = |o: usize| f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         out.push([le(at), le(at + 4), le(at + 8)]);
     }
@@ -588,12 +612,10 @@ fn read_indices(doc: &serde_json::Value, file: &Buffer<'_>, accessor: usize) -> 
         _ => return Err(format!("index component {kind}")),
     };
     let stride = if stride == 0 { width } else { stride.max(width) };
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
+    let rows = count.min(rows_in(bytes.len(), stride, width));
+    let mut out = Vec::with_capacity(rows);
+    for i in 0..rows {
         let at = i * stride;
-        if at + width > bytes.len() {
-            break;
-        }
         let index = match width {
             1 => u32::from(bytes[at]),
             2 => u32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
@@ -615,7 +637,7 @@ fn accessor_bytes(
     let view_len = view["byteLength"].as_u64().unwrap_or(0);
     let acc_off = acc["byteOffset"].as_u64().unwrap_or(0);
     let stride = view["byteStride"].as_u64().unwrap_or(0) as usize;
-    let start = view_off + acc_off;
+    let start = view_off.checked_add(acc_off).ok_or("accessor offset overflows")?;
     let bytes = file
         .source
         .buffer_range(file.uri, start, view_len.saturating_sub(acc_off) as usize)?;

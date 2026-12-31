@@ -568,6 +568,55 @@ fn web_threads_faulting_job_does_not_stall_installation() {
     assert_eq!(v["main_atomics_wait_calls"], 0);
 }
 
+/// Asserts that a probe of `echoes` plain jobs installed them all in submission order, each with an outcome
+/// that `allowed` lists.
+fn assert_echoes(v: &Value, echoes: u64, allowed: &[&str]) {
+    assert_eq!(v["steps"], serde_json::json!([["threaded", "ready"]]));
+    assert_eq!(v["echo_started"], true);
+    let probe = &v["result"]["fault_probe"];
+    assert_eq!(probe["in_flight"], 0, "every job installed: {probe}");
+    let installed = probe["installed"].as_array().cloned().unwrap_or_default();
+    let seqs: Vec<Option<u64>> = installed.iter().map(|job| job[0].as_u64()).collect();
+    let want: Vec<Option<u64>> = (0..echoes).map(Some).collect();
+    assert_eq!(seqs, want, "{probe}");
+    assert!(
+        installed
+            .iter()
+            .all(|job| job[2].as_str().is_some_and(|outcome| allowed.contains(&outcome))),
+        "{probe}"
+    );
+    assert_eq!(v["main_atomics_wait_calls"], 0);
+}
+
+/// Terminating a pool whose jobs were posted and not taken gives their cells back: the page's next pool
+/// runs its jobs.
+#[test]
+#[ignore = "needs headless Chrome and the built artifacts (REGIA_WEB_CHROME, REGIA_WEB_THREADS_ARTIFACTS)"]
+fn web_threads_terminated_pool_gives_its_cells_back() {
+    let v = run_page(Headers::Isolated, "respawn=8");
+    assert_eq!(v["cells_full"], true);
+    assert_eq!(v["respawned"], true);
+    assert_echoes(&v, 8, &["ok"]);
+    assert_eq!(v["result"]["pool"]["closed"], 2, "{}", v["result"]["pool"]);
+}
+
+/// An `error` event from a worker of a ready pool retires that worker, once, and the pool goes on: every job
+/// installs (the one it was running may have faulted), and shutdown completes.
+#[test]
+#[ignore = "needs headless Chrome and the built artifacts (REGIA_WEB_CHROME, REGIA_WEB_THREADS_ARTIFACTS)"]
+fn web_threads_worker_error_after_ready_retires_that_worker() {
+    for query in ["worker_error=32", "worker_error=32&running=1"] {
+        let v = run_page(Headers::Isolated, query);
+        assert_echoes(&v, 32, &["ok", "web_job_faulted"]);
+        let pool = &v["result"]["pool"];
+        let spawned = pool["spawned"].as_u64().unwrap_or(0);
+        assert_eq!(pool["faulted"], 1, "{pool}");
+        assert_eq!(pool["closed"].as_u64(), Some(spawned - 1), "{pool}");
+        assert_eq!(pool["terminated"].as_u64(), Some(spawned), "{pool}");
+        assert!(v["result"]["failure"].is_null(), "{}", v["result"]["failure"]);
+    }
+}
+
 /// Shutting down while the workers still bootstrap is not complete at once; every worker
 /// finishes its bootstrap, destroys its thread state and answers `closed` before the pool is terminated.
 #[test]

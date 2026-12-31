@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_8dir_jump.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 202,
+        params_hash: "b3:096ccc09b641baf9f45b76afbcde2f967462816814e80fc90bfddb7332440e70",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:0de5f4cadd9c93b78b2f66c4112e4f0d039379ca99a7b93128076cdbc9c58522",
+)

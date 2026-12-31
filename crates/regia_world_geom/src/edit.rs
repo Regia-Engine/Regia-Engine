@@ -78,8 +78,9 @@ pub const HEIGHT_LIMIT_MM: i32 = 1_000_000;
 pub const MAX_RADIUS_MM: i32 = 1_000_000;
 /// Largest crater depth or berm height, millimetres.
 pub const MAX_DEPTH_MM: i32 = 2_000_000;
-/// The version of [`GeomState::encode`]'s layout.
-pub const SNAPSHOT_VERSION: u32 = 1;
+/// The newest version of [`GeomState::encode`]'s layout: 2 adds the changed bricks of a map with voxel volumes, which
+/// a build without the `d2_voxels` feature does not read. A map without volumes is written as version 1.
+pub const SNAPSHOT_VERSION: u32 = if cfg!(feature = "d2_voxels") { 2 } else { 1 };
 /// [`GeomState::state_hash`] of every fresh state, on every map (spec 121 § 5.2 rule 3).
 pub const FRESH_STATE_HASH: u64 = 0x6875_2350_ae1d_483f;
 
@@ -225,6 +226,15 @@ pub enum GeomEditError {
     /// (`blocker_unknown`) no cooked blocker plug has this id.
     #[error("no blocker plug {}", .0.0)]
     UnknownBlocker(BlockerId),
+    /// (the code of the op's error, for example `voxel_op_too_large`) a voxel op with bad values.
+    #[cfg(feature = "d2_voxels")]
+    #[error(transparent)]
+    VoxelOp(regia_voxel_core::OpError),
+    /// (`edit_in_voxel_volume`) a ground edit would write a lattice vertex in the footprint of the voxel volume with
+    /// this id, where the ground is the field's.
+    #[cfg(feature = "d2_voxels")]
+    #[error("the ground edit reaches into voxel volume {0}: dig there with a voxel op")]
+    InVoxelVolume(u16),
 }
 
 impl GeomEditError {
@@ -236,6 +246,10 @@ impl GeomEditError {
             Self::TooLarge => "edit_too_large",
             Self::OutOfRange => "edit_out_of_range",
             Self::UnknownBlocker(_) => "blocker_unknown",
+            #[cfg(feature = "d2_voxels")]
+            Self::VoxelOp(error) => error.code(),
+            #[cfg(feature = "d2_voxels")]
+            Self::InVoxelVolume(_) => "edit_in_voxel_volume",
         }
     }
 }
@@ -581,6 +595,50 @@ impl GroundEdits {
             }
         }
     }
+
+    /// Allocated heap bytes owned by this edit set (override block table, promoted tile list,
+    /// shared override blocks and widened height-pyramid ranges).
+    #[must_use]
+    pub fn heap_bytes(&self) -> u64 {
+        let mut seen_blocks = Vec::new();
+        let mut seen_ranges = Vec::new();
+        self.heap_bytes_dedup(&mut seen_blocks, &mut seen_ranges)
+    }
+
+    fn heap_bytes_dedup<'a>(
+        &'a self,
+        seen_blocks: &mut Vec<&'a OverrideBlock>,
+        seen_ranges: &mut Vec<&'a Arc<EditedRanges>>,
+    ) -> u64 {
+        use std::mem::size_of;
+        let mut bytes = self.blocks.capacity() * size_of::<(u32, OverrideBlock)>()
+            + self.promoted.capacity() * size_of::<u32>();
+        for (_, block) in &self.blocks {
+            if !seen_blocks.iter().any(|other| Arc::ptr_eq(other, block)) {
+                seen_blocks.push(block);
+                bytes += arc_inner_bytes::<Vec<(u32, i32)>>() + block.capacity() * size_of::<(u32, i32)>();
+            }
+        }
+        if let Some(ranges) = &self.ranges
+            && !seen_ranges.iter().any(|other| Arc::ptr_eq(other, ranges))
+        {
+            seen_ranges.push(ranges);
+            bytes += arc_inner_bytes::<EditedRanges>()
+                + ranges.levels.capacity() * size_of::<(u32, u32)>()
+                + ranges.ranges.capacity() * size_of::<[f32; 2]>();
+        }
+        bytes as u64
+    }
+}
+
+fn arc_inner_bytes<T>() -> usize {
+    #[repr(C)]
+    struct ArcInnerLayout<U> {
+        _strong: std::sync::atomic::AtomicUsize,
+        _weak: std::sync::atomic::AtomicUsize,
+        _data: U,
+    }
+    std::mem::size_of::<ArcInnerLayout<T>>()
 }
 
 /// The mutable sim state over a [`WorldGeom`] (spec 121 § 5.1): D1 overrides, promoted tiles,
@@ -596,6 +654,64 @@ pub struct GeomState {
     generation: Generation,
     /// XOR of one term per state entry that differs from the cooked state (§ 5.2 rule 2).
     acc: u64,
+    /// The voxel field; `None` on a map without volumes (spec 122 § 11.4).
+    #[cfg(feature = "d2_voxels")]
+    pub(crate) voxels: Option<crate::voxel_state::VoxelState>,
+}
+
+impl GeomState {
+    /// Allocated heap bytes owned by this state (blocker bitset plus [`GroundEdits::heap_bytes`]).
+    #[must_use]
+    pub fn heap_bytes(&self) -> u64 {
+        (self.blockers.capacity() * std::mem::size_of::<u64>()) as u64 + self.ground.heap_bytes()
+    }
+
+    /// Total resident bytes of this state (struct size plus [`GeomState::heap_bytes`]).
+    #[must_use]
+    pub fn resident_bytes(&self) -> u64 {
+        std::mem::size_of::<Self>() as u64 + self.heap_bytes()
+    }
+
+    /// Total allocated heap bytes across a set of states, counting each shared copy-on-write
+    /// override block and widened height-pyramid table once across cloned states.
+    #[must_use]
+    pub fn shared_heap_bytes<'a>(states: impl IntoIterator<Item = &'a GeomState>) -> u64 {
+        let mut seen_states: Vec<&'a GeomState> = Vec::new();
+        let mut seen_blocks = Vec::new();
+        let mut seen_ranges = Vec::new();
+        let mut total = 0u64;
+        for state in states {
+            if !seen_states.iter().any(|&other| std::ptr::eq(other, state)) {
+                seen_states.push(state);
+                total = total.saturating_add(
+                    (state.blockers.capacity() * std::mem::size_of::<u64>()) as u64
+                        + state.ground.heap_bytes_dedup(&mut seen_blocks, &mut seen_ranges),
+                );
+            }
+        }
+        total
+    }
+
+    /// Total resident bytes across a set of states (one `size_of::<GeomState>()` per distinct
+    /// state plus [`GeomState::shared_heap_bytes`]).
+    #[must_use]
+    pub fn shared_resident_bytes<'a>(states: impl IntoIterator<Item = &'a GeomState>) -> u64 {
+        let mut seen_states: Vec<&'a GeomState> = Vec::new();
+        let mut seen_blocks = Vec::new();
+        let mut seen_ranges = Vec::new();
+        let mut total = 0u64;
+        for state in states {
+            if !seen_states.iter().any(|&other| std::ptr::eq(other, state)) {
+                seen_states.push(state);
+                total = total.saturating_add(
+                    std::mem::size_of::<Self>() as u64
+                        + (state.blockers.capacity() * std::mem::size_of::<u64>()) as u64
+                        + state.ground.heap_bytes_dedup(&mut seen_blocks, &mut seen_ranges),
+                );
+            }
+        }
+        total
+    }
 }
 
 // The state-hash fold (spec 121 § 5.2 rules 2-4; ADR-8313). `regia_detsim::hash` (F-04) does not
@@ -679,6 +795,8 @@ impl WorldGeom {
             blockers: initial_blocker_words(self),
             generation: Generation(0),
             acc: 0,
+            #[cfg(feature = "d2_voxels")]
+            voxels: crate::voxel_state::VoxelState::fresh(self),
         }
     }
 }
@@ -703,6 +821,13 @@ impl GeomState {
     #[must_use]
     pub fn generation(&self) -> Generation {
         self.generation
+    }
+
+    /// Counts one voxel edit: `delta` is the change of the field's term.
+    #[cfg(feature = "d2_voxels")]
+    pub(crate) fn voxels_changed(&mut self, delta: u64) {
+        self.acc ^= delta;
+        self.generation.0 += 1;
     }
 
     /// Whether blocker bit `id` is set (no bounds error: an id past the words reads clear).
@@ -823,6 +948,8 @@ impl GeomState {
         let _span = tracing::trace_span!("world_geom_ground_edit").entered();
         let lattice = geom.cooked().lattice;
         let footprint = Footprint::of(&lattice, edit)?;
+        #[cfg(feature = "d2_voxels")]
+        crate::voxel_state::refuse_edit_in_volume(geom, &lattice, &footprint)?;
         let mut touched = false;
 
         // 1. Promote every coarse tile holding a footprint vertex (E1 rule 6).
@@ -1386,8 +1513,11 @@ impl GeomState {
     /// 32-byte content hash, the generation (`u64`), the blocker words (`u64` each, ascending
     /// id), the promoted tiles (`u32` count, ascending `u32`), the overrides (`u32` count,
     /// ascending `u32` vertex with its `i32` mm) and the state hash (`u64`), all little-endian.
+    ///
+    /// That is version 1. A state with voxel volumes is version 2: the bricks that differ from the loaded field stand
+    /// before the state hash (spec 122 § 11.4).
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.snapshot_version().to_le_bytes());
         out.extend_from_slice(&self.content_hash);
         out.extend_from_slice(&self.generation.0.to_le_bytes());
         for w in &self.blockers {
@@ -1403,14 +1533,28 @@ impl GeomState {
             out.extend_from_slice(&v.to_le_bytes());
             out.extend_from_slice(&mm.to_le_bytes());
         }
+        #[cfg(feature = "d2_voxels")]
+        if let Some(voxels) = &self.voxels {
+            voxels.encode(out);
+        }
         out.extend_from_slice(&self.state_hash().to_le_bytes());
+    }
+
+    /// The version [`GeomState::encode`] writes for this state: 2 with voxel volumes, else 1.
+    fn snapshot_version(&self) -> u32 {
+        #[cfg(feature = "d2_voxels")]
+        if self.voxels.is_some() {
+            return 2;
+        }
+        1
     }
 
     /// Restores a state from [`GeomState::encode`]'s bytes for `geom`.
     ///
     /// # Errors
     ///
-    /// [`GeomSnapshotError`]: a newer version, another map, or corrupt bytes.
+    /// [`GeomSnapshotError`]: a newer version, another map, or corrupt bytes. A map without
+    /// voxel volumes supports version 1 only; one with volumes refuses version 1 as corrupt.
     pub fn decode(geom: &WorldGeom, bytes: &[u8]) -> Result<GeomState, GeomSnapshotError> {
         let mut r = Reader { bytes, at: 0 };
         let version = r.u32()?;
@@ -1420,14 +1564,21 @@ impl GeomState {
                 supported: SNAPSHOT_VERSION,
             });
         }
-        if version != SNAPSHOT_VERSION {
-            return Err(GeomSnapshotError::Corrupt);
-        }
         let hash = r.take(32)?;
         if hash != geom.content_hash() {
             return Err(GeomSnapshotError::OtherMap);
         }
         let mut state = geom.new_state();
+        let own = state.snapshot_version();
+        if version > own {
+            return Err(GeomSnapshotError::NewerVersion {
+                found: version,
+                supported: own,
+            });
+        }
+        if version != own {
+            return Err(GeomSnapshotError::Corrupt);
+        }
         let c = geom.cooked();
         let l = c.lattice;
         state.generation = Generation(r.u64()?);
@@ -1485,6 +1636,11 @@ impl GeomState {
             state.acc ^= vertex_term(v, mm);
         }
         state.ground.blocks = blocks.into_iter().map(|(t, b)| (t, Arc::new(b))).collect();
+        #[cfg(feature = "d2_voxels")]
+        if let Some(voxels) = state.voxels.as_mut() {
+            voxels.decode(&mut r)?;
+            state.acc ^= voxels.term();
+        }
         let stored = r.u64()?;
         if r.at != bytes.len() || stored != state.state_hash() {
             return Err(GeomSnapshotError::Corrupt);
@@ -1497,19 +1653,31 @@ impl GeomState {
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8], GeomSnapshotError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&[u8], GeomSnapshotError> {
         let end = self.at.checked_add(n).ok_or(GeomSnapshotError::Corrupt)?;
         let s = self.bytes.get(self.at..end).ok_or(GeomSnapshotError::Corrupt)?;
         self.at = end;
         Ok(s)
     }
-    fn u32(&mut self) -> Result<u32, GeomSnapshotError> {
+    #[cfg(feature = "d2_voxels")]
+    pub(crate) fn u8(&mut self) -> Result<u8, GeomSnapshotError> {
+        let mut b = [0u8; 1];
+        b.copy_from_slice(self.take(1)?);
+        Ok(b[0])
+    }
+    #[cfg(feature = "d2_voxels")]
+    pub(crate) fn u16(&mut self) -> Result<u16, GeomSnapshotError> {
+        let mut b = [0u8; 2];
+        b.copy_from_slice(self.take(2)?);
+        Ok(u16::from_le_bytes(b))
+    }
+    pub(crate) fn u32(&mut self) -> Result<u32, GeomSnapshotError> {
         let mut b = [0u8; 4];
         b.copy_from_slice(self.take(4)?);
         Ok(u32::from_le_bytes(b))
@@ -2017,7 +2185,7 @@ impl Disc {
 }
 
 /// An edit's vertex set: a disc (crater, berm) or a rectangle.
-struct Footprint {
+pub(crate) struct Footprint {
     rect: DirtyRect,
     disc: Option<Disc>,
 }
@@ -2156,7 +2324,7 @@ impl Footprint {
     }
 
     /// Visits the footprint's vertices in ascending vertex index `j * n + i`.
-    fn for_each_vertex(&self, mut f: impl FnMut(u32, u32)) {
+    pub(crate) fn for_each_vertex(&self, mut f: impl FnMut(u32, u32)) {
         for j in self.rect.row0..self.rect.row1 {
             if let Some((a, b)) = self.span(j, self.rect.col0, self.rect.col1) {
                 for i in a..b {

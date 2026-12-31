@@ -161,7 +161,8 @@ pub fn expand_env(value: &str, root: &Path) -> String {
 }
 
 /// The `regia` umbrella's features the all-features row turns on: every optional feature except the
-/// ones that need a host the row cannot assume (`static-dxc`: Windows; `media-codecs-asm`: `nasm`).
+/// ones that need a host the row cannot assume (`static-dxc`: Windows; `media-codecs-asm`: `nasm`)
+/// and [`REGIA_EXCLUSIVE`]. `luau` is its own row: mlua builds one VM, and `regia-all` keeps `lua`.
 pub const REGIA_ALL: &[&str] = &[
     "server",
     "net",
@@ -171,6 +172,7 @@ pub const REGIA_ALL: &[&str] = &[
     "steamworks",
     "lua",
     "logic",
+    "kit",
     "crash",
     "physics2d",
     "frame-gen",
@@ -181,6 +183,7 @@ pub const REGIA_ALL: &[&str] = &[
     "content-http",
     "content-signing",
     "voice-opus",
+    "voice-denoise-rnn",
     "accesskit",
     "dev-assets",
     "explosion-fx",
@@ -189,10 +192,17 @@ pub const REGIA_ALL: &[&str] = &[
     "net-quic",
     "destruction-fx",
     "xess",
+    "metalfx",
     "update",
     "upstream-wgpu-hal",
     "tracy",
+    "hot-reload",
+    "experimental_gpu_physics",
 ];
+
+/// Umbrella features a build cannot combine with [`REGIA_ALL`]. `luau` replaces the Lua 5.1 VM
+/// (ADR-15578); the `regia-luau` row compiles it.
+pub const REGIA_EXCLUSIVE: &[&str] = &["luau"];
 
 /// The matrix, in run order: the leaf crates first (cheap, and a break there is named at its source),
 /// then the `regia` umbrella one feature at a time, then the umbrella with everything compatible on.
@@ -210,6 +220,14 @@ pub const MATRIX: &[FeatureSet] = &[
         .why("the desktop cook: `regia viewer pack` and `regia viewer standin`; a player builds without it"),
     set("configurator-fs", "regia_configurator", &["fs"])
         .why("reading content from a directory, on desktop and Android hosts; the browser builds without it"),
+    // regia_style: what an app links (ADR-16640).
+    set("style-egui", "regia_style", &["egui"])
+        .tests()
+        .why("the egui controls, icon textures and text styles, and their tests"),
+    set("style-bare", "regia_style", &[])
+        .bare()
+        .tests()
+        .why("the tokens and metrics alone, as regia_ui links them: no icons, fonts or egui"),
     // regia_render: the DLSS hook (stub and linked binding) and the shipped game's build.
     set("render-shipping", "regia_render", &[])
         .why("regia_render as games build it: without frame-gen and test-hooks, which its own tests turn on"),
@@ -266,6 +284,9 @@ pub const MATRIX: &[FeatureSet] = &[
     set("agent-media-encode", "regia_agent", &["media-encode"])
         .tests()
         .why("render-out format webm and its lavapipe test (ADR-3369)"),
+    set("agent-compact-surface", "regia_agent", &["compact-surface"])
+        .tests()
+        .why("the four compact.* methods and their tests (ADR-15789)"),
     set("agent-denoise", "regia_agent", &["denoise"])
         .env(OIDN_STUB)
         .why("OIDN previews through the agent (stub OIDN_DIR: nothing links)"),
@@ -323,6 +344,22 @@ pub const MATRIX: &[FeatureSet] = &[
         .bare()
         .tests()
         .why("regia_net without ecs: the ECS-free core a headless server links (spec 120 § 3.2, ADR-8032)"),
+    set("lua-core", "regia_script_lua", &["lua51"])
+        .bare()
+        .tests()
+        .why("regia_script_lua without ecs: Lua mods in a game-owned world, and their tests (ADR-16218)"),
+    set("net-core-quic", "regia_net", &["net-quic"])
+        .bare()
+        .tests()
+        .why("an ECS-free dedicated host on QUIC datagrams: the session drivers and HostRelay without ecs (ADR-16167)"),
+    set("net-core-web-gateway", "regia_net", &["web-gateway"])
+        .bare()
+        .tests()
+        .why("an ECS-free gateway host: the WebSocket endpoint without ecs (ADR-16167)"),
+    set("net-core-web-transport", "regia_net", &["web-gateway", "web-transport"])
+        .bare()
+        .tests()
+        .why("an ECS-free gateway host: the WebTransport endpoint without ecs (ADR-16167)"),
     set("ai-bare", "regia_ai", &[])
         .bare()
         .why("regia_ai without debug drawing (the server build)"),
@@ -348,15 +385,30 @@ pub const MATRIX: &[FeatureSet] = &[
     set("app-bare", "regia_app", &[])
         .bare()
         .why("the app without debug names"),
+    set("script-lua-luau", "regia_script_lua", &["luau"])
+        .bare()
+        .tests()
+        .why("Luau dialect of regia_script_lua (ADR-15578); not combined with lua51"),
+    set("script-lua-luau-ecs", "regia_script_lua", &["ecs", "luau"])
+        .bare()
+        .tests()
+        .why("the Luau dialect with the ECS mod host (ADR-15578), as regia-luau builds it, and its tests"),
     // The umbrella: one feature at a time over the defaults (its own cfg code and re-exports).
     set("regia-shipping", "regia", &["client"])
         .bare()
         .why("a shipping game: client only, no agent, no ui"),
     set("regia-lua", "regia", &["lua"]).why("regia::lua"),
+    set("regia-luau", "regia", &["luau"])
+        .why("regia::lua built on Luau (ADR-15578); not combined with lua"),
     set("regia-explosion-fx", "regia", &["explosion-fx"]).why("explosion effects through the umbrella"),
     set("regia-xr", "regia", &["xr"]).why("regia::xr"),
     set("regia-media", "regia", &["media"]).why("regia::media without codecs"),
     set("regia-media-codecs", "regia", &["media-codecs", "voice-opus"]).why("regia::media with the codecs"),
+    set("audio-voice-denoise", "regia_audio", &["voice-denoise-rnn"])
+        .tests()
+        .why("strong voice noise suppression: the network stage and its tests"),
+    set("regia-voice-denoise", "regia", &["voice-denoise-rnn"])
+        .why("strong voice noise suppression through the umbrella"),
     set("regia-media-encode", "regia", &["media-encode"])
         .why("the offline encoder and render-out webm through the umbrella"),
     set("regia-media-codecs-asm", "regia", &["media-codecs-asm"])
@@ -405,6 +457,26 @@ pub const MATRIX: &[FeatureSet] = &[
     set("net-web-transport", "regia_net", &["web-gateway", "web-transport"])
         .tests()
         .why("the browser gateway's HTTP/3 WebTransport endpoint and its real-QUIC interop tests (ADR-11350)"),
+    set("regia-kit", "regia", &["kit"]).why("the gameplay kit through the umbrella, which turns `logic` on"),
+    set("phys-gpu", "regia_phys_gpu", &["experimental_gpu_physics"])
+        .tests()
+        .why("the GPU rigid-body pipelines and their tests; the default build has no GPU module (ADR-15690)"),
+    set("agent-gpu-physics", "regia_agent", &["experimental_gpu_physics"])
+        .why("the live backend of the gpu_physics.* methods (spec 146, ADR-15690)"),
+    set("regia-gpu-physics", "regia", &["experimental_gpu_physics"])
+        .why("tier-1 GPU physics through the umbrella (ADR-15690)"),
+    set("ai-logic-eject", "regia_ai", &["logic-eject"])
+        .tests()
+        .why("logic graph to Rust source generation and its tests"),
+    set("templates-logic-eject", "regia_templates", &["logic-eject"])
+        .tests()
+        .why("template source generation from logic graphs"),
+    set("mesh-bool-rayon", "regia_mesh_bool", &["rayon"])
+        .tests()
+        .why("the parallel mesh boolean, which must equal the serial one"),
+    set("gen-rayon", "regia_gen", &["rayon"])
+        .tests()
+        .why("the generators over the parallel mesh boolean"),
 
     set("configurator-core", "regia_configurator", &[])
         .bare()
@@ -424,6 +496,9 @@ pub const MATRIX: &[FeatureSet] = &[
     set("xess-stub", "regia_xess", &["sdk"]).tests()
         .why("XeSS SDK-free contract and opt-in hardware smoke; SDK builds require external headers"),
     set("regia-xess", "regia", &["xess"]).why("XeSS through the umbrella"),
+    set("render-metalfx-stub", "regia_render", &["metalfx"]).tests()
+        .why("MetalFX adapter; off macOS the feature builds its stub (ADR-16909)"),
+    set("regia-metalfx", "regia", &["metalfx"]).why("MetalFX through the umbrella (ADR-16909)"),
     set("regia-tracy", "regia", &["tracy"]).why("Tracy profiler layer through the umbrella (ADR-14889)"),
     set("core-cross-platform-determinism", "regia_core", &["cross-platform-determinism"])
         .tests()
@@ -435,6 +510,11 @@ pub const MATRIX: &[FeatureSet] = &[
         .bare()
         .tests()
         .why("the player-build cook without the https client and the FBX/USD/SVG/Vorbis importers (ADR-7972)"),
+    set("asset-pipeline-mocap-detector", "regia_asset_pipeline", &["mocap_detector"])
+        .tests()
+        .why("the video capture detector and its inference runtime, off by default (ADR-17670)"),
+    set("editor-mocap-detector", "regia_editor", &["mocap_detector"])
+        .why("the editor's video capture import with the detector (ADR-17670)"),
 
     set("regia-server", "regia", &["server"])
         .bare()
@@ -462,10 +542,13 @@ pub const MATRIX: &[FeatureSet] = &[
     set("physics-capture", "regia_physics", &["capture"])
         .tests()
         .why("the per-step capture hook, PhysicsCapture and the facade test (ADR-14718); regia_agent turns it on, a default physics build leaves it off"),
-    set("physics-rapier", "regia_physics", &["rapier"])
+    set("physics-no-default", "regia_physics", &[])
         .bare()
         .tests()
-        .why("the legacy rapier3d pipeline selected via --no-default-features --features rapier (ADR-15623); a default physics build steps on phys_v2"),
+        .why("stepping stays on the Regia solver when default features are off; the rapier stepping feature is gone (ADR-15726)"),
+    set("physics-cloth-gpu", "regia_physics", &["cloth-gpu"])
+        .tests()
+        .why("the learned GPU cloth energy shaders and compute pipeline against the CPU f64 reference (spec 55 § 11, ADR-15607)"),
     set("net-soak-desync-inject", "regia_net_soak", &["desync-inject"])
         .tests()
         .why("the lockstep fault hook (LockSim::perturb, the planted drift, the bot's --inject-desync-at) and the tests that plant a divergence: in a build exactly when the feature is named (ADR-8209)"),
@@ -475,6 +558,9 @@ pub const MATRIX: &[FeatureSet] = &[
     set("world-geom-stats", "regia_world_geom", &["stats"])
         .tests()
         .why("caller-owned native query work counters over Stage B, and their tests (ADR-8246)"),
+    set("world-geom-d2-voxels", "regia_world_geom", &["d2_voxels"])
+        .tests()
+        .why("the voxel volumes of a map: cook, queries, digs, state hash and snapshot, and their tests (spec 122 § 11.2, ADR-16872); a default build leaves the feature off"),
     set("nav-stage-b", "regia_nav", &["stage_b"])
         .tests()
         .why("the layered bake of a world-geometry map and its blocker and ground-edit feed, with its acceptance tests (ADR-8486)"),
@@ -494,12 +580,24 @@ pub const MATRIX: &[FeatureSet] = &[
     set("web-test-hooks", "regia_web", &["test-hooks"])
         .tests()
         .why("PlayerOptions::test_allocation_failure for the OOM acceptance harness; the browser half builds with the wasm32 player, a shipping player leaves it off"),
+    set("web-webvg", "regia_web", &["webvg"])
+        .tests()
+        .why("the opt-in WebGPU visibility path of the web player (spec 147 § 5, ADR-16978): the limits gate and the core-limits device request through regia_render; a default player leaves it off and does not link regia_render"),
     set("web-bridge-browser-tests", "regia_web_bridge", &["browser-tests"])
         .tests()
         .why("the real-browser CDP/WebDriver integration tests (tests/web_agent_browser.rs, ADR-11328); default builds leave them off"),
     set("phys-core-tools", "regia_phys_core", &["tools"])
         .tests()
         .why("offline heightfield baking and its tests (ADR-15416); a default build leaves the feature off"),
+    set("tune-dev-ecs-lua", "regia_tune", &["dev", "ecs", "lua"])
+        .tests()
+        .why("live-editing release flag, ECS bindings and Lua registration helpers (ADR-16389); default builds verify the bare core"),
+    set("presenter-agent", "regia_presenter", &["agent"])
+        .tests()
+        .why("the presenter's agent adapter and its tests (ADR-15799); the bare crate is the egui-only overlay"),
+    set("presenter-record", "regia_presenter", &["agent", "record"])
+        .tests()
+        .why("recording to WebM, the on-screen redaction and the recorded-demo test (ADR-16768); a default build leaves the encoder out"),
 ];
 
 /// Features deliberately not in [`MATRIX`], as `(package, feature, reason)`; `*` is every feature of
@@ -508,7 +606,7 @@ pub const OUTSIDE: &[(&str, &str, &str)] = &[
     (
         "regia_dylib",
         "*",
-        "forwards each `regia` feature one to one (tests/feature_forwarding.rs); the `regia` rows compile them",
+        "forwards each `regia_internal` feature one to one (tests/feature_forwarding.rs); the `regia` rows compile them",
     ),
     (
         "regia_render",
@@ -561,6 +659,46 @@ pub const OUTSIDE: &[(&str, &str, &str)] = &[
         "regia_web_bridge",
         "facade-js",
         "wasm32-only JS export (`window.regiaAgent`, ADR-11328): compiled under `--target wasm32-unknown-unknown`, not a native host feature row",
+    ),
+    (
+        "regia_agent",
+        "test-support",
+        "the dispatcher parts the area crates' tests drive: their dev-dependencies turn it on (ADR-17672); every non-test build compiles the off side",
+    ),
+    (
+        "regia_agent_content",
+        "*",
+        "`regia_agent` forwards each feature by the same name, so its rows compile them; `test-support` is on in every workspace test build (ADR-17672)",
+    ),
+    (
+        "regia_agent_play",
+        "*",
+        "`regia_agent` forwards each feature by the same name, so its rows compile them; `test-support` is on in every workspace test build (ADR-17672)",
+    ),
+    (
+        "regia_agent_render",
+        "*",
+        "`regia_agent` forwards each feature by the same name, so its rows compile them; `test-support` is on in every workspace test build (ADR-17672)",
+    ),
+    (
+        "regia_agent_sim",
+        "*",
+        "`regia_agent` forwards each feature by the same name, so its rows compile them; `test-support` is on in every workspace test build (ADR-17672)",
+    ),
+    (
+        "regia_agent_world",
+        "*",
+        "`regia_agent` forwards each feature by the same name, so its rows compile them; `test-support` is on in every workspace test build (ADR-17672)",
+    ),
+    (
+        "regia_agent_core",
+        "test-support",
+        "test helpers: the agent crates' dev-dependencies turn it on in every workspace test build (ADR-17672); every non-test build compiles the off side",
+    ),
+    (
+        "regia_internal",
+        "*",
+        "the umbrella features are compiled by the `regia` rows; the facade forwards each one (`regia_internal?/name`) under `link-static`",
     ),
 ];
 
@@ -1264,6 +1402,36 @@ e = []
     }
 
     #[test]
+    fn each_vm_has_a_standalone_test_row_and_a_facade_row() {
+        for (dialect, facade) in [("lua51", "lua"), ("luau", "luau")] {
+            assert!(
+                MATRIX.iter().any(|r| {
+                    r.package == "regia_script_lua"
+                        && r.no_default
+                        && r.all_targets
+                        && r.features == [dialect]
+                }),
+                "no standalone tests for {dialect}"
+            );
+            assert!(
+                MATRIX
+                    .iter()
+                    .any(|r| r.package == "regia" && r.features == [facade])
+            );
+        }
+        assert!(REGIA_ALL.contains(&"lua"));
+        assert_eq!(REGIA_EXCLUSIVE, ["luau"]);
+        for feature in REGIA_EXCLUSIVE {
+            assert!(!REGIA_ALL.contains(feature));
+            assert!(
+                MATRIX
+                    .iter()
+                    .any(|r| r.package == "regia" && r.features == [*feature])
+            );
+        }
+    }
+
+    #[test]
     fn the_all_features_row_names_every_umbrella_feature_but_the_host_bound_ones() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1280,8 +1448,12 @@ e = []
             let optional = !defaults.contains(feature);
             let in_all = REGIA_ALL.contains(&feature.as_str());
             if optional && !host_bound.contains(feature.as_str()) {
-                // `client` is pulled in by the defaults; everything else must be named.
-                assert!(in_all || feature == "client", "regia-all misses `{feature}`");
+                // `client` is pulled in by the defaults. `REGIA_EXCLUSIVE` cannot share a build
+                // with the rest of `REGIA_ALL` (Luau replaces the Lua 5.1 VM).
+                assert!(
+                    in_all || feature == "client" || REGIA_EXCLUSIVE.contains(&feature.as_str()),
+                    "regia-all misses `{feature}`"
+                );
             }
         }
     }

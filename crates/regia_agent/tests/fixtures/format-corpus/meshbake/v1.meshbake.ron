@@ -1,0 +1,5 @@
+version 1
+mesh assets/hero.obj
+high assets/hero_high.obj
+high_hash 1
+map normal normal.mbk

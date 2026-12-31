@@ -57,14 +57,15 @@ fn non_finite_impulse_strength_never_puts_a_non_finite_velocity_into_rapier() {
         // The NaN mass chunk never reaches rapier: it counts as skipped (ADR-1660).
         assert_eq!(result.spawned, 2, "{strength}");
         assert_eq!(result.skipped, 1, "{strength}");
-        assert_eq!(physics.bodies.len(), 2, "{strength}");
-        for (_, body) in physics.bodies.iter() {
-            let v = body.linvel();
+        assert_eq!(physics.body_count(), 2, "{strength}");
+        for handle in physics.body_handles() {
+            let body = physics.body_snapshot(handle).expect("body");
+            let v = body.linear_velocity;
             assert!(
                 v.x.is_finite() && v.y.is_finite() && v.z.is_finite(),
                 "{strength}: {v:?}"
             );
-            let p = body.translation();
+            let p = body.translation;
             assert!(
                 p.x.is_finite() && p.y.is_finite() && p.z.is_finite(),
                 "{strength}: {p:?}"
@@ -84,22 +85,14 @@ fn impulse_strength_is_an_outward_speed_plus_a_bounded_mass_term() {
         let mut budget = BodyBudget::default();
         let (result, mut physics) = spawn(&[chunk(1.0, mass)], Vec3::ZERO, strength, 0, &mut budget);
         assert_eq!(result.spawned, 1, "mass {mass}");
-        let regia_physics::PhysicsWorld {
-            ref mut bodies,
-            ref colliders,
-            ..
-        } = physics;
-        let (_, body) = bodies.iter_mut().next().expect("body");
-        assert!(
-            (body.linvel().x - speed).abs() < 1e-4,
-            "mass {mass}: {}",
-            body.linvel().x
-        );
-        assert!(body.linvel().y.abs() < 1e-5 && body.linvel().z.abs() < 1e-5);
+        let handle = physics.body_handles().into_iter().next().expect("body");
+        let vel = physics.body_velocity(handle).expect("body").0;
+        assert!((vel.x - speed).abs() < 1e-4, "mass {mass}: {}", vel.x);
+        assert!(vel.y.abs() < 1e-5 && vel.z.abs() < 1e-5);
         // The collider's density mass is added on attach. `additional_mass` joins it when mass
         // properties are recomputed, which the next physics step does.
-        body.recompute_mass_properties_from_colliders(colliders);
-        masses.push(body.mass());
+        assert!(physics.recompute_body_mass_properties(handle));
+        masses.push(physics.body_snapshot(handle).expect("body").mass);
     }
     // Mass 1, 0 and −5 all pass additional_mass 1 kg, so their simulated masses match. Mass 10
     // is 9 kg more. The collider's default density adds the same volume term to each.
@@ -117,7 +110,11 @@ fn a_finite_strength_pushes_chunks_outward_by_their_own_direction() {
     let mut budget = BodyBudget::default();
     let (result, physics) = spawn(&chunks, Vec3::ZERO, 4.0, 0, &mut budget);
     assert_eq!(result.spawned, 2);
-    let mut speeds: Vec<f32> = physics.bodies.iter().map(|(_, b)| b.linvel().x).collect();
+    let mut speeds: Vec<f32> = physics
+        .body_handles()
+        .into_iter()
+        .map(|h| physics.body_velocity(h).expect("body").0.x)
+        .collect();
     speeds.sort_by(f32::total_cmp);
     assert!(speeds[0] < -3.9 && speeds[1] > 3.9, "{speeds:?}");
 }
@@ -127,7 +124,7 @@ fn empty_chunk_lists_and_zero_strength_are_fine() {
     let mut budget = BodyBudget::default();
     let (result, physics) = spawn(&[], Vec3::ZERO, 5.0, 10, &mut budget);
     assert_eq!((result.spawned, result.skipped), (0, 0));
-    assert_eq!(physics.bodies.len(), 0);
+    assert_eq!(physics.body_count(), 0);
     assert_eq!(budget.len(), 0);
     let (result, _) = spawn(&[chunk(1.0, 1.0)], Vec3::ZERO, 0.0, 10, &mut budget);
     assert_eq!(result.spawned, 1);
@@ -138,8 +135,8 @@ fn a_chunk_at_the_origin_has_no_direction_and_still_spawns() {
     let mut budget = BodyBudget::default();
     let (result, physics) = spawn(&[chunk(0.0, 1.0)], Vec3::new(3.0, 3.0, 3.0), 5.0, 0, &mut budget);
     assert_eq!(result.spawned, 1);
-    let (_, body) = physics.bodies.iter().next().expect("body");
-    assert_eq!(body.linvel().x, 0.0);
+    let handle = physics.body_handles().into_iter().next().expect("body");
+    assert_eq!(physics.body_velocity(handle).expect("body").0.x, 0.0);
 }
 
 #[test]
@@ -161,7 +158,7 @@ fn non_finite_poses_and_invalid_shapes_are_skipped_and_leave_no_body_behind() {
     );
     assert_eq!((result.spawned, result.skipped), (1, 3));
     assert_eq!(
-        physics.bodies.len(),
+        physics.body_count(),
         1,
         "the invalid-shape body was removed again"
     );
@@ -177,7 +174,7 @@ fn non_finite_poses_and_invalid_shapes_are_skipped_and_leave_no_body_behind() {
         &mut budget,
     );
     assert_eq!((result.spawned, result.skipped), (0, 1));
-    assert_eq!(physics.bodies.len(), 0);
+    assert_eq!(physics.body_count(), 0);
 }
 
 #[test]
@@ -189,7 +186,7 @@ fn a_full_budget_skips_every_chunk_and_a_partial_one_the_tail() {
     }
     let (result, physics) = spawn(&chunks, Vec3::ZERO, 1.0, 8, &mut budget);
     assert_eq!((result.spawned, result.skipped), (0, 5), "budget exactly full");
-    assert_eq!(physics.bodies.len(), 0);
+    assert_eq!(physics.body_count(), 0);
     let (result, _) = spawn(&chunks, Vec3::ZERO, 1.0, 10, &mut budget);
     assert_eq!(
         (result.spawned, result.skipped),

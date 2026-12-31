@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Spec 140 § 6.2 (IOS-13, Linux half; ADR-10925): text from the iOS on-screen keyboard reaches a
-//! focused text field. winit's UIKit view turns `insertText:` into one `KeyboardInput` per
+//! focused text field. winit's UIKit text view turns an uncomposed `insertText:` into one `KeyboardInput` per
 //! character (`logical_key` = the character, physical key unidentified) and `deleteBackward` into
 //! `Backspace`; the runner names the keyboard's Return `Enter`. These are exactly the messages
 //! written here. Focus on the field turns the primary window's `ime_enabled` on, which is the

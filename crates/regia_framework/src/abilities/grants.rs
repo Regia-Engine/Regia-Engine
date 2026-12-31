@@ -829,6 +829,13 @@ fn query_tag(world: &World, owner: Entity, q: &TagQuery, want_held: bool) -> Opt
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ACTIVATION_CHECK_COUNT: Cell<u64> = const { Cell::new(0) };
 }
 

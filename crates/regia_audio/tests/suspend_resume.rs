@@ -329,6 +329,7 @@ fn filtered_patch() -> AudioPatch {
             max: 1.0,
             smoothing_secs: 0.0,
             binding: None,
+            derivative: None,
         }],
         layers: vec![PatchLayerDef {
             name: "hum".into(),
@@ -626,6 +627,7 @@ fn keyed_patch_recovers_at_the_retained_crossfade_before_the_next_tick() {
         max: 1.0,
         smoothing_secs: 0.01,
         binding: None,
+        derivative: None,
     });
     let layer = &mut patch.def.layers[0];
     layer.sound = None;
@@ -701,6 +703,7 @@ fn assert_patch_asset_defaults(keyed: bool) {
         max: 1.0,
         smoothing_secs: 0.01,
         binding: None,
+        derivative: None,
     });
     patch.def.layers[0].volume_curves.push(PatchCurveDef {
         parameter: "drive".into(),

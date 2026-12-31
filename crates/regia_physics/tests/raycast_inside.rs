@@ -12,7 +12,7 @@ use std::time::Duration;
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_physics::{
-    Collider, ColliderShape, PhysicsPlugin, PhysicsQuery, PhysicsStep, QueryFilter, RaycastHit, RigidBody,
+    Collider, ColliderShape, PhysicsPlugin, PhysicsQuery, PhysicsStep, QueryFilter, RayHit, RigidBody,
     Velocity,
 };
 
@@ -20,7 +20,7 @@ use regia_physics::{
 type RayCase = (Vec3, Vec3, f32);
 
 /// What each case reported: the closest hit and every hit.
-type Results = Vec<(Option<RaycastHit>, Vec<RaycastHit>)>;
+type Results = Vec<(Option<RayHit>, Vec<RayHit>)>;
 
 /// A static box with its top face at y = 0 and its bottom at y = -2 (4 m wide), plus a second
 /// box under it, top face y = -2.5 and bottom y = -3.5. Runs every ray after the physics step.
@@ -162,7 +162,7 @@ fn a_sphere_exit_normal_points_out() {
             ..Collider::default()
         },
     ));
-    let slot: Arc<Mutex<Option<RaycastHit>>> = Arc::new(Mutex::new(None));
+    let slot: Arc<Mutex<Option<RayHit>>> = Arc::new(Mutex::new(None));
     let out = slot.clone();
     app.add_systems(
         FixedUpdate,
@@ -320,7 +320,7 @@ fn a_nearer_entry_keeps_its_outward_normal() {
             },
         ));
     }
-    type Out = (Option<RaycastHit>, Vec<RaycastHit>);
+    type Out = (Option<RayHit>, Vec<RayHit>);
     let slot: Arc<Mutex<Option<Out>>> = Arc::new(Mutex::new(None));
     let out = slot.clone();
     app.add_systems(

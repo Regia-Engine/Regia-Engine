@@ -8,7 +8,10 @@ use std::net::SocketAddr;
 
 use regia_ecs::ecs::system::RunSystemOnce;
 use regia_ecs::prelude::*;
-use regia_net::bridge::{ClientBridge, FRAME_PART_BYTES, MAX_BACKLOG_BYTES, NetFrame, ServerBridge};
+use regia_net::bridge::{
+    BRIDGE_RELIABLE, BRIDGE_UNORDERED, ClientBridge, FRAME_PART_BYTES, MAX_BACKLOG_BYTES, NetFrame,
+    ServerBridge,
+};
 use regia_net::handshake::DisconnectReason;
 use regia_net::message::register_net_message;
 use regia_net::replication::register_replicated;
@@ -75,6 +78,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_net().0
+    }
+
+    fn with_net() -> (Self, LoopbackNet) {
         let net = LoopbackNet::new();
         let server = NetServer::with_secret(
             net.bind(addr(7000)).expect("bind"),
@@ -92,7 +99,7 @@ impl Rig {
         setup(&mut sw, NetMode::DedicatedServer);
         let mut cw = World::new();
         setup(&mut cw, NetMode::Client);
-        Self {
+        let rig = Self {
             server,
             client,
             sw,
@@ -102,7 +109,8 @@ impl Rig {
             gs: Schedule::default(),
             gc: Schedule::default(),
             now: 0,
-        }
+        };
+        (rig, net)
     }
 
     fn step(&mut self) {
@@ -353,4 +361,162 @@ fn a_new_connection_forgets_the_old_servers_ticks() {
             .applied
             .expect("frames applied");
     assert!(applied.0 < 1_000, "{applied:?}");
+}
+
+impl Rig {
+    fn join(&mut self) {
+        let limit = self.now + 2_000;
+        while !self.client.is_connected() {
+            self.step();
+            assert!(self.now < limit, "no join");
+        }
+        self.run(3);
+    }
+
+    /// Replaces the client with a new connection to the same server. The bridge and the world stay.
+    fn reconnect(&mut self, net: &LoopbackNet) {
+        self.client.disconnect();
+        self.client.flush(self.now);
+        self.run(3);
+        self.client = NetClient::connect(
+            net.bind(addr(0)).expect("bind"),
+            addr(7000),
+            ClientConfig::default(),
+            &(),
+        )
+        .expect("join fits");
+    }
+
+    /// Steps `n` times and returns every datagram the client's bridge put in its node's inbox.
+    fn client_inbox(&mut self, n: usize) -> Vec<Datagram> {
+        let mut got = Vec::new();
+        for _ in 0..n {
+            self.now += 16;
+            self.server.receive(self.now);
+            self.sb.pump_in(&mut self.sw, &mut self.server);
+            self.sb.pump_out(&mut self.sw, &mut self.server);
+            self.server.flush(self.now);
+            self.client.receive(self.now);
+            self.cb.pump_in(&mut self.cw, &mut self.client);
+            got.append(&mut self.cw.resource_mut::<NetNode>().inbox);
+            self.cb.pump_out(&mut self.cw, &mut self.client);
+            self.client.flush(self.now);
+        }
+        got
+    }
+
+    /// The same for the server's node.
+    fn server_inbox(&mut self, n: usize) -> Vec<Datagram> {
+        let mut got = Vec::new();
+        for _ in 0..n {
+            self.now += 16;
+            self.client.receive(self.now);
+            self.cb.pump_in(&mut self.cw, &mut self.client);
+            self.cb.pump_out(&mut self.cw, &mut self.client);
+            self.client.flush(self.now);
+            self.server.receive(self.now);
+            self.sb.pump_in(&mut self.sw, &mut self.server);
+            got.append(&mut self.sw.resource_mut::<NetNode>().inbox);
+            self.server.flush(self.now);
+        }
+        got
+    }
+}
+
+/// A bridge used for a second connection starts it clean: the unfinished frame of the first
+/// connection is not put in front of the second one's first frame.
+#[test]
+fn a_reused_client_bridge_forgets_the_old_connections_unfinished_frame() {
+    let (mut r, net) = Rig::with_net();
+    r.join();
+    let peer = r.client.peer_id().expect("connected");
+    let part = |last, byte, n| NetFrame {
+        last,
+        bytes: vec![byte; n],
+    };
+    r.server
+        .send(peer, BRIDGE_RELIABLE, &part(false, 0xAA, 100))
+        .expect("the head of a frame");
+    r.client_inbox(5);
+    r.reconnect(&net);
+    let mut got = r.client_inbox(20);
+    let peer = r.client.peer_id().expect("connected again");
+    r.server
+        .send(peer, BRIDGE_RELIABLE, &part(true, 0xBB, 50))
+        .expect("a whole frame");
+    got.extend(r.client_inbox(8));
+    assert!(
+        got.iter().all(|d| d.bytes.first() != Some(&0xAA)),
+        "the old connection's bytes were delivered"
+    );
+    assert!(got.iter().any(|d| d.bytes == vec![0xBB; 50]), "the new frame");
+}
+
+/// A bridge whose connection ended with `ReliableOverflow` sends again on the next connection.
+#[test]
+fn a_reused_client_bridge_sends_again_after_an_overflow() {
+    let (mut r, net) = Rig::with_net();
+    r.join();
+    let frame = |byte, n| Datagram {
+        peer: PeerId::SERVER,
+        channel: regia_net::message::Channel::ReliableOrdered,
+        bytes: vec![byte; n],
+    };
+    r.cw.resource_mut::<NetNode>()
+        .outbox
+        .push(frame(0xAA, MAX_BACKLOG_BYTES + 1));
+    r.cb.pump_out(&mut r.cw, &mut r.client);
+    assert!(!r.client.is_connected());
+    // Until the next connection is made nothing is queued for it: these frames belong to the old one.
+    r.cw.resource_mut::<NetNode>().outbox.push(frame(0x55, 50));
+    r.reconnect(&net);
+    assert_eq!(
+        r.cw.resource::<NetNode>().closed,
+        Some(DisconnectReason::ReliableOverflow)
+    );
+    r.join();
+    assert_eq!(r.cw.resource::<NetNode>().closed, None);
+    r.cw.resource_mut::<NetNode>().outbox.push(frame(0xBB, 50));
+    let got = r.server_inbox(8);
+    assert!(got.iter().any(|d| d.bytes == vec![0xBB; 50]), "the new frame");
+    assert!(got.iter().all(|d| d.bytes.first() != Some(&0x55)), "the old one");
+}
+
+/// Frames queued before the first connection is up are sent once it is.
+#[test]
+fn frames_queued_before_the_first_connection_are_kept() {
+    let (mut r, _net) = Rig::with_net();
+    r.cw.resource_mut::<NetNode>().outbox.push(Datagram {
+        peer: PeerId::SERVER,
+        channel: regia_net::message::Channel::ReliableOrdered,
+        bytes: vec![0xBB; 50],
+    });
+    let got = r.server_inbox(40);
+    assert!(got.iter().any(|d| d.bytes == vec![0xBB; 50]));
+}
+
+/// A server frame the client's bridge refuses ends the connection with `ProtocolError`, and that
+/// reason stays: the stream lost a part, so nothing after it can be trusted.
+#[test]
+fn a_refused_server_frame_ends_the_client_connection() {
+    let (mut r, _net) = Rig::with_net();
+    r.join();
+    let peer = r.client.peer_id().expect("connected");
+    r.server
+        .send(
+            peer,
+            BRIDGE_UNORDERED,
+            &NetFrame {
+                last: false,
+                bytes: vec![1; 10],
+            },
+        )
+        .expect("a split unordered frame");
+    r.run(8);
+    assert_eq!(
+        r.cw.resource::<NetNode>().closed,
+        Some(DisconnectReason::ProtocolError)
+    );
+    assert!(!r.client.is_connected(), "the transport connection ended too");
+    assert!(r.server.session().peer(peer).is_none(), "and the server was told");
 }

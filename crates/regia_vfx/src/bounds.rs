@@ -340,6 +340,15 @@ impl MotionForces {
         }
     }
 
+    /// Moves the vortex axis and the attractor by `-shift` (the floating-origin step of spec 78
+    /// § 12.2).
+    pub(crate) fn shift_origin(&mut self, shift: Vec3) {
+        self.origin -= shift;
+        for (axis, amount) in self.attractor.iter_mut().zip(shift.to_array()) {
+            *axis -= amount;
+        }
+    }
+
     /// The kernel's velocity change for a particle at `pos` with velocity `v` over `dt`, applied
     /// after the gravity, wind and drag step (`gpu/shaders.rs`, `update`, in that order).
     pub(crate) fn apply(&self, pos: Vec3, mut v: Vec3, dt: f32) -> Vec3 {

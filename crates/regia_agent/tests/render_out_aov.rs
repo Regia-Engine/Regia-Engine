@@ -157,7 +157,7 @@ fn run_with(
     setup: impl FnOnce(&mut App),
     script: impl FnOnce(&mut Client, &Path) + Send + 'static,
 ) -> PathBuf {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-aov-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-aov-{tag}"));
     let out = project.join("out");
     let mut app = App::new();
     app.add_plugins((

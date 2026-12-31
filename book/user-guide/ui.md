@@ -93,7 +93,8 @@ change can announce one). They surface as `toast` entries in the agent protocol'
 
 ## Accessibility
 
-`GameSettings`'s `accessibility` section sets subtitles and UI text scale; text renders through
+`GameSettings`'s `accessibility` section sets subtitles and UI text scale, and the UI follows the OS contrast, text
+size and motion settings ([Following the OS settings](accessibility.md#following-the-os-settings)); text renders through
 cosmic-text with script fallback (Latin, Arabic, CJK). Localization is fluent-bundle + BCP-47
 (`GameSettings.language`).
 
@@ -111,8 +112,11 @@ inside it on notched phones and handhelds (`docs/specs/18-runtime-ui.md`).
 ## Controller navigation
 
 Arrows, Tab, the D-pad, the left stick and the shoulder buttons move focus through one focus graph. Put a `Focusable`
-on every interactive node and a `DefaultFocus` on every screen; geometry does the rest. To shape the moves, put a
-`FocusGroup` on a container: its children are searched first, and each edge escapes (default), stops or wraps.
+on every interactive node and a `DefaultFocus` on every screen; geometry does the rest. Lists and menus stop at their
+first and last row, a menu bar stops at its ends, tab strips wrap from the last tab to the first, and a move at the edge
+of any other container leaves it. To shape the moves, put a `FocusGroup` on a container: its children are searched
+first, and each edge escapes (default), stops or wraps. Your `FocusGroup` replaces the built-in rules of a list, menu or
+tab strip.
 
 ```rust,wrap
 # use regia::prelude::*;
@@ -135,6 +139,26 @@ commands.entity(version_label).insert(TabIndex(-1));
 If the focused node is despawned or hidden while the player uses a controller, focus moves to the nearest node, so the
 focus ring is never lost. Agents can inspect the graph with `ui.nav_graph` and check it with `ui.nav_lint`
 ([UI focus graph](../agents/ui-navigation.md)).
+
+### Gamepad cursor
+
+Some screens only make sense with a pointer: a map, a large inventory. For those, turn on the software cursor. The right
+stick moves it and the right trigger clicks. It is off by default.
+
+```rust,wrap
+# use regia::prelude::*;
+# let world: &mut World = todo!();
+use regia_ui::soft_cursor::SoftCursor;
+
+let mut cursor = world.resource_mut::<SoftCursor>();
+cursor.enabled = true;
+// Physical pixels from a node's edge; 40 is the default.
+cursor.snap_radius = 60.0;
+```
+
+When the player eases the stick, the cursor snaps onto the nearest focusable node within `snap_radius`. A push past
+`snap_release` (half deflection by default) frees it. Disabled, hidden and covered nodes never take the cursor. Set
+`snap` to `false` for a free cursor ([software cursor](../agents/ui-soft-cursor.md)).
 
 ## Themes
 
@@ -180,6 +204,10 @@ commands.spawn((dialog_node, regia_ui::UiMotion::preset("dialog").unwrap_or_defa
 
 Details and the `ui.motion` method: [UI motion presets](../agents/ui-motion.md).
 
+For a motion whose target changes while it runs (a drawer, a panel that follows the pointer), queue
+`regia_ui::spring_to`, `spring_show` or `spring_hide` on the node: a spring keeps its speed when it gets a new target. See
+[springs](../agents/ui-animation.md#springs).
+
 ## Driving the UI from an agent
 
 `ui.query`, `ui.state`, `ui.click`, `ui.focus`, `ui.type` and `ui.set_value` find and operate nodes through the same input
@@ -208,8 +236,8 @@ instant. To follow a light or dark preference, set `ThemeMode::follow` and repor
 `ThemeMode::system_scheme`. See [UI runtime theme switch](../agents/ui-theme-switch.md).
 
 High contrast keeps the player's scheme: the built-ins include `regia-light-high-contrast` next to
-`regia-high-contrast`. On Windows, macOS and Android the OS light/dark appearance arrives as `SystemThemeChanged` and
-`ThemeMode { follow: Some(SchemePreference::System), .. }` follows it without host code. The swap fade follows the
+`regia-high-contrast`. On Windows, macOS, Android and Linux the OS light/dark appearance arrives as `SystemThemeChanged` and
+`ThemeMode { follow: Some(SchemePreference::System), .. }` follows it without host code. Linux reads the XDG Desktop Portal Settings `color-scheme` value; with no portal or no preference, no message is written. The swap fade follows the
 theme's `ease.standard` curve and blends in OKLab, so a dark-to-light switch brightens evenly; set the
 `ThemeTransition` resource to change its length, curve or blend space. Read `ThemeChanged` and `ThemeFadeFinished`
 messages to switch non-UI colors (a clear color, a post-process tint) in step with the UI. A settings menu stores the
@@ -221,6 +249,47 @@ Load an `IconSheet` (RGBA pages and named drawings such as `gear@16`, `gear@24`)
 spawn `Icon::new("gear")`: the icon picks the drawing that matches its size (`IconSize::Small`, `Medium`, `Large`
 follow the theme's icon size tokens), tints with the surrounding text color and recolors on a theme switch. The engine
 ships no icon artwork yet. See [UI icons](../agents/ui-icons.md).
+
+## Theme types of the default widgets
+
+Each default widget takes every size, color, and radius it draws from a theme type of its name.
+Override a type in your own `.theme.ron` to change that widget everywhere:
+
+```ron
+(
+    format_version: 2,
+    name: "my-game",
+    extends: "regia-dark",
+    types: {
+        "Toast": ( props: { "radius": "@radius.lg" } ),
+        "Radio.mark": ( selected: { "background": "@color.success" } ),
+    },
+)
+```
+
+| Widget | Types |
+|---|---|
+| Radio | `Radio` (the row), `Radio.mark` (the ring), `Radio.dot` |
+| Spin box | `SpinBox`, `SpinBox.step` (the minus and plus signs) |
+| Foldable | `Foldable` (the header), `Foldable.chevron`, `Foldable.body` |
+| Tabs | `Tabs` (one tab), `Tabs.indicator` (the line under the active tab) |
+| Toast | `Toast`, `Toast.bar`, and `Toast.bar.success`, `.warning`, `.danger` |
+| Progress | `Progress` (the track), `Progress.fill` (only its `background`) |
+| Scroll | `Scroll` (the track; `min_width` is the bar's thickness), `Scroll.thumb` |
+| Split | `Split` (the strip that takes the pointer), `Split.line` |
+
+A part such as `Radio.mark` takes the state of its widget: hover the row, and the ring uses its
+`hover` layer. A theme that does not extend a built-in one and has none of these types draws the
+widgets with its button and panel looks, without the parts.
+
+`ToastQueue::push_role(text, seconds, ToastRole::Success)` colors the bar at the toast's leading
+edge. The time-out stops while the pointer or the focus is on the toast.
+
+A split view's divider takes the focus. Left and right move it by 5 percent, or up and down when
+the panes are stacked, inside `min_ratio` and `max_ratio`.
+
+A tree view indents by the theme's `size.tree-indent`: 16 px, or 12 px at compact density. Set
+`TreeView::indent` to choose your own.
 
 ## Default design, and what is still open
 
@@ -238,13 +307,9 @@ Still open. None of these block the four shipped themes. Do not describe them as
 - `font.mono` names JetBrains Mono, and no TTF for it ships under `regia_ui/assets/fonts`. The
   platform monospace draws.
 - The engine ships no default icon glyphs. `<icon=name>` selects the font family `icon-<name>`.
-- There is no Checkbox widget. Radio, spin box, foldable, split, tabs, toast, progress, and
-  scroll draw with button or panel looks. They have no theme type of their own.
-- Toast role bars and hover-to-pause are not built. The compact tree indent and the split view's
-  5 percent keyboard step are not built.
-- `focus_mode` (`all`, `click`, `none`) is not a setting. Default edge rules for lists, menus,
-  and tab strips are not installed for you. `FocusGroup` rules work when the game sets them.
-- Gamepad-cursor snapping (`soft_cursor`) is not built.
+- The line under the active tab cross-fades when you change tabs; it does not slide. A foldable's
+  chevron swaps its glyph; it does not turn. Both steppers of a spin box light up together.
+- `focus_mode` (`all`, `click`, `none`) is not a setting.
 - Elevation tokens resolve onto the themed node. Nothing draws them as a drop shadow.
 - There is no JSON Schema for `.theme.ron`. `Regia.toml` has no `[ui] theme` key. Select a theme
   with `ActiveTheme` or `ui.theme_select`.

@@ -491,6 +491,9 @@ pub struct PortedSource {
     pub licence: String,
     /// The upstream copyright notice, e.g. `Copyright (c) Bevy contributors`.
     pub copyright: String,
+    /// Optional verbatim upstream license, including conditions beyond its SPDX identifier.
+    #[serde(default)]
+    pub licence_text: Option<String>,
     /// Upstream commit the files were taken from.
     pub commit: String,
     /// Upstream paths of the ported files.
@@ -595,6 +598,9 @@ pub fn validate_ported(ported: &[PortedSource]) -> Vec<String> {
             if value.trim().is_empty() {
                 problems.push(format!("{name}: `{field}` is empty"));
             }
+        }
+        if s.licence_text.as_ref().is_some_and(|text| text.trim().is_empty()) {
+            problems.push(format!("{name}: `licence_text` is empty"));
         }
         if s.files_from.is_empty() || s.files_to.is_empty() {
             problems.push(format!(
@@ -1422,6 +1428,14 @@ fn render_ported(out: &mut String, ported: &[PortedSource]) {
             let _ = writeln!(out, "  - into `{to}`");
         }
         out.push('\n');
+        if let Some(text) = &s.licence_text {
+            out.push_str("Retained upstream license text:\n\n```text\n");
+            out.push_str(text);
+            if !text.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("```\n\n");
+        }
     }
     if sorted
         .iter()
@@ -1669,6 +1683,7 @@ x = ["glam/serde"]
             url: "https://github.com/FyroxEngine/Fyrox".into(),
             licence: "MIT".into(),
             copyright: "Copyright (c) 2019-present Dmitry Stepanov and Fyrox Engine contributors".into(),
+            licence_text: None,
             commit: "0876f67".into(),
             files_from: vec!["fyrox-core/src/pool/mod.rs".into()],
             files_to: vec!["crates/regia_core/src/pool.rs".into()],
@@ -1714,6 +1729,7 @@ x = ["glam/serde"]
             url: "https://github.com/bevyengine/bevy".into(),
             licence: "MIT OR Apache-2.0".into(),
             copyright: "Copyright (c) Bevy contributors".into(),
+            licence_text: None,
             commit: "abc1234".into(),
             files_from: vec!["crates/bevy_math/src/curve/easing.rs".into()],
             files_to: vec!["crates/regia_core/src/easing.rs".into()],
@@ -1723,6 +1739,7 @@ x = ["glam/serde"]
             url: "https://github.com/recastnavigation/recastnavigation".into(),
             licence: "Zlib".into(),
             copyright: "Copyright (c) 2009 Mikko Mononen".into(),
+            licence_text: None,
             commit: "def5678".into(),
             files_from: vec!["Recast/Source/Recast.cpp".into()],
             files_to: vec!["crates/regia_nav/src/recast.rs".into()],
@@ -2077,16 +2094,16 @@ x = ["glam/serde"]
             let text = std::fs::read_to_string(root.join(notices)).expect("notices");
             for (font, licence) in [
                 (
-                    "crates/regia_editor/assets/fonts/JetBrainsMono-wght.ttf",
-                    "crates/regia_editor/assets/fonts/OFL-JetBrainsMono.txt",
+                    "crates/regia_style/assets/fonts/JetBrainsMono-wght.ttf",
+                    "crates/regia_style/assets/fonts/OFL-JetBrainsMono.txt",
                 ),
                 (
-                    "crates/regia_editor/assets/fonts/SpaceMono-Regular.ttf",
-                    "crates/regia_editor/assets/fonts/OFL-SpaceMono.txt",
+                    "crates/regia_style/assets/fonts/SpaceMono-Regular.ttf",
+                    "crates/regia_style/assets/fonts/OFL-SpaceMono.txt",
                 ),
                 (
-                    "crates/regia_editor/assets/fonts/Geist-wght.ttf",
-                    "crates/regia_editor/assets/fonts/OFL-Geist.txt",
+                    "crates/regia_style/assets/fonts/Geist-wght.ttf",
+                    "crates/regia_style/assets/fonts/OFL-Geist.txt",
                 ),
                 (
                     "crates/regia_ui/assets/fonts/Inter-Regular.ttf",
@@ -2218,9 +2235,9 @@ x = ["glam/serde"]
             .parent()
             .expect("workspace root");
         let fonts = [
-            "crates/regia_editor/assets/fonts/Geist-wght.ttf",
-            "crates/regia_editor/assets/fonts/JetBrainsMono-wght.ttf",
-            "crates/regia_editor/assets/fonts/SpaceMono-Regular.ttf",
+            "crates/regia_style/assets/fonts/Geist-wght.ttf",
+            "crates/regia_style/assets/fonts/JetBrainsMono-wght.ttf",
+            "crates/regia_style/assets/fonts/SpaceMono-Regular.ttf",
             "crates/regia_ui/assets/fonts/Inter-Bold.ttf",
             "crates/regia_ui/assets/fonts/Inter-Italic.ttf",
             "crates/regia_ui/assets/fonts/Inter-Regular.ttf",
@@ -2522,5 +2539,34 @@ x = ["glam/serde"]
         assert!(format!("{err:#}").contains("mirror.md"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&first).expect("first"), "old");
         assert!(!staging_path(&first).exists() && !staging_path(&second).exists());
+    }
+}
+
+#[cfg(test)]
+mod verbatim_port_license_tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_port_license_survives_parse_and_render() {
+        let record = r#"
+[[source]]
+project = "Example"
+url = "https://example.invalid/project"
+licence = "BSD-3-Clause"
+copyright = "Copyright (c) Example"
+commit = "abc1234"
+files_from = ["include/example.h"]
+files_to = ["crates/example/src/port.rs"]
+licence_text = "Copyright (c) Example\n\n4. An additional upstream condition.\n"
+"#;
+        let rows = parse_ported(record).expect("record");
+        let license = rows[0].licence_text.as_deref().expect("full license");
+        assert!(validate_ported(&rows).is_empty());
+        let rendered = render_ported_section(&rows);
+        assert!(rendered.contains(license));
+        assert!(rendered.contains("4. An additional upstream condition."));
+        let mut empty = rows;
+        empty[0].licence_text = Some(String::new());
+        assert!(validate_ported(&empty).iter().any(|p| p.contains("licence_text")));
     }
 }

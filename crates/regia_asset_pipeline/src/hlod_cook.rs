@@ -295,6 +295,10 @@ impl MeshSoup {
     }
 
     /// The cooked mesh file of this soup, as asset `id`.
+    ///
+    /// The file stores no deform weight channel: a proxy is a distant draw-only stand-in for the
+    /// merged sources, not a dent target, and its welded and simplified vertices have no single
+    /// source weight.
     pub fn to_cooked_file(&self, id: AssetId) -> Result<Vec<u8>, String> {
         let cpu = CpuMesh {
             positions: self.positions.clone(),

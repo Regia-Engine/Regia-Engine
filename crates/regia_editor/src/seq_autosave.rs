@@ -24,7 +24,7 @@ use std::path::{Component, Path};
 use regia_ecs::prelude::*;
 use regia_framework::sequencer::{Sequence, SequencePlayer};
 
-use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot, OpenDoc, OpenProvider};
 use crate::seq_curve_panel::{SeqCurvePanel, open_sequence_text, project_root};
 
 /// The provider kind.
@@ -104,15 +104,39 @@ fn dirty_players(world: &World) -> Vec<(Entity, DocKey)> {
         if !is_dirty(world, player) {
             continue;
         }
-        let file = root
-            .as_deref()
-            .map_or_else(|| Path::new(path).to_path_buf(), |root| root.join(path));
-        let key = DocKey::new(KIND, Some(&file));
+        let key = DocKey::new(KIND, Some(&sequence_file(root.as_deref(), path)));
         if seen.insert(key.id()) {
             out.push((player, key));
         }
     }
     out
+}
+
+/// The open documents of the editor, clean ones too (`editor.documents`).
+pub(crate) const OPEN: OpenProvider = OpenProvider {
+    kind: KIND,
+    open,
+    file_text: None,
+};
+
+fn open(world: &World) -> Vec<OpenDoc> {
+    let Some(panel) = world.get_resource::<SeqCurvePanel>() else {
+        return Vec::new();
+    };
+    let root = project_root(world);
+    panel
+        .paths
+        .values()
+        .map(|path| OpenDoc {
+            key: DocKey::new(KIND, Some(&sequence_file(root.as_deref(), path))),
+            session: None,
+        })
+        .collect()
+}
+
+/// The file of the project-relative `path`.
+fn sequence_file(root: Option<&Path>, path: &str) -> std::path::PathBuf {
+    root.map_or_else(|| Path::new(path).to_path_buf(), |root| root.join(path))
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {

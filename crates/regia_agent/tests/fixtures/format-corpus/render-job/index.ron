@@ -23,6 +23,12 @@
             version: 4,
             file: "v4.ron",
             origin: "registry fixture (version 3) loaded and re-encoded by the loader at version 4",
+            exercises: "what version 4 wrote; migrates by the version number alone",
+        ),
+        (
+            version: 5,
+            file: "v5.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
             exercises: "the current version: what the loader writes today must stay readable",
         ),
     ],

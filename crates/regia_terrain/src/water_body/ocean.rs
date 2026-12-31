@@ -69,7 +69,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use regia_app::prelude::{Reflect, bevy_reflect};
 use serde::{Deserialize, Serialize};
 
-use super::shore::{self, ShoreField};
+use super::shore;
 use super::swell::{self, SwellInstant, SwellSample};
 use super::{
     GRAVITY, Swell, WaterBody, WaterBodyError, WaterClock, WaterShape, WaterSurface, WaterTier, range,
@@ -181,6 +181,12 @@ pub struct FftOcean {
     /// Rescales the drawn Jacobian by the slope variance the faded bands lost, so whitecaps keep
     /// their share of the surface with distance (ADR-2843; off by default).
     pub whitecap_rescale: bool,
+    /// Break crest foam into lace and rafts (ADR-16498). Off by default, so the drawn foam stays
+    /// the fine-noise sheet and a save from before this field still loads.
+    pub foam_look: bool,
+    /// Read each coarser FFT tile through a variance-preserving triangle blend (ADR-16498). Off
+    /// by default, so the surface stays the single bilinear tap.
+    pub tile_blend: bool,
 }
 
 impl Default for FftOcean {
@@ -204,6 +210,8 @@ impl Default for FftOcean {
             foam_decay: 0.0,
             foam_growth: super::ocean_foam::DEFAULT_FOAM_GROWTH,
             whitecap_rescale: false,
+            foam_look: false,
+            tile_blend: false,
         }
     }
 }
@@ -865,6 +873,82 @@ impl OceanFrame {
         }
     }
 
+    /// [`Self::sample`] with the far-sea tile blend when `tile_blend` is set (ADR-16498).
+    ///
+    /// `false` is [`Self::sample`] unchanged. `true` mixes three hash-offset taps on every band
+    /// but the finest, with the same L2 weights as the shader. The blend is not stored on the
+    /// frame: the caller passes the ocean's flag, so a cached frame serves both.
+    #[must_use]
+    pub fn sample_at(&self, x: f32, z: f32, tile_blend: bool) -> SwellSample {
+        if !tile_blend {
+            return self.sample(x, z);
+        }
+        let (x64, z64) = (f64::from(x), f64::from(z));
+        let mut offset = [0.0f32; 3];
+        let mut dpdx = [1.0f32, 0.0, 0.0];
+        let mut dpdz = [0.0f32, 0.0, 1.0];
+        let mut velocity = [0.0f32; 3];
+        let bands = self.tables.bands.len() as u32;
+        for (index, (band, grid)) in self.tables.bands.iter().zip(&self.grids).enumerate() {
+            let blend =
+                super::ocean_filter::tile_blend(x, z, (1.0 / band.tile) as f32, index as u32, bands, true);
+            let mut dx = 0.0;
+            let mut h = 0.0;
+            let mut dz = 0.0;
+            let mut dxz = 0.0;
+            let mut dxx = 0.0;
+            let mut hx = 0.0;
+            let mut hz = 0.0;
+            let mut dzz = 0.0;
+            let mut vx = 0.0;
+            let mut vy = 0.0;
+            let mut vz = 0.0;
+            for tap in 0..3 {
+                let w = blend.weight[tap];
+                if w <= 0.0 {
+                    continue;
+                }
+                let c = BilinearCell::new(
+                    x64 + f64::from(blend.offset[tap][0]),
+                    z64 + f64::from(blend.offset[tap][1]),
+                    band.tile,
+                    self.tables.size,
+                );
+                dx += w * c.of(&grid.dx);
+                h += w * c.of(&grid.h);
+                dz += w * c.of(&grid.dz);
+                let xz = c.of(&grid.dxz);
+                dxz += w * xz;
+                dxx += w * c.of(&grid.dxx);
+                hx += w * c.of(&grid.hx);
+                hz += w * c.of(&grid.hz);
+                dzz += w * c.of(&grid.dzz);
+                vx += w * c.of(&grid.vx);
+                vy += w * c.of(&grid.vy);
+                vz += w * c.of(&grid.vz);
+            }
+            offset[0] += dx;
+            offset[1] += h;
+            offset[2] += dz;
+            dpdx[0] += dxx;
+            dpdx[1] += hx;
+            dpdx[2] += dxz;
+            dpdz[0] += dxz;
+            dpdz[1] += hz;
+            dpdz[2] += dzz;
+            velocity[0] += vx;
+            velocity[1] += vy;
+            velocity[2] += vz;
+        }
+        SwellSample {
+            offset,
+            dpdx,
+            dpdz,
+            velocity,
+            jacobian: dpdx[0] * dpdz[2] - dpdx[2] * dpdz[0],
+        }
+    }
+
     /// The displacement the ring grid gives the rest point `(x, z)` on cells of `cell` meters:
     /// each band faded by [`crate::water::vertex_wave_fade`] of its [`OceanBand::rms_k`] (mirrors
     /// `water_body.wgsl` `ocean_offset`). `cell = 0` keeps every band.
@@ -880,6 +964,55 @@ impl OceanFrame {
             offset[0] += fade * c.of(&grid.dx);
             offset[1] += fade * c.of(&grid.h);
             offset[2] += fade * c.of(&grid.dz);
+        }
+        offset
+    }
+
+    /// [`Self::grid_offset`] with the far-sea tile blend when `tile_blend` is set (ADR-16498).
+    ///
+    /// `false` is [`Self::grid_offset`]. The finest band stays one tap. `(x, z)` are world metres,
+    /// the same position the shader hashes (`grid center + rest`).
+    #[must_use]
+    pub fn grid_offset_blended(&self, x: f64, z: f64, cell: f32, tile_blend: bool) -> [f32; 3] {
+        if !tile_blend {
+            return self.grid_offset(x, z, cell);
+        }
+        let mut offset = [0.0f32; 3];
+        let bands = self.tables.bands.len() as u32;
+        for (index, (band, grid)) in self.tables.bands.iter().zip(&self.grids).enumerate() {
+            let fade = crate::water::vertex_wave_fade(cell, band.rms_k as f32);
+            if fade <= 0.0 {
+                continue;
+            }
+            let blend = super::ocean_filter::tile_blend(
+                x as f32,
+                z as f32,
+                (1.0 / band.tile) as f32,
+                index as u32,
+                bands,
+                true,
+            );
+            let mut dx = 0.0;
+            let mut h = 0.0;
+            let mut dz = 0.0;
+            for tap in 0..3 {
+                let w = blend.weight[tap];
+                if w <= 0.0 {
+                    continue;
+                }
+                let c = BilinearCell::new(
+                    x + f64::from(blend.offset[tap][0]),
+                    z + f64::from(blend.offset[tap][1]),
+                    band.tile,
+                    self.tables.size,
+                );
+                dx += w * c.of(&grid.dx);
+                h += w * c.of(&grid.h);
+                dz += w * c.of(&grid.dz);
+            }
+            offset[0] += fade * dx;
+            offset[1] += fade * h;
+            offset[2] += fade * dz;
         }
         offset
     }
@@ -1032,13 +1165,41 @@ static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Mutex::default);
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static EVOLVES: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SCRATCH_ALLOCS: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MEMO_LOCKS: Cell<u64> = const { Cell::new(0) };
 }
 
 // Scratch for `inverse_fft_2d`'s transpose, one buffer per thread.
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1050,6 +1211,13 @@ struct TickFrame {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TICK_FRAME: RefCell<Option<TickFrame>> = const { RefCell::new(None) };
 }
 
@@ -1247,7 +1415,7 @@ struct OceanPoint {
     weight: f32,
 }
 
-/// What a plane's waves come from ([`WaterBody::set_wave_mode`], `water.set_mode`).
+/// The wave source for a plane or outline lake ([`WaterBody::set_wave_mode`], `water.set_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaveMode {
@@ -1279,17 +1447,17 @@ impl WaveMode {
 }
 
 impl WaterBody {
-    /// What this plane's waves come from now (`None` on a ribbon, which has neither).
+    /// The active wave source, or `None` on ribbons and meshes.
     #[must_use]
     pub fn wave_mode(&self) -> Option<WaveMode> {
         match (&self.shape, &self.ocean) {
-            (WaterShape::Ribbon { .. } | WaterShape::Outline { .. } | WaterShape::Mesh { .. }, _) => None,
-            (WaterShape::Plane { .. }, Some(_)) => Some(WaveMode::Fft),
-            (WaterShape::Plane { .. }, None) => Some(WaveMode::Swell),
+            (WaterShape::Ribbon { .. } | WaterShape::Mesh { .. }, _) => None,
+            (WaterShape::Plane { .. } | WaterShape::Outline { .. }, Some(_)) => Some(WaveMode::Fft),
+            (WaterShape::Plane { .. } | WaterShape::Outline { .. }, None) => Some(WaveMode::Swell),
         }
     }
 
-    /// Switches this plane between its swell and its FFT ocean, keeping both authored setups.
+    /// Switches a plane or outline lake between its swell and its FFT ocean, keeping both authored setups.
     ///
     /// [`WaveMode::Swell`] parks the ocean in [`Self::parked_ocean`]: queries and drawing go back
     /// to the body's swell. A body with no swell of its own takes the ocean's stand-in
@@ -1299,9 +1467,9 @@ impl WaterBody {
     ///
     /// # Errors
     ///
-    /// [`WaterBodyError::OceanNeedsPlane`] on a ribbon; the body does not change.
+    /// [`WaterBodyError::OceanNeedsPlane`] on a ribbon or imported mesh. The body stays unchanged.
     pub fn set_wave_mode(&mut self, mode: WaveMode) -> Result<(), WaterBodyError> {
-        if !matches!(self.shape, WaterShape::Plane { .. }) {
+        if !matches!(self.shape, WaterShape::Plane { .. } | WaterShape::Outline { .. }) {
             return Err(WaterBodyError::OceanNeedsPlane);
         }
         match mode {
@@ -1326,16 +1494,16 @@ impl WaterBody {
         Ok(())
     }
 
-    /// The FFT ocean this body draws and answers queries with: a plane's [`FftOcean`].
+    /// The [`FftOcean`] a plane or outline lake uses for drawing and queries.
     #[must_use]
     pub fn active_ocean(&self) -> Option<&FftOcean> {
         match (&self.shape, &self.ocean) {
-            (WaterShape::Plane { .. }, Some(ocean)) => Some(ocean),
+            (WaterShape::Plane { .. } | WaterShape::Outline { .. }, Some(ocean)) => Some(ocean),
             _ => None,
         }
     }
 
-    /// The swell this plane falls to: its own, or the stand-in of its ocean
+    /// The fallback swell of a plane or outline lake. Uses the authored swell or its ocean's stand-in
     /// ([`FftOcean::stand_in_swell`]).
     #[must_use]
     pub fn fallback_swell(&self) -> Option<Cow<'_, Swell>> {
@@ -1381,24 +1549,23 @@ impl WaterBody {
         Cow::Owned(drawn)
     }
 
-    /// [`Self::surface_on`] of a plane with an ocean: the rest point by the same Newton steps,
-    /// on the blended surface.
+    /// The blended surface on a plane or outline. Only planes need the horizontal inverse.
     pub(super) fn ocean_surface(
         &self,
         ocean: &FftOcean,
         x: f32,
         z: f32,
         clock: &WaterClock,
-        shore: Option<&ShoreField>,
+        query: super::query::BedQuery<'_>,
     ) -> Option<WaterSurface> {
-        let WaterShape::Plane {
+        let shore = query.field;
+        let plane = self.wave_plane()?;
+        let super::WavePlane {
             center,
             half_extent,
             flow,
-        } = &self.shape
-        else {
-            return None;
-        };
+            ..
+        } = plane;
         let seconds = clock.seconds();
         // A rest point inside the rectangle can land at most one shift-bound away. Reject that
         // before the inverse FFT and before Newton. A frame already built for this tick uses its
@@ -1428,15 +1595,14 @@ impl WaterBody {
         // The swell is only asked for where a bed brings it in.
         let instant: Option<SwellInstant> =
             shore.map(|_| swell.instant(seconds, [f64::from(x), f64::from(z)], usize::MAX));
-        let bed = |r: [f32; 2]| shore.and_then(|f| f.sample(r[0], r[1]));
         let point = |r: [f32; 2]| -> OceanPoint {
-            let depth = bed(r).map(|b| b.depth);
-            let weight = ocean.shore_weight(depth);
-            let f = frame.sample(r[0], r[1]);
+            let bed = query.at(r);
+            let weight = ocean.shore_weight(bed.depth);
+            let f = frame.sample_at(r[0], r[1], ocean.tile_blend);
             let ocean_foam = swell::crest_foam(f.jacobian, ocean.crest_foam, ocean.foam_onset);
             let (sample, swell_foam, ratio) = match &instant {
                 Some(instant) if weight < 1.0 => {
-                    let (s, ratio) = instant.sample_on(r, depth);
+                    let (s, ratio) = instant.sample_bed(r, bed);
                     (blend_samples(&s, &f, weight), instant.foam_at(&s), ratio)
                 }
                 _ => (f, 0.0, 0.0),
@@ -1449,17 +1615,10 @@ impl WaterBody {
                 weight,
             }
         };
-        let (rest, miss) = swell::rest_point_by(x, z, |r| point(r).sample);
-        let inside =
-            (rest[0] - center[0]).abs() <= half_extent[0] && (rest[1] - center[2]).abs() <= half_extent[1];
-        if !inside {
-            return None;
-        }
-        let under = bed(rest);
-        if under.is_some_and(|b| b.depth <= 0.0) {
-            return None;
-        }
-        let p = point(rest);
+        let (rest, miss) = plane.rest(x, z, |r| point(r).sample)?;
+        let mut p = point(rest);
+        p.sample = p.sample.on_plane(plane.fixed_edge);
+        let under = self.wet_bed(query, rest, [x, z], p.sample.offset[1])?;
         let v = p.sample.velocity;
         let w = p.weight;
         Some(WaterSurface {
@@ -1470,7 +1629,7 @@ impl WaterBody {
             rest,
             miss,
             depth: under.map(|b| b.depth),
-            shore_distance: under.map(|b| b.distance.max(0.0)),
+            shore_distance: self.shore_distance(under, x, z),
             breaking: if under.is_some() {
                 (1.0 - w) * shore::breaker_foam(p.ratio)
             } else {
@@ -1485,6 +1644,7 @@ impl WaterBody {
 
 #[cfg(test)]
 mod tests {
+    use super::super::shore::ShoreField;
     use super::*;
 
     fn ocean() -> FftOcean {
@@ -2236,6 +2396,30 @@ mod tests {
         assert!(foamy > 0 && foamy < total, "{foamy} of {total}");
     }
 
+    /// The tile blend is off unless asked: `sample_at(false)` and `grid_offset_blended(false)`
+    /// match the unblended taps, and turning it on moves the coarse bands (ADR-16498).
+    #[test]
+    fn tile_blend_off_matches_the_sample_and_on_moves_the_surface() {
+        let frame = frame_at(&ocean(), 12.0);
+        let mut moved = false;
+        for i in 0..48 {
+            let x = i as f32 * 17.0 - 200.0;
+            let z = (i * 13) as f32 * 9.0 - 180.0;
+            let plain = frame.sample(x, z);
+            let off = frame.sample_at(x, z, false);
+            assert!((plain.offset[1] - off.offset[1]).abs() < 1.0e-6);
+            assert!((plain.jacobian - off.jacobian).abs() < 1.0e-5);
+            let on = frame.sample_at(x, z, true);
+            if (on.offset[1] - plain.offset[1]).abs() > 1.0e-4 {
+                moved = true;
+            }
+            let g0 = frame.grid_offset(f64::from(x), f64::from(z), 0.0);
+            let g1 = frame.grid_offset_blended(f64::from(x), f64::from(z), 0.0, false);
+            assert!((g0[1] - g1[1]).abs() < 1.0e-6);
+        }
+        assert!(moved, "the blend should move a coarse band");
+    }
+
     /// The default onset gives a windy sea whitecaps on a little of its surface, and more wind
     /// more of them (a linear sea's `1 − J` has a deviation near 0.12 here, so an onset of 0.35
     /// would leave it bare).
@@ -2278,6 +2462,7 @@ mod tests {
                 min: [-880.0, -500.0],
                 max: [880.0, 500.0],
                 cell: 4.0,
+                period: 8.0,
             },
             |x, _| (x - 400.0) / 20.0,
         )

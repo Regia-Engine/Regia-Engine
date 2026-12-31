@@ -110,6 +110,10 @@ payload? }`, `set_notify { index, … }`, `remove_notify { index }`, `root_motio
 reflected path, e.g. `Transform.translation.y`). The first edit of a clip copies its imported
 notifies into the sidecar, so they are kept.
 
+Every authoring op answers with `notifies`, and `index` is a notify's place in that list. The list
+keeps its order when `set_notify` moves a notify past another one, so an index stays valid until a
+notify is added or removed.
+
 `add_notify` and `set_notify` also take `duration` (seconds). Above 0 the notify becomes a
 window that fires begin, tick and end events while the clip plays. `0` or `null` makes it an
 instant notify again. A window keeps at least 1/30 s and is cut at the clip end. A negative or
@@ -264,6 +268,7 @@ with Enter and takes typed search text.
 | `unknown_parameter` | `live_value` for a parameter the graph does not declare |
 | `nothing_recorded` | `editor.anim_scrub` before anything was recorded |
 | `frame_out_of_range` | `editor.anim_scrub` past the last recorded frame |
+| `bad_notify_time` | `editor.anim_clip` with a notify `time` outside the range of a 32-bit float |
 | `bad_range` | `editor.anim_clip { op: "preview", range }` that is not `0 <= start < end` |
 | `unknown_curve` | `editor.curve_view` with a key the panel does not list |
 | `curve_view_bad_layout` | `editor.curve_view` with a layout other than `overlay`, `stacked` or `normalized` |
@@ -311,9 +316,12 @@ to the preview rig). `smooth` steps the preview point `steps` times by `dt` seco
 **New clip.** The recorder section of the Parameters panel has a **New clip** form: a name, the
 source (**Current pose** or **Recorded frames** with first, last and frames per second), and
 **Overwrite**. **Create clip** writes a cooked clip to `assets/clips/<name>.cooked`, adds it to the
-preview rig and opens it in the Clip panel. A pose becomes a one-frame clip; recorded frames are
-keyed at their play-frame times (frame number divided by the frames per second), joints that do
-not move get one static key, and rotations are kept on one hemisphere so the clip does not spin
+preview rig and opens it in the Clip panel. A pose becomes a one-frame clip. Recorded frames
+that store a simulation time are keyed on that clock: the first sample is at 0 and each later
+sample is the elapsed simulation seconds, so a 30 Hz recording keeps that duration even when the
+form's frames per second is 60. A pause advances the frame counter and adds no frame. Frames with
+no simulation time still use the play-frame counter divided by the frames per second. Joints that
+do not move get one static key, and rotations are kept on one hemisphere so the clip does not spin
 between keys. Writing a file is not an undo step.
 
 ```json

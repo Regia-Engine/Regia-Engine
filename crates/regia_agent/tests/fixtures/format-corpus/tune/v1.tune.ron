@@ -1,0 +1,17 @@
+(
+    format: "regia-tune",
+    version: 1,
+    dials: [
+        (id: "a.b", value: 1.5),
+    ],
+    presets: [
+        (
+            name: "arcade",
+            kind: "game",
+            note: "snappier",
+            values: [
+                (id: "a.b", value: 2),
+            ],
+        ),
+    ],
+)

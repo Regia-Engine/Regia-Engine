@@ -1,8 +1,9 @@
 # Outliner batch edits: rename many, delete referrers (agents)
 
-Two Outliner edits work on many entities at once (ADR-13300): **Rename selected…** renames the selection
-by search and replace, and **Delete** warns when other entities still point at what is being deleted.
-Each is one undo step on the editor's undo stack.
+Three Outliner edits work on many entities at once (ADR-13300, ADR-16857): **Rename selected…** renames
+the selection by search and replace, **Name from content** names it after its meshes, materials and
+components, and **Delete** warns when other entities still point at what is being deleted. Each is one
+undo step on the editor's undo stack.
 
 ## `editor.outliner_rename_many`
 
@@ -40,6 +41,39 @@ selection is `data.hierarchy_error` as on [hierarchy edits](hierarchy.md). `rena
 ```text
 $ regia agent call editor.outliner_rename_many '{"entities":[4294967301,4294967302],"search":"^crate_(\\d+)$","replace":"{parent} crate {n}","regex":true,"counter_padding":2,"preview":true}'
 → {"rows":[{"entity":4294967301,"old":"crate_7","new":"Room crate 01","error":null},{"entity":4294967302,"old":"crate_9","new":"Room crate 02","error":null}],"renamed":0,"preview":true,"undoable":3}
+```
+
+## `editor.outliner_auto_name`
+
+The Outliner's row menu **Name from content** (and the command palette's `outliner.auto_name`) names the
+selection after what it is. This method does the same edit.
+
+| Param | Kind | Meaning |
+|---|---|---|
+| `entities` | array | Entity ids, in numbering order; absent = the editor selection. |
+| `preview` | boolean | Only plan: return the rows and rename nothing (default false). |
+
+An entity is named after the first of these it has:
+
+| `from` | The name |
+|---|---|
+| `mesh` | The mesh file without folder and extension (`assets/props/crate.glb` is `crate`), the named part of a `file.glb#mesh/Body` reference (`Body`), a built-in mesh (`Cube`) or the shape of a primitive (`Conical Frustum`). |
+| `material` | The material file (`oak.material.ron` is `oak`), when no mesh gives a name. |
+| `component` | The main component, as the Outliner's row icon shows it: `Point Light`, `Camera`, `Trigger`, … |
+| `null` | Nothing to name it after, or no level name to change. The entity keeps its name and counts in `skipped`. |
+
+A reference by asset id (`asset:…`) holds no readable name, so the next line of the table applies. Names
+stay distinct: when any other entity of the level has the name, the next free number is added (`rock`,
+`rock 2`, `rock 3`). An entity already named after its content keeps its name and number, so a second
+call changes nothing and adds no undo step.
+
+It answers `{ rows: [{ entity, old, new, from }], renamed, skipped, preview, undoable }`. A missing
+entity or an empty selection is `data.hierarchy_error` as on [hierarchy edits](hierarchy.md), and
+nothing is renamed.
+
+```text
+$ regia agent call editor.outliner_auto_name '{"entities":[4294967301,4294967302,4294967303]}'
+→ {"rows":[{"entity":4294967301,"old":"Entity","new":"crate","from":"mesh"},{"entity":4294967302,"old":"Entity","new":"crate 2","from":"mesh"},{"entity":4294967303,"old":"Entity","new":"Point Light","from":"component"}],"renamed":3,"skipped":0,"preview":false,"undoable":4}
 ```
 
 ## `editor.delete_referrers`

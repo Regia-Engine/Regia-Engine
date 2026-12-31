@@ -6,7 +6,7 @@
 //! tampered download never looks fetched. Nothing here runs downloaded content.
 
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::Deserialize;
 
@@ -171,7 +171,7 @@ fn download_checked(url: &str, dest: &Path, file: &SceneFile) -> Result<(), Benc
     let mut part = dest.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
-    let status = Command::new("curl")
+    let status = regia_core::program::command("curl")
         .args(["-fsSL", "--retry", "2", url, "-o"])
         .arg(&part)
         .stdin(Stdio::null())
@@ -189,6 +189,21 @@ fn download_checked(url: &str, dest: &Path, file: &SceneFile) -> Result<(), Benc
         ));
     }
     std::fs::rename(&part, dest).map_err(|err| failed(format!("{}: {err}", dest.display())))
+}
+
+/// Formats a local directory as a `file://` base URL ending in `/` that `curl` accepts on both
+/// Unix (`file:///tmp/.../`) and Windows (`file:///C:/.../`).
+#[cfg(test)]
+pub(super) fn file_url_dir(dir: &Path) -> String {
+    let raw = dir.display().to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let slashed = stripped.replace('\\', "/").replace(' ', "%20");
+    let trimmed = slashed.trim_end_matches('/');
+    if trimmed.starts_with('/') {
+        format!("file://{trimmed}/")
+    } else {
+        format!("file:///{trimmed}/")
+    }
 }
 
 #[cfg(test)]
@@ -289,7 +304,7 @@ mod tests {
         let source = dir.join("source");
         std::fs::create_dir_all(&source).expect("mkdir");
         std::fs::write(source.join("model.glb"), b"payload").expect("write");
-        let base = format!("file://{}/", source.display());
+        let base = file_url_dir(&source);
         let assets = dir.join("assets");
         let good = scene(SceneFile {
             path: "model.glb".into(),

@@ -175,6 +175,8 @@ pub fn dylib_extension() -> &'static str {
 /// - Linux: any mapping in `/proc/self/maps` whose file is `libstd-*.so`.
 /// - Windows: any loaded module named `std-*.dll`.
 /// - macOS: any dyld image named `libstd-*.dylib`.
+/// - FreeBSD: a `libstd-*.so` among the libraries the running executable asks the loader for
+///   (there is no procfs by default).
 /// - Other targets: the check is skipped and this returns `true`.
 ///
 /// On Windows and macOS a `std` shared library is mapped iff the editor itself was built with
@@ -190,7 +192,7 @@ pub fn process_links_dynamic_std() -> bool {
             .map(|maps| maps_report_dynamic_std(&maps))
             .unwrap_or(false)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
         process_modules_include_dynamic_std()
     }
@@ -198,7 +200,12 @@ pub fn process_links_dynamic_std() -> bool {
     {
         dyld_images_include_dynamic_std()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "freebsd")]
+    {
+        use crate::extension::load::{HostStd, host_links_dynamic_std};
+        matches!(host_links_dynamic_std(), HostStd::Dynamic)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows)))]
     {
         true
     }
@@ -247,7 +254,7 @@ fn maps_report_dynamic_std(maps: &str) -> bool {
 /// Windows probe: true when any module loaded in this process is the toolchain's `std-*.dll`
 /// (enumerated with the kernel32 entry points; the regression test repeats the enumeration
 /// through the psapi entry points as an independent probe).
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn process_modules_include_dynamic_std() -> bool {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
@@ -694,7 +701,7 @@ mod tests {
     /// the kernel32 `K32*` exports; this probe repeats the enumeration through the psapi entry
     /// points and asserts agreement, so a broken probe fails on Windows CI in either linkage
     /// mode.
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     #[test]
     fn process_links_dynamic_std_matches_an_independent_module_probe() {
         use windows_sys::Win32::Foundation::HMODULE;

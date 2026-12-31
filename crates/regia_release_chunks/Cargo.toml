@@ -11,6 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The file opens that never wait on a pipe or a device (ADR-16830), and the full-path lookup of `zstd` and the
+# hosting CLI (`program`, ADR-16852). Already a workspace crate.
+regia_core = { workspace = true }
 # Same Ed25519 key file as `regia assets keygen` (ADR-2710). Already a workspace crate.
 blake3 = { workspace = true }
 # Ed25519 (RFC 8032) through the workspace `ring`. No new third-party crate.
@@ -24,10 +27,9 @@ walkdir = { workspace = true }
 [dev-dependencies]
 # The seeded fuzz tests and the old-bytes corpus test of the `release-signature` reader (`tests/fuzz.rs`,
 # `tests/format_corpus.rs`): the registry's loader harness and mutators, and what the shared corpus
-# support module names (`ron`, `regia_core`). Dev-only, as in `regia_pt` and `regia_xr`; the
+# support module names (`ron`; `regia_core` is a normal dependency). Dev-only, as in `regia_pt` and `regia_xr`; the
 # fuzz-target registry itself stays in `regia_agent`, which no longer links this crate (ADR-10356).
 regia_test_utils = { workspace = true }
-regia_core = { workspace = true }
 ron = { workspace = true }
 
 # The test binary is also the fake hosting CLI (first argument `fake-upload-cli`), so it owns

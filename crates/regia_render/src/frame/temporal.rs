@@ -11,7 +11,7 @@ use crate::parallel_finish::pass_cuts::SegmentedEncoder as _;
 use regia_core::glam::Mat4;
 
 use super::shadow_passes::GraphSets;
-use super::{Draw, FrameRenderer, FrameScene, held_history_weight, skin_palettes};
+use super::{Draw, FrameRenderer, FrameScene, MeshEntry, held_history_weight, skin_palettes};
 use crate::skin::JointMatrix;
 use crate::{RenderDevice, RenderError, TrackedDevice};
 
@@ -141,7 +141,7 @@ impl FrameRenderer {
                 // Every opaque draw, in draw order, then grouped by mesh, skinning and cull
                 // mode: one instanced draw per group. Cull-none (a double-sided material, or
                 // a frame that already draws both faces) does not join a back-face batch.
-                // The pass keeps the latest draw at a pixel (`VelocityInstance::order`), so
+                // The pass keeps the latest draw at a pixel (`VelocityObject::new`), so
                 // the motion matches drawing them one by one.
                 // `depth_velocity`: static meshes and terrain take camera motion from the
                 // depth buffer in one fullscreen pass; only meshes that moved draw.
@@ -149,25 +149,56 @@ impl FrameRenderer {
                 // with last frame's (`prev_palettes`): a walking character writes the motion of
                 // its limbs, not only of its model matrix.
                 let depth_velocity = scene.quality.depth_velocity && samples == 1;
+                // Objects that limit their motion blur draw even when still, to write their tag.
+                let object_blur = self.object_blur_on(scene.post, taau_on, samples);
+                if object_blur {
+                    self.object_blur_head = crate::object_motion_blur::ObjectBlurHead {
+                        inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+                        unjittered: unjittered_vp.to_cols_array_2d(),
+                        prev_view_proj: prev_vp,
+                        count: [self.object_blur.rows().len() as u32, 0, 0, 0],
+                    };
+                } else {
+                    self.object_blur_head.count = [0; 4];
+                }
                 let mut keyed = self.scratch.velocity_keyed.take();
                 for &index in opaque_ix {
                     let draw = &draws[index];
-                    if self.meshes.contains_key(&draw.mesh) {
-                        let cull_none = scene.double_sided || draw.cull_off;
-                        let skinned = draw.joint_count > 0;
-                        keyed.push((draw.mesh, skinned, cull_none, keyed.len() as u32, index));
-                    }
+                    let cull_none = scene.double_sided || draw.cull_off;
+                    let skinned = draw.joint_count > 0;
+                    let order = keyed.next_place();
+                    keyed.push((draw.mesh, skinned, cull_none, order, index));
                 }
-                keyed.sort_unstable_by_key(|&(mesh, skinned, cull_none, order, _)| {
-                    (mesh, skinned, cull_none, order)
-                });
-                let mut instances = self.scratch.velocity_instances.take();
+                // The order ends each tie before the draw index is compared.
+                keyed.finish();
+                let mut objects = self.taau_pass.take_velocity_objects();
                 let mut velocity_joints = self.scratch.velocity_joints.take();
                 let mut velocity_draws = self.scratch.velocity_draws.take();
                 let mut last_batch: Option<(u64, bool, bool)> = None;
-                for &(mesh_key, skinned, cull_none, order, index) in &keyed {
+                // The mesh of the current run, with the previous pose a compute-skinned twin or a
+                // morphed copy keeps for it: the list is sorted by mesh, so each is looked up once
+                // however many draws share it.
+                type Poses = (wgpu::Buffer, wgpu::Buffer);
+                type Run<'m> = (u64, Option<&'m MeshEntry>, Option<Poses>, Option<wgpu::Buffer>);
+                let mut run: Option<Run<'_>> = None;
+                for &(mesh_key, skinned, cull_none, order, index) in keyed.sorted() {
+                    if run.as_ref().is_none_or(|(key, ..)| *key != mesh_key) {
+                        run = Some((
+                            mesh_key,
+                            self.meshes.get(&mesh_key),
+                            self.morph_motion(mesh_key),
+                            self.skin_twin_prev(mesh_key),
+                        ));
+                    }
+                    let Some((_, Some(mesh), mesh_morph, twin_prev)) = &run else {
+                        continue;
+                    };
                     let draw = &draws[index];
-                    let prev_model = self.prev_models.get(&draw.object).copied().unwrap_or(draw.model);
+                    let prev_model = self
+                        .prev_models
+                        .get_at(index, draw.object)
+                        .copied()
+                        .unwrap_or(draw.model);
                     let palettes = skinned.then(|| {
                         skin_palettes(
                             packed_joints,
@@ -188,37 +219,36 @@ impl FrameRenderer {
                     };
                     // A morphed copy whose weights changed carries both poses in whole-mesh
                     // copies (ADR-2652); steady weights draw as the rigid mesh they are.
-                    let morph_motion = if skinned {
-                        None
+                    let morph_motion = mesh_morph.as_ref().filter(|_| !skinned);
+                    let blur_code = if object_blur {
+                        self.object_blur.code(draw.object)
                     } else {
-                        self.morph_motion(mesh_key)
+                        0
                     };
-                    if depth_velocity && prev_model == draw.model && still && morph_motion.is_none() {
+                    if depth_velocity
+                        && prev_model == draw.model
+                        && still
+                        && morph_motion.is_none()
+                        && blur_code == 0
+                    {
                         continue;
                     }
                     // A compute-skinned twin carries both poses in vertex buffers.
-                    let prev_vb = self
-                        .skin_twin_prev(mesh_key)
-                        .or_else(|| morph_motion.as_ref().map(|(_, prev)| prev.clone()));
+                    let prev_vb = twin_prev.as_ref().or(morph_motion.map(|(_, prev)| prev));
                     let skin = palettes.filter(|_| prev_vb.is_none()).map(|(current, prev)| {
                         let base = velocity_joints.len() as u32;
                         velocity_joints.extend_from_slice(current);
                         velocity_joints.extend_from_slice(prev);
                         [base, base + current.len() as u32]
                     });
-                    let slot = instances.len() as u32;
-                    instances.push(crate::taau::VelocityInstance {
-                        model: draw.model,
-                        prev_model,
-                        skin,
-                        order,
-                    });
+                    let slot = objects.len() as u32;
+                    objects.push(
+                        crate::taau::VelocityObject::new(draw.model, prev_model, skin, order)
+                            .with_blur_code(blur_code),
+                    );
                     // A vertex-stage graph writes the motion of its displaced surface, with
                     // its own pipeline and material group: it never joins a mesh batch. A
                     // skinned mesh writes its skinned motion without the graph's offset.
-                    let Some(mesh) = self.meshes.get(&mesh_key) else {
-                        continue;
-                    };
                     let graph = draw
                         .graph
                         .filter(|_| draw.graph_vertex && !skinned)
@@ -245,7 +275,7 @@ impl FrameRenderer {
                     };
                     // A morph's two poses are whole meshes from vertex 0 (both slots share the
                     // draw's base vertex).
-                    let (vb, base_vertex) = match &morph_motion {
+                    let (vb, base_vertex) = match morph_motion {
                         Some((current, _)) => (current.clone(), 0),
                         None => (mesh.vb.clone(), mesh.base_vertex),
                     };
@@ -260,7 +290,7 @@ impl FrameRenderer {
                         cull_none,
                         skinned: skinned && prev_vb.is_none(),
                         graph,
-                        prev_vb,
+                        prev_vb: prev_vb.cloned(),
                     });
                 }
                 {
@@ -284,7 +314,7 @@ impl FrameRenderer {
                         view_proj.to_cols_array_2d(),
                         unjittered_vp.to_cols_array_2d(),
                         prev_vp,
-                        &instances,
+                        objects,
                         &velocity_joints,
                         &velocity_draws,
                         depth_velocity.then_some(depth_view),
@@ -296,7 +326,6 @@ impl FrameRenderer {
                 // handles are dropped now, not held until the next frame's velocity pass.
                 velocity_draws.clear();
                 self.scratch.velocity_keyed.give(keyed);
-                self.scratch.velocity_instances.give(instances);
                 self.scratch.velocity_joints.give(velocity_joints);
                 self.scratch.velocity_draws.give(velocity_draws);
                 if vis_drawn && let Some(view) = self.taau_pass.velocity_view() {
@@ -333,6 +362,15 @@ impl FrameRenderer {
                         ..Default::default()
                     });
                     draw.draw(&mut pass, crate::SharedPass::Velocity);
+                }
+                if self.view_model_color_drew {
+                    let vm_draws = std::mem::take(&mut self.view_model_velocity);
+                    let vm_instances = std::mem::take(&mut self.view_model_velocity_instances);
+                    if let Some(mats) = self.view_model_velocity_mats.take() {
+                        let taau = &mut self.taau_pass;
+                        let belt = &mut self.belt;
+                        taau.record_velocity_overlay(d, belt, encoder, &vm_draws, &vm_instances, mats)?;
+                    }
                 }
             }
             if let Some((set_ts, _)) = timer {

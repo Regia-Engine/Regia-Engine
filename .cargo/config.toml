@@ -37,6 +37,19 @@ rustflags = [
     "--remap-path-prefix=/Users=/builder",
 ]
 
+# FreeBSD keeps home directories under /home, or under /usr/home on a system upgraded from an older release.
+[target.x86_64-unknown-freebsd]
+rustflags = [
+    "--remap-path-prefix=/home=/builder",
+    "--remap-path-prefix=/usr/home=/builder",
+    "--remap-path-prefix=/media=/builder",
+    "--remap-path-prefix=/srv=/builder",
+    "--remap-path-prefix=/models=/builder",
+    "--remap-path-prefix=/root=/builder",
+    "--remap-path-prefix=/mnt=/builder",
+    "--remap-path-prefix=/Users=/builder",
+]
+
 # Every engine exe (regia.exe, the editor, the samples, tools) asks Windows for an 8 MiB main-thread
 # stack, the size Linux gives it; Windows reserves 1 MiB otherwise (ADR-5181, ADR-5617). Game
 # projects get the same from their build.rs (crates/regia_templates/templates/windows_build.rs).
@@ -103,6 +116,7 @@ rustflags = [
 [env]
 CXXFLAGS_x86_64_unknown_linux_gnu = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_aarch64_unknown_linux_gnu = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_x86_64_unknown_freebsd = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_aarch64_apple_darwin = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_x86_64_apple_darwin = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_aarch64_apple_ios = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"

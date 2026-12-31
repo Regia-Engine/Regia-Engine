@@ -9,11 +9,11 @@ use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_animation::clip::AnimationClip;
 use regia_animation::dynamics_layer::{
-    AnimLayer, AnimLayerKind, AnimLayerStack, AxisMotion, BakeOptions, DynamicsBodyKind, DynamicsBodyProps,
-    DynamicsBodyRef, DynamicsBodySpec, DynamicsGizmo, DynamicsJointSpec, DynamicsLayerError,
-    DynamicsLayerSpec, DynamicsShape, DynamicsSwingType, DynamicsWindSpec, FlattenMode, JointAxisLimits,
-    JointDriveConfig, LayerBlendMode, LocalFrame, build_articulation_from_chain, clip_canonical_key_bytes,
-    extend_articulation_chain,
+    AnimLayer, AnimLayerKind, AnimLayerStack, AxisMotion, BakeOptions, BakeResult, DynamicsBodyKind,
+    DynamicsBodyProps, DynamicsBodyRef, DynamicsBodySpec, DynamicsGizmo, DynamicsJointSpec,
+    DynamicsLayerError, DynamicsLayerSpec, DynamicsShape, DynamicsSwingType, DynamicsWindSpec, FlattenMode,
+    JointAxisLimits, JointDriveConfig, LayerBlendMode, LocalFrame, build_articulation_from_chain,
+    clip_canonical_key_bytes, extend_articulation_chain,
 };
 use regia_animation::skeleton::Skeleton;
 use regia_core::math::{Mat4, Quat, Vec3};
@@ -56,6 +56,18 @@ pub struct AnimDynamicsEditor {
     pub toast: String,
     /// The last egui frame that committed an authoring action, preventing repeated passes.
     pub last_action_frame: Option<u64>,
+    /// What the last bake or flatten wrote to each clip, by rig display name and clip name.
+    baked: BTreeMap<(String, String), BakedClip>,
+}
+
+/// A clip written by a bake or flatten. The output already holds every layer up to the baked one,
+/// so the next bake of the same clip starts from `base` again and adds no layer twice.
+#[derive(Clone)]
+struct BakedClip {
+    /// The base layer's clip after the bake.
+    base: Arc<AnimationClip>,
+    /// The clip the bake wrote.
+    output: Arc<AnimationClip>,
 }
 
 impl Default for AnimDynamicsEditor {
@@ -68,6 +80,7 @@ impl Default for AnimDynamicsEditor {
             chain_input: String::new(),
             toast: String::new(),
             last_action_frame: None,
+            baked: BTreeMap::new(),
         }
     }
 }
@@ -84,11 +97,60 @@ impl AnimDynamicsEditor {
             stack
         })
     }
+
+    /// Runs a bake or flatten of `rig_name`'s stack that writes over the clip `current`. The
+    /// `"Base"` layer is first set to that clip, or, while `current` is still the output of an
+    /// earlier bake, to the clip that bake started from. A failed run changes nothing.
+    fn bake_over_clip<E>(
+        &mut self,
+        rig_name: &str,
+        clip_name: &str,
+        current: &AnimationClip,
+        run: impl FnOnce(&mut AnimLayerStack) -> Result<BakeResult, E>,
+    ) -> Result<BakeResult, E> {
+        let key = (rig_name.to_string(), clip_name.to_string());
+        let base = match self.baked.get(&key) {
+            Some(baked) if *baked.output == *current => &*baked.base,
+            _ => current,
+        };
+        let mut stack = match self.stacks.get(rig_name) {
+            Some(stack) => stack.clone(),
+            None => {
+                let mut stack = AnimLayerStack::new();
+                stack.push(AnimLayer::keyframe("Base", base.clone()));
+                stack
+            }
+        };
+        if let Some(layer) = stack.layers.first_mut().filter(|layer| layer.name == "Base")
+            && let AnimLayerKind::Keyframe(keys) = &mut layer.kind
+            && keys.clip != *base
+        {
+            keys.clip = base.clone();
+            stack.reset_all_worlds();
+        }
+        let result = run(&mut stack)?;
+        if let Some(AnimLayer {
+            name,
+            kind: AnimLayerKind::Keyframe(keys),
+            ..
+        }) = stack.layers.first()
+            && name == "Base"
+        {
+            let baked = BakedClip {
+                base: Arc::new(keys.clip.clone()),
+                output: Arc::new(result.clip.clone()),
+            };
+            self.baked.insert(key, baked);
+        }
+        self.stacks.insert(rig_name.to_string(), stack);
+        Ok(result)
+    }
 }
 
 #[derive(Clone)]
 struct DynamicsSnapshot {
     stacks: BTreeMap<String, AnimLayerStack>,
+    baked: BTreeMap<(String, String), BakedClip>,
     clips: Option<(super::RigSource, Vec<Arc<AnimationClip>>)>,
     selected_layer: usize,
     selected_item: Option<SelectedDynamicsItem>,
@@ -113,6 +175,10 @@ impl DynamicsSnapshot {
                 .get_resource::<AnimDynamicsEditor>()
                 .map(|e| e.stacks.clone())
                 .unwrap_or_default(),
+            baked: world
+                .get_resource::<AnimDynamicsEditor>()
+                .map(|e| e.baked.clone())
+                .unwrap_or_default(),
             clips: world
                 .get_resource::<AnimEditor>()
                 .and_then(|e| e.rig.as_ref())
@@ -124,6 +190,7 @@ impl DynamicsSnapshot {
         let changed = *self != Self::capture(world);
         let mut dynamics = world.get_resource_or_insert_with(AnimDynamicsEditor::default);
         dynamics.stacks.clone_from(&self.stacks);
+        dynamics.baked.clone_from(&self.baked);
         dynamics.selected_layer = self.selected_layer;
         dynamics.selected_item.clone_from(&self.selected_item);
         if let Some((source, clips)) = &self.clips
@@ -443,7 +510,7 @@ pub fn show(
                     ui.horizontal(|ui| {
                         ui.label(tr!("ed-anim-dyn-fk-chain", "FK Chain:"));
                         ui.add(
-                            egui::TextEdit::singleline(&mut chain_input)
+                            crate::controls::floor_singleline(ui, &mut chain_input)
                                 .hint_text(tr!("ed-anim-dyn-fk-hint", "joint_a, joint_b, joint_c"))
                                 .desired_width(180.0),
                         );
@@ -973,13 +1040,23 @@ fn draw_joint_limits_editor(ui: &mut egui::Ui, limits: &mut JointAxisLimits, mod
     draw_axis_motion_editor(ui, "Trans Z", &mut limits.translate_z, false, false, modified);
     draw_axis_motion_editor(ui, "Twist", &mut limits.twist, true, false, modified);
     ui.horizontal(|ui| {
-        *modified |= ui
+        if ui
             .selectable_value(
                 &mut limits.swing_type,
                 DynamicsSwingType::Cone,
                 tr!("ed-anim-dyn-cone", "Cone"),
             )
-            .changed();
+            .changed()
+        {
+            // A cone has one angle each way per axis: the wider side of the old range.
+            for swing in [&mut limits.swing1, &mut limits.swing2] {
+                if let AxisMotion::Limited { low, high } = swing {
+                    let reach = low.abs().max(high.abs());
+                    (*low, *high) = (-reach, reach);
+                }
+            }
+            *modified = true;
+        }
         *modified |= ui
             .selectable_value(
                 &mut limits.swing_type,
@@ -1450,12 +1527,13 @@ fn perform_bake_or_flatten(
 
     let result = {
         let mut dyn_ed = world.get_resource_or_insert_with(AnimDynamicsEditor::default);
-        let stack = dyn_ed.ensure_stack(rig_name, Some(&before_clip));
-        if flatten {
-            stack.flatten_layer_down(skeleton, layer_index, &opts)?
-        } else {
-            stack.bake_dynamics_layer_in_place(skeleton, layer_index, &opts)?
-        }
+        dyn_ed.bake_over_clip(rig_name, clip_name, &before_clip, |stack| {
+            if flatten {
+                stack.flatten_layer_down(skeleton, layer_index, &opts)
+            } else {
+                stack.bake_dynamics_layer_in_place(skeleton, layer_index, &opts)
+            }
+        })?
     };
 
     let after = Arc::new(result.clip.clone());
@@ -1471,7 +1549,7 @@ fn perform_bake_or_flatten(
         before_clip,
         after,
     )
-    .apply(world);
+    .apply_or_unwind(world);
 
     Ok(format!(
         "{} {} keys ({} steps, hash 0x{:016x})",
@@ -2848,7 +2926,7 @@ fn push_clip_undo(
     after: Arc<AnimationClip>,
     label: String,
 ) {
-    ClipKeyEdit::new(label, rig.source.clone(), clip_name.to_string(), before, after).apply(world);
+    ClipKeyEdit::new(label, rig.source.clone(), clip_name.to_string(), before, after).apply_or_unwind(world);
 }
 
 fn agent_bake(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -2865,8 +2943,10 @@ fn agent_bake_inner(world: &mut World, params: &Value) -> Result<Value, RpcError
         let stack = dyn_ed.ensure_stack(&rig.name, Some(&before_clip));
         let idx = resolve_stack_layer(stack, params)?;
         let lname = stack.layers[idx].name.clone();
-        let res = stack
-            .bake_dynamics_layer_in_place(&rig.skeleton, idx, &opts)
+        let res = dyn_ed
+            .bake_over_clip(&rig.name, &clip_name, &before_clip, |stack| {
+                stack.bake_dynamics_layer_in_place(&rig.skeleton, idx, &opts)
+            })
             .map_err(map_err)?;
         (lname, res)
     };
@@ -2903,10 +2983,13 @@ fn agent_flatten_inner(world: &mut World, params: &Value) -> Result<Value, RpcEr
         let mut dyn_ed = world.get_resource_or_insert_with(AnimDynamicsEditor::default);
         let stack = dyn_ed.ensure_stack(&rig.name, Some(&before_clip));
         let idx = resolve_stack_layer(stack, params)?;
-        let res = stack
-            .flatten_layer_down(&rig.skeleton, idx, &opts)
+        let res = dyn_ed
+            .bake_over_clip(&rig.name, &clip_name, &before_clip, |stack| {
+                stack.flatten_layer_down(&rig.skeleton, idx, &opts)
+            })
             .map_err(map_err)?;
-        (stack.layers.len(), res)
+        let remaining = dyn_ed.stacks.get(&rig.name).map_or(0, |stack| stack.layers.len());
+        (remaining, res)
     };
     let bytes = clip_canonical_key_bytes(&result.clip);
     push_clip_undo(
@@ -3398,5 +3481,149 @@ mod tests {
         let mut undo = world.remove_resource::<UndoStack>().expect("undo stack");
         assert!(undo.undo(&mut world), "flatten must be undoable");
         world.insert_resource(undo);
+    }
+
+    fn joint_rotation(clip: &AnimationClip, joint: u32, time: f32) -> Option<regia_core::math::Quat> {
+        clip.tracks
+            .iter()
+            .find(|track| track.joint == joint)
+            .map(|track| track.rotations.sample(time))
+    }
+
+    /// A bake or flatten writes over the clip it names, so the layers must be evaluated over that
+    /// clip and not over the one the stack was first seeded with.
+    #[test]
+    fn bake_and_flatten_evaluate_the_clip_they_write() {
+        for (action, ui) in [
+            ("bake", false),
+            ("flatten", false),
+            ("bake", true),
+            ("flatten", true),
+        ] {
+            let mut world = World::new();
+            world.init_resource::<UndoStack>();
+            agent_add_layer(&mut world, &json!({"name":"secondary"})).expect("layer");
+            agent_add_body(&mut world, &json!({"layer":1,"name":"tip","joint":"hand_r"})).expect("body");
+            let (rig, seed, _) = current_rig_and_clip(&mut world, None).expect("rig");
+            assert_eq!(seed, "Idle", "the stack is seeded with another clip");
+            let (_, _, before) = current_rig_and_clip(&mut world, Some("Walk")).expect("walk");
+            let params = json!({"layer":1,"clip":"Walk"});
+            if ui {
+                let flatten = action == "flatten";
+                perform_bake_or_flatten(
+                    &mut world,
+                    &rig.name,
+                    &rig.source,
+                    "Walk",
+                    &rig.skeleton,
+                    1,
+                    flatten,
+                )
+                .expect("button");
+            } else if action == "bake" {
+                agent_bake(&mut world, &params).expect("bake");
+            } else {
+                agent_flatten(&mut world, &params).expect("flatten");
+            }
+            let (_, _, after) = current_rig_and_clip(&mut world, Some("Walk")).expect("walk");
+            let thigh = rig.skeleton.joint_index("thigh_l").expect("thigh_l");
+            for time in [0.1, 0.25, 0.4] {
+                let was = joint_rotation(&before, thigh, time).expect("walk moves the thigh");
+                let now = joint_rotation(&after, thigh, time).expect("the thigh keeps its keys");
+                assert!(
+                    was.dot(now).abs() > 0.999,
+                    "{action} (button: {ui}) at {time} s: {was:?} became {now:?}"
+                );
+            }
+        }
+    }
+
+    /// Keys changed after the stack was made are part of the next bake.
+    #[test]
+    fn bake_keeps_edits_made_to_the_clip_after_the_stack_was_seeded() {
+        let mut world = World::new();
+        world.init_resource::<UndoStack>();
+        agent_add_layer(&mut world, &json!({"name":"secondary"})).expect("layer");
+        agent_add_body(&mut world, &json!({"layer":1,"name":"tip","joint":"hand_r"})).expect("body");
+        let (rig, name, before) = current_rig_and_clip(&mut world, None).expect("rig");
+        let (_, _, walk) = current_rig_and_clip(&mut world, Some("Walk")).expect("walk");
+        let mut edited = (*walk).clone();
+        edited.name.clone_from(&name);
+        ClipKeyEdit::new(
+            "edit keys".into(),
+            rig.source.clone(),
+            name.clone(),
+            before,
+            Arc::new(edited),
+        )
+        .apply(&mut world);
+        agent_bake(&mut world, &json!({"layer":1})).expect("bake");
+        let (_, _, after) = current_rig_and_clip(&mut world, None).expect("after");
+        let thigh = rig.skeleton.joint_index("thigh_l").expect("thigh_l");
+        let want = joint_rotation(&walk, thigh, 0.25).expect("walk moves the thigh");
+        let now = joint_rotation(&after, thigh, 0.25).expect("the edit's keys survive");
+        assert!(want.dot(now).abs() > 0.999, "{want:?} became {now:?}");
+    }
+
+    /// The clip a bake wrote already holds every layer below the baked one: a later bake starts
+    /// from the clip under the layers again, so an additive layer is not added twice, also after
+    /// an undo and after working on another clip.
+    #[test]
+    fn a_second_bake_adds_no_layer_twice() {
+        let mut world = World::new();
+        world.init_resource::<UndoStack>();
+        world.init_resource::<AnimEditor>();
+        world.resource_mut::<AnimEditor>().ui.clip = Some("Walk".into());
+        agent_add_layer(
+            &mut world,
+            &json!({"name":"add","kind":"keyframe","blend_mode":"additive","weight":0.5}),
+        )
+        .expect("additive");
+        for (layer, joint) in [(2, "hand_r"), (3, "hand_l")] {
+            agent_add_layer(&mut world, &json!({"name":format!("dyn {layer}")})).expect("layer");
+            agent_add_body(&mut world, &json!({"layer":layer,"name":"tip","joint":joint})).expect("body");
+        }
+        let (rig, _, _) = current_rig_and_clip(&mut world, None).expect("rig");
+        let thigh = rig.skeleton.joint_index("thigh_l").expect("thigh_l");
+        let sample = |world: &mut World| {
+            let (_, _, clip) = current_rig_and_clip(world, Some("Walk")).expect("walk");
+            joint_rotation(&clip, thigh, 0.25).expect("thigh")
+        };
+        agent_bake(&mut world, &json!({"layer":2})).expect("first bake");
+        let first = sample(&mut world);
+        agent_bake(&mut world, &json!({"layer":3})).expect("second bake");
+        let second = sample(&mut world);
+        assert!(first.dot(second).abs() > 0.99999, "{first:?} became {second:?}");
+        undo(&mut world, false);
+        agent_bake(&mut world, &json!({"layer":3,"clip":"Idle"})).expect("another clip");
+        undo(&mut world, false);
+        agent_bake(&mut world, &json!({"layer":3})).expect("bake again");
+        let again = sample(&mut world);
+        assert!(first.dot(again).abs() > 0.99999, "{first:?} became {again:?}");
+    }
+
+    /// Picking Cone on asymmetric Pyramid limits gives limits a cone accepts, so the pick stays.
+    #[test]
+    fn picking_cone_makes_asymmetric_swing_limits_symmetric() {
+        use crate::canvas_keys::test_input::{frame, key, tab_to};
+        const SIZE: [f32; 2] = [900.0, 700.0];
+        let mut limits = JointAxisLimits::all_locked();
+        limits.swing_type = DynamicsSwingType::Pyramid;
+        limits.swing1 = AxisMotion::Limited { low: -0.2, high: 0.6 };
+        let mut modified = false;
+        let ctx = egui::Context::default();
+        tab_to(&ctx, SIZE, "Cone", false, 60, |ui| {
+            draw_joint_limits_editor(ui, &mut limits, &mut modified);
+        });
+        frame(
+            &ctx,
+            SIZE,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+            |ui| draw_joint_limits_editor(ui, &mut limits, &mut modified),
+        );
+        assert!(modified);
+        assert_eq!(limits.swing_type, DynamicsSwingType::Cone);
+        assert!(limits.validate().is_ok(), "{:?}", limits.validate());
+        assert_eq!(limits.swing1, AxisMotion::Limited { low: -0.6, high: 0.6 });
     }
 }

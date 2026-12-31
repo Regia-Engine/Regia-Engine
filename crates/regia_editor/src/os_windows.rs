@@ -10,6 +10,11 @@
 //! frame. `in_window` (single-window mode) keeps the floated panels as egui windows inside the
 //! main window (ADR-2771).
 //!
+//! On X11 these windows (and the pinned Inspectors') are tool windows of the main one: a utility
+//! window type, off the taskbar and pager, transient for the main window ([`tool_window`],
+//! [`tool_window_attributes`], ADR-16811). Wayland has no protocol for that; Windows keeps their
+//! taskbar buttons, because the windows are not owned by the main window there.
+//!
 //! Agent methods: `editor.panel_float` and `editor.panel_instances`
 //! (`book/agents/editor-os-windows.md`).
 
@@ -29,9 +34,9 @@ pub const FLOATING_WINDOWS_PREF: &str = "ui.floating_windows";
 /// The values of [`FLOATING_WINDOWS_PREF`].
 pub const FLOAT_MODE_CHOICES: &[&str] = &["os", "in_window"];
 
-/// The default of [`FLOATING_WINDOWS_PREF`]: own OS windows on the Linux and Windows desktop,
-/// single-window elsewhere.
-pub const DEFAULT_FLOAT_MODE: &str = if cfg!(any(target_os = "linux", target_os = "windows")) {
+/// The default of [`FLOATING_WINDOWS_PREF`]: own OS windows on the Linux, FreeBSD and Windows
+/// desktop, single-window elsewhere.
+pub const DEFAULT_FLOAT_MODE: &str = if cfg!(any(target_os = "linux", target_os = "freebsd", windows)) {
     "os"
 } else {
     "in_window"
@@ -46,6 +51,37 @@ pub const DROP_CARRY_FRAMES: u64 = 120;
 /// The part of a restored window that must be on some monitor, physical pixels (else it
 /// re-docks: its monitor is gone).
 pub const MIN_VISIBLE: [i32; 2] = [48, 24];
+
+/// Marks `builder` as a tool window of the editor: the X11 utility window type. Every other
+/// window system ignores it. The runner adds [`tool_window_attributes`] when it opens the window.
+#[must_use]
+pub fn tool_window(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    builder.with_window_type(egui::X11WindowType::Utility)
+}
+
+/// Adds the X11 attributes of a tool window that egui's viewport builder does not carry: off the
+/// taskbar, and transient for the main window `main_xid` when its X11 id is known (so the window
+/// manager stacks and minimizes the panel with it). The winit window reads them on X11 only.
+#[must_use]
+pub fn tool_window_attributes(
+    attributes: winit::window::WindowAttributes,
+    main_xid: Option<u32>,
+) -> winit::window::WindowAttributes {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use winit::platform::x11::WindowAttributesExtX11;
+        let attributes = attributes.with_skip_taskbar(true);
+        match main_xid {
+            Some(main) => attributes.with_transient_for(main),
+            None => attributes,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = main_xid;
+        attributes
+    }
+}
 
 /// Where floated panels go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +162,8 @@ pub fn visible_on_monitors(pos: [i32; 2], size: [i32; 2], monitors: &[[i32; 4]])
         let top = pos[1].max(my);
         let right = (pos[0].saturating_add(size[0])).min(mx.saturating_add(mw));
         let bottom = (pos[1].saturating_add(size[1])).min(my.saturating_add(mh));
-        right.saturating_sub(left) >= MIN_VISIBLE[0] && bottom.saturating_sub(top) >= MIN_VISIBLE[1]
+        i64::from(right) - i64::from(left) >= i64::from(MIN_VISIBLE[0])
+            && i64::from(bottom) - i64::from(top) >= i64::from(MIN_VISIBLE[1])
     })
 }
 
@@ -146,6 +183,13 @@ pub enum OsWindowRequest {
     Float(Panel),
     /// Dock `panel` back into the main window.
     Dock(Panel),
+    /// Move `panel` into the tab group containing `target`, including another OS window.
+    DockTo {
+        /// The panel being moved.
+        panel: Panel,
+        /// An open panel in the destination group.
+        target: Panel,
+    },
     /// Dock every panel of OS window `serial` back (its close button, or its monitor is gone).
     DockWindow(u64),
     /// Float the focused tab (`view.float_panel`).
@@ -239,8 +283,12 @@ pub struct OsWindows {
     rects: BTreeMap<u64, (f32, f32, f32, f32)>,
     /// Serials whose rectangle came from a saved layout (a window whose monitor is gone re-docks).
     restored: Vec<u64>,
+    /// Initial rectangles of tabs detached inside a child viewport, by surface index.
+    detached: BTreeMap<usize, (f32, f32, f32, f32)>,
     /// The main window's inner rectangle on the desktop, points (`None`: unknown, e.g. Wayland).
     main_inner: Option<egui::Rect>,
+    /// The main window's native pixel scale, for desktop origins from other monitors.
+    main_native_scale: Option<f32>,
     /// The main window's pointer in the last root pass (a torn-off tab's window opens there).
     pointer: Option<egui::Pos2>,
     /// Whether the last root pass ran in OS mode.
@@ -250,6 +298,16 @@ pub struct OsWindows {
 }
 
 impl OsWindows {
+    /// Forgets replaced surfaces while keeping serials unique across layout replacements.
+    pub(crate) fn reset_layout(&mut self) {
+        self.slots.clear();
+        self.rects.clear();
+        self.restored.clear();
+        self.parked.clear();
+        self.detached.clear();
+        self.published = None;
+    }
+
     /// Whether the last root pass ran in OS mode.
     #[must_use]
     pub fn active(&self) -> bool {
@@ -290,7 +348,9 @@ impl OsWindows {
     /// gone ones. Called at the start of each root pass with whether OS mode is on.
     pub fn sync(&mut self, dock: &DockState<Panel>, active: bool, ctx: &egui::Context) {
         self.active = active;
-        self.main_inner = ctx.input(|i| i.viewport().inner_rect);
+        let (inner, native) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().native_pixels_per_point));
+        self.main_inner = inner;
+        self.main_native_scale = native.filter(|scale| scale.is_finite() && *scale > 0.0);
         if let Some(pos) = ctx.pointer_latest_pos() {
             self.pointer = Some(pos);
         }
@@ -311,10 +371,12 @@ impl OsWindows {
                         .get_surface(surface)
                         .and_then(|s| s.iter_nodes().find_map(|n| n.tabs()?.first().copied()));
                     let saved = first.and_then(crate::editor_layout::take_restored_rect);
-                    let rect = saved.unwrap_or_else(|| {
-                        let at = self.pointer.unwrap_or(egui::pos2(64.0, 64.0));
-                        (at.x, at.y, DEFAULT_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[1])
-                    });
+                    let rect = saved
+                        .or_else(|| self.detached.remove(&surface.0))
+                        .unwrap_or_else(|| {
+                            let at = self.pointer.unwrap_or(egui::pos2(64.0, 64.0));
+                            (at.x, at.y, DEFAULT_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[1])
+                        });
                     if saved.is_some() {
                         self.restored.push(serial);
                     }
@@ -329,6 +391,27 @@ impl OsWindows {
             self.restored.retain(|serial| alive.contains(serial));
             self.slots = kept;
         }
+    }
+
+    /// Records a tab detached in a child window in main-window-relative coordinates.
+    pub(crate) fn note_detached(&mut self, surface: SurfaceIndex, ctx: &egui::Context) {
+        // Detaching the last tab can reuse its now-empty source surface index. The
+        // replacement needs a fresh serial so the runner applies its new placement.
+        if let Some(at) = self.slots.iter().position(|slot| slot.surface == surface) {
+            let old = self.slots.remove(at).serial;
+            self.rects.remove(&old);
+            self.restored.retain(|serial| *serial != old);
+            self.published = None;
+        }
+        let local = ctx.pointer_latest_pos().unwrap_or(egui::pos2(64.0, 64.0));
+        let (inner, native) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().native_pixels_per_point));
+        let desktop = inner.map_or(local, |inner| inner.min + local.to_vec2());
+        let at = self.point_in_main_scale(desktop, native)
+            - self.main_inner.map_or(egui::Pos2::ZERO, |rect| rect.min);
+        self.detached.insert(
+            surface.0,
+            (at.x, at.y, DEFAULT_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[1]),
+        );
     }
 
     /// Takes the OS-window surfaces out of `dock` (each slot becomes [`Surface::Empty`]) so the main
@@ -413,7 +496,7 @@ impl OsWindows {
         if let Some(icon) = crate::app_icon::egui_icon() {
             builder = builder.with_icon(icon);
         }
-        builder
+        tool_window(builder)
     }
 
     /// Announces every OS window to egui for this root pass (a deferred viewport the runner draws
@@ -428,6 +511,14 @@ impl OsWindows {
                 self.builder(slot.serial, dock),
                 |_, _| {},
             );
+        }
+    }
+
+    fn point_in_main_scale(&self, point: egui::Pos2, native: Option<f32>) -> egui::Pos2 {
+        let native = native.filter(|scale| scale.is_finite() && *scale > 0.0);
+        match (self.main_native_scale, native) {
+            (Some(main), Some(child)) => point * (child / main),
+            _ => point,
         }
     }
 
@@ -457,17 +548,45 @@ impl OsWindows {
         }
     }
 
-    /// Records where OS window `serial` is (its pass reads its inner rectangle) relative to the
-    /// main window, so the layout saves it.
+    /// Records the outer origin in main-window points and the logical inner size for layout
+    /// restore. When a compositor omits the origin, keeps it and records the explicit viewport
+    /// size. Minimized windows retain their previous usable rectangle.
     pub fn observe(&mut self, serial: u64, ctx: &egui::Context) {
-        let Some(inner) = ctx.input(|i| i.viewport().inner_rect) else {
+        let (inner, outer, native, screen, minimized) = ctx.input(|i| {
+            let viewport = i.viewport();
+            (
+                viewport.inner_rect,
+                viewport.outer_rect,
+                viewport.native_pixels_per_point,
+                i.raw.screen_rect,
+                viewport.minimized == Some(true),
+            )
+        });
+        if minimized {
             return;
-        };
-        let origin = self.main_inner.map_or(egui::Pos2::ZERO, |m| m.min);
-        let rel = inner.min - origin;
-        let rect = (rel.x, rel.y, inner.width(), inner.height());
+        }
+        let size = inner
+            .or(screen)
+            .map(|rect| rect.size())
+            .filter(|size| size.is_finite() && size.x > 0.0 && size.y > 0.0);
+        // Window creation takes an outer origin and an inner size. Using the inner
+        // origin would add the title-bar offset at each restore.
+        let position = outer
+            .or(inner)
+            .map(|rect| {
+                self.point_in_main_scale(rect.min, native)
+                    - self.main_inner.map_or(egui::Pos2::ZERO, |rect| rect.min)
+            })
+            .filter(|position| position.is_finite());
         if let Some(saved) = self.rects.get_mut(&serial) {
-            *saved = rect;
+            if let Some(position) = position {
+                saved.0 = position.x;
+                saved.1 = position.y;
+            }
+            if let Some(size) = size {
+                saved.2 = size.x;
+                saved.3 = size.y;
+            }
         }
     }
 
@@ -608,6 +727,7 @@ fn dock_into_main(dock: &mut DockState<Panel>, tab: Panel) {
 #[derive(Default)]
 pub struct DropCarry {
     carried: Option<(egui::DragAndDrop, u64, u64)>,
+    landing: Option<(egui::DragAndDrop, u64, u64)>,
 }
 
 impl DropCarry {
@@ -618,6 +738,7 @@ impl DropCarry {
             return false;
         }
         let payload = ctx.plugin::<egui::DragAndDrop>().lock().clone();
+        self.landing = None;
         self.carried = Some((payload, source, frame));
         true
     }
@@ -639,14 +760,107 @@ impl DropCarry {
         let Some((payload, _, _)) = self.carried.take() else {
             return false;
         };
-        *ctx.plugin::<egui::DragAndDrop>().lock() = payload;
+        *ctx.plugin::<egui::DragAndDrop>().lock() = payload.clone();
+        self.landing = Some((payload, window, frame));
         true
+    }
+
+    /// Restores a carried payload immediately before its destination's UI pass. Earlier
+    /// viewport passes may have cleared the shared egui payload on the source release.
+    pub fn before_pass(&mut self, ctx: &egui::Context, window: u64, frame: u64) {
+        if self
+            .landing
+            .as_ref()
+            .is_some_and(|(_, _, at)| frame.saturating_sub(*at) > DROP_CARRY_FRAMES)
+        {
+            self.landing = None;
+        }
+        if self
+            .landing
+            .as_ref()
+            .is_some_and(|(_, target, _)| *target == window)
+            && let Some((payload, _, _)) = self.landing.take()
+        {
+            *ctx.plugin::<egui::DragAndDrop>().lock() = payload;
+        }
+    }
+
+    /// Cancels a pending handoff on Escape or a new primary press.
+    pub fn cancel(&mut self, ctx: &egui::Context) {
+        if self.carried.is_some() || self.landing.is_some() {
+            egui::DragAndDrop::clear_payload(ctx);
+        }
+        self.carried = None;
+        self.landing = None;
     }
 
     /// Whether a payload waits.
     #[must_use]
     pub fn waiting(&self) -> bool {
         self.carried.is_some()
+    }
+}
+
+/// Moves a tab to an existing panel's group without changing the document history.
+/// Returns false if either tab disappeared or both already share a group.
+pub(crate) fn dock_to(dock: &mut DockState<Panel>, panel: Panel, target: Panel) -> bool {
+    let (Some(source), Some(destination)) = (dock.find_tab(&panel), dock.find_tab(&target)) else {
+        return false;
+    };
+    if source.node_path() == destination.node_path() {
+        return false;
+    }
+    dock.move_tab(
+        source,
+        egui_dock::TabDestination::Node(destination.node_path(), egui_dock::TabInsert::Append),
+    );
+    true
+}
+
+#[derive(Clone, Copy)]
+struct PanelDrag {
+    panel: Panel,
+    viewport: egui::ViewportId,
+}
+
+/// Publishes the dragged tab's stable identity for a handoff to another OS window.
+pub(crate) fn tab_drag(tab: Panel, response: &egui::Response) {
+    response.dnd_set_drag_payload(PanelDrag {
+        panel: tab,
+        viewport: response.ctx.viewport_id(),
+    });
+}
+
+/// Accepts a tab released on another window's panel body or tab button.
+pub(crate) fn tab_drop(
+    world: &mut World,
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    layer: egui::LayerId,
+    target: Panel,
+) {
+    let Some(payload) = egui::DragAndDrop::payload::<PanelDrag>(ctx) else {
+        return;
+    };
+    if payload.viewport == ctx.viewport_id() || payload.panel == target {
+        return;
+    }
+    let released_at = ctx.input(|i| {
+        i.pointer
+            .button_released(egui::PointerButton::Primary)
+            .then(|| i.pointer.interact_pos())
+            .flatten()
+    });
+    let dropped = released_at.is_some_and(|pos| rect.contains(pos) && ctx.layer_id_at(pos) == Some(layer));
+    if dropped {
+        OsWindowRequests::push(
+            world,
+            OsWindowRequest::DockTo {
+                panel: payload.panel,
+                target,
+            },
+        );
+        egui::DragAndDrop::clear_payload(ctx);
     }
 }
 
@@ -664,9 +878,9 @@ pub fn tab_menu(ui: &mut egui::Ui, world: &mut World, tab: Panel, floating: bool
     } else {
         let label =
             if FloatMode::preferred(world) == FloatMode::Os && world.contains_resource::<OsWindowSupport>() {
-                "Float in own window"
+                tr!("ed-os-windows-float-own", "Float in own window")
             } else {
-                "Float"
+                tr!("ed-os-windows-float", "Float")
             };
         // `editor.panel_float { panel }`.
         if ui.button(label).clicked() {
@@ -721,7 +935,7 @@ fn open_panel_ids(doc: &crate::editor_layout::LayoutDoc) -> Vec<&str> {
     ids
 }
 
-/// `editor.panel_float { panel, os_window?, dock? }`.
+/// `editor.panel_float { panel, os_window?, dock?, target? }`.
 fn panel_float(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let id = params.get("panel").and_then(Value::as_str).unwrap_or_default();
     let panel = Panel::from_id(id).ok_or_else(|| {
@@ -763,7 +977,38 @@ fn panel_float(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             },
         ));
     }
-    let request = if dock {
+    let target = if let Some(value) = params.get("target") {
+        let target = value.as_str().and_then(Panel::from_id).ok_or_else(|| {
+            bad(
+                "dock_target_invalid",
+                "target must name an open destination panel",
+                "use editor.panel_instances",
+            )
+        })?;
+        if !dock || panel == target {
+            return Err(bad(
+                "dock_target_invalid",
+                "target requires dock: true and a different panel",
+                "choose another open panel",
+            ));
+        }
+        if world
+            .get_resource::<crate::editor_layout::LayoutSnapshot>()
+            .is_some_and(|s| !open_panel_ids(&s.doc).contains(&target.id()))
+        {
+            return Err(bad(
+                "panel_not_open",
+                "the destination panel has no tab",
+                "open it before docking",
+            ));
+        }
+        Some(target)
+    } else {
+        None
+    };
+    let request = if let Some(target) = target {
+        OsWindowRequest::DockTo { panel, target }
+    } else if dock {
         OsWindowRequest::Dock(panel)
     } else {
         OsWindowRequest::Float(panel)
@@ -771,7 +1016,18 @@ fn panel_float(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     OsWindowRequests::push(world, request);
     let mut out = status_json(world);
     out["queued"] = json!({ "panel": panel.id(), "action": if dock { "dock" } else { "float" } });
-    out["os_window"] = json!(!dock && os_now);
+    out["os_window"] = json!(
+        !dock && os_now
+            || target.is_some_and(|target| {
+                world
+                    .get_resource::<OsWindowStatus>()
+                    .and_then(|status| status.window_of(target))
+                    .is_some_and(|window| window.os_window)
+            })
+    );
+    if let Some(target) = target {
+        out["queued"]["target"] = json!(target.id());
+    }
     Ok(out)
 }
 
@@ -817,7 +1073,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.panel_float",
                 tool: "panel_float",
-                description: "Float a panel in a window of its own on the next frame (an OS window when ui.floating_windows is os and the editor runs with a window system; else a window inside the main one), or dock it back with dock.",
+                description: "Float a panel in a window of its own on the next frame (an OS window when ui.floating_windows is os and the editor runs with a window system; else a window inside the main one), or dock it back with dock. With dock and target, move into the target panel's group, including another OS window.",
                 params: &[
                     ParamSchema {
                         name: "panel",
@@ -830,6 +1086,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "boolean",
                         required: false,
                         description: "Require (true) or refuse (false) an OS window: float_mode_mismatch when the mode differs.",
+                    },
+                    ParamSchema {
+                        name: "target",
+                        kind: "string",
+                        required: false,
+                        description: "With dock: true, move into this open panel's tab group, including another OS window.",
                     },
                     ParamSchema {
                         name: "dock",
@@ -943,8 +1205,31 @@ mod tests {
                 .unwrap_or_default()
                 .starts_with("Inspector")
         );
+        assert_eq!(builder.window_type, Some(egui::X11WindowType::Utility));
         assert_ne!(viewport_id(0), viewport_id(1));
         assert_eq!(os.serial_of_viewport(viewport_id(0)), Some(0));
+    }
+
+    /// winit keeps the X11 attributes private, so this reads their `Debug` text.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tool_window_is_off_the_taskbar_and_transient_for_the_main_window() {
+        let plain = format!("{:?}", winit::window::WindowAttributes::default());
+        assert!(plain.contains("skip_taskbar: false"), "{plain}");
+        assert!(plain.contains("transient_for: None"), "{plain}");
+        let owned = format!(
+            "{:?}",
+            tool_window_attributes(winit::window::WindowAttributes::default(), Some(77))
+        );
+        assert!(owned.contains("skip_taskbar: true"), "{owned}");
+        assert!(owned.contains("transient_for: Some(77)"), "{owned}");
+        // The main window's X11 id is unknown (Wayland): still off the taskbar, no owner.
+        let alone = format!(
+            "{:?}",
+            tool_window_attributes(winit::window::WindowAttributes::default(), None)
+        );
+        assert!(alone.contains("skip_taskbar: true"), "{alone}");
+        assert!(alone.contains("transient_for: None"), "{alone}");
     }
 
     #[test]
@@ -969,6 +1254,327 @@ mod tests {
         assert!(!carry.entered(&ctx, 2, 100 + DROP_CARRY_FRAMES + 1));
         assert!(!egui::DragAndDrop::has_any_payload(&ctx));
         assert!(!carry.waiting());
+    }
+
+    #[test]
+    fn carried_payload_is_restored_only_in_its_destination_pass() {
+        let ctx = egui::Context::default();
+        let mut carry = DropCarry::default();
+        egui::DragAndDrop::set_payload(&ctx, 42_u32);
+        assert!(carry.release_outside(&ctx, 1, 10));
+        assert!(carry.entered(&ctx, 2, 11));
+        // The root pass sees the source release before the child pass runs.
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerButton {
+                    pos: egui::pos2(-10.0, -10.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |_| {},
+        );
+        output.textures_delta.clear();
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+        carry.before_pass(&ctx, 3, 11);
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+        carry.before_pass(&ctx, 2, 11);
+        assert_eq!(egui::DragAndDrop::take_payload::<u32>(&ctx).as_deref(), Some(&42));
+        carry.before_pass(&ctx, 2, 11);
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx), "only one delivery");
+    }
+
+    #[test]
+    fn cancellation_and_expiry_discard_pending_destination_payloads() {
+        let ctx = egui::Context::default();
+        let mut carry = DropCarry::default();
+        for entered in [false, true] {
+            egui::DragAndDrop::set_payload(&ctx, 42_u32);
+            assert!(carry.release_outside(&ctx, 1, 10));
+            if entered {
+                assert!(carry.entered(&ctx, 2, 11));
+            }
+            carry.cancel(&ctx);
+            assert!(!carry.entered(&ctx, 2, 12));
+            carry.before_pass(&ctx, 2, 12);
+            assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+        }
+        egui::DragAndDrop::set_payload(&ctx, 42_u32);
+        assert!(carry.release_outside(&ctx, 1, 20));
+        assert!(carry.entered(&ctx, 2, 21));
+        egui::DragAndDrop::clear_payload(&ctx);
+        carry.before_pass(&ctx, 2, 22 + DROP_CARRY_FRAMES);
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+    }
+
+    #[test]
+    fn signed_monitor_visibility_handles_disjoint_extreme_positions() {
+        assert!(visible_on_monitors(
+            [-800, -100],
+            [480, 360],
+            &[[-1920, -1080, 1920, 1080]]
+        ));
+        assert!(!visible_on_monitors(
+            [i32::MAX - 20, 0],
+            [480, 360],
+            &[[i32::MIN, 0, 1920, 1080]]
+        ));
+    }
+
+    #[test]
+    fn tab_drop_uses_the_shared_docking_request_only_in_another_viewport() {
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            output.textures_delta.clear();
+        }
+        for source in [egui::ViewportId::ROOT, viewport_id(10)] {
+            egui::DragAndDrop::set_payload(
+                &ctx,
+                PanelDrag {
+                    panel: Panel::Content,
+                    viewport: source,
+                },
+            );
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events: vec![
+                        egui::Event::PointerMoved(rect.center()),
+                        egui::Event::PointerButton {
+                            pos: rect.center(),
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    tab_drop(&mut world, ui.ctx(), rect, ui.layer_id(), Panel::Inspector);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        let requests = world.resource::<OsWindowRequests>();
+        assert_eq!(
+            requests.pending,
+            [OsWindowRequest::DockTo {
+                panel: Panel::Content,
+                target: Panel::Inspector
+            }]
+        );
+        let mut dock = DockState::new(vec![Panel::Viewport, Panel::Inspector]);
+        let floating = dock.add_window(vec![Panel::Content]);
+        assert!(dock_to(&mut dock, Panel::Content, Panel::Inspector));
+        assert_eq!(
+            dock.find_tab(&Panel::Content).unwrap().node_path(),
+            dock.find_tab(&Panel::Inspector).unwrap().node_path()
+        );
+        assert!(!matches!(dock.get_surface(floating), Some(Surface::Window(..))));
+        assert!(!dock_to(&mut dock, Panel::Content, Panel::Inspector));
+    }
+
+    #[test]
+    fn a_compositor_without_positions_still_records_the_inner_window_size() {
+        let ctx = egui::Context::default();
+        let mut windows = OsWindows::default();
+        windows.rects.insert(7, (-600.0, -40.0, 480.0, 360.0));
+        for (minimized, size) in [(false, egui::vec2(640.0, 420.0)), (true, egui::Vec2::splat(1.0))] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    viewports: [(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportInfo {
+                            minimized: Some(minimized),
+                            ..Default::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                |ui| windows.observe(7, ui.ctx()),
+            );
+            output.textures_delta.clear();
+            assert_eq!(windows.rects[&7], (-600.0, -40.0, 640.0, 420.0));
+        }
+    }
+
+    #[test]
+    fn docking_to_an_os_window_reports_that_destination_in_the_agent_reply() {
+        let mut world = World::new();
+        world.insert_resource(OsWindowStatus {
+            os_mode: true,
+            supported: true,
+            windows: vec![FloatedWindow {
+                serial: 7,
+                tabs: vec![Panel::Inspector],
+                os_window: true,
+            }],
+        });
+        let reply = panel_float(
+            &mut world,
+            &json!({"panel":"content", "dock":true, "target":"inspector"}),
+        )
+        .unwrap();
+        assert_eq!(reply["os_window"], true);
+        assert_eq!(reply["queued"]["target"], "inspector");
+    }
+
+    #[test]
+    fn windows_on_different_scale_monitors_save_positions_in_main_window_points() {
+        for (main_scale, child_scale) in [(2.0, 1.0), (1.0, 2.0)] {
+            let ctx = egui::Context::default();
+            let main = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1280.0, 800.0));
+            let outer = egui::Rect::from_min_size(egui::pos2(1500.0, 200.0), egui::vec2(496.0, 398.0));
+            let inner =
+                egui::Rect::from_min_size(outer.min + egui::vec2(8.0, 30.0), egui::vec2(480.0, 360.0));
+            let mut dock = DockState::new(vec![Panel::Viewport]);
+            dock.add_window(vec![Panel::Content]);
+            let mut windows = OsWindows::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, main.size())),
+                    viewports: [(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportInfo {
+                            inner_rect: Some(main),
+                            native_pixels_per_point: Some(main_scale),
+                            ..Default::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                |ui| windows.sync(&dock, true, ui.ctx()),
+            );
+            output.textures_delta.clear();
+            let serial = windows.serials()[0];
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, inner.size())),
+                    viewports: [(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportInfo {
+                            inner_rect: Some(inner),
+                            outer_rect: Some(outer),
+                            native_pixels_per_point: Some(child_scale),
+                            ..Default::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                |ui| windows.observe(serial, ui.ctx()),
+            );
+            output.textures_delta.clear();
+            let expected = outer.min * (child_scale / main_scale);
+            assert_eq!(windows.builder(serial, &dock).position, Some(expected));
+            assert_eq!(
+                windows.builder(serial, &dock).inner_size,
+                Some(inner.size()),
+                "size stays in the child window's logical points"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_windows_save_outer_position_and_inner_size_without_decoration_drift() {
+        let ctx = egui::Context::default();
+        let main = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1280.0, 800.0));
+        let outer = egui::Rect::from_min_size(egui::pos2(-800.0, -80.0), egui::vec2(496.0, 398.0));
+        let inner = egui::Rect::from_min_size(outer.min + egui::vec2(8.0, 30.0), egui::vec2(480.0, 360.0));
+        let mut windows = OsWindows {
+            main_inner: Some(main),
+            ..Default::default()
+        };
+        windows.rects.insert(7, (0.0, 0.0, 1.0, 1.0));
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                viewports: [(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        inner_rect: Some(inner),
+                        outer_rect: Some(outer),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| windows.observe(7, ui.ctx()));
+            output.textures_delta.clear();
+            assert_eq!(windows.rects[&7], (-900.0, -130.0, 480.0, 360.0));
+        }
+    }
+
+    #[test]
+    fn a_tab_detached_in_a_child_uses_that_windows_desktop_pointer_position() {
+        let ctx = egui::Context::default();
+        let main = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1280.0, 800.0));
+        let child = egui::Rect::from_min_size(egui::pos2(1500.0, 120.0), egui::vec2(480.0, 360.0));
+        let mut windows = OsWindows {
+            main_inner: Some(main),
+            ..Default::default()
+        };
+        let mut dock = DockState::new(vec![Panel::Viewport]);
+        let surface = dock.add_window(vec![Panel::Content]);
+        windows.sync(&dock, true, &ctx);
+        let old_serial = windows.serials()[0];
+        windows.main_inner = Some(main);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, child.size())),
+            events: vec![egui::Event::PointerMoved(egui::pos2(40.0, 60.0))],
+            viewports: [(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    inner_rect: Some(child),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| windows.note_detached(surface, ui.ctx()));
+        output.textures_delta.clear();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, main.size())),
+            events: vec![egui::Event::PointerMoved(egui::pos2(10.0, 20.0))],
+            viewports: [(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    inner_rect: Some(main),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| windows.sync(&dock, true, ui.ctx()));
+        output.textures_delta.clear();
+        let serial = windows.serials()[0];
+        assert_ne!(serial, old_serial, "a reused surface is a new window placement");
+        assert_eq!(
+            windows.builder(serial, &dock).position,
+            Some(egui::pos2(1540.0, 180.0))
+        );
     }
 
     #[test]

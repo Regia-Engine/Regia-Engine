@@ -115,8 +115,35 @@ pub(crate) struct PoseBinding {
     pub sub: Vec<PoseTarget>,
     /// Soft-attachment Lagrange multipliers (reset per substep).
     pub pull_lambda: Vec<f32>,
+    /// Distance from its target a soft-attached particle may have before it is pulled, in meters
+    /// (empty: 0).
+    pub slack: Vec<f32>,
+    /// Damping of the soft attachment as a time in seconds, times its stiffness (empty: 0).
+    pub damping: Vec<f32>,
+    /// Multipliers of the attachment damping (reset per substep; as long as `damping`).
+    pub damping_lambda: Vec<Vec3>,
     pub root_prev: Option<Isometry>,
     pub root_cur: Option<Isometry>,
+}
+
+/// The substep the soft attachments are solved for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttachStep<'a> {
+    /// Particle positions at its start.
+    pub previous: &'a [Vec3],
+    /// Its start as a fraction of the fixed step.
+    pub t0: f32,
+    /// Its length in seconds.
+    pub h: f32,
+}
+
+/// The target position at fraction `t` of a fixed step.
+fn target_at(prev: Vec3, cur: Vec3, t: f32) -> Vec3 {
+    if t >= 1.0 {
+        cur
+    } else {
+        prev.lerp_monotonic(cur, t)
+    }
 }
 
 impl PoseBinding {
@@ -148,11 +175,7 @@ impl PoseBinding {
     pub fn interpolate(&mut self, t: f32) {
         self.sub.clear();
         for (a, b) in self.prev.iter().zip(&self.cur) {
-            let position = if t >= 1.0 {
-                b.position
-            } else {
-                a.position.lerp_monotonic(b.position, t)
-            };
+            let position = target_at(a.position, b.position, t);
             let normal = if t >= 1.0 {
                 b.normal
             } else {
@@ -212,6 +235,7 @@ pub(crate) fn solve_pose(
     pull_compliance: f32,
     pull_scale: f32,
     inv_h2: f32,
+    step: AttachStep<'_>,
 ) {
     let Some(maps) = binding.maps.as_ref() else {
         return;
@@ -233,10 +257,35 @@ pub(crate) fn solve_pose(
             if len > EPSILON
                 && let Some(alpha) = super::xpbd_alpha(pull_compliance / pull.max(1e-6), inv_h2)
             {
+                let slack = PoseMaps::get(&binding.slack, i, 0.0);
                 let lambda = &mut binding.pull_lambda[i];
-                let dlambda = (-len - alpha * *lambda) / (p.inv_mass + alpha);
+                let dlambda = if slack > 0.0 {
+                    // C = |x - t| - slack, which only ever pulls (total multiplier at most 0).
+                    let total = *lambda + (slack - len - alpha * *lambda) / (p.inv_mass + alpha);
+                    total.min(0.0) - *lambda
+                } else {
+                    (-len - alpha * *lambda) / (p.inv_mass + alpha)
+                };
                 *lambda += dlambda;
                 p.position += d / len * (dlambda * p.inv_mass);
+            }
+            // Attachment damping: with the stiffness k = pull / pull_compliance, the implicit step
+            // of the force -damping k (v - v_target) is the vector constraint
+            // C = (x - x_prev) - (t - t_prev) with time-scaled compliance 1 / (damping k h).
+            let seconds = PoseMaps::get(&binding.damping, i, 0.0);
+            if seconds > 0.0
+                && let Some(from) = binding.prev.get(i).zip(binding.cur.get(i))
+            {
+                let alpha = pull_compliance / (seconds * pull * step.h);
+                if alpha.is_finite() {
+                    let target_from = target_at(from.0.position, from.1.position, step.t0);
+                    let moved = p.position - step.previous[i];
+                    let relative = moved - (target.position - target_from);
+                    let lambda = &mut binding.damping_lambda[i];
+                    let dlambda = (-relative - *lambda * alpha) / (p.inv_mass + alpha);
+                    *lambda += dlambda;
+                    p.position += dlambda * p.inv_mass;
+                }
             }
         }
         // Reach sphere.

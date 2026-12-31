@@ -633,6 +633,12 @@ pub fn keyboard_box_keys(
     result
 }
 
+/// Drops this frame's Enter for the pane that runs the keyboard box select, so the box is not
+/// confirmed on a pane that shows no picture yet. It stays up, and its other keys work.
+pub(crate) fn hold_keyboard_box_confirm(ui: &mut egui::Ui) {
+    ui.input_mut(|input| while consume_any(input, egui::Key::Enter).is_some() {});
+}
+
 /// Consumes one press of `key` with any modifiers; the modifiers held when there was one.
 fn consume_any(input: &mut egui::InputState, key: egui::Key) -> Option<egui::Modifiers> {
     let mut hit = None;

@@ -85,6 +85,9 @@ pub struct MeshItem {
     pub import: bool,
     /// Preserved `(sub_asset_path, id)` pairs carried across a skip (ADR-10191).
     pub preserved_ids: Vec<(String, regia_asset::AssetId)>,
+    /// Fit per-vertex `CURVATURE` at cook time (`compute_curvature` of the `meshes` option,
+    /// ADR-16822), carried from the saved settings.
+    pub compute_curvature: bool,
 }
 
 /// A material of the scene tree.
@@ -222,11 +225,12 @@ impl DialogFile {
             .scene
             .meshes
             .iter()
-            .filter(|m| !m.import || !m.preserved_ids.is_empty())
+            .filter(|m| !m.import || !m.preserved_ids.is_empty() || m.compute_curvature)
             .map(|m| MeshImportSettings {
                 mesh: m.key.clone(),
                 skip: !m.import,
                 ids: m.preserved_ids.clone(),
+                compute_curvature: m.compute_curvature,
             })
             .collect();
         if !meshes.is_empty() {
@@ -315,21 +319,22 @@ fn meshes_ron(meshes: &[MeshImportSettings]) -> String {
     let entries: Vec<String> = meshes
         .iter()
         .map(|m| {
-            if m.ids.is_empty() {
-                format!("(mesh: {}, skip: {})", ron_quote(&m.mesh), m.skip)
-            } else {
+            let mut fields = vec![
+                format!("mesh: {}", ron_quote(&m.mesh)),
+                format!("skip: {}", m.skip),
+            ];
+            if !m.ids.is_empty() {
                 let ids: Vec<String> = m
                     .ids
                     .iter()
                     .map(|(p, id)| format!("({}, {})", ron_quote(p), ron_quote(&id.to_string())))
                     .collect();
-                format!(
-                    "(mesh: {}, skip: {}, ids: [{}])",
-                    ron_quote(&m.mesh),
-                    m.skip,
-                    ids.join(", ")
-                )
+                fields.push(format!("ids: [{}]", ids.join(", ")));
             }
+            if m.compute_curvature {
+                fields.push("compute_curvature: true".into());
+            }
+            format!("({})", fields.join(", "))
         })
         .collect();
     format!("[{}]", entries.join(", "))
@@ -393,6 +398,7 @@ pub fn read_scene(glb_or_gltf: &[u8]) -> Result<SceneItems, String> {
                 key: key.clone(),
                 import: true,
                 preserved_ids: Vec::new(),
+                compute_curvature: false,
             }
         })
         .collect();
@@ -628,7 +634,8 @@ pub fn structure_changes(
 /// The GLB bytes of a model the dialog reads: the file itself for glTF/GLB, its conversion for
 /// FBX and OBJ (with the form's settings).
 fn model_bytes(path: &Path, kind: ImporterKind, settings: Option<&str>) -> Result<Vec<u8>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes =
+        regia_agent::confined_fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     match kind {
         ImporterKind::Fbx => {
             let settings =
@@ -690,6 +697,7 @@ fn merge_saved_parts(scene: &mut SceneItems, form: &SettingsObject) {
             if let Some(entry) = saved.iter().find(|s| s.mesh == mesh.key) {
                 mesh.import = !entry.skip;
                 mesh.preserved_ids.clone_from(&entry.ids);
+                mesh.compute_curvature = entry.compute_curvature;
             }
         }
     }
@@ -732,7 +740,7 @@ pub fn project_materials(root: &Path) -> Vec<(String, regia_asset::AssetId)> {
             if !name.ends_with(".material.ron") {
                 continue;
             }
-            let Some(id) = std::fs::read(regia_asset::meta_path_for(&path))
+            let Some(id) = regia_agent::confined_fs::read(regia_asset::meta_path_for(&path))
                 .ok()
                 .and_then(|bytes| regia_asset::MetaSidecar::from_ron(&bytes).ok())
                 .map(|meta| meta.id)
@@ -878,7 +886,7 @@ fn dialog_file(root: &Path, source: &Path, reimport: Option<String>, saved: Sett
                 merge_saved_clips(&mut scene, &file.form.form);
                 merge_saved_parts(&mut scene, &file.form.form);
                 if file.reimport.is_some() {
-                    file.structure = std::fs::read(regia_asset::meta_path_for(source))
+                    file.structure = regia_agent::confined_fs::read(regia_asset::meta_path_for(source))
                         .ok()
                         .and_then(|meta| regia_asset::MetaSidecar::from_ron(&meta).ok())
                         .and_then(|meta| structure_changes(&meta.sub_assets, &scene, &bytes));
@@ -950,7 +958,10 @@ fn embed_images(glb: &[u8], base: &Path) -> Option<Vec<u8>> {
         let name = regia_asset_pipeline::decode_gltf_uri(&uri)?;
         let path = base.join(&name);
         let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= PREVIEW_IMAGE_CAP);
-        let Some(bytes) = small.then(|| std::fs::read(&path).ok()).flatten() else {
+        let Some(bytes) = small
+            .then(|| regia_agent::confined_fs::read(&path).ok())
+            .flatten()
+        else {
             continue;
         };
         while !bin.len().is_multiple_of(4) {
@@ -1674,7 +1685,7 @@ fn extract_for_reimport(root: &Path, planned: &[(&DialogFile, Option<String>)]) 
 }
 
 fn read_meta(path: &Path) -> Result<regia_asset::MetaSidecar, RpcError> {
-    std::fs::read(path)
+    regia_agent::confined_fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|bytes| regia_asset::MetaSidecar::from_ron(&bytes).map_err(|e| e.to_string()))
         .map_err(|e| reasoned("import_failed", format!("cannot read {}: {e}", path.display())))
@@ -2595,7 +2606,7 @@ fn clip_ui(ui: &mut egui::Ui, index: usize, clip: &mut ClipItem) {
         }
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-import-dialog-clip-name", "Clip name"));
-            ui.add(egui::TextEdit::singleline(&mut clip.name).desired_width(160.0))
+            ui.add(crate::controls::floor_singleline(ui, &mut clip.name).desired_width(160.0))
                 .labelled_by(label.id);
         });
         let last = (clip.duration * CLIP_FPS).round().max(1.0);
@@ -2604,7 +2615,7 @@ fn clip_ui(ui: &mut egui::Ui, index: usize, clip: &mut ClipItem) {
             ui.push_id(r, |ui| {
                 ui.horizontal(|ui| {
                     let label = ui.label(tr!("ed-import-dialog-clip", "Clip"));
-                    ui.add(egui::TextEdit::singleline(&mut range.name).desired_width(100.0))
+                    ui.add(crate::controls::floor_singleline(ui, &mut range.name).desired_width(100.0))
                         .labelled_by(label.id);
                     let mut start = (range.start * CLIP_FPS).round();
                     let mut end = (range.end * CLIP_FPS).round();

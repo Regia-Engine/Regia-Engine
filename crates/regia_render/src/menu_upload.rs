@@ -182,6 +182,8 @@ fn material_bytes(m: &crate::LabMaterial) -> u64 {
         &m.height_map,
         &m.curvature_map,
         &m.thin_film_map,
+        &m.weathering_mask,
+        &m.bent_normal_map,
     ]
     .into_iter()
     .flatten()
@@ -202,7 +204,13 @@ fn material_bytes(m: &crate::LabMaterial) -> u64 {
             .map(|t| t.image.rgba.len() as u64)
             .fold(0u64, u64::saturating_add)
     });
-    rgba.saturating_add(compressed).saturating_add(graph)
+    let height16 = m
+        .height_map_16
+        .as_ref()
+        .map_or(0u64, |h| (h.samples.len() as u64).saturating_mul(2));
+    rgba.saturating_add(height16)
+        .saturating_add(compressed)
+        .saturating_add(graph)
 }
 
 #[cfg(test)]

@@ -23,6 +23,8 @@
 use regia_render::{SharedFrameInfo, SharedPass, SharedUpload};
 
 use super::TerrainGpu;
+use crate::grass::canopy::{GrassCanopy, grounds_by_canopy};
+use crate::grass::far::{FarClass, GrassFarRows};
 use crate::grass::select::{
     ClassRange, GrassPatch, GrassSelectCache, GrassView, MAX_GRASS_PATCHES, PATCH_CAMERA, PATCH_NO_CAMERA,
     PATCH_SHADOW,
@@ -96,7 +98,8 @@ pub fn foliage_transmission_words() -> [[f32; 4]; 2] {
     profile.map(|(variance, w)| [w[0] / total[0], w[1] / total[1], w[2] / total[2], variance])
 }
 
-/// `GrassClassGpu` in `grass_common.wgsl` (128 bytes).
+/// `GrassClassGpu` in `grass_common.wgsl` (160 bytes). The last two vec4s are the season map
+/// (ADR-16411). Zeros leave the blade colour unchanged.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct GrassClassGpu {
@@ -108,6 +111,10 @@ struct GrassClassGpu {
     green_tip: [f32; 4],
     misc: [f32; 4],
     seed: [u32; 4],
+    /// xyz = delta, w = brightness.
+    season_delta: [f32; 4],
+    /// xyz = axis, w = mode (`1` runs the map).
+    season_axis: [f32; 4],
 }
 
 /// `GrassDrawArgs` in `grass_cull.wgsl`.
@@ -247,6 +254,11 @@ pub struct GrassLayer {
     mask_view: wgpu::TextureView,
     mask_sampler: wgpu::Sampler,
     mask_uploaded: u64,
+    /// The layer paint a loaded set bakes with ([`GrassLayer::with_painted_weights`]).
+    painted: Option<std::sync::Arc<crate::LayerWeightMap>>,
+    /// The mask's mipped copy for the ground past the blades, while the far tint is on (ADR-16655).
+    far: Option<super::grass_far::GrassFarTexture>,
+    far_rows: Option<GrassFarRows>,
     gpu: Option<GrassGpu>,
     patches: Vec<GrassPatch>,
     /// Patches the last selection took out of the camera passes through the outdoor portals
@@ -256,7 +268,10 @@ pub struct GrassLayer {
     patch_select: GrassSelectCache,
     patch_count: u32,
     budget: GrassBudget,
+    /// Sun cascades receiving grass shadows this frame.
     shadow_cascades: u32,
+    /// Per-extra-light cascade cap for extra directional shadow cascades (ADR-16567).
+    extra_shadow_cascades: u32,
     request_generation: u64,
     time: f32,
     prev_time: f32,
@@ -300,6 +315,58 @@ pub struct GrassLayer {
     trample_on: bool,
     /// Trample stamps applied this frame.
     trample_stamps: u32,
+    /// Scene grass look from [`TerrainGrassHandle::set_season_remap`]. A per-class entry wins.
+    season_remap: Option<regia_render::SeasonRemap>,
+    /// Per-class maps. A `None` slot uses the scene map on this layer.
+    class_remap: Vec<Option<regia_render::SeasonRemap>>,
+    /// The canopy map, made on the first frame that grounds the grass (ADR-16718).
+    canopy: Option<CanopyTexture>,
+    /// This frame grounds the grass: scale of the canopy's thickness, `None` when it does not.
+    grounding: Option<f32>,
+}
+
+/// The canopy map of a [`GrassLayer`] ([`GrassCanopy`]) on the GPU.
+struct CanopyTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// Vertical optical thickness of a full texel.
+    peak: f32,
+    /// Mask generation the texels were built from.
+    generation: u64,
+}
+
+/// The season map class `class` draws with: its own, or the scene's. `None` draws the authored
+/// colours.
+fn season_of(
+    per_class: &[Option<regia_render::SeasonRemap>],
+    scene: Option<regia_render::SeasonRemap>,
+    class: usize,
+) -> Option<regia_render::SeasonRemap> {
+    per_class
+        .get(class)
+        .copied()
+        .flatten()
+        .or(scene)
+        .filter(|remap| remap.is_active())
+}
+
+/// `content` with the season maps the `classes` classes draw with folded in: they recolour the
+/// blades. Unchanged when no class has one.
+fn season_content(
+    mut content: u64,
+    per_class: &[Option<regia_render::SeasonRemap>],
+    scene: Option<regia_render::SeasonRemap>,
+    classes: usize,
+) -> u64 {
+    for class in 0..classes {
+        if let Some(remap) = season_of(per_class, scene, class) {
+            let (delta, axis) = remap.gpu_words();
+            content = fnv(content, &(class as u32).to_le_bytes());
+            content = fnv(content, bytemuck::cast_slice(&delta));
+            content = fnv(content, bytemuck::cast_slice(&axis));
+        }
+    }
+    content
 }
 
 /// Whether a frame needs the surface-weather variant: the terrain's own rule
@@ -396,6 +463,29 @@ pub(crate) fn dynamic_shadow_boxes_reused(
     out.extend(cells.values().copied());
 }
 
+/// The mask texture (one array layer per class, at least one) and the view the compute pass reads.
+fn mask_target(device: &wgpu::Device, side: u32, classes: usize) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("grass mask"),
+        size: wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: (classes as u32).max(1),
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (texture, view)
+}
+
 impl GrassLayer {
     /// Uploads `mask` (baked from `set` with [`GrassMask::build`]). Nothing draws until the
     /// layer is bound to a terrain draw.
@@ -419,25 +509,7 @@ impl GrassLayer {
             )));
         }
         let side = mask.side();
-        let layers = (set.classes.len() as u32).max(1);
-        let mask_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("grass mask"),
-            size: wgpu::Extent3d {
-                width: side,
-                height: side,
-                depth_or_array_layers: layers,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let mask_view = mask_texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        let (mask_texture, mask_view) = mask_target(device, side, set.classes.len());
         let mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("grass mask sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -456,6 +528,9 @@ impl GrassLayer {
             mask_view,
             mask_sampler,
             mask_uploaded: 0,
+            painted: None,
+            far: None,
+            far_rows: None,
             gpu: None,
             patches: Vec::new(),
             portal_culled: 0,
@@ -463,6 +538,7 @@ impl GrassLayer {
             patch_count: 0,
             budget: GrassQuality::Off.budget(),
             shadow_cascades: 0,
+            extra_shadow_cascades: 0,
             request_generation: u64::MAX,
             time: 0.0,
             prev_time: 0.0,
@@ -485,9 +561,24 @@ impl GrassLayer {
             trample_upload: None,
             trample_on: false,
             trample_stamps: 0,
+            season_remap: None,
+            class_remap: Vec::new(),
+            canopy: None,
+            grounding: None,
         };
+        layer.handle.publish_set(&layer.set);
         layer.upload_mask();
         Ok(layer)
+    }
+
+    /// Keeps the layer paint the host baked the mask with ([`crate::GrassMaskInputs::painted`]) for a
+    /// set loaded later ([`TerrainGrassHandle::load_set`]). Only a terrain drawn from cooked splat
+    /// packs needs it: paint installed with [`crate::TerrainSharedDraw::set_painted_weights`] is read
+    /// from the draw, and this one is used in its place when both are there.
+    #[must_use]
+    pub fn with_painted_weights(mut self, paint: std::sync::Arc<crate::LayerWeightMap>) -> Self {
+        self.painted = Some(paint);
+        self
     }
 
     /// The handle the host inserts as a resource (`terrain.grass` / `terrain.set_grass`), and
@@ -495,6 +586,17 @@ impl GrassLayer {
     #[must_use]
     pub fn handle(&self) -> TerrainGrassHandle {
         self.handle.clone()
+    }
+
+    /// Sets one class's luminance-preserving colour (ADR-16411). `None` clears that class so it
+    /// uses [`TerrainGrassHandle::set_season_remap`]. An identity map is stored as absent.
+    /// `class` is the index in the grass set; an index past the uploaded classes is kept until
+    /// a class exists there.
+    pub fn set_class_season_remap(&mut self, class: usize, remap: Option<regia_render::SeasonRemap>) {
+        if self.class_remap.len() <= class {
+            self.class_remap.resize(class + 1, None);
+        }
+        self.class_remap[class] = remap.filter(|remap| remap.is_active());
     }
 
     /// The set this layer draws.
@@ -540,6 +642,49 @@ impl GrassLayer {
         self.shadow_sway_mask
     }
 
+    /// Bakes a queued set ([`TerrainGrassHandle::load_set`]) from the drawn terrain and draws it
+    /// from this frame on; a set that fails to bake changes nothing here. Returns whether the mask
+    /// was replaced.
+    fn take_loaded_set(&mut self, gpu: &TerrainGpu, map: &TerrainMap) -> bool {
+        let layers = gpu.layers();
+        let Some(load) = self.handle.take_set(layers.count()) else {
+            return false;
+        };
+        let _span = tracing::info_span!("grass_load_set", classes = load.set.classes.len()).entered();
+        let inputs = crate::GrassMaskInputs {
+            layers: Some(layers),
+            painted: self.painted.as_deref().or_else(|| gpu.painted_weights()),
+            density_maps: Some(&load.density_maps),
+            holes: gpu.holes(),
+            multipliers: load.multipliers.as_ref(),
+            ..crate::GrassMaskInputs::new(map)
+        };
+        match GrassMask::build_with_side(&load.set, &inputs, self.mask.side()) {
+            Ok(mut mask) => {
+                mask.follow_generation(&self.mask);
+                if mask.classes() != self.mask.classes() {
+                    (self.mask_texture, self.mask_view) =
+                        mask_target(&gpu.device, mask.side(), mask.classes());
+                    // The compute bind group holds the old view.
+                    if let Some(g) = self.gpu.as_mut() {
+                        g.cull_bind = None;
+                    }
+                    // So does the far field's copy, one array layer per class.
+                    self.far = None;
+                }
+                self.mask = mask;
+                self.set = load.set;
+                self.handle.note_set_taken(&self.set);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(target: "regia_terrain", code = "grass_load_set_refused", "grass set refused: {e}");
+                self.handle.note_set_refused(e.to_string());
+                false
+            }
+        }
+    }
+
     fn upload_mask(&mut self) {
         let side = self.mask.side();
         for class in 0..self.mask.classes() {
@@ -571,6 +716,56 @@ impl GrassLayer {
             );
         }
         self.mask_uploaded = self.mask.generation();
+    }
+
+    /// Builds and uploads the canopy when the mask changed since the last grounded frame.
+    fn upload_canopy(&mut self, device: &wgpu::Device) {
+        let generation = self.mask.generation();
+        if self.canopy.as_ref().is_some_and(|c| c.generation == generation) {
+            return;
+        }
+        let canopy = GrassCanopy::build(&self.set, &self.mask);
+        let side = canopy.side();
+        // The mask's side is fixed for the layer, so an edit writes into the same texture.
+        let (texture, view) = match self.canopy.take() {
+            Some(old) => (old.texture, old.view),
+            None => {
+                let texture = super::grass_canopy_texture(device, side);
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                (texture, view)
+            }
+        };
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            canopy.texels(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side),
+                rows_per_image: Some(side),
+            },
+            wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.canopy = Some(CanopyTexture {
+            texture,
+            view,
+            peak: canopy.scale(),
+            generation,
+        });
+    }
+
+    /// The canopy the ground under this frame's grass is dimmed by; `None` when the frame does
+    /// not ground its grass (ADR-16718).
+    pub(crate) fn grass_ground(&self) -> Option<super::GrassGround<'_>> {
+        let (scale, canopy) = (self.grounding?, self.canopy.as_ref()?);
+        Some(super::GrassGround {
+            view: &canopy.view,
+            peak: canopy.peak * scale,
+            range_m: self.budget.range_m,
+        })
     }
 
     fn ensure_gpu(&mut self, gpu: &TerrainGpu) {
@@ -752,9 +947,11 @@ impl GrassLayer {
         let _span = tracing::info_span!("grass_pipelines").entered();
         let d = &gpu.device;
         let terrain = if gpu.height_sampler.is_some() {
-            super::hw_height_source()
+            super::without_grass_far(&super::without_grass_ground(&super::hw_height_source()))
         } else {
-            super::without_surface_weather(include_str!("terrain.wgsl"))
+            super::without_grass_far(&super::without_grass_ground(&super::without_surface_weather(
+                include_str!("terrain.wgsl"),
+            )))
         };
         // The terrain source carries the virtual texture's `@early_depth_test(force)`: a device
         // without `SHADER_EARLY_DEPTH_TEST` (Metal) rejects it. `wgsl_source` specialises the
@@ -917,11 +1114,11 @@ impl GrassLayer {
         let _span = tracing::info_span!("grass_pipelines_weather").entered();
         let d = &gpu.device;
         let terrain = if gpu.height_sampler.is_some() {
-            super::hw_height_source()
+            super::without_grass_far(&super::hw_height_source())
         } else {
-            include_str!("terrain.wgsl").to_owned()
+            super::without_grass_far(include_str!("terrain.wgsl"))
         };
-        let source = super::device_source(d, weather_draw_source(&terrain));
+        let source = super::device_source(d, weather_draw_source(&super::without_grass_ground(&terrain)));
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("grass.wgsl (surface weather)"),
             source: regia_render::wgsl_source(&source),
@@ -985,28 +1182,36 @@ impl GrassLayer {
     }
 
     /// The tier this frame runs, its budget and its shadow cascades (the request's tier, else
-    /// the profile's).
+    /// the profile's): `(quality, budget, sun_cascades, extra_cascades_per_light)`.
     fn resolve(
         request: &GrassRequest,
         info: &SharedFrameInfo,
         device: &wgpu::Device,
-    ) -> (GrassQuality, GrassBudget, u32) {
+        has_extra_shadows: bool,
+    ) -> (GrassQuality, GrassBudget, u32, u32) {
         let quality = request
             .quality
             .unwrap_or_else(|| GrassQuality::from_terrain_budget(&info.terrain_budget));
         let mut budget = quality.budget();
         budget.range_m *= request.range_scale;
+        budget.far_tint = request.far_tint.unwrap_or(budget.far_tint);
         budget.full_density_m = budget.full_density_m.min(budget.range_m);
         let shadows_supported = device.limits().max_bind_groups >= regia_render::TERRAIN_SHARED_BIND_GROUPS;
         let mut cascades = budget.shadow_cascades.min(info.cascade_count);
-        if !request.shadows || !shadows_supported || info.cascade_count == 0 {
+        let mut extra_cascades = if has_extra_shadows {
+            budget.shadow_cascades
+        } else {
+            0
+        };
+        if !request.shadows || !shadows_supported || (info.cascade_count == 0 && !has_extra_shadows) {
             budget.shadow_m = 0.0;
             cascades = 0;
+            extra_cascades = 0;
         }
-        if cascades == 0 {
+        if cascades == 0 && extra_cascades == 0 {
             budget.shadow_m = 0.0;
         }
-        (quality, budget, cascades)
+        (quality, budget, cascades, extra_cascades)
     }
 
     /// Applies the handle's request and edits, selects the patches and uploads the frame.
@@ -1018,6 +1223,7 @@ impl GrassLayer {
     /// restricts this frame's eye (ADR-8843): a selected patch whose blade box lies in none of
     /// its frusta leaves the camera passes ([`Self::portal_counts`]); a shadow patch stays for the
     /// cascades with [`PATCH_NO_CAMERA`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
         gpu: &TerrainGpu,
@@ -1026,9 +1232,12 @@ impl GrassLayer {
         upload: &mut SharedUpload<'_>,
         heights_generation: u64,
         portals: Option<&regia_render::viscells::OutdoorPortals>,
+        has_extra_shadows: bool,
     ) {
         let _span = tracing::info_span!("grass_prepare").entered();
         self.frames += 1;
+        // Before the queued mask: one queued after the set was baked from it.
+        let mut rebaked = self.take_loaded_set(gpu, map);
         // A re-baked mask (biome multipliers, spec 65 § 8) replaces the drawn one when its shape
         // matches the texture; it uploads below like an edit.
         if let Some(mut mask) = self.handle.take_mask() {
@@ -1036,13 +1245,16 @@ impl GrassLayer {
             if fits {
                 mask.follow_generation(&self.mask);
                 self.mask = mask;
+                rebaked = true;
             }
             self.handle.note_mask(fits);
         }
         let edits = self.handle.take_edits();
         // The mask is in the map's own frame (world minus the grid origin, ADR-8179).
         let [ox, oz] = map.grid_origin();
+        let mut edited: Vec<[f32; 3]> = Vec::new();
         for [x, z, radius, factor] in edits {
+            edited.push([x - ox, z - oz, radius]);
             self.mask.scale_density_extent(
                 x - ox,
                 z - oz,
@@ -1065,13 +1277,17 @@ impl GrassLayer {
         self.time = self.handle.time();
         self.clock_moved |= self.time.to_bits() != self.prev_time.to_bits();
         self.gust = self.handle.gust();
+        self.season_remap = self.handle.season_remap();
         self.trample_upload = self.handle.take_trample();
         if let Some(u) = &self.trample_upload {
             self.trample_on |= !u.frame.stamps.is_empty() || !u.frame.restamps.is_empty();
         }
-        let (quality, budget, cascades) = Self::resolve(&request, info, &gpu.device);
+        let (quality, budget, cascades, extra_cascades) =
+            Self::resolve(&request, info, &gpu.device, has_extra_shadows);
         self.budget = budget;
         self.shadow_cascades = cascades;
+        self.extra_shadow_cascades = extra_cascades;
+        self.prepare_far(gpu, map, &request, (!rebaked).then_some(edited.as_slice()));
         let (gpu_wind, wind_factor) = effective_wind(&self.handle.wind(), info.foliage_wind);
         self.gpu_wind = gpu_wind;
         self.subsurface = info.terrain_budget.foliage_subsurface;
@@ -1079,6 +1295,15 @@ impl GrassLayer {
         self.sway_scale = request.sway_scale * wind_factor;
         let drawing = request.enabled && budget.draws() && !self.set.classes.is_empty();
         self.weather_on = frame_has_weather(info);
+        let grounded = drawing
+            && grounds_by_canopy(quality)
+            && gpu.grass_ground_supported()
+            && request.grounding.unwrap_or(info.terrain_budget.grass_grounding);
+        // A request that thins the field thins its canopy too; a denser one keeps the authored one.
+        self.grounding = grounded.then(|| request.density_scale.clamp(0.0, 1.0));
+        if grounded {
+            self.upload_canopy(&gpu.device);
+        }
         if drawing {
             self.ensure_pipelines(gpu, info.color_format);
             if self.weather_on {
@@ -1187,7 +1412,7 @@ impl GrassLayer {
         let swaying = self.sway_scale > 0.0 && self.set.classes.iter().any(|c| c.sway > 0.0);
         // Dynamic-caster class (ADR-2028): in the cascades the renderer refreshes every frame,
         // the shadow is the swayed blade, and the shadow patches are reported as dynamic boxes.
-        let cascade_bits = ((1u16 << cascades.min(4)) - 1) as u8;
+        let cascade_bits = ((1u16 << cascades.max(extra_cascades).min(4)) - 1) as u8;
         self.shadow_sway_mask = if swaying && self.clock_moved && drawing_now {
             info.dynamic_shadow_cascades & cascade_bits
         } else {
@@ -1238,11 +1463,19 @@ impl GrassLayer {
         if self.shadow_sway_mask != 0 {
             key = fnv(key, &[self.shadow_sway_mask]);
         }
-        self.shadow_key = if cascades > 0 && drawing_now { key | 1 } else { 0 };
+        self.shadow_key = if (cascades > 0 || extra_cascades > 0) && drawing_now {
+            key | 1
+        } else {
+            0
+        };
         let mut content = fnv(key, &[u8::from(drawing_now)]);
         if self.subsurface {
             // The foliage transmission changes the colour, not the shadow (ADR-3170).
             content = fnv(content, b"foliage_subsurface");
+        }
+        if self.grounding.is_some() {
+            // The canopy dims the ground's colour, not its cascades (ADR-16718).
+            content = fnv(content, b"grass_grounding");
         }
         if let Some(wake) = &self.wake {
             content = fnv(content, bytemuck::cast_slice(&wake.gpu_rows()));
@@ -1276,7 +1509,18 @@ impl GrassLayer {
                 bytemuck::cast_slice(&[g.radius, g.prev_radius, g.bend, g.length]),
             );
         }
+        content = season_content(
+            content,
+            &self.class_remap,
+            self.season_remap,
+            self.set.classes.len(),
+        );
         self.content = if drawing_now { content } else { 0 };
+        if let Some(rows) = &self.far_rows {
+            // The ground carries the field with no blade in view too.
+            let content = fnv(self.content, bytemuck::cast_slice(&rows.0));
+            self.content = fnv(content, &self.mask.generation().to_le_bytes());
+        }
         let quality_name = quality.name();
         let class_count = self.set.classes.len();
         let mut class_names = [""; MAX_GRASS_CLASSES];
@@ -1295,6 +1539,7 @@ impl GrassLayer {
         let time_s = self.time;
         let frames = self.frames;
         let subsurface = self.subsurface;
+        let grounding = self.grounding.is_some();
         let weather_frames = self.weather_frames;
         let gust = self.gust;
         let shadow_sway_cascades = self.shadow_sway_mask.count_ones();
@@ -1304,6 +1549,8 @@ impl GrassLayer {
         let reported_patches = self.patch_count;
         let trample_on = self.trample_on && self.trample_upload.is_some();
         let trample_stamps = self.trample_stamps;
+        let far_tint = self.far_rows.is_some();
+        let far_tint_supported = gpu.grass_far_supported();
         let gust_fronts = self.trample_upload.as_ref().map_or(0, |u| u.fronts.len() as u32);
         let handle = &self.handle;
         let names_unchanged = handle.update_report(quality_name, &class_names[..class_count], |report| {
@@ -1325,6 +1572,7 @@ impl GrassLayer {
             report.time_s = time_s;
             report.frames = frames;
             report.subsurface = subsurface;
+            report.grounding = grounding;
             report.surface_weather = weather_drawn;
             report.weather_frames = weather_frames;
             report.shadow_sway_cascades = shadow_sway_cascades;
@@ -1333,8 +1581,77 @@ impl GrassLayer {
             report.trample = trample_on;
             report.trample_stamps = trample_stamps;
             report.gust_fronts = gust_fronts;
+            report.far_tint = far_tint;
+            report.far_tint_supported = far_tint_supported;
         });
         self.frame_cache.note_report_names(names_unchanged);
+    }
+
+    /// The field past the blades (ADR-16655): its mask copy and rows while the frame's budget asks
+    /// for it, nothing otherwise. `discs` are the mask edits of this frame (map-local x, z and
+    /// radius), `None` when the whole mask was replaced.
+    fn prepare_far(
+        &mut self,
+        gpu: &TerrainGpu,
+        map: &TerrainMap,
+        request: &GrassRequest,
+        discs: Option<&[[f32; 3]]>,
+    ) {
+        let budget = self.budget;
+        let on = budget.far_tint
+            && request.enabled
+            && budget.draws()
+            && !self.set.classes.is_empty()
+            && gpu.grass_far_supported();
+        if !on {
+            self.far = None;
+            self.far_rows = None;
+            return;
+        }
+        match &mut self.far {
+            Some(far) => far.follow(
+                &self.queue,
+                &self.mask,
+                discs,
+                [map.world_width(), map.world_depth()],
+            ),
+            None => {
+                self.far = Some(super::grass_far::GrassFarTexture::new(
+                    &gpu.device,
+                    &self.queue,
+                    &self.mask,
+                ));
+            }
+        }
+        let density = budget.density_scale * request.density_scale;
+        let mut classes = [FarClass::default(); MAX_GRASS_CLASSES];
+        let count = self.set.classes.len().min(MAX_GRASS_CLASSES);
+        for (far, class) in classes.iter_mut().zip(&self.set.classes) {
+            *far = FarClass::new(class, density, budget.max_blades, budget.range_m);
+        }
+        self.far_rows = Some(GrassFarRows::new(
+            &classes[..count],
+            budget.full_density_m,
+            budget.max_widen,
+        ));
+    }
+
+    /// The field past the blades as the terrain binds it, `None` while the far tint is off. A
+    /// camera without `blades` (a texture view) leaves the whole field to the ground.
+    pub(super) fn far_field(&self, blades: bool) -> Option<(&wgpu::TextureView, GrassFarRows)> {
+        let rows = self.far_rows?;
+        let rows = if blades { rows } else { rows.without_blades() };
+        Some((&self.far.as_ref()?.view, rows))
+    }
+
+    /// Whether the next frame asks for the far tint, as far as is known before it (a warm build):
+    /// the request's choice, or its tier's.
+    pub(super) fn wants_far(&self) -> bool {
+        let request = self.handle.request_with_generation().0;
+        request.enabled
+            && request
+                .far_tint
+                .unwrap_or_else(|| request.quality.is_some_and(|q| q.budget().far_tint))
     }
 
     fn upload_frame(
@@ -1463,7 +1780,14 @@ impl GrassLayer {
             let patches = &self.patches[..self.patch_count as usize];
             upload.write_if_changed(&mut g.patches_cache, &g.patches, bytemuck::cast_slice(patches));
             let mut classes = [GrassClassGpu::default(); MAX_GRASS_CLASSES];
+            let season_active =
+                self.season_remap.is_some() || self.class_remap.iter().any(|remap| remap.is_some());
+            let _season_span = season_active.then(|| tracing::info_span!("grass_season_remap").entered());
             for (i, (slot, c)) in classes.iter_mut().zip(&self.set.classes).enumerate() {
+                let remap = season_of(&self.class_remap, self.season_remap, i);
+                let (season_delta, season_axis) = remap
+                    .map(regia_render::SeasonRemap::gpu_words)
+                    .unwrap_or(([0.0; 4], [0.0; 4]));
                 *slot = GrassClassGpu {
                     shape: [
                         c.blade_height[0],
@@ -1493,6 +1817,8 @@ impl GrassLayer {
                         c.sway_speed,
                     ],
                     seed: [c.stream_seed(self.set.seed), i as u32, 0, 0],
+                    season_delta,
+                    season_axis,
                 };
             }
             upload.write_if_changed(&mut g.classes_cache, &g.classes, bytemuck::cast_slice(&classes));
@@ -1534,7 +1860,7 @@ impl GrassLayer {
                     .map_or([[0.0; 4]; crate::grass::GRASS_WAKE_ROWS], |w| w.gpu_rows()),
                 counts: [
                     self.patch_count,
-                    u32::from(self.shadow_cascades > 0),
+                    u32::from(self.shadow_cascades > 0 || self.extra_shadow_cascades > 0),
                     segments[0],
                     segments[1],
                 ],
@@ -1638,6 +1964,56 @@ impl GrassLayer {
         for r in regions {
             pass.set_bind_group(2, bind, &[r as u32 * g.lod_stride]);
             pass.draw_indexed_indirect(&g.state, (r as u64) * 20);
+        }
+    }
+
+    /// Draws the shadow blades into extra directional shadow cascade `extra_index`
+    /// (`cascade_in_light` = cascade slot within its extra light, ADR-16567).
+    pub(crate) fn draw_extra<'a>(
+        &'a self,
+        gpu: &'a TerrainGpu,
+        pass: &mut wgpu::RenderPass<'a>,
+        extra_index: u32,
+        cascade_in_light: u32,
+    ) {
+        if self.patch_count == 0 || cascade_in_light >= self.extra_shadow_cascades {
+            return;
+        }
+        let Some(g) = self.gpu.as_ref() else {
+            return;
+        };
+        let (Some(pipelines), Some(bind)) = (g.pipelines.as_ref(), g.draw_bind.as_ref()) else {
+            return;
+        };
+        let sway = cascade_in_light < 8 && (self.shadow_sway_mask >> cascade_in_light) & 1 == 1;
+        let Some(pipeline) = (if sway {
+            pipelines.shadow_sway.as_ref()
+        } else {
+            pipelines.shadow.as_ref()
+        }) else {
+            return;
+        };
+        let slot = super::EXTRA_SHADOW_SLOT_BASE as usize + extra_index as usize;
+        let Some(cascade_bind) = gpu.cascade_binds.get(slot) else {
+            return;
+        };
+        let _span = tracing::trace_span!("grass_draw_extra_shadow", extra_index).entered();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &gpu.frame_bind, &[]);
+        pass.set_bind_group(1, &gpu.terrain_bind, &[]);
+        pass.set_bind_group(4, cascade_bind, &[]);
+        pass.set_index_buffer(g.index.slice(..), wgpu::IndexFormat::Uint16);
+        pass.set_bind_group(2, bind, &[SHADOW as u32 * g.lod_stride]);
+        pass.draw_indexed_indirect(&g.state, (SHADOW as u64) * 20);
+    }
+
+    /// Identity of what the grass draws into extra directional cascade `extra_index`
+    /// (`0` when it draws none there).
+    pub(crate) fn extra_cascade_shadow_key(&self, extra_index: u32, cascade_in_light: u32) -> u64 {
+        if cascade_in_light < self.extra_shadow_cascades && self.patch_count > 0 {
+            self.shadow_key.rotate_left(extra_index + 19)
+        } else {
+            0
         }
     }
 
@@ -1963,10 +2339,43 @@ mod tests {
     #[test]
     fn gpu_structs_match_the_wgsl_sizes() {
         assert_eq!(size_of::<GrassParams>(), 448);
-        assert_eq!(size_of::<GrassClassGpu>(), 128);
+        assert_eq!(size_of::<GrassClassGpu>(), 160);
         assert_eq!(size_of::<GrassPatch>(), 32);
         assert_eq!(size_of::<GrassLod>(), 16);
         assert_eq!(size_of::<GrassDrawArgs>(), 32);
+    }
+
+    /// A held view redraws when a season recolours a class it draws, and only then.
+    #[test]
+    fn a_season_moves_the_content_key() {
+        let remap = |brightness: f32| regia_render::SeasonRemap {
+            delta: [0.1, -0.05, 0.02],
+            axis: [1.0, 1.0, 1.0],
+            brightness,
+            reference: [0.3; 3],
+            target: [0.4, 0.3, 0.1],
+        };
+        let (autumn, winter) = (remap(1.0), remap(0.7));
+        assert!(autumn.is_active() && winter.is_active());
+        let base = 42;
+        assert_eq!(season_content(base, &[], None, 2), base);
+        assert_eq!(
+            season_content(base, &[None, None, Some(autumn)], None, 2),
+            base,
+            "class 2 is not drawn"
+        );
+        let scene = season_content(base, &[], Some(autumn), 2);
+        assert_ne!(scene, base);
+        assert_ne!(season_content(base, &[], Some(winter), 2), scene);
+        let own = season_content(base, &[Some(winter)], Some(autumn), 2);
+        assert_ne!(own, scene);
+        assert_ne!(season_content(base, &[None, Some(winter)], Some(autumn), 2), own);
+        // The per-frame update folds it into the layer's key.
+        let update = include_str!("grass.rs")
+            .split("mod tests {")
+            .next()
+            .expect("source");
+        assert!(update.contains("        content = season_content("));
     }
 
     /// A square map on the origin keeps the width lane on both axes. A deeper map
@@ -2252,5 +2661,49 @@ mod tests {
         assert_eq!(grass_wind(Some([0.0, 0.0])), Some(([1.0, 0.0], 0.0)));
         let (_, storm) = grass_wind(Some([0.0, -40.0])).expect("wind");
         assert_eq!(storm, GRASS_WIND_MAX_SCALE);
+    }
+
+    /// Every grass module the pipelines build parses and passes naga validation with no device:
+    /// the generator, the trample stamps, and the blade draw composed the way
+    /// `ensure_pipelines` (dry) and `ensure_weather_pipeline` (surface weather) compose it, over
+    /// both height-read variants. A call into `terrain.wgsl` with a stale argument list fails
+    /// here at `--lib` speed instead of at pipeline creation on a device.
+    #[test]
+    fn every_grass_variant_validates_without_a_device() {
+        let terrain = include_str!("terrain.wgsl");
+        let hw = super::super::hw_height_source();
+        let modules = [
+            ("grass_cull.wgsl", cull_source()),
+            ("grass_trample.wgsl", trample_source().to_owned()),
+            (
+                "grass.wgsl",
+                draw_source(&super::super::without_surface_weather(terrain)),
+            ),
+            ("grass.wgsl (hw height)", draw_source(&hw)),
+            ("grass.wgsl (surface weather)", weather_draw_source(terrain)),
+            (
+                "grass.wgsl (surface weather, hw height)",
+                weather_draw_source(&hw),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, source) in &modules {
+            let module = match naga::front::wgsl::parse_str(source) {
+                Ok(module) => module,
+                Err(err) => {
+                    failures.push(format!("{name}: {}", err.emit_to_string(source)));
+                    continue;
+                }
+            };
+            if let Err(err) = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            {
+                failures.push(format!("{name}: naga validation: {err:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

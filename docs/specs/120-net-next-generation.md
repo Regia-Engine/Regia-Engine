@@ -214,6 +214,15 @@ context). The dependency assertion reads `-e normal,build` (stricter than the `-
 as the test `tests/net_core_headless.rs` with and without `ecs`. There is no `RollbackLog` on the line yet, so the example has
 none.
 
+**Built (net-relay-host-no-ecs, ADR-16167).** A game without `ecs` can run a dedicated session host and use the relay.
+`session::driver` has `SessionHostDriver` and `SessionClientDriver`, plain structs the game polls with its own clock. They
+support hosting on a transport, connecting by address or join code, and reconnecting with the last token and relay rejoin
+ticket. `server_host::HostRelay` is the dedicated host's relay half: registration, port mapping, host-check, local relay,
+report and join code. `NetSession` and `ServerHost` are adapters over the same code: the private `session::endpoint` glue
+and `HostRelay`. The ecs path is wire-identical. The soak test `regia_net_soak/tests/ecs_free_relay_host.rs` builds
+without `ecs`. In it, four clients join a relay-only host behind a symmetric NAT under 3 % loss. The host drops off the
+network, and the clients resume their slots.
+
 ### 3.3 Module map (new and changed modules)
 
 | Module | New/changed | Core or `ecs` | Section |
@@ -573,7 +582,8 @@ conditioned (delayed or duplicated) datagram refused later is counted at the end
 
 `UdpTransport` sets the receive buffer to 2 MiB and the send buffer to 512 KiB, reads both back, and warns once if either is
 under half (partner rule A8); DSCP Expedited Forwarding (`0xB8`) on a best-effort basis where the platform allows. Windows and
-Android code stays behind `platform/<os>.rs`.
+Android code stays behind `platform/<os>.rs`. A server asks for more send buffer: `max(2 MiB, 128 KiB × max_peers)`, at
+most 8 MiB, and warns when it gets under half (ADR-16964).
 
 **Built (N204, ADR-8407).** `socket::SocketReport::configure` sets and reads back both buffers and the DSCP mark
 through `socket/platform/{unix,windows,other}.rs` (hand-declared `setsockopt`/`getsockopt`; no new dependency); the
@@ -1349,6 +1359,72 @@ into the `NetExternalStats` resource (`publish_stats`, at most 16 labels, the ti
 `net.external_stats` returns the snapshots as serde writes them plus totals over the clients. The engine still never
 finds the replication itself: it lives in the game's process.
 
+**Built (ADR-16287, proposed).** A send tick gathers every client in peer order (relevance, priorities, the record and
+its wire keys, quantized once per entity into a shared key table), then encodes the gathered clients from that table
+(`SnapshotEncoder::encode_keyed`, crate-internal) on worker threads. Records are sized without writing their bits; only the ones the budget packs are written. Packets are the same bytes in
+the same order in every mode (`regia_net_soak/tests/ext_encode_identity.rs`).
+
+**Built (ADR-16310, proposed).** The gather is split around the game's calls. Each client's relevance (candidates, drop or
+keep, distance) runs on worker threads. The game's `priority` and `record` calls stay on the calling thread
+in peer order then candidate order, the same calls in the same order as a serial gather, so `ExternalSource` needs no
+`Sync`. Each client's ranking (accumulators, tiers, offer or defer, budget) then runs on the workers together with its
+encode. A client the encoder would reject stops the tick at that client, as in the serial path. All three passes share
+one thread scope per send tick: the calling thread starts a client's game calls as soon as that client's relevance is
+done, and the ranking queue opens when the game calls end.
+
+**Built (ADR-16345, proposed; supersedes the threading of ADR-16287 and ADR-16310).** One private send path serves
+`send_tick` (one worker, the calling thread) and `send_tick_parallel` (`set_send_workers`, `0` = one per compute-pool
+thread). Its four phases are ADR-16100's: (1) a relevance job per client on the `regia_core::tasks` compute pool;
+(2) the game's calls on the calling thread in client order, `priority` then `record` per kept candidate, each record
+quantized once into the shared key table (ADR-16287) and the encoder's refusals checked per client; (3) a ranking and
+encode job per client (`encode_client`, the same function in both sends); (4) publication in client order with the
+first error. `encode_client` owns ADR-16291's packet loop: the merge list, every packet of a send, the merged baseline
+and the counters, so a client with several packets per send gets the same bytes from both sends. No thread is spawned
+per tick and `ExternalConfig` has no thread field; `ExternalSource` and the key need no `Sync` or `Send`. Bytes are
+identical for any worker count (`regia_net_soak/tests/ext_encode_identity.rs`, the unit parity tests, and the
+several-packets parity test).
+
+**Built (ADR-16441, proposed).** The ranking and encode phase, and the ECS host's per-connection encode, are
+jobs on the compute pool committed in client index order. `encode_jobs::run_ordered` returns one result and
+one sample per client. A time budget never skips a client: `0` is unlimited, and a positive budget only
+counts a job whose wait from the batch start has already met it (`EncodeJobReport::over_budget`). Relevance
+stays unbudgeted. `ExternalConfig::encode_threads` stays absent (ADR-16345): `set_send_workers` and
+`ServerReplication::set_encode_workers` are the worker counts, and the host's `0` keeps the previous chunking.
+`net.encode_jobs` reads the ECS report and labels published through `publish_encode_jobs`. The bytes are the
+serial bytes (`encode_jobs` unit test, `host_encode_bytes_match_across_worker_counts`,
+`ext_encode_identity.rs`).
+
+**Built (ADR-16965, proposed).** `regia_net::shared_base` is an opt-in base for predictive range deltas: the game steps
+one public state per send for every seat, and `SharedBase` derives each seat's `range-delta` v1 bytes from it. Kinds below
+`private_from_kind` are public and are the only input of the step; the others carry a 64-bit visibility mask and are never
+stepped. A seat's view mask and the ranges it holds at another value are data per frame, so a reveal, a team switch or a
+deferral costs no world step. The base is the frame most seats acknowledged, at most `max_lag_ticks` old; other seats get
+full snapshots. `SharedBaseMirror` is the receiver half. A payload is independent of everything hidden from its seat. The
+bytes equal those of `RangeDeltaEncoder` over the seat's own base and target, for any worker count. Both properties are
+tests in `shared_base/tests.rs`; `net_shared_base_bench` measures 8, 20 and 40 seats, and `net.shared_base_stats` reads
+the numbers a host publishes. The per-recipient path (`RangeDeltaBatch`) and `server.rs` are unchanged.
+
+**Distinct acknowledged frames (ADR-17260, ADR-17312).** External simulations may use
+`begin_steps` / `send_steps` or `step_and_send[_par]` with `step_input_detail` on the mirror.
+The sender bounds the number of anchors including rollover work (four by default).
+The anchor identifies the acknowledged frame. The cached public input starts at
+`from_tick`, which can differ across peers. The original `begin` and `step_input`
+always step from the acknowledged frame itself. The framework host negotiates its
+existing state channel independently and never selects shared prediction by default.
+
+For each published label, `net.shared_base_stats` reports the seat rows and counters
+from the same `publish_stats` call. A later `publish_counters` call updates the live
+`shared_base` summaries in `net.stats` and `net.play_feel` while preserving that snapshot.
+Removing a label clears both views. A label with only counters has no seat report.
+
+**Simultaneous joins (ADR-17261).** Within a send, the external sender can reuse a joining peer's
+packet bytes and copy-on-write baseline roots after ranking. This requires equal encoder histories,
+keyed records, selections, acknowledged and merged sequences, packet budgets and sibling settings.
+Receipts, counters, rate credit and published packets remain per peer. With field profiling enabled
+each peer gets a separate encode for its bit sink. `net.external_stats` reports pending join windows,
+distinct full sends encoded and the longest wait in ticks under `join_wave`. Session dispatch has
+its own counters on `net.stats` (spec 77 § 6.1).
+
 ## 9. Time
 
 ### 9.1 Clock sync [PUB]
@@ -1373,6 +1449,23 @@ one-way delay behind the server until that first sample (one round trip after th
 stepped the clock (a counted resync when it came back after the filter's warm-up of 8 syncs, about 2 s, as on
 `rtt-extreme`).
 
+**Built (ADR-16869):** rate-tracked clock hold during sustained host starvation. When consecutive tick syncs show the
+server ticking below `CLOCK_RATE_SLOW_THRESHOLD` (0.90) — measured from server tick progress over the sync's server
+wall stamp (`sent_ms`) when present, or over minimum-delay local arrival spans otherwise — `ClockFilter` tracks the
+observed server tick rate (`0.0..=1.0`), holds the estimate monotonically at `0x` while the server is behind (never
+stepping backward and never coasting more than `2 * CLOCK_STEP_TICKS` past the newest confirmed sync), catches up at
+nominal `1.0x` when a slowed host bursts past the estimate, bounds `due_input_ticks` to the reachable horizon above the
+newest confirmed sync, keeps `LeadController` on lead deltas across the rate-regime change, and drains stall-era
+samples on recovery (one nominal `sent_ms` interval, or two on the stamp-less fallback; after two or more consecutive
+slow sync intervals, `NetServer` sends one early recovery `LANE_TICK_SYNC` once nominal ticks resume, with no wire
+format change). Exposed on `NetClient::{clock_rate, clock_rate_state}`, `NetSession::{clock_rate, clock_rate_state}`,
+and `net.stats` (`clock_rate`, `clock_rate_state`).
+
+**Built (ADR-20133):** repeated due ticks are marked. After a step back or a re-anchor the due input ticks restart at the
+new target (ADR-16146), so ticks the game had come due again. `NetClient::due_ticks(now)` returns each due tick with a
+`redelivered` flag, true when this connection handed the tick out before; `input_timing.ticks_redelivered` counts them.
+`ClientConfig::restamp_after_clock_step` (default on) turns the restart off. Client only, no wire change.
+
 ### 9.2 Input lead [PUB]+[NEW]
 
 Both paths steer the lead from the server-reported margin (§ 6.4): target margin p5 >= 1 tick; raise the lead at once by the
@@ -1385,6 +1478,11 @@ now than it did for the input that set the p5 (the record names its tick) before
 spell raised the lead once per record. "Calm" is every record for 5 s showing a corrected p5 of at least 2 ticks and no new late input. The lead
 stays at least 1 and two ticks inside the server's input buffer. Startup lead before the first record: two ticks plus two
 measured jitters (the handshake round trip is not used; the first record arrives within about 250 ms plus one way).
+
+**Built (ADR-17262):** `ClientConfig::restamp_after_clock_step` (default `true`) selects what `due_input_ticks` does when
+the estimate stepped back or re-anchored to or before a tick already returned: `true` restarts at the new target
+(ADR-16146), `false` returns each tick at most once per connection and leaves the inputs out until the target passes the
+last tick returned.
 
 **Built (v0.7, v07-net-staleness-rtt, ADR-10096):** the startup lead is this section's: two ticks, two measured jitters and
 the path's one-way delay as the handshake of § 9.1 measured it (half its shortest round trip with one tick of the server's
@@ -1403,6 +1501,12 @@ a one-way delay behind, that record read a deficit of the path twice and raised 
 now, and the stamp offset follows the client's tick estimate, which wanders with a queue on the way down; on asym-bufferbloat
 five seconds of a spare tick that was only expected lowered the lead from 18 to 17 and the next measured margin raised it
 again. A deficit still reads the corrected margin, and a lead raised too far still comes down one tick per calm window.
+
+**Prediction startup (ADRs 17231 and 17466).** On a connected link, prediction can use the measured handshake
+round trip immediately if the first state arrives within that round trip. Count fixed steps from the first
+handshake sample. Repeating the sample leaves its age unchanged. A later state may be a repair carrying an old
+tick, so prediction waits for a live transport sample, up to the existing 120 fixed steps from the first state.
+The live sample takes precedence. Replay uses the same recorded timing inputs.
 
 ### 9.3 Dilation and input capture [PUB]+[D27]
 
@@ -1483,7 +1587,9 @@ the reported one bounded by the server's model of the client's clock (target del
 the variation, falling no faster than `lower_rate`, starting at `max_delay_ms`). A tick older than the window, newer
 than the present, or more than the allowance behind the previous view is clamped and counted per shooter
 (`lagcomp.stats` `windows`); hit claims compare with the clamped tick. A peer the server never measured gets
-`max_rewind_ms`. **Refinement:** the default cap is **1,000 ms**, not 400: § 1.1 promises exact lag compensation to
+`max_rewind_ms`. A view the shooter did not renew (a command without a view tick, or no command) is held at the edge
+of the window measured at the query's own tick (`window::kept_view_floor`), so it never reaches further back than a
+carried one. **Refinement:** the default cap is **1,000 ms**, not 400: § 1.1 promises exact lag compensation to
 650 ms RTT and § 16 P5 to 450 ms "with defaults", and a 450 ms shooter's honest view is about 550-600 ms old (RTT +
 lead + interpolation), so a 400 ms cap clamps it. The per-shooter window keeps short links short whatever the cap;
 the cap only decides how far long links reach (Q5 stays open: a game that prefers 400 sets it). `max_rewind_ms` is
@@ -1828,7 +1934,8 @@ through `LockstepHost` as a relay host with its own seat on an in-process link. 
 - Resume tokens are keyed by the migration secret, so the new host accepts the old host's tokens.
 - Host silence counts lockstep payloads plus `LockstepSeat::note_host_heard` (the transport's keepalives).
 - The countdown is `resume_lead_ms` (1,000).
-- A winner that gets no hello by `hello_wait_ms` does not resume alone.
+- There is no minimum seat count (ADR-16110, superseding the earlier "no resume alone" rule): a lone survivor is elected and
+  resumes the match on its own, after `hello_wait_ms` when other survivors were expected and none said hello.
 
 Built (N302, ADR-8853, warm successors: part 1 of the replication-game journal): `regia_net::migration`, sans-IO and in
 the ECS-free core. `JournalHost` on the host, a `JournalSuccessor<W: ShadowWorld>` on every client (idle until appointed),
@@ -1879,6 +1986,8 @@ ECS-free core. `HandoffHost` on the host (`pump_server` next to the journal's), 
   moment in which two clients can hold different rosters).
 - The host counts as lost after 1.5 s of silence (`host_lost_ms`, the transport's interruption threshold) or when the
   connection ended. Each successor has `takeover_ms` (3 s) from the moment a client starts on it.
+  A successor that cannot promote passes its turn and starts on the next one at once; that one still waits out the
+  passed turn, so it has 2 x `takeover_ms` there (ADR-16229).
 - A client keeps its connection to the host while it tries a successor on a second socket, and stays with the host
   when it hears it again first, so a client's own outage costs it nothing.
 - "The first successor becomes the server" is two steps. At its turn the successor **arms**: it opens its server on
@@ -1887,6 +1996,16 @@ ECS-free core. `HandoffHost` on the host (`pump_server` next to the journal's), 
   has resumed to it or its own connection to the host ended, and **disarms** when it hears the host again first. A
   successor in its own outage therefore never takes anything over. A successor that announced no port has one
   socket and promotes at once; one that took over without a majority reports `NoQuorum` after 10 s.
+  ADR-16149: an armed successor with no other player to wait for commits at its next poll; one whose wait for a
+  majority lasts `quorum_wait_ms` (10 s) with the host silent the whole time commits then and reports `NoQuorum`.
+- After a client resumes to a promoted successor its replication stream restarts at sequence 1: the client resets
+  its decoder (`ExternalInterpolator::reset_stream`, ADR-16149), which refuses every packet until a full packet of
+  the new stream arrives and keeps each entity's last pose meanwhile. The packets carry no stream id, so an old-host
+  full packet with a sequence within the decoder's ring capacity is not told apart; the client dropped the old
+  connection, so only packets already in flight can arrive.
+- Chained migrations keep every `PeerId` (ADR-16149): a promoted host builds its `HandoffHost` with
+  `with_host_peer(own peer)`, and clients learn the current host's id when they resume, so a later migration gives
+  that host its own seat back instead of a new one.
 - A resume attempt resends its handshake packets every 100 ms (the transport's default is 250 ms).
 - The lost host's own player (owned by `PeerId::SERVER`) gets the lowest `PeerId` above every player's on the promoted
   server and is held dormant like the others; a host that was only cut off comes back with
@@ -1899,6 +2018,33 @@ ECS-free core. `HandoffHost` on the host (`pump_server` next to the journal's), 
   accepted by the successor): 1.65 to 1.75 s on good-wifi and 2.14 to 2.32 s on bad-wifi (bar 5 s); first successor
   dead too: 4.65 to 4.75 s and 5.02 to 6.08 s (bar 8 s). Same `PeerId`s, the promoted world equal to the lost host's
   at the promoted tick, every player entity present.
+- Reliable game messages (ADR-16169): `handoff::reliable` numbers them per direction and journals the host's record of
+  what was applied, sent and kept, so the promoted host delivers each message exactly once or reports it `Lost`; a
+  client that received host messages from after the successor's tick is told `Rewound`. Host messages from after that
+  tick that never arrived belong to the rolled-back timeline and are not reported. `handoff::pump::ClientMigrationPump`
+  keeps the client's sends moving across the switch and catches up within `ceil((kept + 2) / 64)` flushes.
+- Limits of that layer (ADR-16229): message numbers on the wire stop at 2^62, a resume or verdict whose counts cannot
+  belong to the same stream is refused without a state change, and a journal successor that acknowledges nothing for
+  `depth_ticks` ticks no longer holds durability back and gives its place to a waiting client. One that fell out of the
+  log ring holds nothing back until it acknowledges its new seed. `net.migration` reports
+  the layer's counters under `reliable`; the fuzz target is `net.reliable_handoff`.
+
+**Silent listen-host loss (ADR-17431).** Pre-service adopted holds start their grace from
+the first transport time sample, or from zero when simulation advances first. The armed
+transport keeps its monotonic clock and does not advance the game tick while waiting.
+For a post-step capture at T, run T+1 next. Keep the accepted links and their pending frames.
+Spare direct sockets can exchange the challenge and pinned keys during the latter half of
+silence. Release joins only on the usual loss decision and discard an obsolete exchange.
+Neither the timeout nor the quorum depends on preparation.
+
+For game-owned state, cap durable command acknowledgments at the minimum of journal durability
+and every player's contiguous applied state. At commitment, use the frozen reports of all
+surviving players, including the promoted local player. Replay the retained full state and
+its log through the common tick, checking the recorded digests. Restore the delivery ledger
+at the same tick and submit unacknowledged commands under each old peer id. Missing reports
+or history prevent an exact restore. A single silent loss with a warm, reachable first
+successor must resume four clients in under 2 s of simulated time on the loopback and
+impaired fixtures. The separate fallback and partition rules still apply.
 
 **Match saves (spec 123, ADR-10109, v0.8).** The full state the journal hands to successors is also the world section of a
 server-world match save; a promoted successor may save like any host, and saving is refused during a hand-off.
@@ -1914,8 +2060,8 @@ relayed to many clients without a wire change on the game path. Rejected: a clie
 framing every layer above sees and would make old hosts unrelayable. Costs: one relay port per client (the relay's default
 pool is 4,096 ports, `RELAY_MAX_FLOWS`), one NAT mapping per client on the host side (kept alive by the game's own keepalives).
 
-- **Flow table** keyed by allocation: `(host, client) -> port`; caps: per host `max_clients_per_host` (default 40, operator
-  setting), global flows (4,096), per source IP allocations (8).
+- **Flow table** keyed by allocation: `(host, client) -> port`; caps: per host `max_clients_per_host` (default 64, operator
+  setting), global flows (4,096), per source IP allocations (default 64, operator setting; `RelayLimits`, ADR-16964).
 - **Permissions** (RFC 8656 § 9): an allocation forwards only between the bound client address and the host address; datagrams
   from any other source to the allocation port are dropped (H2: today any source that knows a flow can spend it). A client that
   rebinds refreshes its permission with the bind key, which the relay checks in constant time.
@@ -1940,6 +2086,17 @@ lobby knows; a `Refresh` from a new source proves it with a cookie, as `Allocate
 `max_peers_per_ip` at or above its relayed clients (they share the relay's IP), which N113 sets; `net.relay_status` is N113's (this
 lane: the `relay` console command and `RelayStatus`). Tests: `regia_net/tests/relay_allocations.rs` (32 sealed clients over real
 UDP, the 33rd `Full`, the forger, protocol 1 answers) and `relay::alloc::tests`.
+
+**A flow never speaks for the relay.** A protocol 1 flow leaves from the relay's control address, which is the only
+proof the host's registrar has that a message is the relay's. The relay therefore drops a flow's datagram that carries a
+tag only the relay sends (`JoinCode`, `RegisterChallenge`, `Introduced`, `ClientJoined`, `Error` and the other answers), in
+both directions, and counts it in `permission_dropped`. Request tags and everything without the relay magic pass
+unread as before. Test: `relay_host_flow::a_bound_client_cannot_send_the_hosts_registrar_relay_messages`.
+
+**A `Bind` proves its source.** The bind key a `Lookup` or an introduction hands out is half the lobby's and half a keyed hash
+of the address that asked. A `Bind` needs both halves, so it works only from the address that read the answer. An `Allocate`
+proves its source with a cookie and needs the lobby's half, so a client that a NAT moved after its lookup is still let in.
+A hidden lobby hands out its own key, which finds it. The wire form (16 opaque bytes) is unchanged.
 
 ### 10.7 NAT traversal and hosting (S5) [PUB]+[D27]
 
@@ -1978,8 +2135,8 @@ nomination) rather than a handshake per pair; the 1.5 s relay bar counts from th
 RFC 4787 model punches; symmetric/symmetric relayed within 1.5 s; relay-path 5 min, 0 disconnects; checks paced), `nat::tests`.
 
 **Built (N229, ADR-8370, 2026-11-17).** The hosting flow is `port_map::PortMapWorker` (PCP, NAT-PMP and UPnP IGD raced by
-`race_port_mappers`, first grant wins and a later one is deleted; `PortMapLease` renews at half the lifetime and deletes at
-shutdown), `server_host::MappedCandidates` (the mapped candidate, announced with the next `Register`), and
+`race_port_mappers`, first grant wins and a later one is deleted unless that could close the winner's port (ADR-17590);
+`PortMapLease` renews at half the lifetime and deletes at shutdown), `server_host::MappedCandidates` (the mapped candidate, announced with the next `Register`), and
 `regia_net::host_check` driven by `RelayRegistrar::start_host_check`: the port-forward self-check is relay protocol 3's
 `ProbeRequest`/`ProbeSent`/`ProbeHello` (the relay probes the host's own IP from a probe port the host never sent to), the
 capacity estimate is `UplinkProbe` against the relay's `Measure`/`MeasureAck` echo divided by the per-client budget;
@@ -2915,3 +3072,431 @@ faster than a weak host (name breaks ties), and show the concrete LAN UDP endpoi
 to. No CPU measurement means unknown, not failure. This is advice, not automatic migration.
 Existing relay port-forward checks and uplink estimates remain the reachability/capacity tests.
 See `book/agents/net-cache-policy.md` for publication and error-code contracts.
+
+### Successor route reachability refinement (ADR-16153)
+
+A handoff roster carries the future server's `SuccessorRoute`, including a reserved
+rendezvous registration for NATed or relayed peers. The promotion socket registers
+its pinned key before loss and retains its registrar across promotion. A client's
+`ResumePath` resolves the code through `JoinPath` and its existing ICE/relay fallback,
+while requiring the roster key and the existing per-peer ticket. The join code is
+routing metadata. The optional version-2 handoff tail is fail-closed on old readers;
+legacy direct payloads and endpoint framing are unchanged. See `docs/formats/handoff-route.md`.
+
+### Open-engine ideas: client-server input delay, ECS-free byte breakdown, rewound hit bits (ADR-16383)
+
+An audit compared 16 netcode ideas from permissively licensed open projects against this spec and specs 70-75. The audit is
+`reports/ideas-netcode-open-engines.md`; the projects are the Bevy ecosystem crates, Godot's multiplayer nodes and the O3DE
+Multiplayer Gem. Twelve ideas are already covered or are rejected; the report gives the reasons. The other four make the three planned
+items below (two of the four share A2).
+They are ideas only: each build change writes original Rust and credits the idea in `docs/provenance.md`. None of the three
+changes the wire version, the protocol hash or a frozen format. The model stays client-server; nothing here touches the
+lockstep path (§ 7).
+
+#### A1. Client-server input delay per connection (idea: lightyear's input delay mixed with prediction)
+
+**Design.** `regia_net::predict` gets a pure, ECS-free `InputDelayPolicy`:
+
+- `min_ticks: u8`, `max_ticks: u8` (both default 0 = off) and `max_predicted_ticks: Option<u16>`.
+- It is set per connection on the client, from `config/net.ron` `prediction.input_delay` or at run time.
+- The delay in force is `d = clamp(need - max_predicted_ticks, min_ticks, max_ticks)`. `need` is the ticks from the newest
+  server state to the stamp tick, about RTT ticks plus the margin (the § 9.4 depth without the send interval). With
+  `max_predicted_ticks: None`, `d = min_ticks`.
+- `d` also stays at most `lead - 1`, so the predicted present is always ahead of the server estimate.
+
+How it runs:
+
+- **Stamping is unchanged.** The § 9.2 lead controller stamps the input captured this frame for tick `T = server estimate +
+  lead`, and the input goes out as today. The predicted present is `P = T - d`. The client predicts and draws its own entities
+  at `P`, using the stored inputs for ticks up to `P`. The inputs for `(P, T]` are already sent and wait in the input history.
+  Each reconcile re-runs `(S, P]` instead of `(S, T]`, which is `d` fewer steps. For a `RollbackLog` game-owned step (§ 9.5),
+  each of those is a full step of the game's sim.
+- **Changing `d`.** It moves by one tick at a time. A raise acts at once when the deficit needs it; a lower needs a calm window
+  (5 s, the § 9.2 rule). The present is moved by the dilation of § 9.3 (`1 -+ max_dilation` ticks per step), never by a jump.
+  The capture rule is untouched (a press goes into the tick being built, `T`), so every press is still applied exactly once.
+- **Other paths.** The server, lag compensation (the view tick is the interpolation tick, unchanged) and proxies see no
+  difference. The shooter sees their own shot `d` ticks later.
+- **Shared rule.** `ClientPrediction` and the ECS-free prediction driver (ADR-16136, once merged) call the same policy
+  function. `RollbackLog` needs no change, because the caller passes `P` as the newest tick.
+
+**Protocol-version impact.** None. The input packets, stamps, wire version and protocol hash are unchanged, and the server
+cannot tell a delayed client from one that is not. Net settings gain `prediction.input_delay` (`min_ticks`, `max_ticks`,
+`max_predicted_ticks`). That is a settings format bump from 5 to 6, with a migrator that fills in the off default, as
+ADR-10900 did for v5.
+
+**Agent surface.**
+
+- `net.prediction` gains `input_delay_ticks`, `predicted_ticks` (`P` minus the newest server tick) and `input_delay_policy`.
+- New `net.set_input_delay { min_ticks, max_ticks, max_predicted_ticks? }`: play mode, client, dev builds. It returns the
+  policy in force, or the error `input_delay_out_of_range` for `max_ticks > 15`, `min_ticks > max_ticks` or
+  `max_predicted_ticks = 0`.
+- `book/agents/net-prediction.md` gains an "Input delay" section that explains the latency trade.
+- Rows go into schema, contract, discovery and `book/COVERAGE.md` (the new-method checklist).
+
+**Tests.**
+
+1. *Depth.* Seeded conditioner, 150 ms RTT at 60 Hz, `min = max = 3`. Over 600 ticks, every reconcile re-runs exactly 3 fewer
+   ticks than the off control with the same seed.
+2. *Off is today.* With the policy off, input packets and predicted states are byte-identical to the current build on the
+   time-harness seeds.
+3. *Wire unchanged.* With delay 0 and delay 3, the input packets for the same stamps are byte-equal.
+4. *Press once.* The `dilation_input_capture` harness runs with `d` stepping 0 → 4 → 1 during the run. Every press is applied
+   exactly once on client and server, and the present never jumps a tick.
+5. *Clamp.* `max_predicted_ticks: 6` at 450 ms RTT. `d` reaches `max_ticks` and stays at most `lead - 1`. `predicted_ticks`
+   is at most `max(6, need - max_ticks)`.
+6. *Game-owned step.* A `RollbackLog` step over 2,000 units makes `d` fewer step calls per reconcile (counted).
+7. *Agent.* Every method round-trips, and the error code comes from a test.
+
+**Soak row.** In the time harness (`regia_net_soak`), 40 bot clients run on good-wifi, bad-wifi, transatlantic and 450 ms RTT
+with `max_predicted_ticks: 6, max_ticks: 4`, against an off control with the same seeds. The pass conditions are:
+
+- `missed_input` and `corrections` (§ 15.2) are no worse than the control.
+- The re-simulated ticks p95 is at most `max(6, need - 4) + 1`.
+- Zero double or lost presses.
+- Reconcile CPU per client on the transatlantic profile is at least 20 % below the control.
+
+#### A2. Per-field, per-class and per-kind byte breakdown for ECS-free replication (ideas: Godot's network profiler, the O3DE multiplayer debug overlay)
+
+**Design.** `ExternalReplication::set_byte_profile(Option<u32>)` switches on, for a window of send ticks (default 300; off by
+default), counters per client:
+
+- bits per schema field (the value bits plus the field's change bit, before entropy coding),
+- records by kind (add, update, remove, far record, forced refresh),
+- records and bits per `ExternalClass`.
+
+The `SnapshotEncoder` field writer takes an optional counter slice indexed by field. With the profile off this costs one branch
+per record and no allocation.
+
+With entropy coding on (spec 72 § 18), packet bytes are less than the summed bits. Each field's estimated bytes are therefore
+its share of the pre-entropy bits times the packet bytes, and both numbers are reported.
+
+The editor Net panel gains an "External replication" table per label (top fields, classes, kinds). `net_stats_overlay` gets an
+optional line with the top three fields per client.
+
+**Protocol-version impact.** None. The counters are server memory, and packets are byte-identical with the profile on and off.
+
+**Agent surface.**
+
+- New `net.external_bandwidth { label?, peer?, by: field|class|kind, window_ticks? }`: read mode, server. Per replication
+  label and client it returns `[{ key, bits, est_bytes, records, share }]`, plus the totals that `net.external_stats` reports.
+- New `net.external_byte_profile { label, window_ticks: u32|null }`: play mode, server, dev builds.
+- Errors: `profile_off`, `label_unknown`, `peer_unknown`, `window_out_of_range` (1..=3600).
+- `book/agents/net-external-replication.md` gains a "Where the bytes go" section.
+- The usual checklist rows.
+
+**Tests.**
+
+1. *Exact sum.* For each packet, the field bits plus the record header bits equal the encoder's pre-entropy bit count.
+2. *No wire trace.* With the profile on and off, the same seeds give byte-equal packets.
+3. *Ranking.* In a schema where one field changes every tick and the others never change, that field ranks first with at least
+   90 % of the field bits.
+4. *Kinds.* The add, update and remove counts equal what the client decoder applied, over a run with relevance churn and
+   visibility churn.
+5. *Cost.* With the profile off, a counting allocator sees zero allocations per send tick. With it on, pack time grows by at
+   most 3 % at 2,000 entities × 64 clients (bench, not a gate).
+6. *Agent.* Every method and error round-trips.
+
+**Soak row.** The ECS-free many-unit soak (`regia_net_soak`, the 900-unit ECS-free run) runs with the profile on for 10
+minutes. The pass conditions are:
+
+- The sum of `est_bytes` over fields equals `net.external_stats` `totals.bytes` minus the packet headers, exactly.
+- RSS growth is within 1 % of the profile-off run.
+- No bar of § 15.2 changes.
+
+#### A3. Rewound hit bits for lag-compensated hit tests (idea: O3DE's rewindable properties)
+
+**Design.**
+
+- **Recording.** A server component `LagCompBits(pub u32)` holds game state bits that decide whether a hit counts: a shield,
+  dodge frames, a closed hatch. It is recorded with the shapes in each `LagCompHistory` entry (spec 75 § 4): 4 bytes per entry,
+  and 0 when the component is absent.
+- **Reading at `t`.** At a fractional tick `t` the bits are those of the recorded tick nearest `t`, ties going to the earlier
+  one. Across a teleport cut, the entry on the view tick's side is used (the spec 75 § 4 rule).
+- **Filtering.** `HitFilter` gains two fields:
+  - `bits: Option<BitTest { mask, equals }>`: a candidate passes when `bits & mask == equals` at `t`. A candidate that fails
+    is skipped in the broad phase, so a ray passes it and can hit what is behind it.
+  - `rewound_predicate: Option<fn(&World, Entity, NetTickFrac, u32) -> bool>`, which gets the rewound tick and bits.
+    `predicate` keeps its present-world meaning.
+- **Results.** `LagHit` gains `bits: u32` (the rewound value), so damage code reads the state the shooter saw.
+  `validate_claim` (spec 75 § 8) applies the same filter, and a claim on a filtered target is `MissedShape`. No new
+  `ClaimInvalid` variant is added.
+- **ECS-free path.** Nothing changes there. A `HitHistory` window filter is a closure the game builds for a known `HitTime`,
+  so it reads the game's own bits ring. The guide shows the pattern.
+- **Debug echo.** The echo message (`lagcomp/echo.rs`) is unchanged, because adding bits to it would change the protocol hash.
+
+**Protocol-version impact.** None. Only server memory changes, and `LagCompHistory` is not saved. Adding a field to `LagHit`
+and `HitFilter` changes the public API (`cargo xtask api` snapshot), not the wire.
+
+**Agent surface.**
+
+- `lagcomp.history` rows gain `bits` per tick.
+- `lagcomp.raycast` takes optional `bits_mask` and `bits_equals` and returns `hit.bits`.
+- `lagcomp.last_queries` rows record the bit test and how many candidates it filtered.
+- No new error codes.
+- `book/agents/net-lag-compensation.md` gains a "State at the view tick" section.
+
+**Tests.**
+
+1. *Pass-through.* Target A sets its shield bit at tick 10 and clears it at tick 14; B stands behind A. A shot viewed at tick
+   12 with `BitTest { mask: SHIELD, equals: 0 }` hits B. The same shot viewed at tick 15 hits A.
+2. *Nearest tick.* With a bit set at tick 13, a shot at `t = 12.4` reads it clear and one at `t = 12.6` reads it set.
+3. *Cut.* A teleport at tick 13 uses the view-side entry's bits.
+4. *Claims.* `validate_claim` on a target filtered at the claim's tick returns `MissedShape`. The query log names the filter.
+5. *Memory.* History heap bytes grow by exactly 4 per recorded entry.
+6. *Cost.* Query time stays within 2 % of today's at the spec 75 § 14 bench.
+
+**Soak row.** The lag-compensation window soak (`regia_net_soak/tests/lagcomp_window.rs`) adds 40 shooters at 150 and 450 ms RTT
+against targets that toggle a shield bit every 30 ticks. The pass conditions are:
+
+- Zero hits are credited on a target whose bit was set at the shooter's nearest view tick.
+- The hit count on unshielded ticks matches a no-bits control within 1 %.
+
+### Addendum A2
+
+Ideas only. This addendum does not change packet bytes or the protocol version. The replication model
+stays client-server. Nothing here touches lockstep.
+
+#### A2. Per-field, per-class and per-kind byte breakdown for ECS-free replication (ideas: Godot's network profiler, the O3DE multiplayer debug overlay)
+
+**Design.** `ExternalReplication::set_byte_profile(Option<u32>)` switches on, for a window of send ticks (default 300; off by
+default), counters per client:
+
+- bits per schema field (the value bits plus the field's change bit, before entropy coding),
+- records by kind (add, update, remove, far record, forced refresh),
+- records and bits per `ExternalClass`.
+
+The `SnapshotEncoder` field writer takes an optional counter slice indexed by field. With the profile off this costs one branch
+per record and no allocation.
+
+With entropy coding on (spec 72 § 18), packet bytes are less than the summed bits. Each field's estimated bytes are therefore
+its share of the pre-entropy bits times the packet bytes, and both numbers are reported.
+
+The editor Net panel gains an "External replication" table per label (top fields, classes, kinds). `net_stats_overlay` gets an
+optional line with the top three fields per client.
+
+**Protocol-version impact.** None. The counters are server memory, and packets are byte-identical with the profile on and off.
+
+**Agent surface.**
+
+- New `net.external_bandwidth { label?, peer?, by: field|class|kind, window_ticks? }`: read mode, server. Per replication
+  label and client it returns `[{ key, bits, est_bytes, records, share }]`, plus the totals that `net.external_stats` reports.
+- New `net.external_byte_profile { label, window_ticks: u32|null }`: play mode, server, dev builds.
+- Errors: `profile_off`, `label_unknown`, `peer_unknown`, `window_out_of_range` (1..=3600).
+- `book/agents/net-external-replication.md` gains a "Where the bytes go" section.
+- The usual checklist rows.
+
+**Tests.**
+
+1. *Exact sum.* For each packet, the field bits plus the record header bits equal the encoder's pre-entropy bit count.
+2. *No wire trace.* With the profile on and off, the same seeds give byte-equal packets.
+3. *Ranking.* In a schema where one field changes every tick and the others never change, that field ranks first with at least
+   90 % of the field bits.
+4. *Kinds.* The add, update and remove counts equal what the client decoder applied, over a run with relevance churn and
+   visibility churn.
+5. *Cost.* With the profile off, a counting allocator sees zero allocations per send tick. With it on, pack time grows by at
+   most 3 % at 2,000 entities × 64 clients (bench, not a gate).
+6. *Agent.* Every method and error round-trips.
+
+**Soak row.** The ECS-free many-unit soak (`regia_net_soak`, the 900-unit ECS-free run) runs with the profile on for 10
+minutes. The pass conditions are:
+
+- The sum of `est_bytes` over fields equals `net.external_stats` `totals.bytes` minus the packet headers, exactly.
+- RSS growth is within 1 % of the profile-off run.
+- No bar of § 15.2 changes.
+
+### Rewound hit bits (ADR-16397)
+
+#### A3. Rewound hit bits for lag-compensated hit tests (idea: O3DE's rewindable properties)
+
+**Design.**
+
+- **Recording.** A server component `LagCompBits(pub u32)` holds game state bits that decide whether a hit counts: a shield,
+  dodge frames, a closed hatch. It is recorded with the shapes in each `LagCompHistory` entry (spec 75 § 4): 4 bytes per entry,
+  and 0 when the component is absent.
+- **Reading at `t`.** At a fractional tick `t` the bits are those of the recorded tick nearest `t`, ties going to the earlier
+  one. Across a teleport cut, the entry on the view tick's side is used (the spec 75 § 4 rule).
+- **Filtering.** `HitFilter` gains two fields:
+  - `bits: Option<BitTest { mask, equals }>`: a candidate passes when `bits & mask == equals` at `t`. A candidate that fails
+    is skipped in the broad phase, so a ray passes it and can hit what is behind it.
+  - `rewound_predicate: Option<fn(&World, Entity, NetTickFrac, u32) -> bool>`, which gets the rewound tick and bits.
+    `predicate` keeps its present-world meaning.
+- **Results.** `LagHit` gains `bits: u32` (the rewound value), so damage code reads the state the shooter saw.
+  `validate_claim` (spec 75 § 8) applies the same filter, and a claim on a filtered target is `MissedShape`. No new
+  `ClaimInvalid` variant is added.
+- **ECS-free path.** Nothing changes there. A `HitHistory` window filter is a closure the game builds for a known `HitTime`,
+  so it reads the game's own bits ring. The guide shows the pattern.
+- **Debug echo.** The echo message (`lagcomp/echo.rs`) is unchanged, because adding bits to it would change the protocol hash.
+
+**Protocol-version impact.** None. Only server memory changes, and `LagCompHistory` is not saved. Adding a field to `LagHit`
+and `HitFilter` changes the public API (`cargo xtask api` snapshot), not the wire.
+
+**Agent surface.**
+
+- `lagcomp.history` rows gain `bits` per tick.
+- `lagcomp.raycast` takes optional `bits_mask` and `bits_equals` and returns `hit.bits`.
+- `lagcomp.last_queries` rows record the bit test and how many candidates it filtered.
+- No new error codes.
+- `book/agents/net-lag-compensation.md` gains a "State at the view tick" section.
+
+**Tests.**
+
+1. *Pass-through.* Target A sets its shield bit at tick 10 and clears it at tick 14; B stands behind A. A shot viewed at tick
+   12 with `BitTest { mask: SHIELD, equals: 0 }` hits B. The same shot viewed at tick 15 hits A.
+2. *Nearest tick.* With a bit set at tick 13, a shot at `t = 12.4` reads it clear and one at `t = 12.6` reads it set.
+3. *Cut.* A teleport at tick 13 uses the view-side entry's bits.
+4. *Claims.* `validate_claim` on a target filtered at the claim's tick returns `MissedShape`. The query log names the filter.
+5. *Memory.* History heap bytes grow by exactly 4 per recorded entry.
+6. *Cost.* Query time stays within 2 % of today's at the spec 75 § 14 bench.
+
+**Soak row.** The lag-compensation window soak (`regia_net_soak/tests/lagcomp_window.rs`) adds 40 shooters at 150 and 450 ms RTT
+against targets that toggle a shield bit every 30 ticks. The pass conditions are:
+
+- Zero hits are credited on a target whose bit was set at the shooter's nearest view tick.
+- The hit count on unshielded ticks matches a no-bits control within 1 %.
+
+### Open-engine ideas: client-server input delay (ADR-16383, built in ADR-16447)
+
+#### A1. Client-server input delay per connection (idea: lightyear's input delay mixed with prediction)
+
+**Design.** `regia_net::predict` gets a pure, ECS-free `InputDelayPolicy`:
+
+- `min_ticks: u8`, `max_ticks: u8` (both default 0 = off) and `max_predicted_ticks: Option<u16>`.
+- It is set per connection on the client, from `config/net.ron` `prediction.input_delay` or at run time.
+- The delay in force is `d = clamp(need - max_predicted_ticks, min_ticks, max_ticks)`. `need` is the ticks from the newest
+  server state to the stamp tick, about RTT ticks plus the margin (the § 9.4 depth without the send interval). With
+  `max_predicted_ticks: None`, `d = min_ticks`.
+- `d` also stays at most `lead - 1`, so the predicted present is always ahead of the server estimate.
+
+How it runs:
+
+- **Stamping is unchanged.** The § 9.2 lead controller stamps the input captured this frame for tick `T = server estimate +
+  lead`, and the input goes out as today. The predicted present is `P = T - d`. The client predicts and draws its own entities
+  at `P`, using the stored inputs for ticks up to `P`. The inputs for `(P, T]` are already sent and wait in the input history.
+  Each reconcile re-runs `(S, P]` instead of `(S, T]`, which is `d` fewer steps. For a `RollbackLog` game-owned step (§ 9.5),
+  each of those is a full step of the game's sim.
+- **Changing `d`.** It moves by one tick at a time. A raise acts at once when the deficit needs it; a lower needs a calm window
+  (5 s, the § 9.2 rule). The present is moved by the dilation of § 9.3 (`1 -+ max_dilation` ticks per step), never by a jump.
+  The capture rule is untouched (a press goes into the tick being built, `T`), so every press is still applied exactly once.
+- **Other paths.** The server, lag compensation (the view tick is the interpolation tick, unchanged) and proxies see no
+  difference. The shooter sees their own shot `d` ticks later.
+- **Shared rule.** `ClientPrediction` and the ECS-free prediction driver (ADR-16136) call the same policy
+  function. `RollbackLog` needs no change, because the caller passes `P` as the newest tick.
+
+**Protocol-version impact.** None. The input packets, stamps, wire version and protocol hash are unchanged, and the server
+cannot tell a delayed client from one that is not. Net settings gain `prediction.input_delay` (`min_ticks`, `max_ticks`,
+`max_predicted_ticks`). That is a settings format bump from 5 to 6, with a migrator that fills in the off default, as
+ADR-10900 did for v5.
+
+**Agent surface.**
+
+- `net.prediction` gains `input_delay_ticks`, `predicted_ticks` (`P` minus the newest server tick), `resim_ticks_saved` and `input_delay_policy`.
+- New `net.set_input_delay { min_ticks, max_ticks, max_predicted_ticks? }`: play mode, client, dev builds. It returns the
+  policy in force, or the error `input_delay_out_of_range` for `max_ticks > 15`, `min_ticks > max_ticks` or
+  `max_predicted_ticks = 0`.
+- `book/agents/net-prediction.md` gains an "Input delay" section that explains the latency trade.
+- Rows go into schema, contract, discovery and `book/COVERAGE.md` (the new-method checklist).
+
+**Tests.**
+
+1. *Depth.* Seeded conditioner, 150 ms RTT at 60 Hz, `min = max = 3`. Over 600 ticks, every reconcile re-runs exactly 3 fewer
+   ticks than the off control with the same seed.
+2. *Off is today.* With the policy off, input packets and predicted states are byte-identical to the current build on the
+   time-harness seeds.
+3. *Wire unchanged.* With delay 0 and delay 3, the input packets for the same stamps are byte-equal.
+4. *Press once.* The `dilation_input_capture` harness runs with `d` stepping 0 → 4 → 1 during the run. Every press is applied
+   exactly once on client and server, and the present never jumps a tick.
+5. *Clamp.* `max_predicted_ticks: 6` at 450 ms RTT. `d` reaches `max_ticks` and stays at most `lead - 1`. `predicted_ticks`
+   is at most `max(6, need - max_ticks)`.
+6. *Game-owned step.* A `RollbackLog` step over 2,000 units makes `d` fewer step calls per reconcile (counted).
+7. *Agent.* Every method round-trips, and the error code comes from a test.
+
+**Soak row.** In the time harness (`regia_net_soak`), 40 bot clients run on good-wifi, bad-wifi, transatlantic and 450 ms RTT
+with `max_predicted_ticks: 6, max_ticks: 4`, against an off control with the same seeds. The pass conditions are:
+
+- `missed_input` and `corrections` (§ 15.2) are no worse than the control.
+- The re-simulated ticks p95 is at most `max(6, need - 4) + 1`.
+- Zero double or lost presses.
+- Reconcile CPU per client on the transatlantic profile is at least 20 % below the control.
+
+**As built (ADR-16447).** `InputDelayPolicy`, `InputDelayController` and `InputDelayError` live in the ECS-free
+`regia_net::input_delay` module and are re-exported at the crate root, `regia_net::predict` (`ecs` feature) and
+`regia_net::predict_driver` (ECS-free). Both `ClientPrediction` and `PredictionDriver<G>` share `InputDelayController`.
+`config/net.ron` moves from format v5 to v6 with `prediction.input_delay` (default off) and migrates v1–v5.
+`net.prediction` adds `input_delay_ticks`, `predicted_ticks`, `resim_ticks_saved` and `input_delay_policy`;
+`net.set_input_delay` is play-mode, client, dev-only (`net_dev_only`, `net_not_client`, `net_not_running`,
+`input_delay_out_of_range`).
+
+### Sustained motion under impaired delivery (ADR-17233)
+
+A view contains a predicted car and three interpolated proxies. At 60 Hz count a
+visible snap when one car moves more than 0.25 m from its previous displayed frame.
+Use the local visual offset and the proxy's interpolated transform. Keep the correction
+size before smoothing separate. Count an interpolation underrun at most once per client
+frame even when all three proxies run out of data. For input response, measure from a
+steering edge until the local car moves over 1 cm in that direction. A missing car or
+an unanswered input invalidates the test.
+
+`regia_net`'s `soak_jank` target runs a short clean and lossy pair by default with
+the ECS feature. The ignored matrix uses 120 seconds per link profile after warmup.
+Only counters, distances and simulated time determine the regression checks.
+`net.play_feel` includes a nullable `soak_report` when the host publishes an
+aggregate window. Reading it leaves the session and live telemetry untouched.
+
+#### Repeated delivery gaps (§ 9.7, ADR-17233)
+
+Keep loss and late delivery separate. A server can deliver a contiguous batch
+after a stall. A late frame can also fill a hole after it missed playback.
+At each advance measure the age of the newest state against the estimated
+server tick. Use the last such frame before the next strictly newer packet.
+A whole catch-up batch consumes one observation.
+
+With adaptive delay, remember an overrun when playback exceeds that state
+by more than 1 ms and its age exceeds the base delay by more than 1 ms.
+This tolerance excludes frame rounding. Ignore ages beyond the configured
+maximum. Two observations separated by at most 10 seconds of server ticks
+plus two send intervals establish a floor. Use the smaller age plus half
+a send interval, capped at the base delay plus 50 ms (`VIEW_SLACK_MS`).
+Take the maximum of this floor and the existing jitter and loss target,
+then apply the configured clamps. Retain the normal clock speed limits.
+
+While the floor is active, an age that still exceeds the base by more than
+1 ms can renew it even when the extra history kept the proxies covered.
+Smooth delivery past the window clears it. Rebuilding the clock estimate,
+resyncing or changing the fixed override clears this history. The server
+rewind window and the meaning of `loss_gap_ms` stay unchanged.
+
+#### Elastic playback-rate dilation and catch-up hitch detection (§ 9.7, ADR-17300)
+
+Holding a standing target-delay floor between sporadic host hitches adds
+persistent proxy latency across calm intervals while still underrunning gaps
+longer than `base + VIEW_SLACK_MS`. Replace the standing floor with
+client-local elastic playback-rate dilation and host catch-up burst detection:
+
+- **Target delay stays unbloated.** `InterpClock::target_delay_ms()` keeps the
+  standard `base + 2 * jitter_ms + loss_gap_ms` clamped to `[min_delay_ms, max_delay_ms]`.
+- **Host catch-up detection.** Comparing host tick spacing
+  `(tick - prev_tick) * ms_per_tick` against local receive spacing
+  `arrival_ms - prev_arrival_ms` distinguishes a catch-up burst (excess receive
+  silence of at least `2.0 * send_ms` followed by compressed states arriving
+  within `0.25 * send_ms` while advancing at least `0.90 * send_ms` of server
+  time) from steady network jitter. Intermediate stale ticks in a confirmed
+  catch-up burst are replaced by the burst's newest tick so the burst does not
+  inflate arrival jitter.
+- **Rational soft-landing drain dilation.** After two distinct overrun episodes
+  within 20 s (`ELASTIC_ARM_MEMORY_MS`), elastic dilation arms at zero delay
+  cost on smooth links. When adaptive mode is active, `dt <= 120 ms`, and
+  remaining headroom enters `(0, 1.25 * send_ms)` (strictly below clean
+  odd-frame headroom), playback rate eases down via pure IEEE-754 arithmetic
+  `min(1.0, headroom_ms / (dt + 0.60 * send_ms))` so `dt * rate < headroom_ms`
+  at any client frame rate. Per-silence accumulated stretch is capped at 120 ms
+  so genuine disconnects still extrapolate and starve.
+- **Smooth re-acceleration and bounded debt repayment.** Exiting deep slowdown
+  caps acceleration at `0.025/ms` to bound remote second-difference jitter, and
+  temporary delay debt accumulated during slowdown repays at up to 6 % faster
+  than real time until cleared, returning to `settings.lower_rate` afterward.
+- **Compatibility and telemetry.** Entirely client-local: wire format, snapshot
+  bytes, `config/net.ron`, server rewind windows, and deterministic simulation
+  are unchanged. `InterpClock::{dilated_frames, hitches_detected}`,
+  `PlayFeelMetrics::{interp_dilated_frames, interp_hitches_detected}`,
+  `SoakReport::{dilated_frames, hitches_detected}`, and `net.play_feel` expose
+  elastic dilation and catch-up hitch counts.

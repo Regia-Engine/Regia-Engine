@@ -17,6 +17,11 @@ use regia_asset_pipeline::fbx_import::{
 use regia_asset_pipeline::gltf_anim::{GltfAnimSettings, import_gltf_animation};
 use regia_asset_pipeline::{Forward, ImportError, TextureCookQuality, import_gltf_glb_bytes};
 
+// Counts allocations for the tests that check a limit applies before the memory is asked for.
+#[global_allocator]
+static GLOBAL: regia_test_utils::alloc_counter::CountingAlloc =
+    regia_test_utils::alloc_counter::CountingAlloc::new();
+
 /// FBX time units per second (FBX 7).
 const KTIME_SECOND: i64 = 46_186_158_000;
 
@@ -1198,6 +1203,69 @@ fn an_fbx_with_lossless_clips_cooks_its_clip_bit_exact() {
     assert!(AnimationClip::compressed_cooked_payload(&cooked).is_none());
     assert_eq!(cooked, source_clip.to_cooked_payload().expect("payload"));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Blend channels and their weight curves are dense in the output (one offset per vertex and
+/// channel, one weight per key time and channel), so a sparse file expands: both products are held
+/// to the limits before they are allocated.
+#[test]
+fn morph_targets_and_weight_keys_are_limited_before_they_expand() {
+    // 1,000 control points, 20 channels that each move one: 20,000 dense offsets.
+    let points: Vec<[f64; 3]> = (0..1000).map(|i| [f64::from(i), f64::from(i % 7), 0.0]).collect();
+    let mut w = FbxWriter::new(1.0, 1);
+    w.geometry(100, "Face", &points, &[vec![0, 1, 2]], None, &[], None);
+    w.model(200, "Face", "Mesh", [0.; 3], [0.; 3], [1.; 3]);
+    w.connect(200, 0);
+    w.connect(100, 200);
+    for i in 0..20 {
+        let ids = [1000 + i * 3, 1001 + i * 3, 1002 + i * 3];
+        w.blend_shape(ids, 100, &format!("S{i}"), &[1], &[[0., 0., 5.]]);
+    }
+    let fbx = w.finish();
+    let with = |max_vertices: usize| {
+        let limits = FbxLimits {
+            max_vertices,
+            ..FbxLimits::default()
+        };
+        convert_fbx_to_glb(fbx.as_bytes(), None, &FbxImportSettings { limits, ..settings() }).map(|_| ())
+    };
+    let err = with(2000).expect_err("20,000 offsets are past 8 x 2,000");
+    assert_eq!(err.code(), "fbx_limit", "{err}");
+    assert!(err.to_string().contains("morph target"), "{err}");
+    with(2500).expect("20,000 offsets are within 8 x 2,500");
+
+    // 96 channels with 96 keys each, no two at the same time: 9,216 x 96 weights.
+    let mut w = FbxWriter::new(1.0, 1);
+    w.geometry(100, "Face", &points[..3], &[vec![0, 1, 2]], None, &[], None);
+    w.model(200, "Face", "Mesh", [0.; 3], [0.; 3], [1.; 3]);
+    w.connect(200, 0);
+    w.connect(100, 200);
+    let layer = w.anim_stack(500, 501, "Talk", 100.0);
+    for i in 0..96_i64 {
+        let ids = [1000 + i * 3, 1001 + i * 3, 1002 + i * 3];
+        w.blend_shape(ids, 100, &format!("S{i}"), &[1], &[[0., 0., 5.]]);
+        let keys = (0..96)
+            .map(|k| (f64::from(k) + i as f64 * 0.01, f64::from(k % 2) * 100.0))
+            .collect();
+        w.anim_curves(
+            10_000 + i * 2,
+            layer,
+            1001 + i * 3,
+            "DeformPercent",
+            &[("DeformPercent", keys)],
+        );
+    }
+    let fbx = w.finish();
+    let limits = FbxLimits {
+        max_animation_keys: 1000,
+        ..FbxLimits::default()
+    };
+    let (result, peak) = regia_test_utils::alloc_counter::peak_bytes(|| {
+        convert_fbx_to_glb(fbx.as_bytes(), None, &FbxImportSettings { limits, ..settings() }).map(|_| ())
+    });
+    let err = result.expect_err("more keys than the limit");
+    assert_eq!(err.code(), "fbx_limit", "{err}");
+    assert!(peak < 2 << 20, "refusing the weight keys took {peak} bytes");
 }
 
 #[test]

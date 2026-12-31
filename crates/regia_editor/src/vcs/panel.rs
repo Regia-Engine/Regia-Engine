@@ -81,6 +81,15 @@ pub enum Op {
     StashApply(usize),
     /// Drop a stash entry (after the confirmation).
     StashDrop(usize),
+    /// `git fetch --prune` on a worker job.
+    Fetch,
+    /// A fast-forward pull on a worker job (`git fetch`, then `git merge --ff-only`). A dirty work
+    /// tree is `dirty_conflict`.
+    Pull,
+    /// `git push` on a worker job.
+    Push,
+    /// Stop the running fetch, pull or push.
+    CancelRemote,
 }
 
 /// The window's state (an editor-world resource; view state only, never on the undo stack).
@@ -147,6 +156,16 @@ pub struct VcsPanel {
     /// Cached live entity names for changed `.entity.ron` rows, synced once per VCS poll.
     entity_names: std::sync::Arc<std::collections::BTreeMap<regia_core::id::Guid, String>>,
     entity_names_generation: Option<u64>,
+    /// Progress line of the fetch, pull or push job (`fetching`, `pulling`, `pushing`, `done`).
+    pub remote_line: String,
+    /// A fetch, pull or push job is running. The buttons stay disabled.
+    pub remote_busy: bool,
+    /// Upstream from the last finished remote job.
+    pub remote_upstream: String,
+    /// Commits ahead of upstream after the last successful remote job.
+    pub remote_ahead: u32,
+    /// Commits behind upstream after the last successful remote job.
+    pub remote_behind: u32,
 }
 
 impl VcsPanel {
@@ -202,7 +221,15 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
 
 /// Draws the panel into `ui` and applies the ops it queued (once per frame).
 pub fn draw_and_apply(ui: &mut egui::Ui, world: &mut World) {
+    super::remote::poll(world);
     let mut panel = world.remove_resource::<VcsPanel>().unwrap_or_default();
+    if let Some(remote) = world.get_resource::<super::remote::VcsRemote>() {
+        panel.remote_line = remote.line.clone();
+        panel.remote_busy = remote.busy;
+        panel.remote_upstream = remote.upstream.clone();
+        panel.remote_ahead = remote.ahead;
+        panel.remote_behind = remote.behind;
+    }
     if !panel.loaded {
         panel.loaded = true;
         panel.pending.push(Op::Refresh);
@@ -228,6 +255,7 @@ pub fn draw_and_apply(ui: &mut egui::Ui, world: &mut World) {
         }
     }
     world.insert_resource(panel);
+    super::remote::poll(world);
 }
 
 /// Runs the queued ops through the shared functions.
@@ -460,6 +488,16 @@ pub fn apply(world: &mut World, panel: &mut VcsPanel) {
                     panel.tab = VcsTab::History;
                     None
                 }),
+            Op::Fetch => super::remote::start(world, super::remote::RemoteKind::Fetch)
+                .map(|id| Some(format!("Fetching ({id})"))),
+            Op::Pull => super::remote::start(world, super::remote::RemoteKind::Pull)
+                .map(|id| Some(format!("Pulling ({id})"))),
+            Op::Push => super::remote::start(world, super::remote::RemoteKind::Push)
+                .map(|id| Some(format!("Pushing ({id})"))),
+            Op::CancelRemote => {
+                super::remote::cancel(world);
+                Ok(None)
+            }
         };
         match result {
             Ok(Some(text)) => panel.notice = Some((false, text)),
@@ -688,7 +726,7 @@ fn setup_form(ui: &mut egui::Ui, panel: &mut VcsPanel) {
     egui::Grid::new("vcs-setup-form").num_columns(2).show(ui, |ui| {
         let label = ui.label(tr!("ed-vcs-author-name", "Author name"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.author_name)
+            crate::controls::floor_singleline(ui, &mut panel.author_name)
                 .desired_width(200.0)
                 .hint_text(tr!("ed-vcs-optional", "Optional")),
         )
@@ -696,7 +734,7 @@ fn setup_form(ui: &mut egui::Ui, panel: &mut VcsPanel) {
         ui.end_row();
         let label = ui.label(tr!("ed-vcs-author-email", "Author email"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.author_email)
+            crate::controls::floor_singleline(ui, &mut panel.author_email)
                 .desired_width(200.0)
                 .hint_text(tr!("ed-vcs-optional", "Optional")),
         )
@@ -748,7 +786,7 @@ fn branch_row(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
             panel.pending.push(Op::Switch(chosen));
         }
         let label = ui.label(tr!("ed-vcs-new-branch", "New branch"));
-        ui.add(egui::TextEdit::singleline(&mut panel.new_branch).desired_width(120.0))
+        ui.add(crate::controls::floor_singleline(ui, &mut panel.new_branch).desired_width(120.0))
             .labelled_by(label.id);
         let can_create = !panel.new_branch.trim().is_empty();
         if ui
@@ -763,7 +801,41 @@ fn branch_row(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
         if ui.button(tr!("ed-vcs-refresh", "Refresh")).clicked() {
             panel.pending.push(Op::Refresh);
         }
+        let remote_busy = panel.remote_busy;
+        if ui
+            .add_enabled(!remote_busy, egui::Button::new(tr!("ed-vcs-fetch", "Fetch")))
+            .clicked()
+        {
+            panel.pending.push(Op::Fetch);
+        }
+        if ui
+            .add_enabled(!remote_busy, egui::Button::new(tr!("ed-vcs-pull", "Pull")))
+            .clicked()
+        {
+            panel.pending.push(Op::Pull);
+        }
+        if ui
+            .add_enabled(!remote_busy, egui::Button::new(tr!("ed-vcs-push", "Push")))
+            .clicked()
+        {
+            panel.pending.push(Op::Push);
+        }
+        if remote_busy && ui.button(tr!("ed-vcs-cancel", "Cancel")).clicked() {
+            panel.pending.push(Op::CancelRemote);
+        }
     });
+    if !panel.remote_line.is_empty() {
+        ui.weak(panel.remote_line.as_str());
+    }
+    if !panel.remote_upstream.is_empty() {
+        ui.weak(tr!(
+            "ed-vcs-upstream-counts",
+            "{ $upstream }: { $ahead } ahead, { $behind } behind",
+            upstream = panel.remote_upstream.as_str(),
+            ahead = panel.remote_ahead,
+            behind = panel.remote_behind
+        ));
+    }
     let is_other_branch = |candidate: &str| -> bool {
         !candidate.is_empty()
             && current_branch != Some(candidate)
@@ -1206,7 +1278,7 @@ fn stashes_tab(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-vcs-stash-message", "Stash message"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.stash_message)
+            crate::controls::floor_singleline(ui, &mut panel.stash_message)
                 .desired_width(220.0)
                 .hint_text(tr!("ed-vcs-optional", "Optional")),
         )

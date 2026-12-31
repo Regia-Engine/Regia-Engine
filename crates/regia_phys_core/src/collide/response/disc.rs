@@ -90,7 +90,10 @@ pub struct DiscBody {
     /// came from one).
     pub tall: bool,
     /// The body's floor layer: [`crate::query::floor::FloorQuery::layer_of_point`] at its center
-    /// (`0` on open ground, `1..` under cover).
+    /// (`0` on open ground, `1..` under cover). [`DiscPushSolver::step`] and
+    /// [`DiscPushSolver::crush`] read it as given and never write it, also when a push moves the
+    /// body in or out of a covered passage: refresh it from the current position before every pass,
+    /// or later passes judge the body by a floor it has left.
     pub layer: u32,
     /// Collision layers for [`PairFilter`].
     pub layers: BodyLayers,

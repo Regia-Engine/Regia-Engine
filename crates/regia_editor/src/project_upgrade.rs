@@ -4,21 +4,29 @@
 use std::path::{Path, PathBuf};
 
 use regia_ecs::prelude::*;
-use regia_project_upgrade::upgrade_project::{inspect_project, upgrade_for_editor};
+use regia_project_upgrade::upgrade_project::{
+    ProjectUpgradePlan, ProjectUpgradeResult, inspect_project, upgrade_for_editor,
+};
 use serde_json::{Value, json};
 
 #[derive(Resource)]
 struct PendingUpgrade {
     root: PathBuf,
     backup: bool,
-    files: usize,
+    /// What the upgrade changes, from the inspection.
+    plan: ProjectUpgradePlan,
     error: String,
     load_startup_mods: bool,
     /// False until the dialog has been drawn once. The frame that opened the project (an Enter
     /// in the project browser or the samples browser) must not also confirm or cancel it.
     armed: bool,
-    worker: Option<crossbeam_channel::Receiver<Result<Option<PathBuf>, String>>>,
+    worker: Option<crossbeam_channel::Receiver<Result<ProjectUpgradeResult, String>>>,
 }
+
+/// The upgrade that opened the current project from the dialog. The dialog shows it until the
+/// user closes it: where the backup is, and which release notes to read.
+#[derive(Resource)]
+struct FinishedUpgrade(ProjectUpgradeResult);
 
 /// Inspects an open request once and stages a confirmation when an upgrade is needed.
 ///
@@ -35,7 +43,7 @@ pub fn prepare(world: &mut World, root: &Path) -> Result<(), String> {
         world.insert_resource(PendingUpgrade {
             root: root.to_path_buf(),
             backup: true,
-            files: plan.files,
+            plan,
             error: String::new(),
             load_startup_mods: false,
             armed: false,
@@ -69,6 +77,7 @@ pub fn open_initial_project(world: &mut World, root: &Path) -> Result<crate::pro
             if let Some(mut pending) = world.get_resource_mut::<PendingUpgrade>() {
                 pending.load_startup_mods = true;
             }
+            world.remove_resource::<crate::guarded_save::ProjectSession>();
             world.insert_resource(crate::agent_ext::EditorProject { root: None });
             world.insert_resource(StartupRefusal(err.clone()));
         }
@@ -90,12 +99,12 @@ pub fn startup_refusal(world: &World) -> Option<&str> {
         .map(|refusal| refusal.0.as_str())
 }
 
-fn finish_open(world: &mut World, root: &Path) -> Result<crate::project::OpenedProject, String> {
+pub(crate) fn finish_open(world: &mut World, root: &Path) -> Result<crate::project::OpenedProject, String> {
     let load_mods = world
         .get_resource::<PendingUpgrade>()
         .is_some_and(|pending| pending.load_startup_mods);
     let opened = crate::project::open_project(world, root)?;
-    if load_mods && !crate::safe_mode::enabled(world) {
+    if load_mods && !crate::safe_mode::enabled(world) && !crate::guarded_save::is_read_only(world) {
         crate::lua_mods::load_project_mods(world, &opened.root);
     }
     Ok(opened)
@@ -109,8 +118,13 @@ pub fn prompt(world: &World) -> Option<Value> {
             "root": pending.root.display().to_string(),
             "upgrade_required": true,
             "backup": pending.backup,
-            "files": pending.files,
-        "upgrading": pending.worker.is_some(),
+            "files": pending.plan.files,
+            "engine_from": pending.plan.engine_from,
+            "engine_to": pending.plan.engine_to,
+            "project_files": pending.plan.project_files,
+            "release_notes": pending.plan.release_notes,
+            "warnings": pending.plan.warnings,
+            "upgrading": pending.worker.is_some(),
         })
     })
 }
@@ -132,11 +146,82 @@ pub fn confirm(world: &mut World, root: &Path, backup: bool) -> Result<Value, St
         return Err("upgrade_in_progress: wait for the confirmed upgrade to finish".into());
     }
     let root = root.canonicalize().map_err(|err| err.to_string())?;
-    let archive = upgrade_for_editor(&root, backup).map_err(|err| err.to_string())?;
-    let opened = finish_open(world, &root)?;
+    let session = if crate::guarded_save::try_has_state(&root)? {
+        Some(crate::guarded_save::for_open(world, &root)?)
+    } else {
+        None
+    };
+    let done = apply(&root, backup, session)?;
+    let opened =
+        finish_open(world, &root).map_err(|err| format!("{err}; backup archive: {}", archive_text(&done)))?;
     cancel(world);
-    Ok(
-        json!({ "root": opened.root.display().to_string(), "warning": opened.warning, "backup_archive": archive.map(|path| path.display().to_string()) }),
+    Ok(json!({
+        "root": opened.root.display().to_string(),
+        "warning": opened.warning,
+        "backup_archive": done.archive.map(|path| path.display().to_string()),
+        "engine_to": done.plan.engine_to,
+        "project_files": done.plan.project_files,
+        "release_notes": done.plan.release_notes,
+    }))
+}
+
+/// Upgrades the project at `root` under `session`, its writer lease. A project no editor has
+/// opened for writing has none ([`crate::guarded_save::try_has_state`]): making it here would leave it
+/// behind when the upgrade is refused, and would keep the state folder of an older engine from
+/// taking its new name.
+fn apply(
+    root: &Path,
+    backup: bool,
+    session: Option<crate::guarded_save::ProjectSession>,
+) -> Result<ProjectUpgradeResult, String> {
+    if let Some(session) = &session {
+        session.check_revision().map_err(|e| e.to_string())?;
+    }
+    upgrade_for_editor(root, backup).map_err(|err| err.to_string())
+}
+
+/// [`confirm`]'s upgrade without a world, for the dialog's worker thread.
+pub(crate) fn apply_in_background(root: &Path, backup: bool) -> Result<ProjectUpgradeResult, String> {
+    let session = if crate::guarded_save::try_has_state(root)? {
+        Some(crate::guarded_save::ProjectSession::open(root).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    apply(root, backup, session)
+}
+
+/// The backup archive's path for a message.
+#[doc(hidden)]
+#[must_use]
+pub fn archive_text(done: &ProjectUpgradeResult) -> String {
+    done.archive
+        .as_ref()
+        .map_or_else(|| "disabled".to_owned(), |path| path.display().to_string())
+}
+
+/// Stable upgrade errors over the editor dispatcher.
+pub(crate) fn rpc_error(message: String) -> regia_agent::protocol::RpcError {
+    let prefix = message.split(':').next().unwrap_or("");
+    let code = match prefix {
+        "backup_failed"
+        | "format_newer"
+        | "engine_too_old"
+        | "engine_pin_unmovable"
+        | "engine_dep_layout"
+        | "upgrade_unsupported"
+        | "manifest_invalid"
+        | "engine_requirement_invalid"
+        | "upgrade_in_progress"
+        | "project_read_only"
+        | "project_revision_conflict"
+        | "project_save_failed" => prefix,
+        _ => "project_upgrade_failed",
+    };
+    regia_agent::protocol::RpcError::new(
+        regia_agent::protocol::INVALID_PARAMS,
+        code,
+        &message,
+        "review the upgrade prompt and check project permissions and free disk space",
     )
 }
 
@@ -145,8 +230,10 @@ pub fn confirm(world: &mut World, root: &Path, backup: bool) -> Result<Value, St
 /// Enter confirms, Escape cancels, and Tab/Space reach the backup checkbox and buttons. Keys
 /// take effect from the dialog's second frame, so the Enter that opened the project does not
 /// also confirm its upgrade.
-/// Uses the editor's current egui theme for every control.
+/// Uses the editor's current egui theme for every control. After the upgrade the same place shows
+/// what was done until it is closed.
 pub fn window(ctx: &egui::Context, world: &mut World) -> Option<crate::project::OpenedProject> {
+    finished_window(ctx, world);
     let accept_first = crate::window_session::accept_first(world);
     let mut pending = world.get_resource_mut::<PendingUpgrade>()?;
     let _span = tracing::info_span!(target: "regia_editor", "project_upgrade_dialog").entered();
@@ -163,16 +250,20 @@ pub fn window(ctx: &egui::Context, world: &mut World) -> Option<crate::project::
     if let Some(result) = completed {
         pending.worker = None;
         match result {
-            Ok(_) => {
+            Ok(done) => {
                 let root = pending.root.clone();
                 match finish_open(world, &root) {
-                    Ok(opened) => return Some(opened),
+                    Ok(opened) => {
+                        world.insert_resource(FinishedUpgrade(done));
+                        ctx.request_repaint();
+                        return Some(opened);
+                    }
                     Err(err) => {
                         world.insert_resource(PendingUpgrade {
                             root,
                             backup: true,
-                            files: 0,
-                            error: err,
+                            plan: ProjectUpgradePlan::default(),
+                            error: format!("{err}; backup archive: {}", archive_text(&done)),
                             load_startup_mods: false,
                             armed: false,
                             worker: None,
@@ -201,8 +292,9 @@ pub fn window(ctx: &egui::Context, world: &mut World) -> Option<crate::project::
         ui.label(tr!(
             "ed-project-upgrade-count",
             "Content documents to migrate: { $count }. Upgrades may change project files.",
-            count = pending.files
+            count = pending.plan.files
         ));
+        plan_details(ui, &pending.plan);
         ui.add_enabled_ui(!busy, |ui| {
             ui.checkbox(
                 &mut pending.backup,
@@ -257,8 +349,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) -> Option<crate::project::
         match std::thread::Builder::new()
             .name("project-upgrade".into())
             .spawn(move || {
-                let result = upgrade_for_editor(&root, backup).map_err(|err| err.to_string());
-                let _ = sender.send(result);
+                let _ = sender.send(apply_in_background(&root, backup));
             }) {
             Ok(_) => {
                 if let Some(mut pending) = world.get_resource_mut::<PendingUpgrade>() {
@@ -276,25 +367,84 @@ pub fn window(ctx: &egui::Context, world: &mut World) -> Option<crate::project::
     None
 }
 
-/// Stable upgrade errors over the editor dispatcher.
-pub(crate) fn rpc_error(message: String) -> regia_agent::protocol::RpcError {
-    let prefix = message.split(':').next().unwrap_or("");
-    let code = match prefix {
-        "backup_failed"
-        | "format_newer"
-        | "engine_too_old"
-        | "upgrade_unsupported"
-        | "manifest_invalid"
-        | "engine_requirement_invalid"
-        | "upgrade_in_progress" => prefix,
-        _ => "project_upgrade_failed",
+/// Rows of the dialog's lists before they scroll.
+const LIST_HEIGHT: f32 = 140.0;
+
+/// One path or note per line, scrolling when there are many.
+fn list(ui: &mut egui::Ui, id: &str, rows: &[String]) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(LIST_HEIGHT)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for row in rows {
+                ui.monospace(row);
+            }
+        });
+}
+
+/// What the upgrade changes beside the content documents.
+fn plan_details(ui: &mut egui::Ui, plan: &ProjectUpgradePlan) {
+    if let Some(to) = &plan.engine_to {
+        ui.label(tr!(
+            "ed-project-upgrade-engine",
+            "The engine dependencies move from { $from } to { $to }.",
+            from = plan.engine_from.join(", "),
+            to = to
+        ));
+    }
+    if !plan.project_files.is_empty() {
+        ui.label(tr!("ed-project-upgrade-files", "Project files that change:"));
+        list(ui, "project_upgrade_files", &plan.project_files);
+    }
+    for warning in &plan.warnings {
+        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    }
+}
+
+/// The result of an upgrade confirmed in the dialog: the backup and the release notes to read.
+fn finished_window(ctx: &egui::Context, world: &mut World) {
+    let Some(FinishedUpgrade(done)) = world.get_resource::<FinishedUpgrade>() else {
+        return;
     };
-    regia_agent::protocol::RpcError::new(
-        regia_agent::protocol::INVALID_PARAMS,
-        code,
-        &message,
-        "review the upgrade prompt and check project permissions and free disk space",
-    )
+    let mut close = false;
+    let response = egui::Modal::new(egui::Id::new("project_upgrade_finished")).show(ctx, |ui| {
+        ui.heading(tr!("ed-project-upgrade-done", "Project upgraded"));
+        finished_details(ui, done);
+        close = ui.button(tr!("ed-project-upgrade-close", "Close")).clicked();
+    });
+    if close || response.should_close() {
+        world.remove_resource::<FinishedUpgrade>();
+    }
+}
+
+/// The body of [`finished_window`].
+fn finished_details(ui: &mut egui::Ui, done: &ProjectUpgradeResult) {
+    if let Some(to) = &done.plan.engine_to {
+        ui.label(tr!(
+            "ed-project-upgrade-done-engine",
+            "The engine dependencies are now { $to }. The next build fetches it.",
+            to = to
+        ));
+    }
+    match &done.archive {
+        Some(path) => ui.label(tr!(
+            "ed-project-upgrade-done-backup",
+            "Backup: { $path }",
+            path = path.display()
+        )),
+        None => ui.label(tr!(
+            "ed-project-upgrade-done-no-backup",
+            "No backup archive was made. Migrated files have a .bak copy beside them."
+        )),
+    };
+    if !done.plan.release_notes.is_empty() {
+        ui.label(tr!(
+            "ed-project-upgrade-done-notes",
+            "Release notes to read, in the engine's repository:"
+        ));
+        list(ui, "project_upgrade_notes", &done.plan.release_notes);
+    }
 }
 
 #[cfg(test)]
@@ -460,6 +610,13 @@ mod tests {
             Some(dir.canonicalize().expect("canonical"))
         );
         assert!(prompt(&world).is_none());
+        // What was done stays on screen until it is closed.
+        let done = world.resource::<FinishedUpgrade>();
+        assert!(!done.0.plan.release_notes.is_empty());
+        assert!(frame(&ctx, &mut world, Vec::new()).is_none());
+        assert!(world.contains_resource::<FinishedUpgrade>());
+        assert!(frame(&ctx, &mut world, vec![key(egui::Key::Escape, false)]).is_none());
+        assert!(!world.contains_resource::<FinishedUpgrade>());
         std::fs::remove_dir_all(dir).expect("cleanup");
         std::fs::remove_dir_all(recent).expect("recent cleanup");
     }

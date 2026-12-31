@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The `.animedit.ron` authoring sidecar (format v2): what the editor's clip viewer, curve
+//! The `.animedit.ron` authoring sidecar (format v3): what the editor's clip viewer, curve
 //! editor and skeleton viewer author on top of imported animation.
 //!
 //! Clips and skeletons come from glTF import, so editor-authored data — notifies, named float
 //! curves, property tracks, a root-motion mode override, sockets and IK chain definitions —
 //! lives in one sidecar per source (e.g. `Fox.glb.animedit.ron`). [`AnimEditDocument::apply_to_clip`]
 //! and [`AnimEditDocument::apply_to_skeleton`] merge it into the imported assets; curves bake
-//! to the runtime's linear tracks ([`Curve::bake`]).
+//! to the runtime's linear tracks ([`crate::curve_tangents::bake_authored`]).
 //!
 //! Versioned like every frozen format (`docs/specs/12-assets.md` § 4a): a `format_version`
 //! field, a migration table ([`animedit_migration_sources`]) and a schema fingerprint hashed by
@@ -16,11 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::clip::{AnimationClip, NamedCurve, Notify, PropertyTrack, RootMotionMode, RootMotionTrack};
 use crate::curve::Curve;
+use crate::curve_tangents::{self, CurveKeyHandles};
 use crate::skeleton::{Skeleton, SkeletonSocket};
 
 /// The `.animedit.ron` format version. Version 1 is the first freeze; version 2 adds the
-/// per-clip end crop ([`ClipEdits::trim_end`]) and stretch ([`ClipEdits::time_scale`]).
-pub const ANIMEDIT_FORMAT_VERSION: u32 = 2;
+/// per-clip end crop ([`ClipEdits::trim_end`]) and stretch ([`ClipEdits::time_scale`]);
+/// version 3 adds per-key tangent handles ([`EditCurve::handles`]).
+pub const ANIMEDIT_FORMAT_VERSION: u32 = 3;
 
 /// A named two-bone IK chain on a skeleton, authored in the skeleton viewer and referenced by
 /// `TwoBoneIK` graph nodes (the graph editor fills the node's joints from it).
@@ -41,6 +43,9 @@ pub struct EditCurve {
     pub name: String,
     /// The editable curve.
     pub curve: Curve,
+    /// Per-key tangent mode and weights. Empty means each key follows its [`crate::curve::CurveKeyKind`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<CurveKeyHandles>,
 }
 
 /// A property track authored on a clip (becomes a [`PropertyTrack`]).
@@ -50,6 +55,9 @@ pub struct EditPropertyTrack {
     pub path: String,
     /// The editable curve.
     pub curve: Curve,
+    /// Per-key tangent mode and weights. Empty means each key follows its [`crate::curve::CurveKeyKind`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<CurveKeyHandles>,
 }
 
 /// Everything authored on one clip.
@@ -187,14 +195,39 @@ pub struct AnimEditMigration {
     pub apply: fn(&mut AnimEditDocument) -> Result<(), String>,
 }
 
+/// Fills empty handle lists from each key's stored slopes. A list that already has handles is left
+/// alone, so a file that stored them is not rewritten by inference.
+fn migrate_v2_handles(document: &mut AnimEditDocument) -> Result<(), String> {
+    for clip in &mut document.clips {
+        for edit in &mut clip.curves {
+            if edit.handles.is_empty() {
+                edit.handles = curve_tangents::infer_handles(&edit.curve);
+            }
+        }
+        for edit in &mut clip.property_tracks {
+            if edit.handles.is_empty() {
+                edit.handles = curve_tangents::infer_handles(&edit.curve);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Built-in migrations. 1 → 2 only renumbers: the crop and stretch fields it adds are
-/// optional and absent from every v1 file, so a v1 clip plays unchanged.
+/// optional and absent from every v1 file, so a v1 clip plays unchanged. 2 → 3 infers a tangent
+/// mode for each key and stores the unweighted handle weight; the baked track stays the same.
 #[must_use]
 pub fn animedit_migrations() -> &'static [AnimEditMigration] {
-    &[AnimEditMigration {
-        from: 1,
-        apply: |_| Ok(()),
-    }]
+    &[
+        AnimEditMigration {
+            from: 1,
+            apply: |_| Ok(()),
+        },
+        AnimEditMigration {
+            from: 2,
+            apply: migrate_v2_handles,
+        },
+    ]
 }
 
 /// `from` versions of the registered migrations (for `cargo xtask check-formats`).
@@ -221,6 +254,8 @@ pub fn animedit_schema_fingerprint() -> String {
         serde_field_names::<SkeletonSocket>(),
         serde_field_names::<crate::skeleton::LocalBind>(),
         serde_variant_names::<RootMotionMode>(),
+        serde_field_names::<CurveKeyHandles>(),
+        serde_variant_names::<crate::curve_tangents::TangentMode>(),
     ])
 }
 
@@ -304,7 +339,7 @@ impl AnimEditDocument {
         for edit in &edits.curves {
             let baked = NamedCurve {
                 name: edit.name.clone(),
-                curve: edit.curve.bake(rate, duration),
+                curve: curve_tangents::bake_authored(&edit.curve, &edit.handles, rate, duration),
                 pre: edit.curve.pre,
                 post: edit.curve.post,
             };
@@ -316,7 +351,7 @@ impl AnimEditDocument {
         for edit in &edits.property_tracks {
             let baked = PropertyTrack {
                 path: edit.path.clone(),
-                curve: edit.curve.bake(rate, duration),
+                curve: curve_tangents::bake_authored(&edit.curve, &edit.handles, rate, duration),
                 pre: edit.curve.pre,
                 post: edit.curve.post,
             };
@@ -418,10 +453,12 @@ mod tests {
                 CurveKey::new(0.0, 1.0, CurveKeyKind::Linear),
                 CurveKey::new(0.5, 0.0, CurveKeyKind::Linear),
             ]),
+            handles: Vec::new(),
         });
         walk.property_tracks.push(EditPropertyTrack {
             path: "Transform.translation.y".into(),
             curve: Curve::from(vec![CurveKey::new(0.0, 0.25, CurveKeyKind::Constant)]),
+            handles: Vec::new(),
         });
         walk.root_motion = Some(RootMotionMode::XZ);
         doc
@@ -431,10 +468,10 @@ mod tests {
     fn round_trips_and_rejects_newer_versions() {
         let doc = sample();
         let text = doc.to_ron_string().expect("write");
-        assert!(text.contains("format_version: 2"));
+        assert!(text.contains("format_version: 3"));
         let back = AnimEditDocument::from_ron_str(&text).expect("parse");
         assert_eq!(back, doc);
-        let newer = text.replace("format_version: 2", "format_version: 7");
+        let newer = text.replace("format_version: 3", "format_version: 7");
         assert!(matches!(
             AnimEditDocument::from_ron_str(&newer),
             Err(AnimEditError::UnknownVersion(7))
@@ -528,28 +565,145 @@ mod tests {
         for field in ["trim_end", "time_scale"] {
             assert!(fp.contains(field), "{field} missing from {fp}");
         }
-        assert_eq!(animedit_migration_sources(), vec![1]);
+        assert!(fp.contains("left_weight"), "{fp}");
+        assert!(fp.contains("AutoClamped"), "{fp}");
+        assert_eq!(animedit_migration_sources(), vec![1, 2]);
     }
 
     #[test]
-    fn v1_files_migrate_to_v2_unchanged_and_resave_without_the_new_fields() {
+    fn v1_files_migrate_through_v3_with_inferred_handles_and_the_same_bake() {
+        use crate::curve_tangents::{TangentMode, bake_authored};
         let doc = sample();
-        let v2 = doc.to_ron_string().expect("write");
+        let current = doc.to_ron_string().expect("write");
         assert!(
-            !v2.contains("trim_end") && !v2.contains("time_scale"),
+            !current.contains("trim_end") && !current.contains("time_scale"),
             "unset fields are omitted"
         );
-        let v1 = v2.replace("format_version: 2", "format_version: 1");
+        assert!(!current.contains("handles"), "empty handles are omitted");
+        let v1 = current.replace("format_version: 3", "format_version: 1");
         let migrated = AnimEditDocument::from_ron_str(&v1).expect("v1 loads");
-        assert_eq!(migrated.format_version, 2);
-        assert_eq!(migrated, doc);
-        assert_eq!(
-            migrated.to_ron_string().expect("rewrite"),
-            v2,
-            "only the version changes"
-        );
+        assert_eq!(migrated.format_version, 3);
         let walk = migrated.clip("Walk").expect("walk");
         assert_eq!((walk.trim_end, walk.time_scale), (None, None));
+        assert_eq!(
+            walk.curves[0].curve,
+            doc.clip("Walk").expect("walk").curves[0].curve
+        );
+        assert!(
+            walk.curves[0]
+                .handles
+                .iter()
+                .all(|h| h.mode == TangentMode::Linear)
+        );
+        assert_eq!(walk.property_tracks[0].handles[0].mode, TangentMode::Constant);
+        assert_eq!(
+            bake_authored(&walk.curves[0].curve, &walk.curves[0].handles, 30.0, 1.0),
+            walk.curves[0].curve.bake(30.0, 1.0)
+        );
+        assert_eq!(
+            bake_authored(
+                &walk.property_tracks[0].curve,
+                &walk.property_tracks[0].handles,
+                30.0,
+                1.0
+            ),
+            walk.property_tracks[0].curve.bake(30.0, 1.0)
+        );
+        let again = migrated.to_ron_string().expect("rewrite");
+        assert!(!again.contains("trim_end") && !again.contains("time_scale"));
+        assert_eq!(AnimEditDocument::from_ron_str(&again).expect("reload"), migrated);
+    }
+
+    #[test]
+    fn v2_curves_migrate_to_v3_with_a_bit_identical_bake() {
+        use crate::curve_tangents::{TangentMode, UNWEIGHTED_TANGENT_WEIGHT, bake_authored};
+        let mut doc = AnimEditDocument::default();
+        let walk = doc.clip_mut("Walk");
+        walk.curves.push(EditCurve {
+            name: "Hill".into(),
+            curve: Curve::from(vec![
+                CurveKey::new(0.0, 0.0, CurveKeyKind::Linear),
+                CurveKey::new(
+                    1.0,
+                    3.0,
+                    CurveKeyKind::Cubic {
+                        left_tangent: 0.0,
+                        right_tangent: 0.0,
+                    },
+                ),
+                CurveKey::new(
+                    2.0,
+                    1.0,
+                    CurveKeyKind::Cubic {
+                        left_tangent: -2.0,
+                        right_tangent: -2.0,
+                    },
+                ),
+            ]),
+            handles: Vec::new(),
+        });
+        walk.curves.push(EditCurve {
+            name: "Broken".into(),
+            curve: Curve::from(vec![
+                CurveKey::new(0.0, 0.0, CurveKeyKind::Linear),
+                CurveKey::new(
+                    1.0,
+                    1.0,
+                    CurveKeyKind::Cubic {
+                        left_tangent: 4.0,
+                        right_tangent: 4.0,
+                    },
+                ),
+                CurveKey::new(
+                    2.0,
+                    0.5,
+                    CurveKeyKind::Cubic {
+                        left_tangent: 1.0,
+                        right_tangent: -1.0,
+                    },
+                ),
+            ]),
+            handles: Vec::new(),
+        });
+        let v3 = doc.to_ron_string().expect("write");
+        let v2 = v3.replace("format_version: 3", "format_version: 2");
+        let migrated = AnimEditDocument::from_ron_str(&v2).expect("v2 loads");
+        let hill = &migrated.clip("Walk").expect("walk").curves[0];
+        assert_eq!(
+            hill.handles.iter().map(|h| h.mode).collect::<Vec<_>>(),
+            vec![TangentMode::Linear, TangentMode::AutoClamped, TangentMode::Auto]
+        );
+        let broken = &migrated.clip("Walk").expect("walk").curves[1];
+        assert_eq!(
+            broken.handles.iter().map(|h| h.mode).collect::<Vec<_>>(),
+            vec![TangentMode::Linear, TangentMode::Aligned, TangentMode::Broken]
+        );
+        assert!(
+            migrated
+                .clips
+                .iter()
+                .flat_map(|c| {
+                    c.curves
+                        .iter()
+                        .flat_map(|e| e.handles.iter())
+                        .chain(c.property_tracks.iter().flat_map(|e| e.handles.iter()))
+                })
+                .all(|h| h.mode != TangentMode::Free)
+        );
+        for edit in &migrated.clip("Walk").expect("walk").curves {
+            assert!(edit.handles.iter().all(|h| {
+                h.left_weight.to_bits() == UNWEIGHTED_TANGENT_WEIGHT.to_bits()
+                    && h.right_weight.to_bits() == UNWEIGHTED_TANGENT_WEIGHT.to_bits()
+            }));
+            assert_eq!(
+                bake_authored(&edit.curve, &edit.handles, 30.0, 2.0),
+                edit.curve.bake(30.0, 2.0)
+            );
+        }
+        let saved = migrated.to_ron_string().expect("save");
+        let loaded = AnimEditDocument::from_ron_str(&saved).expect("load");
+        let weight = loaded.clip("Walk").expect("walk").curves[0].handles[0].left_weight;
+        assert_eq!(weight.to_bits(), UNWEIGHTED_TANGENT_WEIGHT.to_bits());
     }
 
     fn ramp_clip() -> AnimationClip {
@@ -614,6 +768,7 @@ mod tests {
                 CurveKey::new(0.0, 0.0, CurveKeyKind::Linear),
                 CurveKey::new(2.0, 1.0, CurveKeyKind::Linear),
             ]),
+            handles: Vec::new(),
         });
         assert!((doc.clip("Walk").expect("walk").edited_duration(2.0) - 2.0).abs() < 1e-6);
         let mut clip = ramp_clip();

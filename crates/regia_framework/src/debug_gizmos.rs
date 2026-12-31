@@ -327,13 +327,14 @@ pub fn sleeping_entities(physics: Option<&regia_physics::PhysicsWorld>) -> std::
     let _span = tracing::trace_span!("debug_sleeping_entities").entered();
     let mut entities = std::collections::HashSet::new();
     if let Some(physics) = physics {
-        for (handle, body) in physics.bodies.iter() {
-            if body.is_dynamic() && body.is_sleeping() {
+        for handle in physics.body_handles() {
+            if physics.body_is_dynamic(handle) && physics.body_is_sleeping(handle) == Some(true) {
                 entities.extend(physics.entity_of_body(handle));
                 entities.extend(
-                    body.colliders()
-                        .iter()
-                        .filter_map(|handle| physics.entity_of_collider(*handle)),
+                    physics
+                        .body_colliders(handle)
+                        .into_iter()
+                        .filter_map(|collider| physics.entity_of_collider(collider)),
                 );
             }
         }
@@ -564,13 +565,14 @@ mod w12_tests {
             ))
             .id();
         app.run_schedule(FixedUpdate);
-        for (_, body) in app
-            .world_mut()
-            .resource_mut::<regia_physics::PhysicsWorld>()
-            .bodies
-            .iter_mut()
-        {
-            body.sleep();
+        let handles = app
+            .world()
+            .resource::<regia_physics::PhysicsWorld>()
+            .body_handles();
+        for handle in handles {
+            app.world_mut()
+                .resource_mut::<regia_physics::PhysicsWorld>()
+                .sleep_body(handle);
         }
         assert!(
             sleeping_entities(app.world().get_resource::<regia_physics::PhysicsWorld>()).contains(&entity)

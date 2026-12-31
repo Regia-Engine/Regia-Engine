@@ -422,6 +422,10 @@ fn write_charsets(dir: &Path, report: &GlyphReport, dry_run: bool) -> Result<Vec
 }
 
 fn validate(args: &ValidateArgs) -> Result<bool> {
+    // Without this a mistyped `--project` validates nothing and succeeds.
+    if !args.common.project.is_dir() {
+        bail!("{} is not a project folder", args.common.project.display());
+    }
     let mut report = validate_project(&args.common.project, !args.no_gather)?;
     let mut glyphs = None;
     if args.glyphs {

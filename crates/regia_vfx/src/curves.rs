@@ -14,6 +14,10 @@ use crate::format::{ColorKey, FloatKey};
 /// Samples baked per curve.
 pub const CURVE_SAMPLES: u32 = 8;
 
+/// Curves of each kind a library holds: the GPU buffers have a fixed size and the shader does not
+/// check an id against it.
+pub(crate) const MAX_CURVES: u32 = 2048;
+
 /// Packs many curves into one buffer of `(curve_count * CURVE_SAMPLES)` f32-quads (colour curves)
 /// or f32s (scalar curves).
 #[derive(Debug)]
@@ -27,6 +31,8 @@ pub struct CurveLut {
     /// Process-unique identity (a clone gets its own): with the append-only sample arrays,
     /// `(identity, lengths)` names the contents ([`Self::upload_key`]).
     identity: u64,
+    /// Whether a curve was already replaced because the library is full, so that is logged once.
+    overflowed: bool,
 }
 
 /// Source of [`CurveLut::identity`].
@@ -43,6 +49,7 @@ impl Default for CurveLut {
             colors: Vec::new(),
             ids: std::collections::HashMap::new(),
             identity: next_identity(),
+            overflowed: false,
         }
     }
 }
@@ -55,6 +62,7 @@ impl Clone for CurveLut {
             colors: self.colors.clone(),
             ids: self.ids.clone(),
             identity: next_identity(),
+            overflowed: false,
         }
     }
 }
@@ -78,6 +86,10 @@ impl CurveLut {
         }
         let key = CurveKey::Scalar(samples.map(f32::to_bits));
         let next_id = (self.scalars.len() / CURVE_SAMPLES as usize) as u32;
+        if next_id >= MAX_CURVES && !self.ids.contains_key(&key) {
+            self.report_overflow();
+            return nearest_curve(&self.scalars, &samples);
+        }
         let id = *self.ids.entry(key).or_insert(next_id);
         if id == next_id {
             self.scalars.extend_from_slice(&samples);
@@ -94,11 +106,23 @@ impl CurveLut {
         }
         let key = CurveKey::Color(samples.map(f32::to_bits));
         let next_id = (self.colors.len() / (CURVE_SAMPLES as usize * 4)) as u32;
+        if next_id >= MAX_CURVES && !self.ids.contains_key(&key) {
+            self.report_overflow();
+            return nearest_curve(&self.colors, &samples);
+        }
         let id = *self.ids.entry(key).or_insert(next_id);
         if id == next_id {
             self.colors.extend_from_slice(&samples);
         }
         CurveId(id)
+    }
+
+    /// Logs, once per library, that a curve was replaced by a similar one.
+    fn report_overflow(&mut self) {
+        if !self.overflowed {
+            self.overflowed = true;
+            tracing::warn!(target: "regia_vfx", "more than {MAX_CURVES} distinct effect curves; further ones use the closest existing curve");
+        }
     }
 
     /// Packed scalar samples, ready for `queue.write_buffer`.
@@ -127,6 +151,17 @@ impl CurveLut {
     }
 }
 
+/// The curve in `packed` with the smallest squared distance to `samples`; the first of equals.
+fn nearest_curve(packed: &[f32], samples: &[f32]) -> CurveId {
+    let distance = |curve: &[f32]| -> f32 { curve.iter().zip(samples).map(|(a, b)| (a - b) * (a - b)).sum() };
+    let nearest = packed
+        .chunks_exact(samples.len())
+        .map(distance)
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.total_cmp(b));
+    CurveId(nearest.map_or(0, |(id, _)| id as u32))
+}
+
 /// Piecewise-linear scalar curve sample at `t` (clamped), or `default_value` when empty.
 pub fn sample_scalar(keys: &[FloatKey], t: f32, default_value: f32) -> f32 {
     if keys.is_empty() {
@@ -152,39 +187,62 @@ pub fn sample_scalar(keys: &[FloatKey], t: f32, default_value: f32) -> f32 {
     prev.v
 }
 
+/// The linear RGBA of a gradient key; a color that does not parse reads as white.
+fn key_color(key: &ColorKey) -> [f32; 4] {
+    crate::format::parse_color(&key.color).unwrap_or_else(|_| Color::WHITE.to_vec4().to_array())
+}
+
 /// Piecewise-linear colour gradient sample at `t` (clamped), or white when empty.
 pub fn sample_color(keys: &[ColorKey], t: f32) -> [f32; 4] {
-    if keys.is_empty() {
+    sample_gradient(keys, t, |k| k.t, key_color)
+}
+
+/// A color gradient with its keys parsed, for code that samples one every frame. Samples the same
+/// bits as [`sample_color`] over the keys it was built from.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedGradient(Vec<(f32, [f32; 4])>);
+
+impl ParsedGradient {
+    pub(crate) fn new(keys: &[ColorKey]) -> Self {
+        Self(keys.iter().map(|k| (k.t, key_color(k))).collect())
+    }
+
+    pub(crate) fn sample(&self, t: f32) -> [f32; 4] {
+        sample_gradient(&self.0, t, |k| k.0, |k| k.1)
+    }
+}
+
+fn sample_gradient<K>(
+    keys: &[K],
+    t: f32,
+    time: impl Fn(&K) -> f32,
+    color: impl Fn(&K) -> [f32; 4],
+) -> [f32; 4] {
+    let Some((first, rest)) = keys.split_first() else {
         return Color::WHITE.to_vec4().to_array();
-    }
-    let t = t.clamp(0.0, 1.0);
-    let parse = |k: &ColorKey| {
-        crate::format::parse_color(&k.color).unwrap_or_else(|_| Color::WHITE.to_vec4().to_array())
     };
-    let mut prev_t = keys[0].t;
-    let mut prev_c = parse(&keys[0]);
-    if t <= prev_t {
-        return prev_c;
+    let t = t.clamp(0.0, 1.0);
+    let mut prev = first;
+    if t <= time(prev) {
+        return color(prev);
     }
-    for key in &keys[1..] {
-        let c = parse(key);
-        if t <= key.t {
-            let span = key.t - prev_t;
+    for key in rest {
+        if t <= time(key) {
+            let span = time(key) - time(prev);
             let f = if span <= f32::EPSILON {
                 0.0
             } else {
-                (t - prev_t) / span
+                (t - time(prev)) / span
             };
             let mut out = [0f32; 4];
-            for (o, (a, b)) in out.iter_mut().zip(prev_c.iter().zip(c.iter())) {
+            for (o, (a, b)) in out.iter_mut().zip(color(prev).iter().zip(color(key).iter())) {
                 *o = a + (b - a) * f;
             }
             return out;
         }
-        prev_t = key.t;
-        prev_c = c;
+        prev = key;
     }
-    prev_c
+    color(prev)
 }
 
 #[cfg(test)]
@@ -238,5 +296,30 @@ mod tests {
                 .is_some_and(|v| v.abs() < 1e-6)
         );
         assert!(lut.scalars().last().is_some_and(|v| (v - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_library_of_more_curves_than_the_gpu_holds_stays_inside_its_buffers() {
+        let mut lut = CurveLut::default();
+        let scalar = |v: u32| [FloatKey { t: 0.0, v: 0.0 }, FloatKey { t: 1.0, v: v as f32 }];
+        let color = |v: u32| {
+            [ColorKey {
+                t: 0.0,
+                color: format!("#{v:06x}"),
+            }]
+        };
+        for i in 0..MAX_CURVES {
+            assert_eq!(lut.bake_scalar(&scalar(i), 0.0), CurveId(i));
+            assert_eq!(lut.bake_color(&color(i)), CurveId(i));
+        }
+        let full = lut.upload_key();
+        // The closest curve stands in for one that has no room.
+        assert_eq!(lut.bake_scalar(&scalar(MAX_CURVES), 0.0), CurveId(MAX_CURVES - 1));
+        assert!(lut.bake_color(&color(0x00ff_ffff)).0 < MAX_CURVES);
+        assert_eq!(lut.upload_key(), full, "a full library does not grow");
+        assert_eq!(lut.curve_counts(), (MAX_CURVES, MAX_CURVES));
+        // A curve that is already in the library keeps its id.
+        assert_eq!(lut.bake_scalar(&scalar(7), 0.0), CurveId(7));
+        assert_eq!(lut.bake_color(&color(7)), CurveId(7));
     }
 }

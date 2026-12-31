@@ -118,9 +118,14 @@ pub struct NetPlayer {
 
 /// The id of a replicated entity (spec 71 § 4.1): assigned by the server, unique for the session,
 /// never reused. A component on every replicated entity, on every process.
+///
+/// While a client places a batch of new copies, adding this component records the id in
+/// `NetEntities` before the copy's other component hooks run. Every other insert records the
+/// mapping itself, after those hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "ecs", derive(Component, Reflect))]
 #[cfg_attr(feature = "ecs", reflect(Component))]
+#[cfg_attr(feature = "ecs", component(on_add = crate::replication::net_id_on_add))]
 pub struct NetId(pub u32);
 
 /// A server tick, counted from 0 at session start.
@@ -361,6 +366,13 @@ impl OwnerResolution {
 
 #[cfg(all(test, feature = "ecs"))]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static OWNER_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -475,6 +487,25 @@ impl OwnerCache {
         self.owners.remove(&entity);
         self.warned.remove(&entity);
         self.record_owners.remove(&entity);
+    }
+
+    /// Forgets a batch of despawned `(id, entity)` pairs, skipping maps that are already empty.
+    pub(crate) fn forget_pairs(&mut self, pairs: &[(NetId, Entity)]) {
+        if !self.owners.is_empty() {
+            for &(_, e) in pairs {
+                self.owners.remove(&e);
+            }
+        }
+        if !self.warned.is_empty() {
+            for &(_, e) in pairs {
+                self.warned.remove(&e);
+            }
+        }
+        if !self.record_owners.is_empty() {
+            for &(_, e) in pairs {
+                self.record_owners.remove(&e);
+            }
+        }
     }
 
     /// Drops lag-compensation rows whose entities are gone, so a stable signature does not keep

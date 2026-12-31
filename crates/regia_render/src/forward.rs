@@ -43,13 +43,19 @@ pub struct DirectionalLightUniform {
     pub illuminance: f32,
 }
 
+/// `v`, or 0 when it is NaN or infinite: what a uniform takes from input it cannot trust (ADR-869).
+pub(crate) fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 impl DirectionalLightUniform {
     /// A directional light travelling along `direction` (normalized here) with linear `color` and
     /// `illuminance` in lux. Prefer this over a struct literal: it keeps callers free of padding fields.
     ///
     /// The sun term reaches every lit pixel, so non-finite input is not passed on (ADR-869): a
     /// zero, NaN or infinite `direction` (or one whose length overflows `f32`) travels straight down, and a NaN or infinite `color`
-    /// component or `illuminance` is 0 (no light rather than a NaN frame).
+    /// component or `illuminance` is 0 (no light rather than a NaN frame). An `illuminance` so large
+    /// that its product with `color` leaves the `f32` range is held at the largest one that does not.
     pub fn new(direction: [f32; 3], color: [f32; 3], illuminance: f32) -> Self {
         let len =
             (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
@@ -58,14 +64,20 @@ impl DirectionalLightUniform {
         } else {
             [0.0, -1.0, 0.0]
         };
-        let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let color = color.map(finite_or_zero);
+        let peak = color.iter().fold(1.0f32, |m, c| m.max(c.abs()));
+        let limit = Self::MAX_RADIANCE / peak;
         Self {
             direction,
             _pad_dir: 0,
-            color: color.map(finite_or_zero),
-            illuminance: finite_or_zero(illuminance),
+            color,
+            illuminance: finite_or_zero(illuminance).clamp(-limit, limit),
         }
     }
+
+    /// The largest `color` × `illuminance` a light carries: far above any real light, with room left
+    /// in `f32` for the shading terms multiplied onto it.
+    const MAX_RADIANCE: f32 = 1.0e30;
 
     /// The largest angular radius [`Self::with_specular_disc`] keeps, radians (about 11°; the
     /// sun is 0.27°). The disc term is a small-source form; larger sources take a sized light.
@@ -237,6 +249,19 @@ mod tests {
         let bad = DirectionalLightUniform::new([0.0, -1.0, 0.0], [f32::NAN, 1.0, f32::INFINITY], f32::NAN);
         assert_eq!(bad.color, [0.0, 1.0, 0.0]);
         assert_eq!(bad.illuminance, 0.0);
+        // Finite parts whose product is not finite: the light stays finite.
+        for (color, lux) in [
+            ([1.0e20; 3], 1.0e20),
+            ([1.0; 3], f32::MAX),
+            ([f32::MAX; 3], f32::MAX),
+        ] {
+            let light = DirectionalLightUniform::new([0.0, -1.0, 0.0], color, lux);
+            assert!(
+                (light.color[0] * light.illuminance).is_finite(),
+                "{color:?} at {lux}"
+            );
+            assert!(light.illuminance > 0.0);
+        }
     }
 
     #[test]

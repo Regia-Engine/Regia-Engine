@@ -505,6 +505,25 @@ fn resolve(label: &str) -> Result<(wgpu::Texture, ResourceInfo), InspectError> {
     Ok((texture, info))
 }
 
+/// Runs the GPU work of one read and turns a validation error in it into an [`InspectError`].
+///
+/// The registry is process-wide and holds textures, not their devices, so a target can belong to
+/// a device that was lost. A copy of it is dropped, and the staging buffer would read as zeros.
+fn read_checked<T>(
+    device: &RenderDevice,
+    label: &str,
+    read: impl FnOnce() -> Result<T, InspectError>,
+) -> Result<T, InspectError> {
+    let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = read();
+    match regia_core::tasks::block_on(scope.pop()) {
+        Some(err) => Err(InspectError::Readback(format!(
+            "`{label}` cannot be read with this device (a target of another or a lost device?): {err}"
+        ))),
+        None => result,
+    }
+}
+
 /// Reads mip `mip`, layer (or depth slice) `layer` of the target labelled `label` back from
 /// the GPU and encodes it: EXR for float formats, PNG for 8-bit ones. `requested` (when given)
 /// must be the format that suits the texture.
@@ -557,7 +576,9 @@ pub fn dump_resource(
     }
     let width = (info.width >> mip).max(1);
     let height = (info.height >> mip).max(1);
-    let raw = read_subresource(device, &texture, mip, layer, width, height, layout)?;
+    let raw = read_checked(device, label, || {
+        read_subresource(device, &texture, mip, layer, width, height, layout)
+    })?;
     let bytes = match layout {
         Layout::Unorm8 { channels, bgra } => encode_png(width, height, channels, bgra, &raw)?,
         _ => encode_exr(label, width, height, layout, &raw)?,
@@ -763,7 +784,9 @@ pub fn read_texels_preview(
     let (fitted_w, fitted_h) = fitted_preview_size(width, height, max_edge);
     let staging_bytes = preview_staging_footprint(width, height, max_edge, layout.texel_bytes());
     if fitted_w == width && fitted_h == height {
-        let raw = read_subresource(device, &texture, mip, layer, width, height, layout)?;
+        let raw = read_checked(device, label, || {
+            read_subresource(device, &texture, mip, layer, width, height, layout)
+        })?;
         let (channels, values) = decode_texels(layout, &raw);
         return Ok(PreviewRead {
             texels: Texels {
@@ -780,9 +803,11 @@ pub fn read_texels_preview(
         });
     }
     let depth = texture.format() == wgpu::TextureFormat::Depth32Float;
-    let sampled = preview_sample_source(device, &texture, mip, layer, width, height, depth)?;
-    let dest = blit_preview(device, &sampled, width, height, fitted_w, fitted_h, depth)?;
-    let raw = read_subresource(device, &dest, 0, 0, fitted_w, fitted_h, Layout::Float32(4))?;
+    let raw = read_checked(device, label, || {
+        let sampled = preview_sample_source(device, &texture, mip, layer, width, height, depth)?;
+        let dest = blit_preview(device, &sampled, width, height, fitted_w, fitted_h, depth)?;
+        read_subresource(device, &dest, 0, 0, fitted_w, fitted_h, Layout::Float32(4))
+    })?;
     let (channels, values) = decode_texels(Layout::Float32(4), &raw);
     Ok(PreviewRead {
         texels: Texels {
@@ -1095,7 +1120,9 @@ pub fn read_texels(device: &RenderDevice, label: &str, mip: u32, layer: u32) -> 
     }
     let width = (info.width >> mip).max(1);
     let height = (info.height >> mip).max(1);
-    let raw = read_subresource(device, &texture, mip, layer, width, height, layout)?;
+    let raw = read_checked(device, label, || {
+        read_subresource(device, &texture, mip, layer, width, height, layout)
+    })?;
     let (channels, values) = decode_texels(layout, &raw);
     Ok(Texels {
         width,

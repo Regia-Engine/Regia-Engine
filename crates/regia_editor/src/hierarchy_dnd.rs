@@ -117,6 +117,20 @@ fn set_local(world: &mut World, entity: u64, local: Option<Transform>) {
 }
 
 impl EditorCommand for MoveEntities {
+    fn changes_nothing(&self) -> bool {
+        self.moves.iter().all(|step| {
+            step.old_parent == step.new_parent
+                && (step.new_local.is_none() || step.old_local == step.new_local)
+        })
+    }
+
+    fn touched(&self) -> Vec<crate::command::CommandTouch> {
+        self.moves
+            .iter()
+            .map(|step| crate::command::CommandTouch::entity(step.entity, Some("ChildOf".into())))
+            .collect()
+    }
+
     fn apply(&mut self, world: &mut World) {
         for step in &self.moves {
             set_parent(world, step.entity, step.new_parent);
@@ -271,7 +285,7 @@ pub fn move_entities(
 ) -> Result<usize, DropRefusal> {
     let mut command = plan_move(world, entities, target, keep_world)?;
     let moved = command.moves.len();
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
@@ -400,7 +414,7 @@ fn reparent_method(world: &mut World, params: &Value) -> Result<Value, RpcError>
             .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
             .seal();
         let mut command = plan;
-        command.apply(world);
+        command.apply_or_unwind(world);
         let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
         stack.push(Box::new(command));
         stack.seal();

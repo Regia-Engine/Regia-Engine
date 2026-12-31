@@ -37,8 +37,8 @@ fn locked_versions(text: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
 /// lockfile does not have, among the packages both name. `None` when either lockfile is missing or
 /// unreadable.
 pub fn lock_drift(project: &Path, engine_dir: &Path) -> Option<usize> {
-    let project_lock = std::fs::read_to_string(project.join("Cargo.lock")).ok()?;
-    let engine_lock = std::fs::read_to_string(engine_dir.join("Cargo.lock")).ok()?;
+    let project_lock = regia_core::regular_file::read_to_string(project.join("Cargo.lock")).ok()?;
+    let engine_lock = regia_core::regular_file::read_to_string(engine_dir.join("Cargo.lock")).ok()?;
     let project = locked_versions(&project_lock)?;
     let engine = locked_versions(&engine_lock)?;
     let drift = project
@@ -61,7 +61,7 @@ pub fn seed_lockfile(project: &Path, engine_dir: &Path) -> Result<bool, DistErro
     if to.exists() || !from.is_file() {
         return Ok(false);
     }
-    let bytes = std::fs::read(&from).map_err(|err| DistError::io(&from, &err))?;
+    let bytes = regia_core::regular_file::read(&from).map_err(|err| DistError::io(&from, &err))?;
     // Named by process: two runs must not write into one staging file.
     let staged = project.join(format!("Cargo.lock.{}.tmp", std::process::id()));
     std::fs::write(&staged, bytes).map_err(|err| DistError::io(&staged, &err))?;
@@ -69,10 +69,133 @@ pub fn seed_lockfile(project: &Path, engine_dir: &Path) -> Result<bool, DistErro
     Ok(true)
 }
 
+/// The lockfile text `lock` without the engine and everything it brought in: the packages named in
+/// `engine` (the project's engine dependencies) and all they depend on, directly or not. `None` when
+/// the lock names none of them or is not a lockfile.
+///
+/// For engine lines that move to another git tag. Cargo keeps every version a lockfile has, and
+/// fails when the new engine needs another one of the same package ("all possible versions conflict
+/// with previously selected packages"): the engine requires some crates at one exact version. Cargo
+/// chooses the packages that are missing here again; the game's other dependencies stay as locked.
+#[must_use]
+pub fn without_engine_packages(lock: &str, engine: &BTreeSet<String>) -> Option<String> {
+    let table: toml::Table = toml::from_str(lock).ok()?;
+    let text =
+        |package: &toml::Value, key: &str| -> Option<String> { Some(package.get(key)?.as_str()?.to_owned()) };
+    let packages: Vec<(String, String, Vec<String>)> = table
+        .get("package")?
+        .as_array()?
+        .iter()
+        .map(|package| {
+            let dependencies = package.get("dependencies").and_then(toml::Value::as_array);
+            let dependencies = dependencies.into_iter().flatten().filter_map(toml::Value::as_str);
+            Some((
+                text(package, "name")?,
+                text(package, "version")?,
+                dependencies.map(str::to_owned).collect(),
+            ))
+        })
+        .collect::<Option<_>>()?;
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, (name, ..)) in packages.iter().enumerate() {
+        by_name.entry(name).or_default().push(index);
+    }
+    let mut pending: Vec<usize> = engine
+        .iter()
+        .filter_map(|name| by_name.get(name.as_str()))
+        .flatten()
+        .copied()
+        .collect();
+    let mut removed = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if !removed.insert(index) {
+            continue;
+        }
+        for dependency in &packages[index].2 {
+            // `name`, `name version` or `name version (source)`; the shorter forms are unique.
+            let mut words = dependency.split(' ');
+            let (name, version) = (words.next().unwrap_or_default(), words.next());
+            let found = by_name.get(name).into_iter().flatten().copied();
+            pending.extend(found.filter(|&at| version.is_none_or(|version| packages[at].1 == version)));
+        }
+    }
+    if removed.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(lock.len());
+    let mut package = 0;
+    let mut keep = true;
+    for line in lock.split_inclusive('\n') {
+        match line.trim() {
+            "[[package]]" => {
+                keep = !removed.contains(&package);
+                package += 1;
+            }
+            // Patches no package used; Cargo writes the list again.
+            "[[patch.unused]]" => keep = false,
+            header if header.starts_with('[') && !header.starts_with("[[") => keep = true,
+            _ => {}
+        }
+        if keep {
+            out.push_str(line);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn the_engine_and_what_it_brought_in_leave_the_lock() {
+        let package = |name: &str, version: &str, dependencies: &[&str]| {
+            let mut text = format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n");
+            if !dependencies.is_empty() {
+                text.push_str("dependencies = [\n");
+                for dependency in dependencies {
+                    text.push_str(&format!(" \"{dependency}\",\n"));
+                }
+                text.push_str("]\n");
+            }
+            text.push('\n');
+            text
+        };
+        let head = "# This file is automatically @generated by Cargo.\nversion = 4\n\n";
+        let game = package("game", "0.1.0", &["rand 0.9.0", "regia", "serde_json"]);
+        let rand = package("rand", "0.9.0", &["rand_core"]);
+        let core = package("rand_core", "0.9.1", &[]);
+        let lock = [
+            head,
+            &game,
+            &package("glam", "0.33.0", &[]),
+            &package(
+                "rand",
+                "0.8.5",
+                &["serde 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)"],
+            ),
+            &rand,
+            &core,
+            &package("regia", "0.8.0", &["rand 0.8.5", "regia_core"]),
+            // A loop, as development dependencies make them.
+            &package("regia_core", "0.8.0", &["glam", "regia", "serde_json"]),
+            &package("serde", "1.0.1", &[]),
+            &package("serde_json", "1.0.151", &["serde"]),
+            "[[patch.unused]]\nname = \"winit\"\nversion = \"0.30.13\"\n",
+        ]
+        .concat();
+        let engine = BTreeSet::from(["regia".to_owned()]);
+        let kept = without_engine_packages(&lock, &engine).expect("changed");
+        assert_eq!(kept, [head, &game, &rand, &core].concat());
+        assert_eq!(
+            without_engine_packages(&kept, &engine),
+            None,
+            "nothing more to remove"
+        );
+        assert_eq!(without_engine_packages("version = 4\n", &engine), None);
+        assert_eq!(without_engine_packages("<<<<<<< ours", &engine), None);
+    }
 
     fn lock(packages: &[(&str, &str, bool)]) -> String {
         let mut text = String::from("version = 4\n");

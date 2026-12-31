@@ -65,6 +65,11 @@ pub(crate) struct AddressHolds {
 }
 
 impl AddressHolds {
+    /// Holds currently kept, expired or not.
+    pub(crate) fn len(&self) -> usize {
+        self.holds.len()
+    }
+
     /// Holds a slot of `ip`'s block for `ticket` until `until_ms`. An all-zero ticket (a server
     /// that keeps no tickets) holds nothing.
     pub(crate) fn insert(&mut self, ip: IpAddr, ticket: [u8; RESUME_TICKET_BYTES], until_ms: u64) {
@@ -82,14 +87,14 @@ impl AddressHolds {
         });
     }
 
-    /// Drops the holds whose grace ended at `now_ms`.
+    /// Drops the holds whose grace ended at `now_ms`. Each hold is pushed with `until_ms = now_ms +
+    /// resume_grace_ms`; `now_ms` never steps back (the server takes the max of every received
+    /// clock) and the grace is fixed for the server's life, so the deque stays in expiry order and
+    /// lapsed holds leave from the front only. This is O(lapsed), not a scan of every row, and runs
+    /// on every `receive` (`NetServer::receive`), so it must not walk the whole table per packet.
     pub(crate) fn expire(&mut self, now_ms: u64) {
         while self.holds.front().is_some_and(|h| h.until_ms <= now_ms) {
             self.holds.pop_front();
-        }
-        // A grace changed at run time breaks the push order; drop any stragglers too.
-        if self.holds.iter().any(|h| h.until_ms <= now_ms) {
-            self.holds.retain(|h| h.until_ms > now_ms);
         }
     }
 
@@ -135,12 +140,6 @@ impl AddressHolds {
         let before = self.holds.len();
         self.holds.retain(|h| !constant_time_eq(&h.ticket, ticket));
         self.holds.len() != before
-    }
-
-    /// Holds in the table.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.holds.len()
     }
 }
 
@@ -239,6 +238,24 @@ mod tests {
         h.insert(a, t(3), 1_000);
         assert_eq!(h.held_in_block(b), 1);
         assert_eq!(h.held_in_block(c), 0);
+    }
+
+    /// A full table drains from the front only: holds are pushed in expiry order (the server
+    /// clock is monotonic and the grace fixed), so expiring past the midpoint leaves exactly the
+    /// later half and past the end leaves none, with no scan of the rows that are still live.
+    #[test]
+    fn expiry_drains_a_full_table_from_the_front() {
+        let mut h = AddressHolds::default();
+        for i in 0..MAX_HOLDS {
+            let mut ticket = [2; RESUME_TICKET_BYTES];
+            ticket[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            h.insert(ip(1), ticket, 1_000 + i as u64);
+        }
+        assert_eq!(h.len(), MAX_HOLDS);
+        h.expire(1_000 + (MAX_HOLDS / 2) as u64 - 1);
+        assert_eq!(h.len(), MAX_HOLDS - MAX_HOLDS / 2);
+        h.expire(1_000 + MAX_HOLDS as u64);
+        assert_eq!(h.len(), 0);
     }
 
     /// The bound: live peers alone never pass the cap through fresh joins, and live plus held

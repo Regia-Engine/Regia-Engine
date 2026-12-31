@@ -1056,3 +1056,77 @@ fn a_held_slot_from_an_open_gate_cannot_bypass_new_protection() {
         assert_eq!(rig.totals().accepted, 1, "only the original admission");
     }
 }
+
+#[test]
+fn peer_timeout_never_does_not_extend_dormant_holds_or_resume_exemptions() {
+    use regia_net::PeerTimeout;
+    for resume in [false, true] {
+        // A one-round-trip resume needs a credential valid beyond the preceding silent minute.
+        let grace_ms = if resume { 120_000 } else { 1_000 };
+        let mut rig = Rig::new(|config| {
+            config.max_peers = 1;
+            config.resume_grace_ms = grace_ms;
+        });
+        let (first, _, peer) = rig.joined(home(5000));
+        let credential = first.resumption().expect("credential");
+        let ticket = first.resume_ticket();
+        assert!(rig.s.set_peer_timeout(peer, PeerTimeout::Never));
+        rig.now += 60_000;
+        rig.serve();
+        assert!(rig.s.session().peer(peer).is_some());
+        assert!(rig.s.drop_quietly(peer, DisconnectReason::Timeout));
+        assert_eq!(rig.s.peer_timeout(peer), PeerTimeout::Default);
+        assert_eq!(rig.s.dormant_peers().count(), 1);
+        assert!(rig.s.session().is_full());
+        assert!(!rig.s.set_peer_timeout(peer, PeerTimeout::Never));
+        drop(first);
+        if resume {
+            rig.s
+                .ticket_keys()
+                .open(credential.ticket(), rig.now)
+                .expect("credential remains valid through the stall");
+            let (mut back, wire) = returning_with(&rig.net, home(5001), ticket, &credential);
+            let sent = rig.connect(&mut back, &wire);
+            assert_eq!((back.peer_id(), sent), (Some(peer), 1));
+            assert_eq!(rig.s.totals().resumed_one_rtt, 1);
+            assert_eq!(rig.s.peer_timeout(peer), PeerTimeout::Default);
+            assert_eq!(rig.s.dormant_peers().count(), 0);
+        } else {
+            rig.now += grace_ms;
+            rig.serve();
+            assert_eq!(rig.s.dormant_peers().count(), 0);
+            assert!(!rig.s.session().is_full());
+            assert_eq!(rig.s.totals().dormant_expired, 1);
+        }
+    }
+}
+
+#[test]
+fn peer_timeout_never_does_not_extend_resumption_credential_lifetime() {
+    use regia_net::PeerTimeout;
+    let mut rig = Rig::new(|config| {
+        config.max_peers = 1;
+        config.resume_grace_ms = 1_000;
+    });
+    let (first, _, peer) = rig.joined(home(5000));
+    let credential = first.resumption().expect("credential");
+    let ticket = first.resume_ticket();
+    assert!(rig.s.set_peer_timeout(peer, PeerTimeout::Never));
+    rig.now += 60_000;
+    rig.serve();
+    assert!(rig.s.session().peer(peer).is_some());
+    assert!(matches!(
+        rig.s.ticket_keys().open(credential.ticket(), rig.now),
+        Err(ResumeRefusal::KeyRetired)
+    ));
+    assert!(rig.s.drop_quietly(peer, DisconnectReason::Timeout));
+    drop(first);
+    let (mut back, wire) = returning_with(&rig.net, home(5001), ticket, &credential);
+    let sent = rig.connect(&mut back, &wire);
+    assert_eq!((back.peer_id(), sent), (Some(peer), 3));
+    assert_eq!(rig.s.resume_refusals(ResumeRefusal::KeyRetired), 1);
+    assert_eq!(rig.s.totals().resumed_one_rtt, 0);
+    assert_eq!(rig.s.peer_timeout(peer), PeerTimeout::Default);
+    assert_eq!(rig.s.dormant_peers().count(), 0);
+    assert_eq!(rig.s.session().len(), 1);
+}

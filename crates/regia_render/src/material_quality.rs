@@ -390,6 +390,58 @@ pub fn prewarm_material_quality(
     };
 }
 
+/// The level a texture view draws schemes at, when it differs from the level the window's frame
+/// drew at ([`crate::TextureViewSettings::material_level`]); `None` when the view keeps the
+/// frame's materials.
+pub(crate) fn view_level(
+    settings: &crate::TextureViewSettings,
+    renderer: &FrameRenderer,
+    profile: Option<&RenderProfile>,
+) -> Option<MaterialQualityLevel> {
+    let want = settings.material_level?;
+    let (frame_level, _) = effective_level(Some(renderer), profile);
+    (want != frame_level).then_some(want)
+}
+
+/// Points the schemed meshes of one texture view's `meshes` at the slot `level` resolves to, for
+/// that view only: the extracted frame (and the window) keep their materials. `scheme_of` gives the
+/// scheme of an extracted mesh's entity. Returns how many meshes changed material.
+pub(crate) fn swap_view_materials<'a>(
+    meshes: &mut [FrameMesh<'a>],
+    extracted: &ExtractedFrame,
+    scheme_of: impl Fn(Entity) -> Option<&'a MaterialScheme>,
+    level: MaterialQualityLevel,
+) -> u32 {
+    // One hash lookup per extracted mesh, per view that asks for its own level.
+    let _span = tracing::debug_span!("swap_view_materials").entered();
+    // Object key (as `frame_scene` derives it) -> the material and its registry key.
+    let mut by_key: HashMap<u64, (&'a Arc<CpuMaterial>, u64)> = HashMap::new();
+    let mut keys: HashMap<*const CpuMaterial, u64> = HashMap::new();
+    for mesh in &extracted.meshes {
+        let Some((_, material)) = scheme_of(mesh.entity).and_then(|scheme| scheme.resolve(level)) else {
+            continue;
+        };
+        let key = *keys
+            .entry(Arc::as_ptr(material))
+            .or_insert_with(|| crate::runtime::material_key(material));
+        by_key.insert(mesh.entity.to_bits() ^ mesh.object_key_xor, (material, key));
+    }
+    if by_key.is_empty() {
+        return 0;
+    }
+    let mut swapped = 0u32;
+    for mesh in meshes.iter_mut() {
+        if let Some(&(material, key)) = by_key.get(&mesh.object_key)
+            && mesh.material_key != key
+        {
+            mesh.material = material.as_ref();
+            mesh.material_key = key;
+            swapped += 1;
+        }
+    }
+    swapped
+}
+
 impl FrameRenderer {
     /// Sets the level [`MaterialScheme`]s draw at (high by default). The next extracted frame
     /// draws each schemed mesh with the slot [`MaterialScheme::resolve`] picks; a level whose

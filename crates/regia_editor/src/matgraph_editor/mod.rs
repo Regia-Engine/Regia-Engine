@@ -80,6 +80,7 @@ use serde::{Deserialize, Serialize};
 use regia_ecs::prelude::*;
 use regia_matgraph::{FunctionSource, MaterialFunction, MaterialGraph, MaterialInstance};
 
+use crate::atomic_write::{CheckedSaveError, DiskBase, save_checked};
 use crate::command::{EditorCommand, UndoStack};
 
 pub use model::{
@@ -130,7 +131,7 @@ pub fn read_layout(graph: &Path) -> BTreeMap<String, [f32; 2]> {
 #[must_use]
 pub fn read_layout_file(graph: &Path) -> GraphLayoutFile {
     let finite = |p: &[f32; 2]| p.iter().all(|v| v.is_finite());
-    std::fs::read_to_string(layout_path(graph))
+    regia_agent::confined_fs::read_to_string(layout_path(graph))
         .ok()
         .and_then(|t| ron::from_str::<GraphLayoutFile>(&t).ok())
         .filter(|l| l.format_version <= LAYOUT_FORMAT_VERSION)
@@ -165,6 +166,38 @@ pub fn layout_file_of(doc: &MatGraphDoc) -> GraphLayoutFile {
     }
 }
 
+/// The files a document was read from or last written to, with their bytes then: a save over
+/// one that holds other bytes now is refused (the conflict check of [`crate::atomic_write`],
+/// ADR-8691).
+#[derive(Clone, Debug)]
+struct DocDisk {
+    main: DiskBase,
+    /// The layout sidecar (`None`: it could not be read, or the document has none).
+    layout: Option<DiskBase>,
+}
+
+impl DocDisk {
+    /// The files at `path` as they are now (`None` when the main file cannot be read).
+    fn read(path: &Path) -> Option<Self> {
+        Some(Self {
+            main: DiskBase::read(path).ok()?,
+            layout: DiskBase::read(&layout_path(path)).ok(),
+        })
+    }
+}
+
+/// Why a checked save did not write, for the toast and the agent's error.
+fn save_refusal(error: CheckedSaveError) -> String {
+    match error {
+        CheckedSaveError::Conflict { path } => format!(
+            "{} changed on disk since it was opened or saved; nothing was written (save as another path \
+             to keep your edits, or open the file again to drop them)",
+            path.display()
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// Saves go through the shared [`crate::atomic_write`] helper: a process-unique temp file
 /// (`x.matgraph.ron.<pid>.<serial>.tmp`) next to the target, then a rename, with the temp
 /// removed on every failure path and a held/read-only destination retried on Windows
@@ -189,6 +222,7 @@ struct Tab {
     path: Option<PathBuf>,
     doc: MatGraphDoc,
     saved: Option<MatGraphDoc>,
+    disk: Option<DocDisk>,
     session: u64,
     context: Option<FunctionContext>,
     parent_path: Option<PathBuf>,
@@ -209,6 +243,14 @@ pub struct TabInfo {
     pub dirty: bool,
     /// The active tab.
     pub active: bool,
+}
+
+/// Whether `doc` is a graph with nothing in it but its name: no nodes, layers, declarations,
+/// outputs, changed shading, comments or reroutes.
+fn is_blank_graph(doc: &MatGraphDoc) -> bool {
+    matches!(doc.mode, DocMode::Graph)
+        && doc.graph == MaterialGraph::new(doc.graph.name.clone())
+        && doc.notes == model::LayoutNotes::default()
 }
 
 /// What kind of document `doc` is, as the tabs and the agent name it.
@@ -232,6 +274,8 @@ pub struct MatGraphEditor {
     pub doc: MatGraphDoc,
     /// The document as last opened or saved (`None`: never saved).
     saved: Option<MatGraphDoc>,
+    /// The files behind `path` as last read or written.
+    disk: Option<DocDisk>,
     /// Bumped by every document change (the canvas and the diagnostics key on it).
     pub revision: u64,
     /// Which document is open: a fresh number for every document opened or started. Undo
@@ -297,6 +341,11 @@ pub struct PreviewSource {
 }
 
 impl MatGraphEditor {
+    /// The open document's identity in the undo history ([`crate::command::HistoryScope`]).
+    pub(crate) fn history_session(&self) -> u64 {
+        self.session
+    }
+
     /// Whether the document differs from the file.
     #[must_use]
     pub fn dirty(&self) -> bool {
@@ -305,12 +354,10 @@ impl MatGraphEditor {
 
     /// Whether this document should be listed and written on Save and exit.
     ///
-    /// An empty new graph (never saved, no nodes) is not work yet: opening the panel and
-    /// closing the editor must not prompt for it.
+    /// A new graph nobody has edited (never saved, no content) is not work yet: opening the
+    /// panel and closing the editor must not prompt for it.
     fn needs_save(session: u64, doc: &MatGraphDoc, saved: &Option<MatGraphDoc>) -> bool {
-        session > 0
-            && saved.as_ref() != Some(doc)
-            && !(saved.is_none() && matches!(doc.mode, DocMode::Graph) && doc.graph.nodes.is_empty())
+        session > 0 && saved.as_ref() != Some(doc) && !(saved.is_none() && is_blank_graph(doc))
     }
 
     /// Close-prompt labels for every open graph, function or instance that is not on disk.
@@ -381,7 +428,7 @@ impl MatGraphEditor {
     /// the file, and it is not a new graph that is still empty.
     #[must_use]
     pub fn has_unsaved_work(&self) -> bool {
-        self.is_open() && self.dirty() && (self.saved.is_some() || !self.doc.graph.nodes.is_empty())
+        self.is_open() && Self::needs_save(self.session, &self.doc, &self.saved)
     }
 
     /// Whether a document is open (opened, or started with [`Self::new_graph`]).
@@ -614,7 +661,7 @@ impl MatGraphEditor {
             return None;
         };
         let context = self.context.as_ref().filter(|c| c.path.is_none())?;
-        let text = std::fs::read_to_string(self.path.as_ref()?).ok()?;
+        let text = regia_agent::confined_fs::read_to_string(self.path.as_ref()?).ok()?;
         let saved = MaterialFunction::from_ron(&text).ok()?;
         let live = meta.to_function(&self.doc.graph.nodes);
         let mut graph = context.graph.clone();
@@ -656,7 +703,7 @@ impl MatGraphEditor {
             return Ok(PreviewSource { graph, dir });
         }
         if let Some(path) = self.context.as_ref().and_then(|c| c.path.clone()) {
-            let text = std::fs::read_to_string(&path)
+            let text = regia_agent::confined_fs::read_to_string(&path)
                 .map_err(|e| format!("cannot read the calling graph {}: {e}", path.display()))?;
             let graph = MaterialGraph::from_ron(&text)
                 .map_err(|e| format!("cannot load the calling graph {}: {e}", path.display()))?;
@@ -707,7 +754,8 @@ impl MatGraphEditor {
             let mut base_graph = model::with_live_functions(&self.doc.graph, dir.as_deref(), root, &live);
             let mut read = |path: &str| -> Result<String, String> {
                 let full = model::graph_file_path(dir.as_deref(), root, path)?;
-                std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))
+                regia_agent::confined_fs::read_to_string(&full)
+                    .map_err(|e| format!("{}: {e}", full.display()))
             };
             base_graph
                 .resolve_function_files(&mut read)
@@ -738,7 +786,7 @@ impl MatGraphEditor {
         let mut base_graph = model::with_live_functions(&self.doc.graph, dir.as_deref(), root, &live);
         let mut read = |path: &str| -> Result<String, String> {
             let full = model::graph_file_path(dir.as_deref(), root, path)?;
-            std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))
+            regia_agent::confined_fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))
         };
         base_graph
             .resolve_function_files(&mut read)
@@ -806,12 +854,21 @@ impl MatGraphEditor {
     fn reset_document(&mut self, doc: MatGraphDoc, path: Option<PathBuf>, saved: bool) {
         self.saved = saved.then(|| doc.clone());
         self.doc = doc;
+        self.disk = path.as_deref().and_then(DocDisk::read);
         self.path = path;
         self.session = self.next_session();
         self.revision += 1;
         self.context = None;
         self.parent_path = None;
         self.ui = panel::PanelState::default();
+    }
+
+    /// Makes `text`, the bytes the document was parsed from, what a save compares the file at
+    /// `path` with.
+    fn opened_bytes(&mut self, path: &Path, text: String) {
+        if let Some(disk) = &mut self.disk {
+            disk.main = DiskBase::new(path, text.into_bytes());
+        }
     }
 
     /// Starts a new, empty graph (saved to `path` later).
@@ -835,8 +892,8 @@ impl MatGraphEditor {
     ///
     /// The file cannot be read or parsed.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let graph =
             MaterialGraph::from_ron(&text).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
         self.reset_document(
@@ -844,6 +901,7 @@ impl MatGraphEditor {
             Some(path.to_path_buf()),
             true,
         );
+        self.opened_bytes(path, text);
         self.toast = format!("opened {}", path.display());
         Ok(())
     }
@@ -881,8 +939,8 @@ impl MatGraphEditor {
     ///
     /// The file cannot be read or parsed.
     pub fn open_function(&mut self, path: &Path, context: Option<FunctionContext>) -> Result<(), String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let function =
             MaterialFunction::from_ron(&text).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
         self.reset_document(
@@ -893,6 +951,7 @@ impl MatGraphEditor {
             Some(path.to_path_buf()),
             true,
         );
+        self.opened_bytes(path, text);
         self.context = context;
         self.toast = format!("opened function {}", path.display());
         Ok(())
@@ -906,11 +965,13 @@ impl MatGraphEditor {
     ///
     /// Either file cannot be read or parsed.
     pub fn open_instance(&mut self, path: &Path, parent: &Path) -> Result<(), String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = regia_agent::confined_fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let instance =
             MaterialInstance::from_ron(&text).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
-        self.open_instance_doc(Some(path.to_path_buf()), instance, parent, true)
+        self.open_instance_doc(Some(path.to_path_buf()), instance, parent, true)?;
+        self.opened_bytes(path, text);
+        Ok(())
     }
 
     /// Starts a new instance of `parent` (no overrides), saved to `path` later. `reference` is
@@ -957,9 +1018,13 @@ impl MatGraphEditor {
     /// `.matinst.ron` alone (never its parent). A document with compile errors is saved too
     /// (the toast says so). Returns the path.
     ///
+    /// Saving over the open file is refused, before anything is written, while the file or its
+    /// layout sidecar holds other bytes than this document read or last wrote; another `path`
+    /// is not checked.
+    ///
     /// # Errors
     ///
-    /// No path, or a write failed.
+    /// No path, a file changed on disk, or a write failed.
     pub fn save(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
         let path = path
             .map(Path::to_path_buf)
@@ -973,13 +1038,42 @@ impl MatGraphEditor {
                 .map_err(|e| e.to_string())?,
             DocMode::Instance(instance) => instance.to_ron().map_err(|e| e.to_string())?,
         };
-        write_atomic(&path, &text)?;
-        if !matches!(self.doc.mode, DocMode::Instance(_)) {
+        let layout = if matches!(self.doc.mode, DocMode::Instance(_)) {
+            None
+        } else {
             let layout = layout_file_of(&self.doc);
             let layout_text =
                 ron::ser::to_string_pretty(&layout, regia_core::ron_pretty()).map_err(|e| e.to_string())?;
-            write_atomic(&layout_path(&path), &layout_text)?;
+            Some((layout_path(&path), layout_text))
+        };
+        let same_file = |a: &Path, b: &Path| crate::logic_graph_editor::usages::same_file(a, b);
+        let layout_base = self.disk.as_ref().and_then(|d| d.layout.clone());
+        if let (Some((file, _)), Some(base)) = (&layout, &layout_base)
+            && same_file(file, &base.path)
+            && base.changed_on_disk()
+        {
+            return Err(save_refusal(CheckedSaveError::Conflict { path: file.clone() }));
         }
+        let main_base = self.disk.as_ref().map(|d| &d.main);
+        let main = save_checked(&path, main_base, Some(text.as_bytes()), false)
+            .map_err(save_refusal)?
+            .base;
+        let layout = match layout {
+            None => None,
+            Some((file, text)) => {
+                match save_checked(&file, layout_base.as_ref(), Some(text.as_bytes()), false) {
+                    Ok(saved) => Some(saved.base),
+                    Err(error) => {
+                        // The main file is this document's own write now, not someone else's.
+                        if let Some(disk) = self.disk.as_mut().filter(|d| same_file(&d.main.path, &path)) {
+                            disk.main = main;
+                        }
+                        return Err(save_refusal(error));
+                    }
+                }
+            }
+        };
+        self.disk = Some(DocDisk { main, layout });
         if matches!(self.doc.mode, DocMode::Function(_)) {
             // Graphs calling this file may have a new signature to show.
             self.files_epoch += 1;
@@ -1000,6 +1094,7 @@ impl MatGraphEditor {
             path: self.path.take(),
             doc: std::mem::take(&mut self.doc),
             saved: self.saved.take(),
+            disk: self.disk.take(),
             session: std::mem::take(&mut self.session),
             context: self.context.take(),
             parent_path: self.parent_path.take(),
@@ -1012,6 +1107,7 @@ impl MatGraphEditor {
         self.path = tab.path;
         self.doc = tab.doc;
         self.saved = tab.saved;
+        self.disk = tab.disk;
         self.session = tab.session;
         self.context = tab.context;
         self.parent_path = tab.parent_path;
@@ -1080,6 +1176,31 @@ impl MatGraphEditor {
         let tab = self.parked.remove(index.min(self.parked.len().saturating_sub(1)));
         self.active_tab = index;
         self.put_active(tab);
+        Ok(())
+    }
+
+    /// Makes the tab of the never-saved graph that holds a shared-value node `node` active and
+    /// frames the node.
+    fn show_untitled_node(&mut self, node: &str) -> Result<(), String> {
+        let holds = |path: &Option<PathBuf>, doc: &MatGraphDoc| {
+            path.is_none()
+                && matches!(doc.mode, DocMode::Graph)
+                && matches!(
+                    doc.graph.nodes.get(node),
+                    Some(regia_matgraph::Node::SharedParam { .. })
+                )
+        };
+        if !(self.is_open() && holds(&self.path, &self.doc)) {
+            let parked = self
+                .parked
+                .iter()
+                .position(|t| holds(&t.path, &t.doc))
+                .ok_or_else(|| format!("no open unsaved graph has the shared-value node `{node}`"))?;
+            // The active tab sits between the parked ones.
+            let shift = usize::from(self.is_open() && parked >= self.active_tab);
+            self.select_tab(parked + shift)?;
+        }
+        self.select_and_frame(node);
         Ok(())
     }
 
@@ -1215,7 +1336,7 @@ pub struct MatGraphEdit {
     after: MatGraphDoc,
     /// Files the edit wrote besides the document (a collapse into a `.matfunc.ron`): undo
     /// puts back their bytes before the edit (or removes a file the edit created), redo
-    /// writes them again.
+    /// writes them again. A file someone changed since is left alone ([`FileWrite`]).
     files: Vec<FileWrite>,
 }
 
@@ -1234,14 +1355,31 @@ impl FileWrite {
     /// A write of `after` to `path`, remembering what is there now.
     #[must_use]
     pub fn new(path: PathBuf, after: Vec<u8>) -> Self {
-        let before = std::fs::read(&path).ok();
+        let before = regia_agent::confined_fs::read(&path).ok();
         Self { path, before, after }
     }
 
-    fn put(&self, bytes: Option<&[u8]>) -> Result<(), String> {
-        match bytes {
-            Some(bytes) => write_atomic(&self.path, &String::from_utf8_lossy(bytes)),
-            None => match std::fs::remove_file(&self.path) {
+    /// Puts the file in its state before (`undo`) or after the edit. A file that already is in
+    /// that state is not touched, and one that is in neither state was changed by someone else
+    /// since: it is left alone and the error says so.
+    fn put(&self, undo: bool) -> Result<(), String> {
+        let (before, after) = (self.before.as_deref(), Some(self.after.as_slice()));
+        let (from, to) = if undo { (after, before) } else { (before, after) };
+        let current = DiskBase::read(&self.path)?;
+        if current.bytes.as_deref() == to {
+            return Ok(());
+        }
+        if current.bytes.as_deref() != from {
+            return Err(format!(
+                "{} changed on disk since the edit, left alone",
+                self.path.display()
+            ));
+        }
+        match to {
+            Some(bytes) => save_checked(&self.path, Some(&current), Some(bytes), false)
+                .map(|_| ())
+                .map_err(save_refusal),
+            None => match crate::atomic_write::remove_file(&self.path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(format!("cannot remove {}: {e}", self.path.display())),
@@ -1258,25 +1396,23 @@ impl MatGraphEdit {
             return;
         }
         editor.revision += 1;
-        let mut wrote = false;
-        for file in files {
-            let bytes = if undo {
-                file.before.as_deref()
-            } else {
-                Some(file.after.as_slice())
-            };
-            if let Err(e) = file.put(bytes) {
-                editor.toast = e;
-            }
-            wrote = true;
+        let failed: Vec<String> = files.iter().filter_map(|f| f.put(undo).err()).collect();
+        if !failed.is_empty() {
+            editor.toast = failed.join("; ");
         }
-        if wrote {
+        if !files.is_empty() {
             editor.files_epoch += 1;
         }
     }
 }
 
 impl EditorCommand for MatGraphEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::session(
+            crate::command::scope::MATERIAL_GRAPH,
+            self.session,
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         Self::set(world, self.session, &self.after, &self.files, false);
     }
@@ -1377,7 +1513,7 @@ pub fn edit_with_files<R>(
     after.check_mode_change(&before)?;
     let files = files();
     for file in &files {
-        file.put(Some(&file.after))?;
+        file.put(false)?;
     }
     let mut command = MatGraphEdit {
         label: label.to_string(),
@@ -1387,7 +1523,7 @@ pub fn edit_with_files<R>(
         after,
         files,
     };
-    command.apply(world);
+    command.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
@@ -1534,11 +1670,14 @@ pub fn collapse_selection(
 }
 
 /// Where a new function file goes: next to the graph when the graph has a folder, else under
-/// the project's `assets/` (the path rule of [`model::graph_file_path`]).
+/// the project's `assets/` (the path rule of [`model::graph_file_path`]). A path that starts with
+/// `assets/` names the project's folder, not one next to the graph.
 fn function_file_target(dir: Option<&Path>, root: Option<&Path>, rel: &str) -> Result<PathBuf, String> {
     let resolved = model::graph_file_path(dir, root, rel)?;
+    let normalized = rel.replace('\\', "/");
+    let in_project = root.is_some() && normalized.starts_with("assets/");
     Ok(match dir {
-        Some(dir) if !resolved.exists() => dir.join(rel.replace('\\', "/")),
+        Some(dir) if !in_project && !resolved.exists() => dir.join(normalized),
         _ => resolved,
     })
 }
@@ -1557,7 +1696,8 @@ pub fn function_definition(
         Some(FunctionSource::Inline(f)) => Ok((f.clone(), None)),
         Some(FunctionSource::File(rel)) => {
             let full = model::graph_file_path(dir.as_deref(), editor.root.as_deref(), rel)?;
-            let text = std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+            let text = regia_agent::confined_fs::read_to_string(&full)
+                .map_err(|e| format!("{}: {e}", full.display()))?;
             let f = MaterialFunction::from_ron(&text).map_err(|e| format!("{}: {e}", full.display()))?;
             Ok((f, Some(full)))
         }
@@ -1739,6 +1879,153 @@ pub fn search_add(
     })
 }
 
+/// Splices `kind` into the wire from `source` into `slot` of `target` ([`search::splice_wired`]);
+/// one undo step. `target` `None` is the surface sink. Returns the new node's name.
+///
+/// # Errors
+///
+/// As [`search::splice_wired`].
+pub fn splice_add(
+    world: &mut World,
+    kind: &str,
+    pos: [f32; 2],
+    source: &str,
+    target: Option<&str>,
+    slot: &str,
+) -> Result<String, String> {
+    let kind = kind.to_string();
+    let source = source.to_string();
+    let target = target.map(str::to_string);
+    let slot = slot.to_string();
+    edit(world, "splice node", None, move |d| {
+        search::splice_wired(d, &kind, pos, &source, target.as_deref(), &slot)
+    })
+}
+
+/// Moves one wire onto another pin ([`search::relink_wired`]); one undo step.
+/// `None` is the surface sink.
+///
+/// # Errors
+///
+/// As [`search::relink_wired`].
+pub fn relink_wire(
+    world: &mut World,
+    old_target: Option<&str>,
+    old_slot: &str,
+    new_source: &str,
+    new_target: Option<&str>,
+    new_slot: &str,
+) -> Result<(), String> {
+    let old_target = old_target.map(str::to_string);
+    let old_slot = old_slot.to_string();
+    let new_source = new_source.to_string();
+    let new_target = new_target.map(str::to_string);
+    let new_slot = new_slot.to_string();
+    edit(world, "relink wire", None, move |d| {
+        search::relink_wired(
+            d,
+            old_target.as_deref(),
+            &old_slot,
+            &new_source,
+            new_target.as_deref(),
+            &new_slot,
+        )
+    })
+}
+
+/// Drops a texture or a `.matfunc.ron` onto the open graph as one undo step.
+///
+/// A texture adds a texture declaration, a `TexCoord` and a `Sample`. A material function adds
+/// a file function and a `Call`. An instance refuses: its graph belongs to the parent.
+///
+/// # Errors
+///
+/// [`model::READ_ONLY`] on an instance, or a name the graph cannot store.
+pub fn apply_content_drop(world: &mut World, path: &str) -> Result<(), String> {
+    let path = path.to_string();
+    edit(world, "drop asset", None, move |d| drop_asset(d, &path))
+}
+
+/// The document change behind [`apply_content_drop`].
+pub(crate) fn drop_asset(doc: &mut MatGraphDoc, path: &str) -> Result<(), String> {
+    if matches!(doc.mode, DocMode::Instance(_)) {
+        return Err(format!(
+            "{}this is an instance: the graph belongs to its parent; open the parent to edit it, or override its parameters, textures and switches",
+            model::READ_ONLY
+        ));
+    }
+    if path.to_ascii_lowercase().ends_with(".matfunc.ron") {
+        let key = unique_drop_token(doc, &drop_stem(path));
+        doc.graph
+            .functions
+            .insert(key.clone(), FunctionSource::File(path.to_string()));
+        doc.add_node(
+            None,
+            regia_matgraph::Node::Call {
+                function: key,
+                args: BTreeMap::new(),
+                output: None,
+            },
+            Some([0.0, 0.0]),
+        )?;
+    } else {
+        let name = unique_drop_token(doc, &drop_stem(path));
+        doc.graph.textures.push(regia_matgraph::TextureDecl {
+            name: name.clone(),
+            path: path.to_string(),
+            color_space: regia_matgraph::ColorSpace::Srgb,
+        });
+        let uv = doc.add_node(None, regia_matgraph::Node::TexCoord, Some([0.0, 0.0]))?;
+        doc.add_node(
+            None,
+            regia_matgraph::Node::Sample {
+                texture: name,
+                uv,
+                lod: None,
+            },
+            Some([220.0, 0.0]),
+        )?;
+    }
+    Ok(())
+}
+
+fn drop_stem(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name).to_string()
+}
+
+fn unique_drop_token(doc: &MatGraphDoc, raw: &str) -> String {
+    let mut base: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if base.is_empty() || base.starts_with(|c: char| c.is_ascii_digit()) {
+        base = format!("tex_{base}");
+    }
+    base.truncate(48);
+    if base.is_empty() {
+        base = "tex".into();
+    }
+    let taken = |name: &str| {
+        doc.graph.nodes.contains_key(name)
+            || doc.graph.textures.iter().any(|texture| texture.name == name)
+            || doc.graph.functions.contains_key(name)
+    };
+    if !taken(&base) && model::valid_node_name(&base) {
+        return base;
+    }
+    for n in 2..1000 {
+        let suffix = format!("_{n}");
+        let room = 48usize.saturating_sub(suffix.len());
+        let mut candidate: String = base.chars().take(room).collect();
+        candidate.push_str(&suffix);
+        if !taken(&candidate) && model::valid_node_name(&candidate) {
+            return candidate;
+        }
+    }
+    doc.fresh_name("tex")
+}
+
 /// What [`apply_to_selection`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyReport {
@@ -1822,9 +2109,8 @@ fn assign_material(world: &mut World, owners: &[Entity], rel: &str) -> Result<()
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut group = crate::command::CommandGroup::new(format!("Apply {rel}"));
-    for mut command in commands {
-        command.apply(world);
-        group.push(Box::new(command));
+    for command in commands {
+        crate::command::apply_next(world, &mut group.commands, Box::new(command));
     }
     world
         .get_resource_or_insert_with(UndoStack::new)
@@ -1855,7 +2141,8 @@ pub fn context_of_open_graph(editor: &MatGraphEditor) -> Option<FunctionContext>
 ///
 /// The file cannot be read or parsed.
 pub fn context_from_file(path: &Path, root: Option<&Path>) -> Result<FunctionContext, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = regia_agent::confined_fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let graph = MaterialGraph::from_ron(&text).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
     let graph = model::resolved(&graph, path.parent(), root).unwrap_or(graph);
     Ok(FunctionContext {
@@ -2324,5 +2611,290 @@ mod tests {
         editor.path = Some(PathBuf::from("elsewhere/g.matgraph.ron"));
         let _ = editor.diagnostics();
         assert_eq!(regia_matgraph::thread_compile_count(), before + 3);
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_material_splice_is_one_undo() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        world
+            .get_resource_or_insert_with(MatGraphEditor::default)
+            .new_graph(None);
+        edit(&mut world, "fixture", None, |d| {
+            d.add_node(Some("k"), regia_matgraph::Node::Float(0.5), Some([0.0, 0.0]))?;
+            d.add_node(
+                Some("s"),
+                regia_matgraph::Node::Saturate(String::new()),
+                Some([220.0, 0.0]),
+            )?;
+            d.connect("k", "s", "x")?;
+            Ok(())
+        })
+        .expect("fixture");
+        let depth = world.resource::<UndoStack>().undo_depth();
+        let name = splice_add(&mut world, "Mul", [100.0, 0.0], "k", Some("s"), "x").expect("splice");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert_eq!(
+            doc.graph.nodes[&name],
+            regia_matgraph::Node::Mul("k".into(), String::new())
+        );
+        assert_eq!(doc.graph.nodes["s"], regia_matgraph::Node::Saturate(name.clone()));
+        assert!(crate::command::undo_world(&mut world));
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert_eq!(doc.graph.nodes["s"], regia_matgraph::Node::Saturate("k".into()));
+        assert!(!doc.graph.nodes.contains_key(&name));
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_material_drop_is_one_undo() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        world
+            .get_resource_or_insert_with(MatGraphEditor::default)
+            .new_graph(None);
+        let depth = world.resource::<UndoStack>().undo_depth();
+        apply_content_drop(&mut world, "assets/stone.png").expect("texture");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert!(
+            doc.graph
+                .textures
+                .iter()
+                .any(|texture| { texture.name == "stone" && texture.path == "assets/stone.png" })
+        );
+        let sample = doc.graph.nodes.values().find_map(|node| match node {
+            regia_matgraph::Node::Sample { texture, uv, lod } => Some((texture, uv, lod)),
+            _ => None,
+        });
+        let (texture, uv, lod) = sample.expect("sample");
+        assert_eq!(texture, "stone");
+        assert!(lod.is_none());
+        assert!(matches!(
+            doc.graph.nodes.get(uv),
+            Some(regia_matgraph::Node::TexCoord)
+        ));
+        assert!(crate::command::undo_world(&mut world));
+        assert!(world.resource::<MatGraphEditor>().doc.graph.textures.is_empty());
+
+        let depth = world.resource::<UndoStack>().undo_depth();
+        apply_content_drop(&mut world, "assets/lib/uv.matfunc.ron").expect("function");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert!(matches!(
+            doc.graph.functions.get("uv"),
+            Some(regia_matgraph::FunctionSource::File(path)) if path == "assets/lib/uv.matfunc.ron"
+        ));
+        assert!(doc.graph.nodes.values().any(|node| matches!(
+            node,
+            regia_matgraph::Node::Call { function, args, output }
+                if function == "uv" && args.is_empty() && output.is_none()
+        )));
+        assert!(crate::command::undo_world(&mut world));
+
+        world.resource_mut::<MatGraphEditor>().doc.mode =
+            DocMode::Instance(regia_matgraph::MaterialInstance::new("parent.matgraph.ron"));
+        let depth = world.resource::<UndoStack>().undo_depth();
+        let err = apply_content_drop(&mut world, "assets/stone.png").expect_err("instance");
+        assert!(err.starts_with(model::READ_ONLY), "{err}");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_material_relink_is_one_undo() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        world
+            .get_resource_or_insert_with(MatGraphEditor::default)
+            .new_graph(None);
+        edit(&mut world, "fixture", None, |d| {
+            d.add_node(Some("k"), regia_matgraph::Node::Float(0.5), Some([0.0, 0.0]))?;
+            d.add_node(
+                Some("s"),
+                regia_matgraph::Node::Saturate(String::new()),
+                Some([220.0, 0.0]),
+            )?;
+            d.add_node(
+                Some("t"),
+                regia_matgraph::Node::Saturate(String::new()),
+                Some([220.0, 80.0]),
+            )?;
+            d.connect("k", "s", "x")?;
+            Ok(())
+        })
+        .expect("fixture");
+        let depth = world.resource::<UndoStack>().undo_depth();
+        relink_wire(&mut world, Some("s"), "x", "k", Some("t"), "x").expect("relink");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert_eq!(
+            doc.graph.nodes["s"],
+            regia_matgraph::Node::Saturate(String::new())
+        );
+        assert_eq!(doc.graph.nodes["t"], regia_matgraph::Node::Saturate("k".into()));
+        assert!(crate::command::undo_world(&mut world));
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert_eq!(doc.graph.nodes["s"], regia_matgraph::Node::Saturate("k".into()));
+        assert_eq!(
+            doc.graph.nodes["t"],
+            regia_matgraph::Node::Saturate(String::new())
+        );
+    }
+
+    /// An untitled graph with anything in it (layers, declarations, comments) and an untitled
+    /// instance are work: the close prompt names them and opening another graph asks first.
+    #[test]
+    fn untitled_documents_without_nodes_count_as_unsaved_work() {
+        let mut editor = MatGraphEditor::default();
+        editor.new_graph(None);
+        assert!(!editor.has_unsaved_work(), "an untouched new graph is not work");
+        assert!(editor.unsaved_labels().is_empty());
+
+        let changes: [fn(&mut MatGraphDoc); 3] = [
+            |doc| {
+                doc.graph.layers.push(regia_matgraph::MaterialLayerSlot::new(
+                    "base",
+                    "assets/base.matlayer.ron",
+                ));
+            },
+            |doc| {
+                doc.graph.switches.push(regia_matgraph::SwitchDecl {
+                    name: "wet".into(),
+                    default: true,
+                    tiers: Default::default(),
+                });
+            },
+            |doc| {
+                doc.add_comment("todo", [0.0, 0.0], [10.0, 10.0])
+                    .expect("comment");
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut editor = MatGraphEditor::default();
+            editor.new_graph(None);
+            change(&mut editor.doc);
+            assert!(editor.has_unsaved_work(), "change {index}");
+            assert_eq!(editor.unsaved_labels().len(), 1, "change {index}");
+            assert!(editor.save_dirty_documents().is_err(), "change {index}");
+        }
+
+        // An instance of a layered parent (no nodes of its own).
+        let dir = temp_dir("untitled-instance");
+        let parent = dir.join("stack.matgraph.ron");
+        std::fs::write(&parent, MaterialGraph::new("stack").to_ron().expect("ron")).expect("parent");
+        let mut editor = MatGraphEditor::default();
+        editor
+            .new_instance(None, &parent, "stack.matgraph.ron")
+            .expect("instance");
+        assert!(editor.has_unsaved_work());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A graph file, or its layout sidecar, that changed on disk since it was read or written is
+    /// not overwritten by Save; the edits stay in the editor and Save as another path works.
+    #[test]
+    fn save_refuses_files_changed_on_disk() {
+        let dir = temp_dir("disk-conflict");
+        for external in ["g.matgraph.ron", "g.matgraph.layout.ron"] {
+            let path = dir.join("g.matgraph.ron");
+            let mut editor = MatGraphEditor::default();
+            editor.new_graph(Some(path.clone()));
+            editor
+                .doc
+                .add_node(Some("a"), regia_matgraph::Node::Float(1.0), None)
+                .expect("add");
+            editor.save(None).expect("first save");
+            editor.save(None).expect("the editor's own write is no conflict");
+            // A parked tab keeps what it read, and so does an opened file.
+            editor.open_tab();
+            editor.open(&path).expect("open");
+            editor.close_tab();
+
+            let target = dir.join(external);
+            let other = path.with_file_name(if external == "g.matgraph.ron" {
+                "g.matgraph.layout.ron"
+            } else {
+                "g.matgraph.ron"
+            });
+            let kept = std::fs::read(&other).expect("other file");
+            std::fs::write(&target, "// external edit\n").expect("external");
+            editor
+                .doc
+                .add_node(Some("b"), regia_matgraph::Node::Float(2.0), None)
+                .expect("add");
+            let err = editor.save(None).expect_err("conflict");
+            assert!(err.contains("changed on disk"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&target).expect("read"),
+                "// external edit\n",
+                "{external} is kept"
+            );
+            assert_eq!(std::fs::read(&other).expect("read"), kept, "nothing was written");
+            assert!(editor.dirty() && editor.doc.graph.nodes.contains_key("b"));
+            let copy = dir.join("copy.matgraph.ron");
+            editor.save(Some(&copy)).expect("save as");
+            assert!(!editor.dirty());
+            std::fs::remove_file(&path).expect("reset");
+            std::fs::remove_file(layout_path(&path)).expect("reset layout");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Undo and redo of an edit that wrote a function file leave the file alone when someone
+    /// changed it since, and still move the document.
+    #[test]
+    fn undo_of_a_file_edit_keeps_an_external_change() {
+        let dir = temp_dir("undo-file");
+        let file = dir.join("wear.matfunc.ron");
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let write = FileWrite::new(file.clone(), b"made".to_vec());
+        edit_with_files(
+            &mut world,
+            "collapse",
+            None,
+            |d| {
+                d.add_node(Some("a"), regia_matgraph::Node::Float(1.0), None)
+                    .map(|_| ())
+            },
+            move || vec![write],
+        )
+        .expect("edit");
+        assert_eq!(std::fs::read(&file).expect("read"), b"made");
+        // Untouched, undo removes the file it created and redo writes it again.
+        crate::command::undo_world(&mut world);
+        assert!(!file.exists());
+        crate::command::redo_world(&mut world);
+        assert_eq!(std::fs::read(&file).expect("read"), b"made");
+
+        std::fs::write(&file, b"external").expect("external");
+        crate::command::undo_world(&mut world);
+        assert_eq!(std::fs::read(&file).expect("kept on undo"), b"external");
+        let editor = world.resource::<MatGraphEditor>();
+        assert!(editor.doc.graph.nodes.is_empty(), "the document is undone");
+        assert!(editor.toast.contains("changed on disk"), "{}", editor.toast);
+        crate::command::redo_world(&mut world);
+        assert_eq!(std::fs::read(&file).expect("kept on redo"), b"external");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new function file named under `assets/` goes to the project's `assets/`, not to a second
+    /// `assets/` next to the graph; a bare name still goes next to the graph.
+    #[test]
+    fn function_file_target_does_not_duplicate_the_assets_folder() {
+        let dir = temp_dir("func-target");
+        let materials = dir.join("assets/materials");
+        std::fs::create_dir_all(&materials).expect("dirs");
+        let target = |rel: &str| function_file_target(Some(&materials), Some(&dir), rel).expect(rel);
+        assert_eq!(
+            target("assets/fx/wear.matfunc.ron"),
+            dir.join("assets/fx/wear.matfunc.ron")
+        );
+        assert_eq!(target("wear.matfunc.ron"), materials.join("wear.matfunc.ron"));
+        assert_eq!(
+            function_file_target(Some(&materials), None, "assets/wear.matfunc.ron").expect("no project"),
+            materials.join("assets/wear.matfunc.ron")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

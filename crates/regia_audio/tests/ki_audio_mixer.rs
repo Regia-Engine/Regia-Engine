@@ -263,9 +263,9 @@ fn ki_au_019_replacing_the_layout_drops_deleted_snapshots() {
 
 /// FNV-1a 64 of the patched `stream_manager.rs` (`vendor/kira/REGIA-PATCHES.md`). A kira upgrade
 /// that drops the patch changes these bytes: re-apply the patch, then update this value. The value
-/// covers patches 1-4 (patch 4: ADR-8784; ADR-11459) and patch 6 (the stream-thread hook,
-/// ADR-12393).
-const PATCHED_STREAM_MANAGER_FNV1A: u64 = 0x3b77_f3b8_1135_cd18;
+/// covers patches 1-4 (patch 4: ADR-8784; ADR-11459), patch 6 (the stream-thread hook,
+/// ADR-12393) and patch 8 (the stream thread ends before `stop` returns, ADR-16176).
+const PATCHED_STREAM_MANAGER_FNV1A: u64 = 0x6e33_88e8_59b0_7a1c;
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {

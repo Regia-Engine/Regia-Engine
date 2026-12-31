@@ -51,6 +51,41 @@ Planning compares every mode in the orientation of the monitor's desktop (`choos
 panel lists its native mode in panel orientation (the Steam Deck under Xwayland: desktop 1280x800, native mode
 800x1280, the emulated modes landscape), so on a landscape desktop a portrait mode is compared turned.
 
+## The output size before the switch
+
+`regia_platform::FullscreenOutputs` answers the size in physical pixels the next fullscreen switch will give
+(ADR-20134), so a game sizes its render targets once, before it switches. It is filled with `Monitors` when the
+primary window opens, so a `Startup` system can read it. A 3840x2160 monitor at 150 percent answers 3840x2160: the
+size is physical already, never multiply or divide it by the scale factor.
+
+<!-- ignore-reason: a system of the game's app, shown without the plugin that adds it -->
+```rust,ignore
+fn size_targets(monitors: Res<Monitors>, outputs: Res<FullscreenOutputs>, mut targets: ResMut<MyTargets>) {
+    // The primary window's next borderless switch, without a monitor selector.
+    match outputs.next_size(&monitors, WindowMode::BorderlessFullscreen, None) {
+        Ok(size) => targets.allocate(size.physical_size),
+        Err(code) => tracing::warn!("no fullscreen size: {code}"),
+    }
+}
+```
+
+- `next_size(&monitors, mode, selector)` plans the switch as the window layer does: `mode` is borderless or
+  exclusive, `selector` the window's `monitor`. `size_on(&monitors, index, mode)` answers for one monitor.
+- `OutputSize` has `monitor`, `monitor_name`, `physical_size`, `scale_factor`, `logical_size()`, `video_mode` (the
+  mode an exclusive switch sets) and `note` (why the switch differs from the request, such as
+  `exclusive_unavailable_wayland`).
+- An exclusive size is the closest mode the monitor offers, in the desktop's orientation. If the OS refuses that mode
+  at the switch (`exclusive_mode_refused`), the window is borderless instead.
+- While an exclusive window runs, the borderless answer stays the desktop size, which is what leaving it restores.
+- On Wayland the size is the compositor's logical size times its fractional scale, and `scale_factor` is that scale
+  (1.5, where `MonitorInfo::scale_factor` is the output's integer scale, 2). A compositor that rounds the logical size
+  gives a window a pixel off the mode, and the answer says so: 2560x1440 at 150 percent can be 2561x1440. A compositor
+  without `wp_fractional_scale_v1` gives a window at the integer scale.
+- Before a Wayland window is shown it is on no monitor, so without a selector the answer is for the first listed
+  monitor. Read every monitor with `size_on`, or select one.
+- The list is not read again when a monitor is plugged in or its scale changes: call `Monitors::request_refresh()`
+  and read the answer on the next frame.
+
 ## Settings
 
 `GameSettings.display` (`user://settings.ron`):
@@ -75,6 +110,12 @@ list has it. `settings.get` answers `applied.display.video_mode` (the mode the m
   `physical_size`) and `setting` (the saved `fullscreen` and `exclusive`). The list is read when the window
   opens, after each fullscreen change and on `refresh: true` (the new list is in the answer of a call on a
   later frame; winit sends no hot-plug event). Read only; permission `read`.
+- `display.output_size { mode?, width?, height?, refresh_hz?, monitor? }`: the size the next fullscreen switch
+  gives, before it is made. `mode` is `borderless` (the default) or `exclusive`; the other parameters go with
+  `exclusive`, as in `display.set_fullscreen`. Answers `{ mode, next, monitors }`: `next` is the monitor the switch
+  would use, `monitors` has every monitor in the order of `display.list_monitors`. Each is `{ monitor, monitor_name,
+  physical_size, scale_factor, logical_size, video_mode, note }`, or `{ code }` when there is no size
+  (`output_size_unknown`, `fullscreen_no_monitor`). Read only; permission `read`.
 - `display.set_fullscreen { mode, width?, height?, refresh_hz?, monitor?, dry_run? }`: `mode` is `windowed`,
   `borderless`, `exclusive` or `host` (the window's own mode). `width`, `height`, `refresh_hz` and `monitor` go
   with `exclusive` only; `monitor` is a name or an index (saved as its name). Writes `GameSettings.display`
@@ -88,6 +129,7 @@ list has it. `settings.get` answers `applied.display.video_mode` (the mode the m
 
 ```json
 {"method": "display.list_monitors", "params": {"refresh": true}}
+{"method": "display.output_size", "params": {"mode": "borderless"}}
 {"method": "display.set_fullscreen", "params": {"mode": "exclusive", "width": 1920, "height": 1080, "refresh_hz": 144}}
 {"method": "display.set_fullscreen", "params": {"mode": "borderless"}}
 ```
@@ -120,9 +162,11 @@ After the window moves to another monitor, call `Monitors::request_refresh()` (o
 2. `display.set_fullscreen { mode: "exclusive", width, height, refresh_hz }` with a listed mode; after a frame
    or two `display.list_monitors` shows `window.applied_mode: "exclusive_fullscreen"` and `window.video_mode`,
    and `settings.get` shows `applied.display.swapchain` reconfigured at the new size.
-3. Windows: alt-tab away and back. `window.exclusive_yields` counts one, `window.exclusive_yielded` is `false`
+3. `display.output_size` before a switch, then `display.set_fullscreen` with the same choice: `window.physical_size`
+   in `display.list_monitors` becomes `next.physical_size`.
+4. Windows: alt-tab away and back. `window.exclusive_yields` counts one, `window.exclusive_yielded` is `false`
    again, and frames keep presenting (`render.stats`).
-4. Wayland: `planned.fallback` and `window.fullscreen_fallback` are `exclusive_unavailable_wayland`.
+5. Wayland: `planned.fallback` and `window.fullscreen_fallback` are `exclusive_unavailable_wayland`.
 
 ## Errors
 
@@ -132,7 +176,7 @@ After the window moves to another monitor, call `Monitors::request_refresh()` (o
 | `display_bad_size` | Only one of `width` and `height`, or a value outside 1 to 16384 |
 | `display_bad_refresh` | `refresh_hz` is not a number above 0 and up to 1000 |
 | `display_monitor_not_found` | No connected monitor has that name, or the index is out of range or names a monitor without a name |
-| `display_unavailable` | `display.list_monitors`: the app has no monitor list (no platform plugin). `display.set_fullscreen`: the app has neither `GameSettings` (the settings plugin) nor a primary window |
+| `display_unavailable` | `display.list_monitors`, `display.output_size`: the app has no monitor list (no platform plugin). `display.set_fullscreen`: the app has neither `GameSettings` (the settings plugin) nor a primary window |
 
 Fallback and note codes (not errors; the window is still fullscreen): `exclusive_unavailable_wayland`,
 `exclusive_unavailable_fixed_window`, `exclusive_no_video_modes`, `exclusive_mode_refused`, `monitor_not_found`.

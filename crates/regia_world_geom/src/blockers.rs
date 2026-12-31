@@ -248,17 +248,18 @@ impl WorldGeom {
         };
         let cell_of = |side: Option<u16>| side.map(SectionId);
         // Node `2 * portal + k`: portal crossed into its side `k`.
-        let leg = |p: u16, q: u16, through: Option<SectionId>| -> i64 {
+        // `i128`: a nav node is any `i32` and the cost any `u32`, and a sum of such legs leaves `i64`.
+        let leg = |p: u16, q: u16, through: Option<SectionId>| -> i128 {
             let (a, b) = (portals[usize::from(p)].nav_mm, portals[usize::from(q)].nav_mm);
-            let d2: i64 = (0..3).map(|k| (i64::from(a[k]) - i64::from(b[k])).pow(2)).sum();
+            let d2: i128 = (0..3).map(|k| (i128::from(a[k]) - i128::from(b[k])).pow(2)).sum();
             let d = d2.isqrt();
             if through.is_none() {
-                d * i64::from(outdoor_cost_pct) / 100
+                d * i128::from(outdoor_cost_pct) / 100
             } else {
                 d
             }
         };
-        let mut dist = vec![i64::MAX; portals.len() * 2];
+        let mut dist = vec![i128::MAX; portals.len() * 2];
         let mut prev: Vec<Option<usize>> = vec![None; portals.len() * 2];
         let mut heap = std::collections::BinaryHeap::new();
         let here = from.map(|s| s.0);
@@ -270,7 +271,7 @@ impl WorldGeom {
             let k = usize::from(sides[0] == here);
             let node = usize::from(p) * 2 + k;
             dist[node] = 0;
-            heap.push(Reverse((0i64, node)));
+            heap.push(Reverse((0i128, node)));
         }
         let mut goal = None;
         while let Some(Reverse((d, node))) = heap.pop() {

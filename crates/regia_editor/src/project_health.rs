@@ -355,7 +355,8 @@ pub fn cook_rows(cache_dir: &Path) -> Vec<HealthRow> {
         .collect()
 }
 
-/// The rows of a `regia doctor --json` document: one per `warn` or `fail` check.
+/// The rows of a `regia doctor --json` document: one per `warn`, `fail` or `incomplete` check. A
+/// check that could not run is a warning whose title says so.
 #[must_use]
 pub fn doctor_rows(doc: &Value) -> Vec<HealthRow> {
     doc.get("checks")
@@ -363,9 +364,10 @@ pub fn doctor_rows(doc: &Value) -> Vec<HealthRow> {
         .into_iter()
         .flatten()
         .filter_map(|check| {
-            let severity = match check.get("status").and_then(Value::as_str)? {
-                "fail" => Severity::Error,
-                "warn" => Severity::Warning,
+            let (severity, state) = match check.get("status").and_then(Value::as_str)? {
+                "fail" => (Severity::Error, ""),
+                "warn" => (Severity::Warning, ""),
+                "incomplete" => (Severity::Warning, " could not be checked"),
                 _ => return None,
             };
             let text = |key: &str| {
@@ -379,7 +381,7 @@ pub fn doctor_rows(doc: &Value) -> Vec<HealthRow> {
             Some(HealthRow {
                 severity,
                 category: HealthCategory::Toolchain,
-                title: format!("{}: {} ({})", text("section"), text("name"), text("code")),
+                title: format!("{}: {}{state} ({})", text("section"), text("name"), text("code")),
                 detail: text("detail"),
                 action: if fix.is_empty() {
                     "See `regia doctor` for the fix".to_owned()
@@ -400,7 +402,7 @@ pub fn doctor_rows(doc: &Value) -> Vec<HealthRow> {
 /// Runs `cli doctor --json --project root` and reads its document (the command exits non-zero
 /// when a check fails, but still prints it).
 fn run_doctor(cli: &Path, root: &Path) -> Result<Value, String> {
-    let output = std::process::Command::new(cli)
+    let output = regia_core::program::command_at(cli)
         .args(["doctor", "--json", "--project"])
         .arg(root)
         .stdin(std::process::Stdio::null())
@@ -1089,7 +1091,7 @@ pub fn project_health_panel(ui: &mut egui::Ui, world: &mut World) {
                                 select = Some(index);
                             }
                             if let Some(label) = link_label(&row.link)
-                                && ui.small_button(label).clicked()
+                                && ui.add(crate::controls::floor_button(ui, label)).clicked()
                             {
                                 activate = Some(index);
                             }
@@ -1483,9 +1485,18 @@ mod tests {
                 { "section": "rust", "name": "rustc", "status": "ok", "code": "ok", "detail": "1.99", "fix": null },
                 { "section": "android", "name": "ndk", "status": "fail", "code": "ndk_missing", "detail": "no NDK", "fix": "install NDK r27" },
                 { "section": "windows", "name": "cargo-xwin", "status": "warn", "code": "cargo_xwin_missing", "detail": "", "fix": "cargo install cargo-xwin" },
+                { "section": "linux", "name": "vulkan", "status": "incomplete", "code": "vulkaninfo_missing", "detail": "", "fix": "install vulkan-tools" },
             ],
         });
         let mut rows = doctor_rows(&doc);
+        // A check that could not run is a finding, not a pass.
+        let gap = rows
+            .iter()
+            .position(|r| r.title == "linux: vulkan could not be checked (vulkaninfo_missing)")
+            .map(|i| rows.remove(i))
+            .unwrap_or_else(|| panic!("no row for the incomplete check: {rows:?}"));
+        assert_eq!(gap.severity, Severity::Warning);
+        assert_eq!(gap.action, "install vulkan-tools");
         rank(&mut rows);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].severity, Severity::Error);

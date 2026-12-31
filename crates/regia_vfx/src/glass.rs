@@ -712,10 +712,12 @@ impl Plugin for GlassEffectsPlugin {
                     // The library is complete before the scene ticks and the runtime uploads its
                     // curve LUT: unordered, the single-threaded executor uploaded the LUT without
                     // the glass curves first and again a frame later (ADR-214).
-                    register_glass_effects.before(crate::plugin::tick_vfx_scene),
-                    glass_level_effects,
-                    apply_glass_breach,
-                    expire_breach_sounds,
+                    register_glass_effects
+                        .before(crate::plugin::tick_vfx_scene)
+                        .in_set(regia_app::UpdateAnchor::RegisterGlassEffects),
+                    glass_level_effects.in_set(regia_app::UpdateAnchor::GlassLevelEffects),
+                    apply_glass_breach.in_set(regia_app::UpdateAnchor::ApplyGlassBreach),
+                    expire_breach_sounds.in_set(regia_app::UpdateAnchor::ExpireBreachSounds),
                 )
                     .chain(),
             );

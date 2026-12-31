@@ -72,7 +72,7 @@ pub(super) fn controls(ui: &mut egui::Ui, panel: &VfxEditorPanel) -> Option<VfxC
     let mut clear = false;
     ui.horizontal(|ui| {
         ui.label(tr!("ed-vfx-editor-mesh-drop-label", "Mesh asset"));
-        let response = ui.add(egui::TextEdit::singleline(&mut path).hint_text(tr!(
+        let response = ui.add(crate::controls::floor_singleline(ui, &mut path).hint_text(tr!(
             "ed-vfx-editor-mesh-drop-hint",
             "Drop a .gltf/.glb or type its project path"
         )));

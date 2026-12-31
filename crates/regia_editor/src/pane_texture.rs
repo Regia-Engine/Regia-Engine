@@ -11,7 +11,8 @@
 //! Lifetime: a slot is keyed by pane. [`PaneTextures::submit`] marks it used; [`PaneTextures::apply`]
 //! (once per frame, after the egui run) registers new slots, rebinds live ones to the current
 //! target (a resize or a renderer rebuild swaps the texture; the `TextureId` stays), and frees the
-//! slots no pane submitted since the last call (a closed pane or panel). A freshly created slot has
+//! slots no pane submitted or held ([`PaneTextures::hold`]) since the last call (a closed pane or
+//! panel). A freshly created slot has
 //! no id until the first `apply`, so a pane shows its background for that one frame.
 //!
 //! The CPU readback stays as the fallback ([`PanePath::Cpu`]): headless runs, the agent's
@@ -221,6 +222,15 @@ impl PaneTextures {
         slot.pending = Some(target.view.clone());
         slot.touched = true;
         slot.id
+    }
+
+    /// Keeps pane `key`'s last picture registered through the next [`Self::apply`] although the pane
+    /// rendered nothing (its window is hidden), so the pane shows it at once when the window comes
+    /// back. Does nothing for a pane without a picture.
+    pub fn hold(&self, key: PaneKey) {
+        if let Some(slot) = self.lock().slots.get_mut(&key) {
+            slot.touched = true;
+        }
     }
 
     /// The per-frame bookkeeping, called after the egui run and before the egui renderer draws:

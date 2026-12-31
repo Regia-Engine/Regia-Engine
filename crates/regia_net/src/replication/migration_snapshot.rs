@@ -5,6 +5,11 @@ use super::*;
 use crate::migration::{MAX_JOURNAL_FULL_BYTES, ShadowWorld, WorldDigest};
 use serde::{Deserialize, Serialize};
 
+/// The most component types a migration snapshot may hold per entity: every replicated and
+/// migration-only type a world registers has a slot. Far above what a game registers; a snapshot
+/// or delta that claims more is refused (`ecs_migration_schema`) before it sizes an allocation.
+const MAX_MIGRATION_COMPONENTS: usize = 4096;
+
 /// Simulation components/resources captured in addition to ordinary replication.
 #[derive(Resource, Default, Clone)]
 pub(crate) struct MigrationTypes {
@@ -83,7 +88,7 @@ pub(crate) fn fingerprints(world: &World) -> Vec<(String, u64)> {
 }
 
 fn components(world: &World) -> Vec<RepComponent> {
-    let mut comps = world.resource::<ReplicationRegistry>().comps.clone();
+    let mut comps = world.resource::<ReplicationRegistry>().comps.as_ref().clone();
     if let Some(types) = world.get_resource::<MigrationTypes>() {
         comps.extend(types.components.comps.iter().cloned());
     }
@@ -304,7 +309,7 @@ impl Snapshot {
                 || id.0 == 0
                 || id.0 >= self.next_id
                 || s.transform_mode > 3
-                || s.components.len() > u16::MAX as usize
+                || s.components.len() > MAX_MIGRATION_COMPONENTS
                 || s.sleep.is_some_and(|n| n > u64::from(u32::MAX) + 1)
             {
                 return Err("ecs_migration_decode".into());
@@ -420,7 +425,7 @@ impl Snapshot {
             }
             for (c, bytes) in registry.iter().zip(&s.components) {
                 if let Some(bytes) = bytes {
-                    (c.decode_full)(&mut BitReader::new(bytes), &detached)
+                    (c.decode_full)(&mut BitReader::new(bytes), &detached, None)
                         .map_err(|_| "ecs_migration_decode")?;
                 }
             }
@@ -588,7 +593,7 @@ impl Snapshot {
             }
             for (c, bytes) in registry.iter().zip(&s.components) {
                 if let Some(bytes) = bytes {
-                    let value = (c.decode_full)(&mut BitReader::new(bytes), &cx)
+                    let value = (c.decode_full)(&mut BitReader::new(bytes), &cx, None)
                         .map_err(|_| "ecs_migration_decode")?;
                     (c.install_authority)(world, e, &value);
                 } else {
@@ -655,8 +660,16 @@ impl ShadowWorld for Snapshot {
         for id in delta.despawns {
             next.entities.remove(&id);
         }
+        // Every entity has one slot per registered type, so all counts are the same number.
+        let mut slots = next.entities.values().next().map(|s| s.components.len());
         for patch in delta.changed {
-            if patch.count > u16::MAX as usize {
+            // A slot takes at least a byte of a full snapshot, so a world with more slots than a
+            // full snapshot has bytes could never have been sent as one.
+            let entities = next.entities.len() + 1;
+            if patch.count > MAX_MIGRATION_COMPONENTS
+                || patch.count != *slots.get_or_insert(patch.count)
+                || entities.saturating_mul(patch.count) > MAX_JOURNAL_FULL_BYTES
+            {
                 return Err("ecs_migration_schema".into());
             }
             let old = next.entities.remove(&patch.id);
@@ -1146,5 +1159,77 @@ mod tests {
             Snapshot::capture(&host),
             Err("ecs_migration_unmapped_reference".into())
         );
+    }
+
+    /// An entity without components or references, as a peer would send its metadata.
+    fn bare(id: u32) -> EntityState {
+        EntityState {
+            id: NetId(id),
+            owner: PeerId::SERVER,
+            direct_owner: None,
+            owner_link: None,
+            parent: None,
+            player: None,
+            profile: None,
+            profile_ref: None,
+            priority_scale: None,
+            combat_heat: None,
+            transform_mode: 0,
+            sleep: None,
+            asleep: false,
+            predicted: false,
+            transform: None,
+            velocity: None,
+            groups: None,
+            level: None,
+            guid: None,
+            prefab: None,
+            components: Vec::new(),
+        }
+    }
+
+    fn delta_of(counts: impl IntoIterator<Item = usize>) -> Vec<u8> {
+        let changed: Vec<EntityDelta> = counts
+            .into_iter()
+            .zip(1u32..)
+            .map(|(count, id)| EntityDelta {
+                id: NetId(id),
+                metadata: Some(bare(id)),
+                count,
+                components: Vec::new(),
+            })
+            .collect();
+        postcard::to_allocvec(&Delta {
+            schema: 0,
+            next_id: changed.len() as u32 + 1,
+            host_peer: PeerId::SERVER,
+            removed: None,
+            despawns: Vec::new(),
+            changed,
+            resource_count: 0,
+            resources: Vec::new(),
+        })
+        .expect("delta encodes")
+    }
+
+    /// The component count of a delta is a claim of the sender: it is refused before it sizes an
+    /// allocation when no world registers that many, when entities disagree on it, or when all
+    /// slots together could not fit in a full snapshot.
+    #[test]
+    fn a_delta_cannot_claim_more_component_slots_than_a_snapshot_holds() {
+        let apply = |bytes: &[u8]| {
+            let mut state = Snapshot::default();
+            state
+                .load_full(0, &Snapshot::default().bytes().expect("empty snapshot"))
+                .expect("loads");
+            state.apply(1, &[], bytes)
+        };
+        apply(&delta_of([3, 3])).expect("honest counts apply");
+        for refused in [
+            delta_of(std::iter::repeat_n(u16::MAX as usize, 100)),
+            delta_of([3, 4]),
+        ] {
+            assert_eq!(apply(&refused), Err("ecs_migration_schema".into()));
+        }
     }
 }

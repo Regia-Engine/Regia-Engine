@@ -9,7 +9,7 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
 use regia_framework::character::{
     Character, CharacterInput, CharacterMovement, CharacterPlugin, CharacterState, MovementMode,
-    RootMotionDriven, use_rapier_character_controller,
+    RootMotionDriven, use_physics_character_controller,
 };
 use regia_framework::traversal::{
     CharacterTraversal, FlatWater, Ladder, SwimPhase, TraversalEvent, TraversalKind, TraversalOrder,
@@ -33,7 +33,7 @@ fn base_app() -> App {
         .add_plugins(regia_physics::PhysicsPlugin)
         .add_plugins(CharacterPlugin)
         .add_plugins(TraversalPlugin);
-    use_rapier_character_controller(&mut app);
+    use_physics_character_controller(&mut app);
     app
 }
 
@@ -269,6 +269,39 @@ fn a_character_never_flips_between_walking_and_swimming_on_one_spot() {
         }
     }
     assert!(changes <= 1, "{changes} mode changes in place");
+}
+
+/// Stopped on the float line, the swimmer's height does not hunt.
+#[test]
+fn a_swimmer_at_rest_holds_the_float_line() {
+    let mut app = base_app();
+    let c = pool_character(&mut app);
+    set_input(&mut app, c, |i| i.move_dir = Vec3::X);
+    assert!(run_until(&mut app, 800, |app| position(app, c).x > 12.0));
+    assert_eq!(traversal(&app, c).kind, TraversalKind::Swim);
+    set_input(&mut app, c, |i| i.move_dir = Vec3::ZERO);
+    run(&mut app, 90);
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut max_speed = 0.0f32;
+    for _ in 0..120 {
+        app.update();
+        let at = position(&app, c);
+        min_y = min_y.min(at.y);
+        max_y = max_y.max(at.y);
+        max_speed = max_speed.max(state(&app, c).velocity.length());
+        assert_eq!(traversal(&app, c).kind, TraversalKind::Swim);
+        assert_eq!(state(&app, c).mode, MovementMode::Swimming);
+    }
+    assert!(
+        max_y - min_y < 1.0e-3,
+        "float-line span {} ({}..{}, line {FLOAT_Y})",
+        max_y - min_y,
+        min_y,
+        max_y
+    );
+    assert!((0.5 * (min_y + max_y) - FLOAT_Y).abs() < 0.02, "{min_y}..{max_y}");
+    assert!(max_speed < 0.02, "speed at rest {max_speed}");
 }
 
 #[test]

@@ -29,8 +29,8 @@ use crate::preflight::{Member, join_relative, members, rust_files};
 /// the engine checkout (never a compile-time dependency) that returns an error when it is absent.
 pub const RUNTIME_LOOKUPS: &[(&str, &str)] = &[
     (
-        "crates/regia_cli/src/new_project.rs",
-        "`regia new` points the generated project at the engine checkout it was built from",
+        "crates/regia_project_upgrade/src/distribution/checkout.rs",
+        "`regia new` and `regia upgrade-project` point a project at the engine checkout they were built from",
     ),
     (
         "crates/regia_editor/src/scaffold.rs",
@@ -321,10 +321,10 @@ mod tests {
         assert_eq!(scan(text).len(), 1);
         assert!(
             scan_file(
-                "crates/regia_cli",
-                "crates/regia_cli/src",
-                "src/new_project.rs",
-                "new_project.rs",
+                "crates/regia_project_upgrade",
+                "crates/regia_project_upgrade/src/distribution",
+                "src/distribution/checkout.rs",
+                "checkout.rs",
                 text
             )
             .is_empty()

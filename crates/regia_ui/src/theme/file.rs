@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+pub use regia_style::tokens::TokenValue;
+
 use crate::color::UiColor;
 use crate::theme_tokens::{Easing, Expr, ResolveError, TokenTable, Value};
 
@@ -73,40 +75,6 @@ impl Density {
             Self::Comfortable => "comfortable",
             Self::Compact => "compact",
         }
-    }
-}
-
-/// A token value as authored: a number (UI px) or a string in the grammar of
-/// [`crate::theme_tokens::Expr`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum TokenValue {
-    /// A plain number.
-    Number(f32),
-    /// A colour, duration, easing, reference, operation or text.
-    Text(String),
-}
-
-impl TokenValue {
-    /// Parses the value into an expression.
-    pub fn parse(&self) -> Result<Expr, String> {
-        match self {
-            Self::Number(n) if n.is_finite() => Ok(Expr::Literal(Value::Number(*n))),
-            Self::Number(_) => Err("number is not finite".to_owned()),
-            Self::Text(t) => Expr::parse(t),
-        }
-    }
-}
-
-impl From<&str> for TokenValue {
-    fn from(s: &str) -> Self {
-        Self::Text(s.to_owned())
-    }
-}
-
-impl From<f32> for TokenValue {
-    fn from(n: f32) -> Self {
-        Self::Number(n)
     }
 }
 
@@ -784,7 +752,7 @@ impl ThemeSet {
         let mut next = self.clone();
         next.files.insert(file.name.clone(), file);
         for name in next.files.keys() {
-            next.resolve(name, None)?;
+            next.resolve(name, Some(Density::Comfortable))?;
             next.resolve(name, Some(Density::Compact))?;
         }
         *self = next;
@@ -889,8 +857,8 @@ impl ThemeSet {
             }
         }
 
-        let values = table
-            .resolve_all()
+        let values = crate::theme_accent::apply_seeds(&mut table)
+            .and_then(|_| table.resolve_all())
             .map_err(|e| map_resolve_error(name, &paths, e))?;
         check_variations(name, &types, &variations)?;
         for (group, defs) in [("types", &types), ("variations", &variations)] {

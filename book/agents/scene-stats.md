@@ -22,13 +22,14 @@ stack.
 
 | Table | One row per | Cost columns | Order |
 |---|---|---|---|
-| `textures` | Image used by a model's materials (base color, normal, metal-rough, occlusion, emissive) | `width`, `height`, `bytes` (an estimate of the GPU size: RGBA8 with a full mip chain), `slots` (`material/slot` names), `instances` | Heaviest `bytes` first |
+| `textures` | Distinct texture used by a resolved material, scene-assigned material override, or non-overridden model file | `width`, `height`, `format` (GPU texture format), `mips` (actual mip level count), `bytes` (GPU bytes for that format and mip chain, including block-compressed chains, partial mips and 1-mip dynamic textures; shared images, compressed chains, overrides and model maps count once), `slots` (`material/slot` names), `instances` | Heaviest `bytes` first |
 | `meshes` | Model file (`MeshSource`) | `triangles` and `vertices` of one copy, `instances`, `triangles_total` (triangles × instances), `materials`, `error` (the file could not be read) | Heaviest `triangles_total` first |
 | `lights` | Light entity | `kind` (`directional`, `point`, `spot`, `rect`), `shadows`, `shadow_views` (shadow-map renders per frame: one per cascade for a directional light, six for a point light, one for a spot or rect light, zero without shadows), `intensity`, `reach` (range, none for a directional light) | Most `shadow_views` first |
 | `entities` | Entity | `components`, `children`, `triangles` (its model's triangles), `light` | Most `triangles`, then most `components` |
 
 Model files are read once per scene change: the editor keeps the result until an entity is spawned or
-despawned, an edit is done, undone or redone, the selection changes (for `selection`), or the level changes.
+despawned, an edit is done, undone or redone, a resolved material or scene-assigned material override
+changes, the selection changes (for `selection`), or the level changes.
 Coalesced edits, a full undo history and pending transaction edits also invalidate the cached result.
 `refresh: true` measures again anyway.
 
@@ -52,7 +53,7 @@ Returns `{ scope, open, totals, textures?, meshes?, lights?, entities? }`:
 
 - `totals`: `textures`, `texture_bytes`, `meshes`, `instances`, `triangles`, `lights`, `shadowed_lights`,
   `shadow_views`, `entities`, `components`.
-- `textures[]`: `{ model, image, slots, width, height, bytes, instances, entities }`.
+- `textures[]`: `{ model, image, slots, width, height, format, mips, bytes, instances, entities }`.
 - `meshes[]`: `{ mesh, instances, triangles, vertices, materials, triangles_total, error, entities }`.
 - `lights[]`: `{ entity, name, kind, shadows, shadow_views, intensity, reach }`.
 - `entities[]`: `{ entity, name, components, children, triangles, light }`.
@@ -95,7 +96,6 @@ Codes are in `error.data.code`.
 
 ## Not built
 
-- Texture sizes are estimates from the model file (RGBA8 with a full mip chain). The GPU format a cooked
-  texture really uses (block compression) is not read here: see the model report for per-map sizes.
-- Materials assigned in the scene (not in the model file) are not counted in the texture table.
 - Sorting by another column, and a scope of one sub-level at a time.
+- Counted `AssetImage` handles (`MaterialImage::Asset`) that carry no CPU fallback dimensions live on
+  `AssetTextureUploads` and are reported by `assets.texture_memory` rather than here.

@@ -46,7 +46,8 @@ for a host that builds its own extension). Without the plugin every method answe
 - `interp` values are `step`, `linear`, `cubic` (or `null` in `set_curve` for the table default); extrapolation
   values are `hold`, `linear`, `cycle`, `cycle_offset`, `ping_pong`.
 - `curves.export` is in the `assets` class because `write: true` saves a file (atomically: a temporary file and a
-  rename). A table with no source file (a packaged build) answers `read_only_asset`.
+  rename). A table with no source file (a packaged build) answers `read_only_asset`. `write` keeps the file's own
+  format: `csv` for a `.csv` path and `ron` for any other. Without `write` either format is returned as text.
 - `curves.import` replaces the table's curves with the CSV's (CSV carries no extrapolation, tangents or per-key
   interpolation).
 
@@ -60,7 +61,7 @@ carries `data.issues`.
 | `curve_table_not_found` | no table at `path` (`F0003`) |
 | `curve_not_found` | no curve `name` in the table (`F0003`) |
 | `key_not_found` | `curves.remove_key` at an `x` with no key (`F0003`) |
-| `bad_value` | a missing or mistyped parameter |
+| `bad_value` | a missing or mistyped parameter, or `curves.export { write: true }` with the other format than the file's |
 | `read_only_asset` | `curves.export { write: true }` for a table without a source file |
 | `io_failed` | the file could not be written (`F0001`) |
 | `validation_failed` | an edit was refused without a more specific code |

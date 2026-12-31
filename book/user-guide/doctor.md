@@ -20,7 +20,7 @@ $ regia doctor --json --redact      # safe to paste: no home path, user name or 
 |---|---|
 | (always, every platform) | This machine (`host`): the OS and architecture, the CPU's cores and threads, total and available RAM, every GPU adapter (name, vendor and device id, VRAM, backend, driver, discrete, integrated or software), the graphics APIs the adapters use, and whether a display is present |
 | (every platform but `gpu`) | `rustc`, `cargo`, `rustup`, free disk space where `--project` builds |
-| linux | Vulkan driver and devices, `spirv-val` |
+| linux | Vulkan driver and devices, `spirv-val`. A FreeBSD host (14 or later, x86_64) runs these checks by default, with `pkg install` commands as the fixes |
 | windows | On Windows: the Vulkan loader. From Linux: `cargo-xwin`, the `x86_64-pc-windows-msvc` target, `clang-cl` |
 | android | SDK path (`ANDROID_HOME`), SDK platform and build tools, NDK r27 or newer, JDK 17+, Gradle, `adb` and attached devices, `cargo-ndk`, the Android Rust targets |
 | deck | `cargo-zigbuild` and zig 0.14+ |
@@ -93,8 +93,10 @@ larger volume.
 
 ## Exit codes
 
-`0` nothing failed (warnings are fine), `1` a check failed, `2` bad arguments. `--json` prints the same checks for
-tools; the schema, every code and the pak-verification form are in [Toolchain doctor (agents)](../agents/doctor.md).
+`0` every check ran and nothing failed (warnings are fine), `1` a check failed, `2` bad arguments, `3` nothing failed
+but a check could not run. A check that could not run is marked `????`: a tool it needs is missing or did not answer,
+or it needs another computer (iOS checks need a Mac). It says nothing about whether that part works; follow its `fix:`
+line and run the doctor again. `--json` prints the same checks for tools; the schema, every code and the pak-verification form are in [Toolchain doctor (agents)](../agents/doctor.md).
 
 ## Pak integrity (`--verify-paks`)
 

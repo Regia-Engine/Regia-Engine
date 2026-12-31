@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- hello_window on an iPhone or iPad (work item ios-device-pass, ADR-10755). Hand-written test bring-up
-     plist; `regia package --platform ios` (spec 140 § 5.1) will generate this from Regia.toml.
-     The packaging script replaces CFBundleIdentifier with the personal team's one bundle id. -->
+<!-- hello_window on an iPhone or iPad, for hand-made bundles; signing replaces CFBundleIdentifier
+     with the team's own. `regia package` writes its own from Regia.toml (spec 140 § 5.1). -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
@@ -41,6 +40,23 @@
 		<string>arm64</string>
 		<string>metal</string>
 	</array>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default</string>
+					<key>UISceneDelegateClassName</key>
+					<string>RegiaWindowSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
@@ -55,6 +71,10 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 		<string>UIInterfaceOrientationPortrait</string>
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_regia-agent._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Development builds accept the Regia agent connection from your Mac on the local network.</string>

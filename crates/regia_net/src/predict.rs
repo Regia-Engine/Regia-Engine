@@ -40,10 +40,17 @@ use regia_scene::transform::Transform;
 
 use crate::bits::{BitReader, BitWriter, DecodeError};
 use crate::codec::{CodecContext, LayoutHasher, ReplicateCodec};
+pub use crate::input_delay::{
+    INPUT_DELAY_CALM_MS, InputDelayController, InputDelayError, InputDelayPolicy, MAX_INPUT_DELAY_TICKS,
+};
 use crate::interp::{NetInterpolation, ViewTickWire, set_view_tick};
 use crate::model::{
     LocalPeer, NetId, NetMode, NetOwnedLocally, NetOwner, NetOwnerLink, NetPlayer, NetPlayerId, NetRole,
     NetTick, NetTickFrac, PeerId,
+};
+use crate::play_feel::{
+    PLAY_FEEL_SNAP_THRESHOLD_M, PlayFeelMetrics, PredictionRunState, PredictionStatus, RulesHashState,
+    log_rules_mismatch_once,
 };
 use crate::replication::{NetEvents, NetPredicted, ReplicateOptions, register_replicated};
 use crate::runtime::NetNode;
@@ -73,6 +80,10 @@ pub const NEGATIVE_MARGIN_RESYNC: u32 = 10;
 pub const JITTER_MS_PER_MARGIN_TICK: f64 = 4.0;
 /// Ticks over which the client counts corrections for `corrections_per_s`.
 const RATE_WINDOW_TICKS: u64 = 60;
+/// Clock adjustments the client keeps until the server's margin report reflects them. A report
+/// retires them within a round trip and [`MARGIN_WINDOW`] frames; past this many (over 17 s of one
+/// per tick at 60 Hz with no report) the oldest is dropped.
+const MAX_ADJUSTMENTS: usize = 1024;
 /// Most ticks of prediction history a project can keep (`prediction.history_ticks` is clamped to
 /// it; spec 120 § 9.4). A rollback deeper than the history is not compared but still re-runs from
 /// the client's input history; only one deeper than [`INPUT_HISTORY_TICKS`] snaps.
@@ -203,6 +214,8 @@ struct InputVTable {
     latch: fn(&mut World),
     capture: fn(&mut World, u32, Option<ViewTickWire>),
     restore: fn(&mut World, u32),
+    stash: fn(&mut World),
+    unstash: fn(&mut World),
     record_pos: fn(&mut World, u32, Vec3),
     write_frame: fn(&World, u32, &PredictionSettings, bool) -> Option<Vec<u8>>,
     client_prune: fn(&mut World, u32),
@@ -508,6 +521,8 @@ pub fn add_net_input<I: NetInput>(world: &mut World) -> Result<(), PredictError>
         latch: latch_input::<I>,
         capture: capture_input::<I>,
         restore: restore_input::<I>,
+        stash: stash_input::<I>,
+        unstash: unstash_input::<I>,
         record_pos: record_pos::<I>,
         write_frame: write_input_frame::<I>,
         client_prune: client_prune::<I>,
@@ -550,6 +565,8 @@ pub fn install_prediction(world: &mut World) {
     world.init_resource::<ClientPrediction>();
     world.init_resource::<ServerPrediction>();
     world.init_resource::<NetClock>();
+    world.init_resource::<PredictionStatus>();
+    world.init_resource::<PlayFeelMetrics>();
     world.init_resource::<Schedules>();
     let mut schedules = world.resource_mut::<Schedules>();
     if !schedules.contains(PredictedUpdate) {
@@ -956,6 +973,22 @@ pub struct NetPredictedSpawnRejected {
     pub key: PredictionKey,
 }
 
+/// Emitted whenever [`PredictionStatus::state`] or [`PredictionStatus::reason`] transitions, so
+/// a game HUD can show or update a banner without polling every field (ADR-17195).
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub struct PredictionStatusChanged {
+    /// Previous operational state.
+    pub from: PredictionRunState,
+    /// New operational state.
+    pub to: PredictionRunState,
+    /// Stable lowercase reason code explaining `to`.
+    pub reason: String,
+    /// Local rules/data hash when reported.
+    pub local_rules_hash: Option<u64>,
+    /// Host rules/data hash when reported.
+    pub remote_rules_hash: Option<u64>,
+}
+
 /// Prediction notices of the current tick (cleared at the start of each fixed tick).
 #[derive(Resource, Debug, Default)]
 pub struct PredictionEvents {
@@ -963,6 +996,8 @@ pub struct PredictionEvents {
     pub rejected: Vec<NetPredictedSpawnRejected>,
     /// Predicted spawns bound to their server spawn this tick: `(local entity, key)`.
     pub bound: Vec<(Entity, PredictionKey)>,
+    /// Transitions of [`PredictionStatus`] recorded this tick (ADR-17195).
+    pub status_changed: Vec<PredictionStatusChanged>,
 }
 
 /// Predicted spawns by key.
@@ -1092,6 +1127,10 @@ struct ClientStream<I> {
     /// 0-tick frame leaves it here and the next frame merges into it with
     /// [`NetInput::merge_late`]; the first tick a frame runs takes it.
     pending: Option<I>,
+    /// Post-stamp controller input stashed while the delayed present or a rollback populates
+    /// `InputCommand` with an earlier tick's input, so delayed inputs never leak into the next
+    /// frame's capture.
+    stashed: Option<(NetTick, I)>,
 }
 
 impl<I> Default for ClientStream<I> {
@@ -1100,6 +1139,7 @@ impl<I> Default for ClientStream<I> {
             history: BTreeMap::new(),
             acked: None,
             pending: None,
+            stashed: None,
         }
     }
 }
@@ -1230,6 +1270,20 @@ struct EntityHistory {
     snap_ticks: Vec<Option<u32>>,
 }
 
+/// Prediction tier assigned to a predicted entity when `prediction.tiered.enabled` is true
+/// (ADR-16727).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum NetPredictionTier {
+    /// Full rollback and `PredictedUpdate` re-simulation.
+    #[default]
+    Near,
+    /// No re-simulation: carry the server delta onto the present pose and blend through
+    /// [`NetVisualOffset`].
+    Mid,
+    /// No re-simulation: linearly extrapolate from the authoritative state using velocity.
+    Far,
+}
+
 /// Client prediction counters (`net.prediction`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PredictionStats {
@@ -1239,6 +1293,12 @@ pub struct PredictionStats {
     pub max_error_m: f32,
     /// Ticks re-run by the last rollback.
     pub resim_ticks_last: u32,
+    /// The most ticks any one rollback re-ran: the measured per-frame resimulation bound (a frame
+    /// runs at most one rollback). Never above [`ClientPrediction::max_resim_per_frame`].
+    pub resim_ticks_max: u32,
+    /// Rollbacks deeper than [`ClientPrediction::max_resim_per_frame`] that moved to the server's
+    /// state without re-running (each one is also a reset and a snap).
+    pub resim_capped: u64,
     /// Rollbacks without history (or over the resim cap) that snapped to the server. The first
     /// server state of a predicted entity that is new to the client is not one.
     pub resets: u64,
@@ -1266,6 +1326,19 @@ pub struct PredictionStats {
     /// carry them while the server must still have been sending them (a lost or budget-deferred
     /// record, ADR-2413); each keeps its own reconcile tick.
     pub deferred: u64,
+    /// Rollbacks where tiered prediction skipped `PredictedUpdate` re-simulation because only Mid
+    /// or Far entities mismatched (ADR-16727).
+    pub tiered_skipped_resims: u64,
+    /// Mid-tier entities snapped and blended without re-simulation (ADR-16727).
+    pub tiered_mid_snaps: u64,
+    /// Far-tier entities linearly extrapolated without re-simulation (ADR-16727).
+    pub tiered_far_extrapolations: u64,
+    /// Predicted entities classified as Near on the last tiered rollback.
+    pub tiered_near_entities: u32,
+    /// Predicted entities classified as Mid on the last tiered rollback.
+    pub tiered_mid_entities: u32,
+    /// Predicted entities classified as Far on the last tiered rollback.
+    pub tiered_far_entities: u32,
 }
 
 /// Client prediction state.
@@ -1280,9 +1353,20 @@ pub struct ClientPrediction {
     /// Test hook ("a modified client", § 13 test 7): run this many predicted ticks per fixed step
     /// with lead control off.
     pub ticks_per_step: Option<u32>,
+    /// The most ticks one rollback may re-run in a frame (default [`INPUT_HISTORY_TICKS`], the
+    /// replayable history). A deeper rollback moves every predicted entity to the server's state
+    /// without re-running and counts in `stats.resim_capped`, so a frame's resimulation work stays
+    /// bounded by this many ticks times the predicted entities.
+    pub max_resim_per_frame: u32,
     /// Round trip and jitter from the transport, in milliseconds (`None` = estimate them from the
     /// input acknowledgments).
     pub transport_rtt: Option<(f64, f64)>,
+    /// Positive `(rtt_ms, jitter_ms)` measured during the completed transport handshake
+    /// (ADR-10096, ADR-17231), used to start the prediction clock on the first state frame while
+    /// `transport_rtt` awaits the first post-connect transport sample.
+    handshake_rtt_hint: Option<(f64, f64)>,
+    /// Fixed steps run since `handshake_rtt_hint` was set, while the clock has not started.
+    handshake_hint_steps: u64,
     /// A transport link is connected and will report a round trip: the clock waits for its first
     /// sample (at most [`START_WAIT_FOR_RTT_STEPS`] steps) before it starts.
     transport_expected: bool,
@@ -1290,13 +1374,41 @@ pub struct ClientPrediction {
     /// measured and the upstream loss the server reported; 0 until a report). Raises the input
     /// redundancy to the loss-aware copy count (KI-NT-003, ADR-10605).
     input_loss: f64,
+    /// Ticks per input frame from the transport's thin-uplink cadence (ADR-11160 (1),
+    /// [`set_input_send_interval`]); 1 sends a frame every tick.
+    input_send_interval: u32,
+    /// Ticks covered by the current catch-up batch since the previous frame flush. When a slow
+    /// frame runs multiple `FixedUpdate` catch-up steps (including with `input_send_interval > 1`
+    /// or clock dilation), the final `TAG_INPUT` frame widens its copy count to cover all ticks
+    /// from `unsent_input_first_tick` through `stamp_tick` so superseded intermediate frames are
+    /// coalesced without losing inputs (ADR-17190, ADR-17220).
+    unflushed_steps: u32,
+    /// Oldest input tick carried by the first unsent `TAG_INPUT` frame currently sitting in
+    /// `NetNode::outbox`, used to compute the exact tick span when replacing it (ADR-17220).
+    unsent_input_first_tick: Option<u32>,
+    /// The client tick the latest input frame left on (`None`: the next frame leaves at once).
+    last_input_send_tick: Option<u32>,
     /// Fixed steps since the first server state while the clock waited for a round trip.
     start_wait_steps: u64,
+    /// Predicted present tick `P` (`P = stamp_tick - input_delay_ticks` when settled).
     client_tick: u32,
-    /// Spec 120 § 9.3: how far the client's continuous (dilated) time is behind `client_tick`, in
-    /// ticks, in `[0, 1)`. Dilation stretches or shrinks the tick length; a frame runs the ticks
-    /// that start before its end, and the predicted pawns are drawn at the continuous time.
+    /// Input stamp tick `T` sent on the wire (`T >= client_tick`; equal when input delay is 0).
+    stamp_tick: u32,
+    /// Spec 120 § 9.3: how far the client's continuous (dilated) present time is behind
+    /// `client_tick`, in ticks, in `[0, 1)`. Dilation stretches or shrinks the tick length; a
+    /// frame runs the ticks that start before its end, and the predicted pawns are drawn at the
+    /// continuous time.
     lag: f64,
+    /// Fractional dilation lag of `stamp_tick`, in `[0, 1)`. Matches `lag` whenever input delay is
+    /// 0 and settled.
+    stamp_lag: f64,
+    /// Per-connection runtime override for `prediction.input_delay` (set by `net.set_input_delay`
+    /// or [`set_input_delay`]).
+    input_delay_override: Option<InputDelayPolicy>,
+    /// Hysteresis controller stepping the active input delay `d` one tick at a time.
+    input_delay: InputDelayController,
+    /// Total reconcile ticks saved by predicting `P = T - d` instead of `T`.
+    resim_ticks_saved: u64,
     /// The dilation part of each predicted entity's [`NetVisualOffset`] (translation, rotation),
     /// replaced every frame; the rest of the offset is the decaying correction.
     dilation_offsets: HashMap<Entity, (Vec3, Quat)>,
@@ -1310,6 +1422,11 @@ pub struct ClientPrediction {
     max_sent: Option<u32>,
     hold_through: Option<u32>,
     sent_at: BTreeMap<u32, u64>,
+    /// The client ticks the recent input frames left on, oldest first (the last
+    /// [`INPUT_HISTORY_TICKS`] ticks). The server averages its margin over frames, not ticks, so
+    /// the share of that average an adjustment already reaches is counted in frames: at a thin
+    /// cadence of one frame per `k` ticks the window spans `k` times as many ticks.
+    sent_frames: VecDeque<u32>,
     rtt_ms: Option<f64>,
     jitter_ms: f64,
     newest_server: Option<u32>,
@@ -1330,6 +1447,26 @@ pub struct ClientPrediction {
     /// Component ids the debug check has already classified as input or a visual offset, so a
     /// later tick does not build their type names.
     name_skip: HashSet<ComponentId>,
+    /// Last classified tier per predicted entity for outward hysteresis (ADR-16727).
+    entity_tiers: HashMap<Entity, NetPredictionTier>,
+    /// Local and host gameplay rules/data hashes reported by the game or session (ADR-17195).
+    rules_hashes: Option<RulesHashState>,
+    /// Last `(local_hash, remote_hash, state)` logged so a mismatch is logged once per transition.
+    logged_rules_state: Option<(u64, u64, PredictionRunState)>,
+    /// Cumulative first-run predicted ticks executed in the current session.
+    predicted_ticks_total: u64,
+    /// Last published `(state, reason)` used to emit [`PredictionStatusChanged`] on transitions.
+    last_status: Option<(PredictionRunState, String)>,
+    /// Own-entity reconciliation position errors over 0.25 m (excluding teleports and clean spawns).
+    snaps_over_25cm: u64,
+    /// Largest own-entity reconciliation position error (meters, excluding teleports and spawns).
+    own_correction_max_m: f32,
+    /// Clean initial spawn placements treated like teleports rather than corrections.
+    spawn_placements: u64,
+    /// Entities promoted from proxy to `NetRole::Predicted` at server tick `T`, waiting for their
+    /// first state-channel record at or after `T` so stale proxy poses are not adopted as
+    /// corrections (ADR-17195).
+    promoted_at: HashMap<Entity, u32>,
 }
 
 impl Default for ClientPrediction {
@@ -1339,12 +1476,24 @@ impl Default for ClientPrediction {
             stats: PredictionStats::default(),
             start_offset_ticks: 0,
             ticks_per_step: None,
+            max_resim_per_frame: INPUT_HISTORY_TICKS,
             transport_rtt: None,
+            handshake_rtt_hint: None,
+            handshake_hint_steps: 0,
             transport_expected: false,
             input_loss: 0.0,
+            input_send_interval: 1,
+            unflushed_steps: 0,
+            unsent_input_first_tick: None,
+            last_input_send_tick: None,
             start_wait_steps: 0,
             client_tick: 0,
+            stamp_tick: 0,
             lag: 0.0,
+            stamp_lag: 0.0,
+            input_delay_override: None,
+            input_delay: InputDelayController::new(),
+            resim_ticks_saved: 0,
             dilation_offsets: HashMap::new(),
             adjustments: VecDeque::new(),
             negative_run: 0,
@@ -1354,6 +1503,7 @@ impl Default for ClientPrediction {
             max_sent: None,
             hold_through: None,
             sent_at: BTreeMap::new(),
+            sent_frames: VecDeque::new(),
             rtt_ms: None,
             jitter_ms: 0.0,
             newest_server: None,
@@ -1366,6 +1516,15 @@ impl Default for ClientPrediction {
             step_ms: default_step_ms(),
             name_builds: 0,
             name_skip: HashSet::new(),
+            entity_tiers: HashMap::new(),
+            rules_hashes: None,
+            logged_rules_state: None,
+            predicted_ticks_total: 0,
+            last_status: None,
+            snaps_over_25cm: 0,
+            own_correction_max_m: 0.0,
+            spawn_placements: 0,
+            promoted_at: HashMap::new(),
         }
     }
 }
@@ -1399,14 +1558,70 @@ struct PredictPerf {
 impl ClientPrediction {
     /// Unacknowledged commands each input frame resends: `prediction.input_redundancy`, raised to
     /// the loss-aware copy count of the transport's loss ([`set_transport_loss`]), in
-    /// `1..=INPUT_BUFFER_AHEAD` (KI-NT-003, ADR-10605).
+    /// `1..=INPUT_BUFFER_AHEAD` (KI-NT-003, ADR-10605). Under a thin-uplink send interval of `k`
+    /// ticks ([`set_input_send_interval`]) a frame carries `k` times as many, so each command
+    /// still rides in as many frames as it would at one frame per tick.
     pub fn input_copies(&self, s: &PredictionSettings) -> u32 {
         let floor = if self.input_loss > 0.0 {
             u32::from(crate::tick::loss_aware_copies(self.input_loss))
         } else {
             1
         };
-        s.input_redundancy.max(floor).clamp(1, INPUT_BUFFER_AHEAD)
+        s.input_redundancy
+            .max(floor)
+            .saturating_mul(self.input_send_interval.max(1))
+            .max(self.unflushed_steps)
+            .clamp(1, INPUT_BUFFER_AHEAD)
+    }
+
+    /// Returns `true` if the upcoming `TAG_INPUT` frame can safely replace an earlier unsent
+    /// `TAG_INPUT` already sitting in `NetNode::outbox` during a multi-substep catch-up frame
+    /// (ADR-17190, ADR-17220). Uses the full tick span from the oldest tick not yet flushed so
+    /// thin-uplink `input_send_interval > 1` and clock dilation never drop captured ticks. When
+    /// `has_unsent_input` is `false`, starts a fresh window from the first tick after the last
+    /// sent frame.
+    pub(crate) fn note_outbox_input(&mut self, has_unsent_input: bool) -> bool {
+        let tick = self.stamp_tick.max(self.client_tick);
+        let oldest_since_prev = self
+            .last_input_send_tick
+            .map_or(tick, |prev| prev.saturating_add(1).min(tick));
+        if !has_unsent_input {
+            self.unsent_input_first_tick = Some(oldest_since_prev);
+            self.unflushed_steps = tick
+                .saturating_sub(oldest_since_prev)
+                .saturating_add(1)
+                .min(INPUT_BUFFER_AHEAD);
+            return false;
+        }
+        let first = self.unsent_input_first_tick.unwrap_or(oldest_since_prev);
+        let span = tick
+            .saturating_sub(first)
+            .saturating_add(1)
+            .max(self.unflushed_steps.saturating_add(1));
+        if span <= INPUT_BUFFER_AHEAD {
+            self.unflushed_steps = span;
+            true
+        } else {
+            self.unsent_input_first_tick = Some(oldest_since_prev);
+            self.unflushed_steps = tick
+                .saturating_sub(oldest_since_prev)
+                .saturating_add(1)
+                .min(INPUT_BUFFER_AHEAD);
+            false
+        }
+    }
+
+    /// Ticks per input frame (ADR-11160 (1)); 1 sends a frame every tick.
+    pub fn input_send_interval(&self) -> u32 {
+        self.input_send_interval.max(1)
+    }
+
+    /// True when the input frame of `tick` waits for the next send: under the send interval
+    /// since the last frame. A tick at or behind the last frame (a clock step back) never waits.
+    fn input_frame_held(&self, tick: u32) -> bool {
+        self.last_input_send_tick
+            .and_then(|last| tick.checked_sub(last))
+            .is_some_and(|since| since > 0 && since < self.input_send_interval.max(1))
     }
 
     /// A new connection came up: the tick numbering of the previous server means nothing to this
@@ -1416,16 +1631,25 @@ impl ClientPrediction {
         let fresh = Self::default();
         self.started = fresh.started;
         self.client_tick = fresh.client_tick;
+        self.stamp_tick = fresh.stamp_tick;
         self.adjustments = fresh.adjustments;
         self.lag = fresh.lag;
+        self.stamp_lag = fresh.stamp_lag;
+        self.input_delay.reset();
         self.negative_run = fresh.negative_run;
         self.feedback = fresh.feedback;
         self.feedback_fresh = fresh.feedback_fresh;
         self.max_sent = fresh.max_sent;
         self.hold_through = fresh.hold_through;
+        self.last_input_send_tick = fresh.last_input_send_tick;
+        self.unflushed_steps = 0;
+        self.unsent_input_first_tick = None;
         self.sent_at = fresh.sent_at;
+        self.sent_frames = fresh.sent_frames;
         self.rtt_ms = fresh.rtt_ms;
         self.jitter_ms = fresh.jitter_ms;
+        self.handshake_rtt_hint = None;
+        self.handshake_hint_steps = 0;
         self.newest_server = fresh.newest_server;
         self.newest_from_state = fresh.newest_from_state;
         self.start_wait_steps = fresh.start_wait_steps;
@@ -1435,6 +1659,70 @@ impl ClientPrediction {
             h.snap_ticks.clear();
         }
         self.corrections_at = fresh.corrections_at;
+        self.predicted_ticks_total = 0;
+        self.last_status = None;
+        self.snaps_over_25cm = 0;
+        self.own_correction_max_m = 0.0;
+        self.spawn_placements = 0;
+        self.promoted_at.clear();
+        self.entity_tiers.clear();
+    }
+
+    /// Records the client's local rules/data hash and the host's rules/data hash (ADR-17195).
+    /// `safe_to_predict` is `true` when both sides share wire and simulation layout and differ
+    /// only in gameplay tuning or data layers that server reconciliation can correct.
+    pub fn set_rules_hashes(&mut self, local_hash: u64, remote_hash: u64, safe_to_predict: bool) {
+        self.rules_hashes = Some(RulesHashState {
+            local_hash,
+            remote_hash,
+            safe_to_predict,
+        });
+        if local_hash == remote_hash {
+            for h in self.history.values_mut() {
+                if h.ring.is_empty() {
+                    h.confirmed_through = None;
+                    h.reconciled_at = None;
+                }
+            }
+        }
+    }
+
+    /// Clears any reported rules/data hashes.
+    pub fn clear_rules_hashes(&mut self) {
+        self.rules_hashes = None;
+        self.logged_rules_state = None;
+    }
+
+    /// The reported local and host rules/data hashes, if any.
+    pub fn rules_hashes(&self) -> Option<RulesHashState> {
+        self.rules_hashes
+    }
+
+    /// Cumulative first-run predicted ticks executed since the session started.
+    pub fn predicted_ticks_total(&self) -> u64 {
+        self.predicted_ticks_total
+    }
+
+    /// Own-entity reconciliation position errors over 0.25 m (excluding teleports and clean spawns).
+    pub fn snaps_over_25cm(&self) -> u64 {
+        self.snaps_over_25cm
+    }
+
+    /// Largest own-entity reconciliation position error (meters, excluding teleports and spawns).
+    pub fn own_correction_max_m(&self) -> f32 {
+        self.own_correction_max_m
+    }
+
+    /// Clean initial spawn placements treated like teleports rather than corrections.
+    pub fn spawn_placements(&self) -> u64 {
+        self.spawn_placements
+    }
+
+    /// Returns `Some(reason)` when the reported rules/data hashes disable prediction under
+    /// `predict_on_rules_mismatch`, or `None` when prediction is allowed to run.
+    pub fn prediction_disabled_by_rules(&self, predict_on_rules_mismatch: bool) -> Option<&'static str> {
+        self.rules_hashes
+            .and_then(|r| r.disable_reason(predict_on_rules_mismatch))
     }
 
     /// Moves the predicted `Transform` history of root entities by `delta` (a floating-origin
@@ -1480,9 +1768,76 @@ impl ClientPrediction {
         self.lag
     }
 
-    /// The tick being predicted.
+    /// The tick being predicted (predicted present `P`).
     pub fn client_tick(&self) -> NetTick {
         NetTick(self.client_tick)
+    }
+
+    /// The newest input stamp tick `T` sent to the server (`T >= client_tick`; equal when input
+    /// delay is 0; spec 120 addendum A1).
+    pub fn stamp_tick(&self) -> NetTick {
+        NetTick(self.stamp_tick.max(self.client_tick))
+    }
+
+    /// The active client-server input delay `d` in ticks (spec 120 addendum A1).
+    pub fn input_delay_ticks(&self) -> u8 {
+        self.input_delay.current()
+    }
+
+    /// Ticks predicted ahead of the newest server state (`P` minus the newest server tick; 0
+    /// before the first server state).
+    pub fn predicted_ticks(&self) -> u32 {
+        self.newest_server
+            .map_or(0, |s| self.client_tick.saturating_sub(s))
+    }
+
+    /// Total reconcile ticks saved by holding `P` behind `T` via input delay.
+    pub fn resim_ticks_saved(&self) -> u64 {
+        self.resim_ticks_saved
+    }
+
+    /// The input delay policy in force for this connection: the runtime override if set via
+    /// [`set_input_delay`], otherwise `s.input_delay`.
+    pub fn input_delay_policy(&self, s: &PredictionSettings) -> InputDelayPolicy {
+        self.input_delay_override.unwrap_or(s.input_delay)
+    }
+
+    /// Validates and sets a per-connection runtime input delay policy override.
+    pub fn set_input_delay_policy(&mut self, policy: InputDelayPolicy) -> Result<(), InputDelayError> {
+        policy.validate()?;
+        self.input_delay_override = Some(policy);
+        Ok(())
+    }
+
+    /// Clears any runtime override so the connection follows `PredictionSettings::input_delay`.
+    pub fn clear_input_delay_override(&mut self) {
+        self.input_delay_override = None;
+    }
+
+    /// Ticks from the newest server state to the input stamp tick used by [`InputDelayPolicy`]:
+    /// `ceil(rtt_ticks) + ceil(margin_target)` once RTT is measured (spec 120 § 9.4 depth without
+    /// the send interval, so it does not oscillate between state frames), or
+    /// `stamp_tick - newest_server` before RTT is known.
+    pub fn delay_need_ticks(&self, s: &PredictionSettings) -> u16 {
+        let stamp = self.stamp_tick.max(self.client_tick);
+        self.delay_need_ticks_for(s, stamp, self.newest_server.unwrap_or(0))
+    }
+
+    fn delay_need_ticks_for(&self, s: &PredictionSettings, stamp: u32, newest_server: u32) -> u16 {
+        if self.rtt_ms.is_some() {
+            let rtt = self.rtt_ticks().ceil().clamp(0.0, f64::from(u16::MAX)) as u16;
+            let margin = self.margin_target(s).ceil().clamp(0.0, f32::from(u16::MAX)) as u16;
+            rtt.saturating_add(margin)
+        } else {
+            u16::try_from(stamp.saturating_sub(newest_server)).unwrap_or(u16::MAX)
+        }
+    }
+
+    /// The newest server tick the reconcile took (`None` before the first one): a server state at
+    /// or below it is not compared again. A trace of it replays the reconcile through
+    /// [`crate::predict_driver::PredictionDriver::on_server_state`] (ADR-16136).
+    pub fn newest_server_tick(&self) -> Option<NetTick> {
+        self.newest_server.map(NetTick)
     }
 
     /// The newest buffer margin the server reported (averaged), in ticks.
@@ -1496,16 +1851,40 @@ impl ClientPrediction {
     }
 
     /// The margin the clock steers to: `margin_target_ticks` plus one tick per 4 ms of jitter,
-    /// clamped to `margin_max_ticks`.
+    /// plus `k - 1` ticks under a thin-uplink send interval of `k` ticks, clamped to
+    /// `margin_max_ticks`.
+    ///
+    /// The server measures its margin against the newest command of each frame, but a frame at
+    /// interval `k` also carries the `k - 1` held ticks before it, the oldest of which has `k - 1`
+    /// ticks less margin. Steering the newest command `k - 1` ticks further ahead gives the oldest
+    /// one the margin an every-tick frame gives its only new command (spec 73 § 5.2).
     pub fn margin_target(&self, s: &PredictionSettings) -> f32 {
         let extra = (self.jitter_ms / JITTER_MS_PER_MARGIN_TICK).floor() as u32;
-        (s.margin_target_ticks + extra).min(s.margin_max_ticks.max(s.margin_target_ticks)) as f32
+        let held = self.input_send_interval.max(1) - 1;
+        s.margin_target_ticks
+            .saturating_add(extra)
+            .saturating_add(held)
+            .min(s.margin_max_ticks.max(s.margin_target_ticks)) as f32
     }
 
     /// Ticks of prediction history kept: `prediction.history_ticks`, clamped to
     /// `1..=`[`MAX_HISTORY_TICKS`].
     pub fn history_cap(s: &PredictionSettings) -> u32 {
         s.history_ticks.clamp(1, MAX_HISTORY_TICKS)
+    }
+
+    /// True while the handshake round trip may start the clock: within one such round trip of the
+    /// connect (ADR-17231).
+    ///
+    /// The lead is counted from the first state's tick, so it is right only if that state is one
+    /// way old. A lost state is resent no sooner than a round trip after it left, so a state that
+    /// arrives inside the first round trip is not a repair. One that arrives later can be: its
+    /// tick is a round trip or more behind the server, and a lead counted from it puts every
+    /// command late until a resync. By then the transport's own sample is due, and the clock
+    /// waits for it and the newer states that come with it.
+    fn handshake_hint_is_prompt(&self) -> bool {
+        self.handshake_rtt_hint
+            .is_some_and(|(rtt_ms, _)| self.handshake_hint_steps as f64 * self.step_ms <= rtt_ms)
     }
 
     /// How deep a rollback compares and re-runs as a correction (spec 120 § 9.4, ADR-8219): the
@@ -1607,11 +1986,165 @@ pub fn set_transport_loss(world: &mut World, loss: f64) {
     }
 }
 
+/// Client: sets the input send interval from the transport's thin-uplink cadence (ADR-11160 (1),
+/// `NetClient::update_essential_input_cadence`), in ticks; 0 counts as 1. Under an interval of
+/// `k` an input frame leaves every `k`-th tick with `k` times the copies, and the state
+/// acknowledgment rides with it, so a 64 kbit/s uplink pays one datagram's headers per `k` ticks
+/// instead of per tick.
+pub fn set_input_send_interval(world: &mut World, interval: u32) {
+    install_prediction(world);
+    let interval = interval.max(1);
+    let mut cp = world.resource_mut::<ClientPrediction>();
+    if cp.input_send_interval != interval {
+        cp.input_send_interval = interval;
+    }
+}
+
+/// Client (`NetSet::Send`): true when this tick's input frame waits for the next send under the
+/// thin-uplink send interval ([`set_input_send_interval`]). The state acknowledgment waits with it.
+pub(crate) fn client_input_held(world: &World) -> bool {
+    if active(world).and_then(|r| r.input).is_none() {
+        return false;
+    }
+    world
+        .get_resource::<ClientPrediction>()
+        .is_some_and(|cp| cp.started && cp.input_frame_held(cp.client_tick))
+}
+
 /// Client: sets the round trip and jitter from the transport (milliseconds); the lead uses them
 /// instead of the estimate from input acknowledgments.
 pub fn set_transport_rtt(world: &mut World, rtt_ms: f64, jitter_ms: f64) {
     install_prediction(world);
     world.resource_mut::<ClientPrediction>().transport_rtt = Some((rtt_ms.max(0.0), jitter_ms.max(0.0)));
+}
+
+/// Client: seeds the positive handshake round-trip and jitter estimate (ADR-10096, ADR-17231) so
+/// `start_clock` can arm prediction on the first server state without waiting an extra post-connect
+/// round trip, while leaving [`ClientPrediction::transport_rtt`] unset until the transport reports
+/// a live post-connect sample.
+pub(crate) fn set_handshake_rtt(world: &mut World, rtt_ms: f64, jitter_ms: f64) {
+    if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+        return;
+    }
+    let jitter = if jitter_ms.is_finite() && jitter_ms >= 0.0 {
+        jitter_ms
+    } else {
+        0.0
+    };
+    install_prediction(world);
+    let mut cp = world.resource_mut::<ClientPrediction>();
+    if cp.handshake_rtt_hint.is_none() {
+        cp.handshake_rtt_hint = Some((rtt_ms, jitter));
+    }
+}
+
+/// Client: reports the local and host gameplay rules/data hashes to client prediction (ADR-17195).
+///
+/// Never disables prediction silently: immediately updates [`PredictionStatus`], emits
+/// [`PredictionStatusChanged`] on state transitions, and logs once with both hashes whenever they
+/// differ. When `safe_to_predict` is `true` and `SessionSettings::predict_on_rules_mismatch` is
+/// `true` (the default), own-entity prediction keeps running with local rules and reconciles
+/// against the server as usual.
+pub fn report_rules_hashes(world: &mut World, local_hash: u64, remote_hash: u64, safe_to_predict: bool) {
+    install_prediction(world);
+    world
+        .resource_mut::<ClientPrediction>()
+        .set_rules_hashes(local_hash, remote_hash, safe_to_predict);
+    sync_prediction_status(world);
+}
+
+/// Client: clears reported rules/data hashes and refreshes [`PredictionStatus`].
+pub fn clear_rules_hashes(world: &mut World) {
+    if let Some(mut cp) = world.get_resource_mut::<ClientPrediction>() {
+        cp.clear_rules_hashes();
+    }
+    sync_prediction_status(world);
+}
+
+/// Effective `SessionSettings::predict_on_rules_mismatch` policy from `NetSettings` and
+/// `NetSession` (defaults to `true`).
+pub(crate) fn predict_on_rules_mismatch(world: &World) -> bool {
+    let from_settings = world
+        .get_resource::<NetSettings>()
+        .is_none_or(|s| s.session.predict_on_rules_mismatch);
+    let from_session = world
+        .get_resource::<crate::session::NetSession>()
+        .is_none_or(|s| s.settings().predict_on_rules_mismatch);
+    from_settings && from_session
+}
+
+/// Reads the live [`PredictionStatus`] of `world` without mutating it (for HUDs and agent reads).
+#[must_use]
+pub fn prediction_status(world: &World) -> PredictionStatus {
+    let is_server = world.get_resource::<NetMode>().is_some_and(|m| m.is_server());
+    let configured = active(world).is_some();
+    let allow = predict_on_rules_mismatch(world);
+    match world.get_resource::<ClientPrediction>() {
+        Some(cp) => PredictionStatus::evaluate(
+            configured,
+            is_server,
+            cp.started,
+            cp.newest_server.is_some(),
+            cp.rules_hashes,
+            allow,
+            cp.predicted_ticks_total,
+        ),
+        None => PredictionStatus::evaluate(configured, is_server, false, false, None, allow, 0),
+    }
+}
+
+/// Recomputes [`PredictionStatus`], logs any rules/data mismatch once with both hashes, and emits
+/// [`PredictionStatusChanged`] on state or reason transitions.
+pub fn sync_prediction_status(world: &mut World) -> PredictionStatus {
+    let status = prediction_status(world);
+    let transition = if let Some(mut cp) = world.get_resource_mut::<ClientPrediction>() {
+        cp.logged_rules_state = log_rules_mismatch_once(cp.logged_rules_state, &status);
+        let next_key = (status.state, status.reason.clone());
+        match &cp.last_status {
+            Some(prev) if *prev == next_key => None,
+            Some((from, _)) => {
+                let ev = PredictionStatusChanged {
+                    from: *from,
+                    to: status.state,
+                    reason: status.reason.clone(),
+                    local_rules_hash: status.local_rules_hash,
+                    remote_rules_hash: status.remote_rules_hash,
+                };
+                cp.last_status = Some(next_key);
+                Some(ev)
+            }
+            None => {
+                let from = PredictionRunState::NotConfigured;
+                let emit = status.state != from || status.rules_mismatch;
+                cp.last_status = Some(next_key);
+                emit.then(|| PredictionStatusChanged {
+                    from,
+                    to: status.state,
+                    reason: status.reason.clone(),
+                    local_rules_hash: status.local_rules_hash,
+                    remote_rules_hash: status.remote_rules_hash,
+                })
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(mut res) = world.get_resource_mut::<PredictionStatus>() {
+        if *res != status {
+            *res = status.clone();
+        }
+    } else {
+        world.insert_resource(status.clone());
+    }
+    if let Some(ev) = transition {
+        if let Some(mut events) = world.get_resource_mut::<PredictionEvents>() {
+            events.status_changed.push(ev.clone());
+        }
+        if let Some(mut msgs) = world.get_resource_mut::<Messages<PredictionStatusChanged>>() {
+            msgs.write(ev);
+        }
+    }
+    status
 }
 
 // ---- helpers ------------------------------------------------------------------------------------
@@ -1694,6 +2227,52 @@ fn pose(reg: &PredictionRegistry, values: &[Option<Snap>]) -> Option<(Vec3, Quat
         .iter()
         .zip(values)
         .find_map(|(c, v)| v.as_ref().and_then(|v| (c.pose)(v)))
+}
+
+fn transform_comp_index(reg: &PredictionRegistry) -> Option<usize> {
+    reg.comps
+        .iter()
+        .position(|c| c.type_id == TypeId::of::<Transform>())
+}
+
+fn shift_transform_snap(snaps: &mut [Option<Snap>], tf_idx: Option<usize>, pos_delta: Vec3, rot_delta: Quat) {
+    let Some(idx) = tf_idx else {
+        return;
+    };
+    let Some(Some(snap)) = snaps.get_mut(idx) else {
+        return;
+    };
+    if let Some(tf) = snap.downcast_ref::<Transform>() {
+        *snap = Arc::new(Transform {
+            translation: tf.translation + pos_delta,
+            rotation: quat_normalize(quat_mul(rot_delta, tf.rotation)),
+            scale: tf.scale,
+        });
+    }
+}
+
+fn set_transform_snap(snaps: &mut [Option<Snap>], tf_idx: Option<usize>, translation: Vec3, rotation: Quat) {
+    let Some(idx) = tf_idx else {
+        return;
+    };
+    let Some(Some(snap)) = snaps.get_mut(idx) else {
+        return;
+    };
+    if let Some(tf) = snap.downcast_ref::<Transform>() {
+        *snap = Arc::new(Transform {
+            translation,
+            rotation,
+            scale: tf.scale,
+        });
+    }
+}
+
+fn apply_non_transform_snaps(dst: &mut [Option<Snap>], src: &[Option<Snap>], tf_idx: Option<usize>) {
+    for (idx, (d, s)) in dst.iter_mut().zip(src.iter()).enumerate() {
+        if Some(idx) != tf_idx {
+            *d = s.clone();
+        }
+    }
 }
 
 fn values_match(reg: &PredictionRegistry, a: &[Option<Snap>], b: &[Option<Snap>]) -> bool {
@@ -1903,6 +2482,40 @@ fn restore_input<I: NetInput>(world: &mut World, tick: u32) {
         .unwrap_or_default();
         if let Some(mut c) = world.get_mut::<InputCommand<I>>(e) {
             c.tick = NetTick(tick);
+            c.value = value;
+        }
+    }
+}
+
+fn stash_input<I: NetInput>(world: &mut World) {
+    let Some(peer) = local_peer(world) else {
+        return;
+    };
+    for (e, local) in controllers(world, peer) {
+        let Some(cmd) = world.get::<InputCommand<I>>(e).map(|c| (c.tick, c.value.clone())) else {
+            continue;
+        };
+        world
+            .resource_mut::<InputStream<I>>()
+            .client
+            .entry(local)
+            .or_default()
+            .stashed = Some(cmd);
+    }
+}
+
+fn unstash_input<I: NetInput>(world: &mut World) {
+    let Some(peer) = local_peer(world) else {
+        return;
+    };
+    for (e, local) in controllers(world, peer) {
+        let stashed = world
+            .resource_mut::<InputStream<I>>()
+            .client
+            .get_mut(&local)
+            .and_then(|s| s.stashed.take());
+        if let (Some((tick, value)), Some(mut c)) = (stashed, world.get_mut::<InputCommand<I>>(e)) {
+            c.tick = tick;
             c.value = value;
         }
     }
@@ -2324,6 +2937,7 @@ pub(crate) fn clear_events(world: &mut World) {
     if let Some(mut ev) = world.get_resource_mut::<PredictionEvents>() {
         ev.rejected.clear();
         ev.bound.clear();
+        ev.status_changed.clear();
     }
 }
 
@@ -2355,11 +2969,13 @@ fn run_predicted_schedule(world: &mut World) {
 /// offsets.
 pub fn net_predict(world: &mut World) {
     let Some(reg) = active(world) else {
+        sync_prediction_status(world);
         return;
     };
     let _span = tracing::trace_span!("net_predict").entered();
     if mode(world).is_server() {
         server_predict(world, &reg);
+        sync_prediction_status(world);
     } else {
         client_step(world, &reg);
     }
@@ -2390,6 +3006,11 @@ fn trust_adopt(world: &mut World, reg: &PredictionRegistry, tick: u32) {
     let refill = tol * (step_ms_of(world) / 1000.0) as f32;
     refresh_trust(world);
     for player in players {
+        // The client records positions for its first local player only, and every local player of a
+        // peer resolves to the same pawn: a report from another slot would move it once more.
+        if player.local != 0 {
+            continue;
+        }
         // The budget refills every tick, whether or not a position was reported, so the adopted
         // drift is bounded per second, not per tick.
         let budget = {
@@ -2507,24 +3128,181 @@ fn client_step(world: &mut World, reg: &PredictionRegistry) {
         (input.ensure_controller)(world, peer);
     }
     if !world.resource::<ClientPrediction>().started {
-        let mut cp = world.resource_mut::<ClientPrediction>();
-        if cp.newest_server.is_some() {
-            cp.start_wait_steps = cp.start_wait_steps.saturating_add(1);
+        {
+            let mut cp = world.resource_mut::<ClientPrediction>();
+            if cp.newest_server.is_some() {
+                cp.start_wait_steps = cp.start_wait_steps.saturating_add(1);
+            }
+            if cp.handshake_rtt_hint.is_some() {
+                cp.handshake_hint_steps = cp.handshake_hint_steps.saturating_add(1);
+            }
         }
+        sync_prediction_status(world);
+        return;
+    }
+    let disabled = world
+        .resource::<ClientPrediction>()
+        .prediction_disabled_by_rules(predict_on_rules_mismatch(world))
+        .is_some();
+    if disabled {
+        // Prediction is disabled by rules-mismatch policy: keep stamping and sending inputs to the
+        // server so the player can still act at full-RTT latency, while running zero local
+        // prediction ticks and showing authoritative server transforms directly (ADR-17195).
+        world.resource_mut::<ClientPrediction>().steps += 1;
+        if let Some(input) = reg.input {
+            (input.latch)(world);
+        }
+        let (n, _) = clock_control(world, reg, &s);
+        for _ in 0..n {
+            let tick = {
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                let next = cp.stamp_tick.max(cp.client_tick).saturating_add(1);
+                cp.stamp_tick = next;
+                cp.client_tick = next;
+                cp.lag = 0.0;
+                next
+            };
+            if let Some(input) = reg.input {
+                let view = client_view_tick(world);
+                (input.capture)(world, tick, view);
+            }
+        }
+        take_dilation_offsets(world);
+        let clear: Vec<Entity> = world
+            .query_filtered::<Entity, With<NetVisualOffset>>()
+            .iter(world)
+            .collect();
+        for e in clear {
+            if let Ok(mut ent) = world.get_entity_mut(e) {
+                ent.remove::<NetVisualOffset>();
+            }
+        }
+        update_clock(world);
+        sync_prediction_status(world);
         return;
     }
     world.resource_mut::<ClientPrediction>().steps += 1;
     if let Some(input) = reg.input {
         (input.latch)(world);
     }
-    let n = clock_control(world, reg, &s);
-    for _ in 0..n {
-        let tick = {
+    let (policy, active_d, t_old, p_old, l_t_old, l_p_old, ticks_per_step_hook) = {
+        let cp = world.resource::<ClientPrediction>();
+        let stamp = cp.stamp_tick.max(cp.client_tick);
+        (
+            cp.input_delay_policy(&s),
+            cp.input_delay.current(),
+            stamp,
+            cp.client_tick,
+            cp.stamp_lag,
+            cp.lag,
+            cp.ticks_per_step,
+        )
+    };
+    let fast_off = !policy.is_enabled()
+        && active_d == 0
+        && t_old == p_old
+        && (l_t_old - l_p_old).abs() <= DILATION_EPSILON;
+    if fast_off {
+        let (n, _resynced) = clock_control(world, reg, &s);
+        for _ in 0..n {
+            let tick = {
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                let next = cp.stamp_tick.max(cp.client_tick).saturating_add(1);
+                cp.stamp_tick = next;
+                cp.client_tick = next;
+                cp.lag = cp.stamp_lag;
+                next
+            };
+            run_client_tick(world, reg, tick, false, &s);
+        }
+        if n == 0 {
             let mut cp = world.resource_mut::<ClientPrediction>();
-            cp.client_tick = cp.client_tick.saturating_add(1);
-            cp.client_tick
+            cp.lag = cp.stamp_lag;
+        }
+    } else {
+        let t_cont_old = f64::from(t_old) - l_t_old;
+        let p_cont_old = f64::from(p_old) - l_p_old;
+        let (n_stamp, resynced) = clock_control(world, reg, &s);
+        for _ in 0..n_stamp {
+            let t = {
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                let next = cp.stamp_tick.max(cp.client_tick).saturating_add(1);
+                cp.stamp_tick = next;
+                next
+            };
+            if let Some(input) = reg.input {
+                let view = client_view_tick(world);
+                (input.capture)(world, t, view);
+            }
+        }
+        let estimate = server_estimate_of(world);
+        let (t_new, l_t_new, step_ms, need_ticks, lead_ticks) = {
+            let cp = world.resource::<ClientPrediction>();
+            let t_new = cp.stamp_tick.max(cp.client_tick);
+            let lead = (f64::from(t_new) - estimate).round().max(0.0) as u16;
+            (t_new, cp.stamp_lag, cp.step_ms, cp.delay_need_ticks(&s), lead)
         };
-        run_client_tick(world, reg, tick, false, &s);
+        let (n_present, new_present_lag) = if resynced {
+            world
+                .resource_mut::<ClientPrediction>()
+                .input_delay
+                .step(&policy, need_ticks, lead_ticks, step_ms, true);
+            (n_stamp, 0.0)
+        } else if ticks_per_step_hook.is_some() {
+            let new_d = world
+                .resource_mut::<ClientPrediction>()
+                .input_delay
+                .step(&policy, need_ticks, lead_ticks, step_ms, true);
+            let target_p = t_new.saturating_sub(u32::from(new_d)).max(p_old);
+            (target_p.saturating_sub(p_old), 0.0)
+        } else {
+            let present_settled = ((t_cont_old - f64::from(active_d)) - p_cont_old).abs() <= 0.02;
+            let new_d = world.resource_mut::<ClientPrediction>().input_delay.step(
+                &policy,
+                need_ticks,
+                lead_ticks,
+                step_ms,
+                present_settled,
+            );
+            let t_cont_new = f64::from(t_new) - l_t_new;
+            let max = if s.max_dilation.is_finite() {
+                s.max_dilation.clamp(0.0, MAX_DILATION)
+            } else {
+                0.0
+            };
+            let desired = t_cont_new - f64::from(new_d);
+            let delta = desired - p_cont_old;
+            let step_p = if max > 0.0 {
+                delta.clamp(1.0 - max, 1.0 + max)
+            } else {
+                delta.clamp(0.0, 2.0)
+            };
+            let p_cont_new = (p_cont_old + step_p).min(t_cont_new);
+            let ahead = p_cont_new - f64::from(p_old);
+            let n_p_f = (ahead - DILATION_EPSILON).ceil().max(0.0);
+            let mut n_present = n_p_f as u32;
+            let mut new_present_lag = (n_p_f - ahead).clamp(0.0, 1.0 - DILATION_EPSILON);
+            if p_old.saturating_add(n_present) > t_new {
+                n_present = t_new.saturating_sub(p_old);
+                new_present_lag = l_t_new;
+            }
+            (n_present, new_present_lag)
+        };
+        if let Some(input) = reg.input {
+            (input.stash)(world);
+        }
+        world.resource_mut::<ClientPrediction>().lag = new_present_lag;
+        for _ in 0..n_present {
+            let tick = {
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                cp.client_tick = cp.client_tick.saturating_add(1);
+                cp.client_tick
+            };
+            run_present_tick(world, reg, tick, &s);
+        }
+        if let Some(input) = reg.input {
+            (input.unstash)(world);
+        }
     }
     // The new dilation parts first: an entity that gets one keeps its offset component through the
     // decay (no remove and re-insert every dilated frame).
@@ -2535,6 +3313,29 @@ fn client_step(world: &mut World, reg: &PredictionRegistry) {
     apply_visual_children(world);
     reject_spawns(world, &s);
     update_clock(world);
+    sync_prediction_status(world);
+}
+
+/// Remembers a clock adjustment of `delta` ticks at tick `at`; see [`MAX_ADJUSTMENTS`].
+fn note_adjustment(cp: &mut ClientPrediction, at: u32, delta: i32) {
+    if cp.adjustments.len() >= MAX_ADJUSTMENTS {
+        cp.adjustments.pop_front();
+    }
+    cp.adjustments.push_back((at, delta));
+}
+
+/// Remembers a correction at the current step, and forgets those [`prediction_report`] no longer
+/// counts.
+fn note_correction(cp: &mut ClientPrediction) {
+    let now = cp.steps;
+    while cp
+        .corrections_at
+        .front()
+        .is_some_and(|s| now.saturating_sub(*s) >= RATE_WINDOW_TICKS)
+    {
+        cp.corrections_at.pop_front();
+    }
+    cp.corrections_at.push_back(now);
 }
 
 fn adjustment_pending(cp: &ClientPrediction, fb: &Feedback) -> f32 {
@@ -2542,13 +3343,31 @@ fn adjustment_pending(cp: &ClientPrediction, fb: &Feedback) -> f32 {
     cp.adjustments
         .iter()
         .map(|(at, d)| {
-            // Subtract in integers. Past 2^24 both ticks round to the same `f32`, so a
-            // one-tick gap would read as zero and the adjustment would never wear off.
-            let delta = i64::from(fb.acked) - i64::from(*at);
-            let frac = (delta as f32 / count).clamp(0.0, 1.0);
+            let frac = (frames_after(cp, *at, fb.acked) as f32 / count).clamp(0.0, 1.0);
             *d as f32 * (1.0 - frac)
         })
         .sum()
+}
+
+/// Input frames the server's margin average can hold that left after the adjustment at tick `at`:
+/// the frames sent on ticks in `(at, acked]`. The server averages over its last `count` frames, so
+/// an adjustment is reflected in full once `count` of them follow it. Ticks older than the frame
+/// log count one frame each (the every-tick cadence), and with no frame log at all the result is
+/// the tick gap.
+fn frames_after(cp: &ClientPrediction, at: u32, acked: u32) -> i64 {
+    // Subtract in integers. Past 2^24 both ticks round to the same `f32`, so a one-tick gap
+    // would read as zero and the adjustment would never wear off.
+    let gap = i64::from(acked) - i64::from(at);
+    if gap <= 0 {
+        return 0;
+    }
+    let Some(&oldest) = cp.sent_frames.front() else {
+        return gap;
+    };
+    // Ticks in `(at, acked]` the log does not cover: before its oldest frame.
+    let uncovered = (i64::from(oldest.min(acked.saturating_add(1))) - i64::from(at) - 1).max(0);
+    let logged = cp.sent_frames.iter().filter(|&&t| t > at && t <= acked).count() as i64;
+    uncovered + logged
 }
 
 /// Signed distance from `old` to `new` that fits in `i32`. Narrowing each `u32` tick before
@@ -2574,19 +3393,25 @@ fn tick_delta_i32(new: u32, old: u32) -> i32 {
 /// continuous time (`put_dilation_offsets`), so they move `1 -+ max_dilation` ticks' worth each
 /// frame, not 0 or 2 (the P2 row). With the margin on target the continuous time catches up with
 /// the tick at the same rate, without running an extra tick.
-fn clock_control(world: &mut World, reg: &PredictionRegistry, s: &PredictionSettings) -> u32 {
+fn clock_control(world: &mut World, reg: &PredictionRegistry, s: &PredictionSettings) -> (u32, bool) {
     let mut cp = world.resource_mut::<ClientPrediction>();
     if let Some(k) = cp.ticks_per_step {
+        cp.stamp_lag = 0.0;
         cp.lag = 0.0;
-        return k;
+        return (k, false);
     }
     let Some(fb) = cp.feedback else {
-        return advance(&mut cp, 0.0, s);
+        return (advance(&mut cp, 0.0, s), false);
     };
     // Adjustments the report already reflects in full are forgotten.
-    let count = fb.count.max(1);
-    cp.adjustments
-        .retain(|(at, _)| fb.acked < at.saturating_add(count));
+    let count = i64::from(fb.count.max(1));
+    let keep: Vec<bool> = cp
+        .adjustments
+        .iter()
+        .map(|(at, _)| frames_after(&cp, *at, fb.acked) < count)
+        .collect();
+    let mut keep = keep.into_iter();
+    cp.adjustments.retain(|_| keep.next().unwrap_or(true));
     let target = cp.margin_target(s);
     // The margin this lead produces once the server's average holds only commands sent after
     // every adjustment so far: the reported average minus its stale part.
@@ -2606,8 +3431,10 @@ fn clock_control(world: &mut World, reg: &PredictionRegistry, s: &PredictionSett
     if fresh && (error.abs() > window || cp.negative_run >= NEGATIVE_MARGIN_RESYNC) {
         let jump = -error.round() as i64;
         resync(world, reg, jump);
-        world.resource_mut::<ClientPrediction>().lag = 0.0;
-        return 1;
+        let mut cp = world.resource_mut::<ClientPrediction>();
+        cp.stamp_lag = 0.0;
+        cp.lag = 0.0;
+        return (1, true);
     }
     let rate = if error >= 1.0 {
         -1.0
@@ -2616,10 +3443,10 @@ fn clock_control(world: &mut World, reg: &PredictionRegistry, s: &PredictionSett
     } else {
         0.0
     };
-    advance(&mut cp, rate, s)
+    (advance(&mut cp, rate, s), false)
 }
 
-/// Advances the client's continuous time by one fixed step at `rate` (-1 slows by
+/// Advances the client's continuous stamp time by one fixed step at `rate` (-1 slows by
 /// `max_dilation`, +1 speeds up by it, 0 runs at the server's rate and lets the continuous time
 /// catch up with the tick) and returns the ticks that start in the step. Each inserted or skipped
 /// tick is an adjustment of the lead (`stats.dilated`).
@@ -2629,7 +3456,7 @@ fn advance(cp: &mut ClientPrediction, rate: f64, s: &PredictionSettings) -> u32 
     } else {
         0.0
     };
-    let lag = cp.lag.clamp(0.0, 1.0);
+    let lag = cp.stamp_lag.clamp(0.0, 1.0);
     let step = if rate == 0.0 {
         1.0 + lag.min(max)
     } else {
@@ -2639,15 +3466,18 @@ fn advance(cp: &mut ClientPrediction, rate: f64, s: &PredictionSettings) -> u32 
     // whose start it reaches run now; a remainder within rounding of a tick start counts as reached.
     let ahead = step - lag;
     let n = (ahead - DILATION_EPSILON).ceil().max(0.0);
-    cp.lag = (n - ahead).clamp(0.0, 1.0 - DILATION_EPSILON);
+    cp.stamp_lag = (n - ahead).clamp(0.0, 1.0 - DILATION_EPSILON);
+    if cp.input_delay.current() == 0 && cp.stamp_tick <= cp.client_tick {
+        cp.lag = cp.stamp_lag;
+    }
     let n = n as u32;
-    let at = cp.client_tick;
+    let at = cp.stamp_tick.max(cp.client_tick);
     if n == 0 {
-        cp.adjustments.push_back((at, -1));
+        note_adjustment(cp, at, -1);
         cp.stats.dilated -= 1;
     } else if n >= 2 {
         let extra = (n - 1) as i32;
-        cp.adjustments.push_back((at, extra));
+        note_adjustment(cp, at, extra);
         cp.stats.dilated += i64::from(extra);
     }
     n
@@ -2662,17 +3492,19 @@ const DILATION_EPSILON: f64 = 1e-9;
 fn resync(world: &mut World, reg: &PredictionRegistry, jump: i64) {
     let (old, new) = {
         let mut cp = world.resource_mut::<ClientPrediction>();
-        let old = cp.client_tick;
+        let old = cp.stamp_tick.max(cp.client_tick);
         let floor = cp.newest_server.unwrap_or(0);
         let new = (i64::from(old) + jump).clamp(i64::from(floor), i64::from(u32::MAX - 1)) as u32;
+        let new_present = new.saturating_sub(u32::from(cp.input_delay.current())).max(floor);
         cp.stats.resyncs += 1;
         cp.negative_run = 0;
+        cp.stamp_lag = 0.0;
         cp.lag = 0.0;
         if new < old {
             // Ticks jumped backward are not sent again: the stream holds until it passes them.
             cp.hold_through = cp.max_sent.max(cp.hold_through);
             for h in cp.history.values_mut() {
-                h.ring.retain(|(t, _)| *t <= new);
+                h.ring.retain(|(t, _)| *t <= new_present);
             }
         }
         // The server's margin reflects the jump from the first command sent after it: forward,
@@ -2684,8 +3516,9 @@ fn resync(world: &mut World, reg: &PredictionRegistry, jump: i64) {
         } else {
             cp.hold_through.map_or(old, |h| h.max(old))
         };
-        cp.adjustments.push_back((edge, tick_delta_i32(new, old)));
-        cp.client_tick = new;
+        note_adjustment(&mut cp, edge, tick_delta_i32(new, old));
+        cp.stamp_tick = new;
+        cp.client_tick = new_present;
         (old, new)
     };
     if new < old
@@ -2696,6 +3529,38 @@ fn resync(world: &mut World, reg: &PredictionRegistry, jump: i64) {
     tracing::info!(target: "net", from = old, to = new, "net.lead_resync");
 }
 
+/// Runs one first-time predicted tick at the delayed present `P`, restoring the input that was
+/// already stamped for `tick` rather than capturing a new input.
+fn run_present_tick(world: &mut World, reg: &PredictionRegistry, tick: u32, s: &PredictionSettings) {
+    world.resource_mut::<ClientPrediction>().predicted_ticks_total += 1;
+    set_state(world, tick, false, false);
+    if let Some(input) = reg.input {
+        (input.restore)(world, tick);
+    }
+    apply_tick_driven_motion(world, NetTick(tick));
+    let before = if cfg!(debug_assertions) {
+        world.increment_change_tick()
+    } else {
+        world.change_tick()
+    };
+    if s.verify_resim {
+        verify_tick(world, reg, tick);
+    } else {
+        run_predicted_schedule(world);
+    }
+    if cfg!(debug_assertions) {
+        check_unregistered_writes(world, reg, before, false);
+    }
+    record_history(world, reg, tick, s);
+    if s.trust_client_within_m.is_some()
+        && let Some(input) = reg.input
+        && let Some(e) = reported_entity(world)
+        && let Some(t) = world.get::<Transform>(e).copied()
+    {
+        (input.record_pos)(world, tick, t.translation);
+    }
+}
+
 fn run_client_tick(
     world: &mut World,
     reg: &PredictionRegistry,
@@ -2703,6 +3568,10 @@ fn run_client_tick(
     resim: bool,
     s: &PredictionSettings,
 ) {
+    let _span = resim.then(|| tracing::trace_span!("net_resim_tick").entered());
+    if !resim {
+        world.resource_mut::<ClientPrediction>().predicted_ticks_total += 1;
+    }
     set_state(world, tick, resim, false);
     if let Some(input) = reg.input {
         if resim {
@@ -2934,74 +3803,35 @@ fn record_history(world: &mut World, reg: &PredictionRegistry, tick: u32, s: &Pr
 /// the cap is off (`0`, negative or non-finite), and the decay is the plain half-life.
 #[must_use]
 pub fn max_correction_step_m(s: &PredictionSettings, step_ms: f64) -> Option<f32> {
-    let speed = s.max_correction_speed_mps;
-    let step = (f64::from(speed) * step_ms / 1000.0) as f32;
-    (speed.is_finite() && speed > 0.0 && step.is_finite() && step > 0.0).then_some(step)
+    crate::predict_driver::max_correction_step_for(s.max_correction_speed_mps, step_ms)
 }
-
-/// The share of the cap that also bounds each step from below while the cap is on: the half-life's
-/// tail is finished at a slow constant speed instead of taking ever smaller steps, so the time a
-/// capped correction takes to settle is made up at its end (spec 73 § 13 test 2: 1 m below 1 mm
-/// within 400 ms at the defaults, ADR-10900).
-const CORRECTION_FLOOR_SHARE: f32 = 0.125;
 
 /// How far one step closes a correction offset of length `len` (ADR-10900): the half-life's
 /// `len * (1 - keep)`, held between an eighth of `max_step_m` and `max_step_m` when the cap is on,
-/// never more than `len`. With the cap off (`None`) it is the half-life's share alone.
+/// never more than `len`. With the cap off (`None`) it is the half-life's share alone. The body is
+/// [`crate::predict_driver::correction_step_m`], which the ECS-free driver shares (ADR-16136).
 #[must_use]
 pub fn correction_step_m(len: f32, keep: f32, max_step_m: Option<f32>) -> f32 {
-    let decay = len * (1.0 - keep);
-    match max_step_m {
-        None => decay,
-        // `max` then `min`, not `clamp`: a caller's cap that is not a positive number must not panic.
-        Some(cap) => decay.max(cap * CORRECTION_FLOOR_SHARE).min(cap).min(len),
-    }
+    crate::predict_driver::correction_step_m(len, keep, max_step_m)
 }
 
 /// One step of the translation decay of a [`NetVisualOffset`] (`keep` is the half-life's factor for
 /// one step, `max_step_m` from [`max_correction_step_m`]). The drawn pose moves by
 /// [`correction_step_m`] along the offset; with the cap off it is `translation * keep`, bit for bit
-/// as before ADR-10900. Fixed-order IEEE scalar operations only (ADR-4770).
+/// as before ADR-10900. Fixed-order IEEE scalar operations only (ADR-4770); the body is
+/// [`crate::predict_driver::decayed_offset`] (ADR-16136).
 #[must_use]
 pub fn decayed_offset(translation: Vec3, keep: f32, max_step_m: Option<f32>) -> Vec3 {
-    if max_step_m.is_none() {
-        return translation * keep;
-    }
-    let len = translation.length();
-    if len.is_nan() || len <= 0.0 {
-        return Vec3::ZERO;
-    }
-    let step = correction_step_m(len, keep, max_step_m);
-    if step >= len {
-        return Vec3::ZERO;
-    }
-    translation * ((len - step) / len)
+    crate::predict_driver::decayed_offset(translation, keep, max_step_m)
 }
 
 /// The offset to store so that one step of [`decayed_offset`] draws `drawn` (the inverse of the
 /// decay, for code that keeps its own smoothing and writes the result into [`NetVisualOffset`],
-/// such as `regia_framework`'s vehicles). `keep` above 0.
+/// such as `regia_framework`'s vehicles). `keep` above 0. The body is
+/// [`crate::predict_driver::offset_before_decay`] (ADR-16136).
 #[must_use]
 pub fn offset_before_decay(drawn: Vec3, keep: f32, max_step_m: Option<f32>) -> Vec3 {
-    let Some(cap) = max_step_m else {
-        return drawn / keep;
-    };
-    let d = drawn.length();
-    if d.is_nan() || d <= 0.0 {
-        return Vec3::ZERO;
-    }
-    // `len - correction_step_m(len)` grows with `len` in three pieces: the floor, the half-life,
-    // then the cap. Invert the piece `d` falls in.
-    let floor = cap * CORRECTION_FLOOR_SHARE;
-    let share = 1.0 - keep;
-    let len = if share <= 0.0 || d <= floor * keep / share {
-        d + floor
-    } else if share > 0.0 && d < cap * keep / share {
-        d / keep
-    } else {
-        d + cap
-    };
-    drawn * (len / d)
+    crate::predict_driver::offset_before_decay(drawn, keep, max_step_m)
 }
 
 /// Decays each correction offset; a zero offset loses its component unless its entity is in
@@ -3190,11 +4020,23 @@ fn reject_spawns(world: &mut World, s: &PredictionSettings) {
     }
 }
 
+fn server_estimate_of(world: &World) -> f64 {
+    let (newest, rtt_ticks) = {
+        let cp = world.resource::<ClientPrediction>();
+        (cp.newest_server, cp.rtt_ticks())
+    };
+    world
+        .get_resource::<NetInterpolation>()
+        .and_then(|ni| ni.clock.server_tick_estimate(ni.now_ms))
+        .unwrap_or_else(|| f64::from(newest.unwrap_or(0)) + rtt_ticks / 2.0)
+}
+
 fn update_clock(world: &mut World) {
-    let (client_tick, newest, rtt_ticks, rtt_ms, jitter_ms) = {
+    let (client_tick, stamp_tick, newest, rtt_ticks, rtt_ms, jitter_ms) = {
         let cp = world.resource::<ClientPrediction>();
         (
             cp.client_tick,
+            cp.stamp_tick.max(cp.client_tick),
             cp.newest_server,
             cp.rtt_ticks(),
             cp.rtt_ms.unwrap_or(0.0),
@@ -3212,10 +4054,32 @@ fn update_clock(world: &mut World) {
         client_tick: NetTick(client_tick),
         server_tick_estimate: NetTickFrac(estimate),
         interp_tick: NetTickFrac(interp_tick),
-        lead: (f64::from(client_tick) - estimate).round() as i32,
+        lead: (f64::from(stamp_tick) - estimate).round() as i32,
         rtt_ms,
         jitter_ms,
     };
+}
+
+/// Client apply hook: records that `e` transitioned from proxy to `NetRole::Predicted` at server
+/// `tick` so reconciliation waits for its authoritative state at or after `tick` and adopts it as
+/// a clean placement instead of a correction snap (ADR-17195).
+pub(crate) fn note_promoted_predicted(world: &mut World, e: Entity, tick: NetTick) {
+    if let Some(mut cp) = world.get_resource_mut::<ClientPrediction>() {
+        cp.promoted_at.insert(e, tick.0);
+        if let Some(h) = cp.history.get_mut(&e) {
+            h.ring.clear();
+            h.confirmed_through = None;
+            h.reconciled_at = None;
+        }
+    }
+}
+
+/// Client apply hook: clears any pending promotion watermark when an entity leaves
+/// `NetRole::Predicted`.
+pub(crate) fn clear_promoted_predicted(world: &mut World, e: Entity) {
+    if let Some(mut cp) = world.get_resource_mut::<ClientPrediction>() {
+        cp.promoted_at.remove(&e);
+    }
 }
 
 /// Client, before queued server ticks apply: predicted components go back to the newest server
@@ -3231,6 +4095,13 @@ pub(crate) fn client_before_apply(world: &mut World, has_frames: bool) {
     let Some(reg) = active(world) else {
         return;
     };
+    if world
+        .resource::<ClientPrediction>()
+        .prediction_disabled_by_rules(predict_on_rules_mismatch(world))
+        .is_some()
+    {
+        return;
+    }
     let list = predicted_entities(world);
     for (e, id) in list {
         let (prev, ticks) = {
@@ -3309,10 +4180,12 @@ pub(crate) fn client_after_apply(world: &mut World, has_frames: bool) {
     bind_spawns(world, &reg);
     let list = predicted_entities(world);
     let present: HashSet<Entity> = list.iter().map(|(e, _)| *e).collect();
-    world
-        .resource_mut::<ClientPrediction>()
-        .history
-        .retain(|e, _| present.contains(e));
+    {
+        let mut cp = world.resource_mut::<ClientPrediction>();
+        cp.history.retain(|e, _| present.contains(e));
+        cp.promoted_at.retain(|e, _| present.contains(e));
+        cp.entity_tiers.retain(|e, _| present.contains(e));
+    }
     let teleported: HashSet<Entity> = world.resource::<NetEvents>().teleported.iter().copied().collect();
     // The server values of tick S, now in the world.
     for (e, id) in &list {
@@ -3349,18 +4222,72 @@ pub(crate) fn client_after_apply(world: &mut World, has_frames: bool) {
         // The command of S itself stays: a missing later command repeats it.
         (input.client_prune)(world, tick.saturating_sub(1));
     }
+    let disabled = world
+        .resource::<ClientPrediction>()
+        .prediction_disabled_by_rules(predict_on_rules_mismatch(world))
+        .is_some();
     if !world.resource::<ClientPrediction>().started {
-        start_clock(world, &reg, tick, &s);
+        start_clock(world, &reg, tick, &s, !disabled);
+        sync_prediction_status(world);
+        return;
+    }
+    if disabled {
+        // Keep authoritative server values directly without rolling back or re-simulating.
+        // Leave `confirmed_through` and `reconciled_at` unset so re-arming prediction adopts
+        // entities cleanly instead of triggering a spurious rollback reset and visual snap
+        // (ADR-17231).
+        for h in world.resource_mut::<ClientPrediction>().history.values_mut() {
+            h.ring.clear();
+            h.predicted = None;
+            h.confirmed_through = None;
+            h.reconciled_at = None;
+        }
+        sync_prediction_status(world);
         return;
     }
     let client_tick = world.resource::<ClientPrediction>().client_tick;
     // Per-entity reconcile ticks (ADR-2413): on the state channel a tick's state can come in
     // several frames, and an entity whose record was lost still holds an older server state.
-    let deferred = if from_state {
+    let mut deferred = if from_state {
         deferred_at(world, &list, tick)
     } else {
         HashSet::new()
     };
+    let mut promoted_ready: HashSet<Entity> = HashSet::new();
+    if !world.resource::<ClientPrediction>().promoted_at.is_empty() {
+        let carried: HashMap<Entity, Option<u32>> = {
+            let client = world.get_resource::<crate::replication::ClientReplication>();
+            list.iter()
+                .map(|(e, id)| {
+                    let c = id.and_then(|nid| client.and_then(|cl| cl.state.carried_tick(nid).map(|t| t.0)));
+                    (*e, c)
+                })
+                .collect()
+        };
+        let mut cp = world.resource_mut::<ClientPrediction>();
+        for (e, _) in &list {
+            let Some(&promo_tick) = cp.promoted_at.get(e) else {
+                continue;
+            };
+            let arrived = if from_state {
+                carried.get(e).copied().flatten().is_some_and(|c| c >= promo_tick)
+            } else {
+                tick >= promo_tick
+            };
+            if arrived {
+                cp.promoted_at.remove(e);
+                deferred.remove(e);
+                promoted_ready.insert(*e);
+                if let Some(h) = cp.history.get_mut(e) {
+                    h.ring.clear();
+                    h.confirmed_through = None;
+                    h.reconciled_at = None;
+                }
+            } else {
+                deferred.insert(*e);
+            }
+        }
+    }
     if !deferred.is_empty() {
         world.resource_mut::<ClientPrediction>().stats.deferred += deferred.len() as u64;
         tracing::debug!(target: "net", tick, entities = deferred.len(), "net.prediction_deferred");
@@ -3369,8 +4296,9 @@ pub(crate) fn client_after_apply(world: &mut World, has_frames: bool) {
     let mut reset = tick > client_tick;
     // A predicted entity on its first server state (spawned or made predicted since the last
     // reconcile) has no history because it is new, not because S left the ring (§ 6.3 step 1):
-    // it catches up from S to the client tick with the others, and that is not a reset.
-    let mut adopt = false;
+    // it catches up from S to the client tick with the others, and that is not a reset. Initial
+    // placement is treated like a clean spawn/teleport rather than a misprediction correction.
+    let mut adopted: Vec<Entity> = Vec::new();
     let mut max_err = 0.0f32;
     let mut teleport_now: Vec<Entity> = Vec::new();
     {
@@ -3379,12 +4307,16 @@ pub(crate) fn client_after_apply(world: &mut World, has_frames: bool) {
             if id.is_none() || deferred.contains(e) {
                 continue;
             }
+            if promoted_ready.contains(e) {
+                adopted.push(*e);
+                continue;
+            }
             if teleported.contains(e) {
                 teleport_now.push(*e);
                 continue;
             }
             let Some(h) = cp.history.get(e) else {
-                adopt = true;
+                adopted.push(*e);
                 continue;
             };
             let Some(server) = &h.server else {
@@ -3400,13 +4332,14 @@ pub(crate) fn client_after_apply(world: &mut World, has_frames: bool) {
                     }
                 }
                 // Never predicted and never confirmed: new to prediction.
-                None if h.ring.is_empty() && h.confirmed_through.is_none() => adopt = true,
+                None if h.ring.is_empty() && h.confirmed_through.is_none() => adopted.push(*e),
                 None => reset = true,
             }
         }
     }
+    let adopt = !adopted.is_empty();
     if adopt {
-        tracing::debug!(target: "net", tick, client_tick, "net.prediction_adopted");
+        tracing::debug!(target: "net", tick, client_tick, count = adopted.len(), "net.prediction_adopted");
     }
     if !mismatch && !reset && !adopt && teleport_now.is_empty() {
         // The common case: no correction. Predicted values come back; history at or below S goes.
@@ -3437,6 +4370,7 @@ pub(crate) fn client_after_apply(world: &mut World, has_frames: bool) {
         tick,
         client_tick,
         &teleport_now,
+        &adopted,
         &deferred,
         mismatch,
         reset,
@@ -3453,6 +4387,7 @@ fn rollback(
     tick: u32,
     client_tick: u32,
     teleported: &[Entity],
+    adopted: &[Entity],
     deferred: &HashSet<Entity>,
     mismatch: bool,
     reset: bool,
@@ -3478,17 +4413,46 @@ fn rollback(
     // state and re-runs to the client tick, so prediction stays on; only a rollback the input
     // history cannot replay (or a server state ahead of the client tick) clears the history and
     // snaps, as every over-cap rollback did before.
-    let cleared = tick > client_tick || need > INPUT_HISTORY_TICKS;
+    // The per-frame cap (`max_resim_per_frame`, at most the input history) bounds a frame's
+    // re-run work; a rollback past it takes the cleared path.
+    let frame_cap = world
+        .resource::<ClientPrediction>()
+        .max_resim_per_frame
+        .min(INPUT_HISTORY_TICKS);
+    let capped = tick <= client_tick && need <= INPUT_HISTORY_TICKS && need > frame_cap;
+    let cleared = tick > client_tick || need > frame_cap;
     let over_cap = cleared || need > world.resource::<ClientPrediction>().resim_depth(s);
+    if s.tiered.enabled && !cleared {
+        rollback_tiered(
+            world,
+            reg,
+            list,
+            tick,
+            client_tick,
+            need,
+            over_cap,
+            teleported,
+            adopted,
+            deferred,
+            &pre,
+            mismatch,
+            reset,
+            max_err,
+            s,
+        );
+        return;
+    }
     {
         let mut cp = world.resource_mut::<ClientPrediction>();
+        if capped {
+            cp.stats.resim_capped += 1;
+        }
         cp.stats.last_rollback_entities = list.len() as u32;
         cp.stats.teleports += teleported.len() as u64;
         if mismatch && !over_cap {
             cp.stats.corrections += 1;
             cp.stats.max_error_m = cp.stats.max_error_m.max(max_err);
-            let now = cp.steps;
-            cp.corrections_at.push_back(now);
+            note_correction(&mut cp);
         }
         if (reset && !mismatch) || over_cap {
             cp.stats.resets += 1;
@@ -3570,10 +4534,24 @@ fn rollback(
         }
     }
     if !cleared {
+        let saved = {
+            let cp = world.resource::<ClientPrediction>();
+            cp.stamp_tick.saturating_sub(client_tick)
+        };
+        let stash = saved > 0;
+        if stash && let Some(input) = reg.input {
+            (input.stash)(world);
+        }
         for t in tick.saturating_add(1)..=client_tick {
             run_client_tick(world, reg, t, true, s);
         }
-        world.resource_mut::<ClientPrediction>().stats.resim_ticks_last = need;
+        if stash && let Some(input) = reg.input {
+            (input.unstash)(world);
+        }
+        let mut cp = world.resource_mut::<ClientPrediction>();
+        cp.stats.resim_ticks_last = need;
+        cp.stats.resim_ticks_max = cp.stats.resim_ticks_max.max(need);
+        cp.resim_ticks_saved += u64::from(saved);
     } else {
         world.resource_mut::<ClientPrediction>().stats.resim_ticks_last = 0;
     }
@@ -3582,11 +4560,20 @@ fn rollback(
     }
     // The rendered pose keeps the pre-correction pose and decays to the corrected one. A rollback
     // over the depth re-ran like any correction, so it smooths too; only a teleport, a jump over
-    // the snap threshold or a cleared history snaps (spec 120 § 9.4).
+    // the snap threshold or a cleared history snaps (spec 120 § 9.4). Initial spawn/adoption
+    // placements snap cleanly with zero visual offset and are never counted as misprediction
+    // corrections or snaps (ADR-17195).
     let snap_rot = std::f32::consts::FRAC_PI_2;
     let mut largest = 0.0f32;
+    let mut own_err_largest = 0.0f32;
     let mut snapped = false;
     for (e, _) in list {
+        if adopted.contains(e) {
+            if let Ok(mut ent) = world.get_entity_mut(*e) {
+                ent.insert(NetVisualOffset::default());
+            }
+            continue;
+        }
         let Some((pt, pr)) = pre.get(e).copied() else {
             continue;
         };
@@ -3594,7 +4581,11 @@ fn rollback(
             continue;
         };
         let jump = pt - post.translation;
-        largest = largest.max(jump.length());
+        let jump_m = jump.length();
+        largest = largest.max(jump_m);
+        if !teleported.contains(e) {
+            own_err_largest = own_err_largest.max(jump_m);
+        }
         let mut o = world.get::<NetVisualOffset>(*e).copied().unwrap_or_default();
         o.translation += jump;
         o.rotation = quat_normalize(quat_mul(quat_mul(pr, post.rotation.conjugate()), o.rotation));
@@ -3611,20 +4602,565 @@ fn rollback(
         }
     }
     let mut cp = world.resource_mut::<ClientPrediction>();
-    cp.stats.last_correction_m = largest;
+    cp.spawn_placements += adopted.len() as u64;
+    if largest > 0.0 || mismatch || reset || over_cap || !teleported.is_empty() {
+        cp.stats.last_correction_m = largest;
+    }
     if snapped {
         cp.stats.snaps += 1;
     }
+    if (mismatch || reset || over_cap) && own_err_largest > 0.0 {
+        cp.own_correction_max_m = cp.own_correction_max_m.max(own_err_largest);
+        if own_err_largest > PLAY_FEEL_SNAP_THRESHOLD_M {
+            cp.snaps_over_25cm += 1;
+        }
+    }
 }
 
-fn start_clock(world: &mut World, reg: &PredictionRegistry, tick: u32, s: &PredictionSettings) {
-    let start = {
+/// Distance-tiered ECS rollback (ADR-16727): Near entities re-simulate through `PredictedUpdate`,
+/// Mid entities snap their present pose by the authority delta and blend via [`NetVisualOffset`],
+/// and Far entities linearly extrapolate from the authoritative state. When no Near entity
+/// mismatched, `PredictedUpdate` re-simulation is skipped completely.
+#[allow(clippy::too_many_arguments)]
+fn rollback_tiered(
+    world: &mut World,
+    reg: &PredictionRegistry,
+    list: &[(Entity, Option<NetId>)],
+    tick: u32,
+    client_tick: u32,
+    need: u32,
+    over_cap: bool,
+    teleported: &[Entity],
+    adopted: &[Entity],
+    deferred: &HashSet<Entity>,
+    pre: &HashMap<Entity, (Vec3, Quat)>,
+    mismatch: bool,
+    reset: bool,
+    max_err: f32,
+    s: &PredictionSettings,
+) {
+    let _span = tracing::trace_span!("net_resim_tiered").entered();
+    let near_r = s.tiered.near_radius_m.max(0.0);
+    let mid_r = s.tiered.mid_radius_m.max(near_r);
+    let hyst = s.tiered.hysteresis_m.max(0.0);
+
+    // Focus positions come from locally-owned predicted entities.
+    let focus: Vec<Vec3> = list
+        .iter()
+        .filter(|(e, _)| world.get::<NetOwnedLocally>(*e).is_some())
+        .filter_map(|(e, _)| {
+            pre.get(e)
+                .map(|(p, _)| *p)
+                .or_else(|| world.get::<Transform>(*e).map(|t| t.translation))
+        })
+        .collect();
+
+    let entity_meta: Vec<(Entity, bool, Option<Vec3>)> = list
+        .iter()
+        .map(|(e, id)| {
+            let owned = id.is_none() || world.get::<NetOwnedLocally>(*e).is_some();
+            let pos = pre
+                .get(e)
+                .map(|(p, _)| *p)
+                .or_else(|| world.get::<Transform>(*e).map(|t| t.translation));
+            (*e, owned, pos)
+        })
+        .collect();
+
+    let mut tiers: HashMap<Entity, NetPredictionTier> = HashMap::with_capacity(list.len());
+    let (mut near_count, mut mid_count, mut far_count) = (0u32, 0u32, 0u32);
+    {
         let mut cp = world.resource_mut::<ClientPrediction>();
-        // Spec 120 § 9.2: the first lead comes from a measured round trip. A connected transport
-        // reports its first sample about one round trip after the connect; until then (at most
-        // `START_WAIT_FOR_RTT_STEPS`) the clock waits instead of starting short and resyncing.
+        for &(e, owned, pos) in &entity_meta {
+            let tier = if focus.is_empty() || owned {
+                NetPredictionTier::Near
+            } else if let Some(pos) = pos {
+                let dist_sq = focus
+                    .iter()
+                    .map(|f| (pos - *f).length_squared())
+                    .fold(f32::INFINITY, f32::min);
+                let prev = cp.entity_tiers.get(&e).copied();
+                let eff_near = if prev == Some(NetPredictionTier::Near) {
+                    near_r + hyst
+                } else {
+                    near_r
+                };
+                let eff_mid = if prev.is_some_and(|p| p <= NetPredictionTier::Mid) {
+                    mid_r + hyst
+                } else {
+                    mid_r
+                };
+                if dist_sq <= eff_near * eff_near {
+                    NetPredictionTier::Near
+                } else if dist_sq <= eff_mid * eff_mid {
+                    NetPredictionTier::Mid
+                } else {
+                    NetPredictionTier::Far
+                }
+            } else {
+                NetPredictionTier::Near
+            };
+            cp.entity_tiers.insert(e, tier);
+            tiers.insert(e, tier);
+            match tier {
+                NetPredictionTier::Near => near_count += 1,
+                NetPredictionTier::Mid => mid_count += 1,
+                NetPredictionTier::Far => far_count += 1,
+            }
+        }
+        cp.stats.last_rollback_entities = list.len() as u32;
+        cp.stats.teleports += teleported.len() as u64;
+        cp.stats.tiered_near_entities = near_count;
+        cp.stats.tiered_mid_entities = mid_count;
+        cp.stats.tiered_far_entities = far_count;
+        if mismatch && !over_cap {
+            cp.stats.corrections += 1;
+            cp.stats.max_error_m = cp.stats.max_error_m.max(max_err);
+            note_correction(&mut cp);
+        }
+        if (reset && !mismatch) || over_cap {
+            cp.stats.resets += 1;
+        }
+    }
+
+    // Determine whether any Near entity requires re-simulation and compute Mid/Far target poses.
+    let step_s = tick_step_seconds_of(world);
+    let extrap_dt = need.min(s.tiered.max_extrapolate_ticks) as f32 * step_s;
+    let mut near_needs_resim = reset;
+    enum NonNearAction {
+        Restore {
+            deferred: bool,
+        },
+        Mid {
+            target: Option<(Vec3, Quat)>,
+            delta: Option<(Vec3, Quat)>,
+            server: Vec<Option<Snap>>,
+        },
+        Far {
+            server_pose: Option<(Vec3, Quat)>,
+            vel: Vec3,
+            target: Option<(Vec3, Quat)>,
+            server: Vec<Option<Snap>>,
+        },
+    }
+    struct NonNearTarget {
+        entity: Entity,
+        action: NonNearAction,
+        predicted: Option<Vec<Option<Snap>>>,
+    }
+    let mut non_near_targets: Vec<NonNearTarget> = Vec::new();
+    {
+        let cp = world.resource::<ClientPrediction>();
+        for (e, id) in list {
+            let tier = tiers.get(e).copied().unwrap_or(NetPredictionTier::Near);
+            if id.is_none() {
+                continue;
+            }
+            if deferred.contains(e) {
+                if tier != NetPredictionTier::Near {
+                    non_near_targets.push(NonNearTarget {
+                        entity: *e,
+                        action: NonNearAction::Restore { deferred: true },
+                        predicted: cp.history.get(e).and_then(|h| h.predicted.clone()),
+                    });
+                }
+                continue;
+            }
+            let is_tp = teleported.contains(e);
+            let Some(h) = cp.history.get(e) else {
+                if tier == NetPredictionTier::Near {
+                    near_needs_resim = true;
+                }
+                continue;
+            };
+            let Some(server) = &h.server else {
+                continue;
+            };
+            let ring_at_tick = h.ring.iter().find(|(t, _)| *t == tick).map(|(_, v)| v);
+            let ent_mismatch = is_tp
+                || match ring_at_tick {
+                    Some(predicted) => !values_match(reg, predicted, server),
+                    None => true,
+                };
+            match tier {
+                NetPredictionTier::Near => {
+                    if ent_mismatch {
+                        near_needs_resim = true;
+                    }
+                }
+                NetPredictionTier::Mid => {
+                    let action = if ent_mismatch {
+                        let (target, delta) = match (
+                            pre.get(e).copied(),
+                            ring_at_tick.and_then(|v| pose(reg, v)),
+                            pose(reg, server),
+                        ) {
+                            (Some((pt, pr)), Some((ht, hr)), Some((st, sr))) if !is_tp => {
+                                let pos_delta = st - ht;
+                                let rot_delta = quat_normalize(quat_mul(sr, hr.conjugate()));
+                                (
+                                    Some((pt + pos_delta, quat_normalize(quat_mul(rot_delta, pr)))),
+                                    Some((pos_delta, rot_delta)),
+                                )
+                            }
+                            (_, _, Some(sp)) => (Some(sp), None),
+                            _ => (None, None),
+                        };
+                        NonNearAction::Mid {
+                            target,
+                            delta,
+                            server: server.clone(),
+                        }
+                    } else {
+                        NonNearAction::Restore { deferred: false }
+                    };
+                    non_near_targets.push(NonNearTarget {
+                        entity: *e,
+                        action,
+                        predicted: h.predicted.clone(),
+                    });
+                }
+                NetPredictionTier::Far => {
+                    let action = if ent_mismatch {
+                        let server_pose = pose(reg, server);
+                        let vel = world
+                            .get::<crate::replication::NetVelocity>(*e)
+                            .map_or(Vec3::ZERO, |v| v.0);
+                        let target = server_pose.map(|(st, sr)| (st + vel * extrap_dt, sr));
+                        NonNearAction::Far {
+                            server_pose,
+                            vel,
+                            target,
+                            server: server.clone(),
+                        }
+                    } else {
+                        NonNearAction::Restore { deferred: false }
+                    };
+                    non_near_targets.push(NonNearTarget {
+                        entity: *e,
+                        action,
+                        predicted: h.predicted.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    if !near_needs_resim {
+        // Restore Near entities to their predicted states untouched — zero re-simulation ticks.
+        let near_restore: Vec<(Entity, Vec<Option<Snap>>)> = {
+            let mut cp = world.resource_mut::<ClientPrediction>();
+            cp.stats.resim_ticks_last = 0;
+            cp.stats.tiered_skipped_resims += 1;
+            list.iter()
+                .filter(|(e, _)| tiers.get(e).copied() == Some(NetPredictionTier::Near))
+                .filter_map(|(e, id)| {
+                    let h = cp.history.get_mut(e)?;
+                    if id.is_some() && !deferred.contains(e) {
+                        h.confirmed_through = Some(tick);
+                        h.reconciled_at = Some(tick);
+                    }
+                    h.ring.retain(|(t, _)| *t > tick);
+                    h.predicted.take().map(|p| (*e, p))
+                })
+                .collect()
+        };
+        for (e, p) in near_restore {
+            write_all(world, reg, e, &p);
+        }
+    } else {
+        // Prepare unbound and deferred Near entities as in whole-world rollback.
+        let unbound: Vec<(Entity, Option<Vec<Option<Snap>>>)> = {
+            let cp = world.resource::<ClientPrediction>();
+            list.iter()
+                .filter(|(e, id)| id.is_none() && tiers.get(e).copied() == Some(NetPredictionTier::Near))
+                .map(|(e, _)| {
+                    (
+                        *e,
+                        cp.history
+                            .get(e)
+                            .and_then(|h| h.ring.iter().find(|(t, _)| *t == tick).map(|(_, v)| v.clone())),
+                    )
+                })
+                .collect()
+        };
+        for (e, v) in unbound {
+            if let Some(v) = v {
+                write_all(world, reg, e, &v);
+            }
+        }
+        let held: Vec<(Entity, Vec<Option<Snap>>)> = {
+            let cp = world.resource::<ClientPrediction>();
+            list.iter()
+                .filter(|(e, _)| {
+                    deferred.contains(e) && tiers.get(e).copied() == Some(NetPredictionTier::Near)
+                })
+                .filter_map(|(e, _)| {
+                    cp.history.get(e).and_then(|h| {
+                        h.ring
+                            .iter()
+                            .find(|(t, _)| *t == tick)
+                            .map(|(_, v)| (*e, v.clone()))
+                    })
+                })
+                .collect()
+        };
+        for (e, v) in &held {
+            write_all(world, reg, *e, v);
+        }
+        let spawn_ticks: HashMap<Entity, u32> = {
+            let spawns = world.resource::<PredictedSpawns>();
+            list.iter()
+                .filter(|(_, id)| id.is_none())
+                .filter_map(|(e, _)| spawns.first_tick.get(e).map(|f| (*e, *f)))
+                .filter(|(_, f)| *f > tick)
+                .collect()
+        };
+        {
+            let mut cp = world.resource_mut::<ClientPrediction>();
+            for (e, id) in list {
+                if tiers.get(e).copied() != Some(NetPredictionTier::Near) {
+                    continue;
+                }
+                let Some(h) = cp.history.get_mut(e) else {
+                    continue;
+                };
+                h.predicted = None;
+                if deferred.contains(e) {
+                    h.ring.retain(|(t, _)| *t <= tick);
+                } else if id.is_some() {
+                    h.ring.retain(|(t, _)| *t < tick);
+                    if let Some(server) = h.server.clone() {
+                        h.ring.push_back((tick, server));
+                    }
+                    h.confirmed_through = Some(tick);
+                    h.reconciled_at = Some(tick);
+                } else {
+                    let spawned = spawn_ticks.get(e).copied();
+                    h.ring.retain(|(t, _)| *t <= tick || Some(*t) == spawned);
+                }
+            }
+        }
+        // Temporarily demote Mid/Far entities to Proxy so `PredictedUpdate` only steps Near ones.
+        let mut demoted: Vec<Entity> = Vec::new();
+        for (e, _) in list {
+            if tiers.get(e).copied() != Some(NetPredictionTier::Near)
+                && let Ok(mut ent) = world.get_entity_mut(*e)
+            {
+                ent.insert(NetRole::Proxy);
+                demoted.push(*e);
+            }
+        }
+        let saved = {
+            let cp = world.resource::<ClientPrediction>();
+            cp.stamp_tick.saturating_sub(client_tick)
+        };
+        let stash = saved > 0;
+        if stash && let Some(input) = reg.input {
+            (input.stash)(world);
+        }
+        for t in tick.saturating_add(1)..=client_tick {
+            run_client_tick(world, reg, t, true, s);
+        }
+        if stash && let Some(input) = reg.input {
+            (input.unstash)(world);
+        }
+        for e in demoted {
+            if let Ok(mut ent) = world.get_entity_mut(e) {
+                ent.insert(NetRole::Predicted);
+            }
+        }
+        let mut cp = world.resource_mut::<ClientPrediction>();
+        cp.stats.resim_ticks_last = need;
+        cp.stats.resim_ticks_max = cp.stats.resim_ticks_max.max(need);
+        cp.resim_ticks_saved += u64::from(saved);
+    }
+
+    // Apply Mid snap-and-blend and Far linear extrapolation, restoring untouched and deferred
+    // non-Near entities from their predicted state.
+    let tf_idx = transform_comp_index(reg);
+    let mut mid_snaps = 0u64;
+    let mut far_extraps = 0u64;
+    for NonNearTarget {
+        entity: e,
+        action,
+        predicted,
+    } in non_near_targets
+    {
+        match action {
+            NonNearAction::Restore {
+                deferred: is_deferred,
+            } => {
+                if let Some(p) = predicted {
+                    write_all(world, reg, e, &p);
+                }
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                let h = cp.history.entry(e).or_default();
+                h.predicted = None;
+                if !is_deferred {
+                    h.confirmed_through = Some(tick);
+                    h.reconciled_at = Some(tick);
+                }
+                h.ring.retain(|(t, _)| *t > tick);
+            }
+            NonNearAction::Mid {
+                target,
+                delta,
+                server,
+            } => {
+                if let Some(p) = predicted {
+                    write_all(world, reg, e, &p);
+                }
+                // Adopt authoritative non-Transform predicted components so they converge without
+                // leaving a permanent mismatch against subsequent server snapshots.
+                for (idx, (c, v)) in reg.comps.iter().zip(&server).enumerate() {
+                    if Some(idx) != tf_idx
+                        && let Some(v) = v
+                    {
+                        (c.write)(world, e, v);
+                    }
+                }
+                if let Some((pos, rot)) = target {
+                    if let Some(mut tf) = world.get_mut::<Transform>(e) {
+                        tf.translation = pos;
+                        tf.rotation = rot;
+                    }
+                    mid_snaps += 1;
+                }
+                let snap_now = snapshot_all(world, reg, e);
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                let h = cp.history.entry(e).or_default();
+                h.predicted = None;
+                h.confirmed_through = Some(tick);
+                h.reconciled_at = Some(tick);
+                h.ring.retain(|(t, _)| *t > tick && *t != client_tick);
+                // Shift retained intermediate ring entries by the same Mid delta so subsequent
+                // snapshots in (tick+1..client_tick) do not double-apply the same correction.
+                for (_, snaps) in &mut h.ring {
+                    apply_non_transform_snaps(snaps, &server, tf_idx);
+                    if let Some((pos_delta, rot_delta)) = delta {
+                        shift_transform_snap(snaps, tf_idx, pos_delta, rot_delta);
+                    } else if let Some((pos, rot)) = target {
+                        set_transform_snap(snaps, tf_idx, pos, rot);
+                    }
+                }
+                h.ring.push_back((client_tick, snap_now));
+            }
+            NonNearAction::Far {
+                server_pose,
+                vel,
+                target,
+                server,
+            } => {
+                write_all(world, reg, e, &server);
+                if let Some((pos, rot)) = target {
+                    if let Some(mut tf) = world.get_mut::<Transform>(e) {
+                        tf.translation = pos;
+                        tf.rotation = rot;
+                    }
+                    far_extraps += 1;
+                }
+                let snap_now = snapshot_all(world, reg, e);
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                let h = cp.history.entry(e).or_default();
+                h.predicted = None;
+                h.confirmed_through = Some(tick);
+                h.reconciled_at = Some(tick);
+                h.ring.retain(|(t, _)| *t > tick && *t != client_tick);
+                // Update retained intermediate ring entries along the extrapolated trajectory so
+                // constant-velocity Far entities match subsequent snapshots without re-extrapolating.
+                for (t, snaps) in &mut h.ring {
+                    apply_non_transform_snaps(snaps, &server, tf_idx);
+                    if let Some((st, sr)) = server_pose {
+                        let dt_t =
+                            (*t).saturating_sub(tick).min(s.tiered.max_extrapolate_ticks) as f32 * step_s;
+                        set_transform_snap(snaps, tf_idx, st + vel * dt_t, sr);
+                    }
+                }
+                h.ring.push_back((client_tick, snap_now));
+            }
+        }
+    }
+    {
+        let mut cp = world.resource_mut::<ClientPrediction>();
+        cp.stats.tiered_mid_snaps += mid_snaps;
+        cp.stats.tiered_far_extrapolations += far_extraps;
+    }
+
+    // Smooth the visual jump for every entity (Near re-sim, Mid snap-and-blend, Far extrapolate).
+    // Initial spawn/adoption placements snap cleanly with zero visual offset and are never
+    // counted as misprediction corrections or snaps (ADR-17195, ADR-17220).
+    let snap_rot = std::f32::consts::FRAC_PI_2;
+    let mut largest = 0.0f32;
+    let mut own_err_largest = 0.0f32;
+    let mut snapped = false;
+    for (e, _) in list {
+        if adopted.contains(e) {
+            if let Ok(mut ent) = world.get_entity_mut(*e) {
+                ent.insert(NetVisualOffset::default());
+            }
+            continue;
+        }
+        let Some((pt, pr)) = pre.get(e).copied() else {
+            continue;
+        };
+        let Some(post) = world.get::<Transform>(*e).copied() else {
+            continue;
+        };
+        let jump = pt - post.translation;
+        let jump_m = jump.length();
+        largest = largest.max(jump_m);
+        if !teleported.contains(e) && (focus.is_empty() || world.get::<NetOwnedLocally>(*e).is_some()) {
+            own_err_largest = own_err_largest.max(jump_m);
+        }
+        let mut o = world.get::<NetVisualOffset>(*e).copied().unwrap_or_default();
+        o.translation += jump;
+        o.rotation = quat_normalize(quat_mul(quat_mul(pr, post.rotation.conjugate()), o.rotation));
+        let snap = teleported.contains(e)
+            || o.translation.length() > s.snap_distance_m
+            || quat_rot_chord2(o.rotation, Quat::IDENTITY) > angle_chord2(snap_rot);
+        if snap {
+            snapped |= !o.is_zero();
+            o = NetVisualOffset::default();
+        }
+        if let Ok(mut ent) = world.get_entity_mut(*e) {
+            ent.insert(o);
+        }
+    }
+    let mut cp = world.resource_mut::<ClientPrediction>();
+    cp.spawn_placements += adopted.len() as u64;
+    if largest > 0.0 || mismatch || reset || over_cap || !teleported.is_empty() {
+        cp.stats.last_correction_m = largest;
+    }
+    if snapped {
+        cp.stats.snaps += 1;
+    }
+    if (mismatch || reset || over_cap) && own_err_largest > 0.0 {
+        cp.own_correction_max_m = cp.own_correction_max_m.max(own_err_largest);
+        if own_err_largest > PLAY_FEEL_SNAP_THRESHOLD_M {
+            cp.snaps_over_25cm += 1;
+        }
+    }
+}
+
+fn start_clock(
+    world: &mut World,
+    reg: &PredictionRegistry,
+    tick: u32,
+    s: &PredictionSettings,
+    run_catchup: bool,
+) {
+    let interp_est = world
+        .get_resource::<NetInterpolation>()
+        .and_then(|ni| ni.clock.server_tick_estimate(ni.now_ms));
+    let (stamp_start, present_start) = {
+        let mut cp = world.resource_mut::<ClientPrediction>();
+        // Past one handshake round trip the first state may be a repair. Counting the lead
+        // from its old tick can put commands behind the server. Wait for the live sample and
+        // fresher state within the usual startup bound (spec 120 § 9.2, ADR-17466).
         if cp.transport_expected
             && cp.transport_rtt.is_none()
+            && !cp.handshake_hint_is_prompt()
             && cp.rtt_ms.is_none()
             && cp.start_wait_steps < START_WAIT_FOR_RTT_STEPS
         {
@@ -3633,36 +5169,69 @@ fn start_clock(world: &mut World, reg: &PredictionRegistry, tick: u32, s: &Predi
         if let Some((rtt, jitter)) = cp.transport_rtt {
             cp.rtt_ms = Some(rtt);
             cp.jitter_ms = jitter;
+        } else if let Some((rtt, jitter)) = cp.handshake_rtt_hint {
+            cp.rtt_ms = Some(rtt);
+            // Before the transport reports a post-connect jitter sample, keep at least two margin
+            // ticks of cushion so paths with reordering do not start negative and trigger a lead
+            // resync before the live RTT/jitter arrives (spec 120 § 9.2).
+            cp.jitter_ms = jitter.max(2.0 * JITTER_MS_PER_MARGIN_TICK);
         }
         let target = cp.margin_target(s) as i64;
         let lead = match cp.rtt_ms {
             Some(_) => cp.rtt_ticks().ceil() as i64 + target,
             None => target + 8,
         } + i64::from(cp.start_offset_ticks);
-        let start = (i64::from(tick) + lead.max(0)).clamp(0, i64::from(u32::MAX - 1)) as u32;
+        let stamp_start = (i64::from(tick) + lead.max(0)).clamp(0, i64::from(u32::MAX - 1)) as u32;
+        let estimate = interp_est.unwrap_or_else(|| f64::from(tick) + cp.rtt_ticks() / 2.0);
+        let lead_above_est = (f64::from(stamp_start) - estimate).round().max(0.0) as u16;
+        let need = cp.delay_need_ticks_for(s, stamp_start, tick);
+        let policy = cp.input_delay_policy(s);
+        let d = policy.target_delay(need, lead_above_est);
+        cp.input_delay.set_initial(d);
+        let present_start = stamp_start.saturating_sub(u32::from(d)).max(tick);
         cp.started = true;
-        cp.client_tick = start;
+        cp.stamp_tick = stamp_start;
+        cp.client_tick = present_start;
+        cp.stamp_lag = 0.0;
         cp.lag = 0.0;
         for h in cp.history.values_mut() {
             h.predicted = None;
             h.ring.clear();
             h.snap_ticks.clear();
         }
-        start
+        (stamp_start, present_start)
     };
-    tracing::info!(target: "net", server_tick = tick, client_tick = start, "net.prediction_started");
-    // The predicted entities advance from S to the client tick with the inputs known (none yet:
-    // `on_missing` of the default, as the server does).
+    tracing::info!(
+        target: "net",
+        server_tick = tick,
+        client_tick = present_start,
+        stamp_tick = stamp_start,
+        "net.prediction_started"
+    );
+    // The predicted entities advance from S to the predicted present with the inputs known (none
+    // yet: `on_missing` of the default, as the server does).
     let list = predicted_entities(world);
-    let need = start.saturating_sub(tick);
+    let initial_spawns = list.iter().filter(|(_, id)| id.is_some()).count() as u64;
+    if initial_spawns > 0 {
+        world.resource_mut::<ClientPrediction>().spawn_placements += initial_spawns;
+        for (e, id) in &list {
+            if id.is_some()
+                && let Ok(mut ent) = world.get_entity_mut(*e)
+            {
+                ent.remove::<NetVisualOffset>();
+            }
+        }
+    }
+    let need = present_start.saturating_sub(tick);
     // Up to the input history, like a rollback (spec 120 § 9.4): a high-RTT session starts with
-    // its predicted entities at the client tick, not a lead behind it.
-    if !list.is_empty() && need <= INPUT_HISTORY_TICKS {
-        for t in tick.saturating_add(1)..=start {
+    // its predicted entities at the predicted present, not a lead behind it.
+    if run_catchup && !list.is_empty() && need <= INPUT_HISTORY_TICKS {
+        for t in tick.saturating_add(1)..=present_start {
             run_client_tick(world, reg, t, true, s);
         }
     }
     update_clock(world);
+    sync_prediction_status(world);
 }
 
 fn bind_spawns(world: &mut World, reg: &PredictionRegistry) {
@@ -3701,20 +5270,30 @@ fn bind_spawns(world: &mut World, reg: &PredictionRegistry) {
 }
 
 /// Client (`NetSet::Send`): the input frame of this tick, when prediction runs.
-pub(crate) fn client_input_frame(world: &mut World) -> Option<Vec<u8>> {
+///
+/// When `replace_earlier` is `true`, the returned datagram replaces an earlier unsent `TAG_INPUT`
+/// frame in `NetNode::outbox`, so `sent_frames` replaces its newest entry rather than counting a
+/// superseded frame that never reached the wire (ADR-17220).
+pub(crate) fn client_input_frame(world: &mut World, replace_earlier: bool) -> Option<Vec<u8>> {
     let reg = active(world)?;
     let input = reg.input?;
     if !world.resource::<ClientPrediction>().started {
         return None;
     }
     let s = settings(world);
-    let tick = world.resource::<ClientPrediction>().client_tick;
+    let tick = world.resource::<ClientPrediction>().stamp_tick().0;
     let trust = s.trust_client_within_m.is_some();
     let frame = (input.write_frame)(world, tick, &s, trust)?;
     let now = world.resource::<NetNode>().local_ticks;
     let mut cp = world.resource_mut::<ClientPrediction>();
     cp.max_sent = Some(cp.max_sent.map_or(tick, |m| m.max(tick)));
+    cp.last_input_send_tick = Some(tick);
     cp.sent_at.entry(tick).or_insert(now);
+    if replace_earlier && let Some(back) = cp.sent_frames.back_mut() {
+        *back = tick;
+    } else {
+        note_input_frame(&mut cp, tick);
+    }
     // Bounded without acknowledgments too (a server that never acks, a long outage): a send time
     // older than the input history can no longer be matched to a useful round trip.
     let keep_from = tick.saturating_sub(INPUT_HISTORY_TICKS);
@@ -3722,6 +5301,19 @@ pub(crate) fn client_input_frame(world: &mut World) -> Option<Vec<u8>> {
         cp.sent_at.pop_first();
     }
     Some(frame)
+}
+
+/// Logs the tick an input frame left on, keeping the last [`INPUT_HISTORY_TICKS`] ticks. Only
+/// frames that carry a command reach here (a held tick after a backward resync sends none), so the
+/// log rises with the stream.
+fn note_input_frame(cp: &mut ClientPrediction, tick: u32) {
+    if cp.sent_frames.back() != Some(&tick) {
+        cp.sent_frames.push_back(tick);
+    }
+    let keep_from = tick.saturating_sub(INPUT_HISTORY_TICKS);
+    while cp.sent_frames.front().is_some_and(|&t| t < keep_from) {
+        cp.sent_frames.pop_front();
+    }
 }
 
 /// Server (`NetSet::Receive`): an input frame from a client.
@@ -3762,6 +5354,9 @@ pub(crate) fn server_remove_peer(world: &mut World, peer: PeerId) {
     }
     if let Some(mut w) = world.get_resource_mut::<crate::lagcomp::LagCompWindows>() {
         w.remove_peer(peer);
+    }
+    if let Some(mut h) = world.get_resource_mut::<crate::lagcomp::LagCompHistory>() {
+        h.remove_peer(peer);
     }
 }
 
@@ -3819,6 +5414,9 @@ pub(crate) fn client_read_ack(world: &mut World, r: &mut BitReader) -> Result<()
         let acked = u32::try_from(r.read_varint()?).map_err(|_| DecodeError::Invalid("tick"))?;
         let margin = r.read_zigzag()? as f32 / 16.0;
         let count = u32::try_from(r.read_varint()?).map_err(|_| DecodeError::Invalid("count"))?;
+        // The server averages at most this many frames; a larger count would never retire an
+        // adjustment.
+        let count = count.min(MARGIN_WINDOW as u32);
         let k = r.read_len(INPUT_BUFFER_AHEAD as usize + 1)?;
         let mut repeated = Vec::with_capacity(k);
         let mut prev = from;
@@ -3889,7 +5487,7 @@ pub(crate) fn client_pause_resumed(world: &mut World) {
     let Some(mut cp) = world.get_resource_mut::<ClientPrediction>() else {
         return;
     };
-    cp.pause_skip_through = Some(cp.max_sent.unwrap_or(cp.client_tick));
+    cp.pause_skip_through = Some(cp.max_sent.unwrap_or(cp.stamp_tick.max(cp.client_tick)));
     cp.feedback = None;
     cp.feedback_fresh = false;
     cp.negative_run = 0;
@@ -4095,6 +5693,49 @@ pub fn force_correction(
 pub fn input_history_value(world: &World, local: u8, tick: NetTick) -> Option<String> {
     let input = world.get_resource::<PredictionRegistry>()?.input?;
     (input.history_value)(world, local, tick.0)
+}
+
+/// Why [`set_input_delay`] failed (agent error codes, `book/agents/net-prediction.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputDelaySetError {
+    /// This process is a server or offline: `net_not_client`.
+    NotClient,
+    /// Prediction is not installed on this world: `net_not_running`.
+    NotRunning,
+    /// Policy bounds violated (`max_ticks > 15`, `min_ticks > max_ticks`, or
+    /// `max_predicted_ticks == Some(0)`): `input_delay_out_of_range`.
+    OutOfRange(InputDelayError),
+}
+
+impl InputDelaySetError {
+    /// The lowercase reason code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotClient => "net_not_client",
+            Self::NotRunning => "net_not_running",
+            Self::OutOfRange(e) => e.code(),
+        }
+    }
+}
+
+/// `net.set_input_delay` (client, dev builds; spec 120 addendum A1, ADR-16447): validates and
+/// sets the per-connection [`InputDelayPolicy`] on [`ClientPrediction`], returning the policy in
+/// force.
+pub fn set_input_delay(
+    world: &mut World,
+    policy: InputDelayPolicy,
+) -> Result<InputDelayPolicy, InputDelaySetError> {
+    if mode(world).is_server() {
+        return Err(InputDelaySetError::NotClient);
+    }
+    policy.validate().map_err(InputDelaySetError::OutOfRange)?;
+    let Some(mut cp) = world.get_resource_mut::<ClientPrediction>() else {
+        return Err(InputDelaySetError::NotRunning);
+    };
+    cp.set_input_delay_policy(policy)
+        .map_err(InputDelaySetError::OutOfRange)?;
+    Ok(policy)
 }
 
 // One copy predicted in a network replay (spec 103 § 15, ADR-11213).
@@ -4343,6 +5984,72 @@ mod tests {
             count: 2,
         };
         assert_eq!(adjustment_pending(&cp, &fb), 0.5);
+    }
+
+    /// The server averages its margin over the last `count` input frames. At a thin cadence of one
+    /// frame every 2 ticks, 30 frames span 60 ticks, so 30 ticks after an adjustment only half of
+    /// the average reflects it. Counted in ticks, the adjustment read as fully reflected and the
+    /// stale half of a backward jump was taken again (a second backward resync on a thin uplink).
+    #[test]
+    fn adjustment_wears_off_over_frames_at_a_thin_cadence() {
+        let mut cp = ClientPrediction::default();
+        for tick in (40..=130).step_by(2) {
+            note_input_frame(&mut cp, tick);
+        }
+        cp.adjustments.push_back((100, -8));
+        let fb = Feedback {
+            acked: 130,
+            margin: 0.0,
+            count: 30,
+        };
+        assert_eq!(frames_after(&cp, 100, 130), 15);
+        assert!((adjustment_pending(&cp, &fb) + 4.0).abs() < 1e-5);
+        // Every tick: the frame count equals the tick gap.
+        let mut every = ClientPrediction::default();
+        for tick in 40..=130 {
+            note_input_frame(&mut every, tick);
+        }
+        assert_eq!(frames_after(&every, 100, 130), 30);
+        // Ticks before the log count one frame each.
+        let mut late = ClientPrediction::default();
+        for tick in (120..=130).step_by(2) {
+            note_input_frame(&mut late, tick);
+        }
+        assert_eq!(frames_after(&late, 100, 130), 19 + 6);
+        assert_eq!(frames_after(&late, 130, 130), 0);
+        assert_eq!(frames_after(&late, 131, 130), 0);
+    }
+
+    /// The frame log keeps the last [`INPUT_HISTORY_TICKS`] ticks.
+    #[test]
+    fn input_frame_log_is_bounded() {
+        let mut cp = ClientPrediction::default();
+        for tick in 0..1000 {
+            note_input_frame(&mut cp, tick);
+            note_input_frame(&mut cp, tick);
+        }
+        assert_eq!(cp.sent_frames.len(), INPUT_HISTORY_TICKS as usize + 1);
+        assert_eq!(cp.sent_frames.front(), Some(&(999 - INPUT_HISTORY_TICKS)));
+    }
+
+    /// A thin-uplink send interval of `k` ticks raises the margin target by the `k - 1` held
+    /// ticks each frame carries, within `margin_max_ticks`.
+    #[test]
+    fn margin_target_covers_the_held_ticks_of_a_frame() {
+        let s = PredictionSettings::default();
+        let mut cp = ClientPrediction::default();
+        let base = cp.margin_target(&s);
+        assert_eq!(base, s.margin_target_ticks as f32);
+        cp.input_send_interval = 2;
+        assert_eq!(cp.margin_target(&s), base + 1.0);
+        cp.input_send_interval = 0;
+        assert_eq!(cp.margin_target(&s), base, "0 counts as every tick");
+        cp.input_send_interval = 4;
+        cp.jitter_ms = 1000.0;
+        assert_eq!(
+            cp.margin_target(&s),
+            s.margin_max_ticks.max(s.margin_target_ticks) as f32
+        );
     }
 
     #[test]
@@ -4863,6 +6570,65 @@ mod tests {
             client.resource::<ClientPrediction>().input_copies(&wide),
             INPUT_BUFFER_AHEAD
         );
+    }
+
+    /// ADR-11160 (1) on the prediction path: under a send interval of 2 the frame of every
+    /// second tick waits and each frame carries twice the copies, so every command still reaches
+    /// the server in as many frames; a clock step back never holds a frame.
+    #[test]
+    fn a_thin_uplink_interval_holds_every_second_frame_and_doubles_its_copies() {
+        let mut client = World::new();
+        client.insert_resource(NetMode::Client);
+        client.insert_resource(LocalPeer(Some(PeerId(4))));
+        add_net_input::<Pad>(&mut client).expect("input");
+        ensure_controller::<Pad>(&mut client, PeerId(4));
+        for t in 1..=20u32 {
+            let mut q = client.query::<&mut InputCommand<Pad>>();
+            for mut c in q.iter_mut(&mut client) {
+                c.value = Pad(t as i32);
+            }
+            capture_input::<Pad>(&mut client, t, None);
+        }
+        let s = PredictionSettings {
+            input_redundancy: 1,
+            ..PredictionSettings::default()
+        };
+        let frame = |client: &World| {
+            let frame = write_input_frame::<Pad>(client, 20, &s, false).expect("frame");
+            let mut server = World::new();
+            server.insert_resource(NetMode::DedicatedServer);
+            add_net_input::<Pad>(&mut server).expect("input");
+            let mut r = BitReader::new(&frame);
+            assert_eq!(r.read_bits(8).expect("tag") as u8, TAG_INPUT);
+            server_read::<Pad>(&mut server, PeerId(4), &mut r, 1, &s).expect("decode");
+            let player = NetPlayerId {
+                peer: PeerId(4),
+                local: 0,
+            };
+            server.resource::<InputStream<Pad>>().buffered_ticks(player)
+        };
+        assert_eq!(client.resource::<ClientPrediction>().input_send_interval(), 1);
+        assert_eq!(frame(&client), vec![NetTick(20)], "every tick: one copy");
+        set_input_send_interval(&mut client, 2);
+        let cp = client.resource::<ClientPrediction>();
+        assert_eq!(cp.input_send_interval(), 2);
+        assert_eq!(cp.input_copies(&s), 2);
+        assert_eq!(
+            frame(&client),
+            vec![NetTick(19), NetTick(20)],
+            "every second tick: the held tick rides the next frame"
+        );
+        let mut cp = client.resource_mut::<ClientPrediction>();
+        assert!(!cp.input_frame_held(21), "the first frame leaves at once");
+        cp.last_input_send_tick = Some(20);
+        assert!(cp.input_frame_held(21));
+        assert!(!cp.input_frame_held(22));
+        assert!(!cp.input_frame_held(20), "the same tick again is not held");
+        assert!(!cp.input_frame_held(19), "a clock step back never holds");
+        set_input_send_interval(&mut client, 0);
+        let cp = client.resource::<ClientPrediction>();
+        assert_eq!(cp.input_send_interval(), 1, "0 counts as every tick");
+        assert!(!cp.input_frame_held(21));
     }
 
     /// The input frame carries the unacknowledged commands newest first, delta-coded, and the
@@ -5510,6 +7276,129 @@ mod tests {
         assert_eq!(again, 1, "an unchanged tick must not scan again, got {again}");
     }
 
+    /// Every local player of a peer resolves to the same pawn. Only the first one reports a
+    /// position, so the pawn moves by one player's tolerance whatever the other slots claim.
+    #[test]
+    fn trust_adopt_moves_a_pawn_by_one_players_tolerance() {
+        let mut world = World::new();
+        world.insert_resource(NetMode::DedicatedServer);
+        let mut settings = NetSettings::default();
+        settings.prediction.trust_client_within_m = Some(0.5);
+        world.insert_resource(settings);
+        add_net_input::<Pad>(&mut world).expect("input");
+        predict::<Transform>(&mut world, Tolerance::Exact).expect("transform");
+        let reg = world.resource::<PredictionRegistry>().clone();
+        let peer = PeerId(1);
+        let pawn = world
+            .spawn((
+                NetPlayer {
+                    id: NetPlayerId { peer, local: 0 },
+                },
+                NetOwner(peer),
+                NetPredicted,
+                Transform::default(),
+                NetId(1),
+                NetRole::Authority,
+            ))
+            .id();
+        for local in 0..4u8 {
+            let player = NetPlayerId { peer, local };
+            world
+                .resource_mut::<ServerPrediction>()
+                .players
+                .insert(player, PlayerInputStats::default());
+            world.resource_mut::<InputStream<Pad>>().server.insert(
+                player,
+                ServerStream {
+                    started: true,
+                    reported: Some((1, Vec3::new(0.5 * f32::from(local + 1), 0.0, 0.0))),
+                    ..Default::default()
+                },
+            );
+        }
+        trust_adopt(&mut world, &reg, 1);
+        let x = world.get::<Transform>(pawn).expect("pawn").translation.x;
+        assert_eq!(x, 0.5, "one player's report, one tolerance");
+    }
+
+    /// What the client keeps about its corrections and clock adjustments stays bounded, and the
+    /// correction rate still counts the whole window.
+    #[test]
+    fn correction_and_adjustment_records_are_bounded() {
+        let mut world = World::new();
+        world.insert_resource(ClientPrediction::default());
+        for step in 0..10_000u64 {
+            let mut cp = world.resource_mut::<ClientPrediction>();
+            cp.steps = step;
+            note_correction(&mut cp);
+        }
+        let cp = world.resource::<ClientPrediction>();
+        assert_eq!(cp.corrections_at.len() as u64, RATE_WINDOW_TICKS);
+        assert!(cp.corrections_at.iter().all(|s| cp.steps - s < RATE_WINDOW_TICKS));
+
+        // No report ever comes back: every resync leaves an adjustment nothing retires.
+        for _ in 0..MAX_ADJUSTMENTS + 50 {
+            resync(&mut world, &PredictionRegistry::default(), 1);
+        }
+        let cp = world.resource::<ClientPrediction>();
+        assert_eq!(cp.adjustments.len(), MAX_ADJUSTMENTS);
+        assert_eq!(
+            cp.adjustments.back().map(|a| a.0),
+            Some(cp.client_tick),
+            "the newest is kept"
+        );
+    }
+
+    /// The server averages at most [`MARGIN_WINDOW`] frames. A larger count in its report reads as
+    /// that many: a huge one would keep every adjustment pending for good.
+    #[test]
+    fn a_reported_frame_count_is_held_to_the_margin_window() {
+        for (count, read) in [(7, 7), (MARGIN_WINDOW as u64, 30), (u64::from(u32::MAX), 30)] {
+            let mut world = World::new();
+            add_net_input::<Pad>(&mut world).expect("input");
+            predict::<Transform>(&mut world, Tolerance::Exact).expect("transform");
+            world.init_resource::<NetNode>();
+            world.init_resource::<ClientPrediction>();
+            let mut w = BitWriter::new();
+            w.write_varint(100);
+            w.write_varint(1);
+            w.write_bits(0, 3);
+            w.write_varint(90);
+            w.write_zigzag(0);
+            w.write_varint(count);
+            w.write_varint(0);
+            let bytes = w.finish();
+            client_read_ack(&mut world, &mut BitReader::new(&bytes)).expect("reads");
+            let cp = world.resource::<ClientPrediction>();
+            assert_eq!(cp.feedback.map(|f| f.count), Some(read), "count {count}");
+        }
+    }
+
+    /// The hit claim counters of a peer go with the peer.
+    #[test]
+    fn a_leaving_peer_takes_its_shooter_counters() {
+        let mut world = World::new();
+        world.init_resource::<crate::lagcomp::LagCompHistory>();
+        for peer in 1..=100 {
+            let shooter = NetPlayerId {
+                peer: PeerId(peer),
+                local: 1,
+            };
+            world
+                .resource::<crate::lagcomp::LagCompHistory>()
+                .testing_note_query(shooter);
+            if peer != 1 {
+                server_remove_peer(&mut world, PeerId(peer));
+            }
+        }
+        let kept = world
+            .resource::<crate::lagcomp::LagCompHistory>()
+            .all_shooter_counters();
+        assert_eq!(kept.len(), 1, "only the peer that stayed");
+        assert_eq!(kept[0].0.peer, PeerId(1));
+        assert_eq!(kept[0].1.queries, 1);
+    }
+
     /// The trusted-pawn cache was keyed on the owners, the owner links
     /// and each predicted pawn's own parent. A pawn whose owner comes through a parent that is
     /// not predicted (a pawn seated in a vehicle the owner's root carries) changes owner when
@@ -5673,5 +7562,732 @@ mod tests {
             (y - 30.5).abs() < 1e-4,
             "tick 61 at 0.5 s is halfway through the last interval, got {y}"
         );
+    }
+
+    #[test]
+    fn tiered_rollback_skips_resim_for_mid_and_far_only_mismatches() {
+        use crate::replication::NetVelocity;
+        use crate::settings::TieredPredictionSettings;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[derive(Resource, Default)]
+        struct ResimHits(Arc<AtomicU32>);
+
+        let mut world = World::new();
+        install_prediction(&mut world);
+        predict::<Transform>(&mut world, Tolerance::position(0.01)).expect("transform");
+        let hits = Arc::new(AtomicU32::new(0));
+        world.insert_resource(ResimHits(Arc::clone(&hits)));
+        add_predicted_systems(
+            &mut world,
+            |q: Query<&NetRole>, counter: Res<ResimHits>, state: Res<PredictionState>| {
+                if state.resimulating {
+                    let predicted = q.iter().filter(|r| **r == NetRole::Predicted).count() as u32;
+                    counter.0.fetch_add(predicted, Ordering::SeqCst);
+                }
+            },
+        );
+
+        let local = world
+            .spawn((
+                NetId(1),
+                NetRole::Predicted,
+                NetOwnedLocally,
+                Transform::from_translation(Vec3::ZERO),
+            ))
+            .id();
+        let mid = world
+            .spawn((
+                NetId(2),
+                NetRole::Predicted,
+                Transform::from_translation(Vec3::new(50.0, 0.0, 0.0)),
+            ))
+            .id();
+        let far = world
+            .spawn((
+                NetId(3),
+                NetRole::Predicted,
+                Transform::from_translation(Vec3::new(150.0, 0.0, 0.0)),
+                NetVelocity(Vec3::new(6.0, 0.0, 0.0)),
+            ))
+            .id();
+
+        let reg = active(&world).expect("registry");
+        let tick = 10u32;
+        let client_tick = 14u32;
+
+        // Populate history at tick 10 and predicted state at tick 14.
+        let local_snap = snapshot_all(&world, &reg, local);
+        let mid_snap = snapshot_all(&world, &reg, mid);
+        let far_snap = snapshot_all(&world, &reg, far);
+
+        // Server disagrees on Mid (+0.5 m) and Far (+1.0 m at tick 10) only; Local matches.
+        world.get_mut::<Transform>(mid).expect("mid tf").translation.x = 50.5;
+        let mid_server = snapshot_all(&world, &reg, mid);
+        world.get_mut::<Transform>(mid).expect("mid tf").translation.x = 50.0;
+
+        world.get_mut::<Transform>(far).expect("far tf").translation.x = 151.0;
+        let far_server = snapshot_all(&world, &reg, far);
+        world.get_mut::<Transform>(far).expect("far tf").translation.x = 150.0;
+
+        {
+            let mut cp = world.resource_mut::<ClientPrediction>();
+            cp.started = true;
+            cp.client_tick = client_tick;
+            for (e, snap, srv) in [
+                (local, local_snap.clone(), local_snap),
+                (mid, mid_snap, mid_server),
+                (far, far_snap, far_server),
+            ] {
+                let h = cp.history.entry(e).or_default();
+                h.ring.push_back((tick, snap.clone()));
+                h.predicted = Some(snap);
+                h.server = Some(srv);
+            }
+        }
+
+        let s = PredictionSettings {
+            tiered: TieredPredictionSettings {
+                enabled: true,
+                near_radius_m: 30.0,
+                mid_radius_m: 100.0,
+                hysteresis_m: 2.0,
+                max_extrapolate_ticks: 16,
+                extrapolate_with_gravity: false,
+                mid_blend_scale: 1.0,
+            },
+            ..PredictionSettings::default()
+        };
+        let list = vec![
+            (local, Some(NetId(1))),
+            (mid, Some(NetId(2))),
+            (far, Some(NetId(3))),
+        ];
+        rollback(
+            &mut world,
+            &reg,
+            &list,
+            tick,
+            client_tick,
+            &[],
+            &[],
+            &HashSet::new(),
+            true,
+            false,
+            1.0,
+            &s,
+        );
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "Mid/Far-only mismatch must run zero PredictedUpdate resim ticks"
+        );
+        let cp = world.resource::<ClientPrediction>();
+        assert_eq!(cp.stats.resim_ticks_last, 0);
+        assert_eq!(cp.stats.tiered_skipped_resims, 1);
+        assert_eq!(cp.stats.tiered_mid_snaps, 1);
+        assert_eq!(cp.stats.tiered_far_extrapolations, 1);
+        assert_eq!(cp.stats.tiered_near_entities, 1);
+        assert_eq!(cp.stats.tiered_mid_entities, 1);
+        assert_eq!(cp.stats.tiered_far_entities, 1);
+
+        // Mid snapped to 50.5 and received a visual offset of -0.5 to blend smoothly.
+        assert!((world.get::<Transform>(mid).expect("mid tf").translation.x - 50.5).abs() < 1e-4);
+        assert!(
+            (world
+                .get::<NetVisualOffset>(mid)
+                .expect("mid offset")
+                .translation
+                .x
+                + 0.5)
+                .abs()
+                < 1e-4,
+            "Mid snap must blend via NetVisualOffset"
+        );
+        // Far extrapolated linearly from server 151.0 + 6.0 * (4 * step_s).
+        let expected_far = 151.0 + 6.0 * 4.0 * tick_step_seconds_of(&world);
+        assert!(
+            (world.get::<Transform>(far).expect("far tf").translation.x - expected_far).abs() < 1e-4,
+            "Far must extrapolate linearly"
+        );
+    }
+
+    #[test]
+    fn tiered_rollback_restores_deferred_mid_and_far_entities() {
+        use crate::settings::TieredPredictionSettings;
+
+        for near_mismatches in [false, true] {
+            let mut world = World::new();
+            install_prediction(&mut world);
+            predict::<Transform>(&mut world, Tolerance::position(0.01)).expect("transform");
+
+            let local = world
+                .spawn((
+                    NetId(1),
+                    NetRole::Predicted,
+                    NetOwnedLocally,
+                    Transform::from_translation(Vec3::ZERO),
+                ))
+                .id();
+            let mid = world
+                .spawn((
+                    NetId(2),
+                    NetRole::Predicted,
+                    Transform::from_translation(Vec3::new(50.0, 0.0, 0.0)),
+                ))
+                .id();
+            let far = world
+                .spawn((
+                    NetId(3),
+                    NetRole::Predicted,
+                    Transform::from_translation(Vec3::new(150.0, 0.0, 0.0)),
+                ))
+                .id();
+            let other_mid = world
+                .spawn((
+                    NetId(4),
+                    NetRole::Predicted,
+                    Transform::from_translation(Vec3::new(60.0, 0.0, 0.0)),
+                ))
+                .id();
+
+            let reg = active(&world).expect("registry");
+            let tick = 10u32;
+            let client_tick = 14u32;
+
+            let local_pred = snapshot_all(&world, &reg, local);
+            let mid_pred = snapshot_all(&world, &reg, mid);
+            let far_pred = snapshot_all(&world, &reg, far);
+            let other_mid_pred = snapshot_all(&world, &reg, other_mid);
+
+            // Simulate client_before_apply + state apply: deferred Mid/Far still hold stale
+            // h.server in the world while non-deferred entities received tick 10 authority.
+            world.get_mut::<Transform>(local).expect("local").translation.x =
+                if near_mismatches { 0.4 } else { 0.0 };
+            let local_srv = snapshot_all(&world, &reg, local);
+
+            world.get_mut::<Transform>(mid).expect("mid").translation.x = 48.0;
+            let mid_stale_srv = snapshot_all(&world, &reg, mid);
+
+            world.get_mut::<Transform>(far).expect("far").translation.x = 148.0;
+            let far_stale_srv = snapshot_all(&world, &reg, far);
+
+            world
+                .get_mut::<Transform>(other_mid)
+                .expect("other_mid")
+                .translation
+                .x = 60.5;
+            let other_mid_srv = snapshot_all(&world, &reg, other_mid);
+
+            {
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                cp.started = true;
+                cp.client_tick = client_tick;
+                for (e, pred, srv) in [
+                    (local, local_pred, local_srv),
+                    (mid, mid_pred, mid_stale_srv),
+                    (far, far_pred, far_stale_srv),
+                    (other_mid, other_mid_pred, other_mid_srv),
+                ] {
+                    let h = cp.history.entry(e).or_default();
+                    for t in tick..=client_tick {
+                        h.ring.push_back((t, pred.clone()));
+                    }
+                    h.predicted = Some(pred);
+                    h.server = Some(srv);
+                }
+            }
+
+            let s = PredictionSettings {
+                tiered: TieredPredictionSettings {
+                    enabled: true,
+                    near_radius_m: 30.0,
+                    mid_radius_m: 100.0,
+                    hysteresis_m: 2.0,
+                    max_extrapolate_ticks: 16,
+                    extrapolate_with_gravity: false,
+                    mid_blend_scale: 1.0,
+                },
+                ..PredictionSettings::default()
+            };
+            let list = vec![
+                (local, Some(NetId(1))),
+                (mid, Some(NetId(2))),
+                (far, Some(NetId(3))),
+                (other_mid, Some(NetId(4))),
+            ];
+            let mut deferred = HashSet::new();
+            deferred.insert(mid);
+            deferred.insert(far);
+
+            rollback(
+                &mut world,
+                &reg,
+                &list,
+                tick,
+                client_tick,
+                &[],
+                &[],
+                &deferred,
+                true,
+                false,
+                0.5,
+                &s,
+            );
+
+            let mid_x = world.get::<Transform>(mid).expect("mid tf").translation.x;
+            let far_x = world.get::<Transform>(far).expect("far tf").translation.x;
+            assert!(
+                (mid_x - 50.0).abs() < 1e-4,
+                "deferred Mid entity must restore predicted x=50.0 (near_mismatches={near_mismatches}, got {mid_x})"
+            );
+            assert!(
+                (far_x - 150.0).abs() < 1e-4,
+                "deferred Far entity must restore predicted x=150.0 (near_mismatches={near_mismatches}, got {far_x})"
+            );
+            assert!(
+                world
+                    .get::<NetVisualOffset>(mid)
+                    .is_none_or(NetVisualOffset::is_zero),
+                "deferred Mid entity must not gain a visual offset"
+            );
+            assert!(
+                world
+                    .get::<NetVisualOffset>(far)
+                    .is_none_or(NetVisualOffset::is_zero),
+                "deferred Far entity must not gain a visual offset"
+            );
+            let cp = world.resource::<ClientPrediction>();
+            assert_eq!(cp.stats.snaps, 0);
+            assert!(cp.history.get(&mid).expect("mid hist").predicted.is_none());
+            assert!(
+                cp.history
+                    .get(&mid)
+                    .expect("mid hist")
+                    .confirmed_through
+                    .is_none()
+            );
+            assert!(cp.history.get(&far).expect("far hist").predicted.is_none());
+            assert!(
+                cp.history
+                    .get(&far)
+                    .expect("far hist")
+                    .confirmed_through
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn tiered_mid_snap_shifts_history_ring_without_double_applying_delta() {
+        use crate::settings::TieredPredictionSettings;
+
+        let mut world = World::new();
+        install_prediction(&mut world);
+        predict::<Transform>(&mut world, Tolerance::position(0.01)).expect("transform");
+
+        let local = world
+            .spawn((
+                NetId(1),
+                NetRole::Predicted,
+                NetOwnedLocally,
+                Transform::from_translation(Vec3::ZERO),
+            ))
+            .id();
+        let mid = world
+            .spawn((
+                NetId(2),
+                NetRole::Predicted,
+                Transform::from_translation(Vec3::new(50.0, 0.0, 0.0)),
+            ))
+            .id();
+
+        let reg = active(&world).expect("registry");
+        let local_snap = snapshot_all(&world, &reg, local);
+        let mid_old = snapshot_all(&world, &reg, mid);
+
+        world.get_mut::<Transform>(mid).expect("mid").translation.x = 50.6;
+        let mid_srv = snapshot_all(&world, &reg, mid);
+        world.get_mut::<Transform>(mid).expect("mid").translation.x = 50.0;
+
+        {
+            let mut cp = world.resource_mut::<ClientPrediction>();
+            cp.started = true;
+            cp.client_tick = 16;
+            for (e, snap, srv) in [
+                (local, local_snap.clone(), local_snap.clone()),
+                (mid, mid_old.clone(), mid_srv.clone()),
+            ] {
+                let h = cp.history.entry(e).or_default();
+                for t in 10..=16_u32 {
+                    h.ring.push_back((t, snap.clone()));
+                }
+                h.predicted = Some(snap);
+                h.server = Some(srv);
+            }
+        }
+
+        let s = PredictionSettings {
+            tiered: TieredPredictionSettings {
+                enabled: true,
+                near_radius_m: 30.0,
+                mid_radius_m: 100.0,
+                hysteresis_m: 2.0,
+                max_extrapolate_ticks: 16,
+                extrapolate_with_gravity: false,
+                mid_blend_scale: 1.0,
+            },
+            ..PredictionSettings::default()
+        };
+        let list = vec![(local, Some(NetId(1))), (mid, Some(NetId(2)))];
+
+        // Server tick 10 arrives at client_tick 16: +0.6 m bump moves Mid to 50.6.
+        rollback(
+            &mut world,
+            &reg,
+            &list,
+            10,
+            16,
+            &[],
+            &[],
+            &HashSet::new(),
+            true,
+            false,
+            0.6,
+            &s,
+        );
+        assert!((world.get::<Transform>(mid).expect("mid").translation.x - 50.6).abs() < 1e-4);
+        assert_eq!(world.resource::<ClientPrediction>().stats.tiered_mid_snaps, 1);
+
+        // Subsequent snapshots for ticks 12 and 14 carry the same post-bump 50.6 pose: intermediate
+        // history entries must already reflect the +0.6 shift so the delta is never double-applied.
+        for (srv_tick, cli_tick) in [(12_u32, 18_u32), (14_u32, 20_u32)] {
+            let mid_now = snapshot_all(&world, &reg, mid);
+            {
+                let mut cp = world.resource_mut::<ClientPrediction>();
+                cp.client_tick = cli_tick;
+                for t in (cli_tick - 1)..=cli_tick {
+                    cp.history
+                        .get_mut(&local)
+                        .expect("local")
+                        .ring
+                        .push_back((t, local_snap.clone()));
+                    cp.history
+                        .get_mut(&mid)
+                        .expect("mid")
+                        .ring
+                        .push_back((t, mid_now.clone()));
+                }
+                cp.history.get_mut(&local).expect("local").predicted = Some(local_snap.clone());
+                cp.history.get_mut(&local).expect("local").server = Some(local_snap.clone());
+                cp.history.get_mut(&mid).expect("mid").predicted = Some(mid_now);
+                cp.history.get_mut(&mid).expect("mid").server = Some(mid_srv.clone());
+            }
+            let ring_at_srv = world
+                .resource::<ClientPrediction>()
+                .history
+                .get(&mid)
+                .and_then(|h| {
+                    h.ring
+                        .iter()
+                        .find(|(t, _)| *t == srv_tick)
+                        .map(|(_, v)| v.clone())
+                })
+                .expect("mid ring entry");
+            assert!(
+                values_match(&reg, &ring_at_srv, &mid_srv),
+                "retained Mid ring entry at tick {srv_tick} must match the shifted authority"
+            );
+            rollback(
+                &mut world,
+                &reg,
+                &list,
+                srv_tick,
+                cli_tick,
+                &[],
+                &[],
+                &HashSet::new(),
+                true,
+                false,
+                0.0,
+                &s,
+            );
+            let x = world.get::<Transform>(mid).expect("mid").translation.x;
+            assert!(
+                (x - 50.6).abs() < 1e-4,
+                "Mid entity must stay at 50.6 after tick {srv_tick} (got {x})"
+            );
+            assert_eq!(
+                world.resource::<ClientPrediction>().stats.tiered_mid_snaps,
+                1,
+                "tick {srv_tick} must not re-apply the same Mid delta"
+            );
+        }
+    }
+
+    #[test]
+    fn tiered_far_extrapolation_updates_ring_and_keeps_server_components() {
+        use crate::replication::NetVelocity;
+        use crate::settings::TieredPredictionSettings;
+
+        #[derive(Component, Clone, Debug, Default, PartialEq, crate::Replicate)]
+        struct TagState {
+            mode: u32,
+        }
+
+        let mut world = World::new();
+        install_prediction(&mut world);
+        crate::replication::register_replicated::<TagState>(&mut world, Default::default());
+        predict::<Transform>(&mut world, Tolerance::position(0.01)).expect("transform");
+        predict::<TagState>(&mut world, Tolerance::Exact).expect("tag state");
+
+        let local = world
+            .spawn((
+                NetId(1),
+                NetRole::Predicted,
+                NetOwnedLocally,
+                Transform::from_translation(Vec3::ZERO),
+                TagState { mode: 0 },
+            ))
+            .id();
+        let far = world
+            .spawn((
+                NetId(2),
+                NetRole::Predicted,
+                Transform::from_translation(Vec3::new(150.0, 0.0, 0.0)),
+                NetVelocity(Vec3::ZERO),
+                TagState { mode: 1 },
+            ))
+            .id();
+
+        let reg = active(&world).expect("registry");
+        let step_s = tick_step_seconds_of(&world);
+        let local_snap = snapshot_all(&world, &reg, local);
+        let far_old = snapshot_all(&world, &reg, far);
+
+        // Server at tick 10 updates Far pose, velocity (6 m/s) and TagState { mode: 2 }.
+        world.get_mut::<Transform>(far).expect("far").translation.x = 151.0;
+        world.get_mut::<NetVelocity>(far).expect("vel").0 = Vec3::new(6.0, 0.0, 0.0);
+        world.get_mut::<TagState>(far).expect("tag").mode = 2;
+        let far_srv_10 = snapshot_all(&world, &reg, far);
+
+        {
+            let mut cp = world.resource_mut::<ClientPrediction>();
+            cp.started = true;
+            cp.client_tick = 16;
+            for (e, snap, srv) in [
+                (local, local_snap.clone(), local_snap.clone()),
+                (far, far_old, far_srv_10),
+            ] {
+                let h = cp.history.entry(e).or_default();
+                for t in 10..=16_u32 {
+                    h.ring.push_back((t, snap.clone()));
+                }
+                h.predicted = Some(snap);
+                h.server = Some(srv);
+            }
+        }
+
+        let s = PredictionSettings {
+            tiered: TieredPredictionSettings {
+                enabled: true,
+                near_radius_m: 30.0,
+                mid_radius_m: 100.0,
+                hysteresis_m: 2.0,
+                max_extrapolate_ticks: 16,
+                extrapolate_with_gravity: false,
+                mid_blend_scale: 1.0,
+            },
+            ..PredictionSettings::default()
+        };
+        let list = vec![(local, Some(NetId(1))), (far, Some(NetId(2)))];
+
+        rollback(
+            &mut world,
+            &reg,
+            &list,
+            10,
+            16,
+            &[],
+            &[],
+            &HashSet::new(),
+            true,
+            false,
+            1.0,
+            &s,
+        );
+
+        let expected_16 = 151.0 + 6.0 * 6.0 * step_s;
+        assert!(
+            (world.get::<Transform>(far).expect("far").translation.x - expected_16).abs() < 1e-4,
+            "Far must extrapolate to tick 16"
+        );
+        assert_eq!(
+            world.get::<TagState>(far).expect("tag").mode,
+            2,
+            "Far mismatch must keep authoritative non-Transform predicted components"
+        );
+
+        // Next server snapshot at tick 12 matches the constant-velocity trajectory: ring entry at
+        // tick 12 must already match so Far does not spuriously re-extrapolate.
+        world.get_mut::<Transform>(far).expect("far").translation.x = 151.0 + 6.0 * 2.0 * step_s;
+        let far_srv_12 = snapshot_all(&world, &reg, far);
+        let ring_12 = world
+            .resource::<ClientPrediction>()
+            .history
+            .get(&far)
+            .and_then(|h| h.ring.iter().find(|(t, _)| *t == 12).map(|(_, v)| v.clone()))
+            .expect("far ring 12");
+        assert!(
+            values_match(&reg, &ring_12, &far_srv_12),
+            "retained Far ring entry at tick 12 must follow extrapolated trajectory"
+        );
+    }
+
+    /// ADR-17220: catch-up `TAG_INPUT` coalescing computes the full tick span from the first
+    /// unsent tick since the previous flushed frame so `input_send_interval > 1` with low
+    /// `input_redundancy` never drops captured ticks, and replacing an unsent outbox frame
+    /// replaces the newest `sent_frames` entry instead of inflating `frames_after`.
+    #[test]
+    fn note_outbox_input_covers_thin_uplink_tick_span_and_coalesces_sent_frames() {
+        let s = PredictionSettings {
+            input_redundancy: 1,
+            ..PredictionSettings::default()
+        };
+        let mut cp = ClientPrediction {
+            started: true,
+            input_send_interval: 2,
+            last_input_send_tick: Some(98),
+            client_tick: 100,
+            stamp_tick: 100,
+            ..ClientPrediction::default()
+        };
+        // Substep 2 (tick 100, after held tick 99): first unsent frame in outbox must cover [99, 100].
+        assert!(!cp.note_outbox_input(false));
+        assert_eq!(cp.input_copies(&s), 2);
+        cp.last_input_send_tick = Some(100);
+        note_input_frame(&mut cp, 100);
+
+        // Substep 4 (tick 102, after held tick 101): replacing the unsent frame must cover [99..=102].
+        cp.client_tick = 102;
+        cp.stamp_tick = 102;
+        assert!(cp.note_outbox_input(true));
+        assert_eq!(cp.input_copies(&s), 4);
+        if let Some(back) = cp.sent_frames.back_mut() {
+            *back = 102;
+        }
+        assert_eq!(
+            cp.sent_frames.iter().copied().collect::<Vec<_>>(),
+            vec![102],
+            "coalesced frame must replace the superseded tick in sent_frames"
+        );
+    }
+
+    /// Handshake-seeded prediction startup preserves observed handshake jitter and keeps at least
+    /// two margin ticks of cushion before `transport_rtt` arrives so reordered paths do not start
+    /// with negative margin and trigger a lead resync on the first feedback.
+    #[test]
+    fn start_clock_from_handshake_rtt_preserves_jitter_and_cushion() {
+        let mut world = World::new();
+        world.insert_resource(NetSettings::default());
+        install_prediction(&mut world);
+        expect_transport_rtt(&mut world);
+        set_handshake_rtt(&mut world, 200.0, 24.0);
+        let reg = PredictionRegistry::default();
+        let s = PredictionSettings::default();
+        start_clock(&mut world, &reg, 100, &s, false);
+        let cp = world.resource::<ClientPrediction>();
+        assert!(cp.started, "clock must arm immediately from handshake hint");
+        assert!(
+            cp.transport_rtt.is_none(),
+            "transport_rtt stays unset until live sample"
+        );
+        assert_eq!(cp.rtt_ms, Some(200.0));
+        assert_eq!(cp.jitter_ms, 24.0);
+        // 200 ms = 12 ticks, jitter 24 ms -> margin_target = 2 + 6 = 8 ticks -> lead 20 ticks.
+        assert_eq!(cp.stamp_tick, 120);
+
+        // Even with zero observed handshake jitter, start_clock keeps at least 2 extra ticks of
+        // cushion so a reordered link does not land negative before transport_rtt arrives.
+        let mut world_zero = World::new();
+        world_zero.insert_resource(NetSettings::default());
+        install_prediction(&mut world_zero);
+        expect_transport_rtt(&mut world_zero);
+        set_handshake_rtt(&mut world_zero, 200.0, 0.0);
+        start_clock(&mut world_zero, &reg, 100, &s, false);
+        let cp_zero = world_zero.resource::<ClientPrediction>();
+        assert!(cp_zero.started);
+        assert!(
+            cp_zero.jitter_ms >= 2.0 * JITTER_MS_PER_MARGIN_TICK,
+            "expected >= 2 margin ticks of startup cushion, got jitter_ms={}",
+            cp_zero.jitter_ms
+        );
+        assert!(
+            cp_zero.stamp_tick >= 116,
+            "expected lead >= 16 ticks (12 RTT + 4 margin), got {}",
+            cp_zero.stamp_tick - 100
+        );
+    }
+
+    /// A first state that arrives more than a round trip after the connect can be a resent one, so
+    /// its tick says little about the server's: the handshake round trip does not start the clock
+    /// from it, the transport's first sample does.
+    #[test]
+    fn handshake_rtt_does_not_start_the_clock_on_a_late_first_state() {
+        let mut world = World::new();
+        world.insert_resource(NetSettings::default());
+        install_prediction(&mut world);
+        expect_transport_rtt(&mut world);
+        set_handshake_rtt(&mut world, 200.0, 0.0);
+        let reg = PredictionRegistry::default();
+        let s = PredictionSettings::default();
+        // 200 ms is 12 steps at 60 Hz: the state applies after 14.
+        for _ in 0..14 {
+            client_step(&mut world, &reg);
+        }
+        start_clock(&mut world, &reg, 100, &s, false);
+        assert!(
+            !world.resource::<ClientPrediction>().started,
+            "a state past the first round trip must not start the clock from the handshake"
+        );
+
+        set_transport_rtt(&mut world, 200.0, 0.0);
+        start_clock(&mut world, &reg, 126, &s, false);
+        let cp = world.resource::<ClientPrediction>();
+        assert!(cp.started, "the transport's sample starts the clock");
+        assert_eq!(cp.rtt_ms, Some(200.0));
+        assert!(cp.stamp_tick >= 126 + 12, "stamp {}", cp.stamp_tick);
+    }
+
+    #[test]
+    fn handshake_rtt_arms_a_prompt_but_not_a_late_first_state() {
+        let reg = PredictionRegistry::default();
+        let settings = PredictionSettings::default();
+        // A 200 ms round trip spans 12 fixed steps at 60 Hz.
+        for (steps, prompt) in [(12, true), (13, false)] {
+            let mut world = World::new();
+            world.insert_resource(NetSettings::default());
+            install_prediction(&mut world);
+            expect_transport_rtt(&mut world);
+            for _ in 0..steps {
+                // The link repeats its measurement on each frame until a live sample arrives.
+                set_handshake_rtt(&mut world, 200.0, 0.0);
+                client_step(&mut world, &reg);
+            }
+            start_clock(&mut world, &reg, 100, &settings, false);
+            let cp = world.resource::<ClientPrediction>();
+            assert_eq!(cp.started, prompt, "first state after {steps} steps");
+            if prompt {
+                assert_eq!(cp.rtt_ms, Some(200.0));
+            } else {
+                set_transport_rtt(&mut world, 250.0, 0.0);
+                start_clock(&mut world, &reg, 126, &settings, false);
+                let cp = world.resource::<ClientPrediction>();
+                assert!(cp.started);
+                assert_eq!(cp.rtt_ms, Some(250.0));
+                assert!(cp.stamp_tick >= 126 + 15, "stamp {}", cp.stamp_tick);
+            }
+        }
     }
 }

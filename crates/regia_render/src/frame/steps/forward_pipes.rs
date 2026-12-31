@@ -11,8 +11,12 @@ use crate::frame::*;
 pub(in crate::frame) struct FramePipeClones {
     /// `depth` pipeline (the frame's set).
     pub(in crate::frame) depth_pipe: wgpu::RenderPipeline,
+    /// Displaced-depth pipelines `[flat, curved]`. Clones of [`Self::depth_pipe`] when unused.
+    pub(in crate::frame) depth_pipe_pom: [wgpu::RenderPipeline; 2],
     /// `color` pipeline (the frame's set).
     pub(in crate::frame) color_pipe: wgpu::RenderPipeline,
+    /// Silhouette-POM colour pipelines `[flat, curved]`. Clones of [`Self::color_pipe`] when unused.
+    pub(in crate::frame) color_pipe_pom: [wgpu::RenderPipeline; 2],
     /// `blend` pipeline (the frame's set).
     pub(in crate::frame) blend_pipe: crate::pipeline_warm::DeferredPipeline<wgpu::RenderPipeline>,
     /// `premul` pipeline (the frame's set).
@@ -42,8 +46,12 @@ pub(in crate::frame) struct FramePipeClones {
     pub(in crate::frame) sky_pipe: wgpu::RenderPipeline,
     /// `depth` pipeline (cull-none set).
     pub(in crate::frame) depth_pipe_ds: wgpu::RenderPipeline,
+    /// Displaced-depth pipelines `[flat, curved]`, cull-none. Clones of [`Self::depth_pipe_ds`] when unused.
+    pub(in crate::frame) depth_pipe_pom_ds: [wgpu::RenderPipeline; 2],
     /// `color` pipeline (cull-none set).
     pub(in crate::frame) color_pipe_ds: wgpu::RenderPipeline,
+    /// Silhouette-POM colour pipelines `[flat, curved]`, cull-none. Clones of [`Self::color_pipe_ds`] when unused.
+    pub(in crate::frame) color_pipe_pom_ds: [wgpu::RenderPipeline; 2],
     /// `blend` pipeline (cull-none set).
     pub(in crate::frame) blend_pipe_ds: crate::pipeline_warm::DeferredPipeline<wgpu::RenderPipeline>,
     /// `premul` pipeline (cull-none set).
@@ -84,7 +92,14 @@ impl FramePipeClones {
         any_cull_off: bool,
         lite_colors: &Option<[std::sync::Arc<forward_lite_gpu::LiteColor>; 2]>,
         draws: &[Draw],
+        curvature_buffers: &CurvatureBuffers,
     ) -> Result<Self, RenderError> {
+        let any_silhouette = |curved: bool| {
+            draws
+                .iter()
+                .any(|draw| draw.silhouette_pom && curvature_buffers.contains_key(&draw.mesh) == curved)
+        };
+        let (any_silhouette_flat, any_silhouette_curved) = (any_silhouette(false), any_silhouette(true));
         let (set, set_ds) = frame_sets(pipes, (key, key_ds), any_cull_off);
         // Clone pipelines before the culler so `set` / `pipes` are not borrowed
         // across `&mut self.culler`. `strategy` was chosen with the frame.
@@ -122,6 +137,78 @@ impl FramePipeClones {
         let transmit_refract_pipe_ds = set_ds.transmit_refract.clone();
         let view_bgl = pipes.view_bgl.clone();
         let mat_bgl = pipes.mat_bgl.clone();
+        let depth_pipe_pom = [
+            if any_silhouette_flat {
+                pipes.silhouette.depth_pipeline(
+                    d,
+                    &pipes.forward_layout,
+                    key.double_sided,
+                    key.samples,
+                    false,
+                )?
+            } else {
+                depth_pipe.clone()
+            },
+            if any_silhouette_curved {
+                pipes.silhouette.depth_pipeline(
+                    d,
+                    &pipes.forward_layout,
+                    key.double_sided,
+                    key.samples,
+                    true,
+                )?
+            } else {
+                depth_pipe.clone()
+            },
+        ];
+        let depth_pipe_pom_ds = [
+            if any_silhouette_flat {
+                pipes
+                    .silhouette
+                    .depth_pipeline(d, &pipes.forward_layout, true, key_ds.samples, false)?
+            } else {
+                depth_pipe_ds.clone()
+            },
+            if any_silhouette_curved {
+                pipes
+                    .silhouette
+                    .depth_pipeline(d, &pipes.forward_layout, true, key_ds.samples, true)?
+            } else {
+                depth_pipe_ds.clone()
+            },
+        ];
+        let color_pipe_pom = [
+            if any_silhouette_flat {
+                pipes
+                    .silhouette
+                    .color_pipeline(d, &pipes.forward_layout, key, false)?
+            } else {
+                color_pipe.clone()
+            },
+            if any_silhouette_curved {
+                pipes
+                    .silhouette
+                    .color_pipeline(d, &pipes.forward_layout, key, true)?
+            } else {
+                color_pipe.clone()
+            },
+        ];
+        let color_pipe_pom_ds = [
+            if any_silhouette_flat {
+                pipes
+                    .silhouette
+                    .color_pipeline(d, &pipes.forward_layout, key_ds, false)?
+            } else {
+                color_pipe_ds.clone()
+            },
+            if any_silhouette_curved {
+                pipes
+                    .silhouette
+                    .color_pipeline(d, &pipes.forward_layout, key_ds, true)?
+            } else {
+                color_pipe_ds.clone()
+            },
+        ];
         // `GLASS` pipelines for draws that carry a glass instance. A double-sided material in a
         // culled frame (`Draw::cull_off`) takes the cull-none set; [`FrameRenderer::prewarm_glass`]
         // builds both, so a prewarmed frame creates neither.
@@ -153,7 +240,9 @@ impl FramePipeClones {
         };
         Ok(Self {
             depth_pipe,
+            depth_pipe_pom,
             color_pipe,
+            color_pipe_pom,
             blend_pipe,
             premul_pipe,
             add_pipe,
@@ -168,7 +257,9 @@ impl FramePipeClones {
             refract_sampler,
             sky_pipe,
             depth_pipe_ds,
+            depth_pipe_pom_ds,
             color_pipe_ds,
+            color_pipe_pom_ds,
             blend_pipe_ds,
             premul_pipe_ds,
             add_pipe_ds,
@@ -194,6 +285,8 @@ impl FramePipeClones {
         forward_pass::ForwardPipes {
             color_pipe: &self.color_pipe,
             color_pipe_ds: &self.color_pipe_ds,
+            color_pipe_pom: &self.color_pipe_pom,
+            color_pipe_pom_ds: &self.color_pipe_pom_ds,
             lite_tested: lite_colors.as_ref().map(|l| [&l[0].tested, &l[1].tested]),
             sky_pipe: &self.sky_pipe,
             add_pipe: &self.add_pipe,

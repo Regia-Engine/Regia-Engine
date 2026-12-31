@@ -276,3 +276,39 @@ URLs were transcribed from the external set.
 - <<public engine documentation>>
 - <<public engine documentation>>
 - <<public engine documentation>>
+
+## 17. Gaps from charged bytes (game-owned replication, ADR-16219)
+
+`ExternalReplication::charge_bytes` (spec 72 § 19) can leave a client with no state packet for up to
+`MAX_CHARGE_DEBT_SENDS` (4) sends while it repays a debt. Records deferred by a smaller charge arrive in a later
+packet. The client cannot tell either case from a slow link. The `ExternalInterpolator` defaults cover it:
+- The client plays 6 ticks behind the newest received tick and may run 2 ticks past it before it holds.
+- A 4-send gap at 20 Hz on a 60 Hz simulation (12 ticks) holds playback for about 4 ticks, then catches up at the
+  normal rate.
+- The gap is far below the 30-tick `snap_ticks` that would jump the clock.
+
+A per-entity deferral shows as a longer span between two of that entity's samples. `ExternalInterpolator::sample`
+holds the last sample until the late one arrives and then blends between the two. The `encode_trace` burst table reports the deferred records' update age (p99 and
+max, in ticks) for a 300-shot burst. A game that sees ages near the interpolation delay should raise `rate` or lower
+its event rate rather than lengthen the delay.
+
+## 18. Contact-lead drawn pose blending (ADR-17379)
+
+When a client draws its locally controlled body from client prediction (`own_tick`) and a remote body from the
+interpolation buffer (`6..=17` ticks behind), contact between the two clips the drawn local hull inside the lagged
+remote hull even though both the server and the predicted world keep them apart.
+
+Both `ExternalInterpolator` (`lead` / `sample_with` / `contact_approach_weight`) and ECS `net_interpolate`
+(`NetContactLead` / `NetDrawnViewTick` / `drawn_view_tick`) support opt-in per-entity blending between the
+interpolated snapshot pose (`weight == 0.0`) and a caller-supplied predicted pose (`weight == 1.0`):
+
+- Unflagged remote entities take the existing interpolation path unchanged and remain bit-identical.
+- Going in completes before contact, over a ramp at least as long as the entity's lag offset (the distance between its
+  interpolated and predicted positions), so the blended pose is never pulled back further than the predicted
+  separation, also while the two bodies move together and their closing speed is near zero; coming out decays
+  continuously using the prediction correction half-life and speed cap (`ContactLeadConfig`) so releasing contact
+  never pops.
+- Presentation only: authoritative and predicted simulations are untouched.
+- Lag compensation receives the exact fractional server tick actually drawn for the entity
+  (`interp_tick + (predicted_tick - interp_tick) * effective_weight`), bounded on the server by
+  `bounded_view_time_with_lead` or `LagCompensation::validate_claim_with_lead` without widening backward rewind.

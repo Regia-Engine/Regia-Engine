@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use regia_core::math::Vec3;
 use regia_script_lua::{
-    LuaErrorCode, LuaLimits, LuaMods, MAX_ERRORS_KEPT, ModFiles, ModStatus, ModWorld, NoWorld, ScriptValue,
+    LUAMOD_FORMAT_VERSION, LuaErrorCode, LuaLimits, LuaMods, MAX_ERRORS_KEPT, ModFiles, ModStatus, ModWorld,
+    NoWorld, ScriptValue,
 };
 
 fn manifest(id: &str, extra: &str) -> String {
@@ -695,7 +696,10 @@ fn manifests_and_sizes_are_checked_before_any_lua_runs() {
     let newer = ModFiles::from_map([
         (
             "luamod.ron".to_owned(),
-            manifest("newer", "").replace("format_version: 1", "format_version: 2"),
+            manifest("newer", "").replace(
+                "format_version: 1",
+                &format!("format_version: {}", LUAMOD_FORMAT_VERSION + 1),
+            ),
         ),
         ("main.lua".to_owned(), String::new()),
     ]);
@@ -1538,6 +1542,25 @@ fn the_watchdog_stops_a_call_the_instruction_count_cannot_see() {
 }
 
 #[test]
+fn a_memory_trip_inside_a_wrapped_coroutine_passes_pcall() {
+    // `coroutine.wrap` puts the script's position in front of the allocator's message.
+    for call in ["pcall(f)", "xpcall(f, function() return 'handled' end)"] {
+        let chunk = format!(
+            "local f = coroutine.wrap(function() return string.rep('x', 100000000) end)
+             return ({call})"
+        );
+        let outcome = host()
+            .run_chunk(&mut NoWorld, None, &chunk)
+            .expect("scratch state");
+        assert_eq!(
+            outcome.error.map(|e| e.code),
+            Some(LuaErrorCode::Memory),
+            "{call}"
+        );
+    }
+}
+
+#[test]
 fn only_lua_s_own_message_counts_as_out_of_memory() {
     assert_eq!(
         eval_err("error('not enough memory while caching levels', 0)"),
@@ -1604,7 +1627,11 @@ fn a_mod_returning_thousands_of_tables_stays_alive() {
 
 /// The sandbox's whole surface, so a function the C libraries bring in cannot pass unnoticed: the
 /// compat alias `string.gfind` kept the unbudgeted C matcher reachable after `gmatch` was replaced.
+///
+/// Lua 5.1 only. Luau's library tables are a different set (`continue`, no `getfenv` / `table.maxn`),
+/// and the read-only sandbox is covered by `tests/luau.rs`.
 #[test]
+#[cfg(not(feature = "luau"))]
 fn the_libraries_hold_exactly_what_the_sandbox_reviewed() {
     let keys = |table: &str| {
         let chunk = format!(
@@ -1714,7 +1741,12 @@ fn gmatch_iterators_run_from_lua_and_keep_working_across_calls() {
     assert_eq!(last(&mods), Some(ScriptValue::String("two".into())));
 }
 
+/// Lua 5.1's quicksort pivot rule makes this killer input quadratic. Luau's `table.sort`
+/// does not use that pivot, so the comparison count is not the same number. The budget
+/// charge for a Lua comparator is covered on both dialects by
+/// `sorting_is_charged_so_a_loop_of_sorts_stops_at_the_budget`.
 #[test]
+#[cfg(not(feature = "luau"))]
 fn every_comparison_of_a_sort_without_a_comparator_is_counted() {
     // Lua 5.1's sort has a fixed pivot rule, so an input that makes it quadratic can be built: an
     // adversary comparator answers as late as it can and the order it settles on is that input
@@ -1779,14 +1811,26 @@ fn a_full_heap_does_not_turn_a_caught_error_into_a_memory_trip() {
         ..LuaLimits::default()
     };
     let chunk = r#"
-        -- Lua 5.1 interns every string: each entry is made distinct so the heap grows.
+        -- "count" includes dead objects, and Luau paces its collector by the clock, so a sweep can end
+        -- at any point here. Each entry is one constructor with no temporary, so everything the fill
+        -- adds stays live. A sweep can still free the garbage of the set-up: the pass is repeated
+        -- until the heap is still full after both errors, which that finite garbage bounds.
         local t = {}
         local cap_kib = 4 * 1024
-        while collectgarbage("count") < cap_kib * 0.95 do t[#t + 1] = string.rep("x", 40000) .. #t end
-        local a, e1 = pcall(function() return missing.x end)
-        local b, e2 = xpcall(function() return missing.y end, function(m) return "handled" end)
-        return (not a) and type(e1) == "string" and (not b) and e2 == "handled"
-            and collectgarbage("count") >= cap_kib * 0.94
+        local ok, full = true, false
+        repeat
+            while collectgarbage("count") < cap_kib * 0.95 do
+                t[#t + 1] = {
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                }
+            end
+            local a, e1 = pcall(function() return missing.x end)
+            local b, e2 = xpcall(function() return missing.y end, function(m) return "handled" end)
+            ok = ok and (not a) and type(e1) == "string" and (not b) and e2 == "handled"
+            full = collectgarbage("count") >= cap_kib * 0.94
+        until full
+        return ok
     "#;
     let outcome = LuaMods::new(1, limits)
         .run_chunk(&mut NoWorld, None, chunk)

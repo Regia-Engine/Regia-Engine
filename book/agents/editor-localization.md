@@ -13,9 +13,11 @@ Each cell has a **state**:
 | `translated` | A translation (made against the current source text, or with no recorded source). |
 | `stale` | A translation whose `# regia-source:` hash (written by `regia loc import` and by this panel) differs from the current source text. |
 | `placeholder` | Only the `# TODO translate` copy that `regia loc gather` wrote. |
-| `missing` | The locale's files do not define the key. |
+| `draft` | No reviewed text, but an unreviewed draft: it does not ship (see [Drafts](#drafts)). |
+| `missing` | The locale's files do not define the key, and no draft does. |
 
-Filters: `all`, `missing`, `untranslated` (missing or placeholder), `stale`, and `long` (the translation has more
+Filters: `all`, `missing`, `untranslated` (missing, placeholder or draft), `draft` (the cell has a draft, also beside
+a reviewed text), `stale`, and `long` (the translation has more
 characters than the source text times `long_ratio`, default 1.5). Progress per locale is `regia_ui::loc_po::coverage`,
 the same numbers as `localization.coverage`.
 
@@ -31,8 +33,11 @@ show (see [Preview language](#preview-language)).
 
 | Method | What it does |
 |---|---|
-| `editor.loc_table { locale?, filter?, search?, long_ratio?, page?, page_size? }` | The table. `rows[].cells` has one entry per shown locale (the source and `locale`, or every locale): `{ state, text, file, line, long }`. `coverage` lists `{ locale, messages, translated, untranslated, placeholders, stale, percent }` per target locale. `issues` lists parse errors and duplicate keys (`loc_parse_error`, `loc_duplicate_key`). Pages are 0-based, 50 rows by default, at most 500. The panel shows what the call asked for. |
+| `editor.loc_table { locale?, filter?, search?, long_ratio?, page?, page_size? }` | The table. `rows[].cells` has one entry per shown locale (the source and `locale`, or every locale): `{ state, text, file, line, long, draft }`; `draft` is `null` or `{ text, origin, stale, file, line }`. `coverage` lists `{ locale, messages, translated, untranslated, placeholders, stale, percent }` per target locale. `issues` lists parse errors and duplicate keys (`loc_parse_error`, `loc_duplicate_key`), draft files included, and a drafts directory of no target locale (`loc_draft_unknown_locale`). Pages are 0-based, 50 rows by default, at most 500. The panel shows what the call asked for. |
 | `editor.loc_set { key, locale, text }` | Set one translation (or, in the source locale, the source text). Answers `{ key, locale, file, created, changed, warnings, undo_depth }`. |
+| `editor.loc_draft_set { key, locale, text, origin? }` | Write an unreviewed translation as a draft (see [Drafts](#drafts)). `origin` is `machine` (default) or `human`. Answers `{ key, locale, file, created, changed, origin, warnings, undo_depth }`. |
+| `editor.loc_draft_promote { locale, keys, allow_stale? }` | A reviewer accepts drafts: each text becomes the reviewed translation and its draft is removed, all `keys` or none, as one undo step. Answers `{ locale, promoted, files, warnings, undo_depth }`. |
+| `editor.loc_draft_discard { locale, keys }` | Remove drafts without using them; reviewed translations stay. Answers `{ locale, discarded, files, undo_depth }`. |
 | `editor.loc_gather { dry_run? }` | Run `regia loc gather`'s pipeline: the `.ron` and `.rs` text scan of `gather.roots`, the conversations, the dialogue lines, subtitle cues and voice names. Each locale's `gathered.ftl` gains the keys it lacks. Answers `{ files_scanned, keys, bad_keys, files: [{ locale, path, added }], written }`. |
 | `editor.loc_usages { key }` | Where the key is used: `usages: [{ file, line, kind, via }]` with `kind` one of `ui`, `scene`, `conversation`, `dialogue`, `code`, `asset`. With a loaded asset registry (`graph: "registry"`), assets that reach those files through the asset graph are listed too, with `line: 0` and `via` naming the file that names the key. `defined_in` lists the locale files that define it. |
 | `editor.loc_pseudo { on? }` | Pseudo-localization (spec § 1.8) of the viewport: the edit world's runtime `Localization` now, the play world's while the panel draws. Answers `{ pseudo, viewport_localization }`; `viewport_localization` is `false` when no world has a runtime `Localization`. |
@@ -59,6 +64,7 @@ show (see [Preview language](#preview-language)).
   source text is updated, or added directly above the message, so the entry leaves the `stale` filter.
 - When the locale lacks the key, the message is appended to the locale's file named like the source file that defines
   it (`fr/main.ftl` for a key of `en/main.ftl`), which is created when absent (`created: true`).
+- A draft of the key in that locale is removed in the same step: the text just written is the reviewed one.
 - A multi-line `text` becomes a multi-line value (continuation lines indented by four spaces). Line endings follow the
   file.
 
@@ -70,6 +76,34 @@ and adds no step (`changed: false`).
 
 A translation that drops or adds a `$variable`, or lacks a plural variant the locale needs, is written with a warning
 (`warnings: [{ code: "loc_variable_mismatch" | "loc_plural_missing", message }]`); `regia loc validate` reports the same.
+
+## Drafts
+
+A machine translation, or a person's text nobody has checked, is a **draft** (ADR-16755). Drafts are Fluent files of
+their own at `localization-drafts/<locale>/<file>.ftl` in the project root. That directory is outside `assets/`, so the
+runtime, `regia loc compile`, the cook and `regia package` never read it: a draft cannot ship by accident. Commit the
+directory with the project. Each entry carries two marker comments:
+
+```text
+# regia-draft: machine
+# regia-source: 1f0c9a3be2d47765
+menu-quit = Quitter
+```
+
+- `editor.loc_draft_set` writes one. The panel shows the cell as `draft` when the locale has no reviewed text;
+  otherwise the reviewed text stays in the cell and `draft` rides along. Coverage never counts a draft as translated.
+- **Promote draft** (`editor.loc_draft_promote`) is the review: the text moves into the locale's catalog under
+  `assets/localization/<locale>/`, written as `editor.loc_set` writes it, and the draft is removed. To ship a corrected text, edit
+  it and **Apply** (`editor.loc_set`); that removes the draft too.
+- A draft made against another source text is stale. Promoting it answers `loc_panel_draft_stale` unless
+  `allow_stale: true` (**Promote stale draft** in the panel).
+- A draft written by hand with attributes (`.tooltip = ...`) is not promoted in part (`loc_panel_draft_attributes`):
+  move that entry by hand.
+- Importing a returned PO or XLIFF file writes reviewed text and leaves drafts alone. Discard them after the import.
+
+An entry with a `# regia-draft:` marker inside `assets/localization/` counts as a draft as well: `regia loc compile`, `regia package`, the
+exports and the coverage leave it out. Only a run that reads the loose `.ftl` files (play in the editor, `regia run`)
+shows it, so keep drafts in the drafts directory.
 
 ## Export and import
 
@@ -110,7 +144,7 @@ every shipped locale with the runtime that reads the loose `.ftl` files: the tex
 
 A key's **context** is what a translator needs to know that the text does not say: where it appears, what a variable
 stands for. It is the `#` comment lines directly above the message in the Fluent file, leaving out the tool markers
-(`# source: file:line`, `# TODO translate`, `# regia-source: <hash>`, and `##` group comments). A leading `note:` is
+(`# source: file:line`, `# TODO translate`, `# regia-source: <hash>`, `# regia-draft: <origin>`, and `##` group comments). A leading `note:` is
 dropped (`# note: shown in the pause menu` reads as `shown in the pause menu`). The grid's **context** column shows it;
 click a context cell (or select any cell) and edit it in the **Context for translators** box under the grid, then
 **Apply context**. The panel writes one `# note: <line>` per line of text directly above the message in the **source**
@@ -186,7 +220,12 @@ Errors are `invalid_params` (or `not_found` for the `*_not_found` codes) with `d
 | `loc_panel_bad_key` | `key` is not a Fluent message id. |
 | `loc_panel_empty_text` | `text` is empty. |
 | `loc_panel_bad_text` | `text` is not one valid Fluent value (a parse error, or a line that would start an attribute or another message). |
-| `loc_panel_bad_filter` | `filter` is not one of the five names, or the export's `only` is not `all`, `untranslated` or `stale`. |
+| `loc_panel_bad_filter` | `filter` is not one of the six names, or the export's `only` is not `all`, `untranslated` or `stale`. |
+| `loc_panel_draft_not_found` | A key of `editor.loc_draft_promote` or `editor.loc_draft_discard` has no draft in the locale; nothing was written. |
+| `loc_panel_draft_stale` | `editor.loc_draft_promote` without `allow_stale`: the source text changed after the draft was made; nothing was written. |
+| `loc_panel_draft_source_locale` | The locale is the source locale, which has no drafts. |
+| `loc_panel_draft_bad_origin` | `editor.loc_draft_set`'s `origin` is not `machine` or `human`. |
+| `loc_panel_draft_attributes` | `editor.loc_draft_promote`: the draft has attributes, which a promotion would lose; nothing was written. |
 | `loc_panel_bad_ratio` | `long_ratio` is below 1. |
 | `loc_panel_bad_page` | `page` is past the last page, or `page_size` (`limit` for `editor.loc_keys`) is outside 1..=500. |
 | `loc_panel_no_locales` | Gather found no locale directory. |
@@ -217,6 +256,10 @@ Errors are `invalid_params` (or `not_found` for the `*_not_found` codes) with `d
 {"method": "editor.loc_usages", "params": {"key": "menu-quit"}}
 {"method": "editor.undo", "params": {}}
 {"method": "editor.loc_set_comment", "params": {"key": "menu-quit", "text": "Button in the pause menu"}}
+{"method": "editor.loc_draft_set", "params": {"key": "menu-quit", "locale": "de", "text": "Beenden", "origin": "machine"}}
+{"method": "editor.loc_table", "params": {"locale": "de", "filter": "draft"}}
+{"method": "editor.loc_draft_promote", "params": {"locale": "de", "keys": ["menu-quit"]}}
+{"method": "editor.loc_draft_discard", "params": {"locale": "fr", "keys": ["menu-quit"]}}
 {"method": "editor.loc_compile", "params": {"strict": true}}
 {"method": "editor.preview_locale", "params": {"locale": "fr"}}
 {"method": "editor.preview_locale", "params": {"locale": "source"}}

@@ -22,6 +22,7 @@ use walkdir::WalkDir;
 use crate::cook::{CookError, cook_one, read_manifest_map, record_outcome, remove_cached};
 use crate::cook_inputs::CookInputs;
 use crate::cook_ledger::CookLedger;
+use crate::cook_publish::CookSet;
 use crate::db::AssetDatabase;
 
 /// The manifest prefix of extension content.
@@ -250,16 +251,19 @@ pub fn cook_extension_content(options: &ExtensionCookOptions) -> Result<Extensio
     let project = &options.project_root;
     // The same lock `cook_project` and the live cooker take: this pass reads and rewrites the
     // shared database, ledger and manifest from a snapshot.
-    let _cook_lock = crate::db::CookLock::acquire(project);
+    let cook_lock = crate::db::CookLock::acquire(project);
     #[cfg(test)]
     LOCK_HELD_AT_ENTRY.with(|c| c.set(Some(crate::db::CookLock::is_held(project))));
     let cache_dir = cooked_cache_dir(project, &options.platform);
+    let set = CookSet::begin(&cache_dir, &cook_lock)?;
     let mut warnings = Vec::new();
     let mut manifest_map = read_manifest_map(&cache_dir, &mut warnings);
     let had_rows = manifest_map.keys().any(|k| k.starts_with(EXTENSION_PREFIX));
     if options.roots.is_empty() && options.record.is_none() && !had_rows {
         return Ok(report);
     }
+    // This pass lists extension content only: over a lost manifest the project's rows would go.
+    manifest_map = crate::cook::read_known_manifest(&cache_dir, &BTreeSet::new())?;
     let mut db = AssetDatabase::open(project)?;
     let mut ledger = CookLedger::open(&cache_dir, Some(project), &db);
     let mut inputs = CookInputs::open(project, &options.platform);
@@ -330,7 +334,15 @@ pub fn cook_extension_content(options: &ExtensionCookOptions) -> Result<Extensio
             &mut inputs,
         ) {
             Ok(outcome) => {
-                record_outcome(&mut db, &mut ledger, &mut manifest_map, &path, outcome);
+                // Terrain, the one source with an empty outcome, does not cook here.
+                let _ = record_outcome(
+                    &mut db,
+                    &mut ledger,
+                    &mut manifest_map,
+                    &cache_dir,
+                    &path,
+                    outcome,
+                );
                 keep.insert(path.clone());
                 report.cooked.push(path);
             }
@@ -361,7 +373,7 @@ pub fn cook_extension_content(options: &ExtensionCookOptions) -> Result<Extensio
             &mut inputs,
         ) {
             Ok(outcome) => {
-                record_outcome(&mut db, &mut ledger, &mut manifest_map, path, outcome);
+                let _ = record_outcome(&mut db, &mut ledger, &mut manifest_map, &cache_dir, path, outcome);
                 keep.insert(path.clone());
             }
             Err(error) => {
@@ -384,7 +396,6 @@ pub fn cook_extension_content(options: &ExtensionCookOptions) -> Result<Extensio
     }
 
     ledger.save()?;
-    db.save(project)?;
     AssetManifest::from_map(manifest_map)
         .write_to_cache(&cache_dir)
         .map_err(CookError::Manifest)?;
@@ -395,12 +406,21 @@ pub fn cook_extension_content(options: &ExtensionCookOptions) -> Result<Extensio
     if let Err(error) = inputs.save() {
         tracing::debug!(target: "regia_asset_pipeline", "cook inputs not saved: {error}");
     }
+    set.publish()?;
+    db.save(project)?;
     Ok(report)
 }
 
 // What the last `cook_extension_content` call on this thread saw: was the cook lock held?
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static LOCK_HELD_AT_ENTRY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 

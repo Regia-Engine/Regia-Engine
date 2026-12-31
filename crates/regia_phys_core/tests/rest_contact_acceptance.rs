@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/threads.rs"]
+mod threads;
+
 use regia_phys_core::constants::LINEAR_SLOP;
 use regia_phys_core::float::{det_max, det_max_f64};
 use regia_phys_core::math::sqrt;
@@ -19,6 +22,7 @@ const MAX_CONTACT_DEPTH: f32 = LINEAR_SLOP + 1.0e-3;
 const MAX_TOP_HEIGHT_ERROR: f32 = 2.0e-3;
 
 fn new_world(mode: Mode, exec: ExecConfig) -> World {
+    threads::register();
     let mut world = World::new(WorldDef {
         mode,
         enable_sleep: false,
@@ -491,6 +495,7 @@ fn pile_scenes_strict_equals_fast_every_step() {
                     worker_count,
                     simd_width,
                     force_scalar_sat: false,
+                    ..ExecConfig::default()
                 };
                 let mut fast = build(Mode::Fast, exec);
                 for (step, &want) in expected.iter().enumerate() {

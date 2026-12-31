@@ -388,6 +388,9 @@ impl Localization {
         let mut bundle = FluentBundle::new_concurrent(vec![langid]);
         // Isolating marks (U+2068/U+2069) are for bidi safety; HUD bindings want bare text.
         bundle.set_use_isolating(false);
+        if self.pseudo {
+            bundle.set_transform(Some(crate::pseudo::transform));
+        }
         // concurrent::FluentBundle::add_resource_overriding returns () (overwrites).
         bundle.add_resource_overriding(resource);
         let plural_locale = locale.clone();
@@ -449,7 +452,7 @@ impl Localization {
     /// changed (texts re-resolve next frame); an offset beyond ±18 hours is refused (`false`).
     pub fn set_utc_offset_seconds(&mut self, seconds: i32) -> bool {
         use std::sync::atomic::Ordering;
-        if seconds.abs() > crate::loc_format::MAX_UTC_OFFSET_SECONDS
+        if seconds.unsigned_abs() > crate::loc_format::MAX_UTC_OFFSET_SECONDS.unsigned_abs()
             || self.utc_offset.load(Ordering::Relaxed) == seconds
         {
             return false;
@@ -1768,5 +1771,22 @@ mod tests {
         let own = l.coverage("en").expect("en");
         assert_eq!((own.translated, own.untranslated, own.stale), (4, 0, 0));
         assert!(l.coverage("de").is_none());
+    }
+
+    #[test]
+    fn the_smallest_utc_offset_is_refused() {
+        let mut l = loc();
+        assert!(!l.set_utc_offset_seconds(i32::MIN));
+        assert_eq!(l.utc_offset_seconds(), 0);
+        assert!(crate::loc_format::CivilDateTime::from_unix(0, i32::MIN).is_err());
+    }
+
+    #[test]
+    fn a_locale_added_under_pseudo_is_pseudo_localized() {
+        let mut l = loc();
+        assert!(l.set_pseudo(true));
+        let before = l.resolve("menu-start", &[]);
+        l.add_locale("en".to_owned(), EN.to_owned()).expect("reloads");
+        assert_eq!(l.resolve("menu-start", &[]), before);
     }
 }

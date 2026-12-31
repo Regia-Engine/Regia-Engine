@@ -3,7 +3,7 @@
 The **Modeling** editor mode edits a polygon-modeling document in the viewport: select vertices, edges or faces,
 extrude, bevel, loop cut, delete, and move, rotate or scale the selection (spec 127 § 8, ADR-10879). Every edit calls
 the `regia_gen::edit` kernel and is one entry on the editor's undo stack. The document's saved form is `.model.ron`
-(`modeling-document` v1, [Content formats](../reference/formats.md)).
+(`modeling-document` v2, with transparent v1 migration; [Content formats](../reference/formats.md)).
 
 ## Turning it on
 

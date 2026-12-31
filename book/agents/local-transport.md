@@ -12,7 +12,7 @@ transport on Android: dev builds there reach the WebSocket listener through `adb
 A running app with the agent feature (ADR-014) binds, beside the WebSocket listener:
 
 - **Linux/macOS:** `<project>/.regia/agent/agent.sock` — mode 0600 inside the 0700 agent
-  directory, so only the owner can connect.
+  directory, so only the owner can connect. A client refuses an advertised socket that is a symbolic link.
 - **Windows:** the named pipe `\\.\pipe\regia-agent-<pid>-<serial>` (one name per server,
   so two servers in one process never share it), created with an owner-only DACL (the current
   user, `SYSTEM` and `Administrators`, protected from inheritance — the `regia_net`
@@ -49,15 +49,20 @@ Spec 23 names the transport but not its byte format; the framing is:
 1. **Handshake frame:** the client's first frame must be exactly
    `{"bearer":"<token>"}` — the token from the owner-only `token` file, the counterpart of
    the WebSocket handshake's `Authorization` header — at most **256 bytes**, complete within
-   **10 s in total** (each read gets only the time left, so a peer trickling bytes cannot hold
+   **2 s in total** (each read gets only the time left, so a peer trickling bytes cannot hold
    a connection slot).
 2. **Handshake answer (ADR-5878):** the server answers one frame,
    `{"authenticated":true}` — JSON-RPC frames follow — or, like a WebSocket 401,
    `{"authenticated":false}` and closes (a wrong token, a malformed, oversized or late
-   handshake). The client therefore knows at connect time whether its token was taken.
+   handshake). The client therefore knows at connect time whether its token was taken. With
+   16 connections open the refusal also holds `"code":"too_many_connections"` and a `message`
+   (ADR-16022).
 3. **Frames:** a 4-byte little-endian length, then that many bytes of UTF-8 JSON — one JSON-RPC
    message per frame, the same text a WebSocket message holds. The per-frame cap is 16 MiB,
-   as on the WebSocket path; an over-cap frame ends that connection only.
+   as on the WebSocket path; an over-cap frame ends that connection only. A frame must arrive
+   whole within 60 s of its first byte: past that the server answers an error without an id
+   (`request_read_timeout`) and closes. A connection without a request for 30 minutes is closed
+   ([Agent transport limits](transport-limits.md)).
 4. **Then the protocol is identical:** requests, notifications (bounded in flight), the
    request's own `timeout_ms` deadline, F0006 on a world that does not take the request in
    time, `render.out_progress` answers from the progress board during a render-out step, and a
@@ -85,7 +90,7 @@ another account created first never receives it.
 
 Read timeouts (`Client::set_read_timeout`) work on every local transport: the Unix socket's
 receive timeout, and on Windows overlapped pipe reads bounded by a wait and cancelled on
-timeout. The server's handshake deadline uses the same mechanism on both. A call the app
+timeout. The server's deadlines use the same mechanism on both. A call the app
 does not answer in time returns `ClientError::TimedOut`; the connection stays usable.
 
 ## Tests

@@ -313,3 +313,35 @@ fn a_bad_policy_file_falls_back_to_the_defaults_with_a_problem() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `config/import_rules.ron` sets a sound's ship mode under its `.meta`, for the bytes a package
+/// ships and for the ship report as for the cook.
+#[test]
+fn an_import_rule_sets_the_ship_mode_and_the_report() {
+    let root = project(None);
+    std::fs::create_dir_all(root.join("config")).expect("config");
+    std::fs::write(
+        root.join("config/import_rules.ron"),
+        "(rules: [(glob: \"assets/sfx/a.*\", settings: \"(mode: Some(vorbis))\")])",
+    )
+    .expect("rules");
+    cook_for(&root, "linux");
+    let ogg = ship(&root, "linux", "a.wav").expect("the rule transcodes a.wav");
+    assert!(ogg.starts_with(b"OggS"));
+    assert!(ship(&root, "linux", "b.wav").is_none(), "no rule names b.wav");
+    let report = std::fs::read_to_string(
+        cooked_cache_dir(&root, "linux").join(regia_asset_pipeline::audio_transcode::AUDIO_SHIP_REPORT_FILE),
+    )
+    .expect("report");
+    let rows: Vec<regia_asset_pipeline::audio_transcode::AudioShipEntry> =
+        serde_json::from_str(&report).expect("rows");
+    let modes: Vec<(&str, &str)> = rows.iter().map(|r| (r.path.as_str(), r.mode.as_str())).collect();
+    assert_eq!(
+        modes,
+        [("assets/sfx/a.wav", "vorbis"), ("assets/sfx/b.wav", "keep")]
+    );
+    // The sound's own `.meta` still wins over the rule.
+    set_meta(&root, "assets/sfx/a.wav", "(mode: Some(keep))");
+    assert!(ship(&root, "linux", "a.wav").is_none(), "the .meta wins");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -11,13 +11,16 @@
 //! Carving: a body can lower (or set, or raise) the terrain under it. A carve owns only the
 //! samples it changed and keeps their earlier values; removing the body or turning carving off
 //! puts back every sample still holding the carved value bit for bit, while a sample sculpted
-//! since then keeps the sculpt. Carves are applied once the shape holds still (after a handle is
+//! since then keeps the sculpt. What every carve owns is saved beside the terrain, so this also
+//! holds after a reload ([`carves`], ADR-16677). Carves are applied once the shape holds still (after a handle is
 //! released, an edit is committed or an undo lands), never during a drag. The project's
 //! `[procgen] terrain_edits` key refuses carving when it is off; the water is still built.
 //!
 //! Agent surface: `editor.water_spline` (`book/agents/water-splines.md`).
 
-use std::collections::{BTreeMap, BTreeSet};
+pub mod carves;
+
+pub use carves::WaterSplines;
 
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -27,7 +30,10 @@ use regia_scene::spline::{Spline, SplineAttrDecl, SplineCurve, SplineValue};
 use regia_terrain::water_body::{
     MAX_FLOW_SPEED, MAX_OUTLINE_POINTS, RibbonPoint, WaterBody, WaterBodyError, WaterLook, WaterShape,
 };
-use regia_terrain::{DirtyRect, Terrain, TerrainEdits, TerrainMap};
+use regia_terrain::{
+    DirtyRect, MAX_WATER_CARVE_SIDE, Terrain, TerrainEdits, TerrainMap, WaterCarve, WaterCarveBlend,
+    WaterCarveSample,
+};
 use serde_json::{Value, json};
 
 use crate::command::{CommandGroup, DespawnEntities, EditorCommand, resolve_entity};
@@ -72,7 +78,7 @@ pub const MIN_SEGMENT_M: f32 = 0.05;
 /// Most samples of one derived ribbon or outline; a longer curve takes a longer step.
 pub const MAX_SHAPE_POINTS: usize = 4096;
 /// Most samples along either side of one carve rectangle.
-pub const MAX_CARVE_SIDE: u32 = 1024;
+pub const MAX_CARVE_SIDE: u32 = MAX_WATER_CARVE_SIDE;
 /// How far an ocean edge's water reaches past its ends and out to sea, meters.
 pub const OCEAN_REACH_M: f32 = 2000.0;
 /// A river sample rising more than this above the one upstream of it is reported as uphill.
@@ -161,15 +167,21 @@ impl CarveBlend {
         Self::ALL.into_iter().find(|k| k.name() == text)
     }
 
+    /// The blend as a saved carve names it; `None` for [`Self::Off`].
+    #[must_use]
+    pub fn saved(self) -> Option<WaterCarveBlend> {
+        match self {
+            Self::Off => None,
+            Self::Lower => Some(WaterCarveBlend::Lower),
+            Self::Set => Some(WaterCarveBlend::Set),
+            Self::Raise => Some(WaterCarveBlend::Raise),
+        }
+    }
+
     /// The blended height of one sample: `live` moved toward `target` by weight `w` (0..=1).
     #[must_use]
     pub fn apply(self, live: f32, target: f32, w: f32) -> f32 {
-        match self {
-            Self::Off => live,
-            Self::Lower => live - w * (live - target).max(0.0),
-            Self::Set => live + w * (target - live),
-            Self::Raise => live + w * (target - live).max(0.0),
-        }
+        self.saved().map_or(live, |blend| blend.apply(live, target, w))
     }
 }
 
@@ -680,19 +692,6 @@ pub fn body_for(built: &BuiltShape, existing: Option<&WaterBody>) -> WaterBody {
 // Carving
 // ---------------------------------------------------------------------------------------------
 
-/// The heights one carve wants to write.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CarvePlan {
-    /// The sample rectangle.
-    pub rect: DirtyRect,
-    /// Heights before, row-major over `rect`.
-    pub base: Vec<f32>,
-    /// Heights after.
-    pub written: Vec<f32>,
-    /// Which samples the carve changes.
-    pub changed: Vec<bool>,
-}
-
 /// Why a carve was not applied. Each has a stable agent code ([`Self::code`]).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CarveError {
@@ -964,15 +963,23 @@ fn lake_field(map: &TerrainMap, built: &BuiltShape, rect: DirtyRect) -> Field {
     field
 }
 
-/// Plans the carve of `built` on `map` from the current heights. `Ok(None)` when the body does not
-/// carve (blend off, an ocean edge, or off the map).
+/// Plans the carve of `built` on `map` from the current heights, as the carve `owner` holds for the
+/// shape `source` (a digest). It lists every sample the carve reaches, changed or not. `Ok(None)`
+/// when the body does not carve (blend off, an ocean edge, or off the map).
 ///
 /// # Errors
 ///
 /// [`CarveError::TooLarge`] past [`MAX_CARVE_SIDE`] samples on a side.
-pub fn plan_carve(map: &TerrainMap, built: &BuiltShape) -> Result<Option<CarvePlan>, CarveError> {
-    let blend = built.settings.blend;
-    if blend == CarveBlend::Off || built.settings.kind == WaterKind::OceanEdge {
+pub fn plan_carve(
+    map: &TerrainMap,
+    built: &BuiltShape,
+    owner: u128,
+    source: [u8; 32],
+) -> Result<Option<WaterCarve>, CarveError> {
+    let Some(blend) = built.settings.blend.saved() else {
+        return Ok(None);
+    };
+    if built.settings.kind == WaterKind::OceanEdge {
         return Ok(None);
     }
     let Some(rect) = plan_rect(map, built, built.settings.falloff)? else {
@@ -983,29 +990,29 @@ pub fn plan_carve(map: &TerrainMap, built: &BuiltShape) -> Result<Option<CarvePl
         WaterKind::Lake => lake_field(map, built, rect),
         WaterKind::OceanEdge => return Ok(None),
     };
-    let n = rect_len(rect);
-    let mut base = Vec::with_capacity(n);
-    let mut written = Vec::with_capacity(n);
-    let mut changed = Vec::with_capacity(n);
+    let mut samples = Vec::new();
     for row in rect.row_start..rect.row_end {
         for col in rect.col_start..rect.col_end {
             let i = field.index(col, row);
-            let live = map.height_at_sample(i64::from(col), i64::from(row));
-            let next = if field.weight[i] > 0.0 {
-                blend.apply(live, field.target[i], field.weight[i])
-            } else {
-                live
-            };
-            base.push(live);
-            written.push(next);
-            changed.push(next.to_bits() != live.to_bits());
+            let (target, weight) = (field.target[i], field.weight[i]);
+            if weight > 0.0 {
+                let base = map.height_at_sample(i64::from(col), i64::from(row));
+                samples.push(WaterCarveSample {
+                    index: row * map.width() + col,
+                    base,
+                    written: blend.apply(base, target, weight),
+                    target,
+                    weight,
+                });
+            }
         }
     }
-    Ok(Some(CarvePlan {
+    Ok(Some(WaterCarve {
+        owner,
+        source,
+        blend,
         rect,
-        base,
-        written,
-        changed,
+        samples,
     }))
 }
 
@@ -1018,16 +1025,6 @@ pub fn plan_carve(map: &TerrainMap, built: &BuiltShape) -> Result<Option<CarvePl
 struct Source {
     spline: Spline,
     affine: Affine3A,
-}
-
-/// One applied carve: the samples it owns and what they held before.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CarveRecord {
-    /// The carved terrain (bits).
-    pub terrain: u64,
-    /// The heights written.
-    pub plan: CarvePlan,
-    source: Source,
 }
 
 /// Where a water spline's carve stands.
@@ -1072,59 +1069,6 @@ pub struct WaterStatus {
     pub step_m: f32,
 }
 
-/// Session state of every water spline: what each was built from, its applied carve and status.
-/// Carves are session state; the derived [`WaterBody`] is the saved result.
-#[derive(Resource, Default)]
-pub struct WaterSplines {
-    seen: BTreeMap<u64, (Source, u32)>,
-    carves: BTreeMap<u64, CarveRecord>,
-    status: BTreeMap<u64, WaterStatus>,
-}
-
-impl WaterSplines {
-    /// The status of the water spline `bits`.
-    #[must_use]
-    pub fn status(&self, bits: u64) -> Option<&WaterStatus> {
-        self.status.get(&bits)
-    }
-
-    /// The applied carve of the water spline `bits`.
-    #[must_use]
-    pub fn carve(&self, bits: u64) -> Option<&CarveRecord> {
-        self.carves.get(&bits)
-    }
-}
-
-/// Puts back every sample of `record` that still holds the carved value; returns how many.
-fn restore_carve(world: &mut World, record: &CarveRecord) -> usize {
-    let Some(terrain) = resolve_entity(world, record.terrain) else {
-        return 0;
-    };
-    let Some(map) = world.get::<Terrain>(terrain).map(|t| &t.map) else {
-        return 0;
-    };
-    let plan = &record.plan;
-    let mut values = Vec::with_capacity(plan.base.len());
-    let mut restored = 0;
-    let mut i = 0;
-    for row in plan.rect.row_start..plan.rect.row_end {
-        for col in plan.rect.col_start..plan.rect.col_end {
-            let live = map.height_at_sample(i64::from(col), i64::from(row));
-            if plan.changed[i] && live.to_bits() == plan.written[i].to_bits() {
-                values.push(plan.base[i]);
-                restored += 1;
-            } else {
-                values.push(live);
-            }
-            i += 1;
-        }
-    }
-    if restored > 0 {
-        let _ = write_heights(world, terrain, plan.rect, &values);
-    }
-    restored
-}
-
 fn write_heights(
     world: &mut World,
     terrain: Entity,
@@ -1167,200 +1111,18 @@ pub fn terrain_edits_allowed(world: &World) -> bool {
         .is_none_or(|s| s.terrain_edits)
 }
 
-fn apply_carve(
-    world: &mut World,
-    bits: u64,
-    built: &BuiltShape,
-    source: &Source,
-) -> Result<Option<CarveRecord>, CarveError> {
-    if built.settings.blend == CarveBlend::Off || built.settings.kind == WaterKind::OceanEdge {
-        return Ok(None);
-    }
-    if !terrain_edits_allowed(world) {
-        return Err(CarveError::NotAllowed);
-    }
-    let Some(terrain) = terrain_under(world, built) else {
-        return Err(CarveError::NoTerrain);
-    };
-    let Some(map) = world.get::<Terrain>(terrain).map(|t| &t.map) else {
-        return Err(CarveError::NoTerrain);
-    };
-    let Some(plan) = plan_carve(map, built)? else {
-        return Ok(None);
-    };
-    if built.settings.blend != CarveBlend::Lower
-        && let Some(other) = world.get_resource::<WaterSplines>().and_then(|state| {
-            state
-                .carves
-                .iter()
-                .filter(|(b, r)| **b != bits && r.terrain == terrain.to_bits())
-                .find(|(_, r)| overlaps(&plan, &r.plan))
-                .map(|(b, _)| *b)
-        })
-    {
-        return Err(CarveError::Overlap { other });
-    }
-    if plan.changed.iter().any(|c| *c) {
-        write_heights(world, terrain, plan.rect, &plan.written)?;
-    }
-    Ok(Some(CarveRecord {
-        terrain: terrain.to_bits(),
-        plan,
-        source: source.clone(),
-    }))
-}
-
-fn overlaps(a: &CarvePlan, b: &CarvePlan) -> bool {
-    let Some(r) = clip(a.rect, b.rect) else {
-        return false;
-    };
-    let wa = (a.rect.col_end - a.rect.col_start) as usize;
-    let wb = (b.rect.col_end - b.rect.col_start) as usize;
-    for row in r.row_start..r.row_end {
-        for col in r.col_start..r.col_end {
-            let ia = (row - a.rect.row_start) as usize * wa + (col - a.rect.col_start) as usize;
-            let ib = (row - b.rect.row_start) as usize * wb + (col - b.rect.col_start) as usize;
-            if a.changed[ia] && b.changed[ib] {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Brings the water body and carve of every water spline up to date with its spline and
-/// transform, and puts back the carves of bodies that are gone. With `force` a changed shape
-/// re-carves at once; without it the carve waits until the shape held still for one call.
-fn sync(world: &mut World, force: bool) {
-    let mut query = world.query::<(Entity, &Spline)>();
-    let mut live: Vec<(Entity, Spline)> = query
-        .iter(world)
-        .filter(|(_, s)| water_kind(s).is_some())
-        .map(|(e, s)| (e, s.clone()))
-        .collect();
-    live.sort_by_key(|(e, _)| e.to_bits());
-    let live_bits: BTreeSet<u64> = live.iter().map(|(e, _)| e.to_bits()).collect();
-    let mut state = world.remove_resource::<WaterSplines>().unwrap_or_default();
-    // Bodies that are gone (or no longer water splines) give their samples back.
-    let gone: Vec<u64> = state
-        .seen
-        .keys()
-        .chain(state.carves.keys())
-        .filter(|b| !live_bits.contains(b))
-        .copied()
-        .collect::<BTreeSet<u64>>()
-        .into_iter()
-        .collect();
-    for bits in gone {
-        state.seen.remove(&bits);
-        state.status.remove(&bits);
-        if let Some(record) = state.carves.remove(&bits) {
-            restore_carve(world, &record);
-        }
-    }
-    let dragging = world
-        .get_resource::<WaterSplineDrag>()
-        .and_then(|d| d.active.as_ref().map(|a| a.entity));
-    world.insert_resource(state);
-    for (entity, spline) in live {
-        sync_one(world, entity, spline, force, dragging == Some(entity));
-    }
-}
-
-fn sync_one(world: &mut World, entity: Entity, spline: Spline, force: bool, dragging: bool) {
-    let bits = entity.to_bits();
-    let source = Source {
-        affine: world_affine(world, entity),
-        spline,
-    };
-    let built = build_shape(&source.spline, &source.affine);
-    let mut state = world.remove_resource::<WaterSplines>().unwrap_or_default();
-    let changed = state.seen.get(&bits).is_none_or(|(s, _)| *s != source);
-    if changed {
-        state.seen.insert(bits, (source.clone(), 0));
-        // The derived body: written only when it differs, so a loaded scene stays as saved.
-        match &built {
-            Ok(b) => {
-                let next = body_for(b, world.get::<WaterBody>(entity));
-                if world.get::<WaterBody>(entity) != Some(&next) {
-                    world.entity_mut(entity).insert(next);
-                }
-            }
-            Err(_) => {
-                if world.get::<WaterBody>(entity).is_some() {
-                    world.entity_mut(entity).remove::<WaterBody>();
-                }
-            }
-        }
-    } else if let Some((_, frames)) = state.seen.get_mut(&bits) {
-        *frames = frames.saturating_add(1);
-    }
-    let stable = force || state.seen.get(&bits).is_some_and(|(_, f)| *f >= 1);
-    let current = state.carves.get(&bits).cloned();
-    let up_to_date = current.as_ref().is_some_and(|r| r.source == source)
-        || (current.is_none()
-            && state
-                .status
-                .get(&bits)
-                .is_some_and(|s| !changed && !matches!(s.carve, CarveState::Stale | CarveState::Previewing)));
-    let mut carve_state = state
-        .status
-        .get(&bits)
-        .map_or(CarveState::Off, |s| s.carve.clone());
-    world.insert_resource(state);
-    if dragging {
-        carve_state = CarveState::Previewing;
-    } else if up_to_date && !changed {
-        // Nothing to do; keep the state.
-    } else if !stable {
-        carve_state = CarveState::Stale;
-    } else {
-        if let Some(record) = &current {
-            restore_carve(world, record);
-            world.resource_mut::<WaterSplines>().carves.remove(&bits);
-        }
-        carve_state = match &built {
-            Err(_) => CarveState::Off,
-            Ok(b) => match apply_carve(world, bits, b, &source) {
-                Ok(Some(record)) => {
-                    world.resource_mut::<WaterSplines>().carves.insert(bits, record);
-                    CarveState::Applied
-                }
-                Ok(None) => CarveState::Off,
-                Err(e) => {
-                    if !matches!(e, CarveError::NoTerrain) {
-                        tracing::warn!(target: "regia_editor", "water spline {bits}: {}: {e}", e.code());
-                    }
-                    if matches!(e, CarveError::NoTerrain) {
-                        CarveState::Off
-                    } else {
-                        CarveState::Refused(e.code().to_owned(), e.to_string())
-                    }
-                }
-            },
-        };
-    }
-    let status = WaterStatus {
-        error: built.as_ref().err().cloned(),
-        warnings: built.as_ref().map(|b| b.warnings.clone()).unwrap_or_default(),
-        carve: carve_state,
-        step_m: built.as_ref().map_or(0.0, |b| b.resampled.step_m),
-    };
-    world.resource_mut::<WaterSplines>().status.insert(bits, status);
-}
-
 /// Per-frame upkeep: rebuilds changed water bodies, re-carves shapes that held still for a frame,
 /// and puts back the carves of removed bodies.
 pub fn frame_effects(world: &mut World) {
     let _span = tracing::info_span!(target: "regia_editor", "water_spline.frame_effects").entered();
-    sync(world, false);
+    carves::sync(world, false);
 }
 
 /// Brings every water spline up to date at once, carving changed shapes without waiting a frame
 /// (agent edits, undo and tests).
 pub fn refresh(world: &mut World) {
     let _span = tracing::info_span!(target: "regia_editor", "water_spline.refresh").entered();
-    sync(world, true);
+    carves::sync(world, true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1389,6 +1151,10 @@ impl WaterSplineEdit {
 }
 
 impl EditorCommand for WaterSplineEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
     fn apply(&mut self, world: &mut World) {
         Self::write(world, self.entity, &self.after);
     }
@@ -1643,7 +1409,7 @@ pub fn update_drag(world: &mut World, to: Vec3, symmetric: bool) -> Vec<String> 
     );
     if world.get::<Spline>(active.entity) != Some(&next) {
         world.entity_mut(active.entity).insert(next);
-        sync(world, false);
+        carves::sync(world, false);
     }
     hints
 }
@@ -1875,9 +1641,9 @@ pub fn describe(world: &World, entity: Entity) -> Value {
             "blend": settings.blend.name(),
             "falloff": settings.falloff,
             "edge": settings.edge,
-            "terrain": record.map(|r| r.terrain),
-            "rect": record.map(|r| [r.plan.rect.col_start, r.plan.rect.row_start, r.plan.rect.col_end, r.plan.rect.row_end]),
-            "changed": record.map_or(0, |r| r.plan.changed.iter().filter(|c| **c).count()),
+            "terrain": record.map(|(terrain, _)| terrain),
+            "rect": record.map(|(_, c)| [c.rect.col_start, c.rect.row_start, c.rect.col_end, c.rect.row_end]),
+            "changed": record.map_or(0, |(_, c)| c.changed()),
             "code": refused_code,
             "message": refused_message,
         },
@@ -1997,12 +1763,11 @@ fn water_spline_method(world: &mut World, params: &Value) -> Result<Value, RpcEr
         }
         "remove" => {
             let mut group = CommandGroup::new("Remove water");
-            group.push(Box::new(DespawnEntities {
-                entities: vec![entity.to_bits()],
-                snapshot: None,
-            }));
+            let delete = DespawnEntities::prepared(world, vec![entity.to_bits()])
+                .map_err(|err| RpcError::internal(err.reason))?;
+            group.push(Box::new(delete));
             let mut group: Box<dyn EditorCommand> = Box::new(group);
-            group.apply(world);
+            group.apply_or_unwind(world);
             refresh(world);
             crate::undo_agent::push_discrete(world, group);
             return Ok(json!({ "entity": entity.to_bits(), "removed": true, "changed": true }));
@@ -2363,3 +2128,6 @@ fn blend_label(blend: CarveBlend) -> String {
     }
     .to_string()
 }
+
+#[cfg(test)]
+mod tests;

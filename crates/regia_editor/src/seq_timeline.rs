@@ -58,6 +58,7 @@ use serde_json::{Value, json};
 
 use crate::command::{EditorCommand, UndoStack, downcast_to};
 use crate::seq_curve_panel::{SeqCurvePanel, player_of};
+use crate::view_scroll::{self, ScrollView};
 use crate::viewport_agent::Handler;
 
 // Track list search, kind toggles and the selected/keyed switches (ADR-13620).
@@ -68,6 +69,8 @@ pub mod waveform;
 pub mod effects;
 // Shot section thumbnails, preferences and derived-data cache (`editor.seq_shot_thumbs`, ADR-14895).
 pub mod shot_thumbs;
+// Phase-B synthesis path-track lane UI, speed profiles, verb table and saved constraints (ADR-15747).
+pub mod path_lane;
 
 pub use filter::{TrackFilter, track_kind, visible_tracks};
 
@@ -342,6 +345,16 @@ pub struct SeqTimelineEdit {
 }
 
 impl EditorCommand for SeqTimelineEdit {
+    fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![crate::command::HistoryScope::entity(
+            crate::command::scope::SEQUENCE,
+            self.player.to_bits(),
+        )]
+    }
     fn apply(&mut self, world: &mut World) {
         if let Some(mut player) = world.get_mut::<SequencePlayer>(self.player) {
             player.replace_sequence(self.after.clone());
@@ -386,6 +399,16 @@ pub enum CutHost {
 }
 
 impl CutHost {
+    /// The undo history the shot list belongs to.
+    fn scope(self) -> crate::command::HistoryScope {
+        match self {
+            Self::Player(player) => {
+                crate::command::HistoryScope::entity(crate::command::scope::SEQUENCE, player.to_bits())
+            }
+            Self::ShotPlayer => crate::command::HistoryScope::only(crate::command::scope::SHOTS),
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Player(_) => "player",
@@ -440,6 +463,9 @@ impl SeqCutsEdit {
 }
 
 impl EditorCommand for SeqCutsEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        vec![self.host.scope()]
+    }
     fn apply(&mut self, world: &mut World) {
         if self.current(world) {
             put_shots(world, self.host, self.after.clone());
@@ -868,7 +894,7 @@ fn exact_time_field(
     let cancel = ui.memory(|memory| memory.has_focus(widget_id))
         && ui.input(|input| input.key_pressed(egui::Key::Escape));
     let response = ui.add(
-        egui::TextEdit::singleline(&mut draft.text)
+        crate::controls::floor_singleline(ui, &mut draft.text)
             .id(widget_id)
             .desired_width(ui.spacing().interact_size.x * 8.0),
     );
@@ -1149,6 +1175,16 @@ impl SeqRippleEdit {
 }
 
 impl EditorCommand for SeqRippleEdit {
+    fn scopes(&self) -> Vec<crate::command::HistoryScope> {
+        let sequence =
+            crate::command::HistoryScope::entity(crate::command::scope::SEQUENCE, self.player.to_bits());
+        let shots = self.host.scope();
+        if shots == sequence {
+            vec![sequence]
+        } else {
+            vec![sequence, shots]
+        }
+    }
     fn apply(&mut self, world: &mut World) {
         if !self.current(world) {
             return;
@@ -1438,7 +1474,14 @@ pub fn transport(
     let t = &mut timeline.transport;
     let seek = match op {
         TransportOp::Play | TransportOp::Reverse => {
-            t.rate = if op == TransportOp::Play { 1.0 } else { -1.0 };
+            let forward = op == TransportOp::Play;
+            t.rate = if t.playing {
+                regia_audio::next_shuttle_speed(t.rate, forward)
+            } else if forward {
+                1.0
+            } else {
+                -1.0
+            };
             t.playing = true;
             // From the far end of the range, start over.
             if t.rate > 0.0 && time >= hi {
@@ -1524,6 +1567,53 @@ pub fn transport(
         && !timeline.transport.playing
     {
         crate::seq_tracks::hold_sounds(world);
+    }
+    Ok(seek.unwrap_or(time))
+}
+
+/// Sets the timeline transport to a signed shuttle speed (`-4..=4`; `0` pauses).
+///
+/// # Errors
+/// `seq_curve_no_player` when no player exists, or `seq_transport_bad_speed` when `speed` is
+/// non-finite or outside `[-4, 4]`.
+pub fn transport_shuttle(
+    world: &mut World,
+    panel: &SeqCurvePanel,
+    timeline: &mut SeqTimeline,
+    speed: f32,
+) -> Result<f32, EditError> {
+    let Some((entity, time, _, duration)) = player_state(world, panel) else {
+        return refuse("seq_curve_no_player", "no sequence player exists");
+    };
+    if !speed.is_finite() || speed.abs() > regia_audio::MAX_SHUTTLE_SPEED {
+        return refuse(
+            "seq_transport_bad_speed",
+            format!("shuttle speed {speed} must be in -4..=4"),
+        );
+    }
+    if speed != 0.0 && speed.abs() < regia_audio::MIN_SHUTTLE_SPEED {
+        return refuse(
+            "seq_transport_bad_speed",
+            format!("nonzero shuttle speed {speed} must be at least 0.25x in magnitude"),
+        );
+    }
+    let (lo, hi) = timeline.transport.range.unwrap_or((0.0, duration));
+    if speed == 0.0 {
+        timeline.transport.playing = false;
+        crate::seq_tracks::hold_sounds(world);
+        return Ok(time);
+    }
+    timeline.transport.rate = speed;
+    timeline.transport.playing = true;
+    let seek = if speed > 0.0 && time >= hi {
+        Some(lo)
+    } else if speed < 0.0 && time <= lo {
+        Some(hi)
+    } else {
+        None
+    };
+    if let Some(at) = seek {
+        seek_all(world, entity, at);
     }
     Ok(seek.unwrap_or(time))
 }
@@ -1808,6 +1898,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
             timeline.view.start = playhead - visible * 0.1;
         }
     }
+    let asked = view_scroll::take_request(world, ScrollView::SequenceTimeline);
+    if let Some(x) = asked.x {
+        timeline.view.start = x / timeline.view.pixels_per_second;
+    }
     zoom_and_pan(ui, timeline, header.union(ui.max_rect()), left);
     let painter = ui.painter_at(header);
     let ruler = egui::Rect::from_min_size(header.min, egui::vec2(width, RULER_HEIGHT));
@@ -1919,7 +2013,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     {
         scroll = scroll.vertical_scroll_offset(row as f32 * row_stride);
     }
-    scroll
+    if let Some(y) = asked.y {
+        scroll = scroll.vertical_scroll_offset(y);
+    }
+    let row_area = scroll
         .id_salt("seq_timeline_rows")
         .max_height(ui.available_height().clamp(min_rows_height, 600.0))
         .auto_shrink([false, true])
@@ -2024,6 +2121,23 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
                         &row.label,
                         egui::TextStyle::Body.resolve(ui.style()),
                         ui.visuals().text_color(),
+                    );
+                }
+                if row.component.is_none() && path_lane::is_path_track(track) {
+                    let key_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max);
+                    let cfg = world
+                        .get_resource::<path_lane::SeqPathAuthoring>()
+                        .map(|a| a.lane_or_default(player, &track.name))
+                        .unwrap_or_else(|| path_lane::PathLaneConfig::for_track(&track.name));
+                    let top_speed = path_lane::loaded_top_speed(world, &cfg.asset.database);
+                    path_lane::draw_lane_overlay(
+                        &painter.with_clip_rect(key_rect),
+                        key_rect,
+                        left,
+                        &timeline.view,
+                        track,
+                        &cfg,
+                        top_speed,
                     );
                 }
                 if row.component.is_none() && matches!(track.keys, Channel::Audio(_)) {
@@ -2139,6 +2253,18 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
         });
     timeline.rows_drawn = drawn;
     timeline.key_points.clone_from(&hits);
+    // Time scrolls as points at the present zoom; a view already past the end stays reachable.
+    let time_x = timeline.view.start * timeline.view.pixels_per_second;
+    let end_x = sequence.duration() as f32 * timeline.view.pixels_per_second;
+    view_scroll::record(
+        world,
+        ScrollView::SequenceTimeline,
+        egui::vec2(time_x, row_area.state.offset.y),
+        egui::vec2(
+            (end_x - key_width).max(time_x),
+            row_area.content_size.y - row_area.inner_rect.height(),
+        ),
+    );
     // After the rows: take a finished waveform or start the next queued sound on the worker, and
     // look again shortly while one is still decoding (the frame after it lands draws it).
     if timeline.waveforms.decode_next(world) {
@@ -2184,6 +2310,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     keyboard(ui, panel, timeline, world, hovered, playhead);
     exact_time_properties(ui, world, panel, timeline, &sequence, fps);
     draw_marks_list(ui, panel, timeline, world, &sequence, &rows, fps);
+    path_lane::draw_section(ui, panel, timeline, world, player, &sequence, playhead);
     ui.label(tr!(
         "ed-seq-timeline-key-s-selected",
         "{ $n } / { $n2 }   { $len ->\n    [one] { $len } key\n   *[other] { $len } keys\n} selected{ $n3 }",
@@ -2196,9 +2323,11 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
             .map_or(String::new(), |c| format!(", {} on the clipboard", c.len()))
     ));
     if let Some(error) = &timeline.error {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            error,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
     for action in track_actions {
@@ -2231,7 +2360,13 @@ fn mark_row_name(sequence: &Sequence, mark: MarkRef) -> String {
     match mark {
         MarkRef::Key(key) => {
             let track = sequence.tracks.get(key.track).map_or("", |t| t.name.as_str());
-            crate::seq_curve_panel::key_row_name(track, key.index, time)
+            tr!(
+                "ed-seq-timeline-key-row",
+                "{ $track } timeline key { $index } at { $time } s",
+                track = track,
+                index = key.index,
+                time = format!("{time:.3}")
+            )
         }
         MarkRef::SectionEnd { track, index, end } => {
             let name = sequence.tracks.get(track).map_or("", |t| t.name.as_str());
@@ -3512,13 +3647,38 @@ fn toolbar(
     });
 }
 
+/// A text field over `current`, drawn by `add`. What is typed is kept under `id` while the field has
+/// the focus; `true` on the frame the field is left (Enter or a click elsewhere) with another text.
+/// Escape drops the edit. Returns the text the field shows.
+fn draft_text(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    current: &str,
+    add: impl FnOnce(&mut egui::Ui, &mut String) -> egui::Response,
+) -> (String, bool) {
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| current.to_string());
+    let response = add(ui, &mut text);
+    if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text.clone()));
+        return (text, false);
+    }
+    ui.data_mut(|d| d.remove::<String>(id));
+    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return (current.to_string(), false);
+    }
+    let done = response.lost_focus() && text != current;
+    (text, done)
+}
+
 fn marker_fields(
     ui: &mut egui::Ui,
     panel: &mut SeqCurvePanel,
     timeline: &mut SeqTimeline,
     world: &mut World,
 ) {
-    let Some((_, playhead, sequence, _)) = player_state(world, panel) else {
+    let Some((player, playhead, sequence, _)) = player_state(world, panel) else {
         return;
     };
     ui.horizontal_wrapped(|ui| {
@@ -3544,32 +3704,32 @@ fn marker_fields(
         }
         if let Some(i) = timeline.marker.filter(|i| *i < sequence.markers.len()) {
             let marker = &sequence.markers[i];
-            let mut name = marker.name.clone();
             // Accessible names for the marker and CSV fields (ADR-7383's panel audit).
-            if crate::a11y_audit::name(
-                ui.add(egui::TextEdit::singleline(&mut name).desired_width(100.0)),
-                egui::WidgetType::TextEdit,
-                &tr!("ed-seq-timeline-marker-name", "Marker name"),
-            )
-            .lost_focus()
-                && name != marker.name
-            {
+            let id = egui::Id::new(("seq_marker_name", player, i));
+            let (name, done) = draft_text(ui, id, &marker.name, |ui, name| {
+                crate::a11y_audit::name(
+                    ui.add(crate::controls::floor_singleline(ui, name).desired_width(100.0)),
+                    egui::WidgetType::TextEdit,
+                    &tr!("ed-seq-timeline-marker-name", "Marker name"),
+                )
+            });
+            if done {
                 let r = edit_marker(world, panel, timeline, MarkerOp::Rename { index: i, name });
                 keep(timeline, r);
             }
-            let mut payload = marker.payload.clone();
-            if crate::a11y_audit::name(
-                ui.add(
-                    egui::TextEdit::singleline(&mut payload)
-                        .hint_text(tr!("ed-seq-timeline-payload", "payload"))
-                        .desired_width(140.0),
-                ),
-                egui::WidgetType::TextEdit,
-                &tr!("ed-seq-timeline-marker-payload", "Marker payload"),
-            )
-            .lost_focus()
-                && payload != marker.payload
-            {
+            let id = egui::Id::new(("seq_marker_payload", player, i));
+            let (payload, done) = draft_text(ui, id, &marker.payload, |ui, payload| {
+                crate::a11y_audit::name(
+                    ui.add(
+                        crate::controls::floor_singleline(ui, payload)
+                            .hint_text(tr!("ed-seq-timeline-payload", "payload"))
+                            .desired_width(140.0),
+                    ),
+                    egui::WidgetType::TextEdit,
+                    &tr!("ed-seq-timeline-marker-payload", "Marker payload"),
+                )
+            });
+            if done {
                 let r = edit_marker(world, panel, timeline, MarkerOp::Payload { index: i, payload });
                 keep(timeline, r);
             }
@@ -3584,7 +3744,7 @@ fn marker_fields(
         }
         crate::a11y_audit::name(
             ui.add(
-                egui::TextEdit::singleline(&mut timeline.csv_path)
+                crate::controls::floor_singleline(ui, &mut timeline.csv_path)
                     .hint_text(tr!("ed-seq-timeline-markers-csv", "markers .csv"))
                     .desired_width(120.0),
             ),
@@ -3864,8 +4024,68 @@ fn keys_json(sequence: &Sequence, marks: &[MarkRef]) -> Value {
         .collect()
 }
 
-/// The whole timeline as JSON (what `editor.seq_timeline_state` returns).
-pub fn state_json(world: &mut World, panel: &SeqCurvePanel, timeline: &SeqTimeline) -> Value {
+/// A span of sequence time in seconds, both ends included; an open end reaches the sequence's own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimeWindow {
+    /// The earliest time in the window.
+    pub from: f64,
+    /// The latest time in the window.
+    pub to: f64,
+}
+
+impl TimeWindow {
+    /// Every time there is.
+    pub const ALL: Self = Self {
+        from: f64::NEG_INFINITY,
+        to: f64::INFINITY,
+    };
+
+    /// The `from` / `to` parameters; `None` when neither is given.
+    fn from_params(params: &Value) -> Result<Option<Self>, RpcError> {
+        let end = |name: &str| match params.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .map(Some)
+                .ok_or_else(|| RpcError::wrong_type(name, "a time in seconds")),
+        };
+        let (from, to) = (end("from")?, end("to")?);
+        if from.is_none() && to.is_none() {
+            return Ok(None);
+        }
+        let window = Self {
+            from: from.unwrap_or(Self::ALL.from),
+            to: to.unwrap_or(Self::ALL.to),
+        };
+        if window.from > window.to {
+            return Err(RpcError::invalid_params("`from` must not be after `to`"));
+        }
+        Ok(Some(window))
+    }
+
+    /// Whether an instant is in the window.
+    fn holds(self, time: f32) -> bool {
+        // Key times are `f32`: the ends are rounded the same way, so `to: 1.1` keeps a key at 1.1.
+        time >= self.from as f32 && time <= self.to as f32
+    }
+
+    /// Whether any part of the span `start..=end` is in the window.
+    fn meets(self, start: f64, end: f64) -> bool {
+        start as f32 <= self.to as f32 && end as f32 >= self.from as f32
+    }
+}
+
+/// The timeline as JSON (what `editor.seq_timeline_state` returns). With a `window`, the keys,
+/// sections, markers, cuts, shots and selected marks outside it are left out; every row stays, and
+/// carries the index of each key it lists because a key reference counts from the track's first key.
+pub fn state_json(
+    world: &mut World,
+    panel: &SeqCurvePanel,
+    timeline: &SeqTimeline,
+    window: Option<TimeWindow>,
+) -> Value {
+    let shown = window.unwrap_or(TimeWindow::ALL);
     let Some((entity, time, sequence, duration)) = player_state(world, panel) else {
         return json!({ "player": null });
     };
@@ -3877,8 +4097,12 @@ pub fn state_json(world: &mut World, panel: &SeqCurvePanel, timeline: &SeqTimeli
     let cuts = shots.as_ref().map(|list| {
         json!({
             "host": host.map(CutHost::name),
-            "cuts": cut_times(list),
-            "shots": list.shots.iter().enumerate().map(|(i, s)| json!({
+            "cuts": cut_times(list).into_iter().filter(|t| shown.holds(*t)).collect::<Vec<_>>(),
+            "shots": list.shots.iter().enumerate().filter(|(i, s)| {
+                let start = list.shot_start(*i);
+                shown.meets(start, start + f64::from(s.effective_duration()))
+            }).map(|(i, s)| json!({
+                "index": i,
                 "name": s.name,
                 "start": list.shot_start(i),
                 "duration": s.duration,
@@ -3889,7 +4113,13 @@ pub fn state_json(world: &mut World, panel: &SeqCurvePanel, timeline: &SeqTimeli
         })
     });
     let t = &timeline.transport;
-    json!({
+    let selected: Vec<MarkRef> = timeline
+        .selection
+        .iter()
+        .filter(|m| mark_time(&sequence, **m).is_none_or(|time| shown.holds(time)))
+        .copied()
+        .collect();
+    let mut state = json!({
         "player": entity.to_bits(),
         "time": time,
         "duration": duration,
@@ -3911,36 +4141,54 @@ pub fn state_json(world: &mut World, panel: &SeqCurvePanel, timeline: &SeqTimeli
         "rows": rows(&sequence, &timeline.expanded).iter().filter(|r| r.component.is_none()).map(|r| {
             let track = &sequence.tracks[r.track];
             let sections = regia_framework::sequencer::sections::section_spans(&track.keys)
-                .map(|spans| spans.iter().map(|s| json!({
+                .map(|spans| spans.iter().filter(|s| shown.meets(f64::from(s.start), f64::from(s.end))).map(|s| json!({
                     "index": s.index,
                     "start": s.start,
                     "end": s.end,
                     "label": s.label,
                 })).collect::<Vec<_>>())
                 .unwrap_or_default();
-            json!({
+            let times = key_times(&sequence, r.track).unwrap_or_default();
+            let mut row = json!({
                 "track": r.track,
                 "name": track.name,
                 "kind": track.keys.kind(),
-                "keys": key_times(&sequence, r.track).unwrap_or_default(),
+                "path_lane": path_lane::is_path_track(track),
                 "sections": sections,
-            })
+            });
+            if window.is_some() {
+                let (indexes, keys): (Vec<usize>, Vec<f32>) =
+                    times.iter().copied().enumerate().filter(|(_, t)| shown.holds(*t)).unzip();
+                row["key_count"] = json!(times.len());
+                row["key_indexes"] = json!(indexes);
+                row["keys"] = json!(keys);
+            } else {
+                row["keys"] = json!(times);
+            }
+            row
         }).collect::<Vec<_>>(),
-        "selection": keys_json(&sequence, &timeline.selection),
+        "path_lanes": path_lane::timeline_lanes_json(world, entity, &sequence),
+        "selection": keys_json(&sequence, &selected),
         "clipboard": timeline.clipboard.as_ref().map_or(0, KeyClip::len),
-        "markers": sequence.markers.iter().map(|m| json!({ "name": m.name, "time": m.time, "payload": m.payload })).collect::<Vec<_>>(),
+        "markers": sequence.markers.iter().filter(|m| shown.holds(m.time)).map(|m| json!({ "name": m.name, "time": m.time, "payload": m.payload })).collect::<Vec<_>>(),
         "cuts": cuts,
         "shot_thumbnails": {
             "enabled": thumbs_on,
             "size": thumb_size.name(),
             "row_height": shot_thumbs::cut_row_height(thumbs_on, thumb_size, shots.is_some()),
         },
-    })
+    });
+    if let Some(window) = window {
+        let end = |v: f64| v.is_finite().then_some(v);
+        state["window"] = json!({ "from": end(window.from), "to": end(window.to) });
+    }
+    state
 }
 
 fn seq_timeline_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let window = TimeWindow::from_params(params)?;
     with_timeline(world, params, |world, panel, timeline| {
-        Ok(state_json(world, panel, timeline))
+        Ok(state_json(world, panel, timeline, window))
     })
 }
 
@@ -4314,7 +4562,7 @@ fn seq_cut_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         let shot = edit_cuts(world, panel, timeline, &edit);
         timeline.ripple_drop = toolbar_drop;
         let shot = shot.map_err(rpc)?;
-        let mut state = state_json(world, panel, timeline);
+        let mut state = state_json(world, panel, timeline, None);
         Ok(json!({ "op": op, "shot": shot, "cuts": state["cuts"].take() }))
     })
 }
@@ -4387,14 +4635,26 @@ fn seq_transport(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 }
             }),
             "tick" => TransportOp::Tick(need_number(params, "dt", "tick")?),
+            "shuttle" => {
+                let speed = need_number(params, "speed", "shuttle")?;
+                transport_shuttle(world, panel, timeline, speed).map_err(rpc)?;
+                let mut state = state_json(world, panel, timeline, None);
+                return Ok(json!({
+                    "op": op,
+                    "time": state["time"].take(),
+                    "timecode": state["timecode"].take(),
+                    "frame": state["frame"].take(),
+                    "transport": state["transport"].take(),
+                }));
+            }
             other => {
                 return Err(RpcError::invalid_params(format!(
-                    "op `{other}`: play, reverse, pause, toggle, stop, seek, step, home, end, loop, range, display, snap, follow or tick"
+                    "op `{other}`: play, reverse, pause, toggle, stop, seek, step, home, end, loop, range, display, snap, follow, tick or shuttle"
                 )));
             }
         };
         transport(world, panel, timeline, parsed).map_err(rpc)?;
-        let mut state = state_json(world, panel, timeline);
+        let mut state = state_json(world, panel, timeline, None);
         Ok(json!({
             "op": op,
             "time": state["time"].take(),
@@ -4426,7 +4686,22 @@ const PLAYER: ParamSchema = param(
     "The sequence player entity (default: the panel's, else the first).",
 );
 
-const STATE_PARAMS: &[ParamSchema] = &[PLAYER];
+const STATE_PARAMS: &[ParamSchema] = &[
+    PLAYER,
+    param(
+        "from",
+        "number",
+        false,
+        "Only what is at or after this time, in seconds: keys, sections, markers, cuts, shots and the \
+         selection. Default: the start.",
+    ),
+    param(
+        "to",
+        "number",
+        false,
+        "Only what is at or before this time, in seconds. Default: the end.",
+    ),
+];
 
 const KEYS_PARAMS: &[ParamSchema] = &[
     PLAYER,
@@ -4626,6 +4901,12 @@ const TRANSPORT_PARAMS: &[ParamSchema] = &[
         false,
         "tick: seconds to advance a playing transport.",
     ),
+    param(
+        "speed",
+        "number",
+        false,
+        "shuttle: signed playback speed in -4..=4 (0 pauses).",
+    ),
 ];
 
 /// The agent methods of the timeline.
@@ -4637,11 +4918,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "seq_timeline_state",
                 description: "The sequencer timeline of the Sequence Curves tab: the playhead (seconds, timecode, \
                     frame), the transport, every track's key times or sections, the key and section-mark selection \
-                    and clipboard, the markers, and the shot list's cuts and fades.",
+                    and clipboard, the markers, and the shot list's cuts and fades. `from` / `to` read a \
+                    window of time instead of the whole timeline: a section or shot that reaches into the window \
+                    is listed whole, and each row lists `key_indexes`, the index of each key it returns, for \
+                    editor.seq_keys references.",
                 params: STATE_PARAMS,
                 result: "{ player, time, duration, fps, timecode, frame, transport, snap, ripple, rows: [{ track, \
-                    name, kind, keys, sections: [{ index, start, end, label }] }], selection, clipboard, markers, \
-                    cuts: { host, cuts, shots } | null }",
+                    name, kind, keys, key_indexes?, key_count?, sections: [{ index, start, end, label }] }], \
+                    selection, clipboard, markers, cuts: { host, cuts, shots } | null, window? }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -4745,12 +5029,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.seq_waveform",
                 tool: "seq_waveform",
                 description: "The waveform an audio or spatial audio section draws on the timeline at the current \
-                    zoom: one [min, max] pair per column (a point wide), decoded once per sound and cached. \
-                    `columns` is the section's width in points at this zoom; `peaks` holds the first \
-                    `max_columns` of them.",
+                    zoom: one [min, max] pair and RMS level per column (a point wide), decoded from source PCM \
+                    and cached atomically on disk. `columns` is the section's width in points at this zoom; \
+                    `peaks` and `rms` hold the first `max_columns` of them.",
                 params: WAVEFORM_PARAMS,
-                result: "{ sound, cached, duration, sample_rate, levels, pixels_per_second, columns, truncated, \
-                    peaks: [[min, max]] }",
+                result: "{ sound, cached, status, duration?, sample_rate?, levels?, pixels_per_second?, columns?, \
+                    truncated?, cache_hits, cache_discards, peaks?: [[min, max]], rms?: [number], settled?, \
+                    error? }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -4845,6 +5130,12 @@ const WAVEFORM_PARAMS: &[ParamSchema] = &[
         "integer",
         false,
         "Most [min, max] pairs to return, 1 to 4096 (default 256).",
+    ),
+    param(
+        "allow_error",
+        "boolean",
+        false,
+        "When true, return a settled decode failure as { status: \"failed\", error } instead of seq_waveform_no_sound.",
     ),
 ];
 

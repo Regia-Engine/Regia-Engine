@@ -17,6 +17,13 @@
 //! so `|out| ≤ ceiling` holds for every frame. No lookahead: the attack is a gain step on the
 //! frame that crosses the ceiling, which is the same discontinuity a hard clip has, without the
 //! clip's flat top.
+//!
+//! The channels are linked by default: one gain, from the louder channel, so the stereo image
+//! holds while the limiter works. Unlinked, each channel follows an envelope of its own and a
+//! peak on one side leaves the other alone. Switching between the two while the limiter works
+//! would step the quieter channel's gain, which is a click, so the applied gain moves between
+//! the two over [`LINK_RAMP_SECS`] (ADR-16810). Both envelopes stay at or below their channel's
+//! target and the applied gain lies between them, so the ceiling holds through the ramp.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -28,6 +35,9 @@ use kira::{
 };
 
 use crate::spatial::{db_to_gain, gain_to_db};
+
+/// How long the gain takes to move between the linked and the unlinked mode.
+const LINK_RAMP_SECS: f64 = 0.005;
 
 /// Settings of the master limiter (ADR-544). The default keeps every mix that stays below full
 /// scale untouched and turns full-scale overs into gain reduction instead of clipping.
@@ -118,6 +128,8 @@ pub(crate) struct LimiterShared {
     enabled: AtomicBool,
     /// Mono output (ADR-2646): both channels carry `(left + right) / 2` before the limiter.
     mono: AtomicBool,
+    /// One gain for both channels (true) or one per channel.
+    linked: AtomicBool,
     /// Ceiling as an amplitude, `f32` bits.
     ceiling: AtomicU32,
     /// Release time constant, seconds, `f32` bits.
@@ -142,6 +154,7 @@ impl Default for LimiterShared {
         let shared = Self {
             enabled: AtomicBool::new(true),
             mono: AtomicBool::new(false),
+            linked: AtomicBool::new(true),
             ceiling: AtomicU32::new(1.0f32.to_bits()),
             release_secs: AtomicU32::new(0.08f32.to_bits()),
             frames: AtomicU64::new(0),
@@ -193,6 +206,17 @@ impl LimiterShared {
         self.mono.load(Ordering::Relaxed)
     }
 
+    /// Links the channels' gain or gives each channel its own; the audio thread ramps to the new
+    /// mode from its next block.
+    pub(crate) fn set_linked(&self, linked: bool) {
+        self.linked.store(linked, Ordering::Relaxed);
+    }
+
+    /// Whether both channels share one gain.
+    pub(crate) fn linked(&self) -> bool {
+        self.linked.load(Ordering::Relaxed)
+    }
+
     /// The measurements since the last reset.
     pub(crate) fn meter(&self) -> OutputMeter {
         OutputMeter {
@@ -242,18 +266,48 @@ pub(crate) struct LimiterEffect {
     shared: Arc<LimiterShared>,
     /// Measures the limited output while the program-loudness meter is on.
     program: crate::program_loudness::ProgramLoudnessTap,
-    /// Current gain, `0 < gain ≤ 1`. Kept in `f64`: in `f32` the release stalls about 1.4e-5
-    /// under 1 at a 10 ms release (each step is below half an ulp), short of the snap to 1.
+    /// Current gain of the louder channel, `0 < gain ≤ 1`: what both channels get while linked.
+    /// Kept in `f64`: in `f32` the release stalls about 1.4e-5 under 1 at a 10 ms release (each
+    /// step is below half an ulp), short of the snap to 1.
     gain: f64,
+    /// Each channel's own gain, left then right, never below `gain`. Only followed while `link`
+    /// is under 1; they start from `gain` when the channels part.
+    own: [f64; 2],
+    /// Where the applied gain is between `own` (0) and `gain` (1).
+    link: f64,
+}
+
+/// One frame of a gain envelope: down to `target` at once, up to it with the one-pole release.
+fn follow(gain: f64, target: f64, coeff: f64) -> f64 {
+    let next = if target < gain {
+        target
+    } else {
+        target - (target - gain) * coeff
+    };
+    // The release only approaches 1; land on it once the rest is inaudible so a quiet mix is
+    // bit-exact again.
+    if target == 1.0 && next > 1.0 - 1e-6 {
+        1.0
+    } else {
+        next
+    }
+}
+
+/// The gain that brings `peak` down to `ceiling`, 1 when it is not over.
+fn target_gain(peak: f32, ceiling: f32) -> f64 {
+    f64::from(if peak > ceiling { ceiling / peak } else { 1.0 })
 }
 
 impl LimiterEffect {
     pub(crate) fn new(shared: Arc<LimiterShared>) -> Self {
         let program = crate::program_loudness::ProgramLoudnessTap::with_shared(Arc::clone(&shared.program));
+        let link = if shared.linked() { 1.0 } else { 0.0 };
         Self {
             shared,
             program,
             gain: 1.0,
+            own: [1.0; 2],
+            link,
         }
     }
 
@@ -270,8 +324,12 @@ impl LimiterEffect {
         } else {
             0.0
         };
+        let link_to = if shared.linked() { 1.0 } else { 0.0 };
+        let link_step = dt / LINK_RAMP_SECS;
         if !enabled {
             self.gain = 1.0;
+            self.own = [1.0; 2];
+            self.link = link_to;
         }
         let mut peak_in = 0.0f32;
         let mut peak_out = 0.0f32;
@@ -307,23 +365,30 @@ impl LimiterEffect {
             let peak = frame.left.abs().max(frame.right.abs());
             peak_in = peak_in.max(peak);
             if enabled {
-                let target = f64::from(if peak > ceiling { ceiling / peak } else { 1.0 });
-                self.gain = if target < self.gain {
-                    target
-                } else {
-                    target - (target - self.gain) * coeff
-                };
-                // The release only approaches 1; land on it once the rest is inaudible so a
-                // quiet mix is bit-exact again.
-                if target == 1.0 && self.gain > 1.0 - 1e-6 {
-                    self.gain = 1.0;
+                if self.link >= 1.0 {
+                    // Fully linked until now: the channels part from the shared gain.
+                    self.own = [self.gain; 2];
                 }
-                if self.gain < 1.0 {
-                    let gain = self.gain as f32;
-                    frame.left *= gain;
-                    frame.right *= gain;
+                self.gain = follow(self.gain, target_gain(peak, ceiling), coeff);
+                self.link = if self.link < link_to {
+                    (self.link + link_step).min(link_to)
+                } else {
+                    (self.link - link_step).max(link_to)
+                };
+                let (left, right) = if self.link >= 1.0 {
+                    (self.gain, self.gain)
+                } else {
+                    self.own[0] = follow(self.own[0], target_gain(frame.left.abs(), ceiling), coeff);
+                    self.own[1] = follow(self.own[1], target_gain(frame.right.abs(), ceiling), coeff);
+                    let blend = |own: f64| own + (self.gain - own) * self.link;
+                    (blend(self.own[0]), blend(self.own[1]))
+                };
+                let lowest = left.min(right);
+                if lowest < 1.0 {
+                    frame.left *= left as f32;
+                    frame.right *= right as f32;
                     limited += 1;
-                    min_gain = min_gain.min(gain);
+                    min_gain = min_gain.min(lowest as f32);
                 }
             }
             peak_out = peak_out.max(frame.left.abs().max(frame.right.abs()));
@@ -370,6 +435,139 @@ mod tests {
                 Frame::new(s, -s * 0.5)
             })
             .collect()
+    }
+
+    /// Runs a steady loud left and quiet right through `limiter` and returns each frame's gain,
+    /// left then right.
+    fn steady_gains(limiter: &mut LimiterEffect, frames: usize) -> Vec<[f32; 2]> {
+        const LEFT: f32 = 2.0;
+        const RIGHT: f32 = 0.1;
+        let mut out = vec![Frame::new(LEFT, RIGHT); frames];
+        limiter.process_frames(&mut out, DT);
+        out.iter().map(|f| [f.left / LEFT, f.right / RIGHT]).collect()
+    }
+
+    /// The largest change of one channel's gain between neighboring frames, `last` included.
+    fn largest_step(last: [f32; 2], gains: &[[f32; 2]]) -> f32 {
+        let mut last = last;
+        let mut largest = 0.0f32;
+        for &gain in gains {
+            largest = largest
+                .max((gain[0] - last[0]).abs())
+                .max((gain[1] - last[1]).abs());
+            last = gain;
+        }
+        largest
+    }
+
+    /// 1 % of full gain per sample: the ramp's own step is about 0.2 %, an unramped switch of
+    /// this signal is 50 %.
+    const MAX_LINK_STEP: f32 = 0.01;
+
+    #[test]
+    fn switching_the_channel_link_ramps_the_gain() {
+        let (mut limiter, shared) = effect(Some(MasterLimiter::default()));
+        let second = 48_000;
+        let linked = steady_gains(&mut limiter, second);
+        let last = linked[second - 1];
+        assert!(
+            (last[0] - 0.5).abs() < 1e-6 && (last[1] - 0.5).abs() < 1e-6,
+            "{last:?}"
+        );
+
+        shared.set_linked(false);
+        let apart = steady_gains(&mut limiter, second * 2);
+        let step = largest_step(last, &apart);
+        assert!(step < MAX_LINK_STEP, "unlinking stepped the gain by {step}");
+        let last = apart[second * 2 - 1];
+        assert!(
+            (last[0] - 0.5).abs() < 1e-6,
+            "the loud channel stays limited: {last:?}"
+        );
+        assert_eq!(last[1], 1.0, "the quiet channel is let go");
+
+        shared.set_linked(true);
+        let together = steady_gains(&mut limiter, second);
+        let step = largest_step(last, &together);
+        assert!(step < MAX_LINK_STEP, "linking stepped the gain by {step}");
+        // 5 ms is 240 frames; a frame more covers the rounding of the accumulated ramp.
+        for gain in &together[241..] {
+            assert!(
+                (gain[0] - 0.5).abs() < 1e-6 && (gain[1] - 0.5).abs() < 1e-6,
+                "{gain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_switch_back_in_the_middle_of_a_ramp_does_not_step() {
+        let (mut limiter, shared) = effect(Some(MasterLimiter::default()));
+        shared.set_linked(false);
+        let mut last = steady_gains(&mut limiter, 48_000)[47_999];
+        for (frames, linked) in [(100, true), (37, false), (1, true), (150, false), (400, true)] {
+            shared.set_linked(linked);
+            let gains = steady_gains(&mut limiter, frames);
+            let step = largest_step(last, &gains);
+            assert!(step < MAX_LINK_STEP, "{frames} frames to linked={linked}: {step}");
+            last = gains[frames - 1];
+        }
+    }
+
+    #[test]
+    fn the_ceiling_holds_unlinked_and_through_link_switches() {
+        let (mut limiter, shared) = effect(Some(MasterLimiter {
+            ceiling_db: -3.0,
+            release_secs: 0.01,
+        }));
+        let ceiling = db_to_gain(-3.0);
+        let mut phase = 0u32;
+        for block in 0..400 {
+            shared.set_linked(block % 3 == 0);
+            let mut out: Vec<Frame> = (0..97)
+                .map(|_| {
+                    phase += 1;
+                    let t = phase as f32 / 48_000.0 * std::f32::consts::TAU;
+                    Frame::new((t * 440.0).sin() * 3.0, (t * 97.0).sin() * 1.7)
+                })
+                .collect();
+            limiter.process_frames(&mut out, DT);
+            for frame in &out {
+                assert!(
+                    frame.left.abs() <= ceiling * 1.000_001 && frame.right.abs() <= ceiling * 1.000_001,
+                    "{frame:?} over {ceiling}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_ramp_does_not_depend_on_the_block_size() {
+        let input: Vec<Frame> = sine(4_800, 3.0);
+        let run = |block: usize| {
+            let (mut limiter, shared) = effect(Some(MasterLimiter::default()));
+            let mut out = input.clone();
+            let (before, after) = out.split_at_mut(960);
+            limiter.process_frames(before, DT);
+            shared.set_linked(false);
+            for part in after.chunks_mut(block) {
+                limiter.process_frames(part, DT);
+            }
+            out
+        };
+        let whole = run(3_840);
+        assert_eq!(run(1), whole);
+        assert_eq!(run(113), whole);
+    }
+
+    #[test]
+    fn an_unlinked_limiter_leaves_a_mix_below_the_ceiling_bit_exact() {
+        let (mut limiter, shared) = effect(Some(MasterLimiter::default()));
+        shared.set_linked(false);
+        let input = sine(4_800, 0.9);
+        let mut out = input.clone();
+        limiter.process_frames(&mut out, DT);
+        assert_eq!(out, input);
+        assert_eq!(shared.meter().limited_frames, 0);
     }
 
     #[test]

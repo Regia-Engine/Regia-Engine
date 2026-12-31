@@ -653,7 +653,7 @@ fn child_case() {
 /// system) and the case's plugins. Each optional plugin is added only when nothing added it yet.
 fn build_app(case: &str, device: RenderDevice) -> App {
     use regia_framework::camera::CameraPlugin;
-    use regia_framework::character::{CharacterPlugin, use_rapier_character_controller};
+    use regia_framework::character::{CharacterPlugin, use_physics_character_controller};
     use regia_framework::character_control::CharacterControlPlugin;
     use regia_framework::save_flow::SaveFlowPlugin;
     use regia_framework::save_game::SavePlugin;
@@ -692,7 +692,7 @@ fn build_app(case: &str, device: RenderDevice) -> App {
                 SavePlugin::default(),
                 SaveFlowPlugin,
             );
-            use_rapier_character_controller(&mut app);
+            use_physics_character_controller(&mut app);
             if case == "default_plus_optional" {
                 add_once!(
                     regia_animation::AnimationPlugin,

@@ -7,6 +7,7 @@ use crate::frame::*;
 
 /// Grows `tile_vp` (the slots' uniform buffers and their bind groups, in slot order) until it holds
 /// `slots` entries; never shrinks it.
+#[tracing::instrument(skip_all)]
 pub(in crate::frame) fn grow_tile_vp_groups(
     d: &crate::TrackedDevice,
     shadow_bgl: &wgpu::BindGroupLayout,

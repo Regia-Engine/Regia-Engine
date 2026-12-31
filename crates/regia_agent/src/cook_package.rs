@@ -298,7 +298,7 @@ pub fn command_args(method: PipelineMethod, params: &Value) -> Result<(Vec<Strin
 
 /// The platform tag of the machine the app runs on (the default `platform`).
 fn host_platform() -> &'static str {
-    if cfg!(target_os = "windows") {
+    if cfg!(windows) {
         "windows"
     } else if cfg!(target_os = "android") {
         "android"

@@ -253,7 +253,7 @@ fn paste(
             )));
         }
     }
-    group.apply(world);
+    group.apply_or_unwind(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(group));
@@ -326,7 +326,7 @@ fn import(
     if std::fs::metadata(&full).map_err(|e| e.to_string())?.len() > max_bytes {
         return Err("region heightmap file is too large".into());
     }
-    let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+    let bytes = regia_agent::confined_fs::read(&full).map_err(|e| e.to_string())?;
     let hf = match HeightmapFormat::of_path(&full).ok_or("use .png, .r16 or .raw")? {
         HeightmapFormat::Png => {
             let reader = png::Decoder::new(std::io::Cursor::new(&bytes))
@@ -567,7 +567,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         f64::from(state.height_offset),
     );
     let file_label = ui.label(tr!("ed-terrain-region-region-file", "Region file"));
-    ui.text_edit_singleline(&mut state.path)
+    ui.add(crate::controls::floor_text_line(ui, &mut state.path))
         .labelled_by(file_label.id);
     action_toggle(ui, &parity::TERRAIN_REGION_ENDIAN, &mut state.big_endian);
     let mut op = None;
